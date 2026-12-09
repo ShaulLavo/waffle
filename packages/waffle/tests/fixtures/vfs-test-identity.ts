@@ -96,13 +96,22 @@ export function localProcessFilesystem(kernel: LocalKernel, ports: MessagePort[]
       source: VfsIdentity,
       keptFds: readonly number[],
       _cwd?: string,
-      _keptIncarnations?: readonly number[],
+      keptIncarnations?: readonly number[],
       park?: { readonly sab: SharedArrayBuffer; release(): void },
+      targets?: readonly number[],
     ): Promise<StagedSuccessor> {
       const identity = createProcessVfsIdentity(source);
       const table = kernel.processTable;
       const kernelFds = keptFds.length
-        ? table.spawnProcess(source.pid, identity.pid, keptFds, 0)
+        ? table.spawnProcess(
+            source.pid,
+            identity.pid,
+            keptFds,
+            0,
+            undefined,
+            keptIncarnations,
+            targets,
+          )
         : [];
       const mode = keptFds.length ? "adopt" : "create";
       const proc = table.claimSpawned(identity.pid, mode, source.pid, source.caller);

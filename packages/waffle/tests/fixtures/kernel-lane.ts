@@ -1,4 +1,6 @@
+import type { EndpointRegistry } from "../../core/descriptor-adopt.js";
 import { Wasi } from "../../core/wasi.js";
+import { installLibcProfile } from "../../core/wasi/libc-profile.js";
 import { VfsRuntimeClient, type VfsConnection } from "../../vfs/runtime-bridge.js";
 import { guestFunction } from "./publication-wasm.js";
 
@@ -8,13 +10,34 @@ export interface KernelLane {
   readonly wasi: Wasi;
   readonly memory: WebAssembly.Memory;
   call(name: string, ...args: (number | bigint)[]): number;
+  /** Call a `runtime_fs` import of the lane's libc-profile module (`KernelLaneOptions.profile`). */
+  profileCall(name: string, ...args: (number | bigint)[]): number;
   dispose(): void;
 }
 
-/** Instantiate and start `module` over a fresh Wasi on `connection`, with `/` preopened. */
+/** How a lane joins its process. */
+export interface KernelLaneOptions {
+  /**
+   * A second lane of a process whose first lane installed stdio and `/`: it installs nothing and
+   * adopts the process's descriptors on first use.
+   */
+  readonly sibling?: boolean;
+  /** Endpoint streams shared with the process's other lanes in this realm. */
+  readonly endpoints?: EndpointRegistry;
+  /** A second module over the same memory, linked against the libc profile's `runtime_fs`. */
+  readonly profile?: WebAssembly.Module;
+  /** The descriptor number the guest's host calls use, reserved in the kernel. */
+  readonly hostCallFd?: number;
+}
+
+/**
+ * Instantiate and start `module` over a fresh Wasi on `connection`, with `/` preopened, or as a
+ * sibling lane that adopts its process's descriptors.
+ */
 export function createKernelLane(
   connection: { readonly client: VfsConnection; dispose(): void },
   module: WebAssembly.Module,
+  options: KernelLaneOptions = {},
 ): KernelLane {
   const fs = new VfsRuntimeClient(connection.client);
   const memory = new WebAssembly.Memory({ initial: 4 });
@@ -22,19 +45,30 @@ export function createKernelLane(
     args: [],
     env: {},
     fs,
-    preopens: { "/": "/" },
+    preopens: options.sibling ? {} : { "/": "/" },
+    ...(options.sibling ? { stdio: { 0: null, 1: null, 2: null } } : {}),
+    ...(options.endpoints ? { endpoints: options.endpoints } : {}),
+    ...(options.hostCallFd === undefined ? {} : { hostCallFd: options.hostCallFd }),
     namespaces: { env: { memory } },
     stdout() {},
     stderr() {},
     sleep() {},
   });
+  if (options.profile) installLibcProfile(wasi);
   const instance = new WebAssembly.Instance(module, wasi.imports(module));
+  const profile = options.profile
+    ? new WebAssembly.Instance(options.profile, wasi.imports(options.profile))
+    : undefined;
   wasi.start(instance);
   return {
     fs,
     wasi,
     memory,
     call: (name, ...args) => guestFunction(instance, name)(...args),
+    profileCall: (name, ...args) => {
+      if (!profile) throw new Error("lane has no libc-profile module");
+      return guestFunction(profile, name)(...args);
+    },
     dispose() {
       try {
         wasi.descriptors.dispose();

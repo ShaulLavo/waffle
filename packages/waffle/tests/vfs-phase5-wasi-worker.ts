@@ -60,7 +60,7 @@ function testBasicFileOps(fs: VfsWasiFileSystem, root: number): void {
   fs.release(created);
 }
 
-function testDirsLinksAndProbes(fs: VfsWasiFileSystem, root: number): number {
+function testDirsLinksAndProbes(fs: VfsWasiFileSystem, root: number): void {
   const subRes = fs.resolve(root, "sub", true, true);
   assert(typeof subRes !== "number", "resolve sub failed");
   const subDir = fs.create(subRes, "directory", true);
@@ -90,7 +90,7 @@ function testDirsLinksAndProbes(fs: VfsWasiFileSystem, root: number): number {
   const entries = fs.readdir(subDir);
   assert(entries.length === 1 && entries[0]!.name === "item.js", "readdir mismatch");
   assert(fs.readdirPage(subDir, 0n, 4096).byteLength >= 24 * 3, "readdirPage too short");
-  return subDir;
+  fs.release(subDir);
 }
 
 function testWasiPreview1AndLinks(
@@ -149,11 +149,7 @@ function testWasiPreview1AndLinks(
   return { wasiSize: Number(wasiSize), text };
 }
 
-function testCooperativeSocketsWatchesAndHandles(
-  fs: VfsWasiFileSystem,
-  root: number,
-  subDir: number,
-): void {
+function testCooperativeSocketsWatchesAndHandles(fs: VfsWasiFileSystem, root: number): void {
   const nullLease = fs.resolveCooperative(root, "dev/null", true, {
     expectedAlias: null,
     machineId: true,
@@ -203,13 +199,19 @@ function testCooperativeSocketsWatchesAndHandles(
   assert(!("error" in conn) && conn.ino === sock.ino, "connectSocket failed");
   assert(fs.unbindSocket(sock, "test.sock", 1, true) === 0, "unbindSocket failed");
 
-  const watchId = fs.watches.open(subDir, true, 0);
+  // A Wasi table owns every slot it holds when it is disposed, as at exit, so the directory this
+  // watch names is opened after the guest tables above are gone.
+  const subRes = fs.resolve(root, "sub", true, true);
+  assert(typeof subRes !== "number" && subRes.node !== undefined, "resolve sub for watch");
+  fs.retain(subRes.node);
+  const watchId = fs.watches.open(subRes.node, true, 0);
   const seqBefore = Atomics.load(fs.watches.cells, 3);
   fs.writeFile("/sub/watched.txt", enc.encode("watch-me"));
   Atomics.wait(fs.watches.cells, 3, seqBefore, 2000);
   const batch = fs.watches.read(watchId);
   assert(batch.kind === "events" && batch.events.length > 0, "watch read failed");
   fs.watches.close(watchId);
+  fs.release(subRes.node);
 
   const expRes = fs.resolve(root, "sub/watched.txt", true, true);
   assert(typeof expRes !== "number" && expRes.node !== undefined, "resolve watched.txt failed");
@@ -370,11 +372,10 @@ self.onmessage = (event: MessageEvent<WorkerTestMsg>) => {
   try {
     const root = fs.preopen("/");
     testBasicFileOps(fs, root);
-    const subDir = testDirsLinksAndProbes(fs, root);
+    testDirsLinksAndProbes(fs, root);
     const { wasiSize, text } = testWasiPreview1AndLinks(fs, root);
     testMountedDescriptorAliasesAndCooperative(fs, root);
-    testCooperativeSocketsWatchesAndHandles(fs, root, subDir);
-    fs.release(subDir);
+    testCooperativeSocketsWatchesAndHandles(fs, root);
     fs.close();
     self.postMessage({ ok: true, wasiSize, text });
   } catch (err) {

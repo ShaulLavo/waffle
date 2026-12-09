@@ -216,24 +216,29 @@ test("no inherited accessor ever receives a binding, preopen or ordinary", () =>
   }
   expect(receivers).toEqual([]);
 });
-test("an allocation that excludes a free descriptor leaves it to the next lowest-free call", () => {
+test("no allocation takes a reserved descriptor", () => {
   const table = new DescriptorTable();
   const source = table.add(pipeDescription(), rights);
-  expect(table.add(pipeDescription(), rights, 1)).toBe(2);
-  expect(table.dupFrom(source, 0, false)).toBe(1);
-  expect(table.dup(source)).toBe(3);
+  table.reserve(1);
+  expect(table.add(pipeDescription(), rights)).toBe(2);
+  expect(table.dupFrom(source, 0, false)).toBe(3);
+  expect(table.dupFrom(source, 1, false)).toBe(4);
+  expect(table.dup(source)).toBe(5);
+  expect(() => table.addAt(1, pipeDescription(), rights)).toThrow("descriptor 1 is already open");
+  expect(table.occupied(1)).toBe(true);
 });
-test("a failed excluded allocation leaves the cursor on the lowest free descriptor", () => {
+test("a failed allocation leaves the cursor on the lowest free descriptor", () => {
   const table = new DescriptorTable();
   const source = table.add(pipeDescription(), rights);
+  table.reserve(1);
   const released = pipeDescription();
   released.retain();
   released.drop();
-  expect(() => table.add(released, rights, 1)).toThrow("open description is closed");
+  expect(() => table.add(released, rights)).toThrow("open description is closed");
   expect(table.get(1)).toBeUndefined();
   expect(table.get(2)).toBeUndefined();
-  expect(table.dupFrom(source, 0, false)).toBe(1);
-  expect(table.dup(source)).toBe(2);
+  expect(table.dupFrom(source, 0, false)).toBe(2);
+  expect(table.dup(source)).toBe(3);
 });
 // Each inherited value would turn one attribute on if it were read from the prototype chain:
 // "/" for preopen and true for close-on-exec.

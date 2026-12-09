@@ -482,28 +482,19 @@ for (let bits = 0; bits < 8; bits++) {
     equal(resource(f, source).append, originalAppend);
   });
 }
-test("child inherited fd 3 reopens independently through its displaced root preopen", (f) => {
-  const source = seed(f);
-  equal(f.read(source, 2), "ab");
-  const length = f.put(
-    JSON.stringify({
-      executable: "fixture",
-      argv: [],
-      env: {},
-      cwd: "/",
-      job: 0,
-      fds: [{ parent: source, child: 3 }],
-    }),
-  );
-  const pid = f.procCall("spawn", 2048, length);
-  if (pid <= 0) throw new Error(`spawn failed ${pid}`);
-  const child = fixture(f.fs, [3]);
+test("fd 3 reopens independently through a root preopen displaced to 4", () => {
+  // A held-back 3 displaces the root preopen to 4, as for a child that inherits fd 3; until a
+  // binding lands there, 3 is the lowest free slot, so the file opened through 4 takes it.
+  const child = fixture(new MemFS(), [3]);
   try {
-    child.wasi.descriptors.inherit(3, f.supervisor.get(pid)!.image.descriptors.get(3)!);
+    equal(child.root, 4);
+    const source = seed(child);
+    equal(source, 3);
+    equal(child.read(source, 2), "ab");
     const reopened = child.open("dev/fd/3");
     equal(child.read(reopened), "abcdef");
     equal(child.procCall("fd_kind", reopened), 3);
-    equal(f.read(source), "cdef");
+    equal(child.read(source), "cdef");
   } finally {
     child.supervisor.dispose();
   }

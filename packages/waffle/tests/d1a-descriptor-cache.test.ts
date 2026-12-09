@@ -143,7 +143,7 @@ function createWasiHarness(existing?: {
   const extraClosers: (() => void)[] = [];
   const call = (name: string, ...args: (number | bigint)[]) =>
     guestFunction(instance, name)(...args);
-  const openFile = (path: string, text: string): number => {
+  const openFile = (path: string, text: string, inheriting = 0n): number => {
     fs.writeFile(path, utf8Encode.encode(text));
     const root = fs.preopen("/");
     const resolved = fs.resolve(root, path.slice(1), true);
@@ -152,8 +152,11 @@ function createWasiHarness(existing?: {
     }
     const handle = resolved.node;
     fs.retain(handle, { access: "readwrite" });
-    return wasi.descriptors.open({ kind: "file", handle, append: false }, RIGHTS_ALL, 0n, () =>
-      fs.release(handle),
+    return wasi.descriptors.open(
+      { kind: "file", handle, append: false },
+      RIGHTS_ALL,
+      inheriting,
+      () => fs.release(handle),
     );
   };
   const readBytes = (
@@ -265,12 +268,11 @@ test("I2: kernel slotIncarnation guards close, DUP2, and pinSlot even when a sib
     expect(() => h.fs.client.closeFdSync(reusedKfd, snap2.slotIncarnation)).toThrow(VfsErrnoError);
     expect(h.fs.client.readSlot(reusedKfd)?.slotIncarnation).toBe(snapReused.slotIncarnation);
 
-    // dupTo onto stale fd2 sees ESTALE on expectedDestIncarnation, preserves reusedKfd, and allocates a fresh slot.
+    // One numbering: dupTo onto fd2 replaces whatever slot the process holds at that number.
     const fdOther = h.openFile("/other.txt", "omega");
     expect(h.wasi.descriptors.dupTo(fdOther, fd2, false)).toBe(fd2);
-    const newKfdForFd2 = descriptorKernelFd(h.wasi.descriptors.get(fd2)!)!;
-    expect(newKfdForFd2).not.toBe(reusedKfd);
-    expect(h.fs.client.readSlot(reusedKfd)?.slotIncarnation).toBe(snapReused.slotIncarnation);
+    expect(descriptorKernelFd(h.wasi.descriptors.get(fd2)!)).toBe(fd2);
+    expect(h.fs.client.readSlot(fd2)?.slotIncarnation).not.toBe(snapReused.slotIncarnation);
     expect(h.readBytes(fd2, 5)).toEqual({ errno: 0, text: "omega" });
 
     // Closing the root preopen directly in the kernel makes rootPreopen() evict and return undefined.
@@ -539,6 +541,8 @@ test("spawn/exec exportBindings + installWorkerBindings preserve distinct per-sl
         const pre2 = child2.openFile("/replace-me.txt", "OLD");
         expect(child2.wasi.descriptors.dupTo(pre2, 10, false)).toBe(10);
         const replacedKfd = descriptorKernelFd(child2.wasi.descriptors.get(10)!)!;
+        expect(replacedKfd).toBe(10);
+        const replacedDescId = childFs2.client.readSlot(replacedKfd)!.descId;
         const commitTransport = {
           ...createWorkerProcessTransport({ pid: 3, job: 1, cwd: "/" }),
           bindings: plan.request.bindings,
@@ -551,8 +555,8 @@ test("spawn/exec exportBindings + installWorkerBindings preserve distinct per-sl
           child2.wasi.descriptors,
           createFilesystemDescriptorCodec(childFs2),
         );
-        // Replaced owned duplicate slot closed cleanly after commit.
-        expect(childFs2.client.readSlotStatus(replacedKfd)).toBe("closed");
+        // The inherited description replaced the owned duplicate's slot at the same number.
+        expect(childFs2.client.readSlot(replacedKfd)?.descId).not.toBe(replacedDescId);
 
         // Child fd 10 (read-only) denies writes; child fd 11 (read-write) writes and advances shared OFD cursor!
         const childKfd10 = descriptorKernelFd(child2.wasi.descriptors.get(10)!)!;
@@ -567,6 +571,89 @@ test("spawn/exec exportBindings + installWorkerBindings preserve distinct per-sl
       } finally {
         child2.dispose();
       }
+    } finally {
+      child.dispose();
+    }
+  });
+});
+
+test("T-I1: a spawn that swaps parent fds 2 and 9 lands each at the child's number with its rights", async () => {
+  await withAsyncWasiHarness(async (parent) => {
+    const two = parent.openFile("/two.txt", "TWO", RIGHTS_ALL);
+    const nine = parent.openFile("/nine.txt", "NINE", RIGHTS_ALL);
+    expect(parent.wasi.descriptors.dupTo(two, 2, false)).toBe(2);
+    expect(parent.wasi.descriptors.dupTo(nine, 9, false)).toBe(9);
+    const twoBase = RIGHT_FD_READ | RIGHT_FD_SEEK;
+    const nineBase = RIGHT_FD_READ | RIGHT_FD_WRITE | RIGHT_FD_SEEK;
+    expect(parent.call("fd_fdstat_set_rights", 2, twoBase, RIGHT_FD_READ)).toBe(0);
+    expect(parent.call("fd_fdstat_set_rights", 9, nineBase, RIGHT_FD_WRITE)).toBe(0);
+
+    const parentClient = new WorkerProcessClient({
+      transport: createWorkerProcessTransport({ pid: 1, job: 1, cwd: "/" }),
+      descriptors: parent.wasi.descriptors,
+      codec: createFilesystemDescriptorCodec(parent.fs),
+      postMessage() {},
+    });
+    const plan = parentClient.ownerRequest(1, {
+      executable: "/bin/child",
+      argv: ["child"],
+      env: {},
+      cwd: "/",
+      job: -1,
+      fds: [
+        { child: 9, parent: 2 },
+        { child: 2, parent: 9 },
+      ],
+    });
+    const tokens = (plan.request.resources as { readonly kernelFd: number }[]).map(
+      (wire): FilesystemKernelFdToken => ({
+        kind: "filesystem",
+        resource: "file",
+        kernelFd: wire.kernelFd,
+      }),
+    );
+    const { staged, connection } = await stageTestVfsSuccessor(
+      parent.fs.connection,
+      tokens.map((token) => token.kernelFd),
+    );
+    staged.publish();
+    const childFs = new VfsRuntimeClient(connection.client);
+    const child = createWasiHarness({
+      fs: childFs,
+      disposeConn: () => {
+        childFs.dispose();
+        connection.dispose();
+      },
+    });
+    try {
+      installWorkerBindings(
+        {
+          ...createWorkerProcessTransport({ pid: 2, job: 1, cwd: "/" }),
+          bindings: plan.request.bindings,
+          resources: tokens.map((token, index) =>
+            structuredClone({ ...token, kernelFd: staged.kernelFds[index]! }),
+          ),
+        },
+        child.wasi.descriptors,
+        createFilesystemDescriptorCodec(childFs),
+      );
+      // Child fd 9 is parent fd 2 and child fd 2 is parent fd 9, each on the kernel slot of its
+      // own number, with the exact base and inheriting rights the parent's descriptor had.
+      for (const [fd, base, inheriting] of [
+        [9, twoBase, RIGHT_FD_READ],
+        [2, nineBase, RIGHT_FD_WRITE],
+      ] as const) {
+        const entry = child.wasi.descriptors.get(fd)!;
+        expect(descriptorKernelFd(entry)).toBe(fd);
+        expect(entry.rightsBase).toBe(base);
+        expect(entry.rightsInheriting).toBe(inheriting);
+        const { grant } = describeSlot(childFs.client, fd);
+        expect(grant.base).toBe(base);
+        expect(grant.inheriting).toBe(inheriting);
+      }
+      expect(child.readBytes(9, 3)).toEqual({ errno: 0, text: "TWO" });
+      expect(child.readBytes(2, 4)).toEqual({ errno: 0, text: "NINE" });
+      expect(child.writeBytes(9, "X").errno).toBe(ENOTCAPABLE);
     } finally {
       child.dispose();
     }
@@ -662,26 +749,29 @@ test("kernel fd limit (EMFILE) and thrown transport errors in dupTo leave descri
     const desc = h.wasi.descriptors.get(fd)!.description;
     const refsBefore = desc.references;
 
-    // A transport error from dupHandle inside dupTo must drop the description retain cleanly.
+    // A transport error from placeHandle inside dupTo must drop the description retain cleanly.
     const origDup = h.fs.descriptorControl.dupHandle;
-    h.fs.descriptorControl.dupHandle = () => {
+    const origPlace = h.fs.descriptorControl.placeHandle;
+    h.fs.descriptorControl.placeHandle = () => {
       throw new Error("simulated transport fault");
     };
     try {
       expect(() => h.wasi.descriptors.dupTo(fd, 50, false)).toThrow("simulated transport fault");
       expect(desc.references).toBe(refsBefore);
     } finally {
-      h.fs.descriptorControl.dupHandle = origDup;
+      h.fs.descriptorControl.placeHandle = origPlace;
     }
 
-    // Kernel EMFILE (-33) returned from dupHandle propagates cleanly from dupFrom and dupTo.
+    // Kernel EMFILE (-33) from dupHandle and placeHandle propagates cleanly from dupFrom and dupTo.
     h.fs.descriptorControl.dupHandle = () => -33;
+    h.fs.descriptorControl.placeHandle = () => -33;
     try {
       expect(h.wasi.descriptors.dupFrom(fd, 0, false)).toBe(-33);
       expect(h.wasi.descriptors.dupTo(fd, 50, false)).toBe(-33);
       expect(desc.references).toBe(refsBefore);
     } finally {
       h.fs.descriptorControl.dupHandle = origDup;
+      h.fs.descriptorControl.placeHandle = origPlace;
     }
 
     // Verify direct kernel EMFILE returns Errno.EMFILE (-33) cleanly when slot table fills.
@@ -697,10 +787,14 @@ test("kernel fd limit (EMFILE) and thrown transport errors in dupTo leave descri
         }
       }
       expect(h.wasi.descriptors.dup(fd)).toBe(-33);
-      expect(h.wasi.descriptors.dupTo(fd, 55, false)).toBe(-33);
+      // dup2 onto an open number replaces that slot, so a full table does not refuse it.
+      expect(opened).toContain(55);
+      expect(h.wasi.descriptors.dupTo(fd, 55, false)).toBe(55);
+      expect(desc.references).toBe(refsBefore + 1);
+      expect(h.wasi.descriptors.close(55)).toBe(true);
       expect(desc.references).toBe(refsBefore);
     } finally {
-      for (const extra of opened) h.fs.client.closeFdSync(extra);
+      for (const extra of opened) if (extra !== 55) h.fs.client.closeFdSync(extra);
     }
   });
 });
