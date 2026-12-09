@@ -1,9 +1,6 @@
 import { expect, test } from "bun:test";
 import type { Resource, Stream } from "../core/descriptors.ts";
 import { RIGHTS_ALL } from "../core/rights.ts";
-import { DeviceEndpoint } from "../core/slot-kind.ts";
-import { boundEndpointGrant } from "../vfs/kernel/endpoint-grant.ts";
-import { OfdResourceKind } from "../vfs/kernel/ofd-resource-kind.ts";
 import { compileThreadGuest } from "../thread/guest-module.ts";
 import { markStarted, readOutcome, claimOutcome, processOutcome } from "../proc/outcome.ts";
 import { guestFixture } from "./threads-guest-fixture.ts";
@@ -11,16 +8,11 @@ import { guestModule, i32, call, store } from "./threads-guest-module.ts";
 
 const rightsBase = 0xfedcba9876543210n;
 const rightsInheriting = 0x8123456789abcdefn;
-// A pipe end or host stream holds a kernel slot whose grant keeps only what its kind can serve.
-const requested = { base: rightsBase, inheriting: rightsInheriting };
-const pipeReadGrant = boundEndpointGrant(requested, {
-  kind: OfdResourceKind.PIPE_END,
-  direction: "read",
-});
-const hostStreamGrant = boundEndpointGrant(requested, {
-  kind: OfdResourceKind.DEVICE,
-  deviceKind: DeviceEndpoint.HOST_STREAM,
-});
+// A pipe end or host stream holds a kernel slot whose grant keeps only what its kind can serve:
+// `rightsBase` less path, seek, tell and rights above the WASI set, less `fd_write` for a read
+// end and plus `sock_accept` for a host stream. Neither passes on inheriting rights.
+const pipeReadGrant = { base: 0x1040_0010n, inheriting: 0n };
+const hostStreamGrant = { base: 0x3040_0010n, inheriting: 0n };
 const fileRightsBase = RIGHTS_ALL & 0x1a5a5a5an;
 const fileRightsInheriting = RIGHTS_ALL & 0x05a5a5a5n;
 const fdstatImport = { name: "fd_fdstat_get", params: [0x7f, 0x7f] };
