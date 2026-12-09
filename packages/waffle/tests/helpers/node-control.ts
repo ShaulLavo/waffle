@@ -9,9 +9,13 @@ const fixtures = join(import.meta.dir, "../fixtures");
 
 /**
  * Bundle the `control` fixture and its `worker` fixture for Node, run the control with the
- * worker's URL, and return its last JSON line. The timeout only catches a hang.
+ * worker's URL and `args`, and return its last JSON line. The timeout only catches a hang.
  */
-export async function runNodeControl(control: string, worker: string): Promise<unknown> {
+export async function runNodeControl(
+  control: string,
+  worker: string,
+  args: readonly string[] = [],
+): Promise<unknown> {
   const scratch = await mkdtemp(
     join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), `waffle-${control}-`),
   );
@@ -26,7 +30,9 @@ export async function runNodeControl(control: string, worker: string): Promise<u
     if (!build.success) throw new AggregateError(build.logs, `${control} fixture build failed`);
     const result = spawnSync(
       "node",
-      [join(scratch, `${control}.mjs`), pathToFileURL(join(scratch, `${worker}.mjs`)).href],
+      [join(scratch, `${control}.mjs`), pathToFileURL(join(scratch, `${worker}.mjs`)).href].concat(
+        args,
+      ),
       { encoding: "utf8", timeout: 30_000 },
     );
     expect(result.error).toBeUndefined();

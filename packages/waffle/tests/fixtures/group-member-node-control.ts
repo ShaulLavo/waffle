@@ -1,13 +1,18 @@
 import { once } from "node:events";
 import { Worker } from "node:worker_threads";
+import { nativeStopHandle } from "../../browser/process-broker/native-consumers.js";
 import { GroupOp, PAGE_BYTES } from "../../group/protocol.js";
 import { MemoryGroups } from "../../group/state.js";
 import type { LifetimeNodeRequest } from "./lifetime-node-worker.js";
 
 // A group member's Worker holds its lifetime locks, grows, and is stopped the way the broker stops
-// it. Node never grants the stopped thread's exit lock to the page and its re-check does not keep
-// Node alive, so the member's pages come back before the event loop drains only if the thread's
-// reported end prompts the proof.
+// it: by the Worker image ("lease") or, for an external root, by its bound native stop handle
+// ("native-stop"). Node's `query()` cannot show whether the member still runs, so its pages come
+// back only once what `terminate()` returned reached the lease and fulfilled.
+
+/** How the control stops the member. */
+const StopPath = { LEASE: "lease", NATIVE_STOP: "native-stop" } as const;
+const stopPath = process.argv[3];
 
 const groups = new MemoryGroups({ stackBytes: 64 * 1024, maximumPages: 16 });
 const leader = groups.admit(1, "d", "new");
@@ -23,13 +28,22 @@ if (!reply.held) throw new Error("the member did not hold its lifetime");
 const [page] = owner.request(lease, GroupOp.GROW, 2);
 const free = owner.snapshot().freeBytes;
 
-let terminated: Promise<number> | undefined;
-try {
-  terminated = worker.terminate();
-} finally {
-  lease.stopRequested(terminated);
+if (stopPath === StopPath.NATIVE_STOP) {
+  const handle = nativeStopHandle(
+    { terminate: () => worker.terminate().then(() => {}) },
+    undefined,
+  );
+  handle.bindGroup(lease);
+  await handle.terminate();
+} else {
+  let terminated: Promise<number> | undefined;
+  try {
+    terminated = worker.terminate();
+  } finally {
+    lease.stopRequested(terminated);
+  }
+  await terminated;
 }
-await terminated;
 lease.stopped();
 const stopped = owner.snapshot();
 

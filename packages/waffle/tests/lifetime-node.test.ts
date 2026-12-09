@@ -13,13 +13,18 @@ test("a running Worker is never reported exited under Node", async () => {
 }, 60_000);
 
 // A group member's stop passes what `terminate()` returned to its lease, so its pages return as
-// soon as the thread ended, not at a re-check that never comes before Node's event loop drains.
-test("a stopped group member's memory is reused under Node once its thread ended", async () => {
-  expect(await runNodeControl("group-member-node-control", "lifetime-node-worker")).toEqual({
-    quarantinedAtStop: 2,
-    exiting: 0,
-    quarantinedBytes: 0,
-    returnedPages: 2,
-    grewPage: true,
-  });
-}, 60_000);
+// soon as the thread ended. Without that report Node's thread-scoped `query()` can never prove the
+// exit, and the pages would stay withheld.
+for (const stopPath of ["lease", "native-stop"]) {
+  test(`a stopped group member's memory is reused under Node (${stopPath})`, async () => {
+    expect(
+      await runNodeControl("group-member-node-control", "lifetime-node-worker", [stopPath]),
+    ).toEqual({
+      quarantinedAtStop: 2,
+      exiting: 0,
+      quarantinedBytes: 0,
+      returnedPages: 2,
+      grewPage: true,
+    });
+  }, 60_000);
+}

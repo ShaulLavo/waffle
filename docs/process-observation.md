@@ -57,7 +57,7 @@ const stop = processes.captureRootStop(pid, () => worker.terminate());
 ```
 
 The bootstrap request carries `observation` alongside the original outcome.
-`stop` is idempotent and remains valid after logical root retirement. It invokes
+`stop` is idempotent and remains valid after logical root retirement. On Node, a root's memory group takes the promise `stop` returns as the report that the root's thread ended, so return the Worker's `terminate()` promise or one that settles after it. It invokes
 its captured native consumer, not a fresh PID lookup. The owner must capture an
 accepted asynchronous acquisition before it can race shutdown. A controller's
 captured `stop` hook remains part of that inventory. After directly terminating that

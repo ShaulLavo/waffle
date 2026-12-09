@@ -156,7 +156,7 @@ export class GroupMembership {
     } catch (error) {
       // No bootstrap request escaped, so no external agent can hold this incarnation.
       bootstrap?.request.port.close();
-      lease?.stopped();
+      lease?.unpublished();
       ticket.abort();
       throw error;
     }

@@ -12,27 +12,27 @@ export function lifetimeLocks(): LockManager | undefined {
 
 const ignoreFailedStop = (): void => {};
 
-interface HostGlobals {
-  readonly Bun?: unknown;
-  readonly process?: { readonly versions?: { readonly node?: unknown } };
+/** How Node's `navigator.userAgent` starts. Browsers, Electron renderers and Bun report their own. */
+const NODE_USER_AGENT = "Node.js/";
+
+interface HostNavigator {
+  readonly locks?: LockManager;
+  readonly userAgent?: unknown;
 }
 
 /**
- * Node's lock manager answers `query()` with the calling thread's locks only (`LockManager::Query`
- * in `src/node_locks.cc` keeps the caller's environment), where browsers report the whole origin.
- * Bun reports a Node version too but has no Web Locks.
- */
-const nodeLocks = (() => {
-  const host = globalThis as HostGlobals;
-  return typeof host.process?.versions?.node === "string" && host.Bun === undefined;
-})();
-
-/**
  * Whether `query()` on `locks` leaves out other threads' requests, so a snapshot without the
- * agent's requests proves nothing about its thread.
+ * agent's requests proves nothing about its thread. Node's lock manager answers with the calling
+ * thread's locks only (`LockManager::Query` in `src/node_locks.cc` keeps the caller's
+ * environment), where browsers report the whole origin. The test is on the navigator that owns the
+ * lock manager, not on `process`: an Electron renderer has Node's `process` and Chromium's locks.
  */
 function queryIsThreadScoped(locks: LockManager): boolean {
-  return nodeLocks && locks === lifetimeLocks();
+  const navigator = (globalThis as { navigator?: HostNavigator }).navigator;
+  const agent = navigator?.userAgent;
+  return (
+    locks === navigator?.locks && typeof agent === "string" && agent.startsWith(NODE_USER_AGENT)
+  );
 }
 
 /** What the owner sends one member incarnation: the exit lock to hold and the anchors to queue on. */
