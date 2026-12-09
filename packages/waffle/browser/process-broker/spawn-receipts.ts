@@ -40,6 +40,7 @@ import type { VfsIdentity as FilesystemIdentity } from "../../vfs/runtime-bridge
 import { RollbackError } from "../rollback-error.js";
 import type { ProcessFilesystem, StagedSuccessor } from "./contracts.js";
 import type { ThreadParkHold } from "./thread-park.js";
+import { ResourceKind } from "../../proc/owner/resource-kind.js";
 
 export interface SpawnReceiptsHost {
   readonly filesystem: ProcessFilesystem;
@@ -162,7 +163,8 @@ type Received = SpawnReceived | PresetReceived;
 
 function plainTokens(committed: readonly CommittedResource[]): unknown[] {
   const tokens: unknown[] = [];
-  for (const resource of committed) if (resource.kind === "plain") tokens.push(resource.token);
+  for (const resource of committed)
+    if (resource.kind === ResourceKind.PLAIN) tokens.push(resource.token);
   return tokens;
 }
 
@@ -485,7 +487,7 @@ export class SpawnReceipts {
     }
     const joined = this.host.join(payload);
     joined.catch(() => {});
-    if (entry.committed.some((resource) => resource.kind === "plain-attached")) {
+    if (entry.committed.some((resource) => resource.kind === ResourceKind.PLAIN_ATTACHED)) {
       const attachment = await joined.catch(() => undefined);
       this.collectPlainTokens(entry, attachment);
     }
@@ -587,7 +589,9 @@ export class SpawnReceipts {
     // A stopped command refuses the child before either settles; its cleanup joins the attach.
     const joined = this.host.join(payload);
     joined.catch(() => {});
-    const hasPlainAttached = entry.committed.some((resource) => resource.kind === "plain-attached");
+    const hasPlainAttached = entry.committed.some(
+      (resource) => resource.kind === ResourceKind.PLAIN_ATTACHED,
+    );
     const collectJoinedPlain = () =>
       bound || !hasPlainAttached
         ? Promise.resolve()
@@ -677,9 +681,9 @@ export class SpawnReceipts {
     const entries = attachment?.entries;
     if (!Array.isArray(entries)) return;
     for (let index = 0; index < entry.committed.length; index++) {
-      if (entry.committed[index]?.kind !== "plain-attached") continue;
+      if (entry.committed[index]?.kind !== ResourceKind.PLAIN_ATTACHED) continue;
       const item = entries[index];
-      if (item?.kind === "plain") entry.payload.transport.resources.push(item.token);
+      if (item?.kind === ResourceKind.PLAIN) entry.payload.transport.resources.push(item.token);
     }
   }
 

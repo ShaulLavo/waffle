@@ -16,6 +16,7 @@ import { NodeKinds } from "../../core/node-kinds.js";
 import { OpenAccess } from "../../core/open-access.js";
 import { SyntheticKind } from "../../core/synthetic-names.js";
 import { StageActionKind } from "../../vfs/kernel/stage-action-kind.js";
+import { ResourceKind } from "./resource-kind.js";
 
 const MAX_WIRE_FD = 0x7fff_ffff;
 const MAX_STAGE_RIGHTS = 0xffff_ffff_ffff_ffffn;
@@ -75,8 +76,8 @@ function checkedOptionalSlotIncarnation(value: unknown): number | undefined {
 }
 
 function checkedTtyResource(
-  resource: Extract<WireResource, { readonly kind: "tty" }>,
-): Extract<WireResource, { readonly kind: "tty" }> {
+  resource: Extract<WireResource, { readonly kind: typeof ResourceKind.TTY }>,
+): Extract<WireResource, { readonly kind: typeof ResourceKind.TTY }> {
   if (
     (resource.role !== "master" && resource.role !== "slave") ||
     (resource.viaCtty !== undefined &&
@@ -94,7 +95,7 @@ function checkedTtyResource(
   )
     throw malformed();
   return {
-    kind: "tty",
+    kind: ResourceKind.TTY,
     slot: resource.slot,
     generation: resource.generation,
     endpointId: resource.endpointId,
@@ -108,7 +109,7 @@ function checkedResource(value: unknown): WireResource {
   const resource = value as WireResource;
   if (!resource || typeof resource !== "object") throw malformed();
   switch (resource.kind) {
-    case "vfs": {
+    case ResourceKind.VFS: {
       if (
         (resource.resource !== NodeKinds.FILE && resource.resource !== NodeKinds.DIRECTORY) ||
         !Number.isSafeInteger(resource.kernelFd) ||
@@ -117,7 +118,7 @@ function checkedResource(value: unknown): WireResource {
         throw malformed();
       const slotIncarnation = checkedOptionalSlotIncarnation(resource.slotIncarnation);
       return {
-        kind: "vfs",
+        kind: ResourceKind.VFS,
         resource: resource.resource,
         kernelFd: resource.kernelFd,
         ...(slotIncarnation !== undefined ? { slotIncarnation } : {}),
@@ -134,7 +135,7 @@ function checkedResource(value: unknown): WireResource {
     }
     case NodeKinds.PIPE:
       return { kind: NodeKinds.PIPE, ...checkedPipe(resource) };
-    case "tty":
+    case ResourceKind.TTY:
       return checkedTtyResource(resource);
     case SyntheticKind.MACHINE_ID_FILE:
       if (typeof resource.machineId !== "string" || !Number.isInteger(resource.fdflags))
@@ -144,17 +145,17 @@ function checkedResource(value: unknown): WireResource {
         machineId: resource.machineId,
         fdflags: resource.fdflags,
       };
-    case "plain":
-      return { kind: "plain", token: resource.token };
-    case "plain-attached":
-      return { kind: "plain-attached" };
-    case "untransferable":
+    case ResourceKind.PLAIN:
+      return { kind: ResourceKind.PLAIN, token: resource.token };
+    case ResourceKind.PLAIN_ATTACHED:
+      return { kind: ResourceKind.PLAIN_ATTACHED };
+    case ResourceKind.UNTRANSFERABLE:
       if (
         resource.reason !== UntransferableReason.DROPPED &&
         resource.reason !== UntransferableReason.SOCKET
       )
         throw malformed();
-      return { kind: "untransferable", reason: resource.reason };
+      return { kind: ResourceKind.UNTRANSFERABLE, reason: resource.reason };
     default:
       throw malformed();
   }
