@@ -359,6 +359,7 @@ export function checkedRequest(raw: unknown): OwnerSpawnRequest {
     ...(request.cgroup === undefined ? {} : { cgroup: request.cgroup }),
     bindings: copiedArray(request.bindings, (binding) => checkedBinding(binding, resources.length)),
     resources,
+    // oxlint-disable-next-line typescript/no-unnecessary-boolean-literal-compare -- The request crossed a message boundary; only the literal `true` enables launch data.
     launchData: request.launchData === true,
     ...(exactDescriptors ? { exactDescriptors: true } : {}),
     ...(observeStart ? { observeStart: true } : {}),

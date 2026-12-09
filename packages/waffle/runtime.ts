@@ -988,6 +988,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
         module: sourceModule(source, program.onLoad),
       });
     }
+    // oxlint-disable-next-line typescript/no-unnecessary-boolean-literal-compare -- Validates untyped runtime input: only the literal `true` passes, not any truthy value.
     if (program.cooperative !== true)
       throw new TypeError("Compiled modules require cooperative: true");
     if (!(module instanceof WebAssembly.Module) && typeof module !== "function")

@@ -488,7 +488,7 @@ export class WorkerProcessBroker {
     releaseDirectoryStampUnit(stamp);
     let autoReaped = false;
     try {
-      autoReaped = (await this.confirmDirectory(handle, false)) === true;
+      autoReaped = await this.confirmDirectory(handle, false);
     } catch (error) {
       if (!isCollectedProcess(error)) throw error;
     }

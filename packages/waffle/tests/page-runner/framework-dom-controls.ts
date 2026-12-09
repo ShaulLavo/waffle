@@ -280,7 +280,7 @@ async function invalidateDOM(state: DOMState): Promise<void> {
     const target = mode === "operation-tester-pagehide" ? frame.contentWindow : window;
     if (target?.__waffleFramework?.snapshot().valid !== false)
       throw new Error("Retained document invalidation was not latched");
-    if (target?.__waffleFramework?.snapshot().valid !== false)
+    if (target?.__waffleFramework?.snapshot().valid)
       throw new Error("Same-object observation revived authority");
   }, state.mode);
   state.operations.push("permanent-invalidation-observed");

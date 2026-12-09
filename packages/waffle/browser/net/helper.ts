@@ -1255,6 +1255,7 @@ function snapshotRequest(req: NetRequest): NetRequest {
         id,
         reply: req.reply,
         path: req.path,
+        // oxlint-disable-next-line typescript/no-unnecessary-boolean-literal-compare -- The request crossed a message boundary; only the literal `false` turns unlinking off.
         unlinkOnClose: req.unlinkOnClose !== false,
       };
     case NetRequestType.UNIX_CONNECT:

@@ -713,7 +713,7 @@ function openResolvedPath(
       fdflags,
       rightsBase,
       fdOut,
-      path.trailingSlash === true,
+      path.trailingSlash,
       noctty,
     );
   }
