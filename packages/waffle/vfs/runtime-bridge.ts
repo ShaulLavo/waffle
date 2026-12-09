@@ -45,7 +45,7 @@ import {
   wakeWatchWaiters,
   IdentityCounter,
 } from "./transport/lane-layout.js";
-import { ROOT_CALLER, type CallerContext } from "./types.js";
+import { ROOT_CALLER, type CallerContext, StorageBackend } from "./types.js";
 import { VfsWasiFileSystem } from "./wasi/adapter.js";
 export { wasiErrnoFromError as fsErrno } from "./wasi/errno-map.js";
 import { UnsupportedFormatError } from "./worker/protocol.js";
@@ -116,12 +116,15 @@ export class DurableWriteError extends Error {
   }
 }
 
-export type RuntimeStartupStage =
-  | "opening"
-  | "lock-acquired"
-  | "storage-ready"
-  | "ready"
-  | "failed";
+/** Where a filesystem startup is, as reported to a `RuntimeStartupObserver`. */
+export const RuntimeStartupStage = {
+  Opening: "opening",
+  LockAcquired: "lock-acquired",
+  StorageReady: "storage-ready",
+  Ready: "ready",
+  Failed: "failed",
+} as const;
+export type RuntimeStartupStage = (typeof RuntimeStartupStage)[keyof typeof RuntimeStartupStage];
 
 export type RuntimeStartupObserver = (stage: RuntimeStartupStage, detail?: unknown) => void;
 
@@ -454,7 +457,7 @@ export function getVfsDescriptor(
 ): VfsDescriptor {
   return Object.freeze({
     implementation: `waffle-vfs-${storage}`,
-    persistent: storage !== "memory",
+    persistent: storage !== StorageBackend.MEMORY,
     storage,
   });
 }

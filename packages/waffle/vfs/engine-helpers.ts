@@ -33,6 +33,7 @@ import {
 import type { MutationWatchEvent, VfsWatchManager } from "./watch.js";
 import { NodeKinds } from "../core/node-kinds.js";
 import { OpenAccess } from "../core/open-access.js";
+import { TtyDeviceKind } from "../core/filesystem.js";
 
 /** Minimal structural mount view used by pure mount-tree walk helpers. */
 export interface WalkableMountNode {
@@ -131,7 +132,7 @@ export interface WasiEngineHost {
   releaseMountRef(mountId: MountId): Promise<void>;
   createOfd(
     mount: MountNode,
-    inode: InodeId,
+    inode: InodeRecord,
     options: OpenOptions,
     caller: CallerContext,
   ): VfsOpenFile;
@@ -346,6 +347,7 @@ export function buildSharedOfdState(params: {
   readonly driver: FilesystemDriver;
   readonly flags: MountFlags;
   readonly inode: InodeId;
+  readonly directory: boolean;
   readonly options: OpenOptions;
 }): SharedOfdState {
   return {
@@ -358,6 +360,7 @@ export function buildSharedOfdState(params: {
     },
     inode: params.inode,
     access: params.options.access,
+    directory: params.directory,
     append: Boolean(params.options.append),
     syncOnWrite: Boolean(params.options.sync),
     offset: 0n,
@@ -717,7 +720,11 @@ export function validateOpenTarget(params: {
 }
 
 function isTtyDeviceId(deviceId: string | undefined): boolean {
-  return deviceId === "ptmx" || deviceId === "tty" || (deviceId?.startsWith("pts:") ?? false);
+  return (
+    deviceId === TtyDeviceKind.PTMX ||
+    deviceId === TtyDeviceKind.TTY ||
+    (deviceId?.startsWith("pts:") ?? false)
+  );
 }
 
 /** Atomically retain an open directory pin for `openRoot`, verify liveness, and capture entry anchors. */

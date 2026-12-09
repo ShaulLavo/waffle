@@ -1190,10 +1190,6 @@ export class ProcessImages {
       this.stopSafely(child);
       return;
     }
-    if (selected?.kind === "signaled" && data.type !== "exit" && data.type !== "error") {
-      options.onMessage?.(data, context);
-      return;
-    }
     if (data.type !== "exit" && data.type !== "error") {
       options.onMessage?.(data, context);
       return;

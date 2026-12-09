@@ -3,6 +3,8 @@ import { allocateSharedControl } from "../memory/control.ts";
 import { requireBootstrapClaim, type BootstrapClaimed } from "../core/control/bootstrap-claim.ts";
 import { startFailureName, startFailureErrno } from "./start-errno.ts";
 import {
+  ProcessExitKind,
+  ProcessWaitStateKind,
   ProcessErrno,
   ProcessError,
   Signal,
@@ -155,7 +157,7 @@ function settleUnavailableDiagnostic(word: OutcomeWord): void {
 }
 /** Null means the winning producer is still copying its diagnostic. */
 export function readStartDiagnostic(word: OutcomeWord): string | null {
-  if (readOutcome(word)?.kind !== "start-failed") return "";
+  if (readOutcome(word)?.kind !== ProcessExitKind.START_FAILED) return "";
   const cells = diagnosticCells(word);
   if (!cells) return "";
   const published = controlLoad(cells);
@@ -223,21 +225,25 @@ export function reviveOutcome(source: OutcomeTransfer): OutcomeWord {
 }
 export function processOutcome(result: Pick<ProcessExit, "kind" | "code">): ProcessExit {
   const { kind, code } = result;
-  if (kind === "start-failed")
+  if (kind === ProcessExitKind.START_FAILED)
     return objectFreeze({ kind, code, error: startFailureName(code), status: null });
-  return objectFreeze({ kind, code, status: kind === "signaled" ? 128 + code : code });
+  return objectFreeze({
+    kind,
+    code,
+    status: kind === ProcessExitKind.SIGNALED ? 128 + code : code,
+  });
 }
 export function decodeOutcome(encoded: bigint): ProcessExit {
   const tag = encoded & 3n;
   if (tag === 0n) throw new ProcessError(ProcessErrno.SRCH, "outcome incarnation changed");
   if (tag === 2n) {
     return processOutcome({
-      kind: "signaled",
+      kind: ProcessExitKind.SIGNALED,
       code: NumberConstructor((encoded >> 3n) & SIGNAL_CODE_MASK),
     });
   }
   return processOutcome({
-    kind: tag === 1n ? "exited" : "start-failed",
+    kind: tag === 1n ? ProcessExitKind.EXITED : ProcessExitKind.START_FAILED,
     code: NumberConstructor(encoded >> 3n),
   });
 }
@@ -271,7 +277,9 @@ export function startStatus(word: OutcomeWord): number {
   if (encoded & STARTED) return 0;
   if ((encoded & 3n) === 0n) return -ProcessErrno.AGAIN;
   const result = decodeOutcome(encoded);
-  return result.kind === "start-failed" ? startFailureErrno(result.error) : -ProcessErrno.CANCELED;
+  return result.kind === ProcessExitKind.START_FAILED
+    ? startFailureErrno(result.error)
+    : -ProcessErrno.CANCELED;
 }
 /** Commit executable entry against the same atomic winner as kill and startup failure.
  * The caller publishes its common wake after success, immediately before entering guest code.
@@ -287,8 +295,8 @@ export function markStarted(word: OutcomeWord): boolean {
   }
 }
 function outcomeTag(kind: ProcessExit["kind"]): bigint {
-  if (kind === "exited") return 1n;
-  return kind === "signaled" ? 2n : 3n;
+  if (kind === ProcessExitKind.EXITED) return 1n;
+  return kind === ProcessExitKind.SIGNALED ? 2n : 3n;
 }
 /** A stale producer can only CAS its captured running sentinel, not a new occupant's.
  * STARTED is sticky, but never itself a terminal result. onClaim only runs for this
@@ -302,21 +310,22 @@ export function claimOutcome(
 ): ProcessExit {
   if (!numberIsSafeInteger(result.code))
     throw new RangeError("process outcome code must be a safe integer");
-  if (result.kind === "start-failed") startFailureName(result.code);
-  if (result.kind === "signaled" && (result.code < 0 || result.code > 255))
+  if (result.kind === ProcessExitKind.START_FAILED) startFailureName(result.code);
+  if (result.kind === ProcessExitKind.SIGNALED && (result.code < 0 || result.code > 255))
     throw new RangeError("process signal outcome code must be between 0 and 255");
-  const scopeBit = result.kind === "signaled" && localSignal ? SIGNAL_SCOPE_LOCAL : 0n;
+  const scopeBit =
+    result.kind === ProcessExitKind.SIGNALED && localSignal ? SIGNAL_SCOPE_LOCAL : 0n;
   const value = (BigIntConstructor(result.code) << 3n) | outcomeTag(result.kind) | scopeBit;
   for (;;) {
     const previous = load(word);
     if ((previous & 3n) !== 0n) return decodeOutcome(previous);
-    if (result.kind === "start-failed" && previous & STARTED)
+    if (result.kind === ProcessExitKind.START_FAILED && previous & STARTED)
       throw new ProcessError(ProcessErrno.INVAL, "startup failure after executable entry");
     const encoded = value | (previous & STARTED);
     const observed = atomicsCompareExchange(cells(word), 0, previous, encoded);
     if (isInstance(word, OutcomeCell)) word.check();
     if (observed !== previous) continue;
-    if (result.kind === "start-failed") publishDiagnostic(word, diagnostic ?? "");
+    if (result.kind === ProcessExitKind.START_FAILED) publishDiagnostic(word, diagnostic ?? "");
     onClaim?.();
     return decodeOutcome(encoded);
   }
@@ -372,7 +381,9 @@ function tryClaimWaitStop(
   const next = previous & ~OUTCOME_STOP_SIG_MASK;
   const observed = atomicsCompareExchange(cells(word), 0, previous, next);
   if (isInstance(word, OutcomeCell)) word.check();
-  return observed === previous ? objectFreeze({ kind: "stopped", code: stopSig }) : null;
+  return observed === previous
+    ? objectFreeze({ kind: ProcessWaitStateKind.STOPPED, code: stopSig })
+    : null;
 }
 function tryClaimWaitCont(
   word: OutcomeWord,
@@ -382,7 +393,9 @@ function tryClaimWaitCont(
   const next = previous & ~OUTCOME_CONT_EVENT;
   const observed = atomicsCompareExchange(cells(word), 0, previous, next);
   if (isInstance(word, OutcomeCell)) word.check();
-  return observed === previous ? objectFreeze({ kind: "continued", code: Signal.SIGCONT }) : null;
+  return observed === previous
+    ? objectFreeze({ kind: ProcessWaitStateKind.CONTINUED, code: Signal.SIGCONT })
+    : null;
 }
 /** Non-consuming generation-checked peek for WUNTRACED or WCONTINUED (`WNOWAIT`). */
 export function peekWaitEvent(word: OutcomeWord, flags: number): ProcessWaitStateEvent | null {
@@ -392,10 +405,10 @@ export function peekWaitEvent(word: OutcomeWord, flags: number): ProcessWaitStat
   if ((previous & 3n) !== 0n) return null;
   if ((checked & WaitFlag.UNTRACED) !== 0) {
     const stopSig = NumberConstructor((previous & OUTCOME_STOP_SIG_MASK) >> OUTCOME_STOP_SIG_SHIFT);
-    if (stopSig !== 0) return objectFreeze({ kind: "stopped", code: stopSig });
+    if (stopSig !== 0) return objectFreeze({ kind: ProcessWaitStateKind.STOPPED, code: stopSig });
   }
   if ((checked & WaitFlag.CONTINUED) !== 0 && (previous & OUTCOME_CONT_EVENT) !== 0n) {
-    return objectFreeze({ kind: "continued", code: Signal.SIGCONT });
+    return objectFreeze({ kind: ProcessWaitStateKind.CONTINUED, code: Signal.SIGCONT });
   }
   return null;
 }
@@ -422,6 +435,6 @@ export function claimWaitEvent(word: OutcomeWord, flags: number): ProcessWaitSta
 }
 /** The POSIX wait status of a settled process: a start failure is 127 (not found) or 126. */
 export function waitStatus(result: ProcessExit): number {
-  if (result.kind !== "start-failed") return result.status;
+  if (result.kind !== ProcessExitKind.START_FAILED) return result.status;
   return result.error === ErrnoName.ENOENT ? 127 : 126;
 }

@@ -70,7 +70,7 @@ async function execute(request: StartFailureIntrinsicsRequest): Promise<void> {
     {
       setup({ fs }) {
         fs.preopen = () => 1;
-        fs.retain = () => {};
+        fs.retain = (handle) => handle;
         fs.release = () => {};
       },
       instantiated() {

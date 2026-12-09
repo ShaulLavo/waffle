@@ -1,4 +1,8 @@
-import type { AttachmentPortMessage, SpawnAttachment } from "../../proc/owner/attachment.js";
+import {
+  AttachmentPortType,
+  type AttachmentPortMessage,
+  type SpawnAttachment,
+} from "../../proc/owner/attachment.js";
 import type { PipeNoticeDisposition } from "../../proc/owner/service.js";
 import { ProcessErrno, ProcessError } from "../../proc/types.js";
 
@@ -127,14 +131,18 @@ export class AttachmentJoins {
   }
 
   private message(join: Join, message: AttachmentPortMessage): void {
-    if (message?.type === "pipe") return this.pipe(join, message.handle);
-    if (message?.type !== "attach" && message?.type !== "withdrawn") return;
+    if (message?.type === AttachmentPortType.PIPE) return this.pipe(join, message.handle);
+    if (
+      message?.type !== AttachmentPortType.ATTACH &&
+      message?.type !== AttachmentPortType.WITHDRAWN
+    )
+      return;
     if (join.state === "violated") return;
     const id = message.id;
     if (!Number.isSafeInteger(id) || id < 1) return this.violate(join);
     // The port has passed a waiting payload's id without its attachment.
     for (const waiting of join.waiting.keys()) if (waiting < id) return this.violate(join);
-    if (message.type === "withdrawn") {
+    if (message.type === AttachmentPortType.WITHDRAWN) {
       if (id < join.portThrough) return this.violate(join);
       join.portThrough = id;
       join.stored.delete(id);

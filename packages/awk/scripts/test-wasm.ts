@@ -4,6 +4,7 @@ import { dirname, resolve } from "node:path";
 import { awkCases, unsupportedCases, type AwkCase } from "../tests/awk-cases.ts";
 import { runEvaluator } from "../tests/evaluator-command.ts";
 import { readOracle } from "../tests/record-awk-oracle.ts";
+import { scratchRoot } from "./build-config.ts";
 
 const guest = resolve(import.meta.dirname, "../dist/awk.wasm");
 const commandHarness = resolve(import.meta.dirname, "../../../tools/program-wasi-command.ts");
@@ -23,9 +24,7 @@ function writeTree(base: string, files: Readonly<Record<string, string>>): void 
 }
 
 function execute(fixture: AwkCase, options: RunOptions = {}) {
-  const root = mkdtempSync(
-    resolve(process.env.AWK_SCRATCH_ROOT ?? "/work/tmp", "waffle-awk-harness-"),
-  );
+  const root = mkdtempSync(resolve(scratchRoot(), "waffle-awk-harness-"));
   const cwd = fixture.cwd ?? "/awk-work";
   const workDir = resolve(root, cwd.slice(1));
   try {

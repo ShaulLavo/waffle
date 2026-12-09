@@ -21,6 +21,7 @@ import type { TtyRole } from "../tty/table.js";
 import { ProcessErrno, ProcessError } from "../types.js";
 import { NodeKinds } from "../../core/node-kinds.js";
 import { SyntheticKind } from "../../core/synthetic-names.js";
+import { ResourceKind } from "./resource-kind.js";
 
 /**
  * A spawn's descriptors split in two. The request names each one as plain data, so it holds no
@@ -38,23 +39,27 @@ export interface WirePipe {
 }
 
 /** Why an exact-spawn descriptor slot cannot be transferred to the child if it survives. */
-export const UntransferableReason = {
+export const UntransferableReason = objectFreeze({
   SOCKET: "socket",
   DROPPED: "dropped",
-} as const;
+} as const);
 export type UntransferableReason = (typeof UntransferableReason)[keyof typeof UntransferableReason];
 
 export type WireResource =
   | {
-      readonly kind: "vfs";
+      readonly kind: typeof ResourceKind.VFS;
       readonly resource: "file" | "directory";
       readonly kernelFd: number;
       readonly slotIncarnation?: number;
     }
-  | { readonly kind: "socket"; readonly kernelFd: number; readonly slotIncarnation?: number }
-  | ({ readonly kind: "pipe" } & WirePipe)
   | {
-      readonly kind: "tty";
+      readonly kind: typeof ResourceKind.SOCKET;
+      readonly kernelFd: number;
+      readonly slotIncarnation?: number;
+    }
+  | ({ readonly kind: typeof ResourceKind.PIPE } & WirePipe)
+  | {
+      readonly kind: typeof ResourceKind.TTY;
       readonly slot: number;
       readonly generation: number;
       readonly endpointId: number;
@@ -62,28 +67,40 @@ export type WireResource =
       readonly viaCtty?: boolean;
       readonly hostTerminalSlave?: boolean;
     }
-  | { readonly kind: "machine-id-file"; readonly machineId: string; readonly fdflags: number }
+  | {
+      readonly kind: typeof ResourceKind.MACHINE_ID_FILE;
+      readonly machineId: string;
+      readonly fdflags: number;
+    }
   /** A description with no shared state, such as a terminal or the null device. */
-  | { readonly kind: "plain"; readonly token: unknown }
+  | { readonly kind: typeof ResourceKind.PLAIN; readonly token: unknown }
   /** A cloneable opaque token carried in the request's launch attachment. */
-  | { readonly kind: "plain-attached" }
+  | { readonly kind: typeof ResourceKind.PLAIN_ATTACHED }
   /** A placeholder for a slot kept only through ordered file actions (never transferred). */
-  | { readonly kind: "untransferable"; readonly reason: UntransferableReason };
+  | { readonly kind: typeof ResourceKind.UNTRANSFERABLE; readonly reason: UntransferableReason };
 
 /** A wire resource after the owner's turn: the child's reservations and cloned kernel fds. */
 export type CommittedResource =
-  | { readonly kind: "vfs"; readonly resource: "file" | "directory"; readonly kernelFd: number }
-  | { readonly kind: "socket"; readonly kernelFd: number }
   | {
-      readonly kind: "vfs-staged";
+      readonly kind: typeof ResourceKind.VFS;
+      readonly resource: "file" | "directory";
+      readonly kernelFd: number;
+    }
+  | { readonly kind: typeof ResourceKind.SOCKET; readonly kernelFd: number }
+  | {
+      readonly kind: typeof ResourceKind.VFS_STAGED;
       readonly resource: "file" | "directory" | "socket";
       readonly kernelFd: number;
     }
-  | { readonly kind: "null-device-staged"; readonly fdflags: number }
-  | { readonly kind: "machine-id-staged"; readonly machineId: string; readonly fdflags: number }
-  | { readonly kind: "pipe"; readonly reservation: PipeReservation }
+  | { readonly kind: typeof ResourceKind.NULL_DEVICE_STAGED; readonly fdflags: number }
   | {
-      readonly kind: "tty";
+      readonly kind: typeof ResourceKind.MACHINE_ID_STAGED;
+      readonly machineId: string;
+      readonly fdflags: number;
+    }
+  | { readonly kind: typeof ResourceKind.PIPE; readonly reservation: PipeReservation }
+  | {
+      readonly kind: typeof ResourceKind.TTY;
       readonly transferId: number;
       readonly slot: number;
       readonly generation: number;
@@ -91,20 +108,28 @@ export type CommittedResource =
       readonly role: TtyRole;
       readonly viaCtty?: boolean;
     }
-  | { readonly kind: "machine-id-file"; readonly machineId: string; readonly fdflags: number }
-  | { readonly kind: "plain"; readonly token: unknown }
-  | { readonly kind: "plain-attached" }
-  | { readonly kind: "untransferable"; readonly reason: UntransferableReason }
+  | {
+      readonly kind: typeof ResourceKind.MACHINE_ID_FILE;
+      readonly machineId: string;
+      readonly fdflags: number;
+    }
+  | { readonly kind: typeof ResourceKind.PLAIN; readonly token: unknown }
+  | { readonly kind: typeof ResourceKind.PLAIN_ATTACHED }
+  | { readonly kind: typeof ResourceKind.UNTRANSFERABLE; readonly reason: UntransferableReason }
   /** Original resource slot dropped by close-on-exec or file actions; consumes its attachment entry. */
-  | { readonly kind: "dropped" };
+  | { readonly kind: typeof ResourceKind.DROPPED };
 
 /** The shared part of one description, by the same reference index as the request. */
 export type AttachmentEntry =
-  | { readonly kind: "vfs"; readonly fdflags?: number; readonly ofd?: SharedArrayBuffer }
-  | { readonly kind: "pipe"; readonly fdflags: SharedArrayBuffer }
-  | { readonly kind: "tty"; readonly fdflags: SharedArrayBuffer }
-  | { readonly kind: "machine-id-file"; readonly offset: SharedArrayBuffer }
-  | { readonly kind: "plain"; readonly token: unknown };
+  | {
+      readonly kind: typeof ResourceKind.VFS;
+      readonly fdflags?: number;
+      readonly ofd?: SharedArrayBuffer;
+    }
+  | { readonly kind: typeof ResourceKind.PIPE; readonly fdflags: SharedArrayBuffer }
+  | { readonly kind: typeof ResourceKind.TTY; readonly fdflags: SharedArrayBuffer }
+  | { readonly kind: typeof ResourceKind.MACHINE_ID_FILE; readonly offset: SharedArrayBuffer }
+  | { readonly kind: typeof ResourceKind.PLAIN; readonly token: unknown };
 
 export interface SpawnAttachment {
   /** One per request resource; null where the description shares nothing. */
@@ -113,11 +138,22 @@ export interface SpawnAttachment {
   readonly data?: Record<string, unknown>;
 }
 
+/** The `type` of each message on an image's attachment port. */
+export const AttachmentPortType = objectFreeze({
+  ATTACH: "attach",
+  WITHDRAWN: "withdrawn",
+  PIPE: "pipe",
+});
+
 /** Guest to page, on the image's attachment port, in the order the guest posted them. */
 export type AttachmentPortMessage =
-  | { readonly type: "attach"; readonly id: number; readonly attachment: SpawnAttachment }
-  | { readonly type: "withdrawn"; readonly id: number }
-  | { readonly type: "pipe"; readonly handle: unknown };
+  | {
+      readonly type: typeof AttachmentPortType.ATTACH;
+      readonly id: number;
+      readonly attachment: SpawnAttachment;
+    }
+  | { readonly type: typeof AttachmentPortType.WITHDRAWN; readonly id: number }
+  | { readonly type: typeof AttachmentPortType.PIPE; readonly handle: unknown };
 
 /** The guest's end of its image's attachment port. */
 export class OwnerAttachmentPort {
@@ -126,17 +162,17 @@ export class OwnerAttachmentPort {
     private readonly announce: () => void,
   ) {}
   postAttach(id: number, attachment: SpawnAttachment): void {
-    this.port.postMessage({ type: "attach", id, attachment });
+    this.port.postMessage({ type: AttachmentPortType.ATTACH, id, attachment });
   }
   postWithdrawn(id: number): void {
-    this.port.postMessage({ type: "withdrawn", id });
+    this.port.postMessage({ type: AttachmentPortType.WITHDRAWN, id });
   }
   /**
    * Post a new pipe's notice, then count it. A stop between the two leaves a posted notice
    * that was never counted, never a count with no notice behind it.
    */
   postPipe(handle: PipeEndpointHandle): void {
-    this.port.postMessage({ type: "pipe", handle });
+    this.port.postMessage({ type: AttachmentPortType.PIPE, handle });
     this.announce();
   }
 }
@@ -150,9 +186,9 @@ export function requestNeedsAttachment(request: {
   for (let index = 0; index < request.resources.length; index++) {
     const resource = request.resources[index] as { readonly kind?: unknown } | null;
     if (
-      resource?.kind !== "plain" &&
+      resource?.kind !== ResourceKind.PLAIN &&
       resource?.kind !== NodeKinds.SOCKET &&
-      resource?.kind !== "untransferable"
+      resource?.kind !== ResourceKind.UNTRANSFERABLE
     )
       return true;
   }
@@ -258,7 +294,7 @@ function isSharedBuiltInKind(kind: unknown): boolean {
     kind === "filesystem" ||
     kind === NodeKinds.SOCKET ||
     kind === NodeKinds.PIPE ||
-    kind === "tty" ||
+    kind === ResourceKind.TTY ||
     kind === SyntheticKind.MACHINE_ID_FILE
   );
 }
@@ -318,7 +354,10 @@ function splitToken(token: unknown, allowInlineObject: boolean): SplitToken {
   if (typeof token === "object" && token !== null) {
     const untransferable = weakMapGet(untransferableTokens, token);
     if (untransferable !== undefined) {
-      return { resource: { kind: "untransferable", reason: untransferable }, entry: null };
+      return {
+        resource: { kind: ResourceKind.UNTRANSFERABLE, reason: untransferable },
+        entry: null,
+      };
     }
   }
   const kind = kindOf(token);
@@ -332,13 +371,13 @@ function splitToken(token: unknown, allowInlineObject: boolean): SplitToken {
     };
     return {
       resource: {
-        kind: "vfs",
+        kind: ResourceKind.VFS,
         resource: file.resource,
         kernelFd: file.kernelFd,
         ...(file.slotIncarnation !== undefined ? { slotIncarnation: file.slotIncarnation } : {}),
       },
       entry: {
-        kind: "vfs",
+        kind: ResourceKind.VFS,
         ...(file.fdflags !== undefined ? { fdflags: file.fdflags } : {}),
         ...(file.ofd ? { ofd: file.ofd } : {}),
       },
@@ -362,7 +401,7 @@ function splitToken(token: unknown, allowInlineObject: boolean): SplitToken {
       entry: { kind: NodeKinds.PIPE, fdflags: endpoint.fdflags },
     };
   }
-  if (kind === "tty") {
+  if (kind === ResourceKind.TTY) {
     const tty = token as {
       slot: number;
       generation: number;
@@ -374,7 +413,7 @@ function splitToken(token: unknown, allowInlineObject: boolean): SplitToken {
     };
     return {
       resource: {
-        kind: "tty",
+        kind: ResourceKind.TTY,
         slot: tty.slot,
         generation: tty.generation,
         endpointId: tty.endpointId,
@@ -382,7 +421,7 @@ function splitToken(token: unknown, allowInlineObject: boolean): SplitToken {
         ...(tty.viaCtty ? { viaCtty: true } : {}),
         ...(tty.hostTerminalSlave ? { hostTerminalSlave: true } : {}),
       },
-      entry: { kind: "tty", fdflags: tty.fdflags },
+      entry: { kind: ResourceKind.TTY, fdflags: tty.fdflags },
     };
   }
   if (kind === SyntheticKind.MACHINE_ID_FILE) {
@@ -397,8 +436,11 @@ function splitToken(token: unknown, allowInlineObject: boolean): SplitToken {
     };
   }
   if (isLosslessInlineToken(token, allowInlineObject))
-    return { resource: { kind: "plain", token }, entry: null };
-  return { resource: { kind: "plain-attached" }, entry: { kind: "plain", token } };
+    return { resource: { kind: ResourceKind.PLAIN, token }, entry: null };
+  return {
+    resource: { kind: ResourceKind.PLAIN_ATTACHED },
+    entry: { kind: ResourceKind.PLAIN, token },
+  };
 }
 
 /**
@@ -450,9 +492,9 @@ function checkedFdflags(value: unknown): number {
 
 function isOwnerSynthesized(resource: CommittedResource): boolean {
   return (
-    resource.kind === "vfs-staged" ||
-    resource.kind === "null-device-staged" ||
-    resource.kind === "machine-id-staged"
+    resource.kind === ResourceKind.VFS_STAGED ||
+    resource.kind === ResourceKind.NULL_DEVICE_STAGED ||
+    resource.kind === ResourceKind.MACHINE_ID_STAGED
   );
 }
 
@@ -465,13 +507,13 @@ function countAttachedResources(committed: readonly CommittedResource[]): {
   for (let index = 0; index < committed.length; index++) {
     const resource = committed[index]!;
     if (!isOwnerSynthesized(resource)) attachedCount++;
-    if (resource.kind === "dropped") hasDropped = true;
+    if (resource.kind === ResourceKind.DROPPED) hasDropped = true;
   }
   return { attachedCount, hasDropped };
 }
 
 function appendSynthesizedResource(tokens: unknown[], resource: CommittedResource): boolean {
-  if (resource.kind === "vfs-staged") {
+  if (resource.kind === ResourceKind.VFS_STAGED) {
     arrayAppend(
       tokens,
       resource.resource === NodeKinds.SOCKET
@@ -480,11 +522,11 @@ function appendSynthesizedResource(tokens: unknown[], resource: CommittedResourc
     );
     return true;
   }
-  if (resource.kind === "null-device-staged") {
+  if (resource.kind === ResourceKind.NULL_DEVICE_STAGED) {
     arrayAppend(tokens, { kind: SyntheticKind.NULL_DEVICE, fdflags: resource.fdflags });
     return true;
   }
-  if (resource.kind === "machine-id-staged") {
+  if (resource.kind === ResourceKind.MACHINE_ID_STAGED) {
     arrayAppend(tokens, {
       kind: SyntheticKind.MACHINE_ID_FILE,
       machineId: resource.machineId,
@@ -527,7 +569,7 @@ export function joinSpawnResources(
   let entryIndex = 0;
   for (let index = 0; index < committed.length; index++) {
     const resource = committed[index]!;
-    if (resource.kind === "dropped") {
+    if (resource.kind === ResourceKind.DROPPED) {
       if (remap) remap[index] = -1;
       entryIndex++;
       continue;
@@ -539,7 +581,13 @@ export function joinSpawnResources(
       joinResource(
         resource as Exclude<
           CommittedResource,
-          { readonly kind: "vfs-staged" | "null-device-staged" | "machine-id-staged" | "dropped" }
+          {
+            readonly kind:
+              | typeof ResourceKind.VFS_STAGED
+              | typeof ResourceKind.NULL_DEVICE_STAGED
+              | typeof ResourceKind.MACHINE_ID_STAGED
+              | typeof ResourceKind.DROPPED;
+          }
         >,
         entries?.[entryIndex++] ?? null,
         bind,
@@ -562,30 +610,36 @@ function requireEntry<K extends AttachmentEntry["kind"]>(
 function joinResource(
   resource: Exclude<
     CommittedResource,
-    { readonly kind: "vfs-staged" | "null-device-staged" | "machine-id-staged" | "dropped" }
+    {
+      readonly kind:
+        | typeof ResourceKind.VFS_STAGED
+        | typeof ResourceKind.NULL_DEVICE_STAGED
+        | typeof ResourceKind.MACHINE_ID_STAGED
+        | typeof ResourceKind.DROPPED;
+    }
   >,
   entry: AttachmentEntry | null,
   bind: (reservation: PipeReservation, fdflags: SharedArrayBuffer) => PipeEndpointHandle,
 ): unknown {
-  if (resource.kind === "plain") {
+  if (resource.kind === ResourceKind.PLAIN) {
     if (entry !== null) throw malformed("malformed launch attachment: unexpected entry");
     return resource.token;
   }
-  if (resource.kind === "plain-attached") {
-    const plain = requireEntry(entry, "plain");
+  if (resource.kind === ResourceKind.PLAIN_ATTACHED) {
+    const plain = requireEntry(entry, ResourceKind.PLAIN);
     if (!objectHasOwn(plain, "token"))
       throw malformed("malformed launch attachment: missing plain token");
     return plain.token;
   }
-  if (resource.kind === "untransferable") {
+  if (resource.kind === ResourceKind.UNTRANSFERABLE) {
     throw malformed("malformed launch attachment: unexpected untransferable resource");
   }
   if (resource.kind === NodeKinds.SOCKET) {
     if (entry !== null) throw malformed("malformed launch attachment: unexpected entry");
     return { kind: NodeKinds.SOCKET, kernelFd: resource.kernelFd };
   }
-  if (resource.kind === "vfs") {
-    const vfs = requireEntry(entry, "vfs");
+  if (resource.kind === ResourceKind.VFS) {
+    const vfs = requireEntry(entry, ResourceKind.VFS);
     const fdflags = vfs.fdflags === undefined ? undefined : checkedFdflags(vfs.fdflags);
     const ofd = vfs.ofd === undefined ? undefined : checkedCell(vfs.ofd, 4, "ofd");
     return {
@@ -606,14 +660,14 @@ function joinResource(
     };
   }
   if (resource.kind === NodeKinds.PIPE) {
-    const pipe = requireEntry(entry, "pipe");
+    const pipe = requireEntry(entry, ResourceKind.PIPE);
     const fdflags = checkedCell(pipe.fdflags, 4, "pipe flags");
     return { kind: NodeKinds.PIPE, endpoint: bind(resource.reservation, fdflags) };
   }
-  const tty = requireEntry(entry, "tty");
+  const tty = requireEntry(entry, ResourceKind.TTY);
   const fdflags = checkedCell(tty.fdflags, 4, "tty flags");
   return {
-    kind: "tty",
+    kind: ResourceKind.TTY,
     slot: resource.slot,
     generation: resource.generation,
     endpointId: resource.endpointId,
@@ -637,7 +691,7 @@ export function committedReservations(committed: readonly CommittedResource[]): 
 export function committedTtyTransfers(committed: readonly CommittedResource[]): number[] {
   const transfers: number[] = [];
   for (const resource of committed) {
-    if (resource.kind === "tty") transfers.push(resource.transferId);
+    if (resource.kind === ResourceKind.TTY) transfers.push(resource.transferId);
   }
   return transfers;
 }

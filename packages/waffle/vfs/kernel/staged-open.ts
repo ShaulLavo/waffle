@@ -24,6 +24,7 @@ import {
   type InodeId,
   type InodeRecord,
   type OpenOptions,
+  DriverKind,
 } from "../types.js";
 import { CanonicalOfd, type LastRefDrop, type ProcessFdTable, OfdResourceKind } from "./ofd.js";
 import type { PinWordRegistry } from "./slot-table.js";
@@ -430,7 +431,7 @@ class StagedNamespaceWalker {
     mount: MountNode,
     inode: InodeRecord,
   ): Promise<WalkOutcome | undefined> {
-    if (nextPrefix === "/proc/self" && mount.driver.kind === "procfs" && !this.isFinal()) {
+    if (nextPrefix === "/proc/self" && mount.driver.kind === DriverKind.PROCFS && !this.isFinal()) {
       const stepped = await this.stepProcSelf(mount, inode.ino);
       if (stepped) return undefined;
     }
@@ -999,7 +1000,7 @@ export async function collectStagedVfsEntries(
     });
   }
   for (let i = 0; i < virtualFdsToClose.length; i++) {
-    await fds.close(virtualFdsToClose[i]!);
+    fds.close(virtualFdsToClose[i]!);
   }
   vfsEntries.sort((a, b) => a.fd - b.fd);
   return vfsEntries;

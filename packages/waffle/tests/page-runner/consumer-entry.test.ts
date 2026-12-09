@@ -25,6 +25,7 @@ import {
 import { Collector, type CollectorPolicy } from "../../testing/page-runner/collector.js";
 import { FakeDriver } from "./fake-driver.js";
 import {
+  processSuiteHost,
   runPageSuiteWith,
   serveCollector,
   type SuiteResult,
@@ -404,28 +405,64 @@ for (const settles of [true, false]) {
       expect(allocated).toBe(0);
     }));
 }
-test("a completed run stops its execution watchdog before slow bounded teardown", () =>
-  fixture(async (root) => {
-    const d = driver(),
-      a = adapter();
-    a.policy = { ...policy, allocation: undefined };
-    const original = d.stop.bind(d);
-    d.stop = async () => {
-      await Bun.sleep(150);
-      return original();
-    };
-    const result = await runPageSuite(
-      a,
-      () => d,
-      options(root, {
-        cleanupTimeoutMs: 1000,
-        budgets: { hello: 2000, heartbeat: 2000, case: 2000, group: 2000, run: 220 },
-      }),
-    );
-    expect(result.exit).toBe(0);
-    expect(result.failures).toEqual([]);
-    expect(d.stopCalls).toBe(1);
-  }));
+/**
+ * The 220 ms run budget is a mocked-clock instant, never a race against the run's own work:
+ * teardown jumps the clock far past it and ticks every live poller. A watchdog that outlived the
+ * completed run is still registered at that point. Only the watchdog is stepped; document polls
+ * keep their real-time pause, so a stalled document yields to the cap instead of spinning. The
+ * real-time cap only bounds a hang: it aborts the run and halts the fake, and the test timeout
+ * sits above it so the run is always joined and the clock restored before Bun times the test out.
+ */
+const watchdogCapMs = 20_000;
+test(
+  "a completed run stops its execution watchdog before slow bounded teardown",
+  () =>
+    fixture(async (root) => {
+      const clock = { now: 1_000_000 };
+      const now = spyOn(performance, "now").mockImplementation(() => clock.now);
+      const stepped = new SteppedHost(),
+        host = { ...processSuiteHost, every: stepped.every },
+        d = driver(),
+        a = adapter(),
+        cancel = new AbortController();
+      a.policy = { ...policy, allocation: undefined };
+      const original = d.stop.bind(d);
+      let pollersAtStop = -1;
+      d.stop = async () => {
+        pollersAtStop = stepped.ticks.length;
+        clock.now += 60_000;
+        stepped.tick();
+        return original();
+      };
+      let capped = false;
+      const cap = setTimeout(() => {
+        capped = true;
+        cancel.abort(new Error("Watchdog run hang cap"));
+        d.halt();
+      }, watchdogCapMs);
+      try {
+        const result = await runPageSuiteWith(
+          a,
+          () => d,
+          options(root, {
+            cleanupTimeoutMs: 1000,
+            budgets: { hello: 2000, heartbeat: 2000, case: 2000, group: 2000, run: 220 },
+            signal: cancel.signal,
+          }),
+          host,
+        );
+        if (capped) throw new Error("Watchdog run hang cap fired");
+        expect(result.failures).toEqual([]);
+        expect(result.exit).toBe(0);
+        expect(d.stopCalls).toBe(1);
+        expect(pollersAtStop).toBe(0);
+      } finally {
+        clearTimeout(cap);
+        now.mockRestore();
+      }
+    }),
+  watchdogCapMs + 15_000 + 1000 + 10_000,
+);
 /** The late report the host refused, by kind. */
 type LateRejection = { kind: string; error: string };
 /** Hooks a test uses to place a clock page's steps against the host's pollers. */

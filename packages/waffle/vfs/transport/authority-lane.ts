@@ -7,6 +7,7 @@ import type {
   StagePreopenSpec,
   StageVfsEntry,
 } from "../kernel/process-table.js";
+import { forkExitModeFromWire, type ForkExitMode } from "../kernel/fork-exit-mode.js";
 import type { OpenOptions } from "../types.js";
 import { decodeOpenOptions } from "./dispatcher-state.js";
 import {
@@ -91,7 +92,7 @@ export type AuthorityRequest =
       readonly type: "forkExitChild";
       readonly parentLaneId: number;
       readonly childContextKey: bigint;
-      readonly mode: "exit" | "exec-commit";
+      readonly mode: ForkExitMode;
     };
 
 /** Serves an authority lane's request. */
@@ -828,14 +829,15 @@ export async function serveAuthorityFrame(
     }
     case AuthorityOpcode.FORK_EXIT_CHILD: {
       const modeVal = Number(frame.arg2);
-      if (modeVal !== 0 && modeVal !== 1) {
+      const mode = forkExitModeFromWire(modeVal);
+      if (mode === undefined) {
         throw new VfsErrnoError(Errno.EINVAL, `Invalid FORK_EXIT_CHILD mode ${modeVal}`);
       }
       await serve({
         type: "forkExitChild",
         parentLaneId: Number(frame.arg0),
         childContextKey: frame.arg1,
-        mode: modeVal === 1 ? "exec-commit" : "exit",
+        mode,
       });
       return { res: 0n, replyBytes: 0 };
     }

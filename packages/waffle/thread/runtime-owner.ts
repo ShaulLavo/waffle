@@ -13,7 +13,7 @@ import {
 import type { ThreadModuleDeclaration } from "../memory/declarations.js";
 import { serializeOutcome } from "../proc/outcome.js";
 import { workerProcessDirectoryId, type WorkerProcessTransport } from "../proc/worker-client.js";
-import { ProcessError, ProcessErrno, type ProcessContext } from "../proc/types.js";
+import { ProcessExitKind, ProcessError, ProcessErrno, type ProcessContext } from "../proc/types.js";
 import type { VfsConnection as FilesystemConnection } from "../vfs/runtime-bridge.js";
 import {
   createThreadLaneOwner,
@@ -487,8 +487,9 @@ export class RuntimeThreadOwner {
     if (event.kind === "process-terminal") {
       this.terminal();
       const winner = this.winner();
-      if (winner?.kind === "signaled") this.options.context.defaultSignal(winner.code);
-      else if (winner?.kind === "start-failed")
+      if (winner?.kind === ProcessExitKind.SIGNALED)
+        this.options.context.defaultSignal(winner.code);
+      else if (winner?.kind === ProcessExitKind.START_FAILED)
         this.options.context.startFailed(new Error("thread guest startup failed"));
       else if (winner) this.options.context.exit(winner.code);
       return;

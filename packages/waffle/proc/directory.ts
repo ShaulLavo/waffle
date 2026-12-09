@@ -139,6 +139,7 @@ export {
   returnDirectoryProcess,
 };
 import {
+  ProcessExitKind,
   checkedProcessKind,
   type ProcessKind,
   ProcessErrno,
@@ -702,8 +703,8 @@ function reserveDirectoryProcessIntent(
 
 function encodePresetOutcome(outcome: Pick<ProcessExit, "kind" | "code">): bigint {
   let tag = 3n;
-  if (outcome.kind === "exited") tag = 1n;
-  else if (outcome.kind === "signaled") tag = 2n;
+  if (outcome.kind === ProcessExitKind.EXITED) tag = 1n;
+  else if (outcome.kind === ProcessExitKind.SIGNALED) tag = 2n;
   // Fork children already ran inside the parent Worker, so STARTED (4n) is set.
   return (BigInt(outcome.code) << 3n) | 4n | tag;
 }
@@ -829,7 +830,11 @@ export function confirmDirectoryProcessWithPolicy(
   if (state.pid === state.jobLeaderPid) claimOutcome(state.jobOutcome, outcome);
   const raw = row(handle.directory, handle.slot);
   sealDirectorySignals(raw, handle.pid);
-  if (options?.autoReap && outcome.kind !== "start-failed" && controlLoad(state.confirmed) === 0) {
+  if (
+    options?.autoReap &&
+    outcome.kind !== ProcessExitKind.START_FAILED &&
+    controlLoad(state.confirmed) === 0
+  ) {
     const jobNewlyConfirmed = controlCasCommitted(state.jobConfirmed, 0, 0, 1);
     if (jobNewlyConfirmed) releaseJobPending(state);
     const live = phaseToken(handle.pid, RowPhase.LIVE);
@@ -952,7 +957,9 @@ function settleJobLifetime(
     }
     if (!owner.outcome) return false;
     const next =
-      owner.outcome.kind === "signaled" ? JobLifetimeWord.CLOSING : JobLifetimeWord.SETTLED;
+      owner.outcome.kind === ProcessExitKind.SIGNALED
+        ? JobLifetimeWord.CLOSING
+        : JobLifetimeWord.SETTLED;
     if (
       controlCas(lifetimeCells, 0, JobLifetimeWord.CALLER_FATAL, next) !==
       JobLifetimeWord.CALLER_FATAL

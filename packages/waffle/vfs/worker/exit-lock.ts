@@ -1,6 +1,7 @@
 import {
   holdWorkerExitLock,
   reportWorkerLifetime,
+  WorkerLifetimeType,
   type HoldWorkerLifetime,
 } from "../../core/worker-exit-lock.js";
 import {
@@ -57,7 +58,7 @@ export function admitAfterExitLock(
 
   return (event: MessageEvent) => {
     const message = event.data as KernelWorkerRequest | KernelExitLockMessage | HoldWorkerLifetime;
-    if (message.type === "holdLifetime") {
+    if (message.type === WorkerLifetimeType.HOLD) {
       reportWorkerLifetime(message, send);
       return;
     }

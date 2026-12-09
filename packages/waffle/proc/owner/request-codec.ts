@@ -13,7 +13,14 @@ import { OWNER_BODY_MAX_BYTES } from "./lane.ts";
 import { isInteger, Reader, Writer } from "./wire-io.js";
 import type { StageFileAction, StagePreopenSpec } from "../../vfs/kernel/process-table.js";
 import type { OpenOptions } from "../../vfs/types.js";
-import { ProcessErrno, ProcessError, type JobLifetime, type ProcessKind } from "../types.js";
+import {
+  ProcessExitKind,
+  type ProcessCompletionKind,
+  ProcessErrno,
+  ProcessError,
+  type JobLifetime,
+  type ProcessKind,
+} from "../types.js";
 import {
   isPlainObject,
   MAX_INLINE_VALUE_DEPTH,
@@ -22,6 +29,7 @@ import {
   type WireResource,
 } from "./attachment.ts";
 import { TtyOwnerRequestKind, TtyRoleWord } from "../tty/endpoint.ts";
+import { TtyRole } from "../tty/table.ts";
 import {
   decodeTimerOwnerRequestFrame,
   isTimerOwnerRequestKind,
@@ -219,7 +227,7 @@ export type DecodedOwnerRequest =
   | {
       readonly kind: typeof OwnerRequestKind.FORK_EXIT;
       readonly reservationPid: number;
-      readonly outcomeKind: "exited" | "signaled";
+      readonly outcomeKind: ProcessCompletionKind;
       readonly outcomeCode: number;
     }
   | {
@@ -442,7 +450,7 @@ function writeOptionalIncarnation(writer: Writer, value: number | undefined): vo
 }
 
 function writeResource(writer: Writer, resource: WireResource): void {
-  if (resource.kind === "vfs") {
+  if (resource.kind === ResourceKind.VFS) {
     if (resource.resource !== NodeKinds.FILE && resource.resource !== NodeKinds.DIRECTORY)
       throw malformed();
     writer.u8(RESOURCE_VFS);
@@ -461,12 +469,12 @@ function writeResource(writer: Writer, resource: WireResource): void {
     writer.string(resource.machineId);
     return writer.u32(resource.fdflags);
   }
-  if (resource.kind === "plain") {
+  if (resource.kind === ResourceKind.PLAIN) {
     writer.u8(RESOURCE_PLAIN);
     return writeValue(writer, resource.token, 0);
   }
-  if (resource.kind === "plain-attached") return writer.u8(RESOURCE_PLAIN_ATTACHED);
-  if (resource.kind === "untransferable") {
+  if (resource.kind === ResourceKind.PLAIN_ATTACHED) return writer.u8(RESOURCE_PLAIN_ATTACHED);
+  if (resource.kind === ResourceKind.UNTRANSFERABLE) {
     if (
       resource.reason !== UntransferableReason.DROPPED &&
       resource.reason !== UntransferableReason.SOCKET
@@ -479,11 +487,14 @@ function writeResource(writer: Writer, resource: WireResource): void {
     writer.u8(RESOURCE_PIPE);
     return writePipe(writer, resource);
   }
-  if (resource.kind !== "tty" || (resource.role !== "master" && resource.role !== "slave"))
+  if (
+    resource.kind !== ResourceKind.TTY ||
+    (resource.role !== TtyRole.MASTER && resource.role !== TtyRole.SLAVE)
+  )
     throw malformed();
   writer.u8(RESOURCE_TTY);
   let roleByte: number = TtyRoleWord.SLAVE;
-  if (resource.role === "master") roleByte = TtyRoleWord.MASTER;
+  if (resource.role === TtyRole.MASTER) roleByte = TtyRoleWord.MASTER;
   else if (resource.viaCtty) roleByte = TtyRoleWord.CONTROLLING;
   else if (resource.hostTerminalSlave) roleByte = TtyRoleWord.HOST_TERMINAL_SLAVE;
   writer.u8(roleByte);
@@ -499,7 +510,7 @@ function readResource(reader: Reader): WireResource {
     const kernelFd = readIndex(reader);
     const slotIncarnation = reader.u32();
     return {
-      kind: "vfs",
+      kind: ResourceKind.VFS,
       resource,
       kernelFd,
       ...(slotIncarnation !== 0 ? { slotIncarnation } : {}),
@@ -520,11 +531,11 @@ function readResource(reader: Reader): WireResource {
       machineId: reader.string(),
       fdflags: reader.u32(),
     };
-  if (kind === RESOURCE_PLAIN) return { kind: "plain", token: readValue(reader, 0) };
-  if (kind === RESOURCE_PLAIN_ATTACHED) return { kind: "plain-attached" };
+  if (kind === RESOURCE_PLAIN) return { kind: ResourceKind.PLAIN, token: readValue(reader, 0) };
+  if (kind === RESOURCE_PLAIN_ATTACHED) return { kind: ResourceKind.PLAIN_ATTACHED };
   if (kind === RESOURCE_UNTRANSFERABLE)
     return {
-      kind: "untransferable",
+      kind: ResourceKind.UNTRANSFERABLE,
       reason: readEnum(reader, UntransferableReason.DROPPED, UntransferableReason.SOCKET),
     };
   if (kind === RESOURCE_PIPE) return { kind: NodeKinds.PIPE, ...readPipe(reader) };
@@ -538,8 +549,8 @@ function readResource(reader: Reader): WireResource {
   )
     throw malformed();
   return {
-    kind: "tty",
-    role: role === TtyRoleWord.MASTER ? "master" : "slave",
+    kind: ResourceKind.TTY,
+    role: role === TtyRoleWord.MASTER ? TtyRole.MASTER : TtyRole.SLAVE,
     ...(role === TtyRoleWord.CONTROLLING ? { viaCtty: true } : {}),
     ...(role === TtyRoleWord.HOST_TERMINAL_SLAVE ? { hostTerminalSlave: true } : {}),
     slot: reader.u32(),
@@ -952,7 +963,7 @@ export function writeOwnerForkExitFixed(
   scratch: Uint8Array,
   view: DataView,
   reservationPid: number,
-  outcomeKind: "exited" | "signaled",
+  outcomeKind: ProcessCompletionKind,
   outcomeCode: number,
 ): number {
   if (!isInteger(reservationPid) || reservationPid <= 0 || reservationPid > 0x7fffffff)
@@ -964,7 +975,9 @@ export function writeOwnerForkExitFixed(
   dataViewSetUint32(
     view,
     6,
-    outcomeKind === "signaled" ? ForkExitOutcomeKind.SIGNALED : ForkExitOutcomeKind.EXITED,
+    outcomeKind === ProcessExitKind.SIGNALED
+      ? ForkExitOutcomeKind.SIGNALED
+      : ForkExitOutcomeKind.EXITED,
     true,
   );
   dataViewSetUint32(view, 10, outcomeCode >>> 0, true);
@@ -1086,6 +1099,7 @@ export {
   encodeOwnerTtyRead,
   encodeOwnerTtyWrite,
 } from "../tty/endpoint.ts";
+import { ResourceKind } from "./resource-kind.js";
 
 /** Decode any versioned request frame from the owner's private copy. */
 export function decodeOwnerRequestFrame(bytes: Uint8Array, length?: number): DecodedOwnerRequest {
@@ -1223,7 +1237,10 @@ export function decodeOwnerRequestFrame(bytes: Uint8Array, length?: number): Dec
       return {
         kind: OwnerRequestKind.FORK_EXIT,
         reservationPid,
-        outcomeKind: outcomeKindWord === ForkExitOutcomeKind.SIGNALED ? "signaled" : "exited",
+        outcomeKind:
+          outcomeKindWord === ForkExitOutcomeKind.SIGNALED
+            ? ProcessExitKind.SIGNALED
+            : ProcessExitKind.EXITED,
         outcomeCode,
       };
     }

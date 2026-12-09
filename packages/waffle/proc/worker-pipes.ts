@@ -24,20 +24,21 @@ import {
   type PipeSharedHandle,
 } from "./pipes.js";
 import { TtyEndpoint, type TtyEndpointTransport } from "./tty/endpoint.js";
-import type { TtyRole } from "./tty/table.js";
+import { TtyRole } from "./tty/table.js";
 import {
   workerProcessState,
   type WorkerDescriptorCodec,
   type WorkerProcessTransport,
 } from "./worker-client.js";
 import { NodeKinds } from "../core/node-kinds.js";
+import { ResourceKind } from "./owner/resource-kind.js";
 
 export interface WorkerPipeDescriptorToken {
-  kind: "pipe";
+  kind: typeof ResourceKind.PIPE;
   endpoint: PipeEndpointHandle;
 }
 export interface WorkerTtyDescriptorToken extends BootstrapClaimed {
-  kind: "tty";
+  kind: typeof ResourceKind.TTY;
   slot: number;
   generation: number;
   endpointId: number;
@@ -52,7 +53,12 @@ export function isWorkerPipeDescriptorToken(token: unknown): token is WorkerPipe
   );
 }
 export function isWorkerTtyDescriptorToken(token: unknown): token is WorkerTtyDescriptorToken {
-  return typeof token === "object" && token !== null && "kind" in token && token.kind === "tty";
+  return (
+    typeof token === "object" &&
+    token !== null &&
+    "kind" in token &&
+    token.kind === ResourceKind.TTY
+  );
 }
 export interface WorkerPipeCodecOptions extends Pick<
   PipeOptions,
@@ -93,7 +99,7 @@ export function createWorkerPipeCodec(options: WorkerPipeCodecOptions = {}): Wor
       if (isInstance(descriptor.resource, TtyEndpoint)) {
         const tty = descriptor.resource;
         return {
-          kind: "tty",
+          kind: ResourceKind.TTY,
           slot: tty.slot,
           generation: tty.generation,
           endpointId: tty.endpointId,
@@ -116,7 +122,7 @@ export function createWorkerPipeCodec(options: WorkerPipeCodecOptions = {}): Wor
       if (isWorkerTtyDescriptorToken(token)) {
         requireBootstrapClaim(token);
         if (
-          (token.role !== "master" && token.role !== "slave") ||
+          (token.role !== TtyRole.MASTER && token.role !== TtyRole.SLAVE) ||
           !isSharedArrayBuffer(token.fdflags) ||
           sharedArrayBufferByteLength(token.fdflags) !== 4
         ) {

@@ -168,7 +168,7 @@ export async function browserFdKindWithoutProcess(): Promise<void> {
       {
         setup({ fs }) {
           fs.preopen = () => 1;
-          fs.retain = () => {};
+          fs.retain = (handle) => handle;
           fs.release = () => {};
         },
         run({ instance, wasi }) {

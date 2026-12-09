@@ -1,3 +1,4 @@
+import { objectFreeze } from "../proc/intrinsics/core.js";
 export type BytePath = string | Uint8Array;
 export type InodeId = bigint;
 export type MountId = string;
@@ -100,6 +101,28 @@ export interface MountFlags {
 
 export type MountType = "tmpfs" | "diskfs" | "procfs" | "devfs" | "bind";
 
+/** The filesystem drivers a mount can name and a driver reports as its `kind`. */
+export const DriverKind = objectFreeze({
+  TMPFS: "tmpfs",
+  DISKFS: "diskfs",
+  PROCFS: "procfs",
+  DEVFS: "devfs",
+} as const);
+
+/** The lock families a request names: BSD `flock`, POSIX record locks and open-file-description locks. */
+export const LockStyle = objectFreeze({
+  FLOCK: "flock",
+  POSIX: "posix",
+  OFD: "ofd",
+} as const);
+
+/** Where the root filesystem keeps its data. */
+export const StorageBackend = objectFreeze({
+  OPFS: "opfs",
+  INDEXEDDB: "indexeddb",
+  MEMORY: "memory",
+} as const);
+
 export interface MountInfo {
   readonly id: MountId;
   readonly at: Uint8Array;
@@ -193,13 +216,13 @@ export interface WatchChange {
 }
 
 /** What happened to one watched entry. */
-export const WatchChangeKind = {
+export const WatchChangeKind = objectFreeze({
   CREATE: "create",
   REMOVE: "remove",
   MODIFY: "modify",
   METADATA: "metadata",
   RENAME: "rename",
-} as const satisfies Record<string, WatchChange["kind"]>;
+} as const satisfies Record<string, WatchChange["kind"]>);
 
 export type WatchBatch =
   | {
@@ -412,7 +435,7 @@ export type PreparedMutation =
     };
 
 /** The `kind` of every `PreparedMutation` a filesystem driver applies. */
-export const MutationKind = {
+export const MutationKind = objectFreeze({
   CREATE: "create",
   SYMLINK: "symlink",
   LINK: "link",
@@ -424,7 +447,7 @@ export const MutationKind = {
   CHMOD: "chmod",
   SET_TIMES: "setTimes",
   REPLACE_SYMLINK: "replaceSymlink",
-} as const satisfies Record<string, PreparedMutation["kind"]>;
+} as const satisfies Record<string, PreparedMutation["kind"]>);
 
 export interface AppliedMutation {
   readonly mutationSeq: bigint;

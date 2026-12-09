@@ -1,7 +1,7 @@
 import { atomicsLoad, Int32ArrayConstructor } from "../../proc/intrinsics/core.js";
 import { Errno, VfsErrnoError, type ErrnoCode } from "../errno.js";
 import { SLOT_BYTES, sharedArrayBufferByteLength } from "../kernel/slot-table.js";
-import type { CallerContext, PathStat } from "../types.js";
+import { type CallerContext, type PathStat, LockStyle } from "../types.js";
 import { decodePathStat } from "./codec.js";
 import {
   FcntlLockCmd,
@@ -55,11 +55,12 @@ function bytesToHex(bytes: Uint8Array): string {
 export interface GuestDupOptions {
   readonly cloexec?: boolean;
   readonly expectedSrcIncarnation?: number;
-  readonly attenuateRights?: bigint;
+  /** Narrow the new slot's WASI rights base to this mask in the same kernel turn. */
+  readonly attenuateWasiBase?: bigint;
 }
 
 export function encodeDupFlags(options?: GuestDupOptions): number {
-  return (options?.cloexec ? 1 : 0) | (options?.attenuateRights !== undefined ? 2 : 0);
+  return (options?.cloexec ? 1 : 0) | (options?.attenuateWasiBase !== undefined ? 2 : 0);
 }
 
 export interface GuestOpenOptions {
@@ -133,7 +134,7 @@ export function encodeFcntlLockFlags(
   whence: "set" | "current" | "end" = "set",
 ): number {
   let cmd: number;
-  if (style === "ofd") {
+  if (style === LockStyle.OFD) {
     cmd = wait ? FcntlLockCmd.OFD_SETLKW : FcntlLockCmd.OFD_SETLK;
   } else {
     cmd = wait ? FcntlLockCmd.POSIX_SETLKW : FcntlLockCmd.POSIX_SETLK;
@@ -146,7 +147,7 @@ export function encodeFcntlGetLockFlags(
   type: "shared" | "exclusive",
   whence: "set" | "current" | "end" = "set",
 ): number {
-  const cmd = style === "ofd" ? FcntlLockCmd.OFD_GETLK : FcntlLockCmd.POSIX_GETLK;
+  const cmd = style === LockStyle.OFD ? FcntlLockCmd.OFD_GETLK : FcntlLockCmd.POSIX_GETLK;
   return cmd | (FLOCK_MODE_CODE[type] << 8) | (SEEK_WHENCE_CODE[whence] << 16);
 }
 

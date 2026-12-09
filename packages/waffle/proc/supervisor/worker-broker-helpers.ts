@@ -10,7 +10,7 @@ import type { ProcessAdmissionEvent } from "../admission.js";
 import type { SignalTransport } from "../signals.js";
 import type { SpawnFinalizer } from "./spawn-finalizer.js";
 import type { ProcessSupervisor } from "../supervisor.js";
-import { ProcessErrno, ProcessError, type ProcessExit } from "../types.js";
+import { ProcessExitKind, ProcessErrno, ProcessError, type ProcessExit } from "../types.js";
 import { ExecAccessBroker } from "../exec-access.js";
 import {
   confirmWorkerProcessJob,
@@ -57,8 +57,8 @@ export function closedError(reason: ProcessAdmissionEvent["reason"]): ProcessErr
 
 export function preselectedReason(outcome: ProcessExit | null): ProcessAdmissionEvent["reason"] {
   if (!outcome) return undefined;
-  if (outcome.kind === "exited") return "preselected-exit";
-  if (outcome.kind === "signaled") return "preselected-signal";
+  if (outcome.kind === ProcessExitKind.EXITED) return "preselected-exit";
+  if (outcome.kind === ProcessExitKind.SIGNALED) return "preselected-signal";
   return "preselected-start-failed";
 }
 
@@ -68,11 +68,11 @@ export function observeSharedOutcome(
   signals: SignalTransport,
 ): void {
   const outcome = readOutcome(signals.outcome);
-  if (outcome?.kind === "signaled") {
+  if (outcome?.kind === ProcessExitKind.SIGNALED) {
     supervisor.defaultSignal(pid, outcome.code);
     return;
   }
-  if (outcome?.kind === "start-failed") {
+  if (outcome?.kind === ProcessExitKind.START_FAILED) {
     supervisor.failStart(pid, { code: outcome.error });
     return;
   }

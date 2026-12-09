@@ -220,6 +220,12 @@ export class SharedSlotTableWriter {
     atomicsStore(this.cells, base + SLOT_GEN, (g + 2) | 0);
   }
 
+  /** The slot's current seqlock generation (even while no update is in progress). */
+  generation(fd: number): number {
+    this.assertFdInBounds(fd);
+    return atomicsLoad(this.cells, fd * SLOT_WORDS + SLOT_GEN);
+  }
+
   clearSlot(fd: number): void {
     this.assertFdInBounds(fd);
     const base = fd * SLOT_WORDS;

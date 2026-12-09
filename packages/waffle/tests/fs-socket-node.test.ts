@@ -53,7 +53,7 @@ test("ordinary open descriptions cannot treat sockets as regular files", () => {
   const { fs, node } = socketFixture();
   const table = new DescriptorTable();
   try {
-    expect(openInode(table, fs, node, "file", 0, 0, 0n, 0n)).toBe(-60);
+    expect(openInode(table, fs, node, "file", 0, 0, { base: 0n, inheriting: 0n })).toBe(-60);
   } finally {
     table.dispose();
   }

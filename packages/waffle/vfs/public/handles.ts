@@ -25,6 +25,7 @@ import {
   type UnlinkOptions,
   type VolumeId,
   type WatchBatch,
+  DriverKind,
 } from "../types.js";
 import type {
   Durability,
@@ -152,7 +153,7 @@ function assertValidOperationId(operation: OperationId): void {
 }
 
 function assertDurabilitySupported(driver: FilesystemDriver, durability: Durability): void {
-  if (durability === "durable" && driver.kind !== "diskfs") {
+  if (durability === "durable" && driver.kind !== DriverKind.DISKFS) {
     throw new VfsErrnoError(
       Errno.ENOTSUP,
       `Durability 'durable' is not supported on ${driver.kind} mounts`,

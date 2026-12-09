@@ -30,6 +30,7 @@ import {
   type InodeRecord,
   type OpenOptions,
   type PathStat,
+  DriverKind,
 } from "./types.js";
 import { NodeKinds } from "../core/node-kinds.js";
 import { OpenAccess } from "../core/open-access.js";
@@ -53,7 +54,7 @@ export async function reopenOpenFile(
   validateOpenTarget({ inode, mountFlags: mount.flags, createdNow: false, options, caller });
   host.retainMountRef(mount.id);
   await retainReopenResources(mount, inode, () => host.releaseMountRef(mount.id));
-  const file = host.createOfd(mount, inode.ino, options, caller);
+  const file = host.createOfd(mount, inode, options, caller);
   const wantsWrite = options.access === OpenAccess.WRITE || options.access === OpenAccess.READWRITE;
   if (!options.truncate || !wantsWrite || inode.kind !== NodeKinds.FILE) return file;
   try {
@@ -84,7 +85,7 @@ export async function statAtWithCacheability(
   const caller = options.caller ?? ROOT_CALLER;
   let cacheable = true;
   const onMountVisit = (kind: FilesystemDriver["kind"]): void => {
-    if (kind !== "tmpfs" && kind !== "diskfs") cacheable = false;
+    if (kind !== DriverKind.TMPFS && kind !== DriverKind.DISKFS) cacheable = false;
   };
   const policy = {
     ...host.policyFor(caller, options.follow ?? true, options.cwd, options.rooted ?? true),

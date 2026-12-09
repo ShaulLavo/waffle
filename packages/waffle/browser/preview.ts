@@ -6,7 +6,7 @@ import type {
 } from "./net/helper.js";
 export type { PreviewRequestOptions } from "./net/helper.js";
 import type { PreviewRequest } from "./net/http1.js";
-import type { PreviewMessage, PreviewReply } from "./preview-protocol.js";
+import { PreviewFrame, type PreviewMessage, type PreviewReply } from "./preview-protocol.js";
 import type { PreviewHostOptions, PreviewHostRelay } from "./preview-host.js";
 
 /** A server transport, independent of the guest engine or worker owning it. */
@@ -187,17 +187,17 @@ export class PreviewRouter {
       const message = event.data;
       if (!message || typeof message !== "object" || !("type" in message)) return;
       missedPings = 0;
-      if (message.type === "ping") {
-        send({ type: "pong" });
+      if (message.type === PreviewFrame.Ping) {
+        send({ type: PreviewFrame.Pong });
         return;
       }
-      if (message.type === "pong") return;
-      if (message.type === "end") {
+      if (message.type === PreviewFrame.Pong) return;
+      if (message.type === PreviewFrame.End) {
         closeTunnel();
         return;
       }
       if (
-        message.type === "data" &&
+        message.type === PreviewFrame.Data &&
         "chunk" in message &&
         message.chunk instanceof Uint8Array &&
         connection
@@ -207,13 +207,13 @@ export class PreviewRouter {
     };
     const opened =
       this.servers.get(port)?.connect(port, {
-        data: (chunk) => send({ type: "data", chunk }, [chunk.buffer]),
-        end: () => closeTunnel({ type: "end" }),
-        error: (message) => closeTunnel({ type: "error", message }),
+        data: (chunk) => send({ type: PreviewFrame.Data, chunk }, [chunk.buffer]),
+        end: () => closeTunnel({ type: PreviewFrame.End }),
+        error: (message) => closeTunnel({ type: PreviewFrame.Error, message }),
       }) ?? null;
     if (!opened) {
       ready = true;
-      closeTunnel({ type: "error", message: "no server" });
+      closeTunnel({ type: PreviewFrame.Error, message: "no server" });
       return;
     }
     if (finished) {
@@ -231,7 +231,7 @@ export class PreviewRouter {
     }
     ready = true;
     try {
-      reply.postMessage({ type: "accepted" });
+      reply.postMessage({ type: PreviewFrame.Accepted });
       for (const item of pending) reply.postMessage(item.message, item.transfer);
     } catch {
       pending.length = 0;
@@ -253,7 +253,7 @@ export class PreviewRouter {
           return;
         }
         missedPings++;
-        send({ type: "ping" });
+        send({ type: PreviewFrame.Ping });
       }, pingIntervalMs);
     }
   }
@@ -288,10 +288,10 @@ export class PreviewRouter {
       body: ask.body ? new Uint8Array(ask.body) : null,
     };
     const accepted = this.servers.get(ask.port)?.request(ask.port, request, {
-      head: (head) => send({ type: "head", ...head }),
-      data: (chunk) => send({ type: "data", chunk }, [chunk.buffer]),
-      end: () => finish({ type: "end" }),
-      error: (message) => finish({ type: "error", message }),
+      head: (head) => send({ type: PreviewFrame.Head, ...head }),
+      data: (chunk) => send({ type: PreviewFrame.Data, chunk }, [chunk.buffer]),
+      end: () => finish({ type: PreviewFrame.End }),
+      error: (message) => finish({ type: PreviewFrame.Error, message }),
     });
     // A transport may finish synchronously; post acceptance before closing its port.
     send({ type: accepted ? "accepted" : "none" });
