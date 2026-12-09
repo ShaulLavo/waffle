@@ -10,6 +10,12 @@
  * non-pointer integers, collects from a varying depth, yields for finalizers, and only checks
  * `settled` after collection so a `WeakRef.deref()` never runs right before `Bun.gc(true)` in
  * the same turn.
+ *
+ * JSC's optimizing compilers hold what they compile against: a plan keeps the values of the
+ * frame it will enter, such as `this`, and the closures it inlined, from when it is queued until
+ * the main thread installs it. Collection never drops a plan whose function is still loaded, and
+ * a ready plan is installed only when some function reaches a tier-up check. In a process whose
+ * code is already optimized nothing does, so each pass first installs every ready plan.
  */
 export async function collectGarbage(
   settled: () => boolean = () => true,
@@ -19,6 +25,7 @@ export async function collectGarbage(
   // Unwind the caller's synchronous frame before the first collection.
   await Bun.sleep(5);
   for (let pass = 0; ; pass++) {
+    installReadyJitPlans();
     scrubStack(64, pass);
     collectFromDepth(pass % 16);
     await Bun.sleep(5);
@@ -28,6 +35,24 @@ export async function collectGarbage(
     // End the turn after `settled()` (which may call `WeakRef.deref()`) before the next GC.
     await Bun.sleep(0);
   }
+}
+
+/** Loop iterations past the interpreter's baseline tier-up threshold (a few hundred). */
+const TIER_UP_ITERATIONS = 10_000;
+let tierUpSources = 0;
+
+/**
+ * Run a function no code shares, so its loop reaches the interpreter's tier-up check, which
+ * installs every ready plan in the VM. The source must be new each time: the code cache shares
+ * one compiled function between identical sources, and the second one never checks.
+ */
+function installReadyJitPlans(): number {
+  tierUpSources++;
+  const source = `// collectGarbage tier-up ${tierUpSources}
+let sum = 0;
+for (let i = 0; i < ${TIER_UP_ITERATIONS}; i++) sum = (sum + i) | 0;
+return sum;`;
+  return (new Function(source) as () => number)();
 }
 
 function scrubStack(depth: number, seed: number): number {
