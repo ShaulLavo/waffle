@@ -34,15 +34,15 @@ import { NodeKinds } from "../../core/node-kinds.js";
 import { OpenAccess } from "../../core/open-access.js";
 import { SyntheticName, SyntheticKind, stdioFdForName } from "../../core/synthetic-names.js";
 
-/** Bit flags describing a staged guest descriptor entry during `STAGE_CONTEXT`. */
 /** Marks a walk step that consumed its path part itself, so no further outcome applies. */
 const WalkStep = objectFreeze({ CONSUMED: "consumed" } as const);
 
-export const StageGuestFdFlag = {
+/** Bit flags describing a staged guest descriptor entry during `STAGE_CONTEXT`. */
+export const StageGuestFdFlag = objectFreeze({
   IS_VFS: 1 << 0,
   IS_MACHINE_ID: 1 << 1,
   IS_UNTRANSFERABLE: 1 << 2,
-} as const;
+} as const);
 
 /** Snapshot of one guest descriptor tracked during `STAGE_CONTEXT` for `/dev/fd/N` resolution. */
 export interface StageGuestFdSpec {

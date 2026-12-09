@@ -23,6 +23,7 @@ import {
 } from "../../core/control/bootstrap-claim.ts";
 import type { WorkerPipeBroker } from "../../proc/worker-pipes.js";
 import type { WorkerSource } from "../worker/source.js";
+import { WorkerMessageType } from "../worker/message-types.js";
 
 /** Caps the grace periods for guest unwind and an in-flight pipe reservation. */
 const STOP_UNWIND_MS = 1000;
@@ -452,6 +453,9 @@ function isWorkerLifetimeReply(
 /** Messages posted once the guest can no longer run. */
 function guestFinished(type: RuntimeWorkerMessage["type"] | undefined): boolean {
   return (
-    type === "exit" || type === "error" || type === "cleanup-error" || type === "observation-error"
+    type === WorkerMessageType.EXIT ||
+    type === WorkerMessageType.ERROR ||
+    type === WorkerMessageType.CLEANUP_ERROR ||
+    type === WorkerMessageType.OBSERVATION_ERROR
   );
 }
