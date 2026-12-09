@@ -1,3 +1,4 @@
+import { ErrnoName } from "../../core/control/errno-name.ts";
 import { EINTR } from "../../core/control/errno.js";
 import {
   RestartClass,
@@ -62,7 +63,7 @@ function waitIdResultFromExit(logicalPid: number, exit: ProcessExit): WaitIdResu
   return objectFreeze({
     pid: logicalPid,
     code: SigchldCode.CLD_EXITED,
-    status: exit.kind === "start-failed" && exit.error === "ENOENT" ? 127 : 126,
+    status: exit.kind === "start-failed" && exit.error === ErrnoName.ENOENT ? 127 : 126,
     uid: 0,
     signo: Signal.SIGCHLD,
   });

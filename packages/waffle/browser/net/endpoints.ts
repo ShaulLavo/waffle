@@ -1,3 +1,4 @@
+import { ErrnoName } from "../../core/control/errno-name.ts";
 import {
   EACCES,
   EADDRINUSE,
@@ -267,7 +268,7 @@ function encodeOptionTimeval(sec: bigint, usec: bigint): Uint8Array {
 
 function mapNetErrorCode(code: string | undefined): number {
   switch (code) {
-    case "EACCES":
+    case ErrnoName.EACCES:
       return EACCES;
     case "ECONNREFUSED":
       return ECONNREFUSED;

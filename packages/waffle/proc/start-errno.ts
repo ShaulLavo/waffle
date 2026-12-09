@@ -1,3 +1,4 @@
+import { ErrnoName } from "../core/control/errno-name.ts";
 import { objectKeys } from "./intrinsics.ts";
 /** Host outcomes retain Linux errno numbers; only the guest ABI uses WASI numbers. */
 export const failures = {
@@ -13,7 +14,7 @@ export const failures = {
 export type StartFailure = keyof typeof failures;
 
 export class ExecutableFormatError extends Error {
-  readonly code = "ENOEXEC";
+  readonly code = ErrnoName.ENOEXEC;
 }
 const failureNames = objectKeys(failures) as StartFailure[];
 /** Indexed, so a guest that replaced the array iterator cannot break start-failed classification. */
