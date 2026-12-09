@@ -380,6 +380,8 @@ interface SlotGenerationStep {
 /** The kernel's exact WASI grant for one slot, valid only for slot generation `generation`. */
 export interface SlotGrantView {
   readonly generation: number;
+  /** The open description the slot names. */
+  readonly descId: number;
   readonly slotIncarnation: number;
   readonly cloexec: boolean;
   /** The slot's socket endpoint is a datagram socket; false for every other kind. */

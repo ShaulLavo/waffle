@@ -104,6 +104,13 @@ export const FD_RIGHT_SET_FLAGS = 1n << 10n;
 
 const DEFAULT_PIN_POLL_MS = 2;
 const DEFAULT_SEQLOCK_MAX_RETRIES = 1024;
+/** The seqlock generation bit a slot write or clear holds set until its last store lands. */
+const SLOT_GEN_PUBLISHING = 1;
+
+/** Whether a slot at seqlock `generation` is mid-publish, so a lock-free read cannot settle it. */
+export function slotGenerationPublishing(generation: number): boolean {
+  return (generation & SLOT_GEN_PUBLISHING) !== 0;
+}
 
 export interface SharedSlotEntry {
   readonly descId: number;
@@ -295,7 +302,7 @@ export function readSharedSlotStatus(
   for (let attempt = 0; attempt < DEFAULT_SEQLOCK_MAX_RETRIES; attempt++) {
     if (attempt > 0 && shouldContinue && !shouldContinue()) return undefined;
     const g1 = atomicsLoad(cells, base + SLOT_GEN);
-    if ((g1 & 1) !== 0) continue;
+    if (slotGenerationPublishing(g1)) continue;
     const descId = atomicsLoad(cells, base + SLOT_DESC_ID);
     const flags = atomicsLoad(cells, base + SLOT_FLAGS);
     const endpointId = atomicsLoad(cells, base + SLOT_ENDPOINT) >>> 0;

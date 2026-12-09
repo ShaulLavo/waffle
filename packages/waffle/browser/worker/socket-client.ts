@@ -87,6 +87,7 @@ import {
   type SocketLaneMessage,
 } from "../net/socket-lane-layout.js";
 import { SLOT_CLOSED } from "../../core/slot-closed.js";
+import { slotGenerationPublishing } from "../../vfs/kernel/slot-table.js";
 
 const WASI_FDFLAG_NONBLOCK = 0x04;
 const NO_POST_EFFECT = { postEffect: false } as const;
@@ -926,31 +927,56 @@ export interface KernelSocketStreamHost {
   getFileFlags(handle: FileHandle): number | undefined;
 }
 
-/** Resolve the live `(kernelFd, descId, slotIncarnation)` grant for one kernel-backed handle. */
-function resolveSocketGrant(
-  host: KernelSocketStreamHost,
+/** The open description and install a live kernel slot names. */
+export interface SlotIdentity {
+  readonly descId: number;
+  readonly slotIncarnation: number;
+}
+
+/**
+ * The identity of `handle`'s live slot at `kernelFd`. A stable lock-free read answers. While a
+ * publish holds the slot, such as a status-only republish for `F_SETFL`, the read cannot settle,
+ * so the kernel's description answers: the kernel answers from its descriptor table, which the
+ * slot only mirrors, and fails a closed or replaced slot. A read that fails for any other reason,
+ * such as a revoked lane or no slot table, stays failed. `undefined` when the slot is not live.
+ */
+export function liveSlotIdentity(
+  control: DescriptorControl,
   handle: FileHandle,
-  boundGrant?: SocketDescriptorGrant,
-): SocketDescriptorGrant | undefined {
-  if (boundGrant) {
-    const live = host.descriptorControl.readSlot(handle);
-    if (
-      !live ||
-      live === SLOT_CLOSED ||
-      live.slotIncarnation !== boundGrant.slotIncarnation ||
-      live.descId !== boundGrant.descId
-    ) {
-      return undefined;
-    }
-    return boundGrant;
+  kernelFd: number,
+): SlotIdentity | undefined {
+  const slot = control.readSlot(handle);
+  if (slot !== undefined) return slot === SLOT_CLOSED ? undefined : slot;
+  const generation = control.slotGeneration(kernelFd);
+  if (generation === undefined) return undefined;
+  if (!slotGenerationPublishing(generation)) {
+    // The publish landed after the read gave up, so a fresh read settles it.
+    const settled = control.readSlot(handle);
+    return settled === SLOT_CLOSED ? undefined : settled;
   }
-  const binding = host.descriptorControl.inspectHandle(handle);
-  if (!binding || !binding.snapshot) return undefined;
-  return {
-    kernelFd: binding.kernelFd,
-    descId: binding.snapshot.descId,
-    slotIncarnation: binding.snapshot.slotIncarnation,
-  };
+  const described = control.describeGrant(handle);
+  return typeof described === "number" ? undefined : described;
+}
+
+/**
+ * The live `(kernelFd, descId, slotIncarnation)` grant `handle` holds. With `bound`, only that
+ * exact grant passes: a closed or replaced slot resolves `undefined`.
+ */
+export function resolveSocketGrant(
+  control: DescriptorControl,
+  handle: FileHandle,
+  bound?: SocketDescriptorGrant,
+): SocketDescriptorGrant | undefined {
+  if (bound) {
+    const live = liveSlotIdentity(control, handle, bound.kernelFd);
+    const same = live?.slotIncarnation === bound.slotIncarnation && live.descId === bound.descId;
+    return same ? bound : undefined;
+  }
+  const binding = control.inspectHandle(handle);
+  if (!binding) return undefined;
+  const live = binding.snapshot ?? liveSlotIdentity(control, handle, binding.kernelFd);
+  if (!live) return undefined;
+  return { kernelFd: binding.kernelFd, descId: live.descId, slotIncarnation: live.slotIncarnation };
 }
 
 /**
@@ -977,7 +1003,7 @@ export class KernelSocketStream implements Stream {
   ) {
     this.kernelHandle = kernelHandle;
     this.notification = client.pollNotify;
-    this.boundGrant = expectedGrant ?? resolveSocketGrant(host, kernelHandle);
+    this.boundGrant = expectedGrant ?? resolveSocketGrant(host.descriptorControl, kernelHandle);
     this.datagram = datagram;
   }
 
@@ -1032,14 +1058,14 @@ export class KernelSocketStream implements Stream {
   }
 
   shutdown(how: number): number {
-    const grant = resolveSocketGrant(this.host, this.kernelHandle, this.boundGrant);
+    const grant = this.liveGrant();
     if (!grant) return -EBADF;
     const errno = this.client.shutdown(grant, how);
     return errno === 0 ? 0 : -errno;
   }
 
   accept(flags: number): Stream | number {
-    const grant = resolveSocketGrant(this.host, this.kernelHandle, this.boundGrant);
+    const grant = this.liveGrant();
     if (!grant) return -EBADF;
     const wireFlags = (flags & WASI_FDFLAG_NONBLOCK) !== 0 ? NET_SOCK_NONBLOCK : 0;
     const res = this.client.accept4(grant, wireFlags);
@@ -1050,7 +1076,7 @@ export class KernelSocketStream implements Stream {
     } catch {
       return -EBADF;
     }
-    const acceptedGrant = resolveSocketGrant(this.host, handle);
+    const acceptedGrant = resolveSocketGrant(this.host.descriptorControl, handle);
     if (!acceptedGrant || acceptedGrant.slotIncarnation !== res.slotIncarnation) {
       this.host.release(handle);
       return -EBADF;
@@ -1059,7 +1085,7 @@ export class KernelSocketStream implements Stream {
   }
 
   readiness(): Readiness {
-    const grant = resolveSocketGrant(this.host, this.kernelHandle, this.boundGrant);
+    const grant = this.liveGrant();
     if (!grant) return { readable: false, writable: false, hangup: true, error: EBADF };
     const res = this.client.pollReadiness(grant, true);
     if (res.errno !== 0) {
@@ -1086,6 +1112,11 @@ export class KernelSocketStream implements Stream {
     // Intentional no-op: kernel fd close runs through DescriptorTable -> fs.release(handle).
   }
 
+  /** This binding's grant while its slot still names the descriptor it was bound to. */
+  private liveGrant(): SocketDescriptorGrant | undefined {
+    return resolveSocketGrant(this.host.descriptorControl, this.kernelHandle, this.boundGrant);
+  }
+
   private readWithFlags(chunks: readonly Uint8Array[], flags: number): number {
     const res = this.receive(chunks, flags);
     return res.errno !== 0 ? -res.errno : res.count;
@@ -1093,7 +1124,7 @@ export class KernelSocketStream implements Stream {
 
   /** One receive into `chunks`; a datagram socket fills them from one record. */
   private receive(chunks: readonly Uint8Array[], flags: number): SocketRecvResult {
-    const grant = resolveSocketGrant(this.host, this.kernelHandle, this.boundGrant);
+    const grant = this.liveGrant();
     if (!grant) return { ...interruptedRecv(), errno: EBADF };
     if (chunks.length === 1) return this.client.recv(grant, chunks[0]!, flags, true);
     const total = totalChunkLength(chunks);
@@ -1106,7 +1137,7 @@ export class KernelSocketStream implements Stream {
   }
 
   private writeWithFlags(chunks: readonly Uint8Array[], flags: number): number {
-    const grant = resolveSocketGrant(this.host, this.kernelHandle, this.boundGrant);
+    const grant = this.liveGrant();
     if (!grant) return -EBADF;
     if (totalChunkLength(chunks) > NET_DATAGRAM_MAX && this.isDatagram()) return -EMSGSIZE;
     const gathered = gatherChunks(chunks);
