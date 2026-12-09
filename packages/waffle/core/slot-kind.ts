@@ -23,10 +23,6 @@ export const DeviceEndpoint = objectFreeze({
 
 export type DeviceEndpointValue = (typeof DeviceEndpoint)[keyof typeof DeviceEndpoint];
 
-/** Which end of a pipe an endpoint is; the write end is the pipe's secondary endpoint. */
-export const PipeDirection = objectFreeze({
-  READ: "read",
-  WRITE: "write",
-} as const);
-
-export type PipeDirectionValue = (typeof PipeDirection)[keyof typeof PipeDirection];
+/** The end of a pipe an endpoint holds; the write end is the pipe's secondary endpoint. */
+export const PipeDirection = objectFreeze({ READ: "read", WRITE: "write" } as const);
+export type PipeDirection = (typeof PipeDirection)[keyof typeof PipeDirection];

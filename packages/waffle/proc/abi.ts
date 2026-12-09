@@ -59,7 +59,8 @@ import {
 } from "../core/descriptors.js";
 import { parseSpawnRequestJson } from "./owner/spawn-action-parse.js";
 import { FilesystemError, type FileSystem } from "../core/filesystem.js";
-import { PipeController, PipeMode, type PipeEndpoint } from "./pipes.js";
+import { PipeDirection } from "../core/slot-kind.js";
+import { PipeController, type PipeEndpoint } from "./pipes.js";
 import type { TtyEndpoint } from "./tty/endpoint.js";
 import { runTtyIoctl, runTtyOpenPeer, runTtyOpenpt, type TtyAbiHost } from "./abi/tty.js";
 import {
@@ -1038,10 +1039,10 @@ export class ProcessABI {
       wake: this.options.wake,
       interrupted: () => this.pending(),
     });
-    const read = controller.retain(this.options.pid, PipeMode.READ);
+    const read = controller.retain(this.options.pid, PipeDirection.READ);
     let write: PipeEndpoint;
     try {
-      write = controller.retain(this.options.pid, PipeMode.WRITE);
+      write = controller.retain(this.options.pid, PipeDirection.WRITE);
     } catch (error) {
       read.close();
       throw error;

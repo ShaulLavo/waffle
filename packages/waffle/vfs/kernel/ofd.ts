@@ -36,7 +36,7 @@ import {
   type SharedSlotTableWriter,
   type SlotKindValue,
 } from "./slot-table.js";
-import { DeviceEndpoint, PipeDirection, type PipeDirectionValue } from "../../core/slot-kind.js";
+import { DeviceEndpoint, PipeDirection } from "../../core/slot-kind.js";
 import { boundEndpointGrant } from "./endpoint-grant.js";
 import { OfdResourceKind } from "./ofd-resource-kind.js";
 export {
@@ -101,7 +101,7 @@ export type CanonicalOfdResource =
   | {
       readonly kind: "pipe-end";
       readonly endpointId: number;
-      readonly direction: PipeDirectionValue;
+      readonly direction: PipeDirection;
     }
   | { readonly kind: "socket-end"; readonly endpointId: number }
   | { readonly kind: "tty"; readonly endpointId: number; readonly role: "master" | "slave" }
@@ -171,7 +171,7 @@ function buildLastRefDrop(ofd: CanonicalOfd): LastRefDrop | undefined {
   };
 }
 
-function accessMaskForDirection(direction: PipeDirectionValue): number {
+function accessMaskForDirection(direction: PipeDirection): number {
   if (direction === PipeDirection.READ) return SLOT_ACCESS_ALL & ~SlotAccess.WRITE;
   return SLOT_ACCESS_ALL & ~SlotAccess.READ;
 }
@@ -499,7 +499,7 @@ function allocatePipeId(): number {
 }
 
 /** The endpoint id of pipe `pipeId`'s end in `direction`. */
-export function pipeEndpointId(pipeId: number, direction: PipeDirectionValue): number {
+export function pipeEndpointId(pipeId: number, direction: PipeDirection): number {
   return pipeId * 2 + (direction === PipeDirection.WRITE ? 1 : 0);
 }
 
@@ -521,7 +521,7 @@ function requireDeviceKind(deviceKind: number): number {
   return deviceKind;
 }
 
-function pipeEndResource(pipeId: number, direction: PipeDirectionValue): CanonicalOfdResource {
+function pipeEndResource(pipeId: number, direction: PipeDirection): CanonicalOfdResource {
   return {
     kind: OfdResourceKind.PIPE_END,
     endpointId: pipeEndpointId(pipeId, direction),

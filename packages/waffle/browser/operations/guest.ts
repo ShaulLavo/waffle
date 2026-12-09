@@ -1,6 +1,7 @@
 import { RIGHT_FD_READ, RIGHT_POLL_FD_READWRITE } from "../../core/rights.js";
 import type { DescriptorTable } from "../../core/descriptors.js";
-import { PipeEndpoint, PipeMode } from "../../proc/pipes.js";
+import { PipeDirection } from "../../core/slot-kind.js";
+import { PipeEndpoint } from "../../proc/pipes.js";
 import { controlWait } from "../../proc/control.js";
 import {
   DataViewConstructor,
@@ -35,7 +36,7 @@ function qualifyingPipe(
       !!descriptor &&
       (descriptor.rightsBase & PIPE_READ_RIGHTS) === PIPE_READ_RIGHTS &&
       isInstance(descriptor.resource, PipeEndpoint) &&
-      descriptor.resource.mode === PipeMode.READ
+      descriptor.resource.mode === PipeDirection.READ
     );
   } catch {
     // The actual import owns validation and its error result.

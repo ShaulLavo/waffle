@@ -16,7 +16,8 @@ import {
   weakMapHas,
   weakMapSet,
 } from "../intrinsics.ts";
-import type { PipeEndpointHandle, PipeMode, PipeReservation } from "../pipes.js";
+import type { PipeDirection } from "../../core/slot-kind.js";
+import type { PipeEndpointHandle, PipeReservation } from "../pipes.js";
 import type { TtyRole } from "../tty/table.js";
 import { ProcessErrno, ProcessError } from "../types.js";
 import { NodeKinds } from "../../core/node-kinds.js";
@@ -33,7 +34,7 @@ import { ResourceKind } from "./resource-kind.js";
 /** A pipe end as a spawn names it: the parent's process-level hold of one ring. */
 export interface WirePipe {
   readonly pipeId: string;
-  readonly mode: PipeMode;
+  readonly mode: PipeDirection;
   readonly slot: number;
   readonly incarnation: number;
 }
@@ -197,7 +198,7 @@ export function requestNeedsAttachment(request: {
 
 interface DescribedPipe {
   readonly id: string;
-  readonly mode: PipeMode;
+  readonly mode: PipeDirection;
   readonly slot: number;
   readonly incarnation: number;
   readonly fdflags: SharedArrayBuffer;

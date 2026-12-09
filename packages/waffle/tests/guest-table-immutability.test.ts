@@ -1,12 +1,11 @@
 import { expect, test } from "bun:test";
 import { DeviceEndpoint } from "../core/descriptors.js";
-import { PipeDirection } from "../core/slot-kind.js";
 import { NodeKinds } from "../core/node-kinds.js";
 import { TtyDeviceKind } from "../core/filesystem.js";
 import { OpenAccess } from "../core/open-access.js";
 import { OwnerState, RevocationState } from "../core/shared-fs-cells.js";
 import { SyntheticKind, SyntheticName } from "../core/synthetic-names.js";
-import { PipeMode } from "../proc/pipe/control.js";
+import { PipeDirection } from "../core/slot-kind.js";
 import { GroupPlan } from "../memory/reservations.js";
 import { SharedMemoryRefusalKind } from "../memory/shared-memory-refusal.js";
 import { FilesystemWait } from "../proc/abi/poll.js";
@@ -119,7 +118,6 @@ const TABLES: Readonly<Record<string, object>> = {
   DeviceEndpoint,
   EndpointInstallFlag,
   PipeDirection,
-  PipeMode,
   WatchDrainKind,
   RemoteValueKind,
   NetRequestType,

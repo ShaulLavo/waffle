@@ -90,12 +90,8 @@ export {
   attachPipeEndpoint,
   attachPipePublicationRegistry,
 } from "./pipes.js";
-export type {
-  PipeMode,
-  PipeOptions,
-  PipeEndpointHandle,
-  PipePublicationRegistryHandle,
-} from "./pipes.js";
+export type { PipeDirection } from "../core/slot-kind.js";
+export type { PipeOptions, PipeEndpointHandle, PipePublicationRegistryHandle } from "./pipes.js";
 export {
   WorkerPipeHost,
   WorkerPipeBroker,
