@@ -67,15 +67,18 @@ export interface ResponseSink {
   error(message: string): void;
 }
 
-type State =
-  | "head"
-  | "length"
-  | "chunk-size"
-  | "chunk-data"
-  | "chunk-crlf"
-  | "trailers"
-  | "close"
-  | "done";
+/** Where the response parser is in the current message; the value also names the state in limit errors. */
+const ParserState = {
+  Head: "head",
+  Length: "length",
+  ChunkSize: "chunk-size",
+  ChunkData: "chunk-data",
+  ChunkCrlf: "chunk-crlf",
+  Trailers: "trailers",
+  Close: "close",
+  Done: "done",
+} as const;
+type State = (typeof ParserState)[keyof typeof ParserState];
 
 const NO_BODY = new Set([204, 304]);
 const MAX_HEAD_BYTES = 64 * 1024;
@@ -91,7 +94,7 @@ export class ResponseParser {
   private store: Uint8Array = EMPTY;
   /** Leading `pending` bytes already searched for the current delimiter. */
   private scanned = 0;
-  private state: State = "head";
+  private state: State = ParserState.Head;
   private remaining = 0;
   private trailerBytes = 0;
 
@@ -102,11 +105,11 @@ export class ResponseParser {
   ) {}
 
   get done(): boolean {
-    return this.state === "done";
+    return this.state === ParserState.Done;
   }
 
   push(bytes: Uint8Array): void {
-    if (this.state === "done") return;
+    if (this.state === ParserState.Done) return;
     try {
       while (bytes.length > 0 && !this.done) {
         // Recheck framing after each bounded metadata slice; body delivery has no byte cap.
@@ -124,20 +127,20 @@ export class ResponseParser {
   private inputCount(available: number): number {
     let limit = available;
     switch (this.state) {
-      case "length":
-      case "chunk-data":
+      case ParserState.Length:
+      case ParserState.ChunkData:
         limit = this.remaining;
         break;
-      case "head":
+      case ParserState.Head:
         limit = MAX_HEAD_BYTES - this.pending.length;
         break;
-      case "chunk-size":
+      case ParserState.ChunkSize:
         limit = MAX_CHUNK_LINE_BYTES - this.pending.length;
         break;
-      case "trailers":
+      case ParserState.Trailers:
         limit = MAX_TRAILER_BYTES - this.trailerBytes - this.pending.length;
         break;
-      case "chunk-crlf":
+      case ParserState.ChunkCrlf:
         limit = 2 - this.pending.length;
         break;
     }
@@ -192,10 +195,10 @@ export class ResponseParser {
 
   /** The guest closed the connection. */
   end(): void {
-    if (this.state === "done") return;
-    if (this.state === "close") return this.finish();
+    if (this.state === ParserState.Done) return;
+    if (this.state === ParserState.Close) return this.finish();
     this.fail(
-      this.state === "head"
+      this.state === ParserState.Head
         ? "the server closed the connection without a response"
         : "the server closed the connection mid-response",
     );
@@ -204,28 +207,28 @@ export class ResponseParser {
   private process(): void {
     for (;;) {
       const progressed = this.step();
-      if (!progressed || this.state === "done") return;
+      if (!progressed || this.state === ParserState.Done) return;
     }
   }
 
   /** Handles what it can in the current state; false when more bytes are needed. */
   private step(): boolean {
     switch (this.state) {
-      case "head":
+      case ParserState.Head:
         return this.parseHead();
-      case "length":
+      case ParserState.Length:
         return this.passBody();
-      case "close":
+      case ParserState.Close:
         return this.passBody();
-      case "chunk-size":
+      case ParserState.ChunkSize:
         return this.parseChunkSize();
-      case "chunk-data":
+      case ParserState.ChunkData:
         return this.passBody();
-      case "chunk-crlf":
+      case ParserState.ChunkCrlf:
         return this.skipCrlf();
-      case "trailers":
+      case ParserState.Trailers:
         return this.skipTrailers();
-      case "done":
+      case ParserState.Done:
         return false;
     }
   }
@@ -268,33 +271,33 @@ export class ResponseParser {
     if (status >= 100 && status < 200 && status !== 101) return true;
     this.sink.head({ status, statusText: match[2] ?? "", headers });
     this.state = this.bodyFraming(status, headers);
-    if (this.state === "done") this.finish();
+    if (this.state === ParserState.Done) this.finish();
     return true;
   }
 
   private bodyFraming(status: number, headers: [string, string][]): State {
-    if (this.isHead || NO_BODY.has(status) || status < 200) return "done";
+    if (this.isHead || NO_BODY.has(status) || status < 200) return ParserState.Done;
     const get = (name: string) => headers.find(([n]) => n === name)?.[1];
-    if (get("transfer-encoding")?.toLowerCase().includes("chunked")) return "chunk-size";
+    if (get("transfer-encoding")?.toLowerCase().includes("chunked")) return ParserState.ChunkSize;
     const length = get("content-length");
-    if (length === undefined) return "close";
+    if (length === undefined) return ParserState.Close;
     this.remaining = Number(length);
     if (!Number.isSafeInteger(this.remaining) || this.remaining < 0)
       throw new Error(`bad content-length: ${length}`);
-    return this.remaining === 0 ? "done" : "length";
+    return this.remaining === 0 ? ParserState.Done : ParserState.Length;
   }
 
   /** Passes body bytes through: all of them (until close), or up to `remaining`. */
   private passBody(): boolean {
     if (this.pending.length === 0) return false;
-    const bounded = this.state !== "close";
+    const bounded = this.state !== ParserState.Close;
     const count = bounded ? Math.min(this.remaining, this.pending.length) : this.pending.length;
     this.sink.data(this.pending.slice(0, count));
     this.consume(count);
     if (!bounded) return false;
     this.remaining -= count;
     if (this.remaining > 0) return false;
-    if (this.state === "chunk-data") this.state = "chunk-crlf";
+    if (this.state === ParserState.ChunkData) this.state = ParserState.ChunkCrlf;
     else this.finish();
     return true;
   }
@@ -309,7 +312,7 @@ export class ResponseParser {
     if (!Number.isSafeInteger(size))
       throw new Error(`bad chunk size: ${JSON.stringify(line.slice(0, 40))}`);
     this.remaining = size;
-    this.state = size === 0 ? "trailers" : "chunk-data";
+    this.state = size === 0 ? ParserState.Trailers : ParserState.ChunkData;
     return true;
   }
 
@@ -318,7 +321,7 @@ export class ResponseParser {
     if (this.pending[0] !== 13 || this.pending[1] !== 10)
       throw new Error("bad chunk terminator: expected CRLF");
     this.consume(2);
-    this.state = "chunk-size";
+    this.state = ParserState.ChunkSize;
     return true;
   }
 
@@ -332,15 +335,15 @@ export class ResponseParser {
   }
 
   private finish(): void {
-    this.state = "done";
+    this.state = ParserState.Done;
     this.pending = this.store = EMPTY;
     this.scanned = 0;
     this.sink.end();
   }
 
   private fail(message: string): void {
-    if (this.state === "done") return;
-    this.state = "done";
+    if (this.state === ParserState.Done) return;
+    this.state = ParserState.Done;
     this.pending = this.store = EMPTY;
     this.scanned = 0;
     this.sink.error(message);

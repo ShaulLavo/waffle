@@ -11,6 +11,7 @@ import {
   typedArrayByteOffset,
   typedArrayLength,
 } from "../../proc/intrinsics/core.js";
+import { SeekWhence } from "../seek-whence.js";
 import { type ControlCells, controlLoad, controlWait } from "../control/cells.js";
 import { RestartClass, RestartError, runInterruptibleImport } from "../control/signal-restart.js";
 
@@ -191,7 +192,7 @@ function lockWaitControl(opts: WasiOptions): LockWaitControl | undefined {
   };
 }
 
-const LOCK_WHENCE = ["set", "current", "end"] as const;
+const LOCK_WHENCE = [SeekWhence.Set, SeekWhence.Current, SeekWhence.End] as const;
 
 export function releasePosixHandle(state: WasiState, resource: Resource): void {
   if (resource.kind !== NodeKinds.FILE && resource.kind !== NodeKinds.DIRECTORY) return;
@@ -349,7 +350,7 @@ function isInterruptPending(opts: WasiOptions): boolean {
 
 function fileReadableBytes(state: WasiState, handle: number): number {
   const size = BigInt(state.opts.fs.stat(handle).size);
-  const offset = state.opts.fs.seek(handle, 0n, "current");
+  const offset = state.opts.fs.seek(handle, 0n, SeekWhence.Current);
   return offset >= size ? 0 : Number(size - offset);
 }
 

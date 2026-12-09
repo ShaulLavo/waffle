@@ -3,6 +3,7 @@ import {
   WAIT_REGISTRATION_WORDS,
   type CapturedWaitRegistration,
 } from "../interrupt/wait.ts";
+import { SeekWhence } from "../core/seek-whence.ts";
 import type { FileStat } from "../core/filesystem.ts";
 import {
   scheduleTimeout,
@@ -219,7 +220,9 @@ function parseSeek(value: object, fd: number): ThreadOperation | undefined {
   if (!("offset" in value) || !validSeekOffset(value.offset)) return;
   if (
     !("whence" in value) ||
-    (value.whence !== "set" && value.whence !== "current" && value.whence !== "end")
+    (value.whence !== SeekWhence.Set &&
+      value.whence !== SeekWhence.Current &&
+      value.whence !== SeekWhence.End)
   )
     return;
   return { kind: ThreadOp.Seek, fd, offset: value.offset, whence: value.whence };

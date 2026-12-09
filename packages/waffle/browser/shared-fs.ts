@@ -1,4 +1,9 @@
 import { MessageChannelConstructor } from "../proc/intrinsics/host.js";
+import {
+  SharedFilesystemStatus,
+  type SharedFilesystemState,
+  type SharedFilesystemStateObserver,
+} from "./shared-fs-state.js";
 import { stampTtyTableBootTimeOnce } from "../core/tty-table-boot.js";
 import { RECHECK_MS } from "../core/lifetime.js";
 import { ExitDeadline } from "./exit-deadline.js";
@@ -11,13 +16,9 @@ import {
   SiblingLaneMap,
 } from "../vfs/worker/park-registry.js";
 import { FilesystemError, type FileHandle } from "../core/filesystem.js";
+import type { ChargedLane, ChargedLanes } from "./shared-fs-lanes.js";
 import { allocateSharedControl } from "../memory/control.js";
-import {
-  bytes,
-  type BufferCharge,
-  type Headroom,
-  type RuntimeReservations,
-} from "../memory/reservations.js";
+import { bytes, type Headroom, type RuntimeReservations } from "../memory/reservations.js";
 import { REVOCATION_WORD, RevocationState } from "../core/shared-fs-cells.js";
 import { Errno, isVfsErrnoError } from "../vfs/errno.js";
 import type { LastRefDrop } from "../vfs/kernel/ofd.js";
@@ -54,6 +55,7 @@ import {
   type FilesystemWatchOptions,
   type LaneAllocator,
   type ReadFileOptions,
+  RuntimeStartupStage,
   type RuntimeStartupObserver,
   type SlotTableAllocator,
   type VfsConnection,
@@ -136,22 +138,11 @@ export interface DirectoryHandleLease {
   release(): void;
 }
 
-/** @public Lifecycle status reported by the shared filesystem state observer. */
-export type SharedFilesystemStatus = "opening" | "waiting" | "ready" | "failed" | "disposed";
-
-export interface SharedFilesystemState {
-  readonly status: SharedFilesystemStatus;
-  readonly error?: Error;
-  readonly lockGrantedAt?: number;
-}
-
-/**
- * Called with each new state. The filesystem does not wait for a returned promise, and a
- * rejection from it is the observer's own to report.
- */
-export type SharedFilesystemStateObserver = (
-  state: SharedFilesystemState,
-) => void | PromiseLike<void>;
+export {
+  SharedFilesystemStatus,
+  type SharedFilesystemState,
+  type SharedFilesystemStateObserver,
+} from "./shared-fs-state.js";
 
 export interface SharedFilesystemOptions {
   /** Storage engine for `/`: `"opfs"`, `"indexeddb"`, `"memory"`, or `"auto"` (default `"memory"`). */
@@ -216,24 +207,6 @@ const defaultFilesystemWorker = (): Worker =>
  * finishes the cleanup, and a later `dispose()` joins it again with a fresh bound.
  */
 const KERNEL_EXIT_WAIT_MS = 3 * RECHECK_MS;
-
-interface ChargedLane {
-  readonly charge: BufferCharge;
-  /** Strong pin while the kernel may still map this lane; avoids premature GC receipts. */
-  pinned?: SharedArrayBuffer;
-  /** Guest Worker may still map this backing until `releaseLanes` proves or abandons exit. */
-  deferred?: boolean;
-}
-
-/** A process's charged lanes, context slot table, and the kernel's release of its pid. */
-interface ChargedLanes {
-  readonly lanes: Map<number, ChargedLane>;
-  slotTable?: ChargedLane;
-  kernel?: Promise<void>;
-  kernelReleased?: boolean;
-  /** Survives disposal so a late positive exit proof still lifts the guest hold on exposed backings. */
-  exposed?: boolean;
-}
 
 // A kernel without exit proof may still map the runtime's lanes after native termination.
 const unprovenKernelStops = new Set<SharedFilesystem>();
@@ -355,7 +328,7 @@ export class SharedFilesystem {
    * to it leaves the runtime. A `worker` source alone does not say so; tests serve our own kernel.
    */
   private readonly embedderKernel: boolean;
-  private _state: SharedFilesystemState = Object.freeze({ status: "opening" });
+  private _state: SharedFilesystemState = Object.freeze({ status: SharedFilesystemStatus.Opening });
   private disposed = false;
   private sealed = false;
   /** The kernel's exit is proven and the OPFS Worker has stopped. */
@@ -487,7 +460,7 @@ export class SharedFilesystem {
       ready.catch(() => {});
       client.stopExitWatch();
     };
-    this.startupStep(() => onStartupStage?.("opening"), abortStartup);
+    this.startupStep(() => onStartupStage?.(RuntimeStartupStage.Opening), abortStartup);
     const abandoned = Promise.withResolvers<never>();
     this.abandonStartup = abandoned.reject;
     const failed = (err: unknown): never => {
@@ -496,13 +469,14 @@ export class SharedFilesystem {
         ? abandonedStartupError(abandonment.reason)
         : normalizeError(err, this.vfs.implementation);
       this.fatal = mapped;
-      const published = this._state.status !== "disposed";
-      if (published) this._state = Object.freeze({ status: "failed", error: mapped });
+      const published = this._state.status !== SharedFilesystemStatus.Disposed;
+      if (published)
+        this._state = Object.freeze({ status: SharedFilesystemStatus.Failed, error: mapped });
       // A disposal in flight is awaiting the kernel's answer; it stops the Workers itself.
       if (!this.disposed) this.failStartup(client, err, mapped);
       // Observers run once the state and the fence are final: one may reenter, even dispose.
       if (published) reportFailure(() => this.notifyState());
-      reportFailure(() => onStartupStage?.("failed", mapped));
+      reportFailure(() => onStartupStage?.(RuntimeStartupStage.Failed, mapped));
       throw mapped;
     };
     this.readyPromise = Promise.race([ready, abandoned.promise]).then(({ rootBackend }) => {
@@ -514,10 +488,10 @@ export class SharedFilesystem {
       // Only persistent workspaces take the cross-tab writer lock.
       this.transitionState(
         this.vfs.persistent
-          ? { status: "ready", lockGrantedAt: performance.now() }
-          : { status: "ready" },
+          ? { status: SharedFilesystemStatus.Ready, lockGrantedAt: performance.now() }
+          : { status: SharedFilesystemStatus.Ready },
       );
-      onStartupStage?.("ready");
+      onStartupStage?.(RuntimeStartupStage.Ready);
     }, failed);
     this.readyPromise.catch(() => {});
     // Only `ready()` rejects with the signal's own reason, whatever value it is. Everything inside
@@ -587,7 +561,12 @@ export class SharedFilesystem {
     const abandon = () => {
       // A disposal already under way, from the moment its shutdown began, abandoned the startup
       // itself: its outcome stands.
-      if (this._state.status !== "opening" || this.shuttingDown || this.disposal) return;
+      if (
+        this._state.status !== SharedFilesystemStatus.Opening ||
+        this.shuttingDown ||
+        this.disposal
+      )
+        return;
       // Settle the startup with the signal's reason now: the kernel's answer may still arrive first.
       this.abandonment = { reason: signal.reason };
       this.abandonStartup(signal.reason);
@@ -1337,7 +1316,11 @@ export class SharedFilesystem {
     const exit = this.kernelReleasing(identity.pid, this.host.exitProcess(identity.pid));
     const tracked = this.track(exit);
     void tracked.catch(() => {});
-    if (this.ownershipLost || this._state.status !== "ready" || this.kernelHalted)
+    if (
+      this.ownershipLost ||
+      this._state.status !== SharedFilesystemStatus.Ready ||
+      this.kernelHalted
+    )
       return Promise.resolve();
     return this.released(tracked);
   }
@@ -1351,7 +1334,7 @@ export class SharedFilesystem {
     await waitForVfsQuiescence(identity);
     this.lanes.delete(identity.laneId);
     this.dropStagedPort(identity.laneId);
-    if (this.ownershipLost || this._state.status !== "ready") return;
+    if (this.ownershipLost || this._state.status !== SharedFilesystemStatus.Ready) return;
     const detach = async () => {
       await Promise.all(
         Array.from(siblings, (sibling) =>
@@ -1466,7 +1449,7 @@ export class SharedFilesystem {
     } finally {
       // A disposal that stopped waiting on the kernel leaves no one to settle its startup.
       this.abandonStartup(new Error("Filesystem was disposed before its startup settled"));
-      this.transitionState({ status: "disposed" });
+      this.transitionState({ status: SharedFilesystemStatus.Disposed });
     }
     if (outcome.failed) throw outcome.error;
     // A kernel disposal failed may have answered nothing: its loss is the result.
@@ -1531,7 +1514,11 @@ export class SharedFilesystem {
   }
 
   private startupPending(): boolean {
-    return this.vfs.persistent && this._state.status === "opening" && !this.skipKernelShutdown;
+    return (
+      this.vfs.persistent &&
+      this._state.status === SharedFilesystemStatus.Opening &&
+      !this.skipKernelShutdown
+    );
   }
 
   /**
@@ -1675,7 +1662,7 @@ export class SharedFilesystem {
     this.parks.wakeAllAndNotifyLost();
     this.stopWatches();
     attemptStop(() => this.stopWorkers());
-    if (!this.disposed) this.transitionState({ status: "failed", error });
+    if (!this.disposed) this.transitionState({ status: SharedFilesystemStatus.Failed, error });
     this.onOwnershipLost?.();
   }
 

@@ -1,4 +1,5 @@
 import { NodeKinds } from "./node-kinds.js";
+import type { SeekWhence } from "./seek-whence.js";
 import { SyntheticName } from "./synthetic-names.js";
 import type { SlotClosed } from "./slot-closed.js";
 export class FilesystemError extends Error {
@@ -291,7 +292,7 @@ export interface FileSystem {
   /** Bytes transferred, or negative WASI errno; omitting `offset` uses the open file cursor. */
   write(handle: FileHandle, chunks: readonly Uint8Array[], offset?: number): number;
   /** Move or query the open file cursor. Throws FilesystemError on failure. */
-  seek(handle: FileHandle, offset: bigint, whence: "set" | "current" | "end"): bigint;
+  seek(handle: FileHandle, offset: bigint, whence: SeekWhence): bigint;
   /** Read live open-file-description flags (`FDFLAG_APPEND | FDFLAG_NONBLOCK`), or `undefined` if unmanaged. */
   getFileFlags?(handle: FileHandle): number | undefined;
   /** Update live open-file-description flags (`FDFLAG_APPEND | FDFLAG_NONBLOCK`). Zero on success, positive WASI errno on failure. */
@@ -478,7 +479,7 @@ export const F_UNLCK = 2;
 
 interface FileLockRange {
   readonly type: 0 | 1 | 2;
-  readonly whence?: "set" | "current" | "end";
+  readonly whence?: SeekWhence;
   readonly start: number | bigint;
   /** Length in bytes; 0 means to EOF (infinity). */
   readonly len: number | bigint;

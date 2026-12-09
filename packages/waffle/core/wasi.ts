@@ -1,4 +1,5 @@
 import { WasmForkImport, WasmImportModule, WasmJsKind } from "../memory/wasm-format.js";
+import { SeekWhence } from "./seek-whence.js";
 import {
   RIGHTS_ALL,
   RIGHT_FD_DATASYNC,
@@ -147,7 +148,7 @@ function hasNonEmptyChunks(chunks: readonly Uint8Array[]): boolean {
   return false;
 }
 
-const SEEK_WHENCE = ["set", "current", "end"] as const;
+const SEEK_WHENCE = [SeekWhence.Set, SeekWhence.Current, SeekWhence.End] as const;
 
 type FdWrite = (fd: number, iovs: number, count: number, nwritten: number) => number;
 
@@ -1225,7 +1226,7 @@ export class Wasi {
           return SUCCESS;
         }
         if (resource.kind !== NodeKinds.FILE) return ESPIPE;
-        const pos = this.opts.fs.seek(resource.handle, 0n, "current");
+        const pos = this.opts.fs.seek(resource.handle, 0n, SeekWhence.Current);
         this.view().setBigUint64(ptr, pos, true);
         return SUCCESS;
       }),
