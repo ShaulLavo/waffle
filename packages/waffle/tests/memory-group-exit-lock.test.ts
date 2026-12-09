@@ -899,7 +899,6 @@ function fixedSource() {
     failed() {},
   };
   const sizing = {
-    arena: { bytes: 0, fallback: null },
     groupShape: () => ({ kind: "fixed", pages: 16 }),
   } as unknown as ReservationSizing;
   const groups = new MemoryGroups({ stackBytes: 64 * 1024, maximumPages: 16 }, source, sizing);
@@ -1090,7 +1089,7 @@ function ledgerGroups(platform: SharedMemoryPlatform = boundedPlatform) {
 
 test("a reservation aborted before launch leaves its group's backing and the runtime refundable", () => {
   const { runtime, groups, charges } = ledgerGroups();
-  runtime.arenas.create(null);
+  runtime.buffer("filesystem-slot-table", { kind: "fixed-buffer", length: bytes(PAGE_BYTES) });
   const lane = runtime.buffer("filesystem-root", {
     kind: "fixed-buffer",
     length: bytes(PAGE_BYTES),
@@ -1103,16 +1102,16 @@ test("a reservation aborted before launch leaves its group's backing and the run
   expect(lane.byteLength).toBe(PAGE_BYTES);
 });
 
-test("a group whose member stop failed keeps every lane and arena charged through disposal", () => {
+test("a group whose member stop failed keeps every lane and slot table charged through disposal", () => {
   const { runtime, groups, charges } = ledgerGroups();
-  runtime.arenas.create(null);
+  runtime.buffer("filesystem-slot-table", { kind: "fixed-buffer", length: bytes(PAGE_BYTES) });
   runtime.buffer("filesystem-root", { kind: "fixed-buffer", length: bytes(PAGE_BYTES) });
   const only = groups.admit(1, "d", "new");
   only.launch().request.port.close();
   // Its Worker's terminate threw: the group's backing is debt, and that Worker may map anything.
   only.failed();
   runtime.dispose();
-  expect(charges()).toEqual(["filesystem-root", "memory-group", "request-arena"]);
+  expect(charges()).toEqual(["filesystem-root", "filesystem-slot-table", "memory-group"]);
 });
 
 for (const proven of [true, false])
