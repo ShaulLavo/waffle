@@ -1,14 +1,15 @@
 import { admitProcessObservation, captureNativeReturn } from "./observation.js";
+import { directoryState, wakeDirectory, type DirectoryHandle } from "./directory.js";
 import {
-  directoryState,
-  peekDirectoryJob,
-  peekDirectoryProcess,
-  probeDirectoryJob,
-  probeDirectoryLogicalPid,
-  probeDirectoryProcess,
-  wakeDirectory,
-  type DirectoryHandle,
-} from "./directory.js";
+  canProbeJobTarget,
+  canProbeTarget,
+  canSignalJobTarget,
+  canSignalLogicalProcess,
+  canSignalTarget,
+  canWaitJobTarget,
+  isLiveDirectoryJob,
+  isLiveDirectoryRecord,
+} from "./supervisor/authorization.js";
 import type { SpawnFinalizer } from "./supervisor/spawn-finalizer.js";
 import { isInt32Array, isSharedArrayBuffer } from "./intrinsics/host.js";
 import {
@@ -220,139 +221,37 @@ export class ProcessSupervisor {
   }
   private requireLiveCaller(callerPid: number): ProcessRecord {
     const caller = this.table.require(callerPid);
-    if (this.disposed || caller.result !== null || readOutcome(caller.outcome))
+    if (this.disposed || caller.result !== null || caller.revoked || readOutcome(caller.outcome))
       throw new ProcessError(ProcessErrno.SRCH, "process has exited");
     return caller;
   }
-  private callerDirectory(caller: ProcessRecord): SharedArrayBuffer | undefined {
-    return caller.outcome instanceof OutcomeCell ? caller.outcome.validity.buffer : undefined;
-  }
-  private isLiveDirectoryRecord(record: ProcessRecord): boolean {
-    return (
-      !(record.outcome instanceof OutcomeCell) ||
-      peekDirectoryProcess(record.outcome.validity.buffer, record.pid) !== undefined
-    );
-  }
-  private isLiveDirectoryJob(jobId: number): boolean {
-    const directory = this.table.jobDirectory(jobId);
-    return !directory || peekDirectoryJob(directory, jobId) !== undefined;
-  }
-  private controls(callerPid: number, pid: number): boolean {
-    let target: number | undefined = pid;
-    while (target !== undefined && target !== 0) {
-      if (target === callerPid) return true;
-      target = this.table.parentOf(target);
-    }
-    return false;
-  }
   /** Guest adapters may signal themselves and descendants, never a sibling or ancestor. */
   canSignal(callerPid: number, pid: number): boolean {
-    const caller = this.requireLiveCaller(callerPid);
-    const target = this.table.require(pid);
-    if (caller.rootPid === undefined || target.rootPid !== caller.rootPid)
-      throw new ProcessError(ProcessErrno.SRCH, `unknown process ${pid}`);
-    return this.controls(callerPid, pid);
+    return canSignalTarget(this.table, this.requireLiveCaller(callerPid), callerPid, pid);
   }
   /** Signal 0 execution-handle probe: authoritative shared directory for directory-backed targets. */
   canProbe(callerPid: number, pid: number): boolean {
-    const caller = this.requireLiveCaller(callerPid);
-    const target = this.table.get(pid);
-    if (target) {
-      if (caller.rootPid === undefined || target.rootPid !== caller.rootPid)
-        throw new ProcessError(ProcessErrno.SRCH, `unknown process ${pid}`);
-      if (target.outcome instanceof OutcomeCell) {
-        if (!peekDirectoryProcess(target.outcome.validity.buffer, pid))
-          throw new ProcessError(ProcessErrno.SRCH, `unknown process ${pid}`);
-        return (
-          this.controls(callerPid, pid) ||
-          probeDirectoryProcess(target.outcome.validity.buffer, callerPid, pid)
-        );
-      }
-      return this.controls(callerPid, pid);
-    }
-    const directory = this.callerDirectory(caller);
-    if (directory) return probeDirectoryProcess(directory, callerPid, pid);
-    throw new ProcessError(ProcessErrno.SRCH, `unknown process ${pid}`);
+    return canProbeTarget(this.table, this.requireLiveCaller(callerPid), callerPid, pid);
   }
   /** Probe a logical process PID P across live and uncollected zombie members. */
   canSignalProcess(callerPid: number, processId: number): boolean {
-    const caller = this.requireLiveCaller(callerPid);
-    if (
-      caller.rootPid === undefined ||
-      !Number.isInteger(processId) ||
-      processId <= 0 ||
-      processId > 0x7fffffff
-    )
-      throw new ProcessError(ProcessErrno.SRCH, `unknown process ${processId}`);
-    let found = false;
-    for (const record of this.table.values()) {
-      if (
-        record.rootPid !== caller.rootPid ||
-        record.processIdentity.pid !== processId ||
-        !this.isLiveDirectoryRecord(record)
-      )
-        continue;
-      found = true;
-      if (this.controls(callerPid, record.pid)) return true;
-    }
-    const directory = this.callerDirectory(caller);
-    if (directory) {
-      try {
-        if (probeDirectoryLogicalPid(directory, callerPid, processId)) return true;
-        found = true;
-      } catch (error) {
-        if (!(error instanceof ProcessError) || error.errno !== ProcessErrno.SRCH) throw error;
-      }
-    }
-    if (!found) throw new ProcessError(ProcessErrno.SRCH, `unknown process ${processId}`);
-    return false;
+    return canSignalLogicalProcess(
+      this.table,
+      this.requireLiveCaller(callerPid),
+      callerPid,
+      processId,
+    );
   }
   canSignalJob(callerPid: number, jobId: number): boolean {
-    const caller = this.requireLiveCaller(callerPid);
-    const job = this.table.job(jobId);
-    if (!job || caller.rootPid === undefined || job.rootPid !== caller.rootPid)
-      throw new ProcessError(ProcessErrno.SRCH, `unknown job ${jobId}`);
-    return job.controlParent === callerPid;
+    return canSignalJobTarget(this.table, this.requireLiveCaller(callerPid), callerPid, jobId);
   }
   /** Signal 0 job probe: authoritative shared directory for directory-backed jobs. */
   canProbeJob(callerPid: number, jobId: number): boolean {
-    const caller = this.requireLiveCaller(callerPid);
-    const job = this.table.job(jobId);
-    if (job) {
-      if (caller.rootPid === undefined || job.rootPid !== caller.rootPid)
-        throw new ProcessError(ProcessErrno.SRCH, `unknown job ${jobId}`);
-      const directory = this.table.jobDirectory(jobId);
-      if (directory) {
-        if (!peekDirectoryJob(directory, jobId))
-          throw new ProcessError(ProcessErrno.SRCH, `unknown job ${jobId}`);
-        return job.controlParent === callerPid || probeDirectoryJob(directory, callerPid, jobId);
-      }
-      return job.controlParent === callerPid;
-    }
-    const directory = this.callerDirectory(caller);
-    if (directory) return probeDirectoryJob(directory, callerPid, jobId);
-    throw new ProcessError(ProcessErrno.SRCH, `unknown job ${jobId}`);
+    return canProbeJobTarget(this.table, this.requireLiveCaller(callerPid), callerPid, jobId);
   }
   /** A job is controlled by its owner and every live or retained ancestor of that owner. */
   canWaitJob(callerPid: number, jobId: number): boolean {
-    // A synchronously accepted worker reap can reach the page after its caller was reaped
-    // by an ancestor. Retained identities still authenticate that queued owner-chain action.
-    if (this.table.parentOf(callerPid) === undefined)
-      throw new ProcessError(ProcessErrno.SRCH, `unknown process ${callerPid}`);
-    const job = this.table.job(jobId);
-    if (!job)
-      throw new ProcessError(
-        this.table.wasJob(jobId) ? ProcessErrno.CHILD : ProcessErrno.SRCH,
-        `unknown or reaped job ${jobId}`,
-      );
-    const seen = new Set<number>();
-    let owner: number | undefined = job.controlParent;
-    while (owner !== undefined && owner !== 0 && !seen.has(owner)) {
-      if (owner === callerPid) return true;
-      seen.add(owner);
-      owner = this.table.parentOf(owner);
-    }
-    return false;
+    return canWaitJobTarget(this.table, callerPid, jobId);
   }
   private requireWaitJob(callerPid: number, jobId: number) {
     const job = this.table.job(jobId);
@@ -733,7 +632,12 @@ export class ProcessSupervisor {
     if (!parent && (!admitted || !retained))
       throw new ProcessError(ProcessErrno.SRCH, `unknown process ${parentPid}`);
     if (admitted) return;
-    if (parent!.result || parent!.signal === Signal.SIGKILL || readOutcome(parent!.outcome))
+    if (
+      parent!.result ||
+      parent!.revoked ||
+      parent!.signal === Signal.SIGKILL ||
+      readOutcome(parent!.outcome)
+    )
       throw new ProcessError(ProcessErrno.SRCH, "parent process has exited or is being killed");
     if (kind === "thread") this.checkThreadImage(parent!, parent!.image);
   }
@@ -1100,7 +1004,7 @@ export class ProcessSupervisor {
       return await this.options.commitExec(record.pid, generation);
     } catch (error) {
       // Lost acknowledgement: keep the image fence closed and end the process via SIGKILL.
-      if (!readOutcome(record.outcome)) this.recordKill(record);
+      if (!record.revoked && !readOutcome(record.outcome)) this.recordKill(record);
       throw error;
     }
   }
@@ -1137,8 +1041,7 @@ export class ProcessSupervisor {
       replacement.state = { phase: "launching" };
       if (!replacement.install(successor)) {
         await replacement.cancel();
-        const outcome = readOutcome(record.outcome);
-        if (outcome) this.retirement.finish(pid, outcome);
+        this.adoptReplacementOutcome(record);
         return;
       }
       image.phase = "retired";
@@ -1283,11 +1186,16 @@ export class ProcessSupervisor {
     const sig = checkedKillSignal(signal),
       record = this.table.require(pid);
     if (sig === 0) {
-      if (!this.isLiveDirectoryRecord(record))
+      if (!isLiveDirectoryRecord(record))
         throw new ProcessError(ProcessErrno.SRCH, `unknown process ${pid}`);
       return;
     }
     if (record.result) return;
+    if (record.revoked) {
+      if (!isLiveDirectoryRecord(record))
+        throw new ProcessError(ProcessErrno.SRCH, `unknown process ${pid}`);
+      return;
+    }
     if (
       sig !== Signal.SIGKILL &&
       record.outcome instanceof OutcomeCell &&
@@ -1304,7 +1212,7 @@ export class ProcessSupervisor {
   observeSignal(pid: number, signal: number, onRevocationFailure?: (error: unknown) => void): void {
     checkedSignalNumber(signal);
     const record = this.table.require(pid);
-    if (!record.result) {
+    if (!record.result && !record.revoked) {
       const requested = controlLoad(record.requestedSignal, 0);
       if (requested === Signal.SIGKILL) this.recordKill(record);
       else if (record.signal !== Signal.SIGKILL && requested !== 0) record.signal = requested;
@@ -1327,7 +1235,7 @@ export class ProcessSupervisor {
   /** Explicit guest default action. A random trap after a handled signal is not a signal exit. */
   defaultSignal(pid: number, signal?: number): void {
     const record = this.table.get(pid);
-    if (!record || record.result) return;
+    if (!record || record.result || record.revoked) return;
     const winner = claimSupervisorDefaultSignal(
       record,
       signal,
@@ -1340,7 +1248,7 @@ export class ProcessSupervisor {
     const job = this.table.job(jobId);
     if (!job) throw new ProcessError(ProcessErrno.SRCH, `unknown job ${jobId}`);
     if (sig === 0) {
-      if (!this.isLiveDirectoryJob(jobId))
+      if (!isLiveDirectoryJob(this.table, jobId))
         throw new ProcessError(ProcessErrno.SRCH, `unknown job ${jobId}`);
       return;
     }
