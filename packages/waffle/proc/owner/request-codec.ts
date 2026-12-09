@@ -31,6 +31,7 @@ import {
 import { NodeKinds } from "../../core/node-kinds.js";
 import { OpenAccess } from "../../core/open-access.js";
 import { SyntheticKind } from "../../core/synthetic-names.js";
+import { StageActionKind } from "../../vfs/kernel/stage-action-kind.js";
 
 /**
  * The flat binary form of a spawn request in an image's body region. One module owns both
@@ -669,7 +670,7 @@ function readOpenAction(reader: Reader): StageFileAction {
     ...(mode === undefined ? {} : { mode }),
   };
   return {
-    kind: "open",
+    kind: StageActionKind.OPEN,
     targetFd,
     path,
     options,
@@ -682,25 +683,25 @@ function readOpenAction(reader: Reader): StageFileAction {
 function writeStageAction(writer: Writer, raw: unknown): void {
   if (!raw || typeof raw !== "object") throw malformed();
   const kind = own(raw, "kind");
-  if (kind === "open") return writeOpenAction(writer, raw);
-  if (kind === "close") {
+  if (kind === StageActionKind.OPEN) return writeOpenAction(writer, raw);
+  if (kind === StageActionKind.CLOSE) {
     writer.u8(ACTION_CLOSE);
     return writeStageFd(writer, own(raw, "fd"));
   }
-  if (kind === "dup2") {
+  if (kind === StageActionKind.DUP2) {
     writer.u8(ACTION_DUP2);
     writeStageFd(writer, own(raw, "oldFd"));
     return writeStageFd(writer, own(raw, "newFd"));
   }
-  if (kind === "chdir") {
+  if (kind === StageActionKind.CHDIR) {
     writer.u8(ACTION_CHDIR);
     return writer.string(own(raw, "path") as string);
   }
-  if (kind === "fchdir") {
+  if (kind === StageActionKind.FCHDIR) {
     writer.u8(ACTION_FCHDIR);
     return writeStageFd(writer, own(raw, "fd"));
   }
-  if (kind === "closefrom") {
+  if (kind === StageActionKind.CLOSEFROM) {
     writer.u8(ACTION_CLOSEFROM);
     return writeStageFd(writer, own(raw, "lowFd"));
   }
@@ -710,12 +711,13 @@ function writeStageAction(writer: Writer, raw: unknown): void {
 function readStageAction(reader: Reader): StageFileAction {
   const tag = reader.u8();
   if (tag === ACTION_OPEN) return readOpenAction(reader);
-  if (tag === ACTION_CLOSE) return { kind: "close", fd: readStageFd(reader) };
+  if (tag === ACTION_CLOSE) return { kind: StageActionKind.CLOSE, fd: readStageFd(reader) };
   if (tag === ACTION_DUP2)
-    return { kind: "dup2", oldFd: readStageFd(reader), newFd: readStageFd(reader) };
-  if (tag === ACTION_CHDIR) return { kind: "chdir", path: reader.string() };
-  if (tag === ACTION_FCHDIR) return { kind: "fchdir", fd: readStageFd(reader) };
-  if (tag === ACTION_CLOSEFROM) return { kind: "closefrom", lowFd: readStageFd(reader) };
+    return { kind: StageActionKind.DUP2, oldFd: readStageFd(reader), newFd: readStageFd(reader) };
+  if (tag === ACTION_CHDIR) return { kind: StageActionKind.CHDIR, path: reader.string() };
+  if (tag === ACTION_FCHDIR) return { kind: StageActionKind.FCHDIR, fd: readStageFd(reader) };
+  if (tag === ACTION_CLOSEFROM)
+    return { kind: StageActionKind.CLOSEFROM, lowFd: readStageFd(reader) };
   throw malformed();
 }
 
