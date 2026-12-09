@@ -38,6 +38,7 @@
     "!browser/gpu/method-coverage.json",
     "index.ts",
     "runtime.ts",
+    "runtime",
     "build.ts",
     "prepare.ts",
     "package.json",

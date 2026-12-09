@@ -8,6 +8,7 @@
     "index.ts",
     "tooling/**/*.ts",
     "runtime.ts",
+    "runtime/**/*.ts",
     "workspaces.ts",
     "support.ts",
     "vite.ts",
