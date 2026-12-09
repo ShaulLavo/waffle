@@ -13,14 +13,12 @@ import {
   reserveDirectoryProcess,
   wakeDirectory,
 } from "./directory.js";
-import { EXEC_COMPLETION_BYTES, readExecCompletion } from "./exec.js";
+import { EXEC_COMPLETION_BYTES, readExecCompletion, resetExecCompletion } from "./exec.js";
 import { ProcessIdentityAllocator } from "./identity.js";
 import {
-  Int32ArrayConstructor,
   SetConstructor,
   arrayAppend,
   atomicsLoad,
-  atomicsStore,
   atomicsWait,
   atomicsWaitAsync,
   objectFreeze,
@@ -239,10 +237,7 @@ function precommitForkExec(
   argv: string[],
 ): { readonly result: number; readonly diagnostic: string } {
   const completion = getCompletion();
-  const words = new Int32ArrayConstructor(completion, 0, 3);
-  atomicsStore(words, 0, 0);
-  atomicsStore(words, 1, 0);
-  atomicsStore(words, 2, 0);
+  resetExecCompletion(completion);
   const unregister = ctx.registerRevocation?.(() => {
     wakeDirectory(ctx.transport.directory);
   });

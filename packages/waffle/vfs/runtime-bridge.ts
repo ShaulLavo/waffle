@@ -43,6 +43,7 @@ import {
   nextAttachGeneration,
   wakeLaneWaiters,
   wakeWatchWaiters,
+  IdentityCounter,
 } from "./transport/lane-layout.js";
 import { ROOT_CALLER, type CallerContext } from "./types.js";
 import { VfsWasiFileSystem } from "./wasi/adapter.js";
@@ -212,11 +213,6 @@ export function laneTargetGeneration(sab: SharedArrayBuffer): number {
   return atomicsLoad(new Int32ArrayConstructor(sab, 0, 64), WORD_TARGET_GENERATION);
 }
 
-/** Words of the identity allocator SAB. */
-const IdentityCounter = {
-  NEXT_LANE_ID: 0,
-  NEXT_PID: 1,
-} as const;
 const FIRST_LANE_ID = 1;
 /** Pid 1 is the host root. */
 const FIRST_GUEST_PID = 2;

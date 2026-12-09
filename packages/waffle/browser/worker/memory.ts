@@ -40,11 +40,14 @@ const startProgress = {
 } as const;
 export type StartProgressStep = keyof typeof startProgress;
 
+/** The page's initial sample cell value: step 1 at time 0, before any bootstrap step. */
+export const START_PROGRESS_INITIAL = -1n;
+
 /** The step and its `performance.now()` time in the reading realm, or undefined. */
 export function readStartProgress(
   value: bigint,
 ): { readonly step: StartProgressStep; readonly at: number } | undefined {
-  if (value >= -1n) return undefined;
+  if (value >= START_PROGRESS_INITIAL) return undefined;
   const encoded = -value;
   const code = Number(encoded & 15n);
   const at = Number(encoded >> 4n) / 1000 - performance.timeOrigin;

@@ -11,11 +11,14 @@ import {
 } from "../../vfs/transport/authority-lane.js";
 import {
   AUTHORITY_INCARNATION_MAX,
+  AUX_LEN_NONE,
   AuthorityOpcode,
   DoorbellState,
   ERRNO_OWNER_LOST,
+  GUEST_FRAME_SEQ_START,
   LANE_CONTROL_BYTES,
   LANE_PAYLOAD_BYTES,
+  LaneCancel,
   LaneState,
   SpawnFdsFlagBit,
   StageContextFlagBit,
@@ -53,6 +56,7 @@ import {
   atomicsStore,
   closePort,
   Int32ArrayConstructor,
+  KickFlag,
   postPortMessage,
   PromiseConstructor,
   Uint8ArrayConstructor,
@@ -406,7 +410,11 @@ export class LaneKernel {
     ) {
       atomicsNotify(ctrl, WORD_DOORBELL_STATE, 1);
     }
-    if (this.port && atomicsCompareExchange(ctrl, WORD_KICK_ARMED, 1, 0) === 1) {
+    if (
+      this.port &&
+      atomicsCompareExchange(ctrl, WORD_KICK_ARMED, KickFlag.ARMED, KickFlag.DISARMED) ===
+        KickFlag.ARMED
+    ) {
       postPortMessage(this.port, 0);
     }
     return this.reply(ctrl, payloadBytes, inc, request.readReply);
@@ -467,12 +475,12 @@ export class LaneKernel {
       if (settled) return;
       settled = true;
       if (this.wakeReply === finish) this.wakeReply = undefined;
-      atomicsStore(ctrl, WORD_REPLY_KICK_ARMED, 0);
+      atomicsStore(ctrl, WORD_REPLY_KICK_ARMED, KickFlag.DISARMED);
       for (let i = 0; i < cleanups.length; i++) cleanups[i]!();
       waiter.resolve();
     };
     this.wakeReply = finish;
-    atomicsStore(ctrl, WORD_REPLY_KICK_ARMED, 1);
+    atomicsStore(ctrl, WORD_REPLY_KICK_ARMED, KickFlag.ARMED);
     if (this.isLost() || atomicsLoad(ctrl, WORD_WAIT_SEQ) !== seq) {
       finish();
       return waiter.promise;
@@ -521,9 +529,9 @@ function writeFrame(
   storeU64(ctrl, WORD_ARG1_LO, WORD_ARG1_HI, request.arg1);
   storeU64(ctrl, WORD_ARG2_LO, WORD_ARG2_HI, request.arg2);
   atomicsStore(ctrl, WORD_FRAME_LEN, frameLen);
-  atomicsStore(ctrl, WORD_AUX_LEN, 0);
-  atomicsStore(ctrl, WORD_CANCEL, 0);
-  atomicsStore(ctrl, WORD_GUEST_FRAME_SEQ, 0);
+  atomicsStore(ctrl, WORD_AUX_LEN, AUX_LEN_NONE);
+  atomicsStore(ctrl, WORD_CANCEL, LaneCancel.NONE);
+  atomicsStore(ctrl, WORD_GUEST_FRAME_SEQ, GUEST_FRAME_SEQ_START);
   atomicsStore(ctrl, WORD_REQUEST_INCARNATION, inc);
 }
 

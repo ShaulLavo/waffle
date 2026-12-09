@@ -102,6 +102,10 @@ export class OutcomeCell {
   }
 }
 export type OutcomeWord = BigInt64Array | OutcomeCell;
+/** Word of a standalone outcome that starts its diagnostic cells, and their value once the
+ * diagnostic is complete with no text. */
+const STANDALONE_DIAGNOSTIC_WORD = 1;
+const DIAGNOSTIC_COMPLETE_EMPTY = 1n;
 const STANDALONE_WORDS = 1 + Math.ceil((START_DIAGNOSTIC_WORDS * 4) / 8);
 function diagnosticCells(word: OutcomeWord): ControlCells | undefined {
   if (isInstance(word, OutcomeCell)) return word.diagnostic;
@@ -110,7 +114,7 @@ function diagnosticCells(word: OutcomeWord): ControlCells | undefined {
 function standaloneDiagnostic(word: BigInt64Array): Int32Array {
   return new Int32ArrayConstructor(
     typedArrayBuffer(word),
-    typedArrayByteOffset(word) + 8,
+    typedArrayByteOffset(word) + STANDALONE_DIAGNOSTIC_WORD * 8,
     START_DIAGNOSTIC_WORDS,
   );
 }
@@ -140,7 +144,7 @@ function publishDiagnostic(word: OutcomeWord, text: string): void {
 function settleUnavailableDiagnostic(word: OutcomeWord): void {
   try {
     if (!isInstance(word, OutcomeCell)) {
-      atomicsStore(word, 1, 1n);
+      atomicsStore(word, STANDALONE_DIAGNOSTIC_WORD, DIAGNOSTIC_COMPLETE_EMPTY);
       return;
     }
     if (word.diagnostic) controlStore(word.diagnostic, 0, 1);

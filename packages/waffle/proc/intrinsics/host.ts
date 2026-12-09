@@ -2,6 +2,7 @@ import {
   atomicsCompareExchange,
   atomicsLoad,
   descriptor,
+  objectFreeze,
   reflectApply as apply,
   objectGetPrototypeOf,
   Int32ArrayConstructor,
@@ -35,12 +36,20 @@ export function setPortMessageHandler(
   apply(nativePortOnmessageSet!, receiver, [handler]);
 }
 
+/** The kick-armed words (`WORD_KICK_ARMED`, `WORD_REPLY_KICK_ARMED`, `WORD_WATCH_KICK_ARMED`,
+ * the owner doorbell): armed while their owner waits to be kicked. */
+export const KickFlag = objectFreeze({ DISARMED: 0, ARMED: 1 } as const);
+
 export function postCoalescedPortKick(
   words: Int32Array,
   armedIndex: number,
   port?: MessagePort,
 ): void {
-  if (!port || atomicsCompareExchange(words, armedIndex, 1, 0) !== 1) return;
+  if (
+    !port ||
+    atomicsCompareExchange(words, armedIndex, KickFlag.ARMED, KickFlag.DISARMED) !== KickFlag.ARMED
+  )
+    return;
   try {
     postPortMessage(port, 0);
   } catch {

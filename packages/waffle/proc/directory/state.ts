@@ -21,6 +21,15 @@ import {
   PROCESS_SIGCHLD_INFO,
   PROCESS_WORDS,
   JOB_WORDS,
+  ProcessRow,
+  JobRow,
+  RowPhase,
+  ROW_FREE,
+  JobLifetimeWord,
+  ObservationWord,
+  ObservationState,
+  SIGNAL_STATE_WORDS,
+  phaseToken,
   directoryCapacity,
   directoryRow as row,
   wakeDirectory,
@@ -80,7 +89,7 @@ export function initializeDirectoryLifetime(
 ): SharedArrayBuffer {
   const observation = new BigInt64ArrayConstructor(lifetime);
   atomicsStore(observation, 0, atomicsLoad(new BigInt64ArrayConstructor(directory, 8, 1), 0));
-  atomicsStore(observation, 1, packedControl(pid, 1));
+  atomicsStore(observation, ObservationWord.STATE, packedControl(pid, ObservationState.ACTIVE));
   return lifetime;
 }
 
@@ -179,11 +188,11 @@ function identity(raw: BigInt64Array): number {
 }
 
 export function identityOf(control: bigint): number {
-  return (control & 0xffffffffn) === 1n ? Number(control >> 32n) : 0;
+  return (control & 0xffffffffn) === RowPhase.LIVE ? Number(control >> 32n) : 0;
 }
 
 export function valid(raw: BigInt64Array, id: number): boolean {
-  return atomicsLoad(raw, 0) === packedControl(id, 1);
+  return atomicsLoad(raw, 0) === phaseToken(id, RowPhase.LIVE);
 }
 
 export function directorySlots(directory: SharedArrayBuffer): number[] {
@@ -220,20 +229,27 @@ export function directoryJob(directory: SharedArrayBuffer, slot: number, expecte
     id = expected ?? identity(raw);
   if (!id || !valid(raw, id)) throw new ProcessError(ProcessErrno.CHILD, "job has been collected");
   const data = new TaggedCells(raw, id);
-  const leaderPid = data.load(2);
+  const leaderPid = data.load(JobRow.LEADER);
   const state = {
     slot,
     id,
-    ownerPid: data.load(1),
+    ownerPid: data.load(JobRow.OWNER),
     leaderPid,
-    foreground: data.load(5) !== 0,
-    jobLifetime: data.load(8) === 0 ? ("independent" as const) : ("caller-fatal" as const),
-    lifetime: liveCells(raw, id, 8),
-    retirement: liveCells(raw, id, 9),
-    controlParent: liveCells(raw, id, 6),
-    rootPid: data.load(7),
-    pending: liveCells(raw, id, 4),
-    outcome: new OutcomeCell(typedArraySubarray(raw, 3, 4), leaderPid, validity(raw, id)),
+    foreground: data.load(JobRow.FOREGROUND) !== 0,
+    jobLifetime:
+      data.load(JobRow.LIFETIME) === JobLifetimeWord.INDEPENDENT
+        ? ("independent" as const)
+        : ("caller-fatal" as const),
+    lifetime: liveCells(raw, id, JobRow.LIFETIME),
+    retirement: liveCells(raw, id, JobRow.RETIREMENT),
+    controlParent: liveCells(raw, id, JobRow.CONTROL_PARENT),
+    rootPid: data.load(JobRow.ROOT),
+    pending: liveCells(raw, id, JobRow.PENDING),
+    outcome: new OutcomeCell(
+      typedArraySubarray(raw, JobRow.OUTCOME, JobRow.OUTCOME + 1),
+      leaderPid,
+      validity(raw, id),
+    ),
   };
   if (!valid(raw, id)) throw new ProcessError(ProcessErrno.CHILD, "job has been collected");
   return state;
@@ -253,8 +269,8 @@ export function directoryState(handle: DirectoryHandle, slot = handle.slot) {
   if (!pid || !valid(raw, pid))
     throw new ProcessError(ProcessErrno.SRCH, "process incarnation was collected");
   const data = new TaggedCells(raw, pid),
-    job = data.load(2),
-    jobSlot = data.load(75);
+    job = data.load(ProcessRow.JOB),
+    jobSlot = data.load(ProcessRow.JOB_SLOT);
   const group = directoryJob(handle.directory, jobSlot, job);
   const logicalPid = data.load(PROCESS_ID),
     logicalParent = data.load(PROCESS_PARENT),
@@ -266,7 +282,7 @@ export function directoryState(handle: DirectoryHandle, slot = handle.slot) {
   const state = {
     slot,
     pid,
-    parentPid: data.load(1),
+    parentPid: data.load(ProcessRow.PARENT),
     processIdentity,
     processKind: directoryProcessKind(kind),
     // Spawn/exec alone need this view; ordinary lookup keeps its existing construction bound.
@@ -291,8 +307,8 @@ export function directoryState(handle: DirectoryHandle, slot = handle.slot) {
     },
     job,
     jobSlot,
-    rootPid: data.load(74),
-    controlParent: liveCells(raw, pid, 73),
+    rootPid: data.load(ProcessRow.ROOT),
+    controlParent: liveCells(raw, pid, ProcessRow.CONTROL_PARENT),
     jobOwner: group.ownerPid,
     jobLeaderPid: group.leaderPid,
     jobForeground: group.foreground,
@@ -300,20 +316,20 @@ export function directoryState(handle: DirectoryHandle, slot = handle.slot) {
     jobOutcome: group.outcome,
     jobControlParent: group.controlParent,
     jobPending: group.pending,
-    confirmed: liveCells(raw, pid, 71),
-    jobConfirmed: liveCells(raw, pid, 72),
-    terminalAdmission: liveCells(raw, pid, 76),
-    terminalStopped: liveCells(raw, pid, 77),
+    confirmed: liveCells(raw, pid, ProcessRow.CONFIRMED),
+    jobConfirmed: liveCells(raw, pid, ProcessRow.JOB_CONFIRMED),
+    terminalAdmission: liveCells(raw, pid, ProcessRow.TERMINAL_ADMISSION),
+    terminalStopped: liveCells(raw, pid, ProcessRow.TERMINAL_STOPPED),
     signals: {
-      interrupt: liveCells(raw, pid, 3),
-      requestedSignal: liveCells(raw, pid, 4),
+      interrupt: liveCells(raw, pid, ProcessRow.INTERRUPT),
+      requestedSignal: liveCells(raw, pid, ProcessRow.REQUESTED_SIGNAL),
       outcome: new OutcomeCell(
-        typedArraySubarray(raw, 5, 6),
+        typedArraySubarray(raw, ProcessRow.OUTCOME, ProcessRow.OUTCOME + 1),
         pid,
         validity(raw, pid),
-        liveCells(raw, pid, 79, START_DIAGNOSTIC_WORDS),
+        liveCells(raw, pid, ProcessRow.DIAGNOSTIC, START_DIAGNOSTIC_WORDS),
       ),
-      signalState: liveCells(raw, pid, 6, 65),
+      signalState: liveCells(raw, pid, ProcessRow.SIGNAL_STATE, SIGNAL_STATE_WORDS),
       jobStop: liveCells(raw, pid, PROCESS_JOB_STOP),
       jobStopAck: liveCells(raw, pid, PROCESS_JOB_STOP_ACK),
       sigchldInfo: typedArraySubarray(raw, PROCESS_SIGCHLD_INFO, PROCESS_SIGCHLD_INFO + 1),
@@ -333,9 +349,15 @@ export function directoryHasProcessSibling(handle: DirectoryHandle, processPid: 
     const token = slotToken(table, slot),
       pid = Number(token >> 32n);
     const phase = token & 0xffffffffn;
-    if (pid === handle.pid || (phase !== 1n && phase !== 3n && phase !== 4n)) continue;
+    if (
+      pid === handle.pid ||
+      (phase !== RowPhase.LIVE && phase !== RowPhase.RETIRING && phase !== RowPhase.COLLECTED)
+    )
+      continue;
     if (slotWord(table, slot, PROCESS_ID, pid) !== processPid) continue;
-    const complete = slotWord(table, slot, 71, pid) === 1 && slotWord(table, slot, 78, pid) === 1;
+    const complete =
+      slotWord(table, slot, ProcessRow.CONFIRMED, pid) === 1 &&
+      slotWord(table, slot, ProcessRow.NATIVE_RETURN, pid) === 1;
     if (!complete && slotToken(table, slot) === token) return true;
   }
   return false;
@@ -346,7 +368,7 @@ export function findDirectoryProcess(handle: DirectoryHandle, pid: number) {
   const table = slotTable(handle.directory, false);
   for (let slot = 0; slot < table.used; slot++) {
     const token = slotToken(table, slot);
-    if ((token & 0xffffffffn) !== 1n || Number(token >> 32n) !== pid) continue;
+    if ((token & 0xffffffffn) !== RowPhase.LIVE || Number(token >> 32n) !== pid) continue;
     // The caller's own physical slot must still belong to its captured incarnation.
     if (slot === handle.slot && pid !== handle.pid) continue;
     try {
@@ -394,7 +416,7 @@ export function peekDirectoryProcess(
   if (!Number.isInteger(pid)) return undefined;
   const table = slotTable(directory, false);
   for (let slot = 0; slot < table.used; slot++) {
-    if (slotToken(table, slot) !== packedControl(pid, 1)) continue;
+    if (slotToken(table, slot) !== phaseToken(pid, RowPhase.LIVE)) continue;
     const state = readUnsealedDirectoryProcess({ directory, slot, pid });
     if (state) return state;
   }
@@ -414,7 +436,7 @@ function directoryRowsByWord(
   const table = slotTable(directory, false);
   for (let slot = 0; slot < table.used; slot++) {
     const token = slotToken(table, slot);
-    if ((token & 0xffffffffn) !== 1n) continue;
+    if ((token & 0xffffffffn) !== RowPhase.LIVE) continue;
     const pid = Number(token >> 32n);
     if (callerSlot !== undefined && slot === callerSlot && pid !== callerPid) continue;
     if (slotWord(table, slot, offset, pid) !== value) continue;
@@ -587,9 +609,9 @@ export function peekDirectoryJob(
   if (!Number.isInteger(id)) return undefined;
   const table = slotTable(directory, true);
   for (let slot = 0; slot < table.used; slot++) {
-    if (slotToken(table, slot) !== packedControl(id, 1)) continue;
+    if (slotToken(table, slot) !== phaseToken(id, RowPhase.LIVE)) continue;
     try {
-      const sealed = controlLoad(cells(row(directory, slot, true), id, 4)) < 0;
+      const sealed = controlLoad(cells(row(directory, slot, true), id, JobRow.PENDING)) < 0;
       return sealed ? undefined : directoryJob(directory, slot, id);
     } catch (error) {
       rethrowUnlessCollected(error);
@@ -608,9 +630,10 @@ function directoryParent(
   for (let slot = 0; slot < table.used; slot++) {
     const token = slotToken(table, slot),
       phase = token & 0xffffffffn;
-    if (Number(token >> 32n) !== pid || (phase !== 1n && phase !== 3n)) continue;
-    if (retiringOnly && phase === 1n) return 0;
-    const edge = slotWord(table, slot, 73, pid);
+    if (Number(token >> 32n) !== pid || (phase !== RowPhase.LIVE && phase !== RowPhase.RETIRING))
+      continue;
+    if (retiringOnly && phase === RowPhase.LIVE) return 0;
+    const edge = slotWord(table, slot, ProcessRow.CONTROL_PARENT, pid);
     if (edge === undefined) continue;
     const parent = edge < 0 ? -edge - 1 : edge;
     return slotToken(table, slot) === token ? parent : undefined;
@@ -660,22 +683,27 @@ export function directoryObservationLocation(handle: DirectoryHandle): {
   const raw = row(handle.directory, handle.slot);
   return {
     identity: typedArraySubarray(raw, 0, 1),
-    outcome: typedArraySubarray(raw, 5, 6),
-    nativeReturn: typedArraySubarray(raw, 78, 79),
+    outcome: typedArraySubarray(raw, ProcessRow.OUTCOME, ProcessRow.OUTCOME + 1),
+    nativeReturn: typedArraySubarray(raw, ProcessRow.NATIVE_RETURN, ProcessRow.NATIVE_RETURN + 1),
     domain: atomicsLoad(new BigInt64ArrayConstructor(handle.directory, 8, 1), 0),
   };
 }
 
 export function freeReturnedProcess(raw: BigInt64Array, pid: number): void {
-  if (atomicsLoad(raw, 78) !== packedControl(pid, 1)) return;
-  atomicsCompareExchange(raw, 0, packedControl(pid, 4), 0n);
+  if (atomicsLoad(raw, ProcessRow.NATIVE_RETURN) !== packedControl(pid, 1)) return;
+  atomicsCompareExchange(raw, 0, phaseToken(pid, RowPhase.COLLECTED), ROW_FREE);
 }
 
 /** Called only after the stable observation token has expired. */
 export function returnDirectoryProcess(handle: DirectoryHandle): void {
   const raw = row(handle.directory, handle.slot);
   if (Number(atomicsLoad(raw, 0) >> 32n) !== handle.pid) return;
-  atomicsCompareExchange(raw, 78, packedControl(handle.pid, 0), packedControl(handle.pid, 1));
+  atomicsCompareExchange(
+    raw,
+    ProcessRow.NATIVE_RETURN,
+    packedControl(handle.pid, 0),
+    packedControl(handle.pid, 1),
+  );
   freeReturnedProcess(raw, handle.pid);
   wakeDirectory(handle.directory);
 }

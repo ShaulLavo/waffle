@@ -11,6 +11,7 @@ import {
   atomicsWaitAsync,
   atomicsWaitAsyncFor,
   cancelTimeout,
+  KickFlag,
   closePort,
   createDeferredVoid,
   postPortMessage,
@@ -113,7 +114,6 @@ import {
   storeI64,
   type LaneView,
   LaneCancel,
-  KickFlag,
   PIN_DESC_NONE,
   GUEST_FRAME_SEQ_START,
 } from "./lane-layout.js";

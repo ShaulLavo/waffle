@@ -5,6 +5,7 @@ import {
   type DirectoryHandle,
 } from "./directory.js";
 import { packedControl } from "./control.js";
+import { ObservationState, ObservationWord, RowPhase } from "./directory/admission.js";
 import {
   decodeOutcome,
   OutcomeCell,
@@ -121,12 +122,12 @@ export function admitProcessObservation(
     cryptoGetRandomValues(new Uint32ArrayConstructor(2)),
   );
   const token = new BigInt64ArrayConstructor(lifetime);
-  atomicsStore(token, 1, packedControl(pid, 1));
+  atomicsStore(token, ObservationWord.STATE, packedControl(pid, ObservationState.ACTIVE));
   return {
     kind: "standalone",
     pid,
     lifetime,
-    domain: atomicsLoad(token, 0),
+    domain: atomicsLoad(token, ObservationWord.DOMAIN),
     source: objectFreeze(serializeOutcome(outcome)),
   };
 }
@@ -179,8 +180,14 @@ function readDirectorySource(
     return invalid();
   const phase = after & 0xffffffffn;
   const firstPhase = before & 0xffffffffn;
-  if (firstPhase !== 1n && firstPhase !== 3n && firstPhase !== 4n) return invalid();
-  if (phase !== 1n && phase !== 3n && phase !== 4n) return invalid();
+  if (
+    firstPhase !== RowPhase.LIVE &&
+    firstPhase !== RowPhase.RETIRING &&
+    firstPhase !== RowPhase.COLLECTED
+  )
+    return invalid();
+  if (phase !== RowPhase.LIVE && phase !== RowPhase.RETIRING && phase !== RowPhase.COLLECTED)
+    return invalid();
   const tag = encoded & 3n;
   if (tag === 0n) {
     if ((encoded & ~OUTCOME_LIVE_FLAGS_MASK) !== BigIntConstructor(pid) << 3n) return invalid();
@@ -205,11 +212,11 @@ export function captureProcessObserver(transfer: ProcessObservationTransfer): Pr
     throw new TypeError("invalid process observation token");
   const source = captureSource(transfer);
   const token = new BigInt64ArrayConstructor(transfer.lifetime);
-  const active = packedControl(pid, 1);
-  const terminated = packedControl(pid, 2);
+  const active = packedControl(pid, ObservationState.ACTIVE);
+  const terminated = packedControl(pid, ObservationState.TERMINATED);
   function expired(): boolean {
-    if (atomicsLoad(token, 0) !== source.domain) return invalid();
-    const state = atomicsLoad(token, 1);
+    if (atomicsLoad(token, ObservationWord.DOMAIN) !== source.domain) return invalid();
+    const state = atomicsLoad(token, ObservationWord.STATE);
     if (state === terminated) return true;
     if (state !== active) return invalid();
     return false;
@@ -246,13 +253,13 @@ export function captureNativeReturn(transfer: ProcessObservationSource): () => v
   const pid = transfer.pid;
   const observer = captureProcessObserver(transfer);
   const token = new BigInt64ArrayConstructor(transfer.lifetime);
-  const active = packedControl(pid, 1);
-  const terminated = packedControl(pid, 2);
+  const active = packedControl(pid, ObservationState.ACTIVE);
+  const terminated = packedControl(pid, ObservationState.TERMINATED);
   let completed = false;
   return () => {
     if (completed) return;
     observer.read();
-    const previous = atomicsCompareExchange(token, 1, active, terminated);
+    const previous = atomicsCompareExchange(token, ObservationWord.STATE, active, terminated);
     if (previous !== active && previous !== terminated) return invalid();
     if (process) returnDirectoryProcess(process);
     completed = true;

@@ -30,9 +30,9 @@ import {
   loadU64,
   type LaneView,
   LaneCancel,
-  KickFlag,
   PIN_DESC_NONE,
 } from "./lane-layout.js";
+import { KickFlag } from "../../proc/intrinsics/host.js";
 
 const EMPTY_PAYLOAD = new Uint8Array(0);
 

@@ -10,7 +10,7 @@ import {
 import { ProcessError } from "../proc/types.js";
 import { TtyEndpoint } from "../proc/tty/endpoint.js";
 import type { WorkerDescriptorCodec } from "../proc/worker-client.js";
-import { markInlinePlainToken } from "../proc/owner/attachment.js";
+import { HostTerminalTarget, markInlinePlainToken } from "../proc/owner/attachment.js";
 import {
   isInstance,
   isSharedArrayBuffer,
@@ -22,7 +22,7 @@ import {
 } from "../proc/intrinsics.ts";
 import { hostTerminalStream, type RuntimeTerminalOutput } from "./terminal-output.js";
 
-type TerminalTarget = 0 | 1 | 2;
+type TerminalTarget = HostTerminalTarget;
 interface TerminalToken {
   kind: "web-terminal";
   target: TerminalTarget;

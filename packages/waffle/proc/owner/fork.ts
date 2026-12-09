@@ -52,6 +52,7 @@ import {
   type PreparedSpawn,
   type PreparedStage,
 } from "./spawn.js";
+import { IdentityCounter } from "../../vfs/transport/lane-layout.js";
 import { requestNeedsAttachment } from "./attachment.js";
 import type { TtyEndpointDescriptor } from "../tty/controller.js";
 import { TtyRoleWord } from "../tty/endpoint.js";
@@ -251,7 +252,7 @@ export async function serveForkReserve(image: OwnerImage, host: OwnerForkHost): 
   let childContextKey = 0n;
   let fenced = false;
   if (host.kernel) {
-    childVfsPid = Atomics.add(new Int32Array(image.root.vfsAllocator), 1, 1);
+    childVfsPid = Atomics.add(new Int32Array(image.root.vfsAllocator), IdentityCounter.NEXT_PID, 1);
     try {
       if (host.fenceForkContext) {
         await host.fenceForkContext(image);

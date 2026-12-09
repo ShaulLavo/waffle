@@ -1,5 +1,5 @@
 import { type AuthorityServer, serveAuthorityFrame } from "./authority-lane.js";
-import { atomicsWaitAsync, atomicsWaitAsyncFor } from "../../proc/intrinsics/host.js";
+import { KickFlag, atomicsWaitAsync, atomicsWaitAsyncFor } from "../../proc/intrinsics/host.js";
 import { Errno, VfsErrnoError, isVfsErrnoError } from "../errno.js";
 import type { VfsEngine } from "../engine.js";
 
@@ -43,7 +43,6 @@ import {
   FRAME_LEN_NONE,
   FrameEof,
   FtruncateFlagBit,
-  KickFlag,
   LANE_PAYLOAD_BYTES,
   LaneCancel,
   LaneState,

@@ -100,6 +100,7 @@ import type {
   WorkerLaunchOptions,
   WorkerMemoryObservation,
 } from "./contracts.js";
+import { START_PROGRESS_INITIAL } from "../worker/memory.js";
 
 interface RuntimeChild {
   readonly generation: number;
@@ -861,7 +862,7 @@ export class ProcessImages {
     const filesystem = filesystemIdentity(transport);
     this.owners.rootDirectories.bindPipeRegistry(transport);
     const memory = new BigInt64Array(allocateSharedControl(8));
-    Atomics.store(memory, 0, -1n);
+    Atomics.store(memory, 0, START_PROGRESS_INITIAL);
     const launch = this.host.launchState(context);
     const child: RuntimeChild = {
       generation: context.generation,

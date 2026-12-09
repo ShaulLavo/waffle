@@ -1,6 +1,6 @@
 import { commandTransferFailed } from "../command-transfer.js";
 import { controlLoad, controlStore } from "../control.js";
-import { SigchldCode, SigchldFlags } from "../directory/admission.js";
+import { NO_SIGCHLD_INFO, SigchldCode, SigchldFlags } from "../directory/admission.js";
 import {
   directoryControls,
   directoryLogicalMembers,
@@ -615,7 +615,7 @@ export function serveExecCommit(
   );
   controlStore(state.sigchldFlags, 0, SigchldFlags.NONE);
   if ((controlLoad(state.signals.signalState, Signal.SIGCHLD) & SIGNAL_PENDING) === 0) {
-    atomicsStore(state.sigchldInfo, 0, 0n);
+    atomicsStore(state.sigchldInfo, 0, NO_SIGCHLD_INFO);
   }
   clearParentStartReceipts(root, state.pid);
   controlStore(state.execCommitted, 0, 1);

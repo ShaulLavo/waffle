@@ -79,6 +79,8 @@ import { WasiExit } from "../core/wasi.js";
 import type { SupportedClock } from "../core/wasi/constants.js";
 
 const UNREGISTERED_JOB_WAIT_MS = 10;
+/** The `flags` argument of the job wait import: block, return EAGAIN when empty, or clean up. */
+const JobWait = objectFreeze({ BLOCK: 0, POLL: 1, CLEANUP: 2 } as const);
 import { spawnError, startFailureErrno } from "./start-failure.js";
 import { describeStartError, diagnosticBytes } from "./start-diagnostic.ts";
 import {
@@ -1170,8 +1172,9 @@ export class ProcessABI {
     atomicsNotify(wake, 0);
   }
   private waitJob(job: number, flags: number, ptr: number): number {
-    if (flags !== 0 && flags !== 1 && flags !== 2) return -ProcessErrno.INVAL;
-    if (flags === 2) return this.cleanupWait(job, ptr);
+    if (flags !== JobWait.BLOCK && flags !== JobWait.POLL && flags !== JobWait.CLEANUP)
+      return -ProcessErrno.INVAL;
+    if (flags === JobWait.CLEANUP) return this.cleanupWait(job, ptr);
     this.span(ptr, 8); // Faults must not consume a completed job.
     const wake = this.options.wake ?? this.options.park;
     const release = wake
@@ -1195,7 +1198,7 @@ export class ProcessABI {
           return 0;
         }
         this.checkFatal();
-        if (flags === 1) return -ProcessErrno.AGAIN;
+        if (flags === JobWait.POLL) return -ProcessErrno.AGAIN;
         if (this.pending()) throw new RestartError(RestartClass.SYS);
         if (this.options.wait) this.options.wait(waitTimeout, word, sequence);
         else controlWait(word, 0, sequence, waitTimeout);

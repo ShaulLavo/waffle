@@ -4,6 +4,7 @@ import { allocateSharedControl } from "../../memory/control.js";
 import { bytes, type BufferCharge, type RuntimeReservations } from "../../memory/reservations.js";
 import { wakeWorkerProcess, type WorkerProcessTransport } from "../../proc/worker-client.js";
 import type { ParkKernelHold, ProcessFilesystem } from "./contracts.js";
+import { START_PROGRESS_INITIAL } from "../worker/memory.js";
 
 /** Fixed size (4 bytes = 1 Int32 wake counter) of one per-Worker thread park SAB (I13). */
 const THREAD_PARK_BYTES = 4;
@@ -264,7 +265,7 @@ export function allocateImageControlBuffers(
   pid: number,
 ): ImageControlBuffers {
   const memory = new BigInt64Array(allocateSharedControl(8));
-  Atomics.store(memory, 0, -1n);
+  Atomics.store(memory, 0, START_PROGRESS_INITIAL);
   const claim = new Int32Array(allocateSharedControl(4));
   initializeBootstrapClaim(claim);
   const { hold: threadPark, preAttachedVfs } = threadParks.claimOrAllocate(laneId, pid);
