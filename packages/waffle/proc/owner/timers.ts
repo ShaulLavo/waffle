@@ -65,6 +65,12 @@ const NS_PER_MS = 1_000_000n;
 const NS_PER_SEC = 1_000_000_000n;
 const US_PER_SEC = 1_000_000n;
 const DISPOSITION_MASK = 3;
+/**
+ * What a timer reads once its deadline has passed but the owner's host timeout has not yet
+ * published its signal. Linux does the same (`itimer_get_remtime`, `common_timer_get`), so a
+ * caller never sees an expired timer whose signal is not yet pending.
+ */
+const UNPUBLISHED_EXPIRY_NS = 1n;
 const EMPTY_TIMER_REPLY = new Uint8Array(0);
 
 export type TimerHandle = ReturnType<typeof setTimeout>;
@@ -197,6 +203,23 @@ function nsToDelayMs(remainingNs: bigint): number {
   return msBig > BigInt(MAX_HOST_TIMEOUT_MS) ? MAX_HOST_TIMEOUT_MS : Number(msBig);
 }
 
+/**
+ * Remaining time on an armed timer. The deadline can pass before the owner's host timeout runs;
+ * until then a signal-publishing timer reads `UNPUBLISHED_EXPIRY_NS`, and a periodic timer that
+ * publishes nothing reads the time to its next period.
+ */
+function armedRemainingNs(
+  deadlineNs: bigint,
+  intervalNs: bigint,
+  now: bigint,
+  publishes: boolean,
+): bigint {
+  if (deadlineNs > now) return deadlineNs - now;
+  if (publishes) return UNPUBLISHED_EXPIRY_NS;
+  if (intervalNs === 0n) return 0n;
+  return intervalNs - ((now - deadlineNs) % intervalNs);
+}
+
 function nsToTimeval(ns: bigint): { readonly sec: bigint; readonly usec: bigint } {
   if (ns <= 0n) return { sec: 0n, usec: 0n };
   const totalUs = (ns + NS_PER_US - 1n) / NS_PER_US;
@@ -305,8 +328,7 @@ export class OwnerTimerStore {
       return { intervalSec: 0n, intervalUsec: 0n, valueSec: 0n, valueUsec: 0n };
     }
     const now = this.clock.nowNs(TimerClock.MONOTONIC);
-    const rem = rt.deadlineNs > now ? rt.deadlineNs - now : 0n;
-    const val = nsToTimeval(rem);
+    const val = nsToTimeval(armedRemainingNs(rt.deadlineNs, rt.intervalNs, now, true));
     const iv = nsToTimeval(rt.intervalNs);
     return {
       intervalSec: iv.sec,
@@ -487,8 +509,8 @@ export class OwnerTimerStore {
       return { intervalSec: 0n, intervalNsec: 0, valueSec: 0n, valueNsec: 0 };
     }
     const now = this.clock.nowNs(entry.clockId);
-    const rem = entry.deadlineNs > now ? entry.deadlineNs - now : 0n;
-    const val = nsToTimespec(rem);
+    const publishes = entry.notify !== TimerNotify.NONE;
+    const val = nsToTimespec(armedRemainingNs(entry.deadlineNs, entry.intervalNs, now, publishes));
     const iv = nsToTimespec(entry.intervalNs);
     return {
       intervalSec: iv.sec,
