@@ -1428,10 +1428,17 @@ export class KernelProcessTable {
     for (const entry of detachedFds) {
       await entry.ofd.drop();
     }
+    // Descriptors closed before the release still reclaim their descriptions; the tombstone
+    // resolves only after those finish, and their failures fail the release.
+    let reclaimFailure: { readonly error: unknown } | undefined;
+    await proc.fds.reclaimed().catch((error: unknown) => {
+      reclaimFailure = { error };
+    });
     const orphanForkChildren = this.listForkChildrenByParent(proc.contextKey);
     for (let i = 0; i < orphanForkChildren.length; i++) {
       await this.exitForkChild(orphanForkChildren[i]!, "exit").catch(() => {});
     }
+    if (reclaimFailure) throw reclaimFailure.error;
   }
 
   async exitAll(): Promise<void> {

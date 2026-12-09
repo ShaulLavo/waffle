@@ -793,6 +793,46 @@ describe("D1a-1: shared slot table, pin-word last-close scan, task lock owner, f
     }
   });
 
+  test("exit and retire join a closed slot's pending last-reference reclamation", async () => {
+    const pinRegistry = new PinWordRegistry();
+    const events: string[] = [];
+    const env = await createKernelEnv({
+      pinRegistry,
+      onLastRef: (drop) => events.push(`drop ${drop.endpointId}`),
+    });
+    const pinWords = makePinBuffer(1);
+    const unregister = pinRegistry.register(80, pinWords, 0);
+    try {
+      for (const [pid, endpointId, mode] of [
+        [81, 401, "exit"],
+        [82, 402, "retire"],
+      ] as const) {
+        const slots = makeSlotTable(16);
+        const proc = env.processTable.createProcess({ pid, taskPid: pid * 10, slotTable: slots });
+        const pipe = new CanonicalOfd({ kind: "pipe-end", endpointId, direction: "write" });
+        const fd = proc.fds.install(pipe);
+        expect(
+          pinSharedSlot(slots.cells, fd, pinWords, 0, SlotKind.PIPE, SlotAccess.WRITE),
+        ).toBeDefined();
+        // The close commits at once; its last-reference reclamation waits for the sibling pin.
+        proc.fds.close(fd);
+        const released =
+          mode === "exit" ? env.processTable.exitProcess(pid) : env.processTable.retireContext(pid);
+        const done = released.then(() => events.push(`${mode} ${pid}`));
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        expect(events).toEqual([]);
+
+        unpinSharedSlot(pinWords, 0);
+        await done;
+        expect(events).toEqual([`drop ${endpointId}`, `${mode} ${pid}`]);
+        events.length = 0;
+      }
+    } finally {
+      unregister();
+      await env.dispose();
+    }
+  });
+
   test("fchdir, cwdRef inheritance on spawnProcess/claimSpawned, and dup2ForSpawn FD_CLOEXEC clearing", async () => {
     const env = await createKernelEnv();
     try {
