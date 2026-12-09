@@ -86,6 +86,48 @@ export const REQUIRED_WASM_BUILD_TOOLS = [
   "packages/waffle/package.json",
 ].concat(Array.from(wasiLibcBuildInputs, (path) => `packages/waffle/${path}`));
 
+/** `from "./x.ts"`, `import "./x.ts"` and the literal dynamic form `import("./x.ts")`. */
+const TOOL_SIBLING_IMPORT = /\b(?:from|import)\s*\(?\s*["']\.\/([\w.-]+\.ts)["']/g;
+/** A dynamic import whose specifier is not a string literal cannot be followed statically. */
+const NON_LITERAL_DYNAMIC_IMPORT = /\bimport\s*\(\s*(?!["'])/;
+
+/**
+ * The sibling tools that `paths` import, transitively. An archive must carry exactly what its own
+ * tools load: a tool that predates a shared module never imported it, so a release archived before
+ * that module existed stays valid, while a newer archive that drops it is rejected.
+ */
+export function importedToolPaths(
+  paths: readonly string[],
+  read: (path: string) => Uint8Array | undefined,
+): string[] {
+  const seen = new Set<string>(paths);
+  const imported: string[] = [];
+  const pending = Array.from(paths);
+  for (let path = pending.pop(); path !== undefined; path = pending.pop()) {
+    const bytes = path.startsWith("tools/") ? read(path) : undefined;
+    if (!bytes) continue;
+    const source = Buffer.from(bytes).toString("utf8");
+    assert.ok(
+      !NON_LITERAL_DYNAMIC_IMPORT.test(source),
+      `${path}: non-literal dynamic import; the archive's required tools cannot be derived`,
+    );
+    for (const match of source.matchAll(TOOL_SIBLING_IMPORT)) {
+      const sibling = `tools/${match[1]}`;
+      if (seen.has(sibling)) continue;
+      seen.add(sibling);
+      imported.push(sibling);
+      pending.push(sibling);
+    }
+  }
+  return imported;
+}
+
+/** The Wasm build tools of the checkout at `repoRoot`: the required list plus what those tools import. */
+export function wasmBuildToolsAt(repoRoot: string): string[] {
+  const read = (path: string) => readFileSync(resolve(repoRoot, path));
+  return REQUIRED_WASM_BUILD_TOOLS.concat(importedToolPaths(REQUIRED_WASM_BUILD_TOOLS, read));
+}
+
 export interface FileDigestRecord {
   readonly path: string;
   readonly bytes: number;
@@ -279,6 +321,16 @@ function gitShowBytes(root: string, spec: string): Buffer {
   });
 }
 
+const GIT_SYMLINK_MODE = "120000";
+
+/** Bytes of a tracked file; a tracked link resolves to its target, so archives hold regular files. */
+function trackedFileBytes(root: string, commit: string, path: string): Buffer {
+  const bytes = gitShowBytes(root, `${commit}:${path}`);
+  const mode = gitText(root, ["ls-tree", commit, "--", path]).split(" ", 1)[0];
+  if (mode !== GIT_SYMLINK_MODE) return bytes;
+  return trackedFileBytes(root, commit, posix.join(posix.dirname(path), bytes.toString("utf8")));
+}
+
 function gitShowBytesIfExists(root: string, commit: string, path: string): Buffer | undefined {
   const listed = gitText(root, ["ls-tree", commit, "--", path]);
   if (!listed) return undefined;
@@ -399,6 +451,7 @@ export function sharedBuildPaths(hasCargo: boolean): string[] {
     "tools/program-build-tools.ts",
     "tools/program-fork-verifier.ts",
     "tools/program-fork-wasm.ts",
+    "tools/wasm-format.ts",
     "tools/program-optimize.ts",
     "tools/program-derivation.ts",
     "tools/program-symbols.ts",
@@ -1555,7 +1608,7 @@ export function buildCorrespondingSourceArchive(
 
   for (const path of Array.from(allTracked.keys()).sort(lexCompare)) {
     const mode = allTracked.get(path)!;
-    const bytes = gitShowBytes(options.repoRoot, `${options.sourceCommit}:${path}`);
+    const bytes = trackedFileBytes(options.repoRoot, options.sourceCommit, path);
     fileBytes.set(path, bytes);
     const digest = sha256(bytes);
     const record: FileDigestRecord = { path, bytes: bytes.length, sha256: digest };
@@ -2215,7 +2268,9 @@ function assertBuildInputCompleteness(
   );
   const hasWasm = hasWasmArtifacts(expectedArtifacts);
   if (hasWasm) {
-    for (const required of REQUIRED_WASM_BUILD_TOOLS) {
+    const archivedTool = (path: string) => entries.get(`repo/${path}`);
+    const imported = importedToolPaths(REQUIRED_WASM_BUILD_TOOLS, archivedTool);
+    for (const required of REQUIRED_WASM_BUILD_TOOLS.concat(imported)) {
       assert.ok(
         inputPaths.has(required),
         `${packageName}: corresponding source missing required Wasm build input ${required}`,
@@ -2737,7 +2792,7 @@ function assertGitTreeCompleteness(
       recorded,
       `${packageName}: corresponding source omits tracked file ${tracked.path} at ${receipt.sourceCommit}`,
     );
-    const expectedBytes = gitShowBytes(repoRoot, `${receipt.sourceCommit}:${tracked.path}`);
+    const expectedBytes = trackedFileBytes(repoRoot, receipt.sourceCommit, tracked.path);
     assert.equal(
       recorded.bytes,
       expectedBytes.length,

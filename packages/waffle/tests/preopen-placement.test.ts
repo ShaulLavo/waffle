@@ -54,8 +54,9 @@ for (const reserved of [
       touched++;
       return 0;
     };
-    fs.retain = () => {
+    fs.retain = (handle) => {
       touched++;
+      return handle;
     };
     expect(() => new Wasi({ ...options(fs), reservedFds: reserved })).toThrow(RangeError);
     expect(touched).toBe(0);
@@ -149,7 +150,7 @@ test("moved preopens preserve names, rights and lifetime while inherited files s
   const origRelease = fs.release.bind(fs);
   fs.retain = (handle) => {
     retained++;
-    origRetain(handle);
+    return origRetain(handle);
   };
   fs.release = (handle) => {
     released++;

@@ -14,10 +14,17 @@ import {
   FcntlFdCmd,
   FcntlLockCmd,
   LANE_PAYLOAD_BYTES,
+  NarrowGrantFlag,
   OpenFlagBit,
   VfsOpcode,
   type LaneView,
 } from "./lane-layout.js";
+import {
+  assertDescriptionFits,
+  encodeSlotDescription,
+  packGenerationStep,
+} from "./slot-description.js";
+import { decodePathBytes } from "../../core/path-bytes.js";
 import { OfdResourceKind } from "../kernel/ofd.js";
 
 export interface Phase2OpRequest {
@@ -53,7 +60,13 @@ export async function dispatchPhase2Op(
 ): Promise<boolean> {
   switch (req.opcode) {
     case VfsOpcode.DUP2:
-      await handleDup2(host, pid, req);
+      handleDup2(host, pid, req);
+      return true;
+    case VfsOpcode.DESCRIBE_SLOT:
+      handleDescribeSlot(host, pid, req);
+      return true;
+    case VfsOpcode.NARROW_GRANT:
+      handleNarrowGrant(host, pid, req);
       return true;
     case VfsOpcode.FCNTL_FD:
       handleFcntlFd(host, pid, req);
@@ -81,11 +94,7 @@ export async function dispatchPhase2Op(
   }
 }
 
-async function handleDup2(
-  host: Phase2DispatchHost,
-  pid: number,
-  req: Phase2OpRequest,
-): Promise<void> {
+function handleDup2(host: Phase2DispatchHost, pid: number, req: Phase2OpRequest): void {
   const proc = host.processTable.requireProcess(pid);
   const oldFd = Number(req.arg0);
   const newFd = Number(req.arg1);
@@ -93,13 +102,40 @@ async function handleDup2(
   const cloexec = (req.flags & OpenFlagBit.CLOEXEC) !== 0;
   const expectedDestIncarnation = Number(req.arg2 & 0xffff_ffffn) || undefined;
   const expectedSrcIncarnation = Number((req.arg2 >> 32n) & 0xffff_ffffn) || undefined;
-  const installed = await proc.fds.dup2(oldFd, newFd, {
+  const installed = proc.fds.dup2(oldFd, newFd, {
     cloexec,
     isDup3,
     ...(expectedSrcIncarnation !== undefined ? { expectedSrcIncarnation } : {}),
     ...(expectedDestIncarnation !== undefined ? { expectedDestIncarnation } : {}),
   });
   host.finishOk(BigInt(installed), 0);
+}
+
+/** A guest-supplied expected slot incarnation; `0` accepts any. */
+function expectedSlotIncarnation(value: number | bigint): number | undefined {
+  const incarnation = Number(BigInt.asUintN(32, BigInt(value)));
+  return incarnation === 0 ? undefined : incarnation;
+}
+
+function handleDescribeSlot(host: Phase2DispatchHost, pid: number, req: Phase2OpRequest): void {
+  const proc = host.processTable.requireProcess(pid);
+  const description = proc.fds.describe(Number(req.arg0), expectedSlotIncarnation(req.arg1));
+  const length = encodeSlotDescription(description, host.getPayloadView());
+  host.finishOk(BigInt(description.fd), length);
+}
+
+function handleNarrowGrant(host: Phase2DispatchHost, pid: number, req: Phase2OpRequest): void {
+  const proc = host.processTable.requireProcess(pid);
+  const preopen = req.payload.byteLength > 0 ? decodePathBytes(req.payload) : undefined;
+  const payload = host.getPayloadView();
+  assertDescriptionFits(preopen, payload.byteLength);
+  const description = proc.fds.narrowGrant(Number(req.arg0 & 0xffff_ffffn), req.arg1, req.arg2, {
+    ...(preopen === undefined ? {} : { preopen }),
+    expectedIncarnation: expectedSlotIncarnation(req.arg0 >> 32n),
+    kernelRights: (req.flags & NarrowGrantFlag.KERNEL_RIGHTS) !== 0,
+  });
+  const length = encodeSlotDescription(description, payload);
+  host.finishOk(BigInt(description.fd), length);
 }
 
 function handleFcntlFd(host: Phase2DispatchHost, pid: number, req: Phase2OpRequest): void {
@@ -121,8 +157,8 @@ function handleFcntlFd(host: Phase2DispatchHost, pid: number, req: Phase2OpReque
     return;
   }
   if (cmd === FcntlFdCmd.F_SETFD) {
-    proc.fds.setFdFlags(fd, Number(req.arg1), expectedIncarnation);
-    host.finishOk(0n, 0);
+    const step = proc.fds.setFdFlags(fd, Number(req.arg1), expectedIncarnation);
+    host.finishOk(packGenerationStep(step), 0);
     return;
   }
   if (cmd === FcntlFdCmd.F_GETFL) {
@@ -130,13 +166,8 @@ function handleFcntlFd(host: Phase2DispatchHost, pid: number, req: Phase2OpReque
     return;
   }
   if (cmd === FcntlFdCmd.F_SETFL) {
-    proc.fds.setStatusFlags(fd, Number(req.arg1), expectedIncarnation);
-    host.finishOk(0n, 0);
-    return;
-  }
-  if (cmd === FcntlFdCmd.ATTENUATE_RIGHTS) {
-    const remaining = proc.fds.attenuateRights(fd, req.arg1, expectedIncarnation);
-    host.finishOk(remaining, 0);
+    const step = proc.fds.setStatusFlags(fd, Number(req.arg1), expectedIncarnation);
+    host.finishOk(packGenerationStep(step), 0);
     return;
   }
   throw new VfsErrnoError(Errno.EINVAL, `Unsupported fcntl fd cmd ${cmd}`);

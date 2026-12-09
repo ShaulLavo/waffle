@@ -38,10 +38,10 @@ export interface WirePipe {
 }
 
 /** Why an exact-spawn descriptor slot cannot be transferred to the child if it survives. */
-export const UntransferableReason = {
+export const UntransferableReason = objectFreeze({
   SOCKET: "socket",
   DROPPED: "dropped",
-} as const;
+} as const);
 export type UntransferableReason = (typeof UntransferableReason)[keyof typeof UntransferableReason];
 
 export type WireResource =
@@ -113,11 +113,22 @@ export interface SpawnAttachment {
   readonly data?: Record<string, unknown>;
 }
 
+/** The `type` of each message on an image's attachment port. */
+export const AttachmentPortType = objectFreeze({
+  ATTACH: "attach",
+  WITHDRAWN: "withdrawn",
+  PIPE: "pipe",
+});
+
 /** Guest to page, on the image's attachment port, in the order the guest posted them. */
 export type AttachmentPortMessage =
-  | { readonly type: "attach"; readonly id: number; readonly attachment: SpawnAttachment }
-  | { readonly type: "withdrawn"; readonly id: number }
-  | { readonly type: "pipe"; readonly handle: unknown };
+  | {
+      readonly type: typeof AttachmentPortType.ATTACH;
+      readonly id: number;
+      readonly attachment: SpawnAttachment;
+    }
+  | { readonly type: typeof AttachmentPortType.WITHDRAWN; readonly id: number }
+  | { readonly type: typeof AttachmentPortType.PIPE; readonly handle: unknown };
 
 /** The guest's end of its image's attachment port. */
 export class OwnerAttachmentPort {
@@ -126,17 +137,17 @@ export class OwnerAttachmentPort {
     private readonly announce: () => void,
   ) {}
   postAttach(id: number, attachment: SpawnAttachment): void {
-    this.port.postMessage({ type: "attach", id, attachment });
+    this.port.postMessage({ type: AttachmentPortType.ATTACH, id, attachment });
   }
   postWithdrawn(id: number): void {
-    this.port.postMessage({ type: "withdrawn", id });
+    this.port.postMessage({ type: AttachmentPortType.WITHDRAWN, id });
   }
   /**
    * Post a new pipe's notice, then count it. A stop between the two leaves a posted notice
    * that was never counted, never a count with no notice behind it.
    */
   postPipe(handle: PipeEndpointHandle): void {
-    this.port.postMessage({ type: "pipe", handle });
+    this.port.postMessage({ type: AttachmentPortType.PIPE, handle });
     this.announce();
   }
 }

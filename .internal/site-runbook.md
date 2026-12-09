@@ -90,18 +90,18 @@ that the configured account and exact hostname are the intended target and
 that no other service owns that hostname; do not replace unrelated DNS/routes.
 `workers_dev` and preview URLs are disabled in the checked-in configuration.
 
-On the owner's workstation, `cf` is authenticated while Wrangler is not. This
-helper refreshes that login and passes its token **only in the child command's
-environment**. It disables shell tracing, never prints the token, and never
-writes a credential file. Do not run it under an environment-dumping logger.
-If `cf auth whoami` fails, stop and have the owner renew their login with
-`cf auth login`; do not change credentials or fall back to an unrelated account.
+On the owner's workstation, Wrangler has no login of its own. A scoped Cloudflare API
+token lives in the owner's keyring under `service cloudflare-api-token`. This helper
+reads that entry and passes it **only in the child command's environment**. It
+disables shell tracing, never prints the token, and never writes a credential file.
+Do not run it under an environment-dumping logger. If the lookup fails or returns
+nothing, stop and ask the owner; do not read the `cf` login store, change
+credentials, or fall back to an unrelated account.
 
 ```sh
 with_cf_token() (
   set +x
-  cf auth whoami >/dev/null || exit
-  token="$(python3 -I -c 'import json, pathlib; print(json.loads((pathlib.Path.home()/".config/cloudflare/config/default.json").read_text())["oauth_token"])')" || exit
+  token="$(secret-tool lookup service cloudflare-api-token)" || exit
   test -n "$token" || exit 1
   CLOUDFLARE_API_TOKEN="$token" "$@"
 )
@@ -120,7 +120,7 @@ with_cf_token bun run wrangler rollback VERSION_ID --config wrangler.jsonc
 
 In CI or on another host, supply an already-authorized scoped
 `CLOUDFLARE_API_TOKEN` through that environment's secret manager instead of
-reading this workstation's login. `bun run deploy` is a build-and-publish
+reading this workstation's keyring. `bun run deploy` is a build-and-publish
 convenience command and also requires that credential environment.
 
 After publication or rollback, fetch the live HTML and one hashed script/font
@@ -129,3 +129,28 @@ referenced by it. Verify HTTP 200, correct content, revalidation for HTML, and
 `deployments list` and record the deployed version. A successful upload/dry run
 alone does not verify the site. Rollback changes the active Worker version;
 it is not a backup/restore of external data, DNS, or unrelated resources.
+
+### Program registry credentials
+
+`scripts/program-registry-hosting.ts` uses the same API token. The publisher and its
+probe also need the `waffle-packages` R2 S3 key, kept in the keyring under
+`service cloudflare-r2-waffle-packages` with `key access-key-id` and
+`key secret-access-key`, and the account ID, which `cf accounts list` reports.
+Run these from the repository root (see `docs/program-release.md`):
+
+```sh
+with_r2_key() (
+  set +x
+  id="$(secret-tool lookup service cloudflare-r2-waffle-packages key access-key-id)" || exit
+  secret="$(secret-tool lookup service cloudflare-r2-waffle-packages key secret-access-key)" || exit
+  test -n "$id" && test -n "$secret" || exit 1
+  accounts="$(env -u CLOUDFLARE_API_TOKEN cf accounts list -q)" || exit
+  account="$(printf '%s' "$accounts" | python3 -I -c 'import json, sys; t = sys.stdin.read(); a = json.loads(t[t.index("["):]); assert len(a) == 1; print(a[0]["id"])')" || exit
+  R2_ACCOUNT_ID="$account" R2_ACCESS_KEY_ID="$id" R2_SECRET_ACCESS_KEY="$secret" "$@"
+)
+
+with_cf_token bun scripts/program-registry-hosting.ts check   # or apply
+with_r2_key bun scripts/publish-program-registry.ts "$OUTPUT/assets"
+with_cf_token with_r2_key bun scripts/program-registry-fixture.ts "$PROGRAM_TAG" \
+  --catalog-sha256 "$CATALOG_SHA256" --probe-publish --consumer chromium
+```

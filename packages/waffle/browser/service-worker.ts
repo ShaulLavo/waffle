@@ -1,6 +1,7 @@
 import {
   isBodylessPreviewResponse,
   isPreviewFramingHeader,
+  PreviewFrame,
   type PreviewAsk,
   type PreviewMessage,
   type PreviewReply,
@@ -49,7 +50,7 @@ export function createPreviewServiceWorker(options: PreviewServiceWorkerOptions)
   };
 
   function makeResponse(
-    head: PreviewReply & { type: "head" },
+    head: PreviewReply & { type: typeof PreviewFrame.Head },
     stream: ReadableStream<Uint8Array>,
     ask: PreviewAsk,
   ): Response {
@@ -112,24 +113,24 @@ export function createPreviewServiceWorker(options: PreviewServiceWorkerOptions)
         if (finished) return;
         const msg = event.data;
         switch (msg.type) {
-          case "none":
+          case PreviewFrame.None:
             close();
             answer(null);
             return;
-          case "accepted":
+          case PreviewFrame.Accepted:
             clearTimeout(timer);
             return;
-          case "head":
+          case PreviewFrame.Head:
             answer(makeResponse(msg, stream, ask));
             return;
-          case "data":
+          case PreviewFrame.Data:
             body.enqueue(msg.chunk);
             return;
-          case "end":
+          case PreviewFrame.End:
             body.close();
             close();
             return;
-          case "error":
+          case PreviewFrame.Error:
             close();
             if (!answered)
               answer(
@@ -188,7 +189,7 @@ export function createPreviewServiceWorker(options: PreviewServiceWorkerOptions)
         resolve(claimed);
       };
       const timer = setTimeout(() => answer(false), claimTimeout);
-      channel.port1.onmessage = (event) => answer(event.data?.type === "accepted");
+      channel.port1.onmessage = (event) => answer(event.data?.type === PreviewFrame.Accepted);
       try {
         client.postMessage({ type: "preview-socket-probe", port }, [channel.port2]);
       } catch {
@@ -205,7 +206,7 @@ export function createPreviewServiceWorker(options: PreviewServiceWorkerOptions)
       client.postMessage({ type: "preview-socket", port }, [socket]);
       return;
     }
-    socket.postMessage({ type: "error" });
+    socket.postMessage({ type: PreviewFrame.Error });
     socket.close();
   }
 

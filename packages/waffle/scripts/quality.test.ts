@@ -278,8 +278,8 @@ test("hanging standards report record is terminated, warns, preserves exit codes
     const [recorderPid, childPid] = readFileSync(pidFile, "utf8").trim().split(" ").map(Number);
     expect(recorderPid).toBeGreaterThan(0);
     expect(childPid).toBeGreaterThan(0);
-    expect(() => process.kill(recorderPid!, 0)).toThrow();
-    expect(() => process.kill(childPid!, 0)).toThrow();
+    expect(processRunning(recorderPid!)).toBe(false);
+    expect(processRunning(childPid!)).toBe(false);
 
     writeFileSync(
       termIgnoringBin,
@@ -328,8 +328,8 @@ test("hanging standards report record is terminated, warns, preserves exit codes
       .trim()
       .split(" ")
       .map(Number);
-    expect(() => process.kill(ignoredPid!, 0)).toThrow();
-    expect(() => process.kill(ignoredChildPid!, 0)).toThrow();
+    expect(processRunning(ignoredPid!)).toBe(false);
+    expect(processRunning(ignoredChildPid!)).toBe(false);
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
@@ -640,6 +640,37 @@ test("parallel phase overlaps read-only steps via barrier, spools large output i
     rmSync(scratch, { recursive: true, force: true });
   }
 }, 20_000);
+
+/** `/proc/<pid>/stat` states of a process that has exited and waits for, or is in, reaping. */
+const EXITED_STATES = new Set(["Z", "X", "x"]);
+
+/**
+ * Whether `pid` is still running. A retired process orphaned to a reaper stays a zombie until that
+ * reaper collects it, and `kill(pid, 0)` succeeds on a zombie, so on Linux this reads its state.
+ */
+function processRunning(pid: number): boolean {
+  if (process.platform !== "linux") return signalReaches(pid);
+  let stat: string;
+  try {
+    stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+  } catch (error) {
+    // Only a missing entry proves the process is gone; any other read failure is surfaced.
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
+  // The state follows the parenthesized command name, which may itself contain ") ".
+  return !EXITED_STATES.has(stat.charAt(stat.lastIndexOf(")") + 2));
+}
+
+function signalReaches(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    // Only ESRCH means no such process; EPERM and anything else count as still running.
+    return (error as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+}
 
 function killIgnoreMissing(pid: number | undefined): void {
   if (pid === undefined) return;
@@ -1218,7 +1249,7 @@ test("spool replay respects destination backpressure, verifies exact digest, and
     const caughtCallback = await captureError(noisyChild.result);
     expect(caughtCallback).toBe(callbackError);
     expect(deadlineFired).toBe(false);
-    expect(() => process.kill(noisyChild.pid, 0)).toThrow();
+    expect(processRunning(noisyChild.pid)).toBe(false);
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
@@ -1306,8 +1337,8 @@ async function waitForActiveGrandchildAndSpool(
   expect(readdirSync(tempRoot).some((name) => name.startsWith("waffle-quality-output-"))).toBe(
     true,
   );
-  expect(() => process.kill(leafPid, 0)).not.toThrow();
-  expect(() => process.kill(peerPid, 0)).not.toThrow();
+  expect(processRunning(leafPid)).toBe(true);
+  expect(processRunning(peerPid)).toBe(true);
   return { leafPid, peerPid };
 }
 
@@ -1367,8 +1398,8 @@ test("SIGTERM on an outer quality runner retires a nested runQualitySteps TERM-i
     expect(result.exitCode).toBe(128 + constants.signals.SIGTERM);
     expect(existsSync(phase2Marker)).toBe(false);
     // Both the TERM-ignoring grandchild and peer must already be retired before the runner returns.
-    expect(() => process.kill(leafPid!, 0)).toThrow();
-    expect(() => process.kill(peerPid!, 0)).toThrow();
+    expect(processRunning(leafPid!)).toBe(false);
+    expect(processRunning(peerPid!)).toBe(false);
     expect(readdirSync(tempRoot)).toEqual([]);
   } catch (error) {
     if (error instanceof CommandCleanupError) cleanupError = error;
@@ -1450,8 +1481,8 @@ test("aborting runQualitySteps retires a nested TERM-ignoring grandchild, cleans
     settled = true;
     expect(exitCode).not.toBe(0);
     expect(existsSync(phase2Marker)).toBe(false);
-    expect(() => process.kill(leafPid!, 0)).toThrow();
-    expect(() => process.kill(peerPid!, 0)).toThrow();
+    expect(processRunning(leafPid!)).toBe(false);
+    expect(processRunning(peerPid!)).toBe(false);
     expect(readdirSync(tempRoot)).toEqual([]);
   } catch (error) {
     if (error instanceof CommandCleanupError) cleanupError = error;

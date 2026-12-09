@@ -153,6 +153,7 @@ test("CI runs core, programs, browser shards and relay-server in parallel after 
     TAR: "false",
     GIT_WASI: "false",
     PROCPS: "false",
+    PYTHON_LINK: "false",
     ANY_PROGRAM: "false",
     NEED_WASI_SDK: "false",
     NEED_OPTIMIZER: "false",
@@ -430,6 +431,7 @@ function runCentralSelect(env: Record<string, string>): Record<string, string> {
         P_TAR: "false",
         P_GIT_WASI: "false",
         P_PROCPS: "false",
+        P_PYTHON_LINK: "false",
         ...env,
       },
     });
@@ -555,6 +557,14 @@ test("selection step resolves path filters, workflow dispatch and filter-failure
   expect(programsOnly.need_optimizer).toBe("true");
   expect(programsOnly.need_rust_wasip1).toBe("true");
 
+  const pythonLinkOnly = runCentralSelect({ P_PYTHON_LINK: "true" });
+  expect(pythonLinkOnly.any_program).toBe("true");
+  expect(pythonLinkOnly.python_link).toBe("true");
+  expect(pythonLinkOnly.need_wasi_sdk).toBe("true");
+  expect(pythonLinkOnly.need_wasi_libc).toBe("true");
+  expect(pythonLinkOnly.need_optimizer).toBe("false");
+  expect(pythonLinkOnly.need_rust_wasip1).toBe("false");
+
   const ghOnly = runCentralSelect({ P_GH: "true" });
   expect(ghOnly.any_program).toBe("true");
   expect(ghOnly.need_wasi_sdk).toBe("false");
@@ -616,6 +626,7 @@ test("selection step resolves path filters, workflow dispatch and filter-failure
       "tar",
       "git_wasi",
       "procps",
+      "python_link",
     ])
       expect(all[key], `${JSON.stringify(fallbackEnv)}: ${key}`).toBe("true");
   }
@@ -674,12 +685,20 @@ test("the native WASI command harness and shared command-cwd startup inputs sele
     "tar",
     "git_wasi",
     "programs",
+    "python_link",
   ]) {
     expect(selected(group, "packages/waffle/scripts/wasi-libc.json"), group).toBe(true);
     expect(selected(group, "tools/tar-gz.ts"), group).toBe(true);
     expect(selected(group, "tools/wasi-libc-install.ts"), group).toBe(true);
     expect(selected(group, "tools/ci-release-download.ts"), group).toBe(true);
   }
+  for (const path of [
+    "packages/python/scripts/build-python.ts",
+    "packages/python/scripts/link-python.ts",
+    "packages/python/third-party/cpython/provenance.json",
+  ])
+    expect(selected("python_link", path), path).toBe(true);
+  expect(selected("python_link", "packages/python/src/index.ts")).toBe(false);
   for (const unrelated of ["relay_server", "network", "curl", "git_browser"]) {
     expect(selected(unrelated, "packages/waffle/scripts/wasi-libc.json"), unrelated).toBe(false);
   }

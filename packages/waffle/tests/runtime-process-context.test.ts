@@ -101,7 +101,7 @@ class IdentityFixtureWorker {
           }
           if (identity) entered.push(identity);
           fs.preopen = () => 1;
-          fs.retain = () => {};
+          fs.retain = (handle) => handle;
           fs.release = () => {};
         },
         namespaces({ identity }) {

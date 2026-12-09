@@ -15,6 +15,8 @@ import type { OwnerSpawnRequest } from "./spawn.js";
 import { NodeKinds } from "../../core/node-kinds.js";
 import { OpenAccess } from "../../core/open-access.js";
 import { SyntheticKind } from "../../core/synthetic-names.js";
+import { StageActionKind } from "../../vfs/kernel/stage-action-kind.js";
+import { TtyRole } from "../tty/table.js";
 
 const MAX_WIRE_FD = 0x7fff_ffff;
 const MAX_STAGE_RIGHTS = 0xffff_ffff_ffff_ffffn;
@@ -77,12 +79,12 @@ function checkedTtyResource(
   resource: Extract<WireResource, { readonly kind: "tty" }>,
 ): Extract<WireResource, { readonly kind: "tty" }> {
   if (
-    (resource.role !== "master" && resource.role !== "slave") ||
+    (resource.role !== TtyRole.MASTER && resource.role !== TtyRole.SLAVE) ||
     (resource.viaCtty !== undefined &&
-      (typeof resource.viaCtty !== "boolean" || resource.role !== "slave")) ||
+      (typeof resource.viaCtty !== "boolean" || resource.role !== TtyRole.SLAVE)) ||
     (resource.hostTerminalSlave !== undefined &&
       (typeof resource.hostTerminalSlave !== "boolean" ||
-        resource.role !== "slave" ||
+        resource.role !== TtyRole.SLAVE ||
         resource.viaCtty === true)) ||
     !Number.isInteger(resource.slot) ||
     resource.slot < 0 ||
@@ -253,12 +255,12 @@ function checkedStageAction(value: unknown): StageFileAction {
   if (!value || typeof value !== "object") throw malformed();
   const action = value as StageFileAction;
   switch (action.kind) {
-    case "open": {
+    case StageActionKind.OPEN: {
       if (typeof action.cloexec !== "boolean" || typeof action.nonBlock !== "boolean")
         throw malformed();
       const rights = checkedOptionalStageRights(action.rights);
       return {
-        kind: "open",
+        kind: StageActionKind.OPEN,
         targetFd: checkedStageFd(action.targetFd),
         path: checkedString(action.path),
         options: checkedOpenOptions(action.options),
@@ -267,20 +269,20 @@ function checkedStageAction(value: unknown): StageFileAction {
         ...(rights === undefined ? {} : { rights }),
       };
     }
-    case "close":
-      return { kind: "close", fd: checkedStageFd(action.fd) };
-    case "dup2":
+    case StageActionKind.CLOSE:
+      return { kind: StageActionKind.CLOSE, fd: checkedStageFd(action.fd) };
+    case StageActionKind.DUP2:
       return {
-        kind: "dup2",
+        kind: StageActionKind.DUP2,
         oldFd: checkedStageFd(action.oldFd),
         newFd: checkedStageFd(action.newFd),
       };
-    case "chdir":
-      return { kind: "chdir", path: checkedString(action.path) };
-    case "fchdir":
-      return { kind: "fchdir", fd: checkedStageFd(action.fd) };
-    case "closefrom":
-      return { kind: "closefrom", lowFd: checkedStageFd(action.lowFd) };
+    case StageActionKind.CHDIR:
+      return { kind: StageActionKind.CHDIR, path: checkedString(action.path) };
+    case StageActionKind.FCHDIR:
+      return { kind: StageActionKind.FCHDIR, fd: checkedStageFd(action.fd) };
+    case StageActionKind.CLOSEFROM:
+      return { kind: StageActionKind.CLOSEFROM, lowFd: checkedStageFd(action.lowFd) };
     default:
       throw malformed();
   }

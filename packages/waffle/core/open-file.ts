@@ -9,6 +9,7 @@ import {
 import type { Resource } from "./descriptors.js";
 import type { FileSystem } from "./filesystem.js";
 import type { VfsIdentity as FilesystemIdentity } from "../vfs/runtime-bridge.js";
+import { objectFreeze } from "../proc/intrinsics/core.js";
 
 const atomicsOr = Atomics.or;
 const bigintConstructor = BigInt;
@@ -39,12 +40,12 @@ const OFD_FLAG_LOCKED = 1;
 const OFD_FLAG_ORIGIN_CLOSED = 2;
 
 /** Int32 word indexes of one shared open-file-description cell buffer. */
-const OfdCell = {
+const OfdCell = objectFreeze({
   /** In-flight lock operations. */
   IN_FLIGHT: 6,
   /** `OFD_FLAG_*` bits. */
   FLAGS: 7,
-} as const;
+} as const);
 const OFD_IN_FLIGHT_NONE = 0;
 const OFD_ID_PAIR_UNSET = 0n;
 const OFD_ID_PAIR_INDEX = 0;

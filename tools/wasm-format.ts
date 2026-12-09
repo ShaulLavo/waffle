@@ -1,0 +1,1 @@
+../packages/waffle/memory/wasm-format.ts

@@ -43,6 +43,10 @@ test("runLibcPhases rejects on abort at the setup-to-verification boundary witho
   expect(published).toBe(false);
 });
 
+// The kernel queues the signal; the runtime runs the JS handler on a later event-loop turn whose
+// distance from process.kill is unbounded under load. The child therefore waits for the handler's
+// abort before returning from the copy, so the test asserts the outcome of an observed SIGTERM
+// instead of racing the handler against the publish rename.
 test("publishFixtureCacheStaged observes real SIGTERM during staged copies and leaves no published or staging cache", async () => {
   const scratch = await mkdtemp(join(tmpdir(), "waffle-libc-publish-sigterm-"));
   const sourceDir = join(scratch, "src");
@@ -71,7 +75,12 @@ test("publishFixtureCacheStaged observes real SIGTERM during staged copies and l
       "      signal: controller.signal,",
       "      copyEntry: async (src, dst) => {",
       "        await copyFile(src, dst);",
-      '        if (src.endsWith("b.wasm")) process.kill(process.pid, "SIGTERM");',
+      '        if (!src.endsWith("b.wasm")) return;',
+      "        const delivered = new Promise((resolveAbort) => {",
+      '          controller.signal.addEventListener("abort", resolveAbort, { once: true });',
+      "        });",
+      '        process.kill(process.pid, "SIGTERM");',
+      "        await delivered;",
       "      },",
       "    }),",
       "  });",

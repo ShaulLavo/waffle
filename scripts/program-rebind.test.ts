@@ -7,6 +7,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   symlinkSync,
@@ -31,13 +32,12 @@ import {
   buildCorrespondingSourceArchive,
   createDeterministicTarGz,
   formatSourceSums,
-  REQUIRED_WASM_BUILD_TOOLS,
+  wasmBuildToolsAt,
   sourceArchiveFilename,
   verifyCorrespondingSourceArchive,
   type CorrespondingSourceManifest,
 } from "../tools/program-source-archive.ts";
 
-const requiredWasmTools = REQUIRED_WASM_BUILD_TOOLS;
 
 const mitFixtureLicense =
   "MIT License\n\nCopyright (c) 2026 Shaul Lavo\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\n";
@@ -49,6 +49,7 @@ const runtimeHostInterface = parseHostInterface(
   "runtime fixture",
 );
 const repository = resolve(import.meta.dirname, "..");
+const requiredWasmTools = wasmBuildToolsAt(repository);
 const fromTag = "programs-v0.0.13";
 const targetTag = "programs-v0.0.14";
 const sourceRuntimeUrl =
@@ -173,6 +174,19 @@ function sourcePackage(
   };
 }
 
+/** Rewrite the archived tools as a release cut before they shared `tools/wasm-format.ts`. */
+function dropSharedFormatImports(root: string, mode: "stubbed" | "dangling") {
+  rmSync(resolve(root, "tools/wasm-format.ts"));
+  for (const tool of readdirSync(resolve(root, "tools")).filter((name) => name.endsWith(".ts"))) {
+    const path = resolve(root, "tools", tool);
+    if (!readFileSync(path, "utf8").includes('"./wasm-format.ts"')) continue;
+    writeFileSync(path, `// ${tool}, as archived before the shared Wasm format module\n`);
+  }
+  if (mode === "dangling") {
+    writeFileSync(resolve(root, "tools/program-optimize.ts"), 'import "./wasm-format.ts";\n');
+  }
+}
+
 function createFixture(
   config: {
     mutate?: (root: string, archiveRoot: string) => void;
@@ -183,6 +197,7 @@ function createFixture(
     targetHostInterface?: number;
     omitSourceProof?: boolean;
     subsetChildOnly?: boolean;
+    preSharedFormatTools?: "stubbed" | "dangling";
   } = {},
 ) {
   const schema = config.schema ?? 1;
@@ -207,8 +222,9 @@ function createFixture(
   for (const rel of requiredWasmTools) {
     const dest = resolve(root, rel);
     mkdirSync(dirname(dest), { recursive: true });
-    cpSync(resolve(repository, rel), dest);
+    cpSync(resolve(repository, rel), dest, { dereference: true });
   }
+  if (config.preSharedFormatTools) dropSharedFormatImports(root, config.preSharedFormatTools);
   const acceptanceRoot = mkdtempSync(resolve(scratch, "acceptance-"));
   mkdirSync(resolve(acceptanceRoot, "tools"));
   git(acceptanceRoot, ["init", "-q"]);
@@ -1220,6 +1236,22 @@ describe("program peer rebind", () => {
       /one physical waffle runtime/,
     );
   });
+
+  test("schema-3 rebind accepts a release archived before the tools shared the Wasm format module", async () => {
+    scratch = mkdtempSync(resolve(tmpdir(), "waffle-program-rebind-test-"));
+    const fixture = createFixture({ schema: 3, preSharedFormatTools: "stubbed" });
+    expect(existsSync(resolve(fixture.root, "tools/wasm-format.ts"))).toBe(false);
+    const rebound = await buildRebind(fixture.options);
+    expect(rebound.schema).toBe("waffle-program-release/3");
+    expect(rebound.packages).toHaveLength(2);
+  }, 60_000);
+
+  test("a Wasm source archive whose tools import the Wasm format module but lack it is refused", () => {
+    scratch = mkdtempSync(resolve(tmpdir(), "waffle-program-rebind-test-"));
+    expect(() => createFixture({ schema: 3, preSharedFormatTools: "dangling" })).toThrow(
+      /missing required Wasm build input tools\/wasm-format\.ts/,
+    );
+  }, 60_000);
 
   test("schema-3 rebind succeeds for a single-family subset release of a @waffle-os/base member", async () => {
     scratch = mkdtempSync(resolve(tmpdir(), "waffle-program-rebind-test-"));

@@ -1,10 +1,14 @@
-import { expect, spyOn, test } from "bun:test";
+import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import { InterruptModuleCache } from "../interrupt/loader.js";
 import { emptyWasm, tickWasm } from "./interrupt-admitted-fixture.js";
 import { interruptLoopFixture } from "./fixtures/interrupt-browser-loops.js";
 import { ExecutableRegistry } from "../proc/registry.js";
 import { ProcessSupervisor } from "../proc/supervisor.js";
 import { Signal, type SpawnRequest } from "../proc/types.js";
+
+// A test abandoned at its timeout never reaches its `finally`; restore every spy here so a
+// held `WebAssembly.compile` stub cannot leak into the next test.
+afterEach(() => mock.restore());
 
 const source = (id: number) => new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 0, 3, 1, 120, id]);
 
@@ -61,6 +65,33 @@ function observeCache() {
       return waiter.promise;
     },
   };
+}
+
+/**
+ * Two loads of `bytes` where the second provably joins the first: the producer is held inside
+ * compilation until the join is observed. Unheld, the second caller's digest can resolve after
+ * the producer settles and the load becomes a hit instead.
+ */
+async function heldJoin(
+  cache: InterruptModuleCache,
+  observer: ReturnType<typeof observeCache>,
+  bytes: Uint8Array,
+): Promise<readonly [WebAssembly.Module, WebAssembly.Module]> {
+  const compiler = heldCompiler();
+  const producer = cache.compile(bytes);
+  const loads = [producer];
+  try {
+    await compiler.entered(0);
+    const joined = observer.next("join");
+    const joiner = cache.compile(bytes);
+    loads.push(joiner);
+    await joined;
+    await compiler.close(loads);
+    return await Promise.all([producer, joiner]);
+  } finally {
+    await compiler.close(loads);
+    compiler.spy.mockRestore();
+  }
 }
 
 test("held loads beyond completed capacity rejoin the oldest producer", async () => {
@@ -389,7 +420,7 @@ test("the admitted empty, tick and loop workload reports producers, joins, hits 
   const sources = [emptyWasm(), tickWasm(), interruptLoopFixture()];
   try {
     for (const bytes of sources) {
-      const pair = await Promise.all([cache.compile(bytes), cache.compile(bytes)]);
+      const pair = await heldJoin(cache, observer, bytes);
       expect(pair[0]).toBe(pair[1]);
       expect(await cache.compile(bytes)).toBe(pair[0]);
     }

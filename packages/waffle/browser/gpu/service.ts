@@ -1,7 +1,11 @@
 import { validGraphicsOpen } from "../display/open.js";
 import { OpenControl, OpenStatus, type GraphicsOpen } from "../display/protocol.js";
-import type { GpuServiceRequest, GpuServiceReply } from "../display/service-protocol.js";
-import type { ServiceAccess } from "../display/service-readers.js";
+import {
+  ServiceMessageType,
+  type GpuServiceRequest,
+  type GpuServiceReply,
+} from "../display/service-protocol.js";
+import { ServiceRun, type ServiceAccess } from "../display/service-readers.js";
 import { ConnectionAccess, accessed } from "./access.js";
 import { GpuConnection, GpuScheduler } from "./scheduler.js";
 import { RecordRing } from "./ring.js";
@@ -76,23 +80,23 @@ export class GpuService {
   #receive(message: GpuServiceRequest): void {
     if (!this.#live || this.#disposing) return;
     switch (message.type) {
-      case "open":
+      case ServiceMessageType.open:
         this.#admitOpen(message);
         return;
-      case "close":
+      case ServiceMessageType.close:
         this.#close(message.grant, message.id, GPU_TERMINAL.closed);
         return;
-      case "revoke":
+      case ServiceMessageType.revoke:
         this.#revoke(message.grant);
         return;
-      case "tick":
+      case ServiceMessageType.tick:
         this.#surfaces.tick();
         this.#schedule();
         return;
-      case "surface-register":
+      case ServiceMessageType.surfaceRegister:
         this.#surfaces.register(message.id);
         return;
-      case "surface-dispose":
+      case ServiceMessageType.surfaceDispose:
         this.#disposeSurface(message.id);
         return;
       default: {
@@ -113,7 +117,7 @@ export class GpuService {
     }
     return grant;
   }
-  #admitOpen(message: Extract<GpuServiceRequest, { type: "open" }>): void {
+  #admitOpen(message: Extract<GpuServiceRequest, { type: typeof ServiceMessageType.open }>): void {
     const grant = this.#grant(message.grant);
     if (grant.phase !== "live") {
       try {
@@ -130,7 +134,10 @@ export class GpuService {
       return undefined;
     });
   }
-  #open(message: Extract<GpuServiceRequest, { type: "open" }>, grant: GrantOwner): void {
+  #open(
+    message: Extract<GpuServiceRequest, { type: typeof ServiceMessageType.open }>,
+    grant: GrantOwner,
+  ): void {
     const open = message.open;
     const valid = validGraphicsOpen(
       open,
@@ -220,10 +227,12 @@ export class GpuService {
     }
   }
   #acceptingSurfaces(): boolean {
-    return this.#live && !this.#disposing && this.options.access.run(() => undefined) === "ran";
+    return (
+      this.#live && !this.#disposing && this.options.access.run(() => undefined) === ServiceRun.ran
+    );
   }
   #surfaceIdle(): void {
-    if (this.#disposing && this.options.access.run(() => undefined) === "closed") {
+    if (this.#disposing && this.options.access.run(() => undefined) === ServiceRun.closed) {
       this.#finishDispose();
       return;
     }
@@ -320,7 +329,7 @@ export class GpuService {
   }
   #retainGrant(id: number): void {
     this.#grant(id).phase = "retained";
-    this.send({ type: "retirement-failed", grant: id });
+    this.send({ type: ServiceMessageType.retirementFailed, grant: id });
   }
   #retireQueued(): void {
     // Capture the ack set before cleanup. Cleanup can reenter receive(), but cannot ack inline.
@@ -339,7 +348,7 @@ export class GpuService {
     for (const [id, grant] of acknowledgements) {
       if (grant.phase !== "ready-to-ack" || grant.access.active || grant.opening.size) continue;
       grant.phase = "retired";
-      this.send({ type: "retired", grant: id });
+      this.send({ type: ServiceMessageType.retired, grant: id });
     }
     if (
       this.#disposing &&
@@ -380,11 +389,11 @@ export class GpuService {
       Atomics.notify(owner.control, OpenControl.status);
       owner.phase = "retired";
       this.#connections.delete(key(owner.grant, owner.id));
-      this.send({ type: "closed", grant: owner.grant, id: owner.id });
+      this.send({ type: ServiceMessageType.closed, grant: owner.grant, id: owner.id });
     } catch (error) {
       owner.phase = "retained";
       this.#failures.push(error);
-      this.send({ type: "retirement-failed", grant: owner.grant });
+      this.send({ type: ServiceMessageType.retirementFailed, grant: owner.grant });
     }
   }
   #cleanupConnection(owner: ConnectionOwner, reason: number): void {
@@ -434,7 +443,7 @@ export class GpuService {
       this.#schedule();
       return undefined;
     });
-    if (admitted === "closed") {
+    if (admitted === ServiceRun.closed) {
       // No transport access is allowed here, including effectful completion getters.
       for (const owner of this.#connections.values()) this.#abandonOwner(owner);
       this.#finishDispose();

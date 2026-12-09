@@ -2,7 +2,7 @@ import { FilesystemError } from "../../core/filesystem.js";
 import type { RuntimeReservations } from "../../memory/reservations.js";
 import { MessageChannelConstructor } from "../../proc/intrinsics/host.js";
 import { VfsOwnerLostError } from "../transport/lane-layout.js";
-import { isAmbiguousWorkerSend, type VfsWorkerHostClient } from "./host-client.js";
+import { isAmbiguousWorkerSend, LaneAdmission, type VfsWorkerHostClient } from "./host-client.js";
 import { ReplySendError } from "./protocol.js";
 import {
   initializeLane,
@@ -232,7 +232,7 @@ export class SharedFsParkRegistry {
 interface AuthorityLane {
   readonly laneId: number;
   readonly sab: SharedArrayBuffer;
-  admission?: Promise<"admitted" | "refused" | "lost">;
+  admission?: Promise<LaneAdmission>;
   fence?: Promise<boolean>;
   ownerDone: boolean;
   kernelDone: boolean;
@@ -306,9 +306,9 @@ export class AuthorityLanePool {
     lane.admission = this.deps
       .track(this.deps.host.attachAuthorityLane(laneId, sab, channel.port1))
       .then((admission) => {
-        if (admission === "admitted") return admission;
+        if (admission === LaneAdmission.admitted) return admission;
         wakeVfsLaneLost({ sab });
-        if (admission === "lost") return admission;
+        if (admission === LaneAdmission.lost) return admission;
         if (unlisten()) runStopListenerSafe(stopped);
         lane.kernelDone = true;
         this.retire(lane);
@@ -330,7 +330,7 @@ export class AuthorityLanePool {
   private async runFence(lane: AuthorityLane): Promise<boolean> {
     const admission = await lane.admission;
     if (lane.kernelDone || this.deps.isKernelStopped()) return true;
-    if (admission !== "admitted") return false;
+    if (admission !== LaneAdmission.admitted) return false;
     try {
       await this.deps.track(this.deps.host.fenceSpawnLane(lane.laneId));
     } catch {

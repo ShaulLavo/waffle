@@ -75,6 +75,7 @@ import {
   type SocketLaneConnection,
   type SocketLaneMessage,
 } from "../net/socket-lane-layout.js";
+import { SLOT_CLOSED } from "../../core/slot-closed.js";
 
 const WASI_FDFLAG_NONBLOCK = 0x04;
 const NO_POST_EFFECT = { postEffect: false } as const;
@@ -821,7 +822,7 @@ function resolveSocketGrant(
     const live = host.descriptorControl.readSlot(handle);
     if (
       !live ||
-      live === "closed" ||
+      live === SLOT_CLOSED ||
       live.slotIncarnation !== boundGrant.slotIncarnation ||
       live.descId !== boundGrant.descId
     ) {

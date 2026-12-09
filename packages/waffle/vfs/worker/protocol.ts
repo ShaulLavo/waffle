@@ -13,6 +13,8 @@ import type {
 } from "../types.js";
 import type { MountSpec } from "../public/types.js";
 import { Errno, VfsErrnoError } from "../errno.js";
+import { type WatchBatchKind } from "../../core/watch-batch-kind.js";
+import { objectFreeze } from "../../proc/intrinsics/core.js";
 
 export const REPLY_SEND_FAILED = "REPLY_SEND_FAILED";
 
@@ -86,10 +88,10 @@ export interface RemoteObjectRef {
 }
 
 /** Members of a kernel object whose results the page and the kernel Worker treat specially. */
-export const RemoteMethod = {
+export const RemoteMethod = objectFreeze({
   WATCH: "watch",
   READDIR: "readdir",
-} as const;
+} as const);
 
 /** One value crossing the kernel boundary: plain data, a kernel object, or read bytes. */
 export type RemoteValue =
@@ -168,7 +170,7 @@ export interface ProcessContextRef {
 }
 
 /** The `type` of every request the page sends the kernel Worker. */
-export const KernelRequestType = {
+export const KernelRequestType = objectFreeze({
   INIT: "init",
   ADMIT_LANE: "admitLane",
   ATTACH_LANE: "attachLane",
@@ -240,7 +242,7 @@ export const KernelRequestType = {
   VIEW_PORT: "viewPort",
   END_PARKED_WAITS: "endParkedWaits",
   DISPOSE: "dispose",
-} as const;
+} as const);
 
 export type KernelWorkerRequest =
   | {
@@ -674,7 +676,7 @@ export interface KernelWorkerInitResult {
 export interface HostWatchNotification {
   readonly type: "watch-event";
   readonly watchId: number;
-  readonly kind: "events" | "overflow" | "closed";
+  readonly kind: WatchBatchKind;
   readonly events: readonly {
     readonly type: "change" | "rename";
     readonly name: string | null;

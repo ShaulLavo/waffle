@@ -95,6 +95,7 @@ import {
   RestartClass,
   RestartError,
   runInterruptibleImport,
+  SignalDispatchKind,
 } from "../core/control/signal-restart.js";
 import { signalPending, type SignalTransport, type SignalView } from "./signals.js";
 import {
@@ -857,7 +858,7 @@ export class ProcessABI {
     this.afterJobControlAction();
     if (allowSignalCancel && this.pending() && this.canDispatchSpawnSignal()) {
       const outcome = this.options.signalDispatcher!.dispatchPendingSignals();
-      if (outcome.kind !== "dispatched") return "retry-no-signal";
+      if (outcome.kind !== SignalDispatchKind.dispatched) return "retry-no-signal";
     }
     const ticket = this.options.service.requestSpawn!(this.options.pid, request);
     try {
@@ -876,7 +877,7 @@ export class ProcessABI {
   ): number | "retry" | "retry-no-signal" | "claimed" {
     if (!ticket.cancel()) return ticket.poll() ?? "claimed";
     const outcome = this.options.signalDispatcher!.dispatchPendingSignals();
-    return outcome.kind === "dispatched" ? "retry" : "retry-no-signal";
+    return outcome.kind === SignalDispatchKind.dispatched ? "retry" : "retry-no-signal";
   }
   private waitSpawn(
     ticket: OwnerSpawnTicket,

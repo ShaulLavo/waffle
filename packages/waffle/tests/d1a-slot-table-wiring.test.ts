@@ -307,7 +307,9 @@ describe("D1a-2a: slot-table ticketing, WORD_PIN_DESC_ID wiring, and attachSlotT
     expect(pinRegistry.isPinned(pipe1.slotDescId)).toBe(true);
 
     // Closing the final fd defers onLastRef while pinned.
-    const close1 = proc.fds.close(fd1);
+    proc.fds.close(fd1);
+    expect(readSharedSlot(new Int32Array(slotTableSab), fd1)).toBeUndefined();
+    const close1 = proc.fds.reclaimed();
     await flushMicrotasks();
     expect(drops).toHaveLength(0);
 
@@ -325,7 +327,9 @@ describe("D1a-2a: slot-table ticketing, WORD_PIN_DESC_ID wiring, and attachSlotT
     expect(pinned2?.descId).toBe(pipe2.slotDescId);
     expect(Atomics.load(lane.view.ctrl, WORD_PIN_DESC_ID)).toBe(pipe2.slotDescId);
 
-    const close2 = proc.fds.close(fd2);
+    proc.fds.close(fd2);
+    expect(readSharedSlot(new Int32Array(slotTableSab), fd2)).toBeUndefined();
+    const close2 = proc.fds.reclaimed();
     await flushMicrotasks();
     expect(drops).toHaveLength(1);
 
@@ -410,7 +414,9 @@ describe("D1a-2a: slot-table ticketing, WORD_PIN_DESC_ID wiring, and attachSlotT
     expect(pinRegistry.isPinned(pipe3.slotDescId)).toBe(true);
     // New pin attempts after revocation are refused.
     expect(client2.pinSlot(fd3, SlotKind.PIPE, SlotAccess.WRITE)).toBeUndefined();
-    const close3 = proc.fds.close(fd3);
+    proc.fds.close(fd3);
+    expect(readSharedSlot(new Int32Array(slotTableSab), fd3)).toBeUndefined();
+    const close3 = proc.fds.reclaimed();
     await flushMicrotasks();
     expect(drops).toHaveLength(3);
     // Guest finishing direct I/O clears its pin and lets reclamation finish.
@@ -444,7 +450,9 @@ describe("D1a-2a: slot-table ticketing, WORD_PIN_DESC_ID wiring, and attachSlotT
     const fd4 = proc.fds.install(pipe4, { rights: FD_RIGHT_WRITE });
     expect(client3.pinSlot(fd4, SlotKind.PIPE, SlotAccess.WRITE)?.descId).toBe(pipe4.slotDescId);
     await dispatcher.detachLaneSettled(reAdmitted2.view.laneId, { releasePin: false });
-    const close4 = proc.fds.close(fd4);
+    proc.fds.close(fd4);
+    expect(readSharedSlot(new Int32Array(slotTableSab), fd4)).toBeUndefined();
+    const close4 = proc.fds.reclaimed();
     await flushMicrotasks();
     expect(drops).toHaveLength(4);
     await dispatcher.detachLaneSettled(reAdmitted2.view.laneId, { releasePin: true });

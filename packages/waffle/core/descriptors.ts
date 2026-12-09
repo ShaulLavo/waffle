@@ -18,10 +18,14 @@ import type {
   DescriptorControl,
   FileHandle,
   FileStat,
+  GrantRightCheck,
   KernelBinding,
   SlotCacheSnapshot,
+  SlotGrantView,
 } from "./filesystem.js";
+import { EBADF, ESTALE } from "./control/errno.js";
 import { NodeKinds } from "./node-kinds.js";
+import { SLOT_CLOSED } from "./slot-closed.js";
 
 export interface Readiness {
   readable: boolean;
@@ -125,6 +129,12 @@ export interface Descriptor {
   rightsInheriting: bigint;
   preopen?: string;
 }
+/** A WASI right an operation on `entry` was checked for (with `anyOf`, any one of its bits). */
+export interface DescriptorRightCheck {
+  readonly entry: Descriptor;
+  readonly right: bigint;
+  readonly anyOf?: boolean;
+}
 /** Per-binding attributes a new descriptor starts with. */
 export interface DescriptorRights {
   rightsBase: bigint;
@@ -135,7 +145,8 @@ export interface DescriptorRights {
 }
 /** A table entry. Internal slot-cache metadata and close-on-exec are own data properties on every
  * binding, and only the table reads or writes them, so no inherited accessor ever receives a
- * binding as its receiver. */
+ * binding as its receiver. A kernel-backed binding's rights, preopen name and close-on-exec are a
+ * cache of its slot's kernel grant, exact for slot generation `slotGen` only. */
 interface Binding extends Descriptor {
   resource: Resource;
   cloexec: boolean;
@@ -149,8 +160,9 @@ interface Binding extends Descriptor {
   slotKind: number | undefined;
   endpointId: number | undefined;
   slotAccess: number | undefined;
-  slotWritable: boolean;
 }
+/** `slotGen` value that forces the next use to refetch the slot's grant. */
+const GRANT_STALE = -1;
 /** An own data property's value; never runs an inherited or own accessor. An accessor
  * descriptor has no own `value`, so it reads as absent rather than from the prototype chain. */
 function ownValue(object: object, key: string): unknown {
@@ -205,6 +217,18 @@ interface ForkTableSnapshot {
 let nextTableId = 1;
 /** Successful runtime_proc fd results must also be nonnegative WASM i32 values. */
 export const MAX_DESCRIPTOR = 0x7fffffff;
+/**
+ * Whether the grant the creating operation reported is already this binding's grant, so binding
+ * needs no narrowing call. A stale report is safe: its generation no longer matches the slot.
+ */
+function grantMatches(binding: Binding, grant: SlotGrantView): boolean {
+  return (
+    grant.rightsBase === binding.rightsBase &&
+    grant.rightsInheriting === binding.rightsInheriting &&
+    (binding.preopen === undefined || grant.preopen === binding.preopen)
+  );
+}
+
 export class DescriptorTable {
   private entries = new MapConstructor<number, Binding>();
   private boundHandles = new MapConstructor<FileHandle, number>();
@@ -276,9 +300,9 @@ export class DescriptorTable {
           control.discardHandle?.(adopted.handle);
           return;
         }
-        this.#applyKernelBinding(childBinding, adopted, true);
-        if (adopted.snapshot && parentEntry.slotWritable && !adopted.snapshot.writable) {
-          childBinding.rightsBase &= adopted.snapshot.rightsMask;
+        if (this.#applyKernelBinding(childBinding, adopted, true) < 0) {
+          control.discardHandle?.(adopted.handle);
+          return;
         }
       }
       childBinding.description.retain();
@@ -447,16 +471,8 @@ export class DescriptorTable {
   #hasSiblingInTable(description: OpenDescription): boolean {
     return (mapGet(this.boundDescriptions, description) ?? 0) > 0;
   }
-  #readLiveSlot(handle: FileHandle): SlotCacheSnapshot | undefined {
-    if (!this.#control) return undefined;
-    const status = this.#control.readSlot(handle);
-    return status === "closed" ? undefined : status;
-  }
-  #syncSnapshot(
-    binding: Binding,
-    snapshot: SlotCacheSnapshot | undefined,
-    reconcileInitial = false,
-  ): void {
+  /** Record the slot identity a binding is bound to; its grant cache starts stale. */
+  #syncSnapshot(binding: Binding, snapshot: SlotCacheSnapshot | undefined): void {
     if (!snapshot) {
       binding.slotGen = undefined;
       binding.slotDescId = undefined;
@@ -464,19 +480,30 @@ export class DescriptorTable {
       binding.slotKind = undefined;
       binding.endpointId = undefined;
       binding.slotAccess = undefined;
-      binding.slotWritable = false;
       return;
     }
-    binding.slotGen = snapshot.generation;
+    binding.slotGen = GRANT_STALE;
     binding.slotDescId = snapshot.descId;
     binding.slotIncarnation = snapshot.slotIncarnation;
     binding.slotKind = snapshot.slotKind;
     binding.endpointId = snapshot.endpointId;
     binding.slotAccess = snapshot.access;
-    binding.slotWritable = snapshot.writable;
-    if (reconcileInitial) binding.rightsBase &= snapshot.initialRightsMask;
   }
-  #applyKernelBinding(binding: Binding, info: KernelBinding, ownsHandle: boolean): void {
+  /** Take the kernel's exact grant as this binding's rights, close-on-exec and preopen name. */
+  #applyGrant(binding: Binding, grant: SlotGrantView): void {
+    binding.slotGen = grant.generation;
+    binding.rightsBase = grant.rightsBase;
+    binding.rightsInheriting = grant.rightsInheriting;
+    binding.preopen = grant.preopen;
+    binding.cloexec = grant.cloexec;
+    binding.slotAccess = grant.access;
+  }
+  /**
+   * Bind `binding` to a kernel slot and ask the kernel to narrow the slot's grant to the rights
+   * the binding was created with; the kernel's answer becomes the binding's exact grant. Returns
+   * 0, or a negative WASI errno when the kernel refuses.
+   */
+  #applyKernelBinding(binding: Binding, info: KernelBinding, ownsHandle: boolean): number {
     const currentHandle = resourceHandle(binding.resource);
     if (currentHandle !== undefined && currentHandle !== info.handle) {
       binding.resource = resourceWithHandle(binding.resource, info.handle);
@@ -484,22 +511,50 @@ export class DescriptorTable {
     binding.kernelFd = info.kernelFd;
     binding.ownsHandle = ownsHandle;
     binding.handleReleased = false;
-    this.#syncSnapshot(binding, info.snapshot, true);
+    this.#syncSnapshot(binding, info.snapshot);
+    if (!this.#control || !info.snapshot) return 0;
+    if (info.grant && grantMatches(binding, info.grant)) {
+      this.#applyGrant(binding, info.grant);
+      return 0;
+    }
+    const preopen = binding.preopen;
+    const grant = this.#control.narrowGrant(
+      info.handle,
+      binding.rightsBase,
+      binding.rightsInheriting,
+      preopen === undefined ? undefined : { preopen },
+    );
+    if (typeof grant === "number") return grant;
+    this.#applyGrant(binding, grant);
+    return 0;
   }
-  #applySlotSnapshot(entry: Binding, status: SlotCacheSnapshot): void {
-    if (entry.slotGen === undefined) {
-      this.#syncSnapshot(entry, status, true);
-      return;
+  /**
+   * Refresh a binding's grant cache when its slot generation moved: every grant change bumps the
+   * generation, so a matching generation means the cache is the kernel's exact grant. Returns
+   * false when the slot no longer holds this binding's grant.
+   */
+  #applySlotSnapshot(entry: Binding, status: SlotCacheSnapshot): boolean {
+    if (status.generation === entry.slotGen) return true;
+    const handle = resourceHandle(entry.resource);
+    if (handle === undefined || !this.#control) return true;
+    if (this.#adoptFlagStep(entry, handle) && status.generation === entry.slotGen) return true;
+    const grant = this.#control.describeGrant(handle);
+    if (typeof grant === "number") return false;
+    if (entry.slotIncarnation !== undefined && grant.slotIncarnation !== entry.slotIncarnation) {
+      return false;
     }
-    if (status.generation === entry.slotGen) return;
-    entry.slotGen = status.generation;
-    entry.cloexec = status.cloexec;
-    if (entry.slotAccess !== undefined && (status.access & entry.slotAccess) !== entry.slotAccess) {
-      const writeDropped = entry.slotWritable && !status.writable;
-      entry.rightsBase &= writeDropped ? status.rightsMask : status.initialRightsMask;
-      entry.slotAccess = status.access;
-      entry.slotWritable = status.writable;
-    }
+    this.#applyGrant(entry, grant);
+    return true;
+  }
+  /**
+   * Carry the grant cache across this handle's own latest flag change: a cache exact for the
+   * generation just before the change is exact just after it, since the change touched no grant.
+   */
+  #adoptFlagStep(entry: Binding, handle: FileHandle): boolean {
+    const step = this.#control?.flagStep(handle);
+    if (!step || entry.slotGen !== step.before) return false;
+    entry.slotGen = step.after;
+    return true;
   }
   #isStaleSnapshot(entry: Binding, status: SlotCacheSnapshot): boolean {
     if (entry.slotDescId !== undefined && status.descId !== entry.slotDescId) return true;
@@ -530,11 +585,14 @@ export class DescriptorTable {
     if (handle === undefined) return entry;
     const status = this.#control.readSlot(handle);
     if (status === undefined) return entry;
-    if (status === "closed" || this.#isStaleSnapshot(entry, status)) {
+    if (
+      status === SLOT_CLOSED ||
+      this.#isStaleSnapshot(entry, status) ||
+      !this.#applySlotSnapshot(entry, status)
+    ) {
       this.#evictStale(fd, entry);
       return undefined;
     }
-    this.#applySlotSnapshot(entry, status);
     return entry;
   }
   #evictStale(fd: number, entry: Binding): void {
@@ -547,7 +605,6 @@ export class DescriptorTable {
     entry.slotKind = undefined;
     entry.endpointId = undefined;
     entry.slotAccess = undefined;
-    entry.slotWritable = false;
     this.#closeEntry(entry);
   }
   #ownHandleOf(source: Descriptor): FileHandle | undefined {
@@ -574,13 +631,12 @@ export class DescriptorTable {
     if (duplicate || this.#hasBoundHandle(handle)) {
       const duped = control.dupHandle(handle, binding.cloexec, dupOptions);
       if (typeof duped === "number") return duped;
-      this.#applyKernelBinding(binding, duped, true);
-      return 0;
+      return this.#bindOwned(binding, duped);
     }
     if (
       binding.resource.kind === NodeKinds.SOCKET &&
       !existing.snapshot &&
-      control.readSlot(handle) === "closed"
+      control.readSlot(handle) === SLOT_CLOSED
     ) {
       return -8;
     }
@@ -593,8 +649,19 @@ export class DescriptorTable {
       }
     }
     const latest = binding.cloexec ? (control.inspectHandle(handle) ?? existing) : existing;
-    this.#applyKernelBinding(binding, latest, retainExisting);
-    return 0;
+    const granted = this.#applyKernelBinding(binding, latest, retainExisting);
+    if (granted < 0 && retainExisting) control.releaseHandle(handle);
+    return granted;
+  }
+  /** Bind a kernel handle this binding owns; a refused grant releases the handle. */
+  #bindOwned(binding: Binding, info: KernelBinding): number {
+    const granted = this.#applyKernelBinding(binding, info, true);
+    if (granted < 0) {
+      binding.handleReleased = true;
+      binding.ownsHandle = false;
+      this.#control?.releaseHandle(info.handle);
+    }
+    return granted;
   }
   #releaseBindingHandle(entry: Binding, hasSibling: boolean): void {
     const handle = resourceHandle(entry.resource);
@@ -621,6 +688,29 @@ export class DescriptorTable {
       if (entry.resource === resource) found = true;
     });
     return found;
+  }
+  /**
+   * Run `run` (an operation `entry` was checked for under WASI `right`) so the kernel checks the
+   * right again against its slot's exact grant when each request starts.
+   */
+  withGrantRight<T>(entry: Descriptor, right: bigint, run: () => T): T {
+    return this.withGrantRights([{ entry, right }], run);
+  }
+  /**
+   * Run `run` (an operation checked for every right in `checks`) so the kernel checks each right
+   * again against its descriptor's exact slot grant when each request starts.
+   */
+  withGrantRights<T>(checks: readonly DescriptorRightCheck[], run: () => T): T {
+    const control = this.#control;
+    if (!control) return run();
+    let kernelChecks: readonly GrantRightCheck[] = [];
+    for (let i = 0; i < checks.length; i++) {
+      const { entry, right, anyOf } = checks[i]!;
+      const handle = resourceHandle(entry.resource);
+      if (handle === undefined || descriptorKernelFd(entry) === undefined) continue;
+      kernelChecks = kernelChecks.concat({ handle, right, anyOf });
+    }
+    return kernelChecks.length === 0 ? run() : control.withGrantRights(kernelChecks, run);
   }
   /** The caller's live root capability, including any guest rights reductions. */
   rootPreopen(): Descriptor | undefined {
@@ -768,7 +858,6 @@ export class DescriptorTable {
       slotKind: undefined,
       endpointId: undefined,
       slotAccess: undefined,
-      slotWritable: false,
     };
   }
   /** Publishes a binding whose description the caller just retained. Retaining or closing can run
@@ -978,8 +1067,7 @@ export class DescriptorTable {
         // The destination kernel handle was atomically replaced in VfsWasiFileSystem.
         replaced.handleReleased = true;
         replaced.ownsHandle = false;
-        this.#applyKernelBinding(binding, dup2Result, true);
-        return 0;
+        return this.#bindOwned(binding, dup2Result);
       }
       if (typeof dup2Result === "number") return dup2Result;
       // "stale-dst" (replaced slot already changed in kernel) or "held-dst" (held for rollback):
@@ -987,8 +1075,7 @@ export class DescriptorTable {
     }
     const duped = control.dupHandle(srcHandle, cloexec);
     if (typeof duped === "number") return duped;
-    this.#applyKernelBinding(binding, duped, true);
-    return 0;
+    return this.#bindOwned(binding, duped);
   }
   #releaseReplaced(entry: Binding): void {
     const description = entry.description;
@@ -1032,26 +1119,29 @@ export class DescriptorTable {
   /** Set or clear one binding's close-on-exec flag. Returns WASI errno (0 on success). */
   setCloexec(fd: number, cloexec: boolean): number {
     const entry = this.#validate(fd);
-    if (!entry) return 8;
+    if (!entry) return EBADF;
     const handle = resourceHandle(entry.resource);
     if (this.#control && entry.kernelFd !== undefined && handle !== undefined) {
       const err = this.#control.setCloexec(handle, cloexec);
-      if (err === 8 || err === 72) {
+      if (err === EBADF || err === ESTALE) {
         this.#evictStale(fd, entry);
         return err;
       }
       if (err !== 0) return err;
       entry.cloexec = cloexec;
-      this.#syncSnapshot(entry, this.#readLiveSlot(handle));
+      if (!this.#adoptFlagStep(entry, handle)) entry.slotGen = GRANT_STALE;
       return 0;
     }
     entry.cloexec = cloexec;
     return 0;
   }
-  /** Monotonically attenuate descriptor rights in both the cache and the kernel. Returns WASI errno (0 on success). */
+  /**
+   * Monotonically attenuate descriptor rights. A kernel-backed binding asks the kernel, the only
+   * writer of its grant, and caches the exact result. Returns WASI errno (0 on success).
+   */
   setRights(fd: number, base: bigint, inheriting: bigint): number {
     const entry = this.#validate(fd);
-    if (!entry) return 8;
+    if (!entry) return EBADF;
     if (
       (base & entry.rightsBase) !== base ||
       (inheriting & entry.rightsInheriting) !== inheriting
@@ -1059,18 +1149,18 @@ export class DescriptorTable {
       return 76;
     }
     const handle = resourceHandle(entry.resource);
-    if (this.#control && entry.kernelFd !== undefined && handle !== undefined) {
-      const err = this.#control.attenuateRights(handle, base);
-      if (err === 8 || err === 72) {
-        this.#evictStale(fd, entry);
-        return err;
-      }
-      if (err !== 0) return err;
-      this.#syncSnapshot(entry, this.#readLiveSlot(handle));
+    if (!this.#control || entry.kernelFd === undefined || handle === undefined) {
+      entry.rightsBase = base;
+      entry.rightsInheriting = inheriting;
+      return 0;
     }
-    entry.rightsBase = base;
-    entry.rightsInheriting = inheriting;
-    return 0;
+    const grant = this.#control.narrowGrant(handle, base, inheriting, { kernelRights: true });
+    if (typeof grant !== "number") {
+      this.#applyGrant(entry, grant);
+      return 0;
+    }
+    if (grant === -EBADF || grant === -ESTALE) this.#evictStale(fd, entry);
+    return -grant;
   }
   /** Retain before replacing, including when both bindings already share the description. */
   inherit(fd: number, source: Descriptor): void {

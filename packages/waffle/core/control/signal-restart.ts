@@ -72,12 +72,20 @@ export const DispatchFlags = freeze({
 /** Maximum nested host signal dispatch frames before deferring further recursion. */
 export const MAX_SIGNAL_NESTING = 64;
 
+export const SignalDispatchKind = {
+  noDispatcher: "no-dispatcher",
+  deferred: "deferred",
+  capped: "capped",
+  dispatched: "dispatched",
+} as const;
+type DispatchKind = typeof SignalDispatchKind;
+
 export type SignalDispatchResult =
-  | { readonly kind: "no-dispatcher" }
-  | { readonly kind: "deferred" }
-  | { readonly kind: "capped" }
+  | { readonly kind: DispatchKind["noDispatcher"] }
+  | { readonly kind: DispatchKind["deferred"] }
+  | { readonly kind: DispatchKind["capped"] }
   | {
-      readonly kind: "dispatched";
+      readonly kind: DispatchKind["dispatched"];
       readonly handlersRun: number;
       readonly allRestart: boolean;
     };
@@ -110,7 +118,7 @@ export function shouldRestartInterrupt(
   cls: RestartClassValue,
   outcome: SignalDispatchResult,
 ): boolean {
-  if (outcome.kind !== "dispatched") return false;
+  if (outcome.kind !== SignalDispatchKind.dispatched) return false;
   return (
     outcome.handlersRun === 0 ||
     cls === RestartClass.NOINTR ||
@@ -124,7 +132,7 @@ function shouldRetryInterruptedImport(
 ): boolean {
   if (!dispatcher) return false;
   const outcome = dispatcher.dispatchPendingSignals();
-  if (outcome.kind === "deferred") {
+  if (outcome.kind === SignalDispatchKind.deferred) {
     dispatcher.recordDeferredRestartClass?.(cls);
     return false;
   }

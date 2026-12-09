@@ -7,6 +7,7 @@ import type {
   StagePreopenSpec,
   StageVfsEntry,
 } from "../kernel/process-table.js";
+import { forkExitModeFromWire, type ForkExitMode } from "../kernel/fork-exit-mode.js";
 import type { OpenOptions } from "../types.js";
 import { decodeOpenOptions } from "./dispatcher-state.js";
 import {
@@ -20,6 +21,7 @@ import {
 } from "./lane-layout.js";
 import { NodeKinds } from "../../core/node-kinds.js";
 import { SyntheticKind } from "../../core/synthetic-names.js";
+import { StageActionKind } from "../kernel/stage-action-kind.js";
 
 const utf8Encoder = new TextEncoder();
 const utf8Decoder = new TextDecoder();
@@ -90,7 +92,7 @@ export type AuthorityRequest =
       readonly type: "forkExitChild";
       readonly parentLaneId: number;
       readonly childContextKey: bigint;
-      readonly mode: "exit" | "exec-commit";
+      readonly mode: ForkExitMode;
     };
 
 /** Serves an authority lane's request. */
@@ -309,7 +311,7 @@ function readOptionalI32(cursor: BinaryCursor, label: string): number | undefine
 
 function writeStageAction(cursor: BinaryCursor, action: StageFileAction): void {
   switch (action.kind) {
-    case "open": {
+    case StageActionKind.OPEN: {
       cursor.writeU8(StageActionTag.OPEN);
       cursor.writeI32(action.targetFd);
       cursor.writeU32(encodeOpenFlags(action.options, action.cloexec, action.nonBlock));
@@ -329,40 +331,40 @@ function writeStageAction(cursor: BinaryCursor, action: StageFileAction): void {
       cursor.writeString(action.path);
       return;
     }
-    case "close":
+    case StageActionKind.CLOSE:
       cursor.writeU8(StageActionTag.CLOSE);
       cursor.writeI32(action.fd);
       return;
-    case "dup2":
+    case StageActionKind.DUP2:
       cursor.writeU8(StageActionTag.DUP2);
       cursor.writeI32(action.oldFd);
       cursor.writeI32(action.newFd);
       return;
-    case "chdir":
+    case StageActionKind.CHDIR:
       cursor.writeU8(StageActionTag.CHDIR);
       writeOptionalI32(cursor, action.rootFd);
       cursor.writeString(action.path);
       return;
-    case "fchdir":
+    case StageActionKind.FCHDIR:
       cursor.writeU8(StageActionTag.FCHDIR);
       cursor.writeI32(action.fd);
       writeOptionalI32(cursor, action.rootFd);
       return;
-    case "closefrom":
+    case StageActionKind.CLOSEFROM:
       cursor.writeU8(StageActionTag.CLOSEFROM);
       cursor.writeI32(action.lowFd);
       return;
-    case "guestClose":
+    case StageActionKind.GUEST_CLOSE:
       cursor.writeU8(StageActionTag.GUEST_CLOSE);
       cursor.writeI32(action.fd);
       return;
-    case "guestDup2":
+    case StageActionKind.GUEST_DUP2:
       cursor.writeU8(StageActionTag.GUEST_DUP2);
       cursor.writeI32(action.oldFd);
       cursor.writeI32(action.newFd);
       writeOptionalI32(cursor, action.kernelFd);
       return;
-    case "guestCloseFrom":
+    case StageActionKind.GUEST_CLOSE_FROM:
       cursor.writeU8(StageActionTag.GUEST_CLOSEFROM);
       cursor.writeI32(action.lowFd);
       return;
@@ -398,7 +400,7 @@ function readStageAction(cursor: BinaryCursor): StageFileAction {
       const path = cursor.readString();
       const decoded = decodeOpenFlags(flags, mode);
       return {
-        kind: "open",
+        kind: StageActionKind.OPEN,
         targetFd,
         path,
         options: decoded.options,
@@ -412,36 +414,36 @@ function readStageAction(cursor: BinaryCursor): StageFileAction {
       };
     }
     case StageActionTag.CLOSE:
-      return { kind: "close", fd: cursor.readI32() };
+      return { kind: StageActionKind.CLOSE, fd: cursor.readI32() };
     case StageActionTag.DUP2:
-      return { kind: "dup2", oldFd: cursor.readI32(), newFd: cursor.readI32() };
+      return { kind: StageActionKind.DUP2, oldFd: cursor.readI32(), newFd: cursor.readI32() };
     case StageActionTag.CHDIR: {
       const rootFd = readOptionalI32(cursor, "rootFd");
       const path = cursor.readString();
-      return { kind: "chdir", path, ...(rootFd !== undefined ? { rootFd } : {}) };
+      return { kind: StageActionKind.CHDIR, path, ...(rootFd !== undefined ? { rootFd } : {}) };
     }
     case StageActionTag.FCHDIR: {
       const fd = cursor.readI32();
       const rootFd = readOptionalI32(cursor, "rootFd");
-      return { kind: "fchdir", fd, ...(rootFd !== undefined ? { rootFd } : {}) };
+      return { kind: StageActionKind.FCHDIR, fd, ...(rootFd !== undefined ? { rootFd } : {}) };
     }
     case StageActionTag.CLOSEFROM:
-      return { kind: "closefrom", lowFd: cursor.readI32() };
+      return { kind: StageActionKind.CLOSEFROM, lowFd: cursor.readI32() };
     case StageActionTag.GUEST_CLOSE:
-      return { kind: "guestClose", fd: cursor.readI32() };
+      return { kind: StageActionKind.GUEST_CLOSE, fd: cursor.readI32() };
     case StageActionTag.GUEST_DUP2: {
       const oldFd = cursor.readI32();
       const newFd = cursor.readI32();
       const kernelFd = readOptionalI32(cursor, "kernelFd");
       return {
-        kind: "guestDup2",
+        kind: StageActionKind.GUEST_DUP2,
         oldFd,
         newFd,
         ...(kernelFd !== undefined ? { kernelFd } : {}),
       };
     }
     case StageActionTag.GUEST_CLOSEFROM:
-      return { kind: "guestCloseFrom", lowFd: cursor.readI32() };
+      return { kind: StageActionKind.GUEST_CLOSE_FROM, lowFd: cursor.readI32() };
     default:
       throw new VfsErrnoError(Errno.EINVAL, `Unknown STAGE_CONTEXT action tag ${tag}`);
   }
@@ -827,14 +829,15 @@ export async function serveAuthorityFrame(
     }
     case AuthorityOpcode.FORK_EXIT_CHILD: {
       const modeVal = Number(frame.arg2);
-      if (modeVal !== 0 && modeVal !== 1) {
+      const mode = forkExitModeFromWire(modeVal);
+      if (mode === undefined) {
         throw new VfsErrnoError(Errno.EINVAL, `Invalid FORK_EXIT_CHILD mode ${modeVal}`);
       }
       await serve({
         type: "forkExitChild",
         parentLaneId: Number(frame.arg0),
         childContextKey: frame.arg1,
-        mode: modeVal === 1 ? "exec-commit" : "exit",
+        mode,
       });
       return { res: 0n, replyBytes: 0 };
     }

@@ -78,7 +78,7 @@ test("injected worker executor observes live descriptors, then acknowledgement f
           // The fixture has no filesystem calls. Keep its preopen local so this unit test
           // never blocks waiting for a service on the same JavaScript thread.
           fs.preopen = () => 1;
-          fs.retain = () => {};
+          fs.retain = (handle) => handle;
           fs.release = () => {};
         },
         run(context, exited) {
@@ -148,7 +148,7 @@ test("bootstrap captures explicit host methods before executor setup replaces th
       {
         setup({ fs }) {
           fs.preopen = () => 1;
-          fs.retain = () => {};
+          fs.retain = (handle) => handle;
           fs.release = () => {};
           host.postMessage = replaced;
           host.addEventListener = replaced;
@@ -227,7 +227,7 @@ async function fixture(
         setup(context) {
           const { fs } = context;
           fs.preopen = () => 1;
-          fs.retain = () => {};
+          fs.retain = (handle) => handle;
           fs.release = () => {
             order.push("descriptor release");
           };
@@ -1257,7 +1257,7 @@ function armingExecutor(
   return {
     setup({ fs }) {
       fs.preopen = () => 1;
-      fs.retain = () => {};
+      fs.retain = (handle) => handle;
       fs.release = release;
     },
     namespaces() {

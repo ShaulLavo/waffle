@@ -1,5 +1,7 @@
 import type { FileStat } from "../../core/filesystem.js";
+import type { GenerationStep, SlotDescription } from "../kernel/ofd.js";
 import type { PathStat } from "../types.js";
+import { objectFreeze } from "../../proc/intrinsics/core.js";
 
 /** What a guest-visible handle stands for: an open OFD, a lazily resolved path, or a parent directory. */
 export type HandleRecord =
@@ -7,6 +9,10 @@ export type HandleRecord =
       kind: "open";
       fd: number;
       slotIncarnation?: number;
+      /** The slot's description as the open that created it reported. */
+      description?: SlotDescription;
+      /** The slot generation step this handle's latest `F_SETFD`/`F_SETFL` made. */
+      flagStep?: GenerationStep;
       refCount: number;
       nodeKind: FileStat["kind"];
       cachedStat?: PathStat;
@@ -29,10 +35,10 @@ export type HandleRecord =
       readonly forRead?: true;
     };
 
-export const CachedStatKind = {
+export const CachedStatKind = objectFreeze({
   STAT: "stat",
   ENOENT: "enoent",
-} as const;
+} as const);
 
 export type CachedStatAt =
   | { readonly kind: typeof CachedStatKind.STAT; readonly stat: PathStat }

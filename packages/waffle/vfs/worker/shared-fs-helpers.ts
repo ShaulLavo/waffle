@@ -26,6 +26,7 @@ import type {
   KernelWorkerMountConfig,
 } from "./protocol.js";
 import { NodeKinds } from "../../core/node-kinds.js";
+import { WatchBatchKind } from "../../core/watch-batch-kind.js";
 
 export interface PathStat {
   readonly kind: "file" | "dir" | "socket" | "symlink";
@@ -207,7 +208,7 @@ export function createWatchHandle(
     const batch = watchBatchFor(msg, () => seq++);
     options.onBatch?.(batch);
     options.onEvent?.(batch);
-    if (msg.kind === "closed") finish();
+    if (msg.kind === WatchBatchKind.closed) finish();
   };
   void readyPromise
     .then(async () => {
@@ -228,10 +229,10 @@ export function createWatchHandle(
 }
 
 function watchBatchFor(msg: HostWatchNotification, nextSeq: () => bigint): WatchBatch {
-  if (msg.kind === "overflow") return { kind: "overflow", events: [] };
-  if (msg.kind === "closed") return { kind: "closed", events: [] };
+  if (msg.kind === WatchBatchKind.overflow) return { kind: WatchBatchKind.overflow, events: [] };
+  if (msg.kind === WatchBatchKind.closed) return { kind: WatchBatchKind.closed, events: [] };
   return {
-    kind: "events",
+    kind: WatchBatchKind.events,
     events: msg.events.map((e) => ({ type: e.type, id: nextSeq(), name: e.name })),
   };
 }

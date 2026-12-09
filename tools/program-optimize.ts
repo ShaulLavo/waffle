@@ -13,6 +13,7 @@ import {
 } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { WasmCustomSection } from "./wasm-format.ts";
 
 export const programOptimizer = {
   version: "wasm-opt version 133 (version_133)",
@@ -206,7 +207,7 @@ function inspectInput(bytes: Uint8Array<ArrayBuffer>) {
   const module = new WebAssembly.Module(bytes);
   const metadata = sections(bytes);
   const relocatable = metadata.find(
-    (section) => section.name === "linking" || section.name.startsWith("reloc."),
+    (section) => section.name === WasmCustomSection.Linking || section.name.startsWith("reloc."),
   );
   assert.ok(!relocatable, "Relocatable objects must be linked before program optimization");
   targetFeatures(metadata);
@@ -230,7 +231,10 @@ function verifyStructure(before: ReturnType<typeof inspectInput>, bytes: Uint8Ar
   assert.deepEqual(memory(after), memory(before), "Optimizer changed program memory limits");
   const dynamic = (input: typeof before) =>
     input.metadata
-      .filter((section) => section.name === "dylink" || section.name === "dylink.0")
+      .filter(
+        (section) =>
+          section.name === WasmCustomSection.Dylink || section.name === WasmCustomSection.Dylink0,
+      )
       .map((section) => ({ name: section.name, bytes: section.bytes }));
   assert.deepEqual(dynamic(after), dynamic(before), "Optimizer changed dynamic linking metadata");
   return after;

@@ -1,5 +1,8 @@
+import { objectFreeze } from "../proc/intrinsics/core.js";
 import { NodeKinds } from "./node-kinds.js";
+import type { SeekWhence } from "./seek-whence.js";
 import { SyntheticName } from "./synthetic-names.js";
+import type { SlotClosed } from "./slot-closed.js";
 export class FilesystemError extends Error {
   constructor(
     public errno: number,
@@ -57,11 +60,14 @@ function msFileTime(ms: number): FileTime {
 export function fileTimeNow(): FileTime {
   return msFileTime(Date.now());
 }
+/** The `kind` of each devfs character device the unified TTY open boundary routes. */
+export const TtyDeviceKind = objectFreeze({ PTMX: "ptmx", TTY: "tty", PTS: "pts" });
+
 /** Checked devfs character-device identity routed through the unified TTY open boundary. */
 export type TtyDeviceIdentity =
-  | { readonly kind: "ptmx" }
-  | { readonly kind: "tty" }
-  | { readonly kind: "pts"; readonly slot: number; readonly generation: number };
+  | { readonly kind: typeof TtyDeviceKind.PTMX }
+  | { readonly kind: typeof TtyDeviceKind.TTY }
+  | { readonly kind: typeof TtyDeviceKind.PTS; readonly slot: number; readonly generation: number };
 
 export interface FileStat {
   kind: "file" | "directory" | "socket" | "symlink";
@@ -91,6 +97,17 @@ export interface RetainIntent {
   readonly append?: boolean;
   readonly sync?: boolean;
   readonly nonblock?: boolean;
+  /** WASI `path_open` rights; a kernel-backed filesystem authorizes them against the authority
+   * directory's grant and sets them as the new descriptor's grant. */
+  readonly grant?: WasiGrantRequest;
+}
+/** The rights a WASI `path_open` asks for. */
+export interface WasiGrantRequest {
+  readonly base: bigint;
+  readonly inheriting: bigint;
+  /** The WASI directory descriptor's handle whose grant authorizes the open (the root preopen's
+   * for `AT_FDCWD`); a kernel-backed filesystem refuses an open without one. */
+  readonly authority?: FileHandle;
 }
 /**
  * How `create` opens a file. `truncate` empties a file that already existed; a new one is empty.
@@ -140,9 +157,9 @@ export interface CooperativePathLease {
 function isTtyDeviceIdentity(value: unknown): value is TtyDeviceIdentity {
   if (typeof value !== "object" || value === null) return false;
   const device = value as Record<string, unknown>;
-  if (device.kind === "ptmx" || device.kind === "tty") return true;
+  if (device.kind === TtyDeviceKind.PTMX || device.kind === TtyDeviceKind.TTY) return true;
   return (
-    device.kind === "pts" &&
+    device.kind === TtyDeviceKind.PTS &&
     typeof device.slot === "number" &&
     Number.isInteger(device.slot) &&
     device.slot >= 0 &&
@@ -218,8 +235,9 @@ export interface FileSystem {
   preopen(path: string): FileHandle;
   /** True iff `handle` opens the active filesystem root (`/`), without opening a new kernel fd. */
   isRootDirectory?(handle: FileHandle): boolean;
-  /** One retain/release pair per open description; duplicates share that lifetime. */
-  retain(handle: FileHandle, intent?: RetainIntent): void;
+  /** One retain/release pair per open description; duplicates share that lifetime. Returns the
+   * handle the new reference owns: `handle`, or a new one when the open needs its own description. */
+  retain(handle: FileHandle, intent?: RetainIntent): FileHandle;
   /** Reopen an open file handle as a fresh independent OFD on the same inode (cursor at 0). */
   reopen?(handle: FileHandle, intent?: RetainIntent): FileHandle;
   release(handle: FileHandle): void;
@@ -278,7 +296,7 @@ export interface FileSystem {
   /** Bytes transferred, or negative WASI errno; omitting `offset` uses the open file cursor. */
   write(handle: FileHandle, chunks: readonly Uint8Array[], offset?: number): number;
   /** Move or query the open file cursor. Throws FilesystemError on failure. */
-  seek(handle: FileHandle, offset: bigint, whence: "set" | "current" | "end"): bigint;
+  seek(handle: FileHandle, offset: bigint, whence: SeekWhence): bigint;
   /** Read live open-file-description flags (`FDFLAG_APPEND | FDFLAG_NONBLOCK`), or `undefined` if unmanaged. */
   getFileFlags?(handle: FileHandle): number | undefined;
   /** Update live open-file-description flags (`FDFLAG_APPEND | FDFLAG_NONBLOCK`). Zero on success, positive WASI errno on failure. */
@@ -341,9 +359,32 @@ export interface SlotCacheSnapshot {
   readonly cloexec: boolean;
   readonly nonBlock?: boolean;
   readonly access: number;
-  readonly writable: boolean;
-  readonly initialRightsMask: bigint;
-  readonly rightsMask: bigint;
+}
+
+/** A WASI right kernel requests run under: `handle`'s slot must hold every bit of `right`, or
+ * with `anyOf` at least one. */
+export interface GrantRightCheck {
+  readonly handle: FileHandle;
+  readonly right: bigint;
+  readonly anyOf?: boolean;
+}
+
+/** Slot generations around one flag change; the change touched no grant. */
+interface SlotGenerationStep {
+  readonly before: number;
+  readonly after: number;
+}
+
+/** The kernel's exact WASI grant for one slot, valid only for slot generation `generation`. */
+export interface SlotGrantView {
+  readonly generation: number;
+  readonly slotIncarnation: number;
+  readonly cloexec: boolean;
+  /** The slot's direct-plane access bits at `generation`. */
+  readonly access: number;
+  readonly rightsBase: bigint;
+  readonly rightsInheriting: bigint;
+  readonly preopen?: string;
 }
 
 /** Handle + kernel fd identity bound to one `DescriptorTable` entry. */
@@ -351,6 +392,8 @@ export interface KernelBinding {
   readonly handle: FileHandle;
   readonly kernelFd: number;
   readonly snapshot: SlotCacheSnapshot | undefined;
+  /** The slot's exact grant as the operation that created it reported, when it did. */
+  readonly grant?: SlotGrantView;
 }
 
 /**
@@ -361,6 +404,11 @@ export interface KernelBinding {
 export interface DescriptorControl {
   /** Inspect an open `FileHandle`, or `undefined` if unmanaged. */
   inspectHandle(handle: FileHandle): KernelBinding | undefined;
+  /**
+   * Run `run` with the kernel requests it makes authorized under `checks` (at most two): the kernel
+   * checks each against the exact grant of its handle's slot when each request starts.
+   */
+  withGrantRights<T>(checks: readonly GrantRightCheck[], run: () => T): T;
   /** Increment `handle`'s refcount to preserve its kernel slot across transactional rollback. */
   retainHandle(handle: FileHandle): void;
   /** Decrement `handle`'s refcount and close its kernel fd (guarded by its slot incarnation) at 0. */
@@ -385,7 +433,7 @@ export interface DescriptorControl {
     cloexec: boolean,
   ): KernelBinding | "stale-dst" | "held-dst" | number;
   /** Lock-free slot read: snapshot when open, `"closed"` when cleared on an active lane, `undefined` when unattached/revoked. */
-  readSlot(handle: FileHandle): SlotCacheSnapshot | "closed" | undefined;
+  readSlot(handle: FileHandle): SlotCacheSnapshot | SlotClosed | undefined;
   /** Publish a direct-plane hazard-pointer pin for `handle`'s kernel fd on the active lane. */
   pinSlot?(handle: FileHandle, requiredAccess?: number): SlotCacheSnapshot | undefined;
   /** Release this lane's active hazard-pointer pin. */
@@ -394,8 +442,24 @@ export interface DescriptorControl {
   getCloexec(handle: FileHandle): boolean | undefined;
   /** Update a handle's `FD_CLOEXEC` flag (`F_SETFD`). Zero on success, positive WASI errno on failure. */
   setCloexec(handle: FileHandle, cloexec: boolean): number;
-  /** Monotonically attenuate kernel descriptor rights (`ATTENUATE_RIGHTS`). Zero on success, positive WASI errno on failure. */
-  attenuateRights(handle: FileHandle, wasiBase: bigint): number;
+  /**
+   * The slot generations just before and after `handle`'s latest own `F_SETFD`/`F_SETFL`, read in
+   * one kernel turn, or `undefined` before any such change.
+   */
+  flagStep(handle: FileHandle): SlotGenerationStep | undefined;
+  /** The kernel's exact grant for `handle`'s slot, or a negative WASI errno. */
+  describeGrant(handle: FileHandle): SlotGrantView | number;
+  /**
+   * Ask the kernel to narrow `handle`'s slot grant (it never widens) and name its preopen once;
+   * `kernelRights` narrows the slot's kernel rights to the new base as well. Returns the slot's
+   * resulting exact grant, or a negative WASI errno.
+   */
+  narrowGrant(
+    handle: FileHandle,
+    base: bigint,
+    inheriting: bigint,
+    options?: { readonly preopen?: string; readonly kernelRights?: boolean },
+  ): SlotGrantView | number;
 }
 
 /** Advisory whole-file lock operations matching sys/file.h (flock(2)). */
@@ -419,7 +483,7 @@ export const F_UNLCK = 2;
 
 interface FileLockRange {
   readonly type: 0 | 1 | 2;
-  readonly whence?: "set" | "current" | "end";
+  readonly whence?: SeekWhence;
   readonly start: number | bigint;
   /** Length in bytes; 0 means to EOF (infinity). */
   readonly len: number | bigint;

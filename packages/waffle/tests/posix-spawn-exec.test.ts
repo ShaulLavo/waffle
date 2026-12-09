@@ -113,6 +113,7 @@ import { ROOT_CALLER, type CallerContext } from "../vfs/types.js";
 import { SpawnHost } from "../vfs/worker/spawn-host.js";
 import { VfsWasiFileSystem } from "../vfs/wasi/adapter.js";
 import { FilesystemError } from "../core/filesystem.js";
+import { WASI_GRANT_ALL, wasiBaseWithin } from "../vfs/kernel/grant.js";
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -3823,7 +3824,10 @@ describe("S1c Round 4 & Round 5 review coverage (ordered alias export, deferred 
         readSlot: () => undefined,
         getCloexec: () => false,
         setCloexec: () => 0,
-        attenuateRights: () => 0,
+        flagStep: () => undefined,
+        withGrantRights: (_checks, run) => run(),
+        describeGrant: () => -8,
+        narrowGrant: () => -8,
       });
       parentTable.addAt(3, new OpenDescription({ kind: "directory", handle: rootKfd }), {
         rightsBase: RIGHTS_ALL,
@@ -3923,9 +3927,13 @@ describe("S1c Round 4 & Round 5 review coverage (ordered alias export, deferred 
         },
       ]);
 
-      // Attenuate socket in-place via the real VFS lane (drops write, set-flags, shutdown; keeps slotIncarnation).
+      // Narrow the socket in place through the kernel (drops write and set-flags; keeps slotIncarnation).
       const keepKernelMask = FD_RIGHT_READ | FD_RIGHT_STAT | FD_RIGHT_POLL;
-      await h.parentVfs.fcntlFd(sockKfd, VfsGuestClient.fcntlCmd.ATTENUATE_RIGHTS, keepKernelMask);
+      h.processTable
+        .requireProcess(100)
+        .fds.narrowGrant(sockKfd, wasiBaseWithin(keepKernelMask, true), WASI_GRANT_ALL, {
+          kernelRights: true,
+        });
       expect(h.processTable.requireProcess(100).fds.require(sockKfd).slotIncarnation).toBe(
         beforeInc,
       );
