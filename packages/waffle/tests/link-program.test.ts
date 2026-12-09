@@ -16,6 +16,7 @@ import { bootstrap, type RuntimeWorkerRequest } from "../browser/worker.js";
 import type { ProcessContext } from "../proc/types.js";
 import { inspectProfile } from "../link/metadata.js";
 import { nodeWorkerTransfers } from "./fixtures/node-worker-transfers.js";
+import { wireLinkPlan } from "./fixtures/link-wire-plan.js";
 
 const u32 = (n: number): number[] =>
   n < 128 ? [n] : [(n % 128) + 128].concat(u32(Math.floor(n / 128)));
@@ -630,7 +631,7 @@ test("shared metadata and adopted snapshots cannot mutate an existing plan", asy
   const restored = adoptLinkPlan(received);
   expect(plan.shared).toBe(plan.shared);
   expect(Object.isFrozen(plan.shared)).toBe(true);
-  Reflect.set(received, "reserve", "absent");
+  wireLinkPlan(received).reserve = "absent";
   for (const local of [plan, restored]) {
     const group = instantiateLinkPlan(local, host());
     try {
@@ -1420,6 +1421,14 @@ function frozenMetadata(value: unknown): void {
   for (const entry of Object.values(value)) frozenMetadata(entry);
 }
 
+/** A strict-mode write to a frozen record or a non-writable field throws instead of landing. */
+function refusesWrite(target: object, field: string, value: unknown): void {
+  expect(target).toBeObject();
+  expect(() => {
+    (target as Record<string, unknown>)[field] = value;
+  }).toThrow(TypeError);
+}
+
 test("all shared and adopted metadata is recursively frozen plain data without source bytes", async () => {
   const plan = await prepareLinkPlan(selfSource(selfSide({ got: true, alias: "g" })));
   frozenMetadata(plan.shared);
@@ -1429,11 +1438,11 @@ test("all shared and adopted metadata is recursively frozen plain data without s
   const before = structuredClone(plan.shared);
   const coreImage = Reflect.get(plan.shared, "core");
   const library = Reflect.get(plan.shared, "libraries")[0];
-  expect(Reflect.set(coreImage.baseOffsets, "memory", 900)).toBe(false);
-  expect(Reflect.set(coreImage.initialize, "0", "absent")).toBe(false);
-  expect(Reflect.set(library.self.targets, "0", "absent")).toBe(false);
-  expect(Reflect.set(library.self.targetSlots[0], "slot", 100)).toBe(false);
-  expect(Reflect.set(Reflect.get(plan.shared, "libraries"), "length", 0)).toBe(false);
+  refusesWrite(coreImage.baseOffsets, "memory", 900);
+  refusesWrite(coreImage.initialize, "0", "absent");
+  refusesWrite(library.self.targets, "0", "absent");
+  refusesWrite(library.self.targetSlots[0], "slot", 100);
+  refusesWrite(Reflect.get(plan.shared, "libraries"), "length", 0);
   expect(plan.shared).toEqual(before);
   const receivedLibrary = Reflect.get(received, "libraries")[0];
   receivedLibrary.self.targets[0] = "absent";
@@ -1460,11 +1469,18 @@ for (const backing of ["buffer", "view", "shared"] as const) {
         : new ArrayBuffer(raw.length + 22);
     const bytes = new Uint8Array(buffer, 11, raw.length);
     bytes.set(raw);
-    const member = { ...input.core, source: backing === "buffer" ? raw : bytes };
+    const checkpoint = { ...input.core.checkpoint };
+    const initialize = input.core.initialize.slice();
+    const member = {
+      ...input.core,
+      source: backing === "buffer" ? raw : bytes,
+      checkpoint,
+      initialize,
+    };
     const pending = prepareLinkPlan({ ...input, core: member });
     member.source.fill(0);
-    Reflect.set(member.checkpoint, "name", "absent");
-    Reflect.set(member.initialize, "0", "absent");
+    checkpoint.name = "absent";
+    initialize[0] = "absent";
     const plan = await pending;
     const group = instantiateLinkPlan(adoptLinkPlan(structuredClone(plan.shared)), host());
     try {

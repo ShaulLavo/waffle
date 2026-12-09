@@ -3,6 +3,7 @@ import { noFilesystem } from "./no-filesystem.js";
 import { createGroupMember } from "../../group/member.js";
 import type { MemoryGroupMemberRequest } from "../../group/protocol.js";
 import { instantiateLinkPlan, adoptLinkPlan, type SharedLinkPlan } from "../../link/index.js";
+import { wireLinkPlan } from "./link-wire-plan.js";
 
 const nativeCompile = WebAssembly.compile;
 let compileCalls = 0;
@@ -42,7 +43,7 @@ function launch(request: MemoryGroupMemberRequest, mark: number, image: SharedLi
   const compileControl = compileCalls;
   compileCalls = 0;
   const plan = adoptLinkPlan(image);
-  Reflect.set(image, "reserve", "absent");
+  wireLinkPlan(image).reserve = "absent";
   Reflect.get(image, "core").initializeMemory.length = 0;
   member = createGroupMember(request, { checkActive() {} });
   const bindings = member.bindings(plan.entryModule);

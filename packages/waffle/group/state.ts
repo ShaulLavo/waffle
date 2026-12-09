@@ -242,13 +242,19 @@ interface Publication {
   readonly publisher: Member;
 }
 
-/** Issues u32 identities that never wrap or repeat. Callers refuse on `exhausted` before charging. */
 /** Whether a memory group still admits members; a sealed group never reopens. */
 const GroupAdmission = objectFreeze({ OPEN: "open", SEALED: "sealed" } as const);
 type GroupAdmission = (typeof GroupAdmission)[keyof typeof GroupAdmission];
 
-class IdentityCounter {
-  private next = 1;
+/** A source of u32 identities. Callers refuse on `exhausted` before charging. */
+export interface IdentitySource {
+  readonly exhausted: boolean;
+  take(): number;
+}
+
+/** Issues u32 identities from `next` upward that never wrap or repeat. */
+export class IdentityCounter implements IdentitySource {
+  constructor(private next = 1) {}
   get exhausted(): boolean {
     return this.next > 0xffffffff;
   }
@@ -257,6 +263,30 @@ class IdentityCounter {
     return this.next++;
   }
 }
+
+/** The identities a page mints: page-wide publication tokens, and per-group handles and pin ids. */
+export const GroupIdentity = objectFreeze({
+  TOKEN: "token",
+  HANDLE: "handle",
+  PIN: "pin",
+} as const);
+export type GroupIdentity = (typeof GroupIdentity)[keyof typeof GroupIdentity];
+
+/**
+ * Observation points a page never sets. Tests use them to start identities near their u32
+ * boundary and to act inside the window between a port request's commit and its reply.
+ */
+export interface MemoryGroupProbes {
+  /** Mints each identity source, once per page for tokens and once per group otherwise. */
+  readonly identities: (identity: GroupIdentity) => IdentitySource;
+  /** Runs after a port request's operation commits and before its reply is published. */
+  readonly dispatched: (op: number) => void;
+}
+
+const unprobed: MemoryGroupProbes = objectFreeze({
+  identities: () => new IdentityCounter(),
+  dispatched: () => {},
+});
 
 /** Owner-side lifecycle of one admitted member incarnation. Each transition happens once. */
 export interface MemberLease {
@@ -323,8 +353,9 @@ export class MemoryGroupOwner {
   private readonly pins = new Map<number, Pin>();
   private readonly arenas: Arena[] = [];
   private readonly published = new Map<number, Publication>();
-  private readonly handles = new IdentityCounter();
-  private readonly pinIds = new IdentityCounter();
+  private readonly handles: IdentitySource;
+  private readonly pinIds: IdentitySource;
+  private readonly dispatched: MemoryGroupProbes["dispatched"];
   private ended = false;
   private admission: GroupAdmission | { readonly member: Member } = GroupAdmission.OPEN;
   /** Only private incarnation records survive reusable slot release. No guest memory aliases. */
@@ -353,7 +384,8 @@ export class MemoryGroupOwner {
     private readonly policy: MemoryGroupPolicy,
     private readonly budget: GroupBackingBudget,
     /** Page-wide, so a token from another group is absent from this group's directory. */
-    private readonly tokens: IdentityCounter,
+    private readonly tokens: IdentitySource,
+    probes: MemoryGroupProbes,
     private readonly onEnd: (group: MemoryGroupOwner) => void,
     /** The backing was retired, at group end or after the last exit proof that outlived it. */
     private readonly onRetired: (group: MemoryGroupOwner) => void,
@@ -361,6 +393,9 @@ export class MemoryGroupOwner {
     private readonly backing?: GroupBacking,
     private readonly terminalAdmission?: () => boolean,
   ) {
+    this.handles = probes.identities(GroupIdentity.HANDLE);
+    this.pinIds = probes.identities(GroupIdentity.PIN);
+    this.dispatched = probes.dispatched;
     if (!budget.charge(PAGE_BYTES))
       throw new ProcessError(GroupErrno.NOMEM, "memory group budget is exhausted");
     let memory: WebAssembly.Memory;
@@ -607,6 +642,7 @@ export class MemoryGroupOwner {
     )
       return;
     const result = this.dispatch(member, data.op, data.args);
+    this.dispatched(data.op);
     if (!this.receives(member) || !member.reply) return;
     const reply = member.reply;
     for (let index = REPLY_RESULT_FIRST; index < REPLY_WORDS; index++)
@@ -1117,7 +1153,7 @@ export class MemoryGroupOwner {
 export class MemoryGroups {
   readonly policy: MemoryGroupPolicy;
   readonly budget: GroupBackingBudget;
-  private readonly tokens = new IdentityCounter();
+  private readonly tokens: IdentitySource;
   private readonly groups = new Map<string, MemoryGroupOwner>();
   /** Ended groups whose backing still waits for an exit proof; reported, never joinable. */
   private readonly draining = new Set<MemoryGroupOwner>();
@@ -1128,7 +1164,9 @@ export class MemoryGroups {
     options?: MemoryGroupPolicyOptions,
     private readonly memories?: GroupMemorySource,
     private readonly sizing?: ReservationSizing,
+    private readonly probes: MemoryGroupProbes = unprobed,
   ) {
+    this.tokens = probes.identities(GroupIdentity.TOKEN);
     this.explicitMaximum = options?.maximumPages;
     this.policy = memoryGroupPolicy(options);
     this.budget = new GroupBackingBudget(this.policy.budgetBytes);
@@ -1155,6 +1193,7 @@ export class MemoryGroups {
         this.policy,
         this.budget,
         this.tokens,
+        this.probes,
         (ended) => {
           this.groups.delete(ended.id);
           if (ended.draining()) this.draining.add(ended);

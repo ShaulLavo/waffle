@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { GroupOp, PAGE_BYTES } from "../group/protocol.js";
-import { MemoryGroups } from "../group/state.js";
+import { GroupIdentity, MemoryGroups } from "../group/state.js";
+import { MovableIdentities } from "./fixtures/group-identities.js";
 
 function worker() {
   const worker = new Worker(new URL("./fixtures/memory-group-abi-worker.ts", import.meta.url).href);
@@ -12,12 +13,13 @@ function worker() {
 }
 
 test("full-width group pin crosses the real port, survives creator stop and settles an unpin race", async () => {
-  const groups = new MemoryGroups({ pins: 1 });
+  const identities = new MovableIdentities();
+  const groups = new MemoryGroups({ pins: 1 }, undefined, undefined, identities.probes);
   const a = groups.admit(1, "d", "new");
   const b = groups.admit(2, "d", a.group);
   const c = groups.admit(3, "d", a.group);
   const owner = groups.owner(a.group)!;
-  Reflect.set(Reflect.get(owner, "pinIds"), "next", 0xffffffff);
+  identities.move(GroupIdentity.PIN, 0xffffffff);
   const sender = worker();
   const first = worker();
   const second = worker();
@@ -80,13 +82,12 @@ test("full-width group pin crosses the real port, survives creator stop and sett
 });
 
 test("handover commits before its reply, so creator stop in that window leaves a group pin", async () => {
-  const groups = new MemoryGroups();
+  const identities = new MovableIdentities();
+  const groups = new MemoryGroups(undefined, undefined, undefined, identities.probes);
   const a = groups.admit(1, "d", "new");
   const b = groups.admit(2, "d", a.group);
   b.launch().request.port.close();
   const owner = groups.owner(a.group)!;
-  const dispatch: unknown = Reflect.get(owner, "dispatch");
-  if (typeof dispatch !== "function") throw new Error("owner dispatch is missing");
   let committedBeforeReply = false;
   const launched = a.launch();
   // This raw-port model has no running Worker. It can release the creator synchronously
@@ -95,15 +96,13 @@ test("handover commits before its reply, so creator stop in that window leaves a
   const [, pin] = owner.request(a, GroupOp.PIN, handle!);
   new DataView(a.group.buffer()).setUint32(addr!, pin!, true);
   expect(owner.request(a, GroupOp.DETACH, handle!)).toEqual([0]);
-  Reflect.set(owner, "dispatch", function (...args: unknown[]) {
-    const result: unknown = Reflect.apply(dispatch, owner, args);
-    if (args[1] !== GroupOp.ROUTE_GROUP) return result;
+  identities.observeDispatch((op) => {
+    if (op !== GroupOp.ROUTE_GROUP) return;
     // answer() has not published this request's reply yet.
     expect(Atomics.load(new Int32Array(launched.request.reply), 0)).toBe(0);
     expect(owner.snapshot()).toMatchObject({ regions: 1, holds: 0, pins: 1 });
     a.stopped();
     committedBeforeReply = true;
-    return result;
   });
   try {
     launched.request.port.postMessage({ seq: 1, op: GroupOp.ROUTE_GROUP, args: [pin!, 0, 0, 0] });
@@ -117,7 +116,7 @@ test("handover commits before its reply, so creator stop in that window leaves a
     expect(owner.request(b, GroupOp.DETACH, handle!)).toEqual([0]);
     expect(owner.snapshot()).toMatchObject({ regions: 0, pins: 0, holds: 0 });
   } finally {
-    Reflect.set(owner, "dispatch", dispatch);
+    identities.observeDispatch(() => {});
     launched.request.port.close();
     a.stopped();
     b.stopped();

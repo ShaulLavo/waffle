@@ -4,7 +4,8 @@ import { testReservations } from "./fixtures/shared-memory-platform.js";
 import { expect, test } from "bun:test";
 import { createGroupMember } from "../group/member.js";
 import { GroupOp, PAGE_BYTES, MEMBER_CELL_WORDS } from "../group/protocol.js";
-import { MemoryGroups } from "../group/state.js";
+import { GroupIdentity, MemoryGroups } from "../group/state.js";
+import { MovableIdentities } from "./fixtures/group-identities.js";
 import { growthFree } from "../link/code.js";
 import { prepareLinkPlan } from "../link/index.js";
 import { BrowserProcessBroker } from "../browser/process-broker.js";
@@ -209,9 +210,10 @@ test("invalid output spans leave regions, holds and pins unchanged", async () =>
 });
 
 test("publication imports cross a real port with full-width unsigned words", async () => {
-  const groups = new MemoryGroups();
+  const identities = new MovableIdentities();
+  const groups = new MemoryGroups(undefined, undefined, undefined, identities.probes);
   // Above the signed boundary, a token read as a return value would look like a negative errno.
-  Reflect.set(Reflect.get(groups, "tokens"), "next", 0xffffffff);
+  identities.move(GroupIdentity.TOKEN, 0xffffffff);
   const lease = groups.admit(1, "d", "new");
   const worker = new Worker(new URL("./fixtures/memory-group-abi-worker.ts", import.meta.url).href);
   try {
