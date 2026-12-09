@@ -1,11 +1,6 @@
 /** Who is calling the terminal controller, and which process epoch holds its endpoints. */
 export interface TtyCaller {
   readonly imageKey: number;
-  /**
-   * The image whose process epoch holds this caller's TTY endpoints: the main image of the
-   * caller's process. Absent for a main image, which holds its own.
-   */
-  readonly holder?: number;
   readonly pid: number;
   readonly logicalPid: number;
   readonly pgid: number;
@@ -23,11 +18,6 @@ export interface TtyCaller {
   readonly forkChildSigttouSuppressed?: boolean;
   /** Child-mode request snapshot of `SIGTTOU` unblocked-handled state in the active child. */
   readonly forkChildSigttouHandled?: boolean;
-}
-
-/** The hold key of `caller`'s process epoch. */
-export function holderOf(caller: TtyCaller): number {
-  return caller.holder ?? caller.imageKey;
 }
 
 /** Synthetic image key reserved for page-held host masters opened via `runtime.openTerminal()`. */
