@@ -28,6 +28,13 @@ import {
   type GroupLifetimeMessage,
   type GroupRequestMessage,
   type MemoryGroupMemberRequest,
+  CellFlag,
+  REPLY_RESULT_FIRST,
+  ReplyCell,
+  WATCH_FREE,
+  WATCH_NONE,
+  WATCH_OWNER_SHIFT,
+  WatchSlot,
 } from "./protocol.js";
 
 /** Runtime policy for memory groups. Every limit is configurable; see docs/memory-groups.md. */
@@ -167,7 +174,14 @@ export interface MemoryGroupSnapshot {
   readonly ended: boolean;
 }
 
-type Phase = "reserved" | "launched" | "released" | "retained";
+/** `Retained` members failed to stop and keep their pages; `Released` ones are fully torn down. */
+const MemberPhase = {
+  Reserved: "reserved",
+  Launched: "launched",
+  Released: "released",
+  Retained: "retained",
+} as const;
+type Phase = (typeof MemberPhase)[keyof typeof MemberPhase];
 interface Chunk {
   readonly page: number;
   readonly pages: number;
@@ -390,7 +404,7 @@ export class MemoryGroupOwner {
     const index = this.members.indexOf(undefined);
     if (index < 0) throw new ProcessError(ProcessErrno.AGAIN, "memory group member limit reached");
     const member: Member = {
-      phase: "reserved",
+      phase: MemberPhase.Reserved,
       index,
       pid,
       chunks: [],
@@ -421,12 +435,18 @@ export class MemoryGroupOwner {
       for (const count of region.holders.values()) holds += count;
     let watches = 0;
     for (let slot = 0; slot < this.policy.watches; slot++)
-      if (Atomics.load(this.watchTable, WATCH_HEADER_WORDS + slot * WATCH_SLOT_WORDS)) watches++;
+      if (
+        Atomics.load(
+          this.watchTable,
+          WATCH_HEADER_WORDS + slot * WATCH_SLOT_WORDS + WatchSlot.State,
+        )
+      )
+        watches++;
     return Object.freeze({
       id: this.id,
-      members: live.filter((member) => member.phase !== "retained").length,
-      reserved: live.filter((member) => member.phase === "reserved").length,
-      retained: live.filter((member) => member.phase === "retained").length,
+      members: live.filter((member) => member.phase !== MemberPhase.Retained).length,
+      reserved: live.filter((member) => member.phase === MemberPhase.Reserved).length,
+      retained: live.filter((member) => member.phase === MemberPhase.Retained).length,
       pids: Object.freeze(live.map((member) => member.pid)),
       regions: this.regions.size,
       pins: this.pins.size,
@@ -458,19 +478,19 @@ export class MemoryGroupOwner {
       index: member.index,
       launch: () => this.launch(member),
       abort: () => {
-        if (member.phase === "reserved" && !member.port) this.release(member);
+        if (member.phase === MemberPhase.Reserved && !member.port) this.release(member);
       },
       stopped: (onExited?: () => void) => {
-        if (member.phase !== "released") this.release(member, onExited);
+        if (member.phase !== MemberPhase.Released) this.release(member, onExited);
       },
       failed: () => {
-        if (member.phase === "released") return;
-        member.phase = "retained";
+        if (member.phase === MemberPhase.Released) return;
+        member.phase = MemberPhase.Retained;
         // Keep WAIT_CLOSED at 0 so an unattempted blocker gets no futex cancellation wake, and
         // keep its pages retained. Set STARTUP_REVOKED and notify its port so a Worker still
         // starting rejects even a queued `identified: true` without treating the failed stop as
         // exit proof.
-        if (member.reply) Atomics.store(member.reply, STARTUP_REVOKED, 1);
+        if (member.reply) Atomics.store(member.reply, STARTUP_REVOKED, CellFlag.Set);
         member.port?.postMessage(refused);
         if (this.backing) this.source?.failed(this.backing);
         this.settleStopping();
@@ -485,10 +505,10 @@ export class MemoryGroupOwner {
         // Same order as release(): CLOSED first, then only an odd epoch read after it counts.
         // A timed or sibling wake before terminate() throws instead of resuming guest code, and
         // a member that parks after the stop signal throws instead of parking.
-        Atomics.store(member.reply, WAIT_CLOSED, 1);
+        Atomics.store(member.reply, WAIT_CLOSED, CellFlag.Set);
         return this.parkedAndClosed(member.reply);
       },
-      settled: () => member.phase === "released",
+      settled: () => member.phase === MemberPhase.Released,
       closeAdmission: () => this.closeAdmission(member),
     });
   }
@@ -513,14 +533,14 @@ export class MemoryGroupOwner {
   }
 
   private launch(member: Member): { request: MemoryGroupMemberRequest; transfer: Transferable[] } {
-    if (member.phase !== "reserved" || member.port)
+    if (member.phase !== MemberPhase.Reserved || member.port)
       throw new Error("memory group member was already launched");
     const reply =
       this.source?.control(MEMBER_CELL_WORDS * 4) ?? allocateSharedControl(MEMBER_CELL_WORDS * 4);
     const channel = new MessageChannelConstructor();
     member.port = channel.port1;
     member.reply = new Int32Array(reply);
-    member.phase = "launched";
+    member.phase = MemberPhase.Launched;
     const locks = lifetimeLocks();
     if (locks) member.lifetime = new LifetimeAnchors(locks, `waffle-group-${crypto.randomUUID()}`);
     channel.port1.onmessage = ({
@@ -542,13 +562,13 @@ export class MemoryGroupOwner {
 
   /** Only the current launched incarnation is answered; a stopped or indebted agent waits. */
   private receives(member: Member): boolean {
-    return this.members[member.index] === member && member.phase === "launched";
+    return this.members[member.index] === member && member.phase === MemberPhase.Launched;
   }
 
   private answer(member: Member, data: GroupRequestMessage | GroupLifetimeMessage): void {
     if (lifetimeReport(data)) {
       if (!this.receives(member) || !member.reply) {
-        if (member.phase === "retained") member.port?.postMessage(refused);
+        if (member.phase === MemberPhase.Retained) member.port?.postMessage(refused);
         return;
       }
       member.lifetime?.identify(data.lifetime);
@@ -570,9 +590,10 @@ export class MemoryGroupOwner {
     const result = this.dispatch(member, data.op, data.args);
     if (!this.receives(member) || !member.reply) return;
     const reply = member.reply;
-    for (let index = 1; index < REPLY_WORDS; index++) reply[index] = result[index - 1] ?? 0;
-    Atomics.store(reply, 0, data.seq | 0);
-    Atomics.notify(reply, 0);
+    for (let index = REPLY_RESULT_FIRST; index < REPLY_WORDS; index++)
+      reply[index] = result[index - REPLY_RESULT_FIRST] ?? 0;
+    Atomics.store(reply, ReplyCell.Seq, data.seq | 0);
+    Atomics.notify(reply, ReplyCell.Seq);
   }
 
   /** Returns [status, r0..r6]. Exposed for owner-side tests through `request`. */
@@ -755,7 +776,7 @@ export class MemoryGroupOwner {
     const target = this.members.find(
       (candidate) =>
         candidate?.pid === pid &&
-        (candidate.phase === "launched" || candidate.phase === "reserved"),
+        (candidate.phase === MemberPhase.Launched || candidate.phase === MemberPhase.Reserved),
     );
     if (!target) return -GroupErrno.SRCH;
     pin.owner = { kind: "member", member: target };
@@ -878,9 +899,10 @@ export class MemoryGroupOwner {
     const owner = index + 1;
     for (let slot = 0; slot < this.policy.watches; slot++) {
       const at = WATCH_HEADER_WORDS + slot * WATCH_SLOT_WORDS;
-      if (Atomics.load(this.watchTable, at) >> 1 !== owner) continue;
-      Atomics.store(this.watchTable, at + 1, 0);
-      Atomics.store(this.watchTable, at, 0);
+      if (Atomics.load(this.watchTable, at + WatchSlot.State) >> WATCH_OWNER_SHIFT !== owner)
+        continue;
+      Atomics.store(this.watchTable, at + WatchSlot.Addr, WATCH_NONE);
+      Atomics.store(this.watchTable, at + WatchSlot.State, WATCH_FREE);
     }
   }
 
@@ -889,7 +911,12 @@ export class MemoryGroupOwner {
     if (this.ended) return;
     for (let index = 0; index < this.members.length; index++) {
       const member = this.members[index];
-      if (member && member.phase !== "released" && (!member.reply || !member.stopRequested)) return;
+      if (
+        member &&
+        member.phase !== MemberPhase.Released &&
+        (!member.reply || !member.stopRequested)
+      )
+        return;
     }
     if (this.admission !== "sealed" && this.terminalAdmission && !this.terminalAdmission()) return;
     this.admission = "sealed";
@@ -908,7 +935,7 @@ export class MemoryGroupOwner {
   }
 
   private closeWait(cells: Int32Array): void {
-    Atomics.store(cells, WAIT_CLOSED, 1);
+    Atomics.store(cells, WAIT_CLOSED, CellFlag.Set);
     for (;;) {
       const epoch = Atomics.load(cells, WAIT_EPOCH);
       if ((epoch & 1) === 0) return;
@@ -926,14 +953,14 @@ export class MemoryGroupOwner {
   private release(member: Member, onExited?: () => void): void {
     if (this.members[member.index] !== member) return;
     member.stopRequested = true;
-    member.phase = "released";
+    member.phase = MemberPhase.Released;
     // terminate() returning does not stop the thread: it can still be parked in futex_wait on
     // a cell in the pages released below. Close its record first, without a wake, so a notify
     // from the member that reuses those pages makes it throw instead of resuming guest code
     // on a stack it would then share. An agent that has not started yet reads it once its lifetime
     // locks are queued and refuses to run (holdMemberLifetime), so the exit proof below never
     // misses an agent that queued after the owner's snapshot.
-    if (member.reply) Atomics.store(member.reply, WAIT_CLOSED, 1);
+    if (member.reply) Atomics.store(member.reply, WAIT_CLOSED, CellFlag.Set);
     this.settleStopping();
     if (member.reply && !member.waitsClosed) this.retiredWaits.push(member.reply);
     // terminate() returning does not stop guest code either: Chromium runs a busy guest for

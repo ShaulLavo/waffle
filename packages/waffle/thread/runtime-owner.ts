@@ -1,6 +1,7 @@
 import { MessageChannelConstructor } from "../proc/intrinsics/host.js";
 import { captureProcessObserver, type ProcessObserver } from "../proc/observation.js";
 import { createSharedControlAllocator } from "../memory/control.js";
+import { ChargeState } from "../memory/shared-guest.js";
 import {
   type RuntimeReservations,
   type SharedGuestAlias,
@@ -22,7 +23,7 @@ import {
 } from "./lane.js";
 import type { GuestEntry } from "./entry.js";
 import type { GuestWorkerEvent, GuestWorkerRequest } from "./guest-worker.js";
-import type { ThreadKey, CallKey, ThreadResult } from "./protocol.js";
+import { ThreadOp, type ThreadKey, type CallKey, type ThreadResult } from "./protocol.js";
 import type {
   ThreadLaunchOptions,
   ThreadServiceCommand,
@@ -62,6 +63,14 @@ class NoThreadOwner {
     readonly rollback: () => Promise<void>,
   ) {}
 }
+/** Lifecycle of the aggregate owner. `Debt` means a failure left its backing charged. */
+const OwnerPhase = {
+  Open: "open",
+  Draining: "draining",
+  Stopped: "stopped",
+  Debt: "debt",
+} as const;
+type OwnerPhase = (typeof OwnerPhase)[keyof typeof OwnerPhase];
 const capacities = new WeakMap<RuntimeReservations, { processes: number; guests: number }>();
 /** Page-only owner. The sole ledger owns bytes; this counter bounds admitted actors. */
 export class RuntimeThreadOwner {
@@ -83,7 +92,7 @@ export class RuntimeThreadOwner {
   private readonly capacity: { processes: number; guests: number };
   private sequence = 0;
   private tid = 0;
-  private phase: "open" | "draining" | "stopped" | "debt" = "open";
+  private phase: OwnerPhase = OwnerPhase.Open;
   private fencing?: Promise<void>;
   private stopping?: Promise<void>;
   private serviceFailure: unknown;
@@ -202,7 +211,7 @@ export class RuntimeThreadOwner {
       await this.backing.fence({ kind: "no-agent" });
       await this.options.filesystemFence();
       this.options.cleanup();
-      if (this.backing.retire().kind !== "awaiting-collection")
+      if (this.backing.retire().kind !== ChargeState.AwaitingCollection)
         throw new Error("unstarted thread backing did not retire");
     } catch (error) {
       this.backing.fail(error);
@@ -211,7 +220,7 @@ export class RuntimeThreadOwner {
   }
   private async startInitial(): Promise<void> {
     await deadline(this.serviceReady.promise, "thread service ready");
-    if (this.phase !== "open" || this.winner()) return;
+    if (this.phase !== OwnerPhase.Open || this.winner()) return;
     const guest = this.launch({ kind: "initial" });
     if (!guest) {
       this.options.context.startFailed(
@@ -241,10 +250,10 @@ export class RuntimeThreadOwner {
     });
   }
   private fail(error: unknown): void {
-    if (this.phase === "debt" || this.phase === "stopped") return;
+    if (this.phase === OwnerPhase.Debt || this.phase === OwnerPhase.Stopped) return;
     this.serviceFailure = error;
     this.backing.fail(error);
-    this.phase = "debt";
+    this.phase = OwnerPhase.Debt;
     this.serviceReady.reject(error);
     for (const call of this.calls.values()) call.reject(error);
     for (const control of this.controls.values()) control.reject(error);
@@ -273,19 +282,19 @@ export class RuntimeThreadOwner {
     await deadline(result.promise, `thread service ${kind}`);
   }
   private async dispatch(call: CallKey, request: ThreadRequest): Promise<ThreadResult> {
-    if (this.phase !== "open") return { kind: "error", errno: 11 };
+    if (this.phase !== OwnerPhase.Open) return { kind: "error", errno: 11 };
     const continuation = this.backing.continuation({
       thread: { ...call.thread, generation: this.options.context.generation },
       sequence: call.sequence,
     });
     try {
-      if (request.kind === "spawn") {
+      if (request.kind === ThreadOp.Spawn) {
         const tid = this.tid + 1;
         const guest = this.launch({ kind: "secondary", tid, startArg: request.startArg });
         if (!guest) return { kind: "error", errno: 6 };
         const ready = await deadline(guest.ready.promise, "thread ready");
         if (ready !== "ready") return { kind: "error", errno: 11 };
-        if (this.phase !== "open" || this.winner()) return { kind: "error", errno: 11 };
+        if (this.phase !== OwnerPhase.Open || this.winner()) return { kind: "error", errno: 11 };
         this.enter(guest);
         return { kind: "ok", value: tid };
       }
@@ -299,7 +308,7 @@ export class RuntimeThreadOwner {
     }
   }
   private launch(entry: GuestEntry): Guest | undefined {
-    if (this.phase !== "open" || this.winner()) return;
+    if (this.phase !== OwnerPhase.Open || this.winner()) return;
     if (
       this.guests.size + this.starting.size >= 4 ||
       this.capacity.guests >= 8 ||
@@ -332,7 +341,7 @@ export class RuntimeThreadOwner {
       channel = new MessageChannelConstructor();
       worker = this.createNativeWorker(this.options.urls.guestWorkerUrl);
       const launched = ticket.launched();
-      if (this.phase !== "open" || this.winner())
+      if (this.phase !== OwnerPhase.Open || this.winner())
         throw new Error("thread admission sealed during construction");
       if (this.options.connectSibling) {
         siblingFs = this.options.connectSibling(ticket.arena);
@@ -359,7 +368,7 @@ export class RuntimeThreadOwner {
         thread,
         lane: { port: channel.port1, reply },
         dispatcher: { dispatch: (call, request) => this.dispatch(call, request) },
-        terminal: () => this.phase !== "open",
+        terminal: () => this.phase !== OwnerPhase.Open,
         failed: (error) => this.fail(error),
       });
       const wait = new ThreadWaitOwner({
@@ -463,7 +472,7 @@ export class RuntimeThreadOwner {
   }
 
   private enter(guest: Guest): void {
-    if (this.phase !== "open" || this.winner()) return;
+    if (this.phase !== OwnerPhase.Open || this.winner()) return;
     guest.phase = "running";
     guest.worker.postMessage({ kind: "enter" });
   }
@@ -492,7 +501,8 @@ export class RuntimeThreadOwner {
       .then(
         () => {
           guest.idle.resolve();
-          if (this.phase === "open") void this.stopGuest(guest).catch((error) => this.fail(error));
+          if (this.phase === OwnerPhase.Open)
+            void this.stopGuest(guest).catch((error) => this.fail(error));
         },
         (error) => {
           guest.idle.reject(error);
@@ -504,7 +514,7 @@ export class RuntimeThreadOwner {
     const winner = this.winner();
     if (!winner) return;
     this.backing.seal(winner);
-    if (this.phase === "open") this.phase = "draining";
+    if (this.phase === OwnerPhase.Open) this.phase = OwnerPhase.Draining;
     for (const guest of this.guests.values()) {
       guest.ready.resolve("closed");
       guest.wait.beginTerminal();
@@ -590,7 +600,7 @@ export class RuntimeThreadOwner {
   }
   private async stopAll(): Promise<void> {
     this.nativeClosed = true;
-    if (this.phase === "open") this.phase = "draining";
+    if (this.phase === OwnerPhase.Open) this.phase = OwnerPhase.Draining;
     this.publishNativeReturn();
     const errors: unknown[] = [];
     try {
@@ -623,14 +633,14 @@ export class RuntimeThreadOwner {
     }
     try {
       this.options.cleanup();
-      if (this.backing.retire().kind !== "awaiting-collection")
+      if (this.backing.retire().kind !== ChargeState.AwaitingCollection)
         throw new Error("thread backing did not retire");
     } catch (error) {
       this.backing.fail(error);
       throw error;
     }
     this.capacity.processes--;
-    this.phase = "stopped";
+    this.phase = OwnerPhase.Stopped;
   }
 }
 function sameThread(a: ThreadKey, b: unknown): boolean {

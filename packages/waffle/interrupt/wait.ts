@@ -16,6 +16,13 @@ import {
 const number = Number;
 const TRAP = -1;
 export const WAIT_REGISTRATION_WORDS = 3;
+/** Cells of one wait registration; the generation cell is published last and is 0 when idle. */
+const WaitCell = {
+  Generation: 0,
+  Address: 1,
+  Width: 2,
+} as const;
+const NO_WAIT_GENERATION = 0;
 
 export interface WaitRegistration {
   readonly generation: number;
@@ -33,11 +40,12 @@ export interface WaitLifecycle {
 
 /** A single guest writer publishes generation last. The page never waits on a guest lock. */
 export function readWaitRegistration(cells: Int32Array): WaitRegistration | null {
-  const generation = atomicsLoad(cells, 0);
-  if (generation === 0) return null;
-  const address = atomicsLoad(cells, 1) >>> 0;
-  const width = atomicsLoad(cells, 2);
-  if (atomicsLoad(cells, 0) !== generation || (width !== 4 && width !== 8)) return null;
+  const generation = atomicsLoad(cells, WaitCell.Generation);
+  if (generation === NO_WAIT_GENERATION) return null;
+  const address = atomicsLoad(cells, WaitCell.Address) >>> 0;
+  const width = atomicsLoad(cells, WaitCell.Width);
+  if (atomicsLoad(cells, WaitCell.Generation) !== generation || (width !== 4 && width !== 8))
+    return null;
   return { generation, address, width };
 }
 
@@ -72,15 +80,15 @@ export function createSupervisedWaitImports(
       return TRAP;
     if (generation === 0x7fffffff) return TRAP;
     const current = ++generation;
-    atomicsStore(cells, 1, effective);
-    atomicsStore(cells, 2, width);
-    atomicsStore(cells, 0, current);
+    atomicsStore(cells, WaitCell.Address, effective);
+    atomicsStore(cells, WaitCell.Width, width);
+    atomicsStore(cells, WaitCell.Generation, current);
     let result: number;
     try {
       lifecycle?.registered({ generation: current, address: effective, width, buffer });
       result = terminal() ? TRAP : nativeWait(buffer, effective, expected, timeout);
     } finally {
-      atomicsStore(cells, 0, 0);
+      atomicsStore(cells, WaitCell.Generation, NO_WAIT_GENERATION);
       lifecycle?.cleared(current);
     }
     return terminal() ? TRAP : result;
