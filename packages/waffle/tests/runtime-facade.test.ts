@@ -506,9 +506,18 @@ test("positive projections keep bound public methods, stable identity, and dispo
   const pid = createRoot.call(null);
   expect(supervisor.get(pid)?.pid).toBe(pid);
   expect(supervisor.table.identities).toBe(runtime.identities);
-  expect(Reflect.set(filesystem, "worker", {})).toBe(false);
-  expect(Reflect.defineProperty(service, "options", { value: {} })).toBe(false);
-  expect(Reflect.deleteProperty(supervisor, "createRoot")).toBe(false);
+  // Each write the facades refuse throws in strict mode.
+  const writable = filesystem as unknown as { worker: unknown };
+  expect(() => {
+    writable.worker = {};
+  }).toThrow(TypeError);
+  // The sealed service refuses a new `options` property.
+  expect(() => Object.defineProperty(service, "options", { value: {} })).toThrow(TypeError);
+  expect(Object.getOwnPropertyDescriptor(service, "options")).toBeUndefined();
+  const deletable: { createRoot?: unknown } = supervisor;
+  expect(() => {
+    delete deletable.createRoot;
+  }).toThrow(TypeError);
   await filesystem.drain();
   await runtime.dispose();
   expect(() => createIdentity()).toThrow(/disposed/i);
@@ -953,8 +962,13 @@ test("borrowed filesystem forwards its allowlisted state callback to the project
   // A method-style callback must receive the borrowed projection, never the private owner.
   expect(receiver === runtime.filesystem).toBe(true);
   expect(runtime.filesystem.state).toEqual({ status: "ready" });
-  expect(Reflect.set(runtime.filesystem, "state", { status: "failed" })).toBe(false);
-  expect(Reflect.set(runtime.filesystem, "ownershipLost", true)).toBe(false);
+  const forged: { state: unknown; ownershipLost: boolean } = runtime.filesystem;
+  expect(() => {
+    forged.state = { status: "failed" };
+  }).toThrow(TypeError);
+  expect(() => {
+    forged.ownershipLost = true;
+  }).toThrow(TypeError);
   await runtime.dispose();
   expect(states).toEqual(["ready", "disposed"]);
   expect(receiver === runtime.filesystem).toBe(true);

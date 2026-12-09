@@ -76,6 +76,8 @@ function makeOwnerImage(capacity = 4, pidStart?: number, jobStart?: number) {
     allocateTransferId: () => 1,
     resolveCaller: () => undefined,
   });
+  // `retired` reads through `retirement`, so a test can observe each check a spawn makes.
+  const retirement = { retired: false, read: (): boolean => retirement.retired };
   const image: OwnerImage = {
     key: 1,
     root: {
@@ -97,9 +99,14 @@ function makeOwnerImage(capacity = 4, pidStart?: number, jobStart?: number) {
     vfsPid: 1,
     caller: { pid: 1, uid: 0, gid: 0, umask: 0o022 },
     lane: new OwnerLaneView(allocateOwnerRequestArea()),
-    retired: false,
+    get retired() {
+      return retirement.read();
+    },
+    set retired(value: boolean) {
+      retirement.retired = value;
+    },
   };
-  return { root, identities, pipes, pipeDirectory, image };
+  return { root, identities, pipes, pipeDirectory, image, retirement };
 }
 
 test("Gate 4: ordinary spawn PID/job exhaustion refunds active exactly, and full-directory preserves EINVAL/BADF ahead of AGAIN", async () => {
@@ -221,7 +228,7 @@ test("Gate 4: ordinary spawn PID/job exhaustion refunds active exactly, and full
 });
 
 test("Gate 4: pre-arming rollback releases kernel context before releaseUnarmedDirectoryActive, and post-arming rollback settles STAMP_WITNESS before freeing phase-2 row", async () => {
-  const { root, image } = makeOwnerImage(4);
+  const { root, image, retirement } = makeOwnerImage(4);
   const events: string[] = [];
 
   // 1. Pre-arming rollback: fail at "cloned" barrier after spawnFds; assert active is STILL 1 inside exitProcess!
@@ -269,34 +276,26 @@ test("Gate 4: pre-arming rollback releases kernel context before releaseUnarmedD
   const postEvents: string[] = [];
   let armedSlot = -1;
   let armedPid = 0;
-  let retiredFlag = false;
-  Object.defineProperty(image, "retired", {
-    configurable: true,
-    enumerable: true,
-    get() {
-      if (retiredFlag) return true;
-      for (let slot = 1; slot < 4; slot++) {
-        const raw = rowWords(root.directory, slot);
-        const token = Atomics.load(raw, 0);
-        const pid = Number(token >> 32n);
-        if (
-          pid !== 0 &&
-          (token & 0xffffffffn) === 2n &&
-          Atomics.load(raw, STAMP_WITNESS) === packedControl(pid, 1)
-        ) {
-          armedSlot = slot;
-          armedPid = pid;
-          postEvents.push(`armed:phase=2:witness=1:active=${admissionActive(root.directory)}`);
-          retiredFlag = true;
-          return true;
-        }
+  retirement.read = () => {
+    if (retirement.retired) return true;
+    for (let slot = 1; slot < 4; slot++) {
+      const raw = rowWords(root.directory, slot);
+      const token = Atomics.load(raw, 0);
+      const pid = Number(token >> 32n);
+      if (
+        pid !== 0 &&
+        (token & 0xffffffffn) === 2n &&
+        Atomics.load(raw, STAMP_WITNESS) === packedControl(pid, 1)
+      ) {
+        armedSlot = slot;
+        armedPid = pid;
+        postEvents.push(`armed:phase=2:witness=1:active=${admissionActive(root.directory)}`);
+        retirement.retired = true;
+        return true;
       }
-      return false;
-    },
-    set(value: boolean) {
-      retiredFlag = value;
-    },
-  });
+    }
+    return false;
+  };
   const exitEntered = Promise.withResolvers<void>();
   const exitGate = Promise.withResolvers<void>();
   let postSettled = false;

@@ -9,14 +9,14 @@ import {
   PIPE_OFFSET,
   RESOLVE_OFFSET,
 } from "../browser/operations/cells.js";
-import { OperationOwner } from "../browser/operations/owner.js";
+import { OperationOwner, type OperationOwnerStart } from "../browser/operations/owner.js";
 import { captureAcceptance, createOperationWriters } from "../browser/operations/writer.js";
 import { observePipePoll } from "../browser/operations/guest.js";
 import { DescriptorTable } from "../core/descriptors.js";
 import { RIGHT_FD_READ, RIGHT_POLL_FD_READWRITE } from "../core/rights.js";
 import { PipeController } from "../proc/pipes.js";
 
-function setup() {
+function setup(start?: OperationOwnerStart) {
   const live = new Map<number, { generation: number; captureId: number }>();
   const allocations: number[] = [];
   const owner = new OperationOwner(
@@ -28,6 +28,7 @@ function setup() {
       const current = live.get(pid);
       return current?.generation === generation && current.captureId === captureId;
     },
+    start,
   );
   function enroll(pid: number, generation = 1) {
     const binding = owner.enroll(pid, generation);
@@ -59,7 +60,9 @@ test("correlates acceptance and leaves confirmed counts unchanged by rescans and
   const row = sample().owned[0]!;
   expect(row.fsResolve?.active?.phase).toBe("accepted");
   expect(row.fsResolve?.completed).toBe(0);
-  expect(Reflect.set(row.fsResolve!.active!, "phase", "submitted")).toBe(true);
+  // The snapshot is a copy: a frozen one would throw here.
+  const active: { phase: string } = row.fsResolve!.active!;
+  active.phase = "submitted";
   expect(sample().owned[0]!.fsResolve?.active?.phase).toBe("accepted");
   pipe.begin(1);
   pipe.settle("signalPending");
@@ -119,14 +122,20 @@ test("retirement uses the last stable sample and rejects every old writer after 
 });
 
 test("bounds backing, capture count and history, and saturates confirmed counts", () => {
-  const { live, enroll, sample, allocations, owner } = setup();
+  // A new owner counts its first refused image from zero.
+  const fresh = setup();
+  for (let pid = 1; pid <= OPERATION_SLOTS; pid++) expect(fresh.enroll(pid)).toBeDefined();
+  expect(fresh.sample().skippedImages).toBe(0);
+  expect(fresh.enroll(17)).toBeUndefined();
+  expect(fresh.sample().skippedImages).toBe(1);
+  // Two refusals short of the limit: the first counts one, the next two saturate.
+  const { live, enroll, sample, allocations } = setup({ skippedImages: MAX_VALUE - 2 });
   const first = enroll(1)!;
   const cells = new OperationCells(first);
   for (let pid = 2; pid <= OPERATION_SLOTS; pid++) expect(enroll(pid)).toBeDefined();
   expect(enroll(17)).toBeUndefined();
   expect(sample().owned).toHaveLength(OPERATION_SLOTS);
-  expect(sample().skippedImages).toBe(1);
-  expect(Reflect.set(owner, "skippedImages", MAX_VALUE - 1)).toBe(true);
+  expect(sample().skippedImages).toBe(MAX_VALUE - 1);
   expect(enroll(17)).toBeUndefined();
   expect(enroll(17)).toBeUndefined();
   expect(sample().skippedImages).toBe(MAX_VALUE);
@@ -150,9 +159,16 @@ test("bounds backing, capture count and history, and saturates confirmed counts"
   expect(allocations).toEqual([OPERATION_BYTES]);
 });
 
+test("an owner refuses a counter start outside the integers from 0 to MAX_VALUE", () => {
+  for (const value of [Number.NaN, 1.5, -1, MAX_VALUE + 1, Number.POSITIVE_INFINITY]) {
+    expect(() => setup({ captureId: value })).toThrow(RangeError);
+    expect(() => setup({ skippedImages: value })).toThrow(RangeError);
+  }
+  expect(setup({ captureId: MAX_VALUE, skippedImages: MAX_VALUE }).enroll(1)).toBeUndefined();
+});
+
 test("the last capture tag works and enrollment stops before tag reuse", () => {
-  const { enroll, owner, sample } = setup();
-  expect(Reflect.set(owner, "captureId", MAX_VALUE - 1)).toBe(true);
+  const { enroll, sample } = setup({ captureId: MAX_VALUE - 1 });
   const binding = enroll(1)!;
   expect(binding.captureId).toBe(MAX_VALUE);
   createOperationWriters(binding).pipe.begin(1);

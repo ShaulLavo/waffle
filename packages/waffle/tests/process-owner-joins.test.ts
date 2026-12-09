@@ -1,9 +1,8 @@
 import { expect, test } from "bun:test";
-import { ProcessOwnerHost } from "../browser/process-broker/process-owner.js";
 import { OwnerRequestLane } from "../proc/owner/lane.js";
 import { PipePublicationRegistry } from "../proc/pipes.js";
 import { createWorkerProcessTransport } from "../proc/worker-client.js";
-import { InProcessOwnerWorker, pipeFreeOwnerHost } from "./owner-page-helpers.js";
+import { InProcessOwnerWorker, ownerHostOver } from "./owner-page-helpers.js";
 import { createTestVfsIdentity } from "./vfs-test-fs.js";
 
 async function until(condition: () => boolean): Promise<void> {
@@ -19,22 +18,13 @@ async function until(condition: () => boolean): Promise<void> {
  * The image is runtime-launched, or page-held when `launched` is false.
  */
 function setup(launched = true) {
-  const worker = new InProcessOwnerWorker();
   const settled: number[] = [];
-  const host = new ProcessOwnerHost({
-    ...pipeFreeOwnerHost,
-    worker: () => worker as unknown as Worker,
-    allocate: (length) => new SharedArrayBuffer(length),
-    allocateGrowable: (initial, maximum) =>
-      new SharedArrayBuffer(initial, { maxByteLength: maximum }),
-    launch() {},
-    fault() {},
+  const worker = new InProcessOwnerWorker({
+    beforePost: (message) => {
+      if (message.type === "image-settled") settled.push(message.key);
+    },
   });
-  const toPage = Reflect.get(worker, "toPage") as (message: { type: string; key?: number }) => void;
-  Reflect.set(worker, "toPage", (message: { type: string; key?: number }) => {
-    if (message.type === "image-settled") settled.push(message.key!);
-    toPage.call(worker, message);
-  });
+  const host = ownerHostOver(worker);
   const root = createWorkerProcessTransport({ capacity: 4 });
   root.data = { pipeRegistry: new PipePublicationRegistry().handle() };
   const filesystem = createTestVfsIdentity();
