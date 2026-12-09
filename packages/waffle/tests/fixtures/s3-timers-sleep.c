@@ -10,8 +10,9 @@
 #include <unistd.h>
 
 static volatile sig_atomic_t alrm_count = 0;
-static volatile sig_atomic_t alrm_last_code = 0;
-static volatile sig_atomic_t alrm_last_sival = 0;
+static volatile sig_atomic_t alrm_default_timer_active = 0;
+static volatile sig_atomic_t alrm_default_timer_id = 0;
+static volatile sig_atomic_t alrm_default_timer_matched = 0;
 static volatile sig_atomic_t slow_handler_busy_ms = 0;
 
 static volatile sig_atomic_t usr1_user_count = 0;
@@ -39,9 +40,9 @@ static void on_sigalrm(int sig, siginfo_t *info, void *uctx) {
   (void)sig;
   (void)uctx;
   alrm_count++;
-  if (info != NULL) {
-    alrm_last_code = info->si_code;
-    alrm_last_sival = info->si_value.sival_int;
+  if (info != NULL && alrm_default_timer_active && info->si_code == SI_TIMER &&
+      info->si_value.sival_int == alrm_default_timer_id) {
+    alrm_default_timer_matched++;
   }
   if (slow_handler_busy_ms > 0) {
     int ms = slow_handler_busy_ms;
@@ -92,7 +93,7 @@ static void block_signal(int sig, sigset_t *oldmask) {
   if (sigprocmask(SIG_BLOCK, &blk, oldmask) != 0) _exit(93);
 }
 
-static void wait_blocked_until(
+static void wait_while_blocked(
     int sig,
     const sigset_t *oldmask,
     volatile sig_atomic_t *counter,
@@ -102,6 +103,26 @@ static void wait_blocked_until(
   while (*counter < target) {
     sigsuspend(&waitmask);
   }
+}
+
+static void drain_pending_blocked(int sig, const sigset_t *oldmask) {
+  sigset_t pend;
+  sigset_t waitmask = *oldmask;
+  sigdelset(&waitmask, sig);
+  for (;;) {
+    sigemptyset(&pend);
+    if (sigpending(&pend) != 0) _exit(95);
+    if (sigismember(&pend, sig) != 1) break;
+    sigsuspend(&waitmask);
+  }
+}
+
+static void wait_blocked_until(
+    int sig,
+    const sigset_t *oldmask,
+    volatile sig_atomic_t *counter,
+    int target) {
+  wait_while_blocked(sig, oldmask, counter, target);
   if (sigprocmask(SIG_SETMASK, oldmask, NULL) != 0) _exit(94);
 }
 
@@ -164,28 +185,33 @@ int main(int argc, char **argv) {
   alrm_count = 0;
   struct itimerval periodic = {{0, 25000}, {0, 25000}};
   if (setitimer(ITIMER_REAL, &periodic, NULL) != 0) _exit(11);
-  wait_blocked_until(SIGALRM, &oldmask, &alrm_count, 2);
+  wait_while_blocked(SIGALRM, &oldmask, &alrm_count, 2);
   struct itimerval zero_it = {{0, 0}, {0, 0}};
   if (setitimer(ITIMER_REAL, &zero_it, NULL) != 0) _exit(12);
+  drain_pending_blocked(SIGALRM, &oldmask);
+  int periodic_ge2 = (alrm_count >= 2) ? 1 : 0;
+  if (sigprocmask(SIG_SETMASK, &oldmask, NULL) != 0) _exit(13);
   printf(
       "itimer: a0=%u armed=%d a1_pos=%d a2=%u periodic_ge2=%d\n",
       a0,
       armed_after_alarm,
       a1 > 0 ? 1 : 0,
       a2,
-      alrm_count >= 2 ? 1 : 0);
+      periodic_ge2);
 
   /* 2. POSIX timer_create (NULL sigevent -> SIGALRM, SIGEV_NONE, TIMER_ABSTIME) */
   block_signal(SIGALRM, &oldmask);
   alrm_count = 0;
-  alrm_last_code = 0;
-  alrm_last_sival = -1;
+  alrm_default_timer_matched = 0;
   timer_t t_def;
   if (timer_create(CLOCK_MONOTONIC, NULL, &t_def) != 0) _exit(20);
+  alrm_default_timer_id = (sig_atomic_t)(intptr_t)t_def;
+  alrm_default_timer_active = 1;
   struct itimerspec spec_def = {{0, 0}, {0, 20000000}};
   if (timer_settime(t_def, 0, &spec_def, NULL) != 0) _exit(21);
-  wait_blocked_until(SIGALRM, &oldmask, &alrm_count, 1);
-  int def_ok = (alrm_last_code == SI_TIMER && alrm_last_sival == (int)(intptr_t)t_def) ? 1 : 0;
+  wait_blocked_until(SIGALRM, &oldmask, &alrm_default_timer_matched, 1);
+  alrm_default_timer_active = 0;
+  int def_ok = (alrm_default_timer_matched == 1) ? 1 : 0;
   if (timer_delete(t_def) != 0) _exit(22);
 
   /* SIGEV_NONE arms and expires silently without signal */
