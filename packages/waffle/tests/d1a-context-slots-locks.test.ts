@@ -129,12 +129,15 @@ describe("D1a-1: shared slot table, pin-word last-close scan, task lock owner, f
     expect(pinRegistry.isPinned(pipeOfd.slotDescId)).toBe(true);
 
     // Sibling closes P's slot, then Q closes the final reference.
-    await tableP.close(fdP);
+    tableP.close(fdP);
     expect(readSharedSlot(slotsP.cells, fdP)).toBeUndefined();
     expect(drops).toHaveLength(0);
 
     let lastCloseDone = false;
-    const lastClose = tableQ.close(fdQ).then(() => {
+    // The close commits at once; only the last-reference reclamation waits for the pin.
+    tableQ.close(fdQ);
+    expect(readSharedSlot(slotsQ.cells, fdQ)).toBeUndefined();
+    const lastClose = tableQ.reclaimed().then(() => {
       lastCloseDone = true;
     });
 
@@ -169,7 +172,8 @@ describe("D1a-1: shared slot table, pin-word last-close scan, task lock owner, f
     expect(killedPin?.descId).toBe(killedOfd.slotDescId);
     expect(Atomics.load(pinWords, 0)).toBe(killedOfd.slotDescId);
 
-    const killedClose = tableP.close(killedFd);
+    tableP.close(killedFd);
+    const killedClose = tableP.reclaimed();
     await new Promise((resolve) => setTimeout(resolve, 10));
     expect(drops).toHaveLength(1);
 

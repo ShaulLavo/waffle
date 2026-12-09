@@ -965,11 +965,11 @@ export class VfsKernelDispatcher {
     }
   }
 
-  private async handleClose(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
+  private handleClose(state: AttachedLaneState, req: RequestSnapshot): void {
     const fd = Number(req.arg0);
     const expectedIncarnation = req.arg1 !== 0n ? Number(req.arg1) : undefined;
     const proc = this.processTable.requireProcess(state.pid);
-    await proc.fds.close(fd, expectedIncarnation);
+    proc.fds.close(fd, expectedIncarnation);
     this.finishOk(state, 0n, 0);
   }
 

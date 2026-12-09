@@ -52,7 +52,7 @@ export async function dispatchPhase2Op(
 ): Promise<boolean> {
   switch (req.opcode) {
     case VfsOpcode.DUP2:
-      await handleDup2(host, pid, req);
+      handleDup2(host, pid, req);
       return true;
     case VfsOpcode.FCNTL_FD:
       handleFcntlFd(host, pid, req);
@@ -80,11 +80,7 @@ export async function dispatchPhase2Op(
   }
 }
 
-async function handleDup2(
-  host: Phase2DispatchHost,
-  pid: number,
-  req: Phase2OpRequest,
-): Promise<void> {
+function handleDup2(host: Phase2DispatchHost, pid: number, req: Phase2OpRequest): void {
   const proc = host.processTable.requireProcess(pid);
   const oldFd = Number(req.arg0);
   const newFd = Number(req.arg1);
@@ -92,7 +88,7 @@ async function handleDup2(
   const cloexec = (req.flags & OpenFlagBit.CLOEXEC) !== 0;
   const expectedDestIncarnation = Number(req.arg2 & 0xffff_ffffn) || undefined;
   const expectedSrcIncarnation = Number((req.arg2 >> 32n) & 0xffff_ffffn) || undefined;
-  const installed = await proc.fds.dup2(oldFd, newFd, {
+  const installed = proc.fds.dup2(oldFd, newFd, {
     cloexec,
     isDup3,
     ...(expectedSrcIncarnation !== undefined ? { expectedSrcIncarnation } : {}),

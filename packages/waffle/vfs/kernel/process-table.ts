@@ -534,11 +534,11 @@ export class KernelProcessTable {
         await this.applyStageOpen(staged, action, runState);
         return;
       case "close":
-        await staged.fds.close(action.fd);
+        staged.fds.close(action.fd);
         runState.wasiRightsByKfd.delete(action.fd);
         return;
       case "dup2": {
-        await staged.fds.dup2ForSpawn(action.oldFd, action.newFd);
+        staged.fds.dup2ForSpawn(action.oldFd, action.newFd);
         if (action.oldFd === action.newFd) return;
         const inherited = runState.wasiRightsByKfd.get(action.oldFd);
         if (inherited) runState.wasiRightsByKfd.set(action.newFd, inherited);
@@ -553,7 +553,7 @@ export class KernelProcessTable {
         await this.applyStageFchdir(staged, action);
         return;
       case "closefrom":
-        await staged.fds.closeFrom(action.lowFd);
+        staged.fds.closeFrom(action.lowFd);
         deleteKfdRightsFrom(runState.wasiRightsByKfd, action.lowFd);
         return;
       case "guestClose":
@@ -690,7 +690,7 @@ export class KernelProcessTable {
       if (!staged.alive) {
         throw new VfsErrnoError(Errno.ESRCH, `Staged process ${staged.pid} retired during open`);
       }
-      await staged.fds.installAt(action.targetFd, ofd, {
+      staged.fds.installAt(action.targetFd, ofd, {
         cloexec: action.cloexec,
         rights,
         retain,

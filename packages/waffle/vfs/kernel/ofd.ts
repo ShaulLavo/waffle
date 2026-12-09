@@ -443,6 +443,8 @@ export class ProcessFdTable {
   /** Deferred POSIX lock release targets recorded while `staged === true` and flushed on commit. */
   private readonly deferredLockReleases = new Map<string, LockIdentity>();
   private exited = false;
+  private readonly reclaiming = new Set<Promise<void>>();
+  private reclaimFailures: unknown[] = [];
 
   constructor(pid: number, locks?: VfsLockManager, options?: ProcessFdTableOptions) {
     this.lockOwnerPid = options?.lockOwnerPid ?? pid;
@@ -688,8 +690,11 @@ export class ProcessFdTable {
     }
   }
 
-  /** Install at an exact fd number (used for stdio 0/1/2 or dup2/dup3). */
-  async installAt(
+  /**
+   * Install at an exact fd number (used for stdio 0/1/2 or dup2/dup3). The replacement commits
+   * synchronously; the replaced entry's last-reference reclamation runs afterwards (`reclaimed`).
+   */
+  installAt(
     targetFd: number,
     ofd: CanonicalOfd,
     options?: {
@@ -697,7 +702,7 @@ export class ProcessFdTable {
       readonly rights?: bigint;
       readonly retain?: boolean;
     },
-  ): Promise<number> {
+  ): number {
     if (!Number.isInteger(targetFd) || targetFd < 0 || targetFd >= this.maxFds) {
       throw new VfsErrnoError(Errno.EBADF, `Invalid target descriptor ${targetFd}`);
     }
@@ -720,9 +725,7 @@ export class ProcessFdTable {
     if (prev) prev.ofd.unbindSlotTable(this);
     ofd.bindSlotTable(this);
     this.syncSlot(next);
-    if (prev) {
-      await this.releaseEntry(prev);
-    }
+    if (prev) this.reclaimEntry(prev);
     return targetFd;
   }
 
@@ -748,7 +751,7 @@ export class ProcessFdTable {
   }
 
   /** `dup2` / `dup3`: atomically replace `newFd` sharing `oldFd`'s OFD, verifying source and optional dest incarnations. */
-  async dup2(
+  dup2(
     oldFd: number,
     newFd: number,
     options?: {
@@ -757,7 +760,7 @@ export class ProcessFdTable {
       readonly expectedSrcIncarnation?: number;
       readonly expectedDestIncarnation?: number;
     },
-  ): Promise<number> {
+  ): number {
     const src = this.require(oldFd);
     const expectedSrc = options?.expectedSrcIncarnation;
     if (expectedSrc !== undefined && expectedSrc !== 0 && src.slotIncarnation !== expectedSrc) {
@@ -787,14 +790,14 @@ export class ProcessFdTable {
   }
 
   /** POSIX `posix_spawn_file_actions_adddup2`: clears `FD_CLOEXEC` even when `oldFd === newFd`. */
-  async dup2ForSpawn(oldFd: number, newFd: number): Promise<ProcessFdEntry> {
+  dup2ForSpawn(oldFd: number, newFd: number): ProcessFdEntry {
     const src = this.require(oldFd);
     if (oldFd === newFd) {
       src.cloexec = false;
       this.syncSlot(src);
       return src;
     }
-    await this.dup2(oldFd, newFd, { cloexec: false });
+    this.dup2(oldFd, newFd, { cloexec: false });
     return this.require(newFd);
   }
 
@@ -993,7 +996,7 @@ export class ProcessFdTable {
   }
 
   /** Close every open descriptor >= `lowFd` (`posix_spawn_file_actions_addclosefrom_np`). */
-  async closeFrom(lowFd: number): Promise<void> {
+  closeFrom(lowFd: number): void {
     if (!Number.isInteger(lowFd) || lowFd < 0) {
       throw new VfsErrnoError(Errno.EBADF, `Invalid closefrom descriptor ${lowFd}`);
     }
@@ -1005,7 +1008,8 @@ export class ProcessFdTable {
       this.dirtySlots?.add(entry.fd);
       this.slotTable?.clearSlot(entry.fd);
     }
-    await this.releaseDetachedEntries(detached);
+    for (const entry of detached) this.cancelWaitersForEntry(entry);
+    for (const entry of detached) this.reclaimEntry(entry);
   }
 
   /** Release entries detached by `detachCloexec()` (cancels ALL detached waiters BEFORE releasing locks or awaiting drops). */
@@ -1023,8 +1027,12 @@ export class ProcessFdTable {
     }
   }
 
-  /** Close a single descriptor, enforcing POSIX close-any record lock release for this task. */
-  async close(fd: number, expectedIncarnation?: number): Promise<void> {
+  /**
+   * Close a single descriptor, enforcing POSIX close-any record lock release for this task. The
+   * slot is removed synchronously (the commit point a request replies at); last-reference
+   * reclamation (I1 pin wait, EOF, holder release) runs afterwards and is observed by `reclaimed`.
+   */
+  close(fd: number, expectedIncarnation?: number): void {
     const entry = this.entries.get(fd);
     if (!entry) throw new VfsErrnoError(Errno.EBADF, `Bad file descriptor ${fd}`);
     if (
@@ -1038,7 +1046,22 @@ export class ProcessFdTable {
     entry.ofd.unbindSlotTable(this);
     this.dirtySlots?.add(fd);
     this.slotTable?.clearSlot(fd);
-    await this.releaseEntry(entry);
+    this.reclaimEntry(entry);
+  }
+
+  /**
+   * Resolves once every last-reference reclamation started by `close`, `closeFrom` or a replacing
+   * install so far has finished; rejects with the reclamation failures, each reported once.
+   */
+  async reclaimed(): Promise<void> {
+    while (this.reclaiming.size > 0) {
+      await Promise.all(Array.from(this.reclaiming));
+    }
+    const failures = this.reclaimFailures;
+    if (failures.length === 0) return;
+    this.reclaimFailures = [];
+    if (failures.length === 1) throw failures[0];
+    throw new AggregateError(failures, "descriptor reclamation failed");
   }
 
   /** Synchronously detach all descriptors and release task-scoped POSIX locks when exiting the last live context. */
@@ -1095,6 +1118,7 @@ export class ProcessFdTable {
     for (const entry of all) {
       await entry.ofd.drop();
     }
+    await this.reclaimed();
   }
 
   /** Close all descriptors on process exit and release all POSIX record locks held by this task. */
@@ -1103,6 +1127,7 @@ export class ProcessFdTable {
     for (const entry of all) {
       await entry.ofd.drop();
     }
+    await this.reclaimed();
   }
 
   /** Republish every slot in this table that references `ofd` after shared status flags change. */
@@ -1171,8 +1196,18 @@ export class ProcessFdTable {
     );
   }
 
-  private async releaseEntry(entry: ProcessFdEntry): Promise<void> {
+  /** Release task POSIX locks now and drop the slot's description reference outside the request. */
+  private reclaimEntry(entry: ProcessFdEntry): void {
     this.releasePosixLocksForEntry(entry);
-    await entry.ofd.drop();
+    const reclaim = entry.ofd.drop().then(
+      () => {
+        this.reclaiming.delete(reclaim);
+      },
+      (error: unknown) => {
+        this.reclaiming.delete(reclaim);
+        this.reclaimFailures.push(error);
+      },
+    );
+    this.reclaiming.add(reclaim);
   }
 }
