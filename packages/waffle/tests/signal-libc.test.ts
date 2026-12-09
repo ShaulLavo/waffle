@@ -296,6 +296,14 @@ test.skipIf(!fixtures)(
       expect(info.imports.has("runtime_proc.sigsuspend")).toBe(false);
     }
 
+    // abort() is RAISE then ABORT over runtime_proc.signal: it never touches the mask.
+    const abortInfo = inspect("abort-command.wasm");
+    expect(abortInfo.imports.get("runtime_proc.signal")).toEqual({
+      params: [WASM_VALTYPE_I32, WASM_VALTYPE_I32],
+      results: [WASM_VALTYPE_I32],
+    });
+    expect(abortInfo.imports.has("runtime_proc.signal_mask")).toBe(false);
+
     const s3Info = inspect("s3-timers-sleep.wasm");
     expect(s3Info.imports.get("runtime_proc.itimer_get")).toEqual({
       params: [WASM_VALTYPE_I32, WASM_VALTYPE_I32],

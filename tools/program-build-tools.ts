@@ -106,8 +106,8 @@ export interface WasiGuestVerification {
    * Verify the guest's `runtime_proc` imports in the final linked binary:
    * - `"none"`: no `runtime_proc` import at all and no `__waffle_abort`, so the guest still runs
    *   on a stock WASI host and `abort()` stays a trap.
-   * - `"signals"`: `abort()` reaches `__waffle_abort`, which imports `runtime_proc.signal` and
-   *   `signal_mask`. A Waffle command link (`waffle-command-cwd.o`) or any libc signal call
+   * - `"signals"`: `abort()` reaches `__waffle_abort`, which imports `runtime_proc.signal`. A
+   *   Waffle command link (`waffle-command-cwd.o`) or any libc signal call
    *   resolves it. `commandCwd: "shared"` implies this check whenever `abort` is linked.
    */
   readonly runtimeProc?: RuntimeProcVerification;
@@ -977,7 +977,9 @@ function verifyCommandCwd(
   verifySharedCommandCwd(path, sdk, module, names, cwdImportIndex);
 }
 
-const signalImports = ["signal", "signal_mask"];
+
+/** The one `runtime_proc` import `__waffle_abort` needs: RAISE, then ABORT. */
+const abortSignalImport = "signal";
 
 function runtimeProcImports(module: WebAssembly.Module): string[] {
   return WebAssembly.Module.imports(module)
@@ -1001,9 +1003,10 @@ function verifyRuntimeProc(
     );
     return;
   }
-  for (const name of signalImports) {
-    assert.ok(imported.includes(name), `${path}: signal guest is missing runtime_proc.${name}`);
-  }
+  assert.ok(
+    imported.includes(abortSignalImport),
+    `${path}: signal guest is missing runtime_proc.${abortSignalImport}`,
+  );
   assert.ok(
     names.has("__waffle_abort"),
     `${path}: signal guest did not resolve abort's __waffle_abort hook`,

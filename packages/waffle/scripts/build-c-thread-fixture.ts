@@ -65,7 +65,7 @@ export const C_THREAD_FIXTURE_IMPORTS = [
 ] as const;
 /**
  * The probe's exact final imports: the control's, plus the startup object's `runtime_proc.cwd`,
- * the preopen scan it runs and the signal-mask calls its startup makes.
+ * the preopen scan it runs and the `runtime_proc.signal` import of the `abort()` it links.
  */
 export const C_THREAD_CWD_PROBE_IMPORTS = [
   "env.memory:memory",
@@ -83,7 +83,6 @@ export const C_THREAD_CWD_PROBE_IMPORTS = [
   "wasi_snapshot_preview1.sched_yield:function",
   "wasi.thread-spawn:function",
   "runtime_proc.signal:function",
-  "runtime_proc.signal_mask:function",
 ] as const;
 const linkFlags = [
   "-Wl,--import-memory",
