@@ -15,11 +15,13 @@ import {
 } from "../../proc/intrinsics.ts";
 import type { PipeEndpointHandle } from "../../proc/pipes.js";
 import { controlWait, type ControlCells } from "../../proc/control.js";
+import { selectOutcome } from "../../proc/outcome.js";
+import { isCollectedProcess } from "../../proc/directory.js";
 import { ExecutableFormatError } from "../../proc/start-failure.js";
 import { isSignalImportName } from "../../proc/abi/signal-handlers.js";
 import type { SignalDispatcher } from "../../proc/abi/signal-dispatcher.js";
 import { requestSignal, signalPending, type SignalView, SignalAction } from "../../proc/signals.js";
-import { ProcessError, Signal } from "../../proc/types.js";
+import { ProcessError, ProcessExitKind, Signal } from "../../proc/types.js";
 import type {
   WorkerProcessClient,
   WorkerProcessClientOptions,
@@ -475,6 +477,20 @@ export function detachTerminalListeners(
   reflectApply(removeListener, host, ["unhandledrejection", onRejection]);
 }
 
+/**
+ * `proc_exit` selects its exit code before descriptors, locks and watches go; the outcome is
+ * published once the Worker finishes and drains its output. A collected row has nothing to order.
+ */
+export function selectRowExit(state: RuntimeWorkerState): (code: number) => void {
+  return (code) => {
+    try {
+      selectOutcome(state.signals.outcome, { kind: ProcessExitKind.EXITED, code });
+    } catch (error) {
+      if (!isCollectedProcess(error)) throw error;
+    }
+  };
+}
+
 export function createWorkerWasi<R extends RuntimeWorkerRequest>(options: {
   readonly req: R;
   readonly env: Record<string, string>;
@@ -525,6 +541,7 @@ export function createWorkerWasi<R extends RuntimeWorkerRequest>(options: {
       options.post(OutputStream.STDERR, data);
     },
     sleep: (ms) => parkWorkerSleep(ms, options.sleepCell, options.perfNow, checkActive),
+    ...(options.runtimeState ? { exiting: selectRowExit(options.runtimeState) } : {}),
     checkActive,
     checkFatal: options.checkFatal,
     isJobStopped: options.isJobStopped,

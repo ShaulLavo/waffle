@@ -1,0 +1,59 @@
+{
+  "entries": [
+    {
+      "key": "scattered-string-domain .::call",
+      "allowance": 2,
+      "reason": "raw \"call\" literals predate scattered-string-domain; move them into a named const domain"
+    },
+    {
+      "key": "scattered-string-domain .::current",
+      "allowance": 14,
+      "reason": "raw \"current\" literals predate scattered-string-domain; move them into a named const domain"
+    },
+    {
+      "key": "scattered-string-domain .::entry",
+      "allowance": 3,
+      "reason": "raw \"entry\" literals predate scattered-string-domain; move them into a named const domain"
+    },
+    {
+      "key": "scattered-string-domain .::error",
+      "allowance": 20,
+      "reason": "raw \"error\" literals predate scattered-string-domain; move them into a named const domain"
+    },
+    {
+      "key": "scattered-string-domain .::exec",
+      "allowance": 5,
+      "reason": "raw \"exec\" literals predate scattered-string-domain; move them into a named const domain"
+    },
+    {
+      "key": "scattered-string-domain .::none",
+      "allowance": 4,
+      "reason": "raw \"none\" literals predate scattered-string-domain; move them into a named const domain"
+    },
+    {
+      "key": "scattered-string-domain .::pending",
+      "allowance": 9,
+      "reason": "raw \"pending\" literals predate scattered-string-domain; move them into a named const domain"
+    },
+    {
+      "key": "scattered-string-domain .::platform",
+      "allowance": 2,
+      "reason": "raw \"platform\" literals predate scattered-string-domain; move them into a named const domain"
+    },
+    {
+      "key": "scattered-string-domain .::read",
+      "allowance": 32,
+      "reason": "raw \"read\" literals predate scattered-string-domain; move them into a named const domain"
+    },
+    {
+      "key": "scattered-string-domain .::retiring",
+      "allowance": 5,
+      "reason": "raw \"retiring\" literals predate scattered-string-domain; move them into a named const domain"
+    },
+    {
+      "key": "scattered-string-domain .::write",
+      "allowance": 20,
+      "reason": "raw \"write\" literals predate scattered-string-domain; move them into a named const domain"
+    }
+  ]
+}
