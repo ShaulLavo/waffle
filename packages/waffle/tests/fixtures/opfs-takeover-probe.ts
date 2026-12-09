@@ -68,7 +68,7 @@ const result = {
   lastCommit: takeover.status === "released" ? wire(takeover.lastCommit) : undefined,
   ownerCommit: wire(ownerCommit),
   ownershipLost: fs.ownershipLost,
-  ioWorkerStopped: OpfsIoWorker.spawned.length === 1 && ioWorker?.terminated === true,
+  ioWorkerStopped: OpfsIoWorker.spawned.length === 1 && (ioWorker?.terminated ?? false),
   heldAfterTakeover: locks.held(lockName),
   // The kernel reads the catalog before mounting, but never opens an IndexedDB volume.
   indexedDbOpened: idb.opened.filter((name) => name.startsWith("waffle-diskfs-")),

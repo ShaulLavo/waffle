@@ -256,6 +256,7 @@ function snapshotPlan(source: LinkPlanSource): {
 
 function snapshot(member: LinkMemberSource): OwnedMember {
   if (!(member.source instanceof Uint8Array)) invalid(member.id, "source must be exact bytes");
+  // oxlint-disable-next-line typescript/no-unnecessary-boolean-literal-compare -- Validates untyped runtime input: only the literal `true` passes, not any truthy value.
   if (member.cooperative !== true) invalid(member.id, "explicit cooperative trust is required");
   return {
     id: member.id,

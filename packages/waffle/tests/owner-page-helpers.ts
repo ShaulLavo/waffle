@@ -310,7 +310,9 @@ export class InProcessOwnerWorker {
   readonly service: ProcessOwnerService;
   /** Every launch payload the owner posted, by child pid. */
   readonly payloads = new Map<number, OwnerSpawnLaunchPayload>();
-  private held?: OwnerPageMessage[];
+  /** Launch payloads, and the messages ordered after them, held back while `holding`. */
+  private readonly held: OwnerPageMessage[] = [];
+  private holding = false;
   /** The doorbell the page sent; a test without a page gets its own on first use. */
   private ownDoorbell?: SharedArrayBuffer;
   private onclose?: (event: Pick<Event, "isTrusted">) => void;
@@ -365,20 +367,18 @@ export class InProcessOwnerWorker {
   removeEventListener(): void {}
 
   hold(): void {
-    // Absent means not holding; `hold()` switches holding on, `deliver()` switches it off.
-    this.held ??= [];
+    this.holding = true;
   }
 
   /** Whether a held message of `type` waits for `deliver`. */
   holds(type: OwnerPageMessage["type"]): boolean {
-    return this.held?.some((message) => message.type === type) ?? false;
+    return this.held.some((message) => message.type === type);
   }
 
   /** Resolves once the page has received every held payload. */
   deliver(): Promise<void> {
-    const held = this.held ?? [];
-    this.held = undefined;
-    for (const message of held) this.toPage(message);
+    this.holding = false;
+    for (const message of this.held.splice(0)) this.toPage(message);
     return new Promise((resolve) => setTimeout(resolve));
   }
 
@@ -393,7 +393,7 @@ export class InProcessOwnerWorker {
    */
   private ordersAfterHeld(message: OwnerPageMessage): boolean {
     if (message.type !== "refused" && message.type !== "image-settled") return false;
-    return this.held!.some(
+    return this.held.some(
       (held) => held.type === "launch" && held.payload.sourceImage === message.key,
     );
   }
@@ -403,7 +403,7 @@ export class InProcessOwnerWorker {
     if (message.type === "launch" && message.payload.kind === "spawn") {
       this.payloads.set(message.payload.transport.pid, message.payload);
     }
-    if (this.held && (message.type === "launch" || this.ordersAfterHeld(message))) {
+    if (this.holding && (message.type === "launch" || this.ordersAfterHeld(message))) {
       this.held.push(message);
       return;
     }

@@ -1,6 +1,6 @@
 {
   "$schema": "./node_modules/@shaulavo/standards/config/standards.schema.json",
-  "minVersion": "0.2.12",
+  "minVersion": "0.2.13",
   "exclude": [
     "**/dist/**",
     "**/.astro/**",

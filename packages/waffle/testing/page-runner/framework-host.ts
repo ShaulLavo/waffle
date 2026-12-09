@@ -560,7 +560,7 @@ export class PageFrameworkHost implements FrameworkHost {
     if (
       top.doc !== this.collector.document("orchestrator")?.doc ||
       tester.doc !== this.collector.document("tester")?.doc ||
-      top.paired !== true
+      !top.paired
     )
       throw new Error("Paired document binding changed");
     if (this.collector.cleanupResponse && this.collector.cleanupSettled) await this.retire();
