@@ -427,6 +427,16 @@ export interface SlotDescription {
   readonly grant: SlotGrant;
 }
 
+/**
+ * The slot generations just before and just after one flag change (`F_SETFD`/`F_SETFL`), read in
+ * the same kernel turn: a lane whose cached grant is exact for `before` stays exact for `after`,
+ * because the change touched no grant.
+ */
+export interface GenerationStep {
+  readonly before: number;
+  readonly after: number;
+}
+
 function isSocketResource(ofd: CanonicalOfd): boolean {
   return ofd.resource.kind === OfdResourceKind.SOCKET_END;
 }
@@ -918,7 +928,7 @@ export class ProcessFdTable {
     const meta = slotMetaForResource(entry.ofd.resource);
     return {
       fd,
-      generation: this._slotTable?.generation(fd) ?? 0,
+      generation: this.slotGeneration(fd),
       slotIncarnation: entry.slotIncarnation,
       kind: meta.kind,
       endpointId: meta.endpointId,
@@ -932,10 +942,13 @@ export class ProcessFdTable {
     return this.require(fd).cloexec ? FD_FLAG_CLOEXEC : 0;
   }
 
-  setFdFlags(fd: number, flags: number, expectedIncarnation?: number): void {
+  /** Set slot `fd`'s close-on-exec flag; returns the generation step the change made. */
+  setFdFlags(fd: number, flags: number, expectedIncarnation?: number): GenerationStep {
     const entry = this.requireGrant(fd, undefined, expectedIncarnation);
+    const before = this.slotGeneration(fd);
     entry.cloexec = (flags & FD_FLAG_CLOEXEC) !== 0;
     this.syncSlot(entry);
+    return { before, after: this.slotGeneration(fd) };
   }
 
   getStatusFlags(fd: number): number {
@@ -949,13 +962,24 @@ export class ProcessFdTable {
     return flags;
   }
 
-  setStatusFlags(fd: number, flags: number, expectedIncarnation?: number): void {
+  /**
+   * Set slot `fd`'s open file description status flags; returns the generation step the change
+   * made to slot `fd` (every slot bound to the description republishes).
+   */
+  setStatusFlags(fd: number, flags: number, expectedIncarnation?: number): GenerationStep {
     const ofd = this.requireGrant(fd, FD_RIGHT_SET_FLAGS, expectedIncarnation).ofd;
+    const before = this.slotGeneration(fd);
     ofd.nonBlock = (flags & STATUS_FLAG_NONBLOCK) !== 0;
     if (ofd.resource.kind === OfdResourceKind.VFS) {
       ofd.resource.file.setAppend((flags & STATUS_FLAG_APPEND) !== 0);
     }
     ofd.syncBoundSlotTables();
+    return { before, after: this.slotGeneration(fd) };
+  }
+
+  /** Slot `fd`'s seqlock generation (`0` without a shared slot table). */
+  private slotGeneration(fd: number): number {
+    return this._slotTable?.generation(fd) ?? 0;
   }
 
   /**

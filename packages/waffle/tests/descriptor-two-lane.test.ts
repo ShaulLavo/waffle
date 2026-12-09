@@ -1,9 +1,11 @@
 import { expect, test } from "bun:test";
 import { SharedFilesystem } from "../browser/shared-fs.js";
 import { descriptorKernelFd } from "../core/descriptors.js";
+import { FDFLAG_NONBLOCK } from "../core/fd-flags.js";
 import { encodePathBytes } from "../core/path-bytes.js";
 import {
   RIGHTS_ALL,
+  RIGHT_FD_FDSTAT_SET_FLAGS,
   RIGHT_FD_FILESTAT_GET,
   RIGHT_FD_READ,
   RIGHT_FD_WRITE,
@@ -66,6 +68,7 @@ const grantGuestModule = guestModule("wasi_snapshot_preview1", [
     parameters: ["i32", "i32", "i32", "i32", "i32", "i64", "i64", "i32", "i32"],
   },
   { name: "fd_close", parameters: ["i32"] },
+  { name: "fd_fdstat_set_flags", parameters: ["i32", "i32"] },
 ]);
 
 interface Lane {
@@ -378,6 +381,60 @@ test("a narrowing that lands the slot generation on B's dup fd number still reac
     expect(narrowed.generation).toBe(kernelFd);
     expect(b.fdstat(duplicate)).toEqual({ errno: 0, base: RIGHT_FD_READ, inheriting: 0n });
     expect(b.call("fd_filestat_get", duplicate, FILESTAT_OUT)).toBe(WASI_ENOTCAPABLE);
+  });
+});
+
+const FLAG_RIGHTS = RIGHT_FD_READ | RIGHT_FD_FILESTAT_GET | RIGHT_FD_FDSTAT_SET_FLAGS;
+
+/** Each of a lane's own flag changes: status flags and close-on-exec, one way, then back. */
+const OWN_FLAG_CHANGES: readonly ((lane: Lane, fd: number) => number)[] = [
+  (lane, fd) => lane.call("fd_fdstat_set_flags", fd, FDFLAG_NONBLOCK),
+  (lane, fd) => lane.wasi.descriptors.setCloexec(fd, true),
+  (lane, fd) => lane.call("fd_fdstat_set_flags", fd, 0),
+  (lane, fd) => lane.wasi.descriptors.setCloexec(fd, false),
+];
+
+test("a lane's own flag and close-on-exec changes keep its cached grant, with no describe call", () => {
+  withSiblingLanes((_a, b) => {
+    const opened = b.pathOpen(3, "file", FLAG_RIGHTS, 0n);
+    if (typeof opened === "number") throw new Error(`open failed: ${opened}`);
+    expect(b.fdstat(opened.fd).errno).toBe(0);
+    const describes = countDescribes(b);
+    for (const change of OWN_FLAG_CHANGES.concat(OWN_FLAG_CHANGES)) {
+      expect(change(b, opened.fd)).toBe(0);
+      expect(b.fdstat(opened.fd)).toEqual({ errno: 0, base: FLAG_RIGHTS, inheriting: 0n });
+      expect(b.call("fd_filestat_get", opened.fd, FILESTAT_OUT)).toBe(0);
+    }
+    expect(describes.count).toBe(0);
+  });
+});
+
+test("a narrowing that lands between B's check and B's own flag change still reaches B", () => {
+  withSiblingLanes((a, b) => {
+    const client = b.fs.client;
+    const fcntl = client.fcntlFdSync.bind(client);
+    for (const change of OWN_FLAG_CHANGES) {
+      const opened = b.pathOpen(3, "file", FLAG_RIGHTS, 0n);
+      if (typeof opened === "number") throw new Error(`open failed: ${opened}`);
+      const kernelFd = descriptorKernelFd(b.wasi.descriptors.get(opened.fd)!)!;
+      expect(b.fdstat(opened.fd).errno).toBe(0);
+      // A narrows the slot just before B's flag change reaches the kernel.
+      const kept = RIGHT_FD_READ | RIGHT_FD_FDSTAT_SET_FLAGS;
+      let narrowed = false;
+      client.fcntlFdSync = (fd, ...rest) => {
+        if (fd === kernelFd && !narrowed) {
+          narrowed = true;
+          narrowSlotGrant(a.fs.client, kernelFd, kept, 0n);
+        }
+        return fcntl(fd, ...rest);
+      };
+      expect(change(b, opened.fd)).toBe(0);
+      client.fcntlFdSync = fcntl;
+      expect(narrowed).toBe(true);
+      expect(b.fdstat(opened.fd)).toEqual({ errno: 0, base: kept, inheriting: 0n });
+      expect(b.call("fd_filestat_get", opened.fd, FILESTAT_OUT)).toBe(WASI_ENOTCAPABLE);
+      expect(b.call("fd_close", opened.fd)).toBe(0);
+    }
   });
 });
 

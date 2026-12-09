@@ -1,7 +1,7 @@
 import { decodePathBytes, encodePathBytes } from "../../core/path-bytes.js";
 import { Errno, VfsErrnoError, type ErrnoCode } from "../errno.js";
 import type { SlotGrant } from "../kernel/grant.js";
-import type { SlotDescription } from "../kernel/ofd.js";
+import type { GenerationStep, SlotDescription } from "../kernel/ofd.js";
 import type { SlotKindValue } from "../kernel/slot-table.js";
 import type { VfsGuestClient } from "./guest-client.js";
 import { encodeDupFlags, type GuestDupOptions } from "./guest-client-encoding.js";
@@ -153,6 +153,23 @@ export function takeGrantOpenPayload(payload: Uint8Array): {
       },
     },
     path: payload.subarray(GrantRequestLayout.BYTES),
+  };
+}
+
+/** Bit offset of `after` in a flag change's reply word; `before` holds the low 32 bits. */
+const GENERATION_STEP_SHIFT = 32n;
+const GENERATION_BITS = 32;
+
+/** A flag change's generation step as one 64-bit reply word. */
+export function packGenerationStep(step: GenerationStep): bigint {
+  return (BigInt(step.after >>> 0) << GENERATION_STEP_SHIFT) | BigInt(step.before >>> 0);
+}
+
+/** The generation step a flag change's reply word carries. */
+export function unpackGenerationStep(res: bigint): GenerationStep {
+  return {
+    before: Number(BigInt.asIntN(GENERATION_BITS, res)),
+    after: Number(BigInt.asIntN(GENERATION_BITS, res >> GENERATION_STEP_SHIFT)),
   };
 }
 

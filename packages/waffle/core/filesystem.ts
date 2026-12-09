@@ -355,6 +355,12 @@ export interface SlotCacheSnapshot {
   readonly access: number;
 }
 
+/** Slot generations around one flag change; the change touched no grant. */
+export interface SlotGenerationStep {
+  readonly before: number;
+  readonly after: number;
+}
+
 /** The kernel's exact WASI grant for one slot, valid only for slot generation `generation`. */
 export interface SlotGrantView {
   readonly generation: number;
@@ -420,6 +426,11 @@ export interface DescriptorControl {
   getCloexec(handle: FileHandle): boolean | undefined;
   /** Update a handle's `FD_CLOEXEC` flag (`F_SETFD`). Zero on success, positive WASI errno on failure. */
   setCloexec(handle: FileHandle, cloexec: boolean): number;
+  /**
+   * The slot generations just before and after `handle`'s latest own `F_SETFD`/`F_SETFL`, read in
+   * one kernel turn, or `undefined` before any such change.
+   */
+  flagStep(handle: FileHandle): SlotGenerationStep | undefined;
   /** The kernel's exact grant for `handle`'s slot, or a negative WASI errno. */
   describeGrant(handle: FileHandle): SlotGrantView | number;
   /**

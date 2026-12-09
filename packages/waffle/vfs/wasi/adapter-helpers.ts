@@ -26,10 +26,15 @@ import { isCanonicalPath } from "../../core/path-bytes.js";
 import { ExecutionUnwind } from "../../core/unwind.js";
 import { Errno, VfsErrnoError } from "../errno.js";
 import { EBADF } from "../../core/control/errno.js";
-import { FD_FLAG_CLOEXEC, type SlotDescription } from "../kernel/ofd.js";
+import { FD_FLAG_CLOEXEC, type GenerationStep, type SlotDescription } from "../kernel/ofd.js";
 import type { SharedSlotSnapshot } from "../kernel/slot-table.js";
 import type { VfsGuestClient } from "../transport/guest-client.js";
-import { describeSlot, dupSlot, narrowSlotGrant } from "../transport/slot-description.js";
+import {
+  describeSlot,
+  dupSlot,
+  narrowSlotGrant,
+  unpackGenerationStep,
+} from "../transport/slot-description.js";
 import type { SerializedGuestWatchBatch, SerializedGuestWatchEntry } from "../transport/codec.js";
 import {
   FcntlFdCmd,
@@ -390,10 +395,12 @@ interface OpenHandleInfo {
   readonly refCount: number;
   readonly slotIncarnation: number | undefined;
   readonly description?: SlotDescription | undefined;
+  readonly flagStep?: GenerationStep | undefined;
 }
 
 interface VfsDescriptorControlHost {
   inspectOpenHandle(handle: FileHandle): OpenHandleInfo | undefined;
+  noteFlagStep(handle: FileHandle, step: GenerationStep): void;
   retainOpenHandle(handle: FileHandle): void;
   releaseOpenHandle(handle: FileHandle): void;
   discardOpenHandle(handle: FileHandle): void;
@@ -529,18 +536,20 @@ export function createVfsDescriptorControl(
       const info = host.inspectOpenHandle(handle);
       if (!info) return 8;
       try {
-        client.fcntlFdSync(
+        const res = client.fcntlFdSync(
           info.fd,
           FcntlFdCmd.F_SETFD,
           cloexec ? BigInt(FD_FLAG_CLOEXEC) : 0n,
           info.slotIncarnation ?? 0,
         );
+        host.noteFlagStep(handle, unpackGenerationStep(res));
         return 0;
       } catch (err) {
         if (err instanceof VfsErrnoError) return posixToWasiErrno(err.errno);
         throw err;
       }
     },
+    flagStep: (handle) => host.inspectOpenHandle(handle)?.flagStep,
     describeGrant: (handle) => {
       const info = host.inspectOpenHandle(handle);
       if (!info) return -EBADF;

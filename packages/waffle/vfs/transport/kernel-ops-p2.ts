@@ -19,7 +19,11 @@ import {
   VfsOpcode,
   type LaneView,
 } from "./lane-layout.js";
-import { assertDescriptionFits, encodeSlotDescription } from "./slot-description.js";
+import {
+  assertDescriptionFits,
+  encodeSlotDescription,
+  packGenerationStep,
+} from "./slot-description.js";
 import { decodePathBytes } from "../../core/path-bytes.js";
 import { OfdResourceKind } from "../kernel/ofd.js";
 
@@ -153,8 +157,8 @@ function handleFcntlFd(host: Phase2DispatchHost, pid: number, req: Phase2OpReque
     return;
   }
   if (cmd === FcntlFdCmd.F_SETFD) {
-    proc.fds.setFdFlags(fd, Number(req.arg1), expectedIncarnation);
-    host.finishOk(0n, 0);
+    const step = proc.fds.setFdFlags(fd, Number(req.arg1), expectedIncarnation);
+    host.finishOk(packGenerationStep(step), 0);
     return;
   }
   if (cmd === FcntlFdCmd.F_GETFL) {
@@ -162,8 +166,8 @@ function handleFcntlFd(host: Phase2DispatchHost, pid: number, req: Phase2OpReque
     return;
   }
   if (cmd === FcntlFdCmd.F_SETFL) {
-    proc.fds.setStatusFlags(fd, Number(req.arg1), expectedIncarnation);
-    host.finishOk(0n, 0);
+    const step = proc.fds.setStatusFlags(fd, Number(req.arg1), expectedIncarnation);
+    host.finishOk(packGenerationStep(step), 0);
     return;
   }
   throw new VfsErrnoError(Errno.EINVAL, `Unsupported fcntl fd cmd ${cmd}`);

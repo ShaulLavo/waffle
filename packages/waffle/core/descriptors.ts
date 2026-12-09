@@ -529,12 +529,23 @@ export class DescriptorTable {
     if (status.generation === entry.slotGen) return true;
     const handle = resourceHandle(entry.resource);
     if (handle === undefined || !this.#control) return true;
+    if (this.#adoptFlagStep(entry, handle) && status.generation === entry.slotGen) return true;
     const grant = this.#control.describeGrant(handle);
     if (typeof grant === "number") return false;
     if (entry.slotIncarnation !== undefined && grant.slotIncarnation !== entry.slotIncarnation) {
       return false;
     }
     this.#applyGrant(entry, grant);
+    return true;
+  }
+  /**
+   * Carry the grant cache across this handle's own latest flag change: a cache exact for the
+   * generation just before the change is exact just after it, since the change touched no grant.
+   */
+  #adoptFlagStep(entry: Binding, handle: FileHandle): boolean {
+    const step = this.#control?.flagStep(handle);
+    if (!step || entry.slotGen !== step.before) return false;
+    entry.slotGen = step.after;
     return true;
   }
   #isStaleSnapshot(entry: Binding, status: SlotCacheSnapshot): boolean {
@@ -1097,7 +1108,7 @@ export class DescriptorTable {
       }
       if (err !== 0) return err;
       entry.cloexec = cloexec;
-      entry.slotGen = GRANT_STALE;
+      if (!this.#adoptFlagStep(entry, handle)) entry.slotGen = GRANT_STALE;
       return 0;
     }
     entry.cloexec = cloexec;

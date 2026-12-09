@@ -43,6 +43,7 @@ import {
   grantOpenFlag,
   grantOpenPayload,
   type OpenGrantRequestWire,
+  unpackGenerationStep,
 } from "../transport/slot-description.js";
 import type { SlotDescription } from "../kernel/ofd.js";
 import type { DirectoryEntry as VfsDirectoryEntry, PathStat } from "../types.js";
@@ -154,7 +155,12 @@ export class VfsWasiFileSystem implements FileSystem {
           refCount: rec.refCount,
           slotIncarnation: rec.slotIncarnation,
           description: rec.description,
+          flagStep: rec.flagStep,
         };
+      },
+      noteFlagStep: (handle, step) => {
+        const rec = this.handles.get(handle);
+        if (rec?.kind === "open") rec.flagStep = step;
       },
       retainOpenHandle: (handle) => {
         const rec = this.handles.get(handle);
@@ -821,7 +827,13 @@ export class VfsWasiFileSystem implements FileSystem {
     if ((flags & FDFLAG_APPEND) !== 0) statusFlags |= STATUS_FLAG_APPEND;
     if ((flags & FDFLAG_NONBLOCK) !== 0) statusFlags |= STATUS_FLAG_NONBLOCK;
     try {
-      this.client.fcntlFdSync(fd, FcntlFdCmd.F_SETFL, BigInt(statusFlags), expectedIncarnation);
+      const res = this.client.fcntlFdSync(
+        fd,
+        FcntlFdCmd.F_SETFL,
+        BigInt(statusFlags),
+        expectedIncarnation,
+      );
+      if (rec?.kind === "open") rec.flagStep = unpackGenerationStep(res);
       return 0;
     } catch (err) {
       return mapErrno(err);
