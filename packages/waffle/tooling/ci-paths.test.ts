@@ -747,9 +747,7 @@ for (const name of ["browser", "libc"]) {
       "site/package.json",
       "site/bun.lock",
       "tooling/ci-paths.test.ts",
-      "knip.jsonc",
-      ".oxlintrc.json",
-      ".standards.json",
+      "standards.json",
     ])
       expect(selected(name, path), path).toBe(false);
   });

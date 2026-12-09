@@ -1,0 +1,146 @@
+{
+  "$schema": "./node_modules/@shaulavo/standards/config/standards.schema.json",
+  "minVersion": "0.2.11",
+  "exclude": [
+    "**/dist/**",
+    "**/.astro/**",
+    "**/.wrangler/**",
+    {
+      "paths": ["**/bun.lock", "packages/waffle/CHANGELOG.md", "packages/waffle/README.md"],
+      "tools": ["oxfmt"],
+    },
+    // The complexity scorecard keeps tests and fixtures visible, but not build output, staged
+    // sources or third-party code.
+    {
+      "paths": [
+        "**/target/**",
+        "**/.build/**",
+        "**/.sources/**",
+        "**/.runtime-size/**",
+        "**/.browser-controls/**",
+        "**/vendor/**",
+        "**/third-party/**",
+        "**/provenance/**",
+        "**/upstream/**",
+        "**/generated/**",
+        "packages/*/assets/**",
+        "packages/*/public/programs/**",
+        "packages/waffle/tooling/program/**",
+      ],
+      "tools": ["codequality"],
+    },
+  ],
+  "oxlint": {
+    "rules": {
+      "complexity": ["error", { "max": 30, "variant": "modified" }],
+      "max-nested-callbacks": ["error", 3],
+      "max-depth": ["error", 3],
+      "no-restricted-globals": [
+        "error",
+        {
+          "name": "name",
+          "message": "Use an explicit local name, not the browser worker/window global.",
+        },
+      ],
+    },
+    "overrides": [
+      {
+        "files": ["packages/waffle/tooling/quality*.ts"],
+        "rules": {
+          "max-depth": ["error", 3],
+          "complexity": ["error", 15],
+          "typescript/no-explicit-any": "error",
+        },
+      },
+    ],
+  },
+  "oxfmt": {
+    "semi": true,
+    "singleQuote": false,
+    "jsxSingleQuote": false,
+    "astro": true,
+  },
+  "dupes": {
+    "path": ["packages/waffle"],
+    "pattern": "**/*.{ts,js,astro,sh,c}",
+    "minTokens": 100,
+    "minLines": 10,
+    "mode": "mild",
+    "similarity": 0.8,
+  },
+  "knip": {
+    "includeEntryExports": true,
+    "ignoreIssues": {
+      // Package conditions (package.json exports), not directory globs, define the externally consumed API.
+      "packages/waffle/{index,workspaces,vite}.ts": ["exports", "types"],
+      "packages/waffle/programs/index.ts": ["exports", "types"],
+      "packages/waffle/preview/{index,sw}.ts": ["exports", "types"],
+      "packages/waffle/adapter/{host,worker,net,node}.ts": ["exports", "types"],
+      "packages/waffle/browser/{fs,preview1,notification,process-owner}-worker.ts": ["exports", "types"],
+      "packages/waffle/browser/net/module.ts": ["exports", "types"],
+      "packages/waffle/browser/gpu/service-worker.ts": ["exports", "types"],
+      "packages/waffle/tooling/program/program-build-tools.ts": ["exports", "types"],
+      "packages/waffle/testing/page-runner/{consumer,consumer-page,playwright-driver,framework,framework-page}.ts":
+        ["exports", "types"],
+      "packages/waffle/testing/{interrupt,interrupt-browser-runner-control,storage-browser-runner,filesystem}.ts":
+        ["exports", "types"],
+      // Generated factory declaration pairs with ignored JS; both tsc modes check its consumers.
+      "packages/waffle/browser/net/network.buffer.d.ts": ["exports", "types"],
+      // tooling/runtime-size.ts measures this aggregation as the core size entry.
+      "packages/waffle/core/index.ts": ["exports", "types"],
+      // Fixtures whose exports are reached by module name or served path: the routed service-worker
+      // entry, the routed GPU native module, the split-build entry that keeps every lazy chunk, the
+      // CLI runner's aggregate entry and the spawn-latency page.
+      "packages/waffle/tests/{network-browser-service-worker,gpu-async-browser-runner}.ts": ["exports"],
+      "packages/waffle/tests/fixtures/{spawn-latency,gpu/async-native,size-flows/entry}.ts": ["exports"],
+    },
+    "tags": ["-@browserEntry", "-@compileFixture", "-@public"],
+    // Provided by @shaulavo/standards in the monorepo root package.json.
+    "ignoreBinaries": ["standards"],
+    "workspaces": {
+      "packages/waffle": {
+        "entry": [
+          "**/*.test.ts",
+          // Browser scenario pages and their runners, Workers and pages bundled or started by path.
+          "tests/*-browser{,-runner}.ts",
+          "tests/{fixtures,page-runner}/**/*-{worker,page}.ts",
+          // Started through `new URL`, which Knip already follows; as entries their exported types
+          // would be checked as public API.
+          "!tests/fixtures/{exec-access,n1-socket}-worker.ts",
+          "tests/fixtures/**/*-{probe,host,consumer,public}.ts",
+          "tests/network-{failure,growth,resource,signal}-control.ts",
+          "tests/network-{page,relay-page,control-page,browser-service-worker}.ts",
+          // Scripts other tools run by path: the stall reporter CI preloads, its fixtures, the
+          // quality probes run in an isolated subprocess, and the VFS benchmark's page and guest.
+          "tooling/fixtures/*.ts",
+          "tooling/test-stall/{reporter,supervisor,progress-preload}.ts",
+          "tooling/vfs-bench/{run,page,guest}.ts",
+          "tooling/{quality-probes,artifact-sizes,check-network-rust,network-source-smoke}.ts",
+          "scripts/browser-supervisor.ts",
+          "testing/page-runner/{framework-bootstrap-main,storage-page}.ts",
+          // Launched in a separate process: Bun, Node --expose-gc, or Node with a real kernel Worker.
+          "tests/child-diagnostic-worker.ts",
+          "tests/fixtures/{descriptor-lookups,root-return-gc,stable-memory-reader}.ts",
+          "tests/fixtures/{exec,kernel-exit}-node-control.ts",
+          "tests/fixtures/{browser-cell-clone,private-authority-cases}.ts",
+          "tests/fixtures/wait-async-{waiter,notifier}.ts",
+          "tests/fixtures/size-flows/entry.ts",
+          "tests/fixtures/gpu/{async-native,integration-guest,measurement-runtime,measurement-desktop}.ts",
+          "tests/{c-threads-packet-runner,gpu-browser-qualification,spawn-latency-benchmark}.ts",
+          "tests/installer-symlinks-metadata-types.ts",
+          // Page-runner control scripts bundled by path, and fixtures run in their own process.
+          "tests/page-runner/{asset-hold-controls,console-controls,key-press-controls-native}.ts",
+          "tests/page-runner/browser-controls-{runner,suite,process-fixture,stall-timeout-fixture}.ts",
+          "tests/page-runner/{aggregate-error,reporter-intrinsics}-fixture.ts",
+          "tests/page-runner/command-fixtures.ts",
+          "tests/page-runner/guest-watch-{command,control-phases,stalled-helper}.ts",
+          "tests/page-runner/framework-controls/installed.ts",
+        ],
+        "project": [
+          "*.ts",
+          "{browser,core,vfs,group,thread,proc,interrupt,scripts,tooling,tests,testing}/**/*.{ts,js}",
+        ],
+      },
+    },
+  },
+}
