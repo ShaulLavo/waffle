@@ -10,6 +10,10 @@ import {
 } from "./index.js";
 import { packageIdentity, selectProgramPackage } from "./catalog.js";
 
+/** Whether a program's owner still runs it (`active`) or is draining it (`retiring`). */
+const ProgramOwnerKind = Object.freeze({ ACTIVE: "active", RETIRING: "retiring" });
+type ProgramOwnerKind = (typeof ProgramOwnerKind)[keyof typeof ProgramOwnerKind];
+
 export type ProgramMode = "onDemand" | "preload";
 export type ProgramState = ProgramLoadState | { readonly kind: "removed" };
 export interface ProgramHandle {
@@ -48,7 +52,7 @@ interface Member {
 }
 interface PackageOwner {
   readonly identity: object;
-  kind: "active" | "retiring";
+  kind: ProgramOwnerKind;
   readonly members: Set<Member>;
   readonly dispose: ProgramPackage["dispose"];
 }
@@ -273,7 +277,7 @@ export class ProgramCollection implements RuntimePrograms {
       this.indexMember(member);
       const owner = this.owners.get(member.package.name) ?? {
         identity: packageIdentity(member.package),
-        kind: "active",
+        kind: ProgramOwnerKind.ACTIVE,
         members: new Set<Member>(),
         dispose: member.package.dispose,
       };
@@ -304,7 +308,7 @@ export class ProgramCollection implements RuntimePrograms {
     if (staged !== undefined && staged !== identity)
       throw new ProgramConflictError(pkg.name, "different package identity");
     const owner = this.owners.get(pkg.name);
-    if (owner && (owner.identity !== identity || owner.kind === "retiring"))
+    if (owner && (owner.identity !== identity || owner.kind === ProgramOwnerKind.RETIRING))
       throw new ProgramConflictError(pkg.name, "different package owner");
     stagedPackages.set(pkg.name, identity);
     for (const program of selection) this.planProgram(pkg, program, fresh, claimed);
@@ -402,7 +406,7 @@ export class ProgramCollection implements RuntimePrograms {
       const owner = this.owners.get(member.package.name);
       owner?.members.delete(member);
       if (owner && !owner.members.size) {
-        owner.kind = "retiring";
+        owner.kind = ProgramOwnerKind.RETIRING;
         await owner.dispose?.();
         this.owners.delete(member.package.name);
       }

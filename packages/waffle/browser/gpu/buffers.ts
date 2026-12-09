@@ -8,11 +8,23 @@ import { GpuCallError, GpuProtocolError, GpuResourceError } from "./protocol.js"
 /** Whether a mapped GPU buffer range was mapped for reading or for writing. */
 const MapMode = objectFreeze({ READ: "read", WRITE: "write" } as const);
 type Mode = (typeof MapMode)[keyof typeof MapMode];
+const MapStateKind = objectFreeze({
+  UNMAPPED: "unmapped",
+  DESTROYED: "destroyed",
+  RELEASED: "released",
+  PENDING: "pending",
+  MAPPED: "mapped",
+});
 type MapState =
-  | { kind: "unmapped" | "destroyed" | "released" }
-  | { kind: "pending"; epoch: number }
   | {
-      kind: "mapped";
+      kind:
+        | typeof MapStateKind.UNMAPPED
+        | typeof MapStateKind.DESTROYED
+        | typeof MapStateKind.RELEASED;
+    }
+  | { kind: typeof MapStateKind.PENDING; epoch: number }
+  | {
+      kind: typeof MapStateKind.MAPPED;
       epoch: number;
       mode: Mode;
       offset: number;
@@ -53,14 +65,14 @@ export class BufferMaps {
       state:
         descriptor.mapped_at_creation === true
           ? {
-              kind: "mapped",
+              kind: MapStateKind.MAPPED,
               epoch: 0,
               mode: MapMode.WRITE,
               offset: 0,
               length: size,
               view: undefined,
             }
-          : { kind: "unmapped" },
+          : { kind: MapStateKind.UNMAPPED },
     };
     this.#records.set(native, record);
     let records = this.#devices.get(device);
@@ -78,7 +90,7 @@ export class BufferMaps {
     const token = typeof fields.token === "number" ? fields.token : invalidMap();
     const op: MapOperation = {
       record,
-      epoch: record.state.kind === "unmapped" ? nextEpoch(record) : undefined,
+      epoch: record.state.kind === MapStateKind.UNMAPPED ? nextEpoch(record) : undefined,
       mode,
       offset,
       size,
@@ -87,7 +99,7 @@ export class BufferMaps {
     owner.start(
       token,
       () => {
-        if (op.epoch !== undefined) record.state = { kind: "pending", epoch: op.epoch };
+        if (op.epoch !== undefined) record.state = { kind: MapStateKind.PENDING, epoch: op.epoch };
         return Promise.resolve(
           nativeCall(
             native,
@@ -104,7 +116,7 @@ export class BufferMaps {
   unmap(native: object): void {
     const record = this.#record(native);
     nativeCall(native, "unmap", []);
-    record.state = { kind: "unmapped" };
+    record.state = { kind: MapStateKind.UNMAPPED };
   }
   writes(native: object, value: WireObject): void {
     const record = this.#record(native);
@@ -113,9 +125,9 @@ export class BufferMaps {
       return { offset: integer(fields.offset), data: wireBytes(fields.data) };
     });
     const state = record.state;
-    if (ranges.length && (state.kind !== "mapped" || state.mode !== MapMode.WRITE))
+    if (ranges.length && (state.kind !== MapStateKind.MAPPED || state.mode !== MapMode.WRITE))
       throw new GpuProtocolError("Writes require an active native write mapping");
-    if (state.kind !== "mapped") {
+    if (state.kind !== MapStateKind.MAPPED) {
       this.unmap(native);
       return;
     }
@@ -137,23 +149,24 @@ export class BufferMaps {
       for (const range of ranges) view.set(range.data, range.offset - state.offset);
     }
     nativeCall(native, "unmap", []);
-    record.state = { kind: "unmapped" };
+    record.state = { kind: MapStateKind.UNMAPPED };
   }
   destroyed(native: object): void {
     const record = this.#records.get(native);
-    if (record) record.state = { kind: "destroyed" };
+    if (record) record.state = { kind: MapStateKind.DESTROYED };
   }
   deviceDestroyed(device: object): void {
-    for (const record of this.#devices.get(device) ?? []) record.state = { kind: "unmapped" };
+    for (const record of this.#devices.get(device) ?? [])
+      record.state = { kind: MapStateKind.UNMAPPED };
   }
   release(native: object): void {
     const record = this.#records.get(native);
     if (!record) return;
     try {
-      if (record.state.kind === "mapped" || record.state.kind === "pending")
+      if (record.state.kind === MapStateKind.MAPPED || record.state.kind === MapStateKind.PENDING)
         nativeCall(native, "unmap", []);
     } finally {
-      record.state = { kind: "released" };
+      record.state = { kind: MapStateKind.RELEASED };
       this.#records.delete(native);
       const records = this.#devices.get(record.device);
       records?.delete(record);
@@ -161,7 +174,7 @@ export class BufferMaps {
     }
   }
   dispose(): void {
-    for (const record of this.#records.values()) record.state = { kind: "released" };
+    for (const record of this.#records.values()) record.state = { kind: MapStateKind.RELEASED };
     this.#records.clear();
     this.#devices.clear();
   }
@@ -169,7 +182,7 @@ export class BufferMaps {
     return {
       records: this.#records.size,
       views: Array.from(this.#records.values()).filter(
-        (record) => record.state.kind === "mapped" && record.state.view !== undefined,
+        (record) => record.state.kind === MapStateKind.MAPPED && record.state.view !== undefined,
       ).length,
     };
   }
@@ -193,13 +206,13 @@ function nextEpoch(record: BufferRecord): number {
 function current(op: MapOperation): boolean {
   return (
     op.epoch !== undefined &&
-    op.record.state.kind === "pending" &&
+    op.record.state.kind === MapStateKind.PENDING &&
     op.record.state.epoch === op.epoch
   );
 }
 function mappedView(
   record: BufferRecord,
-  state: Extract<MapState, { kind: "mapped" }>,
+  state: Extract<MapState, { kind: typeof MapStateKind.MAPPED }>,
 ): Uint8Array {
   if (state.view) return state.view;
   const range = nativeCall(record.native, "getMappedRange", [state.offset, state.length]);
@@ -221,8 +234,8 @@ function mapSuccess(owner: CompletionOwner, op: MapOperation): void {
     length > record.size - offset
   )
     throw new GpuCallError("Invalid successful native map result");
-  const state: Extract<MapState, { kind: "mapped" }> = {
-    kind: "mapped",
+  const state: Extract<MapState, { kind: typeof MapStateKind.MAPPED }> = {
+    kind: MapStateKind.MAPPED,
     epoch: op.epoch ?? invalidMap(),
     mode: mode === 1 ? MapMode.READ : MapMode.WRITE,
     offset,
@@ -256,7 +269,7 @@ function mapFailure(owner: CompletionOwner, op: MapOperation, error: unknown): v
     mapResult(owner, op, "aborted", "Mapping was canceled");
     return;
   }
-  if (current(op)) op.record.state = { kind: "unmapped" };
+  if (current(op)) op.record.state = { kind: MapStateKind.UNMAPPED };
   mapResult(
     owner,
     op,
