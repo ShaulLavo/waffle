@@ -1,8 +1,18 @@
 import type { Dictionary } from "./lowering.js";
+import { objectFreeze } from "../../proc/intrinsics/core.js";
 import type { SurfaceTarget } from "./replay.js";
 import type { CompletionOwner } from "./completions.js";
 import type { ServiceSurface } from "../display/service-protocol.js";
 import { GpuCallError, GpuResourceError, type Handle } from "./protocol.js";
+
+const SurfaceAttachmentKind = objectFreeze({
+  PENDING: "pending",
+  ATTACHING: "attaching",
+  UNAVAILABLE: "unavailable",
+  ATTACHED: "attached",
+  CLEANING: "cleaning",
+  RETAINED: "retained",
+});
 
 interface Frame {
   readonly texture: GPUTexture;
@@ -31,12 +41,16 @@ interface SurfaceReference {
   readonly visible: VisibleSurface;
 }
 type Attachment =
-  | { readonly kind: "pending" }
-  | { readonly kind: "attaching"; readonly canvas: OffscreenCanvas }
-  | { readonly kind: "unavailable"; readonly canvas: OffscreenCanvas }
-  | { readonly kind: "attached"; readonly visible: VisibleSurface }
-  | { readonly kind: "cleaning"; readonly visible: VisibleSurface }
-  | { readonly kind: "retained"; readonly visible: VisibleSurface; readonly error: unknown };
+  | { readonly kind: typeof SurfaceAttachmentKind.PENDING }
+  | { readonly kind: typeof SurfaceAttachmentKind.ATTACHING; readonly canvas: OffscreenCanvas }
+  | { readonly kind: typeof SurfaceAttachmentKind.UNAVAILABLE; readonly canvas: OffscreenCanvas }
+  | { readonly kind: typeof SurfaceAttachmentKind.ATTACHED; readonly visible: VisibleSurface }
+  | { readonly kind: typeof SurfaceAttachmentKind.CLEANING; readonly visible: VisibleSurface }
+  | {
+      readonly kind: typeof SurfaceAttachmentKind.RETAINED;
+      readonly visible: VisibleSurface;
+      readonly error: unknown;
+    };
 interface SurfaceEntry {
   phase: "live" | "disposing";
   attachment: Attachment;
@@ -55,11 +69,12 @@ export class GpuSurfaces {
       throw new GpuCallError("Invalid surface identity");
     if (!this.accepting() || this.#entries.has(id) || this.#entries.size >= 16)
       throw new GpuCallError("Duplicate or excessive surface");
-    this.#entries.set(id, { phase: "live", attachment: { kind: "pending" } });
+    this.#entries.set(id, { phase: "live", attachment: { kind: SurfaceAttachmentKind.PENDING } });
   }
   get(id: number): VisibleSurface | undefined {
     const entry = this.#entries.get(id);
-    if (entry?.phase !== "live" || entry.attachment.kind !== "attached") return undefined;
+    if (entry?.phase !== "live" || entry.attachment.kind !== SurfaceAttachmentKind.ATTACHED)
+      return undefined;
     return entry.attachment.visible;
   }
   /** Native-resource inspection remains available during invalidation and failed cleanup. */
@@ -87,9 +102,10 @@ export class GpuSurfaces {
     const entry = this.#entries.get(surface.id);
     if (!entry || entry.phase !== "live" || !this.accepting())
       throw new GpuCallError("Unknown transferred surface");
-    if (entry.attachment.kind !== "pending") throw new GpuCallError("Duplicate surface");
+    if (entry.attachment.kind !== SurfaceAttachmentKind.PENDING)
+      throw new GpuCallError("Duplicate surface");
     const canvas = surface.canvas;
-    entry.attachment = { kind: "attaching", canvas };
+    entry.attachment = { kind: SurfaceAttachmentKind.ATTACHING, canvas };
     try {
       this.#attachContext(entry, canvas);
     } finally {
@@ -107,11 +123,11 @@ export class GpuSurfaces {
       context = canvas.getContext("bitmaprenderer");
       if (!context) throw new GpuCallError("Bitmap renderer unavailable");
     } catch (error) {
-      entry.attachment = { kind: "unavailable", canvas };
+      entry.attachment = { kind: SurfaceAttachmentKind.UNAVAILABLE, canvas };
       throw error;
     }
     entry.attachment = {
-      kind: "attached",
+      kind: SurfaceAttachmentKind.ATTACHED,
       visible: { canvas, context, presenter: undefined, retained: false },
     };
     if (entry.phase === "live" && this.accepting()) return;
@@ -138,7 +154,10 @@ export class GpuSurfaces {
     const entry = this.#entries.get(id);
     if (!entry) return false;
     entry.phase = "disposing";
-    if (entry.attachment.kind === "pending" || entry.attachment.kind === "unavailable") {
+    if (
+      entry.attachment.kind === SurfaceAttachmentKind.PENDING ||
+      entry.attachment.kind === SurfaceAttachmentKind.UNAVAILABLE
+    ) {
       this.#entries.delete(id);
       return false;
     }
@@ -157,19 +176,23 @@ export class GpuSurfaces {
   }
   #cleanup(entry: SurfaceEntry): boolean {
     const attachment = entry.attachment;
-    if (attachment.kind === "attaching" || attachment.kind === "cleaning") return false;
-    if (attachment.kind === "retained") throw attachment.error;
-    if (attachment.kind !== "attached") return true;
+    if (
+      attachment.kind === SurfaceAttachmentKind.ATTACHING ||
+      attachment.kind === SurfaceAttachmentKind.CLEANING
+    )
+      return false;
+    if (attachment.kind === SurfaceAttachmentKind.RETAINED) throw attachment.error;
+    if (attachment.kind !== SurfaceAttachmentKind.ATTACHED) return true;
     const visible = attachment.visible;
-    entry.attachment = { kind: "cleaning", visible };
+    entry.attachment = { kind: SurfaceAttachmentKind.CLEANING, visible };
     try {
       dropPresenter(visible);
       visible.context.transferFromImageBitmap(null);
       visible.retained = false;
-      entry.attachment = { kind: "pending" };
+      entry.attachment = { kind: SurfaceAttachmentKind.PENDING };
       return true;
     } catch (error) {
-      entry.attachment = { kind: "retained", visible, error };
+      entry.attachment = { kind: SurfaceAttachmentKind.RETAINED, visible, error };
       throw error;
     }
   }
@@ -185,14 +208,18 @@ export class GpuSurfaces {
   }
   get active(): boolean {
     for (const entry of this.#entries.values())
-      if (entry.attachment.kind === "attaching" || entry.attachment.kind === "cleaning")
+      if (
+        entry.attachment.kind === SurfaceAttachmentKind.ATTACHING ||
+        entry.attachment.kind === SurfaceAttachmentKind.CLEANING
+      )
         return true;
     return false;
   }
   get failures(): unknown[] {
     const failures: unknown[] = [];
     for (const entry of this.#entries.values())
-      if (entry.attachment.kind === "retained") failures.push(entry.attachment.error);
+      if (entry.attachment.kind === SurfaceAttachmentKind.RETAINED)
+        failures.push(entry.attachment.error);
     return failures;
   }
   snapshot() {

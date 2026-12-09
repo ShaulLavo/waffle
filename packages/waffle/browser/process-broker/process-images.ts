@@ -92,8 +92,8 @@ import {
 } from "./native-consumers.js";
 import type {
   BrowserProcessBrokerOptions,
-  MemoryGroupLaunch,
-  OwnerImageExtra,
+  ImageHost,
+  ImageLaunch,
   ParkKernelHold,
   ProcessController,
   StagedSuccessor,
@@ -103,6 +103,8 @@ import type {
 import { START_PROGRESS_INITIAL } from "../worker/memory.js";
 import { WorkerMessageType } from "../worker/message-types.js";
 import { ExecutionKind, type ResolvedExecutable } from "../../proc/registry.js";
+import { ImagePhase } from "../../proc/table.js";
+import { GroupIntent } from "./group-membership.js";
 
 interface RuntimeChild {
   readonly generation: number;
@@ -185,72 +187,6 @@ function workerGuestPlan(options: WorkerLaunchOptions): ProcessGuestPlan {
   if (options.memoryGroup) return { kind: "declared", memories: options.memories ?? [] };
   if (memories) return { kind: "declared", memories: memories.concat(options.memories ?? []) };
   return { kind: "undeclared" };
-}
-
-interface ImageLaunch {
-  readonly pending?: {
-    readonly start: ProcessStartRecord;
-    readonly acquired: Promise<void>;
-    readonly settled: Promise<void>;
-    readonly acquiring: boolean;
-  };
-}
-
-export interface ImageControllerBindings {
-  readonly controller?: ProcessController;
-  readonly controllerQuiet: boolean;
-  readonly revokeController?: () => void;
-  readonly capturedControllerStop?: () => void | Promise<void>;
-  readonly controllerNativeStop?: NativeStopHandle;
-  readonly controllerNativeReturn?: NativeReturnFollowers;
-  readonly fence?: Promise<void>;
-  readonly controllerStopping?: {
-    readonly pending: Promise<void>;
-    readonly controllerStop: boolean;
-  };
-}
-
-interface ImageHost {
-  suspended(): boolean;
-  /** Register this image with the process owner; undefined when its root has no owner. */
-  processOwnerImage(
-    transport: WorkerProcessTransport,
-    filesystem: FilesystemIdentity,
-    extra?: OwnerImageExtra,
-  ): { readonly key: number; readonly channel: ProcessOwnerChannel } | undefined;
-  retireProcessOwnerImage(key: number): void;
-  /** The launched image's Worker stop settled (terminate returned); close its attachment join. */
-  processOwnerImageStopSettled(key: number): void;
-  /** A launched image's exit proof settled (`true`: unmapped, `false`: unproven). */
-  processOwnerImageStopped(key: number, unmapped: boolean): void;
-  processOwnerGroupMemberStopped(key: number): void;
-  /** What its Worker's terminate waits for on the image's attachment port. */
-  processOwnerImageDrain(key: number, fenced: () => boolean): StopDrain;
-  launchState(context: ProcessContext): ImageLaunch;
-  nativeReturn(pid: number): (() => void) | undefined;
-  takeController(pid: number): ImageControllerBindings;
-  forgetController(pid: number): void;
-  neverConstructed(error: object, pid: number): void;
-  admitGroupMember(
-    pid: number,
-    transport: WorkerProcessTransport,
-    join: MemoryGroupLaunch,
-    ticket: Headroom | null,
-  ): MemberLease;
-  acknowledgeReplacement(pid: number, generation: number): Promise<void> | undefined;
-  checkGroupIntents(pid: number, directory: string, buffer: SharedArrayBuffer): void;
-  collect(pid: number): void;
-  closeObservation(pid: number): void;
-  failObservation(pid: number, error: unknown): void;
-  finalizeProcess(pid: number): Promise<void>;
-  retireController(pid: number, controller: ProcessController | undefined): void;
-  quiesceProcess(pid: number): void | Promise<void>;
-  signalStop(pid: number): void;
-  watch(): void;
-  report(error: unknown): void;
-  runtimeMessage(message: WorkerProcessMessage, pid: number): Promise<void>;
-  rejectRuntimeMessage(message: WorkerProcessMessage, pid: number): void;
-  revokeExecAccess(pid: number, directory: string, generation: number): void;
 }
 
 /** Owns each incarnation from local acquisition through its exact physical stop. */
@@ -519,7 +455,7 @@ export class ProcessImages {
         this.currentChild(child) &&
         !this.host.suspended() &&
         !isRevoked(child.filesystem) &&
-        this.options.table.get(pid)?.image.phase === "current",
+        this.options.table.get(pid)?.image.phase === ImagePhase.CURRENT,
       hostPrograms: child.transport.hostPrograms,
       filesystemPid: child.filesystem.pid,
     };
@@ -575,10 +511,10 @@ export class ProcessImages {
     return !!child.launch.pending?.acquiring;
   }
 
-  groupIntent(pid: number): "pending" | "current" | undefined {
+  groupIntent(pid: number): GroupIntent | undefined {
     const child = this.children.get(pid);
-    if (child?.launch.pending) return "pending";
-    if (child && this.currentChild(child) && !child.failed) return "current";
+    if (child?.launch.pending) return GroupIntent.PENDING;
+    if (child && this.currentChild(child) && !child.failed) return GroupIntent.CURRENT;
   }
 
   quiesceFinal(pid: number): void | Promise<void> {
@@ -1179,7 +1115,7 @@ export class ProcessImages {
       return;
     }
     if (data.type === WorkerMessageType.CLEANUP_ERROR) {
-      if (this.options.table.get(context.pid)?.image.phase === "retiring") {
+      if (this.options.table.get(context.pid)?.image.phase === ImagePhase.RETIRING) {
         child.failed = true;
         context.fail(new Error(`Worker replacement cleanup: ${data.message}`));
         return;
@@ -1360,7 +1296,7 @@ export class ProcessImages {
     return (
       this.children.get(child.context.pid) === child &&
       image?.generation === child.generation &&
-      (image.phase === "current" || image.phase === "retiring")
+      (image.phase === ImagePhase.CURRENT || image.phase === ImagePhase.RETIRING)
     );
   }
   canExec(transport: WorkerProcessTransport): boolean {
@@ -1376,7 +1312,7 @@ export class ProcessImages {
       !this.owners.rootDirectories.transportFor(transport.pid) &&
       !this.owners.rootDirectories.reserved(transport.pid) &&
       !this.owners.rootDirectories.hasAllocation(transport.pid) &&
-      this.options.table.get(transport.pid)?.image.phase === "current" &&
+      this.options.table.get(transport.pid)?.image.phase === ImagePhase.CURRENT &&
       child.generation === transport.generation &&
       !this.options.table.get(transport.pid)?.image.request?.worker &&
       workerProcessDirectoryId(child.transport) === workerProcessDirectoryId(transport)
@@ -1394,7 +1330,8 @@ export class ProcessImages {
     const admission = workerProcessState(child.transport).imageAdmission;
     if (controlCas(admission, 0, generation, -generation) !== generation)
       throw new ProcessError(ProcessErrno.NOTSUP, "replacement source image admission is closed");
-    const current = () => this.options.table.get(pid)?.image === image && image.phase === "current";
+    const current = () =>
+      this.options.table.get(pid)?.image === image && image.phase === ImagePhase.CURRENT;
     let membership: { rollback(): void } | undefined;
     const rollback = () => {
       if (!current()) return;

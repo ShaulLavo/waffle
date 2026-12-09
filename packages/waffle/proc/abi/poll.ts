@@ -3,6 +3,7 @@ import {
   dataViewGetBigUint64,
   dataViewGetUint32,
   isSharedArrayBuffer,
+  objectFreeze,
   SetConstructor,
   setAdd,
   setHas,
@@ -22,6 +23,10 @@ import type { FileSystem } from "../../core/filesystem.js";
 import { ProcessErrno } from "../types.js";
 import type { ProcessService } from "../abi.js";
 import { NodeKinds } from "../../core/node-kinds.js";
+
+/** What a poll subscription waits on in the filesystem: a pending I/O, a ready file, or nothing. */
+export const PollFilesystemWait = objectFreeze({ PENDING: "pending", FILE: "file", NONE: "none" });
+export type PollFilesystemWait = (typeof PollFilesystemWait)[keyof typeof PollFilesystemWait];
 
 export const PollKind = {
   FD_READ: 0,
@@ -138,7 +143,7 @@ export function pollRestartClass(
 export interface PollScanCallbacks {
   checkFatal(): void;
   readiness(sub: Subscription, timeout: number): Readiness | null;
-  pollFilesystemWait(sub: Subscription): "pending" | "file" | "none";
+  pollFilesystemWait(sub: Subscription): PollFilesystemWait;
 }
 
 export function scanPollSubscriptions(
@@ -171,8 +176,8 @@ export function scanPollSubscriptions(
     }
     if (!hasFsSignal) continue;
     const fsWait = callbacks.pollFilesystemWait(sub);
-    if (fsWait === "none") allFs = false;
-    else if (fsWait === "pending") {
+    if (fsWait === PollFilesystemWait.NONE) allFs = false;
+    else if (fsWait === PollFilesystemWait.PENDING) {
       waitOnFs = true;
       sawFile = true;
     } else sawFile = true;

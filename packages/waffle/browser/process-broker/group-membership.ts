@@ -27,6 +27,11 @@ import { GroupAdmission } from "./group-admission.js";
 import { observationKey, type NativeStopHandle } from "./native-consumers.js";
 import type { RootDirectories } from "./root-directories.js";
 import { ExecutionKind } from "../../proc/registry.js";
+import { objectFreeze } from "../../proc/intrinsics/core.js";
+
+/** Whether a process is a not-yet-committed fork child or a live group member. */
+export const GroupIntent = objectFreeze({ PENDING: "pending", CURRENT: "current" });
+export type GroupIntent = (typeof GroupIntent)[keyof typeof GroupIntent];
 
 interface GroupHost {
   suspended(): boolean;
@@ -40,7 +45,7 @@ interface GroupHost {
   }>;
   hasPendingLaunch(pid: number): boolean;
   groupAcquisition(pid: number, key: string): boolean | undefined;
-  groupIntent(pid: number): "pending" | "current" | undefined;
+  groupIntent(pid: number): GroupIntent | undefined;
   acquiredProcess(pid: number): string | undefined;
   report(error: unknown): void;
 }
@@ -256,12 +261,12 @@ export class GroupMembership {
         );
       if (this.rootDirectories.transportFor(state.pid)) continue;
       const intent = this.host.groupIntent(state.pid);
-      if (intent === "pending")
+      if (intent === GroupIntent.PENDING)
         throw new ProcessError(
           ProcessErrno.NOTSUP,
           "same-directory adapter acquisition is unresolved",
         );
-      if (intent === "current") continue;
+      if (intent === GroupIntent.CURRENT) continue;
       const image = this.options.table.get(state.pid)?.image;
       if (image?.execution?.kind === ExecutionKind.HOST) continue;
       if (controlLoad(state.confirmed) && this.host.acquiredProcess(state.pid) === undefined)

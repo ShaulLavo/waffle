@@ -52,7 +52,7 @@ import { requestSignalIfPresent, SignalDispatch } from "./process-broker/signal-
 import { CommandScopes } from "./process-broker/command-scopes.js";
 import { ExecStaging } from "./process-broker/exec-staging.js";
 import { ForkPrecommitCache } from "./process-broker/fork-precommit.js";
-import { ProcessImages, type ImageControllerBindings } from "./process-broker/process-images.js";
+import { ProcessImages } from "./process-broker/process-images.js";
 import { RootDirectories } from "./process-broker/root-directories.js";
 import { GroupMembership } from "./process-broker/group-membership.js";
 import { ReadyWorkerPool } from "./process-broker/worker-pool.js";
@@ -106,6 +106,7 @@ import {
 } from "./process-broker/native-consumers.js";
 import type {
   BrowserProcessBrokerOptions,
+  ImageControllerBindings,
   MemoryGroupLaunch,
   PendingLaunch,
   ProcessController,

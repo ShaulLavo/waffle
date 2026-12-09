@@ -22,6 +22,7 @@ import {
   setAdd,
 } from "./intrinsics.ts";
 import {
+  PollFilesystemWait,
   NOT_READY,
   parsePollSubscriptions,
   PollKind,
@@ -1402,14 +1403,19 @@ export class ProcessABI {
     }
     return resource.readiness();
   }
-  private pollFilesystemWait(sub: Subscription): "pending" | "file" | "none" {
+  private pollFilesystemWait(sub: Subscription): PollFilesystemWait {
     if (sub.kind === PollKind.FS_COMPLETION)
-      return this.options.service.filesystemReady ? "none" : "pending";
-    if (sub.kind !== PollKind.FD_READ && sub.kind !== PollKind.FD_WRITE) return "none";
+      return this.options.service.filesystemReady
+        ? PollFilesystemWait.NONE
+        : PollFilesystemWait.PENDING;
+    if (sub.kind !== PollKind.FD_READ && sub.kind !== PollKind.FD_WRITE)
+      return PollFilesystemWait.NONE;
     const resource = this.descriptor(sub.id, POLL).resource;
-    if (resource.kind !== NodeKinds.FILE) return "none";
+    if (resource.kind !== NodeKinds.FILE) return PollFilesystemWait.NONE;
     const fs: NonblockingFileSystem = this.options.fs;
-    return fs.ioPending?.(resource.handle, sub.kind === PollKind.FD_WRITE) ? "pending" : "file";
+    return fs.ioPending?.(resource.handle, sub.kind === PollKind.FD_WRITE)
+      ? PollFilesystemWait.PENDING
+      : PollFilesystemWait.FILE;
   }
   private poll(ptr: number, count: number, timeout: number, out: number): number {
     count >>>= 0;
