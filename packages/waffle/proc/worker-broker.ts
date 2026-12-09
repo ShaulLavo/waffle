@@ -1079,12 +1079,13 @@ export class WorkerProcessBroker {
       supervisor.reconcileCollectedJob(job.id);
     }
     for (const [pid, binding] of this.bindings) {
-      // Preset-outcome rows are published exclusively by `admitPresetOutcome` after owner confirmation.
-      if (binding.kind === "preset") continue;
       const record = supervisor.get(pid);
       try {
         const state = directoryState(bindingHandle(binding));
-        if (!record || record.result || this.heldJobs.has(record.job)) continue;
+        // Preset-outcome rows are published exclusively by `admitPresetOutcome` after owner confirmation,
+        // while still allowing the `catch` path below to reconcile records reaped by a guest.
+        if (binding.kind === "preset" || !record || record.result || this.heldJobs.has(record.job))
+          continue;
         observeSharedOutcome(supervisor, pid, state.signals);
       } catch (error) {
         if (!isCollectedProcess(error)) throw error;

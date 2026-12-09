@@ -1024,6 +1024,80 @@ describe("S2a: SIGCHLD, zero-window auto-reap, startup receipts, and canonical w
     ).toThrow(expect.objectContaining({ errno: ProcessErrno.CHILD }));
     expect(readSpawnStartReceipt(env.image.root, env.root.pid, child.pid)).toBe(0);
     expect(releaseSpawnStartReceipt(env.image.root, env.root.pid, child.pid)).toBe(0);
+
+    // 2. Confirmed non-auto-reaped preset child in an open job: guest waitid reaps its shared row,
+    // and broker.pump() removes the stale host record and binding without waiting for job collection.
+    expect(
+      serveGuestSignalDisposition(env.image, Signal.SIGCHLD, RuntimeSignalMode.DEFAULT).result,
+    ).toBe(0);
+    const openJobChild = spawnChildRow(env);
+    markStarted(openJobChild.state.signals.outcome);
+    claimOutcome(openJobChild.state.signals.outcome, { kind: "exited", code: 19 });
+    const confirmOpen = Promise.withResolvers<{
+      readonly pid: number;
+      readonly job: number;
+      readonly autoReaped: boolean;
+    }>();
+    const broker2 = new WorkerProcessBroker({
+      supervisor: async () => supervisor,
+      codec: {
+        export() {
+          throw new Error("unused");
+        },
+        import() {
+          throw new Error("unused");
+        },
+        discard() {},
+      },
+      confirmProcess() {
+        return confirmOpen.promise;
+      },
+    });
+    cleanups.push(() => broker2.dispose());
+    const pendingOpen = broker2.admitPresetOutcome(
+      openJobChild.handle,
+      { kind: "exited", code: 19, status: 19 },
+      openJobChild.handle.stamp,
+      () => {},
+      () => true,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const confirmedOpen = serveChildConfirmed(
+      env.image.root,
+      openJobChild.handle.slot,
+      openJobChild.pid,
+    );
+    expect(confirmedOpen.autoReaped).toBe(false);
+    confirmOpen.resolve({
+      pid: confirmedOpen.pid,
+      job: confirmedOpen.job,
+      autoReaped: false,
+    });
+    await pendingOpen;
+    expect(supervisor.get(openJobChild.pid)).toBeDefined();
+    expect(broker2.hasBinding(openJobChild.pid)).toBe(true);
+
+    // Guest consumes only the child row via waitid while the shared root job stays open.
+    expect(
+      waitIdDirectory(
+        env.root.directory,
+        env.root.pid,
+        WaitIdType.P_PID,
+        openJobChild.pid,
+        WaitIdOptions.WEXITED | WaitIdOptions.WNOHANG,
+        () => env.root.pid,
+        () => {},
+      ),
+    ).toEqual({
+      pid: openJobChild.pid,
+      code: SigchldCode.CLD_EXITED,
+      status: 19,
+      uid: 0,
+      signo: Signal.SIGCHLD,
+    });
+    broker2.pump();
+    expect(supervisor.get(openJobChild.pid)).toBeUndefined();
+    expect(broker2.hasBinding(openJobChild.pid)).toBe(false);
   });
 
   test("blocking host waitid uses bounded recheck for WSTOPPED/WCONTINUED and Infinity for WEXITED-only", () => {
