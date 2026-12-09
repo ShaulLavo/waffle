@@ -26,7 +26,7 @@ import { ProcessError, Signal } from "../packages/waffle/proc/types.ts";
 const EFAULT = 21;
 const EINTR = 27;
 const EINVAL = 28;
-const ENOSYS = 52;
+export const ENOSYS = 52;
 const ENOTTY = 59;
 const unsupported = () => ENOSYS;
 

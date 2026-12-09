@@ -4,11 +4,21 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { test } from "node:test";
 import { wasiBuildConfiguration, wasiSysrootCommand } from "./program-build-tools.ts";
-import { commandProcessImports } from "./program-wasi-command.ts";
+import { commandProcessImports, ENOSYS } from "./program-wasi-command.ts";
 
 const repoRoot = resolve(import.meta.dirname, "..");
 const recipe = { root: repoRoot, waffle: resolve(repoRoot, "packages/waffle") };
 const RUNTIME_PROC = "runtime_proc";
+// libc.a's alarm, setitimer and timer_* import these; no host timer can deliver their signal.
+const TIMER_IMPORTS = [
+  "itimer_get",
+  "itimer_set",
+  "timer_create",
+  "timer_settime",
+  "timer_gettime",
+  "timer_getoverrun",
+  "timer_delete",
+];
 
 test("the command harness answers every runtime_proc import libc.a and waffle-command-cwd.o can link", () => {
   const [command, args] = wasiSysrootCommand(recipe);
@@ -42,6 +52,12 @@ test("the command harness answers every runtime_proc import libc.a and waffle-co
       [],
       "runtime_proc imports a command can link but the harness does not answer",
     );
+    const timers = imports.filter((name) => TIMER_IMPORTS.includes(name));
+    assert.deepEqual(timers.toSorted(), TIMER_IMPORTS.toSorted(), "libc.a's timer imports");
+    for (const name of timers) {
+      const stub = Reflect.get(answered, name) as () => number;
+      assert.equal(stub(), -ENOSYS, `${name} must report ENOSYS so libc never thinks a timer is armed`);
+    }
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }

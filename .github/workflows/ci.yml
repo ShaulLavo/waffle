@@ -688,6 +688,9 @@ jobs:
             # that a sysroot pin or recipe change still links.
             python_link:
               - ".github/workflows/ci.yml"
+              - "package.json"
+              - "packages/python/package.json"
+              - "bun.lock"
               - ".github/actions/release-downloads/**"
               - ".github/actions/save-release-downloads/**"
               - ".github/actions/setup-tools/**"
