@@ -8,8 +8,9 @@
 - The kind and cell tables that guest JavaScript can reach in a Worker are frozen. A guest write, new key or delete on them now throws instead of changing what the runtime decides.
 - A fault inside the process owner's doorbell loop now restarts the loop on a later task. A fault that repeated on every scan used to recurse until the stack overflowed.
 - Under Node, `SharedFilesystem.dispose()` now settles. It could stay pending until the process exited, because the exit-lock grant that prompts the kernel's exit proof never arrives there; a host `terminate()` that returns a promise, as Node's `worker_threads` does, now prompts that check when it settles.
-- The pinned wasi-libc sysroot is now `waffle-v0.4.2`. Its `libc.a` defines `execve` and `getprotobyname`, which `waffle-v0.4.0` referenced or lacked, so programs such as CPython that need them link against the Waffle sysroot again.
+- The pinned wasi-libc is now `waffle-v0.4.2`, and one tag names both the `wasm32-wasip1` and `wasm32-wasip1-threads` sysroots. The exec functions now live only in the opt-in `waffle-process.o`, so `libc.a` no longer references an undefined `execve`, and `libc.a` now provides musl's netdb functions such as `getprotobyname`. Programs such as CPython link against the Waffle sysroot again.
 - `ProcessService.workerMemory()` keeps a stopped Worker's row until its exit proof releases the Worker's shared-memory reservations, so a missing row reliably means the reservation was released.
+- Disposing the runtime from a `launching` trace observer now cancels that launch: the launcher is never called. Before, the launch could continue after disposal. A `launching` event now marks the launch attempt rather than adapter entry.
 
 ## 0.0.176
 
