@@ -882,11 +882,11 @@ export class KernelSocketStream implements Stream {
   }
 
   write(chunks: readonly Uint8Array[]): number {
-    return this.writeWithFlags(chunks, 0);
+    return this.writeWithFlags(chunks, NET_MSG_NOSIGNAL);
   }
 
   tryWrite(chunks: readonly Uint8Array[]): number {
-    return this.writeWithFlags(chunks, NET_MSG_DONTWAIT);
+    return this.writeWithFlags(chunks, NET_MSG_DONTWAIT | NET_MSG_NOSIGNAL);
   }
 
   shutdown(how: number): number {

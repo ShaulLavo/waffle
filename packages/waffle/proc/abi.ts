@@ -38,7 +38,7 @@ import {
   type PollWakeRegistration,
 } from "./abi/poll.js";
 export type { PollSubscription, PollWakeRegistration };
-import { EINTR } from "../core/control/errno.js";
+import { EINTR, EPIPE } from "../core/control/errno.js";
 import { ExecutionUnwind } from "../core/unwind.js";
 import { ProcessReplaced, readExecCompletion, waitForExecAccess } from "./exec.js";
 import { type ControlCells, controlLoad, controlWait } from "./control.js";
@@ -244,6 +244,8 @@ export interface ProcessABIOptions {
   threadMember?: boolean;
   /** Per-image signal dispatcher for interruptible blocking imports and synchronous dispatch. */
   signalDispatcher?: SignalDispatcher;
+  /** Canonical `SIGPIPE` publisher invoked on broken pipe/socket writes returning `-EPIPE`. */
+  raiseSigpipe?(): void;
   /** Optional worker liveness check wrapped around canonical signal handlers. */
   checkActive?(): void;
 }
@@ -1101,7 +1103,13 @@ export class ProcessABI {
     if (typedArrayLength(bytes) === 0) return 0;
     if (resource.kind === "file") return this.fileIO(write, resource, bytes);
     const stream: NonblockingStream = resource;
-    if (write && stream.tryWrite) return stream.tryWrite([bytes]);
+    if (write && stream.tryWrite) {
+      const result = stream.tryWrite([bytes]);
+      if (result === -EPIPE && (stream.kind === "pipe" || stream.kind === "socket")) {
+        this.options.raiseSigpipe?.();
+      }
+      return result;
+    }
     if (!write && stream.tryRead) return stream.tryRead([bytes]);
     // readiness describes availability, not whether read/write may enter a blocking callback.
     // A terminal backed only by preview1 stdin must opt into the immediate I/O contract.

@@ -51,10 +51,7 @@ impl<F: Fn(&str, &str) -> Result<bool, i32>> Lookup<'_, F> {
             .filter(|part| !part.is_empty() && *part != ".")
             .collect::<Vec<_>>()
             .join("/");
-        writeln!(output, "/{display}").map_err(|error| match error.kind() {
-            std::io::ErrorKind::BrokenPipe => 141,
-            _ => 1,
-        })?;
+        writeln!(output, "/{display}").map_err(|_| 1)?;
         Ok(true)
     }
 

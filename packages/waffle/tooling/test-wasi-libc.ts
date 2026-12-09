@@ -32,6 +32,7 @@ import {
   runOwned,
   startOwned,
 } from "../scripts/owned-command.ts";
+import { buildSignalFixtures } from "../tests/signal-libc-tooling.ts";
 import {
   buildForkFixtures,
   forkCachedArtifacts,
@@ -303,6 +304,7 @@ const sjljFixture = "libc-sjlj";
 const sjljLegacyArtifact = `${sjljFixture}-legacy.wasm`;
 const s1bSignalFixture = "s1b-signal-dispatch";
 const s2aSignalFixture = "s2a-sigchld-waitid";
+const s2bSignalFixture = "s2b-sigpipe";
 
 const preopenVariants = [
   ["patched", false],
@@ -491,7 +493,22 @@ async function buildFixtures(): Promise<void> {
     () => proveCommandStaging(sysroot, commandCwdObject),
     () => buildNativeComparedFixtures(sysroot, commandCwdObject),
     () => buildSplitLtoSjljFixtures(sysroot),
-    () => buildSignalFixtures(sysroot, commandCwdObject),
+    () =>
+      buildSignalFixtures(
+        {
+          repo,
+          root,
+          sdk,
+          s1bSignalFixture,
+          s2aSignalFixture,
+          s2bSignalFixture,
+          run,
+          capture,
+          assertCompleted,
+        },
+        sysroot,
+        commandCwdObject,
+      ),
   ];
   // Synchronize any rustup toolchain auto-install once before parallel rustc tasks run.
   await run([process.env.RUSTC ?? "rustc", "--version"]);
@@ -1101,6 +1118,7 @@ async function runNativeComparedOracles(): Promise<void> {
     sjljFixture,
     s1bSignalFixture,
     s2aSignalFixture,
+    s2bSignalFixture,
   ]);
   for (const name of compared) {
     const expected = readFileSync(join(repo, `tests/fixtures/${name}.expected`), "utf8");
@@ -1117,6 +1135,7 @@ async function runLibcFixtureBrowserRunner(): Promise<void> {
     sjljFixture,
     s1bSignalFixture,
     s2aSignalFixture,
+    s2bSignalFixture,
   ]);
   await run(
     ["bun", join(repo, "tests/libc-fixture-browser-runner.ts")].concat(
@@ -1126,91 +1145,6 @@ async function runLibcFixtureBrowserRunner(): Promise<void> {
     ),
     { ...process.env, WAFFLE_LIBC_FIXTURES: fixtures, WASI_LIBC_SCRATCH_ROOT: scratch },
   );
-}
-
-// The signal guest links libc's signal calls; the abort guest calls abort alone, once as a
-// stock link and once as a Waffle command. A guest still built for the old emulation, with
-// `-D_WASI_EMULATED_SIGNAL -lwasi-emulated-signal`, links the same libc.a implementations: the
-// define changes nothing and the archive is empty.
-async function buildSignalFixtures(sysroot: string, commandCwdObject: string): Promise<void> {
-  const clang = [
-    join(sdk, "bin/clang"),
-    "--target=wasm32-wasip1",
-    `--sysroot=${sysroot}`,
-    "-O2",
-    "-Wl,--max-memory=268435456",
-  ];
-  const source = join(repo, "tests/fixtures/signal-guest.c");
-  // Same basename: the linker records the output's name in the name section.
-  const emulated = join(root, "emulated/signal-guest.wasm");
-  mkdirSync(join(root, "emulated"));
-  await run(clang.concat([source, "-o", join(root, "signal-guest.wasm")]));
-  await run(
-    clang.concat(["-D_WASI_EMULATED_SIGNAL", source, "-lwasi-emulated-signal", "-o", emulated]),
-  );
-  assert.deepEqual(
-    readFileSync(emulated),
-    readFileSync(join(root, "signal-guest.wasm")),
-    "-D_WASI_EMULATED_SIGNAL -lwasi-emulated-signal changed the signal guest",
-  );
-  const archive = join(sysroot, "lib/wasm32-wasip1/libwasi-emulated-signal.a");
-  const symbols = await capture([join(sdk, "bin/llvm-nm"), "--format=just-symbols", archive]);
-  assertCompleted(symbols);
-  const defined = symbols.stdout.split("\n").filter((line) => line && !line.endsWith(":"));
-  assert.deepEqual(defined, [], `${archive} must stay empty`);
-  await run(
-    clang.concat([
-      join(repo, "tests/fixtures/abort-guest.c"),
-      "-o",
-      join(root, "abort-guest.wasm"),
-    ]),
-  );
-  await run(
-    clang.concat([
-      join(repo, "tests/fixtures/abort-guest.c"),
-      commandCwdObject,
-      "-o",
-      join(root, "abort-command.wasm"),
-    ]),
-  );
-  const processObject = join(sysroot, "lib/wasm32-wasip1/waffle-process.o");
-  const socketsObject = join(sysroot, "lib/wasm32-wasip1/waffle-sockets.o");
-  const s1bSource = join(repo, `tests/fixtures/${s1bSignalFixture}.c`);
-  await run(
-    clang.concat(
-      ["-Wall", "-Werror"],
-      wasiSjljCompileFlags,
-      [s1bSource, commandCwdObject, processObject, socketsObject],
-      wasiSjljLinkFlags,
-      ["-o", join(root, `${s1bSignalFixture}.wasm`)],
-    ),
-  );
-  await run([
-    process.env.CC ?? "cc",
-    "-O2",
-    "-Wall",
-    "-Werror",
-    s1bSource,
-    "-o",
-    join(root, `${s1bSignalFixture}-native`),
-  ]);
-  const s2aSource = join(repo, `tests/fixtures/${s2aSignalFixture}.c`);
-  await run(
-    clang.concat(
-      ["-Wall", "-Werror"],
-      [s2aSource, commandCwdObject, processObject],
-      ["-o", join(root, `${s2aSignalFixture}.wasm`)],
-    ),
-  );
-  await run([
-    process.env.CC ?? "cc",
-    "-O2",
-    "-Wall",
-    "-Werror",
-    s2aSource,
-    "-o",
-    join(root, `${s2aSignalFixture}-native`),
-  ]);
 }
 
 // The same source natively on Linux states the semantics the Waffle runs must match. The spawn
@@ -1500,6 +1434,10 @@ async function runSetupPhase(): Promise<void> {
         wasmPath: join(fixtures, `${s2aSignalFixture}.wasm`),
       },
       {
+        routeId: "waffle-s2b-sigpipe",
+        wasmPath: join(fixtures, `${s2bSignalFixture}.wasm`),
+      },
+      {
         routeId: "waffle-libc-sockets-stock-control",
         wasmPath: join(fixtures, "libc-sockets-stock.wasm"),
       },
@@ -1571,6 +1509,7 @@ async function runMain(): Promise<void> {
     sjljLegacyArtifact,
   ].concat(
     forkCachedArtifacts,
+    [`${s2bSignalFixture}-native`],
     (nativeComparedFixtures as readonly string[])
       .concat([sjljFixture, s1bSignalFixture, s2aSignalFixture])
       .flatMap((name) => [`${name}.wasm`, `${name}-native`]),

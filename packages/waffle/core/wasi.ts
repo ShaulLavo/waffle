@@ -83,6 +83,7 @@ import {
   ENOTDIR,
   ENOTSOCK,
   ENOTSUP,
+  EPIPE,
   ESPIPE,
   FT_CHAR,
   FT_DIR,
@@ -133,6 +134,13 @@ import {
 } from "./wasi/paths.js";
 
 export type { WasiOptions } from "./wasi/constants.js";
+
+function hasNonEmptyChunks(chunks: readonly Uint8Array[]): boolean {
+  for (let i = 0; i < chunks.length; i++) {
+    if (chunks[i]!.length > 0) return true;
+  }
+  return false;
+}
 
 const SEEK_WHENCE = ["set", "current", "end"] as const;
 
@@ -611,6 +619,21 @@ export class Wasi {
   private interruptPending(): boolean {
     if (this.opts.interruptPending) return this.opts.interruptPending();
     return this.opts.interrupt !== undefined && controlLoad(this.opts.interrupt, 0) !== 0;
+  }
+
+  private finishStreamWrite(
+    resource: Stream,
+    chunks: readonly Uint8Array[],
+    result: number,
+  ): number {
+    if (
+      result === -EPIPE &&
+      (resource.kind === "pipe" || resource.kind === "socket") &&
+      hasNonEmptyChunks(chunks)
+    ) {
+      this.opts.raiseSigpipe?.();
+    }
+    return result;
   }
 
   private runInterruptibleIo(op: () => number, outPtr: number): number {
@@ -1128,16 +1151,24 @@ export class Wasi {
           }
           if (resource.kind === "socket") {
             return this.runSocketIo(iovs, count, nwrittenPtr, (chunks) =>
-              (resource.fdflags ?? 0) & FDFLAG_NONBLOCK
-                ? (resource.tryWrite?.(chunks) ?? -ENOTSUP)
-                : resource.write(chunks),
+              this.finishStreamWrite(
+                resource,
+                chunks,
+                (resource.fdflags ?? 0) & FDFLAG_NONBLOCK
+                  ? (resource.tryWrite?.(chunks) ?? -ENOTSUP)
+                  : resource.write(chunks),
+              ),
             );
           }
           return this.runInterruptibleIo(() => {
             const chunks = this.iovecs(iovs, count);
-            return (resource.fdflags ?? 0) & FDFLAG_NONBLOCK
-              ? (resource.tryWrite?.(chunks) ?? -ENOTSUP)
-              : resource.write(chunks);
+            return this.finishStreamWrite(
+              resource,
+              chunks,
+              (resource.fdflags ?? 0) & FDFLAG_NONBLOCK
+                ? (resource.tryWrite?.(chunks) ?? -ENOTSUP)
+                : resource.write(chunks),
+            );
           }, nwrittenPtr);
         },
       ),
@@ -1319,9 +1350,13 @@ export class Wasi {
           return this.socketCall(fd, RIGHT_FD_WRITE, (socket) => {
             if (_flags !== 0) return ENOTSUP;
             return this.runSocketIo(siData, siLen, retPtr, (chunks) =>
-              (socket.fdflags ?? 0) & FDFLAG_NONBLOCK
-                ? socket.tryWrite!(chunks)
-                : socket.write(chunks),
+              this.finishStreamWrite(
+                socket,
+                chunks,
+                (socket.fdflags ?? 0) & FDFLAG_NONBLOCK
+                  ? socket.tryWrite!(chunks)
+                  : socket.write(chunks),
+              ),
             );
           });
         if (!this.hostCall || siLen !== 5) return ENOTSUP;

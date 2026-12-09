@@ -297,16 +297,17 @@ function initWorker(msg: SocketWorkerInit): void {
     else if (res === "not-equal") Atomics.add(waitStats, 2, 1);
     else Atomics.add(waitStats, 3, 1);
   };
+  const raiseSigpipe = () => {
+    sigpipeCount.value++;
+    if (isThreadMember || !signals) return;
+    requestSignal(signals, Signal.SIGPIPE);
+  };
   const client = new KernelSocketClient({
     connection: msg.socketLane,
     ...(park ? { park } : {}),
     checkActive,
     interruptPending,
-    raiseSigpipe: () => {
-      sigpipeCount.value++;
-      if (isThreadMember || !signals) return;
-      requestSignal(signals, Signal.SIGPIPE);
-    },
+    raiseSigpipe,
     ...(signalDispatcher ? { signalDispatcher } : {}),
   });
 
@@ -319,6 +320,7 @@ function initWorker(msg: SocketWorkerInit): void {
     stderr: () => {},
     sleep: () => {},
     checkActive,
+    raiseSigpipe,
     ...(park ? { park } : {}),
     ...(signals ? { interrupt: signals.interrupt, interruptPending } : {}),
     wait: (word, expected, ms) => {

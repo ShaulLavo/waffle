@@ -139,6 +139,6 @@ fn output_failure_is_not_a_successful_lookup() {
     };
     assert_eq!(
         lookup.run(&["tool".into()], &mut BrokenPipe, &mut Vec::new()),
-        141
+        1
     );
 }

@@ -32,6 +32,7 @@ const forkVerifiedArtifacts: readonly string[] = [
   "libc-fork-start-command.wasm",
   "libc-fork-single-opt.wasm",
   "s1b-fork-sendmsg.wasm",
+  "s2b-sigpipe.wasm",
 ];
 
 export const forkCachedArtifacts = forkVerifiedArtifacts.concat([
@@ -202,6 +203,21 @@ export async function buildForkFixtures(
       wasiSjljLinkFlags,
       linkMem,
       ["-o", join(ctx.root, "s1b-fork-sendmsg.wasm")],
+    ),
+  );
+
+  const s2bSigpipeSource = join(ctx.repo, "tests/fixtures/s2b-sigpipe.c");
+  await ctx.run(
+    [clang].concat(
+      target,
+      strictFork,
+      wasiSjljCompileFlags,
+      ["-O2", s2bSigpipeSource],
+      s2qObjects,
+      [socketsObject],
+      wasiSjljLinkFlags,
+      linkMem,
+      ["-o", join(ctx.root, "s2b-sigpipe.wasm")],
     ),
   );
 

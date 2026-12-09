@@ -182,7 +182,6 @@ pub enum IoError {
 impl IoError {
     pub fn status(&self) -> i32 {
         match self {
-            Self::BrokenPipe => 141,
             Self::Cancelled => 130,
             _ => 1,
         }

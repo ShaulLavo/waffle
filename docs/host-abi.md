@@ -2178,8 +2178,10 @@ Options (`getsockopt`/`setsockopt`) support `SOL_SOCKET` (`1`: read-only `SO_TYP
 `SO_REUSEADDR` `2`, `SO_SNDBUF` `7`, `SO_RCVBUF` `8`, `SO_KEEPALIVE` `9`, `SO_LINGER` `13`,
 `SO_RCVTIMEO` `20`, `SO_SNDTIMEO` `21`), `SOL_TCP` (`6`: `TCP_NODELAY` `1`), and `SOL_IPV6` (`41`:
 `IPV6_V6ONLY` `26`). Blocking `recv`/`send`/`connect`/`accept4` park directly on the lane's
-non-recycled `NET_WORD_PARK` word with cancel-before-effect signal handling, and `send` or socket
-`fd_write` receiving `EPIPE` without `MSG_NOSIGNAL` raises mask-aware `SIGPIPE` on the main thread.
+non-recycled `NET_WORD_PARK` word with cancel-before-effect signal handling. Non-empty broken pipe
+or socket writes through `Wasi.fd_write`, `Wasi.sock_send`, `runtime_proc.write`, and
+`runtime_net.send` without `MSG_NOSIGNAL` raise mask-aware `SIGPIPE` on the main thread (and are
+discarded on non-main threads and host diagnostic writes).
 
 ## Fork (Phase 1)
 
