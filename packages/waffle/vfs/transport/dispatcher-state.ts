@@ -1,6 +1,7 @@
 import { Errno, VfsErrnoError } from "../errno.js";
 import type { CallerContext, OpenOptions } from "../types.js";
 import type { AuthorityServer } from "./authority-lane.js";
+import { loadGrantRequirements, type GrantRequirement } from "./grant-requirements.js";
 import {
   AUTHORITY_INCARNATION_MAX,
   DoorbellState,
@@ -10,11 +11,6 @@ import {
   VfsOpcode,
   WORD_ARG0_HI,
   WORD_ARG0_LO,
-  WORD_GRANT_RIGHT_FD,
-  WORD_GRANT_RIGHT_HI,
-  WORD_GRANT_RIGHT_INCARNATION,
-  WORD_GRANT_RIGHT_LO,
-  GRANT_RIGHT_NONE,
   WORD_ARG1_HI,
   WORD_ARG1_LO,
   WORD_ARG2_HI,
@@ -53,25 +49,8 @@ export interface RequestSnapshot {
   readonly auxLen: number;
   readonly payload: Uint8Array;
   readonly caller: CallerContext;
-  /** The WASI right the request runs under, when it names one (`WORD_GRANT_RIGHT_*`). */
-  readonly grantRight?: GrantRightRequirement;
-}
-
-/** A WASI right that slot `fd` (at `incarnation`, `0`: any) must hold for a request to run. */
-interface GrantRightRequirement {
-  readonly fd: number;
-  readonly incarnation: number;
-  readonly right: bigint;
-}
-
-function grantRightOf(ctrl: Int32Array): GrantRightRequirement | undefined {
-  const right = loadU64(ctrl, WORD_GRANT_RIGHT_LO, WORD_GRANT_RIGHT_HI);
-  if (right === GRANT_RIGHT_NONE) return undefined;
-  return {
-    fd: Atomics.load(ctrl, WORD_GRANT_RIGHT_FD),
-    incarnation: Atomics.load(ctrl, WORD_GRANT_RIGHT_INCARNATION) >>> 0,
-    right,
-  };
+  /** The WASI rights the request runs under (`WORD_GRANT_REQUIREMENTS`). */
+  readonly grantRequirements: readonly GrantRequirement[];
 }
 
 export interface AttachedLaneState {
@@ -195,7 +174,7 @@ export function snapshotArgs(view: LaneView, caller: CallerContext): RequestSnap
     // Write/pwrite synchronously snapshot frame 1 into their reserved scratch buffer before any await!
     payload: isWriteOp ? EMPTY_PAYLOAD : view.payload.slice(0, copyLen),
     caller,
-    grantRight: grantRightOf(ctrl),
+    grantRequirements: loadGrantRequirements(ctrl),
   };
 }
 

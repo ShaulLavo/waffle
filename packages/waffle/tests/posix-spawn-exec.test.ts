@@ -3825,7 +3825,7 @@ describe("S1c Round 4 & Round 5 review coverage (ordered alias export, deferred 
         getCloexec: () => false,
         setCloexec: () => 0,
         flagStep: () => undefined,
-        withGrantRight: (_handle, _right, run) => run(),
+        withGrantRights: (_checks, run) => run(),
         describeGrant: () => -8,
         narrowGrant: () => -8,
       });

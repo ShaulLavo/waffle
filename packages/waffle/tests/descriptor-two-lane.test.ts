@@ -1,15 +1,24 @@
 import { expect, test } from "bun:test";
 import { SharedFilesystem } from "../browser/shared-fs.js";
 import { descriptorKernelFd } from "../core/descriptors.js";
-import { FDFLAG_NONBLOCK } from "../core/fd-flags.js";
+import { FDFLAG_APPEND, FDFLAG_NONBLOCK } from "../core/fd-flags.js";
+import { openInode } from "../core/fd-reopen.js";
+import { FilesystemError } from "../core/filesystem.js";
 import { encodePathBytes } from "../core/path-bytes.js";
 import {
   RIGHTS_ALL,
   RIGHT_FD_FDSTAT_SET_FLAGS,
   RIGHT_FD_FILESTAT_GET,
   RIGHT_FD_READ,
+  RIGHT_FD_SEEK,
+  RIGHT_FD_TELL,
   RIGHT_FD_WRITE,
+  RIGHT_PATH_LINK_SOURCE,
+  RIGHT_PATH_LINK_TARGET,
   RIGHT_PATH_OPEN,
+  RIGHT_PATH_RENAME_SOURCE,
+  RIGHT_PATH_RENAME_TARGET,
+  RIGHT_PATH_UNLINK_FILE,
   RIGHT_POLL_FD_READWRITE,
 } from "../core/rights.js";
 import { Wasi } from "../core/wasi.js";
@@ -54,6 +63,10 @@ const FDSTAT_BASE = FDSTAT_OUT + 8;
 const FDSTAT_INHERITING = FDSTAT_OUT + 16;
 const FILESTAT_OUT = 256;
 const PATH_PTR = 512;
+const SECOND_PATH_PTR = 768;
+const SEEK_OUT = 896;
+const WHENCE_SET = 0;
+const WHENCE_CUR = 1;
 const FD_OUT = 1024;
 const PIN_TIMEOUT_MS = 10_000;
 const GATE_POLL_MS = 50;
@@ -69,6 +82,11 @@ const grantGuestModule = guestModule("wasi_snapshot_preview1", [
   },
   { name: "fd_close", parameters: ["i32"] },
   { name: "fd_fdstat_set_flags", parameters: ["i32", "i32"] },
+  { name: "fd_seek", parameters: ["i32", "i64", "i32", "i32"] },
+  { name: "path_create_directory", parameters: ["i32", "i32", "i32"] },
+  { name: "path_unlink_file", parameters: ["i32", "i32", "i32"] },
+  { name: "path_rename", parameters: ["i32", "i32", "i32", "i32", "i32", "i32"] },
+  { name: "path_link", parameters: ["i32", "i32", "i32", "i32", "i32", "i32", "i32"] },
 ]);
 
 interface Lane {
@@ -637,5 +655,213 @@ test("I1: B's pins racing A's close and dup2 never outlive a reclaimed endpoint"
       await waitForDrop(ctx.drops, 901 + round * 2);
     }
     expect(pinnedRounds).toBeGreaterThan(0);
+  });
+});
+
+/** Write `path` into `lane`'s memory at `ptr`; returns its byte length. */
+function putPath(lane: Lane, ptr: number, path: string): number {
+  const bytes = utf8.encode(path);
+  new Uint8Array(lane.memory.buffer, ptr, bytes.byteLength).set(bytes);
+  return bytes.byteLength;
+}
+
+function kernelFdOf(lane: Lane, fd: number): number {
+  return descriptorKernelFd(lane.wasi.descriptors.get(fd)!)!;
+}
+
+/**
+ * Have A drop `dropped` from slot `kernelFd`'s grant just before B's first `opcode` request
+ * reaches the kernel. The returned function restores B's client and reports whether A narrowed.
+ */
+function dropBeforeRequest(
+  a: Lane,
+  b: Lane,
+  opcode: number,
+  kernelFd: number,
+  dropped: bigint,
+): () => boolean {
+  const client = b.fs.client;
+  const invoke = client.invokeSync.bind(client);
+  let narrowed = false;
+  client.invokeSync = (op, ...rest) => {
+    if (op === opcode && !narrowed) {
+      narrowed = true;
+      const { grant } = describeSlot(a.fs.client, kernelFd);
+      narrowSlotGrant(a.fs.client, kernelFd, grant.base & ~dropped, grant.inheriting);
+    }
+    return invoke(op, ...rest);
+  };
+  return () => {
+    client.invokeSync = invoke;
+    return narrowed;
+  };
+}
+
+/** Whether `/file` can still be opened from `lane`'s root preopen. */
+function fileExists(lane: Lane, path: string): boolean {
+  return typeof lane.pathOpen(3, path, RIGHT_FD_READ, 0n) !== "number";
+}
+
+test("the kernel refuses an unlink whose directory right A drops just before B's UNLINK_AT", () => {
+  withSiblingLanes((a, b) => {
+    const len = putPath(b, PATH_PTR, "file");
+    const restore = dropBeforeRequest(
+      a,
+      b,
+      VfsOpcode.UNLINK_AT,
+      kernelFdOf(b, 3),
+      RIGHT_PATH_UNLINK_FILE,
+    );
+    expect(b.call("path_unlink_file", 3, PATH_PTR, len)).toBe(WASI_ENOTCAPABLE);
+    expect(restore()).toBe(true);
+    expect(fileExists(b, "file")).toBe(true);
+  });
+});
+
+test("the kernel checks fd_seek's right at SEEK, and a cursor read needs only fd_tell", () => {
+  withSiblingLanes((a, b) => {
+    const opened = b.pathOpen(3, "file", RIGHT_FD_READ | RIGHT_FD_SEEK | RIGHT_FD_TELL, 0n);
+    if (typeof opened === "number") throw new Error(`open failed: ${opened}`);
+    const kernelFd = kernelFdOf(b, opened.fd);
+    const client = b.fs.client;
+    const seek = client.seekSync.bind(client);
+    let narrowed = 0;
+    client.seekSync = (fd, ...rest) => {
+      if (fd === kernelFd && narrowed === 0) {
+        narrowed++;
+        narrowSlotGrant(a.fs.client, kernelFd, RIGHT_FD_READ | RIGHT_FD_TELL, 0n);
+      }
+      return seek(fd, ...rest);
+    };
+    try {
+      // A keeps fd_tell but drops fd_seek just before B's seek reaches the kernel.
+      expect(b.call("fd_seek", opened.fd, 1n, WHENCE_SET, SEEK_OUT)).toBe(WASI_ENOTCAPABLE);
+      expect(narrowed).toBe(1);
+      // Seeking by 0 from the cursor reads it, which fd_tell alone authorizes.
+      expect(b.call("fd_seek", opened.fd, 0n, WHENCE_CUR, SEEK_OUT)).toBe(0);
+      expect(new DataView(b.memory.buffer).getBigUint64(SEEK_OUT, true)).toBe(0n);
+    } finally {
+      client.seekSync = seek;
+    }
+  });
+});
+
+test("a cursor read keeps working when A drops fd_seek just before it, since fd_tell is held", () => {
+  withSiblingLanes((a, b) => {
+    const opened = b.pathOpen(3, "file", RIGHT_FD_READ | RIGHT_FD_SEEK | RIGHT_FD_TELL, 0n);
+    if (typeof opened === "number") throw new Error(`open failed: ${opened}`);
+    const kernelFd = kernelFdOf(b, opened.fd);
+    const client = b.fs.client;
+    const seek = client.seekSync.bind(client);
+    client.seekSync = (fd, ...rest) => {
+      client.seekSync = seek;
+      narrowSlotGrant(a.fs.client, kernelFd, RIGHT_FD_READ | RIGHT_FD_TELL, 0n);
+      return seek(fd, ...rest);
+    };
+    try {
+      expect(b.call("fd_seek", opened.fd, 0n, WHENCE_CUR, SEEK_OUT)).toBe(0);
+      expect(client.seekSync).toBe(seek);
+    } finally {
+      client.seekSync = seek;
+    }
+  });
+});
+
+/** A two-directory operation, the right each side needs, and the request that carries it. */
+const TWO_DIRECTORY_OPS = [
+  {
+    name: "path_rename",
+    opcode: VfsOpcode.RENAME_AT,
+    source: RIGHT_PATH_RENAME_SOURCE,
+    target: RIGHT_PATH_RENAME_TARGET,
+    call: (lane: Lane, dir: number, fromLen: number, toLen: number) =>
+      lane.call("path_rename", 3, PATH_PTR, fromLen, dir, SECOND_PATH_PTR, toLen),
+  },
+  {
+    name: "path_link",
+    opcode: VfsOpcode.LINK_AT,
+    source: RIGHT_PATH_LINK_SOURCE,
+    target: RIGHT_PATH_LINK_TARGET,
+    call: (lane: Lane, dir: number, fromLen: number, toLen: number) =>
+      lane.call("path_link", 3, 0, PATH_PTR, fromLen, dir, SECOND_PATH_PTR, toLen),
+  },
+] as const;
+
+for (const op of TWO_DIRECTORY_OPS) {
+  for (const side of ["source", "target"] as const) {
+    test(`the kernel refuses ${op.name} when A drops the ${side} directory's right just before it`, () => {
+      withSiblingLanes((a, b) => {
+        const dirLen = putPath(b, PATH_PTR, "dir");
+        expect(b.call("path_create_directory", 3, PATH_PTR, dirLen)).toBe(0);
+        const dir = b.pathOpen(3, "dir", RIGHTS_ALL, RIGHTS_ALL);
+        if (typeof dir === "number") throw new Error(`open failed: ${dir}`);
+        const fromLen = putPath(b, PATH_PTR, "file");
+        const toLen = putPath(b, SECOND_PATH_PTR, "moved");
+        const kernelFd = kernelFdOf(b, side === "source" ? 3 : dir.fd);
+        const restore = dropBeforeRequest(a, b, op.opcode, kernelFd, op[side]);
+        expect(op.call(b, dir.fd, fromLen, toLen)).toBe(WASI_ENOTCAPABLE);
+        expect(restore()).toBe(true);
+        expect(fileExists(b, "file")).toBe(true);
+        expect(fileExists(b, "dir/moved")).toBe(false);
+      });
+    });
+  }
+}
+
+test("slot bookkeeping inside a grant scope is not checked against the scope's right", () => {
+  withSiblingLanes((a, b) => {
+    const scoped = b.pathOpen(3, "file", RIGHT_FD_READ, 0n);
+    const other = b.pathOpen(3, "file", RIGHT_FD_READ | RIGHT_FD_FILESTAT_GET, 0n);
+    const closing = b.pathOpen(3, "file", RIGHT_FD_READ, 0n);
+    if (typeof scoped === "number" || typeof other === "number" || typeof closing === "number") {
+      throw new Error("open failed");
+    }
+    expect(b.fdstat(other.fd).errno).toBe(0);
+    // A narrows `other`, so B's next use of it describes the slot again.
+    narrowSlotGrant(a.fs.client, kernelFdOf(b, other.fd), RIGHT_FD_READ, 0n);
+    const closingKernelFd = kernelFdOf(b, closing.fd);
+    const entry = b.wasi.descriptors.get(scoped.fd)!;
+    // `scoped` lacks fd_write, so any request checked against the scope is refused.
+    b.wasi.descriptors.withGrantRight(entry, RIGHT_FD_WRITE, () => {
+      expect(b.fdstat(other.fd)).toEqual({ errno: 0, base: RIGHT_FD_READ, inheriting: 0n });
+      expect(b.call("fd_close", closing.fd)).toBe(0);
+    });
+    expect(b.fs.client.readSlot(closingKernelFd)).toBeUndefined();
+  });
+});
+
+test("a kernel-backed open without an authority directory is refused", () => {
+  withSiblingLanes((_a, b) => {
+    const opened = b.pathOpen(3, "file", RIGHT_FD_READ, 0n);
+    if (typeof opened === "number") throw new Error(`open failed: ${opened}`);
+    const file = b.wasi.descriptors.get(opened.fd)!.resource;
+    const root = b.wasi.descriptors.get(3)!.resource;
+    if (file.kind !== "file" || root.kind !== "directory") throw new Error("unexpected kinds");
+    const grant = { base: RIGHT_FD_READ, inheriting: 0n };
+    expect(() => openInode(b.wasi.descriptors, b.fs, file.handle, "file", 0, 0, grant)).toThrow(
+      new FilesystemError(WASI_ENOTCAPABLE),
+    );
+    const authorized = { ...grant, authority: root.handle };
+    expect(
+      openInode(b.wasi.descriptors, b.fs, file.handle, "file", 0, 0, authorized),
+    ).toBeGreaterThanOrEqual(0);
+  });
+});
+
+test("reopening a held file for a new grant keeps the intent's append flag", () => {
+  withSiblingLanes((_a, b) => {
+    const opened = b.pathOpen(3, "file", RIGHT_FD_READ | RIGHT_FD_WRITE, 0n);
+    if (typeof opened === "number") throw new Error(`open failed: ${opened}`);
+    const file = b.wasi.descriptors.get(opened.fd)!.resource;
+    const root = b.wasi.descriptors.get(3)!.resource;
+    if (file.kind !== "file" || root.kind !== "directory") throw new Error("unexpected kinds");
+    const grant = { base: RIGHT_FD_WRITE, inheriting: 0n, authority: root.handle };
+    const reopened = b.fs.retain(file.handle, { access: "write", append: true, grant });
+    try {
+      expect(reopened).not.toBe(file.handle);
+      expect((b.fs.getFileFlags(reopened) ?? 0) & FDFLAG_APPEND).toBe(FDFLAG_APPEND);
+    } finally {
+      b.fs.release(reopened);
+    }
   });
 });

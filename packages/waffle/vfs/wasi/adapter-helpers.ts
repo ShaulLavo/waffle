@@ -29,6 +29,7 @@ import { EBADF } from "../../core/control/errno.js";
 import { FD_FLAG_CLOEXEC, type GenerationStep, type SlotDescription } from "../kernel/ofd.js";
 import type { SharedSlotSnapshot } from "../kernel/slot-table.js";
 import type { VfsGuestClient } from "../transport/guest-client.js";
+import type { GrantRequirement } from "../transport/grant-requirements.js";
 import {
   describeSlot,
   dupSlot,
@@ -283,7 +284,7 @@ export function createVfsLockAdapter(
   return {
     flock: (handle, _ofdId, operation, control) => {
       const fd = requireOpenFd(handle);
-      if (fd === null) return 8;
+      if (fd === null) return EBADF;
       const mode = decodeFlockOp(operation);
       if (!mode) return 28;
       try {
@@ -295,7 +296,7 @@ export function createVfsLockAdapter(
     },
     setRangeLock: (handle, ofdId, _pid, range, blocking, control) => {
       const fd = requireOpenFd(handle);
-      if (fd === null) return 8;
+      if (fd === null) return EBADF;
       const type = decodeRangeLockType(range.type);
       if (!type) return 28;
       try {
@@ -315,7 +316,7 @@ export function createVfsLockAdapter(
     },
     getRangeLock: (handle, ofdId, range): FileLockConflict | number => {
       const fd = requireOpenFd(handle);
-      if (fd === null) return 8;
+      if (fd === null) return EBADF;
       const type = decodeRangeLockType(range.type);
       if (!type || type === "unlock") return 28;
       try {
@@ -445,10 +446,20 @@ export function createVfsDescriptorControl(
       const info = host.inspectOpenHandle(handle);
       return info ? bindingFor(handle, info.fd, info.slotIncarnation, info.description) : undefined;
     },
-    withGrantRight: (handle, right, run) => {
-      const info = host.inspectOpenHandle(handle);
-      if (!info) return run();
-      return client.withGrantRight(info.fd, info.slotIncarnation ?? 0, right, run);
+    withGrantRights: (checks, run) => {
+      let requirements: readonly GrantRequirement[] = [];
+      for (const { handle, right, anyOf } of checks) {
+        const info = host.inspectOpenHandle(handle);
+        if (!info) continue;
+        const incarnation = info.slotIncarnation ?? 0;
+        requirements = requirements.concat({
+          fd: info.fd,
+          incarnation,
+          right,
+          anyOf: anyOf === true,
+        });
+      }
+      return requirements.length === 0 ? run() : client.withGrantRights(requirements, run);
     },
     retainHandle: (handle) => host.retainOpenHandle(handle),
     releaseHandle: (handle) => host.releaseOpenHandle(handle),
@@ -534,7 +545,7 @@ export function createVfsDescriptorControl(
     },
     setCloexec: (handle, cloexec) => {
       const info = host.inspectOpenHandle(handle);
-      if (!info) return 8;
+      if (!info) return EBADF;
       try {
         const res = client.fcntlFdSync(
           info.fd,

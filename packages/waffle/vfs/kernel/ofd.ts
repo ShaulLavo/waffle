@@ -678,15 +678,16 @@ export class ProcessFdTable {
 
   /**
    * Refuse a request that runs under WASI `right` unless slot `fd` (still at `incarnation`, `0`:
-   * any) holds it in its exact grant: the request is authorized when it starts, not by the coarse
-   * `FD_RIGHT_*` bits its operation checks.
+   * any) holds it in its exact grant (every bit, or with `anyOf` at least one): the request is
+   * authorized when it starts, not by the coarse `FD_RIGHT_*` bits its operation checks.
    */
-  requireWasiRight(fd: number, incarnation: number, right: bigint): void {
+  requireWasiRight(fd: number, incarnation: number, right: bigint, anyOf = false): void {
     const entry = this.require(fd);
     if (incarnation !== 0 && entry.slotIncarnation !== incarnation) {
       throw new VfsErrnoError(Errno.EBADF, `Descriptor ${fd} was replaced`);
     }
-    if ((entry.grant.base & right) !== right) {
+    const held = entry.grant.base & right;
+    if (anyOf ? held === 0n : held !== right) {
       throw new VfsErrnoError(Errno.ENOTCAPABLE, `Descriptor ${fd} grant lacks the right`);
     }
   }

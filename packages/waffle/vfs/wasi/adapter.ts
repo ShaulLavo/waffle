@@ -42,6 +42,7 @@ import {
   decodeSlotReply,
   grantOpenFlag,
   grantOpenPayload,
+  NO_GRANT_AUTHORITY,
   type OpenGrantRequestWire,
   unpackGenerationStep,
 } from "../transport/slot-description.js";
@@ -420,6 +421,9 @@ export class VfsWasiFileSystem implements FileSystem {
       access: directory ? OpenAccess.READ : (intent?.access ?? OpenAccess.READ),
       directory,
       emptyPath: true,
+      append: intent?.append === true,
+      sync: intent?.sync === true,
+      nonblock: intent?.nonblock === true,
       grant,
     });
     return this.registerOpen(fd, rec.nodeKind, 1, undefined, description);
@@ -428,7 +432,7 @@ export class VfsWasiFileSystem implements FileSystem {
   reopen(handle: FileHandle, intent?: RetainIntent): FileHandle {
     const fd = this.requireOpenFd(handle);
     if (fd === null) throw new FilesystemError(8, "Invalid file handle");
-    const grant = this.grantWire(intent?.grant, fd);
+    const grant = this.grantWire(intent?.grant);
     const payload = grantOpenPayload(grant, new Uint8Array(0));
     const flags =
       OpenFlagBit.EMPTY_PATH |
@@ -1064,7 +1068,7 @@ export class VfsWasiFileSystem implements FileSystem {
       (intent?.truncate ? OpenFlagBit.TRUNCATE : 0) |
       (intent?.follow === false ? OpenFlagBit.NOFOLLOW : 0) |
       (loc.rooted ? OpenFlagBit.ROOTED : 0);
-    const grant = this.grantWire(intent?.grant, loc.dirFd);
+    const grant = this.grantWire(intent?.grant);
     const reply = this.client.invokeSync(
       VfsOpcode.OPENAT,
       flags | grantOpenFlag(grant),
@@ -1420,7 +1424,7 @@ export class VfsWasiFileSystem implements FileSystem {
   }
 
   private openRelativeFd(dirFd: number, relPath: string, options: RelativeOpenOptions): OpenedFd {
-    const grant = this.grantWire(options.grant, dirFd);
+    const grant = this.grantWire(options.grant);
     const reply = this.client.invokeSync(
       VfsOpcode.OPENAT,
       encodeRelativeOpenFlags(options) | grantOpenFlag(grant),
@@ -1435,17 +1439,17 @@ export class VfsWasiFileSystem implements FileSystem {
     return { fd, description: decodeSlotReply(fd, reply) };
   }
 
-  /** `grant` on the wire: its authority handle as a kernel slot (else the open's directory). */
-  private grantWire(
-    grant: WasiGrantRequest | undefined,
-    dirFd: number,
-  ): OpenGrantRequestWire | undefined {
+  /**
+   * `grant` on the wire: its authority handle as a kernel slot. A request without an open
+   * authority names none, which the kernel refuses.
+   */
+  private grantWire(grant: WasiGrantRequest | undefined): OpenGrantRequestWire | undefined {
     if (grant === undefined) return undefined;
     const rec = grant.authority === undefined ? undefined : this.handles.get(grant.authority);
     const authority =
       rec?.kind === "open"
         ? { fd: rec.fd, incarnation: rec.slotIncarnation ?? 0 }
-        : { fd: dirFd, incarnation: 0 };
+        : NO_GRANT_AUTHORITY;
     return { base: grant.base, inheriting: grant.inheriting, authority };
   }
 

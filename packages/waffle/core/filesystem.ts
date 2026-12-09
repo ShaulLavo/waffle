@@ -100,7 +100,7 @@ export interface WasiGrantRequest {
   readonly base: bigint;
   readonly inheriting: bigint;
   /** The WASI directory descriptor's handle whose grant authorizes the open (the root preopen's
-   * for `AT_FDCWD`); the directory the path was resolved from when absent. */
+   * for `AT_FDCWD`); a kernel-backed filesystem refuses an open without one. */
   readonly authority?: FileHandle;
 }
 /**
@@ -355,6 +355,14 @@ export interface SlotCacheSnapshot {
   readonly access: number;
 }
 
+/** A WASI right kernel requests run under: `handle`'s slot must hold every bit of `right`, or
+ * with `anyOf` at least one. */
+export interface GrantRightCheck {
+  readonly handle: FileHandle;
+  readonly right: bigint;
+  readonly anyOf?: boolean;
+}
+
 /** Slot generations around one flag change; the change touched no grant. */
 interface SlotGenerationStep {
   readonly before: number;
@@ -390,9 +398,11 @@ export interface KernelBinding {
 export interface DescriptorControl {
   /** Inspect an open `FileHandle`, or `undefined` if unmanaged. */
   inspectHandle(handle: FileHandle): KernelBinding | undefined;
-  /** Run `run` with the kernel requests it makes authorized under WASI `right` by the exact grant
-   * of `handle`'s slot, which the kernel checks when each request starts. */
-  withGrantRight<T>(handle: FileHandle, right: bigint, run: () => T): T;
+  /**
+   * Run `run` with the kernel requests it makes authorized under `checks` (at most two): the kernel
+   * checks each against the exact grant of its handle's slot when each request starts.
+   */
+  withGrantRights<T>(checks: readonly GrantRightCheck[], run: () => T): T;
   /** Increment `handle`'s refcount to preserve its kernel slot across transactional rollback. */
   retainHandle(handle: FileHandle): void;
   /** Decrement `handle`'s refcount and close its kernel fd (guarded by its slot incarnation) at 0. */

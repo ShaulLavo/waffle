@@ -106,6 +106,9 @@ export interface GrantAuthority {
   readonly incarnation: number;
 }
 
+/** The authority of a rights request that names no slot: the kernel refuses it (`ENOTCAPABLE`). */
+export const NO_GRANT_AUTHORITY: GrantAuthority = { fd: -1, incarnation: 0 };
+
 /** A rights request as `OPENAT` carries it. */
 export interface OpenGrantRequestWire {
   readonly base: bigint;

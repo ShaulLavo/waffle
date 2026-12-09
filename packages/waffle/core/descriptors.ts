@@ -18,6 +18,7 @@ import type {
   DescriptorControl,
   FileHandle,
   FileStat,
+  GrantRightCheck,
   KernelBinding,
   SlotCacheSnapshot,
   SlotGrantView,
@@ -126,6 +127,12 @@ export interface Descriptor {
   rightsBase: bigint;
   rightsInheriting: bigint;
   preopen?: string;
+}
+/** A WASI right an operation on `entry` was checked for (with `anyOf`, any one of its bits). */
+export interface DescriptorRightCheck {
+  readonly entry: Descriptor;
+  readonly right: bigint;
+  readonly anyOf?: boolean;
 }
 /** Per-binding attributes a new descriptor starts with. */
 export interface DescriptorRights {
@@ -686,10 +693,22 @@ export class DescriptorTable {
    * right again against its slot's exact grant when each request starts.
    */
   withGrantRight<T>(entry: Descriptor, right: bigint, run: () => T): T {
-    const handle = resourceHandle(entry.resource);
+    return this.withGrantRights([{ entry, right }], run);
+  }
+  /**
+   * Run `run` (an operation checked for every right in `checks`) so the kernel checks each right
+   * again against its descriptor's exact slot grant when each request starts.
+   */
+  withGrantRights<T>(checks: readonly DescriptorRightCheck[], run: () => T): T {
     const control = this.#control;
-    if (!control || handle === undefined || descriptorKernelFd(entry) === undefined) return run();
-    return control.withGrantRight(handle, right, run);
+    if (!control) return run();
+    let kernelChecks: readonly GrantRightCheck[] = [];
+    for (const { entry, right, anyOf } of checks) {
+      const handle = resourceHandle(entry.resource);
+      if (handle === undefined || descriptorKernelFd(entry) === undefined) continue;
+      kernelChecks = kernelChecks.concat({ handle, right, anyOf });
+    }
+    return kernelChecks.length === 0 ? run() : control.withGrantRights(kernelChecks, run);
   }
   /** The caller's live root capability, including any guest rights reductions. */
   rootPreopen(): Descriptor | undefined {
@@ -1098,11 +1117,11 @@ export class DescriptorTable {
   /** Set or clear one binding's close-on-exec flag. Returns WASI errno (0 on success). */
   setCloexec(fd: number, cloexec: boolean): number {
     const entry = this.#validate(fd);
-    if (!entry) return 8;
+    if (!entry) return EBADF;
     const handle = resourceHandle(entry.resource);
     if (this.#control && entry.kernelFd !== undefined && handle !== undefined) {
       const err = this.#control.setCloexec(handle, cloexec);
-      if (err === 8 || err === 72) {
+      if (err === EBADF || err === ESTALE) {
         this.#evictStale(fd, entry);
         return err;
       }
@@ -1120,7 +1139,7 @@ export class DescriptorTable {
    */
   setRights(fd: number, base: bigint, inheriting: bigint): number {
     const entry = this.#validate(fd);
-    if (!entry) return 8;
+    if (!entry) return EBADF;
     if (
       (base & entry.rightsBase) !== base ||
       (inheriting & entry.rightsInheriting) !== inheriting
