@@ -195,11 +195,7 @@ export class CommandScopes {
       const expected = Atomics.load(state.wake, 0);
       const buffer = scope.root.commandTransfer;
       const local = buffer && readCommandTransferFailure(buffer);
-      if (
-        local?.kind === "exec" &&
-        local.pid === transport.pid &&
-        local.generation === transport.generation
-      )
+      if (local && local.pid === transport.pid && local.generation === transport.generation)
         throw local.error;
       const staged = controlLoad(handoff);
       if (staged === 0) return;

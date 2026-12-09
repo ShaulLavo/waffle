@@ -116,6 +116,7 @@ import {
   initialStdio,
   ownedStreams,
   type PosixTeardownMode,
+  PosixTeardownKind,
 } from "./worker/stdio.js";
 import { drainDiagnostic } from "./diagnostic.js";
 import type { ProcessABI } from "../proc/abi.js";
@@ -883,11 +884,16 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       }
       const handoff = replacing ? execHandoff : undefined;
       if (handoff) {
-        disposeProcessDescriptors(wasi, discardedStdio, { kind: "exec", keptFds: handoff.keptFds });
+        disposeProcessDescriptors(wasi, discardedStdio, {
+          kind: PosixTeardownKind.EXEC,
+          keptFds: handoff.keptFds,
+        });
         return;
       }
       const posixMode: PosixTeardownMode =
-        isThreadMember || hasSpawnedThread ? { kind: "thread-member" } : { kind: "process-exit" };
+        isThreadMember || hasSpawnedThread
+          ? { kind: PosixTeardownKind.THREAD_MEMBER }
+          : { kind: PosixTeardownKind.PROCESS_EXIT };
       disposeProcessDescriptors(wasi, discardedStdio, posixMode);
     });
     attempt(() => socketNetwork?.dispose());

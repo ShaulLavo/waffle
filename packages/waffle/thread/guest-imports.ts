@@ -1,6 +1,7 @@
 import {
   WASM_MEMORY_NAME,
   WasmForkImport,
+  WasmProcImport,
   WasmImportModule,
   WasmJsKind,
 } from "../memory/wasm-format.ts";
@@ -334,7 +335,8 @@ function importValue(
   if (entry.module === WasmImportModule.WasiPreview1 && objectHasOwn(wasi, entry.name))
     return wasi[entry.name]!;
   if (entry.module === "wasi" && entry.name === "thread-spawn") return spawn;
-  if (entry.module === WasmImportModule.RuntimeProc && entry.name === "exec") return () => -58;
+  if (entry.module === WasmImportModule.RuntimeProc && entry.name === WasmProcImport.Exec)
+    return () => -58;
   if (
     entry.module === WasmImportModule.RuntimeProc &&
     (entry.name === WasmForkImport.Begin || entry.name === WasmForkImport.Exit)
