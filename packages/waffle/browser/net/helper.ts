@@ -18,6 +18,7 @@ import {
   FETCH_WINDOW,
   type FetchHead,
   Kind,
+  NetRequestType,
   MAX_RECORD,
   type NetError,
   type NetRequest,
@@ -73,8 +74,15 @@ const SOCKET_RESET: NetError = {
 };
 
 type FetchRequest = NetRequest & { type: typeof FETCH };
-type UnixRequest = TcpRequest & { type: "unix-listen" | "unix-connect" | "unix-close" };
-type UnixOpen = UnixRequest & { type: "unix-listen" | "unix-connect" };
+type UnixRequest = TcpRequest & {
+  type:
+    | typeof NetRequestType.UNIX_LISTEN
+    | typeof NetRequestType.UNIX_CONNECT
+    | typeof NetRequestType.UNIX_CLOSE;
+};
+type UnixOpen = UnixRequest & {
+  type: typeof NetRequestType.UNIX_LISTEN | typeof NetRequestType.UNIX_CONNECT;
+};
 interface PathBinding {
   scope: SocketScope;
   lease: SocketLease;
@@ -185,36 +193,36 @@ export class NetHelper {
     if ("reply" in req) return this.tcp(req);
     if (!this.live()) return;
     switch (req.type) {
-      case "lookup":
+      case NetRequestType.LOOKUP:
         void this.lookup(req);
         return;
       case FETCH:
         void this.fetch(req);
         return;
-      case "ack":
+      case NetRequestType.ACK:
         this.ack(req.id, req.bytes);
         return;
-      case "close":
+      case NetRequestType.CLOSE:
         this.close(req.id);
         return;
-      case "listen":
+      case NetRequestType.LISTEN:
         if (!this.claimed(req.id)) this.listen(req.id, req.port, req.host);
         return;
-      case "tcp-accept":
+      case NetRequestType.TCP_ACCEPT:
         if (this.pending.get(req.listener)?.delete(req.id)) {
           this.pathBacklog.get(req.listener)?.wake(1);
         }
         return;
-      case "tcp-read":
+      case NetRequestType.TCP_READ:
         this.sockets.get(req.id)?.consumed(req.bytes);
         this.outbound.get(req.id)?.consumed(req.bytes);
         return;
-      case "shutdown":
+      case NetRequestType.SHUTDOWN:
         if (this.sockets.has(req.id)) this.sockets.get(req.id)!.shutdown();
         else if (this.outbound.has(req.id)) this.outbound.get(req.id)!.shutdown();
         else this.close(req.id);
         return;
-      case "write":
+      case NetRequestType.WRITE:
         this.connections.get(req.id)?.data(req.data);
         return;
     }
@@ -638,7 +646,11 @@ export class NetHelper {
   }
 
   private tcp(req: TcpRequest): void {
-    if (req.type === "unix-listen" || req.type === "unix-connect" || req.type === "unix-close")
+    if (
+      req.type === NetRequestType.UNIX_LISTEN ||
+      req.type === NetRequestType.UNIX_CONNECT ||
+      req.type === NetRequestType.UNIX_CLOSE
+    )
       return this.unix(req);
     this.tcpReply(req);
   }
@@ -664,7 +676,7 @@ export class NetHelper {
   }
 
   private executeUnix(req: UnixRequest): Promise<number> {
-    if (req.type === "unix-close") return this.closeUnix(req.id);
+    if (req.type === NetRequestType.UNIX_CLOSE) return this.closeUnix(req.id);
     if (!this.live()) return Promise.resolve(ECANCELED);
     if (isAbstractName(req.path)) return Promise.resolve(this.executeAbstract(req));
     const invalid = socketPathError(req.path);
@@ -712,7 +724,7 @@ export class NetHelper {
     const scope = await paths.scope();
     if (typeof scope === "number") return scope;
     if (!this.current(req.id, operation)) return ECANCELED;
-    if (req.type === "unix-listen")
+    if (req.type === NetRequestType.UNIX_LISTEN)
       return paths.cleanup.use(scope, () => this.listenPath(paths, scope, req, operation));
     return paths.cleanup.use(scope, () => this.connectPath(scope, req.id, req.path, operation));
   }
@@ -728,7 +740,7 @@ export class NetHelper {
   private async listenPath(
     paths: HelperPaths,
     scope: SocketScope,
-    req: UnixRequest & { type: "unix-listen" },
+    req: UnixRequest & { type: typeof NetRequestType.UNIX_LISTEN },
     operation: object,
   ): Promise<number> {
     if (!this.namespace.reservePathListener()) return ENOBUFS;
@@ -802,7 +814,7 @@ export class NetHelper {
     const invalid = abstractNameError(req.path);
     if (invalid) return invalid;
     if (this.claimed(req.id)) return EBADF;
-    if (req.type === "unix-connect") return this.connectAbstract(req.id, req.path);
+    if (req.type === NetRequestType.UNIX_CONNECT) return this.connectAbstract(req.id, req.path);
     const id = req.id;
     const local: SocketAddr = { family: "Unix", path: req.path };
     const backlog = new BacklogWaitQueue();
@@ -844,17 +856,17 @@ export class NetHelper {
   }
 
   private executeTcp(req: Exclude<TcpRequest, UnixRequest>): [number, number] {
-    if (req.type === "tcp-ready") {
+    if (req.type === NetRequestType.TCP_READY) {
       const socket = this.sockets.get(req.id) ?? this.outbound.get(req.id);
       if (socket) return [Number(socket.writableNow()), 0];
       return [this.connections.has(req.id) ? 1 : BADF, 0];
     }
-    if (req.type !== "tcp-write" && this.claimed(req.id)) return [TCP_INVALID, 0];
-    if (req.type === "tcp-listen") {
+    if (req.type !== NetRequestType.TCP_WRITE && this.claimed(req.id)) return [TCP_INVALID, 0];
+    if (req.type === NetRequestType.TCP_LISTEN) {
       const port = this.listen(req.id, req.port, req.host, true);
       return [port < 0 ? port : 0, port];
     }
-    if (req.type === "tcp-write") {
+    if (req.type === NetRequestType.TCP_WRITE) {
       const socket = this.sockets.get(req.id);
       if (socket) return [socket.write(req.data), 0];
       const outbound = this.outbound.get(req.id);
@@ -889,7 +901,7 @@ export class NetHelper {
 
   // ---------- fetch ----------
 
-  private async lookup(req: NetRequest & { type: "lookup" }): Promise<void> {
+  private async lookup(req: NetRequest & { type: typeof NetRequestType.LOOKUP }): Promise<void> {
     const job = {};
     this.lookups.set(req.id, job);
     try {
@@ -1224,20 +1236,20 @@ function snapshotRequest(req: NetRequest): NetRequest {
   const type = req.type,
     id = req.id;
   switch (type) {
-    case "lookup": {
+    case NetRequestType.LOOKUP: {
       const hostname = req.hostname;
       const options = req.options;
       return { type, id, hostname, options: { family: options.family, hints: options.hints } };
     }
-    case "tcp-listen":
+    case NetRequestType.TCP_LISTEN:
       return { type, id, reply: req.reply, port: req.port, host: req.host };
-    case "tcp-connect":
+    case NetRequestType.TCP_CONNECT:
       return { type, id, reply: req.reply, port: req.port, host: req.host };
-    case "tcp-write":
+    case NetRequestType.TCP_WRITE:
       return { type, id, reply: req.reply, data: req.data };
-    case "tcp-ready":
+    case NetRequestType.TCP_READY:
       return { type, id, reply: req.reply };
-    case "unix-listen":
+    case NetRequestType.UNIX_LISTEN:
       return {
         type,
         id,
@@ -1245,11 +1257,11 @@ function snapshotRequest(req: NetRequest): NetRequest {
         path: req.path,
         unlinkOnClose: req.unlinkOnClose !== false,
       };
-    case "unix-connect":
+    case NetRequestType.UNIX_CONNECT:
       return { type, id, reply: req.reply, path: req.path };
-    case "unix-close":
+    case NetRequestType.UNIX_CLOSE:
       return { type, id, reply: req.reply };
-    case "listen":
+    case NetRequestType.LISTEN:
       return { type, id, port: req.port, host: req.host };
     case FETCH:
       return {
@@ -1261,15 +1273,15 @@ function snapshotRequest(req: NetRequest): NetRequest {
         body: req.body,
         redirect: req.redirect,
       };
-    case "write":
+    case NetRequestType.WRITE:
       return { type, id, data: req.data };
-    case "tcp-accept":
+    case NetRequestType.TCP_ACCEPT:
       return { type, id, listener: req.listener };
-    case "ack":
-    case "tcp-read":
+    case NetRequestType.ACK:
+    case NetRequestType.TCP_READ:
       return { type, id, bytes: req.bytes };
-    case "close":
-    case "shutdown":
+    case NetRequestType.CLOSE:
+    case NetRequestType.SHUTDOWN:
       return { type, id };
   }
 }
