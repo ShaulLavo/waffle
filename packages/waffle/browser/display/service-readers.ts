@@ -8,8 +8,11 @@ import {
 } from "../../proc/intrinsics.js";
 import { atomicsWaitAsync } from "../../proc/intrinsics/host.js";
 
+/** Whether a guarded callback ran, or the service had already closed its access. */
+export const ServiceRun = { ran: "ran", closed: "closed" } as const;
+export type ServiceRun = (typeof ServiceRun)[keyof typeof ServiceRun];
 export interface ServiceAccess {
-  run(work: () => undefined): "ran" | "closed";
+  run(work: () => undefined): ServiceRun;
 }
 export interface JoinedServiceReaders {
   readonly kind: "joined-service-readers";
@@ -61,10 +64,10 @@ export function attachServiceAccess(bootstrap: SharedArrayBuffer): ServiceAccess
   const cells = new Int32ArrayConstructor(bootstrap, 0, 1);
   return Object.freeze({
     run(work: () => undefined) {
-      if (!enter(cells)) return "closed";
+      if (!enter(cells)) return ServiceRun.closed;
       try {
         work();
-        return "ran";
+        return ServiceRun.ran;
       } finally {
         leave(cells);
       }

@@ -13,6 +13,7 @@ import {
   typedArrayByteOffset,
   typedArrayLength,
 } from "../../proc/intrinsics/core.js";
+import { SLOT_CLOSED, type SlotClosed } from "../../core/slot-closed.js";
 
 const NativeRangeError = RangeError;
 const NativeSharedArrayBuffer =
@@ -272,7 +273,7 @@ export function readSharedSlotStatus(
   cells: Int32Array,
   fd: number,
   shouldContinue?: () => boolean,
-): SharedSlotSnapshot | "closed" | undefined {
+): SharedSlotSnapshot | SlotClosed | undefined {
   if (!numberIsInteger(fd) || fd < 0) return undefined;
   const base = fd * SLOT_WORDS;
   if (base + SLOT_WORDS > typedArrayLength(cells)) return undefined;
@@ -286,7 +287,7 @@ export function readSharedSlotStatus(
     const slotIncarnation = atomicsLoad(cells, base + SLOT_INCARNATION) >>> 0;
     const g2 = atomicsLoad(cells, base + SLOT_GEN);
     if (g2 !== g1) continue;
-    if (descId === 0) return "closed";
+    if (descId === 0) return SLOT_CLOSED;
     return unpackSlotSnapshot(g1, descId, flags, endpointId, slotIncarnation);
   }
   return undefined;

@@ -59,6 +59,7 @@ import {
   type ReservedSocketSlot,
   type SocketInstallSpec,
 } from "./protocol.js";
+import { WatchBatchKind } from "../../core/watch-batch-kind.js";
 
 type MountMutation = DistributiveOmit<
   Extract<
@@ -240,7 +241,9 @@ export class VfsWorkerHostClient {
     this.watchListeners.clear();
     // A throwing watch callback must not skip the remaining watches or the caller's loss report.
     for (const [watchId, listener] of listeners) {
-      isolate(() => listener({ type: "watch-event", watchId, kind: "closed", events: [] }));
+      isolate(() =>
+        listener({ type: "watch-event", watchId, kind: WatchBatchKind.closed, events: [] }),
+      );
     }
   }
 
@@ -293,7 +296,7 @@ export class VfsWorkerHostClient {
       return;
     }
     const listener = this.watchListeners.get(data.watchId);
-    if (data.kind === "closed") this.watchListeners.delete(data.watchId);
+    if (data.kind === WatchBatchKind.closed) this.watchListeners.delete(data.watchId);
     if (listener) isolate(() => listener(data));
   }
 
