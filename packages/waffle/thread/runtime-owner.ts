@@ -50,13 +50,38 @@ interface Guest {
   phase: "starting" | "running" | "idle" | "stopped" | "retained";
   stopped?: Promise<void>;
 }
-/** The latest thread id an owner handed out; its next thread takes the id after it. */
-export interface ThreadIdCursor {
-  last: number;
+/** The highest thread id an owner hands out. */
+export const MAX_THREAD_ID = 0x1fffffff;
+
+/**
+ * The latest thread id an owner handed out; its next thread takes the id after it. Every cursor
+ * starts at zero, so the initial guest takes thread id 1.
+ */
+export class ThreadIdCursor {
+  #last = 0;
+  get last(): number {
+    return this.#last;
+  }
+  get exhausted(): boolean {
+    return this.#last >= MAX_THREAD_ID;
+  }
+  take(): number {
+    return ++this.#last;
+  }
+  /**
+   * Continue after `last`, once the initial guest has its id: a thread id no lower than the
+   * latest one, up to `MAX_THREAD_ID`.
+   */
+  skipTo(last: number): void {
+    if (this.#last === 0) throw new RangeError("The initial guest takes thread id 1 first");
+    if (!Number.isSafeInteger(last) || last < this.#last || last > MAX_THREAD_ID)
+      throw new RangeError(`Thread ids cannot continue after ${last}`);
+    this.#last = last;
+  }
 }
 
 interface OwnerOptions {
-  /** Where thread ids continue from. A new owner starts after the main thread's id. */
+  /** The owner's thread id cursor, unused so far; by default a fresh one. */
   readonly tids?: ThreadIdCursor;
   readonly context: ProcessContext;
   readonly transport: WorkerProcessTransport;
@@ -127,7 +152,8 @@ export class RuntimeThreadOwner {
 
   private constructor(private readonly options: OwnerOptions) {
     const { reservations, context, transport } = options;
-    this.tids = options.tids ?? { last: 0 };
+    this.tids = options.tids ?? new ThreadIdCursor();
+    if (this.tids.last !== 0) throw new RangeError("A thread owner starts from an unused cursor");
     this.observer = captureProcessObserver(context.observation);
     this.directory = workerProcessDirectoryId(transport);
     this.capacity = capacities.get(reservations) ?? { processes: 0, guests: 0 };
@@ -328,14 +354,14 @@ export class RuntimeThreadOwner {
     if (
       this.guests.size + this.starting.size >= 4 ||
       this.capacity.guests >= 8 ||
-      this.tids.last >= 0x1fffffff
+      this.tids.exhausted
     )
       return;
     const thread = {
       directory: this.directory,
       pid: this.options.context.pid,
       generation: this.options.context.generation,
-      tid: ++this.tids.last,
+      tid: this.tids.take(),
     };
     const alias = this.backing.alias({ kind: "guest", thread });
     let ticket: ReturnType<RuntimeThreadOwner["ticket"]>;

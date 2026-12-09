@@ -303,17 +303,17 @@ function replayRetiredEvents(control: Observations): void {
 }
 
 export async function observeThreadOwner() {
-  const { RuntimeThreadOwner } = await import("../thread/runtime-owner.js");
+  const { RuntimeThreadOwner, ThreadIdCursor: Cursor } = await import("../thread/runtime-owner.js");
   const create = RuntimeThreadOwner.create;
   let tids: ThreadIdCursor | undefined;
   RuntimeThreadOwner.create = (options) => {
-    tids = { last: 0 };
+    tids = new Cursor();
     return create({ ...options, tids });
   };
   return {
     seed(expected: number, next: number) {
       check(tids?.last === expected, `expected allocator cursor ${expected}`);
-      tids!.last = next;
+      tids!.skipTo(next);
     },
     restore() {
       RuntimeThreadOwner.create = create;

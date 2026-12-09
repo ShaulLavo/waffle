@@ -511,9 +511,9 @@ test("positive projections keep bound public methods, stable identity, and dispo
   expect(() => {
     writable.worker = {};
   }).toThrow(TypeError);
-  // No `options` can be defined on the sealed service.
+  // The sealed service refuses a new `options` property.
+  expect(() => Object.defineProperty(service, "options", { value: {} })).toThrow(TypeError);
   expect(Object.getOwnPropertyDescriptor(service, "options")).toBeUndefined();
-  expect(Object.isExtensible(service)).toBe(false);
   const deletable: { createRoot?: unknown } = supervisor;
   expect(() => {
     delete deletable.createRoot;

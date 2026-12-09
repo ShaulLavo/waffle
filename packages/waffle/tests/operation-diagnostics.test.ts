@@ -122,6 +122,12 @@ test("retirement uses the last stable sample and rejects every old writer after 
 });
 
 test("bounds backing, capture count and history, and saturates confirmed counts", () => {
+  // A new owner counts its first refused image from zero.
+  const fresh = setup();
+  for (let pid = 1; pid <= OPERATION_SLOTS; pid++) expect(fresh.enroll(pid)).toBeDefined();
+  expect(fresh.sample().skippedImages).toBe(0);
+  expect(fresh.enroll(17)).toBeUndefined();
+  expect(fresh.sample().skippedImages).toBe(1);
   // Two refusals short of the limit: the first counts one, the next two saturate.
   const { live, enroll, sample, allocations } = setup({ skippedImages: MAX_VALUE - 2 });
   const first = enroll(1)!;
@@ -151,6 +157,14 @@ test("bounds backing, capture count and history, and saturates confirmed counts"
   expect(departed.at(-1)?.pid).toBe(21);
   expect(skippedImages).toBe(MAX_VALUE);
   expect(allocations).toEqual([OPERATION_BYTES]);
+});
+
+test("an owner refuses a counter start outside the integers from 0 to MAX_VALUE", () => {
+  for (const value of [Number.NaN, 1.5, -1, MAX_VALUE + 1, Number.POSITIVE_INFINITY]) {
+    expect(() => setup({ captureId: value })).toThrow(RangeError);
+    expect(() => setup({ skippedImages: value })).toThrow(RangeError);
+  }
+  expect(setup({ captureId: MAX_VALUE, skippedImages: MAX_VALUE }).enroll(1)).toBeUndefined();
 });
 
 test("the last capture tag works and enrollment stops before tag reuse", () => {
