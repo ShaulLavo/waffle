@@ -106,13 +106,16 @@ class RelayConnector {
     try {
       const token = await cancellable(Promise.resolve().then(this.options.getToken), abort.signal);
       const { exchangeDns } = await cancellable(import("./dns-exchange.js"), abort.signal);
-      return await exchangeDns({
+      const reply = await exchangeDns({
         endpoint: this.endpoint,
         token,
         query,
         fetch: this.options.fetch ?? globalThis.fetch,
         signal: abort.signal,
       });
+      // A read that settled before a cancellation can still win its race: never publish after it.
+      abort.signal.throwIfAborted();
+      return reply;
     } catch (error) {
       abort.abort(error);
       if (signal.aborted) throw signal.reason;

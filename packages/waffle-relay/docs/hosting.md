@@ -31,6 +31,8 @@ Use a separate credential, supplied by the file or by `WAFFLE_RELAY_ISSUER_CREDE
 Mark a destination `"udp": true` to grant UDP to it as well as TCP. Guests resolve names through
 `POST /v1/dns`, which by default answers only the destinations' hostnames. Add
 `"dns": { "public": true }` at the top level to answer any public name; tokens can still narrow it.
+Enable it only when the resolver serves the public DNS view. Single-label, reserved and
+private-network names stay limited to the destinations you list.
 The route asks the system resolver, or the `tcp.resolver.nameservers` list when it is set.
 
 Put the HTTP listener behind an HTTPS proxy that preserves Origin and WebSocket upgrades. To

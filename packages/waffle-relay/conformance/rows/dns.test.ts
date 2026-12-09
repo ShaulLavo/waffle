@@ -6,6 +6,7 @@ import { createNodeFetch } from "../../src/node-fetch.ts";
 import { launch, type RunningServer, type ServerSpec } from "../launcher.ts";
 import type { Destination } from "../contract.ts";
 import {
+  DnsClass,
   Ede,
   Rcode,
   RecordType,
@@ -29,7 +30,15 @@ const REBIND = "rebind.conformance.test";
 const ALIAS_PRIVATE = "alias-private.conformance.test";
 const OVERRIDE = "private.conformance.test";
 const SLOW = "slow.conformance.test";
-const PUBLIC = "public.example.test";
+/** A name the public classifier admits: two labels under an ordinary TLD, served by the lab. */
+const PUBLIC = "public.relay-lab.net";
+/** Names `dns.public` never admits unless listed, each served by the lab upstream. */
+const PRIVATE_NAMES = ["printer", "nas.lan", "unlisted.conformance.test", "db.example"] as const;
+const CYCLE = "cycle.conformance.test";
+const NON_IN = "non-in.conformance.test";
+const COMPETING = "competing.conformance.test";
+const NINE_HOPS = "nine.conformance.test";
+const EIGHT_HOPS = "eight.conformance.test";
 const DNS_MESSAGE = "application/dns-message";
 /** The EDNS Padding option code (RFC 7830). */
 const EDNS_PADDING = 12;
@@ -44,7 +53,31 @@ const operator: readonly Destination[] = [
   { host: ALIAS_PRIVATE, port: 443 },
   { host: SLOW, port: 443 },
   { host: OVERRIDE, port: 80, connect: { host: "127.0.0.1", port: 9 } },
+  { host: CYCLE, port: 443 },
+  { host: NON_IN, port: 443 },
+  { host: COMPETING, port: 443 },
+  { host: NINE_HOPS, port: 443 },
+  { host: EIGHT_HOPS, port: 443 },
 ];
+
+const alias = (owner: string, target: string, dnsClass?: number) =>
+  record(owner, RecordType.CNAME, rdata.name(target), dnsClass);
+const address = (owner: string, ip: string) => record(owner, RecordType.A, rdata.a(ip));
+
+/** `hops` CNAME links from `question` through `hop-N` names, ending at an A record. */
+function chainOf(question: string, hops: number) {
+  const names = Array.from({ length: hops }, (_, hop) => `hop-${hop + 1}.cdn.test`);
+  const owners = [question].concat(names);
+  const links = names.map((target, hop) => alias(owners[hop] as string, target));
+  return links.concat([address(owners[hops] as string, "8.8.8.8")]);
+}
+
+const privateZone: Zone = Object.fromEntries(
+  PRIVATE_NAMES.map((name) => [
+    name,
+    { [RecordType.TXT]: { answers: [record(name, RecordType.TXT, rdata.txt("internal"))] } },
+  ]),
+);
 
 const glue = record("ns.conformance.test", RecordType.A, rdata.a("8.8.4.4"));
 const zone: Zone = {
@@ -86,6 +119,33 @@ const zone: Zone = {
   [OVERRIDE]: { [RecordType.A]: { answers: [record(OVERRIDE, RecordType.A, rdata.a("10.0.0.8"))] } },
   [SLOW]: { [RecordType.A]: { drop: true } },
   [PUBLIC]: { [RecordType.A]: { answers: [record(PUBLIC, RecordType.A, rdata.a("8.8.8.8"))] } },
+  [CYCLE]: {
+    [RecordType.A]: {
+      answers: [alias(CYCLE, "loop.cdn.test"), alias("loop.cdn.test", CYCLE)],
+    },
+  },
+  [NON_IN]: {
+    [RecordType.A]: {
+      answers: [
+        alias(NON_IN, "chaos.cdn.test"),
+        alias("chaos.cdn.test", "edge.cdn.test", DnsClass.CH),
+        address("edge.cdn.test", "8.8.4.4"),
+      ],
+    },
+  },
+  [COMPETING]: {
+    [RecordType.A]: {
+      answers: [
+        alias(COMPETING, "first.cdn.test"),
+        alias(COMPETING, "second.cdn.test"),
+        address("first.cdn.test", "8.8.8.8"),
+        address("second.cdn.test", "8.8.4.4"),
+      ],
+    },
+  },
+  [NINE_HOPS]: { [RecordType.A]: { answers: chainOf(NINE_HOPS, 9) } },
+  [EIGHT_HOPS]: { [RecordType.A]: { answers: chainOf(EIGHT_HOPS, 8) } },
+  ...privateZone,
 };
 
 interface DnsSetup {
@@ -205,6 +265,28 @@ row(
 );
 
 row(
+  "g3.dns-cname-invalid",
+  "a CNAME cycle, a non-IN link, competing targets or a ninth hop is SERVFAIL with no records",
+  async (context) => {
+    const setup = await dnsServer();
+    context.carrier("websocket");
+    const servfail = { rcode: Rcode.SERVFAIL, ede: undefined, answers: 0 };
+    const invalid = [
+      await query(setup.server, CYCLE, RecordType.A),
+      await query(setup.server, NON_IN, RecordType.A),
+      await query(setup.server, COMPETING, RecordType.A),
+      await query(setup.server, NINE_HOPS, RecordType.A),
+    ];
+    expect(invalid.map(refusal)).toEqual([servfail, servfail, servfail, servfail]);
+    // Eight hops is the longest chain that answers.
+    const eight = answers(await query(setup.server, EIGHT_HOPS, RecordType.A));
+    expect(eight.length).toBe(9);
+    expect(eight.at(-1)).toBe("hop-8.cdn.test A 8.8.8.8");
+    await finish(setup);
+  },
+);
+
+row(
   "g3.dns-record-types",
   "TXT and MX answer; an unsupported question type gets NOTIMP with no upstream query",
   async (context) => {
@@ -273,6 +355,13 @@ row(
       await query(setup.server, "localhost", RecordType.A),
     ];
     expect(replies.map(refusal)).toEqual([PROHIBITED, PROHIBITED, PROHIBITED]);
+    // The EDE travels in OPT: a request without EDNS gets the bare NXDOMAIN.
+    const plain = await ask(setup.server, encodeQuery(PUBLIC, RecordType.A, { edns: false }));
+    const bare = decode(plain.bytes);
+    expect([refusal(bare), bare.additional]).toEqual([
+      { rcode: Rcode.NXDOMAIN, ede: undefined, answers: 0 },
+      [],
+    ]);
     expect(setup.upstream.questions).toEqual([]);
     await finish(setup);
   },
@@ -296,6 +385,22 @@ row(
     ];
     expect(replies.map(refusal)).toEqual([PROHIBITED, PROHIBITED, PROHIBITED, PROHIBITED]);
     expect(setup.upstream.questions).toEqual([`${PUBLIC}/${RecordType.A}`]);
+    await finish(setup);
+  },
+);
+
+row(
+  "g3.dns-public-private-names",
+  "dns.public never opens a single-label, reserved or private-network name the operator does not list",
+  async (context) => {
+    const setup = await dnsServer({ publicDns: true });
+    context.carrier("websocket");
+    const replies = [];
+    for (const name of PRIVATE_NAMES) replies.push(await query(setup.server, name, RecordType.TXT));
+    expect(replies.map(refusal)).toEqual(PRIVATE_NAMES.map(() => PROHIBITED));
+    expect(setup.upstream.questions).toEqual([]);
+    // A listed name under a reserved suffix still resolves.
+    expect(answers(await query(setup.server, DB, RecordType.A))).toEqual([`${DB} A 8.8.8.8`]);
     await finish(setup);
   },
 );
@@ -378,6 +483,7 @@ row(
       json: (await ask(server, good, { contentType: "application/json" })).status,
       oversize: (await ask(server, padded(4097))).status,
       garbage: (await ask(server, Uint8Array.from([1, 2, 3]))).status,
+      trailingByte: (await ask(server, Uint8Array.from(Buffer.concat([good, Buffer.from([0])])))).status,
       twoQuestions: (await ask(server, twoQuestions)).status,
       response: (await ask(server, withHeader(good, 2, 0x8100))).status,
       chaosClass: (await ask(server, Uint8Array.from(chaos))).status,
@@ -390,6 +496,7 @@ row(
       json: 415,
       oversize: 413,
       garbage: 400,
+      trailingByte: 400,
       twoQuestions: 400,
       response: 400,
       chaosClass: 400,

@@ -3,7 +3,8 @@
 //!
 //! The route shares the issuer's Origin, CORS, preflight and bounded-body path. The request carries
 //! a bearer relay token and one `application/dns-message` of at most [`MAX_MESSAGE_BYTES`]: a query
-//! (QR 0, opcode QUERY) with exactly one class-IN question and no other records except OPT.
+//! (QR 0, opcode QUERY) with exactly one class-IN question and no other records except OPT, and no
+//! bytes after it.
 //! Anything else is HTTP 400 (`protocol`), a larger body 413 and another content type 415.
 //!
 //! Every request is one attempt against the subject's per-minute rate and holds one of its
@@ -13,8 +14,10 @@
 //! - A question type the relay does not carry gets NOTIMP, with no upstream query.
 //! - Otherwise [`SystemResolver::exchange`](crate::resolver::SystemResolver::exchange) asks the
 //!   relay's resolver within the open budget (`connectTimeoutMs`). A failure or timeout is SERVFAIL.
-//! - The reply is rebuilt ([`reply`]). For a name without an operator override, a non-global A or
-//!   AAAA answer turns it into NXDOMAIN with EDE 15 (Blocked).
+//! - The reply is rebuilt ([`reply`]) along the validated CNAME chain ([`crate::chain`]). An invalid
+//!   chain is SERVFAIL. For a name without an operator override, a non-global A or AAAA answer
+//!   turns it into NXDOMAIN with EDE 15 (Blocked).
+//! - EDE 15 and 18 travel in the regenerated OPT, so a request without EDNS gets the bare NXDOMAIN.
 
 pub mod reply;
 pub mod scope;
@@ -23,6 +26,7 @@ use std::time::Duration;
 
 use hickory_resolver::proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_resolver::proto::rr::DNSClass;
+use hickory_resolver::proto::serialize::binary::{BinDecodable, BinDecoder};
 use http_body_util::Full;
 use hyper::body::{Bytes, Incoming};
 use hyper::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
@@ -71,7 +75,7 @@ async fn answer(
             BodyError::TooLarge => protocol(StatusCode::PAYLOAD_TOO_LARGE),
             BodyError::Unreadable => protocol(StatusCode::BAD_REQUEST),
         })?;
-    let message = Message::from_vec(&body).map_err(|_| protocol(StatusCode::BAD_REQUEST))?;
+    let message = decode(&body).ok_or_else(|| protocol(StatusCode::BAD_REQUEST))?;
     let question = question(&message).ok_or_else(|| protocol(StatusCode::BAD_REQUEST))?;
     let outcome = resolve(relay, &claims, question).await;
     Ok(reply_response(reply::encode(&message, outcome)))
@@ -87,6 +91,13 @@ fn dns_message(headers: &HeaderMap) -> bool {
     let first = values.next().and_then(|value| value.to_str().ok());
     let single = values.next().is_none();
     single && first.is_some_and(|value| value.eq_ignore_ascii_case(DNS_MESSAGE))
+}
+
+/// The message the whole body spells. Trailing bytes after it make the request malformed.
+fn decode(body: &[u8]) -> Option<Message> {
+    let mut decoder = BinDecoder::new(body);
+    let message = Message::read(&mut decoder).ok()?;
+    decoder.is_empty().then_some(message)
 }
 
 /// The one question of a well-formed query.
@@ -120,7 +131,9 @@ async fn resolve(relay: &Relay, claims: &Claims, query: &Query) -> Outcome {
     let Ok(Exchange::Answered { code, answers }) = exchange else {
         return Outcome::empty(ResponseCode::ServFail);
     };
-    let answers = reply::on_chain(query.name(), answers);
+    let Some(answers) = reply::on_chain(query.name(), &answers) else {
+        return Outcome::empty(ResponseCode::ServFail);
+    };
     if !scope::overridden(policy, &name) && reply::rebinds(&answers) {
         return Outcome::refused(Extended::Blocked);
     }
@@ -193,6 +206,16 @@ mod tests {
         ] {
             assert!(question(&bad).is_none(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn the_body_is_exactly_one_message() {
+        let body = query("db.example.", RecordType::A).to_vec().unwrap();
+        assert!(decode(&body).is_some());
+        let mut trailing = body.clone();
+        trailing.push(0);
+        assert!(decode(&trailing).is_none());
+        assert!(decode(&body[..body.len() - 1]).is_none());
     }
 
     #[test]

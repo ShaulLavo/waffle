@@ -116,6 +116,36 @@ test("abort, the deadline and revocation end a pending exchange", async () => {
   await revoked.close();
 });
 
+test("a caller abort after the reply's end of stream settles still rejects", async () => {
+  const controller = new AbortController();
+  const reason = new Error("caller");
+  const reads = [
+    { done: false, value: answer.slice() },
+    { done: true, value: undefined },
+  ];
+  // The final read is already settled when the caller aborts, so it wins its race against the
+  // abort: only a check after the exchange can refuse the reply.
+  const reader = {
+    read() {
+      const read = Promise.resolve(reads.shift());
+      if (reads.length === 0) queueMicrotask(() => controller.abort(reason));
+      return read;
+    },
+    cancel: () => Promise.resolve(),
+  };
+  const response = {
+    status: 200,
+    headers: new Headers({ "content-type": "application/dns-message" }),
+    body: { getReader: () => reader },
+  } as unknown as Response;
+  const client = relay(async () => response);
+  expect(await client.resolve(query, controller.signal).catch((error: unknown) => error)).toBe(
+    reason,
+  );
+  expect(controller.signal.aborted).toBe(true);
+  await client.close();
+});
+
 test("createNodeFetch sends the page origin", async () => {
   const server = Bun.serve({
     port: 0,

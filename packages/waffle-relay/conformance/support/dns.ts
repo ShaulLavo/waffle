@@ -18,10 +18,10 @@ export const RecordType = {
   HTTPS: 65,
 } as const;
 export const Rcode = { NOERROR: 0, FORMERR: 1, SERVFAIL: 2, NXDOMAIN: 3, NOTIMP: 4 } as const;
+export const DnsClass = { IN: 1, CH: 3 } as const;
 /** RFC 8914 info codes. */
 export const Ede = { BLOCKED: 15, PROHIBITED: 18 } as const;
 
-const CLASS_IN = 1;
 const HEADER_BYTES = 12;
 const EDE_OPTION = 15;
 const QR = 0x8000;
@@ -37,6 +37,7 @@ export interface DnsRecord {
   readonly name: string;
   readonly type: number;
   readonly data: Uint8Array;
+  readonly dnsClass: number;
 }
 
 /** One scripted reply: its code and the three record sections, or no reply at all. */
@@ -60,8 +61,13 @@ export const rdata = {
     Buffer.concat([u16(preference), encodeName(exchange)]),
 };
 
-export function record(name: string, type: number, data: Uint8Array): DnsRecord {
-  return { name, type, data };
+export function record(
+  name: string,
+  type: number,
+  data: Uint8Array,
+  dnsClass: number = DnsClass.IN,
+): DnsRecord {
+  return { name, type, data, dnsClass };
 }
 
 function u16(value: number): Buffer {
@@ -82,7 +88,7 @@ function encodeName(name: string): Buffer {
 function encodeRecord(entry: DnsRecord): Buffer {
   const fixed = Buffer.alloc(10);
   fixed.writeUInt16BE(entry.type, 0);
-  fixed.writeUInt16BE(CLASS_IN, 2);
+  fixed.writeUInt16BE(entry.dnsClass, 2);
   fixed.writeUInt32BE(TTL, 4);
   fixed.writeUInt16BE(entry.data.length, 8);
   return Buffer.concat([encodeName(entry.name), fixed, entry.data]);
@@ -106,7 +112,7 @@ export function encodeQuery(
   header.writeUInt16BE(RECURSION_DESIRED, 2);
   header.writeUInt16BE(1, 4);
   header.writeUInt16BE(edns ? 1 : 0, 10);
-  const question = Buffer.concat([encodeName(name), u16(type), u16(CLASS_IN)]);
+  const question = Buffer.concat([encodeName(name), u16(type), u16(DnsClass.IN)]);
   const opt = Buffer.concat([Buffer.from([0]), u16(RecordType.OPT), u16(OPT_PAYLOAD), Buffer.alloc(6)]);
   return Uint8Array.from(Buffer.concat([header, question].concat(edns ? [opt] : [])));
 }

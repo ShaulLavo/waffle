@@ -5,6 +5,7 @@
 
 pub mod address;
 pub mod admission;
+pub mod chain;
 pub mod cli;
 pub mod config;
 pub mod destination;

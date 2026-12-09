@@ -7,7 +7,7 @@ use hickory_resolver::proto::rr::rdata::opt::EdnsOption;
 use hickory_resolver::proto::rr::{DNSClass, Name, RData, Record, RecordType};
 
 use crate::address::is_public;
-use crate::resolver::MAX_CHAIN;
+use crate::chain::{self, Chain};
 
 /// The record types a reply can carry. A question of another type gets NOTIMP.
 pub const SUPPORTED_TYPES: [RecordType; 8] = [
@@ -71,14 +71,13 @@ impl Outcome {
     }
 }
 
-/// Keeps the records that answer `question`: each CNAME link from the question name, up to
-/// [`MAX_CHAIN`] hops, then the supported class-IN records owned by the chain's last name.
-pub fn on_chain(question: &Name, answers: Vec<Record>) -> Vec<Record> {
-    let (links, end) = chain(question, &answers);
-    answers
-        .into_iter()
-        .filter(|record| record.dns_class == DNSClass::IN && kept(record, &links, &end))
-        .collect()
+/// Keeps the records that answer `question`: the links of its validated CNAME chain, then the
+/// supported class-IN records owned by the chain's last name. `None` when the chain is invalid
+/// ([`chain::follow`]); the route then fails closed.
+pub fn on_chain(question: &Name, answers: &[Record]) -> Option<Vec<Record>> {
+    let chain = chain::follow(question, answers)?;
+    let kept = answers.iter().filter(|record| kept(record, &chain));
+    Some(kept.cloned().collect())
 }
 
 /// Whether any kept A or AAAA record holds a non-global address.
@@ -133,34 +132,13 @@ fn opt(extended: Option<Extended>) -> Edns {
     edns
 }
 
-/// The CNAME links from `question`, and the name the chain ends at.
-fn chain(question: &Name, answers: &[Record]) -> (Vec<(Name, Name)>, Name) {
-    let mut links = Vec::new();
-    let mut name = question.clone();
-    for _ in 0..MAX_CHAIN {
-        let Some(target) = answers.iter().find_map(|record| alias(record, &name)) else {
-            break;
-        };
-        links.push((name, target.clone()));
-        name = target.clone();
+fn kept(record: &Record, chain: &Chain) -> bool {
+    if let RData::CNAME(_) = record.data {
+        return chain.links.iter().any(|link| std::ptr::eq(*link, record));
     }
-    (links, name)
-}
-
-fn alias<'a>(record: &'a Record, owner: &Name) -> Option<&'a Name> {
-    match &record.data {
-        RData::CNAME(target) if &record.name == owner => Some(&target.0),
-        _ => None,
-    }
-}
-
-fn kept(record: &Record, links: &[(Name, Name)], end: &Name) -> bool {
-    if let RData::CNAME(target) = &record.data {
-        return links
-            .iter()
-            .any(|(owner, next)| owner == &record.name && next == &target.0);
-    }
-    SUPPORTED_TYPES.contains(&record.record_type()) && &record.name == end
+    record.dns_class == DNSClass::IN
+        && SUPPORTED_TYPES.contains(&record.record_type())
+        && &record.name == chain.end
 }
 
 #[cfg(test)]
@@ -191,7 +169,7 @@ mod tests {
             cname("www.example.", "edge.example."),
             cname("edge.example.", "host.cdn.example."),
             a("host.cdn.example.", "8.8.8.8"),
-            // Off the chain: another owner, a second alias of a chain name's sibling.
+            // Off the chain: another owner, and its alias into the chain.
             a("other.example.", "8.8.4.4"),
             cname("other.example.", "host.cdn.example."),
             // On a chain name that is not the end: not an answer for the question.
@@ -199,25 +177,29 @@ mod tests {
             // Unsupported type at the end of the chain.
             record("host.cdn.example.", RData::NS(NS(name("ns.example.")))),
         ];
-        let kept = on_chain(&name("WWW.example."), answers.clone());
-        assert_eq!(kept, answers[..3].to_vec());
+        let kept = on_chain(&name("WWW.example."), &answers);
+        assert_eq!(kept, Some(answers[..3].to_vec()));
     }
 
     #[test]
-    fn a_chain_stops_after_eight_hops() {
-        let hops: Vec<Record> = (0..10)
-            .map(|hop| {
-                cname(
-                    &format!("h{hop}.example."),
-                    &format!("h{}.example.", hop + 1),
-                )
-            })
-            .chain([a("h10.example.", "8.8.8.8"), a("h8.example.", "8.8.4.4")])
-            .collect();
-        let kept = on_chain(&name("h0.example."), hops.clone());
-        let mut expected = hops[..8].to_vec();
-        expected.push(hops[11].clone());
-        assert_eq!(kept, expected);
+    fn an_invalid_chain_keeps_nothing() {
+        let cycle = vec![
+            cname("a.example.", "b.example."),
+            cname("b.example.", "a.example."),
+            a("a.example.", "8.8.8.8"),
+        ];
+        assert_eq!(on_chain(&name("a.example."), &cycle), None);
+    }
+
+    #[test]
+    fn records_of_another_class_are_dropped() {
+        let mut chaos = a("a.example.", "8.8.4.4");
+        chaos.dns_class = DNSClass::CH;
+        let answers = vec![a("a.example.", "8.8.8.8"), chaos];
+        assert_eq!(
+            on_chain(&name("a.example."), &answers),
+            Some(answers[..1].to_vec())
+        );
     }
 
     #[test]
@@ -227,8 +209,8 @@ mod tests {
             RData::TXT(TXT::try_new([b"v".to_vec()].into_iter()).unwrap()),
         );
         assert_eq!(
-            on_chain(&name("t.example."), vec![text.clone()]),
-            vec![text]
+            on_chain(&name("t.example."), std::slice::from_ref(&text)),
+            Some(vec![text])
         );
         assert!(!rebinds(&[a("a.example.", "8.8.8.8")]));
         for private in ["10.0.0.1", "127.0.0.1", "169.254.169.254"] {

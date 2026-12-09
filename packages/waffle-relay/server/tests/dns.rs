@@ -490,6 +490,36 @@ async fn an_inline_cname_chain_is_limited_to_eight_hops() {
 }
 
 #[tokio::test]
+async fn an_invalid_inline_cname_chain_fails_closed() {
+    let host = "split.relay.test";
+    let name = |text: &str| Name::from_ascii(format!("{text}.")).unwrap();
+    let alias = |owner: &str, target: &str| {
+        Record::from_rdata(name(owner), 60, RData::CNAME(CNAME(name(target))))
+    };
+    let address = |owner: &str, ip: &str| {
+        Record::from_rdata(name(owner), 60, RData::A(A(ip.parse().unwrap())))
+    };
+    // Competing targets: whichever came first would decide the dialed address.
+    let competing = vec![
+        alias(host, "a.relay.test"),
+        alias(host, "b.relay.test"),
+        address("a.relay.test", "8.8.8.8"),
+        address("b.relay.test", "8.8.4.4"),
+    ];
+    let cycle = vec![
+        alias(host, "loop.relay.test"),
+        alias("loop.relay.test", host),
+    ];
+    for records in [competing, cycle] {
+        let fixture = fixture(zone(&[(host, Reply::Records(records), ips(&[]))])).await;
+        assert_eq!(
+            open(&relay(&fixture, &[host]), host).await,
+            Err(TcpErrorCode::DnsFailed)
+        );
+    }
+}
+
+#[tokio::test]
 async fn an_unrelated_address_in_an_alias_reply_is_ignored() {
     let host = "owner.relay.test";
     let target = "target.relay.test";

@@ -1,8 +1,10 @@
 //! DNS scope (ADR 008): a name resolves only inside operator DNS scope ∩ token DNS scope.
 //!
 //! - Operator DNS scope is the hostnames of the operator's entries, TCP and UDP alike, or, with
-//!   `dns.public: true`, any public name: one outside the special-use zones, and a reverse-mapping
-//!   name only for a complete global address.
+//!   `dns.public: true`, any public name: one with at least two labels outside the special-use and
+//!   private-network zones, and a reverse-mapping name only for a complete global address.
+//!   `dns.public` assumes the relay's resolver serves the public DNS view; the address filter cannot
+//!   protect TXT, SRV or other records of a private zone it might also serve.
 //! - Token DNS scope applies the absent-vs-empty rule per transport first. With both claims absent
 //!   it is the operator DNS scope. Otherwise an absent `dst` contributes the operator's TCP
 //!   hostnames, a present claim contributes its own hostnames, and an empty claim none.
@@ -22,16 +24,29 @@ use crate::token::Claims;
 /// The longest name, in presentation form without its trailing dot.
 const MAX_NAME: usize = 253;
 const MAX_LABEL: usize = 63;
-/// Special-use zones `dns.public` never opens (RFC 6761, 6762, 7686, 8375 and 9476, and the
-/// ICANN-reserved `internal`).
-const SPECIAL_USE: [&str; 7] = [
+/// Zones `dns.public` never opens: the special-use names (RFC 6761, 6762, 7686, 8375, 9476 and
+/// the IANA special-use registry), the ICANN-reserved `internal`, and suffixes widely used for
+/// private networks. A name in one of them resolves only when the operator lists it. Every other
+/// `arpa` name is outside public scope too, except a reverse-mapping name of a global address.
+const NON_PUBLIC_ZONES: [&str; 18] = [
     "localhost",
     "local",
     "internal",
-    "home.arpa",
     "invalid",
+    "test",
+    "example",
+    "example.com",
+    "example.net",
+    "example.org",
     "onion",
     "alt",
+    "arpa",
+    "lan",
+    "home",
+    "corp",
+    "localdomain",
+    "intranet",
+    "private",
 ];
 const IPV4_REVERSE: &str = "in-addr.arpa";
 const IPV6_REVERSE: &str = "ip6.arpa";
@@ -102,11 +117,13 @@ fn names(scope: &[Target], name: &str) -> bool {
     scope.iter().any(|target| target.host == name)
 }
 
+/// A public name has at least two labels and lies outside [`NON_PUBLIC_ZONES`]. A single-label
+/// name is a search-list or private-network name, never a public one.
 fn public_name(name: &str) -> bool {
     if let Some(address) = reverse_address(name) {
         return address.is_some_and(is_public);
     }
-    !SPECIAL_USE.iter().any(|zone| within(name, zone))
+    name.contains('.') && !NON_PUBLIC_ZONES.iter().any(|zone| within(name, zone))
 }
 
 fn within(name: &str, zone: &str) -> bool {
@@ -229,12 +246,12 @@ mod tests {
         let neither = claims(None, None);
         assert!(resolves(&neither, "db.example"));
         assert!(resolves(&neither, "dns.example"));
-        assert!(!resolves(&neither, "public.example"));
+        assert!(!resolves(&neither, "public.example.dev"));
 
         // A token naming a host the operator does not list never widens the scope.
-        let scoped = claims(Some(&["public.example", "db.example"]), None);
+        let scoped = claims(Some(&["public.example.dev", "db.example"]), None);
         assert!(resolves(&scoped, "db.example"));
-        assert!(!resolves(&scoped, "public.example"));
+        assert!(!resolves(&scoped, "public.example.dev"));
         // An operator-listed but token-excluded name is out of scope.
         assert!(!resolves(&scoped, "dns.example"));
     }
@@ -243,10 +260,15 @@ mod tests {
     fn public_scope_still_intersects_with_the_token() {
         let public = policy(true);
         let resolves = |claims: &Claims, name: &str| in_scope(&public, claims, name);
-        assert!(resolves(&claims(None, None), "public.example"));
+        assert!(resolves(&claims(None, None), "public.example.dev"));
+        // Private names stay explicit-only: listed `.example` names resolve, others never do.
+        assert!(resolves(&claims(None, None), "db.example"));
+        for private in ["printer", "printer.example", "nas.lan"] {
+            assert!(!resolves(&claims(None, None), private), "{private}");
+        }
         let scoped = claims(Some(&["db.example"]), None);
         assert!(resolves(&scoped, "db.example"));
-        assert!(!resolves(&scoped, "public.example"));
+        assert!(!resolves(&scoped, "public.example.dev"));
         assert!(!resolves(&scoped, "dns.example"));
     }
 
@@ -256,10 +278,10 @@ mod tests {
         let resolves = |claims: &Claims, name: &str| in_scope(&public, claims, name);
         // `udp` present, `dst` absent: the operator's TCP hostnames plus the UDP claim's, not every
         // public name.
-        let udp_claim = claims(None, Some(&["public.example"]));
+        let udp_claim = claims(None, Some(&["public.example.dev"]));
         assert!(resolves(&udp_claim, "db.example"));
-        assert!(resolves(&udp_claim, "public.example"));
-        assert!(!resolves(&udp_claim, "other.example"));
+        assert!(resolves(&udp_claim, "public.example.dev"));
+        assert!(!resolves(&udp_claim, "other.example.dev"));
         // An issued UDP-only token carries `dst: []`: only its UDP hostnames.
         let issued = claims(Some(&[]), Some(&["dns.example"]));
         assert!(resolves(&issued, "dns.example"));
@@ -267,7 +289,7 @@ mod tests {
         // Both claims empty grant no name at all.
         let empty = claims(Some(&[]), Some(&[]));
         assert!(!resolves(&empty, "db.example"));
-        assert!(!resolves(&empty, "public.example"));
+        assert!(!resolves(&empty, "public.example.dev"));
         // Mixed claims contribute both lists.
         let mixed = claims(Some(&["db.example"]), Some(&["dns.example"]));
         assert!(resolves(&mixed, "db.example") && resolves(&mixed, "dns.example"));
@@ -275,7 +297,7 @@ mod tests {
     }
 
     #[test]
-    fn public_names_exclude_special_use_and_private_reverse_names() {
+    fn public_names_exclude_single_labels_special_use_private_zones_and_reverse_names() {
         for name in [
             "localhost",
             "a.localhost",
@@ -285,6 +307,18 @@ mod tests {
             "x.invalid",
             "hidden.onion",
             "a.alt",
+            "printer",
+            "com",
+            "nas.lan",
+            "db.test",
+            "a.example",
+            "www.example.com",
+            "box.home",
+            "app.corp",
+            "host.localdomain",
+            "wiki.intranet",
+            "vault.private",
+            "resolver.arpa",
             "1.0.0.10.in-addr.arpa",
             "1.0.0.127.in-addr.arpa",
             "0.0.10.in-addr.arpa",
@@ -297,8 +331,9 @@ mod tests {
             assert!(!public_name(name), "{name}");
         }
         for name in [
-            "example.com",
-            "notlocal.example",
+            "example.de",
+            "notlocal.example.dev",
+            "lan.example.dev",
             "8.8.8.8.in-addr.arpa",
             &ip6_reverse("2001:4860:4860::8888"),
         ] {

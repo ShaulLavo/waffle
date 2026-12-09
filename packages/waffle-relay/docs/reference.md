@@ -59,22 +59,30 @@ The optional issuer is `{ credentialFile, ttlSeconds, destinations, udp? }`. Its
 
 `POST /v1/dns` shares the issuer's Origin, CORS and preflight handling. It requires a bearer relay
 token and `Content-Type: application/dns-message`. The body is one query of at most 4 KiB, with
-exactly one class-IN question and no records other than OPT. A missing or invalid token is 401,
+exactly one class-IN question, no records other than OPT and no bytes after the message. A missing or invalid token is 401,
 another content type 415, a larger body 413 and any other malformed request 400, each with
 `{ code }`. Every request counts as one attempt against the subject's `attemptsPerMinute` and holds
 one of its `maxConnectionsPerSubject` slots until the reply; over either limit is 429 `limit`.
 
 A name resolves only inside operator DNS scope ∩ token DNS scope. Operator scope is the entries'
-hostnames, or every public name with `dns.public`. Public names exclude `localhost`, `local`,
-`internal`, `home.arpa`, `invalid`, `onion`, `alt` and reverse names of non-global addresses. Token
+hostnames, or every public name with `dns.public`. A public name has at least two labels. It lies
+outside the special-use zones (`localhost`, `local`, `internal`, `invalid`, `test`, `example`,
+`example.com`, `example.net`, `example.org`, `onion`, `alt`, and `arpa` except reverse names of global
+addresses) and the common private-network suffixes (`lan`, `home`, `corp`, `localdomain`,
+`intranet`, `private`). Such names resolve only when an entry lists them. `dns.public` assumes the
+relay's resolver serves the public DNS view: the address check cannot screen the TXT, SRV or other
+records of a private zone. Leave it off when that resolver also serves private zones. Token
 scope is the operator scope when both claims are absent. Otherwise it is the hostnames of each
 present claim, plus the entries' hostnames when `dst` is absent. A name outside scope gets
-`NXDOMAIN` with Extended DNS Error 18 (Prohibited), and the relay sends no upstream query.
+`NXDOMAIN` with Extended DNS Error 18 (Prohibited), and the relay sends no upstream query. An
+Extended DNS Error travels in OPT, so a request without EDNS gets the same `NXDOMAIN` without it.
 
 Question types A, AAAA, CNAME, TXT, MX, SRV, PTR and CAA go to the relay's resolver within
 `connectTimeoutMs`; other types get `NOTIMP`. A resolver failure or timeout is `SERVFAIL`. The
 relay rebuilds every reply: the request's ID and question, the upstream response code, and only the
-CNAME chain from the question name plus the supported records of the chain's last name. Authority
+CNAME chain from the question name plus the supported records of the chain's last name. The chain
+must be valid: each name on it owns at most one class-IN CNAME, no name repeats and it has at most
+eight links. Any other chain is `SERVFAIL` with no records. Authority
 and Additional are dropped. OPT appears only when the request had one, advertising 1232 bytes. For
 a name without a `connect` override, any non-global A or AAAA answer turns the reply into
 `NXDOMAIN` with Extended DNS Error 15 (Blocked). An override name answers with the resolver's view.
