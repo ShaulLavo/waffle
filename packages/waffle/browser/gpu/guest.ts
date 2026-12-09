@@ -1,6 +1,7 @@
 import { allocateSharedControl } from "../../memory/control.js";
 import {
   GrantRevocation,
+  GraphicsMessage,
   OpenControl,
   OpenStatus,
   type GraphicsConnection,
@@ -84,7 +85,7 @@ export function createGraphicsGuest(
     entry.payload.mirror(reason);
     publishTerminal(entry, reason);
     mapDelete(connections, id);
-    send({ __proto__: null, type: "close", id });
+    send({ __proto__: null, type: GraphicsMessage.CLOSE, id });
     return 0;
   };
   const open = (flags: number, ptr: number): number => {
@@ -107,7 +108,14 @@ export function createGraphicsGuest(
     };
     const id = next++;
     mapSet(connections, id, entry);
-    const message: GraphicsOpen = { type: "open", id, control, commands, replies, arena };
+    const message: GraphicsOpen = {
+      type: GraphicsMessage.OPEN,
+      id,
+      control,
+      commands,
+      replies,
+      arena,
+    };
     try {
       send(message);
     } catch {

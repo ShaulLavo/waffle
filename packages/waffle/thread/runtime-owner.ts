@@ -24,7 +24,13 @@ import {
 } from "./lane.js";
 import type { GuestEntry } from "./entry.js";
 import type { GuestWorkerEvent, GuestWorkerRequest } from "./guest-worker.js";
-import { ThreadOp, type ThreadKey, type CallKey, type ThreadResult } from "./protocol.js";
+import {
+  GuestCommand,
+  ThreadOp,
+  type ThreadKey,
+  type CallKey,
+  type ThreadResult,
+} from "./protocol.js";
 import type {
   ThreadLaunchOptions,
   ThreadServiceCommand,
@@ -475,7 +481,7 @@ export class RuntimeThreadOwner {
   private enter(guest: Guest): void {
     if (this.phase !== OwnerPhase.Open || this.winner()) return;
     guest.phase = "running";
-    guest.worker.postMessage({ kind: "enter" });
+    guest.worker.postMessage({ kind: GuestCommand.ENTER });
   }
   private receiveGuest(guest: Guest, event: GuestWorkerEvent): void {
     if (!sameThread(guest.thread, event.thread) || guest.phase === "stopped") return;
@@ -520,7 +526,7 @@ export class RuntimeThreadOwner {
     for (const guest of this.guests.values()) {
       guest.ready.resolve("closed");
       guest.wait.beginTerminal();
-      guest.worker.postMessage({ kind: "close" });
+      guest.worker.postMessage({ kind: GuestCommand.CLOSE });
       void guest.lane.retire().catch((error) => this.fail(error));
     }
   }

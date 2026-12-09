@@ -6,11 +6,22 @@ import type { HostAcquiredExecutableLease, HostExecutableProbe } from "../vfs/wo
 import type { ExecutableBindingStore } from "./bindings.js";
 import type { HostCommand, HostCommandDefinition } from "./command.js";
 import { ExecutableFormatError } from "./start-failure.js";
-import { ProcessErrno, ProcessError, type ProcessContext, type ProcessHandle } from "./types.js";
+import {
+  CommandPrograms,
+  ProcessErrno,
+  ProcessError,
+  type ProcessContext,
+  type ProcessHandle,
+} from "./types.js";
+import { objectFreeze } from "./intrinsics.ts";
+
+/** Where a registered program runs: in a guest Worker or in the host page. */
+export const ExecutionKind = objectFreeze({ GUEST: "guest", HOST: "host" });
+export type ExecutionKind = (typeof ExecutionKind)[keyof typeof ExecutionKind];
 
 /** Page-owned registration, captured with the program, never decoded from guest metadata. */
 export interface AdapterExecution {
-  readonly kind: "guest" | "host";
+  readonly kind: ExecutionKind;
   readonly launch: (context: ProcessContext) => ProcessHandle | Promise<ProcessHandle>;
   /**
    * Threaded images: `refuse` for a launcher with no thread worker route, `interpreter` for a
@@ -238,15 +249,6 @@ export class ExecutableNotRunnable extends Error {
   }
 }
 
-/**
- * Guest programs a command tree may run:
- * - `"byte-backed"`: interrupt-rewritten byte-backed guest Wasm (both registered source programs
- *   and executable raw VFS `\0asm` files on the built-in Preview 1 guest launcher).
- * - `"guest"`: also admits registered `cooperative: true` guest modules.
- * Neither admits host commands, host adapters, scripts, or non-Wasm files.
- */
-export type CommandPrograms = "byte-backed" | "guest";
-
 type AdmissionPolicy = "execute" | CommandPrograms;
 
 export interface ExecutableResolveOptions {
@@ -349,7 +351,7 @@ export class ExecutableRegistry {
     for (let depth = 0; ; depth++) {
       if (!target) throw new ExecutableNotFound(target);
       const entry = this.entries.get(target);
-      if (policy === "byte-backed" || policy === "guest") {
+      if (policy === CommandPrograms.BYTE_BACKED || policy === CommandPrograms.GUEST) {
         this.admitGuestBound(entry, target, undefined, undefined, policy);
         return;
       }
@@ -515,7 +517,7 @@ export class ExecutableRegistry {
         }
         return await this.resolveCommand(entry, target.argv, holder, assertActive, signal);
       }
-      if (options?.refuseHosted && entry.execution?.kind === "host") {
+      if (options?.refuseHosted && entry.execution?.kind === ExecutionKind.HOST) {
         throw new ExecutableFormatError(`${name} is a hosted adapter; unsupported in fork exec`);
       }
       const module = await this.loadRegisteredModule(entry.module, target.onLoad, signal);
@@ -997,7 +999,7 @@ export class ExecutableRegistry {
         ...(lease ? { lease } : {}),
       };
     }
-    if (ctx.policy === "byte-backed" || ctx.policy === "guest") {
+    if (ctx.policy === CommandPrograms.BYTE_BACKED || ctx.policy === CommandPrograms.GUEST) {
       throw new ExecutableNotRunnable(probe.path, false, ErrnoName.EACCES);
     }
     if (isShebangPrefix(probe.prefix)) {
@@ -1032,12 +1034,12 @@ export class ExecutableRegistry {
     scriptName: string,
     ctx: AdmitContext,
   ): Promise<AdmittedTarget> {
-    if (ctx.policy === "byte-backed" || ctx.policy === "guest") {
+    if (ctx.policy === CommandPrograms.BYTE_BACKED || ctx.policy === CommandPrograms.GUEST) {
       return this.admitGuestBound(entry, path, holder, argv, ctx.policy);
     }
     if (!entry) throw new ExecutableNotFound(path);
     if ("script" in entry) {
-      if (ctx.refuseHosted && entry.execution?.kind === "host") {
+      if (ctx.refuseHosted && entry.execution?.kind === ExecutionKind.HOST) {
         throw new ExecutableFormatError(`${path} is a hosted script; unsupported in fork exec`);
       }
       holder?.release();
@@ -1056,7 +1058,7 @@ export class ExecutableRegistry {
         ...(lease ? { lease } : {}),
       };
     }
-    if (ctx.refuseHosted && entry.execution?.kind === "host") {
+    if (ctx.refuseHosted && entry.execution?.kind === ExecutionKind.HOST) {
       throw new ExecutableFormatError(`${path} is a hosted adapter; unsupported in fork exec`);
     }
     const lease = holder?.take();
@@ -1079,8 +1081,8 @@ export class ExecutableRegistry {
       !entry ||
       "script" in entry ||
       "command" in entry ||
-      (programs === "byte-backed" && !entry.interruptible) ||
-      entry.execution?.kind !== "guest"
+      (programs === CommandPrograms.BYTE_BACKED && !entry.interruptible) ||
+      entry.execution?.kind !== ExecutionKind.GUEST
     ) {
       throw new ExecutableNotRunnable(path, false, ErrnoName.EACCES);
     }

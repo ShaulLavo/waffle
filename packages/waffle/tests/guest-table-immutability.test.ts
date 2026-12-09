@@ -7,6 +7,9 @@ import { SyntheticKind, SyntheticName } from "../core/synthetic-names.js";
 import { GroupPlan } from "../memory/reservations.js";
 import { SharedMemoryRefusalKind } from "../memory/shared-memory-refusal.js";
 import { FilesystemWait } from "../proc/abi/poll.js";
+import { GraphicsMessage } from "../browser/display/protocol.js";
+import { NetRequestType } from "../browser/net/protocol.js";
+import { GuestCommand } from "../thread/protocol.js";
 import { OutputStream } from "../browser/worker/process-bindings.js";
 import { RingBindKind } from "../proc/pipe/ring.js";
 import { UntransferableReason } from "../proc/owner/attachment.js";
@@ -109,6 +112,9 @@ const TABLES: Readonly<Record<string, object>> = {
   WatchBatchKind,
   SignalDispatchKind,
   VfsSlotKind: SlotKind,
+  NetRequestType,
+  GraphicsMessage,
+  GuestCommand,
 };
 
 for (const [name, table] of Object.entries(TABLES)) {

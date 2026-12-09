@@ -17,6 +17,7 @@ import {
   GPU_ERRNO,
   GPU_TERMINAL,
   GrantRevocation,
+  GraphicsMessage,
   OpenControl,
   RING_PUBLICATION_WORD,
   RING_WAKE_CELL,
@@ -437,7 +438,7 @@ export function createDisplayOwner(checkLive: () => void, options: DisplayOwnerO
           typeof data === "object" &&
           data !== null &&
           "type" in data &&
-          data.type === "close" &&
+          data.type === GraphicsMessage.CLOSE &&
           "id" in data &&
           typeof data.id === "number" &&
           service

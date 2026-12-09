@@ -1,3 +1,5 @@
+import { objectFreeze } from "../../proc/intrinsics/core.js";
+
 /** Cloneable launch authority. Never supplied by a guest or inherited by its children. */
 export interface GraphicsConnection {
   readonly port: MessagePort;
@@ -14,8 +16,11 @@ export interface GraphicsGrant {
   dispose(): void;
   retired(): Promise<void>;
 }
+/** The `type` of each message a guest posts on its graphics connection port. */
+export const GraphicsMessage = objectFreeze({ OPEN: "open", CLOSE: "close" } as const);
+
 export interface GraphicsOpen {
-  readonly type: "open";
+  readonly type: typeof GraphicsMessage.OPEN;
   readonly id: number;
   readonly control: SharedArrayBuffer;
   readonly commands: SharedArrayBuffer;

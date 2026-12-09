@@ -1,11 +1,7 @@
 import type { RuntimeTerminal } from "../core/terminal-handle.js";
 import { snapshotCommand } from "./command-options.js";
 import type { Runtime } from "../runtime.js";
-import type { CommandPrograms } from "./registry.js";
-import type { ProcessExit, ProcessSignal } from "./types.js";
-
-/** @public What happens to the rest of the tree when the command's first process ends. */
-export type CommandLeaderExit = "join" | "stop";
+import type { CommandLeaderExit, CommandPrograms, ProcessExit, ProcessSignal } from "./types.js";
 
 export interface CommandOutputOptions {
   readonly limitBytes?: number;

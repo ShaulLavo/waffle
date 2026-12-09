@@ -10,9 +10,9 @@ import { findDirectoryJob } from "../proc/directory.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
 import type { ProcessAdmissionEvent } from "../proc/admission.js";
 import { readOutcome } from "../proc/outcome.js";
-import { ExecutableRegistry, type CommandPrograms } from "../proc/registry.js";
+import { ExecutableRegistry } from "../proc/registry.js";
 import { ProcessTable } from "../proc/table.js";
-import type { ProcessContext } from "../proc/types.js";
+import type { CommandPrograms, ProcessContext } from "../proc/types.js";
 import {
   createWorkerProcessTransport,
   WorkerProcessClient,
