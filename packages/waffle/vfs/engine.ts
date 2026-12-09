@@ -1530,6 +1530,7 @@ export class VfsEngine {
       driver: target.mount.driver,
       flags: target.mount.flags,
       inode: target.inode.ino,
+      directory: target.inode.kind === NodeKinds.DIRECTORY,
       options,
     });
     const file = createOpenFileHandle(this.ofdHost(), shared, policy.caller);
@@ -1589,7 +1590,8 @@ export class VfsEngine {
             fsId: mount.driverRef.fsId,
             driver: mount.driver,
             flags: mount.flags,
-            inode,
+            inode: inode.ino,
+            directory: inode.kind === NodeKinds.DIRECTORY,
             options,
           }),
           caller,

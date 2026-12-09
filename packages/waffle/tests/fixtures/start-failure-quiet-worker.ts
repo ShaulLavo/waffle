@@ -13,7 +13,7 @@ self.onmessage = ({ data }) => {
   void bootstrap(data, {
     setup({ fs }) {
       fs.preopen = () => 1;
-      fs.retain = () => {};
+      fs.retain = (handle) => handle;
       fs.release = () => {};
     },
     instantiated() {

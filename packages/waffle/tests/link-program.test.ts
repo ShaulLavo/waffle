@@ -821,7 +821,7 @@ test("finish reentered by the final relocation clears linked table slots", async
         ...hooks,
         setup({ fs }) {
           fs.preopen = () => 1;
-          fs.retain = () => {};
+          fs.retain = (handle) => handle;
           fs.release = () => {};
         },
         namespaces(context) {

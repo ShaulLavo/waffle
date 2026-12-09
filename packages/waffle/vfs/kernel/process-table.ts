@@ -538,11 +538,11 @@ export class KernelProcessTable {
         await this.applyStageOpen(staged, action, runState);
         return;
       case StageActionKind.CLOSE:
-        await staged.fds.close(action.fd);
+        staged.fds.close(action.fd);
         runState.wasiRightsByKfd.delete(action.fd);
         return;
       case StageActionKind.DUP2: {
-        await staged.fds.dup2ForSpawn(action.oldFd, action.newFd);
+        staged.fds.dup2ForSpawn(action.oldFd, action.newFd);
         if (action.oldFd === action.newFd) return;
         const inherited = runState.wasiRightsByKfd.get(action.oldFd);
         if (inherited) runState.wasiRightsByKfd.set(action.newFd, inherited);
@@ -557,7 +557,7 @@ export class KernelProcessTable {
         await this.applyStageFchdir(staged, action);
         return;
       case StageActionKind.CLOSEFROM:
-        await staged.fds.closeFrom(action.lowFd);
+        staged.fds.closeFrom(action.lowFd);
         deleteKfdRightsFrom(runState.wasiRightsByKfd, action.lowFd);
         return;
       case StageActionKind.GUEST_CLOSE:
@@ -694,7 +694,7 @@ export class KernelProcessTable {
       if (!staged.alive) {
         throw new VfsErrnoError(Errno.ESRCH, `Staged process ${staged.pid} retired during open`);
       }
-      await staged.fds.installAt(action.targetFd, ofd, {
+      staged.fds.installAt(action.targetFd, ofd, {
         cloexec: action.cloexec,
         rights,
         retain,
@@ -1432,10 +1432,17 @@ export class KernelProcessTable {
     for (const entry of detachedFds) {
       await entry.ofd.drop();
     }
+    // Descriptors closed before the release still reclaim their descriptions; the tombstone
+    // resolves only after those finish, and their failures fail the release.
+    let reclaimFailure: { readonly error: unknown } | undefined;
+    await proc.fds.reclaimed().catch((error: unknown) => {
+      reclaimFailure = { error };
+    });
     const orphanForkChildren = this.listForkChildrenByParent(proc.contextKey);
     for (let i = 0; i < orphanForkChildren.length; i++) {
       await this.exitForkChild(orphanForkChildren[i]!, ForkExitMode.EXIT).catch(() => {});
     }
+    if (reclaimFailure) throw reclaimFailure.error;
   }
 
   async exitAll(): Promise<void> {

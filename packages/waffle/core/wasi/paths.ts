@@ -15,6 +15,7 @@ import {
   type FileStat,
   type ResolvedPath,
   type TtyDeviceIdentity,
+  type WasiGrantRequest,
 } from "../filesystem.js";
 import { pathByteLength, writePathBytes } from "../path-bytes.js";
 import {
@@ -82,6 +83,25 @@ export function resolvePathDir(
   if (!entry) return EBADF;
   if (entry.resource.kind !== NodeKinds.DIRECTORY) return ENOTDIR;
   return { entry, handle: entry.resource.handle };
+}
+
+/** A WASI directory descriptor a path operation runs relative to, with the handle it resolves from. */
+export type PathDir = Exclude<ReturnType<typeof resolvePathDir>, number>;
+
+/**
+ * Run `op` on directory `fd` once its binding holds WASI `right`, with the kernel requests `op`
+ * makes authorized under `right` on the directory's slot (the root preopen's for `AT_FDCWD`).
+ */
+export function withPathDir(
+  state: WasiState,
+  fd: number,
+  right: bigint,
+  op: (target: PathDir) => number,
+): number {
+  const target = resolvePathDir(state, fd);
+  if (typeof target === "number") return target;
+  if ((target.entry.rightsBase & right) !== right) return ENOTCAPABLE;
+  return state.descriptors.withGrantRight(target.entry, right, () => op(target));
 }
 
 export function resolveVirtualMachineId(
@@ -295,10 +315,19 @@ export function pathRealpath(
   // Either result would clobber the other.
   if (capacity > 0 && buf < used + 4 && used < buf + capacity) return EINVAL;
   const path = guestPathname(bytes, ptr, len);
-  const target = resolvePathDir(state, fd);
-  if (typeof target === "number") return target;
-  const { entry, handle } = target;
-  if (!(entry.rightsBase & RIGHT_PATH_FILESTAT_GET)) return ENOTCAPABLE;
+  return withPathDir(state, fd, RIGHT_PATH_FILESTAT_GET, (target) =>
+    realpathIn(state, target, path, buf, capacity, used),
+  );
+}
+
+function realpathIn(
+  state: WasiState,
+  { entry, handle }: PathDir,
+  path: string,
+  buf: number,
+  capacity: number,
+  used: number,
+): number {
   const rooted = wasiRooted(state);
   let real = state.opts.fs.realpath(handle, path, rooted);
   if (real === ENOENT) {
@@ -337,14 +366,12 @@ export function pathProbe(
   if (wanted === undefined) return EINVAL;
   const paths = probePathnames(bytes.subarray(ptr, ptr + len));
   if (paths === undefined) return EINVAL;
-  const target = resolvePathDir(state, fd);
-  if (typeof target === "number") return target;
-  const { entry, handle } = target;
-  if (!(entry.rightsBase & RIGHT_PATH_FILESTAT_GET)) return ENOTCAPABLE;
-  const index = state.opts.fs.probe(handle, paths, wanted, wasiRooted(state));
-  // Reacquire after the service round trip; another thread may have grown shared memory.
-  state.memory.view().setUint32(found, index < 0 ? 0xffffffff : index, true);
-  return SUCCESS;
+  return withPathDir(state, fd, RIGHT_PATH_FILESTAT_GET, ({ handle }) => {
+    const index = state.opts.fs.probe(handle, paths, wanted, wasiRooted(state));
+    // Reacquire after the service round trip; another thread may have grown shared memory.
+    state.memory.view().setUint32(found, index < 0 ? 0xffffffff : index, true);
+    return SUCCESS;
+  });
 }
 
 export function pathPermissions(
@@ -363,11 +390,19 @@ export function pathPermissions(
   if (ptr + len > bytes.length || out + 16 > bytes.length) return 21;
   const path = guestPathname(bytes, ptr, len);
   if (!path) return EINVAL;
-  const target = resolvePathDir(state, fd);
-  if (typeof target === "number") return target;
-  const { entry, handle } = target;
-  if (!(entry.rightsBase & RIGHT_PATH_FILESTAT_GET)) return ENOTCAPABLE;
   const follow = followsFinal(lookupFlags(flags), path);
+  return withPathDir(state, fd, RIGHT_PATH_FILESTAT_GET, (target) =>
+    permissionsIn(state, target, path, follow, out),
+  );
+}
+
+function permissionsIn(
+  state: WasiState,
+  { entry, handle }: PathDir,
+  path: string,
+  follow: boolean,
+  out: number,
+): number {
   const resolved = state.opts.fs.resolve(handle, path, follow, wasiRooted(state));
   let result =
     typeof resolved !== "number" && resolved.node !== undefined
@@ -398,10 +433,19 @@ export function pathSetMode(
   mode: number,
 ): number {
   if (flags & ~1) return ENOTSUP;
-  const target = resolvePathDir(state, fd);
-  if (typeof target === "number") return target;
-  const { entry, handle: dirHandle } = target;
-  if (!(entry.rightsBase & RIGHT_PATH_FILESTAT_SET_MODE)) return ENOTCAPABLE;
+  return withPathDir(state, fd, RIGHT_PATH_FILESTAT_SET_MODE, ({ handle }) =>
+    setModeIn(state, handle, ptr, len, flags, mode),
+  );
+}
+
+function setModeIn(
+  state: WasiState,
+  dirHandle: FileHandle,
+  ptr: number,
+  len: number,
+  flags: number,
+  mode: number,
+): number {
   const bytes = state.memory.bytes();
   ptr >>>= 0;
   len >>>= 0;
@@ -491,47 +535,51 @@ export function pathOpen(
   const follow = !exclusive && followsFinal(lookupFlags(dirflags), name);
   if (expectedAlias !== undefined) {
     if (fd >>> 0 === WASI_AT_FDCWD || dir !== state.descriptors.rootPreopen()) return ENOTCAPABLE;
-    return openCooperativePath(
-      state,
-      handle,
-      name,
-      follow,
-      baseOflags,
-      rightsBase,
-      rightsInheriting,
-      fdflags,
-      fdOut,
-      expectedAlias,
-      noctty,
+    return state.descriptors.withGrantRight(dir, RIGHT_PATH_OPEN, () =>
+      openCooperativePath(
+        state,
+        handle,
+        name,
+        follow,
+        baseOflags,
+        rightsBase,
+        rightsInheriting,
+        fdflags,
+        fdOut,
+        expectedAlias,
+        noctty,
+      ),
     );
   }
   let finalLink: "exclusive-create" | "follow" | "nofollow" = "nofollow";
   if (exclusive) finalLink = "exclusive-create";
   else if (follow) finalLink = "follow";
-  const alias = resolveDescriptorPath(
-    state.descriptors,
-    state.opts.fs,
-    dir,
-    name,
-    finalLink,
-    wasiRooted(state),
-    wasiMachineId(state) !== undefined,
-    handle,
-  );
-  return openResolvedPath(
-    state,
-    handle,
-    name,
-    follow,
-    baseOflags,
-    rightsBase,
-    rightsInheriting,
-    fdflags,
-    fdOut,
-    alias,
-    mode,
-    noctty,
-  );
+  const authority = dir.resource.kind === NodeKinds.DIRECTORY ? dir.resource.handle : undefined;
+  return state.descriptors.withGrantRight(dir, RIGHT_PATH_OPEN, () => {
+    const alias = resolveDescriptorPath(
+      state.descriptors,
+      state.opts.fs,
+      dir,
+      name,
+      finalLink,
+      wasiRooted(state),
+      wasiMachineId(state) !== undefined,
+      handle,
+    );
+    return openResolvedPath(
+      state,
+      handle,
+      name,
+      follow,
+      baseOflags,
+      { base: rightsBase, inheriting: rightsInheriting, authority },
+      fdflags,
+      fdOut,
+      alias,
+      mode,
+      noctty,
+    );
+  });
 }
 
 function openCooperativePath(
@@ -579,8 +627,7 @@ function openCooperativePath(
       name,
       follow,
       oflags,
-      rightsBase,
-      rightsInheriting,
+      { base: rightsBase, inheriting: rightsInheriting, authority: handle },
       fdflags,
       out + 4,
       resolved,
@@ -600,8 +647,7 @@ function openResolvedPath(
   name: string,
   follow: boolean,
   oflags: number,
-  rightsBase: bigint,
-  rightsInheriting: bigint,
+  grant: WasiGrantRequest,
   fdflags: number,
   fdOut: number,
   alias: DescriptorPath | number | undefined,
@@ -609,6 +655,7 @@ function openResolvedPath(
   noctty = false,
 ): number {
   if (typeof alias === "number") return alias;
+  const { base: rightsBase, inheriting: rightsInheriting } = grant;
   if (alias !== undefined && !("resolved" in alias)) {
     if ("ttyDevice" in alias) {
       return openTtyDevice(
@@ -676,17 +723,7 @@ function openResolvedPath(
     !(oflags & O_DIRECTORY) &&
     (stat === undefined || stat.kind === NodeKinds.FILE)
   ) {
-    return openCreatedFile(
-      state,
-      path,
-      oflags,
-      rightsBase,
-      rightsInheriting,
-      fdflags,
-      follow,
-      mode,
-      fdOut,
-    );
+    return openCreatedFile(state, path, oflags, grant, fdflags, follow, mode, fdOut);
   }
   return wasiWriteResult(
     state,
@@ -697,8 +734,7 @@ function openResolvedPath(
       stat!.kind === NodeKinds.DIRECTORY ? "directory" : "file",
       oflags,
       fdflags,
-      rightsBase,
-      rightsInheriting,
+      grant,
       stat,
     ),
     fdOut,
@@ -721,14 +757,13 @@ function openCreatedFile(
   state: WasiState,
   path: ResolvedPath,
   oflags: number,
-  rightsBase: bigint,
-  rightsInheriting: bigint,
+  grant: WasiGrantRequest,
   fdflags: number,
   follow: boolean,
   mode: number | undefined,
   fdOut: number,
 ): number {
-  const result = createFile(state, path, oflags, rightsBase, fdflags, follow, mode);
+  const result = createFile(state, path, oflags, grant, fdflags, follow, mode);
   if (typeof result !== "number") return result.error;
   const createdStat = state.opts.fs.stat(result);
   if (createdStat.kind === NodeKinds.DIRECTORY) {
@@ -742,8 +777,7 @@ function openCreatedFile(
     "file",
     oflags & ~O_TRUNC,
     fdflags,
-    rightsBase,
-    rightsInheriting,
+    grant,
     createdStat,
     true,
   );
@@ -755,18 +789,19 @@ function createFile(
   state: WasiState,
   path: ResolvedPath,
   oflags: number,
-  rightsBase: bigint,
+  grant: WasiGrantRequest,
   fdflags: number,
   follow: boolean,
   mode: number | undefined,
 ): FileHandle | { error: number } {
   const truncate = (oflags & O_TRUNC) !== 0;
-  const retained = retainIntent(rightsBase, fdflags, truncate);
+  const retained = retainIntent(grant.base, fdflags, truncate);
   const intent = {
     ...retained,
     access: retained?.access ?? OpenAccess.READWRITE,
     truncate,
     follow,
+    grant,
   };
   return state.opts.fs.create(path, "file", (oflags & O_EXCL) !== 0, intent, mode);
 }
