@@ -22,7 +22,14 @@ const DOORBELL_RECHECK_MS = 250;
 /** Yield a host task after this many consecutive immediate rescans so control messages run. */
 const IMMEDIATE_RESCAN_BUDGET = 16;
 
-type WaitOutcome = "wake" | "tick" | "immediate" | "park" | "stop";
+const WaitOutcome = {
+  wake: "wake",
+  tick: "tick",
+  immediate: "immediate",
+  park: "park",
+  stop: "stop",
+} as const;
+type WaitOutcome = (typeof WaitOutcome)[keyof typeof WaitOutcome];
 
 export interface DoorbellStats {
   /** Full scans of every registered lane. */
@@ -102,7 +109,7 @@ export class OwnerDoorbell {
     if (this.stopped || this.lanes.size === 0) return;
     atomicsStore(this.seq, OWNER_DOORBELL_KICK_ARMED, KickFlag.DISARMED);
     this.wake.disarm();
-    this.wakeWaiter?.("wake");
+    this.wakeWaiter?.(WaitOutcome.wake);
     this.start();
   }
 
@@ -115,20 +122,20 @@ export class OwnerDoorbell {
     }
     this.kickPorts.clear();
     this.wake.disarm();
-    this.wakeWaiter?.("stop");
+    this.wakeWaiter?.(WaitOutcome.stop);
   }
 
   private onKick(): void {
     if (this.stopped || this.lanes.size === 0) return;
     atomicsStore(this.seq, OWNER_DOORBELL_KICK_ARMED, KickFlag.DISARMED);
     this.wake.disarm();
-    this.wakeWaiter?.("wake");
+    this.wakeWaiter?.(WaitOutcome.wake);
   }
 
   private park(): void {
     atomicsStore(this.seq, OWNER_DOORBELL_KICK_ARMED, KickFlag.DISARMED);
     this.wake.disarm();
-    this.wakeWaiter?.("park");
+    this.wakeWaiter?.(WaitOutcome.park);
   }
 
   private start(): void {
@@ -149,9 +156,9 @@ export class OwnerDoorbell {
         if (this.barrier) await this.barrier("scanned");
         if (this.stopped || this.lanes.size === 0) return;
         const outcome = await this.nextWait(observed, immediate);
-        if (outcome === "stop") return;
-        backstop = outcome === "tick";
-        immediate = outcome === "immediate" ? immediate + 1 : 0;
+        if (outcome === WaitOutcome.stop) return;
+        backstop = outcome === WaitOutcome.tick;
+        immediate = outcome === WaitOutcome.immediate ? immediate + 1 : 0;
       }
     } finally {
       this.running = false;
@@ -160,11 +167,12 @@ export class OwnerDoorbell {
   }
 
   private nextWait(observed: number, immediate: number): Promise<WaitOutcome> {
-    if (this.stopped) return PromiseConstructor.resolve("stop");
-    if (this.lanes.size === 0) return PromiseConstructor.resolve("park");
+    if (this.stopped) return PromiseConstructor.resolve(WaitOutcome.stop);
+    if (this.lanes.size === 0) return PromiseConstructor.resolve(WaitOutcome.park);
     const wait = this.waitForSequence(observed);
     if (wait) return wait;
-    if (immediate + 1 < IMMEDIATE_RESCAN_BUDGET) return PromiseConstructor.resolve("immediate");
+    if (immediate + 1 < IMMEDIATE_RESCAN_BUDGET)
+      return PromiseConstructor.resolve(WaitOutcome.immediate);
     return this.yieldTurn();
   }
 
@@ -174,14 +182,14 @@ export class OwnerDoorbell {
       atomicsStore(this.seq, OWNER_DOORBELL_KICK_ARMED, KickFlag.DISARMED);
       return undefined;
     }
-    const unwatch = this.wake.watch(observed, () => finish("wake"));
+    const unwatch = this.wake.watch(observed, () => finish(WaitOutcome.wake));
     if (!unwatch) {
       atomicsStore(this.seq, OWNER_DOORBELL_KICK_ARMED, KickFlag.DISARMED);
       return undefined;
     }
     const waiter = PromiseConstructor.withResolvers<WaitOutcome>();
     let settled = false;
-    const untick = this.tick ? this.tick.subscribe(() => finish("tick")) : undefined;
+    const untick = this.tick ? this.tick.subscribe(() => finish(WaitOutcome.tick)) : undefined;
     const finish = (outcome: WaitOutcome) => {
       if (settled) return;
       settled = true;
@@ -206,7 +214,7 @@ export class OwnerDoorbell {
       waiter.resolve(outcome);
     };
     this.wakeWaiter = finish;
-    const timer = scheduleTimeout(() => finish("wake"), 0);
+    const timer = scheduleTimeout(() => finish(WaitOutcome.wake), 0);
     return waiter.promise;
   }
 

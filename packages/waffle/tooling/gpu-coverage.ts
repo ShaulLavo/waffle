@@ -6,10 +6,26 @@ import { compileSchema, sha256 } from "./gpu-stream.ts";
 import { list, record, text, uint, type CallLayout } from "./gpu-stream-model.ts";
 
 type Slice = "G1" | "G2";
+/** Classification of every pinned YAML declaration, in report order. */
+const CoverageCategory = {
+  selected: "selected",
+  deferred: "deferred",
+  cOnlyAdaptation: "c-only-adaptation",
+  unsupported: "unsupported",
+} as const;
 type Entry = { name: string; group: string; reason: string } & (
-  | { category: "selected"; call: Pick<CallLayout, "opcode" | "context" | "lowering"> }
-  | { category: "deferred" | "c-only-adaptation"; slice: Slice }
-  | { category: "unsupported"; boundary: "no-external-textures" | "no-native-api" }
+  | {
+      category: typeof CoverageCategory.selected;
+      call: Pick<CallLayout, "opcode" | "context" | "lowering">;
+    }
+  | {
+      category: typeof CoverageCategory.deferred | typeof CoverageCategory.cOnlyAdaptation;
+      slice: Slice;
+    }
+  | {
+      category: typeof CoverageCategory.unsupported;
+      boundary: "no-external-textures" | "no-native-api";
+    }
 );
 
 const root = resolve(import.meta.dir, "..");
@@ -76,12 +92,16 @@ function parseEntry(value: unknown, calls: ReadonlyMap<string, CallLayout>): Ent
     throw new Error(`Missing concrete reason for ${name}`);
   if (!groups.includes(group)) throw new Error(`Invalid coverage group for ${name}`);
   const base = { name, group, reason };
-  if (input.category === "selected") return selectedEntry(input, base, calls);
+  if (input.category === CoverageCategory.selected) return selectedEntry(input, base, calls);
   if (calls.has(name))
     throw new Error(`Selected stream call classified as ${String(input.category)}: ${name}`);
-  if (input.category === "deferred" || input.category === "c-only-adaptation")
+  if (
+    input.category === CoverageCategory.deferred ||
+    input.category === CoverageCategory.cOnlyAdaptation
+  )
     return { ...base, category: input.category, slice: slice(input.slice) };
-  if (input.category !== "unsupported") throw new Error(`Invalid coverage category for ${name}`);
+  if (input.category !== CoverageCategory.unsupported)
+    throw new Error(`Invalid coverage category for ${name}`);
   if (input.boundary !== "no-external-textures" && input.boundary !== "no-native-api")
     throw new Error(`Missing documented browser/guest boundary for ${name}`);
   if (unsupportedDeclarations[input.boundary] !== name)
@@ -99,7 +119,7 @@ function selectedEntry(
   const expected = { opcode: actual.opcode, context: actual.context, lowering: actual.lowering };
   if (!isDeepStrictEqual(input.call, expected))
     throw new Error(`Selected call/lowering metadata mismatch: ${base.name}`);
-  return { ...base, category: "selected", call: expected };
+  return { ...base, category: CoverageCategory.selected, call: expected };
 }
 
 /** Pure boundary validator; every declaration needs its own entry, never a default category. */
@@ -136,7 +156,7 @@ export async function checkCoverage(): Promise<Entry[]> {
 
 /** Counts come only from validated entries. C adaptations are planned, not implemented clients. */
 export function coverageReport(entries: readonly Entry[]): string {
-  const categories = ["selected", "deferred", "c-only-adaptation", "unsupported"];
+  const categories = Object.values(CoverageCategory);
   const lines = [
     "# GPU method coverage",
     "",
@@ -154,7 +174,8 @@ export function coverageReport(entries: readonly Entry[]): string {
   }
   lines.push("", "## Outside the browser/guest boundary");
   for (const entry of entries) {
-    if (entry.category === "unsupported") lines.push(`- ${entry.name}: ${entry.reason}`);
+    if (entry.category === CoverageCategory.unsupported)
+      lines.push(`- ${entry.name}: ${entry.reason}`);
   }
   lines.push(
     "",
