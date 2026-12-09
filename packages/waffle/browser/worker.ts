@@ -67,8 +67,8 @@ import { hostProgramContext, type HostProgramContext } from "./worker/host-progr
 import { ExecutionUnwind } from "../core/unwind.js";
 import { ProcessReplaced } from "../proc/exec.js";
 import { directoryState, isCollectedProcess, wakeDirectory } from "../proc/directory.js";
-import { epochAdmits, isArbiterExiting } from "../proc/directory/arbiter.js";
-import { awaitStartPermit } from "../core/control/park-lane.js";
+import { isArbiterExiting } from "../proc/directory/arbiter.js";
+import { awaitImageStart } from "./worker/start-permit.js";
 import {
   attachGroupMember,
   createJobStopController,
@@ -356,14 +356,9 @@ function startPermitted(
   };
   const epoch =
     runtimeState && req.runtimeProcess
-      ? {
-          arbiter: runtimeState.signals.arbiter,
-          admission: runtimeState.imageAdmission,
-          generation: req.runtimeProcess.generation,
-        }
+      ? { row: runtimeState, generation: req.runtimeProcess.generation }
       : undefined;
-  const admits = () => !epoch || epochAdmits(epoch.arbiter, epoch.admission, epoch.generation);
-  if (awaitStartPermit(req.parkLane, stopped, admits)) return true;
+  if (awaitImageStart(req.parkLane, epoch, stopped)) return true;
   checkFatal();
   if (runtimeState && isArbiterExiting(runtimeState.signals.arbiter)) return false;
   throw new Error("the process owner refused this image's start");

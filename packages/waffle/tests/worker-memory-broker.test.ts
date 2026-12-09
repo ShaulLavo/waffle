@@ -165,8 +165,9 @@ async function fixture(
     registry = new ExecutableRegistry();
   const module = launchOptions.module ?? memoryObservationGuest();
   registry.register("fixture", { module, adapter: "preview1" });
-  const launch = (context: ProcessContext) =>
-    (beforeLaunch?.(context), broker).launchWorker<
+  const launch = (context: ProcessContext) => {
+    beforeLaunch?.(context);
+    return broker.launchWorker<
       RuntimeWorkerRequest & {
         readonly linkPlan?: SharedLinkPlan;
         readonly worker?: Readonly<Record<string, unknown>>;
@@ -185,6 +186,7 @@ async function fixture(
         worker: context.request.worker,
       },
     });
+  };
   const broker = new BrowserProcessBroker({
     reservations,
     memoryGroups: { maximumPages: 64, stackBytes: 65_536 },

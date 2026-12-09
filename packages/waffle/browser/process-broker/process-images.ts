@@ -1259,10 +1259,6 @@ export class ProcessImages {
     return child.workerImage?.retireUnstarted() ?? false;
   }
   /**
-   * Revoke the main image's attachments (socket lane, filesystem lane, owner area, park wake).
-   * Every call returns the one settlement, which the image fence and the physical stop join.
-   */
-  /**
    * The image fence's step of the revocation: its filesystem lane's quiescence. The owner's
    * acknowledgement is joined by the stop, before terminate, never by the fence: an owner
    * request still in flight may need the fence to finish.
@@ -1273,6 +1269,10 @@ export class ProcessImages {
       child.attachments?.revoked(AttachmentName.FS, MAIN_THREAD.tid) ?? this.quiesceChild(child)
     );
   }
+  /**
+   * Revoke the main image's attachments (socket lane, filesystem lane, owner area, park wake).
+   * Every call returns the one settlement, which the image fence and the physical stop join.
+   */
   private revokeAttachments(child: RuntimeChild): Promise<void> | undefined {
     try {
       this.revokeAttachmentsNow(child);

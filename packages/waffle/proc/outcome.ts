@@ -307,7 +307,14 @@ export function markStarted(word: OutcomeWord): boolean {
     const observed = atomicsCompareExchange(cells(word), 0, previous, previous | STARTED);
     if (isInstance(word, OutcomeCell)) word.check();
     if (observed !== previous) continue;
-    return !publishSelected(word);
+    if (!hasSelection(word)) return true;
+    // A result selected before this entry committed wins and the image never enters: withdraw
+    // STARTED, so the result publishes as one selected before entry. A failed withdrawal means
+    // a claimant already published it.
+    atomicsCompareExchange(cells(word), 0, previous | STARTED, previous);
+    if (isInstance(word, OutcomeCell)) word.check();
+    publishSelected(word);
+    return false;
   }
 }
 function outcomeTag(kind: ProcessExit["kind"]): bigint {
@@ -322,7 +329,19 @@ function outcomeTag(kind: ProcessExit["kind"]): bigint {
 const OVERSIZED_SELECTION = SELECTION_LIMIT - 1;
 const START_FAILED_TAG = 3n;
 /** `exited 126`: a startup failure that lost the race with executable entry. */
-const ENTERED_FAILURE_OUTCOME = (126n << 3n) | 1n;
+const ENTERED_FAILURE_OUTCOME = terminalValue({ kind: ProcessExitKind.EXITED, code: 126 }, false);
+/**
+ * How long a claimant waits for an oversized selection's own claimant to publish it. A bound for
+ * a claimant whose realm ended between its selection and its publication, not a timing
+ * expectation: the publication follows the selection in the same synchronous sequence.
+ */
+const OVERSIZED_PUBLICATION_WAIT_MS = 1000;
+/** Published when that bound passes: the selecting realm ended as a killed one does. */
+const ABANDONED_SELECTION_OUTCOME = terminalValue(
+  { kind: ProcessExitKind.SIGNALED, code: Signal.SIGKILL },
+  false,
+);
+const clock = performance.now.bind(performance);
 
 function terminalValue(result: Pick<ProcessExit, "kind" | "code">, localSignal: boolean): bigint {
   if (!numberIsSafeInteger(result.code))
@@ -343,12 +362,14 @@ function selectionOf(value: bigint): number {
 /**
  * The published outcome of an oversized selection another claimant made. It publishes in the
  * same synchronous sequence as its selection and never blocks between them, so this waits out
- * at most that sequence.
+ * at most that sequence, or publishes `SIGKILL` for a claimant that never finished it.
  */
 function awaitOversized(word: OutcomeWord): bigint {
+  const deadline = clock() + OVERSIZED_PUBLICATION_WAIT_MS;
   for (;;) {
     const current = load(word);
     if ((current & 3n) !== 0n) return current;
+    if (clock() >= deadline) return publishTerminal(word, ABANDONED_SELECTION_OUTCOME).encoded;
   }
 }
 function arbiterOf(word: OutcomeWord): ControlCells | undefined {
@@ -374,6 +395,10 @@ function publishTerminal(
     if (observed === previous) return { encoded, published: true };
   }
 }
+function hasSelection(word: OutcomeWord): boolean {
+  const arbiter = arbiterOf(word);
+  return arbiter !== undefined && arbiterSelection(arbiter) !== undefined;
+}
 /** Publish the row's selected result if the arbiter holds one. Returns whether it did or was. */
 function publishSelected(word: OutcomeWord): boolean {
   const arbiter = arbiterOf(word);
@@ -387,6 +412,8 @@ function publishSelected(word: OutcomeWord): boolean {
  * Select `result` as the row's terminal result without publishing it, for a terminal writer
  * that must finish cleanup and drain output before observers see the outcome (`proc_exit`).
  * The first selection wins; returns the selected result, or null for a word without an arbiter.
+ * Its codes fit the selection (`proc_exit` keeps the low byte), so no claimant waits out the
+ * cleanup for an oversized one.
  */
 export function selectOutcome(
   word: OutcomeWord,

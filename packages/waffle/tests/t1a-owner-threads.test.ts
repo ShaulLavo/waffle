@@ -14,6 +14,7 @@ import {
   MAIN_THREAD_ID,
   readArbiter,
   releaseArbiterExecing,
+  SELECTION_LIMIT,
   selectArbiterExit,
 } from "../proc/directory/arbiter.ts";
 import {
@@ -202,6 +203,15 @@ describe("process arbiter", () => {
     const other = process();
     const negative = { kind: "exited", code: -1 } as const;
     expect(claimOutcome(other.row.signals.outcome, negative)).toMatchObject(negative);
+  });
+
+  test("an oversized selection whose claimant never publishes it ends as SIGKILL after a bound", () => {
+    const { row } = process();
+    // The selecting claimant's realm ended between its oversized selection (the top payload
+    // value) and its publication.
+    expect(selectArbiterExit(row.signals.arbiter, SELECTION_LIMIT - 1).own).toBe(true);
+    expect(claimOutcome(row.signals.outcome, { kind: "exited", code: 3 })).toMatchObject(KILLED);
+    expect(readOutcome(row.signals.outcome)).toMatchObject(KILLED);
   });
 
   test("T-I9: proc_exit selects its code before cleanup, and a kill in that window keeps it", async () => {

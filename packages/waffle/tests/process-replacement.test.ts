@@ -176,6 +176,8 @@ async function fixture(
      * guest does; true by default. False leaves the broker to its bounded unwind wait.
      */
     unwinds?: boolean;
+    /** Holds each such exit report until this settles. */
+    unwindReport?: Promise<void>;
     shared?: boolean;
     typed?: boolean;
     processKind?: "process" | "thread";
@@ -336,7 +338,7 @@ async function fixture(
       return options.acquired ? options.acquired(context).then(() => accepted) : accepted;
     },
   });
-  if (options.unwinds ?? true) unwindOnStop(broker, workers);
+  if (options.unwinds ?? true) unwindOnStop(broker, workers, options.unwindReport);
   const root = createWorkerProcessTransport({ identity: identities.buffer, capacity: 32 });
   const notices: WorkerProcessMessage[] = [];
   const pipeRegistry = new PipePublicationRegistry({
@@ -529,6 +531,7 @@ function unwindOnStop(
     stops: number;
     emit(data: unknown): void;
   }[],
+  held: Promise<void> = Promise.resolve(),
 ): void {
   const signals: { signalStop(pid: number): void } = Reflect.get(broker, "signals");
   const signalStop = signals.signalStop.bind(signals);
@@ -542,9 +545,10 @@ function unwindOnStop(
     if (!outcome) return;
     const signal = outcome.kind === "signaled" ? outcome.code : undefined;
     // The report arrives from the guest's own task, never on the broker's stack.
-    setTimeout(() => {
+    const report = () => {
       if (guest.stops === 0) guest.emit({ type: "exit", code: outcome.status, signal });
-    });
+    };
+    void held.then(() => setTimeout(report));
   };
 }
 
@@ -2903,7 +2907,14 @@ test("SIGKILL is selected before terminate(), except for an exec-replaced image"
 
 // docs/host-abi.md, "Stop polling": terminate() landing while a guest still calls host imports
 // in a loop can crash a WebKit page, so a started guest gets a bounded time to unwind first.
-async function stopTimed(options: { shared?: boolean; stop?: () => void; unwinds?: boolean } = {}) {
+async function stopTimed(
+  options: {
+    shared?: boolean;
+    stop?: () => void;
+    unwinds?: boolean;
+    unwindReport?: Promise<void>;
+  } = {},
+) {
   const handles: import("../proc/types.js").ProcessHandle[] = [];
   const f = await fixture({
     unwinds: false,
@@ -3037,16 +3048,20 @@ test("a physical stop whose SIGKILL publication throws still terminates the work
 // SIGKILL the stop actually published, or a lost publication would pass unnoticed.
 for (const publication of ["published", "disabled"] as const)
   test(`the fake guest reports exit only for a published SIGKILL (${publication})`, async () => {
-    const { f, worker, stop } = await stopTimed({ unwinds: true });
+    // The guest's report waits until the stop's unwind wait is armed, so the published case
+    // proves the report, not an expired wait, ended it.
+    const report = Promise.withResolvers<void>();
+    const { f, worker, stop } = await stopTimed({ unwinds: true, unwindReport: report.promise });
     const signals: { publishStopSignal(pid: number): void } = Reflect.get(f.broker, "signals");
     const publish = spyOn(signals, "publishStopSignal");
     if (publication === "disabled") publish.mockImplementation(() => {});
     const timers = unwindTimers({ hold: true });
     try {
       const stopping = stop();
+      await until(() => timers.held() === 1);
+      report.resolve();
       if (publication === "published") {
-        // The guest's report ends the stop, possibly before the unwind wait is armed; the held
-        // unwind timer never runs out.
+        // The guest's report ends the wait; the held unwind timer never has to run out.
         await until(() => worker.stops === 1);
         await stopping;
         expect(worker.stops).toBe(1);
@@ -3056,7 +3071,6 @@ for (const publication of ["published", "disabled"] as const)
         });
         return;
       }
-      await until(() => timers.held() === 1);
       await Bun.sleep(20);
       expect(readOutcome(f.table.require(f.pid).outcome)).toBeNull();
       expect(worker.stops).toBe(0);

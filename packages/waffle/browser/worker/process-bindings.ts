@@ -21,7 +21,7 @@ import { ExecutableFormatError } from "../../proc/start-failure.js";
 import { isSignalImportName } from "../../proc/abi/signal-handlers.js";
 import type { SignalDispatcher } from "../../proc/abi/signal-dispatcher.js";
 import { requestSignal, signalPending, type SignalView, SignalAction } from "../../proc/signals.js";
-import { ProcessError, Signal } from "../../proc/types.js";
+import { ProcessError, ProcessExitKind, Signal } from "../../proc/types.js";
 import type {
   WorkerProcessClient,
   WorkerProcessClientOptions,
@@ -484,7 +484,7 @@ export function detachTerminalListeners(
 export function selectRowExit(state: RuntimeWorkerState): (code: number) => void {
   return (code) => {
     try {
-      selectOutcome(state.signals.outcome, { kind: "exited", code });
+      selectOutcome(state.signals.outcome, { kind: ProcessExitKind.EXITED, code });
     } catch (error) {
       if (!isCollectedProcess(error)) throw error;
     }
