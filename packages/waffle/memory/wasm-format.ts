@@ -232,11 +232,6 @@ export const WasmCustomSection = Object.freeze({
   Dylink0: "dylink.0",
 } as const);
 
-/** Process-image function imports of `WasmImportModule.RuntimeProc`. */
-export const WasmProcImport = Object.freeze({
-  Exec: "exec",
-} as const);
-
 /** Fork-profile function imports of `WasmImportModule.RuntimeProc`. */
 export const WasmForkImport = Object.freeze({
   Begin: "fork_begin",

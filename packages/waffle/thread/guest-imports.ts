@@ -1,7 +1,6 @@
 import {
   WASM_MEMORY_NAME,
   WasmForkImport,
-  WasmProcImport,
   WasmImportModule,
   WasmJsKind,
 } from "../memory/wasm-format.ts";
@@ -29,6 +28,9 @@ import { EFAULT, EINVAL, EIO } from "../core/control/errno.ts";
 import { guestProcExit, type GuestTerminal } from "./entry.ts";
 import type { ThreadLane } from "./lane.ts";
 import { ThreadOp, type GuestSpan, type ThreadOperation } from "./protocol.ts";
+
+/** The `WasmImportModule.RuntimeProc` exec import, which the thread route refuses. */
+const RUNTIME_PROC_EXEC = "exec";
 
 const encoder = new TextEncoder();
 const encode = TextEncoder.prototype.encode;
@@ -335,7 +337,7 @@ function importValue(
   if (entry.module === WasmImportModule.WasiPreview1 && objectHasOwn(wasi, entry.name))
     return wasi[entry.name]!;
   if (entry.module === "wasi" && entry.name === "thread-spawn") return spawn;
-  if (entry.module === WasmImportModule.RuntimeProc && entry.name === WasmProcImport.Exec)
+  if (entry.module === WasmImportModule.RuntimeProc && entry.name === RUNTIME_PROC_EXEC)
     return () => -58;
   if (
     entry.module === WasmImportModule.RuntimeProc &&
