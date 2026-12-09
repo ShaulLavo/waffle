@@ -150,13 +150,13 @@ export class GroupMembership {
         group: admitted.group,
         request,
         transfer: Object.freeze(transfer),
-        terminating: () => admitted.stopRequested(),
+        terminating: (terminated?: unknown) => admitted.stopRequested(terminated),
         stopped: () => this.settleRoot(pid, admitted),
       });
     } catch (error) {
       // No bootstrap request escaped, so no external agent can hold this incarnation.
       bootstrap?.request.port.close();
-      lease?.stopped();
+      lease?.unpublished();
       ticket.abort();
       throw error;
     }

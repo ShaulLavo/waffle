@@ -264,10 +264,19 @@ export interface MemberLease {
   abort(): void;
   /** The matching agent physically stopped: reclaim its memory, holds, pins and capacity. */
   stopped(onExited?: () => void): void;
+  /**
+   * The launched request never left the page, so no agent can hold this incarnation: reclaim
+   * everything at once, without waiting for an exit proof.
+   */
+  unpublished(): void;
   /** Physical stop failed: keep capacity, memory, holds and pins charged as debt. */
   failed(): void;
-  /** Native termination was attempted, including throw/rejection. This is not a stop receipt. */
-  stopRequested(): void;
+  /**
+   * Native termination was attempted, including throw/rejection. This is not a stop receipt.
+   * `terminated` is what the agent Worker's `terminate()` returned: a host such as Node reports the
+   * thread's end with it, which the exit proof needs there (`LifetimeAnchors.expectExit`).
+   */
+  stopRequested(terminated?: unknown): void;
   /**
    * Stop-time only: closes this incarnation's wait record without a wake (as release() will
    * anyway), then reports whether its agent has a futex wait published. True means it is
@@ -483,6 +492,9 @@ export class MemoryGroupOwner {
       stopped: (onExited?: () => void) => {
         if (member.phase !== MemberPhase.Released) this.release(member, onExited);
       },
+      unpublished: () => {
+        if (member.phase !== MemberPhase.Released) this.release(member, undefined, false);
+      },
       failed: () => {
         if (member.phase === MemberPhase.Released) return;
         member.phase = MemberPhase.Retained;
@@ -495,9 +507,10 @@ export class MemoryGroupOwner {
         if (this.backing) this.source?.failed(this.backing);
         this.settleStopping();
       },
-      stopRequested: () => {
+      stopRequested: (terminated?: unknown) => {
         if (this.members[member.index] !== member || !member.reply) return;
         member.stopRequested = true;
+        member.lifetime?.expectExit(terminated);
         this.settleStopping();
       },
       closeParked: () => {
@@ -949,8 +962,11 @@ export class MemoryGroupOwner {
     }
   }
 
-  /** Physical stop or a launch that never constructed an agent. Runs once per incarnation. */
-  private release(member: Member, onExited?: () => void): void {
+  /**
+   * Physical stop or a launch that never constructed an agent. Runs once per incarnation.
+   * `published` false means no agent ever received the request, so nothing waits for its exit.
+   */
+  private release(member: Member, onExited?: () => void, published = true): void {
     if (this.members[member.index] !== member) return;
     member.stopRequested = true;
     member.phase = MemberPhase.Released;
@@ -968,9 +984,10 @@ export class MemoryGroupOwner {
     // incarnation could address stays off the free list until its lifetime locks prove the
     // thread exited (plans/group-futex-retirement.md, gap 1). A member parked in futex_wait needs
     // no proof: see parkedAndClosed.
-    const parkedClosed = member.reply ? this.parkedAndClosed(member.reply) : true;
+    // True when no agent can run guest code on what it held: never published, or parked and closed.
+    const settledNow = !published || !member.reply || this.parkedAndClosed(member.reply);
     let exit: Exit | undefined;
-    if (member.lifetime && !parkedClosed) {
+    if (member.lifetime && !settledNow) {
       exit = onExited ? { chunks: [], regions: [], onExited } : { chunks: [], regions: [] };
     }
     // Pins whose delivery this member owned have no remaining consumer.
@@ -996,9 +1013,9 @@ export class MemoryGroupOwner {
     if (exit) this.awaitExit(member.lifetime!, exit);
     else {
       member.lifetime?.release();
-      if (parkedClosed) onExited?.();
+      if (settledNow) onExited?.();
       // Only a launched member's Worker ever mapped the backing; an aborted reservation had none.
-      if (member.reply) this.unmapProven = false;
+      if (member.reply && published) this.unmapProven = false;
     }
     this.clearWatches(member.index);
     member.port?.close();
