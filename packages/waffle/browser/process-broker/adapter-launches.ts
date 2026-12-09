@@ -24,6 +24,11 @@ import type { ProcessControllers } from "./process-controllers.js";
 import type { ProcessImages } from "./process-images.js";
 import type { SenderAdmission } from "./sender-admission.js";
 
+/** What the broker, group membership and disposal read of a pending launch. */
+export type PendingLaunchView = Readonly<
+  Pick<PendingLaunch, "observation" | "acquiring" | "acquired" | "settled">
+>;
+
 interface AdapterLaunchHooks {
   readonly suspended: () => boolean;
   readonly acquireObservation: (transfer: ProcessObservationSource, execution?: boolean) => void;
@@ -60,7 +65,7 @@ export class AdapterLaunches {
   ) {}
 
   /** Launches still acquiring or settling their handle, read in insertion order. */
-  get pendingLaunches(): ReadonlyMap<number, PendingLaunch> {
+  get pendingLaunches(): ReadonlyMap<number, PendingLaunchView> {
     return this.pending;
   }
 

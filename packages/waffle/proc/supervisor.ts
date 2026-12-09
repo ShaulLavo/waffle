@@ -82,6 +82,7 @@ import {
   readStartDiagnostic,
 } from "./outcome.js";
 import {
+  FIRST_IMAGE_GENERATION,
   ProcessExitKind,
   ProcessErrno,
   ProcessError,
@@ -529,7 +530,13 @@ export class ProcessSupervisor {
     try {
       inheritSpawnDescriptors(pid, request.fds, parentDescriptors, descriptors, revocations);
       this.checkThreadPublication(parent, parentImage, processKind, admitted);
-      const image = createProcessImage(1, request.cwd, descriptors, request, revocations);
+      const image = createProcessImage(
+        FIRST_IMAGE_GENERATION,
+        request.cwd,
+        descriptors,
+        request,
+        revocations,
+      );
       if (finalization?.forkExec) image.forkExec = true;
       if (finalization?.preparedExecutable)
         image.preparedExecutable = finalization.preparedExecutable;

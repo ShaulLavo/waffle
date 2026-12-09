@@ -152,6 +152,7 @@ import {
   SignalDispositionOutcome,
 } from "./signals.js";
 import {
+  FIRST_IMAGE_GENERATION,
   ProcessExitKind,
   type ProcessCompletionKind,
   ExitCompletionError,
@@ -653,7 +654,7 @@ export class WorkerProcessClient {
       const sources = this.spawnSources(request);
       const described: WorkerProcessTransport = {
         ...this.options.transport,
-        generation: 1,
+        generation: FIRST_IMAGE_GENERATION,
         bindings: [],
         resources: [],
       };

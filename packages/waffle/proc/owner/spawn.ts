@@ -33,6 +33,7 @@ import type {
 import { copyThreadSignalDispositions, type SpawnSignalInit } from "../signals.js";
 import { spawnError } from "../start-failure.js";
 import {
+  FIRST_IMAGE_GENERATION,
   CommandPrograms,
   checkedCgroup,
   checkedJobLifetime,
@@ -1229,7 +1230,7 @@ export function buildOwnerLaunchTransport(
     directory: published.directory,
     slot: published.slot,
     pid: published.pid,
-    generation: 1,
+    generation: FIRST_IMAGE_GENERATION,
     identity: image.root.identity,
     bindings,
     resources,

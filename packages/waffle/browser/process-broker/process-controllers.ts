@@ -23,6 +23,11 @@ export interface ControllerStopping {
   controllerStop: boolean;
 }
 
+/** What disposal reads of a stop in flight: only the promise it joins. */
+export interface ControllerStoppingView {
+  readonly pending: Promise<void>;
+}
+
 interface ProcessControllerHooks {
   readonly suspended: () => boolean;
   readonly quiesce: (pid: number) => void | Promise<void>;
@@ -144,7 +149,7 @@ export class ProcessControllers {
   disposalRecords(): {
     readonly controllers: ReadonlyMap<number, ProcessController>;
     readonly retainedRootStops: ReadonlyMap<number, ProcessController>;
-    readonly stopping: ReadonlyMap<number, ControllerStopping>;
+    readonly stopping: ReadonlyMap<number, ControllerStoppingView>;
   } {
     return {
       controllers: this.registered,
