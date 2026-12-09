@@ -43,8 +43,6 @@ import {
   NET_DATAGRAM_MAX,
   NET_MSG_TRUNC,
   NET_SOCK_CLOEXEC,
-  NET_TYPE_MASK,
-  NET_TYPE_STREAM,
   NetOp,
   type SocketLaneConnection,
 } from "../net/socket-lane-layout.js";
@@ -202,7 +200,6 @@ export function createRuntimeNetImports(options: SocketAbiOptions): RuntimeNetIm
     expectedSlotIncarnation: number,
     rightsBase: bigint,
     cloexec: boolean,
-    type: number,
   ): number => {
     let handle: number;
     try {
@@ -220,7 +217,7 @@ export function createRuntimeNetImports(options: SocketAbiOptions): RuntimeNetIm
       descId: binding.snapshot.descId,
       slotIncarnation: binding.snapshot.slotIncarnation,
     };
-    const stream = new KernelSocketStream(client, host, handle, expectedGrant, type);
+    const stream = new KernelSocketStream(client, host, handle, expectedGrant);
     const desc = new OpenDescription(stream, () => {
       host.release(handle);
     });
@@ -407,7 +404,6 @@ export function createRuntimeNetImports(options: SocketAbiOptions): RuntimeNetIm
         res.slotIncarnation,
         INITIAL_WASI_SOCKET_RIGHTS,
         res.cloexec,
-        (type >>> 0) & NET_TYPE_MASK,
       );
       if (guestFd < 0) return -guestFd;
       const after = memViews();
@@ -429,13 +425,12 @@ export function createRuntimeNetImports(options: SocketAbiOptions): RuntimeNetIm
       checkActive();
       if (res.errno !== 0) return res.errno;
       const rights = INITIAL_WASI_SOCKET_RIGHTS;
-      const base = (type >>> 0) & NET_TYPE_MASK;
-      const fd0 = installSocketDescriptor(res.fd0, res.inc0, rights, cloexec, base);
+      const fd0 = installSocketDescriptor(res.fd0, res.inc0, rights, cloexec);
       if (fd0 < 0) {
         releaseUnadoptedKernelSocket(res.fd1, res.inc1);
         return -fd0;
       }
-      const fd1 = installSocketDescriptor(res.fd1, res.inc1, rights, cloexec, base);
+      const fd1 = installSocketDescriptor(res.fd1, res.inc1, rights, cloexec);
       if (fd1 < 0) {
         descriptors.close(fd0);
         return -fd1;
@@ -501,7 +496,6 @@ export function createRuntimeNetImports(options: SocketAbiOptions): RuntimeNetIm
         res.slotIncarnation,
         acceptedRights,
         res.cloexec,
-        NET_TYPE_STREAM,
       );
       if (guestFd < 0) return -guestFd;
       const after = memViews();

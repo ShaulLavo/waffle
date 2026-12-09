@@ -29,6 +29,7 @@ const DescriptionFlag = {
   CLOEXEC: 1,
   PREOPEN: 2,
   RELAY: 4,
+  DATAGRAM: 8,
 } as const;
 
 /**
@@ -58,6 +59,7 @@ export function encodeSlotDescription(description: SlotDescription, dst: Uint8Ar
   if (description.cloexec) flags |= DescriptionFlag.CLOEXEC;
   if (name) flags |= DescriptionFlag.PREOPEN;
   if (description.relay) flags |= DescriptionFlag.RELAY;
+  if (description.datagram) flags |= DescriptionFlag.DATAGRAM;
   view.setUint32(DescriptionLayout.FLAGS, flags, true);
   view.setUint32(DescriptionLayout.ACCESS, description.access, true);
   view.setInt32(DescriptionLayout.GENERATION, description.generation, true);
@@ -85,6 +87,7 @@ function decodeSlotDescription(fd: number, payload: Uint8Array): SlotDescription
     slotIncarnation: view.getUint32(DescriptionLayout.INCARNATION, true),
     kind: view.getUint32(DescriptionLayout.KIND, true) as SlotKindValue,
     endpointId: view.getUint32(DescriptionLayout.ENDPOINT, true),
+    datagram: (flags & DescriptionFlag.DATAGRAM) !== 0,
     cloexec: (flags & DescriptionFlag.CLOEXEC) !== 0,
     access: view.getUint32(DescriptionLayout.ACCESS, true),
     grant,

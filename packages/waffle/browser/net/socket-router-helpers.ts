@@ -83,6 +83,7 @@ export interface SocketKernelBridge {
   commitSocketSlot(params: {
     readonly reservationId: number;
     readonly endpointId: number;
+    readonly datagram: boolean;
     readonly cloexec: boolean;
     readonly nonBlock: boolean;
     readonly rights: bigint;
