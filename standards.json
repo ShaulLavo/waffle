@@ -103,11 +103,23 @@
           "**/*.test.ts",
           // Browser scenario pages and their runners, Workers and pages bundled or started by path.
           "tests/*-browser{,-runner}.ts",
-          "tests/{fixtures,page-runner}/**/*-{worker,page}.ts",
-          // Started through `new URL`, which Knip already follows; as entries their exported types
-          // would be checked as public API.
-          "!tests/fixtures/{exec-access,n1-socket}-worker.ts",
-          "tests/fixtures/**/*-{probe,host,consumer,public}.ts",
+          // Workers, pages and hosts that tests bundle or start by path. They are listed by name so
+          // an orphaned fixture is still reported as unused.
+          "tests/page-runner/*-page.ts",
+          "tests/page-runner/{console-control,console-first-line,consumer-control,host-storage-control}-worker.ts",
+          "tests/page-runner/{storage-control,storage-page-control}-worker.ts",
+          "tests/page-runner/process-recycling-{error,fs}-control-worker.ts",
+          "tests/page-runner/{consumer-control-chunk,process-recycling-storage-control}.ts",
+          "tests/fixtures/busy-exit-{fs,guest,opfs}-worker.ts",
+          "tests/fixtures/{fast-exit,kernel-node,link-relay,lock-attacker,memory-group}-worker.ts",
+          "tests/fixtures/notification-{deadline,probed,watch}-worker.ts",
+          "tests/fixtures/{operation-observer,process-owner-exit,silent-exit-fs,startup-pool,stop-order}-worker.ts",
+          "tests/fixtures/pipe-{scan,supervisor}-worker.ts",
+          "tests/fixtures/{operation,preview-wire-headers}-page.ts",
+          "tests/fixtures/gpu/measurement-{page,worker}.ts",
+          "tests/fixtures/{preopen-node,signal-step,wasi-command}-host.ts",
+          "tests/fixtures/{diagnostic,start-failure}-public.ts",
+          "tests/fixtures/{interrupt-dom,public-vfs}-consumer.ts",
           "tests/network-{failure,growth,resource,signal}-control.ts",
           "tests/network-{page,relay-page,control-page,browser-service-worker}.ts",
           // Scripts other tools run by path: the stall reporter CI preloads, its fixtures, the

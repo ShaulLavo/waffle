@@ -85,6 +85,25 @@ describe("pinned C schema and generator", () => {
     expect(manifest.scripts["check:gpu-stream"]).toBe("bun tooling/gpu-stream.ts --check");
   }, 75_000);
 
+  test("a stalled config sync or formatter stops at the caller's signal", async () => {
+    const shims = scratch();
+    try {
+      for (const tool of ["node", "bun"]) {
+        mkdirSync(join(shims, tool));
+        writeFileSync(join(shims, tool, tool), "#!/bin/sh\nexec sleep 60\n", { mode: 0o755 });
+      }
+      // `standards sync` runs under node; the formatter runs under bun.
+      for (const tool of ["node", "bun"]) {
+        const env = { ...process.env, PATH: `${join(shims, tool)}:${process.env.PATH}` };
+        await expect(
+          generate(root, true, { signal: AbortSignal.timeout(1_000), env }),
+        ).rejects.toThrow("stopped");
+      }
+    } finally {
+      rmSync(shims, { recursive: true, force: true });
+    }
+  }, 30_000);
+
   test("rejects stale TS, C, adapter and independent fixture inputs without rewriting", async () => {
     const path = scratch();
     const run = budget.child("stale inputs", 120_000);
