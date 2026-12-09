@@ -89,7 +89,8 @@ function processGroup(pid: number): number | undefined {
     return undefined;
   }
   // The command name in parentheses may contain spaces; state, ppid and pgrp follow it.
-  return Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[2]);
+  const [, , pgrp] = stat.slice(stat.lastIndexOf(") ") + 2).split(" ");
+  return Number(pgrp);
 }
 
 /** Whether the command's first signal (its group, or its leader alone) already reached `pid`. */

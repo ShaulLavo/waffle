@@ -149,7 +149,11 @@ test("a stopped command's leader receives one TERM, not one per way it is reache
         env: { ...process.env, TERMS: terms, READY: ready },
         timeoutMs: 100,
         timeoutStartsAfter: (async () => {
-          while (!existsSync(ready)) await Bun.sleep(10);
+          const end = Date.now() + 5000;
+          while (!existsSync(ready)) {
+            if (Date.now() > end) throw new Error("leader did not start");
+            await Bun.sleep(10);
+          }
         })(),
       },
     );
