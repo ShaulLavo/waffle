@@ -1294,15 +1294,19 @@ describe("S1a: I10 both-sides-of-commit semantics on current ABI", () => {
       signals: record,
       wake: new Int32Array(new SharedArrayBuffer(4)),
     });
-    // wait_pid: unknown child -> ECHILD; live child -> EAGAIN (nothing consumed); exited child -> 0 + status copied out.
-    expect(abi.imports.wait_pid!(999, 0, 64)).toBe(-ProcessErrno.CHILD);
-    supervisor.wait = () => null;
-    expect(abi.imports.wait_pid!(999, 0, 64)).toBe(-ProcessErrno.AGAIN);
-    supervisor.wait = () => ({ kind: "exited", code: 7, status: 7 });
-    expect(abi.imports.wait_pid!(999, 0, 64)).toBe(0);
-    const waitOut = new DataView(mem.buffer, 64, 8);
-    expect(waitOut.getUint32(0, true)).toBe(0);
-    expect(waitOut.getInt32(4, true)).toBe(7);
+    // waitid: unknown child -> ECHILD; live child (WNOHANG) -> 0 with si_pid=0; exited child -> 0 + siginfo copied out.
+    expect(abi.imports.waitid!(1, 999, 5, 64)).toBe(-ProcessErrno.CHILD);
+    supervisor.waitid = () => ({ pid: 0, code: 0, status: 0, uid: 0, signo: 0 });
+    expect(abi.imports.waitid!(1, 999, 5, 64)).toBe(0);
+    const emptyOut = new DataView(mem.buffer, 64, 20);
+    expect(emptyOut.getInt32(0, true)).toBe(0);
+    supervisor.waitid = () => ({ pid: 999, code: 1, status: 7, uid: 0, signo: 17 });
+    expect(abi.imports.waitid!(1, 999, 5, 64)).toBe(0);
+    const waitOut = new DataView(mem.buffer, 64, 20);
+    expect(waitOut.getInt32(0, true)).toBe(999);
+    expect(waitOut.getInt32(4, true)).toBe(1);
+    expect(waitOut.getInt32(8, true)).toBe(7);
+    expect(waitOut.getInt32(16, true)).toBe(17);
   });
 });
 

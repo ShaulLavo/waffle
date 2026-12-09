@@ -72,6 +72,7 @@ export interface OwnerRequestBody {
   readonly launchData: boolean;
   /** Exact-table descriptor policy (POSIX spawn). */
   readonly exactDescriptors?: boolean;
+  readonly observeStart?: boolean;
   /** Optional `POSIX_SPAWN_SETSIGMASK` 64-bit signal mask. */
   readonly signalMask?: bigint;
   /** Optional `POSIX_SPAWN_SETSIGDEF` 64-bit signal default reset mask. */
@@ -117,6 +118,8 @@ export const OwnerRequestKind = objectFreeze({
   SIGNAL_DISPOSITION: 20,
   SIGNAL_MASK: 21,
   DEFAULT_STOP: 22,
+  START_STATUS: 23,
+  RELEASE_START_STATUS: 24,
 } as const);
 
 /** 24-byte child-mode signal snapshot carried by `FORK_EXEC`. */
@@ -228,7 +231,9 @@ export type DecodedOwnerRequest =
       readonly how: number;
       readonly set?: bigint;
     }
-  | { readonly kind: typeof OwnerRequestKind.DEFAULT_STOP; readonly signal: number };
+  | { readonly kind: typeof OwnerRequestKind.DEFAULT_STOP; readonly signal: number }
+  | { readonly kind: typeof OwnerRequestKind.START_STATUS; readonly pid: number }
+  | { readonly kind: typeof OwnerRequestKind.RELEASE_START_STATUS; readonly pid: number };
 
 /** WASI rights Waffle defines: every bit through SOCK_ACCEPT, plus the two set-mode rights. */
 export const KNOWN_RIGHTS = 0x3_3fff_ffffn;
@@ -248,6 +253,7 @@ const FLAG_SIGNAL_DEFAULT = 2048;
 const FLAG_SEARCH_PATH = 4096;
 const FLAG_HOST_TERMINAL_MASTER = 8192;
 const FLAG_HOST_PROGRAMS = 16384;
+const FLAG_OBSERVE_START = 32768;
 const FLAGS =
   FLAG_PROCESS_KIND |
   FLAG_JOB_LIFETIME |
@@ -263,7 +269,8 @@ const FLAGS =
   FLAG_SIGNAL_DEFAULT |
   FLAG_SEARCH_PATH |
   FLAG_HOST_TERMINAL_MASTER |
-  FLAG_HOST_PROGRAMS;
+  FLAG_HOST_PROGRAMS |
+  FLAG_OBSERVE_START;
 const FLAG_PREOPEN = 1;
 const FLAG_CLOEXEC = 2;
 const BINDING_FLAGS = FLAG_PREOPEN | FLAG_CLOEXEC;
@@ -859,6 +866,7 @@ interface SpawnOptionalFields {
   readonly stagePreopens: readonly StagePreopenSpec[] | undefined;
   readonly pgroup: number | undefined;
   readonly exactDescriptors: boolean | undefined;
+  readonly observeStart: boolean | undefined;
   readonly signalMask: unknown;
   readonly signalDefault: unknown;
   readonly searchPath: string | undefined;
@@ -901,6 +909,7 @@ function optionalSpawnFlags(
   if (fields.pgroup !== undefined) flags |= FLAG_PGROUP;
   if (setsid === true) flags |= FLAG_SETSID;
   if (fields.exactDescriptors === true) flags |= FLAG_EXACT_DESCRIPTORS;
+  if (fields.observeStart === true) flags |= FLAG_OBSERVE_START;
   if (fields.signalMask !== undefined) flags |= FLAG_SIGNAL_MASK;
   if (fields.signalDefault !== undefined) flags |= FLAG_SIGNAL_DEFAULT;
   if (fields.searchPath !== undefined) flags |= FLAG_SEARCH_PATH;
@@ -919,6 +928,7 @@ function readSpawnOptionalFields(request: OwnerRequestBody): SpawnOptionalFields
   const pgroup = own(request, "pgroup");
   const setsid = own(request, "setsid");
   const exactDescriptors = own(request, "exactDescriptors");
+  const observeStart = own(request, "observeStart");
   const signalMask = own(request, "signalMask");
   const signalDefault = own(request, "signalDefault");
   const searchPath = own(request, "searchPath") as string | undefined;
@@ -928,6 +938,7 @@ function readSpawnOptionalFields(request: OwnerRequestBody): SpawnOptionalFields
     throw malformed();
   if (setsid !== undefined && typeof setsid !== "boolean") throw malformed();
   if (exactDescriptors !== undefined && typeof exactDescriptors !== "boolean") throw malformed();
+  if (observeStart !== undefined && typeof observeStart !== "boolean") throw malformed();
   if (searchPath !== undefined && typeof searchPath !== "string") throw malformed();
   const host = readHostOptionalFields(request);
   const fields: Omit<SpawnOptionalFields, "flags"> = {
@@ -939,6 +950,7 @@ function readSpawnOptionalFields(request: OwnerRequestBody): SpawnOptionalFields
     stagePreopens: stagePreopens as readonly StagePreopenSpec[] | undefined,
     pgroup: pgroup as number | undefined,
     exactDescriptors,
+    observeStart,
     signalMask,
     signalDefault,
     searchPath,
@@ -1158,6 +1170,22 @@ export function encodeOwnerDefaultStop(signal: number): Uint8Array {
   return writer.finish();
 }
 
+export function encodeOwnerStartStatus(pid: number): Uint8Array {
+  const writer = new Writer();
+  writer.u8(REQUEST_VERSION);
+  writer.u8(OwnerRequestKind.START_STATUS);
+  writer.i32(pid);
+  return writer.finish();
+}
+
+export function encodeOwnerReleaseStartStatus(pid: number): Uint8Array {
+  const writer = new Writer();
+  writer.u8(REQUEST_VERSION);
+  writer.u8(OwnerRequestKind.RELEASE_START_STATUS);
+  writer.i32(pid);
+  return writer.finish();
+}
+
 export {
   encodeOwnerTtyClose,
   encodeOwnerTtyIoctl,
@@ -1345,6 +1373,16 @@ export function decodeOwnerRequestFrame(bytes: Uint8Array, length?: number): Dec
       reader.end();
       return { kind: OwnerRequestKind.DEFAULT_STOP, signal };
     }
+    case OwnerRequestKind.START_STATUS: {
+      const pid = reader.i32();
+      reader.end();
+      return { kind: OwnerRequestKind.START_STATUS, pid };
+    }
+    case OwnerRequestKind.RELEASE_START_STATUS: {
+      const pid = reader.i32();
+      reader.end();
+      return { kind: OwnerRequestKind.RELEASE_START_STATUS, pid };
+    }
     default:
       throw malformed();
   }
@@ -1363,6 +1401,7 @@ function readSpawnTail(
 ): Pick<
   OwnerRequestBody,
   | "exactDescriptors"
+  | "observeStart"
   | "signalMask"
   | "signalDefault"
   | "stageActions"
@@ -1405,6 +1444,7 @@ function readSpawnTail(
     flags & FLAG_HOST_PROGRAMS ? readEnum(reader, "byte-backed", "guest") : undefined;
   return {
     ...(flags & FLAG_EXACT_DESCRIPTORS ? { exactDescriptors: true } : {}),
+    ...(flags & FLAG_OBSERVE_START ? { observeStart: true } : {}),
     ...(signalMask === undefined ? {} : { signalMask }),
     ...(signalDefault === undefined ? {} : { signalDefault }),
     ...(stageActions === undefined ? {} : { stageActions }),

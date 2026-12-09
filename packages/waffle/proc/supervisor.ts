@@ -45,10 +45,12 @@ import {
   checkAdmittedIdentity,
   claimSupervisorDefaultSignal,
   commitStandaloneExecSignals,
+  disposeSupervisorTable,
   inheritSpawnDescriptors,
   isMissingRecordError,
   prepareReservedControls,
   recordSupervisorSignal,
+  resolveJobOf,
   resolveSpawnCommandPrograms,
   snapshot,
   spawnIdentity,
@@ -101,7 +103,9 @@ import {
   type ExecRequest,
   type SpawnReservation,
   type SharedJobIdentity,
+  type WaitIdResult,
 } from "./types.js";
+import { waitIdSupervisor } from "./abi/waitid.js";
 
 export type { RootProcessOptions, SupervisorOptions };
 
@@ -158,7 +162,7 @@ export class ProcessSupervisor {
     return this.table.job(id);
   }
   jobOf(pid: number): number {
-    return this.table.require(pid).job;
+    return resolveJobOf(this.table, pid);
   }
   registerOwnedJobCleanup(
     cleanup: (pid: number, result: ProcessExit) => void | Promise<void>,
@@ -492,7 +496,7 @@ export class ProcessSupervisor {
     jobIdentity?: SharedJobIdentity,
     finalization?: {
       readonly finalizer: SpawnFinalizer;
-      readonly confirmDirect: () => void;
+      readonly confirmDirect: () => void | Promise<void>;
       readonly forkExec?: true;
       readonly preparedExecutable?: ResolvedExecutable;
     },
@@ -514,12 +518,12 @@ export class ProcessSupervisor {
     );
   }
   /** Adopt an already-settled directory row (preset-outcome / no-lifetime fallback) with zero Worker. */
-  admitPresetRecord(handle: DirectoryHandle, result: ProcessExit) {
+  admitPresetRecord(handle: DirectoryHandle) {
     if (this.disposed) throw new ProcessError(ProcessErrno.SRCH, "supervisor is disposed");
-    return admitPresetRecordInto(this.table, handle, result);
+    return admitPresetRecordInto(this.table, handle);
   }
-  finalizePresetRecord(record: ProcessRecord): void {
-    this.retirement.publishPresetExit(record);
+  finalizePresetRecord(record: ProcessRecord, result: ProcessExit, autoReaped = false): void {
+    this.retirement.publishPresetExit(record, result, autoReaped);
   }
   completeDisposedNoWorkerRetirement(pid: number): void {
     this.retirement.completeDisposedNoWorkerRetirement(pid);
@@ -533,7 +537,7 @@ export class ProcessSupervisor {
     jobIdentity?: SharedJobIdentity,
     finalization?: {
       readonly finalizer: SpawnFinalizer;
-      readonly confirmDirect: () => void;
+      readonly confirmDirect: () => void | Promise<void>;
       readonly forkExec?: true;
       readonly preparedExecutable?: ResolvedExecutable;
     },
@@ -564,7 +568,7 @@ export class ProcessSupervisor {
     finalization:
       | {
           readonly finalizer: SpawnFinalizer;
-          readonly confirmDirect: () => void;
+          readonly confirmDirect: () => void | Promise<void>;
           readonly forkExec?: true;
           readonly preparedExecutable?: ResolvedExecutable;
         }
@@ -1378,6 +1382,41 @@ export class ProcessSupervisor {
   childContinued(parentPid: number, pid: number): boolean {
     return hasWaitContEvent(this.child(parentPid, pid).outcome);
   }
+  releaseStartStatus(parentPid: number, _pid: number): number {
+    this.table.require(parentPid);
+    return 0;
+  }
+  registerWaitWake(parentPid: number, wake: Int32Array): () => void {
+    this.table.require(parentPid);
+    return this.onChildExit((event) => {
+      if (event.parentPid !== parentPid) return;
+      Atomics.add(wake, 0, 1);
+      Atomics.notify(wake, 0);
+    });
+  }
+  waitid(parentPid: number, idtype: number, id: number, options: number): WaitIdResult | null {
+    const parent = this.table.require(parentPid);
+    return waitIdSupervisor(
+      {
+        records: Array.from(this.table.values()),
+        parentRecord: parent,
+        checkChildAccess: (pid) => {
+          try {
+            this.checkChildAccess(pid, false);
+            return true;
+          } catch (error) {
+            if (error instanceof ProcessError && error.errno === ProcessErrno.CHILD) return false;
+            throw error;
+          }
+        },
+        reap: (pid) => this.reap(parentPid, pid),
+      },
+      parentPid,
+      idtype,
+      id,
+      options,
+    );
+  }
   wait(parentPid: number, pid: number): ProcessExit | null;
   wait(parentPid: number, pid: number, flags: number): ProcessWaitResult | null;
   wait(parentPid: number, pid: number, flags = 0): ProcessWaitResult | null {
@@ -1449,7 +1488,7 @@ export class ProcessSupervisor {
   onChildExit(listener: (event: ChildExitEvent) => void): () => void {
     return this.retirement.onChildExit(listener);
   }
-  onProcessQuiescent(listener: (event: ChildExitEvent) => void): () => void {
+  onProcessQuiescent(listener: (event: ChildExitEvent) => void | Promise<void>): () => void {
     return this.retirement.onProcessQuiescent(listener);
   }
   /** Require `dependency` to fulfill before `pid`'s exit publishes to any observer. */
@@ -1468,40 +1507,17 @@ export class ProcessSupervisor {
     if (this.disposed) return;
     this.disposed = true;
     this.retirement.cancelStartupDrains();
-    const records = Array.from(this.table.values());
-    const retained = Array.from(this.table.jobValues()).some(
-      (job) => job.jobLifetime === "caller-fatal",
+    disposeSupervisorTable(
+      this.table,
+      (record) => this.recordKill(record),
+      (pid) => this.retirement.finish(pid, { kind: "signaled", code: Signal.SIGKILL }),
+      (error) => this.report(error),
     );
-    const drained = retained ? records.map((record) => this.waitRecordRetirement(record)) : [];
-    for (const record of records) this.recordKill(record);
-    for (const record of records) {
-      if (this.table.get(record.pid) === record) {
-        this.retirement.finish(record.pid, { kind: "signaled", code: Signal.SIGKILL });
-        if (!retained) {
-          this.table.remove(record.pid);
-          this.table.removeJob(record.job);
-        }
-      }
-    }
-    if (!retained) this.table.clearJobs();
-    else
-      void Promise.all(drained).then(
-        () => {
-          for (const record of records) this.table.remove(record.pid);
-          this.table.clearJobs();
-        },
-        (error) => this.report(error),
-      );
     this.retirement.clearLogicalListeners();
     this.jobReadiness.clear();
     this.jobReapListeners.clear();
     this.jobReapClaims.clear();
     this.childAccess.clear();
-  }
-  private async waitRecordRetirement(record: ProcessRecord): Promise<void> {
-    if (!record.result) await new Promise<void>((resolve) => record.waiters.add(() => resolve()));
-    await Promise.resolve();
-    await record.stopping?.complete;
   }
   private disposeDescriptors(
     descriptors: DescriptorTable,

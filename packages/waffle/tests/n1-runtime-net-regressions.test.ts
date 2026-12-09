@@ -638,16 +638,16 @@ test("R2 P1 #6: Phase 1 fork child default SIGPIPE commits WIFSIGNALED(SIGPIPE),
   expect(dfl.exit).toEqual({ kind: "exited", code: 0, status: 0 });
   expect(dfl.stdout.bytes.byteLength).toBe(8);
   const dflView = new DataView(dfl.stdout.bytes.buffer, dfl.stdout.bytes.byteOffset, 8);
-  expect(dflView.getUint32(0, true)).toBe(1); // signaled
-  expect(dflView.getUint32(4, true)).toBe(Signal.SIGPIPE); // 13
+  expect(dflView.getInt32(0, true)).toBe(2); // CLD_KILLED
+  expect(dflView.getInt32(4, true)).toBe(Signal.SIGPIPE); // 13
 
   // 2. SIG_IGN survives in fork child and exits with EPIPE (64).
   const ign = await runtime.run("/usr/bin/fork-sigpipe-ign", []);
   expect(ign.exit).toEqual({ kind: "exited", code: 0, status: 0 });
   expect(ign.stdout.bytes.byteLength).toBe(8);
   const ignView = new DataView(ign.stdout.bytes.buffer, ign.stdout.bytes.byteOffset, 8);
-  expect(ignView.getUint32(0, true)).toBe(0); // exited
-  expect(ignView.getUint32(4, true)).toBe(64); // EPIPE
+  expect(ignView.getInt32(0, true)).toBe(1); // CLD_EXITED
+  expect(ignView.getInt32(4, true)).toBe(64); // EPIPE
 
   // 3. Calling runtime_net.* after SIGPIPE terminal landing before fork_restore traps.
   const trapped = await runtime.run("/usr/bin/fork-sigpipe-trap", []);

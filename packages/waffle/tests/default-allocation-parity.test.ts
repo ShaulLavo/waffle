@@ -56,8 +56,8 @@ function withPublisherFilesystemWorker(expected: string[]) {
 function withExecutionObservation(expected: string[]) {
   const oldDirectory = '"initial":720928,"maximum":720928,"growable":false';
   expect(expected.filter((event) => event.includes(oldDirectory))).toHaveLength(2);
-  // Each slot owns native return, its diagnostic, logical P/Q/kind, image admission, pgid/sid/execCommitted, STAMP_WITNESS, jobStop, and jobStopAck.
-  const directoryBytes = 32 + 1024 * (99 + START_DIAGNOSTIC_WORDS) * 8;
+  // Each slot owns native return, its diagnostic, logical P/Q/kind, image admission, pgid/sid/execCommitted, STAMP_WITNESS, jobStop, jobStopAck, sigchldFlags, and sigchldInfo.
+  const directoryBytes = 32 + 1024 * (101 + START_DIAGNOSTIC_WORDS) * 8;
   const events = expected.map((event) =>
     event.replace(
       oldDirectory,

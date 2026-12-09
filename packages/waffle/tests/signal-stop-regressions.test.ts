@@ -538,7 +538,7 @@ describe("P1 #1: real same-PID exec with pending caught SIGTSTP at commit bounda
         (import "runtime_proc" "fd_dup" (func $fd_dup (param i32 i32 i32) (result i32)))
         (import "runtime_proc" "spawn" (func $spawn (param i32 i32) (result i32)))
         (import "runtime_proc" "kill" (func $kill (param i32 i32) (result i32)))
-        (import "runtime_proc" "wait_pid" (func $wait_pid (param i32 i32 i32) (result i32)))
+        (import "runtime_proc" "waitid" (func $waitid (param i32 i32 i32 i32) (result i32)))
         (import "runtime_proc" "poll" (func $poll (param i32 i32 i32 i32) (result i32)))
         (memory (export "memory") 1)
         (data (i32.const 512) "${encodeWatString(spawnJson)}")
@@ -564,16 +564,16 @@ describe("P1 #1: real same-PID exec with pending caught SIGTSTP at commit bounda
           (i32.store (i32.const 204) (local.get $child))
           (i64.store (i32.const 208) (i64.const 1))
           (if (i32.ne (call $poll (i32.const 200) (i32.const 1) (i32.const -1) (i32.const 256)) (i32.const 1)) (then (call $fail (i32.const 11))))
-          (if (call $wait_pid (local.get $child) (i32.const 2) (i32.const 300)) (then (call $fail (i32.const 12))))
-          (if (i32.ne (i32.load (i32.const 300)) (i32.const 3)) (then (call $fail (i32.const 13))))
-          (if (i32.ne (i32.load (i32.const 304)) (i32.const 20)) (then (call $fail (i32.const 14))))
+          (if (call $waitid (i32.const 1) (local.get $child) (i32.const 3) (i32.const 300)) (then (call $fail (i32.const 12))))
+          (if (i32.ne (i32.load (i32.const 304)) (i32.const 5)) (then (call $fail (i32.const 13))))
+          (if (i32.ne (i32.load (i32.const 308)) (i32.const 20)) (then (call $fail (i32.const 14))))
 
           ;; Continue successor; successor stays blocked on pipe fd 0 until we claim WCONTINUED!
           (if (call $kill (local.get $child) (i32.const 18)) (then (call $fail (i32.const 15))))
           (i32.store (i32.const 200) (i32.const 9))
           (if (i32.ne (call $poll (i32.const 200) (i32.const 1) (i32.const -1) (i32.const 256)) (i32.const 1)) (then (call $fail (i32.const 16))))
-          (if (call $wait_pid (local.get $child) (i32.const 8) (i32.const 300)) (then (call $fail (i32.const 17))))
-          (if (i32.ne (i32.load (i32.const 300)) (i32.const 4)) (then (call $fail (i32.const 18))))
+          (if (call $waitid (i32.const 1) (local.get $child) (i32.const 9) (i32.const 300)) (then (call $fail (i32.const 17))))
+          (if (i32.ne (i32.load (i32.const 304)) (i32.const 6)) (then (call $fail (i32.const 18))))
 
           ;; Release barrier byte "G" so successor exits 42 cleanly after WCONTINUED was claimed.
           (i32.store (i32.const 0) (i32.const 16))
@@ -581,9 +581,9 @@ describe("P1 #1: real same-PID exec with pending caught SIGTSTP at commit bounda
           (if (call $fd_write (i32.const 11) (i32.const 0) (i32.const 1) (i32.const 8)) (then (call $fail (i32.const 23))))
           (i32.store (i32.const 200) (i32.const 2))
           (if (i32.ne (call $poll (i32.const 200) (i32.const 1) (i32.const -1) (i32.const 256)) (i32.const 1)) (then (call $fail (i32.const 19))))
-          (if (call $wait_pid (local.get $child) (i32.const 0) (i32.const 300)) (then (call $fail (i32.const 20))))
-          (if (i32.ne (i32.load (i32.const 300)) (i32.const 0)) (then (call $fail (i32.const 21))))
-          (if (i32.ne (i32.load (i32.const 304)) (i32.const 42)) (then (call $fail (i32.const 22))))
+          (if (call $waitid (i32.const 1) (local.get $child) (i32.const 5) (i32.const 300)) (then (call $fail (i32.const 20))))
+          (if (i32.ne (i32.load (i32.const 304)) (i32.const 1)) (then (call $fail (i32.const 21))))
+          (if (i32.ne (i32.load (i32.const 308)) (i32.const 42)) (then (call $fail (i32.const 22))))
           (drop (call $fd_close (i32.const 10)))
           (drop (call $fd_close (i32.const 11)))
           (call $proc_exit (i32.const 0))
@@ -1834,6 +1834,7 @@ describe("P1 #3..#7, R2 P1 #2 & P2 #8: FORK_EXEC launch ordering, collection-saf
         cwd: () => "/",
         spawn: () => 0,
         wait: () => null,
+        waitid: () => null,
         childExited: () => false,
         waitJob: () => null,
         jobEmpty: () => true,

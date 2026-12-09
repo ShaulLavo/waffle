@@ -587,12 +587,30 @@ export function publishSignal(
  * Keep the wake hint armed while another authoritative pending bit remains, including for WASI
  * waits that observe the interrupt word rather than the entire signal-state table. */
 export function takeSignal(state: ControlCells, interrupt?: ControlCells): number {
+  return takeSignalWithInfo(state, interrupt).signal;
+}
+export interface ClaimedSignal {
+  readonly signal: number;
+  readonly sigchldInfoWord: bigint;
+}
+/**
+ * Atomically dequeue the lowest deliverable handled signal and, for `SIGCHLD`, capture
+ * `PROCESS_SIGCHLD_INFO` strictly after observing `SIGNAL_PENDING == 1` and strictly before
+ * clearing `SIGNAL_PENDING` (guaranteeing tear-free immutability under ProcessOwner single-writer).
+ */
+export function takeSignalWithInfo(
+  state: ControlCells,
+  interrupt?: ControlCells,
+  sigchldInfo?: BigInt64Array,
+): ClaimedSignal {
   // Guests poll this between work steps. With no hint to clear and nothing pending, the full
   // path below changes nothing, so answer it with one unchecked pass over the cells.
-  if ((!interrupt || controlLoad(interrupt, 0) === 0) && !mayHoldPendingSignal(state)) return 0;
+  if ((!interrupt || controlLoad(interrupt, 0) === 0) && !mayHoldPendingSignal(state)) {
+    return { signal: 0, sigchldInfoWord: 0n };
+  }
   // A racing publisher must retain either its wake hint or its pending bit.
   if (interrupt) controlExchange(interrupt, 0, 0);
-  const taken = takePendingSignal(state);
+  const taken = takePendingSignalWithInfo(state, sigchldInfo);
   if (interrupt) rearmPendingSignal(state, interrupt);
   return taken;
 }
@@ -627,18 +645,35 @@ function rearmPendingSignal(state: ControlCells, interrupt: ControlCells): void 
     break;
   }
 }
-function takePendingSignal(state: ControlCells): number {
+function takePendingSignalWithInfo(
+  state: ControlCells,
+  sigchldInfo?: BigInt64Array,
+): ClaimedSignal {
   for (let signal = 1; signal <= 64; signal++) {
     if (signal === Signal.SIGKILL) continue;
-    if (clearPendingSignal(state, signal)) return signal;
+    const claimed = clearPendingSignalWithInfo(
+      state,
+      signal,
+      signal === Signal.SIGCHLD ? sigchldInfo : undefined,
+    );
+    if (claimed !== undefined) return { signal, sigchldInfoWord: claimed };
   }
-  return 0;
+  return { signal: 0, sigchldInfoWord: 0n };
 }
-function clearPendingSignal(state: ControlCells, signal: number): boolean {
+function clearPendingSignalWithInfo(
+  state: ControlCells,
+  signal: number,
+  sigchldInfo?: BigInt64Array,
+): bigint | undefined {
   for (;;) {
     const previous = controlLoad(state, signal);
-    if ((previous & PENDING_BITS) !== HANDLED_PENDING) return false;
-    if (controlCas(state, signal, previous, previous & ~SIGNAL_PENDING) === previous) return true;
+    if ((previous & PENDING_BITS) !== HANDLED_PENDING) return undefined;
+    // Acquire of `previous` above observed SIGNAL_PENDING == 1; PROCESS_SIGCHLD_INFO is immutable
+    // until our CAS clears SIGNAL_PENDING below.
+    const infoWord = sigchldInfo ? atomicsLoad(sigchldInfo, 0) : 0n;
+    if (controlCas(state, signal, previous, previous & ~SIGNAL_PENDING) === previous) {
+      return infoWord;
+    }
   }
 }
 
@@ -653,6 +688,8 @@ export interface SignalTransport {
   readonly jobStop?: ControlCells;
   /** Per-row job-stop quiescence ack (0 = running; token = parked; -1 = native futex). */
   readonly jobStopAck?: ControlCells;
+  /** Optional 1-word tear-free `PROCESS_SIGCHLD_INFO` view (directory-backed processes). */
+  readonly sigchldInfo?: BigInt64Array;
 }
 
 /** Advance and wake a per-lane Int32 park word (no-op if undefined). */

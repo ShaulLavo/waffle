@@ -1,5 +1,5 @@
 import { EIO } from "../../core/control/errno.ts";
-import type { CallerContext, OpenOptions } from "../../vfs/types.js";
+import type { CallerContext } from "../../vfs/types.js";
 import type {
   StageContextResult,
   StageExpectedGrant,
@@ -25,7 +25,6 @@ import {
 import type { ProcessIdentityAllocator } from "../identity.js";
 import { readOutcome } from "../outcome.js";
 import type {
-  PipeMode,
   PipePublicationRegistry,
   PipePublicationRegistryHandle,
   PipeReservation,
@@ -38,13 +37,10 @@ import {
   checkedJobLifetime,
   checkedProcessCwd,
   checkedProcessKind,
-  checkedSearchPath,
-  checkedSpawnAttributes,
   inheritedCgroup,
   ProcessErrno,
   ProcessError,
   snapshotSpawnWorker,
-  type DescriptorBinding,
   type JobLifetime,
   type ProcessExit,
   type ProcessKind,
@@ -72,6 +68,14 @@ import type { OwnerPipeDirectory } from "./pipe-directory.js";
 import type { OwnerRequestBody, OwnerWireBinding } from "./request-codec.js";
 import type { TtyController } from "../tty/controller.js";
 import { addLogicalMember, isOrphanedProcessGroupLive, type LogicalStopStore } from "./stop.js";
+import {
+  MAX_UNRELEASED_START_RECEIPTS,
+  releaseSpawnStartReceipt,
+  reserveSpawnStartReceipt,
+  type SpawnStartReceiptStore,
+} from "./sigchld.js";
+import { checkedRequest } from "./spawn-validate.js";
+export { checkedRequest };
 
 /** One process directory the page adopted, with the shared allocators its spawns draw from. */
 export interface OwnerRoot {
@@ -99,6 +103,8 @@ export interface OwnerRoot {
   readonly fenceForkContexts?: boolean;
   /** Per-pid non-recycled park words (e.g. `NET_WORD_PARK`) registered by active images. */
   readonly imageParks?: Map<number, Set<Int32Array>>;
+  /** Admission-reserved startup receipts for `observeStart: true` spawns (`parentPid -> childPid -> entry`). */
+  readonly spawnStartReceipts: SpawnStartReceiptStore;
 }
 
 /** Active Phase 1 fork child context bound to an image while child mode executes (I7). */
@@ -239,6 +245,7 @@ export interface PreparedSpawn {
   readonly needsAttachment: boolean;
   readonly hostTerminalCtty?: { readonly slot: number; readonly generation: number };
   readonly exactDescriptors?: boolean;
+  readonly observeStart?: boolean;
   readonly signalMask?: bigint;
   readonly signalDefault?: bigint;
   readonly stageActions?: readonly StageFileAction[];
@@ -609,6 +616,12 @@ export function prepareSpawnResources(
   const root = image.root;
   const hostPrograms = resolveHostPrograms(image, request);
   const snapshot = snapshotRequest(request, processKind, cwd, cgroup, hostPrograms);
+  if (
+    request.observeStart &&
+    (root.spawnStartReceipts.get(image.handle.pid)?.size ?? 0) >= MAX_UNRELEASED_START_RECEIPTS
+  ) {
+    throw fail(ProcessErrno.AGAIN, "too many unreleased spawn start receipts");
+  }
   root.pipes.registerProcess(pid);
   const retained: Retained = {
     reservations: [],
@@ -659,6 +672,7 @@ export function prepareSpawnResources(
     ...retained,
     needsAttachment: requestNeedsAttachment(request),
     ...(request.exactDescriptors ? { exactDescriptors: true } : {}),
+    ...(request.observeStart ? { observeStart: true } : {}),
     ...(request.signalMask === undefined ? {} : { signalMask: request.signalMask }),
     ...(request.signalDefault === undefined ? {} : { signalDefault: request.signalDefault }),
     ...(request.stageActions ? { stageActions: request.stageActions } : {}),
@@ -1209,6 +1223,30 @@ export function buildOwnerLaunchTransport(
 }
 
 /** Turn C: recheck, claim row & arm STAMP_WITNESS, then publish. Zero owner SABs allocated. */
+function registerSpawnProcessTty(
+  image: OwnerImage,
+  parent: ReturnType<typeof directoryState>,
+  prepared: PreparedSpawn,
+): void {
+  if (prepared.processKind !== "process") return;
+  image.root.ttys.onSpawnProcess(
+    parent.processIdentity.pid,
+    prepared.pid,
+    Boolean(prepared.request.setsid),
+  );
+  if (
+    prepared.request.setsid &&
+    prepared.hostTerminalCtty &&
+    !image.root.ttys.attachSessionControllingTty(
+      prepared.hostTerminalCtty.slot,
+      prepared.hostTerminalCtty.generation,
+      prepared.pid,
+    )
+  ) {
+    throw fail(EIO, "host terminal attachment failed");
+  }
+}
+
 function commit(
   image: OwnerImage,
   prepared: PreparedSpawn,
@@ -1235,63 +1273,57 @@ function commit(
   ) {
     throw fail(EIO, "host terminal is closed");
   }
-  const reserved = reserveDirectorySpawn(
-    image.handle,
-    prepared.pid,
-    prepared.job,
-    existing?.ownerPid ?? image.handle.pid,
-    existing?.slot,
-    prepared.request.job === 0,
-    prepared.jobLifetime,
-    prepared.processKind,
-    membership,
-    {
-      armWitness: true,
-      onArmed,
-      checkParent: (liveParent) => checkLiveParent(image, liveParent, existing === undefined),
-      signalInit: spawnSignalInit(prepared),
-    },
-  );
-  if (prepared.processKind === "process") {
-    image.root.ttys.onSpawnProcess(
-      parent.processIdentity.pid,
+  if (prepared.observeStart) {
+    reserveSpawnStartReceipt(image.root, image.handle.pid, prepared.pid);
+  }
+  try {
+    const reserved = reserveDirectorySpawn(
+      image.handle,
       prepared.pid,
-      Boolean(prepared.request.setsid),
+      prepared.job,
+      existing?.ownerPid ?? image.handle.pid,
+      existing?.slot,
+      prepared.request.job === 0,
+      prepared.jobLifetime,
+      prepared.processKind,
+      membership,
+      {
+        armWitness: true,
+        onArmed,
+        checkParent: (liveParent) => checkLiveParent(image, liveParent, existing === undefined),
+        signalInit: spawnSignalInit(prepared),
+      },
     );
-    if (
-      prepared.request.setsid &&
-      prepared.hostTerminalCtty &&
-      !image.root.ttys.attachSessionControllingTty(
-        prepared.hostTerminalCtty.slot,
-        prepared.hostTerminalCtty.generation,
-        prepared.pid,
-      )
-    ) {
-      throw fail(EIO, "host terminal attachment failed");
+    registerSpawnProcessTty(image, parent, prepared);
+    const transport = buildOwnerLaunchTransport(
+      image,
+      reserved,
+      prepared,
+      effectiveCwd,
+      bindings,
+      resources,
+    );
+    const childRow = directoryState({
+      directory: reserved.directory,
+      slot: reserved.slot,
+      pid: reserved.pid,
+    });
+    if (prepared.processKind === "thread") {
+      copyThreadSignalDispositions(childRow.signals.signalState, parent.signals.signalState);
     }
+    const logicalPid =
+      prepared.processKind === "thread" ? parent.processIdentity.pid : reserved.pid;
+    addLogicalMember(image.root, logicalPid, reserved.slot, reserved.pid, 1, childRow);
+    if (!isOrphanedProcessGroupLive(image.root.directory, membership.sid, membership.pgid)) {
+      image.root.jobControl.nonOrphanedGroups.add(`${membership.sid}:${membership.pgid}`);
+    }
+    return { transport, stamp: reserved.stamp };
+  } catch (error) {
+    if (prepared.observeStart) {
+      releaseSpawnStartReceipt(image.root, image.handle.pid, prepared.pid);
+    }
+    throw error;
   }
-  const transport = buildOwnerLaunchTransport(
-    image,
-    reserved,
-    prepared,
-    effectiveCwd,
-    bindings,
-    resources,
-  );
-  const childRow = directoryState({
-    directory: reserved.directory,
-    slot: reserved.slot,
-    pid: reserved.pid,
-  });
-  if (prepared.processKind === "thread") {
-    copyThreadSignalDispositions(childRow.signals.signalState, parent.signals.signalState);
-  }
-  const logicalPid = prepared.processKind === "thread" ? parent.processIdentity.pid : reserved.pid;
-  addLogicalMember(image.root, logicalPid, reserved.slot, reserved.pid, 1, childRow);
-  if (!isOrphanedProcessGroupLive(image.root.directory, membership.sid, membership.pgid)) {
-    image.root.jobControl.nonOrphanedGroups.add(`${membership.sid}:${membership.pgid}`);
-  }
-  return { transport, stamp: reserved.stamp };
 }
 
 function snapshotRequest(
@@ -1311,6 +1343,7 @@ function snapshotRequest(
     ...(request.jobLifetime === undefined ? {} : { jobLifetime: request.jobLifetime }),
     fds: request.fds.map((binding) => ({ ...binding })),
     ...(request.exactDescriptors ? { exactDescriptors: true } : {}),
+    ...(request.observeStart ? { observeStart: true } : {}),
     ...(request.signalMask === undefined ? {} : { signalMask: request.signalMask }),
     ...(request.signalDefault === undefined ? {} : { signalDefault: request.signalDefault }),
     ...(request.searchPath === undefined ? {} : { searchPath: request.searchPath }),
@@ -1320,345 +1353,4 @@ function snapshotRequest(
     ...(request.pgroup === undefined ? {} : { pgroup: request.pgroup }),
     ...(request.setsid ? { setsid: true } : {}),
   };
-}
-
-const malformed = () => fail(ProcessErrno.INVAL, "malformed spawn request");
-
-/**
- * Copy a cloned array index by index. A structured clone keeps own string-keyed properties,
- * so the requester can shadow `map` or `every`; nothing here calls a method on its arrays.
- */
-function copiedArray<T>(value: unknown, item: (entry: unknown) => T): T[] {
-  if (!Array.isArray(value)) throw malformed();
-  const length = value.length;
-  const copy: T[] = [];
-  for (let index = 0; index < length; index++) copy.push(item(value[index]));
-  return copy;
-}
-
-function checkedString(value: unknown): string {
-  if (typeof value !== "string") throw malformed();
-  return value;
-}
-
-function checkedMode(value: unknown): PipeMode {
-  if (value !== "read" && value !== "write") throw malformed();
-  return value;
-}
-
-/** A named pipe end, checked for shape before any ring word is read. */
-function checkedPipe(value: unknown): WirePipe {
-  const end = value as WirePipe;
-  if (
-    !end ||
-    typeof end !== "object" ||
-    typeof end.pipeId !== "string" ||
-    !Number.isInteger(end.slot) ||
-    end.slot < 0 ||
-    !Number.isInteger(end.incarnation) ||
-    end.incarnation < 0
-  )
-    throw fail(ProcessErrno.INVAL, "malformed spawn pipe binding");
-  return {
-    pipeId: end.pipeId,
-    mode: checkedMode(end.mode),
-    slot: end.slot,
-    incarnation: end.incarnation,
-  };
-}
-
-function checkedOptionalSlotIncarnation(value: unknown): number | undefined {
-  if (value === undefined) return undefined;
-  if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > 0xffff_ffff) {
-    throw malformed();
-  }
-  return value;
-}
-
-function checkedResource(value: unknown): WireResource {
-  const resource = value as WireResource;
-  if (!resource || typeof resource !== "object") throw malformed();
-  switch (resource.kind) {
-    case "vfs": {
-      if (
-        (resource.resource !== "file" && resource.resource !== "directory") ||
-        !Number.isSafeInteger(resource.kernelFd) ||
-        resource.kernelFd < 0
-      )
-        throw malformed();
-      const slotIncarnation = checkedOptionalSlotIncarnation(resource.slotIncarnation);
-      return {
-        kind: "vfs",
-        resource: resource.resource,
-        kernelFd: resource.kernelFd,
-        ...(slotIncarnation !== undefined ? { slotIncarnation } : {}),
-      };
-    }
-    case "socket": {
-      if (!Number.isSafeInteger(resource.kernelFd) || resource.kernelFd < 0) throw malformed();
-      const slotIncarnation = checkedOptionalSlotIncarnation(resource.slotIncarnation);
-      return {
-        kind: "socket",
-        kernelFd: resource.kernelFd,
-        ...(slotIncarnation !== undefined ? { slotIncarnation } : {}),
-      };
-    }
-    case "pipe":
-      return { kind: "pipe", ...checkedPipe(resource) };
-    case "tty":
-      return checkedTtyResource(resource);
-    case "machine-id-file":
-      if (typeof resource.machineId !== "string" || !Number.isInteger(resource.fdflags))
-        throw malformed();
-      return { kind: "machine-id-file", machineId: resource.machineId, fdflags: resource.fdflags };
-    case "plain":
-      return { kind: "plain", token: resource.token };
-    case "plain-attached":
-      return { kind: "plain-attached" };
-    case "untransferable":
-      if (resource.reason !== "dropped" && resource.reason !== "socket") throw malformed();
-      return { kind: "untransferable", reason: resource.reason };
-    default:
-      throw malformed();
-  }
-}
-
-function checkedTtyResource(
-  resource: Extract<WireResource, { readonly kind: "tty" }>,
-): Extract<WireResource, { readonly kind: "tty" }> {
-  if (
-    (resource.role !== "master" && resource.role !== "slave") ||
-    (resource.viaCtty !== undefined &&
-      (typeof resource.viaCtty !== "boolean" || resource.role !== "slave")) ||
-    (resource.hostTerminalSlave !== undefined &&
-      (typeof resource.hostTerminalSlave !== "boolean" ||
-        resource.role !== "slave" ||
-        resource.viaCtty === true)) ||
-    !Number.isInteger(resource.slot) ||
-    resource.slot < 0 ||
-    !Number.isInteger(resource.generation) ||
-    resource.generation <= 0 ||
-    !Number.isInteger(resource.endpointId) ||
-    resource.endpointId <= 0
-  )
-    throw malformed();
-  return {
-    kind: "tty",
-    slot: resource.slot,
-    generation: resource.generation,
-    endpointId: resource.endpointId,
-    role: resource.role,
-    ...(resource.viaCtty ? { viaCtty: true } : {}),
-    ...(resource.hostTerminalSlave ? { hostTerminalSlave: true } : {}),
-  };
-}
-
-function checkedFd(value: unknown): DescriptorBinding {
-  const binding = value as DescriptorBinding;
-  if (!binding || typeof binding !== "object") throw malformed();
-  return { child: binding.child, parent: binding.parent };
-}
-
-function checkedBinding(value: unknown, resources: number): OwnerWireBinding {
-  const binding = value as OwnerWireBinding;
-  if (
-    !binding ||
-    !Number.isInteger(binding.fd) ||
-    binding.fd < 0 ||
-    !Number.isInteger(binding.reference) ||
-    binding.reference < 0 ||
-    binding.reference >= resources ||
-    typeof binding.rightsBase !== "bigint" ||
-    typeof binding.rightsInheriting !== "bigint" ||
-    (binding.preopen !== undefined && typeof binding.preopen !== "string") ||
-    (binding.cloexec !== undefined && typeof binding.cloexec !== "boolean")
-  )
-    throw fail(ProcessErrno.INVAL, "malformed spawn descriptor binding");
-  return {
-    fd: binding.fd,
-    reference: binding.reference,
-    rightsBase: binding.rightsBase,
-    rightsInheriting: binding.rightsInheriting,
-    ...(binding.preopen === undefined ? {} : { preopen: binding.preopen }),
-    ...(binding.cloexec ? { cloexec: true } : {}),
-  };
-}
-
-function checkedEnv(value: unknown): Record<string, string> {
-  if (!value || typeof value !== "object" || Array.isArray(value)) throw malformed();
-  // Defined, not assigned: an own `__proto__` key is a valid variable name.
-  return Object.fromEntries(
-    Object.entries(value).map(([key, entry]) => [key, checkedString(entry)]),
-  );
-}
-
-const MAX_STAGE_RIGHTS = 0xffff_ffff_ffff_ffffn;
-
-function checkedStageFd(value: unknown): number {
-  if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > MAX_WIRE_FD)
-    throw malformed();
-  return value;
-}
-
-function checkedOptionalBool(value: unknown): boolean | undefined {
-  if (value === undefined) return undefined;
-  if (typeof value !== "boolean") throw malformed();
-  return value;
-}
-
-function checkedOptionalStageRights(value: unknown): bigint | undefined {
-  if (value === undefined) return undefined;
-  if (typeof value !== "bigint" || value < 0n || value > MAX_STAGE_RIGHTS) throw malformed();
-  return value;
-}
-
-function checkedOpenOptions(value: unknown): OpenOptions {
-  if (!value || typeof value !== "object") throw malformed();
-  const raw = value as OpenOptions;
-  if (
-    raw.access !== "read" &&
-    raw.access !== "write" &&
-    raw.access !== "readwrite" &&
-    raw.access !== "search"
-  )
-    throw malformed();
-  const mode = raw.mode;
-  if (mode !== undefined && (!Number.isInteger(mode) || mode < 0 || mode > 0xffff))
-    throw malformed();
-  const create = checkedOptionalBool(raw.create);
-  const exclusive = checkedOptionalBool(raw.exclusive);
-  const truncate = checkedOptionalBool(raw.truncate);
-  const append = checkedOptionalBool(raw.append);
-  const sync = checkedOptionalBool(raw.sync);
-  const noFollow = checkedOptionalBool(raw.noFollow);
-  const directory = checkedOptionalBool(raw.directory);
-  return {
-    access: raw.access,
-    ...(create === undefined ? {} : { create }),
-    ...(exclusive === undefined ? {} : { exclusive }),
-    ...(truncate === undefined ? {} : { truncate }),
-    ...(append === undefined ? {} : { append }),
-    ...(sync === undefined ? {} : { sync }),
-    ...(noFollow === undefined ? {} : { noFollow }),
-    ...(directory === undefined ? {} : { directory }),
-    ...(mode === undefined ? {} : { mode }),
-  };
-}
-
-function checkedStageAction(value: unknown): StageFileAction {
-  if (!value || typeof value !== "object") throw malformed();
-  const action = value as StageFileAction;
-  switch (action.kind) {
-    case "open": {
-      if (typeof action.cloexec !== "boolean" || typeof action.nonBlock !== "boolean")
-        throw malformed();
-      const rights = checkedOptionalStageRights(action.rights);
-      return {
-        kind: "open",
-        targetFd: checkedStageFd(action.targetFd),
-        path: checkedString(action.path),
-        options: checkedOpenOptions(action.options),
-        cloexec: action.cloexec,
-        nonBlock: action.nonBlock,
-        ...(rights === undefined ? {} : { rights }),
-      };
-    }
-    case "close":
-      return { kind: "close", fd: checkedStageFd(action.fd) };
-    case "dup2":
-      return {
-        kind: "dup2",
-        oldFd: checkedStageFd(action.oldFd),
-        newFd: checkedStageFd(action.newFd),
-      };
-    case "chdir":
-      return { kind: "chdir", path: checkedString(action.path) };
-    case "fchdir":
-      return { kind: "fchdir", fd: checkedStageFd(action.fd) };
-    case "closefrom":
-      return { kind: "closefrom", lowFd: checkedStageFd(action.lowFd) };
-    default:
-      throw malformed();
-  }
-}
-
-function checkedStagePreopen(value: unknown): StagePreopenSpec {
-  if (!value || typeof value !== "object") throw malformed();
-  const spec = value as StagePreopenSpec;
-  const minFd = spec.minFd === undefined ? undefined : checkedStageFd(spec.minFd);
-  const rights = checkedOptionalStageRights(spec.rights);
-  return {
-    path: checkedString(spec.path),
-    ...(minFd === undefined ? {} : { minFd }),
-    ...(rights === undefined ? {} : { rights }),
-  };
-}
-
-/** The requester is untrusted: accept only the documented shape, as a copy the owner owns. */
-export function checkedRequest(raw: unknown): OwnerSpawnRequest {
-  const request = raw as OwnerSpawnRequest;
-  if (!request || typeof request !== "object" || typeof request.executable !== "string")
-    throw malformed();
-  const exactDescriptors = checkedOptionalBool(request.exactDescriptors);
-  const fds = copiedArray(request.fds, checkedFd);
-  if (exactDescriptors && fds.length > 0)
-    throw fail(ProcessErrno.INVAL, "exactDescriptors cannot be combined with fds");
-  const signalMask = checkedOptionalStageRights(request.signalMask);
-  const signalDefault = checkedOptionalStageRights(request.signalDefault);
-  const searchPath = checkedSearchPath(request.searchPath, request.executable);
-  const resources = copiedArray(request.resources, checkedResource);
-  const stageActions =
-    request.stageActions === undefined
-      ? undefined
-      : copiedArray(request.stageActions, checkedStageAction);
-  const stagePreopens =
-    request.stagePreopens === undefined
-      ? undefined
-      : copiedArray(request.stagePreopens, checkedStagePreopen);
-  const attributes = checkedSpawnAttributes({
-    processKind: request.processKind,
-    pgroup: request.pgroup,
-    setsid: request.setsid,
-  });
-  const hostTerminalMaster =
-    request.hostTerminalMaster === undefined
-      ? undefined
-      : checkedHostTerminalMaster(request.hostTerminalMaster);
-  const hostPrograms =
-    request.hostPrograms === undefined ? undefined : checkedHostPrograms(request.hostPrograms);
-  return {
-    executable: request.executable,
-    ...(request.processKind === undefined ? {} : { processKind: request.processKind }),
-    argv: copiedArray(request.argv, checkedString),
-    env: checkedEnv(request.env),
-    cwd: request.cwd,
-    job: request.job,
-    ...(request.jobLifetime === undefined ? {} : { jobLifetime: request.jobLifetime }),
-    fds,
-    ...snapshotSpawnWorker(request.worker),
-    ...(request.cgroup === undefined ? {} : { cgroup: request.cgroup }),
-    bindings: copiedArray(request.bindings, (binding) => checkedBinding(binding, resources.length)),
-    resources,
-    launchData: request.launchData === true,
-    ...(exactDescriptors ? { exactDescriptors: true } : {}),
-    ...(signalMask === undefined ? {} : { signalMask }),
-    ...(signalDefault === undefined ? {} : { signalDefault }),
-    ...(stageActions === undefined ? {} : { stageActions }),
-    ...(stagePreopens === undefined ? {} : { stagePreopens }),
-    ...(searchPath === undefined ? {} : { searchPath }),
-    ...(hostTerminalMaster === undefined ? {} : { hostTerminalMaster }),
-    ...(hostPrograms === undefined ? {} : { hostPrograms }),
-    ...attributes,
-  };
-}
-
-function checkedHostTerminalMaster(value: unknown): number {
-  if (typeof value !== "number" || !Number.isInteger(value) || value <= 0 || value > 0xffff_ffff)
-    throw malformed();
-  return value;
-}
-
-function checkedHostPrograms(value: unknown): "byte-backed" | "guest" {
-  if (value !== "byte-backed" && value !== "guest") throw malformed();
-  return value;
 }

@@ -1,5 +1,6 @@
 import { commandTransferFailed } from "../command-transfer.js";
 import { controlLoad, controlStore } from "../control.js";
+import { SigchldCode, SigchldFlags } from "../directory/admission.js";
 import {
   directoryControls,
   directoryLogicalMembers,
@@ -12,6 +13,7 @@ import {
   wakeDirectory,
   type DirectoryHandle,
 } from "../directory.js";
+import { atomicsStore } from "../intrinsics.ts";
 import { hasLiveDirectoryLeader } from "./directory-siblings.js";
 import { claimOutcome, readOutcome } from "../outcome.js";
 import { failures } from "../start-errno.js";
@@ -20,6 +22,7 @@ import {
   isJobControlSignal,
   requestSignal,
   resetImageSignalsWithStop,
+  SIGNAL_PENDING,
   terminateSignal,
   wakeParkWord,
   type SignalRequestResult,
@@ -27,6 +30,7 @@ import {
 } from "../signals.js";
 import { ProcessErrno, ProcessError, Signal } from "../types.js";
 import type { OwnerImage, OwnerRoot } from "./spawn.js";
+import { clearParentStartReceipts, publishSigchld } from "./sigchld.js";
 import {
   addLogicalMember,
   deliverLogicalJobControlSignal,
@@ -192,7 +196,15 @@ function deliverOne(
   signal: number,
   collective: boolean,
   localSignal: boolean,
+  senderLogicalPid = 0,
 ): SignalRequestResult | undefined {
+  if (signal === Signal.SIGCHLD) {
+    return publishSigchld(root, target, {
+      pid: senderLogicalPid,
+      code: SigchldCode.SI_USER,
+      status: 0,
+    });
+  }
   const { transport, primary } = transportWithPark(root, target);
   try {
     const result = requestSignal(transport, signal, localSignal);
@@ -288,6 +300,7 @@ function deliverOwnerTargets(
   signal: number,
   collective: boolean,
   preSwept: readonly number[],
+  senderLogicalPid = 0,
 ): GuestSignalOutcome & { readonly delivered: boolean } {
   if (isJobControlSignal(signal)) {
     return deliverJobControlTargets(root, targets, signal, preSwept);
@@ -300,7 +313,7 @@ function deliverOwnerTargets(
       !collective &&
       target.processKind === "thread" &&
       hasLiveDirectoryLeader(root.directory, target.processIdentity.pid, target.pid);
-    const result = deliverOne(root, target, signal, collective, localSignal);
+    const result = deliverOne(root, target, signal, collective, localSignal, senderLogicalPid);
     if (result && result.action !== "settled") delivered = true;
   }
   const postSwept = sweepRoot(root);
@@ -320,12 +333,13 @@ function deliverLogicalTarget(
   signal: number,
   pids: number[],
   fatalSet: Set<number>,
+  senderLogicalPid = 0,
 ): boolean {
   const candidates = [target.primary].concat(
     target.members.filter((member) => member.pid !== target.primary.pid),
   );
   for (const candidate of candidates) {
-    const result = deliverOne(root, candidate, signal, true, false);
+    const result = deliverOne(root, candidate, signal, true, false, senderLogicalPid);
     if (!result || result.action === "settled") continue;
     pids.push(candidate.pid);
     if (result.action === "default" && result.outcome?.kind === "signaled") {
@@ -417,8 +431,10 @@ export function deliverOwnerGroupTargets(
   const pids: number[] = [];
   const fatalSet = new Set<number>(preSwept);
   let delivered = false;
+  const senderLogicalPid = options?.callerLogicalPid ?? 0;
   for (const target of targets) {
-    if (deliverLogicalTarget(root, target, signal, pids, fatalSet)) delivered = true;
+    if (deliverLogicalTarget(root, target, signal, pids, fatalSet, senderLogicalPid))
+      delivered = true;
   }
   const postSwept = sweepRoot(root);
   for (const target of targets)
@@ -449,7 +465,8 @@ export function serveGuestKillPid(
     image.handle.pid,
   );
   if (!allowed) throw fail(ProcessErrno.PERM, "process is outside the caller's ancestry");
-  return deliverOwnerTargets(image.root, [target], sig, false, preSwept);
+  const senderLogicalPid = directoryState(image.handle).processIdentity.pid;
+  return deliverOwnerTargets(image.root, [target], sig, false, preSwept, senderLogicalPid);
 }
 
 /** Guest `killJob(job, sig)` (including SIGKILL) serialized on the process owner. */
@@ -470,7 +487,8 @@ export function serveGuestKillJob(
   const targets: DirectoryProcess[] = [];
   for (const state of directoryProcesses(image.root.directory))
     if (state.job === job) targets.push(state);
-  return deliverOwnerTargets(image.root, targets, sig, true, preSwept);
+  const senderLogicalPid = directoryState(image.handle).processIdentity.pid;
+  return deliverOwnerTargets(image.root, targets, sig, true, preSwept, senderLogicalPid);
 }
 
 function assertJobControl(
@@ -584,6 +602,11 @@ export function serveExecCommit(
     state.signals.interrupt,
     transport,
   );
+  controlStore(state.sigchldFlags, 0, SigchldFlags.NONE);
+  if ((controlLoad(state.signals.signalState, Signal.SIGCHLD) & SIGNAL_PENDING) === 0) {
+    atomicsStore(state.sigchldInfo, 0, 0n);
+  }
+  clearParentStartReceipts(root, state.pid);
   controlStore(state.execCommitted, 0, 1);
   if (state.signals.jobStopAck) controlStore(state.signals.jobStopAck, 0, 0);
   if (fatal) {

@@ -149,8 +149,8 @@ test("confirmed directory lifecycle publication wakes child and job subscription
     });
     expect(process.poll(2, -1)).toBe(2);
     expect(process.waits).toEqual([Infinity]);
-    expect(process.abi.imports.wait!(child, 64)).toBe(0);
-    expect(new DataView(process.memory.buffer).getInt32(68, true)).toBe(23);
+    expect(process.abi.imports.waitid!(1, child, 5, 64)).toBe(0);
+    expect(new DataView(process.memory.buffer).getInt32(72, true)).toBe(23);
   } finally {
     process.close();
   }
@@ -283,7 +283,8 @@ async function brokerStartupFailure(mixed: boolean) {
       startup: 29,
       confirmed: 0,
       exited: false,
-      waitResult: -6,
+      waitResult: 0,
+      waitPid: 0,
     });
     expect(done.waits).toEqual([Infinity]);
     expect(done.nativeWaits.every((result: string) => result !== "timed-out")).toBe(true);

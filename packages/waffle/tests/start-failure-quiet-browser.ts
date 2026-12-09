@@ -36,17 +36,26 @@ function executableModule(start = true, parent = false): WebAssembly.Module {
   return new WebAssembly.Module(
     new Uint8Array(
       [0, 97, 115, 109, 1, 0, 0, 0].concat(
-        section(1, [2, 96, 0, 0, 96, 2, 127, 127, 1, 127]),
+        section(
+          1,
+          [
+            4, 96, 0, 0, 96, 2, 127, 127, 1, 127, 96, 1, 127, 1, 127, 96, 4, 127, 127, 127, 127, 1,
+            127,
+          ],
+        ),
         parent
           ? section(
               2,
-              [2].concat(
+              [3].concat(
                 name("runtime_proc"),
                 name("spawn"),
                 [0, 1],
                 name("runtime_proc"),
-                name("wait"),
-                [0, 1],
+                name("start_status"),
+                [0, 2],
+                name("runtime_proc"),
+                name("waitid"),
+                [0, 3],
               ),
             )
           : [],
@@ -54,11 +63,13 @@ function executableModule(start = true, parent = false): WebAssembly.Module {
         section(5, [1, 0, 1]),
         section(
           7,
-          [parent ? 4 : nonParentExportCount].concat(
+          [parent ? 5 : nonParentExportCount].concat(
             name("memory"),
             [2, 0],
-            start ? name("_start").concat([0, parent ? 2 : 0]) : [],
-            parent ? name("spawn").concat([0, 0], name("wait"), [0, 1]) : [],
+            start ? name("_start").concat([0, parent ? 3 : 0]) : [],
+            parent
+              ? name("spawn").concat([0, 0], name("start_status"), [0, 1], name("waitid"), [0, 2])
+              : [],
           ),
         ),
         section(10, [1, 2, 0, 11]),

@@ -87,15 +87,17 @@ import {
   ExitCompletionError,
   ProcessErrno,
   ProcessError,
+  WaitIdOptions,
   checkedKillSignal,
-  checkedWaitFlags,
   snapshotLogicalProcessIdentity,
   type LogicalProcessIdentity,
   type ProcessExit,
   type ProcessWaitResult,
   type SpawnRequest,
   type ExecRequest,
+  type WaitIdResult,
 } from "./types.js";
+import { runWaitIdImport } from "./abi/waitid.js";
 
 /** One outstanding owner spawn. */
 export interface OwnerSpawnTicket {
@@ -129,8 +131,13 @@ export interface ProcessService {
   requestSpawn?(parentPid: number, request: SpawnRequest): OwnerSpawnTicket;
   exec?(pid: number, request: ExecRequest): SharedArrayBuffer;
   /** Consume one safely exited child (or, with flags, a pending stop/continue event); null if pending. */
-  wait(parentPid: number, pid: number): ProcessExit | null;
-  wait(parentPid: number, pid: number, flags: number): ProcessWaitResult | null;
+  wait?(parentPid: number, pid: number): ProcessExit | null;
+  wait?(parentPid: number, pid: number, flags: number): ProcessWaitResult | null;
+  /** Canonical POSIX `waitid` selector/options query; returns null when blocking caller should park. */
+  waitid(parentPid: number, idtype: number, id: number, options: number): WaitIdResult | null;
+  /** Release an owner-tracked `observeStart: true` startup receipt; idempotent if absent. */
+  releaseStartStatus?(parentPid: number, pid: number): number;
+  registerWaitWake?(parentPid: number, wake: Int32Array): () => void;
   /** Observe child readiness without consuming its status or capacity. */
   childExited(parentPid: number, pid: number): boolean;
   childStopped?(parentPid: number, pid: number): boolean;
@@ -406,11 +413,9 @@ export class ProcessABI {
       },
       read: (fd, ptr, length) => this.result(() => this.interruptibleIo(false, fd!, ptr!, length!)),
       write: (fd, ptr, length) => this.result(() => this.interruptibleIo(true, fd!, ptr!, length!)),
-      wait: (pid, ptr) =>
-        this.result(() => (this.childMode ? -ProcessErrno.CHILD : this.waitPid(pid!, 0, ptr!))),
-      wait_pid: (pid, flags, ptr) =>
+      waitid: (idtype, id, waitOptions, outPtr) =>
         this.result(() =>
-          this.childMode ? -ProcessErrno.CHILD : this.waitPid(pid!, flags!, ptr!),
+          this.childMode ? -ProcessErrno.CHILD : this.waitId(idtype!, id!, waitOptions!, outPtr!),
         ),
       wait_job: (job, flags, ptr) =>
         this.result(() =>
@@ -448,6 +453,12 @@ export class ProcessABI {
       start_status: (pid) =>
         this.result(() =>
           this.childMode ? -ProcessErrno.CHILD : options.service.startStatus(options.pid, pid!),
+        ),
+      release_start_status: (pid) =>
+        this.result(() =>
+          this.childMode
+            ? -ProcessErrno.CHILD
+            : (options.service.releaseStartStatus?.(options.pid, pid!) ?? 0),
         ),
       poll: (ptr, count, timeout, out) =>
         this.result(() => this.poll(ptr!, count!, timeout!, out!)),
@@ -1111,16 +1122,41 @@ export class ProcessABI {
     }
     return fs.tryWrite ? fs.tryWrite(resource.handle, [bytes]) : fs.write(resource.handle, [bytes]);
   }
-  private waitPid(pid: number, flags: number, ptr: number): number {
-    const checked = checkedWaitFlags(flags);
-    this.span(ptr, 8);
-    const result =
-      checked === 0
-        ? this.options.service.wait(this.options.pid, pid)
-        : this.options.service.wait(this.options.pid, pid, checked);
-    if (!result) return -ProcessErrno.AGAIN;
-    this.writeWaitResult(ptr, result);
-    return 0;
+  private waitId(idtype: number, id: number, options: number, outPtr: number): number {
+    const wake = this.options.wake ?? this.options.park;
+    const word = wake ?? this.signalView.physicalInterrupt;
+    const watchesStateChange =
+      (options & (WaitIdOptions.WSTOPPED | WaitIdOptions.WCONTINUED)) !== 0;
+    const hasRegisteredWake =
+      wake !== undefined && this.options.service.registerWaitWake !== undefined;
+    const sharesServiceWake = wake !== undefined && sameWord(this.options.service.wake, wake);
+    // `registerWaitWake` only signals child exit; keep bounded rescans when host waits also
+    // watch stop/continue transitions without sharing the service wake word.
+    const waitTimeout =
+      sharesServiceWake || (hasRegisteredWake && !watchesStateChange)
+        ? Infinity
+        : UNREGISTERED_JOB_WAIT_MS;
+    return runWaitIdImport(
+      {
+        dispatcher: this.options.signalDispatcher,
+        wake,
+        word,
+        waitTimeout,
+        wait: this.options.wait,
+        registerWaitWake: () =>
+          wake ? this.options.service.registerWaitWake?.(this.options.pid, wake) : undefined,
+        span: (ptr, len) => this.span(ptr, len),
+        view: (ptr, len) => this.view(ptr, len),
+        checkFatal: () => this.checkFatal(),
+        afterJobControlAction: () => this.afterJobControlAction(),
+        pending: () => this.pending(),
+        query: (t, i, o) => this.options.service.waitid(this.options.pid, t, i, o),
+      },
+      idtype,
+      id,
+      options,
+      outPtr,
+    );
   }
   private writeWaitResult(ptr: number, result: ProcessWaitResult): void {
     const output = this.view(ptr, 8);

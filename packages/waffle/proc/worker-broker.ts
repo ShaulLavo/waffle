@@ -118,6 +118,13 @@ export interface WorkerProcessBrokerOptions {
   publishExec?(transport: WorkerProcessTransport): void;
   /** Release what `stageExec` staged for an exec that did not commit. */
   discardExec?(transport: WorkerProcessTransport): void | Promise<void>;
+  /** Route safe child exit confirmation through ProcessOwner (`SIGCHLD` + zero-window auto-reap). */
+  confirmProcess?(
+    handle: DirectoryHandle,
+    retire?: boolean,
+  ): Promise<{ readonly pid: number; readonly job: number; readonly autoReaped: boolean }> | null;
+  /** Called after owner-side child auto-reap reconciliation drops host bookkeeping. */
+  onAutoReaped?(): void;
 }
 
 /** The page's side of one owner-committed spawn while admission runs. */
@@ -155,6 +162,7 @@ export class WorkerProcessBroker {
   /** One root per active directory, not one tombstone per historical process. */
   private readonly directories = new Map<string, WorkerProcessTransport>();
   private readonly failedCleanup = new Set<number>();
+  private readonly autoReapedPids = new Set<number>();
   /** Reserved children whose post-reservation failure cleanup owns rollback and resource discard. */
   private readonly pendingAdmittedCleanup = new Set<number>();
   /**
@@ -298,6 +306,11 @@ export class WorkerProcessBroker {
         const stopQuiescent = supervisor.onProcessQuiescent((event) =>
           this.confirmQuiescentTransport(supervisor, event.pid),
         );
+        const stopChildExit = supervisor.onChildExit((event) => {
+          if (!this.autoReapedPids.delete(event.pid)) return;
+          this.reconcileAutoReaped(event.pid, event.job);
+          this.options.onAutoReaped?.();
+        });
         const stopReadiness = supervisor.registerJobReadiness((job) => {
           const shared = this.sharedJob(job);
           if (!shared) {
@@ -354,6 +367,7 @@ export class WorkerProcessBroker {
         const stopReap = supervisor.onJobReap((job) => this.reapTransports(job));
         this.stopListening = () => {
           stopQuiescent();
+          stopChildExit();
           stopReadiness();
           stopClaim();
           stopChildAccess();
@@ -364,21 +378,72 @@ export class WorkerProcessBroker {
       return supervisor;
     }));
   }
-  private confirmQuiescentTransport(supervisor: ProcessSupervisor, pid: number): void {
+  private confirmDirectoryFallback(handle: DirectoryHandle, retire: boolean): void {
+    try {
+      confirmWorkerProcessJob(handle);
+    } catch (error) {
+      if (!isCollectedProcess(error)) throw error;
+    }
+    if (!retire) return;
+    try {
+      collectDirectoryProcess(handle);
+    } catch (error) {
+      if (!isCollectedProcess(error)) throw error;
+    }
+  }
+  private confirmDirectory(handle: DirectoryHandle, retire = false): Promise<boolean> | false {
+    const pending = this.options.confirmProcess?.(handle, retire);
+    if (!pending) {
+      this.confirmDirectoryFallback(handle, retire);
+      return false;
+    }
+    return pending.then(
+      (result) => result.autoReaped,
+      () => {
+        this.confirmDirectoryFallback(handle, retire);
+        return false;
+      },
+    );
+  }
+  /** Drop host-side supervisor and transport bookkeeping after ProcessOwner auto-reaps a child. */
+  reconcileAutoReaped(pid: number, job: number): void {
+    if (this.disposed) return;
+    this.pump();
+    const record = this.supervisor?.get(pid);
+    if (record) this.supervisor?.table.remove(pid);
+    this.dropBinding(pid);
+    this.failedCleanup.delete(pid);
+    if (job > 0) this.publishRetirement(job);
+  }
+  private confirmQuiescentTransport(
+    supervisor: ProcessSupervisor,
+    pid: number,
+  ): Promise<void> | void {
     if (this.disposed) return;
     const binding = this.bindings.get(pid);
     if (!binding || binding.kind !== "worker" || this.failedCleanup.has(pid)) return;
     const { transport, finalizer } = binding;
+    const removed = !supervisor.get(pid);
     if (finalizer && finalizer.state !== "live") {
       // No-Worker finalizer already confirmed in ProcessRetirement.publish() (or abandoned/failed).
       if (finalizer.state !== "done") return;
     } else {
-      confirmWorkerProcessJob(transport);
+      const ownerPending = this.confirmDirectory(transport, removed);
+      if (ownerPending) {
+        return ownerPending.then((autoReaped) => {
+          finalizer?.untrackLive();
+          if (autoReaped) this.autoReapedPids.add(pid);
+          if (removed) {
+            this.dropBinding(pid);
+            this.failedCleanup.delete(pid);
+          }
+        });
+      }
       finalizer?.untrackLive();
     }
     // Disposal may have removed the host process record while its asynchronous
     // fence was pending. Honor that retirement after safe shared confirmation.
-    if (supervisor.get(pid)) return;
+    if (!removed) return;
     try {
       collectDirectoryProcess(transport);
     } catch (error) {
@@ -406,7 +471,7 @@ export class WorkerProcessBroker {
     }
     let admitted: ReturnType<ProcessSupervisor["admitPresetRecord"]>;
     try {
-      admitted = supervisor.admitPresetRecord(handle, outcome);
+      admitted = supervisor.admitPresetRecord(handle);
     } catch (error) {
       releaseDirectoryStampUnit(stamp);
       untrack();
@@ -417,14 +482,21 @@ export class WorkerProcessBroker {
     this.bindings.set(state.pid, { kind: "preset", handle });
     returnDirectoryProcess(handle);
     releaseDirectoryStampUnit(stamp);
+    let autoReaped = false;
     try {
-      confirmWorkerProcessJob(handle);
+      autoReaped = (await this.confirmDirectory(handle, false)) === true;
     } catch (error) {
       if (!isCollectedProcess(error)) throw error;
     }
-    supervisor.finalizePresetRecord(record);
-    if (!supervisor.get(state.pid)) this.dropBinding(state.pid);
-    this.publishRetirement(state.job);
+    if (autoReaped) this.autoReapedPids.add(state.pid);
+    supervisor.finalizePresetRecord(record, outcome, autoReaped);
+    if (this.autoReapedPids.delete(state.pid)) {
+      this.reconcileAutoReaped(state.pid, state.job);
+      this.options.onAutoReaped?.();
+    } else {
+      if (!supervisor.get(state.pid)) this.dropBinding(state.pid);
+      this.publishRetirement(state.job);
+    }
     untrack();
   }
   /**
@@ -861,7 +933,13 @@ export class WorkerProcessBroker {
         },
         {
           finalizer,
-          confirmDirect: () => confirmWorkerProcessJob(transport),
+          confirmDirect: () => {
+            const pending = this.confirmDirectory(transport, false);
+            if (!pending) return;
+            return pending.then((autoReaped) => {
+              if (autoReaped) this.autoReapedPids.add(state.pid);
+            });
+          },
           ...(receipt.forkExec ? { forkExec: true as const } : {}),
           ...(preparedExecutable ? { preparedExecutable } : {}),
         },
@@ -1004,7 +1082,10 @@ export class WorkerProcessBroker {
       const record = supervisor.get(pid);
       try {
         const state = directoryState(bindingHandle(binding));
-        if (!record || record.result || this.heldJobs.has(record.job)) continue;
+        // Preset-outcome rows are published exclusively by `admitPresetOutcome` after owner confirmation,
+        // while still allowing the `catch` path below to reconcile records reaped by a guest.
+        if (binding.kind === "preset" || !record || record.result || this.heldJobs.has(record.job))
+          continue;
         observeSharedOutcome(supervisor, pid, state.signals);
       } catch (error) {
         if (!isCollectedProcess(error)) throw error;
@@ -1212,7 +1293,7 @@ export class WorkerProcessBroker {
       if (this.disposed) cleanup.finalizer.fail(cleanupError);
       return;
     }
-    this.finishRejectedProcess(transport, state.pid, state.job, cleanup);
+    await this.finishRejectedProcess(transport, state.pid, state.job, cleanup);
   }
   private finishAbandonedRejected(pid: number, finalizer: SpawnFinalizer, error: unknown): void {
     this.dropBinding(pid);
@@ -1270,17 +1351,30 @@ export class WorkerProcessBroker {
     pid: number,
     job: number,
     cleanup: RejectedCleanup,
-  ): void {
-    const confirm = () => confirmRejectedDirectory(transport);
+  ): Promise<void> | void {
+    const confirm = (): void | Promise<void> => {
+      if (cleanup.finalizer.state === "disposal") {
+        confirmRejectedDirectory(transport);
+        return;
+      }
+      const pending = this.confirmDirectory(transport, false);
+      if (!pending) return;
+      return pending.then((autoReaped) => {
+        if (autoReaped) this.options.onAutoReaped?.();
+      });
+    };
     const afterTurn = () => {
       this.dropBinding(pid);
       this.failedCleanup.delete(pid);
       this.rejectedCleanup.delete(pid);
       this.publishRetirement(job);
     };
-    if (cleanup.finalizer.state === "disposal")
+    if (cleanup.finalizer.state === "disposal") {
       cleanup.finalizer.finishDisposal(confirm, afterTurn);
-    else cleanup.finalizer.finishNormal(confirm, afterTurn);
+      return;
+    }
+    cleanup.finalizer.finishNormal(confirm, afterTurn);
+    return cleanup.finalizer.done;
   }
   /** The receipt's attach rollback, with its failure as a cleanup error. */
   private async rollbackAttach(receipt: SpawnReceipt): Promise<unknown[]> {

@@ -83,6 +83,41 @@ test.skipIf(!fixtures)(
   120_000,
 );
 
+test.skipIf(!fixtures)(
+  "s2a-sigchld-waitid fixture matches Linux oracle on real runtime Workers",
+  async () => {
+    const bytes = new Uint8Array(readFileSync(join(fixtures!, "s2a-sigchld-waitid.wasm")));
+    const expected = readFileSync(
+      join(import.meta.dir, "fixtures/s2a-sigchld-waitid.expected"),
+      "utf8",
+    );
+    const runtime = createRuntime({
+      filesystem: { storage: "memory" },
+      workers: {
+        fs: new URL("../browser/fs-worker.ts", import.meta.url),
+        processOwner: new URL("../browser/process-owner-worker.ts", import.meta.url),
+        preview1: new URL("../browser/preview1-worker.ts", import.meta.url),
+        notification: new URL("../browser/notification-worker.ts", import.meta.url),
+      },
+    });
+    try {
+      await installPrograms(runtime, [
+        defineProgramPackage({
+          name: "s2a-fixture",
+          programs: [{ path: "/bin/s2a-sigchld-waitid", source: async () => bytes }],
+        }),
+      ]);
+      const result = await runtime.run("/bin/s2a-sigchld-waitid", [], { deadlineMs: 30_000 });
+      expect(new TextDecoder().decode(result.stderr.bytes)).toBe("");
+      expect(result.exit).toEqual({ kind: "exited", code: 0, status: 0 });
+      expect(new TextDecoder().decode(result.stdout.bytes)).toBe(expected);
+    } finally {
+      await runtime.dispose();
+    }
+  },
+  120_000,
+);
+
 const WASM_VALTYPE_I32 = 0x7f;
 const WASM_SECTION_TYPE = 1;
 const WASM_SECTION_IMPORT = 2;
@@ -250,6 +285,28 @@ test.skipIf(!fixtures)(
       params: [WASM_VALTYPE_I32, WASM_VALTYPE_I32],
       results: [WASM_VALTYPE_I32],
     });
+    const s2aInfo = inspect("s2a-sigchld-waitid.wasm");
+    expect(s2aInfo.imports.get("runtime_proc.waitid")).toEqual({
+      params: [WASM_VALTYPE_I32, WASM_VALTYPE_I32, WASM_VALTYPE_I32, WASM_VALTYPE_I32],
+      results: [WASM_VALTYPE_I32],
+    });
+    expect(s2aInfo.imports.get("runtime_proc.release_start_status")).toEqual({
+      params: [WASM_VALTYPE_I32],
+      results: [WASM_VALTYPE_I32],
+    });
+    for (const cutover of [
+      "s2a-sigchld-waitid.wasm",
+      "s1b-signal-dispatch.wasm",
+      "libc-process.wasm",
+      "libc-posix-spawn-exec.wasm",
+      "process-groups.wasm",
+      "job-control-shell.wasm",
+      "tty-libc.wasm",
+    ]) {
+      const cutoverInfo = inspect(cutover);
+      expect(cutoverInfo.imports.has("runtime_proc.wait")).toBe(false);
+      expect(cutoverInfo.imports.has("runtime_proc.wait_pid")).toBe(false);
+    }
 
     for (const negative of [
       "stock.wasm",

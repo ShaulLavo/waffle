@@ -272,6 +272,8 @@ export class BrowserProcessBroker {
       stageExec: (...exec) => staging.stage(...exec),
       publishExec: (transport) => staging.publish(transport),
       discardExec: (transport) => staging.discard(transport),
+      confirmProcess: (handle, retire) => this.owners.confirmProcess(handle, retire),
+      onAutoReaped: () => this.retireAndWatch(),
     });
     this.rootDirectories = new RootDirectories(
       options,

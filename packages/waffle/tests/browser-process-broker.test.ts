@@ -2126,7 +2126,10 @@ for (const completion of [
       // broker's bounded unwind wait (docs/host-abi.md, "Stop polling"); 5 s is a hang cap.
       const cap = performance.now() + 5_000;
       do await new Promise<void>((resolve) => setTimeout(resolve, 1));
-      while (!events.includes("cleanup") && performance.now() < cap);
+      while (
+        (!events.includes("cleanup") || (completion !== "dispose" && record.result === null)) &&
+        performance.now() < cap
+      );
       expect(events.filter((event) => event === "terminate")).toHaveLength(
         completion === "constructor-failure" || completion === "connect-failure" ? 0 : 1,
       );
@@ -2888,10 +2891,16 @@ for (const activation of ["lazy", "eager"] as const)
         await shell.client.killJobAsync(job, 9);
         if (signalAt === "reserved")
           expect(readOutcome(child.client.signals.outcome)?.status).toBe(137);
-        if (signalAt === "reserved") await admit();
+        let reservedChildExit: Promise<unknown> | undefined;
+        if (signalAt === "reserved") {
+          await admit();
+          const sup = await broker.ready();
+          if (sup.get(childPid)) reservedChildExit = sup.waitForExit(bunPid, childPid);
+        }
         while (messages.length) await broker.runtimeMessage(messages.shift()!, shell.client.pid);
         const supervisor = await broker.ready();
         await supervisor.waitForExit(shell.client.pid, bunPid);
+        if (reservedChildExit) await reservedChildExit;
 
         if (signalAt === "admitted") {
           expect(await childExit).toMatchObject({ kind: "signaled", code: 9, status: 137 });

@@ -6,7 +6,9 @@ import {
   atomicsNotify,
   atomicsStore,
   BigInt64ArrayConstructor,
+  BigIntConstructor,
   Int32ArrayConstructor,
+  objectFreeze,
   sharedArrayBufferByteLength,
 } from "../intrinsics.ts";
 import { START_DIAGNOSTIC_WORDS } from "../start-diagnostic.ts";
@@ -35,8 +37,50 @@ export const STAMP_WITNESS = PROCESS_ID + 7;
 export const PROCESS_JOB_STOP = PROCESS_ID + 8;
 /** Per-row job-stop quiescence ack written by worker: 0 = running, token = parked, -1 = native futex. */
 export const PROCESS_JOB_STOP_ACK = PROCESS_ID + 9;
-export const PROCESS_WORDS = PROCESS_ID + 10;
+/** ProcessOwner-owned SIGCHLD flags: `SigchldFlags.NOCLDSTOP | SigchldFlags.NOCLDWAIT`. Zeroed on exec and row reuse. */
+export const PROCESS_SIGCHLD_FLAGS = PROCESS_ID + 10;
+/** ProcessOwner-owned tear-free 64-bit SIGCHLD info word: `(si_pid << 20) | (si_code << 16) | si_status`. */
+export const PROCESS_SIGCHLD_INFO = PROCESS_ID + 11;
+export const PROCESS_WORDS = PROCESS_ID + 12;
 export const JOB_WORDS = 10;
+
+export const SigchldFlags = objectFreeze({
+  NONE: 0,
+  NOCLDSTOP: 1 << 0,
+  NOCLDWAIT: 1 << 1,
+} as const);
+
+export const SigchldCode = objectFreeze({
+  SI_USER: 0,
+  CLD_EXITED: 1,
+  CLD_KILLED: 2,
+  CLD_DUMPED: 3,
+  CLD_TRAPPED: 4,
+  CLD_STOPPED: 5,
+  CLD_CONTINUED: 6,
+} as const);
+
+export interface SigchldInfo {
+  readonly pid: number;
+  readonly code: number;
+  readonly status: number;
+}
+
+export function packSigchldInfo(info: SigchldInfo): bigint {
+  return (
+    (BigIntConstructor(info.pid >>> 0) << 20n) |
+    (BigIntConstructor(info.code & 0xf) << 16n) |
+    BigIntConstructor(info.status & 0xffff)
+  );
+}
+
+export function unpackSigchldInfo(word: bigint): SigchldInfo {
+  return {
+    pid: Number((word >> 20n) & 0xffffffffn) | 0,
+    code: Number((word >> 16n) & 0xfn),
+    status: Number(word & 0xffffn),
+  };
+}
 
 const ADMISSION_BYTE_OFFSET = 16;
 const ACTIVE_MASK = 0xffffn;

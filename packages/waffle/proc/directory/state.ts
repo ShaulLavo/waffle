@@ -17,6 +17,8 @@ import {
   STAMP_WITNESS,
   PROCESS_JOB_STOP,
   PROCESS_JOB_STOP_ACK,
+  PROCESS_SIGCHLD_FLAGS,
+  PROCESS_SIGCHLD_INFO,
   PROCESS_WORDS,
   JOB_WORDS,
   directoryCapacity,
@@ -279,6 +281,14 @@ export function directoryState(handle: DirectoryHandle, slot = handle.slot) {
     get execCommitted() {
       return liveCells(raw, pid, PROCESS_EXEC_COMMITTED);
     },
+    /** Owner-owned SIGCHLD flags (`SA_NOCLDSTOP | SA_NOCLDWAIT`); zeroed on exec and reuse. */
+    get sigchldFlags() {
+      return liveCells(raw, pid, PROCESS_SIGCHLD_FLAGS);
+    },
+    /** Owner-owned tear-free 64-bit SIGCHLD info word; zeroed on reuse and disposition discard. */
+    get sigchldInfo() {
+      return typedArraySubarray(raw, PROCESS_SIGCHLD_INFO, PROCESS_SIGCHLD_INFO + 1);
+    },
     job,
     jobSlot,
     rootPid: data.load(74),
@@ -306,6 +316,7 @@ export function directoryState(handle: DirectoryHandle, slot = handle.slot) {
       signalState: liveCells(raw, pid, 6, 65),
       jobStop: liveCells(raw, pid, PROCESS_JOB_STOP),
       jobStopAck: liveCells(raw, pid, PROCESS_JOB_STOP_ACK),
+      sigchldInfo: typedArraySubarray(raw, PROCESS_SIGCHLD_INFO, PROCESS_SIGCHLD_INFO + 1),
     } satisfies SignalTransport,
     wake: new Int32ArrayConstructor(handle.directory, 4, 1),
   };

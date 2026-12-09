@@ -649,7 +649,9 @@ test("a throwing onAdmitted hook still retires and confirms the reserved child",
   const failedTransport = f.owner.transport(failed);
   await until(() => held.rolledBack.length === 1, "the failed child's rollback");
   await until(
-    () => controlLoad(workerProcessState(failedTransport).confirmed) === 1,
+    () =>
+      controlLoad(workerProcessState(failedTransport).confirmed) === 1 &&
+      f.supervisor.get(failed)?.result !== null,
     "the failed child's confirmation",
   );
   expect(readOutcome(workerProcessState(failedTransport).signals.outcome)).toMatchObject({

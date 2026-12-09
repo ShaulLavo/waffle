@@ -302,6 +302,7 @@ const nativeComparedFixtures = ["libc-posix-wiring"] as const;
 const sjljFixture = "libc-sjlj";
 const sjljLegacyArtifact = `${sjljFixture}-legacy.wasm`;
 const s1bSignalFixture = "s1b-signal-dispatch";
+const s2aSignalFixture = "s2a-sigchld-waitid";
 
 const preopenVariants = [
   ["patched", false],
@@ -829,25 +830,37 @@ async function verifySysWaitHeaderAndKillLinks(
     [clang].concat(base, ["-D_POSIX_C_SOURCE=200809L", "-c", waitOk, "-o", join(root, "wait.o")]),
   );
 
-  const waitIdDenied = join(root, "sys-wait-waitid-denied.c");
+  const waitIdAllowed = join(root, "sys-wait-waitid-allowed.c");
   writeFileSync(
-    waitIdDenied,
+    waitIdAllowed,
     [
       "#include <sys/wait.h>",
-      "int call_waitid(void) { return waitid(P_PID, 1, 0, WEXITED); }",
+      "int call_waitid(siginfo_t *si) { return waitid(P_PID, 1, si, WEXITED | WSTOPPED | WCONTINUED | WNOWAIT); }",
+      "pid_t call_wait(int *st) { return wait(st); }",
       "",
     ].join("\n"),
   );
-  const waitIdResult = await capture(
+  await run(
     [clang].concat(base, [
       "-D_POSIX_C_SOURCE=200809L",
       "-c",
-      waitIdDenied,
+      waitIdAllowed,
       "-o",
       join(root, "waitid.o"),
     ]),
   );
-  assert.notEqual(waitIdResult.exitCode, 0, "waitid must stay guarded in <sys/wait.h>");
+
+  const wait4Denied = join(root, "sys-wait-wait4-denied.c");
+  writeFileSync(
+    wait4Denied,
+    ["#include <sys/wait.h>", "pid_t call_wait4(void) { return wait4(-1, 0, 0, 0); }", ""].join(
+      "\n",
+    ),
+  );
+  const wait4Result = await capture(
+    [clang].concat(base, ["-D_GNU_SOURCE", "-c", wait4Denied, "-o", join(root, "wait4.o")]),
+  );
+  assert.notEqual(wait4Result.exitCode, 0, "wait4 must stay guarded in <sys/wait.h>");
 
   const killOnly = join(root, "kill-only.c");
   writeFileSync(
@@ -1087,6 +1100,7 @@ async function runNativeComparedOracles(): Promise<void> {
   const compared = (nativeComparedFixtures as readonly string[]).concat([
     sjljFixture,
     s1bSignalFixture,
+    s2aSignalFixture,
   ]);
   for (const name of compared) {
     const expected = readFileSync(join(repo, `tests/fixtures/${name}.expected`), "utf8");
@@ -1102,6 +1116,7 @@ async function runLibcFixtureBrowserRunner(): Promise<void> {
   const compared = (nativeComparedFixtures as readonly string[]).concat([
     sjljFixture,
     s1bSignalFixture,
+    s2aSignalFixture,
   ]);
   await run(
     ["bun", join(repo, "tests/libc-fixture-browser-runner.ts")].concat(
@@ -1178,6 +1193,23 @@ async function buildSignalFixtures(sysroot: string, commandCwdObject: string): P
     s1bSource,
     "-o",
     join(root, `${s1bSignalFixture}-native`),
+  ]);
+  const s2aSource = join(repo, `tests/fixtures/${s2aSignalFixture}.c`);
+  await run(
+    clang.concat(
+      ["-Wall", "-Werror"],
+      [s2aSource, commandCwdObject, processObject],
+      ["-o", join(root, `${s2aSignalFixture}.wasm`)],
+    ),
+  );
+  await run([
+    process.env.CC ?? "cc",
+    "-O2",
+    "-Wall",
+    "-Werror",
+    s2aSource,
+    "-o",
+    join(root, `${s2aSignalFixture}-native`),
   ]);
 }
 
@@ -1464,6 +1496,10 @@ async function runSetupPhase(): Promise<void> {
         wasmPath: join(fixtures, `${s1bSignalFixture}.wasm`),
       },
       {
+        routeId: "waffle-s2a-sigchld-waitid",
+        wasmPath: join(fixtures, `${s2aSignalFixture}.wasm`),
+      },
+      {
         routeId: "waffle-libc-sockets-stock-control",
         wasmPath: join(fixtures, "libc-sockets-stock.wasm"),
       },
@@ -1536,7 +1572,7 @@ async function runMain(): Promise<void> {
   ].concat(
     forkCachedArtifacts,
     (nativeComparedFixtures as readonly string[])
-      .concat([sjljFixture, s1bSignalFixture])
+      .concat([sjljFixture, s1bSignalFixture, s2aSignalFixture])
       .flatMap((name) => [`${name}.wasm`, `${name}-native`]),
   );
   try {

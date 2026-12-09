@@ -480,19 +480,23 @@ for (const failed of ["leader", "member"] as const)
       const member = f.supervisor.reserveSpawn(f.shell, request(f.job));
       f.supervisor.exit(f.child, 0);
       if (failed === "leader") f.supervisor.failStart(f.leader, { code: "ENOENT" });
-      else f.supervisor.exit(f.leader, 127);
-      expect(f.abi.imports.wait!(f.leader, 64)).toBe(0);
+      else {
+        f.supervisor.started(f.leader);
+        f.supervisor.exit(f.leader, 127);
+      }
+      expect(f.abi.imports.start_status!(f.leader)).toBe(failed === "leader" ? 44 : 0);
+      expect(f.abi.imports.waitid!(1, f.leader, 5, 64)).toBe(0);
       const view = new DataView(f.memory.buffer);
-      expect([view.getUint32(64, true), view.getInt32(68, true)]).toEqual(
-        failed === "leader" ? [2, 44] : [0, 127],
-      );
-      expect(f.abi.imports.wait_job!(f.job, 1, 80)).toBe(-6);
+      expect([view.getInt32(68, true), view.getInt32(72, true)]).toEqual([1, 127]);
+      expect(f.abi.imports.wait_job!(f.job, 1, 96)).toBe(-6);
       if (failed === "member") f.supervisor.failStart(member, { code: "EACCES" });
-      else f.supervisor.exit(member, 126);
-      expect(f.abi.imports.wait!(member, 64)).toBe(0);
-      expect([view.getUint32(64, true), view.getInt32(68, true)]).toEqual(
-        failed === "member" ? [2, 2] : [0, 126],
-      );
+      else {
+        f.supervisor.started(member);
+        f.supervisor.exit(member, 126);
+      }
+      expect(f.abi.imports.start_status!(member)).toBe(failed === "member" ? 2 : 0);
+      expect(f.abi.imports.waitid!(1, member, 5, 64)).toBe(0);
+      expect([view.getInt32(68, true), view.getInt32(72, true)]).toEqual([1, 126]);
       expect(f.abi.imports.wait_job!(f.job, 1, 80)).toBe(0);
       expect([view.getUint32(80, true), view.getInt32(84, true)]).toEqual(
         failed === "leader" ? [2, 44] : [0, 127],

@@ -52,6 +52,7 @@ view.setUint32(288, 4, true);
 view.setUint32(292, service.jobOf(child), true);
 try {
   const ready = abi.imports.poll!(256, mixed ? 3 : 1, -1, 512);
+  const waitResult = abi.imports.waitid!(1, child, 5, 1024);
   parentPort!.postMessage({
     phase: "done",
     ready,
@@ -59,7 +60,8 @@ try {
     startup: service.startStatus(service.pid, child),
     confirmed: controlLoad(workerProcessState(childTransport).confirmed),
     exited: service.childExited(service.pid, child),
-    waitResult: abi.imports.wait!(child, 1024),
+    waitResult,
+    waitPid: view.getInt32(1024, true),
     waits,
     nativeWaits,
   });

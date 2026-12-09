@@ -36,7 +36,7 @@ import {
 } from "./owner-page-helpers.js";
 import { createTestVfsIdentity } from "./vfs-test-fs.js";
 
-const PROCESS_WORDS = 89 + START_DIAGNOSTIC_WORDS;
+const PROCESS_WORDS = 91 + START_DIAGNOSTIC_WORDS;
 const STAMP_WITNESS = 86 + START_DIAGNOSTIC_WORDS;
 
 const minimalWasm = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));

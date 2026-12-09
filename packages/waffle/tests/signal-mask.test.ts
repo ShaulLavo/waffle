@@ -368,6 +368,7 @@ function processABI(threadMember: boolean) {
       jobEmpty: unused,
       jobCleanupReady: unused,
       wait: unused,
+      waitid: unused,
       childExited: unused,
       kill: unused,
       killJob: unused,

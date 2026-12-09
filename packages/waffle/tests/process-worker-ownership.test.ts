@@ -2448,13 +2448,15 @@ for (const completion of ["exit", "kill"] as const) {
     const grandchildPid = leader.spawn(leaderPid, request({ job }));
     await f.flush();
     const grandchild = f.client(f.broker.get(grandchildPid)!);
-    expect(abi.imports.wait!(leaderPid, 64)).toBe(-6);
+    expect(abi.imports.waitid!(1, leaderPid, 5, 64)).toBe(0);
+    expect(view.getInt32(64, true)).toBe(0);
     leader.exit({ kind: "exited", code: 23 });
     await f.flush();
     // Exactly bash-web's order: collect direct children first, then wait on their group.
-    expect(abi.imports.wait!(leaderPid, 64)).toBe(0);
-    expect(view.getInt32(68, true)).toBe(23);
-    expect(abi.imports.wait!(leaderPid, 64)).toBe(-12);
+    expect(abi.imports.waitid!(1, leaderPid, 5, 64)).toBe(0);
+    expect(view.getInt32(64, true)).toBe(leaderPid);
+    expect(view.getInt32(72, true)).toBe(23);
+    expect(abi.imports.waitid!(1, leaderPid, 5, 64)).toBe(-12);
     await f.flush();
     expect(directorySlots(f.transport.directory)).toHaveLength(2);
     expect(f.supervisor.get(leaderPid)).toBeUndefined();
@@ -2494,9 +2496,10 @@ test("worker child polling is observational and the consuming wait releases capa
     expect(abi.imports.poll!(256, 1, 0, 512)).toBe(1);
     expect(directorySlots(f.transport.directory)).toHaveLength(2);
   }
-  expect(abi.imports.wait!(pid, 64)).toBe(0);
-  expect(view.getInt32(68, true)).toBe(31);
-  expect(abi.imports.wait!(pid, 64)).toBe(-12);
+  expect(abi.imports.waitid!(1, pid, 5, 64)).toBe(0);
+  expect(view.getInt32(64, true)).toBe(pid);
+  expect(view.getInt32(72, true)).toBe(31);
+  expect(abi.imports.waitid!(1, pid, 5, 64)).toBe(-12);
   expect(abi.imports.poll!(256, 1, 0, 512)).toBe(-12);
   const next = f.root.spawn(f.root.pid, request({ job: f.root.job }));
   expect(next).toBeGreaterThan(pid);

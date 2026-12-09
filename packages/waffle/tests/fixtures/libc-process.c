@@ -718,9 +718,9 @@ static void check_waffle_limits(void) {
   check(waitpid(getpid(), &status, 0x100) == -1 && errno == EINVAL,
         "waitpid(invalid option) is EINVAL");
   errno = 0;
-  check(waitpid(-1, &status, WNOHANG) == -1 && errno == ENOTSUP, "waitpid(-1) is ENOTSUP");
+  check(waitpid(-1, &status, WNOHANG) == -1 && errno == ECHILD, "waitpid(-1) with no children is ECHILD");
   errno = 0;
-  check(waitpid(0, &status, WNOHANG) == -1 && errno == ENOTSUP, "waitpid(0) is ENOTSUP");
+  check(waitpid(0, &status, WNOHANG) == -1 && errno == ECHILD, "waitpid(0) with no children is ECHILD");
   errno = 0;
   check(kill(-1, 0) == -1 && errno == ENOSYS, "kill(-1, 0) is ENOSYS");
   errno = 0;

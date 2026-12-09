@@ -379,6 +379,21 @@ function tryClaimWaitCont(
   if (isInstance(word, OutcomeCell)) word.check();
   return observed === previous ? objectFreeze({ kind: "continued", code: Signal.SIGCONT }) : null;
 }
+/** Non-consuming generation-checked peek for WUNTRACED or WCONTINUED (`WNOWAIT`). */
+export function peekWaitEvent(word: OutcomeWord, flags: number): ProcessWaitStateEvent | null {
+  const checked = checkedWaitFlags(flags);
+  if (checked === 0) return null;
+  const previous = load(word);
+  if ((previous & 3n) !== 0n) return null;
+  if ((checked & WaitFlag.UNTRACED) !== 0) {
+    const stopSig = NumberConstructor((previous & OUTCOME_STOP_SIG_MASK) >> OUTCOME_STOP_SIG_SHIFT);
+    if (stopSig !== 0) return objectFreeze({ kind: "stopped", code: stopSig });
+  }
+  if ((checked & WaitFlag.CONTINUED) !== 0 && (previous & OUTCOME_CONT_EVENT) !== 0n) {
+    return objectFreeze({ kind: "continued", code: Signal.SIGCONT });
+  }
+  return null;
+}
 /** Atomically claim one live WUNTRACED or WCONTINUED wait event against the same 64-bit CAS
  * as terminal outcome selection. Returns null once a terminal outcome is selected. */
 export function claimWaitEvent(word: OutcomeWord, flags: number): ProcessWaitStateEvent | null {

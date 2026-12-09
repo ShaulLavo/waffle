@@ -285,6 +285,8 @@ describe("owner request codec", () => {
       "SIGNAL_DISPOSITION",
       "SIGNAL_MASK",
       "DEFAULT_STOP",
+      "START_STATUS",
+      "RELEASE_START_STATUS",
     ]);
 
     const spawnBytes = encodeOwnerRequest(body());

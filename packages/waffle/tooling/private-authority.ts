@@ -64,6 +64,12 @@ const trustedModules: Readonly<Record<string, string>> = {
   "proc/owner/pipe-directory.ts": "Process-owner Worker only: its pipe registrations by id.",
   "proc/owner/pipe-fence.ts": "Process-owner Worker only: its named-pipe registration fence.",
   "proc/owner/spawn.ts": "Process-owner Worker spawn turns; guests import only its request type.",
+  "proc/owner/spawn-validate.ts":
+    "Process-owner Worker spawn request validation helpers; guests never import it.",
+  "proc/owner/host-tty.ts":
+    "Process-owner Worker host-held PTY master bridge; guests never import it.",
+  "proc/owner/sigchld.ts":
+    "Process-owner Worker SIGCHLD, zero-window auto-reap, and startup receipt owner; guests never import it.",
   "proc/owner/exact-stage.ts":
     "Process-owner Worker exact-table spawn staging; guests never import it.",
   "proc/owner/fork.ts":
@@ -208,6 +214,7 @@ export const enforcedModules = [
   "proc/abi/poll.ts",
   "proc/abi/signal-dispatcher.ts",
   "proc/abi/signal-handlers.ts",
+  "proc/abi/waitid.ts",
   "proc/owner/spawn-action-parse.ts",
   "proc/supervisor/access.ts",
   "proc/admission.ts",

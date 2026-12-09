@@ -24,13 +24,16 @@ async function run(context: WorkerExecutionContext<LinkedWorkerRequest>) {
   const pid = process.imports.spawn!(pointer, request.length);
   if (pid <= 0) throw new Error(`nested spawn failed ${pid}`);
   const deadline = Date.now() + 5000;
-  let result = process.imports.wait!(pid, pointer);
-  while (result === -6 && Date.now() < deadline) {
+  let result = process.imports.waitid!(1, pid, 5, pointer);
+  let waitedPid = result === 0 ? new DataView(memory.buffer).getInt32(pointer, true) : 0;
+  while (result === 0 && waitedPid === 0 && Date.now() < deadline) {
     await new Promise((resolve) => setTimeout(resolve, 2));
-    result = process.imports.wait!(pid, pointer);
+    result = process.imports.waitid!(1, pid, 5, pointer);
+    waitedPid = result === 0 ? new DataView(memory.buffer).getInt32(pointer, true) : 0;
   }
-  if (result !== 0) throw new Error(`nested wait failed ${result}`);
-  return new DataView(memory.buffer).getInt32(pointer + 4, true);
+  if (result !== 0 || waitedPid !== pid)
+    throw new Error(`nested waitid failed ${result} pid=${waitedPid}`);
+  return new DataView(memory.buffer).getInt32(pointer + 8, true);
 }
 
 parentPort!.on("message", (request: LinkedWorkerRequest) => {

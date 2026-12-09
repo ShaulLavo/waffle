@@ -20,6 +20,7 @@ import {
   PROCESS_PGID,
   PROCESS_SID,
   STAMP_WITNESS,
+  PROCESS_SIGCHLD_INFO,
   DIRECTORY_MAX_ACTIVE,
   DIRECTORY_MAX_RESERVED,
   DIRECTORY_MAX_INTENT,
@@ -244,6 +245,24 @@ export function findDirectoryJob(
   for (let slot = 0; slot < table.used; slot++) {
     const group = readDirectoryGroup(directory, table, slot, expected);
     if (group !== undefined) return group;
+  }
+  return undefined;
+}
+/** Recover an uncollected owned job by its leader PID even after the leader process row auto-reaped. */
+export function findOwnedDirectoryJobByLeader(
+  directory: SharedArrayBuffer,
+  ownerPid: number,
+  leaderPid: number,
+): number | undefined {
+  const table = slotTable(directory, true);
+  for (let slot = 0; slot < table.used; slot++) {
+    const group = readDirectoryGroup(directory, table, slot);
+    if (!group || group.leaderPid !== leaderPid || group.ownerPid !== ownerPid) continue;
+    try {
+      if (controlLoad(group.pending) >= 0) return group.id;
+    } catch (error) {
+      rethrowUnlessCollected(error);
+    }
   }
   return undefined;
 }
@@ -526,7 +545,7 @@ function clearRowWords(raw: BigInt64Array, pid: number, preserveWitness: boolean
   const length = typedArrayLength(raw);
   for (let i = 1; i < length; i++) {
     if (preserveWitness && i === STAMP_WITNESS) continue;
-    atomicsStore(raw, i, zero);
+    atomicsStore(raw, i, i === PROCESS_SIGCHLD_INFO ? 0n : zero);
   }
 }
 
@@ -756,29 +775,65 @@ function sealDirectorySignals(raw: BigInt64Array, pid: number): void {
   const pidBits = BigIntConstructor(pid);
   for (let index = 7; index <= 70; index++) sealOneSignalCell(raw, index, pid, pidBits);
 }
-export function confirmDirectoryProcess(handle: DirectoryHandle): void {
+export interface ConfirmDirectoryOptions {
+  readonly autoReap?: boolean;
+}
+export interface ConfirmDirectoryResult {
+  readonly newlyConfirmed: boolean;
+  readonly autoReaped: boolean;
+  readonly outcome: ProcessExit;
+}
+/**
+ * Confirm a safely exited process row. When `options.autoReap` is true (and the outcome is not
+ * `start-failed`), skips publishing `confirmed = 1` completely, releases its job pending unit,
+ * and directly retires phase 1 -> phase 3 so no concurrent waiter ever sees an auto-reaped
+ * child as collectible.
+ */
+export function confirmDirectoryProcessWithPolicy(
+  handle: DirectoryHandle,
+  options?: ConfirmDirectoryOptions,
+): ConfirmDirectoryResult {
   const state = directoryState(handle);
   const outcome = readOutcome(state.signals.outcome);
   if (!outcome) throw new Error("cannot confirm a running process");
-  // Cache the typed leader outcome before a consuming wait can recycle its process row.
+  // Cache the typed leader outcome before a consuming wait or auto-reap can recycle its row.
   if (state.pid === state.jobLeaderPid) claimOutcome(state.jobOutcome, outcome);
-  sealDirectorySignals(row(handle.directory, handle.slot), handle.pid);
+  const raw = row(handle.directory, handle.slot);
+  sealDirectorySignals(raw, handle.pid);
+  if (options?.autoReap && outcome.kind !== "start-failed" && controlLoad(state.confirmed) === 0) {
+    const jobNewlyConfirmed = controlCasCommitted(state.jobConfirmed, 0, 0, 1);
+    if (jobNewlyConfirmed) releaseJobPending(state);
+    const live = packedControl(handle.pid, 1);
+    const retiredHere = atomicsCompareExchange(raw, 0, live, packedControl(handle.pid, 3)) === live;
+    if (retiredHere) finishCollection(handle.directory, handle.slot, handle.pid);
+    retireOrphans(handle);
+    wakeDirectory(handle.directory);
+    return { newlyConfirmed: retiredHere || jobNewlyConfirmed, autoReaped: true, outcome };
+  }
   // Decrement job pending before `confirmed` makes the row individually collectible,
   // so a spinning waiter cannot collect it and skip `releaseJobPending` with SRCH.
-  if (controlCasCommitted(state.jobConfirmed, 0, 0, 1)) releaseJobPending(state);
-  publishProcessConfirmed(state);
+  // Keep `jobNewlyConfirmed` in `newlyConfirmed` so a racing `wait_job` collecting the row
+  // between `releaseJobPending` and `publishProcessConfirmed` never drops `SIGCHLD`.
+  const jobNewlyConfirmed = controlCasCommitted(state.jobConfirmed, 0, 0, 1);
+  if (jobNewlyConfirmed) releaseJobPending(state);
+  const newlyConfirmed = publishProcessConfirmed(state) || jobNewlyConfirmed;
   retireOrphans(handle);
   wakeDirectory(handle.directory);
+  return { newlyConfirmed, autoReaped: false, outcome };
+}
+export function confirmDirectoryProcess(handle: DirectoryHandle): void {
+  confirmDirectoryProcessWithPolicy(handle);
 }
 /**
  * Releasing the last pending job unit can let `collectDirectoryJob` retire this row before
  * `confirmed` is written; an already-collected incarnation still finishes orphan/wake cleanup.
  */
-function publishProcessConfirmed(state: ReturnType<typeof directoryState>): void {
+function publishProcessConfirmed(state: ReturnType<typeof directoryState>): boolean {
   try {
-    controlCasCommitted(state.confirmed, 0, 0, 1);
+    return controlCasCommitted(state.confirmed, 0, 0, 1);
   } catch (error) {
     rethrowUnlessCollected(error);
+    return false;
   }
 }
 /**
@@ -1075,6 +1130,23 @@ function forwardProcessJobs(directory: SharedArrayBuffer, pid: number, parent: n
       rethrowUnlessMissingProcess(error);
     }
   }
+}
+
+/** Generation-checked non-consuming peek of a confirmed exited child (`WNOWAIT`). */
+export function peekConfirmedDirectoryProcess(handle: DirectoryHandle): ProcessExit | null {
+  settleDirectoryJobLifetimes(handle.directory);
+  const raw = row(handle.directory, handle.slot);
+  if (!valid(raw, handle.pid))
+    throw new ProcessError(ProcessErrno.CHILD, "child was already collected");
+  if (!controlLoad(cells(raw, handle.pid, 71)) || !controlLoad(cells(raw, handle.pid, 72))) {
+    return null;
+  }
+  const result = readOutcome(
+    new OutcomeCell(typedArraySubarray(raw, 5, 6), handle.pid, validity(raw, handle.pid)),
+  );
+  if (!valid(raw, handle.pid))
+    throw new ProcessError(ProcessErrno.CHILD, "child was already collected");
+  return result;
 }
 
 export function collectDirectoryProcess(handle: DirectoryHandle): ProcessExit {

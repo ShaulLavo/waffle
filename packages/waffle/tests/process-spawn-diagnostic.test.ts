@@ -207,8 +207,9 @@ test("host startup details obey child authority and disappear on consuming wait"
     expect(read(f.guest, f.memory, pid)).toContain("Caused by: Error: digest failed");
     expect(f.guest.spawn_error(f.root, 0, 0)).toBe(-12);
     expect(f.guest.spawn_error(999999, 0, 0)).toBe(-12);
-    expect(f.abi.imports.wait!(pid, 64)).toBe(0);
-    expect(new DataView(f.memory.buffer).getInt32(68, true)).toBe(29);
+    expect(f.abi.imports.waitid!(1, pid, 5, 64)).toBe(0);
+    expect(new DataView(f.memory.buffer).getInt32(68, true)).toBe(1);
+    expect(new DataView(f.memory.buffer).getInt32(72, true)).toBe(126);
     expect(f.guest.spawn_error(pid, 0, 0)).toBe(-12);
   } finally {
     f.supervisor.dispose();
@@ -237,7 +238,7 @@ test("raw-buffer aliases and cloned transfers share standalone diagnostic public
     f.supervisor.failStart(pid, new Error("later host acknowledgement"));
     expect(readStartDiagnostic(word)).toBe("original remote cause");
     expect(read(f.guest, f.memory, pid)).toBe("original remote cause");
-    expect(f.abi.imports.wait!(pid, 64)).toBe(0);
+    expect(f.abi.imports.waitid!(1, pid, 5, 64)).toBe(0);
   } finally {
     f.supervisor.dispose();
   }
@@ -263,7 +264,7 @@ test("failed diagnostic allocation completes publication and does not prevent co
     expect(outcomes.readStartDiagnostic(word)).toBe("");
     expect(f.abi.imports.start_status!(pid)).toBe(29);
     expect(f.guest.spawn_error(pid, 0, 0)).toBe(0);
-    expect(f.abi.imports.wait!(pid, 64)).toBe(0);
+    expect(f.abi.imports.waitid!(1, pid, 5, 64)).toBe(0);
     expect(f.guest.spawn_error(pid, 0, 0)).toBe(-12);
   } finally {
     f.supervisor.dispose();
@@ -375,7 +376,7 @@ test("broker admission failures reach a blocked guest through shared storage wit
     expect(read(guest, memory, pid)).toContain("Caused by: TypeError: original import");
     const sibling = createWorkerProcessTransport({ pid: 99, job: 99 });
     expect(guest.spawn_error(sibling.pid, 0, 0)).toBe(-12);
-    expect(abi.imports.wait!(pid, 64)).toBe(0);
+    expect(abi.imports.waitid!(1, pid, 5, 64)).toBe(0);
     expect(guest.spawn_error(pid, 0, 0)).toBe(-12);
     expect(() => readStartDiagnostic(capturedOutcome)).toThrow("collected");
     expect(parent.waitJob(parent.pid, 2)).toMatchObject({ kind: "start-failed", error: "EIO" });

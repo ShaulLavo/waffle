@@ -1,4 +1,5 @@
 import { ENOSYS } from "../../core/control/errno.ts";
+import { RuntimeSignalFlags } from "../../core/control/signal-restart.js";
 import {
   controlCas,
   controlCasCommitted,
@@ -6,6 +7,7 @@ import {
   controlNotify,
   controlStore,
 } from "../control.js";
+import { SigchldCode, SigchldFlags } from "../directory/admission.js";
 import {
   directoryGroupMembers,
   directoryLogicalMembers,
@@ -13,6 +15,7 @@ import {
   isCollectedProcess,
   wakeDirectory,
 } from "../directory.js";
+import { atomicsStore } from "../intrinsics.ts";
 import {
   claimOutcome,
   clearWaitStopEvent,
@@ -31,6 +34,7 @@ import {
   mirrorSignalDisposition,
   publishSignal,
   SIGNAL_PENDING,
+  SignalDisposition,
   signalMask,
   STOP_SIGNALS,
   wakeParkWord,
@@ -39,6 +43,7 @@ import { ProcessErrno, ProcessError, Signal } from "../types.js";
 import type { TtyParkContext } from "../tty/controller.js";
 import type { OwnerLaneView } from "./lane.js";
 import type { OwnerImage, OwnerRoot } from "./spawn.js";
+import { notifyParentChildState } from "./sigchld.js";
 
 type DirectoryProcess = ReturnType<typeof directoryState>;
 
@@ -425,6 +430,7 @@ function tryCompleteOneLogicalStop(root: OwnerRoot, logicalPid: number): boolean
   store.pendingStops.delete(logicalPid);
   const anchor = findRetainedAnchor(root.directory, logicalPid);
   safeUpdateAnchorOutcome(anchor, (outcome) => publishWaitStopEvent(outcome, record.signal));
+  notifyParentChildState(root, anchor, SigchldCode.CLD_STOPPED, record.signal);
   return true;
 }
 
@@ -579,6 +585,9 @@ function deliverLogicalContinue(
       if (wasCompleted) publishWaitContEvent(outcome);
       else clearWaitStopEvent(outcome);
     });
+    if (wasCompleted) {
+      notifyParentChildState(root, anchor, SigchldCode.CLD_CONTINUED, Signal.SIGCONT);
+    }
   }
   wakeDirectory(root.directory);
   root.ttys.onProcessContinued(logicalPid, interruptedImageKeys);
@@ -630,6 +639,17 @@ export function deliverLogicalJobControlSignal(
   return { delivered: false, stopped: false, handled: false, pids };
 }
 
+function applySigchldRowPolicy(
+  row: DirectoryProcess,
+  sig: number,
+  baseMode: number,
+  chldFlags: number,
+): void {
+  if (sig !== Signal.SIGCHLD) return;
+  controlStore(row.sigchldFlags, 0, chldFlags);
+  if (baseMode !== SignalDisposition.HANDLE) atomicsStore(row.sigchldInfo, 0, 0n);
+}
+
 /** Guest `SIGNAL_DISPOSITION` serialized on the owner: mirrors 2-bit disposition across all live rows
  * of `logicalPid` and initiates logical stop if an already-pending unblocked default stop was consumed. */
 export function serveGuestSignalDisposition(
@@ -643,6 +663,14 @@ export function serveGuestSignalDisposition(
   readonly fatalSignal: number;
 } {
   const sig = checkedSignalNumber(signal);
+  const rawChldFlags = mode & RuntimeSignalFlags.CHLD_MASK;
+  const baseMode = mode & ~RuntimeSignalFlags.CHLD_MASK;
+  if (rawChldFlags !== 0 && sig !== Signal.SIGCHLD) {
+    throw new ProcessError(ProcessErrno.INVAL, "SIGCHLD flags are only valid for SIGCHLD");
+  }
+  const chldFlags =
+    ((rawChldFlags & RuntimeSignalFlags.NOCLDSTOP) !== 0 ? SigchldFlags.NOCLDSTOP : 0) |
+    ((rawChldFlags & RuntimeSignalFlags.NOCLDWAIT) !== 0 ? SigchldFlags.NOCLDWAIT : 0);
   const selfRow = directoryState(image.handle);
   if (
     controlLoad(selfRow.imageAdmission) !== image.generation ||
@@ -652,9 +680,10 @@ export function serveGuestSignalDisposition(
   const outcome = applySignalDisposition(
     selfRow.signals.signalState,
     sig,
-    mode,
+    baseMode,
     selfRow.signals.interrupt,
   );
+  applySigchldRowPolicy(selfRow, sig, baseMode, chldFlags);
   let triggeredFatal = outcome === "fatal";
   let triggeredStop = outcome === "stop";
   const logicalPid = selfRow.processIdentity.pid;
@@ -666,9 +695,10 @@ export function serveGuestSignalDisposition(
       const siblingOutcome = mirrorSignalDisposition(
         sibling.signals.signalState,
         sig,
-        mode,
+        baseMode,
         sibling.signals.interrupt,
       );
+      applySigchldRowPolicy(sibling, sig, baseMode, chldFlags);
       if (siblingOutcome === "fatal") triggeredFatal = true;
       else if (siblingOutcome === "stop") triggeredStop = true;
     } catch (error) {

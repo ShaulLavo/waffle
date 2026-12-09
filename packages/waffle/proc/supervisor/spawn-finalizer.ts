@@ -82,7 +82,7 @@ export class SpawnFinalizer {
    * Normal no-Worker completion: claims `pending -> normal` and runs the 3-step synchronous turn.
    * Returns true iff this caller claimed and executed the turn.
    */
-  finishNormal(confirm: () => void, afterTurn?: () => void): boolean {
+  finishNormal(confirm: () => void | Promise<void>, afterTurn?: () => void): boolean {
     if (this.#state !== "pending") return false;
     this.#state = "normal";
     this.runTurn(confirm, afterTurn);
@@ -100,7 +100,7 @@ export class SpawnFinalizer {
    * Disposal no-Worker completion: runs the 3-step synchronous turn iff still in `"disposal"`.
    * Returns true iff this caller executed the turn.
    */
-  finishDisposal(confirm: () => void, afterTurn?: () => void): boolean {
+  finishDisposal(confirm: () => void | Promise<void>, afterTurn?: () => void): boolean {
     if (this.#state !== "disposal") return false;
     this.runTurn(confirm, afterTurn);
     return true;
@@ -167,25 +167,38 @@ export class SpawnFinalizer {
     this.hooks.untrack();
   }
 
-  private runTurn(confirm: () => void, afterTurn?: () => void): void {
+  private runTurn(confirm: () => void | Promise<void>, afterTurn?: () => void): void {
+    let pending: void | Promise<void>;
     try {
       this.hooks.publishNativeReturn();
       this.hooks.settleStamp();
-      confirm();
+      pending = confirm();
     } catch (error) {
       this.#state = "failed";
       this.#settled = true;
       this.#done.reject(error);
       throw error;
     }
-    this.#state = "done";
-    this.#settled = true;
-    this.hooks.untrack();
-    try {
-      afterTurn?.();
-    } finally {
-      this.hooks.onSettled?.(this);
-      this.#done.resolve();
+    const finish = () => {
+      this.#state = "done";
+      this.#settled = true;
+      this.hooks.untrack();
+      try {
+        afterTurn?.();
+      } finally {
+        this.hooks.onSettled?.(this);
+        this.#done.resolve();
+      }
+    };
+    if (!pending) {
+      finish();
+      return;
     }
+    void pending.then(finish, (error) => {
+      this.#state = "failed";
+      this.#settled = true;
+      this.hooks.untrack();
+      this.#done.reject(error);
+    });
   }
 }

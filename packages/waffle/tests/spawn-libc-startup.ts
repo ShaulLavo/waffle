@@ -8,6 +8,7 @@ import { TestVfs as MemFS } from "./vfs-test-fs.ts";
 interface ScriptedProcHooks {
   spawn(json: string): number;
   startStatus?(pid: number): number;
+  releaseStartStatus?(pid: number): number;
   wait?(pid: number, writeResult: (kind: number, code: number) => void): number;
   poll?(subKind: number, subId: number): number;
   execAccess?(path: string, cwd: string): number;
@@ -51,21 +52,30 @@ function runScriptedStartupObs(
     spawn: (ptr, len) => hooks.spawn(readStr(ptr!, len!)),
     exec: () => -38,
     start_status: (pid) => hooks.startStatus?.(pid!) ?? 0,
-    wait: (pid, ptr) => {
+    release_start_status: (pid) => hooks.releaseStartStatus?.(pid!) ?? 0,
+    waitid: (_idtype, pid, _options, ptr) => {
       const writeResult = (kind: number, code: number) => {
-        const view = new DataView(memoryRef.current!.buffer, ptr! >>> 0, 8);
-        view.setUint32(0, kind, true);
-        view.setInt32(4, code, true);
+        const view = new DataView(memoryRef.current!.buffer, ptr! >>> 0, 20);
+        let siCode = 1;
+        if (kind === 1) siCode = 2;
+        else if (kind === 3) siCode = 5;
+        else if (kind === 4) siCode = 6;
+        let siStatus = code;
+        if (kind === 2) siStatus = code === 44 ? 127 : 126;
+        view.setInt32(0, pid! | 0, true);
+        view.setInt32(4, siCode, true);
+        view.setInt32(8, siStatus, true);
+        view.setInt32(12, 0, true);
+        view.setInt32(16, 17, true);
       };
-      return hooks.wait?.(pid!, writeResult) ?? -12;
-    },
-    wait_pid: (pid, _flags, ptr) => {
-      const writeResult = (kind: number, code: number) => {
-        const view = new DataView(memoryRef.current!.buffer, ptr! >>> 0, 8);
-        view.setUint32(0, kind, true);
-        view.setInt32(4, code, true);
-      };
-      return hooks.wait?.(pid!, writeResult) ?? -12;
+      const rc = hooks.wait?.(pid!, writeResult) ?? -12;
+      dispatchPending();
+      if (rc === -6) {
+        const view = new DataView(memoryRef.current!.buffer, ptr! >>> 0, 20);
+        for (let off = 0; off < 20; off += 4) view.setInt32(off, 0, true);
+        return 0;
+      }
+      return rc;
     },
     poll: (subPtr, _count, _timeout, evPtr) => {
       const subView = new DataView(memoryRef.current!.buffer, subPtr! >>> 0, 16);
@@ -151,13 +161,13 @@ function runScriptedStartupObs(
 }
 
 async function verifyScriptedStartupObservation(module: WebAssembly.Module): Promise<void> {
-  // 1. -EAGAIN + handled signal + -EINTR in BOTH CHILD_START and reap_failed_spawn POLL_CHILD loops.
+  // 1. -EAGAIN + handled signal + -EINTR in BOTH CHILD_START and reap_failed_spawn waitid loops.
   const pending1: number[] = [];
+  const releasedPids: number[] = [];
   let startStep = 0;
   let waitStep = 0;
   let reaped = false;
   let childStartPolls = 0;
-  let childExitPolls = 0;
   const run1 = runScriptedStartupObs(module, "start-fail-eintr", {
     pendingSignals: pending1,
     spawn: () => 50,
@@ -167,50 +177,54 @@ async function verifyScriptedStartupObservation(module: WebAssembly.Module): Pro
       if (startStep <= 2) return -6; // -EAGAIN
       return 45; // positive ENOEXEC START_FAILED
     },
+    releaseStartStatus: (pid) => {
+      releasedPids.push(pid);
+      return 0;
+    },
     wait: (pid, writeResult) => {
       assert.equal(pid, 50);
       if (reaped) return -12; // ECHILD
       waitStep++;
-      if (waitStep === 1) return -6; // -EAGAIN -> enters RP_POLL_CHILD
-      if (waitStep === 2) return -27; // direct -EINTR -> must loop, not abandon reap!
-      if (waitStep === 3) return -6; // -EAGAIN -> RP_POLL_CHILD returns -EINTR
+      if (waitStep === 1) {
+        pending1.push(10); // SIGUSR1 delivered during reap_failed_spawn waitid
+        return -27; // -EINTR -> must retry waitid, not abandon reap!
+      }
+      if (waitStep === 2) return -27; // second -EINTR -> still retries!
       reaped = true;
       writeResult(2, 45);
       return 0;
     },
     poll: (kind, id) => {
       assert.equal(id, 50);
-      if (kind === 6) {
-        childStartPolls++;
-        if (childStartPolls === 1) {
-          pending1.push(10); // SIGUSR1 delivered during CHILD_START poll
-          return 0;
-        }
-        return -27; // -EINTR
-      }
-      assert.equal(kind, 2); // RP_POLL_CHILD in reap_failed_spawn
-      childExitPolls++;
-      if (childExitPolls === 1) {
-        pending1.push(10); // SIGUSR1 delivered during reap_failed_spawn poll
+      assert.equal(kind, 6); // RP_POLL_CHILD_START
+      childStartPolls++;
+      if (childStartPolls === 1) {
+        pending1.push(10); // SIGUSR1 delivered during CHILD_START poll
         return 0;
       }
-      return -27; // -EINTR -> must retry wait, not bail out!
+      return -27; // -EINTR
     },
   });
   assert.equal(run1.code, 0, run1.stderr);
   assert.equal(run1.stdout, "start-fail-eintr: rc=45 handled=2\n");
   assert.equal(reaped, true);
   assert.equal(childStartPolls, 2);
-  assert.equal(childExitPolls, 2);
+  assert.equal(waitStep, 3);
+  assert.deepEqual(releasedPids, [50]);
 
   // 2. -ECANCELED (signal/exit before _start) returns 0 with *pid set and real wait status reapable.
   let cancelStartStep = 0;
+  const released2: number[] = [];
   const run2 = runScriptedStartupObs(module, "canceled-before-start", {
     spawn: () => 51,
     startStatus: (pid) => {
       assert.equal(pid, 51);
       cancelStartStep++;
       return cancelStartStep === 1 ? -6 : -11; // -EAGAIN then -ECANCELED
+    },
+    releaseStartStatus: (pid) => {
+      released2.push(pid);
+      return 0;
     },
     poll: (kind, id) => {
       assert.equal(kind, 6);
@@ -225,11 +239,13 @@ async function verifyScriptedStartupObservation(module: WebAssembly.Module): Pro
   });
   assert.equal(run2.code, 0, run2.stderr);
   assert.equal(run2.stdout, "canceled-before-start: pid=51 sig=9\n");
+  assert.deepEqual(released2, [51]);
 
   // 3. Bare-name posix_spawnp delegates searchPath directly to runtime_proc.spawn, retrying EINTR
   //    during CHILD_START polling and propagating poll/start errors without touching *pid.
   const pending3: number[] = [];
   const spawnpBodies: Record<string, unknown>[] = [];
+  const released3: number[] = [];
   let okStartStep = 0;
   let okPollStep = 0;
   const run3 = runScriptedStartupObs(module, "path-access", {
@@ -238,6 +254,10 @@ async function verifyScriptedStartupObservation(module: WebAssembly.Module): Pro
       const parsed = JSON.parse(json) as Record<string, unknown>;
       spawnpBodies.push(parsed);
       return parsed.executable === "eintr_ok" ? 52 : 53;
+    },
+    releaseStartStatus: (pid) => {
+      released3.push(pid);
+      return 0;
     },
     startStatus: (pid) => {
       if (pid === 52) {
@@ -264,8 +284,11 @@ async function verifyScriptedStartupObservation(module: WebAssembly.Module): Pro
   assert.equal(spawnpBodies.length, 2);
   assert.equal(spawnpBodies[0]?.executable, "eintr_ok");
   assert.equal(spawnpBodies[0]?.searchPath, "/p1:/p2");
+  assert.equal(spawnpBodies[0]?.observeStart, true);
   assert.equal(spawnpBodies[1]?.executable, "poll_abort");
   assert.equal(spawnpBodies[1]?.searchPath, "/p1:/p2");
+  assert.equal(spawnpBodies[1]?.observeStart, true);
+  assert.deepEqual(released3, [52, 53]);
 }
 
 async function verifyBarrierPinnedRuntimeStartup(source: Uint8Array): Promise<void> {

@@ -86,16 +86,21 @@ for (const [error, code, wasi] of failures) {
       const job = supervisor.jobOf(pid);
       const expected = { kind: "start-failed", error, code, status: null } as const;
       expect(await supervisor.waitForExit(shell, pid)).toEqual(expected);
-      // The first four bytes fitting is not enough, and neither fault may consume.
-      expect(abi.imports.wait!(pid, 65532)).toBe(-21);
+      // Partial out-of-bounds spans must fault without consuming.
+      expect(abi.imports.waitid!(1, pid, 5, 65520)).toBe(-21);
       expect(abi.imports.wait_job!(job, 1, 65532)).toBe(-21);
-      expect(abi.imports.wait!(pid, 64)).toBe(0);
+      expect(abi.imports.start_status!(pid)).toBe(wasi);
+      expect(abi.imports.waitid!(1, pid, 5, 64)).toBe(0);
       const view = new DataView(memory.buffer);
-      expect([view.getUint32(64, true), view.getInt32(68, true)]).toEqual([2, wasi]);
-      expect(abi.imports.wait!(pid, 64)).toBe(-12);
-      expect(abi.imports.wait_job!(job, 0, 72)).toBe(0);
-      expect([view.getUint32(72, true), view.getInt32(76, true)]).toEqual([2, wasi]);
-      expect(abi.imports.wait_job!(job, 1, 72)).toBe(-12);
+      expect([view.getInt32(64, true), view.getInt32(68, true), view.getInt32(72, true)]).toEqual([
+        pid,
+        1,
+        error === "ENOENT" ? 127 : 126,
+      ]);
+      expect(abi.imports.waitid!(1, pid, 5, 64)).toBe(-12);
+      expect(abi.imports.wait_job!(job, 0, 96)).toBe(0);
+      expect([view.getUint32(96, true), view.getInt32(100, true)]).toEqual([2, wasi]);
+      expect(abi.imports.wait_job!(job, 1, 96)).toBe(-12);
     } finally {
       supervisor.dispose();
     }
@@ -139,11 +144,11 @@ for (const status of [126, 127])
         signals: supervisor.get(shell)!,
       });
       const job = supervisor.jobOf(pid);
-      expect(abi.imports.wait!(pid, 64)).toBe(0);
-      expect(abi.imports.wait_job!(job, 0, 72)).toBe(0);
+      expect(abi.imports.waitid!(1, pid, 5, 64)).toBe(0);
+      expect(abi.imports.wait_job!(job, 0, 96)).toBe(0);
       const view = new DataView(memory.buffer);
-      expect([view.getUint32(64, true), view.getInt32(68, true)]).toEqual([0, status]);
-      expect([view.getUint32(72, true), view.getInt32(76, true)]).toEqual([0, status]);
+      expect([view.getInt32(68, true), view.getInt32(72, true)]).toEqual([1, status]);
+      expect([view.getUint32(96, true), view.getInt32(100, true)]).toEqual([0, status]);
     } finally {
       supervisor.dispose();
     }
@@ -286,11 +291,11 @@ test("signals use a tagged signal number rather than a shell status in both wait
     });
     const job = supervisor.jobOf(pid);
     supervisor.kill(pid, 9);
-    expect(abi.imports.wait!(pid, 64)).toBe(0);
-    expect(abi.imports.wait_job!(job, 0, 72)).toBe(0);
+    expect(abi.imports.waitid!(1, pid, 5, 64)).toBe(0);
+    expect(abi.imports.wait_job!(job, 0, 96)).toBe(0);
     const view = new DataView(memory.buffer);
-    expect([view.getUint32(64, true), view.getInt32(68, true)]).toEqual([1, 9]);
-    expect([view.getUint32(72, true), view.getInt32(76, true)]).toEqual([1, 9]);
+    expect([view.getInt32(68, true), view.getInt32(72, true)]).toEqual([2, 9]);
+    expect([view.getUint32(96, true), view.getInt32(100, true)]).toEqual([1, 9]);
   } finally {
     supervisor.dispose();
   }

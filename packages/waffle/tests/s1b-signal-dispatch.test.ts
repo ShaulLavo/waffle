@@ -98,6 +98,7 @@ function makeBaseService(overrides?: Partial<ProcessService>): ProcessService {
     cwd: () => "/",
     spawn: () => -ENOSYS,
     wait: () => null,
+    waitid: () => null,
     childExited: () => false,
     waitJob: () => null,
     jobEmpty: () => false,
@@ -479,6 +480,7 @@ describe("S1b ProcessABI signal imports (claim_signal, sigsuspend, SIGCHLD flags
       cwd: () => "/",
       spawn: () => -ENOSYS,
       wait: () => null,
+      waitid: () => null,
       childExited: () => false,
       waitJob: () => null,
       jobEmpty: () => false,
@@ -538,6 +540,7 @@ describe("S1b ProcessABI signal imports (claim_signal, sigsuspend, SIGCHLD flags
         cwd: () => "/",
         spawn: () => -ENOSYS,
         wait: () => null,
+        waitid: () => null,
         childExited: () => false,
         waitJob: () => null,
         jobEmpty: () => false,
@@ -671,6 +674,7 @@ describe("S1b ProcessABI signal imports (claim_signal, sigsuspend, SIGCHLD flags
         cwd: () => "/",
         spawn: () => -ENOSYS,
         wait: () => null,
+        waitid: () => null,
         childExited: () => false,
         waitJob: () => {
           waitJobCalls++;

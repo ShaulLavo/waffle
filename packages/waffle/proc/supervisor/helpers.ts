@@ -172,6 +172,7 @@ export function snapshot(
     ...(selection.jobLifetime === undefined ? {} : { jobLifetime: selection.jobLifetime }),
     fds: spec.fds.map((binding) => ({ ...binding })),
     ...(spec.exactDescriptors ? { exactDescriptors: true } : {}),
+    ...(spec.observeStart ? { observeStart: true } : {}),
     ...(spec.signalMask === undefined ? {} : { signalMask: spec.signalMask }),
     ...(spec.signalDefault === undefined ? {} : { signalDefault: spec.signalDefault }),
     ...(searchPath === undefined ? {} : { searchPath }),
@@ -318,11 +319,12 @@ export function adoptSharedJob(
   return { job, createdJob: true };
 }
 
-/** Adopt an already-settled directory row (preset-outcome / no-lifetime fallback) with zero Worker. */
+/** Adopt an already-settled directory row (preset-outcome / no-lifetime fallback) with zero Worker.
+ * Keeps `result` private (`null`) until ProcessOwner confirmation settles so an auto-reap
+ * candidate is never exposed to host waits. */
 export function admitPresetRecordInto(
   table: ProcessTable,
   handle: DirectoryHandle,
-  result: ProcessExit,
 ): { readonly record: ProcessRecord; readonly state: ReturnType<typeof directoryState> } {
   const state = directoryState(handle);
   const observation = createPresetDirectoryObservation(handle);
@@ -364,10 +366,10 @@ export function admitPresetRecordInto(
     outcome: state.signals.outcome,
     observation,
     nativeReturn: captureNativeReturn(observation),
-    state: "exited",
-    result,
+    state: "running",
+    result: null,
     jobSafe: false,
-    signal: result.kind === "signaled" ? result.code : 0,
+    signal: 0,
     revoked: true,
     retirement: { kind: "complete" },
     revocations: new Set(),
@@ -478,5 +480,53 @@ export function claimSupervisorDefaultSignal(
     undefined,
     undefined,
     localSignal,
+  );
+}
+
+async function waitRecordRetirement(record: ProcessRecord): Promise<void> {
+  if (!record.result) await new Promise<void>((resolve) => record.waiters.add(() => resolve()));
+  await Promise.resolve();
+  await record.stopping?.complete;
+}
+
+/** Resolve a process's job, falling back to an uncollected job led by `pid` after auto-reap. */
+export function resolveJobOf(table: ProcessTable, pid: number): number {
+  const record = table.get(pid);
+  if (record) return record.job;
+  for (const job of table.jobValues()) {
+    if (job.leaderPid === pid && !table.jobClaimed(job.id)) return job.id;
+  }
+  throw new ProcessError(ProcessErrno.SRCH, `unknown process ${pid}`);
+}
+
+/** Kill and retire every record and job in `table` on supervisor teardown. */
+export function disposeSupervisorTable(
+  table: ProcessTable,
+  recordKill: (record: ProcessRecord) => void,
+  finishSignaled: (pid: number) => void,
+  report: (error: unknown) => void,
+): void {
+  const records = Array.from(table.values());
+  const retained = Array.from(table.jobValues()).some((job) => job.jobLifetime === "caller-fatal");
+  const drained = retained ? records.map((record) => waitRecordRetirement(record)) : [];
+  for (const record of records) recordKill(record);
+  for (const record of records) {
+    if (table.get(record.pid) !== record) continue;
+    finishSignaled(record.pid);
+    if (!retained) {
+      table.remove(record.pid);
+      table.removeJob(record.job);
+    }
+  }
+  if (!retained) {
+    table.clearJobs();
+    return;
+  }
+  void Promise.all(drained).then(
+    () => {
+      for (const record of records) table.remove(record.pid);
+      table.clearJobs();
+    },
+    (error) => report(error),
   );
 }

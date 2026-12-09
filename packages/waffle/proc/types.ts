@@ -154,6 +154,8 @@ export interface SpawnRequest {
   fds: DescriptorBinding[];
   /** Snapshot all live parent descriptors in exact-table mode (POSIX spawn / exec). */
   exactDescriptors?: boolean;
+  /** Reserve an owner-tracked startup receipt (`runtime_proc.release_start_status`) for `posix_spawn`. */
+  observeStart?: boolean;
   /** Ordered `posix_spawn` file actions staged in the filesystem kernel. */
   fileActions?: readonly StageFileAction[];
   /** Optional `POSIX_SPAWN_SETSIGMASK` override (64-bit unsigned signal set). */
@@ -192,6 +194,7 @@ export type ExecRequest = Omit<
   | "signalMask"
   | "signalDefault"
   | "searchPath"
+  | "observeStart"
 >;
 /** Owned copy of the POSIX spawn attributes; threads share their process's membership. */
 export function checkedSpawnAttributes(
@@ -300,6 +303,59 @@ export interface ProcessWaitStateEvent {
   readonly code: number;
 }
 export type ProcessWaitResult = ProcessExit | ProcessWaitStateEvent;
+/** POSIX `waitid` selector kind (`runtime_proc.waitid`). */
+export const WaitIdType = objectFreeze({
+  P_ALL: 0,
+  P_PID: 1,
+  P_PGID: 2,
+} as const);
+/** POSIX `waitid` option bitmask (`runtime_proc.waitid`). */
+export const WaitIdOptions = objectFreeze({
+  WNOHANG: 1,
+  WSTOPPED: 2,
+  WEXITED: 4,
+  WCONTINUED: 8,
+  WNOWAIT: 0x01000000,
+} as const);
+const WAITID_EVENT_MASK = WaitIdOptions.WEXITED | WaitIdOptions.WSTOPPED | WaitIdOptions.WCONTINUED;
+const WAITID_ALLOWED_MASK = WAITID_EVENT_MASK | WaitIdOptions.WNOHANG | WaitIdOptions.WNOWAIT;
+export const WAITID_RESULT_BYTES = 20;
+export interface WaitIdResult {
+  readonly pid: number;
+  readonly code: number;
+  readonly status: number;
+  readonly uid: number;
+  readonly signo: number;
+}
+export function checkedWaitIdSelector(idtype: number, id: number): void {
+  if (!Number.isInteger(idtype)) {
+    throw new ProcessError(ProcessErrno.INVAL, "invalid waitid idtype");
+  }
+  if (idtype === WaitIdType.P_ALL) return;
+  if (idtype === WaitIdType.P_PID) {
+    if (!Number.isInteger(id) || id <= 0 || id > 0x7fffffff) {
+      throw new ProcessError(ProcessErrno.INVAL, "invalid waitid pid");
+    }
+    return;
+  }
+  if (idtype === WaitIdType.P_PGID) {
+    if (!Number.isInteger(id) || id < 0 || id > 0x7fffffff) {
+      throw new ProcessError(ProcessErrno.INVAL, "invalid waitid pgid");
+    }
+    return;
+  }
+  throw new ProcessError(ProcessErrno.INVAL, "unsupported waitid idtype");
+}
+export function checkedWaitIdOptions(options: number): number {
+  if (
+    !Number.isInteger(options) ||
+    (options & ~WAITID_ALLOWED_MASK) !== 0 ||
+    (options & WAITID_EVENT_MASK) === 0
+  ) {
+    throw new ProcessError(ProcessErrno.INVAL, "invalid waitid options");
+  }
+  return options;
+}
 export const WaitFlag = {
   UNTRACED: 2,
   CONTINUED: 8,

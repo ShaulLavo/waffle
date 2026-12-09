@@ -616,6 +616,24 @@ export class OwnerRoots {
     if (root) this.host.hostTtyClose(root.key, endpointId);
   }
 
+  /**
+   * Route a safely exited child confirmation through ProcessOwner when `handle.directory` belongs
+   * to a live adopted root; returns `null` when no live owner serves that directory so the caller
+   * can fall back to direct confirmation.
+   */
+  confirmProcess(
+    handle: DirectoryHandle,
+    retire = false,
+  ): Promise<{ readonly pid: number; readonly job: number; readonly autoReaped: boolean }> | null {
+    if (this.failure !== undefined || this.disposal) return null;
+    const directoryId = workerProcessDirectoryId(handle);
+    for (const root of this.roots.values()) {
+      if (workerProcessDirectoryId(root.transport) !== directoryId) continue;
+      return this.host.confirmProcess(root.key, handle.slot, handle.pid, retire);
+    }
+    return null;
+  }
+
   /** A launched guest image of an adopted root's tree, or undefined once the owner faulted. */
   image(
     transport: WorkerProcessTransport,

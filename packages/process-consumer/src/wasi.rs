@@ -20,7 +20,6 @@ mod imports {
     unsafe extern "C" {
         pub(super) fn spawn(ptr: *const u8, length: usize) -> i32;
         pub(super) fn job_of(pid: u32) -> i32;
-        pub(super) fn wait(pid: u32, output: *mut u8) -> i32;
         pub(super) fn wait_job(job: u32, flags: u32, output: *mut u8) -> i32;
         pub(super) fn kill(pid: u32, signal: i32) -> i32;
         pub(super) fn kill_job(job: u32, signal: i32) -> i32;
@@ -98,23 +97,19 @@ impl Child {
         self.pid
     }
     /// Nonblocking. A cached outcome is returned only after the entire job is safe.
+    /// Reads the owned job's typed outcome directly so auto-reaped children (`SIG_IGN`/`SA_NOCLDWAIT`)
+    /// never fail with `ECHILD` or strand their job.
     pub fn try_wait(&mut self) -> Result<Option<Outcome>, Error> {
         if self.complete {
             return Ok(self.outcome);
         }
-        if self.outcome.is_none() {
-            self.outcome = wait_child(self.pid)?;
-        }
-        let Some(outcome) = self.outcome else {
+        let job = self.job.ok_or(Error::InvalidRecord)?;
+        let Some(outcome) =
+            wait_record("wait_job", |out| unsafe { imports::wait_job(job, 1, out) })?
+        else {
             return Ok(None);
         };
-        let Some(job) = self.job else {
-            self.complete = true;
-            return Ok(Some(outcome));
-        };
-        if wait_record("wait_job", |out| unsafe { imports::wait_job(job, 1, out) })?.is_none() {
-            return Ok(None);
-        }
+        self.outcome = Some(outcome);
         self.complete = true;
         Ok(Some(outcome))
     }
@@ -124,18 +119,15 @@ impl Child {
         if self.complete {
             return self.outcome.ok_or(Error::InvalidRecord);
         }
+        let job = self.job.ok_or(Error::InvalidRecord)?;
         loop {
             if let Some(signal) = take_signal()? {
                 self.cancel()?;
                 return Err(Error::Interrupted(signal));
             }
-            if self.outcome.is_none() {
-                self.outcome = wait_child(self.pid)?;
-            }
-            if self.outcome.is_some() {
+            if park(4, job)? {
                 return self.collect_job();
             }
-            self.park()?;
         }
     }
     /// SIGKILL the owned job, then wait for descriptor, filesystem and worker cleanup.
@@ -159,12 +151,6 @@ impl Child {
         self.complete = true;
         self.outcome.ok_or(Error::InvalidRecord)
     }
-    fn park(&self) -> Result<bool, Error> {
-        match (self.outcome, self.job) {
-            (Some(_), Some(job)) => park(4, job),
-            _ => park(2, self.pid),
-        }
-    }
 }
 impl Drop for Child {
     fn drop(&mut self) {
@@ -179,10 +165,6 @@ impl Drop for Child {
             );
         }
     }
-}
-
-fn wait_child(pid: u32) -> Result<Option<Outcome>, Error> {
-    wait_record("wait", |out| unsafe { imports::wait(pid, out) })
 }
 
 fn wait_record(

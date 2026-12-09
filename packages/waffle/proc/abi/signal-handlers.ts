@@ -7,6 +7,7 @@ import {
   SIGSET_BYTES,
 } from "../../core/control/signal-restart.js";
 import { type ControlCells, controlLoad, controlWait } from "../control.js";
+import { unpackSigchldInfo } from "../directory/admission.js";
 import {
   dataViewGetBigUint64,
   dataViewSetBigUint64,
@@ -35,6 +36,7 @@ import {
   signalPending,
   stopsByDefault,
   takeSignal,
+  takeSignalWithInfo,
   type SignalTransport,
   type SignalView,
 } from "../signals.js";
@@ -324,6 +326,12 @@ export function createManagedSignalBackend(
         return -ProcessErrno.NOTSUP;
       }
       if (parsed.baseMode === RuntimeSignalMode.RAISE) {
+        if (!host.inChildMode() && sig === Signal.SIGCHLD && host.service.signalDisposition) {
+          host.service.kill(host.pid, sig);
+          host.afterJobControlAction();
+          dispatchIfDeliverable();
+          return 0;
+        }
         const localScope =
           host.signalView.onTerminalSignal === undefined &&
           isLocalSignalScopeFor(host.service, host.pid);
@@ -335,7 +343,7 @@ export function createManagedSignalBackend(
         return 0;
       }
       if (!host.inChildMode() && host.service.signalDisposition) {
-        host.service.signalDisposition(host.pid, sig, parsed.baseMode);
+        host.service.signalDisposition(host.pid, sig, parsed.baseMode | parsed.chldFlags);
         host.afterJobControlAction();
         return 0;
       }
@@ -385,14 +393,20 @@ export function createManagedSignalBackend(
       host.parkIfStopped?.();
       host.checkFatal();
       if (host.hasPendingLanding()) return 0;
-      const sig = takeSignal(
+      const claimed = takeSignalWithInfo(
         host.signalView.signals.signalState,
         host.signalView.signals.interrupt,
+        host.signalView.signals.sigchldInfo,
       );
       host.checkFatal();
-      if (sig === 0) return 0;
-      writeRawSiginfo(host.view(infoPtr, RAW_SIGINFO_BYTES));
-      return sig;
+      if (claimed.signal === 0) return 0;
+      if (claimed.signal === Signal.SIGCHLD) {
+        const info = unpackSigchldInfo(claimed.sigchldInfoWord);
+        writeRawSiginfo(host.view(infoPtr, RAW_SIGINFO_BYTES), info.code, info.pid, info.status);
+      } else {
+        writeRawSiginfo(host.view(infoPtr, RAW_SIGINFO_BYTES));
+      }
+      return claimed.signal;
     });
 
   const sigsuspend = (maskPtr: number, maskLen: number): number =>
