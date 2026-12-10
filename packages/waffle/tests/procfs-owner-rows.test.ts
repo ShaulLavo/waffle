@@ -18,7 +18,10 @@ useGlobalWorkerRestore(afterEach);
 
 const decoder = new TextDecoder();
 const fixtures: OwnerVfsFixture[] = [];
+/** Attaches a test holds; a failed assertion must not leave one held for disposal to wait on. */
+const heldAttaches: (() => void)[] = [];
 afterEach(async () => {
+  for (const release of heldAttaches.splice(0)) release();
   for (const f of fixtures.splice(0)) await f.dispose();
 });
 
@@ -230,6 +233,7 @@ function holdChildAttach(f: OwnerVfsFixture) {
     reached.resolve();
     return release.promise;
   };
+  heldAttaches.push(() => release.resolve());
   return { reached: reached.promise, release: () => release.resolve() };
 }
 
