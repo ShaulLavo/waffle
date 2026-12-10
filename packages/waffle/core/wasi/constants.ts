@@ -58,17 +58,13 @@ export function isSupportedFileSize(size: bigint): boolean {
   return size >= 0n && size <= MAX_FILE_SIZE;
 }
 
-// filetype
-export const FT_CHAR = 2;
-export const FT_DIR = 3;
-export const FT_FILE = 4;
-/** `SOCKET_DGRAM`: a datagram socket. */
-export const FT_SOCKET_DGRAM = 5;
-/** `SOCKET_STREAM`: a stream socket, and the type of every socket that does not say otherwise. */
-export const FT_SOCKET = 6;
-
-// oflags / fdflags
+// filetype, oflags / fdflags
 export {
+  FT_CHAR,
+  FT_DIR,
+  FT_FILE,
+  FT_SOCKET,
+  FT_SOCKET_DGRAM,
   LOOKUP_SYMLINK_FOLLOW,
   O_CREAT,
   O_DIRECTORY,

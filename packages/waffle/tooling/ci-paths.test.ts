@@ -3002,7 +3002,9 @@ const repositoryRoot = fileURLToPath(new URL("../../../", import.meta.url));
  * Real paths, relative to the repository root, of the `entries` and every file they import
  * transitively. Path filters and hashFiles see a symlink's target, never the link, so the closure
  * resolves each one and, as Node does, resolves its imports from the target's directory. An
- * import that resolves to nothing fails instead of being skipped.
+ * import that resolves to nothing fails instead of being skipped. As loadStockLocks's resolve hook
+ * (tools/program-wasi-locks.ts) does, a relative `.js` missing under Waffle's runtime source
+ * resolves to its `.ts` sibling.
  */
 function importClosure(entries: readonly string[]): string[] {
   const transpiler = new Bun.Transpiler({ loader: "ts" });
@@ -3016,13 +3018,23 @@ function importClosure(entries: readonly string[]): string[] {
       .scanImports(readFileSync(real, "utf8"))
       .filter((entry) => entry.path.startsWith("."));
     for (const { path } of imports) {
-      const target = resolve(dirname(real), path);
-      if (!existsSync(target))
+      const target = resolveImport(real, path);
+      if (target === undefined)
         throw new Error(`${relative(repositoryRoot, real)}: unresolved ${path}`);
       pending.push(target);
     }
   }
   return Array.from(seen, (path) => relative(repositoryRoot, path)).toSorted();
+}
+
+const runtimeSource = join(repositoryRoot, "packages/waffle/");
+
+function resolveImport(importer: string, path: string): string | undefined {
+  const target = resolve(dirname(importer), path);
+  if (existsSync(target)) return target;
+  if (!importer.startsWith(runtimeSource) || !path.endsWith(".js")) return undefined;
+  const source = `${target.slice(0, -".js".length)}.ts`;
+  return existsSync(source) ? source : undefined;
 }
 
 /** Pins set once in the workflow env and read by the CPython asset key and its build steps. */

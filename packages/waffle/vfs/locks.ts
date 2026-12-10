@@ -1,10 +1,23 @@
+// The imports keep `.js` specifiers because vfs/errno.ts is in the published package's type
+// closure. Node-run tools load this module through loadStockLocks (tools/program-wasi-locks.ts),
+// whose resolve hook maps them to their `.ts` sources.
+import { objectFreeze } from "../proc/intrinsics/core.js";
 import { Errno, VfsErrnoError } from "./errno.js";
-import { type InodeId, type LockConflict, type LockRequest, LockStyle } from "./types.js";
+import type { InodeId, LockConflict, LockRequest } from "./types.js";
+
+/** The lock families a request names: BSD `flock`, POSIX record locks and open-file-description locks. */
+export const LockStyle = objectFreeze({
+  FLOCK: "flock",
+  POSIX: "posix",
+  OFD: "ofd",
+} as const);
 
 const DEFAULT_MAX_FLOCKS = 4096;
 const DEFAULT_MAX_RANGE_LOCKS = 4096;
 const DEFAULT_MAX_WAITERS = 512;
 const MAX_OFFSET = (1n << 63n) - 1n;
+/** The largest offset a requested lock range may reach: Preview 1 reports it in a JS number. */
+const MAX_LOCK_OFFSET = BigInt(Number.MAX_SAFE_INTEGER);
 
 export interface LockManagerOptions {
   readonly maxFlocks?: number;
@@ -97,6 +110,32 @@ function normalizeRange(
   return { start: s, end };
 }
 
+/**
+ * The absolute range of a lock request `start` bytes from `base`, the offset its whence names. A
+ * zero `length` runs to EOF, and a negative one covers the `-length` bytes before `base + start`.
+ */
+export function absoluteLockRange(
+  base: bigint,
+  start: bigint,
+  length: bigint,
+): { readonly start: bigint; readonly length: bigint } {
+  const pos = base + start;
+  if (length === 0n) {
+    if (pos < 0n) throw new VfsErrnoError(Errno.EINVAL, "Negative lock offset");
+    if (pos > MAX_LOCK_OFFSET) throw new VfsErrnoError(Errno.EOVERFLOW, "Lock offset overflows");
+    return { start: pos, length: 0n };
+  }
+  const rangeStart = length > 0n ? pos : pos + length;
+  const rangeEnd = length > 0n ? pos + length : pos;
+  if (rangeStart < 0n || rangeEnd < 0n) {
+    throw new VfsErrnoError(Errno.EINVAL, "Negative lock range");
+  }
+  if (rangeStart > MAX_LOCK_OFFSET || rangeEnd > MAX_LOCK_OFFSET) {
+    throw new VfsErrnoError(Errno.EOVERFLOW, "Lock range overflows");
+  }
+  return { start: rangeStart, length: rangeEnd - rangeStart };
+}
+
 function rangesOverlap(aStart: bigint, aEnd: bigint, bStart: bigint, bEnd: bigint): boolean {
   return aStart <= bEnd && bStart <= aEnd;
 }
@@ -164,11 +203,25 @@ export class VfsLockManager {
   /** Apply flock, POSIX fcntl, or OFD fcntl lock with optional blocking wait and AbortSignal. */
   async lock(target: LockIdentity, holder: LockHolder, request: LockRequest): Promise<void> {
     if (request.signal?.aborted) throw new VfsErrnoError(Errno.EINTR, "Lock aborted");
-    if (request.style === LockStyle.FLOCK) {
-      await this.applyFlock(target, holder, request);
-      return;
+    if (this.tryLock(target, holder, request) || request.type === "unlock") return;
+    if (!request.wait) throw new VfsErrnoError(Errno.EAGAIN, "Lock held by another owner");
+    await this.waitForLock(target, holder, request, request.type);
+  }
+
+  /**
+   * Apply a lock request without waiting: false when another owner's lock conflicts. An unlock
+   * always applies. A flock conversion drops the caller's prior lock even when it then conflicts,
+   * as flock(2) does.
+   */
+  tryLock(target: LockIdentity, holder: LockHolder, request: LockRequest): boolean {
+    const key = inodeKeyOf(target);
+    const state = this.getOrCreateState(key);
+    try {
+      if (request.style === LockStyle.FLOCK) return this.flockNow(key, state, holder, request.type);
+      return this.recordLockNow(key, state, holder, request);
+    } finally {
+      this.pruneIfEmpty(key, state);
     }
-    await this.applyRecordLock(target, holder, request);
   }
 
   /**
@@ -295,24 +348,21 @@ export class VfsLockManager {
     return true;
   }
 
-  private async applyFlock(
-    target: LockIdentity,
+  private flockNow(
+    key: string,
+    state: InodeLockState,
     holder: LockHolder,
-    request: LockRequest,
-  ): Promise<void> {
-    const key = inodeKeyOf(target);
-    const state = this.getOrCreateState(key);
-    if (request.type === "unlock") {
+    type: LockRequest["type"],
+  ): boolean {
+    if (type === "unlock") {
       if (state.flocks.delete(holder.ofdId)) {
         this.flockCount--;
         this.wakeWaiters(key, state);
       }
-      this.pruneIfEmpty(key, state);
-      return;
+      return true;
     }
-    const mode = request.type;
     const prevMode = state.flocks.get(holder.ofdId);
-    if (prevMode === mode) return;
+    if (prevMode === type) return true;
     // Linux flock(2) conversion semantics: changing mode drops the prior lock first so
     // nonblocking failed upgrades do not keep LOCK_SH and two concurrent upgraders cannot deadlock.
     const droppedPrior = prevMode !== undefined;
@@ -320,69 +370,70 @@ export class VfsLockManager {
       state.flocks.delete(holder.ofdId);
       this.flockCount--;
     }
-    if (this.tryFlockImmediate(key, state, holder.ofdId, mode)) {
-      if (droppedPrior && prevMode === "exclusive" && mode === "shared") {
+    if (this.tryFlockImmediate(key, state, holder.ofdId, type)) {
+      if (droppedPrior && prevMode === "exclusive" && type === "shared") {
         this.wakeWaiters(key, state);
       }
-      return;
+      return true;
     }
     if (droppedPrior) this.wakeWaiters(key, state);
-    if (!request.wait) {
-      this.pruneIfEmpty(key, state);
-      throw new VfsErrnoError(Errno.EAGAIN, "File is locked");
-    }
-    await this.enqueueWait(
-      key,
-      state,
-      LockStyle.FLOCK,
-      `f:${holder.ofdId.toString(16)}`,
-      holder,
-      false,
-      () => [],
-      request.signal,
-      () => this.tryFlockImmediate(key, state, holder.ofdId, mode),
-    );
+    return false;
   }
 
-  private async applyRecordLock(
-    target: LockIdentity,
+  private recordLockNow(
+    key: string,
+    state: InodeLockState,
     holder: LockHolder,
     request: LockRequest,
-  ): Promise<void> {
+  ): boolean {
     const style = request.style as "posix" | "ofd";
     const { start, end } = normalizeRange(request.start, request.length);
-    const key = inodeKeyOf(target);
-    const state = this.getOrCreateState(key);
     const ownerKey = rangeOwnerKey(style, holder);
-
     if (request.type === "unlock") {
       if (this.applyRangeDelta(key, state, style, holder, ownerKey, start, end, "unlock")) {
         this.wakeWaiters(key, state);
       }
-      this.pruneIfEmpty(key, state);
-      return;
+      return true;
     }
-
     const mode = request.type;
-    const blockers = this.findRangeBlockers(state, ownerKey, start, end, mode);
-    if (blockers.length === 0) {
-      this.applyRangeDelta(key, state, style, holder, ownerKey, start, end, mode);
-      this.wakeWaiters(key, state);
-      return;
-    }
-    if (!request.wait) {
-      this.pruneIfEmpty(key, state);
-      throw new VfsErrnoError(Errno.EAGAIN, "Record lock conflict");
-    }
+    if (this.findRangeBlockers(state, ownerKey, start, end, mode).length > 0) return false;
+    this.applyRangeDelta(key, state, style, holder, ownerKey, start, end, mode);
+    this.wakeWaiters(key, state);
+    return true;
+  }
 
+  /** Queue a request `tryLock` found blocked until it applies, fails or is cancelled. */
+  private waitForLock(
+    target: LockIdentity,
+    holder: LockHolder,
+    request: LockRequest,
+    mode: LockMode,
+  ): Promise<void> {
+    const key = inodeKeyOf(target);
+    const state = this.getOrCreateState(key);
+    if (request.style === LockStyle.FLOCK) {
+      return this.enqueueWait(
+        key,
+        state,
+        LockStyle.FLOCK,
+        `f:${holder.ofdId.toString(16)}`,
+        holder,
+        false,
+        () => [],
+        request.signal,
+        () => this.tryFlockImmediate(key, state, holder.ofdId, mode),
+      );
+    }
+    const style = request.style;
+    const { start, end } = normalizeRange(request.start, request.length);
+    const ownerKey = rangeOwnerKey(style, holder);
+    const getBlockers = () => this.findRangeBlockers(state, ownerKey, start, end, mode);
     const trackDeadlock = style === LockStyle.POSIX;
-    if (trackDeadlock && this.wouldDeadlock(ownerKey, blockers)) {
+    if (trackDeadlock && this.wouldDeadlock(ownerKey, getBlockers())) {
       this.pruneIfEmpty(key, state);
       throw new VfsErrnoError(Errno.EDEADLK, "POSIX record lock deadlock detected");
     }
-
-    const getBlockers = () => this.findRangeBlockers(state, ownerKey, start, end, mode);
-    await this.enqueueWait(
+    return this.enqueueWait(
       key,
       state,
       style,

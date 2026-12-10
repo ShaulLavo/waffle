@@ -603,25 +603,6 @@ export function resolveSocketDatagram(
   return typeof described === "number" ? undefined : described.datagram;
 }
 
-/** Advisory whole-file lock operations matching sys/file.h (flock(2)). */
-export const LOCK_SH = 1;
-export const LOCK_EX = 2;
-export const LOCK_NB = 4;
-export const LOCK_UN = 8;
-
-/** Advisory byte-range lock commands (fcntl(2) POSIX and OFD locks). */
-export const F_GETLK = 0;
-export const F_SETLK = 1;
-export const F_SETLKW = 2;
-export const F_OFD_GETLK = 3;
-export const F_OFD_SETLK = 4;
-export const F_OFD_SETLKW = 5;
-
-/** Advisory byte-range lock types (fcntl(2)). */
-export const F_RDLCK = 0;
-export const F_WRLCK = 1;
-export const F_UNLCK = 2;
-
 interface FileLockRange {
   readonly type: 0 | 1 | 2;
   readonly whence?: SeekWhence;

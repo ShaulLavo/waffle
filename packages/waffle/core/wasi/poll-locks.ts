@@ -32,6 +32,7 @@ import {
   type Resource,
   type Stream,
 } from "../descriptors.js";
+import { type LockWaitControl } from "../filesystem.js";
 import {
   F_GETLK,
   F_OFD_GETLK,
@@ -45,8 +46,10 @@ import {
   LOCK_NB,
   LOCK_SH,
   LOCK_UN,
-  type LockWaitControl,
-} from "../filesystem.js";
+  LOCK_WHENCE_CURRENT,
+  LOCK_WHENCE_END,
+  LOCK_WHENCE_SET,
+} from "./lock-commands.js";
 import { GuestWatchReadKind, GuestWatchTable } from "../guest-watch.js";
 import { markResourceOfdLocked, resourceOfdId } from "../open-file.js";
 import {
@@ -196,7 +199,11 @@ function lockWaitControl(opts: WasiOptions): LockWaitControl | undefined {
   };
 }
 
-const LOCK_WHENCE = [SeekWhence.Set, SeekWhence.Current, SeekWhence.End] as const;
+const LOCK_WHENCE: Readonly<Partial<Record<number, SeekWhence>>> = {
+  [LOCK_WHENCE_SET]: SeekWhence.Set,
+  [LOCK_WHENCE_CURRENT]: SeekWhence.Current,
+  [LOCK_WHENCE_END]: SeekWhence.End,
+};
 
 export function releasePosixHandle(state: WasiState, resource: Resource): void {
   if (resource.kind !== NodeKinds.FILE && resource.kind !== NodeKinds.DIRECTORY) return;

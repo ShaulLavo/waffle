@@ -1,12 +1,5 @@
 import {
   FilesystemError,
-  LOCK_EX,
-  LOCK_NB,
-  LOCK_SH,
-  LOCK_UN,
-  F_RDLCK,
-  F_WRLCK,
-  F_UNLCK,
   type FileHandle,
   type FileLockConflict,
   type FileLockSystem,
@@ -16,6 +9,15 @@ import {
   type WatchFileSystem,
   type WasiGrantRequest,
 } from "../../core/filesystem.js";
+import {
+  F_RDLCK,
+  F_UNLCK,
+  F_WRLCK,
+  LOCK_EX,
+  LOCK_NB,
+  LOCK_SH,
+  LOCK_UN,
+} from "../../core/wasi/lock-commands.js";
 import { atomicsLoad, atomicsStore } from "../../proc/intrinsics/core.js";
 import { isCanonicalPath } from "../../core/path-bytes.js";
 import { ExecutionUnwind } from "../../core/unwind.js";
@@ -34,7 +36,8 @@ import {
   WORD_WATCH_KICK_ARMED,
 } from "../transport/lane-layout.js";
 import { KickFlag } from "../../proc/intrinsics/host.js";
-import { LockStyle, type DirectoryEntry as VfsDirectoryEntry, type OpenOptions } from "../types.js";
+import { LockStyle } from "../locks.js";
+import type { DirectoryEntry as VfsDirectoryEntry, OpenOptions } from "../types.js";
 import {
   posixToWasiErrno,
   toWasiDirent,
