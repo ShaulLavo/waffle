@@ -162,8 +162,10 @@ async function conform(scratch: string, retained: string | undefined): Promise<v
   await checkNode(consumer);
   await writeGuests(join(consumer, "guests"));
   await bundle(join(consumer, "conformance"));
+  // A V8 flag on the page process: service threads inherit it, as they inherit `--import`.
   const command = [
     "node",
+    "--max-old-space-size=4096",
     "--import",
     "./conformance/load-hooks.js",
     "./conformance/runner.js",

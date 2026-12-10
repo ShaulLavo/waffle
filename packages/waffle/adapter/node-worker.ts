@@ -43,44 +43,6 @@ function reviveFault(fault: NodeWorkerFault): Error {
   return error;
 }
 
-/**
- * Parent flags that belong to the parent's own entry, not to a service thread: the inline
- * script and its input type, the test runner, watch mode and the inspector's port.
- */
-const entryFlags = [
-  "--eval",
-  "-e",
-  "--print",
-  "-p",
-  "--input-type",
-  "--test",
-  "--watch",
-  "--inspect",
-];
-/** Of those, the ones whose value may follow as its own argument. */
-const separateValueFlags = new Set(["--eval", "-e", "--print", "-p", "--input-type"]);
-
-function entryFlag(argument: string): boolean {
-  return entryFlags.some(
-    (flag) =>
-      argument === flag || argument.startsWith(`${flag}=`) || argument.startsWith(`${flag}-`),
-  );
-}
-
-/**
- * The parent's `execArgv` for a service thread, so a consumer's `--conditions`, `--import` and
- * similar flags reach it, without the flags that belong to the parent's own entry.
- */
-export function threadExecArgv(parent: readonly string[]): string[] {
-  const kept: string[] = [];
-  for (let index = 0; index < parent.length; index++) {
-    const argument = parent[index]!;
-    if (!entryFlag(argument)) kept.push(argument);
-    else if (separateValueFlags.has(argument)) index++;
-  }
-  return kept;
-}
-
 /** Transfer lists as a DOM caller writes them: an array or `{ transfer }`. */
 export function transferList(options: unknown): readonly Transferable[] | undefined {
   if (Array.isArray(options)) return options;
@@ -110,10 +72,11 @@ export class NodeWorker extends EventTarget {
     const { port1, port2 } = new MessageChannel();
     const name = options.name ?? "";
     const data: NodeWorkerData = { entry: String(entry), name, control: port2 };
+    // No `execArgv`: Node then inherits the parent's flags itself (`--conditions`, `--import`,
+    // V8 flags), where an explicit list rejects per-process and V8 flags.
     this.#thread = new Thread(scopeEntry, {
       workerData: data,
       transferList: [port2],
-      execArgv: threadExecArgv(process.execArgv),
       name,
     });
     this.#control = port1;

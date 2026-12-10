@@ -1,8 +1,10 @@
 // The Node host conformance run. `conformance.ts` bundles this file with the shared fixtures and
 // runs it with Node against a packed install: every runtime import resolves to the installed
 // package, and every service runs from the package's production Worker entries.
+import { spawnSync } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { isMainThread, parentPort, Worker, workerData } from "node:worker_threads";
 import { createRuntime, type Runtime } from "@waffle-os/runtime";
 import { NodeWorker, nodeWorkers, type NodeWorkers } from "@waffle-os/runtime/adapter/node";
@@ -113,6 +115,30 @@ async function floodThenTerminate(): Promise<string[]> {
 }
 
 /**
+ * A parent started with `-e` and a V8 flag starts service threads that inherit its flags and do
+ * not run its inline script again: the script's first line prints exactly once.
+ */
+function evalParent(): string[] {
+  const script = `
+    console.log("parent ran");
+    import("@waffle-os/runtime/adapter/node").then(({ NodeWorker }) => {
+      const worker = new NodeWorker(process.argv[1]);
+      worker.onerror = (event) => { console.log("error " + event.message); worker.terminate(); };
+      worker.onmessage = ({ data }) => { console.log("reply " + data.echo + " " + data.heapFlag); worker.terminate(); };
+      worker.postMessage("eval");
+    });
+  `;
+  const child = spawnSync(
+    process.execPath,
+    ["--max-old-space-size=4096", "-e", script, fileURLToPath(scopeEntry)],
+    { encoding: "utf8", timeout: SETTLE_CAP_MS },
+  );
+  const lines = child.stdout.trim().split("\n");
+  if (JSON.stringify(lines) === JSON.stringify(["parent ran", "reply eval true"])) return [];
+  return [`-e parent printed ${JSON.stringify(lines)} (status ${child.status}): ${child.stderr}`];
+}
+
+/**
  * The thread scope behaves as a browser's dedicated Worker scope: messages sent before the
  * entry loaded reach it, an uncaught error fires `error` on the Worker and the thread keeps
  * running, an unhandled rejection stays inside, and a thread that ends by itself reports it.
@@ -138,6 +164,7 @@ async function workerScope(): Promise<string[]> {
       errors: 0,
       rejections: 0,
       hooks: true,
+      heapFlag: true,
     });
     // A post that cannot be cloned throws and sends nothing; the next message is the next reply.
     let refused = false;
@@ -160,6 +187,7 @@ async function workerScope(): Promise<string[]> {
       errors: 1,
       rejections: 1,
       hooks: true,
+      heapFlag: true,
     });
     expect("Worker error events", errors, 1);
     const ended = next(worker, "error");
@@ -172,7 +200,7 @@ async function workerScope(): Promise<string[]> {
   stopped.addEventListener("error", () => failures.push("terminate fired error"));
   await within(stopped.terminate(), "terminate");
   await within(stopped.exited, "exit after terminate");
-  return failures.concat(await floodThenTerminate());
+  return failures.concat(await floodThenTerminate(), evalParent());
 }
 
 const processBroker = "/dist/browser/process-broker.js";

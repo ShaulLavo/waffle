@@ -48,5 +48,7 @@ scope.onmessage = ({ data }) => {
     rejections,
     // The runner's `--import` hooks reached this thread with the parent's execArgv.
     hooks: Symbol.for("waffle.node-host.loaded-modules") in globalThis,
+    // The parent's V8 flags reached this thread too.
+    heapFlag: process.execArgv.includes("--max-old-space-size=4096"),
   });
 };
