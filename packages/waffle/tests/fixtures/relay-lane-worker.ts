@@ -52,6 +52,8 @@ interface Start {
    * through it, by the process's hold.
    */
   readonly tty?: TtyLaneArea;
+  /** Lane B is a process of its own, with its own `/` preopen, not a sibling of lane A. */
+  readonly own?: boolean;
 }
 
 /** The process the spawn and exec attempts run as. */
@@ -238,7 +240,7 @@ function run(target: KernelLane, request: RelayLaneRequest): unknown {
 
 async function start(data: Start): Promise<void> {
   lane = createKernelLane({ client: data.connection, dispose() {} }, relayLanePreview1(), {
-    sibling: true,
+    sibling: data.own !== true,
   });
   // The raw relay requests some tests make go straight through a client of their own.
   relay = endpointRelayClient(lane.fs.client, lane.fs.descriptorControl);

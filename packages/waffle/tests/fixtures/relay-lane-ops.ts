@@ -149,7 +149,6 @@ export function relayLanePreview1(): WebAssembly.Module {
     { name: "fd_seek", parameters: ["i32", "i64", "i32", "i32"] },
     { name: "fd_tell", parameters: ["i32", "i32"] },
     { name: "fd_filestat_get", parameters: ["i32", "i32"] },
-    { name: "fd_fdstat_get", parameters: ["i32", "i32"] },
     {
       name: "path_open",
       parameters: ["i32", "i32", "i32", "i32", "i32", "i64", "i64", "i32", "i32"],

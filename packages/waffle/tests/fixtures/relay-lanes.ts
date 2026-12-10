@@ -217,7 +217,7 @@ async function startRemoteLane(
   wake: Int32Array,
   control: Int32Array,
   terminal: TerminalOutputConnection,
-  tty: TtyLaneArea | undefined,
+  start: { readonly tty?: TtyLaneArea; readonly own?: boolean },
 ): Promise<RemoteLane> {
   let queue: Promise<unknown> = Promise.resolve();
   const answer = () =>
@@ -231,7 +231,7 @@ async function startRemoteLane(
     });
   const ready = answer();
   worker.postMessage(
-    { type: "start", connection, wake: wake.buffer, control: control.buffer, terminal, tty },
+    { type: "start", connection, wake: wake.buffer, control: control.buffer, terminal, ...start },
     [connection.port],
   );
   await ready;
@@ -398,7 +398,7 @@ export async function withRelayLanes(
       wake,
       control,
       terminal.open().connection,
-      options.tty,
+      { ...(options.tty ? { tty: options.tty } : {}), own: options.foreignRoot === true },
     );
     const first = a;
     const pipe = (options: PipeOptions = {}, lane = first): RelayPipe => {

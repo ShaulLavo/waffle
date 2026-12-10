@@ -597,7 +597,7 @@ export function pathOpen(
   const follow = !exclusive && followsFinal(lookupFlags(dirflags), name);
   if (expectedAlias !== undefined) {
     if (fd >>> 0 === WASI_AT_FDCWD || dir !== state.descriptors.rootPreopen()) return ENOTCAPABLE;
-    return state.descriptors.withGrantRight(dir, RIGHT_PATH_OPEN, () =>
+    const cooperative = () =>
       openCooperativePath(
         state,
         handle,
@@ -610,14 +610,16 @@ export function pathOpen(
         fdOut,
         expectedAlias,
         noctty,
-      ),
+      );
+    return restartableOpen(state, () =>
+      state.descriptors.withGrantRight(dir, RIGHT_PATH_OPEN, cooperative),
     );
   }
   let finalLink: "exclusive-create" | "follow" | "nofollow" = "nofollow";
   if (exclusive) finalLink = "exclusive-create";
   else if (follow) finalLink = "follow";
   const authority = dir.resource.kind === NodeKinds.DIRECTORY ? dir.resource.handle : undefined;
-  return state.descriptors.withGrantRight(dir, RIGHT_PATH_OPEN, () => {
+  const named = () => {
     if (slashedCreate(baseOflags, name))
       return slashedCreateOpen(state, dir, handle, name, baseOflags);
     const alias = resolveDescriptorPath(
@@ -644,6 +646,20 @@ export function pathOpen(
       noctty,
       write,
     );
+  };
+  return restartableOpen(state, () =>
+    state.descriptors.withGrantRight(dir, RIGHT_PATH_OPEN, named),
+  );
+}
+
+/**
+ * Run a whole open, its lookup included, as Linux restarts `open`: a FIFO open a handled signal
+ * interrupted runs again from the lookup when every handler is `SA_RESTART`, and otherwise fails
+ * `EINTR`. The interrupted attempt gave its inode handle to the kernel, which closed it.
+ */
+function restartableOpen(state: WasiState, open: () => number): number {
+  return runInterruptibleImport(state.opts.signalDispatcher, open, () => EINTR, {
+    postEffect: false,
   });
 }
 
@@ -847,8 +863,8 @@ function openResolvedPath(
 
 /**
  * Open the inode a lookup found. A FIFO's open parks in the kernel until a partner arrives, as
- * Linux's `fifo_open` sleeps: a handled signal ends it with `EINTR`, or restarts it when every
- * handler is `SA_RESTART`, and a job stop parks it until the process continues.
+ * Linux's `fifo_open` sleeps, and a job stop parks it until the process continues. A handled
+ * signal interrupts it: `RestartError` sends the whole open back to `restartableOpen`.
  */
 function openExisting(
   state: WasiState,
@@ -859,22 +875,30 @@ function openExisting(
   grant: WasiGrantRequest,
 ): number {
   const kind = stat.kind === NodeKinds.DIRECTORY ? "directory" : "file";
-  const open = (wait?: LockWaitControl) =>
-    openInode(state.descriptors, state.opts.fs, node, kind, oflags, fdflags, grant, stat, false, wait);
-  if (stat.kind !== NodeKinds.FIFO) return open();
-  const wait = lockWaitControl(state.opts);
-  return runInterruptibleImport(
-    state.opts.signalDispatcher,
-    () => {
-      try {
-        return open(wait);
-      } catch (error) {
-        if (error instanceof FilesystemError && error.errno === EINTR && isInterruptPending(state.opts))
-          throw new RestartError(RestartClass.SYS);
-        throw error;
-      }
-    },
-    () => -EINTR,
+  const fifoWait = stat.kind === NodeKinds.FIFO ? lockWaitControl(state.opts) : undefined;
+  try {
+    return openInode(
+      state.descriptors,
+      state.opts.fs,
+      node,
+      kind,
+      oflags,
+      fdflags,
+      grant,
+      stat,
+      false,
+      fifoWait,
+    );
+  } catch (error) {
+    if (fifoWait && interruptedOpen(state, error)) throw new RestartError(RestartClass.SYS);
+    throw error;
+  }
+}
+
+/** Whether a FIFO open failed `EINTR` because a signal is pending for the guest. */
+function interruptedOpen(state: WasiState, error: unknown): boolean {
+  return (
+    error instanceof FilesystemError && error.errno === EINTR && isInterruptPending(state.opts)
   );
 }
 

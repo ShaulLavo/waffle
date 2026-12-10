@@ -275,7 +275,6 @@ test(
     expect((await writer.handle.result).exit).toEqual({ kind: "exited", code: 0, status: 0 });
     expect((await parent.handle.result).exit).toEqual({ kind: "exited", code: 0, status: 0 });
     expect(parent.output()).toEndWith("x");
-    commands.close();
   },
   HANG_CAP_MS * 3,
 );
