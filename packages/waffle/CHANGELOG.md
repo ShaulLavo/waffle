@@ -1,5 +1,13 @@
 # @waffle-os/runtime
 
+## 0.0.179
+
+### Patch Changes
+
+- Filesystem contexts and task ids no longer stand in for each other. `exec_access` with an empty cwd resolves against the caller's filesystem context, a blocked `flock` waiter is cancelled only by its own owner's exit, and a public file handle locks as its own POSIX owner instead of sharing ownership with the task whose pid equals its context key; `F_GETLK` reports pid 0 for such a handle. `FilesystemIdentity.pid`, which held the filesystem context key and never a process id, is renamed `contextKey`.
+- An `open` with `O_CREAT` of a name ending in `/` fails with `EISDIR`, as on Linux, instead of `ENOTDIR`, `ENOENT` or opening the file behind a link. `symlink` and `link` onto a missing name ending in `/` fail with `ENOENT` instead of `ENOTDIR`.
+- Programs can create POSIX FIFOs. The pinned wasi-libc is now `waffle-v0.4.9`, which sends `mkfifo` and `mknod(S_IFIFO)` to the new `runtime_fs.path_mkfifo(dirfd, path_ptr, path_len, mode) -> errno` import; a program that never calls `mkfifo` imports what it did before. A FIFO can be created, statted, listed, chmodded and unlinked, and gets `mode & 0777 & ~umask`. It stats as filetype 0 with the new extended-stat flag bit 3, lists as `DT_FIFO`, and the public `FileStat` and resolve kind is `"fifo"`. Opening a FIFO fails with `ENOTSUP` until FIFO open is implemented. Truncating a FIFO, socket or device by name fails with `EINVAL`, and `O_TRUNC` truncates only regular files. `mkdir`, `mkfifo`, `symlink` and the new name of `link` answer `EEXIST` for an existing entry named with a trailing slash, and an AF_UNIX `bind` to a path with a trailing slash fails with `ENOENT` instead of `ENOTDIR`, as on Linux.
+
 ## 0.0.178
 
 ### Patch Changes
