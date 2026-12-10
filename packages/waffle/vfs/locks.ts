@@ -10,6 +10,8 @@ export interface LockManagerOptions {
   readonly maxFlocks?: number;
   readonly maxRangeLocks?: number;
   readonly maxWaiters?: number;
+  /** Called each time a blocked request starts waiting, after it is queued. */
+  readonly onWaiterParked?: () => void;
 }
 
 export interface LockIdentity {
@@ -22,6 +24,14 @@ export interface LockHolder {
   readonly pid: number;
   readonly ofdId: bigint;
   readonly fdId: bigint;
+}
+
+/**
+ * The POSIX lock owner of filesystem context `contextKey` when it runs for no task, such as a
+ * public file handle. It is negative, so no task id can take it, and F_GETLK reports no pid.
+ */
+export function taskLessLockOwner(contextKey: number): number {
+  return -contextKey;
 }
 
 type LockMode = "shared" | "exclusive";
@@ -111,6 +121,7 @@ export class VfsLockManager {
   private readonly maxFlocks: number;
   private readonly maxRangeLocks: number;
   private readonly maxWaiters: number;
+  private readonly onWaiterParked: (() => void) | undefined;
   private flockCount = 0;
   private rangeCount = 0;
   private waiterCount = 0;
@@ -120,6 +131,7 @@ export class VfsLockManager {
     this.maxFlocks = options.maxFlocks ?? DEFAULT_MAX_FLOCKS;
     this.maxRangeLocks = options.maxRangeLocks ?? DEFAULT_MAX_RANGE_LOCKS;
     this.maxWaiters = options.maxWaiters ?? DEFAULT_MAX_WAITERS;
+    this.onWaiterParked = options.onWaiterParked;
   }
 
   /** Query conflicting record lock (F_GETLK). Returns undefined when lock would succeed. */
@@ -461,6 +473,7 @@ export class VfsLockManager {
       );
       state.waiters.push(waiter);
       this.waiterCount++;
+      this.onWaiterParked?.();
     });
   }
 
