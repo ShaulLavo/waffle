@@ -34,10 +34,12 @@
   "scripts": {
     "build": "node scripts/build-coreutils.ts",
     "build:remaining": "node scripts/build-remaining.ts",
-    "test:build-routes": "node --test scripts/test-build-routes.ts scripts/staged-cache.test.ts scripts/clear-source.test.ts scripts/nl-source.test.ts scripts/checksum-source.test.ts scripts/checksum-parser.test.ts scripts/checksum-artifact.test.ts scripts/checksum-native-oracle.test.ts scripts/utilities-source.test.ts && bun test scripts/echo-ci.test.ts scripts/staged-cache-key.test.ts",
+    "test:build-routes": "node --test scripts/test-build-routes.ts scripts/staged-cache.test.ts scripts/clear-source.test.ts scripts/nl-source.test.ts scripts/checksum-source.test.ts scripts/checksum-parser.test.ts scripts/checksum-artifact.test.ts scripts/checksum-native-oracle.test.ts scripts/utilities-source.test.ts scripts/dd-recording.test.ts && bun test scripts/echo-ci.test.ts scripts/staged-cache-key.test.ts",
     "test:native": "cargo test --offline --locked -p waffle-program-support -p waffle-coreutils -p waffle-echo && node scripts/prepare-utilities-source.ts && cargo test --offline --locked --manifest-path crates/utilities/Cargo.toml",
     "build:utilities": "node scripts/build-utilities.ts",
     "test:utilities:wasi": "bun test tests/utilities-wasi.test.ts",
+    "test:dd:wasi": "bun test tests/dd-wasi.test.ts",
+    "record:dd": "node scripts/record-dd.ts",
     "test:cwd:wasi": "bun test tests/coreutils-cwd-wasi.test.ts",
     "test:utilities:source": "node --test scripts/utilities-source.test.ts",
     "test:utilities:native": "node scripts/prepare-utilities-source.ts && cargo test --offline --locked --manifest-path crates/utilities/Cargo.toml",
