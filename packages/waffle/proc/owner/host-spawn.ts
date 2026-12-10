@@ -1,6 +1,5 @@
 import type { OwnerSpawnTicket } from "../abi.js";
 import { atomicsLoad, atomicsWaitAsync } from "../intrinsics.ts";
-import { readOutcome } from "../outcome.js";
 import { spawnError } from "../start-failure.js";
 import { ProcessErrno, ProcessError, type SpawnRequest } from "../types.js";
 import {
@@ -80,8 +79,7 @@ function pollTicket(
 ): number | undefined {
   const result = ticket.poll();
   if (result !== undefined) return result;
-  if (readOutcome(client.signals.outcome))
-    throw new ProcessError(ProcessErrno.SRCH, "process has exited");
+  client.checkAlive();
   if (signal?.aborted && ticket.cancel()) throw cancelled();
   return undefined;
 }

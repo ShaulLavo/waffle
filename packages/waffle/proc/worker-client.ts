@@ -404,7 +404,8 @@ export class WorkerProcessClient {
     if (controlLoad(admission) !== this.options.transport.generation)
       throw new ProcessError(ProcessErrno.SRCH, "spawning image is no longer current");
   }
-  private checkAlive(): void {
+  /** Throws SRCH once this image's process has exited: a wait on its behalf ends there. */
+  checkAlive(): void {
     if (readOutcome(this.signals.outcome))
       throw new ProcessError(ProcessErrno.SRCH, "process has exited");
   }
