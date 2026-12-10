@@ -52,7 +52,11 @@ posted to the page; another lane builds the text itself and reads, seeks and tel
 `vfs/worker/cursor-relay.ts`, `browser/process-broker/served-cursors.ts`). A runtime terminal's
 slot names its destination, and another lane writes it through its own terminal output buffer
 (`installRuntimeTerminals` in `browser/terminal-output.ts`). The default launcher's stdin is a
-named destination too, read as end of file.
+named destination too, read as end of file. A pseudoterminal endpoint is held by the process's
+epoch in the process owner: a lane that installs it hands the kernel the hold, another lane reaches
+it through its own image's owner request area (`installRelayedTerminals` in
+`proc/tty/relayed.ts`), and the process's last close releases the hold once, from the lane that
+installed it or through the page (`vfs/worker/kernel-endpoint-holds.ts`).
 
 The thread launch waits for this item. A thread on its own lane adopts the main lane's stdio, so
 until the rest lands, every exact spawn or exec from a non-main thread that carries a sibling's
@@ -64,16 +68,15 @@ pipe, terminal or host stream fails `ENOTSUP`. What remains:
   fork child's cloned pipe slots hold no ring either: the successor and the child install no
   endpoint, so the kernel cannot relay those ends to their other lanes. Exporting by slot gives the
   child or successor the ring it installs.
-- Terminal endpoints still adopt as unmappable streams, and their I/O fails `ENOTSUP`. A terminal
-  endpoint is served by the process owner, so a lane can build it over its own image's owner
-  request area, with the controller's holds keyed per process and the last close released once,
-  as pipe rings are. Streams an embedder passes as a Worker's stdio (`WorkerExecutor.stdio`) and
-  the `Wasi` callback terminal stay `ENOTSUP` for good; the default launcher uses neither.
-- No launcher calls `installRelayedEndpoints` or `installRuntimeTerminals` yet, since every process
-  still runs one lane. The thread launch calls both on each sibling lane's descriptor table: the
-  first with the process directory's wake word and the guest's own stop check and signal probe, so
-  a relayed wait parks and interrupts as a local one does, and the second with the lane's own
-  terminal output buffer. A relayed end of a pipe from another root rechecks every 10 ms, since its
+- Streams an embedder passes as a Worker's stdio (`WorkerExecutor.stdio`) and the `Wasi` callback
+  terminal stay `ENOTSUP` for good; the default launcher uses neither.
+- No launcher calls `installRelayedEndpoints`, `installRuntimeTerminals` or
+  `installRelayedTerminals` yet, since every process still runs one lane. The thread launch admits
+  each thread image with the owner's `ADMIT_THREAD` and calls all three on its lane's descriptor
+  table: the first with the process directory's wake word and the guest's own stop check and
+  signal probe, so a relayed wait parks and interrupts as a local one does, the second with the
+  lane's own terminal output buffer, and the third with the thread image's owner terminal
+  transport. A relayed end of a pipe from another root rechecks every 10 ms, since its
   ring notifies a word the lane cannot map.
 - A lane releases a ring reference itself after it claims the `RELEASE_HERE` reply of its close.
   A thread Worker terminated between that claim and the release leaks the reference until its pid

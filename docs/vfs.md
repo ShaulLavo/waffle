@@ -174,10 +174,20 @@ processes posted, including one whose lane was killed before installing it.
 The root's stdio under the default launcher are its page terminal destinations, and their kernel
 slots name the destination. Another lane writes them through its own terminal output buffer,
 which the page delivers to the same destination in the order the writes happened, and reads stdin
-as end of file, as the first lane does. A host stream with no destination, such as a stream an embedder passes as a Worker's stdio
-(`WorkerExecutor.stdio`) or the `Wasi` callback terminal, is a callback in the Worker that made it:
-I/O on it from another Worker fails with `ENOTSUP`, and so does I/O on a terminal endpoint another
-Worker holds. Exec and spawn refuse a relayed synthetic file or terminal with `ENOTSUP`.
+as end of file, as the first lane does. A host stream with no destination, such as a stream an
+embedder passes as a Worker's stdio (`WorkerExecutor.stdio`) or the `Wasi` callback terminal, is a
+callback in the Worker that made it: I/O on it from another Worker fails with `ENOTSUP`.
+
+A pseudoterminal endpoint belongs to the process owner, which keeps its holds per process epoch
+rather than per lane. The lane that installs one hands the kernel the epoch's hold. Another lane of
+the process reaches the endpoint through its own image's owner request area, which the owner
+serves only while the epoch holds it, so reads, writes, polls, `isatty` and ioctls such as termios
+and window size behave as in the lane that opened it, and a signal interrupts a blocked read with
+`EINTR`. The process's last slot of the endpoint decides when the hold goes. The lane that closes
+that slot releases it when it installed it; otherwise, or when that lane goes before reading its
+close reply, the kernel tells the page, which hands the release to the owner. The epoch's end
+releases every hold it kept, so a release that arrives after it does nothing. An exec moves the
+holds of the endpoints it carries to its successor. Exec and spawn refuse a relayed synthetic file or terminal with `ENOTSUP`.
 
 If the kernel cannot release a reference it holds, because the page no longer serves the pipe or
 the relay failed to load, the page reports it as a runtime error. A lost filesystem kernel ends
