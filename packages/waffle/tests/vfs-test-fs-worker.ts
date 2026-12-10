@@ -7,7 +7,12 @@ import { FsContextTable } from "../vfs/kernel/process-table.js";
 import { TmpfsBudget, TmpfsDriver } from "../vfs/tmpfs.js";
 import { VfsKernelDispatcher } from "../vfs/transport/kernel-dispatcher.js";
 import { LaneSupervisor } from "../vfs/transport/supervisor.js";
-import { InstanceSetup } from "./vfs-test-fs-setup.js";
+import {
+  LANE_CONTROL_BYTES,
+  OWNER_EPOCH_NONE,
+  WORD_OWNER_EPOCH,
+  wakeLaneWaiters,
+} from "../vfs/transport/lane-layout.js";
 
 interface InstanceEntry {
   readonly dispatcher: VfsKernelDispatcher;
@@ -34,8 +39,6 @@ type WorkerMsg =
       readonly cwd?: string;
       readonly park?: SharedArrayBuffer;
       readonly port: MessagePort;
-      /** One `Int32Array` word this Worker sets to an `InstanceSetup` state when setup ends. */
-      readonly setup?: SharedArrayBuffer;
     }
   | {
       readonly type: "attach-lane";
@@ -138,21 +141,37 @@ function startInstance(msg: Extract<WorkerMsg, { type: "create-instance" }>): vo
       ...(msg.park ? { park: msg.park } : {}),
     });
   })();
-  if (msg.setup) reportSetup(msg.instanceId, ready, new Int32Array(msg.setup));
+  failLaneUnlessReady(msg, ready);
   instances.set(msg.instanceId, { dispatcher, supervisor, processTable, ready });
 }
 
-/** Store `ready`'s outcome in `setup` and wake the constructor waiting on it. */
-function reportSetup(instanceId: number, ready: Promise<void>, setup: Int32Array): void {
-  const settle = (state: number) => {
-    Atomics.store(setup, 0, state);
-    Atomics.notify(setup, 0);
+/** How long an instance's setup may take before its lane fails: a hang cap far above any setup. */
+const INSTANCE_SETUP_CAP_MS = 60_000;
+
+/**
+ * If the instance's setup fails or does not finish within the cap, its lane never attaches, so
+ * mark the lane owner-lost and wake it. The guest's first call then fails with an owner-lost error
+ * where it waits, on any thread, instead of waiting for an attach that never comes.
+ */
+function failLaneUnlessReady(
+  msg: Extract<WorkerMsg, { type: "create-instance" }>,
+  ready: Promise<void>,
+): void {
+  const fail = (reason: unknown) => {
+    console.error(`test filesystem ${msg.instanceId} setup failed:`, reason);
+    const ctrl = new Int32Array(msg.sab, 0, LANE_CONTROL_BYTES / Int32Array.BYTES_PER_ELEMENT);
+    Atomics.store(ctrl, WORD_OWNER_EPOCH, OWNER_EPOCH_NONE);
+    wakeLaneWaiters(ctrl, msg.park ? new Int32Array(msg.park) : undefined, msg.port);
   };
+  const timer = setTimeout(
+    () => fail(new Error(`setup did not finish within ${INSTANCE_SETUP_CAP_MS} ms`)),
+    INSTANCE_SETUP_CAP_MS,
+  );
   ready.then(
-    () => settle(InstanceSetup.READY),
+    () => clearTimeout(timer),
     (error: unknown) => {
-      console.error(`test filesystem ${instanceId} setup failed:`, error);
-      settle(InstanceSetup.FAILED);
+      clearTimeout(timer);
+      fail(error);
     },
   );
 }
