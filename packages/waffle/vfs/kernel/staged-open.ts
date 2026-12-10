@@ -564,7 +564,7 @@ function makeVirtualOfd(
   meta: StagedVirtualOfdMeta,
 ): CanonicalOfd {
   const ofd = new CanonicalOfd(
-    { kind: OfdResourceKind.DEVICE, deviceKind: 0 },
+    { kind: OfdResourceKind.DEVICE, deviceKind: 0, unit: 0 },
     { label, nonBlock, pinRegistry: ctx.pinRegistry, onLastRef: ctx.onLastRef },
   );
   ctx.virtualOfds.set(ofd.id, meta);

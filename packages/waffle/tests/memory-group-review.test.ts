@@ -254,7 +254,7 @@ test("a settled external root no longer retains its group lease", async () => {
     revoke: quiet,
     reap: quiet,
     quiesce: async () => {},
-    servePipeRings: () => Promise.resolve(),
+    serveKernelEndpoints: () => Promise.resolve(),
   };
   const table = new ProcessTable(identities);
   const registry = new ExecutableRegistry();

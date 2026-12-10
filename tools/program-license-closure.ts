@@ -1602,8 +1602,9 @@ export interface EmbeddedLicenseMarker {
 /**
  * A file a package ships under a script extension that is a template, not a script, so it does
  * not parse until its placeholders are filled: its SHA-256 at the exact bytes it was reviewed at,
- * and the placeholders to fill with `null` before the normal parse. Pinned in the
- * `scriptTemplates` list of the package's `package-artifacts.json`.
+ * and the placeholders to fill with `null` before the normal parse. Each placeholder must stand
+ * for a single expression, so `null` parses the surrounding code as the real value would. Pinned
+ * in the `scriptTemplates` list of the package's `package-artifacts.json`.
  */
 export interface ScriptTemplate {
   readonly sha256: string;

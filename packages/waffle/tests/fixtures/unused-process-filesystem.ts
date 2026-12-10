@@ -3,7 +3,7 @@ import type { ProcessFilesystem } from "../../browser/process-broker/contracts.j
 /** The filesystem of a broker whose test never attaches a process lane: connecting throws. */
 export function unusedProcessFilesystem(): ProcessFilesystem {
   return {
-    servePipeRings: () => Promise.resolve(),
+    serveKernelEndpoints: () => Promise.resolve(),
     connect() {
       throw new Error("unused");
     },

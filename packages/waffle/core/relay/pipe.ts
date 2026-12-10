@@ -1,27 +1,10 @@
-import { atomicsLoad, atomicsWait } from "../proc/intrinsics/core.js";
-import { EAGAIN, EBADF, EINTR } from "./control/errno.js";
-import { markUnmappableEndpoint } from "./descriptor-adopt.js";
-import type { DescriptorTable, Readiness, Stream } from "./descriptors.js";
-import type { AdoptedSlot, FileHandle } from "./filesystem.js";
-import { SlotKind } from "./slot-kind.js";
-
-/** The kernel slot a relayed transfer names: the kernel checks that slot's exact grant. */
-export interface RelaySlot {
-  readonly fd: number;
-  readonly incarnation: number;
-}
-
-/**
- * Nonblocking transfers on a pipe end this realm cannot map, which the kernel serves from the ring
- * its installing lane handed over (`ENDPOINT_IO`). Results are byte counts or negative WASI errnos.
- */
-export interface EndpointRelay {
-  /** The slot a binding's handle holds now, or `undefined` once it holds none. */
-  slotOf(handle: FileHandle): RelaySlot | undefined;
-  tryRead(slot: RelaySlot, chunks: readonly Uint8Array[]): number;
-  tryWrite(slot: RelaySlot, chunks: readonly Uint8Array[]): number;
-  readiness(slot: RelaySlot): Readiness;
-}
+import { atomicsLoad, atomicsWait } from "../../proc/intrinsics/core.js";
+import { EAGAIN, EBADF, EINTR } from "../control/errno.js";
+import { markUnmappableEndpoint } from "../descriptor-adopt.js";
+import type { DescriptorTable, Readiness, Stream } from "../descriptors.js";
+import type { AdoptedSlot, FileHandle } from "../filesystem.js";
+import type { EndpointRelay } from "./endpoint.js";
+import { SlotKind } from "../slot-kind.js";
 
 /** How a relayed transfer blocks: on the same word, and under the same checks, as a local one. */
 export interface RelayedPipeWait {

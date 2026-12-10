@@ -193,6 +193,15 @@ export function syntheticFileCode(file: SyntheticFileName): number {
   return SYNTHETIC_FILES[file].code;
 }
 
+/**
+ * The byte length of synthetic `file`'s text, the same on every root that serves it: a machine ID
+ * is always 32 hexadecimal characters and a newline.
+ */
+export function syntheticFileLength(file: SyntheticFileName): number {
+  if (file === SyntheticFile.MACHINE_ID) return MACHINE_ID_LENGTH + LINE_FEED.length;
+  return SYNTHETIC_FILES[file].text(undefined).length;
+}
+
 export function syntheticFileFromCode(code: number): SyntheticFileName | undefined {
   for (let index = 0; index < SYNTHETIC_FILE_NAMES.length; index++) {
     const file = SYNTHETIC_FILE_NAMES[index]!;
