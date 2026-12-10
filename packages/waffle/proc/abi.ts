@@ -83,7 +83,7 @@ const UNREGISTERED_JOB_WAIT_MS = 10;
 /** The `flags` argument of the job wait import: block, return EAGAIN when empty, or clean up. */
 const JobWait = objectFreeze({ BLOCK: 0, POLL: 1, CLEANUP: 2 } as const);
 import { spawnError, startFailureErrno } from "./start-failure.js";
-import { describeStartError, diagnosticBytes } from "./start-diagnostic.ts";
+import { describeStartError, diagnosticBytes, errorInstance } from "./start-diagnostic.ts";
 import {
   createManagedSignalBackend,
   createSignalHandlers,
@@ -777,7 +777,8 @@ export class ProcessABI {
         unregister();
       }
     } catch (error) {
-      if (error instanceof ExecutionUnwind) throw error;
+      // A hostile throw must reach the exec diagnostic, so the check cannot trap.
+      if (errorInstance(error, ExecutionUnwind)) throw error;
       this.checkFatal();
       this.signalView.spawnDiagnostic = describeStartError(error);
       throw spawnError(error);

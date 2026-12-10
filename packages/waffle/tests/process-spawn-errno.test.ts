@@ -137,6 +137,49 @@ for (const [name, error, errno] of [
     }
   });
 
+test("exec reports a revoked proxy thrown by the service as EIO instead of trapping", () => {
+  const revoked = Proxy.revocable({}, {});
+  revoked.revoke();
+  const memory = new WebAssembly.Memory({ initial: 1 });
+  const descriptors = new DescriptorTable();
+  const service = {
+    cwd: () => "/",
+    registerRevocation: () => () => {},
+    exec() {
+      throw revoked.proxy;
+    },
+  } as unknown as ProcessService;
+  const abi = new ProcessABI({
+    processIdentity: { pid: 1, parentPid: 0 },
+    memory,
+    descriptors,
+    fs: testFilesystem(),
+    pid: 1,
+    service,
+    wake: new Int32Array(new SharedArrayBuffer(4)),
+    signals: {
+      interrupt: new Int32Array(new SharedArrayBuffer(4)),
+      signalState: createSignalState(),
+      requestedSignal: new Int32Array(new SharedArrayBuffer(4)),
+      outcome: outcomeWord(),
+    },
+  });
+  const exec = { executable: "fixture", argv: [], env: {}, cwd: "/", fds: [] };
+  const bytes = new TextEncoder().encode(JSON.stringify(exec));
+  new Uint8Array(memory.buffer).set(bytes, 64);
+  try {
+    expect(abi.imports.exec!(64, bytes.length)).toBe(-29);
+    const length = abi.imports.spawn_error!(0, 0, 0);
+    expect(length).toBeGreaterThan(0);
+    expect(abi.imports.spawn_error!(0, 1024, length)).toBe(length);
+    expect(new TextDecoder().decode(new Uint8Array(memory.buffer, 1024, length))).toContain(
+      "[object]",
+    );
+  } finally {
+    descriptors.dispose();
+  }
+});
+
 test("exhausted monotonic process identities are capacity rather than allocation", async () => {
   const { ProcessIdentityAllocator } = await import("../proc/identity.js");
   const identities = new ProcessIdentityAllocator();
