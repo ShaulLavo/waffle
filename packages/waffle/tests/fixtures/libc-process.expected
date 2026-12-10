@@ -77,6 +77,17 @@ flock between two processes
   child LOCK_SH|LOCK_NB: ok
   child F_SETLK: ok
   contender: exited 0
+fcntl record lock errors
+  closed F_SETLK bad type: Bad file descriptor
+  closed F_GETLK bad type: Bad file descriptor
+  closed F_SETLK bad whence: Bad file descriptor
+  closed F_GETLK F_UNLCK: Bad file descriptor
+  closed F_SETLKW: Bad file descriptor
+  read-only F_SETLK bad type: Invalid argument
+  read-only F_SETLK bad whence: Invalid argument
+  read-only F_GETLK F_UNLCK: Invalid argument
+  read-only F_SETLK F_WRLCK: Bad file descriptor
+  read-only F_GETLK F_WRLCK: ok
 self-kill signal delivery
   probe count: 0
   immediate handled count: 1

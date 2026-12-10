@@ -24,3 +24,10 @@ export const F_UNLCK = 2;
 export const LOCK_WHENCE_SET = 0;
 export const LOCK_WHENCE_CURRENT = 1;
 export const LOCK_WHENCE_END = 2;
+
+/** `{ u32 type, i32 pid, i64 start, i64 len }`, the record `fd_lock` writes for `F_GETLK`. */
+export const LOCK_CONFLICT_BYTES = 24;
+export const LOCK_CONFLICT_TYPE = 0;
+export const LOCK_CONFLICT_PID = 4;
+export const LOCK_CONFLICT_START = 8;
+export const LOCK_CONFLICT_LENGTH = 16;

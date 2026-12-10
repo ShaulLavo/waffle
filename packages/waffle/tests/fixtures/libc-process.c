@@ -676,6 +676,38 @@ static void case_flock(void) {
   check(unlink(path) == 0, "unlink lock file");
 }
 
+// One fcntl record-lock request over [0, 10) with the given type and whence.
+static const char *lock_request(int fd, int cmd, short type, short whence) {
+  struct flock lock = range(type, 0, 10);
+  lock.l_whence = whence;
+  return outcome(fcntl(fd, cmd, &lock));
+}
+
+// Linux's fcntl reports a closed descriptor (EBADF) before it checks the request, and an invalid
+// type or whence (EINVAL) before the descriptor's access mode (EBADF).
+static void case_lock_errors(void) {
+  say("fcntl record lock errors\n");
+  char path[256];
+  int fd = create_lock_file(path, sizeof path);
+  int reader = open(path, O_RDONLY | O_CLOEXEC);
+  check(reader >= 0, "open reader");
+  int closed = dup(fd);
+  check(closed >= 0 && close(closed) == 0, "close a descriptor");
+  say("  closed F_SETLK bad type: %s\n", lock_request(closed, F_SETLK, 99, SEEK_SET));
+  say("  closed F_GETLK bad type: %s\n", lock_request(closed, F_GETLK, 99, SEEK_SET));
+  say("  closed F_SETLK bad whence: %s\n", lock_request(closed, F_SETLK, F_WRLCK, 99));
+  say("  closed F_GETLK F_UNLCK: %s\n", lock_request(closed, F_GETLK, F_UNLCK, SEEK_SET));
+  say("  closed F_SETLKW: %s\n", lock_request(closed, F_SETLKW, F_WRLCK, SEEK_SET));
+  say("  read-only F_SETLK bad type: %s\n", lock_request(reader, F_SETLK, 99, SEEK_SET));
+  say("  read-only F_SETLK bad whence: %s\n", lock_request(reader, F_SETLK, F_WRLCK, 99));
+  say("  read-only F_GETLK F_UNLCK: %s\n", lock_request(reader, F_GETLK, F_UNLCK, SEEK_SET));
+  say("  read-only F_SETLK F_WRLCK: %s\n", lock_request(reader, F_SETLK, F_WRLCK, SEEK_SET));
+  say("  read-only F_GETLK F_WRLCK: %s\n", lock_request(reader, F_GETLK, F_WRLCK, SEEK_SET));
+  close(reader);
+  close(fd);
+  check(unlink(path) == 0, "unlink lock file");
+}
+
 static volatile sig_atomic_t self_kill_count;
 
 static void on_self_kill(int sig) {
@@ -763,6 +795,7 @@ int main(int argc, char **argv) {
   case_eintr();
   case_record_locks();
   case_flock();
+  case_lock_errors();
   case_self_kill();
 #ifdef __wasi__
   check_waffle_limits();

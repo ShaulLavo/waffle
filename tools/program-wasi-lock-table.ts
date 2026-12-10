@@ -19,6 +19,11 @@ import {
   F_SETLKW,
   F_UNLCK,
   F_WRLCK,
+  LOCK_CONFLICT_BYTES,
+  LOCK_CONFLICT_LENGTH,
+  LOCK_CONFLICT_PID,
+  LOCK_CONFLICT_START,
+  LOCK_CONFLICT_TYPE,
   LOCK_EX,
   LOCK_NB,
   LOCK_SH,
@@ -55,12 +60,6 @@ const FILESTAT_INO = 8;
 const FILESTAT_FILETYPE = 16;
 const FILESTAT_SIZE = 32;
 const FDSTAT_RIGHTS_BASE = 8;
-/** `{ u32 type, i32 pid, i64 start, i64 len }`, the `fd_lock` answer to `F_GETLK`. */
-const LOCK_CONFLICT_BYTES = 24;
-const CONFLICT_TYPE = 0;
-const CONFLICT_PID = 4;
-const CONFLICT_START = 8;
-const CONFLICT_LENGTH = 16;
 /** Where `fd_tell` writes the descriptor's offset in the scratch bytes. */
 const TELL_OFFSET = 0;
 /** The one process a stock host runs, named as Waffle's Preview 1 names a process without a pid. */
@@ -268,16 +267,16 @@ class StockLockTable {
     const view = new DataView(this.memory().buffer, out, LOCK_CONFLICT_BYTES);
     if (!conflict) {
       // Waffle's answer when nothing conflicts: F_UNLCK over the range as the caller wrote it.
-      view.setUint32(CONFLICT_TYPE, F_UNLCK, true);
-      view.setInt32(CONFLICT_PID, 0, true);
-      view.setBigInt64(CONFLICT_START, start, true);
-      view.setBigInt64(CONFLICT_LENGTH, length, true);
+      view.setUint32(LOCK_CONFLICT_TYPE, F_UNLCK, true);
+      view.setInt32(LOCK_CONFLICT_PID, 0, true);
+      view.setBigInt64(LOCK_CONFLICT_START, start, true);
+      view.setBigInt64(LOCK_CONFLICT_LENGTH, length, true);
       return SUCCESS;
     }
-    view.setUint32(CONFLICT_TYPE, conflict.type === "exclusive" ? F_WRLCK : F_RDLCK, true);
-    view.setInt32(CONFLICT_PID, conflict.pid, true);
-    view.setBigInt64(CONFLICT_START, conflict.start, true);
-    view.setBigInt64(CONFLICT_LENGTH, conflict.length, true);
+    view.setUint32(LOCK_CONFLICT_TYPE, conflict.type === "exclusive" ? F_WRLCK : F_RDLCK, true);
+    view.setInt32(LOCK_CONFLICT_PID, conflict.pid, true);
+    view.setBigInt64(LOCK_CONFLICT_START, conflict.start, true);
+    view.setBigInt64(LOCK_CONFLICT_LENGTH, conflict.length, true);
     return SUCCESS;
   }
 

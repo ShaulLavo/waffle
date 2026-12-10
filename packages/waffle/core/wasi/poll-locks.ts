@@ -25,13 +25,7 @@ function isSharedBackingBuffer(buffer: ArrayBufferLike): boolean {
     return true;
   }
 }
-import {
-  type Descriptor,
-  type DescriptorTable,
-  type Readiness,
-  type Resource,
-  type Stream,
-} from "../descriptors.js";
+import { type Descriptor, type Readiness, type Resource, type Stream } from "../descriptors.js";
 import { type LockWaitControl } from "../filesystem.js";
 import {
   F_GETLK,
@@ -46,6 +40,11 @@ import {
   LOCK_NB,
   LOCK_SH,
   LOCK_UN,
+  LOCK_CONFLICT_BYTES,
+  LOCK_CONFLICT_LENGTH,
+  LOCK_CONFLICT_PID,
+  LOCK_CONFLICT_START,
+  LOCK_CONFLICT_TYPE,
   LOCK_WHENCE_CURRENT,
   LOCK_WHENCE_END,
   LOCK_WHENCE_SET,
@@ -272,11 +271,11 @@ function writeLockConflict(
   },
 ): number {
   const view = state.memory.view();
-  if (out + 24 > view.byteLength) return EFAULT;
-  view.setUint32(out, conflict.type, true);
-  view.setInt32(out + 4, conflict.pid, true);
-  view.setBigInt64(out + 8, BigInt(conflict.start), true);
-  view.setBigInt64(out + 16, BigInt(conflict.len), true);
+  if (out + LOCK_CONFLICT_BYTES > view.byteLength) return EFAULT;
+  view.setUint32(out + LOCK_CONFLICT_TYPE, conflict.type, true);
+  view.setInt32(out + LOCK_CONFLICT_PID, conflict.pid, true);
+  view.setBigInt64(out + LOCK_CONFLICT_START, BigInt(conflict.start), true);
+  view.setBigInt64(out + LOCK_CONFLICT_LENGTH, BigInt(conflict.len), true);
   return SUCCESS;
 }
 
@@ -295,14 +294,12 @@ function lockRight(isGet: boolean, type: number): bigint {
   return 0n;
 }
 
-function validateLockDescriptor(
-  descriptors: DescriptorTable,
-  fd: number,
+/** The lockable resource behind `entry`, or the errno Linux's fcntl reports once the request is valid. */
+function lockableDescriptor(
+  entry: Descriptor,
   isGet: boolean,
   type: number,
 ): LockDescriptor | number {
-  const entry = descriptors.get(fd >>> 0);
-  if (!entry) return EBADF;
   const resource = entry.resource;
   if (resource.kind !== NodeKinds.FILE && resource.kind !== NodeKinds.DIRECTORY) return EINVAL;
   const right = lockRight(isGet, type);
@@ -321,14 +318,17 @@ export function fdLock(
   len: bigint,
   outPtr: number,
 ): number {
+  // As Linux's fcntl, a bad descriptor is EBADF before the request is checked.
+  const entry = state.descriptors.get(fd >>> 0);
+  if (!entry) return EBADF;
   if (cmd < F_GETLK || cmd > F_OFD_SETLKW) return EINVAL;
   if (type !== F_RDLCK && type !== F_WRLCK && type !== F_UNLCK) return EINVAL;
   const seekWhence = LOCK_WHENCE[whence];
   if (!seekWhence) return EINVAL;
   const isGet = cmd === F_GETLK || cmd === F_OFD_GETLK;
   const out = outPtr >>> 0;
-  if (isGet && out + 24 > state.memory.bytes().length) return EFAULT;
-  const lockable = validateLockDescriptor(state.descriptors, fd, isGet, type);
+  if (isGet && out + LOCK_CONFLICT_BYTES > state.memory.bytes().length) return EFAULT;
+  const lockable = lockableDescriptor(entry, isGet, type);
   if (typeof lockable === "number") return lockable;
   const resource = lockable.resource;
   // The kernel checks the right again against the slot's current grant when the request starts.
