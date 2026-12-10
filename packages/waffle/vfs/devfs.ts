@@ -34,6 +34,16 @@ const INO_URANDOM = 4n;
 const INO_PTMX = 5n;
 const INO_PTS_DIR = 6n;
 const INO_TTY = 7n;
+const INO_FULL = 8n;
+const INO_RANDOM = 9n;
+
+/** The byte devices' names, which are also their device ids. */
+const ByteDevice = {
+  FULL: "full",
+  RANDOM: "random",
+  URANDOM: "urandom",
+  ZERO: "zero",
+} as const;
 
 interface StaticDevEntry {
   readonly nameBytes: Uint8Array;
@@ -46,6 +56,15 @@ interface StaticDevEntry {
 }
 
 const STATIC_ROOT_ENTRIES: readonly StaticDevEntry[] = [
+  {
+    nameBytes: utf8Encoder.encode(ByteDevice.FULL),
+    ino: INO_FULL,
+    kind: NodeKinds.DEVICE,
+    mode: 0o666,
+    nlink: 1n,
+    deviceId: ByteDevice.FULL,
+    versionTag: "dev:full",
+  },
   {
     nameBytes: utf8Encoder.encode(SyntheticName.NULL),
     ino: INO_NULL,
@@ -74,6 +93,15 @@ const STATIC_ROOT_ENTRIES: readonly StaticDevEntry[] = [
     versionTag: "dev:pts",
   },
   {
+    nameBytes: utf8Encoder.encode(ByteDevice.RANDOM),
+    ino: INO_RANDOM,
+    kind: NodeKinds.DEVICE,
+    mode: 0o666,
+    nlink: 1n,
+    deviceId: ByteDevice.RANDOM,
+    versionTag: "dev:random",
+  },
+  {
     nameBytes: utf8Encoder.encode("tty"),
     ino: INO_TTY,
     kind: NodeKinds.DEVICE,
@@ -83,21 +111,21 @@ const STATIC_ROOT_ENTRIES: readonly StaticDevEntry[] = [
     versionTag: "dev:tty",
   },
   {
-    nameBytes: utf8Encoder.encode("urandom"),
+    nameBytes: utf8Encoder.encode(ByteDevice.URANDOM),
     ino: INO_URANDOM,
     kind: NodeKinds.DEVICE,
     mode: 0o666,
     nlink: 1n,
-    deviceId: "urandom",
+    deviceId: ByteDevice.URANDOM,
     versionTag: "dev:urandom",
   },
   {
-    nameBytes: utf8Encoder.encode("zero"),
+    nameBytes: utf8Encoder.encode(ByteDevice.ZERO),
     ino: INO_ZERO,
     kind: NodeKinds.DEVICE,
     mode: 0o666,
     nlink: 1n,
-    deviceId: "zero",
+    deviceId: ByteDevice.ZERO,
     versionTag: "dev:zero",
   },
 ];
@@ -160,7 +188,7 @@ function validateTtyTableResolver(
 
 let nextDevfsId = 1;
 
-/** Virtual /dev filesystem: null, zero, urandom, static /dev/{ptmx,pts,tty}, and generation-bound /dev/pts/N lookup/stat. */
+/** Virtual /dev filesystem: null, zero, full, random, urandom, static /dev/{ptmx,pts,tty}, and generation-bound /dev/pts/N lookup/stat. */
 export class DevfsDriver implements FilesystemDriver {
   readonly kind = DriverKind.DEVFS;
   readonly volumeId: VolumeId;
@@ -281,11 +309,12 @@ export class DevfsDriver implements FilesystemDriver {
     into: Uint8Array,
   ): Promise<number> {
     if (inode === INO_NULL) return 0;
-    if (inode === INO_ZERO) {
+    // As on Linux, /dev/full reads as /dev/zero, and /dev/random as /dev/urandom.
+    if (inode === INO_ZERO || inode === INO_FULL) {
       into.fill(0);
       return into.byteLength;
     }
-    if (inode === INO_URANDOM) {
+    if (inode === INO_URANDOM || inode === INO_RANDOM) {
       fillRandomBounded(into);
       return into.byteLength;
     }
@@ -293,9 +322,11 @@ export class DevfsDriver implements FilesystemDriver {
   }
 
   async writeDevice(_context: CallerContext, inode: InodeId, bytes: Uint8Array): Promise<number> {
-    if (inode === INO_NULL || inode === INO_ZERO || inode === INO_URANDOM) {
+    if (inode === INO_NULL || inode === INO_ZERO || inode === INO_URANDOM || inode === INO_RANDOM) {
       return bytes.byteLength;
     }
+    // Every write to /dev/full fails, as Linux's write_full does.
+    if (inode === INO_FULL) throw new VfsErrnoError(Errno.ENOSPC, "No space left on device");
     throw new VfsErrnoError(Errno.EINVAL, "Character device requires TTY transport");
   }
 
