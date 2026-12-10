@@ -91,6 +91,36 @@ export function resolvePathDir(
   return { entry, handle: entry.resource.handle };
 }
 
+const TRAILING_SLASHES = /\/+$/;
+
+/** `name` without its trailing slashes ("" for "/"), or undefined when it does not end in one. */
+function withoutTrailingSlashes(name: string): string | undefined {
+  return name.endsWith("/") ? name.replace(TRAILING_SLASHES, "") : undefined;
+}
+
+/**
+ * The target of a call that creates the final component of `name` (mkdir, mkfifo, symlink, the
+ * new name of link), from its no-follow lookup `resolved`. As Linux's `filename_create` reports
+ * it, an existing final entry is EEXIST, even when `name` ends in '/' and the entry is not a
+ * directory (the lookup says ENOTDIR) or is a dangling symlink (the lookup found nothing). An
+ * error naming a parent stays.
+ */
+export function createTarget(
+  state: WasiState,
+  handle: FileHandle,
+  name: string,
+  resolved: ResolvedPath | number,
+): ResolvedPath | number {
+  if (typeof resolved !== "number" && resolved.node !== undefined) return EEXIST;
+  const slashed = resolved === ENOTDIR || (typeof resolved !== "number" && resolved.trailingSlash);
+  const bare = slashed ? withoutTrailingSlashes(name) : undefined;
+  if (bare === undefined) return resolved;
+  if (bare === "") return EEXIST;
+  const found = resolvePath(state.opts.fs, handle, bare, false, wasiRooted(state));
+  if (typeof found === "number") return found;
+  return found.node === undefined ? resolved : EEXIST;
+}
+
 /** A WASI directory descriptor a path operation runs relative to, with the handle it resolves from. */
 export type PathDir = Exclude<ReturnType<typeof resolvePathDir>, number>;
 

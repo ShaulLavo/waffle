@@ -1,8 +1,8 @@
 // POSIX file modes, umask, identity and temporary files through the shared libc.
 // `posix-modes CASE DIR` works in the existing directory DIR and prints one line
-// per check. The chmod, umask, mkstemp, identity, access, cwd and fifo cases
-// print the same lines natively on Linux under umask 022; stat-blocks,
-// principal and spawn-umask are Waffle-only.
+// per check. The chmod, umask, mkstemp, identity, access, cwd, fifo and
+// create-slash cases print the same lines natively on Linux under umask 022;
+// stat-blocks, principal, spawn-umask and fifo-open are Waffle-only.
 // mkstemp-once makes one temporary file, for hosts that script random_get.
 // Built with POSIX_MODES_PLAIN, the program links no Waffle profile and runs the
 // `plain` case on stock Preview 1 hosts.
@@ -464,9 +464,63 @@ static void fifo_case(const char *dir) {
   if (stat(path_buffer[3], &st) != 0) fail("stat regular");
   printf("mknod-regular %04o regular=%d size=%lld\n", (unsigned)(st.st_mode & 07777),
          S_ISREG(st.st_mode), (long long)st.st_size);
+  refused_line("open-fifo-creat-excl", open(fifo, O_RDWR | O_CREAT | O_EXCL, 0600));
+  refused_line("open-fifo-directory", open(fifo, O_RDONLY | O_DIRECTORY));
+  kind_line("fifo-after-refusals", fifo);
+  if (mkdir(at(3, dir, "locked"), 0755) != 0) fail("mkdir locked");
+  close(create(at(1, dir, "locked/file"), O_EXCL, 0644));
+  if (chmod(path_buffer[3], 0555) != 0) fail("lock dir");
+  refused_line("mkfifo-unwritable-dir", mkfifo(at(1, dir, "locked/fifo"), 0600));
+  refused_line("mkfifo-unwritable-existing", mkfifo(at(1, dir, "locked/file"), 0600));
+  if (chmod(path_buffer[3], 0755) != 0) fail("chmod locked");
   if (unlink(fifo) != 0) fail("unlink fifo");
   printf("unlink-fifo gone=%d\n", entry_type(dir, "fifo") == -1);
   close(parent);
+}
+
+// Opening a FIFO is not implemented yet: whatever the flags, the open fails
+// ENOTSUP before it takes a descriptor or changes the node. Linux blocks or
+// opens instead, so the case is Waffle's own.
+static void fifo_open_case(const char *dir) {
+  const char *fifo = at(0, dir, "fifo");
+  if (mkfifo(fifo, 0644) != 0) fail("mkfifo");
+  refused_line("open-read", open(fifo, O_RDONLY));
+  refused_line("open-read-nonblock", open(fifo, O_RDONLY | O_NONBLOCK));
+  refused_line("open-write-trunc", open(fifo, O_WRONLY | O_TRUNC));
+  refused_line("open-creat", open(fifo, O_RDWR | O_CREAT, 0600));
+  refused_line("open-creat-excl", open(fifo, O_RDWR | O_CREAT | O_EXCL, 0600));
+  refused_line("open-directory", open(fifo, O_RDONLY | O_DIRECTORY));
+  // wasi-libc's truncate opens the file for writing, so it meets the same refusal where
+  // Linux answers EINVAL without opening.
+  refused_line("truncate", truncate(fifo, 0));
+  kind_line("fifo-unchanged", fifo);
+  struct stat st;
+  if (stat(fifo, &st) != 0) fail("stat fifo");
+  printf("fifo-size %lld\n", (long long)st.st_size);
+}
+
+// A call that creates its final component finds an existing entry EEXIST even
+// behind a trailing slash, where a lookup of the same name says ENOTDIR.
+static void create_slash_case(const char *dir) {
+  close(create(at(0, dir, "file"), O_EXCL, 0644));
+  if (mkdir(at(0, dir, "dir"), 0755) != 0) fail("mkdir dir");
+  if (mkfifo(at(0, dir, "fifo"), 0644) != 0) fail("mkfifo fifo");
+  if (symlink("missing", at(0, dir, "dangling")) != 0) fail("symlink dangling");
+  struct stat st;
+  refused_line("mkdir-file-slash", mkdir(at(0, dir, "file/"), 0755));
+  refused_line("mkdir-fifo-slash", mkdir(at(0, dir, "fifo/"), 0755));
+  refused_line("mkdir-dir-slash", mkdir(at(0, dir, "dir/"), 0755));
+  refused_line("mkdir-dangling-slash", mkdir(at(0, dir, "dangling/"), 0755));
+  refused_line("mkfifo-file-slash", mkfifo(at(0, dir, "file/"), 0644));
+  refused_line("mkfifo-fifo-slash", mkfifo(at(0, dir, "fifo/"), 0644));
+  refused_line("mkfifo-dangling-slash", mkfifo(at(0, dir, "dangling/"), 0644));
+  refused_line("symlink-file-slash", symlink("x", at(0, dir, "file/")));
+  refused_line("symlink-dir-slash", symlink("x", at(0, dir, "dir/")));
+  refused_line("link-file-slash", link(at(1, dir, "file"), at(0, dir, "file/")));
+  refused_line("mkfifo-new-slash", mkfifo(at(0, dir, "new/"), 0644));
+  refused_line("mkdir-new-slash", mkdir(at(0, dir, "new/"), 0755));
+  refused_line("mkdir-under-file-slash", mkdir(at(0, dir, "file/sub/"), 0755));
+  refused_line("stat-file-slash", stat(at(0, dir, "file/"), &st));
 }
 
 // A program linked without Waffle's profile keeps stock Preview 1: no modes to
@@ -708,6 +762,8 @@ int main(int argc, char **argv) {
   else if (strcmp(mode, "stat-blocks") == 0) stat_blocks_case(dir);
   else if (strcmp(mode, "mkstemp-once") == 0) mkstemp_once_case(dir);
   else if (strcmp(mode, "fifo") == 0) fifo_case(dir);
+  else if (strcmp(mode, "fifo-open") == 0) fifo_open_case(dir);
+  else if (strcmp(mode, "create-slash") == 0) create_slash_case(dir);
   else if (strcmp(mode, "plain") == 0) plain_case(dir);
 #ifndef POSIX_MODES_PLAIN
   else if (strcmp(mode, "cwd") == 0) cwd_case(dir);

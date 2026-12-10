@@ -37,7 +37,15 @@ The type belongs to Rust std, not to each program.
 ## Test
 
 - A Rust fixture built by `packages/waffle/scripts/build-rust-sysroot-fixtures.ts` creates a FIFO with
-  `mkfifo` and prints `symlink_metadata(path).file_type().is_fifo()` and the `read_dir` entry's type.
-  It runs on Bun and in Chromium, Firefox and WebKit Workers and prints `true` for both.
-- The coreutils program tests check that `ls -l` on a FIFO starts with `p` and `ls -F` ends it with `|`.
-- The findutils program tests check that `find . -type p` lists exactly the FIFO.
+  `mkfifo` and binds a Unix socket in the same directory. For each it prints `is_fifo()` and
+  `is_socket()` from `symlink_metadata(path).file_type()` and from its `read_dir` entry. It runs on Bun
+  and in Chromium, Firefox and WebKit Workers. The FIFO prints `true` and `false` both ways, and the
+  socket prints `false` and `true` both ways: a socket never reads as a FIFO.
+- The coreutils program tests check that `ls -l` on a FIFO starts with `p` and `ls -F` ends it with `|`,
+  and that on a socket `ls -l` starts with `s` and `ls -F` ends it with `=`, never `p` or `|`.
+- The findutils program tests check that `find . -type p` lists exactly the FIFO and `find . -type s`
+  exactly the socket.
+
+The socket half needs readdir to tell the two apart first. Preview 1's `SOCKET_STREAM` filetype is 6,
+the same value as wasi-libc's `DT_FIFO`, so `readdir` reports a socket as a FIFO today. That must be fixed
+in wasi-libc and the host, with its own tests, before this plan's socket checks can pass.

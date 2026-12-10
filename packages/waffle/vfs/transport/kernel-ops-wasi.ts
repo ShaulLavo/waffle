@@ -1,5 +1,10 @@
 import { isDot, isDotDot, parseBytePath } from "../bytes.js";
-import { validateRenameTrailingSlash, type RetainedDirRef } from "../engine-helpers.js";
+import {
+  validateRenameTrailingSlash,
+  type ResolvePolicy,
+  type RetainedDirRef,
+  type WasiEngineHost,
+} from "../engine-helpers.js";
 import { Errno, VfsErrnoError } from "../errno.js";
 import { FD_RIGHT_STAT, type CanonicalOfd } from "../kernel/index.js";
 import {
@@ -25,6 +30,7 @@ import {
   StatFlagBit,
   VfsOpcode,
 } from "./lane-layout.js";
+import { NodeKinds } from "../../core/node-kinds.js";
 import { OpenAccess } from "../../core/open-access.js";
 import { OfdResourceKind } from "../kernel/ofd.js";
 
@@ -536,21 +542,37 @@ async function handleTruncateAt(
   const size = req.arg1;
   const rooted = (req.flags & FtruncateFlagBit.ROOTED) !== 0;
   const growOnly = (req.flags & FtruncateFlagBit.GROW_ONLY) !== 0;
-  const file = await withDirFd(host, pid, dirFd, (cwd) =>
-    host.engine
-      .wasiOpsHost()
-      .openUnder(
-        req.payload,
-        { access: OpenAccess.WRITE },
-        host.engine.wasiOpsHost().policyFor(req.caller, true, cwd, rooted),
-      ),
-  );
+  const file = await withDirFd(host, pid, dirFd, async (cwd) => {
+    const ops = host.engine.wasiOpsHost();
+    await refuseNonRegularTruncate(ops, req.payload, ops.policyFor(req.caller, true, cwd, rooted));
+    return ops.openUnder(
+      req.payload,
+      { access: OpenAccess.WRITE },
+      ops.policyFor(req.caller, true, cwd, rooted),
+    );
+  });
   try {
     await file.truncate(size, growOnly ? { growOnly: true } : undefined);
   } finally {
     await file.close();
   }
   host.finishOk(0n, 0);
+}
+
+/**
+ * As Linux's `vfs_truncate`: a target that is neither a regular file nor a directory fails
+ * `EINVAL` before any permission check, and is never opened. A directory keeps open's `EISDIR`.
+ */
+async function refuseNonRegularTruncate(
+  ops: WasiEngineHost,
+  rawPath: Uint8Array,
+  policy: ResolvePolicy,
+): Promise<void> {
+  const target = await ops.resolve(rawPath, policy);
+  if (target.kind !== "existing") return;
+  const kind = target.inode.kind;
+  if (kind === NodeKinds.FILE || kind === NodeKinds.DIRECTORY) return;
+  throw new VfsErrnoError(Errno.EINVAL, "Only a regular file can be truncated");
 }
 
 async function handleAccessAt(

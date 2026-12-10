@@ -375,6 +375,10 @@ if the guest later closes or renumbers the `/` preopen.
   and rename. A trailing slash demands a directory, so stat, open and readlink follow a final
   link when the path ends in `/` (readlink of `link/` then returns `EINVAL`, 28), while unlink,
   rmdir and rename return `ENOTDIR` (54) for it.
+- Calls that create their last component (`path_create_directory`, `path_create_directory_mode`,
+  `runtime_fs.path_mkfifo`, `path_symlink` and the new name of `path_link`) do not follow it and
+  return `EEXIST` (20) for any existing entry, including a file, a FIFO or a dangling link named
+  with a trailing slash, as Linux's `filename_create` does.
 - For `path_open`, a path that reaches `/dev/null`, `/dev/stdin`, `/dev/stdout`, `/dev/stderr`,
   `/dev/fd/N` or `/proc/self/fd/N` through a link or `..`, from any directory, opens the same
   virtual entry as spelling that path out; a physical file at one of those paths never stands
@@ -1975,11 +1979,17 @@ new mode is; the kernel's one open decides whether it created the file, so an en
 or disappears during the call is either opened as an existing file or replaced by the caller's.
 
 `path_mkfifo` is POSIX `mkfifo`: it creates a FIFO at a relative pathname from `dirfd`, which
-must hold `RIGHT_PATH_CREATE_FILE`, with permission bits `mode & 0777 & ~umask`. It reports
+must hold `RIGHT_PATH_CREATE_FILE`, with permission bits `mode & 0777 & ~umask`. Set-user-ID,
+set-group-ID and sticky bits in the request are dropped, as for a file: the filesystem keeps
+set-group-ID and sticky bits only on directories and set-user-ID on no inode, and `chmod` refuses
+them on a FIFO with `ENOTSUP`. It reports
 errors in Linux's order: a walk error, then `EEXIST` for any existing entry (a dangling symbolic
 link included, never followed), then `ENOENT` for a trailing slash, then `EROFS` for a read-only
 mount, then `EACCES` without write and search permission on the parent. Opening a FIFO is not
-implemented yet: every open of a FIFO inode fails with `ENOTSUP` before it takes a descriptor. A
+implemented yet: every open of a FIFO inode fails with `ENOTSUP` before it takes a descriptor,
+after the `EEXIST` of `O_CREAT | O_EXCL` and the `ENOTDIR` of `O_DIRECTORY`. As on Linux,
+`O_TRUNC` does not truncate a FIFO, and truncating one by name fails with `EINVAL` before any
+permission check, without opening it. A
 read-only mount never refuses that open with `EROFS`, because, as on Linux, it refuses writes to
 files, directories and links only.
 
