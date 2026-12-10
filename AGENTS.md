@@ -38,15 +38,14 @@ primitives programs need.
   owns teardown of its processes and scratch. The owner's machine paths are in
   `.internal/owner-machine.md`.
 - New code is TypeScript, except the explicitly authorized Rust network module in
-  `packages/waffle/network/` with its native socket2 adapter (ADR 005), and the native relay server
+  `packages/waffle/network/` with its native socket2 adapter (ADR 005), the native relay server
   binary in `packages/waffle-relay/server/` (ADR 007), which never enters browser bundles, the npm
-  package or a consumer's install. Compile the portable module only to
-  wasm32-unknown-unknown, loaded at runtime.network(); native OS code never enters
-  browser bundles. Keep Bun APIs, JSON errors, public handles and engine policy in Bun.
-  The Rust exception and source-install toolchain are recorded in ADR 005.
-  Build-time tooling that reads or rewrites WebAssembly is Rust in `crates/wafflify`
-  (ADR 009); its wasm32-unknown-unknown build may load at runtime only for programs
-  that were not prepared, and its loader and host imports stay TypeScript.
+  package or a consumer's install, and the WebAssembly tool in `crates/wafflify` (ADR 009), which
+  does admission, interrupt instrumentation and the fork transform, natively for packaged programs
+  and as a lazily loaded wasm32-unknown-unknown build for programs that were not prepared. Compile
+  the portable modules only to wasm32-unknown-unknown, loaded on first use; native OS code never
+  enters browser bundles. Keep Bun APIs, JSON errors, public handles and engine policy in Bun.
+  The Rust exceptions and source-install toolchain are recorded in ADR 005 and ADR 009.
   Do not check in compiled JavaScript, `dist/`, binaries,
   screenshots or test evidence: consumers clone this repository.
 - Preserve pay-for-use loading: do not load the process implementation before the
