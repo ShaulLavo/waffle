@@ -81,3 +81,5 @@ export {
   type OutcomeCellTransfer,
   type OutcomeTransfer,
 } from "../proc/outcome.js";
+export { nodeWorkers, type NodeWorkers } from "./node-workers.js";
+export { NodeWorker, type NodeWorkerOptions } from "./node-worker.js";

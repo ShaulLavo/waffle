@@ -34,6 +34,7 @@ jobs:
       network: ${{ steps.select.outputs.network }}
       browser: ${{ steps.select.outputs.browser }}
       libc: ${{ steps.select.outputs.libc }}
+      node_host: ${{ steps.select.outputs.node_host }}
       git_browser: ${{ steps.select.outputs.git_browser }}
       libc_or_browser: ${{ steps.select.outputs.libc_or_browser }}
       browser_or_git: ${{ steps.select.outputs.browser_or_git }}
@@ -824,6 +825,36 @@ jobs:
               - "packages/waffle/testing/**"
               - "packages/waffle/tests/fixtures/**"
               - "packages/waffle/scripts/build-memory-group-fixture.ts"
+            # The Node host conformance run: the packed package's Node output, the Worker entries it
+            # starts, and the shared fixtures and runner it bundles.
+            node_host:
+              - ".github/workflows/ci.yml"
+              - ".github/actions/setup-tools/**"
+              - "package.json"
+              - "bun.lock"
+              - "packages/waffle/package.json"
+              - "packages/waffle/build.ts"
+              - "packages/waffle/prepare.ts"
+              - "packages/waffle/index.ts"
+              - "packages/waffle/runtime.ts"
+              - "packages/waffle/runtime/**"
+              - "packages/waffle/adapter/**"
+              - "packages/waffle/browser/**"
+              - "packages/waffle/core/**"
+              - "packages/waffle/vfs/**"
+              - "packages/waffle/proc/**"
+              - "packages/waffle/interrupt/**"
+              - "packages/waffle/memory/**"
+              - "packages/waffle/link/**"
+              - "packages/waffle/group/**"
+              - "packages/waffle/thread/**"
+              - "packages/waffle/programs/**"
+              - "packages/waffle/scripts/owned-command.ts"
+              - "packages/waffle/tests/node-host/**"
+              - "packages/waffle/tests/fixtures/command-guests.ts"
+              - "packages/waffle/tests/fixtures/process-groups-*.ts"
+              - "packages/waffle/tests/fixtures/tty-*.ts"
+              - "packages/waffle/tests/fixtures/node-worker-scope-entry.ts"
             git_browser:
               - ".github/workflows/ci.yml"
               - "packages/git/package.json"
@@ -842,6 +873,7 @@ jobs:
           P_NETWORK: ${{ steps.paths.outputs.network }}
           P_BROWSER: ${{ steps.paths.outputs.browser }}
           P_LIBC: ${{ steps.paths.outputs.libc }}
+          P_NODE_HOST: ${{ steps.paths.outputs.node_host }}
           P_GIT_BROWSER: ${{ steps.paths.outputs.git_browser }}
           P_PROGRAMS: ${{ steps.paths.outputs.programs }}
           P_COREUTILS: ${{ steps.paths.outputs.coreutils }}
@@ -871,6 +903,7 @@ jobs:
           network=$(pick "$P_NETWORK")
           browser=$(pick "$P_BROWSER")
           libc=$(pick "$P_LIBC")
+          node_host=$(pick "$P_NODE_HOST")
           git_browser=$([[ "$browser" == true || "$P_GIT_BROWSER" != false ]] && echo true || echo false)
           libc_or_browser=$(any "$libc" "$browser")
           browser_or_git=$(any "$browser" "$git_browser")
@@ -903,6 +936,7 @@ jobs:
             echo "network=$network"
             echo "browser=$browser"
             echo "libc=$libc"
+            echo "node_host=$node_host"
             echo "git_browser=$git_browser"
             echo "libc_or_browser=$libc_or_browser"
             echo "browser_or_git=$browser_or_git"
@@ -1315,6 +1349,13 @@ jobs:
       - run: bun run pack:check
         env:
           TMPDIR: ${{ runner.temp }}
+      - name: Node host conformance against the packed archive
+        if: needs.artifacts.outputs.node_host == 'true'
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: |
+          archives=("$PWD"/packages/waffle/dist/*.tgz)
+          bun run --cwd packages/waffle test:node-host --archive "${archives[0]}"
       - run: test -z "$(git ls-files packages/waffle/dist)"
 
       - name: Require successful site checks
@@ -2910,6 +2951,7 @@ jobs:
           NETWORK: ${{ needs.artifacts.outputs.network }}
           BROWSER_SELECTED: ${{ needs.artifacts.outputs.browser }}
           LIBC: ${{ needs.artifacts.outputs.libc }}
+          NODE_HOST: ${{ needs.artifacts.outputs.node_host }}
           GIT_BROWSER: ${{ needs.artifacts.outputs.git_browser }}
           LIBC_OR_BROWSER: ${{ needs.artifacts.outputs.libc_or_browser }}
           BROWSER_OR_GIT: ${{ needs.artifacts.outputs.browser_or_git }}
@@ -2966,7 +3008,7 @@ jobs:
             fi
           }
           for flag in \
-            NETWORK_BUILT RELAY RELAY_SERVER_SELECTED NETWORK BROWSER_SELECTED LIBC GIT_BROWSER \
+            NETWORK_BUILT RELAY RELAY_SERVER_SELECTED NETWORK BROWSER_SELECTED LIBC NODE_HOST GIT_BROWSER \
             LIBC_OR_BROWSER BROWSER_OR_GIT NEED_BROWSER_WASI_SDK PROGRAMS_SELECTED COREUTILS \
             CHECKSUMS SED FINDUTILS SEARCH XARGS_OR_ECHO DIFFUTILS GH JQ CURL AWK TAR GIT_WASI PROCPS PYTHON_LINK \
             ANY_PROGRAM NEED_WASI_SDK NEED_OPTIMIZER NEED_RUST_WASIP1 NEED_WASI_LIBC; do

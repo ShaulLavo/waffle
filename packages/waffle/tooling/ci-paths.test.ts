@@ -13,6 +13,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { NODE_HOST_CASES } from "../tests/node-host/cases.ts";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -134,6 +135,7 @@ test("CI runs core, programs, browser shards and relay-server in parallel after 
     NETWORK: "false",
     BROWSER_SELECTED: "false",
     LIBC: "false",
+    NODE_HOST: "false",
     GIT_BROWSER: "false",
     LIBC_OR_BROWSER: "false",
     BROWSER_OR_GIT: "false",
@@ -415,6 +417,7 @@ function runCentralSelect(env: Record<string, string>): Record<string, string> {
         P_NETWORK: "false",
         P_BROWSER: "false",
         P_LIBC: "false",
+        P_NODE_HOST: "false",
         P_GIT_BROWSER: "false",
         P_PROGRAMS: "false",
         P_COREUTILS: "false",
@@ -2701,4 +2704,42 @@ test("publish-report derives verdict from Complete CI gate and guards PR comment
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
+});
+
+test("the Core job runs the Node host conformance cases against its packed archive when runtime inputs change", () => {
+  expect(NODE_HOST_CASES).toEqual([
+    "worker-scope",
+    "first-spawn-loads-process-code",
+    "program-output",
+    "process-groups",
+    "tty",
+    "independent-runtimes",
+    "worker-release",
+  ]);
+  const pack = coreSteps.findIndex((step) => step.run === "bun run pack");
+  const node = coreSteps.findIndex((step) => step.uses === "./.github/actions/setup-tools");
+  const conformance = coreSteps.findIndex((step) =>
+    String(step.run ?? "").includes("bun run --cwd packages/waffle test:node-host --archive"),
+  );
+  expect(node).toBeGreaterThanOrEqual(0);
+  expect(record(coreSteps[node]?.with)["node-version"]).toBe("26.12.1");
+  expect(conformance).toBeGreaterThan(pack);
+  expect(coreSteps[conformance]?.if).toBe("needs.artifacts.outputs.node_host == 'true'");
+  for (const path of [
+    "packages/waffle/adapter/node-workers.ts",
+    "packages/waffle/browser/fs-worker.ts",
+    "packages/waffle/proc/owner/service.ts",
+    "packages/waffle/vfs/worker/kernel-worker.ts",
+    "packages/waffle/tests/node-host/runner.ts",
+    "packages/waffle/tests/fixtures/tty-e2e.ts",
+    "packages/waffle/tests/fixtures/process-groups-guests.ts",
+    "packages/waffle/package.json",
+    "packages/waffle/build.ts",
+  ])
+    expect(selected("node_host", path), path).toBe(true);
+  for (const path of ["README.md", "docs/architecture.md", "packages/waffle/tests/vfs.test.ts"])
+    expect(selected("node_host", path), path).toBe(false);
+  expect(runCentralSelect({ P_NODE_HOST: "false" }).node_host).toBe("false");
+  expect(runCentralSelect({ P_NODE_HOST: "true" }).node_host).toBe("true");
+  expect(runCentralSelect({ PATHS_OUTCOME: "failure", P_NODE_HOST: "" }).node_host).toBe("true");
 });
