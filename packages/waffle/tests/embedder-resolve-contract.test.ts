@@ -181,6 +181,7 @@ function terminalFilesystem(trailingSlash: unknown, mutate = false): FileSystem 
     append: unexpected,
     seek: unexpected,
     resize: unexpected,
+    truncateInode: unexpected,
     setTimes: unexpected,
     readdir: unexpected,
     readdirPage: unexpected,

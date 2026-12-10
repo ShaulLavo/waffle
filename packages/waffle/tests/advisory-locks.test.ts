@@ -18,6 +18,7 @@ import {
   LOCK_UN,
 } from "../core/filesystem.js";
 import { releaseOriginOfd } from "../core/open-file.js";
+import { installLibcProfile } from "../core/wasi/libc-profile.js";
 import { RIGHTS_ALL, RIGHT_FD_READ, RIGHT_FD_WRITE } from "../core/rights.js";
 import type { FilesystemKernelFdToken } from "../proc/filesystem-codec.js";
 import { VfsEngine } from "../vfs/engine.js";
@@ -675,6 +676,55 @@ describe("runtime_fs advisory locks over the VFS WASI adapter", () => {
         // Closing aFd in process A releases process A's POSIX lock -> process B acquires.
         expect(a.fdClose(aFd)).toBe(0);
         expect(b.fdLock(bFd1, F_SETLK, F_WRLCK, 0, 0n, 32n, 0)).toBe(0);
+      } finally {
+        a.wasi.releasePosixLocks();
+        a.wasi.descriptors.dispose();
+        b.wasi.releasePosixLocks();
+        b.wasi.descriptors.dispose();
+      }
+    } finally {
+      await f.cleanup();
+    }
+  });
+
+  test("truncate by name, /dev/fd/N or /proc/self/fd/N keeps the process's POSIX locks", async () => {
+    const f = await createLockFixture();
+    try {
+      await f.filesystem.writeFile("/held.txt", new Uint8Array(64));
+      const clientA = f.pageClient();
+      const clientB = f.pageClient();
+      const a = makeWasi(clientA);
+      const b = makeWasi(clientB);
+      installLibcProfile(a.wasi);
+      const truncateModule = guestModule("runtime_fs", [
+        { name: "path_truncate", parameters: ["i32", "i32", "i32", "i64"] },
+      ]);
+      const truncate = guestFunction(
+        new WebAssembly.Instance(truncateModule, a.wasi.imports(truncateModule)),
+        "path_truncate",
+      );
+      const root = 3;
+      const pathAt = 256;
+      try {
+        const aFd = openFile(a.wasi, clientA, "held.txt", RIGHT_FD_READ);
+        const bFd = openFile(b.wasi, clientB, "held.txt", RIGHTS_ALL);
+        const lockFd = openFile(a.wasi, clientA, "held.txt", RIGHTS_ALL);
+        expect(a.fdLock(lockFd, F_SETLK, F_WRLCK, 0, 0n, 32n, 0)).toBe(0);
+        let size = 64n;
+        for (const name of [
+          "held.txt",
+          `dev/fd/${aFd}`,
+          `proc/self/fd/${aFd}`,
+          `dev/fd/${lockFd}`,
+        ]) {
+          const bytes = new TextEncoder().encode(name);
+          new Uint8Array(a.memory.buffer).set(bytes, pathAt);
+          expect([name, truncate(root, pathAt, bytes.length, size)]).toEqual([name, 0]);
+          // As on Linux, truncate opens and closes nothing, so process A still holds its lock.
+          expect([name, b.fdLock(bFd, F_SETLK, F_WRLCK, 0, 0n, 32n, 0)]).toEqual([name, EAGAIN]);
+          size -= 16n;
+        }
+        expect((await f.filesystem.readFile("/held.txt"))?.length).toBe(16);
       } finally {
         a.wasi.releasePosixLocks();
         a.wasi.descriptors.dispose();

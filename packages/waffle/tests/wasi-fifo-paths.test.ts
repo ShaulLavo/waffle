@@ -5,6 +5,7 @@ import {
   EFBIG,
   EINVAL,
   EISDIR,
+  EMFILE,
   ENOENT,
   ENOTDIR,
   ENOTSUP,
@@ -312,11 +313,40 @@ test("path_truncate reaches a descriptor's inode through /dev/fd and /proc/self/
   expect(g.truncate(`dev/fd/${g.opened()}`, 0n)).toBe(EISDIR);
   expect(g.truncate("dev/fd/99", 0n)).toBe(ENOENT);
   expect(g.truncate("dev/null", 0n)).toBe(EINVAL);
+  expect(g.truncate("dev/stdin", 0n)).toBe(EINVAL);
   // Write permission is the inode's, not the descriptor's access mode.
   g.fs.writeFile("/readonly", "abc", 0o444);
   expect(g.open("readonly", 0, RIGHT_FD_READ)).toBe(SUCCESS);
   expect(g.truncate(`dev/fd/${g.opened()}`, 0n)).toBe(EACCES);
   expect(g.fs.readFile("/readonly")?.length).toBe(3);
+});
+
+test("path_truncate looks a name up as open does, so a physical /dev file is not truncated", () => {
+  const g = guest();
+  g.fs.mkdirp("/dev/fd");
+  g.fs.writeFile("/dev/null", "abc");
+  g.fs.writeFile("/dev/stdout", "abc");
+  g.fs.writeFile(`/dev/fd/${ROOT}`, "abcdef");
+  expect(g.truncate("dev/null", 0n)).toBe(EINVAL);
+  expect(g.truncate("dev/stdout", 1n)).toBe(EINVAL);
+  expect(g.truncate(`dev/fd/${ROOT}`, 0n)).toBe(EISDIR);
+  expect(g.fs.readFile("/dev/null")?.length).toBe(3);
+  expect(g.fs.readFile("/dev/stdout")?.length).toBe(3);
+  expect(g.fs.readFile(`/dev/fd/${ROOT}`)?.length).toBe(6);
+});
+
+test("path_truncate of /dev/fd/N takes no descriptor, so a full table does not stop it", () => {
+  const g = guest();
+  g.fs.writeFile("/data", "hello");
+  expect(g.open("data", 0, RIGHT_FD_READ)).toBe(SUCCESS);
+  const file = g.opened();
+  let status: number = SUCCESS;
+  for (let opened = 0; status === SUCCESS && opened < 10_000; opened++) {
+    status = g.open("data", 0, RIGHT_FD_READ);
+  }
+  expect(status).toBe(EMFILE);
+  expect(g.truncate(`dev/fd/${file}`, 2n)).toBe(SUCCESS);
+  expect(g.fs.readFile("/data")?.length).toBe(2);
 });
 
 test("path_open_mode's write bit refuses a directory, and O_CREAT does too", () => {
@@ -327,6 +357,11 @@ test("path_open_mode's write bit refuses a directory, and O_CREAT does too", () 
   }
   expect(g.openMode("dir", O_CREAT)).toBe(EISDIR);
   expect(g.openMode("dir", O_CREAT | O_EXCL)).toBe(EEXIST);
+  // O_DIRECTORY asks for the directory, so O_CREAT alone does not refuse it. Linux 6.4 and later
+  // refuse O_CREAT | O_DIRECTORY with EINVAL; that difference is recorded separately.
+  expect(g.openMode("dir", O_CREAT | O_DIRECTORY)).toBe(SUCCESS);
+  expect(g.open("dir", O_CREAT | O_DIRECTORY, 0n)).toBe(SUCCESS);
+  expect(g.open("dirlink", O_CREAT | O_DIRECTORY, 0n)).toBe(SUCCESS);
   expect(g.open("dir", O_CREAT)).toBe(EISDIR);
   expect(g.openMode("dir", 0)).toBe(SUCCESS);
   expect(g.openMode("file", O_WRITE)).toBe(SUCCESS);
@@ -337,6 +372,8 @@ test("path_open_mode's write bit refuses a directory, and O_CREAT does too", () 
   expect(g.openMode(dir, O_CREAT)).toBe(EISDIR);
   expect(g.open(dir, O_CREAT)).toBe(EISDIR);
   expect(g.open(dir, O_DIRECTORY, 0n)).toBe(SUCCESS);
+  // A descriptor's name refuses any O_CREAT before it looks at the source.
+  expect(g.open(dir, O_CREAT | O_DIRECTORY, 0n)).toBe(EINVAL);
   // Only path_open_mode carries the bit.
   expect(g.open("file", O_WRITE)).toBe(EINVAL);
   expect(g.cooperative("file", O_WRITE)).toBe(EINVAL);
