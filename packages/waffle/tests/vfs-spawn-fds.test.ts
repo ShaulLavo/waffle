@@ -417,6 +417,55 @@ test("/proc shows a spawn's requested image until the page publishes the resolve
   expect(link).toMatchObject({ ok: true, result: executable });
 });
 
+test("a reader racing the resolved image's publish sees one image, never a mix", async () => {
+  const k = await kernel();
+  const pid = String(CHILD);
+  const requested = ["a-raced-program"];
+  const resolved = ["/bin/interpreter", "/bin/a-raced-program"];
+  const task = { taskPid: CHILD, parentTaskPid: PARENT };
+  const image = requestedImage("/bin/a-raced-program", requested);
+  await k.call({
+    type: "spawnFds",
+    sourceContext: PARENT,
+    childContext: CHILD,
+    task,
+    fds: [],
+    image,
+  });
+  await k.call({
+    type: "attachSpawnedLane",
+    ...lane(48),
+    context: CHILD,
+    mode: "adopt",
+    sourceContext: PARENT,
+    parentCaller: CALLER,
+  });
+  await k.call({ type: "publishProcess", context: CHILD });
+  const cmdline = (argv: readonly string[]) => `${argv.join("\0")}\0`;
+  // Each reader reads `exe`, then `cmdline`: once a reader sees `exe`, its argv is the resolved one.
+  const reader = async () => {
+    const link = await k.call({ type: "readlink", path: `/proc/${pid}/exe` });
+    const read = await k.call({ type: "readFile", path: `/proc/${pid}/cmdline` });
+    if (!read.ok) throw new Error(read.message);
+    return { exe: link.ok, cmdline: new TextDecoder().decode(read.result as Uint8Array) };
+  };
+  const before = Array.from({ length: 16 }, reader);
+  const publish = k.call({
+    type: "publishImage",
+    context: CHILD,
+    argv: resolved,
+    exePath: "/bin/interpreter",
+  });
+  const after = Array.from({ length: 16 }, reader);
+  const seen = await Promise.all(before.concat(after));
+  await publish;
+  for (const view of seen) {
+    expect([cmdline(requested), cmdline(resolved)]).toContain(view.cmdline);
+    if (view.exe) expect(view.cmdline).toBe(cmdline(resolved));
+  }
+  expect(await reader()).toEqual({ exe: true, cmdline: cmdline(resolved) });
+});
+
 test("a stale publish after exit does not revive the record", async () => {
   const k = await kernel();
   const fd = await k.open("/f");

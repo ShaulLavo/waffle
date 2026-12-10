@@ -61,6 +61,66 @@ test("/proc and the process owner agree on a child after its parent exits", asyn
   ).rejects.toThrow();
 });
 
+/** `path` under `/proc`, read through `lane`. */
+async function procText(lane: VfsGuestClient, path: string): Promise<string> {
+  return decoder.decode((await lane.readFile(path)).bytes);
+}
+
+test("between registration and resolution /proc shows the requested image and no exe", async () => {
+  const f = await ownerVfsFixture();
+  fixtures.push(f);
+  const parent = await f.source();
+  const observer = await f.source();
+  const ready = Promise.withResolvers<void>();
+  const executable = "a-window-program-name";
+  f.registerGuest(executable, ready.promise);
+  const pid = await parent.client.spawnAsync(
+    parent.pid,
+    guestRequest({ executable, argv: [executable, "--x"] }),
+  );
+  // Registration lists the child while its admission still waits on the program.
+  const deadline = performance.now() + 10_000;
+  let listed = await procPids(observer.lane);
+  while (!listed.includes(String(pid)) && performance.now() < deadline)
+    listed = await procPids(observer.lane);
+  expect(listed).toContain(String(pid));
+  await expect(observer.lane.readlink(`/proc/${pid}/exe`)).rejects.toMatchObject({
+    errno: Errno.ENOENT,
+  });
+  expect(await procText(observer.lane, `/proc/${pid}/cmdline`)).toBe(`${executable}\0--x\0`);
+  expect(await procText(observer.lane, `/proc/${pid}/status`)).toContain(
+    "Name:\ta-window-progra\n",
+  );
+  ready.resolve();
+  const child = await f.image(pid);
+  expect(await procText(child.lane, "/proc/self/cmdline")).toBe(`${executable}\0--x\0`);
+});
+
+test("a guest cannot rewrite its own or another process's /proc image", async () => {
+  const f = await ownerVfsFixture();
+  fixtures.push(f);
+  const parent = await f.source();
+  const child = await f.image(
+    await parent.client.spawnAsync(parent.pid, guestRequest({ argv: ["guest", "--a"] })),
+  );
+  const targets = [
+    "/proc/self/cmdline",
+    "/proc/self/status",
+    `/proc/${parent.pid}/cmdline`,
+    `/proc/${parent.pid}/status`,
+  ];
+  for (const path of targets) {
+    for (const access of ["write", "readwrite"] as const) {
+      await expect(child.lane.open(path, { access })).rejects.toMatchObject({
+        errno: Errno.EROFS,
+      });
+    }
+  }
+  await expect(child.lane.symlink("/bin/other", "/proc/self/exe")).rejects.toThrow();
+  await expect(child.lane.unlink("/proc/self/exe")).rejects.toThrow();
+  expect(await procText(child.lane, "/proc/self/cmdline")).toBe("guest\0--a\0");
+});
+
 test("/proc/self names the caller's owner task, and an embedder identity has none", async () => {
   const f = await ownerVfsFixture();
   fixtures.push(f);

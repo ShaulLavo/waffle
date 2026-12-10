@@ -327,6 +327,18 @@ export async function ownerVfsFixture(options: OwnerVfsOptions = {}) {
     fs,
     /** Clones and exits the kernel served, by transport: the page's port or an authority lane. */
     spawnCalls: () => ({ ...spawns.calls }),
+    /** Register `name` as another guest program, whose admission waits for `ready`. */
+    registerGuest(name: string, ready: Promise<void>) {
+      registry.register(name, {
+        adapter: "fixture",
+        module: async () => {
+          await ready;
+          return guestModule;
+        },
+        interruptible: true,
+        execution: { kind: "guest", launch: (context) => launch(context) },
+      });
+    },
     /** Lanes attached to staged records, and to records the attach created. */
     spawnAttaches: () => ({ ...spawns.attaches }),
     kernel,

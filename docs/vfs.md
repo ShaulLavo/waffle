@@ -239,11 +239,19 @@ A spawn or exec records the program it asked for before the new pid becomes visi
 never shows a process without a name:
 
 - `status` reports `Name:` as the requested executable's basename, cut at 15 bytes. Linux sets
-  `comm` the same way, and a script keeps the name it was run by.
+  `comm` the same way, and a script keeps its own name.
 - `cmdline` holds argv, each argument ending in a NUL byte. Once the program resolves, it holds
-  the argv the program runs with, such as a script's interpreter line.
-- `exe` appears when the program resolves and links to the file the kernel read it from. A
-  registered program or host command that has no file has no `exe`.
+  the argv the program runs with. For a `#!` script that is the interpreter, its argument and the
+  script path.
+- `exe` appears when the program resolves, just before it starts, and links to the file the
+  program was loaded from. For a `#!` script that is the interpreter's file. A registered program
+  or host command loaded from no file, with no VFS lease, has no `exe`.
+
+Until the program resolves, `readlink /proc/<pid>/exe` fails with `ENOENT` and `cmdline` holds
+the argv the spawn asked for, much as a Linux child shows its parent's image between `fork` and
+`execve`. The resolved record replaces the requested one whole, so a reader that sees `exe` also
+sees the resolved `cmdline`. Only the page that runs the process replaces it: `/proc` is
+read-only, and no request a guest can send changes another process's record or its own.
 
 `cmdline` keeps at most 4,096 bytes, as Linux did before 4.2. A longer argv is cut there, so
 `ps` shows the first 4,096 bytes and `pgrep -f` cannot match text past that point. The program
