@@ -458,7 +458,8 @@ impl<'a> Scanner<'a> {
                 continue;
             };
             let index = self.table_members.len() - 1;
-            self.active_entries(index, &[init], offset)?;
+            let entry = self.constant_functions(&init)?;
+            self.place(index, Vec::from([entry]), offset);
         }
         Ok(())
     }
@@ -551,53 +552,40 @@ impl<'a> Scanner<'a> {
     ) -> Result<(), ScanError> {
         for element in reader.into_iter_with_offsets() {
             let (offset, element) = element?;
-            let mut expressions = Vec::new();
-            match element.items {
-                ElementItems::Functions(items) => {
-                    for item in items {
-                        let function = item?;
-                        self.referenced.push(function);
-                        if let ElementKind::Active { table_index, .. } = element.kind {
-                            let table = table_index.unwrap_or(0) as usize;
-                            if let Some(members) = self.table_members.get_mut(table) {
-                                members.push(function);
-                            }
-                        }
-                    }
-                }
-                ElementItems::Expressions(_, items) => {
-                    for item in items {
-                        expressions.push(item?);
-                    }
-                }
-            }
+            let entries = self.element_entries(element.items)?;
             match element.kind {
                 ElementKind::Active { table_index, .. } => {
-                    let table = table_index.unwrap_or(0) as usize;
-                    self.active_entries(table, &expressions, offset)?;
+                    self.place(table_index.unwrap_or(0) as usize, entries, offset);
                 }
                 // Passive segments reach a table only through `table.init`, which is rejected.
                 ElementKind::Passive | ElementKind::Declared => {
-                    for expr in &expressions {
-                        let functions = self.constant_functions(expr)?;
-                        self.referenced.extend(functions.into_iter().flatten());
-                    }
+                    self.referenced
+                        .extend(entries.into_iter().flatten().flatten());
                 }
             }
         }
         Ok(())
     }
 
-    /// Entries an active segment or a table initializer places in a table. An entry the host
-    /// chooses, through an imported global, is rejected: the closure can't see it.
-    fn active_entries(
-        &mut self,
-        table: usize,
-        expressions: &[ConstExpr<'a>],
-        offset: u64,
-    ) -> Result<(), ScanError> {
-        for expr in expressions {
-            let Some(functions) = self.constant_functions(expr)? else {
+    /// The functions each entry of a segment can hold, `None` for an entry the host chooses.
+    fn element_entries(&self, items: ElementItems<'a>) -> Result<Vec<Option<Vec<u32>>>, ScanError> {
+        match items {
+            ElementItems::Functions(items) => items
+                .into_iter()
+                .map(|item| Ok(Some(Vec::from([item?]))))
+                .collect(),
+            ElementItems::Expressions(_, items) => items
+                .into_iter()
+                .map(|item| self.constant_functions(&item?))
+                .collect(),
+        }
+    }
+
+    /// Places an active segment's or a table initializer's entries in a table. An entry the
+    /// host chooses, through an imported global, is rejected: the closure can't see it.
+    fn place(&mut self, table: usize, entries: Vec<Option<Vec<u32>>>, offset: u64) {
+        for entry in entries {
+            let Some(functions) = entry else {
                 self.reject(
                     Rule::HostTableEntry,
                     String::from("table entry read from an imported global"),
@@ -610,7 +598,6 @@ impl<'a> Scanner<'a> {
                 members.extend(functions);
             }
         }
-        Ok(())
     }
 
     /// The functions a constant expression can produce: its `ref.func`s and the functions of
