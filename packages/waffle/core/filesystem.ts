@@ -204,6 +204,13 @@ export interface FileSystem {
   retain(handle: FileHandle, intent?: RetainIntent): FileHandle;
   /** Reopen an open file handle as a fresh independent OFD on the same inode (cursor at 0). */
   reopen?(handle: FileHandle, intent?: RetainIntent): FileHandle;
+  /**
+   * Open an end of the FIFO `handle` names, a lookup this call consumes, with exactly `intent`'s
+   * access: the kernel parks the open until a partner arrives when POSIX says so, and returns the
+   * kernel slot it installed, which the descriptor table adopts as a relayed pipe end. Only a
+   * filesystem whose kernel holds FIFO ends has it.
+   */
+  openFifo?(handle: FileHandle, intent: RetainIntent): number;
   release(handle: FileHandle): void;
   /** `rooted` resolves in the guest's root namespace, as Linux does: an absolute link target
    * restarts at the filesystem root and `..` climbs above `directory`, stopping at the root.
@@ -433,6 +440,11 @@ export interface AdoptedSlot {
    * process can wait on. Otherwise it notifies a word only the pipe's own mapping reaches.
    */
   readonly directoryWake: boolean;
+  /**
+   * Only the kernel serves the endpoint, to every lane (a FIFO end): its status flags
+   * (`O_NONBLOCK`) are the kernel description's.
+   */
+  readonly kernelStatus: boolean;
 }
 
 /** Handle + kernel fd identity bound to one `DescriptorTable` entry. */

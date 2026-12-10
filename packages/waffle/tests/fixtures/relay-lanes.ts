@@ -13,10 +13,14 @@ import {
 } from "../../browser/terminal-output.js";
 import { describeResource, type Stream } from "../../core/descriptors.js";
 import { RIGHT_FD_READ, RIGHT_FD_WRITE, RIGHT_POLL_FD_READWRITE } from "../../core/rights.js";
-import { PipeController } from "../../proc/pipes.js";
+import { PipeController, PipePublicationRegistry } from "../../proc/pipes.js";
+import { WorkerPipeBroker } from "../../proc/worker-pipes.js";
+import { guestModule } from "./publication-wasm.js";
 import type { VfsConnection, VfsIdentity } from "../../vfs/runtime-bridge.js";
 import { createKernelLane, type KernelLane } from "./kernel-lane.js";
 import {
+  openLane,
+  RelayControl,
   RELAY_CONTROL_BYTES,
   relayLanePreview1,
   type RelayLaneOpName,
@@ -149,6 +153,33 @@ export interface RelayLanes {
   readonly terminal: RootTerminal;
   /** A pipe `lane` (A by default) installs. */
   pipe(options?: PipeOptions, lane?: KernelLane): RelayPipe;
+  /** The fs context of each FIFO pipe the kernel asked the page to make, in order. */
+  readonly createdFifos: number[];
+  /** Make a FIFO named `name` under `/` on lane A: the errno. */
+  mkfifo(name: string): number;
+  /** Truncate `name` under `/` by name on lane A (`runtime_fs.path_truncate`): the errno. */
+  truncate(name: string, size: bigint): number;
+}
+
+/** What the lanes serve beyond the pipes their tests install. */
+export interface RelayLanesOptions {
+  /**
+   * The page makes FIFO pipes for the kernel, under one holder row, and lane A adopts relayed
+   * slots (a FIFO end it opens) as lane B does.
+   */
+  readonly fifos?: boolean;
+}
+
+const MKFIFO_PATH = 1792;
+const MKFIFO_MODE = 0o644;
+/** The `/` preopen lane A starts with. */
+const ROOT_FD = 3;
+
+function fifoProfile(): WebAssembly.Module {
+  return guestModule("runtime_fs", [
+    { name: "path_mkfifo", parameters: ["i32", "i32", "i32", "i32"] },
+    { name: "path_truncate", parameters: ["i32", "i32", "i32", "i64"] },
+  ]);
 }
 
 interface HeldNotices {
@@ -193,7 +224,10 @@ async function startRemoteLane(
   };
 }
 
-export async function withRelayLanes(run: (lanes: RelayLanes) => Promise<void>): Promise<void> {
+export async function withRelayLanes(
+  run: (lanes: RelayLanes) => Promise<void>,
+  options: RelayLanesOptions = {},
+): Promise<void> {
   const sharedFs = new SharedFilesystem({ storage: "memory" });
   const wake = new Int32Array(new SharedArrayBuffer(4));
   const control = new Int32Array(new SharedArrayBuffer(RELAY_CONTROL_BYTES));
@@ -225,19 +259,35 @@ export async function withRelayLanes(run: (lanes: RelayLanes) => Promise<void>):
   const releasedCursors: string[] = [];
   let a: KernelLane | undefined;
   let worker: Worker | undefined;
+  const createdFifos: number[] = [];
+  // The page's pipe broker and the root's registry, which make the kernel's FIFO pipes.
+  const fifoBroker = new WorkerPipeBroker();
+  const fifoRegistry = new PipePublicationRegistry();
   try {
     await sharedFs.ready();
     // The page serves the pipes whose notices arrived, and the cursors lanes posted, to the kernel,
     // through the process broker's server.
-    const ledger = new KernelMappedPipes(new MappedDirectories(), () => ROOT_DIRECTORY);
-    const server = kernelEndpointServer({ pipes, cursors }, ledger, (error) =>
-      faults.push(error as Error),
+    const ledger = new KernelMappedPipes(
+      new MappedDirectories(),
+      () => ROOT_DIRECTORY,
+      () => (options.fifos ? fifoRegistry : undefined),
+    );
+    const server = kernelEndpointServer(
+      { pipes, cursors },
+      ledger,
+      fifoBroker,
+      () => (options.fifos ? LANES_ROOT : undefined),
+      (error) => faults.push(error as Error),
     );
     await sharedFs.serveKernelEndpoints({
       map: (id, installer) => {
         mapped.push(id);
         pipeInstallers.push(installer);
         return server.map(id, installer);
+      },
+      create: (opener) => {
+        createdFifos.push(opener);
+        return server.create(opener);
       },
       unmap: (id) => {
         unmapped.push(id);
@@ -260,8 +310,16 @@ export async function withRelayLanes(run: (lanes: RelayLanes) => Promise<void>):
       relayLanePreview1(),
       {
         onRequest: (opcode) => aRequests.push(opcode),
+        ...(options.fifos ? { profile: fifoProfile() } : {}),
       },
     );
+    if (options.fifos) {
+      (await a.fs.relayedEndpoints())(a.wasi.descriptors, {
+        wake,
+        checkActive() {},
+        interrupted: () => Atomics.load(control, RelayControl.INTERRUPT) !== 0,
+      });
+    }
     // A notice reaches the page at once, unless the test holds the image's notices back.
     const noticed = (notice: () => void) => {
       if (heldNotices) heldNotices.push(notice);
@@ -340,10 +398,22 @@ export async function withRelayLanes(run: (lanes: RelayLanes) => Promise<void>):
       holdNotices,
       terminal,
       pipe,
+      createdFifos,
+      mkfifo: (name) => {
+        const bytes = utf8.encode(name);
+        new Uint8Array(first.memory.buffer).set(bytes, MKFIFO_PATH);
+        return first.profileCall("path_mkfifo", ROOT_FD, MKFIFO_PATH, bytes.length, MKFIFO_MODE);
+      },
+      truncate: (name, size) => {
+        const bytes = utf8.encode(name);
+        new Uint8Array(first.memory.buffer).set(bytes, MKFIFO_PATH);
+        return first.profileCall("path_truncate", ROOT_FD, MKFIFO_PATH, bytes.length, size);
+      },
     });
   } finally {
     worker?.terminate();
     a?.dispose();
+    fifoBroker.dispose();
     await sharedFs.dispose();
   }
 }
@@ -399,27 +469,9 @@ export function blockedWindow(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, BLOCKED_WINDOW_MS));
 }
 
-/** The preopened `/` lane A starts with. */
-const ROOT_FD = 3;
-const PATH = 1792;
-const OPENED_FD = 1784;
-
 /** Open `path` on lane A through `path_open` from `/`, with `rights` for the new descriptor. */
 export function openPath(lane: KernelLane, path: string, rights: bigint): number {
-  const bytes = utf8.encode(path.replace(/^\//, ""));
-  new Uint8Array(lane.memory.buffer, PATH, bytes.byteLength).set(bytes);
-  const errno = lane.call(
-    "path_open",
-    ROOT_FD,
-    0,
-    PATH,
-    bytes.byteLength,
-    0,
-    rights,
-    0n,
-    0,
-    OPENED_FD,
-  );
+  const { errno, fd } = openLane(lane, path.replace(/^\//, ""), { rights });
   if (errno !== 0) throw new Error(`path_open ${path} failed with ${errno}`);
-  return new DataView(lane.memory.buffer).getUint32(OPENED_FD, true);
+  return fd;
 }

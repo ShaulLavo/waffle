@@ -2,9 +2,9 @@ import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
 import * as native from "../../proc/intrinsics.ts";
 import { ProcessError } from "../../proc/types.js";
-import type * as Pipes from "../../proc/pipes.js";
+import type * as Pipes from "./pipes-isolated-entry.ts";
 
-const entry = fileURLToPath(new URL("../../proc/pipes.ts", import.meta.url));
+const entry = fileURLToPath(new URL("./pipes-isolated-entry.ts", import.meta.url));
 // Worker entries import this fixture dynamically so they can register onmessage
 // before Bun dispatches the first message during the asynchronous build.
 const bundle = await Bun.build({
@@ -54,6 +54,8 @@ export function isolatedPipes() {
     if (!key.startsWith("atomics")) continue;
     const method = key.slice("atomics".length);
     const name = method[0]!.toLowerCase() + method.slice(1);
+    // Helpers built on Atomics, such as the timed `waitAsync`, keep their own definition.
+    if (typeof Reflect.get(Atomics, name) !== "function") continue;
     captured[key] = (...args: unknown[]) =>
       Reflect.apply(Reflect.get(atomics, name), atomics, args);
   }

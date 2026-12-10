@@ -6,6 +6,7 @@ import {
   resolveFileAliasModeRights,
   resolveNonFileAliasRights,
 } from "./rights.js";
+import { EBADF, ENOTSUP } from "./control/errno.js";
 import type { Descriptor, DescriptorTable } from "./descriptors.js";
 import { createSyntheticFile } from "./devices.js";
 import { resolvePath } from "./embedder-paths.js";
@@ -202,6 +203,7 @@ export function openInode(
   if (!opened && deniesAccess(fs, handle, base)) return -2;
   if (oflags & O_DIRECTORY && kind !== NodeKinds.DIRECTORY) return -54;
   if (oflags & O_TRUNC && kind === NodeKinds.DIRECTORY) return -31;
+  if (stat.kind === NodeKinds.FIFO) return openFifoEnd(table, fs, handle, fdflags, grant);
   // Linux ignores O_TRUNC on anything but a regular file, such as a FIFO.
   if (oflags & O_TRUNC && stat.kind === NodeKinds.FILE) {
     const error = fs.resize(handle, 0, true);
@@ -214,6 +216,24 @@ export function openInode(
       ? ({ kind, handle: owned } as const)
       : { kind, handle: owned, append: (fdflags & FDFLAG_APPEND) !== 0, fdflags };
   return table.open(resource, base, inheriting, () => releaseOriginOfd(fs, resource));
+}
+
+/**
+ * A FIFO end is a kernel slot: the kernel opens it, parking until a partner arrives when POSIX says
+ * so, and the table adopts the slot as a relayed pipe end. `O_TRUNC` does nothing to a FIFO.
+ */
+function openFifoEnd(
+  table: DescriptorTable,
+  fs: FileSystem,
+  handle: number,
+  fdflags: number,
+  grant: WasiGrantRequest,
+): number {
+  if (!fs.openFifo) return -ENOTSUP;
+  const fd = fs.openFifo(handle, { ...retainIntent(grant.base, fdflags), grant });
+  if (table.get(fd) !== undefined) return fd;
+  table.close(fd);
+  return -EBADF;
 }
 
 /** Whether the inode's permission bits refuse the access `base` asks for. */

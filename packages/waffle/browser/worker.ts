@@ -1,3 +1,4 @@
+import type { RelayedPipeWait } from "../core/relay/pipe.js";
 import { WasmJsKind } from "../memory/wasm-format.js";
 import { preview1Executor, resolvePreview1Executor } from "./worker/preview1.js";
 export { preview1Executor } from "./worker/preview1.js";
@@ -381,6 +382,23 @@ async function bootstrapWorker<R extends RuntimeWorkerRequest>(
     restoreAllocator();
   }
 }
+/**
+ * How a relayed pipe end waits: on the process directory's wake word, or on a word of its own in a
+ * process without a runtime, rechecking for a pipe from elsewhere that notifies another word.
+ */
+function relayedPipeWait(
+  runtimeState: { readonly wake: Int32Array } | null,
+  allocateShared: (length: number) => SharedArrayBuffer,
+  checkActive: () => void,
+  interrupted: (() => boolean) | undefined,
+): RelayedPipeWait {
+  return {
+    wake: runtimeState?.wake ?? new Int32ArrayConstructor(allocateShared(4)),
+    checkActive,
+    interrupted: interrupted ?? (() => false),
+  };
+}
+
 async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
   req: R,
   executor: WorkerExecutor<R> | HostProgramExecutor<R>,
@@ -395,6 +413,10 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
   const recording = operations ? await captureOperations(operations) : undefined;
   const threadPark = req.parkLane ? new Int32ArrayConstructor(req.parkLane, 0, 1) : undefined;
   const fs = new FilesystemClient(req.filesystem, threadPark);
+  // Every process may adopt a relayed slot (a FIFO end, another lane's pipe end), so the relay loads
+  // beside the rest of bootstrap and installs before the first adoption.
+  const relayedEndpoints = fs.relayedEndpoints();
+  relayedEndpoints.catch(() => {});
   const { cancellation, notifications, startupCancelled, cancelStartup } = startupControl(
     req.notifications,
     fs,
@@ -1153,6 +1175,10 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       signalDispatcher,
       raiseSigpipe,
     });
+    (await relayedEndpoints)(
+      wasi.descriptors,
+      relayedPipeWait(runtimeState, allocateShared, checkIoActive, workerInterrupted),
+    );
     kernelSockets = await prepareKernelSockets({
       socketLane: req.socketLane,
       netImports,

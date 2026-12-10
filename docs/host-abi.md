@@ -2020,13 +2020,17 @@ set-group-ID and sticky bits only on directories and set-user-ID on no inode, an
 them on a FIFO with `ENOTSUP`. It reports
 errors in Linux's order: a walk error, then `EEXIST` for any existing entry (a dangling symbolic
 link included, never followed), then `ENOENT` for a trailing slash, then `EROFS` for a read-only
-mount, then `EACCES` without write and search permission on the parent. Opening a FIFO is not
-implemented yet: every open of a FIFO inode fails with `ENOTSUP` before it takes a descriptor,
-after the `EEXIST` of `O_CREAT | O_EXCL` and the `ENOTDIR` of `O_DIRECTORY`. As on Linux,
-`O_TRUNC` does not truncate a FIFO, and truncating one by name fails with `EINVAL` before any
-permission check, without opening it. A
-read-only mount never refuses that open with `EROFS`, because, as on Linux, it refuses writes to
-files, directories and links only.
+mount, then `EACCES` without write and search permission on the parent. `path_open` opens a
+FIFO as POSIX does, after the `EEXIST` of `O_CREAT | O_EXCL` and the `ENOTDIR` of `O_DIRECTORY`:
+read-only and write-only opens wait for the other side, `O_WRONLY | O_NONBLOCK` with no reader
+fails with `ENXIO`, and `O_RDWR` never waits (see [the filesystem kernel](vfs.md)). A signal
+interrupts a waiting open with `EINTR`. The descriptor is a pipe end: `fd_filestat_get` reports the
+FIFO's inode, and seeking fails with `ESPIPE`. Its `O_NONBLOCK` belongs to the open file
+description, as on Linux: `fd_fdstat_set_flags` on one descriptor changes it for every duplicate. A runtime without a page that makes pipes, and any
+open path other than `path_open`, refuses a FIFO with `ENOTSUP`. As on Linux, `O_TRUNC` does not
+truncate a FIFO, and truncating one by name fails with `EINVAL` before any permission check,
+without opening it. A read-only mount never refuses a FIFO open with `EROFS`, because, as on
+Linux, it refuses writes to files, directories and links only.
 
 `path_truncate` is POSIX `truncate`: it sets the size of the file a relative pathname from `dirfd`
 names, following a final symbolic link, without opening it. `dirfd` must hold

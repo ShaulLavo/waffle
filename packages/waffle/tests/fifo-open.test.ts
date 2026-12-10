@@ -1,0 +1,222 @@
+import { expect, test } from "bun:test";
+import { EAGAIN, EINVAL, ENOTSUP, ENXIO, SUCCESS } from "../core/control/errno.js";
+import {
+  RIGHT_FD_FDSTAT_SET_FLAGS,
+  RIGHT_FD_READ,
+  RIGHT_FD_WRITE,
+  RIGHT_POLL_FD_READWRITE,
+} from "../core/rights.js";
+import { FDFLAG_NONBLOCK } from "../core/fd-flags.js";
+import {
+  RelayLaneOp,
+  openLane,
+  type OpenResult,
+  type ProcessAttempt,
+} from "./fixtures/relay-lane-ops.js";
+import {
+  blockedWindow,
+  readText,
+  TEST_CAP_MS,
+  withRelayLanes,
+  writeText,
+  type ReadResult,
+  type WriteResult,
+} from "./fixtures/relay-lanes.js";
+import type { KernelLane } from "./fixtures/kernel-lane.js";
+
+// FIFO opens through the fs kernel, between two lanes in separate realms: lane A on the test's
+// thread, lane B in a Worker. The page makes one pipe per FIFO while it has ends, every end is
+// served through the kernel's relay, and the open rules are POSIX's. Making a pipe asks the page,
+// which is the test's thread, so lane A, whose calls block that thread, never makes the first open:
+// lane B does, and A opens once the page has made the pipe.
+const READ = RIGHT_FD_READ | RIGHT_POLL_FD_READWRITE;
+const WRITE = RIGHT_FD_WRITE | RIGHT_POLL_FD_READWRITE;
+const NONBLOCK = { fdflags: FDFLAG_NONBLOCK };
+/** Where a lane's `fd_fdstat_get` writes, clear of the fixture's own buffers. */
+const FDSTAT = 1024;
+
+test(
+  "a writer meets a reader parked on another lane, and the reader sees its bytes then EOF",
+  async () => {
+    await withRelayLanes(
+      async ({ a, b, mkfifo, createdFifos, unmapped }) => {
+        expect(mkfifo("p")).toBe(SUCCESS);
+        // B's blocking reader parks until a writer arrives.
+        const parked = b.run<OpenResult>(RelayLaneOp.OPEN, 0, { text: "p", rights: READ });
+        let settled = false;
+        void parked.then(() => (settled = true));
+        await eventuallyLength(createdFifos, 1);
+        await blockedWindow();
+        expect(settled).toBe(false);
+        // A reader is registered, so A's blocking writer does not park.
+        const writer = openLane(a, "p", { rights: WRITE });
+        expect(writer.errno).toBe(SUCCESS);
+        const reader = await parked;
+        expect(reader.errno).toBe(SUCCESS);
+        expect(writeText(a, writer.fd, "hello")).toBe(SUCCESS);
+        expect(a.call("fd_close", writer.fd)).toBe(SUCCESS);
+        expect(await b.run<ReadResult>(RelayLaneOp.READ, reader.fd, { count: 16 })).toEqual({
+          errno: SUCCESS,
+          text: "hello",
+        });
+        expect(await b.run<ReadResult>(RelayLaneOp.READ, reader.fd, { count: 16 })).toEqual({
+          errno: SUCCESS,
+          text: "",
+        });
+        expect(createdFifos).toHaveLength(1);
+        expect(await b.run(RelayLaneOp.CLOSE, reader.fd)).toEqual({ errno: SUCCESS });
+        await eventuallyLength(unmapped, 1);
+      },
+      { fifos: true },
+    );
+  },
+  TEST_CAP_MS,
+);
+
+test(
+  "a nonblocking writer with no reader fails ENXIO and makes no pipe",
+  async () => {
+    await withRelayLanes(
+      async ({ a, mkfifo, createdFifos }) => {
+        expect(mkfifo("p")).toBe(SUCCESS);
+        expect(openLane(a, "p", { rights: WRITE, ...NONBLOCK }).errno).toBe(ENXIO);
+        expect(createdFifos).toHaveLength(0);
+      },
+      { fifos: true },
+    );
+  },
+  TEST_CAP_MS,
+);
+
+test(
+  "an O_RDWR end never parks and reads back what it wrote",
+  async () => {
+    await withRelayLanes(
+      async ({ a, b, mkfifo, unmapped }) => {
+        expect(mkfifo("p")).toBe(SUCCESS);
+        const both = await b.run<OpenResult>(RelayLaneOp.OPEN, 0, {
+          text: "p",
+          rights: READ | WRITE,
+        });
+        expect(both.errno).toBe(SUCCESS);
+        expect(await b.run<WriteResult>(RelayLaneOp.WRITE, both.fd, { text: "loop" })).toEqual({
+          errno: SUCCESS,
+          written: 4,
+        });
+        expect(await b.run<ReadResult>(RelayLaneOp.READ, both.fd, { count: 16 })).toEqual({
+          errno: SUCCESS,
+          text: "loop",
+        });
+        // A reader opening now finds a writer there and does not park.
+        const reader = openLane(a, "p", { rights: READ });
+        expect(reader.errno).toBe(SUCCESS);
+        expect(await b.run<WriteResult>(RelayLaneOp.WRITE, both.fd, { text: "two" })).toEqual({
+          errno: SUCCESS,
+          written: 3,
+        });
+        expect(readText(a, reader.fd, 16)).toEqual({ errno: SUCCESS, text: "two" });
+        // Its last writer gone, the reader sees EOF; its own close then retires the pipe.
+        expect(await b.run(RelayLaneOp.CLOSE, both.fd)).toEqual({ errno: SUCCESS });
+        expect(readText(a, reader.fd, 16)).toEqual({ errno: SUCCESS, text: "" });
+        expect(a.call("fd_close", reader.fd)).toBe(SUCCESS);
+        await eventuallyLength(unmapped, 1);
+      },
+      { fifos: true },
+    );
+  },
+  TEST_CAP_MS,
+);
+
+test(
+  "a nonblocking FIFO end reads EAGAIN, and its O_NONBLOCK is its description's across a dup",
+  async () => {
+    await withRelayLanes(
+      async ({ a, b, mkfifo }) => {
+        expect(mkfifo("p")).toBe(SUCCESS);
+        const held = await b.run<OpenResult>(RelayLaneOp.OPEN, 0, {
+          text: "p",
+          rights: READ,
+          ...NONBLOCK,
+        });
+        expect(held.errno).toBe(SUCCESS);
+        const reader = openLane(a, "p", { rights: READ | RIGHT_FD_FDSTAT_SET_FLAGS, ...NONBLOCK });
+        const writer = openLane(a, "p", { rights: WRITE, ...NONBLOCK });
+        expect([reader.errno, writer.errno]).toEqual([SUCCESS, SUCCESS]);
+        expect(fdflags(a, reader.fd)).toBe(FDFLAG_NONBLOCK);
+        expect(fdflags(a, writer.fd)).toBe(FDFLAG_NONBLOCK);
+        // A writer is open and the pipe is empty: a nonblocking read returns rather than waits.
+        expect(readText(a, reader.fd, 16)).toEqual({ errno: EAGAIN, text: "" });
+        const copy = a.wasi.descriptors.dup(reader.fd);
+        expect(copy).toBeGreaterThan(reader.fd);
+        expect(a.call("fd_fdstat_set_flags", reader.fd, 0)).toBe(SUCCESS);
+        expect(fdflags(a, copy)).toBe(0);
+        expect(a.call("fd_fdstat_set_flags", copy, FDFLAG_NONBLOCK)).toBe(SUCCESS);
+        expect(fdflags(a, reader.fd)).toBe(FDFLAG_NONBLOCK);
+        expect(readText(a, reader.fd, 16)).toEqual({ errno: EAGAIN, text: "" });
+        // Another open's description keeps its own flags.
+        expect(fdflags(a, writer.fd)).toBe(FDFLAG_NONBLOCK);
+        expect(await b.run<ReadResult>(RelayLaneOp.READ, held.fd, { count: 16 })).toEqual({
+          errno: EAGAIN,
+          text: "",
+        });
+      },
+      { fifos: true },
+    );
+  },
+  TEST_CAP_MS,
+);
+
+/** The descriptor's fdflags, as `fd_fdstat_get` reports them. */
+function fdflags(lane: KernelLane, fd: number): number {
+  expect(lane.call("fd_fdstat_get", fd, FDSTAT)).toBe(SUCCESS);
+  return new DataView(lane.memory.buffer).getUint16(FDSTAT + 2, true);
+}
+
+async function eventuallyLength(list: readonly unknown[], length: number): Promise<void> {
+  const deadline = Date.now() + TEST_CAP_MS / 2;
+  while (list.length < length && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  expect(list).toHaveLength(length);
+}
+
+test(
+  "truncating a FIFO by name never opens it",
+  async () => {
+    await withRelayLanes(
+      async ({ mkfifo, truncate, createdFifos }) => {
+        expect(mkfifo("p")).toBe(SUCCESS);
+        // With no reader a writer open would park or fail ENXIO; truncate answers at once.
+        expect(truncate("p", 0n)).toBe(EINVAL);
+        expect(createdFifos).toHaveLength(0);
+      },
+      { fifos: true },
+    );
+  },
+  TEST_CAP_MS,
+);
+
+test(
+  "exact spawn and exec refuse a FIFO end with NOTSUP until it closes",
+  async () => {
+    await withRelayLanes(
+      async ({ a, b, mkfifo }) => {
+        // A's stdio are host streams B could not export either: only the FIFO end is left.
+        for (const fd of [0, 1, 2]) expect(a.call("fd_close", fd)).toBe(SUCCESS);
+        expect(mkfifo("p")).toBe(SUCCESS);
+        const both = await b.run<OpenResult>(RelayLaneOp.OPEN, 0, {
+          text: "p",
+          rights: READ | WRITE,
+        });
+        expect(both.errno).toBe(SUCCESS);
+        const refused = { errno: ENOTSUP, posted: 0 } satisfies ProcessAttempt;
+        expect(await b.run<ProcessAttempt>(RelayLaneOp.SPAWN, both.fd)).toEqual(refused);
+        expect(await b.run<ProcessAttempt>(RelayLaneOp.EXEC, both.fd)).toEqual(refused);
+        expect(await b.run(RelayLaneOp.CLOSE, both.fd)).toEqual({ errno: SUCCESS });
+        expect((await b.run<ProcessAttempt>(RelayLaneOp.SPAWN, both.fd)).errno).toBe(SUCCESS);
+      },
+      { fifos: true },
+    );
+  },
+  TEST_CAP_MS,
+);

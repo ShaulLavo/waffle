@@ -1,4 +1,5 @@
-import { SharedPipe, type PipeSharedHandle } from "../pipes.js";
+import { type PipeSharedHandle } from "../pipes.js";
+import { SharedPipe } from "../pipe/shared-pipe.js";
 
 /**
  * The process owner's view of one root's pipes, keyed by pipe id and fed by the page's

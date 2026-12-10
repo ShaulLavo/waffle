@@ -240,10 +240,14 @@ export class ProcessImages {
 
   readonly #directories = new MappedDirectories();
   /** The pipes the fs kernel maps, counted as mappers of their roots' directories. */
-  readonly kernelPipes = new KernelMappedPipes(this.#directories, (rootPid) => {
-    const root = this.owners.rootDirectories.transportFor(rootPid);
-    return root && workerProcessDirectoryId(root);
-  });
+  readonly kernelPipes = new KernelMappedPipes(
+    this.#directories,
+    (rootPid) => {
+      const root = this.owners.rootDirectories.transportFor(rootPid);
+      return root && workerProcessDirectoryId(root);
+    },
+    (rootPid) => this.owners.rootDirectories.registryFor(rootPid),
+  );
   readonly #lifetimes: HeldLifetimes;
 
   allocateLifetime(directory: SharedArrayBuffer, pid: number): SharedArrayBuffer {

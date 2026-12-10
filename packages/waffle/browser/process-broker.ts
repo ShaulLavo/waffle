@@ -439,7 +439,13 @@ export class BrowserProcessBroker {
     // Before any process lane attaches: every pipe end a process installs hands its ring over.
     options.filesystem
       .serveKernelEndpoints(
-        kernelEndpointServer(this.served, this.images.kernelPipes, (error) => this.report(error)),
+        kernelEndpointServer(
+          this.served,
+          this.images.kernelPipes,
+          this.pipes,
+          (context) => this.images.rootPidForContextKey(context),
+          (error) => this.report(error),
+        ),
       )
       .catch((error: unknown) => this.report(error));
     this.controllers = new ProcessControllers(
@@ -614,6 +620,8 @@ export class BrowserProcessBroker {
       this.rootDirectories.forgetTransport(pid);
       this.terminalOutputs.retire(pid);
       this.served.cursors.rootRetired(pid);
+      // Before the registry lookup ends: the holder row keeps the registry it was enrolled in.
+      this.images.kernelPipes.rootRetired(pid);
       this.rootDirectories.forgetRegistry(pid);
       this.releaseAcquiredProcess(pid);
       try {

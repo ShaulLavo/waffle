@@ -18,6 +18,8 @@ export interface EndpointRelay {
   tryRead(slot: RelaySlot, chunks: readonly Uint8Array[]): number;
   tryWrite(slot: RelaySlot, chunks: readonly Uint8Array[]): number;
   readiness(slot: RelaySlot): Readiness;
+  /** Whether the slot's kernel description is nonblocking (`O_NONBLOCK`). */
+  nonBlocking(slot: RelaySlot): boolean;
   /** Advance a synthetic file's offset past up to `requested` bytes: the claimed span's start. */
   claim(slot: RelaySlot, requested: number): number;
   seek(slot: RelaySlot, delta: bigint, whence: number): bigint | number;

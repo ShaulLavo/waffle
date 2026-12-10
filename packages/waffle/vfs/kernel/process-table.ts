@@ -17,6 +17,7 @@ import {
 } from "../types.js";
 import {
   CanonicalOfd,
+  allocateDescriptionId,
   FD_RIGHT_STAT,
   MAX_OPEN_FDS_PER_PROCESS,
   ProcessFdTable,
@@ -24,6 +25,7 @@ import {
   type LastRefDrop,
   OfdResourceKind,
 } from "./ofd.js";
+import { FifoTable, type FifoPipes } from "./fifo.js";
 import type { PipeRingHooks } from "./pipe-ring-holds.js";
 import type { PinWordRegistry, SharedSlotTableWriter } from "./slot-table.js";
 import {
@@ -103,6 +105,8 @@ export interface KernelProcessTableOptions {
   readonly onContextRetired?: (context: number) => void;
   /** Hold the pipe-end rings lanes hand over (`PipeRingHolds`). */
   readonly pipeRings?: PipeRingHooks;
+  /** Where FIFO pipes come from, once a page serves them. */
+  readonly fifoPipes?: () => FifoPipes | undefined;
 }
 
 /** Ordered `posix_spawn` file action applied to a staged successor context (I6). */
@@ -270,6 +274,8 @@ export class KernelProcessTable {
     | undefined;
   private readonly onContextRetired: ((context: number) => void) | undefined;
   private readonly pipeRings: PipeRingHooks | undefined;
+  /** The FIFOs open now, across every process. */
+  readonly fifos: FifoTable;
   private nextIncarnation = 1n;
   private nextGeneration = 1n;
 
@@ -281,6 +287,8 @@ export class KernelProcessTable {
     this.onLastFdClosed = options?.onLastFdClosed;
     this.onLastRef = options?.onLastRef;
     this.pipeRings = options?.pipeRings;
+    const fifoPipes = options?.fifoPipes;
+    this.fifos = new FifoTable(() => fifoPipes?.(), allocateDescriptionId);
     this.onContextInherited = options?.onContextInherited;
     this.onContextRetired = options?.onContextRetired;
   }

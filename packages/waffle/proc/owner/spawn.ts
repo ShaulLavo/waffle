@@ -29,8 +29,8 @@ import type {
   PipePublicationRegistry,
   PipePublicationRegistryHandle,
   PipeReservation,
-  SharedPipe,
 } from "../pipes.js";
+import type { SharedPipe } from "../pipe/shared-pipe.js";
 import { copyThreadSignalDispositions, type SpawnSignalInit } from "../signals.js";
 import { spawnError } from "../start-failure.js";
 import {

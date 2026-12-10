@@ -77,6 +77,19 @@ export class VfsError extends Error {
   }
 }
 
+/**
+ * The endpoint relay a process adopts relayed slots through did not load. Without it a FIFO end or
+ * another lane's pipe end would bind as an unusable endpoint, so the process does not start.
+ */
+class EndpointRelayLoadError extends Error {
+  constructor(cause: unknown) {
+    super("The endpoint relay failed to load, so the process cannot adopt relayed descriptors", {
+      cause,
+    });
+    this.name = "EndpointRelayLoadError";
+  }
+}
+
 export class FileSizeLimitError extends Error {
   override readonly name = "FileSizeLimitError";
   readonly code = "FILE_SIZE_LIMIT_EXCEEDED" as const;
@@ -563,13 +576,21 @@ export class VfsRuntimeClient extends VfsWasiFileSystem {
   }
 
   /**
-   * Serve the endpoints `table` adopts from another realm through the kernel, over this lane
-   * (`ENDPOINT_IO`): pipe ends, waiting under `wait`, and synthetic files. The relay loads on this
-   * call, so a lane that never needs it never loads it.
+   * Load the relay for the endpoints a table adopts from another realm through the kernel, over
+   * this lane (`ENDPOINT_IO`), and return its installer: pipe ends (FIFO ends among them), waiting
+   * under `wait`, and synthetic files. A process Worker starts the load first thing in its
+   * bootstrap and installs before it adopts any slot.
    */
-  async installRelayedEndpoints(...install: RelayedEndpointInstall): Promise<void> {
-    const { installRelayedEndpoints } = await import("./wasi/relayed-endpoints.js");
-    installRelayedEndpoints(this.client, this.descriptorControl, this.machineId, ...install);
+  async relayedEndpoints(): Promise<(...install: RelayedEndpointInstall) => void> {
+    let loaded: typeof import("./wasi/relayed-endpoints.js");
+    try {
+      loaded = await import("./wasi/relayed-endpoints.js");
+    } catch (cause) {
+      throw new EndpointRelayLoadError(cause);
+    }
+    const { installRelayedEndpoints } = loaded;
+    return (...install) =>
+      installRelayedEndpoints(this.client, this.descriptorControl, this.machineId, ...install);
   }
 
   dispose(): void {

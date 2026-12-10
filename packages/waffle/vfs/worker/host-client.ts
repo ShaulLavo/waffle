@@ -451,9 +451,14 @@ export class VfsWorkerHostClient {
    */
   private pipeRingEvent(data: PipeRingEvent): void {
     if (data.type === PipeRingEventType.REQUEST) {
-      this.inPipeOrder(data.pipeId, () =>
-        this.answerPipeRing(data.pipeId, data.installer, data.reply),
+      const { pipeId, installer, reply } = data;
+      this.inPipeOrder(pipeId, () =>
+        this.answerPipeRing(reply, (server) => server.map(pipeId, installer)),
       );
+      return;
+    }
+    if (data.type === PipeRingEventType.CREATE) {
+      void this.answerPipeRing(data.reply, (server) => server.create(data.opener));
       return;
     }
     const server = this.endpointServer;
@@ -499,18 +504,20 @@ export class VfsWorkerHostClient {
   }
 
   /**
-   * Answer the kernel's map of pipe `pipeId`, an end of which a lane of fs context `installer`
-   * installed. A pipe the page cannot map answers `undefined`, and a release that needed it comes
-   * back as a `PipeRingEventType.FAULT`.
+   * Answer the kernel's map of a pipe, or its request for a new FIFO pipe. A pipe the page cannot
+   * map or create answers `undefined`, and a release that needed it comes back as a
+   * `PipeRingEventType.FAULT`.
    */
   private async answerPipeRing(
-    pipeId: string,
-    installer: number,
     reply: MessagePort,
+    answer: (
+      server: KernelEndpointServer,
+    ) => PipeSharedHandle | undefined | Promise<PipeSharedHandle | undefined>,
   ): Promise<void> {
     let handle: PipeSharedHandle | undefined;
+    const server = this.endpointServer;
     try {
-      handle = await this.endpointServer?.map(pipeId, installer);
+      if (server) handle = await answer(server);
     } catch {
       // The server's owner reports its own failures; the kernel still gets its answer.
     }
@@ -1577,6 +1584,11 @@ export interface KernelEndpointServer {
    * it, attached it; held for the kernel until `unmap`. `undefined` once nothing will serve it.
    */
   map(pipeId: string, installer: number): Promise<PipeSharedHandle | undefined>;
+  /**
+   * A new FIFO pipe for an opener in fs context `opener`, held for the kernel until `unmap`, under
+   * the kernel FIFO holder row of that context's root; `undefined` when the root is not adopted.
+   */
+  create(opener: number): PipeSharedHandle | undefined;
   /** The kernel no longer maps pipe `pipeId`. */
   unmap(pipeId: string): void;
   /** The kernel could not release a ring reference it held, so the reference leaked. */

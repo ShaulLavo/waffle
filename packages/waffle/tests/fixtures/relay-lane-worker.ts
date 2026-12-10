@@ -21,6 +21,7 @@ import { endpointRelayClient } from "../../vfs/wasi/endpoint-relay-client.js";
 import { createKernelLane, type KernelLane } from "./kernel-lane.js";
 import {
   filestatLane,
+  openLane,
   relayLanePreview1,
   seekLane,
   tellLane,
@@ -203,6 +204,8 @@ function run(target: KernelLane, request: RelayLaneRequest): unknown {
       return tellLane(target, request.fd);
     case RelayLaneOp.FILESTAT:
       return filestatLane(target, request.fd);
+    case RelayLaneOp.OPEN:
+      return openLane(target, request.text ?? "", request);
   }
 }
 
@@ -221,7 +224,7 @@ async function start(data: Start): Promise<void> {
     doorbell() {},
   });
   installRuntimeTerminals(lane.wasi.descriptors, output);
-  await lane.fs.installRelayedEndpoints(lane.wasi.descriptors, {
+  (await lane.fs.relayedEndpoints())(lane.wasi.descriptors, {
     wake: new Int32Array(data.wake),
     // A stopped job parks here until it continues, as a guest's stop check does.
     checkActive() {

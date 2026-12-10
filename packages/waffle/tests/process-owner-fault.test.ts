@@ -23,12 +23,8 @@ import { OwnerControlType, OwnerPageType } from "../proc/owner/message-types.js"
 import { encodeOwnerRequest } from "../proc/owner/request-codec.js";
 import type { OwnerControlMessage, OwnerPageMessage } from "../proc/owner/service.js";
 import type { OwnerSpawnStep } from "../proc/owner/spawn.js";
-import {
-  PipeController,
-  PipePublicationRegistry,
-  pipeSharedHandle,
-  type PipeSharedHandle,
-} from "../proc/pipes.js";
+import { PipeController, PipePublicationRegistry, type PipeSharedHandle } from "../proc/pipes.js";
+import { pipeSharedHandle } from "../proc/pipe/shared-pipe.js";
 import { ExecutableRegistry } from "../proc/registry.js";
 import { ProcessTable } from "../proc/table.js";
 import type { ChildExitEvent, ProcessContext } from "../proc/types.js";

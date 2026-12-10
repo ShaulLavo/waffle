@@ -1,5 +1,5 @@
 import { Errno, VfsErrnoError } from "../errno.js";
-import type { ProcessFdTable } from "../kernel/ofd.js";
+import type { CanonicalOfd, ProcessFdTable } from "../kernel/ofd.js";
 import { OfdResourceKind } from "../kernel/ofd-resource-kind.js";
 import {
   RIGHT_FD_READ,
@@ -12,7 +12,9 @@ import { syntheticFileFromCode, syntheticFileLength } from "../../core/synthetic
 import { objectFreeze } from "../../proc/intrinsics/core.ts";
 import type { CursorRelayTarget } from "../worker/cursor-relay.js";
 import type { PipeRelayTarget, RelayReply } from "../worker/pipe-ring-relay.js";
-import { EndpointIoOp } from "./lane-layout.js";
+import { EndpointIoOp, EndpointReadiness } from "./lane-layout.js";
+import { PipeDirection } from "../../core/slot-kind.js";
+import type { FifoEnd } from "../kernel/fifo.js";
 
 /** What a relayed operation reaches: a held pipe end's ring, or a synthetic file's cursor. */
 export const RelayTargetKind = objectFreeze({ PIPE: "pipe", CURSOR: "cursor" } as const);
@@ -71,6 +73,8 @@ export async function serveEndpointIo(
   const access = relayRight(request.flags);
   const cursor = fds.heldCursor(fd, incarnation, access.right, access.anyOf);
   if (cursor) return serveCursorIo(cursor, relay, request, payload, reply);
+  const fifo = fds.heldFifo(fd, incarnation, access.right);
+  if (fifo) return serveFifoIo(fifo, relay, request, payload, reply);
   const held = fds.heldRing(fd, incarnation, access.right);
   return servePipeIo(held, relay, request, payload, reply);
 }
@@ -122,5 +126,64 @@ async function servePipeIo(
     return await server.serve(target, request.flags, payload, request.arg1, reply);
   } finally {
     await held.ofd.unpinIo();
+  }
+}
+
+/** The direction a relayed operation on a FIFO end moves bytes in; a poll looks both ways. */
+function fifoDirections(op: number): readonly PipeDirection[] {
+  if (op === EndpointIoOp.READ) return [PipeDirection.READ];
+  if (op === EndpointIoOp.WRITE) return [PipeDirection.WRITE];
+  if (op === EndpointIoOp.POLL) return [PipeDirection.READ, PipeDirection.WRITE];
+  throw new VfsErrnoError(Errno.EINVAL, `A FIFO end does not serve relay op ${op}`);
+}
+
+/**
+ * A FIFO end's operations go to the ring of the direction they move bytes in, on the pipe its node
+ * adopted. A poll of an `O_RDWR` end reads its read ring and adds the write ring's writability; a
+ * nonblocking reader that opened alone sees no hangup until a writer arrives.
+ */
+async function serveFifoIo(
+  held: { readonly ofd: CanonicalOfd; readonly fifo: FifoEnd },
+  relay: (() => Promise<EndpointRelayServer>) | undefined,
+  request: EndpointIoRequest,
+  payload: Uint8Array,
+  reply: Uint8Array,
+): Promise<RelayReply> {
+  if (!relay) throw unrelayed();
+  const { ofd, fifo } = held;
+  const directions = fifoDirections(request.flags).filter(
+    (direction) => fifo.ring(direction) !== undefined,
+  );
+  if (directions.length === 0) {
+    throw new VfsErrnoError(Errno.EBADF, "The FIFO end cannot move that way");
+  }
+  ofd.pinIo();
+  try {
+    const server = await relay();
+    const serve = (direction: PipeDirection) =>
+      server.serve(
+        {
+          kind: RelayTargetKind.PIPE,
+          ring: fifo.ring(direction)!,
+          direction,
+          descriptionId: fifo.mappingUser,
+          adopted: true,
+        },
+        request.flags,
+        payload,
+        request.arg1,
+        reply,
+      );
+    const first = await serve(directions[0]!);
+    if (request.flags !== EndpointIoOp.POLL) return first;
+    let res = first.res;
+    if (directions.length > 1) {
+      const written = await serve(directions[1]!);
+      res |= written.res & BigInt(EndpointReadiness.WRITABLE);
+    }
+    if (fifo.hidesHangup()) res &= ~BigInt(EndpointReadiness.HANGUP);
+    return { res, replyBytes: 0 };
+  } finally {
+    await ofd.unpinIo();
   }
 }

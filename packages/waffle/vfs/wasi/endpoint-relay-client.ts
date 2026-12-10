@@ -3,10 +3,12 @@ import type { DescriptorControl } from "../../core/filesystem.js";
 import type { EndpointRelay, RelaySlot } from "../../core/relay/endpoint.js";
 import type { VfsGuestClient } from "../transport/guest-client.js";
 import { Errno } from "../errno.js";
+import { STATUS_FLAG_NONBLOCK } from "../kernel/slot-table.js";
 import {
   ENDPOINT_POLL_NBYTES_SHIFT,
   EndpointIoOp,
   EndpointReadiness,
+  FcntlFdCmd,
   LANE_PAYLOAD_BYTES,
   VfsOpcode,
 } from "../transport/lane-layout.js";
@@ -103,6 +105,18 @@ export function endpointRelayClient(
         hangup: (bits & EndpointReadiness.HANGUP) !== 0,
         nbytes: Number(reply.res >> ENDPOINT_POLL_NBYTES_SHIFT),
       };
+    },
+    nonBlocking(slot) {
+      // The shared slot table publishes the description's flags; a lane without one asks.
+      const live = client.readSlot(slot.fd);
+      if (live) return live.slotIncarnation === slot.incarnation && live.nonBlock;
+      try {
+        const flags = client.fcntlFdSync(slot.fd, FcntlFdCmd.F_GETFL, 0n, slot.incarnation);
+        return (Number(flags) & STATUS_FLAG_NONBLOCK) !== 0;
+      } catch {
+        // The transfer names the slot too, and fails as the slot does.
+        return false;
+      }
     },
     claim(slot, requested) {
       return result(invoke(EndpointIoOp.READ, slot, requested));

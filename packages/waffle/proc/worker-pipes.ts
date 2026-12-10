@@ -17,13 +17,13 @@ import {
   attachPipeController,
   attachPipeEndpoint,
   attachPipePublicationRegistry,
-  pipeSharedHandle,
   type PipeEndpointHandle,
   type PipeOptions,
   type PipePublicationRegistryHandle,
   type PipeReservation,
   type PipeSharedHandle,
 } from "./pipes.js";
+import { pipeSharedHandle } from "./pipe/shared-pipe.js";
 import { TtyEndpoint, type TtyEndpointTransport } from "./tty/endpoint.js";
 import { TtyRole } from "./tty/table.js";
 import {
@@ -323,6 +323,8 @@ interface AttachedPipe {
   readonly controller: PipeController;
   /** The authenticated root the first attach named, if any. */
   readonly root?: number;
+  /** Made for the fs kernel's FIFO holder: no process owner's pipe directory mirrors it. */
+  readonly kernel?: true;
 }
 /** One controller per pipe, identified across structured-cloned SAB wrappers by its stable id. */
 export class WorkerPipeBroker {
@@ -371,6 +373,40 @@ export class WorkerPipeBroker {
     const controller = this.pipe(reservation).controller;
     const lifetime = (this.options.allocateShared ?? allocatePipeBuffer)(4);
     return controller.bind(reservation, lifetime, fdflags).handle();
+  }
+  /**
+   * A new pipe for the fs kernel's FIFO holder, charged to root `root` and enrolled in `registry`,
+   * the root's pipe registry. No process holds an end: the kernel reserves every end under the
+   * holder pid, and no process owner reserves on it. Writers may come back after the last one
+   * closed, so its relay restarts a held reader's delivery.
+   */
+  createKernelPipe(root: number, registry: PipePublicationRegistry): PipeSharedHandle {
+    if (this.disposed) throw new Error("worker pipe broker is disposed");
+    let controller: PipeController | undefined = undefined;
+    controller = new PipeController({
+      registry,
+      reopenable: true,
+      relay: "manual",
+      allocateShared: this.options.allocateShared,
+      relayYield: this.options.relayYield,
+      onClosed: () => {
+        if (controller) this.retire(id, controller);
+      },
+    });
+    const id = controller.sharedHandle().id;
+    this.controllers.set(id, { controller, root, kernel: true });
+    if (this.options.relay !== "manual") controller.startRelay();
+    return controller.sharedHandle();
+  }
+  /**
+   * The kernel let go of kernel pipe `id`. A pipe no end was ever admitted to never retires idle,
+   * so it is disposed here; one that closed has retired already.
+   */
+  releaseKernelPipe(id: string): void {
+    const attached = this.controllers.get(id);
+    if (!attached?.kernel) return;
+    attached.controller.dispose();
+    this.retire(id, attached.controller);
   }
   /** The root pipe `id` was attached for, if any. */
   rootOf(id: string): number | undefined {
@@ -423,7 +459,8 @@ export class WorkerPipeBroker {
     if (!controller.closed || attached?.controller !== controller) return;
     this.controllers.delete(id);
     controller.dispose();
-    if (attached.root !== undefined) this.options.forward?.retire(attached.root, id);
+    if (attached.root !== undefined && !attached.kernel)
+      this.options.forward?.retire(attached.root, id);
   }
   /** Embeddings stop their task's consumers first. Disposing a shared pipe while a background
    * descendant still uses it would revoke that independent process's endpoints as well.

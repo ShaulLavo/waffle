@@ -1,4 +1,5 @@
 import type { PipeSharedHandle } from "../../proc/pipes.js";
+import type { FifoPipe, FifoPipes } from "../kernel/fifo.js";
 import type { PipeEndRetirement, PipeRingHooks } from "../kernel/pipe-ring-holds.js";
 import type { PipeRingRelay, PipeRingSource } from "./pipe-ring-relay.js";
 import { askPage } from "./page-request.js";
@@ -37,6 +38,33 @@ export class KernelPipeRings implements PipeRingHooks {
 
   ended(descriptionId: bigint): void {
     this.loaded?.ended(descriptionId);
+  }
+
+  /** Where FIFO pipes come from, once the page serves its pipes. */
+  fifoPipes(): FifoPipes | undefined {
+    return this.holdsRings() ? this.fifos : undefined;
+  }
+
+  private readonly fifos: FifoPipes = {
+    create: (opener, user) => this.createFifo(opener, user),
+    releaseHeld: async (user, reservation, unpinned) =>
+      (await this.server()).releaseHeld(user, reservation, unpinned),
+    ended: (user) => this.ended(user),
+    fault: (error) => this.fault(error),
+  };
+
+  /**
+   * A new FIFO pipe from the page, mapped for `user` alone. The relay loads first, so a pipe the
+   * page made and charged is always adopted, and ending `user` returns it.
+   */
+  private async createFifo(opener: number, user: bigint): Promise<FifoPipe | undefined> {
+    const relay = await this.server();
+    const handle = await askPage<PipeSharedHandle>(this.emit(), this.active(), (reply) => ({
+      type: PipeRingEventType.CREATE,
+      opener,
+      reply,
+    }));
+    return handle && relay.adoptFifo(handle, user);
   }
 
   /** The relay, loaded on first use. */

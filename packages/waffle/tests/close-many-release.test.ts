@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
 import { EAGAIN } from "../core/control/errno.js";
 import { PipeDirection } from "../core/slot-kind.js";
-import { PipeController, SharedPipe } from "../proc/pipes.js";
+import { PipeController } from "../proc/pipes.js";
+import { SharedPipe } from "../proc/pipe/shared-pipe.js";
 import type { KernelProcessTable } from "../vfs/kernel/index.js";
 import {
   PipeRingHolds,

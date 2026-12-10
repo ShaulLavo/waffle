@@ -98,7 +98,7 @@ test(
   async () => {
     await withRelayLanes(async ({ a, b, wake }) => {
       // A adopts B's dup as every lane of a process does: through the kernel's relay.
-      await a.fs.installRelayedEndpoints(a.wasi.descriptors, {
+      (await a.fs.relayedEndpoints())(a.wasi.descriptors, {
         wake,
         checkActive() {},
         interrupted: () => false,

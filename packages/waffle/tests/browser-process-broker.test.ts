@@ -63,10 +63,9 @@ import {
   PipeEndpoint,
   PipeErrno,
   PipePublicationRegistry,
-  pipeSharedHandle,
-  SharedPipe,
   type PipeReservation,
 } from "../proc/pipes.js";
+import { pipeSharedHandle, SharedPipe } from "../proc/pipe/shared-pipe.js";
 import { claimBootstrap } from "../core/control/bootstrap-claim.ts";
 import { WorkerPipeHost, type WorkerPipeBroker } from "../proc/worker-pipes.js";
 

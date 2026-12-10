@@ -169,6 +169,11 @@ export interface OpenOptions {
   readonly noFollow?: boolean;
   readonly directory?: boolean;
   readonly mode?: number;
+  /**
+   * The caller opens a FIFO end through the kernel's FIFO table: a FIFO target then opens as the
+   * node's retained inode, and `VfsOpenFile.fifo` says so. Without it every FIFO target is refused.
+   */
+  readonly fifo?: boolean;
 }
 
 export interface LockRequest {

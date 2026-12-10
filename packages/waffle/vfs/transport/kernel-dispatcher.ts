@@ -89,7 +89,7 @@ import {
 } from "./lane-layout.js";
 import type { LaneSupervisor } from "./supervisor.js";
 import { NodeKinds } from "../../core/node-kinds.js";
-import { OfdResourceKind } from "../kernel/ofd.js";
+import { OfdResourceKind, type CanonicalOfdResource } from "../kernel/ofd.js";
 import type { PipeRingRelease } from "../kernel/pipe-ring-holds.js";
 import { ReleaseHandover } from "./release-handover.js";
 
@@ -130,6 +130,13 @@ const AUTHORITY_CONTEXT = -1;
 export const DOORBELL_RECHECK_MS = 250;
 
 type FrameSendOutcome = "acked_continue" | "acked_stop" | "retracted";
+
+/** The inode a description stats as: its file, or a FIFO end's FIFO, which its node retains. */
+function statedFile(resource: CanonicalOfdResource): VfsOpenFile | undefined {
+  if (resource.kind === OfdResourceKind.VFS) return resource.file;
+  if (resource.kind === OfdResourceKind.PIPE_END) return resource.fifo?.node.inode;
+  return undefined;
+}
 
 /**
  * Event-driven kernel-side syscall dispatcher (Spec Section 10).
@@ -961,7 +968,7 @@ export class VfsKernelDispatcher {
         );
         const handled =
           (await dispatchPhase2Op(host, state.context, req, signal)) ||
-          (await dispatchPhase3Op(host, state.context, req)) ||
+          (await dispatchPhase3Op(host, state.context, req, signal)) ||
           (await dispatchWasiOp(host, state.context, req)) ||
           (await dispatchWasiExtOp(host, this.wasiExt, state.view.ctrl, state.context, req));
         if (!handled) {
@@ -984,7 +991,8 @@ export class VfsKernelDispatcher {
 
   private async handleFstat(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
     const entry = this.requireFdEntry(state.context, Number(req.arg0), FD_RIGHT_STAT);
-    if (entry.ofd.resource.kind !== OfdResourceKind.VFS) {
+    const file = statedFile(entry.ofd.resource);
+    if (file === undefined) {
       const kind: PathStat["kind"] =
         entry.ofd.resource.kind === OfdResourceKind.SOCKET_END ? NodeKinds.SOCKET : NodeKinds.FIFO;
       const mode = 0o600;
@@ -1009,7 +1017,7 @@ export class VfsKernelDispatcher {
     }
     entry.ofd.pinIo();
     try {
-      const istat = await entry.ofd.resource.file.stat();
+      const istat = await file.stat();
       if (!this.canAdmit(state)) return;
       const stat: PathStat = { ...istat, version: { ...istat.version, entry: "" } };
       this.finishOk(state, 0n, encodePathStat(stat, state.view.payload));

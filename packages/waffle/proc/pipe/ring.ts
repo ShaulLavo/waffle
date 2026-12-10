@@ -4,6 +4,7 @@ import {
   Uint8ArrayConstructor,
   Uint32ArrayConstructor,
   atomicsAdd,
+  atomicsAnd,
   atomicsCompareExchange,
   atomicsLoad,
   atomicsOr,
@@ -829,6 +830,23 @@ export class Ring {
   }
   freezeWriter(): void {
     this.freeze(0);
+  }
+  /**
+   * Clear the published cursor's STOP by one CAS from `stoppedAt`, the exact stopped word the
+   * caller found the ring empty against. The local copy behind a mapped cell follows the win.
+   */
+  restartWriter(stoppedAt: bigint): boolean {
+    const mapped = this.hold(0);
+    try {
+      if (mapped === RETIRED) return false;
+      const cursor = this.cursor(0, mapped);
+      if (atomicsCompareExchange(cursor, 0, stoppedAt, stoppedAt & ~STOP) !== stoppedAt)
+        return false;
+      if (mapped > 0) atomicsAnd(this.localPublished, 0, ~STOP);
+      return true;
+    } finally {
+      this.drop(mapped);
+    }
   }
   freezeReader(): void {
     this.freeze(1);

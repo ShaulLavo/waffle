@@ -54,6 +54,11 @@ export interface VfsOpenFile {
   readonly access: OpenOptions["access"];
   /** Whether the description names a directory (fixed for the inode's lifetime). */
   readonly directory: boolean;
+  /**
+   * The description is a FIFO's retained inode, opened with `OpenOptions.fifo`: it moves no data,
+   * and the kernel's FIFO table owns it.
+   */
+  readonly fifo: boolean;
   readonly append: boolean;
   readonly syncOnWrite: boolean;
   setAppend(value: boolean): void;
@@ -142,6 +147,7 @@ export interface SharedOfdState {
   readonly inode: InodeId;
   readonly access: OpenOptions["access"];
   readonly directory: boolean;
+  readonly fifo: boolean;
   append: boolean;
   readonly syncOnWrite: boolean;
   offset: bigint;
@@ -272,6 +278,7 @@ export function createOpenFileHandle(
     inode: shared.inode,
     access: shared.access,
     directory: shared.directory,
+    fifo: shared.fifo,
     get append(): boolean {
       return shared.append;
     },

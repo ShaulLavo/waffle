@@ -64,7 +64,8 @@ import {
 } from "../proc/tty/endpoint.js";
 import { allocateTtyTable, TtyIoctl, TtyTableView } from "../proc/tty/table.js";
 import { PipePublicationRegistry } from "../proc/pipe/registry.js";
-import { PipeController, pipeSharedHandle } from "../proc/pipes.js";
+import { PipeController } from "../proc/pipes.js";
+import { pipeSharedHandle } from "../proc/pipe/shared-pipe.js";
 import { ExecutableNotRunnable, ExecutableRegistry } from "../proc/registry.js";
 import { ProcessSupervisor } from "../proc/supervisor.js";
 import { ProcessTable } from "../proc/table.js";
@@ -4304,6 +4305,7 @@ describe("S1c Round 4 & Round 5 review coverage (ordered alias export, deferred 
           grant: { base: WASI_GRANT_ALL, inheriting: WASI_GRANT_ALL },
           relay: false,
           directoryWake: false,
+          kernelStatus: false,
           directory: true,
           append: false,
         },

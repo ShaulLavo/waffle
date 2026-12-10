@@ -755,6 +755,7 @@ export const PipeRingEventType = objectFreeze({
   REQUEST: "pipe-ring-request",
   RELEASED: "pipe-ring-released",
   FAULT: "pipe-ring-fault",
+  CREATE: "pipe-ring-create",
 } as const);
 type PipeRingEventType = (typeof PipeRingEventType)[keyof typeof PipeRingEventType];
 
@@ -776,6 +777,18 @@ interface HostPipeRingRequestNotification {
 interface HostPipeRingReleasedNotification {
   readonly type: typeof PipeRingEventType.RELEASED;
   readonly pipeId: string;
+}
+
+/**
+ * The kernel needs a new FIFO pipe for an opener in fs context `opener`. The page creates it under
+ * the kernel FIFO holder row of that context's root, charges it to the root's process directory,
+ * and answers its `PipeSharedHandle` on `reply`, or `undefined` when the root is not adopted. The
+ * kernel maps the pipe from then until `RELEASED`.
+ */
+interface HostPipeRingCreateNotification {
+  readonly type: typeof PipeRingEventType.CREATE;
+  readonly opener: number;
+  readonly reply: MessagePort;
 }
 
 /** The kernel could not release a pipe ring reference it holds; the page reports it. */
@@ -827,6 +840,7 @@ export type KernelWorkerNotification =
   | HostPipeRingRequestNotification
   | HostPipeRingReleasedNotification
   | HostPipeRingFaultNotification
+  | HostPipeRingCreateNotification
   | HostCursorRequestNotification
   | HostCursorReleasedNotification
   | HostWatchWakeNotification;

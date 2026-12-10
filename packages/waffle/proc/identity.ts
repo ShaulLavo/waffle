@@ -9,6 +9,15 @@ import {
 import { ProcessError, ProcessErrno } from "./types.ts";
 /** Word indexes of the two counters. */
 const ProcessIdentityCounter = objectFreeze({ PID: 0, JOB: 1 } as const);
+/** The largest identity either namespace issues. */
+const LAST_IDENTITY = 0x7fffffff;
+/**
+ * The pid the fs kernel holds every FIFO pipe under: one registry row per root, never a process.
+ * Pipes take no larger pid, so the allocator stops below it and no root may claim it.
+ */
+export const KERNEL_FIFO_HOLDER_PID = LAST_IDENTITY;
+/** The largest identity each namespace issues: pids stop below the kernel FIFO holder. */
+const LAST_ISSUED = objectFreeze([KERNEL_FIFO_HOLDER_PID - 1, LAST_IDENTITY] as const);
 /** Two independent, monotonic namespaces shared by synchronous guest spawn stubs.
  * This module has no supervisor/worker imports, so a guest can reserve before proc loads.
  */
@@ -41,14 +50,14 @@ export class ProcessIdentityAllocator {
   private allocate(index: number): number {
     for (;;) {
       const current = atomicsLoad(this.counters, index);
-      if (current < 0 || current === 0x7fffffff)
+      if (current < 0 || current >= LAST_ISSUED[index]!)
         throw new ProcessError(ProcessErrno.AGAIN, "process identity namespace exhausted");
       if (atomicsCompareExchange(this.counters, index, current, current + 1) === current)
         return current + 1;
     }
   }
   private observe(index: number, id: number): void {
-    if (!Number.isInteger(id) || id <= 0 || id > 0x7fffffff)
+    if (!Number.isInteger(id) || id <= 0 || id > LAST_ISSUED[index]!)
       throw new RangeError("invalid process identity");
     for (;;) {
       const current = atomicsLoad(this.counters, index);

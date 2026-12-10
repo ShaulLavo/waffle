@@ -26,6 +26,8 @@ export const RelayLaneOp = {
   TELL: "tell",
   /** `fd_filestat_get`: the errno, the file type and the size. */
   FILESTAT: "filestat",
+  /** `path_open` of `text` under `/` with `oflags`, `rights` and `fdflags`: the errno and the fd. */
+  OPEN: "open",
 } as const;
 export type RelayLaneOpName = (typeof RelayLaneOp)[keyof typeof RelayLaneOp];
 
@@ -64,6 +66,15 @@ export interface RelayLaneRequest {
   readonly slot?: RelaySlotRef;
   readonly offset?: bigint;
   readonly whence?: number;
+  readonly oflags?: number;
+  readonly rights?: bigint;
+  readonly fdflags?: number;
+}
+
+/** What an `OPEN` returned. */
+export interface OpenResult {
+  readonly errno: number;
+  readonly fd: number;
 }
 
 /** What a `SEEK` or `TELL` returned. */
@@ -107,6 +118,8 @@ export function relayLanePreview1(): WebAssembly.Module {
     { name: "fd_write", parameters: ["i32", "i32", "i32", "i32"] },
     { name: "fd_close", parameters: ["i32"] },
     { name: "fd_fdstat_set_rights", parameters: ["i32", "i64", "i64"] },
+    { name: "fd_fdstat_get", parameters: ["i32", "i32"] },
+    { name: "fd_fdstat_set_flags", parameters: ["i32", "i32"] },
     { name: "poll_oneoff", parameters: ["i32", "i32", "i32", "i32"] },
     { name: "fd_seek", parameters: ["i32", "i64", "i32", "i32"] },
     { name: "fd_tell", parameters: ["i32", "i32"] },
@@ -120,6 +133,11 @@ export function relayLanePreview1(): WebAssembly.Module {
 
 /** Scratch the offset and filestat calls write into, past the read and poll buffers. */
 const OFFSET_OUT = 1536;
+const OPEN_OUT = 1784;
+const OPEN_PATH = 1792;
+/** The `/` preopen every relay test lane opens names under. */
+const ROOT_FD = 3;
+const LOOKUP_SYMLINK_FOLLOW = 1;
 const FILESTAT_OUT = 1600;
 const FILESTAT_FILETYPE = 16;
 const FILESTAT_SIZE = 32;
@@ -158,4 +176,32 @@ export function filestatLane(lane: CallingLane, fd: number): FilestatResult {
     filetype: errno === 0 ? view.getUint8(FILESTAT_OUT + FILESTAT_FILETYPE) : 0,
     size: errno === 0 ? view.getBigUint64(FILESTAT_OUT + FILESTAT_SIZE, true) : 0n,
   };
+}
+
+/** `path_open` of `path` under `/` on `lane`. */
+export function openLane(
+  lane: CallingLane,
+  path: string,
+  options: {
+    readonly oflags?: number;
+    readonly rights?: bigint;
+    readonly fdflags?: number;
+  } = {},
+): OpenResult {
+  const encoded = new TextEncoder().encode(path);
+  new Uint8Array(lane.memory.buffer).set(encoded, OPEN_PATH);
+  const errno = lane.call(
+    "path_open",
+    ROOT_FD,
+    LOOKUP_SYMLINK_FOLLOW,
+    OPEN_PATH,
+    encoded.length,
+    options.oflags ?? 0,
+    options.rights ?? 0n,
+    0n,
+    options.fdflags ?? 0,
+    OPEN_OUT,
+  );
+  const fd = errno === 0 ? new DataView(lane.memory.buffer).getUint32(OPEN_OUT, true) : -1;
+  return { errno, fd };
 }

@@ -150,6 +150,24 @@ Exec and spawn refuse a relayed end with `ENOTSUP`, since only the kernel reache
 its ring. Pipes a guest creates inside its own realm, which no page serves, hand the kernel no ring:
 their ends release themselves on close as before.
 
+A FIFO's ends are pipe ends the kernel itself holds. The kernel opens them in `vfs/kernel/fifo.ts`:
+the first open of a FIFO with no ends asks the page for a new pipe, charged to the opener's root,
+and every end of every process reserves on that pipe under one holder pid,
+`KERNEL_FIFO_HOLDER_PID` (`0x7fffffff`), which the process table never issues. The pipe's
+references are the FIFO's reader and writer counts, and the node keeps how many readers and
+writers have ever arrived. A blocking `O_RDONLY` waits until a writer arrives and a blocking
+`O_WRONLY` until a reader does; a reader or writer already open counts, and so does one parked on
+the other side, so an opener that arrives and leaves again still releases it. A signal interrupts
+the wait with `EINTR` unless the partner already arrived. `O_WRONLY | O_NONBLOCK` with no reader
+fails with `ENXIO` before any pipe is made, `O_RDONLY | O_NONBLOCK` opens alone and polls without a
+hangup until a writer arrives, and `O_RDWR` never waits. Every lane, the opener's included, reaches
+a FIFO end with `ENDPOINT_IO`. When the last end closes the pipe retires, and its unread bytes go
+with it: the next open makes a fresh pipe. A reader that stays open while writers come and go keeps
+reading each new writer's bytes after the earlier writer's end of file. Exec and spawn refuse a FIFO
+end with `ENOTSUP` for now, as they refuse any relayed end. Every other open path, such as
+`O_EMPTY_PATH`, a `posix_spawn` file action or the page's own file calls, refuses a FIFO with
+`ENOTSUP`.
+
 A synthetic `/etc` file has the same text in every Worker, so another lane builds it itself and
 shares only its open description's offset. The lane that opens the file posts the offset's 8-byte
 cell to the page on its image's attachment port, under a random id that the file's kernel slot

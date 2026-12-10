@@ -240,6 +240,7 @@ export class VfsKernelWorkerHost {
       onLastFdClosed,
       onLastRef,
       pipeRings: this.pipeRings,
+      fifoPipes: () => this.pipeRings.fifoPipes(),
       // A terminal table belongs to a context, so an exec predecessor's late retirement drops
       // only its own entry, never its successor's.
       onContextInherited: (sourceContext, childContext) => {

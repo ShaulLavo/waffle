@@ -1,9 +1,10 @@
 import { atomicsLoad, atomicsWait } from "../../proc/intrinsics/core.js";
 import { EAGAIN, EBADF, EINTR } from "../control/errno.js";
+import { FDFLAG_NONBLOCK } from "../fd-flags.js";
 import { markUnmappableEndpoint } from "../descriptor-adopt.js";
 import type { DescriptorTable, Readiness, Stream } from "../descriptors.js";
 import type { AdoptedSlot, FileHandle } from "../filesystem.js";
-import type { EndpointRelay } from "./endpoint.js";
+import type { EndpointRelay, RelaySlot } from "./endpoint.js";
 import { SlotKind } from "../slot-kind.js";
 
 /** How a relayed transfer blocks: on the same word, and under the same checks, as a local one. */
@@ -44,7 +45,9 @@ function relayedPipe(
   wait: RelayedPipeWait,
 ): Stream | undefined {
   if (!slot.relay) return undefined;
-  return endpoint(new RelayedPipe(slot.binding.handle, relay, wait, slot.directoryWake));
+  const handle = slot.binding.handle;
+  if (slot.kernelStatus) return endpoint(new RelayedFifo(handle, relay, wait, slot.directoryWake));
+  return endpoint(new RelayedPipe(handle, relay, wait, slot.directoryWake));
 }
 
 /** Only the kernel reaches the ring, so exec and spawn cannot carry the end yet. */
@@ -58,16 +61,16 @@ function endpoint(pipe: RelayedPipe): RelayedPipe {
  * names that slot, so the kernel authorizes it against the grant of the descriptor the guest
  * named. A view keeps no state of the pipe: the kernel's view of the ring is what the holding lane
  * sees. Its fdflags are not shared with the holder, so a blocking read stays a blocking read here
- * whatever the holder sets.
+ * whatever the holder sets. A FIFO end's are the kernel's (`RelayedFifo`).
  */
 class RelayedPipe implements Stream {
   readonly kind = "pipe" as const;
   constructor(
     readonly kernelHandle: FileHandle,
-    private readonly relay: EndpointRelay,
-    private readonly wait: RelayedPipeWait,
+    protected readonly relay: EndpointRelay,
+    protected readonly wait: RelayedPipeWait,
     /** The ring notifies `wait.wake`, the process directory's word, so a wait on it never misses. */
-    private readonly directoryWake: boolean,
+    protected readonly directoryWake: boolean,
   ) {}
   /**
    * The word a poll may sleep on with no timeout: the process directory's, only when the ring
@@ -80,12 +83,15 @@ class RelayedPipe implements Stream {
   withHandle(handle: FileHandle): Stream {
     return endpoint(new RelayedPipe(handle, this.relay, this.wait, this.directoryWake));
   }
+  protected slot(): RelaySlot | undefined {
+    return this.relay.slotOf(this.kernelHandle);
+  }
   tryRead(chunks: readonly Uint8Array[]): number {
-    const slot = this.relay.slotOf(this.kernelHandle);
+    const slot = this.slot();
     return slot ? this.relay.tryRead(slot, chunks) : -EBADF;
   }
   tryWrite(chunks: readonly Uint8Array[]): number {
-    const slot = this.relay.slotOf(this.kernelHandle);
+    const slot = this.slot();
     return slot ? this.relay.tryWrite(slot, chunks) : -EBADF;
   }
   read(chunks: readonly Uint8Array[]): number {
@@ -95,7 +101,7 @@ class RelayedPipe implements Stream {
     return this.block(() => this.tryWrite(chunks));
   }
   readiness(): Readiness {
-    const slot = this.relay.slotOf(this.kernelHandle);
+    const slot = this.slot();
     if (slot) return this.relay.readiness(slot);
     return { readable: false, writable: false, hangup: false, error: EBADF };
   }
@@ -109,5 +115,24 @@ class RelayedPipe implements Stream {
       if (this.directoryWake) atomicsWait(this.wait.wake, 0, observed);
       else atomicsWait(this.wait.wake, 0, observed, FOREIGN_WAKE_RECHECK_MS);
     }
+  }
+}
+
+/**
+ * A FIFO end's view. Only the kernel serves a FIFO end, to every lane, so its status flags are the
+ * kernel description's, shared by every descriptor of the description in every process: a read
+ * here takes `O_NONBLOCK` from it, and `fcntl(F_SETFL)` sets it there (`kernelHandle`). `fstat`
+ * reports the FIFO's inode, as the kernel's.
+ */
+class RelayedFifo extends RelayedPipe {
+  readonly fifo = true;
+  get fdflags(): number {
+    const slot = this.slot();
+    return slot && this.relay.nonBlocking(slot) ? FDFLAG_NONBLOCK : 0;
+  }
+  /** The kernel description holds the flags: `fd_fdstat_set_flags` set them there. */
+  set fdflags(_flags: number) {}
+  override withHandle(handle: FileHandle): Stream {
+    return endpoint(new RelayedFifo(handle, this.relay, this.wait, this.directoryWake));
   }
 }

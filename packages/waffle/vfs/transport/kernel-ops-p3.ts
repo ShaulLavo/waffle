@@ -20,6 +20,8 @@ import {
 } from "./slot-description.js";
 import { OpenAccess } from "../../core/open-access.js";
 import { OfdResourceKind, type FdSlotReservation } from "../kernel/ofd.js";
+import type { VfsOpenFile } from "../ofd.js";
+import { fifoInstallOptions, openFifoDescription } from "./kernel-fifo-open.js";
 
 const READDIR_HAS_MORE_BIT = 1n << 32n;
 
@@ -28,10 +30,11 @@ export async function dispatchPhase3Op(
   host: Phase2DispatchHost,
   context: number,
   req: Phase2OpRequest,
+  signal: AbortSignal,
 ): Promise<boolean> {
   switch (req.opcode) {
     case VfsOpcode.OPENAT:
-      await handleOpenAt(host, context, req);
+      await handleOpenAt(host, context, req, signal);
       return true;
     case VfsOpcode.READDIR_FD:
       await handleReaddirFd(host, context, req);
@@ -114,6 +117,7 @@ async function handleOpenAt(
   host: Phase2DispatchHost,
   context: number,
   request: Phase2OpRequest,
+  signal: AbortSignal,
 ): Promise<void> {
   const proc = host.processTable.requireProcess(context);
   const { req, grant } = takeGrantRequest(request);
@@ -124,7 +128,7 @@ async function handleOpenAt(
       throw new VfsErrnoError(Errno.EBADF, "O_EMPTY_PATH requires an open descriptor");
     }
     const authorize = grant ? openAuthorizer(proc, grant) : undefined;
-    await handleOpenAtCwd(host, context, proc, req, authorize);
+    await handleOpenAtCwd(host, { context, proc, req, authorize, signal });
     return;
   }
   const dirEntry = proc.fds.require(dirFd, FD_RIGHT_STAT);
@@ -135,7 +139,74 @@ async function handleOpenAt(
     );
   }
   const authorize = grant ? openAuthorizer(proc, grant) : undefined;
-  await handleOpenAtVfsDir(host, proc, dirEntry.ofd, dirEntry.rights, req, emptyPath, authorize);
+  await handleOpenAtVfsDir(
+    host,
+    { context, proc, req, authorize, signal },
+    { ofd: dirEntry.ofd, rights: dirEntry.rights, emptyPath },
+  );
+}
+
+/** One `OPENAT` request and the opener it is for. */
+interface OpenAtCall {
+  readonly context: number;
+  readonly proc: ProcessState;
+  readonly req: Phase2OpRequest;
+  /** Repeats the directory grant check at the commit; absent without a `WASI_GRANT` request. */
+  readonly authorize: (() => SlotGrant) | undefined;
+  /** Cancels a FIFO open parked for its partner. */
+  readonly signal: AbortSignal;
+}
+
+/**
+ * Open the FIFO end `file` names, commit it into `slot` and reply. The grant is checked once,
+ * before the open may park: a `close(dirfd)` during the wait cannot turn a committed rendezvous
+ * into `EBADF`.
+ */
+async function finishFifoOpen(
+  host: Phase2DispatchHost,
+  call: OpenAtCall,
+  options: OpenOptions,
+  file: VfsOpenFile,
+  slot: FdSlotReservation,
+): Promise<void> {
+  const fd = await commitFifoOpen(host, call, options, file, slot);
+  const { req, proc } = call;
+  host.finishOk(BigInt(fd), describesOpen(req.flags) ? describeOpened(host, proc, fd) : 0);
+}
+
+async function commitFifoOpen(
+  host: Phase2DispatchHost,
+  call: OpenAtCall,
+  options: OpenOptions,
+  file: VfsOpenFile,
+  slot: FdSlotReservation,
+): Promise<number> {
+  let grant: SlotGrant | undefined;
+  try {
+    grant = call.authorize?.();
+  } catch (error) {
+    await file.close({ skipPosixRelease: true }).catch(() => {});
+    throw error;
+  }
+  const nonBlock = (call.req.flags & OpenFlagBit.NONBLOCK) !== 0;
+  const ofd = await openFifoDescription({
+    table: host.processTable.fifos,
+    file,
+    options,
+    context: call.context,
+    nonBlock,
+    signal: call.signal,
+  });
+  try {
+    if (!host.canAdmit() || !call.proc.alive) {
+      throw new VfsErrnoError(Errno.ESRCH, "Lane or process retired during openat");
+    }
+    const cloexec = (call.req.flags & OpenFlagBit.CLOEXEC) !== 0;
+    return slot.commit(ofd, fifoInstallOptions(ofd, grant, cloexec));
+  } catch (error) {
+    await ofd.drop().catch(() => {});
+    throw error;
+  }
 }
 
 /**
@@ -164,13 +235,8 @@ function directoryGrantAtCommit(
   return entry.grant;
 }
 
-async function handleOpenAtCwd(
-  host: Phase2DispatchHost,
-  context: number,
-  proc: ProcessState,
-  req: Phase2OpRequest,
-  authorize: (() => SlotGrant) | undefined,
-): Promise<void> {
+async function handleOpenAtCwd(host: Phase2DispatchHost, call: OpenAtCall): Promise<void> {
+  const { context, proc, req, authorize } = call;
   const options = decodeOpenAtOptions(req.flags, Number(req.arg1));
   const cloexec = (req.flags & OpenFlagBit.CLOEXEC) !== 0;
   const slot = reserveOpenSlot(proc, req);
@@ -178,12 +244,18 @@ async function handleOpenAtCwd(
   let committed = false;
   try {
     const file = await host.processTable.withCwdRef(context, (cwd) =>
-      openAtDir(host.engine, req.payload, options, {
-        caller: req.caller,
-        cwd,
-        rooted: (req.flags & OpenFlagBit.ROOTED) !== 0,
-      }),
+      openAtDir(
+        host.engine,
+        req.payload,
+        { ...options, fifo: true },
+        {
+          caller: req.caller,
+          cwd,
+          rooted: (req.flags & OpenFlagBit.ROOTED) !== 0,
+        },
+      ),
     );
+    if (file.fifo) return await finishFifoOpen(host, call, options, file, slot);
     openedOfd = new CanonicalOfd(
       { kind: "vfs", file },
       {
@@ -227,22 +299,33 @@ async function openAtTargetFile(
     }
     return reopenOpenFile(host.engine, dirFile, options, req.caller);
   }
-  return openAtDir(host.engine, req.payload, options, {
-    caller: req.caller,
-    cwd: { mountId: dirFile.mountId, dirIno: dirFile.inode },
-    rooted: (req.flags & OpenFlagBit.ROOTED) !== 0,
-  });
+  return openAtDir(
+    host.engine,
+    req.payload,
+    { ...options, fifo: true },
+    {
+      caller: req.caller,
+      cwd: { mountId: dirFile.mountId, dirIno: dirFile.inode },
+      rooted: (req.flags & OpenFlagBit.ROOTED) !== 0,
+    },
+  );
+}
+
+/** The directory descriptor an `OPENAT` is relative to. */
+interface OpenAtDirectory {
+  readonly ofd: CanonicalOfd;
+  readonly rights: bigint;
+  /** `O_EMPTY_PATH`: reopen the descriptor's own inode. */
+  readonly emptyPath: boolean;
 }
 
 async function handleOpenAtVfsDir(
   host: Phase2DispatchHost,
-  proc: ProcessState,
-  dirOfd: CanonicalOfd,
-  dirRights: bigint,
-  req: Phase2OpRequest,
-  emptyPath: boolean,
-  authorize: (() => SlotGrant) | undefined,
+  call: OpenAtCall,
+  directory: OpenAtDirectory,
 ): Promise<void> {
+  const { proc, req, authorize } = call;
+  const { ofd: dirOfd, rights: dirRights, emptyPath } = directory;
   if (dirOfd.resource.kind !== OfdResourceKind.VFS) return;
   const options = decodeOpenAtOptions(req.flags, Number(req.arg1));
   if (emptyPath) {
@@ -254,10 +337,21 @@ async function handleOpenAtVfsDir(
   const cloexec = (req.flags & OpenFlagBit.CLOEXEC) !== 0;
   const slot = reserveOpenSlot(proc, req);
   dirOfd.pinIo();
+  let pinned = true;
+  const unpinDirectory = async () => {
+    if (!pinned) return;
+    pinned = false;
+    await dirOfd.unpinIo();
+  };
   let openedOfd: CanonicalOfd | undefined;
   let committed = false;
   try {
     const file = await openAtTargetFile(host, dirOfd, req, options, emptyPath);
+    if (file.fifo) {
+      // The name is resolved: a parked open holds the FIFO's inode, never the directory.
+      await unpinDirectory();
+      return await finishFifoOpen(host, call, options, file, slot);
+    }
     openedOfd = new CanonicalOfd(
       { kind: "vfs", file },
       {
@@ -282,7 +376,7 @@ async function handleOpenAtVfsDir(
     }
     throw err;
   } finally {
-    await dirOfd.unpinIo();
+    await unpinDirectory();
   }
 }
 

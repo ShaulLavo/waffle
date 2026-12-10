@@ -1,9 +1,8 @@
 // POSIX file modes, umask, identity and temporary files through the shared libc.
 // `posix-modes CASE DIR` works in the existing directory DIR and prints one line
-// per check. The chmod, umask, mkstemp, identity, access, cwd, fifo,
+// per check. The chmod, umask, mkstemp, identity, access, cwd, fifo, fifo-open,
 // create-slash and open-slash cases print the same lines natively on Linux
-// under umask 022; stat-blocks, principal, spawn-umask and fifo-open are
-// Waffle-only.
+// under umask 022; stat-blocks, principal and spawn-umask are Waffle-only.
 // mkstemp-once makes one temporary file, for hosts that script random_get.
 // Built with POSIX_MODES_PLAIN, the program links no Waffle profile and runs the
 // `plain` case on stock Preview 1 hosts.
@@ -28,6 +27,21 @@ static const char *at(int slot, const char *dir, const char *name) {
   snprintf(path_buffer[slot], sizeof path_buffer[slot], "%s/%s", dir, name);
   return path_buffer[slot];
 }
+
+static const char *access_name(int flags) {
+  switch (flags & O_ACCMODE) {
+  case O_RDONLY:
+    return "rdonly";
+  case O_WRONLY:
+    return "wronly";
+  case O_RDWR:
+    return "rdwr";
+  default:
+    return "other";
+  }
+}
+
+static int nonblocking(int fd) { return (fcntl(fd, F_GETFL) & O_NONBLOCK) != 0; }
 
 static const char *error_name(int error) {
   switch (error) {
@@ -55,6 +69,12 @@ static const char *error_name(int error) {
     return "EISDIR";
   case ERANGE:
     return "ERANGE";
+  case ENXIO:
+    return "ENXIO";
+  case EAGAIN:
+    return "EAGAIN";
+  case ESPIPE:
+    return "ESPIPE";
   case EPERM:
     return "EPERM";
   default:
@@ -511,20 +531,48 @@ static void fifo_case(const char *dir) {
   close(parent);
 }
 
-// Opening a FIFO is not implemented yet: whatever the flags, the open fails
-// ENOTSUP before it takes a descriptor or changes the node. Linux blocks or
-// opens instead, so the case is Waffle's own.
+// Opening a FIFO within one process: with no reader a nonblocking writer fails
+// ENXIO, a nonblocking reader opens alone, a nonblocking writer then finds it,
+// bytes pass, and EOF follows the last writer. O_RDWR never waits, and O_TRUNC
+// and O_CREAT change nothing. Blocking opens need a partner in another process.
 static void fifo_open_case(const char *dir) {
   const char *fifo = at(0, dir, "fifo");
   if (mkfifo(fifo, 0644) != 0) fail("mkfifo");
-  refused_line("open-read", open(fifo, O_RDONLY));
-  refused_line("open-read-nonblock", open(fifo, O_RDONLY | O_NONBLOCK));
-  refused_line("open-write-trunc", open(fifo, O_WRONLY | O_TRUNC));
-  refused_line("open-creat", open(fifo, O_RDWR | O_CREAT, 0600));
+  refused_line("open-write-nonblock-alone", open(fifo, O_WRONLY | O_NONBLOCK));
+  int reader = open(fifo, O_RDONLY | O_NONBLOCK);
+  if (reader < 0) fail("open reader");
+  char buffer[16];
+  printf("read-before-writer %zd\n", read(reader, buffer, sizeof buffer));
+  int writer = open(fifo, O_WRONLY | O_NONBLOCK | O_TRUNC);
+  if (writer < 0) fail("open writer");
+  printf("getfl reader=%s writer=%s nonblock=%d\n", access_name(fcntl(reader, F_GETFL)),
+         access_name(fcntl(writer, F_GETFL)), nonblocking(reader));
+  printf("write %zd\n", write(writer, "fifo", 4));
+  ssize_t got = read(reader, buffer, sizeof buffer);
+  printf("read %zd %.*s\n", got, (int)(got > 0 ? got : 0), buffer);
+  refused_line("read-empty", (int)read(reader, buffer, sizeof buffer));
+  if (fcntl(reader, F_SETFL, 0) != 0) fail("clear O_NONBLOCK");
+  printf("setfl nonblock=%d", nonblocking(reader));
+  if (fcntl(reader, F_SETFL, O_NONBLOCK) != 0) fail("set O_NONBLOCK");
+  printf(" restored=%d\n", nonblocking(reader));
+  close(writer);
+  printf("read-after-last-writer %zd\n", read(reader, buffer, sizeof buffer));
+  close(reader);
+  int both = open(fifo, O_RDWR | O_CREAT, 0600);
+  if (both < 0) fail("open O_RDWR");
+  printf("rdwr getfl=%s write=%zd", access_name(fcntl(both, F_GETFL)), write(both, "xy", 2));
+  got = read(both, buffer, sizeof buffer);
+  printf(" read=%zd %.*s\n", got, (int)(got > 0 ? got : 0), buffer);
+  struct stat st;
+  if (fstat(both, &st) != 0) fail("fstat fifo");
+  printf("fstat fifo=%d\n", S_ISFIFO(st.st_mode));
+  errno = 0;
+  off_t sought = lseek(both, 0, SEEK_SET);
+  printf("lseek %lld %s\n", (long long)sought, error_name(errno));
+  close(both);
   refused_line("open-creat-excl", open(fifo, O_RDWR | O_CREAT | O_EXCL, 0600));
   refused_line("open-directory", open(fifo, O_RDONLY | O_DIRECTORY));
   kind_line("fifo-unchanged", fifo);
-  struct stat st;
   if (stat(fifo, &st) != 0) fail("stat fifo");
   printf("fifo-size %lld\n", (long long)st.st_size);
 }

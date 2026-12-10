@@ -1,3 +1,6 @@
+import { KERNEL_FIFO_HOLDER_PID } from "../../proc/identity.ts";
+import type { PipePublicationRegistry, PipeSharedHandle } from "../../proc/pipes.js";
+import type { WorkerPipeBroker } from "../../proc/worker-pipes.js";
 import type { KernelEndpointServer } from "../../vfs/worker/host-client.js";
 import type { ServedAttachments } from "./served-attachments.js";
 
@@ -58,21 +61,90 @@ class UnchargedPipeMap extends Error {
 }
 
 /**
+ * One root's kernel FIFO holder row: the registry it was enrolled in, captured when the root's
+ * first FIFO pipe was made, since the root's registry lookup ends when the root retires.
+ */
+interface FifoHolder {
+  readonly registry: PipePublicationRegistry;
+  /** The root's FIFO pipes the kernel still maps. */
+  readonly fifoPipes: Set<string>;
+  retired: boolean;
+  collected: boolean;
+}
+
+/**
  * The pipes the fs kernel maps, as mappers of their roots' directories. A mapped pipe's shared
  * state includes its root directory's wake word and the root's growable pipe registry, so a
  * command root's refund, which waits for `MappedDirectories.unmapped`, waits for the kernel too.
+ * FIFO pipes are made here for the kernel, under each root's kernel FIFO holder row, which stays
+ * enrolled until the root retired and the kernel let go of its last FIFO pipe.
  */
 export class KernelMappedPipes {
   private readonly pipes = new Map<
     string,
     { readonly directory: string; readonly token: object }
   >();
+  /** Each adopted root's holder row, from its first FIFO pipe until the root retires. */
+  private readonly holders = new Map<number, FifoHolder>();
+  /** The holder row each mapped FIFO pipe belongs to. */
+  private readonly fifoHolders = new Map<string, FifoHolder>();
 
-  /** `directoryOf`: an adopted root's process directory id. */
+  /**
+   * `directoryOf`: an adopted root's process directory id. `registryFor`: an adopted root's pipe
+   * registry.
+   */
   constructor(
     private readonly directories: MappedDirectories,
     private readonly directoryOf: (rootPid: number) => string | undefined,
+    private readonly registryFor: (rootPid: number) => PipePublicationRegistry | undefined,
   ) {}
+
+  /**
+   * A new FIFO pipe of adopted root `rootPid`, made by `make` in the root's registry and charged
+   * to its directory from now until `unmapped`; `undefined` for a root that is not adopted. The
+   * root's holder row is enrolled once, with its first FIFO pipe.
+   */
+  createFifo(
+    rootPid: number,
+    make: (registry: PipePublicationRegistry) => PipeSharedHandle,
+  ): PipeSharedHandle | undefined {
+    if (this.directoryOf(rootPid) === undefined) return undefined;
+    const holder = this.holders.get(rootPid) ?? this.enrol(rootPid);
+    if (!holder) return undefined;
+    const handle = make(holder.registry);
+    this.mapped(handle.id, rootPid);
+    holder.fifoPipes.add(handle.id);
+    this.fifoHolders.set(handle.id, holder);
+    return handle;
+  }
+
+  private enrol(rootPid: number): FifoHolder | undefined {
+    const registry = this.registryFor(rootPid);
+    if (!registry) return undefined;
+    registry.registerProcess(KERNEL_FIFO_HOLDER_PID);
+    const holder = { registry, fifoPipes: new Set<string>(), retired: false, collected: false };
+    this.holders.set(rootPid, holder);
+    return holder;
+  }
+
+  /**
+   * Root `rootPid` retired. Its holder row is collected now if the kernel maps none of its FIFO
+   * pipes, and otherwise once it lets go of the last, so foreign openers keep the pipes.
+   */
+  rootRetired(rootPid: number): void {
+    const holder = this.holders.get(rootPid);
+    if (!holder) return;
+    this.holders.delete(rootPid);
+    holder.retired = true;
+    if (holder.fifoPipes.size === 0) this.collectHolder(holder);
+  }
+
+  /** The only place a kernel FIFO holder row leaves its registry, at most once. */
+  private collectHolder(holder: FifoHolder): void {
+    if (holder.collected) return;
+    holder.collected = true;
+    holder.registry.collectProcess(KERNEL_FIFO_HOLDER_PID);
+  }
 
   /**
    * The kernel maps pipe `pipeId`, attached for root `rootPid`. Every pipe a process can install
@@ -89,8 +161,17 @@ export class KernelMappedPipes {
     this.directories.mapped(directory, token);
   }
 
-  /** The kernel let go of the pipe, or its stop was proven. */
+  /**
+   * The kernel let go of the pipe, or its stop was proven. A retired root's last FIFO pipe
+   * collects the holder row first, so the registry is quiet before the directory's refund.
+   */
   unmapped(pipeId: string): void {
+    const holder = this.fifoHolders.get(pipeId);
+    if (holder) {
+      this.fifoHolders.delete(pipeId);
+      holder.fifoPipes.delete(pipeId);
+      if (holder.retired && holder.fifoPipes.size === 0) this.collectHolder(holder);
+    }
     const pipe = this.pipes.get(pipeId);
     if (!pipe) return;
     this.pipes.delete(pipeId);
@@ -98,16 +179,29 @@ export class KernelMappedPipes {
   }
 }
 
+/** The page's broker, as the kernel's FIFO pipes reach it. */
+type FifoPipes = Pick<WorkerPipeBroker, "createKernelPipe" | "releaseKernelPipe">;
+
 /**
  * Serve the page's pipes to the fs kernel, which counts as a mapper of each pipe's root
  * directory in `ledger` until it lets the pipe go, and the synthetic-file cursors guests posted.
+ * `rootOf` names the root of the live process with an fs context, for the kernel's FIFO pipes.
  */
 export function kernelEndpointServer(
   { pipes, cursors }: Pick<ServedAttachments, "pipes" | "cursors">,
   ledger: KernelMappedPipes,
+  fifoPipes: FifoPipes,
+  rootOf: (context: number) => number | undefined,
   report: (error: unknown) => void,
 ): KernelEndpointServer {
   return {
+    create(opener) {
+      const rootPid = rootOf(opener);
+      if (rootPid === undefined) return undefined;
+      return ledger.createFifo(rootPid, (registry) =>
+        fifoPipes.createKernelPipe(rootPid, registry),
+      );
+    },
     async map(pipeId, installer) {
       const handle = await pipes.sharedHandle(pipeId, installer);
       if (!handle) return undefined;
@@ -120,7 +214,10 @@ export function kernelEndpointServer(
       }
       return handle;
     },
-    unmap: (pipeId) => ledger.unmapped(pipeId),
+    unmap(pipeId) {
+      fifoPipes.releaseKernelPipe(pipeId);
+      ledger.unmapped(pipeId);
+    },
     fault: report,
     cursor: (cursorId, installer) => cursors.cursor(cursorId, installer),
     cursorReleased: (cursorId) => cursors.released(cursorId),

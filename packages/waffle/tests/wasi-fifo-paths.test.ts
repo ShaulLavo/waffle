@@ -24,8 +24,9 @@ import { TestVfs } from "./vfs-test-fs.js";
 
 // Preview 1 calls on FIFOs and on names a create call makes. A call that creates its final
 // component reports an existing entry as EEXIST even behind a trailing slash, while a plain lookup
-// of the same name keeps ENOTDIR, and an O_CREAT open of it is EISDIR. Every open of a FIFO fails ENOTSUP after the errors Linux reports
-// first, and truncating one fails EINVAL without opening it. Expected values come from Linux 7.2.
+// of the same name keeps ENOTDIR, and an O_CREAT open of it is EISDIR. Without a page that makes
+// FIFO pipes, every open of a FIFO fails ENOTSUP after the errors Linux reports first, and
+// truncating one fails EINVAL without opening it. Expected values come from Linux 7.2.
 const ROOT = 3;
 const PATH = 128;
 const OTHER = 512;
@@ -227,7 +228,7 @@ test("link looks its source up before the new name", () => {
   expect(g.stat("new")).toBe(ENOENT);
 });
 
-test("every open of a FIFO fails without changing it", () => {
+test("without a page that makes pipes, every open of a FIFO fails without changing it", () => {
   const g = guest();
   expect(g.mkfifo("fifo")).toBe(SUCCESS);
   const opens: [string, number, bigint, number][] = [

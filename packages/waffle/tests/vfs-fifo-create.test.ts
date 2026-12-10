@@ -5,8 +5,8 @@ import { Errno, TmpfsBudget, TmpfsDriver, VfsEngine, VfsErrnoError } from "../vf
 import type { VfsRootedFilesystem } from "../vfs/rooted.js";
 import { ROOT_CALLER, type CallerContext, type OpenOptions } from "../vfs/types.js";
 
-// FIFO creation in the filesystem kernel, before FIFO open exists: mkfifo makes a FIFO inode, and
-// every open of one is refused before it takes anything.
+// FIFOs in the filesystem engine: mkfifo makes a FIFO inode, and only an open with the FIFO intent
+// (the kernel's FIFO table) opens one; every other open is refused before it takes anything.
 const enc = new TextEncoder();
 const user: CallerContext = { contextKey: 10, uid: 1000, gid: 1000, groups: [], umask: 0o022 };
 const roots: VfsRootedFilesystem[] = [];
@@ -44,7 +44,7 @@ test("mkfifo makes a FIFO inode under the caller's umask", async () => {
   expect((await refusal(mkfifo(engine, "/p"))).errno).toBe(Errno.EEXIST);
 });
 
-test("every open of a FIFO is refused by name and keeps no open reference", async () => {
+test("every open of a FIFO without the FIFO intent is refused by name and keeps no open reference", async () => {
   const { engine, driver, root } = await tmpfsEngine();
   const created = await mkfifo(engine, "/p");
   const refused: OpenOptions[] = [
@@ -57,7 +57,7 @@ test("every open of a FIFO is refused by name and keeps no open reference", asyn
   for (const options of refused) {
     const error = await refusal(engine.openPath("/p", options, user));
     expect(error.errno).toBe(Errno.ENOTSUP);
-    expect(error.message).toBe("FIFO open is not implemented");
+    expect(error.message).toBe("This open path cannot open a FIFO");
   }
   // O_CREAT|O_EXCL fails on the existing name and creates nothing.
   const exclusive = { access: OpenAccess.WRITE, create: true, exclusive: true } as const;
@@ -83,5 +83,30 @@ test("a read-only mount refuses FIFO creation after EEXIST, and the FIFO open gu
   const write = { access: OpenAccess.WRITE } as const;
   expect((await refusal(engine.openPath("/ro/f", write, ROOT_CALLER))).errno).toBe(Errno.EROFS);
   const fifo = await refusal(engine.openPath("/ro/p", write, ROOT_CALLER));
-  expect(fifo.message).toBe("FIFO open is not implemented");
+  expect(fifo.message).toBe("This open path cannot open a FIFO");
+  const opened = await engine.openPath("/ro/p", { ...write, fifo: true }, ROOT_CALLER);
+  expect(opened.fifo).toBe(true);
+  await opened.close();
+});
+
+test("the FIFO intent opens the inode the kernel's FIFO node retains, and only a FIFO says so", async () => {
+  const { engine, driver, root } = await tmpfsEngine();
+  const created = await mkfifo(engine, "/p");
+  const opened = await engine.openPath(
+    "/p",
+    { access: OpenAccess.WRITE, truncate: true, fifo: true },
+    user,
+  );
+  expect(opened).toMatchObject({ fifo: true, inode: created.ino, access: OpenAccess.WRITE });
+  const file = await engine.openPath(
+    "/f",
+    { access: OpenAccess.WRITE, create: true, fifo: true },
+    user,
+  );
+  expect(file.fifo).toBe(false);
+  await file.close();
+  // The retained inode outlives its only name, as an open FIFO end does.
+  expect(await root.unlink("p")).toBe(true);
+  expect((await driver.getattr(ROOT_CALLER, created.ino)).kind).toBe(NodeKinds.FIFO);
+  await opened.close();
 });
