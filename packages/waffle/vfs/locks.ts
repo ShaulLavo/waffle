@@ -1,6 +1,7 @@
 // The imports keep `.js` specifiers because vfs/errno.ts is in the published package's type
 // closure. Node-run tools load this module through loadStockLocks (tools/program-wasi-locks.ts),
 // whose resolve hook maps them to their `.ts` sources.
+import { LockRangeFault, resolveLockRange } from "../core/wasi/lock-commands.js";
 import { objectFreeze } from "../proc/intrinsics/core.js";
 import { Errno, VfsErrnoError } from "./errno.js";
 import type { InodeId, LockConflict, LockRequest } from "./types.js";
@@ -16,8 +17,6 @@ const DEFAULT_MAX_FLOCKS = 4096;
 const DEFAULT_MAX_RANGE_LOCKS = 4096;
 const DEFAULT_MAX_WAITERS = 512;
 const MAX_OFFSET = (1n << 63n) - 1n;
-/** The largest offset a requested lock range may reach: Preview 1 reports it in a JS number. */
-const MAX_LOCK_OFFSET = BigInt(Number.MAX_SAFE_INTEGER);
 
 export interface LockManagerOptions {
   readonly maxFlocks?: number;
@@ -110,30 +109,18 @@ function normalizeRange(
   return { start: s, end };
 }
 
-/**
- * The absolute range of a lock request `start` bytes from `base`, the offset its whence names. A
- * zero `length` runs to EOF, and a negative one covers the `-length` bytes before `base + start`.
- */
+/** The absolute range of a lock request `start` bytes from `base`; see `resolveLockRange`. */
 export function absoluteLockRange(
   base: bigint,
   start: bigint,
   length: bigint,
 ): { readonly start: bigint; readonly length: bigint } {
-  const pos = base + start;
-  if (length === 0n) {
-    if (pos < 0n) throw new VfsErrnoError(Errno.EINVAL, "Negative lock offset");
-    if (pos > MAX_LOCK_OFFSET) throw new VfsErrnoError(Errno.EOVERFLOW, "Lock offset overflows");
-    return { start: pos, length: 0n };
-  }
-  const rangeStart = length > 0n ? pos : pos + length;
-  const rangeEnd = length > 0n ? pos + length : pos;
-  if (rangeStart < 0n || rangeEnd < 0n) {
+  const range = resolveLockRange(base, start, length);
+  if (range === LockRangeFault.NEGATIVE)
     throw new VfsErrnoError(Errno.EINVAL, "Negative lock range");
-  }
-  if (rangeStart > MAX_LOCK_OFFSET || rangeEnd > MAX_LOCK_OFFSET) {
+  if (range === LockRangeFault.OVERFLOW)
     throw new VfsErrnoError(Errno.EOVERFLOW, "Lock range overflows");
-  }
-  return { start: rangeStart, length: rangeEnd - rangeStart };
+  return range;
 }
 
 function rangesOverlap(aStart: bigint, aEnd: bigint, bStart: bigint, bEnd: bigint): boolean {

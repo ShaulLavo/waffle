@@ -19,18 +19,24 @@ import {
   F_SETLKW,
   F_UNLCK,
   F_WRLCK,
+  LOCK_CONFLICT_BYTES,
+  LOCK_CONFLICT_LENGTH,
+  LOCK_CONFLICT_PID,
+  LOCK_CONFLICT_START,
+  LOCK_CONFLICT_TYPE,
   LOCK_EX,
   LOCK_NB,
   LOCK_SH,
   LOCK_UN,
   LOCK_WHENCE_END,
   LOCK_WHENCE_SET,
+  LockRangeFault,
+  resolveLockRange,
 } from "../packages/waffle/core/wasi/lock-commands.ts";
 import { RIGHT_FD_READ, RIGHT_FD_WRITE } from "../packages/waffle/core/rights.ts";
 import { FT_DIR, FT_FILE } from "../packages/waffle/core/wasi/preview1-flags.ts";
 import { Errno, isVfsErrnoError } from "../packages/waffle/vfs/errno.ts";
 import {
-  absoluteLockRange,
   type LockHolder,
   type LockIdentity,
   LockStyle,
@@ -55,12 +61,6 @@ const FILESTAT_INO = 8;
 const FILESTAT_FILETYPE = 16;
 const FILESTAT_SIZE = 32;
 const FDSTAT_RIGHTS_BASE = 8;
-/** `{ u32 type, i32 pid, i64 start, i64 len }`, the `fd_lock` answer to `F_GETLK`. */
-const LOCK_CONFLICT_BYTES = 24;
-const CONFLICT_TYPE = 0;
-const CONFLICT_PID = 4;
-const CONFLICT_START = 8;
-const CONFLICT_LENGTH = 16;
 /** Where `fd_tell` writes the descriptor's offset in the scratch bytes. */
 const TELL_OFFSET = 0;
 /** The one process a stock host runs, named as Waffle's Preview 1 names a process without a pid. */
@@ -153,19 +153,21 @@ class StockLockTable {
     // As Linux's fcntl, a bad descriptor is EBADF before the request is checked.
     const file = this.describe(fd);
     if (typeof file === "number") return file;
-    const lockType = RANGE_LOCK_TYPES[type];
-    if (cmd < F_GETLK || cmd > F_OFD_SETLKW || lockType === undefined) return EINVAL;
-    if (whence > LOCK_WHENCE_END) return EINVAL;
+    if (cmd < F_GETLK || cmd > F_OFD_SETLKW) return EINVAL;
     const isGet = cmd === F_GETLK || cmd === F_OFD_GETLK;
+    // fcntl_getlk refuses an unlock or unknown type first; F_SETLK checks the type after the range.
+    if (isGet && type !== F_RDLCK && type !== F_WRLCK) return EINVAL;
+    if (whence > LOCK_WHENCE_END) return EINVAL;
+    const range = this.requestRange(fd, file, whence, start, length);
+    if (typeof range === "number") return range;
+    const lockType = RANGE_LOCK_TYPES[type];
+    if (lockType === undefined) return EINVAL;
     if (isGet && out + LOCK_CONFLICT_BYTES > this.memory().buffer.byteLength) return EFAULT;
     const denied = isGet ? SUCCESS : this.checkLockRight(fd, type);
     if (denied !== SUCCESS) return denied;
-    const base = this.lockBase(fd, file, whence);
-    if (typeof base === "number") return base;
     const style = cmd >= F_OFD_GETLK ? LockStyle.OFD : LockStyle.POSIX;
+    const request = { style, type: lockType, start: range.start, length: range.length };
     try {
-      const range = absoluteLockRange(base, start, length);
-      const request = { style, type: lockType, start: range.start, length: range.length };
       if (isGet) return this.writeConflict(out, file.target, fd, request, start, length);
       if (this.table.tryLock(file.target, this.holder(fd), request)) {
         if (style === LockStyle.POSIX && type !== F_UNLCK) this.posixHeld = true;
@@ -246,6 +248,22 @@ class StockLockTable {
     });
   }
 
+  /** A request's absolute range, or the errno Linux's fcntl gives it before the type and access. */
+  private requestRange(
+    fd: number,
+    file: LockFile,
+    whence: number,
+    start: bigint,
+    length: bigint,
+  ): { readonly start: bigint; readonly length: bigint } | number {
+    const base = this.lockBase(fd, file, whence);
+    if (typeof base === "number") return base;
+    const range = resolveLockRange(base, start, length);
+    if (range === LockRangeFault.NEGATIVE) return EINVAL;
+    if (range === LockRangeFault.OVERFLOW) return EOVERFLOW;
+    return range;
+  }
+
   /** The offset `whence` names: the file's start, the descriptor's offset or the file's end. */
   private lockBase(fd: number, file: LockFile, whence: number): bigint | number {
     if (whence === LOCK_WHENCE_SET) return 0n;
@@ -268,16 +286,16 @@ class StockLockTable {
     const view = new DataView(this.memory().buffer, out, LOCK_CONFLICT_BYTES);
     if (!conflict) {
       // Waffle's answer when nothing conflicts: F_UNLCK over the range as the caller wrote it.
-      view.setUint32(CONFLICT_TYPE, F_UNLCK, true);
-      view.setInt32(CONFLICT_PID, 0, true);
-      view.setBigInt64(CONFLICT_START, start, true);
-      view.setBigInt64(CONFLICT_LENGTH, length, true);
+      view.setUint32(LOCK_CONFLICT_TYPE, F_UNLCK, true);
+      view.setInt32(LOCK_CONFLICT_PID, 0, true);
+      view.setBigInt64(LOCK_CONFLICT_START, start, true);
+      view.setBigInt64(LOCK_CONFLICT_LENGTH, length, true);
       return SUCCESS;
     }
-    view.setUint32(CONFLICT_TYPE, conflict.type === "exclusive" ? F_WRLCK : F_RDLCK, true);
-    view.setInt32(CONFLICT_PID, conflict.pid, true);
-    view.setBigInt64(CONFLICT_START, conflict.start, true);
-    view.setBigInt64(CONFLICT_LENGTH, conflict.length, true);
+    view.setUint32(LOCK_CONFLICT_TYPE, conflict.type === "exclusive" ? F_WRLCK : F_RDLCK, true);
+    view.setInt32(LOCK_CONFLICT_PID, conflict.pid, true);
+    view.setBigInt64(LOCK_CONFLICT_START, conflict.start, true);
+    view.setBigInt64(LOCK_CONFLICT_LENGTH, conflict.length, true);
     return SUCCESS;
   }
 
