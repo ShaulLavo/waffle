@@ -10,11 +10,16 @@ import {
   stageProgram,
   verifyWasiGuest,
   wasiBuildEnvironment,
-  wasiTarget,
   type WasiBuildOptions,
   type WasiBuildRecipe,
 } from "../../../tools/program-build-tools.ts";
-import { familyRecipe, packageRoot, releaseDirectory, targetDirectory } from "./build-config.ts";
+import {
+  familyRecipe,
+  packageRoot,
+  releaseDirectory,
+  ripgrepWasiTarget,
+  targetDirectory,
+} from "./build-config.ts";
 import { ripgrepNotices } from "./rg-notices.ts";
 import { patchRipgrepSource } from "./rg-source.ts";
 
@@ -24,6 +29,7 @@ const source = resolve(packageRoot, ".sources/ripgrep");
 const patch = resolve(packageRoot, "patches/ripgrep-wasi.patch");
 const receipt = resolve(source, ".bash-web-recipe");
 const guest = resolve(releaseDirectory, "rg.wasm");
+const verification = { commandCwd: "shared", target: ripgrepWasiTarget } as const;
 
 export type Execute = (
   command: string,
@@ -91,7 +97,7 @@ export async function buildRipgrep(options: RipgrepBuildOptions = {}) {
       "--locked",
       "--release",
       "--target",
-      wasiTarget,
+      ripgrepWasiTarget,
       "--bin",
       "rg",
       "--no-default-features",
@@ -107,7 +113,7 @@ export async function buildRipgrep(options: RipgrepBuildOptions = {}) {
       stdio: "inherit",
     },
   );
-  verifier(guest, { commandCwd: "shared" });
+  verifier(guest, verification);
 }
 
 export async function writeRipgrepNotices() {
@@ -124,7 +130,7 @@ export async function stageRipgrep() {
     resolve(packageRoot, directory, "rg.wasm"),
   );
   for (const path of destinations) mkdirSync(resolve(path, ".."), { recursive: true });
-  stageProgram(guest, destinations, { commandCwd: "shared" });
+  stageProgram(guest, destinations, verification);
   await writeRipgrepNotices();
 }
 

@@ -2,11 +2,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { availableParallelism } from "node:os";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import {
-  verifyWasiGuest,
-  wasiBuildEnvironment,
-  wasiTarget,
-} from "../../../tools/program-build-tools.ts";
+import { verifyWasiGuest, wasiBuildEnvironment } from "../../../tools/program-build-tools.ts";
 import { programReleaseEnvironment } from "../../../tools/program-optimize.ts";
 import {
   prepareProgramLocales,
@@ -15,13 +11,13 @@ import {
 import {
   familyRecipe,
   packageRoot,
-  releaseDirectory,
+  programReleaseDirectory,
   targetDirectory,
   workspaceRoot,
 } from "./build-config.ts";
 import { stageFamilyPrograms } from "./build-family.ts";
 import { prepareUtilitiesSource } from "./prepare-utilities-source.ts";
-import { utilityNames, verificationOptions } from "./programs.ts";
+import { programTarget, utilityNames, verificationOptions } from "./programs.ts";
 
 const manifest = resolve(packageRoot, "crates/utilities/Cargo.toml");
 const cargoTarget = ".build/coreutils-utilities";
@@ -33,12 +29,13 @@ function cargoJobs(): string {
 /** Builds each upstream utility guest with only its English catalogs into the family release directory. */
 export function buildUtilities() {
   const ownedSource = prepareUtilitiesSource();
-  const env = {
-    ...wasiBuildEnvironment(familyRecipe, cargoTarget, { commandCwd: true }),
-    ...programReleaseEnvironment,
-  };
   const jobs = `-j${cargoJobs()}`;
   for (const name of utilityNames) {
+    const target = programTarget(name);
+    const env = {
+      ...wasiBuildEnvironment({ ...familyRecipe, target }, cargoTarget, { commandCwd: true }),
+      ...programReleaseEnvironment,
+    };
     const buildEnv = prepareProgramLocales({
       root: workspaceRoot,
       program: name,
@@ -55,7 +52,7 @@ export function buildUtilities() {
         "--locked",
         "--release",
         "--target",
-        wasiTarget,
+        target,
         "--manifest-path",
         manifest,
         "--bin",
@@ -64,7 +61,10 @@ export function buildUtilities() {
       ],
     );
     execFileSync(command, args, { cwd: workspaceRoot, env: buildEnv, stdio: "inherit" });
-    verifyWasiGuest(resolve(releaseDirectory, `${name}.wasm`), verificationOptions(name));
+    verifyWasiGuest(
+      resolve(programReleaseDirectory(name), `${name}.wasm`),
+      verificationOptions(name),
+    );
   }
 }
 

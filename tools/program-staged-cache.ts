@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { chmodSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { verifyWasiGuest } from "./program-build-tools.ts";
+import { verifyWasiGuest, WASI_THREADS_TARGET, type WasiTarget } from "./program-build-tools.ts";
 import { programBytesIdentity } from "./program-derivation.ts";
 import { programLocaleImplementation, readProgramLocaleProof } from "./program-locales/prepare.ts";
 import { admitProgramPackage } from "./program-package.ts";
@@ -44,6 +44,8 @@ export interface FamilySnapshotSpec {
   readonly excludedDistFiles: readonly string[];
   readonly recreatePublic: boolean;
   readonly forkProfile?: "required";
+  /** The triple the family's programs link; defaults to the single-threaded target. */
+  readonly target?: WasiTarget;
   readonly native?: NativeOutputSpec;
 }
 
@@ -91,7 +93,8 @@ export const familySnapshotSpecs: Readonly<Record<StagedProgramFamily, FamilySna
   ripgrep: {
     family: "ripgrep",
     packageDir: "packages/ripgrep",
-    rawDir: ".build/ripgrep/wasm32-wasip1/release",
+    rawDir: ".build/ripgrep/wasm32-wasip1-threads/release",
+    target: WASI_THREADS_TARGET,
     rawPrograms: [{ name: "rg", rawFile: "rg.wasm" }],
     usesLocales: false,
     excludedDistFiles: ["dist/rg.NOTICES.txt"],
@@ -274,6 +277,7 @@ function verifyRawProgram(
   verifier(rawPath, {
     commandCwd: "shared",
     ...(spec.forkProfile ? { forkProfile: spec.forkProfile } : {}),
+    ...(spec.target ? { target: spec.target } : {}),
   });
   if (spec.usesLocales) {
     assertRegularFile(`${rawPath}.locales.json`, `${spec.family} locale proof ${program.name}`);

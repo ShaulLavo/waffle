@@ -48,6 +48,7 @@ test("family identities and program names are stable", () => {
       "mv",
       "echo",
       "date",
+      "dd",
       "b2sum",
       "cksum",
       "md5sum",

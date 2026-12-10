@@ -798,6 +798,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "uu_dd"
+version = "0.13.0"
+dependencies = [
+ "clap",
+ "fluent",
+ "libc",
+ "num-integer",
+ "rustix",
+ "thiserror",
+ "uucore",
+]
+
+[[package]]
 name = "uu_head"
 version = "0.13.0"
 dependencies = [
@@ -888,6 +901,7 @@ name = "waffle-coreutils-utilities"
 version = "0.0.0"
 dependencies = [
  "uu_cat",
+ "uu_dd",
  "uu_head",
  "uu_mkdir",
  "uu_seq",

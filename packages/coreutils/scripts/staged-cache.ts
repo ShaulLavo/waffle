@@ -18,7 +18,7 @@ import {
 } from "../../../tools/program-locales/prepare.ts";
 import { usesProgramCatalogs } from "../../../tools/program-locales/selection.ts";
 import { admitProgramPackage } from "../../../tools/program-package.ts";
-import { packageRoot, releaseDirectory } from "./build-config.ts";
+import { packageRoot, programReleaseDirectory } from "./build-config.ts";
 import { verifyChecksumLocaleSelection } from "./checksum-artifact.ts";
 import { checksumSource } from "./prepare-checksum-source.ts";
 import { utilitiesRevision, utilitiesSource } from "./prepare-utilities-source.ts";
@@ -117,18 +117,22 @@ function expectedRawFileNames(
 
 function resolvedPaths(options: CoreutilsSnapshotOptions) {
   const pkgRoot = resolve(options.pkgRoot ?? packageRoot);
-  const releaseDir = resolve(options.releaseDir ?? releaseDirectory);
+  const fixed = options.releaseDir === undefined ? undefined : resolve(options.releaseDir);
+  // Each raw guest lives in the release directory of the triple it links.
+  const rawDirectory = (name: string) => fixed ?? programReleaseDirectory(name);
+  const names = options.names ?? coreutilsNames;
   return {
     pkgRoot,
-    releaseDir,
+    rawDirectory,
+    releaseDirs: Array.from(new Set(names.map(rawDirectory))),
     distDir: resolve(pkgRoot, "dist"),
     publicDir: resolve(pkgRoot, "public/programs"),
   };
 }
 
 function assertSnapshotDisjoint(snapshotDir: string, options: CoreutilsSnapshotOptions): void {
-  const { pkgRoot, releaseDir, distDir, publicDir } = resolvedPaths(options);
-  for (const workspacePath of [pkgRoot, releaseDir, distDir, publicDir]) {
+  const { pkgRoot, releaseDirs, distDir, publicDir } = resolvedPaths(options);
+  for (const workspacePath of [pkgRoot, distDir, publicDir].concat(releaseDirs)) {
     assert.ok(
       isDisjoint(snapshotDir, workspacePath),
       `Staged snapshot directory ${snapshotDir} must be disjoint from ${workspacePath}`,
@@ -308,23 +312,21 @@ export function restoreCoreutilsSnapshot(
 ): string[] {
   const snapshotDir = resolve(snapshotDirectory);
   const admitted = verifyCoreutilsSnapshot(snapshotDir, options);
-  const { releaseDir, distDir, publicDir } = resolvedPaths(options);
+  const { rawDirectory, releaseDirs, distDir, publicDir } = resolvedPaths(options);
   const names = options.names ?? coreutilsNames;
   const usesLocales = options.usesLocales ?? usesProgramCatalogs;
 
-  rmSync(releaseDir, { recursive: true, force: true });
+  for (const directory of releaseDirs) rmSync(directory, { recursive: true, force: true });
   rmSync(distDir, { recursive: true, force: true });
   rmSync(publicDir, { recursive: true, force: true });
-  mkdirSync(releaseDir, { recursive: true });
+  for (const directory of releaseDirs) mkdirSync(directory, { recursive: true });
   mkdirSync(distDir, { recursive: true });
 
   for (const name of names) {
-    copyTreeFile(resolve(snapshotDir, "raw", `${name}.wasm`), resolve(releaseDir, `${name}.wasm`));
+    const raw = resolve(rawDirectory(name), `${name}.wasm`);
+    copyTreeFile(resolve(snapshotDir, "raw", `${name}.wasm`), raw);
     if (!usesLocales(name)) continue;
-    copyTreeFile(
-      resolve(snapshotDir, "raw", `${name}.wasm.locales.json`),
-      resolve(releaseDir, `${name}.wasm.locales.json`),
-    );
+    copyTreeFile(resolve(snapshotDir, "raw", `${name}.wasm.locales.json`), `${raw}.locales.json`);
   }
   for (const entry of admitted) {
     const rel = relative("dist", entry);
@@ -341,7 +343,7 @@ export function populateCoreutilsSnapshot(
 ): string[] {
   const snapshotDir = resolve(snapshotDirectory);
   assertSnapshotDisjoint(snapshotDir, options);
-  const { pkgRoot, releaseDir, distDir } = resolvedPaths(options);
+  const { pkgRoot, rawDirectory, distDir } = resolvedPaths(options);
   const names = options.names ?? coreutilsNames;
   const usesLocales = options.usesLocales ?? usesProgramCatalogs;
   const recipeFiles = coreutilsStagedRecipeFiles(pkgRoot);
@@ -355,11 +357,11 @@ export function populateCoreutilsSnapshot(
   mkdirSync(resolve(snapshotDir, "dist"), { recursive: true });
   try {
     for (const name of names) {
-      const rawSource = resolve(releaseDir, `${name}.wasm`);
+      const rawSource = resolve(rawDirectory(name), `${name}.wasm`);
       assertRegularFile(rawSource, `Workspace raw Coreutils guest ${name}`);
       copyTreeFile(rawSource, resolve(snapshotDir, "raw", `${name}.wasm`));
       if (!usesLocales(name)) continue;
-      const localeSource = resolve(releaseDir, `${name}.wasm.locales.json`);
+      const localeSource = `${rawSource}.locales.json`;
       assertRegularFile(localeSource, `Workspace Coreutils locale proof ${name}`);
       copyTreeFile(localeSource, resolve(snapshotDir, "raw", `${name}.wasm.locales.json`));
     }

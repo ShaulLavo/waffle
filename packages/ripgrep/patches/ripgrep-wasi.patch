@@ -36,7 +36,7 @@ index 86d0a46..3eb3613 100644
          log::debug!("on non-{{Unix,Windows}}, assuming stdin is not readable");
          false
 diff --git i/crates/core/flags/hiargs.rs w/crates/core/flags/hiargs.rs
-index 3498b10..d4e09d6 100644
+index 3498b10..a0c8695 100644
 --- i/crates/core/flags/hiargs.rs
 +++ w/crates/core/flags/hiargs.rs
 @@ -114,6 +114,8 @@ impl HiArgs {
@@ -48,17 +48,13 @@ index 3498b10..d4e09d6 100644
          // If the sorting mode isn't supported, then we bail loudly. I'm not
          // sure if this is the right thing to do. We could silently "not sort"
          // as well. If we wanted to go that route, then we could just set
-@@ -1478,3 +1480,30 @@ binary detection is enabled and matching a NUL byte is impossible.",
+@@ -1478,3 +1480,25 @@ binary detection is enabled and matching a NUL byte is impossible.",
          msg
      }
  }
 +
 +#[cfg(target_os = "wasi")]
 +fn validate_wasi_options(low: &mut LowArgs) -> anyhow::Result<()> {
-+    anyhow::ensure!(
-+        low.threads.unwrap_or(1) <= 1,
-+        "WASI supports only one search thread; use --threads 1"
-+    );
 +    anyhow::ensure!(
 +        !matches!(low.mmap, MmapMode::AlwaysTryMmap),
 +        "WASI does not support --mmap; use --no-mmap"
@@ -75,7 +71,6 @@ index 3498b10..d4e09d6 100644
 +        low.hostname_bin.is_none(),
 +        "WASI does not support --hostname-bin subprocesses"
 +    );
-+    low.threads = Some(1);
 +    low.mmap = MmapMode::Never;
 +    Ok(())
 +}

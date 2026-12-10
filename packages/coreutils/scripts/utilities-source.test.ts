@@ -18,7 +18,7 @@ test("utilities source stays a pinned isolated upstream leaf without bespoke cwd
   const manifest = text(resolve(crateRoot, "Cargo.toml"));
   const lock = text(resolve(crateRoot, "Cargo.lock"));
   assert.match(manifest, /^\[workspace\]/m);
-  assert.equal((manifest.match(new RegExp(revision, "g")) ?? []).length, 6);
+  assert.equal((manifest.match(new RegExp(revision, "g")) ?? []).length, 7);
   assert.match(
     lock,
     new RegExp(`source = "git\\+https://github\\.com/uutils/coreutils\\?rev=${revision}`),

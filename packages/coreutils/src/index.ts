@@ -22,6 +22,7 @@ const names = [
   "mv",
   "echo",
   "date",
+  "dd",
   "b2sum",
   "cksum",
   "md5sum",

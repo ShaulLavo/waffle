@@ -19,6 +19,8 @@ import { readDeterministicTarGzEntries } from "./tar-gz.ts";
 export const WASI_TARGETS = ["wasm32-wasip1", "wasm32-wasip1-threads"] as const;
 export type WasiTarget = (typeof WASI_TARGETS)[number];
 export const DEFAULT_WASI_TARGET: WasiTarget = "wasm32-wasip1";
+/** The threads triple: one imported shared memory and the wasi-threads ABI. */
+export const WASI_THREADS_TARGET: WasiTarget = "wasm32-wasip1-threads";
 
 export function isWasiTarget(value: string): value is WasiTarget {
   return (WASI_TARGETS as readonly string[]).includes(value);

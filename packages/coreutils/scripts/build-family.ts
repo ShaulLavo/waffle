@@ -11,7 +11,7 @@ import {
 import {
   familyRecipe,
   packageRoot,
-  releaseDirectory,
+  programReleaseDirectory,
   targetDirectory,
   workspaceRoot,
 } from "./build-config.ts";
@@ -94,7 +94,7 @@ export function buildFamilyPrograms(
   }
   const verifier = options.verifier ?? verifyWasiGuest;
   for (const name of names) {
-    verifier(resolve(releaseDirectory, `${name}.wasm`), verificationOptions(name));
+    verifier(resolve(programReleaseDirectory(name), `${name}.wasm`), verificationOptions(name));
   }
 }
 
@@ -110,7 +110,8 @@ export function stageFamilyPrograms(
     const verification = options.sdk
       ? { ...verificationOptions(name), sdk: options.sdk }
       : verificationOptions(name);
-    stageProgram(resolve(releaseDirectory, `${name}.wasm`), destinations, verification, undefined, {
+    const raw = resolve(programReleaseDirectory(name), `${name}.wasm`);
+    stageProgram(raw, destinations, verification, undefined, {
       emitSymbols: symbolPrograms.has(name),
     });
   }

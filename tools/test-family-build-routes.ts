@@ -7,6 +7,7 @@ import {
   packageRoot as ripgrepRoot,
   targetDirectory as ripgrepTarget,
   targetRoot as ripgrepTargetRoot,
+  ripgrepWasiTarget,
   workspaceRoot,
 } from "../packages/ripgrep/scripts/build-config.ts";
 import { buildRipgrep, type Execute } from "../packages/ripgrep/scripts/build-rg.ts";
@@ -115,7 +116,7 @@ test("ripgrep retains its pinned Cargo flags, release settings and final verific
     "--locked",
     "--release",
     "--target",
-    "wasm32-wasip1",
+    "wasm32-wasip1-threads",
     "--bin",
     "rg",
     "--no-default-features",
@@ -131,8 +132,8 @@ test("ripgrep retains its pinned Cargo flags, release settings and final verific
   assert.equal(call.env.GIT_CEILING_DIRECTORIES, resolve(ripgrepRoot, ".sources"));
   assert.deepEqual(checks, [
     {
-      path: resolve(ripgrepTargetRoot, "wasm32-wasip1/release/rg.wasm"),
-      options: { commandCwd: "shared" },
+      path: resolve(ripgrepTargetRoot, "wasm32-wasip1-threads/release/rg.wasm"),
+      options: { commandCwd: "shared", target: ripgrepWasiTarget },
     },
   ]);
 });

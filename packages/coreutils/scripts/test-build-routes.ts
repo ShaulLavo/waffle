@@ -95,9 +95,14 @@ test("coreutils Cargo route uses the singular recipe and verifies every bin", ()
     assert.equal(check.options.filesystemAdapter, undefined);
     assert.equal(check.options.commandCwd, "shared");
   }
-  for (const name of utilityNames) {
+  for (const name of utilityNames.filter((utility) => utility !== "dd")) {
     assert.deepEqual(verificationOptions(name), { commandCwd: "shared" });
   }
+  // dd reports progress from a worker thread, so it alone links the threads sysroot.
+  assert.deepEqual(verificationOptions("dd"), {
+    commandCwd: "shared",
+    target: "wasm32-wasip1-threads",
+  });
 });
 
 test("wc retains the scalar target feature and one final guest verification", () => {
@@ -141,7 +146,7 @@ test("artifact receipts preserve names, source identity, verification and stagin
       );
     }
     const checks: { path: string; options: WasiGuestVerification }[] = [];
-    writeCoreutilsArtifacts(workspaceRoot, release, output, verifier(checks));
+    writeCoreutilsArtifacts(workspaceRoot, () => release, output, verifier(checks));
     assert.equal(checks.length, coreutilsNames.length);
     const lines = readFileSync(resolve(output, "source-sha256.txt"), "utf8").split("\n");
     const files = coreutilsNames.flatMap((name) =>
@@ -153,17 +158,21 @@ test("artifact receipts preserve names, source identity, verification and stagin
       lines.slice(1, -1).map((line) => line.split("  ")[1]),
       files,
     );
-    stageCoreutilsArtifacts(workspaceRoot, output, staged, verifier(checks));
+    stageCoreutilsArtifacts(workspaceRoot, output, () => staged, verifier(checks));
     for (const name of coreutilsNames) {
       assert.equal(readFileSync(resolve(staged, `${name}.wasm`), "utf8"), name);
     }
     const proof = resolve(output, "sha256sum.wasm.locales.json");
     const original = readFileSync(proof, "utf8");
     writeFileSync(proof, original.replace("}", ',"relabeled":true}'));
-    assert.throws(() => stageCoreutilsArtifacts(workspaceRoot, output, staged, verifier(checks)));
+    assert.throws(() =>
+      stageCoreutilsArtifacts(workspaceRoot, output, () => staged, verifier(checks)),
+    );
     writeFileSync(proof, original);
     writeFileSync(resolve(output, "cat.wasm"), "changed");
-    assert.throws(() => stageCoreutilsArtifacts(workspaceRoot, output, staged, verifier(checks)));
+    assert.throws(() =>
+      stageCoreutilsArtifacts(workspaceRoot, output, () => staged, verifier(checks)),
+    );
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }

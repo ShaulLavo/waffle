@@ -153,10 +153,20 @@ test("a threads recipe installs the pinned threads sysroot into its own cache en
       "fixture archive",
     );
     assert.ok(!existsSync(single.sysroot));
-    assert.throws(
-      () => wasiCargoEnvironment(threadsRecipe, ".build/guest"),
-      /Cargo program builds link the wasm32-wasip1 sysroot/,
+    const cargo = wasiCargoEnvironment(threadsRecipe, ".build/guest");
+    assert.equal(cargo.CARGO_TARGET_WASM32_WASIP1_THREADS_LINKER, threads.linker);
+    assert.equal(cargo.CC_wasm32_wasip1_threads, threads.linker);
+    assert.equal(
+      cargo.CFLAGS_wasm32_wasip1_threads,
+      [`--target=wasm32-wasip1-threads`, `--sysroot=${threads.sysroot}`]
+        .concat(threads.cFlags)
+        .join(" "),
     );
+    assert.equal(
+      cargo.CARGO_TARGET_WASM32_WASIP1_LINKER,
+      recipe.env?.CARGO_TARGET_WASM32_WASIP1_LINKER,
+    );
+    assert.ok(cargo.CARGO_ENCODED_RUSTFLAGS?.includes("link-arg=--target=wasm32-wasip1-threads"));
   });
 });
 

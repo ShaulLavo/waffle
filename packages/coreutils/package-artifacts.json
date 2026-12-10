@@ -44,6 +44,8 @@
     "dist/echo-symbols.ts",
     "dist/date.wasm",
     "dist/date-program.json",
+    "dist/dd.wasm",
+    "dist/dd-program.json",
     "dist/b2sum.wasm",
     "dist/b2sum-program.json",
     "dist/cksum.wasm",

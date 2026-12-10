@@ -30,7 +30,7 @@ const fixtures = [
   },
   {
     path: "packages/ripgrep/tests/helpers/rg-fixtures.ts",
-    sha256: "925892683d735764e9aaf27df44ac4eada77db130ebf8e183ac44f2502aef419",
+    sha256: "61cbb08ea2dad8caf9bc192a07404e1a2d25b92453a3684680d3e156181caddf",
   },
   {
     path: "packages/sed/provenance/bash/tests/sed-installed-app.ts",
