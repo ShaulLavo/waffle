@@ -23,6 +23,7 @@ import { RIGHT_FD_SEEK, RIGHT_FD_TELL, RIGHTS_ALL } from "../rights.js";
 
 import { EFAULT, EINVAL, SUCCESS } from "../control/errno.js";
 import { NodeKinds } from "../node-kinds.js";
+import { LOOKUP_SYMLINK_FOLLOW } from "./preview1-flags.js";
 export {
   EACCES,
   EBADF,
@@ -67,12 +68,22 @@ export const FT_SOCKET_DGRAM = 5;
 export const FT_SOCKET = 6;
 
 // oflags / fdflags
-export const O_CREAT = 1;
-export const O_DIRECTORY = 2;
-export const O_EXCL = 4;
-export const O_TRUNC = 8;
+export {
+  LOOKUP_SYMLINK_FOLLOW,
+  O_CREAT,
+  O_DIRECTORY,
+  O_EXCL,
+  O_TRUNC,
+  PREVIEW1_OFLAGS,
+} from "./preview1-flags.js";
 /** Waffle libc-profile open flag bit (carried by `path_open_mode` and `path_open_cooperative`). */
 export const O_NOCTTY = 16;
+/**
+ * Waffle libc-profile open flag bit carried by `path_open_mode`: the open is for writing
+ * (`O_WRONLY` or `O_RDWR`), so a directory fails EISDIR in the same lookup, as Linux's `may_open`
+ * refuses it. Preview 1 rights carry no access mode.
+ */
+export const O_WRITE = 32;
 
 /** Callback opening a checked devfs TTY device identity (`ptmx`, `tty`, or `pts`), returning a
  * `Stream` on success or a positive WASI errno on failure. */
@@ -190,7 +201,7 @@ export function followsFinal(final: FinalLookup, path: string): boolean {
 }
 /** The lookup a Preview1 lookupflags word asks for. */
 export function lookupFlags(flags: number): FinalLookup {
-  return flags & 1 ? FinalLookup.FOLLOW : FinalLookup.NOFOLLOW;
+  return flags & LOOKUP_SYMLINK_FOLLOW ? FinalLookup.FOLLOW : FinalLookup.NOFOLLOW;
 }
 
 export function guestPathname(bytes: Uint8Array, ptr: number, len: number): string {

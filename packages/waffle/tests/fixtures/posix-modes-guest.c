@@ -467,6 +467,36 @@ static void fifo_case(const char *dir) {
   if (stat(path_buffer[3], &st) != 0) fail("stat regular");
   printf("mknod-regular %04o regular=%d size=%lld\n", (unsigned)(st.st_mode & 07777),
          S_ISREG(st.st_mode), (long long)st.st_size);
+  // truncate sets a regular file's size. A FIFO fails EINVAL without being opened, and a
+  // directory EISDIR.
+  refused_line("truncate-file", truncate(path_buffer[1], 3));
+  if (stat(path_buffer[1], &st) != 0) fail("stat file");
+  printf("truncate-file-size %lld\n", (long long)st.st_size);
+  refused_line("truncate-fifo", truncate(fifo, 0));
+  refused_line("truncate-dir", truncate(dir, 0));
+  refused_line("truncate-missing", truncate(at(3, dir, "missing"), 0));
+  // A descriptor's name reaches its inode, and write permission is the inode's, not the
+  // descriptor's access mode. /dev/null is a device.
+  char alias[32];
+  int held = open(path_buffer[1], O_RDONLY);
+  if (held < 0) fail("open file");
+  snprintf(alias, sizeof alias, "/dev/fd/%d", held);
+  refused_line("truncate-devfd", truncate(alias, 2));
+  snprintf(alias, sizeof alias, "/proc/self/fd/%d", held);
+  refused_line("truncate-procfd", truncate(alias, 1));
+  if (fstat(held, &st) != 0) fail("fstat file");
+  printf("truncate-devfd-size %lld\n", (long long)st.st_size);
+  close(held);
+  snprintf(alias, sizeof alias, "/dev/fd/%d", parent);
+  refused_line("truncate-devfd-dir", truncate(alias, 0));
+  refused_line("truncate-devnull", truncate("/dev/null", 0));
+  close(create(at(3, dir, "readonly"), O_EXCL, 0444));
+  refused_line("truncate-readonly", truncate(path_buffer[3], 0));
+  held = open(path_buffer[3], O_RDONLY);
+  if (held < 0) fail("open readonly");
+  snprintf(alias, sizeof alias, "/dev/fd/%d", held);
+  refused_line("truncate-devfd-readonly", truncate(alias, 0));
+  close(held);
   refused_line("open-fifo-creat-excl", open(fifo, O_RDWR | O_CREAT | O_EXCL, 0600));
   refused_line("open-fifo-directory", open(fifo, O_RDONLY | O_DIRECTORY));
   kind_line("fifo-after-refusals", fifo);
@@ -493,9 +523,6 @@ static void fifo_open_case(const char *dir) {
   refused_line("open-creat", open(fifo, O_RDWR | O_CREAT, 0600));
   refused_line("open-creat-excl", open(fifo, O_RDWR | O_CREAT | O_EXCL, 0600));
   refused_line("open-directory", open(fifo, O_RDONLY | O_DIRECTORY));
-  // wasi-libc's truncate opens the file for writing, so it meets the same refusal where
-  // Linux answers EINVAL without opening.
-  refused_line("truncate", truncate(fifo, 0));
   kind_line("fifo-unchanged", fifo);
   struct stat st;
   if (stat(fifo, &st) != 0) fail("stat fifo");
@@ -548,10 +575,6 @@ static void open_line(const char *label, const char *path, int flags) {
   printf("%s %s\n", label, fd >= 0 ? "ok" : error_name(errno));
 }
 
-static int opens_directory(const char *name) {
-  return strcmp(name, "dir") == 0 || strcmp(name, "dirlink") == 0;
-}
-
 // An open with O_CREAT of a name ending in '/' fails EISDIR once the parents resolve, whatever the
 // entry is, and creates nothing; a last component of `.` or `..` is EEXIST under O_EXCL. Without
 // O_CREAT the slash follows a final link and needs a directory. symlink and link onto a missing name
@@ -576,13 +599,37 @@ static void open_slash_case(const char *dir) {
   for (unsigned i = 0; i < sizeof names / sizeof names[0]; i++) {
     snprintf(name, sizeof name, "%s/", names[i]);
     for (unsigned j = 0; j < sizeof opens / sizeof opens[0]; j++) {
-      // Waffle still opens a directory for writing, where Linux says EISDIR, slash or not.
-      if (opens[j].flags & O_WRONLY && !(opens[j].flags & O_CREAT) && opens_directory(names[i]))
-        continue;
       snprintf(label, sizeof label, "%s-%s-slash", opens[j].label, names[i]);
       open_line(label, at(0, dir, name), opens[j].flags);
     }
   }
+  // Without a slash too, a directory opened with O_CREAT or for writing is EISDIR.
+  static const struct {
+    const char *label;
+    const char *name;
+    int flags;
+  } directories[] = {
+      {"creat-dir", "dir", O_CREAT | O_WRONLY},
+      {"creat-rd-dir", "dir", O_CREAT | O_RDONLY},
+      {"creat-excl-dir", "dir", O_CREAT | O_EXCL | O_WRONLY},
+      {"wr-dir", "dir", O_WRONLY},
+      {"rdwr-dir", "dir", O_RDWR},
+      {"rdwr-directory-dir", "dir", O_RDWR | O_DIRECTORY},
+      {"wr-dirlink", "dirlink", O_WRONLY},
+      {"rd-dir", "dir", O_RDONLY},
+  };
+  for (unsigned i = 0; i < sizeof directories / sizeof directories[0]; i++)
+    open_line(directories[i].label, at(0, dir, directories[i].name), directories[i].flags);
+  // A descriptor's name for a directory refuses the same opens.
+  int held = open(at(1, dir, "dir"), O_RDONLY | O_DIRECTORY);
+  if (held < 0) fail("open dir");
+  char alias[32];
+  snprintf(alias, sizeof alias, "/dev/fd/%d", held);
+  open_line("wr-devfd-dir", alias, O_WRONLY);
+  open_line("creat-devfd-dir", alias, O_CREAT | O_WRONLY);
+  open_line("creat-rd-devfd-dir", alias, O_CREAT | O_RDONLY);
+  open_line("rd-devfd-dir", alias, O_RDONLY);
+  close(held);
   open_line("creat-under-file-slash", at(0, dir, "file/x/"), O_CREAT | O_WRONLY);
   open_line("creat-under-missing-slash", at(0, dir, "missing/x/"), O_CREAT | O_WRONLY);
   // `.` and `..` name a directory that exists, so O_EXCL makes it EEXIST.

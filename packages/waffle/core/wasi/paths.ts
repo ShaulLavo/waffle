@@ -45,12 +45,15 @@ import {
   ENOTSUP,
   followsFinal,
   guestPathname,
+  LOOKUP_SYMLINK_FOLLOW,
   lookupFlags,
   O_CREAT,
   O_DIRECTORY,
   O_EXCL,
   O_NOCTTY,
+  O_WRITE,
   O_TRUNC,
+  PREVIEW1_OFLAGS,
   PROBE_KINDS,
   probePathnames,
   RIGHTS_TTY,
@@ -214,7 +217,7 @@ function openTtyDevice(
   if (out + 4 > state.memory.bytes().length) return EFAULT;
   if (trailingSlash || (oflags & O_DIRECTORY) !== 0) return ENOTDIR;
   if ((oflags & O_CREAT) !== 0 && (oflags & O_EXCL) !== 0) return EEXIST;
-  if ((oflags & ~15) !== 0) return EINVAL;
+  if ((oflags & ~PREVIEW1_OFLAGS) !== 0) return EINVAL;
   const opener = state.openTtyDevice;
   if (!opener) return ENOSYS;
   const { amode, accessFlags } = ttyOpenAccessMode(base);
@@ -261,7 +264,7 @@ function openDevice(
   if ((out >>> 0) + 4 > state.memory.bytes().length) return EFAULT;
   if (oflags & O_DIRECTORY) return ENOTDIR;
   if (oflags & O_CREAT && oflags & O_EXCL) return EEXIST;
-  if (oflags & ~15) return EINVAL;
+  if (oflags & ~PREVIEW1_OFLAGS) return EINVAL;
   return wasiWriteResult(
     state,
     state.descriptors.open(createNullDevice(fdflags), base, inheriting),
@@ -281,7 +284,7 @@ function openSyntheticFile(
   if ((out >>> 0) + 4 > state.memory.bytes().length) return EFAULT;
   if (oflags & O_DIRECTORY) return ENOTDIR;
   if (oflags & O_CREAT && oflags & O_EXCL) return EEXIST;
-  if (oflags & ~15) return EINVAL;
+  if (oflags & ~PREVIEW1_OFLAGS) return EINVAL;
   if ((oflags & O_TRUNC) !== 0 || (base & RIGHT_FD_WRITE) !== 0n) return EACCES;
   const text = syntheticFileText(file, wasiMachineId(state));
   if (text === undefined) return ENOENT;
@@ -520,7 +523,13 @@ export function pathOpenCooperative(
   expected: bigint,
   out: number,
 ): number {
-  if (expected < -1n || expected > 0xffff_ffffn || dirflags & ~1 || oflags & ~31) return EINVAL;
+  if (
+    expected < -1n ||
+    expected > 0xffff_ffffn ||
+    dirflags & ~LOOKUP_SYMLINK_FOLLOW ||
+    oflags & ~(PREVIEW1_OFLAGS | O_NOCTTY)
+  )
+    return EINVAL;
   if (expected !== -1n && oflags & (O_CREAT | O_EXCL)) return EINVAL;
   return pathOpen(
     state,
@@ -535,7 +544,7 @@ export function pathOpenCooperative(
     out,
     undefined,
     expected === -1n ? null : Number(expected),
-    true,
+    O_NOCTTY,
   );
 }
 
@@ -552,11 +561,12 @@ export function pathOpen(
   fdOut: number,
   mode?: number,
   expectedAlias?: number | null,
-  allowNoctty = false,
+  profileOflags = 0,
 ): number {
-  if (oflags & ~(allowNoctty ? 31 : 15)) return EINVAL;
+  if (oflags & ~(PREVIEW1_OFLAGS | profileOflags)) return EINVAL;
   const noctty = (oflags & O_NOCTTY) !== 0;
-  const baseOflags = oflags & ~O_NOCTTY;
+  const write = (oflags & O_WRITE) !== 0;
+  const baseOflags = oflags & ~(O_NOCTTY | O_WRITE);
   const target = resolvePathDir(state, fd);
   if (typeof target === "number") return target;
   const { entry: dir, handle } = target;
@@ -624,6 +634,7 @@ export function pathOpen(
       alias,
       mode,
       noctty,
+      write,
     );
   });
 }
@@ -702,6 +713,7 @@ function openVirtualAlias(
   fdflags: number,
   fdOut: number,
   noctty: boolean,
+  write: boolean,
 ): number {
   const { base: rightsBase, inheriting: rightsInheriting } = grant;
   if ("ttyDevice" in alias) {
@@ -735,7 +747,10 @@ function openVirtualAlias(
     if (fdOut + 4 > state.memory.bytes().length) return EFAULT;
     return openDevice(state, fdflags, rightsBase, rightsInheriting, oflags, fdOut);
   }
-  if (!state.descriptors.get(alias.source)) return ENOENT;
+  const source = state.descriptors.get(alias.source);
+  if (!source) return ENOENT;
+  if (source.resource.kind === NodeKinds.DIRECTORY && refusesDirectory(oflags, write))
+    return EISDIR;
   if (fdOut + 4 > state.memory.bytes().length) return EFAULT;
   return reopenFd(state, alias.source, oflags, fdflags, rightsBase, rightsInheriting, fdOut, true);
 }
@@ -752,6 +767,7 @@ function openResolvedPath(
   alias: DescriptorPath | number | undefined,
   mode?: number,
   noctty = false,
+  write = false,
 ): number {
   if (typeof alias === "number") return alias;
   const rightsBase = grant.base;
@@ -767,6 +783,7 @@ function openResolvedPath(
       fdflags,
       fdOut,
       noctty,
+      write,
     );
   }
   const path =
@@ -778,7 +795,7 @@ function openResolvedPath(
   if (node !== undefined && oflags & O_CREAT && oflags & O_EXCL)
     return path.trailingSlash ? ENOTDIR : EEXIST;
   const stat = node === undefined ? undefined : state.opts.fs.stat(node);
-  const refused = refusedOpen(path, stat, oflags);
+  const refused = refusedOpen(path, stat, oflags, write);
   if (refused !== undefined) return refused;
   if (stat?.ttyDevice !== undefined) {
     return openTtyDevice(
@@ -919,12 +936,24 @@ function cooperativeLookup(
   }
 }
 
+/** As Linux's `do_open` and `may_open`: an existing directory opened with O_CREAT, or for
+ * writing, is EISDIR. */
+function refusesDirectory(oflags: number, write: boolean): boolean {
+  return write || ((oflags & O_CREAT) !== 0 && (oflags & O_DIRECTORY) === 0);
+}
+
 /** The error for opening what the lookup found (or did not find), if the open cannot proceed. */
-function refusedOpen(path: ResolvedPath, stat: FileStat | undefined, oflags: number) {
+function refusedOpen(
+  path: ResolvedPath,
+  stat: FileStat | undefined,
+  oflags: number,
+  write: boolean,
+) {
   if (stat === undefined) {
     if (!(oflags & O_CREAT) || path.trailingSlash) return ENOENT;
     return oflags & O_DIRECTORY ? EINVAL : undefined;
   }
+  if (stat.kind === NodeKinds.DIRECTORY && refusesDirectory(oflags, write)) return EISDIR;
   if (stat.kind === NodeKinds.SYMLINK) return ELOOP;
   if (stat.kind === NodeKinds.SOCKET) return 60;
   return undefined;

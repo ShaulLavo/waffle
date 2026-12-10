@@ -974,6 +974,20 @@ export class VfsWasiFileSystem implements FileSystem {
     return posixToWasiErrno(reply.errno);
   }
 
+  truncateInode(handle: FileHandle, size: number): number {
+    const fd = this.requireOpenFd(handle);
+    if (fd === null) return 8;
+    const reply = this.client.invokeSync(
+      VfsOpcode.TRUNCATE_AT,
+      FtruncateFlagBit.EMPTY_PATH,
+      BigInt(fd),
+      BigInt(size),
+      0n,
+      new Uint8Array(0),
+    );
+    return posixToWasiErrno(reply.errno);
+  }
+
   setTimes(handle: FileHandle, atime: FileTime | null, mtime: FileTime | null): number {
     const maxU64 = 0xffff_ffff_ffff_ffffn;
     if (

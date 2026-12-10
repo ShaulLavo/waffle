@@ -26,6 +26,7 @@ import {
   RIGHT_FD_FILESTAT_GET,
   RIGHT_FD_FILESTAT_SET_SIZE,
   RIGHT_FD_FILESTAT_SET_TIMES,
+  RIGHT_PATH_FILESTAT_SET_SIZE,
   RIGHT_PATH_REMOVE_DIRECTORY,
   RIGHT_PATH_UNLINK_FILE,
   RIGHT_SOCK_SHUTDOWN,
@@ -63,6 +64,7 @@ import {
 } from "./descriptors.js";
 import { memoryViews } from "./memory-views.js";
 import { DataViewFilestatWriter, PREVIEW1_FILESTAT, type FilestatRecord } from "./wasi/filestat.js";
+import { truncatePathIn } from "./wasi/truncate.js";
 import { type GuestWatchReadiness } from "./guest-watch.js";
 import { isCanonicalPath, pathByteLength, writePathBytes } from "./path-bytes.js";
 import { DeviceEndpoint } from "./slot-kind.js";
@@ -886,6 +888,13 @@ export class Wasi {
   createFifo(fd: number, ptr: number, len: number, mode: number): number {
     return this.pathCall(fd, ptr, len, RIGHT_PATH_CREATE_FILE, FinalLookup.CREATE, (path) =>
       this.opts.fs.createFifo(path, mode),
+    );
+  }
+
+  /** `truncate`: see {@link truncatePathIn}. */
+  truncatePath(fd: number, ptr: number, len: number, size: bigint): number {
+    return withPathDir(this.state, fd, RIGHT_PATH_FILESTAT_SET_SIZE, (target) =>
+      truncatePathIn(this.state, target, ptr, len, size),
     );
   }
 
