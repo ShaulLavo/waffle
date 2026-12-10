@@ -11,6 +11,7 @@ import {
 import {
   permissionsFor,
   TtyDeviceKind,
+  type CooperativePath,
   type FileHandle,
   type FileStat,
   type ResolvedPath,
@@ -599,6 +600,8 @@ export function pathOpen(
   else if (follow) finalLink = "follow";
   const authority = dir.resource.kind === NodeKinds.DIRECTORY ? dir.resource.handle : undefined;
   return state.descriptors.withGrantRight(dir, RIGHT_PATH_OPEN, () => {
+    if (slashedCreate(baseOflags, name))
+      return slashedCreateOpen(state, dir, handle, name, baseOflags);
     const alias = resolveDescriptorPath(
       state.descriptors,
       state.opts.fs,
@@ -638,6 +641,7 @@ function openCooperativePath(
   expectedAlias: number | null,
   noctty: boolean,
 ): number {
+  if (slashedCreate(oflags, name)) return slashedCooperativeCreate(state, handle, name, oflags);
   const lease = state.opts.fs.resolveCooperative?.(handle, name, follow, {
     expectedAlias,
     machineId: wasiMachineId(state) !== undefined,
@@ -749,9 +753,6 @@ function openResolvedPath(
   mode?: number,
   noctty = false,
 ): number {
-  if (oflags & O_CREAT && !(oflags & O_DIRECTORY) && name.endsWith("/")) {
-    return slashedCreateOpen(state, handle, name);
-  }
   if (typeof alias === "number") return alias;
   const rightsBase = grant.base;
   if (alias !== undefined && !("resolved" in alias)) {
@@ -819,16 +820,103 @@ function openResolvedPath(
   );
 }
 
+/** Whether an open is `O_CREAT`, without `O_DIRECTORY`, of a name ending in '/'. */
+function slashedCreate(oflags: number, name: string): boolean {
+  return (oflags & O_CREAT) !== 0 && !(oflags & O_DIRECTORY) && name.endsWith("/");
+}
+
+/** Whether the last component of `bare`, a name without its trailing slashes, is `.`, `..` or the root. */
+function endsInDot(bare: string): boolean {
+  const last = bare.slice(bare.lastIndexOf("/") + 1);
+  return last === "" || last === "." || last === "..";
+}
+
 /**
- * An `O_CREAT` open of a name ending in '/'. As Linux's `open_last_lookups`, it fails EISDIR once
- * the parents resolve, whatever the last component is, without creating or following anything;
- * an error naming a parent stays.
+ * The answer to a slashed `O_CREAT` open whose parents resolved, as Linux's `open_last_lookups`
+ * and `do_open` give it. A last component of `.`, `..` or the root names a directory that already
+ * exists: EEXIST under `O_EXCL`, otherwise EISDIR. Any other fails EISDIR before it is looked up,
+ * so nothing is created or followed.
  */
-function slashedCreateOpen(state: WasiState, handle: FileHandle, name: string): number {
-  const bare = withoutTrailingSlashes(name);
-  if (!bare) return EISDIR;
-  const parents = resolvePath(state.opts.fs, handle, bare, false, wasiRooted(state));
-  return typeof parents === "number" ? parents : EISDIR;
+function slashedCreateAnswer(bare: string, oflags: number): number {
+  return endsInDot(bare) && oflags & O_EXCL ? EEXIST : EISDIR;
+}
+
+/**
+ * A slashed `O_CREAT` open. The bare name is looked up without following its last component, so
+ * an error naming a parent stays. A walk that fails is retried through the descriptor namespace,
+ * where `/dev/null`, `/dev/stdin` and `/dev/fd/N` resolve.
+ */
+function slashedCreateOpen(
+  state: WasiState,
+  dir: Descriptor,
+  handle: FileHandle,
+  name: string,
+  oflags: number,
+): number {
+  const bare = withoutTrailingSlashes(name)!;
+  const lookup = bare || "/";
+  const rooted = wasiRooted(state);
+  const ordinary = resolvePath(state.opts.fs, handle, lookup, false, rooted);
+  if (typeof ordinary !== "number") return slashedCreateAnswer(bare, oflags);
+  const alias = resolveDescriptorPath(
+    state.descriptors,
+    state.opts.fs,
+    dir,
+    lookup,
+    "nofollow",
+    rooted,
+    wasiMachineId(state) !== undefined,
+    handle,
+  );
+  if (alias === undefined) return ordinary;
+  return typeof alias === "number" ? alias : slashedCreateAnswer(bare, oflags);
+}
+
+/**
+ * {@link slashedCreateOpen} through the filesystem's guarded lookup, which holds what it finds and
+ * so refuses some last components (a FIFO) that Linux never looks up. When the bare name fails,
+ * the answer comes from its parents alone.
+ */
+function slashedCooperativeCreate(
+  state: WasiState,
+  handle: FileHandle,
+  name: string,
+  oflags: number,
+): number {
+  const bare = withoutTrailingSlashes(name)!;
+  const found = cooperativeLookup(state, handle, bare || name, false);
+  if (typeof found !== "number") return slashedCreateAnswer(bare, oflags);
+  if (endsInDot(bare)) return found;
+  const parents = cooperativeLookup(
+    state,
+    handle,
+    bare.slice(0, bare.lastIndexOf("/") + 1) || ".",
+    true,
+  );
+  if (typeof parents === "number") return parents;
+  return parents.kind === "inode" && parents.node === undefined
+    ? ENOENT
+    : slashedCreateAnswer(bare, oflags);
+}
+
+/** What the guarded lookup of `path` finds, or its errno. */
+function cooperativeLookup(
+  state: WasiState,
+  handle: FileHandle,
+  path: string,
+  follow: boolean,
+): CooperativePath | number {
+  const lease = state.opts.fs.resolveCooperative?.(handle, path, follow, {
+    expectedAlias: null,
+    machineId: wasiMachineId(state) !== undefined,
+  });
+  if (lease === undefined) return ENOTSUP;
+  if (typeof lease === "number") return lease;
+  try {
+    return capturedCooperativePath(lease.result) ?? ENOTSUP;
+  } finally {
+    lease.release();
+  }
 }
 
 /** The error for opening what the lookup found (or did not find), if the open cannot proceed. */

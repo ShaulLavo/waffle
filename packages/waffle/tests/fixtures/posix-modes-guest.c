@@ -553,8 +553,9 @@ static int opens_directory(const char *name) {
 }
 
 // An open with O_CREAT of a name ending in '/' fails EISDIR once the parents resolve, whatever the
-// entry is, and creates nothing. Without O_CREAT the slash follows a final link and needs a
-// directory. symlink and link onto a missing name with a trailing slash fail ENOENT.
+// entry is, and creates nothing; a last component of `.` or `..` is EEXIST under O_EXCL. Without
+// O_CREAT the slash follows a final link and needs a directory. symlink and link onto a missing name
+// with a trailing slash fail ENOENT, and link reports its source's errors first.
 static void open_slash_case(const char *dir) {
   close(create(at(0, dir, "file"), O_EXCL, 0644));
   if (mkdir(at(0, dir, "dir"), 0755) != 0) fail("mkdir dir");
@@ -584,8 +585,42 @@ static void open_slash_case(const char *dir) {
   }
   open_line("creat-under-file-slash", at(0, dir, "file/x/"), O_CREAT | O_WRONLY);
   open_line("creat-under-missing-slash", at(0, dir, "missing/x/"), O_CREAT | O_WRONLY);
+  // `.` and `..` name a directory that exists, so O_EXCL makes it EEXIST.
+  static const struct {
+    const char *label;
+    const char *name;
+  } dots[] = {{"dot", "dir/./"}, {"dotdot", "dir/../"}, {"dot-slashes", "dir/.//"}};
+  for (unsigned i = 0; i < sizeof dots / sizeof dots[0]; i++) {
+    snprintf(label, sizeof label, "creat-%s", dots[i].label);
+    open_line(label, at(0, dir, dots[i].name), O_CREAT | O_WRONLY);
+    snprintf(label, sizeof label, "creat-excl-%s", dots[i].label);
+    open_line(label, at(0, dir, dots[i].name), O_CREAT | O_EXCL | O_WRONLY);
+  }
+  static const struct {
+    const char *label;
+    const char *path;
+  } devices[] = {{"devnull", "/dev/null/"}, {"devstdin", "/dev/stdin/"}, {"devfd0", "/dev/fd/0/"}};
+  for (unsigned i = 0; i < sizeof devices / sizeof devices[0]; i++) {
+    snprintf(label, sizeof label, "creat-%s-slash", devices[i].label);
+    open_line(label, devices[i].path, O_CREAT | O_WRONLY);
+    snprintf(label, sizeof label, "creat-excl-%s-slash", devices[i].label);
+    open_line(label, devices[i].path, O_CREAT | O_EXCL | O_WRONLY);
+  }
   refused_line("symlink-new-slash", symlink("x", at(0, dir, "new/")));
   refused_line("link-new-slash", link(at(1, dir, "file"), at(0, dir, "new/")));
+  // link looks its source up before the new name.
+  static const struct {
+    const char *label;
+    const char *from;
+    const char *to;
+  } links[] = {
+      {"link-missing-file-slash", "missing", "file/"}, {"link-missing-file", "missing", "file"},
+      {"link-missing-new-slash", "missing", "new/"},   {"link-file-slash-new", "file/", "new"},
+      {"link-dir-new", "dir", "new"},                  {"link-dir-slash-file", "dir/", "file"},
+      {"link-dirlink-slash-new", "dirlink/", "new"},
+  };
+  for (unsigned i = 0; i < sizeof links / sizeof links[0]; i++)
+    refused_line(links[i].label, link(at(1, dir, links[i].from), at(0, dir, links[i].to)));
   struct stat st;
   printf("new-created %d\n", lstat(at(0, dir, "new"), &st) == 0);
   printf("missing-created %d\n", lstat(at(0, dir, "missing"), &st) == 0);

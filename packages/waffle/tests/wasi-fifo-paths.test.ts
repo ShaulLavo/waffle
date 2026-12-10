@@ -6,6 +6,7 @@ import {
   ENOENT,
   ENOTDIR,
   ENOTSUP,
+  EPERM,
   SUCCESS,
 } from "../core/control/errno.js";
 import { NodeKinds } from "../core/node-kinds.js";
@@ -40,6 +41,10 @@ const preview1 = guestModule("wasi_snapshot_preview1", [
 ]);
 const runtimeFs = guestModule("runtime_fs", [
   { name: "path_mkfifo", parameters: ["i32", "i32", "i32", "i32"] },
+  {
+    name: "path_open_cooperative",
+    parameters: ["i32", "i32", "i32", "i32", "i32", "i64", "i64", "i32", "i64", "i32"],
+  },
 ]);
 
 const filesystems: TestVfs[] = [];
@@ -79,6 +84,7 @@ function guest() {
     ["nowhere", "dangling"],
     ["loop", "loop"],
     ["missing/x", "deep"],
+    ["dir", "dirlink"],
   ] as const;
   for (const [target, name] of links) {
     expect(call("path_symlink", OTHER, put(target, OTHER), ROOT, PATH, put(name))).toBe(SUCCESS);
@@ -89,11 +95,24 @@ function guest() {
     mkfifo: (name: string) => guestFunction(extension, "path_mkfifo")(ROOT, PATH, put(name), 0o644),
     symlink: (name: string) =>
       call("path_symlink", OTHER, put("target", OTHER), ROOT, PATH, put(name)),
-    link: (name: string) =>
-      call("path_link", ROOT, 0, OTHER, put("file", OTHER), ROOT, PATH, put(name)),
+    link: (name: string, source = "file") =>
+      call("path_link", ROOT, 0, OTHER, put(source, OTHER), ROOT, PATH, put(name)),
     open: (name: string, oflags: number, rights = RIGHT_FD_WRITE) =>
       call("path_open", ROOT, 1, PATH, put(name), oflags, rights, 0n, 0, OUT),
     stat: (name: string) => call("path_filestat_get", ROOT, 1, PATH, put(name), OUT),
+    cooperative: (name: string, oflags: number) =>
+      guestFunction(extension, "path_open_cooperative")(
+        ROOT,
+        1,
+        PATH,
+        put(name),
+        oflags,
+        RIGHT_FD_WRITE,
+        0n,
+        0,
+        -1n,
+        OUT,
+      ),
   };
 }
 
@@ -135,6 +154,52 @@ test("an O_CREAT open of a name ending in a slash is EISDIR and creates nothing"
   expect(g.open("missing/x/", O_CREAT)).toBe(ENOENT);
   expect(g.stat("new")).toBe(ENOENT);
   expect(g.stat("missing")).toBe(ENOENT);
+});
+
+test("a slashed O_CREAT open of a dot, the root or a /dev name answers as Linux", () => {
+  const g = guest();
+  // `.` and `..` name a directory that exists: EEXIST under O_EXCL, EISDIR without.
+  for (const name of ["dir/./", "./", "dir/../", "dir/.//"]) {
+    expect([name, g.open(name, O_CREAT)]).toEqual([name, EISDIR]);
+    expect([name, g.open(name, O_CREAT | O_EXCL)]).toEqual([name, EEXIST]);
+  }
+  expect(g.open("file/./", O_CREAT | O_EXCL)).toBe(ENOTDIR);
+  expect(g.open("missing/../", O_CREAT | O_EXCL)).toBe(ENOENT);
+  // The descriptor namespace's names are entries too, so the slash makes them EISDIR.
+  for (const name of ["dev/null/", "dev/fd/0/", "dev/stdin/"]) {
+    expect([name, g.open(name, O_CREAT)]).toEqual([name, EISDIR]);
+    expect([name, g.open(name, O_CREAT | O_EXCL)]).toEqual([name, EISDIR]);
+  }
+});
+
+test("a guarded O_CREAT open of a name ending in a slash agrees with path_open", () => {
+  const g = guest();
+  expect(g.mkfifo("fifo")).toBe(SUCCESS);
+  for (const name of ["file/", "dir/", "fifo/", "dangling/", "loop/", "deep/", "new/"]) {
+    expect([name, g.cooperative(name, O_CREAT)]).toEqual([name, EISDIR]);
+    expect([name, g.cooperative(name, O_CREAT | O_EXCL)]).toEqual([name, EISDIR]);
+  }
+  for (const name of ["dir/./", "dir/../"]) {
+    expect([name, g.cooperative(name, O_CREAT)]).toEqual([name, EISDIR]);
+    expect([name, g.cooperative(name, O_CREAT | O_EXCL)]).toEqual([name, EEXIST]);
+  }
+  expect(g.cooperative("dev/null/", O_CREAT)).toBe(EISDIR);
+  expect(g.cooperative("file/x/", O_CREAT)).toBe(ENOTDIR);
+  expect(g.cooperative("missing/x/", O_CREAT)).toBe(ENOENT);
+  expect(g.stat("new")).toBe(ENOENT);
+});
+
+test("link looks its source up before the new name", () => {
+  const g = guest();
+  for (const name of ["file/", "file", "new/", "dir", "file/x"]) {
+    expect([name, g.link(name, "missing")]).toEqual([name, ENOENT]);
+  }
+  expect(g.link("new", "file/")).toBe(ENOTDIR);
+  expect(g.link("new", "dir")).toBe(EPERM);
+  expect(g.link("file", "dir/")).toBe(EEXIST);
+  expect(g.link("new", "dir/")).toBe(EPERM);
+  expect(g.link("new", "dirlink/")).toBe(EPERM);
+  expect(g.stat("new")).toBe(ENOENT);
 });
 
 test("every open of a FIFO fails without changing it", () => {
