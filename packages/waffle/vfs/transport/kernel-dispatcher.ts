@@ -946,8 +946,7 @@ export class VfsKernelDispatcher {
           () => this.canAdmit(state),
           (res, len, replyFlags, replyEpoch) =>
             this.finishOk(state, res, len, replyFlags, replyEpoch),
-          (res, len, releases, replyFlags) =>
-            this.finishReleasing(state, res, len, releases, replyFlags),
+          (res, len, releases) => this.finishReleasing(state, res, len, releases),
           (errno, replyFlags, replyEpoch) => this.finishError(state, errno, replyFlags, replyEpoch),
           () => this.supervisor.currentNamespaceEpoch,
           () => this.supervisor.bumpNamespaceEpoch(),
@@ -1018,11 +1017,7 @@ export class VfsKernelDispatcher {
     const release = proc.fds.releasing((req.flags & CloseFlag.HELD) !== 0, () =>
       proc.fds.close(fd, expectedIncarnation),
     );
-    if (!release) {
-      this.finishOk(state, 0n, 0);
-      return;
-    }
-    this.finishReleasing(state, 0n, 0, [release], ReplyFlagBit.RELEASE_HERE);
+    this.finishReleasing(state, 0n, 0, release ? [release] : []);
   }
 
   private async handleEndpointIo(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
@@ -1604,8 +1599,8 @@ export class VfsKernelDispatcher {
     resultVal: bigint,
     frameLen: number,
     releases: readonly PipeRingRelease[],
-    replyFlags = 0,
   ): void {
+    const replyFlags = releases.length > 0 ? ReplyFlagBit.RELEASE_HERE : 0;
     // Recorded before the reply publishes, so a retire that follows finds it.
     this.handover.handOver(state.view.laneId, releases, replyFlags);
     if (!this.finishOk(state, resultVal, frameLen, replyFlags)) {

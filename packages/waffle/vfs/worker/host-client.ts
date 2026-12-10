@@ -301,18 +301,8 @@ export class VfsWorkerHostClient {
       }
       return;
     }
-    if (data.type === "pipe-ring-request") {
-      this.answerPipeRing(data.pipeId, data.reply);
-      return;
-    }
-    if (data.type === "pipe-ring-released") {
-      const server = this.pipeRingServer;
-      if (server) isolate(() => server.unmap(data.pipeId));
-      return;
-    }
-    if (data.type === "pipe-ring-fault") {
-      const server = this.pipeRingServer;
-      if (server) isolate(() => server.fault(new Error(data.message)));
+    if (isPipeRingEvent(data)) {
+      this.pipeRingEvent(data);
       return;
     }
     if (data.type === "watch-wake") {
@@ -438,6 +428,18 @@ export class VfsWorkerHostClient {
     // Settles only on proof or once no proof can come; a caller bounds its own wait on it.
     watch.anchors.expectExit(stopped);
     return watch.exited.promise;
+  }
+
+  /** The kernel's requests and reports about the pipe rings it holds. */
+  private pipeRingEvent(data: PipeRingEvent): void {
+    if (data.type === "pipe-ring-request") {
+      this.answerPipeRing(data.pipeId, data.reply);
+      return;
+    }
+    const server = this.pipeRingServer;
+    if (!server) return;
+    if (data.type === "pipe-ring-released") isolate(() => server.unmap(data.pipeId));
+    else isolate(() => server.fault(new Error(data.message)));
   }
 
   /**
@@ -1508,6 +1510,19 @@ export interface PipeRingServer {
   unmap(pipeId: string): void;
   /** The kernel could not release a ring reference it held, so the reference leaked. */
   fault(error: Error): void;
+}
+
+type PipeRingEvent = Extract<
+  KernelWorkerNotification,
+  { readonly type: "pipe-ring-request" | "pipe-ring-released" | "pipe-ring-fault" }
+>;
+
+function isPipeRingEvent(data: KernelWorkerNotification): data is PipeRingEvent {
+  return (
+    data.type === "pipe-ring-request" ||
+    data.type === "pipe-ring-released" ||
+    data.type === "pipe-ring-fault"
+  );
 }
 
 /** Run a page callback whose throw must not interrupt the caller's cleanup. */

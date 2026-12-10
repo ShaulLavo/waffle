@@ -51,15 +51,11 @@ export interface Phase2DispatchHost {
   canAdmit(): boolean;
   finishOk(res: bigint, payloadLen: number, replyFlags?: number, replyEpoch?: number): void;
   /**
-   * Reply with ring releases the lane performs (`ReplyFlagBit.RELEASE_HERE`). The kernel keeps
-   * them until the lane's next request, and releases them itself if the lane goes away first.
+   * Reply, handing the lane `releases` to perform (`ReplyFlagBit.RELEASE_HERE` when any). The
+   * kernel keeps them until the lane's next request, and releases them itself if the lane goes
+   * away first.
    */
-  finishReleasing(
-    res: bigint,
-    payloadLen: number,
-    releases: readonly PipeRingRelease[],
-    replyFlags?: number,
-  ): void;
+  finishReleasing(res: bigint, payloadLen: number, releases: readonly PipeRingRelease[]): void;
   finishError(errno: number, replyFlags?: number, replyEpoch?: number): void;
   currentNamespaceEpoch(): number;
   getPayloadView(): Uint8Array;
@@ -141,11 +137,7 @@ function handleDup2(host: Phase2DispatchHost, pid: number, req: Phase2OpRequest)
     // The reply carries the new slot's exact grant, so the guest binds it without a second call.
     length = encodeSlotDescription(proc.fds.describe(installed), host.getPayloadView());
   });
-  if (!release) {
-    host.finishOk(BigInt(installed), length);
-    return;
-  }
-  host.finishReleasing(BigInt(installed), length, [release], ReplyFlagBit.RELEASE_HERE);
+  host.finishReleasing(BigInt(installed), length, release ? [release] : []);
 }
 
 function dup2Into(
@@ -259,12 +251,7 @@ function handleCloseMany(host: Phase2DispatchHost, pid: number, req: Phase2OpReq
     }
   }
   if (failure === undefined) {
-    host.finishReleasing(
-      BigInt(closed),
-      verdicts.byteLength,
-      releases,
-      releases.length > 0 ? ReplyFlagBit.RELEASE_HERE : 0,
-    );
+    host.finishReleasing(BigInt(closed), verdicts.byteLength, releases);
     return;
   }
   // The reply carries the first failure's errno and no verdicts, so the kernel releases those.
