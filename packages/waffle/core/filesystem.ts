@@ -272,14 +272,14 @@ export interface FileSystem {
     chunks: readonly Uint8Array[],
   ): { written: number; offset: number } | number;
   /** Zero on success, positive WASI errno on failure. */
-  resize(handle: FileHandle, size: number, truncate: boolean): number;
+  resize(handle: FileHandle, size: bigint, truncate: boolean): number;
   /**
    * Set the size of the regular file behind open handle `handle` as `truncate(2)` of a name for it
    * (`/proc/self/fd/N`) does: a directory is EISDIR and any other non-regular file EINVAL, then the
    * inode's write permission decides, not the handle's access. No descriptor is opened or closed,
    * so the caller's record locks stay. Zero on success, positive WASI errno on failure.
    */
-  truncateInode(handle: FileHandle, size: number): number;
+  truncateInode(handle: FileHandle, size: bigint): number;
   /** Set each given time; null leaves it alone. Any change also sets ctime to now.
    * Zero on success, positive WASI errno on failure. */
   setTimes(handle: FileHandle, atime: FileTime | null, mtime: FileTime | null): number;
