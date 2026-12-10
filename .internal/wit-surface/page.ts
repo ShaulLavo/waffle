@@ -11,6 +11,7 @@ import {
 } from "../../packages/waffle/proc/worker-client.js";
 import { createWorkerPipeCodec } from "../../packages/waffle/proc/worker-pipes.js";
 import { publishHostSpawn } from "../../packages/waffle/proc/owner/host-spawn.js";
+import { SignalClaim } from "../../packages/waffle/proc/signals.js";
 
 export async function open() {
   const original = globalThis.Worker;
@@ -81,6 +82,7 @@ export async function open() {
     codec: createWorkerPipeCodec(),
     postMessage: (message) => notices.push(message),
     processOwner: service.processOwner(rootPid),
+    signalClaim: SignalClaim.MAIN,
   });
   const supervisor = await service.ready();
 
