@@ -240,6 +240,12 @@ async function preadText(lane: VfsGuestClient, fd: number): Promise<string> {
   return decoder.decode(buffer.subarray(0, count));
 }
 
+/** The descriptor numbers `/proc/<pid>/fd` lists. */
+async function fdNames(lane: VfsGuestClient, pid: number): Promise<string[]> {
+  const entries = await lane.readdir(`/proc/${pid}/fd`);
+  return entries.map((entry) => decoder.decode(entry.name)).filter((name) => /^\d+$/.test(name));
+}
+
 /** The `Name:` and `Uid:` lines of `status`. */
 function statusIdentity(status: string) {
   return { name: /^Name:\t(.*)$/m.exec(status)?.[1], uid: /^Uid:\t(.*)$/m.exec(status)?.[1] };
@@ -254,6 +260,9 @@ test("a spawned child shows its parent's name and credentials until the page att
   f.registerGuest(executable, Promise.resolve());
   const parentStatus = await procText(observer.lane, `/proc/${parent.pid}/status`);
   const parentCmdline = await procText(observer.lane, `/proc/${parent.pid}/cmdline`);
+  // The parent holds a descriptor its child does not inherit.
+  await parent.lane.open("/", { access: "read", directory: true });
+  expect(await fdNames(observer.lane, parent.pid)).not.toEqual([]);
   const held = holdChildAttach(f);
   // The spawn returns at the owner's commit, without waiting for the page's attach.
   const pid = await parent.client.spawnAsync(
@@ -271,10 +280,7 @@ test("a spawned child shows its parent's name and credentials until the page att
   expect(window).toContain(`PPid:\t${parent.pid}\n`);
   expect(await procText(observer.lane, `/proc/${pid}/cmdline`)).toBe(parentCmdline);
   // It borrows the parent's program, never the parent's descriptors.
-  const fds = await observer.lane.readdir(`/proc/${pid}/fd`);
-  expect(
-    fds.map((entry) => decoder.decode(entry.name)).filter((name) => /^\d+$/.test(name)),
-  ).toEqual([]);
+  expect(await fdNames(observer.lane, pid)).toEqual([]);
   // One descriptor across the attach: its first read shows the parent, and once the child's own
   // record exists a read at 0 shows the child, under a new content version. A reader that checks
   // the version around its read, as readFileAtomically does, sees the change.

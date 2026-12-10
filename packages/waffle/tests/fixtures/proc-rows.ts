@@ -5,6 +5,7 @@ import {
   reserveDirectoryProcess,
 } from "../../proc/directory.js";
 import type { RunState } from "../../proc/directory/admission.js";
+import { JobLifetime } from "../../proc/types.js";
 import { directoryState } from "../../proc/directory/state.js";
 import { claimOutcome } from "../../proc/outcome.js";
 import { createWorkerProcessTransport, workerProcessState } from "../../proc/worker-client.js";
@@ -28,6 +29,21 @@ export function procRows(rootPid: number, rootContext: number, capacity = 8) {
       const handle = { ...root, ...child };
       bindContext(handle, context);
       return handle;
+    },
+    /** Publish a thread row `tid` of `process`: one more row under the process's logical pid. */
+    thread(process: Handle, tid: number): Handle {
+      const row = reserveDirectoryProcess(
+        process,
+        tid,
+        directoryState(process).pid,
+        state.job,
+        rootPid,
+        state.jobSlot,
+        true,
+        JobLifetime.INDEPENDENT,
+        "thread",
+      );
+      return { ...process, ...row };
     },
     /** The owner's exec commit: the row now names the successor's context. */
     bindContext,
