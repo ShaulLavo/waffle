@@ -9,11 +9,19 @@ import type { FileHandle } from "../../core/filesystem.js";
 export interface ForkFrame {
   /** The first handle the child made: every record below it is the parent's. */
   readonly mark: FileHandle;
+  /**
+   * How many transient handles the parent had queued. Handles join the queue as they are made, so
+   * the parent's are its first `queued` entries, and the child evicts only the ones after them.
+   */
+  readonly queued: number;
   /** The first incarnation scope the child made. */
   readonly firstScope: number;
   readonly preopens: ReadonlyMap<string, FileHandle>;
   readonly incarnations: ReadonlyMap<number, number>;
 }
+
+/** Outside a fork child every queued handle is the realm's own. */
+const NO_PARENT_QUEUED = 0;
 
 /** Replace every entry of `target` with the entries of `source`. */
 export function restoreMap<K, V>(target: Map<K, V>, source: ReadonlyMap<K, V>): void {
@@ -21,37 +29,24 @@ export function restoreMap<K, V>(target: Map<K, V>, source: ReadonlyMap<K, V>): 
   for (const [key, value] of source) target.set(key, value);
 }
 
+/** How many of the transient queue's first handles belong to the innermost fork child's parent. */
+export function parentQueued(frames: readonly ForkFrame[]): number {
+  return frames[frames.length - 1]?.queued ?? NO_PARENT_QUEUED;
+}
+
 /**
- * Evict the oldest handles of `queue` at or above `floor` while more than `limit` of them remain.
- * Handles below `floor` are a fork parent's: they stay queued, in order, for the parent to evict.
+ * Evict the oldest handles of `queue` after its first `kept` while more than `limit` of them
+ * remain. The first `kept` are a fork parent's: they stay queued, in order, for the parent to evict.
  */
 export function evictQueued(
   queue: FileHandle[],
-  floor: FileHandle,
+  kept: number,
   limit: number,
   evict: (handle: FileHandle) => void,
 ): void {
-  if (floor === 0) {
+  if (kept === NO_PARENT_QUEUED) {
     while (queue.length > limit) evict(queue.shift()!);
     return;
   }
-  let own = 0;
-  for (const handle of queue) if (handle >= floor) own++;
-  for (let index = 0; own > limit && index < queue.length;) {
-    const handle = queue[index]!;
-    if (handle < floor) {
-      index++;
-      continue;
-    }
-    queue.splice(index, 1);
-    own--;
-    evict(handle);
-  }
-}
-
-/** Remove every handle at or above `floor` from `queue`, keeping the order of the rest. */
-export function dropQueuedFrom(queue: FileHandle[], floor: FileHandle): void {
-  let kept = 0;
-  for (const handle of queue) if (handle < floor) queue[kept++] = handle;
-  queue.length = kept;
+  while (queue.length - kept > limit) evict(queue.splice(kept, 1)[0]!);
 }

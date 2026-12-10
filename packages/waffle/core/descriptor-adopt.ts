@@ -1,4 +1,5 @@
 import { ENOTSUP } from "./control/errno.js";
+import { reflectApply } from "../proc/intrinsics/core.ts";
 import type { AdoptedSlot } from "./filesystem.js";
 import { SlotKind } from "./slot-kind.js";
 import type { Stream } from "./descriptors.js";
@@ -13,6 +14,11 @@ const UNMAPPABLE_STREAM_KIND = {
   [SlotKind.DEVICE]: "device",
 } as const satisfies Partial<Record<number, Stream["kind"]>>;
 
+const WeakMapConstructor = WeakMap;
+const weakMapHas = WeakMap.prototype.has;
+const weakMapSet = WeakMap.prototype.set;
+const unmappableStreams = new WeakMapConstructor<object, true>();
+
 function unmappableKind(slotKind: number): Stream["kind"] {
   return UNMAPPABLE_STREAM_KIND[slotKind as keyof typeof UNMAPPABLE_STREAM_KIND] ?? "device";
 }
@@ -26,7 +32,7 @@ function unmappableKind(slotKind: number): Stream["kind"] {
  */
 export function unmappableEndpoint(slotKind: number): Stream {
   const refuse = () => -ENOTSUP;
-  return {
+  const stream: Stream = {
     kind: unmappableKind(slotKind),
     read: refuse,
     write: refuse,
@@ -34,4 +40,14 @@ export function unmappableEndpoint(slotKind: number): Stream {
     tryWrite: refuse,
     readiness: () => ({ readable: false, writable: false, hangup: false, error: ENOTSUP }),
   };
+  reflectApply(weakMapSet, unmappableStreams, [stream, true]);
+  return stream;
+}
+
+/**
+ * Whether `resource` is an endpoint this realm cannot map. An exec or spawn that would carry one
+ * fails `ENOTSUP` until the kernel's endpoint relay exports it by slot.
+ */
+export function isUnmappableEndpoint(resource: object): boolean {
+  return reflectApply(weakMapHas, unmappableStreams, [resource]) as boolean;
 }

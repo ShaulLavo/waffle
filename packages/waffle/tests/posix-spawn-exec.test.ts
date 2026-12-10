@@ -3957,6 +3957,7 @@ describe("S1c Round 4 & Round 5 review coverage (ordered alias export, deferred 
         // The codec exports the real kernel fds, so placement only renumbers the guest binding.
         placeHandle: (handle, target) => ({ handle, kernelFd: target, snapshot: undefined }),
         slotOccupied: () => false,
+        listSlots: () => [],
         adoptSlot: () => -8,
         closeSlot: () => false,
         parkHandle: () => 0,
