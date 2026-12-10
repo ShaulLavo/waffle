@@ -96,6 +96,18 @@ test("status reports the owner's run state, and a zombie keeps only status", asy
   expect(await k.errno({ type: "stat", path: `/proc/${CHILD}` })).toBeUndefined();
 });
 
+test("a thread's row is not a process: /proc lists only its process's pid", async () => {
+  const k = await kernel();
+  const tid = CHILD + 1;
+  k.rows.thread(k.child, tid);
+  const listed = await k.call({ type: "lookup", path: "/proc" });
+  if (!listed.ok) throw new Error(listed.message);
+  const names = Array.from((listed.result as { children: Map<string, unknown> }).children.keys());
+  expect(names).toContain(String(CHILD));
+  expect(names).not.toContain(String(tid));
+  expect(await k.errno({ type: "stat", path: `/proc/${tid}` })).toBe(Errno.ENOENT);
+});
+
 test("a read after reap fails ESRCH, while a path lookup of the gone pid fails ENOENT", async () => {
   const k = await kernel();
   const file = await k.open(`/proc/${CHILD}/status`);
