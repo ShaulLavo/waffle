@@ -197,6 +197,7 @@ export const enforcedModules = [
   "core/control/errors.ts",
   "proc/tty/table.ts",
   "proc/tty/endpoint.ts",
+  "proc/tty/relayed.ts",
   "proc/tty/client.ts",
   "thread/guest-bootstrap.ts",
   "thread/guest-worker.ts",
