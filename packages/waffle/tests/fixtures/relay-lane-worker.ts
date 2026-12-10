@@ -4,7 +4,12 @@ import {
   descriptorSlotIncarnation,
   type Stream,
 } from "../../core/descriptors.js";
-import type { EndpointRelay } from "../../core/relayed-pipe.js";
+import type { EndpointRelay } from "../../core/relay/endpoint.js";
+import {
+  installRuntimeTerminals,
+  type TerminalOutputConnection,
+} from "../../browser/terminal-output.js";
+import { hostOutputWriter } from "../../browser/worker/stdio.js";
 import { createFilesystemDescriptorCodec } from "../../proc/filesystem-codec.js";
 import {
   WorkerProcessClient,
@@ -15,7 +20,10 @@ import type { VfsConnection } from "../../vfs/runtime-bridge.js";
 import { endpointRelayClient } from "../../vfs/wasi/endpoint-relay-client.js";
 import { createKernelLane, type KernelLane } from "./kernel-lane.js";
 import {
+  filestatLane,
   relayLanePreview1,
+  seekLane,
+  tellLane,
   RelayControl,
   RelayIo,
   RelayLaneOp,
@@ -30,6 +38,8 @@ interface Start {
   readonly connection: VfsConnection;
   readonly wake: SharedArrayBuffer;
   readonly control: SharedArrayBuffer;
+  /** Lane B's own terminal output buffer, which the page delivers to the root's destination. */
+  readonly terminal: TerminalOutputConnection;
 }
 
 /** The process the spawn and exec attempts run as. */
@@ -86,11 +96,19 @@ function slotOf(target: KernelLane, fd: number) {
 function relayIo(request: RelayLaneRequest): RelayIoResult {
   const slot = request.slot!;
   if (request.io === RelayIo.POLL) return { error: relay!.readiness(slot).error ?? 0 };
+  if (request.io === RelayIo.SEEK)
+    return offsetIo(relay!.seek(slot, request.offset ?? 0n, request.whence ?? 0));
+  if (request.io === RelayIo.TELL) return offsetIo(relay!.tell(slot));
   if (request.io === RelayIo.WRITE)
     return { result: relay!.tryWrite(slot, [utf8.encode(request.text ?? "")]) };
   const buffer = new Uint8Array(RELAY_BYTES);
   const result = relay!.tryRead(slot, [buffer]);
   return { result, text: text.decode(buffer.subarray(0, Math.max(result, 0))) };
+}
+
+/** A relayed offset, or the negative errno in its place. */
+function offsetIo(offset: bigint | number): RelayIoResult {
+  return typeof offset === "number" ? { result: offset } : { result: 0, offset };
 }
 
 /** A nonblocking read straight from `fd`'s stream, after the table refreshed its binding. */
@@ -179,6 +197,12 @@ function run(target: KernelLane, request: RelayLaneRequest): unknown {
       return attempt(target, false);
     case RelayLaneOp.EXEC:
       return attempt(target, true);
+    case RelayLaneOp.SEEK:
+      return seekLane(target, request.fd, request.offset ?? 0n, request.whence ?? 0);
+    case RelayLaneOp.TELL:
+      return tellLane(target, request.fd);
+    case RelayLaneOp.FILESTAT:
+      return filestatLane(target, request.fd);
   }
 }
 
@@ -189,7 +213,15 @@ async function start(data: Start): Promise<void> {
   // The raw relay requests some tests make go straight through a client of their own.
   relay = endpointRelayClient(lane.fs.client, lane.fs.descriptorControl);
   const control = new Int32Array(data.control);
-  await lane.fs.installRelayedPipes(lane.wasi.descriptors, {
+  const interrupted = () => Atomics.load(control, RelayControl.INTERRUPT) !== 0;
+  const output = hostOutputWriter(data.terminal, {
+    checkActive() {},
+    interrupted,
+    // The page services the buffer when the test asks, so a write waits on credit alone.
+    doorbell() {},
+  });
+  installRuntimeTerminals(lane.wasi.descriptors, output);
+  await lane.fs.installRelayedEndpoints(lane.wasi.descriptors, {
     wake: new Int32Array(data.wake),
     // A stopped job parks here until it continues, as a guest's stop check does.
     checkActive() {
@@ -197,7 +229,7 @@ async function start(data: Start): Promise<void> {
         Atomics.wait(control, RelayControl.STOP, 1);
       }
     },
-    interrupted: () => Atomics.load(control, RelayControl.INTERRUPT) !== 0,
+    interrupted,
   });
 }
 

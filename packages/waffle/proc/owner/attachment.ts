@@ -1,6 +1,7 @@
 import { allocateSharedControl } from "../../memory/allocator.js";
 import {
   arrayAppend,
+  cryptoRandomUUID,
   isSharedArrayBuffer,
   objectGetOwnPropertyDescriptor,
   objectGetPrototypeOf,
@@ -16,6 +17,7 @@ import {
   weakMapHas,
   weakMapSet,
 } from "../intrinsics.ts";
+import type { CursorPublisher } from "../../core/filesystem.js";
 import type { PipeDirection } from "../../core/slot-kind.js";
 import type { PipeEndpointHandle, PipeReservation } from "../pipes.js";
 import type { TtyRole } from "../tty/table.js";
@@ -158,6 +160,8 @@ export const AttachmentPortType = objectFreeze({
   ATTACH: "attach",
   WITHDRAWN: "withdrawn",
   PIPE: "pipe",
+  CURSOR: "cursor",
+  CURSOR_WITHDRAWN: "cursor-withdrawn",
 });
 
 /** Guest to page, on the image's attachment port, in the order the guest posted them. */
@@ -168,7 +172,13 @@ export type AttachmentPortMessage =
       readonly attachment: SpawnAttachment;
     }
   | { readonly type: typeof AttachmentPortType.WITHDRAWN; readonly id: number }
-  | { readonly type: typeof AttachmentPortType.PIPE; readonly handle: unknown };
+  | { readonly type: typeof AttachmentPortType.PIPE; readonly handle: unknown }
+  | {
+      readonly type: typeof AttachmentPortType.CURSOR;
+      readonly cursor: string;
+      readonly cell: SharedArrayBuffer;
+    }
+  | { readonly type: typeof AttachmentPortType.CURSOR_WITHDRAWN; readonly cursor: string };
 
 /** The guest's end of its image's attachment port. */
 export class OwnerAttachmentPort {
@@ -190,6 +200,24 @@ export class OwnerAttachmentPort {
     this.port.postMessage({ type: AttachmentPortType.PIPE, handle });
     this.announce();
   }
+  /**
+   * Synthetic files' offset cells, each posted under a new unguessable id that the file's kernel
+   * slot carries: the kernel maps the cell from the page by it. Posts and withdrawals are counted
+   * as pipe notices are, so an image's stop waits for them and they reach the page before its
+   * port closes.
+   */
+  readonly cursors: CursorPublisher = {
+    post: (cell) => {
+      const cursor = cryptoRandomUUID();
+      this.port.postMessage({ type: AttachmentPortType.CURSOR, cursor, cell });
+      this.announce();
+      return cursor;
+    },
+    withdraw: (cursor) => {
+      this.port.postMessage({ type: AttachmentPortType.CURSOR_WITHDRAWN, cursor });
+      this.announce();
+    },
+  };
 }
 
 /** A pure function of the request, so the producer and the owner agree on it. */

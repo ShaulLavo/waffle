@@ -152,7 +152,7 @@ export async function admissionControl(capacity = 16) {
     onError: (error) => errors.push(error),
     processOwnerWorker: owner.source,
     filesystem: {
-      servePipeRings: () => Promise.resolve(),
+      serveKernelEndpoints: () => Promise.resolve(),
       // Page receipt mints each spawned child's identity; its sections name the child's actor.
       async attachSpawned(): Promise<StagedSuccessor> {
         const entry = actor(0, supplied);

@@ -294,10 +294,14 @@ export class ProcessImages {
 
   /** Resolve the root directory transport owning a live child with filesystem context `contextKey`. */
   rootTransportForContextKey(contextKey: number): WorkerProcessTransport | undefined {
+    const rootPid = this.rootPidForContextKey(contextKey);
+    return rootPid === undefined ? undefined : this.owners.rootDirectories.transportFor(rootPid);
+  }
+
+  /** The root of the live child with filesystem context `contextKey`. */
+  rootPidForContextKey(contextKey: number): number | undefined {
     for (const child of this.children.values()) {
-      if (child.filesystem.contextKey === contextKey) {
-        return this.owners.rootDirectories.transportFor(child.identity.rootPid);
-      }
+      if (child.filesystem.contextKey === contextKey) return child.identity.rootPid;
     }
     return undefined;
   }
@@ -961,7 +965,7 @@ export class ProcessImages {
       }),
       observation: context.observation,
       notifications: child.notifications?.connection,
-      terminalOutput: output.buffer,
+      terminalOutput: output.connection,
       network: options.network?.connection,
       socketLane: this.socketLanes.connectionOf(child.socketLane),
       parkLane: posted[AttachmentName.PARK] as SharedArrayBuffer,

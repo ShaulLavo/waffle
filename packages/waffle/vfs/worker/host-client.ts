@@ -46,6 +46,7 @@ import {
   type HostWatchNotification,
   type HostWriteFileResult,
   type InstalledSocketFd,
+  isCursorEvent,
   isPipeRingEvent,
   type KernelWorkerInitConfig,
   type KernelWorkerInitResult,
@@ -56,6 +57,8 @@ import {
   type KernelWorkerRequest,
   type KernelWorkerResponse,
   type PipeRingEvent,
+  CursorEventType,
+  type CursorEvent,
   PipeRingEventType,
   type PosixBoundSocketPath,
   type PosixSocketKey,
@@ -126,7 +129,7 @@ export class VfsWorkerHostClient {
   private readonly watchListeners = new Map<number, (event: HostWatchNotification) => void>();
   private readonly lastFdClosedListeners = new Set<(drop: LastRefDrop) => void>();
   private readonly lastRefDropListeners = new Set<(drop: LastRefDrop) => void>();
-  private pipeRingServer: PipeRingServer | undefined;
+  private endpointServer: KernelEndpointServer | undefined;
   private readonly watchWakeListeners = new Set<(laneId: number) => void>();
   /** Page proxies of kernel objects, mapped back to their kernel handle. */
   private readonly remoteHandles = new WeakMap<object, number>();
@@ -310,6 +313,10 @@ export class VfsWorkerHostClient {
       this.pipeRingEvent(data);
       return;
     }
+    if (isCursorEvent(data)) {
+      this.cursorEvent(data);
+      return;
+    }
     if (data.type === "watch-wake") {
       for (const listener of Array.from(this.watchWakeListeners)) {
         isolate(() => listener(data.laneId));
@@ -441,10 +448,31 @@ export class VfsWorkerHostClient {
       this.answerPipeRing(data.pipeId, data.reply);
       return;
     }
-    const server = this.pipeRingServer;
+    const server = this.endpointServer;
     if (!server) return;
     if (data.type === PipeRingEventType.RELEASED) isolate(() => server.unmap(data.pipeId));
     else isolate(() => server.fault(new Error(data.message)));
+  }
+
+  /**
+   * The kernel's requests for the synthetic-file cursors it relays. A request waits for the lane's
+   * post of the cell; a page that serves no pipes answers `undefined`.
+   */
+  private cursorEvent(data: CursorEvent): void {
+    const server = this.endpointServer;
+    if (data.type === CursorEventType.RELEASED) {
+      if (server) isolate(() => server.cursorReleased(data.cursor));
+      return;
+    }
+    const reply = data.reply;
+    const answer = (cell: SharedArrayBuffer | undefined) => {
+      reply.postMessage(cell);
+      reply.close();
+    };
+    if (!server) return answer(undefined);
+    let cell: Promise<SharedArrayBuffer | undefined> = Promise.resolve(undefined);
+    isolate(() => (cell = server.cursor(data.cursor, data.installer)));
+    void cell.then(answer, () => answer(undefined));
   }
 
   /**
@@ -453,7 +481,7 @@ export class VfsWorkerHostClient {
    */
   private answerPipeRing(pipeId: string, reply: MessagePort): void {
     let handle: PipeSharedHandle | undefined;
-    const server = this.pipeRingServer;
+    const server = this.endpointServer;
     if (server) isolate(() => (handle = server.map(pipeId)));
     reply.postMessage(handle);
     reply.close();
@@ -463,9 +491,9 @@ export class VfsWorkerHostClient {
    * Serve the pipes this page attached to the kernel: lanes then hand it the rings of the pipe
    * ends they install, and it maps a pipe through `server` while it relays or releases one.
    */
-  servePipeRings(server: PipeRingServer): Promise<void> {
-    this.pipeRingServer = server;
-    return this.send({ type: KernelRequestType.SERVE_PIPE_RINGS }) as Promise<void>;
+  serveKernelEndpoints(server: KernelEndpointServer): Promise<void> {
+    this.endpointServer = server;
+    return this.send({ type: KernelRequestType.SERVE_KERNEL_ENDPOINTS }) as Promise<void>;
   }
 
   /** A request that arrives once parked waits ended declines without calling the handler. */
@@ -1511,14 +1539,21 @@ function disposedError(): VfsErrnoError {
   return new VfsErrnoError(Errno.EBADF, "VFS Kernel Worker is disposed");
 }
 
-/** What the page serves the kernel for the pipe rings it holds. */
-export interface PipeRingServer {
+/** What the page serves the kernel for the endpoints it relays: pipe rings and cursors. */
+export interface KernelEndpointServer {
   /** Pipe `pipeId`'s shared state, held for the kernel until `unmap`; `undefined` if not served. */
   map(pipeId: string): PipeSharedHandle | undefined;
   /** The kernel no longer maps pipe `pipeId`. */
   unmap(pipeId: string): void;
   /** The kernel could not release a ring reference it held, so the reference leaked. */
   fault(error: Error): void;
+  /**
+   * Synthetic-file cursor `cursorId`'s cell, once a lane of fs context `installer` posted it;
+   * `undefined` once nothing will. The page keeps the cell for the kernel until `cursorReleased`.
+   */
+  cursor(cursorId: string, installer: number): Promise<SharedArrayBuffer | undefined>;
+  /** The description that installed cursor `cursorId` is gone. */
+  cursorReleased(cursorId: string): void;
 }
 
 /** Run a page callback whose throw must not interrupt the caller's cleanup. */

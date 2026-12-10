@@ -1,8 +1,10 @@
 import type { Readiness } from "../../core/descriptors.js";
 import type { DescriptorControl } from "../../core/filesystem.js";
-import type { EndpointRelay, RelaySlot } from "../../core/relayed-pipe.js";
+import type { EndpointRelay, RelaySlot } from "../../core/relay/endpoint.js";
 import type { VfsGuestClient } from "../transport/guest-client.js";
+import { Errno } from "../errno.js";
 import {
+  ENDPOINT_POLL_NBYTES_SHIFT,
   EndpointIoOp,
   EndpointReadiness,
   LANE_PAYLOAD_BYTES,
@@ -10,8 +12,8 @@ import {
 } from "../transport/lane-layout.js";
 import { posixToWasiErrno } from "./errno-map.js";
 
-/** `ENDPOINT_IO` `POLL` packs the readable byte count above the readiness bits. */
-const NBYTES_SHIFT = 8n;
+/** The largest `whence` a `SEEK` request's one payload byte carries. */
+const MAX_WHENCE = 0xff;
 
 function totalLength(chunks: readonly Uint8Array[]): number {
   let total = 0;
@@ -44,20 +46,25 @@ function gather(chunks: readonly Uint8Array[]): Uint8Array {
 }
 
 /**
- * The kernel's endpoint relay over `client`'s lane, one `ENDPOINT_IO` per transfer, naming the
- * slots `control` holds handles for. Only a lane that installs relayed pipes
- * (`installRelayedPipes`) loads it.
+ * The kernel's endpoint relay over `client`'s lane, one `ENDPOINT_IO` per operation, naming the
+ * slots `control` holds handles for. Only a lane that installs relayed endpoints
+ * (`installRelayedEndpoints`) loads it.
  */
 export function endpointRelayClient(
   client: VfsGuestClient,
   control: Pick<DescriptorControl, "inspectHandle">,
 ): EndpointRelay {
-  const invoke = (op: EndpointIoOp, slot: RelaySlot, count: number, payload?: Uint8Array) =>
+  const invoke = (
+    op: EndpointIoOp,
+    slot: RelaySlot,
+    count: number | bigint,
+    payload?: Uint8Array,
+  ) =>
     client.invokeSync(
       VfsOpcode.ENDPOINT_IO,
       op,
       BigInt(slot.fd),
-      BigInt(count),
+      BigInt.asUintN(64, BigInt(count)),
       BigInt(slot.incarnation),
       payload,
     );
@@ -77,9 +84,7 @@ export function endpointRelayClient(
       return result;
     },
     tryWrite(slot, chunks) {
-      const reply = invoke(EndpointIoOp.WRITE, slot, 0, gather(chunks));
-      if (reply.errno !== 0) return -posixToWasiErrno(reply.errno);
-      return Number(BigInt.asIntN(64, reply.res));
+      return result(invoke(EndpointIoOp.WRITE, slot, 0, gather(chunks)));
     },
     readiness(slot): Readiness {
       const reply = invoke(EndpointIoOp.POLL, slot, 0);
@@ -96,8 +101,28 @@ export function endpointRelayClient(
         readable: (bits & EndpointReadiness.READABLE) !== 0,
         writable: (bits & EndpointReadiness.WRITABLE) !== 0,
         hangup: (bits & EndpointReadiness.HANGUP) !== 0,
-        nbytes: Number(reply.res >> NBYTES_SHIFT),
+        nbytes: Number(reply.res >> ENDPOINT_POLL_NBYTES_SHIFT),
       };
     },
+    claim(slot, requested) {
+      return result(invoke(EndpointIoOp.READ, slot, requested));
+    },
+    seek(slot, delta, whence) {
+      // No whence is that large, and one byte would carry a truncated one the kernel accepts.
+      if (!Number.isInteger(whence) || whence < 0 || whence > MAX_WHENCE) {
+        return -posixToWasiErrno(Errno.EINVAL);
+      }
+      const reply = invoke(EndpointIoOp.SEEK, slot, delta, Uint8Array.of(whence));
+      return reply.errno === 0 ? BigInt.asIntN(64, reply.res) : -posixToWasiErrno(reply.errno);
+    },
+    tell(slot) {
+      const reply = invoke(EndpointIoOp.TELL, slot, 0);
+      return reply.errno === 0 ? BigInt.asIntN(64, reply.res) : -posixToWasiErrno(reply.errno);
+    },
   };
+}
+
+/** A reply's `res` as a count or offset that fits a number, or its negative WASI errno. */
+function result(reply: { readonly errno: number; readonly res: bigint }): number {
+  return reply.errno === 0 ? Number(BigInt.asIntN(64, reply.res)) : -posixToWasiErrno(reply.errno);
 }

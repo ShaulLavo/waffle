@@ -22,9 +22,18 @@ export interface AttachmentJoinsHost {
   attachPipe(handle: unknown, rootPid: number): PipeNoticeDisposition;
   /** False once the root the image was admitted under is released. */
   rootLive(rootPid: number): boolean;
+  /** A synthetic file's offset cell a guest of root `rootPid` posted for the kernel to relay. */
+  postCursor?(rootPid: number, cursorId: unknown, cell: unknown): void;
+  /** The kernel refused the slot cursor `cursorId` was posted for. */
+  withdrawCursor?(cursorId: unknown): void;
+  /**
+   * An image of root `rootPid` had a counted notice dispatched, or its join released and took
+   * any undelivered ones with it: `noticesArrived` may have changed.
+   */
+  noticed?(rootPid: number): void;
   /** Forward the notice's terminal disposition to the owner. */
   forward(image: number, seq: number, disposition: PipeNoticeDisposition): void;
-  /** Pipe notices the image counted on its lane, read after its stop settled. */
+  /** Notices (pipe notices and cursor posts) the image counted on its lane. */
   announced(image: number): number;
   /** The latest request id the image marked as having posted its attachment. */
   attached(image: number): number;
@@ -70,7 +79,7 @@ interface Join {
   portThrough: number;
   readonly stored: Map<number, SpawnAttachment>;
   readonly waiting: Map<number, Waiting>;
-  /** Pipe notices dispatched; the sequence number of the last one. */
+  /** Counted notices dispatched, pipe notices and cursor posts; the sequence number of the last. */
   dispatched: number;
   stopSettled: boolean;
   ownerSettled: boolean;
@@ -87,8 +96,8 @@ function violation(key: number): ProcessError {
 /**
  * The page's receipt join for every image's attachment port. Per image it merges two
  * id-ordered streams: the guest's attachments and withdrawals on the port, and the owner's
- * dispositions on its page channel. It also serves the image's pipe notices, which outlive
- * the image while its root lives. Its one release is the only place a page end closes.
+ * dispositions on its page channel. It also serves the image's pipe notices and cursor posts,
+ * which outlive the image while its root lives. Its one release is the only place a page end closes.
  */
 export class AttachmentJoins {
   private readonly joins = new Map<number, Join>();
@@ -101,6 +110,18 @@ export class AttachmentJoins {
 
   has(key: number): boolean {
     return this.joins.has(key);
+  }
+
+  /**
+   * Every live image of root `rootPid`, or of every root when `undefined`, has had each notice it
+   * counted so far dispatched. A released join's undelivered notices are gone for good.
+   */
+  noticesArrived(rootPid: number | undefined): boolean {
+    for (const join of this.joins.values()) {
+      if (rootPid !== undefined && join.rootPid !== rootPid) continue;
+      if (join.dispatched < this.host.announced(join.key)) return false;
+    }
+    return true;
   }
 
   /** The page's end of a new image's attachment port, bound to the root it was admitted under. */
@@ -132,6 +153,9 @@ export class AttachmentJoins {
 
   private message(join: Join, message: AttachmentPortMessage): void {
     if (message?.type === AttachmentPortType.PIPE) return this.pipe(join, message.handle);
+    if (message?.type === AttachmentPortType.CURSOR) return this.cursor(join, message);
+    if (message?.type === AttachmentPortType.CURSOR_WITHDRAWN)
+      return this.notice(join, () => this.withdrawn(message.cursor));
     if (
       message?.type !== AttachmentPortType.ATTACH &&
       message?.type !== AttachmentPortType.WITHDRAWN
@@ -165,17 +189,41 @@ export class AttachmentJoins {
     join.stored.set(id, message.attachment);
   }
 
+  /** A synthetic file's offset cell, kept for the kernel while the image's root lives. */
+  private cursor(join: Join, message: { readonly cursor: unknown; readonly cell: unknown }): void {
+    this.notice(join, () => {
+      if (!this.host.rootLive(join.rootPid)) return "rejected";
+      this.host.postCursor?.(join.rootPid, message.cursor, message.cell);
+      return "accepted";
+    });
+  }
+
+  private withdrawn(cursor: unknown): PipeNoticeDisposition {
+    this.host.withdrawCursor?.(cursor);
+    return "accepted";
+  }
+
   private pipe(join: Join, handle: unknown): void {
+    this.notice(join, (seq) => {
+      try {
+        this.host.receivedPipe?.(join.key, seq, handle);
+      } catch (error) {
+        this.host.report(error);
+      }
+      if (!this.host.rootLive(join.rootPid)) return "rejected";
+      return this.host.attachPipe(handle, join.rootPid);
+    });
+  }
+
+  /**
+   * One counted notice: it takes the next sequence number, and its disposition is forwarded to the
+   * owner, whose pipe fence compares what was dispatched with what the image counted.
+   */
+  private notice(join: Join, dispose: (seq: number) => PipeNoticeDisposition): void {
     const seq = ++join.dispatched;
-    try {
-      this.host.receivedPipe?.(join.key, seq, handle);
-    } catch (error) {
-      this.host.report(error);
-    }
     let disposition: PipeNoticeDisposition = "rejected";
     try {
-      if (this.host.rootLive(join.rootPid))
-        disposition = this.host.attachPipe(handle, join.rootPid);
+      disposition = dispose(seq);
     } catch {
       disposition = "rejected";
     }
@@ -183,6 +231,15 @@ export class AttachmentJoins {
       this.host.forward(join.key, seq, disposition);
     } finally {
       this.settle(join);
+      this.noticed(join);
+    }
+  }
+
+  private noticed(join: Join): void {
+    try {
+      this.host.noticed?.(join.rootPid);
+    } catch (error) {
+      this.host.report(error);
     }
   }
 
@@ -308,6 +365,7 @@ export class AttachmentJoins {
     const refusal = error ?? new ProcessError(ProcessErrno.SRCH, "attachment join is released");
     for (const entry of waiting) entry.reject(refusal);
     this.host.released?.(join.key);
+    this.noticed(join);
   }
 
   /**

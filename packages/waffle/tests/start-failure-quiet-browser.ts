@@ -290,7 +290,7 @@ export async function hostRootStartFailure(): Promise<void> {
     registry,
     onError: (error) => errors.push(error),
     filesystem: {
-      servePipeRings: () => Promise.resolve(),
+      serveKernelEndpoints: () => Promise.resolve(),
       connect() {
         throw new Error("unused");
       },

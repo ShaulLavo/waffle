@@ -4,11 +4,13 @@ import type {
   FileHandle,
   FileStat,
   KernelBinding,
+  CursorPublisher,
   KernelEndpoint,
   SlotCacheSnapshot,
   SlotGrantView,
 } from "../../core/filesystem.js";
 import { EBADF } from "../../core/control/errno.js";
+import { allocateSharedControl } from "../../memory/allocator.ts";
 import { NodeKinds } from "../../core/node-kinds.js";
 import { SLOT_CLOSED } from "../../core/slot-closed.js";
 import { SlotKind } from "../../core/slot-kind.js";
@@ -116,6 +118,34 @@ export interface VfsDescriptorControlHost {
   holdRing(handle: FileHandle, release: () => void): void;
   /** The ring release `handle` holds, if any. */
   ringHold(handle: FileHandle): (() => void) | undefined;
+  /** Where this lane publishes synthetic files' shared cursors, if anything serves them. */
+  cursorPublisher(): CursorPublisher | undefined;
+}
+
+/** The id `endpoint`'s shared cursor is published under, when it has one and the lane publishes. */
+function publishedCursor(
+  host: VfsDescriptorControlHost,
+  endpoint: KernelEndpoint,
+): string | undefined {
+  const publisher = host.cursorPublisher();
+  if (!publisher || !endpoint.shareCursor) return undefined;
+  return publisher.post(endpoint.shareCursor(allocateSharedControl));
+}
+
+/** Install `endpoint`'s slot; a refused install withdraws the cursor posted for it. */
+function installWithCursor(
+  host: VfsDescriptorControlHost,
+  endpoint: KernelEndpoint,
+  install: (cursor: string | undefined) => SlotDescription,
+): SlotDescription {
+  const cursor = publishedCursor(host, endpoint);
+  if (cursor === undefined) return install(undefined);
+  try {
+    return install(cursor);
+  } catch (error) {
+    host.cursorPublisher()?.withdraw(cursor);
+    throw error;
+  }
 }
 
 /**
@@ -244,15 +274,18 @@ export function createVfsDescriptorControl(
     },
     installEndpoint: (endpoint, grant, cloexec, targetFd) =>
       slotCall(() => {
-        const description = installEndpointSlot(client, {
-          kind: endpoint.slotKind as SlotKindValue,
-          endpointId: endpoint.endpointId,
-          secondary: endpoint.secondary,
-          cloexec,
-          grant,
-          ...(targetFd === undefined ? {} : { targetFd }),
-          ...(endpoint.ring === undefined ? {} : { ring: endpoint.ring }),
-        });
+        const description = installWithCursor(host, endpoint, (cursor) =>
+          installEndpointSlot(client, {
+            kind: endpoint.slotKind as SlotKindValue,
+            endpointId: endpoint.endpointId,
+            secondary: endpoint.secondary,
+            cloexec,
+            grant,
+            ...(targetFd === undefined ? {} : { targetFd }),
+            ...(endpoint.ring === undefined ? {} : { ring: endpoint.ring }),
+            ...(cursor === undefined ? {} : { cursor }),
+          }),
+        );
         const binding = described(description, ENDPOINT_NODE_KIND);
         return holdInstalledRing(host, endpoint, description, binding);
       }),

@@ -67,7 +67,7 @@ import { DataViewFilestatWriter, PREVIEW1_FILESTAT, type FilestatRecord } from "
 import { truncatePathIn } from "./wasi/truncate.js";
 import { type GuestWatchReadiness } from "./guest-watch.js";
 import { isCanonicalPath, pathByteLength, writePathBytes } from "./path-bytes.js";
-import { DeviceEndpoint, SlotKind } from "./slot-kind.js";
+import { DeviceEndpoint } from "./slot-kind.js";
 import {
   createNullDevice,
   readVirtualFileBytes,
@@ -251,9 +251,7 @@ export class Wasi {
     }
     this.descriptors.attachKernelControl(opts.fs.descriptorControl);
     // A `/dev/null` slot another lane opened is the same device here.
-    this.descriptors.setSlotMaterializer(SlotKind.DEVICE, (slot) =>
-      slot.endpointId === DeviceEndpoint.NULL ? createNullDevice() : undefined,
-    );
+    this.descriptors.setDeviceMaterializer(DeviceEndpoint.NULL, () => createNullDevice());
     // The kernel never allocates the host-call number, so no descriptor can collide with it.
     if (opts.hostCallFd !== undefined) this.descriptors.reserve(opts.hostCallFd);
     this.args = opts.args.map((a) => encoder.encode(`${a}\0`));
@@ -1266,7 +1264,9 @@ export class Wasi {
       },
       fd_tell: this.descriptorCall(RIGHT_FD_TELL, (resource, ptr: number) => {
         if (resource.kind === NodeKinds.DEVICE && resource.virtualFile) {
-          this.view().setBigUint64(ptr, tellVirtualFile(resource.virtualFile), true);
+          const offset = tellVirtualFile(resource.virtualFile);
+          if (typeof offset === "number") return -offset;
+          this.view().setBigUint64(ptr, offset, true);
           return SUCCESS;
         }
         if (resource.kind !== NodeKinds.FILE) return ESPIPE;
