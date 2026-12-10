@@ -672,7 +672,7 @@ test("rewriter and static ABI validator admit exact runtime_proc.exec_access and
     }),
   ];
   for (const bytes of legacyCases) {
-    expect(inspectDefaultLauncherAbi(bytes, { allowInjectedFatal: false }).valid).toBe(false);
+    expect(inspectDefaultLauncherAbi(bytes, { rewritten: false }).valid).toBe(false);
     expect(() => rewriteInterrupts(bytes)).toThrow(WebAssembly.CompileError);
   }
 });

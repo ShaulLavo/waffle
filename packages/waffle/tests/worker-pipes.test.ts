@@ -21,6 +21,7 @@ type WorkerPipeHost = import("../proc/worker-pipes.js").WorkerPipeHost;
 import type { ProcessContext } from "../proc/types.js";
 type ProcessError = import("../proc/types.js").ProcessError;
 import { isolatedProcess } from "./fixtures/isolated-process.js";
+import { SignalClaim } from "../proc/signals.js";
 
 // Above collectGarbage's 10 s hang cap, so it, not Bun's 5 s default, decides a failure.
 setDefaultTimeout(30_000);
@@ -178,6 +179,7 @@ function processFixture(cellsPerProcess = 32, processCapacity = 16) {
     const descriptors = new DescriptorTable();
     tables.push(descriptors);
     return new WorkerProcessClient({
+      signalClaim: SignalClaim.MAIN,
       transport,
       descriptors,
       codec: host.codec(),
@@ -604,6 +606,7 @@ function rootRuntime(
   const postMessage = (message: WorkerProcessMessage) => messages.push(structuredClone(message));
   const host = new WorkerPipeHost({ transport, registry, notice: owner.attachNotice, pipe });
   const root = new WorkerProcessClient({
+    signalClaim: SignalClaim.MAIN,
     transport,
     descriptors,
     codec: host.codec(),

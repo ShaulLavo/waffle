@@ -48,12 +48,13 @@ import {
   SIGNAL_BLOCKED,
   SIGNAL_PENDING,
   SIGNAL_SEALED,
+  SignalClaim,
   SignalDisposition,
   SignalMaskHow,
   signalPending,
   takeSignal,
 } from "../proc/signals.ts";
-import { bindWorkerTtyTransport, TtySignalClaim } from "../proc/tty/client.ts";
+import { bindWorkerTtyTransport } from "../proc/tty/client.ts";
 import { decodeTtyEndpointReply } from "../proc/tty/endpoint.ts";
 import {
   decodeTermios,
@@ -866,11 +867,14 @@ describe("P1 #2 & R2 P1 #1: Phase 1 fork-child TTY isolation, real WorkerForkCon
     const ttyClient = bindWorkerTtyTransport(
       clientTransport,
       {
-        lane: env.area.lane,
-        body: env.area.body,
-        doorbell: env.doorbell,
-        fault: new SharedArrayBuffer(4),
-        attachments: { postMessage() {} },
+        channel: {
+          lane: env.area.lane,
+          body: env.area.body,
+          doorbell: env.doorbell,
+          fault: new SharedArrayBuffer(4),
+          attachments: { postMessage() {} },
+        },
+        signalClaim: SignalClaim.MAIN,
       },
       () => ({
         checkIdle() {},
@@ -884,7 +888,6 @@ describe("P1 #2 & R2 P1 #1: Phase 1 fork-child TTY isolation, real WorkerForkCon
       clientState.wake,
       () => signalView.signals,
       () => {},
-      TtySignalClaim.MAIN,
       undefined,
       undefined,
       parentSignals,

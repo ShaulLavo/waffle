@@ -43,8 +43,9 @@ import {
   type Termios,
   TtyRole,
 } from "./table.js";
+import { SignalClaim } from "../signals.js";
 import {
-  claimsCatchableSignals,
+  callerSignalClaim,
   HOST_TTY_CALLER,
   HOST_TTY_IMAGE_KEY,
   type TtyCaller,
@@ -191,10 +192,6 @@ function checkSlaveAccess(
 }
 
 /**
- * Single owner of all PTY state, queues, controlling-terminal associations, image holds,
- * transfer holds, and parked waiters for one runtime root.
- */
-/**
  * A handled SIGCONT interrupts a parked terminal wait with EINTR only for the image that runs the
  * handler: a main image outside a fork child. A thread image's waiter is woken and waits again.
  */
@@ -202,10 +199,14 @@ function interruptsOnHandledContinue(
   caller: TtyCaller,
   interruptedImageKeys: ReadonlySet<number>,
 ): boolean {
-  if (caller.forkChild || !claimsCatchableSignals(caller)) return false;
+  if (caller.forkChild || callerSignalClaim(caller) !== SignalClaim.MAIN) return false;
   return interruptedImageKeys.has(caller.imageKey);
 }
 
+/**
+ * Single owner of all PTY state, queues, controlling-terminal associations, image holds,
+ * transfer holds, and parked waiters for one runtime root.
+ */
 export class TtyController {
   private readonly writer: TtyTableWriter;
   /** Logical pid -> imageKeys that parked/retried on job stop and await SIGCONT routing. */

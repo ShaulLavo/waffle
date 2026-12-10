@@ -295,7 +295,9 @@ for (const [mode, agent] of [
           .replace("worker: pathToFileURL(", "workerUrl: pathToFileURL(")
           // The historical runtime defaulted to IndexedDB; select its in-memory filesystem.
           .replace("createRuntime();", 'createRuntime({ filesystem: { mode: "memory" } });')
-          // The historical runtime spawned from the page synchronously, without a process owner.
+          // The historical runtime spawned from the page synchronously, without a process owner
+          // or the signal claim an owner channel names.
+          .replace("signalClaim: SignalClaim.MAIN,", "")
           .replace(
             "processOwner: service.processOwner(rootTransport.pid),",
             "prepareSpawn: () => ({ data: { filesystem: active.filesystem.createIdentity() } }),",

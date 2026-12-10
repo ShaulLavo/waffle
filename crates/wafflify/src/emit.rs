@@ -23,6 +23,13 @@
 //! Both bodies number sites and lay out each site's record the same way, so a frame captured in
 //! either is restored by the copy.
 //!
+//! A copy whose encoded body is over the split threshold is **split** so the body a resumed frame
+//! runs in stays under an engine's optimizing-tier size cutoff. The copy's slot then holds a
+//! restore prologue: it pops the frame's record into its locals (the copy's entry restore) and
+//! calls the **resume body** with every parameter and local. The resume body is the copy without
+//! the entry restore, taking those values as parameters, so its local indices are the copy's. A
+//! frame captured in it records the function's ID, so the next rewind enters the prologue.
+//!
 //! Every arm with route targets opens its route blocks at its start, last target outermost.
 //! A site is a target with two blocks (`$after_k`, `$rw_k`); a construct that holds a site is a
 //! target with one (`$rw`), or for an `if`, a join block and one trampoline per routed arm. A
@@ -193,17 +200,53 @@ pub struct Copies {
     pub table: u32,
 }
 
+/// A function's rewind path: its copy, whole or split.
+pub enum Rewind {
+    /// The copy, in the copy's slot, with its mode-test hints.
+    Whole(Function, Vec<BranchHint>),
+    Split(Split),
+}
+
+/// A copy over the split threshold.
+pub struct Split {
+    /// The copy's slot: the restore prologue, finished once the resume body's index is known.
+    pub prologue: Prologue,
+    /// The resume body's parameters: the function's parameters, then every local in index order.
+    pub params: Vec<ValType>,
+    pub resume: Function,
+    pub hints: Vec<BranchHint>,
+}
+
+/// A restore prologue up to its call of the resume body.
+pub struct Prologue(Function);
+
+impl Prologue {
+    /// The prologue calling the resume body at `resume`.
+    pub fn finish(self, resume: u32) -> Function {
+        let mut out = self.0;
+        for instruction in [
+            Instruction::Call(resume),
+            Instruction::Return,
+            Instruction::End,
+            Instruction::Unreachable,
+            Instruction::End,
+        ] {
+            out.instruction(&instruction);
+        }
+        out
+    }
+}
+
 /// What emission measured for one function.
 pub struct Emitted {
     pub function: Function,
-    pub copy: Function,
+    pub rewind: Rewind,
     /// The largest site layout.
     pub layout: Vec<ValType>,
     pub sites: u32,
     pub checks: u32,
     /// Every mode test, hinted not taken: fork-free runs never take one.
     pub hints: Vec<BranchHint>,
-    pub copy_hints: Vec<BranchHint>,
 }
 
 /// Labels the emitter can branch to.
@@ -228,6 +271,9 @@ struct Emitter<'e, 'a> {
     copies: &'e Copies,
     /// Emitting the rewind copy rather than the normal body.
     copy: bool,
+    /// Emitting a split copy's resume body: its prologue restored the locals, so the entry check
+    /// routes without an entry restore.
+    resume: bool,
     function_id: u32,
     out: Function,
     labels: Vec<Label>,
@@ -475,28 +521,46 @@ fn assign_node_temps(node: &Node, spilled: bool, temps: &mut Temps, assigned: &m
     assigned.outer = temps.alloc_all(&node.outer);
 }
 
-/// Emits one closure function. Returns `None` when the function holds no live site and is
-/// left as it is.
+/// The most parameters an engine accepts on a function type (the JS API's limit): a copy whose
+/// resume body would need more stays whole.
+const MAX_FUNCTION_PARAMS: usize = 1000;
+
+/// Which body an [`Emitter`] writes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Body {
+    Normal,
+    Copy,
+    /// A split copy's restore prologue.
+    Prologue,
+    /// A split copy's resume body.
+    Resume,
+}
+
+/// Emits one closure function, splitting its copy when the copy's encoded body is over
+/// `split_above` bytes. Returns `None` when the function holds no live site and is left as it is.
 pub fn function(
     ir: &FunctionIr<'_>,
     shared: &mut Shared,
     remap: &mut Remap,
     copies: &Copies,
     function_id: u32,
+    split_above: u32,
 ) -> Result<Option<Emitted>, RuntimeError> {
     if ir.sites.is_empty() {
         return Ok(None);
     }
     let plan = plan(ir);
+    let mut values: Vec<ValType> = ir.locals.clone();
+    values.push(ValType::I32);
+    if plan.index_local.is_some() {
+        values.push(ValType::I32);
+    }
+    values.extend_from_slice(&plan.temps.types);
     let mut locals = Vec::new();
     for (count, ty) in &ir.declared {
         locals.extend(core::iter::repeat_n(encode_type(*ty)?, *count as usize));
     }
-    locals.push(wasm_encoder::ValType::I32);
-    if plan.index_local.is_some() {
-        locals.push(wasm_encoder::ValType::I32);
-    }
-    for ty in &plan.temps.types {
+    for ty in &values[ir.locals.len()..] {
         locals.push(encode_type(*ty)?);
     }
     let mut layout: Vec<ValType> = Vec::new();
@@ -508,16 +572,23 @@ pub fn function(
             layout = types_of(saved);
         }
     }
-    let mut emit = |copy: bool| -> Result<(Function, u32, Vec<BranchHint>), RuntimeError> {
+    let parameters = values.len() as u32;
+    let mut emit = |body: Body| -> Result<(Function, u32, Vec<BranchHint>), RuntimeError> {
+        let declared = if body == Body::Resume {
+            Vec::new()
+        } else {
+            locals.clone()
+        };
         let mut emitter = Emitter {
             ir,
             plan: &plan,
             shared: &mut *shared,
             remap: &mut *remap,
             copies,
-            copy,
+            copy: body != Body::Normal,
+            resume: body == Body::Resume,
             function_id,
-            out: Function::new_with_locals_types(locals.iter().copied()),
+            out: Function::new_with_locals_types(declared),
             labels: Vec::new(),
             node_label: vec![NONE; ir.nodes.len()],
             after_label: vec![NONE; ir.sites.len()],
@@ -528,19 +599,34 @@ pub fn function(
             checks: 0,
             hints: Vec::new(),
         };
-        emitter.body()?;
+        match body {
+            Body::Prologue => emitter.prologue(parameters)?,
+            _ => emitter.body()?,
+        }
         Ok((emitter.out, emitter.checks, emitter.hints))
     };
-    let (copy, checks, copy_hints) = emit(true)?;
-    let (function, _, hints) = emit(false)?;
+    let (copy, checks, copy_hints) = emit(Body::Copy)?;
+    let over = copy.byte_len() > split_above as usize;
+    let rewind = if over && values.len() <= MAX_FUNCTION_PARAMS {
+        let (prologue, _, _) = emit(Body::Prologue)?;
+        let (resume, _, hints) = emit(Body::Resume)?;
+        Rewind::Split(Split {
+            prologue: Prologue(prologue),
+            params: values,
+            resume,
+            hints,
+        })
+    } else {
+        Rewind::Whole(copy, copy_hints)
+    };
+    let (function, _, hints) = emit(Body::Normal)?;
     Ok(Some(Emitted {
         function,
-        copy,
+        rewind,
         layout,
         sites: ir.sites.len() as u32,
         checks,
         hints,
-        copy_hints,
     }))
 }
 
@@ -823,7 +909,7 @@ impl Emitter<'_, '_> {
         self.checks += 1;
         self.if_mode();
         self.labels.push(Label::Check);
-        if head == (0, 0) {
+        if head == (0, 0) && !self.resume {
             self.entry_restore()?;
         }
         let default = TRAP;
@@ -839,6 +925,23 @@ impl Emitter<'_, '_> {
         }
         self.ins(Instruction::BrTable(Cow::Owned(depths), default));
         self.close();
+        Ok(())
+    }
+
+    /// A split copy's restore prologue, up to its call of the resume body: on a rewind it pops
+    /// the frame's record into the locals (the copy's entry restore), then pushes every
+    /// parameter and local. [`Prologue::finish`] adds the call. Only a rewind enters a copy, so
+    /// the mode test has no hint.
+    fn prologue(&mut self, values: u32) -> Result<(), RuntimeError> {
+        self.open(BlockType::Empty, Label::Trap);
+        self.ins(self.mode());
+        self.ins(Instruction::If(BlockType::Empty));
+        self.labels.push(Label::Check);
+        self.entry_restore()?;
+        self.close();
+        for local in 0..values {
+            self.ins(Instruction::LocalGet(local));
+        }
         Ok(())
     }
 

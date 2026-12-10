@@ -9,6 +9,7 @@ import {
   swapGlobalWorker,
   useGlobalWorkerRestore,
 } from "./helpers/test-worker.js";
+import { SignalClaim } from "../proc/signals.js";
 
 useGlobalWorkerRestore(afterEach);
 const workerUrl = new URL("../browser/preview1-worker.ts", import.meta.url).href;
@@ -38,6 +39,7 @@ async function runChild(runtime: ReturnType<typeof createRuntime>): Promise<void
     transport.data = { filesystem: runtime.filesystem.createIdentity() };
     await service.adoptRuntimeRoot(transport, { memory: [] });
     const client = new WorkerProcessClient({
+      signalClaim: SignalClaim.MAIN,
       transport,
       descriptors,
       codec: {

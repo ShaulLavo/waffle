@@ -1017,3 +1017,25 @@ export function signalPending(transport: SignalTransport): boolean {
     if (deliverable(transport.signalState, signal)) return true;
   return false;
 }
+
+/**
+ * Which pending signals an image observes, fixed when its front-end and transports are built.
+ * Only a process's main image claims catchable signals.
+ */
+export const SignalClaim = objectFreeze({
+  /** The process's main image: a pending catchable signal interrupts its waits with `EINTR`. */
+  MAIN: "main",
+  /**
+   * Another image of the process, which takes no catchable signal: only process-wide work (a
+   * kill, a stop and its continue, an exec's quiesce) ends or parks its waits, and a pending
+   * catchable signal stays for the main image.
+   */
+  PROCESS_WIDE: "process-wide",
+} as const);
+export type SignalClaim = (typeof SignalClaim)[keyof typeof SignalClaim];
+
+/** Whether `claim`'s image has pending work that interrupts a wait: `signalPending` for the main image. */
+export function claimedSignalPending(claim: SignalClaim, transport: SignalTransport): boolean {
+  if (claim === SignalClaim.MAIN) return signalPending(transport);
+  return processKillPending(transport);
+}

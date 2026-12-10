@@ -28,6 +28,8 @@ Approved (2026-12-05): [Git stash follow-ups](git-stash.md), one fix PR each, co
 
 Approved (2026-12-10): [FIFO file type in Rust std programs](rust-std-fifo-filetype.md), so `ls -l`, `ls -F` and `find -type p` see FIFOs.
 
+Approved (2026-12-10): [Device mark on open descriptors](device-mark.md), so `fd_fdstat_get` reports devices as character devices from every thread and process, plus the `/dev/full` empty write and device `lseek`.
+
 Idea: [Shared libc follow-ups](shared-libc-followups.md), renaming the shared startup object.
 
 Approved, scheduled later: [Endpoint slot follow-ups](endpoint-slot-followups.md), a `DUP2` move

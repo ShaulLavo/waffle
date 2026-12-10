@@ -50,6 +50,7 @@ import { swapGlobalWorker, useGlobalWorkerRestore } from "./helpers/test-worker.
 import { inProcessOwner } from "./owner-page-helpers.js";
 import { ownerVfsFixture } from "./owner-spawn-vfs-fixture.js";
 import { TestVfs } from "./vfs-test-fs.js";
+import { SignalClaim } from "../proc/signals.js";
 
 useGlobalWorkerRestore(afterEach);
 
@@ -615,6 +616,7 @@ describe("D1a-4 kernel cwd, FCHDIR, AT_FDCWD, and WASI I9 invariants", () => {
       discard() {},
     };
     const rootClient = new WorkerProcessClient({
+      signalClaim: SignalClaim.MAIN,
       transport,
       descriptors: rootDescriptors,
       codec: unusedCodec,
