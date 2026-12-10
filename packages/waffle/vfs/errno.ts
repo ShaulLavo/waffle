@@ -1,4 +1,4 @@
-import { objectFreeze } from "../proc/intrinsics/core.js";
+import { objectFreeze } from "../proc/intrinsics/core.ts";
 /** POSIX errno values used across Waffle's VFS and WASI boundaries. */
 export const Errno = objectFreeze({
   EPERM: 1,

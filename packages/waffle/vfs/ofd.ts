@@ -1,7 +1,7 @@
 import { Errno, VfsErrnoError, isVfsErrnoError } from "./errno.js";
 import { OpenAccess } from "../core/open-access.js";
 import { SeekWhence } from "../core/seek-whence.js";
-import { taskLessLockOwner, type VfsLockManager } from "./locks.js";
+import { absoluteLockRange, LockStyle, taskLessLockOwner, type VfsLockManager } from "./locks.js";
 import { assertUnsealedForContent, assertWritableMount } from "./permissions.js";
 import {
   WatchChangeKind,
@@ -24,7 +24,6 @@ import {
   type PathStat,
   type PreparedMutation,
   type SyncResult,
-  LockStyle,
 } from "./types.js";
 import type { MutationWatchEvent } from "./watch.js";
 import { NodeKinds } from "../core/node-kinds.js";
@@ -32,7 +31,6 @@ import { NodeKinds } from "../core/node-kinds.js";
 const BLOCK_SIZE_BIG = BigInt(BLOCK_SIZE);
 const MAX_REVISION_BATCH_PAGES = 64;
 const MAX_I64 = (1n << 63n) - 1n;
-const MAX_LOCK_OFFSET = BigInt(Number.MAX_SAFE_INTEGER);
 
 let nextFdId = 1n;
 
@@ -508,23 +506,7 @@ async function resolveLockRequestRange(
   request: Pick<LockRequest, "whence" | "start" | "length">,
 ): Promise<{ readonly start: bigint; readonly length: bigint }> {
   const base = await resolveLockBase(shared, caller, request.whence ?? SeekWhence.Set);
-  const start = request.start ?? 0n;
-  const len = request.length ?? 0n;
-  const pos = base + start;
-  if (len === 0n) {
-    if (pos < 0n) throw new VfsErrnoError(Errno.EINVAL, "Negative lock offset");
-    if (pos > MAX_LOCK_OFFSET) throw new VfsErrnoError(Errno.EOVERFLOW, "Lock offset overflows");
-    return { start: pos, length: 0n };
-  }
-  const rangeStart = len > 0n ? pos : pos + len;
-  const rangeEnd = len > 0n ? pos + len : pos;
-  if (rangeStart < 0n || rangeEnd < 0n) {
-    throw new VfsErrnoError(Errno.EINVAL, "Negative lock range");
-  }
-  if (rangeStart > MAX_LOCK_OFFSET || rangeEnd > MAX_LOCK_OFFSET) {
-    throw new VfsErrnoError(Errno.EOVERFLOW, "Lock range overflows");
-  }
-  return { start: rangeStart, length: rangeEnd - rangeStart };
+  return absoluteLockRange(base, request.start ?? 0n, request.length ?? 0n);
 }
 
 async function truncateOfd(

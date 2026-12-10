@@ -25,6 +25,7 @@ import { FDFLAG_APPEND, FDFLAG_NONBLOCK } from "../../core/fd-flags.js";
 import { validateMachineId } from "../../core/synthetic-files.js";
 import { decodePathBytes, encodePathBytes } from "../../core/path-bytes.js";
 import { Errno, VfsErrnoError } from "../errno.js";
+import { EBADF } from "../../core/control/errno.js";
 import { STATUS_FLAG_APPEND, STATUS_FLAG_NONBLOCK } from "../kernel/slot-table.js";
 import { decodeDirectoryEntries, decodePathStat, encodeTwoPaths } from "../transport/codec.js";
 import type { VfsGuestClient } from "../transport/guest-client.js";
@@ -235,7 +236,7 @@ export class VfsWasiFileSystem implements FileSystem {
 
   fchdir(handle: FileHandle): number {
     const fd = this.requireOpenFd(handle);
-    if (fd === null) return 8;
+    if (fd === null) return EBADF;
     try {
       this.client.fchdirSync(fd);
     } catch (err) {
@@ -976,7 +977,7 @@ export class VfsWasiFileSystem implements FileSystem {
 
   truncateInode(handle: FileHandle, size: number): number {
     const fd = this.requireOpenFd(handle);
-    if (fd === null) return 8;
+    if (fd === null) return EBADF;
     const reply = this.client.invokeSync(
       VfsOpcode.TRUNCATE_AT,
       FtruncateFlagBit.EMPTY_PATH,
@@ -1029,7 +1030,7 @@ export class VfsWasiFileSystem implements FileSystem {
 
   sync(handle: FileHandle): number {
     const fd = this.requireOpenFd(handle);
-    if (fd === null) return 8;
+    if (fd === null) return EBADF;
     const reply = this.client.invokeSync(VfsOpcode.SYNC, 0, BigInt(fd), 0n, 0n);
     return posixToWasiErrno(reply.errno);
   }

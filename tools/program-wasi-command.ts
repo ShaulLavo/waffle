@@ -27,6 +27,7 @@ import {
   LOOKUP_SYMLINK_FOLLOW,
   PREVIEW1_OFLAGS,
 } from "../packages/waffle/core/wasi/preview1-flags.ts";
+import { type StockLockPreview1, stockLocks } from "./program-wasi-locks.ts";
 
 const EFAULT = 21;
 const EINTR = 27;
@@ -386,22 +387,16 @@ export function runWasiCommand(module: WebAssembly.Module, options: WasiCommandO
   const wasi = new WASI({ version: "preview1", args, env, preopens, returnOnExit: true });
   let memory: WebAssembly.Memory | undefined;
   let dispatchExport: unknown;
-  const runtimeProc = commandProcessImports(
-    () => {
-      if (!memory) throw new Error("WASI command memory is required before runtime_proc");
-      return memory;
-    },
-    cwd,
-    () => dispatchExport,
-  );
-  const preview1 = wasi.wasiImport as unknown as StockPreview1;
+  const guestMemory = () => {
+    if (!memory) throw new Error("WASI command memory is required before a Waffle import");
+    return memory;
+  };
+  const preview1 = wasi.wasiImport as unknown as StockPreview1 & StockLockPreview1;
+  const locks = stockLocks(() => preview1, guestMemory);
   const instance = new WebAssembly.Instance(module, {
-    ...wasi.getImportObject(),
-    runtime_proc: runtimeProc,
-    runtime_fs: stockRuntimeFs(() => preview1, () => {
-      if (!memory) throw new Error("WASI command memory is required before runtime_fs");
-      return memory;
-    }),
+    wasi_snapshot_preview1: { ...wasi.wasiImport, ...locks.preview1 },
+    runtime_proc: commandProcessImports(guestMemory, cwd, () => dispatchExport),
+    runtime_fs: { ...stockRuntimeFs(() => preview1, guestMemory), ...locks.runtimeFs },
     runtime_net: stockRuntimeNet,
   });
   if (!(instance.exports.memory instanceof WebAssembly.Memory))

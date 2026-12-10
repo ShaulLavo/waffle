@@ -53,9 +53,9 @@ import {
   VfsOpcode,
 } from "../vfs/transport/lane-layout.js";
 import { LaneAdmission } from "../vfs/worker/host-client.js";
+import { LockStyle } from "../vfs/locks.js";
 import {
   DriverKind,
-  LockStyle,
   MutationKind,
   RootBinding,
   StorageBackend,

@@ -32,6 +32,7 @@ import {
   type Resource,
   type Stream,
 } from "../descriptors.js";
+import { type LockWaitControl } from "../filesystem.js";
 import {
   F_GETLK,
   F_OFD_GETLK,
@@ -45,8 +46,7 @@ import {
   LOCK_NB,
   LOCK_SH,
   LOCK_UN,
-  type LockWaitControl,
-} from "../filesystem.js";
+} from "./lock-commands.js";
 import { GuestWatchReadKind, GuestWatchTable } from "../guest-watch.js";
 import { markResourceOfdLocked, resourceOfdId } from "../open-file.js";
 import {

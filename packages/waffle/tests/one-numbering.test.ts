@@ -2,7 +2,8 @@ import { expect, test } from "bun:test";
 import { EBADF, EINVAL } from "../core/control/errno.js";
 import { bindingTargets } from "../browser/worker/process-bindings.js";
 import { describeResource, descriptorKernelFd } from "../core/descriptors.js";
-import { FilesystemError, F_SETLK, F_WRLCK } from "../core/filesystem.js";
+import { FilesystemError } from "../core/filesystem.js";
+import { F_SETLK, F_WRLCK } from "../core/wasi/lock-commands.js";
 import { RUNTIME_FD_BASE, slotTargets } from "../core/fd-numbering.js";
 import {
   RIGHTS_ALL,
