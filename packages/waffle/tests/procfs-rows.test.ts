@@ -1,0 +1,198 @@
+import { afterEach, expect, test } from "bun:test";
+import { RunState } from "../proc/directory/admission.js";
+import { encodeBytePath } from "../vfs/bytes.js";
+import type { VfsEngine } from "../vfs/engine.js";
+import { Errno } from "../vfs/errno.js";
+import { requestedImage } from "../vfs/kernel/image-record.js";
+import type { FsContextTable } from "../vfs/kernel/process-table.js";
+import { ProcfsSource } from "../vfs/kernel/procfs-source.js";
+import { ROOT_CALLER, type CallerContext } from "../vfs/types.js";
+import { VfsKernelWorkerHost } from "../vfs/worker/kernel-worker.js";
+import type { KernelWorkerRequest, KernelWorkerResponse } from "../vfs/worker/protocol.js";
+import { procRows } from "./fixtures/proc-rows.js";
+
+// `/proc` renders from the process owner's rows: a row says which process a pid is, what state
+// it is in and which filesystem context runs its image. These tests write the rows the way the
+// owner does and read `/proc` through the filesystem kernel.
+
+type Body = KernelWorkerRequest extends infer R
+  ? R extends { readonly id: number }
+    ? Omit<R, "id">
+    : never
+  : never;
+
+const ROOT = 1;
+const CHILD = 11;
+const FIRST = 11;
+const SECOND = 12;
+const CALLER: CallerContext = { uid: 1000, gid: 1000, groups: [], contextKey: ROOT, umask: 0o022 };
+const decoder = new TextDecoder();
+const cleanup: (() => unknown)[] = [];
+
+afterEach(async () => {
+  for (const step of cleanup.splice(0).reverse()) await step();
+});
+
+/** A kernel whose `/proc` maps one root's rows, with contexts for the root and two images. */
+async function kernel() {
+  const host = new VfsKernelWorkerHost();
+  let next = 1;
+  const call = async (body: Body): Promise<KernelWorkerResponse> =>
+    (await host.handleRequest({ ...body, id: next++ } as KernelWorkerRequest)).response;
+  const init = await call({
+    type: "init",
+    config: {
+      mounts: [
+        { at: "/", type: "tmpfs", rootMode: 0o755 },
+        { at: "/proc", type: "procfs", createMountPoint: true },
+      ],
+    },
+  });
+  expect(init.ok).toBe(true);
+  cleanup.push(() => host.handleRequest({ id: 0, type: "dispose" }));
+  const table = Reflect.get(host, "processTable") as FsContextTable;
+  const engine = Reflect.get(host, "engine") as VfsEngine;
+  table.createProcess({ context: ROOT, caller: CALLER, image: requestedImage("/bin/sh", ["sh"]) });
+  for (const [context, name] of [
+    [FIRST, "first"],
+    [SECOND, "second"],
+  ] as const) {
+    table.createProcess({
+      context,
+      caller: { ...CALLER, contextKey: context },
+      image: requestedImage(`/bin/${name}`, [name, "--flag"]),
+    });
+  }
+  const rows = procRows(ROOT, ROOT);
+  expect(
+    (await call({ type: "setProcessDirectory", root: ROOT, directory: rows.directory })).ok,
+  ).toBe(true);
+  const child = rows.add(CHILD, FIRST);
+  const text = async (path: string) => {
+    const response = await call({ type: "readFile", path });
+    if (!response.ok) throw new Error(response.message);
+    return decoder.decode(response.result as Uint8Array);
+  };
+  const errno = async (body: Body) => {
+    const response = await call(body);
+    return response.ok ? undefined : response.errno;
+  };
+  const open = (path: string) =>
+    engine.openPath(encodeBytePath(path), { access: "read" }, ROOT_CALLER);
+  return { host, table, call, rows, child, text, errno, open };
+}
+
+/** `State:` from a `status` file. */
+const stateLine = (status: string) => /^State:\t(.*)$/m.exec(status)?.[1];
+
+test("status reports the owner's run state, and a zombie keeps only status", async () => {
+  const k = await kernel();
+  const status = () => k.text(`/proc/${CHILD}/status`);
+  expect(stateLine(await status())).toBe("R (running)");
+  k.rows.setRunState(k.child, RunState.SLEEPING);
+  expect(stateLine(await status())).toBe("S (sleeping)");
+  k.rows.setRunState(k.child, RunState.STOPPED);
+  expect(stateLine(await status())).toBe("T (stopped)");
+  k.rows.setRunState(k.child, RunState.RUNNING);
+  expect(stateLine(await status())).toBe("R (running)");
+
+  k.rows.exit(k.child);
+  const zombie = await status();
+  expect(stateLine(zombie)).toBe("Z (zombie)");
+  // A zombie keeps its name and ids while its context lives.
+  expect(zombie).toContain("Name:\tfirst\n");
+  expect(zombie).toContain(`PPid:\t${ROOT}\n`);
+  const listed = await k.call({ type: "lookup", path: `/proc/${CHILD}` });
+  if (!listed.ok) throw new Error(listed.message);
+  expect(Array.from((listed.result as { children: Map<string, unknown> }).children.keys())).toEqual(
+    ["status"],
+  );
+  for (const name of ["cmdline", "exe", "fd"])
+    expect(await k.errno({ type: "stat", path: `/proc/${CHILD}/${name}` })).toBe(Errno.ENOENT);
+  // The pid stays listed until its parent reaps it.
+  expect(await k.errno({ type: "stat", path: `/proc/${CHILD}` })).toBeUndefined();
+});
+
+test("a read after reap fails ESRCH, while a path lookup of the gone pid fails ENOENT", async () => {
+  const k = await kernel();
+  const file = await k.open(`/proc/${CHILD}/status`);
+  cleanup.push(() => file.close());
+  const head = new Uint8Array(5);
+  expect(await file.read(head, { offset: 0n })).toBe(5);
+  expect(decoder.decode(head)).toBe("Name:");
+  k.rows.exit(k.child);
+  k.rows.reap(k.child);
+  await expect(file.read(new Uint8Array(16), { offset: 0n })).rejects.toMatchObject({
+    errno: Errno.ESRCH,
+  });
+  expect(await k.errno({ type: "stat", path: `/proc/${CHILD}` })).toBe(Errno.ENOENT);
+  expect(await k.errno({ type: "readFile", path: `/proc/${CHILD}/status` })).toBe(Errno.ENOENT);
+  await expect(k.open(`/proc/${CHILD}/status`)).rejects.toMatchObject({ errno: Errno.ENOENT });
+});
+
+test("an open /proc file follows its pid across exec: a ranged read shows the new image", async () => {
+  const k = await kernel();
+  const file = await k.open(`/proc/${CHILD}/cmdline`);
+  cleanup.push(() => file.close());
+  const head = new Uint8Array(3);
+  expect(await file.read(head, { offset: 0n })).toBe(3);
+  expect(decoder.decode(head)).toBe("fir");
+  // Until the owner commits the exec, the row names the predecessor's context.
+  expect(await k.text(`/proc/${CHILD}/status`)).toContain("Name:\tfirst\n");
+  k.rows.bindContext(k.child, SECOND);
+  expect(await k.text(`/proc/${CHILD}/status`)).toContain("Name:\tsecond\n");
+  const whole = new Uint8Array(64);
+  const count = await file.read(whole, { offset: 0n });
+  expect(decoder.decode(whole.subarray(0, count))).toBe("second\0--flag\0");
+});
+
+test("a row that changes while /proc renders it renders again from one capture", async () => {
+  const k = await kernel();
+  const source = new ProcfsSource(k.table);
+  await source.setDirectory(ROOT, k.rows.directory);
+  const contexts = k.table.getProcess.bind(k.table);
+  let writes = 0;
+  // The owner commits an exec and stops the process while the first render reads the context.
+  k.table.getProcess = (context) => {
+    if (writes++ === 0) {
+      k.rows.bindContext(k.child, SECOND);
+      k.rows.setRunState(k.child, RunState.STOPPED);
+    }
+    return contexts(context);
+  };
+  const snapshot = source.getProcess(CHILD)!;
+  expect(writes).toBe(2);
+  expect(decoder.decode(snapshot.comm)).toBe("second");
+  expect(snapshot.state).toBe("T");
+  expect(snapshot.image).toBe(BigInt(SECOND));
+});
+
+test("a row reaped while /proc renders it answers no process", async () => {
+  const k = await kernel();
+  const source = new ProcfsSource(k.table);
+  await source.setDirectory(ROOT, k.rows.directory);
+  k.rows.exit(k.child);
+  const contexts = k.table.getProcess.bind(k.table);
+  let reaped = false;
+  k.table.getProcess = (context) => {
+    if (!reaped) {
+      reaped = true;
+      k.rows.reap(k.child);
+    }
+    return contexts(context);
+  };
+  expect(source.getProcess(CHILD)).toBeUndefined();
+  expect(source.listPids()).toEqual([ROOT]);
+});
+
+test("a zombie keeps its name and ids after its context exits, as Linux keeps comm until reap", async () => {
+  const k = await kernel();
+  await k.table.exitProcess(FIRST);
+  k.rows.exit(k.child);
+  const zombie = await k.text(`/proc/${CHILD}/status`);
+  expect(stateLine(zombie)).toBe("Z (zombie)");
+  expect(zombie).toContain("Name:\tfirst\n");
+  expect(zombie).toContain("Uid:\t1000\t1000\t1000\t1000\n");
+  k.rows.reap(k.child);
+  expect(await k.errno({ type: "stat", path: `/proc/${CHILD}` })).toBe(Errno.ENOENT);
+});

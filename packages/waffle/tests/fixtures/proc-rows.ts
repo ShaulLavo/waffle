@@ -1,11 +1,20 @@
 import { controlStore } from "../../core/control/cells.js";
-import { reserveDirectoryProcess } from "../../proc/directory.js";
+import {
+  collectDirectoryProcess,
+  confirmDirectoryProcess,
+  reserveDirectoryProcess,
+} from "../../proc/directory.js";
+import type { RunState } from "../../proc/directory/admission.js";
 import { directoryState } from "../../proc/directory/state.js";
+import { claimOutcome } from "../../proc/outcome.js";
 import { createWorkerProcessTransport, workerProcessState } from "../../proc/worker-client.js";
+
+type Handle = Parameters<typeof directoryState>[0];
 
 /**
  * A process directory as the process owner keeps it, for tests that drive the filesystem kernel
- * without an owner: the root and each added child get a live row bound to a filesystem context.
+ * without an owner: the root and each added child get a live row bound to a filesystem context,
+ * and the owner's later writes to a row are one call each.
  */
 export function procRows(rootPid: number, rootContext: number, capacity = 8) {
   const root = createWorkerProcessTransport({ pid: rootPid, capacity });
@@ -14,14 +23,29 @@ export function procRows(rootPid: number, rootContext: number, capacity = 8) {
   return {
     directory: root.directory,
     /** Publish a live row for `pid`, a child of the root, running in `context`. */
-    add(pid: number, context: number) {
+    add(pid: number, context: number): Handle {
       const child = reserveDirectoryProcess(root, pid, rootPid, state.job, rootPid, state.jobSlot);
-      bindContext({ ...root, ...child }, context);
-      return child;
+      const handle = { ...root, ...child };
+      bindContext(handle, context);
+      return handle;
+    },
+    /** The owner's exec commit: the row now names the successor's context. */
+    bindContext,
+    setRunState(handle: Handle, runState: RunState): void {
+      controlStore(directoryState(handle).runState, 0, runState);
+    },
+    /** The process exited: its row stays, a zombie, until its parent reaps it. */
+    exit(handle: Handle): void {
+      claimOutcome(directoryState(handle).signals.outcome, { kind: "exited", code: 0 });
+    },
+    /** The parent reaped the zombie: its row is gone. */
+    reap(handle: Handle): void {
+      confirmDirectoryProcess(handle);
+      collectDirectoryProcess(handle);
     },
   };
 }
 
-function bindContext(handle: Parameters<typeof directoryState>[0], context: number): void {
+function bindContext(handle: Handle, context: number): void {
   controlStore(directoryState(handle).context, 0, context);
 }

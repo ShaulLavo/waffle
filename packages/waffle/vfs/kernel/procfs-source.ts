@@ -9,6 +9,13 @@ type ProcRow = import("../../proc/procfs-rows.js").ProcRow;
 const utf8Encoder = new TextEncoder();
 const EMPTY_BYTES = new Uint8Array(0);
 
+/** What `status` names a process by: kept past its context's exit for as long as it is a zombie. */
+interface ProcIdentity {
+  readonly comm: Uint8Array;
+  readonly uid: number;
+  readonly gid: number;
+}
+
 /**
  * `/proc`'s view: the process owner's rows say which processes exist, how they relate and what
  * state they are in; the filesystem context each row names supplies the image and descriptors.
@@ -18,8 +25,16 @@ export class ProcfsSource implements ProcfsHooks {
   private readonly directories = new Map<number, SharedArrayBuffer>();
   /** Loaded with the first root, so a page that runs no process never loads it. */
   private rows: ProcRows | undefined;
+  /**
+   * The identities of contexts that left while a row still names them. A process frees its
+   * descriptors at exit but, as Linux keeps `comm` and credentials until reap, its zombie keeps
+   * its name; the entry goes once no row names the context.
+   */
+  private readonly left = new Map<number, ProcIdentity>();
 
-  constructor(private readonly contexts: FsContextTable) {}
+  constructor(private readonly contexts: FsContextTable) {
+    contexts.onContextLeaving((proc) => this.keepLeaving(proc));
+  }
 
   /** Map `root`'s process directory, or drop it with `null`. */
   async setDirectory(root: number, directory: SharedArrayBuffer | null): Promise<void> {
@@ -34,6 +49,7 @@ export class ProcfsSource implements ProcfsHooks {
   /** Drop every mapping, as the kernel Worker stops. */
   clear(): void {
     this.directories.clear();
+    this.left.clear();
   }
 
   listPids(): readonly number[] {
@@ -68,9 +84,10 @@ export class ProcfsSource implements ProcfsHooks {
   /** One synchronous render from a row capture and the context it names. */
   private render(rows: ProcRows, row: ProcRow): ProcfsProcessSnapshot {
     const zombie = row.state === rows.ProcState.ZOMBIE;
-    // A zombie keeps its name and credentials while its context does; its descriptors are gone.
     const context = this.contextOf(row.context);
     const image = context?.image;
+    // A context that already left still names its zombie; its descriptors are gone.
+    const identity = context ? identityOf(context) : this.left.get(row.context);
     return {
       pid: row.pid,
       ppid: row.ppid,
@@ -78,10 +95,10 @@ export class ProcfsSource implements ProcfsHooks {
       sid: row.sid,
       state: row.state,
       zombie,
-      uid: context?.caller.uid ?? 0,
-      gid: context?.caller.gid ?? 0,
+      uid: identity?.uid ?? 0,
+      gid: identity?.gid ?? 0,
       image: BigInt(row.context),
-      comm: image?.comm ?? EMPTY_BYTES,
+      comm: identity?.comm ?? EMPTY_BYTES,
       cmdline: image?.cmdline ?? EMPTY_BYTES,
       ...(image?.exePath ? { exePath: image.exePath } : {}),
       fds:
@@ -97,4 +114,21 @@ export class ProcfsSource implements ProcfsHooks {
   private contextOf(context: number): FsContext | undefined {
     return context === 0 ? undefined : this.contexts.getProcess(context);
   }
+
+  /** Keep a leaving context's identity, and drop every kept one no row names any more. */
+  private keepLeaving(proc: Readonly<FsContext>): void {
+    const rows = this.rows;
+    if (!rows) return;
+    this.left.set(proc.context, identityOf(proc));
+    const named = new Set(
+      Array.from(this.directories.values()).flatMap((directory) => rows.procRowContexts(directory)),
+    );
+    for (const context of this.left.keys()) {
+      if (!named.has(context)) this.left.delete(context);
+    }
+  }
+}
+
+function identityOf(proc: Readonly<FsContext>): ProcIdentity {
+  return { comm: proc.image?.comm ?? EMPTY_BYTES, uid: proc.caller.uid, gid: proc.caller.gid };
 }

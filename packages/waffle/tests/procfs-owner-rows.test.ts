@@ -161,3 +161,56 @@ test("/proc/self names the caller's owner task, and an embedder identity has non
     embedder.close();
   }
 });
+
+/** `status` of `pid` once `ready` accepts it, read through `lane`. */
+async function statusWhen(lane: VfsGuestClient, pid: number, ready: (status: string) => boolean) {
+  const deadline = performance.now() + 10_000;
+  let status = "";
+  while (performance.now() < deadline) {
+    status = await procText(lane, `/proc/${pid}/status`).catch(() => "");
+    if (ready(status)) return status;
+  }
+  throw new Error(`/proc/${pid}/status never matched: ${status}`);
+}
+
+test("an exited child is a zombie under its own name until its parent reaps it", async () => {
+  const f = await ownerVfsFixture();
+  fixtures.push(f);
+  const parent = await f.source();
+  const observer = await f.source();
+  const executable = "a-zombie-name";
+  f.registerGuest(executable, Promise.resolve());
+  const child = await f.image(
+    await parent.client.spawnAsync(parent.pid, guestRequest({ executable, argv: [executable] })),
+  );
+  const exit = f.supervisor.waitForExit(parent.pid, child.pid);
+  f.supervisor.kill(child.pid, 9);
+  child.unwound();
+  await exit;
+  const zombie = await statusWhen(observer.lane, child.pid, (status) =>
+    status.includes("State:\tZ (zombie)\n"),
+  );
+  expect(zombie).toContain("Name:\ta-zombie-name\n");
+  expect(zombie).toContain(`PPid:\t${parent.pid}\n`);
+  await expect(observer.lane.readFile(`/proc/${child.pid}/cmdline`)).rejects.toMatchObject({
+    errno: Errno.ENOENT,
+  });
+  parent.client.wait(parent.pid, child.pid);
+  await f.flush();
+  const deadline = performance.now() + 10_000;
+  let listed = await procPids(observer.lane);
+  while (listed.includes(String(child.pid)) && performance.now() < deadline)
+    listed = await procPids(observer.lane);
+  expect(listed).not.toContain(String(child.pid));
+});
+
+test("/proc lists the adopted root under its pid with the program its embedder named", async () => {
+  const f = await ownerVfsFixture({ rootProgram: { executable: "/bin/sh", argv: ["sh", "-i"] } });
+  fixtures.push(f);
+  const observer = await f.source();
+  expect(await procPids(observer.lane)).toContain(String(f.root.pid));
+  const status = await procText(observer.lane, `/proc/${f.root.pid}/status`);
+  expect(status).toContain("Name:\tsh\n");
+  expect(status).toContain(`Pid:\t${f.root.pid}\n`);
+  expect(await procText(observer.lane, `/proc/${f.root.pid}/cmdline`)).toBe("sh\0-i\0");
+});

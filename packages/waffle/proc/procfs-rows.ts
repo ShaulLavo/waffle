@@ -120,6 +120,19 @@ export function procRowPids(directory: SharedArrayBuffer): number[] {
   return pids;
 }
 
+/** The filesystem contexts every published process's row names, zombies included. */
+export function procRowContexts(directory: SharedArrayBuffer): number[] {
+  const table = slotTable(directory, false);
+  const contexts: number[] = [];
+  for (let slot = 0; slot < table.used; slot++) {
+    const pid = Number(slotToken(table, slot) >> 32n);
+    if (pid <= 0 || !isAnchor(table, slot, pid)) continue;
+    const row = decode(slot, pid, rowWords(table, slot));
+    if (row) contexts.push(row.context);
+  }
+  return contexts;
+}
+
 /** Capture `pid`'s anchor row, or undefined when no published process has that pid. */
 export function captureProcRow(directory: SharedArrayBuffer, pid: number): ProcRow | undefined {
   const table = slotTable(directory, false);

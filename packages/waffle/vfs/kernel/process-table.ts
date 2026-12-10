@@ -243,6 +243,7 @@ export class FsContextTable {
   private readonly signalListeners = new Set<(context: number, signal: number) => void>();
   private readonly exitListeners = new Set<(context: number, incarnation: bigint) => void>();
   private readonly contextReleaseListeners = new Set<(contextKey: bigint) => void>();
+  private readonly leavingListeners = new Set<(proc: Readonly<FsContext>) => void>();
   private readonly pinRegistry: PinWordRegistry | undefined;
   private readonly onLastFdClosed: ((drop: LastRefDrop) => void) | undefined;
   private readonly onLastRef: ((drop: LastRefDrop) => void) | undefined;
@@ -276,6 +277,14 @@ export class FsContextTable {
     this.exitListeners.add(listener);
     return () => {
       this.exitListeners.delete(listener);
+    };
+  }
+
+  /** Called as a context exits or retires, while its image and credentials are still on it. */
+  onContextLeaving(listener: (proc: Readonly<FsContext>) => void): () => void {
+    this.leavingListeners.add(listener);
+    return () => {
+      this.leavingListeners.delete(listener);
     };
   }
 
@@ -1367,6 +1376,7 @@ export class FsContextTable {
     options?: { readonly releaseCloexecLocks?: boolean },
   ): Promise<void> {
     const { context } = proc;
+    for (const listener of Array.from(this.leavingListeners)) listener(proc);
     proc.alive = false;
     for (const listener of Array.from(this.contextReleaseListeners)) {
       listener(proc.contextKey);
