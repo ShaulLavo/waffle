@@ -158,19 +158,35 @@ test("the resolve exchange uses its own ID; the guest gets the answer under its 
   await withForwarder(async ({ table }) => {
     const { egress, calls } = heldResolve();
     const ep = udp(table);
-    expect(sendTo(ep, query("a.test", RrType.A, { id: 7 }), SERVER, egress)).toBe(0);
-    expect(calls).toHaveLength(1);
-    expect(questionOf(calls[0]!.query).name).toBe("a.test");
+    sendTo(ep, query("a.test", RrType.A, { id: 1 }), SERVER, egress);
+    calls[0]!.settle(answer(zone, calls[0]!.query)!.message);
+    await reply(ep);
+    // Forwarder IDs count up, so a guest ID two past the last one differs from the next one.
+    const guestId = (header(calls[0]!.query).id + 2) & 0xffff;
+    expect(sendTo(ep, query("a.test", RrType.A, { id: guestId }), SERVER, egress)).toBe(0);
+    expect(questionOf(calls[1]!.query).name).toBe("a.test");
+    expect(header(calls[1]!.query).id).not.toBe(guestId);
     // The response must carry the forwarder's ID: one with the guest's ID is not accepted.
-    const sentId = header(calls[0]!.query).id;
-    if (sentId !== 7) calls[0]!.settle(response(calls[0]!.query, Rcode.NoError, [], { id: 7 }));
+    calls[1]!.settle(response(calls[1]!.query, Rcode.NoError, [], { id: guestId }));
     await settle();
-    if (sentId !== 7) expect(received(ep)).toBeUndefined();
-    const second = query("a.test", RrType.A, { id: 7 });
-    sendTo(ep, second, SERVER, egress);
-    calls[1]!.settle(answer(zone, calls[1]!.query)!.message);
+    expect(received(ep)).toBeUndefined();
+    sendTo(ep, query("a.test", RrType.A, { id: guestId }), SERVER, egress);
+    calls[2]!.settle(answer(zone, calls[2]!.query)!.message);
     const got = await reply(ep);
-    expect(header(got.message)).toMatchObject({ id: 7, rcode: Rcode.NoError, answers: 1 });
+    expect(header(got.message)).toMatchObject({ id: guestId, rcode: Rcode.NoError, answers: 1 });
+  });
+});
+
+test("the question matches without regard to ASCII case", async () => {
+  await withForwarder(async ({ table }) => {
+    const { egress, calls } = heldResolve();
+    const ep = udp(table);
+    sendTo(ep, query("a.test", RrType.A, { id: 3 }), SERVER, egress);
+    calls[0]!.settle(response(calls[0]!.query, Rcode.NoError, [], { question: "A.TeSt" }));
+    expect(header((await reply(ep)).message)).toMatchObject({ id: 3, rcode: Rcode.NoError });
+    sendTo(ep, query("V4.TEST", RrType.A, { id: 4 }), SERVER, egress);
+    calls[1]!.settle(response(calls[1]!.query, Rcode.NoError, [], { question: "v4.test" }));
+    expect(header((await reply(ep)).message)).toMatchObject({ id: 4, rcode: Rcode.NoError });
   });
 });
 
