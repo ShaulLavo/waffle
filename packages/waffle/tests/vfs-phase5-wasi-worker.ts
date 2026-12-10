@@ -54,7 +54,7 @@ function testBasicFileOps(fs: VfsWasiFileSystem, root: number): void {
   assert(st.size === 12 && st.mode === 0o750, "stat mismatch");
   assert(fs.setTimes(created, 1_000_000n, 2_000_000n) === 0, "setTimes failed");
   assert(fs.stat(created).mtime === 2_000_000n, "mtime mismatch");
-  assert(fs.resize(created, 5, true) === 0, "resize failed");
+  assert(fs.resize(created, 5n, true) === 0, "resize failed");
   assert(fs.stat(created).size === 5, "resize size mismatch");
   assert(fs.sync(created) === 0, "sync failed");
   fs.release(created);

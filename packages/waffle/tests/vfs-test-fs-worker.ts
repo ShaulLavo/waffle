@@ -27,6 +27,9 @@ type WorkerMsg =
       readonly sab: SharedArrayBuffer;
       readonly slotTable?: SharedArrayBuffer;
       readonly ttyTable?: SharedArrayBuffer;
+      readonly readOnlyBindAt?: string;
+      /** The lane caller's uid and gid; the test default when absent. */
+      readonly uid?: number;
       readonly cwd?: string;
       readonly park?: SharedArrayBuffer;
       readonly port: MessagePort;
@@ -110,6 +113,13 @@ function startInstance(msg: Extract<WorkerMsg, { type: "create-instance" }>): vo
         type: "tmpfs",
       });
     }
+    if (msg.readOnlyBindAt) {
+      const source = await engine.openRoot("/");
+      await engine.bindMount(source, msg.readOnlyBindAt, {
+        readOnly: true,
+        createMountPoint: true,
+      });
+    }
     if (msg.ttyTable) {
       await engine.mount({
         at: "/dev",
@@ -120,7 +130,7 @@ function startInstance(msg: Extract<WorkerMsg, { type: "create-instance" }>): vo
     }
     const admitted = supervisor.registerExternalLane(msg.laneId, msg.sab);
     dispatcher.attachLane(admitted.view, msg.port, {
-      caller: { uid: 1000, gid: 1000, groups: [], contextKey: msg.context, umask: 0 },
+      caller: testCaller(msg.context, msg.uid),
       ...(msg.slotTable ? { slotTable: msg.slotTable } : {}),
       ...(msg.park ? { park: msg.park } : {}),
     });
@@ -128,8 +138,8 @@ function startInstance(msg: Extract<WorkerMsg, { type: "create-instance" }>): vo
   instances.set(msg.instanceId, { dispatcher, supervisor, processTable, ready });
 }
 
-function testCaller(context: number) {
-  return { uid: 1000, gid: 1000, groups: [], contextKey: context, umask: 0 };
+function testCaller(context: number, uid = 1000) {
+  return { uid, gid: uid, groups: [], contextKey: context, umask: 0 };
 }
 
 /**

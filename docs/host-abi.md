@@ -2034,14 +2034,16 @@ files, directories and links only.
 
 `path_truncate` is POSIX `truncate`: it sets the size of the file a relative pathname from `dirfd`
 names, following a final symbolic link, without opening it. `dirfd` must hold
-`RIGHT_PATH_FILESTAT_SET_SIZE`. As Linux's `vfs_truncate`, a directory fails `EISDIR` and any
-other non-regular file `EINVAL`, both before the write permission check, and a size above the
-largest file fails `EFBIG` after it. The name is looked up as an open looks it up, descriptor and
-device names first: `/dev/fd/N`, `/proc/self/fd/N` and `/dev/stdin`, `/dev/stdout` and
-`/dev/stderr` name the inode behind descriptor N, checked against that inode's permission rather
-than the descriptor's access mode; `/dev/null` and a terminal fail `EINVAL`, and a synthetic
-`/etc` file `EACCES`. No descriptor is taken or closed, so the caller's record locks stay and a
-full descriptor table does not refuse it.
+`RIGHT_PATH_FILESTAT_SET_SIZE`. A size of 2^63 or more, a negative `off_t`, fails `EINVAL` before
+the name is looked up, as in Linux's `do_sys_truncate`; wasi-libc's `truncate` already refuses a
+negative length. As Linux's `vfs_truncate`, a directory fails `EISDIR` and any other non-regular
+file `EINVAL`. The kernel then decides the rest in Linux's order: a read-only mount fails
+`EROFS`, a missing write permission `EACCES`, and a size above the largest file `EFBIG`. The name
+is looked up as an open looks it up, descriptor and device names first: `/dev/fd/N`,
+`/proc/self/fd/N` and `/dev/stdin`, `/dev/stdout` and `/dev/stderr` name the inode behind
+descriptor N, checked against that inode's permission rather than the descriptor's access mode;
+`/dev/null` and a terminal fail `EINVAL`, and a synthetic `/etc` file `EACCES`. No descriptor is
+taken or closed, so the caller's record locks stay and a full descriptor table does not refuse it.
 
 Preview 1's own `path_open` and `path_create_directory` request `0600` for files and `0700` for
 directories, and the umask applies to them. A program linked without the profile therefore

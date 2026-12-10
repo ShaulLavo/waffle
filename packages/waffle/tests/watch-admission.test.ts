@@ -160,7 +160,7 @@ test("an unlinked node refuses new watches but an existing identity watch still 
     expect.objectContaining({ type: "rename", name: null }),
   );
   expect(() => w.open(handle, false, 0)).toThrow(expect.objectContaining({ errno: 44 }));
-  expect(fs.resize(handle, 4, true)).toBe(0);
+  expect(fs.resize(handle, 4n, true)).toBe(0);
   settleWatches(w);
   expect(w.read(target).events).toContainEqual(
     expect.objectContaining({ type: "change", name: null }),

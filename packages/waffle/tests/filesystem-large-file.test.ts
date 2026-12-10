@@ -36,7 +36,7 @@ test("oversized growth returns EFBIG and leaves the file usable", () => {
     fs.writeFile("/file", new Uint8Array([7]));
     const handle = fs.lookupHandle("/file");
     if (handle === undefined) throw new Error("file not found");
-    expect(fs.resize(handle, Number(MAX_FILE_SIZE + 1n), true)).toBe(22);
+    expect(fs.resize(handle, MAX_FILE_SIZE + 1n, true)).toBe(22);
     expect(fs.readFile("/file")).toEqual(new Uint8Array([7]));
   } finally {
     fs.close();
