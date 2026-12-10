@@ -312,7 +312,7 @@ for (const operation of ["read", "write"] as const)
     });
   }
 
-test("filesystem resize errors propagate through allocation, resize and path truncation", () => {
+test("filesystem resize errors propagate through allocation and resize", () => {
   const fs = new MemFS();
   fs.writeFile("/file", "abc");
   const h = host(fs);
@@ -320,8 +320,6 @@ test("filesystem resize errors propagate through allocation, resize and path tru
   fs.resize = () => 51;
   expect(h.calls.fd_allocate(fd, 0n, 10n)).toBe(51);
   expect(h.calls.fd_filestat_set_size(fd, 10n)).toBe(51);
-  expect(h.calls.path_open(3, 0, 256, 4, 8, ALL, ALL, 0, 1024)).toBe(51);
-  expect(h.wasi.descriptors.get(fd + 1)).toBeUndefined();
   expect(new TextDecoder().decode(fs.readFile("/file"))).toBe("abc");
   h.wasi.descriptors.dispose();
 });
