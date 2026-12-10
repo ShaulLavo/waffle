@@ -12,7 +12,6 @@ import {
   RELEASE_GATE_BYTES,
   RelayLaneOp,
   ReleaseGate,
-  type FdstatResult,
   type PipeFds,
 } from "./fixtures/relay-lane-ops.js";
 import { blockedWindow, eventually, PIPE_PID, TEST_CAP_MS } from "./fixtures/relay-lanes.js";
@@ -29,7 +28,7 @@ import { withTtyLanes, type TtyLanes } from "./fixtures/tty-lanes.js";
 interface HeldEnd {
   /** B's descriptor whose close is the process's last slot of the endpoint. */
   readonly fd: number;
-  /** Another descriptor of B's, for a request that is not a close. */
+  /** Another descriptor of B's, whose close is B's next kernel request. */
   readonly other: number;
   /** Whether the endpoint's hold went: the peer sees EOF, or the slave hung up. */
   released(): Promise<boolean>;
@@ -43,6 +42,8 @@ interface HeldKind {
 }
 
 const PIPE_EOF = 0;
+/** How long a release the page or owner makes gets to show before the test fails. */
+const RELEASE_CAP_MS = 10_000;
 
 const kinds: readonly HeldKind[] = [
   {
@@ -136,6 +137,15 @@ async function parked(gate: Int32Array): Promise<void> {
     await Atomics.waitAsync(gate, ReleaseGate.PARKED, 0).value;
 }
 
+/** Wait until `end`'s release shows, failing at `RELEASE_CAP_MS`. */
+async function releasedEventually(end: HeldEnd): Promise<void> {
+  const deadline = performance.now() + RELEASE_CAP_MS;
+  while (!(await end.released())) {
+    if (performance.now() > deadline) throw new Error("the release never showed");
+    await blockedWindow();
+  }
+}
+
 function openGate(gate: Int32Array): void {
   Atomics.store(gate, ReleaseGate.OPEN, 1);
   Atomics.notify(gate, ReleaseGate.OPEN);
@@ -222,11 +232,12 @@ for (const kind of kinds) {
             expect(closed.errno).toBe(0);
             expect(Atomics.load(gate, ReleaseGate.PARKED)).toBe(0);
             expect(releasesClaimed(claim)).toBe(false);
-            // B's next request shows the kernel it collected the reply without claiming it.
-            const next = await lanes.b.run<FdstatResult>(RelayLaneOp.FDSTAT, end.other);
+            // B's next kernel request shows the kernel it collected the reply without claiming it.
+            const next = await lanes.b.run<{ errno: number }>(RelayLaneOp.CLOSE, end.other);
             expect(next.errno).toBe(0);
             await eventually(end.byKernel, true);
-            expect(await end.released()).toBe(true);
+            // The kernel asks the page for the endpoint before the page makes the release.
+            await releasedEventually(end);
             expect(lanes.faults).toEqual([]);
             expect(lanes.owner.faults).toEqual([]);
           },
