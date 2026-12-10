@@ -42,6 +42,7 @@ import {
   type RuntimeAsset,
   type HistoricalRuntimeManifestAsset,
   type LicenseGateReceipt,
+  type RuntimeInput,
 } from "./program-release.ts";
 import {
   assertExactHostInterface,
@@ -966,6 +967,20 @@ function manifestRuntime(value: unknown, label: string): HistoricalRuntimeManife
   return { ...metadata, waffleHostInterface: readHostInterface(runtime, label) };
 }
 
+/** npm versions are immutable, so a published runtime at the source's version is the runtime
+ * the closure already has. A local candidate keeps the version of the release it follows. */
+function assertNewerRuntime(
+  from: HistoricalRuntimeManifestAsset,
+  target: { readonly version: string; readonly input: RuntimeInput },
+): void {
+  const order = Bun.semver.order(target.version, from.version);
+  const sameVersionCandidate = order === 0 && target.input.kind === "local-candidate";
+  assert.ok(
+    order > 0 || sameVersionCandidate,
+    `Rebind target runtime ${target.version} is not newer than source runtime ${from.version}`,
+  );
+}
+
 function toolState() {
   const root = resolve(import.meta.dirname, "..");
   return { commit: git(root, ["rev-parse", "HEAD"]), dirty: gitStatus(root) !== "" };
@@ -1323,6 +1338,7 @@ async function buildRebind(options: RebindOptions): Promise<ReleaseManifest> {
       "Original release tag identity differs",
     );
     const runtime = await readRuntime(options.runtime, work, control);
+    assertNewerRuntime(manifestRuntime(source.manifest.runtime, "source runtime"), runtime);
     assertExactHostInterface(requiredHostInterface, runtime.hostInterface, "rebind requirement");
     assert.ok(
       runtime.input.kind !== "local-candidate" || !options.runtimePublished,
