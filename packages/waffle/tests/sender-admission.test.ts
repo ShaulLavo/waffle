@@ -36,6 +36,7 @@ import {
   spawnableFilesystem,
   spawnFromRoot,
 } from "./owner-page-helpers.js";
+import { mainImageOwner } from "./fixtures/image-owner.js";
 
 type Transition = "ordinary exit" | "revocation" | "signal";
 
@@ -139,7 +140,7 @@ async function admissionFixture(barrier?: (step: OwnerSpawnStep) => Promise<void
       descriptors: entry,
       codec: host.codec(),
       postMessage,
-      ...(processOwner ? { processOwner } : {}),
+      ...mainImageOwner(processOwner),
     });
   };
   try {
