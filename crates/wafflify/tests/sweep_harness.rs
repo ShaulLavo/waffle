@@ -202,6 +202,7 @@ fn a_faithful_pass_matches_every_case() {
     assert!(tally.compared > 0, "{tally:?}");
     assert_eq!(tally.compared + tally.incomparable, tally.prepared);
     assert_eq!(tally.forked, 0);
+    assert!(tally.local_logs > 0, "{tally:?}");
 }
 
 /// The intrinsic's resume value is 1. A pass that makes it 0 changes what the programs log.
@@ -217,7 +218,7 @@ fn a_pass_that_changes_behavior_is_reported() {
     for (case, mismatch) in &tally.mismatches {
         assert_eq!(mismatch.resume, oracle::Resume::SameInstance, "case {case}");
         assert!(
-            mismatch.actual.0.iter().any(|log| log == "i32 0"),
+            mismatch.actual.logs.iter().any(|log| log == "i32 0"),
             "case {case}"
         );
     }
@@ -226,7 +227,8 @@ fn a_pass_that_changes_behavior_is_reported() {
 #[test]
 fn rejections_are_counted_by_rule() {
     let tally = sweep::run(&RejectAll, sweep());
-    assert!(tally.prepared > 0);
+    // The generator config leaves nearly every case usable.
+    assert!(tally.prepared * 10 >= sweep().cases * 9, "{tally:?}");
     assert_eq!(tally.rejected, tally.prepared);
     assert_eq!(tally.rules.get("unroutable"), Some(&tally.prepared));
     assert_eq!(tally.compared + tally.incomparable, 0);

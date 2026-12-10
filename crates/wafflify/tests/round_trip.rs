@@ -9,11 +9,11 @@ mod fixtures;
 mod oracle;
 
 use fixtures::{ARENA, Built, Program, build, start};
-use oracle::{End, Outcome, Resume, compare, engine, reference, transformed};
+use oracle::{End, Outcome, Resume, Trapped, compare, engine, reference, transformed};
 use wafflify::abi::{self, Mode};
 use wafflify::runtime::{self, Levers};
 use wasmparser::ValType::{I32, I64};
-use wasmtime::{Module, Store};
+use wasmtime::{Module, Store, Trap};
 
 const BOTH_ENCODINGS: [Levers; 2] = [
     Levers {
@@ -44,13 +44,13 @@ fn c_instrumented(length: &str) -> String {
     (func $c (param $x i32) (result i32) (local $r i32)
       global.get $__wafflify_mode i32.const 2 i32.eq
       if
-        i32.const 2 call $restore_2 drop local.set $x
+        i32.const 2 call $__wafflify_restore_2 drop local.set $x
       end
       local.get $x
       i32.const 1024 {length} call $__wafflify_leaf local.set $r
       global.get $__wafflify_mode
       if
-        i32.const 0 local.get $x i32.const 2 call $save_2
+        i32.const 0 local.get $x i32.const 2 call $__wafflify_save_2
         i32.const 0 return
       end
       local.get $r i32.add)"#
@@ -66,7 +66,7 @@ const B_INSTRUMENTED: &str = r#"
     (func $b (param $n i64) (result i64) (local $y i32) (local $r i32)
       global.get $__wafflify_mode i32.const 2 i32.eq
       if
-        i32.const 1 call $restore_1 drop local.set $y local.set $n
+        i32.const 1 call $__wafflify_restore_1 drop local.set $y local.set $n
       else
         local.get $n i32.wrap_i64 local.set $y
         global.get $g i32.const 1 i32.add global.set $g
@@ -75,7 +75,7 @@ const B_INSTRUMENTED: &str = r#"
       local.get $y call $c local.set $r
       global.get $__wafflify_mode
       if
-        i32.const 0 local.get $n local.get $y i32.const 1 call $save_1
+        i32.const 0 local.get $n local.get $y i32.const 1 call $__wafflify_save_1
         i64.const 0 return
       end
       local.get $r i64.extend_i32_u i64.add
@@ -86,7 +86,7 @@ const B_SKIPS_A_LOCAL: &str = r#"
     (func $b (param $n i64) (result i64) (local $y i32) (local $r i32)
       global.get $__wafflify_mode i32.const 2 i32.eq
       if
-        i32.const 1 call $restore_0 drop
+        i32.const 1 call $__wafflify_restore_0 drop
       else
         local.get $n i32.wrap_i64 local.set $y
         global.get $g i32.const 1 i32.add global.set $g
@@ -95,7 +95,7 @@ const B_SKIPS_A_LOCAL: &str = r#"
       local.get $y call $c local.set $r
       global.get $__wafflify_mode
       if
-        i32.const 0 i32.const 1 call $save_0
+        i32.const 0 i32.const 1 call $__wafflify_save_0
         i64.const 0 return
       end
       local.get $r i64.extend_i32_u i64.add
@@ -115,14 +115,14 @@ const DEEP_INSTRUMENTED: &str = r#"
     (func $deep (param $n i32) (result i64) (local $t i32) (local $r i64)
       global.get $__wafflify_mode i32.const 2 i32.eq
       if
-        i32.const 3 call $restore_2 drop local.set $n
+        i32.const 3 call $__wafflify_restore_2 drop local.set $n
       end
       local.get $n i32.eqz
       if (result i64)
         i32.const 1024 i32.const 64 call $__wafflify_leaf local.set $t
         global.get $__wafflify_mode
         if
-          i32.const 0 local.get $n i32.const 3 call $save_2
+          i32.const 0 local.get $n i32.const 3 call $__wafflify_save_2
           i64.const 0 return
         end
         local.get $t i64.extend_i32_u
@@ -130,7 +130,7 @@ const DEEP_INSTRUMENTED: &str = r#"
         local.get $n i32.const 1 i32.sub call $deep local.set $r
         global.get $__wafflify_mode
         if
-          i32.const 1 local.get $n i32.const 3 call $save_2
+          i32.const 1 local.get $n i32.const 3 call $__wafflify_save_2
           i64.const 0 return
         end
         local.get $r local.get $n i64.extend_i32_u i64.add
@@ -148,7 +148,7 @@ fn three_frames(b: &str, length: &str, saved_globals: Vec<(u32, wasmparser::ValT
     );
     Program {
         prelude: String::from(
-            r#"(memory (export "memory") 2) (global $g (mut i32) (i32.const 0))"#,
+            r#"(memory (export "memory") 2) (global $g (export "g") (mut i32) (i32.const 0))"#,
         ),
         plain: format!("{THREE_FRAMES}\n{plain_start}"),
         instrumented: format!("{}\n{b}\n{start}", c_instrumented(length)),
@@ -174,6 +174,14 @@ fn deep(memory: &str) -> Program {
         layouts: layouts(),
         saved_globals: Vec::new(),
     }
+}
+
+/// A trap the leaf raised.
+fn leaf_trap() -> End {
+    End::Trapped(Trapped {
+        code: Some(Trap::UnreachableCodeReached),
+        function: Some(String::from(runtime::FUNCTION_NAMES[0])),
+    })
 }
 
 fn returned(outcome: &Outcome) {
@@ -205,6 +213,28 @@ fn three_frames_round_trip() {
         let forks = compare(&engine, &instrumented, &expected)
             .unwrap_or_else(|mismatch| panic!("{levers:?}: {mismatch:?}"));
         assert_eq!(forks, Some(2), "{levers:?}");
+        assert_eq!(
+            expected.globals,
+            [(String::from("g"), String::from("i32 2"))]
+        );
+    }
+}
+
+/// The leaf writes generation 0 on the first fork and every fork increments it, on the
+/// parent's path and in the fresh instances that inherit the arena.
+#[test]
+fn every_fork_increments_the_generation() {
+    let engine = engine();
+    let three = build(
+        &three_frames(B_INSTRUMENTED, STATIC_ARENA, vec![(0, I32)]),
+        Levers::default(),
+    );
+    let deep = build(&deep("2"), Levers::default());
+    for resume in [Resume::SameInstance, Resume::FreshInstance] {
+        let generations = transformed(&engine, &three.instrumented, resume).generations;
+        assert_eq!(generations, [1, 2], "{resume:?}");
+        let generations = transformed(&engine, &deep.instrumented, resume).generations;
+        assert_eq!(generations, [1, 2, 3], "{resume:?}");
     }
 }
 
@@ -254,7 +284,7 @@ fn oracle_flags_an_unsaved_local() {
     let mismatch = compare(&engine, &built.instrumented, &expected)
         .expect_err("a frame that skips a live local must not match");
     assert_eq!(mismatch.resume, Resume::SameInstance);
-    assert_eq!(mismatch.actual.0[0], "i64 81", "$y came back as 0");
+    assert_eq!(mismatch.actual.logs[0], "i64 81", "$y came back as 0");
 }
 
 /// A same-instance rewind keeps every global, so only the fresh instance shows that the root
@@ -272,7 +302,7 @@ fn fresh_instance_flags_an_unsaved_global() {
     let mismatch = compare(&engine, &built.instrumented, &expected)
         .expect_err("a root that skips a global must not match on a fresh instance");
     assert_eq!(mismatch.resume, Resume::FreshInstance);
-    assert_eq!(mismatch.actual.0[1], "i32 0", "$g came back as 0");
+    assert_eq!(mismatch.actual.logs[1], "i32 0", "$g came back as 0");
 }
 
 /// `__wafflify_rewind` is legal only on a captured instance or a fresh one, and only over an
@@ -343,7 +373,7 @@ fn leaf_refuses_an_arena_too_small_for_its_headers() {
     );
     returned(&reference(&engine, &built.plain));
     let outcome = transformed(&engine, &built.instrumented, Resume::FreshInstance);
-    assert_eq!((outcome.end, outcome.forks), (End::Trapped, 0));
+    assert_eq!((outcome.end, outcome.forks), (leaf_trap(), 0));
 }
 
 /// A later fork must pass the arena the first one set up. Here the length shrinks by 16 bytes
@@ -358,6 +388,337 @@ fn leaf_refuses_a_different_arena_on_a_later_fork() {
     );
     returned(&reference(&engine, &built.plain));
     let outcome = transformed(&engine, &built.instrumented, Resume::FreshInstance);
-    assert_eq!((outcome.end, outcome.forks), (End::Trapped, 1));
+    assert_eq!((outcome.end, outcome.forks), (leaf_trap(), 1));
     assert_eq!(outcome.logs, ["i64 121", "i32 1"]);
+}
+
+/// `arena + len` must not wrap: an arena at 1024 with a length of 2^32 - 512 passes the
+/// minimum-length check and still traps in the leaf.
+#[test]
+fn leaf_refuses_an_arena_that_wraps() {
+    let engine = engine();
+    let built = build(
+        &three_frames(B_INSTRUMENTED, "i32.const -512", vec![(0, I32)]),
+        Levers::default(),
+    );
+    returned(&reference(&engine, &built.plain));
+    for resume in [Resume::SameInstance, Resume::FreshInstance] {
+        let outcome = transformed(&engine, &built.instrumented, resume);
+        assert_eq!((outcome.end, outcome.forks), (leaf_trap(), 0), "{resume:?}");
+    }
+}
+
+/// Plain `$da` traps after the intrinsic returns.
+const TRAPS_AFTER_FORK: &str = r#"
+    (func $da (result i64)
+      (drop (call $suspend (i32.const 1024) (i32.const 65536)))
+      unreachable)"#;
+
+/// `$da` (function ID 4) with an empty record. On REWIND it pops with `pop_id` and runs
+/// `resumed` before the `unreachable` the plain program reaches.
+fn da_instrumented(pop_id: u32, resumed: &str) -> String {
+    format!(
+        r#"
+    (func $da (result i64) (local $t i32)
+      global.get $__wafflify_mode i32.const 2 i32.eq
+      if
+        i32.const {pop_id} call $__wafflify_restore_0 drop
+      end
+      i32.const 1024 i32.const 65536 call $__wafflify_leaf local.set $t
+      global.get $__wafflify_mode
+      if
+        i32.const 0 i32.const 4 call $__wafflify_save_0
+        i64.const 0 return
+      end
+      {resumed}
+      unreachable)"#
+    )
+}
+
+fn traps_after_fork(da: &str) -> Program {
+    let (plain_start, start) = start(&["call $da"], "");
+    Program {
+        prelude: String::from(r#"(memory (export "memory") 2)"#),
+        plain: format!("{TRAPS_AFTER_FORK}\n{plain_start}"),
+        instrumented: format!("{da}\n{start}"),
+        layouts: vec![vec![]],
+        saved_globals: Vec::new(),
+    }
+}
+
+/// A program that traps after a fork matches when the transformed run traps the same way in the
+/// same function.
+#[test]
+fn oracle_matches_a_program_trap() {
+    let engine = engine();
+    for levers in BOTH_ENCODINGS {
+        let built = build(&traps_after_fork(&da_instrumented(4, "")), levers);
+        let expected = reference(&engine, &built.plain);
+        let program_trap = End::Trapped(Trapped {
+            code: Some(Trap::UnreachableCodeReached),
+            function: Some(String::from("da")),
+        });
+        assert_eq!(expected.end, program_trap);
+        let forks = compare(&engine, &built.instrumented, &expected)
+            .unwrap_or_else(|mismatch| panic!("{levers:?}: {mismatch:?}"));
+        assert_eq!(forks, Some(1), "{levers:?}");
+    }
+}
+
+/// A broken rewind that traps inside the pass's own code is flagged even though the plain
+/// program traps with the same code, and so is a trap with another code in the same function.
+#[test]
+fn oracle_flags_a_trap_that_is_not_the_programs() {
+    let engine = engine();
+    for levers in BOTH_ENCODINGS {
+        let built = build(&traps_after_fork(&da_instrumented(99, "")), levers);
+        let expected = reference(&engine, &built.plain);
+        let mismatch = compare(&engine, &built.instrumented, &expected)
+            .expect_err("a trap in the pass's pop must not match the program's trap");
+        let End::Trapped(trap) = &mismatch.actual.end else {
+            panic!("{levers:?}: {mismatch:?}");
+        };
+        assert_eq!(trap.code, Some(Trap::UnreachableCodeReached), "{levers:?}");
+        let pop = if levers.record_helpers {
+            String::from("__wafflify_pop")
+        } else {
+            format!("{}0", runtime::RESTORE_HELPER_PREFIX)
+        };
+        assert_eq!(trap.function, Some(pop), "{levers:?}");
+        assert!(trap.in_generated_code());
+
+        let divides = "i32.const 1 i32.const 0 i32.div_u drop";
+        let built = build(&traps_after_fork(&da_instrumented(4, divides)), levers);
+        let mismatch = compare(&engine, &built.instrumented, &expected)
+            .expect_err("a different trap code must not match");
+        let End::Trapped(trap) = &mismatch.actual.end else {
+            panic!("{levers:?}: {mismatch:?}");
+        };
+        assert_eq!(trap.code, Some(Trap::IntegerDivisionByZero), "{levers:?}");
+        assert_eq!(trap.function.as_deref(), Some("da"), "{levers:?}");
+    }
+}
+
+/// A frame that writes linear memory after the fork and a global the program exports: the oracle
+/// compares both at the end, so a transformed run that changes either is flagged even when it
+/// logs the same values.
+#[test]
+fn oracle_compares_memory_and_exported_globals() {
+    let engine = engine();
+    let plain = r#"
+    (func $da (result i64)
+      (drop (call $suspend (i32.const 1024) (i32.const 65536)))
+      (i32.store (i32.const 128) (i32.const 7))
+      (global.set $h (i32.const 9))
+      (i64.const 5))"#;
+    let instrumented = |after: &str| {
+        format!(
+            r#"
+    (func $da (result i64) (local $t i32)
+      global.get $__wafflify_mode i32.const 2 i32.eq
+      if
+        i32.const 4 call $__wafflify_restore_0 drop
+      end
+      i32.const 1024 i32.const 65536 call $__wafflify_leaf local.set $t
+      global.get $__wafflify_mode
+      if
+        i32.const 0 i32.const 4 call $__wafflify_save_0
+        i64.const 0 return
+      end
+      {after}
+      i64.const 5)"#
+        )
+    };
+    let program = |after: &str| {
+        let (plain_start, start) = start(&["call $da"], "");
+        Program {
+            prelude: String::from(
+                r#"(memory (export "memory") 2) (global $h (export "h") (mut i32) (i32.const 0))"#,
+            ),
+            plain: format!("{plain}\n{plain_start}"),
+            instrumented: format!("{}\n{start}", instrumented(after)),
+            layouts: vec![vec![]],
+            saved_globals: vec![(0, I32)],
+        }
+    };
+    let faithful = "i32.const 128 i32.const 7 i32.store i32.const 9 global.set $h";
+    let built = build(&program(faithful), Levers::default());
+    let expected = reference(&engine, &built.plain);
+    assert_eq!(expected.logs, ["i64 5"]);
+    assert_eq!(
+        compare(&engine, &built.instrumented, &expected).ok(),
+        Some(Some(1))
+    );
+
+    let wrong_memory = "i32.const 128 i32.const 8 i32.store i32.const 9 global.set $h";
+    let built = build(&program(wrong_memory), Levers::default());
+    let mismatch = compare(&engine, &built.instrumented, &expected)
+        .expect_err("a different byte outside the arena must not match");
+    assert_eq!(mismatch.actual.logs, mismatch.expected.logs);
+    assert_ne!(mismatch.actual.memory, mismatch.expected.memory);
+
+    let wrong_global = "i32.const 128 i32.const 7 i32.store i32.const 8 global.set $h";
+    let built = build(&program(wrong_global), Levers::default());
+    let mismatch = compare(&engine, &built.instrumented, &expected)
+        .expect_err("a different exported global must not match");
+    assert_eq!(mismatch.actual.memory, mismatch.expected.memory);
+    assert_eq!(
+        mismatch.actual.globals,
+        [(String::from("h"), String::from("i32 8"))]
+    );
+}
+
+/// Plain `$even` and `$odd` recurse into each other down to the intrinsic.
+const CHAIN: &str = r#"
+    (func $even (param $n i32) (result i64)
+      (if (result i64) (i32.eqz (local.get $n))
+        (then (i64.extend_i32_u (call $suspend (i32.const 1024) (i32.const 65536))))
+        (else (i64.add (call $odd (i32.sub (local.get $n) (i32.const 1)))
+          (i64.extend_i32_u (local.get $n))))))
+    (func $odd (param $n i32) (result i64)
+      (if (result i64) (i32.eqz (local.get $n))
+        (then (i64.extend_i32_u (call $suspend (i32.const 1024) (i32.const 65536))))
+        (else (i64.add (i64.mul (call $even (i32.sub (local.get $n) (i32.const 1))) (i64.const 3))
+          (i64.extend_i32_u (local.get $n))))))"#;
+
+/// One chain function (function ID `id`) with a `bytes`-byte record pushed and popped through
+/// `$__wafflify_push` and `$__wafflify_pop` directly. It saves `$n` at both ends of the payload,
+/// and a pop traps unless the two copies agree, so a record split or overwritten across chunks
+/// shows up. As in `$deep`, the `if` routes a rewind by the restored `$n`.
+fn chain_function(name: &str, id: u32, bytes: u32, callee: &str, combine: &str) -> String {
+    let last = bytes - abi::record::TRAILER_BYTES - 4;
+    let push = |site: u32| {
+        format!(
+            "i32.const {site} i32.const {id} i32.const {bytes} call $__wafflify_push local.tee $p
+        if
+          local.get $p local.get $n i32.store
+          local.get $p local.get $n i32.store offset={last}
+        end
+        i64.const 0 return"
+        )
+    };
+    let (leaf, call) = (push(0), push(1));
+    format!(
+        r#"
+    (func ${name} (param $n i32) (result i64) (local $p i32) (local $t i32) (local $r i64)
+      global.get $__wafflify_mode i32.const 2 i32.eq
+      if
+        i32.const {id} i32.const {bytes} call $__wafflify_pop local.tee $p
+        i32.load local.tee $n
+        local.get $p i32.load offset={last}
+        i32.ne
+        if unreachable end
+      end
+      local.get $n i32.eqz
+      if (result i64)
+        i32.const 1024 i32.const 65536 call $__wafflify_leaf local.set $t
+        global.get $__wafflify_mode
+        if
+        {leaf}
+        end
+        local.get $t i64.extend_i32_u
+      else
+        local.get $n i32.const 1 i32.sub call ${callee} local.set $r
+        global.get $__wafflify_mode
+        if
+        {call}
+        end
+        local.get $r {combine} local.get $n i64.extend_i32_u i64.add
+      end)"#
+    )
+}
+
+/// `$start` forks once per depth in `depths`, through `$even` and `$odd` frames whose records
+/// take `even_bytes` and `odd_bytes`.
+fn chain(even_bytes: u32, odd_bytes: u32, depths: &[u32], memory: &str) -> Program {
+    let calls: Vec<String> = depths
+        .iter()
+        .map(|depth| format!("i32.const {depth} call $even"))
+        .collect();
+    let calls: Vec<&str> = calls.iter().map(String::as_str).collect();
+    let (plain_start, start) = start(&calls, "");
+    let even = chain_function("even", 1, even_bytes, "odd", "");
+    let odd = chain_function("odd", 2, odd_bytes, "even", "i64.const 3 i64.mul");
+    Program {
+        prelude: format!(r#"(memory (export "memory") {memory})"#),
+        plain: format!("{CHAIN}\n{plain_start}"),
+        instrumented: format!("{even}\n{odd}\n{start}"),
+        layouts: vec![vec![]],
+        saved_globals: Vec::new(),
+    }
+}
+
+/// The record sizes the chain tests use: frames of tens of kilobytes, so captures build chains
+/// of one-, two- and three-page chunks linked to grown chunks as well as to the first.
+const CHAIN_RECORDS: [(u32, u32); 2] = [(20_000, 100_000), (140_000, 70_000)];
+
+/// Captures that span several grown chunks round-trip on both paths.
+#[test]
+fn records_round_trip_across_chains_of_grown_chunks() {
+    let engine = engine();
+    let depths = [1, 6, 2, 9, 3, 1, 12, 4];
+    for (even, odd) in CHAIN_RECORDS {
+        let built = build(&chain(even, odd, &depths, "2"), Levers::default());
+        let expected = reference(&engine, &built.plain);
+        returned(&expected);
+        let forks = compare(&engine, &built.instrumented, &expected)
+            .unwrap_or_else(|mismatch| panic!("{even}/{odd}: {mismatch:?}"));
+        assert_eq!(forks, Some(depths.len() as u32), "{even}/{odd}");
+        let pages = transformed(&engine, &built.instrumented, Resume::SameInstance).pages;
+        assert!(pages.iter().max() > Some(&4), "{even}/{odd}: {pages:?}");
+    }
+}
+
+/// After the deepest fork, the chunks it grew serve every shallower one, whatever order the
+/// record sizes come in, so memory stays flat.
+#[test]
+fn spare_chunks_keep_memory_flat_across_forks_of_varied_depth() {
+    let engine = engine();
+    let depths = [9, 1, 2, 1, 2, 5, 3, 8, 1, 2, 7, 4, 6, 1, 9, 2];
+    for (even, odd) in CHAIN_RECORDS
+        .into_iter()
+        .chain([(140_000, 20_000), (20_000, 140_000)])
+    {
+        let built = build(&chain(even, odd, &depths, "2"), Levers::default());
+        let expected = reference(&engine, &built.plain);
+        returned(&expected);
+        compare(&engine, &built.instrumented, &expected)
+            .unwrap_or_else(|mismatch| panic!("{even}/{odd}: {mismatch:?}"));
+        for resume in [Resume::SameInstance, Resume::FreshInstance] {
+            let pages = transformed(&engine, &built.instrumented, resume).pages;
+            assert_eq!(pages.len(), depths.len());
+            assert!(
+                pages.iter().all(|&size| size == pages[0]),
+                "{even}/{odd} {resume:?}: {pages:?}"
+            );
+        }
+    }
+}
+
+/// With a maximum of 9 pages, a deep enough capture runs out of memory partway through a chain.
+/// The run ends exhausted on both paths, after logging what the reference logged up to there.
+#[test]
+fn a_chain_that_outgrows_the_maximum_ends_exhausted() {
+    let engine = engine();
+    let depths = [1, 2, 3, 30];
+    for (even, odd) in CHAIN_RECORDS {
+        let built = build(&chain(even, odd, &depths, "2 9"), Levers::default());
+        let expected = reference(&engine, &built.plain);
+        returned(&expected);
+        for resume in [Resume::SameInstance, Resume::FreshInstance] {
+            let outcome = transformed(&engine, &built.instrumented, resume);
+            assert_eq!(outcome.end, End::Exhausted, "{even}/{odd} {resume:?}");
+            assert!(outcome.forks > 0, "{even}/{odd} {resume:?}");
+            assert!(outcome.pages.iter().all(|&size| size <= 9));
+            assert!(
+                expected.logs.starts_with(&outcome.logs),
+                "{even}/{odd} {resume:?}"
+            );
+            assert_eq!(
+                outcome.logs.len(),
+                outcome.forks as usize,
+                "{even}/{odd} {resume:?}"
+            );
+        }
+    }
 }

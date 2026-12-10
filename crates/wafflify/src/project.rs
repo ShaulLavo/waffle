@@ -33,6 +33,7 @@
 
 use crate::abi::{self, Mode, header, record};
 use crate::module::{Callee, REFERENCED_FUNCTIONS};
+use crate::runtime::{MEMORY_GROW_FAILED, PAGE_SHIFT};
 use crate::shape::{CAPTURE_LABEL, Check, Normalization, Spills};
 use alloc::borrow::Cow;
 use alloc::vec::Vec;
@@ -140,10 +141,6 @@ enum PassFunction {
 const MULTI_VALUE_TYPE_INDEX_BYTES: u64 = 5;
 /// Bytes of one table-slot-to-function-ID map entry.
 const MAP_ENTRY_BYTES: u64 = 4;
-/// A WebAssembly page is `1 << PAGE_SHIFT` bytes.
-const PAGE_SHIFT: i32 = 16;
-/// What `memory.grow` returns when it refuses to grow.
-const MEMORY_GROW_FAILED: i32 = -1;
 /// Sections the pass grows: type, function, global, export, code and data.
 const GROWN_SECTIONS: u64 = 6;
 /// A section's count and size prefixes are LEB128 `u32`s of one to five bytes, so each grows by
@@ -841,9 +838,9 @@ fn grow_helper(indices: &Indices) -> u64 {
     let (bytes, base) = (0, 1);
     encoded(&[
         Instruction::LocalGet(bytes),
-        Instruction::I32Const(abi::chunk::BYTES as i32 + (1 << PAGE_SHIFT) - 1),
+        Instruction::I32Const((abi::chunk::BYTES + (1 << PAGE_SHIFT) - 1) as i32),
         Instruction::I32Add,
-        Instruction::I32Const(PAGE_SHIFT),
+        Instruction::I32Const(PAGE_SHIFT as i32),
         Instruction::I32ShrU,
         Instruction::MemoryGrow(0),
         Instruction::LocalTee(base),
@@ -855,7 +852,7 @@ fn grow_helper(indices: &Indices) -> u64 {
         Instruction::Return,
         Instruction::End,
         Instruction::LocalGet(base),
-        Instruction::I32Const(PAGE_SHIFT),
+        Instruction::I32Const(PAGE_SHIFT as i32),
         Instruction::I32Shl,
         Instruction::LocalTee(base),
         Instruction::GlobalGet(chunk),

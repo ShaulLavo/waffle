@@ -12,6 +12,14 @@ pub const INTRINSIC_MODULE: &str = "wafflify";
 /// `wafflify.suspend(i32 arena, i32 len) -> i32`: called by libc, replaced by the pass.
 pub const SUSPEND_IMPORT: &str = "suspend";
 
+/// What the leaf, standing in for `wafflify.suspend`, returns to libc.
+pub mod suspend {
+    /// The first return, in the instance that forks: the caller's post-call check unwinds.
+    pub const CAPTURING: u32 = 0;
+    /// The second return, after a rewind reached the leaf: the program resumes.
+    pub const RESUMED: u32 = 1;
+}
+
 /// Host import module for the fork gates.
 pub const HOST_MODULE: &str = "runtime_proc";
 /// `runtime_proc.fork_reserve() -> i32`: admission and stage, before the intrinsic.
