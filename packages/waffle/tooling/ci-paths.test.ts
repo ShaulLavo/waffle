@@ -1282,20 +1282,31 @@ test("site inputs select the Chromium smoke check against the build core already
       step.uses === "actions/cache/restore@v4" &&
       record(step.with).key === "${{ steps.site-playwright-cache.outputs.key }}",
   );
+  const packageTests = coreSteps.findIndex((step) => step.name === packageTestsStepName);
+  const siteGate = coreSteps.findIndex((step) => step.name === "Require successful site checks");
   expect(id("site-build")).toBeLessThan(rootInstall);
-  expect(rootInstall).toBeLessThan(id("site-playwright-cache"));
+  expect(coreSteps[rootInstall]?.id).toBe("root-install");
+  // The restored cache also holds WebKit and Firefox without their system packages; package
+  // tests that launch any engine present must run before it lands.
+  expect(packageTests).toBeGreaterThan(rootInstall);
+  expect(packageTests).toBeLessThan(id("site-playwright-cache"));
+  expect(id("site-smoke")).toBe(siteGate - 1);
   expect(key?.if).toBe(
-    "needs.artifacts.outputs.site == 'true' && steps.site-build.outcome == 'success'",
+    "${{ !cancelled() && needs.artifacts.outputs.site == 'true' && steps.site-build.outcome == 'success' && steps.root-install.outcome == 'success' }}",
   );
   // The same cache key the browser shards use, so the Chromium download is shared.
   const shardKey = browserWebkitSteps.find((step) => step.id === "playwright-cache");
   expect(key?.run).toBe(shardKey?.run);
-  expect(restore?.if).toBe("steps.site-playwright-cache.outcome == 'success'");
+  expect(restore?.if).toBe(
+    "${{ !cancelled() && steps.site-playwright-cache.outcome == 'success' }}",
+  );
   expect(record(restore?.with).path).toBe("~/.cache/ms-playwright");
   expect(chromium?.uses).toBe("./.github/actions/playwright-browsers");
-  expect(chromium?.if).toBe("steps.site-playwright-cache.outcome == 'success'");
+  expect(chromium?.if).toBe(
+    "${{ !cancelled() && steps.site-playwright-cache.outcome == 'success' }}",
+  );
   expect(record(chromium?.with).browsers).toBe("chromium");
-  expect(smoke?.if).toBe("steps.site-chromium.outcome == 'success'");
+  expect(smoke?.if).toBe("${{ !cancelled() && steps.site-chromium.outcome == 'success' }}");
   expect(smoke?.["working-directory"]).toBe("site");
   expect(smoke?.run).toBe("bun run smoke:ci");
   expect(record(smoke?.env).ENGINES).toBe("chromium");

@@ -1184,37 +1184,9 @@ jobs:
         run: |
           bun run --cwd packages/waffle tooling/build-network.ts --verify
           echo 'WAFFLE_NETWORK_PREBUILT=1' >> "$GITHUB_ENV"
-      - run: bun install --frozen-lockfile --ignore-scripts
-      # The smoke check serves the site built above and drives it in Chromium. It runs only when
-      # site inputs change, so other changes skip the browser download and its system packages.
-      - name: Resolve the Playwright browser cache key for the site smoke check
-        id: site-playwright-cache
-        if: needs.artifacts.outputs.site == 'true' && steps.site-build.outcome == 'success'
-        run: |
-          browsers=$(bun --no-install -e 'const { createRequire } = require("node:module"); const { dirname, join } = require("node:path"); const local = createRequire(require.resolve("playwright/package.json")); console.log(join(dirname(local.resolve("playwright-core/package.json")), "browsers.json"))')
-          test -s "$browsers"
-          . /etc/os-release
-          echo "key=${RUNNER_OS:?}-${RUNNER_ARCH:?}-${ID:?}${VERSION_ID:?}-playwright-v1-$(sha256sum "$browsers" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
-      - name: Restore Playwright browsers for the site smoke check
-        if: steps.site-playwright-cache.outcome == 'success'
-        uses: actions/cache/restore@v4
-        with:
-          path: ~/.cache/ms-playwright
-          key: ${{ steps.site-playwright-cache.outputs.key }}
-      - name: Install Chromium for the site smoke check
-        id: site-chromium
-        if: steps.site-playwright-cache.outcome == 'success'
-        uses: ./.github/actions/playwright-browsers
-        with:
-          browsers: chromium
-      - name: Smoke-check the built site in Chromium
-        id: site-smoke
-        if: steps.site-chromium.outcome == 'success'
-        continue-on-error: true
-        working-directory: site
-        env:
-          ENGINES: chromium
-        run: bun run smoke:ci
+      - name: Install workspace dependencies
+        id: root-install
+        run: bun install --frozen-lockfile --ignore-scripts
       - run: bun run prepare:package
       - name: Prepare the trusted Bun adapter without rerunning native install scripts
         run: bun run --cwd packages/git/node_modules/bun-wasm prepare
@@ -1420,6 +1392,39 @@ jobs:
           bun run --cwd packages/waffle test:node-host --archive "$RUNTIME_ARCHIVE"
       - run: test -z "$(git ls-files packages/waffle/dist)"
 
+      # The smoke check serves the site built above and drives it in Chromium. It runs only when
+      # site inputs change, so other changes skip the browser download and its system packages.
+      # It runs after the package tests: the shared browser cache also restores WebKit and Firefox
+      # without their system packages, and tests that launch an engine whenever it is present
+      # must not see them. `!cancelled()` keeps its verdict when an earlier step failed.
+      - name: Resolve the Playwright browser cache key for the site smoke check
+        id: site-playwright-cache
+        if: ${{ !cancelled() && needs.artifacts.outputs.site == 'true' && steps.site-build.outcome == 'success' && steps.root-install.outcome == 'success' }}
+        run: |
+          browsers=$(bun --no-install -e 'const { createRequire } = require("node:module"); const { dirname, join } = require("node:path"); const local = createRequire(require.resolve("playwright/package.json")); console.log(join(dirname(local.resolve("playwright-core/package.json")), "browsers.json"))')
+          test -s "$browsers"
+          . /etc/os-release
+          echo "key=${RUNNER_OS:?}-${RUNNER_ARCH:?}-${ID:?}${VERSION_ID:?}-playwright-v1-$(sha256sum "$browsers" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+      - name: Restore Playwright browsers for the site smoke check
+        if: ${{ !cancelled() && steps.site-playwright-cache.outcome == 'success' }}
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ steps.site-playwright-cache.outputs.key }}
+      - name: Install Chromium for the site smoke check
+        id: site-chromium
+        if: ${{ !cancelled() && steps.site-playwright-cache.outcome == 'success' }}
+        uses: ./.github/actions/playwright-browsers
+        with:
+          browsers: chromium
+      - name: Smoke-check the built site in Chromium
+        id: site-smoke
+        if: ${{ !cancelled() && steps.site-chromium.outcome == 'success' }}
+        continue-on-error: true
+        working-directory: site
+        env:
+          ENGINES: chromium
+        run: bun run smoke:ci
       - name: Require successful site checks
         if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
         env:
