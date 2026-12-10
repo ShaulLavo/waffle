@@ -10,6 +10,7 @@ import {
   ENOTDIR,
   ENOTSUP,
   EPERM,
+  EROFS,
   SUCCESS,
 } from "../core/control/errno.js";
 import { NodeKinds } from "../core/node-kinds.js";
@@ -60,8 +61,8 @@ afterEach(() => {
   for (const fs of filesystems.splice(0)) fs.close();
 });
 
-function guest() {
-  const fs = new TestVfs();
+function guest(options?: ConstructorParameters<typeof TestVfs>[0]) {
+  const fs = new TestVfs(options);
   filesystems.push(fs);
   fs.writeFile("/file", "x");
   fs.mkdirp("/dir", 0o755);
@@ -254,7 +255,7 @@ test("truncating a FIFO by name fails EINVAL without opening it", () => {
   const fifo = g.fs.resolve(root, "fifo", true, true);
   if (typeof fifo === "number" || fifo.node === undefined) throw new Error("missing FIFO");
   // An open would answer ENOTSUP, so EINVAL shows the kernel refused the name before opening it.
-  expect(g.fs.resize(fifo.node, 0, true)).toBe(EINVAL);
+  expect(g.fs.resize(fifo.node, 0n, true)).toBe(EINVAL);
   const rooted = g.fs.client.invokeSync(
     VfsOpcode.TRUNCATE_AT,
     FtruncateFlagBit.ROOTED,
@@ -268,10 +269,10 @@ test("truncating a FIFO by name fails EINVAL without opening it", () => {
   // A directory keeps open's EISDIR, and a regular file still truncates.
   const dir = g.fs.resolve(root, "dir", true, true);
   if (typeof dir === "number" || dir.node === undefined) throw new Error("missing directory");
-  expect(g.fs.resize(dir.node, 0, true)).not.toBe(EINVAL);
+  expect(g.fs.resize(dir.node, 0n, true)).not.toBe(EINVAL);
   const file = g.fs.resolve(root, "file", true, true);
   if (typeof file === "number" || file.node === undefined) throw new Error("missing file");
-  expect(g.fs.resize(file.node, 0, true)).toBe(SUCCESS);
+  expect(g.fs.resize(file.node, 0n, true)).toBe(SUCCESS);
   expect(g.fs.stat(file.node).size).toBe(0);
 });
 
@@ -286,7 +287,11 @@ test("path_truncate sets a regular file's size and refuses a directory or FIFO b
   expect(g.truncate("missing", 0n)).toBe(ENOENT);
   expect(g.truncate("file/", 0n)).toBe(ENOTDIR);
   expect(g.truncate("dangling", 0n)).toBe(ENOENT);
-  expect(g.truncate("file", 1n << 63n)).toBe(EFBIG);
+  expect(g.truncate("file", 1n << 62n)).toBe(EFBIG);
+  // A size of 2^63 or more is a negative off_t: EINVAL before the name is looked up.
+  expect(g.truncate("file", 1n << 63n)).toBe(EINVAL);
+  expect(g.truncate("missing", (1n << 64n) - 1n)).toBe(EINVAL);
+  expect(g.truncate("missing", -1n)).toBe(EINVAL);
   expect(g.fs.readFile("/file")?.length).toBe(3);
 });
 
@@ -298,6 +303,54 @@ test("path_truncate checks write permission before the size", () => {
   expect(g.fs.readFile("/readonly")?.length).toBe(3);
 });
 
+test("path_truncate leaves an oversize length to the kernel: EROFS, then EACCES, then EFBIG", () => {
+  const g = guest({ readOnlyBindAt: "/ro" });
+  g.fs.writeFile("/readonly", "abc", 0o444);
+  for (const size of [0n, 1n << 62n]) {
+    expect(g.truncate("ro/file", size)).toBe(EROFS);
+    expect(g.truncate("ro/readonly", size)).toBe(EROFS);
+  }
+  expect(g.open("ro/file", 0, RIGHT_FD_READ)).toBe(SUCCESS);
+  expect(g.truncate(`dev/fd/${g.opened()}`, 1n << 62n)).toBe(EROFS);
+  expect(g.truncate("readonly", 1n << 62n)).toBe(EACCES);
+  expect(g.truncate("file", 1n << 62n)).toBe(EFBIG);
+  expect(g.fs.readFile("/file")?.length).toBe(1);
+  expect(g.fs.readFile("/readonly")?.length).toBe(3);
+});
+
+test("root passes the permission check but not a read-only mount or the size limit", () => {
+  const g = guest({ readOnlyBindAt: "/ro", uid: 0 });
+  g.fs.writeFile("/readonly", "abc", 0o444);
+  expect(g.truncate("ro/readonly", 1n << 62n)).toBe(EROFS);
+  expect(g.truncate("readonly", 1n << 62n)).toBe(EFBIG);
+  expect(g.truncate("readonly", 1n)).toBe(SUCCESS);
+  expect(g.fs.readFile("/readonly")?.length).toBe(1);
+});
+
+test("an O_CREAT open of a stdio or descriptor name opens what it names", () => {
+  // A shell's `echo x > /dev/stderr` opens O_WRONLY | O_CREAT | O_TRUNC. As on Linux, O_CREAT on
+  // the existing name creates nothing, O_TRUNC leaves a stream alone, and O_EXCL finds the name.
+  const g = guest();
+  for (const name of ["dev/stdout", "dev/stderr", "dev/fd/1", "dev/fd/2", "proc/self/fd/2"]) {
+    expect([name, g.open(name, O_CREAT | O_TRUNC)]).toEqual([name, SUCCESS]);
+    expect([name, g.openMode(name, O_WRITE | O_CREAT | O_TRUNC)]).toEqual([name, SUCCESS]);
+    expect([name, g.open(name, O_CREAT | O_EXCL)]).toEqual([name, EEXIST]);
+    expect([name, g.openMode(name, O_WRITE | O_CREAT | O_EXCL)]).toEqual([name, EEXIST]);
+  }
+  // A regular file behind the name is opened again, and O_TRUNC empties it.
+  g.fs.writeFile("/data", "hello");
+  expect(g.open("data", 0, RIGHT_FD_READ | RIGHT_FD_WRITE)).toBe(SUCCESS);
+  const data = `dev/fd/${g.opened()}`;
+  expect(g.openMode(data, O_WRITE | O_CREAT)).toBe(SUCCESS);
+  expect(g.fs.readFile("/data")?.length).toBe(5);
+  expect(g.openMode(data, O_WRITE | O_CREAT | O_EXCL)).toBe(EEXIST);
+  expect(g.openMode(data, O_WRITE | O_CREAT | O_TRUNC)).toBe(SUCCESS);
+  expect(g.fs.readFile("/data")?.length).toBe(0);
+  // A missing descriptor is still missing, and nothing is created under /dev.
+  expect(g.open("dev/fd/99", O_CREAT | O_TRUNC)).toBe(ENOENT);
+  expect(g.fs.readFile("/dev/fd/99")).toBeUndefined();
+});
+
 test("path_truncate reaches a descriptor's inode through /dev/fd and /proc/self/fd", () => {
   const g = guest();
   g.fs.writeFile("/data", "hello");
@@ -307,7 +360,8 @@ test("path_truncate reaches a descriptor's inode through /dev/fd and /proc/self/
   expect(g.fs.readFile("/data")?.length).toBe(3);
   expect(g.truncate(`proc/self/fd/${file}`, 1n)).toBe(SUCCESS);
   expect(g.fs.readFile("/data")?.length).toBe(1);
-  expect(g.truncate(`dev/fd/${file}`, 1n << 63n)).toBe(EFBIG);
+  expect(g.truncate(`dev/fd/${file}`, 1n << 62n)).toBe(EFBIG);
+  expect(g.truncate(`dev/fd/${file}`, -1n)).toBe(EINVAL);
   expect(g.truncate(`dev/fd/${file}/`, 0n)).toBe(ENOTDIR);
   expect(g.open("dir", O_DIRECTORY, 0n)).toBe(SUCCESS);
   expect(g.truncate(`dev/fd/${g.opened()}`, 0n)).toBe(EISDIR);
@@ -357,11 +411,17 @@ test("path_open_mode's write bit refuses a directory, and O_CREAT does too", () 
   }
   expect(g.openMode("dir", O_CREAT)).toBe(EISDIR);
   expect(g.openMode("dir", O_CREAT | O_EXCL)).toBe(EEXIST);
-  // O_DIRECTORY asks for the directory, so O_CREAT alone does not refuse it. Linux 6.4 and later
-  // refuse O_CREAT | O_DIRECTORY with EINVAL; that difference is recorded separately.
-  expect(g.openMode("dir", O_CREAT | O_DIRECTORY)).toBe(SUCCESS);
-  expect(g.open("dir", O_CREAT | O_DIRECTORY, 0n)).toBe(SUCCESS);
-  expect(g.open("dirlink", O_CREAT | O_DIRECTORY, 0n)).toBe(SUCCESS);
+  // As Linux 6.4 and later, O_CREAT | O_DIRECTORY is EINVAL before the lookup, on any name and
+  // with or without O_EXCL, through every open call.
+  const creatDirectory = O_CREAT | O_DIRECTORY;
+  for (const name of ["dir", "dirlink", "dir/", "missing", "file"]) {
+    for (const oflags of [creatDirectory, creatDirectory | O_EXCL]) {
+      expect([name, g.open(name, oflags, 0n)]).toEqual([name, EINVAL]);
+      expect([name, g.openMode(name, oflags)]).toEqual([name, EINVAL]);
+      expect([name, g.cooperative(name, oflags)]).toEqual([name, EINVAL]);
+    }
+  }
+  expect(g.fs.lookupHandle("/missing")).toBeUndefined();
   expect(g.open("dir", O_CREAT)).toBe(EISDIR);
   expect(g.openMode("dir", 0)).toBe(SUCCESS);
   expect(g.openMode("file", O_WRITE)).toBe(SUCCESS);
@@ -372,8 +432,10 @@ test("path_open_mode's write bit refuses a directory, and O_CREAT does too", () 
   expect(g.openMode(dir, O_CREAT)).toBe(EISDIR);
   expect(g.open(dir, O_CREAT)).toBe(EISDIR);
   expect(g.open(dir, O_DIRECTORY, 0n)).toBe(SUCCESS);
-  // A descriptor's name refuses any O_CREAT before it looks at the source.
-  expect(g.open(dir, O_CREAT | O_DIRECTORY, 0n)).toBe(EINVAL);
+  expect(g.open(dir, creatDirectory, 0n)).toBe(EINVAL);
+  expect(g.open(dir, creatDirectory | O_EXCL, 0n)).toBe(EINVAL);
+  // The name exists, so O_EXCL finds it before the directory refusal.
+  expect(g.open(dir, O_CREAT | O_EXCL)).toBe(EEXIST);
   // Only path_open_mode carries the bit.
   expect(g.open("file", O_WRITE)).toBe(EINVAL);
   expect(g.cooperative("file", O_WRITE)).toBe(EINVAL);

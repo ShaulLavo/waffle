@@ -338,7 +338,10 @@ requires a directory source (`ENOTDIR`, 54, otherwise), before any truncation. T
 against the **calling process's current descriptor table**, including inherited/remapped
 stdio and fd 3 when the root preopen has moved. They use the same reopen operation,
 while also checking the path-open directory's rights and the requested inheriting rights.
-A missing descriptor returns `ENOENT` (44), not `EBADF`. These are WASI-only virtual names:
+A missing descriptor returns `ENOENT` (44), not `EBADF`. Each name links to an open file, so as
+on Linux `O_CREAT` opens it without creating anything and `O_CREAT | O_EXCL` returns `EEXIST`
+(20). `O_CREAT | O_DIRECTORY` returns `EINVAL` (28) here as on every name. `O_TRUNC` empties a regular file and leaves a terminal, pipe or other stream alone, so a
+shell's `echo x > /dev/stderr` works. These are WASI-only virtual names:
 the filesystem does not install per-process entries or symlinks.
 
 A `wasi-libc` pathname open requests rights derived from the root preopen's inheriting mask,
@@ -381,8 +384,8 @@ if the guest later closes or renumbers the `/` preopen.
   with a trailing slash, as Linux's `filename_create` does. A missing name with a trailing slash
   is `ENOENT` (44) for every one of them except a directory, which `path_create_directory`
   creates. `path_link` looks its source up first, so a missing source is `ENOENT` (44) whatever
-  the new name is. A `path_open` or `runtime_fs.path_open_cooperative` with `O_CREAT` and without
-  `O_DIRECTORY` of a name ending in `/` creates and follows nothing. Once its parents resolve it
+  the new name is. A `path_open` or `runtime_fs.path_open_cooperative` with `O_CREAT` of a name
+  ending in `/` creates and follows nothing. Once its parents resolve it
   returns `EISDIR` (31) whatever the last component is, including `/dev/null` and the other
   virtual entries, except that a last component of `.` or `..` with `O_EXCL` returns `EEXIST`
   (20).
@@ -2004,8 +2007,9 @@ operation, so no observer sees another mode and no second call needs the set-mod
 write intent (32), set by libc for an open with `O_WRONLY` or `O_RDWR`, because Preview 1 rights
 carry no access mode. An existing directory opened with write intent fails `EISDIR` in the same
 lookup, as Linux's `may_open` refuses it. Plain `path_open` and `path_open_cooperative` refuse
-the write-intent bit with `EINVAL`. On every open call, an existing directory opened with `O_CREAT`
-and without `O_DIRECTORY` fails `EISDIR`, and with `O_EXCL` `EEXIST`, as Linux's `do_open` does.
+the write-intent bit with `EINVAL`. On every open call, `O_CREAT` together with `O_DIRECTORY` fails
+`EINVAL` (28) before any lookup, as Linux's `build_open_flags` does since 6.4. An existing directory
+opened with `O_CREAT` fails `EISDIR`, and with `O_EXCL` `EEXIST`, as Linux's `do_open` does.
 Both refusals also apply to a directory reached through a descriptor's name, such as `/dev/fd/N`.
 
 An existing file keeps its mode. A creation through a dangling final symbolic link gives the
@@ -2030,14 +2034,16 @@ files, directories and links only.
 
 `path_truncate` is POSIX `truncate`: it sets the size of the file a relative pathname from `dirfd`
 names, following a final symbolic link, without opening it. `dirfd` must hold
-`RIGHT_PATH_FILESTAT_SET_SIZE`. As Linux's `vfs_truncate`, a directory fails `EISDIR` and any
-other non-regular file `EINVAL`, both before the write permission check, and a size above the
-largest file fails `EFBIG` after it. The name is looked up as an open looks it up, descriptor and
-device names first: `/dev/fd/N`, `/proc/self/fd/N` and `/dev/stdin`, `/dev/stdout` and
-`/dev/stderr` name the inode behind descriptor N, checked against that inode's permission rather
-than the descriptor's access mode; `/dev/null` and a terminal fail `EINVAL`, and a synthetic
-`/etc` file `EACCES`. No descriptor is taken or closed, so the caller's record locks stay and a
-full descriptor table does not refuse it.
+`RIGHT_PATH_FILESTAT_SET_SIZE`. A size of 2^63 or more, a negative `off_t`, fails `EINVAL` before
+the name is looked up, as in Linux's `do_sys_truncate`; wasi-libc's `truncate` already refuses a
+negative length. As Linux's `vfs_truncate`, a directory fails `EISDIR` and any other non-regular
+file `EINVAL`. The kernel then decides the rest in Linux's order: a read-only mount fails
+`EROFS`, a missing write permission `EACCES`, and a size above the largest file `EFBIG`. The name
+is looked up as an open looks it up, descriptor and device names first: `/dev/fd/N`,
+`/proc/self/fd/N` and `/dev/stdin`, `/dev/stdout` and `/dev/stderr` name the inode behind
+descriptor N, checked against that inode's permission rather than the descriptor's access mode;
+`/dev/null` and a terminal fail `EINVAL`, and a synthetic `/etc` file `EACCES`. No descriptor is
+taken or closed, so the caller's record locks stay and a full descriptor table does not refuse it.
 
 Preview 1's own `path_open` and `path_create_directory` request `0600` for files and `0700` for
 directories, and the umask applies to them. A program linked without the profile therefore

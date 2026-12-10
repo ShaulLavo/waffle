@@ -25,6 +25,7 @@ import { FDFLAG_APPEND, FDFLAG_NONBLOCK } from "../../core/fd-flags.js";
 import { validateMachineId } from "../../core/synthetic-files.js";
 import { decodePathBytes, encodePathBytes } from "../../core/path-bytes.js";
 import { Errno, VfsErrnoError } from "../errno.js";
+import { EBADF } from "../../core/control/errno.js";
 import { STATUS_FLAG_APPEND, STATUS_FLAG_NONBLOCK } from "../kernel/slot-table.js";
 import { decodeDirectoryEntries, decodePathStat, encodeTwoPaths } from "../transport/codec.js";
 import type { VfsGuestClient } from "../transport/guest-client.js";
@@ -235,7 +236,7 @@ export class VfsWasiFileSystem implements FileSystem {
 
   fchdir(handle: FileHandle): number {
     const fd = this.requireOpenFd(handle);
-    if (fd === null) return 8;
+    if (fd === null) return EBADF;
     try {
       this.client.fchdirSync(fd);
     } catch (err) {
@@ -946,20 +947,14 @@ export class VfsWasiFileSystem implements FileSystem {
     return this.append(handle, chunks);
   }
 
-  resize(handle: FileHandle, size: number, truncate: boolean): number {
+  resize(handle: FileHandle, size: bigint, truncate: boolean): number {
     const rec = this.handles.get(handle);
     if (!rec) return 8;
     if (this.unopenedErrno(handle) === 60) return 60;
     const growFlag = truncate ? 0 : FtruncateFlagBit.GROW_ONLY;
     // An open description carries its own access: the kernel decides from it, not from the mode.
     if (rec.kind === "open") {
-      const reply = this.client.invokeSync(
-        VfsOpcode.FTRUNCATE,
-        growFlag,
-        BigInt(rec.fd),
-        BigInt(size),
-        0n,
-      );
+      const reply = this.client.invokeSync(VfsOpcode.FTRUNCATE, growFlag, BigInt(rec.fd), size, 0n);
       return posixToWasiErrno(reply.errno);
     }
     const rel = rec.kind === "parent" ? rec.relPath || "." : rec.relPath;
@@ -967,21 +962,21 @@ export class VfsWasiFileSystem implements FileSystem {
       VfsOpcode.TRUNCATE_AT,
       (rec.rooted ? FtruncateFlagBit.ROOTED : 0) | growFlag,
       BigInt(rec.dirFd),
-      BigInt(size),
+      size,
       0n,
       encodePathBytes(rel),
     );
     return posixToWasiErrno(reply.errno);
   }
 
-  truncateInode(handle: FileHandle, size: number): number {
+  truncateInode(handle: FileHandle, size: bigint): number {
     const fd = this.requireOpenFd(handle);
-    if (fd === null) return 8;
+    if (fd === null) return EBADF;
     const reply = this.client.invokeSync(
       VfsOpcode.TRUNCATE_AT,
       FtruncateFlagBit.EMPTY_PATH,
       BigInt(fd),
-      BigInt(size),
+      size,
       0n,
       new Uint8Array(0),
     );
@@ -1029,7 +1024,7 @@ export class VfsWasiFileSystem implements FileSystem {
 
   sync(handle: FileHandle): number {
     const fd = this.requireOpenFd(handle);
-    if (fd === null) return 8;
+    if (fd === null) return EBADF;
     const reply = this.client.invokeSync(VfsOpcode.SYNC, 0, BigInt(fd), 0n, 0n);
     return posixToWasiErrno(reply.errno);
   }

@@ -124,7 +124,7 @@ for (const backend of ["tmpfs", "diskfs"] as const) {
     expect(times.ctime).toBe(times.mtime);
     expect(times.mtime).toBeGreaterThanOrEqual(from);
     expect(h.setPathTimes("file", ATIME, MTIME, ATIM | MTIM)).toBe(0);
-    expect(fs.resize(handle, 0, true)).toBe(0);
+    expect(fs.resize(handle, 0n, true)).toBe(0);
     times = h.pathTimes("file");
     expect(times.atime).toBe(ATIME);
     expect(times.ctime).toBe(times.mtime);

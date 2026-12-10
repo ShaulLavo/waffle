@@ -243,7 +243,7 @@ export function installLibcProfile(wasi: Wasi): void {
     path_mkfifo: (fd: number, ptr: number, len: number, mode: number) =>
       wasi.createFifo(fd, ptr, len, (mode >>> 0) & 0o7777),
     path_truncate: (fd: number, ptr: number, len: number, size: bigint) =>
-      wasi.truncatePath(fd, ptr, len, BigInt.asUintN(64, size)),
+      wasi.truncatePath(fd, ptr, len, BigInt.asIntN(64, size)),
     umask: (mask: number, previousOut: number) => {
       if (!fs.umask) return ENOTSUP;
       previousOut >>>= 0;

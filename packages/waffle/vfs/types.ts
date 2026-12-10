@@ -114,13 +114,6 @@ export const DriverKind = objectFreeze({
   DEVFS: "devfs",
 } as const);
 
-/** The lock families a request names: BSD `flock`, POSIX record locks and open-file-description locks. */
-export const LockStyle = objectFreeze({
-  FLOCK: "flock",
-  POSIX: "posix",
-  OFD: "ofd",
-} as const);
-
 /** Where the root filesystem keeps its data. */
 export const StorageBackend = objectFreeze({
   OPFS: "opfs",

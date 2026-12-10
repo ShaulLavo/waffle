@@ -30,13 +30,13 @@ function fixture() {
   fs.writeFile("/data", "abcdef");
   const memory = new WebAssembly.Memory({ initial: 4 });
   const diagnostics: string[] = [];
-  const calls: { size: number; truncate: boolean }[] = [];
+  const calls: { size: bigint; truncate: boolean }[] = [];
   const resize = fs.resize.bind(fs);
   let response: number | undefined;
   fs.resize = (handle, size, truncate) => {
     calls.push({ size, truncate });
     if (response !== undefined) return response;
-    if (Math.abs(size) > 64) throw new Error("fixture refuses large real resize");
+    if (size > 64n) throw new Error("fixture refuses large real resize");
     return resize(handle, size, truncate);
   };
   const wasi = new Wasi({
@@ -228,10 +228,10 @@ test("maximum safe sizes reach the backend exactly and preserve its errno", () =
     expect(f.call("fd_allocate", f.fd, maxSafe, 0n)).toBe(2);
     expect(f.call("fd_allocate", f.fd, 0n, maxSafe)).toBe(2);
     expect(f.calls).toEqual([
-      { size: Number.MAX_SAFE_INTEGER, truncate: true },
-      { size: Number.MAX_SAFE_INTEGER, truncate: false },
-      { size: Number.MAX_SAFE_INTEGER, truncate: false },
-      { size: Number.MAX_SAFE_INTEGER, truncate: false },
+      { size: maxSafe, truncate: true },
+      { size: maxSafe, truncate: false },
+      { size: maxSafe, truncate: false },
+      { size: maxSafe, truncate: false },
     ]);
     expect(f.snapshot()).toEqual(before);
   });
@@ -260,7 +260,7 @@ test("admitted sizes follow open-description access and reject read-only descrip
     // A non-open transient handle also enforces write permission before a below-EOF allocate.
     const transient = f.fs.lookupHandle("/data");
     if (transient === undefined) throw new Error("missing transient handle");
-    expect(f.fs.resize(transient, 1, false)).toBe(2);
+    expect(f.fs.resize(transient, 1n, false)).toBe(2);
     expect(f.snapshot()).toEqual(before);
     // An already-open writable descriptor still resizes (and below-EOF allocates) after chmod 0400.
     expect(f.call("fd_allocate", f.fd, 0n, 1n)).toBe(0);
@@ -294,7 +294,7 @@ test("below-EOF allocate rejects read-only mounts and unknown ftruncate flags", 
       throw new Error("missing read-only mount file");
     }
     // Non-open handle on a read-only mount fails with EROFS (69) even below EOF.
-    expect(fs.resize(resolved.node, 1, false)).toBe(69);
+    expect(fs.resize(resolved.node, 1n, false)).toBe(69);
 
     // Open read-only descriptor on a read-only mount fails with EACCES (2) even below EOF.
     const memory = new WebAssembly.Memory({ initial: 4 });

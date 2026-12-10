@@ -1030,7 +1030,7 @@ export class Wasi {
             !isSupportedFileSize(end)
           )
             return EFBIG;
-          return this.opts.fs.resize(resource.handle, Number(end), false);
+          return this.opts.fs.resize(resource.handle, end, false);
         },
       ),
       fd_close: (fd: number) => (this.descriptors.close(fd) ? SUCCESS : EBADF),
@@ -1124,7 +1124,7 @@ export class Wasi {
           if (resource.kind === NodeKinds.DEVICE && resource.virtualFile) return EACCES;
           if (resource.kind !== NodeKinds.FILE) return EINVAL;
           if (!isSupportedFileSize(size)) return EFBIG;
-          return this.opts.fs.resize(resource.handle, Number(size), true);
+          return this.opts.fs.resize(resource.handle, size, true);
         },
       ),
       fd_filestat_set_times: this.descriptorCall(

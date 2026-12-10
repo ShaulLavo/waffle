@@ -1,7 +1,8 @@
 import { atomicsLoad, atomicsWait, Int32ArrayConstructor } from "../../proc/intrinsics/core.js";
 import { Errno, VfsErrnoError, type ErrnoCode } from "../errno.js";
 import { SLOT_BYTES, sharedArrayBufferByteLength } from "../kernel/slot-table.js";
-import { type CallerContext, type PathStat, LockStyle } from "../types.js";
+import { LockStyle } from "../locks.js";
+import type { CallerContext, PathStat } from "../types.js";
 import { decodePathStat } from "./codec.js";
 import {
   FcntlLockCmd,

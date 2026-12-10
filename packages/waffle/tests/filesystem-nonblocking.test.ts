@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { SharedFilesystem } from "../browser/shared-fs.js";
-import { F_WRLCK, LOCK_EX, LOCK_NB } from "../core/filesystem.js";
+import { F_WRLCK, LOCK_EX, LOCK_NB } from "../core/wasi/lock-commands.js";
 import { FDFLAG_APPEND, FDFLAG_NONBLOCK } from "../core/fd-flags.js";
 import { FaultingMemoryDisk, type ExtentDisk } from "../vfs/diskfs/disk.js";
 import type { BlockAddress } from "../vfs/diskfs/format.js";

@@ -99,7 +99,7 @@ test("file and directory sizing keeps logical file sizes", () => {
     fs.writeFile("/file", new Uint8Array([1, 2]));
     const file = fs.lookupHandle("/file")!;
     expect(fs.stat(file).size).toBe(2);
-    expect(fs.resize(file, 9, true)).toBe(0);
+    expect(fs.resize(file, 9n, true)).toBe(0);
     expect(fs.stat(file).size).toBe(9);
     fs.mkdirp("/directory");
     expect(fs.stat(fs.lookupHandle("/directory")!).size).toBe(0);

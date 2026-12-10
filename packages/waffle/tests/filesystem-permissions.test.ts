@@ -107,7 +107,7 @@ test("open handles retain access while namespace traversal enforces modes", () =
   expect(fs.read(handle, [new Uint8Array(6)], 0)).toBe(6);
   expect(fs.write(handle, [new Uint8Array([1])], 0)).toBe(1);
   // Resizing, like writing, follows the open description's access, not the current mode.
-  expect(fs.resize(handle, 0, true)).toBe(0);
+  expect(fs.resize(handle, 0n, true)).toBe(0);
   expect(fs.stat(handle).size).toBe(0);
   expect(fs.setMode(dir, 0o400)).toBe(0);
   expect(fs.resolve(root, "dir/file")).toBe(2);

@@ -114,6 +114,7 @@ async function servePipeIo(
     ring: held.ring,
     direction: resource.direction,
     descriptionId: held.ofd.id,
+    installer: held.installer,
   };
   held.ofd.pinIo();
   try {

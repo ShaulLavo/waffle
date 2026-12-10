@@ -28,7 +28,7 @@ import {
 } from "./fixtures/relay-lane-ops.js";
 import {
   blockedWindow,
-  CURSOR_ROOT,
+  LANES_ROOT,
   eventually,
   openPath,
   readText,
@@ -207,9 +207,9 @@ test(
 test(
   "a relayed operation that reaches the kernel before A's cursor post waits for it",
   async () => {
-    await withRelayLanes(async ({ a, b, holdCursorPosts, cursorInstallers, identity }) => {
+    await withRelayLanes(async ({ a, b, holdNotices, cursorInstallers, identity }) => {
       const text = syntheticFileText(SyntheticFile.HOSTS, a.fs.machineId)!;
-      const { deliver } = holdCursorPosts();
+      const { deliver } = holdNotices();
       const fd = openPath(a, etc(SyntheticFile.HOSTS), SYNTHETIC_RIGHTS);
       let answered = false;
       const reply = b.run<ReadResult>(RelayLaneOp.READ, fd, { count: 4 }).finally(() => {
@@ -276,8 +276,8 @@ for (const microseconds of [0, 150, 300, 600]) {
 test(
   "a close while B waits for A's post fails B's operation, and the late post is dropped",
   async () => {
-    await withRelayLanes(async ({ a, b, cursors, releasedCursors, holdCursorPosts }) => {
-      const { deliver } = holdCursorPosts();
+    await withRelayLanes(async ({ a, b, cursors, releasedCursors, holdNotices }) => {
+      const { deliver } = holdNotices();
       const fd = openPath(a, etc(SyntheticFile.HOSTS), SYNTHETIC_RIGHTS);
       const reply = b.run<ReadResult>(RelayLaneOp.READ, fd, { count: 4 });
       await blockedWindow();
@@ -298,7 +298,7 @@ test(
   async () => {
     await withRelayLanes(async ({ a, b, cursors, releasedCursors }) => {
       const fd = openPath(a, etc(SyntheticFile.HOSTS), SYNTHETIC_RIGHTS);
-      cursors.rootRetired(CURSOR_ROOT);
+      cursors.rootRetired(LANES_ROOT);
       expect((await b.run<ReadResult>(RelayLaneOp.READ, fd, { count: 4 })).errno).toBe(EIO);
       // The root's exit closes its descriptions; here A closes the last one.
       expect(a.call("fd_close", fd)).toBe(0);
@@ -312,9 +312,9 @@ test(
 test(
   "B's operation on a cell whose post was lost fails EIO, and A's own reads go on",
   async () => {
-    await withRelayLanes(async ({ a, b, cursors, holdCursorPosts }) => {
+    await withRelayLanes(async ({ a, b, cursors, holdNotices }) => {
       const text = syntheticFileText(SyntheticFile.HOSTS, a.fs.machineId)!;
-      const { lose } = holdCursorPosts();
+      const { lose } = holdNotices();
       const fd = openPath(a, etc(SyntheticFile.HOSTS), SYNTHETIC_RIGHTS);
       let answered = false;
       const reply = b.run<ReadResult>(RelayLaneOp.READ, fd, { count: 4 }).finally(() => {
