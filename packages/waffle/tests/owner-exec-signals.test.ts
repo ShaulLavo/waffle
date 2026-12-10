@@ -514,6 +514,9 @@ async function verifyMixedFrameOrder(order: "attachment-first" | "launch-first")
     type: "root",
     key: 1,
     directory: root.directory,
+    slot: root.slot,
+    pid: root.pid,
+    contextKey: 0,
     identity: root.identity,
     pipeRegistry: pipeRegistry.handle(),
     vfsAllocator,
@@ -1070,6 +1073,9 @@ test("guest self-delivery checks exact image slot, successive signals deliver cl
     type: "root",
     key: 1,
     directory: root.directory,
+    slot: root.slot,
+    pid: root.pid,
+    contextKey: 0,
     identity: root.identity,
     pipeRegistry: pipeRegistry.handle(),
     vfsAllocator,
@@ -1408,6 +1414,9 @@ test("failed owner result and notice posts fault the owner and wake pending page
     type: "root",
     key: 1,
     directory: directRoot.directory,
+    slot: directRoot.slot,
+    pid: directRoot.pid,
+    contextKey: 0,
     identity: directRoot.identity,
     pipeRegistry: directPipes.handle(),
     vfsAllocator: directVfs,
@@ -1421,6 +1430,7 @@ test("failed owner result and notice posts fault the owner and wake pending page
     slot: directRoot.slot,
     pid: directRoot.pid,
     generation: directRoot.generation,
+    contextKey: 0,
   });
   expect(directPosted.map((m) => m.type)).toEqual(["exec-committed", "fault"]);
   expect(directReported).toHaveLength(1);

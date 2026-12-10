@@ -599,6 +599,7 @@ export function serveExecCommit(
   slot: number,
   pid: number,
   generation: number,
+  contextKey: number,
 ): ExecCommitOutcome {
   const preSwept = sweepRoot(root);
   let state: DirectoryProcess;
@@ -631,6 +632,8 @@ export function serveExecCommit(
   }
   clearParentStartReceipts(root, state.pid);
   controlStore(state.execCommitted, 0, 1);
+  // From here `/proc` shows the successor: its context replaces the predecessor's.
+  controlStore(state.context, 0, contextKey);
   if (state.signals.jobStopAck) controlStore(state.signals.jobStopAck, 0, 0);
   const execFatal = fatal || (root.timers?.rebindRealTimerOnExec(logicalPid, state) ?? 0);
   if (execFatal) {

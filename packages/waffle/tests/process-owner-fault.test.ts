@@ -60,6 +60,7 @@ import {
 import { createTestVfsIdentity } from "./vfs-test-fs.js";
 import { kernelWorkerClass, type KernelWorkerFake } from "./fixtures/runtime-kernel-worker.js";
 import type { KernelWorkerRequest } from "../vfs/worker/protocol.js";
+import { PROCESS_WORDS } from "../proc/directory/admission.js";
 
 /** A command image's host spawn: the page publishes on the image's own lane. */
 function hostClientSpawn(client: WorkerProcessClient, channel: WorkerProcessOwner) {
@@ -475,7 +476,6 @@ test("a launch payload that races the fault notice never launches its child", as
   }
 });
 
-const PROCESS_WORDS = 92 + START_DIAGNOSTIC_WORDS;
 const STAMP_WITNESS = 86 + START_DIAGNOSTIC_WORDS;
 
 function processRow(directory: SharedArrayBuffer, slot: number): BigInt64Array {

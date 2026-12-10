@@ -45,8 +45,8 @@ import {
   workerProcessState,
 } from "../proc/worker-client.js";
 import { guestRequest } from "./owner-page-helpers.js";
+import { PROCESS_WORDS } from "../proc/directory/admission.js";
 
-const PROCESS_WORDS = 92 + START_DIAGNOSTIC_WORDS;
 const STAMP_WITNESS = 86 + START_DIAGNOSTIC_WORDS;
 
 const minimalWasm = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));

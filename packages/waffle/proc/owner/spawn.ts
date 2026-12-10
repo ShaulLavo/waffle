@@ -1390,6 +1390,7 @@ function commit(
       prepared.processKind,
       membership,
       {
+        contextKey: prepared.contextKey,
         armWitness: true,
         onArmed,
         checkParent: (liveParent) => checkLiveParent(image, liveParent, existing === undefined),

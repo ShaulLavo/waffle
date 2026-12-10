@@ -75,6 +75,7 @@ import {
 } from "../proc/worker-client.js";
 import { DescriptorTable } from "../core/descriptors.js";
 import type { OwnerRoot } from "../proc/owner/spawn.js";
+import { RunState } from "../proc/directory/admission.js";
 import { compileWat, createStopRuntime } from "./fixtures/stop-runtime.js";
 
 const cleanup: (() => void | Promise<void>)[] = [];
@@ -101,6 +102,9 @@ const spawnReq = (overrides: Partial<SpawnRequest> = {}): SpawnRequest => ({
   fds: [],
   ...overrides,
 });
+
+/** The filesystem context the direct owner's root runs in. */
+const ROOT_CONTEXT = 77;
 
 function setupDirectOwner() {
   const launches = new Map<number, WorkerProcessTransport>();
@@ -133,6 +137,9 @@ function setupDirectOwner() {
     type: "root",
     key: 1,
     directory: root.directory,
+    slot: root.slot,
+    pid: root.pid,
+    contextKey: ROOT_CONTEXT,
     identity: root.identity,
     pipeRegistry: registry.handle(),
     ttyTable,
@@ -388,6 +395,54 @@ describe("Owner LogicalStopStore quiescence, multi-member barriers, exec handoff
       kind: "continued",
       code: Signal.SIGCONT,
     });
+    expect(setup.errors).toEqual([]);
+  });
+
+  test("the run-state word reads sleeping while a stop waits on its members, stopped once they ack, and running after SIGCONT", async () => {
+    const setup = setupDirectOwner();
+    const { pid: childPid } = await spawnChild(setup, setup.rootImg, { pgroup: 0 });
+    const childRow = findDirectoryProcess(setup.root, childPid)!;
+    expect(controlLoad(childRow.runState, 0)).toBe(RunState.RUNNING);
+
+    expect(
+      await setup.runLane(setup.rootImg.lane, encodeOwnerKillPid(childPid, Signal.SIGSTOP)),
+    ).toBe(0);
+    expect(controlLoad(childRow.runState, 0)).toBe(RunState.SLEEPING);
+
+    controlStore(
+      childRow.signals.jobStopAck!,
+      0,
+      jobStopToken(controlLoad(childRow.signals.jobStop!, 0)),
+    );
+    setup.wakeOwner();
+    expect(hasWaitStopEvent(childRow.signals.outcome)).toBe(true);
+    expect(controlLoad(childRow.runState, 0)).toBe(RunState.STOPPED);
+
+    expect(
+      await setup.runLane(setup.rootImg.lane, encodeOwnerKillPid(childPid, Signal.SIGCONT)),
+    ).toBe(0);
+    expect(controlLoad(childRow.runState, 0)).toBe(RunState.RUNNING);
+
+    // A stop SIGCONT cancels before every member acks never reads as stopped.
+    expect(
+      await setup.runLane(setup.rootImg.lane, encodeOwnerKillPid(childPid, Signal.SIGTSTP)),
+    ).toBe(0);
+    expect(controlLoad(childRow.runState, 0)).toBe(RunState.SLEEPING);
+    expect(
+      await setup.runLane(setup.rootImg.lane, encodeOwnerKillPid(childPid, Signal.SIGCONT)),
+    ).toBe(0);
+    expect(controlLoad(childRow.runState, 0)).toBe(RunState.RUNNING);
+    expect(setup.errors).toEqual([]);
+  });
+
+  test("the spawn turn binds the child's row to its filesystem context, and the root keeps its own", async () => {
+    const setup = setupDirectOwner();
+    const { pid: childPid } = await spawnChild(setup, setup.rootImg, { pgroup: 0 });
+    const childRow = findDirectoryProcess(setup.root, childPid)!;
+    const rootRow = findDirectoryProcess(setup.root, setup.root.pid)!;
+    // The fixture's allocator hands out context keys from 1000.
+    expect(controlLoad(childRow.context, 0)).toBeGreaterThanOrEqual(1000);
+    expect(controlLoad(rootRow.context, 0)).toBe(ROOT_CONTEXT);
     expect(setup.errors).toEqual([]);
   });
 

@@ -359,7 +359,9 @@ export class OwnerRoots {
     if (!transport) throw new ProcessError(ProcessErrno.SRCH, "exec process is gone");
     const root = this.roots.get(workerProcessState(transport).rootPid);
     if (!root) throw new ProcessError(ProcessErrno.SRCH, "process owner root is retired");
-    const fatal = await this.host.commitExec(root.key, transport.slot, pid, generation);
+    // The exec staged its successor's identity into the transport.
+    const successor = filesystemIdentity(transport).contextKey;
+    const fatal = await this.host.commitExec(root.key, transport.slot, pid, generation, successor);
     if (fatal) this.broker.revokeFatal(pid, workerProcessDirectoryId(transport));
     return fatal;
   }

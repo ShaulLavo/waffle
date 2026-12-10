@@ -24,14 +24,13 @@ import {
 import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { claimOutcome, readOutcome } from "../proc/outcome.js";
 import { initializeSpawnSignals } from "../proc/signals.js";
-import { START_DIAGNOSTIC_WORDS } from "../proc/start-diagnostic.js";
 import { startFailure } from "../proc/start-failure.js";
 import { ProcessErrno, ProcessError, type ProcessExit } from "../proc/types.js";
 import { createWorkerProcessTransport, workerProcessState } from "../proc/worker-client.js";
+import { PROCESS_WORDS } from "../proc/directory/admission.js";
 
 const repoRoot = fileURLToPath(new URL("../../..", import.meta.url));
 const procDir = fileURLToPath(new URL("../proc", import.meta.url));
-const PROCESS_WORDS = 92 + START_DIAGNOSTIC_WORDS;
 
 function processRow(directory: SharedArrayBuffer, slot: number): BigInt64Array {
   return new BigInt64Array(directory, 32 + slot * PROCESS_WORDS * 8, PROCESS_WORDS);
@@ -194,10 +193,10 @@ test("Gate 5: racing 2 -> 1 -> 3 freeze between collector slotToken and slotWord
     } = await import(${JSON.stringify(`${procDir}/directory.ts`)});
     const { ProcessIdentityAllocator } = await import(${JSON.stringify(`${procDir}/identity.ts`)});
     const { claimOutcome } = await import(${JSON.stringify(`${procDir}/outcome.ts`)});
-    const { START_DIAGNOSTIC_WORDS } = await import(${JSON.stringify(`${procDir}/start-diagnostic.ts`)});
+    const { PROCESS_WORDS } = await import(${JSON.stringify(`${procDir}/directory/admission.ts`)});
     const { createWorkerProcessTransport } = await import(${JSON.stringify(`${procDir}/worker-client.ts`)});
 
-    const words = 92 + START_DIAGNOSTIC_WORDS;
+    const words = PROCESS_WORDS;
     const root = createWorkerProcessTransport({ capacity: 6 });
     const ids = new ProcessIdentityAllocator(root.identity);
     const p = reserveDirectoryProcess(root, ids.pid(), root.pid, ids.job(), root.pid);
@@ -486,12 +485,12 @@ test("Gate 5: phase-2 staging caller-fatal job whose caller was already reaped i
     } = await import(${JSON.stringify(`${procDir}/directory.ts`)});
     const { ProcessIdentityAllocator } = await import(${JSON.stringify(`${procDir}/identity.ts`)});
     const { claimOutcome } = await import(${JSON.stringify(`${procDir}/outcome.ts`)});
-    const { START_DIAGNOSTIC_WORDS } = await import(${JSON.stringify(`${procDir}/start-diagnostic.ts`)});
+    const { PROCESS_WORDS } = await import(${JSON.stringify(`${procDir}/directory/admission.ts`)});
     const { ProcessErrno, ProcessError } = await import(${JSON.stringify(`${procDir}/types.ts`)});
     const { createWorkerProcessTransport } = await import(${JSON.stringify(`${procDir}/worker-client.ts`)});
 
     const capacity = 6;
-    const words = 92 + START_DIAGNOSTIC_WORDS;
+    const words = PROCESS_WORDS;
     const root = createWorkerProcessTransport({ capacity });
     const ids = new ProcessIdentityAllocator(root.identity);
     const p = reserveDirectoryProcess(root, ids.pid(), root.pid, ids.job(), root.pid);
@@ -623,13 +622,13 @@ for (const callerCase of [
       } = await import(${JSON.stringify(`${procDir}/directory.ts`)});
       const { ProcessIdentityAllocator } = await import(${JSON.stringify(`${procDir}/identity.ts`)});
       const { claimOutcome, readOutcome } = await import(${JSON.stringify(`${procDir}/outcome.ts`)});
-      const { START_DIAGNOSTIC_WORDS } = await import(${JSON.stringify(`${procDir}/start-diagnostic.ts`)});
+      const { PROCESS_WORDS } = await import(${JSON.stringify(`${procDir}/directory/admission.ts`)});
       const { startFailure } = await import(${JSON.stringify(`${procDir}/start-failure.ts`)});
       const { ProcessErrno, ProcessError } = await import(${JSON.stringify(`${procDir}/types.ts`)});
       const { createWorkerProcessTransport } = await import(${JSON.stringify(`${procDir}/worker-client.ts`)});
 
       const capacity = 6;
-      const words = 92 + START_DIAGNOSTIC_WORDS;
+      const words = PROCESS_WORDS;
       const root = createWorkerProcessTransport({ capacity });
       const ids = new ProcessIdentityAllocator(root.identity);
       const p = reserveDirectoryProcess(root, ids.pid(), root.pid, ids.job(), root.pid);

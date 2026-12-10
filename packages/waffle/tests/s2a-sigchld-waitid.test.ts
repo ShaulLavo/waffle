@@ -148,6 +148,9 @@ async function startSpinWaiter(directory: SharedArrayBuffer, parentPid: number, 
   return { worker, done };
 }
 
+/** The filesystem context an exec stages for its successor. */
+const SUCCESSOR_CONTEXT = 4242;
+
 describe("S2a: SIGCHLD, zero-window auto-reap, startup receipts, and canonical waitid", () => {
   test("zero-window auto-reap under SIG_IGN and SA_NOCLDWAIT: real concurrent spinning Worker waiter never observes child", async () => {
     for (const mode of ["SIG_IGN", "SA_NOCLDWAIT"] as const) {
@@ -482,8 +485,11 @@ describe("S2a: SIGCHLD, zero-window auto-reap, startup receipts, and canonical w
       env.image.handle.slot,
       env.root.pid,
       env.image.generation,
+      SUCCESSOR_CONTEXT,
     );
     expect(execRes.ok).toBe(true);
+    // The commit binds the successor's filesystem context to the row.
+    expect(controlLoad(parentState.context, 0)).toBe(SUCCESSOR_CONTEXT);
     controlStore(parentState.imageAdmission, 0, env.image.generation + 1);
     expect(controlLoad(parentState.sigchldFlags, 0)).toBe(0);
     expect(signalDisposition(parentState.signals.signalState, Signal.SIGCHLD)).toBe(

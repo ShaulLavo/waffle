@@ -101,7 +101,28 @@ export const PROCESS_SIGCHLD_INFO = PROCESS_ID + 11;
 export const NO_SIGCHLD_INFO = 0n;
 /** The process arbiter (`proc/directory/arbiter.ts`): `RUNNING`, `EXECING(tid)` or `EXITING`. Zeroed on row reuse. */
 export const PROCESS_ARBITER = PROCESS_ID + 12;
-export const PROCESS_WORDS = PROCESS_ID + 13;
+/**
+ * The logical process's run state, a `RunState` value. Only `publishRunState` in
+ * `proc/owner/stop.ts` writes it, on the anchor row. Zeroed (`RUNNING`) on row reuse.
+ */
+export const PROCESS_RUN_STATE = PROCESS_ID + 13;
+/**
+ * The filesystem context key the image on this row runs in, written by the owner turn that binds
+ * it: spawn and fork commit, exec commit, root registration. 0 names no context. A change of
+ * this word marks a new image for `/proc` readers. Zeroed on row reuse.
+ */
+export const PROCESS_CONTEXT = PROCESS_ID + 14;
+export const PROCESS_WORDS = PROCESS_ID + 15;
+
+/** Values of `PROCESS_RUN_STATE`. An exited process's state comes from its outcome instead. */
+export const RunState = objectFreeze({
+  RUNNING: 0,
+  /** Stopping until every image acknowledges, or parked by the owner, as in a fork wait. */
+  SLEEPING: 1,
+  /** A completed job stop. */
+  STOPPED: 2,
+} as const);
+export type RunState = (typeof RunState)[keyof typeof RunState];
 export const JOB_WORDS = 10;
 
 export const SigchldFlags = objectFreeze({

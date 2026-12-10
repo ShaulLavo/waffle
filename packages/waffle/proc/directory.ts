@@ -21,6 +21,7 @@ import {
   PROCESS_SID,
   STAMP_WITNESS,
   PROCESS_SIGCHLD_INFO,
+  PROCESS_CONTEXT,
   ProcessRow,
   JobRow,
   RowPhase,
@@ -417,6 +418,8 @@ function joinDirectoryJob(
   });
 }
 export interface DirectorySpawnOptions {
+  /** The filesystem context the new image runs in; published with the row. */
+  readonly contextKey?: number;
   readonly armWitness?: boolean;
   readonly onArmed?: (rollback: { readonly stamp: DirectoryStampUnit; releaseRow(): void }) => void;
   readonly checkParent?: (parent: ReturnType<typeof directoryState>) => void;
@@ -445,6 +448,8 @@ export type ReservedRowPublishMode =
     };
 
 export interface PublishReservedRowOptions {
+  /** The filesystem context the new image runs in; published with the row. */
+  readonly contextKey?: number;
   readonly armWitness?: boolean;
   readonly checkParent?: (parent: ReturnType<typeof directoryState>) => void;
   readonly beforePublish?: () => void;
@@ -572,6 +577,11 @@ function populateProcessRow(
   atomicsStore(raw, PROCESS_SID, packedControl(pid, membership.sid));
 }
 
+/** Bind the row's image to its filesystem context before the row turns live. */
+function storeRowContext(raw: BigInt64Array, pid: number, contextKey: number | undefined): void {
+  if (contextKey !== undefined) atomicsStore(raw, PROCESS_CONTEXT, packedControl(pid, contextKey));
+}
+
 function clearRowWords(raw: BigInt64Array, pid: number, preserveWitness: boolean): void {
   const zero = packedControl(pid, 0);
   const length = typedArrayLength(raw);
@@ -687,6 +697,7 @@ function reserveDirectoryProcessIntent(
     );
     // Last fallible step. Nothing after the count increment can throw, so it needs no undo.
     if (existing) joinDirectoryJob(handle.directory, existing, liveParent);
+    storeRowContext(raw, pid, options?.contextKey);
     options?.beforePublish?.();
     // A new job stays private until its leader owns an initialized process row.
     // No fallible allocation remains once other workers can join the published job.
@@ -784,6 +795,7 @@ export function publishReservedDirectoryRow(
       );
     }
     joinDirectoryJob(parent.directory, existing, parentState);
+    storeRowContext(raw, pid, options?.contextKey);
     options?.beforePublish?.();
     atomicsStore(raw, 0, phaseToken(pid, RowPhase.LIVE));
     if (mode.kind === RowPublishKind.EXEC)
