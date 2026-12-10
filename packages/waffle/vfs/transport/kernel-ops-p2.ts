@@ -37,7 +37,7 @@ import {
 } from "./slot-description.js";
 import { decodePathBytes } from "../../core/path-bytes.js";
 import { OfdResourceKind } from "../kernel/ofd.js";
-import type { PipeRingRelease } from "../kernel/pipe-ring-holds.js";
+import type { PipeRingBinding, PipeRingRelease } from "../kernel/pipe-ring-holds.js";
 
 export interface Phase2OpRequest {
   readonly opcode: number;
@@ -215,14 +215,17 @@ function handleInstallEndpoint(
 
 /**
  * What an `INSTALL_ENDPOINT` payload carries: a pipe end's ring, or a synthetic file's cursor, bound
- * to the installing `context`, whose lane posted the cursor's cell.
+ * to the installing `context`, whose lane sent the pipe's notice or posted the cursor's cell.
  */
 function installPayload(
   kind: SlotKindValue,
   payload: Uint8Array,
   context: number,
-): { readonly ring?: PipeRing; readonly cursor?: SharedCursorBinding } {
-  if (kind === SlotKind.PIPE) return { ring: decodePipeRings(payload, 1)[0] };
+): { readonly ring?: PipeRingBinding; readonly cursor?: SharedCursorBinding } {
+  if (kind === SlotKind.PIPE) {
+    const [ring] = decodePipeRings(payload, 1);
+    return { ring: ring && { ring, installer: context } };
+  }
   if (kind !== SlotKind.DEVICE) return {};
   const id = decodeCursorId(payload);
   return id === undefined ? {} : { cursor: { id, installer: context } };
@@ -230,12 +233,13 @@ function installPayload(
 
 function handleInstallPipe(host: Phase2DispatchHost, context: number, req: Phase2OpRequest): void {
   const proc = host.processTable.requireProcess(context);
-  const rings = decodePipeRings(req.payload, 2);
+  const [read, write] = decodePipeRings(req.payload, 2);
+  const bound = (ring: PipeRing) => ({ ring, installer: context });
   const [readFd, writeFd] = proc.fds.installPipe({
     cloexec: (req.flags & EndpointInstallFlag.CLOEXEC) !== 0,
     readBase: BigInt.asUintN(64, req.arg0),
     writeBase: BigInt.asUintN(64, req.arg1),
-    ...(rings.length === 2 ? { rings: [rings[0]!, rings[1]!] as const } : {}),
+    ...(read && write ? { rings: [bound(read), bound(write)] as const } : {}),
   });
   const length = encodePipeSlotDescriptions(
     proc.fds.describe(readFd),

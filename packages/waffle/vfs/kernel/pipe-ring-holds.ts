@@ -1,12 +1,23 @@
 import type { PipeRing } from "../../core/filesystem.js";
 import type { PipeDirection } from "../../core/slot-kind.js";
 
+/**
+ * A pipe end's ring a lane hands the kernel as it installs the end, and that lane's fs context. The
+ * page maps the pipe once a notice from that context's root attached it.
+ */
+export interface PipeRingBinding {
+  readonly ring: PipeRing;
+  readonly installer: number;
+}
+
 /** A pipe end whose ring the kernel releases: the process's last slot of it is gone. */
 export interface PipeEndRetirement {
   readonly ring: PipeRing;
   readonly direction: PipeDirection;
   /** The end's description (`CanonicalOfd.id`). */
   readonly descriptionId: bigint;
+  /** The fs context whose lane installed the end. */
+  readonly installer: number;
   /** Settles once no operation pins the end, the moment its reference may go (T-I8). */
   readonly unpinned: Promise<void>;
 }
@@ -31,8 +42,7 @@ export interface HeldDescription {
   whenUnpinned(): Promise<void>;
 }
 
-interface HeldRing {
-  readonly ring: PipeRing;
+interface HeldRing extends PipeRingBinding {
   readonly direction: PipeDirection;
 }
 
@@ -74,13 +84,13 @@ export class PipeRingHolds<D extends HeldDescription> {
     return this.hooks.holdsRings();
   }
 
-  hold(description: D, ring: PipeRing, direction: PipeDirection): void {
-    this.held.set(description, { ring, direction });
+  hold(description: D, binding: PipeRingBinding, direction: PipeDirection): void {
+    this.held.set(description, { ...binding, direction });
   }
 
-  /** The ring a held description's reads and writes go to. */
-  ring(description: D): PipeRing | undefined {
-    return this.held.get(description)?.ring;
+  /** The ring a held description's reads and writes go to, and the context that installed it. */
+  ring(description: D): PipeRingBinding | undefined {
+    return this.held.get(description);
   }
 
   /**
@@ -136,10 +146,11 @@ export class PipeRingHolds<D extends HeldDescription> {
     if (!this.exited) this.retire(description, ring);
   }
 
-  private retire(description: HeldDescription, { ring, direction }: HeldRing): void {
+  private retire(description: HeldDescription, { ring, direction, installer }: HeldRing): void {
     this.hooks.retire({
       ring,
       direction,
+      installer,
       descriptionId: description.id,
       unpinned: description.whenUnpinned(),
     });

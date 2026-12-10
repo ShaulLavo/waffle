@@ -760,13 +760,15 @@ type PipeRingEventType = (typeof PipeRingEventType)[keyof typeof PipeRingEventTy
 
 /**
  * The kernel needs the shared state of pipe `pipeId`, whose ring it holds for a lane, to relay a
- * transfer or release a reference. The page answers the `PipeSharedHandle`, or `undefined` when it
+ * transfer or release a reference. The page answers the `PipeSharedHandle`, once the pipe's notice
+ * from the root of fs context `installer`, which installed the end, arrived, or `undefined` when it
  * no longer serves the pipe, on `reply`, and keeps the pipe's buffers until `RELEASED` or the
  * kernel's proven stop.
  */
 interface HostPipeRingRequestNotification {
   readonly type: typeof PipeRingEventType.REQUEST;
   readonly pipeId: string;
+  readonly installer: number;
   readonly reply: MessagePort;
 }
 
