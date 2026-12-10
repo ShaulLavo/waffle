@@ -1254,43 +1254,6 @@ export class FsContextTable {
   }
 
   /**
-   * Stage an exec successor context with a fresh context key sharing `oldContext`'s task,
-   * cloned `cwdRef` and `caller`, and every non-`FD_CLOEXEC` descriptor across all kinds (I5).
-   */
-  stageExecSuccessor(
-    oldContext: number,
-    newContext: number,
-    opts?: { readonly slotTable?: SharedSlotTableWriter },
-  ): FsContext {
-    const prev = this.requireProcess(oldContext);
-    this.assertUnusedContext(newContext);
-    this.assertContextAvailable(newContext);
-    const lineage = inheritedLineage(prev);
-    const nextFds = prev.fds.cloneForExec(lineage.lockOwner, opts?.slotTable);
-    const nextCwd = prev.cwdRef ? this.engine.cloneRetainedDirectory(prev.cwdRef) : undefined;
-    try {
-      const successor = this.createStaged(
-        {
-          context: newContext,
-          ...lineage,
-          caller: prev.caller,
-          image: prev.image,
-          startTimeMs: prev.startTimeMs,
-          cwdRef: nextCwd,
-          slotTable: opts?.slotTable,
-        },
-        nextFds,
-        prev.context,
-      );
-      return successor;
-    } catch (err) {
-      if (nextCwd) void this.engine.releaseRetainedDirectory(nextCwd).catch(() => {});
-      void nextFds.retireContext().catch(() => {});
-      throw err;
-    }
-  }
-
-  /**
    * Retire a superseded context (exec predecessor on commit, or staged successor on rollback):
    * fences the old identity immediately, keeps a joinable tombstone while OFDs drain, releases
    * `FD_CLOEXEC` POSIX record locks when retiring an active predecessor, and preserves its task's

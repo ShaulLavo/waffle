@@ -277,9 +277,16 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K7)", () => {
         }),
       ).toBeUndefined();
 
-      // Exec: the successor context keeps fdKeep, drops fdCloexec, and /proc/201/fd shows it.
+      // Exec, staged as a fork child's exec stages it: the successor context keeps fdKeep, drops
+      // fdCloexec, and /proc/201/fd shows it.
       const predecessorKey = h.processTable.requireProcess(201).contextKey;
-      h.processTable.stageExecSuccessor(201, 203);
+      await h.processTable.stageContext({
+        parentContext: 201,
+        childContext: 203,
+        sameTask: true,
+        dropCloexec: true,
+        port: 0,
+      });
       const successor = h.spawnLane({ contextKey: 203, uid: 0, gid: 0, umask: 0o022 });
       h.processTable.publishProcess(203);
       await h.processTable.retireContextByKey(predecessorKey);
