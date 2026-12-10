@@ -514,7 +514,7 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
       "packages/python/src/index.ts",
       "packages/python/src/install.ts",
     ],
-    note: "Unmodified upstream CPython 3.15.2 links shared waffle-command-cwd.o; private PWD chdir startup patch and launcher.ts PWD override were removed, and host-runner/standalone checks run through tools/program-wasi-command.ts.",
+    note: "Unmodified upstream CPython 3.15.2 links shared waffle-command-cwd.o and waffle-sockets.o (sockets and musl resolver over runtime_net); private PWD chdir startup patch and launcher.ts PWD override were removed, and host-runner/standalone checks run through tools/program-wasi-command.ts with ENOSYS runtime_net imports.",
   },
 
   // Maintained Rust Preview 1 command producers (subsequent cutover PRs dependent on this foundation)

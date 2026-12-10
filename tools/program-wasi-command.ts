@@ -49,6 +49,31 @@ export const stockRuntimeFs = {
   getcwd: unsupported,
 };
 
+/**
+ * The `runtime_net` imports of Waffle's sockets object (`waffle-sockets.o`) for a stock host,
+ * which has no kernel sockets. Each returns the positive WASI errno `ENOSYS`, as the `runtime_net`
+ * ABI does, so `socket()` and every other socket call fail with `ENOSYS`.
+ */
+export const stockRuntimeNet = Object.fromEntries(
+  [
+    "socket",
+    "socketpair",
+    "bind",
+    "listen",
+    "connect",
+    "accept4",
+    "getsockname",
+    "getpeername",
+    "getsockopt",
+    "setsockopt",
+    "send",
+    "recv",
+    "sendto",
+    "recvfrom",
+    "shutdown",
+  ].map((name) => [name, unsupported]),
+);
+
 export function commandCwdImport(memory: () => WebAssembly.Memory, cwd: string) {
   if (!cwd.startsWith("/") || cwd.includes("\0") || !cwd.isWellFormed())
     throw new Error("Expected an absolute, well-formed guest cwd without NUL bytes");
@@ -283,6 +308,7 @@ export function runWasiCommand(module: WebAssembly.Module, options: WasiCommandO
     ...wasi.getImportObject(),
     runtime_proc: runtimeProc,
     runtime_fs: stockRuntimeFs,
+    runtime_net: stockRuntimeNet,
   });
   if (!(instance.exports.memory instanceof WebAssembly.Memory))
     throw new Error("Expected a WASI command exporting memory");

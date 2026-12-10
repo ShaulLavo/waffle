@@ -26,6 +26,7 @@ import {
   familyRecipe,
   familyTargetRoot,
   pythonAuditScript,
+  pythonGuestVerification,
   pythonHostRunnerTemplate,
   pythonStartupRouteId,
   repositoryRoot,
@@ -147,13 +148,14 @@ test("CPython uses the singular helper with explicit monorepo and family roots",
   assert.match(source, /wasiSysrootCommand\(recipe\)/);
   assert.match(
     source,
-    /wasiBuildConfiguration\(\{ \.\.\.recipe, env \}, \{ commandCwd: true \}\)/,
+    /wasiBuildConfiguration\(\{ \.\.\.recipe, env \}, pythonLinkOptions\)/,
   );
+  assert.match(source, /const pythonLinkOptions = \{ commandCwd: true, sockets: true \} as const;/);
   assert.match(source, /verifyLinkedInventoryArtifacts/);
   assert.doesNotMatch(source, /\.\/wasi-build\.ts|\.\/verify-wasi-guests\.ts/);
 });
 
-test("official build stages link shared waffle-command-cwd.o, use the Node WASI command runner, and cap memory", async (context) => {
+test("official build stages link shared waffle-command-cwd.o and waffle-sockets.o, use the Node WASI command runner, and cap memory", async (context) => {
   const wasiFixture = createReceiptedWasiRecipe({
     env: {
       PATH: "/tools",
@@ -228,6 +230,7 @@ test("official build stages link shared waffle-command-cwd.o, use the Node WASI 
       pythonHostRunnerTemplate(),
       "--",
       "--config-cache",
+      "--enable-ipv6",
     ]);
     assert.ok(stageArgs[2]?.includes(commandHarness));
     const optimized = `--target=wasm32-wasip1 --sysroot=${wasiFixture.config.sysroot} -Oz -flto`;
@@ -236,11 +239,15 @@ test("official build stages link shared waffle-command-cwd.o, use the Node WASI 
     // LTO generates code at the final link, so the link carries the backend SjLj flags.
     assert.equal(
       step.env.LDFLAGS,
-      `${optimized} -Wl,--max-memory=268435456 ${[wasiFixture.config.commandCwdObject].concat(expectedSjljLinkFlags).join(" ")}`,
+      `${optimized} -Wl,--max-memory=268435456 ${[wasiFixture.config.commandCwdObject, wasiFixture.config.socketsObject].concat(expectedSjljLinkFlags).join(" ")}`,
     );
   }
   assert.deepEqual(verified, [
-    { path: result.guest, options: { sdk: wasiFixture.sdk, commandCwd: "shared" } },
+    { path: result.guest, options: pythonGuestVerification(wasiFixture.sdk) },
+  ]);
+  assert.deepEqual(pythonGuestVerification(wasiFixture.sdk).requiredImports, [
+    "runtime_net.socket",
+    "runtime_net.sendto",
   ]);
   assert.deepEqual(inventoryChecks, [
     {
