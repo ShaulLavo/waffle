@@ -19,8 +19,10 @@ use wasmparser::{
     TypeRef, ValType, ValidPayload, Validator, ValidatorResources, WasmFeatures,
 };
 
-/// The largest input the tool reads.
-pub const MAX_INPUT_BYTES: usize = 512 * 1024 * 1024;
+/// The largest input the tool reads: the same 48 MiB as the largest module the runtime's
+/// admitted store keeps (`packages/waffle/interrupt/admitted-store.ts`), so the tool's memory can
+/// be sized from it. The transform's peak memory is about five times its input.
+pub const MAX_INPUT_BYTES: usize = 48 * 1024 * 1024;
 
 /// A pseudo-table for `call_ref`: every function a `ref.func`, an initializer or an element
 /// segment names, and every exported function, since the host can pass an export back as a

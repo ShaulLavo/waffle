@@ -17,10 +17,14 @@ pub mod abi;
 pub mod admit;
 mod analysis;
 pub mod closure;
+mod emit;
+mod ir;
 pub mod liveness;
 mod module;
 pub mod project;
+pub mod runtime;
 pub mod shape;
+pub mod transform;
 mod walk;
 
 pub use analysis::{
@@ -28,3 +32,7 @@ pub use analysis::{
     analyze,
 };
 pub use module::MAX_INPUT_BYTES;
+pub use runtime::Levers;
+pub use transform::{
+    MAX_RECORD_BYTES, TransformError, TransformOptions, TransformStats, Transformed, transform,
+};

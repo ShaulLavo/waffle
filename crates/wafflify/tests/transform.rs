@@ -1,0 +1,548 @@
+//! Conformance tests for the fork transform: each construct round-trips through capture and
+//! rewind, on the same instance and on a fresh one, under every lever combination.
+
+mod common;
+mod oracle;
+
+use common::{SUSPEND, module};
+use oracle::{End, round_trip};
+use wafflify::{TransformError, TransformOptions, transform};
+
+/// A program: the suspend import, three log imports, an exported memory, `$fork` over a 64 KiB
+/// arena at 1024, and `$fork_small` over a 256-byte arena that has to grow.
+fn program(body: &str) -> Vec<u8> {
+    module(&format!(
+        r#"(module
+            {SUSPEND}
+            (import "env" "log" (func $log (param i32)))
+            (import "env" "log64" (func $log64 (param i64)))
+            (import "env" "logf64" (func $logf64 (param f64)))
+            (memory (export "memory") 3)
+            (func $fork (result i32) (call $suspend (i32.const 1024) (i32.const 65536)))
+            (func $fork_small (result i32) (call $suspend (i32.const 1024) (i32.const 256)))
+            {body})"#
+    ))
+}
+
+/// Round-trips a program and checks it returned normally after `forks` captures.
+fn check(body: &str, forks: u32) {
+    let (expected, actual_forks) = round_trip(&program(body));
+    assert!(
+        matches!(expected.end, End::Returned(_)),
+        "reference run ended with {:?}",
+        expected.end
+    );
+    assert_eq!(actual_forks, forks, "captures");
+}
+
+fn rejected(body: &str) -> Vec<&'static str> {
+    rejected_module(&program(body))
+}
+
+fn rejected_module(wasm: &[u8]) -> Vec<&'static str> {
+    match transform(wasm, &TransformOptions::default()) {
+        Err(TransformError::Rejected { rejections, .. }) => rejections
+            .iter()
+            .map(|rejection| rejection.rule.name())
+            .collect(),
+        Err(error) => panic!("expected a rejection, got {error}"),
+        Ok(_) => panic!("expected a rejection, the transform succeeded"),
+    }
+}
+
+#[test]
+fn locals_of_every_type_survive() {
+    check(
+        r#"(func (export "_start")
+            (local $a i32) (local $b i64) (local $c f32) (local $d f64) (local $e v128)
+            (local.set $a (i32.const 11))
+            (local.set $b (i64.const 0x1122334455))
+            (local.set $c (f32.const 1.5))
+            (local.set $d (f64.const -2.25))
+            (local.set $e (v128.const i32x4 1 2 3 4))
+            (call $log (call $fork))
+            (call $log (local.get $a))
+            (call $log64 (local.get $b))
+            (call $logf64 (f64.promote_f32 (local.get $c)))
+            (call $logf64 (local.get $d))
+            (call $log (i32x4.extract_lane 3 (local.get $e))))"#,
+        1,
+    );
+}
+
+#[test]
+fn loop_and_if_arms() {
+    check(
+        r#"(func $f (param $n i32) (result i32) (local $x i32)
+            (local.set $x (i32.mul (local.get $n) (i32.const 3)))
+            (block $b
+              (loop $l
+                (br_if $b (i32.eqz (local.get $n)))
+                (local.set $n (i32.sub (local.get $n) (i32.const 1)))
+                (if (i32.and (local.get $n) (i32.const 1))
+                  (then (call $log (i32.add (i32.const 100) (call $fork))))
+                  (else (call $log (i32.add (local.get $n) (call $fork)))))
+                (br $l)))
+            (i32.add (local.get $x) (local.get $n)))
+          (func (export "_start") (call $log (call $f (i32.const 5))))"#,
+        5,
+    );
+}
+
+#[test]
+fn switch_lowered_to_br_table() {
+    check(
+        r#"(func $step (param $k i32) (result i32) (local $acc i32)
+            (block $exit
+              (block $c2
+                (block $c1
+                  (block $c0
+                    (br_table $c0 $c1 $c2 $exit (local.get $k)))
+                  (local.set $acc (i32.add (i32.const 10) (call $fork)))
+                  (br $exit))
+                (local.set $acc (i32.mul (call $fork) (i32.const 20)))
+                (br $exit))
+              (local.set $acc (i32.const 30))
+              (drop (call $fork))
+              (local.set $acc (i32.add (local.get $acc) (call $fork))))
+            (local.get $acc))
+          (func (export "_start") (local $i i32)
+            (loop $l
+              (call $log (call $step (local.get $i)))
+              (local.set $i (i32.add (local.get $i) (i32.const 1)))
+              (br_if $l (i32.lt_u (local.get $i) (i32.const 4)))))"#,
+        4,
+    );
+}
+
+#[test]
+fn switch_at_the_top_of_a_loop() {
+    check(
+        r#"(func (export "_start") (local $i i32) (local $acc i64)
+            (loop $l
+              (block $next
+                (block $odd
+                  (block $even
+                    (br_table $even $odd (i32.and (local.get $i) (i32.const 1))))
+                  (local.set $acc (i64.add (local.get $acc) (i64.extend_i32_u (call $fork))))
+                  (br $next))
+                (local.set $acc (i64.mul (local.get $acc) (i64.const 3))))
+              (local.set $i (i32.add (local.get $i) (i32.const 1)))
+              (br_if $l (i32.lt_u (local.get $i) (i32.const 6))))
+            (call $log64 (local.get $acc)))"#,
+        3,
+    );
+}
+
+#[test]
+fn values_beneath_a_site() {
+    check(
+        r#"(func $add3 (param i32 i32 i32) (result i32)
+            (i32.add (call $fork) (i32.add (local.get 0) (i32.add (local.get 1) (local.get 2)))))
+          (func (export "_start") (local $x i32)
+            (local.set $x (i32.const 7))
+            (call $log (i32.add (i32.const 1000) (call $add3 (i32.const 1) (local.get $x) (i32.const 3))))
+            (call $log64 (i64.add (i64.const 5) (i64.extend_i32_u (call $fork))))
+            (call $logf64 (f64.add (f64.const 1.5) (f64.convert_i32_s (call $fork))))
+            (call $log (i32.sub
+              (i32.mul (i32.const 9) (local.get $x))
+              (i32.add (call $fork) (call $add3 (local.get $x) (local.get $x) (call $fork))))))"#,
+        6,
+    );
+}
+
+#[test]
+fn constructs_in_operand_position() {
+    check(
+        r#"(func (export "_start") (local $c i32) (local $i i32)
+            (local.set $c (i32.const 1))
+            (call $log (i32.add (i32.const 5) (block (result i32) (call $fork))))
+            (call $log (i32.add (i32.const 6)
+              (if (result i32) (local.get $c) (then (call $fork)) (else (i32.const 0)))))
+            (call $log (i32.add (i32.const 7)
+              (if (result i32) (i32.eqz (local.get $c)) (then (i32.const 0)) (else (call $fork)))))
+            (call $log (i32.add (i32.const 8)
+              (loop $l (result i32)
+                (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                (br_if $l (i32.lt_u (local.get $i) (i32.const 3)))
+                (i32.add (local.get $i) (call $fork))))))"#,
+        4,
+    );
+}
+
+#[test]
+fn construct_parameters() {
+    check(
+        r#"(type $p1 (func (param i32) (result i32)))
+          (type $p2 (func (param i32 i64) (result i64)))
+          (func (export "_start") (local $c i32) (local $t i64)
+            (local.set $c (i32.const 1))
+            i32.const 3
+            block (type $p1)
+              call $fork
+              i32.add
+            end
+            call $log
+            i32.const 4
+            i64.const 40
+            block (type $p2)
+              call $fork
+              i64.extend_i32_u
+              i64.add
+              local.set $t
+              i64.extend_i32_u
+              local.get $t
+              i64.add
+            end
+            call $log64
+            i32.const 5
+            local.get $c
+            if (type $p1)
+              call $fork
+              i32.add
+            else
+              call $fork
+              i32.sub
+            end
+            call $log
+            i32.const 9
+            local.get $c
+            if (type $p1)
+              call $fork
+              i32.mul
+            end
+            call $log)"#,
+        4,
+    );
+}
+
+#[test]
+fn multi_value_site() {
+    check(
+        r#"(func $pair (result i32 i64) (call $fork) (i64.const 77))
+          (func (export "_start") (local $a i32) (local $b i64)
+            (call $log (i32.const 1))
+            (call $pair)
+            (local.set $b)
+            (local.set $a)
+            (call $log (local.get $a))
+            (call $log64 (local.get $b))
+            i64.const 3
+            call $pair
+            local.set $b
+            drop
+            local.get $b
+            i64.add
+            call $log64)"#,
+        2,
+    );
+}
+
+#[test]
+fn indirect_sites() {
+    check(
+        r#"(type $unary (func (param i32) (result i32)))
+          (type $nullary (func (result i32)))
+          (table 4 funcref)
+          (elem (i32.const 0) $a $b $c $d)
+          (func $a (param i32) (result i32) (i32.add (local.get 0) (call $fork)))
+          (func $b (param i32) (result i32) (i32.mul (local.get 0) (i32.const 2)))
+          (func $c (param i32) (result i32) (i32.sub (call $fork) (local.get 0)))
+          (func $d (result i32) (i32.const 99))
+          (func (export "_start") (local $i i32)
+            (loop $l
+              (call $log (i32.add (i32.const 50)
+                (call_indirect (type $unary) (local.get $i) (local.get $i))))
+              (local.set $i (i32.add (local.get $i) (i32.const 1)))
+              (br_if $l (i32.lt_u (local.get $i) (i32.const 3))))
+            (call $log (call_indirect (type $nullary) (i32.const 3))))"#,
+        2,
+    );
+}
+
+#[test]
+fn globals_image() {
+    check(
+        r#"(global $a (mut i32) (i32.const 1))
+          (global $b (mut i64) (i64.const 2))
+          (global $c (mut f32) (f32.const 3))
+          (global $d (mut f64) (f64.const 4))
+          (global $e (mut v128) (v128.const i64x2 5 6))
+          (global $k i32 (i32.const 8))
+          (func (export "_start")
+            (global.set $a (i32.const 10))
+            (global.set $b (i64.const 20))
+            (global.set $c (f32.const 30.5))
+            (global.set $d (f64.const 40.25))
+            (global.set $e (v128.const i64x2 50 60))
+            (call $log (call $fork))
+            (call $log (global.get $a))
+            (call $log64 (global.get $b))
+            (call $logf64 (f64.promote_f32 (global.get $c)))
+            (call $logf64 (global.get $d))
+            (call $log64 (i64x2.extract_lane 1 (global.get $e)))
+            (call $log (global.get $k)))"#,
+        1,
+    );
+}
+
+#[test]
+fn deep_stack_grows_the_arena_and_reuses_chunks() {
+    check(
+        r#"(func $deep (param $n i32) (result i64) (local $a i64) (local $b i64) (local $c f64)
+            (local.set $a (i64.extend_i32_u (local.get $n)))
+            (local.set $b (i64.mul (local.get $a) (i64.const 7)))
+            (local.set $c (f64.convert_i32_u (local.get $n)))
+            (if (result i64) (i32.eqz (local.get $n))
+              (then (i64.extend_i32_u (call $fork_small)))
+              (else (i64.add (call $deep (i32.sub (local.get $n) (i32.const 1)))
+                (i64.add (i64.add (local.get $a) (local.get $b)) (i64.trunc_f64_u (local.get $c)))))))
+          (func (export "_start")
+            (call $log64 (call $deep (i32.const 40)))
+            (call $log64 (call $deep (i32.const 60)))
+            (call $log64 (call $deep (i32.const 30))))"#,
+        3,
+    );
+}
+
+#[test]
+fn try_table_around_a_site() {
+    check(
+        r#"(tag $t (param i32))
+          (func $thrower (param i32) (if (local.get 0) (then (throw $t (i32.const 42)))))
+          (func $g (param $x i32) (result i32)
+            (block $h (result i32)
+              (try_table (catch $t $h)
+                (call $log (call $fork))
+                (call $thrower (local.get $x)))
+              (return (i32.const 1)))
+            (i32.add (i32.const 1000)))
+          (func $all (param $x i32) (result i32)
+            (block $h
+              (try_table (catch_all $h)
+                (call $log (call $fork))
+                (call $thrower (local.get $x)))
+              (return (i32.const 2)))
+            (i32.const 3))
+          (func (export "_start")
+            (call $log (call $g (i32.const 0)))
+            (call $log (call $g (i32.const 1)))
+            (call $log (call $all (i32.const 1)))
+            (call $log (block $outer (result i32)
+              (try_table (result i32) (catch $t $outer)
+                (call $log (call $fork))
+                (call $thrower (i32.const 1))
+                (i32.const 5)))))"#,
+        4,
+    );
+}
+
+#[test]
+fn site_in_dead_code_is_left_alone() {
+    check(
+        r#"(func (export "_start") (local $x i32)
+            (local.set $x (i32.const 4))
+            (block $b
+              (call $log (call $fork))
+              (br $b)
+              (drop (call $fork)))
+            (call $log (local.get $x)))"#,
+        1,
+    );
+}
+
+#[test]
+fn root_with_results() {
+    let (expected, forks) = round_trip(&program(
+        r#"(global $g (mut i32) (i32.const 0))
+          (func (export "_start") (result i32 i64)
+            (global.set $g (i32.const 5))
+            (i32.add (global.get $g) (call $fork))
+            (i64.const 9))"#,
+    ));
+    assert_eq!(forks, 1);
+    assert_eq!(
+        expected.end,
+        End::Returned(vec![String::from("i32 6"), String::from("i64 9")])
+    );
+}
+
+#[test]
+fn rejects_what_routing_cannot_reach() {
+    let catch_into_loop = rejected(
+        r#"(tag $t)
+          (func (export "_start")
+            (loop $l
+              (call $log (call $fork))
+              (try_table (catch $t $l) (nop))))"#,
+    );
+    assert_eq!(catch_into_loop, ["unroutable"]);
+    let loop_parameters = rejected(
+        r#"(type $p (func (param i32) (result i32)))
+          (func (export "_start")
+            (call $log (i32.const 1)
+              (loop (type $p) (i32.add (call $fork)))))"#,
+    );
+    assert_eq!(loop_parameters, ["unroutable"]);
+}
+
+#[test]
+fn rejects_modules_without_what_the_pass_needs() {
+    let no_memory = module(&format!(
+        r#"(module {SUSPEND}
+            (func (export "_start") (drop (call $suspend (i32.const 0) (i32.const 0)))))"#
+    ));
+    assert_eq!(rejected_module(&no_memory), ["no-memory"]);
+    let no_root = module(&format!(
+        r#"(module {SUSPEND} (memory 1)
+            (func (export "main") (drop (call $suspend (i32.const 0) (i32.const 0)))))"#
+    ));
+    assert_eq!(rejected_module(&no_root), ["missing-root"]);
+}
+
+/// The leaf replaces the import, so the import may only be called directly. Every other way to
+/// reach it would leave a table entry, a global or an export pointing at a removed function.
+#[test]
+fn rejects_suspend_used_other_than_by_a_call() {
+    let uses = [
+        "(table 1 funcref) (elem (i32.const 0) $suspend)",
+        "(table 1 funcref (ref.func $suspend))",
+        "(global funcref (ref.func $suspend))",
+        r#"(export "suspend" (func $suspend))"#,
+        "(elem declare func $suspend) (func (drop (ref.func $suspend)))",
+    ];
+    for used in uses {
+        let wasm = module(&format!(
+            r#"(module {SUSPEND} (memory 1) {used}
+                (func (export "_start") (drop (call $suspend (i32.const 0) (i32.const 64)))))"#
+        ));
+        assert_eq!(rejected_module(&wasm), ["suspend-referenced"], "{used}");
+    }
+}
+
+#[test]
+fn without_suspend_there_is_nothing_to_do() {
+    let plain = module(r#"(module (memory 1) (func (export "_start")))"#);
+    assert!(matches!(
+        transform(&plain, &TransformOptions::default()),
+        Err(TransformError::NoSuspend)
+    ));
+}
+
+#[test]
+fn output_has_no_intrinsic_and_exports_the_abi() {
+    let output = transform(
+        &program(r#"(func (export "_start") (call $log (call $fork)))"#),
+        &TransformOptions::default(),
+    )
+    .expect("transform");
+    let exports: Vec<String> = wasmparser::Parser::new(0)
+        .parse_all(&output.bytes)
+        .filter_map(Result::ok)
+        .filter_map(|payload| match payload {
+            wasmparser::Payload::ExportSection(reader) => Some(reader),
+            _ => None,
+        })
+        .flat_map(|reader| reader.into_iter().filter_map(Result::ok))
+        .map(|export| String::from(export.name))
+        .collect();
+    for name in [
+        "memory",
+        "_start",
+        "__wafflify_state",
+        "__wafflify_arena",
+        "__wafflify_rewind",
+        "__wafflify_abi",
+    ] {
+        assert!(
+            exports.iter().any(|export| export == name),
+            "{name} in {exports:?}"
+        );
+    }
+}
+
+/// Every mode test is hinted not taken, the hints point at those `if`s, and an input's own
+/// hints (whose offsets the pass invalidates) are replaced.
+#[test]
+fn mode_tests_are_hinted_not_taken() {
+    let input = program(
+        r#"(func (export "_start") (local i32)
+            (loop $again
+                (call $log (call $fork))
+                (local.set 0 (i32.add (local.get 0) (i32.const 1)))
+                (br_if $again (i32.lt_u (local.get 0) (i32.const 3)))))
+          (func $hinted (param i32)
+            local.get 0
+            (@metadata.code.branch_hint "\01") if
+              (call $log (call $fork))
+            end)"#,
+    );
+    assert_eq!(hinted_instructions(&input).len(), 1);
+    let output = transform(&input, &TransformOptions::default()).expect("transform");
+    assert!(output.stats.branch_hints > 0);
+    let hinted = hinted_instructions(&output.bytes);
+    assert_eq!(hinted.len(), output.stats.branch_hints as usize);
+    for (function, offset, taken, instruction) in hinted {
+        assert!(!taken, "function {function} offset {offset} hinted taken");
+        assert_eq!(instruction, "if", "function {function} offset {offset}");
+    }
+}
+
+/// Each branch hint as (function, offset, taken, the hinted instruction's name).
+fn hinted_instructions(wasm: &[u8]) -> Vec<(u32, u32, bool, &'static str)> {
+    use wasmparser::{KnownCustom, Operator, Payload};
+    let mut imported = 0;
+    let mut bodies = Vec::new();
+    let mut hints = Vec::new();
+    for payload in wasmparser::Parser::new(0).parse_all(wasm) {
+        match payload.expect("parse") {
+            Payload::ImportSection(reader) => {
+                imported += reader
+                    .into_imports()
+                    .filter(|import| {
+                        matches!(
+                            import.as_ref().expect("import").ty,
+                            wasmparser::TypeRef::Func(_)
+                        )
+                    })
+                    .count() as u32;
+            }
+            Payload::CodeSectionEntry(body) => bodies.push(body),
+            Payload::CustomSection(reader) => {
+                let KnownCustom::BranchHints(section) = reader.as_known() else {
+                    continue;
+                };
+                for function in section {
+                    let function = function.expect("hinted function");
+                    for hint in function.hints {
+                        let hint = hint.expect("hint");
+                        hints.push((function.func, hint.func_offset, hint.taken));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    hints
+        .into_iter()
+        .map(|(function, offset, taken)| {
+            let body = &bodies[(function - imported) as usize];
+            let start = body.range().start;
+            let mut reader = body.get_operators_reader().expect("operators");
+            let mut name = "none";
+            while !reader.eof() {
+                let (operator, position) = reader.read_with_offset().expect("operator");
+                if position - start != u64::from(offset) {
+                    continue;
+                }
+                name = if matches!(operator, Operator::If { .. }) {
+                    "if"
+                } else {
+                    "other"
+                };
+                break;
+            }
+            (function, offset, taken, name)
+        })
+        .collect()
+}

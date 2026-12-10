@@ -67,6 +67,18 @@ pub enum Rule {
     SuspendImport,
     /// A `wafflify.*` import left in the pass's output.
     IntrinsicAfterPass,
+    /// A site or construct that structured routing can't reach: a `catch` clause naming a loop
+    /// that holds a site, or a loop with parameters on a route.
+    Unroutable,
+    /// The transform needs a memory for the arena and finds none.
+    NoMemory,
+    /// No `_start` function export for the root wrapper.
+    MissingRoot,
+    /// `wafflify.suspend` used other than by a direct call: placed in a table by an element
+    /// segment or a table initializer, held by a global, exported, or named by `ref.func`.
+    SuspendReferenced,
+    /// A record over [`crate::transform::MAX_RECORD_BYTES`].
+    RecordTooLarge,
 }
 
 impl Rule {
@@ -94,6 +106,11 @@ impl Rule {
             Rule::ReferenceLiveAcrossSite => "reference-live-across-site",
             Rule::SuspendImport => "suspend-import",
             Rule::IntrinsicAfterPass => "intrinsic-after-pass",
+            Rule::Unroutable => "unroutable",
+            Rule::NoMemory => "no-memory",
+            Rule::MissingRoot => "missing-root",
+            Rule::SuspendReferenced => "suspend-referenced",
+            Rule::RecordTooLarge => "record-too-large",
         }
     }
 }

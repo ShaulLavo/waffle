@@ -2,6 +2,9 @@
 //!
 //! - `wafflify report <in.wasm> --json [--leaf <import-or-function>] [--hot <function>]` prints
 //!   admission, the fork closure and the projected cost of the transform for one module.
+//! - `wafflify transform <in.wasm> -o <out.wasm> --json [--no-layout-helpers]
+//!   [--no-record-helpers] [--no-site-operand]` runs the fork continuation transform and prints
+//!   what it did.
 //! - `wafflify abi --json` prints the fork continuation ABI constants.
 
 use serde_json::{Value, json};
@@ -9,10 +12,13 @@ use std::process::ExitCode;
 use wafflify::abi::{self, Mode};
 use wafflify::project::Projection;
 use wafflify::shape::{Distribution, LoopRows, Normalization};
-use wafflify::{Analysis, AnalyzeOptions, ClosureRow, HotFunction, MAX_INPUT_BYTES};
+use wafflify::{
+    Analysis, AnalyzeOptions, ClosureRow, HotFunction, MAX_INPUT_BYTES, TransformOptions,
+};
 
 const USAGE: &str = "usage:
   wafflify report <in.wasm> --json [--leaf <module.name | function>] [--hot <function>]
+  wafflify transform <in.wasm> -o <out.wasm> --json [--no-layout-helpers] [--no-record-helpers] [--no-site-operand]
   wafflify abi --json";
 
 /// How the saved sets are computed, printed with them so the numbers aren't read as exact.
@@ -30,13 +36,51 @@ struct ReportArgs {
     options: AnalyzeOptions,
 }
 
+struct TransformArgs {
+    input: String,
+    output: String,
+    options: TransformOptions,
+}
+
 enum Command {
     Report(ReportArgs),
+    Transform(TransformArgs),
     Abi,
+}
+
+fn parse_transform(rest: &[String]) -> Result<Command, String> {
+    let mut json = false;
+    let mut input = None;
+    let mut output = None;
+    let mut options = TransformOptions::default();
+    let mut rest = rest.iter();
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "--json" => json = true,
+            "-o" => output = Some(rest.next().ok_or("-o needs a path")?.clone()),
+            "--no-layout-helpers" => options.levers.layout_helpers = false,
+            "--no-record-helpers" => options.levers.record_helpers = false,
+            "--no-site-operand" => options.levers.site_operand = false,
+            flag if flag.starts_with('-') => return Err(format!("unknown flag {flag}")),
+            path if input.is_none() => input = Some(path.to_owned()),
+            extra => return Err(format!("unexpected argument {extra}")),
+        }
+    }
+    if !json {
+        return Err("only --json output is supported".into());
+    }
+    Ok(Command::Transform(TransformArgs {
+        input: input.ok_or("transform needs an input module")?,
+        output: output.ok_or("transform needs -o <out.wasm>")?,
+        options,
+    }))
 }
 
 fn parse(args: &[String]) -> Result<Command, String> {
     let (command, rest) = args.split_first().ok_or("missing command")?;
+    if command == "transform" {
+        return parse_transform(rest);
+    }
     let mut json = false;
     let mut input = None;
     let mut leaf = None;
@@ -79,6 +123,7 @@ fn main() -> ExitCode {
     let output = match command {
         Command::Abi => Ok(abi_json()),
         Command::Report(args) => report(&args),
+        Command::Transform(args) => transform(&args),
     };
     match output {
         Ok(value) => {
@@ -109,6 +154,45 @@ fn report(args: &ReportArgs) -> Result<Value, String> {
     let analysis = wafflify::analyze(&bytes, &args.options)
         .map_err(|error| format!("{}: {error}", args.input))?;
     Ok(report_json(&args.input, &analysis))
+}
+
+fn transform(args: &TransformArgs) -> Result<Value, String> {
+    let bytes = read_input(&args.input)?;
+    let transformed = wafflify::transform(&bytes, &args.options)
+        .map_err(|error| format!("{}: {error}", args.input))?;
+    std::fs::write(&args.output, &transformed.bytes)
+        .map_err(|error| format!("{}: {error}", args.output))?;
+    let stats = &transformed.stats;
+    let levers = &args.options.levers;
+    Ok(json!({
+        "input": args.input,
+        "output": args.output,
+        "levers": {
+            "layoutHelpers": levers.layout_helpers,
+            "recordHelpers": levers.record_helpers,
+            "siteOperand": levers.site_operand,
+        },
+        "inputBytes": stats.input_bytes,
+        "outputBytes": stats.output_bytes,
+        "inputCodeBytes": stats.input_code_bytes,
+        "outputCodeBytes": stats.output_code_bytes,
+        "closureFunctions": stats.closure_functions,
+        "transformedFunctions": stats.transformed_functions,
+        "allLiveFunctions": stats.all_live_functions,
+        "sites": stats.sites,
+        "indirectSites": stats.indirect_sites,
+        "checks": stats.checks,
+        "layouts": stats.layouts,
+        "originalBodyBytes": stats.original_body_bytes,
+        "transformedBodyBytes": stats.transformed_body_bytes,
+        "layoutHelperBytes": stats.layout_helper_bytes,
+        "recordHelperBytes": stats.record_helper_bytes,
+        "runtimeBytes": stats.runtime_bytes,
+        "maxRecordBytes": stats.max_record_bytes,
+        "globalsImageBytes": stats.globals_image_bytes,
+        "branchHints": stats.branch_hints,
+        "branchHintBytes": stats.branch_hint_bytes,
+    }))
 }
 
 fn closure_row(row: &ClosureRow) -> Value {
