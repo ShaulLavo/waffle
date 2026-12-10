@@ -534,6 +534,12 @@ export interface DescriptorControl {
    */
   slotOccupied(fd: number): boolean;
   /**
+   * The guest-numbered fds the kernel may hold a slot at, ascending, read without a kernel call
+   * once the kernel has acknowledged the lane's attach. A superset: confirm each with
+   * `slotOccupied` or `adoptSlot`.
+   */
+  listSlots(): readonly number[];
+  /**
    * Describe kernel slot `fd` and bind it to a fresh owned `FileHandle`, for a descriptor this
    * table never bound. Negative = -WASI errno.
    */

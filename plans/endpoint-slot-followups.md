@@ -1,15 +1,14 @@
 # Endpoint slot follow-ups
 
-Status: Approved, scheduled later.
+Status: Approved, scheduled later. Item 3 is required before threads run on their own lanes.
 
 Every pipe end, terminal endpoint, device and host stream a kernel-attached descriptor table binds
 now holds a kernel slot with its exact grant. A process makes one lane request per slot it creates
 or closes. `INSTALL_PIPE` installs both ends of a pipe in one request, and `CLOSE_MANY` closes a
 batch (exit, the exec sweep), so the remaining per-descriptor cost falls on single `dup`, `dup2`
-and `close` calls and on device opens. Guest descriptor numbers are the kernel's slot numbers, and a
-lane adopts a slot another lane of its process created on first use. Items 1 to 3 are follow-ups.
-The known bug section below is not: it must be fixed before a process runs two kernel-attached
-descriptor tables.
+and `close` calls and on device opens. Guest descriptor numbers are the kernel's slot numbers. A lane adopts a slot
+another lane of its process created on first use, and its exec or spawn exports every slot the
+process holds, adopting the ones it never used.
 
 ## 1. A move flag for `DUP2`
 
@@ -40,44 +39,40 @@ WebKit Workers. Keep either only if it pays without costing idle CPU.
 
 ## 3. Endpoints another realm holds
 
-Pipe ends are done. A lane that installs a pipe end hands the kernel the ring reference it owns;
+Pipe ends are relayed. A lane that installs a pipe end hands the kernel the ring reference it owns;
 another lane of the process reaches the end with `ENDPOINT_IO`, which the kernel serves from a
 mapping of the pipe it asks the page for, and the process's last close of the end releases the
 reference from whichever lane closes it (`vfs/kernel/pipe-ring-holds.ts`,
 `vfs/worker/pipe-ring-relay.ts`, `core/relayed-pipe.ts`).
 
-What remains:
+The thread launch waits for this item. A thread on its own lane adopts the main lane's stdio, so
+until the rest lands, every exact spawn or exec from a non-main thread that carries a sibling's
+pipe, terminal or host stream fails `ENOTSUP`. What remains:
 
+- Exec and spawn: a lane exports every slot of its process, and the descriptor codec has no token
+  for a stream the lane does not own, so an exec or spawn that carries an unmappable endpoint or a
+  relayed pipe end fails `ENOTSUP` until the relay exports it by slot. An exec successor's and a
+  fork child's cloned pipe slots hold no ring either: the successor and the child install no
+  endpoint, so the kernel cannot relay those ends to their other lanes. Exporting by slot gives the
+  child or successor the ring it installs.
 - Terminal endpoints, host streams and `SYNTHETIC_FILE` device slots still adopt as unmappable
   streams, and their I/O fails `ENOTSUP`. A terminal endpoint is served by the process owner, so a
   lane can build it over its own owner transport; a web-terminal host stream writes the root's
   terminal output buffer, which every image maps; a synthetic `/etc` file can be built from the
-  page's table.
-  After that, only streams an embedder passes as a Worker's stdio (`WorkerExecutor.stdio`) and the
-  default callback terminal without an output buffer stay `ENOTSUP`; the default launcher uses
-  neither.
-- No launcher calls `installRelayedPipes` yet, since every process still runs one lane. The
-  thread launch calls it on each sibling lane's descriptor table with the process's wake word.
-- An exec successor's and a fork child's cloned pipe slots hold no ring: the successor and the
-  child install no endpoint, so the kernel cannot relay those ends to their other lanes. The
-  thread launch needs these to install, or the clone to carry, the ring.
-- A relayed end shares no fdflags with the holder, so `O_NONBLOCK` set in one lane does not apply in
-  another, and a blocked relayed transfer waits on the process wake word in 50 ms steps without
-  the guest's signal interruption hooks. The thread launch supplies both.
+  page's table. After that, only streams an embedder passes as a Worker's stdio
+  (`WorkerExecutor.stdio`) and the default callback terminal without an output buffer stay
+  `ENOTSUP`; the default launcher uses neither.
+- No launcher calls `installRelayedPipes` yet, since every process still runs one lane. The thread
+  launch calls it on each sibling lane's descriptor table.
+- A relayed end shares no fdflags with the holder, so `O_NONBLOCK` set in one lane does not apply
+  in another.
 
-Done when a lane in one Worker can read and write a terminal or host stream whose stream another
-Worker holds, with a test that drives I/O both ways.
+Done when a lane in one Worker can read and write a pipe end, terminal or host stream whose stream
+another Worker holds, and exec or spawn from that lane carries it, with a test that drives I/O both
+ways.
 
-## Known bug: a lane's exec or spawn drops descriptors only a sibling lane used
+## 4. An interruptible attach wait
 
-`snapshotAll` and `inheritable` list the bindings a table holds, not every slot its process holds.
-A lane that never touched a sibling's descriptor leaves it out of an exec or spawn it starts: exact
-exec drops it, which POSIX does not allow, and exact spawn does not export it. No process runs two
-kernel-attached tables yet (the legacy threads route keeps one table in its service Worker), so
-nothing reaches this today. Threads on their own lanes do, so the thread launch must fix it.
-
-The fix lists the kernel's slots (`listEntries`, which already hides the runtime band) and adopts
-what the table misses before exporting.
-
-Fixed when a test passes in which lane A opens a descriptor lane B never touches, lane B then execs
-and spawns, and the exec image and the spawned child both hold the descriptor at its number.
+A lane whose attach the kernel has not yet acknowledged waits for the acknowledgement on its first
+slot read (`settleAttachSync`), and a signal cannot interrupt that wait. A thread lane attaches
+while its process runs, so the thread launch makes the wait interruptible as other lane waits are.

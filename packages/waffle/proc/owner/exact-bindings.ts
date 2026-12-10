@@ -38,6 +38,7 @@ import type {
 import { UntransferableReason, createUntransferableToken } from "./attachment.js";
 import type { OwnerWireBinding } from "./request-codec.js";
 import { NodeKinds } from "../../core/node-kinds.js";
+import { isUnmappableEndpoint } from "../../core/descriptor-adopt.js";
 import { StageActionKind } from "../../vfs/kernel/stage-action-kind.js";
 
 export function snapshotSpawnRequest(
@@ -187,6 +188,18 @@ function isVfsDescriptor(source: Descriptor): boolean {
   return kind === NodeKinds.FILE || kind === NodeKinds.DIRECTORY;
 }
 
+/**
+ * Refuse an endpoint another lane holds: this realm cannot map it, so nothing can export it until
+ * the kernel's endpoint relay carries it by slot.
+ */
+function refuseUnmappable(source: Descriptor): void {
+  if (!isUnmappableEndpoint(source.resource)) return;
+  throw new ProcessError(
+    ProcessErrno.NOTSUP,
+    "endpoint inheritance from another lane is unsupported",
+  );
+}
+
 /** Files, directories and kernel sockets travel as kernel slots; streams travel as resources. */
 function isKernelBacked(source: Descriptor): boolean {
   return isVfsDescriptor(source) || isKernelSocket(source);
@@ -294,6 +307,7 @@ export function exportExactSpawnBindings(
       }
       reference = droppedRef;
     } else {
+      refuseUnmappable(entry.descriptor);
       reference = exportDescriptorRef(entry.descriptor, pid, references, resources, codec);
     }
     arrayAppend(bindings, {
@@ -310,7 +324,8 @@ export function exportExactSpawnBindings(
 
 /**
  * Snapshot live descriptors for an exact-table `execve`: drop `FD_CLOEXEC`, reject surviving
- * sockets, and compact surviving implicit preopens into holes >= 3 in ascending fd order.
+ * sockets and unmappable endpoints, and compact surviving implicit preopens into holes >= 3 in
+ * ascending fd order.
  */
 export function prepareExactExec(descriptors: DescriptorTable): ExactExecPlan {
   const snapshot = descriptors.snapshotAll();
@@ -323,6 +338,7 @@ export function prepareExactExec(descriptors: DescriptorTable): ExactExecPlan {
     if (entry.descriptor.resource.kind === NodeKinds.SOCKET && !isKernelSocket(entry.descriptor)) {
       throw new ProcessError(ProcessErrno.NOTSUP, "socket inheritance is unsupported");
     }
+    refuseUnmappable(entry.descriptor);
     mapSet(table, entry.fd, entry.descriptor);
     arrayAppend(keptFds, entry.fd);
     if (entry.descriptor.preopen !== undefined) arrayAppend(preopenFds, entry.fd);

@@ -73,7 +73,7 @@ import {
 import { createVfsDescriptorControl } from "./descriptor-control.js";
 import { resolveCooperativePath } from "./cooperative.js";
 import { bindSocketAt, connectSocketAt, unlinkSocketAt } from "./socket-paths.js";
-import { dropQueuedFrom, evictQueued, restoreMap, type ForkFrame } from "./fork-frames.js";
+import { evictQueued, parentQueued, restoreMap, type ForkFrame } from "./fork-frames.js";
 import { LookupCaches } from "./lookup-caches.js";
 import {
   encodeProbePayload,
@@ -1308,8 +1308,8 @@ export class VfsWasiFileSystem implements FileSystem {
 
   /** A fork child bounds and evicts only its own records; the parent's wait for the parent. */
   private evictTransients(): void {
-    const floor = this.forkFrames[this.forkFrames.length - 1]?.mark ?? 0;
-    evictQueued(this.transientQueue, floor, MAX_TRANSIENT_HANDLES, (handle) =>
+    const kept = parentQueued(this.forkFrames);
+    evictQueued(this.transientQueue, kept, MAX_TRANSIENT_HANDLES, (handle) =>
       this.evictRecord(handle),
     );
   }
@@ -1500,6 +1500,7 @@ export class VfsWasiFileSystem implements FileSystem {
   private enterForkChild(): void {
     this.forkFrames.push({
       mark: this.nextHandle,
+      queued: this.transientQueue.length,
       firstScope: this.nextIncarnation,
       preopens: new Map(this.preopens),
       incarnations: new Map(this.incarnations),
@@ -1523,7 +1524,7 @@ export class VfsWasiFileSystem implements FileSystem {
     for (const handle of this.handles.keys()) {
       if (handle >= frame.mark) this.handles.delete(handle);
     }
-    dropQueuedFrom(this.transientQueue, frame.mark);
+    this.transientQueue.length = frame.queued;
     for (const scope of this.incarnations.values()) {
       if (scope >= frame.firstScope) this.dropScope(scope);
     }

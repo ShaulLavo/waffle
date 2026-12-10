@@ -278,6 +278,10 @@ export function createVfsDescriptorControl(
       }
       return status !== undefined && status !== SLOT_CLOSED;
     },
+    listSlots: () => {
+      if (client.awaitingAttach()) client.settleAttachSync();
+      return client.listSlots();
+    },
     adoptSlot: (fd) =>
       slotCall((): AdoptedSlot => {
         const description = describeSlot(client, fd);
