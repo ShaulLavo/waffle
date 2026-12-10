@@ -40,6 +40,14 @@ function getSharedWorker(): Worker {
 }
 
 /**
+ * Hold the shared test filesystem Worker for `ms`: a lane attach posted after this call reaches the
+ * kernel only once the hold ends.
+ */
+export function stallTestVfsWorker(ms: number): void {
+  getSharedWorker().postMessage({ type: "stall", ms });
+}
+
+/**
  * Start the shared test filesystem Worker and resolve once it runs. Browsers start a nested Worker
  * on its parent's event loop, so a parent Worker awaits this before its first synchronous call.
  */
