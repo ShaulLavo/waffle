@@ -483,3 +483,20 @@ test("real members bind nonoverlapping stack bounds and the matching stack point
     expect(groups.budget.committed).toBe(0);
   }
 });
+
+test("a link member needs the literal true for cooperative trust", async () => {
+  const prepare = prepareLinkPlan as (source: unknown) => ReturnType<typeof prepareLinkPlan>;
+  for (const cooperative of [1, "true", false, undefined]) {
+    const core = {
+      id: "core",
+      source: pieCore(),
+      cooperative,
+      checkpoint: { module: "env", name: "check" },
+      initializeMemory: [],
+      initialize: [],
+    };
+    await expect(prepare({ core, libraries: [], reserve: "bun_core_alloc" })).rejects.toThrow(
+      "explicit cooperative trust is required",
+    );
+  }
+});

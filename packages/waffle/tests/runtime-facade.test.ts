@@ -630,6 +630,11 @@ test("compiled modules require explicit cooperative trust and ambiguous admissio
   expect(() =>
     register("/false", { adapter: "test", module: emptyModule, cooperative: false }),
   ).toThrow(/cooperative/i);
+  for (const cooperative of [1, "true"]) {
+    expect(() =>
+      register("/truthy", { adapter: "test", module: emptyModule, cooperative }),
+    ).toThrow("Compiled modules require cooperative: true");
+  }
   expect(() =>
     register("/both", { adapter: "test", module: emptyModule, source: bytes, cooperative: true }),
   ).toThrow(/source|module|ambiguous/i);

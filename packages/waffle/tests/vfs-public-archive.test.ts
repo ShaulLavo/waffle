@@ -332,6 +332,21 @@ describe("VFS Phase 1 Public API & Streaming Workspace Archive v1", () => {
       await lf.write(enc.encode("export default 1;\n"));
       await lf.close();
       const sealed = await treeStage.seal();
+      const publishUnchecked = sub.publishTree.bind(sub) as (
+        path: string,
+        tree: typeof sealed,
+        options: unknown,
+      ) => Promise<unknown>;
+      for (const exclusive of [1, "true"]) {
+        await expectErrno(
+          publishUnchecked("pkg-v1", sealed, {
+            operation: "op-tree-truthy",
+            exclusive,
+            durability: "durable",
+          }),
+          Errno.EINVAL,
+        );
+      }
       const pubTree = await sub.publishTree("pkg-v1", sealed, {
         operation: "op-tree-pub",
         exclusive: true,

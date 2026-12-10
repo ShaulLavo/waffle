@@ -316,9 +316,14 @@ function checkedHostPrograms(value: unknown): CommandPrograms {
   return value;
 }
 
+/** The request as it arrives: fields read without a typed check stay `unknown`. */
+type ReceivedSpawnRequest = Omit<OwnerSpawnRequest, "launchData"> & {
+  readonly launchData?: unknown;
+};
+
 /** The requester is untrusted: accept only the documented shape, as a copy the owner owns. */
 export function checkedRequest(raw: unknown): OwnerSpawnRequest {
-  const request = raw as OwnerSpawnRequest;
+  const request = raw as ReceivedSpawnRequest;
   if (!request || typeof request !== "object" || typeof request.executable !== "string")
     throw malformed();
   const exactDescriptors = checkedOptionalBool(request.exactDescriptors);
@@ -362,7 +367,7 @@ export function checkedRequest(raw: unknown): OwnerSpawnRequest {
     ...(request.cgroup === undefined ? {} : { cgroup: request.cgroup }),
     bindings: copiedArray(request.bindings, (binding) => checkedBinding(binding, resources.length)),
     resources,
-    // oxlint-disable-next-line typescript/no-unnecessary-boolean-literal-compare -- The request crossed a message boundary; only the literal `true` enables launch data.
+    // Only the literal `true` enables launch data.
     launchData: request.launchData === true,
     ...(exactDescriptors ? { exactDescriptors: true } : {}),
     ...(observeStart ? { observeStart: true } : {}),
