@@ -1991,6 +1991,7 @@ carry no access mode. An existing directory opened with write intent fails `EISD
 lookup, as Linux's `may_open` refuses it. Plain `path_open` and `path_open_cooperative` refuse
 the write-intent bit with `EINVAL`. On every open call, an existing directory opened with `O_CREAT`
 and without `O_DIRECTORY` fails `EISDIR`, and with `O_EXCL` `EEXIST`, as Linux's `do_open` does.
+Both refusals also apply to a directory reached through a descriptor's name, such as `/dev/fd/N`.
 
 An existing file keeps its mode. A creation through a dangling final symbolic link gives the
 target the requested mode. The open that creates a file gets the access it asked for whatever the
@@ -2016,7 +2017,11 @@ files, directories and links only.
 names, following a final symbolic link, without opening it. `dirfd` must hold
 `RIGHT_PATH_FILESTAT_SET_SIZE`. As Linux's `vfs_truncate`, a directory fails `EISDIR` and any
 other non-regular file `EINVAL`, both before the write permission check, and a size above the
-largest file fails `EFBIG`.
+largest file fails `EFBIG` after it. A name the filesystem does not have is looked up as an open
+looks it up: `/dev/fd/N`, `/proc/self/fd/N` and `/dev/stdin`, `/dev/stdout` and `/dev/stderr`
+name the inode behind descriptor N, checked against that inode's permission rather than the
+descriptor's access mode; `/dev/null` and a terminal fail `EINVAL`, and a synthetic `/etc` file
+`EACCES`.
 
 Preview 1's own `path_open` and `path_create_directory` request `0600` for files and `0700` for
 directories, and the umask applies to them. A program linked without the profile therefore
