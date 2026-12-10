@@ -10,17 +10,17 @@ import {
   type LookupRequest,
   type RuntimeNetworkLookupErrorCode,
   type RuntimeNetworkLookupResult,
-} from "./address.js";
+} from "../address.js";
 import {
   MAX_ADDRESSES,
   orderAddresses,
   type ConnectSource,
   type LookupAddress,
 } from "./address-order.js";
-import { DnsRcode, DnsType, nameQuery, parsedAnswers, responseRcode } from "./dns-message.js";
+import { DnsRcode, DnsType, nameQuery, parsedAnswers, responseRcode } from "../dns-message.js";
 import { sendQueries } from "./dns-send.js";
 import { inetAton, inetNtop, inetPton6, IPV4_BYTES, IPV6_BYTES, mappedIpv6 } from "./inet-text.js";
-import { LookupFamily } from "./net-constants.js";
+import { LookupFamily } from "../net-constants.js";
 
 /** The getaddrinfo(3) `ai_flags` bits, with musl's values. */
 export const LookupHint = {

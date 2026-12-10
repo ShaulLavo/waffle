@@ -92,7 +92,7 @@ starts, new lookups reject with `Error("Runtime is disposed")`, pending ones rej
 once, whatever they had found, and their pending `resolve` calls are aborted. Adapters translate the codes to their own (Bun maps `EAI_NONAME` and
 `EAI_NODATA` to `ENOTFOUND`).
 
-The lookup code, `browser/net/name-lookup.ts`, rewrites the steps of musl 1.2.6's
+The lookup code, `browser/net/lookup/name-lookup.ts`, rewrites the steps of musl 1.2.6's
 `src/network/lookup_name.c` and `lookup_ipliteral.c` in TypeScript; see
 [Runtime name lookup](bun-patches.md#runtime-name-lookup) for the differences.
 

@@ -31,8 +31,8 @@ import {
   type RuntimeNetworkLookupResult,
 } from "./address.js";
 import { snapshotEgress, type NetworkEgress } from "./outbound.js";
-import type { LookupSources } from "./name-lookup.js";
-import { settleGate } from "./lookup-gate.js";
+import type { LookupSources } from "./lookup/name-lookup.js";
+import { settleGate } from "./lookup/lookup-gate.js";
 import type {
   RuntimeNetworkListener,
   RuntimeNetworkListenerHandle,
@@ -328,7 +328,7 @@ export async function createRuntimeNetwork(
     signal: AbortSignal,
   ): Promise<RuntimeNetworkLookupResult[]> =>
     settleGate(signal, closing.signal, async (stop) => {
-      const { lookupName } = await import("./name-lookup.js");
+      const { lookupName } = await import("./lookup/name-lookup.js");
       return lookupName(request, lookupSources(egress), stop);
     });
   const ensureSocketRouter = (): Promise<KernelSocketRouter | undefined> => {

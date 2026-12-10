@@ -5,7 +5,7 @@ import {
   TIMEOUT_MS,
   type DnsClock,
   type DnsExchange,
-} from "../browser/net/dns-send.js";
+} from "../browser/net/lookup/dns-send.js";
 import { query, Rcode, response, RrType } from "./dns-lab.js";
 
 // sendQueries on a clock the test moves: which round sent each query, and what the deadline

@@ -3,7 +3,7 @@
 // forwarder, so a page lookup retries exactly when a guest's `getaddrinfo` would. The forwarder
 // hands a caller the whole answer, which is what the guest's TCP retry after a truncated UDP reply
 // gets, so musl's TCP path has no counterpart here.
-import { DnsRcode, responseRcode } from "./dns-message.js";
+import { DnsRcode, responseRcode } from "../dns-message.js";
 
 /** `options timeout:5 attempts:2`: the synthetic resolv.conf's values, and musl's defaults. */
 export const TIMEOUT_MS = 5000;

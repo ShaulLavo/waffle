@@ -28,9 +28,6 @@ export const DnsType = {
 export type DnsType = (typeof DnsType)[keyof typeof DnsType];
 /** The EDNS pseudo-record (RFC 6891). */
 const TYPE_OPT = 41;
-const TYPE_A = 1;
-const TYPE_CNAME = 5;
-const TYPE_AAAA = 28;
 const IPV4_BYTES = 4;
 const IPV6_BYTES = 16;
 /** The most CNAME hops one answer may hold from the question name, as the relay allows. */
@@ -50,7 +47,6 @@ const HeaderFlag = {
 } as const;
 const OPCODE_SHIFT = 11;
 const OPCODE_MASK = 0xf;
-const RCODE_MASK = 0xf;
 
 /** Byte offsets of the header's 16-bit fields. */
 const Header = {
@@ -418,8 +414,8 @@ function hostName(canonical: readonly number[]): string | undefined {
 }
 
 function addressText(bytes: Uint8Array, type: number): string | undefined {
-  if (type === TYPE_A && bytes.byteLength === IPV4_BYTES) return bytes.join(".");
-  if (type === TYPE_AAAA && bytes.byteLength === IPV6_BYTES) return formatIpv6Bytes(bytes);
+  if (type === DnsType.A && bytes.byteLength === IPV4_BYTES) return bytes.join(".");
+  if (type === DnsType.AAAA && bytes.byteLength === IPV6_BYTES) return formatIpv6Bytes(bytes);
   return undefined;
 }
 
@@ -442,12 +438,12 @@ function readRecord(
     qclass: u16(bytes, fixed + RECORD_CLASS),
     ttl: ttl > TTL_MAX ? 0 : ttl,
   };
-  if (type === TYPE_CNAME) {
+  if (type === DnsType.CNAME) {
     const target = readName(bytes, data);
     if (!target || target.end > next) return undefined;
     return { record: { ...record, target: nameKey(target.canonical) }, next };
   }
-  if (type !== TYPE_A && type !== TYPE_AAAA) return { record, next };
+  if (type !== DnsType.A && type !== DnsType.AAAA) return { record, next };
   const address = addressText(bytes.subarray(data, next), type);
   return address === undefined ? undefined : { record: { ...record, address }, next };
 }
@@ -477,7 +473,9 @@ function followChain(
   let name = question;
   let ttl = TTL_MAX;
   for (;;) {
-    const links = records.filter((record) => record.type === TYPE_CNAME && record.owner === name);
+    const links = records.filter(
+      (record) => record.type === DnsType.CNAME && record.owner === name,
+    );
     const link = links[0];
     if (!link) return { end: name, ttl };
     const target = link.target!;
@@ -507,7 +505,7 @@ export function readAddressAnswers(bytes: Uint8Array): NamedAnswers | undefined 
     return undefined;
   const question = readName(bytes, DNS_HEADER_BYTES)!;
   const type = u16(bytes, question.end);
-  if (type !== TYPE_A && type !== TYPE_AAAA) return undefined;
+  if (type !== DnsType.A && type !== DnsType.AAAA) return undefined;
   if (u16(bytes, question.end + RECORD_CLASS) !== CLASS_IN) return undefined;
   const name = hostName(question.canonical);
   if (!name) return undefined;

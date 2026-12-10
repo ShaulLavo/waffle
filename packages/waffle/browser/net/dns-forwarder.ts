@@ -2,7 +2,7 @@
 // DNS or systemd-resolved's stub. Each query goes to the `resolve` of the egress record its
 // sender held when it sent (UDP) or connected (TCP); without one, the reply is SERVFAIL. A live
 // answer's addresses become name hints of that same record, which a later connect reads. The
-// runtime's own name lookup (name-lookup.ts) asks through `query`, under the same rules.
+// runtime's own name lookup (lookup/name-lookup.ts) asks through `query`, under the same rules.
 // docs/host-abi.md "Name resolution" is the contract.
 import type { DatagramPort } from "./datagram-port.js";
 import {

@@ -9,7 +9,7 @@ import { NetHelper, NetNamespace } from "../browser/net/helper.js";
 import { NetHost } from "../browser/net/host.js";
 import { AGAIN, ERROR } from "../browser/net/protocol.js";
 import { createRing } from "../browser/net/ring.js";
-import { LookupHint } from "../browser/net/name-lookup.js";
+import { LookupHint } from "../browser/net/lookup/name-lookup.js";
 import { answer, CAP, labAddresses, libcZone, RrType } from "./dns-lab.js";
 import { DnsWorld, pageDnsTransport } from "./dns-world.js";
 

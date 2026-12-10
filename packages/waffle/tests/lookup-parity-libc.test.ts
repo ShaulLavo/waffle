@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { RuntimeNetworkLookupError, type RuntimeNetworkLookupResult } from "../index.js";
-import { LookupHint } from "../browser/net/name-lookup.js";
+import { LookupHint } from "../browser/net/lookup/name-lookup.js";
 import type { NetworkEgress } from "../browser/net/outbound.js";
 import { DNS, HOSTS_PATH } from "./dns-cases.js";
 import { CAP } from "./dns-lab.js";
