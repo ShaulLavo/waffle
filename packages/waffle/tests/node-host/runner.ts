@@ -341,30 +341,44 @@ async function independentRuntimes(directory: string, guests: Guests): Promise<s
 }
 
 /**
- * Node has no DOM Worker, so no browser default applies: a runtime that names no filesystem
- * source fails at once with an error that names the option, and leaves the page to the next one.
+ * Expects `options` to be refused with a TypeError that names the remedy. A runtime that starts
+ * is the failure; it is still disposed, and a dispose error is reported beside it.
  */
-/** A runtime this host cannot start refuses with a TypeError that names the remedy. */
-function refusedRuntime(label: string, options: RuntimeOptions, remedy: RegExp): string[] {
+async function refusedRuntime(
+  label: string,
+  options: RuntimeOptions,
+  remedy: RegExp,
+): Promise<string[]> {
+  let runtime: Runtime;
   try {
-    const runtime = createRuntime(options);
-    void runtime.dispose();
-    return [`${label}: the runtime started`];
+    runtime = createRuntime(options);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     if (error instanceof TypeError && remedy.test(message)) return [];
     return [`${label}: ${String(error)}`];
   }
+  const failures = [`${label}: the runtime started`];
+  await runtime
+    .dispose()
+    .catch((error: unknown) => failures.push(`${label}: dispose failed: ${String(error)}`));
+  return failures;
 }
 
+/**
+ * Node has no DOM Worker, so no browser default applies: a runtime that names no filesystem
+ * source, or names one by URL, fails at once with an error that names the option, and leaves
+ * the page to the next one.
+ */
 async function missingWorkerSource(guests: Guests): Promise<string[]> {
   const memory = { storage: "memory" } as const;
-  const failures = refusedRuntime(
-    "missing filesystem source",
-    { filesystem: memory },
-    /fs service.*nodeWorkers\(\)/,
+  const failures = (
+    await refusedRuntime(
+      "missing filesystem source",
+      { filesystem: memory },
+      /fs service.*nodeWorkers\(\)/,
+    )
   ).concat(
-    refusedRuntime(
+    await refusedRuntime(
       "URL filesystem source",
       { filesystem: memory, workers: { fs: "/fs-worker.js" } },
       /start \/fs-worker\.js.*nodeWorkers\(\)/,
