@@ -515,6 +515,24 @@ describe("artifact-level SPDX license closure", () => {
     expect(() => collect()).toThrow(
       /assets\/flamegraph\.js embeds code marked MIT, and no closure component declares MIT/,
     );
+    // A block comment's marker ends at its `*/`, so the text scan finds what the parser would
+    // find in the same comment.
+    for (const comment of [
+      "/* @license GPL-3.0-only */",
+      "/** @license GPL-3.0-only */ export const x = 1;",
+      "/* SPDX-License-Identifier: GPL-3.0-only */",
+    ]) {
+      expect(licenseMarkers("parsed.js", comment)).toEqual(["GPL-3.0-only"]);
+      const text = `${comment}\nconst EMBEDDED_DATA = {{FLAMEGRAPH_DATA}};\n`;
+      writeFileSync(resolve(root, path), text);
+      pin([{ path, sha256: sha256(text) }]);
+      expect(embeddedLicenseMarkers(root, readScriptTemplates(source, "t"))).toEqual([
+        { path, expression: "GPL-3.0-only" },
+      ]);
+      expect(() => collect()).toThrow(
+        /assets\/flamegraph\.js embeds code marked GPL-3\.0-only, and no closure component declares GPL-3\.0-only/,
+      );
+    }
     writeFileSync(resolve(root, path), template);
 
     // Pinned at other bytes, it is refused.

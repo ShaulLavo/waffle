@@ -1649,8 +1649,8 @@ export function readScriptTemplates(sourceRoot: string, packageName: string): Sc
  * The licence markers in every script a package ships. A bundle or an upstream file can carry
  * code copied from a project its manifest never names, such as isomorphic-git's copy of ZenFS's
  * `path.join`; the markers are what such code keeps. A pinned script template is read as plain
- * text, whole, only while its bytes match the pin; every other script must parse. A pin whose file
- * the package does not ship is refused.
+ * text, only while its bytes match the pin, with each block comment's close ending a marker; every
+ * other script must parse. A pin whose file the package does not ship is refused.
  */
 export function embeddedLicenseMarkers(
   packedRoot: string,
@@ -1692,7 +1692,9 @@ function templateMarkers(path: string, bytes: Buffer, pinned: string): string[] 
     pinned,
     `${path} is pinned as a script template at sha256 ${pinned}, but its bytes have sha256 ${actual}`,
   );
-  return commentMarkers(path, [bytes.toString("utf8")]);
+  // A block comment's marker ends at its `*/`, as the parser's comment value does; a line
+  // comment's ends at the newline the marker patterns already stop at.
+  return commentMarkers(path, bytes.toString("utf8").split("*/"));
 }
 
 /** Refuse a shipped script that embeds code under a licence no closure component declares. */

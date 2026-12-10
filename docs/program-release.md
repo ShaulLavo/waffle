@@ -96,12 +96,12 @@ The command:
    only looks like a script, such as CPython's
    `Lib/profiling/sampling/_flamegraph_assets/flamegraph.js` template, in the `scriptTemplates` list
    of its `package-artifacts.json` as `{ "path", "sha256" }`, with the packed path and the SHA-256
-   of its reviewed bytes. The gate then reads that file's whole text for licence markers, but only
-   while its bytes match the pin, and it refuses a pin for a file the package does not ship. A
-   comment names a licence with an `SPDX-License-Identifier:` line, which must hold an SPDX
-   expression, or with an `@license` tag whose value is one. `spdx-expression-parse` recognises the
-   expression against the full SPDX licence list, and the release policy then decides whether each
-   licence is allowed.
+   of its reviewed bytes. The gate then reads that file's whole text for licence markers, with each
+   `*/` ending a marker as it ends a comment, but only while its bytes match the pin, and it refuses
+   a pin for a file the package does not ship. A comment names a licence with an
+   `SPDX-License-Identifier:` line, which must hold an SPDX expression, or with an `@license` tag
+   whose value is one. `spdx-expression-parse` recognises the expression against the full SPDX
+   licence list, and the release policy then decides whether each licence is allowed.
 8. Writes the package tarballs, corresponding-source tarballs, `program-release.json` using schema
    `waffle-program-release/3`, `SHA256SUMS`, and `SOURCE-SHA256SUMS` into `OUT/assets`.
 
