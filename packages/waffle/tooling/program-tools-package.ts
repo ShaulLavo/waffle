@@ -11,6 +11,10 @@ import {
 } from "node:fs";
 import { join, resolve } from "node:path";
 
+/** Repository directory the program tools come from, relative to the repository root. */
+export const programToolsSourceDirectory = "tools";
+/** Package directory prepare copies them into; the package's `files` publishes it. */
+export const programToolsDestination = "tooling/program";
 export const programToolSources = [
   "tar-gz.ts",
   "ci-release-download.ts",
@@ -53,7 +57,7 @@ function canonicalRepository(repository: string): boolean {
 /** Package exact canonical sources, never a second hand-maintained implementation. */
 export function packageProgramTools(root: string): void {
   const repository = resolve(root, "../..");
-  const destination = join(root, "tooling/program");
+  const destination = join(root, programToolsDestination);
   if (resolve(root) !== join(repository, "packages/waffle") || !canonicalRepository(repository)) {
     assert.ok(
       existsSync(join(destination, "program-transformer.json")),
@@ -61,7 +65,7 @@ export function packageProgramTools(root: string): void {
     );
     return;
   }
-  const source = join(repository, "tools");
+  const source = join(repository, programToolsSourceDirectory);
   mkdirSync(destination, { recursive: true });
   for (const file of programToolSources) copyFileSync(join(source, file), join(destination, file));
   const hash = (file: string) =>
