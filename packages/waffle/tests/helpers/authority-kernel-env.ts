@@ -2,7 +2,6 @@ import { LaneKernel } from "../../proc/owner/kernel-lane.js";
 import { VfsEngine } from "../../vfs/engine.js";
 import type { VfsLockManager } from "../../vfs/locks.js";
 import { FsContextTable, PinWordRegistry, slotTableByteLength } from "../../vfs/kernel/index.js";
-import { NO_TASK } from "../../vfs/kernel/task-binding.js";
 import { TmpfsDriver } from "../../vfs/tmpfs.js";
 import { LANE_TOTAL_BYTES, WORD_OWNER_EPOCH } from "../../vfs/transport/lane-layout.js";
 import { LaneSupervisor, VfsGuestClient, VfsKernelDispatcher } from "../../vfs/transport/index.js";

@@ -681,6 +681,13 @@ export class WorkerProcessBroker {
       return false;
     }
   }
+  /**
+   * The transport `pid`'s exec staged its successor into, from staging until the successor
+   * installs or the exec is released. It carries the successor's filesystem identity.
+   */
+  execSuccessor(pid: number): WorkerProcessTransport | undefined {
+    return this.execOwners.get(pid);
+  }
   private ownsExec(transport: WorkerProcessTransport): boolean {
     const owner = this.execOwners.get(transport.pid);
     return !owner || owner === transport;

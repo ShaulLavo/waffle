@@ -30,12 +30,6 @@ export interface ImageRecord {
   readonly exePath?: Uint8Array;
 }
 
-/** A program as an embedder names it to the kernel: the executable it runs and its argv. */
-export interface ProgramRequest {
-  readonly executable: string;
-  readonly argv: readonly string[];
-}
-
 /** The image a spawn or exec asks for: `comm` from the executable's name, `cmdline` from argv. */
 export function requestedImage(executable: string, argv: readonly string[]): ImageRecord {
   const name = utf8Encoder.encode(executable);

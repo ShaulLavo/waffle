@@ -25,6 +25,7 @@ import {
   reviveTaggedCells,
   type TaggedCellsTransfer,
 } from "./control.ts";
+import { OUTCOME_TAG_MASK } from "./directory/admission.ts";
 import { arbiterSelection, SELECTION_LIMIT, selectArbiterExit } from "./directory/arbiter.ts";
 import { START_DIAGNOSTIC_WORDS, diagnosticBytes, diagnosticText } from "./start-diagnostic.ts";
 import {
@@ -247,7 +248,7 @@ export function processOutcome(result: Pick<ProcessExit, "kind" | "code">): Proc
   });
 }
 export function decodeOutcome(encoded: bigint): ProcessExit {
-  const tag = encoded & 3n;
+  const tag = encoded & OUTCOME_TAG_MASK;
   if (tag === 0n) throw new ProcessError(ProcessErrno.SRCH, "outcome incarnation changed");
   if (tag === 2n) {
     return processOutcome({
@@ -271,24 +272,24 @@ function load(word: OutcomeWord): bigint {
   const encoded = atomicsLoad(cells(word), 0);
   if (isInstance(word, OutcomeCell)) word.check();
   // Neither an old pending nor an old started producer may adopt a recycled row.
-  if ((encoded & 3n) === 0n && (encoded & ~OUTCOME_LIVE_FLAGS_MASK) !== running(word))
+  if ((encoded & OUTCOME_TAG_MASK) === 0n && (encoded & ~OUTCOME_LIVE_FLAGS_MASK) !== running(word))
     throw new ProcessError(ProcessErrno.SRCH, "outcome incarnation changed");
   return encoded;
 }
 export function readOutcome(word: OutcomeWord): ProcessExit | null {
   const encoded = load(word);
-  return (encoded & 3n) === 0n ? null : decodeOutcome(encoded);
+  return (encoded & OUTCOME_TAG_MASK) === 0n ? null : decodeOutcome(encoded);
 }
 /** True when the winning outcome is a row-local signaled thread death. */
 export function readOutcomeLocalSignal(word: OutcomeWord): boolean {
   const encoded = load(word);
-  return (encoded & 3n) === 2n && (encoded & SIGNAL_SCOPE_LOCAL) !== 0n;
+  return (encoded & OUTCOME_TAG_MASK) === 2n && (encoded & SIGNAL_SCOPE_LOCAL) !== 0n;
 }
 /** Non-consuming startup observation, independent of exit cleanup and collection. */
 export function startStatus(word: OutcomeWord): number {
   const encoded = load(word);
   if (encoded & STARTED) return 0;
-  if ((encoded & 3n) === 0n) return -ProcessErrno.AGAIN;
+  if ((encoded & OUTCOME_TAG_MASK) === 0n) return -ProcessErrno.AGAIN;
   const result = decodeOutcome(encoded);
   return result.kind === ProcessExitKind.START_FAILED
     ? startFailureErrno(result.error)
@@ -300,7 +301,7 @@ export function startStatus(word: OutcomeWord): number {
 export function markStarted(word: OutcomeWord): boolean {
   for (;;) {
     const previous = load(word);
-    if ((previous & 3n) !== 0n) return false;
+    if ((previous & OUTCOME_TAG_MASK) !== 0n) return false;
     if (previous & STARTED) return true;
     // A result selected before entry wins: it is published now, so the caller's check sees it.
     if (publishSelected(word)) return false;
@@ -328,7 +329,7 @@ function withdrawEntry(word: OutcomeWord, selection: number): void {
   const value = BigIntConstructor(selection);
   for (;;) {
     const current = load(word);
-    if ((current & 3n) !== 0n) return;
+    if ((current & OUTCOME_TAG_MASK) !== 0n) return;
     const observed = atomicsCompareExchange(cells(word), 0, current, value);
     if (isInstance(word, OutcomeCell)) word.check();
     if (observed === current) return;
@@ -385,7 +386,7 @@ function awaitOversized(word: OutcomeWord): bigint {
   const deadline = clock() + OVERSIZED_PUBLICATION_WAIT_MS;
   for (;;) {
     const current = load(word);
-    if ((current & 3n) !== 0n) return current;
+    if ((current & OUTCOME_TAG_MASK) !== 0n) return current;
     if (clock() >= deadline) return publishTerminal(word, ABANDONED_SELECTION_OUTCOME).encoded;
   }
 }
@@ -403,9 +404,9 @@ function publishTerminal(
 ): { readonly encoded: bigint; readonly published: boolean } {
   for (;;) {
     const previous = load(word);
-    if ((previous & 3n) !== 0n) return { encoded: previous, published: false };
+    if ((previous & OUTCOME_TAG_MASK) !== 0n) return { encoded: previous, published: false };
     const started = previous & STARTED;
-    const entered = started !== 0n && (value & 3n) === START_FAILED_TAG;
+    const entered = started !== 0n && (value & OUTCOME_TAG_MASK) === START_FAILED_TAG;
     const encoded = (entered ? ENTERED_FAILURE_OUTCOME : value) | started;
     const observed = atomicsCompareExchange(cells(word), 0, previous, encoded);
     if (isInstance(word, OutcomeCell)) word.check();
@@ -435,7 +436,7 @@ export function selectOutcome(
   const arbiter = arbiterOf(word);
   if (!arbiter) return null;
   const current = load(word);
-  if ((current & 3n) !== 0n) return decodeOutcome(current);
+  if ((current & OUTCOME_TAG_MASK) !== 0n) return decodeOutcome(current);
   const value = terminalValue(result, false);
   const { selection, own } = selectArbiterExit(arbiter, selectionOf(value));
   if (own) return decodeOutcome(value);
@@ -461,7 +462,7 @@ export function claimOutcome(
 ): ProcessExit {
   const value = terminalValue(result, localSignal);
   const current = load(word);
-  if ((current & 3n) !== 0n) return decodeOutcome(current);
+  if ((current & OUTCOME_TAG_MASK) !== 0n) return decodeOutcome(current);
   if (result.kind === ProcessExitKind.START_FAILED && current & STARTED)
     throw new ProcessError(ProcessErrno.INVAL, "startup failure after executable entry");
   const arbiter = arbiterOf(word);
@@ -474,9 +475,9 @@ export function claimOutcome(
   );
   if (!(selection ? selection.own : published)) return decodeOutcome(encoded);
   // This claimant's own start failure lost to entry after all: refuse it as a late one.
-  if ((value & 3n) === START_FAILED_TAG && encoded !== value)
+  if ((value & OUTCOME_TAG_MASK) === START_FAILED_TAG && encoded !== value)
     throw new ProcessError(ProcessErrno.INVAL, "startup failure after executable entry");
-  if ((encoded & 3n) === START_FAILED_TAG) publishDiagnostic(word, diagnostic ?? "");
+  if ((encoded & OUTCOME_TAG_MASK) === START_FAILED_TAG) publishDiagnostic(word, diagnostic ?? "");
   onClaim?.();
   return decodeOutcome(encoded);
 }
@@ -484,7 +485,7 @@ export function claimOutcome(
 function updateLiveWaitEvent(word: OutcomeWord, transform: (previous: bigint) => bigint): boolean {
   for (;;) {
     const previous = load(word);
-    if ((previous & 3n) !== 0n) return false;
+    if ((previous & OUTCOME_TAG_MASK) !== 0n) return false;
     const next = transform(previous);
     if (next === previous) return true;
     const observed = atomicsCompareExchange(cells(word), 0, previous, next);
@@ -515,12 +516,12 @@ export function clearWaitStopEvent(word: OutcomeWord): boolean {
 /** Non-consuming readiness probe for WUNTRACED on a live outcome word. */
 export function hasWaitStopEvent(word: OutcomeWord): boolean {
   const encoded = load(word);
-  return (encoded & 3n) === 0n && (encoded & OUTCOME_STOP_SIG_MASK) !== 0n;
+  return (encoded & OUTCOME_TAG_MASK) === 0n && (encoded & OUTCOME_STOP_SIG_MASK) !== 0n;
 }
 /** Non-consuming readiness probe for WCONTINUED on a live outcome word. */
 export function hasWaitContEvent(word: OutcomeWord): boolean {
   const encoded = load(word);
-  return (encoded & 3n) === 0n && (encoded & OUTCOME_CONT_EVENT) !== 0n;
+  return (encoded & OUTCOME_TAG_MASK) === 0n && (encoded & OUTCOME_CONT_EVENT) !== 0n;
 }
 function tryClaimWaitStop(
   word: OutcomeWord,
@@ -552,7 +553,7 @@ export function peekWaitEvent(word: OutcomeWord, flags: number): ProcessWaitStat
   const checked = checkedWaitFlags(flags);
   if (checked === 0) return null;
   const previous = load(word);
-  if ((previous & 3n) !== 0n) return null;
+  if ((previous & OUTCOME_TAG_MASK) !== 0n) return null;
   if ((checked & WaitFlag.UNTRACED) !== 0) {
     const stopSig = NumberConstructor((previous & OUTCOME_STOP_SIG_MASK) >> OUTCOME_STOP_SIG_SHIFT);
     if (stopSig !== 0) return objectFreeze({ kind: ProcessWaitStateKind.STOPPED, code: stopSig });
@@ -569,7 +570,7 @@ export function claimWaitEvent(word: OutcomeWord, flags: number): ProcessWaitSta
   if (checked === 0) return null;
   for (;;) {
     const previous = load(word);
-    if ((previous & 3n) !== 0n) return null;
+    if ((previous & OUTCOME_TAG_MASK) !== 0n) return null;
     if ((checked & WaitFlag.UNTRACED) !== 0) {
       const claimed = tryClaimWaitStop(word, previous);
       if (claimed) return claimed;

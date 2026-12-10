@@ -1,4 +1,4 @@
-import { PARK_LANE_BYTES, ParkLaneWord } from "../../core/control/park-lane.js";
+import { PARK_LANE_BYTES, parkLaneStopAck, ParkLaneWord } from "../../core/control/park-lane.js";
 import { describeResource } from "../../core/descriptors.js";
 import { RIGHTS_ALL } from "../../core/rights.js";
 import { runTtyOpenPeer, runTtyOpenpt, type TtyAbiHost } from "../../proc/abi/tty.js";
@@ -141,6 +141,8 @@ export interface TtyLanes extends RelayLanes {
   readonly tty: OwnerTtyTransport;
   /** The root's terminal table, which shows each pair's state. */
   readonly terminals: TtyTableView;
+  /** Each image's job-stop acknowledgement word, which its stop quorum reads. */
+  readonly stopAcks: { readonly main: Int32Array; readonly thread: Int32Array };
   /**
    * A pty `lane` (A by default) opens and installs through lane A's transport, unlocked, with
    * neither end its controlling terminal. The process's epoch holds both ends.
@@ -383,6 +385,7 @@ export async function withTtyLanes(run: (lanes: TtyLanes) => Promise<void>): Pro
           owner,
           tty,
           terminals: new TtyTableView(shared.table),
+          stopAcks: { main: parkLaneStopAck(main.park), thread: parkLaneStopAck(thread.park) },
           openPty: (lane = lanes.a) => openLanePty(lane, tty, process.pid),
           reopenSlave: (master) => openLaneSlave(ttyHost(lanes.a, tty, process.pid), master),
           openCtty: () => openLaneCtty(lanes.a, tty, process.pid),

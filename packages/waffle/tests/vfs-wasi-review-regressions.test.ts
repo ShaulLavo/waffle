@@ -23,6 +23,7 @@ import {
   workerProcessPipeRegistry,
   workerProcessTtyTable,
 } from "../proc/worker-client.js";
+import { SignalClaim } from "../proc/signals.js";
 import { allocateTtyTable } from "../proc/tty/table.js";
 import { WorkerPipeHost } from "../proc/worker-pipes.js";
 import { VfsEngine } from "../vfs/engine.js";
@@ -544,6 +545,7 @@ describe("guest spawn and exec take no filesystem lane from the admitted control
         hostOutput: undefined,
         output: (_type, data) => data.length,
         cancellation: new AbortController(),
+        signalClaim: SignalClaim.MAIN,
         allocateShared,
         postMessage() {},
         checkActive() {},

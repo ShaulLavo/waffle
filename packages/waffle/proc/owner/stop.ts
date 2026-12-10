@@ -283,7 +283,7 @@ function runStateOf(root: OwnerRoot, logicalPid: number): RunState {
  * The only writer of the anchor row's run-state word, which `/proc` reads. Every owner turn that
  * changes the run state of `logicalPid` calls it once that change is recorded.
  */
-export function publishRunState(root: OwnerRoot, logicalPid: number): void {
+function publishRunState(root: OwnerRoot, logicalPid: number): void {
   const anchor = findRetainedAnchor(root.directory, logicalPid);
   if (!anchor) return;
   try {

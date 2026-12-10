@@ -33,6 +33,7 @@ import {
   swapGlobalWorker,
   useGlobalWorkerRestore,
 } from "./helpers/test-worker.js";
+import { SignalClaim } from "../proc/signals.js";
 
 useGlobalWorkerRestore(afterEach);
 
@@ -161,6 +162,7 @@ for (const mode of [
     let parent!: WorkerProcessClient;
     const client = () =>
       new WorkerProcessClient({
+        signalClaim: SignalClaim.MAIN,
         transport: root,
         descriptors,
         codec: {

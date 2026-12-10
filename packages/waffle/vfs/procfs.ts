@@ -26,7 +26,7 @@ import {
   DriverKind,
 } from "./types.js";
 import { NodeKinds } from "../core/node-kinds.js";
-import type { ProcState } from "../proc/procfs-rows.js";
+import type { ProcState } from "../proc/directory/procfs-rows.js";
 
 const utf8Encoder = new TextEncoder();
 
@@ -98,6 +98,8 @@ interface ProcBinding {
 
 /** The files a zombie keeps; its image, descriptors and directories are gone. */
 const ZOMBIE_TAGS: ReadonlySet<ProcTag> = new Set(["dir", "status"]);
+/** What a zombie's other files render once its image is gone. */
+const EMPTY = new Uint8Array(0);
 
 /** Bijective stateless packing of (pid, fd, tag) into an InodeId (zero map growth). */
 function encodeProcIno(pid: number, tag: ProcTag, fd: number): InodeId {
@@ -199,7 +201,10 @@ export class ProcfsDriver implements FilesystemDriver {
   async renderFile(_context: CallerContext, inode: InodeId): Promise<Uint8Array> {
     const binding = this.requireBinding(inode);
     // An open file whose process was reaped reads ESRCH, as Linux's proc_single_show does.
-    const proc = this.requireProcess(binding, Errno.ESRCH);
+    const proc = this.hooks.getProcess(binding.pid);
+    if (!proc) throw new VfsErrnoError(Errno.ESRCH, "Process does not exist");
+    // A file opened before the exit reads empty, as Linux's cmdline does once the image is gone.
+    if (proc.zombie && !ZOMBIE_TAGS.has(binding.tag)) return EMPTY;
     return this.materializeFile(proc, binding.tag);
   }
 
@@ -215,7 +220,8 @@ export class ProcfsDriver implements FilesystemDriver {
       }));
     }
     const binding = this.requireBinding(inode);
-    const proc = this.requireProcess(binding, Errno.ESRCH);
+    // Linux's proc_pident_readdir fails ENOENT once the task is gone; only reads give ESRCH.
+    const proc = this.requireProcess(binding, Errno.ENOENT);
     if (binding.tag === "dir") {
       return this.dirCursors.readPage(inode, cursor, limit, () => ({
         entries: this.snapshotPidEntries(proc),

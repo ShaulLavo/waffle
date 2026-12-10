@@ -189,11 +189,14 @@ and window size behave as in the lane that opened it, and `fstat` of one opened 
 names that device. A blocked read ends when the process does. A thread other than the main one
 takes no catchable signal: its blocked read keeps waiting through one, which stays pending for the
 main thread, and only a fatal signal, a stop or a continue reaches its wait. A handled continue
-wakes it to wait again rather than failing it with `EINTR`. The process's last slot of the endpoint decides when the hold goes. The lane that closes
-that slot releases it when it installed it; otherwise, or when that lane goes before reading its
-close reply, the kernel tells the page, which hands the release to the owner. The epoch's end
-releases every hold it kept, so a release that arrives after it does nothing. An exec moves the
-holds of the endpoints it carries to its successor. Exec and spawn refuse a relayed synthetic file or terminal with `ENOTSUP`.
+wakes it to wait again rather than failing it with `EINTR`. In a background job it counts SIGTTIN
+and SIGTTOU as blocked, as a Linux thread that blocks them does: its read of the controlling
+terminal fails with `EIO` and its write goes through. The process's last slot of the endpoint
+decides when the hold goes. The lane that closes that slot releases it when it installed it;
+otherwise, or when that lane goes before reading its close reply, the kernel tells the page,
+which hands the release to the owner. The epoch's end releases every hold it kept, so a release
+that arrives after it does nothing. An exec moves the holds of the endpoints it carries to its
+successor. Exec and spawn refuse a relayed synthetic file or terminal with `ENOTSUP`.
 
 If the kernel cannot release a reference it holds, because the page no longer serves the pipe or
 the relay failed to load, the page reports it as a runtime error. A lost filesystem kernel ends
@@ -244,28 +247,35 @@ the process's row. The state is one of:
 | State | Meaning |
 | --- | --- |
 | `R (running)` | The process is running. |
-| `S (sleeping)` | A stop signal is being delivered, or a fork is waiting for its child. |
+| `S (sleeping)` | A job-control stop is pending: the process is stopping but not every thread has stopped yet. |
 | `T (stopped)` | Every thread of the process has stopped for a job-control signal. |
 | `Z (zombie)` | The process has exited and its parent has not reaped it yet. |
 
 A process blocked in `read`, `poll` or another wait shows `R`, where Linux shows `S`: the owner
 publishes a state only when it changes the process, not on every blocking call. A zombie's
-directory holds only `status`, which keeps its name and ids until its parent reaps it.
+directory holds only `status`, which keeps its name and ids until its parent reaps it. A
+`cmdline` opened before the exit reads empty from then on, as Linux's does once the image is gone.
 
 A pid is never reused, so each `/proc/<pid>` entry belongs to one process for its whole life,
-across `exec`. A file opened before the process is reaped fails a new render with `ESRCH`, and
-looking up the path of a reaped pid fails with `ENOENT`. Across an `exec`, `/proc` keeps showing
-the old program until the new image binds its context. A render captures the row, builds the
-file and checks that the row did not change meanwhile; if it did, it renders once more from a
-fresh capture, so a render never mixes two states of the process.
+across `exec`. A file opened before the process is reaped fails a new render with `ESRCH`; looking
+up the path of a reaped pid, or listing a directory already open, fails with `ENOENT`. Across an
+`exec`, `/proc` keeps showing the old program until the new image binds its context. A render
+captures the row, builds the file and checks that the row did not change meanwhile; if it did, it
+renders once more from a fresh capture, so a render never mixes two states of the process.
 
-An open `/proc` file keeps one render, as Linux's `seq_file` does. A read at offset 0 renders the
-whole file, and every later read of that open file, ranged or not, serves the same bytes until
-the next read at offset 0. A shell
-reading `status` a byte at a time therefore sees one state of the process, even if the process
-stops or execs meanwhile. A duplicated or inherited descriptor shares the open file and its
-render. To see the process again, seek back to 0 or open the file again. Once the process is
-reaped, the open file still finishes the render it holds; a new render fails with `ESRCH`.
+An open `/proc` file keeps one render, like Linux's `seq_file`. A read at offset 0 renders the
+whole file, and every later read of that open file, ranged or not, serves the same bytes until the
+next read at offset 0. A shell reading `status` a byte at a time therefore sees one state of the
+process, even if the process stops or execs meanwhile. A duplicated or inherited descriptor shares
+the open file and its render. To see the process again, seek back to 0 or open the file again.
+Once the process is reaped, the open file still finishes the render it holds; a new render fails
+with `ESRCH`.
+
+Random access differs from Linux on purpose. Linux renders again when `lseek` or `pread` moves to
+an offset other than where the last read stopped; Waffle serves the kept render for every offset
+but 0. Sequential readers, including `pread` at increasing offsets, see the same bytes either way.
+The single rule keeps every non-zero offset of one open file consistent with the others and needs
+no read position beside the file offset.
 
 A spawn or exec records the program it asked for before the new pid becomes visible, so `/proc`
 never shows a process without a name:
@@ -290,7 +300,10 @@ read-only, and no request a guest can send changes another process's record or i
 An embedder that runs its own guest as a root names that program with
 `adoptRuntimeRoot(transport, { program: { executable, argv } })`. The children the root forks
 then show that name and argv until they exec. A root that runs no guest of its own, such as a
-command root, names none.
+command root, names none. `executable` must be a string and `argv` an array of strings, none
+holding a NUL byte; otherwise the adoption fails with `EINVAL` before anything is admitted. The
+name takes effect only when the adoption completes, so a failed adoption leaves no name behind, and
+a process that already runs a program keeps its own.
 
 `cmdline` keeps at most 4,096 bytes, as Linux did before 4.2. A longer argv is cut there, so
 `ps` shows the first 4,096 bytes and `pgrep -f` cannot match text past that point. The program

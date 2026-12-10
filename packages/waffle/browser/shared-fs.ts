@@ -84,7 +84,7 @@ import {
 } from "../vfs/types.js";
 import { consentToRelease, releaseTimeout, timeoutOption } from "../vfs/ownership/takeover.js";
 import { VfsOwnerLostError } from "../vfs/transport/lane-layout.js";
-import type { ImageRecord, ProgramRequest } from "../vfs/kernel/image-record.js";
+import type { ImageRecord } from "../vfs/kernel/image-record.js";
 import { createPageOpfsIo, type PageOpfsIo } from "../vfs/worker/opfs-io-host.js";
 import { VfsWorkerHostClient, type KernelEndpointServer } from "../vfs/worker/host-client.js";
 import {
@@ -853,21 +853,27 @@ export class SharedFilesystem {
   }
 
   /**
-   * Map or drop a process root's directory for `/proc`. The buffer stays referenced here until
-   * the kernel acknowledges dropping it, so its charge outlives the kernel's alias.
+   * Map or drop a process root's directory for `/proc`. A drop resolves once the kernel no longer
+   * maps the buffer: it acknowledged the drop, or its exit is proven. Until then the buffer stays
+   * referenced here. An embedder `workers.fs` Worker reaches it, so it is exposed as it is posted.
    */
-  setProcessDirectory(root: number, directory: SharedArrayBuffer | null): void {
-    if (this.disposed) return;
-    if (directory) this.processDirectories.set(root, directory);
+  setProcessDirectory(root: number, directory: SharedArrayBuffer | null): Promise<void> {
+    const exited = this.kernelRetirement.promise;
+    if (this.disposed) return directory ? Promise.resolve() : exited;
+    if (directory) {
+      this.processDirectories.set(root, directory);
+      if (this.embedderKernel) this.reservations?.expose(directory);
+    }
     const dropped = directory ? undefined : this.processDirectories.get(root);
-    // A kernel that never acknowledges keeps the buffer held: the kernel may still map it.
-    void this.host.setProcessDirectory(root, directory).then(
-      () => {
-        if (dropped && this.processDirectories.get(root) === dropped)
-          this.processDirectories.delete(root);
-      },
-      () => {},
+    // A kernel that fails to answer may still map the buffer: only its proven exit settles it.
+    const answered = this.host.setProcessDirectory(root, directory).then(
+      () => undefined,
+      () => exited,
     );
+    return Promise.race([answered, exited]).then(() => {
+      if (dropped && this.processDirectories.get(root) === dropped)
+        this.processDirectories.delete(root);
+    });
   }
 
   setTtyTable(context: number, buffer: SharedArrayBuffer | null): void {
@@ -882,12 +888,12 @@ export class SharedFilesystem {
   initProcessCwd(
     identity: VfsIdentity,
     cwd: string,
-    program?: ProgramRequest,
+    image?: ImageRecord,
   ): Promise<{ readonly commit: () => Promise<void>; readonly rollback: () => Promise<void> }> {
     if (this.disposed || isVfsIdentityRevoked(identity)) {
       return Promise.reject(new FilesystemError(11, "Filesystem is revoked or disposed"));
     }
-    return initProcessCwdOnHost(this.host, identity, cwd, () => this.disposed, program);
+    return initProcessCwdOnHost(this.host, identity, cwd, () => this.disposed, image);
   }
 
   /**

@@ -246,6 +246,20 @@ export class ProcessImages {
   });
   readonly #lifetimes: HeldLifetimes;
 
+  /**
+   * The fs kernel maps root `transport`'s process directory for `/proc`: one more mapper of it,
+   * until the drop the returned function is given settles, so a command root's refund waits for
+   * the kernel too. A drop that never settles keeps the directory charged.
+   */
+  kernelMapsDirectory(transport: WorkerProcessTransport): (dropped: Promise<void>) => void {
+    const directory = workerProcessDirectoryId(transport);
+    const token = {};
+    this.#directories.mapped(directory, token);
+    return (dropped) => {
+      void dropped.then(() => this.#directories.stopped(directory, token, true));
+    };
+  }
+
   allocateLifetime(directory: SharedArrayBuffer, pid: number): SharedArrayBuffer {
     return this.#lifetimes.allocate(directory, pid);
   }
@@ -1018,7 +1032,8 @@ export class ProcessImages {
       child.generation,
       [
         parkAttachment(park, (view) => this.owners.signals.registerPark(context.pid, view)),
-        waitAttachment(park.sab, () => undefined, report),
+        // The image's shared memory, which a revocation's waker notifies: its group's today.
+        waitAttachment(park.sab, () => child.group?.group.buffer(), report),
         socketAttachment(this.socketLanes, () => {
           child.socketLane = this.socketLanes.prepare(options, transport, filesystem);
           return child.socketLane;

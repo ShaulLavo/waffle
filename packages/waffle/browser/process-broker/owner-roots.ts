@@ -122,6 +122,13 @@ export interface OwnerRootsHost {
   ): void;
   /** Transport for `pid`, if admitted. */
   transportFor(pid: number): WorkerProcessTransport | undefined;
+  /**
+   * The fs kernel maps root `transport`'s process directory for `/proc` from now on: one more
+   * mapper of it, until the drop the returned function is given settles.
+   */
+  kernelMapsDirectory(transport: WorkerProcessTransport): (dropped: Promise<void>) => void;
+  /** The transport `pid`'s pending exec staged its successor into. */
+  execSuccessorFor(pid: number): WorkerProcessTransport | undefined;
   /** Revoke host resources and wake waiters for a fatally signaled process. */
   revokeFatal(pid: number, directoryId: string): void;
   /** Broker socket-lane manager for Phase 1 fork fence/resume synchronization (I7). */
@@ -145,6 +152,8 @@ export class OwnerRoots {
       readonly key: number;
       readonly template: FilesystemIdentity;
       readonly transport: WorkerProcessTransport;
+      /** Settles the kernel's `/proc` mapping of the root's directory with its drop. */
+      readonly procfsDropped: (dropped: Promise<void>) => void;
     }
   >();
   private readonly rootKeyToPid = new Map<number, number>();
@@ -359,8 +368,11 @@ export class OwnerRoots {
     if (!transport) throw new ProcessError(ProcessErrno.SRCH, "exec process is gone");
     const root = this.roots.get(workerProcessState(transport).rootPid);
     if (!root) throw new ProcessError(ProcessErrno.SRCH, "process owner root is retired");
-    // The exec staged its successor's identity into the transport.
-    const successor = filesystemIdentity(transport).contextKey;
+    // The bound transport is still the source's until the successor installs after this commit;
+    // the exec staged the successor's identity into its own transport.
+    const staged = this.broker.execSuccessorFor(pid);
+    if (!staged) throw new ProcessError(ProcessErrno.SRCH, "exec successor is gone");
+    const successor = filesystemIdentity(staged).contextKey;
     const fatal = await this.host.commitExec(root.key, transport.slot, pid, generation, successor);
     if (fatal) this.broker.revokeFatal(pid, workerProcessDirectoryId(transport));
     return fatal;
@@ -532,6 +544,19 @@ export class OwnerRoots {
     return area;
   }
 
+  /** Post root `key`'s directory to the fs kernel's `/proc`, counted as one more mapper of it. */
+  private mapProcfsDirectory(
+    key: number,
+    transport: WorkerProcessTransport,
+  ): (dropped: Promise<void>) => void {
+    const filesystem = this.broker.options.filesystem;
+    if (!filesystem.setProcessDirectory) return () => {};
+    const procfsDropped = this.broker.kernelMapsDirectory(transport);
+    // Only the drop's settlement matters: a failed map is a kernel failure the drop waits out.
+    void filesystem.setProcessDirectory(key, transport.directory).catch(() => {});
+    return procfsDropped;
+  }
+
   registerRoot(transport: WorkerProcessTransport): void {
     const template = filesystemIdentity(transport);
     const data = transport.data as { readonly ttyTable?: { readonly buffer: SharedArrayBuffer } };
@@ -539,8 +564,8 @@ export class OwnerRoots {
       this.broker.options.filesystem.setTtyTable?.(template.contextKey, data.ttyTable.buffer);
     }
     const key = this.host.registerRoot(transport, template);
-    this.broker.options.filesystem.setProcessDirectory?.(key, transport.directory);
-    this.roots.set(transport.pid, { key, template, transport });
+    const procfsDropped = this.mapProcfsDirectory(key, transport);
+    this.roots.set(transport.pid, { key, template, transport, procfsDropped });
     this.rootKeyToPid.set(key, transport.pid);
     this.templates.set(key, template);
   }
@@ -710,7 +735,8 @@ export class OwnerRoots {
       if (ownerRoot === root.key) this.ttyTransferRoots.delete(transferId);
     }
     this.broker.options.filesystem.setTtyTable?.(root.template.contextKey, null);
-    this.broker.options.filesystem.setProcessDirectory?.(root.key, null);
+    const drop = this.broker.options.filesystem.setProcessDirectory?.(root.key, null);
+    if (drop) root.procfsDropped(drop);
     this.receipts.forgetRoot(root.key);
     try {
       if (image) this.host.retireImage(image.key);

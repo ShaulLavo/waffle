@@ -1,5 +1,5 @@
 import { BrowserProcessBroker } from "../browser/process-broker.js";
-import type { ProcessFilesystem } from "../browser/process-broker/contracts.js";
+import type { ProcessFilesystem, ProgramRequest } from "../browser/process-broker/contracts.js";
 import { SharedFilesystem } from "../browser/shared-fs.js";
 import type { RuntimeWorkerRequest } from "../browser/worker.js";
 import { DescriptorTable, type Resource } from "../core/descriptors.js";
@@ -22,7 +22,6 @@ import {
   type WorkerProcessTransport,
 } from "../proc/worker-client.js";
 import type { VfsEngine } from "../vfs/engine.js";
-import type { ProgramRequest } from "../vfs/kernel/image-record.js";
 import type { FsContextTable } from "../vfs/kernel/process-table.js";
 import type { VfsConnection, VfsIdentity } from "../vfs/runtime-bridge.js";
 import { VfsGuestClient } from "../vfs/transport/guest-client.js";
@@ -33,6 +32,8 @@ import { hookKernelRequests, kernelWorkerClass } from "./fixtures/runtime-kernel
 import { testReservations } from "./fixtures/shared-memory-platform.js";
 import { swapGlobalWorker } from "./helpers/global-worker.js";
 import { inProcessOwner } from "./owner-page-helpers.js";
+import { SignalClaim } from "../proc/signals.js";
+import { mainImageOwner } from "./fixtures/image-owner.js";
 
 const moduleBytes = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 5, 4, 1, 1, 1, 1]);
 const guestModule = new WebAssembly.Module(moduleBytes);
@@ -231,6 +232,7 @@ export async function ownerVfsFixture(options: OwnerVfsOptions = {}) {
     ...(options.rootProgram ? { program: options.rootProgram } : {}),
   });
   const rootClient = new WorkerProcessClient({
+    signalClaim: SignalClaim.MAIN,
     transport: root,
     descriptors: new DescriptorTable(),
     codec: describing(),
@@ -281,7 +283,7 @@ export async function ownerVfsFixture(options: OwnerVfsOptions = {}) {
       postMessage: (message) => notices.push([message, pid]),
       registerRevocation: () => () => {},
       describeSpawn: () => ({ codec: describing() }),
-      ...(worker.request.processOwner ? { processOwner: worker.request.processOwner } : {}),
+      ...mainImageOwner(worker.request.processOwner),
     });
     const unwound = () => worker.emit({ type: "exit", code: 137, signal: 9, sleep: "atomics" });
     return { pid, worker, transport, identity, lane, descriptors, client, unwound };

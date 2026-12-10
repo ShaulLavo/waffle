@@ -8,6 +8,7 @@ import type { ProcessService } from "../proc/abi.js";
 import type { ProcessContext } from "../proc/types.js";
 import { createOwnerCommits } from "./owner-harness.js";
 import { isolatedProcess } from "./fixtures/isolated-process.js";
+import { SignalClaim } from "../proc/signals.js";
 
 const isolated = await isolatedProcess();
 const Atomics = isolated.atomics;
@@ -251,6 +252,7 @@ test("a reused process slot rejects stale startup read, mark and claim without a
     discard() {},
   };
   const parent = new WorkerProcessClient({
+    signalClaim: SignalClaim.MAIN,
     transport: root,
     descriptors,
     codec,
@@ -441,6 +443,7 @@ for (const adapter of ["worker", "supervisor"] as const)
         discard() {},
       };
       const parent = new WorkerProcessClient({
+        signalClaim: SignalClaim.MAIN,
         transport,
         descriptors,
         codec,

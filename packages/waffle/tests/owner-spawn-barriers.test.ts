@@ -33,6 +33,7 @@ import {
 import { WorkerPipeHost } from "../proc/worker-pipes.js";
 import { createOwnerHarness } from "./owner-harness.js";
 import { publishRaw } from "./owner-page-helpers.js";
+import { SignalClaim } from "../proc/signals.js";
 
 const module = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
 const WRITE = 1n << 6n;
@@ -159,6 +160,7 @@ function fixture(
   const descriptors = new DescriptorTable();
   const rootChannel = owner.channel(root);
   const client = new WorkerProcessClient({
+    signalClaim: SignalClaim.MAIN,
     transport: root,
     descriptors,
     codec: pipes.codec(),
@@ -197,6 +199,7 @@ function fixture(
       const sourceDescriptors = new DescriptorTable();
       cleanups.push(() => sourceDescriptors.dispose());
       const source = new WorkerProcessClient({
+        signalClaim: SignalClaim.MAIN,
         transport,
         descriptors: sourceDescriptors,
         codec,
@@ -382,6 +385,7 @@ test("concurrent page spawns over one owner lane, from two clients, queue instea
   const descriptors = new DescriptorTable();
   cleanups.push(() => descriptors.dispose());
   const second = new WorkerProcessClient({
+    signalClaim: SignalClaim.MAIN,
     transport: f.root,
     descriptors,
     codec: f.codec,

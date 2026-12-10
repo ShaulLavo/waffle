@@ -115,6 +115,7 @@ import type { OwnerLaunchPayload, OwnerSpawnLaunchPayload } from "../proc/owner/
 import { ProcessABI, ProcessSignalExit, type OwnerSpawnTicket } from "../proc/abi.js";
 import type { ProcessOwnerHost } from "../browser/process-broker/process-owner.js";
 import type { RuntimeChild } from "../browser/process-broker/image-records.js";
+import { mainImageOwner } from "./fixtures/image-owner.js";
 
 const module = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
 const request = (overrides: Partial<ExecRequest> = {}): ExecRequest => ({
@@ -403,7 +404,7 @@ async function fixture(
       codec: host.codec(),
       postMessage: (message) => notices.push(message),
       registerRevocation: () => () => {},
-      ...(processOwner ? { processOwner } : {}),
+      ...mainImageOwner(processOwner),
       prepareExec() {
         // The page stages the successor's filesystem; the guest adds only its own entries.
         return {

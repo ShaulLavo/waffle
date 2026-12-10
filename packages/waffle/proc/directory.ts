@@ -49,6 +49,7 @@ import {
   idleDirectoryAdmission,
   commitDirectoryAdmission,
   type DirectoryStampUnit,
+  ProcessKindWord,
 } from "./directory/admission.js";
 import {
   type DirectoryHandle,
@@ -571,7 +572,11 @@ function populateProcessRow(
   atomicsStore(raw, ProcessRow.JOB_SLOT, packedControl(pid, jobSlot));
   atomicsStore(raw, PROCESS_ID, packedControl(pid, processIdentity.pid));
   atomicsStore(raw, PROCESS_PARENT, packedControl(pid, processIdentity.parentPid));
-  atomicsStore(raw, PROCESS_KIND, packedControl(pid, kind === "thread" ? 1 : 0));
+  atomicsStore(
+    raw,
+    PROCESS_KIND,
+    packedControl(pid, kind === "thread" ? ProcessKindWord.THREAD : ProcessKindWord.LEADER),
+  );
   atomicsStore(raw, IMAGE_ADMISSION, packedControl(pid, 1));
   atomicsStore(raw, PROCESS_PGID, packedControl(pid, membership.pgid));
   atomicsStore(raw, PROCESS_SID, packedControl(pid, membership.sid));

@@ -1,26 +1,18 @@
 import { afterEach, expect, test } from "bun:test";
 import { RunState } from "../proc/directory/admission.js";
 import { encodeBytePath } from "../vfs/bytes.js";
-import type { VfsEngine } from "../vfs/engine.js";
 import { Errno } from "../vfs/errno.js";
 import { requestedImage } from "../vfs/kernel/image-record.js";
 import { CanonicalOfd, OfdResourceKind } from "../vfs/kernel/ofd.js";
-import type { FsContextTable } from "../vfs/kernel/process-table.js";
 import { ProcfsSource, type ProcIdentity } from "../vfs/kernel/procfs-source.js";
+import type { VfsOpenFile } from "../vfs/ofd.js";
 import { ROOT_CALLER, type CallerContext } from "../vfs/types.js";
-import { VfsKernelWorkerHost } from "../vfs/worker/kernel-worker.js";
-import type { KernelWorkerRequest, KernelWorkerResponse } from "../vfs/worker/protocol.js";
 import { procRows } from "./fixtures/proc-rows.js";
+import { procfsKernelHost, type KernelRequestBody } from "./helpers/procfs-kernel.js";
 
 // `/proc` renders from the process owner's rows: a row says which process a pid is, what state
 // it is in and which filesystem context runs its image. These tests write the rows the way the
 // owner does and read `/proc` through the filesystem kernel.
-
-type Body = KernelWorkerRequest extends infer R
-  ? R extends { readonly id: number }
-    ? Omit<R, "id">
-    : never
-  : never;
 
 const ROOT = 1;
 const CHILD = 11;
@@ -36,23 +28,7 @@ afterEach(async () => {
 
 /** A kernel whose `/proc` maps one root's rows, with contexts for the root and two images. */
 async function kernel() {
-  const host = new VfsKernelWorkerHost();
-  let next = 1;
-  const call = async (body: Body): Promise<KernelWorkerResponse> =>
-    (await host.handleRequest({ ...body, id: next++ } as KernelWorkerRequest)).response;
-  const init = await call({
-    type: "init",
-    config: {
-      mounts: [
-        { at: "/", type: "tmpfs", rootMode: 0o755 },
-        { at: "/proc", type: "procfs", createMountPoint: true },
-      ],
-    },
-  });
-  expect(init.ok).toBe(true);
-  cleanup.push(() => host.handleRequest({ id: 0, type: "dispose" }));
-  const table = Reflect.get(host, "processTable") as FsContextTable;
-  const engine = Reflect.get(host, "engine") as VfsEngine;
+  const { host, call, table, engine } = await procfsKernelHost(cleanup);
   table.createProcess({ context: ROOT, caller: CALLER, image: requestedImage("/bin/sh", ["sh"]) });
   for (const [context, name] of [
     [FIRST, "first"],
@@ -74,13 +50,19 @@ async function kernel() {
     if (!response.ok) throw new Error(response.message);
     return decoder.decode(response.result as Uint8Array);
   };
-  const errno = async (body: Body) => {
+  const errno = async (body: KernelRequestBody) => {
     const response = await call(body);
     return response.ok ? undefined : response.errno;
   };
   const open = (path: string) =>
     engine.openPath(encodeBytePath(path), { access: "read" }, ROOT_CALLER);
-  return { host, table, call, rows, child, text, errno, open };
+  /** Reads an open directory's first page straight from its driver, past the engine's checks. */
+  const listOpen = async (directory: VfsOpenFile) => {
+    const mount = engine.wasiOpsHost().getMount(directory.mountId);
+    if (!mount) throw new Error("no mount");
+    return mount.driver.readDirectory(ROOT_CALLER, directory.inode, {}, 1);
+  };
+  return { host, table, call, rows, child, text, errno, open, listOpen, engine };
 }
 
 /** `State:` from a `status` file. */
@@ -328,4 +310,37 @@ test("a reaped process's open file finishes its render, and a new render fails E
   expect(decoder.decode(head) + (await readByteAtATime(file))).toBe(before);
   await file.seek(0n, "start");
   await expect(file.read(new Uint8Array(8))).rejects.toMatchObject({ errno: Errno.ESRCH });
+});
+
+test("a root dropped while the row reader first loads stays dropped", async () => {
+  const k = await kernel();
+  const source = new ProcfsSource(k.table);
+  const mapped = source.setDirectory(ROOT, k.rows.directory);
+  await source.setDirectory(ROOT, null);
+  await mapped;
+  expect(source.listPids()).toEqual([]);
+  expect(source.getProcess(CHILD)).toBeUndefined();
+});
+
+test("an open cmdline reads empty once its process is a zombie", async () => {
+  const k = await kernel();
+  const file = await k.open(`/proc/${CHILD}/cmdline`);
+  cleanup.push(() => file.close());
+  expect(await file.read(new Uint8Array(64), { offset: 0n })).toBeGreaterThan(0);
+  k.rows.exit(k.child);
+  expect(await file.read(new Uint8Array(64), { offset: 0n })).toBe(0);
+});
+
+test("listing a pid directory after its process is reaped fails ENOENT, as Linux's readdir does", async () => {
+  const k = await kernel();
+  const directory = await k.engine.openPath(
+    encodeBytePath(`/proc/${CHILD}`),
+    { access: "read", directory: true },
+    ROOT_CALLER,
+  );
+  cleanup.push(() => directory.close());
+  expect((await k.listOpen(directory)).entries.length).toBe(1);
+  k.rows.exit(k.child);
+  k.rows.reap(k.child);
+  await expect(k.listOpen(directory)).rejects.toMatchObject({ errno: Errno.ENOENT });
 });
