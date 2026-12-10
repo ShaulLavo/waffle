@@ -2385,7 +2385,8 @@ it is full, a nonblocking send returns `EAGAIN`, a blocking send waits (honoring
 cancellation and signals, which leave nothing committed), and the socket is not writable. A send
 goes where it was addressed when the call started: a `connect` while it waits changes only later
 calls. Raising `SO_SNDBUF` so that more fits wakes waiting senders and `POLLOUT` waiters; a change that adds no room wakes nobody. Queued
-datagrams go to `trySend` in order while it returns `true`, then wait for `writable()`. Received
+datagrams go to `trySend` in order while it returns `true`, then wait for `writable()`. None
+exceeds its destination's limit: 65,507 bytes to an IPv4 or IPv4-mapped peer, 65,527 to IPv6. Received
 datagrams are handed over synchronously and queued whole or dropped whole under the receive
 limits above; a connected socket drops those from any other peer.
 

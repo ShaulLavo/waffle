@@ -48,7 +48,7 @@ use crate::token::Claims;
 use crate::websocket::RELAY_CLOSE_BASE;
 
 use super::leases::{self, Leases};
-use super::wire::{self, Family, MAX_PAYLOAD_BYTES};
+use super::wire::{self, Family};
 
 /// Inbound frames one association holds for its client, by count and by bytes, the frame being
 /// written included. Each frame is charged the buffer it is built in. Past either bound, a
@@ -431,7 +431,9 @@ async fn inbound<P: PeerSocket>(
             Err(_) => return TARGET_RESET,
         };
         let from = canonical(from);
-        if length > MAX_PAYLOAD_BYTES || !lock(leases).live(from, Instant::now()) {
+        // No UDP socket delivers more than its peer family's maximum; the length check only keeps
+        // the frame within what the client accepts, so it shares the unleased count.
+        if length > wire::max_payload(from.ip()) || !lock(leases).live(from, Instant::now()) {
             tallies.one(|tally| &tally.unleased);
             continue;
         }

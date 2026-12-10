@@ -9,6 +9,8 @@ import { trackSocket, type CloseResult } from "./websocket.ts";
 /** The route's message cap in both directions. */
 export const UDP_MAX_MESSAGE = 66056;
 export const UDP_MAX_PAYLOAD = 65527;
+/** The largest payload to or from an IPv4 peer: IPv4's length also counts its 20-byte header. */
+export const UDP_MAX_IPV4_PAYLOAD = 65507;
 export const UDP_MAX_NAME = 253;
 const DATAGRAM = 0;
 const FAMILY = { 4: 4, 6: 6 } as const;
