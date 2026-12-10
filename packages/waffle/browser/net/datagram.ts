@@ -171,6 +171,11 @@ export class DatagramSocket implements DatagramReceiver, EgressLinkHost {
     return this.endpoint.sndBuf;
   }
 
+  /** Whether `SO_SNDBUF` growing from `previous` gives a parked or polling sender usable room. */
+  sendRoomGrew(previous: number): boolean {
+    return this.link?.grewFrom(previous) ?? false;
+  }
+
   received(from: PeerAddr, bytes: Uint8Array): void {
     const binding = this.binding;
     const source = binding && seenFrom(this.endpoint.domain, this.endpoint.v6only, from);

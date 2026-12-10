@@ -104,6 +104,17 @@ export class DatagramEgressLink {
   }
 
   /**
+   * Whether `SO_SNDBUF` growing from `previous` lets a refused datagram fit: the queue holds
+   * something (an empty one admits any datagram), a record slot is free, and the byte bound moved
+   * up past what is committed.
+   */
+  grewFrom(previous: number): boolean {
+    const count = this.committed.length;
+    if (count === 0 || count >= EGRESS_RECORDS) return false;
+    return this.host.sndBuf > previous && this.committedBytes < this.host.sndBuf;
+  }
+
+  /**
    * Commit one datagram, or refuse it while the queue is full. An empty queue admits any size.
    * A committed datagram is never reported retryable: the carrier takes it, or it is dropped
    * with the association.

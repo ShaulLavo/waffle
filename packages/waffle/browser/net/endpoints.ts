@@ -432,8 +432,10 @@ export class KernelSocketEndpoint {
   }
 
   /**
-   * A send buffer change can admit a parked sender or satisfy a `POLLOUT` waiter, so it wakes
-   * them, as Linux's `sock_setsockopt` calls `sk_write_space` after `SO_SNDBUF`.
+   * `SO_SNDBUF` bounds only the datagram egress queue. A change that gives it usable room wakes
+   * parked senders and `POLLOUT` waiters; one that adds none (the same size, a smaller one, or a
+   * queue whose records are all taken) wakes nobody, as Linux's `sock_setsockopt` calls
+   * `sk_write_space`, which wakes only when `sock_writeable`.
    */
   setBufferSize(which: "snd" | "rcv", size: number): void {
     const clamped = clampSockBuf(size);
@@ -442,8 +444,9 @@ export class KernelSocketEndpoint {
       this.datagram?.limit(clamped);
       return;
     }
+    const previous = this.sndBuf;
     this.sndBuf = clamped;
-    this.notifyChange();
+    if (this.datagram?.sendRoomGrew(previous)) this.notifyChange();
   }
 
   setV6Only(enabled: boolean): number {

@@ -450,3 +450,81 @@ test("raising SO_SNDBUF wakes a send parked on committed bytes and POLLOUT waite
     expect(await parked).toMatchObject({ kind: NET_REPLY_DONE, errno: 0, val0: 1 });
   });
 });
+
+/** Park a blocking `size`-byte send to the peer; `state.done` flips when it finishes. */
+async function parkSend(ep: KernelSocketEndpoint, egress: NetworkEgress, size: number) {
+  const to = encodeWireSockAddr(v4(PEER, 7000))!;
+  const control = blockingControl(ep, () => false);
+  const parked = sendDatagram(ep, ep.datagram!, new Uint8Array(size), size, to, egress, control);
+  const state = { done: false };
+  void parked.then(() => (state.done = true));
+  await settle();
+  expect(state.done).toBe(false);
+  return { parked, state };
+}
+
+/** A socket with `sndBuf`, its association open and then held, so commits stay queued. */
+async function heldSocket(table: KernelSocketTable, sndBuf: number) {
+  const carrier = fakeEgress();
+  const ep = udp(table);
+  ep.setBufferSize("snd", sndBuf);
+  expect(send(ep, "open", carrier.egress)).toBe(0);
+  await settle();
+  const association = carrier.associations[0]!;
+  association.accepting = false;
+  return { ep, egress: carrier.egress, association };
+}
+
+test("SO_SNDBUF wakes nobody when it adds no usable room", async () => {
+  await withTable(async (table) => {
+    // The same size again: still 4 KiB committed against 4 KiB.
+    const same = await heldSocket(table, 4096);
+    for (let i = 0; i < 4; i++) {
+      expect(sendTo(same.ep, new Uint8Array(1024), v4(PEER, 7000), same.egress)).toBe(0);
+    }
+    const parkedSame = await parkSend(same.ep, same.egress, 1);
+    let sameWakes = 0;
+    same.ep.onStateChange(() => sameWakes++);
+    same.ep.setBufferSize("snd", 4096);
+    await settle();
+    expect(sameWakes).toBe(0);
+    expect(parkedSame.state.done).toBe(false);
+    expect(same.ep.readiness().writable).toBe(false);
+
+    // Growth while every record slot is taken.
+    const full = await heldSocket(table, 8192);
+    for (let i = 0; i < EGRESS_RECORDS; i++) expect(send(full.ep, String(i), full.egress)).toBe(0);
+    const parkedFull = await parkSend(full.ep, full.egress, 1);
+    let fullWakes = 0;
+    full.ep.onStateChange(() => fullWakes++);
+    full.ep.setBufferSize("snd", 16_384);
+    await settle();
+    expect(fullWakes).toBe(0);
+    expect(parkedFull.state.done).toBe(false);
+    expect(full.ep.readiness().writable).toBe(false);
+
+    // Draining still finishes both.
+    same.association.open();
+    full.association.open();
+    expect(await parkedSame.parked).toMatchObject({ kind: NET_REPLY_DONE, errno: 0 });
+    expect(await parkedFull.parked).toMatchObject({ kind: NET_REPLY_DONE, errno: 0 });
+  });
+});
+
+test("SO_SNDBUF growth wakes a larger send that now fits while smaller ones already could", async () => {
+  await withTable(async (table) => {
+    const { ep, egress } = await heldSocket(table, 4096);
+    for (let i = 0; i < 2; i++) {
+      expect(sendTo(ep, new Uint8Array(1024), v4(PEER, 7000), egress)).toBe(0);
+    }
+    expect(ep.readiness().writable).toBe(true);
+    const { parked, state } = await parkSend(ep, egress, 3000);
+    let wakes = 0;
+    ep.onStateChange(() => wakes++);
+    ep.setBufferSize("snd", 8192);
+    expect(wakes).toBeGreaterThan(0);
+    await settle();
+    expect(state.done).toBe(true);
+    expect(await parked).toMatchObject({ kind: NET_REPLY_DONE, errno: 0, val0: 3000 });
+  });
+});
