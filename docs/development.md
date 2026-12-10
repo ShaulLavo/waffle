@@ -235,7 +235,7 @@ The libc suite builds guest binaries with a pinned wasi-sdk and runs them under 
 | `packages/waffle/tests/`     | Unit tests, browser runners and fixtures.                                                  |
 | `packages/waffle/testing/`   | The published `./testing/*` helpers and the files they need. `tests/` is never published.  |
 | `packages/waffle/tooling/`   | Size gate, quality probes, benchmark and storage tooling.                                  |
-| `crates/wafflify/`           | The Rust WebAssembly tool ([ADR 009](adr/009-rust-for-wasm-tooling.md)): fork admission, closure analysis, the fork transform and interrupt instrumentation, which a differential test holds byte-identical to the TypeScript rewriter in `packages/waffle/interrupt/`. `crates/wafflify-cli/` is its native driver; `wafflify process` runs the whole pipeline. |
+| `crates/wafflify/`           | The Rust WebAssembly tool ([ADR 009](adr/009-rust-for-wasm-tooling.md)): fork admission, closure analysis, the fork transform and interrupt instrumentation, which a differential test holds byte-identical to the TypeScript rewriter in `packages/waffle/interrupt/`. `crates/wafflify-cli/` is its native driver; `wafflify process` runs the whole pipeline and `--receipt` writes a [prepared program's](host-abi.md#prepared-programs) receipt. |
 | `site/`                      | The landing page. It has its own `package.json` and [README](../site/README.md).           |
 | `docs/`                      | These docs. [The index](README.md) maps them by kind.                                      |
 | `.internal/`                 | Working notes. Not user documentation.                                                     |

@@ -7,6 +7,7 @@ use super::{
     FATAL_IMPORT, HOST_MODULE, InterruptError, InterruptOptions, InterruptStats, Policy, Profile,
     WAIT32_IMPORT, WAIT64_IMPORT,
 };
+use crate::functions::FunctionMap;
 use crate::hints::{self, FunctionHints};
 use alloc::format;
 use alloc::vec::Vec;
@@ -641,7 +642,7 @@ pub(super) fn rewrite(
     bytes: &[u8],
     options: &InterruptOptions,
     hints: &[FunctionHints],
-) -> Result<(Vec<u8>, InterruptStats), InterruptError> {
+) -> Result<(Vec<u8>, InterruptStats, FunctionMap), InterruptError> {
     let supervised = options.profile == Profile::Supervised;
     let added_imports = options.profile.added_imports();
     let input = Input::read(bytes)?;
@@ -718,5 +719,6 @@ pub(super) fn rewrite(
         output.set(id::DATA, data);
     }
     stats.branch_hints = hints::count(&moved);
-    Ok((output.finish(&input, &moved), stats))
+    let functions = FunctionMap::shifted(imports.functions, function_count, added_imports);
+    Ok((output.finish(&input, &moved), stats, functions))
 }

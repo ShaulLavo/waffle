@@ -232,6 +232,14 @@ export const WasmCustomSection = Object.freeze({
   Dylink0: "dylink.0",
 } as const);
 
+/** Function imports of `WasmImportModule.RuntimeProc` that interrupt instrumentation adds: the
+ * checkpoint's host call, and the supervised profile's tracked waits. */
+export const WasmInterruptImport = Object.freeze({
+  Fatal: "__waffle_fatal",
+  Wait32: "__waffle_wait32",
+  Wait64: "__waffle_wait64",
+} as const);
+
 /** Fork-profile function imports of `WasmImportModule.RuntimeProc`. */
 export const WasmForkImport = Object.freeze({
   Begin: "fork_begin",

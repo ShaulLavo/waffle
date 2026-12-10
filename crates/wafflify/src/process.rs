@@ -7,6 +7,7 @@
 //! section, so the composition does not depend on how the transform shapes its code (§4.8).
 
 use crate::abi;
+use crate::functions::FunctionMap;
 use crate::interrupt::{self, InterruptError, InterruptOptions, InterruptStats};
 use crate::transform::{self, TransformError, TransformOptions, TransformStats};
 use wasmparser::{Parser, Payload};
@@ -39,6 +40,9 @@ pub struct Processed {
     /// What the fork transform did, when the module imports the intrinsic.
     pub fork: Option<TransformStats>,
     pub interrupt: InterruptStats,
+    /// Where each output function came from: the input's defined functions and their rewind
+    /// copies.
+    pub functions: FunctionMap,
 }
 
 /// Processes one module.
@@ -50,6 +54,7 @@ pub fn process(bytes: &[u8], options: &ProcessOptions) -> Result<Processed, Proc
             bytes: instrumented.bytes,
             fork: None,
             interrupt: instrumented.stats,
+            functions: instrumented.functions,
         });
     }
     let transformed =
@@ -63,6 +68,7 @@ pub fn process(bytes: &[u8], options: &ProcessOptions) -> Result<Processed, Proc
         bytes: instrumented.bytes,
         fork: Some(transformed.stats),
         interrupt,
+        functions: instrumented.functions.after(&transformed.functions),
     })
 }
 

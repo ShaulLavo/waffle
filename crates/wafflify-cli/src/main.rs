@@ -5,25 +5,29 @@
 //!   default), the transform's stats.
 //! - `wafflify transform <in.wasm> -o <out.wasm> --json [--no-record-helpers]` runs the fork
 //!   continuation transform and prints what it did.
-//! - `wafflify process <in.wasm> -o <out.wasm> --json [--profile <name>] [--interval <n>]
-//!   [--policy <name>] [--no-record-helpers]` runs the whole pipeline a guest goes through: the
-//!   fork transform when the module imports `wafflify.suspend`, then interrupt instrumentation.
+//! - `wafflify process <in.wasm> -o <out.wasm> --json [--receipt <out.json>] [--profile <name>]
+//!   [--interval <n>] [--policy <name>] [--no-record-helpers]` runs the whole pipeline a guest
+//!   goes through: the fork transform when the module imports `wafflify.suspend`, then interrupt
+//!   instrumentation. `--receipt` also writes the prepared program's receipt (S4 §8.4); it takes
+//!   the production interval, policy and levers only.
 //! - `wafflify abi --json` prints the fork continuation ABI constants.
 
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::process::ExitCode;
 use wafflify::abi::{self, Mode};
-use wafflify::interrupt::{self, InterruptStats, Policy, Profile};
+use wafflify::interrupt::{self, InterruptOptions, InterruptStats, Policy, Profile};
 use wafflify::{
-    Analysis, AnalyzeOptions, ClosureRow, MAX_INPUT_BYTES, ProcessOptions, TransformOptions,
-    TransformStats,
+    Analysis, AnalyzeOptions, ClosureRow, MAX_INPUT_BYTES, ProcessOptions, Processed,
+    TransformOptions, TransformStats,
 };
 
 const USAGE: &str = "usage:
   wafflify report <in.wasm> --json [--leaf <module.name | function>]
   wafflify transform <in.wasm> -o <out.wasm> --json [--no-record-helpers]
-  wafflify process <in.wasm> -o <out.wasm> --json [--profile ordinary|supervised-thread]
-    [--interval <n>] [--policy countdown|entry] [--no-record-helpers]
+  wafflify process <in.wasm> -o <out.wasm> --json [--receipt <out.json>]
+    [--profile ordinary|supervised-thread] [--interval <n>] [--policy countdown|entry]
+    [--no-record-helpers]
   wafflify abi --json";
 
 struct ReportArgs {
@@ -40,6 +44,7 @@ struct TransformArgs {
 struct ProcessArgs {
     input: String,
     output: String,
+    receipt: Option<String>,
     options: ProcessOptions,
 }
 
@@ -54,6 +59,7 @@ fn parse_process(rest: &[String]) -> Result<Command, String> {
     let mut json = false;
     let mut input = None;
     let mut output = None;
+    let mut receipt = None;
     let mut options = ProcessOptions::default();
     let mut rest = rest.iter();
     while let Some(arg) = rest.next() {
@@ -61,6 +67,7 @@ fn parse_process(rest: &[String]) -> Result<Command, String> {
         match arg.as_str() {
             "--json" => json = true,
             "-o" => output = Some(value("-o")?),
+            "--receipt" => receipt = Some(value("--receipt")?),
             "--no-record-helpers" => options.transform.levers.record_helpers = false,
             "--profile" => {
                 let name = value("--profile")?;
@@ -86,9 +93,19 @@ fn parse_process(rest: &[String]) -> Result<Command, String> {
     if !json {
         return Err("only --json output is supported".into());
     }
+    let production = InterruptOptions {
+        profile: options.interrupt.profile,
+        ..InterruptOptions::default()
+    };
+    let production = options.interrupt == production
+        && options.transform.levers == TransformOptions::default().levers;
+    if receipt.is_some() && !production {
+        return Err("--receipt takes the production interval, policy and levers only".into());
+    }
     Ok(Command::Process(ProcessArgs {
         input: input.ok_or("process needs an input module")?,
         output: output.ok_or("process needs -o <out.wasm>")?,
+        receipt,
         options,
     }))
 }
@@ -235,6 +252,10 @@ fn process(args: &ProcessArgs) -> Result<Value, String> {
         .map_err(|error| format!("{}: {error}", args.input))?;
     std::fs::write(&args.output, &processed.bytes)
         .map_err(|error| format!("{}: {error}", args.output))?;
+    if let Some(path) = &args.receipt {
+        let receipt = receipt_json(&bytes, &processed, args.options.interrupt.profile);
+        std::fs::write(path, receipt.to_string()).map_err(|error| format!("{path}: {error}"))?;
+    }
     let interrupt = &args.options.interrupt;
     Ok(json!({
         "input": args.input,
@@ -244,6 +265,32 @@ fn process(args: &ProcessArgs) -> Result<Value, String> {
         "fork": processed.fork.as_ref().map(|stats| stats_json(stats, &args.options.transform)),
         "interrupt": interrupt_json(&processed.interrupt, interrupt),
     }))
+}
+
+/// What a prepared program carries (S4 §8.4): the tool revision that prepared it, its source and
+/// output by size and SHA-256, the interrupt profile, the fork profile when the transform ran, and
+/// where each output function came from, as `[output, source, count]` runs of function indices.
+fn receipt_json(source: &[u8], processed: &Processed, profile: Profile) -> Value {
+    let runs: Vec<[u32; 3]> = processed
+        .functions
+        .runs()
+        .iter()
+        .map(|run| [run.output, run.source, run.count])
+        .collect();
+    json!({
+        "revision": wafflify::REVISION,
+        "source": identity_json(source),
+        "output": identity_json(&processed.bytes),
+        "profile": profile.name(),
+        "fork": processed.fork.as_ref().map(|_| abi::FORK_PROFILE),
+        "functions": runs,
+    })
+}
+
+fn identity_json(bytes: &[u8]) -> Value {
+    let digest = Sha256::digest(bytes);
+    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    json!({ "bytes": bytes.len(), "sha256": hex })
 }
 
 fn interrupt_json(stats: &InterruptStats, options: &interrupt::InterruptOptions) -> Value {
@@ -347,6 +394,7 @@ fn abi_json() -> Value {
         .collect();
     json!({
         "abi_revision": abi::ABI_REVISION,
+        "fork_profile": abi::FORK_PROFILE,
         "imports": {
             "intrinsic_module": abi::INTRINSIC_MODULE,
             "suspend": abi::SUSPEND_IMPORT,

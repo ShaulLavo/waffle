@@ -15,6 +15,7 @@ use crate::abi;
 use crate::admit::{Admission, Rejection, Rule, Side};
 use crate::closure::{Closure, Refinement};
 use crate::emit::{self, Copies, Remap};
+use crate::functions::FunctionMap;
 use crate::hints::{self, BRANCH_HINT_SECTION, FunctionHints};
 use crate::ir;
 use crate::liveness::SolveBudget;
@@ -166,6 +167,8 @@ pub struct Transformed {
     pub bytes: Vec<u8>,
     /// The same hints as a list, for a pass that moves code after this one.
     pub hints: Vec<FunctionHints>,
+    /// Where each defined function and rewind copy came from.
+    pub functions: FunctionMap,
     pub stats: TransformStats,
 }
 
@@ -590,6 +593,7 @@ pub fn transform(bytes: &[u8], options: &TransformOptions) -> Result<Transformed
     for body in &generated.bodies {
         code.section.function(body);
     }
+    let sources = function_map(&module, &remap, &copies);
     let writer = Writer {
         module: &module,
         facts: &facts,
@@ -616,8 +620,27 @@ pub fn transform(bytes: &[u8], options: &TransformOptions) -> Result<Transformed
     Ok(Transformed {
         bytes: output,
         hints: code.hints,
+        functions: sources,
         stats,
     })
+}
+
+/// Each defined function at its new index, then each rewind copy, mapped to its source.
+fn function_map(module: &Module<'_>, remap: &Remap, copies: &Copies) -> FunctionMap {
+    let mut map = FunctionMap::default();
+    for function in module.imported_functions()..module.function_count() {
+        map.push(remap.function(function), function);
+    }
+    let mut copied: Vec<(u32, u32)> = copies
+        .ordinal
+        .iter()
+        .map(|(function, ordinal)| (copies.base + ordinal, *function))
+        .collect();
+    copied.sort_unstable();
+    for (copy, function) in copied {
+        map.push(copy, function);
+    }
+    map
 }
 
 fn code_section_bytes(bytes: &[u8]) -> usize {

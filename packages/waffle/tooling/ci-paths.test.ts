@@ -1572,10 +1572,15 @@ test("wafflify builds and tests its native and wasm32 forms in one path-filtered
     "crates/Cargo.toml",
     "crates/Cargo.lock",
     "rust-toolchain.toml",
-    // The differential test runs the TypeScript rewriter the interrupt pass ports.
+    // The differential test runs the TypeScript rewriter the interrupt pass ports, and the
+    // CLI's prepared test runs the runtime's prepared load path.
     "packages/waffle/interrupt/rewriter-internal.ts",
+    "packages/waffle/interrupt/prepared.ts",
+    "packages/waffle/interrupt/symbols.ts",
+    "packages/waffle/memory/declarations.ts",
     "packages/waffle/core/preview1-abi.ts",
     "packages/waffle/tests/fixtures/interrupt-oracle.ts",
+    "packages/waffle/tests/fixtures/prepared-check.ts",
   ])
     expect(selected("wafflify", path), path).toBe(true);
   // The tool is its own Cargo workspace, so the program workspace's manifests don't select it.

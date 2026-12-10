@@ -1,10 +1,17 @@
-import { WasmImportModule } from "../memory/wasm-format.js";
+import { WasmImportModule, WasmInterruptImport } from "../memory/wasm-format.js";
 import { recordDefaultLauncherAbi } from "../core/preview1-abi.js";
 import { declareModuleMemory } from "../memory/declarations.js";
 import { ExecutableFormatError } from "../proc/start-failure.js";
 import { admittedModuleDiagnostics, recordAdmittedModuleDiagnostics } from "./diagnostics.js";
 import { InterruptProfile, type InterruptRewriteProfile } from "../core/interrupt-profile.js";
 import { rewriteInterruptsOwned } from "./rewriter-internal.js";
+import { shiftedFunctions } from "./functions.js";
+import {
+  FORK_ABI_EXPORT,
+  FORK_PROFILE,
+  parsePreparedReceipt,
+  type PreparedReceipt,
+} from "./prepared.js";
 import {
   cacheStorageAdmittedStore,
   ADMITTED_STORE_LIMITS,
@@ -26,6 +33,13 @@ export interface InterruptCompileOptions {
 }
 
 export type InterruptModuleCacheOptions = InterruptCompileOptions;
+
+/** The owned compile's options. `prepared` is the program's receipt, as its definition gave it:
+ * the bytes were processed at build time and compile without the rewrite. */
+export interface OwnedCompileOptions extends InterruptCompileOptions {
+  readonly alreadyOwned?: boolean;
+  readonly prepared?: unknown;
+}
 
 // This module is intentionally omitted from package.json exports. Runtime code is the only
 // caller of the owned entry point; public imports go through loader.ts and copy their input.
@@ -134,11 +148,14 @@ export class InterruptModuleCache {
     profileOrResolver:
       | InterruptRewriteProfile
       | ((owned: Uint8Array<ArrayBuffer>) => InterruptRewriteProfile),
-    options?: InterruptCompileOptions & { readonly alreadyOwned?: boolean },
+    options?: OwnedCompileOptions,
   ): Promise<WebAssembly.Module> {
     const start = programTime();
     const reservation = this.reserveActive(source.byteLength, start);
     try {
+      // Parse before reading bytes: a malformed or stale receipt fails without compiling.
+      const prepared =
+        options?.prepared === undefined ? undefined : parsePreparedReceipt(options.prepared);
       const snapshot =
         options?.alreadyOwned === true
           ? (source as Uint8Array<ArrayBuffer>)
@@ -152,6 +169,7 @@ export class InterruptModuleCache {
         diagnostics,
         reservation,
         start,
+        prepared,
       );
       return module;
     } finally {
@@ -328,11 +346,15 @@ export class InterruptModuleCache {
     diagnostics: boolean,
     reservation: ActiveReservation,
     start: number | undefined,
+    prepared?: PreparedReceipt,
   ): Promise<{ readonly module: WebAssembly.Module; readonly hashKey: string }> {
     const digestStart = programTime();
     const hash = await sha256Hex(bytes);
     programStage("digest", digestStart, { bytes: bytes.length });
-    const key = diagnostics ? `${profile}:diag:${hash}` : `${profile}:${hash}`;
+    // A receipt is checked before the cache, so no receipt reaches a module it doesn't describe.
+    if (prepared) checkPrepared(prepared, hash, bytes, profile);
+    const kind = prepared ? preparedKind(prepared) : profile;
+    const key = diagnostics ? `${kind}:diag:${hash}` : `${kind}:${hash}`;
     this.trim(programTime());
     const pending = this.active.get(key);
     if (pending) {
@@ -352,7 +374,7 @@ export class InterruptModuleCache {
     // Hand the single pre-read/pre-copy reservation directly to the digest producer.
     const producerReservation = reservation.handoff();
     const producer = Promise.resolve().then(() =>
-      this.produce(key, hash, bytes, profile, diagnostics, producerReservation),
+      this.produce(key, hash, bytes, profile, diagnostics, producerReservation, prepared),
     );
     this.active.set(key, { promise: producer, sourceBytes: bytes.byteLength });
     this.observe("producer", start);
@@ -374,9 +396,12 @@ export class InterruptModuleCache {
     profile: InterruptRewriteProfile,
     diagnostics: boolean,
     reservation: ActiveReservation,
+    prepared: PreparedReceipt | undefined,
   ): Promise<WebAssembly.Module> {
     try {
-      const module = await this.load(hash, bytes, profile, diagnostics);
+      const module = prepared
+        ? await loadPrepared(hash, bytes, profile, diagnostics, prepared)
+        : await this.load(hash, bytes, profile, diagnostics);
       this.retain(key, module, bytes.byteLength);
       return module;
     } finally {
@@ -446,7 +471,7 @@ export class InterruptModuleCache {
       programStage("compile", compileStart, { bytes: compileInput.length });
       if (nonce) {
         const admittedSha256 = await sha256Hex(admitted);
-        recordDiagnostics(module, hash, admittedSha256, admitted, profile, nonce);
+        recordRewriteDiagnostics(module, hash, admittedSha256, admitted, profile, nonce);
       }
       void this.persist(hash, admitted, profile);
       return module;
@@ -570,13 +595,15 @@ function hasRequiredImports(module: WebAssembly.Module, profile: InterruptRewrit
         entry.name === importName &&
         entry.kind === "function",
     );
-  if (!has("__waffle_fatal")) return false;
-  const wait32 = has("__waffle_wait32");
-  const wait64 = has("__waffle_wait64");
+  if (!has(WasmInterruptImport.Fatal)) return false;
+  const wait32 = has(WasmInterruptImport.Wait32);
+  const wait64 = has(WasmInterruptImport.Wait64);
   return profile === InterruptProfile.Supervised ? wait32 && wait64 : !wait32 && !wait64;
 }
 
-function recordDiagnostics(
+/** Diagnostics of a module the rewriter produced: its definitions moved past the added imports,
+ * then the wrappers it appends. */
+function recordRewriteDiagnostics(
   module: WebAssembly.Module,
   sourceSha256: string,
   admittedSha256: string,
@@ -597,12 +624,76 @@ function recordDiagnostics(
     sourceSha256,
     admittedSha256,
     profile,
-    originalImports,
-    originalDefinitions,
-    addedImports,
+    functions: shiftedFunctions(originalImports, originalDefinitions, addedImports),
     nonce,
   });
   return true;
+}
+
+/** The bytes and their profile must be the ones the receipt describes. */
+function checkPrepared(
+  receipt: PreparedReceipt,
+  hash: string,
+  bytes: Uint8Array<ArrayBuffer>,
+  profile: InterruptRewriteProfile,
+): void {
+  if (receipt.output.bytes !== bytes.byteLength || receipt.output.sha256 !== hash)
+    throw new ExecutableFormatError("Prepared program bytes do not match their receipt");
+  if (receipt.profile !== profile)
+    throw new ExecutableFormatError(
+      `Prepared program receipt names the ${receipt.profile} profile, but its bytes are ${profile}`,
+    );
+}
+
+/** Cache identity of a prepared module beyond its bytes: the receipt's claims checked only at
+ * compile (the fork profile) or recorded on the module (the source, which with the revision fixes
+ * the function map). */
+function preparedKind(receipt: PreparedReceipt): string {
+  return `prepared:${receipt.profile}:${receipt.fork ?? "none"}:${receipt.source.sha256}`;
+}
+
+/** Compiles bytes the build already processed, after `checkPrepared`. Only the rewrite and the
+ * cross-reload store are skipped: the fork profile is checked against the module, and every fact
+ * the rewrite path records is recorded. Any mismatch is ENOEXEC. */
+async function loadPrepared(
+  hash: string,
+  bytes: Uint8Array<ArrayBuffer>,
+  profile: InterruptRewriteProfile,
+  diagnostics: boolean,
+  receipt: PreparedReceipt,
+): Promise<WebAssembly.Module> {
+  const nonce = diagnostics ? randomModuleNonce() : undefined;
+  const compileInput = nonce ? appendModuleNameSection(bytes, nonce) : bytes;
+  const compileStart = programTime();
+  let module: WebAssembly.Module;
+  try {
+    module = await WebAssembly.compile(compileInput);
+  } catch (error) {
+    if (error instanceof WebAssembly.CompileError)
+      throw new ExecutableFormatError(error.message, { cause: error });
+    throw error;
+  }
+  programStage("compile", compileStart, { bytes: compileInput.length, source: "prepared" });
+  if (!hasRequiredImports(module, profile))
+    throw new ExecutableFormatError(
+      `Prepared program lacks the interrupt imports of the ${profile} profile`,
+    );
+  const forked = WebAssembly.Module.exports(module).some(
+    (entry) => entry.name === FORK_ABI_EXPORT && entry.kind === "global",
+  );
+  if (forked !== (receipt.fork === FORK_PROFILE))
+    throw new ExecutableFormatError("Prepared program's fork profile does not match its receipt");
+  declareModuleMemory(module, bytes);
+  recordDefaultLauncherAbi(module, bytes, true);
+  if (nonce)
+    recordAdmittedModuleDiagnostics(module, {
+      sourceSha256: receipt.source.sha256,
+      admittedSha256: hash,
+      profile,
+      functions: receipt.functions,
+      nonce,
+    });
+  return module;
 }
 
 async function reuseEntry(
@@ -641,7 +732,7 @@ async function compileDiagnosticEntry(
   programStage("compile", compileStart, { bytes: named.byteLength, source: "store" });
   const ok =
     hasRequiredImports(module, profile) &&
-    recordDiagnostics(module, sourceSha256, actualDigest, bytes, profile, nonce);
+    recordRewriteDiagnostics(module, sourceSha256, actualDigest, bytes, profile, nonce);
   if (ok) {
     declareModuleMemory(module, bytes);
     recordDefaultLauncherAbi(module, bytes, true);
@@ -723,7 +814,7 @@ export function compileInterruptibleOwned(
   profileOrResolver:
     | InterruptRewriteProfile
     | ((owned: Uint8Array<ArrayBuffer>) => InterruptRewriteProfile) = InterruptProfile.Ordinary,
-  options?: InterruptCompileOptions & { readonly alreadyOwned?: boolean },
+  options?: OwnedCompileOptions,
 ): Promise<WebAssembly.Module> {
   modules ??= new InterruptModuleCache(16, cacheStorageAdmittedStore());
   return modules[compileOwned](bytes, profileOrResolver, options);

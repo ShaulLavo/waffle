@@ -3,6 +3,7 @@ import {
   WasmCustomSection,
   WasmImportKind,
   WasmImportModule,
+  WasmInterruptImport,
   WasmValType,
 } from "./wasm-format.ts";
 import { decodeWasmLimits, type WasmLimits } from "./limits.ts";
@@ -263,8 +264,24 @@ function threadImportParameters(value: ThreadFunctionImport): readonly number[] 
     return threadSignatures[value.name]!;
   throw new UnsupportedThreadImportError(value.module, value.name);
 }
+/** The imports interrupt instrumentation adds, which a prepared module already has. */
+const INSTRUMENTATION_IMPORTS: ReadonlySet<string> = new Set(Object.values(WasmInterruptImport));
+
+function isInstrumentation(value: ThreadFunctionImport): boolean {
+  return value.module === WasmImportModule.RuntimeProc && INSTRUMENTATION_IMPORTS.has(value.name);
+}
+
+export interface ThreadSourceOptions {
+  /** The bytes are a prepared program, already instrumented: its instrumentation imports are
+   * the interrupt route's, not guest imports, and `hasRequiredImports` checks them. */
+  readonly prepared?: boolean;
+}
+
 /** Source-only admission. Reflection cannot certify imported memory limits or function types. */
-export function inspectThreadSource(data: Uint8Array): ThreadModuleDeclaration | undefined {
+export function inspectThreadSource(
+  data: Uint8Array,
+  options: ThreadSourceOptions = {},
+): ThreadModuleDeclaration | undefined {
   const sections = threadSections(data);
   if (!sections) return undefined;
   const imported = threadImports(sections.get(2));
@@ -293,6 +310,7 @@ export function inspectThreadSource(data: Uint8Array): ThreadModuleDeclaration |
   const typesReader = new Reader(sections.get(1) ?? new Uint8Array([0]));
   const types = Array.from({ length: typesReader.u32() }, () => signature(typesReader));
   for (const value of functions) {
+    if (options.prepared === true && isInstrumentation(value)) continue;
     const parameters = threadImportParameters(value);
     const results = value.name === "proc_exit" ? [] : [0x7f];
     if (!matchesSignature(types[value.type], parameters, results)) fail();
