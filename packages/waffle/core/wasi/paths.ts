@@ -723,14 +723,15 @@ function openResolvedPath(
   if (refused !== undefined) return refused;
   if (stat?.ttyDevice !== undefined) {
     // The embedder's FileSystem.resolve() result is unchecked: only the literal `true` marks a
-    // trailing slash.
+    // trailing slash. Read the device first so an embedder's getters see main's read order.
+    const ttyDevice = stat.ttyDevice;
     const trailingSlash: unknown = path.trailingSlash;
     return openTtyDevice(
       state,
       handle,
       name,
       follow,
-      stat.ttyDevice,
+      ttyDevice,
       oflags,
       fdflags,
       rightsBase,
