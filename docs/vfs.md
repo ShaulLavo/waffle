@@ -153,8 +153,10 @@ and a refused install withdraws it. Another lane reads, seeks, tells and polls w
 `ENDPOINT_IO`, which the kernel runs on the cell: it asks the page for the cell the first time it
 needs it, waiting for the post if the request arrives first, and drops it, and tells the page to
 drop it, once the description is gone. The request names the fs context that installed the
-description, and the page serves only a cell posted under that context's root. Every request is
-answered. The kernel asks only while the description is open, so the description's release
+description. A cell already posted under another root is not served for it; a request still
+waiting takes the first post of its id, whichever root makes it. No other root can post that id:
+ids are random, and a description never leaves its root, since spawn, fork and exec children
+inherit the root and there is no descriptor passing. Every request is answered. The kernel asks only while the description is open, so the description's release
 always follows, and an operation the description outlived fails with `EBADF`. The installing lane
 counts its post before it installs, so by the time a request arrives the post is counted on its
 image. While an image of the root still has counted notices in flight, the request waits. Once

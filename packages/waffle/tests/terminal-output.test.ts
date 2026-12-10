@@ -526,6 +526,30 @@ describe("root write order", () => {
     expect(readers[1]!.pending()).toBe(0);
   });
 
+  test("a stray record published mid-pass goes out in the same service, after the word moved back", () => {
+    const { budget, readers, writers } = rootOf(2);
+    const [forger, honest] = writers;
+    const order = new Int32Array(readers[0]!.connection.order);
+    let delivered = "";
+    let wrote = false;
+    const deliver = (_target: 1 | 2, data: Uint8Array) => {
+      delivered += decoder.decode(data);
+      if (!wrote) {
+        // The honest image publishes after the pass read its heads; then the forger moves the word
+        // back past the window, so that record is a stray when the page next looks.
+        wrote = true;
+        expect(honest!.tryWrite(1, [text.encode("late")])).toBe(4);
+        Atomics.sub(order, 0, 2 * WINDOW);
+      }
+      return data.length;
+    };
+    expect(forger!.tryWrite(1, [text.encode("first ")])).toBe(6);
+    budget.service(deliver);
+    // The writer's doorbell went to the arm the page took back, so only this service delivers it.
+    expect(delivered).toBe("first late");
+    expect(readers[1]!.pending()).toBe(0);
+  });
+
   test("order survives the order word wrapping", () => {
     const { budget, readers, writers, deliver, out } = rootOf(2);
     const order = new Int32Array(readers[0]!.connection.order);

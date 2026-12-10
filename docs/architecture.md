@@ -352,9 +352,12 @@ part of holds back every later record until `outputDrained`. Every record a writ
 fits in the root's budget, so an honest record's number is never more than the budget in 8-byte
 headers (8192 at 64 KiB) after the word. A head record farther after the word than that is
 delivered at once in buffer order instead of waiting, and one before it by any distance is
-delivered in order already. A Worker that forges its record's number or moves the shared word far
-cannot hold back another Worker's output, though one that keeps nudging the word back within that
-range can delay it while it does.
+delivered in order already. So a forged number, or the shared word moved far, holds back no
+Worker's output. Moving the word back by less than that is different: the heads after it are held
+until the root's writers take that many numbers, which they may never do once the budget fills, so
+one such move can stall the root's terminal output for good. Only a Worker that can write the
+runtime's private order word can do that, and private authority already keeps the word from guest
+code.
 
 Accepted bytes belong to the root's terminal, not to the process that wrote them. All writers
 under one root share one 64 KiB budget, headers included. A writer stores bytes only with

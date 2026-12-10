@@ -365,9 +365,10 @@ export class TerminalOutputReader {
  * never more than `budget / RECORD_BYTES` numbers after the word the pass read. A head farther after
  * it was stamped by a Worker that forged its record or moved the shared word back: it is delivered
  * at once in buffer order rather than held. A head before the word, by any distance, is delivered
- * in order already, so moving the word forward holds nothing either. No image can hold back
- * another's output by moving the word far; one that keeps nudging it back within that range can
- * delay the others while it does.
+ * in order already, so moving the word forward holds nothing either. Moving it back by less than
+ * that holds the heads after it until the root's writers take that many numbers, which they may
+ * never do once the budget fills: one such move can stall the root's output for good. Only a Worker
+ * that can write the runtime's private order word can make it, which private authority rules out.
  */
 export class TerminalOutputBudget {
   readonly readers = new SetConstructor<TerminalOutputReader>();
