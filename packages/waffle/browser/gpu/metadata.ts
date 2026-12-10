@@ -5,6 +5,7 @@ import { nativeCall, nativeObject, type Dictionary } from "./lowering.js";
 import type { CompletionOwner } from "./completions.js";
 import { GpuLoweringKind, GpuQueryAdapter, GpuWireType } from "./wire-names.js";
 import { GpuCallError, GpuResourceError, ServiceCredit } from "./protocol.js";
+import { EINVAL } from "../../core/control/errno.js";
 
 const tables: WireTables = gpuStream;
 const dictionaries: Readonly<Record<string, Readonly<Record<string, string | null>>>> =
@@ -58,7 +59,11 @@ export class NativeMetadata {
       publishOutput(owner, token, call.opcode, call.output.payload, value);
     } catch (error) {
       if (error instanceof GpuResourceError) throw error;
-      owner.publish("query-result", token, -28, { opcode: call.opcode, payload: null, length: 0 });
+      owner.publish("query-result", token, -EINVAL, {
+        opcode: call.opcode,
+        payload: null,
+        length: 0,
+      });
     }
   }
 }
@@ -199,7 +204,7 @@ export class ShaderSources {
       },
       (sink, error) => {
         try {
-          sink.publish("compilation-result", token, -28, {
+          sink.publish("compilation-result", token, -EINVAL, {
             status: cValue("enum.compilation_info_request_status", "callback_cancelled"),
             message: errorMessage(error),
             payload: null,

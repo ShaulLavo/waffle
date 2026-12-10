@@ -4,6 +4,7 @@ import { nativeCall } from "./lowering.js";
 import type { CompletionOwner } from "./completions.js";
 import { objectFreeze } from "../../proc/intrinsics/core.js";
 import { GpuCallError, GpuProtocolError, GpuResourceError } from "./protocol.js";
+import { EINVAL } from "../../core/control/errno.js";
 
 /** WebGPU getMappedRange: offsets align to MAP_ALIGNMENT, sizes to COPY_BUFFER_ALIGNMENT. */
 const MAP_ALIGNMENT = 8;
@@ -252,7 +253,7 @@ function mapSuccess(owner: CompletionOwner, op: MapOperation): void {
     handle = owner.fillPayload(length, (destination) => destination.set(mappedView(record, state)));
   } catch (error) {
     if (!(error instanceof GpuCallError)) throw error;
-    owner.publish("map-result", op.token, -28, {
+    owner.publish("map-result", op.token, -EINVAL, {
       status: gpuStream.enums["enum.map_async_status"].error,
       message: error.message,
       payload: null,

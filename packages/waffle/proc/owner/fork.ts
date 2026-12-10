@@ -60,25 +60,8 @@ import { ForkExitMode } from "../../vfs/kernel/fork-exit-mode.js";
 import { IdentityCounter } from "../../vfs/transport/lane-layout.js";
 import { OwnerControlType, OwnerPageType } from "./message-types.js";
 import { requestNeedsAttachment } from "./attachment.js";
-import type { TtyEndpointDescriptor } from "../tty/controller.js";
-import { TtyRoleWord } from "../tty/endpoint.js";
-import { TtyRole } from "../tty/table.js";
 import { addLogicalMember, isOrphanedProcessGroupLive, requestLogicalStop } from "./stop.js";
 import { ResourceKind } from "./resource-kind.js";
-
-/** Encode a 16-byte TTY endpoint descriptor reply payload. */
-export function encodeTtyDescriptorReply(info: TtyEndpointDescriptor): Uint8Array {
-  const out = new Uint8Array(16);
-  const view = new DataView(out.buffer);
-  view.setUint32(0, info.slot >>> 0, true);
-  view.setUint32(4, info.generation >>> 0, true);
-  view.setUint32(8, info.endpointId >>> 0, true);
-  let roleWord: number = TtyRoleWord.SLAVE;
-  if (info.role === TtyRole.MASTER) roleWord = TtyRoleWord.MASTER;
-  else if (info.viaCtty) roleWord = TtyRoleWord.CONTROLLING;
-  view.setUint32(12, roleWord, true);
-  return out;
-}
 
 /** Whether a request body needs a launch attachment before Turn P. */
 export function bodyNeedsAttachment(request: unknown): boolean {

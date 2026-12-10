@@ -257,23 +257,21 @@ function clampSockBuf(size: number): number {
 // Option payloads mirror the guest's C types in the Waffle wasi-libc (wasm32, little-endian).
 const INT_BYTES = Int32Array.BYTES_PER_ELEMENT;
 const I64_BYTES = BigInt64Array.BYTES_PER_ELEMENT;
-/** `int` option value. */
-const OPTION_INT_BYTES = INT_BYTES;
 /** `struct linger { int l_onoff; int l_linger; }`. */
 const Linger = { OnOff: 0, Seconds: INT_BYTES, Bytes: 2 * INT_BYTES } as const;
 /** `struct timeval { time_t tv_sec; suseconds_t tv_usec; }`, both 64-bit. */
 const Timeval = { Sec: 0, Usec: I64_BYTES, Bytes: 2 * I64_BYTES } as const;
 
 function encodeOptionInt32(value: number): Uint8Array {
-  const out = new Uint8Array(OPTION_INT_BYTES);
+  const out = new Uint8Array(INT_BYTES);
   new DataView(out.buffer).setInt32(0, value | 0, true);
   return out;
 }
 
 /** The `int` an option payload holds, or undefined when it is not exactly one. */
 function decodeOptionInt32(payload: Uint8Array): number | undefined {
-  if (payload.byteLength !== OPTION_INT_BYTES) return undefined;
-  return new DataView(payload.buffer, payload.byteOffset, OPTION_INT_BYTES).getInt32(0, true);
+  if (payload.byteLength !== INT_BYTES) return undefined;
+  return new DataView(payload.buffer, payload.byteOffset, INT_BYTES).getInt32(0, true);
 }
 
 function encodeOptionLinger(onoff: boolean, lingerSec: number): Uint8Array {

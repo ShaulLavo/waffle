@@ -27,6 +27,7 @@ import {
   RestartClass,
   RestartError,
   runInterruptibleImport,
+  SIGSET_BYTES,
 } from "../core/control/signal-restart.js";
 import { DescriptorTable, OpenDescription, type Stream } from "../core/descriptors.js";
 import { Wasi } from "../core/wasi.js";
@@ -67,7 +68,6 @@ import { TestVfs } from "./vfs-test-fs.js";
 const CHLD_FLAG_NOCLDSTOP = 0x100;
 const CHLD_FLAG_NOCLDWAIT = 0x200;
 const SIGMASK_NO_DISPATCH = 0x100;
-const SIGSET_BYTES = 8;
 const RAW_SIGINFO_BYTES = 24;
 const WAIT_JOB_CLEANUP = 2;
 

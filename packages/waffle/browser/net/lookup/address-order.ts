@@ -3,9 +3,9 @@
 // `getaddrinfo` returns. Each address gets one 31-bit key from the policy table, its scope and,
 // when a UDP socket can connect to it, the source address the kernel picks. Rules 3, 4 and 7 are
 // left out, as in musl.
-import { inetNtop, IPV6_BYTES, mappedIpv6 } from "./inet-text.js";
+import { inetNtop, mappedIpv6 } from "./inet-text.js";
 import type { LookupRequest } from "../address.js";
-import { LookupFamily } from "../net-constants.js";
+import { IPV6_BYTES, LookupFamily } from "../net-constants.js";
 
 /** One lookup answer as musl's `struct address` holds it: 4 or 16 address bytes. */
 export interface LookupAddress {
