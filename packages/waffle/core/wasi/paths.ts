@@ -722,6 +722,9 @@ function openResolvedPath(
   const refused = refusedOpen(path, stat, oflags);
   if (refused !== undefined) return refused;
   if (stat?.ttyDevice !== undefined) {
+    // The embedder's FileSystem.resolve() result is unchecked: only the literal `true` marks a
+    // trailing slash.
+    const trailingSlash: unknown = path.trailingSlash;
     return openTtyDevice(
       state,
       handle,
@@ -732,8 +735,7 @@ function openResolvedPath(
       fdflags,
       rightsBase,
       fdOut,
-      // oxlint-disable-next-line typescript/no-unnecessary-boolean-literal-compare -- An embedder-supplied FileSystem.resolve() result; only the literal `true` marks a trailing slash.
-      path.trailingSlash === true,
+      trailingSlash === true,
       noctty,
     );
   }
