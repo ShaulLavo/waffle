@@ -691,11 +691,21 @@ test("refuses extended constant expressions instead of assuming their instructio
   refused(binary(section(6, [1, 0x7f, 0, 0x41, 1, 0x41, 2, 0x6a, 0x0b])));
 });
 
-test("supports padded signed ref.null heap types without accepting typed references", () => {
-  // -16 in signed LEB33 (funcref), deliberately padded to two bytes.
-  const bytes = simple([0xd0, 0xf0, 0x7f, 0xd1, 0x1a, 0x0b]);
-  expect(WebAssembly.validate(bytes)).toBe(true);
-  run(instance(rewriteInterrupts(bytes)));
+test("takes ref.null's abstract heap type as its one byte and refuses a padded one", () => {
+  run(instance(rewriteInterrupts(simple([0xd0, 0x70, 0xd1, 0x1a, 0x0b]))));
+  // -16 in signed LEB33 (funcref), padded to two bytes: the binary format encodes an abstract
+  // heap type in one byte.
+  refused(simple([0xd0, 0xf0, 0x7f, 0xd1, 0x1a, 0x0b]), /typed reference or GC heap type/);
+});
+
+test("takes an abstract block type as its one byte and refuses a padded one", () => {
+  run(instance(rewriteInterrupts(simple([0x02, 0x40, 0x0b, 0x0b]))));
+  // The empty block type (-64), padded to two bytes; then i32 (-1), padded the same way. V8
+  // validates the padded empty type, so in Chromium the rewriter's own check refuses it;
+  // JavaScriptCore refuses both before the rewriter reads them.
+  const padded = /not valid WebAssembly|unsupported block type/;
+  refused(simple([0x02, 0xc0, 0x7f, 0x0b, 0x0b]), padded);
+  refused(simple([0x02, 0xff, 0x7f, 0x41, 0, 0x0b, 0x1a, 0x0b]), padded);
 });
 
 test("supports saturating conversion opcodes and sign extension", () => {
