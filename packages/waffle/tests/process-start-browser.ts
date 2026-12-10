@@ -10,6 +10,7 @@ import type { ProcessStartWorkerRequest } from "./fixtures/process-start-worker.
 import { pageRootClient } from "./fixtures/page-root-client.js";
 import { stopOrderModule } from "./fixtures/stop-order-wasm.js";
 import { poisonMessageChannel } from "./fixtures/poison-message-channel.js";
+import { publishHostSpawn } from "../proc/owner/host-spawn.js";
 
 // docs/process-observation.md, "Start states", through the real runtime, broker and Worker.
 
@@ -119,7 +120,7 @@ export async function processStarts(): Promise<ProcessStartReport> {
     });
     const supervisor = await service.ready();
     const spawn = async (executable: string) => {
-      const pid = await client.spawnAsync(root.pid, {
+      const pid = await publishHostSpawn(client, root.pid, {
         executable,
         argv: [executable],
         env: {},

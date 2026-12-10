@@ -7,7 +7,7 @@
 export const NET_LANE_HEADER_BYTES = 4096;
 export const NET_LANE_PAYLOAD_BYTES = 65_536;
 export const NET_LANE_BYTES = NET_LANE_HEADER_BYTES + NET_LANE_PAYLOAD_BYTES;
-const NET_WORD_BYTES = Int32Array.BYTES_PER_ELEMENT;
+export const NET_WORD_BYTES = Int32Array.BYTES_PER_ELEMENT;
 export const NET_LANE_HEADER_WORDS = NET_LANE_HEADER_BYTES / NET_WORD_BYTES;
 
 /** Byte offset of lane header word `word`, for a one-word view that Atomics waits on alone. */

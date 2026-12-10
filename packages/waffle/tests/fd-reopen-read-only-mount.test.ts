@@ -2,6 +2,8 @@ import { expect, test } from "bun:test";
 import { EACCES, EISDIR, EROFS, SUCCESS } from "../core/control/errno.js";
 import { RIGHT_FD_READ, RIGHT_FD_WRITE } from "../core/rights.js";
 import { O_DIRECTORY, O_TRUNC } from "../core/wasi/preview1-flags.js";
+import { Errno } from "../vfs/errno.js";
+import { OpenFlagBit, VfsOpcode } from "../vfs/transport/lane-layout.js";
 import { TestVfs } from "./vfs-test-fs.js";
 import { createPathOpenHost } from "./fixtures/wasi-path-open-host.js";
 
@@ -104,4 +106,39 @@ test("an O_TRUNC reopen of a 0444 file on a read-only mount fails with EROFS, no
   );
   const handle = fs.lookupHandle("/locked", true);
   expect(handle === undefined ? undefined : fs.stat(handle).size).toBe(CONTENT.length);
+});
+
+test("the kernel refuses a write or O_TRUNC reopen of a directory descriptor with EISDIR", () => {
+  // The guest refuses these before they reach the kernel, so this drives the kernel's own check.
+  const fs = new TestVfs({ readOnlyBindAt: "/ro" });
+  fs.mkdirp("/dir");
+  const rootFd = fs.kernelFd(fs.preopen("/"));
+  const openAt = (flags: number, fd: number, path?: string) => {
+    const name = path === undefined ? undefined : new TextEncoder().encode(path);
+    const reply = fs.client.invokeSync(VfsOpcode.OPENAT, flags, BigInt(fd), 0n, 0n, name);
+    if (reply.errno === 0) opened.push(Number(reply.res));
+    return reply.errno;
+  };
+  const opened: number[] = [];
+  const reopens = {
+    truncating: OpenFlagBit.EMPTY_PATH | OpenFlagBit.READ | OpenFlagBit.TRUNCATE,
+    writing: OpenFlagBit.EMPTY_PATH | OpenFlagBit.WRITE,
+    reading: OpenFlagBit.EMPTY_PATH | OpenFlagBit.READ | OpenFlagBit.DIRECTORY,
+  };
+  try {
+    for (const path of ["dir", "ro/dir"]) {
+      expect(openAt(OpenFlagBit.READ | OpenFlagBit.DIRECTORY, rootFd, path)).toBe(0);
+      const directoryFd = opened.at(-1)!;
+      const errnos = Object.fromEntries(
+        Object.entries(reopens).map(([name, flags]) => [name, openAt(flags, directoryFd)]),
+      );
+      expect({ path, errnos }).toEqual({
+        path,
+        errnos: { truncating: Errno.EISDIR, writing: Errno.EISDIR, reading: 0 },
+      });
+    }
+  } finally {
+    for (const fd of opened) fs.client.closeFdSync(fd);
+    fs.close();
+  }
 });

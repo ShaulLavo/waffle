@@ -9,6 +9,7 @@ import { WAIT_REGISTRATION_WORDS } from "../core/control/park-lane.js";
 import { THREAD_LANE_BYTES } from "../thread/lane.js";
 import { THREAD_TERMINAL_SIGNAL_BYTES } from "../thread/protocol.js";
 import { announcePipe } from "./owner-page-helpers.js";
+import { publishHostSpawn } from "../proc/owner/host-spawn.js";
 
 export type CThreadsRuntimeMode = "pair" | "repeat" | "nested";
 export const cThreadArtifactSha256 =
@@ -266,7 +267,7 @@ export async function runCThreadsRuntime(
     const reader = pipe.retain(root.pid, "read");
     descriptors.openAt(1, pipe.retain(root.pid, "write"), RIGHTS_ALL, RIGHTS_ALL);
     announcePipe(service, root.pid, reader);
-    const pid = await client.spawnAsync(root.pid, {
+    const pid = await publishHostSpawn(client, root.pid, {
       executable: "/bin/c-threads",
       argv: ["c-threads", selected],
       env: {},

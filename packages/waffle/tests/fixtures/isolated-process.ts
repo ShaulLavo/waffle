@@ -7,9 +7,11 @@ import * as native from "../../proc/intrinsics.ts";
 const processRoot = fileURLToPath(new URL("../../proc/", import.meta.url));
 const controlCells = resolve(processRoot, "../core/control/cells.ts");
 const require = createRequire(import.meta.url);
-const modules = readdirSync(processRoot).filter(
-  (name) => name.endsWith(".ts") && name !== "intrinsics.ts",
-);
+/** Nested modules a test takes from the isolated graph, so their instances match it. */
+const nestedModules = ["owner/host-spawn.ts"];
+const modules = readdirSync(processRoot)
+  .filter((name) => name.endsWith(".ts") && name !== "intrinsics.ts")
+  .concat(nestedModules);
 
 /**
  * Bundle a fresh process graph with test-owned intrinsic forwarding seams.
