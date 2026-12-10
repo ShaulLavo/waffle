@@ -338,14 +338,23 @@ of ordinary filesystem resolution. A trailing slash or `/.` requires a directory
 current descriptor table**, including inherited/remapped stdio and fd 3 when the root preopen
 has moved. They use the same reopen operation, while also checking the path-open directory's
 rights and the requested inheriting rights. A missing descriptor returns `ENOENT` (44), not
-`EBADF`. On Linux each name is a symbolic link to an open file, and opens treat it as one.
+`EBADF`. `N` is a decimal number without a leading zero, as Linux's `name_to_int` reads it, so
+`/dev/fd/03` names no descriptor and returns `ENOENT` too. On Linux each name is a symbolic link to an open file, and opens treat it as one.
 `O_CREAT` opens it without creating anything, `O_CREAT | O_EXCL` returns `EEXIST` (20), and
 `O_CREAT | O_DIRECTORY` returns `EINVAL` (28) here as on every name. An open without the follow
 flag finds the link, unless a trailing slash follows it, and fails as it does on any
 [final link](#symbolic-links): `ENOTDIR` (54) with `O_DIRECTORY` and `ELOOP` (32) otherwise.
+`path_filestat_get` asks the filesystem first. When the filesystem has no entry for one of these
+names, a stat with the follow flag reports what `fd_filestat_get` reports for the descriptor, as
+following Linux's `/proc/self/fd` links reaches the open file. A stat without the follow flag
+does not reach the descriptor unless a trailing slash follows the name. Because `path_open` checks
+these names before the filesystem, a filesystem entry at one of them answers `stat` but not an
+open.
 `runtime_fs.path_open_cooperative` does the same when it confirms an alias. `O_TRUNC` empties a
 regular file and leaves a terminal, pipe or other stream alone, so a shell's
-`echo x > /dev/stderr` works. These are WASI-only virtual names: the filesystem does not
+`echo x > /dev/stderr` works. As on Linux, `O_TRUNC` asks for write permission on the file
+(`EACCES`, 2, otherwise) and empties it even in a read-only open, in `path_open` and spawn open
+actions alike. These are WASI-only virtual names: the filesystem does not
 install per-process entries or symlinks.
 
 A `wasi-libc` pathname open requests rights derived from the root preopen's inheriting mask,
@@ -562,7 +571,9 @@ applies its explicit `cwd` and descriptor bindings.
   `rightsInheriting` capped by the authorizing root's `rightsInheriting`. Staged `open` actions
   resolve through the same ordinary guest open namespace as `path_open` (`/dev/null`,
   `/dev/stdin`, `/dev/stdout`, `/dev/stderr`, `/dev/fd/N`, `/proc/self/fd/N`, and the synthetic
-  `/etc` files) against the staged descriptor table and root rights cap. Empty pathnames
+  `/etc` files) against the staged descriptor table and root rights cap, and answer as
+  `path_open` does: `O_CREAT` on a descriptor name opens it, `O_EXCL` finds it (`-EEXIST`), and
+  `O_CREAT` of a name ending in `/` is `-EISDIR` once its parents resolve. Empty pathnames
   in `open` or `chdir` fail with `-ENOENT` at action execution time. Leaving a named preopen
   behind an empty slot `>= 3` returns `-EINVAL`.
 - `searchPath`: optional colon-delimited `PATH` string (rejected on `exec` and rejected with
@@ -2072,13 +2083,14 @@ returns `EINVAL` without writing any destination byte.
 | 76     | gid      | The inode's group                                                                        |
 | 80     | blocks   | Logical-size 512-byte block estimate (`ceil(size / 4096) * 8` for non-empty regular files, else 0; not always physical storage allocation, e.g. inline diskfs files) |
 
-Preview 1 has no FIFO filetype, so a FIFO's Preview 1 record reports filetype 0 (unknown) and
-the extended filestat sets bit 3 (`FILESTAT_EXT_FIFO`). A directory entry for a FIFO reports
+Preview 1 has no FIFO filetype, so the Preview 1 record of a FIFO or a pipe descriptor reports
+filetype 0 (unknown), and the extended filestat sets bit 3 (`FILESTAT_EXT_FIFO`), so the libc
+profile's `fstat` of a pipe reports `S_IFIFO`, as Linux's does. A directory entry for a FIFO reports
 filetype 6, which wasi-libc's `<dirent.h>` names `DT_FIFO`.
 
 Every VFS inode sets bit 2 (`FILESTAT_EXT_BLOCKS`) with its 512-byte block count (0 for empty
 regular files and non-regular VFS inodes). A descriptor with no inode, such as a pipe, terminal
-stream or socket, reports flags zero and zero words. The rights, lookup flags and errors are those
+stream or socket, reports zero words, and flags zero apart from a pipe's bit 3. The rights, lookup flags and errors are those
 of `fd_filestat_get` and `path_filestat_get`.
 
 `path_access` checks effective permissions (`F_OK` 0, `X_OK` 1, `W_OK` 2, `R_OK` 4) on a relative
@@ -2297,6 +2309,12 @@ POSIX record locks), and `3` = `F_OFD_GETLK`, `4` = `F_OFD_SETLK`, `5` = `F_OFD_
 locks through EOF (infinity); negative `len` locks `[pos + len, pos)`. Resulting negative offsets
 return `EINVAL` (`28`); offsets above `Number.MAX_SAFE_INTEGER` return `EOVERFLOW` (`61`).
 
+- Checks run in Linux `fcntl(2)`'s order. A descriptor that is not open returns `EBADF` (`8`)
+  before anything else. Then an unknown `cmd`, `whence` or `type` returns `EINVAL`, and so does an
+  invalid range, or `EOVERFLOW` for one past the largest offset. The range is checked before an
+  `F_SETLK` type and the `F_GETLK` type is checked first, as Linux does. Then `F_GETLK` validates
+  `out_ptr` (`EFAULT`, `21`); the other commands never read it. Only then is the descriptor's
+  access mode checked, so an `F_UNLCK` on any open file succeeds.
 - `F_SETLK` / `F_SETLKW` (and their `F_OFD_*` variants) require `RIGHT_FD_READ` for `F_RDLCK` and
   `RIGHT_FD_WRITE` for `F_WRLCK` (`EBADF`, `8`, otherwise).
 - A lock owner never conflicts with itself: overlapping edits split, replace and coalesce ranges.

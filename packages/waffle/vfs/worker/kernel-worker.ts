@@ -49,6 +49,7 @@ import {
 import { ExecutableLeaseTable } from "./executable-leases.js";
 import { KernelCursors } from "./kernel-cursors.js";
 import { KernelEndpointHolds } from "./kernel-endpoint-holds.js";
+import { PageRequests } from "./page-request.js";
 import type { ExtentDisk } from "../diskfs/disk.js";
 import type { OpfsExtentDisk as OpfsDisk } from "../diskfs/opfs-disk.js";
 import { SpawnHost } from "./spawn-host.js";
@@ -195,10 +196,13 @@ export class VfsKernelWorkerHost {
   /** Join every admitted host request and every admitted guest lane request. */
   private readonly joinAdmitted: () => Promise<void>;
   private disposed = false;
+  /** The kernel's requests the page answers (`ANSWER_PAGE_REQUEST`). */
+  private readonly page = new PageRequests(() => this.emitEvent);
   /** The pipe-end rings lanes hand over once the page serves its pipes. */
   private readonly endpointHolds = new KernelEndpointHolds(
     () => this.emitEvent,
     () => !this.disposed,
+    this.page,
   );
   /** `ENDPOINT_IO`'s server: each part loads on the first operation that reaches it. */
   private readonly endpointRelay: EndpointRelayServer = {
@@ -210,10 +214,7 @@ export class VfsKernelWorkerHost {
     },
   };
   /** The synthetic-file cursors lanes post to the page, which the kernel relays on request. */
-  private readonly cursors = new KernelCursors(
-    () => this.emitEvent,
-    () => !this.disposed,
-  );
+  private readonly cursors = new KernelCursors(() => this.emitEvent, this.page);
 
   constructor(emitEvent?: KernelEventSink, options: KernelWorkerHostOptions = {}) {
     this.emitEvent = emitEvent;
@@ -364,6 +365,11 @@ export class VfsKernelWorkerHost {
     }
     if (req.type === KernelRequestType.END_PARKED_WAITS) {
       await this.endParkedWaits();
+      return ok(req.id);
+    }
+    // An answer settles a request the kernel already made, whatever state it is in now.
+    if (req.type === KernelRequestType.ANSWER_PAGE_REQUEST) {
+      this.page.answered(req.request, req.value);
       return ok(req.id);
     }
     if (!this.initialized && this.initPromise) {
@@ -1483,6 +1489,8 @@ export class VfsKernelWorkerHost {
   async dispose(): Promise<void> {
     if (this.disposed) return;
     this.disposed = true;
+    // The page answers until it disposes the kernel; from here on nothing waits for an answer.
+    this.page.stop();
     // Fence takeover before anything async: a request arriving from here on is never joined.
     const takeoverClosed = this.takeover?.close();
     this.unsubAutoSync();

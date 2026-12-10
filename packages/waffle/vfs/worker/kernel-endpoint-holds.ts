@@ -5,7 +5,7 @@ import {
   type EndpointRetirement,
 } from "../kernel/endpoint-holds.js";
 import type { PipeRingRelay, PipeRingSource } from "./pipe-ring-relay.js";
-import { askPage } from "./page-request.js";
+import type { PageRequests } from "./page-request.js";
 import { PipeRingEventType, TerminalEventType, type KernelEventSink } from "./protocol.js";
 
 /**
@@ -23,6 +23,7 @@ export class KernelEndpointHolds implements EndpointHoldHooks {
   constructor(
     private readonly emit: () => KernelEventSink | undefined,
     private readonly active: () => boolean,
+    private readonly page: PageRequests,
   ) {}
 
   /** The page serves the kernel's endpoint requests from now. */
@@ -74,11 +75,11 @@ export class KernelEndpointHolds implements EndpointHoldHooks {
   }
 
   private request(pipeId: string, installer: number): Promise<PipeSharedHandle | undefined> {
-    return askPage(this.emit(), this.active(), (reply) => ({
+    return this.page.ask<PipeSharedHandle>((request) => ({
       type: PipeRingEventType.REQUEST,
       pipeId,
       installer,
-      reply,
+      request,
     }));
   }
 }

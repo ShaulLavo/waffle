@@ -5,8 +5,8 @@
 //! build. It has no `std`, no `unsafe`, and explicit limits on input size and analysis work, so
 //! hostile input yields a named rejection or an error, never a panic or an unbounded run.
 //!
-//! The current entry point, [`analyze`], runs admission and the closure, and projects what the
-//! fork transform will cost without transforming anything.
+//! [`analyze`] runs admission and the closure without transforming anything; [`transform`] runs
+//! the fork continuation transform.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -17,15 +17,14 @@ pub mod abi;
 pub mod admit;
 mod analysis;
 pub mod closure;
+mod emit;
+mod ir;
 pub mod liveness;
 mod module;
-pub mod project;
 pub mod runtime;
-pub mod shape;
-mod walk;
+pub mod transform;
 
-pub use analysis::{
-    Analysis, AnalyzeError, AnalyzeOptions, ClosureRow, HotFunction, Leaf, Routing, SavedSets,
-    analyze,
-};
+pub use analysis::{Analysis, AnalyzeError, AnalyzeOptions, ClosureRow, Leaf, Liveness, analyze};
 pub use module::MAX_INPUT_BYTES;
+pub use runtime::{Levers, MAX_RECORD_BYTES};
+pub use transform::{TransformError, TransformOptions, TransformStats, Transformed, transform};

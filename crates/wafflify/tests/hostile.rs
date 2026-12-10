@@ -44,7 +44,7 @@ fn seed() -> Vec<u8> {
 }
 
 fn options() -> AnalyzeOptions {
-    AnalyzeOptions::input(None, None)
+    AnalyzeOptions::input(None)
 }
 
 #[test]

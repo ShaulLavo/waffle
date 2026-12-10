@@ -14,7 +14,12 @@ import { resolvePath } from "../../core/embedder-paths.js";
 import { dirname, normalize } from "../../core/path.js";
 import { canonical, splitParentAndLeaf } from "./adapter-helpers.js";
 import { NodeKinds } from "../../core/node-kinds.js";
-import { SyntheticKind, SyntheticName, stdioFdForName } from "../../core/synthetic-names.js";
+import {
+  descriptorForName,
+  SyntheticKind,
+  SyntheticName,
+  stdioFdForName,
+} from "../../core/synthetic-names.js";
 import { servedSyntheticFile, SyntheticDirectory } from "../../core/synthetic-files.js";
 
 const VIRTUAL_DIRECTORIES: readonly string[] = [
@@ -56,7 +61,7 @@ function directLogicalAlias(path: string): number | undefined {
   const normalized = parts.filter((part) => part && part !== ".").join("/");
   if (normalized === `dev/${last}`) return stdioFdForName(last);
   if (normalized === `dev/fd/${last}` || normalized === `proc/self/fd/${last}`) {
-    return /^\d+$/.test(last) ? Number(last) : undefined;
+    return descriptorForName(last);
   }
   return undefined;
 }
@@ -311,9 +316,8 @@ class CooperativeWalk {
       const stdio = stdioFdForName(part);
       if (stdio !== undefined) return this.finishAlias(stdio);
     }
-    if (this.isFdParent() && /^\d+$/.test(part)) {
-      return this.finishAlias(Number(part));
-    }
+    const fd = this.isFdParent() ? descriptorForName(part) : undefined;
+    if (fd !== undefined) return this.finishAlias(fd);
     return undefined;
   }
 

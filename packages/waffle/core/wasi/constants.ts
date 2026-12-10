@@ -59,6 +59,7 @@ export function isSupportedFileSize(size: bigint): boolean {
 
 // filetype, oflags / fdflags
 export {
+  FT_UNKNOWN,
   FT_CHAR,
   FT_DIR,
   FT_FILE,

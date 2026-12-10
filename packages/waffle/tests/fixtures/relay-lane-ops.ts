@@ -1,6 +1,7 @@
 import { ProcessError } from "../../core/control/errors.js";
 import type { DescriptorTable } from "../../core/descriptors.js";
 import { RIGHT_FD_READ, RIGHT_FD_WRITE, RIGHT_POLL_FD_READWRITE } from "../../core/rights.js";
+import { LOOKUP_SYMLINK_FOLLOW } from "../../core/wasi/preview1-flags.js";
 import { runTtyIoctl } from "../../proc/abi/tty.js";
 import type { PipeEndpointHandle } from "../../proc/pipes.js";
 import { ttyIoctlOutputLength } from "../../proc/tty/table.js";
@@ -40,6 +41,8 @@ export const RelayLaneOp = {
   PIPE: "pipe",
   /** Open a pty for process `pid` through the lane's own owner transport (`LanePty`). */
   OPEN_PTY: "open-pty",
+  /** `path_open` of `text` under `/` with `oflags`, `rights` and `fdflags`: the errno and the fd. */
+  OPEN: "open",
 } as const;
 export type RelayLaneOpName = (typeof RelayLaneOp)[keyof typeof RelayLaneOp];
 
@@ -94,6 +97,9 @@ export interface RelayLaneRequest {
   readonly slot?: RelaySlotRef;
   readonly offset?: bigint;
   readonly whence?: number;
+  readonly oflags?: number;
+  readonly rights?: bigint;
+  readonly fdflags?: number;
   /** An `IOCTL`'s request number. */
   readonly request?: number;
   /** An `IOCTL`'s input bytes. */
@@ -120,6 +126,12 @@ export interface IoctlResult {
 export interface FdstatResult {
   readonly errno: number;
   readonly filetype: number;
+}
+
+/** What an `OPEN` returned. */
+export interface OpenResult {
+  readonly errno: number;
+  readonly fd: number;
 }
 
 /** What a `SEEK` or `TELL` returned. */
@@ -183,6 +195,10 @@ const FILESTAT_INO = 8;
 const FILESTAT_FILETYPE = 16;
 const FILESTAT_SIZE = 32;
 const FDSTAT_OUT = 1664;
+const OPEN_OUT = 1784;
+const OPEN_PATH = 1792;
+/** The `/` preopen every relay test lane opens names under. */
+const ROOT_FD = 3;
 /** Where an ioctl's argument is staged, past the other scratch. */
 const IOCTL_ARG = 2048;
 
@@ -260,4 +276,32 @@ export function ioctlLane(
   }
   const outLength = result === 0 ? ttyIoctlOutputLength(request) : 0;
   return { result, output: span(IOCTL_ARG, outLength).slice() };
+}
+
+/** `path_open` of `path` under `/` on `lane`. */
+export function openLane(
+  lane: CallingLane,
+  path: string,
+  options: {
+    readonly oflags?: number;
+    readonly rights?: bigint;
+    readonly fdflags?: number;
+  } = {},
+): OpenResult {
+  const encoded = new TextEncoder().encode(path);
+  new Uint8Array(lane.memory.buffer).set(encoded, OPEN_PATH);
+  const errno = lane.call(
+    "path_open",
+    ROOT_FD,
+    LOOKUP_SYMLINK_FOLLOW,
+    OPEN_PATH,
+    encoded.length,
+    options.oflags ?? 0,
+    options.rights ?? 0n,
+    0n,
+    options.fdflags ?? 0,
+    OPEN_OUT,
+  );
+  const fd = errno === 0 ? new DataView(lane.memory.buffer).getUint32(OPEN_OUT, true) : -1;
+  return { errno, fd };
 }
