@@ -16,6 +16,8 @@ export const RelayLaneOp = {
    * that passed that check before another lane narrowed the slot does.
    */
   STREAM_READ: "stream-read",
+  /** One `poll_oneoff` for `fd` readable, with no timeout. */
+  POLL: "poll",
   SPAWN: "spawn",
   EXEC: "exec",
 } as const;
@@ -60,6 +62,12 @@ export interface RelayIoResult {
   readonly error?: number;
 }
 
+/** What a `RelayLaneOp.POLL` returned: its errno, and each event's type. */
+export interface PollResult {
+  readonly errno: number;
+  readonly events: readonly number[];
+}
+
 /** A spawn or exec attempt: the process errno it was refused with, or `0`. */
 export interface ProcessAttempt {
   readonly errno: number;
@@ -73,5 +81,6 @@ export function relayLanePreview1(): WebAssembly.Module {
     { name: "fd_write", parameters: ["i32", "i32", "i32", "i32"] },
     { name: "fd_close", parameters: ["i32"] },
     { name: "fd_fdstat_set_rights", parameters: ["i32", "i64", "i64"] },
+    { name: "poll_oneoff", parameters: ["i32", "i32", "i32", "i32"] },
   ]);
 }

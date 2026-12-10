@@ -19,6 +19,7 @@ import {
   RelayControl,
   RelayIo,
   RelayLaneOp,
+  type PollResult,
   type ProcessAttempt,
   type RelayIoResult,
   type RelayLaneRequest,
@@ -37,6 +38,15 @@ const IOVEC = 64;
 const NBYTES = 96;
 const DATA = 512;
 const RELAY_BYTES = 64;
+const SUBSCRIPTION = 1024;
+const EVENTS = 1152;
+const NEVENTS = 1280;
+const SUBSCRIPTION_BYTES = 48;
+const EVENT_BYTES = 32;
+const SUBSCRIPTION_TAG = 8;
+const SUBSCRIPTION_FD = 16;
+const EVENT_TYPE = 10;
+const EVENTTYPE_FD_READ = 1;
 const utf8 = new TextEncoder();
 const text = new TextDecoder();
 
@@ -89,6 +99,22 @@ function streamRead(target: KernelLane, fd: number): RelayIoResult {
   const buffer = new Uint8Array(RELAY_BYTES);
   const result = stream.tryRead!([buffer]);
   return { result, text: text.decode(buffer.subarray(0, Math.max(result, 0))) };
+}
+
+/** `poll_oneoff` for `fd` readable, with no clock: it returns only once the end is readable. */
+function poll(target: KernelLane, fd: number): PollResult {
+  const view = new DataView(target.memory.buffer);
+  new Uint8Array(target.memory.buffer, SUBSCRIPTION, SUBSCRIPTION_BYTES).fill(0);
+  view.setUint8(SUBSCRIPTION + SUBSCRIPTION_TAG, EVENTTYPE_FD_READ);
+  view.setUint32(SUBSCRIPTION + SUBSCRIPTION_FD, fd, true);
+  const errno = target.call("poll_oneoff", SUBSCRIPTION, EVENTS, 1, NEVENTS);
+  const count = errno === 0 ? view.getUint32(NEVENTS, true) : 0;
+  return {
+    errno,
+    events: Array.from({ length: count }, (_, index) =>
+      view.getUint8(EVENTS + index * EVENT_BYTES + EVENT_TYPE),
+    ),
+  };
 }
 
 function processClient(target: KernelLane, posted: WorkerProcessMessage[]): WorkerProcessClient {
@@ -147,6 +173,8 @@ function run(target: KernelLane, request: RelayLaneRequest): unknown {
       return relayIo(request);
     case RelayLaneOp.STREAM_READ:
       return streamRead(target, request.fd);
+    case RelayLaneOp.POLL:
+      return poll(target, request.fd);
     case RelayLaneOp.SPAWN:
       return attempt(target, false);
     case RelayLaneOp.EXEC:

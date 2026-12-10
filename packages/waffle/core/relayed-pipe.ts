@@ -86,8 +86,13 @@ class RelayedPipe implements Stream {
     /** The ring notifies `wait.wake`, the process directory's word, so a wait on it never misses. */
     private readonly directoryWake: boolean,
   ) {}
-  get notification(): Int32Array {
-    return this.wait.wake;
+  /**
+   * The word a poll may sleep on with no timeout: the process directory's, only when the ring
+   * notifies it. A pipe from elsewhere has none here, so a poll rechecks it as it rechecks any
+   * stream without one.
+   */
+  get notification(): Int32Array | undefined {
+    return this.directoryWake ? this.wait.wake : undefined;
   }
   withHandle(handle: FileHandle): Stream {
     return endpoint(new RelayedPipe(handle, this.relay, this.wait, this.directoryWake));

@@ -3,7 +3,8 @@ import { SlotKind } from "../core/slot-kind.js";
 import { SlotAccess } from "../vfs/kernel/index.js";
 import { VfsOpcode } from "../vfs/transport/lane-layout.js";
 import { describeSlot } from "../vfs/transport/slot-description.js";
-import { RelayLaneOp } from "./fixtures/relay-lane-ops.js";
+import { EVENTTYPE_FD_READ } from "../core/wasi/constants.js";
+import { RelayLaneOp, type PollResult, type RelayLaneOpName } from "./fixtures/relay-lane-ops.js";
 import {
   blockedWindow,
   eventually,
@@ -50,36 +51,56 @@ test(
   TEST_CAP_MS,
 );
 
+/** A blocking read of `fd` by B, or a `poll_oneoff` for it readable, and what it must return. */
+type BlockedWait = readonly [op: RelayLaneOpName, expected: ReadResult | PollResult];
+const BLOCKED_READ: BlockedWait = [RelayLaneOp.READ, { errno: 0, text: "wake" }];
+const BLOCKED_POLL: BlockedWait = [RelayLaneOp.POLL, { errno: 0, events: [EVENTTYPE_FD_READ] }];
+
 /**
- * B blocks reading a pipe A installed, and only A's write ends the wait: no signal and no job
- * change notifies B. `ownWake`: the pipe's ring notifies a word of its own, as a pipe created under
- * another root does, rather than the process directory's word B waits on.
+ * B blocks on a pipe A installed, with no timeout, and only A's write ends the wait: no signal and
+ * no job change notifies B. `ownWake`: the pipe's ring notifies a word of its own, as a pipe created
+ * under another root does, rather than the process directory's word B waits on.
  */
-async function expectBlockedReadWakesOnWrite(ownWake: boolean): Promise<void> {
+async function expectBlockedWaitWakesOnWrite(
+  ownWake: boolean,
+  [op, expected]: BlockedWait,
+): Promise<void> {
   await withRelayLanes(async ({ a, b, pipe }) => {
     const { read, write } = pipe({ ownWake });
     expect(describeSlot(a.fs.client, read).directoryWake).toBe(!ownWake);
     let answered = false;
-    const reply = b.run<ReadResult>(RelayLaneOp.READ, read, { count: 16 }).finally(() => {
+    const reply = b.run(op, read, { count: 16 }).finally(() => {
       answered = true;
     });
     await blockedWindow();
     expect(answered).toBe(false);
     expect(writeText(a, write, "wake")).toBe(0);
-    expect(await reply).toEqual({ errno: 0, text: "wake" });
+    expect(await reply).toEqual(expected);
   });
 }
 
 test(
   "B's blocking read wakes when A writes, with no timed recheck to hide a lost wakeup",
   // B's wait on its directory's word has no timeout: a lost notify blocks it until the test's cap.
-  () => expectBlockedReadWakesOnWrite(false),
+  () => expectBlockedWaitWakesOnWrite(false, BLOCKED_READ),
   TEST_CAP_MS,
 );
 
 test(
   "B's blocking read of a pipe whose ring notifies another word still wakes when A writes",
-  () => expectBlockedReadWakesOnWrite(true),
+  () => expectBlockedWaitWakesOnWrite(true, BLOCKED_READ),
+  TEST_CAP_MS,
+);
+
+test(
+  "B's poll with no timeout wakes when A writes, with no timed recheck to hide a lost wakeup",
+  () => expectBlockedWaitWakesOnWrite(false, BLOCKED_POLL),
+  TEST_CAP_MS,
+);
+
+test(
+  "B's poll with no timeout of a pipe whose ring notifies another word still wakes when A writes",
+  () => expectBlockedWaitWakesOnWrite(true, BLOCKED_POLL),
   TEST_CAP_MS,
 );
 
