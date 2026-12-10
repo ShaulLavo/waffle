@@ -2925,7 +2925,8 @@ const repositoryRoot = fileURLToPath(new URL("../../../", import.meta.url));
 /**
  * Real paths, relative to the repository root, of the `entries` and every file they import
  * transitively. Path filters and hashFiles see a symlink's target, never the link, so the closure
- * resolves each one; an import that resolves to nothing fails instead of being skipped.
+ * resolves each one and, as Node does, resolves its imports from the target's directory. An
+ * import that resolves to nothing fails instead of being skipped.
  */
 function importClosure(entries: readonly string[]): string[] {
   const transpiler = new Bun.Transpiler({ loader: "ts" });
@@ -2939,14 +2940,22 @@ function importClosure(entries: readonly string[]): string[] {
       .scanImports(readFileSync(real, "utf8"))
       .filter((entry) => entry.path.startsWith("."));
     for (const { path } of imports) {
-      const target = resolve(dirname(file), path);
+      const target = resolve(dirname(real), path);
       if (!existsSync(target))
-        throw new Error(`${relative(repositoryRoot, file)}: unresolved ${path}`);
+        throw new Error(`${relative(repositoryRoot, real)}: unresolved ${path}`);
       pending.push(target);
     }
   }
   return Array.from(seen, (path) => relative(repositoryRoot, path)).toSorted();
 }
+
+/** Pins set once in the workflow env and read by the CPython asset key and its build steps. */
+const workflowPins = [
+  "NODE_VERSION",
+  "WASI_SDK_SHA256",
+  "PYTHON_DRIVER_URL",
+  "PYTHON_DRIVER_SHA256",
+] as const;
 
 test("Python's browser gates run in browser-webkit on every CPython build or network input", () => {
   // Every path the retired link-only filter covered still compiles CPython and runs the gates.
@@ -3034,24 +3043,12 @@ test("Python's browser gates run in browser-webkit on every CPython build or net
   expect(() => importClosure(["packages/python/test/missing-entry.ts"])).toThrow();
   // Pins live once in the workflow env; the key and the steps read them from there.
   const env = record(workflow.env);
-  for (const name of [
-    "NODE_VERSION",
-    "WASI_SDK_SHA256",
-    "PYTHON_DRIVER_URL",
-    "PYTHON_DRIVER_SHA256",
-  ])
-    expect(typeof env[name], name).toBe("string");
+  for (const name of workflowPins) expect(typeof env[name], name).toBe("string");
   expect(key).toStartWith(
     "python-test-assets-v2-${{ runner.os }}-${{ runner.arch }}-sdk-${{ env.WASI_SDK_SHA256 }}-node-${{ env.NODE_VERSION }}-driver-${{ env.PYTHON_DRIVER_SHA256 }}-${{ hashFiles(",
   );
   const rawCi = readFileSync(new URL("../../../.github/workflows/ci.yml", import.meta.url), "utf8");
-  for (const name of [
-    "NODE_VERSION",
-    "WASI_SDK_SHA256",
-    "PYTHON_DRIVER_URL",
-    "PYTHON_DRIVER_SHA256",
-  ])
-    expect(rawCi.split(String(env[name])).length - 1, name).toBe(1);
+  for (const name of workflowPins) expect(rawCi.split(String(env[name])).length - 1, name).toBe(1);
   expect(
     record(browserWebkitSteps.find((step) => step.uses === "./.github/actions/setup-tools")?.with)[
       "node-version"
@@ -3112,6 +3109,23 @@ test("Python's browser gates run in browser-webkit on every CPython build or net
   }
 });
 
+/** The path filters behind a selection output, following its `any` and `pick` derivation. */
+function filtersBehind(output: string): string[] {
+  const script = String(select?.run);
+  const combined = script.match(new RegExp(`^ *${output}=\\$\\(any (.*)\\)$`, "m"));
+  if (combined)
+    return Array.from(combined[1]!.matchAll(/"\$([a-z0-9_]+)"/g), (match) =>
+      filtersBehind(match[1]!),
+    ).flat();
+  const picked = script.match(new RegExp(`^ *${output}=\\$\\(pick "\\$(P_[A-Z0-9_]+)"\\)$`, "m"));
+  if (!picked) throw new Error(`no selection derivation for ${output}`);
+  const source = String(record(select?.env)[picked[1]!]).match(
+    /steps\.paths\.outputs\.([a-z0-9_]+)/,
+  );
+  if (!source) throw new Error(`${picked[1]} reads no path filter`);
+  return [source[1]!];
+}
+
 test("one composite action owns the patched libc cache for every job that restores it", () => {
   const libcCache = programsSteps.find(
     (step) => step.name === "Cache singular patched libc for guest programs",
@@ -3123,17 +3137,12 @@ test("one composite action owns the patched libc cache for every job that restor
     "utf8",
   );
   expect(libcAction).toContain("key: wasi-libc-34.0-runner-temp-v1-");
-  for (const name of [
-    "awk",
-    "search",
-    "sed",
-    "diffutils",
-    "jq",
-    "tar",
-    "git_wasi",
-    "findutils",
-    "coreutils",
-    "checksums",
-  ])
+  // Every filter that selects the programs job's libc restore, and the CPython compile's, selects
+  // the action that defines it.
+  const consumers = filtersBehind("need_wasi_libc");
+  expect(consumers).toContain("findutils");
+  expect(consumers).toContain("coreutils");
+  expect(consumers.length).toBeGreaterThanOrEqual(10);
+  for (const name of consumers.concat(["python_browser"]))
     expect(selected(name, ".github/actions/wasi-libc-cache/action.yml"), name).toBe(true);
 });

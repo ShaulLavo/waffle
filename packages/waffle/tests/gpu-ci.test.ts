@@ -22,9 +22,12 @@ test("the producer restores the pinned SDK even when every compiled fixture cach
   const install = steps.find((step) => step.includes("name: Install pinned wasi-sdk 34"));
   expect(sdk).toBeDefined();
   expect(sdk).toContain("need_browser_wasi_sdk == 'true'");
-  expect(sdk).toContain(
-    "wasi-sdk-34-b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4",
+  // The SDK digest is pinned once in the workflow env; the cache key and the check read it.
+  expect(workflow).toContain(
+    "\n  WASI_SDK_SHA256: b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4\n",
   );
+  expect(sdk).toContain("wasi-sdk-34-${{ env.WASI_SDK_SHA256 }}");
+  expect(install).toContain('"$WASI_SDK_SHA256" wasi-sdk.tar.gz | sha256sum --check --status');
   expect(install).toContain("steps.sdk.outputs.cache-hit != 'true'");
   expect(install).not.toContain("steps.fixtures");
   expect(install).not.toContain("steps.gpu-fixture");

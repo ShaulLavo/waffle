@@ -13,6 +13,7 @@ import { resolve } from "node:path";
 import { workspaceRoot } from "./build-config.ts";
 import {
   coreutilsStagedCacheKey,
+  coreutilsStagedTrackedInputPaths,
   extractCoreutilsProducerRecipe,
   hashDirectoryTree,
   type CoreutilsStagedKeyToolchains,
@@ -71,13 +72,15 @@ const baseToolchains: CoreutilsStagedKeyToolchains = {
 
 const baseFileHashes = [{ path: "Cargo.lock", sha256: "f".repeat(64) }] as const;
 
-function computeKey(overrides: {
-  root?: string;
-  env?: NodeJS.ProcessEnv;
-  workflowText?: string;
-  toolchains?: CoreutilsStagedKeyToolchains;
-  fileHashes?: readonly { readonly path: string; readonly sha256: string }[];
-} = {}) {
+function computeKey(
+  overrides: {
+    root?: string;
+    env?: NodeJS.ProcessEnv;
+    workflowText?: string;
+    toolchains?: CoreutilsStagedKeyToolchains;
+    fileHashes?: readonly { readonly path: string; readonly sha256: string }[];
+  } = {},
+) {
   return coreutilsStagedCacheKey({
     root: overrides.root ?? workspaceRoot,
     env: overrides.env ?? baseEnv,
@@ -141,25 +144,28 @@ test("coreutils staged cache key forces a miss on producer step, toolchain, env,
   expect(mutatedEchoWorkflow).not.toBe(baseWorkflow);
   expect(computeKey({ workflowText: mutatedEchoWorkflow })).not.toBe(baseline);
 
-  // 2. Bumping the Programs job Node pin must change the key.
-  const programsStart = baseWorkflow.indexOf("\n  programs:\n");
-  expect(programsStart).toBeGreaterThan(0);
-  const programsSection = baseWorkflow.slice(programsStart);
-  const mutatedNodeWorkflow =
-    baseWorkflow.slice(0, programsStart) +
-    programsSection.replace('node-version: "26.12.1"', 'node-version: "26.13.0"');
+  // 2. Bumping the Node pin the Programs job reads from the workflow env must change the key.
+  const programsSection = baseWorkflow.slice(baseWorkflow.indexOf("\n  programs:\n"));
+  expect(programsSection).toContain("node-version: ${{ env.NODE_VERSION }}");
+  const mutatedNodeWorkflow = baseWorkflow.replace(
+    '\n  NODE_VERSION: "26.12.1"\n',
+    '\n  NODE_VERSION: "26.13.0"\n',
+  );
   expect(mutatedNodeWorkflow).not.toBe(baseWorkflow);
   expect(computeKey({ workflowText: mutatedNodeWorkflow })).not.toBe(baseline);
 
-  // 3. Changing the WASI SDK installer digest in jobs.programs must change the key.
-  const mutatedSdkWorkflow =
-    baseWorkflow.slice(0, programsStart) +
-    programsSection.replace(
-      "b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4",
-      "0".repeat(64),
-    );
+  // 3. Changing the WASI SDK installer digest the Programs job reads from the workflow env must
+  // change the key.
+  expect(programsSection).toContain('"$WASI_SDK_SHA256" wasi-sdk.tar.gz');
+  const mutatedSdkWorkflow = baseWorkflow.replace(
+    "\n  WASI_SDK_SHA256: b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4\n",
+    `\n  WASI_SDK_SHA256: ${"0".repeat(64)}\n`,
+  );
   expect(mutatedSdkWorkflow).not.toBe(baseWorkflow);
   expect(computeKey({ workflowText: mutatedSdkWorkflow })).not.toBe(baseline);
+
+  // 3b. The patched libc cache action is a tracked input, so its key recipe reaches the key.
+  expect(coreutilsStagedTrackedInputPaths).toContain(".github/actions/wasi-libc-cache");
 
   // 4. Changing live Node zlib/brotli or binary digest must change the key.
   expect(
