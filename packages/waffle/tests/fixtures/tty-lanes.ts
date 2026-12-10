@@ -42,7 +42,7 @@ const OPEN_OUT = 2304;
 const OWNER_CAP_MS = 10_000;
 
 /** The process owner on a thread of its own. */
-export class TtyOwner {
+class TtyOwner {
   /** Faults the owner reported. */
   readonly faults: string[] = [];
   readonly #worker = new Worker(new URL("./tty-owner-worker.ts", import.meta.url).href, {
@@ -111,7 +111,7 @@ export class TtyOwner {
 }
 
 /** A pty a lane opened: both descriptors in that lane's table, and the pair's table slot. */
-export interface LanePty {
+interface LanePty {
   readonly master: number;
   readonly slave: number;
   readonly slot: number;
@@ -120,7 +120,7 @@ export interface LanePty {
 }
 
 /** Terminal holds the kernel retired that the page has not handed the owner yet. */
-export interface HeldReleases {
+interface HeldReleases {
   deliver(): void;
 }
 

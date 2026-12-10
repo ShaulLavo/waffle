@@ -179,7 +179,7 @@ export function encodeOwnerTtyClose(endpointId: number): Uint8Array {
 }
 
 /** Encode a TTY describe request frame. */
-export function encodeOwnerTtyDescribe(endpointId: number): Uint8Array {
+function encodeOwnerTtyDescribe(endpointId: number): Uint8Array {
   const { bytes, view } = allocTtyFrame(TtyOwnerRequestKind.TTY_DESCRIBE, 4);
   dataViewSetUint32(view, 2, checkedPositiveU32(endpointId), true);
   return bytes;
