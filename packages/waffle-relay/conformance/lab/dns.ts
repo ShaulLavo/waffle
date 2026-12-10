@@ -1,20 +1,29 @@
-// Scripted lab resolver: answers A and AAAA per name from a JSON table, or fails one family on
-// purpose (SERVFAIL, a dropped query, a late answer). Authoritative for everything it is asked;
+// Scripted lab resolver: answers A and AAAA per name from a JSON table, rotates through listed
+// answers, or fails one family on purpose (SERVFAIL, a dropped query, a late answer). Authoritative for everything it is asked;
 // nothing leaves the lab. Usage: bun dns.ts <table.json> [port=53]
 import { createSocket } from "node:dgram";
 import { readFileSync } from "node:fs";
 import { isIPv4 } from "node:net";
 
-/** An address list, or a failure for this family. `delay` answers late (resolver timeout rows). */
+/**
+ * An address list, or a failure for this family. `delay` answers late (resolver timeout rows);
+ * `rotate` answers its lists in turn, one per query for this name and family, then starts over.
+ */
 export type Answer =
   | readonly string[]
   | "servfail"
   | "drop"
-  | { readonly delay: number; readonly addresses: readonly string[] };
+  | { readonly delay: number; readonly addresses: readonly string[] }
+  | { readonly rotate: readonly (readonly string[])[] };
 export type Table = Readonly<Record<string, { readonly A?: Answer; readonly AAAA?: Answer }>>;
 
 const A = 1;
 const AAAA = 28;
+/**
+ * Every answer's TTL. Nonzero, as real answers are: a client's resolver keeps a name it learned
+ * from a zero-TTL answer for no time at all (Waffle's kernel name hints, for one).
+ */
+const TTL_SECONDS = 60;
 
 function questionEnd(message: Buffer): number {
   let offset = 12;
@@ -66,17 +75,32 @@ function reply(query: Buffer, rcode: number, type: number, addresses: readonly s
         record.writeUInt16BE(0xc00c, 0);
         record.writeUInt16BE(type, 2);
         record.writeUInt16BE(1, 4);
-        record.writeUInt32BE(0, 6);
+        record.writeUInt32BE(TTL_SECONDS, 6);
         record.writeUInt16BE(data.length, 10);
         return Buffer.concat([record, data]);
       });
   return Buffer.concat([header, query.subarray(12, end)].concat(records));
 }
 
-/** The response for one query, a delay before sending it, or null to drop it. */
-export function answer(table: Table, query: Buffer): { delay: number; message: Buffer } | null {
+/** The next of `lists` for `key`, advancing its turn in `turns`. */
+function rotation(turns: Map<string, number>, key: string, lists: readonly (readonly string[])[]) {
+  const turn = turns.get(key) ?? 0;
+  turns.set(key, turn + 1);
+  return lists[turn % lists.length] ?? [];
+}
+
+/**
+ * The response for one query, a delay before sending it, or null to drop it. `turns` holds the
+ * rotation position per name and family across queries.
+ */
+export function answer(
+  table: Table,
+  query: Buffer,
+  turns: Map<string, number> = new Map(),
+): { delay: number; message: Buffer } | null {
   const type = query.readUInt16BE(questionEnd(query) - 4);
-  const entry = table[questionName(query)];
+  const name = questionName(query);
+  const entry = table[name];
   if (!entry) return { delay: 0, message: reply(query, 3, type, []) };
   if (type !== A && type !== AAAA) return { delay: 0, message: reply(query, 0, type, []) };
   const result = type === A ? entry.A : entry.AAAA;
@@ -85,14 +109,19 @@ export function answer(table: Table, query: Buffer): { delay: number; message: B
   if (result === undefined) return { delay: 0, message: reply(query, 0, type, []) };
   if ("delay" in result)
     return { delay: result.delay, message: reply(query, 0, type, result.addresses) };
+  if ("rotate" in result) {
+    const addresses = rotation(turns, `${name}/${type}`, result.rotate);
+    return { delay: 0, message: reply(query, 0, type, addresses) };
+  }
   return { delay: 0, message: reply(query, 0, type, result) };
 }
 
 if (import.meta.main) {
   const table: Table = JSON.parse(readFileSync(process.argv[2]!, "utf8"));
   const socket = createSocket("udp4");
+  const turns = new Map<string, number>();
   socket.on("message", (message, peer) => {
-    const result = answer(table, message);
+    const result = answer(table, message, turns);
     console.log(
       JSON.stringify({
         name: questionName(message),

@@ -10,6 +10,8 @@
 //! - Every returned address is classified. Mixed public and private answers, and IPv4-mapped
 //!   answers, are denied.
 //! - The dialer receives exactly one admitted numeric address, never a name.
+//! - A numeric `host` is a pin (ADR 008): a candidate vouches for it only when the pin is the
+//!   public literal itself or appears in the name's complete, classified answer set.
 //!
 //! A reply's CNAME chain is followed only once validated ([`crate::chain`]); an invalid chain
 //! fails closed as `dns-failed`. Grants are exact names and every dialed address is classified.
@@ -42,6 +44,7 @@ use tokio::time::Instant;
 
 use crate::address::is_public;
 use crate::chain::{self, MAX_CHAIN};
+use crate::destination::Target;
 use crate::error::TcpErrorCode;
 use crate::policy::Destination;
 
@@ -77,9 +80,43 @@ pub async fn resolve_destination<R: Resolve>(
         return Ok(SocketAddr::new(ip, connect.port));
     }
     if let Some(ip) = destination.target.ip() {
-        return classify(vec![ip]).map(|ip| SocketAddr::new(ip, port));
+        classify(&[ip])?;
+        return Ok(SocketAddr::new(ip, port));
     }
-    let name = &destination.target.host;
+    let answers = resolve_name(&destination.target.host, resolver, deadline).await?;
+    Ok(SocketAddr::new(select(&answers), port))
+}
+
+/// Whether `candidate` vouches for the numeric `pin` (ADR 008 pinned admission): a literal when
+/// it is the public pin itself, a name when its complete, classified answer set contains the pin.
+/// A name that cannot vouch, whatever the reason, is `destination-denied`; only the open's budget
+/// running out is `target-timeout`. No address is selected: the caller dials exactly the pin.
+pub async fn vouches<R: Resolve>(
+    candidate: &Target,
+    pin: IpAddr,
+    resolver: &R,
+    deadline: Instant,
+) -> Result<(), TcpErrorCode> {
+    let answers = match candidate.ip() {
+        Some(literal) => classify(&[literal]).map(|()| vec![literal]),
+        None => resolve_name(&candidate.host, resolver, deadline).await,
+    };
+    let answers = answers.map_err(|code| match code {
+        TcpErrorCode::TargetTimeout => code,
+        _ => TcpErrorCode::DestinationDenied,
+    })?;
+    if !answers.contains(&pin) {
+        return Err(TcpErrorCode::DestinationDenied);
+    }
+    Ok(())
+}
+
+/// Both families of `name`, looked up together within `deadline`, then classified as a whole.
+async fn resolve_name<R: Resolve>(
+    name: &str,
+    resolver: &R,
+    deadline: Instant,
+) -> Result<Vec<IpAddr>, TcpErrorCode> {
     let both = async {
         tokio::join!(
             resolver.lookup(name, Family::V4),
@@ -92,20 +129,27 @@ pub async fn resolve_destination<R: Resolve>(
     let (Answer::Complete(v4), Answer::Complete(v6)) = answers else {
         return Err(TcpErrorCode::DnsFailed);
     };
-    classify(v4.into_iter().chain(v6).collect()).map(|ip| SocketAddr::new(ip, port))
+    let answers: Vec<IpAddr> = v4.into_iter().chain(v6).collect();
+    classify(&answers)?;
+    Ok(answers)
 }
 
-/// IPv4 answers are preferred when both families answer; the choice is deterministic so the
-/// canary row can correlate the dialed address.
-fn classify(answers: Vec<IpAddr>) -> Result<IpAddr, TcpErrorCode> {
+/// No answer is `dns-failed`; any answer outside global unicast denies the whole set.
+fn classify(answers: &[IpAddr]) -> Result<(), TcpErrorCode> {
     if answers.is_empty() {
         return Err(TcpErrorCode::DnsFailed);
     }
     if !answers.iter().all(|&ip| is_public(ip)) {
         return Err(TcpErrorCode::DestinationDenied);
     }
+    Ok(())
+}
+
+/// IPv4 answers are preferred when both families answer; the choice is deterministic so the
+/// canary row can correlate the dialed address. `answers` is classified and non-empty.
+fn select(answers: &[IpAddr]) -> IpAddr {
     let first_v4 = answers.iter().find(|ip| ip.is_ipv4());
-    Ok(*first_v4.unwrap_or(&answers[0]))
+    *first_v4.unwrap_or(&answers[0])
 }
 
 /// How the native resolver retries, with resolv.conf(5)'s meaning and caps: each attempt sends one

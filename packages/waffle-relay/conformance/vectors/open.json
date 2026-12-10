@@ -6,9 +6,40 @@
     "port": 80,
     "window": 262144
   },
+  "pinned": {
+    "v": 1,
+    "token": "t",
+    "host": "93.184.216.34",
+    "port": 80,
+    "window": 262144,
+    "names": [
+      "a.example",
+      "b.example"
+    ]
+  },
   "webtransportEncoding": "00467b2276223a312c22746f6b656e223a2274222c22686f7374223a2262c3bc636865722e6578616d706c65222c22706f7274223a38302c2277696e646f77223a3236323134347d",
   "maxOpenBytes": 8192,
   "invalid": [
+    {
+      "label": "names-not-array",
+      "text": "{\"v\":1,\"token\":\"t\",\"host\":\"93.184.216.34\",\"port\":80,\"window\":262144,\"names\":\"a.example\"}",
+      "result": "protocol"
+    },
+    {
+      "label": "names-null",
+      "text": "{\"v\":1,\"token\":\"t\",\"host\":\"93.184.216.34\",\"port\":80,\"window\":262144,\"names\":null}",
+      "result": "protocol"
+    },
+    {
+      "label": "names-non-string",
+      "text": "{\"v\":1,\"token\":\"t\",\"host\":\"93.184.216.34\",\"port\":80,\"window\":262144,\"names\":[1]}",
+      "result": "protocol"
+    },
+    {
+      "label": "names-three",
+      "text": "{\"v\":1,\"token\":\"t\",\"host\":\"93.184.216.34\",\"port\":80,\"window\":262144,\"names\":[\"a.example\",\"b.example\",\"c.example\"]}",
+      "result": "protocol"
+    },
     {
       "label": "missing-window",
       "text": "{\"v\":1,\"token\":\"t\",\"host\":\"a.example\",\"port\":80}",

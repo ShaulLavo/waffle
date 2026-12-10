@@ -19,6 +19,8 @@ pub const DNS_PATH: &str = "/v1/dns";
 /// The protocol maximum for an open header; `tcp.limits.maxOpenBytes` may only lower it.
 pub const MAX_OPEN_BYTES: usize = 8192;
 pub const MAX_DATA_BYTES: usize = 65_536;
+/// The most candidate names one open header may carry with a numeric `host` (ADR 008).
+pub const MAX_PIN_NAMES: usize = 2;
 pub const MIN_WINDOW: u32 = 16_384;
 pub const MAX_WINDOW: u32 = 262_144;
 /// The drain deadline after both FINs, and the close budget for a reset carrier.
@@ -32,15 +34,18 @@ pub struct OpenHeader {
     pub host: String,
     pub port: Option<i64>,
     pub window: u32,
+    /// Candidate names for a numeric `host`, as sent; empty when the field is absent.
+    pub names: Vec<String>,
 }
 
 /// The open header was malformed (`protocol`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Malformed;
 
-/// Parses the first text message, as the TypeScript `parseOpen` did: at most `maximum` bytes and
-/// UTF-16 units, a JSON object with `v === 1`, string `token` and `host`, numeric `port`, and an
-/// integer `window` from 16384 through 262144.
+/// Parses the first text message, as the TypeScript `parseOpen` does: at most `maximum` bytes and
+/// UTF-16 units, a JSON object with `v === 1`, string `token` and `host`, numeric `port`, an
+/// integer `window` from 16384 through 262144, and an optional `names` array of at most
+/// [`MAX_PIN_NAMES`] strings.
 pub fn parse_open(text: &str, maximum: usize) -> Result<OpenHeader, Malformed> {
     if text.len() > maximum || js::length(text) > maximum {
         return Err(Malformed);
@@ -62,7 +67,21 @@ pub fn parse_open(text: &str, maximum: usize) -> Result<OpenHeader, Malformed> {
         host,
         port: js::safe_integer(port),
         window: window(object.get("window"))?,
+        names: names(object.get("names"))?,
     })
+}
+
+fn names(value: Option<&Value>) -> Result<Vec<String>, Malformed> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    let list = value.as_array().ok_or(Malformed)?;
+    if list.len() > MAX_PIN_NAMES {
+        return Err(Malformed);
+    }
+    list.iter()
+        .map(|name| name.as_str().map(str::to_owned).ok_or(Malformed))
+        .collect()
 }
 
 fn string(object: &Map<String, Value>, field: &str) -> Result<String, Malformed> {
@@ -282,7 +301,13 @@ mod tests {
                 host: "db.example".into(),
                 port: Some(5432),
                 window: 16384,
+                names: Vec::new(),
             })
+        );
+        let pinned = r#"{"v":1,"token":"t","host":"8.8.8.8","port":443,"window":16384,"names":["a.example","b.example"]}"#;
+        assert_eq!(
+            parse_open(pinned, MAX_OPEN_BYTES).unwrap().names,
+            vec!["a.example".to_owned(), "b.example".to_owned()]
         );
         let fractional = r#"{"v":1,"token":"t","host":"h","port":1.5,"window":16384}"#;
         assert_eq!(parse_open(fractional, MAX_OPEN_BYTES).unwrap().port, None);
@@ -291,6 +316,10 @@ mod tests {
             r#"{"v":1,"token":1,"host":"h","port":1,"window":16384}"#,
             r#"{"v":1,"token":"t","host":"h","port":1,"window":16384.5}"#,
             r#"{"v":"1","token":"t","host":"h","port":1,"window":16384}"#,
+            r#"{"v":1,"token":"t","host":"h","port":1,"window":16384,"names":"a.example"}"#,
+            r#"{"v":1,"token":"t","host":"h","port":1,"window":16384,"names":[1]}"#,
+            r#"{"v":1,"token":"t","host":"h","port":1,"window":16384,"names":null}"#,
+            r#"{"v":1,"token":"t","host":"h","port":1,"window":16384,"names":["a","b","c"]}"#,
             "[]",
             "null",
         ] {

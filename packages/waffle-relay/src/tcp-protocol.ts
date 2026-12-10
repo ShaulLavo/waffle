@@ -1,5 +1,7 @@
 export const TCP_PATH = "/v1/tcp";
 export const MAX_OPEN_BYTES = 8192;
+/** The most candidate names an open may carry with a numeric host (ADR 008). */
+export const MAX_PIN_NAMES = 2;
 export const MAX_DATA_BYTES = 65536;
 export const WINDOW_BYTES = 262144;
 export const DRAIN_MS = 5000;
@@ -38,6 +40,11 @@ export class TcpFailure extends Error {
 export interface TcpTarget {
   readonly host: string;
   readonly port: number;
+  /**
+   * With a numeric `host` only: up to two hostnames that may authorize that address. The relay
+   * resolves each again and admits the address only if one still answers with it.
+   */
+  readonly names?: readonly string[];
 }
 export interface TcpRemote {
   readonly address: string;
@@ -107,7 +114,15 @@ export function parseOpen(text: string, maximum = MAX_OPEN_BYTES): OpenRequest {
     host: value.host,
     port: value.port,
     window: checkedWindow(value.window),
+    ...openNames(value.names),
   };
+}
+/** An open's optional `names`: an array of at most two strings (ADR 008). */
+function openNames(value: unknown): { readonly names?: readonly string[] } {
+  if (value === undefined) return {};
+  if (!Array.isArray(value) || value.length > MAX_PIN_NAMES) throw new TcpFailure("protocol");
+  if (!value.every((name) => typeof name === "string")) throw new TcpFailure("protocol");
+  return { names: value.slice() };
 }
 const codes = new Set<TcpErrorCode>([
   "relay-auth",
