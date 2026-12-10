@@ -91,7 +91,7 @@ test("a failed CLOSE_MANY releases the held entry's ring once, in the kernel", a
     },
   );
   const description = new ClosingDescription(1n);
-  holds.hold(description, ring, PipeDirection.WRITE);
+  holds.hold(description, { ring, installer: PID }, PipeDirection.WRITE);
   const { failure, processTable } = closingProcess(holds, description);
   const replies: string[] = [];
   const closes = [

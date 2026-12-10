@@ -5,12 +5,18 @@ import {
   MappedDirectories,
 } from "../browser/process-broker/mapped-directories.js";
 import { ServedCursors } from "../browser/process-broker/served-cursors.js";
+import { ServedPipes } from "../browser/process-broker/served-pipes.js";
 import { PipeController } from "../proc/pipes.js";
 import { WorkerPipeBroker } from "../proc/worker-pipes.js";
 
+/** No root of the pipe tests here has a notice in flight. */
+const ARRIVED = { rootOf: () => undefined, noticesArrived: () => true };
+/** The fs context the pipe tests' kernel names as each pipe end's installer. */
+const INSTALLER = 1;
+
 /** The pipe tests here ask for no cursor. */
 function servedCursors(): ServedCursors {
-  return new ServedCursors({ rootOf: () => undefined, noticesArrived: () => true });
+  return new ServedCursors(ARRIVED);
 }
 
 test("a directory is unmapped once every image that mapped it stopped with proof", async () => {
@@ -74,7 +80,7 @@ function attachedPipe(root?: number) {
   pipes.attach(structuredClone(reader.handle()), root);
   const id = controller.sharedHandle().id;
   return {
-    pipes,
+    pipes: new ServedPipes(pipes, ARRIVED),
     id,
     dispose() {
       reader.close();
@@ -110,14 +116,14 @@ test("the page's pipe-ring server charges a pipe the kernel maps to the pipe's r
     const server = kernelEndpointServer(pipe.pipes, kernel, servedCursors(), (error) =>
       errors.push(error),
     );
-    expect(server.map(pipe.id)?.id).toBe(pipe.id);
+    expect((await server.map(pipe.id, INSTALLER))?.id).toBe(pipe.id);
     const refund = await settledUnmap(directories, ROOT_DIRECTORY);
     expect(refund.unmapped()).toBeUndefined();
     server.unmap(pipe.id);
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(refund.unmapped()).toBe(true);
     // A pipe the page does not serve maps to nothing and charges nothing.
-    expect(server.map("unknown")).toBeUndefined();
+    expect(await server.map("unknown", INSTALLER)).toBeUndefined();
     expect(errors).toEqual([]);
   } finally {
     pipe.dispose();
@@ -134,7 +140,7 @@ test("a pipe the kernel maps with no adopted root is served and reported", async
         errors.push(error),
       );
       // Served even so, or the ring reference the kernel maps it to release would leak.
-      expect(server.map(pipe.id)?.id).toBe(pipe.id);
+      expect((await server.map(pipe.id, INSTALLER))?.id).toBe(pipe.id);
       expect(errors).toHaveLength(1);
       expect((errors[0] as Error).name).toBe("UnchargedPipeMap");
       expect(await directories.unmapped(ROOT_DIRECTORY)).toBe(true);

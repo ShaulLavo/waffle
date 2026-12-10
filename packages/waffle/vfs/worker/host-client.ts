@@ -130,6 +130,8 @@ export class VfsWorkerHostClient {
   private readonly lastFdClosedListeners = new Set<(drop: LastRefDrop) => void>();
   private readonly lastRefDropListeners = new Set<(drop: LastRefDrop) => void>();
   private endpointServer: KernelEndpointServer | undefined;
+  /** Each pipe's last event still being served (`inPipeOrder`). */
+  private readonly pipeEvents = new Map<string, Promise<void>>();
   private readonly watchWakeListeners = new Set<(laneId: number) => void>();
   /** Page proxies of kernel objects, mapped back to their kernel handle. */
   private readonly remoteHandles = new WeakMap<object, number>();
@@ -442,16 +444,35 @@ export class VfsWorkerHostClient {
     return watch.exited.promise;
   }
 
-  /** The kernel's requests and reports about the pipe rings it holds. */
+  /**
+   * The kernel's requests and reports about the pipe rings it holds. A map can wait for the pipe's
+   * notice, so each pipe's maps and releases are served in the order the kernel sent them: a
+   * release never overtakes the map it ends.
+   */
   private pipeRingEvent(data: PipeRingEvent): void {
     if (data.type === PipeRingEventType.REQUEST) {
-      this.answerPipeRing(data.pipeId, data.reply);
+      this.inPipeOrder(data.pipeId, () => this.answerPipeRing(data.pipeId, data.installer, data.reply));
       return;
     }
     const server = this.endpointServer;
     if (!server) return;
-    if (data.type === PipeRingEventType.RELEASED) isolate(() => server.unmap(data.pipeId));
-    else isolate(() => server.fault(new Error(data.message)));
+    if (data.type === PipeRingEventType.RELEASED) {
+      const pipeId = data.pipeId;
+      this.inPipeOrder(pipeId, () => isolate(() => server.unmap(pipeId)));
+      return;
+    }
+    isolate(() => server.fault(new Error(data.message)));
+  }
+
+  /** Run `step` once pipe `pipeId`'s earlier events are served. */
+  private inPipeOrder(pipeId: string, step: () => void | Promise<void>): void {
+    const earlier = this.pipeEvents.get(pipeId);
+    const run = earlier ? earlier.then(step) : new Promise<void>((resolve) => resolve(step()));
+    const served = run.catch(() => undefined);
+    this.pipeEvents.set(pipeId, served);
+    void served.then(() => {
+      if (this.pipeEvents.get(pipeId) === served) this.pipeEvents.delete(pipeId);
+    });
   }
 
   /**
@@ -476,13 +497,17 @@ export class VfsWorkerHostClient {
   }
 
   /**
-   * Answer the kernel's map of pipe `pipeId`. A pipe the page cannot map answers `undefined`, and a
-   * release that needed it comes back as a `PipeRingEventType.FAULT`.
+   * Answer the kernel's map of pipe `pipeId`, an end of which a lane of fs context `installer`
+   * installed. A pipe the page cannot map answers `undefined`, and a release that needed it comes
+   * back as a `PipeRingEventType.FAULT`.
    */
-  private answerPipeRing(pipeId: string, reply: MessagePort): void {
+  private async answerPipeRing(pipeId: string, installer: number, reply: MessagePort): Promise<void> {
     let handle: PipeSharedHandle | undefined;
-    const server = this.endpointServer;
-    if (server) isolate(() => (handle = server.map(pipeId)));
+    try {
+      handle = await this.endpointServer?.map(pipeId, installer);
+    } catch {
+      // The server's owner reports its own failures; the kernel still gets its answer.
+    }
     reply.postMessage(handle);
     reply.close();
   }
@@ -1541,8 +1566,11 @@ function disposedError(): VfsErrnoError {
 
 /** What the page serves the kernel for the endpoints it relays: pipe rings and cursors. */
 export interface KernelEndpointServer {
-  /** Pipe `pipeId`'s shared state, held for the kernel until `unmap`; `undefined` if not served. */
-  map(pipeId: string): PipeSharedHandle | undefined;
+  /**
+   * Pipe `pipeId`'s shared state, once a lane of fs context `installer`, which installed an end of
+   * it, attached it; held for the kernel until `unmap`. `undefined` once nothing will serve it.
+   */
+  map(pipeId: string, installer: number): Promise<PipeSharedHandle | undefined>;
   /** The kernel no longer maps pipe `pipeId`. */
   unmap(pipeId: string): void;
   /** The kernel could not release a ring reference it held, so the reference leaked. */

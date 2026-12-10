@@ -1,6 +1,5 @@
 // The resource an endpoint slot names, checked as the kernel installs it: a pipe end of a pipe the
 // kernel numbers, a terminal endpoint, or a device kind and one of its units.
-import type { PipeRing } from "../../core/filesystem.js";
 import {
   DeviceEndpoint,
   deviceKindOf,
@@ -14,6 +13,7 @@ import { Errno, VfsErrnoError } from "../errno.js";
 import type { SlotGrant } from "./grant.js";
 import type { CanonicalOfdResource } from "./ofd.js";
 import { OfdResourceKind } from "./ofd-resource-kind.js";
+import type { PipeRingBinding } from "./pipe-ring-holds.js";
 import { SlotKind, type SlotKindValue } from "./slot-table.js";
 
 /**
@@ -30,7 +30,7 @@ export interface EndpointSlotRequest {
   readonly cloexec: boolean;
   readonly grant: SlotGrant;
   /** A pipe end's ring, which the table holds for the installing lane when it can. */
-  readonly ring?: PipeRing;
+  readonly ring?: PipeRingBinding;
   /** A synthetic file's shared cursor, by the id its installing lane published it under. */
   readonly cursor?: SharedCursorBinding;
 }
@@ -50,7 +50,7 @@ export interface PipeSlotsRequest {
   readonly readBase: bigint;
   readonly writeBase: bigint;
   /** The read and write ends' rings, which the table holds for the installing lane when it can. */
-  readonly rings?: readonly [PipeRing, PipeRing];
+  readonly rings?: readonly [PipeRingBinding, PipeRingBinding];
 }
 
 const MAX_ENDPOINT_ID = 0xffff_ffff;
