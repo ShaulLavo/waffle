@@ -25,27 +25,25 @@ function settled<T>(promise: Promise<T>): Promise<T | typeof HANG | unknown> {
 
 interface Harness {
   readonly cursors: KernelCursors;
+  readonly page: PageRequests;
   readonly events: KernelWorkerNotification[];
   /** The page's answer to each cursor request, by id. */
   readonly cells: Map<string, SharedArrayBuffer>;
 }
 
-function harness(): Harness {
+/** A kernel's cursors and the page they ask, which answers after each request unless `silent`. */
+function harness(silent = false): Harness {
   const events: KernelWorkerNotification[] = [];
   const cells = new Map<string, SharedArrayBuffer>();
-  // The page answers each request on its own channel, after the request is posted.
   const emit = (event: KernelWorkerNotification) => {
     events.push(event);
-    if (event.type !== CursorEventType.REQUEST) return;
+    if (silent || event.type !== CursorEventType.REQUEST) return;
     const { request, cursor } = event;
     queueMicrotask(() => page.answered(request, cells.get(cursor)));
   };
-  const page = new PageRequests(
-    () => emit,
-    () => true,
-  );
+  const page = new PageRequests(() => emit);
   const cursors = new KernelCursors(() => emit, page);
-  return { cursors, events, cells };
+  return { cursors, page, events, cells };
 }
 
 function target(cursor: string, descriptionId: bigint, open: () => boolean) {
@@ -129,4 +127,31 @@ test("a cell the page cannot serve for an open description fails each operation 
   }
   // The page's answer stands for the description: it is asked once.
   expect(events.filter((event) => event.type === CursorEventType.REQUEST)).toHaveLength(1);
+});
+
+test("a request the page has not answered when the kernel stops ends, and later ones ask nothing", async () => {
+  const { cursors, page, events } = harness(true);
+  const relay = await cursors.server();
+  const read = relay.serve(
+    target("c", 6n, () => true),
+    EndpointIoOp.READ,
+    new Uint8Array(),
+    4n,
+  );
+  expect(events.map((event) => event.type)).toEqual([CursorEventType.REQUEST]);
+  page.stop();
+  const outcome = await settled(read);
+  expect(outcome).not.toBe(HANG);
+  expect((outcome as { errno?: number }).errno).toBe(Errno.EIO);
+  // A stopped kernel's requests resolve at once, without reaching the page.
+  const late = await settled(
+    relay.serve(
+      target("d", 7n, () => true),
+      EndpointIoOp.TELL,
+      new Uint8Array(),
+      0n,
+    ),
+  );
+  expect((late as { errno?: number }).errno).toBe(Errno.EIO);
+  expect(events).toHaveLength(1);
 });

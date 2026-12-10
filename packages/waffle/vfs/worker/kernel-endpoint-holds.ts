@@ -103,7 +103,7 @@ export class KernelEndpointHolds implements EndpointHoldHooks {
   }
 
   private request(pipeId: string, installer: number): Promise<PipeSharedHandle | undefined> {
-    return this.page.ask((request) => ({
+    return this.page.ask<PipeSharedHandle>((request) => ({
       type: PipeRingEventType.REQUEST,
       pipeId,
       installer,

@@ -56,6 +56,15 @@ interface Start {
   readonly own?: boolean;
 }
 
+/**
+ * Start lane A instead, the lane that opens: it posts each synthetic file's offset cell to the page
+ * as `{ cursor, cell }`, as its image's attachment port does, before the slot is installed.
+ */
+interface StartOpener {
+  readonly type: "start-opener";
+  readonly connection: VfsConnection;
+}
+
 /** The process the spawn and exec attempts run as. */
 const PID = 1;
 const IOVEC = 64;
@@ -92,7 +101,8 @@ function read(target: KernelLane, fd: number, count: number) {
   const length = errno === 0 ? view.getUint32(NBYTES, true) : 0;
   return {
     errno,
-    text: text.decode(new Uint8Array(target.memory.buffer, DATA, length)),
+    // A copy: WebKit's decoder refuses a view of Wasm memory, which it backs with a resizable buffer.
+    text: text.decode(new Uint8Array(target.memory.buffer).slice(DATA, DATA + length)),
   };
 }
 
@@ -269,10 +279,28 @@ async function start(data: Start): Promise<void> {
   });
 }
 
+function startOpener(data: StartOpener): void {
+  lane = createKernelLane({ client: data.connection, dispose() {} }, relayLanePreview1());
+  lane.fs.publishCursors({
+    post: (cell) => {
+      const cursor = crypto.randomUUID();
+      postMessage({ cursor, cell });
+      return cursor;
+    },
+    withdraw() {},
+  });
+}
+
 // Lane B of a process on its own thread: a sibling lane that adopts the descriptors lane A, on
-// the test's thread, creates, and runs each operation the test posts.
-self.onmessage = async ({ data }: MessageEvent<Start | RelayLaneRequest>) => {
+// the test's thread, creates, and runs each operation the test posts. Started as the opener, it is
+// lane A instead, for a browser page, whose own thread cannot make a lane's blocking calls.
+self.onmessage = async ({ data }: MessageEvent<Start | StartOpener | RelayLaneRequest>) => {
   try {
+    if (data.type === "start-opener") {
+      startOpener(data);
+      postMessage({ result: true });
+      return;
+    }
     if (data.type === "start") {
       await start(data);
       postMessage({ result: true });
@@ -281,6 +309,6 @@ self.onmessage = async ({ data }: MessageEvent<Start | RelayLaneRequest>) => {
     if (!lane) throw new Error("relay lane is not started");
     postMessage({ result: run(lane, data) });
   } catch (error) {
-    postMessage({ error: String(error) });
+    postMessage({ error: error instanceof Error ? `${error}\n${error.stack}` : String(error) });
   }
 };

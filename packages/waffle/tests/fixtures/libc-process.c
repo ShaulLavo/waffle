@@ -6,6 +6,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -175,6 +176,9 @@ static const char *outcome(int result) {
     return "ok";
   if (errno == EAGAIN)
     return "EAGAIN";
+  // glibc and musl word EOVERFLOW's message differently.
+  if (errno == EOVERFLOW)
+    return "EOVERFLOW";
   return strerror(errno);
 }
 
@@ -676,6 +680,52 @@ static void case_flock(void) {
   check(unlink(path) == 0, "unlink lock file");
 }
 
+// One fcntl record-lock request over [0, 10) with the given type and whence.
+static const char *lock_span(int fd, int cmd, short type, short whence, off_t start, off_t len) {
+  struct flock lock = range(type, start, len);
+  lock.l_whence = whence;
+  return outcome(fcntl(fd, cmd, &lock));
+}
+
+static const char *lock_request(int fd, int cmd, short type, short whence) {
+  return lock_span(fd, cmd, type, whence, 0, 10);
+}
+
+// Linux's fcntl reports a closed descriptor (EBADF) before it checks the request, and an invalid
+// whence, range or type (EINVAL, or EOVERFLOW for a range past the largest offset) before the
+// descriptor's access mode (EBADF). A range error comes before a bad F_SETLK type.
+static void case_lock_errors(void) {
+  say("fcntl record lock errors\n");
+  char path[256];
+  int fd = create_lock_file(path, sizeof path);
+  int reader = open(path, O_RDONLY | O_CLOEXEC);
+  check(reader >= 0, "open reader");
+  int closed = dup(fd);
+  check(closed >= 0 && close(closed) == 0, "close a descriptor");
+  say("  closed F_SETLK bad type: %s\n", lock_request(closed, F_SETLK, 99, SEEK_SET));
+  say("  closed F_GETLK bad type: %s\n", lock_request(closed, F_GETLK, 99, SEEK_SET));
+  say("  closed F_SETLK bad whence: %s\n", lock_request(closed, F_SETLK, F_WRLCK, 99));
+  say("  closed F_GETLK F_UNLCK: %s\n", lock_request(closed, F_GETLK, F_UNLCK, SEEK_SET));
+  say("  closed F_SETLKW: %s\n", lock_request(closed, F_SETLKW, F_WRLCK, SEEK_SET));
+  say("  read-only F_SETLK bad type: %s\n", lock_request(reader, F_SETLK, 99, SEEK_SET));
+  say("  read-only F_SETLK bad whence: %s\n", lock_request(reader, F_SETLK, F_WRLCK, 99));
+  say("  read-only F_GETLK F_UNLCK: %s\n", lock_request(reader, F_GETLK, F_UNLCK, SEEK_SET));
+  say("  read-only F_SETLK F_WRLCK: %s\n", lock_request(reader, F_SETLK, F_WRLCK, SEEK_SET));
+  say("  read-only F_GETLK F_WRLCK: %s\n", lock_request(reader, F_GETLK, F_WRLCK, SEEK_SET));
+  say("  read-only F_SETLK F_UNLCK: %s\n", lock_request(reader, F_SETLK, F_UNLCK, SEEK_SET));
+  say("  read-only F_SETLK F_WRLCK negative start: %s\n",
+      lock_span(reader, F_SETLK, F_WRLCK, SEEK_SET, -1, 10));
+  say("  read-only F_SETLK F_WRLCK before SEEK_END: %s\n",
+      lock_span(reader, F_SETLK, F_WRLCK, SEEK_END, -100, 10));
+  say("  read-only F_SETLK bad type past the largest offset: %s\n",
+      lock_span(reader, F_SETLK, 99, SEEK_SET, LLONG_MAX, 2));
+  say("  read-only F_GETLK negative start: %s\n",
+      lock_span(reader, F_GETLK, F_WRLCK, SEEK_SET, -1, 10));
+  close(reader);
+  close(fd);
+  check(unlink(path) == 0, "unlink lock file");
+}
+
 static volatile sig_atomic_t self_kill_count;
 
 static void on_self_kill(int sig) {
@@ -763,6 +813,7 @@ int main(int argc, char **argv) {
   case_eintr();
   case_record_locks();
   case_flock();
+  case_lock_errors();
   case_self_kill();
 #ifdef __wasi__
   check_waffle_limits();

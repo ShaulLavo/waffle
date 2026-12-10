@@ -266,9 +266,10 @@ export type KernelWorkerRequest =
     }
   | {
       /**
-       * The page's answer to the kernel's request `request` (a pipe ring's `REQUEST` or `CREATE`,
-       * or a cursor's `REQUEST`). It comes as a request of its own, not on a port the kernel made:
-       * Firefox fails to deserialize a `SharedArrayBuffer` the page sends on a port a Worker made.
+       * The page's one answer to the kernel's request `request` (a pipe ring's `REQUEST` or
+       * `CREATE`, or a cursor's `REQUEST`). It comes as a request of its own, not on a one-shot
+       * reply port: Firefox fails to deliver a `SharedArrayBuffer` posted on a port its sender
+       * closes in the same task.
        */
       readonly id: number;
       readonly type: typeof KernelRequestType.ANSWER_PAGE_REQUEST;
@@ -775,8 +776,8 @@ type PipeRingEventType = (typeof PipeRingEventType)[keyof typeof PipeRingEventTy
  * The kernel needs the shared state of pipe `pipeId`, whose ring it holds for a lane, to relay a
  * transfer or release a reference. The page answers the `PipeSharedHandle`, once the pipe's notice
  * from the root of fs context `installer`, which installed the end, arrived, or `undefined` when it
- * no longer serves the pipe, as `ANSWER_PAGE_REQUEST` for `request`, and keeps the pipe's buffers until `RELEASED` or the
- * kernel's proven stop.
+ * no longer serves the pipe, as `ANSWER_PAGE_REQUEST` for `request`, and keeps the pipe's buffers
+ * until `RELEASED` or the kernel's proven stop.
  */
 interface HostPipeRingRequestNotification {
   readonly type: typeof PipeRingEventType.REQUEST;

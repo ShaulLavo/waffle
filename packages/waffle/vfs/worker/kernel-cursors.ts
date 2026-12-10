@@ -38,7 +38,7 @@ export class KernelCursors {
   }
 
   private request(cursorId: string, installer: number): Promise<SharedArrayBuffer | undefined> {
-    return this.page.ask((request) => ({
+    return this.page.ask<SharedArrayBuffer>((request) => ({
       type: CursorEventType.REQUEST,
       cursor: cursorId,
       installer,

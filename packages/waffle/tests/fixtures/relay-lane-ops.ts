@@ -1,5 +1,6 @@
 import { ProcessError } from "../../core/control/errors.js";
 import type { DescriptorTable } from "../../core/descriptors.js";
+import { LOOKUP_SYMLINK_FOLLOW } from "../../core/wasi/preview1-flags.js";
 import { runTtyIoctl } from "../../proc/abi/tty.js";
 import { ttyIoctlOutputLength } from "../../proc/tty/table.js";
 import { guestModule } from "./publication-wasm.js";
@@ -158,16 +159,15 @@ export function relayLanePreview1(): WebAssembly.Module {
 
 /** Scratch the offset and filestat calls write into, past the read and poll buffers. */
 const OFFSET_OUT = 1536;
-const OPEN_OUT = 1784;
-const OPEN_PATH = 1792;
-/** The `/` preopen every relay test lane opens names under. */
-const ROOT_FD = 3;
-const LOOKUP_SYMLINK_FOLLOW = 1;
 const FILESTAT_OUT = 1600;
 const FILESTAT_INO = 8;
 const FILESTAT_FILETYPE = 16;
 const FILESTAT_SIZE = 32;
 const FDSTAT_OUT = 1664;
+const OPEN_OUT = 1784;
+const OPEN_PATH = 1792;
+/** The `/` preopen every relay test lane opens names under. */
+const ROOT_FD = 3;
 /** Where an ioctl's argument is staged, past the other scratch. */
 const IOCTL_ARG = 2048;
 

@@ -197,10 +197,7 @@ export class VfsKernelWorkerHost {
   private readonly joinAdmitted: () => Promise<void>;
   private disposed = false;
   /** The kernel's requests the page answers (`ANSWER_PAGE_REQUEST`). */
-  private readonly page = new PageRequests(
-    () => this.emitEvent,
-    () => !this.disposed,
-  );
+  private readonly page = new PageRequests(() => this.emitEvent);
   /** The pipe-end rings lanes hand over once the page serves its pipes. */
   private readonly endpointHolds = new KernelEndpointHolds(
     () => this.emitEvent,
@@ -369,6 +366,11 @@ export class VfsKernelWorkerHost {
     }
     if (req.type === KernelRequestType.END_PARKED_WAITS) {
       await this.endParkedWaits();
+      return ok(req.id);
+    }
+    // An answer settles a request the kernel already made, whatever state it is in now.
+    if (req.type === KernelRequestType.ANSWER_PAGE_REQUEST) {
+      this.page.answered(req.request, req.value);
       return ok(req.id);
     }
     if (!this.initialized && this.initPromise) {
@@ -1491,6 +1493,8 @@ export class VfsKernelWorkerHost {
   async dispose(): Promise<void> {
     if (this.disposed) return;
     this.disposed = true;
+    // The page answers until it disposes the kernel; from here on nothing waits for an answer.
+    this.page.stop();
     // Fence takeover before anything async: a request arriving from here on is never joined.
     const takeoverClosed = this.takeover?.close();
     this.unsubAutoSync();

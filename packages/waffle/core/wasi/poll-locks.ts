@@ -25,14 +25,9 @@ function isSharedBackingBuffer(buffer: ArrayBufferLike): boolean {
     return true;
   }
 }
-import {
-  type Descriptor,
-  type DescriptorTable,
-  type Readiness,
-  type Resource,
-  type Stream,
-} from "../descriptors.js";
-import { type LockWaitControl } from "../filesystem.js";
+import { EOVERFLOW } from "../control/errno.js";
+import { type Descriptor, type Readiness, type Resource, type Stream } from "../descriptors.js";
+import { type FileHandle, type FileSystem, type LockWaitControl } from "../filesystem.js";
 import {
   F_GETLK,
   F_OFD_GETLK,
@@ -46,9 +41,16 @@ import {
   LOCK_NB,
   LOCK_SH,
   LOCK_UN,
+  LOCK_CONFLICT_BYTES,
+  LOCK_CONFLICT_LENGTH,
+  LOCK_CONFLICT_PID,
+  LOCK_CONFLICT_START,
+  LOCK_CONFLICT_TYPE,
   LOCK_WHENCE_CURRENT,
   LOCK_WHENCE_END,
   LOCK_WHENCE_SET,
+  LockRangeFault,
+  resolveLockRange,
 } from "./lock-commands.js";
 import { GuestWatchReadKind, GuestWatchTable } from "../guest-watch.js";
 import { markResourceOfdLocked, resourceOfdId } from "../open-file.js";
@@ -273,19 +275,12 @@ function writeLockConflict(
   },
 ): number {
   const view = state.memory.view();
-  if (out + 24 > view.byteLength) return EFAULT;
-  view.setUint32(out, conflict.type, true);
-  view.setInt32(out + 4, conflict.pid, true);
-  view.setBigInt64(out + 8, BigInt(conflict.start), true);
-  view.setBigInt64(out + 16, BigInt(conflict.len), true);
+  if (out + LOCK_CONFLICT_BYTES > view.byteLength) return EFAULT;
+  view.setUint32(out + LOCK_CONFLICT_TYPE, conflict.type, true);
+  view.setInt32(out + LOCK_CONFLICT_PID, conflict.pid, true);
+  view.setBigInt64(out + LOCK_CONFLICT_START, BigInt(conflict.start), true);
+  view.setBigInt64(out + LOCK_CONFLICT_LENGTH, BigInt(conflict.len), true);
   return SUCCESS;
-}
-
-/** A lockable descriptor and the WASI right its lock request needs (`0n`: none). */
-interface LockDescriptor {
-  readonly entry: Descriptor;
-  readonly resource: Extract<Resource, { kind: "file" | "directory" }>;
-  readonly right: bigint;
 }
 
 /** The WASI right a byte-range lock request of `type` needs: a read lock reads, a write lock writes. */
@@ -296,19 +291,61 @@ function lockRight(isGet: boolean, type: number): bigint {
   return 0n;
 }
 
-function validateLockDescriptor(
-  descriptors: DescriptorTable,
-  fd: number,
+/** Where an `fd_lock` request's range lies: `start` bytes from what `whence` names, `len` long. */
+interface LockSpan {
+  readonly whence: SeekWhence;
+  readonly start: bigint;
+  readonly len: bigint;
+}
+
+function isRangeLockType(type: number): type is typeof F_RDLCK | typeof F_WRLCK | typeof F_UNLCK {
+  return type === F_RDLCK || type === F_WRLCK || type === F_UNLCK;
+}
+
+/**
+ * The errno for a request refused with `errno` once its whence is known: a bad range wins, as
+ * Linux's `flock_to_posix_lock` resolves the range before the type and fcntl checks the access
+ * mode after both.
+ */
+function refuseLock(fs: FileSystem, handle: FileHandle, span: LockSpan, errno: number): number {
+  return lockRangeErrno(fs, handle, span) ?? errno;
+}
+
+/** `F_GETLK`'s conflict record must fit guest memory; other requests need their access right. */
+function lockAccessRefusal(
+  state: WasiState,
+  entry: Descriptor,
   isGet: boolean,
-  type: number,
-): LockDescriptor | number {
-  const entry = descriptors.get(fd >>> 0);
-  if (!entry) return EBADF;
-  const resource = entry.resource;
-  if (resource.kind !== NodeKinds.FILE && resource.kind !== NodeKinds.DIRECTORY) return EINVAL;
-  const right = lockRight(isGet, type);
-  if ((entry.rightsBase & right) !== right) return EBADF;
-  return { entry, resource, right };
+  right: bigint,
+  out: number,
+): number {
+  if (isGet && out + LOCK_CONFLICT_BYTES > state.memory.bytes().length) return EFAULT;
+  return (entry.rightsBase & right) === right ? SUCCESS : EBADF;
+}
+
+/**
+ * The errno a request's range earns (EINVAL or EOVERFLOW), or undefined when it is valid or its
+ * base cannot be read; the kernel resolves the range again for a request that runs.
+ */
+function lockRangeErrno(fs: FileSystem, handle: FileHandle, span: LockSpan): number | undefined {
+  const base = lockBase(fs, handle, span.whence);
+  if (base === undefined) return undefined;
+  const range = resolveLockRange(base, span.start, span.len);
+  if (range === LockRangeFault.NEGATIVE) return EINVAL;
+  if (range === LockRangeFault.OVERFLOW) return EOVERFLOW;
+  return undefined;
+}
+
+/** The offset `whence` names: the file's start, the descriptor's offset or the file's end. */
+function lockBase(fs: FileSystem, handle: FileHandle, whence: SeekWhence): bigint | undefined {
+  if (whence === SeekWhence.Set) return 0n;
+  try {
+    if (whence === SeekWhence.Current) return fs.seek(handle, 0n, SeekWhence.Current);
+    return BigInt(fs.stat(handle).size);
+  } catch {
+    // A base the filesystem cannot report leaves the request's own refusal.
+    return undefined;
+  }
 }
 
 /** runtime_fs.fd_lock: POSIX (F_GETLK/F_SETLK/F_SETLKW) and OFD byte-range advisory locks. */
@@ -322,21 +359,26 @@ export function fdLock(
   len: bigint,
   outPtr: number,
 ): number {
+  // As Linux's fcntl, a bad descriptor is EBADF before the request is checked.
+  const entry = state.descriptors.get(fd >>> 0);
+  if (!entry) return EBADF;
   if (cmd < F_GETLK || cmd > F_OFD_SETLKW) return EINVAL;
-  if (type !== F_RDLCK && type !== F_WRLCK && type !== F_UNLCK) return EINVAL;
+  const isGet = cmd === F_GETLK || cmd === F_OFD_GETLK;
+  // fcntl_getlk refuses an unlock or unknown type first; F_SETLK checks the type after the range.
+  if (isGet && type !== F_RDLCK && type !== F_WRLCK) return EINVAL;
   const seekWhence = LOCK_WHENCE[whence];
   if (!seekWhence) return EINVAL;
-  const isGet = cmd === F_GETLK || cmd === F_OFD_GETLK;
+  const resource = entry.resource;
+  if (resource.kind !== NodeKinds.FILE && resource.kind !== NodeKinds.DIRECTORY) return EINVAL;
+  const span = { whence: seekWhence, start, len };
+  if (!isRangeLockType(type)) return refuseLock(state.opts.fs, resource.handle, span, EINVAL);
   const out = outPtr >>> 0;
-  if (isGet && out + 24 > state.memory.bytes().length) return EFAULT;
-  const lockable = validateLockDescriptor(state.descriptors, fd, isGet, type);
-  if (typeof lockable === "number") return lockable;
-  const resource = lockable.resource;
+  const right = lockRight(isGet, type);
+  const refusal = lockAccessRefusal(state, entry, isGet, right, out);
+  if (refusal !== SUCCESS) return refuseLock(state.opts.fs, resource.handle, span, refusal);
   // The kernel checks the right again against the slot's current grant when the request starts.
   const granted = <T>(run: () => T): T =>
-    lockable.right === 0n
-      ? run()
-      : state.descriptors.withGrantRight(lockable.entry, lockable.right, run);
+    right === 0n ? run() : state.descriptors.withGrantRight(entry, right, run);
   const locks = state.opts.fs.locks;
   if (!locks) return ENOTSUP;
   const owner = locks.owner ?? 0;

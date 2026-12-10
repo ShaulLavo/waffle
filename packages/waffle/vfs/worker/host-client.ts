@@ -459,12 +459,12 @@ export class VfsWorkerHostClient {
     if (data.type === PipeRingEventType.REQUEST) {
       const { pipeId, installer, request } = data;
       this.inPipeOrder(pipeId, () =>
-        this.answerPipeRing(request, (server) => server.map(pipeId, installer)),
+        this.answerPage(request, () => this.endpointServer?.map(pipeId, installer)),
       );
       return;
     }
     if (data.type === PipeRingEventType.CREATE) {
-      void this.answerPipeRing(data.request, (server) => server.create(data.opener));
+      void this.answerPage(data.request, () => this.endpointServer?.create(data.opener));
       return;
     }
     const server = this.endpointServer;
@@ -498,40 +498,40 @@ export class VfsWorkerHostClient {
       if (server) isolate(() => server.cursorReleased(data.cursor));
       return;
     }
-    const answer = (cell: SharedArrayBuffer | undefined) => this.answerPage(data.request, cell);
-    if (!server) return answer(undefined);
-    let cell: Promise<SharedArrayBuffer | undefined> = Promise.resolve(undefined);
-    isolate(() => (cell = server.cursor(data.cursor, data.installer)));
-    void cell.then(answer, () => answer(undefined));
+    void this.answerPage(data.request, () => server?.cursor(data.cursor, data.installer));
   }
 
   /**
-   * Answer the kernel's map of a pipe, or its request for a new FIFO pipe. A pipe the page cannot
-   * map or create answers `undefined`, and a release that needed it comes back as a
-   * `PipeRingEventType.FAULT`.
+   * Answer the kernel's request `request` exactly once with what `build` makes, or `undefined`
+   * when building throws: the server's owner reports its own failures, and the kernel still gets
+   * its answer. A kernel the page can no longer reach needs none.
    */
-  private async answerPipeRing(
-    request: number,
-    answer: (
-      server: KernelEndpointServer,
-    ) => PipeSharedHandle | undefined | Promise<PipeSharedHandle | undefined>,
-  ): Promise<void> {
-    let handle: PipeSharedHandle | undefined;
-    const server = this.endpointServer;
+  private async answerPage(request: number, build: () => unknown): Promise<void> {
+    let value: unknown;
     try {
-      if (server) handle = await answer(server);
+      value = await build();
     } catch {
-      // The server's owner reports its own failures; the kernel still gets its answer.
+      // The answer stays `undefined`.
+    } finally {
+      this.answer(request, value);
     }
-    this.answerPage(request, handle);
   }
 
-  /** Answer the kernel's request `request`. A kernel that stopped needs no answer. */
-  private answerPage(request: number, value: unknown): void {
-    isolate(() => {
-      const sent = this.send({ type: KernelRequestType.ANSWER_PAGE_REQUEST, request, value });
-      sent.catch(() => {});
-    });
+  /**
+   * Send `value` as the answer to `request`. An answer the channel cannot carry, such as one that
+   * does not clone, goes as `undefined` instead, so the kernel still hears; if the first send was
+   * delivered after all, the kernel drops the second by its id.
+   */
+  private answer(request: number, value: unknown): void {
+    const post = (answer: unknown) =>
+      this.send({ type: KernelRequestType.ANSWER_PAGE_REQUEST, request, value: answer }).catch(
+        () => {},
+      );
+    try {
+      post(value);
+    } catch {
+      isolate(() => post(undefined));
+    }
   }
 
   /**
