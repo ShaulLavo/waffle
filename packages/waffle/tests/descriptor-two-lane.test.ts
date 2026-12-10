@@ -62,7 +62,11 @@ import {
 import { guestModule } from "./fixtures/publication-wasm.js";
 import { GateState, OpenGate } from "./fixtures/sibling-open-gate.js";
 import type { CallerContext } from "../vfs/types.js";
-import { connectTestVfsIdentity, createTestVfsIdentity } from "./vfs-test-fs.js";
+import {
+  connectTestVfsIdentity,
+  createTestVfsIdentity,
+  stallTestVfsWorker,
+} from "./vfs-test-fs.js";
 
 // Two lanes of one process share one fs context: one kernel fd table, one shared slot table and
 // one grant per slot. Lane A and lane B are siblings (`createSiblingVfsIdentity`), as two threads
@@ -80,6 +84,8 @@ const WHENCE_SET = 0;
 const WHENCE_CUR = 1;
 const FD_OUT = 1024;
 const PIN_TIMEOUT_MS = 10_000;
+/** How long the kernel Worker holds a sibling's attach back: far longer than B's construction. */
+const ATTACH_STALL_MS = 500;
 const GATE_POLL_MS = 50;
 const utf8 = new TextEncoder();
 
@@ -354,15 +360,12 @@ function countDescribes(lane: Lane): { readonly count: number } {
 function pendingAttach(lane: Lane): { readonly waits: number } {
   const client = lane.fs.client;
   const read = client.readSlotStatus;
-  const awaiting = client.awaitingAttach;
   const settle = client.settleAttachSync;
   const counter = { waits: 0 };
   client.readSlotStatus = () => undefined;
-  client.awaitingAttach = () => true;
   client.settleAttachSync = () => {
     counter.waits++;
     client.readSlotStatus = read;
-    client.awaitingAttach = awaiting;
     client.settleAttachSync = settle;
     return settle.call(client);
   };
@@ -396,32 +399,60 @@ test("a lane whose attach is pending never places a descriptor over a slot the p
   });
 });
 
-test("a lane awaits its attach only while the owner is live and has not acknowledged it", () => {
+test("a sibling lane's first adopt waits for a real attach the kernel has not yet acknowledged", () => {
+  const identity = createTestVfsIdentity();
+  const a = createLane(connectTestVfsIdentity(identity));
+  let b: Lane | undefined;
+  try {
+    // The kernel Worker reaches B's attach only after the stall, so B's first adopt runs before
+    // the acknowledgement. B carries no target generation, as a lane attached without one does.
+    // The outcome holds even if this thread pauses past the stall; the attach is then merely done.
+    stallTestVfsWorker(ATTACH_STALL_MS);
+    b = createLane(connectTestVfsIdentity(createSiblingVfsIdentity(identity)), { sibling: true });
+    const ctrl = b.fs.client.view.ctrl;
+    expect(Atomics.load(ctrl, WORD_TARGET_GENERATION)).toBe(0);
+    expect(b.wasi.descriptors.get(3)?.preopen).toBe("/");
+    expect(Atomics.load(ctrl, WORD_ATTACH_GENERATION)).not.toBe(0);
+  } finally {
+    try {
+      b?.dispose();
+    } finally {
+      a.dispose();
+    }
+  }
+});
+
+test("a slot read that misses just before the acknowledgement lands settles and reads again", () => {
+  withSiblingLanes((_a, b) => {
+    const client = b.fs.client;
+    expect(client.settleAttachSync()).toBe(true);
+    // B's read races the acknowledgement: it sees nothing, and the acknowledgement is already
+    // there when B looks again.
+    const read = client.readSlotStatus;
+    const misses = { count: 0 };
+    client.readSlotStatus = () => {
+      client.readSlotStatus = read;
+      misses.count++;
+      return undefined;
+    };
+    expect(b.wasi.descriptors.get(3)?.preopen).toBe("/");
+    expect(misses.count).toBe(1);
+  });
+});
+
+test("a lane settles its attach at once once acknowledged, and reports a lost owner", () => {
   withSiblingLanes((_a, b) => {
     const client = b.fs.client;
     const ctrl = client.view.ctrl;
-    const acknowledged = Atomics.load(ctrl, WORD_ATTACH_GENERATION);
+    expect(client.settleAttachSync()).toBe(true);
+    expect(Atomics.load(ctrl, WORD_ATTACH_GENERATION)).not.toBe(0);
     const state = Atomics.load(ctrl, WORD_STATE);
-    const target = Atomics.load(ctrl, WORD_TARGET_GENERATION);
-    expect(acknowledged).not.toBe(0);
-    expect(client.awaitingAttach()).toBe(false);
     try {
-      Atomics.store(ctrl, WORD_ATTACH_GENERATION, 0);
-      expect(client.awaitingAttach()).toBe(true);
       Atomics.store(ctrl, WORD_STATE, LaneState.OWNER_LOST);
-      expect(client.awaitingAttach()).toBe(false);
-      Atomics.store(ctrl, WORD_STATE, state);
-      // A newer attach replaced this lane's own generation: it is not pending, and waiting
-      // reports the loss.
-      Atomics.store(ctrl, WORD_TARGET_GENERATION, acknowledged);
-      Atomics.store(ctrl, WORD_ATTACH_GENERATION, acknowledged + 1);
-      expect(client.awaitingAttach()).toBe(false);
+      expect(client.settleAttachSync()).toBe(false);
     } finally {
-      Atomics.store(ctrl, WORD_ATTACH_GENERATION, acknowledged);
-      Atomics.store(ctrl, WORD_TARGET_GENERATION, target);
       Atomics.store(ctrl, WORD_STATE, state);
     }
-    expect(client.awaitingAttach()).toBe(false);
   });
 });
 
