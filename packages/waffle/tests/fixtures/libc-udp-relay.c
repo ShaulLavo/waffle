@@ -13,12 +13,15 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 enum {
   /* The largest IPv4 UDP payload: 65,535 less the 20-byte IP and 8-byte UDP headers. */
   MAX_PAYLOAD = 65507,
   PATTERN = 251,
+  /* How long a reply may take: a lost one fails its check well before the run's deadline. */
+  REPLY_TIMEOUT_SECONDS = 10,
 };
 
 static unsigned char sent[MAX_PAYLOAD];
@@ -77,6 +80,8 @@ int main(int argc, char **argv) {
 
   int fd = socket(AF_INET, SOCK_DGRAM, 0);
   CHECK(fd >= 0);
+  struct timeval timeout = {.tv_sec = REPLY_TIMEOUT_SECONDS};
+  CHECK(setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout) == 0);
   send_to(fd, &peer, "unnamed", 7);
   resolve(argv[1], &peer);
   send_to(fd, &peer, "named", 5);

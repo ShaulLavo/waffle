@@ -4,7 +4,7 @@
 import { relayServerBinary } from "../../waffle-relay/scripts/build-server.ts";
 
 /** An address outside every special-use range, so the relay classifies it as global. */
-export const PUBLIC_LOOPBACK = "11.250.0.1";
+const PUBLIC_LOOPBACK = "11.250.0.1";
 
 /**
  * `command` in a new user and network namespace with only a loopback interface, brought up with

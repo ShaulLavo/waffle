@@ -2374,7 +2374,9 @@ it: a send on it by a process holding any other record, or none, returns `EACCES
 through an inherited descriptor. A process with the same record, such as a spawned child that
 inherited it, sends on it normally. Receiving needs no authority. Each datagram's target is
 `{ host, port, names? }`: the numeric peer and the names the calling process's record holds for it,
-under the TCP rules above, read when the send commits.
+chosen as for TCP above but read when the send commits. A committed datagram may wait in the queue,
+so a name can expire before the connector sees it. That is harmless: the relay looks each name up
+again and admits `host` only if the name still answers it.
 
 A send commits when the socket queues it for the association, before the association has
 opened; the call then returns the datagram's length and never reports it retryable. The queue

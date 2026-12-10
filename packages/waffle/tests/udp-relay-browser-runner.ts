@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { engines, runIsolatedPages } from "./isolated-page-runner.js";
-import type { UdpRelayReport } from "./udp-relay-browser.js";
+import type { UdpRelayCase, UdpRelayReport } from "./udp-relay-browser.js";
 import { ECHO_NAME, startUdpRelayWorld, type UdpRelayWorld } from "./udp-relay-world.js";
 
 // Runs `libc-udp-relay` on real Waffle Workers in each engine against the native relay: the page's
@@ -65,7 +65,7 @@ await runIsolatedPages({
   async evaluate(page, context) {
     started ??= startUdpRelayWorld(new URL(context.url).origin);
     const world = await started;
-    const relayCase = {
+    const relayCase: UdpRelayCase = {
       endpoint: world.server.endpoint,
       token: world.token,
       args: [ECHO_NAME, world.echo.address, String(world.echo.port)],

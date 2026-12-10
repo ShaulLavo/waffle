@@ -135,7 +135,8 @@ jobs:
               - "packages/waffle-relay/package.json"
               - "packages/waffle/tests/**"
               - "packages/waffle/testing/**"
-              # The libc gate runs tests/dns-relay-libc.test.ts against the relay binary.
+              # The libc gate runs tests/dns-relay-libc.test.ts and tests/udp-relay-libc.test.ts
+              # against the relay binary.
               - ".github/actions/setup-wasmtime/**"
               - ".github/actions/program-optimizer/action.yml"
               - "tools/program-fork-verifier.ts"
@@ -809,7 +810,7 @@ jobs:
               - "packages/waffle/tests/udp-relay-browser.ts"
               - "packages/waffle/tests/udp-relay-browser-runner.ts"
               - "packages/waffle/tests/public-loopback.ts"
-              # The relay that test resolves through, client and server, the same set the browser
+              # The relay those tests go through, client and server, the same set the browser
               # filter uses: the DNS exchange reaches shared dispatch, address classification and
               # transport code, so a narrower list misses dependencies as they move.
               - "packages/waffle-relay/src/**"

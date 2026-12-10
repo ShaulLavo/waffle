@@ -833,7 +833,7 @@ test("relay consumers download one executable fixture before their gates", () =>
     [core, coreSteps, "bun run relay:check"],
     [browserParallelJob, browserParallelSteps, "bun run test:browser"],
     [browserWebkitJob, browserWebkitSteps, "bun run test:browser"],
-    // tests/dns-relay-libc.test.ts resolves through the native relay.
+    // tests/dns-relay-libc.test.ts and tests/udp-relay-libc.test.ts go through the native relay.
     [browserWebkitJob, browserWebkitSteps, "bun run test:libc"],
   ] as const) {
     expect(job.needs).toBe("artifacts");
