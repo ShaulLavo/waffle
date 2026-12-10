@@ -1194,6 +1194,27 @@ transition below is one compare-and-swap of one cell:
 
 A spawned child inherits its parent's mask, with default dispositions and nothing pending.
 
+### Kernel-internal waits are killable only
+
+Some imports wait on the kernel's own state, not on the operation the guest asked for. The main
+case is a descriptor lookup that runs before its filesystem lane's attach is acknowledged. That
+covers `fd_fdstat_get`, `fd_close`, `fd_seek`, `fd_filestat_get`, the directory of `path_open`,
+and the descriptor snapshot of `runtime_proc.spawn` and `runtime_proc.exec`.
+
+These waits are killable only:
+
+- A signal whose action ends the process unwinds the wait, and the process ends.
+- A job-control stop parks the wait until `SIGCONT`.
+- A caught or ignored signal does not interrupt it. The signal stays pending, and the host
+  dispatches it at the import's next delivery point after the wait ends.
+
+None of these imports returns `EINTR` for such a wait, and none of them restarts. POSIX never
+lets these calls fail with `EINTR`, and the wait always ends when the kernel acknowledges the
+attach or the owner is lost. Linux waits on internal kernel state the same way, with
+`TASK_KILLABLE` primitives such as `mutex_lock_killable`, and gVisor's internal waits likewise
+ignore catchable signals. Blocking operations the guest asked for, such as `fd_read` or a
+blocking `fd_lock`, keep the dispatch and restart rules above.
+
 ### Process timers and interruptible sleep
 
 Process timers are serialized on ProcessOwner per logical process, using JS timeout handles

@@ -41,6 +41,7 @@ import type { BytePath, CallerContext, DirectoryEntry, EntryVersion, PathStat } 
 import {
   FLOCK_MODE_CODE,
   GuestStatCache,
+  LaneWaitEnd,
   SEEK_WHENCE_CODE,
   createSlotTableCells,
   decodeFcntlGetLockReply,
@@ -308,16 +309,16 @@ export class VfsGuestClient {
    * Wait until the owner acknowledges this lane's attach, as the lane's next request would; at once
    * when it already has. False when the owner was lost or a newer attach replaced this one instead.
    * A lane's lock-free slot reads see nothing until then, so a read that came back empty settles
-   * and reads again. `control` ends the wait as the calling guest's own waits end; a signal it
-   * reports pending throws `EINTR`.
+   * and reads again. The wait is kernel-internal and killable only (`LaneWaitEnd.KILLABLE`):
+   * `control`'s fatal signal unwinds it and its job stop parks it; any other signal stays pending.
    */
   settleAttachSync(control?: SyncWaitControl): boolean {
     try {
       // A lane attached without a target generation sends requests at once, which the kernel
       // serves once attached; its slot reads still see nothing until the kernel acknowledges.
       if (this.attachGeneration === ATTACH_GENERATION_UNSET)
-        this.waitUntilSync(() => this.acknowledgedAny(), control);
-      else this.waitForAttachSync(control);
+        this.waitUntilSync(() => this.acknowledgedAny(), control, LaneWaitEnd.KILLABLE);
+      else this.waitForAttachSync(control, LaneWaitEnd.KILLABLE);
       return true;
     } catch (error) {
       if (error instanceof VfsOwnerLostError) return false;
@@ -1105,13 +1106,20 @@ export class VfsGuestClient {
     }
   }
 
-  private waitForAttachSync(control?: SyncWaitControl): void {
+  private waitForAttachSync(
+    control?: SyncWaitControl,
+    ends: LaneWaitEnd = LaneWaitEnd.INTERRUPTIBLE,
+  ): void {
     if (this.attachReady) return;
-    this.waitUntilSync(() => this.checkAttachReady(), control);
+    this.waitUntilSync(() => this.checkAttachReady(), control, ends);
   }
 
   /** Park on this lane's wake word until `ready` holds; the kernel wakes it on every attach. */
-  private waitUntilSync(ready: () => boolean, control?: SyncWaitControl): void {
+  private waitUntilSync(
+    ready: () => boolean,
+    control: SyncWaitControl | undefined,
+    ends: LaneWaitEnd = LaneWaitEnd.INTERRUPTIBLE,
+  ): void {
     const ctrl = this.view.ctrl;
     const park = this.park;
     while (true) {
@@ -1124,7 +1132,7 @@ export class VfsGuestClient {
           control.parkIfJobStopped?.();
           continue;
         }
-        if (control.interruptPending?.() === true) {
+        if (ends === LaneWaitEnd.INTERRUPTIBLE && control.interruptPending?.() === true) {
           throw new VfsErrnoError(Errno.EINTR, "VFS call interrupted while awaiting lane attach");
         }
       }

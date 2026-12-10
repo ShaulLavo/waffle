@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { WorkerImage } from "../browser/process-broker/worker-image.js";
+import { WorkerImage, type WorkerImageOptions } from "../browser/process-broker/worker-image.js";
+import type { RuntimeWorkerRequest } from "../browser/worker.js";
 import { ReadyWorkerPool } from "../browser/process-broker/worker-pool.js";
 import {
   closeStopAdmission,
@@ -21,8 +22,8 @@ import { withTtyLanes, type TtyLanes } from "./fixtures/tty-lanes.js";
 // them: a pipe end's ring reference, or a terminal's hold. A stop of B's image between the two
 // would end the Worker with the releases claimed and never run, and the kernel no longer makes
 // them. So the stop waits, bounded, for the lane to leave that section, and a lane whose image is
-// already stopping leaves the releases to the kernel. An exec replacement keeps the process, so no
-// process-wide revocation stands behind either path.
+// already stopping leaves the releases to the kernel. Past the bound the stop reports the lost
+// release, and still frees the image's memory once the Worker's exit is proven.
 
 /** One endpoint lane B holds and then closes: its descriptor and how its release shows. */
 interface HeldEnd {
@@ -44,6 +45,8 @@ interface HeldKind {
 const PIPE_EOF = 0;
 /** How long a release the page or owner makes gets to show before the test fails. */
 const RELEASE_CAP_MS = 10_000;
+/** A stop bound the claimed release outlasts. */
+const SHORT_BOUND_MS = 20;
 
 const kinds: readonly HeldKind[] = [
   {
@@ -82,31 +85,83 @@ const kinds: readonly HeldKind[] = [
   },
 ];
 
-/** Lane B's Worker as the broker launched it, which the test stops as an exec replacement does. */
-interface LaunchedLane {
-  /** Stop the image: whether its Worker's stop was proven. */
-  stop(): Promise<boolean>;
-  readonly terminated: boolean;
+/** How the test stops lane B's image. */
+interface StopShape {
+  readonly name: string;
+  /** An exec replacement keeps the process; a process stop signals it first. */
+  readonly replacing: boolean;
 }
 
-function launchedLane(worker: Worker, claim: Int32Array<SharedArrayBuffer>): LaunchedLane {
-  const start = { pid: 3, parentPid: 1, job: 1, generation: 1, executable: "/b", at: {} };
-  const image = new WorkerImage(start, new BigInt64Array(1), claim, outcomeWord(), {
-    recoverReservations() {},
-  });
-  const pool = new ReadyWorkerPool();
-  const terminate = worker.terminate.bind(worker);
-  let terminated = false;
-  worker.terminate = () => {
-    terminated = true;
-    return terminate();
+const stopShapes: readonly StopShape[] = [
+  { name: "exec replacement", replacing: true },
+  { name: "process stop", replacing: false },
+];
+
+interface LaunchOptions extends WorkerImageOptions {
+  readonly replacing: boolean;
+}
+
+/** Lane B's Worker as the broker launched and published it, which the test then stops. */
+interface LaunchedLane {
+  /** Stop the image: whether its Worker's exit was proven. */
+  stop(): Promise<boolean>;
+  readonly terminated: boolean;
+  /** How many times the stop signalled the process. */
+  readonly signalled: number;
+}
+
+/**
+ * The image's view of lane B's Worker. The bootstrap it posts and the handlers it installs stay
+ * here, so the relay keeps driving the lane; ending the Worker and its close event are real.
+ */
+function imageView(worker: Worker, terminated: () => void): Worker {
+  const view = {
+    postMessage() {},
+    onmessage: null,
+    onerror: null,
+    terminate() {
+      terminated();
+      return worker.terminate();
+    },
+    addEventListener: worker.addEventListener.bind(worker),
+    removeEventListener: worker.removeEventListener.bind(worker),
   };
+  return view as unknown as Worker;
+}
+
+function launchedLane(
+  worker: Worker,
+  claim: Int32Array<SharedArrayBuffer>,
+  { replacing, ...options }: LaunchOptions,
+): LaunchedLane {
+  const start = { pid: 3, parentPid: 1, job: 1, generation: 1, executable: "/b", at: {} };
+  const image = new WorkerImage(
+    start,
+    new BigInt64Array(1),
+    claim,
+    outcomeWord(),
+    { recoverReservations() {} },
+    options,
+  );
+  const pool = new ReadyWorkerPool();
+  let terminated = false;
+  let signalled = 0;
+  const view = imageView(worker, () => {
+    terminated = true;
+  });
   image.construct(
     pool,
-    () => worker,
+    () => view,
     () => ({ controlAllocated() {}, stopped() {}, failed() {} }),
     undefined,
     () => {},
+  );
+  const bootstrap = new MessageChannel();
+  image.publish(
+    { filesystem: { port: bootstrap.port1 } } as unknown as RuntimeWorkerRequest,
+    undefined,
+    undefined,
+    { message() {}, error() {}, publicationFailed() {} },
   );
   const proven = new Promise<boolean>((resolve) =>
     image.detachExitObserver().observer.whenExited(resolve),
@@ -114,14 +169,19 @@ function launchedLane(worker: Worker, claim: Int32Array<SharedArrayBuffer>): Lau
   return {
     async stop() {
       try {
-        await image.terminate(true, undefined, () => {});
+        await image.terminate(replacing, undefined, () => signalled++);
         return await proven;
       } finally {
         pool.dispose();
+        bootstrap.port1.close();
+        bootstrap.port2.close();
       }
     },
     get terminated() {
       return terminated;
+    },
+    get signalled() {
+      return signalled;
     },
   };
 }
@@ -157,55 +217,71 @@ function closeOnB(lanes: TtyLanes, end: HeldEnd): void {
 }
 
 for (const kind of kinds) {
-  test(
-    `a stop waits for the lane to run the ${kind.name} release it claimed`,
-    async () => {
-      const claim = releaseClaim();
-      const gate = new Int32Array(new SharedArrayBuffer(RELEASE_GATE_BYTES));
-      try {
-        await withTtyLanes(
-          async (lanes) => {
-            const end = await kind.open(lanes);
-            closeOnB(lanes, end);
-            await parked(gate);
-            expect(releasesClaimed(claim)).toBe(true);
-            const lane = launchedLane(lanes.bWorker, claim);
-            const stopping = lane.stop();
-            await blockedWindow();
-            expect(lane.terminated).toBe(false);
-            expect(await end.released()).toBe(false);
-            openGate(gate);
-            expect(await stopping).toBe(true);
-            expect(lane.terminated).toBe(true);
-            expect(await end.released()).toBe(true);
-            expect(end.byKernel()).toBe(false);
-            expect(lanes.faults).toEqual([]);
-            expect(lanes.owner.faults).toEqual([]);
-          },
-          { bootstrapClaim: claim.buffer, releaseGate: gate.buffer },
-        );
-      } finally {
-        openGate(gate);
-      }
-    },
-    TEST_CAP_MS,
-  );
+  for (const shape of stopShapes)
+    test(
+      `a ${shape.name} waits for the lane to run the ${kind.name} release it claimed`,
+      async () => {
+        const claim = releaseClaim();
+        const gate = new Int32Array(new SharedArrayBuffer(RELEASE_GATE_BYTES));
+        let lost = 0;
+        try {
+          await withTtyLanes(
+            async (lanes) => {
+              const end = await kind.open(lanes);
+              closeOnB(lanes, end);
+              await parked(gate);
+              expect(releasesClaimed(claim)).toBe(true);
+              const lane = launchedLane(lanes.bWorker, claim, {
+                replacing: shape.replacing,
+                stopUnwindMs: RELEASE_CAP_MS,
+                releasesLost: () => lost++,
+              });
+              const stopping = lane.stop();
+              await blockedWindow();
+              expect(lane.terminated).toBe(false);
+              expect(await end.released()).toBe(false);
+              openGate(gate);
+              expect(await stopping).toBe(true);
+              expect(lane.terminated).toBe(true);
+              expect(lane.signalled).toBe(shape.replacing ? 0 : 1);
+              expect(lost).toBe(0);
+              expect(await end.released()).toBe(true);
+              expect(end.byKernel()).toBe(false);
+              expect(lanes.faults).toEqual([]);
+              expect(lanes.owner.faults).toEqual([]);
+            },
+            { bootstrapClaim: claim.buffer, releaseGate: gate.buffer },
+          );
+        } finally {
+          openGate(gate);
+        }
+      },
+      TEST_CAP_MS,
+    );
 
   test(
-    `a lane still holding a claimed ${kind.name} release past the bound leaves an unproven stop`,
+    `past the bound, a stop reports the lost ${kind.name} release and the Worker's exit still frees it`,
     async () => {
       const claim = releaseClaim();
       const gate = new Int32Array(new SharedArrayBuffer(RELEASE_GATE_BYTES));
+      let lost = 0;
       try {
         await withTtyLanes(
           async (lanes) => {
             const end = await kind.open(lanes);
             closeOnB(lanes, end);
             await parked(gate);
-            const lane = launchedLane(lanes.bWorker, claim);
-            expect(await lane.stop()).toBe(false);
-            expect(lane.terminated).toBe(true);
-            // The Worker ended holding the release: what it held stays charged as debt.
+            const lane = launchedLane(lanes.bWorker, claim, {
+              replacing: true,
+              stopUnwindMs: SHORT_BOUND_MS,
+              releasesLost: () => lost++,
+            });
+            const stopping = lane.stop();
+            await eventually(() => lane.terminated, true);
+            expect(lost).toBe(1);
+            // The Worker ended holding the release; its exit, once proven, still frees its memory.
+            openGate(gate);
+            expect(await stopping).toBe(true);
             expect(await end.released()).toBe(false);
             expect(end.byKernel()).toBe(false);
           },

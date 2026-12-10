@@ -438,14 +438,17 @@ export class Wasi {
     this.state.rootedSnapshot = wasiRootNamespace(this.state);
     // Hosts commit entry after all fallible setup, with no user hook before the call.
     beforeStart?.();
-    // From here a descriptor lookup's kernel wait is the guest call's, and a signal ends it.
-    this.descriptors.interruptKernelWaits(this.guestWait);
+    // While the guest runs, a descriptor lookup's kernel wait unwinds on a fatal signal and parks
+    // for a job stop; the host's own lookups before and after wait without the guest's control.
+    this.descriptors.superviseKernelWaits(this.guestWait);
     try {
       start();
       return null;
     } catch (err) {
       if (err instanceof WasiExit) return err.code;
       throw err;
+    } finally {
+      this.descriptors.superviseKernelWaits(undefined);
     }
   }
 

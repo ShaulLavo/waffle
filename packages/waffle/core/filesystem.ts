@@ -513,9 +513,9 @@ export interface DescriptorControl {
   ): KernelBinding | number;
   /**
    * Whether kernel slot `fd` is open, read without a kernel call once the kernel has acknowledged
-   * the lane's attach; before that, the read first waits for the acknowledgement. `wait` makes
-   * that wait end as the guest call's own would: a fatal signal unwinds it, a job stop parks it,
-   * and a signal the image claims fails it with `EINTR` (`FilesystemError`).
+   * the lane's attach; before that, the read first waits for the acknowledgement. That wait is
+   * kernel-internal and killable only: `wait`'s fatal signal unwinds it and its job stop parks it
+   * until continue. Any other signal stays pending, so no lookup fails with `EINTR`.
    */
   slotOccupied(fd: number, wait?: LockWaitControl): boolean;
   /**

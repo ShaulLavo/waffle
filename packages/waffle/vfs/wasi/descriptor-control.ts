@@ -1,15 +1,13 @@
-import {
-  FilesystemError,
-  type AdoptedSlot,
-  type DescriptorControl,
-  type FileHandle,
-  type FileStat,
-  type KernelBinding,
-  type CursorPublisher,
-  type KernelEndpoint,
-  type LockWaitControl,
-  type SlotCacheSnapshot,
-  type SlotGrantView,
+import type {
+  AdoptedSlot,
+  DescriptorControl,
+  FileHandle,
+  FileStat,
+  KernelBinding,
+  CursorPublisher,
+  KernelEndpoint,
+  SlotCacheSnapshot,
+  SlotGrantView,
 } from "../../core/filesystem.js";
 import { EBADF } from "../../core/control/errno.js";
 import { allocateSharedControl } from "../../memory/allocator.ts";
@@ -78,19 +76,6 @@ function slotCall<T>(call: () => T): T | number {
 }
 
 /** The adapter node kind a described slot's handle takes. */
-/**
- * Settle the lane's attach before a slot read, as the calling guest's own waits end: a signal its
- * image claims fails the call with `EINTR`. False when the owner was lost or a newer attach won.
- */
-function settleAttach(client: VfsGuestClient, wait: LockWaitControl | undefined): boolean {
-  try {
-    return client.settleAttachSync(wait);
-  } catch (error) {
-    if (error instanceof VfsErrnoError) throw new FilesystemError(posixToWasiErrno(error.errno));
-    throw error;
-  }
-}
-
 function describedNodeKind(description: SlotDescription): FileStat["kind"] {
   if (description.kind === SlotKind.SOCKET) return NodeKinds.SOCKET;
   if (description.kind !== SlotKind.VFS) return ENDPOINT_NODE_KIND;
@@ -325,7 +310,7 @@ export function createVfsDescriptorControl(
       // acknowledgement, as any request would, and read again. The acknowledgement can land between
       // the read and the wait, so an empty read always settles rather than first asking whether
       // the attach is still pending.
-      if (status === undefined && settleAttach(client, wait)) {
+      if (status === undefined && client.settleAttachSync(wait)) {
         status = client.readSlotStatus(fd);
       }
       return status !== undefined && status !== SLOT_CLOSED;
@@ -333,7 +318,7 @@ export function createVfsDescriptorControl(
     listSlots: (wait) => {
       // As in `slotOccupied`: the slot table reads nothing until the attach is acknowledged, and
       // settling returns at once when it already is.
-      settleAttach(client, wait);
+      client.settleAttachSync(wait);
       return client.listSlots();
     },
     adoptSlot: (fd) =>

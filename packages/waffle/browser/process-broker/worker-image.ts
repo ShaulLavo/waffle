@@ -31,7 +31,17 @@ import { WorkerMessageType } from "../worker/message-types.js";
  * Caps the grace periods for guest unwind, and for the Worker to leave its pipe reservation and
  * its claimed releases.
  */
-const STOP_UNWIND_MS = 1000;
+const DEFAULT_STOP_UNWIND_MS = 1000;
+
+export interface WorkerImageOptions {
+  /** The grace-period cap; `DEFAULT_STOP_UNWIND_MS` unless a test shortens it. */
+  readonly stopUnwindMs?: number;
+  /**
+   * The stop ended the Worker inside its claimed releases: they never ran here, and the kernel
+   * takes them back when the process is revoked or its lane re-attaches.
+   */
+  readonly releasesLost?: () => void;
+}
 
 interface ImageMessages {
   message(data: RuntimeWorkerMessage): void;
@@ -142,16 +152,6 @@ class WorkerExitObserver {
   }
 
   /**
-   * The Worker was ended inside a section whose effects outlive it (claimed ring and terminal
-   * releases it never ran): its stop is unproven, so what it held stays charged as debt.
-   */
-  stopUnproven(): void {
-    if (this.outcome !== undefined) return;
-    this.releaseWatch();
-    this.settle(false);
-  }
-
-  /**
    * Run `callback` once this Worker's physical exit is proven (`true`) or unprovable (`false`).
    * Native `terminate()` returning is never proof on its own.
    */
@@ -192,15 +192,16 @@ class WorkerExitObserver {
 }
 
 /**
- * Wait, within `STOP_UNWIND_MS`, until a Worker whose stop admission closed in `state` has left
- * its pipe reservation and its claimed releases. Either may still be open when the bound runs out.
+ * Wait, within `boundMs`, until a Worker whose stop admission closed in `state` has left its
+ * pipe reservation and its claimed releases. Either may still be open when the bound runs out.
  */
 async function leaveStopSections(
   claim: Int32Array<SharedArrayBuffer>,
   inSection: number,
+  boundMs: number,
 ): Promise<void> {
   let state = inSection;
-  const deadline = performance.now() + STOP_UNWIND_MS;
+  const deadline = performance.now() + boundMs;
   while (!stopSectionsLeft(state)) {
     const remaining = deadline - performance.now();
     if (remaining <= 0) return;
@@ -229,6 +230,8 @@ export class WorkerImage {
   /** What that terminate() returned: a host such as Node reports the thread's end with it. */
   #stopped?: unknown;
   #endGuest?: () => void;
+  readonly #stopUnwindMs: number;
+  readonly #releasesLost: (() => void) | undefined;
 
   constructor(
     start: ProcessStartRecord,
@@ -236,7 +239,10 @@ export class WorkerImage {
     claim: Int32Array<SharedArrayBuffer>,
     outcome: OutcomeWord,
     pipes: Pick<WorkerPipeBroker, "recoverReservations">,
+    options: WorkerImageOptions = {},
   ) {
+    this.#stopUnwindMs = options.stopUnwindMs ?? DEFAULT_STOP_UNWIND_MS;
+    this.#releasesLost = options.releasesLost;
     this.#start = start;
     this.#memory = memory;
     this.#claim = claim;
@@ -391,7 +397,7 @@ export class WorkerImage {
     try {
       // A Worker inside neither section is ended in this same turn.
       const inSection = closeStopAdmission(claim);
-      if (inSection !== undefined) await leaveStopSections(claim, inSection);
+      if (inSection !== undefined) await leaveStopSections(claim, inSection, this.#stopUnwindMs);
       const draining = attachments?.drain();
       if (draining) await draining;
       ended = this.endWorker(worker);
@@ -404,8 +410,9 @@ export class WorkerImage {
     worker.onmessage = null;
     worker.onerror = null;
     this.#worker = undefined;
-    if (releasesClaimed(claim)) this.#exit.stopUnproven();
-    else this.#exit.expectExit(this.#posted, this.#grouped, this.#stopped);
+    // A lost release is reported on its own; the Worker's exit proof still frees its memory.
+    if (releasesClaimed(claim)) this.#releasesLost?.();
+    this.#exit.expectExit(this.#posted, this.#grouped, this.#stopped);
     this.clearLiveState();
   }
 
@@ -460,7 +467,7 @@ export class WorkerImage {
     // wake before terminate() throws instead of resuming guest code.
     if (group?.closeParked()) return;
     const unwound = Promise.withResolvers<void>();
-    const cap = setTimeout(unwound.resolve, STOP_UNWIND_MS);
+    const cap = setTimeout(unwound.resolve, this.#stopUnwindMs);
     this.#endGuest = unwound.resolve;
     return unwound.promise.finally(() => {
       clearTimeout(cap);

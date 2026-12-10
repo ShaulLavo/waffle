@@ -38,7 +38,10 @@ export class ReleaseHandover {
   /**
    * The lane is done with its last reply: its attachment is going away (by detach or by a
    * re-attach that replaces it), or it published another request. Take back any release it did
-   * not claim, as a lane whose image was stopping declines them (`enterClaimedReleases`).
+   * not claim, as a lane whose image was stopping declines them (`enterClaimedReleases`). A
+   * stopping Worker sends no further request, so its declined releases come back here only at
+   * revocation (a detach) or at the re-attach of an exec successor; never count on the next
+   * request.
    */
   reclaim(laneId: number): void {
     const handed = this.lanes.get(laneId);

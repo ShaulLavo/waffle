@@ -858,7 +858,15 @@ export class ProcessImages {
     // Record cleanup ownership before either connection or Worker construction can throw.
     const launch = this.host.launchState(context);
     const start = launch.pending?.start ?? processStartRecord(context);
-    const workerImage = new WorkerImage(start, memory, claim, context.outcome, this.owners.pipes);
+    const workerImage = new WorkerImage(start, memory, claim, context.outcome, this.owners.pipes, {
+      releasesLost: () =>
+        this.host.report(
+          new Error(
+            `process ${context.pid} stopped inside its lane's pipe or terminal releases; the kernel ` +
+              "takes them back when the process is revoked or its lane re-attaches",
+          ),
+        ),
+    });
     const child: RuntimeChild = {
       generation: context.generation,
       transport,

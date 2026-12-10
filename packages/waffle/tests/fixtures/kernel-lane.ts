@@ -27,8 +27,6 @@ export interface KernelLaneOptions {
   readonly hostCallFd?: number;
   /** Runs after each request the lane publishes, with its opcode. */
   readonly onRequest?: (opcode: number) => void;
-  /** Whether a signal the lane's image claims is pending, as its front-end's probe reports. */
-  readonly interruptPending?: () => boolean;
   /** Runs once the lane claimed a reply's releases, before they run. */
   readonly onReleasesClaimed?: () => void;
 }
@@ -54,7 +52,6 @@ export function createKernelLane(
     preopens: options.sibling ? {} : { "/": "/" },
     ...(options.sibling ? { stdio: { 0: null, 1: null, 2: null } } : {}),
     ...(options.hostCallFd === undefined ? {} : { hostCallFd: options.hostCallFd }),
-    ...(options.interruptPending ? { interruptPending: options.interruptPending } : {}),
     namespaces: { env: { memory } },
     stdout() {},
     stderr() {},

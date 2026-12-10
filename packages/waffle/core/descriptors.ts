@@ -241,18 +241,18 @@ export class DescriptorTable {
   readonly #forkStack: ForkTableSnapshot[] = [];
   #control?: DescriptorControl;
   /**
-   * How a wait on the kernel inside a descriptor lookup ends once the guest runs: as the guest
-   * call's own waits do. Host setup before that waits uninterrupted.
+   * The guest's wait control while it runs, for a descriptor lookup's kernel-internal wait: a fatal
+   * signal unwinds it and a job stop parks it. Host setup and cleanup wait without it.
    */
   #wait?: LockWaitControl;
   /** Handles a bulk close releases together, in one kernel call, once it finishes. */
   #pendingReleases: FileHandle[] | undefined;
   #onClose?: (entry: Descriptor) => void;
   /**
-   * The guest started: from here a lookup's wait on the kernel ends as `wait` ends the guest
-   * call's own waits, so a claimed signal fails it with `EINTR`.
+   * While the guest runs, a lookup's kernel-internal wait ends on `wait`'s fatal signal and parks
+   * for its job stop; `undefined` once it returns. Other signals never interrupt it.
    */
-  interruptKernelWaits(wait: LockWaitControl | undefined): void {
+  superviseKernelWaits(wait: LockWaitControl | undefined): void {
     this.#wait = wait;
   }
   /** True while executing inside a Phase 1 fork child descriptor layer. */
