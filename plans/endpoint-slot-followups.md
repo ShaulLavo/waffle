@@ -82,6 +82,10 @@ pipe, terminal or host stream fails `ENOTSUP`. What remains:
   request and its reply handling.
 - A relayed end shares no fdflags with the holder, so `O_NONBLOCK` set in one lane does not apply
   in another.
+- A kernel request for a pipe or cursor whose installer process is gone waits until no image of
+  any root has a notice in flight, since the installer's root is no longer known. A root that keeps
+  notices in flight then delays the answer, and the leak report of a retirement map with it.
+  Remembering the root of each held endpoint's installer would bound the wait to that root.
 
 Done when a lane in one Worker can read and write a pipe end, terminal or host stream whose stream
 another Worker holds, and exec or spawn from that lane carries it, with a test that drives I/O both
