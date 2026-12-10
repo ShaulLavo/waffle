@@ -1,6 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
 import { encodeBytePath } from "../vfs/bytes.js";
-import type { VfsEngine } from "../vfs/engine.js";
 import { Errno } from "../vfs/errno.js";
 import type { VfsOpenFile } from "../vfs/ofd.js";
 import {
@@ -9,7 +8,6 @@ import {
   FD_RIGHT_STAT,
   MAX_OPEN_FDS_PER_PROCESS,
 } from "../vfs/kernel/ofd.js";
-import type { FsContextTable } from "../vfs/kernel/process-table.js";
 import { LaneKernel } from "../proc/owner/kernel-lane.js";
 import { CMDLINE_RECORD_BYTES, COMM_BYTES, requestedImage } from "../vfs/kernel/image-record.js";
 import { ProcessErrno } from "../core/control/errors.js";
@@ -24,15 +22,9 @@ import {
   WORD_STATE,
 } from "../vfs/transport/lane-layout.js";
 import { ROOT_CALLER, type CallerContext } from "../vfs/types.js";
-import { VfsKernelWorkerHost } from "../vfs/worker/kernel-worker.js";
 import { procRows } from "./fixtures/proc-rows.js";
-import type { Entry, KernelWorkerRequest, KernelWorkerResponse } from "../vfs/worker/protocol.js";
-
-type Body = KernelWorkerRequest extends infer R
-  ? R extends { readonly id: number }
-    ? Omit<R, "id">
-    : never
-  : never;
+import type { Entry, KernelWorkerResponse } from "../vfs/worker/protocol.js";
+import { procfsKernelHost, type KernelRequestBody } from "./helpers/procfs-kernel.js";
 
 const PARENT = 10;
 const CHILD = 11;
@@ -50,23 +42,7 @@ afterEach(async () => {
 });
 
 async function kernel() {
-  const host = new VfsKernelWorkerHost();
-  let next = 1;
-  const call = async (body: Body): Promise<KernelWorkerResponse> =>
-    (await host.handleRequest({ ...body, id: next++ } as KernelWorkerRequest)).response;
-  const init = await call({
-    type: "init",
-    config: {
-      mounts: [
-        { at: "/", type: "tmpfs", rootMode: 0o755 },
-        { at: "/proc", type: "procfs", createMountPoint: true },
-      ],
-    },
-  });
-  expect(init.ok).toBe(true);
-  cleanup.push(() => host.handleRequest({ id: 0, type: "dispose" }));
-  const table = Reflect.get(host, "processTable") as FsContextTable;
-  const engine = Reflect.get(host, "engine") as VfsEngine;
+  const { host, call, table, engine } = await procfsKernelHost(cleanup);
   table.createProcess({ context: PARENT, caller: CALLER });
   // `/proc` lists the processes the owner's rows hold; the parent's row is the root's.
   const rows = procRows(PARENT, PARENT);
@@ -103,7 +79,9 @@ function laneReleased(sab: SharedArrayBuffer): boolean {
   return Atomics.load(new Int32Array(sab, 0, 64), WORD_STATE) === LaneState.OWNER_LOST;
 }
 
-async function procNames(call: (body: Body) => Promise<KernelWorkerResponse>): Promise<string[]> {
+async function procNames(
+  call: (body: KernelRequestBody) => Promise<KernelWorkerResponse>,
+): Promise<string[]> {
   const listed = await call({ type: "lookup", path: "/proc" });
   if (!listed.ok) throw new Error(listed.message);
   const directory = listed.result as Entry | undefined;
@@ -145,7 +123,7 @@ test("spawnFds copies the kernel entry's rights and ignores any rights the reque
     fds: [fd],
     rights: [-1n],
   };
-  expect((await k.call(widened as Body)).ok).toBe(true);
+  expect((await k.call(widened as KernelRequestBody)).ok).toBe(true);
   expect(k.table.requireProcess(CHILD).fds.require(0).rights).toBe(FD_RIGHT_READ | FD_RIGHT_STAT);
 });
 

@@ -1,26 +1,17 @@
 import { afterEach, expect, test } from "bun:test";
 import { RunState } from "../proc/directory/admission.js";
 import { encodeBytePath } from "../vfs/bytes.js";
-import type { VfsEngine } from "../vfs/engine.js";
 import { Errno } from "../vfs/errno.js";
 import { requestedImage } from "../vfs/kernel/image-record.js";
-import type { FsContextTable } from "../vfs/kernel/process-table.js";
 import { ProcfsSource, type ProcIdentity } from "../vfs/kernel/procfs-source.js";
 import type { VfsOpenFile } from "../vfs/ofd.js";
 import { ROOT_CALLER, type CallerContext } from "../vfs/types.js";
-import { VfsKernelWorkerHost } from "../vfs/worker/kernel-worker.js";
-import type { KernelWorkerRequest, KernelWorkerResponse } from "../vfs/worker/protocol.js";
 import { procRows } from "./fixtures/proc-rows.js";
+import { procfsKernelHost, type KernelRequestBody } from "./helpers/procfs-kernel.js";
 
 // `/proc` renders from the process owner's rows: a row says which process a pid is, what state
 // it is in and which filesystem context runs its image. These tests write the rows the way the
 // owner does and read `/proc` through the filesystem kernel.
-
-type Body = KernelWorkerRequest extends infer R
-  ? R extends { readonly id: number }
-    ? Omit<R, "id">
-    : never
-  : never;
 
 const ROOT = 1;
 const CHILD = 11;
@@ -36,23 +27,7 @@ afterEach(async () => {
 
 /** A kernel whose `/proc` maps one root's rows, with contexts for the root and two images. */
 async function kernel() {
-  const host = new VfsKernelWorkerHost();
-  let next = 1;
-  const call = async (body: Body): Promise<KernelWorkerResponse> =>
-    (await host.handleRequest({ ...body, id: next++ } as KernelWorkerRequest)).response;
-  const init = await call({
-    type: "init",
-    config: {
-      mounts: [
-        { at: "/", type: "tmpfs", rootMode: 0o755 },
-        { at: "/proc", type: "procfs", createMountPoint: true },
-      ],
-    },
-  });
-  expect(init.ok).toBe(true);
-  cleanup.push(() => host.handleRequest({ id: 0, type: "dispose" }));
-  const table = Reflect.get(host, "processTable") as FsContextTable;
-  const engine = Reflect.get(host, "engine") as VfsEngine;
+  const { host, call, table, engine } = await procfsKernelHost(cleanup);
   table.createProcess({ context: ROOT, caller: CALLER, image: requestedImage("/bin/sh", ["sh"]) });
   for (const [context, name] of [
     [FIRST, "first"],
@@ -74,7 +49,7 @@ async function kernel() {
     if (!response.ok) throw new Error(response.message);
     return decoder.decode(response.result as Uint8Array);
   };
-  const errno = async (body: Body) => {
+  const errno = async (body: KernelRequestBody) => {
     const response = await call(body);
     return response.ok ? undefined : response.errno;
   };
