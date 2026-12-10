@@ -433,6 +433,8 @@ pub enum Comparison {
 pub struct Compared {
     pub comparison: Comparison,
     pub mirrored: bool,
+    /// The most times a resume path's run ran again with more fuel before it matched.
+    pub fuel_retries: u32,
 }
 
 /// What the reference couldn't finish, and so what the transformed run is held to.
@@ -1157,7 +1159,7 @@ impl Comparer<'_> {
     /// [`SHORT_ROUNDS`] times. Frames and calls the pass added let a faithful run get further
     /// each time, until it reaches the reference's end. A recursion or a loop the pass added
     /// stops where it did before, and that end stands as the mismatch.
-    fn judged(&self, output: &Module, resume: Resume) -> (Runs, Option<Reason>) {
+    fn judged(&self, output: &Module, resume: Resume) -> Judged {
         let plan = (self.plan.clone(), TRANSFORMED_FUEL);
         let mut runs = mirrored_runs(self.engines, &self.plain, output, resume, plan);
         let mut reason = self.reason(&runs);
@@ -1179,8 +1181,21 @@ impl Comparer<'_> {
             }
             (runs, reason, budget) = (retried, retried_reason, grown);
         }
-        (runs, reason)
+        let fuel_retries = (budget.fuel / TRANSFORMED_FUEL).ilog(FUEL_FACTOR);
+        Judged {
+            runs,
+            reason,
+            fuel_retries,
+        }
     }
+}
+
+/// The runs a comparison judged, the mismatch if any, and how many times the run ran again with
+/// more fuel.
+struct Judged {
+    runs: Runs,
+    reason: Option<Reason>,
+    fuel_retries: u32,
 }
 
 /// The WebAssembly stack and fuel a transformed run gets.
@@ -1244,10 +1259,16 @@ pub fn compare_with(
     let mut compared = Compared {
         comparison: Comparison::Prefix,
         mirrored: false,
+        fuel_retries: 0,
     };
     for resume in [Resume::SameInstance, Resume::FreshInstance] {
-        let (runs, reason) = comparer.judged(&module, resume);
+        let Judged {
+            runs,
+            reason,
+            fuel_retries,
+        } = comparer.judged(&module, resume);
         compared.mirrored |= runs.regrown.is_some();
+        compared.fuel_retries = compared.fuel_retries.max(fuel_retries);
         if let Some(reason) = reason {
             return Err(Mismatch {
                 resume,
@@ -1290,8 +1311,21 @@ pub fn all_options() -> [wafflify::TransformOptions; 6] {
         .expect("six option sets")
 }
 
+/// The most times a faithful run under `options` may run again with more fuel. Outlining every
+/// run of a body (`outline_above` zero) makes each item a region whose call passes the frame's
+/// values in and out, so a hot loop can take tens of times the reference's instructions and use
+/// every round. Any other option set outlines only bodies over a threshold, in large regions, so
+/// a run that needs a second retry there is a slowdown the tests should show.
+pub fn fuel_retries_allowed(options: &wafflify::TransformOptions) -> u32 {
+    if options.outline_above == 0 {
+        return SHORT_ROUNDS;
+    }
+    1
+}
+
 /// Transforms `wasm` under every option set and checks both resume paths against the reference
-/// run. Returns the reference outcome and the fork count.
+/// run, and that no run needed more fuel retries than its option set allows. Returns the
+/// reference outcome and the fork count.
 pub fn round_trip(wasm: &[u8]) -> (Outcome, u32) {
     let engine = engine();
     let expected = reference(&engine, wasm);
@@ -1300,9 +1334,14 @@ pub fn round_trip(wasm: &[u8]) -> (Outcome, u32) {
         let output = wafflify::transform(wasm, &options)
             .unwrap_or_else(|error| panic!("transform failed under {options:?}: {error}"));
         assert_bodies_fit(wasm, &output);
-        let comparison = compare(&engine, wasm, &output.bytes, &expected)
+        let compared = compare_with(&engine, wasm, &output.bytes, &expected, Suspends::Captured)
             .unwrap_or_else(|mismatch| panic!("{options:?}: {mismatch:?}"));
-        let Comparison::Matched { forks: matched } = comparison else {
+        assert!(
+            compared.fuel_retries <= fuel_retries_allowed(&options),
+            "{options:?}: {} fuel retries",
+            compared.fuel_retries
+        );
+        let Comparison::Matched { forks: matched } = compared.comparison else {
             panic!("the reference didn't finish: {expected:?}");
         };
         forks = matched;

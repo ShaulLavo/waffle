@@ -150,6 +150,7 @@ impl Measure {
     /// Whether the offsets describe one body of `len` bytes: each arm runs forward, inside the
     /// body, after the arm before it, and inside its construct's item in the parent arm.
     pub fn nests(&self, ir: &FunctionIr<'_>, len: usize) -> bool {
+        let position = positions(ir);
         ir.nodes.iter().enumerate().all(|(node, data)| {
             let arms = &self.arms[node];
             let ordered = arms.windows(2).all(|pair| pair[0].1 <= pair[1].0);
@@ -160,16 +161,12 @@ impl Measure {
                 return ordered && forward;
             };
             let starts = &self.items[parent as usize][arm as usize];
-            let Some(position) = ir.nodes[parent as usize].arms[arm as usize]
-                .items
-                .iter()
-                .position(|item| *item == Item::Node(node as u32))
-            else {
+            let at = position[node] as usize;
+            let Some(&begin) = starts.get(at) else {
                 return false;
             };
-            let begin = starts[position];
             let finish = starts
-                .get(position + 1)
+                .get(at + 1)
                 .copied()
                 .unwrap_or(self.arms[parent as usize][arm as usize].1);
             let inside = arms
@@ -189,9 +186,8 @@ pub struct Frame<'f> {
     pub returns: usize,
 }
 
-/// Chooses regions so the resume body and every region function come to at most `budget`
-/// bytes by the measured sizes.
-pub fn select(ir: &FunctionIr<'_>, frame: &Frame<'_>, measure: &Measure, budget: usize) -> Outline {
+/// Per node: its item index in its parent arm.
+fn positions(ir: &FunctionIr<'_>) -> Vec<u32> {
     let mut position = vec![0u32; ir.nodes.len()];
     for node in &ir.nodes {
         for arm in &node.arms {
@@ -202,6 +198,13 @@ pub fn select(ir: &FunctionIr<'_>, frame: &Frame<'_>, measure: &Measure, budget:
             }
         }
     }
+    position
+}
+
+/// Chooses regions so the resume body and every region function come to at most `budget`
+/// bytes by the measured sizes.
+pub fn select(ir: &FunctionIr<'_>, frame: &Frame<'_>, measure: &Measure, budget: usize) -> Outline {
+    let position = positions(ir);
     // A region inside a `try_table` body can't be cut out: an exception it throws would unwind
     // into the handler without handing back the locals it wrote.
     let mut shielded = vec![false; ir.nodes.len()];
@@ -297,9 +300,12 @@ impl Selector<'_, '_> {
             .collect();
         let overhead = total.saturating_sub(sizes.iter().sum());
         let region_items = self.region_items;
+        let shrinks_children = depth < MAX_FIT_DEPTH;
         for (item, size) in sizes.iter_mut().enumerate() {
-            let deep = depth >= MAX_FIT_DEPTH;
-            if let (Item::Node(child), true, false) = (items[item], *size > region_items, deep) {
+            if let Item::Node(child) = items[item]
+                && shrinks_children
+                && *size > region_items
+            {
                 *size = self.fit_node(child, region_items, depth + 1);
             }
         }

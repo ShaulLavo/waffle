@@ -426,6 +426,14 @@ impl Allowance {
         Allowance::None
     }
 
+    /// A whole rewind copy's allowance, from its function's width.
+    fn rewind(wide: bool) -> Allowance {
+        if wide {
+            return Allowance::Wide;
+        }
+        Allowance::None
+    }
+
     /// Counts a body over the cutoff on `path` as exempt or as a breach.
     fn count(self, stats: &mut TransformStats, path: usize) {
         match (self, path) {
@@ -541,7 +549,7 @@ fn emit_code(
                 stats.copy_body_bytes += copy.byte_len();
                 stats.branch_hints += hints.len() as u32;
                 copy_hints.push((copies.base + copies.ordinal[&function], hints));
-                let allowance = Allowance::normal(0, emitted.wide);
+                let allowance = Allowance::rewind(emitted.wide);
                 measure_rewind_body(&mut stats, copy.byte_len(), allowance);
                 copy_bodies.push((ty, copy.into_raw_body()));
             }

@@ -112,6 +112,12 @@ pub trait Pass {
     fn suspends(&self) -> Suspends {
         Suspends::Captured
     }
+
+    /// The most times a faithful run of case `case`'s output may run again with more fuel
+    /// before the sweep counts it as too slow.
+    fn fuel_retries_allowed(&self, _case: u64) -> u32 {
+        1
+    }
 }
 
 /// The sweep's size and seed.
@@ -185,6 +191,12 @@ pub struct Tally {
     pub skips: BTreeMap<&'static str, u64>,
     pub rules: BTreeMap<&'static str, u64>,
     pub mismatches: Vec<(u64, Mismatch)>,
+    /// Cases whose run matched only after running again with more fuel, and the most retries
+    /// one needed.
+    pub fuel_retried: u64,
+    pub most_fuel_retries: u32,
+    /// Cases that needed more fuel retries than the pass allows them, with the retries.
+    pub too_slow: Vec<(u64, u32)>,
 }
 
 /// Runs `sweep.cases` generated programs through `pass`.
@@ -241,6 +253,12 @@ pub fn run(pass: &impl Pass, sweep: Sweep) -> Tally {
             }
         };
         tally.mirrored += u64::from(compared.mirrored);
+        let retries = compared.fuel_retries;
+        tally.fuel_retried += u64::from(retries > 0);
+        tally.most_fuel_retries = tally.most_fuel_retries.max(retries);
+        if retries > pass.fuel_retries_allowed(case) {
+            tally.too_slow.push((case, retries));
+        }
         match compared.comparison {
             Comparison::Matched { forks } => {
                 tally.compared += 1;

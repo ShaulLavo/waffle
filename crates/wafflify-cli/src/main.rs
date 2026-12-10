@@ -188,24 +188,26 @@ fn transform(args: &TransformArgs) -> Result<Value, String> {
     let bytes = read_input(&args.input)?;
     let transformed = wafflify::transform(&bytes, &args.options)
         .map_err(|error| format!("{}: {error}", args.input))?;
-    let stats = &transformed.stats;
-    if stats.cutoff_breaches > 0 && !args.allow_over_cutoff {
-        return Err(format!(
-            "{}: {} bodies over the {OPTIMIZING_TIER_MAX_BODY_BYTES}-byte optimizing-tier cutoff \
-             break its rules (largest rewind body {} bytes, largest normal body {} bytes); \
-             --allow-over-cutoff writes the module anyway",
-            args.input,
-            stats.cutoff_breaches,
-            stats.largest_rewind_body_bytes,
-            stats.largest_normal_body_bytes,
-        ));
-    }
+    cutoff_gate(&args.input, &transformed.stats, args.allow_over_cutoff)?;
     std::fs::write(&args.output, &transformed.bytes)
         .map_err(|error| format!("{}: {error}", args.output))?;
     let mut value = stats_json(&transformed.stats, &args.options);
     value["input"] = json!(args.input);
     value["output"] = json!(args.output);
     Ok(value)
+}
+
+/// Refuses a module with a body that breaks the optimizing tier's cutoff rules, unless `allow`.
+fn cutoff_gate(input: &str, stats: &TransformStats, allow: bool) -> Result<(), String> {
+    if stats.cutoff_breaches == 0 || allow {
+        return Ok(());
+    }
+    Err(format!(
+        "{input}: {} bodies over the {OPTIMIZING_TIER_MAX_BODY_BYTES}-byte optimizing-tier cutoff \
+         break its rules (largest rewind body {} bytes, largest normal body {} bytes); \
+         --allow-over-cutoff writes the module anyway",
+        stats.cutoff_breaches, stats.largest_rewind_body_bytes, stats.largest_normal_body_bytes,
+    ))
 }
 
 fn stats_json(stats: &TransformStats, options: &TransformOptions) -> Value {
