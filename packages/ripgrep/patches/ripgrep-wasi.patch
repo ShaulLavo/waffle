@@ -74,3 +74,58 @@ index 3498b10..a0c8695 100644
 +    low.mmap = MmapMode::Never;
 +    Ok(())
 +}
+diff --git i/crates/ignore/src/walk.rs w/crates/ignore/src/walk.rs
+index f04f53a..884bf17 100644
+--- i/crates/ignore/src/walk.rs
++++ w/crates/ignore/src/walk.rs
+@@ -371,18 +371,15 @@ impl DirEntryRaw {
+         })
+     }
+ 
+-    // Placeholder implementation to allow compiling on non-standard platforms
+-    // (e.g. wasm32).
++    // Portable implementation for platforms without inode or Windows
++    // metadata, such as WASI. The parallel walker needs it.
+     #[cfg(not(any(windows, unix)))]
+     fn from_entry_os(
+         depth: usize,
+         ent: &fs::DirEntry,
+         ty: fs::FileType,
+     ) -> Result<DirEntryRaw, Error> {
+-        Err(Error::Io(io::Error::new(
+-            io::ErrorKind::Other,
+-            "unsupported platform",
+-        )))
++        Ok(DirEntryRaw { path: ent.path(), ty, follow_link: false, depth })
+     }
+ 
+     #[cfg(windows)]
+@@ -421,18 +418,22 @@ impl DirEntryRaw {
+         })
+     }
+ 
+-    // Placeholder implementation to allow compiling on non-standard platforms
+-    // (e.g. wasm32).
++    // Portable implementation for platforms without inode or Windows
++    // metadata, such as WASI. The parallel walker needs it.
+     #[cfg(not(any(windows, unix)))]
+     fn from_path(
+         depth: usize,
+         pb: PathBuf,
+         link: bool,
+     ) -> Result<DirEntryRaw, Error> {
+-        Err(Error::Io(io::Error::new(
+-            io::ErrorKind::Other,
+-            "unsupported platform",
+-        )))
++        let md = fs::metadata(&pb)
++            .map_err(|err| Error::Io(err).with_depth(depth).with_path(&pb))?;
++        Ok(DirEntryRaw {
++            path: pb,
++            ty: md.file_type(),
++            follow_link: link,
++            depth,
++        })
+     }
+ }
+ 

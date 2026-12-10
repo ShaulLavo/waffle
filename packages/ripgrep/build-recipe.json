@@ -23,7 +23,7 @@
   "revision": "6892bc2b7efe5909cbbeec8f757ed2c4c76b1d30",
   "archiveSha256": "bc5a3bc1c3d58a192a3c4731c6f2aa159e74b007ce6200d7f6ef05d8fb4e000e",
   "patch": "patches/ripgrep-wasi.patch",
-  "patchSha256": "eebf07c0540e739aca8131a98d093822c80ca43934def97414ee77f89342aa5a",
+  "patchSha256": "7afdfcb21a08d984b9194445fa1e9656fe88f4f66bc8846354b6b48461bef436",
   "historicalRecipeIdentity": "7c05ed740a41d29b3528304a07a22ecf6f8e54c3b22e10bc6029ab10e26c0277",
   "nativeOrWasiQualification": "Pending final monorepo producer, notice and guest checks; mocked route and source-only checks do not qualify WASI."
 }
