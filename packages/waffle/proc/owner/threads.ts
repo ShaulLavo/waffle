@@ -78,8 +78,8 @@ export interface ThreadGate {
 }
 
 function laneWord(lane: SharedArrayBuffer | undefined, index: number): Int32Array | undefined {
-  if (!lane || lane.byteLength < (index + 1) * 4) return undefined;
-  return new Int32Array(lane, index * 4, 1);
+  if (!lane || lane.byteLength < (index + 1) * Int32Array.BYTES_PER_ELEMENT) return undefined;
+  return new Int32Array(lane, index * Int32Array.BYTES_PER_ELEMENT, 1);
 }
 
 /** Refuse the start of an image the owner never joined (its root or registration is gone). */
