@@ -163,7 +163,7 @@ export class TestVfs extends VfsWasiFileSystem {
         slotTable,
         ...(options.ttyTable ? { ttyTable: options.ttyTable } : {}),
         ...(options.readOnlyBindAt ? { readOnlyBindAt: options.readOnlyBindAt } : {}),
-        uid,
+        ...(options.uid === undefined ? {} : { uid: options.uid }),
         port: channel.port1,
       },
       [channel.port1],
