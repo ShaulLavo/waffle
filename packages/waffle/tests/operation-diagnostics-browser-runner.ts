@@ -3,15 +3,9 @@ import { basename, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { gzipSync } from "node:zlib";
 import wabt from "wabt";
-import {
-  chromium,
-  firefox,
-  webkit,
-  type Browser,
-  type BrowserContext,
-  type Page,
-} from "playwright";
+import type { Browser, BrowserContext, Page } from "playwright";
 import { navigateTestPage } from "../testing/browser-navigation.js";
+import { BrowserRunnerLifecycle } from "../testing/browser-runner-lifecycle.js";
 
 const {
   positionals: [engine],
@@ -21,10 +15,9 @@ const {
   options: {
     samples: { type: "string", default: "7" },
     controls: { type: "boolean", default: true, allowNegative: true },
-    audit: { type: "boolean" },
+    audit: { type: "boolean", default: true, allowNegative: true },
   },
 });
-const browsers = { chromium, firefox, webkit };
 if (engine !== "chromium" && engine !== "firefox" && engine !== "webkit")
   throw new Error("Expected chromium, firefox, or webkit");
 // Copies stdin to stdout, parking in runtime_proc.poll before each read: the wait the
@@ -192,7 +185,8 @@ async function run(
 
 const outputs = await bundle(source);
 const candidate = await inventory(outputs);
-const browser = await browsers[engine].launch({ headless: true });
+const lifecycle = new BrowserRunnerLifecycle();
+const browser = await lifecycle.launch(engine);
 try {
   const on = await run(browser, outputs, "on", values.controls);
   const off = await run(browser, outputs, "off");
@@ -217,5 +211,5 @@ try {
     }),
   );
 } finally {
-  await browser.close();
+  await lifecycle.close();
 }
