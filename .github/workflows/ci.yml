@@ -575,6 +575,7 @@ jobs:
               - "tools/program-package.ts"
               - "tools/program-notices.ts"
               - "tools/tsconfig.programs.json"
+              - "packages/waffle/**"
               - "packages/curl/**"
             awk:
               - ".github/workflows/ci.yml"
