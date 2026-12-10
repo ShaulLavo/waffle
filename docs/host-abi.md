@@ -1830,9 +1830,11 @@ with.
 The runtime does not read the integer when it loads a family. A family reaches the runtime through
 the wildcard peer, so a consumer can install any family beside any runtime. At load time the
 runtime checks each guest's imports by name instead: an import it does not provide refuses the
-guest before instantiation with `unsupported import`. An import that keeps its name but changes its
-signature or meaning is not caught at load time; only the release-time integer check guards
-against it. Install families from a release qualified against the runtime you pin.
+guest before instantiation with `unsupported import`. For an installed family that check is by
+name only, so an import that keeps its name but changes its signature or meaning is not caught at
+load time; only the release-time integer check guards against it. Raw Wasm spawned from the
+filesystem also has its import signatures checked for the default namespaces. Install families from
+a release qualified against the runtime you pin.
 
 The integer covers the guest imports and public family modules that a family can observe. This
 includes Preview 1, `runtime_fs`, `runtime_proc`, `runtime_shm`, the filesystem, process, and
@@ -1859,8 +1861,9 @@ always asked for.
 The family peer `waffle: "*"` controls package-manager placement only. It does not assert any
 compatibility range. Source workspaces keep `devDependencies.waffle = "workspace:*"`; published
 families have only the wildcard peer and never a Waffle dependency or optional dependency.
-The release, rebind and publish scripts enforce integer equality and one physical runtime
-independently of that wildcard.
+The release and rebind scripts enforce integer equality and install one physical runtime to
+check it against, independently of that wildcard. The publish script checks the integer against
+the qualified manifest and accepts only closures that release or rebind produced.
 
 ## Byte pathnames
 
