@@ -15,7 +15,8 @@ import {
   SUCCESS,
 } from "../core/control/errno.js";
 import { NodeKinds } from "../core/node-kinds.js";
-import { RIGHT_FD_READ, RIGHT_FD_WRITE } from "../core/rights.js";
+import { RIGHT_FD_FILESTAT_GET, RIGHT_FD_READ, RIGHT_FD_WRITE } from "../core/rights.js";
+import { FILESTAT_BYTES } from "../core/wasi/filestat.js";
 import { Wasi } from "../core/wasi.js";
 import {
   LOOKUP_SYMLINK_FOLLOW,
@@ -45,6 +46,7 @@ const FOLLOW = LOOKUP_SYMLINK_FOLLOW;
 const NOFOLLOW = 0;
 
 const preview1 = guestModule("wasi_snapshot_preview1", [
+  { name: "fd_filestat_get", parameters: ["i32", "i32"] },
   { name: "path_create_directory", parameters: ["i32", "i32", "i32"] },
   { name: "path_filestat_get", parameters: ["i32", "i32", "i32", "i32", "i32"] },
   { name: "path_link", parameters: ["i32", "i32", "i32", "i32", "i32", "i32", "i32"] },
@@ -121,7 +123,11 @@ function guest(options?: ConstructorParameters<typeof TestVfs>[0]) {
       call("path_link", ROOT, 0, OTHER, put(source, OTHER), ROOT, PATH, put(name)),
     open: (name: string, oflags: number, rights = RIGHT_FD_WRITE, lookup = FOLLOW) =>
       call("path_open", ROOT, lookup, PATH, put(name), oflags, rights, 0n, 0, OUT),
-    stat: (name: string) => call("path_filestat_get", ROOT, 1, PATH, put(name), OUT),
+    stat: (name: string, lookup = FOLLOW) =>
+      call("path_filestat_get", ROOT, lookup, PATH, put(name), OUT),
+    fdStat: (fd: number) => call("fd_filestat_get", fd, OUT),
+    /** The Preview 1 filestat the last successful stat wrote. */
+    statRecord: () => Array.from(new Uint8Array(memory.buffer, OUT, FILESTAT_BYTES)),
     truncate: (name: string, size: bigint) =>
       guestFunction(extension, "path_truncate")(ROOT, PATH, put(name), size),
     openMode: (name: string, oflags: number, lookup = FOLLOW) =>
@@ -412,6 +418,33 @@ test("an O_CREAT open of a stdio or descriptor name opens what it names", () => 
   // A missing descriptor is still missing, and nothing is created under /dev.
   expect(g.open("dev/fd/99", O_CREAT | O_TRUNC)).toBe(ENOENT);
   expect(g.fs.readFile("/dev/fd/99")).toBeUndefined();
+});
+
+test("stat follows a stdio or descriptor name to the open file, as Linux's magic links do", () => {
+  // `[ -p /dev/stdin ]` and `stat /dev/fd/3` report what fstat of the descriptor reports.
+  const g = guest();
+  g.fs.writeFile("/data", "hello");
+  expect(g.open("data", 0, RIGHT_FD_READ | RIGHT_FD_FILESTAT_GET)).toBe(SUCCESS);
+  const file = g.opened();
+  expect(g.open("dir", O_DIRECTORY, RIGHT_FD_FILESTAT_GET)).toBe(SUCCESS);
+  const dir = g.opened();
+  const names: readonly (readonly [string, number])[] = [
+    ["dev/stdin", 0],
+    ["dev/stdout", 1],
+    ["dev/stderr", 2],
+    ["dev/fd/1", 1],
+    [`dev/fd/${file}`, file],
+    [`proc/self/fd/${file}`, file],
+    [`dev/fd/${dir}`, dir],
+  ];
+  for (const [name, fd] of names) {
+    expect([name, g.fdStat(fd)]).toEqual([name, SUCCESS]);
+    const expected = g.statRecord();
+    expect([name, g.stat(name)]).toEqual([name, SUCCESS]);
+    expect([name, g.statRecord()]).toEqual([name, expected]);
+  }
+  expect(g.stat("dev/fd/99")).toBe(ENOENT);
+  expect(g.stat(`dev/fd/${file}/`)).toBe(ENOTDIR);
 });
 
 test("path_truncate reaches a descriptor's inode through /dev/fd and /proc/self/fd", () => {

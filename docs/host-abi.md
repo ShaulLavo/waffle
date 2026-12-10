@@ -343,6 +343,9 @@ rights and the requested inheriting rights. A missing descriptor returns `ENOENT
 `O_CREAT | O_DIRECTORY` returns `EINVAL` (28) here as on every name. An open without the follow
 flag finds the link, unless a trailing slash follows it, and fails as it does on any
 [final link](#symbolic-links): `ENOTDIR` (54) with `O_DIRECTORY` and `ELOOP` (32) otherwise.
+`path_filestat_get` with the follow flag resolves these names the same way and reports what
+`fd_filestat_get` reports for the descriptor, as following Linux's `/proc/self/fd` links reaches
+the open file.
 `runtime_fs.path_open_cooperative` does the same when it confirms an alias. `O_TRUNC` empties a
 regular file and leaves a terminal, pipe or other stream alone, so a shell's
 `echo x > /dev/stderr` works. These are WASI-only virtual names: the filesystem does not
