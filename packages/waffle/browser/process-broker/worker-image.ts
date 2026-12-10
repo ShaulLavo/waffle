@@ -192,13 +192,16 @@ class WorkerExitObserver {
 }
 
 /**
- * Close the Worker's stop admission, then wait, within `STOP_UNWIND_MS`, until it has left its
- * pipe reservation and its claimed releases. Either may still be open when the bound runs out.
+ * Wait, within `STOP_UNWIND_MS`, until a Worker whose stop admission closed in `state` has left
+ * its pipe reservation and its claimed releases. Either may still be open when the bound runs out.
  */
-async function leaveStopSections(claim: Int32Array<SharedArrayBuffer>): Promise<void> {
-  let state = closeStopAdmission(claim);
+async function leaveStopSections(
+  claim: Int32Array<SharedArrayBuffer>,
+  inSection: number,
+): Promise<void> {
+  let state = inSection;
   const deadline = performance.now() + STOP_UNWIND_MS;
-  while (state !== undefined && !stopSectionsLeft(state)) {
+  while (!stopSectionsLeft(state)) {
     const remaining = deadline - performance.now();
     if (remaining <= 0) return;
     await atomicsWaitAsyncFor(claim, 0, state, remaining).value;
@@ -386,7 +389,9 @@ export class WorkerImage {
       if (unwinding) await unwinding;
     }
     try {
-      await leaveStopSections(claim);
+      // A Worker inside neither section is ended in this same turn.
+      const inSection = closeStopAdmission(claim);
+      if (inSection !== undefined) await leaveStopSections(claim, inSection);
       const draining = attachments?.drain();
       if (draining) await draining;
       ended = this.endWorker(worker);

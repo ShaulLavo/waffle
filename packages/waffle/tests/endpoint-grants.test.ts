@@ -257,6 +257,7 @@ test("closeSlots sends every request and throws the first refusal", () => {
       counts.push(Number(count));
       return { errno: errnos[counts.length - 1]!, res: 0n, payload: new Uint8Array(0) };
     },
+    releasesRan() {},
   } as unknown as VfsGuestClient;
   const slots = Array.from({ length: 5 }, (_, fd) => ({ fd, incarnation: 0 }));
   let errno: number | undefined;

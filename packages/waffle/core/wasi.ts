@@ -52,6 +52,7 @@ import {
   FilesystemError,
   type FileHandle,
   type FileStat,
+  type LockWaitControl,
   type ResolvedPath,
 } from "./filesystem.js";
 import { resolvePath } from "./embedder-paths.js";
@@ -191,6 +192,8 @@ export class Wasi {
   readonly descriptors = new DescriptorTable();
   readonly state: WasiState;
   private readonly filesystem: Readonly<FilesystemImports>;
+  /** How the guest's kernel waits end; the descriptor table takes it once the guest starts. */
+  private readonly guestWait: LockWaitControl | undefined;
   private importedMemory?: WebAssembly.Memory;
   private boundMemory?: WebAssembly.Memory;
   private hostWrite?: FdWrite;
@@ -250,7 +253,8 @@ export class Wasi {
         throw new RangeError("invalid or duplicate reserved descriptor number");
       reserved.add(fd);
     }
-    this.descriptors.attachKernelControl(opts.fs.descriptorControl, wasiWaitControl(opts));
+    this.descriptors.attachKernelControl(opts.fs.descriptorControl);
+    this.guestWait = wasiWaitControl(opts);
     // A `/dev/null` slot another lane opened is the same device here.
     this.descriptors.setDeviceMaterializer(DeviceEndpoint.NULL, () => createNullDevice());
     // The kernel never allocates the host-call number, so no descriptor can collide with it.
@@ -433,6 +437,8 @@ export class Wasi {
     this.state.rootedSnapshot = wasiRootNamespace(this.state);
     // Hosts commit entry after all fallible setup, with no user hook before the call.
     beforeStart?.();
+    // From here a descriptor lookup's kernel wait is the guest call's, and a signal ends it.
+    this.descriptors.interruptKernelWaits(this.guestWait);
     try {
       start();
       return null;

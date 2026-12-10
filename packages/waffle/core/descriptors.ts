@@ -240,20 +240,27 @@ export class DescriptorTable {
   readonly #tableId = nextTableId++;
   readonly #forkStack: ForkTableSnapshot[] = [];
   #control?: DescriptorControl;
-  /** How a wait on the kernel inside a descriptor lookup ends: as the guest call's own waits do. */
+  /**
+   * How a wait on the kernel inside a descriptor lookup ends once the guest runs: as the guest
+   * call's own waits do. Host setup before that waits uninterrupted.
+   */
   #wait?: LockWaitControl;
   /** Handles a bulk close releases together, in one kernel call, once it finishes. */
   #pendingReleases: FileHandle[] | undefined;
   #onClose?: (entry: Descriptor) => void;
+  /**
+   * The guest started: from here a lookup's wait on the kernel ends as `wait` ends the guest
+   * call's own waits, so a claimed signal fails it with `EINTR`.
+   */
+  interruptKernelWaits(wait: LockWaitControl | undefined): void {
+    this.#wait = wait;
+  }
   /** True while executing inside a Phase 1 fork child descriptor layer. */
   get inForkChild(): boolean {
     return this.#forkStack.length > 0;
   }
-  /**
-   * Attach the kernel descriptor-control bridge for slot-cache validation and fd control. `wait`
-   * ends the waits a lookup makes on the kernel as the guest call's own waits end.
-   */
-  attachKernelControl(control: DescriptorControl | undefined, wait?: LockWaitControl): void {
+  /** Attach the kernel descriptor-control bridge for slot-cache validation and fd control. */
+  attachKernelControl(control: DescriptorControl | undefined): void {
     // Kernel slot installs and closes are synchronous lane calls, so they need a realm that blocks.
     if (control && !control.canBlock()) {
       throw new ErrorConstructor(
@@ -262,7 +269,6 @@ export class DescriptorTable {
       );
     }
     this.#control = control;
-    this.#wait = wait;
     if (!control) return;
     mapForEach(this.#reserved, (_reserved, fd) => this.#reserveKernelFd(fd));
     // On a kernel-attached table the kernel slot number is the descriptor number.
