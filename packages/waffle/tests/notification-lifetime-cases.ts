@@ -235,7 +235,7 @@ export async function brokerNotificationCase(
     registry,
     processOwnerWorker: () => termination.track(processOwnerWorker()),
     filesystem: spawnableFilesystem({
-      connect(identity, _operations, park) {
+      connect(identity, park) {
         const connection = createTestVfsConnection(identity, "tmpfs", park?.sab);
         connections.push(connection);
         return connection.client;

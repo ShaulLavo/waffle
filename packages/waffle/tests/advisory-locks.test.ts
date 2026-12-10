@@ -296,7 +296,7 @@ async function createLockFixture() {
     let conn = connection;
     if (!conn) {
       park = new SharedArrayBuffer(4);
-      conn = filesystem.connect(filesystem.createIdentity(), undefined, {
+      conn = filesystem.connect(filesystem.createIdentity(), {
         sab: park,
         release() {},
         unproven() {},
