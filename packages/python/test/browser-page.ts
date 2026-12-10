@@ -1,6 +1,7 @@
 import { rmSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { chromium, firefox, webkit } from "playwright";
+import { NO_SESSION_BUS } from "../../waffle/testing/browser-session-bus.ts";
 import { serveTestFiles } from "./assets-server.ts";
 
 const root = resolve(import.meta.dirname, "..");
@@ -66,7 +67,11 @@ export async function runBrowserPage(
   cleanup.defer(() => rmSync(dist, { recursive: true, force: true }));
   const server = cleanup.adopt(await serveTestFiles(root), (served) => served.close());
   const browser = cleanup.adopt(
-    await browserEngines[engine].launch({ headless: true, args: launchArgs[engine].slice() }),
+    await browserEngines[engine].launch({
+      headless: true,
+      args: launchArgs[engine].slice(),
+      env: { ...process.env, DBUS_SESSION_BUS_ADDRESS: NO_SESSION_BUS },
+    }),
     (launched) => launched.close(),
   );
   const page = await browser.newPage();

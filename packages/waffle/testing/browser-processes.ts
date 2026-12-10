@@ -2,17 +2,10 @@ import { readdirSync, readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { constants } from "node:os";
 import { ESRCH, ProcessHandle } from "./pidfd.js";
+import { NO_SESSION_BUS } from "./browser-session-bus.js";
 
 const TAG = "WAFFLE_BROWSER_PROCESS";
 const SWITCH = "--waffle-browser-process";
-/**
- * A session bus address that fails at once: a path under `/dev/null` can never be a socket.
- * Headless Gecko and WebKitGTK still make blocking calls to the desktop session at startup
- * (portal registration, GVfs mount listing), each with D-Bus's 25-second reply timeout, so a busy
- * or activating desktop service stalled a launch for that long. A test browser has no use for the
- * session, and without a bus those libraries fall back to local defaults.
- */
-export const NO_SESSION_BUS = "unix:path=/dev/null/no-session-bus";
 /** How long `describeProcesses` waits for `ps` before abandoning it. */
 const DESCRIBE_MS = 2000;
 

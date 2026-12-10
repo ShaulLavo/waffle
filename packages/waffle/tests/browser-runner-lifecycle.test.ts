@@ -5,7 +5,7 @@ import * as fsPromises from "node:fs/promises";
 import { mkdir, mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
-import { NO_SESSION_BUS } from "../testing/browser-processes.ts";
+import { NO_SESSION_BUS } from "../testing/browser-session-bus.ts";
 import { engines, BrowserRunnerLifecycle } from "../testing/browser-runner-lifecycle.ts";
 import { browserLaunchTimeoutMs } from "../testing/browser-timeouts.ts";
 import type { BrowserResourceOwner } from "../testing/process-recycling-browser-runner-control.ts";
