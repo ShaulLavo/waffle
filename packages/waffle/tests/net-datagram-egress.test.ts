@@ -77,20 +77,33 @@ class FakeAssociation implements NetDatagramAssociation {
   }
 }
 
+interface FakeEgressOptions {
+  /** Keep opens pending until `release()`. */
+  readonly hold?: boolean;
+  /** Reject every open with this error. */
+  readonly refuse?: NetConnectError;
+  /** Throw this error from `open` itself, before any promise exists. */
+  readonly throwNow?: NetConnectError;
+}
+
 /** A record whose datagram egress hands out `FakeAssociation`s, or holds opens until released. */
-function fakeEgress(options: { hold?: boolean; refuse?: NetConnectError } = {}) {
+function fakeEgress(options: FakeEgressOptions = {}) {
   const associations: FakeAssociation[] = [];
   const opens: { family: number; signal: AbortSignal }[] = [];
   const held: ((association: FakeAssociation) => void)[] = [];
+  const opening = async (): Promise<FakeAssociation> => {
+    if (options.refuse) throw options.refuse;
+    const association = new FakeAssociation();
+    associations.push(association);
+    if (options.hold) await new Promise<void>((resolve) => held.push(() => resolve()));
+    return association;
+  };
   const egress: NetworkEgress = {
     datagram: {
-      open: async (family, signal) => {
+      open: (family, signal) => {
         opens.push({ family, signal });
-        if (options.refuse) throw options.refuse;
-        const association = new FakeAssociation();
-        associations.push(association);
-        if (options.hold) await new Promise<void>((resolve) => held.push(() => resolve()));
-        return association;
+        if (options.throwNow) throw options.throwNow;
+        return opening();
       },
     },
   };
@@ -260,6 +273,22 @@ test("an association failure becomes the pending error and drops what was commit
     };
     expect(send(ep, "y", throwing.egress)).toBe(0);
     expect(ep.takeSoError()).toBe(ECONNRESET);
+  });
+});
+
+test("an open that throws synchronously fails like a rejected one, and the next send reopens", async () => {
+  await withTable(async (table) => {
+    const thrown = fakeEgress({ throwNow: new NetConnectError("EACCES", "unavailable") });
+    const ep = udp(table);
+    expect(send(ep, "lost", thrown.egress)).toBe(0);
+    expect(ep.readiness()).toMatchObject({ error: true, writable: true });
+    expect(ep.takeSoError()).toBe(EACCES);
+    const working = fakeEgress();
+    expect(send(ep, "reopened", working.egress)).toBe(0);
+    await settle();
+    expect(thrown.opens).toHaveLength(1);
+    expect(working.opens).toHaveLength(1);
+    expect(working.associations[0]!.sent.map((entry) => entry.text)).toEqual(["reopened"]);
   });
 });
 

@@ -330,20 +330,31 @@ export class DatagramSocket implements DatagramReceiver, EgressLinkHost {
     bytes: Uint8Array,
     egress: NetworkEgress | undefined,
   ): number {
-    const link = this.link ?? this.openLink(egress);
-    if (typeof link === "number") return link;
+    const link = this.link;
+    if (!link) return this.openLink(target, bytes, egress);
     if (link.record !== egress) return EACCES;
     return link.commit(target, bytes) ? 0 : EAGAIN;
   }
 
-  private openLink(egress: NetworkEgress | undefined): DatagramEgressLink | number {
+  /**
+   * The first external send: install the link and commit its datagram, then ask the page. An
+   * open that fails, even synchronously, finds the link installed and reports through `ended`.
+   */
+  private openLink(
+    target: NetDatagramTarget,
+    bytes: Uint8Array,
+    egress: NetworkEgress | undefined,
+  ): number {
     const datagram = egress?.datagram;
     if (!egress || !datagram) return ENETUNREACH;
     const bound = this.autobind();
     if (bound !== 0) return bound;
     const family = this.endpoint.domain === NET_DOMAIN_INET4 ? EgressFamily.V4 : EgressFamily.V6;
-    this.link = new DatagramEgressLink(egress, datagram, family, this);
-    return this.link;
+    const link = new DatagramEgressLink(egress, family, this);
+    this.link = link;
+    link.commit(target, bytes);
+    link.open(datagram);
+    return 0;
   }
 
   private releaseLink(): void {

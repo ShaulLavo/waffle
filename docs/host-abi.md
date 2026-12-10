@@ -2345,7 +2345,7 @@ datagrams go to `trySend` in order while it returns `true`, then wait for `writa
 datagrams are handed over synchronously and queued whole or dropped whole under the receive
 limits above; a connected socket drops those from any other peer.
 
-If `open` rejects or `closed` settles, the association is gone: its queued datagrams are
+If `open` throws or rejects, or `closed` settles, the association is gone: its queued datagrams are
 dropped, and the socket gets a pending error that the next call returns and `SO_ERROR` reports
 (`NetConnectError` codes map as for TCP, anything else and a close the socket did not ask for
 are `ECONNRESET`). The next external send opens a new association with the caller's record. The

@@ -60,19 +60,25 @@ export class DatagramEgressLink {
   private readonly opening = new AbortController();
 
   constructor(
-    /** The egress record the association opened with; only that record may send on it. */
+    /** The egress record the association opens with; only that record may send on it. */
     readonly record: NetworkEgress,
-    egress: NetDatagramEgress,
-    family: EgressFamily,
+    private readonly family: EgressFamily,
     private readonly host: EgressLinkHost,
-  ) {
-    void this.open(egress, family);
+  ) {}
+
+  /**
+   * Ask the page for the association. The socket installs the link and commits its first
+   * datagram before this runs, so an adapter that throws synchronously fails the link the same
+   * way as a rejected open: the datagram is dropped and the failure becomes a pending error.
+   */
+  open(egress: NetDatagramEgress): void {
+    void this.attach(egress);
   }
 
-  private async open(egress: NetDatagramEgress, family: EgressFamily): Promise<void> {
+  private async attach(egress: NetDatagramEgress): Promise<void> {
     let association: NetDatagramAssociation;
     try {
-      association = await egress.open(family, this.opening.signal);
+      association = await egress.open(this.family, this.opening.signal);
     } catch (error) {
       this.fail(failureCode(error));
       return;
