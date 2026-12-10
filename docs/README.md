@@ -61,3 +61,4 @@ Start with [Getting started](getting-started.md) to run your first WASI program 
   - [006. Outbound TCP through an injected connector](adr/006-outbound-tcp-through-an-injected-connector.md)
   - [007. Native relay server](adr/007-native-relay-server.md)
   - [008. Guest UDP and DNS through the relay](adr/008-guest-udp-and-dns-through-the-relay.md)
+  - [009. Rust for WebAssembly tooling](adr/009-rust-for-wasm-tooling.md)
