@@ -1,29 +1,25 @@
 import {
-  ACKNOWLEDGED,
   elapsedFrom,
   Field,
   MAX_VALUE,
   OperationCells,
   operationClock,
-  PIPE_OFFSET,
-  RESOLVE_OFFSET,
   Result,
   type ResultCode,
   type ResultName,
 } from "./cells.js";
-import type { GuestOperationBinding, OperationBinding } from "./protocol.js";
+import type { GuestOperationBinding } from "./protocol.js";
 
 export interface OperationWriter {
-  begin(id: number): void;
+  begin(): void;
   settle(result: ResultName): void;
-  submissionFailed(result: ResultName): void;
 }
 
 const staleCapture = new Error("Operation capture was retired");
 
 function resultCountField(result: ResultCode): number {
   if (result === Result.completed) return Field.completed;
-  return result <= Result.filesystemCancelled ? Field.cancelled : Field.failed;
+  return result <= Result.processStop ? Field.cancelled : Field.failed;
 }
 
 class Writer implements OperationWriter {
@@ -31,20 +27,19 @@ class Writer implements OperationWriter {
   #started: number | undefined;
   constructor(
     readonly cells: OperationCells,
-    readonly offset: number,
     readonly origin: number,
   ) {
-    const previous = cells.read(offset + Field.sequence);
+    const previous = cells.read(Field.sequence);
     this.#sequence = previous !== undefined && previous % 2 === 0 ? previous : MAX_VALUE;
   }
-  begin(id: number): void {
+  begin(): void {
     // Both begin and settlement use an odd and an even sequence value.
     if (this.#started !== undefined || this.#sequence > MAX_VALUE - 5) return;
     try {
       const started = operationClock();
       if (!this.open()) return;
       this.put(Field.started, elapsedFrom(this.origin, started));
-      this.put(Field.active, id);
+      this.put(Field.active, 1);
       this.close();
       this.#started = started;
     } catch {
@@ -57,19 +52,15 @@ class Writer implements OperationWriter {
     this.#started = undefined;
     this.finish(Result[result], started);
   }
-  submissionFailed(result: ResultName): void {
-    this.finish(Result[result], undefined);
-  }
-  private finish(result: ResultCode, started: number | undefined): void {
+  private finish(result: ResultCode, started: number): void {
     try {
       if (!this.open()) return;
       const count = resultCountField(result);
-      const previous = this.cells.read(this.offset + count);
+      const previous = this.cells.read(count);
       if (previous === undefined) throw staleCapture;
       this.put(count, previous === MAX_VALUE ? previous : previous + 1);
       this.put(Field.result, result);
-      this.put(Field.duration, started === undefined ? 0 : elapsedFrom(started));
-      this.put(Field.timed, started === undefined ? 0 : 1);
+      this.put(Field.duration, elapsedFrom(started));
       this.put(Field.active, 0);
       this.close();
     } catch {
@@ -85,22 +76,10 @@ class Writer implements OperationWriter {
     this.put(Field.sequence, ++this.#sequence);
   }
   private put(field: number, value: number): void {
-    if (!this.cells.write(this.offset + field, value)) throw staleCapture;
+    if (!this.cells.write(field, value)) throw staleCapture;
   }
 }
 
 export function createOperationWriters(binding: GuestOperationBinding) {
-  const cells = new OperationCells(binding);
-  return {
-    pipe: new Writer(cells, PIPE_OFFSET, binding.origin),
-    resolve: new Writer(cells, RESOLVE_OFFSET, binding.origin),
-  };
-}
-
-export function captureAcceptance(binding: OperationBinding): (id: number) => void {
-  const cells = new OperationCells(binding);
-  return (id) => {
-    const previous = cells.read(ACKNOWLEDGED);
-    if (previous !== undefined && id > previous) cells.write(ACKNOWLEDGED, id);
-  };
+  return { pipe: new Writer(new OperationCells(binding), binding.origin) };
 }

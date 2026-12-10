@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { gzipSync } from "node:zlib";
+import wabt from "wabt";
 import {
   chromium,
   firefox,
@@ -19,8 +19,6 @@ const {
 } = parseArgs({
   allowPositionals: true,
   options: {
-    cat: { type: "string" },
-    baseline: { type: "string" },
     samples: { type: "string", default: "7" },
     controls: { type: "boolean", default: true, allowNegative: true },
     audit: { type: "boolean" },
@@ -29,9 +27,43 @@ const {
 const browsers = { chromium, firefox, webkit };
 if (engine !== "chromium" && engine !== "firefox" && engine !== "webkit")
   throw new Error("Expected chromium, firefox, or webkit");
-if (!values.cat) throw new Error("Pass --cat with cat.wasm extracted from the Coreutils archive");
-const cat = Bun.file(resolve(values.cat));
-assert.ok(await cat.exists(), "Packed cat fixture is missing");
+// Copies stdin to stdout, parking in runtime_proc.poll before each read: the wait the
+// pipe observer records. Default dispositions end it on SIGINT and SIGKILL.
+const pipeReaderWat = `(module
+  (import "runtime_proc" "poll" (func $poll (param i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+  (memory (export "memory") 1)
+  ;; 0: FD_READ subscription on fd 0. 16: event. 64: read iovec. 80: write iovec.
+  (data (i32.const 64) "\\00\\01\\00\\00\\00\\10\\00\\00")
+  (func (export "_start")
+    (local $left i32)
+    (loop $copy
+      (if (i32.ne (call $poll (i32.const 0) (i32.const 1) (i32.const -1) (i32.const 16)) (i32.const 1))
+        (then (call $exit (i32.const 1))))
+      (if (call $read (i32.const 0) (i32.const 64) (i32.const 1) (i32.const 72))
+        (then (call $exit (i32.const 1))))
+      (local.set $left (i32.load (i32.const 72)))
+      (if (i32.eqz (local.get $left)) (then (call $exit (i32.const 0))))
+      (i32.store (i32.const 80) (i32.const 256))
+      (loop $drain
+        (i32.store (i32.const 84) (local.get $left))
+        (if (call $write (i32.const 1) (i32.const 80) (i32.const 1) (i32.const 88))
+          (then (call $exit (i32.const 1))))
+        (local.set $left (i32.sub (local.get $left) (i32.load (i32.const 88))))
+        (i32.store (i32.const 80) (i32.add (i32.load (i32.const 80)) (i32.load (i32.const 88))))
+        (br_if $drain (local.get $left)))
+      (br $copy))))`;
+async function compile(wat: string) {
+  const module = (await wabt()).parseWat("pipe-reader.wat", wat);
+  try {
+    return new Uint8Array(module.toBinary({}).buffer);
+  } finally {
+    module.destroy();
+  }
+}
+const pipeReader = await compile(pipeReaderWat);
 const samples = Number(values.samples);
 assert.ok(Number.isSafeInteger(samples) && samples >= 0, "Expected a nonnegative --samples count");
 const source = resolve(import.meta.dir, "..");
@@ -46,13 +78,11 @@ async function bundle(root: string, audit = false) {
   const result = await Bun.build({
     entrypoints: [
       join(root, "tests/fixtures/operation-page.ts"),
-      join(root, "tests/fixtures/operation-fs-worker.ts"),
+      join(root, "browser/fs-worker.ts"),
       join(root, "browser/preview1-worker.ts"),
       join(root, "browser/process-owner-worker.ts"),
-    ]
-      .concat(audit ? [join(root, "tests/fixtures/operation-observer-worker.ts")] : [])
-      // A --baseline tree from before the process owner has no owner Worker to bundle.
-      .filter((entry) => existsSync(entry)),
+      join(root, "browser/notification-worker.ts"),
+    ].concat(audit ? [join(root, "tests/fixtures/operation-observer-worker.ts")] : []),
     format: "esm",
     target: "browser",
     splitting: true,
@@ -101,7 +131,7 @@ async function trackWorkers(page: Page) {
 async function run(
   browser: Browser,
   outputs: Awaited<ReturnType<typeof bundle>>,
-  mode: "on" | "off" | "baseline",
+  mode: "on" | "off",
   controls = false,
   audit = false,
 ) {
@@ -119,8 +149,10 @@ async function run(
             headers: { ...headers, "Content-Type": "text/html" },
           },
         );
-      if (path === "/cat.wasm")
-        return new Response(cat, { headers: { ...headers, "Content-Type": "application/wasm" } });
+      if (path === "/pipe-reader.wasm")
+        return new Response(pipeReader, {
+          headers: { ...headers, "Content-Type": "application/wasm" },
+        });
       const name = path === "/browser/preview1-worker.ts" ? preview1Asset : basename(path);
       const output = outputs.get(name);
       if (!output) return new Response("missing", { status: 404, headers });
@@ -168,8 +200,6 @@ try {
   assert.ok(diagnostics.length >= 2, "expected independently loaded diagnostic code");
   assert.ok(diagnostics.every((name) => on.requested.includes(name)));
   assert.ok(diagnostics.every((name) => !off.requested.includes(name)));
-  const baseline = values.baseline ? await bundle(resolve(values.baseline)) : undefined;
-  const base = baseline ? await run(browser, baseline, "baseline") : undefined;
   const auditOutputs = values.audit ? await bundle(source, true) : undefined;
   const audit = auditOutputs ? await run(browser, auditOutputs, "on", true, true) : undefined;
   const auditDisabled = auditOutputs
@@ -181,9 +211,7 @@ try {
       version: browser.version(),
       on,
       off,
-      base,
       candidate,
-      baseline: baseline && (await inventory(baseline)),
       audit,
       auditDisabled,
     }),

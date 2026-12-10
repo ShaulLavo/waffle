@@ -1,18 +1,18 @@
-export type OperationPhase = "waiting" | "submitted" | "accepted";
+export type OperationPhase = "waiting";
 export type OperationResult =
   | { readonly phase: "completed" }
   | {
       readonly phase: "cancelled";
-      readonly reason: "signal-pending" | "process-stop" | "filesystem-cancelled";
+      readonly reason: "signal-pending" | "process-stop";
     }
   | {
       readonly phase: "failed";
-      readonly reason: "poll-error" | "resolve-error" | "transport-error" | "submission-error";
+      readonly reason: "poll-error";
     };
 
 export interface OperationSummary {
   readonly active?: { readonly phase: OperationPhase; readonly elapsedMs: number | null };
-  readonly latest?: OperationResult & { readonly elapsedMs: number | null };
+  readonly latest?: OperationResult & { readonly elapsedMs: number };
   readonly retirement?: {
     readonly phase: "retired-unconfirmed";
     readonly elapsedMs: number | null;
@@ -28,7 +28,6 @@ export interface OperationImage {
   readonly captureId: number;
   /** Omitted when the guest is updating this operation's cells. */
   readonly pipeReadWait?: OperationSummary;
-  readonly fsResolve?: OperationSummary;
 }
 
 export type OperationDiagnostics =

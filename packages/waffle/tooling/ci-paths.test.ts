@@ -347,10 +347,9 @@ test("Git's Chromium backend-loading check runs in browser-parallel only for Git
     const named = (name: string) => steps.find((step) => step.name === name);
     const playwrightSteps = [record(named("Resolve the Playwright browser cache key"))].concat(
       steps.filter((step) => isRecord(step.with) && step.with.path === "~/.cache/ms-playwright"),
-      steps.filter((step) => step.uses === "./.github/actions/ubuntu-main-archive"),
-      [record(named("Install Playwright browsers and system dependencies"))],
+      steps.filter((step) => step.uses === "./.github/actions/playwright-browsers"),
     );
-    expect(playwrightSteps, label).toHaveLength(4);
+    expect(playwrightSteps, label).toHaveLength(3);
     for (const step of playwrightSteps)
       expect(step.if, `${label}: ${String(step.name ?? step.uses)}`).toBeUndefined();
     expect(steps.map((step) => step.run).filter(Boolean), label).toContain(

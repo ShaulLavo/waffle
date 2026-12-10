@@ -76,6 +76,8 @@ jobs:
               - ".github/actions/save-release-downloads/**"
               - ".github/actions/setup-tools/**"
               - ".github/actions/relay-cargo-cache/**"
+              - ".github/actions/playwright-browsers/**"
+              - ".github/actions/ubuntu-main-archive/**"
               - "tools/ci-*.ts"
               - "packages/waffle/Cargo.toml"
               - "packages/waffle/Cargo.lock"
@@ -637,6 +639,8 @@ jobs:
               - "packages/procps/**"
             browser:
               - ".github/workflows/ci.yml"
+              - ".github/actions/playwright-browsers/**"
+              - ".github/actions/ubuntu-main-archive/**"
               - ".github/workflows/threads-fixture.yml"
               - ".github/actions/release-downloads/**"
               - ".github/actions/save-release-downloads/**"
@@ -2448,9 +2452,10 @@ jobs:
         with:
           path: ~/.cache/ms-playwright
           key: ${{ steps.playwright-cache.outputs.key }}
-      - uses: ./.github/actions/ubuntu-main-archive
       - name: Install Playwright browsers and system dependencies
-        run: bunx playwright install --with-deps chromium firefox
+        uses: ./.github/actions/playwright-browsers
+        with:
+          browsers: chromium firefox
       - name: Check Git's lazy backend loading in Chromium
         if: needs.artifacts.outputs.git_browser == 'true'
         env:
@@ -2702,9 +2707,10 @@ jobs:
         with:
           path: ~/.cache/ms-playwright
           key: ${{ steps.playwright-cache.outputs.key }}
-      - uses: ./.github/actions/ubuntu-main-archive
       - name: Install Playwright browsers and system dependencies
-        run: bunx playwright install --with-deps chromium firefox webkit
+        uses: ./.github/actions/playwright-browsers
+        with:
+          browsers: chromium firefox webkit
       # The libc gate runs its process and signal fixtures on Waffle Workers in all three engines.
       - run: bun run test:libc
         if: needs.artifacts.outputs.libc == 'true'
