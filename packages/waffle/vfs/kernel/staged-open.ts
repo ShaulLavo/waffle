@@ -32,6 +32,7 @@ import type { PinWordRegistry } from "./slot-table.js";
 import { socketKernelRightsToWasiMask, socketWasiRightsToKernelMask } from "./socket-rights.js";
 import { NodeKinds } from "../../core/node-kinds.js";
 import { OpenAccess } from "../../core/open-access.js";
+import { unfollowedLinkErrno } from "../../core/control/unfollowed-link.js";
 import { SyntheticName, SyntheticKind, stdioFdForName } from "../../core/synthetic-names.js";
 import {
   servedSyntheticFile,
@@ -192,6 +193,7 @@ class StagedNamespaceWalker {
   private readonly root: WalkNode;
   private readonly rootId: DirId;
   private readonly finalLink: FinalLinkMode;
+  private readonly directory: boolean;
   private readonly reserved: ReservedDirs = {};
   private reservedLoaded = false;
   private current: WalkNode;
@@ -223,6 +225,7 @@ class StagedNamespaceWalker {
     if (options.create && options.exclusive) this.finalLink = "exclusive-create";
     else if (!options.noFollow) this.finalLink = "follow";
     else this.finalLink = "nofollow";
+    this.directory = options.directory === true;
   }
 
   async run(originalPath: string): Promise<WalkOutcome> {
@@ -324,10 +327,18 @@ class StagedNamespaceWalker {
     return undefined;
   }
 
+  /** Refuses a final link this open does not follow, as Linux does. */
+  private refuseUnfollowedLink(): never {
+    const errno = unfollowedLinkErrno(this.directory, Errno);
+    throw new VfsErrnoError(errno, "Cannot follow symlink with O_NOFOLLOW");
+  }
+
   private async enterFdAlias(guestFd: number): Promise<WalkOutcome | typeof WalkStep.CONSUMED> {
     const spec = this.ctx.guestFds.get(guestFd);
     if (!spec) throw new VfsErrnoError(Errno.ENOENT, `Descriptor ${guestFd} is not open`);
     if (this.isFinal()) {
+      // On Linux the name is a symbolic link, so an open that does not follow it finds the link.
+      if (this.finalLink === "nofollow" && !this.hasTrailingSlash()) this.refuseUnfollowedLink();
       return { kind: "fd-alias", guestFd, trailingSlash: this.hasTrailingSlash() };
     }
     if ((spec.flags & StageGuestFdFlag.IS_VFS) === 0) {
@@ -455,14 +466,14 @@ class StagedNamespaceWalker {
       if (stepped) return undefined;
     }
     const final = this.isFinal();
-    if (final && this.finalLink !== "follow" && this.hasTrailingSlash()) {
-      throw new VfsErrnoError(Errno.ENOTDIR, "Trailing slash on symlink");
-    }
     if (final && this.finalLink === "exclusive-create") {
+      if (this.hasTrailingSlash())
+        throw new VfsErrnoError(Errno.ENOTDIR, "Trailing slash on symlink");
       throw new VfsErrnoError(Errno.EEXIST, "File already exists");
     }
-    if (final && this.finalLink === "nofollow") {
-      throw new VfsErrnoError(Errno.ELOOP, "Cannot follow symlink with O_NOFOLLOW");
+    // A trailing slash follows a final link even under O_NOFOLLOW.
+    if (final && this.finalLink === "nofollow" && !this.hasTrailingSlash()) {
+      this.refuseUnfollowedLink();
     }
     if (++this.expansions > SYMLOOP_MAX) {
       throw new VfsErrnoError(Errno.ELOOP, "Too many levels of symbolic links");
@@ -823,6 +834,10 @@ export async function openInStagedNamespace(
   ctx: StagedOpenContext,
   action: StagedOpenAction,
 ): Promise<StagedOpenResult> {
+  // Linux's build_open_flags refuses O_CREAT | O_DIRECTORY before any lookup, as path_open does.
+  if (action.options.create && action.options.directory) {
+    throw new VfsErrnoError(Errno.EINVAL, "O_CREAT with O_DIRECTORY");
+  }
   if (!action.path) throw new VfsErrnoError(Errno.ENOENT, "Empty path");
   const host = ctx.engine.wasiOpsHost();
   const rootPolicy = host.policyFor(ctx.caller, false, undefined, true);
