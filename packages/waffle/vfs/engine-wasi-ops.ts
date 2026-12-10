@@ -37,12 +37,17 @@ import { OpenAccess } from "../core/open-access.js";
 
 const DOT_BYTES = new Uint8Array([0x2e]);
 
-/** Reopen `source`'s live inode as a fresh independent OFD (offset 0, independent flags). */
+/**
+ * Reopen `source`'s live inode as a fresh independent OFD (offset 0, independent flags).
+ * `admit` runs once the inode and mount allow the open, as Linux's `may_open` decides, and before
+ * any description exists or truncation happens; it may refuse the reopen on other grounds.
+ */
 export async function reopenOpenFile(
   engine: VfsEngine,
   source: VfsOpenFile,
   options: OpenOptions,
   caller: CallerContext = ROOT_CALLER,
+  admit?: () => void,
 ): Promise<VfsOpenFile> {
   if (options.create || options.exclusive) {
     throw new VfsErrnoError(Errno.EINVAL, "Cannot create or exclusive-open an existing fd");
@@ -52,6 +57,7 @@ export async function reopenOpenFile(
   if (!mount) throw new VfsErrnoError(Errno.ENOENT, "Mount is no longer active");
   const inode = await mount.driver.getattr(caller, source.inode);
   validateOpenTarget({ inode, mountFlags: mount.flags, createdNow: false, options, caller });
+  admit?.();
   host.retainMountRef(mount.id);
   await retainReopenResources(mount, inode, () => host.releaseMountRef(mount.id));
   const file = host.createOfd(mount, inode, options, caller);

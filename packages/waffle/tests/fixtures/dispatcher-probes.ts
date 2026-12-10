@@ -1,4 +1,4 @@
-import type { KernelProcessTable } from "../../vfs/kernel/process-table.js";
+import type { FsContextTable } from "../../vfs/kernel/process-table.js";
 import type { VfsKernelDispatcher as KernelDispatcher } from "../../vfs/transport/kernel-dispatcher.js";
 import type { LaneSupervisor } from "../../vfs/transport/supervisor.js";
 import type { CallerContext } from "../../vfs/types.js";
@@ -6,8 +6,8 @@ import type { CallerContext } from "../../vfs/types.js";
 // Test-only views into a kernel dispatcher's private state. Production code reaches the same
 // state through lane attachment and process exit, never through these helpers.
 
-function processTableOf(dispatcher: KernelDispatcher): KernelProcessTable {
-  return Reflect.get(dispatcher, "processTable") as KernelProcessTable;
+function processTableOf(dispatcher: KernelDispatcher): FsContextTable {
+  return Reflect.get(dispatcher, "processTable") as FsContextTable;
 }
 
 /** Exit `context`: retire its lanes, release its POSIX locks, and close its descriptors. */
