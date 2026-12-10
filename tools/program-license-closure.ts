@@ -1600,30 +1600,61 @@ export interface EmbeddedLicenseMarker {
 }
 
 /**
- * Files a package ships under a script extension that are templates, not scripts, so they do not
- * parse: each packed path with the SHA-256 of the exact bytes it was reviewed at, from the
- * `scriptTemplates` list in the package's `package-artifacts.json`.
+ * A file a package ships under a script extension that is a template, not a script, so it does
+ * not parse until its placeholders are filled: its SHA-256 at the exact bytes it was reviewed at,
+ * and the placeholders to fill with `null` before the normal parse. Pinned in the
+ * `scriptTemplates` list of the package's `package-artifacts.json`.
  */
-export type ScriptTemplates = ReadonlyMap<string, string>;
+export interface ScriptTemplate {
+  readonly sha256: string;
+  readonly placeholders: readonly string[];
+}
+
+/** Script templates by packed path. */
+export type ScriptTemplates = ReadonlyMap<string, ScriptTemplate>;
 
 const NO_SCRIPT_TEMPLATES: ScriptTemplates = new Map();
 const SHA256_HEX = /^[0-9a-f]{64}$/;
+/** A `{{NAME}}` placeholder: no comment delimiter, quote or line terminator can occur in it. */
+const TEMPLATE_PLACEHOLDER = /^\{\{[A-Z][A-Z0-9_]*\}\}$/;
+/** The only replacement: a literal that opens or closes no comment, string or line. */
+const TEMPLATE_REPLACEMENT = "null";
+/** A second fill that differs from `null` inside a comment and parses wherever `null` does. */
+const TEMPLATE_PROBE = "undefined";
 
 /**
- * A pin is exactly `{ path, sha256 }`: a normalized relative packed path to a script-named file
- * outside `node_modules`, which the marker scan skips, and a lowercase hex SHA-256.
+ * A normalized relative packed path to a script-named file outside `node_modules`, which the
+ * marker scan skips.
  */
-function isScriptTemplatePin(item: unknown): item is { path: string; sha256: string } {
-  if (!isRecord(item) || Object.keys(item).length !== 2) return false;
-  const { path, sha256: digest } = item;
-  if (typeof path !== "string" || typeof digest !== "string") return false;
+function isTemplatePath(path: unknown): path is string {
+  if (typeof path !== "string") return false;
   const relativePath =
     posix.normalize(path) === path && !posix.isAbsolute(path) && !path.startsWith("../");
+  return relativePath && SCRIPT_FILE.test(path) && !path.split("/").includes("node_modules");
+}
+
+/** Exactly `{ placeholder, replacement }`, with a `{{NAME}}` placeholder and `null`. */
+function isTemplateSubstitution(item: unknown): item is { placeholder: string } {
   return (
-    relativePath &&
-    SCRIPT_FILE.test(path) &&
-    !path.split("/").includes("node_modules") &&
-    SHA256_HEX.test(digest)
+    isRecord(item) &&
+    Object.keys(item).length === 2 &&
+    typeof item.placeholder === "string" &&
+    TEMPLATE_PLACEHOLDER.test(item.placeholder) &&
+    item.replacement === TEMPLATE_REPLACEMENT
+  );
+}
+
+/** Exactly `{ path, sha256, substitutions }`, with at least one substitution. */
+function isScriptTemplatePin(
+  item: unknown,
+): item is { path: string; sha256: string; substitutions: { placeholder: string }[] } {
+  if (!isRecord(item) || Object.keys(item).length !== 3) return false;
+  const { path, sha256: digest, substitutions } = item;
+  if (!isTemplatePath(path) || typeof digest !== "string" || !SHA256_HEX.test(digest)) return false;
+  return (
+    Array.isArray(substitutions) &&
+    substitutions.length > 0 &&
+    substitutions.every(isTemplateSubstitution)
   );
 }
 
@@ -1633,14 +1664,20 @@ export function readScriptTemplates(sourceRoot: string, packageName: string): Sc
   const list = recipe?.scriptTemplates;
   if (list === undefined) return NO_SCRIPT_TEMPLATES;
   assert.ok(Array.isArray(list), `${packageName}: scriptTemplates must be a list`);
-  const templates = new Map<string, string>();
+  const templates = new Map<string, ScriptTemplate>();
   for (const item of list) {
     assert.ok(
       isScriptTemplatePin(item),
       `${packageName}: invalid scriptTemplates entry ${JSON.stringify(item)}`,
     );
     assert.ok(!templates.has(item.path), `${packageName}: duplicate script template ${item.path}`);
-    templates.set(item.path, item.sha256);
+    const placeholders = item.substitutions.map((substitution) => substitution.placeholder);
+    assert.equal(
+      new Set(placeholders).size,
+      placeholders.length,
+      `${packageName}: duplicate placeholder in script template ${item.path}`,
+    );
+    templates.set(item.path, { sha256: item.sha256, placeholders });
   }
   return templates;
 }
@@ -1648,9 +1685,9 @@ export function readScriptTemplates(sourceRoot: string, packageName: string): Sc
 /**
  * The licence markers in every script a package ships. A bundle or an upstream file can carry
  * code copied from a project its manifest never names, such as isomorphic-git's copy of ZenFS's
- * `path.join`; the markers are what such code keeps. A pinned script template is read as plain
- * text, only while its bytes match the pin, with each block comment's close ending a marker; every
- * other script must parse. A pin whose file the package does not ship is refused.
+ * `path.join`; the markers are what such code keeps. A pinned script template is read only while
+ * its bytes match the pin, with each placeholder filled, through the same parse as every other
+ * script. A pin whose file the package does not ship is refused.
  */
 export function embeddedLicenseMarkers(
   packedRoot: string,
@@ -1678,23 +1715,41 @@ function packedScriptMarkers(
         return packedScriptMarkers(packedRoot, path, templates);
       if (!entry.isFile() || !SCRIPT_FILE.test(entry.name)) return [];
       const bytes = readFileSync(resolve(packedRoot, path));
-      const expressions = templates.has(path)
-        ? templateMarkers(path, bytes, templates.get(path)!)
-        : licenseMarkers(path, bytes.toString("utf8"));
-      return Array.from(expressions, (expression) => ({ path, expression }));
+      const template = templates.get(path);
+      const comments = template
+        ? templateComments(path, bytes, template)
+        : scriptComments(path, bytes.toString("utf8"));
+      return Array.from(commentMarkers(path, comments), (expression) => ({ path, expression }));
     });
 }
 
-function templateMarkers(path: string, bytes: Buffer, pinned: string): string[] {
+/**
+ * The comments of a pinned template, parsed with every placeholder filled, refused unless its
+ * bytes match the pin, every placeholder occurs, and none occurs inside a comment.
+ */
+function templateComments(path: string, bytes: Buffer, template: ScriptTemplate): string[] {
   const actual = sha256(bytes);
   assert.equal(
     actual,
-    pinned,
-    `${path} is pinned as a script template at sha256 ${pinned}, but its bytes have sha256 ${actual}`,
+    template.sha256,
+    `${path} is pinned as a script template at sha256 ${template.sha256}, ` +
+      `but its bytes have sha256 ${actual}`,
   );
-  // A block comment's marker ends at its `*/`, as the parser's comment value does; a line
-  // comment's ends at the newline the marker patterns already stop at.
-  return commentMarkers(path, bytes.toString("utf8").split("*/"));
+  const text = bytes.toString("utf8");
+  for (const placeholder of template.placeholders)
+    assert.ok(text.includes(placeholder), `${path} has no template placeholder ${placeholder}`);
+  const fill = (replacement: string) =>
+    template.placeholders.reduce(
+      (filled, placeholder) => filled.replaceAll(placeholder, replacement),
+      text,
+    );
+  const comments = scriptComments(path, fill(TEMPLATE_REPLACEMENT));
+  assert.deepEqual(
+    scriptComments(path, fill(TEMPLATE_PROBE)),
+    comments,
+    `${path} has a template placeholder inside a comment`,
+  );
+  return comments;
 }
 
 /** Refuse a shipped script that embeds code under a licence no closure component declares. */
