@@ -336,8 +336,6 @@ export class VfsKernelWorkerHost {
    */
   private async endParkedWaits(): Promise<void> {
     this.parkedWaitsEnded = true;
-    // The page stops answering once it stops the kernel: nothing may wait for an answer.
-    this.page.stop();
     this.lifetime.abort(new VfsErrnoError(Errno.ECANCELED, "VFS Kernel Worker disposed"));
     this.engine.locks.interruptWaits();
     this.takeover?.endConsent();
@@ -1491,6 +1489,7 @@ export class VfsKernelWorkerHost {
   async dispose(): Promise<void> {
     if (this.disposed) return;
     this.disposed = true;
+    // The page answers until it disposes the kernel; from here on nothing waits for an answer.
     this.page.stop();
     // Fence takeover before anything async: a request arriving from here on is never joined.
     const takeoverClosed = this.takeover?.close();

@@ -191,7 +191,7 @@ while the underlying behavior persists.
   calls `close()` on its port in the same task as `postMessage()`, whichever side created the
   channel: 20 of 20 cases. The same message arrives when the port is closed 50 ms later or never,
   and a message without shared memory arrives even with the immediate close. Chromium and WebKit
-  deliver every case. When the page answered on a reply port and closed it (`ae790323f`), a lane
+  deliver every case. When the page answered on a reply port and closed it (`15e3a3446`), a lane
   reading a synthetic file another lane opened never returned in Firefox and passed in Chromium;
   without the close, or with the numbered answer, it passes in Chromium, Firefox and WebKit.
   Scope on macOS Safari, iOS Simulator Safari and physical iPhone is unknown.

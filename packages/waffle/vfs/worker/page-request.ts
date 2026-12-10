@@ -3,8 +3,8 @@ import type { KernelEventSink, KernelWorkerNotification } from "./protocol.js";
 /**
  * The kernel's requests the page answers by id (`ANSWER_PAGE_REQUEST`), on the channel the page
  * sends every request on. A one-shot reply port could not carry an answer holding shared memory:
- * Firefox fails to deliver a `SharedArrayBuffer` posted on a port its sender then closes in the same
- * task, and that channel stays open.
+ * Firefox fails to deliver a `SharedArrayBuffer` posted on a port its sender then closes in the
+ * same task, and that channel stays open.
  */
 export class PageRequests {
   private next = 0;

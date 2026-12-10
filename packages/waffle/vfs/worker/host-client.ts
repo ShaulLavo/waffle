@@ -507,12 +507,26 @@ export class VfsWorkerHostClient {
     try {
       value = await build();
     } catch {
-      value = undefined;
+      // The answer stays `undefined`.
     } finally {
-      isolate(() => {
-        const sent = this.send({ type: KernelRequestType.ANSWER_PAGE_REQUEST, request, value });
-        sent.catch(() => {});
-      });
+      this.answer(request, value);
+    }
+  }
+
+  /**
+   * Send `value` as the answer to `request`. An answer the channel cannot carry, such as one that
+   * does not clone, goes as `undefined` instead, so the kernel still hears; if the first send was
+   * delivered after all, the kernel drops the second by its id.
+   */
+  private answer(request: number, value: unknown): void {
+    const post = (answer: unknown) =>
+      this.send({ type: KernelRequestType.ANSWER_PAGE_REQUEST, request, value: answer }).catch(
+        () => {},
+      );
+    try {
+      post(value);
+    } catch {
+      isolate(() => post(undefined));
     }
   }
 
