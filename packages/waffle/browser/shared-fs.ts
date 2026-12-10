@@ -865,12 +865,10 @@ export class SharedFilesystem {
       if (this.embedderKernel) this.reservations?.expose(directory);
     }
     const dropped = directory ? undefined : this.processDirectories.get(root);
-    // A kernel that fails to answer may still map the buffer: only its proven exit settles it.
-    const answered = this.host.setProcessDirectory(root, directory).then(
-      () => undefined,
-      () => exited,
-    );
-    return Promise.race([answered, exited]).then(() => {
+    // A stopped or lost kernel rejects the call, yet may still map the buffer until its exit is
+    // proven, so only a failed call waits for that proof.
+    const answered = this.host.setProcessDirectory(root, directory).catch(() => exited);
+    return answered.then(() => {
       if (dropped && this.processDirectories.get(root) === dropped)
         this.processDirectories.delete(root);
     });

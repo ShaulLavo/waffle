@@ -50,6 +50,7 @@ import {
   commitDirectoryAdmission,
   type DirectoryStampUnit,
   ProcessKindWord,
+  OUTCOME_TAG_MASK,
 } from "./directory/admission.js";
 import {
   type DirectoryHandle,
@@ -942,7 +943,9 @@ function readTaggedProcessOutcome(
     const encoded = atomicsLoad(ownerRaw, ProcessRow.OUTCOME);
     const after = atomicsLoad(ownerRaw, 0);
     if (after !== live && after !== retiring) continue;
-    if ((encoded & 3n) !== 0n) return { found: true, outcome: decodeOutcome(encoded) };
+    if ((encoded & OUTCOME_TAG_MASK) !== 0n) {
+      return { found: true, outcome: decodeOutcome(encoded) };
+    }
     if ((encoded & ~OUTCOME_LIVE_FLAGS_MASK) !== BigInt(pid) << 3n) continue;
     return { found: true, outcome: null };
   }

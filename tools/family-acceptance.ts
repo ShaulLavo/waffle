@@ -703,8 +703,8 @@ export const familyAcceptanceCases: readonly FamilyAcceptanceCase[] = [
 ];
 
 /**
- * Real programs read their own `/proc/self`: `cat` its status, `ls -l` its descriptors and its
- * executable link, and `find -printf %l` the same link through `readlink`.
+ * Real programs read their own `/proc/self`: `cat` its status, also after `env` execs it, `ls -l`
+ * its descriptors and its executable link, and `find -printf %l` the same link through `readlink`.
  */
 async function procSelf(session: FamilyAcceptanceSession) {
   const status = await session.exec(request(["cat", "/proc/self/status"]));
@@ -713,6 +713,11 @@ async function procSelf(session: FamilyAcceptanceSession) {
   assert(text.startsWith("Name:\tcat\nState:\tR (running)\n"), `cat status: ${text}`);
   const pid = /^Pid:\t(\d+)$/m.exec(text)?.[1];
   assert(pid && text.includes(`Tgid:\t${pid}\n`), `cat status pid: ${text}`);
+  // `env` execs `cat`, so the same pid now names the program it became.
+  const execd = await session.exec(request(["env", "cat", "/proc/self/status"]));
+  expectExit(execd.exit, 0);
+  const execdText = decoder.decode(execd.stdout);
+  assert(execdText.startsWith("Name:\tcat\n"), `env exec cat status: ${execdText}`);
   const link = await session.exec(request(["find", "/proc/self/exe", "-printf", "%l\\n"]));
   expectExit(link.exit, 0);
   expectBytes(link.stdout, "/usr/bin/find\n", "find readlink /proc/self/exe");
