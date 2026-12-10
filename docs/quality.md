@@ -64,7 +64,7 @@ Generated dependency/build directories are excluded. Lockfiles, licenses, benchm
 captures, upstream patches, READMEs and agent instructions are not formatter inputs.
 
 Oxlint's default depth and nested-callback limits are three, and its modified
-cyclomatic-complexity limit is thirty. The `tooling/quality*.ts` override uses depth
+cyclomatic-complexity limit is thirty. The `tooling/quality-probes/` override uses depth
 three, cyclomatic complexity fifteen and no explicit `any`. These remain blocking
 rules alongside `standards structure` checks.
 
@@ -273,7 +273,8 @@ report with `bun run duplicates`. Do not increase thresholds or add allowances t
 
 ## Gate regression probes
 
-`tooling/quality-probes.ts` creates fresh synthetic files and verifies actual gate
+`tooling/quality-probes/run.ts` runs the probe families in `tooling/quality-probes/`, one module
+per gate or owners-check concern. It creates fresh synthetic files and verifies actual gate
 failures for lint, handwritten JavaScript, accidental browser-global `name` references,
 formatting, strict TypeScript, checked JavaScript test inputs, site types, unused files,
 unused exports in test entries, exact clones, structural clones and empty duplicate scans,
@@ -301,5 +302,5 @@ must pass. It checks diagnostic evidence as well as exit status, so a
 missing tool or an unrelated failure cannot satisfy a probe. Child timeouts and
 interrupt signals reach cleanup. Each command owns a process group, and cleanup
 retires descendants even after their command leader exits. `finally` removes every
-synthetic file. Run it alone with `bun tooling/quality-probes.ts`; do not run it
+synthetic file. Run it alone with `bun tooling/quality-probes/run.ts`; do not run it
 alongside other checks in the same worktree because its failing sources are intentional.

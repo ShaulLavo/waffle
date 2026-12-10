@@ -45,7 +45,7 @@
     },
     "overrides": [
       {
-        "files": ["packages/waffle/tooling/quality*.ts"],
+        "files": ["packages/waffle/tooling/quality-probes/*.ts"],
         "rules": {
           "max-depth": ["error", 3],
           "complexity": ["error", 15],
@@ -127,7 +127,8 @@
           "tooling/fixtures/*.ts",
           "tooling/test-stall/{reporter,supervisor,progress-preload}.ts",
           "tooling/vfs-bench/{run,page,guest}.ts",
-          "tooling/{quality-probes,artifact-sizes,check-network-rust,network-source-smoke}.ts",
+          "tooling/quality-probes/run.ts",
+          "tooling/{artifact-sizes,check-network-rust,network-source-smoke}.ts",
           "scripts/browser-supervisor.ts",
           "testing/page-runner/{framework-bootstrap-main,storage-page}.ts",
           // Launched in a separate process: Bun, Node --expose-gc, or Node with a real kernel Worker.
