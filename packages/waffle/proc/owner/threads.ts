@@ -50,8 +50,11 @@ interface ProcessThreadSet {
   nextTid: number;
   /** Every registered image of the row, across an exec overlap, keyed by owner image key. */
   readonly images: Map<number, ThreadImage>;
-  /** Thread ids of the current epoch admitted but not yet bound to an image. */
-  readonly reserved: Set<number>;
+  /**
+   * The current epoch's admitted reservations not yet bound to an image. A reservation is its own
+   * identity: an exec's successor restarts thread ids, so a stale one never matches by id.
+   */
+  readonly reserved: Set<ThreadReservation>;
 }
 
 export interface ThreadImageRegistration {
@@ -164,9 +167,9 @@ export class OwnerThreads {
    */
   reserveThread(handle: DirectoryHandle, epoch: number): ThreadReservation {
     const set = this.#admissible(handle, epoch);
-    const tid = set.nextTid++;
-    set.reserved.add(tid);
-    return { pid: handle.pid, tid, epoch };
+    const reservation = { pid: handle.pid, tid: set.nextTid++, epoch };
+    set.reserved.add(reservation);
+    return reservation;
   }
 
   /**
@@ -175,16 +178,16 @@ export class OwnerThreads {
    */
   bindThread(reservation: ThreadReservation, admission: ThreadAdmission): ThreadImage {
     const set = this.#processes.get(reservation.pid);
-    if (!set?.reserved.delete(reservation.tid))
+    if (!set?.reserved.delete(reservation))
       throw new ProcessError(ProcessErrno.AGAIN, "thread reservation was dropped");
-    if (set.epoch !== reservation.epoch || !epochOpen(liveRow(set.handle), reservation.epoch))
+    if (!epochOpen(liveRow(set.handle), reservation.epoch))
       throw new ProcessError(ProcessErrno.AGAIN, "process no longer admits threads");
     return this.#add(set, reservation.tid, reservation.epoch, admission);
   }
 
   /** Drop a reservation no image will bind; its thread id is not reused. */
   dropReservation(reservation: ThreadReservation): void {
-    this.#processes.get(reservation.pid)?.reserved.delete(reservation.tid);
+    this.#processes.get(reservation.pid)?.reserved.delete(reservation);
   }
 
   /** Reserve and bind in one owner turn: the page built the image before asking. */
@@ -192,15 +195,11 @@ export class OwnerThreads {
     return this.bindThread(this.reserveThread(handle, epoch), admission);
   }
 
-  /**
-   * Decide every `PENDING` permit of row `pid` with `grantPermit`. A closed epoch also drops its
-   * reservations.
-   */
+  /** Decide every `PENDING` permit of row `pid` with `grantPermit`. */
   settlePermits(pid: number, loaded?: DirectoryProcess): void {
     const set = this.#processes.get(pid);
     if (!set) return;
     const row = loaded ?? liveRow(set.handle);
-    if (!epochOpen(row, set.epoch)) set.reserved.clear();
     for (const image of set.images.values()) this.#grantPermit(set, image, row);
   }
 
