@@ -117,6 +117,7 @@ export async function cursorAcrossLanes(): Promise<CursorAnswerReport> {
     await fs.ready();
     await fs.serveKernelEndpoints({
       map: () => Promise.resolve(undefined),
+      create: () => undefined,
       unmap() {},
       fault() {},
       cursor: (cursor) => {

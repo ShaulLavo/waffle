@@ -1,4 +1,4 @@
-import { ELOOP, ENXIO } from "../control/errno.js";
+import { EINTR, ELOOP, ENXIO } from "../control/errno.js";
 import { unfollowedLinkErrno } from "../control/unfollowed-link.js";
 import { type Descriptor } from "../descriptors.js";
 import { createNullDevice, createSyntheticFile } from "../devices.js";
@@ -17,12 +17,10 @@ import {
   type CooperativePath,
   type FileHandle,
   type FileStat,
-  type LockWaitControl,
   type ResolvedPath,
   type TtyDeviceIdentity,
   type WasiGrantRequest,
 } from "../filesystem.js";
-import { EINTR } from "../control/errno.js";
 import { RestartClass, RestartError, runInterruptibleImport } from "../control/signal-restart.js";
 import { isInterruptPending, lockWaitControl } from "./poll-locks.js";
 import { capturedCooperativePath, resolvePath } from "../embedder-paths.js";

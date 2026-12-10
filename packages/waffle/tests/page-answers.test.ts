@@ -55,6 +55,7 @@ test(
         map: () => {
           throw new Error("map failed");
         },
+        create: () => undefined,
         unmap() {},
         fault() {},
         cursor: () => Promise.reject(new Error("cursor failed")),
@@ -88,6 +89,7 @@ test(
     try {
       await client.serveKernelEndpoints({
         map: () => Promise.resolve(undefined),
+        create: () => undefined,
         unmap() {},
         fault() {},
         cursor: () => Promise.resolve(cell),
@@ -129,6 +131,7 @@ test(
     try {
       await client.serveKernelEndpoints({
         map: () => Promise.resolve(undefined),
+        create: () => undefined,
         unmap() {},
         fault() {},
         cursor: () => Promise.resolve(new SharedArrayBuffer(8)),

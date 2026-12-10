@@ -261,7 +261,9 @@ test(
       )`;
     await install(runtime, "/bin/parent", parentWat);
     let commands!: ReadableStreamDefaultController<Uint8Array>;
-    const stdin = new ReadableStream<Uint8Array>({ start: (controller) => (commands = controller) });
+    const stdin = new ReadableStream<Uint8Array>({
+      start: (controller) => (commands = controller),
+    });
     const parent = spawnCollecting(runtime, "/bin/parent", stdin);
     await until(() => parent.output().includes("opening"), "the reader to open");
     await Bun.sleep(50);

@@ -140,8 +140,13 @@ test("the page's pipe-ring server charges a pipe the kernel maps to the pipe's r
   const pipe = attachedPipe(ROOT_PID);
   const errors: unknown[] = [];
   try {
-    const server = kernelEndpointServer(pipe.served, kernel, pipe.pipes, rootOfContext, noTerminals, (error) =>
-      errors.push(error),
+    const server = kernelEndpointServer(
+      pipe.served,
+      kernel,
+      pipe.pipes,
+      rootOfContext,
+      noTerminals,
+      (error) => errors.push(error),
     );
     expect((await server.map(pipe.id, INSTALLER))?.id).toBe(pipe.id);
     const refund = await settledUnmap(directories, ROOT_DIRECTORY);
@@ -163,8 +168,13 @@ test("a pipe the kernel maps with no adopted root is served and reported", async
     const pipe = attachedPipe(root);
     const errors: unknown[] = [];
     try {
-      const server = kernelEndpointServer(pipe.served, kernel, pipe.pipes, rootOfContext, noTerminals, (error) =>
-        errors.push(error),
+      const server = kernelEndpointServer(
+        pipe.served,
+        kernel,
+        pipe.pipes,
+        rootOfContext,
+        noTerminals,
+        (error) => errors.push(error),
       );
       // Served even so, or the ring reference the kernel maps it to release would leak.
       expect((await server.map(pipe.id, INSTALLER))?.id).toBe(pipe.id);
@@ -258,7 +268,14 @@ test("a pipe is served only to an installer of the root it was attached for", as
     const { kernel } = kernelLedger();
     const pipe = attachedPipe(root, host);
     try {
-      const server = kernelEndpointServer(pipe.served, kernel, pipe.pipes, rootOfContext, noTerminals, () => {});
+      const server = kernelEndpointServer(
+        pipe.served,
+        kernel,
+        pipe.pipes,
+        rootOfContext,
+        noTerminals,
+        () => {},
+      );
       const mapped = await server.map(pipe.id, INSTALLER);
       // Another root's pipe is unknown to this installer; a rootless one belongs to no root.
       expect(mapped?.id).toBe(root === ROOT_PID + 1 ? undefined : pipe.id);
