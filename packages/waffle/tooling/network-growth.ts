@@ -11,9 +11,10 @@ const RECORD_HEADER = 24;
 const CHUNK_RECORD = PAGE - RECORD_HEADER;
 /** The fill's first record: 1,000 bytes with its header, so the queue starts inside a chunk. */
 const OFFSET_RECORD = 1000 - RECORD_HEADER;
-/** `net_udp_bind` kind for `[::]` and `net_udp_send` source kind for `::1`. */
+/** `net_udp_bind` kind for `[::]`. */
 const UDP_WILDCARD6 = 60;
-const UDP_SOURCE6 = 6;
+/** `net_udp_send` source `[::1]:1`: family, port and the address's four big-endian words. */
+const UDP_SOURCE6 = [6, 1, 0, 0, 0, 1] as const;
 function call(exports: Record<string, unknown>, name: string, ...args: number[]): number {
   const fn = exports[name];
   if (typeof fn !== "function") throw new Error(`Missing network export ${name}`);
@@ -53,7 +54,7 @@ export function traceNetworkGrowth(
     const before = memory.buffer.byteLength;
     const slabs = Math.ceil(call(exports, "net_usage", 2) / 64);
     new Uint8Array(memory.buffer, pointer, length).fill(id & 255);
-    const delivery = call(exports, "net_udp_send", id, UDP_SOURCE6, 1, length);
+    const delivery = call(exports, "net_udp_send", id, ...UDP_SOURCE6, length);
     const growth = (memory.buffer.byteLength - before) / PAGE;
     if (Math.ceil(call(exports, "net_usage", 2) / 64) > slabs) growthPages.push(growth);
     return delivery;

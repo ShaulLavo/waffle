@@ -6,16 +6,19 @@ import type {
   NetOutboundTarget,
   NetworkEgress,
 } from "../browser/net/outbound.js";
-import { BrowserProcessBroker } from "../browser/process-broker.js";
 import type { ProcessEgress } from "../browser/process-broker/network-egress.js";
-import type { ProcessHandle } from "../proc/types.js";
-import { createRuntime, type ProcessService, type RuntimeProcessContext } from "../runtime.js";
+import {
+  releaseWhen,
+  runOk,
+  withLibcRuntime,
+  type Launcher,
+  type LibcRuntime,
+} from "./libc-egress-runtime.js";
 
 // Real C programs reach the outbound connector through the egress record their process holds.
 // tooling/test-wasi-libc.ts builds the fixtures.
 const fixtures = process.env.WAFFLE_LIBC_FIXTURES;
 const encoder = new TextEncoder();
-const decoder = new TextDecoder();
 const EGRESS = "/bin/libc-egress";
 const SPAWNER = "/bin/libc-egress-spawner";
 const DELAYED = "/bin/libc-egress-delayed";
@@ -51,113 +54,6 @@ function echoStream(tag: string, target: NetOutboundTarget): NetOutboundStream {
   };
 }
 
-interface Launcher {
-  /** Program path to register, the fixture it runs, and the record its launch carries. */
-  readonly path: string;
-  readonly fixture: string;
-  readonly egress?: NetworkEgress;
-  /** The launch waits for this, so a test can change the parent first. */
-  readonly before?: () => Promise<void>;
-  /** A second launch of the same process with this record, which the page must refuse. */
-  readonly duplicate?: NetworkEgress;
-}
-
-function launchRequest(context: RuntimeProcessContext) {
-  return {
-    module: context.module,
-    args: context.request.argv,
-    env: context.request.env,
-    interruptible: context.interruptible,
-  };
-}
-
-async function launch(
-  launcher: Launcher,
-  worker: string,
-  context: RuntimeProcessContext,
-  service: ProcessService,
-): Promise<ProcessHandle> {
-  await launcher.before?.();
-  const request = launchRequest(context);
-  const handle = await service.launchWorker(context, {
-    worker,
-    ...(launcher.egress ? { networkEgress: launcher.egress } : {}),
-    request,
-  });
-  if (!launcher.duplicate) return handle;
-  const refused = Promise.resolve()
-    .then(() =>
-      service.launchWorker(context, {
-        worker,
-        networkEgress: launcher.duplicate,
-        request,
-      }),
-    )
-    .then(
-      () => false,
-      () => true,
-    );
-  expect(await refused).toBe(true);
-  return handle;
-}
-
-async function withRuntime(
-  launchers: readonly Launcher[],
-  run: (runtime: ReturnType<typeof createRuntime>) => Promise<void>,
-): Promise<void> {
-  const runtime = createRuntime({
-    processHost: (options) => {
-      const created = new BrowserProcessBroker(options);
-      pageBroker = created as unknown as EgressBroker;
-      return created;
-    },
-    workers: {
-      fs: new URL("../browser/fs-worker.ts", import.meta.url),
-      notification: new URL("../browser/notification-worker.ts", import.meta.url),
-      processOwner: new URL("../browser/process-owner-worker.ts", import.meta.url),
-    },
-    filesystem: { storage: "memory" },
-  });
-  const worker = new URL("../browser/preview1-worker.ts", import.meta.url).href;
-  try {
-    for (const launcher of launchers) {
-      const source = new Uint8Array(readFileSync(join(fixtures!, launcher.fixture)));
-      const adapter = `egress:${launcher.path}`;
-      runtime.registerAdapter(adapter, (context, service) =>
-        launch(launcher, worker, context, service),
-      );
-      runtime.registerProgram(launcher.path, { adapter, source });
-      await runtime.filesystem.writeFile(launcher.path, source, {
-        mode: 0o755,
-      });
-    }
-    await run(runtime);
-  } finally {
-    await runtime.dispose();
-  }
-}
-
-async function runOk(
-  runtime: ReturnType<typeof createRuntime>,
-  path: string,
-  args: readonly string[],
-  onStdout?: (text: string) => void,
-): Promise<string> {
-  let seen = "";
-  const onChunk = (bytes: Uint8Array): undefined => {
-    seen += decoder.decode(bytes);
-    onStdout?.(seen);
-  };
-  const { exit, stdout, stderr } = await runtime.run(path, Array.from(args), {
-    stdout: { limitBytes: 4096, onChunk },
-    stderr: { limitBytes: 4096 },
-    deadlineMs: 60_000,
-  });
-  expect(decoder.decode(stderr.bytes)).toBe("");
-  expect(exit).toMatchObject({ kind: "exited", code: 0 });
-  return decoder.decode(stdout.bytes);
-}
-
 /** The page-side record owner the broker keeps private. */
 interface EgressBroker {
   readonly images: { readonly egress: ProcessEgress };
@@ -166,6 +62,15 @@ interface EgressBroker {
 /** The broker of the runtime `withRuntime` is running. */
 let pageBroker: EgressBroker | undefined;
 
+function withRuntime(
+  launchers: readonly Launcher[],
+  run: (runtime: LibcRuntime) => Promise<void>,
+): Promise<void> {
+  return withLibcRuntime(fixtures!, launchers, run, (broker) => {
+    pageBroker = broker as unknown as EgressBroker;
+  });
+}
+
 /** Resolves once the page holds at most `count` spawn-source image records. */
 async function imagesSettleTo(count: number): Promise<void> {
   const deadline = Date.now() + 30_000;
@@ -173,13 +78,6 @@ async function imagesSettleTo(count: number): Promise<void> {
     if (Date.now() > deadline) throw new Error(`image records did not settle to ${count}`);
     await Bun.sleep(5);
   }
-}
-
-/** A stdout watcher that opens `gate` once the output contains `text`. */
-function releaseWhen(text: string, gate: { resolve(): void }): (seen: string) => void {
-  return (seen) => {
-    if (seen.includes(text)) gate.resolve();
-  };
 }
 
 const plain: Launcher = { path: EGRESS, fixture: "libc-egress.wasm" };
@@ -275,7 +173,12 @@ describe.skipIf(!fixtures)("process egress records (bun run test:libc)", () => {
       // The middle process forks a child that execs the delayed program, then exits; the root
       // reaps it, and only then does the child's new image launch.
       const args = ["reap", EGRESS, "fork-exec", DELAYED];
-      const out = await runOk(runtime, "/bin/egress-a", args, releaseWhen("reaped", delayed));
+      const out = await runOk(
+        runtime,
+        "/bin/egress-a",
+        args,
+        releaseWhen("reaped", delayed.resolve),
+      );
       expect(out).toBe("reaped\nconnect: A\n");
     });
     expect(calls).toHaveLength(1);
@@ -308,7 +211,12 @@ describe.skipIf(!fixtures)("process egress records (bun run test:libc)", () => {
     ];
     await withRuntime(launchers, async (runtime) => {
       const args = ["fork-exec", DELAYED, "/bin/egress-b"];
-      const out = await runOk(runtime, "/bin/egress-a", args, releaseWhen("connect: B", delayed));
+      const out = await runOk(
+        runtime,
+        "/bin/egress-a",
+        args,
+        releaseWhen("connect: B", delayed.resolve),
+      );
       expect(out).toBe("connect: B\nconnect: A\n");
     });
     expect([callsA.length, callsB.length]).toEqual([1, 1]);

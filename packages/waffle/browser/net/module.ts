@@ -37,6 +37,9 @@ export async function loadNetworkModule(url = new URL("./network.wasm", import.m
 export type { NetworkModule } from "./owner.js";
 export type {
   NetConnect,
+  NetDatagramAssociation,
+  NetDatagramEgress,
+  NetDatagramTarget,
   NetOutboundStream,
   NetOutboundTarget,
   NetworkEgress,

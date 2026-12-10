@@ -1,3 +1,11 @@
+import {
+  EACCES,
+  ECONNREFUSED,
+  ECONNRESET,
+  EHOSTUNREACH,
+  ENETUNREACH,
+  ETIMEDOUT,
+} from "../../core/control/errno.js";
 import type { PeerAddr } from "./protocol.js";
 
 export interface NetOutboundTarget {
@@ -26,13 +34,13 @@ export type NetConnect = (
 type NetResolve = (query: Uint8Array, signal: AbortSignal) => Promise<Uint8Array>;
 
 /** Numeric destination of one outbound datagram. */
-interface NetDatagramTarget {
+export interface NetDatagramTarget {
   readonly host: string;
   readonly port: number;
 }
 
 /** One outbound UDP association: datagrams to many peers, replies only from those peers. */
-interface NetDatagramAssociation {
+export interface NetDatagramAssociation {
   /** False when the carrier is over its buffered threshold; wait for `writable()`. */
   trySend(target: NetDatagramTarget, bytes: Uint8Array): boolean;
   /** Settles when send capacity returns or the association closes. */
@@ -44,8 +52,11 @@ interface NetDatagramAssociation {
   close(): void;
 }
 
-/** Page-owned UDP egress capability. */
-interface NetDatagramEgress {
+/**
+ * Page-owned UDP egress capability. Honor abort during opening; Waffle closes an association
+ * that opens after the abort.
+ */
+export interface NetDatagramEgress {
   open(family: 4 | 6, signal: AbortSignal): Promise<NetDatagramAssociation>;
 }
 
@@ -56,7 +67,7 @@ interface NetDatagramEgress {
 export interface NetworkEgress {
   /** Outbound TCP connector for non-loopback `connect`. */
   readonly connect?: NetConnect;
-  /** Outbound UDP egress. Waffle does not read it yet. */
+  /** Outbound UDP egress for datagrams to non-loopback peers. */
   readonly datagram?: NetDatagramEgress;
   /** DNS exchange. Waffle does not read it yet. */
   readonly resolve?: NetResolve;
@@ -79,4 +90,21 @@ export class NetConnectError extends Error {
     this.name = "NetConnectError";
     this.code = code;
   }
+}
+
+/** Guest errno of each failure code. A name the guest has no errno for is a reset. */
+const NET_ERROR_ERRNO: Readonly<Record<NetConnectErrorCode, number>> = {
+  EACCES,
+  ECONNREFUSED,
+  ENOTFOUND: ECONNRESET,
+  ETIMEDOUT,
+  EHOSTUNREACH,
+  ENETUNREACH,
+  ECONNRESET,
+};
+
+/** Guest errno for an outbound failure code; anything unrecognized is a reset. */
+export function netErrorErrno(code: string | undefined): number {
+  if (code === undefined || !Object.hasOwn(NET_ERROR_ERRNO, code)) return ECONNRESET;
+  return NET_ERROR_ERRNO[code as NetConnectErrorCode];
 }

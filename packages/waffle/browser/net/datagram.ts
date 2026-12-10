@@ -1,8 +1,10 @@
-// UDP semantics of a DGRAM kernel socket over the virtual loopback: binding, the connected
-// association, routing, source identity and the pending error a refused connected send leaves.
+// UDP semantics of a DGRAM kernel socket: binding, the connected peer, routing to the virtual
+// loopback or through the caller's datagram egress, source identity and pending errors.
 import {
+  EACCES,
   EADDRNOTAVAIL,
   EAFNOSUPPORT,
+  EAGAIN,
   ECONNREFUSED,
   EDESTADDRREQ,
   EINVAL,
@@ -12,6 +14,7 @@ import {
   EPIPE,
 } from "../../core/control/errno.js";
 import { acceptedAddress, isIpv4MappedAddress, loopbackAddress, tcpAddress } from "./address.js";
+import { DatagramEgressLink, EgressFamily, type EgressLinkHost } from "./datagram-egress.js";
 import type { DatagramPort, DatagramReceiver } from "./datagram-port.js";
 import type {
   KernelSocketAddr,
@@ -21,12 +24,16 @@ import type {
 } from "./endpoints.js";
 import type { NetNamespace } from "./namespace.js";
 import { IpFamily, SocketState } from "./net-constants.js";
+import type { NetDatagramTarget, NetworkEgress } from "./outbound.js";
 import type { PeerAddr } from "./protocol.js";
 import {
   NET_DATAGRAM_MAX,
   NET_DOMAIN_INET4,
   NET_DOMAIN_INET6,
   NET_DOMAIN_UNIX,
+  formatIpv6Bytes,
+  parseIpv4Bytes,
+  parseIpv6Bytes,
 } from "./socket-lane-layout.js";
 
 /** IPv4's 65,535-byte limit counts its own 20-byte header; IPv6's payload limit does not. */
@@ -39,14 +46,21 @@ const PAYLOAD_MAX = {
 /** Default `SO_RCVBUF` and `SO_SNDBUF` of a datagram socket (Linux `net.core.rmem_default`). */
 export const DATAGRAM_BUFFER = 212_992;
 const MAPPED_LOOPBACK = "::ffff:127.0.0.1";
+const MAPPED_PREFIX = "::ffff:";
+const PORT_MAX = 65535;
 
 type Host = Omit<PeerAddr, "port">;
 
-/** Where a datagram goes: the destination port, its traffic family and the peer as the sender sees it. */
-interface Route {
+/**
+ * Where a datagram goes: the destination port, its traffic family and the peer as the sender sees
+ * it, plus the egress target when the peer is outside the virtual loopback.
+ */
+/** Where one send goes: resolved once per call by `destination`, then fixed across retries. */
+export interface DatagramDestination {
   readonly port: number;
   readonly traffic: IpFamily;
   readonly peer: PeerAddr;
+  readonly external?: NetDatagramTarget;
 }
 
 /** One received datagram: the copied bytes, the full length and the source. */
@@ -67,6 +81,43 @@ function kernelAddress(domain: number, addr: PeerAddr): KernelSocketAddr {
   return { domain: NET_DOMAIN_INET6, address: addr.address, port: addr.port, scopeId: 0 };
 }
 
+/** The route to a peer outside the loopback, reached through datagram egress. */
+function externalRoute(
+  addr: Exclude<KernelSocketAddr, { readonly domain: 3 }>,
+): DatagramDestination {
+  const v6 = addr.domain === NET_DOMAIN_INET6;
+  const traffic = v6 && !isIpv4MappedAddress(addr.address) ? IpFamily.V6 : IpFamily.V4;
+  const family = v6 ? IpFamily.V6 : IpFamily.V4;
+  return {
+    port: addr.port,
+    traffic,
+    peer: { address: addr.address, family, port: addr.port },
+    external: { host: addr.address, port: addr.port },
+  };
+}
+
+/**
+ * An egress source as a socket of `domain` sees it, in the canonical form its peer filter and
+ * `recvfrom` use: IPv4 traffic is v4-mapped on an IPv6 socket. Undefined to drop it.
+ */
+function seenFrom(domain: number, v6only: boolean, from: PeerAddr): PeerAddr | undefined {
+  const port = from.port;
+  if (!Number.isInteger(port) || port < 1 || port > PORT_MAX) return undefined;
+  const v4 = parseIpv4Bytes(from.address);
+  if (domain === NET_DOMAIN_INET4) {
+    return v4 ? { address: v4.join("."), family: IpFamily.V4, port } : undefined;
+  }
+  if (v4) {
+    if (v6only) return undefined;
+    return { address: `${MAPPED_PREFIX}${v4.join(".")}`, family: IpFamily.V6, port };
+  }
+  const v6 = parseIpv6Bytes(from.address);
+  if (!v6) return undefined;
+  const address = formatIpv6Bytes(v6);
+  if (v6only && isIpv4MappedAddress(address)) return undefined;
+  return { address, family: IpFamily.V6, port };
+}
+
 function bindHost(domain: number, address: string): Host | undefined {
   const host = tcpAddress(address);
   if (!host) return undefined;
@@ -83,6 +134,7 @@ export interface DatagramHost {
   readonly state: KernelSocketState;
   readonly v6only: boolean;
   readonly rcvBuf: number;
+  readonly sndBuf: number;
   readonly shutRd: boolean;
   readonly shutWr: boolean;
   setSoError(errno: number): void;
@@ -96,9 +148,12 @@ export interface DatagramHost {
 }
 
 /** The datagram state of one DGRAM endpoint; the endpoint keeps options and the pending error. */
-export class DatagramSocket implements DatagramReceiver {
+export class DatagramSocket implements DatagramReceiver, EgressLinkHost {
   private binding: DatagramPort | undefined;
-  private association: Route | undefined;
+  /** The default peer `connect` set; receives are filtered to it. */
+  private connected: DatagramDestination | undefined;
+  /** The outbound association to external peers, opened by the first external send. */
+  private link: DatagramEgressLink | undefined;
   private readonly unwatch: () => void;
 
   constructor(
@@ -112,9 +167,39 @@ export class DatagramSocket implements DatagramReceiver {
     this.endpoint.notifyChange();
   }
 
+  get sndBuf(): number {
+    return this.endpoint.sndBuf;
+  }
+
+  /** Whether `SO_SNDBUF` growing from `previous` gives a parked or polling sender usable room. */
+  sendRoomGrew(previous: number): boolean {
+    return this.link?.grewFrom(previous) ?? false;
+  }
+
+  received(from: PeerAddr, bytes: Uint8Array): void {
+    const binding = this.binding;
+    const source = binding && seenFrom(this.endpoint.domain, this.endpoint.v6only, from);
+    if (!source) return;
+    const peer = this.connected?.peer;
+    if (peer && (peer.address !== source.address || peer.port !== source.port)) return;
+    binding.queue(source, bytes);
+  }
+
+  drained(): void {
+    this.endpoint.notifyChange();
+  }
+
+  ended(link: DatagramEgressLink, errno: number): void {
+    if (this.link !== link) return;
+    this.link = undefined;
+    this.endpoint.setSoError(errno);
+    this.endpoint.notifyChange();
+  }
+
   /** The namespace retired: queued records are gone and `down` holds from now on. */
   reset(): void {
     this.binding = undefined;
+    this.releaseLink();
     this.endpoint.setSoError(ENETDOWN);
     this.endpoint.notifyChange();
   }
@@ -130,7 +215,7 @@ export class DatagramSocket implements DatagramReceiver {
     if (!local || (this.endpoint.v6only && family === IpFamily.V4)) return undefined;
     const seen = acceptedAddress(local, loopbackAddress({ address: "", family }));
     if (!seen) return undefined;
-    const peer = this.association?.peer;
+    const peer = this.connected?.peer;
     if (peer && (peer.address !== seen.address || peer.port !== port)) return undefined;
     return { ...seen, port };
   }
@@ -164,15 +249,14 @@ export class DatagramSocket implements DatagramReceiver {
     this.binding?.limit(bytes);
   }
 
-  private route(addr: KernelSocketAddr): Route | number {
+  private route(addr: KernelSocketAddr): DatagramDestination | number {
     if (addr.domain !== this.endpoint.domain) return EAFNOSUPPORT;
     if (addr.domain === NET_DOMAIN_UNIX) return EAFNOSUPPORT;
     if (!Number.isInteger(addr.port) || addr.port < 1 || addr.port > 65535) return EINVAL;
     const v6 = addr.domain === NET_DOMAIN_INET6;
     if (v6 && this.endpoint.v6only && isIpv4MappedAddress(addr.address)) return ENETUNREACH;
     const host = tcpAddress(addr.address);
-    // External destinations need datagram egress, which this runtime does not provide yet.
-    if (!host) return ENETUNREACH;
+    if (!host) return externalRoute(addr);
     const traffic = host.address === "::" || host.address === "::1" ? IpFamily.V6 : IpFamily.V4;
     if (v6 && traffic === IpFamily.V4 && this.binding?.local.address === "::1")
       return EADDRNOTAVAIL;
@@ -182,15 +266,21 @@ export class DatagramSocket implements DatagramReceiver {
     return { port: addr.port, traffic, peer: { address, family, port: addr.port } };
   }
 
-  /** Set the default peer and filter receives to it. Needs no listener. */
-  connect(addr: KernelSocketAddr): number {
+  /**
+   * Set the default peer and filter receives to it. Needs no listener; an external peer needs
+   * the caller's datagram egress, though nothing opens until the first send.
+   */
+  connect(addr: KernelSocketAddr, egress: NetworkEgress | undefined): number {
     const route = this.route(addr);
     if (typeof route === "number") return route;
+    if (route.external && !egress?.datagram) return ENETUNREACH;
     const bound = this.autobind();
     if (bound !== 0) return bound;
-    this.association = route;
-    // On loopback the source address is the destination address.
-    const local = { ...route.peer, port: this.binding!.local.port };
+    this.connected = route;
+    // On loopback the source address is the destination address; egress has no interface
+    // address, so an external peer leaves the wildcard.
+    const source = route.external ? wildcard(this.endpoint.domain) : route.peer;
+    const local = { ...source, port: this.binding!.local.port };
     this.endpoint.publishAddresses(
       SocketState.Connected,
       kernelAddress(this.endpoint.domain, local),
@@ -200,9 +290,9 @@ export class DatagramSocket implements DatagramReceiver {
     return 0;
   }
 
-  /** `connect(AF_UNSPEC)`: dissolve the association and keep the bound port. */
+  /** `connect(AF_UNSPEC)`: drop the default peer; the bound port and any egress association stay. */
   disconnect(): number {
-    this.association = undefined;
+    this.connected = undefined;
     const local = this.binding?.local;
     const address = local && kernelAddress(this.endpoint.domain, local);
     const state = address ? SocketState.Bound : SocketState.Unbound;
@@ -212,29 +302,81 @@ export class DatagramSocket implements DatagramReceiver {
   }
 
   /**
-   * Send one datagram to `to`, or to the association. Loopback delivery never blocks: a full
-   * receiver drops the record. A connected send nobody receives leaves `ECONNREFUSED` pending.
+   * Where a send to `to`, or to the connected peer, goes. A send resolves it once, at call time,
+   * so a send parked on a full egress queue still goes where it was addressed after a reconnect,
+   * as Linux's `udp_sendmsg` takes the connected address before it can block for buffer space.
    */
-  send(bytes: Uint8Array, to: KernelSocketAddr | undefined): number {
+  destination(to: KernelSocketAddr | undefined): DatagramDestination | number {
+    if (to) return this.route(to);
+    return this.connected ?? EDESTADDRREQ;
+  }
+
+  /**
+   * Send one datagram to `route`. Loopback delivery never blocks: a full receiver drops the
+   * record. A connected send nobody receives leaves `ECONNREFUSED` pending. An external send
+   * commits to the association `egress` opened, or returns `EAGAIN` while its committed
+   * datagrams fill `SO_SNDBUF` or the record bound.
+   */
+  send(bytes: Uint8Array, route: DatagramDestination, egress: NetworkEgress | undefined): number {
     if (this.endpoint.shutWr) return EPIPE;
-    const route = to ? this.route(to) : this.association;
-    if (route === undefined) return EDESTADDRREQ;
-    if (typeof route === "number") return route;
     if (bytes.byteLength > PAYLOAD_MAX[route.traffic]) return EMSGSIZE;
+    if (route.external) return this.sendExternal(route.external, bytes, egress);
     const bound = this.autobind();
     if (bound !== 0) return bound;
     const target = this.namespace.datagramTo(route.port);
     const delivered = target?.deliver(route.traffic, this.binding!.local.port, bytes);
-    if (delivered === undefined && this.isAssociation(route)) {
+    if (delivered === undefined && this.isConnectedPeer(route)) {
       this.endpoint.setSoError(ECONNREFUSED);
       this.endpoint.notifyChange();
     }
     return 0;
   }
 
+  /**
+   * The association belongs to the egress record that opened it: a process holding another
+   * record gets `EACCES`, even through an inherited descriptor.
+   */
+  private sendExternal(
+    target: NetDatagramTarget,
+    bytes: Uint8Array,
+    egress: NetworkEgress | undefined,
+  ): number {
+    const link = this.link;
+    if (!link) return this.openLink(target, bytes, egress);
+    if (link.record !== egress) return EACCES;
+    return link.commit(target, bytes) ? 0 : EAGAIN;
+  }
+
+  /**
+   * The first external send: install the link and commit its datagram, then ask the page. An
+   * open that fails, even synchronously, finds the link installed and reports through `ended`.
+   */
+  private openLink(
+    target: NetDatagramTarget,
+    bytes: Uint8Array,
+    egress: NetworkEgress | undefined,
+  ): number {
+    const datagram = egress?.datagram;
+    if (!egress || !datagram) return ENETUNREACH;
+    const bound = this.autobind();
+    if (bound !== 0) return bound;
+    const family = this.endpoint.domain === NET_DOMAIN_INET4 ? EgressFamily.V4 : EgressFamily.V6;
+    const link = new DatagramEgressLink(egress, family, this);
+    this.link = link;
+    link.commit(target, bytes);
+    link.open(datagram);
+    return 0;
+  }
+
+  private releaseLink(): void {
+    const link = this.link;
+    this.link = undefined;
+    link?.release();
+  }
+
   /** Whether `route` reaches the connected peer, however the destination was spelled. */
-  private isAssociation(route: Route): boolean {
-    const peer = this.association?.peer;
+  private isConnectedPeer(route: DatagramDestination): boolean {
+    const peer = this.connected?.peer;
     if (!peer) return false;
     const to = route.peer;
     return peer.family === to.family && peer.address === to.address && peer.port === to.port;
@@ -257,7 +399,7 @@ export class DatagramSocket implements DatagramReceiver {
     const queued = this.binding?.head() !== undefined;
     return {
       readable: queued || error || this.endpoint.shutRd || this.down,
-      writable: true,
+      writable: this.link?.room ?? true,
       hangup: this.endpoint.shutRd && this.endpoint.shutWr,
       error,
     };
@@ -266,7 +408,8 @@ export class DatagramSocket implements DatagramReceiver {
   close(): void {
     const binding = this.binding;
     this.binding = undefined;
-    this.association = undefined;
+    this.connected = undefined;
+    this.releaseLink();
     this.unwatch();
     binding?.close();
   }

@@ -4,6 +4,7 @@ import { EAGAIN, EINVAL, EMSGSIZE, ENETDOWN } from "../../core/control/errno.js"
 import type { KernelSocketEndpoint } from "./endpoints.js";
 import type { DatagramSocket } from "./datagram.js";
 import { EndpointWake } from "./net-constants.js";
+import type { NetworkEgress } from "./outbound.js";
 import {
   NET_ADDR_BYTES,
   NET_ADDR_BYTE_OFFSET,
@@ -47,44 +48,69 @@ export function writeReplyAddress(words: Int32Array, reply: LaneReply): void {
 }
 
 /**
- * `connect` of a datagram socket: set the association, or dissolve it for `AF_UNSPEC`. Both are
- * synchronous, so a cancel observed just before them leaves the socket as it was.
+ * `connect` of a datagram socket: set the default peer, or drop it for `AF_UNSPEC`. Both are
+ * synchronous, so a cancel observed just before them leaves the socket as it was. `egress` is
+ * the caller's record, which an external peer needs.
  */
 export function connectDatagram(
   datagram: DatagramSocket,
   payload: Uint8Array,
+  egress: NetworkEgress | undefined,
   cancelled: () => boolean,
 ): ReplySpec {
   const unspec = payload.byteLength === 1 && payload[0] === NET_DOMAIN_UNSPEC;
   const addr = unspec ? undefined : decodeWireSockAddr(payload);
   if (!unspec && !addr) return doneReply(EINVAL);
   if (cancelled()) return restartReply(true);
-  return doneReply(addr ? datagram.connect(addr) : datagram.disconnect());
+  return doneReply(addr ? datagram.connect(addr, egress) : datagram.disconnect());
 }
 
 /**
  * One datagram: `total` is the caller's whole length, so a datagram too large for one lane frame
- * fails with `EMSGSIZE` before anything is sent.
+ * fails with `EMSGSIZE` before anything is sent. `egress` is the caller's record. A send to an
+ * external peer whose committed datagrams are full parks, or returns `EAGAIN` when nonblocking;
+ * a parked send that is cancelled or interrupted has committed nothing. The destination is
+ * fixed when the call starts, so a reconnect while it is parked changes only later calls.
  */
-export function sendDatagram(
+export async function sendDatagram(
   ep: KernelSocketEndpoint,
   datagram: DatagramSocket,
   payload: Uint8Array,
   total: number,
   to: Uint8Array | undefined,
-  nonBlock: boolean,
-): ReplySpec {
+  egress: NetworkEgress | undefined,
+  control: DatagramWait,
+): Promise<ReplySpec> {
   if (total !== payload.byteLength) return doneReply(EMSGSIZE);
-  const pending = ep.takeSoError();
-  if (pending !== 0) return doneReply(pending);
   const target = to ? decodeWireSockAddr(to) : undefined;
   if (to && !target) return doneReply(EINVAL);
-  const errno = datagram.send(payload, target);
-  if (errno !== 0) return doneReply(errno);
-  return doneReply(0, payload.byteLength, nonBlock ? NET_SEND_FLAG_NONBLOCK : 0);
+  const destination = datagram.destination(target);
+  for (;;) {
+    const stop = parkedStop(ep, control);
+    if (stop) return stop;
+    if (typeof destination === "number") return doneReply(destination);
+    const errno = datagram.send(payload, destination, egress);
+    if (errno === 0)
+      return doneReply(0, payload.byteLength, control.nonBlock ? NET_SEND_FLAG_NONBLOCK : 0);
+    if (errno !== EAGAIN || control.nonBlock) return doneReply(errno);
+    const woke = await control.wait();
+    if (woke !== EndpointWake.Changed) return woke;
+  }
 }
 
-/** How a parked datagram receive checks for interruption and waits for its endpoint. */
+/**
+ * The reply that ends a datagram op before its next attempt: an interruption, an expired
+ * `SO_SNDTIMEO`/`SO_RCVTIMEO`, or a pending socket error, which comes before queued work as on Linux.
+ */
+function parkedStop(ep: KernelSocketEndpoint, control: DatagramWait): ReplySpec | undefined {
+  const stop = control.interrupted();
+  if (stop) return stop;
+  if (control.timedOut()) return doneReply(EAGAIN);
+  const pending = ep.takeSoError();
+  return pending === 0 ? undefined : doneReply(pending);
+}
+
+/** How a parked datagram send or receive checks for interruption and waits for its endpoint. */
 export interface DatagramWait {
   readonly nonBlock: boolean;
   readonly timedOut: () => boolean;
@@ -109,11 +135,8 @@ export async function receiveDatagram(
   const cap = Math.min(requested, NET_LANE_PAYLOAD_BYTES);
   const peek = (flags & NET_MSG_PEEK) !== 0;
   for (;;) {
-    const stop = control.interrupted();
+    const stop = parkedStop(ep, control);
     if (stop) return stop;
-    if (control.timedOut()) return doneReply(EAGAIN);
-    const pending = ep.takeSoError();
-    if (pending !== 0) return doneReply(pending);
     const record = datagram.receive(cap, peek);
     if (record) {
       const truncated = record.bytes.byteLength < record.length ? NET_MSG_TRUNC : 0;

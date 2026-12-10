@@ -102,11 +102,12 @@ last snapshot, since a closed page may exit before sending an update.
   Full close makes later peer writes fail. Bytes already written precede EOF.
 - Closing a listener rejects queued accepts but does not close accepted sockets.
   Closing an accepted socket does not stop its listener.
-- Guest UDP sockets (`SOCK_DGRAM`) carry whole datagrams between loopback addresses only.
-  Their ports are separate from TCP's and exclusive across aliases, wildcards and families.
-  A datagram that does not fit the receiver's `SO_RCVBUF` is dropped; a connected send that
-  nobody receives reports `ECONNREFUSED` on the next call. External destinations return
-  `ENETUNREACH`. See [Kernel POSIX sockets](host-abi.md#kernel-posix-sockets-runtime_net).
+- Guest UDP sockets (`SOCK_DGRAM`) carry whole datagrams. Their ports are separate from TCP's
+  and exclusive across aliases, wildcards and families. A datagram that does not fit the
+  receiver's `SO_RCVBUF` is dropped; a connected send that nobody receives reports
+  `ECONNREFUSED` on the next call. External destinations go through the process's `datagram`
+  egress and return `ENETUNREACH` without one. See
+  [Kernel POSIX sockets](host-abi.md#kernel-posix-sockets-runtime_net).
 
 Call `host.dispose()` for cooperative guest shutdown. Always call `helper.dispose()`
 when its worker exits, crashes, fails admission or is terminated, even when the
@@ -190,7 +191,7 @@ Loopback connects never invoke this function. External lookup and non-loopback l
 remain unsupported. The connector resolves names at connect time, while `lookup` remains
 localhost-only. See [Browser TCP addresses](browser-network-addresses.md#outbound-connections).
 
-Guest programs that use kernel sockets (`runtime_net`) get outbound TCP from the
+Guest programs that use kernel sockets (`runtime_net`) get outbound TCP and UDP from the
 `networkEgress` record their worker launch carries, inherited by spawned, executed and forked
 processes. See [Outbound egress](host-abi.md#outbound-egress).
 
