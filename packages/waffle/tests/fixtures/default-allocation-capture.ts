@@ -8,7 +8,6 @@ import type { Runtime } from "../../runtime.js";
 import type { LinkPlanSource } from "../../link/index.js";
 import type { WorkerProcessMessage } from "../../proc/worker-client.js";
 import { pieCore } from "./memory-group-pie.js";
-import { SignalClaim } from "../../proc/signals.js";
 
 const root = process.argv[2]!;
 const fallback = process.argv[3] === "fallback";
@@ -183,6 +182,7 @@ try {
     url("proc/worker-client.ts")
   );
   const { DescriptorTable } = await import(url("core/descriptors.ts"));
+  const { SignalClaim } = await import(url("proc/signals.ts"));
   const rootTransport = createWorkerProcessTransport({
     pid: active.identities.pid(),
     job: active.identities.job(),
