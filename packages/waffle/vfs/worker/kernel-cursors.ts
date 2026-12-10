@@ -26,7 +26,10 @@ export class KernelCursors {
     return this.relay;
   }
 
-  /** The description that installed cursor `cursorId` is gone. */
+  /**
+   * The description that installed cursor `cursorId` is gone. A relay still loading needs no
+   * word of it: an operation checks that its description is open before it maps the cursor.
+   */
   ended(descriptionId: bigint, cursorId: string): void {
     this.loaded?.ended(descriptionId);
     this.emit()?.({ type: CursorEventType.RELEASED, cursor: cursorId });

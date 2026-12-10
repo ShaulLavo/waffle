@@ -3,7 +3,11 @@ import type { PipeDirection } from "../../core/slot-kind.js";
 import { SharedPipe, type PipeEndpoint, type PipeSharedHandle } from "../../proc/pipes.js";
 import { Errno, VfsErrnoError } from "../errno.js";
 import type { PipeEndRetirement } from "../kernel/pipe-ring-holds.js";
-import { EndpointIoOp, EndpointReadiness } from "../transport/lane-layout.js";
+import {
+  ENDPOINT_POLL_NBYTES_SHIFT,
+  EndpointIoOp,
+  EndpointReadiness,
+} from "../transport/lane-layout.js";
 
 /** Where the kernel maps the pipes whose rings it holds: the page that attached them. */
 export interface PipeRingSource {
@@ -34,9 +38,6 @@ class PipeRingFault extends Error {
     this.name = "PipeRingFault";
   }
 }
-
-/** `ENDPOINT_IO` `POLL` packs the readable byte count above the readiness bits. */
-const NBYTES_SHIFT = 8n;
 
 interface MappedPipe {
   readonly pipe: Promise<SharedPipe | undefined>;
@@ -145,5 +146,8 @@ function transfer(
   if (state.readable) bits |= EndpointReadiness.READABLE;
   if (state.writable) bits |= EndpointReadiness.WRITABLE;
   if (state.hangup) bits |= EndpointReadiness.HANGUP;
-  return { res: BigInt(bits) | (BigInt(state.nbytes ?? 0) << NBYTES_SHIFT), replyBytes: 0 };
+  return {
+    res: BigInt(bits) | (BigInt(state.nbytes ?? 0) << ENDPOINT_POLL_NBYTES_SHIFT),
+    replyBytes: 0,
+  };
 }

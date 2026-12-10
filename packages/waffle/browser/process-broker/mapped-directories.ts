@@ -1,5 +1,5 @@
 import type { WorkerPipeBroker } from "../../proc/worker-pipes.js";
-import type { PipeRingServer } from "../../vfs/worker/host-client.js";
+import type { KernelEndpointServer } from "../../vfs/worker/host-client.js";
 import type { ServedCursors } from "./served-cursors.js";
 
 /**
@@ -111,7 +111,7 @@ export function kernelEndpointServer(
   ledger: KernelMappedPipes,
   cursors: ServedCursors,
   report: (error: unknown) => void,
-): PipeRingServer {
+): KernelEndpointServer {
   return {
     map(pipeId) {
       const handle = pipes.sharedHandle(pipeId);

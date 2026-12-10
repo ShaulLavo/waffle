@@ -955,7 +955,7 @@ export class ProcessImages {
       }),
       observation: context.observation,
       notifications: child.notifications?.connection,
-      terminalOutput: output.buffer,
+      terminalOutput: output.connection,
       network: options.network?.connection,
       socketLane: this.socketLanes.connectionOf(child.socketLane),
       parkLane: posted[AttachmentName.PARK] as SharedArrayBuffer,

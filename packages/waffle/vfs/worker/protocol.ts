@@ -252,7 +252,7 @@ export const KernelRequestType = objectFreeze({
   MOUNT_REMOVE: "mountRemove",
   VIEW_PORT: "viewPort",
   END_PARKED_WAITS: "endParkedWaits",
-  SERVE_PIPE_RINGS: "servePipeRings",
+  SERVE_KERNEL_ENDPOINTS: "serveKernelEndpoints",
   DISPOSE: "dispose",
 } as const);
 
@@ -260,7 +260,7 @@ export type KernelWorkerRequest =
   | {
       /** The page serves the pipes it attached: lanes may hand the kernel their rings from now. */
       readonly id: number;
-      readonly type: typeof KernelRequestType.SERVE_PIPE_RINGS;
+      readonly type: typeof KernelRequestType.SERVE_KERNEL_ENDPOINTS;
     }
   | {
       readonly id: number;

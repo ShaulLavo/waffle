@@ -5,7 +5,10 @@ import {
   type Stream,
 } from "../../core/descriptors.js";
 import type { EndpointRelay } from "../../core/relay/endpoint.js";
-import { installRuntimeTerminals } from "../../browser/terminal-output.js";
+import {
+  installRuntimeTerminals,
+  type TerminalOutputConnection,
+} from "../../browser/terminal-output.js";
 import { hostOutputWriter } from "../../browser/worker/stdio.js";
 import { createFilesystemDescriptorCodec } from "../../proc/filesystem-codec.js";
 import {
@@ -36,7 +39,7 @@ interface Start {
   readonly wake: SharedArrayBuffer;
   readonly control: SharedArrayBuffer;
   /** Lane B's own terminal output buffer, which the page delivers to the root's destination. */
-  readonly terminal: SharedArrayBuffer;
+  readonly terminal: TerminalOutputConnection;
 }
 
 /** The process the spawn and exec attempts run as. */
@@ -93,11 +96,19 @@ function slotOf(target: KernelLane, fd: number) {
 function relayIo(request: RelayLaneRequest): RelayIoResult {
   const slot = request.slot!;
   if (request.io === RelayIo.POLL) return { error: relay!.readiness(slot).error ?? 0 };
+  if (request.io === RelayIo.SEEK)
+    return offsetIo(relay!.seek(slot, request.offset ?? 0n, request.whence ?? 0));
+  if (request.io === RelayIo.TELL) return offsetIo(relay!.tell(slot));
   if (request.io === RelayIo.WRITE)
     return { result: relay!.tryWrite(slot, [utf8.encode(request.text ?? "")]) };
   const buffer = new Uint8Array(RELAY_BYTES);
   const result = relay!.tryRead(slot, [buffer]);
   return { result, text: text.decode(buffer.subarray(0, Math.max(result, 0))) };
+}
+
+/** A relayed offset, or the negative errno in its place. */
+function offsetIo(offset: bigint | number): RelayIoResult {
+  return typeof offset === "number" ? { result: offset } : { result: 0, offset };
 }
 
 /** A nonblocking read straight from `fd`'s stream, after the table refreshed its binding. */

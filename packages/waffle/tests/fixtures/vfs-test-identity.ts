@@ -78,7 +78,7 @@ export function localProcessFilesystem(kernel: LocalKernel, ports: MessagePort[]
     hold.release();
   };
   return {
-    servePipeRings: () => Promise.resolve(),
+    serveKernelEndpoints: () => Promise.resolve(),
     connect(
       identity: VfsIdentity,
       park?: { readonly sab: SharedArrayBuffer; release(): void },

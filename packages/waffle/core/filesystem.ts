@@ -398,10 +398,15 @@ export interface KernelEndpoint {
 }
 
 /**
- * Publish a synthetic file's shared cursor where the kernel can map it, and return the id it is
- * published under. The page serves published cursors to the kernel as it serves pipe rings.
+ * Where a lane publishes synthetic files' shared cursors for the kernel to map. The page serves
+ * published cursors to the kernel as it serves pipe rings.
  */
-export type CursorPublisher = (cursor: SharedArrayBuffer) => string;
+export interface CursorPublisher {
+  /** Publish `cursor` before its slot is installed, and return the id it is published under. */
+  post(cursor: SharedArrayBuffer): string;
+  /** The kernel refused the slot cursor `id` was posted for: nothing will relay it. */
+  withdraw(id: string): void;
+}
 
 /** A slot a table adopts: its binding and what the kernel says the slot holds. */
 export interface AdoptedSlot {

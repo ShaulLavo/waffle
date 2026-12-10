@@ -4,6 +4,17 @@ import { AttachmentJoins } from "../browser/process-broker/spawn-attachments.js"
 import { OwnerAttachmentPort, type AttachmentPortMessage } from "../proc/owner/attachment.js";
 import { eventually } from "./fixtures/relay-lanes.js";
 
+const HANG = Symbol("hang");
+/** Generous: it only turns a hang into a failure. */
+const HANG_CAP_MS = 5_000;
+
+function settled<T>(promise: Promise<T>): Promise<T | typeof HANG> {
+  return Promise.race([
+    promise,
+    new Promise<typeof HANG>((r) => setTimeout(() => r(HANG), HANG_CAP_MS)),
+  ]);
+}
+
 // The page keeps the synthetic-file offset cells guests post on their images' attachment ports,
 // and serves them to the fs kernel by id until the kernel says their descriptions are gone.
 
@@ -88,8 +99,8 @@ test("a guest's cursor post on its attachment port reaches the page under the im
     () => {},
   );
   const posted = cell();
-  const id = guest.postCursor(posted);
-  const other = guest.postCursor(cell());
+  const id = guest.cursors.post(posted);
+  const other = guest.cursors.post(cell());
   expect(id).not.toBe(other);
   // The page serves the same memory the guest's cell is.
   const served = await cursors.cursor(id);
@@ -102,8 +113,117 @@ test("a guest's cursor post on its attachment port reaches the page under the im
   // Once the image's root is released, a post is not kept. The pipe notice after it orders the
   // check: the join handles the port's messages in order.
   rootLive = false;
-  guest.postCursor(cell());
+  guest.cursors.post(cell());
   channel.port2.postMessage({ type: "pipe", handle: {} } satisfies AttachmentPortMessage);
   await eventually(() => noticed, true);
+  expect(cursors.size).toBe(0);
+});
+
+test("a post that arrives after its description's release is dropped on arrival", async () => {
+  const cursors = new ServedCursors();
+  cursors.released("late");
+  expect(cursors.unserved).toBe(1);
+  cursors.post(ROOT, "late", cell());
+  expect(cursors.size).toBe(0);
+  expect(cursors.unserved).toBe(0);
+});
+
+test("a request for a cell its root retired with fails at once, until the kernel's release", async () => {
+  const cursors = new ServedCursors();
+  cursors.post(ROOT, "mine", cell());
+  cursors.rootRetired(ROOT);
+  expect(cursors.size).toBe(0);
+  expect(await settled(cursors.cursor("mine"))).toBeUndefined();
+  // A duplicate post of the id does not serve it again.
+  cursors.post(ROOT, "mine", cell());
+  expect(await settled(cursors.cursor("mine"))).toBeUndefined();
+  cursors.released("mine");
+  expect(cursors.unserved).toBe(0);
+});
+
+test("a refused install's withdrawal drops its cell", () => {
+  const cursors = new ServedCursors();
+  cursors.post(ROOT, "refused", cell());
+  cursors.withdrawn("refused");
+  cursors.withdrawn(7);
+  expect(cursors.size).toBe(0);
+  expect(cursors.unserved).toBe(0);
+});
+
+interface CountedJoin {
+  readonly joins: AttachmentJoins;
+  readonly guest: OwnerAttachmentPort;
+  readonly forwarded: number[];
+  readonly withdrawn: unknown[];
+}
+
+/** An image's join whose guest counts its notices on a lane, as an image's attachment port does. */
+function countedJoin(cursors: ServedCursors): CountedJoin {
+  let announced = 0;
+  const forwarded: number[] = [];
+  const withdrawn: unknown[] = [];
+  const joins = new AttachmentJoins({
+    attachPipe: () => "accepted",
+    rootLive: () => true,
+    postCursor: (rootPid, cursorId, posted) => cursors.post(rootPid, cursorId, posted),
+    withdrawCursor: (cursorId) => {
+      withdrawn.push(cursorId);
+      cursors.withdrawn(cursorId);
+    },
+    forward: (_image, seq) => forwarded.push(seq),
+    announced: () => announced,
+    attached: () => 0,
+    published: () => 0,
+    settlePorts() {},
+    report: (error) => {
+      throw error;
+    },
+  });
+  const channel = new MessageChannel();
+  cleanups.push(() => {
+    joins.releaseAll(new Error("test over"));
+    channel.port2.close();
+  });
+  joins.open(KEY, ROOT, channel.port1);
+  const guest = new OwnerAttachmentPort(
+    { postMessage: (message: AttachmentPortMessage) => channel.port2.postMessage(message) },
+    () => announced++,
+  );
+  return { joins, guest, forwarded, withdrawn };
+}
+
+const KEY = 7;
+const DRAIN_CAP_MS = 5_000;
+
+for (const step of ["stop", "exec"] as const) {
+  test(`an image's ${step} waits for the cursor post it counted, so the post is not lost`, async () => {
+    // Exec and stop both drain the image's counted notices before its Worker is terminated.
+    const cursors = new ServedCursors();
+    const { joins, guest, forwarded } = countedJoin(cursors);
+    const posted = cell();
+    const id = guest.cursors.post(posted);
+    const drain = joins.drain(KEY, DRAIN_CAP_MS);
+    expect(drain).toBeDefined();
+    expect(await settled(drain!)).toBeUndefined();
+    joins.terminated(KEY);
+    const served = await settled(cursors.cursor(id));
+    // The page serves the memory the guest's cell is.
+    new BigInt64Array(posted)[0] = 9n;
+    expect(new BigInt64Array(served as SharedArrayBuffer)[0]).toBe(9n);
+    // The owner's pipe fence sees every counted notice dispatched.
+    expect(forwarded).toEqual([1]);
+  });
+}
+
+test("a refused install's withdrawal is counted and drained as its post was", async () => {
+  const cursors = new ServedCursors();
+  const { joins, guest, forwarded, withdrawn } = countedJoin(cursors);
+  const id = guest.cursors.post(cell());
+  guest.cursors.withdraw(id);
+  const drain = joins.drain(KEY, DRAIN_CAP_MS);
+  expect(drain).toBeDefined();
+  await settled(drain!);
+  expect(withdrawn).toEqual([id]);
+  expect(forwarded).toEqual([1, 2]);
   expect(cursors.size).toBe(0);
 });

@@ -13,7 +13,7 @@ import {
   syntheticFileText,
   type SyntheticFileName,
 } from "../synthetic-files.js";
-import type { VirtualCursor } from "../virtual-cursor.js";
+import { VirtualWhence, type VirtualCursor } from "../virtual-cursor.js";
 
 /** The offset of a description the kernel serves, named by the slot one binding holds. */
 class RelayedCursor implements VirtualCursor {
@@ -34,7 +34,17 @@ class RelayedCursor implements VirtualCursor {
 
   seek(delta: bigint, whence: number): bigint | number {
     const slot = this.relay.slotOf(this.handle);
-    return slot ? this.relay.seek(slot, delta, whence) : -EBADF;
+    if (!slot) return -EBADF;
+    // Reading the offset needs either right, as `fd_seek` by 0 from it does in the opener's lane.
+    if (delta === 0n && whence === VirtualWhence.CUR) return this.relay.tell(slot);
+    return this.relay.seek(slot, delta, whence);
+  }
+
+  remaining(): number {
+    const slot = this.relay.slotOf(this.handle);
+    if (!slot) return -EBADF;
+    const readiness = this.relay.readiness(slot);
+    return readiness.error === undefined ? (readiness.nbytes ?? 0) : -readiness.error;
   }
 }
 

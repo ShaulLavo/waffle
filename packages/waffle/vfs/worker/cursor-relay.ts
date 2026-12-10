@@ -1,11 +1,12 @@
-import { CursorCell } from "../../core/virtual-cursor.js";
+import { CURSOR_CELL_BYTES, CursorCell } from "../../core/virtual-cursor.js";
 import { BigInt64ArrayConstructor } from "../../proc/intrinsics/core.ts";
 import { Errno, VfsErrnoError } from "../errno.js";
-import { EndpointIoOp } from "../transport/lane-layout.js";
+import {
+  ENDPOINT_POLL_NBYTES_SHIFT,
+  EndpointIoOp,
+  EndpointReadiness,
+} from "../transport/lane-layout.js";
 import type { RelayReply } from "./pipe-ring-relay.js";
-
-/** Bytes of a synthetic file's shared cursor cell: one 64-bit offset. */
-const CURSOR_CELL_BYTES = 8;
 
 /** Where the kernel maps the cursors of synthetic files it relays: the page they were posted to. */
 export interface CursorSource {
@@ -20,6 +21,8 @@ export interface CursorRelayTarget {
   readonly length: number;
   /** The description (`CanonicalOfd.id`), the one user of the cursor's mapping. */
   readonly descriptionId: bigint;
+  /** False once the description is gone: its last close may race the relay's first load. */
+  open(): boolean;
 }
 
 /**
@@ -37,10 +40,15 @@ export class CursorRelay {
     return this.cells.size;
   }
 
-  /** One operation on `target`'s offset. */
+  /**
+   * One operation on `target`'s offset. A description already gone is never mapped: the kernel
+   * asks the page for a cursor only before it says the description is gone, on the same channel,
+   * so the page settles every request it gets.
+   */
   async serve(target: CursorRelayTarget, op: number, request: Uint8Array, arg: bigint) {
+    if (!target.open()) throw closed();
     const cell = await this.use(target);
-    if (!cell) throw new VfsErrnoError(Errno.ENOTSUP, "The cursor is not served to the kernel");
+    if (!cell || !target.open()) throw closed();
     return operate(cell, target.length, op, request, arg);
   }
 
@@ -57,6 +65,10 @@ export class CursorRelay {
     }
     return cell;
   }
+}
+
+function closed(): VfsErrnoError {
+  return new VfsErrnoError(Errno.EBADF, "The synthetic file's description is closed");
 }
 
 function mappedCell(buffer: SharedArrayBuffer | undefined): CursorCell | undefined {
@@ -83,6 +95,10 @@ function operate(
     return { res: BigInt(cell.claim(length, requested)), replyBytes: 0 };
   }
   if (op === EndpointIoOp.TELL) return offsetReply(cell.tell());
+  if (op === EndpointIoOp.POLL) {
+    const nbytes = BigInt(cell.remaining(length)) << ENDPOINT_POLL_NBYTES_SHIFT;
+    return { res: BigInt(EndpointReadiness.READABLE) | nbytes, replyBytes: 0 };
+  }
   if (op !== EndpointIoOp.SEEK || request.byteLength < 1) {
     throw new VfsErrnoError(Errno.EINVAL, `Unknown cursor op ${op}`);
   }

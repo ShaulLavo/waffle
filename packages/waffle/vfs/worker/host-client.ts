@@ -128,7 +128,7 @@ export class VfsWorkerHostClient {
   private readonly watchListeners = new Map<number, (event: HostWatchNotification) => void>();
   private readonly lastFdClosedListeners = new Set<(drop: LastRefDrop) => void>();
   private readonly lastRefDropListeners = new Set<(drop: LastRefDrop) => void>();
-  private pipeRingServer: PipeRingServer | undefined;
+  private endpointServer: KernelEndpointServer | undefined;
   private readonly watchWakeListeners = new Set<(laneId: number) => void>();
   /** Page proxies of kernel objects, mapped back to their kernel handle. */
   private readonly remoteHandles = new WeakMap<object, number>();
@@ -447,7 +447,7 @@ export class VfsWorkerHostClient {
       this.answerPipeRing(data.pipeId, data.reply);
       return;
     }
-    const server = this.pipeRingServer;
+    const server = this.endpointServer;
     if (!server) return;
     if (data.type === PipeRingEventType.RELEASED) isolate(() => server.unmap(data.pipeId));
     else isolate(() => server.fault(new Error(data.message)));
@@ -458,7 +458,7 @@ export class VfsWorkerHostClient {
    * post of the cell; a page that serves no pipes answers `undefined`.
    */
   private cursorEvent(data: CursorEvent): void {
-    const server = this.pipeRingServer;
+    const server = this.endpointServer;
     if (data.type === CursorEventType.RELEASED) {
       if (server) isolate(() => server.cursorReleased(data.cursor));
       return;
@@ -480,7 +480,7 @@ export class VfsWorkerHostClient {
    */
   private answerPipeRing(pipeId: string, reply: MessagePort): void {
     let handle: PipeSharedHandle | undefined;
-    const server = this.pipeRingServer;
+    const server = this.endpointServer;
     if (server) isolate(() => (handle = server.map(pipeId)));
     reply.postMessage(handle);
     reply.close();
@@ -490,9 +490,9 @@ export class VfsWorkerHostClient {
    * Serve the pipes this page attached to the kernel: lanes then hand it the rings of the pipe
    * ends they install, and it maps a pipe through `server` while it relays or releases one.
    */
-  servePipeRings(server: PipeRingServer): Promise<void> {
-    this.pipeRingServer = server;
-    return this.send({ type: KernelRequestType.SERVE_PIPE_RINGS }) as Promise<void>;
+  serveKernelEndpoints(server: KernelEndpointServer): Promise<void> {
+    this.endpointServer = server;
+    return this.send({ type: KernelRequestType.SERVE_KERNEL_ENDPOINTS }) as Promise<void>;
   }
 
   /** A request that arrives once parked waits ended declines without calling the handler. */
@@ -1534,7 +1534,7 @@ function disposedError(): VfsErrnoError {
 }
 
 /** What the page serves the kernel for the endpoints it relays: pipe rings and cursors. */
-export interface PipeRingServer {
+export interface KernelEndpointServer {
   /** Pipe `pipeId`'s shared state, held for the kernel until `unmap`; `undefined` if not served. */
   map(pipeId: string): PipeSharedHandle | undefined;
   /** The kernel no longer maps pipe `pipeId`. */

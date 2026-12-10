@@ -85,7 +85,7 @@ import {
 import { consentToRelease, releaseTimeout, timeoutOption } from "../vfs/ownership/takeover.js";
 import { VfsOwnerLostError } from "../vfs/transport/lane-layout.js";
 import { createPageOpfsIo, type PageOpfsIo } from "../vfs/worker/opfs-io-host.js";
-import { VfsWorkerHostClient, type PipeRingServer } from "../vfs/worker/host-client.js";
+import { VfsWorkerHostClient, type KernelEndpointServer } from "../vfs/worker/host-client.js";
 import {
   ReplySendError,
   type Entry,
@@ -307,7 +307,7 @@ export class SharedFilesystem {
    * proven; an unproven stop keeps this whole filesystem, and so them, reachable.
    */
   private readonly kernelPipes = new Map<string, PipeSharedHandle>();
-  private pipeRingServer: PipeRingServer | undefined;
+  private endpointServer: KernelEndpointServer | undefined;
   /**
    * Reserves each 68 KiB lane against the runtime's shared-memory ledger before it exists. The
    * reservation is held for as long as the page can reach the lane, so a retired lane that this
@@ -1924,9 +1924,9 @@ export class SharedFilesystem {
    * process's last close of an end releases it whichever lane closes it. The kernel maps the
    * synthetic-file cursors lanes posted through `server` too.
    */
-  servePipeRings(server: PipeRingServer): Promise<void> {
-    this.pipeRingServer = server;
-    return this.host.servePipeRings({
+  serveKernelEndpoints(server: KernelEndpointServer): Promise<void> {
+    this.endpointServer = server;
+    return this.host.serveKernelEndpoints({
       map: (pipeId) => {
         const handle = this.kernelStopped ? undefined : server.map(pipeId);
         if (handle) this.kernelPipes.set(pipeId, handle);
@@ -1941,7 +1941,7 @@ export class SharedFilesystem {
   }
 
   private kernelUnmapped(pipeId: string): void {
-    if (this.kernelPipes.delete(pipeId)) this.pipeRingServer?.unmap(pipeId);
+    if (this.kernelPipes.delete(pipeId)) this.endpointServer?.unmap(pipeId);
   }
 
   /** Pipes the kernel maps now. */

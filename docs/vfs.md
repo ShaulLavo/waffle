@@ -148,17 +148,22 @@ their ends release themselves on close as before.
 A synthetic `/etc` file has the same text in every Worker, so another lane builds it itself and
 shares only its open description's offset. The lane that opens the file posts the offset's 8-byte
 cell to the page on its image's attachment port, under a random id that the file's kernel slot
-carries. Another lane reads, seeks and tells with `ENDPOINT_IO`, which the kernel runs on the cell:
-it asks the page for the cell the first time it needs it, waiting for the post if the request
-arrives first, and drops it, and tells the page to drop it, once the description is gone.
-`fd_read` claims the span it reads, so reads from both lanes never overlap; `fd_seek` needs
-`fd_seek` in the slot's grant and `fd_tell` either right. A root's retirement drops any cell
-its processes posted.
+carries. The image counts the post as it counts a pipe notice, so an exec or stop waits for it,
+and a refused install withdraws it. Another lane reads, seeks, tells and polls with
+`ENDPOINT_IO`, which the kernel runs on the cell: it asks the page for the cell the first time it
+needs it, waiting for the post if the request arrives first, and drops it, and tells the page to
+drop it, once the description is gone. The kernel asks only while the description is open, so
+the page answers every request: with the cell, or, once the description is gone, with nothing,
+and the operation fails with `EBADF`. A post that arrives after its description is gone is
+dropped on arrival. `fd_read` claims the span it reads, so reads from both lanes never overlap.
+`fd_seek` needs `fd_seek` in the slot's grant, and reading the offset (`fd_tell`, or `fd_seek` by
+0 from it) either right; polling needs the right to poll. A root's retirement drops any cell its
+processes posted, and a later request for one fails at once.
 
 The root's stdio under the default launcher are its page terminal destinations, and their kernel
 slots name the destination. Another lane writes them through its own terminal output buffer,
-which the page delivers to the same destination, and reads stdin as end of file, as the first lane
-does. A host stream with no destination, such as a stream an embedder passes as a Worker's stdio
+which the page delivers to the same destination in the order the writes happened, and reads stdin
+as end of file, as the first lane does. A host stream with no destination, such as a stream an embedder passes as a Worker's stdio
 (`WorkerExecutor.stdio`) or the `Wasi` callback terminal, is a callback in the Worker that made it:
 I/O on it from another Worker fails with `ENOTSUP`, and so does I/O on a terminal endpoint another
 Worker holds. Exec and spawn refuse a relayed synthetic file or terminal with `ENOTSUP`.

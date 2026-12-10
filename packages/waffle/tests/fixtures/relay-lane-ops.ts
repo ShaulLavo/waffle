@@ -34,6 +34,9 @@ export const RelayIo = {
   READ: "read",
   WRITE: "write",
   POLL: "poll",
+  /** Seek by `offset` from `whence`. */
+  SEEK: "seek",
+  TELL: "tell",
 } as const;
 export type RelayIoName = (typeof RelayIo)[keyof typeof RelayIo];
 
@@ -79,6 +82,8 @@ export interface FilestatResult {
 /** What a `RelayLaneOp.RELAY` transfer returned: bytes or a negative errno, or readiness. */
 export interface RelayIoResult {
   readonly result?: number;
+  /** A `SEEK` or `TELL`'s offset. */
+  readonly offset?: bigint;
   readonly text?: string;
   readonly error?: number;
 }

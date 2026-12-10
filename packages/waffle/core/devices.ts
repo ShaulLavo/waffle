@@ -14,7 +14,12 @@ import {
   syntheticFileInode,
   type SyntheticFileName,
 } from "./synthetic-files.ts";
-import { CursorCell, VirtualWhence, type VirtualCursor } from "./virtual-cursor.js";
+import {
+  CURSOR_CELL_BYTES,
+  CursorCell,
+  VirtualWhence,
+  type VirtualCursor,
+} from "./virtual-cursor.js";
 
 const BigIntConstructor = BigInt;
 const Uint8ArrayConstructor = Uint8Array;
@@ -25,9 +30,6 @@ const stringCharCodeAt = String.prototype.charCodeAt;
 const copyBytes = Uint8Array.prototype.set;
 const sliceBytes = Uint8Array.prototype.subarray;
 const apply = reflectApply;
-
-/** Bytes of a shared cursor cell: one 64-bit offset. */
-const CURSOR_CELL_BYTES = 8;
 
 const virtualCursors = new WeakMapConstructor<VirtualFileState, VirtualCursor>();
 
@@ -193,17 +195,11 @@ export function createSyntheticFile(
     write: () => -2,
     tryWrite: () => -2,
     readiness: () => {
-      const current = cursor.tell();
-      if (typeof current === "number") {
-        return { readable: false, writable: false, hangup: false, error: -current };
+      const remaining = cursor.remaining(data.length);
+      if (remaining < 0) {
+        return { readable: false, writable: false, hangup: false, error: -remaining };
       }
-      const remaining = BigIntConstructor(data.length) - current;
-      return {
-        readable: true,
-        writable: false,
-        hangup: false,
-        nbytes: remaining > 0n ? Number(remaining) : 0,
-      };
+      return { readable: true, writable: false, hangup: false, nbytes: remaining };
     },
     close() {},
   };

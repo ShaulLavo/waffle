@@ -461,6 +461,9 @@ export const EndpointReadiness = objectFreeze({
   HANGUP: 4,
 } as const);
 
+/** `ENDPOINT_IO` `POLL` packs the readable byte count above the readiness bits. */
+export const ENDPOINT_POLL_NBYTES_SHIFT = 8n;
+
 /** `DUP2` flag bits, beside `OpenFlagBit.CLOEXEC`. */
 export const Dup2Flag = objectFreeze({
   /** `dup3`: refuse `oldFd === newFd`. */

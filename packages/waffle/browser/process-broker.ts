@@ -253,6 +253,7 @@ export class BrowserProcessBroker {
       executableName: (parentPid, executable) => this.images.executableName(parentPid, executable),
       attachPipe: (handle, rootPid) => this.pipes.attach(handle, rootPid),
       postCursor: (rootPid, cursorId, cell) => this.cursors.post(rootPid, cursorId, cell),
+      withdrawCursor: (cursorId) => this.cursors.withdrawn(cursorId),
       bindPipe: (reservation, fdflags) => this.pipes.bind(reservation, fdflags),
       releasePipe: (reservation) => this.pipes.release(reservation),
       settlePorts: (key) => this.images.settleOwnerPorts(key),
@@ -432,7 +433,7 @@ export class BrowserProcessBroker {
     );
     // Before any process lane attaches: every pipe end a process installs hands its ring over.
     options.filesystem
-      .servePipeRings(
+      .serveKernelEndpoints(
         kernelEndpointServer(this.pipes, this.images.kernelPipes, this.cursors, (error) =>
           this.report(error),
         ),

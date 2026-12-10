@@ -420,7 +420,7 @@ export class VfsKernelWorkerHost {
     switch (req.type) {
       case KernelRequestType.ADMIT_LANE:
         return this.admitLane(req.id, req.pid, req.caller);
-      case KernelRequestType.SERVE_PIPE_RINGS:
+      case KernelRequestType.SERVE_KERNEL_ENDPOINTS:
         this.pipeRings.serve();
         return ok(req.id);
       case KernelRequestType.ATTACH_LANE: {

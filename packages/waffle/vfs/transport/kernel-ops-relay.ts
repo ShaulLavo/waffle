@@ -90,6 +90,7 @@ async function serveCursorIo(
     cursor: held.cursor,
     length: syntheticFileLength(file),
     descriptionId: held.ofd.id,
+    open: () => !held.ofd.isClosed,
   };
   return (await relay()).serve(target, request.flags, payload, request.arg1, reply);
 }

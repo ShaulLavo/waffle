@@ -31,6 +31,11 @@ export interface VirtualCursor {
    */
   claim(length: number, requested: number): number;
   seek(delta: bigint, whence: number, length: number): bigint | number;
+  /**
+   * Bytes from the offset to the end of a `length`-byte file, or a negative WASI errno. A served
+   * cursor asks as a poll does, so it needs the right to poll, not to seek.
+   */
+  remaining(length: number): number;
 }
 
 /** The offset `whence` and `delta` name from `current` in a `length`-byte file, or `-EINVAL`. */
@@ -56,6 +61,9 @@ function claimedEnd(start: bigint, length: number, requested: number): bigint {
   const count = Math.min(requested, length - Number(start));
   return start + BigIntConstructor(count);
 }
+
+/** Bytes of a shared cursor cell: one 64-bit offset. */
+export const CURSOR_CELL_BYTES = 8;
 
 /**
  * A cursor in this realm: ordinary memory, or a shared cell every realm that maps it updates
@@ -84,6 +92,11 @@ export class CursorCell implements VirtualCursor {
   tell(): bigint {
     const raw = this.#raw();
     return raw < 0n ? 0n : raw;
+  }
+
+  remaining(length: number): number {
+    const offset = this.tell();
+    return offset >= BigIntConstructor(length) ? 0 : length - Number(offset);
   }
 
   claim(length: number, requested: number): number {

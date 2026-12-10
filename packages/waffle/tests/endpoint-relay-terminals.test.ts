@@ -8,12 +8,14 @@ import {
   deviceEndpointId,
   runtimeTerminalUnit,
 } from "../core/slot-kind.js";
+import type { TerminalOutputWriter } from "../browser/terminal-output.js";
 import { hostOutputWriter, initialStdio } from "../browser/worker/stdio.js";
 import { describeSlot } from "../vfs/transport/slot-description.js";
 import { RelayLaneOp, type ProcessAttempt } from "./fixtures/relay-lane-ops.js";
 import {
   eventually,
   TEST_CAP_MS,
+  writeText,
   withRelayLanes,
   type ReadResult,
   type RelayLanes,
@@ -27,13 +29,14 @@ const STDIO = [0, 1, 2] as const;
 const WRITER = { checkActive() {}, interrupted: () => false, doorbell() {} };
 
 /** Replace A's stdio with the default launcher's: the root's page destinations. */
-function launcherStdio({ a, terminal }: RelayLanes): void {
-  const output = hostOutputWriter(terminal.open().buffer, WRITER);
+function launcherStdio({ a, terminal }: RelayLanes): TerminalOutputWriter {
+  const output = hostOutputWriter(terminal.open().connection, WRITER)!;
   const { stdio } = initialStdio(null, undefined, () => {}, output);
   for (const fd of STDIO) {
     expect(a.call("fd_close", fd)).toBe(0);
     a.wasi.descriptors.openAt(fd, stdio![fd]!, RIGHTS_TTY, RIGHTS_TTY);
   }
+  return output;
 }
 
 test(
@@ -121,6 +124,31 @@ test(
       const refused = { errno: ENOTSUP, posted: 0 } satisfies ProcessAttempt;
       expect(await b.run<ProcessAttempt>(RelayLaneOp.SPAWN, 1)).toEqual(refused);
       expect(await b.run<ProcessAttempt>(RelayLaneOp.EXEC, 1)).toEqual(refused);
+    });
+  },
+  TEST_CAP_MS,
+);
+
+test(
+  "a write in A that happened before B's comes out first, though B's buffer is the older",
+  async () => {
+    await withRelayLanes(async (lanes) => {
+      const { a, b, terminal } = lanes;
+      const output = launcherStdio(lanes);
+      // Both writers ask for credit, and one pass grants it to both, so neither write below
+      // waits for the page: both records are buffered when it next delivers.
+      expect(output.writable()).toBe(false);
+      const ready = b.run<WriteResult>(RelayLaneOp.WRITE, 1, { text: "ready\n" });
+      await eventually(() => terminal.wanting(), 2);
+      await eventually(() => terminal.service().stdout, "ready\n");
+      expect(await ready).toEqual({ errno: 0, written: 6 });
+      // A thread prints "done"; the main thread, which joined it, prints "all done".
+      expect(writeText(a, 1, "done\n")).toBe(0);
+      expect(await b.run<WriteResult>(RelayLaneOp.WRITE, 1, { text: "all done\n" })).toEqual({
+        errno: 0,
+        written: 9,
+      });
+      expect(terminal.service().stdout).toBe("ready\ndone\nall done\n");
     });
   },
   TEST_CAP_MS,

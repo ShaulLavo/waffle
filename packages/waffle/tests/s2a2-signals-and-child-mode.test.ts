@@ -198,7 +198,7 @@ test("Gate 6: SignalView physical-vs-local split across ProcessABI, Wasi poll_on
   // Terminal output checks checkActive ahead of interrupted(): parent fatal wins immediately.
   const outReader = createTerminalOutput(4096);
   let fatalActive = false;
-  const writer = attachTerminalOutput(outReader.buffer, {
+  const writer = attachTerminalOutput(outReader.connection, {
     checkActive: () => {
       if (fatalActive) throw new ProcessSignalExit(Signal.SIGKILL);
     },
@@ -1057,7 +1057,7 @@ test("Gate 6 (P2 #8): runtime_proc.poll checks physical fatal mid-scan on direct
   const outReader = createTerminalOutput(256);
   let termCheckCalls = 0;
   let termInterruptedCalls = 0;
-  const writer = attachTerminalOutput(outReader.buffer, {
+  const writer = attachTerminalOutput(outReader.connection, {
     checkActive: () => {
       termCheckCalls++;
       // Fail on the 2nd checkActive (line 416 in write loop), NOT the 1st (line 384 in tryWrite).

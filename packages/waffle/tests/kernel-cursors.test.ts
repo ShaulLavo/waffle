@@ -1,0 +1,100 @@
+import { expect, test } from "bun:test";
+import { CURSOR_CELL_BYTES } from "../core/virtual-cursor.js";
+import { Errno } from "../vfs/errno.js";
+import { EndpointIoOp } from "../vfs/transport/lane-layout.js";
+import { KernelCursors } from "../vfs/worker/kernel-cursors.js";
+import { CursorEventType, type KernelWorkerNotification } from "../vfs/worker/protocol.js";
+
+// The fs kernel maps a synthetic file's cursor from the page on a relayed lane's first operation.
+// A last close that races that operation must leave nothing waiting on the page.
+
+const HANG = Symbol("hang");
+/** Generous: it only turns a hang into a failure. */
+const HANG_CAP_MS = 5_000;
+const LENGTH = 16;
+
+function settled<T>(promise: Promise<T>): Promise<T | typeof HANG | unknown> {
+  return Promise.race([
+    promise.catch((error: unknown) => error),
+    new Promise<typeof HANG>((resolve) => setTimeout(() => resolve(HANG), HANG_CAP_MS)),
+  ]);
+}
+
+interface Harness {
+  readonly cursors: KernelCursors;
+  readonly events: KernelWorkerNotification[];
+  /** The page's answer to each cursor request, by id. */
+  readonly cells: Map<string, SharedArrayBuffer>;
+}
+
+function harness(): Harness {
+  const events: KernelWorkerNotification[] = [];
+  const cells = new Map<string, SharedArrayBuffer>();
+  const cursors = new KernelCursors(
+    () => (event) => {
+      events.push(event);
+      if (event.type !== CursorEventType.REQUEST) return;
+      event.reply.postMessage(cells.get(event.cursor));
+      event.reply.close();
+    },
+    () => true,
+  );
+  return { cursors, events, cells };
+}
+
+function target(cursor: string, descriptionId: bigint, open: () => boolean) {
+  return { cursor, length: LENGTH, descriptionId, open };
+}
+
+test("a last close while the relay first loads fails the operation and asks the page nothing", async () => {
+  const { cursors, events } = harness();
+  let open = true;
+  // The operation awaits the relay's first load; the description's last close lands meanwhile.
+  const read = cursors.server().then((relay) =>
+    relay.serve(
+      target("c", 1n, () => open),
+      EndpointIoOp.READ,
+      new Uint8Array(),
+      4n,
+    ),
+  );
+  open = false;
+  cursors.ended(1n, "c");
+  const outcome = await settled(read);
+  expect(outcome).not.toBe(HANG);
+  expect((outcome as { errno?: number }).errno).toBe(Errno.EBADF);
+  expect(events.map((event) => event.type)).toEqual([CursorEventType.RELEASED]);
+});
+
+test("a close while the cursor is mapped fails the operation, and the relay forgets the mapping", async () => {
+  const { cursors, events, cells } = harness();
+  cells.set("c", new SharedArrayBuffer(CURSOR_CELL_BYTES));
+  let open = true;
+  const relay = await cursors.server();
+  const read = relay.serve(
+    target("c", 2n, () => open),
+    EndpointIoOp.READ,
+    new Uint8Array(),
+    4n,
+  );
+  // The request went out while the description was open; the close comes before its answer.
+  expect(events.map((event) => event.type)).toEqual([CursorEventType.REQUEST]);
+  open = false;
+  cursors.ended(2n, "c");
+  const outcome = await settled(read);
+  expect((outcome as { errno?: number }).errno).toBe(Errno.EBADF);
+  expect(relay.mapped).toBe(0);
+});
+
+test("an open description's operations run on the mapped cell", async () => {
+  const { cursors, cells } = harness();
+  const cell = new SharedArrayBuffer(CURSOR_CELL_BYTES);
+  cells.set("c", cell);
+  const relay = await cursors.server();
+  const file = target("c", 3n, () => true);
+  expect(await relay.serve(file, EndpointIoOp.READ, new Uint8Array(), 4n)).toEqual({
+    res: 0n,
+    replyBytes: 0,
+  });
+  expect(new BigInt64Array(cell)[0]).toBe(4n);
+});

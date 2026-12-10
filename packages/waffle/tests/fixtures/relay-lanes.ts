@@ -1,8 +1,8 @@
 import { ServedCursors } from "../../browser/process-broker/served-cursors.js";
 import { SharedFilesystem } from "../../browser/shared-fs.js";
 import {
-  createTerminalOutput,
   TerminalOutputBudget,
+  type TerminalOutputConnection,
   type TerminalOutputReader,
 } from "../../browser/terminal-output.js";
 import { describeResource, type Stream } from "../../core/descriptors.js";
@@ -22,8 +22,8 @@ import {
 
 /** The pid every relay test pipe's ends are retained for. */
 export const PIPE_PID = 4242;
-/** The root lane A's cursors are posted under. */
-const CURSOR_ROOT = 1;
+/** The root lane A's cursor posts are kept under. */
+export const CURSOR_ROOT = 1;
 const IOVEC = 64;
 const NBYTES = 96;
 const DATA = 512;
@@ -59,9 +59,14 @@ class RootTerminal {
 
   /** A new image's buffer. */
   open(): TerminalOutputReader {
-    const reader = createTerminalOutput();
-    this.#budget.readers.add(reader);
-    return reader;
+    return this.#budget.open();
+  }
+
+  /** Buffers whose writers wait for credit. */
+  wanting(): number {
+    let wanting = 0;
+    for (const reader of this.#budget.readers) if (reader.wants()) wanting++;
+    return wanting;
   }
 
   /** Deliver what the buffers hold, and return everything delivered to stdout and stderr. */
@@ -76,7 +81,7 @@ class RootTerminal {
 }
 
 /** Lane B on its own thread. */
-interface RemoteLane {
+export interface RemoteLane {
   run<T>(op: RelayLaneOpName, fd: number, extra?: Partial<RelayLaneRequest>): Promise<T>;
 }
 
@@ -137,7 +142,7 @@ async function startRemoteLane(
   connection: VfsConnection,
   wake: Int32Array,
   control: Int32Array,
-  terminal: SharedArrayBuffer,
+  terminal: TerminalOutputConnection,
 ): Promise<RemoteLane> {
   let queue: Promise<unknown> = Promise.resolve();
   const answer = () =>
@@ -188,7 +193,7 @@ export async function withRelayLanes(run: (lanes: RelayLanes) => Promise<void>):
     await sharedFs.ready();
     // The page serves the pipes it made, and the cursors lanes posted, to the kernel, as the
     // process broker does.
-    await sharedFs.servePipeRings({
+    await sharedFs.serveKernelEndpoints({
       map: (id) => {
         mapped.push(id);
         return controllers.get(id)?.sharedHandle();
@@ -213,12 +218,15 @@ export async function withRelayLanes(run: (lanes: RelayLanes) => Promise<void>):
       },
     );
     // Lane A posts each synthetic file's cursor to the page, as its image's attachment port does.
-    a.fs.publishCursors((cell) => {
-      const id = crypto.randomUUID();
-      const post = () => cursors.post(CURSOR_ROOT, id, cell);
-      if (heldPosts) heldPosts.push(post);
-      else post();
-      return id;
+    a.fs.publishCursors({
+      post: (cell) => {
+        const id = crypto.randomUUID();
+        const post = () => cursors.post(CURSOR_ROOT, id, cell);
+        if (heldPosts) heldPosts.push(post);
+        else post();
+        return id;
+      },
+      withdraw: (id) => cursors.withdrawn(id),
     });
     const holdCursorPosts = () => {
       const held: (() => void)[] = [];
@@ -236,7 +244,7 @@ export async function withRelayLanes(run: (lanes: RelayLanes) => Promise<void>):
       sharedFs.connectSibling(identity),
       wake,
       control,
-      terminal.open().buffer,
+      terminal.open().connection,
     );
     const first = a;
     const pipe = (options: PipeOptions = {}, lane = first): RelayPipe => {

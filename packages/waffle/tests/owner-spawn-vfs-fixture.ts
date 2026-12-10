@@ -115,7 +115,7 @@ const FILESYSTEM_METHODS = [
   "openSpawnLane",
   "fenceSpawnLane",
   "releaseSpawnLane",
-  "servePipeRings",
+  "serveKernelEndpoints",
 ] as const;
 
 /**

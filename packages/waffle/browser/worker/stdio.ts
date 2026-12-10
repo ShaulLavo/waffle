@@ -10,6 +10,7 @@ import type { WorkerProcessTransport } from "../../proc/worker-client.js";
 import { guardedStream } from "../guarded-stream.js";
 import {
   attachTerminalOutput,
+  type TerminalOutputConnection,
   hostTerminalStream,
   type TerminalOutputWriter,
   type TerminalOutputWriterOptions,
@@ -27,10 +28,10 @@ export function ownedStreams(stdio: WorkerExecutor["stdio"]): Stream[] {
 }
 
 export function hostOutputWriter(
-  buffer: SharedArrayBuffer | undefined,
+  connection: TerminalOutputConnection | undefined,
   options: TerminalOutputWriterOptions,
 ): TerminalOutputWriter | undefined {
-  return buffer ? attachTerminalOutput(buffer, options) : undefined;
+  return connection ? attachTerminalOutput(connection, options) : undefined;
 }
 
 export function initialStdio(

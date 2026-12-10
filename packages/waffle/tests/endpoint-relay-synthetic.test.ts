@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { EINVAL, ENOTSUP } from "../core/control/errno.js";
+import { EBADF, EINVAL, ENOTSUP } from "../core/control/errno.js";
 import {
   RIGHT_FD_FILESTAT_GET,
   RIGHT_FD_READ,
@@ -26,6 +26,7 @@ import {
 } from "./fixtures/relay-lane-ops.js";
 import {
   blockedWindow,
+  CURSOR_ROOT,
   eventually,
   openPath,
   readText,
@@ -233,6 +234,71 @@ test(
       expect(await b.run<ProcessAttempt>(RelayLaneOp.EXEC, fd)).toEqual(refused);
       expect(a.call("fd_close", fd)).toBe(0);
       expect((await b.run<ProcessAttempt>(RelayLaneOp.SPAWN, fd)).errno).toBe(0);
+    });
+  },
+  TEST_CAP_MS,
+);
+
+/** Spin without yielding, so the kernel is mid-way through B's operation when A closes. */
+function spin(microseconds: number): void {
+  const until = performance.now() + microseconds / 1000;
+  while (performance.now() < until) {
+    // Hold the thread.
+  }
+}
+
+// Each window lands A's last close at a different point of B's first operation: before the kernel
+// loads its cursor relay, while it loads, while it asks the page, or after.
+for (const microseconds of [0, 150, 300, 600]) {
+  test(
+    `A's last close racing B's first cursor operation (${microseconds} µs in) settles it`,
+    async () => {
+      await withRelayLanes(async ({ a, b, cursors, sharedFs, identity }) => {
+        const fd = openPath(a, etc(SyntheticFile.HOSTS), SYNTHETIC_RIGHTS);
+        const reply = b.run<ReadResult>(RelayLaneOp.READ, fd, { count: 4 });
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        spin(microseconds);
+        expect(a.call("fd_close", fd)).toBe(0);
+        expect([0, EBADF]).toContain((await reply).errno);
+        await eventually(() => cursors.size, 0);
+        await sharedFs.host.getProcessContext(identity.pid);
+        expect(cursors.unserved).toBe(0);
+      });
+    },
+    TEST_CAP_MS,
+  );
+}
+
+test(
+  "a close while B waits for A's post fails B's operation, and the late post is dropped",
+  async () => {
+    await withRelayLanes(async ({ a, b, cursors, releasedCursors, holdCursorPosts }) => {
+      const deliver = holdCursorPosts();
+      const fd = openPath(a, etc(SyntheticFile.HOSTS), SYNTHETIC_RIGHTS);
+      const reply = b.run<ReadResult>(RelayLaneOp.READ, fd, { count: 4 });
+      await blockedWindow();
+      expect(a.call("fd_close", fd)).toBe(0);
+      expect((await reply).errno).toBe(EBADF);
+      await eventually(() => releasedCursors.length, 1);
+      expect(cursors.unserved).toBe(1);
+      deliver();
+      expect(cursors.size).toBe(0);
+      expect(cursors.unserved).toBe(0);
+    });
+  },
+  TEST_CAP_MS,
+);
+
+test(
+  "B's first operation after A's root retired with the cell fails at once",
+  async () => {
+    await withRelayLanes(async ({ a, b, cursors, releasedCursors }) => {
+      const fd = openPath(a, etc(SyntheticFile.HOSTS), SYNTHETIC_RIGHTS);
+      cursors.rootRetired(CURSOR_ROOT);
+      expect((await b.run<ReadResult>(RelayLaneOp.READ, fd, { count: 4 })).errno).toBe(EBADF);
+      expect(a.call("fd_close", fd)).toBe(0);
+      await eventually(() => releasedCursors.length, 1);
+      expect(cursors.unserved).toBe(0);
     });
   },
   TEST_CAP_MS,

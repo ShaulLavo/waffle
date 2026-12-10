@@ -109,6 +109,8 @@ export interface ProcessOwnerHostOptions {
   rootLive(rootPid: number): boolean;
   /** A synthetic file's offset cell a guest of root `rootPid` posted for the kernel to relay. */
   postCursor?(rootPid: number, cursorId: unknown, cell: unknown): void;
+  /** The kernel refused the slot cursor `cursorId` was posted for. */
+  withdrawCursor?(cursorId: unknown): void;
   /** The image's `settlePorts` step, before its attachment port's page end closes. */
   settlePorts?(key: number): void;
   /** The owner refused request `id` on image `key` (evicts stale precommit targets). */
@@ -316,6 +318,7 @@ export class ProcessOwnerHost {
       attachPipe: (handle, rootPid) => options.attachPipe(handle, rootPid),
       rootLive: (rootPid) => options.rootLive(rootPid),
       postCursor: (rootPid, cursorId, cell) => options.postCursor?.(rootPid, cursorId, cell),
+      withdrawCursor: (cursorId) => options.withdrawCursor?.(cursorId),
       forward: (image, seq, disposition) => this.forwardNotice(image, seq, disposition),
       announced: (key) => this.lanes.get(key)?.announced() ?? 0,
       attached: (key) => this.lanes.get(key)?.attached() ?? 0,

@@ -11,7 +11,7 @@ import type { ProcessIdentityAllocator } from "../../proc/identity.js";
 import type { ProcessAdmissionObserver } from "../../proc/admission.js";
 import type { ProcessObservationTransfer } from "../../proc/observation.js";
 import type { ExecutableRegistry } from "../../proc/registry.js";
-import type { PipeRingServer } from "../../vfs/worker/host-client.js";
+import type { KernelEndpointServer } from "../../vfs/worker/host-client.js";
 import type { ProcessTable } from "../../proc/table.js";
 import type {
   ChildExitEvent,
@@ -165,7 +165,7 @@ export interface ProcessFilesystem {
    * process's last close of each end. `server.unmap` follows every map once the kernel lets go of
    * the pipe or is proven stopped.
    */
-  servePipeRings(server: PipeRingServer): Promise<void>;
+  serveKernelEndpoints(server: KernelEndpointServer): Promise<void>;
   sweep?(): void;
 }
 export interface ProcessController {

@@ -342,6 +342,14 @@ A short count keeps the rest buffered and holds the writer until `outputDrained(
 call to `outputDrained` from inside `tryOutput` joins the delivery already running; the count
 that `tryOutput` returns decides it, so it cannot loop.
 
+Each Worker writes its own buffer, and the page keeps their writes in order: each record takes
+the next value of one 32-bit word every Worker of the root maps, and the page delivers the
+records published below that word's current value, oldest first. A write that returned before
+another began comes out first, so a thread's output precedes what its joiner prints after it.
+Writes in progress at once may come out in either order, and a Worker that stopped mid-write
+leaves a number the page passes over rather than waits for. A record the destination took only
+part of holds back every later record until `outputDrained`.
+
 Accepted bytes belong to the root's terminal, not to the process that wrote them. All writers
 under one root share one 64 KiB budget, headers included. A writer stores bytes only with
 credit the page granted it, and asks for more when it runs out; idle writers give unused
