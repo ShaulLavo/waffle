@@ -54,6 +54,7 @@ import {
   signalDisposition,
   SignalMaskHow,
   takeSignalWithInfo,
+  SignalClaim,
 } from "../proc/signals.js";
 import { ProcessErrno, Signal, WaitIdOptions, WaitIdType } from "../proc/types.js";
 import { WorkerProcessClient } from "../proc/worker-client.js";
@@ -771,6 +772,7 @@ describe("S2a: SIGCHLD, zero-window auto-reap, startup receipts, and canonical w
     const doorbell = new SharedArrayBuffer(OWNER_DOORBELL_BYTES);
     const fault = new SharedArrayBuffer(4);
     const client = new WorkerProcessClient({
+      signalClaim: SignalClaim.MAIN,
       transport: env.root,
       descriptors: new DescriptorTable(),
       codec: {

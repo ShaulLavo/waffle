@@ -23,6 +23,7 @@ import type { ProcessContext, ProcessHandle } from "../proc/types.js";
 import { isolatedProcess } from "./fixtures/isolated-process.js";
 import { OutcomeCell } from "../proc/outcome.js";
 import { createOwnerCommits, createOwnerHarness } from "./owner-harness.js";
+import { SignalClaim } from "../proc/signals.js";
 
 const isolated = await isolatedProcess();
 const Atomics = isolated.atomics;
@@ -260,6 +261,7 @@ async function fixture(
     const descriptors = new DescriptorTable();
     cleanups.push(() => descriptors.dispose());
     return new WorkerProcessClient({
+      signalClaim: SignalClaim.MAIN,
       transport: value,
       descriptors,
       codec,
@@ -356,6 +358,7 @@ test("spawned pipe writers survive parent exit before the child worker starts", 
     writeFd = rootDescriptors.open(writer, 1n, 1n);
   const codec = createWorkerPipeCodec();
   const root = new WorkerProcessClient({
+    signalClaim: SignalClaim.MAIN,
     transport,
     descriptors: rootDescriptors,
     codec,
@@ -373,6 +376,7 @@ test("spawned pipe writers survive parent exit before the child worker starts", 
     const leaderDescriptors = new DescriptorTable();
     try {
       const leader = new WorkerProcessClient({
+        signalClaim: SignalClaim.MAIN,
         transport: leaderTransport,
         descriptors: leaderDescriptors,
         codec,
@@ -706,6 +710,7 @@ test("broker import and staged release failures finish admission with typed outc
   broker.adoptRoot(transport);
   const owner = createOwnerHarness({ broker, root: transport });
   const client = new WorkerProcessClient({
+    signalClaim: SignalClaim.MAIN,
     transport,
     descriptors,
     codec: fakeCodec().codec,
@@ -914,7 +919,11 @@ test("replayed and forged owner requests cannot replace the first child", async 
   const f = await fixture();
   const { fd, counts } = f.source(f.root.options.descriptors);
   const channel = f.channel(f.transport);
-  const client = new WorkerProcessClient({ ...f.root.options, processOwner: channel });
+  const client = new WorkerProcessClient({
+    signalClaim: SignalClaim.MAIN,
+    ...f.root.options,
+    processOwner: channel,
+  });
   const pid = client.spawn(1, request({ fds: [{ child: 1, parent: fd }] }));
   f.root.options.descriptors.close(fd);
   await f.flush();
@@ -2209,6 +2218,7 @@ test("a parent that dies while its spawn is described reserves nothing and keeps
   const failure = new Error("source revoked during export");
   let posted = 0;
   const client = new WorkerProcessClient({
+    signalClaim: SignalClaim.MAIN,
     transport,
     descriptors,
     codec: {
@@ -2576,6 +2586,7 @@ for (const [error, name, code] of [
     broker.adoptRoot(transport);
     const owner = createOwnerHarness({ broker, root: transport });
     const client = new WorkerProcessClient({
+      signalClaim: SignalClaim.MAIN,
       transport,
       descriptors,
       codec,
@@ -2643,6 +2654,7 @@ for (const phase of ["before disposal", "after disposal", "failed fence"] as con
     broker.adoptRoot(transport);
     const owner = createOwnerHarness({ broker, root: transport });
     const client = new WorkerProcessClient({
+      signalClaim: SignalClaim.MAIN,
       transport,
       descriptors,
       codec,

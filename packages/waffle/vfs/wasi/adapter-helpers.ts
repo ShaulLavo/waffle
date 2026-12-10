@@ -227,9 +227,10 @@ export class ScopedCache<V> {
 
 export function encodeIntentOpenFlags(
   access: OpenOptions["access"],
-  intent?: Pick<RetainIntent, "append" | "sync" | "nonblock">,
+  intent?: Pick<RetainIntent, "append" | "sync" | "nonblock" | "truncate">,
 ): number {
   let flags = openAccessFlags(access);
+  if (intent?.truncate) flags |= OpenFlagBit.TRUNCATE;
   if (intent?.append) flags |= OpenFlagBit.APPEND;
   if (intent?.sync) flags |= OpenFlagBit.SYNC;
   if (intent?.nonblock) flags |= OpenFlagBit.NONBLOCK;
@@ -245,6 +246,8 @@ export interface RelativeOpenOptions {
   readonly append?: boolean;
   readonly sync?: boolean;
   readonly nonblock?: boolean;
+  /** `O_TRUNC`: the kernel empties a regular file and leaves any other kind untouched. */
+  readonly truncate?: boolean;
   /** Reopen the directory descriptor's own inode (`O_EMPTY_PATH`); the path is empty. */
   readonly emptyPath?: boolean;
   /** A lookup base only the adapter holds: allocated in the runtime band (`OpenFlagBit.RUNTIME`). */

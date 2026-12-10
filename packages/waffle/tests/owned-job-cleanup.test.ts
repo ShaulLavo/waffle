@@ -16,7 +16,12 @@ import {
   TaggedCells,
   type CellValidity,
 } from "../proc/control.js";
-import { SIGNAL_PENDING, requestSignal, setSignalDisposition } from "../proc/signals.js";
+import {
+  SIGNAL_PENDING,
+  requestSignal,
+  setSignalDisposition,
+  SignalClaim,
+} from "../proc/signals.js";
 import { OutcomeCell, claimOutcome, readOutcome } from "../proc/outcome.js";
 import { checkedJobLifetime, type JobLifetime, type SpawnRequest } from "../proc/types.js";
 import { WorkerProcessBroker } from "../proc/worker-broker.js";
@@ -251,6 +256,7 @@ function sharedFixture(
     const descriptors = new DescriptorTable();
     cleanups.push(() => descriptors.dispose());
     return new WorkerProcessClient({
+      signalClaim: SignalClaim.MAIN,
       transport: value,
       descriptors,
       codec,

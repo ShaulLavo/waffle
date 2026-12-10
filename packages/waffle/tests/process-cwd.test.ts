@@ -17,6 +17,7 @@ import {
   type WorkerProcessTransport,
 } from "../proc/worker-client.js";
 import { noRootRecord } from "./fixtures/unused-process-filesystem.js";
+import { SignalClaim } from "../proc/signals.js";
 
 const cleanups: (() => void | Promise<void>)[] = [];
 afterEach(async () => {
@@ -138,6 +139,7 @@ test("shared worker root and spawned child retain their own cwd through broker a
   const owner = createOwnerHarness({ broker, root: transport });
   cleanups.push(() => owner.dispose());
   const client = new WorkerProcessClient({
+    signalClaim: SignalClaim.MAIN,
     transport,
     descriptors,
     codec,

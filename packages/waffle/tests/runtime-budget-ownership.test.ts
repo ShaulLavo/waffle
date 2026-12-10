@@ -450,6 +450,7 @@ function inheritedBackingScript(program: string, body: string): string {
     import {allocateSharedControl} from ${url("../memory/control.ts")};
     import {bytes,declareSharedMemoryPlatform} from ${url("../memory/index.ts")};
     import {createWorkerProcessTransport,WorkerProcessClient} from ${url("../proc/worker-client.ts")};
+    import {SignalClaim} from ${url("../proc/signals.ts")};
     import {createRuntime} from ${url("../runtime.ts")};
     import {collectGarbage} from ${url("./collect-garbage.ts")};
     let broker;
@@ -482,6 +483,7 @@ function inheritedBackingScript(program: string, body: string): string {
         Atomics.store(new Int32Array(probe),0,42);
         const id=values.get(probe).id;
         const client=new WorkerProcessClient({
+          signalClaim:SignalClaim.MAIN,
           transport:root,
           descriptors,
           processOwner:service.processOwner(root.pid),

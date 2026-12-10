@@ -15,12 +15,12 @@ import {
   typedArrayByteOffset,
 } from "../intrinsics.ts";
 import {
+  claimedSignalPending,
   isJobStopped,
-  processKillPending,
   publishSignal,
   SIGNAL_BLOCKED,
+  type SignalClaim,
   SignalDisposition,
-  signalPending,
   type SignalTransport,
 } from "../signals.js";
 import { Signal } from "../types.js";
@@ -64,24 +64,9 @@ export function workerProcessTtyTable(transport: WorkerProcessTransport): Shared
   return buffer;
 }
 
-/**
- * Which signals end a blocked terminal wait on a lane, fixed when the lane's transport is built.
- */
-export const TtySignalClaim = {
-  /** The process's main thread: a pending catchable signal interrupts the wait with `EINTR`. */
-  MAIN: "main",
-  /**
-   * Another thread of the process, which takes no catchable signal: only process-wide work (a
-   * kill, a stop and its continue, an exec's quiesce) ends or parks the wait, and a pending
-   * catchable signal stays for the main thread.
-   */
-  PROCESS_WIDE: "process-wide",
-} as const;
-export type TtySignalClaim = (typeof TtySignalClaim)[keyof typeof TtySignalClaim];
-
 export interface OwnerTtyLaneContext {
   readonly owner: WorkerProcessOwner;
-  readonly signalClaim: TtySignalClaim;
+  readonly signalClaim: SignalClaim;
   readonly lane: TtyRequestLane;
   readonly admission: ControlCells;
   readonly generation: number;
@@ -123,8 +108,7 @@ function resolveSignals(signals: OwnerTtyLaneContext["signals"]): SignalTranspor
 
 /** Whether a signal this lane observes interrupts its wait (`OwnerTtyLaneContext.signalClaim`). */
 function interruptPending(ctx: OwnerTtyLaneContext, signals: SignalTransport): boolean {
-  if (ctx.signalClaim === TtySignalClaim.MAIN) return signalPending(signals);
-  return processKillPending(signals);
+  return claimedSignalPending(ctx.signalClaim, signals);
 }
 
 function parkAndCheckInterrupt(ctx: OwnerTtyLaneContext): void {
@@ -276,15 +260,20 @@ function createWorkerTtyClientTransport(
   );
 }
 
+/** An image's process-owner channel and the signal claim its terminal waits take. */
+export interface ClaimedProcessOwner {
+  readonly channel: WorkerProcessOwner;
+  readonly signalClaim: SignalClaim;
+}
+
 export function bindWorkerTtyTransport(
   transport: WorkerProcessTransport,
-  owner: WorkerProcessOwner | undefined,
+  claimed: ClaimedProcessOwner | undefined,
   getLane: () => TtyRequestLane | undefined,
   admission: ControlCells,
   wake: Int32Array,
   getSignals: () => SignalTransport,
   checkAlive: () => void,
-  signalClaim: TtySignalClaim,
   allocateShared?: (bytes: number) => SharedArrayBuffer,
   parkIfStopped?: () => void,
   physicalSignals?: SignalTransport,
@@ -295,11 +284,11 @@ export function bindWorkerTtyTransport(
     workerProcessTtyTable(transport),
     () => {
       const lane = getLane();
-      if (!owner || !lane)
+      if (!claimed || !lane)
         throw new ProcessError(ProcessErrno.NOTSUP, "process has no process owner");
       return {
-        owner,
-        signalClaim,
+        owner: claimed.channel,
+        signalClaim: claimed.signalClaim,
         lane,
         admission,
         generation: transport.generation,

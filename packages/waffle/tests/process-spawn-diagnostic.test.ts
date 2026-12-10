@@ -25,6 +25,7 @@ import { createOwnerHarness } from "./owner-harness.js";
 import { spawnDiagnosticGuest, spawnDiagnosticSource } from "./fixtures/spawn-diagnostic-guest.ts";
 import { InterruptModuleCache } from "../interrupt/loader.ts";
 import { isolatedProcess } from "./fixtures/isolated-process.ts";
+import { SignalClaim } from "../proc/signals.js";
 
 const request = { executable: "fixture", argv: [], env: {}, cwd: "/", job: -1, fds: [] };
 const bytes = new TextEncoder().encode(JSON.stringify(request));
@@ -348,6 +349,7 @@ test("broker admission failures reach a blocked guest through shared storage wit
   try {
     const channel = await owner.ready();
     const parent = new WorkerProcessClient({
+      signalClaim: SignalClaim.MAIN,
       transport: root,
       descriptors,
       codec,

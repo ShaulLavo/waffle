@@ -22,7 +22,7 @@ import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { captureProcessObserver } from "../proc/observation.js";
 import { readOutcome, claimOutcome } from "../proc/outcome.js";
 import { ExecutableRegistry } from "../proc/registry.js";
-import { setSignalDisposition, takeSignal } from "../proc/signals.js";
+import { setSignalDisposition, takeSignal, SignalClaim } from "../proc/signals.js";
 import { ProcessTable } from "../proc/table.js";
 import { ProcessError, ProcessErrno, type ProcessContext } from "../proc/types.js";
 import {
@@ -92,6 +92,7 @@ async function fixture() {
     const descriptors = new DescriptorTable();
     descriptorTables.push(descriptors);
     return new WorkerProcessClient({
+      signalClaim: SignalClaim.MAIN,
       transport,
       descriptors,
       codec: {

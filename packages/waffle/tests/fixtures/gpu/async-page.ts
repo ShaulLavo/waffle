@@ -9,6 +9,7 @@ import {
   type WorkerProcessMessage,
 } from "../../../proc/worker-client.js";
 import { createWorkerPipeCodec } from "../../../proc/worker-pipes.js";
+import { SignalClaim } from "../../../proc/signals.js";
 
 type Run = {
   pid: number;
@@ -65,6 +66,7 @@ export async function openAsync() {
   rootPid = root.pid;
   await service.adoptRuntimeRoot(root, { memory: [], stop: () => descriptors.dispose() });
   client = new WorkerProcessClient({
+    signalClaim: SignalClaim.MAIN,
     transport: root,
     descriptors,
     codec: createWorkerPipeCodec(),

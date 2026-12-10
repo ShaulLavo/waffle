@@ -54,6 +54,7 @@ import {
   SIGNAL_PENDING,
   SignalDisposition,
   SignalMaskHow,
+  SignalClaim,
 } from "../proc/signals.js";
 import { allocateTtyTable, TTY_JOB_CONTROL_RETRY, TtyIoctl } from "../proc/tty/table.js";
 import { decodeTtyEndpointReply } from "../proc/tty/endpoint.js";
@@ -180,6 +181,7 @@ function setupDirectOwner() {
     const descriptors = new DescriptorTable();
     cleanup.push(() => descriptors.dispose());
     const client = new WorkerProcessClient({
+      signalClaim: SignalClaim.MAIN,
       transport,
       descriptors,
       codec: testCodec,

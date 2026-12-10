@@ -189,11 +189,14 @@ and window size behave as in the lane that opened it, and `fstat` of one opened 
 names that device. A blocked read ends when the process does. A thread other than the main one
 takes no catchable signal: its blocked read keeps waiting through one, which stays pending for the
 main thread, and only a fatal signal, a stop or a continue reaches its wait. A handled continue
-wakes it to wait again rather than failing it with `EINTR`. The process's last slot of the endpoint decides when the hold goes. The lane that closes
-that slot releases it when it installed it; otherwise, or when that lane goes before reading its
-close reply, the kernel tells the page, which hands the release to the owner. The epoch's end
-releases every hold it kept, so a release that arrives after it does nothing. An exec moves the
-holds of the endpoints it carries to its successor. Exec and spawn refuse a relayed synthetic file or terminal with `ENOTSUP`.
+wakes it to wait again rather than failing it with `EINTR`. In a background job it counts SIGTTIN
+and SIGTTOU as blocked, as a Linux thread that blocks them does: its read of the controlling
+terminal fails with `EIO` and its write goes through. The process's last slot of the endpoint
+decides when the hold goes. The lane that closes that slot releases it when it installed it;
+otherwise, or when that lane goes before reading its close reply, the kernel tells the page,
+which hands the release to the owner. The epoch's end releases every hold it kept, so a release
+that arrives after it does nothing. An exec moves the holds of the endpoints it carries to its
+successor. Exec and spawn refuse a relayed synthetic file or terminal with `ENOTSUP`.
 
 If the kernel cannot release a reference it holds, because the page no longer serves the pipe or
 the relay failed to load, the page reports it as a runtime error. A lost filesystem kernel ends
@@ -284,7 +287,10 @@ read-only, and no request a guest can send changes another process's record or i
 An embedder that runs its own guest as a root names that program with
 `adoptRuntimeRoot(transport, { program: { executable, argv } })`. The children the root forks
 then show that name and argv until they exec. A root that runs no guest of its own, such as a
-command root, names none.
+command root, names none. `executable` must be a string and `argv` an array of strings, none
+holding a NUL byte; otherwise the adoption fails with `EINVAL` before anything is admitted. The
+name takes effect only when the adoption completes, so a failed adoption leaves no name behind, and
+a process that already runs a program keeps its own.
 
 `cmdline` keeps at most 4,096 bytes, as Linux did before 4.2. A longer argv is cut there, so
 `ps` shows the first 4,096 bytes and `pgrep -f` cannot match text past that point. The program

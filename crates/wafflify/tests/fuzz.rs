@@ -1,11 +1,11 @@
 //! The fuzz sweep (S4 §7 G3) through the fork transform: every generated program round-trips on
-//! both resume paths, and the levers rotate across cases.
+//! both resume paths, and the option sets (levers, whole and split copies) rotate across cases.
 
 mod oracle;
 mod sweep;
 
 use sweep::{Applied, Pass, Sweep};
-use wafflify::{TransformError, TransformOptions, transform};
+use wafflify::{TransformError, transform};
 
 const DEFAULT_CASES: u64 = 1000;
 
@@ -13,9 +13,9 @@ struct Transform;
 
 impl Pass for Transform {
     fn apply(&self, wasm: &[u8], case: u64) -> Result<Applied, String> {
-        let levers = oracle::all_levers();
-        let levers = levers[(case % levers.len() as u64) as usize];
-        match transform(wasm, &TransformOptions { levers }) {
+        let options = oracle::all_options();
+        let options = options[(case % options.len() as u64) as usize];
+        match transform(wasm, &options) {
             Ok(output) => Ok(Applied::Output(output.bytes)),
             Err(TransformError::Rejected { rejections, .. }) => Ok(Applied::Rejected(
                 rejections
@@ -23,7 +23,7 @@ impl Pass for Transform {
                     .map(|rejection| rejection.rule.name())
                     .collect(),
             )),
-            Err(error) => Err(format!("{levers:?}: {error}")),
+            Err(error) => Err(format!("{options:?}: {error}")),
         }
     }
 }

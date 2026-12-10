@@ -182,6 +182,7 @@ try {
     url("proc/worker-client.ts")
   );
   const { DescriptorTable } = await import(url("core/descriptors.ts"));
+  const { SignalClaim } = await import(url("proc/signals.ts"));
   const rootTransport = createWorkerProcessTransport({
     pid: active.identities.pid(),
     job: active.identities.job(),
@@ -196,6 +197,7 @@ try {
   const service = await active.processes();
   await service.adoptRuntimeRoot(rootTransport, { memory: [] });
   const client = new WorkerProcessClient({
+    signalClaim: SignalClaim.MAIN,
     transport: rootTransport,
     descriptors,
     codec: { export: unused, import: unused, discard: unused },

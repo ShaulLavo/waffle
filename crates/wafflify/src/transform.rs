@@ -14,7 +14,7 @@
 use crate::abi;
 use crate::admit::{Admission, Rejection, Rule, Side};
 use crate::closure::{Closure, Refinement};
-use crate::emit::{self, Copies, Remap};
+use crate::emit::{self, Copies, Remap, Rewind};
 use crate::ir;
 use crate::liveness::SolveBudget;
 use crate::module::{self, Module, ScanError};
@@ -39,9 +39,33 @@ use wasmparser::{
 /// The custom section that carries branch hints; the pass replaces any the input has.
 const BRANCH_HINT_SECTION: &str = "metadata.code.branch_hint";
 
-#[derive(Clone, Copy, Debug, Default)]
+/// The largest function body, in encoded bytes, that JavaScriptCore compiles with its optimizing
+/// tier (`maximumOMGCandidateCost`). A larger body runs unoptimized in Safari for the life of the
+/// page.
+pub const OPTIMIZING_TIER_MAX_BODY_BYTES: u32 = 100_000;
+
+/// The default split threshold: a rewind copy whose emitted body is over this many bytes is split
+/// into a restore prologue and a resume body. It sits under
+/// [`OPTIMIZING_TIER_MAX_BODY_BYTES`] with a margin for engines that measure a body a little
+/// differently.
+pub const SPLIT_COPIES_ABOVE: u32 = 96_000;
+
+#[derive(Clone, Copy, Debug)]
 pub struct TransformOptions {
     pub levers: Levers,
+    /// Split every rewind copy whose emitted body is over this many bytes into a restore
+    /// prologue, in the copy's slot, and a resume body that takes the frame's locals as
+    /// parameters. Zero splits every copy.
+    pub split_copies_above: u32,
+}
+
+impl Default for TransformOptions {
+    fn default() -> Self {
+        TransformOptions {
+            levers: Levers::default(),
+            split_copies_above: SPLIT_COPIES_ABOVE,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -162,6 +186,15 @@ pub struct TransformStats {
     pub copy_base: u32,
     pub copy_count: u32,
     pub copy_table: Option<u32>,
+    /// Split copies: how many there are, the first resume body's function index (resume bodies
+    /// follow every other function) and the resume bodies' encoded bytes.
+    pub split_copies: u32,
+    pub resume_base: u32,
+    pub resume_bytes: usize,
+    /// The largest body on the rewind path (a copy, a restore prologue or a resume body), and how
+    /// many such bodies are over [`OPTIMIZING_TIER_MAX_BODY_BYTES`].
+    pub largest_rewind_body_bytes: usize,
+    pub rewind_bodies_over_cutoff: u32,
 }
 
 pub struct Transformed {
@@ -303,8 +336,23 @@ struct Code {
     section: CodeSection,
     /// Rewind copies with their type indices, by ordinal.
     copies: Vec<(u32, Function)>,
+    /// Resume bodies with their type indices, from `stats.resume_base`.
+    resumes: Vec<(u32, Function)>,
+    /// The input function of each resume body, in order.
+    resumed: Vec<u32>,
     hints: BranchHints,
     stats: TransformStats,
+}
+
+/// Split copies while emission runs: each prologue waits for its resume body's index, which
+/// follows every function the pass generates.
+#[derive(Default)]
+struct Splits {
+    /// The prologue and its slot in the copies.
+    prologues: Vec<(usize, emit::Prologue)>,
+    /// The resume body's type, body and hints.
+    resumes: Vec<(u32, Function, Vec<BranchHint>)>,
+    resumed: Vec<u32>,
 }
 
 /// A pass bug while emitting one function's code, worded like admission's rejections.
@@ -322,12 +370,14 @@ fn emit_code(
     remap: &mut Remap,
     copies: &Copies,
     admission: &mut Admission,
+    split_above: u32,
 ) -> Result<Code, TransformError> {
     let budget = &mut SolveBudget::default();
     let mut section = CodeSection::new();
     let mut hints = BranchHints::new();
     let mut copy_bodies: Vec<(u32, Function)> = Vec::new();
     let mut copy_hints: Vec<(u32, Vec<BranchHint>)> = Vec::new();
+    let mut splits = Splits::default();
     let mut stats = TransformStats {
         closure_functions: closure.len(),
         ..TransformStats::default()
@@ -354,7 +404,8 @@ fn emit_code(
         )?;
         allocations = returned;
         let emitted = if admission.is_admitted() {
-            emit::function(&ir, shared, remap, copies, copies.ordinal[&function])
+            let ordinal = copies.ordinal[&function];
+            emit::function(&ir, shared, remap, copies, ordinal, split_above)
                 .map_err(|error| emit_error(module, function, error))?
         } else {
             None
@@ -365,10 +416,23 @@ fn emit_code(
             copy_bodies.push((ty, unreachable_body()));
             continue;
         };
-        stats.copy_body_bytes += emitted.copy.byte_len();
-        stats.branch_hints += emitted.copy_hints.len() as u32;
-        copy_hints.push((copies.base + copies.ordinal[&function], emitted.copy_hints));
-        copy_bodies.push((ty, emitted.copy));
+        match emitted.rewind {
+            Rewind::Whole(copy, hints) => {
+                stats.copy_body_bytes += copy.byte_len();
+                stats.branch_hints += hints.len() as u32;
+                copy_hints.push((copies.base + copies.ordinal[&function], hints));
+                copy_bodies.push((ty, copy));
+            }
+            Rewind::Split(split) => {
+                let resume_type = shared.types.index(&split.params, &ir.results)?;
+                splits.prologues.push((copy_bodies.len(), split.prologue));
+                splits
+                    .resumes
+                    .push((resume_type, split.resume, split.hints));
+                splits.resumed.push(function);
+                copy_bodies.push((ty, unreachable_body()));
+            }
+        }
         let record = runtime::record_bytes(&emitted.layout)?;
         if record > runtime::MAX_RECORD_BYTES {
             let detail = format!("a {record}-byte record");
@@ -391,15 +455,61 @@ fn emit_code(
         section.function(&emitted.function);
         hints.function_hints(remap.function(function), emitted.hints);
     }
+    // Every layout exists by now, so the resume bodies' indices are known.
+    let resume_base = shared.functions.layouts + 2 * shared.layouts.len() as u32;
+    let resumed = core::mem::take(&mut splits.resumed);
+    let resumes = place_resumes(
+        splits,
+        resume_base,
+        &mut copy_bodies,
+        &mut copy_hints,
+        &mut stats,
+    );
     for (index, function_hints) in copy_hints {
         hints.function_hints(index, function_hints);
     }
     Ok(Code {
         section,
         copies: copy_bodies,
+        resumes,
+        resumed,
         hints,
         stats,
     })
+}
+
+/// Places the resume bodies from `resume_base`, after every other function: finishes each
+/// prologue's call into its copy slot and returns the resume bodies with their type indices.
+fn place_resumes(
+    splits: Splits,
+    resume_base: u32,
+    copy_bodies: &mut [(u32, Function)],
+    copy_hints: &mut Vec<(u32, Vec<BranchHint>)>,
+    stats: &mut TransformStats,
+) -> Vec<(u32, Function)> {
+    for (index, (slot, prologue)) in (resume_base..).zip(splits.prologues) {
+        let prologue = prologue.finish(index);
+        stats.copy_body_bytes += prologue.byte_len();
+        copy_bodies[slot].1 = prologue;
+    }
+    let mut resumes = Vec::new();
+    for (index, (ty, body, hints)) in (resume_base..).zip(splits.resumes) {
+        stats.resume_bytes += body.byte_len();
+        stats.branch_hints += hints.len() as u32;
+        copy_hints.push((index, hints));
+        resumes.push((ty, body));
+    }
+    stats.split_copies = resumes.len() as u32;
+    stats.resume_base = resume_base;
+    resumes
+}
+
+/// Records one rewind-path body's size against the optimizing tier's cutoff.
+fn measure_rewind_body(stats: &mut TransformStats, bytes: usize) {
+    stats.largest_rewind_body_bytes = stats.largest_rewind_body_bytes.max(bytes);
+    if bytes > OPTIMIZING_TIER_MAX_BODY_BYTES as usize {
+        stats.rewind_bodies_over_cutoff += 1;
+    }
 }
 
 /// The copy of a closure function that has no live site: it is never on a captured stack.
@@ -445,6 +555,7 @@ fn generate(
     shared: &mut Shared,
     root: (u32, u32, Option<u32>),
     copies: Vec<(u32, Function)>,
+    resumes: Vec<(u32, Function)>,
     saved_globals: &[(u32, ValType)],
     stats: &mut TransformStats,
 ) -> Result<Generated, RuntimeError> {
@@ -455,7 +566,9 @@ fn generate(
     };
     let (root_input, root_output, root_copy) = root;
     for (ty, body) in copies {
-        stats.copy_bytes += generated.push(ty, body);
+        let bytes = generated.push(ty, body);
+        stats.copy_bytes += bytes;
+        measure_rewind_body(stats, bytes);
     }
     let (params, results) = ir::callee_signature(module, module::Callee::Direct(root_input));
     let root_type = module.function_types[root_input as usize];
@@ -521,6 +634,10 @@ fn generate(
         stats.layout_helper_bytes += generated.push(restore, restore_body);
     }
     stats.layouts = layouts.len() as u32;
+    for (ty, body) in resumes {
+        let bytes = generated.push(ty, body);
+        measure_rewind_body(stats, bytes);
+    }
     Ok(generated)
 }
 
@@ -556,6 +673,7 @@ pub fn transform(bytes: &[u8], options: &TransformOptions) -> Result<Transformed
         &mut remap,
         &copies,
         &mut admission,
+        options.split_copies_above,
     )?;
     let globals_image: Vec<ValType> = facts.saved_globals.iter().map(|(_, ty)| *ty).collect();
     let image_bytes = runtime::record_bytes(&globals_image)?;
@@ -579,6 +697,7 @@ pub fn transform(bytes: &[u8], options: &TransformOptions) -> Result<Transformed
                 .map(|ordinal| copies.base + ordinal),
         ),
         core::mem::take(&mut code.copies),
+        core::mem::take(&mut code.resumes),
         &facts.saved_globals,
         &mut code.stats,
     )?;
@@ -592,6 +711,7 @@ pub fn transform(bytes: &[u8], options: &TransformOptions) -> Result<Transformed
         remap,
         generated: &generated,
         copies: &copies,
+        resumed: (code.stats.resume_base, &code.resumed),
         copies_table: code.stats.indirect_sites > 0,
         root: functions.root,
         out: wasm_encoder::Module::new(),
@@ -676,6 +796,8 @@ struct Writer<'w, 'a> {
     remap: Remap,
     generated: &'w Generated,
     copies: &'w Copies,
+    /// The first resume body's index, and the input function of each resume body.
+    resumed: (u32, &'w [u32]),
     /// Whether any copy rewinds through an indirect site, so the copies table is written.
     copies_table: bool,
     root: u32,
@@ -969,6 +1091,12 @@ impl Writer<'_, '_> {
             if let Some(name) = self.module.names.get(function) {
                 let copy = format!("{name}{}", runtime::REWIND_COPY_SUFFIX);
                 functions.push((self.copies.base + ordinal, copy));
+            }
+        }
+        let (resume_base, resumed) = self.resumed;
+        for (index, function) in (resume_base..).zip(resumed) {
+            if let Some(name) = self.module.names.get(function) {
+                functions.push((index, format!("{name}{}", runtime::RESUME_BODY_SUFFIX)));
             }
         }
         for layout in 0..self.shared.layouts.len() as u32 {

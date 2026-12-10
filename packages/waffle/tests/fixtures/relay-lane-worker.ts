@@ -262,7 +262,7 @@ async function start(data: Start): Promise<void> {
   });
   installRuntimeTerminals(lane.wasi.descriptors, output);
   if (data.tty) {
-    tty = ownerTtyTransport(data.tty);
+    tty = ownerTtyTransport(data.tty, { parkOnStop: true });
     installRelayedTerminals(lane.wasi.descriptors, tty);
   }
   await lane.fs.installRelayedEndpoints(lane.wasi.descriptors, {

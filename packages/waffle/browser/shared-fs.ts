@@ -84,7 +84,7 @@ import {
 } from "../vfs/types.js";
 import { consentToRelease, releaseTimeout, timeoutOption } from "../vfs/ownership/takeover.js";
 import { VfsOwnerLostError } from "../vfs/transport/lane-layout.js";
-import type { ImageRecord, ProgramRequest } from "../vfs/kernel/image-record.js";
+import type { ImageRecord } from "../vfs/kernel/image-record.js";
 import { createPageOpfsIo, type PageOpfsIo } from "../vfs/worker/opfs-io-host.js";
 import { VfsWorkerHostClient, type KernelEndpointServer } from "../vfs/worker/host-client.js";
 import {
@@ -888,12 +888,12 @@ export class SharedFilesystem {
   initProcessCwd(
     identity: VfsIdentity,
     cwd: string,
-    program?: ProgramRequest,
+    image?: ImageRecord,
   ): Promise<{ readonly commit: () => Promise<void>; readonly rollback: () => Promise<void> }> {
     if (this.disposed || isVfsIdentityRevoked(identity)) {
       return Promise.reject(new FilesystemError(11, "Filesystem is revoked or disposed"));
     }
-    return initProcessCwdOnHost(this.host, identity, cwd, () => this.disposed, program);
+    return initProcessCwdOnHost(this.host, identity, cwd, () => this.disposed, image);
   }
 
   /**

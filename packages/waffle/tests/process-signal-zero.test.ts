@@ -36,6 +36,7 @@ import { spawnableFilesystem } from "./owner-page-helpers.js";
 import type { ProcessOwnerHost } from "../browser/process-broker/process-owner.js";
 import type { VfsIdentity } from "../vfs/runtime-bridge.js";
 import { noRootRecord } from "./fixtures/unused-process-filesystem.js";
+import { mainImageOwner } from "./fixtures/image-owner.js";
 
 const spawnRequest = (job = 0, overrides: Partial<SpawnRequest> = {}): SpawnRequest => ({
   executable: "fixture",
@@ -112,7 +113,7 @@ function createWorkerClient(
     revokeProcess() {
       onRevoke();
     },
-    ...(processOwner ? { processOwner } : {}),
+    ...mainImageOwner(processOwner),
   });
   const abi = new ProcessABI({
     processIdentity: client.processIdentity,

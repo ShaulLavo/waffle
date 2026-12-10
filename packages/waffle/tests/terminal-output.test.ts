@@ -10,7 +10,7 @@ import {
   type TerminalOutputWriterOptions,
 } from "../browser/terminal-output.js";
 import { BrowserProcessBroker } from "../browser/process-broker.js";
-import { setSignalDisposition, SignalDisposition } from "../proc/signals.js";
+import { setSignalDisposition, SignalDisposition, SignalClaim } from "../proc/signals.js";
 import { createWorkerPipeCodec } from "../proc/worker-pipes.js";
 import {
   createWorkerProcessTransport,
@@ -630,6 +630,7 @@ describe("generic preview1 Worker terminal output", () => {
     descriptors.openAt(1, terminal, 64n, 0n);
     const notices: WorkerProcessMessage[] = [];
     const client = new WorkerProcessClient({
+      signalClaim: SignalClaim.MAIN,
       transport,
       descriptors,
       codec: createRuntimeTerminalCodec({ descriptors, fallback: createWorkerPipeCodec() }),
