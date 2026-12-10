@@ -1,6 +1,6 @@
 import { closeProcess } from "./dispatcher-probes.js";
 import { VfsEngine } from "../../vfs/engine.js";
-import { KernelProcessTable } from "../../vfs/kernel/process-table.js";
+import { FsContextTable } from "../../vfs/kernel/process-table.js";
 import {
   allocateVfsIdentity,
   createIdentityAllocator,
@@ -34,7 +34,7 @@ export async function createWatchKernel() {
   const budget = new TmpfsBudget(64 * 1024 * 1024);
   const engine = new VfsEngine({ tmpfsBudget: budget });
   const supervisor = new LaneSupervisor();
-  const processTable = new KernelProcessTable(engine);
+  const processTable = new FsContextTable(engine);
   const dispatcher = new VfsKernelDispatcher(engine, supervisor, {
     processTable,
     useWaitAsyncDoorbell: true,
