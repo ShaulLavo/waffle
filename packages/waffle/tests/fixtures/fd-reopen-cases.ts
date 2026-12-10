@@ -1,6 +1,7 @@
 import { resolvePath } from "../../core/embedder-paths.js";
 import { FilesystemError, type FileSystem } from "../../core/filesystem.js";
 import { Wasi } from "../../core/wasi.js";
+import { LOOKUP_SYMLINK_FOLLOW } from "../../core/wasi/constants.js";
 import { TestVfs as MemFS } from "../vfs-test-fs.js";
 import { ProcessABI } from "../../proc/abi.js";
 import { ExecutableRegistry } from "../../proc/registry.js";
@@ -83,7 +84,18 @@ function fixture(fs: FdReopenFileSystem = new MemFS(), reservedFds: number[] = [
   };
   const root = reservedFds.includes(3) ? 4 : 3;
   const tryPath = (path: string, oflags = 0, base = READ, flags = 0, inherit = 0n, dir = root) =>
-    call("path_open", dir, 0, 2048, put(path), oflags, base, inherit, flags, 128);
+    call(
+      "path_open",
+      dir,
+      LOOKUP_SYMLINK_FOLLOW,
+      2048,
+      put(path),
+      oflags,
+      base,
+      inherit,
+      flags,
+      128,
+    );
   const open = (path: string, oflags = 0, base = READ, flags = 0) => {
     equal(tryPath(path, oflags, base, flags), 0);
     return view().getUint32(128, true);
@@ -278,7 +290,18 @@ test("direct WASI reopen keeps EBADF separate from absent alias ENOENT", (f) => 
   equal(f.view().getUint32(128, true), 0xabcdef01);
   equal(f.wasi.fdReopen(99999, 8, 0, WRITE, 0xfffffff0), 21);
   equal(
-    f.call("path_open", f.root, 0, 2048, f.put("dev/fd/99999"), 8, WRITE, 0n, 0, 0xfffffff0),
+    f.call(
+      "path_open",
+      f.root,
+      LOOKUP_SYMLINK_FOLLOW,
+      2048,
+      f.put("dev/fd/99999"),
+      8,
+      WRITE,
+      0n,
+      0,
+      0xfffffff0,
+    ),
     44,
   );
 });
@@ -289,7 +312,18 @@ test("direct and alias output spans are validated before TRUNC or allocation", (
   for (const out of [4 * 65536 - 3, 0xfffffff0, -1]) {
     equal(f.wasi.fdReopen(source, 8, 0, WRITE, out), 21);
     equal(
-      f.call("path_open", f.root, 0, 2048, f.put(`dev/fd/${source}`), 8, WRITE, 0n, 0, out),
+      f.call(
+        "path_open",
+        f.root,
+        LOOKUP_SYMLINK_FOLLOW,
+        2048,
+        f.put(`dev/fd/${source}`),
+        8,
+        WRITE,
+        0n,
+        0,
+        out,
+      ),
       21,
     );
   }

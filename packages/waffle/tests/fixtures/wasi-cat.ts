@@ -1,5 +1,8 @@
 // A real WASI preview1 `cat FILE`: reads argv, opens FILE under the root preopen (fd 3) with
-// path_open, then copies it to fd 1 with fd_read/fd_write. Exit 2 on usage, 1 on I/O errors.
+// path_open, following a final symbolic link as libc's open does, then copies it to fd 1 with
+// fd_read/fd_write. Exit 2 on usage, 1 on I/O errors.
+import { LOOKUP_SYMLINK_FOLLOW } from "../../core/wasi/constants.js";
+
 function uleb(value: number): number[] {
   const bytes: number[] = [];
   do {
@@ -104,7 +107,7 @@ const body = [
   op.end,
   op.end,
   op.i32(3),
-  op.i32(0),
+  op.i32(LOOKUP_SYMLINK_FOLLOW),
   op.get(path),
   op.get(length),
   op.i32(0),
