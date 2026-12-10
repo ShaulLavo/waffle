@@ -1,5 +1,4 @@
-import { ENXIO } from "../control/errno.js";
-import { wasiErrnoFromCode } from "../control/errno-names.js";
+import { ELOOP, ENXIO } from "../control/errno.js";
 import { unfollowedLinkErrno } from "../control/unfollowed-link.js";
 import { type Descriptor } from "../descriptors.js";
 import { createNullDevice, createSyntheticFile } from "../devices.js";
@@ -959,9 +958,12 @@ function refusesDirectory(oflags: number, write: boolean): boolean {
   return write || (oflags & O_CREAT) !== 0;
 }
 
+/** The WASI numbering of the errnos {@link unfollowedLinkErrno} chooses between. */
+const UNFOLLOWED_LINK_ERRNOS = { ENOTDIR, ELOOP } as const;
+
 /** The WASI errno an open reports for a final symbolic link it does not follow. */
 function unfollowedLinkError(oflags: number): number {
-  return wasiErrnoFromCode(unfollowedLinkErrno((oflags & O_DIRECTORY) !== 0));
+  return unfollowedLinkErrno((oflags & O_DIRECTORY) !== 0, UNFOLLOWED_LINK_ERRNOS);
 }
 
 /** The error for opening what the lookup found (or did not find), if the open cannot proceed. */

@@ -5,7 +5,7 @@ import {
 } from "./fixtures/vfs-executable-registry.js";
 import { ExecStaging } from "../browser/process-broker/exec-staging.js";
 import { createRuntimeTerminalCodec } from "../browser/runtime-terminals.js";
-import { EACCES, EIO, ELOOP, ENOTCAPABLE, ENOTDIR } from "../core/control/errno.js";
+import { EACCES, EINVAL, EIO, ELOOP, ENOTCAPABLE, ENOTDIR } from "../core/control/errno.js";
 import { DescriptorTable, OpenDescription, type Stream } from "../core/descriptors.js";
 import { FDFLAG_NONBLOCK } from "../core/fd-flags.js";
 import { RUNTIME_FD_BASE } from "../core/fd-numbering.js";
@@ -2686,13 +2686,13 @@ describe("S1c Round 2 review coverage (exact cwd, long reply rollback, preopen c
   test("a staged open with O_NOFOLLOW finds a final link as path_open does", async () => {
     // On Linux a spawn open action is a plain open() in the child, so descriptor names and real
     // links answer as they do for path_open: ENOTDIR with O_DIRECTORY, ELOOP otherwise, and a
-    // trailing slash follows the link.
+    // trailing slash follows the link. O_CREAT | O_DIRECTORY is EINVAL before any lookup.
     const h = await createExactOwnerHarness({});
     try {
       const rootKfd = await h.parentVfs.open("/", { access: "read", directory: true });
       await h.parentVfs.mkdir("/dir", 0o755);
       await h.parentVfs.symlink("dir", "/dirlink");
-      const spawnOpen = (path: string, directory: boolean) =>
+      const spawnOpen = (path: string, directory: boolean, create = false) =>
         h.submitSpawn(
           exactRootSpawnRequest(rootKfd, {
             stageActions: [
@@ -2700,7 +2700,12 @@ describe("S1c Round 2 review coverage (exact cwd, long reply rollback, preopen c
                 kind: "open",
                 targetFd: 5,
                 path,
-                options: { access: "read", noFollow: true, ...(directory ? { directory } : {}) },
+                options: {
+                  access: "read",
+                  noFollow: true,
+                  ...(directory ? { directory } : {}),
+                  ...(create ? { create } : {}),
+                },
                 cloexec: false,
                 nonBlock: false,
               },
@@ -2712,6 +2717,8 @@ describe("S1c Round 2 review coverage (exact cwd, long reply rollback, preopen c
         expect([path, await spawnOpen(path, true)]).toEqual([path, -ENOTDIR]);
         const followed = await spawnOpen(`${path}/`, true);
         expect([path, followed > 0]).toEqual([path, true]);
+        expect([path, await spawnOpen(path, true, true)]).toEqual([path, -EINVAL]);
+        expect([path, await spawnOpen(`${path}/`, true, true)]).toEqual([path, -EINVAL]);
       }
     } finally {
       await h.dispose();

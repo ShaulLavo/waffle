@@ -329,8 +329,8 @@ class StagedNamespaceWalker {
 
   /** Refuses a final link this open does not follow, as Linux does. */
   private refuseUnfollowedLink(): never {
-    const name = unfollowedLinkErrno(this.directory);
-    throw new VfsErrnoError(Errno[name], "Cannot follow symlink with O_NOFOLLOW");
+    const errno = unfollowedLinkErrno(this.directory, Errno);
+    throw new VfsErrnoError(errno, "Cannot follow symlink with O_NOFOLLOW");
   }
 
   private async enterFdAlias(guestFd: number): Promise<WalkOutcome | typeof WalkStep.CONSUMED> {
@@ -834,6 +834,10 @@ export async function openInStagedNamespace(
   ctx: StagedOpenContext,
   action: StagedOpenAction,
 ): Promise<StagedOpenResult> {
+  // Linux's build_open_flags refuses O_CREAT | O_DIRECTORY before any lookup, as path_open does.
+  if (action.options.create && action.options.directory) {
+    throw new VfsErrnoError(Errno.EINVAL, "O_CREAT with O_DIRECTORY");
+  }
   if (!action.path) throw new VfsErrnoError(Errno.ENOENT, "Empty path");
   const host = ctx.engine.wasiOpsHost();
   const rootPolicy = host.policyFor(ctx.caller, false, undefined, true);
