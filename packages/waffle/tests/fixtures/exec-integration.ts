@@ -4,7 +4,7 @@ import { DescriptorTable } from "../../core/descriptors.js";
 import { createNullDevice } from "../../core/devices.js";
 import { encodeBytePath } from "../../vfs/bytes.js";
 import { VfsEngine } from "../../vfs/engine.js";
-import { KernelProcessTable } from "../../vfs/kernel/process-table.js";
+import { FsContextTable } from "../../vfs/kernel/process-table.js";
 import { TmpfsBudget, TmpfsDriver } from "../../vfs/tmpfs.js";
 import { VfsKernelDispatcher } from "../../vfs/transport/kernel-dispatcher.js";
 import { LaneSupervisor } from "../../vfs/transport/supervisor.js";
@@ -51,7 +51,7 @@ export type ExecIntegrationMode =
 interface LocalKernel {
   readonly supervisor: LaneSupervisor;
   readonly dispatcher: VfsKernelDispatcher;
-  readonly processTable: KernelProcessTable;
+  readonly processTable: FsContextTable;
 }
 
 /**
@@ -239,7 +239,7 @@ export async function runExecIntegration(options: {
     await seedFile.close();
   }
   const laneSupervisor = new LaneSupervisor();
-  const kernelProcessTable = new KernelProcessTable(engine);
+  const kernelProcessTable = new FsContextTable(engine);
   const dispatcher = new VfsKernelDispatcher(engine, laneSupervisor, {
     processTable: kernelProcessTable,
     useWaitAsyncDoorbell: true,

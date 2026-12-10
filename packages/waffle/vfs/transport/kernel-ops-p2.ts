@@ -6,7 +6,7 @@ import {
   FD_RIGHT_POLL,
   PollEvent,
   pollDescriptors,
-  type KernelProcessTable,
+  type FsContextTable,
   type PollTarget,
 } from "../kernel/index.js";
 import type { SharedCursorBinding } from "../kernel/endpoint-resource.js";
@@ -55,7 +55,7 @@ export interface Phase2OpRequest {
 
 export interface Phase2DispatchHost {
   readonly engine: VfsEngine;
-  readonly processTable: KernelProcessTable;
+  readonly processTable: FsContextTable;
   canAdmit(): boolean;
   finishOk(res: bigint, payloadLen: number, replyFlags?: number, replyEpoch?: number): void;
   /**
@@ -521,7 +521,7 @@ async function handlePoll(
 export function createPhase2HostAdapter(
   view: LaneView,
   engine: VfsEngine,
-  processTable: KernelProcessTable,
+  processTable: FsContextTable,
   canAdmit: () => boolean,
   finishOk: (res: bigint, payloadLen: number, replyFlags?: number, replyEpoch?: number) => void,
   finishReleasing: Phase2DispatchHost["finishReleasing"],
