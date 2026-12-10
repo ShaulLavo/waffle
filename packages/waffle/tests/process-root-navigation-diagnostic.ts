@@ -704,9 +704,9 @@ export function assertIdentity(actual: Record<string, string>, expected: unknown
   if (!expected || typeof expected !== "object" || Array.isArray(expected))
     throw new Error("Missing approved identity");
   if (
-    actual.playwright !== "1.64.1" ||
+    actual.playwright !== "1.65.2" ||
     actual.webkit !== "27.2" ||
-    actual.revision !== "2370" ||
+    actual.revision !== "2388" ||
     actual.bun !== "1.4.4"
   )
     throw new Error("Exact engine/tool versions unavailable");

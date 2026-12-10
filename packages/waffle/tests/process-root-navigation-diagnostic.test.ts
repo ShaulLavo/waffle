@@ -240,9 +240,9 @@ test("retained-record integrity requires durable full hex, zero recorded losses/
 
 test("refuses engine/version and approved executable identity mismatch", () => {
   const identity = {
-    playwright: "1.64.1",
+    playwright: "1.65.2",
     webkit: "27.2",
-    revision: "2370",
+    revision: "2388",
     bun: "1.4.4",
     executableSHA256: "fixed",
   };

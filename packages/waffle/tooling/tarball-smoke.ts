@@ -538,7 +538,7 @@ async function isolatedPlaywrightConsumer(
       name: "waffle-isolated-consumer",
       private: true,
       type: "module",
-      dependencies: { "@waffle-os/runtime": `file:${archive}`, playwright: "1.64.1" },
+      dependencies: { "@waffle-os/runtime": `file:${archive}`, playwright: "1.65.2" },
       devDependencies: { typescript: "7.0.2", "@types/bun": "1.4.4" },
     }),
   );
@@ -604,7 +604,7 @@ async function pageRunnerConsumer(directory: string, signal: AbortSignal): Promi
   );
   const manifestPath = join(directory, "package.json");
   const manifest = record(JSON.parse(await readFile(manifestPath, "utf8")));
-  manifest.devDependencies = { playwright: "1.64.1", typescript: "7.0.2", "@types/bun": "1.4.4" };
+  manifest.devDependencies = { playwright: "1.65.2", typescript: "7.0.2", "@types/bun": "1.4.4" };
   await writeFile(manifestPath, JSON.stringify(manifest));
   await consumerCommand(
     directory,
