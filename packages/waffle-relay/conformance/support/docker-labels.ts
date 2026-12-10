@@ -24,9 +24,9 @@ const DOCKER_MS = 30_000;
  * Removes every container labelled exactly with process `pid`'s owner label, never by prune.
  * Returns the IDs still there afterwards (none when it succeeded, or when there is no Docker).
  */
-export function removeOwned(pid: number, docker = "docker"): string[] {
+export function removeOwned(pid: number): string[] {
   const owned = () => {
-    const listed = spawnSync(docker, ["ps", "-aq", "--filter", `label=${ownerLabel(pid)}`], {
+    const listed = spawnSync("docker", ["ps", "-aq", "--filter", `label=${ownerLabel(pid)}`], {
       encoding: "utf8",
       timeout: DOCKER_MS,
     });
@@ -34,6 +34,6 @@ export function removeOwned(pid: number, docker = "docker"): string[] {
   };
   const ids = owned();
   if (!ids.length) return [];
-  spawnSync(docker, ["rm", "-f"].concat(ids), { stdio: "ignore", timeout: DOCKER_MS });
+  spawnSync("docker", ["rm", "-f"].concat(ids), { stdio: "ignore", timeout: DOCKER_MS });
   return owned();
 }

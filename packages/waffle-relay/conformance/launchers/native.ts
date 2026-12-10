@@ -135,9 +135,10 @@ export function imageLauncher(image: string, options: ImageLauncherOptions = {})
       const user = `${process.getuid!()}:${process.getgid!()}`;
       // `docker run` creates the cidfile empty when it starts and writes the daemon's ID for the
       // container once the daemon has created it. Until a whole ID is there, the name stands in.
-      const id = () => (existsSync(cidfile) ? readFileSync(cidfile, "utf8").trim() : "");
-      const created = () => CONTAINER_ID.test(id());
-      const container = () => (created() ? id() : name);
+      const container = () => {
+        const id = existsSync(cidfile) ? readFileSync(cidfile, "utf8").trim() : "";
+        return CONTAINER_ID.test(id) ? id : name;
+      };
       return {
         command: cli,
         args: [
@@ -170,10 +171,13 @@ export function imageLauncher(image: string, options: ImageLauncherOptions = {})
         // a host process that reused its PID. Before `docker run` has created the container there
         // is nothing to signal, so delivery fails and the stop kills the CLI at once.
         signal: (signal) => {
-          const result = run(["kill", "--signal", signal, container()]);
+          // One read: a cidfile written during the kill cannot change what this kill named.
+          const target = container();
+          const result = run(["kill", "--signal", signal, target]);
           if (result.status === 0) return;
-          if (created() && (GONE.test(result.stderr) || STOPPED.test(result.stderr))) return;
-          const why = created() ? result.stderr.trim() : "the container is not created yet";
+          const byId = target !== name;
+          if (byId && (GONE.test(result.stderr) || STOPPED.test(result.stderr))) return;
+          const why = byId ? result.stderr.trim() : "the container is not created yet";
           throw new Error(`docker kill --signal ${signal} ${name} failed: ${why}`);
         },
         // The row's own removal. A container the daemon creates later still carries the run label.

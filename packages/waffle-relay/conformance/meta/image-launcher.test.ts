@@ -192,27 +192,22 @@ const hasDocker = docker("version", "--format", "{{.Server.Version}}").status ==
  */
 const LATE_CREATE_S = 25;
 
-/** Kills the process whose PID `file` holds, if it is still there. */
-function cancel(file: string): void {
-  if (!existsSync(file)) return;
-  try {
-    process.kill(Number(readFileSync(file, "utf8")), "SIGKILL");
-  } catch {}
-}
-
 test.skipIf(!hasDocker)(
   "a container the daemon creates after its launch gave up is removed by the run's sweep",
   async () => {
     const directory = scratch();
     const created = join(directory, "created");
-    const pending = join(directory, "late.pid");
+    // The stand-in creates the container only while this file exists; the test removes it to
+    // cancel a create still pending when it ends, without signalling any process.
+    const armed = join(directory, "armed");
+    writeFileSync(armed, "");
     // An empty image: the container is created, never started.
     const image = `relay-conformance-meta:${randomBytes(6).toString("hex")}`;
     const imported = spawnSync("docker", ["import", "-", image], { input: Buffer.alloc(10_240) });
     if (imported.status !== 0) throw new Error(`docker import failed: ${imported.stderr}`);
     // `docker run` that, like the real CLI, creates its cidfile empty at once, but asks the daemon
     // for the container only after the launch has killed it. The request outlives the CLI, as one
-    // already sent to the daemon does; the test cancels it if it fails first.
+    // already sent to the daemon does, unless the test has disarmed it.
     const cli = join(directory, "docker");
     writeFileSync(
       cli,
@@ -228,9 +223,11 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
-late() { sleep ${LATE_CREATE_S}; docker create "\${args[@]}" && touch ${JSON.stringify(created)}; }
+late() {
+  sleep ${LATE_CREATE_S}
+  [ -e ${JSON.stringify(armed)} ] && docker create "\${args[@]}" && touch ${JSON.stringify(created)}
+}
 late </dev/null >/dev/null 2>&1 &
-echo $! > ${JSON.stringify(pending)}
 wait
 `,
       { mode: 0o755 },
@@ -273,7 +270,7 @@ wait
       expect(launcher.sweep()).toHaveLength(1);
       expect(labelled()).toEqual([]);
     } finally {
-      cancel(pending);
+      rmSync(armed, { force: true });
       launcher.sweep();
       docker("image", "rm", "-f", image);
       rmSync(directory, { recursive: true, force: true });
