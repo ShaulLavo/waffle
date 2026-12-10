@@ -749,10 +749,23 @@ function openVirtualAlias(
   }
   const source = state.descriptors.get(alias.source);
   if (!source) return ENOENT;
+  // The name links to an open file, so as on Linux O_EXCL finds it there, and O_CREAT opens it
+  // without creating anything. The reopen itself takes neither flag.
+  if (oflags & O_CREAT && oflags & O_EXCL) return EEXIST;
   if (source.resource.kind === NodeKinds.DIRECTORY && refusesDirectory(oflags, write))
     return EISDIR;
   if (fdOut + 4 > state.memory.bytes().length) return EFAULT;
-  return reopenFd(state, alias.source, oflags, fdflags, rightsBase, rightsInheriting, fdOut, true);
+  const reopenFlags = oflags & ~(O_CREAT | O_EXCL);
+  return reopenFd(
+    state,
+    alias.source,
+    reopenFlags,
+    fdflags,
+    rightsBase,
+    rightsInheriting,
+    fdOut,
+    true,
+  );
 }
 
 function openResolvedPath(

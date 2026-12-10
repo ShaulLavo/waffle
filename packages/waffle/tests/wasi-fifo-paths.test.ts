@@ -298,6 +298,30 @@ test("path_truncate checks write permission before the size", () => {
   expect(g.fs.readFile("/readonly")?.length).toBe(3);
 });
 
+test("an O_CREAT open of a stdio or descriptor name opens what it names", () => {
+  // A shell's `echo x > /dev/stderr` opens O_WRONLY | O_CREAT | O_TRUNC. As on Linux, O_CREAT on
+  // the existing name creates nothing, O_TRUNC leaves a stream alone, and O_EXCL finds the name.
+  const g = guest();
+  for (const name of ["dev/stdout", "dev/stderr", "dev/fd/1", "dev/fd/2", "proc/self/fd/2"]) {
+    expect([name, g.open(name, O_CREAT | O_TRUNC)]).toEqual([name, SUCCESS]);
+    expect([name, g.openMode(name, O_WRITE | O_CREAT | O_TRUNC)]).toEqual([name, SUCCESS]);
+    expect([name, g.open(name, O_CREAT | O_EXCL)]).toEqual([name, EEXIST]);
+    expect([name, g.openMode(name, O_WRITE | O_CREAT | O_EXCL)]).toEqual([name, EEXIST]);
+  }
+  // A regular file behind the name is opened again, and O_TRUNC empties it.
+  g.fs.writeFile("/data", "hello");
+  expect(g.open("data", 0, RIGHT_FD_READ | RIGHT_FD_WRITE)).toBe(SUCCESS);
+  const data = `dev/fd/${g.opened()}`;
+  expect(g.openMode(data, O_WRITE | O_CREAT)).toBe(SUCCESS);
+  expect(g.fs.readFile("/data")?.length).toBe(5);
+  expect(g.openMode(data, O_WRITE | O_CREAT | O_EXCL)).toBe(EEXIST);
+  expect(g.openMode(data, O_WRITE | O_CREAT | O_TRUNC)).toBe(SUCCESS);
+  expect(g.fs.readFile("/data")?.length).toBe(0);
+  // A missing descriptor is still missing, and nothing is created under /dev.
+  expect(g.open("dev/fd/99", O_CREAT | O_TRUNC)).toBe(ENOENT);
+  expect(g.fs.readFile("/dev/fd/99")).toBeUndefined();
+});
+
 test("path_truncate reaches a descriptor's inode through /dev/fd and /proc/self/fd", () => {
   const g = guest();
   g.fs.writeFile("/data", "hello");
@@ -372,8 +396,10 @@ test("path_open_mode's write bit refuses a directory, and O_CREAT does too", () 
   expect(g.openMode(dir, O_CREAT)).toBe(EISDIR);
   expect(g.open(dir, O_CREAT)).toBe(EISDIR);
   expect(g.open(dir, O_DIRECTORY, 0n)).toBe(SUCCESS);
-  // A descriptor's name refuses any O_CREAT before it looks at the source.
-  expect(g.open(dir, O_CREAT | O_DIRECTORY, 0n)).toBe(EINVAL);
+  // O_CREAT | O_DIRECTORY opens it as the same open by name does.
+  expect(g.open(dir, O_CREAT | O_DIRECTORY, 0n)).toBe(SUCCESS);
+  // The name exists, so O_EXCL finds it before the directory refusal.
+  expect(g.open(dir, O_CREAT | O_EXCL)).toBe(EEXIST);
   // Only path_open_mode carries the bit.
   expect(g.open("file", O_WRITE)).toBe(EINVAL);
   expect(g.cooperative("file", O_WRITE)).toBe(EINVAL);

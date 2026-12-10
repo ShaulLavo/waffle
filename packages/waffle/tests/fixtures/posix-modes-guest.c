@@ -673,6 +673,44 @@ static void open_slash_case(const char *dir) {
   printf("missing-created %d\n", lstat(at(0, dir, "missing"), &st) == 0);
 }
 
+// A descriptor's or a stdio stream's name opened with O_CREAT opens what it names, as a shell's
+// `echo x > /dev/stderr` does: O_CREAT on an existing name creates nothing, O_EXCL makes it
+// EEXIST, and O_TRUNC empties a regular file and leaves a pipe alone.
+static void open_devname_case(const char *dir) {
+#ifndef __wasi__
+  // Waffle runs the program with pipes for stdio. A native runner may pass sockets, which Linux
+  // will not open by name (ENXIO), so the native build puts stderr on a pipe first.
+  int pipe_fds[2];
+  if (pipe(pipe_fds) != 0 || dup2(pipe_fds[1], 2) < 0) fail("stderr pipe");
+#endif
+  open_line("creat-trunc-devstderr", "/dev/stderr", O_CREAT | O_TRUNC | O_WRONLY);
+  open_line("creat-trunc-devfd2", "/dev/fd/2", O_CREAT | O_TRUNC | O_WRONLY);
+  open_line("creat-trunc-procfd2", "/proc/self/fd/2", O_CREAT | O_TRUNC | O_WRONLY);
+  open_line("creat-excl-devstderr", "/dev/stderr", O_CREAT | O_EXCL | O_WRONLY);
+  open_line("creat-devnull", "/dev/null", O_CREAT | O_TRUNC | O_WRONLY);
+  int held = open(at(0, dir, "file"), O_CREAT | O_EXCL | O_RDWR, 0644);
+  if (held < 0) fail("create file");
+  if (write(held, "hello", 5) != 5) fail("write file");
+  char alias[32];
+  snprintf(alias, sizeof alias, "/dev/fd/%d", held);
+  struct stat st;
+  open_line("creat-devfd-file", alias, O_CREAT | O_WRONLY);
+  if (fstat(held, &st) != 0) fail("fstat file");
+  printf("creat-devfd-file-size %lld\n", (long long)st.st_size);
+  open_line("creat-excl-devfd-file", alias, O_CREAT | O_EXCL | O_WRONLY);
+  open_line("creat-trunc-devfd-file", alias, O_CREAT | O_TRUNC | O_WRONLY);
+  if (fstat(held, &st) != 0) fail("fstat file");
+  printf("creat-trunc-devfd-file-size %lld\n", (long long)st.st_size);
+  close(held);
+  // O_EXCL finds the name before a directory's EISDIR.
+  if (mkdir(at(0, dir, "dir"), 0755) != 0) fail("mkdir dir");
+  held = open(path_buffer[0], O_RDONLY | O_DIRECTORY);
+  if (held < 0) fail("open dir");
+  snprintf(alias, sizeof alias, "/dev/fd/%d", held);
+  open_line("creat-excl-devfd-dir", alias, O_CREAT | O_EXCL | O_WRONLY);
+  close(held);
+}
+
 // A program linked without Waffle's profile keeps stock Preview 1: no modes to
 // change, a fixed 022 umask, and the host's default creation modes, which the
 // test reads from the host.
@@ -915,6 +953,7 @@ int main(int argc, char **argv) {
   else if (strcmp(mode, "fifo-open") == 0) fifo_open_case(dir);
   else if (strcmp(mode, "create-slash") == 0) create_slash_case(dir);
   else if (strcmp(mode, "open-slash") == 0) open_slash_case(dir);
+  else if (strcmp(mode, "open-devname") == 0) open_devname_case(dir);
   else if (strcmp(mode, "plain") == 0) plain_case(dir);
 #ifndef POSIX_MODES_PLAIN
   else if (strcmp(mode, "cwd") == 0) cwd_case(dir);

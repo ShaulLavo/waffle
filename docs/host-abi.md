@@ -338,7 +338,10 @@ requires a directory source (`ENOTDIR`, 54, otherwise), before any truncation. T
 against the **calling process's current descriptor table**, including inherited/remapped
 stdio and fd 3 when the root preopen has moved. They use the same reopen operation,
 while also checking the path-open directory's rights and the requested inheriting rights.
-A missing descriptor returns `ENOENT` (44), not `EBADF`. These are WASI-only virtual names:
+A missing descriptor returns `ENOENT` (44), not `EBADF`. Each name links to an open file, so as
+on Linux `O_CREAT` opens it without creating anything and `O_CREAT | O_EXCL` returns `EEXIST`
+(20). `O_TRUNC` empties a regular file and leaves a terminal, pipe or other stream alone, so a
+shell's `echo x > /dev/stderr` works. These are WASI-only virtual names:
 the filesystem does not install per-process entries or symlinks.
 
 A `wasi-libc` pathname open requests rights derived from the root preopen's inheriting mask,
