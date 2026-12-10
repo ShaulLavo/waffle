@@ -389,7 +389,19 @@ export interface KernelEndpoint {
    * returned function does, once, when the kernel says the closing lane releases it.
    */
   holdRing?(): () => void;
+  /**
+   * A synthetic file's cursor, moved to a shared cell `allocate` makes so the kernel can reach it
+   * for another lane of the process. A lane that publishes cursors (`CursorPublisher`) shares it
+   * on install.
+   */
+  shareCursor?(allocate: (bytes: number) => SharedArrayBuffer): SharedArrayBuffer;
 }
+
+/**
+ * Publish a synthetic file's shared cursor where the kernel can map it, and return the id it is
+ * published under. The page serves published cursors to the kernel as it serves pipe rings.
+ */
+export type CursorPublisher = (cursor: SharedArrayBuffer) => string;
 
 /** A slot a table adopts: its binding and what the kernel says the slot holds. */
 export interface AdoptedSlot {

@@ -16,7 +16,7 @@ import {
 import { DeviceEndpoint, PipeDirection, SlotKind } from "../core/slot-kind.js";
 import { Errno, VfsErrnoError } from "../vfs/errno.js";
 import { ProcessFdTable } from "../vfs/kernel/index.js";
-import { pipeEndpointId } from "../vfs/kernel/ofd.js";
+import { pipeEndpointId } from "../vfs/kernel/endpoint-resource.js";
 import type { VfsGuestClient } from "../vfs/transport/guest-client.js";
 import { dispatchPhase2Op, type Phase2DispatchHost } from "../vfs/transport/kernel-ops-p2.js";
 import { VfsOpcode } from "../vfs/transport/lane-layout.js";

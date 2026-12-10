@@ -1,4 +1,10 @@
+import { ServedCursors } from "../../browser/process-broker/served-cursors.js";
 import { SharedFilesystem } from "../../browser/shared-fs.js";
+import {
+  createTerminalOutput,
+  TerminalOutputBudget,
+  type TerminalOutputReader,
+} from "../../browser/terminal-output.js";
 import { describeResource, type Stream } from "../../core/descriptors.js";
 import { RIGHT_FD_READ, RIGHT_FD_WRITE, RIGHT_POLL_FD_READWRITE } from "../../core/rights.js";
 import { PipeController } from "../../proc/pipes.js";
@@ -16,6 +22,8 @@ import {
 
 /** The pid every relay test pipe's ends are retained for. */
 export const PIPE_PID = 4242;
+/** The root lane A's cursors are posted under. */
+const CURSOR_ROOT = 1;
 const IOVEC = 64;
 const NBYTES = 96;
 const DATA = 512;
@@ -38,6 +46,33 @@ export interface ReadResult {
 export interface WriteResult {
   readonly errno: number;
   readonly written: number;
+}
+
+/**
+ * A root's page terminal destination, as the process broker's terminal outputs keep it: each
+ * image writes through a buffer of its own, and the page delivers every buffer to the destination.
+ */
+class RootTerminal {
+  readonly #budget = new TerminalOutputBudget();
+  #stdout = "";
+  #stderr = "";
+
+  /** A new image's buffer. */
+  open(): TerminalOutputReader {
+    const reader = createTerminalOutput();
+    this.#budget.readers.add(reader);
+    return reader;
+  }
+
+  /** Deliver what the buffers hold, and return everything delivered to stdout and stderr. */
+  service(): { readonly stdout: string; readonly stderr: string } {
+    this.#budget.service((target, data) => {
+      if (target === 2) this.#stderr += text.decode(data);
+      else this.#stdout += text.decode(data);
+      return data.length;
+    });
+    return { stdout: this.#stdout, stderr: this.#stderr };
+  }
 }
 
 /** Lane B on its own thread. */
@@ -79,6 +114,19 @@ export interface RelayLanes {
   readonly unmapped: string[];
   /** Ring releases the kernel reported it could not make. */
   readonly faults: Error[];
+  /** The page's posted synthetic-file cursors, as the process broker keeps them. */
+  readonly cursors: ServedCursors;
+  /** Cursors the kernel asked the page for, in order. */
+  readonly cursorRequests: string[];
+  /** Cursors whose descriptions the kernel said are gone, in order. */
+  readonly releasedCursors: string[];
+  /**
+   * Hold lane A's cursor posts back from the page, as a post still in flight on the image's
+   * attachment port is; the returned call delivers them.
+   */
+  holdCursorPosts(): () => void;
+  /** The root's page terminal: lane B writes it through a buffer of its own. */
+  readonly terminal: RootTerminal;
   /** A pipe `lane` (A by default) installs. */
   pipe(options?: PipeOptions, lane?: KernelLane): RelayPipe;
 }
@@ -89,6 +137,7 @@ async function startRemoteLane(
   connection: VfsConnection,
   wake: Int32Array,
   control: Int32Array,
+  terminal: SharedArrayBuffer,
 ): Promise<RemoteLane> {
   let queue: Promise<unknown> = Promise.resolve();
   const answer = () =>
@@ -101,9 +150,10 @@ async function startRemoteLane(
       };
     });
   const ready = answer();
-  worker.postMessage({ type: "start", connection, wake: wake.buffer, control: control.buffer }, [
-    connection.port,
-  ]);
+  worker.postMessage(
+    { type: "start", connection, wake: wake.buffer, control: control.buffer, terminal },
+    [connection.port],
+  );
   await ready;
   return {
     run<T>(op: RelayLaneOpName, fd: number, extra: Partial<RelayLaneRequest> = {}) {
@@ -126,12 +176,18 @@ export async function withRelayLanes(run: (lanes: RelayLanes) => Promise<void>):
   const mapped: string[] = [];
   const unmapped: string[] = [];
   const faults: Error[] = [];
+  const terminal = new RootTerminal();
+  const cursors = new ServedCursors();
+  const cursorRequests: string[] = [];
+  const releasedCursors: string[] = [];
+  let heldPosts: (() => void)[] | undefined;
   let a: KernelLane | undefined;
   let worker: Worker | undefined;
   const controllers = new Map<string, PipeController>();
   try {
     await sharedFs.ready();
-    // The page serves the pipes it made to the kernel, as the process broker does.
+    // The page serves the pipes it made, and the cursors lanes posted, to the kernel, as the
+    // process broker does.
     await sharedFs.servePipeRings({
       map: (id) => {
         mapped.push(id);
@@ -139,6 +195,14 @@ export async function withRelayLanes(run: (lanes: RelayLanes) => Promise<void>):
       },
       unmap: (id) => unmapped.push(id),
       fault: (error) => faults.push(error),
+      cursor: (id) => {
+        cursorRequests.push(id);
+        return cursors.cursor(id);
+      },
+      cursorReleased: (id) => {
+        releasedCursors.push(id);
+        cursors.released(id);
+      },
     });
     const identity = sharedFs.createIdentity();
     a = createKernelLane(
@@ -148,10 +212,32 @@ export async function withRelayLanes(run: (lanes: RelayLanes) => Promise<void>):
         onRequest: (opcode) => aRequests.push(opcode),
       },
     );
+    // Lane A posts each synthetic file's cursor to the page, as its image's attachment port does.
+    a.fs.publishCursors((cell) => {
+      const id = crypto.randomUUID();
+      const post = () => cursors.post(CURSOR_ROOT, id, cell);
+      if (heldPosts) heldPosts.push(post);
+      else post();
+      return id;
+    });
+    const holdCursorPosts = () => {
+      const held: (() => void)[] = [];
+      heldPosts = held;
+      return () => {
+        heldPosts = undefined;
+        for (const post of held) post();
+      };
+    };
     worker = new Worker(new URL("./relay-lane-worker.ts", import.meta.url).href, {
       type: "module",
     });
-    const b = await startRemoteLane(worker, sharedFs.connectSibling(identity), wake, control);
+    const b = await startRemoteLane(
+      worker,
+      sharedFs.connectSibling(identity),
+      wake,
+      control,
+      terminal.open().buffer,
+    );
     const first = a;
     const pipe = (options: PipeOptions = {}, lane = first): RelayPipe => {
       const controller = new PipeController(
@@ -181,6 +267,11 @@ export async function withRelayLanes(run: (lanes: RelayLanes) => Promise<void>):
       mapped,
       unmapped,
       faults,
+      cursors,
+      cursorRequests,
+      releasedCursors,
+      holdCursorPosts,
+      terminal,
       pipe,
     });
   } finally {
@@ -239,4 +330,29 @@ export async function eventually<T>(probe: () => T, expected: T): Promise<void> 
 /** Let a blocked lane show it stays blocked. */
 export function blockedWindow(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, BLOCKED_WINDOW_MS));
+}
+
+/** The preopened `/` lane A starts with. */
+const ROOT_FD = 3;
+const PATH = 1792;
+const OPENED_FD = 1784;
+
+/** Open `path` on lane A through `path_open` from `/`, with `rights` for the new descriptor. */
+export function openPath(lane: KernelLane, path: string, rights: bigint): number {
+  const bytes = utf8.encode(path.replace(/^\//, ""));
+  new Uint8Array(lane.memory.buffer, PATH, bytes.byteLength).set(bytes);
+  const errno = lane.call(
+    "path_open",
+    ROOT_FD,
+    0,
+    PATH,
+    bytes.byteLength,
+    0,
+    rights,
+    0n,
+    0,
+    OPENED_FD,
+  );
+  if (errno !== 0) throw new Error(`path_open ${path} failed with ${errno}`);
+  return new DataView(lane.memory.buffer).getUint32(OPENED_FD, true);
 }

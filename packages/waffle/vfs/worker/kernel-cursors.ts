@@ -1,0 +1,42 @@
+import type { CursorRelay } from "./cursor-relay.js";
+import { askPage } from "./page-request.js";
+import { CursorEventType, type KernelEventSink } from "./protocol.js";
+
+/**
+ * The fs kernel's synthetic-file cursors. A lane that opens a synthetic file posts its offset cell
+ * to the page under an id and installs the file's slot with that id; the relay that runs another
+ * realm's reads and seeks on the cell loads on its first use and maps the cell from the page. The
+ * page keeps a posted cell until the kernel says its description is gone.
+ */
+export class KernelCursors {
+  private relay: Promise<CursorRelay> | undefined;
+  private loaded: CursorRelay | undefined;
+
+  constructor(
+    private readonly emit: () => KernelEventSink | undefined,
+    private readonly active: () => boolean,
+  ) {}
+
+  /** The relay, loaded on first use. */
+  server(): Promise<CursorRelay> {
+    this.relay ??= import("./cursor-relay.js").then(({ CursorRelay }) => {
+      this.loaded = new CursorRelay({ map: (cursorId) => this.request(cursorId) });
+      return this.loaded;
+    });
+    return this.relay;
+  }
+
+  /** The description that installed cursor `cursorId` is gone. */
+  ended(descriptionId: bigint, cursorId: string): void {
+    this.loaded?.ended(descriptionId);
+    this.emit()?.({ type: CursorEventType.RELEASED, cursor: cursorId });
+  }
+
+  private request(cursorId: string): Promise<SharedArrayBuffer | undefined> {
+    return askPage(this.emit(), this.active(), (reply) => ({
+      type: CursorEventType.REQUEST,
+      cursor: cursorId,
+      reply,
+    }));
+  }
+}

@@ -1,20 +1,20 @@
 import { allocateSharedControl } from "../memory/allocator.ts";
-import {
-  atomicsCompareExchange,
-  atomicsLoad,
-  atomicsStore,
-  BigInt64ArrayConstructor,
-  reflectApply,
-} from "../proc/intrinsics/core.ts";
+import { BigInt64ArrayConstructor, reflectApply } from "../proc/intrinsics/core.ts";
 import {
   DeviceEndpoint,
   deviceEndpoint,
   type Stream,
   type VirtualFileState,
 } from "./descriptors.js";
+import type { KernelEndpoint } from "./filesystem.js";
 import { NodeKinds } from "./node-kinds.js";
 import { SyntheticKind, SyntheticName } from "./synthetic-names.js";
-import { syntheticFileInode, type SyntheticFileName } from "./synthetic-files.ts";
+import {
+  syntheticFileCode,
+  syntheticFileInode,
+  type SyntheticFileName,
+} from "./synthetic-files.ts";
+import { CursorCell, VirtualWhence, type VirtualCursor } from "./virtual-cursor.js";
 
 const BigIntConstructor = BigInt;
 const Uint8ArrayConstructor = Uint8Array;
@@ -26,15 +26,10 @@ const copyBytes = Uint8Array.prototype.set;
 const sliceBytes = Uint8Array.prototype.subarray;
 const apply = reflectApply;
 
-const MAX_VIRTUAL_OFFSET = 0x7fff_ffff_ffff_ffffn;
+/** Bytes of a shared cursor cell: one 64-bit offset. */
+const CURSOR_CELL_BYTES = 8;
 
-interface SharedVirtualCursor {
-  buffer?: SharedArrayBuffer;
-  cell?: BigInt64Array<SharedArrayBuffer>;
-  local: bigint;
-}
-
-const virtualCursors = new WeakMapConstructor<VirtualFileState, SharedVirtualCursor>();
+const virtualCursors = new WeakMapConstructor<VirtualFileState, VirtualCursor>();
 
 function discard(chunks: readonly Uint8Array[]): number {
   let total = 0;
@@ -71,8 +66,6 @@ export function readVirtualFileBytes(
 }
 
 const NULL_ENDPOINT = deviceEndpoint(DeviceEndpoint.NULL);
-const SYNTHETIC_FILE_ENDPOINT = deviceEndpoint(DeviceEndpoint.SYNTHETIC_FILE);
-
 /** Process-local character devices do not create nodes or retain filesystem payloads. */
 export function createNullDevice(fdflags = 0): Stream {
   return {
@@ -89,99 +82,74 @@ export function createNullDevice(fdflags = 0): Stream {
   };
 }
 
-function readCursorBigInt(cursor: SharedVirtualCursor): bigint {
-  if (!cursor.cell) return cursor.local;
-  const raw = atomicsLoad(cursor.cell, 0);
-  return raw < 0n ? 0n : raw;
-}
-
-function writeCursorBigInt(cursor: SharedVirtualCursor, next: bigint): void {
-  let clamped = next;
-  if (clamped < 0n) clamped = 0n;
-  if (clamped > MAX_VIRTUAL_OFFSET) clamped = MAX_VIRTUAL_OFFSET;
-  if (cursor.cell) atomicsStore(cursor.cell, 0, clamped);
-  else cursor.local = clamped;
-}
-
-function claimCursorSpan(
-  cursor: SharedVirtualCursor,
-  dataLength: number,
-  requested: number,
-): number {
-  const dataLenBig = BigIntConstructor(dataLength);
-  if (!cursor.cell) {
-    const start = cursor.local;
-    if (start >= dataLenBig) return dataLength;
-    const startNum = Number(start);
-    const count = Math.min(requested, dataLength - startNum);
-    cursor.local = start + BigIntConstructor(count);
-    return startNum;
-  }
-  for (;;) {
-    const raw = atomicsLoad(cursor.cell, 0);
-    const start = raw < 0n ? 0n : raw;
-    if (start >= dataLenBig) return dataLength;
-    const startNum = Number(start);
-    const count = Math.min(requested, dataLength - startNum);
-    if (count === 0) return startNum;
-    const next = start + BigIntConstructor(count);
-    if (atomicsCompareExchange(cursor.cell, 0, raw, next) === raw) return startNum;
-  }
-}
-
-function cursorForState(state: VirtualFileState): SharedVirtualCursor {
-  const cursor = apply(weakMapGet, virtualCursors, [state]) as SharedVirtualCursor | undefined;
+function cursorForState(state: VirtualFileState): VirtualCursor {
+  const cursor = apply(weakMapGet, virtualCursors, [state]) as VirtualCursor | undefined;
   if (!cursor) throw new TypeError("missing virtual file cursor");
   return cursor;
 }
 
-/** Atomically read the current 64-bit byte offset of a virtual regular file. */
-export function tellVirtualFile(state: VirtualFileState): bigint {
-  return readCursorBigInt(cursorForState(state));
+/** The current 64-bit byte offset of a virtual regular file, or a negative WASI errno. */
+export function tellVirtualFile(state: VirtualFileState): bigint | number {
+  return cursorForState(state).tell();
 }
 
-/** Atomically seek a virtual regular file; returns the new 64-bit offset or negative WASI errno. */
+/** Seek a virtual regular file; returns the new 64-bit offset or a negative WASI errno. */
 export function seekVirtualFile(
   state: VirtualFileState,
   delta: bigint,
   whence: number,
 ): bigint | number {
-  const cursor = cursorForState(state);
-  if (whence === 0 || whence === 2) {
-    const base = whence === 0 ? 0n : BigIntConstructor(state.data.length);
-    const next = base + delta;
-    if (next < 0n || next > MAX_VIRTUAL_OFFSET) return -28;
-    if (cursor.cell) atomicsStore(cursor.cell, 0, next);
-    else cursor.local = next;
-    return next;
-  }
-  if (whence !== 1) return -28;
-  if (!cursor.cell) {
-    const next = cursor.local + delta;
-    if (next < 0n || next > MAX_VIRTUAL_OFFSET) return -28;
-    cursor.local = next;
-    return next;
-  }
-  for (;;) {
-    const raw = atomicsLoad(cursor.cell, 0);
-    const current = raw < 0n ? 0n : raw;
-    const next = current + delta;
-    if (next < 0n || next > MAX_VIRTUAL_OFFSET) return -28;
-    if (delta === 0n) return current;
-    if (atomicsCompareExchange(cursor.cell, 0, raw, next) === raw) return next;
-  }
+  return cursorForState(state).seek(delta, whence, state.data.length);
 }
 
-/** Promote a synthetic file's cursor to shared memory for cross-process transfer. */
+/**
+ * Promote a synthetic file's cursor to shared memory for cross-process transfer. A cursor another
+ * realm serves cannot move here, and the exec or spawn that would carry it is refused first.
+ */
 export function shareSyntheticFileOffset(state: VirtualFileState): SharedArrayBuffer {
+  return shareCursorCell(state, allocateSharedControl);
+}
+
+/** Move a synthetic file's cursor into a cell `allocate` makes, once; later calls return it. */
+function shareCursorCell(
+  state: VirtualFileState,
+  allocate: (bytes: number) => SharedArrayBuffer,
+): SharedArrayBuffer {
   const cursor = cursorForState(state);
+  if (!(cursor instanceof CursorCell)) {
+    throw new TypeError("synthetic file cursor is served by another realm");
+  }
   if (cursor.buffer) return cursor.buffer;
-  const buffer = allocateSharedControl(8);
-  const cell = new BigInt64ArrayConstructor(buffer);
-  atomicsStore(cell, 0, cursor.local);
-  cursor.buffer = buffer;
-  cursor.cell = cell;
+  const buffer = allocate(CURSOR_CELL_BYTES);
+  cursor.share(new BigInt64ArrayConstructor(buffer));
   return buffer;
+}
+
+/** Where a new description's offset starts: a byte offset, a shared cell, or a served cursor. */
+export type SyntheticFileOrigin = number | SharedArrayBuffer | VirtualCursor;
+
+function cursorFrom(origin: SyntheticFileOrigin): VirtualCursor {
+  if (typeof origin === "number") {
+    return new CursorCell(undefined, BigIntConstructor(Math.max(0, Math.trunc(origin))));
+  }
+  if (origin instanceof SharedArrayBuffer) {
+    return new CursorCell(new BigInt64ArrayConstructor(origin));
+  }
+  return origin;
+}
+
+/**
+ * The kernel slot of synthetic `file`: its device unit names the file, and a cursor this realm
+ * holds can be shared with the process's other lanes through the kernel.
+ */
+function syntheticFileEndpoint(
+  file: SyntheticFileName,
+  state: VirtualFileState,
+  cursor: VirtualCursor,
+): KernelEndpoint {
+  const endpoint = deviceEndpoint(DeviceEndpoint.SYNTHETIC_FILE, syntheticFileCode(file));
+  if (!(cursor instanceof CursorCell)) return endpoint;
+  return { ...endpoint, shareCursor: (allocate) => shareCursorCell(state, allocate) };
 }
 
 /** One open description of a synthetic `/etc` file (core/synthetic-files.ts): read-only text. */
@@ -189,41 +157,35 @@ export function createSyntheticFile(
   file: SyntheticFileName,
   text: string,
   fdflags = 0,
-  offsetOrBuffer: number | SharedArrayBuffer = 0,
+  origin: SyntheticFileOrigin = 0,
 ): Stream {
   const data = encodeSyntheticText(text);
-  const cursor: SharedVirtualCursor =
-    typeof offsetOrBuffer === "number"
-      ? { local: BigIntConstructor(Math.max(0, Math.trunc(offsetOrBuffer))) }
-      : {
-          buffer: offsetOrBuffer,
-          cell: new BigInt64ArrayConstructor(offsetOrBuffer),
-          local: 0n,
-        };
+  const cursor = cursorFrom(origin);
   const state: VirtualFileState = {
     ino: syntheticFileInode(file),
     file,
     text,
     data,
     get offset(): number {
-      return Number(readCursorBigInt(cursor));
+      const offset = cursor.tell();
+      return typeof offset === "number" ? 0 : Number(offset);
     },
     set offset(next: number) {
       if (!Number.isFinite(next)) return;
-      writeCursorBigInt(cursor, BigIntConstructor(Math.max(0, Math.trunc(next))));
+      cursor.seek(BigIntConstructor(Math.max(0, Math.trunc(next))), VirtualWhence.SET, data.length);
     },
   };
   apply(weakMapSet, virtualCursors, [state, cursor]);
   const read = (chunks: readonly Uint8Array[]): number => {
     let requested = 0;
     for (let i = 0; i < chunks.length; i++) requested += chunks[i]!.length;
-    const start = claimCursorSpan(cursor, data.length, requested);
-    return readVirtualFileBytes(data, chunks, start);
+    const start = cursor.claim(data.length, requested);
+    return start < 0 ? start : readVirtualFileBytes(data, chunks, start);
   };
   return {
     kind: NodeKinds.DEVICE,
     device: SyntheticKind.SYNTHETIC_FILE,
-    kernelEndpoint: SYNTHETIC_FILE_ENDPOINT,
+    kernelEndpoint: syntheticFileEndpoint(file, state, cursor),
     virtualFile: state,
     fdflags,
     read,
@@ -231,13 +193,16 @@ export function createSyntheticFile(
     write: () => -2,
     tryWrite: () => -2,
     readiness: () => {
-      const current = readCursorBigInt(cursor);
-      const dataLenBig = BigIntConstructor(data.length);
+      const current = cursor.tell();
+      if (typeof current === "number") {
+        return { readable: false, writable: false, hangup: false, error: -current };
+      }
+      const remaining = BigIntConstructor(data.length) - current;
       return {
         readable: true,
         writable: false,
         hangup: false,
-        nbytes: current >= dataLenBig ? 0 : data.length - Number(current),
+        nbytes: remaining > 0n ? Number(remaining) : 0,
       };
     },
     close() {},

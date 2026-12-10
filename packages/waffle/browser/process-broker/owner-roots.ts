@@ -70,6 +70,8 @@ export interface OwnerRootsHost {
   executableName(parentPid: number, executable: string): string;
   /** The page's canonical pipe attach point, under the root `rootPid`. */
   attachPipe(handle: PipeEndpointHandle, rootPid: number): { readonly closed: boolean };
+  /** A synthetic file's offset cell a guest of root `rootPid` posted for the kernel to relay. */
+  postCursor(rootPid: number, cursorId: unknown, cell: unknown): void;
   /** The child's endpoint for an owner reservation; `release` drops an unbound one. */
   bindPipe(reservation: PipeReservation, fdflags: SharedArrayBuffer): PipeEndpointHandle;
   releasePipe(reservation: PipeReservation): void;
@@ -267,6 +269,7 @@ export class OwnerRoots {
           : options.currentSocketRouter?.()?.resumeForkContext(imageKey, target),
       attachPipe: (handle, rootPid) => this.attachPipe(handle, rootPid),
       rootLive: (rootPid) => this.roots.has(rootPid),
+      postCursor: (rootPid, cursorId, cell) => this.broker.postCursor(rootPid, cursorId, cell),
       settlePorts: (key) => broker.settlePorts(key),
       onRefused: (key, id) => broker.forkPrecommit?.evictOnRequest(key, id),
       onForkDisposed: (key, pid) => broker.forkPrecommit?.evictReservation(key, pid),

@@ -14,7 +14,7 @@ export interface PipeRingSource {
 }
 
 /** A held pipe end a relayed transfer goes to. */
-export interface RelayTarget {
+export interface PipeRelayTarget {
   readonly ring: PipeRing;
   readonly direction: PipeDirection;
   /** The end's description (`CanonicalOfd.id`), a user of the pipe's mapping. */
@@ -62,7 +62,7 @@ export class PipeRingRelay {
 
   /** One nonblocking transfer on `target`'s ring. */
   async serve(
-    target: RelayTarget,
+    target: PipeRelayTarget,
     op: number,
     request: Uint8Array,
     count: number,
@@ -117,7 +117,7 @@ export class PipeRingRelay {
   }
 }
 
-function reservation(target: RelayTarget) {
+function reservation(target: PipeRelayTarget) {
   return {
     pipeId: target.ring.pipeId,
     pid: target.ring.pid,

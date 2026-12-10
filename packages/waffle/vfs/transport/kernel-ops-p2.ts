@@ -23,7 +23,9 @@ import {
   VfsOpcode,
   type LaneView,
 } from "./lane-layout.js";
-import { decodePipeRings } from "./pipe-ring-wire.js";
+import { decodeCursorId, decodePipeRings } from "./pipe-ring-wire.js";
+import type { PipeRing } from "../../core/filesystem.js";
+import { SlotKind } from "../../core/slot-kind.js";
 import {
   assertDescriptionFits,
   decodeSlotCloses,
@@ -190,18 +192,30 @@ function handleNarrowGrant(host: Phase2DispatchHost, pid: number, req: Phase2OpR
 function handleInstallEndpoint(host: Phase2DispatchHost, pid: number, req: Phase2OpRequest): void {
   const proc = host.processTable.requireProcess(pid);
   const exact = (req.flags & EndpointInstallFlag.EXACT_FD) !== 0;
+  const kind = (req.flags & EndpointInstallFlag.KIND_MASK) as SlotKindValue;
   const fd = proc.fds.installEndpoint(
     {
-      kind: (req.flags & EndpointInstallFlag.KIND_MASK) as SlotKindValue,
+      kind,
       endpointId: Number(BigInt.asUintN(32, req.arg0)),
       secondary: (req.flags & EndpointInstallFlag.SECONDARY) !== 0,
       cloexec: (req.flags & EndpointInstallFlag.CLOEXEC) !== 0,
       grant: { base: BigInt.asUintN(64, req.arg1), inheriting: BigInt.asUintN(64, req.arg2) },
-      ring: decodePipeRings(req.payload, 1)[0],
+      ...installPayload(kind, req.payload),
     },
     exact ? Number(BigInt.asUintN(32, req.arg0 >> 32n)) : undefined,
   );
   host.finishOk(BigInt(fd), encodeSlotDescription(proc.fds.describe(fd), host.getPayloadView()));
+}
+
+/** What an `INSTALL_ENDPOINT` payload carries: a pipe end's ring or a synthetic file's cursor. */
+function installPayload(
+  kind: SlotKindValue,
+  payload: Uint8Array,
+): { readonly ring?: PipeRing; readonly cursor?: string } {
+  if (kind === SlotKind.PIPE) return { ring: decodePipeRings(payload, 1)[0] };
+  if (kind !== SlotKind.DEVICE) return {};
+  const cursor = decodeCursorId(payload);
+  return cursor === undefined ? {} : { cursor };
 }
 
 function handleInstallPipe(host: Phase2DispatchHost, pid: number, req: Phase2OpRequest): void {

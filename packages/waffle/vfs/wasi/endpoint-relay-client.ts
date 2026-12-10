@@ -1,6 +1,6 @@
 import type { Readiness } from "../../core/descriptors.js";
 import type { DescriptorControl } from "../../core/filesystem.js";
-import type { EndpointRelay, RelaySlot } from "../../core/relayed-pipe.js";
+import type { EndpointRelay, RelaySlot } from "../../core/relay/endpoint.js";
 import type { VfsGuestClient } from "../transport/guest-client.js";
 import {
   EndpointIoOp,
@@ -44,20 +44,25 @@ function gather(chunks: readonly Uint8Array[]): Uint8Array {
 }
 
 /**
- * The kernel's endpoint relay over `client`'s lane, one `ENDPOINT_IO` per transfer, naming the
- * slots `control` holds handles for. Only a lane that installs relayed pipes
- * (`installRelayedPipes`) loads it.
+ * The kernel's endpoint relay over `client`'s lane, one `ENDPOINT_IO` per operation, naming the
+ * slots `control` holds handles for. Only a lane that installs relayed endpoints
+ * (`installRelayedEndpoints`) loads it.
  */
 export function endpointRelayClient(
   client: VfsGuestClient,
   control: Pick<DescriptorControl, "inspectHandle">,
 ): EndpointRelay {
-  const invoke = (op: EndpointIoOp, slot: RelaySlot, count: number, payload?: Uint8Array) =>
+  const invoke = (
+    op: EndpointIoOp,
+    slot: RelaySlot,
+    count: number | bigint,
+    payload?: Uint8Array,
+  ) =>
     client.invokeSync(
       VfsOpcode.ENDPOINT_IO,
       op,
       BigInt(slot.fd),
-      BigInt(count),
+      BigInt.asUintN(64, BigInt(count)),
       BigInt(slot.incarnation),
       payload,
     );
@@ -77,9 +82,7 @@ export function endpointRelayClient(
       return result;
     },
     tryWrite(slot, chunks) {
-      const reply = invoke(EndpointIoOp.WRITE, slot, 0, gather(chunks));
-      if (reply.errno !== 0) return -posixToWasiErrno(reply.errno);
-      return Number(BigInt.asIntN(64, reply.res));
+      return result(invoke(EndpointIoOp.WRITE, slot, 0, gather(chunks)));
     },
     readiness(slot): Readiness {
       const reply = invoke(EndpointIoOp.POLL, slot, 0);
@@ -99,5 +102,21 @@ export function endpointRelayClient(
         nbytes: Number(reply.res >> NBYTES_SHIFT),
       };
     },
+    claim(slot, requested) {
+      return result(invoke(EndpointIoOp.READ, slot, requested));
+    },
+    seek(slot, delta, whence) {
+      const reply = invoke(EndpointIoOp.SEEK, slot, delta, Uint8Array.of(whence));
+      return reply.errno === 0 ? BigInt.asIntN(64, reply.res) : -posixToWasiErrno(reply.errno);
+    },
+    tell(slot) {
+      const reply = invoke(EndpointIoOp.TELL, slot, 0);
+      return reply.errno === 0 ? BigInt.asIntN(64, reply.res) : -posixToWasiErrno(reply.errno);
+    },
   };
+}
+
+/** A reply's `res` as a count or offset that fits a number, or its negative WASI errno. */
+function result(reply: { readonly errno: number; readonly res: bigint }): number {
+  return reply.errno === 0 ? Number(BigInt.asIntN(64, reply.res)) : -posixToWasiErrno(reply.errno);
 }

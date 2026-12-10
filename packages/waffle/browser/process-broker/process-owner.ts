@@ -107,6 +107,8 @@ export interface ProcessOwnerHostOptions {
   attachPipe(handle: unknown, rootPid: number): PipeNoticeDisposition;
   /** False once the page released the root `rootPid`. */
   rootLive(rootPid: number): boolean;
+  /** A synthetic file's offset cell a guest of root `rootPid` posted for the kernel to relay. */
+  postCursor?(rootPid: number, cursorId: unknown, cell: unknown): void;
   /** The image's `settlePorts` step, before its attachment port's page end closes. */
   settlePorts?(key: number): void;
   /** The owner refused request `id` on image `key` (evicts stale precommit targets). */
@@ -313,6 +315,7 @@ export class ProcessOwnerHost {
     this.joins = new AttachmentJoins({
       attachPipe: (handle, rootPid) => options.attachPipe(handle, rootPid),
       rootLive: (rootPid) => options.rootLive(rootPid),
+      postCursor: (rootPid, cursorId, cell) => options.postCursor?.(rootPid, cursorId, cell),
       forward: (image, seq, disposition) => this.forwardNotice(image, seq, disposition),
       announced: (key) => this.lanes.get(key)?.announced() ?? 0,
       attached: (key) => this.lanes.get(key)?.attached() ?? 0,

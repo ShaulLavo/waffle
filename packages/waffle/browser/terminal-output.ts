@@ -2,7 +2,16 @@ import { allocateSharedControl } from "../memory/control.js";
 // Original browser adapter: bounded terminal output between process Workers and the page. It
 // gives host terminal destinations the flow control of a real TTY: a write waits for room or
 // reports the exact prefix it accepted, and each root holds at most one budget of bytes.
-import type { Readiness, Stream } from "../core/descriptors.js";
+import { markUnmappableEndpoint } from "../core/descriptor-adopt.js";
+import {
+  DeviceEndpoint,
+  deviceEndpoint,
+  type DescriptorTable,
+  type Readiness,
+  type Stream,
+} from "../core/descriptors.js";
+import { NodeKinds } from "../core/node-kinds.js";
+import { deviceUnitOf, runtimeTerminalOf, runtimeTerminalUnit } from "../core/slot-kind.js";
 import {
   atomicsAdd,
   atomicsCompareExchange,
@@ -463,8 +472,12 @@ export function deliveredTerminalOutput(deliver: TerminalOutputDelivery): Runtim
   };
 }
 
-/** A host terminal description. Without `output`, writes fail with NOSYS. */
-/** A host destination. `kind: "pipe"` presents it to the guest as a pipe rather than a TTY. */
+/**
+ * A host destination: the page's stdio for the process's root, `target`. `kind: "pipe"` presents
+ * it to the guest as a pipe rather than a TTY. Without `output`, writes fail with NOSYS. Its kernel
+ * slot names the destination (`runtimeTerminalUnit`), so another lane of the process reaches the
+ * same destination through its own output (`installRuntimeTerminals`).
+ */
 export function hostTerminalStream(
   target: 0 | 1 | 2,
   output: RuntimeTerminalOutput | undefined,
@@ -486,6 +499,10 @@ export function hostTerminalStream(
   };
   return {
     kind,
+    kernelEndpoint: deviceEndpoint(
+      DeviceEndpoint.HOST_STREAM,
+      runtimeTerminalUnit(target, kind === NodeKinds.PIPE),
+    ),
     read,
     tryRead: read,
     write: (chunks) => send(true, chunks),
@@ -496,4 +513,25 @@ export function hostTerminalStream(
     },
     ...(output?.notification ? { notification: output.notification } : {}),
   };
+}
+
+/**
+ * Install the host-stream materializer of a lane in its own realm (a thread's Worker): a runtime
+ * terminal another lane of the process installed is the same page destination here, written
+ * through this lane's own `output`, which the page delivers to the root's destination as it does
+ * the installing lane's. Exec and spawn cannot carry it from here. A host stream with no
+ * destination (an embedder's `WorkerExecutor.stdio`, or `Wasi`'s callback terminal) is a callback
+ * in the realm that made it: it stays unmappable, and every transfer fails `ENOTSUP`.
+ */
+export function installRuntimeTerminals(
+  table: DescriptorTable,
+  output: RuntimeTerminalOutput | undefined,
+  checkActive?: () => void,
+): void {
+  table.setDeviceMaterializer(DeviceEndpoint.HOST_STREAM, (slot) => {
+    const terminal = runtimeTerminalOf(deviceUnitOf(slot.endpointId));
+    if (!terminal) return undefined;
+    const kind = terminal.pipe ? NodeKinds.PIPE : NodeKinds.TERMINAL;
+    return markUnmappableEndpoint(hostTerminalStream(terminal.target, output, checkActive, kind));
+  });
 }

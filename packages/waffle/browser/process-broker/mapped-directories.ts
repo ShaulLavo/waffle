@@ -1,5 +1,6 @@
 import type { WorkerPipeBroker } from "../../proc/worker-pipes.js";
 import type { PipeRingServer } from "../../vfs/worker/host-client.js";
+import type { ServedCursors } from "./served-cursors.js";
 
 /**
  * The launched images that may still map each process directory. An image leaves once its
@@ -103,11 +104,12 @@ type ServedPipes = Pick<WorkerPipeBroker, "sharedHandle" | "rootOf">;
 
 /**
  * Serve the page's pipes to the fs kernel, which counts as a mapper of each pipe's root
- * directory in `ledger` until it lets the pipe go.
+ * directory in `ledger` until it lets the pipe go, and the synthetic-file cursors guests posted.
  */
-export function kernelPipeServer(
+export function kernelEndpointServer(
   pipes: ServedPipes,
   ledger: KernelMappedPipes,
+  cursors: ServedCursors,
   report: (error: unknown) => void,
 ): PipeRingServer {
   return {
@@ -125,5 +127,7 @@ export function kernelPipeServer(
     },
     unmap: (pipeId) => ledger.unmapped(pipeId),
     fault: report,
+    cursor: (cursorId) => cursors.cursor(cursorId),
+    cursorReleased: (cursorId) => cursors.released(cursorId),
   };
 }

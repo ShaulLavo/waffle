@@ -414,8 +414,8 @@ Waffle serves these read-only files in `/etc` from one table, without storing th
   file) all support the synthetic files. Write, truncate (`O_TRUNC`), and `fd_filestat_set_size`
   return `EACCES` (2); `O_CREAT | O_EXCL` returns `EEXIST` (20); `O_DIRECTORY` or a trailing slash
   returns `ENOTDIR` (54).
-- **Descriptors:** An open synthetic file is one open description: `dup`, spawn inheritance and
-  descriptor transfer share its offset, while `/dev/fd/N` and `fd_reopen` open the file again at
+- **Descriptors:** An open synthetic file is one open description: `dup`, spawn inheritance,
+  descriptor transfer and the process's other threads share its offset, while `/dev/fd/N` and `fd_reopen` open the file again at
   offset 0, including in a spawn's staged actions. A spawn request names an inherited synthetic
   file by its table entry, and the process owner regenerates the contents from the root, failing
   with `EINVAL` when the root does not serve that file. A transfer between workers carries the

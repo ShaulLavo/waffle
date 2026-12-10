@@ -9,6 +9,8 @@ import {
 } from "../core/descriptors.js";
 import { RIGHT_FD_FILESTAT_GET, RIGHT_FD_READ, RIGHT_POLL_FD_READWRITE } from "../core/rights.js";
 import { PipeController } from "../proc/pipes.js";
+import { deviceEndpointId, runtimeTerminalUnit } from "../core/slot-kind.js";
+import { SyntheticFile, syntheticFileCode } from "../core/synthetic-files.js";
 import { Errno, VfsErrnoError } from "../vfs/errno.js";
 import { KernelProcessTable, SlotAccess, SlotKind } from "../vfs/kernel/index.js";
 import { VfsEngine } from "../vfs/engine.js";
@@ -194,6 +196,40 @@ test("INSTALL_ENDPOINT refuses guest-chosen pipe ids, zero terminal ids, unknown
   expect(refused(SlotKind.TTY, 0)).toBe(Errno.EINVAL);
   expect(refused(SlotKind.DEVICE, 0)).toBe(Errno.EINVAL);
   expect(refused(SlotKind.DEVICE, 99)).toBe(Errno.EINVAL);
+  // A device's unit is checked as its kind is: each kind has only the units it serves.
+  expect(refused(SlotKind.DEVICE, deviceEndpointId(DeviceEndpoint.NULL, 1))).toBe(Errno.EINVAL);
+  expect(refused(SlotKind.DEVICE, deviceEndpointId(DeviceEndpoint.SYNTHETIC_FILE, 0))).toBe(
+    Errno.EINVAL,
+  );
+  expect(refused(SlotKind.DEVICE, deviceEndpointId(DeviceEndpoint.SYNTHETIC_FILE, 99))).toBe(
+    Errno.EINVAL,
+  );
+  expect(refused(SlotKind.DEVICE, deviceEndpointId(DeviceEndpoint.HOST_STREAM, 200))).toBe(
+    Errno.EINVAL,
+  );
+  expect(() =>
+    proc.fds.installEndpoint({
+      kind: SlotKind.DEVICE,
+      endpointId: DeviceEndpoint.NULL,
+      secondary: false,
+      cloexec: false,
+      grant,
+      cursor: "cursor",
+    }),
+  ).toThrow(VfsErrnoError);
+  for (const file of Object.values(SyntheticFile)) {
+    const unit = syntheticFileCode(file);
+    const slot = install(SlotKind.DEVICE, deviceEndpointId(DeviceEndpoint.SYNTHETIC_FILE, unit));
+    expect(proc.fds.describe(slot)).toMatchObject({
+      endpointId: deviceEndpointId(DeviceEndpoint.SYNTHETIC_FILE, unit),
+      relay: false,
+    });
+  }
+  const terminal = install(
+    SlotKind.DEVICE,
+    deviceEndpointId(DeviceEndpoint.HOST_STREAM, runtimeTerminalUnit(1, false)),
+  );
+  expect(proc.fds.describe(terminal).relay).toBe(true);
   expect(refused(SlotKind.VFS, 1)).toBe(Errno.EINVAL);
   const tty = install(SlotKind.TTY, 31);
   expect(proc.fds.describe(tty)).toMatchObject({

@@ -45,6 +45,7 @@ import {
   type HostWatchNotification,
   type HostWriteFileResult,
   type InstalledSocketFd,
+  isCursorEvent,
   isPipeRingEvent,
   type KernelWorkerInitConfig,
   type KernelWorkerInitResult,
@@ -55,6 +56,8 @@ import {
   type KernelWorkerRequest,
   type KernelWorkerResponse,
   type PipeRingEvent,
+  CursorEventType,
+  type CursorEvent,
   PipeRingEventType,
   type PosixBoundSocketPath,
   type PosixSocketKey,
@@ -309,6 +312,10 @@ export class VfsWorkerHostClient {
       this.pipeRingEvent(data);
       return;
     }
+    if (isCursorEvent(data)) {
+      this.cursorEvent(data);
+      return;
+    }
     if (data.type === "watch-wake") {
       for (const listener of Array.from(this.watchWakeListeners)) {
         isolate(() => listener(data.laneId));
@@ -444,6 +451,27 @@ export class VfsWorkerHostClient {
     if (!server) return;
     if (data.type === PipeRingEventType.RELEASED) isolate(() => server.unmap(data.pipeId));
     else isolate(() => server.fault(new Error(data.message)));
+  }
+
+  /**
+   * The kernel's requests for the synthetic-file cursors it relays. A request waits for the lane's
+   * post of the cell; a page that serves no pipes answers `undefined`.
+   */
+  private cursorEvent(data: CursorEvent): void {
+    const server = this.pipeRingServer;
+    if (data.type === CursorEventType.RELEASED) {
+      if (server) isolate(() => server.cursorReleased(data.cursor));
+      return;
+    }
+    const reply = data.reply;
+    const answer = (cell: SharedArrayBuffer | undefined) => {
+      reply.postMessage(cell);
+      reply.close();
+    };
+    if (!server) return answer(undefined);
+    let cell: Promise<SharedArrayBuffer | undefined> = Promise.resolve(undefined);
+    isolate(() => (cell = server.cursor(data.cursor)));
+    void cell.then(answer, () => answer(undefined));
   }
 
   /**
@@ -1505,7 +1533,7 @@ function disposedError(): VfsErrnoError {
   return new VfsErrnoError(Errno.EBADF, "VFS Kernel Worker is disposed");
 }
 
-/** What the page serves the kernel for the pipe rings it holds. */
+/** What the page serves the kernel for the endpoints it relays: pipe rings and cursors. */
 export interface PipeRingServer {
   /** Pipe `pipeId`'s shared state, held for the kernel until `unmap`; `undefined` if not served. */
   map(pipeId: string): PipeSharedHandle | undefined;
@@ -1513,6 +1541,13 @@ export interface PipeRingServer {
   unmap(pipeId: string): void;
   /** The kernel could not release a ring reference it held, so the reference leaked. */
   fault(error: Error): void;
+  /**
+   * Synthetic-file cursor `cursorId`'s cell, once a lane posted it; `undefined` once nothing will.
+   * The page keeps the cell for the kernel until `cursorReleased`.
+   */
+  cursor(cursorId: string): Promise<SharedArrayBuffer | undefined>;
+  /** The description that installed cursor `cursorId` is gone. */
+  cursorReleased(cursorId: string): void;
 }
 
 /** Run a page callback whose throw must not interrupt the caller's cleanup. */

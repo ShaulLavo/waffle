@@ -75,6 +75,26 @@ export function decodePipeRings(payload: Uint8Array, count: number): readonly Pi
   return rings;
 }
 
+/** The longest shared-cursor id an install names, in UTF-8 bytes. */
+const MAX_CURSOR_ID_BYTES = 64;
+
+/**
+ * A synthetic file's `INSTALL_ENDPOINT` payload: the id its lane published the file's shared
+ * cursor under, as UTF-8.
+ */
+export function encodeCursorId(id: string): Uint8Array {
+  return encoder.encode(id);
+}
+
+/** The shared-cursor id a device install names, or `undefined` from an empty payload. */
+export function decodeCursorId(payload: Uint8Array): string | undefined {
+  if (payload.byteLength === 0) return undefined;
+  if (payload.byteLength > MAX_CURSOR_ID_BYTES) {
+    throw new VfsErrnoError(Errno.EINVAL, "Shared cursor id is too long");
+  }
+  return decoder.decode(payload);
+}
+
 function truncated(): VfsErrnoError {
   return new VfsErrnoError(Errno.EINVAL, "Truncated pipe ring");
 }

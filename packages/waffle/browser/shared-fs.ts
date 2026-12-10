@@ -1919,9 +1919,10 @@ export class SharedFilesystem {
   }
 
   /**
-   * Serve the pipes `resolve` names by id to the kernel: lanes then hand it the rings of the pipe
+   * Serve the pipes `server` names by id to the kernel: lanes then hand it the rings of the pipe
    * ends they install, so a lane that cannot map a ring reaches it through the kernel and the
-   * process's last close of an end releases it whichever lane closes it.
+   * process's last close of an end releases it whichever lane closes it. The kernel maps the
+   * synthetic-file cursors lanes posted through `server` too.
    */
   servePipeRings(server: PipeRingServer): Promise<void> {
     this.pipeRingServer = server;
@@ -1933,6 +1934,9 @@ export class SharedFilesystem {
       },
       unmap: (pipeId) => this.kernelUnmapped(pipeId),
       fault: (error) => server.fault(error),
+      cursor: (cursorId) =>
+        this.kernelStopped ? Promise.resolve(undefined) : server.cursor(cursorId),
+      cursorReleased: (cursorId) => server.cursorReleased(cursorId),
     });
   }
 

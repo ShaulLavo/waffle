@@ -48,9 +48,12 @@ export function initialStdio(
       stdio: { 0: null, 1: null, 2: null },
       discarded: ownedStreams(ownedStdio),
     };
+  // The root's stdio are its page destinations. Stdin has no input, so a read is end of file, as
+  // a child's inherited stdin is; naming it lets every lane of the process reach the same one.
   if (!ownedStdio && hostOutput)
     return {
       stdio: {
+        0: hostTerminalStream(0, hostOutput, checkIoActive),
         1: hostTerminalStream(1, hostOutput, checkIoActive),
         2: hostTerminalStream(2, hostOutput, checkIoActive),
       },

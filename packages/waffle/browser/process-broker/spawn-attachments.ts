@@ -22,6 +22,8 @@ export interface AttachmentJoinsHost {
   attachPipe(handle: unknown, rootPid: number): PipeNoticeDisposition;
   /** False once the root the image was admitted under is released. */
   rootLive(rootPid: number): boolean;
+  /** A synthetic file's offset cell a guest of root `rootPid` posted for the kernel to relay. */
+  postCursor?(rootPid: number, cursorId: unknown, cell: unknown): void;
   /** Forward the notice's terminal disposition to the owner. */
   forward(image: number, seq: number, disposition: PipeNoticeDisposition): void;
   /** Pipe notices the image counted on its lane, read after its stop settled. */
@@ -132,6 +134,7 @@ export class AttachmentJoins {
 
   private message(join: Join, message: AttachmentPortMessage): void {
     if (message?.type === AttachmentPortType.PIPE) return this.pipe(join, message.handle);
+    if (message?.type === AttachmentPortType.CURSOR) return this.cursor(join, message);
     if (
       message?.type !== AttachmentPortType.ATTACH &&
       message?.type !== AttachmentPortType.WITHDRAWN
@@ -163,6 +166,12 @@ export class AttachmentJoins {
     if (id <= join.disposedThrough || join.ownerSettled) return;
     if (id > this.host.published(join.key) + 1) return this.violate(join);
     join.stored.set(id, message.attachment);
+  }
+
+  /** A synthetic file's offset cell, kept for the kernel while the image's root lives. */
+  private cursor(join: Join, message: { readonly cursor: unknown; readonly cell: unknown }): void {
+    if (this.host.rootLive(join.rootPid))
+      this.host.postCursor?.(join.rootPid, message.cursor, message.cell);
   }
 
   private pipe(join: Join, handle: unknown): void {

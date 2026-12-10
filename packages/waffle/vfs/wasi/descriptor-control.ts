@@ -4,11 +4,13 @@ import type {
   FileHandle,
   FileStat,
   KernelBinding,
+  CursorPublisher,
   KernelEndpoint,
   SlotCacheSnapshot,
   SlotGrantView,
 } from "../../core/filesystem.js";
 import { EBADF } from "../../core/control/errno.js";
+import { allocateSharedControl } from "../../memory/allocator.ts";
 import { NodeKinds } from "../../core/node-kinds.js";
 import { SLOT_CLOSED } from "../../core/slot-closed.js";
 import { SlotKind } from "../../core/slot-kind.js";
@@ -116,6 +118,18 @@ export interface VfsDescriptorControlHost {
   holdRing(handle: FileHandle, release: () => void): void;
   /** The ring release `handle` holds, if any. */
   ringHold(handle: FileHandle): (() => void) | undefined;
+  /** Where this lane publishes synthetic files' shared cursors, if anything serves them. */
+  cursorPublisher(): CursorPublisher | undefined;
+}
+
+/** The id `endpoint`'s shared cursor is published under, when it has one and the lane publishes. */
+function publishedCursor(
+  host: VfsDescriptorControlHost,
+  endpoint: KernelEndpoint,
+): string | undefined {
+  const publish = host.cursorPublisher();
+  if (!publish || !endpoint.shareCursor) return undefined;
+  return publish(endpoint.shareCursor(allocateSharedControl));
 }
 
 /**
@@ -244,6 +258,7 @@ export function createVfsDescriptorControl(
     },
     installEndpoint: (endpoint, grant, cloexec, targetFd) =>
       slotCall(() => {
+        const cursor = publishedCursor(host, endpoint);
         const description = installEndpointSlot(client, {
           kind: endpoint.slotKind as SlotKindValue,
           endpointId: endpoint.endpointId,
@@ -252,6 +267,7 @@ export function createVfsDescriptorControl(
           grant,
           ...(targetFd === undefined ? {} : { targetFd }),
           ...(endpoint.ring === undefined ? {} : { ring: endpoint.ring }),
+          ...(cursor === undefined ? {} : { cursor }),
         });
         const binding = described(description, ENDPOINT_NODE_KIND);
         return holdInstalledRing(host, endpoint, description, binding);

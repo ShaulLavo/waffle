@@ -29,6 +29,7 @@ import type {
 import type { VfsRootedFilesystem } from "../rooted.js";
 import { TmpfsBudget, TmpfsDriver } from "../tmpfs.js";
 import { VfsKernelDispatcher } from "../transport/kernel-dispatcher.js";
+import { RelayTargetKind, type EndpointRelayServer } from "../transport/kernel-ops-relay.js";
 import { LaneSupervisor } from "../transport/supervisor.js";
 import {
   DEFAULT_GUEST_GID,
@@ -46,6 +47,7 @@ import {
   StorageBackend,
 } from "../types.js";
 import { ExecutableLeaseTable } from "./executable-leases.js";
+import { KernelCursors } from "./kernel-cursors.js";
 import { KernelPipeRings } from "./kernel-pipe-rings.js";
 import type { ExtentDisk } from "../diskfs/disk.js";
 import type { OpfsExtentDisk as OpfsDisk } from "../diskfs/opfs-disk.js";
@@ -198,6 +200,20 @@ export class VfsKernelWorkerHost {
     () => this.emitEvent,
     () => !this.disposed,
   );
+  /** `ENDPOINT_IO`'s server: each part loads on the first operation that reaches it. */
+  private readonly endpointRelay: EndpointRelayServer = {
+    serve: async (target, op, request, arg, reply) => {
+      if (target.kind === RelayTargetKind.CURSOR) {
+        return (await this.cursors.server()).serve(target, op, request, arg);
+      }
+      return (await this.pipeRings.server()).serve(target, op, request, Number(arg), reply);
+    },
+  };
+  /** The synthetic-file cursors lanes post to the page, which the kernel relays on request. */
+  private readonly cursors = new KernelCursors(
+    () => this.emitEvent,
+    () => !this.disposed,
+  );
 
   constructor(emitEvent?: KernelEventSink, options: KernelWorkerHostOptions = {}) {
     this.emitEvent = emitEvent;
@@ -214,7 +230,9 @@ export class VfsKernelWorkerHost {
       this.emitEvent?.({ type: "last-fd-closed", drop });
     };
     const onLastRef = (drop: LastRefDrop) => {
-      if (this.disposed || drop.kind !== OfdResourceKind.SOCKET_END) return;
+      if (this.disposed) return;
+      if (drop.cursor !== undefined) this.cursors.ended(drop.descriptionId, drop.cursor);
+      if (drop.kind !== OfdResourceKind.SOCKET_END) return;
       this.emitEvent?.({ type: "last-ref-drop", drop });
     };
     this.processTable = new KernelProcessTable(this.engine, {
@@ -248,7 +266,7 @@ export class VfsKernelWorkerHost {
       onWatchWake: (laneId) => {
         if (!this.disposed) this.emitEvent?.({ type: "watch-wake", laneId });
       },
-      relayEndpoints: () => this.pipeRings.server(),
+      relayEndpoints: () => Promise.resolve(this.endpointRelay),
     });
     this.spawns = new SpawnHost({
       supervisor: this.supervisor,

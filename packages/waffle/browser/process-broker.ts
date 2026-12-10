@@ -92,7 +92,8 @@ import {
 } from "./process-broker/native-consumers.js";
 import { ProcessControllers } from "./process-broker/process-controllers.js";
 import { AdapterLaunches } from "./process-broker/adapter-launches.js";
-import { kernelPipeServer } from "./process-broker/mapped-directories.js";
+import { kernelEndpointServer } from "./process-broker/mapped-directories.js";
+import { ServedCursors } from "./process-broker/served-cursors.js";
 import type {
   BrowserProcessBrokerOptions,
   MemoryGroupLaunch,
@@ -180,6 +181,8 @@ export class BrowserProcessBroker {
   private readonly controllers: ProcessControllers;
   private readonly launches: AdapterLaunches;
   private readonly terminalOutputs: TerminalOutputs;
+  /** Synthetic-file offset cells guests posted, which the fs kernel maps to relay them. */
+  private readonly cursors = new ServedCursors();
   private readonly images: ProcessImages;
   private readonly fences = new Map<number, Promise<void>>();
   private readonly diagnostics: StartupDiagnostics;
@@ -249,6 +252,7 @@ export class BrowserProcessBroker {
       releaseEgress: (imageKey) => this.images.egress.releaseImage(imageKey),
       executableName: (parentPid, executable) => this.images.executableName(parentPid, executable),
       attachPipe: (handle, rootPid) => this.pipes.attach(handle, rootPid),
+      postCursor: (rootPid, cursorId, cell) => this.cursors.post(rootPid, cursorId, cell),
       bindPipe: (reservation, fdflags) => this.pipes.bind(reservation, fdflags),
       releasePipe: (reservation) => this.pipes.release(reservation),
       settlePorts: (key) => this.images.settleOwnerPorts(key),
@@ -429,7 +433,9 @@ export class BrowserProcessBroker {
     // Before any process lane attaches: every pipe end a process installs hands its ring over.
     options.filesystem
       .servePipeRings(
-        kernelPipeServer(this.pipes, this.images.kernelPipes, (error) => this.report(error)),
+        kernelEndpointServer(this.pipes, this.images.kernelPipes, this.cursors, (error) =>
+          this.report(error),
+        ),
       )
       .catch((error: unknown) => this.report(error));
     this.controllers = new ProcessControllers(
@@ -603,6 +609,7 @@ export class BrowserProcessBroker {
       this.signals.clearRoot(pid);
       this.rootDirectories.forgetTransport(pid);
       this.terminalOutputs.retire(pid);
+      this.cursors.rootRetired(pid);
       this.rootDirectories.forgetRegistry(pid);
       this.releaseAcquiredProcess(pid);
       try {

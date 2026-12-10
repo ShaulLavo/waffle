@@ -333,7 +333,7 @@ describe("D1a-1: shared slot table, pin-word last-close scan, task lock owner, f
     const ttyMaster = new CanonicalOfd({ kind: "tty", endpointId: 12, role: "master" });
     const ttySlave = new CanonicalOfd({ kind: "tty", endpointId: 13, role: "slave" });
     const sockEnd = new CanonicalOfd({ kind: "socket-end", endpointId: 505, datagram: false });
-    const devOfd = new CanonicalOfd({ kind: "device", deviceKind: 9 });
+    const devOfd = new CanonicalOfd({ kind: "device", deviceKind: 9, unit: 0 });
 
     const fdMaster = parent.install(ttyMaster);
     const fdSlave = parent.install(ttySlave);

@@ -1,6 +1,7 @@
 import { allocateSharedControl } from "../../memory/allocator.js";
 import {
   arrayAppend,
+  cryptoRandomUUID,
   isSharedArrayBuffer,
   objectGetOwnPropertyDescriptor,
   objectGetPrototypeOf,
@@ -158,6 +159,7 @@ export const AttachmentPortType = objectFreeze({
   ATTACH: "attach",
   WITHDRAWN: "withdrawn",
   PIPE: "pipe",
+  CURSOR: "cursor",
 });
 
 /** Guest to page, on the image's attachment port, in the order the guest posted them. */
@@ -168,7 +170,12 @@ export type AttachmentPortMessage =
       readonly attachment: SpawnAttachment;
     }
   | { readonly type: typeof AttachmentPortType.WITHDRAWN; readonly id: number }
-  | { readonly type: typeof AttachmentPortType.PIPE; readonly handle: unknown };
+  | { readonly type: typeof AttachmentPortType.PIPE; readonly handle: unknown }
+  | {
+      readonly type: typeof AttachmentPortType.CURSOR;
+      readonly cursor: string;
+      readonly cell: SharedArrayBuffer;
+    };
 
 /** The guest's end of its image's attachment port. */
 export class OwnerAttachmentPort {
@@ -189,6 +196,15 @@ export class OwnerAttachmentPort {
   postPipe(handle: PipeEndpointHandle): void {
     this.port.postMessage({ type: AttachmentPortType.PIPE, handle });
     this.announce();
+  }
+  /**
+   * Post a synthetic file's offset cell under a new unguessable id and return the id, which the
+   * file's kernel slot carries: the kernel maps the cell from the page by it.
+   */
+  postCursor(cell: SharedArrayBuffer): string {
+    const cursor = cryptoRandomUUID();
+    this.port.postMessage({ type: AttachmentPortType.CURSOR, cursor, cell });
+    return cursor;
   }
 }
 

@@ -142,9 +142,26 @@ local one, so a signal interrupts it with `EINTR` and a job stop parks it. A pip
 process's root notifies that word, so the wait sleeps until the pipe changes. A pipe from elsewhere
 notifies a word of its own, so the wait rechecks every 10 ms, as a local end of such a pipe does.
 Exec and spawn refuse a relayed end with `ENOTSUP`, since only the kernel reaches
-its ring. Terminals, host streams and the synthetic `/etc` files are not relayed: I/O on one that
-another Worker holds fails with `ENOTSUP`. Pipes a guest creates inside its own realm, which no page
-serves, hand the kernel no ring: their ends release themselves on close as before.
+its ring. Pipes a guest creates inside its own realm, which no page serves, hand the kernel no ring:
+their ends release themselves on close as before.
+
+A synthetic `/etc` file has the same text in every Worker, so another lane builds it itself and
+shares only its open description's offset. The lane that opens the file posts the offset's 8-byte
+cell to the page on its image's attachment port, under a random id that the file's kernel slot
+carries. Another lane reads, seeks and tells with `ENDPOINT_IO`, which the kernel runs on the cell:
+it asks the page for the cell the first time it needs it, waiting for the post if the request
+arrives first, and drops it, and tells the page to drop it, once the description is gone.
+`fd_read` claims the span it reads, so reads from both lanes never overlap; `fd_seek` needs
+`fd_seek` in the slot's grant and `fd_tell` either right. A root's retirement drops any cell
+its processes posted.
+
+The root's stdio under the default launcher are its page terminal destinations, and their kernel
+slots name the destination. Another lane writes them through its own terminal output buffer,
+which the page delivers to the same destination, and reads stdin as end of file, as the first lane
+does. A host stream with no destination, such as a stream an embedder passes as a Worker's stdio
+(`WorkerExecutor.stdio`) or the `Wasi` callback terminal, is a callback in the Worker that made it:
+I/O on it from another Worker fails with `ENOTSUP`, and so does I/O on a terminal endpoint another
+Worker holds. Exec and spawn refuse a relayed synthetic file or terminal with `ENOTSUP`.
 
 If the kernel cannot release a reference it holds, because the page no longer serves the pipe or
 the relay failed to load, the page reports it as a runtime error. A lost filesystem kernel ends

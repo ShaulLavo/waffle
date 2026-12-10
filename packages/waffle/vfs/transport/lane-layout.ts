@@ -290,14 +290,16 @@ export const VfsOpcode = {
    */
   RESERVE_FD: 78,
   /**
-   * Serve one nonblocking transfer on a pipe end whose ring the calling realm cannot map: the end
-   * the caller's slot `arg0` binds at incarnation `arg2`, whose ring the kernel holds for the lane
-   * that installed it. `flags` is the `EndpointIoOp`; the slot's exact grant must hold
-   * `RIGHT_FD_READ`, `RIGHT_FD_WRITE` or `RIGHT_POLL_FD_READWRITE` for it. `READ` reads at most
-   * `arg1` bytes into the reply payload, `WRITE` writes the request payload, and `res` is the byte
-   * count. `POLL` replies with `EndpointReadiness` bits in `res`. A slot that is gone or replaced
-   * fails `EBADF`, a grant without the right `ENOTCAPABLE`, a transfer that would block `EAGAIN`,
-   * and an end whose ring the kernel does not hold `ENOTSUP`.
+   * Serve one nonblocking operation on an endpoint the calling realm cannot map: the endpoint the
+   * caller's slot `arg0` binds at incarnation `arg2`, which the kernel reaches for the lane that
+   * installed it (a pipe end's ring, or a synthetic file's offset cell). `flags` is the
+   * `EndpointIoOp`; the slot's exact grant must hold its right: `RIGHT_FD_READ`, `RIGHT_FD_WRITE`,
+   * `RIGHT_POLL_FD_READWRITE`, `RIGHT_FD_SEEK`, or for `TELL` either `RIGHT_FD_TELL` or
+   * `RIGHT_FD_SEEK`. On a pipe end `READ` reads at most `arg1` bytes into the reply payload,
+   * `WRITE` writes the request payload, and `res` is the byte count; `POLL` replies with
+   * `EndpointReadiness` bits in `res`. A slot that is gone or replaced fails `EBADF`, a grant
+   * without the right `ENOTCAPABLE`, a transfer that would block `EAGAIN`, and an endpoint the
+   * kernel does not reach `ENOTSUP`.
    */
   ENDPOINT_IO: 79,
 } as const;
@@ -436,11 +438,19 @@ export const CloseFlag = objectFreeze({
  */
 export const CLOSE_ENTRY_HELD = 0x8000_0000;
 
-/** `ENDPOINT_IO` operations. */
+/**
+ * `ENDPOINT_IO` operations. On a pipe end `READ`, `WRITE` and `POLL` move bytes or report the
+ * ring's readiness. A synthetic file's text is the same in every realm, so the kernel relays only
+ * its description's offset: `READ` claims up to `arg1` bytes and replies the claimed span's start
+ * in `res` (the file length once the offset is at the end), `SEEK` moves the offset by `arg1` (a signed 64-bit delta) from the `VirtualWhence`
+ * in the request payload's first byte and replies the new offset, and `TELL` replies the offset.
+ */
 export const EndpointIoOp = objectFreeze({
   READ: 0,
   WRITE: 1,
   POLL: 2,
+  SEEK: 3,
+  TELL: 4,
 } as const);
 export type EndpointIoOp = (typeof EndpointIoOp)[keyof typeof EndpointIoOp];
 
