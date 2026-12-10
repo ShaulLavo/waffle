@@ -69,6 +69,14 @@ These follow FIFO open itself but did not land with it. Each belongs to this pla
   the charge and the holder row back to baseline.
 - The toybox `mkfifo` program row.
 
+## 5. Poll at end of file
+
+The kernel reports a drained FIFO end with no writer as a hangup with nothing readable, as Linux's
+`pipe_poll` does. A guest still sees `POLLIN | POLLHUP`: WASI's `poll_oneoff` reports a hangup as a
+read event, and wasi-libc's `ppoll` sets `POLLRDNORM` for every read event. The fix belongs in our
+wasi-libc's `ppoll` (no `POLLRDNORM` for a hangup with no bytes), with a pin update, and it covers
+plain pipes too. `posix-modes`' `fifo-peers` then checks `POLLIN` at `poll-drained` again.
+
 Done when the spawn and exec paths export a FIFO end, every test above passes on Bun and in
 Chromium, Firefox and WebKit Workers, and `docs/vfs.md` no longer limits a FIFO end to the process
 that opened it.

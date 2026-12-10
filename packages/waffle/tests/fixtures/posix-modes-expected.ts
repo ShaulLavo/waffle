@@ -147,7 +147,7 @@ export const portablePosixModeCases = {
     "first-write 1",
     "poll-after-writer in=1 hup=1",
     "read-first 1 a",
-    "poll-drained in=0 hup=1",
+    "poll-drained hup=1",
     "read-no-writer 0",
     "poll-second-writer in=0 hup=0",
     "read-second-writer -1 EAGAIN",

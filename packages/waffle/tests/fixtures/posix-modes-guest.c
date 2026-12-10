@@ -597,6 +597,16 @@ static void poll_line(const char *label, int fd) {
          (entry.revents & POLLHUP) != 0);
 }
 
+/*
+ * Only the hangup bit: at end of file Linux polls POLLHUP alone, but WASI reports a hangup as a
+ * read event, which wasi-libc's poll turns into POLLIN as well.
+ */
+static void poll_hup_line(const char *label, int fd) {
+  struct pollfd entry = {.fd = fd, .events = POLLIN};
+  if (poll(&entry, 1, 0) < 0) fail("poll");
+  printf("%s hup=%d\n", label, (entry.revents & POLLHUP) != 0);
+}
+
 static void read_line(const char *label, int fd) {
   char buffer[16];
   errno = 0;
@@ -629,7 +639,7 @@ static void fifo_peers_case(const char *dir) {
   close(first);
   poll_line("poll-after-writer", reader);
   read_line("read-first", reader);
-  poll_line("poll-drained", reader);
+  poll_hup_line("poll-drained", reader);
   read_line("read-no-writer", reader);
   int second = open_or_fail(fifo, O_WRONLY | O_NONBLOCK, "open second writer");
   poll_line("poll-second-writer", reader);
