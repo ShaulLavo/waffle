@@ -350,3 +350,35 @@ test("the connector gets only names still live when it is called", async () => {
     expect(target).toEqual({ host: "8.8.8.8", port: 443 });
   });
 });
+
+test("upstream truncation teaches nothing; the forwarder's own UDP truncation still learns", async () => {
+  await withForwarder(async ({ table }) => {
+    const world = egressRecord();
+    // TC set by `resolve`: the record sets may be partial.
+    await learnThrough(table, world, "partial.test", (asked) =>
+      truncated(responseWith(asked, [a("partial.test", "8.8.8.8")])),
+    );
+    expect((await connectTarget(table, world, "8.8.8.8")).names).toBeUndefined();
+    // A complete answer too large for the guest's 512-byte UDP limit: the guest gets TC and no
+    // answers, and still the name is learned from the complete answer.
+    const addresses = Array.from({ length: 40 }, (_, index) => `8.8.4.${index + 1}`);
+    const ep = udp(table);
+    sendTo(ep, query("large.test", RrType.A), SERVER, world.egress);
+    await until(() => world.resolves.length === 2);
+    const asked = world.resolves[1]!;
+    asked.settle(
+      responseWith(
+        asked.query,
+        addresses.map((address) => a("large.test", address)),
+      ),
+    );
+    await until(() => ep.readiness().readable);
+    const reply = header(ep.datagram!.receive(65_536, false)!.bytes);
+    expect({ truncated: reply.truncated, answers: reply.answers }).toEqual({
+      truncated: true,
+      answers: 0,
+    });
+    table.onLastRef(ep.id);
+    expect((await connectTarget(table, world, "8.8.4.40")).names).toEqual(["large.test"]);
+  });
+});

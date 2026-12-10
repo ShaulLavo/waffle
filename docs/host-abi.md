@@ -2430,14 +2430,17 @@ to it closed.
   with `TC` set, its question and, if the query had one, an `OPT` record, so the client retries
   over TCP. Over TCP each message has a two-byte length; a query may be 4,096 bytes (a longer
   frame closes the connection) and a reply 65,535.
-- **Hints.** When the forwarder delivers a complete (not truncated) `NOERROR` answer to an `A`
-  or `AAAA` question, the question's record learns each address of that type and class `IN` at
-  the end of the answer's CNAME chain, under the question name, as described in
+- **Hints.** When `resolve` returns a complete `NOERROR` answer to an `A` or `AAAA` question,
+  the question's record learns each address of that type and class `IN` at the end of the
+  answer's CNAME chain, under the question name, as described in
   [Outbound egress](#outbound-egress). The chain must start at the question name, give each name
   on it at most one `IN` CNAME to a name not yet on it, and hold at most eight hops; any other
   shape, an unreadable record or a question name that is not a hostname adds nothing. Ignored,
-  late and failed exchanges add nothing, and so does an answer `resolve` returns with `TC` set,
-  which may hold partial record sets (RFC 2181 §9).
+  late and failed exchanges add nothing.
+- **Truncation.** An answer `resolve` returns with `TC` already set may hold partial record sets
+  (RFC 2181 §9), so it neither adds nor removes a hint. The forwarder's own truncation of a UDP
+  reply over the guest's limit does not affect learning: the hints come from the complete answer
+  `resolve` returned, and the guest's retry over TCP receives that same answer.
 - **Bounds.** At most 64 exchanges per runtime wait on `resolve`; another query gets `SERVFAIL`
   at once. At most 16 TCP connections are open; another is closed at once. A connection reads no
   further while 4 of its queries are unanswered or unsent, so at most four replies (up to
