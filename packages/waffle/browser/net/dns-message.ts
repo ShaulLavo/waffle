@@ -394,13 +394,16 @@ function followChain(
 }
 
 /**
- * The A or AAAA answers a NOERROR response gives its question's name: the records of the
+ * The A or AAAA answers a complete NOERROR response gives its question's name: the records of the
  * question's type and class IN owned by the end of its validated CNAME chain, each with the
- * shortest TTL along that path. Undefined for another question type, a name no relay grant can
- * hold, an invalid chain or a record that does not parse.
+ * shortest TTL along that path. Undefined for a truncated response (RFC 2181 §9: its RRsets may be
+ * partial, and the client retries), another question type, a name no relay grant can hold, an
+ * invalid chain or a record that does not parse.
  */
 export function readAddressAnswers(bytes: Uint8Array): NamedAnswers | undefined {
-  if (!readResponse(bytes) || (u16(bytes, Header.Flags) & RCODE_MASK) !== DnsRcode.NoError)
+  if (!readResponse(bytes)) return undefined;
+  const flags = u16(bytes, Header.Flags);
+  if ((flags & HeaderFlag.Truncated) !== 0 || (flags & RCODE_MASK) !== DnsRcode.NoError)
     return undefined;
   const question = readName(bytes, DNS_HEADER_BYTES)!;
   const type = u16(bytes, question.end);

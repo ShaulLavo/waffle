@@ -58,6 +58,14 @@ class HintSet {
     }
   }
 
+  /** Drops `name` from `address` without touching recency; a set left empty goes. */
+  forget(name: string, address: string): void {
+    const key = hintKey(address);
+    const names = this.#addresses.get(key);
+    if (!names?.delete(name) || names.size > 0) return;
+    this.#addresses.delete(key);
+  }
+
   names(address: string, now: number): readonly string[] | undefined {
     const key = hintKey(address);
     const names = this.#addresses.get(key);
@@ -86,17 +94,16 @@ export class NameHints {
   /**
    * `egress` received `answers` for `name`. Each name expires `ttlSeconds` after now; a later
    * answer sets its expiry again from that answer's TTL, and reading a hint never renews it. A
-   * TTL of zero adds nothing.
+   * TTL of zero expires the name at once: it removes an existing hint and adds nothing.
    */
   learn(egress: NetworkEgress, name: string, answers: readonly AddressAnswer[]): void {
     const now = this.now();
+    const known = this.#records.get(egress);
+    for (const answer of answers) if (answer.ttlSeconds <= 0) known?.forget(name, answer.address);
     const live = answers.filter((answer) => answer.ttlSeconds > 0);
     if (live.length === 0) return;
-    let set = this.#records.get(egress);
-    if (!set) {
-      set = new HintSet();
-      this.#records.set(egress, set);
-    }
+    const set = known ?? new HintSet();
+    this.#records.set(egress, set);
     for (const answer of live)
       set.learn(name, answer.address, now + answer.ttlSeconds * MS_PER_SECOND, now);
   }

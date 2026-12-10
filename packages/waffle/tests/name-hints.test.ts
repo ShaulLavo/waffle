@@ -20,6 +20,7 @@ import {
   Rcode,
   responseWith,
   RrType,
+  truncated,
   type Rr,
 } from "./dns-lab.js";
 
@@ -111,6 +112,28 @@ test("invalid chains, other questions and unreadable answers give no hints", () 
   expect(answered("1.2.3.4", [a("1.2.3.4", "8.8.8.8")])).toBeUndefined();
 });
 
+test("a truncated answer gives no hints (RFC 2181 §9)", () => {
+  const complete = responseWith(query("cut.test", RrType.A), [a("cut.test", "8.8.8.8")]);
+  expect(readAddressAnswers(complete)?.answers).toHaveLength(1);
+  expect(readAddressAnswers(truncated(complete))).toBeUndefined();
+});
+
+test("a fresh zero-TTL answer expires that name's hint at once and allocates nothing", () => {
+  const { hints, advance } = clocked();
+  const record: NetworkEgress = {};
+  hints.learn(record, "n.test", [{ address: "8.8.8.8", ttlSeconds: MINUTE }]);
+  hints.learn(record, "m.test", [{ address: "8.8.8.8", ttlSeconds: MINUTE }]);
+  advance(10 * SECOND_MS);
+  hints.learn(record, "n.test", [{ address: "8.8.8.8", ttlSeconds: 0 }]);
+  expect(hints.names(record, "8.8.8.8")).toEqual(["m.test"]);
+  hints.learn(record, "m.test", [{ address: "8.8.8.8", ttlSeconds: 0 }]);
+  expect(hints.names(record, "8.8.8.8")).toBeUndefined();
+  expect(hints.addressCount(record)).toBe(0);
+  const fresh: NetworkEgress = {};
+  hints.learn(fresh, "n.test", [{ address: "8.8.8.8", ttlSeconds: 0 }]);
+  expect(hints.addressCount(fresh)).toBe(0);
+});
+
 test("an address keeps its two most recent names, each until its own expiry", () => {
   const { hints, advance } = clocked();
   const record: NetworkEgress = {};
@@ -173,14 +196,17 @@ test("a record keeps its 4096 most recently used addresses", () => {
 interface World {
   readonly ns: NetNamespace;
   readonly table: KernelSocketTable;
+  /** Moves the namespace's hint clock forward. */
+  readonly advance: (ms: number) => void;
 }
 
 async function withForwarder(run: (world: World) => Promise<void>): Promise<void> {
-  const ns = await NetNamespace.create();
+  let now = 0;
+  const ns = await NetNamespace.create(undefined, { now: () => now });
   const table = new KernelSocketTable(ns);
   ns.installDns(new DnsForwarder(ns.nameHints));
   try {
-    await run({ ns, table });
+    await run({ ns, table, advance: (ms) => (now += ms) });
   } finally {
     table.dispose();
     ns.dispose();
@@ -208,18 +234,23 @@ function egressRecord() {
   return { egress: { resolve, connect } satisfies NetworkEgress, resolves, targets };
 }
 
-/** Connects a fresh TCP socket of `domain` to `address`:443 with `egress`; the connector's target. */
+/**
+ * Connects a fresh TCP socket of `domain` to `address`:443 with `egress`; the connector's target.
+ * `pending` runs right after `connectTcp` returns, before the connector is called.
+ */
 async function connectTarget(
   table: KernelSocketTable,
   world: ReturnType<typeof egressRecord>,
   address: string,
   domain: 1 | 2 = NetDomain.INET4,
+  pending: () => void = () => {},
 ): Promise<NetOutboundTarget> {
   const socket = table.createSocket(domain, NetType.STREAM, NetProtocol.DEFAULT);
   if ("error" in socket) throw new Error(`socket: ${socket.error}`);
   const before = world.targets.length;
   const target = domain === NetDomain.INET4 ? v4(address, 443) : v6(address, 443);
   table.connectTcp(socket, target, world.egress);
+  pending();
   await until(() => world.targets.length > before);
   table.onLastRef(socket.id);
   return world.targets.at(-1)!;
@@ -274,5 +305,48 @@ test("only a live, matching completion adds hints", async () => {
     expect((await connectTarget(table, world, "8.8.8.8")).names).toBeUndefined();
     expect((await connectTarget(table, world, "8.8.4.4")).names).toBeUndefined();
     table.onLastRef(wrongId.id);
+  });
+});
+
+/** Asks `name`'s A question through the forwarder for `world` and settles it with `reply`. */
+async function learnThrough(
+  table: KernelSocketTable,
+  world: ReturnType<typeof egressRecord>,
+  name: string,
+  reply: (asked: Uint8Array) => Uint8Array,
+): Promise<void> {
+  const ep = udp(table);
+  const before = world.resolves.length;
+  sendTo(ep, query(name, RrType.A), SERVER, world.egress);
+  await until(() => world.resolves.length > before);
+  const asked = world.resolves.at(-1)!;
+  asked.settle(reply(asked.query));
+  await until(() => ep.readiness().readable);
+  table.onLastRef(ep.id);
+}
+
+test("a truncated upstream answer neither adds nor evicts a hint", async () => {
+  await withForwarder(async ({ table }) => {
+    const world = egressRecord();
+    for (const name of ["one.test", "two.test"])
+      await learnThrough(table, world, name, (asked) => responseWith(asked, [a(name, "8.8.8.8")]));
+    await learnThrough(table, world, "three.test", (asked) =>
+      truncated(responseWith(asked, [a("three.test", "8.8.8.8")])),
+    );
+    expect((await connectTarget(table, world, "8.8.8.8")).names).toEqual(["two.test", "one.test"]);
+  });
+});
+
+test("the connector gets only names still live when it is called", async () => {
+  await withForwarder(async ({ table, advance }) => {
+    const world = egressRecord();
+    await learnThrough(table, world, "brief.test", (asked) =>
+      responseWith(asked, [a("brief.test", "8.8.8.8", 1)]),
+    );
+    // The hint is live when connect() runs and expires before the connector is called.
+    const target = await connectTarget(table, world, "8.8.8.8", NetDomain.INET4, () =>
+      advance(SECOND_MS),
+    );
+    expect(target).toEqual({ host: "8.8.8.8", port: 443 });
   });
 });

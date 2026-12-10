@@ -217,6 +217,13 @@ export function responseWith(
   );
 }
 
+/** A copy of `message` with TC set, as an upstream marks a reply it cut short. */
+export function truncated(message: Uint8Array): Uint8Array {
+  const copy = message.slice();
+  copy[2] = copy[2]! | (FLAG_TRUNCATED >> 8);
+  return copy;
+}
+
 /** The lab's answer to `request` and when to send it, or null to stay silent. */
 export function answer(
   zone: Zone,

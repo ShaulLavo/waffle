@@ -2354,7 +2354,8 @@ holds up to two names, the most recent first, whose answers through the kernel D
 the calling process's record that address. Each record keeps these hints for at most 4,096
 addresses, dropping the least recently used, and at most two names per address. A name lasts
 until the shortest TTL along its answer's CNAME path runs out; a later answer for it sets a new
-expiry from its own TTL, and a connect never renews it. A v4-mapped IPv6 address finds the hints
+expiry from its own TTL (a TTL of zero removes the hint at once), and a connect never renews it.
+The names are read when the connector is called, so none has expired by then. A v4-mapped IPv6 address finds the hints
 of the IPv4 address it maps. Hints are candidates only: `host` is still the one target, and a
 connector such as the relay client resolves each name again before it lets the name authorize
 `host`. Without a live hint the target has no `names`.
@@ -2429,12 +2430,14 @@ to it closed.
   with `TC` set, its question and, if the query had one, an `OPT` record, so the client retries
   over TCP. Over TCP each message has a two-byte length; a query may be 4,096 bytes (a longer
   frame closes the connection) and a reply 65,535.
-- **Hints.** When the forwarder delivers a `NOERROR` answer to an `A` or `AAAA` question, the
-  question's record learns each address of that type and class `IN` at the end of the answer's
-  CNAME chain, under the question name, as described in [Outbound egress](#outbound-egress). The
-  chain must start at the question name, give each name on it at most one `IN` CNAME to a name not
-  yet on it, and hold at most eight hops; any other shape, an unreadable record or a question name
-  that is not a hostname adds nothing. Ignored, late and failed exchanges add nothing.
+- **Hints.** When the forwarder delivers a complete (not truncated) `NOERROR` answer to an `A`
+  or `AAAA` question, the question's record learns each address of that type and class `IN` at
+  the end of the answer's CNAME chain, under the question name, as described in
+  [Outbound egress](#outbound-egress). The chain must start at the question name, give each name
+  on it at most one `IN` CNAME to a name not yet on it, and hold at most eight hops; any other
+  shape, an unreadable record or a question name that is not a hostname adds nothing. Ignored,
+  late and failed exchanges add nothing, and so does an answer `resolve` returns with `TC` set,
+  which may hold partial record sets (RFC 2181 §9).
 - **Bounds.** At most 64 exchanges per runtime wait on `resolve`; another query gets `SERVFAIL`
   at once. At most 16 TCP connections are open; another is closed at once. A connection reads no
   further while 4 of its queries are unanswered or unsent, so at most four replies (up to

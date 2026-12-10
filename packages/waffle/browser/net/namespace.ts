@@ -296,19 +296,29 @@ export class LoopbackSocket {
     this.sink?.peerClosed?.();
   }
 }
+export interface NetNamespaceOptions {
+  /** The monotonic millisecond clock name hints expire on; defaults to `performance.now`. */
+  readonly now?: () => number;
+}
+
 /** One module instance per namespace; JS retains only callbacks and owner identity. */
 export class NetNamespace {
-  static async create(assertActive: () => void = () => {}): Promise<NetNamespace> {
+  static async create(
+    assertActive: () => void = () => {},
+    options: NetNamespaceOptions = {},
+  ): Promise<NetNamespace> {
     const compiled = await (compilation ??= loadBufferNetworkModule());
     assertActive();
-    const namespace = new NetNamespace(compiled.create());
+    const namespace = new NetNamespace(compiled.create(), new NameHints(options.now));
     namespace.reserveDns();
     return namespace;
   }
 
-  private constructor(private readonly module: NetworkModule) {}
-  /** Each egress record's address → name hints: the DNS forwarder writes, TCP connects read. */
-  readonly nameHints = new NameHints();
+  /** `nameHints`: each egress record's address → name hints; the DNS forwarder writes, TCP connects read. */
+  private constructor(
+    private readonly module: NetworkModule,
+    readonly nameHints: NameHints,
+  ) {}
   private failure: NetworkOwnerFailure | undefined;
   /** The terminal module failure, if any. The namespace is never revived or recreated. */
   failed(): NetworkOwnerFailure | undefined {
