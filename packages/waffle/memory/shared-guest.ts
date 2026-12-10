@@ -62,10 +62,12 @@ export type SharedGuestFence =
    * attachment revocations, has settled, and every alias is stopped or aborted: none is left
    * transferred or retained. The backing never reaches into the attachments itself.
    *
-   * Order: call `stop()` on every launched image, and `abortBeforeTransfer()` on every one that
-   * never launched, before this fence. The fence joins those stops but never starts one; called
-   * while any alias has not begun stopping, it throws `SharedGuestFenceOrderError` and leaves the
-   * backing as it was, so the caller can stop the rest and fence again.
+   * Order: before this fence, settle every image. Call `stop()` on a launched image. Call its
+   * admission ticket's `abort()` for an image admitted but never launched, and the alias's
+   * `abortBeforeTransfer()` for one never admitted (that call throws once a ticket holds the
+   * alias). The fence joins the stops but never starts one. Called while any alias has not begun
+   * stopping, it throws `SharedGuestFenceOrderError` and leaves the backing as it was, so the
+   * caller can stop the rest and fence again.
    */
   | Readonly<{ kind: "images"; revoked: Promise<unknown> }>
   | Readonly<{
