@@ -327,22 +327,26 @@ it does not require a spawn or process-service activation.
 
 ### Descriptor path behaviour
 
-WASI `path_open` recognizes `/dev/fd/N`, `/proc/self/fd/N`, `/dev/stdin`, `/dev/stdout`
-and `/dev/stderr`, plus normalized relative equivalents, only through the `/` preopen
-or a directory binding for the filesystem root. Other directory bindings use ordinary
-filesystem resolution. Root and any existing real ancestor directories still require
-search permission; absent ancestors belong to the virtual namespace. Traversal checks
-components before processing `.` or `..`; absolute link targets and `..` follow the
-[symbolic link rules](#symbolic-links) of ordinary filesystem resolution. A trailing slash or `/.`
-requires a directory source (`ENOTDIR`, 54, otherwise), before any truncation. They resolve
-against the **calling process's current descriptor table**, including inherited/remapped
-stdio and fd 3 when the root preopen has moved. They use the same reopen operation,
-while also checking the path-open directory's rights and the requested inheriting rights.
-A missing descriptor returns `ENOENT` (44), not `EBADF`. Each name links to an open file, so as
-on Linux `O_CREAT` opens it without creating anything and `O_CREAT | O_EXCL` returns `EEXIST`
-(20). `O_CREAT | O_DIRECTORY` returns `EINVAL` (28) here as on every name. `O_TRUNC` empties a regular file and leaves a terminal, pipe or other stream alone, so a
-shell's `echo x > /dev/stderr` works. These are WASI-only virtual names:
-the filesystem does not install per-process entries or symlinks.
+WASI `path_open` recognizes `/dev/fd/N`, `/proc/self/fd/N`, `/dev/stdin`, `/dev/stdout` and
+`/dev/stderr`, plus normalized relative equivalents, only through the `/` preopen or a
+directory binding for the filesystem root. Other directory bindings use ordinary filesystem
+resolution. Root and any existing real ancestor directories still require search permission;
+absent ancestors belong to the virtual namespace. Traversal checks components before processing
+`.` or `..`; absolute link targets and `..` follow the [symbolic link rules](#symbolic-links)
+of ordinary filesystem resolution. A trailing slash or `/.` requires a directory source
+(`ENOTDIR`, 54, otherwise), before any truncation. They resolve against the **calling process's
+current descriptor table**, including inherited/remapped stdio and fd 3 when the root preopen
+has moved. They use the same reopen operation, while also checking the path-open directory's
+rights and the requested inheriting rights. A missing descriptor returns `ENOENT` (44), not
+`EBADF`. On Linux each name is a symbolic link to an open file, and opens treat it as one.
+`O_CREAT` opens it without creating anything, `O_CREAT | O_EXCL` returns `EEXIST` (20), and
+`O_CREAT | O_DIRECTORY` returns `EINVAL` (28) here as on every name. An open without the follow
+flag finds the link, unless a trailing slash follows it, and fails as it does on any
+[final link](#symbolic-links): `ENOTDIR` (54) with `O_DIRECTORY` and `ELOOP` (32) otherwise.
+`runtime_fs.path_open_cooperative` does the same when it confirms an alias. `O_TRUNC` empties a
+regular file and leaves a terminal, pipe or other stream alone, so a shell's
+`echo x > /dev/stderr` works. These are WASI-only virtual names: the filesystem does not
+install per-process entries or symlinks.
 
 A `wasi-libc` pathname open requests rights derived from the root preopen's inheriting mask,
 which includes both extended [mode-mutation rights](#inode-mode-mutation). When `path_open`
@@ -373,22 +377,23 @@ if the guest later closes or renumbers the `/` preopen.
   names inside the removed directory return `ENOENT` (44).
 - A lookup that follows more than 40 links returns `ELOOP` (32); 40 is allowed.
 - `path_readlink` returns the target exactly as written.
-- Calls that do not follow the last component leave a final link alone: `path_filestat_get`
-  and `path_open` without the follow flag (`path_open` then returns `ELOOP`), unlink, rmdir
-  and rename. A trailing slash demands a directory, so stat, open and readlink follow a final
-  link when the path ends in `/` (readlink of `link/` then returns `EINVAL`, 28), while unlink,
-  rmdir and rename return `ENOTDIR` (54) for it.
-- Calls that create their last component (`path_create_directory`, `path_create_directory_mode`,
-  `runtime_fs.path_mkfifo`, `path_symlink` and the new name of `path_link`) do not follow it and
-  return `EEXIST` (20) for any existing entry, including a file, a FIFO or a dangling link named
-  with a trailing slash, as Linux's `filename_create` does. A missing name with a trailing slash
-  is `ENOENT` (44) for every one of them except a directory, which `path_create_directory`
-  creates. `path_link` looks its source up first, so a missing source is `ENOENT` (44) whatever
-  the new name is. A `path_open` or `runtime_fs.path_open_cooperative` with `O_CREAT` of a name
-  ending in `/` creates and follows nothing. Once its parents resolve it
-  returns `EISDIR` (31) whatever the last component is, including `/dev/null` and the other
-  virtual entries, except that a last component of `.` or `..` with `O_EXCL` returns `EEXIST`
-  (20).
+- Calls that do not follow the last component leave a final link alone: `path_filestat_get` and
+  `path_open` without the follow flag (`path_open` then returns `ENOTDIR`, 54, with
+  `O_DIRECTORY`, as Linux's `do_open` does, and `ELOOP` otherwise), unlink, rmdir and rename. A
+  trailing slash demands a directory, so stat, open and readlink follow a final link when the
+  path ends in `/` (readlink of `link/` then returns `EINVAL`, 28), while unlink, rmdir and
+  rename return `ENOTDIR` (54) for it.
+- Calls that create their last component (`path_create_directory`,
+  `path_create_directory_mode`, `runtime_fs.path_mkfifo`, `path_symlink` and the new name of
+  `path_link`) do not follow it and return `EEXIST` (20) for any existing entry, including a
+  file, a FIFO or a dangling link named with a trailing slash, as Linux's `filename_create`
+  does. A missing name with a trailing slash is `ENOENT` (44) for every one of them except a
+  directory, which `path_create_directory` creates. `path_link` looks its source up first, so a
+  missing source is `ENOENT` (44) whatever the new name is. A `path_open` or
+  `runtime_fs.path_open_cooperative` with `O_CREAT` of a name ending in `/` creates and follows
+  nothing. Once its parents resolve it returns `EISDIR` (31) whatever the last component is,
+  including `/dev/null` and the other virtual entries, except that a last component of `.` or
+  `..` with `O_EXCL` returns `EEXIST` (20).
 - For `path_open`, a path that reaches `/dev/null`, `/dev/stdin`, `/dev/stdout`, `/dev/stderr`,
   `/dev/fd/N` or `/proc/self/fd/N` through a link or `..`, from any directory, opens the same
   virtual entry as spelling that path out; a physical file at one of those paths never stands

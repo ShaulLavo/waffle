@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { EEXIST } from "../core/control/errno.js";
+import { EEXIST, ELOOP } from "../core/control/errno.js";
 import { FilesystemError } from "../core/filesystem.js";
 import { Wasi } from "../core/wasi.js";
 import { O_CREAT, O_EXCL } from "../core/wasi/constants.js";
@@ -252,8 +252,10 @@ test("D2 explicit follow and direct virtual aliases keep identity, flags and ind
   );
   expect(f.read(followed, 8)).toBe("ordinary");
   expect(f.fs.seek(fileResource(f, f.fd).handle, 0n, "current")).toBe(2n);
-  expect(f.open(`dev/fd/${f.fd}`, false)).toBe(0);
+  expect(f.open(`dev/fd/${f.fd}`, true)).toBe(0);
   expect(f.read(f.view.getUint32(128, true), 8)).toBe("ordinary");
+  // Without the follow flag the open finds the descriptor's link, as on Linux.
+  expect(f.open(`dev/fd/${f.fd}`, false)).toBe(ELOOP);
   // O_CREAT | O_EXCL finds the existing name, as on Linux.
   rejectOpen(f, `dev/fd/${f.fd}`, false, O_CREAT | O_EXCL, EEXIST);
 });
@@ -261,7 +263,8 @@ test("D2 explicit follow and direct virtual aliases keep identity, flags and ind
 test("D2 a real link with dot suffix remains intermediate and shares the 40 expansion budget", () => {
   const f = aliasFixture();
   const intermediate = `deep/./../../dev/fd/${f.fd}`;
-  expect(f.open(intermediate, false)).toBe(0);
+  expect(f.open(intermediate, true)).toBe(0);
+  expect(f.open(intermediate, false)).toBe(ELOOP);
   for (let index = 0; index < 40; index++)
     link(f.fs, `/chain${index}`, index === 39 ? "a/b" : `chain${index + 1}`);
   expect(f.open(`chain1/../dev/fd/${f.fd}`, true)).toBe(0);
