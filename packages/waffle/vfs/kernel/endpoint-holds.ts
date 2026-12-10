@@ -122,8 +122,7 @@ export class EndpointHolds<D extends HeldDescription> {
   /** The ring a held pipe end's reads and writes go to, and the context that installed it. */
   ring(description: D): PipeRingBinding | undefined {
     const held = this.held.get(description);
-    if (held?.kind !== HeldEndpointKind.PIPE_RING) return undefined;
-    return { ring: held.ring, installer: held.installer };
+    return held?.kind === HeldEndpointKind.PIPE_RING ? held : undefined;
   }
 
   /**

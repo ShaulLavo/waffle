@@ -868,10 +868,7 @@ export function isCursorEvent(data: KernelWorkerNotification): data is CursorEve
 }
 
 /** A notification about the terminal endpoints the kernel holds. */
-export type TerminalEvent = Extract<
-  KernelWorkerNotification,
-  { readonly type: TerminalEventType }
->;
+export type TerminalEvent = Extract<KernelWorkerNotification, { readonly type: TerminalEventType }>;
 
 const TERMINAL_EVENT_TYPES: ReadonlySet<string> = new Set(Object.values(TerminalEventType));
 

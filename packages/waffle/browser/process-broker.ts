@@ -93,8 +93,7 @@ import {
 import { ProcessControllers } from "./process-broker/process-controllers.js";
 import { AdapterLaunches } from "./process-broker/adapter-launches.js";
 import { kernelEndpointServer } from "./process-broker/mapped-directories.js";
-import { ServedCursors } from "./process-broker/served-cursors.js";
-import { ServedPipes } from "./process-broker/served-pipes.js";
+import { ServedAttachments } from "./process-broker/served-attachments.js";
 import type {
   BrowserProcessBrokerOptions,
   MemoryGroupLaunch,
@@ -182,13 +181,8 @@ export class BrowserProcessBroker {
   private readonly controllers: ProcessControllers;
   private readonly launches: AdapterLaunches;
   private readonly terminalOutputs: TerminalOutputs;
-  /** Synthetic-file offset cells guests posted, which the fs kernel maps to relay them. */
-  private readonly cursors = new ServedCursors({
-    rootOf: (context) => this.images.rootPidForContextKey(context),
-    noticesArrived: (rootPid) => this.owners.host.joins.noticesArrived(rootPid),
-  });
-  /** The page's pipes as the fs kernel maps them, once their notices arrived. */
-  private readonly servedPipes: ServedPipes;
+  /** The page's pipes and the cursor cells guests posted, as the fs kernel maps them. */
+  private readonly served: ServedAttachments;
   private readonly images: ProcessImages;
   private readonly fences = new Map<number, Promise<void>>();
   private readonly diagnostics: StartupDiagnostics;
@@ -245,7 +239,7 @@ export class BrowserProcessBroker {
       },
       onReleaseTtyTransfer: (transferId) => this.owners.releaseTtyTransfer(transferId),
     });
-    this.servedPipes = new ServedPipes(this.pipes, {
+    this.served = new ServedAttachments(this.pipes, {
       rootOf: (context) => this.images.rootPidForContextKey(context),
       noticesArrived: (rootPid) => this.owners.host.joins.noticesArrived(rootPid),
     });
@@ -261,17 +255,10 @@ export class BrowserProcessBroker {
       holdEgress: (pid, record) => this.images.egress.hold(pid, record),
       releaseEgress: (imageKey) => this.images.egress.releaseImage(imageKey),
       executableName: (parentPid, executable) => this.images.executableName(parentPid, executable),
-      attachPipe: (handle, rootPid) => {
-        const controller = this.pipes.attach(handle, rootPid);
-        this.servedPipes.attached(handle.id);
-        return controller;
-      },
-      postCursor: (rootPid, cursorId, cell) => this.cursors.post(rootPid, cursorId, cell),
-      withdrawCursor: (cursorId) => this.cursors.withdrawn(cursorId),
-      attachmentsNoticed: (rootPid) => {
-        this.cursors.noticed(rootPid);
-        this.servedPipes.noticed(rootPid);
-      },
+      attachPipe: (handle, rootPid) => this.served.attachPipe(handle, rootPid),
+      postCursor: (rootPid, cursorId, cell) => this.served.cursors.post(rootPid, cursorId, cell),
+      withdrawCursor: (cursorId) => this.served.cursors.withdrawn(cursorId),
+      attachmentsNoticed: (rootPid) => this.served.noticed(rootPid),
       bindPipe: (reservation, fdflags) => this.pipes.bind(reservation, fdflags),
       releasePipe: (reservation) => this.pipes.release(reservation),
       settlePorts: (key) => this.images.settleOwnerPorts(key),
@@ -453,9 +440,8 @@ export class BrowserProcessBroker {
     options.filesystem
       .serveKernelEndpoints(
         kernelEndpointServer(
-          this.servedPipes,
+          this.served,
           this.images.kernelPipes,
-          this.cursors,
           (endpointId, installer) => this.owners.host.releaseTtyHold(installer, endpointId),
           (error) => this.report(error),
         ),
@@ -632,7 +618,7 @@ export class BrowserProcessBroker {
       this.signals.clearRoot(pid);
       this.rootDirectories.forgetTransport(pid);
       this.terminalOutputs.retire(pid);
-      this.cursors.rootRetired(pid);
+      this.served.cursors.rootRetired(pid);
       this.rootDirectories.forgetRegistry(pid);
       this.releaseAcquiredProcess(pid);
       try {

@@ -1,6 +1,5 @@
 import type { KernelEndpointServer } from "../../vfs/worker/host-client.js";
-import type { ServedCursors } from "./served-cursors.js";
-import type { ServedPipes } from "./served-pipes.js";
+import type { ServedAttachments } from "./served-attachments.js";
 
 /**
  * The launched images that may still map each process directory. An image leaves once its
@@ -105,9 +104,8 @@ export class KernelMappedPipes {
  * A terminal hold the kernel retires goes to `releaseTerminal`, which hands it to the process owner.
  */
 export function kernelEndpointServer(
-  pipes: ServedPipes,
+  { pipes, cursors }: Pick<ServedAttachments, "pipes" | "cursors">,
   ledger: KernelMappedPipes,
-  cursors: ServedCursors,
   releaseTerminal: (endpointId: number, installer: number) => void,
   report: (error: unknown) => void,
 ): KernelEndpointServer {

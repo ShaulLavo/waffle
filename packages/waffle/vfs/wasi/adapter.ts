@@ -505,8 +505,7 @@ export class VfsWasiFileSystem implements FileSystem {
   release(handle: FileHandle): void {
     const freed = this.dropReference(handle);
     if (!freed) return;
-    if (freed.endpointHold)
-      this.closeHeldKernelFd(freed.fd, freed.incarnation, freed.endpointHold);
+    if (freed.endpointHold) this.closeHeldKernelFd(freed.fd, freed.incarnation, freed.endpointHold);
     else this.closeKernelFd(freed.fd, freed.incarnation);
   }
 

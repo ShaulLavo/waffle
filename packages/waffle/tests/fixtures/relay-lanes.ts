@@ -234,9 +234,8 @@ export async function withRelayLanes(run: (lanes: RelayLanes) => Promise<void>):
     // through the process broker's server.
     const ledger = new KernelMappedPipes(new MappedDirectories(), () => ROOT_DIRECTORY);
     const server = kernelEndpointServer(
-      pipes,
+      { pipes, cursors },
       ledger,
-      cursors,
       (endpointId, installer) => releasedTerminals.push([endpointId, installer]),
       (error) => faults.push(error as Error),
     );

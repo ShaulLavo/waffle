@@ -639,9 +639,7 @@ export class ProcessFdTable {
     this.onLastFdClosed = options.onLastFdClosed;
     this.onLastRef = options.onLastRef;
     this.holdHooks = options.endpointHolds;
-    this.holds = options.endpointHolds
-      ? new EndpointHolds(this, options.endpointHolds)
-      : undefined;
+    this.holds = options.endpointHolds ? new EndpointHolds(this, options.endpointHolds) : undefined;
     this.maxFds = this._slotTable
       ? Math.min(MAX_OPEN_FDS_PER_PROCESS, this._slotTable.capacity)
       : MAX_OPEN_FDS_PER_PROCESS;
