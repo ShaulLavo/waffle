@@ -648,7 +648,9 @@ export class ProcessOwnerService {
           });
           return;
         }
-        const confirmed = serveChildConfirmed(root, message.slot, message.pid, message.retire);
+        // The page's request is unchecked: only the literal `true` asks to retire the row.
+        const retire: unknown = message.retire;
+        const confirmed = serveChildConfirmed(root, message.slot, message.pid, retire === true);
         this.postPageMessage({
           type: OwnerPageType.PROCESS_CONFIRMED,
           id: message.id,
