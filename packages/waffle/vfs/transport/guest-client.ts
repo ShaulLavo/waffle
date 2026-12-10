@@ -289,12 +289,32 @@ export class VfsGuestClient {
 
   /**
    * The owner is live but has not yet acknowledged this lane's attach, so the lane's slot table
-   * reads nothing; a request it sends waits for the acknowledgement.
+   * reads nothing; a request it sends waits for the acknowledgement. False once the owner is lost
+   * or a newer attach replaced this one.
    */
   awaitingAttach(): boolean {
     if (atomicsLoad(this.pinCtrl, WORD_OWNER_EPOCH) !== this.ownerEpoch) return false;
     if (atomicsLoad(this.pinCtrl, WORD_STATE) === LaneState.OWNER_LOST) return false;
-    return !this.isLaneAdmitted();
+    const attached = atomicsLoad(this.pinCtrl, WORD_ATTACH_GENERATION);
+    const own =
+      this.attachGeneration !== 0
+        ? this.attachGeneration
+        : atomicsLoad(this.pinCtrl, WORD_TARGET_GENERATION);
+    return attached === 0 || compareAttachGeneration(attached, own) < 0;
+  }
+
+  /**
+   * Wait until the owner acknowledges this lane's attach, as the lane's next request would. False
+   * when the owner was lost or a newer attach replaced this one instead.
+   */
+  settleAttachSync(): boolean {
+    try {
+      this.waitForAttachSync();
+      return true;
+    } catch (error) {
+      if (error instanceof VfsOwnerLostError) return false;
+      throw error;
+    }
   }
 
   /** Direct-plane pinning requires a live owner epoch and a nonzero matching attach acknowledgement. */

@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { SharedFilesystem } from "../browser/shared-fs.js";
-import { isRuntimeFd } from "../core/fd-numbering.js";
+import { isRuntimeFd, RUNTIME_FD_BASE } from "../core/fd-numbering.js";
+import type { ResolvedPath } from "../core/filesystem.js";
 import { encodePathBytes } from "../core/path-bytes.js";
 import { LaneKernel } from "../proc/owner/kernel-lane.js";
 import { OpenAccess } from "../core/open-access.js";
@@ -137,5 +138,83 @@ test("a band slot's close names its incarnation, so a stale close never reaches 
     expect(second.slotIncarnation).not.toBe(first.slotIncarnation);
     expect(() => lane.fs.client.closeFdSync(first.fd, first.slotIncarnation)).toThrow();
     expect(holds(lane, second.fd)).toBe(true);
+  });
+});
+
+/** The kernel number of `path`'s parent directory, opened as a lookup base under `root`. */
+function lookupBase(lane: KernelLane, root: number, path: string): number {
+  const first = lane.fs.resolve(root, path) as ResolvedPath;
+  const second = lane.fs.resolve(first.parent!, "f") as ResolvedPath;
+  return lane.fs.kernelFd(second.parent!);
+}
+
+test("a Phase 1 fork child that closes fd 3 reopens its own root in the band", async () => {
+  await withForkRig(async ({ lane, inForkChild }) => {
+    expect(lane.fs.kernelFd(lane.fs.preopen("/"))).toBe(3);
+    const rootInode = inodeAt(lane, "/");
+    await inForkChild(() => {
+      expect(lane.call("fd_close", 3)).toBe(0);
+      const childRoot = lane.fs.preopen("/");
+      expect(isRuntimeFd(lane.fs.kernelFd(childRoot))).toBe(true);
+      expect(lane.fs.stat(childRoot).ino).toBe(rootInode);
+      expect(lane.fs.isRootDirectory(childRoot)).toBe(true);
+    });
+  });
+});
+
+test("a directory a Phase 1 fork child opens at fd 3 never becomes the runtime's root", async () => {
+  await withForkRig(async ({ lane, inForkChild }) => {
+    lane.fs.preopen("/");
+    await lane.fs.client.mkdir(encodePathBytes("/a/x"));
+    const rootInode = inodeAt(lane, "/");
+    await inForkChild(() => {
+      expect(lane.call("fd_close", 3)).toBe(0);
+      const opened = lane.fs.client.openSync(encodePathBytes("/a"), {
+        access: OpenAccess.READ,
+        directory: true,
+      });
+      expect(opened).toBe(3);
+      const childRoot = lane.fs.preopen("/");
+      expect(lane.fs.stat(childRoot).ino).toBe(rootInode);
+      expect(lane.fs.resolve(childRoot, "x")).toMatchObject({ node: undefined });
+    });
+  });
+});
+
+test("a Phase 1 fork child never writes its view of a parent record into the parent", async () => {
+  await withForkRig(async ({ lane, inForkChild }) => {
+    const root = lane.fs.preopen("/");
+    const rootInode = inodeAt(lane, "/");
+    await inForkChild(() => {
+      expect(lane.call("fd_close", 3)).toBe(0);
+      lane.fs.client.openSync(encodePathBytes("/a"), { access: OpenAccess.READ, directory: true });
+      // The child reads the parent's record, which now names whatever sits at fd 3 here; that read
+      // must never land in the parent's cache.
+      lane.fs.stat(root);
+    });
+    expect(lane.fs.stat(root).ino).toBe(rootInode);
+  });
+});
+
+test("a Phase 1 fork child's lookups never evict the parent's lookup bases out of reach", async () => {
+  const bases = 4;
+  const churn = 300;
+  await withForkRig(async ({ lane, inForkChild }) => {
+    for (let index = 0; index < bases; index++) {
+      await lane.fs.client.mkdir(encodePathBytes(`/d${index}`));
+      lane.fs.writeFile(`/d${index}/f`, new Uint8Array(1));
+    }
+    const root = lane.fs.preopen("/");
+    const baseFds = Array.from({ length: bases }, (_, index) =>
+      lookupBase(lane, root, `d${index}/f`),
+    );
+    expect(baseFds.every(isRuntimeFd)).toBe(true);
+    await inForkChild(() => {
+      for (let index = 0; index < churn; index++) lane.fs.resolve(root, `d${index % bases}/f`);
+    });
+    // The parent's own lookups evict its bases, which closes their band slots.
+    for (let index = 0; index < churn; index++) lane.fs.resolve(root, `d${index % bases}/f`);
+    expect(baseFds.filter((fd) => holds(lane, fd))).toEqual([]);
+    expect(holds(lane, RUNTIME_FD_BASE)).toBe(false);
   });
 });

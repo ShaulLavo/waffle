@@ -1,5 +1,6 @@
 import { WasmForkImport, WasmImportModule, WasmJsKind } from "../memory/wasm-format.js";
 import { SeekWhence } from "./seek-whence.js";
+import { FIRST_PREOPEN_FD } from "./fd-numbering.js";
 import {
   RIGHTS_ALL,
   RIGHT_FD_DATASYNC,
@@ -285,13 +286,14 @@ export class Wasi {
     // Preopens are contiguous from fd 3 in the absence of bindings, and fill only the
     // lowest gaps that incoming child targets do not reserve. This keeps libc discovery
     // bounded by the occupied prefix rather than by a sparse high descriptor.
-    let fd = 3;
+    let fd = FIRST_PREOPEN_FD;
     for (const [name, path] of preopens) {
       while (reserved.has(fd) || this.descriptors.occupied(fd)) {
-        if (fd === MAX_DESCRIPTOR) throw new RangeError("descriptor table is full");
+        if (fd === this.descriptors.highestDescriptor)
+          throw new RangeError("descriptor table is full");
         fd++;
       }
-      if (fd > MAX_DESCRIPTOR) throw new RangeError("descriptor table is full");
+      if (fd > this.descriptors.highestDescriptor) throw new RangeError("descriptor table is full");
       const handle = opts.fs.preopen(path, fd);
       if (name === "/" && path === "/") this.state.literalRoot = handle;
       const rights = RIGHTS_ALL | RIGHTS_SET_MODE;

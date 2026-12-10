@@ -39,7 +39,14 @@ import {
 } from "../vfs/runtime-bridge.js";
 import { TmpfsDriver } from "../vfs/tmpfs.js";
 import { LaneSupervisor, VfsKernelDispatcher } from "../vfs/transport/index.js";
-import { OpenFlagBit, VfsOpcode } from "../vfs/transport/lane-layout.js";
+import {
+  LaneState,
+  OpenFlagBit,
+  VfsOpcode,
+  WORD_ATTACH_GENERATION,
+  WORD_STATE,
+  WORD_TARGET_GENERATION,
+} from "../vfs/transport/lane-layout.js";
 import {
   describeSlot,
   grantOpenFlag,
@@ -341,35 +348,80 @@ function countDescribes(lane: Lane): { readonly count: number } {
 }
 
 /**
- * Make lane `lane` read as it does before the kernel acknowledges its attach: its lock-free slot
- * reads answer nothing, so only a kernel call can tell whether a slot is open. Returns the restore.
+ * Make lane `lane` read as it does before the owner acknowledges its attach: its lock-free slot
+ * reads answer nothing until it waits for the acknowledgement, which then arrives. Counts the waits.
  */
-function beforeAdmission(lane: Lane): () => void {
+function pendingAttach(lane: Lane): { readonly waits: number } {
   const client = lane.fs.client;
   const read = client.readSlotStatus;
   const awaiting = client.awaitingAttach;
+  const settle = client.settleAttachSync;
+  const counter = { waits: 0 };
   client.readSlotStatus = () => undefined;
   client.awaitingAttach = () => true;
-  return () => {
+  client.settleAttachSync = () => {
+    counter.waits++;
     client.readSlotStatus = read;
     client.awaitingAttach = awaiting;
+    client.settleAttachSync = settle;
+    return settle.call(client);
   };
+  return counter;
 }
 
-test("a lane the kernel has not admitted yet adopts, opens through and closes A's descriptors", () => {
+test("a lane whose attach is pending adopts, opens through and closes A's descriptors", () => {
   withSiblingLanes((a, b) => {
     const fileA = a.pathOpen(3, "file", RIGHT_FD_READ | RIGHT_FD_FILESTAT_GET, 0n);
     if (typeof fileA === "number") throw new Error(`open failed: ${fileA}`);
-    const restore = beforeAdmission(b);
-    try {
-      expect(b.wasi.descriptors.get(3)?.preopen).toBe("/");
-      const opened = b.pathOpen(3, "file", RIGHT_FD_READ, 0n);
-      expect(typeof opened).toBe("object");
-      expect(b.call("fd_close", fileA.fd)).toBe(0);
-    } finally {
-      restore();
-    }
+    const pending = pendingAttach(b);
+    expect(b.wasi.descriptors.get(3)?.preopen).toBe("/");
+    expect(pending.waits).toBe(1);
+    expect(typeof b.pathOpen(3, "file", RIGHT_FD_READ, 0n)).toBe("object");
+    expect(b.call("fd_close", fileA.fd)).toBe(0);
     expect(a.fdstat(fileA.fd).errno).toBe(8);
+  });
+});
+
+test("a lane whose attach is pending never places a descriptor over a slot the process holds", () => {
+  withSiblingLanes((a, b) => {
+    const pending = pendingAttach(b);
+    expect(b.wasi.descriptors.occupied(3)).toBe(true);
+    expect(pending.waits).toBe(1);
+    const description = a.wasi.descriptors.get(3)!.description;
+    pendingAttach(b);
+    expect(() =>
+      b.wasi.descriptors.addAt(3, description, { rightsBase: 0n, rightsInheriting: 0n }),
+    ).toThrow("descriptor 3 is already open");
+    expect(a.wasi.descriptors.get(3)?.preopen).toBe("/");
+  });
+});
+
+test("a lane awaits its attach only while the owner is live and has not acknowledged it", () => {
+  withSiblingLanes((_a, b) => {
+    const client = b.fs.client;
+    const ctrl = client.view.ctrl;
+    const acknowledged = Atomics.load(ctrl, WORD_ATTACH_GENERATION);
+    const state = Atomics.load(ctrl, WORD_STATE);
+    const target = Atomics.load(ctrl, WORD_TARGET_GENERATION);
+    expect(acknowledged).not.toBe(0);
+    expect(client.awaitingAttach()).toBe(false);
+    try {
+      Atomics.store(ctrl, WORD_ATTACH_GENERATION, 0);
+      expect(client.awaitingAttach()).toBe(true);
+      Atomics.store(ctrl, WORD_STATE, LaneState.OWNER_LOST);
+      expect(client.awaitingAttach()).toBe(false);
+      Atomics.store(ctrl, WORD_STATE, state);
+      // A newer attach replaced this lane's own generation: it is not pending, and waiting
+      // reports the loss.
+      Atomics.store(ctrl, WORD_TARGET_GENERATION, acknowledged);
+      Atomics.store(ctrl, WORD_ATTACH_GENERATION, acknowledged + 1);
+      expect(client.awaitingAttach()).toBe(false);
+    } finally {
+      Atomics.store(ctrl, WORD_ATTACH_GENERATION, acknowledged);
+      Atomics.store(ctrl, WORD_TARGET_GENERATION, target);
+      Atomics.store(ctrl, WORD_STATE, state);
+    }
+    expect(client.awaitingAttach()).toBe(false);
   });
 });
 

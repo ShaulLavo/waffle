@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { EINVAL } from "../core/control/errno.js";
+import { EBADF, EINVAL } from "../core/control/errno.js";
 import { bindingTargets } from "../browser/worker/process-bindings.js";
 import { describeResource, descriptorKernelFd } from "../core/descriptors.js";
 import { FilesystemError, F_SETLK, F_WRLCK } from "../core/filesystem.js";
@@ -13,11 +13,25 @@ import {
   RIGHT_POLL_FD_READWRITE,
 } from "../core/rights.js";
 import { PipeController } from "../proc/pipes.js";
+import { ProcessError, ProcessErrno } from "../proc/types.js";
+import {
+  createWorkerProcessTransport,
+  installWorkerBindings,
+  type WorkerDescriptorCodec,
+} from "../proc/worker-client.js";
 import { FD_FLAG_CLOEXEC } from "../vfs/kernel/ofd.js";
-import { createSiblingVfsIdentity, type VfsConnection } from "../vfs/runtime-bridge.js";
+import {
+  createSiblingVfsIdentity,
+  VfsRuntimeClient,
+  type VfsConnection,
+} from "../vfs/runtime-bridge.js";
 import { FcntlFdCmd, VfsOpcode } from "../vfs/transport/lane-layout.js";
 import { describeSlot, narrowSlotGrant, parkSlot } from "../vfs/transport/slot-description.js";
 import { encodePathBytes } from "../core/path-bytes.js";
+import { OpenAccess } from "../core/open-access.js";
+import { NodeKinds } from "../core/node-kinds.js";
+import { Wasi } from "../core/wasi.js";
+import { createFilesystemDescriptorCodec } from "../proc/filesystem-codec.js";
 import {
   createKernelLane,
   type KernelLane,
@@ -353,6 +367,94 @@ test("the kernel refuses chdir when A drops the root's path_filestat_get just be
     },
     { profile },
   );
+});
+
+test("a kernel-backed process numbers descriptors below the kernel's limit, and dup2 or a binding above it fails EBADF", () => {
+  withLane((lane) => {
+    const table = lane.wasi.descriptors;
+    expect(table.highestDescriptor).toBe(RUNTIME_FD_BASE - 1);
+    const opened = pathOpen(lane, 3, "file");
+    expect(table.dupTo(opened, 10000, false)).toBe(-EBADF);
+    expect(table.dupTo(opened, RUNTIME_FD_BASE, false)).toBe(-EBADF);
+    expect(table.dupTo(opened, RUNTIME_FD_BASE - 1, false)).toBe(RUNTIME_FD_BASE - 1);
+    expectOwnSlot(lane, RUNTIME_FD_BASE - 1);
+
+    const transport = createWorkerProcessTransport();
+    transport.resources.push({});
+    transport.bindings.push({
+      fd: RUNTIME_FD_BASE,
+      reference: 0,
+      rightsBase: RIGHTS_ALL,
+      rightsInheriting: RIGHTS_ALL,
+    });
+    let imported = 0;
+    const codec: WorkerDescriptorCodec = {
+      export() {
+        throw new Error("unused");
+      },
+      discard() {},
+      import() {
+        imported++;
+        throw new Error("unused");
+      },
+    };
+    let failure: unknown;
+    try {
+      installWorkerBindings(transport, table, codec);
+    } catch (error) {
+      failure = error;
+    }
+    expect(failure).toBeInstanceOf(ProcessError);
+    expect((failure as ProcessError).errno).toBe(ProcessErrno.BADF);
+    expect((failure as ProcessError).message).toContain("above the per-process limit");
+    expect(imported).toBe(0);
+  });
+});
+
+test("a preopen never sits above the number a staged clone leaves when its binding moves it", () => {
+  const connection = connectTestVfsIdentity(createTestVfsIdentity());
+  const fs = new VfsRuntimeClient(connection.client);
+  let wasi: Wasi | undefined;
+  try {
+    fs.writeFile("/file", utf8.encode("staged"));
+    // A staged spawn cloned the parent's fd 3 into the child at the parent's number; the child's
+    // binding puts that description at its fd 1.
+    const opened = fs.client.openSync(encodePathBytes("/file"), { access: OpenAccess.READ });
+    expect(fs.client.dup2Sync(opened, 3)).toBe(3);
+    fs.client.closeFdSync(opened);
+    wasi = new Wasi({
+      args: [],
+      env: {},
+      fs,
+      preopens: { "/": "/" },
+      reservedFds: [1],
+      stdout() {},
+      stderr() {},
+      sleep() {},
+    });
+    const transport = createWorkerProcessTransport();
+    transport.resources.push({ kind: "filesystem", resource: NodeKinds.FILE, kernelFd: 3 });
+    transport.bindings.push({
+      fd: 1,
+      reference: 0,
+      rightsBase: RIGHTS_ALL,
+      rightsInheriting: RIGHTS_ALL,
+    });
+    installWorkerBindings(transport, wasi.descriptors, createFilesystemDescriptorCodec(fs));
+
+    // libc discovers preopens upward from fd 3 and stops at the first number that is not open.
+    let fd = 3;
+    while (wasi.descriptors.get(fd) && wasi.descriptors.get(fd)?.preopen === undefined) fd++;
+    expect(wasi.descriptors.get(fd)?.preopen).toBe("/");
+    expect(fs.client.readSlot(1)).toBeDefined();
+  } finally {
+    try {
+      wasi?.descriptors.dispose();
+    } finally {
+      fs.dispose();
+      connection.dispose();
+    }
+  }
 });
 
 test("no binding of any kind may target the executor's host-call number", () => {

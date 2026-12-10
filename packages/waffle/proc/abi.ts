@@ -50,7 +50,6 @@ import { ExecutionUnwind } from "../core/unwind.js";
 import { ProcessReplaced, readExecCompletion, waitForExecAccess } from "./exec.js";
 import { type ControlCells, controlLoad, controlWait } from "./control.js";
 import {
-  MAX_DESCRIPTOR,
   describeResource,
   type Descriptor,
   type DescriptorTable,
@@ -966,10 +965,10 @@ export class ProcessABI {
     const descriptors = this.options.descriptors;
     if (!descriptors.get(fd)) return -ProcessErrno.BADF;
     if (!(flags & DUP_EXACT)) {
-      if (target > MAX_DESCRIPTOR) return -ProcessErrno.INVAL;
+      if (target > descriptors.highestDescriptor) return -ProcessErrno.INVAL;
       return descriptors.dupFrom(fd, target, cloexec);
     }
-    if (target > MAX_DESCRIPTOR) return -ProcessErrno.BADF;
+    if (target > descriptors.highestDescriptor) return -ProcessErrno.BADF;
     if (target === fd) return -ProcessErrno.INVAL;
     return descriptors.dupTo(fd, target, cloexec);
   }

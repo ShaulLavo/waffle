@@ -10,6 +10,7 @@ import {
 } from "../core/descriptors.js";
 import { requireBootstrapClaim } from "../core/control/bootstrap-claim.ts";
 import { FDFLAG_APPEND, FDFLAG_NONBLOCK } from "../core/fd-flags.js";
+import { FIRST_PREOPEN_FD } from "../core/fd-numbering.js";
 import { shareDirectoryOfd } from "../core/open-file.js";
 import { VfsRuntimeClient, type VfsIdentity } from "../vfs/runtime-bridge.js";
 import { directoryState } from "./directory.js";
@@ -222,7 +223,7 @@ function importedResource(
 }
 
 /** Validate every child binding before importing or replacing a descriptor. */
-function validateWorkerBindings(transport: WorkerProcessTransport): void {
+function validateWorkerBindings(transport: WorkerProcessTransport, highest: number): void {
   requireBootstrapClaim(transport);
   const targets = new SetConstructor<number>();
   for (let index = 0; index < transport.bindings.length; index++) {
@@ -235,6 +236,11 @@ function validateWorkerBindings(transport: WorkerProcessTransport): void {
     ) {
       throw new ProcessError(ProcessErrno.INVAL, "invalid descriptor binding");
     }
+    if (binding.fd > highest)
+      throw new ProcessError(
+        ProcessErrno.BADF,
+        `descriptor binding ${binding.fd} is above the per-process limit`,
+      );
     setAdd(targets, binding.fd);
     if (binding.preopen !== undefined && typeof binding.preopen !== "string")
       throw new ProcessError(ProcessErrno.INVAL, "invalid transferred preopen name");
@@ -254,7 +260,7 @@ export function installWorkerBindings(
   descriptors: DescriptorTable,
   codec: WorkerDescriptorCodec,
 ): void {
-  validateWorkerBindings(transport);
+  validateWorkerBindings(transport, descriptors.highestDescriptor);
   const imported = new MapConstructor<
     number,
     { description: OpenDescription; resource: Resource }
@@ -334,6 +340,29 @@ export function installWorkerBindings(
   if (failed) throw failure;
   if (cleanupErrors.length)
     throw new AggregateError(cleanupErrors, "inherited descriptor cleanup failed");
+  settlePlacedPreopens(descriptors, installed);
+}
+
+/**
+ * A staged spawn clones each kernel slot at the parent's number, and the bindings above move it to
+ * its own number, freeing the parent's. libc discovers preopens upward from fd 3 and stops at the
+ * first number that is not open, so each preopen the runtime placed, never one a binding installed,
+ * moves down into the lowest free number below it.
+ */
+function settlePlacedPreopens(descriptors: DescriptorTable, installed: readonly number[]): void {
+  const bound = new SetConstructor<number>(installed);
+  const placed: number[] = [];
+  descriptors.forEach((entry, fd) => {
+    if (entry.preopen !== undefined && !setHas(bound, fd)) arrayAppend(placed, fd);
+  });
+  placed.sort((a, b) => a - b);
+  let free = FIRST_PREOPEN_FD;
+  for (let index = 0; index < placed.length; index++) {
+    const fd = placed[index]!;
+    while (free < fd && descriptors.occupied(free)) free++;
+    if (free < fd && !descriptors.moveTo(fd, free)) return;
+    free++;
+  }
 }
 
 function rollbackInstalledBindings(

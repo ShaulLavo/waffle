@@ -9,6 +9,8 @@ import { FilesystemError } from "./filesystem.js";
  * listings and fork copies, and are close-on-exec.
  */
 export const RUNTIME_FD_BASE = 4096;
+/** The first number preopens take: libc discovers them upward from here, past stdio. */
+export const FIRST_PREOPEN_FD = 3;
 /** How many runtime-band descriptors a process may hold. */
 export const RUNTIME_FD_COUNT = 1024;
 

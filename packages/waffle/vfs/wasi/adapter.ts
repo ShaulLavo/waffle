@@ -71,6 +71,7 @@ import {
 import { createVfsDescriptorControl } from "./descriptor-control.js";
 import { resolveCooperativePath } from "./cooperative.js";
 import { bindSocketAt, connectSocketAt, unlinkSocketAt } from "./socket-paths.js";
+import { dropQueuedFrom, evictQueued, restoreMap, type ForkFrame } from "./fork-frames.js";
 import { LookupCaches } from "./lookup-caches.js";
 import {
   encodeProbePayload,
@@ -118,8 +119,8 @@ export class VfsWasiFileSystem implements FileSystem {
   private readonly preopens = new Map<string, FileHandle>();
   private readonly transientQueue: FileHandle[] = [];
   private nextHandle = 1;
-  /** The first handle of each Phase 1 fork child the realm is in, innermost last. */
-  private readonly forkMarks: number[] = [];
+  /** What each Phase 1 fork child the realm is in set aside, innermost last. */
+  private readonly forkFrames: ForkFrame[] = [];
   // Directory-relative caches are scoped by descriptor incarnation, never the numeric kernel
   // FD: the kernel hands the lowest free number to the next open, so a closed directory's
   // lookups must not answer for whatever directory reuses its number.
@@ -172,9 +173,7 @@ export class VfsWasiFileSystem implements FileSystem {
         if (rec?.kind === "open") this.dropIncarnationCaches(rec.fd);
         this.handles.delete(handle);
       },
-      enterForkChild: () => {
-        this.forkMarks.push(this.nextHandle);
-      },
+      enterForkChild: () => this.enterForkChild(),
       exitForkChild: () => this.forgetForkChildRecords(),
       adoptDuplicatedFd: (fd, nodeKind, description) =>
         this.registerOpen(this.adoptFd(fd), nodeKind, 1, description?.slotIncarnation, description),
@@ -689,7 +688,8 @@ export class VfsWasiFileSystem implements FileSystem {
     }
     const rec = this.handles.get(handle);
     if (!rec) throw new FilesystemError(8, "Invalid file handle");
-    if (rec.kind === "transient") return pathStatToFileStat(this.refreshTransientStat(rec));
+    const keep = !this.isParentRecord(handle);
+    if (rec.kind === "transient") return pathStatToFileStat(this.refreshTransientStat(rec, keep));
     if (rec.kind === "parent") {
       const res = this.statAtCached(rec.dirFd, rec.relPath || ".", true, rec.rooted);
       if (typeof res === "number") throw new FilesystemError(res);
@@ -703,18 +703,26 @@ export class VfsWasiFileSystem implements FileSystem {
     const reply = this.client.invokeSync(VfsOpcode.FSTAT, 0, BigInt(rec.fd), 0n, 0n);
     if (reply.errno !== 0) throw new FilesystemError(posixToWasiErrno(reply.errno));
     const fresh = decodePathStat(reply.payload);
+    if (!keep) return pathStatToFileStat(fresh);
     rec.cachedStat = fresh;
     rec.cachedEpoch = this.client.currentNamespaceEpoch;
     return pathStatToFileStat(fresh);
   }
 
-  /** A transient's stat is valid until the namespace epoch moves (any metadata change). */
-  private refreshTransientStat(rec: Extract<HandleRecord, { kind: "transient" }>): PathStat {
+  /**
+   * A transient's stat is valid until the namespace epoch moves (any metadata change). `keep`
+   * stores a refreshed stat on the record; a fork child never stores into its parent's records.
+   */
+  private refreshTransientStat(
+    rec: Extract<HandleRecord, { kind: "transient" }>,
+    keep: boolean,
+  ): PathStat {
     const epoch = this.client.currentNamespaceEpoch;
     if (epoch !== NAMESPACE_EPOCH_DISABLED && rec.epoch === epoch) return rec.stat;
     const res = this.statAtCached(rec.dirFd, rec.relPath, rec.follow, rec.rooted);
     if (typeof res === "number") throw new FilesystemError(res);
     if (res.kind === CachedStatKind.ENOENT) throw new FilesystemError(44);
+    if (!keep) return res.stat;
     rec.stat = res.stat;
     rec.epoch = this.client.currentNamespaceEpoch;
     return res.stat;
@@ -1278,17 +1286,22 @@ export class VfsWasiFileSystem implements FileSystem {
     return handle;
   }
 
+  /** A fork child bounds and evicts only its own records; the parent's wait for the parent. */
   private evictTransients(): void {
-    while (this.transientQueue.length > MAX_TRANSIENT_HANDLES) {
-      const oldest = this.transientQueue.shift()!;
-      const existing = this.handles.get(oldest);
-      if (!existing) continue;
-      if (existing.kind !== "open") {
-        this.handles.delete(oldest);
-      } else if (existing.refCount === 0) {
-        this.handles.delete(oldest);
-        this.closeKernelFd(existing.fd, existing.slotIncarnation);
-      }
+    const floor = this.forkFrames[this.forkFrames.length - 1]?.mark ?? 0;
+    evictQueued(this.transientQueue, floor, MAX_TRANSIENT_HANDLES, (handle) =>
+      this.evictRecord(handle),
+    );
+  }
+
+  private evictRecord(handle: FileHandle): void {
+    const existing = this.handles.get(handle);
+    if (!existing) return;
+    if (existing.kind !== "open") {
+      this.handles.delete(handle);
+    } else if (existing.refCount === 0) {
+      this.handles.delete(handle);
+      this.closeKernelFd(existing.fd, existing.slotIncarnation);
     }
   }
 
@@ -1461,20 +1474,41 @@ export class VfsWasiFileSystem implements FileSystem {
   }
 
   /**
-   * Forget the records a Phase 1 fork child created (handles from its mark on): their slots died
-   * with the child's table, and a parent slot may now hold the same number.
+   * Enter a Phase 1 fork child. The parent's cached directories may sit at guest numbers the child
+   * closes and reuses, so the child caches its own; the parent's come back when it exits.
+   */
+  private enterForkChild(): void {
+    this.forkFrames.push({
+      mark: this.nextHandle,
+      firstScope: this.nextIncarnation,
+      preopens: new Map(this.preopens),
+      incarnations: new Map(this.incarnations),
+    });
+    this.preopens.clear();
+  }
+
+  /** Whether `handle` is a fork parent's record, which the child reads but never writes. */
+  private isParentRecord(handle: FileHandle): boolean {
+    const frame = this.forkFrames[this.forkFrames.length - 1];
+    return frame !== undefined && handle < frame.mark;
+  }
+
+  /**
+   * Forget the records and cache scopes a Phase 1 fork child created: their slots died with the
+   * child's table, and a parent slot may now hold the same number. Restore the parent's caches.
    */
   private forgetForkChildRecords(): void {
-    const mark = this.forkMarks.pop();
-    if (mark === undefined) return;
-    for (const [handle, rec] of this.handles) {
-      if (handle < mark) continue;
-      if (rec.kind === "open") this.dropIncarnationCaches(rec.fd);
-      this.handles.delete(handle);
+    const frame = this.forkFrames.pop();
+    if (frame === undefined) return;
+    for (const handle of this.handles.keys()) {
+      if (handle >= frame.mark) this.handles.delete(handle);
     }
-    for (const [key, handle] of this.preopens) {
-      if (handle >= mark) this.preopens.delete(key);
+    dropQueuedFrom(this.transientQueue, frame.mark);
+    for (const scope of this.incarnations.values()) {
+      if (scope >= frame.firstScope) this.dropScope(scope);
     }
+    restoreMap(this.incarnations, frame.incarnations);
+    restoreMap(this.preopens, frame.preopens);
   }
 
   /** A descriptor the kernel just handed out starts a new incarnation. */
@@ -1486,7 +1520,10 @@ export class VfsWasiFileSystem implements FileSystem {
   private dropIncarnationCaches(fd: number): void {
     const scope = this.incarnations.get(fd);
     this.incarnations.delete(fd);
-    if (scope === undefined) return;
+    if (scope !== undefined) this.dropScope(scope);
+  }
+
+  private dropScope(scope: number): void {
     this.lookups.dropScope(scope);
     this.dirCursors.delete(scope);
   }
