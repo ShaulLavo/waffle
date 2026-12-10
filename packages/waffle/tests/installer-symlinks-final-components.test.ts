@@ -1,6 +1,8 @@
 import { afterEach, expect, test } from "bun:test";
+import { EEXIST } from "../core/control/errno.js";
 import { FilesystemError } from "../core/filesystem.js";
 import { Wasi } from "../core/wasi.js";
+import { O_CREAT, O_EXCL } from "../core/wasi/constants.js";
 import { TestVfs } from "./vfs-test-fs.js";
 import { snapshot } from "./fixtures/installer-symlinks-support.js";
 import { guestFunction, guestModule } from "./fixtures/publication-wasm.js";
@@ -252,7 +254,8 @@ test("D2 explicit follow and direct virtual aliases keep identity, flags and ind
   expect(f.fs.seek(fileResource(f, f.fd).handle, 0n, "current")).toBe(2n);
   expect(f.open(`dev/fd/${f.fd}`, false)).toBe(0);
   expect(f.read(f.view.getUint32(128, true), 8)).toBe("ordinary");
-  rejectOpen(f, `dev/fd/${f.fd}`, false, 5, 28);
+  // O_CREAT | O_EXCL finds the existing name, as on Linux.
+  rejectOpen(f, `dev/fd/${f.fd}`, false, O_CREAT | O_EXCL, EEXIST);
 });
 
 test("D2 a real link with dot suffix remains intermediate and shares the 40 expansion budget", () => {
