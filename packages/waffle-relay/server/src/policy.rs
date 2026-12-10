@@ -1,7 +1,8 @@
 //! The compiled relay policy: limits, the destination allowlist, Origins, the token key, the
 //! optional issuer and the DNS scope, plus [`Policy::grant`], the transport-qualified operator ∩
-//! token check every route shares, and [`Policy::authorize`], the TCP open policy both carriers
-//! share, with pinned admission for numeric targets (ADR 008).
+//! token check every route shares, [`Policy::authorize`], the TCP open policy both carriers
+//! share, with pinned admission for numeric targets (ADR 008), and [`Policy::admit_datagram`],
+//! the same pinned admission for a UDP association's new destination.
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
@@ -36,6 +37,10 @@ pub struct Limits {
     pub connect_timeout_ms: u32,
     pub idle_timeout_ms: u32,
     pub window_bytes: u32,
+    /// Outbound datagrams per subject in each fixed one-second window, across its associations.
+    pub udp_datagrams_per_second: u32,
+    /// Outbound datagram payload bytes per subject in each fixed one-second window.
+    pub udp_bytes_per_second: u32,
 }
 
 impl Default for Limits {
@@ -50,13 +55,15 @@ impl Default for Limits {
             connect_timeout_ms: 10_000,
             idle_timeout_ms: 900_000,
             window_bytes: MAX_WINDOW_BYTES,
+            udp_datagrams_per_second: 1000,
+            udp_bytes_per_second: 4 * 1024 * 1024,
         }
     }
 }
 
 impl Limits {
     /// The `tcp.limits` field names, in config order.
-    pub const FIELDS: [&'static str; 9] = [
+    pub const FIELDS: [&'static str; 11] = [
         "maxConnections",
         "maxConnectionsPerSubject",
         "attemptsPerMinute",
@@ -66,6 +73,8 @@ impl Limits {
         "connectTimeoutMs",
         "idleTimeoutMs",
         "windowBytes",
+        "udpDatagramsPerSecond",
+        "udpBytesPerSecond",
     ];
 
     /// Sets one field from a JSON integer, checking the range every limit shares: 1 through
@@ -88,6 +97,8 @@ impl Limits {
             "connectTimeoutMs" => &mut self.connect_timeout_ms,
             "idleTimeoutMs" => &mut self.idle_timeout_ms,
             "windowBytes" => &mut self.window_bytes,
+            "udpDatagramsPerSecond" => &mut self.udp_datagrams_per_second,
+            "udpBytesPerSecond" => &mut self.udp_bytes_per_second,
             _ => return Err("tcp.limits has an unknown field".into()),
         };
         *slot = value;
@@ -300,16 +311,49 @@ impl Policy {
             return resolve_destination(entry, resolver, deadline).await;
         };
         let names = candidate_names(names, requested.port)?;
-        self.admit_pin(
-            claims,
-            Transport::Tcp,
-            requested,
-            pin,
-            &names,
-            resolver,
-            deadline,
-        )
-        .await
+        let admitted = self
+            .admit_pin(
+                claims,
+                Transport::Tcp,
+                requested,
+                pin,
+                &names,
+                resolver,
+                deadline,
+            )
+            .await?;
+        Ok(admitted.peer)
+    }
+
+    /// Pinned admission of one UDP destination: `requested` is the numeric peer a datagram is
+    /// addressed to and `names` its candidate names, exactly as a numeric TCP open (ADR 008). The
+    /// admission must finish by `deadline`. A name that is not exactly one canonical hostname is
+    /// `protocol`.
+    pub async fn admit_datagram<R: Resolve>(
+        &self,
+        claims: &Claims,
+        requested: &Target,
+        names: &[String],
+        resolver: &R,
+        deadline: Instant,
+    ) -> Result<Admitted, TcpErrorCode> {
+        let pin = requested.ip().ok_or(TcpErrorCode::Protocol)?;
+        let names = candidate_names(names, requested.port)?;
+        let admitted = self
+            .admit_pin(
+                claims,
+                Transport::Udp,
+                requested,
+                pin,
+                &names,
+                resolver,
+                deadline,
+            )
+            .await;
+        if remaining(deadline).is_none() {
+            return Err(TcpErrorCode::TargetTimeout);
+        }
+        admitted
     }
 
     /// Pinned admission (ADR 008): the literal `requested`, then each name, is a candidate. Each
@@ -327,7 +371,7 @@ impl Policy {
         names: &[Target],
         resolver: &R,
         deadline: Instant,
-    ) -> Result<SocketAddr, TcpErrorCode> {
+    ) -> Result<Admitted, TcpErrorCode> {
         let mut refusal = TcpErrorCode::DestinationDenied;
         for candidate in std::iter::once(requested).chain(names) {
             // A candidate after the budget ran out would only start lookups nobody waits for.
@@ -338,7 +382,10 @@ impl Policy {
                 .vouch(claims, transport, candidate, pin, resolver, deadline)
                 .await;
             refusal = match vouched {
-                Ok(()) => return Ok(SocketAddr::new(pin, requested.port)),
+                Ok(expires) => {
+                    let peer = SocketAddr::new(pin, requested.port);
+                    return Ok(Admitted { peer, expires });
+                }
                 Err(TcpErrorCode::TargetTimeout) => return Err(TcpErrorCode::TargetTimeout),
                 Err(code) => code,
             };
@@ -354,7 +401,7 @@ impl Policy {
         pin: IpAddr,
         resolver: &R,
         deadline: Instant,
-    ) -> Result<(), TcpErrorCode> {
+    ) -> Result<Option<Instant>, TcpErrorCode> {
         let entry = self.grant(claims, transport, candidate)?;
         // An override remaps the guest-visible endpoint, so it never admits a pin.
         if entry.connect.is_some() {
@@ -460,6 +507,14 @@ pub struct OpenRequest<'a> {
     pub now_ms: u64,
 }
 
+/// A pin that pinned admission admitted: exactly the peer to reach, and when the name that vouched
+/// for it stops vouching (its answer's expiry), or `None` when the literal itself vouched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Admitted {
+    pub peer: SocketAddr,
+    pub expires: Option<Instant>,
+}
+
 /// An admitted open. Dropping it releases the global slot and the subject admission.
 #[derive(Debug)]
 pub struct Authorized {
@@ -517,8 +572,8 @@ mod tests {
     impl Resolve for Public {
         async fn lookup(&self, _: &str, family: Family) -> Answer {
             match family {
-                Family::V4 => Answer::Complete(vec!["8.8.8.8".parse().unwrap()]),
-                Family::V6 => Answer::Complete(Vec::new()),
+                Family::V4 => Answer::lasting(vec!["8.8.8.8".parse().unwrap()], 300),
+                Family::V6 => Answer::lasting(Vec::new(), 300),
             }
         }
     }
@@ -597,8 +652,8 @@ mod tests {
             let mut gate = self.gate.clone();
             let _ = gate.wait_for(|open| *open).await;
             match family {
-                Family::V4 => Answer::Complete(vec![self.v4.parse().unwrap()]),
-                Family::V6 => Answer::Complete(Vec::new()),
+                Family::V4 => Answer::lasting(vec![self.v4.parse().unwrap()], 300),
+                Family::V6 => Answer::lasting(Vec::new(), 300),
             }
         }
     }
@@ -985,14 +1040,14 @@ mod tests {
                 return Answer::Incomplete;
             }
             let Some(listings) = self.answers.get(name) else {
-                return Answer::Complete(Vec::new());
+                return Answer::lasting(Vec::new(), 300);
             };
             let (v4, v6) = &listings[turn.min(listings.len() - 1)];
             let list = match family {
                 Family::V4 => v4,
                 Family::V6 => v6,
             };
-            Answer::Complete(list.iter().map(|ip| ip.parse().unwrap()).collect())
+            Answer::lasting(list.iter().map(|ip| ip.parse().unwrap()).collect(), 300)
         }
     }
 

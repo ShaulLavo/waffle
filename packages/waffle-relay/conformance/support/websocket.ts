@@ -309,6 +309,23 @@ export class WireStream {
   }
 }
 
+/**
+ * Records a WebSocket another route's client opened against the current row, so teardown
+ * terminates it with the row's TCP sockets. Resolves with its close.
+ */
+export function trackSocket(ws: WebSocket): Promise<CloseResult> {
+  refuseLate("socket");
+  // Before tracking: a socket destroyed as a late arrival must not raise an unhandled error.
+  ws.on("error", () => {});
+  sockets.add(ws);
+  return new Promise<CloseResult>((resolve) =>
+    ws.once("close", (code, reason) => {
+      sockets.delete(ws);
+      resolve({ code, reason: reason.toString(), at: performance.now() });
+    }),
+  );
+}
+
 /** Terminates the sockets `owner` still holds (all without an owner). Returns how many. */
 export function terminateAll(owner?: Owner): number {
   const open = sockets.take(owner);

@@ -2,12 +2,15 @@ import { canonicalOpenTarget } from "./tcp-destination.js";
 import { cancellable } from "./tcp-async.js";
 import {
   RelayConnectError,
+  TCP_PATH,
   type RelayFetch,
   type TcpStream,
   type TcpTarget,
 } from "./tcp-protocol.js";
 import type { ClientWebSocket } from "./tcp-websocket.js";
 import type { WebTransportCarrier, WebTransportFactory } from "./tcp-webtransport.js";
+import { UDP_PATH, UdpFamily } from "./udp-protocol.js";
+import type { UdpAssociation } from "./udp-websocket.js";
 
 export interface RelayConnectOptions {
   readonly endpoint: string | URL;
@@ -33,7 +36,10 @@ class RelayConnector {
   private readonly carriers: readonly ("webtransport" | "websocket")[];
   private readonly maximum: number;
   private readonly deadline: number;
-  private readonly jobs = new Set<{ abort: AbortController; done: Promise<void> }>();
+  private readonly jobs = new Set<{
+    abort: AbortController;
+    done: Promise<void>;
+  }>();
   private webtransport: WebTransportCarrier | undefined;
   private fallbackUntil = 0;
   private lastCarrier: "webtransport" | "websocket" | null = null;
@@ -54,6 +60,9 @@ class RelayConnector {
       },
       connect: (target: TcpTarget, signal: AbortSignal) => this.connect(target, signal),
       resolve: (query: Uint8Array, signal: AbortSignal) => this.resolve(query, signal),
+      datagram: Object.freeze({
+        open: (family: UdpFamily, signal: AbortSignal) => this.openDatagram(family, signal),
+      }),
       revoke: () => this.revoke(),
       close: () => this.close(),
     });
@@ -127,6 +136,51 @@ class RelayConnector {
       completion.resolve();
     }
   }
+  /**
+   * One UDP association over `GET /v1/udp`, WebSocket only. Token retrieval, loading and the open
+   * share the connect deadline. The signal stays attached after the open: aborting it, revocation
+   * or `close()` closes the association with `ECONNRESET`.
+   */
+  private async openDatagram(family: UdpFamily, signal: AbortSignal): Promise<UdpAssociation> {
+    if (this.revoked) throw new RelayConnectError("EACCES");
+    signal.throwIfAborted();
+    if (family !== UdpFamily.V4 && family !== UdpFamily.V6) throw new TypeError("Invalid family");
+    const abort = new AbortController();
+    const completion = Promise.withResolvers<void>();
+    const job = { abort, done: completion.promise };
+    this.jobs.add(job);
+    const cancel = () => abort.abort(signal.reason);
+    signal.addEventListener("abort", cancel, { once: true });
+    const finish = () => {
+      signal.removeEventListener("abort", cancel);
+      this.jobs.delete(job);
+      completion.resolve();
+    };
+    let started = false;
+    const timer = setTimeout(() => abort.abort(new RelayConnectError("ETIMEDOUT")), this.deadline);
+    try {
+      const token = await cancellable(Promise.resolve().then(this.options.getToken), abort.signal);
+      const { openAssociation } = await cancellable(import("./udp-websocket.js"), abort.signal);
+      abort.signal.throwIfAborted();
+      const opening = openAssociation({
+        endpoint: websocketURL(this.endpoint, UDP_PATH),
+        factory: this.options.webSocket,
+        token,
+        family,
+        signal: abort.signal,
+      });
+      started = true;
+      void opening.finished.then(finish);
+      return await opening.opened;
+    } catch (error) {
+      abort.abort(error);
+      if (!started) finish();
+      if (signal.aborted) throw signal.reason;
+      throw error instanceof RelayConnectError ? error : new RelayConnectError("ENETUNREACH");
+    } finally {
+      clearTimeout(timer);
+    }
+  }
   private async open(target: TcpTarget, token: string, signal: AbortSignal) {
     const available = this.options.webTransport || typeof WebTransport === "function";
     const probe =
@@ -160,7 +214,12 @@ class RelayConnector {
       fetch: this.options.fetch ?? globalThis.fetch,
       factory: this.options.webTransport,
     });
-    const attempt = this.webtransport.open({ target, token, signal, windowBytes: this.maximum });
+    const attempt = this.webtransport.open({
+      target,
+      token,
+      signal,
+      windowBytes: this.maximum,
+    });
     try {
       const stream = await attempt.opened;
       return {
@@ -231,9 +290,9 @@ function endpointURL(value: string | URL): string {
     throw new TypeError("Remote TCP relay requires HTTPS");
   return url.href;
 }
-function websocketURL(endpoint: string): string {
+function websocketURL(endpoint: string, path = TCP_PATH): string {
   const url = new URL(endpoint);
-  url.pathname = "/v1/tcp";
+  url.pathname = path;
   url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
   return url.href;
 }

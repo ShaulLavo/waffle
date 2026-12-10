@@ -21,6 +21,8 @@ export interface Limits {
   readonly connectTimeoutMs?: number;
   readonly idleTimeoutMs?: number;
   readonly windowBytes?: number;
+  readonly udpDatagramsPerSecond?: number;
+  readonly udpBytesPerSecond?: number;
 }
 
 /** `serve --config` JSON. `listen.port` and `webtransport.bind.port` may be 0. */
@@ -89,6 +91,16 @@ export interface Diagnostics {
   /** Leases from the global pre-auth budget (A2, group 4). */
   readonly activeLeases: number;
   readonly flows: readonly FlowDiagnostics[];
+  /** UDP associations and their datagram counters, cumulative except `associations` (UDP rows). */
+  readonly udp: UdpDiagnostics;
+}
+
+export interface UdpDiagnostics {
+  readonly associations: number;
+  readonly sent: number;
+  readonly denied: number;
+  readonly rateLimited: number;
+  readonly leaseOverflow: number;
 }
 
 /** Log events the rows read. Servers may add fields; rows read only these. */
