@@ -5,8 +5,8 @@ import { WorkerForkController } from "../browser/worker/fork-controller.js";
 import { createStandaloneProcImports } from "../browser/worker/standalone-proc-imports.js";
 import { SignalDispatcher } from "../proc/abi/signal-dispatcher.js";
 import { DescriptorTable } from "../core/descriptors.js";
+import { defaultLauncherAbiSummary } from "../core/wasi/preview1-abi-summary.js";
 import {
-  defaultLauncherAbiSummary,
   inspectDefaultLauncherAbi,
   RUNTIME_FS_SIGNATURES,
   RUNTIME_NET_SIGNATURES,
@@ -812,8 +812,8 @@ test("precommit static Preview 1 ABI validation rejects invalid raw VFS Wasm wit
   const guestFatal = buildAbiTestWasm({
     imports: [{ mod: "runtime_proc", name: "__waffle_fatal", params: [], results: [0x7f] }],
   });
-  expect(inspectDefaultLauncherAbi(guestFatal, { allowInjectedFatal: false }).valid).toBe(false);
-  expect(inspectDefaultLauncherAbi(guestFatal, { allowInjectedFatal: true }).valid).toBe(true);
+  expect(inspectDefaultLauncherAbi(guestFatal, { rewritten: false }).valid).toBe(false);
+  expect(inspectDefaultLauncherAbi(guestFatal, { rewritten: true }).valid).toBe(true);
 
   // 6. Live caller image survives rejected in-place execve (`ProcessSupervisor.beginReplacement`)
   //    AND ForkPrecommitCache fork-exec resolution with -ENOEXEC (-45), keeping original image alive.
@@ -957,7 +957,7 @@ test("precommit static Preview 1 ABI validation rejects invalid raw VFS Wasm wit
   );
   expect(readExecCompletion(completion)?.result).toBe(-45);
 
-  // 7. CacheStorage reuse() attaches static ABI summary (allowInjectedFatal: true) for BOTH
+  // 7. CacheStorage reuse() attaches static ABI summary (rewritten: true) for BOTH
   //    a cached wrong-signature recognized import (rejected) AND a valid Preview 1 module (accepted),
   //    proving reuse() hit the store without falling back to fresh compile (0 new `put()` calls).
   const storeEntries = new Map<
@@ -1014,7 +1014,7 @@ test("precommit static Preview 1 ABI validation rejects invalid raw VFS Wasm wit
   expect(putCalls).toBe(2); // MUST NOT fall back to fresh compile!
   expect(reusedValid).toBeInstanceOf(WebAssembly.Module);
   expect(defaultLauncherAbiSummary(reusedValid)?.valid).toBe(true);
-  expect(inspectDefaultLauncherAbi(validSource, { allowInjectedFatal: false }).valid).toBe(true);
+  expect(inspectDefaultLauncherAbi(validSource, { rewritten: false }).valid).toBe(true);
 });
 
 test("core/preview1-abi.ts signature tables match real Worker linker imports and independent ABI declarations 1:1", async () => {
@@ -1222,11 +1222,11 @@ test("core/preview1-abi.ts signature tables match real Worker linker imports and
     expect(sig, `socket-abi.ts runtime_net.${netName}`).toEqual({ params, results });
   }
   const fullAbiWasm = buildAbiTestWasm({ imports: allImports });
-  expect(inspectDefaultLauncherAbi(fullAbiWasm, { allowInjectedFatal: false })).toEqual({
+  expect(inspectDefaultLauncherAbi(fullAbiWasm, { rewritten: false })).toEqual({
     valid: true,
   });
   const rewritten = rewriteInterrupts(fullAbiWasm);
-  expect(inspectDefaultLauncherAbi(rewritten, { allowInjectedFatal: true })).toEqual({
+  expect(inspectDefaultLauncherAbi(rewritten, { rewritten: true })).toEqual({
     valid: true,
   });
   const compiled = new WebAssembly.Module(rewritten);
@@ -1267,7 +1267,7 @@ test("core/preview1-abi.ts signature tables match real Worker linker imports and
     imports: [{ mod: "runtime_proc", name: "getpid", params: [], results: [] }],
   });
   for (const bad of [wrongProcArity, wrongProcType, wrongProcResult]) {
-    expect(inspectDefaultLauncherAbi(bad, { allowInjectedFatal: false }).valid).toBe(false);
+    expect(inspectDefaultLauncherAbi(bad, { rewritten: false }).valid).toBe(false);
     expect(() => rewriteInterrupts(bad)).toThrow(WebAssembly.CompileError);
   }
 });
