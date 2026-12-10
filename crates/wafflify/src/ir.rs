@@ -89,8 +89,8 @@ pub struct FunctionIr<'a> {
     /// Declared locals, as the body declares them.
     pub declared: Vec<(u32, ValType)>,
     pub results: Vec<ValType>,
-    /// Original locals in U(F): live after some site. Never references.
-    pub saved: Vec<u32>,
+    /// Per site, in site order: the non-reference locals live after it.
+    pub site_live: Vec<Vec<u32>>,
     /// Liveness was over the solver's limits, so every local counts as live.
     pub all_live: bool,
 }
@@ -552,11 +552,25 @@ impl<'a> Builder<'_, 'a> {
             let offset = self.site_offsets.first().copied().unwrap_or(0);
             self.reject(admission, Rule::ReferenceLiveAcrossSite, detail, offset);
         }
-        let saved = (0..locals.len() as u32)
-            .filter(|index| {
-                liveness::contains(&union, *index) && !admit::is_reference(locals[*index as usize])
-            })
-            .collect();
+        let kept = |set: &[u64], index: u32| {
+            liveness::contains(set, index) && !admit::is_reference(locals[index as usize])
+        };
+        let site_live = match &live {
+            Some(sets) => sets
+                .iter()
+                .map(|set| {
+                    (0..locals.len() as u32)
+                        .filter(|index| kept(set, *index))
+                        .collect()
+                })
+                .collect(),
+            None => vec![
+                (0..locals.len() as u32)
+                    .filter(|index| kept(&union, *index))
+                    .collect();
+                self.sites.len()
+            ],
+        };
         FunctionIr {
             ops: self.ops,
             nodes: self.nodes,
@@ -564,7 +578,7 @@ impl<'a> Builder<'_, 'a> {
             locals,
             declared,
             results,
-            saved,
+            site_live,
             all_live,
         }
     }

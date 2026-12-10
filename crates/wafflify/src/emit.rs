@@ -1,18 +1,27 @@
-//! Emission of one closure function (S4 §4.4 steps 1–7).
+//! Emission of one closure function (S4 §4.4 steps 1–7) as two bodies.
 //!
-//! The emitted body is
+//! The **normal body** is the input body with a capture after each site:
+//! `global.get $mode; if; <save the site's live locals>; return; end`, hinted not taken. It has
+//! no routing, so fork-free code pays only for those tests. Values beneath a site and beneath a
+//! construct that holds one are copied to temporaries (they stay on the stack too), so the
+//! capture can save them.
+//!
+//! The **rewind copy** runs only on a rewind, and from then on until its frame returns. It pops
+//! its frame's record, routes to the recorded site and calls the callee's copy there; its other
+//! calls go to normal bodies. Its body is
 //!
 //! ```wat
-//! block $capture            ;; (result i32) when the site ID is a branch operand
-//!   [block $trap]           ;; only with the site-ID operand: the routing default
-//!     block $body (result R*)
-//!       <body, with route blocks, routing checks and split sites>
-//!     end
-//!     return
-//!   [end unreachable]
+//! block $trap                 ;; the routing default
+//!   block $body (result R*)
+//!     <body, with route blocks, routing checks, split sites and captures>
+//!   end
+//!   return
 //! end
-//! <capture epilogue>
+//! unreachable
 //! ```
+//!
+//! Both bodies number sites and lay out each site's record the same way, so a frame captured in
+//! either is restored by the copy.
 //!
 //! Every arm with route targets opens its route blocks at its start, last target outermost.
 //! A site is a target with two blocks (`$after_k`, `$rw_k`); a construct that holds a site is a
@@ -25,8 +34,8 @@
 //! - values beneath a site's arguments are spilled right before the call (the arguments go
 //!   through temporaries) and reloaded after the post-call check;
 //! - values beneath a routed construct are spilled before its route block ends and reloaded
-//!   right after, before the construct. Those temporaries are read on the route, so they are in
-//!   U(F);
+//!   right after, before the construct. Those temporaries are read on the route, so every site
+//!   inside the construct saves them;
 //! - the parameters of a routed `block`, `if` or `try_table` are spilled before it and reloaded
 //!   at the start of each arm, after the arm's check;
 //! - a routed `if` keeps its condition in a temporary, which the trampolines set on a route.
@@ -132,27 +141,20 @@ struct Temps {
     base: u32,
     types: Vec<ValType>,
     free: BTreeMap<u8, Vec<u32>>,
-    /// Temporaries read on a route or after a site: saved in U(F).
-    saved: Vec<bool>,
 }
 
 impl Temps {
-    fn alloc(&mut self, ty: ValType, saved: bool) -> u32 {
+    fn alloc(&mut self, ty: ValType) -> u32 {
         let key = temp_key(ty);
         let reused = self.free.get_mut(&key).and_then(Vec::pop);
-        let local = reused.unwrap_or_else(|| {
+        reused.unwrap_or_else(|| {
             self.types.push(ty);
-            self.saved.push(false);
             self.base + self.types.len() as u32 - 1
-        });
-        if saved {
-            self.saved[(local - self.base) as usize] = true;
-        }
-        local
+        })
     }
 
-    fn alloc_all(&mut self, types: &[ValType], saved: bool) -> Vec<u32> {
-        types.iter().map(|ty| self.alloc(*ty, saved)).collect()
+    fn alloc_all(&mut self, types: &[ValType]) -> Vec<u32> {
+        types.iter().map(|ty| self.alloc(*ty)).collect()
     }
 
     fn release(&mut self, locals: &[u32]) {
@@ -200,24 +202,37 @@ struct Plan {
     index_local: Option<u32>,
     /// Record pointer for inline push and pop code.
     pointer_local: Option<u32>,
-    /// U(F): saved locals and their types, in layout order.
-    saved: Vec<(u32, ValType)>,
+    /// Per site: the locals its capture saves (live after it, its spilled values beneath and
+    /// the spilled outer values of the constructs around it), in layout order.
+    site_saved: Vec<Vec<(u32, ValType)>>,
+}
+
+/// Where the rewind copies are.
+pub struct Copies {
+    /// Function index of the first copy; a closure function's copy is at `base + ordinal`.
+    pub base: u32,
+    /// Ordinal of each defined closure function, by input function index.
+    pub ordinal: BTreeMap<u32, u32>,
+    /// The table of copies, by ordinal, for rewinding through an indirect site.
+    pub table: u32,
 }
 
 /// What emission measured for one function.
 pub struct Emitted {
     pub function: Function,
+    pub copy: Function,
+    /// The largest site layout.
     pub layout: Vec<ValType>,
     pub sites: u32,
     pub checks: u32,
     /// Every mode test, hinted not taken: fork-free runs never take one.
     pub hints: Vec<BranchHint>,
+    pub copy_hints: Vec<BranchHint>,
 }
 
 /// Labels the emitter can branch to.
 #[derive(Clone, Copy)]
 enum Label {
-    Capture,
     Trap,
     Body,
     Node,
@@ -234,6 +249,9 @@ struct Emitter<'e, 'a> {
     plan: &'e Plan,
     shared: &'e mut Shared,
     remap: &'e mut Remap,
+    copies: &'e Copies,
+    /// Emitting the rewind copy rather than the normal body.
+    copy: bool,
     function_id: u32,
     out: Function,
     labels: Vec<Label>,
@@ -249,6 +267,10 @@ struct Emitter<'e, 'a> {
 }
 
 const NONE: u32 = u32::MAX;
+/// The copy's outermost label: the routing default.
+const TRAP: u32 = 0;
+/// A record's function ID is its last word.
+const FUNCTION_ID_FROM_TOP: i32 = 4;
 /// The branch-hint value for a branch that is not taken.
 const NOT_TAKEN: u32 = 0;
 
@@ -350,10 +372,10 @@ fn plan(ir: &FunctionIr<'_>, levers: &Levers) -> Plan {
         base: next + u32::from(pointer_local.is_some()),
         types: Vec::new(),
         free: BTreeMap::new(),
-        saved: Vec::new(),
     };
     let mut site_temps: Vec<SiteTemps> = ir.sites.iter().map(|_| SiteTemps::default()).collect();
     let mut node_temps: Vec<NodeTemps> = ir.nodes.iter().map(|_| NodeTemps::default()).collect();
+    let mut site_outer: Vec<Vec<u32>> = vec![Vec::new(); ir.sites.len()];
     allocate_temps(
         ir,
         &merged,
@@ -361,21 +383,33 @@ fn plan(ir: &FunctionIr<'_>, levers: &Levers) -> Plan {
         &mut temps,
         &mut site_temps,
         &mut node_temps,
+        &mut site_outer,
     );
-    let mut saved: Vec<(u32, ValType)> = ir
-        .saved
-        .iter()
-        .map(|local| (*local, ir.locals[*local as usize]))
+    let type_of = |local: u32| match local.checked_sub(temps.base) {
+        Some(offset) => temps.types[offset as usize],
+        None => ir.locals[local as usize],
+    };
+    let site_saved: Vec<Vec<(u32, ValType)>> = (0..ir.sites.len())
+        .map(|site| {
+            let mut saved: Vec<(u32, ValType)> = ir.site_live[site]
+                .iter()
+                .chain(&site_temps[site].beneath)
+                .chain(&site_outer[site])
+                .map(|local| (*local, type_of(*local)))
+                .collect();
+            saved.sort_by_key(|(local, ty)| (type_rank(*ty), *local));
+            saved.dedup();
+            saved
+        })
         .collect();
-    for (offset, ty) in temps.types.iter().enumerate() {
-        if temps.saved[offset] {
-            saved.push((temps.base + offset as u32, *ty));
-        }
-    }
-    if let Some(index) = index_local {
-        saved.push((index, ValType::I32));
-    }
-    saved.sort_by_key(|(local, ty)| (type_rank(*ty), *local));
+    let site_saved = if levers.site_saves {
+        site_saved
+    } else {
+        let mut union: Vec<(u32, ValType)> = site_saved.into_iter().flatten().collect();
+        union.sort_by_key(|(local, ty)| (type_rank(*ty), *local));
+        union.dedup();
+        vec![union; ir.sites.len()]
+    };
     Plan {
         merged,
         host,
@@ -388,7 +422,7 @@ fn plan(ir: &FunctionIr<'_>, levers: &Levers) -> Plan {
         site_local,
         index_local,
         pointer_local,
-        saved,
+        site_saved,
     }
 }
 
@@ -401,6 +435,7 @@ fn allocate_temps(
     temps: &mut Temps,
     site_temps: &mut [SiteTemps],
     node_temps: &mut [NodeTemps],
+    site_outer: &mut [Vec<u32>],
 ) {
     let mut stack: Vec<(u32, u32, usize)> = vec![(0, 0, 0)];
     while let Some(&(node, arm, item)) = stack.last() {
@@ -426,15 +461,19 @@ fn allocate_temps(
         match current {
             Item::Op(_) => {}
             Item::Site(site) => {
+                site_outer[site as usize] = stack
+                    .iter()
+                    .flat_map(|(node, _, _)| node_temps[*node as usize].outer.iter().copied())
+                    .collect();
                 let info = &ir.sites[site as usize];
                 if info.beneath.is_empty() {
                     continue;
                 }
                 let assigned = &mut site_temps[site as usize];
-                assigned.args = temps.alloc_all(&info.params, false);
-                assigned.beneath = temps.alloc_all(&info.beneath, true);
+                assigned.args = temps.alloc_all(&info.params);
+                assigned.beneath = temps.alloc_all(&info.beneath);
                 temps.release(&assigned.args);
-                assigned.results = temps.alloc_all(&info.results, false);
+                assigned.results = temps.alloc_all(&info.results);
                 temps.release(&assigned.results);
                 temps.release(&assigned.beneath);
             }
@@ -443,12 +482,12 @@ fn allocate_temps(
                 if is_target(ir, merged, current) {
                     let assigned = &mut node_temps[child as usize];
                     if child_data.kind == Kind::If {
-                        assigned.condition = Some(temps.alloc(ValType::I32, false));
+                        assigned.condition = Some(temps.alloc(ValType::I32));
                     }
                     if spilled_params[child as usize] {
-                        assigned.params = temps.alloc_all(&child_data.params, false);
+                        assigned.params = temps.alloc_all(&child_data.params);
                     }
-                    assigned.outer = temps.alloc_all(&child_data.outer, true);
+                    assigned.outer = temps.alloc_all(&child_data.outer);
                 }
                 stack.push((child, 0, 0));
             }
@@ -462,6 +501,7 @@ pub fn function(
     ir: &FunctionIr<'_>,
     shared: &mut Shared,
     remap: &mut Remap,
+    copies: &Copies,
     function_id: u32,
 ) -> Option<Emitted> {
     if ir.sites.is_empty() {
@@ -481,33 +521,49 @@ pub fn function(
         locals.push(wasm_encoder::ValType::I32);
     }
     locals.extend(plan.temps.types.iter().map(|ty| encode_type(*ty)));
-    let out = Function::new_with_locals_types(locals);
-    let layout: Vec<ValType> = plan.saved.iter().map(|(_, ty)| *ty).collect();
-    let mut emitter = Emitter {
-        ir,
-        plan: &plan,
-        shared,
-        remap,
-        function_id,
-        out,
-        labels: Vec::new(),
-        node_label: vec![NONE; ir.nodes.len()],
-        after_label: vec![NONE; ir.sites.len()],
-        rewind_label: vec![NONE; ir.sites.len()],
-        route_label: vec![NONE; ir.nodes.len()],
-        join_label: vec![NONE; ir.nodes.len()],
-        trampoline_label: BTreeMap::new(),
-        checks: 0,
-        hints: Vec::new(),
-    };
-    emitter.body();
+    let layout: Vec<ValType> = plan
+        .site_saved
+        .iter()
+        .max_by_key(|saved| runtime::record_bytes(&types_of(saved)))
+        .map(|saved| types_of(saved))
+        .unwrap_or_default();
+    let bodies = [true, false].map(|copy| {
+        let mut emitter = Emitter {
+            ir,
+            plan: &plan,
+            shared: &mut *shared,
+            remap: &mut *remap,
+            copies,
+            copy,
+            function_id,
+            out: Function::new_with_locals_types(locals.iter().copied()),
+            labels: Vec::new(),
+            node_label: vec![NONE; ir.nodes.len()],
+            after_label: vec![NONE; ir.sites.len()],
+            rewind_label: vec![NONE; ir.sites.len()],
+            route_label: vec![NONE; ir.nodes.len()],
+            join_label: vec![NONE; ir.nodes.len()],
+            trampoline_label: BTreeMap::new(),
+            checks: 0,
+            hints: Vec::new(),
+        };
+        emitter.body();
+        (emitter.out, emitter.checks, emitter.hints)
+    });
+    let [(copy, checks, copy_hints), (function, _, hints)] = bodies;
     Some(Emitted {
-        function: emitter.out,
+        function,
+        copy,
         layout,
         sites: ir.sites.len() as u32,
-        checks: emitter.checks,
-        hints: emitter.hints,
+        checks,
+        hints,
+        copy_hints,
     })
+}
+
+fn types_of(saved: &[(u32, ValType)]) -> Vec<ValType> {
+    saved.iter().map(|(_, ty)| *ty).collect()
 }
 
 impl Emitter<'_, '_> {
@@ -553,28 +609,20 @@ impl Emitter<'_, '_> {
     }
 
     fn body(&mut self) {
-        let operand = self.shared.levers.site_operand;
-        let capture_type = if operand {
-            BlockType::Result(wasm_encoder::ValType::I32)
-        } else {
-            BlockType::Empty
-        };
-        self.open(capture_type, Label::Capture);
-        if operand {
-            self.open(BlockType::Empty, Label::Trap);
+        if !self.copy {
+            self.walk();
+            self.ins(Instruction::End);
+            return;
         }
+        self.open(BlockType::Empty, Label::Trap);
         let results = self.ir.results.clone();
         let body_type = self.block_type(&[], &results);
         self.open(body_type, Label::Body);
         self.walk();
         self.close();
         self.ins(Instruction::Return);
-        if operand {
-            self.close();
-            self.ins(Instruction::Unreachable);
-        }
         self.close();
-        self.epilogue();
+        self.ins(Instruction::Unreachable);
         self.ins(Instruction::End);
     }
 
@@ -598,10 +646,14 @@ impl Emitter<'_, '_> {
                     stack.push((node, arm + 1, 0, false));
                     continue;
                 }
-                self.implicit_else(node);
+                if self.copy {
+                    self.implicit_else(node);
+                }
                 if node != 0 {
                     self.close();
-                    self.catch_guard(node);
+                    if self.copy {
+                        self.catch_guard(node);
+                    }
                 }
                 continue;
             };
@@ -613,7 +665,11 @@ impl Emitter<'_, '_> {
                 Item::Site(site) => self.site(site, &stack),
                 Item::Node(child) => {
                     if is_target(self.ir, &self.plan.merged, current) {
-                        self.before_target(child);
+                        if self.copy {
+                            self.before_target(child);
+                        } else {
+                            self.copy_outer(child);
+                        }
                     }
                     self.open_node(child, &stack);
                     stack.push((child, 0, 0, false));
@@ -625,6 +681,9 @@ impl Emitter<'_, '_> {
     /// Route blocks for an arm's targets, last target outermost, then the arm's check and the
     /// parameter reload.
     fn arm_prologue(&mut self, node: u32, arm: u32, stack: &[(u32, u32, usize, bool)]) {
+        if !self.copy {
+            return;
+        }
         let data = &self.ir.nodes[node as usize];
         if data.kind == Kind::Loop && data.catch_target && !data.has_site {
             self.guard();
@@ -744,11 +803,7 @@ impl Emitter<'_, '_> {
         if head == (0, 0) {
             self.entry_restore();
         }
-        let default = if self.shared.levers.site_operand {
-            1
-        } else {
-            0
-        };
+        let default = TRAP;
         let depths: Vec<u32> = targets
             .iter()
             .map(|label| self.depth(if *label == NONE { default } else { *label }))
@@ -763,10 +818,50 @@ impl Emitter<'_, '_> {
         self.close();
     }
 
+    /// Pops the frame's record: the site in its trailer picks which site layout to restore.
+    /// Sites with the same saved locals share one restore.
     fn entry_restore(&mut self) {
-        let saved = self.plan.saved.clone();
+        let mut groups: Vec<Vec<(u32, ValType)>> = Vec::new();
+        let mut group_of = Vec::new();
+        for saved in &self.plan.site_saved {
+            let group = groups
+                .iter()
+                .position(|group| group == saved)
+                .unwrap_or_else(|| {
+                    groups.push(saved.clone());
+                    groups.len() - 1
+                });
+            group_of.push(group);
+        }
+        let done = self.open(BlockType::Empty, Label::Check);
+        let labels: Vec<u32> = (0..groups.len())
+            .rev()
+            .map(|_| self.open(BlockType::Empty, Label::Check))
+            .collect();
+        let depths: Vec<u32> = group_of
+            .iter()
+            .map(|group| self.depth(labels[groups.len() - 1 - group]))
+            .collect();
+        let trap = self.depth(TRAP);
+        self.ins(Instruction::GlobalGet(self.shared.globals.top));
+        self.ins(Instruction::I32Const(
+            crate::abi::record::TRAILER_BYTES as i32,
+        ));
+        self.ins(Instruction::I32Sub);
+        self.ins(runtime::load(ValType::I32, 0));
+        self.ins(Instruction::BrTable(Cow::Owned(depths), trap));
+        for saved in &groups {
+            self.close();
+            self.restore(saved);
+            self.ins(Instruction::Br(self.depth(done)));
+        }
+        self.close();
+    }
+
+    /// Pops a record with `saved`'s layout into those locals and the site local.
+    fn restore(&mut self, saved: &[(u32, ValType)]) {
+        let layout = types_of(saved);
         if self.shared.levers.layout_helpers {
-            let layout: Vec<ValType> = saved.iter().map(|(_, ty)| *ty).collect();
             let (_, restore) = self.shared.layout_helpers(&layout);
             self.ins(Instruction::I32Const(self.function_id as i32));
             self.ins(Instruction::Call(restore));
@@ -777,7 +872,6 @@ impl Emitter<'_, '_> {
             return;
         }
         let pointer = self.plan.pointer_local.unwrap_or(0);
-        let layout: Vec<ValType> = saved.iter().map(|(_, ty)| *ty).collect();
         let mut code = Vec::new();
         runtime::pop_record(
             &mut code,
@@ -794,7 +888,7 @@ impl Emitter<'_, '_> {
         self.ins(runtime::load(ValType::I32, payload));
         self.ins(Instruction::LocalSet(self.plan.site_local));
         let mut offset = 0;
-        for (local, ty) in saved {
+        for &(local, ty) in saved {
             self.ins(Instruction::LocalGet(pointer));
             self.ins(runtime::load(ty, offset));
             self.ins(Instruction::LocalSet(local));
@@ -802,41 +896,38 @@ impl Emitter<'_, '_> {
         }
     }
 
-    fn epilogue(&mut self) {
-        let saved = self.plan.saved.clone();
-        let layout: Vec<ValType> = saved.iter().map(|(_, ty)| *ty).collect();
+    /// The capture after a site: push the site's record and return, hinted not taken.
+    fn post_check(&mut self, site: u32) {
+        self.if_mode();
+        self.labels.push(Label::Check);
+        let saved = self.plan.site_saved[site as usize].clone();
+        let layout = types_of(&saved);
         if self.shared.levers.layout_helpers {
             let (save, _) = self.shared.layout_helpers(&layout);
-            if !self.shared.levers.site_operand {
-                self.ins(Instruction::LocalGet(self.plan.site_local));
-            }
+            self.ins(Instruction::I32Const(site as i32));
             for (local, _) in &saved {
                 self.ins(Instruction::LocalGet(*local));
             }
             self.ins(Instruction::I32Const(self.function_id as i32));
             self.ins(Instruction::Call(save));
         } else {
-            if self.shared.levers.site_operand {
-                self.ins(Instruction::LocalSet(self.plan.site_local));
-            }
             let pointer = self.plan.pointer_local.unwrap_or(0);
-            let mut code = Vec::new();
-            code.push(Instruction::Block(BlockType::Empty));
+            let mut code = vec![Instruction::Block(BlockType::Empty)];
             runtime::push_record(
                 &mut code,
                 self.shared,
                 &layout,
                 pointer,
-                runtime::Value::Local(self.plan.site_local),
+                runtime::Value::Const(site),
                 runtime::Value::Const(self.function_id),
                 0,
             );
             let mut offset = 0;
-            for (local, ty) in &saved {
+            for &(local, ty) in &saved {
                 code.push(Instruction::LocalGet(pointer));
-                code.push(Instruction::LocalGet(*local));
-                code.push(runtime::store(*ty, offset));
-                offset += runtime::value_bytes(*ty);
+                code.push(Instruction::LocalGet(local));
+                code.push(runtime::store(ty, offset));
+                offset += runtime::value_bytes(ty);
             }
             code.push(Instruction::End);
             for instruction in code {
@@ -847,6 +938,8 @@ impl Emitter<'_, '_> {
         for ty in results {
             self.ins(zero(ty));
         }
+        self.ins(Instruction::Return);
+        self.close();
     }
 
     /// An `if` without `else` passes its parameters through. Once they are spilled, the
@@ -925,9 +1018,100 @@ impl Emitter<'_, '_> {
         }
     }
 
-    /// A split site: normal call and `br $after`, the end of `$rw`, the rewind call, the end of
-    /// `$after`, the post-call check and the beneath reload.
+    /// A site in the normal body: the call, then its capture. Values beneath the arguments are
+    /// copied to temporaries first, so the capture can save them.
+    fn normal_site(&mut self, site: u32) {
+        let info = &self.ir.sites[site as usize];
+        let indirect = matches!(info.callee, Callee::Indirect { .. });
+        let temps = &self.plan.site_temps[site as usize];
+        let (args, beneath) = (temps.args.clone(), temps.beneath.clone());
+        let index = self.plan.index_local.unwrap_or(0);
+        if !beneath.is_empty() {
+            if indirect {
+                self.ins(Instruction::LocalSet(index));
+            }
+            for local in args.iter().rev() {
+                self.ins(Instruction::LocalSet(*local));
+            }
+            self.copy_beneath(&beneath);
+            for local in &args {
+                self.ins(Instruction::LocalGet(*local));
+            }
+            if indirect {
+                self.ins(Instruction::LocalGet(index));
+            }
+        }
+        let call = self.call_instruction(site);
+        self.ins(call);
+        self.post_check(site);
+    }
+
+    /// Copies the values on top of the stack to `locals` and leaves them on the stack.
+    fn copy_beneath(&mut self, locals: &[u32]) {
+        let Some((first, rest)) = locals.split_first() else {
+            return;
+        };
+        for local in rest.iter().rev() {
+            self.ins(Instruction::LocalSet(*local));
+        }
+        self.ins(Instruction::LocalTee(*first));
+        for local in rest {
+            self.ins(Instruction::LocalGet(*local));
+        }
+    }
+
+    /// In the normal body: copies the values beneath a construct that holds a site, under its
+    /// parameters, to the construct's temporaries.
+    fn copy_outer(&mut self, node: u32) {
+        let temps = &self.plan.node_temps[node as usize];
+        let (condition, params, outer) =
+            (temps.condition, temps.params.clone(), temps.outer.clone());
+        if outer.is_empty() {
+            return;
+        }
+        if let Some(condition) = condition {
+            self.ins(Instruction::LocalSet(condition));
+        }
+        for local in params.iter().rev() {
+            self.ins(Instruction::LocalSet(*local));
+        }
+        self.copy_beneath(&outer);
+        for local in &params {
+            self.ins(Instruction::LocalGet(*local));
+        }
+        if let Some(condition) = condition {
+            self.ins(Instruction::LocalGet(condition));
+        }
+    }
+
+    /// The call a copy makes on a rewind: the callee's copy, found by the next record's
+    /// function ID for an indirect site. The leaf is its own copy.
+    fn rewind_call(&mut self, site: u32) -> Instruction<'static> {
+        match self.ir.sites[site as usize].callee {
+            Callee::Direct(function) => match self.copies.ordinal.get(&function) {
+                Some(ordinal) => Instruction::Call(self.copies.base + ordinal),
+                None => Instruction::Call(self.remap.function(function)),
+            },
+            Callee::Indirect { type_index, .. } => {
+                self.ins(Instruction::GlobalGet(self.shared.globals.top));
+                self.ins(Instruction::I32Const(FUNCTION_ID_FROM_TOP));
+                self.ins(Instruction::I32Sub);
+                self.ins(runtime::load(ValType::I32, 0));
+                Instruction::CallIndirect {
+                    type_index,
+                    table_index: self.copies.table,
+                }
+            }
+        }
+    }
+
+    /// A split site in the copy: normal call and `br $after`, the end of `$rw`, the rewind
+    /// call, the end of `$after`, the capture and the beneath reload.
     fn site(&mut self, site: u32, _stack: &[(u32, u32, usize, bool)]) {
+        if !self.copy {
+            self.normal_site(site);
+            return;
+        }
         let info = &self.ir.sites[site as usize];
         let indirect = matches!(info.callee, Callee::Indirect { .. });
         let params = info.params.clone();
@@ -953,20 +1137,16 @@ impl Emitter<'_, '_> {
             if indirect {
                 self.ins(Instruction::LocalGet(index));
             }
-        } else if indirect {
-            self.ins(Instruction::LocalTee(index));
         }
         let call = self.call_instruction(site);
-        self.ins(call.clone());
+        self.ins(call);
         self.ins(Instruction::Br(self.depth(self.after_label[site as usize])));
         self.close();
         for ty in params {
             self.ins(zero(ty));
         }
-        if indirect {
-            self.ins(Instruction::LocalGet(index));
-        }
-        self.ins(call);
+        let rewind = self.rewind_call(site);
+        self.ins(rewind);
         self.close();
         self.post_check(site);
         if beneath.is_empty() {
@@ -978,17 +1158,6 @@ impl Emitter<'_, '_> {
         for local in beneath.iter().chain(&results) {
             self.ins(Instruction::LocalGet(*local));
         }
-    }
-
-    fn post_check(&mut self, site: u32) {
-        self.if_mode();
-        self.labels.push(Label::Check);
-        self.ins(Instruction::I32Const(site as i32));
-        if !self.shared.levers.site_operand {
-            self.ins(Instruction::LocalSet(self.plan.site_local));
-        }
-        self.ins(Instruction::Br(self.depth(0)));
-        self.close();
     }
 
     /// Spills a routed construct's operands and closes its route block (or, for an `if`, its
@@ -1040,7 +1209,7 @@ impl Emitter<'_, '_> {
         let data = &self.ir.nodes[node as usize];
         let Some(open) = data.open else { return };
         let results = data.results.clone();
-        let spilled = self.plan.spilled_params[node as usize];
+        let spilled = self.copy && self.plan.spilled_params[node as usize];
         let original = &self.ir.ops[open as usize];
         let blockty = match original {
             Operator::Block { blockty } | Operator::Loop { blockty } | Operator::If { blockty } => {

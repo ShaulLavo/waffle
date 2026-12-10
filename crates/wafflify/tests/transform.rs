@@ -89,6 +89,30 @@ fn loop_and_if_arms() {
     );
 }
 
+/// After a rewind, every frame on the captured stack runs on in its rewind copy. A second fork
+/// taken while those frames are copies, at a different site with different live values, has to
+/// capture the copies' frames and rewind into them again.
+#[test]
+fn second_fork_from_a_rewind_copy() {
+    check(
+        r#"(func $mid (param $k i32) (result i32) (local $y i64)
+            (local.set $y (i64.extend_i32_u (i32.mul (local.get $k) (i32.const 7))))
+            (call $log (call $fork))
+            (call $log64 (local.get $y))
+            (i32.add (local.get $k) (i32.const 1)))
+          (func $outer (result i32) (local $a i32) (local $b f64)
+            (local.set $a (call $mid (i32.const 3)))
+            (local.set $b (f64.convert_i32_s (local.get $a)))
+            (call $log (local.get $a))
+            (local.set $a (i32.add (local.get $a) (call $mid (local.get $a))))
+            (call $logf64 (local.get $b))
+            (call $log (i32.add (local.get $a) (call $fork)))
+            (local.get $a))
+          (func (export "_start") (call $log (call $outer)))"#,
+        3,
+    );
+}
+
 #[test]
 fn switch_lowered_to_br_table() {
     check(

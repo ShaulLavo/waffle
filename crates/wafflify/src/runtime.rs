@@ -10,12 +10,12 @@
 //!   as spare, so later forks reuse it.
 //!
 //! **Encoding levers** ([`Levers`]):
-//! - `layout_helpers`: epilogues and entry restores call one save and one restore helper per
-//!   distinct layout of U(F) value types, instead of storing and loading every value inline;
+//! - `layout_helpers`: captures and entry restores call one save and one restore helper per
+//!   distinct layout of saved value types, instead of storing and loading every value inline;
 //! - `record_helpers`: the bounds check, growth and trailer of a push, and the checks of a pop,
-//!   live in two shared helpers instead of being written out per function or per layout;
-//! - `site_operand`: a post-call check passes the site ID to the epilogue as a branch operand
-//!   instead of setting a local.
+//!   live in two shared helpers instead of being written out per layout;
+//! - `site_saves`: each site saves only the locals live after it; without it, every site of a
+//!   function saves the union of those sets, U(F).
 
 use crate::abi::{self, Mode, chunk, header, record};
 use crate::emit::{encode_type, zero};
@@ -30,15 +30,15 @@ use wasmparser::ValType;
 pub struct Levers {
     pub layout_helpers: bool,
     pub record_helpers: bool,
-    pub site_operand: bool,
+    pub site_saves: bool,
 }
 
 impl Default for Levers {
     fn default() -> Self {
         Levers {
             layout_helpers: true,
-            record_helpers: true,
-            site_operand: true,
+            record_helpers: false,
+            site_saves: true,
         }
     }
 }
@@ -613,19 +613,22 @@ pub fn leaf(shared: &Shared) -> Function {
 }
 
 /// The `_start` wrapper. In REWIND it pops the globals image and restores the globals first.
-/// It marks the instance started and calls the original root. Afterwards:
+/// It marks the instance started and calls the root: its rewind copy in REWIND, its normal body
+/// otherwise. `root` is (the normal body, the rewind copy, the type); a root outside the closure
+/// has no copy and is never rewound into. Afterwards:
 /// - NORMAL returns the root's results;
 /// - CAPTURE pushes the globals image, writes the arena's top fields and sets CAPTURED;
 /// - FAILED returns zeros, and the runner reports the exhausted arena;
 /// - anything else traps: a rewind that never reached the leaf.
 pub fn root(
     shared: &Shared,
-    original: u32,
+    root: (u32, Option<u32>, u32),
     params: &[ValType],
     results: &[ValType],
     saved_globals: &[(u32, ValType)],
 ) -> Function {
     let g = &shared.globals;
+    let (original, copy, ty) = root;
     let pointer = params.len() as u32;
     let types: Vec<ValType> = saved_globals.iter().map(|(_, ty)| *ty).collect();
     let payload = payload_bytes(&types);
@@ -675,8 +678,19 @@ pub fn root(
     for index in 0..params.len() as u32 {
         code.push(Instruction::LocalGet(index));
     }
+    if let Some(copy) = copy {
+        mode_is(&mut code, g, Mode::Rewind, true);
+        code.extend([
+            Instruction::If(BlockType::FunctionType(ty)),
+            Instruction::Call(copy),
+            Instruction::Else,
+        ]);
+    }
+    code.push(Instruction::Call(original));
+    if copy.is_some() {
+        code.push(Instruction::End);
+    }
     code.extend([
-        Instruction::Call(original),
         Instruction::GlobalGet(g.mode),
         Instruction::I32Eqz,
         Instruction::BrIf(0),

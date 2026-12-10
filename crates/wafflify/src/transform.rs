@@ -14,7 +14,7 @@
 use crate::abi;
 use crate::admit::{Admission, Rejection, Rule, Side};
 use crate::closure::{Closure, Refinement};
-use crate::emit::{self, Remap};
+use crate::emit::{self, Copies, Remap};
 use crate::ir;
 use crate::liveness::SolveBudget;
 use crate::module::{self, Module, ScanError};
@@ -26,7 +26,7 @@ use alloc::vec::Vec;
 use wasm_encoder::Encode;
 use wasm_encoder::reencode::Reencode;
 use wasm_encoder::{
-    BranchHints, CodeSection, ConstExpr, CustomSection, DataCountSection, DataSection,
+    BranchHint, BranchHints, CodeSection, ConstExpr, CustomSection, DataCountSection, DataSection,
     ElementSection, EntityType, ExportKind, ExportSection, Function, FunctionSection,
     GlobalSection, GlobalType, ImportSection, IndirectNameMap, MemorySection, NameMap, NameSection,
     TableSection, TagSection, TypeSection,
@@ -131,7 +131,8 @@ pub struct TransformStats {
     pub sites: u32,
     pub indirect_sites: u32,
     pub checks: u32,
-    /// Distinct U(F) layouts: with layout helpers, the number of save and restore pairs.
+    /// Distinct layouts of saved value types: with layout helpers, the number of save and restore
+    /// pairs.
     pub layouts: u32,
     /// Encoded bytes of the rewritten closure function bodies.
     pub transformed_body_bytes: usize,
@@ -150,6 +151,14 @@ pub struct TransformStats {
     /// Mode tests hinted not taken, and the encoded size of their custom section.
     pub branch_hints: u32,
     pub branch_hint_bytes: usize,
+    /// Encoded bytes of the rewind copies, and of the copies of transformed functions only.
+    pub copy_bytes: usize,
+    pub copy_body_bytes: usize,
+    /// Where the copies sit: the first copy's function index, how many there are, and the
+    /// copies table, which exists only when the program has indirect sites.
+    pub copy_base: u32,
+    pub copy_count: u32,
+    pub copy_table: Option<u32>,
 }
 
 pub struct Transformed {
@@ -162,6 +171,8 @@ pub struct Transformed {
 struct Facts<'a> {
     imported_globals: u32,
     memories: u32,
+    /// Imported and defined tables: the copies table comes after them.
+    tables: u32,
     /// Defined mutable numeric globals: the globals image, in index order.
     saved_globals: Vec<(u32, ValType)>,
     exports: Vec<(&'a str, ExternalKind, u32)>,
@@ -182,6 +193,7 @@ fn facts(bytes: &[u8]) -> Result<Facts<'_>, TransformError> {
                     match import?.ty {
                         TypeRef::Global(_) => facts.imported_globals += 1,
                         TypeRef::Memory(_) => facts.memories += 1,
+                        TypeRef::Table(_) => facts.tables += 1,
                         _ => {}
                     }
                 }
@@ -189,6 +201,7 @@ fn facts(bytes: &[u8]) -> Result<Facts<'_>, TransformError> {
             }
             Payload::TypeSection(reader) => type_facts(reader, &mut facts)?,
             Payload::MemorySection(reader) => facts.memories += reader.count(),
+            Payload::TableSection(reader) => facts.tables += reader.count(),
             Payload::GlobalSection(reader) => {
                 for global in reader {
                     let ty = global?.ty;
@@ -315,6 +328,8 @@ fn admit_module(
 /// The transformed code of every defined function.
 struct Code {
     section: CodeSection,
+    /// Rewind copies with their type indices, by ordinal.
+    copies: Vec<(u32, Function)>,
     hints: BranchHints,
     stats: TransformStats,
 }
@@ -324,11 +339,14 @@ fn emit_code(
     closure: &Closure,
     shared: &mut Shared,
     remap: &mut Remap,
+    copies: &Copies,
     admission: &mut Admission,
 ) -> Result<Code, TransformError> {
     let budget = &mut SolveBudget::default();
     let mut section = CodeSection::new();
     let mut hints = BranchHints::new();
+    let mut copy_bodies: Vec<(u32, Function)> = Vec::new();
+    let mut copy_hints: Vec<(u32, Vec<BranchHint>)> = Vec::new();
     let mut stats = TransformStats {
         closure_functions: closure.len(),
         ..TransformStats::default()
@@ -357,14 +375,20 @@ fn emit_code(
         )?;
         allocations = returned;
         let emitted = if admission.is_admitted() {
-            emit::function(&ir, shared, remap, remap.function(function))
+            emit::function(&ir, shared, remap, copies, copies.ordinal[&function])
         } else {
             None
         };
+        let ty = module.function_types[function as usize];
         let Some(emitted) = emitted else {
             remap.parse_function_body(&mut section, body)?;
+            copy_bodies.push((ty, unreachable_body()));
             continue;
         };
+        stats.copy_body_bytes += emitted.copy.byte_len();
+        stats.branch_hints += emitted.copy_hints.len() as u32;
+        copy_hints.push((copies.base + copies.ordinal[&function], emitted.copy_hints));
+        copy_bodies.push((ty, emitted.copy));
         let record = runtime::record_bytes(&emitted.layout);
         if record > MAX_RECORD_BYTES {
             let detail = format!("a {record}-byte record");
@@ -387,11 +411,38 @@ fn emit_code(
         section.function(&emitted.function);
         hints.function_hints(remap.function(function), emitted.hints);
     }
+    for (index, function_hints) in copy_hints {
+        hints.function_hints(index, function_hints);
+    }
     Ok(Code {
         section,
+        copies: copy_bodies,
         hints,
         stats,
     })
+}
+
+/// The copy of a closure function that has no live site: it is never on a captured stack.
+fn unreachable_body() -> Function {
+    let mut body = Function::new([]);
+    body.instruction(&wasm_encoder::Instruction::Unreachable);
+    body.instruction(&wasm_encoder::Instruction::End);
+    body
+}
+
+/// Rewind copies, by ordinal: every defined closure function, in index order.
+fn copies_of(module: &Module<'_>, closure: &Closure, base: u32, table: u32) -> Copies {
+    let imported = module.imported_functions();
+    let ordinal = (imported..module.function_count())
+        .filter(|function| closure.contains(*function))
+        .enumerate()
+        .map(|(ordinal, function)| (function, ordinal as u32))
+        .collect();
+    Copies {
+        base,
+        ordinal,
+        table,
+    }
 }
 
 /// The generated functions, in index order, with their type indices.
@@ -412,7 +463,8 @@ impl Generated {
 fn generate(
     module: &Module<'_>,
     shared: &mut Shared,
-    root: (u32, u32),
+    root: (u32, u32, Option<u32>),
+    copies: Vec<(u32, Function)>,
     saved_globals: &[(u32, ValType)],
     stats: &mut TransformStats,
 ) -> Generated {
@@ -421,7 +473,10 @@ fn generate(
         types: Vec::new(),
         bodies: Vec::new(),
     };
-    let (root_input, root_output) = (root.0, root.1);
+    let (root_input, root_output, root_copy) = root;
+    for (ty, body) in copies {
+        stats.copy_bytes += generated.push(ty, body);
+    }
     let (params, results) = ir::callee_signature(module, module::Callee::Direct(root_input));
     let root_type = module.function_types[root_input as usize];
     let fixed = [
@@ -431,7 +486,13 @@ fn generate(
         ),
         (
             root_type,
-            runtime::root(shared, root_output, &params, &results, saved_globals),
+            runtime::root(
+                shared,
+                (root_output, root_copy, root_type),
+                &params,
+                &results,
+                saved_globals,
+            ),
         ),
         (shared.types.index(&[I32], &[]), runtime::rewind(shared)),
         (
@@ -491,7 +552,9 @@ pub fn transform(bytes: &[u8], options: &TransformOptions) -> Result<Transformed
     let root = admit_module(&module, &facts, suspend, &mut admission);
     let closure = Closure::compute(&module, suspend, Refinement::Canonical);
     let levers = options.levers;
-    let functions = PassFunctions::after(module.function_count() - 1, &levers);
+    let originals = module.function_count() - 1;
+    let copies = copies_of(&module, &closure, originals, facts.tables);
+    let functions = PassFunctions::after(originals + copies.ordinal.len() as u32, &levers);
     let globals = PassGlobals::after(module.globals);
     let types = TypeTable::new(module.type_count, facts.plain_types.iter().cloned());
     let mut shared = Shared::new(levers, globals, functions, types);
@@ -504,6 +567,7 @@ pub fn transform(bytes: &[u8], options: &TransformOptions) -> Result<Transformed
         &closure,
         &mut shared,
         &mut remap,
+        &copies,
         &mut admission,
     )?;
     let globals_image: Vec<ValType> = facts.saved_globals.iter().map(|(_, ty)| *ty).collect();
@@ -523,7 +587,15 @@ pub fn transform(bytes: &[u8], options: &TransformOptions) -> Result<Transformed
     let generated = generate(
         &module,
         &mut shared,
-        (root, remap.function(root)),
+        (
+            root,
+            remap.function(root),
+            copies
+                .ordinal
+                .get(&root)
+                .map(|ordinal| copies.base + ordinal),
+        ),
+        core::mem::take(&mut code.copies),
         &facts.saved_globals,
         &mut code.stats,
     );
@@ -536,10 +608,15 @@ pub fn transform(bytes: &[u8], options: &TransformOptions) -> Result<Transformed
         shared: &shared,
         remap,
         generated: &generated,
+        copies: &copies,
+        copies_table: code.stats.indirect_sites > 0,
         root: functions.root,
         out: wasm_encoder::Module::new(),
         written: 0,
     };
+    code.stats.copy_base = copies.base;
+    code.stats.copy_count = copies.ordinal.len() as u32;
+    code.stats.copy_table = (code.stats.indirect_sites > 0).then_some(copies.table);
     let output = writer.write(bytes, code.section, &code.hints)?;
     verify(&output)?;
     let mut stats = code.stats;
@@ -611,6 +688,9 @@ struct Writer<'w, 'a> {
     shared: &'w Shared,
     remap: Remap,
     generated: &'w Generated,
+    copies: &'w Copies,
+    /// Whether any copy rewinds through an indirect site, so the copies table is written.
+    copies_table: bool,
     root: u32,
     out: wasm_encoder::Module,
     /// Sections the writer has passed: globals and exports are written once each.
@@ -619,6 +699,8 @@ struct Writer<'w, 'a> {
 
 const WROTE_GLOBALS: u8 = 1;
 const WROTE_EXPORTS: u8 = 2;
+const WROTE_TABLES: u8 = 4;
+const WROTE_ELEMENTS: u8 = 8;
 
 impl Writer<'_, '_> {
     fn write(
@@ -657,9 +739,7 @@ impl Writer<'_, '_> {
                 }
                 Payload::TableSection(reader) => {
                     self.before(Order::Table)?;
-                    let mut section = TableSection::new();
-                    self.remap.parse_table_section(&mut section, reader)?;
-                    self.out.section(&section);
+                    self.tables(Some(reader))?;
                 }
                 Payload::MemorySection(reader) => {
                     self.before(Order::Memory)?;
@@ -683,9 +763,7 @@ impl Writer<'_, '_> {
                 }
                 Payload::ElementSection(reader) => {
                     self.before(Order::Element)?;
-                    let mut section = ElementSection::new();
-                    self.remap.parse_element_section(&mut section, reader)?;
-                    self.out.section(&section);
+                    self.elements(Some(reader))?;
                 }
                 Payload::DataCountSection { count, .. } => {
                     self.before(Order::DataCount)?;
@@ -716,11 +794,69 @@ impl Writer<'_, '_> {
 
     /// Writes the pass's sections that the input lacks and that come before `next`.
     fn before(&mut self, next: Order) -> Result<(), TransformError> {
+        if next > Order::Table && self.written & WROTE_TABLES == 0 {
+            self.tables(None)?;
+        }
+        if next > Order::Element && self.written & WROTE_ELEMENTS == 0 {
+            self.elements(None)?;
+        }
         if next > Order::Global && self.written & WROTE_GLOBALS == 0 {
             self.globals(None)?;
         }
         if next > Order::Export && self.written & WROTE_EXPORTS == 0 {
             self.exports(None)?;
+        }
+        Ok(())
+    }
+
+    /// The input's tables, then the copies table, which holds each copy at its ordinal.
+    fn tables(
+        &mut self,
+        reader: Option<wasmparser::TableSectionReader<'_>>,
+    ) -> Result<(), TransformError> {
+        self.written |= WROTE_TABLES;
+        let mut section = TableSection::new();
+        if let Some(reader) = reader {
+            self.remap.parse_table_section(&mut section, reader)?;
+        }
+        let count = self.copies.ordinal.len() as u64;
+        if self.copies_table {
+            section.table(wasm_encoder::TableType {
+                element_type: wasm_encoder::RefType::FUNCREF,
+                table64: false,
+                minimum: count,
+                maximum: Some(count),
+                shared: false,
+            });
+        }
+        if !section.is_empty() {
+            self.out.section(&section);
+        }
+        Ok(())
+    }
+
+    fn elements(
+        &mut self,
+        reader: Option<wasmparser::ElementSectionReader<'_>>,
+    ) -> Result<(), TransformError> {
+        self.written |= WROTE_ELEMENTS;
+        let mut section = ElementSection::new();
+        if let Some(reader) = reader {
+            self.remap.parse_element_section(&mut section, reader)?;
+        }
+        if self.copies_table {
+            let base = self.copies.base;
+            let functions: Vec<u32> = (0..self.copies.ordinal.len() as u32)
+                .map(|ordinal| base + ordinal)
+                .collect();
+            section.active(
+                Some(self.copies.table),
+                &ConstExpr::i32_const(0),
+                wasm_encoder::Elements::Functions(Cow::Owned(functions)),
+            );
+        }
+        if !section.is_empty() {
+            self.out.section(&section);
         }
         Ok(())
     }
@@ -846,6 +982,10 @@ impl Writer<'_, '_> {
         let record = runtime::FUNCTION_NAMES[7..].iter().take(count - 7);
         for (offset, name) in leading.chain(record).enumerate() {
             functions.push((fixed.leaf + offset as u32, String::from(*name)));
+        }
+        for (function, ordinal) in &self.copies.ordinal {
+            let name = self.module.names.get(function).copied().unwrap_or("");
+            functions.push((self.copies.base + ordinal, format!("{name}$rewind")));
         }
         for layout in 0..self.shared.layouts.len() as u32 {
             let save = fixed.layouts + 2 * layout;

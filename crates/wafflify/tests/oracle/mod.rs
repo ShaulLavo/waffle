@@ -271,7 +271,7 @@ pub fn all_levers() -> Vec<Levers> {
         levers.push(Levers {
             layout_helpers: bits & 1 != 0,
             record_helpers: bits & 2 != 0,
-            site_operand: bits & 4 != 0,
+            site_saves: bits & 4 != 0,
         });
     }
     levers
