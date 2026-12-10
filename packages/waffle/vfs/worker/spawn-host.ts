@@ -25,8 +25,9 @@ type SpawnRequest =
     >;
 
 interface PendingCwdTx {
-  readonly pid: number;
-  readonly contextKey: bigint;
+  readonly context: number;
+  /** Incarnation of the record the swap touched, so a stale rollback never hits a re-created context. */
+  readonly incarnation: bigint;
   readonly created: boolean;
   readonly prevRef: RetainedDirRef | undefined;
   readonly appliedGeneration: number;
@@ -68,20 +69,20 @@ export class SpawnHost {
     switch (req.type) {
       case KernelRequestType.SPAWN_FDS:
         return table.spawnProcess(
-          req.parentPid,
-          req.childPid,
+          req.sourceContext,
+          req.childContext,
           req.fds,
           tag,
-          undefined,
+          req.task,
           req.expectedIncarnations,
           req.targets,
         );
       case "stageContext":
         return table.stageContext({
-          parentPid: req.parentPid,
+          parentContext: req.parentContext,
           parentContextKey: req.parentContextKey,
-          childPid: req.childPid,
-          taskPid: req.taskPid,
+          childContext: req.childContext,
+          task: req.task,
           sameTask: req.sameTask,
           dropCloexec: req.dropCloexec,
           actions: req.actions,
@@ -96,21 +97,21 @@ export class SpawnHost {
         });
       case "retireContext":
         if (req.contextKey !== undefined) return table.retireContextByKey(req.contextKey);
-        if (req.pid !== undefined) return table.retireContext(req.pid);
-        throw new VfsErrnoError(Errno.EINVAL, "retireContext requires pid or contextKey");
+        if (req.context !== undefined) return table.retireContext(req.context);
+        throw new VfsErrnoError(Errno.EINVAL, "retireContext requires context or contextKey");
       case "forkEnterChild":
-        return this.enterForkChild(req.parentLaneId, req.childPid, req.childTaskPid, tag);
+        return this.enterForkChild(req.parentLaneId, req.childContext, req.childTaskPid, tag);
       case "forkExitChild":
         return this.exitForkChild(req.childContextKey, req.mode);
       case KernelRequestType.EXIT_PROCESS:
         if (req.retiresChildContextKey !== undefined) {
           await this.exitForkChild(req.retiresChildContextKey, ForkExitMode.EXIT);
         }
-        return table.exitProcess(req.pid);
+        return table.exitProcess(req.context);
       case KernelRequestType.ATTACH_SPAWNED_LANE:
         return this.attach(req);
       case KernelRequestType.PUBLISH_PROCESS:
-        return table.publishProcess(req.pid);
+        return table.publishProcess(req.context);
       case KernelRequestType.ATTACH_AUTHORITY_LANE:
         return this.attachAuthority(req.laneId, req.sab, req.doorbellPort);
       case KernelRequestType.FENCE_SPAWN_LANE:
@@ -137,30 +138,31 @@ export class SpawnHost {
     req: Extract<SpawnRequest, { type: typeof KernelRequestType.INIT_PROCESS_CWD }>,
   ): Promise<number> {
     const { processTable, dispatcher } = this.kernel;
-    const caller: CallerContext = { ...(req.caller ?? ROOT_CALLER), pid: req.pid };
-    const existing = processTable.getProcess(req.pid);
+    const { context } = req;
+    const caller: CallerContext = { ...(req.caller ?? ROOT_CALLER), pid: context };
+    const existing = processTable.getProcess(context);
     const created = !existing;
-    const createdProc = created ? processTable.createProcess({ pid: req.pid, caller }) : undefined;
+    const createdProc = created ? processTable.createProcess({ context, caller }) : undefined;
     let swapped: {
-      readonly contextKey: bigint;
+      readonly incarnation: bigint;
       readonly previousRef: RetainedDirRef | undefined;
       readonly appliedGeneration: number;
     };
     try {
       swapped =
         req.cwd === "/"
-          ? processTable.swapCwdToRoot(req.pid)
-          : await processTable.swapCwd(req.pid, req.cwd);
+          ? processTable.swapCwdToRoot(context)
+          : await processTable.swapCwd(context, req.cwd);
     } catch (err) {
-      if (createdProc && !dispatcher.hasAttachedLaneForPid(req.pid)) {
-        await processTable.discardUnattachedProcess(req.pid, createdProc.contextKey, 0);
+      if (createdProc && !dispatcher.hasAttachedLaneForPid(context)) {
+        await processTable.discardUnattachedProcess(context, createdProc.incarnation, 0);
       }
       throw err;
     }
     const txId = this.nextCwdTxId++;
     this.pendingCwdTx.set(txId, {
-      pid: req.pid,
-      contextKey: swapped.contextKey,
+      context,
+      incarnation: swapped.incarnation,
       created,
       prevRef: swapped.previousRef,
       appliedGeneration: swapped.appliedGeneration,
@@ -182,12 +184,16 @@ export class SpawnHost {
     const { processTable, dispatcher } = this.kernel;
     if (tx.created) {
       await processTable.releaseCwdSnapshot(tx.prevRef);
-      if (!dispatcher.hasAttachedLaneForPid(tx.pid)) {
-        await processTable.discardUnattachedProcess(tx.pid, tx.contextKey, tx.appliedGeneration);
+      if (!dispatcher.hasAttachedLaneForPid(tx.context)) {
+        await processTable.discardUnattachedProcess(
+          tx.context,
+          tx.incarnation,
+          tx.appliedGeneration,
+        );
       } else {
         await processTable.restoreCwdRefIfMatch(
-          tx.pid,
-          tx.contextKey,
+          tx.context,
+          tx.incarnation,
           tx.appliedGeneration,
           undefined,
         );
@@ -195,8 +201,8 @@ export class SpawnHost {
       return;
     }
     await processTable.restoreCwdRefIfMatch(
-      tx.pid,
-      tx.contextKey,
+      tx.context,
+      tx.incarnation,
       tx.appliedGeneration,
       tx.prevRef,
     );
@@ -209,16 +215,18 @@ export class SpawnHost {
 
   private enterForkChild(
     parentLaneId: number,
-    childPid: number,
+    childContext: number,
     childTaskPid: number,
     authorityTag: number,
   ): bigint {
     const { dispatcher, processTable } = this.kernel;
-    const { parentPid, parentIncarnation } = dispatcher.prepareForkEnter(parentLaneId);
+    // The dispatcher names a lane's context `pid`.
+    const { parentPid: parentContext, parentIncarnation } =
+      dispatcher.prepareForkEnter(parentLaneId);
     const child = processTable.enterForkChild(
-      parentPid,
+      parentContext,
       parentIncarnation,
-      childPid,
+      childContext,
       childTaskPid,
       authorityTag,
     );
@@ -262,13 +270,19 @@ export class SpawnHost {
     }
     try {
       const admitted = supervisor.registerExternalLane(req.laneId, req.sab);
-      const proc = processTable.claimSpawned(req.pid, req.mode, req.parentPid, req.parentCaller);
+      const proc = processTable.claimSpawned(
+        req.context,
+        req.mode,
+        req.sourceContext,
+        req.parentCaller,
+        req.task,
+      );
       let stagedCwd: string | null | undefined;
       if (req.cwd !== undefined) {
-        if (req.cwd === "/") await processTable.resetCwdToRoot(req.pid);
-        else await processTable.chdir(req.pid, req.cwd);
+        if (req.cwd === "/") await processTable.resetCwdToRoot(req.context);
+        else await processTable.chdir(req.context, req.cwd);
       } else {
-        stagedCwd = await processTable.reconstructCwd(req.pid);
+        stagedCwd = await processTable.reconstructCwd(req.context);
       }
       await dispatcher.attachLaneSettled(admitted.view, req.doorbellPort, {
         caller: proc.caller,

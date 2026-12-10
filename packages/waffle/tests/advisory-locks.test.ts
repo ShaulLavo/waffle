@@ -663,7 +663,8 @@ describe("runtime_fs advisory locks over the VFS WASI adapter", () => {
         expect(b.fdLock(bFd1, F_GETLK, F_WRLCK, 0, 0n, 32n, 128)).toBe(0);
         expect(readConflict(b.memory, 128)).toEqual({
           type: F_WRLCK,
-          pid: clientA.connection.pid,
+          // Embedder identities run for no owner task: F_GETLK reports no holder pid.
+          pid: 0,
           start: 0n,
           len: 32n,
         });
@@ -699,7 +700,8 @@ describe("runtime_fs advisory locks over the VFS WASI adapter", () => {
       const probe = () =>
         client.locks.getRangeLock(handle, "probe", { type: F_WRLCK, start: 0, len: 16 });
       // An OFD lock request on this description conflicts with the process's POSIX lock.
-      expect(probe()).toMatchObject({ type: F_WRLCK, pid: client.connection.pid });
+      // An embedder identity runs for no owner task: the holder reports no pid.
+      expect(probe()).toMatchObject({ type: F_WRLCK, pid: 0 });
       // Closing via DescriptorTable.close directly (as ThreadService does) releases POSIX locks.
       expect(wasi.descriptors.close(fd2)).toBe(true);
       expect(probe()).toEqual({ type: F_UNLCK, pid: 0, start: 0, len: 16 });
@@ -731,7 +733,8 @@ describe("runtime_fs advisory locks over the VFS WASI adapter", () => {
       expect(await workerB.flock(b1, LOCK_EX | LOCK_NB)).toBe(EAGAIN);
       expect(await workerB.lock(b1, F_GETLK, F_WRLCK, 10, 10)).toEqual({
         errno: 0,
-        conflict: { type: F_WRLCK, pid: workerA.identity.pid, start: "0", len: "50" },
+        // Embedder identities run for no owner task: F_GETLK reports no holder pid.
+        conflict: { type: F_WRLCK, pid: 0, start: "0", len: "50" },
       });
 
       // Closing a2 (a different fd to the same inode) releases POSIX record locks, NOT flock on a1.
@@ -1191,7 +1194,11 @@ async function createKernelHarness() {
   ): VfsGuestClient => {
     const caller: CallerContext = { pid, uid: 0, gid: 0, umask: 0o022 };
     if (options?.taskPid !== undefined && !processTable.getProcess(pid)) {
-      processTable.createProcess({ pid, taskPid: options.taskPid, caller });
+      processTable.createProcess({
+        context: pid,
+        task: { taskPid: options.taskPid, parentTaskPid: 0 },
+        caller,
+      });
     }
     const lane = supervisor.admitLane();
     const channel = new MessageChannel();
@@ -1231,8 +1238,8 @@ async function errnoOf(action: Promise<unknown>): Promise<number> {
 test("POSIX record locks survive exec for inherited descriptors, release for CLOEXEC descriptors, and release when a failed exec exits", async () => {
   const h = await createKernelHarness();
   try {
-    const image = h.spawnLane(110);
-    const rival = h.spawnLane(220);
+    const image = h.spawnLane(110, { taskPid: 110 });
+    const rival = h.spawnLane(220, { taskPid: 220 });
     const create = { access: "readwrite", create: true, mode: 0o644 } as const;
     const keepFd = await image.open("/lock.dat", create);
     const cloexecFd = await image.open("/cloexec.dat", { ...create, cloexec: true });

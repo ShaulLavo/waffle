@@ -53,10 +53,13 @@ EINTR from a handled signal
   waiter: exited 0
 fcntl record locks between two processes
   F_GETLK over the parent's lock: write lock, start 0 len 10
+  F_GETLK names the parent: 1
   F_GETLK over a free range: unlocked, start 20 len 10
   F_GETLK at SEEK_CUR + 2: write lock, start 30 len 2
   F_SETLK overlapping: EAGAIN
   F_SETLK disjoint: ok
+  F_GETLK after exec: write lock, start 0 len 10
+  F_GETLK after exec names the parent: 1
   prober: exited 0
   F_GETLK after the prober exited: unlocked, start 20 len 10
   F_SETLKW while the parent holds the range: -1, EINTR, signal 10

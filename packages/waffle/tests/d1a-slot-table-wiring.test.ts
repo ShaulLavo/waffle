@@ -160,7 +160,10 @@ describe("D1a-2a: slot-table ticketing, WORD_PIN_DESC_ID wiring, and attachSlotT
     await engine.mount({ at: "/", driver: new TmpfsDriver({ rootMode: 0o755 }), type: "tmpfs" });
 
     const parentWriter = makeSlotWriter(32);
-    const parent = new ProcessFdTable(10, engine.locks, { slotTable: parentWriter });
+    const parent = new ProcessFdTable(engine.locks, {
+      lockOwnerPid: 10,
+      slotTable: parentWriter,
+    });
 
     const file = await engine.openPath(
       encodeBytePath("/shared.txt"),
@@ -179,7 +182,7 @@ describe("D1a-2a: slot-table ticketing, WORD_PIN_DESC_ID wiring, and attachSlotT
     const parentTtyFd = parent.install(ttyOfd, { rights: FD_RIGHT_READ | FD_RIGHT_WRITE });
 
     // Fork into a staged child with no slot table yet (simulates spawnProcess before attach).
-    const staged = parent.cloneForFork(11);
+    const staged = parent.cloneForFork({ lockOwnerPid: 11 });
     expect(staged.slotTable).toBeUndefined();
 
     // Pre-populate stale garbage into the destination SAB so we prove clearAll() runs before hydration.
@@ -268,7 +271,10 @@ describe("D1a-2a: slot-table ticketing, WORD_PIN_DESC_ID wiring, and attachSlotT
     expect(staged.slotTable).toBeUndefined();
     expectErrnoSync(() => staged.attachSlotTable(makeSlotWriter(16)), Errno.ESRCH);
 
-    const retireChild = parent.cloneForFork(12, { slotTable: makeSlotWriter(16) });
+    const retireChild = parent.cloneForFork({
+      lockOwnerPid: 12,
+      slotTable: makeSlotWriter(16),
+    });
     expect(retireChild.slotTable).toBeDefined();
     await retireChild.retireContext();
     expect(retireChild.slotTable).toBeUndefined();
@@ -655,6 +661,7 @@ describe("D1a-2a: slot-table ticketing, WORD_PIN_DESC_ID wiring, and attachSlotT
       pid: childPid,
       parentPid: parent.pid,
       parentCaller: parent.caller,
+      task: { taskPid: 9001, parentTaskPid: 0 },
       cloned: true,
     });
     expect(spawned.identity.slotTable).toBe(rolledBackSlotSab);

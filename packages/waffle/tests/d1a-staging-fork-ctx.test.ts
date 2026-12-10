@@ -16,7 +16,7 @@ import {
   OwnerRequestLane,
   allocateOwnerRequestArea,
 } from "../proc/owner/lane.js";
-import { LaneKernel, nextAuthorityIncarnation } from "../proc/owner/kernel-lane.js";
+import { nextAuthorityIncarnation } from "../proc/owner/kernel-lane.js";
 import {
   encodeOwnerForkExec,
   encodeOwnerRequest,
@@ -31,29 +31,24 @@ import {
   installWorkerBindings,
   workerProcessState,
 } from "../proc/worker-client.js";
-import { VfsEngine } from "../vfs/engine.js";
 import { Errno, VfsErrnoError } from "../vfs/errno.js";
 import {
   CanonicalOfd,
   FD_FLAG_CLOEXEC,
   FD_RIGHT_READ,
   FD_RIGHT_STAT,
-  KernelProcessTable,
-  PinWordRegistry,
   STATUS_FLAG_APPEND,
   SlotKind,
   readSharedSlot,
   slotTableByteLength,
 } from "../vfs/kernel/index.js";
 import { VfsRuntimeClient } from "../vfs/runtime-bridge.js";
-import { TmpfsDriver } from "../vfs/tmpfs.js";
 import {
   AUTHORITY_INCARNATION_MAX,
   AuthorityOpcode,
   DoorbellState,
   FcntlFdCmd,
   LANE_CONTROL_BYTES,
-  LANE_TOTAL_BYTES,
   LaneState,
   MAX_SPAWN_FDS,
   WORD_ARG0_HI,
@@ -64,25 +59,18 @@ import {
   WORD_FLAGS,
   WORD_FRAME_LEN,
   WORD_OPCODE,
-  WORD_OWNER_EPOCH,
   WORD_REPLY_INCARNATION,
   WORD_REQUEST_INCARNATION,
   WORD_STATE,
   WORD_WAIT_SEQ,
 } from "../vfs/transport/lane-layout.js";
-import { LaneSupervisor, VfsGuestClient, VfsKernelDispatcher } from "../vfs/transport/index.js";
+import { VfsGuestClient } from "../vfs/transport/index.js";
 import type { CallerContext } from "../vfs/types.js";
-import { SpawnHost } from "../vfs/worker/spawn-host.js";
 import { guestModule } from "./fixtures/publication-wasm.js";
+import { createKernelEnv, makeLaneSab } from "./helpers/authority-kernel-env.js";
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
-
-function makeLaneSab(ownerEpoch: number): SharedArrayBuffer {
-  const sab = new SharedArrayBuffer(LANE_TOTAL_BYTES);
-  Atomics.store(new Int32Array(sab), WORD_OWNER_EPOCH, ownerEpoch);
-  return sab;
-}
 
 async function sendRawAuthorityFrame(
   sab: SharedArrayBuffer,
@@ -112,85 +100,6 @@ async function sendRawAuthorityFrame(
   }
   expect(Atomics.load(ctrl, WORD_REPLY_INCARNATION)).toBe(incarnation);
   return Atomics.load(ctrl, WORD_ERRNO);
-}
-
-async function createKernelEnv() {
-  const engine = new VfsEngine();
-  await engine.mount({ at: "/", driver: new TmpfsDriver({ rootMode: 0o777 }) });
-  const pinRegistry = new PinWordRegistry();
-  const processTable = new KernelProcessTable(engine, { pinRegistry });
-  const supervisor = new LaneSupervisor({ ownerEpoch: 1 });
-  const dispatcher = new VfsKernelDispatcher(engine, supervisor, {
-    processTable,
-    pinRegistry,
-    useWaitAsyncDoorbell: true,
-  });
-  const spawns = new SpawnHost({ supervisor, dispatcher, processTable });
-  const clients: VfsGuestClient[] = [];
-  const ports: MessagePort[] = [];
-  const laneKernels: LaneKernel[] = [];
-  let nextLaneId = 10;
-
-  const attachGuest = (
-    caller: CallerContext,
-    slotTable?: SharedArrayBuffer,
-  ): {
-    readonly laneId: number;
-    readonly sab: SharedArrayBuffer;
-    readonly client: VfsGuestClient;
-    readonly slotTable: SharedArrayBuffer;
-    readonly slotCells: Int32Array;
-  } => {
-    const laneId = nextLaneId++;
-    const sab = makeLaneSab(supervisor.ownerEpoch);
-    const st = slotTable ?? new SharedArrayBuffer(slotTableByteLength(64));
-    const admitted = supervisor.registerExternalLane(laneId, sab);
-    const ch = new MessageChannel();
-    ports.push(ch.port1, ch.port2);
-    dispatcher.attachLane(admitted.view, ch.port1, { caller, slotTable: st });
-    const client = new VfsGuestClient({
-      laneId,
-      sab,
-      doorbellPort: ch.port2,
-      ownerEpoch: supervisor.ownerEpoch,
-      caller,
-      slotTable: st,
-    });
-    clients.push(client);
-    return { laneId, sab, client, slotTable: st, slotCells: new Int32Array(st) };
-  };
-
-  const attachAuthority = async (): Promise<{
-    readonly laneId: number;
-    readonly kernel: LaneKernel;
-    readonly sab: SharedArrayBuffer;
-  }> => {
-    const laneId = nextLaneId++;
-    const sab = makeLaneSab(supervisor.ownerEpoch);
-    await spawns.handle({ id: 0, type: "attachAuthorityLane", laneId, sab }, 0);
-    const kernel = new LaneKernel(sab, supervisor.ownerEpoch);
-    laneKernels.push(kernel);
-    return { laneId, kernel, sab };
-  };
-
-  const dispose = async () => {
-    for (const k of laneKernels) await k.stopped();
-    for (const c of clients) c.close();
-    for (const p of ports) p.close();
-    await dispatcher.close();
-    supervisor.terminateOwner("test cleanup");
-  };
-
-  return {
-    engine,
-    processTable,
-    supervisor,
-    dispatcher,
-    spawns,
-    attachGuest,
-    attachAuthority,
-    dispose,
-  };
 }
 
 const WASI_EBADF = 8;
@@ -278,6 +187,7 @@ async function createAdmittedGuestHarness() {
       cloned: true,
       parentPid: parentConn.pid,
       parentCaller: parentConn.caller,
+      task: { taskPid: launch.transport.pid, parentTaskPid: 0 },
     });
     staged.publish();
     const childClient = new VfsRuntimeClient(sharedFs.connect(staged.identity));
@@ -420,9 +330,9 @@ describe("D1a-3: STAGE_CONTEXT file actions, Phase 1 fork child context, and aut
 
       const auth = await env.attachAuthority();
       const staged = await auth.kernel.stageContext({
-        parentPid: 100,
-        childPid: 200,
-        taskPid: 200,
+        parentContext: 100,
+        childContext: 200,
+        task: { taskPid: 200, parentTaskPid: 0 },
         sameTask: false,
         dropCloexec: true,
         actions: [
@@ -456,17 +366,17 @@ describe("D1a-3: STAGE_CONTEXT file actions, Phase 1 fork child context, and aut
           id: 0,
           type: "attachSpawnedLane",
           laneId: 900,
-          pid: 200,
+          context: 200,
           sab: childLaneSab,
           doorbellPort: childCh.port1,
           mode: "adopt",
-          parentPid: 100,
+          sourceContext: 100,
           parentCaller,
           slotTable: childSlotSab,
         },
         0,
       );
-      await env.spawns.handle({ id: 0, type: "publishProcess", pid: 200 }, 0);
+      await env.spawns.handle({ id: 0, type: "publishProcess", context: 200 }, 0);
       const childClient = new VfsGuestClient({
         laneId: 900,
         sab: childLaneSab,
@@ -551,8 +461,8 @@ describe("D1a-3: STAGE_CONTEXT file actions, Phase 1 fork child context, and aut
       let caught: unknown;
       try {
         await auth.kernel.stageContext({
-          parentPid: 110,
-          childPid: 210,
+          parentContext: 110,
+          childContext: 210,
           sameTask: true,
           dropCloexec: true,
           actions: [
@@ -597,8 +507,8 @@ describe("D1a-3: STAGE_CONTEXT file actions, Phase 1 fork child context, and aut
 
       // Successful sameTask staging aborted via retireContext must ALSO release ZERO parent locks!
       const staged = await auth.kernel.stageContext({
-        parentPid: 110,
-        childPid: 211,
+        parentContext: 110,
+        childContext: 211,
         sameTask: true,
         dropCloexec: true,
       });
@@ -770,7 +680,7 @@ describe("D1a-3: STAGE_CONTEXT file actions, Phase 1 fork child context, and aut
 
       const stagedA = await auth.kernel.stageContext({
         parentContextKey: childKeyA,
-        childPid: 231,
+        childContext: 231,
         sameTask: true,
         dropCloexec: true,
       });
@@ -784,18 +694,18 @@ describe("D1a-3: STAGE_CONTEXT file actions, Phase 1 fork child context, and aut
           id: 0,
           type: "attachSpawnedLane",
           laneId: 910,
-          pid: 231,
+          context: 231,
           sab: succLaneSab,
           doorbellPort: succCh.port1,
           mode: "adopt",
-          parentPid: 130,
+          sourceContext: 130,
           parentCaller,
           slotTable: succSlotSab,
           retiresChildContextKey: childKeyA,
         },
         0,
       );
-      await env.spawns.handle({ id: 0, type: "publishProcess", pid: 231 }, 0);
+      await env.spawns.handle({ id: 0, type: "publishProcess", context: 231 }, 0);
       succCh.port2.close();
 
       // Subsequent FORK_EXIT_CHILD from turn C is a clean idempotent no-op!
@@ -838,7 +748,7 @@ describe("D1a-3: STAGE_CONTEXT file actions, Phase 1 fork child context, and aut
       });
       await auth.kernel.stageContext({
         parentContextKey: childKeyB,
-        childPid: 233,
+        childContext: 233,
         sameTask: true,
         dropCloexec: true,
       });
@@ -846,7 +756,7 @@ describe("D1a-3: STAGE_CONTEXT file actions, Phase 1 fork child context, and aut
       await env.spawns.handle(
         {
           type: "exitProcess",
-          pid: 233,
+          context: 233,
           retiresChildContextKey: childKeyB,
         },
         0,
@@ -922,7 +832,7 @@ describe("D1a-3: STAGE_CONTEXT file actions, Phase 1 fork child context, and aut
       expect(readSharedSlot(single.slotCells, childOnlyFd)).toBeDefined();
       await auth.kernel.stageContext({
         parentContextKey: activeChildKey,
-        childPid: 242,
+        childContext: 242,
         sameTask: true,
         dropCloexec: true,
       });
@@ -1234,7 +1144,7 @@ describe("D1a-3: STAGE_CONTEXT file actions, Phase 1 fork child context, and aut
       // Stage sameTask successor 261 sharing taskPid=320.
       await auth.kernel.stageContext({
         parentContextKey: childKey,
-        childPid: 261,
+        childContext: 261,
         sameTask: true,
         dropCloexec: true,
       });
@@ -1249,11 +1159,11 @@ describe("D1a-3: STAGE_CONTEXT file actions, Phase 1 fork child context, and aut
             id: 0,
             type: "attachSpawnedLane",
             laneId: parent.laneId,
-            pid: 261,
+            context: 261,
             sab: makeLaneSab(env.supervisor.ownerEpoch),
             doorbellPort: collideCh.port1,
             mode: "adopt",
-            parentPid: 160,
+            sourceContext: 160,
             parentCaller,
             retiresChildContextKey: childKey,
           },
@@ -1290,7 +1200,7 @@ describe("D1a-3: STAGE_CONTEXT file actions, Phase 1 fork child context, and aut
       // Rollback exits the refused successor 261 (last live context for taskPid=320):
       // dead task's non-CLOEXEC POSIX lock MUST now be released!
       await env.spawns.handle(
-        { type: "exitProcess", pid: 261, retiresChildContextKey: childKey },
+        { type: "exitProcess", context: 261, retiresChildContextKey: childKey },
         0,
       );
       expect(env.processTable.getProcess(261)).toBeUndefined();
@@ -1323,12 +1233,12 @@ describe("D1a-3: STAGE_CONTEXT file actions, Phase 1 fork child context, and aut
       });
       const obsLive = await observer.client.open("/live-parent-lock.txt", { access: "readwrite" });
       await auth.kernel.stageContext({
-        parentPid: 160,
-        childPid: 262,
+        parentContext: 160,
+        childContext: 262,
         sameTask: true,
         dropCloexec: true,
       });
-      await env.spawns.handle({ type: "exitProcess", pid: 262 }, 0);
+      await env.spawns.handle({ type: "exitProcess", context: 262 }, 0);
       expect(
         (
           await observer.client.fcntlGetLock(obsLive, {
@@ -1392,8 +1302,8 @@ describe("D1a-3: STAGE_CONTEXT file actions, Phase 1 fork child context, and aut
 
       // 1. Rollback path: stage sameTask successor, verify all 4 locks remain before and after retireContext.
       const aborted = await auth.kernel.stageContext({
-        parentPid: 170,
-        childPid: 270,
+        parentContext: 170,
+        childContext: 270,
         sameTask: true,
         dropCloexec: true,
         actions,
@@ -1408,8 +1318,8 @@ describe("D1a-3: STAGE_CONTEXT file actions, Phase 1 fork child context, and aut
 
       // 2. Commit path: stage sameTask successor 271, retire predecessor 170, then publishProcess(271).
       await auth.kernel.stageContext({
-        parentPid: 170,
-        childPid: 271,
+        parentContext: 170,
+        childContext: 271,
         sameTask: true,
         dropCloexec: true,
         actions,
@@ -1421,7 +1331,7 @@ describe("D1a-3: STAGE_CONTEXT file actions, Phase 1 fork child context, and aut
       }
 
       // Commit via publishProcess: close, replacing dup2, and closefrom locks release; untouched keep survives!
-      await env.spawns.handle({ id: 0, type: "publishProcess", pid: 271 }, 0);
+      await env.spawns.handle({ id: 0, type: "publishProcess", context: 271 }, 0);
       expect((await observer.client.fcntlGetLock(obsKeep, lockSpec))?.pid).toBe(170);
       expect(await observer.client.fcntlGetLock(obsClose, lockSpec)).toBeUndefined();
       expect(await observer.client.fcntlGetLock(obsDup, lockSpec)).toBeUndefined();
@@ -1453,8 +1363,8 @@ describe("D1a-3: STAGE_CONTEXT file actions, Phase 1 fork child context, and aut
 
       const auth = await env.attachAuthority();
       const staged = await auth.kernel.stageContext({
-        parentPid: 180,
-        childPid: 280,
+        parentContext: 180,
+        childContext: 280,
         dropCloexec: true,
         actions: [
           {
@@ -1497,17 +1407,17 @@ describe("D1a-3: STAGE_CONTEXT file actions, Phase 1 fork child context, and aut
           id: 0,
           type: "attachSpawnedLane",
           laneId: 980,
-          pid: 280,
+          context: 280,
           sab: childSab,
           doorbellPort: ch.port1,
           mode: "adopt",
-          parentPid: 180,
+          sourceContext: 180,
           parentCaller,
           slotTable: childSlots,
         },
         0,
       );
-      await env.spawns.handle({ id: 0, type: "publishProcess", pid: 280 }, 0);
+      await env.spawns.handle({ id: 0, type: "publishProcess", context: 280 }, 0);
       const childClient = new VfsGuestClient({
         laneId: 980,
         sab: childSab,

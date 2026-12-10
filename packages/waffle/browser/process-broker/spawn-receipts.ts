@@ -803,6 +803,10 @@ export class SpawnReceipts {
           pid: payload.vfsPid,
           cloned: payload.cloned,
           parentPid: payload.parentVfsPid,
+          task: {
+            taskPid: payload.transport.pid,
+            parentTaskPid: directoryState(transport).parentPid,
+          },
           parentCaller: payload.parentCaller,
           ...(payload.retiresChildContextKey !== undefined
             ? { retiresChildContextKey: payload.retiresChildContextKey }

@@ -388,7 +388,7 @@ describe("D1a-4 kernel cwd, FCHDIR, AT_FDCWD, and WASI I9 invariants", () => {
     await parent.chdir("/parent-dir");
 
     const childKey = (await spawnHost.handle(
-      { type: "forkEnterChild", parentLaneId: 1, childPid: 201, childTaskPid: 201 },
+      { type: "forkEnterChild", parentLaneId: 1, childContext: 201, childTaskPid: 201 },
       9,
     )) as bigint;
 
@@ -416,7 +416,7 @@ describe("D1a-4 kernel cwd, FCHDIR, AT_FDCWD, and WASI I9 invariants", () => {
     await parent.chdir("/dir-a");
 
     // 1. Adopted spawn with explicit cwd "/" resets inherited /dir-a back to "/".
-    await spawnHost.handle({ type: "spawnFds", parentPid: 300, childPid: 301, fds: [] }, 0);
+    await spawnHost.handle({ type: "spawnFds", sourceContext: 300, childContext: 301, fds: [] }, 0);
     const sab301 = new SharedArrayBuffer(LANE_TOTAL_BYTES);
     Atomics.store(new Int32Array(sab301), WORD_OWNER_EPOCH, 1);
     const ch301 = new MessageChannel();
@@ -425,11 +425,11 @@ describe("D1a-4 kernel cwd, FCHDIR, AT_FDCWD, and WASI I9 invariants", () => {
         id: 1,
         type: "attachSpawnedLane",
         laneId: 2,
-        pid: 301,
+        context: 301,
         sab: sab301,
         doorbellPort: ch301.port1,
         mode: "adopt",
-        parentPid: 300,
+        sourceContext: 300,
         parentCaller: { ...ROOT_CALLER, pid: 300 },
         cwd: "/",
       },
@@ -447,11 +447,11 @@ describe("D1a-4 kernel cwd, FCHDIR, AT_FDCWD, and WASI I9 invariants", () => {
         id: 2,
         type: "attachSpawnedLane",
         laneId: 3,
-        pid: 302,
+        context: 302,
         sab: sab302,
         doorbellPort: ch302.port1,
         mode: "create",
-        parentPid: 300,
+        sourceContext: 300,
         parentCaller: { ...ROOT_CALLER, pid: 300 },
         cwd: "/dir-b",
       },
@@ -464,8 +464,8 @@ describe("D1a-4 kernel cwd, FCHDIR, AT_FDCWD, and WASI I9 invariants", () => {
     await spawnHost.handle(
       {
         type: "stageContext",
-        parentPid: 300,
-        childPid: 303,
+        parentContext: 300,
+        childContext: 303,
         sameTask: false,
         dropCloexec: true,
         actions: [{ kind: "chdir", path: "/dir-b" }],
@@ -481,11 +481,11 @@ describe("D1a-4 kernel cwd, FCHDIR, AT_FDCWD, and WASI I9 invariants", () => {
         id: 3,
         type: "attachSpawnedLane",
         laneId: 4,
-        pid: 303,
+        context: 303,
         sab: sab303,
         doorbellPort: ch303.port1,
         mode: "adopt",
-        parentPid: 300,
+        sourceContext: 300,
         parentCaller: { ...ROOT_CALLER, pid: 300 },
       },
       0,
@@ -951,7 +951,7 @@ describe("D1a-4 kernel cwd, FCHDIR, AT_FDCWD, and WASI I9 invariants", () => {
       {
         id: 10,
         type: "initProcessCwd",
-        pid: 620,
+        context: 620,
         cwd: "/work",
         caller: { ...ROOT_CALLER, pid: 620 },
       },
@@ -983,7 +983,7 @@ describe("D1a-4 kernel cwd, FCHDIR, AT_FDCWD, and WASI I9 invariants", () => {
         {
           id: 12,
           type: "initProcessCwd",
-          pid: 620,
+          context: 620,
           cwd: "/work",
           caller: { ...ROOT_CALLER, pid: 620 },
         },
@@ -1010,11 +1010,11 @@ describe("D1a-4 kernel cwd, FCHDIR, AT_FDCWD, and WASI I9 invariants", () => {
 
     // 1a. Stale rollback (created=true) after PID exit + replacement process with same PID and cwdGeneration=1.
     const staleCreatedTx = (await spawnHost.handle(
-      { id: 20, type: "initProcessCwd", pid: 630, cwd: "/", caller },
+      { id: 20, type: "initProcessCwd", context: 630, cwd: "/", caller },
       0,
     )) as number;
     await processTable.exitProcess(630);
-    const replacement1 = processTable.createProcess({ pid: 630, caller });
+    const replacement1 = processTable.createProcess({ context: 630, caller });
     await processTable.chdir(630, "/other");
     expect(replacement1.cwdGeneration).toBe(1);
     await spawnHost.handle({ id: 21, type: "rollbackProcessCwd", txId: staleCreatedTx }, 0);
@@ -1023,12 +1023,12 @@ describe("D1a-4 kernel cwd, FCHDIR, AT_FDCWD, and WASI I9 invariants", () => {
 
     // 1b. Stale rollback (created=false) after PID exit + replacement process with same PID and matching cwdGeneration.
     const staleExistingTx = (await spawnHost.handle(
-      { id: 22, type: "initProcessCwd", pid: 630, cwd: "/before", caller },
+      { id: 22, type: "initProcessCwd", context: 630, cwd: "/before", caller },
       0,
     )) as number;
     expect(replacement1.cwdGeneration).toBe(2);
     await processTable.exitProcess(630);
-    const replacement2 = processTable.createProcess({ pid: 630, caller });
+    const replacement2 = processTable.createProcess({ context: 630, caller });
     await processTable.chdir(630, "/before");
     await processTable.chdir(630, "/other");
     expect(replacement2.cwdGeneration).toBe(2);
@@ -1052,7 +1052,7 @@ describe("D1a-4 kernel cwd, FCHDIR, AT_FDCWD, and WASI I9 invariants", () => {
     });
     const strictTable = new KernelProcessTable(strictEngine);
     strictTable.createProcess({
-      pid: 631,
+      context: 631,
       caller: { uid: 1000, gid: 1000, groups: [], pid: 631, umask: 0o022 },
     });
     await expect(strictTable.chdir(631, "/")).rejects.toMatchObject({ errno: Errno.EACCES });
@@ -1077,11 +1077,11 @@ describe("D1a-4 kernel cwd, FCHDIR, AT_FDCWD, and WASI I9 invariants", () => {
           id: 99,
           type: "attachSpawnedLane",
           laneId: 9,
-          pid: 401,
+          context: 401,
           sab,
           doorbellPort: ch.port1,
           mode: "create",
-          parentPid: 400,
+          sourceContext: 400,
           parentCaller: { ...ROOT_CALLER, pid: 400 },
           cwd: "/does-not-exist",
         },

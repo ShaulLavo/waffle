@@ -39,7 +39,7 @@ that lists the party. An owner's own files may always import each other.
 the pattern, as candidates for a second store, but never fails on them. A second store can always
 be spelled differently; the gates are the caller rule, which keeps the owner's state types inside
 the owner and its callers, and conformance tests that read every production path from the owner's
-rows, such as `tests/procfs-owner-rows.test.ts`, which today pins the disagreement it will remove.
+rows, such as `tests/procfs-owner-rows.test.ts`.
 
 | Concept                                        | Owner                                                                                                                                                                                                                               | Callers                                                                                                                                | State                               | Change                    |
 | ---------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------- | ------------------------- |
@@ -141,7 +141,7 @@ per-thread park word, get a row when their owner lands.
 | Change                    | Effect                                                                                                                                                                                                                                                                                                                                                                                       |
 | ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `kernel-descriptors`      | The filesystem kernel's per-context descriptor table (`vfs/kernel/ofd.ts`) and the engine cursor (`vfs/ofd.ts`) become the authority; `core/descriptors.ts` becomes the guest's endpoint cache. The current directory moves to the filesystem context, and libc resolves relative paths through it. Redundant absolute-path request spellings go once the `*_AT` requests have every caller. |
-| `procfs-from-owner`       | `/proc` renders from the process owner's rows. `KernelProcessTable`'s task fields, the filesystem kernel's own process ids and `createProcfsHooks` go; the filesystem context it keeps (descriptor table, current directory, caller credentials and umask) stays under a new name. `core/fd-reopen.ts` aliasing goes.                                                                        |
+| `procfs-from-owner`       | `/proc` renders from the process owner's rows. `KernelProcessTable`'s procfs projection and `createProcfsHooks` go; the filesystem context it keeps (context key, descriptor table, current directory, caller credentials and umask, and the owner task it runs for, which owns its record locks) stays under a new name. `core/fd-reopen.ts` aliasing goes.                                                                        |
 | `tty-owner`               | One terminal owner under `proc/tty/`. `proc/pty.ts`, `vfs/kernel/pty.ts`, the `PTY_IOCTL` request, `KernelProcessTable`'s process group, session and terminal state and its signal delivery go, then the page terminal stack.                                                                                                                                                                |
 | `node-host-owner`         | The Node host runs the same owner Worker. `ProcessSupervisor.spawn`, `WorkerProcessClient.spawnAsync` and `proc/node-wasi.ts` go.                                                                                                                                                                                                                                                            |
 | `thread-lanes`            | Threads run the main route's imports on their own lanes. `thread/lane.ts`, the thread service and the thread import allowlist go.                                                                                                                                                                                                                                                            |
@@ -216,9 +216,9 @@ An operation set may leave this table only when its declaring file is gone.
 
 Disallowed owner imports the check reports today. Each row goes with its change; a row that no
 longer occurs fails the check until it is removed.
-`tests/procfs-owner-rows.test.ts` is the conformance test for the process table. Until
-`procfs-from-owner` makes `/proc` render the owner's rows, it pins today's disagreement between
-`/proc` and the owner; that change turns it into a test that the two agree.
+`tests/procfs-owner-rows.test.ts` is the conformance test for the process table: `/proc` lists
+owner task ids, a process's status agrees with its owner row, and `/proc/self` names the caller's
+task. The filesystem kernel names contexts by key, never by pid.
 
 | Violation                                           | Change              |
 | --------------------------------------------------- | ------------------- |

@@ -52,7 +52,7 @@ function install(
 }
 
 test("a pipe end's grant keeps only its own direction's rights", () => {
-  const fds = new ProcessFdTable(1);
+  const fds = new ProcessFdTable(undefined, { lockOwnerPid: 1 });
   const read = install(fds, SlotKind.PIPE, 0);
   expect(read.grant).toEqual({ base: RIGHT_FD_READ | PIPE_END_RIGHTS, inheriting: 0n });
   const write = install(fds, SlotKind.PIPE, 0, true);
@@ -60,7 +60,7 @@ test("a pipe end's grant keeps only its own direction's rights", () => {
 });
 
 test("pipe ends and terminals follow one stream policy: fd_sync and set_times stay", () => {
-  const fds = new ProcessFdTable(1);
+  const fds = new ProcessFdTable(undefined, { lockOwnerPid: 1 });
   const asked = RIGHT_FD_READ | RIGHT_FD_WRITE | RIGHT_FD_SYNC | RIGHT_FD_FILESTAT_SET_TIMES;
   const grantOf = (kind: number, endpointId: number, secondary: boolean) =>
     fds.describe(
@@ -78,7 +78,7 @@ test("pipe ends and terminals follow one stream policy: fd_sync and set_times st
 });
 
 test("terminals and host streams lose path, seek and inheriting rights; devices keep seek", () => {
-  const fds = new ProcessFdTable(1);
+  const fds = new ProcessFdTable(undefined, { lockOwnerPid: 1 });
   const streamGrant = { base: RIGHT_FD_READ | RIGHT_FD_WRITE | PIPE_END_RIGHTS, inheriting: 0n };
   expect(install(fds, SlotKind.TTY, 7).grant).toEqual(streamGrant);
   expect(install(fds, SlotKind.DEVICE, DeviceEndpoint.HOST_STREAM).grant).toEqual(streamGrant);
@@ -90,7 +90,7 @@ test("terminals and host streams lose path, seek and inheriting rights; devices 
 });
 
 test("a host stream keeps sock_accept, since host-relayed sockets are host streams", () => {
-  const fds = new ProcessFdTable(1);
+  const fds = new ProcessFdTable(undefined, { lockOwnerPid: 1 });
   const request = (kind: number, endpointId: number) =>
     fds.describe(
       fds.installEndpoint({
@@ -109,7 +109,7 @@ test("a host stream keeps sock_accept, since host-relayed sockets are host strea
 });
 
 test("INSTALL_PIPE installs both ends of one pipe at the two lowest free fds", () => {
-  const fds = new ProcessFdTable(1);
+  const fds = new ProcessFdTable(undefined, { lockOwnerPid: 1 });
   const [read, write] = fds.installPipe({
     cloexec: true,
     readBase: OVERREACH,
@@ -129,7 +129,7 @@ test("INSTALL_PIPE installs both ends of one pipe at the two lowest free fds", (
 });
 
 test("INSTALL_PIPE installs neither end, and spends no pipe id, when only one fd is free", () => {
-  const fds = new ProcessFdTable(1);
+  const fds = new ProcessFdTable(undefined, { lockOwnerPid: 1 });
   const pipeIdOf = (ends: readonly [number, number]) => fds.describe(ends[0]).endpointId / 2;
   const first = fds.installPipe({ cloexec: false, readBase: 0n, writeBase: 0n });
   const firstId = pipeIdOf(first);
@@ -156,7 +156,7 @@ test("INSTALL_PIPE installs neither end, and spends no pipe id, when only one fd
 });
 
 test("a single pipe end refused for EMFILE spends no pipe id", () => {
-  const fds = new ProcessFdTable(1);
+  const fds = new ProcessFdTable(undefined, { lockOwnerPid: 1 });
   const first = install(fds, SlotKind.PIPE, 0);
   const firstId = first.endpointId / 2;
   for (let fd = 1; fd < MAX_OPEN_FDS_PER_PROCESS; fd++) {
@@ -177,7 +177,7 @@ test("a single pipe end refused for EMFILE spends no pipe id", () => {
 });
 
 test("closefrom clears both slots of a pipe and keeps the descriptors below it", async () => {
-  const fds = new ProcessFdTable(1);
+  const fds = new ProcessFdTable(undefined, { lockOwnerPid: 1 });
   const kept = install(fds, SlotKind.DEVICE, DeviceEndpoint.NULL);
   const ends = fds.installPipe({
     cloexec: false,
@@ -190,7 +190,7 @@ test("closefrom clears both slots of a pipe and keeps the descriptors below it",
 });
 
 test("CLOSE_MANY's kernel step skips slots already closed or reused", () => {
-  const fds = new ProcessFdTable(1);
+  const fds = new ProcessFdTable(undefined, { lockOwnerPid: 1 });
   const first = install(fds, SlotKind.DEVICE, DeviceEndpoint.NULL);
   const second = install(fds, SlotKind.DEVICE, DeviceEndpoint.NULL);
   fds.close(second.fd);
@@ -213,7 +213,7 @@ function closePayload(slots: readonly SlotClose[]): Uint8Array {
 }
 
 test("CLOSE_MANY closes every other slot when one close fails, then reports that failure", async () => {
-  const fds = new ProcessFdTable(1);
+  const fds = new ProcessFdTable(undefined, { lockOwnerPid: 1 });
   const slots = Array.from({ length: 3 }, () => install(fds, SlotKind.DEVICE, DeviceEndpoint.NULL));
   const failing = slots[1]!.fd;
   const closeIfCurrent = fds.closeIfCurrent.bind(fds);

@@ -214,7 +214,7 @@ export class SocketReservationTracker {
   dispatch(req: KernelWorkerRequest): HandledRequest | undefined {
     switch (req.type) {
       case KernelRequestType.GET_PROCESS_CONTEXT:
-        return { response: { id: req.id, ok: true, result: this.getProcessContext(req.pid) } };
+        return { response: { id: req.id, ok: true, result: this.getProcessContext(req.context) } };
       case KernelRequestType.INSTALL_SOCKET_FDS:
         return {
           response: {

@@ -925,7 +925,7 @@ test("connectProcessSocketPath rejects with ESRCH when context retires while pat
   });
 
   await engine.mount({ at: "/", driver: slowDriver, type: "tmpfs" });
-  const proc = processTable.createProcess({ pid: 1, caller: ROOT_CALLER });
+  const proc = processTable.createProcess({ context: 1, caller: ROOT_CALLER });
   const rootOfd = await engine.openPath("/", { access: "read", directory: true }, ROOT_CALLER);
   await proc.fds.installAt(3, new CanonicalOfd({ kind: "vfs", file: rootOfd }), {
     rights: FD_RIGHT_READ,
@@ -946,7 +946,7 @@ test("connectProcessSocketPath rejects with ESRCH when context retires while pat
       "/app.sock",
     );
     await pausedReady;
-    await processTable.retireContext(proc.pid);
+    await processTable.retireContext(proc.context);
     releaseLookup();
 
     let caught: unknown;
@@ -982,7 +982,7 @@ test("bindProcessSocketPath and connectProcessSocketPath revalidate AFTER suspen
 
   async function spawnRootedWithCwd(pid: number) {
     const cwdRef = await engine.retainDirectory(encodeBytePath("/"), ROOT_CALLER);
-    const proc = processTable.createProcess({ pid, caller: ROOT_CALLER, cwdRef });
+    const proc = processTable.createProcess({ context: pid, caller: ROOT_CALLER, cwdRef });
     const rootOfd = await engine.openPath("/", { access: "read", directory: true }, ROOT_CALLER);
     await proc.fds.installAt(3, new CanonicalOfd({ kind: "vfs", file: rootOfd }), {
       rights: FD_RIGHT_READ,
@@ -1010,7 +1010,7 @@ test("bindProcessSocketPath and connectProcessSocketPath revalidate AFTER suspen
       "/cleanup-race.sock",
     );
     await bindCleanupReady;
-    await processTable.retireContext(bindProc.pid);
+    await processTable.retireContext(bindProc.context);
     releaseBindCleanup();
     let bindErr: unknown;
     try {
@@ -1051,7 +1051,7 @@ test("bindProcessSocketPath and connectProcessSocketPath revalidate AFTER suspen
       "/existing.sock",
     );
     await connCleanupReady;
-    await processTable.retireContext(connProc.pid);
+    await processTable.retireContext(connProc.context);
     releaseConnCleanup();
     let connErr: unknown;
     try {

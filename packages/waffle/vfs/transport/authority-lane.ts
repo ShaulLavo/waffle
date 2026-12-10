@@ -8,6 +8,7 @@ import type {
   StageVfsEntry,
 } from "../kernel/process-table.js";
 import { forkExitModeFromWire, type ForkExitMode } from "../kernel/fork-exit-mode.js";
+import { unpackTaskBinding, type TaskBinding } from "../kernel/task-binding.js";
 import type { OpenOptions } from "../types.js";
 import { decodeOpenOptions } from "./dispatcher-state.js";
 import {
@@ -79,23 +80,25 @@ function decodeSpawnFds(frame: AuthorityFrame): {
 export type AuthorityRequest =
   | {
       readonly type: "spawnFds";
-      readonly parentPid: number;
-      readonly childPid: number;
+      readonly sourceContext: number;
+      readonly childContext: number;
+      /** Absent: the child is the source's exec successor and keeps its task. */
+      readonly task?: TaskBinding;
       readonly fds: readonly number[];
       readonly expectedIncarnations?: readonly number[];
       readonly targets?: readonly number[];
     }
   | {
       readonly type: "exitProcess";
-      readonly pid: number;
+      readonly context: number;
       readonly retiresChildContextKey?: bigint;
     }
   | {
       readonly type: "stageContext";
-      readonly parentPid?: number;
+      readonly parentContext?: number;
       readonly parentContextKey?: bigint;
-      readonly childPid: number;
-      readonly taskPid?: number;
+      readonly childContext: number;
+      readonly task?: TaskBinding;
       readonly sameTask: boolean;
       readonly dropCloexec: boolean;
       readonly actions: readonly StageFileAction[];
@@ -109,13 +112,13 @@ export type AuthorityRequest =
     }
   | {
       readonly type: "retireContext";
-      readonly pid?: number;
+      readonly context?: number;
       readonly contextKey?: bigint;
     }
   | {
       readonly type: "forkEnterChild";
       readonly parentLaneId: number;
-      readonly childPid: number;
+      readonly childContext: number;
       readonly childTaskPid: number;
     }
   | {
@@ -765,14 +768,16 @@ export async function serveAuthorityFrame(
 ): Promise<AuthorityFrameResult> {
   switch (frame.opcode) {
     case AuthorityOpcode.EXIT_PROCESS:
-      await serve({ type: "exitProcess", pid: Number(frame.arg0) });
+      await serve({ type: "exitProcess", context: Number(frame.arg0) });
       return { res: 0n, replyBytes: 0 };
     case AuthorityOpcode.SPAWN_FDS: {
       const decoded = decodeSpawnFds(frame);
+      const task = unpackTaskBinding(frame.arg2);
       const cloned = (await serve({
         type: "spawnFds",
-        parentPid: Number(frame.arg0),
-        childPid: Number(frame.arg1),
+        sourceContext: Number(frame.arg0),
+        childContext: Number(frame.arg1),
+        ...(task ? { task } : {}),
         ...decoded,
       })) as number[];
       const count = decoded.fds.length;
@@ -795,13 +800,14 @@ export async function serveAuthorityFrame(
         hasGuestFds,
         withExpectedGrants,
       );
-      const childPid = Number(frame.arg1 & 0xffff_ffffn);
-      const taskPid = Number((frame.arg1 >> 32n) & 0xffff_ffffn);
+      const task = unpackTaskBinding(frame.arg2);
       const staged = (await serve({
         type: "stageContext",
-        ...(byContextKey ? { parentContextKey: frame.arg0 } : { parentPid: Number(frame.arg0) }),
-        childPid,
-        ...(taskPid !== 0 ? { taskPid } : {}),
+        ...(byContextKey
+          ? { parentContextKey: frame.arg0 }
+          : { parentContext: Number(frame.arg0) }),
+        childContext: Number(frame.arg1),
+        ...(task ? { task } : {}),
         sameTask,
         dropCloexec,
         actions,
@@ -827,10 +833,10 @@ export async function serveAuthorityFrame(
       }
     }
     case AuthorityOpcode.RETIRE_CONTEXT: {
-      const pid = Number(frame.arg0);
+      const context = Number(frame.arg0);
       await serve(
-        pid !== 0
-          ? { type: "retireContext", pid }
+        context !== 0
+          ? { type: "retireContext", context }
           : { type: "retireContext", contextKey: frame.arg1 },
       );
       return { res: 0n, replyBytes: 0 };
@@ -839,7 +845,7 @@ export async function serveAuthorityFrame(
       const childContextKey = (await serve({
         type: "forkEnterChild",
         parentLaneId: Number(frame.arg0),
-        childPid: Number(frame.arg1),
+        childContext: Number(frame.arg1),
         childTaskPid: Number(frame.arg2),
       })) as bigint;
       return { res: childContextKey, replyBytes: 0 };

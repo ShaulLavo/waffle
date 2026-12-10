@@ -50,7 +50,15 @@ async function createPhase2Harness() {
   const dispatcher = new VfsKernelDispatcher(engine, supervisor, { processTable });
 
   const clients: VfsGuestClient[] = [];
+  // Each lane's context runs for task `caller.pid`, so locks report it as `l_pid`.
   const spawnLane = (caller: CallerContext): VfsGuestClient => {
+    if (!processTable.getProcess(caller.pid)) {
+      processTable.createProcess({
+        context: caller.pid,
+        task: { taskPid: caller.pid, parentTaskPid: 0 },
+        caller,
+      });
+    }
     const lane = supervisor.admitLane();
     const mc = new MessageChannel();
     dispatcher.attachLane(lane.view, mc.port1, { caller });
@@ -201,7 +209,7 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K7)", () => {
       });
 
       // Fork child pid 201 sharing OFDs with parent!
-      await h.processTable.forkProcess(200, 201);
+      await h.processTable.forkProcess(200, 201, 201);
       const child = h.spawnLane({ pid: 201, uid: 0, gid: 0, umask: 0o022 });
 
       // Child shares OFD offset with parent!
@@ -463,14 +471,14 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K7)", () => {
       await p1.write(fd, enc.encode("hi"));
 
       // Fork shares ONE CanonicalOfd: F_SETFL O_NONBLOCK and O_APPEND propagate across fork!
-      await h.processTable.forkProcess(810, 811);
+      await h.processTable.forkProcess(810, 811, 811);
       const child = h.spawnLane({ pid: 811, uid: 0, gid: 0, umask: 0o022 });
       await p1.fcntlFd(fd, FcntlFdCmd.F_SETFL, BigInt(STATUS_FLAG_NONBLOCK | STATUS_FLAG_APPEND));
       const childFl = Number(await child.fcntlFd(fd, FcntlFdCmd.F_GETFL));
       expect((childFl & STATUS_FLAG_NONBLOCK) !== 0).toBe(true);
       expect((childFl & STATUS_FLAG_APPEND) !== 0).toBe(true);
 
-      await h.processTable.forkProcess(810, 812);
+      await h.processTable.forkProcess(810, 812, 812);
       const exitChild = h.spawnLane({ pid: 812, uid: 0, gid: 0, umask: 0o022 });
 
       // Closing waiting FD cancels parked F_SETLKW with EBADF immediately, AND later dropping
@@ -606,7 +614,11 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K7)", () => {
 
       // Exiting pid 900 releases PID locks synchronously BEFORE PID reuse!
       const exitPromise = h.processTable.exitProcess(900);
-      h.processTable.createProcess({ pid: 900, caller: rootCaller });
+      h.processTable.createProcess({
+        context: 900,
+        task: { taskPid: 900, parentTaskPid: 0 },
+        caller: rootCaller,
+      });
       const p1Reused = h.spawnLane(rootCaller);
       const reusedFd = await p1Reused.open("/r3-lock", { access: "readwrite" });
       await p1Reused.fcntlLock(reusedFd, {

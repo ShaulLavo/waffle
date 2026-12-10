@@ -401,7 +401,7 @@ test("Gate 5: attachSpawned with retiresChildContextKey retires active child con
     await kenv.spawns.handle(
       {
         type: "exitProcess",
-        pid: 9999,
+        context: 9999,
         retiresChildContextKey: childCtx.childContextKey,
       },
       0,

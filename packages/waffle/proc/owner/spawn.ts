@@ -84,6 +84,7 @@ import { checkedRequest } from "./spawn-validate.js";
 import { NodeKinds } from "../../core/node-kinds.js";
 import { syntheticFileText } from "../../core/synthetic-files.js";
 import { StageActionKind } from "../../vfs/kernel/stage-action-kind.js";
+import type { TaskBinding } from "../../vfs/kernel/task-binding.js";
 import { ResourceKind } from "./resource-kind.js";
 export { checkedRequest };
 
@@ -125,8 +126,6 @@ export interface OwnerRoot {
 export interface OwnerActiveChildContext {
   readonly parentLaneId: number;
   readonly childContextKey: bigint;
-  readonly childVfsPid: number;
-  readonly childTaskPid: number;
 }
 
 /** Reserved Phase 1 fork child identity, hidden phase-2 row, and terminal credit. */
@@ -490,9 +489,11 @@ function stageKernelContext(
     }
   }
   return kernel.stageContext({
-    ...(forkChild ? { parentContextKey: forkChild.childContextKey } : { parentPid: image.vfsPid }),
-    childPid: prepared.vfsPid,
-    ...(forkChild ? { taskPid: forkChild.childTaskPid } : {}),
+    ...(forkChild
+      ? { parentContextKey: forkChild.childContextKey }
+      : { parentContext: image.vfsPid }),
+    childContext: prepared.vfsPid,
+    ...(forkChild ? {} : { task: spawnTask(image, prepared) }),
     sameTask: forkChild !== undefined,
     dropCloexec: true,
     actions,
@@ -516,9 +517,15 @@ function cloneKernelFds(
     image.vfsPid,
     prepared.vfsPid,
     prepared.kernelFds,
+    spawnTask(image, prepared),
     prepared.kernelIncarnations,
     slotTargets(prepared.bindings, prepared.kernelResources),
   );
+}
+
+/** The task a spawned child's filesystem context runs for: its own pid, under its parent's. */
+function spawnTask(image: OwnerImage, prepared: PreparedSpawn): TaskBinding {
+  return { taskPid: prepared.pid, parentTaskPid: image.handle.pid };
 }
 
 /**
@@ -709,7 +716,8 @@ export function prepareSpawnResources(
     root.pipes.collectProcess(pid);
     throw error;
   }
-  const vfsPid = Atomics.add(new Int32Array(root.vfsAllocator), IdentityCounter.NEXT_PID, 1);
+  // The child's filesystem context key, never a pid: staging binds the task `pid` to it.
+  const vfsPid = Atomics.add(new Int32Array(root.vfsAllocator), IdentityCounter.NEXT_CONTEXT, 1);
   return {
     pipes: root.pipes,
     ttys: root.ttys,

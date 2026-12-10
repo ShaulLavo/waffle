@@ -142,6 +142,10 @@ export interface VfsDescriptor {
 export interface VfsIdentity {
   readonly owner: number;
   readonly laneId: number;
+  /**
+   * The filesystem context key this identity's lanes attach to, drawn from `allocator`. It is
+   * never a process id: the process owner issues those and binds one to the context at spawn.
+   */
   readonly pid: number;
   readonly ownerEpoch: number;
   readonly sab: SharedArrayBuffer;
@@ -169,7 +173,7 @@ export interface VfsConnection extends VfsIdentity {
 const VFS_OWNER_STATE_SLOTS = 4096;
 /** One `SharedFilesystem`'s owner-state table: one word per owner slot. */
 export const VFS_OWNER_STATES_BYTES = VFS_OWNER_STATE_SLOTS * 4;
-/** One `SharedFilesystem`'s lane id and pid counter. */
+/** One `SharedFilesystem`'s lane id and context key counter. */
 export const VFS_IDENTITY_COUNTER_BYTES = 8;
 /** One identity's section count or revocation word. */
 export const VFS_CELL_BYTES = 4;
@@ -289,8 +293,8 @@ export function laneTargetGeneration(sab: SharedArrayBuffer): number {
 }
 
 const FIRST_LANE_ID = 1;
-/** Pid 1 is the host root. */
-const FIRST_GUEST_PID = 2;
+/** Context 1 is the host root's (`ROOT_CALLER`). */
+const FIRST_GUEST_CONTEXT = 2;
 
 /** Allocate the 8-byte atomic counter SAB shared by one `SharedFilesystem` instance. */
 export function createIdentityAllocator(
@@ -303,7 +307,7 @@ export function createIdentityAllocator(
   );
   const view = new Int32ArrayConstructor(sab);
   atomicsStore(view, IdentityCounter.NEXT_LANE_ID, FIRST_LANE_ID);
-  atomicsStore(view, IdentityCounter.NEXT_PID, FIRST_GUEST_PID);
+  atomicsStore(view, IdentityCounter.NEXT_CONTEXT, FIRST_GUEST_CONTEXT);
   return sab;
 }
 
@@ -324,8 +328,8 @@ export function allocateVfsIdentity(options: {
   readonly caller?: Partial<CallerContext>;
   /** Supplies the lane, slot table and cells, e.g. from the runtime's shared-memory ledger. */
   readonly backings?: VfsIdentityBackings;
-  /** A pid already drawn from `allocator`, such as one the process owner issued. */
-  readonly pid?: number;
+  /** A context key already drawn from `allocator`, such as one the process owner drew. */
+  readonly context?: number;
 }): VfsIdentity {
   const { sections, ownRevocation, sab, slotTable } = allocateIdentityBuffers(
     options.backings ?? standaloneBackings,
@@ -333,7 +337,7 @@ export function allocateVfsIdentity(options: {
   );
   const counter = new Int32ArrayConstructor(options.allocator);
   const laneId = atomicsAdd(counter, IdentityCounter.NEXT_LANE_ID, 1);
-  const pid = options.pid ?? atomicsAdd(counter, IdentityCounter.NEXT_PID, 1);
+  const context = options.context ?? atomicsAdd(counter, IdentityCounter.NEXT_CONTEXT, 1);
   const owner = ((laneId - 1) % (VFS_OWNER_STATE_SLOTS - 1)) + 1;
   const ownerStates = options.ownerStates ?? createOwnerStatesBuffer();
   atomicsStore(new Int32ArrayConstructor(ownerStates), owner, OwnerState.LIVE);
@@ -341,13 +345,13 @@ export function allocateVfsIdentity(options: {
     uid: options.caller?.uid ?? ROOT_CALLER.uid,
     gid: options.caller?.gid ?? ROOT_CALLER.gid,
     groups: options.caller?.groups ? Array.from(options.caller.groups) : [],
-    pid,
+    pid: context,
     umask: options.caller?.umask ?? ROOT_CALLER.umask,
   };
   return {
     owner,
     laneId,
-    pid,
+    pid: context,
     ownerEpoch: options.ownerEpoch,
     sab,
     slotTable,
@@ -380,12 +384,12 @@ export function createProcessVfsIdentity(
 }
 
 /**
- * The identity of a spawned child whose VFS pid the process owner already drew from the
+ * The identity of a spawned child whose context key the process owner already drew from the
  * shared allocator. It hangs off the root revocation, never off its parent's.
  */
 export function createSpawnedVfsIdentity(
   template: VfsIdentity,
-  pid: number,
+  context: number,
   caller: CallerContext,
   backings?: VfsIdentityBackings,
 ): VfsIdentity {
@@ -397,11 +401,11 @@ export function createSpawnedVfsIdentity(
     ownerStates: template.ownerStates,
     ...(template.machineId !== undefined ? { machineId: template.machineId } : {}),
     caller,
-    pid,
+    context,
   });
 }
 
-/** Create a sibling VFS lane identity for another thread in the same process (`pid`). */
+/** Create a sibling VFS lane identity for another thread on the same context. */
 export function createSiblingVfsIdentity(
   parent: VfsIdentity,
   allocateLane?: LaneAllocator,

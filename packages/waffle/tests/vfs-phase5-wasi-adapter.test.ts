@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { VfsKernelWorkerHost } from "../vfs/worker/kernel-worker.js";
 import type { AdmittedGuestLane } from "../vfs/worker/protocol.js";
+import { makeLaneSab } from "./helpers/authority-kernel-env.js";
 
 describe("VFS Phase 5 WASI adapter & kernel worker host", () => {
   test("drives full WASI Preview1 + runtime_fs operations over a real Worker SAB lane", async () => {
@@ -21,10 +22,43 @@ describe("VFS Phase 5 WASI adapter & kernel worker host", () => {
       });
       expect(initRes.response.ok).toBe(true);
 
-      const admit = await host.handleRequest({ id: 2, type: "admitLane", pid: 42 });
+      const admit = await host.handleRequest({ id: 2, type: "admitLane", context: 42 });
       expect(admit.response.ok).toBe(true);
       if (!admit.response.ok) throw new Error(admit.response.message);
-      const lane = admit.response.result as AdmittedGuestLane;
+      const source = admit.response.result as AdmittedGuestLane;
+      // The guest runs as task 43, spawned by 42, so `/proc/self` names it.
+      const spawned = await host.handleRequest({
+        id: 7,
+        type: "spawnFds",
+        sourceContext: source.context,
+        childContext: 43,
+        task: { taskPid: 43, parentTaskPid: 42 },
+        fds: [],
+      });
+      expect(spawned.response.ok).toBe(true);
+      const sab = makeLaneSab(source.ownerEpoch);
+      const channel = new MessageChannel();
+      const attached = await host.handleRequest({
+        id: 8,
+        type: "attachSpawnedLane",
+        laneId: source.laneId + 1,
+        context: 43,
+        sab,
+        doorbellPort: channel.port1,
+        mode: "adopt",
+        sourceContext: source.context,
+        parentCaller: source.caller,
+      });
+      expect(attached.response.ok).toBe(true);
+      const published = await host.handleRequest({ id: 9, type: "publishProcess", context: 43 });
+      expect(published.response.ok).toBe(true);
+      const lane = {
+        laneId: source.laneId + 1,
+        sab,
+        doorbellPort: channel.port2,
+        ownerEpoch: source.ownerEpoch,
+        caller: { ...source.caller, pid: 43 },
+      };
 
       const workerUrl = new URL("./vfs-phase5-wasi-worker.ts", import.meta.url).href;
       const worker = new Worker(workerUrl, { type: "module" });

@@ -43,6 +43,8 @@ export interface ProcfsProcessSnapshot {
 
 export interface ProcfsHooks {
   listPids(): readonly number[];
+  /** The pid `/proc/self` names for `caller`'s context, or none when it runs for no process. */
+  selfPid(caller: CallerContext): number | undefined;
   getProcess(pid: number): ProcfsProcessSnapshot | undefined;
 }
 
@@ -137,7 +139,7 @@ export class ProcfsDriver implements FilesystemDriver {
       return this.makeRecord(INO_ROOT, "directory", 0o555, 0, 0, 0n, 2n, 1n);
     }
     if (inode === INO_SELF) {
-      const target = utf8Encoder.encode(String(context.pid));
+      const target = this.requireSelfTarget(context);
       return this.makeRecord(INO_SELF, "symlink", 0o777, 0, 0, BigInt(target.byteLength), 1n, 1n);
     }
     const binding = this.requireBinding(inode);
@@ -147,7 +149,7 @@ export class ProcfsDriver implements FilesystemDriver {
 
   async readlink(context: CallerContext, inode: InodeId): Promise<ReadlinkResult> {
     if (inode === INO_SELF) {
-      return { target: utf8Encoder.encode(String(context.pid)), magicLink: false };
+      return { target: this.requireSelfTarget(context), magicLink: false };
     }
     const binding = this.requireBinding(inode);
     const proc = this.requireLiveProcess(binding.pid, binding.generation);
@@ -282,6 +284,13 @@ export class ProcfsDriver implements FilesystemDriver {
     return encodeProcIno(pid, generation, tag, fd);
   }
 
+  /** `/proc/self`'s target for `context`; a caller that runs for no process has none. */
+  private requireSelfTarget(context: CallerContext): Uint8Array {
+    const self = this.hooks.selfPid(context);
+    if (self === undefined) throw new VfsErrnoError(Errno.ENOENT, "No process for /proc/self");
+    return utf8Encoder.encode(String(self));
+  }
+
   private requireBinding(ino: InodeId): ProcBinding {
     const binding = decodeProcIno(ino);
     if (!binding) throw new VfsErrnoError(Errno.ENOENT, "Unknown procfs inode");
@@ -290,10 +299,12 @@ export class ProcfsDriver implements FilesystemDriver {
 
   private lookupRoot(context: CallerContext, name: Uint8Array): LookupResult | undefined {
     if (bytesEqual(name, NAME_SELF)) {
-      const target = utf8Encoder.encode(String(context.pid));
+      const self = this.hooks.selfPid(context);
+      if (self === undefined) return undefined;
+      const target = utf8Encoder.encode(String(self));
       return {
         inode: this.makeRecord(INO_SELF, "symlink", 0o777, 0, 0, BigInt(target.byteLength), 1n, 1n),
-        entryVersion: `proc:self:${context.pid}`,
+        entryVersion: `proc:self:${self}`,
       };
     }
     const pid = parseDecimalUint(name, 10);

@@ -554,6 +554,7 @@ describe("VFS Phase 1 Transport & Ownership", () => {
     await engine.mount({ at: "/", driver: new TmpfsDriver({ budget: engine.tmpfsBudget }) });
     const procDriver = new ProcfsDriver({
       listPids: () => [42],
+      selfPid: (caller) => caller.pid,
       getProcess: (pid) =>
         pid === 42
           ? {

@@ -269,7 +269,12 @@ export async function serveForkReserve(image: OwnerImage, host: OwnerForkHost): 
   let childContextKey = 0n;
   let fenced = false;
   if (host.kernel) {
-    childVfsPid = Atomics.add(new Int32Array(image.root.vfsAllocator), IdentityCounter.NEXT_PID, 1);
+    // The child's filesystem context key, never a pid: the kernel binds task `childPid` to it.
+    childVfsPid = Atomics.add(
+      new Int32Array(image.root.vfsAllocator),
+      IdentityCounter.NEXT_CONTEXT,
+      1,
+    );
     try {
       if (host.fenceForkContext) {
         await host.fenceForkContext(image);
@@ -328,8 +333,6 @@ export async function serveForkReserve(image: OwnerImage, host: OwnerForkHost): 
     image.activeChildContext = {
       parentLaneId: image.vfsLaneId!,
       childContextKey,
-      childVfsPid,
-      childTaskPid: childPid,
     };
   }
   return childPid;

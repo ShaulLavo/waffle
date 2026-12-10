@@ -1102,6 +1102,7 @@ export class SharedFilesystem {
         child.retiresChildContextKey,
         child.cwd,
         parkSab,
+        child.task,
       );
       if (this.ownershipLost) wakeVfsLaneLost(identity, this.parks.viewFor(identity.laneId));
       const publish = () => void this.track(this.host.publishProcess(identity.pid)).catch(() => {});
