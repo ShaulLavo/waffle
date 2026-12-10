@@ -1,4 +1,10 @@
-import { parkLaneWaitCells, readWaitRegistration } from "../../core/control/park-lane.js";
+import {
+  parkLaneWaitCells,
+  readWaitRegistration,
+  WAIT32_BYTES,
+  WAIT64_BYTES,
+  type WaitWidth,
+} from "../../core/control/park-lane.js";
 import { ProcessErrno, ProcessError } from "../../proc/types.js";
 import type { VfsConnection as FilesystemConnection } from "../../vfs/runtime-bridge.js";
 import type { ProcessOwnerChannel } from "./process-owner.js";
@@ -258,13 +264,13 @@ export async function notifySupervisedWait(
   }
 }
 
-function waiterNotifier(memory: SharedArrayBuffer, address: number, width: 4 | 8): () => void {
-  if (width === 8) {
+function waiterNotifier(memory: SharedArrayBuffer, address: number, width: WaitWidth): () => void {
+  if (width === WAIT64_BYTES) {
     const view = new BigInt64Array(memory);
-    return () => void Atomics.notify(view, address / 8, Number.POSITIVE_INFINITY);
+    return () => void Atomics.notify(view, address / WAIT64_BYTES, Number.POSITIVE_INFINITY);
   }
   const view = new Int32Array(memory);
-  return () => void Atomics.notify(view, address / 4, Number.POSITIVE_INFINITY);
+  return () => void Atomics.notify(view, address / WAIT32_BYTES, Number.POSITIVE_INFINITY);
 }
 
 function yieldTurn(): Promise<void> {
