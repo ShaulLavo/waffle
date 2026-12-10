@@ -48,11 +48,7 @@ import {
   WORD_WAIT_SEQ,
 } from "../../vfs/transport/lane-layout.js";
 import { forkExitModeToWire, type ForkExitMode } from "../../vfs/kernel/fork-exit-mode.js";
-import {
-  NO_TASK_BINDING,
-  packTaskBinding,
-  type TaskBinding,
-} from "../../vfs/kernel/task-binding.js";
+import { packTaskBinding, type TaskBinding } from "../../vfs/kernel/task-binding.js";
 import { posixToWasiErrno } from "../../vfs/wasi/errno-map.js";
 import {
   atomicsAdd,
@@ -146,30 +142,6 @@ type Reply =
     }
   | { readonly kind: typeof ReplyKind.lost; readonly published: boolean };
 
-/**
- * STAGE_CONTEXT's frame words: the parent (context key or context), the child context with the
- * task it runs for in the high half, and that task's parent.
- */
-function stageContextWords(options: LaneStageContextOptions) {
-  const task = options.task ?? NO_TASK_BINDING;
-  return {
-    arg0:
-      options.parentContextKey !== undefined
-        ? options.parentContextKey
-        : BigInt(options.parentContext ?? 0),
-    arg1: (BigInt(task.taskPid >>> 0) << 32n) | BigInt(options.childContext >>> 0),
-    arg2: BigInt(task.parentTaskPid >>> 0),
-  };
-}
-
-/**
- * The process owner's authority lane on the filesystem kernel: the guest client's framing,
- * doorbell and sequence-before-state reply wait, without a port. Calls run one at a time. The
- * lane's epoch word is a durable loss latch: the page clears it before it marks the lane lost.
- * Loss settles clones at once; an exit stays pending until `stopped`, the page's proof that the
- * kernel Worker and every record it owned are gone. `stopped` also drops the lane's view and
- * resolves once no call still holds one, so the page can then let the lane and its charge go.
- */
 export class LaneKernel {
   /** The whole lane: control words, then the payload. Dropped once the kernel is stopped. */
   private ctrl: Int32Array | undefined;
@@ -244,7 +216,7 @@ export class LaneKernel {
       if (options.hasMachineId) flags |= StageContextFlagBit.HAS_MACHINE_ID;
       if (hasGuestFds) flags |= StageContextFlagBit.HAS_GUEST_FDS;
       if (options.includeCwd !== false) flags |= StageContextFlagBit.INCLUDE_CWD;
-      const { arg0, arg1, arg2 } = stageContextWords(options);
+      const arg0 = byContextKey ? options.parentContextKey! : BigInt(options.parentContext ?? 0);
       const actions = options.actions ?? [];
       const preopens = options.preopens ?? [];
       const expectedGrants = options.expectedGrants ?? [];
@@ -268,8 +240,8 @@ export class LaneKernel {
       const reply = await this.call(AuthorityOpcode.STAGE_CONTEXT, {
         flags,
         arg0,
-        arg1,
-        arg2,
+        arg1: BigInt(options.childContext),
+        arg2: packTaskBinding(options.task),
         payload,
         readReply: ReplyRead.BYTES,
       });

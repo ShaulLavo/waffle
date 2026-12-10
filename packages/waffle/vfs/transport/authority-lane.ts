@@ -8,7 +8,7 @@ import type {
   StageVfsEntry,
 } from "../kernel/process-table.js";
 import { forkExitModeFromWire, type ForkExitMode } from "../kernel/fork-exit-mode.js";
-import { NO_TASK, unpackTaskBinding, type TaskBinding } from "../kernel/task-binding.js";
+import { unpackTaskBinding, type TaskBinding } from "../kernel/task-binding.js";
 import type { OpenOptions } from "../types.js";
 import { decodeOpenOptions } from "./dispatcher-state.js";
 import {
@@ -27,7 +27,6 @@ import { StageActionKind } from "../kernel/stage-action-kind.js";
 
 const utf8Encoder = new TextEncoder();
 /** One 32-bit half of a packed lane word. */
-const WORD_MASK = 0xffff_ffffn;
 const utf8Decoder = new TextDecoder();
 
 const StageActionTag = {
@@ -802,17 +801,14 @@ export async function serveAuthorityFrame(
         hasGuestFds,
         withExpectedGrants,
       );
-      const childContext = Number(frame.arg1 & WORD_MASK);
-      const taskPid = Number((frame.arg1 >> 32n) & WORD_MASK);
+      const task = unpackTaskBinding(frame.arg2);
       const staged = (await serve({
         type: "stageContext",
         ...(byContextKey
           ? { parentContextKey: frame.arg0 }
           : { parentContext: Number(frame.arg0) }),
-        childContext,
-        ...(taskPid !== NO_TASK
-          ? { task: { taskPid, parentTaskPid: Number(frame.arg2 & WORD_MASK) } }
-          : {}),
+        childContext: Number(frame.arg1),
+        ...(task ? { task } : {}),
         sameTask,
         dropCloexec,
         actions,

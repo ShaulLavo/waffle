@@ -1,4 +1,5 @@
 import { DevfsDriver } from "../vfs/devfs.js";
+import type { TaskBinding } from "../vfs/kernel/task-binding.js";
 import { DiskfsDriver } from "../vfs/diskfs/engine.js";
 import { FaultingMemoryDisk } from "../vfs/diskfs/disk.js";
 import { VfsEngine } from "../vfs/engine.js";
@@ -46,6 +47,8 @@ type WorkerMsg =
       readonly instanceId: number;
       readonly sourcePid: number;
       readonly keptFds: readonly number[];
+      /** A spawned child's task; absent, the record is the source's exec successor. */
+      readonly task?: TaskBinding;
       readonly laneId: number;
       readonly pid: number;
       readonly sab: SharedArrayBuffer;
@@ -129,7 +132,10 @@ function testCaller(pid: number) {
   return { uid: 1000, gid: 1000, groups: [], pid, umask: 0 };
 }
 
-/** Exec staging as the kernel worker does it: clone kept fds, claim the record, attach the lane. */
+/**
+ * Spawn or exec staging as the kernel worker does it: clone kept fds, claim the record, attach
+ * the lane. Without a task the record is the source's exec successor and shares its locks.
+ */
 async function stageSuccessor(msg: Extract<WorkerMsg, { type: "stage-successor" }>): Promise<void> {
   const existing = instances.get(msg.instanceId);
   if (!existing) {
@@ -140,10 +146,16 @@ async function stageSuccessor(msg: Extract<WorkerMsg, { type: "stage-successor" 
   const { processTable, supervisor, dispatcher } = existing;
   try {
     const kernelFds = msg.keptFds.length
-      ? processTable.spawnProcess(msg.sourcePid, msg.pid, msg.keptFds, 0)
+      ? processTable.spawnProcess(msg.sourcePid, msg.pid, msg.keptFds, 0, msg.task)
       : [];
     const mode = msg.keptFds.length ? "adopt" : "create";
-    const proc = processTable.claimSpawned(msg.pid, mode, msg.sourcePid, testCaller(msg.sourcePid));
+    const proc = processTable.claimSpawned(
+      msg.pid,
+      mode,
+      msg.sourcePid,
+      testCaller(msg.sourcePid),
+      msg.task,
+    );
     let stagedCwd: string | null | undefined;
     if (msg.cwd !== undefined) {
       if (msg.cwd === "/") await processTable.resetCwdToRoot(msg.pid);

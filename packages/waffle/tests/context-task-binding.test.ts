@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { Errno } from "../vfs/errno.js";
 import { slotTableByteLength } from "../vfs/kernel/index.js";
 import { NO_TASK, type TaskBinding } from "../vfs/kernel/task-binding.js";
 import { VfsGuestClient } from "../vfs/transport/index.js";
@@ -16,6 +17,7 @@ afterEach(async () => {
 });
 
 const caller = (context: number): CallerContext => ({ pid: context, uid: 0, gid: 0, umask: 0o022 });
+const decoder = new TextDecoder();
 const RANGE = { style: "posix", type: "exclusive", length: 8n } as const;
 
 async function kernelEnv(): Promise<KernelEnv> {
@@ -41,8 +43,17 @@ async function lockPid(client: VfsGuestClient, fd: number, start: bigint) {
   return (await client.fcntlGetLock(fd, { ...RANGE, start }))?.pid;
 }
 
-/** Attach `context`'s pending record to a new lane and publish it, as a spawned image does. */
-async function attachSpawned(env: KernelEnv, laneId: number, context: number, source: number) {
+/**
+ * Attach `context` to a new lane and publish it, as a spawned image does: `adopt` takes its
+ * pending record, `create` makes the record at attach.
+ */
+async function attachSpawned(
+  env: KernelEnv,
+  laneId: number,
+  context: number,
+  source: number,
+  mode: "adopt" | "create",
+) {
   const sab = makeLaneSab(env.supervisor.ownerEpoch);
   const slotTable = new SharedArrayBuffer(slotTableByteLength(64));
   const channel = new MessageChannel();
@@ -54,7 +65,7 @@ async function attachSpawned(env: KernelEnv, laneId: number, context: number, so
       context,
       sab,
       doorbellPort: channel.port1,
-      mode: "adopt",
+      mode,
       sourceContext: source,
       parentCaller: caller(source),
       slotTable,
@@ -132,40 +143,85 @@ test("F_GETLK names the owning task for parent, fork child and embedder locks", 
   expect(await lockPid(observer.client, observerFd, 16n)).toBe(0);
 });
 
-for (const route of ["page port", "authority lane"] as const)
-  test(`an exec successor over the ${route} keeps its task's locks when the predecessor retires late`, async () => {
-    const env = await kernelEnv();
-    const predecessor = guest(env, 60, { taskPid: 31, parentTaskPid: 1 });
-    const observer = guest(env, 61, { taskPid: 32, parentTaskPid: 1 });
-    const fd = await predecessor.client.open("/locks", { access: "readwrite", create: true });
-    const observerFd = await observer.client.open("/locks", { access: "readwrite" });
-    await predecessor.client.fcntlLock(fd, { ...RANGE, start: 0n });
-    expect(await lockPid(observer.client, observerFd, 0n)).toBe(31);
+const EXEC_ROUTES = ["page port", "authority lane", "page attach"] as const;
+// An embedder identity's locks belong to its context, and its exec successor keeps them too.
+const PREDECESSORS = [
+  { label: "a task's", task: { taskPid: 31, parentTaskPid: 1 }, lockPid: 31 },
+  { label: "an embedder's", task: undefined, lockPid: 0 },
+] as const;
 
-    // No task on the request: the successor is the same task after exec.
-    if (route === "page port") {
-      await env.spawns.handle(
-        { type: "spawnFds", sourceContext: 60, childContext: 62, fds: [fd] },
-        0,
-      );
-    } else {
-      const auth = await env.attachAuthority();
-      await auth.kernel.stageContext({ parentContext: 60, childContext: 62, sameTask: true });
-    }
-    const successor = await attachSpawned(env, 900, 62, 60);
-    try {
-      expect(taskOf(env, 62)).toEqual({ taskPid: 31, parentTaskPid: 1 });
-      // The predecessor's context retires only after the successor runs.
-      await env.processTable.exitProcess(60);
-      expect(await lockPid(observer.client, observerFd, 0n)).toBe(31);
-      // A lock the successor takes after exec reports the same l_pid.
-      await successor.fcntlLock(fd, { ...RANGE, start: 16n });
-      expect(await lockPid(observer.client, observerFd, 16n)).toBe(31);
-      // The task's last context exiting releases both.
-      await env.processTable.exitProcess(62);
-      expect(await lockPid(observer.client, observerFd, 0n)).toBeUndefined();
-      expect(await lockPid(observer.client, observerFd, 16n)).toBeUndefined();
-    } finally {
-      successor.close();
-    }
-  });
+/** Stage `62` as `60`'s exec successor over `route`; no request names a task. */
+async function stageSuccessor(env: KernelEnv, route: (typeof EXEC_ROUTES)[number], fd: number) {
+  if (route === "page port") {
+    await env.spawns.handle(
+      { type: "spawnFds", sourceContext: 60, childContext: 62, fds: [fd] },
+      0,
+    );
+    return attachSpawned(env, 900, 62, 60, "adopt");
+  }
+  if (route === "authority lane") {
+    const auth = await env.attachAuthority();
+    await auth.kernel.stageContext({ parentContext: 60, childContext: 62, sameTask: true });
+    return attachSpawned(env, 900, 62, 60, "adopt");
+  }
+  return attachSpawned(env, 900, 62, 60, "create");
+}
+
+for (const route of EXEC_ROUTES)
+  for (const predecessorKind of PREDECESSORS)
+    test(`${predecessorKind.label} exec successor over the ${route} keeps the locks when the predecessor retires late`, async () => {
+      const env = await kernelEnv();
+      const predecessor = guest(env, 60, predecessorKind.task);
+      const observer = guest(env, 61, { taskPid: 32, parentTaskPid: 1 });
+      const fd = await predecessor.client.open("/locks", { access: "readwrite", create: true });
+      const observerFd = await observer.client.open("/locks", { access: "readwrite" });
+      await predecessor.client.fcntlLock(fd, { ...RANGE, start: 0n });
+      expect(await lockPid(observer.client, observerFd, 0n)).toBe(predecessorKind.lockPid);
+
+      const successor = await stageSuccessor(env, route, fd);
+      try {
+        expect(taskOf(env, 62)).toEqual(taskOf(env, 60));
+        // The predecessor's context retires only after the successor runs.
+        await env.processTable.exitProcess(60);
+        expect(await lockPid(observer.client, observerFd, 0n)).toBe(predecessorKind.lockPid);
+        // A lock the successor takes after exec has the same owner.
+        const successorFd = await successor.open("/locks", { access: "readwrite" });
+        await successor.fcntlLock(successorFd, { ...RANGE, start: 16n });
+        expect(await lockPid(observer.client, observerFd, 16n)).toBe(predecessorKind.lockPid);
+        // The owner's last context exiting releases both.
+        await env.processTable.exitProcess(62);
+        expect(await lockPid(observer.client, observerFd, 0n)).toBeUndefined();
+        expect(await lockPid(observer.client, observerFd, 16n)).toBeUndefined();
+      } finally {
+        successor.close();
+      }
+    });
+
+test("a fork exec resolves in the parent context's active fork child, never by task pid", async () => {
+  const env = await kernelEnv();
+  const parent = guest(env, 70, { taskPid: 41, parentTaskPid: 1 });
+  await parent.client.mkdir("/parent-dir", 0o755);
+  await parent.client.mkdir("/child-dir", 0o755);
+  await parent.client.mkdir("/other-dir", 0o755);
+  await parent.client.chdir("/parent-dir");
+  // An unrelated context that runs for the fork child's task, in another directory.
+  const unrelated = guest(env, 72, { taskPid: 42, parentTaskPid: 1 });
+  await unrelated.client.chdir("/other-dir");
+
+  const auth = await env.attachAuthority();
+  const childKey = await auth.kernel.forkEnterChild(parent.laneId, 71, 42);
+  await parent.client.chdir("/child-dir");
+  const forkCwd = () =>
+    env.processTable.withCwdRefForContext({ forkParentPid: 70 }, async (cwd) =>
+      decoder.decode(await env.engine.reconstructRetainedDirPath(cwd!)),
+    );
+  expect(await forkCwd()).toBe("/child-dir");
+
+  // Once the fork child leaves, the parent has none, whatever else runs for its task.
+  await env.spawns.handle(
+    { type: "forkExitChild", parentLaneId: parent.laneId, childContextKey: childKey, mode: "exit" },
+    auth.laneId,
+  );
+  await expect(forkCwd()).rejects.toMatchObject({ errno: Errno.ESRCH });
+  expect(taskOf(env, 72).taskPid).toBe(42);
+});

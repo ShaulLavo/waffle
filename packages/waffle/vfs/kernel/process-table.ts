@@ -78,6 +78,11 @@ export interface CreateProcessOptions {
   readonly context: number;
   /** Absent: the context runs for no task. */
   readonly task?: TaskBinding;
+  /**
+   * Who owns the record's POSIX locks. An exec successor passes its source's, so the locks
+   * survive the exec whether or not it runs for a task. Absent: `lockOwnerOf(context, task)`.
+   */
+  readonly lockOwner?: number;
   readonly caller?: CallerContext;
   readonly comm?: string;
   readonly cmdline?: readonly string[];
@@ -315,7 +320,7 @@ export class KernelProcessTable {
     const { context } = options;
     this.assertContextAvailable(context);
     const task = options.task ?? NO_TASK_BINDING;
-    const lockOwner = lockOwnerOf(context, task.taskPid);
+    const lockOwner = options.lockOwner ?? lockOwnerOf(context, task.taskPid);
     if (fds && fds.lockOwnerPid !== lockOwner) {
       throw new VfsErrnoError(
         Errno.EINVAL,
@@ -338,7 +343,7 @@ export class KernelProcessTable {
       cwdGeneration: 0,
       fds:
         fds ??
-        new ProcessFdTable(context, this.engine.locks, {
+        new ProcessFdTable(this.engine.locks, {
           lockOwnerPid: lockOwner,
           slotTable: options.slotTable,
           pinRegistry: options.pinRegistry ?? this.pinRegistry,
@@ -370,16 +375,16 @@ export class KernelProcessTable {
     const source = this.requireProcess(sourceContext);
     this.assertUnusedContext(childContext);
     this.assertContextAvailable(childContext);
-    const childTask = task ?? taskOf(source);
-    const table = source.fds.cloneSelected(childContext, fds, {
-      lockOwnerPid: lockOwnerOf(childContext, childTask.taskPid),
+    const lineage = lineageOf(childContext, task, source);
+    const table = source.fds.cloneSelected(fds, {
+      lockOwnerPid: lineage.lockOwner,
       ...(expectedIncarnations ? { expectedIncarnations } : {}),
       ...(targets ? { targets } : {}),
     });
     const childCwd = source.cwdRef ? this.engine.cloneRetainedDirectory(source.cwdRef) : undefined;
     try {
       const child = this.createStaged(
-        { context: childContext, task: childTask, caller: source.caller, cwdRef: childCwd },
+        { context: childContext, ...lineage, caller: source.caller, cwdRef: childCwd },
         table,
         sourceContext,
       );
@@ -418,7 +423,7 @@ export class KernelProcessTable {
       return this.createStaged(
         {
           context,
-          task: task ?? (source ? taskOf(source) : NO_TASK_BINDING),
+          ...lineageOf(context, task, source),
           caller: { ...caller, umask },
           cwdRef: childCwd,
         },
@@ -451,12 +456,12 @@ export class KernelProcessTable {
         }
       }
     }
-    const childTask = req.sameTask ? taskOf(parent) : (req.task ?? NO_TASK_BINDING);
-    const childFds = cloneStageFds(
-      parent.fds,
-      req,
-      lockOwnerOf(req.childContext, childTask.taskPid),
+    const lineage = lineageOf(
+      req.childContext,
+      req.sameTask ? undefined : (req.task ?? NO_TASK_BINDING),
+      parent,
     );
+    const childFds = cloneStageFds(parent.fds, req, lineage.lockOwner);
     childFds.setStaged(true);
     let childCwd: RetainedDirRef | undefined;
     let staged: KernelProcessState;
@@ -465,7 +470,7 @@ export class KernelProcessTable {
       staged = this.createStaged(
         {
           context: req.childContext,
-          task: childTask,
+          ...lineage,
           caller: parent.caller,
           comm: parent.comm,
           exePath: parent.exePath,
@@ -796,7 +801,7 @@ export class KernelProcessTable {
     const parent = this.requireProcess(parentContext, parentIncarnation);
     this.assertUnusedContext(childContext);
     this.assertContextAvailable(childContext);
-    const childFds = parent.fds.cloneForFork(childContext, {
+    const childFds = parent.fds.cloneForFork({
       lockOwnerPid: lockOwnerOf(childContext, childTaskPid),
       keepReservations: true,
       keepRuntimeBand: true,
@@ -1017,12 +1022,12 @@ export class KernelProcessTable {
           ),
         );
       }
-      const child = this.activeForkChildForParent(parent.contextKey, cwdContext.childTaskPid);
+      const child = this.activeForkChildForParent(parent.contextKey);
       if (!child) {
         return Promise.reject(
           new VfsErrnoError(
             Errno.ESRCH,
-            `Active fork child ${cwdContext.childTaskPid} for parent ${cwdContext.forkParentPid} is not active`,
+            `Context ${cwdContext.forkParentPid} has no active fork child`,
           ),
         );
       }
@@ -1031,14 +1036,11 @@ export class KernelProcessTable {
     return this.withCwdRef(cwdContext.pid, fn);
   }
 
-  private activeForkChildForParent(
-    parentContextKey: bigint,
-    childTaskPid: number,
-  ): KernelProcessState | undefined {
+  /** The fork child borrowing `parentContextKey`'s lane; a parent has at most one. */
+  private activeForkChildForParent(parentContextKey: bigint): KernelProcessState | undefined {
     for (const record of this.forkChildren.values()) {
-      if (record.parentContextKey !== parentContextKey) continue;
-      const child = this.getByContextKey(record.childContextKey);
-      if (child && child.taskPid === childTaskPid) return child;
+      if (record.parentContextKey === parentContextKey)
+        return this.getByContextKey(record.childContextKey);
     }
     return undefined;
   }
@@ -1206,7 +1208,7 @@ export class KernelProcessTable {
     const childCaller = cloneCaller(parent.caller, childContext);
     const childCwd = parent.cwdRef ? this.engine.cloneRetainedDirectory(parent.cwdRef) : undefined;
     try {
-      const childFds = parent.fds.cloneForFork(childContext, {
+      const childFds = parent.fds.cloneForFork({
         lockOwnerPid: lockOwnerOf(childContext, childTaskPid),
         keepReservations: true,
       });
@@ -1246,17 +1248,14 @@ export class KernelProcessTable {
     const prev = this.requireProcess(oldContext);
     this.assertUnusedContext(newContext);
     this.assertContextAvailable(newContext);
-    const nextFds = prev.fds.cloneForExec(
-      newContext,
-      lockOwnerOf(newContext, prev.taskPid),
-      opts?.slotTable,
-    );
+    const lineage = inheritedLineage(prev);
+    const nextFds = prev.fds.cloneForExec(lineage.lockOwner, opts?.slotTable);
     const nextCwd = prev.cwdRef ? this.engine.cloneRetainedDirectory(prev.cwdRef) : undefined;
     try {
       const successor = this.createStaged(
         {
           context: newContext,
-          task: taskOf(prev),
+          ...lineage,
           caller: prev.caller,
           comm: prev.comm,
           exePath: prev.exePath,
@@ -1552,6 +1551,31 @@ export class KernelProcessTable {
   }
 }
 
+/** The task a context runs for and the owner of its POSIX locks. */
+interface Lineage {
+  readonly task: TaskBinding;
+  readonly lockOwner: number;
+}
+
+/** An exec successor keeps its source's task and lock owner, so the task's locks survive (I5). */
+function inheritedLineage(source: KernelProcessState): Lineage {
+  return { task: taskOf(source), lockOwner: source.fds.lockOwnerPid };
+}
+
+/**
+ * A new context runs for `task` when it names one; without one it is `source`'s exec successor,
+ * and with neither it runs for no task.
+ */
+function lineageOf(
+  context: number,
+  task: TaskBinding | undefined,
+  source: KernelProcessState | undefined,
+): Lineage {
+  if (task) return { task, lockOwner: lockOwnerOf(context, task.taskPid) };
+  if (source) return inheritedLineage(source);
+  return { task: NO_TASK_BINDING, lockOwner: lockOwnerOf(context, NO_TASK) };
+}
+
 /** The task a context runs for, as its exec successor inherits it. */
 function taskOf(proc: KernelProcessState): TaskBinding {
   return { taskPid: proc.taskPid, parentTaskPid: proc.parentTaskPid };
@@ -1574,7 +1598,7 @@ function cloneStageFds(
   lockOwnerPid: number,
 ): ProcessFdTable {
   const options = { lockOwnerPid };
-  if (req.sourceFds === undefined) return parentFds.cloneForFork(req.childContext, options);
-  if (req.heldFds) return parentFds.cloneHeld(req.childContext, req.sourceFds, options);
-  return parentFds.cloneSelectedExact(req.childContext, req.sourceFds, options);
+  if (req.sourceFds === undefined) return parentFds.cloneForFork(options);
+  if (req.heldFds) return parentFds.cloneHeld(req.sourceFds, options);
+  return parentFds.cloneSelectedExact(req.sourceFds, options);
 }

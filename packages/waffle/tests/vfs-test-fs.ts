@@ -5,6 +5,7 @@ import {
   type FileTime,
   type ResolvedPath,
 } from "../core/filesystem.js";
+import type { TaskBinding } from "../vfs/kernel/task-binding.js";
 import { encodePathBytes, isCanonicalPath } from "../core/path-bytes.js";
 import {
   VFS_SLOT_TABLE_BYTES,
@@ -408,13 +409,15 @@ function ask<T>(message: Record<string, unknown>, transfer: Transferable[]): Pro
 /**
  * Exec staging against the test filesystem Worker, as `SharedFilesystem.stageSuccessor` does
  * against the kernel worker: the successor's lane is attached before its image connects, and the
- * returned connection is the one that image's `connect` must hand out.
+ * returned connection is the one that image's `connect` must hand out. With `task` the record is
+ * a spawned child running for that task instead, with locks of its own.
  */
 export async function stageTestVfsSuccessor(
   source: VfsIdentity,
   keptFds: readonly number[],
   cwd?: string,
   park?: SharedArrayBuffer,
+  task?: TaskBinding,
 ): Promise<{
   readonly staged: StagedSuccessor;
   readonly connection: { readonly client: VfsConnection; dispose(): void };
@@ -428,6 +431,7 @@ export async function stageTestVfsSuccessor(
       instanceId,
       sourcePid: source.pid,
       keptFds,
+      ...(task ? { task } : {}),
       laneId: identity.laneId,
       pid: identity.pid,
       sab: identity.sab,

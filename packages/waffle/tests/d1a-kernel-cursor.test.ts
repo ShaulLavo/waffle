@@ -32,6 +32,9 @@ function track<T>(value: T, dispose: (item: T) => Promise<void> | void): T {
   return value;
 }
 
+const CHILD_TASK = { taskPid: 2, parentTaskPid: 1 };
+const PEER_TASK = { taskPid: 3, parentTaskPid: 1 };
+
 async function openSharedFilePair(path: string, content: string, append = false) {
   const rootIdentity = createTestVfsIdentity();
   const parentConn = track(connectTestVfsIdentity(rootIdentity), (c) => c.dispose());
@@ -58,9 +61,15 @@ async function openSharedFilePair(path: string, content: string, append = false)
   const token = exporter.export(parentTable.get(parentFd)!, 2);
   if (!isFilesystemKernelFdToken(token)) throw new Error("expected filesystem kernel fd token");
 
-  const { staged, connection: childConn } = await stageTestVfsSuccessor(parentFs.connection, [
-    token.kernelFd,
-  ]);
+  // The child and the peer below are spawned processes with tasks of their own, so their locks
+  // conflict; an exec successor would share its source's.
+  const { staged, connection: childConn } = await stageTestVfsSuccessor(
+    parentFs.connection,
+    [token.kernelFd],
+    undefined,
+    undefined,
+    CHILD_TASK,
+  );
   track(childConn, (c) => c.dispose());
   staged.publish();
   const childFs = track(new VfsRuntimeClient(childConn.client), (fs) => fs.dispose());
@@ -211,6 +220,9 @@ test("kernel fd_lock SEEK_CUR and SEEK_END resolve atomically against live curso
   const { staged: peerStaged, connection: peerConn } = await stageTestVfsSuccessor(
     pair.parentFs.connection,
     [],
+    undefined,
+    undefined,
+    PEER_TASK,
   );
   track(peerConn, (c) => c.dispose());
   peerStaged.publish();

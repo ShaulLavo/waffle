@@ -104,12 +104,14 @@ describe("D1a-1: shared slot table, pin-word last-close scan, task lock owner, f
 
     const slotsP = makeSlotTable(16);
     const slotsQ = makeSlotTable(16);
-    const tableP = new ProcessFdTable(10, undefined, {
+    const tableP = new ProcessFdTable(undefined, {
+      lockOwnerPid: 10,
       slotTable: slotsP,
       pinRegistry,
       onLastRef,
     });
-    const tableQ = new ProcessFdTable(11, undefined, {
+    const tableQ = new ProcessFdTable(undefined, {
+      lockOwnerPid: 11,
       slotTable: slotsQ,
       pinRegistry,
       onLastRef,
@@ -246,7 +248,7 @@ describe("D1a-1: shared slot table, pin-word last-close scan, task lock owner, f
   test("I2: slot access bits reject read-only writes and rights narrowing bumps SLOT_GEN", async () => {
     const slots = makeSlotTable(16);
     const pinWords = makePinBuffer(2);
-    const table = new ProcessFdTable(20, undefined, { slotTable: slots });
+    const table = new ProcessFdTable(undefined, { lockOwnerPid: 20, slotTable: slots });
 
     // Read-only grant rejects WRITE pin immediately without polluting pinWords.
     const roOfd = new CanonicalOfd({ kind: "socket-end", endpointId: 401, datagram: false });
@@ -328,7 +330,11 @@ describe("D1a-1: shared slot table, pin-word last-close scan, task lock owner, f
 
     const parentSlots = makeSlotTable(16);
     const childSlots = makeSlotTable(16);
-    const parent = new ProcessFdTable(30, undefined, { slotTable: parentSlots, onLastRef });
+    const parent = new ProcessFdTable(undefined, {
+      lockOwnerPid: 30,
+      slotTable: parentSlots,
+      onLastRef,
+    });
 
     const ttyMaster = new CanonicalOfd({ kind: "tty", endpointId: 12, role: "master" });
     const ttySlave = new CanonicalOfd({ kind: "tty", endpointId: 13, role: "slave" });
@@ -356,7 +362,7 @@ describe("D1a-1: shared slot table, pin-word last-close scan, task lock owner, f
     expect(snapDev.endpointId).toBe(9);
 
     // Clone into a fork child sharing every endpoint.
-    const child = parent.cloneForFork(31, { slotTable: childSlots });
+    const child = parent.cloneForFork({ lockOwnerPid: 31, slotTable: childSlots });
     expect(readSharedSlot(childSlots.cells, fdMaster)?.endpointId).toBe(12);
     expect(readSharedSlot(childSlots.cells, fdSock)?.endpointId).toBe(505);
 
@@ -610,12 +616,12 @@ describe("D1a-1: shared slot table, pin-word last-close scan, task lock owner, f
       expect(() =>
         env.processTable.createProcess(
           { context: 12, task: { taskPid: 700, parentTaskPid: 0 } },
-          new ProcessFdTable(12, env.engine.locks),
+          new ProcessFdTable(env.engine.locks, { lockOwnerPid: 12 }),
         ),
       ).toThrow(VfsErrnoError);
       expect(env.processTable.getProcess(12)).toBeUndefined();
 
-      const customFds = new ProcessFdTable(13, env.engine.locks, { lockOwnerPid: 713 });
+      const customFds = new ProcessFdTable(env.engine.locks, { lockOwnerPid: 713 });
       const derivedProc = env.processTable.createProcess(
         { context: 13, task: { taskPid: 713, parentTaskPid: 0 } },
         customFds,
@@ -1015,7 +1021,10 @@ describe("D1a-1: shared slot table, pin-word last-close scan, task lock owner, f
 
       // Shared VFS O_APPEND / O_NONBLOCK updates propagate to inherited child slot tables.
       const vfsChildSlots = makeSlotTable(32);
-      const vfsChildFds = parent.fds.cloneForFork(53, { slotTable: vfsChildSlots });
+      const vfsChildFds = parent.fds.cloneForFork({
+        lockOwnerPid: 53,
+        slotTable: vfsChildSlots,
+      });
       expect(readSharedSlot(vfsChildSlots.cells, regFd)?.append).toBe(false);
       parent.fds.setStatusFlags(regFd, STATUS_FLAG_APPEND | STATUS_FLAG_NONBLOCK);
       const vfsChildSnap = readSharedSlot(vfsChildSlots.cells, regFd)!;

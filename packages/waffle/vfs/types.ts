@@ -5,13 +5,15 @@ export type MountId = string;
 export type VolumeId = string;
 export type FileIdentity = string;
 /**
- * Live kernel context, staged context, or active fork child whose retained cwd resolves relative
- * executable paths. `pid` and `forkParentPid` are filesystem context keys, never process ids.
+ * Live kernel context, staged context, or the active fork child of a parent context, whose
+ * retained cwd resolves relative executable paths. `pid` and `forkParentPid` are filesystem
+ * context keys, never process ids. A parent has at most one active fork child: the child borrows
+ * the parent's only lane, which refuses a second fork while in child mode.
  */
 export type ExecutableCwdContext =
   | { readonly pid: number }
   | { readonly contextKey: bigint }
-  | { readonly forkParentPid: number; readonly childTaskPid: number };
+  | { readonly forkParentPid: number };
 /** @public A package entry exports it because public signatures name it. */
 export type ContentVersion = string;
 /** @public A package entry exports it because public signatures name it. */
@@ -135,6 +137,10 @@ export interface MountInfo {
 }
 
 export interface CallerContext {
+  /**
+   * The caller's filesystem context key, never a process id. The owner task a context runs
+   * for lives on its kernel record (`taskPid`), for `/proc` and POSIX lock ownership only.
+   */
   readonly pid: number;
   readonly uid: number;
   readonly gid: number;

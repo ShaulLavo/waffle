@@ -204,7 +204,7 @@ test("SLOT_WORDS=5 publishes SLOT_INCARNATION and guards same-OFD dup2 replaceme
     new SharedArrayBuffer(slotTableByteLength(MAX_OPEN_FDS_PER_PROCESS)),
   );
   const pinWords = new Int32Array(new SharedArrayBuffer(16));
-  const table = new ProcessFdTable(100, undefined, { slotTable: slots });
+  const table = new ProcessFdTable(undefined, { lockOwnerPid: 100, slotTable: slots });
 
   const ofd = new CanonicalOfd({ kind: "socket-end", endpointId: 77, datagram: false });
   const origFd = table.install(ofd, { rights: ALL_SOCKET_KERNEL_RIGHTS });

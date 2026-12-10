@@ -304,7 +304,8 @@ export const AuthorityOpcode = {
   /**
    * Authority lanes only. Clone the fds of live context `arg0` that the payload lists as int32
    * values into new context `arg1`, staged under the lane's id. `arg2` packs the child's task
-   * binding `taskPid | (parentTaskPid << 32)`; 0 keeps the source's task (an exec successor). The
+   * binding `taskPid | (parentTaskPid << 32)`; 0 keeps the source's task and lock owner (an exec
+   * successor). The
    * reply payload holds the child's fds in the same order.
    */
   SPAWN_FDS: 0x100,
@@ -313,9 +314,9 @@ export const AuthorityOpcode = {
   /**
    * Authority lanes only: full context staging (snapshot all fds + ordered `posix_spawn` file
    * actions + `FD_CLOEXEC` drop + implicit preopens). `arg0` is the parent context or contextKey
-   * (`StageContextFlagBit.BY_CONTEXT_KEY`), `arg1` packs `childContext | (taskPid << 32)`, `arg2`
-   * is the task's parent, and `flags` holds `StageContextFlagBit`. A `SAME_TASK` child keeps its
-   * parent's task. Reply returns `childContextKey` in `res` and `preopenFds` in payload.
+   * (`StageContextFlagBit.BY_CONTEXT_KEY`), `arg1` is the child context, `arg2` packs its task
+   * binding as `SPAWN_FDS` does (0 for none), and `flags` holds `StageContextFlagBit`. A
+   * `SAME_TASK` child keeps its parent's task and lock owner. Reply returns `childContextKey` in `res` and `preopenFds` in payload.
    */
   STAGE_CONTEXT: 0x102,
   /**
