@@ -96,14 +96,16 @@ export async function bootstrapGuestWorker(
         new Int32ArrayConstructor(request.waits),
         () => (terminal.winner ? 1 : 0),
         {
-          registered: (registration) =>
+          registered: (registration) => {
             reflectApply(send, host, [
               {
                 kind: "wait-registered",
                 thread: request.thread,
                 registration,
               } satisfies ThreadWaitEvent,
-            ]),
+            ]);
+            return true;
+          },
           cleared: (generation) =>
             reflectApply(send, host, [
               {
@@ -112,6 +114,7 @@ export async function bootstrapGuestWorker(
                 generation,
               } satisfies ThreadWaitEvent,
             ]),
+          resumed: () => false,
         },
       );
       const imports = guestImports(request.module, {
