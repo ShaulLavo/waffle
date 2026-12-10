@@ -33,7 +33,8 @@
 //! paths, and a difference is recorded as a mismatch. A reference that runs out of fuel,
 //! overflows the stack or forks past the oracle's limit is compared up to where it stopped:
 //! the output must get as far, logging the same entries and capturing as often.
-//! `WAFFLIFY_FUZZ_CASES` and `WAFFLIFY_FUZZ_SEED` widen a local run.
+//! `WAFFLIFY_FUZZ_CASES` and `WAFFLIFY_FUZZ_SEED` widen a local run. Each takes a decimal or
+//! `0x`-prefixed hexadecimal number, the form the tally prints its seed in.
 
 #![allow(dead_code)]
 
@@ -52,7 +53,10 @@ use wasm_encoder::{
 };
 use wasmparser::{CompositeInnerType, ExternalKind, Operator, Parser, Payload};
 
-const DEFAULT_SEED: u64 = 0x5eed_f00d;
+pub const DEFAULT_SEED: u64 = 0x5eed_f00d;
+/// The variables that size and seed a run.
+pub const CASES_VAR: &str = "WAFFLIFY_FUZZ_CASES";
+pub const SEED_VAR: &str = "WAFFLIFY_FUZZ_SEED";
 const CASE_BYTES: usize = 4096;
 /// The arena sits at address 0 of the module's memory.
 pub const ARENA: i32 = 0;
@@ -113,20 +117,41 @@ pub struct Sweep {
 
 impl Sweep {
     /// `default_cases` from the default seed, unless `WAFFLIFY_FUZZ_CASES` or
-    /// `WAFFLIFY_FUZZ_SEED` says otherwise.
+    /// `WAFFLIFY_FUZZ_SEED` says otherwise. A value that is not a number fails the run.
     pub fn from_env(default_cases: u64) -> Sweep {
-        Sweep {
-            cases: env_u64("WAFFLIFY_FUZZ_CASES", default_cases),
-            seed: env_u64("WAFFLIFY_FUZZ_SEED", DEFAULT_SEED),
-        }
+        let var =
+            |name: &str| std::env::var_os(name).map(|value| value.to_string_lossy().into_owned());
+        Sweep::from_vars(default_cases, var).unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    /// [`Sweep::from_env`], reading each variable through `var`.
+    pub fn from_vars(
+        default_cases: u64,
+        var: impl Fn(&str) -> Option<String>,
+    ) -> Result<Sweep, String> {
+        Ok(Sweep {
+            cases: var_u64(&var, CASES_VAR, default_cases)?,
+            seed: var_u64(&var, SEED_VAR, DEFAULT_SEED)?,
+        })
     }
 }
 
-fn env_u64(name: &str, default: u64) -> u64 {
-    std::env::var(name)
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(default)
+/// A decimal or `0x`-prefixed hexadecimal number, or `default` when the variable is unset.
+fn var_u64(var: &impl Fn(&str) -> Option<String>, name: &str, default: u64) -> Result<u64, String> {
+    let Some(value) = var(name) else {
+        return Ok(default);
+    };
+    let trimmed = value.trim();
+    let hex = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"));
+    let parsed = match hex {
+        Some(digits) => u64::from_str_radix(digits, 16),
+        None => trimmed.parse(),
+    };
+    parsed.map_err(|error| {
+        format!("{name}={value:?} is not a decimal or 0x-prefixed hexadecimal number: {error}")
+    })
 }
 
 #[derive(Default, Debug)]

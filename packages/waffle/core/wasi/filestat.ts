@@ -1,5 +1,6 @@
 import type { FileStat } from "../filesystem.ts";
 import { NodeKinds } from "../node-kinds.js";
+import { FT_UNKNOWN } from "./preview1-flags.js";
 
 /** Preview 1 `filestat`: dev, ino, filetype, nlink, size and three times (docs/host-abi.md). */
 export const FILESTAT_BYTES = 64;
@@ -32,9 +33,6 @@ export class DataViewFilestatWriter implements FilestatWriter {
   }
 }
 
-/** Preview 1 `UNKNOWN`: the type a FIFO reports, since Preview 1 has none for it. */
-const FT_UNKNOWN = 0;
-
 function filetype(node: FileStat): number {
   if (node.kind === NodeKinds.FIFO) return FT_UNKNOWN;
   if (node.kind === NodeKinds.DIRECTORY) return 3;
@@ -42,6 +40,14 @@ function filetype(node: FileStat): number {
   if (node.kind === NodeKinds.SOCKET) return 6;
   if (node.ttyDevice !== undefined) return 2;
   return 4;
+}
+
+/**
+ * Whether a record describes a FIFO: a FIFO inode, or a descriptor-only pipe, whose stream type is
+ * the {@link FT_UNKNOWN} Preview 1 gives both.
+ */
+export function describesFifo(node: FileStat | null, streamType: number): boolean {
+  return node ? node.kind === NodeKinds.FIFO : streamType === FT_UNKNOWN;
 }
 
 /**

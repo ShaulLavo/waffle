@@ -119,6 +119,13 @@ export interface RetainedDirRef {
   readonly dirIno: InodeId;
 }
 
+/** The file an `O_TRUNC` open reached, emptied once the open is made. */
+export interface OpenTruncation {
+  readonly mount: MountNode;
+  readonly inode: InodeRecord;
+  readonly caller: CallerContext;
+}
+
 export interface WasiEngineHost {
   resolve(rawPath: Uint8Array, policy: ResolvePolicy): Promise<UnifiedResolveResult>;
   openUnder(rawPath: Uint8Array, options: OpenOptions, policy: ResolvePolicy): Promise<VfsOpenFile>;
@@ -139,6 +146,8 @@ export interface WasiEngineHost {
   ): VfsOpenFile;
   emitMutation(event: MutationWatchEvent): void;
   runMutation<T>(fn: () => Promise<T>): Promise<T>;
+  /** Empty the file an `O_TRUNC` open reached; a failure closes `file` and throws. */
+  truncateOpened(file: VfsOpenFile, target: OpenTruncation): Promise<VfsOpenFile>;
   openParentRoot(
     rawPath: Uint8Array,
     caller: CallerContext,
@@ -725,10 +734,12 @@ export function validateOpenTarget(params: {
     params.inode.kind === NodeKinds.DEVICE || params.inode.kind === NodeKinds.FIFO
       ? { ...params.mountFlags, readOnly: false }
       : params.mountFlags;
+  // As Linux's build_open_flags, O_TRUNC asks for write permission whatever the access mode.
+  const truncateMask = params.options.truncate ? ACCESS_WRITE : 0;
   checkInodeAccess(
     params.caller,
     params.inode,
-    accessMaskFor(params.options.access),
+    accessMaskFor(params.options.access) | truncateMask,
     effectiveFlags,
   );
   if (params.inode.kind === NodeKinds.DEVICE && isTtyDeviceId(params.inode.deviceId)) {
