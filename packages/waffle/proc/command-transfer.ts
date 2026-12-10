@@ -23,6 +23,7 @@ import { describeStartError } from "./start-diagnostic.js";
 const HEADER_BYTES = 24;
 const DIAGNOSTIC_BYTES = 1024;
 const EXEC_WORDS_OFFSET = HEADER_BYTES + DIAGNOSTIC_BYTES;
+const HEADER_WORDS = HEADER_BYTES / Int32ArrayConstructor.BYTES_PER_ELEMENT;
 
 interface TransferSource extends DirectoryHandle {
   readonly commandTransfer?: SharedArrayBuffer;
@@ -30,15 +31,18 @@ interface TransferSource extends DirectoryHandle {
 }
 
 export function commandTransferBytes(directory: SharedArrayBuffer): number {
-  return EXEC_WORDS_OFFSET + directoryCapacity(directory) * 8;
+  return (
+    EXEC_WORDS_OFFSET + directoryCapacity(directory) * BigInt64ArrayConstructor.BYTES_PER_ELEMENT
+  );
 }
 
 /** One incarnation-tagged handoff per process slot, allocated only for a command root. */
 export function commandExecTransfer(source: TransferSource): TaggedCells | undefined {
   const buffer = source.commandTransfer;
   if (!buffer) return;
+  const offset = EXEC_WORDS_OFFSET + source.slot * BigInt64ArrayConstructor.BYTES_PER_ELEMENT;
   return new TaggedCells(
-    new BigInt64ArrayConstructor(buffer, EXEC_WORDS_OFFSET + source.slot * 8, 1),
+    new BigInt64ArrayConstructor(buffer, offset, 1),
     source.pid,
     directoryProcessValidity(source),
   );
@@ -69,7 +73,7 @@ export function recordCommandTransferFailure(
 ): void {
   const buffer = source.commandTransfer;
   if (!buffer) return;
-  const words = new Int32ArrayConstructor(buffer, 0, HEADER_BYTES / 4);
+  const words = new Int32ArrayConstructor(buffer, 0, HEADER_WORDS);
   if (
     atomicsCompareExchange(
       words,
@@ -101,7 +105,7 @@ export function commandTransferFailed(buffer: SharedArrayBuffer | undefined): bo
 }
 
 export function readCommandTransferFailure(buffer: SharedArrayBuffer) {
-  const words = new Int32ArrayConstructor(buffer, 0, HEADER_BYTES / 4);
+  const words = new Int32ArrayConstructor(buffer, 0, HEADER_WORDS);
   const operation = atomicsLoad(words, TransferWord.OPERATION);
   if (operation <= TransferOperation.NONE) return;
   const pid = atomicsLoad(words, TransferWord.PID);
