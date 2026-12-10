@@ -1576,7 +1576,11 @@ const LICENSE_TAG = /@license\b[ \t]*([^\r\n]*)/g;
  * text, such as `@license React v17.0.2`, is a notice.
  */
 export function licenseMarkers(path: string, text: string): string[] {
-  return scriptComments(path, text).flatMap((comment) => {
+  return commentMarkers(path, scriptComments(path, text));
+}
+
+function commentMarkers(path: string, comments: readonly string[]): string[] {
+  return comments.flatMap((comment) => {
     const declared = Array.from(comment.matchAll(SPDX_TAG), (match) => {
       const value = match[1]!.trim();
       const expression = spdxExpression(value);
@@ -1596,32 +1600,100 @@ export interface EmbeddedLicenseMarker {
 }
 
 /**
+ * Files a package ships under a script extension that are templates, not scripts, so they do not
+ * parse: each packed path with the SHA-256 of the exact bytes it was reviewed at, from the
+ * `scriptTemplates` list in the package's `package-artifacts.json`.
+ */
+export type ScriptTemplates = ReadonlyMap<string, string>;
+
+const NO_SCRIPT_TEMPLATES: ScriptTemplates = new Map();
+const SHA256_HEX = /^[0-9a-f]{64}$/;
+
+/** The `scriptTemplates` pins in `package-artifacts.json` under `sourceRoot`, if any. */
+export function readScriptTemplates(sourceRoot: string, packageName: string): ScriptTemplates {
+  const recipe = readJsonIfExists(resolve(sourceRoot, "package-artifacts.json"));
+  const list = recipe?.scriptTemplates;
+  if (list === undefined) return NO_SCRIPT_TEMPLATES;
+  assert.ok(Array.isArray(list), `${packageName}: scriptTemplates must be a list`);
+  const templates = new Map<string, string>();
+  for (const item of list) {
+    assert.ok(
+      isRecord(item) &&
+        typeof item.path === "string" &&
+        SCRIPT_FILE.test(item.path) &&
+        posix.normalize(item.path) === item.path &&
+        !item.path.startsWith("../") &&
+        !item.path.split("/").includes("node_modules") &&
+        !posix.isAbsolute(item.path) &&
+        typeof item.sha256 === "string" &&
+        SHA256_HEX.test(item.sha256) &&
+        Object.keys(item).length === 2,
+      `${packageName}: invalid scriptTemplates entry ${JSON.stringify(item)}`,
+    );
+    assert.ok(!templates.has(item.path), `${packageName}: duplicate script template ${item.path}`);
+    templates.set(item.path, item.sha256);
+  }
+  return templates;
+}
+
+/**
  * The licence markers in every script a package ships. A bundle or an upstream file can carry
  * code copied from a project its manifest never names, such as isomorphic-git's copy of ZenFS's
- * `path.join`; the markers are what such code keeps.
+ * `path.join`; the markers are what such code keeps. A pinned script template is read as plain
+ * text, whole, only while its bytes match the pin; every other script must parse. A pin whose file
+ * the package does not ship is refused.
  */
-export function embeddedLicenseMarkers(packedRoot: string, rel = ""): EmbeddedLicenseMarker[] {
+export function embeddedLicenseMarkers(
+  packedRoot: string,
+  templates: ScriptTemplates = NO_SCRIPT_TEMPLATES,
+): EmbeddedLicenseMarker[] {
+  const missing = Array.from(templates.keys()).filter(
+    (path) => lstatIfExists(resolve(packedRoot, path))?.isFile() !== true,
+  );
+  assert.equal(missing.length, 0, `Pinned script templates not in the package: ${missing.join(", ")}`);
+  return packedScriptMarkers(packedRoot, "", templates);
+}
+
+function packedScriptMarkers(
+  packedRoot: string,
+  rel: string,
+  templates: ScriptTemplates,
+): EmbeddedLicenseMarker[] {
   const directory = rel ? resolve(packedRoot, rel) : packedRoot;
   return readdirSync(directory, { withFileTypes: true })
     .toSorted((a, b) => (a.name < b.name ? -1 : 1))
     .flatMap((entry) => {
       const path = rel ? `${rel}/${entry.name}` : entry.name;
       if (entry.isDirectory() && entry.name !== "node_modules")
-        return embeddedLicenseMarkers(packedRoot, path);
+        return packedScriptMarkers(packedRoot, path, templates);
       if (!entry.isFile() || !SCRIPT_FILE.test(entry.name)) return [];
-      const text = readFileSync(resolve(packedRoot, path), "utf8");
-      return Array.from(licenseMarkers(path, text), (expression) => ({ path, expression }));
+      const bytes = readFileSync(resolve(packedRoot, path));
+      const expressions = templates.has(path)
+        ? templateMarkers(path, bytes, templates.get(path)!)
+        : licenseMarkers(path, bytes.toString("utf8"));
+      return Array.from(expressions, (expression) => ({ path, expression }));
     });
+}
+
+function templateMarkers(path: string, bytes: Buffer, pinned: string): string[] {
+  const actual = sha256(bytes);
+  assert.equal(
+    actual,
+    pinned,
+    `${path} is pinned as a script template at sha256 ${pinned}, but its bytes have sha256 ${actual}`,
+  );
+  return commentMarkers(path, [bytes.toString("utf8")]);
 }
 
 /** Refuse a shipped script that embeds code under a licence no closure component declares. */
 function assertEmbeddedLicensesDeclared(
-  packedRoot: string,
+  options: CollectSpdxOptions,
   branches: readonly string[],
-  packageName: string,
 ): void {
+  const { packageName, packedRoot } = options;
   const declared = new Set(branches);
-  for (const marker of embeddedLicenseMarkers(packedRoot)) {
+  const templates = readScriptTemplates(options.sourceRoot, packageName);
+  for (const marker of embeddedLicenseMarkers(packedRoot, templates)) {
     const context = `${packageName}: ${marker.path} embeds code marked ${marker.expression}`;
     const evaluation = evaluateSpdxExpression(marker.expression, "copyleft-opt-in", context);
     const missing = evaluation.selectedBranches.filter((branch) => !declared.has(branch));
@@ -1690,7 +1762,7 @@ export function collectPackageSpdxClosure(options: CollectSpdxOptions): PackageS
     : "permissive";
   assertCategoryPermitted(category, policy, options.packageName);
   assertGpl2OnlyCompatible(components, options.packageName);
-  assertEmbeddedLicensesDeclared(options.packedRoot, allBranches, options.packageName);
+  assertEmbeddedLicensesDeclared(options, allBranches);
   if (options.inBaseClosure) {
     assert.equal(
       category,

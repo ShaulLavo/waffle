@@ -16,6 +16,7 @@ import {
   collectPackageSpdxClosure,
   embeddedLicenseMarkers,
   licenseMarkers,
+  readScriptTemplates,
   resolvePackageLicensePolicy,
   verifyPackedSpdxClosure,
 } from "./program-license-closure.ts";
@@ -463,6 +464,88 @@ describe("artifact-level SPDX license closure", () => {
       "/*! @license React-17.0.2 */\nexport const x = 1;\n",
     ])
       expect(collectScript(text).effectiveSpdx).toBe("GPL-2.0-only");
+  });
+
+  test("a script template is read as text only at its pinned sha256, and other unparseable scripts are refused", () => {
+    const root = resolve(scratch, "script-template");
+    const source = resolve(scratch, "script-template-source");
+    mkdirSync(resolve(root, "assets"), { recursive: true });
+    mkdirSync(source, { recursive: true });
+    cpSync(resolve(repository, "packages/git/LICENSE"), resolve(root, "LICENSE"));
+    const path = "assets/flamegraph.js";
+    const template = "// SPDX-License-Identifier: GPL-2.0-only\nconst EMBEDDED_DATA = {{FLAMEGRAPH_DATA}};\n";
+    writeFileSync(resolve(root, path), template);
+    const pin = (templates: unknown) =>
+      writeFileSync(
+        resolve(source, "package-artifacts.json"),
+        JSON.stringify({ files: [], ...(templates === undefined ? {} : { scriptTemplates: templates }) }),
+      );
+    const collect = () =>
+      collectPackageSpdxClosure({
+        repoRoot: root,
+        packageName: "@waffle-os/script-template",
+        packageDirectory: "script-template",
+        sourceRoot: source,
+        packedRoot: root,
+        manifest: { name: "@waffle-os/script-template", version: "0.0.0", license: "GPL-2.0-only" },
+        artifacts: [],
+        inBaseClosure: false,
+        allowCopyleftFamilies: new Set(["script-template"]),
+      });
+
+    // Unpinned, the template is a script that does not parse.
+    pin(undefined);
+    expect(() => collect()).toThrow(/assets\/flamegraph\.js does not parse, so its licence comments cannot be read/);
+
+    // Pinned at its exact bytes, its whole text is read for markers, which the closure must declare.
+    pin([{ path, sha256: sha256(Buffer.from(template)) }]);
+    expect(collect().effectiveSpdx).toBe("GPL-2.0-only");
+    expect(embeddedLicenseMarkers(root, readScriptTemplates(source, "t"))).toEqual([
+      { path, expression: "GPL-2.0-only" },
+    ]);
+    writeFileSync(resolve(root, path), template.replace("GPL-2.0-only", "MIT"));
+    const changed = sha256(Buffer.from(template.replace("GPL-2.0-only", "MIT")));
+    pin([{ path, sha256: changed }]);
+    expect(() => collect()).toThrow(/assets\/flamegraph\.js embeds code marked MIT, and no closure component declares MIT/);
+    writeFileSync(resolve(root, path), template);
+
+    // Pinned at other bytes, it is refused.
+    pin([{ path, sha256: changed }]);
+    expect(() => collect()).toThrow(
+      new RegExp(`assets/flamegraph\\.js is pinned as a script template at sha256 ${changed}, but its bytes have sha256 ${sha256(Buffer.from(template))}`),
+    );
+
+    // A pin only covers its own path: another unparseable script is still refused.
+    pin([{ path, sha256: sha256(Buffer.from(template)) }]);
+    writeFileSync(resolve(root, "assets/other.js"), "export const = ;\n");
+    expect(() => collect()).toThrow(/assets\/other\.js does not parse/);
+    rmSync(resolve(root, "assets/other.js"));
+
+    // A pin for a file the package does not ship, and malformed entries, are refused.
+    pin([{ path: "assets/missing.js", sha256: changed }]);
+    expect(() => collect()).toThrow(/Pinned script templates not in the package: assets\/missing\.js/);
+    for (const entry of [
+      { path: "../flamegraph.js", sha256: changed },
+      { path: "assets/flamegraph.html", sha256: changed },
+      { path: "node_modules/x/flamegraph.js", sha256: changed },
+      { path, sha256: "ABC" },
+      { path, sha256: changed, note: "extra" },
+    ]) {
+      pin([entry]);
+      expect(() => collect()).toThrow(/invalid scriptTemplates entry/);
+    }
+    pin([{ path, sha256: changed }, { path, sha256: changed }]);
+    expect(() => collect()).toThrow(/duplicate script template assets\/flamegraph\.js/);
+  });
+
+  test("Python pins the CPython flamegraph template at its upstream bytes", () => {
+    const templates = readScriptTemplates(resolve(repository, "packages/python"), "@waffle-os/python");
+    expect(Array.from(templates)).toEqual([
+      [
+        "assets/python-files/Lib/profiling/sampling/_flamegraph_assets/flamegraph.js",
+        "9b39e61bfeadb6e4f9132c6dedb3b6f62f421821dc98261079ca6942f7649995",
+      ],
+    ]);
   });
 
   test("real jq package resolves upstream license by exact SHA-256, permits ICU, and includes bundled oniguruma", () => {

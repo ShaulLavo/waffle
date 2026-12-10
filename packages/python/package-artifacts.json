@@ -8,5 +8,11 @@
     "assets/python-build.json",
     "assets/python-program.json"
   ],
-  "payloadManifest": "assets/python-stdlib.json"
+  "payloadManifest": "assets/python-stdlib.json",
+  "scriptTemplates": [
+    {
+      "path": "assets/python-files/Lib/profiling/sampling/_flamegraph_assets/flamegraph.js",
+      "sha256": "9b39e61bfeadb6e4f9132c6dedb3b6f62f421821dc98261079ca6942f7649995"
+    }
+  ]
 }
