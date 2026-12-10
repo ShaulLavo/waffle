@@ -83,7 +83,7 @@ export const defaultSteps: readonly QualityStep[] = [
   { gate: "dupes", command: ["bun", "run", "duplicates"], standardsNative: true },
   {
     gate: "quality-probes",
-    command: ["bun", "tooling/quality-probes.ts"],
+    command: ["bun", "tooling/quality-probes/run.ts"],
     standardsNative: false,
     isolateReportDir: true,
     exclusive: true,
