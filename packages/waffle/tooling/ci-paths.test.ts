@@ -1569,17 +1569,21 @@ test("wafflify builds and tests its native and wasm32 forms in one path-filtered
     "crates/wafflify/src/lib.rs",
     "crates/wafflify/tests/admit.rs",
     "crates/wafflify-cli/src/main.rs",
-    "Cargo.toml",
-    "Cargo.lock",
+    "crates/Cargo.toml",
+    "crates/Cargo.lock",
     "rust-toolchain.toml",
   ])
     expect(selected("wafflify", path), path).toBe(true);
-  for (const path of ["docs/concepts.md", "packages/waffle/proc/index.ts"])
+  // The tool is its own Cargo workspace, so the program workspace's manifests don't select it.
+  for (const path of ["docs/concepts.md", "packages/waffle/proc/index.ts", "Cargo.toml", "Cargo.lock"])
     expect(selected("wafflify", path), path).toBe(false);
   const toolchain = wafflifySteps.find((step) => step.uses === "dtolnay/rust-toolchain@stable");
   expect(record(toolchain?.with).targets).toBe("wasm32-unknown-unknown");
+  const cargoStep = wafflifySteps.find((step) => String(step.run ?? "").includes("cargo test"));
+  expect(cargoStep?.["working-directory"]).toBe("crates");
   const commands = wafflifySteps.map((step) => String(step.run ?? "")).join("\n");
   for (const command of [
+    "cargo fmt --all -- --check",
     "cargo clippy --locked -p wafflify -p wafflify-cli --all-targets -- -D warnings",
     "cargo test --locked -p wafflify -p wafflify-cli",
     "cargo build --locked --release -p wafflify --target wasm32-unknown-unknown",

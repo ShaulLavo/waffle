@@ -217,7 +217,7 @@ the original monotonic deadline. Handshakes have ten-second hang caps; the whole
 has a two-minute supervisor. It runs once in the serial portion of the CI runtime job. Playwright WebKit is
 engine coverage, not native Safari qualification.
 
-`cargo test -p wafflify -p wafflify-cli` tests the WebAssembly tool, and `cargo build -p wafflify --target wasm32-unknown-unknown` builds its Wasm form. `cargo run -p wafflify-cli -- report <module.wasm> --json --leaf <module.name>` prints a module's fork admission, closure and projected transform cost. `cargo run -p wafflify-cli -- abi --json` prints the fork continuation ABI constants.
+The WebAssembly tool is its own Cargo workspace in `crates/`, separate from the program workspace at the root. From `crates/`, `cargo test` tests it, and `cargo build -p wafflify --target wasm32-unknown-unknown` builds its Wasm form. `cargo run -p wafflify-cli -- report <module.wasm> --json --leaf <module.name>` prints a module's fork admission, closure and projected transform cost. `cargo run -p wafflify-cli -- abi --json` prints the fork continuation ABI constants.
 
 The libc suite builds guest binaries with a pinned wasi-sdk and runs them under Wasmtime. See [Guest libc](wasi-libc.md) for its requirements. `bun run test:libc` runs it.
 

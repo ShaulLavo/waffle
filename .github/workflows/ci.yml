@@ -928,11 +928,8 @@ jobs:
               - "packages/waffle/tests/fixtures/node-worker-scope-entry.ts"
             wafflify:
               - ".github/workflows/ci.yml"
-              - "Cargo.toml"
-              - "Cargo.lock"
               - "rust-toolchain.toml"
-              - "crates/wafflify/**"
-              - "crates/wafflify-cli/**"
+              - "crates/**"
             git_browser:
               - ".github/workflows/ci.yml"
               - "packages/git/package.json"
@@ -3109,9 +3106,9 @@ jobs:
           path: |
             ~/.rustup/toolchains
             ~/.cargo/registry
-            target
-          key: ${{ runner.os }}-${{ runner.arch }}-wafflify-rust-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ hashFiles('crates/wafflify/**', 'crates/wafflify-cli/**') }}
-          restore-keys: ${{ runner.os }}-${{ runner.arch }}-wafflify-rust-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
+            crates/target
+          key: ${{ runner.os }}-${{ runner.arch }}-wafflify-rust-${{ hashFiles('crates/Cargo.lock', 'rust-toolchain.toml') }}-${{ hashFiles('crates/wafflify/**', 'crates/wafflify-cli/**') }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-wafflify-rust-${{ hashFiles('crates/Cargo.lock', 'rust-toolchain.toml') }}-
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.98.1
@@ -3119,8 +3116,9 @@ jobs:
           components: clippy,rustfmt
       # One job builds and tests both forms: the native CLI and the wasm32-unknown-unknown core.
       - name: Format, lint and test wafflify natively and for wasm32-unknown-unknown
+        working-directory: crates
         run: |
-          cargo fmt -p wafflify -p wafflify-cli -- --check
+          cargo fmt --all -- --check
           cargo clippy --locked -p wafflify -p wafflify-cli --all-targets -- -D warnings
           cargo test --locked -p wafflify -p wafflify-cli
           cargo clippy --locked -p wafflify --target wasm32-unknown-unknown -- -D warnings
