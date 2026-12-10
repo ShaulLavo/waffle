@@ -26,6 +26,8 @@ const gpuRunner = "tests/gpu-browser-runner.ts";
 const asyncGpuRunner = "tests/gpu-async-browser-runner.ts";
 const reporterControls = "tests/page-runner/browser-controls-runner.ts";
 const storageRunner = "testing/storage-browser-runner.ts";
+/** Takes one engine per run. */
+const operationDiagnosticsRunner = "tests/operation-diagnostics-browser-runner.ts";
 const runners = [
   "tests/process-recycling-browser-runner.ts",
   storageRunner,
@@ -47,12 +49,14 @@ const runners = [
   "tests/interrupt-symbols-browser-runner.ts",
   "tests/process-groups-browser-runner.ts",
   "tests/tty-browser-runner.ts",
+  operationDiagnosticsRunner,
   gpuRunner,
 ];
 const splitEngines = new Set([
   "tests/process-recycling-browser-runner.ts",
   storageRunner,
   "tests/running-member-reuse-browser-runner.ts",
+  operationDiagnosticsRunner,
   gpuRunner,
 ]);
 const fixedStoragePort = Number(process.env.STORAGE_TEST_PORT ?? 0) !== 0;
