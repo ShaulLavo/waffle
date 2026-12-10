@@ -3,7 +3,8 @@
 // relay denies it. getaddrinfo(<name>) then resolves through the kernel forwarder and the relay's
 // DNS route, which teaches the process's record that <name> answers <address>. The next datagrams
 // carry that name, the relay admits the address, and the echo returns them, the largest IPv4
-// payload included. The first datagram the socket receives must be the named one.
+// payload included. One byte more fails with EMSGSIZE at the sendto, as on Linux, and never
+// reaches the relay. The first datagram the socket receives must be the named one.
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
@@ -24,7 +25,7 @@ enum {
   REPLY_TIMEOUT_SECONDS = 10,
 };
 
-static unsigned char sent[MAX_PAYLOAD];
+static unsigned char sent[MAX_PAYLOAD + 1];
 static unsigned char got[MAX_PAYLOAD + 1];
 
 static void fail(const char *msg, int line) {
@@ -89,6 +90,8 @@ int main(int argc, char **argv) {
 
   for (size_t i = 0; i < MAX_PAYLOAD; i++)
     sent[i] = (unsigned char)(i % PATTERN);
+  CHECK(sendto(fd, sent, MAX_PAYLOAD + 1, 0, (const struct sockaddr *)&peer, sizeof peer) == -1 &&
+        errno == EMSGSIZE);
   send_to(fd, &peer, sent, MAX_PAYLOAD);
   CHECK(receive_from(fd, &peer) == MAX_PAYLOAD && memcmp(got, sent, MAX_PAYLOAD) == 0);
   CHECK(close(fd) == 0);

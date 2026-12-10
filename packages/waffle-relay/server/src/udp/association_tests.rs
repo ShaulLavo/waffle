@@ -18,7 +18,7 @@ use crate::destination::Target;
 use crate::policy::{DestinationEntry, Limits};
 use crate::resolver::{Answer, Family as DnsFamily};
 use crate::token::{self, TokenKey};
-use crate::udp::wire::MAX_INBOUND_HEADER;
+use crate::udp::wire::{MAX_INBOUND_HEADER, MAX_PAYLOAD_BYTES};
 use crate::websocket::{self, Route};
 
 const SECRET: [u8; 32] = [9; 32];
@@ -291,6 +291,29 @@ async fn settle(client: &mut Client) {
     assert!(matches!(answer, Message::Pong(_)), "unexpected {answer:?}");
 }
 
+/// Runs an association on `world` until it ends, after sending `message`, without closing it.
+async fn run_until_end(world: &World, session: &Session, message: Message) -> End {
+    let (server, mut client) = pipe().await;
+    let now_ms = || 0;
+    let cx = Context {
+        policy: &world.policy,
+        admissions: &world.admissions,
+        resolver: &world.resolver,
+        now_ms: &now_ms,
+        shutdown: &world.shutdown,
+    };
+    let tallies = Tallies {
+        local: &world.local,
+        total: &world.total,
+    };
+    let running = run(server, &cx, session, &world.socket, tallies);
+    let sending = async {
+        let _ = client.send(message).await;
+    };
+    let ((end, _), ()) = tokio::join!(running, sending);
+    end
+}
+
 /// The next inbound frame the client receives.
 async fn next_binary(client: &mut Client) -> Bytes {
     loop {
@@ -560,24 +583,7 @@ async fn a_message_over_the_cap_is_a_protocol_close() {
         .into_data()
         .to_vec();
     over.resize(wire::MAX_MESSAGE_BYTES + 1, 0);
-    let (server, mut client) = pipe().await;
-    let now_ms = || 0;
-    let cx = Context {
-        policy: &world.policy,
-        admissions: &world.admissions,
-        resolver: &world.resolver,
-        now_ms: &now_ms,
-        shutdown: &world.shutdown,
-    };
-    let tallies = Tallies {
-        local: &world.local,
-        total: &world.total,
-    };
-    let running = run(server, &cx, &session, &world.socket, tallies);
-    let sending = async {
-        let _ = client.send(Message::binary(over)).await;
-    };
-    let ((end, _), ()) = tokio::join!(running, sending);
+    let end = run_until_end(&world, &session, Message::binary(over)).await;
     assert_eq!(end, PROTOCOL);
     assert_eq!(close_code(end), Some(CloseCode::Policy));
 }
@@ -586,25 +592,42 @@ async fn a_message_over_the_cap_is_a_protocol_close() {
 async fn a_v4_association_cannot_address_an_ipv6_peer() {
     let world = World::plain();
     let session = session(default_claims(), Family::V4, Duration::from_secs(600));
-    let (server, mut client) = pipe().await;
-    let now_ms = || 0;
-    let cx = Context {
-        policy: &world.policy,
-        admissions: &world.admissions,
-        resolver: &world.resolver,
-        now_ms: &now_ms,
-        shutdown: &world.shutdown,
-    };
-    let tallies = Tallies {
-        local: &world.local,
-        total: &world.total,
-    };
-    let running = run(server, &cx, &session, &world.socket, tallies);
-    let sending = async {
-        client.send(datagram(V6, DNS, &[], b"x")).await.unwrap();
-    };
-    let ((end, _), ()) = tokio::join!(running, sending);
+    let end = run_until_end(&world, &session, datagram(V6, DNS, &[], b"x")).await;
     assert_eq!(end, PROTOCOL);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_payload_over_the_peer_familys_maximum_is_a_protocol_close() {
+    let world = World::plain();
+    let largest = vec![0; wire::MAX_IPV4_PAYLOAD_BYTES];
+    let over = vec![0; wire::MAX_IPV4_PAYLOAD_BYTES + 1];
+    let v4 = session(default_claims(), Family::V4, Duration::from_secs(600));
+    let w = &world;
+    world
+        .run(&v4, |mut client| async move {
+            send_and_settle(&mut client, datagram(GRANTED, DNS, &[], &largest)).await;
+            // No IPv4 peer can send more either; such a datagram is never framed.
+            w.peers.send((peer(GRANTED, DNS), over.clone())).unwrap();
+            w.peers.send((peer(GRANTED, DNS), b"one".to_vec())).unwrap();
+            let frame = next_binary(&mut client).await;
+            assert_eq!(&frame[..], &[0, 4, 0, 53, 8, 8, 8, 8, b'o', b'n', b'e']);
+            client
+        })
+        .await;
+    // One byte more can never leave an IPv4 socket, so it is refused before any rate, admission
+    // or send, mapped or not.
+    let over = vec![0; wire::MAX_IPV4_PAYLOAD_BYTES + 1];
+    let v6 = session(default_claims(), Family::V6, Duration::from_secs(600));
+    for (session, to) in [(&v4, GRANTED), (&v6, "::ffff:8.8.8.8")] {
+        let end = run_until_end(&world, session, datagram(to, DNS, &[], &over)).await;
+        assert_eq!(end, PROTOCOL, "{to}");
+    }
+    assert_eq!(
+        world.socket.sent(),
+        vec![(peer(GRANTED, DNS), wire::MAX_IPV4_PAYLOAD_BYTES)]
+    );
+    let tally = world.tally();
+    assert_eq!((tally.sent, tally.send_failed, tally.denied), (1, 0, 0));
 }
 
 #[tokio::test(start_paused = true)]
@@ -712,25 +735,8 @@ async fn datagrams_share_the_subject_rate() {
 async fn a_name_that_is_not_canonical_is_a_protocol_close() {
     let world = World::plain();
     let session = session(default_claims(), Family::V4, Duration::from_secs(600));
-    let (server, mut client) = pipe().await;
-    let now_ms = || 0;
-    let cx = Context {
-        policy: &world.policy,
-        admissions: &world.admissions,
-        resolver: &world.resolver,
-        now_ms: &now_ms,
-        shutdown: &world.shutdown,
-    };
-    let tallies = Tallies {
-        local: &world.local,
-        total: &world.total,
-    };
-    let running = run(server, &cx, &session, &world.socket, tallies);
-    let sending = async {
-        let message = datagram(NAMED_PEER, DNS, &["DNS.example"], b"x");
-        client.send(message).await.unwrap();
-    };
-    let ((end, _), ()) = tokio::join!(running, sending);
+    let message = datagram(NAMED_PEER, DNS, &["DNS.example"], b"x");
+    let end = run_until_end(&world, &session, message).await;
     assert_eq!(end, PROTOCOL);
 }
 

@@ -11,7 +11,8 @@
 //!   then the payload.
 //!
 //! A payload is 0 to [`MAX_PAYLOAD_BYTES`] bytes, so one message is at most
-//! [`MAX_MESSAGE_BYTES`].
+//! [`MAX_MESSAGE_BYTES`]. A datagram to or from an IPv4 peer, an IPv4-mapped one included, carries
+//! at most [`MAX_IPV4_PAYLOAD_BYTES`].
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
@@ -24,6 +25,8 @@ use crate::protocol::{MAX_PIN_NAMES, Malformed, Violation};
 pub const UDP_PATH: &str = "/v1/udp";
 /// The largest UDP payload: an IPv6 datagram's 65,535-byte length less its 8-byte header.
 pub const MAX_PAYLOAD_BYTES: usize = 65_527;
+/// IPv4's 65,535-byte total length also counts its 20-byte header, leaving 65,507 bytes.
+pub const MAX_IPV4_PAYLOAD_BYTES: usize = 65_507;
 /// The longest name in an outbound frame: one hostname without its trailing dot.
 pub const MAX_NAME_BYTES: usize = 253;
 /// The datagram frame type, the only one in either direction.
@@ -40,6 +43,16 @@ pub const MAX_OUTBOUND_HEADER: usize =
 pub const MAX_INBOUND_HEADER: usize = 1 + 1 + 2 + V6_BYTES;
 /// The route's message cap: the largest payload behind the largest outbound header, 66,056 bytes.
 pub const MAX_MESSAGE_BYTES: usize = MAX_PAYLOAD_BYTES + MAX_OUTBOUND_HEADER;
+
+/// The largest payload a datagram to or from `peer` can carry. An IPv4-mapped peer is IPv4 on the
+/// wire, so it gets the IPv4 limit.
+pub fn max_payload(peer: IpAddr) -> usize {
+    if peer.to_canonical().is_ipv4() {
+        MAX_IPV4_PAYLOAD_BYTES
+    } else {
+        MAX_PAYLOAD_BYTES
+    }
+}
 
 /// The address family of an association. A v6 association also reaches IPv4 peers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,8 +125,9 @@ pub struct Outbound<'a> {
 }
 
 /// Decodes one outbound message. Anything else is a protocol violation: another type, port 0, an
-/// unknown family, a short address, more than two names, an empty, overlong or non-UTF-8 name, or
-/// a message over [`MAX_MESSAGE_BYTES`].
+/// unknown family, a short address, more than two names, an empty, overlong or non-UTF-8 name, a
+/// payload over the peer's [`max_payload`], or a message over [`MAX_MESSAGE_BYTES`]. The socket
+/// could never send such a payload, so it is refused before it spends rate or admission budget.
 pub fn parse_outbound(message: &[u8]) -> Result<Outbound<'_>, Violation> {
     if message.len() > MAX_MESSAGE_BYTES {
         return Err(Violation);
@@ -136,7 +150,7 @@ pub fn parse_outbound(message: &[u8]) -> Result<Outbound<'_>, Violation> {
         .map(|_| reader.name())
         .collect::<Result<Vec<_>, _>>()?;
     let payload = reader.0;
-    if payload.len() > MAX_PAYLOAD_BYTES {
+    if payload.len() > max_payload(address) {
         return Err(Violation);
     }
     Ok(Outbound {
@@ -296,6 +310,29 @@ mod tests {
         let mut over = message.clone();
         over.push(0);
         assert_eq!(parse_outbound(&over), Err(Violation));
+    }
+
+    #[test]
+    fn an_ipv4_peer_carries_at_most_the_ipv4_payload() {
+        let largest = vec![7; MAX_IPV4_PAYLOAD_BYTES];
+        let over = vec![7; MAX_IPV4_PAYLOAD_BYTES + 1];
+        let mapped = Ipv4Addr::new(8, 8, 8, 8).to_ipv6_mapped().octets();
+        let v4 = outbound(53, FAMILY_V4, &[8, 8, 8, 8], &[], &largest);
+        assert_eq!(
+            parse_outbound(&v4).unwrap().payload.len(),
+            MAX_IPV4_PAYLOAD_BYTES
+        );
+        let v6 = outbound(53, FAMILY_V6, &[0x20; 16], &[], &over);
+        assert_eq!(
+            parse_outbound(&v6).unwrap().payload.len(),
+            MAX_IPV4_PAYLOAD_BYTES + 1
+        );
+        for bad in [
+            outbound(53, FAMILY_V4, &[8, 8, 8, 8], &[], &over),
+            outbound(53, FAMILY_V6, &mapped, &[], &over),
+        ] {
+            assert_eq!(parse_outbound(&bad), Err(Violation));
+        }
     }
 
     #[test]
