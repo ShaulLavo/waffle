@@ -33,6 +33,7 @@ import {
 import { RuntimeDescriptorCase } from "./threads-runtime-fd-browser.js";
 import { poisonMessageChannel } from "./fixtures/poison-message-channel.js";
 import { announcePipe } from "./owner-page-helpers.js";
+import { publishHostSpawn } from "../proc/owner/host-spawn.js";
 export type { RuntimeThreadCase } from "./threads-runtime-cases.js";
 
 /** A pipe read returns at most one writer's record, so read until the pipe has nothing queued. */
@@ -459,7 +460,7 @@ export async function runThreadsRuntime(
     const inputWriter = input.retain(root.pid, "write");
     announcePipe(service, root.pid, inputReader);
     descriptors.openAt(0, inputReader, RIGHTS_ALL, RIGHTS_ALL);
-    const sibling = await client.spawnAsync(root.pid, {
+    const sibling = await publishHostSpawn(client, root.pid, {
       executable: "/bin/survivor",
       argv: ["survivor"],
       env: {},
@@ -485,7 +486,7 @@ export async function runThreadsRuntime(
     );
     const threadDescriptors = await prepareThreadDescriptors(root.pid);
     announcePipe(service, root.pid, threadDescriptors.writer);
-    const pid = await client.spawnAsync(root.pid, {
+    const pid = await publishHostSpawn(client, root.pid, {
       executable: "/bin/threads",
       argv: ["threads", selected],
       env: {},

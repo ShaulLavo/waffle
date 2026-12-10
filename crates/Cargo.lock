@@ -848,6 +848,7 @@ version = "0.0.0"
 dependencies = [
  "serde_json",
  "wafflify",
+ "wat",
 ]
 
 [[package]]

@@ -37,6 +37,7 @@ import {
   useGlobalWorkerRestore,
 } from "./helpers/test-worker.js";
 import { SignalClaim } from "../proc/signals.js";
+import { publishHostSpawn } from "../proc/owner/host-spawn.js";
 
 useGlobalWorkerRestore(afterEach);
 
@@ -197,7 +198,7 @@ async function fixture(
       postMessage() {},
       processOwner: broker.processOwner(root.pid),
     });
-    const pid = await parent.spawnAsync(parent.pid, {
+    const pid = await publishHostSpawn(parent, parent.pid, {
       executable: "fixture",
       argv: [],
       env: {},

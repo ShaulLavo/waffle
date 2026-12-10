@@ -20,6 +20,7 @@ import { createOwnerHarness } from "./owner-harness.js";
 import { encodeOwnerRequest } from "../proc/owner/request-codec.js";
 import { publishRaw } from "./owner-page-helpers.js";
 import { SignalClaim } from "../proc/signals.js";
+import { publishHostSpawn } from "../proc/owner/host-spawn.js";
 
 const cleanups: (() => void | Promise<void>)[] = [];
 afterEach(async () => {
@@ -234,7 +235,7 @@ test("worker-spawned descendants carry the cgroup through transport, broker admi
     ...(cgroup === undefined ? {} : { cgroup }),
   });
   async function admit(client: WorkerProcessClient, request: SpawnRequest) {
-    const pid = await client.spawnAsync(client.pid, request);
+    const pid = await publishHostSpawn(client, client.pid, request);
     await owner.admitted(pid);
     const notice = owner.payloads.get(pid)!;
     const transport = notice.transport as WorkerProcessTransport;
@@ -261,7 +262,7 @@ test("worker-spawned descendants carry the cgroup through transport, broker admi
   }
   const committed = owner.payloads.size;
   await expect(
-    grandchild.child.spawnAsync(grandchild.pid, spec(0, "elsewhere")),
+    publishHostSpawn(grandchild.child, grandchild.pid, spec(0, "elsewhere")),
   ).rejects.toMatchObject({ errno: ProcessErrno.PERM });
   expect(owner.payloads.size).toBe(committed);
   expect(messages).toHaveLength(0);

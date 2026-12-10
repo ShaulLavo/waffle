@@ -1,9 +1,12 @@
 import { readOutcome } from "../outcome.js";
 import type { TtyCaller } from "../tty/caller.js";
-import type { TtyParkContext } from "../tty/controller.js";
+import {
+  encodeTtyDescriptorReply,
+  TTY_DESCRIPTOR_ENDPOINT_ID_OFFSET,
+  type TtyParkContext,
+} from "../tty/controller.js";
 import { TtyIoctl, TtyOpenFlag } from "../tty/table.js";
 import { ProcessErrno, ProcessError } from "../types.js";
-import { encodeTtyDescriptorReply } from "./fork.js";
 import { readOwnerCallerMembership } from "./groups.js";
 import { OwnerRequestKind, type DecodedOwnerRequest } from "./request-codec.js";
 import type { OwnerImage } from "./spawn.js";
@@ -47,11 +50,11 @@ function trackChildPeerIoctl(
   result: number,
   payload: Uint8Array | undefined,
 ): void {
-  if (request !== TtyIoctl.TIOCGPTPEER || result !== 0 || !payload || payload.byteLength < 12) {
+  if (request !== TtyIoctl.TIOCGPTPEER || result !== 0 || !payload) return;
+  if (payload.byteLength < TTY_DESCRIPTOR_ENDPOINT_ID_OFFSET + Uint32Array.BYTES_PER_ELEMENT)
     return;
-  }
   const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
-  trackChildTtyOpen(image, view.getUint32(8, true));
+  trackChildTtyOpen(image, view.getUint32(TTY_DESCRIPTOR_ENDPOINT_ID_OFFSET, true));
 }
 
 function trackChildTtyClose(image: OwnerImage, endpointId: number): void {

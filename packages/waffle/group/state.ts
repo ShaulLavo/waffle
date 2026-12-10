@@ -8,13 +8,14 @@ import type {
   ReservationSizing,
 } from "../memory/reservations.js";
 import { ProcessErrno, ProcessError } from "../core/control/errors.js";
+import { WAIT32_BYTES, WAIT64_BYTES } from "../core/control/park-lane.js";
 import { LifetimeAnchors, lifetimeLocks } from "../core/lifetime.js";
 import { RangeAllocator } from "./ranges.js";
 import {
   GroupErrno,
   GroupOp,
   MAX_GROUP_PAGES,
-  MEMBER_CELL_WORDS,
+  MEMBER_CELL_BYTES,
   PAGE_BYTES,
   REPLY_WORDS,
   STARTUP_REVOKED,
@@ -586,7 +587,7 @@ export class MemoryGroupOwner {
     if (member.phase !== MemberPhase.Reserved || member.port)
       throw new Error("memory group member was already launched");
     const reply =
-      this.source?.control(MEMBER_CELL_WORDS * 4) ?? allocateSharedControl(MEMBER_CELL_WORDS * 4);
+      this.source?.control(MEMBER_CELL_BYTES) ?? allocateSharedControl(MEMBER_CELL_BYTES);
     const channel = new MessageChannelConstructor();
     member.port = channel.port1;
     member.reply = new Int32Array(reply);
@@ -1001,8 +1002,9 @@ export class MemoryGroupOwner {
       const width = Atomics.load(cells, WAIT_WIDTH);
       if (Atomics.load(cells, WAIT_EPOCH) !== epoch) continue;
       const buffer = this.memory.buffer;
-      if ((width === 4 || width === 8) && addr % width === 0 && addr + width <= buffer.byteLength)
-        Atomics.notify(new Int32Array(buffer), addr / 4, Infinity);
+      const waitable = width === WAIT32_BYTES || width === WAIT64_BYTES;
+      if (waitable && addr % width === 0 && addr + width <= buffer.byteLength)
+        Atomics.notify(new Int32Array(buffer), addr / Int32Array.BYTES_PER_ELEMENT, Infinity);
       return;
     }
   }

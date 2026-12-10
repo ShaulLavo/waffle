@@ -6,7 +6,16 @@ import {
   resolveFileAliasModeRights,
   resolveNonFileAliasRights,
 } from "./rights.js";
-import { EBADF, ENOTSUP } from "./control/errno.js";
+import {
+  EACCES,
+  EBADF,
+  EINVAL,
+  EISDIR,
+  ENOTCAPABLE,
+  ENOTDIR,
+  ENOTSUP,
+  ENXIO,
+} from "./control/errno.js";
 import type { Descriptor, DescriptorTable } from "./descriptors.js";
 import { createSyntheticFile } from "./devices.js";
 import { resolvePath } from "./embedder-paths.js";
@@ -96,15 +105,15 @@ export function reopenDescriptor(
   intersectCapabilities = false,
 ): number {
   const source = table.get(fd);
-  if (!source) return -8;
-  if (oflags & ~PREVIEW1_OFLAGS || oflags & (O_CREAT | O_EXCL)) return -28;
+  if (!source) return -EBADF;
+  if (oflags & ~PREVIEW1_OFLAGS || oflags & (O_CREAT | O_EXCL)) return -EINVAL;
   const invalidFlags = descriptorFlagError(fdflags);
   if (invalidFlags) return -invalidFlags;
   base = BigInt.asUintN(64, base);
   inheriting = BigInt.asUintN(64, inheriting);
   if (source.resource.kind === NodeKinds.DEVICE && source.resource.virtualFile) {
-    if (oflags & O_DIRECTORY) return -54;
-    if ((oflags & O_TRUNC) !== 0 || (base & WRITE) !== 0n) return -2;
+    if (oflags & O_DIRECTORY) return -ENOTDIR;
+    if ((oflags & O_TRUNC) !== 0 || (base & WRITE) !== 0n) return -EACCES;
     const rights = resolveNonFileRights(
       source,
       base,
@@ -117,8 +126,8 @@ export function reopenDescriptor(
     return table.open(createSyntheticFile(file, text, fdflags), rights.base, rights.inheriting);
   }
   if (source.resource.kind !== NodeKinds.FILE) {
-    if (oflags & O_DIRECTORY && source.resource.kind !== NodeKinds.DIRECTORY) return -54;
-    if (oflags & O_TRUNC && source.resource.kind === NodeKinds.DIRECTORY) return -31;
+    if (oflags & O_DIRECTORY && source.resource.kind !== NodeKinds.DIRECTORY) return -ENOTDIR;
+    if (oflags & O_TRUNC && source.resource.kind === NodeKinds.DIRECTORY) return -EISDIR;
     const access = source.resource.kind === NodeKinds.DIRECTORY ? WRITE : READ | WRITE;
     const rights = resolveNonFileRights(source, base, inheriting, intersectCapabilities, access);
     if (typeof rights === "number") return rights;
@@ -127,11 +136,11 @@ export function reopenDescriptor(
       rightsInheriting: rights.inheriting,
     });
   }
-  if (oflags & O_DIRECTORY) return -54;
+  if (oflags & O_DIRECTORY) return -ENOTDIR;
   const root = table.rootPreopen();
-  if (!root || !(root.rightsBase & PATH_OPEN)) return -76;
-  if ((base & root.rightsInheriting) !== base) return -76;
-  if ((inheriting & root.rightsInheriting) !== inheriting) return -76;
+  if (!root || !(root.rightsBase & PATH_OPEN)) return -ENOTCAPABLE;
+  if ((base & root.rightsInheriting) !== base) return -ENOTCAPABLE;
+  if ((inheriting & root.rightsInheriting) !== inheriting) return -ENOTCAPABLE;
   const modeRights = resolveFileAliasModeRights(
     source.rightsBase,
     source.rightsInheriting,
@@ -142,7 +151,7 @@ export function reopenDescriptor(
   if (typeof modeRights === "number") return modeRights;
   base = modeRights.base;
   inheriting = modeRights.inheriting;
-  if (oflags & O_TRUNC && !(root.rightsBase & PATH_RESIZE)) return -76;
+  if (oflags & O_TRUNC && !(root.rightsBase & PATH_RESIZE)) return -ENOTCAPABLE;
   const authority = root.resource.kind === NodeKinds.DIRECTORY ? root.resource.handle : undefined;
   const grant = { base, inheriting, authority };
   return reopenInode(table, fs, source.resource.handle, oflags, fdflags, grant);
@@ -160,9 +169,8 @@ function reopenInode(
   if (!fs.reopen) return openInode(table, fs, sourceHandle, NodeKinds.FILE, oflags, fdflags, grant);
   const { base, inheriting } = grant;
   const stat = fs.stat(sourceHandle);
-  if (stat.kind === NodeKinds.SOCKET) return -60;
-  if (deniesAccess(fs, sourceHandle, base)) return -2;
-  if (oflags & O_DIRECTORY) return -54;
+  if (stat.kind === NodeKinds.SOCKET) return -ENXIO;
+  if (oflags & O_DIRECTORY) return -ENOTDIR;
   // The filesystem's open empties only a regular file, as Linux ignores O_TRUNC on a device or FIFO.
   const truncate = (oflags & O_TRUNC) !== 0;
   const handle = fs.reopen(sourceHandle, { ...retainIntent(base, fdflags, truncate), grant });
@@ -182,7 +190,11 @@ function reopenInode(
   }
 }
 
-/** A new open description owns its flags, offset and one inode reference. */
+/**
+ * A new open description owns its flags, offset and one inode reference. The filesystem's open
+ * decides access, as Linux's `may_open` does: the caller's identity, the inode's mode and a
+ * read-only mount.
+ */
 export function openInode(
   table: DescriptorTable,
   fs: FileSystem,
@@ -192,15 +204,14 @@ export function openInode(
   fdflags: number,
   grant: WasiGrantRequest,
   stat: FileStat = fs.stat(handle),
-  opened = false,
   fifoWait?: LockWaitControl,
 ): number {
   const { base, inheriting } = grant;
-  if (stat.kind === NodeKinds.SOCKET) return -60;
-  // A filesystem create already decided access, including the creator's right to any new mode.
-  if (!opened && deniesAccess(fs, handle, base)) return -2;
-  if (oflags & O_DIRECTORY && kind !== NodeKinds.DIRECTORY) return -54;
-  if (stat.kind === NodeKinds.FIFO) return openFifoEnd(table, fs, handle, fdflags, grant, fifoWait);
+  if (stat.kind === NodeKinds.SOCKET) return -ENXIO;
+  if (oflags & O_DIRECTORY && kind !== NodeKinds.DIRECTORY) return -ENOTDIR;
+  if (stat.kind === NodeKinds.FIFO) {
+    return openFifoEnd(table, fs, handle, (oflags & O_TRUNC) !== 0, fdflags, grant, fifoWait);
+  }
   // The filesystem's open empties only a regular file, as Linux ignores O_TRUNC on a device or FIFO.
   const truncate = (oflags & O_TRUNC) !== 0;
   // A kernel-backed filesystem authorizes these rights against the authority directory's grant.
@@ -215,30 +226,23 @@ export function openInode(
 /**
  * A FIFO end is a kernel slot: the kernel opens it, parking until a partner arrives when POSIX says
  * so, and the table adopts the slot as a relayed pipe end. `wait` lets a signal or a job stop reach
- * the parked open. `O_TRUNC` does nothing to a FIFO.
+ * the parked open. The kernel decides access: `O_TRUNC` asks for write permission, as Linux's
+ * `build_open_flags` does, and truncates nothing but a regular file.
  */
 function openFifoEnd(
   table: DescriptorTable,
   fs: FileSystem,
   handle: number,
+  truncate: boolean,
   fdflags: number,
   grant: WasiGrantRequest,
   wait: LockWaitControl | undefined,
 ): number {
   if (!fs.openFifo) return -ENOTSUP;
-  const fd = fs.openFifo(handle, { ...retainIntent(grant.base, fdflags), grant }, wait);
+  const fd = fs.openFifo(handle, { ...retainIntent(grant.base, fdflags, truncate), grant }, wait);
   if (table.get(fd) !== undefined) return fd;
   table.close(fd);
   return -EBADF;
-}
-
-/** Whether the inode's permission bits refuse the access `base` asks for. */
-function deniesAccess(fs: FileSystem, handle: number, base: bigint): boolean {
-  const access = (base & READ ? 4 : 0) | (base & WRITE ? 2 : 0);
-  const permissions = fs.permissions?.(handle);
-  return (
-    permissions !== undefined && (permissions.accessSupported & access & ~permissions.access) !== 0
-  );
 }
 
 /** These names are process-local WASI paths, never entries in the shared filesystem. */

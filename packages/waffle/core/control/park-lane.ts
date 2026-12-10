@@ -1,6 +1,7 @@
 import {
   atomicsLoad,
   atomicsWait,
+  BigInt64ArrayConstructor,
   Int32ArrayConstructor,
   objectFreeze,
 } from "../../proc/intrinsics/core.ts";
@@ -17,6 +18,10 @@ export const WaitCell = objectFreeze({
   Width: 2,
 } as const);
 export const NO_WAIT_GENERATION = 0;
+/** Bytes `memory.atomic.wait32` and `wait64` compare: the values of a `Width` cell. */
+export const WAIT32_BYTES = Int32ArrayConstructor.BYTES_PER_ELEMENT as 4;
+export const WAIT64_BYTES = BigInt64ArrayConstructor.BYTES_PER_ELEMENT as 8;
+export type WaitWidth = typeof WAIT32_BYTES | typeof WAIT64_BYTES;
 /** The first generation an image's waits issue, and the one they wrap back to. */
 export const FIRST_WAIT_GENERATION = 1;
 /** The last generation before the counter wraps; generations always fit the Int32 cell. */
@@ -44,7 +49,7 @@ export function waitGenerationAfter(later: number, earlier: number): boolean {
 export interface WaitRegistration {
   readonly generation: number;
   readonly address: number;
-  readonly width: 4 | 8;
+  readonly width: WaitWidth;
 }
 
 /** A single guest writer publishes generation last. The page never waits on a guest lock. */
@@ -53,8 +58,8 @@ export function readWaitRegistration(cells: Int32Array): WaitRegistration | null
   if (generation === NO_WAIT_GENERATION) return null;
   const address = atomicsLoad(cells, WaitCell.Address) >>> 0;
   const width = atomicsLoad(cells, WaitCell.Width);
-  if (atomicsLoad(cells, WaitCell.Generation) !== generation || (width !== 4 && width !== 8))
-    return null;
+  if (atomicsLoad(cells, WaitCell.Generation) !== generation) return null;
+  if (width !== WAIT32_BYTES && width !== WAIT64_BYTES) return null;
   return { generation, address, width };
 }
 
@@ -80,7 +85,7 @@ export const ParkLaneWord = objectFreeze({
 } as const);
 
 const PARK_LANE_WORDS = ParkLaneWord.STOP_ACK + 1;
-export const PARK_LANE_BYTES = PARK_LANE_WORDS * 4;
+export const PARK_LANE_BYTES = PARK_LANE_WORDS * Int32ArrayConstructor.BYTES_PER_ELEMENT;
 
 /** An image's start permit: `PENDING` until an owner turn grants or revokes it. */
 export const PermitState = objectFreeze({
@@ -91,12 +96,14 @@ export const PermitState = objectFreeze({
 
 /** The image's job-stop acknowledgement cell in `lane`. */
 export function parkLaneStopAck(lane: SharedArrayBuffer): Int32Array {
-  return new Int32ArrayConstructor(lane, ParkLaneWord.STOP_ACK * 4, 1);
+  const offset = ParkLaneWord.STOP_ACK * Int32ArrayConstructor.BYTES_PER_ELEMENT;
+  return new Int32ArrayConstructor(lane, offset, 1);
 }
 
 /** The lane's supervised-wait registration cells, sized for `createSupervisedWaitImports`. */
 export function parkLaneWaitCells(lane: SharedArrayBuffer): Int32Array {
-  return new Int32ArrayConstructor(lane, ParkLaneWord.WAIT * 4, WAIT_REGISTRATION_WORDS);
+  const offset = ParkLaneWord.WAIT * Int32ArrayConstructor.BYTES_PER_ELEMENT;
+  return new Int32ArrayConstructor(lane, offset, WAIT_REGISTRATION_WORDS);
 }
 
 /**

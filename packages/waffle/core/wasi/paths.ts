@@ -902,7 +902,6 @@ function openExisting(
       fdflags,
       grant,
       stat,
-      false,
       fifoWait,
     );
   } catch (error) {
@@ -1075,7 +1074,6 @@ function openCreatedFile(
     fdflags,
     grant,
     createdStat,
-    true,
   );
   if (opened < 0) state.opts.fs.release(result);
   return wasiWriteResult(state, opened, fdOut);

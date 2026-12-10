@@ -125,7 +125,8 @@ function guest(options?: ConstructorParameters<typeof TestVfs>[0]) {
     /** The descriptor the last successful open wrote. */
     opened: () => new DataView(memory.buffer).getUint32(OUT, true),
     mkdir: (name: string) => call("path_create_directory", ROOT, PATH, put(name)),
-    mkfifo: (name: string) => guestFunction(extension, "path_mkfifo")(ROOT, PATH, put(name), 0o644),
+    mkfifo: (name: string, mode = 0o644) =>
+      guestFunction(extension, "path_mkfifo")(ROOT, PATH, put(name), mode),
     symlink: (name: string) =>
       call("path_symlink", OTHER, put("target", OTHER), ROOT, PATH, put(name)),
     link: (name: string, source = "file") =>
@@ -272,6 +273,22 @@ test("without a page that makes pipes, every open of a FIFO fails without changi
   const fifo = g.fs.resolve(g.fs.preopen("/"), "fifo", true, true);
   if (typeof fifo === "number" || fifo.node === undefined) throw new Error("missing FIFO");
   expect(g.fs.stat(fifo.node)).toMatchObject({ kind: NodeKinds.FIFO, size: 0 });
+});
+
+test("the kernel decides a FIFO open's access, with a read-only mount refusing no FIFO", () => {
+  const g = guest({ readOnlyBindAt: "/ro" });
+  expect(g.mkfifo("locked", 0o444)).toBe(SUCCESS);
+  expect(g.mkfifo("open")).toBe(SUCCESS);
+  // As Linux's build_open_flags, O_TRUNC asks for write permission, which the owner lacks here.
+  expect(g.open("locked", O_TRUNC, RIGHT_FD_READ)).toBe(EACCES);
+  expect(g.openMode("locked", O_WRITE)).toBe(EACCES);
+  // An open the kernel allows reaches its FIFO open, which has no page to make the pipe here.
+  expect(g.open("locked", 0, RIGHT_FD_READ)).toBe(ENOTSUP);
+  // As Linux's sb_permission, a read-only mount refuses a write open of a file, not of a FIFO.
+  expect(g.openMode("ro/file", O_WRITE)).toBe(EROFS);
+  expect(g.openMode("ro/open", O_WRITE)).toBe(ENOTSUP);
+  expect(g.open("ro/open", O_TRUNC, RIGHT_FD_READ)).toBe(ENOTSUP);
+  expect(g.openMode("ro/locked", O_WRITE)).toBe(EACCES);
 });
 
 test("truncating a FIFO by name fails EINVAL without opening it", () => {

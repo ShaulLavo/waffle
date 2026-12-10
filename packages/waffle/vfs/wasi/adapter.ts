@@ -490,6 +490,8 @@ export class VfsWasiFileSystem implements FileSystem {
       noFollow: !rec.follow,
       rooted: rec.rooted,
       nonblock: intent.nonblock === true,
+      // The kernel asks write permission for O_TRUNC, as Linux does, and never empties a FIFO.
+      truncate: intent.truncate === true,
       grant: intent.grant,
       ...(control ? { control } : {}),
     });

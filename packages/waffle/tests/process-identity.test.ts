@@ -40,6 +40,7 @@ import {
   type WorkerProcessTransport,
 } from "../proc/worker-client.js";
 import { createOwnerHarness } from "./owner-harness.js";
+import { publishHostSpawn } from "../proc/owner/host-spawn.js";
 
 const module = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
 const cleanups: (() => void)[] = [];
@@ -122,7 +123,7 @@ function fixture(capacity = 16, barrier?: (step: OwnerSpawnStep) => Promise<void
   });
   const parent = client(root);
   async function spawn(caller: WorkerProcessClient, spec = request()) {
-    const pid = await caller.spawnAsync(caller.pid, spec);
+    const pid = await publishHostSpawn(caller, caller.pid, spec);
     await owner.admitted(pid);
     const transport = owner.transport(pid);
     return { pid, transport, client: client(transport) };
@@ -130,7 +131,7 @@ function fixture(capacity = 16, barrier?: (step: OwnerSpawnStep) => Promise<void
   /** Commit a spawn in the owner and keep its launch payload away from the page. */
   async function commit(caller: WorkerProcessClient, spec = request()) {
     owner.hold();
-    const pid = await caller.spawnAsync(caller.pid, spec);
+    const pid = await publishHostSpawn(caller, caller.pid, spec);
     return { pid, payload: owner.payloads.get(pid)! };
   }
   return {
@@ -251,7 +252,7 @@ test("worker and nested-worker admission copies the caller pair before delivery"
   }
   expect(f.contexts.map((context) => context.cgroup)).toEqual(["tree", "tree", "tree", "tree"]);
   await refused(
-    f.parent.spawnAsync(f.root.pid, request({ processKind: "thread", cgroup: "tree" })),
+    publishHostSpawn(f.parent, f.root.pid, request({ processKind: "thread", cgroup: "tree" })),
     ProcessErrno.PERM,
   );
   expect(thread.client.processIdentity).toEqual({
@@ -302,7 +303,7 @@ for (const kind of [null, 0, "unknown", {}, []]) {
       ...request(),
       processKind: kind,
     } as unknown as SpawnRequest;
-    await refused(f.parent.spawnAsync(f.root.pid, malformed), ProcessErrno.INVAL);
+    await refused(publishHostSpawn(f.parent, f.root.pid, malformed), ProcessErrno.INVAL);
     code(() => f.supervisor.reserveSpawn(f.root.pid, malformed), ProcessErrno.INVAL);
     expect(f.owner.payloads.size).toBe(0);
     expect(f.identities.pid()).toBe(2);
@@ -508,13 +509,13 @@ test("a request too large for the guest's request area reserves nothing", async 
   });
   // The encoded body exceeds the area's 128 KiB region, so publish refuses it unmarked.
   const oversized = request({ processKind: "thread", argv: ["x".repeat(OWNER_BODY_MAX_BYTES)] });
-  await expect(failing.spawnAsync(f.root.pid, oversized)).rejects.toMatchObject({
+  await expect(publishHostSpawn(failing, f.root.pid, oversized)).rejects.toMatchObject({
     errno: ProcessErrno.TOOBIG,
   });
   // The owner never saw the request, so the guest's cancelled lane is the whole outcome.
   expect(directoryHasProcessSibling(f.root, f.root.pid)).toBe(false);
   expect(f.owner.payloads.size).toBe(0);
-  expect(await f.parent.spawnAsync(f.root.pid, request({ processKind: "thread" }))).toBe(2);
+  expect(await publishHostSpawn(f.parent, f.root.pid, request({ processKind: "thread" }))).toBe(2);
 });
 
 test("thread publication rejects retiring and stale image generations", async () => {
@@ -526,7 +527,7 @@ test("thread publication rejects retiring and stale image generations", async ()
     ProcessErrno.SRCH,
   );
   await refused(
-    f.parent.spawnAsync(f.root.pid, request({ processKind: "thread" })),
+    publishHostSpawn(f.parent, f.root.pid, request({ processKind: "thread" })),
     ProcessErrno.SRCH,
   );
   controlStore(state.imageAdmission, 0, 2);
@@ -535,11 +536,11 @@ test("thread publication rejects retiring and stale image generations", async ()
     ProcessErrno.SRCH,
   );
   await refused(
-    f.parent.spawnAsync(f.root.pid, request({ processKind: "thread" })),
+    publishHostSpawn(f.parent, f.root.pid, request({ processKind: "thread" })),
     ProcessErrno.SRCH,
   );
   const successor = f.client({ ...f.root, generation: 2 });
-  expect(await successor.spawnAsync(f.root.pid, request({ processKind: "thread" }))).toBe(2);
+  expect(await publishHostSpawn(successor, f.root.pid, request({ processKind: "thread" }))).toBe(2);
 });
 
 test("identity exhaustion burns execution gaps and never wraps", async () => {
@@ -548,7 +549,7 @@ test("identity exhaustion burns execution gaps and never wraps", async () => {
   const { pid, payload } = await f.commit(f.parent, request({ processKind: "thread" }));
   expect(pid).toBe(0x7ffffffe);
   expect(workerProcessState(payload.transport).processIdentity.pid).toBe(f.root.pid);
-  await refused(f.parent.spawnAsync(f.root.pid, request()), ProcessErrno.AGAIN);
+  await refused(publishHostSpawn(f.parent, f.root.pid, request()), ProcessErrno.AGAIN);
 });
 
 test("no-consumer rollback frees membership and reuses rows without reusing identities", async () => {
@@ -564,7 +565,8 @@ test("no-consumer rollback frees membership and reuses rows without reusing iden
     0n,
   );
   await expect(
-    f.parent.spawnAsync(
+    publishHostSpawn(
+      f.parent,
       f.root.pid,
       request({
         job: f.parent.job,
@@ -606,16 +608,16 @@ test("the owner's commit turn rechecks image retirement after its prepare turn",
   const state = workerProcessState(f.root);
   retire = true;
   await refused(
-    f.parent.spawnAsync(f.root.pid, request({ processKind: "thread" })),
+    publishHostSpawn(f.parent, f.root.pid, request({ processKind: "thread" })),
     ProcessErrno.SRCH,
   );
   expect(f.owner.payloads.size).toBe(0);
   expect(directoryHasProcessSibling(f.root, f.root.pid)).toBe(false);
   retire = false;
   controlStore(state.imageAdmission, 0, 1);
-  expect(await f.parent.spawnAsync(f.root.pid, request({ processKind: "thread" }))).toBeGreaterThan(
-    2,
-  );
+  expect(
+    await publishHostSpawn(f.parent, f.root.pid, request({ processKind: "thread" })),
+  ).toBeGreaterThan(2);
 });
 
 test("host thread publication rechecks its captured image after descriptor reentry", () => {
