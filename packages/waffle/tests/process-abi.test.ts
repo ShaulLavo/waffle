@@ -12,6 +12,7 @@ import { VfsRuntimeClient } from "../vfs/runtime-bridge.js";
 import { ProcessABI, ProcessSignalExit, type ProcessABIOptions } from "../proc/abi.js";
 import { ExecutableRegistry } from "../proc/registry.js";
 import { ProcessSupervisor } from "../proc/supervisor.js";
+import { settledOwner, withOwnerSpawn } from "./support/spawn.ts";
 import { ProcessTable, type ProcessRecord } from "../proc/table.js";
 import { Signal } from "../proc/types.js";
 import { SIGNAL_PENDING, signalPending } from "../proc/signals.js";
@@ -50,7 +51,9 @@ function fixture(overrides: Partial<ProcessABIOptions> = {}, table?: ProcessTabl
     descriptors,
     fs,
     pid,
-    service: supervisor,
+    // Guest spawns are served by an owner whose tickets settle at publish.
+    service: withOwnerSpawn(supervisor, settledOwner(supervisor)),
+    wake: new Int32Array(new SharedArrayBuffer(4)),
     signals,
     wait() {
       waits++;
@@ -604,7 +607,6 @@ test("poll timeout, invalid subscriptions and filesystem completion do not corru
     waitJob: f.supervisor.waitJob.bind(f.supervisor),
     jobEmpty: f.supervisor.jobEmpty.bind(f.supervisor),
     jobCleanupReady: f.supervisor.jobCleanupReady.bind(f.supervisor),
-    spawn: f.supervisor.spawn.bind(f.supervisor),
     wait: f.supervisor.wait.bind(f.supervisor),
     waitid: f.supervisor.waitid.bind(f.supervisor),
     childExited: f.supervisor.childExited.bind(f.supervisor),

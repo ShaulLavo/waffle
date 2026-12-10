@@ -64,8 +64,10 @@ its process request.
 The current request, cwd, descriptors and handle live on `ProcessRecord.image`; process identity, outcome and waiters stay on the record. Adapter `ProcessContext` fields retain their shape.
 
 `reserveSpawn` synchronously snapshots argv/env/cwd and retains descriptor bindings (including
-nonstandard fds); `start` asynchronously resolves the module and launches the worker. `spawn`
-combines them without waiting. `ProcessIdentityAllocator` supplies monotonic ids in shared
+nonstandard fds); `start` asynchronously resolves the module and launches the worker. Both belong
+to the process owner, which serves every spawn: guests request one through `ProcessABI`, a page
+command root through `publishHostSpawn`, and embedders through `runtime.spawn` or `runtime.run`.
+The borrowed `RuntimeSupervisor` has no spawn. `ProcessIdentityAllocator` supplies monotonic ids in shared
 memory so a blocked guest can reserve its pid before the page imports the service.
 `wait` is nonblocking; `waitForExit` and `onChildExit` provide asynchronous completion.
 Missing and non-runnable executables publish a typed `start-failed` outcome with
@@ -74,8 +76,8 @@ failures; shell-facing status helpers may derive conventional 127 (missing) and 
 values separately.
 
 `WorkerProcessClient` and `WorkerProcessBroker` connect a worker's descriptor table to that same
-supervisor. `createWorkerProcessTransport` reserves shared process identities; spawn retains
-serialized capabilities before posting its admission message. `WorkerDescriptorCodec` keeps the
+supervisor. `createWorkerProcessTransport` reserves shared process identities; a spawn request retains
+serialized capabilities before publishing to the owner. `WorkerDescriptorCodec` keeps the
 transport independent of each resource implementation. `createFilesystemDescriptorCodec` transfers
 file and directory capabilities with independent child pins and one shared open-file cursor, so
 closing, unlinking or terminating the parent cannot invalidate an admitted child's descriptions.

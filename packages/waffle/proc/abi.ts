@@ -83,7 +83,7 @@ const UNREGISTERED_JOB_WAIT_MS = 10;
 /** The `flags` argument of the job wait import: block, return EAGAIN when empty, or clean up. */
 const JobWait = objectFreeze({ BLOCK: 0, POLL: 1, CLEANUP: 2 } as const);
 import { spawnError, startFailureErrno } from "./start-failure.js";
-import { describeStartError, diagnosticBytes } from "./start-diagnostic.ts";
+import { describeStartError, diagnosticBytes, errorInstance } from "./start-diagnostic.ts";
 import {
   createManagedSignalBackend,
   createSignalHandlers,
@@ -142,10 +142,10 @@ export interface ProcessService extends TimerService {
   /** Directory services notify signals and cleanup-confirmed child/job readiness here. */
   readonly wake?: Int32Array;
   cwd(pid: number): string;
-  spawn(parentPid: number, request: SpawnRequest): number;
   /**
-   * A spawn served by the process owner: publish the request and return its ticket. The
-   * caller waits on its process wake, so a fatal signal stops the wait at once.
+   * A spawn served by the process owner, the only spawn path: publish the request and return its
+   * ticket. The caller waits on its process wake, so a fatal signal stops the wait at once. A
+   * service without a process owner has none, and the guest's spawn returns ENOSYS.
    */
   requestSpawn?(parentPid: number, request: SpawnRequest): OwnerSpawnTicket;
   exec?(pid: number, request: ExecRequest): SharedArrayBuffer;
@@ -787,9 +787,7 @@ export class ProcessABI {
     this.signalView.spawnDiagnostic = "";
     try {
       const request = this.spawnRequest(ptr, length);
-      const result = !this.options.service.requestSpawn
-        ? this.options.service.spawn(this.options.pid, request)
-        : this.ownerSpawn(request);
+      const result = this.ownerSpawn(request);
       this.options.signalDispatcher?.dispatchAfterEffect();
       this.signalView.spawnDiagnostic = "";
       return result;
@@ -807,6 +805,7 @@ export class ProcessABI {
    * claimed the lane, finish waiting for the committed result and handle signals/stop after (I10). */
   private ownerSpawn(request: SpawnRequest): number {
     const service = this.options.service;
+    if (!service.requestSpawn) throw new ProcessError(NOSYS, "spawn requires a process owner");
     const waitWord = this.options.park ?? this.options.wake;
     if (!waitWord)
       throw new ProcessError(ProcessErrno.NOTSUP, "owner spawn requires a process wake");
@@ -847,7 +846,8 @@ export class ProcessABI {
     try {
       return this.runOwnerSpawnAttempt(request, waitWord, allowSignalCancel);
     } catch (error) {
-      if (error instanceof ExecutionUnwind || isGuestWasmThrow(error)) throw error;
+      // A hostile throw must reach the spawn diagnostic, so the check cannot trap.
+      if (errorInstance(error, ExecutionUnwind) || isGuestWasmThrow(error)) throw error;
       this.afterJobControlAction();
       throw error;
     }
@@ -867,7 +867,7 @@ export class ProcessABI {
     try {
       return this.waitSpawn(ticket, waitWord, allowSignalCancel);
     } catch (error) {
-      if (error instanceof ExecutionUnwind) ticket.cancel();
+      if (errorInstance(error, ExecutionUnwind)) ticket.cancel();
       throw error;
     }
   }

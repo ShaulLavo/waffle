@@ -30,7 +30,6 @@ import {
   atomicsCompareExchange,
   atomicsLoad,
   atomicsStore,
-  atomicsWait,
   typedArrayBuffer,
   typedArrayByteLength,
   typedArrayByteOffset,
@@ -40,7 +39,6 @@ import {
   setDelete,
   setHas,
 } from "./intrinsics.ts";
-import { spawnError } from "./start-failure.js";
 import type { ExecAccessTicket, OwnerSpawnTicket } from "./abi.js";
 import {
   ownerLaneTurns,
@@ -475,30 +473,6 @@ export class WorkerProcessClient {
     if (!cells) return;
     atomicsStore(cells, EXEC_ACCESS_CELL.STATE, ExecAccessState.CANCELLED);
     this.execAccessCells = undefined;
-  }
-  /** Blocking spawn for a caller that may wait on its process wake. */
-  spawn(parentPid: number, request: SpawnRequest): number {
-    try {
-      const ticket = this.requestSpawn(parentPid, request);
-      try {
-        return this.awaitSpawn(ticket);
-      } catch (error) {
-        ticket.cancel();
-        throw error;
-      }
-    } catch (error) {
-      throw spawnError(error);
-    }
-  }
-  private awaitSpawn(ticket: OwnerSpawnTicket): number {
-    const waitWord = this.park ?? this.wake;
-    for (;;) {
-      const sequence = atomicsLoad(waitWord, 0);
-      const result = ticket.poll();
-      if (result !== undefined) return result;
-      this.checkAlive();
-      atomicsWait(waitWord, 0, sequence);
-    }
   }
   /**
    * Publish one spawn on this image's owner lane. The request describes descriptors and holds

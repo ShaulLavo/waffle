@@ -18,6 +18,7 @@ import { adoptPipeRuntimeRoot } from "../threads-runtime-host.js";
 import { onAbandonedTest, realGlobalWorker, swapGlobalWorker } from "../helpers/global-worker.js";
 import type { VfsIdentity as FilesystemIdentity } from "../../vfs/runtime-bridge.js";
 import { publishHostSpawn } from "../../proc/owner/host-spawn.js";
+import { spawnBlocking } from "../support/spawn.js";
 
 export type SharedExecMode =
   | "replace"
@@ -328,7 +329,7 @@ export async function sharedCallerExec(mode: SharedExecMode) {
     const pid =
       mode === "descriptors"
         ? await publishHostSpawn(client, root.pid, sourceSpawn)
-        : client.spawn(root.pid, sourceSpawn);
+        : spawnBlocking(client, root.pid, sourceSpawn);
     for (const message of notices) await service.runtimeMessage(message, root.pid);
     // The page attached the source's filesystem when it received the owner's launch.
     await owner.admitted(pid);

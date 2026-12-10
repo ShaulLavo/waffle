@@ -5,12 +5,14 @@ import type {
 } from "../browser/net/listeners.js";
 import { createRing } from "../browser/net/ring.js";
 import { createRuntime, type RuntimeNetwork } from "../index.js";
+import { supervisedHost } from "./support/process-host.js";
 import type { NetworkCommand, NetworkWorkerMessage } from "./network-browser-worker.js";
 
 const firstPort = 32140;
 const secondPort = 32141;
 const manualPort = 32142;
-const runtime = createRuntime({ workers: { fs: "/network-fs.js" } });
+const host = supervisedHost();
+const runtime = createRuntime({ workers: { fs: "/network-fs.js" }, processHost: host.processHost });
 const network = runtime.network();
 const guests = new Set<ReturnType<typeof networkGuest>>();
 const channel = new BroadcastChannel("listener-test");
@@ -142,7 +144,7 @@ async function jobLifecycle() {
     module,
     cooperative: true,
   });
-  const supervisor = await (await runtime.processes()).ready();
+  const supervisor = await host.supervisor(runtime);
   const root = supervisor.createRoot();
   async function start() {
     const pid = supervisor.reserveSpawn(root, {

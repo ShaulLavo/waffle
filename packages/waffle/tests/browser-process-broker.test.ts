@@ -71,6 +71,7 @@ import { claimBootstrap } from "../core/control/bootstrap-claim.ts";
 import { WorkerPipeHost, type WorkerPipeBroker } from "../proc/worker-pipes.js";
 import { mainImageOwner } from "./fixtures/image-owner.js";
 import { publishHostSpawn } from "../proc/owner/host-spawn.js";
+import { startChild } from "./support/spawn.js";
 
 function chargedRegistry(
   reservations: RuntimeReservations,
@@ -2304,7 +2305,7 @@ for (const controllerStop of [false, true])
     try {
       const root = await broker.adoptRoot({ memory: [] }),
         supervisor = await broker.ready();
-      const pid = supervisor.spawn(root, {
+      const pid = startChild(supervisor, root, {
         executable: "external",
         argv: [],
         env: {},

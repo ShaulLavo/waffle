@@ -57,6 +57,8 @@ export type RuntimeFilesystem = Omit<
 >;
 export type RuntimeSupervisor = Omit<
   ProcessSupervisor,
+  // Embedders spawn through the process owner; the supervisor's own reservation stays page-private.
+  | "reserveSpawn"
   | "dispose"
   | "registerOwnedJobCleanup"
   | "registerProcessQuiescence"
@@ -209,9 +211,7 @@ const supervisorCapabilities = {
   registerJobWake: CapabilityKind.method,
   registerJobCleanupWake: CapabilityKind.method,
   createRoot: CapabilityKind.method,
-  reserveSpawn: CapabilityKind.method,
   reserveAdmittedSpawn: CapabilityKind.method,
-  spawn: CapabilityKind.method,
   start: CapabilityKind.async,
   started: CapabilityKind.method,
   startStatus: CapabilityKind.method,

@@ -24,7 +24,7 @@ for (const [name, error, errno] of [
     const memory = new WebAssembly.Memory({ initial: 1 });
     const descriptors = new DescriptorTable();
     const service = {
-      spawn() {
+      requestSpawn() {
         throw error;
       },
     } as unknown as ProcessService;
@@ -35,6 +35,7 @@ for (const [name, error, errno] of [
       fs: testFilesystem(),
       pid: 1,
       service,
+      wake: new Int32Array(new SharedArrayBuffer(4)),
       signals: {
         interrupt: new Int32Array(new SharedArrayBuffer(4)),
         signalState: createSignalState(),

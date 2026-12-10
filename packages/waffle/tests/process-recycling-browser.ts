@@ -78,6 +78,7 @@ import {
 } from "../proc/worker-client.js";
 import { createOwnerHarness, type OwnerHarness } from "./owner-harness.js";
 import { SignalClaim } from "../proc/signals.js";
+import { spawnBlocking } from "./support/spawn.js";
 
 type Command =
   | { operation: "spawn"; job?: number }
@@ -212,7 +213,7 @@ export function installProcessTestWorker(): void {
       let result: unknown;
       switch (request.operation) {
         case "spawn":
-          result = client.spawn(client.pid, spawnRequest(request.job ?? -1));
+          result = spawnBlocking(client, client.pid, spawnRequest(request.job ?? -1));
           break;
         case "wait":
           result = client.wait(client.pid, request.pid);
@@ -444,7 +445,7 @@ function mutateCaptured(
   }
   attempt("outcome.claim", () => claimOutcome(state.signals.outcome, { kind: "exited", code: 99 }));
   attempt("jobOutcome.claim", () => claimOutcome(state.jobOutcome, { kind: "signaled", code: 9 }));
-  attempt("client.spawn", () => client.spawn(client.pid, spawnRequest(-1)));
+  attempt("client.spawn", () => spawnBlocking(client, client.pid, spawnRequest(-1)));
   attempt("client.exit", () => client.exit({ kind: "exited", code: 99 }));
   attempt("client.kill", () => client.kill(client.pid, 9));
   attempt("client.defaultSignal", () => client.defaultSignal(client.pid, 9));
