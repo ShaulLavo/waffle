@@ -5,6 +5,10 @@ import type { CompletionOwner } from "./completions.js";
 import { objectFreeze } from "../../proc/intrinsics/core.js";
 import { GpuCallError, GpuProtocolError, GpuResourceError } from "./protocol.js";
 
+/** WebGPU getMappedRange: offsets align to MAP_ALIGNMENT, sizes to COPY_BUFFER_ALIGNMENT. */
+const MAP_ALIGNMENT = 8;
+const COPY_BUFFER_ALIGNMENT = 4;
+
 /** Whether a mapped GPU buffer range was mapped for reading or for writing. */
 const MapMode = objectFreeze({ READ: "read", WRITE: "write" } as const);
 type Mode = (typeof MapMode)[keyof typeof MapMode];
@@ -134,8 +138,8 @@ export class BufferMaps {
     let end = state.offset;
     for (const range of ranges) {
       if (
-        range.offset % 8 ||
-        range.data.byteLength % 4 ||
+        range.offset % MAP_ALIGNMENT ||
+        range.data.byteLength % COPY_BUFFER_ALIGNMENT ||
         range.offset < end ||
         range.offset < state.offset ||
         range.offset - state.offset > state.length ||

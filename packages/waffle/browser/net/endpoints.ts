@@ -254,25 +254,41 @@ function clampSockBuf(size: number): number {
   return Math.max(MIN_SOCKBUF, Math.min(SOCKET_RECEIVE_WINDOW, size));
 }
 
+// Option payloads mirror the guest's C types in the Waffle wasi-libc (wasm32, little-endian).
+const INT_BYTES = Int32Array.BYTES_PER_ELEMENT;
+const I64_BYTES = BigInt64Array.BYTES_PER_ELEMENT;
+/** `int` option value. */
+const OPTION_INT_BYTES = INT_BYTES;
+/** `struct linger { int l_onoff; int l_linger; }`. */
+const Linger = { OnOff: 0, Seconds: INT_BYTES, Bytes: 2 * INT_BYTES } as const;
+/** `struct timeval { time_t tv_sec; suseconds_t tv_usec; }`, both 64-bit. */
+const Timeval = { Sec: 0, Usec: I64_BYTES, Bytes: 2 * I64_BYTES } as const;
+
 function encodeOptionInt32(value: number): Uint8Array {
-  const out = new Uint8Array(4);
+  const out = new Uint8Array(OPTION_INT_BYTES);
   new DataView(out.buffer).setInt32(0, value | 0, true);
   return out;
 }
 
+/** The `int` an option payload holds, or undefined when it is not exactly one. */
+function decodeOptionInt32(payload: Uint8Array): number | undefined {
+  if (payload.byteLength !== OPTION_INT_BYTES) return undefined;
+  return new DataView(payload.buffer, payload.byteOffset, OPTION_INT_BYTES).getInt32(0, true);
+}
+
 function encodeOptionLinger(onoff: boolean, lingerSec: number): Uint8Array {
-  const out = new Uint8Array(8);
+  const out = new Uint8Array(Linger.Bytes);
   const view = new DataView(out.buffer);
-  view.setInt32(0, onoff ? 1 : 0, true);
-  view.setInt32(4, lingerSec | 0, true);
+  view.setInt32(Linger.OnOff, onoff ? 1 : 0, true);
+  view.setInt32(Linger.Seconds, lingerSec | 0, true);
   return out;
 }
 
 function encodeOptionTimeval(sec: bigint, usec: bigint): Uint8Array {
-  const out = new Uint8Array(16);
+  const out = new Uint8Array(Timeval.Bytes);
   const view = new DataView(out.buffer);
-  view.setBigInt64(0, sec, true);
-  view.setBigInt64(8, usec, true);
+  view.setBigInt64(Timeval.Sec, sec, true);
+  view.setBigInt64(Timeval.Usec, usec, true);
   return out;
 }
 
@@ -473,15 +489,16 @@ export class KernelSocketEndpoint {
     if (level === NET_SOL_SOCKET) return this.setSolSocketOption(optname, payload);
     if (level === NET_SOL_TCP && optname === NET_TCP_NODELAY) {
       if (!this.isTcp()) return ENOPROTOOPT;
-      if (payload.byteLength !== 4) return EINVAL;
-      this.tcpNoDelay = new DataView(payload.buffer, payload.byteOffset, 4).getInt32(0, true) !== 0;
+      const value = decodeOptionInt32(payload);
+      if (value === undefined) return EINVAL;
+      this.tcpNoDelay = value !== 0;
       return 0;
     }
     if (level === NET_SOL_IPV6 && optname === NET_IPV6_V6ONLY) {
       if (this.domain !== NetDomain.INET6) return ENOPROTOOPT;
-      if (payload.byteLength !== 4) return EINVAL;
-      const enabled = new DataView(payload.buffer, payload.byteOffset, 4).getInt32(0, true) !== 0;
-      return this.setV6Only(enabled);
+      const value = decodeOptionInt32(payload);
+      if (value === undefined) return EINVAL;
+      return this.setV6Only(value !== 0);
     }
     return ENOPROTOOPT;
   }
@@ -537,8 +554,8 @@ export class KernelSocketEndpoint {
       case NET_SO_KEEPALIVE:
       case NET_SO_SNDBUF:
       case NET_SO_RCVBUF: {
-        if (payload.byteLength !== 4) return EINVAL;
-        const val = new DataView(payload.buffer, payload.byteOffset, 4).getInt32(0, true);
+        const val = decodeOptionInt32(payload);
+        if (val === undefined) return EINVAL;
         if (optname === NET_SO_REUSEADDR) this.reuseAddr = val !== 0;
         else if (optname === NET_SO_KEEPALIVE) this.keepAlive = val !== 0;
         else if (optname === NET_SO_SNDBUF) this.setBufferSize("snd", val);
@@ -546,18 +563,18 @@ export class KernelSocketEndpoint {
         return 0;
       }
       case NET_SO_LINGER: {
-        if (payload.byteLength !== 8) return EINVAL;
-        const view = new DataView(payload.buffer, payload.byteOffset, 8);
-        this.lingerOn = view.getInt32(0, true) !== 0;
-        this.lingerSec = Math.max(0, view.getInt32(4, true));
+        if (payload.byteLength !== Linger.Bytes) return EINVAL;
+        const view = new DataView(payload.buffer, payload.byteOffset, Linger.Bytes);
+        this.lingerOn = view.getInt32(Linger.OnOff, true) !== 0;
+        this.lingerSec = Math.max(0, view.getInt32(Linger.Seconds, true));
         return 0;
       }
       case NET_SO_RCVTIMEO:
       case NET_SO_SNDTIMEO: {
-        if (payload.byteLength !== 16) return EINVAL;
-        const view = new DataView(payload.buffer, payload.byteOffset, 16);
-        const sec = view.getBigInt64(0, true);
-        const usec = view.getBigInt64(8, true);
+        if (payload.byteLength !== Timeval.Bytes) return EINVAL;
+        const view = new DataView(payload.buffer, payload.byteOffset, Timeval.Bytes);
+        const sec = view.getBigInt64(Timeval.Sec, true);
+        const usec = view.getBigInt64(Timeval.Usec, true);
         if (sec < 0n || usec < 0n || usec >= 1_000_000n) return EINVAL;
         if (optname === NET_SO_RCVTIMEO) {
           this.rcvTimeoSec = sec;
@@ -576,9 +593,9 @@ export class KernelSocketEndpoint {
   /** Loopback has no broadcast domain: turning `SO_BROADCAST` on is refused. */
   private setBroadcast(payload: Uint8Array): number {
     if (!this.datagram) return ENOPROTOOPT;
-    if (payload.byteLength !== 4) return EINVAL;
-    const enabled = new DataView(payload.buffer, payload.byteOffset, 4).getInt32(0, true) !== 0;
-    return enabled ? ENOTSUP : 0;
+    const value = decodeOptionInt32(payload);
+    if (value === undefined) return EINVAL;
+    return value !== 0 ? ENOTSUP : 0;
   }
 
   /** Subscribe to any readiness or lifecycle transition on this endpoint. */
