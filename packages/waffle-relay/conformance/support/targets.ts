@@ -1,7 +1,7 @@
 // Loopback destinations. Each target records what it observed per accepted connection, so rows
 // assert delivery at the destination: bytes and digest at EOF, reset versus orderly end, and the
 // accepted socket's endpoints.
-import { refuseLate, Tracked, type Owner } from "./ownership.ts";
+import { refuseLate, Tracked, waitFor, type Owner } from "./ownership.ts";
 import { createHash, type Hash } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
@@ -109,30 +109,9 @@ export async function target(handler: Handler): Promise<Target> {
       port,
       connect: { host: "127.0.0.1", port: address.port },
     }),
-    async waitAccepted(count, ms = 10_000) {
-      const end = performance.now() + ms;
-      while (accepted.length < count) {
-        if (performance.now() > end)
-          throw new Error(`target accepted ${accepted.length} of ${count}`);
-        await Bun.sleep(5);
-      }
-    },
-    async settled(count = accepted.length, ms = 10_000) {
-      const end = performance.now() + ms;
-      while (accepted.length < count) {
-        if (performance.now() > end)
-          throw new Error(`target accepted ${accepted.length} of ${count}`);
-        await Bun.sleep(5);
-      }
-      const all = Promise.all(accepted.map((entry) => entry.closed));
-      if (
-        !(await Promise.race([
-          all.then(() => true),
-          Bun.sleep(Math.max(0, end - performance.now())).then(() => false),
-        ]))
-      )
-        throw new Error("target connections did not close");
-    },
+    waitAccepted: (count, ms = 10_000) => waitFor("target.waitAccepted", () => accept(count, ms)),
+    settled: (count = accepted.length, ms = 10_000) =>
+      waitFor("target.settled", () => settle(count, ms)),
     async close() {
       targets.delete(value);
       for (const entry of accepted) entry.socket.destroy();
@@ -141,6 +120,26 @@ export async function target(handler: Handler): Promise<Target> {
   };
   targets.add(value);
   return value;
+
+  async function accept(count: number, ms: number): Promise<void> {
+    const end = performance.now() + ms;
+    while (accepted.length < count) {
+      if (performance.now() > end)
+        throw new Error(`target accepted ${accepted.length} of ${count}`);
+      await Bun.sleep(5);
+    }
+  }
+
+  async function settle(count: number, ms: number): Promise<void> {
+    const end = performance.now() + ms;
+    await accept(count, ms);
+    const all = Promise.all(accepted.map((entry) => entry.closed));
+    const closed = await Promise.race([
+      all.then(() => true),
+      Bun.sleep(Math.max(0, end - performance.now())).then(() => false),
+    ]);
+    if (!closed) throw new Error("target connections did not close");
+  }
 }
 
 /** Reads to EOF, then ends its own side. Delivery is recorded at EOF. */

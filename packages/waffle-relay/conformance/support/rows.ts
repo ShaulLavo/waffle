@@ -7,7 +7,7 @@ import { stopAll, type RunningServer } from "../launcher.ts";
 import { nativeRole } from "./role.ts";
 import type { Carrier, Diagnostics } from "../contract.ts";
 import { asError, describe } from "./describe.ts";
-import { currentOwner, runOwned, type Owner } from "./ownership.ts";
+import { currentOwner, pendingWaits, runOwned, type Owner } from "./ownership.ts";
 import { closeTargets, type Target } from "./targets.ts";
 import { terminateAll } from "./websocket.ts";
 
@@ -149,7 +149,7 @@ async function run(id: string, body: (context: RowContext) => Promise<void>, ms:
   });
   try {
     const outcome = await Promise.race([runOwned(owner, () => body(context)), deadline]);
-    if (outcome === TIMED_OUT) fatal(`row ${id} hit its ${ms} ms hang cap`);
+    if (outcome === TIMED_OUT) fatal(`row ${id} hit its ${ms} ms hang cap${waiting(owner)}`);
     if (!carriers.size) throw new Error(`row ${id} recorded no carrier`);
   } catch (error) {
     errors.push(asError(error));
@@ -176,6 +176,12 @@ async function run(id: string, body: (context: RowContext) => Promise<void>, ms:
   active = undefined;
   if (errors.length === 1) throw errors[0];
   if (errors.length) throw new AggregateError(errors, `row ${id}: ${errors.length} failures`);
+}
+
+/** The harness awaits `owner` was blocked on, for the hang cap's FATAL line. */
+function waiting(owner: Owner): string {
+  const pending = pendingWaits(owner);
+  return pending.length ? `; waiting on ${pending.join(", ")}` : "";
 }
 
 /**

@@ -31,6 +31,47 @@ export function refuseLate(kind: string): void {
   if (owner?.closed) owner.late(`${kind} created after the row ended`);
 }
 
+/** A named harness await that has not settled yet. */
+interface Wait {
+  readonly label: string;
+  readonly since: number;
+  readonly detail: (() => string) | undefined;
+}
+
+const waits = new WeakMap<Owner, Set<Wait>>();
+
+/**
+ * Runs `work` as a named wait of the current row. While it is unsettled, `pendingWaits` lists it,
+ * with `detail` (what the awaited process reported so far) when given, so a row stopped by its
+ * hang cap names the await it was blocked on.
+ */
+export async function waitFor<T>(
+  label: string,
+  work: () => Promise<T>,
+  detail?: () => string,
+): Promise<T> {
+  const owner = currentOwner();
+  if (!owner) return work();
+  let rowWaits = waits.get(owner);
+  if (!rowWaits) waits.set(owner, (rowWaits = new Set()));
+  const wait: Wait = { label, since: performance.now(), detail };
+  rowWaits.add(wait);
+  try {
+    return await work();
+  } finally {
+    rowWaits.delete(wait);
+  }
+}
+
+/** `owner`'s unsettled named waits, oldest first, each with how long it has waited. */
+export function pendingWaits(owner: Owner): string[] {
+  const now = performance.now();
+  return Array.from(waits.get(owner) ?? [], (wait) => {
+    const waited = `${wait.label} (${Math.round(now - wait.since)} ms)`;
+    return wait.detail ? `${waited}, ${wait.detail()}` : waited;
+  });
+}
+
 /** A set of live resources, each recorded with the row that created it (none outside rows). */
 export class Tracked<T> {
   readonly #entries = new Map<T, Owner | undefined>();
