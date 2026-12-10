@@ -6,11 +6,15 @@ import {
   stringSlice,
   encodeUtf8Prefix,
   decodeUtf8,
+  Int32ArrayConstructor,
 } from "./intrinsics.ts";
 import type { StartFailure } from "./start-errno.ts";
 
 export const START_DIAGNOSTIC_BYTES = 4096;
-export const START_DIAGNOSTIC_WORDS = 1 + START_DIAGNOSTIC_BYTES / 4;
+/** Diagnostic cells are Int32 words: a published length, then the packed text from this word. */
+export const START_DIAGNOSTIC_TEXT_WORD = 1;
+export const START_DIAGNOSTIC_WORDS =
+  START_DIAGNOSTIC_TEXT_WORD + START_DIAGNOSTIC_BYTES / Int32ArrayConstructor.BYTES_PER_ELEMENT;
 
 function prefix(value: string, length: number): string {
   return stringSlice(value, 0, length) + (value.length > length ? " [truncated]" : "");

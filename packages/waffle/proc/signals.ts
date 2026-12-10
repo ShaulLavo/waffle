@@ -27,6 +27,7 @@ import {
   controlExchange,
   controlNotify,
 } from "./control.ts";
+import { SIGNAL_STATE_WORDS } from "./directory/admission.ts";
 import {
   type OutcomeWord,
   claimOutcome,
@@ -130,12 +131,15 @@ export function createSignalState(source?: ControlCells | SharedArrayBuffer): Co
   const state =
     isInstance(source, TaggedCells) || isInt32Array(source)
       ? source
-      : new Int32ArrayConstructor(source ?? allocateSharedControl(65 * 4));
+      : new Int32ArrayConstructor(
+          source ??
+            allocateSharedControl(SIGNAL_STATE_WORDS * Int32ArrayConstructor.BYTES_PER_ELEMENT),
+        );
   if (
     !isSharedArrayBuffer(isInstance(state, TaggedCells) ? state.buffer : typedArrayBuffer(state)) ||
-    (isInstance(state, TaggedCells) ? state.length : typedArrayLength(state)) !== 65
+    (isInstance(state, TaggedCells) ? state.length : typedArrayLength(state)) !== SIGNAL_STATE_WORDS
   )
-    throw new TypeError("signal state must be 65 shared int32 cells");
+    throw new TypeError(`signal state must be ${SIGNAL_STATE_WORDS} shared int32 cells`);
   return state;
 }
 export function checkedSignalNumber(signal: number): number {
@@ -848,7 +852,7 @@ export function createLocalSignalTransport(): SignalTransport {
   const buffer = new ArrayBufferConstructor(LOCAL_SIGNAL_TRANSPORT_BYTES);
   return {
     outcome: new BigInt64ArrayConstructor(buffer, 0, 1),
-    signalState: new Int32ArrayConstructor(buffer, 8, 65),
+    signalState: new Int32ArrayConstructor(buffer, 8, SIGNAL_STATE_WORDS),
     interrupt: new Int32ArrayConstructor(buffer, 268, 1),
     requestedSignal: new Int32ArrayConstructor(buffer, 272, 1),
   };
