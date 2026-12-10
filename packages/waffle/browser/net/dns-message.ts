@@ -1,6 +1,9 @@
 // The DNS message facts the kernel forwarder checks (RFC 1035 §4.1, RFC 6891 §6.1): the header,
-// the one question and a query's EDNS payload size, plus the replies it writes itself. Every read
-// stays inside the message, and a compression pointer may only point backwards.
+// the one question and a query's EDNS payload size, the replies it writes itself, and the
+// addresses an answer gives its question's name. Every read stays inside the message, and a
+// compression pointer may only point backwards.
+import type { AddressAnswer } from "./name-hints.js";
+import { formatIpv6Bytes } from "./socket-lane-layout.js";
 
 /** Header RCODE values (RFC 1035 §4.1.1). */
 export const DnsRcode = {
@@ -18,6 +21,19 @@ const OPCODE_QUERY = 0;
 const CLASS_IN = 1;
 /** The EDNS pseudo-record (RFC 6891). */
 const TYPE_OPT = 41;
+const TYPE_A = 1;
+const TYPE_CNAME = 5;
+const TYPE_AAAA = 28;
+const IPV4_BYTES = 4;
+const IPV6_BYTES = 16;
+/** The most CNAME hops one answer may hold from the question name, as the relay allows. */
+const MAX_CHAIN = 8;
+/** RFC 2181 §8: a TTL with its top bit set is read as zero. */
+const TTL_MAX = 0x7fffffff;
+const RCODE_MASK = 0xf;
+/** A hostname label (RFC 1123), as the relay accepts in a grant. */
+const HOST_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const NUMERIC_NAME = /^[0-9.]+$/;
 
 const HeaderFlag = {
   Response: 0x8000,
@@ -52,6 +68,7 @@ const NAME_MAX = 255;
 /** Type, class, TTL and RDLENGTH after a record's owner name. */
 const RECORD_FIXED = 10;
 const RECORD_CLASS = 2;
+const RECORD_TTL = 4;
 const RECORD_RDLENGTH = 8;
 /** Type and class after the question name. */
 const QUESTION_FIXED = 4;
@@ -86,6 +103,8 @@ export type QueryReading =
   | { readonly query?: undefined; readonly reply: Uint8Array };
 
 const u16 = (bytes: Uint8Array, at: number): number => (bytes[at]! << 8) | bytes[at + 1]!;
+const u32 = (bytes: Uint8Array, at: number): number =>
+  u16(bytes, at) * 0x10000 + u16(bytes, at + 2);
 
 function setU16(bytes: Uint8Array, at: number, value: number): void {
   bytes[at] = value >> 8;
@@ -264,4 +283,141 @@ export function withId(message: Uint8Array, id: number): Uint8Array {
   const copy = message.slice();
   setU16(copy, Header.Id, id);
   return copy;
+}
+
+/** The addresses a response gives its question's name, for the kernel's name hints. */
+export interface NamedAnswers {
+  /** The question name: lowercase, dotted, without the root's trailing dot. */
+  readonly name: string;
+  readonly answers: readonly AddressAnswer[];
+}
+
+/** One Answer-section record, as far as a CNAME chain and its addresses need it. */
+interface AnswerRecord {
+  /** Canonical owner name. */
+  readonly owner: string;
+  readonly type: number;
+  readonly qclass: number;
+  readonly ttl: number;
+  /** A CNAME's canonical target. */
+  readonly target?: string;
+  /** An A or AAAA record's address. */
+  readonly address?: string;
+}
+
+const nameKey = (canonical: readonly number[]): string => String.fromCharCode(...canonical);
+
+/** The dotted hostname of a canonical name, or undefined if a relay grant could not name it. */
+function hostName(canonical: readonly number[]): string | undefined {
+  const labels: string[] = [];
+  for (let at = 0; canonical[at]! > 0; at += canonical[at]! + 1)
+    labels.push(String.fromCharCode(...canonical.slice(at + 1, at + 1 + canonical[at]!)));
+  const name = labels.join(".");
+  if (labels.length === 0 || NUMERIC_NAME.test(name)) return undefined;
+  return labels.every((label) => HOST_LABEL.test(label)) ? name : undefined;
+}
+
+function addressText(bytes: Uint8Array, type: number): string | undefined {
+  if (type === TYPE_A && bytes.byteLength === IPV4_BYTES) return bytes.join(".");
+  if (type === TYPE_AAAA && bytes.byteLength === IPV6_BYTES) return formatIpv6Bytes(bytes);
+  return undefined;
+}
+
+/** One record at `at` and where the next starts; undefined if it does not parse. */
+function readRecord(
+  bytes: Uint8Array,
+  at: number,
+): { readonly record: AnswerRecord; readonly next: number } | undefined {
+  const owner = readName(bytes, at);
+  if (!owner || owner.end + RECORD_FIXED > bytes.byteLength) return undefined;
+  const fixed = owner.end;
+  const data = fixed + RECORD_FIXED;
+  const next = data + u16(bytes, fixed + RECORD_RDLENGTH);
+  if (next > bytes.byteLength) return undefined;
+  const type = u16(bytes, fixed);
+  const ttl = u32(bytes, fixed + RECORD_TTL);
+  const record = {
+    owner: nameKey(owner.canonical),
+    type,
+    qclass: u16(bytes, fixed + RECORD_CLASS),
+    ttl: ttl > TTL_MAX ? 0 : ttl,
+  };
+  if (type === TYPE_CNAME) {
+    const target = readName(bytes, data);
+    if (!target || target.end > next) return undefined;
+    return { record: { ...record, target: nameKey(target.canonical) }, next };
+  }
+  if (type !== TYPE_A && type !== TYPE_AAAA) return { record, next };
+  const address = addressText(bytes.subarray(data, next), type);
+  return address === undefined ? undefined : { record: { ...record, address }, next };
+}
+
+function readAnswerRecords(bytes: Uint8Array, start: number): AnswerRecord[] | undefined {
+  const records: AnswerRecord[] = [];
+  let at = start;
+  for (let i = u16(bytes, Header.Answers); i > 0; i--) {
+    const read = readRecord(bytes, at);
+    if (!read) return undefined;
+    records.push(read.record);
+    at = read.next;
+  }
+  return records;
+}
+
+/**
+ * The CNAME chain from `question`: each name on it owns at most one CNAME, of class IN, to a name
+ * not yet on it, for at most `MAX_CHAIN` hops. Returns the name it ends at and the shortest TTL
+ * along it, or undefined for any other shape.
+ */
+function followChain(
+  question: string,
+  records: readonly AnswerRecord[],
+): { readonly end: string; readonly ttl: number } | undefined {
+  const visited = new Set([question]);
+  let name = question;
+  let ttl = TTL_MAX;
+  for (;;) {
+    const links = records.filter((record) => record.type === TYPE_CNAME && record.owner === name);
+    const link = links[0];
+    if (!link) return { end: name, ttl };
+    const target = link.target!;
+    const valid =
+      links.length === 1 &&
+      link.qclass === CLASS_IN &&
+      !visited.has(target) &&
+      visited.size <= MAX_CHAIN;
+    if (!valid) return undefined;
+    visited.add(target);
+    ttl = Math.min(ttl, link.ttl);
+    name = target;
+  }
+}
+
+/**
+ * The A or AAAA answers a complete NOERROR response gives its question's name: the records of the
+ * question's type and class IN owned by the end of its validated CNAME chain, each with the
+ * shortest TTL along that path. Undefined for a truncated response (RFC 2181 §9: its RRsets may be
+ * partial, and the client retries), another question type, a name no relay grant can hold, an
+ * invalid chain or a record that does not parse.
+ */
+export function readAddressAnswers(bytes: Uint8Array): NamedAnswers | undefined {
+  if (!readResponse(bytes)) return undefined;
+  const flags = u16(bytes, Header.Flags);
+  if ((flags & HeaderFlag.Truncated) !== 0 || (flags & RCODE_MASK) !== DnsRcode.NoError)
+    return undefined;
+  const question = readName(bytes, DNS_HEADER_BYTES)!;
+  const type = u16(bytes, question.end);
+  if (type !== TYPE_A && type !== TYPE_AAAA) return undefined;
+  if (u16(bytes, question.end + RECORD_CLASS) !== CLASS_IN) return undefined;
+  const name = hostName(question.canonical);
+  if (!name) return undefined;
+  const records = readAnswerRecords(bytes, question.end + QUESTION_FIXED);
+  if (!records) return undefined;
+  const chain = followChain(nameKey(question.canonical), records);
+  if (!chain) return undefined;
+  const answers = records
+    .filter((record) => record.owner === chain.end && record.type === type)
+    .filter((record) => record.qclass === CLASS_IN)
+    .map((record) => ({ address: record.address!, ttlSeconds: Math.min(chain.ttl, record.ttl) }));
+  return { name, answers };
 }

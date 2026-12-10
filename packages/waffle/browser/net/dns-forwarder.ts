@@ -1,12 +1,14 @@
 // The kernel DNS forwarder behind the namespace's reserved 127.0.0.1:53, like Docker's embedded
 // DNS or systemd-resolved's stub. Each query goes to the `resolve` of the egress record its
-// sender held when it sent (UDP) or connected (TCP); without one, the reply is SERVFAIL.
+// sender held when it sent (UDP) or connected (TCP); without one, the reply is SERVFAIL. A live
+// answer's addresses become name hints of that same record, which a later connect reads.
 // docs/host-abi.md "Name resolution" is the contract.
 import type { DatagramPort } from "./datagram-port.js";
 import {
   DNS_UDP_MAX,
   DnsRcode,
   errorReply,
+  readAddressAnswers,
   readQuery,
   readResponse,
   truncatedReply,
@@ -14,6 +16,7 @@ import {
   type DnsQuery,
 } from "./dns-message.js";
 import { DNS_PORT, type DnsService, type LoopbackSocket, type SocketSink } from "./namespace.js";
+import type { NameHints } from "./name-hints.js";
 import type { IpFamily } from "./net-constants.js";
 import type { NetworkEgress } from "./outbound.js";
 import { AGAIN, type PeerAddr } from "./protocol.js";
@@ -53,6 +56,8 @@ class Exchange {
     readonly sentId: number,
     readonly query: DnsQuery,
     readonly requester: Requester,
+    /** The record the query was sent with: its `resolve` answers, its hints learn the reply. */
+    readonly egress: NetworkEgress,
   ) {}
 }
 
@@ -62,6 +67,9 @@ export class DnsForwarder implements DnsService {
   private readonly sessions = new Set<TcpSession>();
   private nextId = Math.floor(Math.random() * ID_SPACE);
   private disposed = false;
+
+  /** `hints` takes the addresses of each answer the forwarder delivers. */
+  constructor(private readonly hints: NameHints) {}
 
   /** Pending exchanges and open TCP sessions, for leak checks. */
   get usage(): { readonly exchanges: number; readonly sessions: number } {
@@ -111,13 +119,13 @@ export class DnsForwarder implements DnsService {
     requester: Requester,
   ): void {
     const resolve = egress?.resolve;
-    if (!resolve || this.live.size >= PENDING_EXCHANGES) {
+    if (!egress || !resolve || this.live.size >= PENDING_EXCHANGES) {
       requester.answer(query, errorReply(query, DnsRcode.ServFail));
       if (requester.exchanges.size === 0) requester.settled();
       return;
     }
     this.nextId = (this.nextId + 1) % ID_SPACE;
-    const exchange = new Exchange(this.nextId, query, requester);
+    const exchange = new Exchange(this.nextId, query, requester, egress);
     this.live.add(exchange);
     requester.exchanges.add(exchange);
     exchange.timer = setTimeout(() => this.fail(exchange), EXCHANGE_DEADLINE_MS);
@@ -167,7 +175,8 @@ export class DnsForwarder implements DnsService {
 
   /**
    * A completion answers only its live exchange, and only with a response to the transaction ID
-   * and question the forwarder sent. Anything else is ignored; the deadline then answers.
+   * and question the forwarder sent. Anything else is ignored; the deadline then answers. Only
+   * an answered completion adds name hints.
    */
   private complete(exchange: Exchange, message: unknown): void {
     if (!this.live.has(exchange) || !(message instanceof Uint8Array)) return;
@@ -175,6 +184,8 @@ export class DnsForwarder implements DnsService {
     if (!response || response.id !== exchange.sentId) return;
     if (response.question.key !== exchange.query.question.key) return;
     this.settle(exchange);
+    const named = readAddressAnswers(message);
+    if (named) this.hints.learn(exchange.egress, named.name, named.answers);
     exchange.requester.answer(exchange.query, withId(message, exchange.query.id));
   }
 
