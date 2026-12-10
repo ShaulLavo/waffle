@@ -1,3 +1,2 @@
-// The site's home. Absolute, because the 404 page also answers unknown waffleos.dev names and
-// "home" must leave them for the apex.
+// The site's canonical home URL.
 export const SITE_HOME = "https://waffleos.dev/";
