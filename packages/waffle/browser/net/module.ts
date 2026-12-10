@@ -42,6 +42,7 @@ export type {
   NetDatagramTarget,
   NetOutboundStream,
   NetOutboundTarget,
+  NetResolve,
   NetworkEgress,
 } from "./outbound.js";
 
