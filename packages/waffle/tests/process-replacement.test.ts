@@ -5,7 +5,11 @@ import {
   swapGlobalWorker,
   useGlobalWorkerRestore,
 } from "./helpers/test-worker.js";
-import { BrowserProcessBroker, type BrokerPumpClock } from "../browser/process-broker.js";
+import {
+  BrowserProcessBroker,
+  createBrokerWith,
+  type BrokerPumpClock,
+} from "../browser/process-broker.js";
 import { MemoryGroups } from "../group/state.js";
 import {
   GroupOp,
@@ -264,7 +268,7 @@ async function fixture(
     }),
   });
   const reservations = options.reservations ?? testReservations();
-  const broker = new BrowserProcessBroker(
+  const broker = createBrokerWith(
     {
       identities,
       table,
@@ -1754,14 +1758,11 @@ test("an unclassified shared target is rejected after full module resolution", a
 /** The broker's pump on real timers, until `stop()`: no pump that comes due after it runs. */
 class StoppablePumpClock implements BrokerPumpClock {
   private stopped = false;
-  set(pump: () => void, delayMs: number): ReturnType<typeof setTimeout> {
-    return setTimeout(() => {
+  readonly set = (pump: () => void, delayMs: number): ReturnType<typeof setTimeout> =>
+    setTimeout(() => {
       if (!this.stopped) pump();
     }, delayMs);
-  }
-  clear(timer: ReturnType<typeof setTimeout>): void {
-    clearTimeout(timer);
-  }
+  readonly clear = (timer: ReturnType<typeof setTimeout>): void => clearTimeout(timer);
   stop(): void {
     this.stopped = true;
   }

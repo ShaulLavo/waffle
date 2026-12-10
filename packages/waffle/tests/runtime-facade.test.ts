@@ -653,15 +653,15 @@ async function resolveSource(source: Uint8Array | (() => Uint8Array | Promise<Ui
 
 test("source timing measures the original await without observing then twice", async () => {
   let thenReads = 0;
-  const source = bytes.slice();
-  // Only an own accessor counts the await's `then` lookups; a Proxy would not be a Uint8Array.
-  // oxlint-disable-next-line unicorn/no-thenable, eslint-js/no-restricted-syntax -- Count the original source await's lookup.
-  Object.defineProperty(source, "then", {
-    get() {
+  // Still a real Uint8Array; the await's `then` lookup reaches the inherited getter.
+  class ThenCountingBytes extends Uint8Array {
+    // oxlint-disable-next-line unicorn/no-thenable -- Count the original source await's lookup.
+    get then(): undefined {
       thenReads++;
       return undefined;
-    },
-  });
+    }
+  }
+  const source = new ThenCountingBytes(bytes);
   const { registry } = await resolveSource(() => source);
   performance.clearMeasures("waffle:program:source");
   const before = performance.now();

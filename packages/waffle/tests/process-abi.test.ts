@@ -12,6 +12,7 @@ import { VfsRuntimeClient } from "../vfs/runtime-bridge.js";
 import { ProcessABI, ProcessSignalExit, type ProcessABIOptions } from "../proc/abi.js";
 import { ExecutableRegistry } from "../proc/registry.js";
 import { ProcessSupervisor } from "../proc/supervisor.js";
+import { ProcessTable, type ProcessRecord } from "../proc/table.js";
 import { Signal } from "../proc/types.js";
 import { SIGNAL_PENDING, signalPending } from "../proc/signals.js";
 
@@ -29,10 +30,11 @@ const cleanups: (() => void)[] = [];
 afterEach(() => {
   for (const cleanup of cleanups.splice(0).reverse()) cleanup();
 });
-function fixture(overrides: Partial<ProcessABIOptions> = {}) {
+function fixture(overrides: Partial<ProcessABIOptions> = {}, table?: ProcessTable) {
   const fs = new TestVfs(),
     descriptors = new DescriptorTable();
   const supervisor = new ProcessSupervisor({
+    ...(table ? { table } : {}),
     registry: new ExecutableRegistry(),
     launch() {
       throw new Error("not launched by synchronous tests");
@@ -1053,36 +1055,56 @@ test("the wait hook receives the sequence captured before a racing ready publica
   expect(f.abi.imports.poll!(256, 1, -1, 512)).toBe(1);
 });
 
+/**
+ * The table's first record, the fixture's root, reads its `requestedSignal` through a getter, so
+ * a test can act at the supervisor's own read of that field.
+ */
+class ObservedSignalTable extends ProcessTable {
+  onRequestedSignal: ((requestedSignal: ProcessRecord["requestedSignal"]) => void) | undefined;
+  private observed = false;
+  override insert(record: ProcessRecord, admitted?: boolean): void {
+    if (this.observed) return super.insert(record, admitted);
+    this.observed = true;
+    const { requestedSignal } = record;
+    const observe = () => this.onRequestedSignal?.(requestedSignal);
+    super.insert(
+      {
+        ...record,
+        get requestedSignal() {
+          observe();
+          return requestedSignal;
+        },
+      },
+      admitted,
+    );
+  }
+}
+
 function holdSignalHintsUntilPollCapture(
+  table: ObservedSignalTable,
   signals: ReturnType<typeof fixture>["signals"],
   captured: Int32Array,
 ): () => void {
-  const descriptor = Object.getOwnPropertyDescriptor(signals, "requestedSignal")!;
-  const requestedSignal = signals.requestedSignal;
   let paused = false;
-  // oxlint-disable-next-line eslint-js/no-restricted-syntax -- Only an accessor pauses the supervisor's own publisher at its read of this data field.
-  Object.defineProperty(signals, "requestedSignal", {
-    configurable: true,
-    get() {
-      if (paused || (controlLoad(signals.signalState, 2) & SIGNAL_PENDING) === 0)
-        return requestedSignal;
-      paused = true;
-      expect(controlLoad(requestedSignal, 0)).toBe(0);
-      expect(controlLoad(signals.interrupt, 0)).toBe(0);
-      // Pause the real publisher after pending is visible but before its hint writes.
-      // This separate acknowledgement never wakes the poll's common-wake word.
-      controlWait(captured, 0, 0, 1000);
-      expect(controlLoad(captured, 0)).toBe(1);
-      return requestedSignal;
-    },
-  });
-  // oxlint-disable-next-line eslint-js/no-restricted-syntax -- Restores the record's original data field over the accessor.
-  return () => Object.defineProperty(signals, "requestedSignal", descriptor);
+  table.onRequestedSignal = (requestedSignal) => {
+    if (paused || (controlLoad(signals.signalState, 2) & SIGNAL_PENDING) === 0) return;
+    paused = true;
+    expect(controlLoad(requestedSignal, 0)).toBe(0);
+    expect(controlLoad(signals.interrupt, 0)).toBe(0);
+    // Pause the real publisher after pending is visible but before its hint writes.
+    // This separate acknowledgement never wakes the poll's common-wake word.
+    controlWait(captured, 0, 0, 1000);
+    expect(controlLoad(captured, 0)).toBe(1);
+  };
+  return () => {
+    table.onRequestedSignal = undefined;
+  };
 }
 
 for (const mode of ["signal", "signal-before-hint", "child"] as const) {
   test(`native worker poll wakes for a ${mode} change without any common-wake notification`, async () => {
-    const f = fixture(),
+    const table = new ObservedSignalTable();
+    const f = fixture({}, table),
       wake = new Int32Array(new SharedArrayBuffer(4));
     f.abi.imports.signal!(2, 2);
     const child = f.supervisor.reserveSpawn(f.pid, {
@@ -1111,7 +1133,9 @@ for (const mode of ["signal", "signal-before-hint", "child"] as const) {
         },
       },
     });
-    const restore = captured ? holdSignalHintsUntilPollCapture(f.signals, captured) : () => {};
+    const restore = captured
+      ? holdSignalHintsUntilPollCapture(table, f.signals, captured)
+      : () => {};
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const result = await new Promise<Record<string, unknown>>((resolve, reject) => {

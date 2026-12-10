@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { BrowserProcessBroker } from "../browser/process-broker.js";
+import { BrowserProcessBroker, createBrokerWith } from "../browser/process-broker.js";
 import type { ProcessFilesystem } from "../browser/process-broker/contracts.js";
 import type { NativeObservationOwner } from "../browser/process-broker/native-consumers.js";
 import type { OwnerRoots } from "../browser/process-broker/owner-roots.js";
@@ -93,7 +93,7 @@ function createBrokerFixture(options: {
   const owner = inProcessOwner();
   const filesystem = options.filesystem ?? defaultTestFilesystem();
   const errors: unknown[] = [];
-  const broker = new BrowserProcessBroker(
+  const broker = createBrokerWith(
     {
       processOwnerWorker: options.ownerSource ?? owner.source,
       reservations,

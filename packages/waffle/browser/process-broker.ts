@@ -113,19 +113,16 @@ export type {
 } from "./process-broker/contracts.js";
 import { ProcOperation } from "../proc/owner/proc-operation.js";
 
-/** Schedules the transport pump while images are live. */
+/** Schedules the transport pump while images are live. The broker calls both without a receiver. */
 export interface BrokerPumpClock {
-  set(pump: () => void, delayMs: number): ReturnType<typeof setTimeout>;
-  clear(timer: ReturnType<typeof setTimeout>): void;
+  readonly set: (pump: () => void, delayMs: number) => ReturnType<typeof setTimeout>;
+  readonly clear: (timer: ReturnType<typeof setTimeout>) => void;
 }
 
 type CollectRuntimeProcess = (pid: number, directory?: string) => void;
 
-/**
- * Strategies the broker resolves once, at construction. The runtime passes none and gets the
- * defaults; tests replace one instead of reaching into the broker's private state.
- */
-export interface BrokerStrategies {
+/** What a test may replace in one broker. Each is resolved once, at construction. */
+interface BrokerStrategies {
   readonly pumpClock?: BrokerPumpClock;
   /** Wraps the broker's process collection, so a test can fail or observe it. */
   readonly collectProcess?: (collect: CollectRuntimeProcess) => CollectRuntimeProcess;
@@ -133,10 +130,27 @@ export interface BrokerStrategies {
   readonly ownerLocks?: LockManager;
 }
 
-const hostPumpClock: BrokerPumpClock = {
-  set: (pump, delayMs) => setTimeout(pump, delayMs),
-  clear: (timer) => clearTimeout(timer),
-};
+const hostPumpClock: BrokerPumpClock = { set: setTimeout, clear: clearTimeout };
+
+/** The strategies `createBrokerWith` hands one construction. Module-private, so no export reaches it. */
+const constructionStrategies = new WeakMap<BrowserProcessBrokerOptions, BrokerStrategies>();
+
+/**
+ * Builds a broker with test strategies in place of the host's pump clock, process collection or
+ * process-owner exit proof. The package does not export it: `adapter/host` re-exports only the
+ * class, whose constructor takes the options alone and always uses the host's behaviour.
+ */
+export function createBrokerWith(
+  options: BrowserProcessBrokerOptions,
+  strategies: BrokerStrategies,
+): BrowserProcessBroker {
+  constructionStrategies.set(options, strategies);
+  try {
+    return new BrowserProcessBroker(options);
+  } finally {
+    constructionStrategies.delete(options);
+  }
+}
 
 export class BrowserProcessBroker {
   private readonly hostIdentity: RuntimeHostIdentity | null;
@@ -172,14 +186,13 @@ export class BrowserProcessBroker {
   private readonly collectRuntimeProcess: CollectRuntimeProcess;
   private readonly transport: WorkerProcessBroker;
   private readonly owners: OwnerRoots;
-  constructor(
-    private readonly options: BrowserProcessBrokerOptions,
-    strategies: BrokerStrategies = {},
-  ) {
-    this.pumpClock = strategies.pumpClock ?? hostPumpClock;
-    const collect: CollectRuntimeProcess = (pid, directory) =>
-      this.collectFromRoots(pid, directory);
-    this.collectRuntimeProcess = strategies.collectProcess?.(collect) ?? collect;
+  constructor(private readonly options: BrowserProcessBrokerOptions) {
+    const strategies = constructionStrategies.get(options);
+    this.pumpClock = strategies?.pumpClock ?? hostPumpClock;
+    // The host's collection is the method itself, called with the broker as its receiver.
+    this.collectRuntimeProcess =
+      strategies?.collectProcess?.((pid, directory) => this.collectFromRoots(pid, directory)) ??
+      this.collectFromRoots;
     this.accesses = createBrowserExecAccessBroker({
       registry: options.registry,
       table: options.table,
@@ -216,7 +229,7 @@ export class BrowserProcessBroker {
     this.descriptors = new DescriptorTransport(options, this.pipes, this.terminalOutputs);
     this.owners = new OwnerRoots({
       options,
-      ...(strategies.ownerLocks ? { ownerLocks: strategies.ownerLocks } : {}),
+      ...(strategies?.ownerLocks ? { ownerLocks: strategies.ownerLocks } : {}),
       suspended: () => this.suspended,
       registered: (pid) => this.transport.hasBinding(pid),
       sourceEgress: (sourceImage) => this.images.egress.ofImage(sourceImage),
@@ -1132,7 +1145,8 @@ export class BrowserProcessBroker {
   }
   private watch(): void {
     if (this.timer !== null || this.suspended) return;
-    this.timer = this.pumpClock.set(() => {
+    const { set } = this.pumpClock;
+    this.timer = set(() => {
       this.timer = null;
       try {
         this.transport.pump();
@@ -1150,7 +1164,8 @@ export class BrowserProcessBroker {
     this.images.cancelExecWaits();
     this.owners.host.dispose();
     this.workers.dispose();
-    if (this.timer !== null) this.pumpClock.clear(this.timer);
+    const { clear } = this.pumpClock;
+    if (this.timer !== null) clear(this.timer);
     this.timer = null;
     // Publish every outcome before running user revocation callbacks.
     for (const state of this.states()) requestSignalIfPresent(state.signals, 9);

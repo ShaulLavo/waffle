@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { BrowserProcessBroker } from "../browser/process-broker.js";
+import { createBrokerWith } from "../browser/process-broker.js";
 import type { ProcessFilesystem } from "../browser/process-broker/contracts.js";
 import type { OwnerRoots } from "../browser/process-broker/owner-roots.js";
 import { DescriptorTable } from "../core/descriptors.js";
@@ -68,7 +68,7 @@ test("Gate 4 (P1): owner-backed no-lifetime spawns retire pipe registry enrollme
   // Every pid the broker collects; `collectFault.next` fails the next collection once.
   const collectedPresetPids: number[] = [];
   const collectFault: { next?: Error } = {};
-  const broker = new BrowserProcessBroker(
+  const broker = createBrokerWith(
     {
       processOwnerWorker: owner.source,
       reservations,

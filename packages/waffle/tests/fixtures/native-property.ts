@@ -40,32 +40,77 @@ function resolvesToNative(target: object, key: PropertyKey): boolean {
   return false;
 }
 
-/** The global object, or a namespace of engine members such as `Atomics` or `WebAssembly`. */
-function isNativeNamespace(target: object): boolean {
-  return target === globalThis || Object.hasOwn(target, Symbol.toStringTag);
+/** `target` is the global object or one of its own bindings, such as `Atomics` or `Promise`. */
+function isGlobalBinding(target: object): boolean {
+  if (target === globalThis) return true;
+  for (const name of Object.getOwnPropertyNames(globalThis)) {
+    const binding = Object.getOwnPropertyDescriptor(globalThis, name);
+    if (binding && Object.hasOwn(binding, "value") && binding.value === target) return true;
+  }
+  return false;
 }
 
+const nativeThen = Promise.prototype.then;
+const ignoreRejection = (): void => {};
+
 /**
- * `target` is an instance of an engine class, such as a `WebAssembly.Memory`, `Response` or
- * `Promise`. Plain objects and functions are not: the test that made them owns them.
+ * Native `then` refuses a receiver without the promise slots before it reads anything. On a real
+ * promise it adds one silent reaction, which marks that promise handled.
  */
-function isNativeInstance(target: object): boolean {
-  const prototype: object | null = Object.getPrototypeOf(target);
-  if (prototype === null || prototype === Object.prototype || prototype === Function.prototype)
+function isPromise(target: object): boolean {
+  try {
+    Reflect.apply(nativeThen, target, [undefined, ignoreRejection]);
+    return true;
+  } catch {
     return false;
-  return isNativePrototype(prototype);
+  }
+}
+
+/** The first engine-provided getter `owner` defines; it checks its receiver's internal slots. */
+function nativeGetter(owner: object): ((this: unknown) => unknown) | undefined {
+  for (const key of Reflect.ownKeys(owner)) {
+    const getter = Object.getOwnPropertyDescriptor(owner, key)?.get;
+    if (isNativeFunction(getter)) return getter;
+  }
+  return undefined;
 }
 
 /**
- * The property belongs to the engine or host: a member of a native prototype, an own native
- * member of a native namespace, or a native member that an engine-class instance inherits. A
- * forwarding object such as `Object.create(Atomics)` and a test-owned function only inherit
- * theirs, so they are rejected.
+ * `target` was made by the engine or host: a native getter from its class accepts it as a
+ * receiver, or, for a promise, native `then` does. An object that only inherits from a native
+ * prototype, such as `Object.create(Promise.prototype)`, lacks the slots those check.
+ */
+function isBranded(target: object): boolean {
+  for (let owner = Object.getPrototypeOf(target) as object | null; owner;) {
+    if (owner === Object.prototype || owner === Function.prototype) return false;
+    if (owner === Promise.prototype) return isPromise(target);
+    const getter = nativeGetter(owner);
+    if (getter) return readsWith(getter, target);
+    owner = Object.getPrototypeOf(owner) as object | null;
+  }
+  return false;
+}
+
+function readsWith(getter: (this: unknown) => unknown, receiver: object): boolean {
+  try {
+    Reflect.apply(getter, receiver, []);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The property belongs to the engine or host, judged by where the target came from, not by its
+ * shape: a member of a native prototype, an own native member of the global object or one of its
+ * bindings (`Atomics.waitAsync`, `Promise.resolve`), or a native member that an object the engine
+ * made inherits (`memory.buffer`, `promise.then`). Test-owned objects are rejected even when they
+ * copy a native method, carry a native tag or inherit from a native prototype.
  */
 function isHostProperty(target: object, key: PropertyKey): boolean {
   if (isNativePrototype(target)) return true;
-  if (isNativeNamespace(target) && Object.hasOwn(target, key)) return resolvesToNative(target, key);
-  return isNativeInstance(target) && resolvesToNative(target, key);
+  if (Object.hasOwn(target, key) && isGlobalBinding(target)) return resolvesToNative(target, key);
+  return resolvesToNative(target, key) && isBranded(target);
 }
 
 /**
