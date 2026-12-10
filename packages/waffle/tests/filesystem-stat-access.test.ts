@@ -226,7 +226,7 @@ test("pathStatToFileStat computes blocks 0n for device and fifo", () => {
   const deviceStat = pathStatToFileStat(syntheticPathStat("device", 4096n));
   const fifoStat = pathStatToFileStat(syntheticPathStat("fifo", 4096n));
   const fileStat = pathStatToFileStat(syntheticPathStat("file", 4096n));
-  expect(deviceStat).toMatchObject({ kind: "file", blocks: 0n });
+  expect(deviceStat).toMatchObject({ kind: "file", charDevice: true, blocks: 0n });
   expect(fifoStat).toMatchObject({ kind: "fifo", blocks: 0n });
   expect(fileStat).toMatchObject({ kind: "file", blocks: 8n });
 
@@ -243,7 +243,8 @@ test("pathStatToFileStat computes blocks 0n for device and fifo", () => {
     },
   });
   const harness = createExtHarness(wrapped);
-  expect(harness.pathExt("devnode").stat).toMatchObject({ filetype: 4, flags: 7, blocks: 0n });
+  // A device is a character device, as on Linux.
+  expect(harness.pathExt("devnode").stat).toMatchObject({ filetype: 2, flags: 7, blocks: 0n });
   // Preview 1 has no FIFO filetype: filetype 0 with FILESTAT_EXT_FIFO (bit 3) set.
   expect(harness.pathExt("fifonode").stat).toMatchObject({ filetype: 0, flags: 15, blocks: 0n });
 });

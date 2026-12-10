@@ -1,5 +1,6 @@
 import type { FileStat } from "../filesystem.ts";
 import { NodeKinds } from "../node-kinds.js";
+import { FT_CHAR } from "./preview1-flags.js";
 
 /** Preview 1 `filestat`: dev, ino, filetype, nlink, size and three times (docs/host-abi.md). */
 export const FILESTAT_BYTES = 64;
@@ -40,7 +41,7 @@ function filetype(node: FileStat): number {
   if (node.kind === NodeKinds.DIRECTORY) return 3;
   if (node.kind === NodeKinds.SYMLINK) return 7;
   if (node.kind === NodeKinds.SOCKET) return 6;
-  if (node.ttyDevice !== undefined) return 2;
+  if (node.charDevice || node.ttyDevice !== undefined) return FT_CHAR;
   return 4;
 }
 

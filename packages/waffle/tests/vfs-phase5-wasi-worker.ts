@@ -1,4 +1,6 @@
+import { RIGHT_FD_READDIR } from "../core/rights.js";
 import { Wasi } from "../core/wasi.js";
+import { FT_CHAR } from "../core/wasi/preview1-flags.js";
 import { VfsGuestClient } from "../vfs/transport/guest-client.js";
 import { FcntlFdCmd } from "../vfs/transport/lane-layout.js";
 import type { CallerContext } from "../vfs/types.js";
@@ -257,6 +259,50 @@ function testCooperativeSocketsWatchesAndHandles(fs: VfsWasiFileSystem, root: nu
   fs.release(expRes.node);
 }
 
+/** As on Linux, stat and readdir report every devfs device as a character device. */
+function testDevfsCharacterDevices(fs: VfsWasiFileSystem): void {
+  const memory = new WebAssembly.Memory({ initial: 1 });
+  const wasi = new Wasi({
+    fs,
+    args: ["test"],
+    env: {},
+    preopens: { "/": "/" },
+    stdout() {},
+    stderr() {},
+    sleep() {},
+  });
+  wasi.bindMemory(memory);
+  const mem = new Uint8Array(memory.buffer);
+  const dv = new DataView(memory.buffer);
+  const pathFilestatGet = wasiCall(wasi, "path_filestat_get");
+  const pathOpen = wasiCall(wasi, "path_open");
+  const fdReaddir = wasiCall(wasi, "fd_readdir");
+  const fdClose = wasiCall(wasi, "fd_close");
+  const devices = ["null", "zero", "urandom", "tty", "ptmx"];
+  for (const name of devices) {
+    const raw = enc.encode(`dev/${name}`);
+    mem.set(raw, 1024);
+    assert(pathFilestatGet(3, 1, 1024, raw.byteLength, 2048) === 0, `stat dev/${name}`);
+    assert(dv.getUint8(2048 + 16) === FT_CHAR, `stat dev/${name} is not a character device`);
+  }
+  const dir = enc.encode("dev");
+  mem.set(dir, 1024);
+  assert(pathOpen(3, 1, 1024, dir.byteLength, 2, RIGHT_FD_READDIR, 0n, 0, 3072) === 0, "open dev");
+  const fd = dv.getUint32(3072, true);
+  assert(fdReaddir(fd, 8192, 8192, 0n, 3076) === 0, "readdir dev");
+  const used = dv.getUint32(3076, true);
+  const types = new Map<string, number>();
+  for (let at = 8192; at + 24 <= 8192 + used;) {
+    const length = dv.getUint32(at + 16, true);
+    types.set(dec.decode(mem.subarray(at + 24, at + 24 + length)), dv.getUint8(at + 20));
+    at += 24 + length;
+  }
+  for (const name of devices) {
+    assert(types.get(name) === FT_CHAR, `dirent dev/${name} is not a character device`);
+  }
+  assert(fdClose(fd) === 0, "close dev");
+}
+
 function testMountedDescriptorAliasesAndCooperative(fs: VfsWasiFileSystem, root: number): void {
   const stdoutChunks: string[] = [];
   const stderrChunks: string[] = [];
@@ -405,6 +451,7 @@ self.onmessage = (event: MessageEvent<WorkerTestMsg>) => {
     testDirsLinksAndProbes(fs, root);
     const { wasiSize, text } = testWasiPreview1AndLinks(fs, root);
     testMountedDescriptorAliasesAndCooperative(fs, root);
+    testDevfsCharacterDevices(fs);
     testCooperativeSocketsWatchesAndHandles(fs, root);
     fs.close();
     self.postMessage({ ok: true, wasiSize, text });

@@ -91,6 +91,11 @@ export interface FileStat {
   readonly procSelf?: true;
   /** Checked devfs TTY device identity (`ptmx`, `tty`, or generation-bound `pts`). */
   readonly ttyDevice?: TtyDeviceIdentity;
+  /**
+   * A character device, such as devfs's `null`, `zero` and `urandom`. Its `kind` stays `"file"`,
+   * since it is read and written as one; only its reported type differs.
+   */
+  readonly charDevice?: true;
 }
 export interface RetainIntent {
   readonly access?: "read" | "write" | "readwrite";
