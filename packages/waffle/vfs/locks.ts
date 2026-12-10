@@ -1,7 +1,7 @@
 // Node-run tools (tools/program-wasi-locks.ts) load this module directly, so its runtime imports
 // name their `.ts` sources.
-import { objectFreeze } from "../proc/intrinsics/core.ts";
-import { Errno, VfsErrnoError } from "./errno.ts";
+import { objectFreeze } from "../proc/intrinsics/core.js";
+import { Errno, VfsErrnoError } from "./errno.js";
 import type { InodeId, LockConflict, LockRequest } from "./types.js";
 
 /** The lock families a request names: BSD `flock`, POSIX record locks and open-file-description locks. */

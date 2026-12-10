@@ -23,15 +23,41 @@ import {
 } from "../packages/waffle/core/wasi/lock-commands.ts";
 import { RIGHT_FD_READ, RIGHT_FD_WRITE } from "../packages/waffle/core/rights.ts";
 import { FT_DIR, FT_FILE } from "../packages/waffle/core/wasi/preview1-flags.ts";
-import { Errno, isVfsErrnoError } from "../packages/waffle/vfs/errno.ts";
-import {
-  absoluteLockRange,
-  type LockHolder,
-  type LockIdentity,
-  LockStyle,
-  VfsLockManager,
-} from "../packages/waffle/vfs/locks.ts";
+import * as nodeModule from "node:module";
+import type { ResolveFnOutput, ResolveHookContext } from "node:module";
+import type { LockHolder, LockIdentity } from "../packages/waffle/vfs/locks.ts";
 import type { LockRequest } from "../packages/waffle/vfs/types.ts";
+
+const MODULE_NOT_FOUND = "ERR_MODULE_NOT_FOUND";
+
+/**
+ * The lock table's modules name their neighbours with `.js`, as the published package's type
+ * check requires. Bun and the bundler resolve those to the `.ts` sources; Node strips types but
+ * does not, so under Node a relative `.js` that is missing resolves to its `.ts` source.
+ */
+function resolveTypeScriptSource(
+  specifier: string,
+  context: ResolveHookContext,
+  next: (specifier: string, context?: Partial<ResolveHookContext>) => ResolveFnOutput,
+): ResolveFnOutput {
+  try {
+    return next(specifier, context);
+  } catch (error) {
+    const relative = specifier.startsWith("./") || specifier.startsWith("../");
+    const missing = (error as { code?: unknown }).code === MODULE_NOT_FOUND;
+    if (!relative || !missing || !specifier.endsWith(".js")) throw error;
+    return next(`${specifier.slice(0, -".js".length)}.ts`, context);
+  }
+}
+
+// Bun has no registerHooks and needs none.
+if (typeof nodeModule.registerHooks === "function") {
+  nodeModule.registerHooks({ resolve: resolveTypeScriptSource });
+}
+const { Errno, isVfsErrnoError } = await import("../packages/waffle/vfs/errno.ts");
+const { absoluteLockRange, LockStyle, VfsLockManager } = await import(
+  "../packages/waffle/vfs/locks.ts"
+);
 
 /** The Preview 1 calls the stock lock imports describe, close and renumber a descriptor with. */
 export interface StockLockPreview1 {
