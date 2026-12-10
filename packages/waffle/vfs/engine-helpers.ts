@@ -1,6 +1,6 @@
 import { isDot, isDotDot, joinPathComponents, parseBytePath, validateEntryName } from "./bytes.js";
 import { Errno, VfsErrnoError, isVfsErrnoError } from "./errno.js";
-import { refusesDirectoryOpen } from "../core/control/open-rules.js";
+import { type OpenIntent, refusesDirectoryOpen } from "../core/control/open-rules.js";
 import type { SharedOfdState, VfsOpenFile } from "./ofd.js";
 import {
   ACCESS_EXEC,
@@ -680,7 +680,17 @@ function accessMaskFor(access: OpenOptions["access"]): number {
   return ACCESS_READ | ACCESS_WRITE;
 }
 
-/** Validate target inode kind, executable lease write protection, and access bits for `openInner`. */
+/** What a kernel open asks of the file it reaches, for the shared open rules. */
+export function openIntentOf(
+  options: OpenOptions,
+): Pick<OpenIntent, "create" | "truncate" | "write"> {
+  return {
+    create: options.create === true,
+    truncate: options.truncate === true,
+    write: options.access === OpenAccess.WRITE || options.access === OpenAccess.READWRITE,
+  };
+}
+
 /** Retain the inode when reopening an existing open file. */
 export async function retainReopenResources(
   mount: MountNode,
@@ -695,6 +705,7 @@ export async function retainReopenResources(
   }
 }
 
+/** Validate target inode kind, executable lease write protection, and access bits for `openInner`. */
 export function validateOpenTarget(params: {
   readonly inode: InodeRecord;
   readonly mountFlags: MountFlags;
@@ -702,8 +713,6 @@ export function validateOpenTarget(params: {
   readonly options: OpenOptions;
   readonly caller: CallerContext;
 }): void {
-  const wantsWrite =
-    params.options.access === OpenAccess.WRITE || params.options.access === OpenAccess.READWRITE;
   if (params.inode.kind === NodeKinds.SYMLINK) {
     throw new VfsErrnoError(Errno.ELOOP, "Cannot open symlink directly with noFollow");
   }
@@ -713,12 +722,10 @@ export function validateOpenTarget(params: {
   ) {
     throw new VfsErrnoError(Errno.ENOTDIR, "O_DIRECTORY requires a directory target");
   }
-  const intent = {
-    create: params.options.create === true,
-    truncate: params.options.truncate === true,
-    write: wantsWrite,
-  };
-  if (params.inode.kind === NodeKinds.DIRECTORY && refusesDirectoryOpen(intent)) {
+  if (
+    params.inode.kind === NodeKinds.DIRECTORY &&
+    refusesDirectoryOpen(openIntentOf(params.options))
+  ) {
     throw new VfsErrnoError(Errno.EISDIR, "Cannot open directory with write, truncate, or create");
   }
   if (params.createdNow) return;

@@ -22,12 +22,12 @@ export interface OpenIntent {
 }
 
 /**
- * The errno an open reports for a descriptor name such as `/dev/fd/N`, or undefined when it opens
- * the descriptor's file. On Linux the name is a symbolic link to the open file: `O_EXCL`, which
- * implies `O_NOFOLLOW`, finds it (EEXIST), and an open that does not follow it finds the link.
- * `O_CREAT` alone opens the file without creating anything.
+ * The errno an open reports for a final symbolic link, or undefined when it follows the link. A
+ * descriptor name such as `/dev/fd/N` is such a link to the open file. `O_EXCL`, which implies
+ * `O_NOFOLLOW`, finds the link (EEXIST), and an open that does not follow it finds the link.
+ * `O_CREAT` alone follows it without creating anything.
  */
-export function descriptorNameErrno<T>(
+export function finalLinkErrno<T>(
   intent: Pick<OpenIntent, "create" | "exclusive" | "directory">,
   follow: boolean,
   errnos: { readonly EEXIST: T; readonly ENOTDIR: T; readonly ELOOP: T },

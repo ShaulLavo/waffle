@@ -201,7 +201,6 @@ export function openInode(
   // A filesystem create already decided access, including the creator's right to any new mode.
   if (!opened && deniesAccess(fs, handle, base)) return -2;
   if (oflags & O_DIRECTORY && kind !== NodeKinds.DIRECTORY) return -54;
-  if (oflags & O_TRUNC && kind === NodeKinds.DIRECTORY) return -31;
   // Linux ignores O_TRUNC on anything but a regular file, such as a FIFO.
   if (oflags & O_TRUNC && stat.kind === NodeKinds.FILE) {
     const error = fs.resize(handle, 0n, true);

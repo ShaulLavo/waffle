@@ -190,6 +190,24 @@ test("openInode respects adapter effective permissions even when stat.mode diffe
   }
 });
 
+test("O_TRUNC of a directory the caller may not read is EISDIR, as Linux's may_open answers", () => {
+  const mem = new MemFS();
+  mem.mkdirp("/locked");
+  const lockedIno = mem.stat(mem.handleForNode(mem.lookup("/locked")!)).ino;
+  const fs = Object.create(mem) as FileSystem;
+  fs.permissions = (h) =>
+    mem.stat(h).ino === lockedIno
+      ? { mode: 0, modeSupported: 0o777, access: 0, accessSupported: 7 }
+      : mem.permissions(h);
+  const host = makeHost(fs);
+
+  // EISDIR comes before the permission check that refuses the plain open.
+  expect(host.openRaw(3, "locked", { base: RIGHT_FD_READ }).errno).toBe(2);
+  expect(host.openRaw(3, "locked", { oflags: O_TRUNC, base: RIGHT_FD_READ }).errno).toBe(31);
+  const directoryTruncate = { oflags: O_DIRECTORY | O_TRUNC, base: RIGHT_FD_READ };
+  expect(host.openRaw(3, "locked", directoryTruncate).errno).toBe(31);
+});
+
 test("str uses a zero-copy view on fixed unshared memory and copies resizable or shared memory", () => {
   const mem = new MemFS();
   mem.writeFile("/fixed.txt", "ok");

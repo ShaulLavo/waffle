@@ -1,6 +1,6 @@
 import { ELOOP, ENXIO } from "../control/errno.js";
 import {
-  descriptorNameErrno,
+  finalLinkErrno,
   type OpenIntent,
   refusesDirectoryOpen,
   slashedCreateErrno,
@@ -761,7 +761,7 @@ function openVirtualAlias(
   const source = state.descriptors.get(alias.source);
   if (!source) return ENOENT;
   const intent = openIntent(oflags, write);
-  const refused = descriptorNameErrno(intent, follow, OPEN_ERRNOS);
+  const refused = finalLinkErrno(intent, follow, OPEN_ERRNOS);
   if (refused !== undefined) return refused;
   if (source.resource.kind === NodeKinds.DIRECTORY && refusesDirectoryOpen(intent)) return EISDIR;
   // The reopen itself takes neither O_CREAT nor O_EXCL.

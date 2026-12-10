@@ -15,6 +15,7 @@ import {
   type MountNode,
   type RetainedDirRef,
   type WasiEngineHost,
+  openIntentOf,
 } from "../engine-helpers.js";
 import { reopenOpenFile } from "../engine-wasi-ops.js";
 import { Errno, isVfsErrnoError, VfsErrnoError } from "../errno.js";
@@ -31,12 +32,10 @@ import { CanonicalOfd, type LastRefDrop, type ProcessFdTable, OfdResourceKind } 
 import type { PinWordRegistry } from "./slot-table.js";
 import { socketKernelRightsToWasiMask, socketWasiRightsToKernelMask } from "./socket-rights.js";
 import { NodeKinds } from "../../core/node-kinds.js";
-import { OpenAccess } from "../../core/open-access.js";
 import {
-  descriptorNameErrno,
+  finalLinkErrno,
   refusesDirectoryOpen,
   slashedCreateErrno,
-  unfollowedLinkErrno,
 } from "../../core/control/open-rules.js";
 import { SyntheticName, SyntheticKind, stdioFdForName } from "../../core/synthetic-names.js";
 import {
@@ -335,10 +334,14 @@ class StagedNamespaceWalker {
     return undefined;
   }
 
-  /** Refuses a final link this open does not follow, as Linux does. */
-  private refuseUnfollowedLink(): never {
-    const errno = unfollowedLinkErrno(this.directory, Errno);
-    throw new VfsErrnoError(errno, "Final symbolic link not followed");
+  /** Refuses a final link, a real one or a descriptor name, that this open may not follow. */
+  private refuseFinalLink(): void {
+    const exclusive = this.finalLink === "exclusive-create";
+    // A trailing slash follows a final link even under O_NOFOLLOW.
+    const follow = this.finalLink === "follow" || this.hasTrailingSlash();
+    const intent = { create: this.create, exclusive, directory: this.directory };
+    const errno = finalLinkErrno(intent, follow, Errno);
+    if (errno !== undefined) throw new VfsErrnoError(errno, "Final symbolic link not followed");
   }
 
   /** O_CREAT of a name ending in '/' creates and follows nothing; see {@link slashedCreateErrno}. */
@@ -352,12 +355,7 @@ class StagedNamespaceWalker {
     const spec = this.ctx.guestFds.get(guestFd);
     if (!spec) throw new VfsErrnoError(Errno.ENOENT, `Descriptor ${guestFd} is not open`);
     if (this.isFinal()) {
-      const exclusive = this.finalLink === "exclusive-create";
-      // A trailing slash follows the name even under O_NOFOLLOW.
-      const follow = this.finalLink === "follow" || this.hasTrailingSlash();
-      const intent = { create: this.create, exclusive, directory: this.directory };
-      const errno = descriptorNameErrno(intent, follow, Errno);
-      if (errno !== undefined) throw new VfsErrnoError(errno, "Descriptor name is a link");
+      this.refuseFinalLink();
       return { kind: "fd-alias", guestFd, trailingSlash: this.hasTrailingSlash() };
     }
     if ((spec.flags & StageGuestFdFlag.IS_VFS) === 0) {
@@ -484,15 +482,8 @@ class StagedNamespaceWalker {
       const stepped = await this.stepProcSelf(mount, inode.ino);
       if (stepped) return undefined;
     }
-    const final = this.isFinal();
-    // An exclusive create named with a trailing slash was refused in step(), before the lookup.
-    if (final && this.finalLink === "exclusive-create") {
-      throw new VfsErrnoError(Errno.EEXIST, "File already exists");
-    }
-    // A trailing slash follows a final link even under O_NOFOLLOW.
-    if (final && this.finalLink === "nofollow" && !this.hasTrailingSlash()) {
-      this.refuseUnfollowedLink();
-    }
+    // A create named with a trailing slash was refused in step(), before the lookup.
+    if (this.isFinal()) this.refuseFinalLink();
     if (++this.expansions > SYMLOOP_MAX) {
       throw new VfsErrnoError(Errno.ELOOP, "Too many levels of symbolic links");
     }
@@ -630,9 +621,8 @@ function openSyntheticFile(
   if (action.options.create && action.options.exclusive) {
     throw new VfsErrnoError(Errno.EEXIST, `${action.path} already exists`);
   }
-  const wantsWrite =
-    action.options.access === OpenAccess.WRITE || action.options.access === OpenAccess.READWRITE;
-  if (action.options.truncate || wantsWrite) {
+  const { truncate, write } = openIntentOf(action.options);
+  if (truncate || write) {
     throw new VfsErrnoError(Errno.EACCES, `${action.path} is read-only`);
   }
   return makeVirtualOfd(ctx, action.path, action.nonBlock, {
@@ -794,14 +784,7 @@ async function reopenStagedFdAlias(
   const sourceFile = entry.ofd.resource.file;
   const stat = await sourceFile.stat();
   if (stat.kind === NodeKinds.DIRECTORY) {
-    const write =
-      action.options.access === OpenAccess.WRITE || action.options.access === OpenAccess.READWRITE;
-    const intent = {
-      create: action.options.create === true,
-      truncate: action.options.truncate === true,
-      write,
-    };
-    if (refusesDirectoryOpen(intent)) {
+    if (refusesDirectoryOpen(openIntentOf(action.options))) {
       throw new VfsErrnoError(Errno.EISDIR, "Cannot create, truncate or write a directory");
     }
     const rights = intersectNonFileOrThrow(spec, action, RIGHT_FD_WRITE);
