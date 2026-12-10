@@ -170,6 +170,11 @@ function record(sent: Map<number, SharedArrayBuffer[]>, index: number, value: un
   if (buffers.length) sent.set(index, buffers);
 }
 
+/** A flag the owner Worker's reply carried unchecked: only the literal `true` sets it. */
+function isLiteralTrue(value: unknown): boolean {
+  return value === true;
+}
+
 function ownerPipeKey(root: number, id: string): string {
   return `pipe:${root}:${id}`;
 }
@@ -1578,7 +1583,7 @@ export class ProcessOwnerHost {
     const pending = this.pendingExecCommits.get(message.id);
     if (!pending) return;
     this.pendingExecCommits.delete(message.id);
-    if (message.ok) pending.resolve(message.fatal);
+    if (isLiteralTrue(message.ok)) pending.resolve(message.fatal);
     else pending.reject(new ProcessError(message.errno ?? ProcessErrno.SRCH, "exec-commit failed"));
   }
 
@@ -1588,10 +1593,10 @@ export class ProcessOwnerHost {
     const pending = this.pendingSignalRequests.get(message.id);
     if (!pending) return;
     this.pendingSignalRequests.delete(message.id);
-    if (message.ok) {
+    if (isLiteralTrue(message.ok)) {
       pending.resolve({
-        found: message.found,
-        delivered: message.delivered,
+        found: isLiteralTrue(message.found),
+        delivered: isLiteralTrue(message.delivered),
         pids: message.pids,
         fatalPids: message.fatalPids,
       });
