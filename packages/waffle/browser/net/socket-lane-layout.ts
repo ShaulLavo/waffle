@@ -7,6 +7,13 @@
 export const NET_LANE_HEADER_BYTES = 4096;
 export const NET_LANE_PAYLOAD_BYTES = 65_536;
 export const NET_LANE_BYTES = NET_LANE_HEADER_BYTES + NET_LANE_PAYLOAD_BYTES;
+const NET_WORD_BYTES = Int32Array.BYTES_PER_ELEMENT;
+export const NET_LANE_HEADER_WORDS = NET_LANE_HEADER_BYTES / NET_WORD_BYTES;
+
+/** Byte offset of lane header word `word`, for a one-word view that Atomics waits on alone. */
+export function netWordByteOffset(word: number): number {
+  return word * NET_WORD_BYTES;
+}
 
 /** Int32 word indices inside the 4 KiB lane header. Word 0 is the per-lane non-recycled park word. */
 export const NET_WORD_PARK = 0;
@@ -47,8 +54,8 @@ export const NET_CLOSED_LIVE = 0;
  * `SENDTO` request, the source of a `RECVFROM` reply. 0 means no address.
  */
 export const NET_WORD_ADDR_LEN = 32;
-/** Byte offset and size of the reserved address region, inside the lane header. */
-export const NET_ADDR_BYTE_OFFSET = 33 * 4;
+/** Byte offset and size of the reserved address region, inside the lane header after its length word. */
+export const NET_ADDR_BYTE_OFFSET = netWordByteOffset(NET_WORD_ADDR_LEN + 1);
 export const NET_ADDR_BYTES = 128;
 
 export const NET_STATE_IDLE = 0;
@@ -222,9 +229,9 @@ export function closeSocketLaneViews(
  */
 export function closeSocketLane(lane: SharedArrayBuffer, reason: SocketLaneCloseReason): void {
   closeSocketLaneViews(
-    new Int32Array(lane, 0, NET_LANE_HEADER_BYTES / 4),
-    new Int32Array(lane, NET_WORD_PARK * 4, 1),
-    new Int32Array(lane, NET_WORD_POLL_NOTIFY * 4, 1),
+    new Int32Array(lane, 0, NET_LANE_HEADER_WORDS),
+    new Int32Array(lane, netWordByteOffset(NET_WORD_PARK), 1),
+    new Int32Array(lane, netWordByteOffset(NET_WORD_POLL_NOTIFY), 1),
     reason,
   );
 }

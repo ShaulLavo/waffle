@@ -16,7 +16,7 @@ import {
   FD_RIGHT_SET_FLAGS,
   FD_RIGHT_STAT,
   FD_RIGHT_WRITE,
-  KernelProcessTable,
+  FsContextTable,
   PinWordRegistry,
   ProcessFdTable,
   SLOT_GEN,
@@ -150,7 +150,7 @@ async function createFilesystemFixture(budgetBytes = 64 * 1024 * 1024) {
     reservations.dispose();
   });
   await fs.ready();
-  const processTable = Reflect.get(fake.kernel, "processTable") as KernelProcessTable;
+  const processTable = Reflect.get(fake.kernel, "processTable") as FsContextTable;
   return { reservations, fs, fake, processTable };
 }
 
@@ -286,7 +286,7 @@ describe("D1a-2a: slot-table ticketing, WORD_PIN_DESC_ID wiring, and attachSlotT
     await engine.mount({ at: "/", driver: new TmpfsDriver({ rootMode: 0o755 }), type: "tmpfs" });
     const pinRegistry = new PinWordRegistry();
     const drops: LastRefDrop[] = [];
-    const processTable = new KernelProcessTable(engine, {
+    const processTable = new FsContextTable(engine, {
       pinRegistry,
       onLastRef: (drop) => drops.push(drop),
     });
@@ -522,7 +522,7 @@ describe("D1a-2a: slot-table ticketing, WORD_PIN_DESC_ID wiring, and attachSlotT
     const engine = new VfsEngine();
     await engine.mount({ at: "/", driver: new TmpfsDriver({ rootMode: 0o755 }), type: "tmpfs" });
     const pinRegistry = new PinWordRegistry();
-    const processTable = new KernelProcessTable(engine, { pinRegistry });
+    const processTable = new FsContextTable(engine, { pinRegistry });
     const supervisor = new LaneSupervisor({ ownerEpoch: 1 });
     const dispatcher = new VfsKernelDispatcher(engine, supervisor, { processTable, pinRegistry });
     const caller: CallerContext = { ...ROOT_CALLER, contextKey: 55 };

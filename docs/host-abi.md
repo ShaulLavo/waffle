@@ -312,7 +312,13 @@ Explicit `fd_sync` and `fd_datasync` still invoke the backend barrier. `CREAT` o
 `DIRECTORY` returns `ENOTDIR` (54), and unknown flag bits return `EINVAL`.
 
 Regular-file reopen checks [inode access policy](permissions.md) for read and write access.
-A write-only descriptor can reopen for reading when the inode permits reading. The caller's
+A write-only descriptor can reopen for reading when the inode permits reading. As on Linux, a
+write or `TRUNC` reopen of a file on a read-only mount fails with `EROFS` (69), and one the inode's
+mode refuses fails with `EACCES` (2), whatever access the source descriptor has. After those
+inode and mount checks, the kernel still checks the source descriptor's own rights: a reopen
+asking for access they do not cover fails with `EACCES` (2), so reopening never widens a
+descriptor whose rights were narrowed. A `TRUNC` reopen of a directory fails with `EISDIR` (31)
+on any mount. The caller's
 live `/` preopen must carry `PATH_OPEN`, every requested right must fit the root preopen's
 inheriting rights, and `TRUNC` requires the root preopen's `PATH_FILESTAT_SET_SIZE` right.
 The source descriptor must also carry any requested [mode-mutation rights](#inode-mode-mutation)
@@ -351,11 +357,19 @@ does not reach the descriptor unless a trailing slash follows the name. Because 
 these names before the filesystem, a filesystem entry at one of them answers `stat` but not an
 open.
 `runtime_fs.path_open_cooperative` does the same when it confirms an alias. `O_TRUNC` empties a
-regular file and leaves a terminal, pipe or other stream alone, so a shell's
-`echo x > /dev/stderr` works. As on Linux, `O_TRUNC` asks for write permission on the file
-(`EACCES`, 2, otherwise) and empties it even in a read-only open, in `path_open` and spawn open
-actions alike. These are WASI-only virtual names: the filesystem does not
+regular file and leaves a terminal, pipe, devfs device such as `/dev/zero` or `/dev/full`, or other
+stream alone, so a shell's `echo x > /dev/stderr` works and `O_WRONLY | O_TRUNC` opens
+`/dev/full`, whose write then fails with `ENOSPC` (51). As on Linux, `O_TRUNC` asks for write
+permission on the file (`EACCES`, 2, otherwise) and empties it even in a read-only open, in
+`path_open` and spawn open actions alike. `fd_pread` of a devfs device reads what `fd_read` reads:
+zeros from `/dev/zero` and `/dev/full`. These are WASI-only virtual names: the filesystem does not
 install per-process entries or symlinks.
+
+`Wasi` does not truncate for an `O_TRUNC` open itself. A `FileSystem` given to `new Wasi({ fs })`,
+such as one an embedder passes through `@waffle-os/runtime/adapter/worker`, receives the flag as
+`truncate: true` in the intent of `retain`, `reopen` or `create`. In that same open it must check
+write permission, empty a regular file, and leave a device, FIFO or other kind untouched. Waffle's
+kernel-backed filesystem does this in the kernel's open.
 
 A `wasi-libc` pathname open requests rights derived from the root preopen's inheriting mask,
 which includes both extended [mode-mutation rights](#inode-mode-mutation). When `path_open`

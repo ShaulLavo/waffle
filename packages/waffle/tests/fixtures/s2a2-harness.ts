@@ -25,11 +25,7 @@ import {
   type WorkerProcessTransport,
 } from "../../proc/worker-client.js";
 import { VfsEngine } from "../../vfs/engine.js";
-import {
-  KernelProcessTable,
-  PinWordRegistry,
-  slotTableByteLength,
-} from "../../vfs/kernel/index.js";
+import { FsContextTable, PinWordRegistry, slotTableByteLength } from "../../vfs/kernel/index.js";
 import { TmpfsDriver } from "../../vfs/tmpfs.js";
 import { LaneSupervisor, VfsGuestClient, VfsKernelDispatcher } from "../../vfs/transport/index.js";
 import { LANE_TOTAL_BYTES, WORD_OWNER_EPOCH } from "../../vfs/transport/lane-layout.js";
@@ -208,7 +204,7 @@ export async function createS2a2KernelEnv() {
   const supervisor = new LaneSupervisor({ ownerEpoch: 1 });
   const engine = new VfsEngine();
   await engine.mount({ at: "/", driver: new TmpfsDriver({ rootMode: 0o777 }) });
-  const processTable = new KernelProcessTable(engine, { pinRegistry });
+  const processTable = new FsContextTable(engine, { pinRegistry });
   const dispatcher = new VfsKernelDispatcher(engine, supervisor, {
     useWaitAsyncDoorbell: true,
     pinRegistry,

@@ -4,7 +4,7 @@ import { DiskfsDriver } from "../vfs/diskfs/engine.js";
 import { FaultingMemoryDisk } from "../vfs/diskfs/disk.js";
 import { VfsEngine } from "../vfs/engine.js";
 import { Errno, VfsErrnoError } from "../vfs/errno.js";
-import { KernelProcessTable } from "../vfs/kernel/index.js";
+import { FsContextTable } from "../vfs/kernel/index.js";
 import {
   VfsRuntimeClient,
   allocateVfsIdentity,
@@ -69,7 +69,7 @@ async function kernelFixture(tmpfsBytes = 64 * 1024 * 1024) {
     type: "tmpfs",
     driver: new TmpfsDriver({ budget, rootMode: 0o777, uid: 0, gid: 0 }),
   });
-  const processTable = new KernelProcessTable(engine);
+  const processTable = new FsContextTable(engine);
   const supervisor = new LaneSupervisor({ ownerEpoch: 1 });
   const dispatcher = new VfsKernelDispatcher(engine, supervisor, { processTable });
   const allocator = createIdentityAllocator();
