@@ -22,6 +22,11 @@ import {
   takeSignal,
 } from "../packages/waffle/proc/signals.ts";
 import { ProcessError, Signal } from "../packages/waffle/proc/types.ts";
+import { RIGHT_FD_FILESTAT_SET_SIZE, RIGHT_FD_WRITE } from "../packages/waffle/core/rights.ts";
+import {
+  LOOKUP_SYMLINK_FOLLOW,
+  PREVIEW1_OFLAGS,
+} from "../packages/waffle/core/wasi/preview1-flags.ts";
 
 const EFAULT = 21;
 const EINTR = 27;
@@ -47,11 +52,6 @@ export interface StockPreview1 {
   fd_close(fd: number): number;
 }
 
-/** The Preview 1 oflags (`creat`, `directory`, `excl`, `trunc`); the profile's private bits sit above. */
-const PREVIEW1_OFLAGS = 0b1111;
-const LOOKUP_SYMLINK_FOLLOW = 1;
-const RIGHT_FD_WRITE = 0x40n;
-const RIGHT_FD_FILESTAT_SET_SIZE = 0x40_0000n;
 const FD_BYTES = 4;
 
 /**

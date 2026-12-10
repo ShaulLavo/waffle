@@ -28,6 +28,7 @@ import {
   FDFLAG_SYNC,
 } from "./fd-flags.js";
 import { NodeKinds } from "./node-kinds.js";
+import { O_CREAT, O_EXCL, PREVIEW1_OFLAGS } from "./wasi/preview1-flags.js";
 import { OpenAccess } from "./open-access.js";
 import { SyntheticName } from "./synthetic-names.js";
 import {
@@ -94,7 +95,7 @@ export function reopenDescriptor(
 ): number {
   const source = table.get(fd);
   if (!source) return -8;
-  if (oflags & ~15 || oflags & 5) return -28;
+  if (oflags & ~PREVIEW1_OFLAGS || oflags & (O_CREAT | O_EXCL)) return -28;
   const invalidFlags = descriptorFlagError(fdflags);
   if (invalidFlags) return -invalidFlags;
   base = BigInt.asUintN(64, base);
@@ -215,7 +216,8 @@ export function openInode(
   return table.open(resource, base, inheriting, () => releaseOriginOfd(fs, resource));
 }
 
-function deniesAccess(fs: FileSystem, handle: number, base: bigint): boolean {
+/** Whether the inode's permission bits refuse the access `base` asks for. */
+export function deniesAccess(fs: FileSystem, handle: number, base: bigint): boolean {
   const access = (base & READ ? 4 : 0) | (base & WRITE ? 2 : 0);
   const permissions = fs.permissions?.(handle);
   return (

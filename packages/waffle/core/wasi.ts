@@ -64,6 +64,7 @@ import {
 } from "./descriptors.js";
 import { memoryViews } from "./memory-views.js";
 import { DataViewFilestatWriter, PREVIEW1_FILESTAT, type FilestatRecord } from "./wasi/filestat.js";
+import { truncatePathIn } from "./wasi/truncate.js";
 import { type GuestWatchReadiness } from "./guest-watch.js";
 import { isCanonicalPath, pathByteLength, writePathBytes } from "./path-bytes.js";
 import { DeviceEndpoint, SlotKind } from "./slot-kind.js";
@@ -892,20 +893,11 @@ export class Wasi {
     );
   }
 
-  /**
-   * `truncate`: set the size of the file `path` names, following a final link. As Linux's
-   * `vfs_truncate`, a directory is EISDIR and any other non-regular file EINVAL, each before the
-   * filesystem checks write permission, and nothing is opened.
-   */
+  /** `truncate`: see {@link truncatePathIn}. */
   truncatePath(fd: number, ptr: number, len: number, size: bigint): number {
-    return this.pathCall(fd, ptr, len, RIGHT_PATH_FILESTAT_SET_SIZE, FinalLookup.FOLLOW, (path) => {
-      if (path.node === undefined) return ENOENT;
-      const kind = this.opts.fs.stat(path.node).kind;
-      if (kind === NodeKinds.DIRECTORY) return EISDIR;
-      if (kind !== NodeKinds.FILE) return EINVAL;
-      if (!isSupportedFileSize(size)) return EFBIG;
-      return this.opts.fs.resize(path.node, Number(size), true);
-    });
+    return withPathDir(this.state, fd, RIGHT_PATH_FILESTAT_SET_SIZE, (target) =>
+      truncatePathIn(this.state, target, ptr, len, size),
+    );
   }
 
   /** Write the target of symlink `node` to guest `buf` (at most `capacity` bytes), its length to `used`. */
