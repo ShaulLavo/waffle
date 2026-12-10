@@ -187,30 +187,12 @@ struct Facts<'a> {
 
 fn facts(bytes: &[u8]) -> Result<Facts<'_>, TransformError> {
     let mut facts = Facts::default();
-    let mut globals = 0;
     for payload in Parser::new(0).parse_all(bytes) {
         match payload? {
-            Payload::ImportSection(reader) => {
-                for import in reader.into_imports() {
-                    match import?.ty {
-                        TypeRef::Global(_) => facts.imported_globals += 1,
-                        TypeRef::Table(_) => facts.tables += 1,
-                        _ => {}
-                    }
-                }
-                globals = facts.imported_globals;
-            }
+            Payload::ImportSection(reader) => import_facts(reader, &mut facts)?,
             Payload::TypeSection(reader) => type_facts(reader, &mut facts)?,
             Payload::TableSection(reader) => facts.tables += reader.count(),
-            Payload::GlobalSection(reader) => {
-                for global in reader {
-                    let ty = global?.ty;
-                    if ty.mutable && !crate::admit::is_reference(ty.content_type) {
-                        facts.saved_globals.push((globals, ty.content_type));
-                    }
-                    globals += 1;
-                }
-            }
+            Payload::GlobalSection(reader) => global_facts(reader, &mut facts)?,
             Payload::ExportSection(reader) => {
                 for export in reader {
                     let export = export?;
@@ -228,6 +210,35 @@ fn facts(bytes: &[u8]) -> Result<Facts<'_>, TransformError> {
         }
     }
     Ok(facts)
+}
+
+/// Counts imported globals and tables: defined ones are numbered after them.
+fn import_facts(
+    reader: wasmparser::ImportSectionReader<'_>,
+    facts: &mut Facts<'_>,
+) -> Result<(), TransformError> {
+    for import in reader.into_imports() {
+        match import?.ty {
+            TypeRef::Global(_) => facts.imported_globals += 1,
+            TypeRef::Table(_) => facts.tables += 1,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// The globals image: defined mutable numeric globals, in index order.
+fn global_facts(
+    reader: wasmparser::GlobalSectionReader<'_>,
+    facts: &mut Facts<'_>,
+) -> Result<(), TransformError> {
+    for (index, global) in (facts.imported_globals..).zip(reader) {
+        let ty = global?.ty;
+        if ty.mutable && !crate::admit::is_reference(ty.content_type) {
+            facts.saved_globals.push((index, ty.content_type));
+        }
+    }
+    Ok(())
 }
 
 fn type_facts<'a>(
@@ -320,9 +331,7 @@ fn emit_code(
         let function = imported + position as u32;
         let body = pending.body.clone();
         if !closure.contains(function) {
-            let mut validator = pending.validate.into_validator(allocations);
-            validator.validate(&pending.body)?;
-            allocations = validator.into_allocations();
+            allocations = ir::validate(pending, allocations, admission, function, &module.types)?;
             remap.parse_function_body(&mut section, body)?;
             continue;
         }
@@ -945,12 +954,8 @@ impl Writer<'_, '_> {
             .map(|(index, name)| (self.remap.function(*index), String::from(*name)))
             .collect();
         let fixed = self.shared.functions;
-        let count = fixed.fixed(&self.shared.levers) as usize;
-        let leading = runtime::FUNCTION_NAMES.iter().take(7);
-        let record = runtime::FUNCTION_NAMES[7..].iter().take(count - 7);
-        for (offset, name) in leading.chain(record).enumerate() {
-            functions.push((fixed.leaf + offset as u32, String::from(*name)));
-        }
+        let named = fixed.names(&self.shared.levers);
+        functions.extend(named.map(|(index, name)| (index, String::from(name))));
         for (function, ordinal) in &self.copies.ordinal {
             if let Some(name) = self.module.names.get(function) {
                 let copy = format!("{name}{}", runtime::REWIND_COPY_SUFFIX);
@@ -959,8 +964,11 @@ impl Writer<'_, '_> {
         }
         for layout in 0..self.shared.layouts.len() as u32 {
             let save = fixed.layouts + 2 * layout;
-            functions.push((save, format!("__wafflify_save_{layout}")));
-            functions.push((save + 1, format!("__wafflify_restore_{layout}")));
+            functions.push((save, format!("{}{layout}", runtime::SAVE_HELPER_PREFIX)));
+            functions.push((
+                save + 1,
+                format!("{}{layout}", runtime::RESTORE_HELPER_PREFIX),
+            ));
         }
         functions.sort_by_key(|(index, _)| *index);
         let mut map = NameMap::new();

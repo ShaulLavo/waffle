@@ -45,7 +45,7 @@
 //!
 //! The walk keeps its own stack, so deeply nested input can't exhaust the native stack.
 
-use crate::ir::{FunctionIr, Item, Kind};
+use crate::ir::{FunctionIr, Item, Kind, Node, Site};
 use crate::module::Callee;
 use crate::runtime::{self, RuntimeError, Shared, encode_type, zero};
 use alloc::borrow::Cow;
@@ -411,13 +411,7 @@ fn allocate_temps(
                 stack.push((node, arm + 1, 0));
                 continue;
             }
-            // A route writes the condition in a trampoline, so it is held for the whole `if`:
-            // no temporary restored inside the `if` may share its local.
-            let held = &node_temps[node as usize];
-            let mut release: Vec<u32> = held.condition.into_iter().collect();
-            release.extend_from_slice(&held.params);
-            release.extend_from_slice(&held.outer);
-            temps.release(&release);
+            release_construct(temps, &node_temps[node as usize]);
             continue;
         };
         if let Some(top) = stack.last_mut() {
@@ -430,34 +424,55 @@ fn allocate_temps(
                     .iter()
                     .flat_map(|(node, _, _)| node_temps[*node as usize].outer.iter().copied())
                     .collect();
-                let info = &ir.sites[site as usize];
-                if info.beneath.is_empty() {
-                    continue;
-                }
                 let assigned = &mut site_temps[site as usize];
-                assigned.args = temps.alloc_all(&info.params);
-                assigned.beneath = temps.alloc_all(&info.beneath);
-                temps.release(&assigned.args);
-                assigned.results = temps.alloc_all(&info.results);
-                temps.release(&assigned.results);
-                temps.release(&assigned.beneath);
+                assign_site_temps(&ir.sites[site as usize], temps, assigned);
             }
             Item::Node(child) => {
-                let child_data = &ir.nodes[child as usize];
                 if is_target(ir, merged, current) {
+                    let spilled = spilled_params[child as usize];
                     let assigned = &mut node_temps[child as usize];
-                    if child_data.kind == Kind::If {
-                        assigned.condition = Some(temps.alloc(ValType::I32));
-                    }
-                    if spilled_params[child as usize] {
-                        assigned.params = temps.alloc_all(&child_data.params);
-                    }
-                    assigned.outer = temps.alloc_all(&child_data.outer);
+                    assign_node_temps(&ir.nodes[child as usize], spilled, temps, assigned);
                 }
                 stack.push((child, 0, 0));
             }
         }
     }
+}
+
+/// A construct's end releases its temporaries. A route writes an `if`'s condition in a
+/// trampoline, so it is held for the whole `if`: no temporary restored inside the `if` may share
+/// its local.
+fn release_construct(temps: &mut Temps, held: &NodeTemps) {
+    let mut release: Vec<u32> = held.condition.into_iter().collect();
+    release.extend_from_slice(&held.params);
+    release.extend_from_slice(&held.outer);
+    temps.release(&release);
+}
+
+/// A site with values beneath its arguments holds them in temporaries across the call, with its
+/// arguments and results in temporaries of their own while they are reordered.
+fn assign_site_temps(info: &Site, temps: &mut Temps, assigned: &mut SiteTemps) {
+    if info.beneath.is_empty() {
+        return;
+    }
+    assigned.args = temps.alloc_all(&info.params);
+    assigned.beneath = temps.alloc_all(&info.beneath);
+    temps.release(&assigned.args);
+    assigned.results = temps.alloc_all(&info.results);
+    temps.release(&assigned.results);
+    temps.release(&assigned.beneath);
+}
+
+/// A routed construct holds its condition (an `if`), its spilled parameters and the values
+/// beneath it in temporaries until it ends.
+fn assign_node_temps(node: &Node, spilled: bool, temps: &mut Temps, assigned: &mut NodeTemps) {
+    if node.kind == Kind::If {
+        assigned.condition = Some(temps.alloc(ValType::I32));
+    }
+    if spilled {
+        assigned.params = temps.alloc_all(&node.params);
+    }
+    assigned.outer = temps.alloc_all(&node.outer);
 }
 
 /// Emits one closure function. Returns `None` when the function holds no live site and is
@@ -621,7 +636,7 @@ impl Emitter<'_, '_> {
                 top.2 += 1;
             }
             match current {
-                Item::Op(op) => self.operator(op, &stack),
+                Item::Op(op) => self.operator(op, &stack)?,
                 Item::Site(site) => self.site(site)?,
                 Item::Node(child) => self.enter_node(&mut stack, current, child)?,
             }
@@ -687,29 +702,7 @@ impl Emitter<'_, '_> {
             .filter(|item| is_target(self.ir, &self.plan.merged, *item))
             .collect();
         for target in targets.iter().rev() {
-            match *target {
-                Item::Site(site) => {
-                    let results = self.ir.sites[site as usize].results.clone();
-                    let ty = self.block_type(&[], &results)?;
-                    self.after_label[site as usize] = self.open(ty, Label::After);
-                    self.rewind_label[site as usize] = self.open(BlockType::Empty, Label::Rewind);
-                }
-                Item::Node(child) if self.ir.nodes[child as usize].kind == Kind::If => {
-                    self.join_label[child as usize] = self.open(BlockType::Empty, Label::Join);
-                    let arms = self.ir.nodes[child as usize].arms.len() as u32;
-                    for routed in (0..arms).rev() {
-                        if self.plan.range[child as usize][routed as usize].1 == 0 {
-                            continue;
-                        }
-                        let label = self.open(BlockType::Empty, Label::Trampoline);
-                        self.trampoline_label.insert((child, routed), label);
-                    }
-                }
-                Item::Node(child) => {
-                    self.route_label[child as usize] = self.open(BlockType::Empty, Label::Route);
-                }
-                Item::Op(_) => {}
-            }
+            self.open_target(*target)?;
         }
         if self.plan.host[node as usize][arm as usize] {
             self.check(node, arm)?;
@@ -721,6 +714,46 @@ impl Emitter<'_, '_> {
             }
         }
         Ok(())
+    }
+
+    /// A route target's blocks: a site's result and rewind blocks, a routed `if`'s join and
+    /// trampolines, or another construct's route block.
+    fn open_target(&mut self, target: Item) -> Result<(), RuntimeError> {
+        match target {
+            Item::Site(site) => {
+                let results = self.ir.sites[site as usize].results.clone();
+                let ty = self.block_type(&[], &results)?;
+                self.after_label[site as usize] = self.open(ty, Label::After);
+                self.rewind_label[site as usize] = self.open(BlockType::Empty, Label::Rewind);
+            }
+            Item::Node(child) if self.ir.nodes[child as usize].kind == Kind::If => {
+                self.open_trampolines(child);
+            }
+            Item::Node(child) => {
+                self.route_label[child as usize] = self.open(BlockType::Empty, Label::Route);
+            }
+            Item::Op(_) => {}
+        }
+        Ok(())
+    }
+
+    /// A routed `if`'s join block, then one trampoline per arm with sites, last arm outermost.
+    fn open_trampolines(&mut self, child: u32) {
+        self.join_label[child as usize] = self.open(BlockType::Empty, Label::Join);
+        let arms: Vec<u32> = self.routed_arms(child).map(|(arm, _, _)| arm).collect();
+        for arm in arms.into_iter().rev() {
+            let label = self.open(BlockType::Empty, Label::Trampoline);
+            self.trampoline_label.insert((child, arm), label);
+        }
+    }
+
+    /// A routed `if`'s arms that hold sites: the arm, its first site and its site count.
+    fn routed_arms(&self, child: u32) -> impl Iterator<Item = (u32, u32, u32)> + '_ {
+        self.plan.range[child as usize]
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, sites))| *sites != 0)
+            .map(|(arm, &(first_site, sites))| (arm as u32, first_site, sites))
     }
 
     /// The chain of arms from a check's head down to its host.
@@ -751,37 +784,34 @@ impl Emitter<'_, '_> {
         };
         for &(node, arm) in chain {
             for item in &self.ir.nodes[node as usize].arms[arm as usize].items {
-                match *item {
-                    Item::Site(site) => assign(site, 1, self.rewind_label[site as usize]),
-                    Item::Node(child) if is_target(self.ir, &self.plan.merged, *item) => {
-                        let data = &self.ir.nodes[child as usize];
-                        if data.kind != Kind::If {
-                            assign(
-                                data.first_site,
-                                data.sites,
-                                self.route_label[child as usize],
-                            );
-                            continue;
-                        }
-                        for (routed, &(first_site, sites)) in
-                            self.plan.range[child as usize].iter().enumerate()
-                        {
-                            if sites == 0 {
-                                continue;
-                            }
-                            let label = self
-                                .trampoline_label
-                                .get(&(child, routed as u32))
-                                .copied()
-                                .unwrap_or(NONE);
-                            assign(first_site, sites, label);
-                        }
-                    }
-                    _ => {}
-                }
+                self.target_ranges(*item, &mut assign);
             }
         }
         targets
+    }
+
+    /// The sites an item routes and the label each range routes to: a site to its rewind block,
+    /// a routed `if`'s arms to their trampolines, another routed construct to its route block.
+    fn target_ranges(&self, item: Item, assign: &mut impl FnMut(u32, u32, u32)) {
+        match item {
+            Item::Site(site) => assign(site, 1, self.rewind_label[site as usize]),
+            Item::Node(child) if is_target(self.ir, &self.plan.merged, item) => {
+                let data = &self.ir.nodes[child as usize];
+                if data.kind != Kind::If {
+                    assign(
+                        data.first_site,
+                        data.sites,
+                        self.route_label[child as usize],
+                    );
+                    return;
+                }
+                for (arm, first_site, sites) in self.routed_arms(child) {
+                    let label = self.trampoline_label.get(&(child, arm));
+                    assign(first_site, sites, label.copied().unwrap_or(NONE));
+                }
+            }
+            Item::Op(_) | Item::Node(_) => {}
+        }
     }
 
     /// One routing check: `global.get $mode; if; [entry restore]; br_table; end`.
@@ -927,7 +957,7 @@ impl Emitter<'_, '_> {
         self.depth(self.node_label[target as usize])
     }
 
-    fn operator(&mut self, op: u32, stack: &[(u32, u32, usize, bool)]) {
+    fn operator(&mut self, op: u32, stack: &[(u32, u32, usize, bool)]) -> Result<(), RuntimeError> {
         let operator = &self.ir.ops[op as usize];
         let instruction = match operator {
             Operator::Br { relative_depth } => {
@@ -937,20 +967,21 @@ impl Emitter<'_, '_> {
                 Instruction::BrIf(self.branch_depth(*relative_depth, stack))
             }
             Operator::BrTable { targets } => {
-                let depths: Vec<u32> = targets
+                let depths = targets
                     .targets()
-                    .filter_map(Result::ok)
-                    .map(|depth| self.branch_depth(depth, stack))
-                    .collect();
+                    .map(|depth| depth.map(|depth| self.branch_depth(depth, stack)))
+                    .collect::<Result<Vec<u32>, _>>()
+                    .map_err(|_| RuntimeError::UnencodableOperator(op))?;
                 let default = self.branch_depth(targets.default(), stack);
                 Instruction::BrTable(Cow::Owned(depths), default)
             }
-            other => match self.remap.instruction(other.clone()) {
-                Ok(instruction) => instruction,
-                Err(_) => Instruction::Unreachable,
-            },
+            other => self
+                .remap
+                .instruction(other.clone())
+                .map_err(|_| RuntimeError::UnencodableOperator(op))?,
         };
         self.out.instruction(&instruction);
+        Ok(())
     }
 
     fn call_instruction(&mut self, site: u32) -> Instruction<'static> {

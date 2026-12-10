@@ -13,14 +13,14 @@ use crate::admit::{self, Admission, OperatorClass, Rule};
 use crate::closure::Closure;
 use crate::liveness::{self, CfgBuilder, SolveBudget};
 use crate::module::{self, Callee, Module, PendingBody, ScanError};
-use crate::walk::{Locals, catch_label, define_locals, func_type};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use wasmparser::types::Types;
+use wasmparser::types::{CoreTypeId, Types};
 use wasmparser::{
-    BlockType, FuncValidator, FuncValidatorAllocations, Operator, ValType, ValidatorResources,
+    BlockType, Catch, CompositeInnerType, FuncType, FuncValidator, FuncValidatorAllocations,
+    FunctionBody, Operator, ValType, ValidatorResources,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,6 +133,71 @@ pub fn callee_signature(module: &Module<'_>, callee: Callee) -> (Vec<ValType>, V
         || (Vec::new(), Vec::new()),
         |func| (Vec::from(func.params()), Vec::from(func.results())),
     )
+}
+
+pub fn func_type(types: &Types, id: CoreTypeId) -> Option<&FuncType> {
+    match &types[id].composite_type.inner {
+        CompositeInnerType::Func(func) => Some(func),
+        _ => None,
+    }
+}
+
+/// A function's locals: parameters, then declared locals, in index order.
+pub struct Locals {
+    pub types: Vec<ValType>,
+    /// Declaration groups, as the body declares them: (count, type).
+    pub declared: Vec<(u32, ValType)>,
+}
+
+/// Defines the body's declared locals in the validator, rejecting the types admission refuses.
+pub fn define_locals(
+    validator: &mut FuncValidator<ValidatorResources>,
+    body: &FunctionBody<'_>,
+    params: &[ValType],
+    admission: &mut Admission,
+    function: u32,
+) -> Result<Locals, ScanError> {
+    let mut types = Vec::from(params);
+    let mut declared = Vec::new();
+    let mut reader = body.get_locals_reader()?;
+    for _ in 0..reader.get_count() {
+        let offset = reader.original_position();
+        let (count, ty) = reader.read()?;
+        validator.define_locals(offset, count, ty)?;
+        if !admit::value_type_admitted(ty) {
+            admission.reject(Rule::Gc, format!("{ty} local"), Some(function), offset);
+        }
+        types.extend(core::iter::repeat_n(ty, count as usize));
+        declared.push((count, ty));
+    }
+    Ok(Locals { types, declared })
+}
+
+/// Validates a function outside the closure.
+pub fn validate(
+    pending: PendingBody<'_>,
+    allocations: FuncValidatorAllocations,
+    admission: &mut Admission,
+    function: u32,
+    types: &Types,
+) -> Result<FuncValidatorAllocations, ScanError> {
+    let mut validator = pending.validate.into_validator(allocations);
+    let params = func_type(types, types.as_ref().core_function_at(function))
+        .map(|func| Vec::from(func.params()));
+    define_locals(
+        &mut validator,
+        &pending.body,
+        &params.unwrap_or_default(),
+        admission,
+        function,
+    )?;
+    let mut reader = pending.body.get_operators_reader()?;
+    while !reader.eof() {
+        let (op, offset) = reader.read_with_offset()?;
+        validator.op(offset, &op)?;
+    }
+    reader.finish()?;
+    Ok(validator.into_allocations())
 }
 
 struct Builder<'m, 'a> {
@@ -582,5 +647,14 @@ impl<'a> Builder<'_, 'a> {
             data.first_site = if count[node] == 0 { 0 } else { first[node] };
             data.sites = count[node];
         }
+    }
+}
+
+pub fn catch_label(catch: Catch) -> u32 {
+    match catch {
+        Catch::One { label, .. }
+        | Catch::OneRef { label, .. }
+        | Catch::All { label }
+        | Catch::AllRef { label } => label,
     }
 }

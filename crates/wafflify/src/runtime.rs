@@ -45,7 +45,7 @@ impl Default for Levers {
     }
 }
 
-/// A value type the generated code cannot handle.
+/// A value or operator the generated code cannot handle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RuntimeError {
     /// A reference in a record layout or the globals image. Admission keeps references from
@@ -55,6 +55,9 @@ pub enum RuntimeError {
     /// A type `wasm-encoder` cannot re-encode: a heap type given as a rec-group or canonical
     /// index, which only a validator's resolved types contain.
     Unencodable(ValType),
+    /// An input operator `wasm-encoder` cannot re-encode, by its index in the function's
+    /// operators. The input was validated, so this is a gap in the re-encoder.
+    UnencodableOperator(u32),
 }
 
 pub fn encode_type(ty: ValType) -> Result<wasm_encoder::ValType, RuntimeError> {
@@ -138,8 +141,8 @@ pub struct PassFunctions {
     pub layouts: u32,
 }
 
-/// Names of the fixed functions, for the name section.
-pub const FUNCTION_NAMES: [&str; 9] = [
+/// Names of the functions every transformed module has, in index order from the leaf.
+pub const FUNCTION_NAMES: [&str; 7] = [
     "__wafflify_leaf",
     "__wafflify_root",
     "__wafflify_rewind",
@@ -147,9 +150,10 @@ pub const FUNCTION_NAMES: [&str; 9] = [
     "__wafflify_arena",
     "__wafflify_grow",
     "__wafflify_pop_chunk",
-    "__wafflify_push",
-    "__wafflify_pop",
 ];
+/// Names of the shared record helpers, which follow those functions with `record_helpers`.
+pub const RECORD_HELPER_NAMES: [&str; 2] = ["__wafflify_push", "__wafflify_pop"];
+const ALWAYS: u32 = FUNCTION_NAMES.len() as u32;
 
 /// Every name the pass gives its functions starts with this.
 pub const GENERATED_PREFIX: &str = "__wafflify_";
@@ -163,7 +167,11 @@ pub const RESTORE_HELPER_PREFIX: &str = "__wafflify_restore_";
 
 impl PassFunctions {
     pub fn after(functions: u32, levers: &Levers) -> PassFunctions {
-        let record = if levers.record_helpers { 2 } else { 0 };
+        let record = if levers.record_helpers {
+            RECORD_HELPER_NAMES.len() as u32
+        } else {
+            0
+        };
         PassFunctions {
             leaf: functions,
             root: functions + 1,
@@ -172,15 +180,20 @@ impl PassFunctions {
             arena: functions + 4,
             grow: functions + 5,
             pop_chunk: functions + 6,
-            push: functions + 7,
-            pop: functions + 8,
-            layouts: functions + 7 + record,
+            push: functions + ALWAYS,
+            pop: functions + ALWAYS + 1,
+            layouts: functions + ALWAYS + record,
         }
     }
 
-    /// Fixed functions, in index order.
-    pub fn fixed(&self, levers: &Levers) -> u32 {
-        7 + if levers.record_helpers { 2 } else { 0 }
+    /// The functions before the layout helpers with their names, in index order.
+    pub fn names(&self, levers: &Levers) -> impl Iterator<Item = (u32, &'static str)> + use<> {
+        let record: &[&'static str] = if levers.record_helpers {
+            &RECORD_HELPER_NAMES
+        } else {
+            &[]
+        };
+        (self.leaf..).zip(FUNCTION_NAMES.iter().chain(record).copied())
     }
 }
 
@@ -1269,7 +1282,10 @@ mod tests {
     /// The oracle tells a trap in generated code from a program trap by this prefix.
     #[test]
     fn every_generated_name_has_the_prefix() {
-        let names = FUNCTION_NAMES.iter().chain(&GLOBAL_NAMES);
+        let names = FUNCTION_NAMES
+            .iter()
+            .chain(&RECORD_HELPER_NAMES)
+            .chain(&GLOBAL_NAMES);
         let helpers = [SAVE_HELPER_PREFIX, RESTORE_HELPER_PREFIX];
         for name in names.chain(&helpers) {
             assert!(name.starts_with(GENERATED_PREFIX), "{name}");

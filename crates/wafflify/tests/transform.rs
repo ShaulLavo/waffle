@@ -424,6 +424,18 @@ fn rejects_modules_without_what_the_pass_needs() {
     assert_eq!(rejected_module(&no_root), ["missing-root"]);
 }
 
+/// Functions outside the closure go through the same local checks as the report's admission.
+#[test]
+fn rejects_a_typed_reference_local_outside_the_closure() {
+    let wat = format!(
+        r#"(module {SUSPEND} (memory 1) (type $t (func))
+            (func (local (ref null $t)))
+            (func (export "_start") (drop (call $suspend (i32.const 0) (i32.const 0)))))"#
+    );
+    assert_eq!(rejected_module(&module(&wat)), ["gc"]);
+    assert_eq!(common::rules(&wat), ["gc"]);
+}
+
 /// The leaf replaces the import, so the import may only be called directly. Every other way to
 /// reach it would leave a table entry, a global or an export pointing at a removed function.
 #[test]

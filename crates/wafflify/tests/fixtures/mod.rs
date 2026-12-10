@@ -37,7 +37,7 @@ fn global_stubs() -> String {
     stubs.join("\n    ")
 }
 
-/// Signatures of the fixed functions, in [`runtime::FUNCTION_NAMES`] order. `_start` takes and
+/// Signatures of the fixed functions, in [`PassFunctions::names`] order. `_start` takes and
 /// returns nothing in every fixture.
 const FIXED_SIGNATURES: [&str; 9] = [
     "(param i32 i32) (result i32)",
@@ -101,13 +101,12 @@ fn list(kind: &str, types: &[ValType]) -> String {
     format!("({kind} {})", types.join(" "))
 }
 
-/// The generated functions as stubs, in [`PassFunctions`] order: the fixed ones named from
-/// [`runtime::FUNCTION_NAMES`], then each layout's save and restore helper.
+/// The generated functions as stubs, in [`PassFunctions`] order: the fixed ones by their names,
+/// then each layout's save and restore helper.
 fn function_stubs(levers: &Levers, layouts: &[Vec<ValType>]) -> String {
-    let fixed = PassFunctions::after(0, levers).fixed(levers) as usize;
-    let names = runtime::FUNCTION_NAMES.iter().zip(FIXED_SIGNATURES);
+    let fixed = PassFunctions::after(0, levers).names(levers);
+    let names = fixed.map(|(_, name)| name).zip(FIXED_SIGNATURES);
     let mut stubs: Vec<String> = names
-        .take(fixed)
         .map(|(name, signature)| format!("(func ${name} {signature} unreachable)"))
         .collect();
     for (index, layout) in layouts.iter().enumerate() {
@@ -257,7 +256,8 @@ pub fn build(program: &Program, levers: Levers) -> Built {
     );
     let stubbed = parse(&text);
     let index = index(&stubbed);
-    let fixed = PassFunctions::after(0, &levers).fixed(&levers);
+    // The layout helpers follow the fixed functions, so they start at the fixed count.
+    let fixed = PassFunctions::after(0, &levers).layouts;
     let generated_count = fixed + 2 * program.layouts.len() as u32;
     let functions = PassFunctions::after(index.functions - generated_count, &levers);
     assert_eq!(function(&index, "__wafflify_leaf"), functions.leaf);
