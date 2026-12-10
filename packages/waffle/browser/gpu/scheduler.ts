@@ -4,7 +4,12 @@ import { accessed } from "./access.js";
 import { CompletionOwner } from "./completions.js";
 import { GpuReplay, type ReplayTarget } from "./replay.js";
 import { RingResultKind, type RecordRing } from "./ring.js";
-import { GPU_TERMINAL, ServiceCredit, type ConnectionState } from "./protocol.js";
+import {
+  GPU_CONNECTION_LIMIT,
+  GPU_TERMINAL,
+  ServiceCredit,
+  type ConnectionState,
+} from "./protocol.js";
 import { LogicalReader } from "./transport.js";
 
 export interface SliceBudget {
@@ -123,7 +128,8 @@ export class GpuScheduler {
   #next = 0;
   add(connection: GpuConnection): void {
     if (this.#connections.includes(connection)) return;
-    if (this.#connections.length >= 8) throw new RangeError("GPU connection limit");
+    if (this.#connections.length >= GPU_CONNECTION_LIMIT)
+      throw new RangeError("GPU connection limit");
     this.#connections.push(connection);
   }
   remove(connection: GpuConnection): void {
