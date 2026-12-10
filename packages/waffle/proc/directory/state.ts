@@ -37,6 +37,7 @@ import {
   directoryRow as row,
   wakeDirectory,
   type DirectoryStampUnit,
+  ProcessKindWord,
 } from "./admission.js";
 import { OutcomeCell, readOutcome } from "../outcome.js";
 import { START_DIAGNOSTIC_WORDS } from "../start-diagnostic.ts";
@@ -265,8 +266,8 @@ export function directoryJob(directory: SharedArrayBuffer, slot: number, expecte
 }
 
 function directoryProcessKind(kind: number): ProcessKind {
-  if (kind === 1) return "thread";
-  if (kind === 0) return "process";
+  if (kind === ProcessKindWord.THREAD) return "thread";
+  if (kind === ProcessKindWord.LEADER) return "process";
   return checkedProcessKind(kind);
 }
 

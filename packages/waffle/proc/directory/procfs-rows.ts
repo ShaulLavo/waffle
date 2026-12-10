@@ -4,6 +4,8 @@
  * can call reaches it.
  */
 import {
+  OUTCOME_TAG_MASK,
+  ProcessKindWord,
   ProcessRow,
   PROCESS_CONTEXT,
   PROCESS_ID,
@@ -27,11 +29,6 @@ export const ProcState = objectFreeze({
   ZOMBIE: "Z",
 } as const);
 export type ProcState = (typeof ProcState)[keyof typeof ProcState];
-
-/** Low bits of the outcome word: 0 while the process runs, its exit kind once it has exited. */
-const OUTCOME_TAG_MASK = 3n;
-/** `PROCESS_KIND` of a process leader; a thread's row carries another kind. */
-const PROCESS_KIND_LEADER = 0;
 
 /** One capture of a process's anchor row. */
 export interface ProcRow {
@@ -66,7 +63,7 @@ function isAnchor(table: SlotTable, slot: number, pid: number): boolean {
   return (
     slotToken(table, slot) === phaseToken(pid, RowPhase.LIVE) &&
     slotWord(table, slot, PROCESS_ID, pid) === pid &&
-    slotWord(table, slot, PROCESS_KIND, pid) === PROCESS_KIND_LEADER
+    slotWord(table, slot, PROCESS_KIND, pid) === ProcessKindWord.LEADER
   );
 }
 

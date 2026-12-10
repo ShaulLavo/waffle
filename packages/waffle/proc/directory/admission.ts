@@ -42,6 +42,8 @@ export const ProcessRow = objectFreeze({
   NATIVE_RETURN: 78,
   DIAGNOSTIC: 79,
 } as const);
+/** Low bits of an outcome word: 0 while the process runs, its exit kind once it has exited. */
+export const OUTCOME_TAG_MASK = 3n;
 /** Word indexes of a job row. Word 0 is the row token. */
 export const JobRow = objectFreeze({
   OWNER: 1,
@@ -80,6 +82,8 @@ export const ObservationState = objectFreeze({ ACTIVE: 1, TERMINATED: 2 } as con
 export const PROCESS_ID = ProcessRow.DIAGNOSTIC + START_DIAGNOSTIC_WORDS;
 export const PROCESS_PARENT = PROCESS_ID + 1;
 export const PROCESS_KIND = PROCESS_ID + 2;
+/** Values of the `PROCESS_KIND` word. */
+export const ProcessKindWord = objectFreeze({ LEADER: 0, THREAD: 1 } as const);
 export const IMAGE_ADMISSION = PROCESS_ID + 3;
 // POSIX membership: logical pids of the process group and session leaders.
 // Only proc/owner/ writes them; guests only read them for getpgid and getsid.

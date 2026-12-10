@@ -9,6 +9,7 @@ import {
 } from "../core/rights.js";
 import { Wasi } from "../core/wasi.js";
 import { createFilesystemDescriptorCodec } from "../proc/filesystem-codec.js";
+import { captureProcRow } from "../proc/directory/procfs-rows.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { joinSpawnResources, type CommittedResource } from "../proc/owner/attachment.js";
 import {
@@ -1072,6 +1073,8 @@ describe("D1a-3: STAGE_CONTEXT file actions, Phase 1 fork child context, and aut
       const launch2 = launches[1]!;
       expect(launch2.forkExec).toBe(true);
       expect(launch2.retiresChildContextKey).toBe(forkChildKey);
+      // The committed row names the successor's context, so /proc shows the exec'd name.
+      expect(captureProcRow(root.directory, reservedPid)?.context).toBe(launch2.contextKey);
       expect(launch2.transport.bindings.map((b) => b.fd)).toEqual([5]);
       expect(launch2.transport.bindings[0]).toMatchObject({
         fd: 5,

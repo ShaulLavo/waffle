@@ -6,6 +6,7 @@ import { Errno } from "../vfs/errno.js";
 import { requestedImage } from "../vfs/kernel/image-record.js";
 import type { FsContextTable } from "../vfs/kernel/process-table.js";
 import { ProcfsSource, type ProcIdentity } from "../vfs/kernel/procfs-source.js";
+import type { VfsOpenFile } from "../vfs/ofd.js";
 import { ROOT_CALLER, type CallerContext } from "../vfs/types.js";
 import { VfsKernelWorkerHost } from "../vfs/worker/kernel-worker.js";
 import type { KernelWorkerRequest, KernelWorkerResponse } from "../vfs/worker/protocol.js";
@@ -79,7 +80,13 @@ async function kernel() {
   };
   const open = (path: string) =>
     engine.openPath(encodeBytePath(path), { access: "read" }, ROOT_CALLER);
-  return { host, table, call, rows, child, text, errno, open };
+  /** Reads an open directory's first page straight from its driver, past the engine's checks. */
+  const listOpen = async (directory: VfsOpenFile) => {
+    const mount = engine.wasiOpsHost().getMount(directory.mountId);
+    if (!mount) throw new Error("no mount");
+    return mount.driver.readDirectory(ROOT_CALLER, directory.inode, {}, 1);
+  };
+  return { host, table, call, rows, child, text, errno, open, listOpen, engine };
 }
 
 /** `State:` from a `status` file. */
@@ -222,4 +229,37 @@ test("a reaped zombie's kept name goes with the next exit, so fork and exit cycl
     // Only the context that just left is kept; every earlier one went when no row named it.
     expect(Array.from(left.keys())).toEqual([context]);
   }
+});
+
+test("a root dropped while the row reader first loads stays dropped", async () => {
+  const k = await kernel();
+  const source = new ProcfsSource(k.table);
+  const mapped = source.setDirectory(ROOT, k.rows.directory);
+  await source.setDirectory(ROOT, null);
+  await mapped;
+  expect(source.listPids()).toEqual([]);
+  expect(source.getProcess(CHILD)).toBeUndefined();
+});
+
+test("an open cmdline reads empty once its process is a zombie", async () => {
+  const k = await kernel();
+  const file = await k.open(`/proc/${CHILD}/cmdline`);
+  cleanup.push(() => file.close());
+  expect(await file.read(new Uint8Array(64), { offset: 0n })).toBeGreaterThan(0);
+  k.rows.exit(k.child);
+  expect(await file.read(new Uint8Array(64), { offset: 0n })).toBe(0);
+});
+
+test("listing a pid directory after its process is reaped fails ENOENT, as Linux's readdir does", async () => {
+  const k = await kernel();
+  const directory = await k.engine.openPath(
+    encodeBytePath(`/proc/${CHILD}`),
+    { access: "read", directory: true },
+    ROOT_CALLER,
+  );
+  cleanup.push(() => directory.close());
+  expect((await k.listOpen(directory)).entries.length).toBe(1);
+  k.rows.exit(k.child);
+  k.rows.reap(k.child);
+  await expect(k.listOpen(directory)).rejects.toMatchObject({ errno: Errno.ENOENT });
 });

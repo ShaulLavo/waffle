@@ -244,20 +244,22 @@ the process's row. The state is one of:
 | State | Meaning |
 | --- | --- |
 | `R (running)` | The process is running. |
-| `S (sleeping)` | A stop signal is being delivered, or a fork is waiting for its child. |
+| `S (sleeping)` | A job-control stop is pending: the process is stopping but not every thread has stopped yet. |
 | `T (stopped)` | Every thread of the process has stopped for a job-control signal. |
 | `Z (zombie)` | The process has exited and its parent has not reaped it yet. |
 
 A process blocked in `read`, `poll` or another wait shows `R`, where Linux shows `S`: the owner
 publishes a state only when it changes the process, not on every blocking call. A zombie's
-directory holds only `status`, which keeps its name and ids until its parent reaps it.
+directory holds only `status`, which keeps its name and ids until its parent reaps it. A
+`cmdline` opened before the exit reads empty from then on, as Linux's does once the image is gone.
 
 A pid is never reused, so each `/proc/<pid>` entry belongs to one process for its whole life,
 across `exec`. A file opened before the process is reaped answers later reads with `ESRCH`, and
-looking up the path of a reaped pid fails with `ENOENT`. Across an `exec`, `/proc` keeps showing
-the old program until the new image binds its context. Each read captures the row, renders it and
-checks that the row did not change meanwhile; if it did, the read renders once more from a fresh
-capture, so one read never mixes two states of the process.
+looking up the path of a reaped pid, or listing a directory already open, fails with `ENOENT`.
+Across an `exec`, `/proc` keeps showing the old program until the new image binds its context.
+Each read captures the row, renders it and checks that the row did not change meanwhile; if it
+did, the read renders once more from a fresh capture, so one read never mixes two states of the
+process.
 
 A spawn or exec records the program it asked for before the new pid becomes visible, so `/proc`
 never shows a process without a name:

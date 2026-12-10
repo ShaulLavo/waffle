@@ -193,7 +193,10 @@ export class ProcfsDriver implements FilesystemDriver {
     if (offset < 0n) throw new VfsErrnoError(Errno.EINVAL, "Negative offset");
     const binding = this.requireBinding(inode);
     // An open file whose process was reaped reads ESRCH, as Linux's proc_single_show does.
-    const proc = this.requireProcess(binding, Errno.ESRCH);
+    const proc = this.hooks.getProcess(binding.pid);
+    if (!proc) throw new VfsErrnoError(Errno.ESRCH, "Process does not exist");
+    // A file opened before the exit reads empty, as Linux's cmdline does once the image is gone.
+    if (proc.zombie && !ZOMBIE_TAGS.has(binding.tag)) return 0;
     const bytes = this.materializeFile(proc, binding.tag);
     if (offset >= BigInt(bytes.byteLength) || into.byteLength === 0) return 0;
     const start = Number(offset);
@@ -214,7 +217,8 @@ export class ProcfsDriver implements FilesystemDriver {
       }));
     }
     const binding = this.requireBinding(inode);
-    const proc = this.requireProcess(binding, Errno.ESRCH);
+    // Linux's proc_pident_readdir fails ENOENT once the task is gone; only reads give ESRCH.
+    const proc = this.requireProcess(binding, Errno.ENOENT);
     if (binding.tag === "dir") {
       return this.dirCursors.readPage(inode, cursor, limit, () => ({
         entries: this.snapshotPidEntries(proc),

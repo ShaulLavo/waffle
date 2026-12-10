@@ -44,8 +44,9 @@ export class ProcfsSource implements ProcfsHooks {
       this.directories.delete(root);
       return;
     }
-    this.rows ??= await import("../../proc/directory/procfs-rows.js");
+    // Mapped before the first load yields, so a drop that arrives meanwhile is never undone.
     this.directories.set(root, directory);
+    this.rows ??= await import("../../proc/directory/procfs-rows.js");
   }
 
   /** Drop every mapping, as the kernel Worker stops. */
