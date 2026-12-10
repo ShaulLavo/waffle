@@ -1,6 +1,6 @@
 # FIFO ends across processes
 
-Status: Approved. Next after FIFO open lands.
+Status: Approved. Next after FIFO open lands. Depends on export by slot (below).
 
 FIFO open serves every FIFO end through the fs kernel, but only the process that opened an end can
 use it. Exec and spawn refuse a FIFO end with `ENOTSUP`, as they refuse every relayed end, so in a
@@ -8,22 +8,32 @@ shell `cat < fifo` and `exec 3<fifo; child` open the FIFO and then fail the exec
 the same commands failed earlier, at the open, also with `ENOTSUP`, so nothing regressed. This plan
 moves FIFO ends across exec, spawn and fork.
 
-## 1. The kernel-backed bit travels with the slot
+## Dependency: export by slot
 
-A guest that adopts a slot sees `SlotKind.PIPE` with `slot.relay` for a FIFO end and for a
-sibling-thread relayed plain-pipe end alike, and `relayedPipe` brands both unmappable. The kernel
-knows which is which from `ofd.resource.fifo`.
+The lane-teardown change (branch `feat/t1b-lane-teardown`) adds one export mechanism for every
+kernel-backed endpoint. Exec and spawn export such an end by its `(fd, incarnation)`, and kernel
+staging gives the child or the exec successor its own ring reference through the page map. Its
+first user is the relayed plain-pipe end. FIFO ends use that mechanism and add no export path of
+their own. This plan starts once it is on `main`.
 
-- `DESCRIBE_SLOT` carries a `KERNEL_BACKED` flag in its slot description
-  (`vfs/transport/slot-description.ts`), and `AdoptedSlot.kernelBacked` exposes it. Define the bit
-  once, beside the descriptor adoption code in `core/descriptor-adopt.ts`, so pipe-end adoption
-  shares it.
-- `relayedPipe` brands only ends without the bit unmappable.
-- `prepareExactExec` and the spawn path in `proc/owner/exact-bindings.ts` export a kernel-backed
-  end as a kernel slot, as they export a VFS file, instead of refusing it.
+## 1. A FIFO end crosses on the adopted slot path
 
-Tests: a FIFO end adopted in a child is exported by `exact-bindings.ts`; a sibling-thread relayed
-plain-pipe end is still refused with `ENOTSUP`.
+A FIFO end is an adopted relay-only end: it has no `PipeRingBinding` and is never REQUEST-mapped.
+Passed to a child or an exec successor, it stays that way.
+
+- Exec and spawn export a FIFO end through export by slot, with the same kernel-backed marker the
+  relayed plain-pipe end uses. If that change names the marker, FIFO ends reuse it; nothing defines
+  a second one.
+- The child adopts the end as a relayed slot, as its opener did, and never maps it as a ring
+  binding.
+- The child's reference is a reference to the same open file description, so the FIFO node's
+  reader and writer counts do not change when an end crosses. End of file, `ENXIO` and `SIGPIPE`
+  follow the description's last close in any process, and the kernel holder row is collected only
+  after the last process unmaps the pipe.
+
+Tests: a FIFO end inherited across spawn and exec is exported by slot and adopted as a relayed end
+in the child; a writer that crosses to a child keeps the held reader from seeing end of file until
+the child's copy closes too.
 
 ## 2. `addopen` closes first
 
