@@ -3,7 +3,7 @@ import {
   bootstrapIdentityClasses,
   bootstrapURLClass,
 } from "../../testing/page-runner/bootstrap-diagnostics.js";
-import { SafariDriver } from "../../testing/page-runner/safari-driver.js";
+import { startedSafari } from "./started-safari.js";
 import { SafariObserver } from "../../testing/page-runner/safari-observer.js";
 import { HostConsumers } from "../../testing/page-runner/owned-consumers.js";
 import type { DriverObservationBinding } from "../../testing/page-runner/driver.js";
@@ -73,10 +73,13 @@ for (const { mismatch, message, expectedCalls } of [
 ]) {
   test(`actual Safari observation ${mismatch} refusal keeps short-circuit command order`, async () => {
     const calls: string[] = [];
-    const driver = new SafariDriver("cpu-device", "unused", undefined, {
-      inspectorReceipt: "unused-receipt",
-    });
-    Reflect.set(driver, "descriptor", { capabilities: { "safari:deviceUDID": "cpu-device" } });
+    const driver = await startedSafari(
+      { endpoint: "http://127.0.0.1:1", id: "cpu-session" },
+      "cpu-device",
+      "unused",
+      undefined,
+      { inspectorReceipt: "unused-receipt" },
+    );
     driver.handle = async () => {
       calls.push("handle");
       return mismatch === "handle" ? "foreign-private-window" : binding.window;

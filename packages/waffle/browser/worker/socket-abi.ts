@@ -50,13 +50,14 @@ import {
 import {
   KernelSocketClient,
   KernelSocketStream,
+  liveSlotIdentity,
+  resolveSocketGrant,
   type KernelSocketStreamHost,
   type SocketDescriptorGrant,
   type SocketRecvResult,
 } from "./socket-client.js";
 import { NodeKinds } from "../../core/node-kinds.js";
 import { FT_SOCKET_DGRAM } from "../../core/wasi/constants.js";
-import { SLOT_CLOSED } from "../../core/slot-closed.js";
 
 /** Full WASI rights mask granted to newly created kernel sockets (`socket`, `socketpair`). */
 export const INITIAL_WASI_SOCKET_RIGHTS =
@@ -178,19 +179,12 @@ export function createRuntimeNetImports(options: SocketAbiOptions): RuntimeNetIm
     if ((entry.rightsBase & requiredRight) !== requiredRight) return EACCES;
     const kernelFd = descriptorKernelFd(entry);
     const slotIncarnation = descriptorSlotIncarnation(entry);
-    const slot = host.descriptorControl.readSlot(handle);
-    if (
-      kernelFd === undefined ||
-      slotIncarnation === undefined ||
-      !slot ||
-      slot === SLOT_CLOSED ||
-      slot.slotIncarnation !== slotIncarnation
-    ) {
-      return EBADF;
-    }
+    if (kernelFd === undefined || slotIncarnation === undefined) return EBADF;
+    const live = liveSlotIdentity(host.descriptorControl, handle, kernelFd);
+    if (live?.slotIncarnation !== slotIncarnation) return EBADF;
     return {
       entry,
-      grant: { kernelFd, descId: slot.descId, slotIncarnation },
+      grant: { kernelFd, descId: live.descId, slotIncarnation },
     };
   };
 
@@ -206,16 +200,11 @@ export function createRuntimeNetImports(options: SocketAbiOptions): RuntimeNetIm
     } catch {
       return -EBADF;
     }
-    const binding = host.descriptorControl.inspectHandle(handle);
-    if (!binding?.snapshot || binding.snapshot.slotIncarnation !== expectedSlotIncarnation) {
+    const expectedGrant = resolveSocketGrant(host.descriptorControl, handle);
+    if (expectedGrant?.slotIncarnation !== expectedSlotIncarnation) {
       host.release(handle);
       return -EBADF;
     }
-    const expectedGrant: SocketDescriptorGrant = {
-      kernelFd: binding.kernelFd,
-      descId: binding.snapshot.descId,
-      slotIncarnation: binding.snapshot.slotIncarnation,
-    };
     const stream = new KernelSocketStream(client, host, handle, expectedGrant);
     const desc = new OpenDescription(stream, () => {
       host.release(handle);

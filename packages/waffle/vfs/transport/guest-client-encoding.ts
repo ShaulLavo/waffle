@@ -12,6 +12,7 @@ import {
   ReplyFlagBit,
   WORD_NAMESPACE_EPOCH,
   WORD_WAIT_SEQ,
+  type LaneWordWait,
 } from "./lane-layout.js";
 
 const NativeRangeError = RangeError;
@@ -202,6 +203,15 @@ export interface GuestClientOptions {
   readonly park?: Int32Array | undefined;
   /** Backstop recheck interval for async reply waits; `null` disables the timer for tests. */
   readonly replyRecheckMs?: number | null | undefined;
+  /**
+   * Arms an async reply wait on `WORD_WAIT_SEQ`. The default is native `Atomics.waitAsync` with the
+   * `replyRecheckMs` backstop; where the engine lacks it, only the backstop timer and port kicks wake.
+   */
+  readonly replyWait?: LaneWordWait | undefined;
+  /** Runs once, when the client first finds its lane attached, before its first request publishes. */
+  readonly onAttachReady?: (() => void) | undefined;
+  /** Runs before each continuation frame of a multi-frame write is handed to the kernel. */
+  readonly beforeWriteFrame?: ((frameSeq: number) => void) | undefined;
 }
 
 export interface AppendResult {

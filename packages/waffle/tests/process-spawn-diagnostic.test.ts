@@ -136,17 +136,16 @@ for (const [error, errno] of [
   });
 
 test("unknown throws, cycles and throwing accessors cannot mask EIO", () => {
-  const hostile = Object.create(null);
-  Object.defineProperty(hostile, "message", {
-    get() {
+  // A null-prototype record whose message and code throw when read.
+  const hostile = {
+    __proto__: null,
+    get message(): string {
       throw new Error("getter");
     },
-  });
-  Object.defineProperty(hostile, "code", {
-    get() {
+    get code(): string {
       throw new Error("getter");
     },
-  });
+  } as { cause?: unknown; readonly message: string; readonly code: string };
   hostile.cause = hostile;
   const revoked = Proxy.revocable({}, {});
   revoked.revoke();

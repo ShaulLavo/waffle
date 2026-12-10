@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { DescriptorTable, type Resource, type Stream } from "../core/descriptors.js";
 import { FilesystemError } from "../core/filesystem.js";
 import { Wasi } from "../core/wasi.js";
@@ -316,7 +316,7 @@ test("file-only operations preserve directory and stream errno choices", () => {
 
 test("sync callbacks keep optional file service errors and stream success distinct", () => {
   using((f) => {
-    Object.defineProperty(f.fs, "sync", { value: () => 2 });
+    const sync = spyOn(f.fs, "sync").mockImplementation(() => 2);
     for (const name of ["fd_sync", "fd_datasync"]) {
       expect(f.call(name, f.fd)).toBe(2);
       expect(f.call(name, 3)).toBe(2);
@@ -324,5 +324,6 @@ test("sync callbacks keep optional file service errors and stream success distin
     }
     expect(f.traces).toHaveLength(6);
     expect(f.diagnostics).toEqual([]);
+    sync.mockRestore();
   });
 });

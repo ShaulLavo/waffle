@@ -25,6 +25,7 @@ import {
 import { defineProgramPackage, installPrograms } from "../programs/index.js";
 import { createRuntime } from "../runtime.js";
 import { createPageOpfsIo } from "../vfs/worker/opfs-io-host.js";
+import { interceptEventHandler } from "./fixtures/event-handler-property.js";
 
 async function until(check: () => boolean, outcome: string): Promise<void> {
   const deadline = performance.now() + 15_000;
@@ -462,8 +463,7 @@ function interceptLifetimeReply(worker: Worker, afterReply: boolean, onReply: ()
       return result;
     };
   };
-  Object.defineProperty(worker, "onmessage", {
-    configurable: true,
+  interceptEventHandler(worker, "onmessage", {
     get: () => listener,
     set(handler: ((this: Worker, event: MessageEvent) => unknown) | null) {
       listener = handler;

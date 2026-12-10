@@ -31,7 +31,7 @@ import {
 } from "../proc/owner/lane.js";
 import { encodeOwnerRequest } from "../proc/owner/request-codec.js";
 import type { SpawnAttachment } from "../proc/owner/attachment.js";
-import { atomicsWaitAsyncFor } from "../proc/intrinsics/host.js";
+import { atomicsWaitAsyncFor, createGrowableSharedArrayBuffer } from "../proc/intrinsics/host.js";
 import {
   ownerAttachmentPort,
   type OwnerSpawnPlan,
@@ -42,6 +42,10 @@ import {
   type WorkerProcessTransport,
 } from "../proc/worker-client.js";
 import type { OwnerRoots } from "../browser/process-broker/owner-roots.js";
+import {
+  ProcessOwnerHost,
+  type ProcessOwnerHostOptions,
+} from "../browser/process-broker/process-owner.js";
 import { createSpawnedVfsIdentity, type VfsIdentity } from "../vfs/runtime-bridge.js";
 import type { CallerContext } from "../vfs/types.js";
 import { connectTestIdentity } from "./fixtures/vfs-test-identity.js";
@@ -527,3 +531,22 @@ export const pipeFreeOwnerHost = {
     throw error;
   },
 };
+
+/**
+ * A process owner host over `worker` that serves no pipe notices, allocates plain shared memory,
+ * and launches and faults nothing unless `overrides` says otherwise.
+ */
+export function ownerHostOver(
+  worker: InProcessOwnerWorker,
+  overrides: Partial<ProcessOwnerHostOptions> = {},
+): ProcessOwnerHost {
+  return new ProcessOwnerHost({
+    ...pipeFreeOwnerHost,
+    worker: () => worker as unknown as Worker,
+    allocate: (length) => new SharedArrayBuffer(length),
+    allocateGrowable: createGrowableSharedArrayBuffer,
+    launch() {},
+    fault() {},
+    ...overrides,
+  });
+}

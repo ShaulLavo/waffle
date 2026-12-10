@@ -51,6 +51,7 @@ function toSlotCacheSnapshot(snapshot: SharedSlotSnapshot): SlotCacheSnapshot {
 function toGrantView(description: SlotDescription): SlotGrantView {
   return {
     generation: description.generation,
+    descId: description.descId,
     slotIncarnation: description.slotIncarnation,
     cloexec: description.cloexec,
     datagram: description.datagram,

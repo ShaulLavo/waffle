@@ -14,6 +14,7 @@ import {
   type NavigationServerEvent,
 } from "../testing/storage-navigation-diagnostics.ts";
 import { CHILD_LIMIT_MS, SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+import { hostileErrorField } from "./fixtures/hostile-error.ts";
 
 setDefaultTimeout(SUBPROCESS_TEST_MS);
 
@@ -605,12 +606,12 @@ test("registered pageerror snapshots a mutable category once", async () => {
   const throwing = new Error("sensitive error message");
   let changingReads = 0;
   let throwingReads = 0;
-  Object.defineProperty(changing, "name", {
+  hostileErrorField(changing, "name", {
     get() {
       return ++changingReads === 1 ? "TypeError" : marker;
     },
   });
-  Object.defineProperty(throwing, "name", {
+  hostileErrorField(throwing, "name", {
     get() {
       throwingReads++;
       throw new Error("accessor failure");
@@ -652,12 +653,12 @@ test("server errors snapshot mutable categories and contain accessor failures", 
   const throwing = new Error("secret message");
   let changingReads = 0;
   let throwingReads = 0;
-  Object.defineProperty(changing, "name", {
+  hostileErrorField(changing, "name", {
     get() {
       return ++changingReads === 1 ? "TypeError" : "SyntheticSensitiveMarker";
     },
   });
-  Object.defineProperty(throwing, "name", {
+  hostileErrorField(throwing, "name", {
     get() {
       throwingReads++;
       throw new Error("accessor failure");

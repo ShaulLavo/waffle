@@ -1,15 +1,9 @@
-import { installWorkspaceChannelObserver } from "../fixtures/publication-channel-observer.js";
 import { record } from "../../testing/page-runner/protocol.js";
 import {
   BoundedTrace,
   collectDiagnostic,
   fixturePath,
 } from "../../testing/page-runner/stall-diagnostics.js";
-
-export function installPublicationBootstrap(): void {
-  installWorkspaceChannelObserver();
-  installPublicationCloseBridge();
-}
 
 export function installPublicationCloseBridge(): void {
   const configuration = window.__suiteConfiguration;

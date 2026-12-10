@@ -10,7 +10,7 @@ import {
   type RuntimeWorkerRequest,
   type WorkerSetupContext,
 } from "../../browser/worker.ts";
-import type { FileSystem } from "../../core/filesystem.ts";
+import type { DescriptorControl, FileSystem } from "../../core/filesystem.ts";
 import { Wasi } from "../../core/wasi.ts";
 import { installLibcProfile } from "../../core/wasi/libc-profile.ts";
 import { MEMBER_CELL_WORDS } from "../../group/protocol.ts";
@@ -152,7 +152,8 @@ function stubFilesystemIdentity() {
 
 function stubSetup<R extends RuntimeWorkerRequest>({ fs }: WorkerSetupContext<R>): void {
   // No fs kernel serves this probe's lane, so keep descriptors guest-only instead of asking it for slots.
-  Object.defineProperty(fs, "descriptorControl", { value: undefined });
+  const served: { descriptorControl?: DescriptorControl } = fs;
+  delete served.descriptorControl;
   fs.preopen = () => 1;
   fs.retain = (handle) => handle;
   fs.release = () => {};

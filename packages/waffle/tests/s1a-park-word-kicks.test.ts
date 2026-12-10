@@ -87,6 +87,7 @@ import {
   WORD_STATE,
   WORD_TARGET_GENERATION,
   WORD_WAIT_SEQ,
+  type LaneWordWait,
 } from "../vfs/transport/lane-layout.js";
 import { LaneSupervisor } from "../vfs/transport/supervisor.js";
 import { encodeBytePath } from "../vfs/bytes.js";
@@ -393,6 +394,9 @@ describe("S1a: Coalesced KICK_ARMED kicks & producer-stop rescan (backstops disa
   });
 });
 
+/** A lane word wait whose native wake is dropped, as WebKit may drop a waitAsync notification. */
+const droppedWake: LaneWordWait = () => ({ async: true, value: new Promise<string>(() => {}) });
+
 describe("S1a: VFS guest & authority lanes (backstops disabled, dropped waitAsync, Page owner loss)", () => {
   async function createDirectVfsPair() {
     const budget = new TmpfsBudget(16 * 1024 * 1024);
@@ -412,9 +416,9 @@ describe("S1a: VFS guest & authority lanes (backstops disabled, dropped waitAsyn
     const dispatcher = new VfsKernelDispatcher(engine, supervisor, {
       useWaitAsyncDoorbell: true,
       doorbellRecheckMs: null, // backstop disabled
+      // Drop armed waitAsync doorbell wakes so ONLY coalesced port kicks can wake the kernel.
+      doorbellWait: droppedWake,
     });
-    // Drop already-armed waitAsync doorbell wakes so ONLY coalesced port kicks can wake the kernel.
-    Reflect.set(dispatcher, "armWaitAsyncDoorbell", () => true);
     cleanups.push(() => dispatcher.close());
     return { engine, supervisor, dispatcher };
   }
@@ -1621,27 +1625,11 @@ describe("S1a: I13 ThreadParkHold reservation simulator", () => {
       caller: { uid: 1000, gid: 1000, groups: [], pid: 404, umask: 0o022 },
       attachGeneration: 1,
       replyRecheckMs: null,
+      replyWait: droppedWake,
     });
     cleanups.push(() => client.close());
 
-    // Start async call BEFORE attachLane runs; force waitForSeqChangeAsync to rely purely on port kick.
-    const portKickOnlyWait = (seq: number): Promise<void> => {
-      Reflect.set(client, "portListening", false);
-      const ensure = Reflect.get(client, "ensurePortListener") as () => void;
-      ensure.call(client);
-      const deferred = Promise.withResolvers<void>();
-      const wake = () => {
-        Reflect.set(client, "replyWake", undefined);
-        Atomics.store(ctrl, WORD_REPLY_KICK_ARMED, 0);
-        deferred.resolve();
-      };
-      Reflect.set(client, "replyWake", wake);
-      Atomics.store(ctrl, WORD_REPLY_KICK_ARMED, 1);
-      if (Atomics.load(ctrl, WORD_WAIT_SEQ) !== seq) wake();
-      return deferred.promise;
-    };
-    Reflect.set(client, "waitForSeqChangeAsync", portKickOnlyWait);
-
+    // Start async call BEFORE attachLane runs; with native waits dropped, only the port kick wakes.
     const pending = client.stat(encodeBytePath("/"));
     await Bun.sleep(5);
     expect(Atomics.load(ctrl, WORD_REPLY_KICK_ARMED)).toBe(1);

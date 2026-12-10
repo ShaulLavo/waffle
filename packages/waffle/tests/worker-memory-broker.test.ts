@@ -54,6 +54,7 @@ import {
   swapGlobalWorker,
   useGlobalWorkerRestore,
 } from "./helpers/test-worker.js";
+import { interceptEventHandler } from "./fixtures/event-handler-property.js";
 
 useGlobalWorkerRestore(afterEach);
 
@@ -74,8 +75,7 @@ function interceptOwnerMessages(
   filter: (data: { readonly type: string }, deliver: () => void) => void,
 ): void {
   let handler: ((event: MessageEvent) => void) | null = null;
-  Object.defineProperty(owner, "onmessage", {
-    configurable: true,
+  interceptEventHandler(owner, "onmessage", {
     get: () => handler,
     set: (next: ((event: MessageEvent) => void) | null) => {
       handler = next;

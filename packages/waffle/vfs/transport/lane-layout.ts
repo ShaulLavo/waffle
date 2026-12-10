@@ -7,7 +7,12 @@ import {
 } from "../../proc/intrinsics/core.js";
 import { OpenAccess } from "../../core/open-access.js";
 import type { OpenOptions } from "../types.js";
-import { postCoalescedPortKick } from "../../proc/intrinsics/host.js";
+import {
+  atomicsWaitAsync,
+  atomicsWaitAsyncFor,
+  postCoalescedPortKick,
+  type WaitAsyncResult,
+} from "../../proc/intrinsics/host.js";
 
 /**
  * Fixed 68 KiB (4 KiB control + 64 KiB payload) SAB lane layout (Spec Section 10.1).
@@ -589,4 +594,19 @@ export function compareAttachGeneration(a: number, b: number): number {
 /** Return the newer of two signed Int32 attachment generations. */
 export function maxAttachGeneration(a: number, b: number): number {
   return compareAttachGeneration(a, b) >= 0 ? a | 0 : b | 0;
+}
+
+/**
+ * Arms one async waiter for `ctrl[index]` to leave `value`. Lane owners resolve it once at
+ * construction; the default is {@link nativeLaneWordWait}.
+ */
+export type LaneWordWait = (ctrl: Int32Array, index: number, value: number) => WaitAsyncResult;
+
+/**
+ * Native `Atomics.waitAsync`, with a recheck after `recheckMs` should a wake be lost, or none when
+ * `recheckMs` is null. Call it only where `Atomics.waitAsync` exists.
+ */
+export function nativeLaneWordWait(recheckMs: number | null): LaneWordWait {
+  if (recheckMs === null) return atomicsWaitAsync;
+  return (ctrl, index, value) => atomicsWaitAsyncFor(ctrl, index, value, recheckMs);
 }

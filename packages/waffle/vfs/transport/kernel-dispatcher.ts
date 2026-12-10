@@ -1,5 +1,5 @@
 import { type AuthorityServer, serveAuthorityFrame } from "./authority-lane.js";
-import { KickFlag, atomicsWaitAsync, atomicsWaitAsyncFor } from "../../proc/intrinsics/host.js";
+import { KickFlag, atomicsWaitAsync } from "../../proc/intrinsics/host.js";
 import { Errno, VfsErrnoError, isVfsErrnoError } from "../errno.js";
 import type { VfsEngine } from "../engine.js";
 
@@ -79,7 +79,9 @@ import {
   storeI64,
   wakeLaneWaiters,
   wakeWatchWaiters,
+  nativeLaneWordWait,
   type LaneView,
+  type LaneWordWait,
 } from "./lane-layout.js";
 import type { LaneSupervisor } from "./supervisor.js";
 import { NodeKinds } from "../../core/node-kinds.js";
@@ -94,6 +96,11 @@ export interface KernelDispatcherOptions {
   readonly useWaitAsyncDoorbell?: boolean;
   /** Backstop recheck interval for waitAsync doorbells; `null` disables the timer for tests. */
   readonly doorbellRecheckMs?: number | null;
+  /**
+   * Arms a waiter on `WORD_DOORBELL_STATE` while it is IDLE. The default is native
+   * `Atomics.waitAsync` with the `doorbellRecheckMs` backstop.
+   */
+  readonly doorbellWait?: LaneWordWait;
   /** Called when a watch fires on a lane with `WORD_WATCH_KICK_ARMED` set (mixed-poll wake bridge). */
   readonly onWatchWake?: (laneId: number) => void;
 }
@@ -112,7 +119,7 @@ export interface AttachLaneOptions {
 /** No process record has this pid, so a process exit never retires an authority lane. */
 const AUTHORITY_PID = -1;
 /** Longest idle doorbell park before the kernel rechecks a lane, should a wake be lost. */
-const DOORBELL_RECHECK_MS = 250;
+export const DOORBELL_RECHECK_MS = 250;
 
 type FrameSendOutcome = "acked_continue" | "acked_stop" | "retracted";
 
@@ -147,7 +154,7 @@ export class VfsKernelDispatcher {
   private readonly wasiExt: WasiExtRegistry;
   private readonly pinRegistry: PinWordRegistry | undefined;
   private readonly useWaitAsyncDoorbell: boolean;
-  private readonly doorbellRecheckMs: number | null;
+  private readonly doorbellWait: LaneWordWait;
   private readonly onWatchWake: ((laneId: number) => void) | undefined;
   private closed = false;
   private terminated = false;
@@ -160,8 +167,11 @@ export class VfsKernelDispatcher {
   ) {
     this.pinRegistry = options.pinRegistry;
     this.onWatchWake = options.onWatchWake;
-    this.doorbellRecheckMs =
-      options.doorbellRecheckMs === undefined ? DOORBELL_RECHECK_MS : options.doorbellRecheckMs;
+    this.doorbellWait =
+      options.doorbellWait ??
+      nativeLaneWordWait(
+        options.doorbellRecheckMs === undefined ? DOORBELL_RECHECK_MS : options.doorbellRecheckMs,
+      );
     this.wasiExt = new WasiExtRegistry((ctrl) => this.handleWatchNotify(ctrl));
     this.processTable =
       options.processTable ??
@@ -762,15 +772,7 @@ export class VfsKernelDispatcher {
    */
   private armWaitAsyncDoorbell(state: AttachedLaneState): boolean {
     if (state.waitAsyncArmed || !this.canAdmit(state)) return true;
-    const res =
-      this.doorbellRecheckMs === null
-        ? atomicsWaitAsync!(state.view.ctrl, WORD_DOORBELL_STATE, DoorbellState.IDLE)
-        : atomicsWaitAsyncFor(
-            state.view.ctrl,
-            WORD_DOORBELL_STATE,
-            DoorbellState.IDLE,
-            this.doorbellRecheckMs,
-          );
+    const res = this.doorbellWait(state.view.ctrl, WORD_DOORBELL_STATE, DoorbellState.IDLE);
     if (!res.async) return false;
     state.waitAsyncArmed = true;
     void res.value.then(() => {

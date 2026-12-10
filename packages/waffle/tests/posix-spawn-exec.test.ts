@@ -4160,6 +4160,7 @@ describe("S1c Round 4 & Round 5 review coverage (ordered alias export, deferred 
         {
           fd: RUNTIME_FD_BASE,
           generation: 0,
+          descId: 1,
           slotIncarnation: 1,
           kind: SlotKind.VFS,
           endpointId: 0,

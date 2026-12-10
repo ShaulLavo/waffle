@@ -66,6 +66,8 @@ export interface DriverObservation {
   revoke(): void;
   stop(): Promise<void>;
 }
+/** The part of an observation its driver retires when the driver stops. */
+export type ObservationOwner = Pick<DriverObservation, "stop">;
 export type DriverObservationBinding = {
   console?: boolean;
   window: string;

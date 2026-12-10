@@ -53,6 +53,7 @@ import {
   emptyModule as executable,
   guestRequest as request,
   InProcessOwnerWorker,
+  ownerHostOver,
   inProcessOwner,
   noDescriptors,
   spawnableFilesystem,
@@ -822,15 +823,7 @@ test("a released root needs the owner's acknowledgement or a proven stop", async
 test("a root image's page-held attachment port closes when the image retires or the owner stops", async () => {
   for (const stop of ["retire", "dispose", "fault"] as const) {
     const worker = new InProcessOwnerWorker({});
-    const host: ProcessOwnerHost = new ProcessOwnerHost({
-      ...pipeFreeOwnerHost,
-      worker: () => worker as unknown as Worker,
-      allocate: (length) => new SharedArrayBuffer(length),
-      allocateGrowable: (initial, maximum) =>
-        new SharedArrayBuffer(initial, { maxByteLength: maximum }),
-      launch() {},
-      fault() {},
-    });
+    const host = ownerHostOver(worker);
     const root = createWorkerProcessTransport({ capacity: 4 });
     root.data = { pipeRegistry: new PipePublicationRegistry().handle() };
     const filesystem = createTestVfsIdentity();
@@ -1318,16 +1311,7 @@ test("a failed startup flush drops a later host spawn's attachment it never serv
 test("a group member's owner lane stays charged after both sides retire the image", async () => {
   const worker = new InProcessOwnerWorker({});
   const released: SharedArrayBuffer[] = [];
-  const host = new ProcessOwnerHost({
-    ...pipeFreeOwnerHost,
-    worker: () => worker as unknown as Worker,
-    allocate: (length) => new SharedArrayBuffer(length),
-    allocateGrowable: (initial, maximum) =>
-      new SharedArrayBuffer(initial, { maxByteLength: maximum }),
-    release: (buffer) => void released.push(buffer),
-    launch() {},
-    fault() {},
-  });
+  const host = ownerHostOver(worker, { release: (buffer) => void released.push(buffer) });
   const root = createWorkerProcessTransport({ capacity: 4 });
   root.data = { pipeRegistry: new PipePublicationRegistry().handle() };
   const filesystem = createTestVfsIdentity();

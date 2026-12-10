@@ -429,6 +429,8 @@ export interface SlotDescription {
   readonly fd: number;
   /** The slot generation this description is exact for (`0` without a shared slot table). */
   readonly generation: number;
+  /** The open description the slot names, as the slot table publishes it. */
+  readonly descId: number;
   readonly slotIncarnation: number;
   readonly kind: SlotKindValue;
   readonly endpointId: number;
@@ -1249,6 +1251,7 @@ export class ProcessFdTable {
     return {
       fd,
       generation: this.slotGeneration(fd),
+      descId: entry.ofd.slotDescId,
       slotIncarnation: entry.slotIncarnation,
       kind: meta.kind,
       endpointId: meta.endpointId,

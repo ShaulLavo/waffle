@@ -4,6 +4,7 @@ import { WasiExit } from "../core/index.js";
 import { ProcessSignalExit } from "../proc/abi.js";
 import { importUnwind } from "./fixtures/gpu/import-unwind.js";
 import { thrownObservation } from "./fixtures/gpu/thrown-observation.js";
+import { hostileErrorField } from "./fixtures/hostile-error.js";
 
 let deliver: (message: unknown) => void = () => {};
 async function loadFixture() {
@@ -229,13 +230,13 @@ test("unknown objects do not serialize private values or invoke getters and coer
 test("native errors with unsafe formatting properties do not invoke those properties", () => {
   let calls = 0;
   const error = new Error("safe");
-  Object.defineProperty(error, "name", {
+  hostileErrorField(error, "name", {
     get() {
       calls++;
       throw new Error("name getter invoked");
     },
   });
-  Object.defineProperty(error, "message", {
+  hostileErrorField(error, "message", {
     value: {
       toString() {
         calls++;

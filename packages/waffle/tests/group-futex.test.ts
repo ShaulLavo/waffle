@@ -14,6 +14,7 @@ import {
   declareSharedMemoryPlatform,
   type ReservationAllocator,
 } from "../memory/reservations.ts";
+import { replaceNativeProperty } from "./fixtures/native-property.ts";
 
 interface Message {
   event: string;
@@ -699,14 +700,11 @@ test("unsigned high-address snapshots and both widths use an i32 byte location a
   const f = launch(a);
   const owner = groups.owner(a.group)!;
   const memory = Reflect.get(owner, "memory");
-  const old = Object.getOwnPropertyDescriptor(memory, "buffer");
   const realNotify = Atomics.notify;
   const locations: number[] = [];
   // A small view stands in only for the byte-length descriptor. No 4 GiB allocation.
-  Object.defineProperty(memory, "buffer", {
-    configurable: true,
-    get: () => ({ byteLength: 0x100000000 }),
-  });
+  let byteLength = 0x100000000;
+  const restoreBuffer = replaceNativeProperty(memory, "buffer", { get: () => ({ byteLength }) });
   const realInt32 = globalThis.Int32Array;
   globalThis.Int32Array = new Proxy(realInt32, { construct: () => new realInt32(1) });
   Atomics.notify = (_view, index) => {
@@ -721,14 +719,13 @@ test("unsigned high-address snapshots and both widths use an i32 byte location a
       Reflect.apply(Reflect.get(owner, "closeWait"), owner, [f.cells]);
     }
     expect(locations).toEqual([0x20000000, 0x20000000]);
-    Object.defineProperty(memory, "buffer", { configurable: true, value: { byteLength: 64 } });
+    byteLength = 64;
     Reflect.apply(Reflect.get(owner, "closeWait"), owner, [f.cells]);
     expect(locations).toHaveLength(2);
   } finally {
     globalThis.Int32Array = realInt32;
     Atomics.notify = realNotify;
-    if (old) Object.defineProperty(memory, "buffer", old);
-    else Reflect.deleteProperty(memory, "buffer");
+    restoreBuffer();
   }
   expect(f.cells.byteLength).toBe(MEMBER_CELL_WORDS * 4);
 });

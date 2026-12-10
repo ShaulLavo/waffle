@@ -67,6 +67,7 @@ import {
   swapGlobalWorker,
   useGlobalWorkerRestore,
 } from "./helpers/test-worker.js";
+import { countThenReactions } from "./fixtures/promise-reactions.js";
 
 useGlobalWorkerRestore(afterEach);
 
@@ -1516,12 +1517,7 @@ test("a posted lane with an embedder kernel registers no kernel-retirement react
   const reservations = withheldFinalization();
   const f = await fixture(async () => 0, reservations, "runtime", true);
   const retirement = (Reflect.get(f.fs, "kernelRetirement") as { promise: Promise<void> }).promise;
-  let reactions = 0;
-  const then = retirement.then;
-  Reflect.set(retirement, "then", function (this: Promise<void>, ...args: unknown[]) {
-    reactions++;
-    return Reflect.apply(then, this, args);
-  });
+  const counted = countThenReactions(retirement);
   try {
     // Failed exitProcess acknowledgement while the kernel is still running.
     const image = await f.source();
@@ -1533,7 +1529,7 @@ test("a posted lane with an embedder kernel registers no kernel-retirement react
     await image.exit;
     await ownerLanesReturned(f);
     await f.fs.drain();
-    expect(reactions).toBe(0);
+    expect(counted.reactions()).toBe(0);
 
     // Posted lane retired without any kernel exitProcess acknowledgement.
     const direct = f.fs.createPrivateIdentity();
@@ -1541,9 +1537,9 @@ test("a posted lane with an embedder kernel registers no kernel-retirement react
     connection.port.close();
     f.fs.releaseLanes(direct);
     await f.fs.drain();
-    expect(reactions).toBe(0);
+    expect(counted.reactions()).toBe(0);
   } finally {
-    Reflect.deleteProperty(retirement, "then");
+    counted.restore();
   }
 });
 

@@ -16,6 +16,7 @@ import {
 } from "../interrupt/symbols.js";
 import { MemoryAdmittedStore, emptyWasm } from "./interrupt-admitted-fixture.js";
 import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+import { hostileErrorField } from "./fixtures/hostile-error.ts";
 
 setDefaultTimeout(SUBPROCESS_TEST_MS);
 
@@ -740,7 +741,7 @@ test("annotateError preserves original error reference on success and failure an
 
   // Throwing stack getter never throws out of annotateError
   const broken = new Error("broken");
-  Object.defineProperty(broken, "stack", {
+  hostileErrorField(broken, "stack", {
     get() {
       throw new Error("getter threw");
     },

@@ -10,6 +10,7 @@ import {
   createTestVfsIdentity,
   stageTestVfsSuccessor,
 } from "../vfs-test-fs.ts";
+import { replaceNativeProperty } from "./native-property.ts";
 
 export const Int32Array = globalThis.Int32Array;
 
@@ -24,12 +25,10 @@ function repeatedExports(
   expected: SharedArrayBuffer,
 ): void {
   const prototype = Object.getPrototypeOf(Int32Array.prototype);
-  const original = Object.getOwnPropertyDescriptor(prototype, "buffer");
-  assert.ok(original);
+  assert.ok(Object.getOwnPropertyDescriptor(prototype, "buffer"));
   const replacement = new SharedArrayBuffer(16);
   let calls = 0;
-  Object.defineProperty(prototype, "buffer", {
-    configurable: true,
+  const restore = replaceNativeProperty(prototype, "buffer", {
     get() {
       calls++;
       return replacement;
@@ -46,7 +45,7 @@ function repeatedExports(
       assert.equal(calls, 0, "repeated export avoids mutable buffer getter");
     }
   } finally {
-    Object.defineProperty(prototype, "buffer", original);
+    restore();
   }
 }
 

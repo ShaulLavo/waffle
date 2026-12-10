@@ -34,7 +34,8 @@ for (const timeoutMs of [undefined, null, "20000", false, 0, -1, NaN, Infinity, 
     const input = options(15000);
     const item = input.expected[0];
     if (!item) throw new Error("Missing fixture case");
-    Reflect.set(item, "timeoutMs", timeoutMs);
+    const untrusted: { timeoutMs?: unknown } = item;
+    untrusted.timeoutMs = timeoutMs;
     expect(() => validateFrameworkOptions(input)).toThrow(
       "Invalid expected case identity or original clock",
     );
@@ -45,7 +46,8 @@ test("nondefault clocks do not permit retries", () => {
   const input = options(20000);
   const item = input.expected[0];
   if (!item) throw new Error("Missing fixture case");
-  Reflect.set(item, "retries", 1);
+  const untrusted: { retries?: unknown } = item;
+  untrusted.retries = 1;
   expect(() => validateFrameworkOptions(input)).toThrow(
     "Invalid expected case identity or original clock",
   );

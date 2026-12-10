@@ -1,18 +1,14 @@
 import { expect, test } from "bun:test";
 import { ExitDeadline } from "../browser/exit-deadline.js";
+import { countThenReactions } from "./fixtures/promise-reactions.js";
 
 const OVERDUE = "Kernel Worker exit is unproven";
 
 /** A promise that counts the reactions attached to it. */
 function observed<T>() {
   const settled = Promise.withResolvers<T>();
-  let reactions = 0;
-  const then = settled.promise.then;
-  Reflect.set(settled.promise, "then", function (this: Promise<T>, ...args: unknown[]) {
-    reactions++;
-    return Reflect.apply(then, this, args);
-  });
-  return { ...settled, reactions: () => reactions };
+  const { reactions } = countThenReactions(settled.promise);
+  return { ...settled, reactions };
 }
 
 test("expired waits leave one reaction on the operation and no timers", async () => {
