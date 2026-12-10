@@ -1,4 +1,8 @@
-import type { BrowserProcessTree, Signalled } from "./browser-processes.js";
+import {
+  UnprovenGroupError,
+  type BrowserProcessTree,
+  type Signalled,
+} from "./browser-processes.js";
 
 type ResourceCloseEvent =
   | { kind: "started"; resource: { close(): Promise<void> } }
@@ -17,6 +21,15 @@ export type BrowserResourceOwner = {
 
 /** How long a SIGKILLed browser's processes get to disappear before teardown fails. */
 const KILL_CONFIRM_MS = 5000;
+/**
+ * How long the processes left in a browser's group after its leader exited get to exit on their
+ * own before teardown fails. They cannot be proven to be the browser's, so they are never
+ * signalled; a helper still writing a core dump or tearing down its memory can outlive the
+ * leader by several seconds.
+ */
+const ORPHAN_EXIT_MS = 15_000;
+/** How often the orphaned processes are read while teardown waits for them. */
+const ORPHAN_POLL_MS = 100;
 
 async function bounded<T>(operation: Promise<T>, timeoutMs: number, phase: string): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -57,13 +70,22 @@ async function settlesWithin(operation: Promise<unknown>, timeoutMs: number): Pr
 const PROC_READ_MS = 3000;
 
 /** The browser's process listing, or a note saying why there is none. It never blocks the kill. */
-async function processListing(processes: BrowserProcessTree, pids: number[]): Promise<string> {
+async function processListing(
+  processes: BrowserProcessTree,
+  pids: number[],
+  signal?: AbortSignal,
+): Promise<string> {
+  const cancelled = "process listing skipped: teardown was cancelled";
+  if (signal?.aborted) return cancelled;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let aborted = () => {};
   const late = new Promise<string>((resolve) => {
     timer = setTimeout(
       () => resolve(`process listing did not finish within ${PROC_READ_MS} ms`),
       PROC_READ_MS,
     );
+    aborted = () => resolve(cancelled);
+    signal?.addEventListener("abort", aborted, { once: true });
   });
   const listing = Promise.resolve()
     .then(() => processes.describe(pids))
@@ -72,6 +94,7 @@ async function processListing(processes: BrowserProcessTree, pids: number[]): Pr
     return await Promise.race([listing, late]);
   } finally {
     clearTimeout(timer);
+    signal?.removeEventListener("abort", aborted);
   }
 }
 
@@ -107,13 +130,25 @@ async function readBounded<T>(
   }
 }
 
-/** SIGKILLs the browser's processes; a failure or a stuck read keeps the hang as its cause. */
-function killBrowser(processes: BrowserProcessTree, unsettled: Error): Promise<Signalled> {
+/**
+ * SIGKILLs the browser's processes; a failure or a stuck read keeps the hang as its cause. When
+ * the leader is gone it signals nothing and returns why.
+ */
+function killBrowser(
+  processes: BrowserProcessTree,
+  unsettled: Error,
+): Promise<Signalled | UnprovenGroupError> {
   return readBounded(
-    (deadline) => processes.kill(deadline),
+    (deadline) =>
+      processes.kill(deadline).catch((error: unknown) => {
+        if (error instanceof UnprovenGroupError) return error;
+        throw error;
+      }),
     "SIGKILL",
     unsettled,
-    (late) => late.release(),
+    (late) => {
+      if (!(late instanceof UnprovenGroupError)) late.release();
+    },
   );
 }
 
@@ -123,7 +158,8 @@ async function killStragglers(
   unsettled: Error,
 ): Promise<Signalled | undefined> {
   try {
-    return await killBrowser(processes, unsettled);
+    const round = await killBrowser(processes, unsettled);
+    return round instanceof UnprovenGroupError ? undefined : round;
   } catch {
     // Once the leader is reaped a straggler can no longer be proven ours; the deadline decides.
     return undefined;
@@ -169,9 +205,92 @@ async function confirmKilled(
  * the browser's, a read of them that does not finish, a failed signal and a process that
  * outlives SIGKILL still fail teardown.
  */
+/** How teardown waits for the processes left in a browser's group after its leader exited. */
+export type OrphanWait = {
+  /** How long they get to exit on their own; `ORPHAN_EXIT_MS` by default. */
+  readonly graceMs?: number;
+  /** Ends the wait early, as the caller's own deadline or an interruption does. */
+  readonly signal?: AbortSignal;
+};
+
+/**
+ * Settles `operation` before `deadline` (a `performance.now()` time) unless `signal` aborts first.
+ * Returns undefined, without starting to wait, when either has already happened.
+ */
+async function beforeDeadline<T>(
+  operation: () => Promise<T>,
+  deadline: number,
+  signal: AbortSignal | undefined,
+): Promise<{ value: T } | undefined> {
+  const remaining = deadline - performance.now();
+  if (remaining <= 0 || signal?.aborted) return undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let aborted = () => {};
+  const late = new Promise<undefined>((resolve) => {
+    timer = setTimeout(() => resolve(undefined), remaining);
+    aborted = () => resolve(undefined);
+    signal?.addEventListener("abort", aborted, { once: true });
+  });
+  try {
+    const pending = Promise.resolve().then(operation);
+    void pending.catch(() => {});
+    return await Promise.race([pending.then((value) => ({ value })), late]);
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", aborted);
+  }
+}
+
+/**
+ * Waits for the processes left in an exited leader's group to exit on their own. Each round
+ * inventories the whole group again, and only a settled round confirms it empty. The grace is
+ * an absolute deadline that bounds every inventory and pause, as does `signal`. Past either,
+ * teardown fails with what was waited for: the processes and, unless `signal` cut teardown
+ * short, their state and wait channel from a listing bounded by `PROC_READ_MS`.
+ */
+async function awaitOrphans(
+  processes: BrowserProcessTree,
+  unproven: UnprovenGroupError,
+  unsettled: Error,
+  { graceMs = ORPHAN_EXIT_MS, signal }: OrphanWait,
+): Promise<void> {
+  const deadline = performance.now() + graceMs;
+  const watch = processes.exitWatch();
+  let running: readonly number[] = unproven.live;
+  for (;;) {
+    const round = await beforeDeadline(() => watch.poll(), deadline, signal).catch(
+      (error: unknown) => {
+        throw new Error(`Process browser orphan inventory failed: ${String(error)}`, {
+          cause: unsettled,
+        });
+      },
+    );
+    if (!round) break;
+    if (round.value.settled && performance.now() < deadline && !signal?.aborted) {
+      console.error(
+        `Process browser resource closure recovered: the leader had exited and its group emptied without a signal (${unproven.live.join(", ")} were left)`,
+      );
+      return;
+    }
+    running = round.value.running;
+    if (!(await beforeDeadline(() => Bun.sleep(ORPHAN_POLL_MS), deadline, signal))) break;
+  }
+  const ended = signal?.aborted
+    ? `Process browser orphan wait was cancelled before its ${graceMs} ms grace ended`
+    : `Process browser orphans did not exit within ${graceMs} ms`;
+  // The last PIDs are known now; the listing adds state and wait channel within its own bound,
+  // and a cancelled teardown does not wait for it.
+  const listing = await processListing(processes, Array.from(running), signal);
+  throw new Error(
+    `${ended}: ${unproven.message}; still running: ${running.join(", ") || "none"}\n${listing}`,
+    { cause: unsettled },
+  );
+}
+
 async function killUnsettledBrowser(
   processes: BrowserProcessTree | undefined,
   unsettled: Error,
+  orphans: OrphanWait,
 ): Promise<void> {
   if (processes?.recordError !== undefined)
     console.error(
@@ -187,6 +306,8 @@ async function killUnsettledBrowser(
     `${unsettled.message}; its processes:\n${await processListing(processes, members)}`,
   );
   const first = await killBrowser(processes, unsettled);
+  if (first instanceof UnprovenGroupError)
+    return awaitOrphans(processes, first, unsettled, orphans);
   const killed = await confirmKilled(processes, first, unsettled);
   const stopped = killed.length ? killed.join(", ") : "nothing; they exited during the listing";
   console.error(`Process browser resource closure recovered: SIGKILL stopped ${stopped}`);
@@ -223,6 +344,7 @@ export function stopBrowserResource<T extends BrowserResourceOwner>(
   owners: Set<T>,
   owner: T,
   timeoutMs = 10_000,
+  orphans: OrphanWait = {},
 ): Promise<void> {
   return (owner.stopping ??= (async () => {
     const deadline = performance.now() + timeoutMs;
@@ -246,6 +368,7 @@ export function stopBrowserResource<T extends BrowserResourceOwner>(
     await killUnsettledBrowser(
       owner.processes,
       new Error("Process browser resource closure did not settle during teardown"),
+      orphans,
     );
     owner.stopped = true;
     owners.delete(owner);
@@ -257,18 +380,23 @@ export function stopBrowserResource<T extends BrowserResourceOwner>(
 export async function closeBrowserResources<
   C extends BrowserResourceOwner,
   B extends BrowserResourceOwner,
->(contexts: Set<C>, browsers: Set<B>, timeoutMs = 10_000): Promise<unknown[]> {
+>(
+  contexts: Set<C>,
+  browsers: Set<B>,
+  timeoutMs = 10_000,
+  orphans: OrphanWait = {},
+): Promise<unknown[]> {
   const errors: unknown[] = [];
   for (const owner of contexts) {
     try {
-      await stopBrowserResource(contexts, owner, timeoutMs);
+      await stopBrowserResource(contexts, owner, timeoutMs, orphans);
     } catch (error) {
       errors.push(error);
     }
   }
   for (const owner of browsers) {
     try {
-      await stopBrowserResource(browsers, owner, timeoutMs);
+      await stopBrowserResource(browsers, owner, timeoutMs, orphans);
     } catch (error) {
       errors.push(error);
     }

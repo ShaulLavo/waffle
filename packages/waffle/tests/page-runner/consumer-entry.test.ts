@@ -1070,6 +1070,29 @@ for (const failure of ["reject", "hang"] as const) {
       expect(result.cleanup.scratch.status).toBe("unconfirmed");
     }));
 }
+test("a driver teardown that outlasts the cleanup bound has its stop signal aborted", () =>
+  fixture(async (root) => {
+    const a = adapter(),
+      d = driver();
+    const stopped = Promise.withResolvers<AbortSignal | undefined>();
+    // Like a browser close waiting for orphaned helpers, this stop ends only when told to.
+    d.stop = (signal?: AbortSignal) => {
+      stopped.resolve(signal);
+      return new Promise((_, reject) =>
+        signal?.addEventListener("abort", () => reject(new Error("orphan wait cancelled")), {
+          once: true,
+        }),
+      );
+    };
+    const result = await runPageSuite(a, () => d, options(root, { cleanupTimeoutMs: 200 }));
+    const signal = await stopped.promise;
+    expect(signal).toBeInstanceOf(AbortSignal);
+    // The signal shares the cleanup bound; the cap only bounds a hang.
+    for (let polls = 0; !signal?.aborted && polls < 500; polls++) await Bun.sleep(10);
+    expect(signal?.aborted).toBe(true);
+    expect(result.cleanup.session.status).toBe("unconfirmed");
+    expect(result.exit).toBe(2);
+  }));
 function interruptAdded<T>(
   before: readonly T[],
   current: readonly T[],

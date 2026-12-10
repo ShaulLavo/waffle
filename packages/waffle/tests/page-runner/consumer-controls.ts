@@ -209,7 +209,7 @@ class ConsumerDriver extends PlaywrightDriver {
       throw new Error(`Finish violated foreign/list isolation: ${JSON.stringify(value)}`);
     this.verified = true;
   }
-  override async stop() {
+  override async stop(signal?: AbortSignal) {
     let failure: unknown;
     try {
       if (this.seeded)
@@ -217,7 +217,7 @@ class ConsumerDriver extends PlaywrightDriver {
     } catch (error) {
       failure = error;
     }
-    const result = await super.stop();
+    const result = await super.stop(signal);
     if (failure) result.session = { status: "unconfirmed", detail: String(failure) };
     return result;
   }

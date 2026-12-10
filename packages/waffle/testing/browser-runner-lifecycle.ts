@@ -10,6 +10,7 @@ import { launchTracked } from "./browser-processes.js";
 import {
   stopBrowserResource,
   type BrowserResourceOwner,
+  type OrphanWait,
   type ResourceCloseObserver,
 } from "./process-recycling-browser-runner-control.js";
 import {
@@ -77,13 +78,14 @@ async function closeMatchingResource<T extends Browser | BrowserContext>(
   owners: Set<Owner<T>>,
   resource: T,
   phase: string,
+  orphans: OrphanWait,
 ): Promise<void> {
   for (const owner of owners) {
     const allocated = await bounded(
       owner.creation.catch(() => undefined),
       phase,
     );
-    if (allocated === resource) await stopBrowserResource(owners, owner);
+    if (allocated === resource) await stopBrowserResource(owners, owner, undefined, orphans);
   }
 }
 /** Register ownership before allocation. Unconfirmed shutdown stops admission;
@@ -104,9 +106,13 @@ export class BrowserRunnerLifecycle {
   /** The only process signal owner: Playwright's handlers are disabled at launch so
    * they cannot kill browsers or exit mid-cleanup. A repeated signal joins the
    * running teardown; the process exits only after cleanup settles or the hard fence. */
+  /** Ends teardown's wait for a browser's orphaned processes: aborted by an interruption or by
+   * the signal `close()` was given. */
+  private readonly teardown = new AbortController();
   private interrupted = () => {
     if (this.controllerInterruption) return;
     this.controllerInterruption = true;
+    this.teardown.abort("interrupted");
     void this.close()
       .catch(console.error)
       .finally(() => process.exit(1));
@@ -326,8 +332,9 @@ export class BrowserRunnerLifecycle {
   async closeContext(context: BrowserContext): Promise<void> {
     try {
       const direct = this.resolvedContexts.get(context);
-      if (direct) await stopBrowserResource(this.contexts, direct, this.cleanupTimeoutMs);
-      else await closeMatchingResource(this.contexts, context, "context allocation");
+      if (direct)
+        await stopBrowserResource(this.contexts, direct, this.cleanupTimeoutMs, this.orphans);
+      else await closeMatchingResource(this.contexts, context, "context allocation", this.orphans);
       const browser = context.browser();
       if (browser) await this.closeBrowser(browser);
     } catch (error) {
@@ -339,11 +346,11 @@ export class BrowserRunnerLifecycle {
     try {
       const direct = this.resolvedBrowsers.get(browser);
       if (direct) {
-        await stopBrowserResource(this.browsers, direct, this.cleanupTimeoutMs);
+        await stopBrowserResource(this.browsers, direct, this.cleanupTimeoutMs, this.orphans);
         this.releaseClosedContexts(direct);
         return;
       }
-      await closeMatchingResource(this.browsers, browser, "browser allocation");
+      await closeMatchingResource(this.browsers, browser, "browser allocation", this.orphans);
     } catch (error) {
       this.admissionStopped = true;
       throw error;
@@ -357,7 +364,7 @@ export class BrowserRunnerLifecycle {
   private async stopContexts(failures: unknown[]): Promise<void> {
     for (const owner of this.contexts) {
       try {
-        await stopBrowserResource(this.contexts, owner, this.cleanupTimeoutMs);
+        await stopBrowserResource(this.contexts, owner, this.cleanupTimeoutMs, this.orphans);
       } catch (error) {
         failures.push(error);
       }
@@ -377,7 +384,7 @@ export class BrowserRunnerLifecycle {
   private async stopBrowsers(failures: unknown[]): Promise<void> {
     for (const owner of this.browsers) {
       try {
-        await stopBrowserResource(this.browsers, owner, this.cleanupTimeoutMs);
+        await stopBrowserResource(this.browsers, owner, this.cleanupTimeoutMs, this.orphans);
       } catch (error) {
         failures.push(error);
       }
@@ -435,7 +442,14 @@ export class BrowserRunnerLifecycle {
         for (const signal of SIGNALS) process.removeListener(signal, this.interrupted);
     }
   }
-  close(): Promise<void> {
+  private get orphans(): OrphanWait {
+    return { signal: this.teardown.signal };
+  }
+  /** Stops every owned resource. `signal` ends the wait for a browser's orphaned processes. */
+  close(signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) this.teardown.abort(signal.reason);
+    else
+      signal?.addEventListener("abort", () => this.teardown.abort(signal.reason), { once: true });
     return (this.cleaning ??= this.cleanup());
   }
 }
