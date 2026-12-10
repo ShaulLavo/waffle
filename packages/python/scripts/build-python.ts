@@ -258,21 +258,19 @@ function assertPythonProducerReceipt(receipt: Record<string, unknown>) {
   assert.equal(receipt.sourcePatch, undefined, "Legacy Python PWD startup patch must be absent");
 }
 
-/** The checks every freshly linked interpreter passes. */
-export function pythonGuestVerification(sdk: string): WasiGuestVerification {
-  return { sdk, commandCwd: "shared", requiredImports: pythonRequiredImports };
-}
-
-function guestVerification(sdk?: string) {
-  return sdk === undefined
-    ? { commandCwd: "shared" as const }
-    : { sdk, commandCwd: "shared" as const };
+/**
+ * The checks every interpreter passes, whether freshly linked or staged from an accepted producer.
+ * The required imports reject an interpreter linked against the libc socket stubs.
+ */
+export function pythonGuestVerification(sdk?: string): WasiGuestVerification {
+  const checks = { commandCwd: "shared", requiredImports: pythonRequiredImports } as const;
+  return sdk === undefined ? checks : { sdk, ...checks };
 }
 
 export function stagePythonArtifact(source: string, output: string, sdk?: string) {
   const manifest = validatePythonPayload(source);
   const wasmPath = resolve(source, "python.wasm");
-  const verification = guestVerification(sdk);
+  const verification = pythonGuestVerification(sdk);
   verifyWasiGuest(wasmPath, verification);
   verifyLinkedInventoryArtifacts([{ routeId: pythonStartupRouteId, wasmPath }], sdk ? { sdk } : {});
   const receipt = object(JSON.parse(readFileSync(resolve(source, "python-build.json"), "utf8")));
