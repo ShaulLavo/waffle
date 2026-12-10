@@ -18,6 +18,7 @@ import {
   realpathAt,
   setTimesDirAt,
   statAtWithCacheability,
+  truncateOpenFile,
 } from "../engine-wasi-ops.js";
 import { decodeTwoPaths, encodePathStat } from "./codec.js";
 import type { Phase2DispatchHost, Phase2OpRequest } from "./kernel-ops-p2.js";
@@ -580,13 +581,18 @@ async function handleTruncateAt(
   context: number,
   req: Phase2OpRequest,
 ): Promise<void> {
-  if ((req.flags & ~(FtruncateFlagBit.GROW_ONLY | FtruncateFlagBit.ROOTED)) !== 0) {
+  const known = FtruncateFlagBit.GROW_ONLY | FtruncateFlagBit.ROOTED | FtruncateFlagBit.EMPTY_PATH;
+  if ((req.flags & ~known) !== 0) {
     throw new VfsErrnoError(Errno.EINVAL, "Invalid truncate_at flags");
   }
   const dirFd = Number(req.arg0);
   const size = req.arg1;
   const rooted = (req.flags & FtruncateFlagBit.ROOTED) !== 0;
   const growOnly = (req.flags & FtruncateFlagBit.GROW_ONLY) !== 0;
+  if ((req.flags & FtruncateFlagBit.EMPTY_PATH) !== 0) {
+    await truncateDescriptorInode(host, context, req, growOnly);
+    return;
+  }
   const file = await withDirFd(host, context, dirFd, async (cwd) => {
     const ops = host.engine.wasiOpsHost();
     await refuseNonRegularTruncate(ops, req.payload, ops.policyFor(req.caller, true, cwd, rooted));
@@ -599,7 +605,32 @@ async function handleTruncateAt(
   try {
     await file.truncate(size, growOnly ? { growOnly: true } : undefined);
   } finally {
-    await file.close();
+    // truncate(2) opens no descriptor, so the caller's record locks stay.
+    await file.close({ skipPosixRelease: true });
+  }
+  host.finishOk(0n, 0);
+}
+
+/** `TRUNCATE_AT` with `EMPTY_PATH`: the inode descriptor `arg0` refers to, whatever its access. */
+async function truncateDescriptorInode(
+  host: Phase2DispatchHost,
+  context: number,
+  req: Phase2OpRequest,
+  growOnly: boolean,
+): Promise<void> {
+  if (req.payload.byteLength !== 0) {
+    throw new VfsErrnoError(Errno.EINVAL, "An empty-path truncate takes no path");
+  }
+  const proc = host.processTable.requireProcess(context);
+  const entry = proc.fds.require(Number(req.arg0), FD_RIGHT_STAT);
+  if (entry.ofd.resource.kind !== OfdResourceKind.VFS) {
+    throw new VfsErrnoError(Errno.EINVAL, "Only a regular file can be truncated");
+  }
+  entry.ofd.pinIo();
+  try {
+    await truncateOpenFile(host.engine, entry.ofd.resource.file, req.arg1, growOnly, req.caller);
+  } finally {
+    await entry.ofd.unpinIo();
   }
   host.finishOk(0n, 0);
 }

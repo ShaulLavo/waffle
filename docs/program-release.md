@@ -232,6 +232,11 @@ producer or retroactively apply new C compiler flags to an accepted archive.
 ## Peer rebind
 
 `scripts/program-rebind.ts` rebinds an existing program closure to a newer `@waffle-os/runtime` without rebuilding any guests. It rewrites only `package.json` and proves every other file in every tarball stays byte-identical.
+The target runtime's package version must be newer than the source manifest's runtime version. A
+published target at the same version is refused, because npm versions are immutable and that is
+the runtime the closure already has. A [local runtime candidate](#qualify-a-local-runtime-candidate)
+may keep the source runtime's version, since a candidate's package version stays unchanged until
+its release.
 
 Rebind requires the staged GitHub-format qualification manifest with `assetBase` set to `https://github.com/<owner>/<name>/releases/download/<from-tag>`, along with its matching `SHA256SUMS` and staged tarballs. Do not pass the npm install-verification receipt from the GitHub release, whose `assetBase` is `https://registry.npmjs.org`.
 

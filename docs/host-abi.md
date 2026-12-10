@@ -12,7 +12,7 @@ Every Waffle import a guest can call, by module. The sections below specify them
 `bun run check:owners` fails when this index and the host's import tables differ.
 
 - `runtime_proc`: `getpid`, `process_id`, `parent_process_id`, `cwd`, `exec_access`, `spawn`, `spawn_error`, `exec`, `fork_begin`, `fork_restore`, `fork_exit`, `job_of`, `pipe`, `pipe2`, `tty_openpt`, `tty_open_peer`, `tty_ioctl`, `dup`, `fd_dup`, `fd_cloexec`, `fd_kind`, `fd_reopen`, `read`, `write`, `waitid`, `wait_job`, `kill`, `kill_job`, `kill_group`, `setpgid`, `setsid`, `getpgid`, `getsid`, `probe_process`, `start_status`, `release_start_status`, `poll`, `interrupted`, `signal`, `signal_mask`, `signal_pending`, `claim_signal`, `sigsuspend`, `default_signal`, `itimer_get`, `itimer_set`, `timer_create`, `timer_settime`, `timer_gettime`, `timer_getoverrun`, `timer_delete`, `clock_nanosleep`, `inherited_fd`, `__waffle_fatal`
-- `runtime_fs`: `path_open_cooperative`, `fd_reopen_alias`, `path_permissions_get`, `path_filestat_set_mode`, `fd_filestat_set_mode`, `path_filestat_ext`, `fd_filestat_ext`, `path_access`, `path_open_mode`, `path_create_directory_mode`, `path_mkfifo`, `umask`, `chdir`, `fchdir`, `getcwd`, `path_realpath`, `path_probe`, `watch_open`, `watch_ready`, `watch_read`, `watch_next`, `watch_close`, `fd_flock`, `fd_lock`
+- `runtime_fs`: `path_open_cooperative`, `fd_reopen_alias`, `path_permissions_get`, `path_filestat_set_mode`, `fd_filestat_set_mode`, `path_filestat_ext`, `fd_filestat_ext`, `path_access`, `path_open_mode`, `path_create_directory_mode`, `path_mkfifo`, `path_truncate`, `umask`, `chdir`, `fchdir`, `getcwd`, `path_realpath`, `path_probe`, `watch_open`, `watch_ready`, `watch_read`, `watch_next`, `watch_close`, `fd_flock`, `fd_lock`
 - `runtime_shm`: `group_grow`, `shm_create`, `shm_attach`, `shm_detach`, `shm_pin`, `shm_route`, `shm_route_group`, `shm_accept`, `shm_unpin`, `shm_publish`, `shm_publication_open`, `shm_withdraw`, `futex_wait32`, `futex_wait64`, `futex_wake`, `futex_watch`, `futex_unwatch`, `parallelism`
 - `runtime_net`: `socket`, `socketpair`, `bind`, `listen`, `connect`, `accept4`, `getsockname`, `getpeername`, `getsockopt`, `setsockopt`, `send`, `recv`, `sendto`, `recvfrom`, `shutdown`
 
@@ -1819,10 +1819,22 @@ layout throws an error that names both versions. There is no negotiation or down
 the same `@waffle-os/runtime` version for the host and every bundled worker. Runtime builds from
 before layout version 2 cannot detect a newer buffer.
 
-Installable Waffle packages also carry a positive safe integer named `waffleHostInterface`.
-The runtime provides the integer, and every family requires one. A family can run only when
-its required integer equals the runtime integer. Missing, malformed, non-positive, non-safe,
-and mismatched values fail before installation or execution.
+Installable Waffle packages also carry a positive safe integer named `waffleHostInterface` in
+their `package.json`. The runtime package provides the integer, and every family requires one. A
+family is released only against a runtime whose integer equals its own. The release, rebind and
+npm publish scripts (`scripts/program-release.ts`, `scripts/program-rebind.ts` and
+`scripts/publish-programs-npm.ts`) refuse missing, malformed, non-positive, non-safe and
+mismatched values, so every published family carries the integer of the runtime it was qualified
+with.
+
+The runtime does not read the integer when it loads a family. A family reaches the runtime through
+the wildcard peer, so a consumer can install any family beside any runtime. At load time the
+runtime checks each guest's imports by name instead: an import it does not provide refuses the
+guest before instantiation with `unsupported import`. For an installed family that check is by
+name only, so an import that keeps its name but changes its signature or meaning is not caught at
+load time; only the release-time integer check guards against it. Raw Wasm spawned from the
+filesystem also has its import signatures checked for the default namespaces. Install families from
+a release qualified against the runtime you pin.
 
 The integer covers the guest imports and public family modules that a family can observe. This
 includes Preview 1, `runtime_fs`, `runtime_proc`, `runtime_shm`, the filesystem, process, and
@@ -1834,8 +1846,10 @@ Package versions, source commits, URLs, archive hashes, transformer inputs, prod
 and artifact hashes remain integrity evidence. They do not substitute for
 `waffleHostInterface`. A runtime implementation can change without an interface bump when the
 observable contract stays compatible. Increase the integer monotonically when an old family cannot safely run on
-the new contract. A family changes its required integer only when it starts using a newer
-contract. A new export that preserves existing calls does not require a bump. A removed export,
+the new contract. The integer counts breaking changes only. Adding a guest import or module export
+never bumps it, even when a family starts calling the addition; an older runtime refuses that
+guest as an unknown import, or fails to link that module import. A family's required integer
+changes only when it is released or rebound for a runtime with a new integer. A removed export,
 changed signature, or incompatible result, error, readiness, authority, or lifetime rule does
 when a family can depend on it: a guest import any family calls, or a module export a family
 imports. Every family is type-checked against the runtime in this repository
@@ -1847,8 +1861,9 @@ always asked for.
 The family peer `waffle: "*"` controls package-manager placement only. It does not assert any
 compatibility range. Source workspaces keep `devDependencies.waffle = "workspace:*"`; published
 families have only the wildcard peer and never a Waffle dependency or optional dependency.
-Release and consumer tools enforce integer equality and one physical runtime independently of
-that wildcard.
+The release and rebind scripts enforce integer equality and install one physical runtime to
+check it against, independently of that wildcard. The publish script checks the integer against
+the qualified manifest and accepts only closures that release or rebind produced.
 
 ## Byte pathnames
 
@@ -1960,6 +1975,7 @@ runtime_fs.path_open_mode(dirfd: u32, dirflags: u32, path_ptr: u32, path_len: u3
   rights_base: u64, rights_inheriting: u64, fdflags: u32, mode: u32, fd_ptr: u32) -> errno
 runtime_fs.path_create_directory_mode(dirfd: u32, path_ptr: u32, path_len: u32, mode: u32) -> errno
 runtime_fs.path_mkfifo(dirfd: u32, path_ptr: u32, path_len: u32, mode: u32) -> errno
+runtime_fs.path_truncate(dirfd: u32, path_ptr: u32, path_len: u32, size: u64) -> errno
 runtime_fs.fd_filestat_ext(fd: u32, buf_ptr: u32, buf_len: u32) -> errno
 runtime_fs.path_filestat_ext(dirfd: u32, lookupflags: u32, path_ptr: u32, path_len: u32,
   buf_ptr: u32, buf_len: u32) -> errno
@@ -1984,6 +2000,14 @@ operation, so no observer sees another mode and no second call needs the set-mod
 - a directory keeps a requested sticky bit, and gets set-group-ID only when its parent has it,
   together with the parent's group.
 
+`path_open_mode` also accepts two private oflags bits above Preview 1's: `O_NOCTTY` (16) and
+write intent (32), set by libc for an open with `O_WRONLY` or `O_RDWR`, because Preview 1 rights
+carry no access mode. An existing directory opened with write intent fails `EISDIR` in the same
+lookup, as Linux's `may_open` refuses it. Plain `path_open` and `path_open_cooperative` refuse
+the write-intent bit with `EINVAL`. On every open call, an existing directory opened with `O_CREAT`
+and without `O_DIRECTORY` fails `EISDIR`, and with `O_EXCL` `EEXIST`, as Linux's `do_open` does.
+Both refusals also apply to a directory reached through a descriptor's name, such as `/dev/fd/N`.
+
 An existing file keeps its mode. A creation through a dangling final symbolic link gives the
 target the requested mode. The open that creates a file gets the access it asked for whatever the
 new mode is; the kernel's one open decides whether it created the file, so an entry that appears
@@ -2003,6 +2027,17 @@ after the `EEXIST` of `O_CREAT | O_EXCL` and the `ENOTDIR` of `O_DIRECTORY`. As 
 permission check, without opening it. A
 read-only mount never refuses that open with `EROFS`, because, as on Linux, it refuses writes to
 files, directories and links only.
+
+`path_truncate` is POSIX `truncate`: it sets the size of the file a relative pathname from `dirfd`
+names, following a final symbolic link, without opening it. `dirfd` must hold
+`RIGHT_PATH_FILESTAT_SET_SIZE`. As Linux's `vfs_truncate`, a directory fails `EISDIR` and any
+other non-regular file `EINVAL`, both before the write permission check, and a size above the
+largest file fails `EFBIG` after it. The name is looked up as an open looks it up, descriptor and
+device names first: `/dev/fd/N`, `/proc/self/fd/N` and `/dev/stdin`, `/dev/stdout` and
+`/dev/stderr` name the inode behind descriptor N, checked against that inode's permission rather
+than the descriptor's access mode; `/dev/null` and a terminal fail `EINVAL`, and a synthetic
+`/etc` file `EACCES`. No descriptor is taken or closed, so the caller's record locks stay and a
+full descriptor table does not refuse it.
 
 Preview 1's own `path_open` and `path_create_directory` request `0600` for files and `0700` for
 directories, and the umask applies to them. A program linked without the profile therefore

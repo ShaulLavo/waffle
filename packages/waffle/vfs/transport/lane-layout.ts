@@ -566,6 +566,9 @@ export const FtruncateFlagBit = objectFreeze({
   GROW_ONLY: 1 << 0,
   /** Resolve relative to directory FD with POSIX root-namespace semantics (`TRUNCATE_AT`). */
   ROOTED: 1 << 1,
+  /** `TRUNCATE_AT` with an empty path: truncate the inode descriptor `arg0` refers to, with the
+   * permission a path to it would need, as `truncate("/proc/self/fd/N")` does. */
+  EMPTY_PATH: 1 << 2,
 } as const);
 
 export const ReplyFlagBit = objectFreeze({

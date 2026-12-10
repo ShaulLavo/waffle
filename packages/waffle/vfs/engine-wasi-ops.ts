@@ -66,6 +66,35 @@ export async function reopenOpenFile(
   }
 }
 
+/**
+ * `truncate(2)` of a name that reaches `source`'s inode, such as `/proc/self/fd/N`. As Linux's
+ * `vfs_truncate`, a directory is EISDIR and any other non-regular file EINVAL; then the inode's
+ * write permission decides, not `source`'s access mode. The inode is reopened inside the engine
+ * only, so no process descriptor is taken or closed and the caller's record locks stay.
+ */
+export async function truncateOpenFile(
+  engine: VfsEngine,
+  source: VfsOpenFile,
+  size: bigint,
+  growOnly: boolean,
+  caller: CallerContext = ROOT_CALLER,
+): Promise<void> {
+  const mount = requireMount(engine.wasiOpsHost(), source.mountId);
+  const inode = await mount.driver.getattr(caller, source.inode);
+  if (inode.kind === NodeKinds.DIRECTORY) {
+    throw new VfsErrnoError(Errno.EISDIR, "Cannot truncate a directory");
+  }
+  if (inode.kind !== NodeKinds.FILE) {
+    throw new VfsErrnoError(Errno.EINVAL, "Only a regular file can be truncated");
+  }
+  const file = await reopenOpenFile(engine, source, { access: OpenAccess.WRITE }, caller);
+  try {
+    await file.truncate(size, growOnly ? { growOnly: true } : undefined);
+  } finally {
+    await file.close({ skipPosixRelease: true });
+  }
+}
+
 export type StatAtResult =
   | { readonly kind: "stat"; readonly stat: PathStat; readonly cacheable: boolean }
   | { readonly kind: "enoent"; readonly parentExists: boolean; readonly cacheable: boolean };
