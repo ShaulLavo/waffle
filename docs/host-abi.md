@@ -46,8 +46,8 @@ then registered with its bytes and that receipt, as `prepared` on a `ProgramDefi
 - `profile`: `ordinary` or `supervised-thread`;
 - `fork`: `continuation` when the fork transform ran, otherwise `null`;
 - `functions`: `[output, source, count]` runs saying which source function each output function
-  came from. Rewind copies map to the function they copy; imports and generated functions have
-  no entry.
+  came from. Rewind copies, and the resume bodies split from large copies, map to the function
+  they copy; imports and generated functions have no entry.
 
 The loader compiles prepared bytes without the interrupt rewrite and without the cross-reload
 store. It still checks and records everything the rewrite path does:
