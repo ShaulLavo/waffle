@@ -221,6 +221,13 @@ interface NonblockingStream extends Stream {
   registerWake?(wake: Int32Array): (() => void) | void;
 }
 type FileResource = Extract<Descriptor["resource"], { kind: "file" }>;
+/** Publishes one spawn on the caller's process owner and returns its ticket. */
+export type OwnerSpawnRequester = (parentPid: number, request: SpawnRequest) => OwnerSpawnTicket;
+/** The service's own process owner, or none when the service has no `requestSpawn`. */
+function serviceSpawnRequester(service: ProcessService): OwnerSpawnRequester | undefined {
+  if (!service.requestSpawn) return undefined;
+  return (parentPid, request) => service.requestSpawn!(parentPid, request);
+}
 
 export interface ProcessChildMode {
   readonly childPid: number;
@@ -235,6 +242,12 @@ export interface ProcessABIOptions {
   fs: FileSystem;
   pid: number;
   service: ProcessService;
+  /**
+   * Serves this guest's spawns. Defaults to the service's process owner (`service.requestSpawn`),
+   * resolved once at the first spawn; a test may pass an owner of its own. With neither, spawn
+   * returns ENOSYS.
+   */
+  requestSpawn?: OwnerSpawnRequester;
   signals: SignalTransport;
   /** Optional mutable per-image signal view; defaults to wrapping `signals`. */
   signalView?: SignalView;
@@ -310,6 +323,9 @@ export class ProcessABI {
   readonly signalView: SignalView;
   readonly signalBackend: SignalHandlerBackend;
   private readonly now: () => number;
+  /** Resolved at the first spawn, so constructing the ABI never touches the service. */
+  private spawnOwner: OwnerSpawnRequester | undefined;
+  private spawnOwnerResolved = false;
   private readonly processIdentity: LogicalProcessIdentity;
   private pollWatch: PollWatch | undefined;
   private childMode: ProcessChildMode | undefined;
@@ -783,9 +799,18 @@ export class ProcessABI {
       throw spawnError(error);
     }
   }
+  private resolveSpawnOwner(): OwnerSpawnRequester | undefined {
+    if (this.spawnOwnerResolved) return this.spawnOwner;
+    this.spawnOwner = this.options.requestSpawn ?? serviceSpawnRequester(this.options.service);
+    this.spawnOwnerResolved = true;
+    return this.spawnOwner;
+  }
   private spawn(ptr: number, length: number): number {
     this.signalView.spawnDiagnostic = "";
     try {
+      // A missing facility is reported before the request is read, as Linux reports ENOSYS.
+      if (!this.resolveSpawnOwner())
+        throw new ProcessError(NOSYS, "spawn requires a process owner");
       const request = this.spawnRequest(ptr, length);
       const result = this.ownerSpawn(request);
       this.options.signalDispatcher?.dispatchAfterEffect();
@@ -805,7 +830,6 @@ export class ProcessABI {
    * claimed the lane, finish waiting for the committed result and handle signals/stop after (I10). */
   private ownerSpawn(request: SpawnRequest): number {
     const service = this.options.service;
-    if (!service.requestSpawn) throw new ProcessError(NOSYS, "spawn requires a process owner");
     const waitWord = this.options.park ?? this.options.wake;
     if (!waitWord)
       throw new ProcessError(ProcessErrno.NOTSUP, "owner spawn requires a process wake");
@@ -863,7 +887,7 @@ export class ProcessABI {
       const outcome = this.options.signalDispatcher!.dispatchPendingSignals();
       if (outcome.kind !== SignalDispatchKind.dispatched) return "retry-no-signal";
     }
-    const ticket = this.options.service.requestSpawn!(this.options.pid, request);
+    const ticket = this.spawnOwner!(this.options.pid, request);
     try {
       return this.waitSpawn(ticket, waitWord, allowSignalCancel);
     } catch (error) {

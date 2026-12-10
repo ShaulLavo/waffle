@@ -468,6 +468,7 @@ test.each(["filesystem", "process", "supervisor"] as const)(
           // Embedders spawn only through the process owner.
           "spawn",
           "reserveSpawn",
+          "reserveAdmittedSpawn",
         ],
       },
     };
@@ -1084,7 +1085,7 @@ test("disposal owns late adapter launch completion and asynchronous handle termi
 });
 
 test.each(["running", "late"] as const)(
-  "disposal fences default-host filesystem sections before stopping a %s custom adapter",
+  "disposal fences browser-broker filesystem sections before stopping a %s custom adapter",
   async (timing) => {
     const host = supervisedHost();
     const runtime = create({ processHost: host.processHost });

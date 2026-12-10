@@ -4,7 +4,6 @@ import { DescriptorTable } from "../../core/descriptors.js";
 import { markStarted } from "../../proc/outcome.js";
 import { WorkerProcessClient } from "../../proc/worker-client.js";
 import { SignalClaim } from "../../proc/signals.js";
-import { spawnBlocking } from "../support/spawn.js";
 
 interface InheritedBackingRequest extends RuntimeWorkerRequest {
   readonly markers: Int32Array<SharedArrayBuffer>;
@@ -36,7 +35,7 @@ self.onmessage = ({ data: request }: MessageEvent<InheritedBackingRequest>) => {
   try {
     markStarted(client.signals.outcome);
     if (request.args[0] === "child") {
-      const pid = spawnBlocking(client, client.pid, {
+      const pid = client.spawn(client.pid, {
         executable: "/bin/inherit",
         argv: ["grandchild"],
         env: {},

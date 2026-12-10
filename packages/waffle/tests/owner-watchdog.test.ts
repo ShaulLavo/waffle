@@ -22,7 +22,6 @@ import { readRecord } from "./owner-record.js";
 import { OWNER_PROGRESS, watchdogRunning, type OwnerWatchMessage } from "./owner-watch.js";
 import { SignalClaim } from "../proc/signals.js";
 import { publishHostSpawn } from "../proc/owner/host-spawn.ts";
-import { spawnBlocking } from "./support/spawn.ts";
 
 /**
  * The spawn hang cap these tests give the watchdog: short enough to keep them quick (it polls
@@ -82,7 +81,7 @@ test("a blocking spawn the owner never receives fails with the watchdog's record
   const parent = parentClient(root, open(root, { lost: true }));
   let failure: unknown;
   try {
-    spawnBlocking(parent, 1, fixtureSpawnRequest());
+    parent.spawn(1, fixtureSpawnRequest());
   } catch (error) {
     failure = error;
   }
@@ -106,7 +105,7 @@ test("the watchdog leaves an answered spawn alone after the cap passes", async (
   await Bun.sleep(HANG_CAP + 2500);
   expect(owner.spared()).toBe(0);
   const parent = parentClient(root, channel);
-  const pid = spawnBlocking(parent, 1, fixtureSpawnRequest());
+  const pid = parent.spawn(1, fixtureSpawnRequest());
   expect(pid).toBeGreaterThan(0);
   // The watchdog acknowledges this answered request once the cap passed: never a hang.
   await untilSpared(owner, requestOf(channel));
@@ -125,7 +124,7 @@ test("a spawn the owner finishes while the watchdog probes it is never faulted",
   });
   const channel = open(root);
   const parent = parentClient(root, channel);
-  const pid = spawnBlocking(parent, 1, fixtureSpawnRequest());
+  const pid = parent.spawn(1, fixtureSpawnRequest());
   expect(pid).toBeGreaterThan(0);
   // The verdict lost to the owner's completion; once the watchdog acknowledges this request,
   // it must not have recorded a hang or faulted.
@@ -145,7 +144,7 @@ test("an error that escapes the owner thread fails the harness's teardown with i
   const parent = parentClient(root, open(root));
   let failure: unknown;
   try {
-    spawnBlocking(parent, 1, fixtureSpawnRequest());
+    parent.spawn(1, fixtureSpawnRequest());
   } catch (error) {
     failure = error;
   }
@@ -388,7 +387,7 @@ test("the watchdog's fault reaches every guest of the harness, in every director
     await Bun.sleep(1);
   }
   expect(requestOf(parkedChannel)).toBeGreaterThan(0);
-  expect(() => spawnBlocking(blocked, 1, fixtureSpawnRequest())).toThrow();
+  expect(() => blocked.spawn(1, fixtureSpawnRequest())).toThrow();
   // The watchdog wakes the directories one after another; wait for this one, up to a hang cap.
   const capped = Date.now() + 10_000;
   while (Atomics.load(wake, 0) === before && Date.now() < capped) await Bun.sleep(20);

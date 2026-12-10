@@ -8,7 +8,11 @@ import type { ProcessSupervisor } from "../../proc/supervisor.js";
 
 export type ProcessHostFactory = NonNullable<RuntimeOptions["processHost"]>;
 
-/** The host `createRuntime` builds when no `processHost` is injected. */
+/**
+ * The same broker `createRuntime` builds when no `processHost` is injected. The runtime still
+ * treats it as injected: it hands out process lanes at construction rather than at the first
+ * `processes()` call. Every caller here calls `processes()` before the behaviour under test.
+ */
 const defaultProcessHost: ProcessHostFactory = (options) => new BrowserProcessBroker(options);
 
 export interface SupervisedHost {

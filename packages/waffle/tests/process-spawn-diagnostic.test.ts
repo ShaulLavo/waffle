@@ -26,7 +26,7 @@ import { spawnDiagnosticGuest, spawnDiagnosticSource } from "./fixtures/spawn-di
 import { InterruptModuleCache } from "../interrupt/loader.ts";
 import { isolatedProcess } from "./fixtures/isolated-process.ts";
 import { SignalClaim } from "../proc/signals.js";
-import { settledOwner, spawnBlocking, withOwnerSpawn } from "./support/spawn.ts";
+import { settledOwner } from "./support/spawn.ts";
 
 const request = { executable: "fixture", argv: [], env: {}, cwd: "/", job: -1, fds: [] };
 const bytes = new TextEncoder().encode(JSON.stringify(request));
@@ -42,7 +42,8 @@ function fixture() {
     processIdentity: supervisor.get(root)!.processIdentity,
     memory,
     pid: root,
-    service: withOwnerSpawn(supervisor, owner),
+    service: supervisor,
+    requestSpawn: owner.requestSpawn,
     wake: new Int32Array(new SharedArrayBuffer(4)),
     descriptors: supervisor.get(root)!.image.descriptors,
     signals: supervisor.get(root)!,
@@ -306,7 +307,8 @@ test("diagnostic state belongs to each caller even when they share one superviso
     processIdentity: f.supervisor.get(root)!.processIdentity,
     memory,
     pid: root,
-    service: withOwnerSpawn(f.supervisor, f.owner),
+    service: f.supervisor,
+    requestSpawn: f.owner.requestSpawn,
     wake: new Int32Array(new SharedArrayBuffer(4)),
     descriptors: f.supervisor.get(root)!.image.descriptors,
     signals: f.supervisor.get(root)!,
@@ -387,7 +389,7 @@ test("broker admission failures reach a blocked guest through shared storage wit
     expect(parent.waitJob(parent.pid, 2)).toMatchObject({ kind: "start-failed", error: "EIO" });
     // The replacement reuses the collected slot; the page has not received it yet.
     owner.hold();
-    const replacement = spawnBlocking(parent, parent.pid, request);
+    const replacement = parent.spawn(parent.pid, request);
     expect(() =>
       claimOutcome(capturedOutcome, { kind: "start-failed", code: 5 }, undefined, "stale secret"),
     ).toThrow("collected");

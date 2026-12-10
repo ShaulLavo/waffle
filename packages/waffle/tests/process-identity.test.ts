@@ -41,7 +41,7 @@ import {
 } from "../proc/worker-client.js";
 import { createOwnerHarness } from "./owner-harness.js";
 import { publishHostSpawn } from "../proc/owner/host-spawn.js";
-import { settledOwner, withOwnerSpawn } from "./support/spawn.ts";
+import { settledOwner } from "./support/spawn.ts";
 
 const module = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
 const cleanups: (() => void)[] = [];
@@ -661,7 +661,8 @@ test("the actual ABI validates JSON kinds and exec rejects an identity selection
     pid: f.root.pid,
     fs: new MemFS(),
     descriptors: f.supervisor.get(f.root.pid)!.image.descriptors,
-    service: withOwnerSpawn(f.supervisor, settledOwner(f.supervisor)),
+    service: f.supervisor,
+    requestSpawn: settledOwner(f.supervisor).requestSpawn,
     wake: new Int32Array(new SharedArrayBuffer(4)),
     signals: workerProcessState(f.root).signals,
   });

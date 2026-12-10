@@ -21,7 +21,6 @@ import { DescriptorTable } from "../core/descriptors.js";
 import { createWorkerPipeCodec } from "../proc/worker-pipes.js";
 import { claimOutcome } from "../proc/outcome.js";
 import { SignalClaim } from "../proc/signals.js";
-import { spawnBlocking } from "./support/spawn.js";
 
 test("sole-member closure uses the exact launched incarnation and preserves earlier joins", () => {
   const groups = new MemoryGroups({ stackBytes: 65536 });
@@ -119,7 +118,7 @@ test("a collected caller cannot stamp spawn intent or raw reservation into its o
     collectDirectoryProcess(child);
     const before = Array.from(new Uint8Array(root.directory));
     const request = { executable: "next", argv: [], env: {}, cwd: "/", job: -1, fds: [] };
-    expect(() => spawnBlocking(client, child.pid, request)).toThrow(ProcessError);
+    expect(() => client.spawn(child.pid, request)).toThrow(ProcessError);
     expect(Atomics.load(new Int32Array(owner.doorbell), 0)).toBe(0);
     expect(Array.from(new Uint8Array(root.directory))).toEqual(before);
     expect(() => reserveDirectoryProcess(child, 3, child.pid, 3, child.pid)).toThrow(ProcessError);

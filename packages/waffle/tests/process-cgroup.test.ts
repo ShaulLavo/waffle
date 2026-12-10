@@ -21,7 +21,7 @@ import { encodeOwnerRequest } from "../proc/owner/request-codec.js";
 import { publishRaw } from "./owner-page-helpers.js";
 import { SignalClaim } from "../proc/signals.js";
 import { publishHostSpawn } from "../proc/owner/host-spawn.js";
-import { settledOwner, withOwnerSpawn } from "./support/spawn.ts";
+import { settledOwner } from "./support/spawn.ts";
 
 const cleanups: (() => void | Promise<void>)[] = [];
 afterEach(async () => {
@@ -161,7 +161,8 @@ test("guest exec cannot select a cgroup and guest spawn validates it", () => {
     memory,
     fs,
     descriptors: f.supervisor.get(f.root)!.image.descriptors,
-    service: withOwnerSpawn(f.supervisor, settledOwner(f.supervisor)),
+    service: f.supervisor,
+    requestSpawn: settledOwner(f.supervisor).requestSpawn,
     wake: new Int32Array(new SharedArrayBuffer(4)),
     pid: f.root,
     signals: f.supervisor.get(f.root)!,

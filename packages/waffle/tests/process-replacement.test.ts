@@ -117,7 +117,6 @@ import type { ProcessOwnerHost } from "../browser/process-broker/process-owner.j
 import type { RuntimeChild } from "../browser/process-broker/image-records.js";
 import { mainImageOwner } from "./fixtures/image-owner.js";
 import { publishHostSpawn } from "../proc/owner/host-spawn.js";
-import { spawnBlocking } from "./support/spawn.js";
 
 const module = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
 const request = (overrides: Partial<ExecRequest> = {}): ExecRequest => ({
@@ -417,12 +416,13 @@ async function fixture(
     });
     service.installBindings();
     // Every spawn is settled on the page before `flush` returns.
-    const spawn = (parentPid: number, spec: SpawnRequest) => {
-      const child = spawnBlocking(service, parentPid, spec);
+    const spawn = service.spawn.bind(service);
+    service.spawn = (parentPid, spec) => {
+      const child = spawn(parentPid, spec);
       spawned.push(child);
       return child;
     };
-    return { service, spawn, fds, host };
+    return { service, fds, host };
   }
   async function flush(sender: number) {
     for (const message of notices.splice(0)) await broker.runtimeMessage(message, sender);
@@ -449,7 +449,7 @@ async function fixture(
   await broker.adoptRuntimeRoot(root, { memory: [] });
   attachOwner(broker, parent.service);
   const supervisor = await broker.ready();
-  const pid = parent.spawn(root.pid, {
+  const pid = parent.service.spawn(root.pid, {
     ...request({ cwd: "/" }),
     job: -1,
     processKind: options.processKind,
@@ -631,10 +631,7 @@ test("an unresolved real adapter defers the stopped group's seal and settles it 
   });
   let starting: Promise<void> | undefined;
   const cells = new Int32Array(f.workers[0]!.request.memoryGroup!.reply);
-  const sibling = f.parent.spawn(f.root.pid, {
-    ...request({ cwd: "/" }),
-    job: -1,
-  });
+  const sibling = f.parent.service.spawn(f.root.pid, { ...request({ cwd: "/" }), job: -1 });
   try {
     await f.flush(f.root.pid);
     starting = f.supervisor.start(sibling).catch(() => {});
@@ -681,10 +678,7 @@ test("a pending adapter can still join before the terminal seal, and live siblin
   const cells = new Int32Array(f.workers[0]!.request.memoryGroup!.reply);
   let starting: Promise<void> | undefined;
   try {
-    const sibling = f.parent.spawn(f.root.pid, {
-      ...request({ cwd: "/" }),
-      job: -1,
-    });
+    const sibling = f.parent.service.spawn(f.root.pid, { ...request({ cwd: "/" }), job: -1 });
     await f.flush(f.root.pid);
     starting = f.supervisor.start(sibling);
     const context = await entered.promise;
@@ -739,7 +733,7 @@ for (const mode of ["loader-rejection", "cancel-before-adapter"] as const) {
         return loading.promise;
       },
     });
-    const sibling = f.parent.spawn(f.root.pid, {
+    const sibling = f.parent.service.spawn(f.root.pid, {
       ...request({ executable: "earlier", cwd: "/" }),
       job: -1,
     });
@@ -1014,7 +1008,7 @@ test("an exec successor names an inherited pipe its predecessor's notice never d
     const successor = posted.findLastIndex((m) => m.type === "image");
     expect(registered).toBeGreaterThanOrEqual(0);
     expect(registered).toBeLessThan(successor);
-    const child = f.caller.spawn(f.pid, {
+    const child = f.caller.service.spawn(f.pid, {
       ...request({ fds: [{ parent: 7, child: 1 }] }),
       job: -1,
     });
@@ -1549,8 +1543,8 @@ for (const failure of ["admission", "construction"] as const)
 test("a child and caller-fatal job remain owned and waitable after replacement", async () => {
   const f = await fixture();
   try {
-    const child = f.caller.spawn(f.pid, { ...request({ cwd: "/" }), job: -1 });
-    const fatalChild = f.caller.spawn(f.pid, {
+    const child = f.caller.service.spawn(f.pid, { ...request({ cwd: "/" }), job: -1 });
+    const fatalChild = f.caller.service.spawn(f.pid, {
       ...request({ cwd: "/" }),
       job: -1,
       jobLifetime: "caller-fatal",
@@ -1892,7 +1886,7 @@ for (const phase of ["queued", "reserved", "pending-adapter"] as const)
           adapter: "fixture",
           module: () => loading.promise,
         });
-      const sibling = f.parent.spawn(f.root.pid, {
+      const sibling = f.parent.service.spawn(f.root.pid, {
         ...request({
           cwd: "/",
           executable: phase === "reserved" ? "unresolved-sibling" : "fixture",
@@ -1922,7 +1916,7 @@ for (const phase of ["queued", "reserved", "pending-adapter"] as const)
 test("an independently grouped live child survives shared-source exec and legacy PID-only kill", async () => {
   const f = await fixture({ shared: true });
   try {
-    const child = f.caller.spawn(f.pid, { ...request({ cwd: "/" }), job: -1 });
+    const child = f.caller.service.spawn(f.pid, { ...request({ cwd: "/" }), job: -1 });
     await f.flush(f.pid);
     await f.supervisor.start(child);
     const group = f.broker.memoryGroupOf(child);
@@ -2028,7 +2022,7 @@ test("an opaque sibling acquisition stays visible after it constructs an indepen
       context.request.argv[0] === "opaque" ? acquired.promise : Promise.resolve(),
   });
   try {
-    const pid = f.parent.spawn(f.root.pid, {
+    const pid = f.parent.service.spawn(f.root.pid, {
       ...request({ argv: ["opaque"], cwd: "/" }),
       job: -1,
     });
@@ -2152,7 +2146,7 @@ test("an undelivered logical thread blocks exec until owned no-consumer rollback
   const f = await fixture();
   try {
     f.holdLaunches();
-    const tid = f.caller.spawn(f.pid, {
+    const tid = f.caller.service.spawn(f.pid, {
       ...request({ cwd: "/" }),
       job: -1,
       processKind: "thread",
@@ -2177,7 +2171,7 @@ test("collected logical siblings block exec through adapter stop and release unc
   const stopping = deferred();
   const f = await fixture({ stop: () => stopping.promise });
   try {
-    const tid = f.caller.spawn(f.pid, {
+    const tid = f.caller.service.spawn(f.pid, {
       ...request({ cwd: "/" }),
       job: -1,
       processKind: "thread",
@@ -2195,7 +2189,7 @@ test("collected logical siblings block exec through adapter stop and release unc
     expect((await f.stage()).result).toBe(-ProcessErrno.NOTSUP);
     stopping.resolve();
     await until(() => f.supervisor.jobRetired(threadJob));
-    const completed = f.caller.spawn(f.pid, {
+    const completed = f.caller.service.spawn(f.pid, {
       ...request({ cwd: "/" }),
       job: -1,
       processKind: "thread",
@@ -2226,7 +2220,7 @@ test("pending thread acquisition and cancellation retain exec blockers until nat
       adapter: "thread-pending",
       execution: { kind: "host", launch: () => acquiring.promise },
     });
-    const tid = f.caller.spawn(f.pid, {
+    const tid = f.caller.service.spawn(f.pid, {
       ...request({ executable: "thread-pending", cwd: "/" }),
       job: -1,
       processKind: "thread",
@@ -2271,7 +2265,7 @@ test("postcommit old-image threads are rejected and successor admission reopens"
       controlLoad(workerProcessState(f.workers[1]!.request.runtimeProcess!).imageAdmission),
     ).toBe(2);
     expectStaleImage(() => old.requestSpawn(f.pid, threadRequest()));
-    const tid = successor.spawn(f.pid, threadRequest());
+    const tid = successor.service.spawn(f.pid, threadRequest());
     await f.flush(f.pid);
     expect(f.table.require(tid).processIdentity).toEqual({ pid: f.pid, parentPid: f.root.pid });
   } finally {
@@ -2305,7 +2299,7 @@ for (const generation of [1, 2]) {
         options.commitReplacement = commit;
         expect(controlLoad(admission)).toBe(generation);
         // The owner commits the thread row before the exec's final sibling scan.
-        sibling = f.caller.spawn(f.pid, {
+        sibling = f.caller.service.spawn(f.pid, {
           ...request({ cwd: "/" }),
           job: -1,
           processKind: "thread",
@@ -2319,7 +2313,7 @@ for (const generation of [1, 2]) {
       expect(f.table.require(f.pid).image.phase).toBe("current");
       expect(controlLoad(admission)).toBe(generation);
       expect(f.caller.service.cwd(f.pid)).toBe(generation === 1 ? "/" : "/next");
-      const admittedAfterRollback = f.caller.spawn(f.pid, {
+      const admittedAfterRollback = f.caller.service.spawn(f.pid, {
         ...request({ cwd: "/" }),
         job: -1,
         processKind: "thread",
@@ -2345,7 +2339,7 @@ test("post-fence exec rollback in generation 1 reopens admission so parent setpg
     options.commitReplacement = (...args) => {
       options.commitReplacement = commit;
       expect(controlLoad(childState.imageAdmission)).toBe(1);
-      sibling = f.caller.spawn(f.pid, {
+      sibling = f.caller.service.spawn(f.pid, {
         ...request({ cwd: "/" }),
         job: -1,
         processKind: "thread",
@@ -2376,7 +2370,7 @@ test("leader fatal default on supervisor signals a reserved thread with a held l
     const leaderState = workerProcessState(f.broker.transportFor(f.pid)!);
     expect(await f.parent.service.setpgidAsync(f.root.pid, f.pid, f.pid)).toBe(0);
     f.holdLaunches();
-    const tid = f.caller.spawn(f.pid, {
+    const tid = f.caller.service.spawn(f.pid, {
       ...request({ cwd: "/" }),
       job: -1,
       processKind: "thread",
@@ -2564,7 +2558,7 @@ test("guest-side fatal exit racing a typed thread launch notice is reconciled be
   try {
     const leaderState = workerProcessState(f.broker.transportFor(f.pid)!);
     f.holdLaunches();
-    const tid = f.caller.spawn(f.pid, {
+    const tid = f.caller.service.spawn(f.pid, {
       ...request({ cwd: "/" }),
       job: -1,
       processKind: "thread",
@@ -2600,7 +2594,7 @@ test("guest-side fatal exit racing a typed thread launch notice is reconciled be
 test("row-local thread kill followed by normal leader exit does not poison an in-flight thread spawn from that parent", async () => {
   const f = await fixture();
   try {
-    const thread1 = f.caller.spawn(f.pid, {
+    const thread1 = f.caller.service.spawn(f.pid, {
       ...request({ cwd: "/" }),
       job: -1,
       processKind: "thread",
@@ -2611,7 +2605,7 @@ test("row-local thread kill followed by normal leader exit does not poison an in
 
     // Thread1 spawns thread2 while leader is live; launch notice stays in flight.
     f.holdLaunches();
-    const thread2 = thread1Client.spawn(thread1, {
+    const thread2 = thread1Client.service.spawn(thread1, {
       ...request({ cwd: "/" }),
       job: -1,
       processKind: "thread",
@@ -2644,7 +2638,7 @@ test("delayed host reconciliation of a guest thread-local exit after normal lead
 
     // Thread1 starts spawning thread3; launch notice stays in flight.
     f.holdLaunches();
-    const thread3 = thread1Client.spawn(thread1, {
+    const thread3 = thread1Client.service.spawn(thread1, {
       ...request({ cwd: "/" }),
       job: -1,
       processKind: "thread",
@@ -2695,12 +2689,12 @@ test("delayed host reconciliation of a guest thread-local exit after normal lead
 });
 
 async function spawnSiblingThreads(f: Awaited<ReturnType<typeof fixture>>) {
-  const thread1 = f.caller.spawn(f.pid, {
+  const thread1 = f.caller.service.spawn(f.pid, {
     ...request({ cwd: "/" }),
     job: -1,
     processKind: "thread",
   });
-  const thread2 = f.caller.spawn(f.pid, {
+  const thread2 = f.caller.service.spawn(f.pid, {
     ...request({ cwd: "/" }),
     job: -1,
     processKind: "thread",
@@ -2895,7 +2889,7 @@ test("exec closes thread admission before publication and admits only the succes
     expect(controlLoad(admission)).toBe(2);
     expectStaleImage(() => old.requestSpawn(f.pid, threadRequest()));
     const successor = f.client(transport);
-    const tid = successor.spawn(f.pid, threadRequest());
+    const tid = successor.service.spawn(f.pid, threadRequest());
     await f.flush(f.pid);
     expect(f.table.require(tid).processIdentity).toEqual({ pid: f.pid, parentPid: f.root.pid });
     expect(refused).toEqual([f.pid]);

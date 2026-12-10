@@ -12,7 +12,7 @@ import { VfsRuntimeClient } from "../vfs/runtime-bridge.js";
 import { ProcessABI, ProcessSignalExit, type ProcessABIOptions } from "../proc/abi.js";
 import { ExecutableRegistry } from "../proc/registry.js";
 import { ProcessSupervisor } from "../proc/supervisor.js";
-import { settledOwner, withOwnerSpawn } from "./support/spawn.ts";
+import { settledOwner } from "./support/spawn.ts";
 import { ProcessTable, type ProcessRecord } from "../proc/table.js";
 import { Signal } from "../proc/types.js";
 import { SIGNAL_PENDING, signalPending } from "../proc/signals.js";
@@ -52,7 +52,8 @@ function fixture(overrides: Partial<ProcessABIOptions> = {}, table?: ProcessTabl
     fs,
     pid,
     // Guest spawns are served by an owner whose tickets settle at publish.
-    service: withOwnerSpawn(supervisor, settledOwner(supervisor)),
+    service: supervisor,
+    requestSpawn: settledOwner(supervisor).requestSpawn,
     wake: new Int32Array(new SharedArrayBuffer(4)),
     signals,
     wait() {
