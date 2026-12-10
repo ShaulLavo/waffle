@@ -151,15 +151,18 @@ export function withPathDir(
   return state.descriptors.withGrantRight(target.entry, right, () => op(target));
 }
 
-/** The synthetic `/etc` file (core/synthetic-files.ts) a path that found nothing names. */
-export function resolveSyntheticFile(
+/**
+ * The virtual entry a path that found nothing names, as `path_open` resolves it: a synthetic
+ * `/etc` file, `/dev/null`, a terminal device or a descriptor name such as `/dev/fd/N`.
+ */
+export function resolveMissedPath(
   state: WasiState,
   entry: Descriptor,
   path: string,
   follow: boolean,
   startHandle?: FileHandle,
-): SyntheticFileName | number | undefined {
-  const alias = resolveDescriptorPath(
+): DescriptorPath | number | undefined {
+  return resolveDescriptorPath(
     state.descriptors,
     state.opts.fs,
     entry,
@@ -169,6 +172,17 @@ export function resolveSyntheticFile(
     wasiMachineId(state) !== undefined,
     startHandle,
   );
+}
+
+/** The synthetic `/etc` file (core/synthetic-files.ts) a path that found nothing names. */
+export function resolveSyntheticFile(
+  state: WasiState,
+  entry: Descriptor,
+  path: string,
+  follow: boolean,
+  startHandle?: FileHandle,
+): SyntheticFileName | number | undefined {
+  const alias = resolveMissedPath(state, entry, path, follow, startHandle);
   if (typeof alias === "number") return alias;
   if (alias !== undefined && "syntheticFile" in alias) return alias.syntheticFile;
   return undefined;

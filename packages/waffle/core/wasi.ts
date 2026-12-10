@@ -144,7 +144,7 @@ import {
   reopenAlias,
   reopenFd,
   resolvePathDir,
-  resolveSyntheticFile,
+  resolveMissedPath,
   withPathDir,
   type PathDir,
 } from "./wasi/paths.js";
@@ -863,15 +863,24 @@ export class Wasi {
     const path = resolvePath(this.opts.fs, handle, name, follow, wasiRooted(this.state));
     if (typeof path === "number" || path.node === undefined) {
       if (typeof path === "number" && path !== ENOENT) return path;
-      const file = resolveSyntheticFile(this.state, entry, name, follow, handle);
-      if (typeof file === "number") return file;
-      if (file === undefined) return ENOENT;
-      const text = syntheticFileText(file, wasiMachineId(this.state));
-      if (text === undefined) return ENOENT;
-      encode(this.filestatWriter(), buf, this.syntheticFileStat(file, text.length), FT_CHAR);
-      return SUCCESS;
+      const missed = resolveMissedPath(this.state, entry, name, follow, handle);
+      if (typeof missed === "number") return missed;
+      // As with Linux's magic links, a followed descriptor name reports the open file's stat.
+      if (missed !== undefined && "source" in missed && follow) {
+        const source = this.state.descriptors.get(missed.source);
+        return source ? this.fdFilestat(source.resource, buf, record) : ENOENT;
+      }
+      if (missed === undefined || !("syntheticFile" in missed)) return ENOENT;
+      return this.syntheticFilestat(missed.syntheticFile, buf, record);
     }
     encode(this.filestatWriter(), buf, this.opts.fs.stat(path.node), FT_CHAR);
+    return SUCCESS;
+  }
+
+  private syntheticFilestat(file: SyntheticFileName, buf: number, record: FilestatRecord): number {
+    const text = syntheticFileText(file, wasiMachineId(this.state));
+    if (text === undefined) return ENOENT;
+    record.encode(this.filestatWriter(), buf, this.syntheticFileStat(file, text.length), FT_CHAR);
     return SUCCESS;
   }
 
