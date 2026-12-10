@@ -28,6 +28,7 @@ import {
 } from "./grant-requirements.js";
 import { Errno, VfsErrnoError, type ErrnoCode } from "../errno.js";
 import {
+  listSharedSlots,
   pinSharedSlot,
   readSharedSlotGeneration,
   readSharedSlotStatus,
@@ -245,6 +246,15 @@ export class VfsGuestClient {
     const status = readSharedSlotStatus(this.slotTableCells, fd, () => this.isLaneAdmitted());
     if (status === undefined || !this.isLaneAdmitted()) return undefined;
     return status;
+  }
+
+  /**
+   * The fds the context's slot table holds, ascending, read lock-free; empty when the lane is not
+   * admitted. Each still needs a `readSlotStatus` to confirm it.
+   */
+  listSlots(): number[] {
+    if (!this.slotTableCells || !this.isLaneAdmitted()) return [];
+    return listSharedSlots(this.slotTableCells);
   }
 
   /** Publish a direct-plane hazard-pointer pin for `fd` into this lane's `WORD_PIN_DESC_ID`. */

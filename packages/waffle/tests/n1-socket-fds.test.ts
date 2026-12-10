@@ -1650,10 +1650,12 @@ test("exact posix_spawn and exact exec preserve canonical socket inheritance, du
             nonBlock: false,
             rights: ALL_SOCKET_KERNEL_RIGHTS,
           },
+          // Only a dup2 source below: close-on-exec keeps it out of the spawns and the exec, which
+          // carry every slot the process holds.
           {
             endpointId: 983,
             datagram: false,
-            cloexec: false,
+            cloexec: true,
             nonBlock: false,
             rights: ALL_SOCKET_KERNEL_RIGHTS,
           },

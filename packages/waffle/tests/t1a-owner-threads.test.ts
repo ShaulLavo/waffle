@@ -20,9 +20,12 @@ import {
 import {
   claimOutcome,
   markStarted,
+  OutcomeCell,
   outcomeWord,
+  publishWaitStopEvent,
   readOutcome,
   selectOutcome,
+  startStatus,
 } from "../proc/outcome.ts";
 import { OwnerThreads, ThreadImagePhase } from "../proc/owner/threads.ts";
 import { allocateOwnerRequestArea, OWNER_DOORBELL_BYTES } from "../proc/owner/lane.ts";
@@ -38,7 +41,7 @@ import {
   WAIT_REGISTRATION_WORDS,
 } from "../core/control/park-lane.ts";
 import { createLocalSignalTransport, JOB_STOP_ACK_FUTEX } from "../proc/signals.ts";
-import { ProcessErrno, ProcessError, Signal } from "../proc/types.ts";
+import { ProcessErrno, ProcessError, ProcessExitKind, Signal } from "../proc/types.ts";
 import {
   createWorkerProcessTransport,
   workerProcessState,
@@ -84,6 +87,39 @@ const KILLED = { kind: "signaled", code: Signal.SIGKILL } as const;
 /** An outcome value: `code << 3 | tag`, the payload an arbiter selection carries. */
 const selected = (code: number, tag: number) => code * 8 + tag;
 type Process = ReturnType<typeof process>;
+
+/** A view of an outcome cell that runs `onCheck` at each validity check: after each load and CAS. */
+class CheckedOutcome extends OutcomeCell {
+  readonly #onCheck: () => void;
+  constructor(source: OutcomeCell, onCheck: () => void) {
+    super(source.cells, source.pid, source.validity, source.diagnostic, source.arbiter);
+    this.#onCheck = onCheck;
+  }
+  override check(): void {
+    super.check();
+    this.#onCheck();
+  }
+}
+
+/**
+ * `row`'s outcome as `markStarted` sees it: `interleave` runs once, right after entry commits
+ * STARTED, and `observe` gets the start status a parent reads at every check.
+ */
+function afterEntryCommits(
+  row: Process["row"],
+  interleave: () => void,
+  observe: (status: number) => void = () => {},
+): OutcomeCell {
+  const outcome = row.signals.outcome as OutcomeCell;
+  let interleaved = false;
+  return new CheckedOutcome(outcome, () => {
+    const status = startStatus(outcome);
+    observe(status);
+    if (interleaved || status !== 0) return;
+    interleaved = true;
+    interleave();
+  });
+}
 
 function lane() {
   const buffer = new SharedArrayBuffer(PARK_LANE_BYTES);
@@ -190,6 +226,37 @@ describe("process arbiter", () => {
     expect(selectOutcome(row.signals.outcome, KILLED)).toMatchObject(KILLED);
     expect(markStarted(row.signals.outcome)).toBe(false);
     expect(readOutcome(row.signals.outcome)).toMatchObject(KILLED);
+  });
+
+  test("entry that finds a result selected as it committed reads started, then the result", () => {
+    const { row } = process();
+    const statuses: number[] = [];
+    const word = afterEntryCommits(
+      row,
+      () => {
+        // A SIGKILL claimant selects after entry looked for a selection and before it committed.
+        expect(selectOutcome(row.signals.outcome, KILLED)).toMatchObject(KILLED);
+      },
+      (status) => statuses.push(status),
+    );
+    expect(markStarted(word)).toBe(false);
+    expect(readOutcome(row.signals.outcome)).toMatchObject(KILLED);
+    const started = statuses.indexOf(0);
+    expect(started).toBeGreaterThanOrEqual(0);
+    expect(statuses.slice(started)).not.toContain(-ProcessErrno.AGAIN);
+    expect(startStatus(row.signals.outcome)).toBe(-ProcessErrno.CANCELED);
+  });
+
+  test("a start failure selected as entry committed stays one when a stop lands in the window", () => {
+    const { row } = process();
+    const enoent = { kind: ProcessExitKind.START_FAILED, code: 2 } as const;
+    const word = afterEntryCommits(row, () => {
+      expect(selectOutcome(row.signals.outcome, enoent)).toMatchObject(enoent);
+      // A job-control writer changes the live word before entry withdraws.
+      expect(publishWaitStopEvent(row.signals.outcome, Signal.SIGTSTP)).toBe(true);
+    });
+    expect(markStarted(word)).toBe(false);
+    expect(readOutcome(row.signals.outcome)).toMatchObject(enoent);
   });
 
   test("an exit code too wide for the selection keeps its value and its first-claim ownership", () => {

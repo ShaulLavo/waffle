@@ -901,10 +901,14 @@ retired, those calls throw `SRCH` (the filesystem client and `FilesystemSection`
 errno 11), so the Worker can begin no process, terminal, pipe or filesystem section. A
 claimed image keeps the fenced stop.
 
-The sticky entry bit shares the terminal outcome's atomic word. Entry and a
+The entry bit shares the terminal outcome's atomic word. Entry and a
 pre-entry signal or startup failure arbitrate through that same CAS. A false
 `started()`/`markStarted()` result means a terminal result prevented entry: the
-host must not execute guest code. Entry commitment is not a promise that the
+host must not execute guest code. When a result was selected just before entry
+committed, entry withdraws: one CAS publishes that result and clears the entry
+bit, so the start status goes from started to the result and never reads
+pending again. A selected exit code too wide for the selection keeps the entry
+bit, since it is never a startup failure. Entry commitment is not a promise that the
 first guest instruction beats a racing kill. A later host failure cannot become
 START_FAILED after successful entry. `readOutcome` still returns no outcome for a
 started-but-running process, and terminal claiming still chooses exactly one

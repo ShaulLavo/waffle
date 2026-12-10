@@ -255,16 +255,16 @@ export class DescriptorTable {
     });
   }
   /**
-   * Keep `fd` out of every allocation for this table's lifetime, and out of the kernel's for the
-   * process's lifetime once a kernel is attached (the guest's host-call descriptor).
-   */
-  /**
    * The highest number this table binds: below the kernel's runtime band once a kernel is attached,
    * since the kernel holds at most `RUNTIME_FD_BASE` guest descriptors per process.
    */
   get highestDescriptor(): number {
     return this.#control ? RUNTIME_FD_BASE - 1 : MAX_DESCRIPTOR;
   }
+  /**
+   * Keep `fd` out of every allocation for this table's lifetime, and out of the kernel's for the
+   * process's lifetime once a kernel is attached (the guest's host-call descriptor).
+   */
   reserve(fd: number): void {
     if (!numberIsInteger(fd) || fd < 0 || fd > MAX_DESCRIPTOR)
       throw new RangeError("invalid descriptor number");
@@ -990,18 +990,13 @@ export class DescriptorTable {
   }
   /** Open descriptor numbers in ascending order, excluding preopened directories. */
   inheritable(): number[] {
-    const candidates: number[] = [];
-    mapForEach(this.entries, (entry, fd) => {
-      if (entry.preopen !== undefined) return;
-      arrayAppend(candidates, fd);
-    });
+    const candidates = this.#processDescriptors();
     const fds: number[] = [];
     for (let index = 0; index < candidates.length; index++) {
       const fd = candidates[index]!;
       const live = this.#validate(fd);
       if (live && live.preopen === undefined) arrayAppend(fds, fd);
     }
-    arraySort(fds, (left, right) => left - right);
     return fds;
   }
   /** Live descriptor bindings in ascending fd order, including preopens and close-on-exec entries. */
@@ -1010,11 +1005,7 @@ export class DescriptorTable {
     readonly descriptor: Descriptor;
     readonly cloexec: boolean;
   }[] {
-    const candidates: number[] = [];
-    mapForEach(this.entries, (_entry, fd) => {
-      arrayAppend(candidates, fd);
-    });
-    arraySort(candidates, (left, right) => left - right);
+    const candidates = this.#processDescriptors();
     const snapshot: {
       readonly fd: number;
       readonly descriptor: Descriptor;
@@ -1029,6 +1020,21 @@ export class DescriptorTable {
       arrayAppend(snapshot, { fd, descriptor: live, cloexec });
     }
     return snapshot;
+  }
+  /**
+   * Every number this table binds or the kernel holds a slot at, ascending. A kernel-attached table
+   * caches its process's slots, so a slot another lane created counts though this table never bound
+   * it; validating the number adopts it.
+   */
+  #processDescriptors(): number[] {
+    const numbers = new MapConstructor<number, true>();
+    mapForEach(this.entries, (_entry, fd) => mapSet(numbers, fd, true));
+    const slots = this.#control?.listSlots() ?? [];
+    for (let index = 0; index < slots.length; index++) mapSet(numbers, slots[index]!, true);
+    const fds: number[] = [];
+    mapForEach(numbers, (_present, fd) => arrayAppend(fds, fd));
+    arraySort(fds, (left, right) => left - right);
+    return fds;
   }
   /** Non-consuming runtime_proc classification; independent of rights and preview1 filetype. */
   kind(fd: number): number {
