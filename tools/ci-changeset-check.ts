@@ -4,12 +4,19 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, posix } from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  programToolSources,
+  programToolsDestination,
+  programToolsSourceDirectory,
+} from "../packages/waffle/tooling/program-tools-package.ts";
 
 // A pull request that changes a file a public package publishes must add a changeset naming that
 // package, or an empty changeset (`bunx changeset --empty`) that records the change needs no
 // release. The published set comes from `bun pm pack --dry-run`, the packer the release uses, run
 // on each revision's tracked tree, so `files`, `.npmignore` and Bun's always-included entries
-// decide it rather than a list kept here. docs/development.md documents the rule.
+// decide it rather than a list kept here. Repository files a package's prepare step copies into
+// it, such as the runtime's program tools, are placed where prepare puts them, and a change to the
+// source counts as a change to the published copy. docs/development.md documents the rule.
 
 const ChangeStatus = { added: "A", deleted: "D", modified: "M" } as const;
 const changesetDirectory = ".changeset";
@@ -17,14 +24,26 @@ const changesetReadme = ".changeset/README.md";
 const frontmatterFence = "---";
 const manifestName = "package.json";
 /** Files whose contents decide what Bun packs; every other materialized file stays empty. */
-const packRuleFiles = new Set([manifestName, ".npmignore", ".gitignore"]);
 const rootPackRuleFiles = [manifestName, ".npmignore", ".gitignore"] as const;
+const packRuleFiles = new Set<string>(rootPackRuleFiles);
 const workspaceGlobSuffix = "/*";
 const packedLine = /^packed \S+ (.+)$/;
 const packedTotal = /^Total files: (\d+)$/;
 const blobEntry = /^\d+ blob [0-9a-f]+\t(.+)$/;
 
-export type ChangedFile = { status: string; path: string };
+/** A path in the package tree, with the repository file it is copied from when it is a copy. */
+export type ChangedFile = { status: string; path: string; source?: string };
+/** Repository files a package's prepare step copies into the package before it is packed. */
+export type PackageCopy = {
+  /** Package directory, relative to the repository root. */
+  directory: string;
+  /** Directory inside the package that receives the copies. */
+  destination: string;
+  /** Repository directory the files come from. */
+  source: string;
+  files: readonly string[];
+};
+export type CheckOptions = { copies?: readonly PackageCopy[] };
 export type MissingChangeset = { name: string; directory: string; files: string[] };
 export type ChangesetCheck = {
   /** An added empty changeset declared that the pull request releases nothing. */
@@ -32,6 +51,16 @@ export type ChangesetCheck = {
   missing: MissingChangeset[];
 };
 type PublicPackage = { name: string; directory: string };
+
+/** What `packageProgramTools` copies into the runtime during prepare. */
+export const packageCopies: readonly PackageCopy[] = [
+  {
+    directory: "packages/waffle",
+    destination: programToolsDestination,
+    source: programToolsSourceDirectory,
+    files: programToolSources,
+  },
+];
 type Manifest = { name?: unknown; private?: unknown; workspaces?: unknown; version?: unknown };
 
 function git(repository: string, args: readonly string[]): string {
@@ -64,6 +93,24 @@ function changedFiles(repository: string, base: string, head: string): ChangedFi
     if (status !== undefined && path !== undefined) files.push({ status, path });
   }
   return files;
+}
+
+function copyTarget(copy: PackageCopy, file: string): string {
+  return posix.join(copy.directory, copy.destination, file);
+}
+
+/** Adds each changed copy source again under the path its copy takes in the package. */
+function withCopies(changes: readonly ChangedFile[], copies: readonly PackageCopy[]) {
+  const targets = new Map<string, string>();
+  for (const copy of copies)
+    for (const file of copy.files)
+      targets.set(posix.join(copy.source, file), copyTarget(copy, file));
+  return changes.concat(
+    changes.flatMap((change) => {
+      const target = targets.get(change.path);
+      return target === undefined ? [] : [{ ...change, path: target, source: change.path }];
+    }),
+  );
 }
 
 function workspaceDirectories(repository: string, revision: string): string[] {
@@ -110,8 +157,16 @@ function isChangeset(path: string): boolean {
   return dirname(path) === changesetDirectory && path.endsWith(".md") && path !== changesetReadme;
 }
 
-/** Writes the revision's tracked tree with empty files, keeping only the pack rule files. */
-function materialize(repository: string, revision: string, packages: readonly PublicPackage[]) {
+/**
+ * Writes the revision's tracked package trees and prepare's copies as empty files; only the pack
+ * rule files keep their contents.
+ */
+function materialize(
+  repository: string,
+  revision: string,
+  packages: readonly PublicPackage[],
+  copies: readonly PackageCopy[],
+) {
   const root = mkdtempSync(join(tmpdir(), "changeset-check-"));
   const write = (path: string, contents: string) => {
     mkdirSync(join(root, dirname(path)), { recursive: true });
@@ -128,6 +183,11 @@ function materialize(repository: string, revision: string, packages: readonly Pu
     if (path === undefined) continue;
     write(path, packRuleFiles.has(basename(path)) ? show(repository, revision, path) : "");
   }
+  const directories = new Set(packages.map((entry) => entry.directory));
+  for (const copy of copies.filter((entry) => directories.has(entry.directory)))
+    for (const file of copy.files)
+      if (exists(repository, revision, posix.join(copy.source, file)))
+        write(copyTarget(copy, file), "");
   return root;
 }
 
@@ -145,17 +205,25 @@ function packedFiles(directory: string): Set<string> {
   return files;
 }
 
-/** Published package-relative paths at a revision, by package directory. */
+/**
+ * Published package-relative paths at a revision, by package directory. A package that is not
+ * public at the revision, such as one the pull request adds, publishes nothing there.
+ */
 function publishedAt(
   repository: string,
   revision: string,
   all: readonly PublicPackage[],
   wanted: readonly PublicPackage[],
+  copies: readonly PackageCopy[],
 ): Map<string, Set<string>> {
-  const root = materialize(repository, revision, all);
+  const root = materialize(repository, revision, all, copies);
+  const present = new Set(all.map((entry) => entry.directory));
   try {
     return new Map(
-      wanted.map((entry) => [entry.directory, packedFiles(join(root, entry.directory))]),
+      wanted.map((entry) => [
+        entry.directory,
+        present.has(entry.directory) ? packedFiles(join(root, entry.directory)) : new Set<string>(),
+      ]),
     );
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -205,9 +273,15 @@ function needsChangeset(
 }
 
 /** Checks the changes from the merge base of `base` and `head` to `head`. */
-export function checkChangesets(repository: string, base: string, head: string): ChangesetCheck {
+export function checkChangesets(
+  repository: string,
+  base: string,
+  head: string,
+  options: CheckOptions = {},
+): ChangesetCheck {
+  const copies = options.copies ?? packageCopies;
   const mergeBase = git(repository, ["merge-base", base, head]).trim();
-  const changes = changedFiles(repository, mergeBase, head);
+  const changes = withCopies(changedFiles(repository, mergeBase, head), copies);
   const released = releasedNames(repository, head, changes);
   if (released === null) return { optedOut: true, missing: [] };
   const all = publicPackages(repository, head);
@@ -220,14 +294,19 @@ export function checkChangesets(repository: string, base: string, head: string):
     mergeBase,
     publicPackages(repository, mergeBase),
     unreleased,
+    copies,
   );
-  const after = publishedAt(repository, head, all, unreleased);
+  const after = publishedAt(repository, head, all, unreleased, copies);
   const missing: MissingChangeset[] = [];
   for (const entry of unreleased) {
     const published = { base: before.get(entry.directory), head: after.get(entry.directory) };
     const files = touched(entry)
       .filter((change) => needsChangeset(repository, mergeBase, head, entry, change, published))
-      .map((change) => change.path);
+      .map((change) =>
+        change.source === undefined
+          ? change.path
+          : `${change.source} (published as ${change.path})`,
+      );
     if (files.length > 0) missing.push({ name: entry.name, directory: entry.directory, files });
   }
   return { optedOut: false, missing };
