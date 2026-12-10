@@ -157,8 +157,8 @@ the page answers every request: with the cell, or, once the description is gone,
 and the operation fails with `EBADF`. A post that arrives after its description is gone is
 dropped on arrival. `fd_read` claims the span it reads, so reads from both lanes never overlap.
 `fd_seek` needs `fd_seek` in the slot's grant, and reading the offset (`fd_tell`, or `fd_seek` by
-0 from it) either right; polling needs the right to poll. A root's retirement drops any cell its
-processes posted, and a later request for one fails at once.
+0 from it) either right; polling needs the right to poll. A root's retirement drops every cell its
+processes posted, including one whose lane was killed before installing it.
 
 The root's stdio under the default launcher are its page terminal destinations, and their kernel
 slots name the destination. Another lane writes them through its own terminal output buffer,

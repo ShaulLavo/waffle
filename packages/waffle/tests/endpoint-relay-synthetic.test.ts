@@ -262,7 +262,7 @@ for (const microseconds of [0, 150, 300, 600]) {
         expect([0, EBADF]).toContain((await reply).errno);
         await eventually(() => cursors.size, 0);
         await sharedFs.host.getProcessContext(identity.pid);
-        expect(cursors.unserved).toBe(0);
+        expect(cursors.releasedEarly).toBe(0);
       });
     },
     TEST_CAP_MS,
@@ -280,25 +280,28 @@ test(
       expect(a.call("fd_close", fd)).toBe(0);
       expect((await reply).errno).toBe(EBADF);
       await eventually(() => releasedCursors.length, 1);
-      expect(cursors.unserved).toBe(1);
+      expect(cursors.releasedEarly).toBe(1);
       deliver();
       expect(cursors.size).toBe(0);
-      expect(cursors.unserved).toBe(0);
+      expect(cursors.releasedEarly).toBe(0);
     });
   },
   TEST_CAP_MS,
 );
 
 test(
-  "B's first operation after A's root retired with the cell fails at once",
+  "B's first operation after A's root retired with the cell ends with the description's close",
   async () => {
     await withRelayLanes(async ({ a, b, cursors, releasedCursors }) => {
       const fd = openPath(a, etc(SyntheticFile.HOSTS), SYNTHETIC_RIGHTS);
       cursors.rootRetired(CURSOR_ROOT);
-      expect((await b.run<ReadResult>(RelayLaneOp.READ, fd, { count: 4 })).errno).toBe(EBADF);
+      const reply = b.run<ReadResult>(RelayLaneOp.READ, fd, { count: 4 });
+      await blockedWindow();
+      // The root's exit closes its descriptions; here A closes the last one.
       expect(a.call("fd_close", fd)).toBe(0);
+      expect((await reply).errno).toBe(EBADF);
       await eventually(() => releasedCursors.length, 1);
-      expect(cursors.unserved).toBe(0);
+      expect(cursors.size).toBe(0);
     });
   },
   TEST_CAP_MS,

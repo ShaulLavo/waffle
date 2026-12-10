@@ -122,23 +122,23 @@ test("a guest's cursor post on its attachment port reaches the page under the im
 test("a post that arrives after its description's release is dropped on arrival", async () => {
   const cursors = new ServedCursors();
   cursors.released("late");
-  expect(cursors.unserved).toBe(1);
+  expect(cursors.releasedEarly).toBe(1);
   cursors.post(ROOT, "late", cell());
   expect(cursors.size).toBe(0);
-  expect(cursors.unserved).toBe(0);
+  expect(cursors.releasedEarly).toBe(0);
 });
 
-test("a request for a cell its root retired with fails at once, until the kernel's release", async () => {
+test("a request for a cell its root retired with is answered by the description's release", async () => {
   const cursors = new ServedCursors();
   cursors.post(ROOT, "mine", cell());
   cursors.rootRetired(ROOT);
   expect(cursors.size).toBe(0);
-  expect(await settled(cursors.cursor("mine"))).toBeUndefined();
-  // A duplicate post of the id does not serve it again.
-  cursors.post(ROOT, "mine", cell());
-  expect(await settled(cursors.cursor("mine"))).toBeUndefined();
+  const late = cursors.cursor("mine");
   cursors.released("mine");
-  expect(cursors.unserved).toBe(0);
+  expect(await settled(late)).toBeUndefined();
+  // The id is remembered only until the next root retires.
+  cursors.rootRetired(OTHER_ROOT);
+  expect(cursors.releasedEarly).toBe(0);
 });
 
 test("a refused install's withdrawal drops its cell", () => {
@@ -147,7 +147,7 @@ test("a refused install's withdrawal drops its cell", () => {
   cursors.withdrawn("refused");
   cursors.withdrawn(7);
   expect(cursors.size).toBe(0);
-  expect(cursors.unserved).toBe(0);
+  expect(cursors.releasedEarly).toBe(0);
 });
 
 interface CountedJoin {
@@ -226,4 +226,24 @@ test("a refused install's withdrawal is counted and drained as its post was", as
   expect(withdrawn).toEqual([id]);
   expect(forwarded).toEqual([1, 2]);
   expect(cursors.size).toBe(0);
+});
+
+test("a lane killed between its post and its install leaves nothing once its root retires", async () => {
+  const cursors = new ServedCursors();
+  const { joins, guest } = countedJoin(cursors);
+  // The post went out; the lane was killed before it installed the slot, so the kernel never
+  // learns the id and never releases it. A release of another description arrived early too.
+  const id = guest.cursors.post(cell());
+  cursors.released("early");
+  const drain = joins.drain(KEY, DRAIN_CAP_MS);
+  await settled(drain!);
+  joins.terminated(KEY);
+  expect(cursors.size).toBe(1);
+  cursors.rootRetired(ROOT);
+  expect(cursors.size).toBe(0);
+  expect(cursors.releasedEarly).toBe(0);
+  // Nothing of it is served again.
+  const late = cursors.cursor(id);
+  cursors.released(id);
+  expect(await settled(late)).toBeUndefined();
 });
