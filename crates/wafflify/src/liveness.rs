@@ -10,15 +10,52 @@
 //!   `try_table` propagate exceptions out of the function and add no edge.
 //! - Branches into dead code are kept, and dead code's uses count.
 //! - If a function's graph is too large to solve within [`MAX_SOLVE_WORDS`] or [`MAX_SOLVE_WORK`],
-//!   every local is treated as live at every site.
+//!   or the module's [`SolveBudget`] is spent, every local is treated as live at every site.
 
 use alloc::vec;
 use alloc::vec::Vec;
 
-/// The largest `blocks × ⌈locals / 64⌉` the solver allocates.
-pub const MAX_SOLVE_WORDS: usize = 16 * 1024 * 1024;
+/// The largest `blocks × ⌈locals / 64⌉` one solve allocates, for the live-in sets and again for
+/// the sets it returns: 2 × 8 MiB. Functions are solved one at a time, so this bounds the
+/// module's peak as well, on the `wasm32` build too. The largest measured input, bun.wasm,
+/// peaks at about 26 thousand words.
+pub const MAX_SOLVE_WORDS: usize = 1 << 20;
 /// The most word operations the solver performs for one function.
-pub const MAX_SOLVE_WORK: u64 = 1 << 31;
+pub const MAX_SOLVE_WORK: u64 = 1 << 29;
+/// The most word operations the solver performs for a whole module. Once it is spent, every
+/// remaining function counts every local as live, so input that repeats a function near the
+/// per-function limit can't multiply the work. bun.wasm takes about 12 million.
+pub const MAX_MODULE_SOLVE_WORK: u64 = 1 << 31;
+
+/// The module's solver budget, shared by every function's solve.
+pub struct SolveBudget {
+    remaining: u64,
+    /// Word operations performed so far.
+    pub spent: u64,
+    /// The largest `blocks × ⌈locals / 64⌉` any solve allocated.
+    pub peak_words: u64,
+}
+
+impl Default for SolveBudget {
+    fn default() -> Self {
+        SolveBudget::new(MAX_MODULE_SOLVE_WORK)
+    }
+}
+
+impl SolveBudget {
+    pub fn new(work: u64) -> SolveBudget {
+        SolveBudget {
+            remaining: work,
+            spent: 0,
+            peak_words: 0,
+        }
+    }
+
+    fn charge(&mut self, work: u64) {
+        self.remaining = self.remaining.saturating_sub(work);
+        self.spent += work;
+    }
+}
 
 const BITS: usize = u64::BITS as usize;
 const ENTRY: u32 = 0;
@@ -299,13 +336,16 @@ impl CfgBuilder {
     }
 
     /// Solves liveness and returns the locals live after each site, in site order, or `None`
-    /// when the graph is over the solver's limits.
-    pub fn solve(self) -> Option<Vec<Vec<u64>>> {
+    /// when the graph is over the solver's limits or the module's budget is spent.
+    pub fn solve(self, budget: &mut SolveBudget) -> Option<Vec<Vec<u64>>> {
         let words = (self.locals as usize).div_ceil(BITS);
         let count = self.blocks.len();
-        if count.checked_mul(words)? > MAX_SOLVE_WORDS {
+        let allocated = count.checked_mul(words)?;
+        if allocated > MAX_SOLVE_WORDS {
             return None;
         }
+        let limit = MAX_SOLVE_WORK.min(budget.remaining);
+        budget.peak_words = budget.peak_words.max(allocated as u64);
         let mut predecessors: Vec<Vec<u32>> = vec![Vec::new(); count];
         for (block, data) in self.blocks.iter().enumerate() {
             for &successor in &data.successors {
@@ -324,7 +364,8 @@ impl CfgBuilder {
             transfer(data, &mut scratch);
             work +=
                 (words * (data.successors.len() + 1) + data.defs.len() + data.uses.len()) as u64;
-            if work > MAX_SOLVE_WORK {
+            if work > limit {
+                budget.charge(work);
                 return None;
             }
             let stored = &mut live_in[block as usize * words..][..words];
@@ -338,6 +379,7 @@ impl CfgBuilder {
                 }
             }
         }
+        budget.charge(work);
         let site_live_out = |block: &u32| {
             let mut out = vec![0u64; words];
             self.live_out(*block, &live_in, &mut out);

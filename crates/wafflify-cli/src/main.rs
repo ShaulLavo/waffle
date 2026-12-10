@@ -7,7 +7,6 @@
 use serde_json::{Value, json};
 use std::process::ExitCode;
 use wafflify::abi::{self, Mode};
-use wafflify::admit::Side;
 use wafflify::project::Projection;
 use wafflify::shape::{Distribution, LoopRows, Normalization};
 use wafflify::{Analysis, AnalyzeOptions, ClosureRow, HotFunction, MAX_INPUT_BYTES};
@@ -21,8 +20,10 @@ const SAVED_SET_APPROXIMATION: &str = "U(F) is the union, over a function's site
      live after the site, from backward liveness over the function's control-flow graph. Parameters \
      count as locals. A call inside a try_table gets an edge to every enclosing catch target, not \
      only the handlers its exception could reach. A function past the solver's limits counts every \
-     local as live. Bytes are 4 per i32 and f32, 8 per i64 and f64, 16 per v128 and 4 per \
-     reference.";
+     local as live. U(F) also holds the pass's $idx local when the function has an indirect \
+     site, and the spill locals live across a site: values beneath a site and outer values of the \
+     constructs with a site around it, coalesced by type. Bytes are 4 per i32 and f32, 8 per i64 \
+     and f64 and 16 per v128.";
 
 struct ReportArgs {
     input: String,
@@ -59,11 +60,7 @@ fn parse(args: &[String]) -> Result<Command, String> {
         "abi" => Err("abi takes no arguments besides --json".into()),
         "report" => {
             let input = input.ok_or("report needs an input module")?;
-            let options = AnalyzeOptions {
-                leaf,
-                hot,
-                side: Side::Input,
-            };
+            let options = AnalyzeOptions::input(leaf, hot);
             Ok(Command::Report(ReportArgs { input, options }))
         }
         other => Err(format!("unknown command {other}")),
@@ -132,6 +129,7 @@ fn normalization_json(counts: &Normalization) -> Value {
         "outer_values_of_constructs_with_sites": { "constructs": counts.outer_constructs, "values": counts.outer_values },
         "params_of_constructs_with_sites": { "constructs": counts.param_constructs, "values": counts.param_values },
         "catch_payloads_with_sites": { "landings": counts.payload_landings, "values": counts.payload_values },
+        "results_of_sites_with_values_beneath": { "sites": counts.result_sites, "values": counts.result_values },
         "routed_ifs": counts.routed_ifs,
     })
 }
@@ -147,7 +145,7 @@ fn percent(part: u64, whole: usize) -> Value {
 fn projection_json(projection: &Projection, analysis: &Analysis) -> Value {
     let total = projection.total();
     json!({
-        "model": "upper bound from encoded instruction templates; see crates/wafflify/src/project.rs",
+        "model": "upper bound on encoded instruction templates, push and pop inlined per function; see crates/wafflify/src/project.rs",
         "items": {
             "post_call_checks": projection.post_call_checks,
             "split_calls": projection.split_calls,
@@ -160,6 +158,7 @@ fn projection_json(projection: &Projection, analysis: &Analysis) -> Value {
             "catch_guards": projection.catch_guards,
             "locals": projection.locals,
             "body_size_prefixes": projection.body_size_prefixes,
+            "block_types": projection.block_types,
             "module": projection.module,
         },
         "total_bytes": total,
@@ -176,8 +175,7 @@ fn loop_json(rows: &LoopRows) -> Value {
     json!({
         "offset": rows.offset,
         "sites": rows.sites,
-        "instructions_before_case_chain": rows.leading,
-        "code_between_loop_and_case_chain": rows.leading > 0,
+        "code_between_loop_and_case_chain": rows.dispatch_checks > 1,
         "checks_per_iteration": {
             "before_dispatch": rows.dispatch_checks,
             "to_site": distribution(&rows.to_site),
@@ -241,6 +239,7 @@ fn report_json(input: &str, analysis: &Analysis) -> Value {
             "max_bytes": saved.max_bytes,
             "max_function": saved.max_function,
             "all_live_functions": saved.all_live_functions,
+            "solver": { "work": saved.solve_work, "peak_words": saved.solve_peak_words },
         },
         "routing": {
             "checks": routing.checks,

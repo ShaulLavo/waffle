@@ -4,7 +4,7 @@
 mod common;
 
 use common::SUSPEND;
-use wafflify::{AnalyzeOptions, admit::Side, analyze};
+use wafflify::{AnalyzeOptions, analyze};
 
 /// One closure with every construct the walk reads: tables, indirect calls, block types,
 /// `try_table` catches, loops, `if`s and globals.
@@ -43,11 +43,7 @@ fn seed() -> Vec<u8> {
 }
 
 fn options() -> AnalyzeOptions {
-    AnalyzeOptions {
-        leaf: None,
-        hot: None,
-        side: Side::Input,
-    }
+    AnalyzeOptions::input(None, None)
 }
 
 #[test]

@@ -4,10 +4,10 @@
 
 use crate::admit::{self, Admission, OperatorClass, Rule};
 use crate::closure::Closure;
-use crate::liveness::{self, CfgBuilder};
+use crate::liveness::{self, CfgBuilder, SolveBudget};
 use crate::module::{self, Callee, Module, PendingBody, ScanError};
 use crate::project::{self, SiteModel};
-use crate::shape::{Kind, LoopRows, Shape, ShapeBuilder, Site};
+use crate::shape::{Kind, LoopRows, Shape, ShapeBuilder, Site, Spills, Values};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -21,11 +21,14 @@ use wasmparser::{
 pub struct FunctionFacts {
     pub shape: Shape,
     pub sites: Vec<SiteModel>,
-    /// Index and type of each local in U(F).
+    /// Index and type of each local in U(F): the function's own locals live across a site, then
+    /// the pass's `$idx` and spill locals live across one.
     pub saved: Vec<(u32, ValType)>,
+    pub spills: Spills,
     /// Liveness hit the solver's limits; every local counts as live.
     pub all_live: bool,
     pub locals: u32,
+    pub local_groups: u32,
     pub results: Vec<ValType>,
     pub catch_landings: u32,
     pub body_bytes: u32,
@@ -51,23 +54,23 @@ pub fn func_type(types: &Types, id: CoreTypeId) -> Option<&FuncType> {
     }
 }
 
-/// Parameter and result counts of a block type. The walk reads an operator before the
-/// validator does, so a type index out of range counts as no parameters; validation then fails.
-fn block_arity(module: &Module<'_>, ty: BlockType) -> (u32, u32) {
-    match ty {
-        BlockType::Empty => (0, 0),
-        BlockType::Type(_) => (0, 1),
-        BlockType::FuncType(index) => module
-            .type_id(index)
-            .and_then(|id| func_type(&module.types, id))
-            .map_or((0, 0), |func| {
-                (func.params().len() as u32, func.results().len() as u32)
-            }),
-    }
+/// Parameter types of a block type. The walk reads an operator before the validator does, so
+/// a type index out of range counts as no parameters; validation then fails.
+fn block_params(module: &Module<'_>, ty: BlockType) -> Vec<ValType> {
+    let BlockType::FuncType(index) = ty else {
+        return Vec::new();
+    };
+    module
+        .type_id(index)
+        .and_then(|id| func_type(&module.types, id))
+        .map(|func| Vec::from(func.params()))
+        .unwrap_or_default()
 }
 
 struct Locals {
     types: Vec<ValType>,
+    /// Declaration groups in the body.
+    groups: u32,
 }
 
 fn define_locals(
@@ -79,7 +82,8 @@ fn define_locals(
 ) -> Result<Locals, ScanError> {
     let mut types = Vec::from(params);
     let mut reader = body.get_locals_reader()?;
-    for _ in 0..reader.get_count() {
+    let groups = reader.get_count();
+    for _ in 0..groups {
         let offset = reader.original_position();
         let (count, ty) = reader.read()?;
         validator.define_locals(offset, count, ty)?;
@@ -88,7 +92,7 @@ fn define_locals(
         }
         types.extend(core::iter::repeat_n(ty, count as usize));
     }
-    Ok(Locals { types })
+    Ok(Locals { types, groups })
 }
 
 /// Validates a function outside the closure.
@@ -138,6 +142,7 @@ pub fn analyze(
     pending: PendingBody<'_>,
     allocations: FuncValidatorAllocations,
     admission: &mut Admission,
+    budget: &mut SolveBudget,
     function: u32,
 ) -> Result<(FunctionFacts, FuncValidatorAllocations), ScanError> {
     let types = &module.types;
@@ -176,7 +181,7 @@ pub fn analyze(
         validator.op(offset, &op)?;
     }
     reader.finish()?;
-    let facts = walker.finish(locals, results, &pending.body, admission);
+    let facts = walker.finish(locals, results, &pending.body, admission, budget);
     Ok((facts, validator.into_allocations()))
 }
 
@@ -185,24 +190,28 @@ impl Walker<'_, '_> {
         admission.reject(rule, detail, Some(self.function), offset);
     }
 
-    /// Operand values in the current frame above `skip` from the top, and whether any of them is
-    /// a reference.
-    fn beneath(validator: &FuncValidator<ValidatorResources>, skip: u32) -> (u32, bool) {
+    /// Operand values in the current frame beneath the top `skip`, by type, and whether any of
+    /// them is a reference. A value of unknown type counts as an `i32`.
+    fn beneath(validator: &FuncValidator<ValidatorResources>, skip: u32) -> (Values, bool) {
         let Some(frame) = validator.get_control_frame(0) else {
-            return (0, false);
+            return (Values::default(), false);
         };
         if frame.unreachable {
-            return (0, false);
+            return (Values::default(), false);
         }
         let above = (validator.operand_stack_height() as usize).saturating_sub(frame.height);
         let skip = skip as usize;
         if above <= skip {
-            return (0, false);
+            return (Values::default(), false);
         }
-        let reference = (skip..above).any(|depth| {
-            matches!(validator.get_operand_type(depth), Some(Some(ty)) if admit::is_reference(ty))
-        });
-        ((above - skip) as u32, reference)
+        let types: Vec<ValType> = (skip..above)
+            .map(|depth| match validator.get_operand_type(depth) {
+                Some(Some(ty)) => ty,
+                _ => ValType::I32,
+            })
+            .collect();
+        let reference = types.iter().any(|ty| admit::is_reference(*ty));
+        (Values::of(types), reference)
     }
 
     fn open(
@@ -213,9 +222,9 @@ impl Walker<'_, '_> {
         offset: u64,
         validator: &FuncValidator<ValidatorResources>,
     ) -> u32 {
-        let (params, _) = block_arity(self.module, ty);
-        let (outer, reference) = Self::beneath(validator, params + condition);
-        let node = self.shape.open(kind, params, outer, offset);
+        let params = block_params(self.module, ty);
+        let (outer, reference) = Self::beneath(validator, params.len() as u32 + condition);
+        let node = self.shape.open(kind, Values::of(params), outer, offset);
         if reference {
             self.reference_outer.push((node, offset));
         }
@@ -305,26 +314,33 @@ impl Walker<'_, '_> {
             let Some(target) = target else { continue };
             self.landings.push(target);
             let values = self.payload_values(*catch);
-            if values > 0 && self.shape.nodes[target as usize].kind != Kind::Loop {
+            if !values.is_empty() && self.shape.nodes[target as usize].kind != Kind::Loop {
                 self.shape.payload_catch(node, target, values);
             }
         }
     }
 
-    fn payload_values(&self, catch: Catch) -> u32 {
+    fn payload_values(&self, catch: Catch) -> Values {
         let tag_params = |tag: u32| {
             let module = self.module;
             module
                 .tag_type_id(tag)
                 .and_then(|id| func_type(&module.types, id))
-                .map_or(0, |func| func.params().len() as u32)
+                .map(|func| Vec::from(func.params()))
+                .unwrap_or_default()
         };
-        match catch {
+        let exnref = ValType::EXNREF;
+        let types = match catch {
             Catch::One { tag, .. } => tag_params(tag),
-            Catch::OneRef { tag, .. } => tag_params(tag) + 1,
-            Catch::All { .. } => 0,
-            Catch::AllRef { .. } => 1,
-        }
+            Catch::OneRef { tag, .. } => {
+                let mut types = tag_params(tag);
+                types.push(exnref);
+                types
+            }
+            Catch::All { .. } => Vec::new(),
+            Catch::AllRef { .. } => Vec::from([exnref]),
+        };
+        Values::of(types)
     }
 
     fn end(&mut self, admission: &mut Admission) {
@@ -380,21 +396,13 @@ impl Walker<'_, '_> {
         admission: &mut Admission,
     ) {
         let module = self.module;
-        let (id, type_index, indirect) = match callee {
-            Callee::Direct(function) => (
-                module.function_type_id(function),
-                module
-                    .function_types
-                    .get(function as usize)
-                    .copied()
-                    .unwrap_or(0),
-                false,
-            ),
-            Callee::Indirect { type_index, .. } => (module.type_id(type_index), type_index, true),
+        let (id, indirect) = match callee {
+            Callee::Direct(function) => (module.function_type_id(function), false),
+            Callee::Indirect { type_index, .. } => (module.type_id(type_index), true),
         };
         let (params, results) = id
             .and_then(|id| func_type(&module.types, id))
-            .map(|func| (Vec::from(func.params()), func.results().len()))
+            .map(|func| (Vec::from(func.params()), Vec::from(func.results())))
             .unwrap_or_default();
         let operands = params.len() as u32 + u32::from(indirect);
         let (beneath, reference) = Self::beneath(validator, operands);
@@ -402,17 +410,17 @@ impl Walker<'_, '_> {
             let detail = String::from("reference value beneath a site's arguments");
             self.reject(admission, Rule::ReferenceLiveAcrossSite, detail, offset);
         }
-        let after_type_bytes = if results > 1 {
-            project::leb_bytes(u64::from(type_index))
-        } else {
-            1
-        };
-        self.shape.site(Site { beneath });
+        let result_count = results.len() as u32;
+        self.shape.site(Site {
+            beneath,
+            results: Values::of(results),
+        });
         self.sites.push(SiteModel {
             indirect,
             call_bytes: project::call_bytes(callee),
             zero_bytes: project::zero_bytes(&params),
-            after_type_bytes,
+            multi_value: result_count > 1,
+            results: result_count,
             post_check_depth: 0,
         });
         self.site_offsets.push(offset);
@@ -424,8 +432,9 @@ impl Walker<'_, '_> {
         results: Vec<ValType>,
         body: &FunctionBody<'_>,
         admission: &mut Admission,
+        budget: &mut SolveBudget,
     ) -> FunctionFacts {
-        let live = core::mem::replace(&mut self.cfg, CfgBuilder::new(0)).solve();
+        let live = core::mem::replace(&mut self.cfg, CfgBuilder::new(0)).solve(budget);
         let all_live = live.is_none();
         let mut union = alloc::vec![0u64; locals.types.len().div_ceil(64)];
         match &live {
@@ -445,7 +454,7 @@ impl Walker<'_, '_> {
             let offset = self.site_offsets.first().copied().unwrap_or(0);
             self.reject(admission, Rule::ReferenceLiveAcrossSite, detail, offset);
         }
-        let saved = locals
+        let mut saved: Vec<(u32, ValType)> = locals
             .types
             .iter()
             .enumerate()
@@ -455,6 +464,10 @@ impl Walker<'_, '_> {
             .map(|(index, ty)| (index as u32, *ty))
             .collect();
         let shape = self.shape.finish();
+        let spills = shape.spills();
+        let indirect = self.sites.iter().any(|site| site.indirect);
+        let temporaries = project::Temporaries::after(locals.types.len() as u32);
+        saved.extend(temporaries.saved(indirect, &spills));
         for (site, depth) in self.sites.iter_mut().zip(shape.post_check_depths()) {
             site.post_check_depth = depth;
         }
@@ -463,8 +476,10 @@ impl Walker<'_, '_> {
             shape,
             sites: self.sites,
             saved,
+            spills,
             all_live,
             locals: locals.types.len() as u32,
+            local_groups: locals.groups,
             results,
             catch_landings,
             body_bytes: (body.range().end - body.range().start) as u32,

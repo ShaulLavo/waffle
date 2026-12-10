@@ -3,7 +3,7 @@
 mod common;
 
 use common::{SUSPEND, analyze_input};
-use wafflify::{AnalyzeOptions, admit::Side, analyze};
+use wafflify::{AnalyzeOptions, analyze};
 
 #[test]
 fn direct_calls() {
@@ -97,28 +97,16 @@ fn named_leaf() {
          (func $leaf_by_name (call $unrelated))
          (func $unrelated))";
     let bytes = common::module(wat);
-    let by_import = AnalyzeOptions {
-        leaf: Some("runtime_proc.fork".into()),
-        hot: None,
-        side: Side::Input,
-    };
+    let by_import = AnalyzeOptions::input(Some("runtime_proc.fork".into()), None);
     let analysis = analyze(&bytes, &by_import).expect("analysis");
     assert_eq!(analysis.leaf.as_ref().map(|leaf| leaf.function), Some(0));
     assert_eq!(analysis.canonical.functions, 2);
 
-    let by_name = AnalyzeOptions {
-        leaf: Some("unrelated".into()),
-        hot: None,
-        side: Side::Input,
-    };
+    let by_name = AnalyzeOptions::input(Some("unrelated".into()), None);
     let analysis = analyze(&bytes, &by_name).expect("analysis");
     assert_eq!(analysis.canonical.functions, 1, "leaf_by_name");
 
-    let missing = AnalyzeOptions {
-        leaf: Some("nowhere".into()),
-        hot: None,
-        side: Side::Input,
-    };
+    let missing = AnalyzeOptions::input(Some("nowhere".into()), None);
     assert!(matches!(
         analyze(&bytes, &missing),
         Err(wafflify::AnalyzeError::UnknownLeaf(_))

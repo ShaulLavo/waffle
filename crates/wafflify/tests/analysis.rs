@@ -3,7 +3,7 @@
 mod common;
 
 use common::{SUSPEND, analyze_input};
-use wafflify::{AnalyzeOptions, admit::Side, analyze};
+use wafflify::{AnalyzeOptions, analyze};
 
 const SITE: &str = "(drop (call $suspend (i32.const 0) (i32.const 0)))";
 
@@ -138,36 +138,68 @@ fn eval_loop(before_dispatch: &str) -> String {
     )
 }
 
+fn hottest_loop(before_dispatch: &str) -> wafflify::shape::LoopRows {
+    let options = AnalyzeOptions::input(None, Some("eval".into()));
+    let analysis =
+        analyze(&common::module(&eval_loop(before_dispatch)), &options).expect("analysis");
+    let hot = analysis.hot.expect("hot function");
+    assert!(hot.selected_by_name);
+    hot.hottest_loop.expect("loop rows")
+}
+
 #[test]
 fn eval_loop_rows() {
-    let options = AnalyzeOptions {
-        leaf: None,
-        hot: Some("eval".into()),
-        side: Side::Input,
-    };
-    let tight = analyze(&common::module(&eval_loop("")), &options).expect("analysis");
-    let hot = tight.hot.expect("hot function");
-    assert!(hot.selected_by_name);
-    let rows = hot.hottest_loop.expect("loop rows");
+    let rows = hottest_loop("");
     assert_eq!(rows.sites, 3);
-    assert_eq!(rows.leading, 0);
     assert_eq!(
         rows.dispatch_checks, 1,
         "the case chain shares the loop body's check"
     );
 
-    let spaced = analyze(
-        &common::module(&eval_loop("(local.set 0 (local.get 0))")),
-        &options,
+    let rows = hottest_loop("(local.set 0 (local.get 0))");
+    assert_eq!(
+        rows.dispatch_checks, 2,
+        "code before the chain gives the chain its own check"
+    );
+    assert!(rows.to_site.max >= rows.to_site.min);
+    assert!(rows.to_site_unmerged.median >= rows.to_site.median);
+}
+
+/// A site-free construct before the case chain doesn't hide the chain: the iteration still
+/// enters the chain and runs its check.
+#[test]
+fn eval_loop_counts_a_chain_after_a_site_free_block() {
+    let rows = hottest_loop("(block (local.set 0 (local.get 0)))");
+    assert_eq!(rows.dispatch_checks, 2);
+}
+
+/// Code between blocks deeper in the chain splits it as well.
+#[test]
+fn eval_loop_counts_code_inside_the_chain() {
+    let analysis = analyze(
+        &common::module(&format!(
+            "(module {SUSPEND}
+               (func $eval (param i32)
+                 (loop $next
+                   (block $c
+                     (local.set 0 (local.get 0))
+                     (block $b
+                       (block $a (br_table $a $b $c (local.get 0)))
+                       {SITE}
+                       (br $next))
+                     {SITE}
+                     (br $next))
+                   {SITE}
+                   (br $next))))"
+        )),
+        &AnalyzeOptions::input(None, Some("eval".into())),
     )
     .expect("analysis");
-    let rows = spaced
+    let rows = analysis
         .hot
         .and_then(|hot| hot.hottest_loop)
         .expect("loop rows");
-    assert!(rows.leading > 0);
-    assert!(rows.to_site.max >= rows.to_site.min);
-    assert!(rows.to_site_unmerged.median >= rows.to_site.median);
+    assert_eq!(rows.dispatch_checks, 2);
 }
 
 #[test]
@@ -195,4 +227,91 @@ fn projection_grows_with_sites() {
         one.projection.capture_epilogues
     );
     assert_eq!(two.projection.module, one.projection.module);
+}
+
+/// U(F) holds the pass's `$idx` local at an indirect site and the spill locals live across a
+/// site, not only the function's own locals.
+#[test]
+fn saved_set_holds_pass_temporaries_live_across_a_site() {
+    let analysis = analyze_input(&format!(
+        "(module {SUSPEND}
+           (type $v (func))
+           (table 1 funcref) (elem (i32.const 0) $leafward)
+           (func $leafward {SITE})
+           (func (result i64)
+             (i64.const 1)
+             (call_indirect (type $v) (i32.const 0))))"
+    ));
+    assert!(analysis.rejections.is_empty(), "{:?}", analysis.rejections);
+    assert_eq!(
+        analysis.saved.total_bytes,
+        4 + 8,
+        "$idx and the i64 beneath the indirect site"
+    );
+}
+
+/// A site's results are spilled when values beneath it are reloaded under them.
+#[test]
+fn results_of_a_site_with_values_beneath_are_spilled() {
+    let analysis = analyze_input(&format!(
+        "(module {SUSPEND}
+           (func (result i32)
+             (i32.const 7)
+             (call $suspend (i32.const 0) (i32.const 0))
+             (i32.add)))"
+    ));
+    let counts = analysis.normalization;
+    assert_eq!((counts.result_sites, counts.result_values), (1, 1));
+    // One spilled value beneath and one result, each a `local.set` and a `local.get`.
+    assert_eq!(analysis.projection.normalization_spills, 2 * 4);
+}
+
+/// A routed `if` routes through its trampoline blocks; it gets no `$rw` block of its own.
+#[test]
+fn routed_if_has_no_route_block() {
+    let analysis = analyze_input(&format!(
+        "(module {SUSPEND}
+           (func (param i32) (if (local.get 0) (then {SITE}))))"
+    ));
+    assert_eq!(analysis.routing.routed_ifs, 1);
+    assert_eq!(analysis.routing.nested_targets, 0);
+    assert_eq!(analysis.projection.route_blocks, 0);
+}
+
+/// A check's `br_table` has one entry per site in its range, including sites inside a nested
+/// target, so each extra site in a nested loop adds an entry to both enclosing checks.
+#[test]
+fn routing_check_has_an_entry_per_site() {
+    let routing = |sites: usize| {
+        let body = SITE.repeat(sites);
+        analyze_input(&format!(
+            "(module {SUSPEND}
+               (func (param i32)
+                 (local.set 0 (i32.const 1))
+                 (loop {body})))"
+        ))
+        .projection
+        .routing_checks
+    };
+    assert_eq!(routing(3) - routing(1), 2 * 2);
+}
+
+/// The solver's work budget covers the whole module: once one function spends it, the rest
+/// count every local as live instead of being solved.
+#[test]
+fn solver_budget_is_module_wide() {
+    let function = format!("(func (param i32 i64) (result i64) {SITE} (local.get 1))");
+    let one = analyze_input(&format!("(module {SUSPEND} {function})"));
+    assert_eq!(one.saved.all_live_functions, 0);
+    let work = one.saved.solve_work;
+    assert!(work > 0);
+
+    let three = format!("(module {SUSPEND} {function} {function} {function})");
+    let options = AnalyzeOptions {
+        solve_work: work,
+        ..AnalyzeOptions::input(None, None)
+    };
+    let analysis = analyze(&common::module(&three), &options).expect("analysis");
+    assert_eq!(analysis.saved.all_live_functions, 2);
+    assert!(analysis.saved.solve_work <= 3 * work);
 }

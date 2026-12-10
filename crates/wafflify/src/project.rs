@@ -10,21 +10,30 @@
 //! | split call | site | `block $after (type)`, `block $rw`, `br $after`, two `end`s, typed zeros and a second copy of the call. An indirect site adds `local.tee $idx`, `local.get $idx` and the pre-call check `local.get $idx; call $validate_T`. |
 //! | capture epilogue | function | `block $trap`, `block $capture`, `block $body (result R*)`, `end; return; end`, then CAPTURE (bounds check, `$t = $top`, one store per U(F) local, the trailer, `$top` bump, typed zero results, `return`), FAILED (typed zeros, `return`), `end; unreachable` |
 //! | entry restore | function | `global.get $mode; if`, REWIND check, the pop with its read-side bounds check, function ID check, `$site` load, one load per U(F) local, the eager chunk move. The `if` is shared with the body's first routing check. |
-//! | routing check | merged group | `global.get $mode; if; local.get $site; i32.const base; i32.sub; br_table …; end`, minus the header of the check merged with the entry |
-//! | route block | nested target | `block; end` (a site's two blocks are in its split call) |
-//! | `if` trampoline | routed `if` | condition to a local and back, a join block, the NORMAL `br` over the trampolines; per routed arm a block, `i32.const`, `local.set`, `br` |
-//! | normalization spill | value | `local.set; local.get` |
+//! | routing check | merged group | `global.get $mode; if; local.get $site; i32.const base; i32.sub; br_table …; end` with one entry per site in the group's range, each at its relative depth, minus the header of the check merged with the entry |
+//! | route block | nested target | `block; end` (a site's two blocks are in its split call, a routed `if`'s in its trampolines) |
+//! | `if` trampoline | routed `if` | condition to a local and back, a join block, the NORMAL `br` over the trampolines; per routed arm a block, `i32.const`, `local.set`, `br`. The arm blocks are the `if`'s route targets. |
+//! | normalization spill | value | `local.set; local.get`, for values beneath a site, outer values and parameters of constructs with a site, catch payloads, and the results of a site with values beneath it |
 //! | catch guard | catch landing | `global.get $mode; if; unreachable; end` |
-//! | locals | function | two local declaration groups (the coalesced i32 temporaries, then the spill types) |
+//! | locals | function | one declaration group for the i32 temporaries and i32 spills, one per other spill type, and the growth of the group count |
 //! | body size | function | growth of the body's size prefix |
-//! | module | module | six pass globals and the ABI global, four exports, the root wrapper (a save and a restore per mutable numeric global), the leaf, the growth and pop helpers, one validator per indirect call type, three function types, and the table-slot-to-function-ID map (4 bytes per slot) when there are indirect sites |
+//! | block types | multi-value site or function | a `[] -> R*` type entry for each `$after` or `$body` block with more than one result, never shared |
+//! | module | module | six pass globals and the ABI global, four exports, the root wrapper (a save and a restore per mutable numeric global), the leaf, the growth and pop helpers, one validator per indirect call type, three function types, the table-slot-to-function-ID map (4 bytes per slot) when there are indirect sites, and the growth of the grown sections' count and size prefixes |
 //!
-//! Upper-bound choices: every `br_table` entry is sized at the check's full depth, and a site ID
-//! constant at the function's largest ID. The removed `wafflify.suspend` import is not credited.
+//! U(F) holds the function's own locals live across a site (§4.4 step 3), the `$idx` local when
+//! the function has an indirect site, and the spill locals live across a site: values beneath a
+//! site, and outer values of every construct with a site around it. Spill locals are coalesced
+//! by type.
+//!
+//! The projection is an upper bound on this table: a site ID constant is sized at the function's
+//! largest ID, a spill local index at the function's last spill local, a multi-value block type
+//! index at five bytes, every multi-value block type gets its own entry, and the removed
+//! `wafflify.suspend` import is not credited. It assumes the push and pop are inlined in every
+//! closure function, as §4.4 steps 5 and 6 specify; shared helpers would be smaller.
 
-use crate::abi::{self, Mode, header};
+use crate::abi::{self, Mode, header, record};
 use crate::module::{Callee, REFERENCED_FUNCTIONS};
-use crate::shape::{CAPTURE_LABEL, Check, Normalization};
+use crate::shape::{CAPTURE_LABEL, Check, Normalization, Spills};
 use alloc::borrow::Cow;
 use alloc::vec::Vec;
 use wasm_encoder::{BlockType, Encode, Instruction, MemArg, MemArgTarget};
@@ -44,6 +53,7 @@ pub struct Projection {
     pub catch_guards: u64,
     pub locals: u64,
     pub body_size_prefixes: u64,
+    pub block_types: u64,
     pub module: u64,
 }
 
@@ -60,6 +70,7 @@ impl Projection {
             + self.catch_guards
             + self.locals
             + self.body_size_prefixes
+            + self.block_types
             + self.module
     }
 }
@@ -77,6 +88,7 @@ impl core::ops::AddAssign for Projection {
         self.catch_guards += other.catch_guards;
         self.locals += other.locals;
         self.body_size_prefixes += other.body_size_prefixes;
+        self.block_types += other.block_types;
         self.module += other.module;
     }
 }
@@ -124,12 +136,27 @@ enum PassFunction {
     Validators,
 }
 
+/// The widest LEB128 a type index can take: a new multi-value block type is sized at it.
+const MULTI_VALUE_TYPE_INDEX_BYTES: u64 = 5;
+/// Bytes of one table-slot-to-function-ID map entry.
+const MAP_ENTRY_BYTES: u64 = 4;
+/// A WebAssembly page is `1 << PAGE_SHIFT` bytes.
+const PAGE_SHIFT: i32 = 16;
+/// Sections the pass grows: type, function, global, export, code and data.
+const GROWN_SECTIONS: u64 = 6;
+/// A section's count and size prefixes are LEB128 `u32`s of one to five bytes, so each grows by
+/// at most four.
+const PREFIX_GROWTH: u64 = 2 * 4;
+
 /// One site, as the model needs it.
 pub struct SiteModel {
     pub indirect: bool,
     pub call_bytes: u32,
     pub zero_bytes: u32,
-    pub after_type_bytes: u32,
+    /// The call returns more than one value, so `$after` needs a new block type.
+    pub multi_value: bool,
+    /// Number of results, for the block type entry.
+    pub results: u32,
     pub post_check_depth: u32,
 }
 
@@ -137,10 +164,13 @@ pub struct SiteModel {
 pub struct FunctionModel<'a> {
     pub function_id: u32,
     pub locals: u32,
+    /// Local declaration groups in the original body.
+    pub local_groups: u32,
     pub body_bytes: u32,
     pub results: &'a [ValType],
-    /// Index and type of each local in U(F).
+    /// Index and type of each local in U(F), the pass's temporaries included.
     pub saved: &'a [(u32, ValType)],
+    pub spills: Spills,
     pub sites: &'a [SiteModel],
     /// The first site ID in this function; IDs are dense in depth-first order.
     pub first_site: u32,
@@ -244,8 +274,9 @@ pub fn value_bytes(ty: ValType) -> u32 {
 }
 
 /// The pass's temporaries in one function: `$site`, `$t` (record pointer), `$idx`, `$cond` and
-/// the spill locals, appended after the function's own locals.
-struct Temporaries {
+/// the spill locals, appended after the function's own locals. Spill locals are grouped by type
+/// in [`crate::shape::Values::TYPES`] order.
+pub struct Temporaries {
     site: u32,
     pointer: u32,
     index: u32,
@@ -253,15 +284,40 @@ struct Temporaries {
     spill: u32,
 }
 
+/// The i32 temporaries before the spill locals: `$site`, `$t`, `$idx`, `$cond`.
+const I32_TEMPORARIES: u32 = 4;
+
 impl Temporaries {
-    fn after(locals: u32) -> Temporaries {
+    pub fn after(locals: u32) -> Temporaries {
         Temporaries {
             site: locals,
             pointer: locals + 1,
             index: locals + 2,
             condition: locals + 3,
-            spill: locals + 4,
+            spill: locals + I32_TEMPORARIES,
         }
+    }
+
+    /// The temporaries in U(F): `$idx` when the function has an indirect site, and the spill
+    /// locals live across a site. References never are, so their class is left out.
+    pub fn saved(&self, indirect: bool, spills: &Spills) -> Vec<(u32, ValType)> {
+        let mut saved = Vec::new();
+        if indirect {
+            saved.push((self.index, ValType::I32));
+        }
+        let mut start = self.spill;
+        for ((ty, declared), (_, live)) in spills.declared.counts().zip(spills.live.counts()) {
+            if !matches!(ty, ValType::Ref(_)) {
+                saved.extend((start..start + live).map(|local| (local, ty)));
+            }
+            start += declared;
+        }
+        saved
+    }
+
+    /// The highest spill local index, which sizes every spill access.
+    fn last_spill(&self, spills: &Spills) -> u32 {
+        self.spill + spills.declared.len().saturating_sub(1)
     }
 }
 
@@ -286,6 +342,15 @@ pub fn function(model: &FunctionModel<'_>, indices: &Indices) -> Projection {
     }
 
     let saved_bytes: u32 = model.saved.iter().map(|(_, ty)| value_bytes(*ty)).sum();
+    projection.block_types = model
+        .sites
+        .iter()
+        .filter(|site| site.multi_value)
+        .map(|site| block_type_entry(site.results))
+        .sum();
+    if model.results.len() > 1 {
+        projection.block_types += block_type_entry(model.results.len() as u32);
+    }
     projection.capture_epilogues = capture_epilogue(model, &temps, indices, saved_bytes);
     projection.entry_restores = entry_restore(model, &temps, indices, saved_bytes);
 
@@ -308,12 +373,11 @@ pub fn function(model: &FunctionModel<'_>, indices: &Indices) -> Projection {
     let spills = model.normalization.beneath_values
         + model.normalization.outer_values
         + model.normalization.param_values
-        + model.normalization.payload_values;
-    projection.normalization_spills = u64::from(spills)
-        * encoded(&[
-            Instruction::LocalSet(temps.spill),
-            Instruction::LocalGet(temps.spill),
-        ]);
+        + model.normalization.payload_values
+        + model.normalization.result_values;
+    let spill = temps.last_spill(&model.spills);
+    projection.normalization_spills =
+        u64::from(spills) * encoded(&[Instruction::LocalSet(spill), Instruction::LocalGet(spill)]);
     projection.catch_guards = u64::from(model.catch_landings)
         * encoded(&[
             Instruction::GlobalGet(mode),
@@ -321,16 +385,47 @@ pub fn function(model: &FunctionModel<'_>, indices: &Indices) -> Projection {
             Instruction::Unreachable,
             Instruction::End,
         ]);
-    projection.locals = 2 * (leb(u64::from(temps.spill)) + 1);
+    projection.locals = local_declarations(model);
 
     let body = u64::from(model.body_bytes);
     projection.body_size_prefixes = leb(body + projection.total()) - leb(body);
     projection
 }
 
+/// A `[] -> R*` function type entry: the form byte, an empty parameter vector, the result count
+/// and one byte per result type.
+fn block_type_entry(results: u32) -> u64 {
+    2 + leb(u64::from(results)) + u64::from(results)
+}
+
+/// Declaration groups the pass adds: the i32 temporaries with the i32 spill locals, then one
+/// group per other spill type. Each group is a count and a type byte.
+fn local_declarations(model: &FunctionModel<'_>) -> u64 {
+    let declared = model.spills.declared;
+    let mut groups = 0;
+    let mut bytes = 0;
+    for (ty, count) in declared.counts() {
+        let count = match ty {
+            ValType::I32 => count + I32_TEMPORARIES,
+            _ => count,
+        };
+        if count == 0 {
+            continue;
+        }
+        groups += 1;
+        bytes += leb(u64::from(count)) + 1;
+    }
+    let old = u64::from(model.local_groups);
+    bytes + leb(old + groups) - leb(old)
+}
+
 fn split_call(site: &SiteModel, temps: &Temporaries, indices: &Indices) -> u64 {
-    let blocks =
-        1 + u64::from(site.after_type_bytes) + encoded(&[Instruction::Block(BlockType::Empty)]);
+    let after_type = if site.multi_value {
+        MULTI_VALUE_TYPE_INDEX_BYTES
+    } else {
+        1
+    };
+    let blocks = 1 + after_type + encoded(&[Instruction::Block(BlockType::Empty)]);
     let control = encoded(&[Instruction::Br(1), Instruction::End, Instruction::End]);
     let rewind_call = u64::from(site.zero_bytes) + u64::from(site.call_bytes);
     let mut bytes = blocks + control + rewind_call;
@@ -354,7 +449,7 @@ fn capture_epilogue(
     let mode = indices.global(PassGlobal::Mode);
     let top = indices.global(PassGlobal::Top);
     let limit = indices.global(PassGlobal::ChunkLimit);
-    let record = saved + abi::record::TRAILER_BYTES;
+    let record = saved + record::TRAILER_BYTES;
     let results: Vec<Instruction<'_>> = model.results.iter().map(|ty| zero(*ty)).collect();
     let mut code = Vec::from([
         Instruction::Block(BlockType::Empty),
@@ -391,10 +486,10 @@ fn capture_epilogue(
     code.extend([
         Instruction::LocalGet(temps.pointer),
         Instruction::LocalGet(temps.site),
-        store(ValType::I32, saved),
+        store(ValType::I32, saved + record::SITE_ID),
         Instruction::LocalGet(temps.pointer),
         Instruction::I32Const(model.function_id as i32),
-        store(ValType::I32, saved + 4),
+        store(ValType::I32, saved + record::FUNCTION_ID),
         Instruction::LocalGet(temps.pointer),
         Instruction::I32Const(record as i32),
         Instruction::I32Add,
@@ -416,9 +511,9 @@ fn capture_epilogue(
         Instruction::End,
         Instruction::Unreachable,
     ]);
-    // The `$body` block's result type: one byte for none or one result, else a type index.
+    // The `$body` block's result type: one byte for none or one result, else a new type index.
     let body_type = if model.results.len() > 1 {
-        leb(u64::from(indices.types))
+        MULTI_VALUE_TYPE_INDEX_BYTES
     } else {
         1
     };
@@ -434,7 +529,7 @@ fn entry_restore(
     let mode = indices.global(PassGlobal::Mode);
     let top = indices.global(PassGlobal::Top);
     let chunk = indices.global(PassGlobal::ChunkBase);
-    let record = saved + abi::record::TRAILER_BYTES;
+    let record = saved + record::TRAILER_BYTES;
     let mut code = Vec::from([
         Instruction::GlobalGet(mode),
         Instruction::If(BlockType::Empty),
@@ -458,14 +553,14 @@ fn entry_restore(
         Instruction::LocalGet(temps.pointer),
         Instruction::GlobalSet(top),
         Instruction::LocalGet(temps.pointer),
-        load(ValType::I32, saved + 4),
+        load(ValType::I32, saved + record::FUNCTION_ID),
         Instruction::I32Const(model.function_id as i32),
         Instruction::I32Ne,
         Instruction::If(BlockType::Empty),
         Instruction::Unreachable,
         Instruction::End,
         Instruction::LocalGet(temps.pointer),
-        load(ValType::I32, saved),
+        load(ValType::I32, saved + record::SITE_ID),
         Instruction::LocalSet(temps.site),
     ]);
     let mut offset = 0;
@@ -492,15 +587,13 @@ fn entry_restore(
 }
 
 fn routing_check(check: &Check, last_site: u32, temps: &Temporaries, mode: u32) -> u64 {
-    let depth = check.depth;
-    let targets: Vec<u32> = (0..check.targets).map(|_| depth).collect();
     encoded(&[
         Instruction::GlobalGet(mode),
         Instruction::If(BlockType::Empty),
         Instruction::LocalGet(temps.site),
         Instruction::I32Const(last_site as i32),
         Instruction::I32Sub,
-        Instruction::BrTable(Cow::Owned(targets), depth),
+        Instruction::BrTable(Cow::Borrowed(&check.entries), check.default),
         Instruction::End,
     ])
 }
@@ -563,11 +656,19 @@ pub fn module(model: &ModuleModel<'_>, indices: &Indices) -> u64 {
     let framing = new_functions * (leb(u64::from(indices.types)) + 2 + 1);
     let types = 3 * 5;
     let map = if model.indirect_types > 0 {
-        model.table_slots * 4 + 8
+        model.table_slots * MAP_ENTRY_BYTES + 8
     } else {
         0
     };
-    globals + exports + functions.iter().sum::<u64>() + validators + framing + types + map
+    let prefixes = GROWN_SECTIONS * PREFIX_GROWTH;
+    globals
+        + exports
+        + functions.iter().sum::<u64>()
+        + validators
+        + framing
+        + types
+        + map
+        + prefixes
 }
 
 fn root_wrapper(saved_globals: &[ValType], indices: &Indices) -> u64 {
@@ -591,11 +692,11 @@ fn root_wrapper(saved_globals: &[ValType], indices: &Indices) -> u64 {
         Instruction::I32Eq,
         Instruction::If(BlockType::Empty),
         Instruction::GlobalGet(top),
-        Instruction::I32Const(8),
+        Instruction::I32Const(record::TRAILER_BYTES as i32),
         Instruction::I32Sub,
         Instruction::LocalTee(pointer),
-        Instruction::I32Load(memarg(4)),
-        Instruction::I32Const(-1),
+        Instruction::I32Load(memarg(record::FUNCTION_ID)),
+        Instruction::I32Const(record::GLOBALS_IMAGE_MARKER as i32),
         Instruction::I32Ne,
         Instruction::If(BlockType::Empty),
         Instruction::Unreachable,
@@ -738,9 +839,9 @@ fn grow_helper(indices: &Indices) -> u64 {
     let (bytes, base) = (0, 1);
     encoded(&[
         Instruction::LocalGet(bytes),
-        Instruction::I32Const(abi::chunk::BYTES as i32 + 0xFFFF),
+        Instruction::I32Const(abi::chunk::BYTES as i32 + (1 << PAGE_SHIFT) - 1),
         Instruction::I32Add,
-        Instruction::I32Const(16),
+        Instruction::I32Const(PAGE_SHIFT),
         Instruction::I32ShrU,
         Instruction::MemoryGrow(0),
         Instruction::LocalTee(base),
@@ -752,7 +853,7 @@ fn grow_helper(indices: &Indices) -> u64 {
         Instruction::Return,
         Instruction::End,
         Instruction::LocalGet(base),
-        Instruction::I32Const(16),
+        Instruction::I32Const(PAGE_SHIFT),
         Instruction::I32Shl,
         Instruction::LocalTee(base),
         Instruction::GlobalGet(chunk),
@@ -839,13 +940,13 @@ fn validator(indices: &Indices) -> u64 {
     let top = indices.global(PassGlobal::Top);
     encoded(&[
         Instruction::LocalGet(0),
-        Instruction::I32Const(2),
+        Instruction::I32Const(MAP_ENTRY_BYTES.trailing_zeros() as i32),
         Instruction::I32Shl,
         Instruction::I32Load(memarg(0)),
         Instruction::GlobalGet(top),
-        Instruction::I32Const(abi::record::TRAILER_BYTES as i32),
+        Instruction::I32Const(record::TRAILER_BYTES as i32),
         Instruction::I32Sub,
-        Instruction::I32Load(memarg(4)),
+        Instruction::I32Load(memarg(record::FUNCTION_ID)),
         Instruction::I32Ne,
         Instruction::If(BlockType::Empty),
         Instruction::Unreachable,

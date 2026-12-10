@@ -97,6 +97,10 @@ pub mod chunk {
 pub mod record {
     /// A record's trailer: `u32 site ID, u32 function ID`, read at `top - 8`.
     pub const TRAILER_BYTES: u32 = 8;
+    /// Offset of the site ID in a trailer.
+    pub const SITE_ID: u32 = 0;
+    /// Offset of the function ID in a trailer.
+    pub const FUNCTION_ID: u32 = 4;
     /// The function ID slot of the globals image's trailer (`u32 size, u32 marker`).
     pub const GLOBALS_IMAGE_MARKER: u32 = 0xFFFF_FFFF;
 }

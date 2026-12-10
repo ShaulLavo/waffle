@@ -3,6 +3,7 @@
 use crate::abi;
 use crate::admit::{Rejection, Side};
 use crate::closure::{Closure, Refinement, SiteCounts};
+use crate::liveness::SolveBudget;
 use crate::module::{self, Callee, Module, ScanError};
 use crate::project::{self, FunctionModel, Indices, ModuleModel, Projection};
 use crate::shape::{LoopRows, Normalization};
@@ -21,6 +22,20 @@ pub struct AnalyzeOptions {
     /// closure function.
     pub hot: Option<String>,
     pub side: Side,
+    /// Word operations the liveness solver may perform over the whole module.
+    pub solve_work: u64,
+}
+
+impl AnalyzeOptions {
+    /// Options for an input module with the default solver budget.
+    pub fn input(leaf: Option<String>, hot: Option<String>) -> AnalyzeOptions {
+        AnalyzeOptions {
+            leaf,
+            hot,
+            side: Side::Input,
+            solve_work: crate::liveness::MAX_MODULE_SOLVE_WORK,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -78,6 +93,10 @@ pub struct SavedSets {
     pub p90_bytes: u32,
     /// Functions whose liveness was over the solver's limits, so every local counts as live.
     pub all_live_functions: u32,
+    /// Word operations the solver performed over the module.
+    pub solve_work: u64,
+    /// The largest `blocks × ⌈locals / 64⌉` one solve allocated.
+    pub solve_peak_words: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -210,6 +229,7 @@ pub fn analyze(bytes: &[u8], options: &AnalyzeOptions) -> Result<Analysis, Analy
     let imported = module.imported_functions();
     let mut allocations = FuncValidatorAllocations::default();
     let mut collector = Collector::default();
+    let mut budget = SolveBudget::new(options.solve_work);
     for (defined, pending) in bodies.into_iter().enumerate() {
         let function = imported + defined as u32;
         if !closure.contains(function) {
@@ -228,6 +248,7 @@ pub fn analyze(bytes: &[u8], options: &AnalyzeOptions) -> Result<Analysis, Analy
             pending,
             allocations,
             &mut admission,
+            &mut budget,
             function,
         )?;
         allocations = reused;
@@ -250,7 +271,9 @@ pub fn analyze(bytes: &[u8], options: &AnalyzeOptions) -> Result<Analysis, Analy
         &indices,
     );
     admission.name_functions(|function| module.name(function).map(String::from));
-    let saved = collector.saved_sets();
+    let mut saved = collector.saved_sets();
+    saved.solve_work = budget.spent;
+    saved.solve_peak_words = budget.peak_words;
     Ok(Analysis {
         module_bytes: module.module_bytes,
         code_section_bytes: (module.code_section.end - module.code_section.start) as usize,
@@ -338,9 +361,11 @@ impl Collector {
         let model = FunctionModel {
             function_id: self.function_ids,
             locals: facts.locals,
+            local_groups: facts.local_groups,
             body_bytes: facts.body_bytes,
             results: &facts.results,
             saved: &facts.saved,
+            spills: facts.spills,
             sites: &facts.sites,
             first_site: 0,
             checks: &checks,
@@ -394,6 +419,8 @@ impl Collector {
             median_bytes: percentile(&self.saved_bytes, 1, 2),
             p90_bytes: percentile(&self.saved_bytes, 9, 10),
             all_live_functions: self.all_live,
+            solve_work: 0,
+            solve_peak_words: 0,
         }
     }
 }
