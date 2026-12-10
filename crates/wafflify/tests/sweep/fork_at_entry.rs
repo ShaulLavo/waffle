@@ -1,10 +1,13 @@
-//! A stand-in pass that captures for real at one site: the `suspend` call in the harness's
-//! `entry`, which has no generated frame beneath it. Generated code keeps its own calls, which
-//! the host answers. The capture goes through the runtime's generated leaf, root and helpers:
-//! `entry` saves its parameters and the root saves the module's mutable globals. Over the
-//! smallest arena, those records grow a chunk, so the oracle mirrors it in the reference.
+//! A stand-in pass that captures for real at the harness's `entry`: at its `suspend` calls
+//! before and after the root's first run, which have no generated frame beneath them.
+//! Generated code keeps its own calls, which the host answers. The captures go through the
+//! runtime's generated leaf, root and helpers: `entry` saves its parameters and the site, and
+//! the root saves the module's mutable globals. `entry` set all of them to values the module's
+//! initial state lacks, and the root's first run may have changed the globals since, so a
+//! fresh instance gets them back only from the arena. Over the smallest arena, those records
+//! grow a chunk, so the oracle mirrors it in the reference.
 
-use super::{ARENA, Applied, IMPORTS, Pass};
+use super::{ARENA, Applied, IMPORTS, Pass, SUSPEND, entry_prefix};
 use crate::oracle::Suspends;
 use wafflify::abi::{self, Mode};
 use wafflify::runtime::{
@@ -19,8 +22,9 @@ use wasmparser::{CompositeInnerType, Operator, Parser, Payload, ValType};
 
 /// The function ID `entry`'s record carries.
 const ENTRY_ID: i32 = 1;
-/// The site ID of `entry`'s one call.
-const ENTRY_SITE: i32 = 0;
+/// The site IDs of `entry`'s `suspend` calls: before the root's first run, and after it.
+const BEFORE_THE_ROOT: i32 = 0;
+const AFTER_THE_ROOT: i32 = 1;
 /// The pass's mutable globals, before the ABI revision.
 const MUTABLE_PASS_GLOBALS: usize = runtime::GLOBAL_NAMES.len() - 1;
 
@@ -104,21 +108,25 @@ impl Prepared {
         Ok(module)
     }
 
-    /// Reads `entry`'s arena length, its second constant, and its root, the last function it
-    /// calls.
+    /// Reads `entry`'s arena length, the constant before its first `suspend` call, and its
+    /// root, the other function it calls.
     fn read_entry(&mut self, body: wasmparser::FunctionBody<'_>) -> Result<(), String> {
-        let mut constants = Vec::new();
+        let mut last = None;
+        let mut arena_length = None;
         for operator in body
             .get_operators_reader()
             .map_err(|error| error.to_string())?
         {
             match operator.map_err(|error| error.to_string())? {
-                Operator::I32Const { value } => constants.push(value),
+                Operator::I32Const { value } => last = Some(value),
+                Operator::Call { function_index } if function_index == SUSPEND => {
+                    arena_length = arena_length.or(last);
+                }
                 Operator::Call { function_index } => self.root = function_index,
                 _ => {}
             }
         }
-        self.arena_length = *constants.get(1).ok_or("`entry` passes no arena length")?;
+        self.arena_length = arena_length.ok_or("`entry` passes no arena length")?;
         Ok(())
     }
 
@@ -326,46 +334,74 @@ impl Generated {
     }
 }
 
-/// `entry` against the §4.6 ABI: on REWIND it restores its parameters from its record, then it
-/// calls the leaf where it called `suspend`, saves its parameters when the leaf captures, and
-/// otherwise calls the root as before.
-fn entry(
+/// `entry`'s code around one `suspend` call, `site`: the leaf where `entry` called `suspend`,
+/// and when the leaf captures, a save of the parameters and a return.
+fn site(
     shared: &Shared,
     module: &Prepared,
-    (save, restore): (u32, u32),
-) -> Result<Function, String> {
-    let g = &shared.globals;
+    save: u32,
+    site: i32,
+) -> Result<Vec<Instruction<'static>>, String> {
     let (params, results) = module.entry_signature();
-    let locals = 0..params.len() as u32;
     let mut code = vec![
-        Instruction::GlobalGet(g.mode),
-        Instruction::I32Const(Mode::Rewind.value() as i32),
-        Instruction::I32Eq,
-        Instruction::If(BlockType::Empty),
-        Instruction::I32Const(ENTRY_ID),
-        Instruction::Call(restore),
-        Instruction::Drop,
-    ];
-    code.extend(locals.clone().rev().map(Instruction::LocalSet));
-    code.extend([
-        Instruction::End,
         Instruction::I32Const(ARENA),
         Instruction::I32Const(module.arena_length),
         Instruction::Call(shared.functions.leaf),
         Instruction::Drop,
-        Instruction::GlobalGet(g.mode),
+        Instruction::GlobalGet(shared.globals.mode),
         Instruction::If(BlockType::Empty),
-        Instruction::I32Const(ENTRY_SITE),
-    ]);
-    code.extend(locals.clone().map(Instruction::LocalGet));
+        Instruction::I32Const(site),
+    ];
+    code.extend((0..params.len() as u32).map(Instruction::LocalGet));
     code.extend([Instruction::I32Const(ENTRY_ID), Instruction::Call(save)]);
     for ty in results {
         code.push(runtime::zero(*ty).map_err(describe)?);
     }
     code.extend([Instruction::Return, Instruction::End]);
-    code.extend(locals.map(Instruction::LocalGet));
-    code.extend([Instruction::Call(module.root), Instruction::End]);
-    let mut function = Function::new([]);
+    Ok(code)
+}
+
+/// `entry` against the §4.6 ABI. On REWIND it restores its parameters and the site from its
+/// record and skips the prefix that set them; otherwise it runs the prefix. A rewind to the
+/// second site skips the root's first run.
+fn entry(
+    shared: &Shared,
+    module: &Prepared,
+    (save, restore): (u32, u32),
+) -> Result<Function, String> {
+    let (params, results) = module.entry_signature();
+    let locals = 0..params.len() as u32;
+    let site_local = params.len() as u32;
+    let call_root = locals
+        .clone()
+        .map(Instruction::LocalGet)
+        .chain([Instruction::Call(module.root)]);
+    let mut code = vec![
+        Instruction::GlobalGet(shared.globals.mode),
+        Instruction::I32Const(Mode::Rewind.value() as i32),
+        Instruction::I32Eq,
+        Instruction::If(BlockType::Empty),
+        Instruction::I32Const(ENTRY_ID),
+        Instruction::Call(restore),
+        Instruction::LocalSet(site_local),
+    ];
+    code.extend(locals.clone().rev().map(Instruction::LocalSet));
+    code.push(Instruction::Else);
+    code.extend(entry_prefix(params, &module.saved_globals()));
+    code.extend([
+        Instruction::End,
+        Instruction::LocalGet(site_local),
+        Instruction::I32Eqz,
+        Instruction::If(BlockType::Empty),
+    ]);
+    code.extend(site(shared, module, save, BEFORE_THE_ROOT)?);
+    code.extend(call_root.clone());
+    code.extend(results.iter().map(|_| Instruction::Drop));
+    code.push(Instruction::End);
+    code.extend(site(shared, module, save, AFTER_THE_ROOT)?);
+    code.extend(call_root);
+    code.push(Instruction::End);
+    let mut function = Function::new([(1, wasm_encoder::ValType::I32)]);
     for instruction in &code {
         function.instruction(instruction);
     }

@@ -231,9 +231,9 @@ fn a_faithful_pass_matches_every_case() {
     assert!(tally.wrote_memory > 0, "{tally:?}");
 }
 
-/// A stand-in that captures for real at `entry`: every case round-trips on both resume paths,
-/// and over the smallest arena the captures grow chunks, which the oracle mirrors in the
-/// reference.
+/// A stand-in that captures for real at `entry`, before and after the root's first run: every
+/// case round-trips on both resume paths, and over the smallest arena the captures grow
+/// chunks, which the oracle mirrors in the reference.
 #[test]
 fn a_pass_that_forks_at_entry_matches_every_case() {
     let tally = sweep::run(&ForkAtEntry, sweep());
@@ -244,6 +244,9 @@ fn a_pass_that_forks_at_entry_matches_every_case() {
     );
     assert_eq!(tally.compared + tally.prefix, tally.prepared, "{tally:?}");
     assert_eq!(tally.forked, tally.compared, "{tally:?}");
+    // A root that traps in its first run ends the case after one capture; others capture again
+    // after the root has run.
+    assert!(tally.forks > tally.compared, "{tally:?}");
     assert!(tally.mirrored > 0, "{tally:?}");
 }
 

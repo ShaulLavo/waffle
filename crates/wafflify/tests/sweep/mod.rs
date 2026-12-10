@@ -16,10 +16,12 @@
 //!   logs a seeded numeric local of the function (`$log64`, as its bits). Reading the local
 //!   keeps it live across the site, so a value the pass fails to carry through the fork shows
 //!   up in the log;
-//! - adds `entry`, exported as `_start`: it calls `suspend` over the case's arena, then the
-//!   first exported function (the root) with its own arguments. A stand-in pass can capture
-//!   there for real, with no generated frame under it. The harness drops table exports and the
-//!   start section;
+//! - adds `entry`, exported as `_start`. It sets its parameters and every mutable global to
+//!   nonzero constants, calls `suspend` over the case's arena, then calls the first exported
+//!   function (the root) with those arguments. It calls `suspend` again once the root returns,
+//!   and calls the root a second time. A stand-in pass can capture at both calls for real, with
+//!   no generated frame under it: one before the program runs and one after it has. The harness
+//!   drops table exports and the start section;
 //! - names every generated function `f<index>`, and `entry`, in a name section, so the oracle
 //!   can tell which function trapped.
 //!
@@ -75,6 +77,8 @@ const GROW_REFUSED: i32 = -1;
 pub const SUSPEND: u32 = 0;
 /// The name of the harness's `entry` function.
 pub const ENTRY: &str = "entry";
+/// `entry` sets its `n`th parameter, and the `n`th mutable global, to this plus `n`.
+const ENTRY_VALUE: u64 = 0x5eed;
 pub const LOG: u32 = 1;
 pub const LOG64: u32 = 2;
 const IMPORTS: u32 = 3;
@@ -533,32 +537,38 @@ fn memory() -> MemorySection {
 
 /// What the harness reads from a generated module before rewriting it.
 struct Survey {
-    /// Each type's parameters, by type index; empty for a type that is not a function's.
+    /// Each type's parameters and how many results it has, by type index; empty for a type
+    /// that is not a function's.
     params: Vec<Vec<wasmparser::ValType>>,
+    results: Vec<u32>,
     /// Each defined function's type index.
     functions: Vec<u32>,
     /// The first exported function: its export name and its index.
     root: (String, u32),
+    /// The mutable globals, by index.
+    globals: Vec<(u32, wasmparser::ValType)>,
     /// Whether the module generated a memory, and so code that may use it.
     with_memory: bool,
 }
 
-fn function_params(
-    reader: wasmparser::TypeSectionReader<'_>,
-) -> Result<Vec<Vec<wasmparser::ValType>>, Skip> {
-    let mut params = Vec::new();
+/// Each type's parameters, and how many results it has.
+type Signatures = (Vec<Vec<wasmparser::ValType>>, Vec<u32>);
+
+fn function_params(reader: wasmparser::TypeSectionReader<'_>) -> Result<Signatures, Skip> {
+    let (mut params, mut results) = (Vec::new(), Vec::new());
     for group in reader {
         let group = group.map_err(|_| Skip::Reencode)?;
-        params.extend(
-            group
-                .into_types()
-                .map(|sub| match &sub.composite_type.inner {
-                    CompositeInnerType::Func(ty) => ty.params().to_vec(),
-                    _ => Vec::new(),
-                }),
-        );
+        for sub in group.into_types() {
+            let CompositeInnerType::Func(ty) = &sub.composite_type.inner else {
+                params.push(Vec::new());
+                results.push(0);
+                continue;
+            };
+            params.push(ty.params().to_vec());
+            results.push(ty.results().len() as u32);
+        }
     }
-    Ok(params)
+    Ok((params, results))
 }
 
 fn first_function_export(reader: wasmparser::ExportSectionReader<'_>) -> Option<(String, u32)> {
@@ -568,28 +578,47 @@ fn first_function_export(reader: wasmparser::ExportSectionReader<'_>) -> Option<
         .map(|export| (String::from(export.name), export.index))
 }
 
+/// The mutable globals in a global section, by index.
+fn mutable_globals(
+    reader: wasmparser::GlobalSectionReader<'_>,
+) -> Result<Vec<(u32, wasmparser::ValType)>, Skip> {
+    let mut globals = Vec::new();
+    for (index, global) in (0u32..).zip(reader) {
+        let ty = global.map_err(|_| Skip::Reencode)?.ty;
+        if ty.mutable {
+            globals.push((index, ty.content_type));
+        }
+    }
+    Ok(globals)
+}
+
 fn survey(bytes: &[u8]) -> Result<Survey, Skip> {
-    let mut params = None;
+    let mut signatures = None;
     let mut functions = Vec::new();
     let mut root = None;
+    let mut globals = Vec::new();
     let mut with_memory = false;
     for payload in Parser::new(0).parse_all(bytes) {
         match payload.map_err(|_| Skip::Reencode)? {
-            Payload::TypeSection(reader) => params = Some(function_params(reader)?),
+            Payload::TypeSection(reader) => signatures = Some(function_params(reader)?),
             Payload::FunctionSection(reader) => {
                 let types: Result<Vec<u32>, _> = reader.into_iter().collect();
                 functions = types.map_err(|_| Skip::Reencode)?;
             }
             Payload::ImportSection(reader) if reader.count() > 0 => return Err(Skip::Imports),
             Payload::MemorySection(reader) => with_memory = reader.count() > 0,
+            Payload::GlobalSection(reader) => globals = mutable_globals(reader)?,
             Payload::ExportSection(reader) => root = first_function_export(reader),
             _ => {}
         }
     }
+    let (params, results) = signatures.ok_or(Skip::NoTypes)?;
     Ok(Survey {
-        params: params.ok_or(Skip::NoTypes)?,
+        params,
+        results,
         functions,
         root: root.ok_or(Skip::NoRoot)?,
+        globals,
         with_memory,
     })
 }
@@ -693,8 +722,15 @@ fn prepare(bytes: &[u8], shift: &mut Shift) -> Result<Prepared, Skip> {
             }
             Payload::End(_) => {
                 let root = survey.root.1;
-                let params = survey.params[survey.functions[root as usize] as usize].len();
-                code.function(&entry(params as u32, root + IMPORTS, shift.arena_length));
+                let ty = survey.functions[root as usize] as usize;
+                let params = &survey.params[ty];
+                let calls = EntryCalls {
+                    root: root + IMPORTS,
+                    params: params.len() as u32,
+                    results: survey.results[ty],
+                    arena_length: shift.arena_length,
+                };
+                code.function(&entry(&calls, &entry_prefix(params, &survey.globals)));
                 out.section(&code);
                 out.section(&names(defined as u32));
             }
@@ -709,17 +745,81 @@ fn prepare(bytes: &[u8], shift: &mut Shift) -> Result<Prepared, Skip> {
     })
 }
 
-/// `entry`: forks over the case's arena, then calls the root with its own `params` arguments.
-fn entry(params: u32, root: u32, arena_length: i32) -> wasm_encoder::Function {
-    let mut function = wasm_encoder::Function::new([]);
-    function.instruction(&Instruction::I32Const(ARENA));
-    function.instruction(&Instruction::I32Const(arena_length));
-    function.instruction(&Instruction::Call(SUSPEND));
-    function.instruction(&Instruction::Drop);
-    for param in 0..params {
-        function.instruction(&Instruction::LocalGet(param));
+/// A nonzero constant of `ty` for the `index`th value `entry` sets, or `None` for a reference.
+fn entry_value(ty: wasmparser::ValType, index: u32) -> Option<Instruction<'static>> {
+    let value = ENTRY_VALUE + u64::from(index);
+    Some(match ty {
+        wasmparser::ValType::I32 => Instruction::I32Const(value as i32),
+        wasmparser::ValType::I64 => Instruction::I64Const(value as i64),
+        wasmparser::ValType::F32 => Instruction::F32Const((value as f32).into()),
+        wasmparser::ValType::F64 => Instruction::F64Const((value as f64).into()),
+        wasmparser::ValType::V128 => Instruction::V128Const(i128::from(value)),
+        wasmparser::ValType::Ref(_) => return None,
+    })
+}
+
+/// What `entry` runs before its first `suspend` call: it sets each of its `params`, then each
+/// of the mutable `globals`, to a nonzero constant. A fork there carries values the module's
+/// initial state lacks.
+pub fn entry_prefix(
+    params: &[wasmparser::ValType],
+    globals: &[(u32, wasmparser::ValType)],
+) -> Vec<Instruction<'static>> {
+    let mut prefix = Vec::new();
+    for (local, ty) in (0u32..).zip(params) {
+        let Some(value) = entry_value(*ty, local) else {
+            continue;
+        };
+        prefix.extend([value, Instruction::LocalSet(local)]);
     }
-    function.instruction(&Instruction::Call(root));
+    for (index, ty) in globals {
+        let Some(value) = entry_value(*ty, *index) else {
+            continue;
+        };
+        prefix.extend([value, Instruction::GlobalSet(*index)]);
+    }
+    prefix
+}
+
+/// The calls `entry` makes: the root, with how many parameters and results it has, and the
+/// arena length `entry` passes `suspend`.
+struct EntryCalls {
+    root: u32,
+    params: u32,
+    results: u32,
+    arena_length: i32,
+}
+
+impl EntryCalls {
+    fn suspend(&self, function: &mut wasm_encoder::Function) {
+        function.instruction(&Instruction::I32Const(ARENA));
+        function.instruction(&Instruction::I32Const(self.arena_length));
+        function.instruction(&Instruction::Call(SUSPEND));
+        function.instruction(&Instruction::Drop);
+    }
+
+    fn root(&self, function: &mut wasm_encoder::Function) {
+        for param in 0..self.params {
+            function.instruction(&Instruction::LocalGet(param));
+        }
+        function.instruction(&Instruction::Call(self.root));
+    }
+}
+
+/// `entry`: runs `prefix`, forks over the case's arena and calls the root with its parameters,
+/// discarding the results. Then it forks again and calls the root once more.
+fn entry(calls: &EntryCalls, prefix: &[Instruction<'_>]) -> wasm_encoder::Function {
+    let mut function = wasm_encoder::Function::new([]);
+    for instruction in prefix {
+        function.instruction(instruction);
+    }
+    calls.suspend(&mut function);
+    calls.root(&mut function);
+    for _ in 0..calls.results {
+        function.instruction(&Instruction::Drop);
+    }
+    calls.suspend(&mut function);
+    calls.root(&mut function);
     function.instruction(&Instruction::End);
     function
 }

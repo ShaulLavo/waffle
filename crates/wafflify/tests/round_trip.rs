@@ -10,7 +10,8 @@ mod oracle;
 
 use fixtures::{ARENA, Built, Program, build, start};
 use oracle::{
-    Comparison, End, Outcome, Reason, Resume, Trapped, compare, engine, reference, transformed,
+    Comparison, End, Outcome, Reason, Resume, Stop, Trapped, compare, engine, reference,
+    transformed,
 };
 use wafflify::abi::{self, Mode};
 use wafflify::runtime::{self, Levers};
@@ -820,13 +821,29 @@ fn compare_program(program: &Program) -> Result<Comparison, oracle::Mismatch> {
     compare(&engine, &built.plain, &built.instrumented, &expected)
 }
 
-/// Transformed runs get more native stack than the reference, so a faithful one doesn't
-/// overflow where the reference didn't.
+/// `$down` recurses `$n` frames deep and returns. `$down2` takes two frames per level.
+const DOWN: &str = r#"
+    (func $down (param $n i32)
+      (if (local.get $n) (then (call $down (i32.sub (local.get $n) (i32.const 1))))))
+    (func $down2 (param $n i32)
+      (if (local.get $n) (then (call $down2_next (i32.sub (local.get $n) (i32.const 1))))))
+    (func $down2_next (param $n i32) (call $down2 (local.get $n)))"#;
+
+/// Transformed runs get more native stack than the reference, so a faithful one whose frames
+/// take more of it doesn't overflow where the reference didn't.
 #[test]
 fn a_faithful_run_does_not_overflow_first() {
-    let logged = format!("i32.const 7 call $log {SPIN}");
-    let comparison = compare_program(&logs_seven_then_spins(&logged));
-    assert_eq!(comparison.ok(), Some(Comparison::Prefix));
+    let mut program = da(
+        1,
+        "",
+        "i32.const 2000 call $down",
+        "i32.const 2000 call $down2",
+        abi::STATIC_ARENA_BYTES,
+    );
+    program.plain += DOWN;
+    program.instrumented += DOWN;
+    let comparison = compare_program(&program);
+    assert_eq!(comparison.ok(), Some(Comparison::Matched { forks: 1 }));
 }
 
 /// The reference ran out of fuel, so an overflow right after the fork is the pass's.
@@ -882,8 +899,80 @@ fn an_overflow_mid_rewind_is_flagged() {
     );
 }
 
+/// The plain form logs 7 and 8 after the fork, then recurses until the native stack runs out.
+const LOGS_THEN_RECURSES: &str = "i32.const 7 call $log i32.const 8 call $log call $rec";
+
+/// `$da` whose plain form runs [`LOGS_THEN_RECURSES`] after the fork, and whose instrumented
+/// form runs `after`.
+fn logs_then_recurses(after: &str) -> Program {
+    let mut program = da(1, "", LOGS_THEN_RECURSES, after, abi::STATIC_ARENA_BYTES);
+    program.plain += RECURSE;
+    program.instrumented += RECURSE;
+    program
+}
+
+/// Compares a run that overflows with a reference that overflows after logging twice. More
+/// stack gets the run no further, so it must stop at `log_count` entries and `captures`.
+fn assert_overflows_short(program: &Program, log_count: u64, captures: u32) {
+    let engine = engine();
+    let built = build(program, Levers::default());
+    let expected = reference(&engine, &built.plain);
+    assert_eq!(expected.logs, ["i32 7", "i32 8"]);
+    assert_eq!(
+        expected.end,
+        End::StackOverflow {
+            function: Some(String::from("rec"))
+        }
+    );
+    let mismatch = compare(&engine, &built.plain, &built.instrumented, &expected)
+        .expect_err("an overflow short of the reference's must not match");
+    assert_eq!(
+        mismatch.reason,
+        Reason::Overflow {
+            expected: Stop {
+                log_count: 2,
+                captures: 1
+            },
+            actual: Stop {
+                log_count,
+                captures
+            },
+        }
+    );
+}
+
+/// The faithful form reaches the reference's overflow.
+#[test]
+fn a_faithful_overflow_reaches_the_reference_overflow() {
+    let comparison = compare_program(&logs_then_recurses(LOGS_THEN_RECURSES));
+    assert_eq!(comparison.ok(), Some(Comparison::Prefix));
+}
+
+/// Both runs overflow, but the transformed run skips a log entry and overflows first.
+#[test]
+fn an_overflow_that_skips_a_log_is_flagged() {
+    let program = logs_then_recurses("i32.const 7 call $log call $rec");
+    assert_overflows_short(&program, 1, 1);
+}
+
+/// Both runs overflow, but the transformed run overflows right after the fork.
+#[test]
+fn an_overflow_right_after_the_fork_is_flagged() {
+    assert_overflows_short(&logs_then_recurses("call $rec"), 0, 1);
+}
+
+/// Both runs overflow, but the transformed run overflows before it captures.
+#[test]
+fn an_overflow_before_an_overflowing_reference_captures_is_flagged() {
+    let mut program = logs_then_recurses(LOGS_THEN_RECURSES);
+    program.instrumented = program
+        .instrumented
+        .replace("call $__wafflify_leaf", "call $rec call $__wafflify_leaf");
+    assert_overflows_short(&program, 0, 0);
+}
+
 /// `$deep` logs `$n` and recurses forever. `$hops` does the same through eight more frames per
-/// level, so it overflows first even with the transformed run's larger stack.
+/// level, so it overflows first even with the transformed run's larger stack, and needs more.
 const DEEP_LOGS: &str = r#"
     (func $deep (param $n i32)
       (call $log (local.get $n))
@@ -901,10 +990,10 @@ const DEEP_LOGS: &str = r#"
     (func $hop8 (param i32 i32)
       (call $hops (i32.add (local.get 0) (i32.const 1)) (local.get 1)))"#;
 
-/// When both runs overflow, the transformed run's logs and captures must be the reference's, as
-/// far as the transformed run got.
+/// When both runs overflow and the transformed run's larger frames overflow first, it runs again
+/// with more stack until it reaches the reference's end, and must log what the reference did.
 #[test]
-fn an_overflow_matches_a_reference_overflow_as_far_as_it_got() {
+fn larger_frames_that_overflow_first_run_again_with_more_stack() {
     let deep = |after: &str| {
         let mut program = da(
             1,
