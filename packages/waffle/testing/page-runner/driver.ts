@@ -94,7 +94,7 @@ export interface Driver {
   script(source: string, signal: AbortSignal, until?: number): Promise<unknown>;
   /** Optional read-only check while the session is still live. Stop must settle admitted work. */
   verifyBeforeStop?(signal: AbortSignal): Promise<void>;
-  /** `signal`, when given, ends any wait teardown would otherwise extend past the caller's bound. */
+  /** `signal`, when given, ends a browser close's wait for its orphaned processes. */
   stop(signal?: AbortSignal): Promise<DriverCleanup>;
   readonly uncertain: boolean;
 }

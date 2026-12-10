@@ -190,8 +190,9 @@ async function runningAs(pid: number, start: string): Promise<boolean> {
  * round unsettled: only a later scan, which begins after that exit, can include every child it
  * forked. A member can also fork and be reaped between the listing of `/proc` and the read of
  * its stat, leaving no trace in that round, so the watch settles only on its second quiet round
- * in a row; its child is in the second round's listing. Each process is identified by its PID
- * and start time.
+ * in a row, whose listing includes that child. This tolerates one such missed handoff, not the
+ * same race in both rounds; the browser supervisor stays the final fence. Each process is
+ * identified by its PID and start time.
  */
 class GroupExitWatch implements GroupExit {
   readonly #exited = new Map<number, string>();

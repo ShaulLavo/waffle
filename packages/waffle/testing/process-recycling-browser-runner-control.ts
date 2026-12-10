@@ -70,13 +70,22 @@ async function settlesWithin(operation: Promise<unknown>, timeoutMs: number): Pr
 const PROC_READ_MS = 3000;
 
 /** The browser's process listing, or a note saying why there is none. It never blocks the kill. */
-async function processListing(processes: BrowserProcessTree, pids: number[]): Promise<string> {
+async function processListing(
+  processes: BrowserProcessTree,
+  pids: number[],
+  signal?: AbortSignal,
+): Promise<string> {
+  const cancelled = "process listing skipped: teardown was cancelled";
+  if (signal?.aborted) return cancelled;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let aborted = () => {};
   const late = new Promise<string>((resolve) => {
     timer = setTimeout(
       () => resolve(`process listing did not finish within ${PROC_READ_MS} ms`),
       PROC_READ_MS,
     );
+    aborted = () => resolve(cancelled);
+    signal?.addEventListener("abort", aborted, { once: true });
   });
   const listing = Promise.resolve()
     .then(() => processes.describe(pids))
@@ -85,6 +94,7 @@ async function processListing(processes: BrowserProcessTree, pids: number[]): Pr
     return await Promise.race([listing, late]);
   } finally {
     clearTimeout(timer);
+    signal?.removeEventListener("abort", aborted);
   }
 }
 
@@ -235,7 +245,8 @@ async function beforeDeadline<T>(
  * Waits for the processes left in an exited leader's group to exit on their own. Each round
  * inventories the whole group again, and only a settled round confirms it empty. The grace is
  * an absolute deadline that bounds every inventory and pause, as does `signal`. Past either,
- * teardown fails with what was waited for: the processes, their state and their wait channel.
+ * teardown fails with what was waited for: the processes and, unless `signal` cut teardown
+ * short, their state and wait channel from a listing bounded by `PROC_READ_MS`.
  */
 async function awaitOrphans(
   processes: BrowserProcessTree,
@@ -267,8 +278,11 @@ async function awaitOrphans(
   const ended = signal?.aborted
     ? `Process browser orphan wait was cancelled before its ${graceMs} ms grace ended`
     : `Process browser orphans did not exit within ${graceMs} ms`;
+  // The last PIDs are known now; the listing adds state and wait channel within its own bound,
+  // and a cancelled teardown does not wait for it.
+  const listing = await processListing(processes, Array.from(running), signal);
   throw new Error(
-    `${ended}: ${unproven.message}; still running:\n${await processListing(processes, Array.from(running))}`,
+    `${ended}: ${unproven.message}; still running: ${running.join(", ") || "none"}\n${listing}`,
     { cause: unsettled },
   );
 }
