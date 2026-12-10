@@ -37,7 +37,12 @@ import {
   refusesDirectoryOpen,
   slashedCreateErrno,
 } from "../../core/control/open-rules.js";
-import { SyntheticName, SyntheticKind, stdioFdForName } from "../../core/synthetic-names.js";
+import {
+  descriptorForName,
+  SyntheticName,
+  SyntheticKind,
+  stdioFdForName,
+} from "../../core/synthetic-names.js";
 import {
   servedSyntheticFile,
   SyntheticDirectory,
@@ -328,9 +333,8 @@ class StagedNamespaceWalker {
       const stdio = stdioFdForName(part);
       if (stdio !== undefined) return this.enterFdAlias(stdio);
     }
-    if ((await this.isFdDir()) && /^\d+$/.test(part)) {
-      return this.enterFdAlias(Number(part));
-    }
+    const fd = descriptorForName(part);
+    if (fd !== undefined && (await this.isFdDir())) return this.enterFdAlias(fd);
     return undefined;
   }
 

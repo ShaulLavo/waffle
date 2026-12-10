@@ -395,6 +395,11 @@ function testMountedDescriptorAliasesAndCooperative(fs: VfsWasiFileSystem, root:
     "coop max fd",
   );
   assert(coop("dev/fd/4294967296", null) === 44, "coop overflow fd");
+  // As Linux's name_to_int, a leading zero names no descriptor.
+  assert(coop("dev/fd/07", null) === 44, "coop dev/fd/07");
+  // Under procfs the name is an ordinary missing entry there, never descriptor 7.
+  const procZero = coop("proc/self/fd/07", null);
+  assert(typeof procZero === "number" || procZero.kind !== "alias", "coop proc/self/fd/07");
   assert(coop("dev/stdout", null) === 76, "coop alias without expected");
   assert(coop("dev/stdout", 2) === 76, "coop alias mismatch");
   assert(coop("dev/stdout/", 1) === 54, "coop trailing slash");
