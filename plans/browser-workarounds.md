@@ -179,6 +179,28 @@ while the underlying behavior persists.
 - **Removal check.** Run the fast-exit runner on each engine with `retireUnstarted` disabled.
   Remove it once no engine leaks a terminated guest Worker in repeated loaded runs.
 
+## Shared memory on a port its sender closes at once
+
+- **Site.** The kernel asks the page for shared state (a pipe's shared handle, a synthetic file's
+  offset cell) with a numbered request, and the page answers with an `ANSWER_PAGE_REQUEST` on the
+  channel it sends every kernel request on, which stays open. No one-shot reply port carries
+  shared memory. [Page requests](../packages/waffle/vfs/worker/page-request.ts) and
+  [host client](../packages/waffle/vfs/worker/host-client.ts).
+- **Evidence.** Reproduced on Linux with Playwright 1.65.2 and Firefox 159.0. A message holding a
+  `SharedArrayBuffer`, plain or growable, raises `messageerror` at the receiver when the sender
+  calls `close()` on its port in the same task as `postMessage()`, whichever side created the
+  channel: 20 of 20 cases. The same message arrives when the port is closed 50 ms later or never,
+  and a message without shared memory arrives even with the immediate close. Chromium and WebKit
+  deliver every case. When the page answered on a reply port and closed it (`ae790323f`), a lane
+  reading a synthetic file another lane opened never returned in Firefox and passed in Chromium;
+  without the close, or with the numbered answer, it passes in Chromium, Firefox and WebKit.
+  Scope on macOS Safari, iOS Simulator Safari and physical iPhone is unknown.
+  [Kernel relay runner](../packages/waffle/tests/kernel-relay-browser-runner.ts).
+- **Cost.** None: each answer is one request on an existing channel instead of a new port.
+- **Removal check.** Before shared memory travels on a port its sender closes right after posting,
+  run the isolated close-after-post control in Firefox and require the message to arrive, then
+  run the kernel relay runner on every engine.
+
 ## Filesystem backing on demand
 
 - **Site.** The fixed filesystem root includes segment zero at construction. The other

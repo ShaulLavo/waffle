@@ -34,6 +34,8 @@ export const RelayLaneOp = {
   FDSTAT: "fdstat",
   /** A terminal ioctl `request` with `payload` as its input: the result and any output bytes. */
   IOCTL: "ioctl",
+  /** `path_open` of `text` under `/` with `oflags`, `rights` and `fdflags`: the errno and the fd. */
+  OPEN: "open",
 } as const;
 export type RelayLaneOpName = (typeof RelayLaneOp)[keyof typeof RelayLaneOp];
 
@@ -72,6 +74,9 @@ export interface RelayLaneRequest {
   readonly slot?: RelaySlotRef;
   readonly offset?: bigint;
   readonly whence?: number;
+  readonly oflags?: number;
+  readonly rights?: bigint;
+  readonly fdflags?: number;
   /** An `IOCTL`'s request number. */
   readonly request?: number;
   /** An `IOCTL`'s input bytes. */
@@ -88,6 +93,12 @@ export interface IoctlResult {
 export interface FdstatResult {
   readonly errno: number;
   readonly filetype: number;
+}
+
+/** What an `OPEN` returned. */
+export interface OpenResult {
+  readonly errno: number;
+  readonly fd: number;
 }
 
 /** What a `SEEK` or `TELL` returned. */
@@ -146,6 +157,11 @@ export function relayLanePreview1(): WebAssembly.Module {
 
 /** Scratch the offset and filestat calls write into, past the read and poll buffers. */
 const OFFSET_OUT = 1536;
+const OPEN_OUT = 1784;
+const OPEN_PATH = 1792;
+/** The `/` preopen every relay test lane opens names under. */
+const ROOT_FD = 3;
+const LOOKUP_SYMLINK_FOLLOW = 1;
 const FILESTAT_OUT = 1600;
 const FILESTAT_INO = 8;
 const FILESTAT_FILETYPE = 16;
@@ -228,4 +244,32 @@ export function ioctlLane(
   }
   const outLength = result === 0 ? ttyIoctlOutputLength(request) : 0;
   return { result, output: span(IOCTL_ARG, outLength).slice() };
+}
+
+/** `path_open` of `path` under `/` on `lane`. */
+export function openLane(
+  lane: CallingLane,
+  path: string,
+  options: {
+    readonly oflags?: number;
+    readonly rights?: bigint;
+    readonly fdflags?: number;
+  } = {},
+): OpenResult {
+  const encoded = new TextEncoder().encode(path);
+  new Uint8Array(lane.memory.buffer).set(encoded, OPEN_PATH);
+  const errno = lane.call(
+    "path_open",
+    ROOT_FD,
+    LOOKUP_SYMLINK_FOLLOW,
+    OPEN_PATH,
+    encoded.length,
+    options.oflags ?? 0,
+    options.rights ?? 0n,
+    0n,
+    options.fdflags ?? 0,
+    OPEN_OUT,
+  );
+  const fd = errno === 0 ? new DataView(lane.memory.buffer).getUint32(OPEN_OUT, true) : -1;
+  return { errno, fd };
 }
