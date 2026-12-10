@@ -2,7 +2,7 @@
 //! function indices shifted past the added imports, and supervised waits routed to their
 //! wrappers.
 
-use super::{InterruptError, InterruptStats};
+use super::{InterruptError, InterruptStats, types};
 use crate::hints::FunctionHints;
 use alloc::vec::Vec;
 use core::ops::Range;
@@ -156,11 +156,18 @@ impl Splice<'_, '_> {
                 let moved = self.out.len() + (start - self.copied) - self.out_start;
                 hints.at(start, &operator, moved)?;
             }
+            // Every opcode whose immediate is checked here is one byte long.
             match operator {
-                Operator::Block { .. } | Operator::If { .. } | Operator::TryTable { .. } => {
+                Operator::Block { blockty } | Operator::If { blockty } => {
+                    types::block_type(blockty, self.bytes[start + 1])?;
                     depth += 1;
                 }
-                Operator::Loop { .. } => {
+                Operator::TryTable { try_table } => {
+                    types::block_type(try_table.ty, self.bytes[start + 1])?;
+                    depth += 1;
+                }
+                Operator::Loop { blockty } => {
+                    types::block_type(blockty, self.bytes[start + 1])?;
                     depth += 1;
                     self.flush(end);
                     self.out.extend_from_slice(&self.context.checkpoint);
@@ -180,6 +187,13 @@ impl Splice<'_, '_> {
                 Operator::RefFunc { function_index } => {
                     self.index(op::REF_FUNC, function_index, start..end);
                 }
+                Operator::TypedSelect { .. } | Operator::TypedSelectMulti { .. } => {
+                    types::select_types(BinaryReader::new(
+                        &self.bytes[start + 1..end],
+                        start as u64 + 1,
+                    ))?;
+                }
+                Operator::RefNull { hty } => types::heap_type(hty)?,
                 Operator::MemoryAtomicWait32 { memarg } => self.wait(WAIT32, memarg, start..end)?,
                 Operator::MemoryAtomicWait64 { memarg } => self.wait(WAIT64, memarg, start..end)?,
                 _ => {}
@@ -261,6 +275,10 @@ pub(super) fn body(
     let body_start = body.range().start as usize;
     let ops = body.get_operators_reader()?;
     let locals_end = ops.original_position() as usize;
+    types::locals(BinaryReader::new(
+        &bytes[body_start..locals_end],
+        body_start as u64,
+    ))?;
     let out_start = out.len();
     out.extend_from_slice(&bytes[body_start..locals_end]);
     out.extend_from_slice(prologue.start_gate.unwrap_or_default());

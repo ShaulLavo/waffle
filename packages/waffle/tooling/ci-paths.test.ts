@@ -1572,17 +1572,28 @@ test("wafflify builds and tests its native and wasm32 forms in one path-filtered
     "crates/Cargo.toml",
     "crates/Cargo.lock",
     "rust-toolchain.toml",
-    // The differential test runs the TypeScript rewriter the interrupt pass ports, and the
-    // CLI's prepared test runs the runtime's prepared load path.
+    // The differential test runs the TypeScript rewriter the interrupt pass ports: the oracle
+    // and every module it imports. The CLI's prepared test runs the runtime's prepared load
+    // path.
+    "packages/waffle/tests/fixtures/interrupt-oracle.ts",
+    "packages/waffle/interrupt/rewriter.ts",
     "packages/waffle/interrupt/rewriter-internal.ts",
+    "packages/waffle/core/interrupt-profile.ts",
+    "packages/waffle/core/preview1-abi.ts",
+    "packages/waffle/memory/limits.ts",
+    "packages/waffle/memory/wasm-format.ts",
+    "packages/waffle/tests/fixtures/prepared-check.ts",
     "packages/waffle/interrupt/prepared.ts",
     "packages/waffle/interrupt/symbols.ts",
     "packages/waffle/memory/declarations.ts",
-    "packages/waffle/core/preview1-abi.ts",
-    "packages/waffle/tests/fixtures/interrupt-oracle.ts",
-    "packages/waffle/tests/fixtures/prepared-check.ts",
   ])
     expect(selected("wafflify", path), path).toBe(true);
+  // The prepared check's loader, receipt, function map and symbol code. The memory ledger and
+  // errno plumbing it also imports are covered by the runtime's own prepared tests.
+  const prepared = importClosure(["packages/waffle/tests/fixtures/prepared-check.ts"]);
+  const interrupt = prepared.filter((path) => path.startsWith("packages/waffle/interrupt/"));
+  expect(interrupt.length).toBeGreaterThan(4);
+  for (const path of interrupt) expect(selected("wafflify", path), path).toBe(true);
   // The tool is its own Cargo workspace, so the program workspace's manifests don't select it.
   for (const path of [
     "docs/concepts.md",
