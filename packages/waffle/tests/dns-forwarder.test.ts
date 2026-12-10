@@ -69,7 +69,7 @@ interface World {
 async function withForwarder(run: (world: World) => Promise<void>, install = true): Promise<void> {
   const ns = await NetNamespace.create();
   const table = new KernelSocketTable(ns);
-  const forwarder = new DnsForwarder();
+  const forwarder = new DnsForwarder(ns.nameHints);
   if (install) ns.installDns(forwarder);
   try {
     await run({ ns, table, forwarder });
@@ -468,7 +468,7 @@ test("a TCP client that never reads is closed once its session stays idle", asyn
 test("namespace disposal aborts pending exchanges", async () => {
   const ns = await NetNamespace.create();
   const table = new KernelSocketTable(ns);
-  ns.installDns(new DnsForwarder());
+  ns.installDns(new DnsForwarder(ns.nameHints));
   const { egress, calls } = heldResolve();
   sendTo(udp(table), query("a.test", RrType.A), SERVER, egress);
   const tcp = tcpClient(ns, egress);

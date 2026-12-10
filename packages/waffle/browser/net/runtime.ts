@@ -8,6 +8,7 @@ import {
   type PreviewConnection,
 } from "./helper.js";
 import type { DnsService } from "./namespace.js";
+import type { NameHints } from "./name-hints.js";
 import { KernelSocketTable } from "./endpoints.js";
 import { KernelSocketRouter, type SocketKernelBridge } from "./socket-router.js";
 import { CAPACITY } from "./ring.js";
@@ -228,12 +229,15 @@ export interface RuntimeNetworkSocketHost {
   readonly fs: SocketKernelBridge;
   allocatePinTable(length: number): SharedArrayBuffer;
   releasePinTable(buffer: SharedArrayBuffer): void;
-  /** Loads the DNS forwarder the first lane installs; the lazy `dns-forwarder.js` chunk by default. */
-  loadDns?(): Promise<DnsService>;
+  /**
+   * Loads the DNS forwarder the first lane installs, writing into the namespace's `hints`; the
+   * lazy `dns-forwarder.js` chunk by default.
+   */
+  loadDns?(hints: NameHints): Promise<DnsService>;
 }
 
-const loadDnsForwarder = (): Promise<DnsService> =>
-  import("./dns-forwarder.js").then((dns) => new dns.DnsForwarder());
+const loadDnsForwarder = (hints: NameHints): Promise<DnsService> =>
+  import("./dns-forwarder.js").then((dns) => new dns.DnsForwarder(hints));
 
 /** Runtime-only owner. Consumers receive just the frozen network/helper projections. */
 export async function createRuntimeNetwork(
@@ -253,7 +257,7 @@ export async function createRuntimeNetwork(
     if (router) return Promise.resolve(router);
     // The DNS forwarder loads with the first lane and serves before the router does. It loads
     // first, so a failed load leaves no router (and no charged pin table) behind.
-    routerPromise ??= loadDns()
+    routerPromise ??= loadDns(namespace.nameHints)
       .then(async (dns) => {
         if (disposed) return undefined;
         const created = await KernelSocketRouter.create({

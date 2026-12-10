@@ -3,7 +3,7 @@
 // call it in the page (browsers) behind a `resolve` egress.
 
 /** RR TYPE values the lab serves (RFC 1035 §3.2.2, RFC 3596). */
-export const RrType = { A: 1, PTR: 12, MX: 15, TXT: 16, AAAA: 28, OPT: 41 } as const;
+export const RrType = { A: 1, CNAME: 5, PTR: 12, MX: 15, TXT: 16, AAAA: 28, OPT: 41 } as const;
 export type RrType = (typeof RrType)[keyof typeof RrType];
 export const Rcode = { NoError: 0, FormErr: 1, ServFail: 2, NxDomain: 3, NotImp: 4 } as const;
 const CLASS_IN = 1;
@@ -47,7 +47,7 @@ function u32(value: number): number[] {
   return [value >>> 24, (value >>> 16) & 0xff, (value >>> 8) & 0xff, value & 0xff];
 }
 
-function encodeName(name: string): number[] {
+export function encodeName(name: string): number[] {
   const labels = name.replace(/\.$/, "").split(".").filter(Boolean);
   return labels
     .flatMap((label) => {
@@ -57,11 +57,11 @@ function encodeName(name: string): number[] {
     .concat([0]);
 }
 
-function ipv4(address: string): number[] {
+export function ipv4(address: string): number[] {
   return address.split(".").map(Number);
 }
 
-function ipv6(address: string): number[] {
+export function ipv6(address: string): number[] {
   const [head = "", tail = ""] = address.split("::");
   const groups = (text: string) => (text ? text.split(":").map((part) => parseInt(part, 16)) : []);
   const left = groups(head);
@@ -176,6 +176,45 @@ export function response(
     u16(COMPRESSED_QNAME).concat(u16(asked.type), u16(CLASS_IN), u32(TTL), u16(data.length), data),
   );
   return new Uint8Array(head.concat(question, answers));
+}
+
+/** One Answer-section record with its own owner name, for responses `response` cannot shape. */
+export interface Rr {
+  readonly name: string;
+  readonly type: number;
+  readonly ttl: number;
+  readonly data: readonly number[];
+  readonly qclass?: number;
+}
+
+/** A NOERROR (or `rcode`) response to `request` whose Answer section is exactly `records`. */
+export function responseWith(
+  request: Uint8Array,
+  records: readonly Rr[],
+  rcode: number = Rcode.NoError,
+): Uint8Array {
+  const asked = questionOf(request);
+  const rd = ((request[2]! << 8) | request[3]!) & FLAG_RD;
+  const flags = FLAG_RESPONSE | FLAG_AUTHORITATIVE | rd | FLAG_RA | rcode;
+  const head = Array.from(request.subarray(0, 2)).concat(
+    u16(flags),
+    u16(1),
+    u16(records.length),
+    u16(0),
+    u16(0),
+  );
+  const answers = records.flatMap((record) =>
+    encodeName(record.name).concat(
+      u16(record.type),
+      u16(record.qclass ?? CLASS_IN),
+      u32(record.ttl),
+      u16(record.data.length),
+      record.data,
+    ),
+  );
+  return new Uint8Array(
+    head.concat(Array.from(request.subarray(HEADER_BYTES, asked.end)), answers),
+  );
 }
 
 /** The lab's answer to `request` and when to send it, or null to stay silent. */

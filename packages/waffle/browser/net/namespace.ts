@@ -28,6 +28,7 @@ import {
 import { ECONNREFUSED, EADDRINUSE, ENOBUFS } from "./unix-status.js";
 import { EINVAL, ENETDOWN } from "../../core/control/errno.js";
 import { DatagramPort, type DatagramReceiver } from "./datagram-port.js";
+import { NameHints } from "./name-hints.js";
 import type { NetworkEgress } from "./outbound.js";
 
 export { TCP_IN_USE, TCP_REFUSED, TCP_PIPE, TCP_INVALID, TCP_RESET };
@@ -306,6 +307,8 @@ export class NetNamespace {
   }
 
   private constructor(private readonly module: NetworkModule) {}
+  /** Each egress record's address → name hints: the DNS forwarder writes, TCP connects read. */
+  readonly nameHints = new NameHints();
   private failure: NetworkOwnerFailure | undefined;
   /** The terminal module failure, if any. The namespace is never revived or recreated. */
   failed(): NetworkOwnerFailure | undefined {

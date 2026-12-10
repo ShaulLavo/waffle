@@ -13,6 +13,12 @@ export interface NetOutboundTarget {
   readonly host: string;
   /** Destination port, 1 through 65535. */
   readonly port: number;
+  /**
+   * For a guest `connect` to a numeric `host`: up to two names, the most recent first, whose
+   * live DNS answers through the kernel forwarder gave this process's egress record `host`.
+   * They are candidates for the connector's own authorization, never another target.
+   */
+  readonly names?: readonly string[];
 }
 
 export interface NetOutboundStream {
