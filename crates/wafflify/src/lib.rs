@@ -34,4 +34,7 @@ pub use interrupt::{InterruptError, InterruptOptions, InterruptStats, instrument
 pub use module::MAX_INPUT_BYTES;
 pub use process::{ProcessError, ProcessOptions, Processed, imports_suspend, process};
 pub use runtime::{Levers, MAX_RECORD_BYTES};
-pub use transform::{TransformError, TransformOptions, TransformStats, Transformed, transform};
+pub use transform::{
+    OPTIMIZING_TIER_MAX_BODY_BYTES, SPLIT_COPIES_ABOVE, TransformError, TransformOptions,
+    TransformStats, Transformed, transform,
+};

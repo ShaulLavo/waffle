@@ -769,7 +769,11 @@ struct ForkDifferential {
 
 impl Pass for ForkDifferential {
     fn apply(&self, wasm: &[u8], case: u64) -> Result<Applied, String> {
-        let transformed = match transform(wasm, &TransformOptions::default()) {
+        // Every option set, splitting every rewind copy among them, so resume bodies' hints are
+        // compared too.
+        let transforms = oracle::all_options();
+        let transform_options = transforms[(case % transforms.len() as u64) as usize];
+        let transformed = match transform(wasm, &transform_options) {
             Ok(transformed) => transformed,
             Err(TransformError::Rejected { rejections, .. }) => {
                 let rules = rejections.iter().map(|rejection| rejection.rule.name());
@@ -778,7 +782,7 @@ impl Pass for ForkDifferential {
             Err(error) => return Err(error.to_string()),
         };
         let profile = Profile::Ordinary;
-        let interval = [interrupt::INTERVAL, 1][(case % 2) as usize];
+        let interval = [interrupt::INTERVAL, 1][(case / 4 % 2) as usize];
         let options = options(profile, interval, Policy::Countdown);
         let mut rewriter = self.rewriter.borrow_mut();
         let expected = match rewriter.rewrite(&transformed.bytes, &options) {

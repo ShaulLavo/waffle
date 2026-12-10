@@ -160,6 +160,9 @@ pub const GENERATED_PREFIX: &str = "__wafflify_";
 /// A rewind copy is named its function's name and this suffix; a function without a name has an
 /// unnamed copy.
 pub const REWIND_COPY_SUFFIX: &str = "$rewind";
+/// A split copy's resume body is named its function's name and this suffix; its restore prologue
+/// keeps the copy's name.
+pub const RESUME_BODY_SUFFIX: &str = "$resume";
 /// Layout `i`'s save helper is named this prefix and `i`.
 pub const SAVE_HELPER_PREFIX: &str = "__wafflify_save_";
 /// Layout `i`'s restore helper is named this prefix and `i`.

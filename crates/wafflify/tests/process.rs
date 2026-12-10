@@ -11,7 +11,7 @@ mod sweep;
 
 use sweep::{Applied, Pass, Sweep};
 use wafflify::interrupt::{self, InterruptOptions, Policy, Profile};
-use wafflify::{ProcessError, ProcessOptions, TransformError, TransformOptions, process};
+use wafflify::{ProcessError, ProcessOptions, TransformError, process};
 use wasmparser::{KnownCustom, Parser, Payload, TypeRef};
 
 const DEFAULT_CASES: u64 = 300;
@@ -20,11 +20,9 @@ struct Process;
 
 impl Pass for Process {
     fn apply(&self, wasm: &[u8], case: u64) -> Result<Applied, String> {
-        let levers = oracle::all_levers();
+        let transforms = oracle::all_options();
         let options = ProcessOptions {
-            transform: TransformOptions {
-                levers: levers[(case % levers.len() as u64) as usize],
-            },
+            transform: transforms[(case % transforms.len() as u64) as usize],
             interrupt: InterruptOptions {
                 interval: 1,
                 ..InterruptOptions::default()

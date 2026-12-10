@@ -136,15 +136,16 @@ fn generated(function: Option<&str>) -> bool {
     function.is_some_and(|name| name.starts_with(runtime::GENERATED_PREFIX))
 }
 
-/// The innermost Wasm frame's function, by its name-section name. A rewind copy runs its
-/// function's code, so it goes by that function's name.
+/// The innermost Wasm frame's function, by its name-section name. A rewind copy and a split
+/// copy's resume body run their function's code, so they go by that function's name.
 fn innermost(error: &wasmtime::Error) -> Option<String> {
     let name = error
         .downcast_ref::<WasmBacktrace>()
         .and_then(|trace| trace.frames().first())
         .and_then(|frame| frame.func_name())?;
-    let name = name
-        .strip_suffix(runtime::REWIND_COPY_SUFFIX)
+    let name = [runtime::REWIND_COPY_SUFFIX, runtime::RESUME_BODY_SUFFIX]
+        .iter()
+        .find_map(|suffix| name.strip_suffix(suffix))
         .unwrap_or(name);
     Some(String::from(name))
 }
@@ -1224,27 +1225,89 @@ pub fn compare_with(
     Ok(compared)
 }
 
-/// Every combination of the encoding levers.
-pub fn all_levers() -> [wafflify::Levers; 2] {
-    [true, false].map(|record_helpers| wafflify::Levers { record_helpers })
+/// Every combination of the encoding levers, each with copies split only above the default
+/// threshold (so small programs keep whole copies) and with every copy split.
+pub fn all_options() -> [wafflify::TransformOptions; 4] {
+    let split = [wafflify::SPLIT_COPIES_ABOVE, 0];
+    [true, false]
+        .map(|record_helpers| wafflify::Levers { record_helpers })
+        .map(|levers| {
+            split.map(|split_copies_above| wafflify::TransformOptions {
+                levers,
+                split_copies_above,
+            })
+        })
+        .as_flattened()
+        .try_into()
+        .expect("four option sets")
 }
 
-/// Transforms `wasm` under every lever combination and checks both resume paths against the
-/// reference run. Returns the reference outcome and the fork count.
+/// Transforms `wasm` under every option set and checks both resume paths against the reference
+/// run. Returns the reference outcome and the fork count.
 pub fn round_trip(wasm: &[u8]) -> (Outcome, u32) {
     let engine = engine();
     let expected = reference(&engine, wasm);
     let mut forks = 0;
-    for levers in all_levers() {
-        let options = wafflify::TransformOptions { levers };
+    for options in all_options() {
         let output = wafflify::transform(wasm, &options)
-            .unwrap_or_else(|error| panic!("transform failed under {levers:?}: {error}"));
+            .unwrap_or_else(|error| panic!("transform failed under {options:?}: {error}"));
+        assert_rewind_bodies_fit(&output);
         let comparison = compare(&engine, wasm, &output.bytes, &expected)
-            .unwrap_or_else(|mismatch| panic!("{levers:?}: {mismatch:?}"));
+            .unwrap_or_else(|mismatch| panic!("{options:?}: {mismatch:?}"));
         let Comparison::Matched { forks: matched } = comparison else {
             panic!("the reference didn't finish: {expected:?}");
         };
         forks = matched;
     }
     (expected, forks)
+}
+
+/// The encoded size of every body on the rewind path (copies, restore prologues and resume
+/// bodies), by function index, read from the output's code section.
+pub fn rewind_body_sizes(output: &wafflify::Transformed) -> Vec<(u32, usize)> {
+    let stats = &output.stats;
+    let copies = stats.copy_base..stats.copy_base + stats.copy_count;
+    let resumes = stats.resume_base..stats.resume_base + stats.split_copies;
+    let mut imported = 0;
+    let mut sizes = Vec::new();
+    for payload in wasmparser::Parser::new(0).parse_all(&output.bytes) {
+        match payload.expect("parse") {
+            wasmparser::Payload::ImportSection(reader) => {
+                let imports = reader
+                    .into_imports()
+                    .map(|import| import.expect("import").ty);
+                imported = imports
+                    .filter(|ty| matches!(ty, wasmparser::TypeRef::Func(_)))
+                    .count() as u32;
+            }
+            wasmparser::Payload::CodeSectionEntry(body) => {
+                let index = imported + sizes.len() as u32;
+                let range = body.range();
+                sizes.push((index, (range.end - range.start) as usize));
+            }
+            _ => {}
+        }
+    }
+    sizes.retain(|(index, _)| copies.contains(index) || resumes.contains(index));
+    sizes
+}
+
+/// Fails when a body on the rewind path is over JavaScriptCore's optimizing-tier cutoff, or the
+/// stats disagree with the code section.
+pub fn assert_rewind_bodies_fit(output: &wafflify::Transformed) {
+    let sizes = rewind_body_sizes(output);
+    let stats = &output.stats;
+    assert_eq!(
+        sizes.len() as u32,
+        stats.copy_count + stats.split_copies,
+        "rewind bodies in the code section"
+    );
+    let largest = sizes.iter().map(|(_, bytes)| *bytes).max().unwrap_or(0);
+    assert_eq!(largest, stats.largest_rewind_body_bytes);
+    let over: Vec<&(u32, usize)> = sizes
+        .iter()
+        .filter(|(_, bytes)| *bytes > wafflify::OPTIMIZING_TIER_MAX_BODY_BYTES as usize)
+        .collect();
+    assert!(over.is_empty(), "rewind bodies over the cutoff: {over:?}");
+    assert_eq!(stats.rewind_bodies_over_cutoff, 0);
 }
