@@ -8,8 +8,9 @@
 //!   REWIND restores its locals through the restore helper and re-enters the call it was in.
 //!
 //! The instrumented form declares every generated function and global as a stub, in the order
-//! [`PassFunctions`] and [`PassGlobals`] give them, and names them so the hand-written bodies can
-//! call them. [`build`] then replaces each stub's body with the code [`wafflify::runtime`]
+//! [`PassFunctions`] and [`PassGlobals`] give them, and names them as the pass does, so the
+//! hand-written bodies can call them and the oracle can tell a trap in them from a program trap.
+//! [`build`] then replaces each stub's body with the code [`wafflify::runtime`]
 //! generates: the leaf, the root wrapper, the ABI exports, arena chunk management, and the
 //! record and layout helpers.
 
@@ -64,10 +65,13 @@ pub struct Program {
     pub plain: String,
     pub instrumented: String,
     /// The save and restore layouts the instrumented form uses: layout `i` has helpers
-    /// `$save_i` and `$restore_i`.
+    /// `$__wafflify_save_i` and `$__wafflify_restore_i`.
     pub layouts: Vec<Vec<ValType>>,
     /// The globals the root wrapper saves and restores, by index and type.
     pub saved_globals: Vec<(u32, ValType)>,
+    /// The largest record the instrumented form pushes through `$__wafflify_push` directly,
+    /// outside any layout; 0 when it pushes none.
+    pub raw_record_bytes: u32,
 }
 
 pub struct Built {
@@ -95,7 +99,7 @@ fn list(kind: &str, types: &[ValType]) -> String {
 }
 
 /// The generated functions as stubs, in [`PassFunctions`] order: the fixed ones named from
-/// [`runtime::FUNCTION_NAMES`], then each layout's `$save_i` and `$restore_i`.
+/// [`runtime::FUNCTION_NAMES`], then each layout's save and restore helper.
 fn function_stubs(levers: &Levers, layouts: &[Vec<ValType>]) -> String {
     let fixed = PassFunctions::after(0, levers).fixed(levers) as usize;
     let names = runtime::FUNCTION_NAMES.iter().zip(FIXED_SIGNATURES);
@@ -106,9 +110,11 @@ fn function_stubs(levers: &Levers, layouts: &[Vec<ValType>]) -> String {
     for (index, layout) in layouts.iter().enumerate() {
         let save = list("param", &runtime::save_signature(layout));
         let restore = list("result", &runtime::restore_results(layout));
-        stubs.push(format!("(func $save_{index} {save} unreachable)"));
+        let (save_name, restore_name) =
+            (runtime::SAVE_HELPER_PREFIX, runtime::RESTORE_HELPER_PREFIX);
+        stubs.push(format!("(func ${save_name}{index} {save} unreachable)"));
         stubs.push(format!(
-            "(func $restore_{index} (param i32) {restore} unreachable)"
+            "(func ${restore_name}{index} (param i32) {restore} unreachable)"
         ));
     }
     stubs.join("\n    ")
@@ -247,23 +253,24 @@ pub fn build(program: &Program, levers: Levers) -> Built {
     let functions = PassFunctions::after(index.functions - generated_count, &levers);
     assert_eq!(function(&index, "__wafflify_leaf"), functions.leaf);
     let globals = PassGlobals::after(index.globals - runtime::GLOBAL_NAMES.len() as u32);
-    let mut shared = Shared::new(
-        levers,
-        globals,
-        functions,
-        TypeTable::new(0, [].into_iter()),
-    );
+    let types = TypeTable::new(0, [].into_iter()).expect("types");
+    let mut shared = Shared::new(levers, globals, functions, types);
     for layout in &program.layouts {
-        shared.layout_helpers(layout);
+        shared.layout_helpers(layout).expect("a numeric layout");
     }
+    let saved: Vec<ValType> = program.saved_globals.iter().map(|(_, ty)| *ty).collect();
+    let largest_record = shared
+        .largest_record(&saved)
+        .expect("numeric records")
+        .max(program.raw_record_bytes);
     let start = function(&index, "start");
     let mut bodies = vec![
         runtime::leaf(&shared),
-        runtime::root(&shared, start, &[], &[], &program.saved_globals),
+        runtime::root(&shared, start, &[], &[], &program.saved_globals).expect("root"),
         runtime::rewind(&shared),
         runtime::getter(globals.mode),
         runtime::getter(globals.arena),
-        runtime::grow(&shared),
+        runtime::grow(&shared, largest_record),
         runtime::pop_chunk(&shared),
     ];
     if levers.record_helpers {
@@ -271,8 +278,8 @@ pub fn build(program: &Program, levers: Levers) -> Built {
         bodies.push(runtime::pop(&shared));
     }
     for layout in &program.layouts {
-        bodies.push(runtime::save_helper(&shared, layout));
-        bodies.push(runtime::restore_helper(&shared, layout));
+        bodies.push(runtime::save_helper(&shared, layout).expect("save helper"));
+        bodies.push(runtime::restore_helper(&shared, layout).expect("restore helper"));
     }
     let generated: Vec<(u32, wasm_encoder::Function)> = bodies
         .into_iter()
@@ -291,7 +298,8 @@ pub fn build(program: &Program, levers: Levers) -> Built {
 
 /// `$start` in both forms: each call is a site whose `i64` result is logged, followed by
 /// `after`. The instrumented form routes a rewind to the call it was in with a `br_table` over
-/// nested blocks, the shape a lowered `switch` takes, and saves no locals (layout 0, empty).
+/// nested blocks, the shape a lowered `switch` takes, and saves no locals (layout 0, empty). An
+/// unknown site ID takes the `br_table`'s default, which traps, as the transform's must.
 pub fn start(calls: &[&str], after: &str) -> (String, String) {
     let plain = calls
         .iter()
@@ -300,27 +308,32 @@ pub fn start(calls: &[&str], after: &str) -> (String, String) {
         .join("\n    ");
     let plain = format!("(func $start\n    {plain})");
     let count = calls.len();
-    let mut text = String::from("(func $start (local $r i64)\n");
+    let mut text =
+        String::from("(func $start (local $r i64)\n    block $done\n    block $unknown\n");
     for site in (0..count).rev() {
         text += &format!("    block $to{site}\n");
     }
     text += "    global.get $__wafflify_mode i32.const 2 i32.ne br_if $to0\n";
-    text += "    i32.const 0 call $restore_0 br_table";
+    text += &format!(
+        "    i32.const 0 call ${}0 br_table",
+        runtime::RESTORE_HELPER_PREFIX
+    );
     for site in 0..count {
         text += &format!(" $to{site}");
     }
-    text += &format!(" $to{}\n    end\n", count - 1);
+    text += " $unknown\n    end\n";
+    let save = runtime::SAVE_HELPER_PREFIX;
     for (site, call) in calls.iter().enumerate() {
         text += &format!(
             "    {call} local.set $r
     global.get $__wafflify_mode
-    if i32.const {site} i32.const 0 call $save_0 return end
+    if i32.const {site} i32.const 0 call ${save}0 return end
     local.get $r call $log64 {after}\n"
         );
         if site + 1 < count {
             text += "    end\n";
         }
     }
-    text += "  )";
+    text += "    br $done\n    end\n    unreachable\n    end\n  )";
     (plain, text)
 }
