@@ -40,6 +40,7 @@ import {
   grantWithinBinding,
   isPipeEnd,
   isStream,
+  pipeKernelEndpoints,
   ownValue,
   resourceHandle,
   resourceNodeKind,
@@ -741,7 +742,8 @@ export class DescriptorTable {
       );
     }
     const materialize = mapGet(this.#materializers, slot.slotKind);
-    return describeResource(materialize?.(slot) ?? unmappableEndpoint(slot.slotKind));
+    const stream = materialize?.(slot, this.#control?.endpointRelay);
+    return describeResource(stream ?? unmappableEndpoint(slot.slotKind));
   }
   #ownHandleOf(source: Descriptor): FileHandle | undefined {
     if (ownValue(source, "tableId") !== this.#tableId) return undefined;
@@ -1147,7 +1149,8 @@ export class DescriptorTable {
     if (!control || !isPipeEnd(read.resource, false) || !isPipeEnd(write.resource, true)) {
       return undefined;
     }
-    const slots = control.installPipe(read.rightsBase, write.rightsBase, read.cloexec);
+    const ends = pipeKernelEndpoints(read.resource, write.resource);
+    const slots = control.installPipe(read.rightsBase, write.rightsBase, read.cloexec, ends);
     if (typeof slots === "number") throw bindFailure(slots);
     const readBound = this.#bindOwned(read, slots[0]);
     if (readBound < 0) {

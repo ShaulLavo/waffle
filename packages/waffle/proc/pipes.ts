@@ -569,8 +569,8 @@ class PipeState {
   /** The endpoint that owns `reservation`'s reference; its close releases the reference. */
   bind(
     reservation: PipeReservation,
-    lifetime: SharedArrayBuffer,
-    fdflags: SharedArrayBuffer,
+    lifetime: SharedArrayBuffer | ArrayBuffer,
+    fdflags: SharedArrayBuffer | ArrayBuffer,
   ): PipeEndpoint {
     const { pid, mode, slot, incarnation } = this.checkedReservation(reservation);
     return new PipeEndpoint(this, pid, mode, slot, incarnation, lifetime, fdflags);
@@ -849,20 +849,24 @@ export class PipeEndpoint implements Stream {
   readonly kernelEndpoint: KernelEndpoint;
   private readonly lifetime: Int32Array;
   private readonly flags: Int32Array;
+  /** The kernel holds this end's ring reference: `close` leaves it to the kernel's verdict. */
+  private kernelHeld = false;
   constructor(
     private readonly state: PipeState,
     readonly pid: number,
     readonly mode: PipeDirection,
     readonly slot: number,
     readonly incarnation: number,
-    lifetime: SharedArrayBuffer,
-    fdflags: SharedArrayBuffer,
+    lifetime: SharedArrayBuffer | ArrayBuffer,
+    fdflags: SharedArrayBuffer | ArrayBuffer,
   ) {
     this.notification = state.wake;
     this.kernelEndpoint = {
       slotKind: SlotKind.PIPE,
       endpointId: 0,
       secondary: mode === PipeDirection.WRITE,
+      ring: { pipeId: state.id, pid, slot, incarnation },
+      holdRing: () => this.holdRing(),
     };
     this.lifetime = new Int32ArrayConstructor(lifetime);
     this.flags = new Int32ArrayConstructor(fdflags, 0, 1);
@@ -926,6 +930,17 @@ export class PipeEndpoint implements Stream {
     this.state.revoke(this.pid, this.mode);
   }
   close(): void {
+    if (!this.kernelHeld) this.release();
+  }
+  /**
+   * The kernel holds this end's ring for the process: the process's last slot of the end decides
+   * when the reference goes, so `close` no longer releases it and the returned function does.
+   */
+  private holdRing(): () => void {
+    this.kernelHeld = true;
+    return () => this.release();
+  }
+  private release(): void {
     if (atomicsCompareExchange(this.lifetime, 0, PipeFlag.CLEAR, PipeFlag.SET) !== PipeFlag.CLEAR)
       return;
     this.state.releaseSlot(this.mode, this.slot, this.incarnation);
@@ -1131,6 +1146,19 @@ export class PipeController {
   }
   get notification(): Int32Array {
     return this.state.wake;
+  }
+  /** What every endpoint of this pipe shares, for a holder that serves the pipe's rings. */
+  sharedHandle(): PipeSharedHandle {
+    const registry = this.state.registry?.handle();
+    return {
+      id: this.state.id,
+      buffer: this.state.buffer,
+      capacity: this.state.capacity,
+      maxWriters: this.state.maxWriters,
+      maxReaders: this.state.maxReaders,
+      wake: this.state.wake,
+      ...(registry ? { registry } : {}),
+    };
   }
   retain(pid: number, mode: PipeDirection): PipeEndpoint {
     return this.state.retain(pid, mode);
@@ -1461,6 +1489,14 @@ export class SharedPipe {
   }
   holds(pid: number, mode: PipeDirection, slot: number, incarnation: number): boolean {
     return this.state.holds(pid, mode, slot, incarnation);
+  }
+  /**
+   * An endpoint over the ring `reservation` names that owns no reference: it moves bytes for the
+   * reference's holder, which releases the reference. Its lifetime and flag cells are its own, in
+   * ordinary memory; never close it.
+   */
+  view(reservation: PipeReservation): PipeEndpoint {
+    return this.state.bind(reservation, new ArrayBuffer(4), new ArrayBuffer(4));
   }
 }
 

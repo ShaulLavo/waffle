@@ -9,6 +9,7 @@ import { LifetimeAnchors, lifetimeLocks } from "../../core/lifetime.js";
 import { MessageChannelConstructor } from "../../proc/intrinsics/host.js";
 import { Errno, VfsErrnoError, type ErrnoCode } from "../errno.js";
 import type { LastRefDrop } from "../kernel/ofd.js";
+import type { PipeSharedHandle } from "../../proc/pipes.js";
 import type {
   MountManager,
   MountSpec,
@@ -120,6 +121,7 @@ export class VfsWorkerHostClient {
   private readonly watchListeners = new Map<number, (event: HostWatchNotification) => void>();
   private readonly lastFdClosedListeners = new Set<(drop: LastRefDrop) => void>();
   private readonly lastRefDropListeners = new Set<(drop: LastRefDrop) => void>();
+  private pipeRingServer: PipeRingServer | undefined;
   private readonly watchWakeListeners = new Set<(laneId: number) => void>();
   /** Page proxies of kernel objects, mapped back to their kernel handle. */
   private readonly remoteHandles = new WeakMap<object, number>();
@@ -299,6 +301,15 @@ export class VfsWorkerHostClient {
       }
       return;
     }
+    if (data.type === "pipe-ring-request") {
+      this.answerPipeRing(data.pipeId, data.reply);
+      return;
+    }
+    if (data.type === "pipe-ring-released") {
+      const server = this.pipeRingServer;
+      if (server) isolate(() => server.unmap(data.pipeId));
+      return;
+    }
     if (data.type === "watch-wake") {
       for (const listener of Array.from(this.watchWakeListeners)) {
         isolate(() => listener(data.laneId));
@@ -425,6 +436,23 @@ export class VfsWorkerHostClient {
   }
 
   /** A request that arrives once parked waits ended declines without calling the handler. */
+  private answerPipeRing(pipeId: string, reply: MessagePort): void {
+    let handle: PipeSharedHandle | undefined;
+    const server = this.pipeRingServer;
+    if (server) isolate(() => (handle = server.map(pipeId)));
+    reply.postMessage(handle);
+    reply.close();
+  }
+
+  /**
+   * Serve the pipes this page attached to the kernel: lanes then hand it the rings of the pipe
+   * ends they install, and it maps a pipe through `server` while it relays or releases one.
+   */
+  servePipeRings(server: PipeRingServer): Promise<void> {
+    this.pipeRingServer = server;
+    return this.send({ type: KernelRequestType.SERVE_PIPE_RINGS }) as Promise<void>;
+  }
+
   private answerRelease(workspace: string, expiresAt: number, reply: MessagePort): void {
     const ended = new AbortController();
     if (this.parkedWaitsEnded) ended.abort();
@@ -1464,6 +1492,14 @@ function disposedError(): VfsErrnoError {
 }
 
 /** Run a page callback whose throw must not interrupt the caller's cleanup. */
+/** What the page serves the kernel for the pipe rings it holds. */
+export interface PipeRingServer {
+  /** Pipe `pipeId`'s shared state, held for the kernel until `unmap`; `undefined` if not served. */
+  map(pipeId: string): PipeSharedHandle | undefined;
+  /** The kernel no longer maps pipe `pipeId`. */
+  unmap(pipeId: string): void;
+}
+
 function isolate(callback: () => void): void {
   try {
     callback();

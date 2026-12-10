@@ -32,12 +32,14 @@ import {
   type RequestSnapshot,
 } from "./dispatcher-state.js";
 import { createPhase2HostAdapter, dispatchPhase2Op } from "./kernel-ops-p2.js";
+import { serveEndpointIo, type EndpointRelayServer } from "./kernel-ops-relay.js";
 import { encodeSlotDescription } from "./slot-description.js";
 import { dispatchPhase3Op } from "./kernel-ops-p3.js";
 import { dispatchWasiOp } from "./kernel-ops-wasi.js";
 import { WasiExtRegistry, dispatchWasiExtOp } from "./kernel-ops-wasi-ext.js";
 import {
   AuthorityOpcode,
+  CloseFlag,
   DoorbellState,
   ERRNO_NONE,
   ERRNO_OWNER_LOST,
@@ -51,6 +53,7 @@ import {
   MAX_FUSED_READ_BYTES,
   NAMESPACE_EPOCH_DISABLED,
   OWNER_EPOCH_NONE,
+  ReplyFlagBit,
   VfsOpcode,
   WORD_ATTACH_GENERATION,
   WORD_CANCEL,
@@ -103,6 +106,8 @@ export interface KernelDispatcherOptions {
   readonly doorbellWait?: LaneWordWait;
   /** Called when a watch fires on a lane with `WORD_WATCH_KICK_ARMED` set (mixed-poll wake bridge). */
   readonly onWatchWake?: (laneId: number) => void;
+  /** The endpoint relay `ENDPOINT_IO` uses, loaded on first use; without it the opcode is refused. */
+  readonly relayEndpoints?: () => Promise<EndpointRelayServer>;
 }
 
 export interface AttachLaneOptions {
@@ -156,6 +161,7 @@ export class VfsKernelDispatcher {
   private readonly useWaitAsyncDoorbell: boolean;
   private readonly doorbellWait: LaneWordWait;
   private readonly onWatchWake: ((laneId: number) => void) | undefined;
+  private readonly relayEndpoints: (() => Promise<EndpointRelayServer>) | undefined;
   private closed = false;
   private terminated = false;
   private admissionSealed = false;
@@ -167,6 +173,7 @@ export class VfsKernelDispatcher {
   ) {
     this.pinRegistry = options.pinRegistry;
     this.onWatchWake = options.onWatchWake;
+    this.relayEndpoints = options.relayEndpoints;
     this.doorbellWait =
       options.doorbellWait ??
       nativeLaneWordWait(
@@ -923,6 +930,8 @@ export class VfsKernelDispatcher {
         return this.handleFlock(state, req, signal);
       case VfsOpcode.READ_FILE_FUSED:
         return this.handleReadFileFused(state, req, signal);
+      case VfsOpcode.ENDPOINT_IO:
+        return this.handleEndpointIo(state, req);
       default: {
         const host = createPhase2HostAdapter(
           state.view,
@@ -998,8 +1007,22 @@ export class VfsKernelDispatcher {
     const fd = Number(req.arg0);
     const expectedIncarnation = req.arg1 !== 0n ? Number(req.arg1) : undefined;
     const proc = this.processTable.requireProcess(state.pid);
-    proc.fds.close(fd, expectedIncarnation);
-    this.finishOk(state, 0n, 0);
+    const releaseHere = proc.fds.releasing((req.flags & CloseFlag.HELD) !== 0, () =>
+      proc.fds.close(fd, expectedIncarnation),
+    );
+    this.finishOk(state, 0n, 0, releaseHere ? ReplyFlagBit.RELEASE_HERE : 0);
+  }
+
+  private async handleEndpointIo(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
+    const fds = this.processTable.requireProcess(state.pid).fds;
+    const reply = await serveEndpointIo(
+      fds,
+      this.relayEndpoints,
+      req,
+      req.payload,
+      state.view.payload,
+    );
+    this.finishOk(state, reply.res, reply.replyBytes);
   }
 
   private async handleDup(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {

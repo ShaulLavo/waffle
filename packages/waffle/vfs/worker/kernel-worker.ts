@@ -46,6 +46,7 @@ import {
   StorageBackend,
 } from "../types.js";
 import { ExecutableLeaseTable } from "./executable-leases.js";
+import { KernelPipeRings } from "./kernel-pipe-rings.js";
 import type { ExtentDisk } from "../diskfs/disk.js";
 import type { OpfsExtentDisk as OpfsDisk } from "../diskfs/opfs-disk.js";
 import { SpawnHost } from "./spawn-host.js";
@@ -192,6 +193,11 @@ export class VfsKernelWorkerHost {
   /** Join every admitted host request and every admitted guest lane request. */
   private readonly joinAdmitted: () => Promise<void>;
   private disposed = false;
+  /** The pipe-end rings lanes hand over once the page serves its pipes. */
+  private readonly pipeRings = new KernelPipeRings(
+    () => this.emitEvent,
+    () => !this.disposed,
+  );
 
   constructor(emitEvent?: KernelEventSink, options: KernelWorkerHostOptions = {}) {
     this.emitEvent = emitEvent;
@@ -215,6 +221,7 @@ export class VfsKernelWorkerHost {
       pinRegistry: this.pinRegistry,
       onLastFdClosed,
       onLastRef,
+      pipeRings: this.pipeRings,
       onContextInherited: (sourcePid, childPid) => {
         const parentTable = this.ttyTables.get(sourcePid);
         if (parentTable) this.ttyTables.set(childPid, parentTable);
@@ -241,6 +248,7 @@ export class VfsKernelWorkerHost {
       onWatchWake: (laneId) => {
         if (!this.disposed) this.emitEvent?.({ type: "watch-wake", laneId });
       },
+      relayEndpoints: () => this.pipeRings.server(),
     });
     this.spawns = new SpawnHost({
       supervisor: this.supervisor,
@@ -394,6 +402,9 @@ export class VfsKernelWorkerHost {
     switch (req.type) {
       case KernelRequestType.ADMIT_LANE:
         return this.admitLane(req.id, req.pid, req.caller);
+      case KernelRequestType.SERVE_PIPE_RINGS:
+        this.pipeRings.serve();
+        return ok(req.id);
       case KernelRequestType.ATTACH_LANE: {
         let registered = false;
         try {

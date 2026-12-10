@@ -1,0 +1,127 @@
+import type { PipeRing } from "../../core/filesystem.js";
+import type { PipeDirection } from "../../core/slot-kind.js";
+
+/** A pipe end whose ring the kernel releases: the process's last slot of it is gone. */
+export interface PipeEndRetirement {
+  readonly ring: PipeRing;
+  readonly direction: PipeDirection;
+  /** The end's description (`CanonicalOfd.id`). */
+  readonly descriptionId: bigint;
+  /** Settles once no operation pins the end, the moment its reference may go (T-I8). */
+  readonly unpinned: Promise<void>;
+}
+
+/** What a kernel that holds pipe-end rings for its lanes does with them. */
+export interface PipeRingHooks {
+  /** Whether lanes may hand the kernel their rings: something serves the pipes to the kernel. */
+  holdsRings(): boolean;
+  /** Release a retired end's ring reference once it is unpinned. */
+  retire(retirement: PipeEndRetirement): void;
+  /** The kernel no longer holds description `descriptionId`'s ring and never releases it. */
+  ended(descriptionId: bigint): void;
+}
+
+/** The part of a held description these holds read. */
+export interface HeldDescription {
+  readonly id: bigint;
+  /** Slots of this description in `table`. */
+  boundIn(table: object): number;
+  /** An operation in flight pins the description. */
+  readonly pinned: boolean;
+  whenUnpinned(): Promise<void>;
+}
+
+interface HeldRing {
+  readonly ring: PipeRing;
+  readonly direction: PipeDirection;
+}
+
+interface Verdict {
+  readonly held: boolean;
+  releaseHere: boolean;
+}
+
+/**
+ * The pipe-end rings one process's descriptor table holds for its lanes. A lane that installs a
+ * pipe end names the ring reference it owns; from then on the process's last slot of that end
+ * decides when the reference goes, whichever lane closes it. The closing lane releases it itself
+ * when it holds it and nothing pins the end; otherwise the kernel releases it after the pins drop.
+ * Linux and gVisor tie a pipe's reader and writer counts to the file's references the same way.
+ */
+export class PipeRingHolds<D extends HeldDescription> {
+  private readonly held = new Map<D, HeldRing>();
+  private verdict: Verdict | undefined;
+
+  /** `table` is the descriptor table whose slots these holds count. */
+  constructor(
+    private readonly table: object,
+    private readonly hooks: PipeRingHooks,
+  ) {}
+
+  /** Whether a new end's ring may be held now. */
+  get accepting(): boolean {
+    return this.hooks.holdsRings();
+  }
+
+  hold(description: D, ring: PipeRing, direction: PipeDirection): void {
+    this.held.set(description, { ring, direction });
+  }
+
+  /** The ring a held description's reads and writes go to. */
+  ring(description: D): PipeRing | undefined {
+    return this.held.get(description)?.ring;
+  }
+
+  /**
+   * Run `run`, a request's closes and replacements, for a caller that holds (`held`) the ring of
+   * any end it closes; whether the caller releases that ring now.
+   */
+  releasing(held: boolean, run: () => void): boolean {
+    const outer = this.verdict;
+    const verdict: Verdict = { held, releaseHere: false };
+    this.verdict = verdict;
+    try {
+      run();
+    } finally {
+      this.verdict = outer;
+    }
+    return verdict.releaseHere;
+  }
+
+  /** One slot of `description` left the table. */
+  unbound(description: D): void {
+    const ring = this.held.get(description);
+    if (ring === undefined || description.boundIn(this.table) > 0) return;
+    this.held.delete(description);
+    const verdict = this.verdict;
+    if (verdict?.held && !verdict.releaseHere && !description.pinned) {
+      verdict.releaseHere = true;
+      this.hooks.ended(description.id);
+      return;
+    }
+    this.retire(description, ring);
+  }
+
+  /** The context retired (an exec predecessor): release every held ring once unpinned. */
+  retireAll(): void {
+    const held = Array.from(this.held);
+    this.held.clear();
+    for (const [description, ring] of held) this.retire(description, ring);
+  }
+
+  /** The process exited: its rings are revoked with it, so none is released here. */
+  forget(): void {
+    const descriptions = Array.from(this.held.keys());
+    this.held.clear();
+    for (const description of descriptions) this.hooks.ended(description.id);
+  }
+
+  private retire(description: D, { ring, direction }: HeldRing): void {
+    this.hooks.retire({
+      ring,
+      direction,
+      descriptionId: description.id,
+      unpinned: description.whenUnpinned(),
+    });
+  }
+}

@@ -11,6 +11,7 @@ import type { ProcessIdentityAllocator } from "../../proc/identity.js";
 import type { ProcessAdmissionObserver } from "../../proc/admission.js";
 import type { ProcessObservationTransfer } from "../../proc/observation.js";
 import type { ExecutableRegistry } from "../../proc/registry.js";
+import type { PipeSharedHandle } from "../../proc/pipes.js";
 import type { ProcessTable } from "../../proc/table.js";
 import type {
   ChildExitEvent,
@@ -158,6 +159,12 @@ export interface ProcessFilesystem {
    * charges until their receipts.
    */
   releaseLanes?(identity: Pick<FilesystemIdentity, "pid">, unmapped: boolean): void;
+  /**
+   * Serve the pipes `resolve` names to the kernel, which then holds the rings of the pipe ends
+   * lanes install: it relays them to lanes that cannot map them and releases them on the
+   * process's last close of each end.
+   */
+  servePipeRings?(resolve: (pipeId: string) => PipeSharedHandle | undefined): Promise<void>;
   sweep?(): void;
 }
 export interface ProcessController {

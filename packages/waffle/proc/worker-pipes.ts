@@ -372,6 +372,12 @@ export class WorkerPipeBroker {
     const lifetime = (this.options.allocateShared ?? allocatePipeBuffer)(4);
     return controller.bind(reservation, lifetime, fdflags).handle();
   }
+  /** Pipe `id`'s shared state while this broker serves it. */
+  sharedHandle(id: string): PipeSharedHandle | undefined {
+    const attached = this.controllers.get(id);
+    if (!attached || attached.controller.closed) return undefined;
+    return attached.controller.sharedHandle();
+  }
   /** Receipt refusal or teardown: drop a reservation no endpoint owns. */
   release(reservation: PipeReservation): void {
     this.pipe(reservation).controller.release(reservation);

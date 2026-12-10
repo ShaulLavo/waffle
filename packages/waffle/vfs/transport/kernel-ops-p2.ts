@@ -19,9 +19,11 @@ import {
   LANE_PAYLOAD_BYTES,
   NarrowGrantFlag,
   OpenFlagBit,
+  ReplyFlagBit,
   VfsOpcode,
   type LaneView,
 } from "./lane-layout.js";
+import { decodePipeRings } from "./pipe-ring-wire.js";
 import {
   assertDescriptionFits,
   decodeSlotCloses,
@@ -117,13 +119,16 @@ function handleDup2(host: Phase2DispatchHost, pid: number, req: Phase2OpRequest)
   const oldFd = Number(req.arg0);
   const newFd = Number(req.arg1);
   const expectedSrcIncarnation = Number((req.arg2 >> 32n) & 0xffff_ffffn) || undefined;
-  const installed =
-    (req.flags & Dup2Flag.PARK) !== 0
-      ? proc.fds.park(oldFd, expectedSrcIncarnation)
-      : dup2Into(proc, oldFd, newFd, req, expectedSrcIncarnation);
+  let installed = 0;
+  const releaseHere = proc.fds.releasing((req.flags & Dup2Flag.REPLACED_HELD) !== 0, () => {
+    installed =
+      (req.flags & Dup2Flag.PARK) !== 0
+        ? proc.fds.park(oldFd, expectedSrcIncarnation)
+        : dup2Into(proc, oldFd, newFd, req, expectedSrcIncarnation);
+  });
   // The reply carries the new slot's exact grant, so the guest binds it without a second call.
   const length = encodeSlotDescription(proc.fds.describe(installed), host.getPayloadView());
-  host.finishOk(BigInt(installed), length);
+  host.finishOk(BigInt(installed), length, releaseHere ? ReplyFlagBit.RELEASE_HERE : 0);
 }
 
 function dup2Into(
@@ -183,6 +188,7 @@ function handleInstallEndpoint(host: Phase2DispatchHost, pid: number, req: Phase
       secondary: (req.flags & EndpointInstallFlag.SECONDARY) !== 0,
       cloexec: (req.flags & EndpointInstallFlag.CLOEXEC) !== 0,
       grant: { base: BigInt.asUintN(64, req.arg1), inheriting: BigInt.asUintN(64, req.arg2) },
+      ring: decodePipeRings(req.payload, 1)[0],
     },
     exact ? Number(BigInt.asUintN(32, req.arg0 >> 32n)) : undefined,
   );
@@ -191,10 +197,12 @@ function handleInstallEndpoint(host: Phase2DispatchHost, pid: number, req: Phase
 
 function handleInstallPipe(host: Phase2DispatchHost, pid: number, req: Phase2OpRequest): void {
   const proc = host.processTable.requireProcess(pid);
+  const rings = decodePipeRings(req.payload, 2);
   const [readFd, writeFd] = proc.fds.installPipe({
     cloexec: (req.flags & EndpointInstallFlag.CLOEXEC) !== 0,
     readBase: BigInt.asUintN(64, req.arg0),
     writeBase: BigInt.asUintN(64, req.arg1),
+    ...(rings.length === 2 ? { rings: [rings[0]!, rings[1]!] as const } : {}),
   });
   const length = encodePipeSlotDescriptions(
     proc.fds.describe(readFd),
@@ -204,24 +212,35 @@ function handleInstallPipe(host: Phase2DispatchHost, pid: number, req: Phase2OpR
   host.finishOk(BigInt(readFd) | (BigInt(writeFd) << 32n), length);
 }
 
-/** Close each listed slot that still holds its expected incarnation; skip the rest. */
+/**
+ * Close each listed slot that still holds its expected incarnation; skip the rest. The reply
+ * payload holds one verdict byte per entry: `ReplyFlagBit.RELEASE_HERE` when the lane releases
+ * that held entry's ring now.
+ */
 function handleCloseMany(host: Phase2DispatchHost, pid: number, req: Phase2OpRequest): void {
   const proc = host.processTable.requireProcess(pid);
   const slots = decodeSlotCloses(req.payload, Number(BigInt.asUintN(32, req.arg0)));
+  const verdicts = host.getPayloadView().subarray(0, slots.length);
+  verdicts.fill(0);
   let closed = 0;
   let failure: unknown;
   // Each slot closes on its own, as single closes do: one failure never strands the rest.
   for (let index = 0; index < slots.length; index++) {
     const slot = slots[index]!;
     try {
-      if (proc.fds.closeIfCurrent(slot.fd, expectedSlotIncarnation(slot.incarnation))) closed++;
+      let current = false;
+      const releaseHere = proc.fds.releasing(slot.held === true, () => {
+        current = proc.fds.closeIfCurrent(slot.fd, expectedSlotIncarnation(slot.incarnation));
+      });
+      if (current) closed++;
+      if (releaseHere) verdicts[index] = ReplyFlagBit.RELEASE_HERE;
     } catch (error) {
       failure ??= error;
     }
   }
   // The reply carries the first failure's errno.
   if (failure !== undefined) throw failure;
-  host.finishOk(BigInt(closed), 0);
+  host.finishOk(BigInt(closed), verdicts.byteLength);
 }
 
 function handleFcntlFd(host: Phase2DispatchHost, pid: number, req: Phase2OpRequest): void {

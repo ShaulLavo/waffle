@@ -4,6 +4,7 @@ import type { SeekWhence } from "./seek-whence.js";
 import { SyntheticKind, SyntheticName } from "./synthetic-names.js";
 import { isSyntheticFileName, type SyntheticFileName } from "./synthetic-files.js";
 import { SLOT_CLOSED, type SlotClosed } from "./slot-closed.js";
+import type { Readiness } from "./descriptors.js";
 export class FilesystemError extends Error {
   constructor(
     public errno: number,
@@ -404,6 +405,19 @@ export interface SlotGrantView {
 }
 
 /**
+ * The ring reference a pipe end holds: the pipe, by its stable id, and the process's ring of it
+ * (slot and incarnation) that the end reads or writes. A lane that installs a pipe end names it,
+ * so the kernel can serve the end to a lane that cannot map the ring and release the reference
+ * when the process's last slot of the end closes.
+ */
+export interface PipeRing {
+  readonly pipeId: string;
+  readonly pid: number;
+  readonly slot: number;
+  readonly incarnation: number;
+}
+
+/**
  * The kernel slot a stream without its own kernel handle is installed as: a pipe end, a terminal
  * endpoint or a device (`slotKind` is the fs kernel's `SlotKind`).
  */
@@ -413,6 +427,13 @@ export interface KernelEndpoint {
   readonly endpointId: number;
   /** A pipe's write end or a terminal pair's slave. */
   readonly secondary: boolean;
+  /** A pipe end's ring. */
+  readonly ring?: PipeRing;
+  /**
+   * The kernel holds `ring` for this end now: the end's own close no longer releases it, and the
+   * returned function does, once, when the kernel says the closing lane releases it.
+   */
+  holdRing?(): () => void;
 }
 
 /** A slot a table adopts: its binding and what the kernel says the slot holds. */
@@ -425,6 +446,17 @@ export interface AdoptedSlot {
   readonly append: boolean;
   /** The kernel serves the endpoint through a relay, never a direct mapping. */
   readonly relay: boolean;
+}
+
+/**
+ * Nonblocking transfers on an endpoint description this realm cannot map, which the kernel serves
+ * from the ring its installing lane handed over (`ENDPOINT_IO`). `descId` is the description's
+ * slot description id; results are byte counts or negative WASI errnos.
+ */
+export interface EndpointRelay {
+  tryRead(descId: number, chunks: readonly Uint8Array[]): number;
+  tryWrite(descId: number, chunks: readonly Uint8Array[]): number;
+  readiness(descId: number): Readiness;
 }
 
 /** Handle + kernel fd identity bound to one `DescriptorTable` entry. */
@@ -442,6 +474,8 @@ export interface KernelBinding {
  * kernel fd, so validation, I/O, path operations, locks, transfer, and close all act on one slot.
  */
 export interface DescriptorControl {
+  /** The kernel's transfers on endpoints this realm cannot map. */
+  readonly endpointRelay?: EndpointRelay;
   /** Inspect an open `FileHandle`, or `undefined` if unmanaged. */
   inspectHandle(handle: FileHandle): KernelBinding | undefined;
   /**
@@ -522,6 +556,7 @@ export interface DescriptorControl {
     readBase: bigint,
     writeBase: bigint,
     cloexec: boolean,
+    ends?: readonly [KernelEndpoint, KernelEndpoint],
   ): readonly [KernelBinding, KernelBinding] | number;
   /** Adopt an already-installed kernel fd into a fresh owned `FileHandle` (e.g. fork child mode). */
   adoptKernelFd?(kernelFd: number, nodeKind: FileStat["kind"]): KernelBinding;

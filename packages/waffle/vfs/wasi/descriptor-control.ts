@@ -4,6 +4,7 @@ import type {
   FileHandle,
   FileStat,
   KernelBinding,
+  KernelEndpoint,
   SlotCacheSnapshot,
   SlotGrantView,
 } from "../../core/filesystem.js";
@@ -29,6 +30,7 @@ import {
   reserveSlot,
   unpackGenerationStep,
 } from "../transport/slot-description.js";
+import { endpointRelayClient } from "./endpoint-relay-client.js";
 import { posixToWasiErrno } from "./errno-map.js";
 
 /** Node kind of an endpoint slot's handle; its stream serves I/O and stat, never this adapter. */
@@ -108,6 +110,40 @@ export interface VfsDescriptorControlHost {
   ): FileHandle;
   /** Re-point `handle`'s record at kernel fd `fd`, which `description` describes. */
   moveOpenHandle(handle: FileHandle, fd: number, description: SlotDescription): void;
+  /**
+   * The kernel holds the pipe-end ring of `handle`'s slot for this lane: a close of the handle that
+   * the kernel says releases it here runs `release`.
+   */
+  holdRing(handle: FileHandle, release: () => void): void;
+  /** The ring release `handle` holds, if any. */
+  ringHold(handle: FileHandle): (() => void) | undefined;
+}
+
+/**
+ * Tie `endpoint`'s ring to `binding`'s handle when the install handed it to the kernel: the
+ * reply marks the slot `relay` once the kernel holds the ring.
+ */
+function holdInstalledRing(
+  host: VfsDescriptorControlHost,
+  endpoint: KernelEndpoint | undefined,
+  description: SlotDescription,
+  binding: KernelBinding,
+): KernelBinding {
+  if (description.relay && endpoint?.ring !== undefined && endpoint.holdRing) {
+    host.holdRing(binding.handle, endpoint.holdRing());
+  }
+  return binding;
+}
+
+/** A copy of `source`'s handle names the same held ring. */
+function shareRingHold(
+  host: VfsDescriptorControlHost,
+  source: FileHandle,
+  binding: KernelBinding,
+): KernelBinding {
+  const hold = host.ringHold(source);
+  if (hold) host.holdRing(binding.handle, hold);
+  return binding;
 }
 
 function liveSnapshot(
@@ -150,6 +186,7 @@ export function createVfsDescriptorControl(
       description,
     );
   return {
+    endpointRelay: endpointRelayClient(client),
     inspectHandle: (handle) => {
       const info = host.inspectOpenHandle(handle);
       return info ? bindingFor(handle, info.fd, info.slotIncarnation, info.description) : undefined;
@@ -183,45 +220,53 @@ export function createVfsDescriptorControl(
           attenuateWasiBase: options?.attenuateWasiRights,
           minFd: options?.minFd,
         });
-        return described(description, src.nodeKind);
+        return shareRingHold(host, srcHandle, described(description, src.nodeKind));
       });
     },
     placeHandle: (srcHandle, target, options) => {
       const src = host.inspectOpenHandle(srcHandle);
       if (!src) return -EBADF;
       return slotCall(() => {
-        const description = dup2Slot(client, src.fd, target, {
+        const replacedHold =
+          options.replaced === undefined ? undefined : host.ringHold(options.replaced);
+        const { description, releaseReplaced } = dup2Slot(client, src.fd, target, {
           cloexec: options.cloexec,
           move: options.move,
           expectedSrcIncarnation: src.slotIncarnation,
+          replacedHeld: replacedHold !== undefined,
         });
+        if (releaseReplaced) replacedHold?.();
         // The replaced slot is gone: forget its record before a record names the new one.
         if (options.replaced !== undefined) host.discardOpenHandle(options.replaced);
-        if (!options.move) return described(description, src.nodeKind);
+        if (!options.move)
+          return shareRingHold(host, srcHandle, described(description, src.nodeKind));
         host.moveOpenHandle(srcHandle, target, description);
         return bindingFor(srcHandle, target, undefined, description);
       });
     },
     installEndpoint: (endpoint, grant, cloexec, targetFd) =>
-      slotCall(() =>
-        described(
-          installEndpointSlot(client, {
-            kind: endpoint.slotKind as SlotKindValue,
-            endpointId: endpoint.endpointId,
-            secondary: endpoint.secondary,
-            cloexec,
-            grant,
-            ...(targetFd === undefined ? {} : { targetFd }),
-          }),
-          ENDPOINT_NODE_KIND,
-        ),
-      ),
-    installPipe: (readBase, writeBase, cloexec) =>
       slotCall(() => {
-        const ends = installPipeSlots(client, readBase, writeBase, cloexec);
+        const description = installEndpointSlot(client, {
+          kind: endpoint.slotKind as SlotKindValue,
+          endpointId: endpoint.endpointId,
+          secondary: endpoint.secondary,
+          cloexec,
+          grant,
+          ...(targetFd === undefined ? {} : { targetFd }),
+          ...(endpoint.ring === undefined ? {} : { ring: endpoint.ring }),
+        });
+        const binding = described(description, ENDPOINT_NODE_KIND);
+        return holdInstalledRing(host, endpoint, description, binding);
+      }),
+    installPipe: (readBase, writeBase, cloexec, ends) =>
+      slotCall(() => {
+        const read = ends?.[0].ring;
+        const write = ends?.[1].ring;
+        const rings = read && write ? ([read, write] as const) : undefined;
+        const slots = installPipeSlots(client, readBase, writeBase, cloexec, rings);
         return [
-          described(ends[0], ENDPOINT_NODE_KIND),
-          described(ends[1], ENDPOINT_NODE_KIND),
+          holdInstalledRing(host, ends?.[0], slots[0], described(slots[0], ENDPOINT_NODE_KIND)),
+          holdInstalledRing(host, ends?.[1], slots[1], described(slots[1], ENDPOINT_NODE_KIND)),
         ] as const;
       }),
     slotOccupied: (fd) => {

@@ -1,11 +1,8 @@
-import { descriptorKernelFd } from "../../core/descriptors.js";
+import { descriptorKernelFd, type Stream } from "../../core/descriptors.js";
+import { installRelayedPipes } from "../../core/relayed-pipe.js";
 import type { VfsConnection } from "../../vfs/runtime-bridge.js";
 import { createKernelLane, type KernelLane } from "./kernel-lane.js";
-import {
-  relayLanePreview1,
-  RelayLaneOp,
-  type RelayLaneRequest,
-} from "./relay-lane-ops.js";
+import { relayLanePreview1, RelayLaneOp, type RelayLaneRequest } from "./relay-lane-ops.js";
 
 interface Start {
   readonly type: "start";
@@ -62,7 +59,7 @@ function run(target: KernelLane, request: RelayLaneRequest): unknown {
       };
     }
     case RelayLaneOp.READINESS:
-      return target.wasi.descriptors.get(request.fd)!.resource.readiness?.();
+      return (target.wasi.descriptors.get(request.fd)!.resource as Stream).readiness();
   }
 }
 
@@ -71,13 +68,10 @@ function run(target: KernelLane, request: RelayLaneRequest): unknown {
 self.onmessage = ({ data }: MessageEvent<Start | RelayLaneRequest>) => {
   try {
     if (data.type === "start") {
-      lane = createKernelLane(
-        { client: data.connection, dispose() {} },
-        relayLanePreview1(),
-        {
-          sibling: true,
-        },
-      );
+      lane = createKernelLane({ client: data.connection, dispose() {} }, relayLanePreview1(), {
+        sibling: true,
+      });
+      installRelayedPipes(lane.wasi.descriptors, new Int32Array(data.wake));
       postMessage({ result: true });
       return;
     }

@@ -1,10 +1,16 @@
 import { ENOTSUP } from "./control/errno.js";
-import type { AdoptedSlot } from "./filesystem.js";
+import type { AdoptedSlot, EndpointRelay } from "./filesystem.js";
 import { SlotKind } from "./slot-kind.js";
 import type { Stream } from "./descriptors.js";
 
-/** Builds the stream for an adopted slot of one kind, or `undefined` when it cannot here. */
-export type SlotMaterializer = (slot: AdoptedSlot) => Stream | undefined;
+/**
+ * Builds the stream for an adopted slot of one kind, or `undefined` when it cannot here. `relay`
+ * serves the slot's transfers when its endpoint lives in another realm and the kernel relays it.
+ */
+export type SlotMaterializer = (
+  slot: AdoptedSlot,
+  relay: EndpointRelay | undefined,
+) => Stream | undefined;
 
 const UNMAPPABLE_STREAM_KIND = {
   [SlotKind.PIPE]: "pipe",

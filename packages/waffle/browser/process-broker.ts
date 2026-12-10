@@ -235,6 +235,10 @@ export class BrowserProcessBroker {
       },
       onReleaseTtyTransfer: (transferId) => this.owners.releaseTtyTransfer(transferId),
     });
+    // Before any process lane attaches: every pipe end a process installs hands its ring over.
+    options.filesystem
+      .servePipeRings?.((id) => this.pipes.sharedHandle(id))
+      .catch((error: unknown) => this.report(error));
     void this.retirementGate.promise.catch(() => {});
     this.hostIdentity = snapshotHostIdentity(options.hostIdentity);
     this.descriptors = new DescriptorTransport(options, this.pipes, this.terminalOutputs);

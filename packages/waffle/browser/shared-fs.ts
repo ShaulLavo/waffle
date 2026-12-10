@@ -135,6 +135,8 @@ import {
 export { FilesystemStartupStopError };
 import { chmodOnHost } from "../vfs/worker/write-file-options.js";
 import { rootMachineId } from "../core/synthetic-files.js";
+import { sharedSpawnBacking } from "../proc/owner/backing.js";
+import type { PipeSharedHandle } from "../proc/pipes.js";
 
 export type { PathStat, StorageKind } from "../vfs/worker/shared-fs-helpers.js";
 
@@ -300,6 +302,12 @@ export class SharedFilesystem {
   /** Admitted host operations; `drain` joins them and sealing refuses new ones. */
   private readonly admitted = new Set<Promise<unknown>>();
   private readonly hostOps: HostPathWriteQueue;
+  /**
+   * The buffers of each pipe the kernel maps to relay or release a ring it holds, by pipe id. The
+   * page keeps them reachable, so their charges stay, until the kernel unmaps the pipe or its stop
+   * is proven; an unproven stop keeps this whole filesystem, and so them, reachable.
+   */
+  private readonly kernelPipes = new Map<string, readonly SharedArrayBuffer[]>();
   /**
    * Reserves each 68 KiB lane against the runtime's shared-memory ledger before it exists. The
    * reservation is held for as long as the page can reach the lane, so a retired lane that this
@@ -1589,6 +1597,7 @@ export class SharedFilesystem {
       if (charged.slotTable) charged.slotTable.pinned = undefined;
     }
     this.parks.releaseAll();
+    this.kernelPipes.clear();
     unprovenKernelStops.delete(this);
     this.kernelExited();
     this.exitDeadline.settled();
@@ -1906,6 +1915,29 @@ export class SharedFilesystem {
     return (
       this.lanes.get(laneId)?.pid ?? this.parks.pidFor(laneId) ?? this.siblingLanes.pidFor(laneId)
     );
+  }
+
+  /**
+   * Serve the pipes `resolve` names by id to the kernel: lanes then hand it the rings of the pipe
+   * ends they install, so a lane that cannot map a ring reaches it through the kernel and the
+   * process's last close of an end releases it whichever lane closes it.
+   */
+  servePipeRings(resolve: (pipeId: string) => PipeSharedHandle | undefined): Promise<void> {
+    return this.host.servePipeRings({
+      map: (pipeId) => {
+        const handle = this.kernelStopped ? undefined : resolve(pipeId);
+        if (handle) this.kernelPipes.set(pipeId, Array.from(sharedSpawnBacking(handle)));
+        return handle;
+      },
+      unmap: (pipeId) => {
+        this.kernelPipes.delete(pipeId);
+      },
+    });
+  }
+
+  /** Pipes the kernel maps now. */
+  get kernelPipeCount(): number {
+    return this.kernelPipes.size;
   }
 
   /** Trusted fs-kernel RPC surface for the Page-owned `KernelSocketRouter`. */
