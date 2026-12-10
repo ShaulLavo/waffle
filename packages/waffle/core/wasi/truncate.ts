@@ -20,9 +20,9 @@ import type { PathDir } from "./paths.js";
  * `truncate`: set the size of the file `path` names, following a final link, without opening it.
  * As Linux's `vfs_truncate`, a directory is EISDIR and any other non-regular file EINVAL, each
  * before the kernel's own checks: a read-only mount is EROFS, then write permission, then a size
- * above the largest file EFBIG. The name is looked up as an open looks it
- * up: descriptor and device names first, so `/dev/fd/N` names descriptor N's inode and
- * `/dev/null` is a device, then the filesystem.
+ * above the largest file EFBIG. The name is looked up as an open looks it up: descriptor and
+ * device names first, so `/dev/fd/N` names descriptor N's inode and `/dev/null` is a device, then
+ * the filesystem.
  */
 export function truncatePathIn(
   state: WasiState,
@@ -31,8 +31,8 @@ export function truncatePathIn(
   len: number,
   size: bigint,
 ): number {
-  // The guest's `off_t` arrives signed. As Linux's `do_sys_truncate`, a negative length is EINVAL
-  // before the name is looked up.
+  // The profile reads the u64 size as an `off_t`, so a size of 2^63 or more is negative here. As
+  // Linux's `do_sys_truncate`, that is EINVAL before the name is looked up.
   if (size < 0n) return EINVAL;
   const name = wasiReadPathname(state, ptr, len);
   const alias = resolveDescriptorPath(

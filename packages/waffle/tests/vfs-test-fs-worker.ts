@@ -28,6 +28,7 @@ type WorkerMsg =
       readonly slotTable?: SharedArrayBuffer;
       readonly ttyTable?: SharedArrayBuffer;
       readonly readOnlyBindAt?: string;
+      readonly uid: number;
       readonly cwd?: string;
       readonly park?: SharedArrayBuffer;
       readonly port: MessagePort;
@@ -128,7 +129,7 @@ function startInstance(msg: Extract<WorkerMsg, { type: "create-instance" }>): vo
     }
     const admitted = supervisor.registerExternalLane(msg.laneId, msg.sab);
     dispatcher.attachLane(admitted.view, msg.port, {
-      caller: { uid: 1000, gid: 1000, groups: [], contextKey: msg.context, umask: 0 },
+      caller: { uid: msg.uid, gid: msg.uid, groups: [], contextKey: msg.context, umask: 0 },
       ...(msg.slotTable ? { slotTable: msg.slotTable } : {}),
       ...(msg.park ? { park: msg.park } : {}),
     });

@@ -288,8 +288,9 @@ test("path_truncate sets a regular file's size and refuses a directory or FIFO b
   expect(g.truncate("file/", 0n)).toBe(ENOTDIR);
   expect(g.truncate("dangling", 0n)).toBe(ENOENT);
   expect(g.truncate("file", 1n << 62n)).toBe(EFBIG);
-  // A guest off_t arrives signed: a negative length is EINVAL before the name is looked up.
+  // A size of 2^63 or more is a negative off_t: EINVAL before the name is looked up.
   expect(g.truncate("file", 1n << 63n)).toBe(EINVAL);
+  expect(g.truncate("missing", (1n << 64n) - 1n)).toBe(EINVAL);
   expect(g.truncate("missing", -1n)).toBe(EINVAL);
   expect(g.fs.readFile("/file")?.length).toBe(3);
 });
@@ -315,6 +316,15 @@ test("path_truncate leaves an oversize length to the kernel: EROFS, then EACCES,
   expect(g.truncate("file", 1n << 62n)).toBe(EFBIG);
   expect(g.fs.readFile("/file")?.length).toBe(1);
   expect(g.fs.readFile("/readonly")?.length).toBe(3);
+});
+
+test("root passes the permission check but not a read-only mount or the size limit", () => {
+  const g = guest({ readOnlyBindAt: "/ro", uid: 0 });
+  g.fs.writeFile("/readonly", "abc", 0o444);
+  expect(g.truncate("ro/readonly", 1n << 62n)).toBe(EROFS);
+  expect(g.truncate("readonly", 1n << 62n)).toBe(EFBIG);
+  expect(g.truncate("readonly", 1n)).toBe(SUCCESS);
+  expect(g.fs.readFile("/readonly")?.length).toBe(1);
 });
 
 test("path_truncate reaches a descriptor's inode through /dev/fd and /proc/self/fd", () => {

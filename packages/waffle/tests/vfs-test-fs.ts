@@ -22,6 +22,7 @@ import { VfsWasiFileSystem, type VfsWasiFileSystemOptions } from "../vfs/wasi/ad
 import type { StagedSuccessor } from "../browser/process-broker/contracts.js";
 
 const utf8Encoder = new TextEncoder();
+const DEFAULT_UID = 1000;
 
 // Guest fixtures replace the global constructor while the shared filesystem starts lazily.
 const NativeWorker = globalThis.Worker;
@@ -138,9 +139,12 @@ export class TestVfs extends VfsWasiFileSystem {
       readonly ttyTable?: SharedArrayBuffer;
       /** Also mount the root read-only at this path, a second view of the same files. */
       readonly readOnlyBindAt?: string;
+      /** The caller's uid and gid; 1000, the root directory's owner, by default. */
+      readonly uid?: number;
     } = {},
   ) {
     const instanceId = nextInstanceId++;
+    const uid = options.uid ?? DEFAULT_UID;
     const laneId = instanceId;
     const context = instanceId;
     const sab = new SharedArrayBuffer(LANE_TOTAL_BYTES);
@@ -159,6 +163,7 @@ export class TestVfs extends VfsWasiFileSystem {
         slotTable,
         ...(options.ttyTable ? { ttyTable: options.ttyTable } : {}),
         ...(options.readOnlyBindAt ? { readOnlyBindAt: options.readOnlyBindAt } : {}),
+        uid,
         port: channel.port1,
       },
       [channel.port1],
@@ -169,7 +174,7 @@ export class TestVfs extends VfsWasiFileSystem {
       slotTable,
       doorbellPort: channel.port2,
       ownerEpoch: 1,
-      caller: { uid: 1000, gid: 1000, groups: [], contextKey: context, umask: 0 },
+      caller: { uid, gid: uid, groups: [], contextKey: context, umask: 0 },
     });
     super(client, options);
     this.instanceId = instanceId;

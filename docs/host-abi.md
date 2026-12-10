@@ -1975,7 +1975,7 @@ runtime_fs.path_open_mode(dirfd: u32, dirflags: u32, path_ptr: u32, path_len: u3
   rights_base: u64, rights_inheriting: u64, fdflags: u32, mode: u32, fd_ptr: u32) -> errno
 runtime_fs.path_create_directory_mode(dirfd: u32, path_ptr: u32, path_len: u32, mode: u32) -> errno
 runtime_fs.path_mkfifo(dirfd: u32, path_ptr: u32, path_len: u32, mode: u32) -> errno
-runtime_fs.path_truncate(dirfd: u32, path_ptr: u32, path_len: u32, size: i64) -> errno
+runtime_fs.path_truncate(dirfd: u32, path_ptr: u32, path_len: u32, size: u64) -> errno
 runtime_fs.fd_filestat_ext(fd: u32, buf_ptr: u32, buf_len: u32) -> errno
 runtime_fs.path_filestat_ext(dirfd: u32, lookupflags: u32, path_ptr: u32, path_len: u32,
   buf_ptr: u32, buf_len: u32) -> errno
@@ -2030,15 +2030,15 @@ files, directories and links only.
 
 `path_truncate` is POSIX `truncate`: it sets the size of the file a relative pathname from `dirfd`
 names, following a final symbolic link, without opening it. `dirfd` must hold
-`RIGHT_PATH_FILESTAT_SET_SIZE`. `size` is the caller's signed `off_t`, and as Linux's
-`do_sys_truncate` a negative size fails `EINVAL` before the name is looked up. As Linux's
-`vfs_truncate`, a directory fails `EISDIR` and any other non-regular file `EINVAL`. The kernel
-then decides the rest in Linux's order: a read-only mount fails `EROFS`, a missing write
-permission `EACCES`, and a size above the largest file `EFBIG`. The name is looked up as an open looks it up, descriptor and
-device names first: `/dev/fd/N`, `/proc/self/fd/N` and `/dev/stdin`, `/dev/stdout` and
-`/dev/stderr` name the inode behind descriptor N, checked against that inode's permission rather
-than the descriptor's access mode; `/dev/null` and a terminal fail `EINVAL`, and a synthetic
-`/etc` file `EACCES`. No descriptor is taken or closed, so the caller's record locks stay and a
+`RIGHT_PATH_FILESTAT_SET_SIZE`. A size of 2^63 or more, a negative `off_t`, fails `EINVAL` before
+the name is looked up, as in Linux's `do_sys_truncate`; wasi-libc's `truncate` already refuses a
+negative length. As Linux's `vfs_truncate`, a directory fails `EISDIR` and any other non-regular
+file `EINVAL`. The kernel then decides the rest in Linux's order: a read-only mount fails
+`EROFS`, a missing write permission `EACCES`, and a size above the largest file `EFBIG`. The name
+is looked up as an open looks it up, descriptor and device names first: `/dev/fd/N`,
+`/proc/self/fd/N` and `/dev/stdin`, `/dev/stdout` and `/dev/stderr` name the inode behind
+descriptor N, checked against that inode's permission rather than the descriptor's access mode;
+`/dev/null` and a terminal fail `EINVAL`, and a synthetic `/etc` file `EACCES`. No descriptor is taken or closed, so the caller's record locks stay and a
 full descriptor table does not refuse it.
 
 Preview 1's own `path_open` and `path_create_directory` request `0600` for files and `0700` for
