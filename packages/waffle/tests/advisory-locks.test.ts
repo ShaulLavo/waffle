@@ -1293,7 +1293,19 @@ async function createKernelHarness() {
     for (const client of clients) client.close();
     supervisor.terminateOwner("test cleanup");
   };
-  return { processTable, dispatcher, spawnLane, cleanup };
+  /**
+   * Stage `child` as `parent`'s exec successor the way a fork child's exec does
+   * (`proc/owner/spawn.ts`): same task, `FD_CLOEXEC` descriptors dropped.
+   */
+  const stageExec = (parent: number, child: number) =>
+    processTable.stageContext({
+      parentContext: parent,
+      childContext: child,
+      sameTask: true,
+      dropCloexec: true,
+      port: 0,
+    });
+  return { processTable, dispatcher, spawnLane, stageExec, cleanup };
 }
 
 async function errnoOf(action: Promise<unknown>): Promise<number> {
@@ -1323,10 +1335,13 @@ test("POSIX record locks survive exec for inherited descriptors, release for CLO
 
     // Exec: stage the successor without the FD_CLOEXEC descriptors, attach it, retire the predecessor.
     const predecessorKey = h.processTable.requireProcess(110).contextKey;
-    h.processTable.stageExecSuccessor(110, 111);
+    await h.stageExec(110, 111);
     const successor = h.spawnLane(111);
     h.processTable.publishProcess(111);
     await h.processTable.retireContextByKey(predecessorKey);
+    // The successor holds the inherited descriptor and not the CLOEXEC one.
+    expect(await errnoOf(successor.fstat(cloexecFd))).toBe(Errno.EBADF);
+    expect(await errnoOf(successor.fstat(keepFd))).toBe(0);
 
     // The CLOEXEC descriptor's POSIX lock was released; the inherited descriptor's lock SURVIVED.
     expect(await errnoOf(rival.fcntlLock(rivalCloexecFd, write))).toBe(0);
@@ -1378,15 +1393,15 @@ test("I5 & I14: staged exec successor shares taskPid lock ownership across conte
     await predecessor.fcntlLock(cloexecFd, writeLock);
 
     // Pre-commit rollback of a staged successor must drop zero taskPid locks on the predecessor.
-    const aborted = h.processTable.stageExecSuccessor(410, 411);
-    await h.processTable.retireContextByKey(aborted.contextKey);
+    const aborted = await h.stageExec(410, 411);
+    await h.processTable.retireContextByKey(aborted.childContextKey);
     expect(await errnoOf(rival.fcntlLock(rivalKeepFd, writeLock))).toBe(Errno.EAGAIN);
     expect(await errnoOf(rival.fcntlLock(rivalCloexecFd, writeLock))).toBe(Errno.EAGAIN);
 
     // Commit path: stage successor context 412 sharing taskPid=410, attach its lane, publish, and retire predecessor 410.
     const prevContextKey = h.processTable.requireProcess(410).contextKey;
-    const committed = h.processTable.stageExecSuccessor(410, 412);
-    expect(committed.taskPid).toBe(taskPid);
+    await h.stageExec(410, 412);
+    expect(h.processTable.requireProcess(412).taskPid).toBe(taskPid);
     const successor = h.spawnLane(412);
     h.processTable.publishProcess(412);
     await h.processTable.retireContextByKey(prevContextKey);
