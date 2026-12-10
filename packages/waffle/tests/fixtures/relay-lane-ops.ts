@@ -1,3 +1,7 @@
+import { ProcessError } from "../../core/control/errors.js";
+import type { DescriptorTable } from "../../core/descriptors.js";
+import { runTtyIoctl } from "../../proc/abi/tty.js";
+import { ttyIoctlOutputLength } from "../../proc/tty/table.js";
 import { guestModule } from "./publication-wasm.js";
 
 /** What a relay test asks the lane on the other thread to do. */
@@ -26,6 +30,10 @@ export const RelayLaneOp = {
   TELL: "tell",
   /** `fd_filestat_get`: the errno, the file type and the size. */
   FILESTAT: "filestat",
+  /** `fd_fdstat_get`: the errno and the file type, which tells a terminal (`isatty`). */
+  FDSTAT: "fdstat",
+  /** A terminal ioctl `request` with `payload` as its input: the result and any output bytes. */
+  IOCTL: "ioctl",
 } as const;
 export type RelayLaneOpName = (typeof RelayLaneOp)[keyof typeof RelayLaneOp];
 
@@ -64,6 +72,22 @@ export interface RelayLaneRequest {
   readonly slot?: RelaySlotRef;
   readonly offset?: bigint;
   readonly whence?: number;
+  /** An `IOCTL`'s request number. */
+  readonly request?: number;
+  /** An `IOCTL`'s input bytes. */
+  readonly payload?: Uint8Array;
+}
+
+/** What an `IOCTL` returned: the result, and the request's output bytes when it has any. */
+export interface IoctlResult {
+  readonly result: number;
+  readonly output: Uint8Array;
+}
+
+/** What an `FDSTAT` returned. */
+export interface FdstatResult {
+  readonly errno: number;
+  readonly filetype: number;
 }
 
 /** What a `SEEK` or `TELL` returned. */
@@ -111,6 +135,7 @@ export function relayLanePreview1(): WebAssembly.Module {
     { name: "fd_seek", parameters: ["i32", "i64", "i32", "i32"] },
     { name: "fd_tell", parameters: ["i32", "i32"] },
     { name: "fd_filestat_get", parameters: ["i32", "i32"] },
+    { name: "fd_fdstat_get", parameters: ["i32", "i32"] },
     {
       name: "path_open",
       parameters: ["i32", "i32", "i32", "i32", "i32", "i64", "i64", "i32", "i32"],
@@ -123,6 +148,9 @@ const OFFSET_OUT = 1536;
 const FILESTAT_OUT = 1600;
 const FILESTAT_FILETYPE = 16;
 const FILESTAT_SIZE = 32;
+const FDSTAT_OUT = 1664;
+/** Where an ioctl's argument is staged, past the other scratch. */
+const IOCTL_ARG = 2048;
 
 /** The lane calls a relay test makes on either thread. */
 interface CallingLane {
@@ -158,4 +186,43 @@ export function filestatLane(lane: CallingLane, fd: number): FilestatResult {
     filetype: errno === 0 ? view.getUint8(FILESTAT_OUT + FILESTAT_FILETYPE) : 0,
     size: errno === 0 ? view.getBigUint64(FILESTAT_OUT + FILESTAT_SIZE, true) : 0n,
   };
+}
+
+/** `fd_fdstat_get` on `lane`. */
+export function fdstatLane(lane: CallingLane, fd: number): FdstatResult {
+  const errno = lane.call("fd_fdstat_get", fd, FDSTAT_OUT);
+  const filetype = errno === 0 ? new DataView(lane.memory.buffer).getUint8(FDSTAT_OUT) : 0;
+  return { errno, filetype };
+}
+
+/** A terminal ioctl on `lane`'s descriptor `fd`, through the guest ABI's own dispatch. */
+export function ioctlLane(
+  lane: CallingLane,
+  descriptors: DescriptorTable,
+  fd: number,
+  request: number,
+  payload: Uint8Array = new Uint8Array(0),
+): IoctlResult {
+  const span = (ptr: number, length: number) => new Uint8Array(lane.memory.buffer, ptr, length);
+  span(IOCTL_ARG, payload.byteLength).set(payload);
+  let result: number;
+  try {
+    result = runTtyIoctl(
+      {
+        pid: 1,
+        descriptors,
+        span,
+        view: (ptr, length) => new DataView(lane.memory.buffer, ptr, length),
+      },
+      fd,
+      request,
+      IOCTL_ARG,
+    );
+  } catch (error) {
+    // The guest ABI answers a refused ioctl with its errno.
+    if (!(error instanceof ProcessError)) throw error;
+    result = -error.errno;
+  }
+  const outLength = result === 0 ? ttyIoctlOutputLength(request) : 0;
+  return { result, output: span(IOCTL_ARG, outLength).slice() };
 }
