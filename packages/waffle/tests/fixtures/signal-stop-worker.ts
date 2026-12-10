@@ -149,7 +149,13 @@ function stubTestFs(
   fs.retain = (handle: number) => handle;
   fs.release = () => {};
   if (!ttySlave) return;
-  fs.resolve = () => ({ parent: 1, name: "pts", node: 2 });
+  fs.resolve = () => ({
+    parent: 1,
+    name: "pts",
+    node: 2,
+    trailingSlash: false,
+    terminalDot: false,
+  });
   fs.stat = (handle: number) =>
     handle === 2
       ? {
