@@ -86,7 +86,7 @@ function makedev(major: number, minor: number): bigint {
 }
 
 /** The number each Waffle character device reports in `st_rdev`, as Linux numbers it. */
-export const DeviceNumber = {
+export const DeviceNumber = objectFreeze({
   NULL: makedev(DeviceMajor.MEM, 3),
   ZERO: makedev(DeviceMajor.MEM, 5),
   FULL: makedev(DeviceMajor.MEM, 7),
@@ -96,7 +96,7 @@ export const DeviceNumber = {
   /** A terminal with no pseudo-terminal behind it, such as the page's own stdio. */
   CONSOLE: makedev(DeviceMajor.TTY_ALT, 1),
   PTMX: makedev(DeviceMajor.TTY_ALT, 2),
-} as const;
+});
 
 /** `/dev/pts/N`'s device number. */
 export function ptsDeviceNumber(index: number): bigint {

@@ -69,6 +69,7 @@ import { truncatePathIn } from "./wasi/truncate.js";
 import { type GuestWatchReadiness } from "./guest-watch.js";
 import { isCanonicalPath, pathByteLength, writePathBytes } from "./path-bytes.js";
 import { DeviceEndpoint } from "./slot-kind.js";
+import { SyntheticName } from "./synthetic-names.js";
 import {
   createNullDevice,
   readVirtualFileBytes,
@@ -834,7 +835,7 @@ export class Wasi {
     } else if (resource.kind === NodeKinds.TERMINAL) {
       node = resource.stat?.() ?? null;
       streamRdev = DeviceNumber.CONSOLE;
-    } else if (resource.kind === NodeKinds.DEVICE) {
+    } else if (resource.kind === NodeKinds.DEVICE && resource.device === SyntheticName.NULL) {
       streamRdev = DeviceNumber.NULL;
     }
     encode(this.filestatWriter(), ptr, node, streamType, streamRdev);

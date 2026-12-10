@@ -306,6 +306,22 @@ test("the extended filestat reports each character device's Linux number, so std
   expect(rdev(harness.pathExt("file").stat)).toBeUndefined();
 });
 
+test("an opened /dev/zero reports 1:5 through its descriptor", () => {
+  const fs = new TestVfs({ ttyTable: allocateTtyTable() });
+  cleanup.push(() => fs.close());
+  const host = createPathOpenHost(fs);
+  cleanup.push(() => host.wasi.descriptors.dispose());
+  installLibcProfile(host.wasi);
+  const instance = new WebAssembly.Instance(extModule, host.wasi.imports(extModule));
+  const opened = host.openRaw(3, "dev/zero");
+  expect(opened.errno).toBe(0);
+  cleanup.push(() => void host.close(opened.fd));
+  expect(guestFunction(instance, "fd_filestat_ext")(opened.fd, STAT, EXT_BYTES)).toBe(0);
+  const view = new DataView(host.memory.buffer);
+  expect(view.getUint32(STAT + 64, true) & FILESTAT_EXT_RDEV).toBe(FILESTAT_EXT_RDEV);
+  expect(view.getBigUint64(STAT + 88, true)).toBe(0x105n);
+});
+
 test("runtime_fs.path_access validates descriptors, arguments, modes, and ancestor search", () => {
   const fs = new TestVfs();
   cleanup.push(() => fs.close());
