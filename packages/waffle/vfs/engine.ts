@@ -14,7 +14,8 @@ import {
   buildSharedOfdState,
   computeEntryVersionForDir,
   createIntermediateDirectory,
-  createSocketInodeInParent,
+  createSpecialInodeInParent,
+  type SpecialNodeKind,
   validateResolvedSocketTarget,
   type SocketNodeIdentity,
   decrementCoveredCount,
@@ -688,20 +689,46 @@ export class VfsEngine {
       : this.unconfinedPolicy(this.requireRootMount(), caller, true, cwd);
   }
 
-  /** Create a real `"socket"` inode at `rawPath` for AF_UNIX `bind()` (throws EADDRINUSE if exists). */
-  async createSocketNode(
+  /**
+   * Create a real `"socket"` inode at `rawPath` for AF_UNIX `bind()` (throws EADDRINUSE if exists).
+   * Scope binds ask 0600 under umask (docs/unix-sockets.md); POSIX AF_UNIX bind asks 0777.
+   */
+  createSocketNode(
     rawPath: Uint8Array,
     caller: CallerContext = ROOT_CALLER,
     cwd?: RetainedDirRef,
     confined = false,
     requestedMode = 0o600,
   ): Promise<SocketNodeIdentity> {
+    return this.createSpecialNode(NodeKinds.SOCKET, rawPath, caller, cwd, confined, requestedMode);
+  }
+
+  /** Create a FIFO inode at `rawPath` for POSIX `mkfifo` (throws EEXIST if the entry exists). */
+  createFifoNode(
+    rawPath: Uint8Array,
+    caller: CallerContext,
+    cwd: RetainedDirRef | undefined,
+    confined: boolean,
+    requestedMode: number,
+  ): Promise<SocketNodeIdentity> {
+    return this.createSpecialNode(NodeKinds.FIFO, rawPath, caller, cwd, confined, requestedMode);
+  }
+
+  private createSpecialNode(
+    kind: SpecialNodeKind,
+    rawPath: Uint8Array,
+    caller: CallerContext,
+    cwd: RetainedDirRef | undefined,
+    confined: boolean,
+    requestedMode: number,
+  ): Promise<SocketNodeIdentity> {
     return this.runSerializedMutation(async () => {
       const res = await this.resolveParentAndLeaf(
         rawPath,
         this.socketPolicy(caller, cwd, confined),
       );
-      return createSocketInodeInParent(
+      return createSpecialInodeInParent(
+        kind,
         res.mount,
         res.parent,
         res.leaf,

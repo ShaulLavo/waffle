@@ -91,6 +91,36 @@ export function resolvePathDir(
   return { entry, handle: entry.resource.handle };
 }
 
+const TRAILING_SLASHES = /\/+$/;
+
+/** `name` without its trailing slashes ("" for "/"), or undefined when it does not end in one. */
+function withoutTrailingSlashes(name: string): string | undefined {
+  return name.endsWith("/") ? name.replace(TRAILING_SLASHES, "") : undefined;
+}
+
+/**
+ * The target of a call that creates the final component of `name` (mkdir, mkfifo, symlink, the
+ * new name of link), from its lookup `resolved`. As Linux's `filename_create` reports it, an
+ * existing final entry is EEXIST. When `name` ends in '/', the lookup follows a final symlink and
+ * needs a directory, so it can fail (ENOTDIR, ELOOP, or ENOENT or EACCES past a link) or find
+ * nothing for an entry that exists; the bare name is looked up again without following. An error
+ * naming a parent stays, because that second lookup walks the same parents.
+ */
+export function createTarget(
+  state: WasiState,
+  handle: FileHandle,
+  name: string,
+  resolved: ResolvedPath | number,
+): ResolvedPath | number {
+  if (typeof resolved !== "number" && resolved.node !== undefined) return EEXIST;
+  const bare = withoutTrailingSlashes(name);
+  if (bare === undefined) return resolved;
+  if (bare === "") return EEXIST;
+  const found = resolvePath(state.opts.fs, handle, bare, false, wasiRooted(state));
+  if (typeof found === "number") return found;
+  return found.node === undefined ? resolved : EEXIST;
+}
+
 /** A WASI directory descriptor a path operation runs relative to, with the handle it resolves from. */
 export type PathDir = Exclude<ReturnType<typeof resolvePathDir>, number>;
 
@@ -471,8 +501,8 @@ function setModeIn(
   if (typeof resolved === "number") return resolved;
   const handle = resolved.node;
   if (handle === undefined) return ENOENT;
-  const { kind } = fs.stat(handle);
-  if (kind !== NodeKinds.FILE && kind !== NodeKinds.DIRECTORY) return ENOTSUP;
+  // As on Linux, only a symlink, reached with AT_SYMLINK_NOFOLLOW, keeps its mode.
+  if (fs.stat(handle).kind === NodeKinds.SYMLINK) return ENOTSUP;
   return fs.setMode?.(handle, mode >>> 0) ?? ENOTSUP;
 }
 

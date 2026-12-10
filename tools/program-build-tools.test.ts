@@ -213,6 +213,7 @@ test("opting into sockets appends waffle-sockets.o to cLinkFlags and rustflags",
 for (const object of [
   "waffle-process.o",
   "waffle-locks.o",
+  "waffle-continuation-fork.o",
   "waffle-fork.o",
   "waffle-sockets.o",
   "libsetjmp.a",

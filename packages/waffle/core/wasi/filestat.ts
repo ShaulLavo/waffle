@@ -32,7 +32,11 @@ export class DataViewFilestatWriter implements FilestatWriter {
   }
 }
 
+/** Preview 1 `UNKNOWN`: the type a FIFO reports, since Preview 1 has none for it. */
+const FT_UNKNOWN = 0;
+
 function filetype(node: FileStat): number {
+  if (node.kind === NodeKinds.FIFO) return FT_UNKNOWN;
   if (node.kind === NodeKinds.DIRECTORY) return 3;
   if (node.kind === NodeKinds.SYMLINK) return 7;
   if (node.kind === NodeKinds.SOCKET) return 6;

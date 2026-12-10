@@ -160,13 +160,12 @@ function reopenInode(
   if (stat.kind === NodeKinds.SOCKET) return -60;
   if (deniesAccess(fs, sourceHandle, base)) return -2;
   if (oflags & 2) return -54;
-  const handle = fs.reopen(sourceHandle, {
-    ...retainIntent(base, fdflags, (oflags & 8) !== 0),
-    grant,
-  });
+  // Linux ignores O_TRUNC on anything but a regular file, such as a FIFO.
+  const truncate = (oflags & 8) !== 0 && stat.kind === NodeKinds.FILE;
+  const handle = fs.reopen(sourceHandle, { ...retainIntent(base, fdflags, truncate), grant });
   let owned = false;
   try {
-    if (oflags & 8) {
+    if (truncate) {
       const error = fs.resize(handle, 0, true);
       if (error) return -error;
     }
@@ -201,8 +200,9 @@ export function openInode(
   // A filesystem create already decided access, including the creator's right to any new mode.
   if (!opened && deniesAccess(fs, handle, base)) return -2;
   if (oflags & 2 && kind !== NodeKinds.DIRECTORY) return -54;
-  if (oflags & 8) {
-    if (kind === NodeKinds.DIRECTORY) return -31;
+  if (oflags & 8 && kind === NodeKinds.DIRECTORY) return -31;
+  // Linux ignores O_TRUNC on anything but a regular file, such as a FIFO.
+  if (oflags & 8 && stat.kind === NodeKinds.FILE) {
     const error = fs.resize(handle, 0, true);
     if (error) return -error;
   }

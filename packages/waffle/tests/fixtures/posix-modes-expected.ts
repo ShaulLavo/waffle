@@ -1,6 +1,6 @@
 /**
- * Output of `tests/fixtures/posix-modes-guest.c` under umask 022. The first four cases print the
- * same lines natively on Linux; `principal` and `spawn-umask` are Waffle's own.
+ * Output of `tests/fixtures/posix-modes-guest.c` under umask 022. The portable cases print the
+ * same lines natively on Linux; `stat-blocks`, `principal` and `spawn-umask` are Waffle's own.
  */
 export const portablePosixModeCases = {
   chmod: [
@@ -85,6 +85,56 @@ export const portablePosixModeCases = {
     "chdir-missing -1 ENOENT",
     "getcwd-tiny 1 ERANGE",
   ],
+  fifo: [
+    "mkfifo-0666-umask-022 0644 fifo=1",
+    "mkfifo-lstat fifo=1 regular=0",
+    "mkfifo-d_type fifo=1",
+    "mkfifoat-0666-umask-077 0600 fifo=1",
+    "mknod-fifo-0640 0640 fifo=1",
+    "mknodat-fifo-0600 0600 fifo=1",
+    "chmod-fifo 0600 fifo=1",
+    "mkfifo-existing-fifo -1 EEXIST",
+    "mkfifo-existing-file -1 EEXIST",
+    "mkfifo-dangling-link -1 EEXIST",
+    "mkfifo-missing-parent -1 ENOENT",
+    "mkfifo-trailing-slash -1 ENOENT",
+    "mkfifo-under-file -1 ENOTDIR",
+    "mknod-char -1 EPERM",
+    "mknod-block -1 EPERM",
+    "mknod-regular 0640 regular=1 size=0",
+    "open-fifo-creat-excl -1 EEXIST",
+    "open-fifo-directory -1 ENOTDIR",
+    "fifo-after-refusals 0600 fifo=1",
+    "mkfifo-unwritable-dir -1 EACCES",
+    "mkfifo-unwritable-existing -1 EEXIST",
+    "unlink-fifo gone=1",
+  ],
+  "create-slash": [
+    "mkdir-file-slash -1 EEXIST",
+    "mkdir-fifo-slash -1 EEXIST",
+    "mkdir-dir-slash -1 EEXIST",
+    "mkdir-dangling-slash -1 EEXIST",
+    "mkfifo-file-slash -1 EEXIST",
+    "mkfifo-fifo-slash -1 EEXIST",
+    "mkfifo-dangling-slash -1 EEXIST",
+    "symlink-file-slash -1 EEXIST",
+    "symlink-dir-slash -1 EEXIST",
+    "link-file-slash -1 EEXIST",
+    "mkdir-loop-slash -1 EEXIST",
+    "mkfifo-loop-slash -1 EEXIST",
+    "symlink-loop-slash -1 EEXIST",
+    "mkdir-deep-slash -1 EEXIST",
+    "mkfifo-deep-slash -1 EEXIST",
+    "link-deep-slash -1 EEXIST",
+    "mkdir-blocked-slash -1 EEXIST",
+    "mkfifo-blocked-slash -1 EEXIST",
+    "mkfifo-under-nosearch -1 EACCES",
+    "mkdir-under-nosearch-slash -1 EACCES",
+    "mkfifo-new-slash -1 ENOENT",
+    "mkdir-new-slash 0 ok",
+    "mkdir-under-file-slash -1 ENOTDIR",
+    "stat-file-slash -1 ENOTDIR",
+  ],
 } as const;
 
 const waffleOnlyPosixModeCases = {
@@ -115,6 +165,17 @@ const waffleOnlyPosixModeCases = {
     "failed-exec 1",
     "after-failed-exec umask=0037 created=0640",
   ],
+  "fifo-open": [
+    "open-read -1 ENOTSUP",
+    "open-read-nonblock -1 ENOTSUP",
+    "open-write-trunc -1 ENOTSUP",
+    "open-creat -1 ENOTSUP",
+    "open-creat-excl -1 EEXIST",
+    "open-directory -1 ENOTDIR",
+    "truncate -1 ENOTSUP",
+    "fifo-unchanged 0644 fifo=1",
+    "fifo-size 0",
+  ],
 } as const;
 
 /** The `plain` case of the program built without Waffle's libc profile, on a stock host. */
@@ -128,6 +189,7 @@ export const plainPosixModeLines = [
   "plain-mkstemp 1",
   "plain-mkdtemp 1",
   "plain-uid 1000",
+  "plain-mkfifo -1 ENOSYS",
 ] as const;
 
 export type PosixModeCase =
