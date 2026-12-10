@@ -15,9 +15,9 @@ applied to each direction of the client-to-relay hop.
 
 | Loss | Path | p99 | Arrive > 20 ms late | Lost |
 | --- | --- | --- | --- | --- |
-| 1% | UDP over WebSocket | 93 ms | 8% | 0% |
+| 1% | UDP over WebSocket (Bun client) | 93 ms | 8% | 0% |
 | 1% | plain UDP | 40 ms | 0% | 2% |
-| 5% | UDP over WebSocket | 157–170 ms | over 40% | 0% |
+| 5% | UDP over WebSocket (Bun client) | 170 ms | 42% | 0% |
 | 5% | plain UDP | 40 ms | 0% | 10% |
 | 5% | TCP over one WebTransport stream (Chromium) | 260 ms | 55% | 0% |
 
@@ -33,10 +33,12 @@ lost datagram costs it one retransmit.
 
 - Carry the payload in WebTransport datagrams on the page's existing session. Keep association
   open, refusal and close on an ordered stream next to it.
-- A QUIC datagram fits in one packet, about 1,150–1,200 B of payload. Larger datagrams and browsers
-  without WebTransport keep the WebSocket route. A single association can use both.
+- A QUIC datagram must fit in one packet: about 1,150–1,200 B of payload at QUIC's minimum packet
+  size, more on a larger path MTU. Read the session's `maxDatagramSize` at runtime rather than
+  hard-coding it. Larger datagrams go on the association's own ordered stream, so one association
+  never spans two connections. Browsers without WebTransport keep the WebSocket route.
 - Admission, leases, rate limits and teardown stay as ADR 008 defines them. Only the carrier
-  changes.
-- Gate: add `conformance/bench/udp.ts` with a round-trip probe and a `tc netem` loss harness on the
-  relay port. The new path passes when its p99 at 1% loss is within 2 ms of plain UDP, for payloads
+  changes. ADR 008 lists WebTransport datagrams as out of scope, so building this amends it.
+- Gate: add `packages/waffle-relay/conformance/bench/udp.ts` with a round-trip probe, and a
+  `tc netem` loss harness on the relay port next to `packages/waffle-relay/conformance/lab/`. The new path passes when its p99 at 1% loss is within 2 ms of plain UDP, for payloads
   up to the datagram limit.
