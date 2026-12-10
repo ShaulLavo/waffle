@@ -467,14 +467,9 @@ impl<'a> Builder<'_, 'a> {
         admission.reject(rule, detail, Some(self.function), offset);
     }
 
-    fn finish(
-        mut self,
-        locals: Vec<ValType>,
-        declared: Vec<(u32, ValType)>,
-        results: Vec<ValType>,
-        admission: &mut Admission,
-        budget: &mut SolveBudget,
-    ) -> FunctionIr<'a> {
+    /// Rejects constructs that hold a site but cannot be routed or would carry a reference
+    /// across it.
+    fn reject_unroutable(&self, admission: &mut Admission) {
         for (site, offset) in self.sites.iter().zip(&self.site_offsets) {
             if site.beneath.iter().any(|ty| admit::is_reference(*ty)) {
                 let detail = String::from("reference value beneath a site's arguments");
@@ -499,52 +494,59 @@ impl<'a> Builder<'_, 'a> {
                 self.reject(admission, Rule::Unroutable, detail, node.offset);
             }
         }
+    }
+
+    /// Rejects a reference local live across a site, or any reference local when liveness was
+    /// not solved.
+    fn reject_live_references(
+        &self,
+        live: Option<&[Vec<u64>]>,
+        locals: &[ValType],
+        admission: &mut Admission,
+    ) {
+        let Some(sets) = live else {
+            if locals.iter().any(|ty| admit::is_reference(*ty)) {
+                let detail =
+                    String::from("reference local in a function too large to solve liveness for");
+                let offset = self.site_offsets.first().copied().unwrap_or(0);
+                self.reject(admission, Rule::ReferenceLiveAcrossSite, detail, offset);
+            }
+            return;
+        };
+        for (set, offset) in sets.iter().zip(&self.site_offsets) {
+            let reference = locals.iter().enumerate().find(|(index, ty)| {
+                admit::is_reference(**ty) && liveness::contains(set, *index as u32)
+            });
+            if let Some((index, ty)) = reference {
+                let detail = format!("{ty} local {index} live across a site");
+                self.reject(admission, Rule::ReferenceLiveAcrossSite, detail, *offset);
+            }
+        }
+    }
+
+    fn finish(
+        mut self,
+        locals: Vec<ValType>,
+        declared: Vec<(u32, ValType)>,
+        results: Vec<ValType>,
+        admission: &mut Admission,
+        budget: &mut SolveBudget,
+    ) -> FunctionIr<'a> {
+        self.reject_unroutable(admission);
         self.number_sites();
         let live = core::mem::replace(&mut self.cfg, CfgBuilder::new(0)).solve(budget);
+        self.reject_live_references(live.as_deref(), &locals, admission);
         let all_live = live.is_none();
-        let words = locals.len().div_ceil(64);
-        let mut union = vec![0u64; words];
-        match &live {
-            Some(sets) => {
-                for (set, offset) in sets.iter().zip(&self.site_offsets) {
-                    let reference = locals.iter().enumerate().find(|(index, ty)| {
-                        admit::is_reference(**ty) && liveness::contains(set, *index as u32)
-                    });
-                    if let Some((index, ty)) = reference {
-                        let detail = format!("{ty} local {index} live across a site");
-                        self.reject(admission, Rule::ReferenceLiveAcrossSite, detail, *offset);
-                    }
-                    for (word, live) in union.iter_mut().zip(set) {
-                        *word |= live;
-                    }
-                }
-            }
-            None => union.fill(u64::MAX),
-        }
-        if all_live && locals.iter().any(|ty| admit::is_reference(*ty)) {
-            let detail =
-                String::from("reference local in a function too large to solve liveness for");
-            let offset = self.site_offsets.first().copied().unwrap_or(0);
-            self.reject(admission, Rule::ReferenceLiveAcrossSite, detail, offset);
-        }
-        let kept = |set: &[u64], index: u32| {
-            liveness::contains(set, index) && !admit::is_reference(locals[index as usize])
+        // A site saves its live non-reference locals; without liveness, every one of them.
+        let kept = |set: Option<&[u64]>| -> Vec<u32> {
+            (0..locals.len() as u32)
+                .filter(|index| set.is_none_or(|set| liveness::contains(set, *index)))
+                .filter(|index| !admit::is_reference(locals[*index as usize]))
+                .collect()
         };
         let site_live = match &live {
-            Some(sets) => sets
-                .iter()
-                .map(|set| {
-                    (0..locals.len() as u32)
-                        .filter(|index| kept(set, *index))
-                        .collect()
-                })
-                .collect(),
-            None => vec![
-                (0..locals.len() as u32)
-                    .filter(|index| kept(&union, *index))
-                    .collect();
-                self.sites.len()
-            ],
+            Some(sets) => sets.iter().map(|set| kept(Some(set))).collect(),
+            None => vec![kept(None); self.sites.len()],
         };
         FunctionIr {
             ops: self.ops,

@@ -610,23 +610,11 @@ impl Emitter<'_, '_> {
                 }
                 continue;
             }
-            let data = &self.ir.nodes[node as usize];
-            let Some(&current) = data.arms[arm as usize].items.get(item) else {
-                stack.pop();
-                if (arm as usize) + 1 < data.arms.len() {
-                    self.ins(Instruction::Else);
-                    stack.push((node, arm + 1, 0, false));
-                    continue;
-                }
-                if self.copy {
-                    self.implicit_else(node);
-                }
-                if node != 0 {
-                    self.close();
-                    if self.copy {
-                        self.catch_guard(node);
-                    }
-                }
+            let Some(&current) = self.ir.nodes[node as usize].arms[arm as usize]
+                .items
+                .get(item)
+            else {
+                self.end_arm(&mut stack, node, arm);
                 continue;
             };
             if let Some(top) = stack.last_mut() {
@@ -635,19 +623,50 @@ impl Emitter<'_, '_> {
             match current {
                 Item::Op(op) => self.operator(op, &stack),
                 Item::Site(site) => self.site(site)?,
-                Item::Node(child) => {
-                    if is_target(self.ir, &self.plan.merged, current) {
-                        if self.copy {
-                            self.before_target(child);
-                        } else {
-                            self.copy_outer(child);
-                        }
-                    }
-                    self.open_node(child, &stack)?;
-                    stack.push((child, 0, 0, false));
-                }
+                Item::Node(child) => self.enter_node(&mut stack, current, child)?,
             }
         }
+        Ok(())
+    }
+
+    /// The end of an arm: the next arm's `else`, or else the node's end, with a copy's implicit
+    /// `else` and catch guard.
+    fn end_arm(&mut self, stack: &mut Vec<(u32, u32, usize, bool)>, node: u32, arm: u32) {
+        stack.pop();
+        if (arm as usize) + 1 < self.ir.nodes[node as usize].arms.len() {
+            self.ins(Instruction::Else);
+            stack.push((node, arm + 1, 0, false));
+            return;
+        }
+        if self.copy {
+            self.implicit_else(node);
+        }
+        if node == 0 {
+            return;
+        }
+        self.close();
+        if self.copy {
+            self.catch_guard(node);
+        }
+    }
+
+    /// A child node. Before a construct that holds a site, a copy spills its operands and closes
+    /// its route block, and the normal body copies the values beneath it to temporaries.
+    fn enter_node(
+        &mut self,
+        stack: &mut Vec<(u32, u32, usize, bool)>,
+        item: Item,
+        child: u32,
+    ) -> Result<(), RuntimeError> {
+        if is_target(self.ir, &self.plan.merged, item) {
+            if self.copy {
+                self.before_target(child);
+            } else {
+                self.copy_outer(child);
+            }
+        }
+        self.open_node(child, stack)?;
+        stack.push((child, 0, 0, false));
         Ok(())
     }
 
