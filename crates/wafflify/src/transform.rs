@@ -307,6 +307,14 @@ struct Code {
     stats: TransformStats,
 }
 
+/// A pass bug while emitting one function's code, worded like admission's rejections.
+fn emit_error(module: &Module<'_>, function: u32, error: RuntimeError) -> TransformError {
+    let Some(name) = module.name(function) else {
+        return TransformError::Output(format!("in function {function}: {error:?}"));
+    };
+    TransformError::Output(format!("in function {function} `{name}`: {error:?}"))
+}
+
 fn emit_code(
     module: &mut Module<'_>,
     closure: &Closure,
@@ -346,9 +354,8 @@ fn emit_code(
         )?;
         allocations = returned;
         let emitted = if admission.is_admitted() {
-            emit::function(&ir, shared, remap, copies, copies.ordinal[&function]).map_err(
-                |error| TransformError::Output(format!("function {function}: {error:?}")),
-            )?
+            emit::function(&ir, shared, remap, copies, copies.ordinal[&function])
+                .map_err(|error| emit_error(module, function, error))?
         } else {
             None
         };

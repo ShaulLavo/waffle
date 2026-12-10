@@ -146,7 +146,7 @@ fn report(args: &ReportArgs) -> Result<Value, String> {
 /// the only leaf the transform takes, and the module is admitted; its error when it refuses the
 /// module.
 fn report_transform(bytes: &[u8], analysis: &Analysis) -> Value {
-    if !is_suspend_leaf(analysis) || !analysis.rejections.is_empty() {
+    if !analysis.leaf_is_suspend() || !analysis.rejections.is_empty() {
         return Value::Null;
     }
     let options = TransformOptions::default();
@@ -154,14 +154,6 @@ fn report_transform(bytes: &[u8], analysis: &Analysis) -> Value {
         Ok(transformed) => stats_json(&transformed.stats, &options),
         Err(error) => json!({ "error": error.to_string() }),
     }
-}
-
-fn is_suspend_leaf(analysis: &Analysis) -> bool {
-    let Some(leaf) = &analysis.leaf else {
-        return false;
-    };
-    let suspend = format!("{}.{}", abi::INTRINSIC_MODULE, abi::SUSPEND_IMPORT);
-    leaf.function < analysis.imported_functions && leaf.name == suspend
 }
 
 fn transform(args: &TransformArgs) -> Result<Value, String> {
