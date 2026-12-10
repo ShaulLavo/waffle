@@ -32,9 +32,10 @@ export class ServedPipes {
   }
 
   /**
-   * A pipe never leaves the root it was first attached for. A pipe attached with no root, such
-   * as one a refused descriptor's cleanup attached, belongs to none, and a gone installer's root
-   * is unknown.
+   * Whether the pipe was attached for another root than `rootPid`. The check covers each map the
+   * kernel asks for, not each description: descriptions that name a pipe the kernel already maps
+   * share that mapping. A pipe attached with no root, such as one a refused descriptor's cleanup
+   * attached, belongs to none, and a gone installer's root is unknown.
    */
   #foreign(pipeId: string, rootPid: number | undefined): boolean {
     const attached = this.pipes.rootOf(pipeId);

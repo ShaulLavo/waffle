@@ -128,7 +128,10 @@ kernel asks the page for that mapping the first time it needs it and drops it on
 uses the pipe. A pipe a guest creates in its Worker reaches the page as a notice on its image's
 attachment port, which the image counts before the lane installs an end, so the kernel's request
 can arrive first. The request names the fs context that installed the end, and the page waits for
-the notice by the rule a cursor request follows (below). A pipe whose notice can no longer arrive
+the notice by the rule a cursor request follows (below). The page serves a pipe only to an
+installer of the root it was attached for. It checks each map the kernel asks for, and the
+kernel's ends that name a pipe it already maps share that mapping. A refused map is not kept, so
+the next end that names the pipe asks again. A pipe whose notice can no longer arrive
 is answered with nothing: a transfer through it fails with `ENOTSUP`, and a release it needed is
 reported. The process's last close of an end, from any lane, releases the reference: the
 closing lane releases it itself when it installed the end and no operation is still using it, and
@@ -174,10 +177,23 @@ processes posted, including one whose lane was killed before installing it.
 The root's stdio under the default launcher are its page terminal destinations, and their kernel
 slots name the destination. Another lane writes them through its own terminal output buffer,
 which the page delivers to the same destination in the order the writes happened, and reads stdin
-as end of file, as the first lane does. A host stream with no destination, such as a stream an embedder passes as a Worker's stdio
-(`WorkerExecutor.stdio`) or the `Wasi` callback terminal, is a callback in the Worker that made it:
-I/O on it from another Worker fails with `ENOTSUP`, and so does I/O on a terminal endpoint another
-Worker holds. Exec and spawn refuse a relayed synthetic file or terminal with `ENOTSUP`.
+as end of file, as the first lane does. A host stream with no destination, such as a stream an
+embedder passes as a Worker's stdio (`WorkerExecutor.stdio`) or the `Wasi` callback terminal, is a
+callback in the Worker that made it: I/O on it from another Worker fails with `ENOTSUP`.
+
+A pseudoterminal endpoint belongs to the process owner, which keeps its holds per process epoch
+rather than per lane. The lane that installs one hands the kernel the epoch's hold. Another lane of
+the process reaches the endpoint through its own image's owner request area, which the owner
+serves only while the epoch holds it, so reads, writes, polls, `isatty` and ioctls such as termios
+and window size behave as in the lane that opened it, and `fstat` of one opened through `/dev/tty`
+names that device. A blocked read ends when the process does. A thread other than the main one
+takes no catchable signal: its blocked read keeps waiting through one, which stays pending for the
+main thread, and only a fatal signal, a stop or a continue reaches its wait. A handled continue
+wakes it to wait again rather than failing it with `EINTR`. The process's last slot of the endpoint decides when the hold goes. The lane that closes
+that slot releases it when it installed it; otherwise, or when that lane goes before reading its
+close reply, the kernel tells the page, which hands the release to the owner. The epoch's end
+releases every hold it kept, so a release that arrives after it does nothing. An exec moves the
+holds of the endpoints it carries to its successor. Exec and spawn refuse a relayed synthetic file or terminal with `ENOTSUP`.
 
 If the kernel cannot release a reference it holds, because the page no longer serves the pipe or
 the relay failed to load, the page reports it as a runtime error. A lost filesystem kernel ends

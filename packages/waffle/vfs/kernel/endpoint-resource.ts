@@ -13,7 +13,7 @@ import { Errno, VfsErrnoError } from "../errno.js";
 import type { SlotGrant } from "./grant.js";
 import type { CanonicalOfdResource } from "./ofd.js";
 import { OfdResourceKind } from "./ofd-resource-kind.js";
-import type { PipeRingBinding } from "./pipe-ring-holds.js";
+import type { PipeRingBinding, TerminalBinding } from "./endpoint-holds.js";
 import { SlotKind, type SlotKindValue } from "./slot-table.js";
 
 /**
@@ -27,10 +27,17 @@ export interface EndpointSlotRequest {
   readonly endpointId: number;
   /** A pipe's write end or a terminal pair's slave. */
   readonly secondary: boolean;
+  /** A terminal opened through `/dev/tty`. */
+  readonly viaCtty?: boolean;
   readonly cloexec: boolean;
   readonly grant: SlotGrant;
   /** A pipe end's ring, which the table holds for the installing lane when it can. */
   readonly ring?: PipeRingBinding;
+  /**
+   * A terminal endpoint whose hold the installing lane hands the table, which holds it when it can:
+   * the process's last slot of it then decides when the process owner's hold goes.
+   */
+  readonly terminal?: TerminalBinding;
   /** A synthetic file's shared cursor, by the id its installing lane published it under. */
   readonly cursor?: SharedCursorBinding;
 }
@@ -121,7 +128,15 @@ export function pipeEndResource(pipeId: number, direction: PipeDirection): Canon
   };
 }
 
+/** Refuses `/dev/tty` on anything but a terminal pair's slave, as spawn validation does. */
+function checkViaCtty(request: EndpointSlotRequest): void {
+  if (!request.viaCtty) return;
+  if (request.kind === SlotKind.TTY && request.secondary) return;
+  throw new VfsErrnoError(Errno.EINVAL, "Only a terminal slave is opened through /dev/tty");
+}
+
 export function endpointResource(request: EndpointSlotRequest): CanonicalOfdResource {
+  checkViaCtty(request);
   switch (request.kind) {
     case SlotKind.PIPE:
       if (request.endpointId !== 0) {
@@ -136,6 +151,7 @@ export function endpointResource(request: EndpointSlotRequest): CanonicalOfdReso
         kind: OfdResourceKind.TTY,
         endpointId: requireEndpointId(request.endpointId),
         role: request.secondary ? "slave" : "master",
+        ...(request.viaCtty ? { viaCtty: true } : {}),
       };
     case SlotKind.DEVICE:
       return deviceResource(request.endpointId, request.cursor);

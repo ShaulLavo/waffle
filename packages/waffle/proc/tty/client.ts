@@ -16,6 +16,7 @@ import {
 } from "../intrinsics.ts";
 import {
   isJobStopped,
+  processKillPending,
   publishSignal,
   SIGNAL_BLOCKED,
   SignalDisposition,
@@ -63,8 +64,24 @@ export function workerProcessTtyTable(transport: WorkerProcessTransport): Shared
   return buffer;
 }
 
+/**
+ * Which signals end a blocked terminal wait on a lane, fixed when the lane's transport is built.
+ */
+export const TtySignalClaim = {
+  /** The process's main thread: a pending catchable signal interrupts the wait with `EINTR`. */
+  MAIN: "main",
+  /**
+   * Another thread of the process, which takes no catchable signal: only process-wide work (a
+   * kill, a stop and its continue, an exec's quiesce) ends or parks the wait, and a pending
+   * catchable signal stays for the main thread.
+   */
+  PROCESS_WIDE: "process-wide",
+} as const;
+export type TtySignalClaim = (typeof TtySignalClaim)[keyof typeof TtySignalClaim];
+
 export interface OwnerTtyLaneContext {
   readonly owner: WorkerProcessOwner;
+  readonly signalClaim: TtySignalClaim;
   readonly lane: TtyRequestLane;
   readonly admission: ControlCells;
   readonly generation: number;
@@ -104,11 +121,17 @@ function resolveSignals(signals: OwnerTtyLaneContext["signals"]): SignalTranspor
   return typeof signals === "function" ? signals() : signals;
 }
 
+/** Whether a signal this lane observes interrupts its wait (`OwnerTtyLaneContext.signalClaim`). */
+function interruptPending(ctx: OwnerTtyLaneContext, signals: SignalTransport): boolean {
+  if (ctx.signalClaim === TtySignalClaim.MAIN) return signalPending(signals);
+  return processKillPending(signals);
+}
+
 function parkAndCheckInterrupt(ctx: OwnerTtyLaneContext): void {
   ctx.checkAlive();
   ctx.parkIfStopped?.();
   ctx.checkAlive();
-  if (signalPending(resolveSignals(ctx.signals)))
+  if (interruptPending(ctx, resolveSignals(ctx.signals)))
     throw new ProcessError(EINTR, "TTY operation interrupted");
 }
 
@@ -122,7 +145,7 @@ function pollInterruptibleCancel(
     if (stopOutcome === "cancelled") return "retry";
     return stopOutcome;
   }
-  if (!signalPending(activeSignals)) return undefined;
+  if (!interruptPending(ctx, activeSignals)) return undefined;
   const sigOutcome = tryCancelRequest(ctx.lane, id, false);
   if (sigOutcome === "cancelled") return "eintr";
   return sigOutcome;
@@ -261,6 +284,7 @@ export function bindWorkerTtyTransport(
   wake: Int32Array,
   getSignals: () => SignalTransport,
   checkAlive: () => void,
+  signalClaim: TtySignalClaim,
   allocateShared?: (bytes: number) => SharedArrayBuffer,
   parkIfStopped?: () => void,
   physicalSignals?: SignalTransport,
@@ -275,6 +299,7 @@ export function bindWorkerTtyTransport(
         throw new ProcessError(ProcessErrno.NOTSUP, "process has no process owner");
       return {
         owner,
+        signalClaim,
         lane,
         admission,
         generation: transport.generation,

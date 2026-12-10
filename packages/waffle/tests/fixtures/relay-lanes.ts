@@ -16,6 +16,7 @@ import { RIGHT_FD_READ, RIGHT_FD_WRITE, RIGHT_POLL_FD_READWRITE } from "../../co
 import { PipeController } from "../../proc/pipes.js";
 import type { VfsConnection, VfsIdentity } from "../../vfs/runtime-bridge.js";
 import { createKernelLane, type KernelLane } from "./kernel-lane.js";
+import type { TtyLaneArea } from "./tty-lane-transport.js";
 import {
   RELAY_CONTROL_BYTES,
   relayLanePreview1,
@@ -139,6 +140,8 @@ export interface RelayLanes {
   readonly cursorInstallers: number[];
   /** Cursors whose descriptions the kernel said are gone, in order. */
   readonly releasedCursors: string[];
+  /** Terminal holds the kernel retired, as `[endpointId, installer]`, in order. */
+  readonly releasedTerminals: [number, number][];
   /**
    * Hold lane A's pipe notices and cursor posts back from the page, as notices still in flight on
    * the image's attachment port are. `deliver` hands them to the page; `lose` drops them, as an
@@ -156,6 +159,14 @@ interface HeldNotices {
   lose(): void;
 }
 
+/** What the lanes' process has beyond its descriptors. */
+export interface RelayLaneOptions {
+  /** Lane B's image's owner request area, when the process holds terminals (`tty-lanes.ts`). */
+  readonly tty?: TtyLaneArea;
+  /** The page's handling of a terminal hold the kernel retired, after it is recorded. */
+  readonly terminalReleased?: (endpointId: number, installer: number) => void;
+}
+
 /** Start lane B in `worker` on `connection`, and run each operation in order. */
 async function startRemoteLane(
   worker: Worker,
@@ -163,6 +174,7 @@ async function startRemoteLane(
   wake: Int32Array,
   control: Int32Array,
   terminal: TerminalOutputConnection,
+  tty: TtyLaneArea | undefined,
 ): Promise<RemoteLane> {
   let queue: Promise<unknown> = Promise.resolve();
   const answer = () =>
@@ -176,7 +188,7 @@ async function startRemoteLane(
     });
   const ready = answer();
   worker.postMessage(
-    { type: "start", connection, wake: wake.buffer, control: control.buffer, terminal },
+    { type: "start", connection, wake: wake.buffer, control: control.buffer, terminal, tty },
     [connection.port],
   );
   await ready;
@@ -193,7 +205,10 @@ async function startRemoteLane(
   };
 }
 
-export async function withRelayLanes(run: (lanes: RelayLanes) => Promise<void>): Promise<void> {
+export async function withRelayLanes(
+  run: (lanes: RelayLanes) => Promise<void>,
+  options: RelayLaneOptions = {},
+): Promise<void> {
   const sharedFs = new SharedFilesystem({ storage: "memory" });
   const wake = new Int32Array(new SharedArrayBuffer(4));
   const control = new Int32Array(new SharedArrayBuffer(RELAY_CONTROL_BYTES));
@@ -223,6 +238,7 @@ export async function withRelayLanes(run: (lanes: RelayLanes) => Promise<void>):
   const cursorRequests: string[] = [];
   const cursorInstallers: number[] = [];
   const releasedCursors: string[] = [];
+  const releasedTerminals: [number, number][] = [];
   let a: KernelLane | undefined;
   let worker: Worker | undefined;
   try {
@@ -230,8 +246,14 @@ export async function withRelayLanes(run: (lanes: RelayLanes) => Promise<void>):
     // The page serves the pipes whose notices arrived, and the cursors lanes posted, to the kernel,
     // through the process broker's server.
     const ledger = new KernelMappedPipes(new MappedDirectories(), () => ROOT_DIRECTORY);
-    const server = kernelEndpointServer({ pipes, cursors }, ledger, (error) =>
-      faults.push(error as Error),
+    const server = kernelEndpointServer(
+      { pipes, cursors },
+      ledger,
+      (endpointId, installer) => {
+        releasedTerminals.push([endpointId, installer]);
+        options.terminalReleased?.(endpointId, installer);
+      },
+      (error) => faults.push(error as Error),
     );
     await sharedFs.serveKernelEndpoints({
       map: (id, installer) => {
@@ -253,6 +275,7 @@ export async function withRelayLanes(run: (lanes: RelayLanes) => Promise<void>):
         releasedCursors.push(id);
         server.cursorReleased(id);
       },
+      terminalReleased: (endpointId, installer) => server.terminalReleased(endpointId, installer),
     });
     const identity = sharedFs.createIdentity();
     a = createKernelLane(
@@ -297,6 +320,7 @@ export async function withRelayLanes(run: (lanes: RelayLanes) => Promise<void>):
       wake,
       control,
       terminal.open().connection,
+      options.tty,
     );
     const first = a;
     const pipe = (options: PipeOptions = {}, lane = first): RelayPipe => {
@@ -337,6 +361,7 @@ export async function withRelayLanes(run: (lanes: RelayLanes) => Promise<void>):
       cursorRequests,
       cursorInstallers,
       releasedCursors,
+      releasedTerminals,
       holdNotices,
       terminal,
       pipe,

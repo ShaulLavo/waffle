@@ -454,6 +454,7 @@ test("FORK_EXEC exactDescriptors unifies onto S1c exact-table staging, cwdContex
 
     const ttyCaller = {
       imageKey: env.image.key,
+      holder: env.image.key,
       pid: env.image.handle.pid,
       logicalPid: env.image.handle.pid,
       pgid: env.image.handle.pid,

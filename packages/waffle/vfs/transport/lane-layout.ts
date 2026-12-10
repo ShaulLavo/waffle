@@ -430,6 +430,14 @@ export const EndpointInstallFlag = objectFreeze({
   SECONDARY: 0x20,
   /** Install at the fd in `arg0`'s high 32 bits, replacing any slot there. */
   EXACT_FD: 0x40,
+  /**
+   * A terminal endpoint whose hold the installing lane hands the kernel: the process's last slot of
+   * it then decides when the hold goes, released by the closing lane (`ReplyFlagBit.RELEASE_HERE`)
+   * or by the kernel through the page.
+   */
+  HELD: 0x80,
+  /** A terminal opened through `/dev/tty`: the slot's description keeps that identity. */
+  VIA_CTTY: 0x100,
 } as const);
 
 /**

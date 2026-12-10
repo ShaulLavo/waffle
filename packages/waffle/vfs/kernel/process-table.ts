@@ -24,7 +24,7 @@ import {
   type LastRefDrop,
   OfdResourceKind,
 } from "./ofd.js";
-import type { PipeRingHooks } from "./pipe-ring-holds.js";
+import type { EndpointHoldHooks } from "./endpoint-holds.js";
 import type { PinWordRegistry, SharedSlotTableWriter } from "./slot-table.js";
 import {
   applyGuestCloseFrom,
@@ -101,8 +101,8 @@ export interface KernelProcessTableOptions {
   readonly onLastRef?: (drop: LastRefDrop) => void;
   readonly onContextInherited?: (sourceContext: number, childContext: number) => void;
   readonly onContextRetired?: (context: number) => void;
-  /** Hold the pipe-end rings lanes hand over (`PipeRingHolds`). */
-  readonly pipeRings?: PipeRingHooks;
+  /** Hold the endpoints lanes hand over (`EndpointHolds`). */
+  readonly endpointHolds?: EndpointHoldHooks;
 }
 
 /** Ordered `posix_spawn` file action applied to a staged successor context (I6). */
@@ -269,7 +269,7 @@ export class KernelProcessTable {
     | ((sourceContext: number, childContext: number) => void)
     | undefined;
   private readonly onContextRetired: ((context: number) => void) | undefined;
-  private readonly pipeRings: PipeRingHooks | undefined;
+  private readonly endpointHolds: EndpointHoldHooks | undefined;
   private nextIncarnation = 1n;
   private nextGeneration = 1n;
 
@@ -280,7 +280,7 @@ export class KernelProcessTable {
     this.pinRegistry = options?.pinRegistry;
     this.onLastFdClosed = options?.onLastFdClosed;
     this.onLastRef = options?.onLastRef;
-    this.pipeRings = options?.pipeRings;
+    this.endpointHolds = options?.endpointHolds;
     this.onContextInherited = options?.onContextInherited;
     this.onContextRetired = options?.onContextRetired;
   }
@@ -354,7 +354,7 @@ export class KernelProcessTable {
           pinRegistry: options.pinRegistry ?? this.pinRegistry,
           onLastFdClosed: options.onLastFdClosed ?? this.onLastFdClosed,
           onLastRef: options.onLastRef ?? this.onLastRef,
-          pipeRings: this.pipeRings,
+          endpointHolds: this.endpointHolds,
         }),
       threadCancels: new Map(),
       alive: true,

@@ -1,3 +1,5 @@
+import { ELOOP, ENXIO } from "../control/errno.js";
+import { unfollowedLinkErrno } from "../control/unfollowed-link.js";
 import { type Descriptor } from "../descriptors.js";
 import { createNullDevice, createSyntheticFile } from "../devices.js";
 import { descriptorFlagError, FDFLAG_NONBLOCK } from "../fd-flags.js";
@@ -36,7 +38,6 @@ import {
   EFAULT,
   EINVAL,
   EISDIR,
-  ELOOP,
   ENOBUFS,
   ENOENT,
   ENOSYS,
@@ -666,6 +667,8 @@ function openCooperativePath(
     if (result === undefined) return ENOTSUP;
     if (expectedAlias !== null) {
       if (result.kind !== "alias" || result.logical !== expectedAlias) return ENOTCAPABLE;
+      // The descriptor name is a symbolic link on Linux; see openVirtualAlias.
+      if (!follow) return unfollowedLinkError(oflags);
       state.memory.view().setUint32(out + 4, result.logical, true);
       state.memory.view().setUint32(out, 1, true);
       return SUCCESS;
@@ -754,6 +757,8 @@ function openVirtualAlias(
   // The name links to an open file, so as on Linux O_EXCL finds it there, and O_CREAT opens it
   // without creating anything. The reopen itself takes neither flag.
   if (oflags & O_CREAT && oflags & O_EXCL) return EEXIST;
+  // On Linux the name is a symbolic link, so an open that does not follow it finds the link.
+  if (!follow) return unfollowedLinkError(oflags);
   if (source.resource.kind === NodeKinds.DIRECTORY && refusesDirectory(oflags, write))
     return EISDIR;
   if (fdOut + 4 > state.memory.bytes().length) return EFAULT;
@@ -953,7 +958,16 @@ function refusesDirectory(oflags: number, write: boolean): boolean {
   return write || (oflags & O_CREAT) !== 0;
 }
 
+/** The WASI numbering of the errnos {@link unfollowedLinkErrno} chooses between. */
+const UNFOLLOWED_LINK_ERRNOS = { ENOTDIR, ELOOP } as const;
+
+/** The WASI errno an open reports for a final symbolic link it does not follow. */
+function unfollowedLinkError(oflags: number): number {
+  return unfollowedLinkErrno((oflags & O_DIRECTORY) !== 0, UNFOLLOWED_LINK_ERRNOS);
+}
+
 /** The error for opening what the lookup found (or did not find), if the open cannot proceed. */
+
 function refusedOpen(
   path: ResolvedPath,
   stat: FileStat | undefined,
@@ -964,8 +978,8 @@ function refusedOpen(
     return !(oflags & O_CREAT) || path.trailingSlash ? ENOENT : undefined;
   }
   if (stat.kind === NodeKinds.DIRECTORY && refusesDirectory(oflags, write)) return EISDIR;
-  if (stat.kind === NodeKinds.SYMLINK) return ELOOP;
-  if (stat.kind === NodeKinds.SOCKET) return 60;
+  if (stat.kind === NodeKinds.SYMLINK) return unfollowedLinkError(oflags);
+  if (stat.kind === NodeKinds.SOCKET) return ENXIO;
   return undefined;
 }
 

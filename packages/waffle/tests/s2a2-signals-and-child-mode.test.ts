@@ -41,7 +41,7 @@ import {
   signalPending,
   snapshotForkExecSignals,
 } from "../proc/signals.js";
-import { bindWorkerTtyTransport } from "../proc/tty/client.js";
+import { bindWorkerTtyTransport, TtySignalClaim } from "../proc/tty/client.js";
 import {
   decodeTtyEndpointReply,
   encodeOwnerTtyIoctl,
@@ -1673,6 +1673,7 @@ test("S2a-2 R2-P2 #3: background child TTY writes and termios mutations honor ch
       captureState.wake,
       () => signalView.signals,
       () => {},
+      TtySignalClaim.MAIN,
     );
     const encodeClientWrite = (bytes: Uint8Array): Uint8Array => {
       ttyClient.write(slave.endpointId, bytes, false);
@@ -1739,6 +1740,7 @@ test("S2a-2 R2-P2 #3: background child TTY writes and termios mutations honor ch
     const drained = ttys.read(
       {
         imageKey: 2,
+        holder: 2,
         pid: env.root.pid,
         logicalPid: env.root.pid,
         pgid: env.root.pid,

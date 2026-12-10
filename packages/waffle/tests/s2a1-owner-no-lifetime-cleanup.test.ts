@@ -139,6 +139,7 @@ test("Gate 4 (P1): owner-backed no-lifetime spawns retire pipe registry enrollme
   // same-session child inherits it in Turn C (`root.ttys.onSpawnProcess`).
   const rootCaller = {
     imageKey: ownerImageKey,
+    holder: ownerImageKey,
     pid: root.pid,
     logicalPid: root.pid,
     pgid: root.pid,
