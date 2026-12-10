@@ -146,7 +146,6 @@ function lockGuestModule() {
 function makeWasi(client: VfsRuntimeClient) {
   const memory = new WebAssembly.Memory({ initial: 4 });
   const wasi = new Wasi({
-    pid: client.connection.pid,
     args: ["lock-guest"],
     env: {},
     fs: client,
@@ -1100,7 +1099,7 @@ describe("runtime_fs advisory locks over the VFS WASI adapter", () => {
       const thread1Connection = f.filesystem.connectSibling(leaderIdentity);
       const thread1 = await f.spawnWorker(thread1Connection);
       const thread2 = await f.spawnWorker(f.filesystem.connectSibling(leaderIdentity));
-      expect(thread1.identity.pid).toBe(leader.identity.pid);
+      expect(thread1.identity.contextKey).toBe(leader.identity.contextKey);
 
       const leaderFd = await leader.open("lock.dat");
       const t1Fd = await thread1.open("lock.dat");
@@ -1192,7 +1191,7 @@ async function createKernelHarness() {
     pid: number,
     options?: { readonly taskPid?: number; readonly slotTable?: SharedArrayBuffer },
   ): VfsGuestClient => {
-    const caller: CallerContext = { pid, uid: 0, gid: 0, umask: 0o022 };
+    const caller: CallerContext = { contextKey: pid, uid: 0, gid: 0, umask: 0o022 };
     if (options?.taskPid !== undefined && !processTable.getProcess(pid)) {
       processTable.createProcess({
         context: pid,

@@ -432,3 +432,19 @@ Then compare the `opfs-memory` and `indexeddb` W5 samples in the `VFS_EVIDENCE` 
 find which page still holds the workspace when `runOwnership` disposes `pages[3]` after
 `handoffPages`, or which one `takeoverPages` leaves behind, and record the owner and generation of
 each page at that dispose.
+
+### Follow-up: one representation for a filesystem context key, 2026-12-10
+
+Status: Approved follow-up. Found in the review of PR 1274, which named every context key
+`contextKey` and left its representation alone. A context is one value stored two ways: the
+`number` drawn from the identity counter (`contextKey` on `VfsIdentity` and `CallerContext`,
+`context` on the kernel record) and a `bigint` built from it with `BigInt(context)`
+(`contextKey` on `KernelProcessState`, `EnterForkChildResult`, fork resume, `ProcessContextRef`
+and the socket router). The counter is Int32 and `assertUnusedContext` stops reuse, so the bigint
+carries nothing the number does not, and `{ context } | { contextKey }` unions in
+`ExecutableCwdContext` and the owner's kernel retire target are two spellings of one record.
+
+Next step: a single `ContextKey` number type named `contextKey` everywhere. Delete the bigint
+field from those records, collapse each union to `{ contextKey }`, and widen to `bigint` only
+where a lane word encodes or decodes it (`arg0`, the retired child's key). That removes the
+`context` and `contextKey` naming split with the second representation.

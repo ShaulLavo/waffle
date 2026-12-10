@@ -8,7 +8,7 @@ import { ROOT_CALLER, type CallerContext, type OpenOptions } from "../vfs/types.
 // FIFO creation in the filesystem kernel, before FIFO open exists: mkfifo makes a FIFO inode, and
 // every open of one is refused before it takes anything.
 const enc = new TextEncoder();
-const user: CallerContext = { pid: 10, uid: 1000, gid: 1000, groups: [], umask: 0o022 };
+const user: CallerContext = { contextKey: 10, uid: 1000, gid: 1000, groups: [], umask: 0o022 };
 const roots: VfsRootedFilesystem[] = [];
 afterEach(async () => {
   for (const root of roots.splice(0).reverse()) await root.close();

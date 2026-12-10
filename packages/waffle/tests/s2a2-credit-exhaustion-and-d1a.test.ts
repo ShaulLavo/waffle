@@ -186,10 +186,10 @@ test("Gate 3 (Sol R3 F1): BOTH intent-limit and active-limit exhaustion allow re
 test("Gate 5: canonical exact-table staging preserves non-CLOEXEC fd 4, and failure after STAGE_CONTEXT leaves live child cwd and CLOEXEC fds intact", async () => {
   const kenv = await createS2a2KernelEnv();
   try {
-    const caller = { pid: 1, uid: 0, gid: 0, umask: 0o022 };
+    const caller = { contextKey: 1, uid: 0, gid: 0, umask: 0o022 };
     const parent = kenv.attachGuest(caller);
     const auth = await kenv.attachAuthority();
-    const env = makeS2a2OwnerEnv({ vfsPid: 1, vfsLaneId: parent.laneId });
+    const env = makeS2a2OwnerEnv({ contextKey: 1, vfsLaneId: parent.laneId });
     await parent.client.mkdir("/sub");
     const pre0 = await parent.client.open("/cloexec.txt", { access: "readwrite", create: true });
     await parent.client.closeFd(pre0);
@@ -290,10 +290,10 @@ test("Gate 5: canonical exact-table staging preserves non-CLOEXEC fd 4, and fail
 
 async function setupReservedForkInKernel() {
   const kenv = await createS2a2KernelEnv();
-  const caller = { pid: 1, uid: 0, gid: 0, umask: 0o022 };
+  const caller = { contextKey: 1, uid: 0, gid: 0, umask: 0o022 };
   const parent = kenv.attachGuest(caller);
   const auth = await kenv.attachAuthority();
-  const env = makeS2a2OwnerEnv({ vfsPid: 1, vfsLaneId: parent.laneId });
+  const env = makeS2a2OwnerEnv({ contextKey: 1, vfsLaneId: parent.laneId });
   const host = {
     kernel: auth.kernel,
     launch: () => {},
@@ -318,7 +318,7 @@ test("Gate 5: owner-loss fenceSpawnLane sweeps active fork child contexts while 
     await kenv.spawns.handle({ id: 0, type: "fenceSpawnLane", laneId: auth.laneId }, 0);
     // At fence ack, ALL active fork child contexts for that authority lane are gone!
     expect(kenv.processTable.listForkChildrenByAuthority(auth.laneId)).toHaveLength(0);
-    // Parent process record still exists until exitProcess(parentVfsPid) runs!
+    // Parent process record still exists until exitProcess(parentContextKey) runs!
     expect(kenv.processTable.getProcess(1)).toBeDefined();
     await kenv.processTable.exitProcess(1);
     expect(kenv.processTable.getProcess(1)).toBeUndefined();
@@ -421,7 +421,7 @@ test("Gate 5: attachSpawned with retiresChildContextKey retires active child con
 test("FORK_EXEC exactDescriptors unifies onto S1c exact-table staging, cwdContext, and deferred-tty viaCtty", async () => {
   const kenv = await createS2a2KernelEnv();
   try {
-    const caller = { pid: 1, uid: 0, gid: 0, umask: 0o022 };
+    const caller = { contextKey: 1, uid: 0, gid: 0, umask: 0o022 };
     const parent = kenv.attachGuest(caller);
     const auth = await kenv.attachAuthority();
     await parent.client.mkdir("/sub", 0o755);
@@ -439,7 +439,7 @@ test("FORK_EXEC exactDescriptors unifies onto S1c exact-table staging, cwdContex
       await parent.client.open(`/stdio-${i}.txt`, { access: "readwrite", create: true });
     }
 
-    const env = makeS2a2OwnerEnv({ vfsPid: 1, vfsLaneId: parent.laneId });
+    const env = makeS2a2OwnerEnv({ contextKey: 1, vfsLaneId: parent.laneId });
     const launched: OwnerLaunchPayload[] = [];
     const host = {
       kernel: auth.kernel,
@@ -525,7 +525,7 @@ test("FORK_EXEC exactDescriptors unifies onto S1c exact-table staging, cwdContex
     expect(payload.transport.exactDescriptors).toBe(true);
     expect(payload.transport.cwd).toBe("/sub");
     expect(payload.request.cwd).toBe("/sub");
-    expect(payload.request.cwdContext).toEqual({ pid: payload.vfsPid });
+    expect(payload.request.cwdContext).toEqual({ context: payload.contextKey });
     expect(payload.request.unresolvedCwd).toBeUndefined();
     expect(payload.transport.bindings.map((b) => b.fd)).toEqual([3, 4, 6]);
     expect(payload.transport.bindings.find((b) => b.fd === 3)?.preopen).toBe("/");

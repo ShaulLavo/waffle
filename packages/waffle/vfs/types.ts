@@ -6,14 +6,14 @@ export type VolumeId = string;
 export type FileIdentity = string;
 /**
  * Live kernel context, staged context, or the active fork child of a parent context, whose
- * retained cwd resolves relative executable paths. `pid` and `forkParentPid` are filesystem
+ * retained cwd resolves relative executable paths. `context` and `forkParentContext` are filesystem
  * context keys, never process ids. A parent has at most one active fork child: the child borrows
  * the parent's only lane, which refuses a second fork while in child mode.
  */
 export type ExecutableCwdContext =
-  | { readonly pid: number }
+  | { readonly context: number }
   | { readonly contextKey: bigint }
-  | { readonly forkParentPid: number };
+  | { readonly forkParentContext: number };
 /** @public A package entry exports it because public signatures name it. */
 export type ContentVersion = string;
 /** @public A package entry exports it because public signatures name it. */
@@ -141,7 +141,7 @@ export interface CallerContext {
    * The caller's filesystem context key, never a process id. The owner task a context runs
    * for lives on its kernel record (`taskPid`), for `/proc` and POSIX lock ownership only.
    */
-  readonly pid: number;
+  readonly contextKey: number;
   readonly uid: number;
   readonly gid: number;
   readonly umask: number;
@@ -153,7 +153,7 @@ export const DEFAULT_GUEST_UID = 1000;
 export const DEFAULT_GUEST_GID = 1000;
 
 export const ROOT_CALLER: CallerContext = Object.freeze({
-  pid: 1,
+  contextKey: 1,
   uid: 0,
   gid: 0,
   umask: 0o022,

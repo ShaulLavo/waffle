@@ -123,8 +123,8 @@ export interface AttachLaneOptions {
   readonly park?: SharedArrayBuffer | undefined;
 }
 
-/** No process record has this pid, so a process exit never retires an authority lane. */
-const AUTHORITY_PID = -1;
+/** No kernel record has this context, so a context exit never retires an authority lane. */
+const AUTHORITY_CONTEXT = -1;
 /** Longest idle doorbell park before the kernel rechecks a lane, should a wake be lost. */
 export const DOORBELL_RECHECK_MS = 250;
 
@@ -145,12 +145,12 @@ export class VfsKernelDispatcher {
   /** Settling barrier for retired in-flight tasks per lane id; joined by re-attach and detach. */
   private readonly retiring = new Map<number, Promise<void>>();
   private readonly handover = new ReleaseHandover();
-  /** Requests still running on lanes a process exit retired, by pid; each leaves as it settles. */
+  /** Requests still running on lanes a context's exit retired, by context; each leaves as it settles. */
   private readonly exitingTasks = new Map<number, Set<Promise<void>>>();
   /** Pin-word registrations kept alive across logical revocation until stop/quiescence/exit (I1). */
   private readonly retainedPins = new Map<
     number,
-    { readonly pid: number; readonly processGeneration: bigint; readonly unsub: () => void }
+    { readonly context: number; readonly processGeneration: bigint; readonly unsub: () => void }
   >();
   private readonly inFlightPromises = new Set<Promise<void>>();
   private readonly maxFusedReadBytes: number;
@@ -207,15 +207,15 @@ export class VfsKernelDispatcher {
     this.unsubLaneRelease = this.supervisor.onLaneReleased((laneId, clearPin) => {
       this.detachLane(laneId, { releasePin: clearPin });
     });
-    this.unsubProcessExit = this.processTable.onProcessExit((pid, generation) => {
-      this.wasiExt.closeProcessWatches(pid);
-      this.releaseRetainedPinsForProcess(pid, generation);
+    this.unsubProcessExit = this.processTable.onProcessExit((context, generation) => {
+      this.wasiExt.closeProcessWatches(context);
+      this.releaseRetainedPinsForProcess(context, generation);
       const lanes = Array.from(this.attached.values()).concat(
         Array.from(this.pendingAttach.values()),
       );
       for (const state of lanes) {
-        const matchesActive = state.pid === pid && state.processGeneration === generation;
-        const matchesBase = state.basePid === pid && state.baseGeneration === generation;
+        const matchesActive = state.context === context && state.processGeneration === generation;
+        const matchesBase = state.baseContext === context && state.baseGeneration === generation;
         if (!matchesActive && !matchesBase) continue;
         this.retireLaneState(state, true, true);
         // An exited process keeps no lane registration: its budget slot returns at once.
@@ -231,22 +231,22 @@ export class VfsKernelDispatcher {
    * `WORD_ATTACH_GENERATION`. A lane carries one guest client at a time, and old and new
    * clients share its memory, so the previous client must be gone before re-attaching.
    */
-  hasAttachedLaneForPid(pid: number): boolean {
+  hasAttachedLaneForContext(context: number): boolean {
     for (const state of this.attached.values()) {
-      if (state.pid === pid || state.basePid === pid) return true;
+      if (state.context === context || state.baseContext === context) return true;
     }
     for (const state of this.pendingAttach.values()) {
-      if (state.pid === pid || state.basePid === pid) return true;
+      if (state.context === context || state.baseContext === context) return true;
     }
     return false;
   }
 
-  private hasOtherLaneForPid(pid: number, laneId: number): boolean {
+  private hasOtherLaneForContext(context: number, laneId: number): boolean {
     for (const state of this.attached.values()) {
-      if (state.pid === pid && state.view.laneId !== laneId && !state.detached) return true;
+      if (state.context === context && state.view.laneId !== laneId && !state.detached) return true;
     }
     for (const state of this.pendingAttach.values()) {
-      if (state.pid === pid && state.view.laneId !== laneId) return true;
+      if (state.context === context && state.view.laneId !== laneId) return true;
     }
     return false;
   }
@@ -304,7 +304,7 @@ export class VfsKernelDispatcher {
       view,
       port,
       undefined,
-      caller.pid,
+      caller.contextKey,
       proc.incarnation,
       proc.contextKey,
       attachGeneration,
@@ -352,7 +352,7 @@ export class VfsKernelDispatcher {
     }
     try {
       state.unsubCancel = this.processTable.registerThreadCancel(
-        state.pid,
+        state.context,
         state.view.laneId,
         () => {
           if (!state.active || state.cancelController === undefined) return;
@@ -407,7 +407,7 @@ export class VfsKernelDispatcher {
     if (!atomicsWaitAsync && !port) {
       throw new VfsErrnoError(Errno.ENOTSUP, "Atomics.waitAsync is missing");
     }
-    const state = idleLane(view, port, serve, AUTHORITY_PID, -1n, 0n);
+    const state = idleLane(view, port, serve, AUTHORITY_CONTEXT, -1n, 0n);
     this.attached.set(view.laneId, state);
     if (port) {
       port.onmessage = () => {
@@ -422,7 +422,7 @@ export class VfsKernelDispatcher {
    * child context so a refusal leaves both process table and lane untouched (I7).
    */
   prepareForkEnter(parentLaneId: number): {
-    readonly parentPid: number;
+    readonly parentContext: number;
     readonly parentIncarnation: bigint;
   } {
     const state = this.attached.get(parentLaneId);
@@ -437,14 +437,18 @@ export class VfsKernelDispatcher {
     }
     let laneCount = 0;
     for (const candidate of this.attached.values()) {
-      if (candidate.authority === undefined && !candidate.detached && candidate.pid === state.pid) {
+      if (
+        candidate.authority === undefined &&
+        !candidate.detached &&
+        candidate.context === state.context
+      ) {
         laneCount++;
       }
     }
     if (laneCount > 1) {
       throw new VfsErrnoError(Errno.ENOSYS, "Phase 1 fork requires a single-threaded process");
     }
-    return { parentPid: state.pid, parentIncarnation: state.processGeneration };
+    return { parentContext: state.context, parentIncarnation: state.processGeneration };
   }
 
   /** Bind `parentLaneId` onto a newly created Phase 1 fork child context (I7). */
@@ -455,7 +459,7 @@ export class VfsKernelDispatcher {
     }
     const ctrl = state.view.ctrl;
     const nextUnsub = this.processTable.registerThreadCancel(
-      child.childPid,
+      child.childContext,
       state.view.laneId,
       () => {
         if (!state.active || state.cancelController === undefined) return;
@@ -466,7 +470,7 @@ export class VfsKernelDispatcher {
     );
     state.unsubCancel?.();
     state.unsubCancel = nextUnsub;
-    state.pid = child.childPid;
+    state.context = child.childContext;
     state.processGeneration = child.childIncarnation;
     state.activeContextKey = child.childContextKey;
   }
@@ -487,13 +491,13 @@ export class VfsKernelDispatcher {
       }
       state.unsubCancel?.();
       state.unsubCancel = undefined;
-      state.pid = state.basePid;
+      state.context = state.baseContext;
       state.processGeneration = state.baseGeneration;
       state.activeContextKey = parentContextKey;
-      if (this.processTable.isIncarnationAlive(state.basePid, state.baseGeneration)) {
+      if (this.processTable.isIncarnationAlive(state.baseContext, state.baseGeneration)) {
         const ctrl = state.view.ctrl;
         state.unsubCancel = this.processTable.registerThreadCancel(
-          state.basePid,
+          state.baseContext,
           state.view.laneId,
           () => {
             if (!state.active || state.cancelController === undefined) return;
@@ -575,21 +579,22 @@ export class VfsKernelDispatcher {
   }
 
   /**
-   * Wait for every request still running on a lane `pid`'s exit retired. The exit interrupts
+   * Wait for every request still running on a lane `context`'s exit retired. The exit interrupts
    * them, but one may still be writing its lane, so an exit acknowledgement waits for this.
    */
-  async processExitSettled(pid: number): Promise<void> {
-    const tasks = this.exitingTasks.get(pid);
+  async processExitSettled(context: number): Promise<void> {
+    const tasks = this.exitingTasks.get(context);
     if (tasks) await Promise.allSettled(Array.from(tasks));
   }
 
-  private joinOnExit(pid: number, task: Promise<void>): void {
-    const tasks = this.exitingTasks.get(pid) ?? new Set<Promise<void>>();
-    this.exitingTasks.set(pid, tasks);
+  private joinOnExit(context: number, task: Promise<void>): void {
+    const tasks = this.exitingTasks.get(context) ?? new Set<Promise<void>>();
+    this.exitingTasks.set(context, tasks);
     tasks.add(task);
     const settled = () => {
       tasks.delete(task);
-      if (!tasks.size && this.exitingTasks.get(pid) === tasks) this.exitingTasks.delete(pid);
+      if (!tasks.size && this.exitingTasks.get(context) === tasks)
+        this.exitingTasks.delete(context);
     };
     void task.then(settled, settled);
   }
@@ -668,19 +673,19 @@ export class VfsKernelDispatcher {
     entry.unsub();
   }
 
-  private releaseRetainedPinsForProcess(pid: number, processGeneration: bigint): void {
+  private releaseRetainedPinsForProcess(context: number, processGeneration: bigint): void {
     for (const [laneId, entry] of Array.from(this.retainedPins.entries())) {
-      if (entry.pid !== pid || entry.processGeneration !== processGeneration) continue;
+      if (entry.context !== context || entry.processGeneration !== processGeneration) continue;
       this.retainedPins.delete(laneId);
       entry.unsub();
     }
   }
 
   private retireLaneState(state: AttachedLaneState, wakeGuest: boolean, releasePin = true): void {
-    // However the lane left, its pid's exit, lane re-attach and detach wait for its active request.
+    // However the lane left, its context's exit, lane re-attach and detach wait for its active request.
     if (state.activeTask) {
-      this.joinOnExit(state.pid, state.activeTask);
-      if (state.basePid !== state.pid) this.joinOnExit(state.basePid, state.activeTask);
+      this.joinOnExit(state.context, state.activeTask);
+      if (state.baseContext !== state.context) this.joinOnExit(state.baseContext, state.activeTask);
       this.trackRetiringTask(state.view.laneId, state.activeTask);
     }
     state.detached = true;
@@ -695,7 +700,7 @@ export class VfsKernelDispatcher {
         unsubPin();
       } else {
         this.retainedPins.set(state.view.laneId, {
-          pid: state.pid,
+          context: state.context,
           processGeneration: state.processGeneration,
           unsub: unsubPin,
         });
@@ -739,7 +744,7 @@ export class VfsKernelDispatcher {
       !this.supervisor.isTerminated &&
       !state.detached &&
       (state.authority !== undefined ||
-        this.processTable.isIncarnationAlive(state.pid, state.processGeneration))
+        this.processTable.isIncarnationAlive(state.context, state.processGeneration))
     );
   }
 
@@ -858,7 +863,7 @@ export class VfsKernelDispatcher {
     try {
       const caller = state.authority
         ? ROOT_CALLER
-        : this.getProcessCaller(state.pid, state.processGeneration);
+        : this.getProcessCaller(state.context, state.processGeneration);
       const req = snapshotArgs(state.view, caller);
       state.activeIncarnation = req.incarnation;
       if (!isValidRequestIncarnation(state, req.incarnation)) {
@@ -902,7 +907,7 @@ export class VfsKernelDispatcher {
       throw new VfsErrnoError(Errno.EBADF, "Only an authority lane may run authority opcodes");
     }
     if (req.grantRequirements.length > 0) {
-      const fds = this.processTable.requireProcess(state.pid).fds;
+      const fds = this.processTable.requireProcess(state.context).fds;
       for (const { fd, incarnation, right, anyOf } of req.grantRequirements) {
         fds.requireWasiRight(fd, incarnation, right, anyOf);
       }
@@ -954,10 +959,10 @@ export class VfsKernelDispatcher {
           () => this.supervisor.bumpNamespaceEpoch(),
         );
         const handled =
-          (await dispatchPhase2Op(host, state.pid, req, signal)) ||
-          (await dispatchPhase3Op(host, state.pid, req)) ||
-          (await dispatchWasiOp(host, state.pid, req)) ||
-          (await dispatchWasiExtOp(host, this.wasiExt, state.view.ctrl, state.pid, req));
+          (await dispatchPhase2Op(host, state.context, req, signal)) ||
+          (await dispatchPhase3Op(host, state.context, req)) ||
+          (await dispatchWasiOp(host, state.context, req)) ||
+          (await dispatchWasiExtOp(host, this.wasiExt, state.view.ctrl, state.context, req));
         if (!handled) {
           throw new VfsErrnoError(Errno.ENOTSUP, `Unknown VFS opcode ${req.opcode}`);
         }
@@ -977,7 +982,7 @@ export class VfsKernelDispatcher {
   }
 
   private async handleFstat(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
-    const entry = this.requireFdEntry(state.pid, Number(req.arg0), FD_RIGHT_STAT);
+    const entry = this.requireFdEntry(state.context, Number(req.arg0), FD_RIGHT_STAT);
     if (entry.ofd.resource.kind !== OfdResourceKind.VFS) {
       const kind: PathStat["kind"] =
         entry.ofd.resource.kind === OfdResourceKind.SOCKET_END ? NodeKinds.SOCKET : NodeKinds.FIFO;
@@ -1015,7 +1020,7 @@ export class VfsKernelDispatcher {
   private handleClose(state: AttachedLaneState, req: RequestSnapshot): void {
     const fd = Number(req.arg0);
     const expectedIncarnation = req.arg1 !== 0n ? Number(req.arg1) : undefined;
-    const proc = this.processTable.requireProcess(state.pid);
+    const proc = this.processTable.requireProcess(state.context);
     const release = proc.fds.releasing((req.flags & CloseFlag.HELD) !== 0, () =>
       proc.fds.close(fd, expectedIncarnation),
     );
@@ -1023,7 +1028,7 @@ export class VfsKernelDispatcher {
   }
 
   private async handleEndpointIo(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
-    const fds = this.processTable.requireProcess(state.pid).fds;
+    const fds = this.processTable.requireProcess(state.context).fds;
     const reply = await serveEndpointIo(
       fds,
       this.relayEndpoints,
@@ -1035,7 +1040,7 @@ export class VfsKernelDispatcher {
   }
 
   private async handleDup(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
-    const proc = this.processTable.requireProcess(state.pid);
+    const proc = this.processTable.requireProcess(state.context);
     const cloexec = (req.flags & 1) !== 0;
     const hasAttenuate = (req.flags & 2) !== 0;
     const expectedSrcIncarnation = req.arg1 !== 0n ? Number(req.arg1) : undefined;
@@ -1283,7 +1288,7 @@ export class VfsKernelDispatcher {
   }
 
   private async handleSeek(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
-    const entry = this.requireFdEntry(state.pid, Number(req.arg0), FD_RIGHT_SEEK);
+    const entry = this.requireFdEntry(state.context, Number(req.arg0), FD_RIGHT_SEEK);
     const whence = (["start", "current", "end"] as const)[req.flags];
     if (!whence) throw new VfsErrnoError(Errno.EINVAL, "Invalid seek whence");
     if (entry.ofd.resource.kind !== OfdResourceKind.VFS) {
@@ -1300,7 +1305,7 @@ export class VfsKernelDispatcher {
   }
 
   private async handleFtruncate(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
-    const entry = this.requireFdEntry(state.pid, Number(req.arg0), FD_RIGHT_WRITE);
+    const entry = this.requireFdEntry(state.context, Number(req.arg0), FD_RIGHT_WRITE);
     if ((req.flags & ~FtruncateFlagBit.GROW_ONLY) !== 0) {
       throw new VfsErrnoError(Errno.EINVAL, "Invalid ftruncate flags");
     }
@@ -1322,7 +1327,7 @@ export class VfsKernelDispatcher {
   private async handleSync(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
     const fd = Number(req.arg0);
     if (fd >= 0) {
-      const { ofd, file } = this.requireVfsEntry(state.pid, fd, FD_RIGHT_SYNC);
+      const { ofd, file } = this.requireVfsEntry(state.context, fd, FD_RIGHT_SYNC);
       ofd.pinIo();
       try {
         await file.sync();
@@ -1340,7 +1345,7 @@ export class VfsKernelDispatcher {
     req: RequestSnapshot,
     signal: AbortSignal,
   ): Promise<void> {
-    const entry = this.requireFdEntry(state.pid, Number(req.arg0), FD_RIGHT_LOCK);
+    const entry = this.requireFdEntry(state.context, Number(req.arg0), FD_RIGHT_LOCK);
     if (entry.ofd.resource.kind !== OfdResourceKind.VFS) {
       throw new VfsErrnoError(Errno.EINVAL, "flock requires a VFS file descriptor");
     }
@@ -1355,7 +1360,7 @@ export class VfsKernelDispatcher {
           wait: (req.flags & 1) === 0,
           signal,
         },
-        { pid: state.pid, fdId: entry.slotId },
+        { pid: state.context, fdId: entry.slotId },
       );
       this.finishOk(state, 0n, 0);
     } finally {
@@ -1389,7 +1394,7 @@ export class VfsKernelDispatcher {
     const scratchCharge = 2 * Math.min(maxBytes, LANE_PAYLOAD_BYTES);
     this.scratchBudget.reserve(scratchCharge);
     try {
-      const stream = await this.processTable.withCwdRef(state.pid, (cwd) =>
+      const stream = await this.processTable.withCwdRef(state.context, (cwd) =>
         this.engine.openFusedReadStream(req.payload, maxBytes, req.caller, cwd),
       );
       try {
@@ -1639,14 +1644,14 @@ export class VfsKernelDispatcher {
     caller: CallerContext,
     laneId: number,
   ): ReturnType<KernelProcessTable["ensureProcess"]> {
-    const existing = this.processTable.getProcess(caller.pid);
+    const existing = this.processTable.getProcess(caller.contextKey);
     if (existing) {
       const next = cloneCaller(caller);
       if (!callersEqual(existing.caller, next)) {
-        if (this.hasOtherLaneForPid(caller.pid, laneId)) {
+        if (this.hasOtherLaneForContext(caller.contextKey, laneId)) {
           throw new VfsErrnoError(Errno.EPERM, "A sibling lane must carry the context's caller");
         }
-        this.processTable.setCaller(caller.pid, next);
+        this.processTable.setCaller(caller.contextKey, next);
         this.supervisor.bumpNamespaceEpoch();
       }
       return existing;
@@ -1654,8 +1659,8 @@ export class VfsKernelDispatcher {
     return this.processTable.ensureProcess(cloneCaller(caller));
   }
 
-  private getProcessCaller(pid: number, expectedGeneration: bigint): CallerContext {
-    const proc = this.processTable.requireProcess(pid, expectedGeneration);
+  private getProcessCaller(context: number, expectedGeneration: bigint): CallerContext {
+    const proc = this.processTable.requireProcess(context, expectedGeneration);
     return cloneCaller(proc.caller);
   }
 
@@ -1665,21 +1670,21 @@ export class VfsKernelDispatcher {
     req: RequestSnapshot,
     right: bigint,
   ): ProcessFdEntry {
-    return this.requireFdEntry(state.pid, Number(req.arg0), right);
+    return this.requireFdEntry(state.context, Number(req.arg0), right);
   }
 
-  private requireFdEntry(pid: number, fd: number, requiredRight?: bigint): ProcessFdEntry {
-    const proc = this.processTable.getProcess(pid);
+  private requireFdEntry(context: number, fd: number, requiredRight?: bigint): ProcessFdEntry {
+    const proc = this.processTable.getProcess(context);
     if (!proc) throw new VfsErrnoError(Errno.EBADF, "Process has exited");
     return proc.fds.require(fd, requiredRight);
   }
 
   private requireVfsEntry(
-    pid: number,
+    context: number,
     fd: number,
     requiredRight?: bigint,
   ): { readonly ofd: CanonicalOfd; readonly file: VfsOpenFile } {
-    const entry = this.requireFdEntry(pid, fd, requiredRight);
+    const entry = this.requireFdEntry(context, fd, requiredRight);
     if (entry.ofd.resource.kind !== OfdResourceKind.VFS) {
       throw new VfsErrnoError(Errno.EINVAL, `Descriptor ${fd} is not a VFS file`);
     }

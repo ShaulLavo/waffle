@@ -19,7 +19,7 @@ export interface HostStart {
   readonly kind: "start";
   readonly mode: "cold" | "growth";
   readonly laneId: number;
-  readonly pid: number;
+  readonly context: number;
   readonly sab: SharedArrayBuffer;
   readonly slotTable?: SharedArrayBuffer;
   readonly port: MessagePort;
@@ -79,7 +79,13 @@ class HeldTmpfsDriver extends TmpfsDriver {
 let dispatcher: VfsKernelDispatcher | undefined;
 
 async function start(message: HostStart) {
-  const caller: CallerContext = { uid: 1000, gid: 1000, groups: [], pid: message.pid, umask: 0 };
+  const caller: CallerContext = {
+    uid: 1000,
+    gid: 1000,
+    groups: [],
+    contextKey: message.context,
+    umask: 0,
+  };
   const budget = new TmpfsBudget(64 * 1024 * 1024);
   const engine = new VfsEngine({ tmpfsBudget: budget });
   const driver = new HeldTmpfsDriver({

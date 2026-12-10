@@ -149,8 +149,8 @@ function ownerImage(caller: WorkerProcessTransport): OwnerImage {
     },
     handle: { directory: caller.directory, slot: caller.slot, pid: caller.pid },
     generation: caller.generation,
-    vfsPid: 1,
-    caller: { pid: 1, uid: 0, gid: 0, umask: 0o022 },
+    contextKey: 1,
+    caller: { contextKey: 1, uid: 0, gid: 0, umask: 0o022 },
     lane: new OwnerLaneView(allocateOwnerRequestArea()),
     retired: false,
   };

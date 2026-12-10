@@ -1,6 +1,6 @@
 import type { VfsIdentity } from "../../vfs/runtime-bridge.js";
 
-type LaneIdentity = Pick<VfsIdentity, "pid">;
+type LaneIdentity = Pick<VfsIdentity, "contextKey">;
 
 interface HeldLane {
   readonly identity: LaneIdentity;
@@ -17,14 +17,14 @@ export class HeldLanes {
   private readonly held = new Map<number, HeldLane[]>();
 
   constructor(
-    /** The VFS pid of the lane `pid`'s admitted transport names, if any. */
+    /** The context of the lane `pid`'s admitted transport names, if any. */
     private readonly named: (pid: number) => number | undefined,
     private readonly release: (identity: LaneIdentity, unmapped: boolean) => void,
   ) {}
 
   /** True while `pid`'s admitted transport names `identity`'s lane. */
   serves(pid: number, identity: LaneIdentity): boolean {
-    return this.named(pid) === identity.pid;
+    return this.named(pid) === identity.contextKey;
   }
 
   /** Every Worker that held the lanes stopped: return them now, or once the transport goes. */
@@ -43,11 +43,11 @@ export class HeldLanes {
     const held = this.held.get(pid);
     if (!held) return;
     const named = this.named(pid);
-    const kept = held.filter((lane) => lane.identity.pid === named);
+    const kept = held.filter((lane) => lane.identity.contextKey === named);
     if (kept.length) this.held.set(pid, kept);
     else this.held.delete(pid);
     for (const lane of held) {
-      if (lane.identity.pid !== named) this.release(lane.identity, lane.unmapped);
+      if (lane.identity.contextKey !== named) this.release(lane.identity, lane.unmapped);
     }
   }
 }

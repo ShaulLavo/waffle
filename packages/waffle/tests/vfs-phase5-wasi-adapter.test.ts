@@ -57,7 +57,7 @@ describe("VFS Phase 5 WASI adapter & kernel worker host", () => {
         sab,
         doorbellPort: channel.port2,
         ownerEpoch: source.ownerEpoch,
-        caller: { ...source.caller, pid: 43 },
+        caller: { ...source.caller, contextKey: 43 },
       };
 
       const workerUrl = new URL("./vfs-phase5-wasi-worker.ts", import.meta.url).href;

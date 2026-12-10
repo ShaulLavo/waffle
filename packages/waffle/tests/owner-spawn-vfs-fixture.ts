@@ -348,7 +348,7 @@ export async function ownerVfsFixture(options: OwnerVfsOptions = {}) {
     /** Lanes charged to the runtime ledger by the page's filesystem. */
     charges: () =>
       reservations.snapshot().holders.filter((holder) => holder.label === "filesystem-root").length,
-    alive: (vfsPid: number) => processTable.getProcess(vfsPid) !== undefined,
+    alive: (contextKey: number) => processTable.getProcess(contextKey) !== undefined,
     /** Lanes the page facade still reaches, attached or staged. */
     pageLanes: () => Array.from((Reflect.get(fs, "lanes") as Map<number, unknown>).keys()),
     /** Drop the test's own references to a stopped image, so its lane can be collected. */

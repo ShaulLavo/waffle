@@ -15,7 +15,7 @@ self.onmessage = (ev: MessageEvent) => {
     sab,
     doorbellPort: port,
     ownerEpoch,
-    caller: { ...ROOT_CALLER, pid: 77 },
+    caller: { ...ROOT_CALLER, contextKey: 77 },
   });
 
   // Exercise real blocking Atomics.wait sync syscalls from a dedicated Worker thread!

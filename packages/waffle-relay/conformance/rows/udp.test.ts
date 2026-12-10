@@ -12,6 +12,7 @@ import { RecordType, rdata, record, upstream } from "../support/dns.ts";
 import { row } from "../support/rows.ts";
 import { mint } from "../support/token.ts";
 import {
+  UDP_MAX_IPV4_PAYLOAD,
   UDP_MAX_MESSAGE,
   UDP_MAX_NAME,
   UDP_MAX_PAYLOAD,
@@ -93,7 +94,7 @@ row(
 
 row(
   "g3.udp-malformed",
-  "a malformed frame or a text message closes the association",
+  "a malformed frame, a payload over its peer family's maximum or a text message closes the association",
   async (context) => {
     context.carrier("websocket");
     const server = await launch({ destinations: operator });
@@ -103,7 +104,9 @@ row(
     const badFamily = outbound({ host: PUBLIC_V4, port: 7 }, new Uint8Array(1));
     badFamily[3] = 5;
     const v6OnV4 = outbound({ host: PUBLIC_V6, port: 7 }, new Uint8Array(1));
-    for (const message of [zeroPort, badFamily, v6OnV4, "text"]) {
+    // One byte over what an IPv4 socket can send; the relay refuses it before any admission.
+    const overIpv4 = outbound({ host: PUBLIC_V4, port: 7 }, new Uint8Array(UDP_MAX_IPV4_PAYLOAD + 1));
+    for (const message of [zeroPort, badFamily, v6OnV4, overIpv4, "text"]) {
       const result = await openUdp(server, 4, { token });
       if (!result.ok) throw new Error(`open refused: ${result.code}`);
       result.association.ws.send(message);

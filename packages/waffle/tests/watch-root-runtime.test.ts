@@ -211,7 +211,7 @@ test("reaping a process with unread watch events releases them while a peer keep
   await guestValue(b, { op: "write", path: "/held", byte: 1 });
   a.worker.terminate();
   await a.stopped;
-  await k.exit(a.connection.pid);
+  await k.exit(a.connection.contextKey);
   expect(k.subscriptions()).toBe(1);
   expect(watchA).toBeGreaterThan(0);
   const batch = await guestRead(b, watchB, from);

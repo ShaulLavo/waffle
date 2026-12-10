@@ -108,11 +108,11 @@ async function releaseDir(entry: RetainedDirEntry): Promise<void> {
 
 function processHoldsDirectory(
   processTable: KernelProcessTable,
-  pid: number,
+  context: number,
   mountId: MountId,
   ino: InodeId,
 ): boolean {
-  const proc = processTable.getProcess(pid);
+  const proc = processTable.getProcess(context);
   if (!proc) return false;
   return contextHoldsDirectory(proc, mountId, ino);
 }
@@ -200,13 +200,13 @@ export class SocketScopeRegistry {
   }
 
   async openScope(
-    pid: number,
+    context: number,
     dirHandle: number,
     caller: CallerContext,
   ): Promise<{ readonly scopeId: number; readonly rootIno: number }> {
     const dir = this.dirHandles.get(dirHandle);
     if (!dir) throw new VfsErrnoError(Errno.EPERM, "Unknown directory handle");
-    if (!processHoldsDirectory(this.processTable, pid, dir.mountId, dir.ino)) {
+    if (!processHoldsDirectory(this.processTable, context, dir.mountId, dir.ino)) {
       throw new VfsErrnoError(Errno.EPERM, "Guest process does not hold directory capability");
     }
     const live = await dir.root.stat(".");

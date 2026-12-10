@@ -281,7 +281,7 @@ export async function attachSocketScopeOnHost(
   if (guest.allocator !== allocator) throw new FilesystemError(76);
   let opened: { readonly scopeId: number; readonly rootIno: number };
   try {
-    opened = await host.openSocketScope(guest.pid, directory, guest.caller);
+    opened = await host.openSocketScope(guest.contextKey, directory, guest.caller);
   } catch (err) {
     if (isDisposed() || isVfsIdentityRevoked(guest)) throw new FilesystemError(11);
     if (isVfsErrnoError(err) && err.errno === Errno.EPERM) throw new FilesystemError(76);
@@ -584,7 +584,7 @@ export async function initProcessCwdOnHost(
 ): Promise<{ readonly commit: () => Promise<void>; readonly rollback: () => Promise<void> }> {
   let txId: number;
   try {
-    txId = await host.initProcessCwd(identity.pid, cwd, identity.caller);
+    txId = await host.initProcessCwd(identity.contextKey, cwd, identity.caller);
   } catch (error) {
     if (isVfsErrnoError(error)) {
       throw new FilesystemError(fsErrno(error), error.message);

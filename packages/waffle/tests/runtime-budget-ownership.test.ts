@@ -867,7 +867,7 @@ test("runtime.run returns its child's filesystem lane after the lagging kernel e
       return pending;
     };
     SharedFilesystem.prototype.releaseLanes=function(identity,unmapped){
-      if (childPid!==undefined&&identity.pid===childPid) {
+      if (childPid!==undefined&&identity.contextKey===childPid) {
         childReleased++;
         if (!ackDelivered) releasedBeforeAck=true;
       }
@@ -875,7 +875,7 @@ test("runtime.run returns its child's filesystem lane after the lagging kernel e
     };
     ProcessImages.prototype.stopNativeResources=function(child){
       const pending=stopNativeResources.call(this,child);
-      if (childPid!==undefined&&child.filesystem?.pid===childPid) {
+      if (childPid!==undefined&&child.filesystem?.contextKey===childPid) {
         void pending.finally(()=>setImmediate(()=>gate.resolve()));
       }
       return pending;

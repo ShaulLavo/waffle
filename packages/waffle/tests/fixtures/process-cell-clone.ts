@@ -289,11 +289,11 @@ async function stale(mode: "process" | "job"): Promise<void> {
  * generic broker: the root spawns through the owner and the broker admits what it commits.
  */
 function nodeOwner(root: WorkerProcessTransport, broker: () => WorkerProcessBroker) {
-  const caller = { pid: 1, uid: 0, gid: 0, umask: 0o022 };
+  const caller = { contextKey: 1, uid: 0, gid: 0, umask: 0o022 };
   const errors: unknown[] = [];
   const filesystem = {
-    attachSpawned: async (_template: unknown, child: { pid: number }) => ({
-      identity: { pid: child.pid, caller },
+    attachSpawned: async (_template: unknown, child: { contextKey: number }) => ({
+      identity: { contextKey: child.contextKey, caller },
       kernelFds: [],
       publish() {},
       rollback: async () => {},
@@ -355,7 +355,7 @@ function nodeOwner(root: WorkerProcessTransport, broker: () => WorkerProcessBrok
     slot: root.slot,
     pid: root.pid,
     generation: root.generation,
-    vfsPid: 999,
+    contextKey: 999,
     caller,
     lane: area.lane,
     body: area.body,

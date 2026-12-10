@@ -37,6 +37,7 @@ test("real fixture compilation follows browser selection on the dedicated browse
     "browser-parallel",
     "browser-webkit",
     "relay-server",
+    "wafflify",
     "gate",
     "publish-report",
   ]);

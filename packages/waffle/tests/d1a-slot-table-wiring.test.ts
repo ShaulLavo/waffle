@@ -293,7 +293,7 @@ describe("D1a-2a: slot-table ticketing, WORD_PIN_DESC_ID wiring, and attachSlotT
     const supervisor = new LaneSupervisor({ ownerEpoch: 1 });
     const dispatcher = new VfsKernelDispatcher(engine, supervisor, { processTable, pinRegistry });
 
-    const caller: CallerContext = { ...ROOT_CALLER, pid: 42 };
+    const caller: CallerContext = { ...ROOT_CALLER, contextKey: 42 };
     const slotTableSab = new SharedArrayBuffer(VFS_SLOT_TABLE_BYTES);
     const lane = supervisor.admitLane();
     expect(Atomics.load(lane.view.ctrl, WORD_PIN_DESC_ID)).toBe(0);
@@ -525,7 +525,7 @@ describe("D1a-2a: slot-table ticketing, WORD_PIN_DESC_ID wiring, and attachSlotT
     const processTable = new KernelProcessTable(engine, { pinRegistry });
     const supervisor = new LaneSupervisor({ ownerEpoch: 1 });
     const dispatcher = new VfsKernelDispatcher(engine, supervisor, { processTable, pinRegistry });
-    const caller: CallerContext = { ...ROOT_CALLER, pid: 55 };
+    const caller: CallerContext = { ...ROOT_CALLER, contextKey: 55 };
     const slotTableSab = new SharedArrayBuffer(VFS_SLOT_TABLE_BYTES);
     const lane = supervisor.admitLane();
     const ch = new MessageChannel();
@@ -623,7 +623,7 @@ describe("D1a-2a: slot-table ticketing, WORD_PIN_DESC_ID wiring, and attachSlotT
     await fs.drain();
 
     // Install a VFS fd on parent and verify parent's shared slot table mirrors it.
-    const parentProc = processTable.requireProcess(parent.pid);
+    const parentProc = processTable.requireProcess(parent.contextKey);
     const engine = Reflect.get(processTable, "engine") as VfsEngine;
     const file = await engine.openPath(
       encodeBytePath("/staged.txt"),
@@ -656,10 +656,10 @@ describe("D1a-2a: slot-table ticketing, WORD_PIN_DESC_ID wiring, and attachSlotT
 
     // 5. attachSpawned reuses the recycled spare slot table and hydrates adopted staged fds before resolving.
     const childPid = 9001;
-    await fs.host.spawnFds(parent.pid, childPid, [parentFd]);
+    await fs.host.spawnFds(parent.contextKey, childPid, [parentFd]);
     const spawned = await fs.attachSpawned(parent, {
-      pid: childPid,
-      parentPid: parent.pid,
+      contextKey: childPid,
+      parentContextKey: parent.contextKey,
       parentCaller: parent.caller,
       task: { taskPid: 9001, parentTaskPid: 0 },
       cloned: true,
@@ -674,7 +674,7 @@ describe("D1a-2a: slot-table ticketing, WORD_PIN_DESC_ID wiring, and attachSlotT
     spawnedConn.port.close();
     const deadSpawnedRow = (
       Reflect.get(processTable, "processes") as Map<number, { fds: ProcessFdTable }>
-    ).get(spawned.identity.pid)!;
+    ).get(spawned.identity.contextKey)!;
     expect(deadSpawnedRow.fds.slotTable).toBeDefined();
     await fs.reapProcess(spawned.identity);
     expect(deadSpawnedRow.fds.slotTable).toBeUndefined();
@@ -769,7 +769,7 @@ describe("D1a-2a: slot-table ticketing, WORD_PIN_DESC_ID wiring, and attachSlotT
     cleanups.push(() => parentConn.port.close());
     await fs.drain();
 
-    const parentProc = processTable.requireProcess(parent.pid);
+    const parentProc = processTable.requireProcess(parent.contextKey);
     const engine = Reflect.get(processTable, "engine") as VfsEngine;
     const file = await engine.openPath(
       encodeBytePath("/mapped.txt"),
@@ -880,7 +880,7 @@ describe("D1a-2a: slot-table ticketing, WORD_PIN_DESC_ID wiring, and attachSlotT
       await fs.ready();
       const source = fs.createPrivateIdentity();
       const sourceConn = fs.connect(source);
-      fs.exposeProcess(source.pid);
+      fs.exposeProcess(source.contextKey);
       const unprovenSucc = await fs.stageSuccessor(source, []);
       const provenSucc = await fs.stageSuccessor(source, []);
       const unprovenConn = fs.connect(unprovenSucc.identity);

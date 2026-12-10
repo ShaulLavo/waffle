@@ -1,0 +1,15 @@
+[package]
+name = "wafflify"
+version = "0.0.0"
+description = "Admission, closure analysis and the fork continuation transform for Waffle guest WebAssembly"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+wasmparser = { workspace = true }
+wasm-encoder = { workspace = true }
+
+[dev-dependencies]
+wat = { workspace = true }

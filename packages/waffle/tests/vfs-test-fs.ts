@@ -140,7 +140,7 @@ export class TestVfs extends VfsWasiFileSystem {
   ) {
     const instanceId = nextInstanceId++;
     const laneId = instanceId;
-    const pid = instanceId;
+    const context = instanceId;
     const sab = new SharedArrayBuffer(LANE_TOTAL_BYTES);
     const slotTable = new SharedArrayBuffer(VFS_SLOT_TABLE_BYTES);
     Atomics.store(new Int32Array(sab), WORD_OWNER_EPOCH, 1);
@@ -152,7 +152,7 @@ export class TestVfs extends VfsWasiFileSystem {
         instanceId,
         backend: options.backend,
         laneId,
-        pid,
+        context,
         sab,
         slotTable,
         ...(options.ttyTable ? { ttyTable: options.ttyTable } : {}),
@@ -166,7 +166,7 @@ export class TestVfs extends VfsWasiFileSystem {
       slotTable,
       doorbellPort: channel.port2,
       ownerEpoch: 1,
-      caller: { uid: 1000, gid: 1000, groups: [], pid, umask: 0 },
+      caller: { uid: 1000, gid: 1000, groups: [], contextKey: context, umask: 0 },
     });
     super(client, options);
     this.instanceId = instanceId;
@@ -323,7 +323,7 @@ export function connectTestVfsIdentity(
         instanceId,
         backend,
         laneId: identity.laneId,
-        pid: identity.pid,
+        context: identity.contextKey,
         sab: identity.sab,
         slotTable: identity.slotTable,
         ...(park ? { park } : {}),
@@ -337,7 +337,7 @@ export function connectTestVfsIdentity(
         type: "attach-lane",
         instanceId,
         laneId: identity.laneId,
-        pid: identity.pid,
+        context: identity.contextKey,
         sab: identity.sab,
         slotTable: identity.slotTable,
         ...(cwd !== undefined ? { cwd } : {}),
@@ -429,11 +429,11 @@ export async function stageTestVfsSuccessor(
     {
       type: "stage-successor",
       instanceId,
-      sourcePid: source.pid,
+      sourceContext: source.contextKey,
       keptFds,
       ...(task ? { task } : {}),
       laneId: identity.laneId,
-      pid: identity.pid,
+      context: identity.contextKey,
       sab: identity.sab,
       slotTable: identity.slotTable,
       ...(cwd !== undefined ? { cwd } : {}),
@@ -466,10 +466,14 @@ export async function stageTestVfsSuccessor(
     kernelFds: answer.kernelFds ?? [],
     ...(answer.stagedCwd !== undefined ? { stagedCwd: answer.stagedCwd } : {}),
     publish: () =>
-      getSharedWorker().postMessage({ type: "publish-process", instanceId, pid: identity.pid }),
+      getSharedWorker().postMessage({
+        type: "publish-process",
+        instanceId,
+        context: identity.contextKey,
+      }),
     rollback: async () => {
       revokeVfsIdentity(identity);
-      await ask({ type: "exit-process", instanceId, pid: identity.pid }, []);
+      await ask({ type: "exit-process", instanceId, context: identity.contextKey }, []);
       dispose();
     },
   };

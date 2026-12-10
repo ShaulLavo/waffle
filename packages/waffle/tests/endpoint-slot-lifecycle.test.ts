@@ -296,7 +296,7 @@ test("a fork child keeps its parent's pipe and terminal slots and leaves them to
       const tty = table.open(terminal, RIGHT_FD_READ | RIGHT_FD_WRITE, 0n);
       const fds = [pipe.readFd, pipe.writeFd, tty];
       const parentSlots = fds.map((fd) => kernelFdOf(lane, fd));
-      const childPid = sharedFs.createIdentity().pid;
+      const childPid = sharedFs.createIdentity().contextKey;
       const forkKey = await kernel.forkEnterChild(identity.laneId, childPid, childPid);
       table.enterForkChild();
       for (const fd of fds) expect(descriptorKernelFd(table.get(fd)!)).toBeDefined();

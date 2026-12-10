@@ -46,7 +46,10 @@ async function filesystemLanes(runtime: Runtime, transport: ProcessFilesystem): 
     const sibling = connectSibling(connection);
     sibling.port.close();
     detachSibling(sibling);
-    check(sibling.pid === connection.pid, "sibling did not inherit its process identity");
+    check(
+      sibling.contextKey === connection.contextKey,
+      "sibling did not inherit its process identity",
+    );
     const staged = await stageSuccessor(connection, []);
     try {
       const successor = transport.connect(staged.identity);

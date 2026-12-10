@@ -1,0 +1,23 @@
+# The WebAssembly tool is its own workspace so program builds, their source archives and their
+# cache keys never depend on it (ADR 009).
+[workspace]
+resolver = "3"
+members = ["wafflify", "wafflify-cli"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.98"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+serde_json = "1"
+wasmparser = { version = "0.264.0", default-features = false, features = ["validate", "features", "simd"] }
+wasm-encoder = { version = "0.264.0", default-features = false }
+wat = { version = "1.264.0", default-features = false }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.test]
+debug = "line-tables-only"

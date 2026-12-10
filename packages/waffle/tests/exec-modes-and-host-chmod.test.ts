@@ -183,7 +183,7 @@ test("VfsEngine.probeExecutable evaluates guest credentials, ancestor search, no
   });
 
   // Denied ancestor (0o600 dir containing 0o755 file owned by guest 1000:1000) -> EACCES.
-  const guestCaller = { pid: 2, uid: 1000, gid: 1000, groups: [], umask: 0 };
+  const guestCaller = { contextKey: 2, uid: 1000, gid: 1000, groups: [], umask: 0 };
   const dirApplied = await rootDriver.apply(guestCaller, {
     kind: "create",
     parent: rootDriver.rootInode,

@@ -12,7 +12,7 @@ export function createSocketKernelBridge(
     return run();
   };
   return {
-    getProcessContext: (pid) => afterReady(() => host.getProcessContext(pid)),
+    getProcessContext: (context) => afterReady(() => host.getProcessContext(context)),
     installSocketFds: (params) => afterReady(() => host.installSocketFds(params)),
     reserveSocketSlot: (params) => afterReady(() => host.reserveSocketSlot(params)),
     commitSocketSlot: (params) => afterReady(() => host.commitSocketSlot(params)),

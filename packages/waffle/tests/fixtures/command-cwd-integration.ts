@@ -268,8 +268,8 @@ export async function runCommandCwdIntegration(
     filesystem: spawnableFilesystem(
       {
         connect(identity, park) {
-          const cwd = spawnedCwds.get(identity.pid);
-          spawnedCwds.delete(identity.pid);
+          const cwd = spawnedCwds.get(identity.contextKey);
+          spawnedCwds.delete(identity.contextKey);
           const stagedConn = staged.get(identity.laneId);
           staged.delete(identity.laneId);
           if (stagedConn) {
@@ -320,7 +320,7 @@ export async function runCommandCwdIntegration(
       },
       {
         attach(child) {
-          if (child.cwd !== undefined) spawnedCwds.set(child.pid, child.cwd);
+          if (child.cwd !== undefined) spawnedCwds.set(child.contextKey, child.cwd);
         },
       },
     ),

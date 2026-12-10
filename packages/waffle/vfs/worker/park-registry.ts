@@ -35,7 +35,7 @@ export interface AuthoritySpawnLane {
 
 interface LaneParkEntry {
   readonly laneId: number;
-  readonly pid: number;
+  readonly context: number;
   readonly view: Int32Array;
   readonly hold: ParkHoldHandle;
 }
@@ -55,8 +55,8 @@ export class SharedFsParkRegistry {
     return this.laneParks.get(laneId)?.hold;
   }
 
-  pidFor(laneId: number): number | undefined {
-    return this.laneParks.get(laneId)?.pid;
+  contextFor(laneId: number): number | undefined {
+    return this.laneParks.get(laneId)?.context;
   }
 
   private allEntries(): LaneParkEntry[] {
@@ -67,14 +67,14 @@ export class SharedFsParkRegistry {
     for (const park of this.allEntries()) park.hold.expose();
   }
 
-  exposeProcess(pid: number): void {
+  exposeProcess(context: number): void {
     for (const park of this.allEntries()) {
-      if (park.pid === pid) park.hold.expose();
+      if (park.context === context) park.hold.expose();
     }
   }
 
   postingPark(
-    pid: number,
+    context: number,
     laneId: number,
     park: ParkHoldHandle | undefined,
     accepting: boolean,
@@ -94,7 +94,7 @@ export class SharedFsParkRegistry {
     }
     if (exposed) park.expose();
     if (previous) this.retainedParks.add(previous);
-    this.laneParks.set(laneId, { laneId, pid, view: new Int32Array(park.sab), hold: park });
+    this.laneParks.set(laneId, { laneId, context, view: new Int32Array(park.sab), hold: park });
     return { sab: park.sab, replaced: previous };
   }
 
@@ -146,14 +146,14 @@ export class SharedFsParkRegistry {
     });
   }
 
-  releaseForPid(pid: number): void {
+  releaseForContext(context: number): void {
     for (const [laneId, entry] of Array.from(this.laneParks.entries())) {
-      if (entry.pid !== pid) continue;
+      if (entry.context !== context) continue;
       this.laneParks.delete(laneId);
       entry.hold.release();
     }
     for (const entry of Array.from(this.retainedParks)) {
-      if (entry.pid !== pid) continue;
+      if (entry.context !== context) continue;
       this.retainedParks.delete(entry);
       entry.hold.release();
     }
@@ -357,59 +357,59 @@ export class AuthorityLanePool {
 
 /** Tracks sibling (thread) VFS lanes per process id for `SharedFilesystem`. */
 export class SiblingLaneMap {
-  private readonly byPid = new Map<number, Map<number, VfsIdentity>>();
+  private readonly byContext = new Map<number, Map<number, VfsIdentity>>();
 
   get size(): number {
-    return this.byPid.size;
+    return this.byContext.size;
   }
 
-  add(pid: number, sibling: VfsIdentity): void {
-    let lanes = this.byPid.get(pid);
+  add(context: number, sibling: VfsIdentity): void {
+    let lanes = this.byContext.get(context);
     if (!lanes) {
       lanes = new Map();
-      this.byPid.set(pid, lanes);
+      this.byContext.set(context, lanes);
     }
     lanes.set(sibling.laneId, sibling);
   }
 
-  forget(sibling: Pick<VfsIdentity, "pid" | "laneId">): VfsIdentity | undefined {
-    const lanes = this.byPid.get(sibling.pid);
+  forget(sibling: Pick<VfsIdentity, "contextKey" | "laneId">): VfsIdentity | undefined {
+    const lanes = this.byContext.get(sibling.contextKey);
     const retained = lanes?.get(sibling.laneId);
     lanes?.delete(sibling.laneId);
-    if (lanes?.size === 0) this.byPid.delete(sibling.pid);
+    if (lanes?.size === 0) this.byContext.delete(sibling.contextKey);
     return retained;
   }
 
-  takeAll(pid: number, parks: SharedFsParkRegistry): VfsIdentity[] {
-    const lanes = this.byPid.get(pid);
-    this.byPid.delete(pid);
+  takeAll(context: number, parks: SharedFsParkRegistry): VfsIdentity[] {
+    const lanes = this.byContext.get(context);
+    this.byContext.delete(context);
     const taken = Array.from(lanes?.values() ?? []);
     for (const sibling of taken) wakeVfsLaneLost(sibling, parks.viewFor(sibling.laneId));
     return taken;
   }
 
-  wakePid(pid: number, parks: SharedFsParkRegistry): void {
-    for (const sibling of this.byPid.get(pid)?.values() ?? []) {
+  wakeContext(context: number, parks: SharedFsParkRegistry): void {
+    for (const sibling of this.byContext.get(context)?.values() ?? []) {
       wakeVfsLaneLost(sibling, parks.viewFor(sibling.laneId));
     }
   }
 
   wakeAllLost(): void {
-    for (const lanes of this.byPid.values()) {
+    for (const lanes of this.byContext.values()) {
       for (const sibling of lanes.values()) wakeVfsLaneLost(sibling);
     }
   }
 
-  pidFor(laneId: number): number | undefined {
-    for (const lanes of this.byPid.values()) {
+  contextFor(laneId: number): number | undefined {
+    for (const lanes of this.byContext.values()) {
       const sibling = lanes.get(laneId);
-      if (sibling) return sibling.pid;
+      if (sibling) return sibling.contextKey;
     }
     return undefined;
   }
 
   clear(): void {
-    this.byPid.clear();
+    this.byContext.clear();
   }
 }
 

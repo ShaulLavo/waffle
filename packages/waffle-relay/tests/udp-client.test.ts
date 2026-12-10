@@ -3,6 +3,7 @@ import { createRelayConnect } from "../src/tcp-client.js";
 import { RelayConnectError } from "../src/tcp-protocol.js";
 import type { ClientWebSocket, WebSocketEvents } from "../src/tcp-websocket.js";
 import {
+  MAX_IPV4_PAYLOAD_BYTES,
   MAX_MESSAGE_BYTES,
   MAX_NAME_BYTES,
   MAX_PAYLOAD_BYTES,
@@ -167,6 +168,7 @@ test("a malformed or oversize inbound frame is a protocol close", async () => {
   for (const frame of [
     new Uint8Array([0, 5, 0, 7, 1, 2, 3, 4]),
     inbound(UdpFamily.V4, [1, 2, 3, 4], 7, new Uint8Array(MAX_MESSAGE_BYTES)),
+    inbound(UdpFamily.V4, [1, 2, 3, 4], 7, new Uint8Array(MAX_IPV4_PAYLOAD_BYTES + 1)),
   ]) {
     const run = fixture();
     const association = await run.relay.datagram.open(UdpFamily.V4, new AbortController().signal);
@@ -218,6 +220,27 @@ test("the largest frame carries the largest payload and metadata in the route's 
     family: "IPv6",
   });
   expect(back.payload.byteLength).toBe(MAX_PAYLOAD_BYTES);
+});
+
+test("a datagram to an IPv4 peer carries at most the IPv4 payload, from either family", () => {
+  const largest = new Uint8Array(MAX_IPV4_PAYLOAD_BYTES);
+  const over = new Uint8Array(MAX_IPV4_PAYLOAD_BYTES + 1);
+  for (const [family, host] of [
+    [UdpFamily.V4, "93.184.216.34"],
+    [UdpFamily.V6, "93.184.216.34"],
+    [UdpFamily.V6, "::ffff:93.184.216.34"],
+  ] as const) {
+    const target = { host, port: 7 };
+    expect(() => encodeDatagram(family, target, largest)).not.toThrow();
+    expect(() => encodeDatagram(family, target, over)).toThrow(
+      expect.objectContaining({ code: "EACCES" }),
+    );
+  }
+  // An IPv6 peer takes 20 bytes more, and the IPv4 limit inbound too.
+  expect(() => encodeDatagram(UdpFamily.V6, { host: "2001:db8::1", port: 7 }, over)).not.toThrow();
+  expect(parseInbound(inbound(UdpFamily.V4, [1, 2, 3, 4], 7, largest)).payload.byteLength).toBe(
+    MAX_IPV4_PAYLOAD_BYTES,
+  );
 });
 
 test("a target the relay would refuse is refused before it is framed", () => {

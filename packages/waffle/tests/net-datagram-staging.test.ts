@@ -58,7 +58,7 @@ test("datagram staging is bounded before any copy, while streams move whole span
   const vfs = new VfsRuntimeClient(h.fs.connect(identity));
   try {
     const bridge = h.fs.socketKernelBridge();
-    const ctx = await bridge.getProcessContext(identity.pid);
+    const ctx = await bridge.getProcessContext(identity.contextKey);
     const kernelSocket = async (type: number, protocol: number) => {
       const ep = h.sockets.createSocket(NET_DOMAIN_INET4, type, protocol);
       if ("error" in ep) throw new Error(`socket: ${ep.error}`);

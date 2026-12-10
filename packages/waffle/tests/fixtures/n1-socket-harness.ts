@@ -188,7 +188,7 @@ export async function createNetHarness(opts?: {
       : new Int32Array(laneSab, NET_WORD_PARK * 4, 1);
     const ch = new MessageChannel();
     const attached = await router.attachWorker({
-      vfsPid: identity.pid,
+      context: identity.contextKey,
       slotTable: identity.slotTable!,
       lane: laneSab,
       port: ch.port1,

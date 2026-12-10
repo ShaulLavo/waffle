@@ -31,7 +31,7 @@ export const HOST_CREATE_CALLER: CallerContext = {
   uid: DEFAULT_GUEST_UID,
   gid: DEFAULT_GUEST_GID,
   groups: [],
-  pid: 1,
+  contextKey: 1,
   umask: 0,
 };
 

@@ -1120,7 +1120,7 @@ export class ProcessOwnerHost {
       slot: transport.slot,
       pid: transport.pid,
       generation: transport.generation,
-      vfsPid: filesystem.pid,
+      contextKey: filesystem.contextKey,
       vfsLaneId: filesystem.laneId,
       caller: filesystem.caller,
       ...(transport.cgroup === undefined ? {} : { cgroup: transport.cgroup }),

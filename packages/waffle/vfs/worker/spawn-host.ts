@@ -139,7 +139,7 @@ export class SpawnHost {
   ): Promise<number> {
     const { processTable, dispatcher } = this.kernel;
     const { context } = req;
-    const caller: CallerContext = { ...(req.caller ?? ROOT_CALLER), pid: context };
+    const caller: CallerContext = { ...(req.caller ?? ROOT_CALLER), contextKey: context };
     const existing = processTable.getProcess(context);
     const created = !existing;
     const createdProc = created ? processTable.createProcess({ context, caller }) : undefined;
@@ -154,7 +154,7 @@ export class SpawnHost {
           ? processTable.swapCwdToRoot(context)
           : await processTable.swapCwd(context, req.cwd);
     } catch (err) {
-      if (createdProc && !dispatcher.hasAttachedLaneForPid(context)) {
+      if (createdProc && !dispatcher.hasAttachedLaneForContext(context)) {
         await processTable.discardUnattachedProcess(context, createdProc.incarnation, 0);
       }
       throw err;
@@ -184,7 +184,7 @@ export class SpawnHost {
     const { processTable, dispatcher } = this.kernel;
     if (tx.created) {
       await processTable.releaseCwdSnapshot(tx.prevRef);
-      if (!dispatcher.hasAttachedLaneForPid(tx.context)) {
+      if (!dispatcher.hasAttachedLaneForContext(tx.context)) {
         await processTable.discardUnattachedProcess(
           tx.context,
           tx.incarnation,
@@ -220,9 +220,7 @@ export class SpawnHost {
     authorityTag: number,
   ): bigint {
     const { dispatcher, processTable } = this.kernel;
-    // The dispatcher names a lane's context `pid`.
-    const { parentPid: parentContext, parentIncarnation } =
-      dispatcher.prepareForkEnter(parentLaneId);
+    const { parentContext, parentIncarnation } = dispatcher.prepareForkEnter(parentLaneId);
     const child = processTable.enterForkChild(
       parentContext,
       parentIncarnation,
