@@ -492,8 +492,7 @@ test("an exec clones its successor over the page's host port, not the owner's au
   expect(f.alive((await execOnce(f, "retired")).context)).toBe(false);
   const after = f.spawnCalls();
   expect(after.port).toBeGreaterThan(before.port);
-  // The source's spawn stages its record over the lane once; the exec adds nothing there.
-  expect(after.lane - before.lane).toBe(1);
+  expect(after.lane).toBe(before.lane);
 });
 
 test("an exec stages its successor's record with the program the exec asked for", async () => {
