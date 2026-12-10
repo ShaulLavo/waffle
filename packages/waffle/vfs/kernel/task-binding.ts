@@ -1,4 +1,5 @@
 import { objectFreeze } from "../../proc/intrinsics/core.ts";
+import { taskLessLockOwner } from "../locks.js";
 
 /**
  * A filesystem context is named by its context key. The process owner's task id rides on it
@@ -24,7 +25,7 @@ export const NO_TASK_BINDING: TaskBinding = objectFreeze({
  * I14). A context with no task owns its locks alone, under a negative key no task id can take.
  */
 export function lockOwnerOf(context: number, taskPid: number): number {
-  return taskPid === NO_TASK ? -context : taskPid;
+  return taskPid === NO_TASK ? taskLessLockOwner(context) : taskPid;
 }
 
 const WORD_BITS = 32n;

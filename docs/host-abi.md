@@ -505,7 +505,11 @@ replacement, or disposal.
 
 In-process synchronous hosts with a non-VFS standalone `ExecutableRegistry` evaluate
 `exec_access` synchronously via `execAccessSync`; in-process JavaScript embedders query
-`ProcessSupervisor.execAccess(pid, path, cwd)`. An unmigrated single-thread in-process Wasm
+`ProcessSupervisor.execAccess(pid, path, cwd)`. A relative `path` with an empty `cwd` resolves
+against the caller's filesystem context, which the process table does not know: the embedder
+passes it as the `filesystemContextKey` option (for a `WorkerProcessBroker`, its
+`filesystemContextKey(transport)` option), and without it such a query returns `-ENOTSUP` (`-58`).
+Absolute paths need no context. An unmigrated single-thread in-process Wasm
 guest running against an async VFS receives `-ENOTSUP` (`-58`); migrate such guests onto a
 Worker host (`WorkerProcessClient` + `WorkerProcessBroker` / `BrowserProcessBroker`). Poll
 subscription kind 5 is retired and returns `-EINVAL` (`-28`).
@@ -2268,7 +2272,8 @@ return `EINVAL` (`28`); offsets above `Number.MAX_SAFE_INTEGER` return `EOVERFLO
 - `F_GETLK` / `F_OFD_GETLK` require `type` to be `F_RDLCK` or `F_WRLCK` (`F_UNLCK` returns
   `EINVAL`, `28`), validate the 24-byte little-endian output span at `out_ptr` (`EFAULT`, `21`, if
   invalid), and write `{ u32 type, i32 pid, i64 start, i64 len }` (`type = F_UNLCK` when no
-  conflict exists; `pid = -1` for conflicting OFD locks).
+  conflict exists; `pid = -1` for conflicting OFD locks, and `pid = 0` for a POSIX lock held by
+  a handle that runs for no process, such as a public file handle).
 - Blocking waits (`F_SETLKW`, `F_OFD_SETLKW`, and `fd_flock` without `LOCK_NB`) wait outside the
   VFS kernel's mutation path so lock holders can unlock, close or exit without
   stalling. POSIX `F_SETLKW` checks the wait-for graph and returns `EDEADLK` (`16`) on cycles.

@@ -381,11 +381,14 @@ test("Worker Wasm guest and ProcessSupervisor.execAccess return identical outcom
     for (let i = 0; i < cases.length; i++) {
       const [path, cwd, expected] = cases[i]!;
       expect(workerResults[i]!.result, `worker ${path} from ${cwd}`).toBe(expected);
-      expect(await f.supervisor.execAccess(f.supervisorRoot, path, cwd), `sup ${path}`).toBe(
-        expected,
-      );
+      // The supervisor knows no filesystem contexts: an empty cwd names the caller's.
+      const kernelCwd = cwd === "" ? { filesystemContextKey: f.fsIdentity.contextKey } : undefined;
+      expect(
+        await f.supervisor.execAccess(f.supervisorRoot, path, cwd, kernelCwd),
+        `sup ${path}`,
+      ).toBe(expected);
     }
-    // Empty cwd forwarded the caller's kernel filesystem PID via cwdContext.
+    // An empty cwd forwarded the caller's filesystem context key via cwdContext.
     expect(
       f.lookups.some((l) => l.path === "local-tool" && l.cwdContextKey === f.fsIdentity.contextKey),
     ).toBe(true);

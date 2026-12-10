@@ -4,6 +4,8 @@ import { reserveDirectoryProcess } from "../proc/directory.js";
 import { EXEC_ACCESS_CELL, EXEC_ACCESS_COMPLETION_BYTES, ExecAccessState } from "../proc/exec.js";
 import { MAX_ACTIVE_EXEC_ACCESS } from "../proc/exec-access.js";
 import { ProcessErrno } from "../proc/types.js";
+import { Errno } from "../vfs/errno.js";
+import type { ExecutableCwdContext } from "../vfs/types.js";
 import type { WorkerProcessMessage, WorkerProcessTransport } from "../proc/worker-client.js";
 import { TestVfs as MemFS } from "./vfs-test-fs.js";
 import { isolatedProcess } from "./fixtures/isolated-process.js";
@@ -21,7 +23,14 @@ function gate() {
   return Promise.withResolvers<void>();
 }
 
-function createFixture() {
+interface FixtureOptions {
+  /** The broker's answer for the root's filesystem context key. */
+  readonly filesystemContextKey?: number;
+  /** Each filesystem context's current directory, which relative kernel-cwd lookups resolve against. */
+  readonly contextCwds?: ReadonlyMap<number, string>;
+}
+
+function createFixture(options: FixtureOptions = {}) {
   const fs = new MemFS();
   fs.mkdirp("/bin/dir");
   fs.writeFile("/bin/guest", new Uint8Array());
@@ -36,7 +45,16 @@ function createFixture() {
   const slowGates = new Map<string, ReturnType<typeof gate>>();
   let slowStarted = 0;
   const slowWaiters = new Set<() => void>();
-  const lookupEntry = async (path: string) => {
+  const contextLookups: number[] = [];
+  const inContextCwd = (path: string, cwdContext: ExecutableCwdContext | undefined): string => {
+    if (path.startsWith("/") || !cwdContext || !("context" in cwdContext)) return path;
+    contextLookups.push(cwdContext.context);
+    const cwd = options.contextCwds?.get(cwdContext.context);
+    if (cwd === undefined) throw { errno: Errno.ESRCH };
+    return `${cwd}/${path}`;
+  };
+  const lookupEntry = async (requested: string, cwdContext?: ExecutableCwdContext) => {
+    const path = inContextCwd(requested, cwdContext);
     startedCount++;
     for (const notify of startedWaiters) notify();
     const pathGate = slowGates.get(path);
@@ -80,8 +98,8 @@ function createFixture() {
       awaitPendingFence: () => undefined,
     } as never,
     probe: lookupEntry,
-    acquireLease: async (path: string) => {
-      const hit = await lookupEntry(path);
+    acquireLease: async (path: string, cwdContext?: ExecutableCwdContext) => {
+      const hit = await lookupEntry(path, cwdContext);
       if (!hit) return undefined;
       return {
         ...hit,
@@ -174,6 +192,9 @@ function createFixture() {
     codec,
     canExec: () => true,
     stageExec: async () => ({ resources: [] }),
+    ...(options.filesystemContextKey === undefined
+      ? {}
+      : { filesystemContextKey: () => options.filesystemContextKey }),
   });
   broker.adoptRoot(transport);
   const client = new WorkerProcessClient({
@@ -196,6 +217,7 @@ function createFixture() {
     messages,
     registry,
     fs,
+    contextLookups,
     unregister: (path: string) => registered.delete(path),
     startedCount: () => startedCount,
     abortedSignals: () => abortedSignals,
@@ -289,6 +311,55 @@ for (const [path, expected] of [
     }
   });
 }
+
+test("an empty cwd resolves against the sender's filesystem context, not its task pid", async () => {
+  const context = 7;
+  const probe = createFixture();
+  const pid = probe.client.pid;
+  probe.close();
+  expect(pid).not.toBe(context);
+  // The task pid's number names another context, whose directory holds no `guest`.
+  const f = createFixture({
+    filesystemContextKey: context,
+    contextCwds: new Map([
+      [context, "/bin"],
+      [pid, "/bin/dir"],
+    ]),
+  });
+  try {
+    const ticket = f.client.requestExecAccess(f.client.pid, "./guest", "");
+    await f.deliver();
+    expect(ticket.poll()).toBe(0);
+    expect(f.contextLookups).toEqual([context]);
+  } finally {
+    f.close();
+  }
+});
+
+test("a relative path with an empty cwd is unsupported when the broker knows no filesystem context", async () => {
+  const f = createFixture();
+  try {
+    const ticket = f.client.requestExecAccess(f.client.pid, "./guest", "");
+    await f.deliver();
+    expect(ticket.poll()).toBe(-ProcessErrno.NOTSUP);
+    expect(f.contextLookups).toEqual([]);
+    expect(f.startedCount()).toBe(0);
+  } finally {
+    f.close();
+  }
+});
+
+test("an absolute path with an empty cwd needs no filesystem context", async () => {
+  const f = createFixture();
+  try {
+    const ticket = f.client.requestExecAccess(f.client.pid, "/bin/guest", "");
+    await f.deliver();
+    expect(ticket.poll()).toBe(0);
+    expect(f.contextLookups).toEqual([]);
+  } finally {
+    f.close();
+  }
+});
 
 test("WorkerProcessClient reuses its 8-byte SAB after DONE and allocates a fresh SAB after cancel", async () => {
   const f = createFixture();
