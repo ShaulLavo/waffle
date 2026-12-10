@@ -65,11 +65,15 @@ async function fixture(run: (root: string) => Promise<void>): Promise<void> {
     await rm(root, { recursive: true, force: true });
   }
 }
+/** A cleanup bound that prompt teardown never reaches, even on a loaded machine. */
+const promptCleanupMs = 2000;
+/** The cleanup bound for tests that hold a producer or driver stop open past it. */
+const heldCleanupMs = 40;
 function options(root: string, extra: Partial<RunOptions> = {}): RunOptions {
   return {
     scratchRoot: root,
     resultPath: join(root, "result.json"),
-    cleanupTimeoutMs: 40,
+    cleanupTimeoutMs: promptCleanupMs,
     ...extra,
   };
 }
@@ -392,7 +396,10 @@ for (const settles of [true, false]) {
           allocated++;
           return driver();
         },
-        options(root, { signal: controller.signal }),
+        options(root, {
+          signal: controller.signal,
+          cleanupTimeoutMs: settles ? promptCleanupMs : heldCleanupMs,
+        }),
       );
       expect(result.exit).toBe(2);
       expect([allocated, calls]).toEqual([0, 1]);
@@ -1045,7 +1052,7 @@ test("producer expiry retains unjoined scratch and never resumes dispatch after 
         allocated++;
         return driver();
       },
-      options(root),
+      options(root, { cleanupTimeoutMs: heldCleanupMs }),
     );
     expect(result.exit).toBe(2);
     expect(result.cleanup.scratch.status).toBe("unconfirmed");
@@ -1063,7 +1070,11 @@ for (const failure of ["reject", "hang"] as const) {
         d = driver();
       d.stop = () =>
         failure === "hang" ? new Promise(() => {}) : Promise.reject(new Error("STOP_FAILURE"));
-      const result = await runPageSuite(a, () => d, options(root));
+      const result = await runPageSuite(
+        a,
+        () => d,
+        options(root, { cleanupTimeoutMs: heldCleanupMs }),
+      );
       expect(result.exit).toBe(2);
       expect(result.runComplete).toBe(true);
       expect(result.cleanup.session.status).toBe("unconfirmed");

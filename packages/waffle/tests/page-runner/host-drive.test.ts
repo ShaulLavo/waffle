@@ -143,22 +143,28 @@ class HostDriver extends FakeDriver {
     return value;
   }
 }
+/** Budgets no prompt case reaches, even on a loaded machine. */
 const budgets = {
   hello: 1000,
   heartbeat: 1000,
-  case: 80,
+  case: 2000,
   teardown: 1000,
   caseDocument: 2000,
   group: 2000,
   run: 5000,
 };
-function adapter(drive: (host: HostCase) => Promise<unknown>): SuiteAdapter<null> {
+/** A case budget for tests whose body outlasts it on purpose. */
+const expiringCase = { ...budgets, case: 80 };
+function adapter(
+  drive: (host: HostCase) => Promise<unknown>,
+  limits: Budgets = budgets,
+): SuiteAdapter<null> {
   return {
     suite: "host-unit",
     inventory: () => [{ id: "host", label: "host", request: () => null, drive }],
     policy: { listIds: () => ["host"], requireResult: true, check() {} },
     assets: async () => ({}),
-    budgets: () => budgets,
+    budgets: () => limits,
   };
 }
 async function fixture(run: (root: string) => Promise<void>): Promise<void> {
@@ -186,9 +192,55 @@ test("host fixtures use the configured scratch root", async () => {
     await rm(parent, { recursive: true, force: true });
   }
 });
-function options(root: string) {
-  return { scratchRoot: root, resultPath: join(root, "result.json"), cleanupTimeoutMs: 35 };
+/** A cleanup bound that prompt teardown never reaches, even on a loaded machine. */
+const promptCleanupMs = 2000;
+/**
+ * The cleanup bound for tests that hold a callback, command or preflight open past it, so the
+ * bound itself is what ends their cleanup wait.
+ */
+const heldCleanupMs = 35;
+function options(root: string, cleanupTimeoutMs = promptCleanupMs) {
+  return { scratchRoot: root, resultPath: join(root, "result.json"), cleanupTimeoutMs };
 }
+/**
+ * A `performance.now()` the test holds still and steps. A host body's deadline, the case monitor
+ * and host sleeps all read this clock, so a deadline passes exactly when the test steps past it,
+ * however slow the machine is. `release` lets time run on from the held reading.
+ */
+function heldClock() {
+  const real = performance.now.bind(performance);
+  let held: number | undefined = real();
+  let offset = 0;
+  const now = spyOn(performance, "now").mockImplementation(() => held ?? real() + offset);
+  return {
+    step(ms: number): void {
+      held = (held ?? real() + offset) + ms;
+    },
+    release(): void {
+      if (held === undefined) return;
+      offset = held - real();
+      held = undefined;
+    },
+    restore: () => now.mockRestore(),
+  };
+}
+type HeldClock = ReturnType<typeof heldClock>;
+/** Lets time run on and settles `expired` once a body's signal aborts. */
+function releaseOnExpiry(
+  signal: AbortSignal,
+  clock: HeldClock,
+  expired: PromiseWithResolvers<void>,
+): void {
+  signal.addEventListener(
+    "abort",
+    () => {
+      clock.release();
+      expired.resolve();
+    },
+    { once: true },
+  );
+}
+const bodyTimeout = { status: "fail", detail: "Error: Host setup/body timed out" };
 
 test("host admission has no page case-start and task completion may precede dispatch response", () =>
   fixture(async (root) => {
@@ -222,7 +274,7 @@ for (const late of [false, true]) {
           rejected++;
         }
         return true;
-      });
+      }, expiringCase);
       let timer: ReturnType<typeof setTimeout> | undefined;
       if (late) {
         const callback = a.inventory()[0]?.drive;
@@ -246,7 +298,7 @@ for (const late of [false, true]) {
         ];
       }
       try {
-        const result = await runPageSuite(a, () => d, options(root));
+        const result = await runPageSuite(a, () => d, options(root, heldCleanupMs));
         expect(result.exit).toBe(2);
         expect(result.cleanup.session.status).toBe("confirmed");
         expect(result.cleanup.scratch.status).toBe("unconfirmed");
@@ -276,7 +328,7 @@ test("callback ownership precedes synchronous signal reentry and session destruc
           return true;
         }),
         () => d,
-        { ...options(root), signal: controller.signal },
+        { ...options(root, heldCleanupMs), signal: controller.signal },
       );
       expect(result.cleanup.session.status).toBe("confirmed");
       expect(result.cleanup.scratch.status).toBe("unconfirmed");
@@ -295,7 +347,7 @@ test("synchronous callback expiry cannot pass even before its timer tick", () =>
         performance.now();
       }
       return true;
-    });
+    }, expiringCase);
     const result = await runPageSuite(a, () => d, options(root));
     expect(result.exit).toBe(1);
     expect(d.verdicts[0]?.status).toBe("fail");
@@ -501,21 +553,40 @@ test("a command queued before expiry cannot mutate after its handle wait settles
   fixture(async (root) => {
     const d = new HostDriver();
     const handle = d.handle.bind(d);
-    const result = await runPageSuite(
-      adapter(async (host) => {
-        d.handle = async () => {
-          await Bun.sleep(100);
-          return handle();
-        };
-        await host.script("window.effects.push(11)");
-        return true;
-      }),
-      () => d,
-      options(root),
-    );
-    expect(result.exit).toBe(1);
-    expect(d.effects).toEqual([]);
-    expect(d.verdicts).toHaveLength(1);
+    const waiting = Promise.withResolvers<void>();
+    const expired = Promise.withResolvers<void>();
+    let clock: HeldClock | undefined;
+    let queuedBeforeExpiry = false;
+    try {
+      const result = await runPageSuite(
+        adapter(async (host) => {
+          const held = heldClock();
+          clock = held;
+          releaseOnExpiry(host.signal, held, expired);
+          d.handle = async () => {
+            waiting.resolve();
+            await expired.promise;
+            return handle();
+          };
+          const command = host.script("window.effects.push(11)");
+          await waiting.promise;
+          queuedBeforeExpiry = !host.signal.aborted;
+          held.step(host.remainingMs() + 1);
+          await command;
+          return true;
+        }, expiringCase),
+        () => d,
+        options(root),
+      );
+      expect(queuedBeforeExpiry).toBe(true);
+      expect(result.outcomes.host).toMatchObject(bodyTimeout);
+      expect(result.exit).toBe(1);
+      expect(d.effects).toEqual([]);
+      expect(d.verdicts).toHaveLength(1);
+    } finally {
+      clock?.restore();
+      expired.resolve();
+    }
   }));
 test("a command with an expired waiter stays owned until its actual settlement", async () => {
   const consumers = new HostConsumers(),
@@ -542,7 +613,7 @@ test("a late in-flight command cannot dispatch after checked teardown retains it
     });
     a.budgets = () => ({ ...budgets, run: 300 });
     try {
-      const result = await runPageSuite(a, () => d, options(root));
+      const result = await runPageSuite(a, () => d, options(root, heldCleanupMs));
       const before = JSON.stringify(result);
       expect(result.exit).toBe(2);
       expect(result.cleanup.scratch.status).toBe("unconfirmed");
@@ -877,7 +948,7 @@ async function allocationDispatchOrder(root: string, atDeadline: boolean): Promi
     await host.allocateDatabase("host-storage");
     returned = true;
     return true;
-  });
+  }, expiringCase);
   a.policy = { ...a.policy, allocation: ownedDatabase("host-storage") };
   const running = runPageSuite(a, () => d, options(root));
   try {
@@ -890,7 +961,7 @@ async function allocationDispatchOrder(root: string, atDeadline: boolean): Promi
     await new Promise<void>((resolve) => setImmediate(resolve));
     expect(d.completionBeforeResponse).toBe(true);
     expect(returned).toBe(false);
-    now.mockReturnValue(100 + budgets.case - (atDeadline ? 0 : 1));
+    now.mockReturnValue(100 + expiringCase.case - (atDeadline ? 0 : 1));
     response.resolve();
     const result = await running;
     expect(result.exit, JSON.stringify(result)).toBe(atDeadline ? 1 : 0);
@@ -1251,7 +1322,7 @@ test("aborted allocation wait retains its actual command and callback until they
     a.policy = { ...a.policy, allocation: ownedDatabase("host-storage") };
     a.budgets = () => ({ ...budgets, run: 300 });
     try {
-      const result = await runPageSuite(a, () => d, options(root));
+      const result = await runPageSuite(a, () => d, options(root, heldCleanupMs));
       await dispatched.promise;
       const saved = JSON.stringify(result);
       expect(result.exit).toBe(2);
@@ -1272,21 +1343,42 @@ test("late window selection cannot dispatch a retained user script after revocat
   fixture(async (root) => {
     const driver = new HostDriver();
     const original = driver.selectWindow.bind(driver);
+    const selecting = Promise.withResolvers<void>();
+    const expired = Promise.withResolvers<void>();
     driver.selectWindow = async (handle) => {
-      if (driver.phase === "driving") await Bun.sleep(130);
+      if (driver.phase === "driving") {
+        selecting.resolve();
+        await expired.promise;
+      }
       await original(handle);
     };
-    const result = await runPageSuite(
-      adapter(async (host) => {
-        await host.script("window.effects.push(17);");
-        return true;
-      }),
-      () => driver,
-      options(root),
-    );
-    expect(driver.effects).toEqual([]);
-    expect(result.exit).toBe(1);
-    expect(result.cleanup.session.status).toBe("confirmed");
+    let clock: HeldClock | undefined;
+    let selectedBeforeExpiry = false;
+    try {
+      const result = await runPageSuite(
+        adapter(async (host) => {
+          const held = heldClock();
+          clock = held;
+          releaseOnExpiry(host.signal, held, expired);
+          const command = host.script("window.effects.push(17);");
+          await selecting.promise;
+          selectedBeforeExpiry = !host.signal.aborted;
+          held.step(host.remainingMs() + 1);
+          await command;
+          return true;
+        }, expiringCase),
+        () => driver,
+        options(root),
+      );
+      expect(selectedBeforeExpiry).toBe(true);
+      expect(result.outcomes.host).toMatchObject(bodyTimeout);
+      expect(driver.effects).toEqual([]);
+      expect(result.exit).toBe(1);
+      expect(result.cleanup.session.status).toBe("confirmed");
+    } finally {
+      clock?.restore();
+      expired.resolve();
+    }
   }));
 test("several individually bounded operations can exceed the operation budget in total", () =>
   fixture(async (root) => {
@@ -1416,20 +1508,26 @@ test(
   "an already expired body rejects an extension and a returned capability stays revoked",
   withHostFixture(async (root) => {
     let captured: HostCase | undefined;
+    let rejected = false;
     const result = await runPageSuite(
       adapter(async (host) => {
         captured = host;
-        const now = spyOn(performance, "now").mockReturnValue(performance.now() + 81);
+        const expiredAt = performance.now() + host.remainingMs() + 1;
+        const now = spyOn(performance, "now").mockReturnValue(expiredAt);
         try {
+          // An extension well past the original case budget, still inside the document bound.
           expect(() => host.setTimeout(1000)).toThrow("timed out");
+          rejected = true;
         } finally {
           now.mockRestore();
         }
         return true;
-      }),
+      }, expiringCase),
       () => new HostDriver(),
       options(root),
     );
+    expect(rejected).toBe(true);
+    expect(result.outcomes.host).toMatchObject(bodyTimeout);
     expect(result.exit).toBe(1);
     expect(() => captured?.setTimeout(1000)).toThrow();
   }),
@@ -1449,26 +1547,37 @@ test(
       }
       return script(source);
     };
+    let clock: HeldClock | undefined;
+    let crossed = false;
     try {
       const result = await runPageSuite(
         adapter(async (host) => {
+          const time = heldClock();
+          clock = time;
           const command = host.script("window.effects.push(23);");
           await entered.promise;
-          const sleeping = host.sleep(110);
+          const original = host.remainingMs();
+          // The sleep's timer is armed for the original deadline; it wakes 30 ms past it.
+          const sleeping = host.sleep(original + 30);
           host.setTimeout(400);
+          time.step(original + 30);
           await sleeping;
+          crossed = host.remainingMs() < 400 - expiringCase.case;
           expect(host.signal.aborted).toBe(false);
           held.resolve();
           await command;
+          time.release();
           return true;
-        }),
+        }, expiringCase),
         () => d,
         { ...options(root), cleanupTimeoutMs: 500 },
       );
+      expect(crossed).toBe(true);
       expect(result.exit).toBe(0);
       expect(d.effects).toEqual([23]);
       expect(result.cleanup.scratch.status).toBe("confirmed");
     } finally {
+      clock?.restore();
       held.resolve();
     }
   }),
@@ -1598,7 +1707,7 @@ test(
         await expect(host.sleep(2_147_483_648)).rejects.toThrow("timed out");
         checked = true;
         return true;
-      }),
+      }, expiringCase),
       () => new HostDriver(),
       options(root),
     );
@@ -1677,7 +1786,7 @@ for (const interrupted of [false, true]) {
       a.budgets = () => ({ ...budgets, teardown: 80 });
       try {
         const result = await runPageSuite(a, () => driver, {
-          ...options(root),
+          ...options(root, heldCleanupMs),
           signal: controller.signal,
         });
         expect(result.exit).toBe(2);
@@ -1722,7 +1831,7 @@ test(
     const started = performance.now();
     try {
       const result = await runPageSuite(a, () => driver, {
-        ...options(root),
+        ...options(root, heldCleanupMs),
         signal: controller.signal,
       });
       expect(deadline - revokedAt).toBeGreaterThan(100);
@@ -1791,12 +1900,19 @@ test(
   withHostFixture(async (root) => {
     const driver = new HostDriver();
     const entered = Promise.withResolvers<void>();
+    // The asset work outlives the 40 ms teardown and settles once run cleanup starts.
+    const settle = Promise.withResolvers<void>();
+    const stop = driver.stop.bind(driver);
+    driver.stop = () => {
+      settle.resolve();
+      return stop();
+    };
     let request: Promise<Response> | undefined;
     const a = adapter(async (host) => {
       host.holdAsset("/programs/test-guest.wasm", async (held) => {
         await held.continue();
         entered.resolve();
-        await Bun.sleep(200);
+        await settle.promise;
       });
       request = fetch(`${driver.origin}/programs/test-guest.wasm`, {
         headers: { Referer: driver.currentURL },
@@ -1823,6 +1939,7 @@ test(
       expect(result.cleanup.server.status).toBe("confirmed");
       expect(result.cleanup.scratch.status).toBe("confirmed");
     } finally {
+      settle.resolve();
       await request?.catch(() => {});
     }
   }),
@@ -2069,24 +2186,30 @@ test("runPageSuite records one run-timeout when a host command sees the absolute
   }));
 for (const key of ["Home", "ArrowUp", "ArrowRight", "Enter"] as const) {
   test(`host press ${key} uses the existing queue and guarded script afterward`, async () => {
-    const f = keyUnit();
-    const effects: string[] = [];
-    f.d.press = async (actual, control) => {
-      await control.dispatch(async () => {
-        effects.push(actual);
+    // No deadline is under test, so the clock stays still for the whole case.
+    const clock = heldClock();
+    try {
+      const f = keyUnit();
+      const effects: string[] = [];
+      f.d.press = async (actual, control) => {
+        await control.dispatch(async () => {
+          effects.push(actual);
+        });
+      };
+      await keyBody(f, async (host) => {
+        await host.script("window.effects.push(1)");
+        await host.press(key);
+        await host.script("window.effects.push(2)");
+        return true;
       });
-    };
-    await keyBody(f, async (host) => {
-      await host.script("window.effects.push(1)");
-      await host.press(key);
-      await host.script("window.effects.push(2)");
-      return true;
-    });
-    expect(effects).toEqual([key]);
-    expect(f.d.effects).toEqual([1, 2]);
-    expect(await f.consumers.join(100)).toBe(true);
-    expect(f.c.outcomes.host?.status).toBe("pass");
-    expect("press" in f.host.transport).toBe(false);
+      expect(effects).toEqual([key]);
+      expect(f.d.effects).toEqual([1, 2]);
+      expect(await f.consumers.join(100)).toBe(true);
+      expect(f.c.outcomes.host?.status).toBe("pass");
+      expect("press" in f.host.transport).toBe(false);
+    } finally {
+      clock.restore();
+    }
   });
 }
 test("malformed runtime keys and extra press arguments reject before remote work", async () => {
@@ -2405,7 +2528,7 @@ for (const end of ["fulfill", "reject"] as const) {
           run: 15_000,
         });
         try {
-          const result = await runPageSuite(a, () => driver, options(root));
+          const result = await runPageSuite(a, () => driver, options(root, heldCleanupMs));
           expect(result.exit).toBe(2);
           expect(result.cleanup.session.status).toBe("unconfirmed");
           expect(result.cleanup.scratch.status).toBe("unconfirmed");
@@ -2459,9 +2582,9 @@ for (const end of ["fulfill", "reject", "pending"] as const) {
         await queued;
         return true;
       });
-      a.budgets = () => ({ ...budgets, teardown: 35 });
+      a.budgets = () => ({ ...expiringCase, teardown: 35 });
       try {
-        const result = await runPageSuite(a, () => driver, options(root));
+        const result = await runPageSuite(a, () => driver, options(root, heldCleanupMs));
         expect(result.exit).toBe(2);
         expect(edges).toEqual(end === "fulfill" ? ["down", "up"] : ["down"]);
         expect(taskEntered).toBe(false);
@@ -2581,7 +2704,7 @@ for (const stage of ["preflight", "input"] as const) {
       });
       a.budgets = () => ({ ...budgets, teardown: 35 });
       try {
-        const result = await runPageSuite(a, () => driver, options(root));
+        const result = await runPageSuite(a, () => driver, options(root, heldCleanupMs));
         expect(result.exit).toBe(2);
         expect(result.cleanup.session.status).toBe("confirmed");
         expect(result.cleanup.scratch.status).toBe("unconfirmed");
