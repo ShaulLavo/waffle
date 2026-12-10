@@ -30,7 +30,7 @@ import {
 import { NodeKinds } from "./node-kinds.js";
 import { O_CREAT, O_DIRECTORY, O_EXCL, O_TRUNC, PREVIEW1_OFLAGS } from "./wasi/preview1-flags.js";
 import { OpenAccess } from "./open-access.js";
-import { SyntheticName } from "./synthetic-names.js";
+import { descriptorForName, SyntheticName } from "./synthetic-names.js";
 import {
   mentionsSyntheticFile,
   servedSyntheticFile,
@@ -41,21 +41,21 @@ import {
 export function retainIntent(
   base: bigint,
   fdflags: number,
-  forceWrite = false,
+  truncate = false,
 ): RetainIntent | undefined {
   const read = (base & READ) !== 0n;
-  const write = (base & WRITE) !== 0n || forceWrite;
+  const write = (base & WRITE) !== 0n;
   const append = (fdflags & FDFLAG_APPEND) !== 0;
   const sync = (fdflags & (FDFLAG_DSYNC | FDFLAG_RSYNC | FDFLAG_SYNC)) !== 0;
   const nonblock = (fdflags & FDFLAG_NONBLOCK) !== 0;
   if (!read && !write) {
-    if (!append && !sync && !nonblock) return undefined;
-    return { append, sync, nonblock };
+    if (!append && !sync && !nonblock && !truncate) return undefined;
+    return { append, sync, nonblock, truncate };
   }
   let access: NonNullable<RetainIntent["access"]> = OpenAccess.READ;
   if (read && write) access = OpenAccess.READWRITE;
   else if (write) access = OpenAccess.WRITE;
-  return { access, append, sync, nonblock };
+  return { access, append, sync, nonblock, truncate };
 }
 
 export type DescriptorPath =
@@ -161,15 +161,11 @@ function reopenInode(
   if (stat.kind === NodeKinds.SOCKET) return -60;
   if (deniesAccess(fs, sourceHandle, base)) return -2;
   if (oflags & O_DIRECTORY) return -54;
-  // Linux ignores O_TRUNC on anything but a regular file, such as a FIFO.
-  const truncate = (oflags & O_TRUNC) !== 0 && stat.kind === NodeKinds.FILE;
+  // The filesystem's open empties only a regular file, as Linux ignores O_TRUNC on a device or FIFO.
+  const truncate = (oflags & O_TRUNC) !== 0;
   const handle = fs.reopen(sourceHandle, { ...retainIntent(base, fdflags, truncate), grant });
   let owned = false;
   try {
-    if (truncate) {
-      const error = fs.resize(handle, 0n, true);
-      if (error) return -error;
-    }
     const resource = {
       kind: "file" as const,
       handle,
@@ -201,13 +197,10 @@ export function openInode(
   // A filesystem create already decided access, including the creator's right to any new mode.
   if (!opened && deniesAccess(fs, handle, base)) return -2;
   if (oflags & O_DIRECTORY && kind !== NodeKinds.DIRECTORY) return -54;
-  // Linux ignores O_TRUNC on anything but a regular file, such as a FIFO.
-  if (oflags & O_TRUNC && stat.kind === NodeKinds.FILE) {
-    const error = fs.resize(handle, 0n, true);
-    if (error) return -error;
-  }
+  // The filesystem's open empties only a regular file, as Linux ignores O_TRUNC on a device or FIFO.
+  const truncate = (oflags & O_TRUNC) !== 0;
   // A kernel-backed filesystem authorizes these rights against the authority directory's grant.
-  const owned = fs.retain(handle, { ...retainIntent(base, fdflags), grant });
+  const owned = fs.retain(handle, { ...retainIntent(base, fdflags, truncate), grant });
   const resource =
     kind === NodeKinds.DIRECTORY
       ? ({ kind, handle: owned } as const)
@@ -229,8 +222,8 @@ function descriptorPath(path: string): number | undefined {
   if (path === "/dev/stdin") return 0;
   if (path === "/dev/stdout") return 1;
   if (path === "/dev/stderr") return 2;
-  const match = /^\/(?:dev\/fd|proc\/self\/fd)\/(\d+)$/.exec(path);
-  return match ? Number(match[1]) : undefined;
+  const match = /^\/(?:dev\/fd|proc\/self\/fd)\/([^/]+)$/.exec(path);
+  return match ? descriptorForName(match[1]!) : undefined;
 }
 
 function devicePath(path: string): "null" | undefined {
@@ -328,7 +321,7 @@ function shadowedParents(name: string): readonly string[] {
     name === SyntheticName.STDERR
   )
     return ["dev"];
-  return /^\d+$/.test(name) ? ["dev/fd", "proc/self/fd"] : [];
+  return descriptorForName(name) === undefined ? [] : ["dev/fd", "proc/self/fd"];
 }
 
 /** Whether an ordinary lookup landed on a physical entry that a virtual name replaces, however

@@ -1,9 +1,10 @@
 //! `wafflify`: the native driver for the wafflify core.
 //!
 //! - `wafflify report <in.wasm> --json [--leaf <import-or-function>]` prints admission and the
-//!   fork closure for one module and, for the `wafflify.suspend` leaf, the transform's stats.
-//! - `wafflify transform <in.wasm> -o <out.wasm> --json [--no-record-helpers]` runs the fork
-//!   continuation transform and prints what it did.
+//!   fork closure for one module and, when the leaf is the `wafflify.suspend` import (the
+//!   default), the transform's stats.
+//! - `wafflify transform <in.wasm> -o <out.wasm> --json [--no-record-helpers]
+//!   [--split-copies-above <bytes>]` runs the fork continuation transform and prints what it did.
 //! - `wafflify abi --json` prints the fork continuation ABI constants.
 
 use serde_json::{Value, json};
@@ -16,6 +17,7 @@ use wafflify::{
 const USAGE: &str = "usage:
   wafflify report <in.wasm> --json [--leaf <module.name | function>]
   wafflify transform <in.wasm> -o <out.wasm> --json [--no-record-helpers]
+                     [--split-copies-above <bytes>]
   wafflify abi --json";
 
 struct ReportArgs {
@@ -46,6 +48,14 @@ fn parse_transform(rest: &[String]) -> Result<Command, String> {
             "--json" => json = true,
             "-o" => output = Some(rest.next().ok_or("-o needs a path")?.clone()),
             "--no-record-helpers" => options.levers.record_helpers = false,
+            "--split-copies-above" => {
+                let bytes = rest
+                    .next()
+                    .ok_or("--split-copies-above needs a byte count")?;
+                options.split_copies_above = bytes
+                    .parse()
+                    .map_err(|_| format!("--split-copies-above: {bytes} is not a byte count"))?;
+            }
             flag if flag.starts_with('-') => return Err(format!("unknown flag {flag}")),
             path if input.is_none() => input = Some(path.to_owned()),
             extra => return Err(format!("unexpected argument {extra}")),
@@ -137,14 +147,15 @@ fn report(args: &ReportArgs) -> Result<Value, String> {
     let analysis = wafflify::analyze(&bytes, &args.options)
         .map_err(|error| format!("{}: {error}", args.input))?;
     let mut value = report_json(&args.input, &analysis);
-    value["transform"] = report_transform(&bytes, args, &analysis);
+    value["transform"] = report_transform(&bytes, &analysis);
     Ok(value)
 }
 
-/// The transform's own stats when the leaf is `wafflify.suspend`, which is the only leaf the
-/// transform takes, and the module is admitted; its error when it refuses the module.
-fn report_transform(bytes: &[u8], args: &ReportArgs, analysis: &Analysis) -> Value {
-    if args.options.leaf.is_some() || analysis.leaf.is_none() || !analysis.rejections.is_empty() {
+/// The transform's own stats when the leaf resolves to the `wafflify.suspend` import, which is
+/// the only leaf the transform takes, and the module is admitted; its error when it refuses the
+/// module.
+fn report_transform(bytes: &[u8], analysis: &Analysis) -> Value {
+    if !analysis.leaf_is_suspend() || !analysis.rejections.is_empty() {
         return Value::Null;
     }
     let options = TransformOptions::default();
@@ -171,6 +182,7 @@ fn stats_json(stats: &TransformStats, options: &TransformOptions) -> Value {
         "levers": {
             "recordHelpers": options.levers.record_helpers,
         },
+        "splitCopiesAbove": options.split_copies_above,
         "inputBytes": stats.input_bytes,
         "outputBytes": stats.output_bytes,
         "inputCodeBytes": stats.input_code_bytes,
@@ -196,6 +208,11 @@ fn stats_json(stats: &TransformStats, options: &TransformOptions) -> Value {
         "globalsImageBytes": stats.globals_image_bytes,
         "branchHints": stats.branch_hints,
         "branchHintBytes": stats.branch_hint_bytes,
+        "splitCopies": stats.split_copies,
+        "resumeBase": stats.resume_base,
+        "resumeBytes": stats.resume_bytes,
+        "largestRewindBodyBytes": stats.largest_rewind_body_bytes,
+        "rewindBodiesOverCutoff": stats.rewind_bodies_over_cutoff,
     })
 }
 
