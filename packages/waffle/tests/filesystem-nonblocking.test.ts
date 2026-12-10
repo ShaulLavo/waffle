@@ -7,7 +7,7 @@ import type { BlockAddress } from "../vfs/diskfs/format.js";
 import { DiskfsDriver } from "../vfs/diskfs/engine.js";
 import { VfsEngine } from "../vfs/engine.js";
 import { Errno, VfsErrnoError } from "../vfs/errno.js";
-import { KernelProcessTable } from "../vfs/kernel/index.js";
+import { FsContextTable } from "../vfs/kernel/index.js";
 import { VfsRuntimeClient } from "../vfs/runtime-bridge.js";
 import { LaneSupervisor, VfsGuestClient, VfsKernelDispatcher } from "../vfs/transport/index.js";
 import { atomicHost } from "./fixtures/wasi-atomic-host";
@@ -91,7 +91,7 @@ async function coldVolume(failReads?: { active: boolean }) {
   const driver = await DiskfsDriver.open(faulty);
   const engine = new VfsEngine();
   await engine.mount({ at: "/", driver });
-  const processTable = new KernelProcessTable(engine);
+  const processTable = new FsContextTable(engine);
   const supervisor = new LaneSupervisor({ ownerEpoch: 1 });
   const dispatcher = new VfsKernelDispatcher(engine, supervisor, { processTable });
   const admitted = supervisor.admitLane();

@@ -31,7 +31,7 @@ import {
   FD_RIGHT_POLL,
   FD_RIGHT_READ,
   FD_RIGHT_WRITE,
-  KernelProcessTable,
+  FsContextTable,
   pinSharedSlot,
   readSharedSlot,
   unpinSharedSlot,
@@ -884,7 +884,7 @@ test("blocking POSIX AF_UNIX connect parks on a full NetHelper listener and wake
 
 test("connectProcessSocketPath rejects with ESRCH when context retires while path resolution is suspended", async () => {
   const engine = new VfsEngine();
-  const processTable = new KernelProcessTable(engine);
+  const processTable = new FsContextTable(engine);
   const scopes = new SocketScopeRegistry(engine, processTable);
   const baseDriver = new TmpfsDriver();
   let lookupPaused!: () => void;
@@ -957,7 +957,7 @@ test("connectProcessSocketPath rejects with ESRCH when context retires while pat
 
 test("bindProcessSocketPath and connectProcessSocketPath revalidate AFTER suspended cwd cleanup and roll back bind", async () => {
   const engine = new VfsEngine();
-  const processTable = new KernelProcessTable(engine);
+  const processTable = new FsContextTable(engine);
   const scopes = new SocketScopeRegistry(engine, processTable);
   await engine.mount({ at: "/", driver: new TmpfsDriver(), type: "tmpfs" });
 
