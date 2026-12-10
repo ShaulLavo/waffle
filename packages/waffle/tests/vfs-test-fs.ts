@@ -136,6 +136,8 @@ export class TestVfs extends VfsWasiFileSystem {
     options: VfsWasiFileSystemOptions & {
       readonly backend?: "tmpfs" | "diskfs";
       readonly ttyTable?: SharedArrayBuffer;
+      /** Also mount the root read-only at this path, a second view of the same files. */
+      readonly readOnlyBindAt?: string;
     } = {},
   ) {
     const instanceId = nextInstanceId++;
@@ -156,6 +158,7 @@ export class TestVfs extends VfsWasiFileSystem {
         sab,
         slotTable,
         ...(options.ttyTable ? { ttyTable: options.ttyTable } : {}),
+        ...(options.readOnlyBindAt ? { readOnlyBindAt: options.readOnlyBindAt } : {}),
         port: channel.port1,
       },
       [channel.port1],

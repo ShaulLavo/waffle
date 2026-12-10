@@ -1,17 +1,14 @@
-import { deniesAccess, resolveDescriptorPath, type DescriptorPath } from "../fd-reopen.js";
+import { resolveDescriptorPath, type DescriptorPath } from "../fd-reopen.js";
 import { resolvePath } from "../embedder-paths.js";
 import type { FileHandle } from "../filesystem.js";
 import { NodeKinds } from "../node-kinds.js";
-import { RIGHT_FD_WRITE } from "../rights.js";
 import {
   EACCES,
-  EFBIG,
   EINVAL,
   EISDIR,
   ENOENT,
   FinalLookup,
   followsFinal,
-  isSupportedFileSize,
   wasiMachineId,
   wasiReadPathname,
   wasiRooted,
@@ -22,7 +19,8 @@ import type { PathDir } from "./paths.js";
 /**
  * `truncate`: set the size of the file `path` names, following a final link, without opening it.
  * As Linux's `vfs_truncate`, a directory is EISDIR and any other non-regular file EINVAL, each
- * before write permission, which comes before the size. The name is looked up as an open looks it
+ * before the kernel's own checks: a read-only mount is EROFS, then write permission, then a size
+ * above the largest file EFBIG. The name is looked up as an open looks it
  * up: descriptor and device names first, so `/dev/fd/N` names descriptor N's inode and
  * `/dev/null` is a device, then the filesystem.
  */
@@ -33,6 +31,9 @@ export function truncatePathIn(
   len: number,
   size: bigint,
 ): number {
+  // The guest's `off_t` arrives signed. As Linux's `do_sys_truncate`, a negative length is EINVAL
+  // before the name is looked up.
+  if (size < 0n) return EINVAL;
   const name = wasiReadPathname(state, ptr, len);
   const alias = resolveDescriptorPath(
     state.descriptors,
@@ -63,8 +64,7 @@ function truncateNode(state: WasiState, node: FileHandle, size: bigint): number 
   const kind = fs.stat(node).kind;
   if (kind === NodeKinds.DIRECTORY) return EISDIR;
   if (kind !== NodeKinds.FILE) return EINVAL;
-  if (!isSupportedFileSize(size)) return deniesAccess(fs, node, RIGHT_FD_WRITE) ? EACCES : EFBIG;
-  return fs.resize(node, Number(size), true);
+  return fs.resize(node, size, true);
 }
 
 /**
@@ -88,8 +88,5 @@ function truncateAlias(state: WasiState, alias: DescriptorPath, size: bigint): n
   if (resource.kind !== NodeKinds.FILE) return EINVAL;
   const fs = state.opts.fs;
   if (fs.stat(resource.handle).kind !== NodeKinds.FILE) return EINVAL;
-  if (!isSupportedFileSize(size)) {
-    return deniesAccess(fs, resource.handle, RIGHT_FD_WRITE) ? EACCES : EFBIG;
-  }
-  return fs.truncateInode(resource.handle, Number(size));
+  return fs.truncateInode(resource.handle, size);
 }

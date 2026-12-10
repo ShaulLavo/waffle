@@ -27,6 +27,7 @@ type WorkerMsg =
       readonly sab: SharedArrayBuffer;
       readonly slotTable?: SharedArrayBuffer;
       readonly ttyTable?: SharedArrayBuffer;
+      readonly readOnlyBindAt?: string;
       readonly cwd?: string;
       readonly park?: SharedArrayBuffer;
       readonly port: MessagePort;
@@ -108,6 +109,13 @@ function startInstance(msg: Extract<WorkerMsg, { type: "create-instance" }>): vo
           gid: 1000,
         }),
         type: "tmpfs",
+      });
+    }
+    if (msg.readOnlyBindAt) {
+      const source = await engine.openRoot("/");
+      await engine.bindMount(source, msg.readOnlyBindAt, {
+        readOnly: true,
+        createMountPoint: true,
       });
     }
     if (msg.ttyTable) {

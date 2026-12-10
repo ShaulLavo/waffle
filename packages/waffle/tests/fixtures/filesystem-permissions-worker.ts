@@ -14,7 +14,7 @@ self.onmessage = ({ data }: MessageEvent<VfsConnection | { inspect: true }>) => 
         permissions: fs.permissions(handle),
         read: fs.read(handle, [new Uint8Array(6)], 0),
         write: fs.write(handle, [new Uint8Array([1])], 0),
-        resize: fs.resize(handle, 0, true),
+        resize: fs.resize(handle, 0n, true),
         prior: Array.from(prior),
       });
     } finally {
