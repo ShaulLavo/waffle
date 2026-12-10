@@ -341,6 +341,9 @@ test("a spawned host command writes its redirected stdout through its own connec
 test("a spawn with no inherited fds makes no kernel trip: the page's attach creates its record with its image", async () => {
   const f = await fixture();
   const parent = await f.source();
+  // Named apart from its parent, so a record that kept the parent's image would show.
+  const executable = "a-created-child";
+  f.registerGuest(executable, Promise.resolve());
   const calls = f.spawnCalls();
   const attaches = f.spawnAttaches();
   const published: unknown[] = [];
@@ -355,7 +358,7 @@ test("a spawn with no inherited fds makes no kernel trip: the page's attach crea
   };
   const childPid = await parent.client.spawnAsync(
     parent.pid,
-    guestRequest({ argv: ["guest", "--flag"] }),
+    guestRequest({ executable, argv: [executable, "--flag"] }),
   );
   const child = await f.image(childPid);
   await until(() => published.length > 0, "the resolved image");
@@ -364,12 +367,12 @@ test("a spawn with no inherited fds makes no kernel trip: the page's attach crea
   expect(f.spawnCalls()).toEqual(calls);
   expect(f.spawnAttaches()).toEqual({ adopted: attaches.adopted, created: attaches.created + 1 });
   // The attach carried the requested image; the launch then published the resolved one once.
-  expect(atPublish).toEqual([{ comm: "guest", cmdline: "guest\0--flag\0" }]);
-  expect(published).toEqual([{ argv: ["guest", "--flag"], exePath: undefined }]);
+  expect(atPublish).toEqual([{ comm: executable, cmdline: `${executable}\0--flag\0` }]);
+  expect(published).toEqual([{ argv: [executable, "--flag"], exePath: undefined }]);
   // Running keeps the name the attach gave it.
   const record = f.processTable.requireProcess(child.identity.contextKey);
-  expect(text(record.image?.comm)).toBe("guest");
-  expect(text(record.image?.cmdline)).toBe("guest\0--flag\0");
+  expect(text(record.image?.comm)).toBe(executable);
+  expect(text(record.image?.cmdline)).toBe(`${executable}\0--flag\0`);
   expect(record.taskPid).toBe(childPid);
   await stopOrphan(f, child);
   expect(f.diagnostics).toEqual([]);
