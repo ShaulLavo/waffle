@@ -431,6 +431,8 @@ async fn inbound<P: PeerSocket>(
             Err(_) => return TARGET_RESET,
         };
         let from = canonical(from);
+        // No UDP socket delivers more than its peer family's maximum; the length check only keeps
+        // the frame within what the client accepts, so it shares the unleased count.
         if length > wire::max_payload(from.ip()) || !lock(leases).live(from, Instant::now()) {
             tallies.one(|tally| &tally.unleased);
             continue;

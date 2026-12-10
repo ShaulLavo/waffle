@@ -4,7 +4,7 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -22,7 +22,7 @@ use waffle_relay_server::resolver::{Answer, Family as DnsFamily, Resolve};
 use waffle_relay_server::token::{self, TokenKey};
 use waffle_relay_server::udp::ASSOCIATION_BYTES;
 use waffle_relay_server::udp::association::{self, Context, PeerSocket, Session, Tallies, Tally};
-use waffle_relay_server::udp::wire::{DATAGRAM, FAMILY_V4, Family, MAX_PAYLOAD_BYTES};
+use waffle_relay_server::udp::wire::{DATAGRAM, FAMILY_V4, FAMILY_V6, Family, MAX_PAYLOAD_BYTES};
 use waffle_relay_server::websocket::{self, READ_BUFFER_BYTES, Route};
 
 struct Counting;
@@ -48,15 +48,17 @@ static ALLOCATOR: Counting = Counting;
 const SECRET: [u8; 32] = [9; 32];
 const NOW: i64 = 1_000;
 const SUBJECT: &str = "udp-memory";
-const PEER: [u8; 4] = [8, 8, 8, 8];
+const PEER_V4: IpAddr = IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8));
+const PEER_V6: IpAddr = IpAddr::V6(Ipv6Addr::new(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888));
 const PORT: u16 = 53;
 /// The in-memory carrier between the association and a client that never reads: small, so the
 /// association's own queue fills, and counted against the budget below.
 const CARRIER_BYTES: usize = 4_096;
 
-/// A leased peer sending `remaining` datagrams of `size` bytes, written into the association's
-/// read buffer without allocating; then silence.
+/// A leased peer `from` sending `remaining` datagrams of `size` bytes, written into the
+/// association's read buffer without allocating; then silence.
 struct Flood {
+    from: IpAddr,
     size: usize,
     remaining: AtomicUsize,
 }
@@ -74,7 +76,7 @@ impl PeerSocket for Flood {
         }
         self.remaining.fetch_sub(1, Ordering::SeqCst);
         buffer[..self.size].fill(7);
-        Ok((self.size, SocketAddr::from((PEER, PORT))))
+        Ok((self.size, SocketAddr::new(self.from, PORT)))
     }
 }
 
@@ -88,37 +90,54 @@ impl Resolve for NoNames {
 }
 
 fn policy() -> Policy {
-    let entry = DestinationEntry {
+    let entry = |peer: IpAddr| DestinationEntry {
         target: Target {
-            host: "8.8.8.8".into(),
+            host: peer.to_string(),
             port: PORT,
         },
         connect: None,
         allow_mail: false,
         udp: true,
     };
-    Policy::new(&SECRET, vec![entry], None, Limits::default(), Vec::new()).unwrap()
+    let entries = vec![entry(PEER_V4), entry(PEER_V6)];
+    Policy::new(&SECRET, entries, None, Limits::default(), Vec::new()).unwrap()
 }
 
-fn session() -> Session {
+/// A session reaching `peer`'s family.
+fn session(peer: IpAddr) -> Session {
     let key = TokenKey::new(&SECRET).unwrap();
-    let claims =
-        json!({ "exp": NOW + 600, "sub": SUBJECT, "udp": [{ "host": "8.8.8.8", "port": PORT }] });
+    let udp = json!([
+        { "host": PEER_V4.to_string(), "port": PORT },
+        { "host": PEER_V6.to_string(), "port": PORT },
+    ]);
+    let claims = json!({ "exp": NOW + 600, "sub": SUBJECT, "udp": udp });
     let minted = token::mint(&key, &claims, NOW).unwrap();
     Session {
         subject: SUBJECT.into(),
         claims: token::verify(&key, &minted, NOW).unwrap(),
         token_expires: Instant::now() + Duration::from_secs(600),
-        family: Family::V4,
+        family: if peer.is_ipv4() {
+            Family::V4
+        } else {
+            Family::V6
+        },
     }
 }
 
-/// The client's one datagram to the peer, which leases it.
-fn datagram() -> Message {
+/// The client's one datagram to `peer`, which leases it.
+fn datagram(peer: IpAddr) -> Message {
     let mut message = vec![DATAGRAM];
     message.extend_from_slice(&PORT.to_be_bytes());
-    message.push(FAMILY_V4);
-    message.extend_from_slice(&PEER);
+    match peer {
+        IpAddr::V4(v4) => {
+            message.push(FAMILY_V4);
+            message.extend_from_slice(&v4.octets());
+        }
+        IpAddr::V6(v6) => {
+            message.push(FAMILY_V6);
+            message.extend_from_slice(&v6.octets());
+        }
+    }
     message.push(0);
     message.extend_from_slice(b"q");
     Message::binary(message)
@@ -131,7 +150,7 @@ async fn peak(flood: Flood) -> (usize, u64) {
     let admissions = Admissions::new(&policy.limits);
     let _held = admissions.subject(SUBJECT, 0).unwrap();
     let shutdown = CancellationToken::new();
-    let session = session();
+    let session = session(flood.from);
     let (local, total) = (Tally::default(), Tally::default());
     let now_ms = || 0;
     let cx = Context {
@@ -145,7 +164,7 @@ async fn peak(flood: Flood) -> (usize, u64) {
         local: &local,
         total: &total,
     };
-    let message = datagram();
+    let message = datagram(flood.from);
     let baseline = LIVE.load(Ordering::SeqCst);
     PEAK.store(baseline, Ordering::SeqCst);
     let (server, client) = tokio::io::duplex(CARRIER_BYTES);
@@ -179,9 +198,14 @@ async fn a_blocked_client_holds_the_association_within_its_budget() {
     // frame held outside the queue's bound.
     let charge =
         ASSOCIATION_BYTES + Route::Udp.write_buffer_bytes() + READ_BUFFER_BYTES + 2 * CARRIER_BYTES;
-    // Maximum datagrams fill the queue's bytes; single-byte ones fill its records.
-    for (name, size, count) in [("maximum", MAX_PAYLOAD_BYTES, 64), ("small", 1, 1_024)] {
+    // The largest datagrams, which only an IPv6 peer can send, fill the queue's bytes in the
+    // largest frames; single-byte ones fill its records.
+    for (name, from, size, count) in [
+        ("maximum", PEER_V6, MAX_PAYLOAD_BYTES, 64),
+        ("small", PEER_V4, 1, 1_024),
+    ] {
         let flood = Flood {
+            from,
             size,
             remaining: AtomicUsize::new(count),
         };
