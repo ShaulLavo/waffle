@@ -457,8 +457,9 @@ export class VfsWorkerHostClient {
    */
   private pipeRingEvent(data: PipeRingEvent): void {
     if (data.type === PipeRingEventType.REQUEST) {
-      this.inPipeOrder(data.pipeId, () =>
-        this.answerPipeRing(data.pipeId, data.installer, data.reply),
+      const { pipeId, installer, request } = data;
+      this.inPipeOrder(pipeId, () =>
+        this.answerPage(request, () => this.endpointServer?.map(pipeId, installer)),
       );
       return;
     }
@@ -493,35 +494,40 @@ export class VfsWorkerHostClient {
       if (server) isolate(() => server.cursorReleased(data.cursor));
       return;
     }
-    const reply = data.reply;
-    const answer = (cell: SharedArrayBuffer | undefined) => {
-      reply.postMessage(cell);
-      reply.close();
-    };
-    if (!server) return answer(undefined);
-    let cell: Promise<SharedArrayBuffer | undefined> = Promise.resolve(undefined);
-    isolate(() => (cell = server.cursor(data.cursor, data.installer)));
-    void cell.then(answer, () => answer(undefined));
+    void this.answerPage(data.request, () => server?.cursor(data.cursor, data.installer));
   }
 
   /**
-   * Answer the kernel's map of pipe `pipeId`, an end of which a lane of fs context `installer`
-   * installed. A pipe the page cannot map answers `undefined`, and a release that needed it comes
-   * back as a `PipeRingEventType.FAULT`.
+   * Answer the kernel's request `request` exactly once with what `build` makes, or `undefined`
+   * when building throws: the server's owner reports its own failures, and the kernel still gets
+   * its answer. A kernel the page can no longer reach needs none.
    */
-  private async answerPipeRing(
-    pipeId: string,
-    installer: number,
-    reply: MessagePort,
-  ): Promise<void> {
-    let handle: PipeSharedHandle | undefined;
+  private async answerPage(request: number, build: () => unknown): Promise<void> {
+    let value: unknown;
     try {
-      handle = await this.endpointServer?.map(pipeId, installer);
+      value = await build();
     } catch {
-      // The server's owner reports its own failures; the kernel still gets its answer.
+      // The answer stays `undefined`.
+    } finally {
+      this.answer(request, value);
     }
-    reply.postMessage(handle);
-    reply.close();
+  }
+
+  /**
+   * Send `value` as the answer to `request`. An answer the channel cannot carry, such as one that
+   * does not clone, goes as `undefined` instead, so the kernel still hears; if the first send was
+   * delivered after all, the kernel drops the second by its id.
+   */
+  private answer(request: number, value: unknown): void {
+    const post = (answer: unknown) =>
+      this.send({ type: KernelRequestType.ANSWER_PAGE_REQUEST, request, value: answer }).catch(
+        () => {},
+      );
+    try {
+      post(value);
+    } catch {
+      isolate(() => post(undefined));
+    }
   }
 
   /**
