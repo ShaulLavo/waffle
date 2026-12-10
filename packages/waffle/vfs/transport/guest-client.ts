@@ -1,6 +1,4 @@
-import { enterClaimedReleases, leaveClaimedReleases } from "../../core/control/bootstrap-claim.js";
 import {
-  Int32ArrayConstructor,
   atomicsAdd,
   atomicsCompareExchange,
   atomicsLoad,
@@ -21,6 +19,7 @@ import {
   setPortMessageHandler,
 } from "../../proc/intrinsics/host.js";
 import { concatBytes, encodeBytePath } from "../bytes.js";
+import { LaneReleaseSection } from "./release-section.js";
 import { dupSlot } from "./slot-description.js";
 import {
   NO_GRANT_REQUIREMENTS,
@@ -117,7 +116,6 @@ import {
   WORD_REPLY_FLAGS,
   WORD_REPLY_INCARNATION,
   WORD_REPLY_KICK_ARMED,
-  ReplyFlagBit,
   WORD_REQUEST_INCARNATION,
   WORD_RES_HI,
   WORD_RES_LO,
@@ -150,23 +148,6 @@ const ignoreEvent = (): void => {};
  * sequences on continuations/terminal replies, binds guest-local stat cache fills to both
  * `namespaceEpoch` and `callerGeneration`, and never supplies untrusted identity over SAB.
  */
-/**
- * Take the ring releases a reply hands this lane (`ReplyFlagBit.RELEASE_HERE`). A kernel retiring
- * the lane before it collects the reply clears the bit itself and releases them instead; one
- * compare-and-swap on the word decides which side does. The lane enters its image's release
- * section first, and leaves the releases to the kernel once the image is stopping.
- */
-function claimReleases(ctrl: Int32Array, replyFlags: number, claim: Int32Array | undefined): number {
-  if ((replyFlags & ReplyFlagBit.RELEASE_HERE) === 0) return replyFlags;
-  const unclaimed = replyFlags & ~ReplyFlagBit.RELEASE_HERE;
-  if (!enterClaimedReleases(claim)) return unclaimed;
-  if (atomicsCompareExchange(ctrl, WORD_REPLY_FLAGS, replyFlags, unclaimed) === replyFlags) {
-    return replyFlags;
-  }
-  leaveClaimedReleases(claim);
-  return unclaimed;
-}
-
 export class VfsGuestClient {
   readonly view: LaneView;
   readonly ownerEpoch: number;
@@ -181,11 +162,8 @@ export class VfsGuestClient {
   private readonly onAttachReady: () => void;
   private readonly beforeWriteFrame: (frameSeq: number) => void;
   private readonly onRequest: (opcode: number) => void;
-  private readonly onReleasesClaimed: () => void;
-  /** The image's bootstrap claim word, whose release section this lane enters. */
-  private readonly releaseClaim: Int32Array | undefined;
-  /** The lane claimed its last reply's releases and they have not all run yet. */
-  private releasing = false;
+  /** The lane's release section, marked on its image's bootstrap claim word. */
+  private readonly releases: LaneReleaseSection;
   private readonly attachGeneration: number;
   private attachReady: boolean;
   private cancelAttachWait: (() => void) | undefined;
@@ -217,8 +195,7 @@ export class VfsGuestClient {
     this.onAttachReady = options.onAttachReady ?? ignoreEvent;
     this.beforeWriteFrame = options.beforeWriteFrame ?? ignoreEvent;
     this.onRequest = options.onRequest ?? ignoreEvent;
-    this.onReleasesClaimed = options.onReleasesClaimed ?? ignoreEvent;
-    this.releaseClaim = options.bootstrapClaim && new Int32ArrayConstructor(options.bootstrapClaim);
+    this.releases = new LaneReleaseSection(options.bootstrapClaim, options.onReleasesClaimed);
     this.ownerEpoch = options.ownerEpoch;
     this.attachGeneration =
       (options.attachGeneration ?? atomicsLoad(this.view.ctrl, WORD_TARGET_GENERATION)) | 0;
@@ -375,9 +352,7 @@ export class VfsGuestClient {
    * release section, so a stop waiting on it ends the Worker.
    */
   releasesRan(): void {
-    if (!this.releasing) return;
-    this.releasing = false;
-    leaveClaimedReleases(this.releaseClaim);
+    this.releases.end();
   }
 
   close(): void {
@@ -1478,17 +1453,9 @@ export class VfsGuestClient {
     const res = loadI64(ctrl, WORD_RES_LO, WORD_RES_HI);
     const len = Math.max(0, Math.min(LANE_PAYLOAD_BYTES, atomicsLoad(ctrl, WORD_FRAME_LEN)));
     const payload = this.view.payload.slice(0, len);
-    const replyFlags = claimReleases(
-      ctrl,
-      atomicsLoad(ctrl, WORD_REPLY_FLAGS),
-      this.releaseClaim,
-    );
+    const replyFlags = this.releases.claim(ctrl, atomicsLoad(ctrl, WORD_REPLY_FLAGS));
     const replyEpoch = atomicsLoad(ctrl, WORD_REPLY_EPOCH);
     atomicsStore(ctrl, WORD_STATE, LaneState.IDLE);
-    if ((replyFlags & ReplyFlagBit.RELEASE_HERE) !== 0) {
-      this.releasing = true;
-      this.onReleasesClaimed();
-    }
     return { errno, res, payload, replyFlags, replyEpoch };
   }
 

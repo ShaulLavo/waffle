@@ -444,14 +444,15 @@ test("a claimed signal fails a lane's first descriptor use with EINTR while its 
     // arrives. Should B wait anyway, the acknowledgement lands later and the call goes through.
     Atomics.store(ctrl, WORD_ATTACH_GENERATION, 0);
     late = new Worker(new URL("./fixtures/delayed-word-store-worker.ts", import.meta.url).href, {
-      workerData: {
-        cells: ctrl,
-        index: WORD_ATTACH_GENERATION,
-        value: attached,
-        wakeIndex: WORD_WAIT_SEQ,
-        delayMs: WITHHELD_ACK_MS,
-      } satisfies DelayedWordStore,
+      type: "module",
     });
+    late.postMessage({
+      cells: ctrl,
+      index: WORD_ATTACH_GENERATION,
+      value: attached,
+      wakeIndex: WORD_WAIT_SEQ,
+      delayMs: WITHHELD_ACK_MS,
+    } satisfies DelayedWordStore);
     pending = true;
     expect(b.fdstat(3).errno).toBe(WASI_EINTR);
     // Once the handler ran and the acknowledgement arrived, the same call adopts A's descriptor.

@@ -14,13 +14,7 @@ import type { OwnerTtyTransport } from "../../proc/tty/endpoint.js";
 import { allocateTtyTable, TtyTableView } from "../../proc/tty/table.js";
 import { createWorkerProcessTransport } from "../../proc/worker-client.js";
 import type { KernelLane } from "./kernel-lane.js";
-import {
-  openLaneCtty,
-  openLanePty,
-  openLaneSlave,
-  ttyHost,
-  type LanePty,
-} from "./lane-pty.js";
+import { openLaneCtty, openLanePty, openLaneSlave, ttyHost, type LanePty } from "./lane-pty.js";
 import { withRelayLanes, type RelayLaneOptions, type RelayLanes } from "./relay-lanes.js";
 import {
   ownerTtyTransport,

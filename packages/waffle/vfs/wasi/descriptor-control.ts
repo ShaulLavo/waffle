@@ -1,16 +1,16 @@
-import type {
-  AdoptedSlot,
-  DescriptorControl,
-  FileHandle,
-  FileStat,
-  KernelBinding,
-  CursorPublisher,
-  KernelEndpoint,
-  LockWaitControl,
-  SlotCacheSnapshot,
-  SlotGrantView,
+import {
+  FilesystemError,
+  type AdoptedSlot,
+  type DescriptorControl,
+  type FileHandle,
+  type FileStat,
+  type KernelBinding,
+  type CursorPublisher,
+  type KernelEndpoint,
+  type LockWaitControl,
+  type SlotCacheSnapshot,
+  type SlotGrantView,
 } from "../../core/filesystem.js";
-import { FilesystemError } from "../../core/filesystem.js";
 import { EBADF } from "../../core/control/errno.js";
 import { allocateSharedControl } from "../../memory/allocator.ts";
 import { NodeKinds } from "../../core/node-kinds.js";
