@@ -262,9 +262,16 @@ class ForkOnFirstScan extends LaunchedBrowserProcesses {
   constructor(private readonly files: { go: string; child: string }) {
     super();
   }
+  /** The first scan's fork, while it may still be acquiring the child; cleanup joins it. */
+  forking: Promise<void> | undefined;
   protected override async scanned(): Promise<void> {
     this.scans++;
     if (this.scans !== 1) return;
+    this.forking = this.fork();
+    await this.forking;
+  }
+  /** Bounded: each wait is capped by the fixture's own bound. */
+  private async fork(): Promise<void> {
     await Bun.write(this.files.go, "fork");
     this.child = ProcessHandle.open(Number(await waitForFile(this.files.child)));
     const helper = this.helper;
@@ -389,6 +396,8 @@ describe("browser close escalation", () => {
       const cleanups: (() => unknown)[] = [
         () => cancel.abort("test cleanup"),
         () => Bun.write(files.stop, "stop"),
+        // A scan still acquiring the child would open its handle after this cleanup ran.
+        () => tree.forking?.catch(caught),
         () => tree.child?.signal(9),
         () => tree.child?.close(),
         () => tree.helper?.close(),
