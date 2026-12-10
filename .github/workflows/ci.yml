@@ -802,6 +802,16 @@ jobs:
               - "packages/waffle/tests/udp-egress-browser-runner.ts"
               - "packages/waffle/tests/dns-libc.test.ts"
               - "packages/waffle/tests/dns-relay-libc.test.ts"
+              # Both halves of the relay DNS exchange that test resolves through.
+              - "packages/waffle-relay/src/dns-exchange.ts"
+              - "packages/waffle-relay/src/tcp-client.ts"
+              - "packages/waffle-relay/src/node-fetch.ts"
+              - "packages/waffle-relay/src/token.ts"
+              - "packages/waffle-relay/server/src/dns/**"
+              - "packages/waffle-relay/server/src/resolver.rs"
+              - "packages/waffle-relay/server/src/chain.rs"
+              - "packages/waffle-relay/conformance/launcher.ts"
+              - "packages/waffle-relay/conformance/launchers/native.ts"
               - "packages/waffle/tests/dns-lab.ts"
               - "packages/waffle/tests/dns-world.ts"
               - "packages/waffle/tests/dns-cases.ts"
@@ -2557,14 +2567,13 @@ jobs:
           bun run --cwd packages/waffle tooling/build-network.ts --verify
           echo 'WAFFLE_NETWORK_PREBUILT=1' >> "$GITHUB_ENV"
       - run: bun install --frozen-lockfile --ignore-scripts
+      # The job runs only for libc or browser changes, and both gates run the relay binary.
       - name: Install native relay fixture
-        if: needs.artifacts.outputs.libc_or_browser == 'true'
         uses: actions/download-artifact@v4
         with:
           name: waffle-relay-x86_64-linux-musl
           path: ${{ runner.temp }}/waffle-relay-fixture
       - name: Make the relay fixture executable
-        if: needs.artifacts.outputs.libc_or_browser == 'true'
         run: |
           binary="$RUNNER_TEMP/waffle-relay-fixture/waffle-relay"
           chmod +x "$binary"

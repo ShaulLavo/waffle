@@ -797,7 +797,26 @@ test("relay consumers download one executable fixture before their gates", () =>
     "packages/waffle-relay/scripts/build-server.ts",
   ])
     expect(selected("browser", path), path).toBe(true);
-  expect(selected("libc", "packages/waffle/tests/dns-relay-libc.test.ts")).toBe(true);
+  // tests/dns-relay-libc.test.ts and both halves of the relay DNS exchange it resolves through.
+  for (const path of [
+    "packages/waffle/tests/dns-relay-libc.test.ts",
+    "packages/waffle-relay/src/dns-exchange.ts",
+    "packages/waffle-relay/src/tcp-client.ts",
+    "packages/waffle-relay/src/node-fetch.ts",
+    "packages/waffle-relay/src/token.ts",
+    "packages/waffle-relay/server/src/dns/mod.rs",
+    "packages/waffle-relay/server/src/dns/scope.rs",
+    "packages/waffle-relay/server/src/resolver.rs",
+    "packages/waffle-relay/server/src/chain.rs",
+    "packages/waffle-relay/conformance/launcher.ts",
+    "packages/waffle-relay/conformance/launchers/native.ts",
+  ])
+    expect(selected("libc", path), path).toBe(true);
+  // The WebKit job runs for libc-only changes, so it installs the staged binary unconditionally
+  // instead of leaving test:libc to build it again.
+  expect(browserWebkitJob.if).toContain("needs.artifacts.outputs.libc_or_browser == 'true'");
+  for (const name of ["Install native relay fixture", "Make the relay fixture executable"])
+    expect(browserWebkitSteps.find((step) => step.name === name)?.if, name).toBeUndefined();
   for (const [job, steps, command] of [
     [core, coreSteps, "bun run relay:check"],
     [browserParallelJob, browserParallelSteps, "bun run test:browser"],
