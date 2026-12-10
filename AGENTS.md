@@ -44,6 +44,9 @@ primitives programs need.
   wasm32-unknown-unknown, loaded at runtime.network(); native OS code never enters
   browser bundles. Keep Bun APIs, JSON errors, public handles and engine policy in Bun.
   The Rust exception and source-install toolchain are recorded in ADR 005.
+  Build-time tooling that reads or rewrites WebAssembly is Rust in `crates/wafflify`
+  (ADR 009); its wasm32-unknown-unknown build may load at runtime only for programs
+  that were not prepared, and its loader and host imports stay TypeScript.
   Do not check in compiled JavaScript, `dist/`, binaries,
   screenshots or test evidence: consumers clone this repository.
 - Preserve pay-for-use loading: do not load the process implementation before the
