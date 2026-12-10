@@ -97,6 +97,11 @@ export interface RetainIntent {
   readonly append?: boolean;
   readonly sync?: boolean;
   readonly nonblock?: boolean;
+  /**
+   * `O_TRUNC`: the open empties the inode if it is a regular file, after checking write permission
+   * as Linux does, and leaves any other kind, such as a device or FIFO, untouched.
+   */
+  readonly truncate?: boolean;
   /** WASI `path_open` rights; a kernel-backed filesystem authorizes them against the authority
    * directory's grant and sets them as the new descriptor's grant. */
   readonly grant?: WasiGrantRequest;
@@ -114,7 +119,6 @@ export interface WasiGrantRequest {
  * `follow: false` refuses a symbolic link at the final component, as `O_NOFOLLOW` does.
  */
 export interface CreateIntent extends RetainIntent {
-  readonly truncate?: boolean;
   readonly follow?: boolean;
 }
 export interface DirectoryEntry {

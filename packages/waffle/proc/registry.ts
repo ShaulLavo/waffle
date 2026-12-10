@@ -1,5 +1,5 @@
 import { ErrnoName } from "../core/control/errno-name.ts";
-import { defaultLauncherAbiSummary } from "../core/preview1-abi.js";
+import { defaultLauncherAbiSummary } from "../core/wasi/preview1-abi-summary.js";
 import { threadModuleDeclaration } from "../memory/declarations.js";
 import type { ContentVersion, ExecutableCwdContext, FileIdentity } from "../vfs/types.js";
 import type { HostAcquiredExecutableLease, HostExecutableProbe } from "../vfs/worker/protocol.js";
