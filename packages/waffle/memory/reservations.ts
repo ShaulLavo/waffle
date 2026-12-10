@@ -142,7 +142,7 @@ export interface ProcessPlan {
   readonly guest: ProcessGuestPlan;
   readonly group: GroupPlan | { readonly create: GroupMemoryShape };
   /** The process gets a filesystem connection; adopted roots already own theirs. Among a
-   * shared guest's Workers, only the service has one. */
+   * shared guest's Workers, the service and every image have one; a thread-route guest has none. */
   readonly connection: boolean;
   readonly controls: boolean;
 }
@@ -893,13 +893,12 @@ export class SharedMemoryLedger {
     if (!this.runtimes.has(runtime)) throw new Error("Reservation runtime is disposed");
     if (!claimsSharedAlias(plan)) return;
     const alias = this.sharedGuests.reservedAlias(runtime, plan);
-    if (
-      !plan.controls ||
-      plan.group !== GroupPlan.NONE ||
-      plan.connection !== (alias.role.kind === "service")
-    )
+    // The service and every image hold their own filesystem connection; a thread-route guest
+    // reaches the filesystem only through its service.
+    const connects = alias.role.kind !== "guest";
+    if (!plan.controls || plan.group !== GroupPlan.NONE || plan.connection !== connects)
       throw new TypeError(
-        "Shared guest Workers require independent controls and service-only connections",
+        "Shared guest Workers require independent controls, and a connection unless a thread-route guest",
       );
     return alias;
   }
