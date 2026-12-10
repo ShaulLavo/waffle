@@ -30,7 +30,7 @@ import {
 import { NodeKinds } from "./node-kinds.js";
 import { O_CREAT, O_DIRECTORY, O_EXCL, O_TRUNC, PREVIEW1_OFLAGS } from "./wasi/preview1-flags.js";
 import { OpenAccess } from "./open-access.js";
-import { SyntheticName } from "./synthetic-names.js";
+import { descriptorForName, SyntheticName } from "./synthetic-names.js";
 import {
   mentionsSyntheticFile,
   servedSyntheticFile,
@@ -201,7 +201,6 @@ export function openInode(
   // A filesystem create already decided access, including the creator's right to any new mode.
   if (!opened && deniesAccess(fs, handle, base)) return -2;
   if (oflags & O_DIRECTORY && kind !== NodeKinds.DIRECTORY) return -54;
-  if (oflags & O_TRUNC && kind === NodeKinds.DIRECTORY) return -31;
   // Linux ignores O_TRUNC on anything but a regular file, such as a FIFO.
   if (oflags & O_TRUNC && stat.kind === NodeKinds.FILE) {
     const error = fs.resize(handle, 0n, true);
@@ -230,8 +229,8 @@ function descriptorPath(path: string): number | undefined {
   if (path === "/dev/stdin") return 0;
   if (path === "/dev/stdout") return 1;
   if (path === "/dev/stderr") return 2;
-  const match = /^\/(?:dev\/fd|proc\/self\/fd)\/(\d+)$/.exec(path);
-  return match ? Number(match[1]) : undefined;
+  const match = /^\/(?:dev\/fd|proc\/self\/fd)\/([^/]+)$/.exec(path);
+  return match ? descriptorForName(match[1]!) : undefined;
 }
 
 function devicePath(path: string): "null" | undefined {
@@ -329,7 +328,7 @@ function shadowedParents(name: string): readonly string[] {
     name === SyntheticName.STDERR
   )
     return ["dev"];
-  return /^\d+$/.test(name) ? ["dev/fd", "proc/self/fd"] : [];
+  return descriptorForName(name) === undefined ? [] : ["dev/fd", "proc/self/fd"];
 }
 
 /** Whether an ordinary lookup landed on a physical entry that a virtual name replaces, however

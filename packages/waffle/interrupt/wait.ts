@@ -1,6 +1,7 @@
 import {
   atomicsStore,
   atomicsWait,
+  numberIsInteger,
   BigInt64ArrayConstructor,
   Int32ArrayConstructor,
   typedArrayLength,
@@ -12,7 +13,9 @@ import {
   sharedArrayBufferByteLength,
 } from "../proc/intrinsics/host.js";
 import {
+  MAX_WAIT_GENERATION,
   NO_WAIT_GENERATION,
+  nextWaitGeneration,
   WAIT_REGISTRATION_WORDS,
   WaitCell,
   type WaitRegistration,
@@ -53,12 +56,17 @@ const UNSUPERVISED: WaitLifecycle = {
   resumed: () => false,
 };
 
-/** Internal imports. Bind once per guest, before instantiation, including its start section. */
+/**
+ * Internal imports. Bind once per guest, before instantiation, including its start section.
+ * Each wait issues the next registration generation; `lastGeneration` is the one the counter
+ * continues from, `NO_WAIT_GENERATION` for a new image.
+ */
 export function createSupervisedWaitImports(
   memory: WebAssembly.Memory,
   cells: Int32Array,
   terminal: () => number,
   lifecycle: WaitLifecycle = UNSUPERVISED,
+  lastGeneration: number = NO_WAIT_GENERATION,
 ) {
   if (!isSharedArrayBuffer(wasmMemoryBuffer(memory)))
     throw new TypeError("supervised waits require shared guest memory");
@@ -68,7 +76,13 @@ export function createSupervisedWaitImports(
     throw new TypeError("wait registration requires private shared backing");
   if (typedArrayBuffer(cells) === wasmMemoryBuffer(memory))
     throw new TypeError("wait registration must not be guest-writable");
-  let generation = 0;
+  if (
+    !numberIsInteger(lastGeneration) ||
+    lastGeneration < 0 ||
+    lastGeneration > MAX_WAIT_GENERATION
+  )
+    throw new RangeError("invalid wait generation");
+  let generation = lastGeneration;
 
   function wait(
     address: number,
@@ -82,8 +96,7 @@ export function createSupervisedWaitImports(
     const effective = (address >>> 0) + (offset >>> 0);
     if (effective % width !== 0 || effective + width > sharedArrayBufferByteLength(buffer))
       return TRAP;
-    if (generation === 0x7fffffff) return TRAP;
-    const current = ++generation;
+    const current = (generation = nextWaitGeneration(generation));
     atomicsStore(cells, WaitCell.Address, effective);
     atomicsStore(cells, WaitCell.Width, width);
     atomicsStore(cells, WaitCell.Generation, current);

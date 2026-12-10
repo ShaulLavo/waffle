@@ -193,7 +193,7 @@ impl Generated {
             entry: entry(&shared, module, helpers)?,
         };
         generated.add((vec![I32, I32], vec![I32]), runtime::leaf(&shared));
-        let root = runtime::root(&shared, module.entry, params, results, &saved);
+        let root = runtime::root(&shared, module.entry, None, params, results, &saved);
         let entry_type = module.functions[(module.entry - IMPORTS) as usize];
         generated
             .functions

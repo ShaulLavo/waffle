@@ -10,8 +10,8 @@ mod oracle;
 
 use fixtures::{ARENA, Built, Program, build, start};
 use oracle::{
-    Comparison, End, Outcome, Reason, Resume, Stop, Trapped, compare, engine, reference,
-    transformed,
+    Comparison, End, Outcome, Reason, Resume, Stop, Suspends, Trapped, compare, compare_with,
+    engine, reference, transformed,
 };
 use wafflify::abi::{self, Mode};
 use wafflify::runtime::{self, Levers};
@@ -158,6 +158,7 @@ fn three_frames(b: &str, length: &str, saved_globals: Vec<(u32, wasmparser::ValT
         layouts: layouts(),
         saved_globals,
         raw_record_bytes: 0,
+        host_suspend: false,
     }
 }
 
@@ -178,6 +179,7 @@ fn deep(memory: &str) -> Program {
         layouts: layouts(),
         saved_globals: Vec::new(),
         raw_record_bytes: 0,
+        host_suspend: false,
     }
 }
 
@@ -449,6 +451,7 @@ fn traps_after_fork(da: &str) -> Program {
         layouts: vec![vec![]],
         saved_globals: Vec::new(),
         raw_record_bytes: 0,
+        host_suspend: false,
     }
 }
 
@@ -510,6 +513,12 @@ fn oracle_flags_a_trap_that_is_not_the_programs() {
 /// After the fork the plain form runs `plain_after` and the instrumented form `after`. The
 /// program exports the global `$h`, which the root saves.
 fn da(calls: usize, before: &str, plain_after: &str, after: &str, length: u32) -> Program {
+    let calls = vec!["call $da"; calls];
+    da_from(&calls, before, plain_after, after, length)
+}
+
+/// [`da`], with `$start` making `calls`, each an `i64` call.
+fn da_from(calls: &[&str], before: &str, plain_after: &str, after: &str, length: u32) -> Program {
     let plain = format!(
         r#"
     (func $da (result i64)
@@ -536,8 +545,7 @@ fn da(calls: usize, before: &str, plain_after: &str, after: &str, length: u32) -
       {after}
       i64.const 5)"#
     );
-    let calls = vec!["call $da"; calls];
-    let (plain_start, start) = start(&calls, "");
+    let (plain_start, start) = start(calls, "");
     Program {
         prelude: String::from(
             r#"(memory (export "memory") 2) (global $h (export "h") (mut i32) (i32.const 0))"#,
@@ -547,6 +555,7 @@ fn da(calls: usize, before: &str, plain_after: &str, after: &str, length: u32) -
         layouts: vec![vec![]],
         saved_globals: vec![(0, I32)],
         raw_record_bytes: 0,
+        host_suspend: false,
     }
 }
 
@@ -685,6 +694,68 @@ fn a_corrupt_spare_list_hides_no_program_page() {
     let mismatch = compare_da("", &write(7), &corrupt, abi::STATIC_ARENA_BYTES)
         .expect_err("a different byte in a page the spare list names must not match");
     assert_eq!(mismatch.reason, Reason::Memory { address: 67_584 });
+}
+
+/// `$hf` calls `suspend` itself in both forms, so the host answers it in the transformed run as
+/// well, and logs the memory size after `adjust`.
+fn host_fork(adjust: &str) -> String {
+    format!(
+        r#"
+    (func $hf (result i64)
+      i32.const 4096 i32.const 64 call $suspend drop
+      memory.size {adjust} call $log
+      i64.const 0)"#
+    )
+}
+
+/// `$start` calls `$hf`, `$da`, `$hf`, `$da`, `$hf`. Only the first `$da` capture grows a chunk
+/// (the second reuses it), and that growth is mirrored at the reference's second `suspend` call,
+/// where it happened, not at the first: each `$hf` then logs the size the transformed run had.
+fn host_answers_around_a_chunk(hf: &str) -> Program {
+    let calls = ["call $hf", "call $da", "call $hf", "call $da", "call $hf"];
+    let size = "memory.size call $log";
+    let mut program = da_from(&calls, "", size, size, 64);
+    program.plain += &host_fork("");
+    program.instrumented += hf;
+    program.host_suspend = true;
+    program
+}
+
+/// Chunk growth is placed by fork position, counting the host's answers, when the reference is
+/// grown to match.
+#[test]
+fn chunk_growth_is_mirrored_at_its_fork_position() {
+    let engine = engine();
+    let built = build(
+        &host_answers_around_a_chunk(&host_fork("")),
+        Levers::default(),
+    );
+    let chunks = transformed(&engine, &built.instrumented, Resume::SameInstance).chunk_pages;
+    assert_eq!(chunks.len(), 1);
+    let expected = reference(&engine, &built.plain);
+    returned(&expected);
+    let compared = compare_with(
+        &engine,
+        &built.plain,
+        &built.instrumented,
+        &expected,
+        Suspends::HostAnswered,
+    )
+    .unwrap_or_else(|mismatch| panic!("{mismatch:?}"));
+    assert!(compared.mirrored);
+    assert!(matches!(compared.comparison, Comparison::Matched { .. }));
+
+    let wrong = host_fork("i32.const 1 i32.add");
+    let built = build(&host_answers_around_a_chunk(&wrong), Levers::default());
+    let mismatch = compare_with(
+        &engine,
+        &built.plain,
+        &built.instrumented,
+        &expected,
+        Suspends::HostAnswered,
+    )
+    .expect_err("a different size logged by `$hf` must not match");
+    assert_eq!(mismatch.reason, Reason::Observed);
 }
 
 /// `$spam` logs 0 until `$n` entries are logged, the last one `$last`.
@@ -844,6 +915,55 @@ fn a_faithful_run_does_not_overflow_first() {
     program.instrumented += DOWN;
     let comparison = compare_program(&program);
     assert_eq!(comparison.ok(), Some(Comparison::Matched { forks: 1 }));
+}
+
+/// `$downh` recurses `$n` levels like `$down`, through nine frames per level.
+const DOWN_HOPS: &str = r#"
+    (func $downh (param $n i32)
+      (if (local.get $n) (then (call $h1 (i32.sub (local.get $n) (i32.const 1))))))
+    (func $h1 (param i32) (call $h2 (local.get 0)))
+    (func $h2 (param i32) (call $h3 (local.get 0)))
+    (func $h3 (param i32) (call $h4 (local.get 0)))
+    (func $h4 (param i32) (call $h5 (local.get 0)))
+    (func $h5 (param i32) (call $h6 (local.get 0)))
+    (func $h6 (param i32) (call $h7 (local.get 0)))
+    (func $h7 (param i32) (call $h8 (local.get 0)))
+    (func $h8 (param i32) (call $downh (local.get 0)))"#;
+
+/// Levels deep enough that nine frames per level overflow the transformed run's stack, while
+/// one frame per level fits the reference's.
+const HOP_LEVELS: u32 = 2000;
+
+/// A transformed run whose larger frames overflow where the finished reference didn't runs
+/// again with more stack, and matches when it finishes there. A run that gets no further with
+/// more stack keeps its mismatch.
+#[test]
+fn larger_frames_that_overflow_a_finished_reference_run_again() {
+    let hops = |after: &str| {
+        let plain = format!("i32.const {HOP_LEVELS} call $down");
+        let mut program = da(1, "", &plain, after, abi::STATIC_ARENA_BYTES);
+        program.plain += &format!("{DOWN}\n{RECURSE}");
+        program.instrumented += &format!("{DOWN}\n{DOWN_HOPS}\n{RECURSE}");
+        program
+    };
+    let faithful = format!("i32.const {HOP_LEVELS} call $downh");
+    let engine = engine();
+    let built = build(&hops(&faithful), Levers::default());
+    let first = transformed(&engine, &built.instrumented, Resume::SameInstance);
+    assert!(
+        matches!(first.end, End::StackOverflow { .. }),
+        "the faithful form must overflow the first run: {:?}",
+        first.end
+    );
+    let comparison = compare_program(&hops(&faithful));
+    assert_eq!(comparison.ok(), Some(Comparison::Matched { forks: 1 }));
+
+    let mismatch = compare_program(&hops("call $rec"))
+        .expect_err("an overflow that more stack doesn't move must not match");
+    assert!(
+        matches!(mismatch.actual.end, End::StackOverflow { .. }),
+        "{mismatch:?}"
+    );
 }
 
 /// The reference ran out of fuel, so an overflow right after the fork is the pass's.
@@ -1217,6 +1337,7 @@ fn chain(even_bytes: u32, odd_bytes: u32, depths: &[u32], memory: &str) -> Progr
         layouts: vec![vec![]],
         saved_globals: Vec::new(),
         raw_record_bytes: even_bytes.max(odd_bytes),
+        host_suspend: false,
     }
 }
 

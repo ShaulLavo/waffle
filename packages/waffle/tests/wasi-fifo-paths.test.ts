@@ -14,8 +14,10 @@ import {
   EROFS,
   SUCCESS,
 } from "../core/control/errno.js";
+import { wasiErrnoName } from "../core/control/errno-names.js";
 import { NodeKinds } from "../core/node-kinds.js";
-import { RIGHT_FD_READ, RIGHT_FD_WRITE } from "../core/rights.js";
+import { RIGHT_FD_FILESTAT_GET, RIGHT_FD_READ, RIGHT_FD_WRITE } from "../core/rights.js";
+import { FILESTAT_BYTES } from "../core/wasi/filestat.js";
 import { Wasi } from "../core/wasi.js";
 import {
   LOOKUP_SYMLINK_FOLLOW,
@@ -29,6 +31,12 @@ import { installLibcProfile } from "../core/wasi/libc-profile.js";
 import { Errno } from "../vfs/errno.js";
 import { FtruncateFlagBit, VfsOpcode } from "../vfs/transport/lane-layout.js";
 import { guestFunction, guestModule } from "./fixtures/publication-wasm.js";
+import {
+  matrixExpected,
+  matrixLine,
+  matrixRows,
+  MatrixSet,
+} from "./fixtures/staged-open-matrix.js";
 import { TestVfs } from "./vfs-test-fs.js";
 
 // Preview 1 calls on FIFOs and on names a create call makes. A call that creates its final
@@ -45,6 +53,7 @@ const FOLLOW = LOOKUP_SYMLINK_FOLLOW;
 const NOFOLLOW = 0;
 
 const preview1 = guestModule("wasi_snapshot_preview1", [
+  { name: "fd_filestat_get", parameters: ["i32", "i32"] },
   { name: "path_create_directory", parameters: ["i32", "i32", "i32"] },
   { name: "path_filestat_get", parameters: ["i32", "i32", "i32", "i32", "i32"] },
   { name: "path_link", parameters: ["i32", "i32", "i32", "i32", "i32", "i32", "i32"] },
@@ -105,6 +114,7 @@ function guest(options?: ConstructorParameters<typeof TestVfs>[0]) {
     ["loop", "loop"],
     ["missing/x", "deep"],
     ["dir", "dirlink"],
+    ["file", "filelink"],
   ] as const;
   for (const [target, name] of links) {
     expect(call("path_symlink", OTHER, put(target, OTHER), ROOT, PATH, put(name))).toBe(SUCCESS);
@@ -121,7 +131,11 @@ function guest(options?: ConstructorParameters<typeof TestVfs>[0]) {
       call("path_link", ROOT, 0, OTHER, put(source, OTHER), ROOT, PATH, put(name)),
     open: (name: string, oflags: number, rights = RIGHT_FD_WRITE, lookup = FOLLOW) =>
       call("path_open", ROOT, lookup, PATH, put(name), oflags, rights, 0n, 0, OUT),
-    stat: (name: string) => call("path_filestat_get", ROOT, 1, PATH, put(name), OUT),
+    stat: (name: string, lookup = FOLLOW) =>
+      call("path_filestat_get", ROOT, lookup, PATH, put(name), OUT),
+    fdStat: (fd: number) => call("fd_filestat_get", fd, OUT),
+    /** The Preview 1 filestat the last successful stat wrote. */
+    statRecord: () => Array.from(new Uint8Array(memory.buffer, OUT, FILESTAT_BYTES)),
     truncate: (name: string, size: bigint) =>
       guestFunction(extension, "path_truncate")(ROOT, PATH, put(name), size),
     openMode: (name: string, oflags: number, lookup = FOLLOW) =>
@@ -390,6 +404,31 @@ test("a no-follow open of a stdio or descriptor name finds a symbolic link, as o
   expect(g.fs.readFile("/data")?.length).toBe(5);
 });
 
+test("path_open of final links and descriptor names answers as Linux's open does", () => {
+  // posix-spawn-exec.test.ts holds spawn open actions to the same native lines.
+  const g = guest();
+  expect(g.open("file", 0, RIGHT_FD_READ | RIGHT_FD_WRITE)).toBe(SUCCESS);
+  expect(g.opened()).toBe(4);
+  const oflags: Record<MatrixSet, number> = {
+    [MatrixSet.RDONLY]: 0,
+    [MatrixSet.DIRECTORY]: O_DIRECTORY,
+    [MatrixSet.WRONLY]: O_WRITE,
+    [MatrixSet.WR_CREAT]: O_WRITE | O_CREAT,
+    [MatrixSet.WR_CREAT_EXCL]: O_WRITE | O_CREAT | O_EXCL,
+    [MatrixSet.WR_TRUNC]: O_WRITE | O_TRUNC,
+    [MatrixSet.RDONLY_TRUNC]: O_TRUNC,
+    [MatrixSet.CREAT_DIRECTORY]: O_CREAT | O_DIRECTORY,
+  };
+  const lines = matrixRows().map((row) => {
+    const name = row.path.replace(/^\//, "");
+    const errno = g.openMode(name, oflags[row.set], row.follow ? FOLLOW : NOFOLLOW);
+    // An O_CREAT through `dangling` makes its target, `/nowhere` here; each row starts without it.
+    g.fs.remove("/nowhere");
+    return matrixLine(row, errno === SUCCESS ? "ok" : (wasiErrnoName(errno) ?? String(errno)));
+  });
+  expect(lines).toEqual(matrixExpected());
+});
+
 test("an O_CREAT open of a stdio or descriptor name opens what it names", () => {
   // A shell's `echo x > /dev/stderr` opens O_WRONLY | O_CREAT | O_TRUNC. As on Linux, O_CREAT on
   // the existing name creates nothing, O_TRUNC leaves a stream alone, and O_EXCL finds the name.
@@ -412,6 +451,47 @@ test("an O_CREAT open of a stdio or descriptor name opens what it names", () => 
   // A missing descriptor is still missing, and nothing is created under /dev.
   expect(g.open("dev/fd/99", O_CREAT | O_TRUNC)).toBe(ENOENT);
   expect(g.fs.readFile("/dev/fd/99")).toBeUndefined();
+  // As Linux's name_to_int, a leading zero names no descriptor.
+  for (const name of [`dev/fd/0${g.opened()}`, `proc/self/fd/0${g.opened()}`, "dev/fd/00"]) {
+    expect([name, g.open(name, 0, RIGHT_FD_READ)]).toEqual([name, ENOENT]);
+  }
+});
+
+test("stat follows a stdio or descriptor name to the open file, as Linux's magic links do", () => {
+  // `[ -p /dev/stdin ]` and `stat /dev/fd/3` report what fstat of the descriptor reports.
+  const g = guest();
+  g.fs.writeFile("/data", "hello");
+  expect(g.open("data", 0, RIGHT_FD_READ | RIGHT_FD_FILESTAT_GET)).toBe(SUCCESS);
+  const file = g.opened();
+  expect(g.open("dir", O_DIRECTORY, RIGHT_FD_FILESTAT_GET)).toBe(SUCCESS);
+  const dir = g.opened();
+  const names: readonly (readonly [string, number])[] = [
+    ["dev/stdin", 0],
+    ["dev/stdout", 1],
+    ["dev/stderr", 2],
+    ["dev/fd/1", 1],
+    [`dev/fd/${file}`, file],
+    [`proc/self/fd/${file}`, file],
+    [`dev/fd/${dir}`, dir],
+  ];
+  for (const [name, fd] of names) {
+    expect([name, g.fdStat(fd)]).toEqual([name, SUCCESS]);
+    const expected = g.statRecord();
+    expect([name, g.stat(name)]).toEqual([name, SUCCESS]);
+    expect([name, g.statRecord()]).toEqual([name, expected]);
+    // Without the follow flag the name is the link itself, never the open file (lstat).
+    expect([name, g.stat(name, NOFOLLOW)]).not.toEqual([name, SUCCESS]);
+  }
+  expect(g.stat("dev/fd/99")).toBe(ENOENT);
+  expect(g.stat(`dev/fd/0${file}`)).toBe(ENOENT);
+  expect(g.stat(`proc/self/fd/0${file}`)).toBe(ENOENT);
+  expect(g.stat(`dev/fd/${file}/`)).toBe(ENOTDIR);
+  // A trailing slash follows the link even without the follow flag, as on Linux.
+  expect(g.stat(`dev/fd/${file}/`, NOFOLLOW)).toBe(ENOTDIR);
+  expect(g.fdStat(dir)).toBe(SUCCESS);
+  const dirRecord = g.statRecord();
+  expect(g.stat(`dev/fd/${dir}/`, NOFOLLOW)).toBe(SUCCESS);
+  expect(g.statRecord()).toEqual(dirRecord);
 });
 
 test("path_truncate reaches a descriptor's inode through /dev/fd and /proc/self/fd", () => {

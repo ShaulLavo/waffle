@@ -46,6 +46,7 @@ import { SpawnReceipts } from "../../dist/browser/process-broker/spawn-receipts.
 // Type-only: Node strips these, so the untyped dist modules above keep their source types.
 import type { SpawnReceiptsHost } from "../../browser/process-broker/spawn-receipts.js";
 import type { OwnerPageMessage } from "../../proc/owner/service.js";
+import { SignalClaim } from "../../dist/proc/signals.js";
 
 // All executable fixtures stay TypeScript; Node 24+ strips their types. Public
 // package imports select prepared dist modules, just as a Node consumer does.
@@ -413,6 +414,7 @@ async function broker(): Promise<void> {
   });
   const owner = nodeOwner(transport, () => processes!);
   const client = new WorkerProcessClient({
+    signalClaim: SignalClaim.MAIN,
     transport,
     descriptors,
     codec,

@@ -91,11 +91,14 @@ int main(int argc, char **argv) {
   if (blocking) show("ofd setlkw r read", ofd_set(r, OFD_SETW, F_RDLCK, 0, 0));
   show("setlk r write", posix(r, F_SETLK, F_WRLCK, 0, 0));
   show("setlk b write -1+0", posix(b, F_SETLK, F_WRLCK, -1, 0));
+  // Linux checks the range before the access mode, and an unlock needs no access.
+  show("setlk r write -1+0", posix(r, F_SETLK, F_WRLCK, -1, 0));
   a = open(path, O_RDONLY);
   close(a);
   conflict("ofd getlk r read after another close", r, F_RDLCK);
   show("ofd setlk r read after another close", ofd_set(r, OFD_SET, F_RDLCK, 0, 0));
   show("ofd unlock r", ofd_set(r, OFD_SET, F_UNLCK, 0, 0));
+  show("setlk r unlock", posix(r, F_SETLK, F_UNLCK, 0, 0));
   int moved = open(path, O_RDWR);
   show("ofd setlk moved write 100+1", ofd_set(moved, OFD_SET, F_WRLCK, 100, 1));
   show("move moved to b", move_fd(moved, b));

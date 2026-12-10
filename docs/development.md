@@ -6,7 +6,7 @@ The runtime package lives in `packages/waffle`. The repository root is a private
 
 ## Set up
 
-You need [Bun](https://bun.sh) and the Rust toolchain pinned in `rust-toolchain.toml`, including `wasm32-unknown-unknown`. CI uses Bun 1.4.4. From the repository root:
+You need [Bun](https://bun.sh) and the Rust toolchain pinned in `rust-toolchain.toml`. Building the network module or wafflify for WebAssembly also needs `rustup target add wasm32-unknown-unknown`. CI uses Bun 1.4.4. From the repository root:
 
 ```sh
 bun install --frozen-lockfile
@@ -217,7 +217,7 @@ the original monotonic deadline. Handshakes have ten-second hang caps; the whole
 has a two-minute supervisor. It runs once in the serial portion of the CI runtime job. Playwright WebKit is
 engine coverage, not native Safari qualification.
 
-The WebAssembly tool is its own Cargo workspace in `crates/`, separate from the program workspace at the root. From `crates/`, `cargo test` tests it, and `cargo build -p wafflify --target wasm32-unknown-unknown` builds its Wasm form. `cargo run -p wafflify-cli -- report <module.wasm> --json --leaf <module.name>` prints a module's fork admission, closure and projected transform cost. `cargo run -p wafflify-cli -- abi --json` prints the fork continuation ABI constants. The round-trip tests drive the generated runtime through hand-instrumented programs, capturing and rewinding on the same Wasmtime instance and on a fresh one. `WAFFLIFY_FUZZ_CASES` and `WAFFLIFY_FUZZ_SEED` size and seed the fuzz sweep of generated programs.
+The WebAssembly tool is its own Cargo workspace in `crates/`, separate from the program workspace at the root. From `crates/`, `cargo test` tests it, and `cargo build -p wafflify --target wasm32-unknown-unknown` builds its Wasm form. `cargo run -p wafflify-cli -- report <module.wasm> --json [--leaf <module.name>]` prints a module's fork admission and closure; with the default `wafflify.suspend` leaf it also runs the transform and prints its stats. `cargo run -p wafflify-cli -- transform <in.wasm> -o <out.wasm> --json` applies the fork transform and prints what it did; `--no-record-helpers` writes the record push and pop checks into each layout's save and restore helper instead of sharing them. `cargo run -p wafflify-cli -- abi --json` prints the fork continuation ABI constants. The round-trip tests drive the generated runtime through hand-instrumented programs, capturing and rewinding on the same Wasmtime instance and on a fresh one. `WAFFLIFY_FUZZ_CASES` and `WAFFLIFY_FUZZ_SEED` size and seed the fuzz sweep of generated programs, which compares each transformed module with its input under Wasmtime.
 
 The libc suite builds guest binaries with a pinned wasi-sdk and runs them under Wasmtime. See [Guest libc](wasi-libc.md) for its requirements. `bun run test:libc` runs it.
 
@@ -235,7 +235,7 @@ The libc suite builds guest binaries with a pinned wasi-sdk and runs them under 
 | `packages/waffle/tests/`     | Unit tests, browser runners and fixtures.                                                  |
 | `packages/waffle/testing/`   | The published `./testing/*` helpers and the files they need. `tests/` is never published.  |
 | `packages/waffle/tooling/`   | Size gate, quality probes, benchmark and storage tooling.                                  |
-| `crates/wafflify/`           | The Rust WebAssembly tool ([ADR 009](adr/009-rust-for-wasm-tooling.md)): fork admission, closure analysis, and the code the fork transform generates once per module. `crates/wafflify-cli/` is its native driver. |
+| `crates/wafflify/`           | The Rust WebAssembly tool ([ADR 009](adr/009-rust-for-wasm-tooling.md)): fork admission, closure analysis and the fork transform. `crates/wafflify-cli/` is its native driver. |
 | `site/`                      | The landing page. It has its own `package.json` and [README](../site/README.md).           |
 | `docs/`                      | These docs. [The index](README.md) maps them by kind.                                      |
 | `.internal/`                 | Working notes. Not user documentation.                                                     |
@@ -243,6 +243,30 @@ The libc suite builds guest binaries with a pinned wasi-sdk and runs them under 
 ## Change the docs
 
 Run `bun run format:check` and `bun run test:ci` after a docs change. Public pages live in `docs/` and never link into `.internal/` or `plans/`. Several source files point at a doc path, so check with `grep -rn "docs/" --include='*.ts' .` before you move or rename a page.
+
+## Changesets
+
+A pull request that changes a file `@waffle-os/runtime` or `@waffle-os/relay` publishes must add a
+changeset. Run `bunx changeset`, pick each changed package, choose `patch`, and describe the change
+for its users. The Version Packages pull request turns those files into the changelogs.
+
+If the change releases nothing a user could notice, run `bunx changeset --empty` instead. It adds a
+changeset holding only `---` and `---`, which releases nothing and records that the pull request
+chose not to.
+
+CI enforces this in the Core job with `tools/ci-changeset-check.ts`. It packs both packages at the
+pull request's merge base and head with `bun pm pack --dry-run`, the packer the release uses, so
+each package's `files` field, `.npmignore` and Bun's always-included files decide what counts as
+published. Tests, fixtures, `crates/`, `scripts/` and docs outside a package never count, and
+neither does `tools/`, except the program tools the runtime's prepare step copies into its
+published `tooling/program/` (`programToolSources` in
+`packages/waffle/tooling/program-tools-package.ts`). A change to one of those counts as a change to
+the runtime. A `package.json` edit that only changes `version` passes, so the Version Packages pull
+request passes. Run the check locally with `bun tools/ci-changeset-check.ts origin/main HEAD`.
+
+The check reads tracked files, not build output. The relay's `scripts/build.ts` produces its
+published `dist/` but is not published itself, so a change to that build script alone is not
+caught; add the changeset by hand.
 
 ## Release the runtime
 

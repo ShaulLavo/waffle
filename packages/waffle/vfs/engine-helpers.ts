@@ -1,5 +1,6 @@
 import { isDot, isDotDot, joinPathComponents, parseBytePath, validateEntryName } from "./bytes.js";
 import { Errno, VfsErrnoError, isVfsErrnoError } from "./errno.js";
+import { type OpenIntent, refusesDirectoryOpen } from "../core/control/open-rules.js";
 import type { SharedOfdState, VfsOpenFile } from "./ofd.js";
 import {
   ACCESS_EXEC,
@@ -119,6 +120,13 @@ export interface RetainedDirRef {
   readonly dirIno: InodeId;
 }
 
+/** The file an `O_TRUNC` open reached, emptied once the open is made. */
+export interface OpenTruncation {
+  readonly mount: MountNode;
+  readonly inode: InodeRecord;
+  readonly caller: CallerContext;
+}
+
 export interface WasiEngineHost {
   resolve(rawPath: Uint8Array, policy: ResolvePolicy): Promise<UnifiedResolveResult>;
   openUnder(rawPath: Uint8Array, options: OpenOptions, policy: ResolvePolicy): Promise<VfsOpenFile>;
@@ -139,6 +147,8 @@ export interface WasiEngineHost {
   ): VfsOpenFile;
   emitMutation(event: MutationWatchEvent): void;
   runMutation<T>(fn: () => Promise<T>): Promise<T>;
+  /** Empty the file an `O_TRUNC` open reached; a failure closes `file` and throws. */
+  truncateOpened(file: VfsOpenFile, target: OpenTruncation): Promise<VfsOpenFile>;
   openParentRoot(
     rawPath: Uint8Array,
     caller: CallerContext,
@@ -679,7 +689,17 @@ function accessMaskFor(access: OpenOptions["access"]): number {
   return ACCESS_READ | ACCESS_WRITE;
 }
 
-/** Validate target inode kind, executable lease write protection, and access bits for `openInner`. */
+/** What a kernel open asks of the file it reaches, for the shared open rules. */
+export function openIntentOf(
+  options: OpenOptions,
+): Pick<OpenIntent, "create" | "truncate" | "write"> {
+  return {
+    create: options.create === true,
+    truncate: options.truncate === true,
+    write: options.access === OpenAccess.WRITE || options.access === OpenAccess.READWRITE,
+  };
+}
+
 /** Retain the inode when reopening an existing open file. */
 export async function retainReopenResources(
   mount: MountNode,
@@ -694,6 +714,7 @@ export async function retainReopenResources(
   }
 }
 
+/** Validate target inode kind, executable lease write protection, and access bits for `openInner`. */
 export function validateOpenTarget(params: {
   readonly inode: InodeRecord;
   readonly mountFlags: MountFlags;
@@ -701,8 +722,6 @@ export function validateOpenTarget(params: {
   readonly options: OpenOptions;
   readonly caller: CallerContext;
 }): void {
-  const wantsWrite =
-    params.options.access === OpenAccess.WRITE || params.options.access === OpenAccess.READWRITE;
   if (params.inode.kind === NodeKinds.SYMLINK) {
     throw new VfsErrnoError(Errno.ELOOP, "Cannot open symlink directly with noFollow");
   }
@@ -714,7 +733,7 @@ export function validateOpenTarget(params: {
   }
   if (
     params.inode.kind === NodeKinds.DIRECTORY &&
-    (wantsWrite || params.options.truncate || params.options.create)
+    refusesDirectoryOpen(openIntentOf(params.options))
   ) {
     throw new VfsErrnoError(Errno.EISDIR, "Cannot open directory with write, truncate, or create");
   }
@@ -725,10 +744,12 @@ export function validateOpenTarget(params: {
     params.inode.kind === NodeKinds.DEVICE || params.inode.kind === NodeKinds.FIFO
       ? { ...params.mountFlags, readOnly: false }
       : params.mountFlags;
+  // As Linux's build_open_flags, O_TRUNC asks for write permission whatever the access mode.
+  const truncateMask = params.options.truncate ? ACCESS_WRITE : 0;
   checkInodeAccess(
     params.caller,
     params.inode,
-    accessMaskFor(params.options.access),
+    accessMaskFor(params.options.access) | truncateMask,
     effectiveFlags,
   );
   if (params.inode.kind === NodeKinds.DEVICE && isTtyDeviceId(params.inode.deviceId)) {

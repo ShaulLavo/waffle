@@ -4,7 +4,7 @@ import { DescriptorTable } from "../core/descriptors.js";
 import { TestVfs } from "./vfs-test-fs.js";
 import { FilesystemError } from "../core/filesystem.js";
 import { ProcessABI, type ProcessService } from "../proc/abi.js";
-import { createSignalState } from "../proc/signals.js";
+import { createSignalState, SignalClaim } from "../proc/signals.js";
 import { ProcessError } from "../proc/types.js";
 import { allocateOwnerRequestArea, OWNER_DOORBELL_BYTES } from "../proc/owner/lane.js";
 import type { WorkerProcessOwner } from "../proc/worker-client.js";
@@ -94,6 +94,7 @@ for (const [name, error, errno] of [
     let posted = 0;
     const owner = fakeOwner();
     const service = new WorkerProcessClient({
+      signalClaim: SignalClaim.MAIN,
       transport,
       descriptors,
       codec: {
@@ -159,6 +160,7 @@ for (const kind of ["exit", "worker signal", "process signal"] as const)
       descriptors = new DescriptorTable();
     const owner = fakeOwner();
     const service = new WorkerProcessClient({
+      signalClaim: SignalClaim.MAIN,
       transport,
       descriptors,
       postMessage() {

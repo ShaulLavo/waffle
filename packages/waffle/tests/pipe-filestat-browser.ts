@@ -28,6 +28,7 @@ import {
 } from "./fixtures/pipe-filestat-guest.js";
 import { bootstrap, type RuntimeWorkerMessage } from "../browser/worker.js";
 import { createOwnerCommits } from "./owner-harness.js";
+import { SignalClaim } from "../proc/signals.js";
 
 function childMessage(
   message: RuntimeWorkerMessage,
@@ -99,6 +100,7 @@ export async function browserPipeFilestat(workerUrl = "/pipe-filestat-worker.js"
     notice: (handle) => owner.attachNotice(handle),
   });
   const service = new WorkerProcessClient({
+    signalClaim: SignalClaim.MAIN,
     transport,
     descriptors: wasi.descriptors,
     codec,
