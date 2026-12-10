@@ -18,6 +18,8 @@ export const OwnerControlType = objectFreeze({
   PIPE_NOTICE: "pipe-notice",
   IMAGE: "image",
   ADMIT_THREAD: "admit-thread",
+  THREAD_READY: "thread-ready",
+  THREAD_FAILED: "thread-failed",
   RETIRE_IMAGE: "retire-image",
   IMAGE_STOPPED: "image-stopped",
   TTY_RETAIN_TRANSFER: "tty-retain-transfer",
@@ -39,6 +41,7 @@ export const OwnerControlType = objectFreeze({
 /** The `type` of each owner-to-page message. */
 export const OwnerPageType = objectFreeze({
   LAUNCH: "launch",
+  THREAD_LAUNCH: "thread-launch",
   REFUSED: "refused",
   FORK_DISPOSED: "fork-disposed",
   IMAGE_SETTLED: "image-settled",

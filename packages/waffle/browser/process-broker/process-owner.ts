@@ -28,6 +28,7 @@ import type {
 } from "../../proc/owner/service.js";
 import type { OwnerSignalTarget } from "../../proc/owner/signals.js";
 import type { OwnerLaunchPayload, OwnerSpawnLaunchPayload } from "../../proc/owner/spawn.js";
+import type { ThreadLaunchPayload } from "../../proc/owner/thread-spawns.ts";
 import type { PipePublicationRegistryHandle, PipeSharedHandle } from "../../proc/pipes.js";
 import type { TtyTransferRecord } from "../../proc/tty/controller.js";
 import { ProcessErrno, ProcessError } from "../../proc/types.js";
@@ -97,6 +98,12 @@ export interface ProcessOwnerHostOptions {
   retainAlias?(original: SharedArrayBuffer, alias: SharedArrayBuffer): boolean;
   reportStopFailure?(error: unknown): void;
   launch(payload: OwnerLaunchPayload): void;
+  /**
+   * Build the image of a reserved thread. It binds the reservation with `ADMIT_THREAD` carrying
+   * the payload's ticket, or reports `threadFailed(ticket)` when it cannot. Absent, every
+   * `thread-spawn` fails with `EAGAIN`.
+   */
+  launchThread?(payload: ThreadLaunchPayload): void;
   /** Synchronous host revocation and observation for a guest lane signal request. */
   signalNotice?(notice: OwnerSignalNotice): void;
   /** Pre-rewrite fork fence: freeze Page socket lane claims for `imageKey` and await settlement. */
@@ -523,6 +530,16 @@ export class ProcessOwnerHost {
   /** Notify the owner that a session leader exited (idempotent). */
   notifyTtySessionLeaderExit(root: number, sessionId: number): void {
     this.postQuietly({ type: OwnerControlType.TTY_SESSION_LEADER_EXIT, root, sessionId });
+  }
+
+  /** Thread image `key` ran its start section: the owner answers its `thread-spawn` caller. */
+  threadReady(key: number): void {
+    this.postQuietly({ type: OwnerControlType.THREAD_READY, key });
+  }
+
+  /** The image for `thread-spawn` ticket `ticket` was never bound: the owner drops its reservation. */
+  threadFailed(ticket: number): void {
+    this.postQuietly({ type: OwnerControlType.THREAD_FAILED, ticket });
   }
 
   /** Notify the process owner Worker that VFS owner loss occurred, waking parked authority replies. */
@@ -1476,6 +1493,11 @@ export class ProcessOwnerHost {
         if (this.faulted || this.disposed) return;
         if (message.payload.kind === "spawn") this.retainInheritedBacking(message.payload);
         this.options.launch(message.payload);
+        return;
+      case OwnerPageType.THREAD_LAUNCH:
+        if (this.faulted || this.disposed) return;
+        if (this.options.launchThread) this.options.launchThread(message.payload);
+        else this.threadFailed(message.payload.ticket);
         return;
       case OwnerPageType.FAULT:
         if (this.faulted || this.disposed) return;
