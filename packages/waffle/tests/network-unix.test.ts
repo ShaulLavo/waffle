@@ -217,6 +217,24 @@ test("unlinkOnClose false leaves a stale name: connect refused, bind in use", as
   expect(await server.error()).toMatchObject({ code: "EADDRINUSE", syscall: "listen" });
 });
 
+test("only the literal false turns unlinkOnClose off, whatever crosses the boundary", async () => {
+  const { network, tree } = await runtime();
+  const server = guest(network);
+  for (const [path, unlinkOnClose] of [
+    ["/one", 1],
+    ["/text", "false"],
+  ] as const) {
+    const listener = await server.call("listenPath", path, { unlinkOnClose });
+    expect(server.requests.at(-1)).toMatchObject({ type: "unix-listen", unlinkOnClose });
+    expect(await server.call("close", listener)).toBe(OK);
+    expect(tree.nodes.has(path)).toBe(false);
+  }
+  expect(tree.unbinds).toEqual([
+    { path: "/one", unlink: true },
+    { path: "/text", unlink: true },
+  ]);
+});
+
 test("invalid paths fail before any filesystem work", async () => {
   const { network, tree } = await runtime();
   const server = guest(network);

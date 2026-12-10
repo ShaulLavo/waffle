@@ -1271,15 +1271,11 @@ function snapshotRequest(req: NetRequest): NetRequest {
       return { type, id, reply: req.reply, data: req.data };
     case NetRequestType.TCP_READY:
       return { type, id, reply: req.reply };
-    case NetRequestType.UNIX_LISTEN:
-      return {
-        type,
-        id,
-        reply: req.reply,
-        path: req.path,
-        // oxlint-disable-next-line typescript/no-unnecessary-boolean-literal-compare -- The request crossed a message boundary; only the literal `false` turns unlinking off.
-        unlinkOnClose: req.unlinkOnClose !== false,
-      };
+    case NetRequestType.UNIX_LISTEN: {
+      // The request crossed a message boundary; only the literal `false` turns unlinking off.
+      const unlinkOnClose: unknown = req.unlinkOnClose;
+      return { type, id, reply: req.reply, path: req.path, unlinkOnClose: unlinkOnClose !== false };
+    }
     case NetRequestType.UNIX_CONNECT:
       return { type, id, reply: req.reply, path: req.path };
     case NetRequestType.UNIX_CLOSE:
