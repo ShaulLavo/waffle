@@ -259,6 +259,11 @@ function guestBytes(platform: SharedMemoryPlatform, guest: ProcessGuestPlan): nu
   }
   return total;
 }
+function claimsSharedAlias(
+  plan: ProcessPlan,
+): plan is ProcessPlan & { readonly guest: Extract<ProcessGuestPlan, { kind: "shared-alias" }> } {
+  return plan.guest.kind === "shared-alias";
+}
 function shapeKey(shape: GroupMemoryShape): string {
   return shape.kind === "fixed" ? `fixed:${shape.pages}` : `growable:${shape.maximumPages}`;
 }
@@ -310,14 +315,14 @@ export class SharedMemoryLedger {
     finalizer: (receive: (id: number) => void) => { register(target: object, id: number): void } = (
       receive,
     ) => new FinalizationRegistry(receive),
-    allocateSharedGuest = nativeSharedGuestMemory,
+    private readonly allocateSharedGuest = nativeSharedGuestMemory,
   ) {
     validatePlatform(platform);
     this.finalizer = finalizer((id) => this.collectReceipt(id));
     this.sharedGuests = new SharedGuestBackings({
       isOpen: (runtime) => this.runtimes.has(runtime),
       construct: (runtime, shape, plan) =>
-        this.construct(runtime, "guest-memory", shape, null, () => allocateSharedGuest(plan)),
+        this.construct(runtime, "guest-memory", shape, null, () => this.allocateSharedGuest(plan)),
       holderOf: (value) => this.values.get(value),
       registerReceipt: (holder, target) => this.registerReceipt(holder, target),
     });
@@ -886,13 +891,8 @@ export class SharedMemoryLedger {
     plan: ProcessPlan,
   ): SharedGuestAliasRecord | undefined {
     if (!this.runtimes.has(runtime)) throw new Error("Reservation runtime is disposed");
-    if (plan.guest.kind !== "shared-alias") return;
-    const alias = this.sharedGuests.reservedAlias(
-      runtime,
-      plan.guest.alias,
-      plan.guest.owner,
-      plan.pid,
-    );
+    if (!claimsSharedAlias(plan)) return;
+    const alias = this.sharedGuests.reservedAlias(runtime, plan);
     if (
       !plan.controls ||
       plan.group !== GroupPlan.NONE ||

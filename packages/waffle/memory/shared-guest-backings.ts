@@ -39,6 +39,11 @@ export interface BackingLedger {
   holderOf(value: object): Holder | undefined;
   registerReceipt(holder: Holder, target: object): void;
 }
+/** A process plan's claim on an alias. Its fields are read only as the checks need them. */
+type AliasClaim = Readonly<{
+  pid: number;
+  guest: Readonly<{ alias: SharedGuestAlias; owner: BackingOwner }>;
+}>;
 /** The admission ticket a launched alias reports its Worker's stop to. */
 interface AliasTicket {
   stopped(): void;
@@ -123,18 +128,13 @@ export class SharedGuestBackings {
     return this.sharedGuestLease(record);
   }
   /** The alias a process plan names, still reserved and unclaimed by an admission. */
-  reservedAlias(
-    runtime: symbol,
-    input: SharedGuestAlias,
-    owner: BackingOwner,
-    pid: number,
-  ): SharedGuestAliasRecord {
-    const alias = this.aliases.get(input);
+  reservedAlias(runtime: symbol, plan: AliasClaim): SharedGuestAliasRecord {
+    const alias = this.aliases.get(plan.guest.alias);
     if (
       !alias ||
       alias.backing.runtime !== runtime ||
-      !sameBackingOwner(alias.backing.owner, owner) ||
-      pid !== alias.backing.owner.pid
+      !sameBackingOwner(alias.backing.owner, plan.guest.owner) ||
+      plan.pid !== alias.backing.owner.pid
     )
       throw new TypeError("Shared guest alias scope mismatch");
     this.assertSharedGuestAdmission(alias.backing);
