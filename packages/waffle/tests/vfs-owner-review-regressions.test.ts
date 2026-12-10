@@ -19,7 +19,7 @@ import {
   WORKSPACE_TAKEOVER_CHANNEL,
   type CoordinationMessage,
 } from "../vfs/ownership/takeover.js";
-import type { KernelProcessTable } from "../vfs/kernel/process-table.js";
+import type { FsContextTable } from "../vfs/kernel/process-table.js";
 import { DurableWriteError, isVfsIdentityRevoked } from "../vfs/runtime-bridge.js";
 import { TmpfsDriver } from "../vfs/tmpfs.js";
 import { DriverKind } from "../vfs/types.js";
@@ -1310,7 +1310,7 @@ async function socketFixture() {
   const processTable = {
     getProcess: () => ({ fds: { heldEntries: () => [{ ofd: { resource: directory } }] } }),
   };
-  const registry = new SocketScopeRegistry(engine, processTable as unknown as KernelProcessTable);
+  const registry = new SocketScopeRegistry(engine, processTable as unknown as FsContextTable);
   return { engine, root, registry };
 }
 
@@ -1935,7 +1935,7 @@ test("a repeated lane detach waits for the lane's active request", async () => {
 });
 
 /** Settles once the kernel's own exit of `pid` settled, before the page hears of it. */
-function kernelExitSettled(processTable: KernelProcessTable, pid: number): Promise<unknown> {
+function kernelExitSettled(processTable: FsContextTable, pid: number): Promise<unknown> {
   const exitProcess = processTable.exitProcess.bind(processTable);
   const settled = Promise.withResolvers<void>();
   processTable.exitProcess = (target) => {
@@ -1949,7 +1949,7 @@ function kernelExitSettled(processTable: KernelProcessTable, pid: number): Promi
 for (const detached of ["the exit retired", "a revoke detached first"] as const)
   test(`an exit acknowledgement waits for the request running on a lane ${detached}`, async () => {
     const { fs, fake, identity, lanes, active } = await laneWithActiveRequest();
-    const processTable = Reflect.get(fake.kernel, "processTable") as KernelProcessTable;
+    const processTable = Reflect.get(fake.kernel, "processTable") as FsContextTable;
     if (detached === "a revoke detached first") {
       fs.revoke(identity);
       await until(() => !lanes.has(identity.laneId), "the revoke's detach");
@@ -1977,7 +1977,7 @@ test("quiesce reports a kernel release failure", async () => {
   const identity = fs.createIdentity();
   fs.connect(identity);
   await fs.drain();
-  const processTable = Reflect.get(fake.kernel, "processTable") as KernelProcessTable;
+  const processTable = Reflect.get(fake.kernel, "processTable") as FsContextTable;
   processTable.exitProcess = () => Promise.reject(new Error("exit failed"));
   expect(String(await rejection(fs.quiesce(identity)))).toContain("exit failed");
 });

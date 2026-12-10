@@ -11,6 +11,7 @@ import {
   type WorkerProcessMessage,
 } from "../../waffle/proc/worker-client.ts";
 import type { HostCommandContext } from "../../waffle/proc/command.ts";
+import { SignalClaim } from "../../waffle/proc/signals.ts";
 import type { CurlPackageFiles } from "../src/index.ts";
 
 const cleanups: Array<() => void | Promise<void>> = [];
@@ -71,6 +72,7 @@ export async function shell(runtime: Runtime) {
     descriptors,
     codec,
     processOwner: service.processOwner(transport.pid),
+    signalClaim: SignalClaim.MAIN,
     postMessage: (message) => notices.push(message),
   });
   const pipes = new WorkerPipeHost({

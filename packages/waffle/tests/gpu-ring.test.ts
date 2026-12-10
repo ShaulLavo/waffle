@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { RecordRing, RECORD_RING_HEADER_BYTES, type RingWriter } from "../browser/gpu/ring.js";
+import { RECORD_RING_HEADER_BYTES } from "../browser/display/protocol.js";
+import { RecordRing, type RingWriter } from "../browser/gpu/ring.js";
 import type { RingWorkerRequest } from "./fixtures/gpu/ring-worker.js";
 
 function setup(capacity = 32, header: 8 | 16 = 8) {
