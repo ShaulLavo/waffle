@@ -5,7 +5,13 @@
  * without breaking pay-for-use loading.
  */
 
-import { WASM_MEMORY_NAME, WasmForkImport, WasmImportModule } from "../memory/wasm-format.ts";
+import {
+  WASM_MEMORY_NAME,
+  WasiThreads,
+  WasmForkImport,
+  WasmImportModule,
+  WasmWaitImport,
+} from "../memory/wasm-format.ts";
 
 const I32 = 0x7f;
 const I64 = 0x7e;
@@ -14,6 +20,7 @@ const WASM_SECTION = {
   Type: 1,
   Import: 2,
   Function: 3,
+  Memory: 5,
   Export: 7,
 } as const;
 
@@ -31,8 +38,11 @@ const WASM_EXPORT_KIND = {
 } as const;
 
 const WASM_TYPE_FUNC = 0x60;
+/** Memory limits flags of a shared memory with a maximum (the threads proposal's only shared form). */
+const WASM_LIMITS_SHARED_WITH_MAXIMUM = 0x03;
 const WASM_HEADER = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00] as const;
 const WASM_FATAL_IMPORT = "__waffle_fatal";
+const START_EXPORT = "_start";
 
 const textDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
@@ -202,26 +212,68 @@ export const RUNTIME_NET_SIGNATURES: ReadonlyMap<string, WasmFunctionSignature> 
   ["shutdown", fn([I32, I32])],
 ]);
 
+/** `wasi.thread-spawn(start_arg) -> tid`, served only to a threaded image. */
+const WASI_THREADS_SIGNATURES: ReadonlyMap<string, WasmFunctionSignature> = new Map([
+  [WasiThreads.Spawn, fn([I32])],
+]);
+
 const DEFAULT_NAMESPACES: ReadonlyMap<string, ReadonlyMap<string, WasmFunctionSignature>> = new Map(
   [
     [WasmImportModule.WasiPreview1, WASI_PREVIEW1_SIGNATURES],
     [WasmImportModule.RuntimeFs, RUNTIME_FS_SIGNATURES],
     [WasmImportModule.RuntimeProc, RUNTIME_PROC_SIGNATURES],
     [WasmImportModule.RuntimeNet, RUNTIME_NET_SIGNATURES],
+    [WasiThreads.Module, WASI_THREADS_SIGNATURES],
   ],
 );
 
-const FATAL_SIGNATURE = fn([], [I32]);
+/** Supervised waits: `(address, expected, timeout_ns, offset) -> result`. */
+const WAIT_SIGNATURES: ReadonlyMap<string, WasmFunctionSignature> = new Map([
+  [WasmWaitImport.Wait32, fn([I32, I32, I64, I32])],
+  [WasmWaitImport.Wait64, fn([I32, I64, I64, I32])],
+]);
+
+/** `runtime_proc` imports only the interrupt rewriter adds; a source module never declares them. */
+const REWRITER_SIGNATURES: ReadonlyMap<string, WasmFunctionSignature> = new Map([
+  [WASM_FATAL_IMPORT, fn([], [I32])],
+  ...WAIT_SIGNATURES,
+]);
+
 const START_SIGNATURE = fn([], []);
+/** The wasi-threads entry of every image after the first: `wasi_thread_start(tid, start_arg)`. */
+const THREAD_START_SIGNATURE = fn([I32, I32], []);
 
 const defaultLauncherSummaries = new WeakMap<WebAssembly.Module, DefaultLauncherAbiSummary>();
+
+export interface DefaultLauncherAbiOptions {
+  /**
+   * The bytes are the interrupt rewriter's output. Only then may they import what the rewriter
+   * adds: `__waffle_fatal`, and for a threaded image the supervised waits.
+   */
+  readonly rewritten: boolean;
+}
+
+/** What one pass over the sections found; the module's shape is judged once it ends. */
+interface AbiScan {
+  types: WasmFunctionSignature[];
+  readonly funcTypeIndices: number[];
+  hasStart: boolean;
+  exportsMemory: boolean;
+  definesMemory: boolean;
+  /** Imported memories; each one was checked to be the shared `env.memory`. */
+  importedMemories: number;
+  threadSpawn: boolean;
+  readonly waits: Set<string>;
+  /** The type of the exported `wasi_thread_start` function, if any. */
+  threadStart: WasmFunctionSignature | undefined;
+}
 
 export function recordDefaultLauncherAbi(
   module: WebAssembly.Module,
   bytes: Uint8Array,
-  allowInjectedFatal: boolean,
+  rewritten: boolean,
 ): DefaultLauncherAbiSummary {
-  const summary = inspectDefaultLauncherAbi(bytes, { allowInjectedFatal });
+  const summary = inspectDefaultLauncherAbi(bytes, { rewritten });
   defaultLauncherSummaries.set(module, summary);
   return summary;
 }
@@ -233,13 +285,15 @@ export function defaultLauncherAbiSummary(
 }
 
 /**
- * Inspect Wasm Type, Import, Function, and Export sections against the built-in Preview 1
- * default-launcher contract (`_start: () -> ()`, exported linear `memory`, supported function
- * imports with exact parameter/result signatures).
+ * Inspect Wasm Type, Import, Function, Memory and Export sections against the built-in Preview 1
+ * default-launcher contract: `_start: () -> ()` and supported function imports with exact
+ * parameter and result signatures. A process image exports its linear memory. A threaded image
+ * (one that imports `wasi.thread-spawn`) instead imports one shared `env.memory`, defines none,
+ * and exports `wasi_thread_start: (i32, i32) -> ()`.
  */
 export function inspectDefaultLauncherAbi(
   bytes: Uint8Array,
-  options: { readonly allowInjectedFatal: boolean },
+  options: DefaultLauncherAbiOptions,
 ): DefaultLauncherAbiSummary {
   if (bytes.byteLength < WASM_HEADER.length) {
     return { valid: false, reason: "truncated wasm header" };
@@ -248,14 +302,19 @@ export function inspectDefaultLauncherAbi(
     if (bytes[i] !== WASM_HEADER[i]) return { valid: false, reason: "invalid wasm header" };
   }
   const reader = new SectionReader(bytes, WASM_HEADER.length);
-  const state = {
-    types: [] as WasmFunctionSignature[],
-    funcTypeIndices: [] as number[],
+  const scan: AbiScan = {
+    types: [],
+    funcTypeIndices: [],
     hasStart: false,
-    hasMemory: false,
+    exportsMemory: false,
+    definesMemory: false,
+    importedMemories: 0,
+    threadSpawn: false,
+    waits: new Set(),
+    threadStart: undefined,
   };
   try {
-    const err = scanAbiSections(reader, bytes.byteLength, options.allowInjectedFatal, state);
+    const err = scanAbiSections(reader, bytes.byteLength, options.rewritten, scan);
     if (err !== undefined) return { valid: false, reason: err };
   } catch (error) {
     return {
@@ -263,28 +322,44 @@ export function inspectDefaultLauncherAbi(
       reason: error instanceof Error ? error.message : "malformed wasm binary",
     };
   }
-  if (!state.hasStart) return { valid: false, reason: "guest does not export _start: () -> ()" };
-  if (!state.hasMemory) return { valid: false, reason: "guest does not export a linear memory" };
-  return { valid: true };
+  const reason = shapeFailure(scan);
+  return reason === undefined ? { valid: true } : { valid: false, reason };
+}
+
+function shapeFailure(scan: AbiScan): string | undefined {
+  if (!scan.hasStart) return "guest does not export _start: () -> ()";
+  return scan.threadSpawn ? threadedShapeFailure(scan) : processShapeFailure(scan);
+}
+
+function processShapeFailure(scan: AbiScan): string | undefined {
+  if (scan.importedMemories) return "only a threaded guest may import env.memory";
+  if (scan.waits.size) return "supervised waits require a threaded guest";
+  if (!scan.exportsMemory) return "guest does not export a linear memory";
+  return undefined;
+}
+
+function threadedShapeFailure(scan: AbiScan): string | undefined {
+  if (scan.importedMemories !== 1 || scan.definesMemory)
+    return "threaded guest must import one shared env.memory and define no memory";
+  if (!wasmSignatureMatches(scan.threadStart, THREAD_START_SIGNATURE))
+    return "threaded guest must export wasi_thread_start: (i32, i32) -> ()";
+  if (scan.waits.size && scan.waits.size !== WAIT_SIGNATURES.size)
+    return "supervised waits are imported as a pair";
+  return undefined;
 }
 
 function scanAbiSections(
   reader: SectionReader,
   totalLength: number,
-  allowInjectedFatal: boolean,
-  state: {
-    types: WasmFunctionSignature[];
-    funcTypeIndices: number[];
-    hasStart: boolean;
-    hasMemory: boolean;
-  },
+  rewritten: boolean,
+  scan: AbiScan,
 ): string | undefined {
   while (reader.remaining > 0) {
     const id = reader.byte();
     const size = reader.u32();
     const end = reader.position + size;
     if (end > totalLength) return "truncated wasm section";
-    const err = parseAbiSection(id, reader, allowInjectedFatal, state);
+    const err = parseAbiSection(id, reader, rewritten, scan);
     if (err !== undefined) return err;
     reader.position = end;
   }
@@ -294,32 +369,24 @@ function scanAbiSections(
 function parseAbiSection(
   id: number,
   reader: SectionReader,
-  allowInjectedFatal: boolean,
-  state: {
-    types: WasmFunctionSignature[];
-    funcTypeIndices: number[];
-    hasStart: boolean;
-    hasMemory: boolean;
-  },
+  rewritten: boolean,
+  scan: AbiScan,
 ): string | undefined {
   if (id === WASM_SECTION.Type) {
-    state.types = parseTypeSection(reader);
+    scan.types = parseTypeSection(reader);
     return undefined;
   }
-  if (id === WASM_SECTION.Import) {
-    return validateImportSection(reader, state.types, state.funcTypeIndices, allowInjectedFatal);
-  }
+  if (id === WASM_SECTION.Import) return validateImportSection(reader, scan, rewritten);
   if (id === WASM_SECTION.Function) {
     const count = reader.u32();
-    for (let i = 0; i < count; i++) state.funcTypeIndices.push(reader.u32());
+    for (let i = 0; i < count; i++) scan.funcTypeIndices.push(reader.u32());
     return undefined;
   }
-  if (id === WASM_SECTION.Export) {
-    const exp = validateExportSection(reader, state.types, state.funcTypeIndices);
-    if (exp.reason !== undefined) return exp.reason;
-    state.hasStart = exp.hasStart;
-    state.hasMemory = exp.hasMemory;
+  if (id === WASM_SECTION.Memory) {
+    scan.definesMemory = reader.u32() > 0;
+    return undefined;
   }
+  if (id === WASM_SECTION.Export) return validateExportSection(reader, scan);
   return undefined;
 }
 
@@ -398,68 +465,97 @@ export function wasmSignatureMatches(
 
 function validateImportSection(
   reader: SectionReader,
-  types: readonly WasmFunctionSignature[],
-  funcTypeIndices: number[],
-  allowInjectedFatal: boolean,
+  scan: AbiScan,
+  rewritten: boolean,
 ): string | undefined {
   const count = reader.u32();
   for (let i = 0; i < count; i++) {
     const mod = reader.name();
     const name = reader.name();
     const kind = reader.byte();
-    if (kind !== WASM_IMPORT_KIND.Function) {
-      return `unsupported non-function import ${mod}.${name} (kind ${kind})`;
-    }
-    const typeIndex = reader.u32();
-    funcTypeIndices.push(typeIndex);
-    const expected = resolveExpectedImport(mod, name, allowInjectedFatal);
-    if (!expected) return `unsupported import ${mod}.${name}`;
-    if (!wasmSignatureMatches(types[typeIndex], expected)) {
-      return `invalid import signature for ${mod}.${name}`;
-    }
+    const err =
+      kind === WASM_IMPORT_KIND.Memory
+        ? validateMemoryImport(reader, scan, mod, name)
+        : validateFunctionImport(reader, scan, { mod, name, kind, rewritten });
+    if (err !== undefined) return err;
   }
+  return undefined;
+}
+
+function validateMemoryImport(
+  reader: SectionReader,
+  scan: AbiScan,
+  mod: string,
+  name: string,
+): string | undefined {
+  if (mod !== WasmImportModule.Env || name !== WASM_MEMORY_NAME)
+    return `unsupported memory import ${mod}.${name}`;
+  if (reader.byte() !== WASM_LIMITS_SHARED_WITH_MAXIMUM)
+    return `imported ${mod}.${name} must be shared with a maximum`;
+  reader.u32();
+  reader.u32();
+  scan.importedMemories++;
+  return undefined;
+}
+
+function validateFunctionImport(
+  reader: SectionReader,
+  scan: AbiScan,
+  entry: { mod: string; name: string; kind: number; rewritten: boolean },
+): string | undefined {
+  const { mod, name, kind } = entry;
+  if (kind !== WASM_IMPORT_KIND.Function) {
+    return `unsupported non-function import ${mod}.${name} (kind ${kind})`;
+  }
+  const typeIndex = reader.u32();
+  scan.funcTypeIndices.push(typeIndex);
+  const expected = resolveExpectedImport(mod, name, entry.rewritten);
+  if (!expected) return `unsupported import ${mod}.${name}`;
+  if (!wasmSignatureMatches(scan.types[typeIndex], expected)) {
+    return `invalid import signature for ${mod}.${name}`;
+  }
+  if (mod === WasiThreads.Module) scan.threadSpawn = true;
+  else if (mod === WasmImportModule.RuntimeProc && WAIT_SIGNATURES.has(name)) scan.waits.add(name);
   return undefined;
 }
 
 function resolveExpectedImport(
   mod: string,
   name: string,
-  allowInjectedFatal: boolean,
+  rewritten: boolean,
 ): WasmFunctionSignature | undefined {
-  if (mod === WasmImportModule.RuntimeProc && name === WASM_FATAL_IMPORT) {
-    return allowInjectedFatal ? FATAL_SIGNATURE : undefined;
-  }
+  const added = mod === WasmImportModule.RuntimeProc ? REWRITER_SIGNATURES.get(name) : undefined;
+  if (added) return rewritten ? added : undefined;
   return DEFAULT_NAMESPACES.get(mod)?.get(name);
 }
 
-function validateExportSection(
-  reader: SectionReader,
-  types: readonly WasmFunctionSignature[],
-  funcTypeIndices: readonly number[],
-): { readonly hasStart: boolean; readonly hasMemory: boolean; readonly reason?: string } {
+function validateExportSection(reader: SectionReader, scan: AbiScan): string | undefined {
   const count = reader.u32();
-  let hasStart = false;
-  let hasMemory = false;
   for (let i = 0; i < count; i++) {
     const name = reader.name();
     const kind = reader.byte();
     const index = reader.u32();
-    if (name === "_start") {
-      if (kind !== WASM_EXPORT_KIND.Function) {
-        return { hasStart: false, hasMemory, reason: "exported _start is not a function" };
-      }
-      const typeIndex = funcTypeIndices[index];
-      if (typeIndex === undefined || !wasmSignatureMatches(types[typeIndex], START_SIGNATURE)) {
-        return {
-          hasStart: false,
-          hasMemory,
-          reason: "exported _start must have signature () -> ()",
-        };
-      }
-      hasStart = true;
-    } else if (name === WASM_MEMORY_NAME && kind === WASM_EXPORT_KIND.Memory) {
-      hasMemory = true;
+    if (kind === WASM_EXPORT_KIND.Memory) {
+      if (name === WASM_MEMORY_NAME) scan.exportsMemory = true;
+      continue;
     }
+    const signature = exportedSignature(scan, kind, index);
+    if (name === WasiThreads.Start) scan.threadStart = signature;
+    if (name !== START_EXPORT) continue;
+    if (kind !== WASM_EXPORT_KIND.Function) return "exported _start is not a function";
+    if (!wasmSignatureMatches(signature, START_SIGNATURE))
+      return "exported _start must have signature () -> ()";
+    scan.hasStart = true;
   }
-  return { hasStart, hasMemory };
+  return undefined;
+}
+
+function exportedSignature(
+  scan: AbiScan,
+  kind: number,
+  index: number,
+): WasmFunctionSignature | undefined {
+  if (kind !== WASM_EXPORT_KIND.Function) return undefined;
+  const typeIndex = scan.funcTypeIndices[index];
+  return typeIndex === undefined ? undefined : scan.types[typeIndex];
 }

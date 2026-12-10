@@ -481,7 +481,7 @@ test("same-ledger scope, directory, PID, exact alias and separate controls authe
   expect(() => runtime.admit({ ...original, controls: false })).toThrow("independent controls");
   expect(() => runtime.admit({ ...original, group: "join" })).toThrow("independent controls");
   expect(() => runtime.admit({ ...original, connection: true })).toThrow(
-    "service-only connections",
+    "a connection unless a thread-route guest",
   );
   expect(runtime.snapshot().reservedBytes).toBe(before);
   expect(runtime.check(original)).toEqual({ kind: "admitted" });

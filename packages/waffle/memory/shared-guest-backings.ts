@@ -27,6 +27,9 @@ import {
   type SharedGuestStopReceipt,
 } from "./shared-guest.js";
 
+/** The alias key of the one service Worker; thread and image aliases are keyed by tid. */
+const SERVICE_ALIAS = "service";
+
 /** What a shared guest backing needs from the page ledger that charges it. */
 export interface BackingLedger {
   isOpen(runtime: symbol): boolean;
@@ -55,7 +58,7 @@ interface SharedGuestRecord {
   readonly owner: BackingOwner;
   readonly plan: SharedGuestMemoryPlan;
   readonly holder: Holder;
-  readonly aliases: Map<number | "service", SharedGuestAliasRecord>;
+  readonly aliases: Map<number | typeof SERVICE_ALIAS, SharedGuestAliasRecord>;
   readonly calls: Map<string, SharedGuestContinuationRecord>;
   readonly sequences: Map<number, number>;
   readonly buffers: WeakSet<SharedArrayBuffer>;
@@ -211,7 +214,7 @@ export class SharedGuestBackings {
         this.failSharedGuest(record);
       },
     });
-    record.aliases.set(role.kind === "service" ? "service" : role.thread.tid, item);
+    record.aliases.set(role.kind === "service" ? SERVICE_ALIAS : role.thread.tid, item);
     this.aliases.set(alias, item);
     return alias;
   }
@@ -222,7 +225,8 @@ export class SharedGuestBackings {
     if (input.kind === "service") {
       if (!Number.isSafeInteger(input.incarnation) || input.incarnation < 0)
         throw new TypeError("Invalid shared guest service incarnation");
-      if (record.aliases.has("service")) throw new Error("Shared guest service already reserved");
+      if (record.aliases.has(SERVICE_ALIAS))
+        throw new Error("Shared guest service already reserved");
       return Object.freeze({ kind: "service", incarnation: input.incarnation });
     }
     if (
@@ -234,7 +238,7 @@ export class SharedGuestBackings {
     if (record.aliases.has(input.thread.tid))
       throw new Error("Shared guest thread already reserved");
     return Object.freeze({
-      kind: "guest",
+      kind: input.kind,
       thread: Object.freeze({ ...record.owner, tid: input.thread.tid }),
     });
   }
@@ -436,13 +440,14 @@ export class SharedGuestBackings {
   ): Promise<SharedGuestSafetyReceipt> {
     try {
       if (input.kind === "no-agent") this.assertSharedGuestRollback(record);
+      else if (input.kind === "images") await this.settleSharedGuestImages(record, input);
       else await this.drainSharedGuestService(record, input);
       if (record.phase === ChargeState.Debt)
         throw new Error("Shared guest backing is retained as debt");
       record.fence = "passed";
       return Object.freeze({
         backing: record.id,
-        kind: input.kind === "service" ? "fenced" : "no-agent",
+        kind: input.kind === "no-agent" ? "no-agent" : "fenced",
       });
     } catch (error) {
       record.fence = "failed";
@@ -458,6 +463,24 @@ export class SharedGuestBackings {
         (alias.phase !== AliasPhase.Aborted && alias.phase !== AliasPhase.Stopped)
       )
         throw new Error("Shared guest rollback has possible agents");
+  }
+  /**
+   * The images fence: join the caller's revoke settlement and every stop already under way, then
+   * require each alias to be stopped or aborted. A Worker stop alone never releases the backing
+   * while another alias may still map it.
+   */
+  private async settleSharedGuestImages(
+    record: SharedGuestRecord,
+    input: Extract<SharedGuestFence, { kind: "images" }>,
+  ): Promise<void> {
+    for (const alias of record.aliases.values())
+      if (alias.role.kind !== "image")
+        throw new TypeError("Shared guest images fence covers only image aliases");
+    await input.revoked;
+    await Promise.allSettled(Array.from(record.aliases.values(), (alias) => alias.stop));
+    for (const alias of record.aliases.values())
+      if (alias.phase !== AliasPhase.Stopped && alias.phase !== AliasPhase.Aborted)
+        throw new Error(`Shared guest image is still ${alias.phase}`);
   }
   private async drainSharedGuestService(
     record: SharedGuestRecord,

@@ -30,7 +30,9 @@ export type SharedGuestThreadKey = BackingOwner & Readonly<{ tid: number }>;
 export type SharedGuestCallKey = Readonly<{ thread: SharedGuestThreadKey; sequence: number }>;
 export type SharedGuestAliasRole =
   | Readonly<{ kind: "service"; incarnation: number }>
-  | Readonly<{ kind: "guest"; thread: SharedGuestThreadKey }>;
+  | Readonly<{ kind: "guest"; thread: SharedGuestThreadKey }>
+  /** A process image (main or thread) with its own filesystem connection and controls. */
+  | Readonly<{ kind: "image"; thread: SharedGuestThreadKey }>;
 
 export interface SharedGuestSnapshot extends SharedGuestMemoryPlan {
   readonly id: symbol;
@@ -55,6 +57,12 @@ export interface SharedGuestStopReceipt {
 
 export type SharedGuestFence =
   | Readonly<{ kind: "no-agent" }>
+  /**
+   * Every alias is an image. Passes once `revoked`, the joined settlement of every image's
+   * attachment revocations, has settled, and every alias is stopped or aborted: none is left
+   * transferred or retained. The backing never reaches into the attachments itself.
+   */
+  | Readonly<{ kind: "images"; revoked: Promise<unknown> }>
   | Readonly<{
       kind: "service";
       alias: SharedGuestAlias;

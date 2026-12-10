@@ -21,6 +21,7 @@ import {
   WasmSignedType,
   WasmSimd,
   WasmValType,
+  WasmWaitImport,
 } from "../memory/wasm-format.ts";
 import { decodeWasmLimits } from "../memory/limits.ts";
 import { InterruptProfile, type InterruptRewriteProfile } from "../core/interrupt-profile.ts";
@@ -781,8 +782,8 @@ function rewriteImportSection(
   writer.bytes(reader.bytes.subarray(start));
   appendFunctionImport(writer, FATAL_IMPORT_NAME, functionTypes.length);
   if (supervised) {
-    appendFunctionImport(writer, "__waffle_wait32", functionTypes.length + 1);
-    appendFunctionImport(writer, "__waffle_wait64", functionTypes.length + 2);
+    appendFunctionImport(writer, WasmWaitImport.Wait32, functionTypes.length + 1);
+    appendFunctionImport(writer, WasmWaitImport.Wait64, functionTypes.length + 2);
   }
   return { ...summary, bytes: writer.finish() };
 }

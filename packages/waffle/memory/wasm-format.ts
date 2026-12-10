@@ -232,6 +232,19 @@ export const WasmCustomSection = Object.freeze({
   Dylink0: "dylink.0",
 } as const);
 
+/** The wasi-threads ABI: the `wasi.thread-spawn` import and the `wasi_thread_start` entry export. */
+export const WasiThreads = Object.freeze({
+  Module: "wasi",
+  Spawn: "thread-spawn",
+  Start: "wasi_thread_start",
+} as const);
+
+/** Supervised wait imports the interrupt rewriter adds to `WasmImportModule.RuntimeProc`. */
+export const WasmWaitImport = Object.freeze({
+  Wait32: "__waffle_wait32",
+  Wait64: "__waffle_wait64",
+} as const);
+
 /** Fork-profile function imports of `WasmImportModule.RuntimeProc`. */
 export const WasmForkImport = Object.freeze({
   Begin: "fork_begin",
