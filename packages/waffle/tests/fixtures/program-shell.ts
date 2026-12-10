@@ -9,6 +9,7 @@ import {
   type WorkerProcessMessage,
 } from "../../proc/worker-client.js";
 import { SignalClaim } from "../../proc/signals.js";
+import { publishHostSpawn } from "../../proc/owner/host-spawn.js";
 
 export async function createProgramShell(runtime: Runtime, tables: DescriptorTable[]) {
   const service = await runtime.processes();
@@ -71,7 +72,7 @@ export async function createProgramShell(runtime: Runtime, tables: DescriptorTab
         { parent: 2, child: 2 },
       ],
     ) {
-      const child = await client().spawnAsync(pid, {
+      const child = await publishHostSpawn(client(), pid, {
         executable,
         argv,
         env,

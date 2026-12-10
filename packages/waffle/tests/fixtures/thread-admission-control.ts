@@ -28,6 +28,7 @@ import type { StagedSuccessor } from "../../browser/process-broker/contracts.js"
 import { attachOwner, guestChannel, inProcessOwner } from "../owner-page-helpers.js";
 import { onAbandonedTest, realGlobalWorker, swapGlobalWorker } from "../helpers/global-worker.js";
 import { mainImageOwner } from "./image-owner.js";
+import { publishHostSpawn } from "../../proc/owner/host-spawn.js";
 
 type Options = {
   owned?: boolean;
@@ -291,7 +292,7 @@ export async function admissionControl(capacity = 16) {
     const supervisor = await broker.ready();
     async function spawn(spawner = parent, options: Options = {}) {
       supplied = options;
-      const pid = await spawner.spawnAsync(spawner.pid, {
+      const pid = await publishHostSpawn(spawner, spawner.pid, {
         executable: "fixture",
         argv: [],
         env: {},

@@ -1862,6 +1862,11 @@ test("leaf filters stay isolated from unrelated packages", () => {
   ])
     expect(selected(name, "packages/procps/src/index.ts"), name).toBe(false);
   expect(selected("curl", "packages/curl/src/index.ts")).toBe(true);
+  // curl's tests compile against runtime internals, so a runtime source change typechecks them.
+  expect(selected("curl", "packages/waffle/proc/worker-client.ts")).toBe(true);
+  // It resolves the runtime through its manifest, and its pack step checks the host interface.
+  expect(selected("curl", "packages/waffle/package.json")).toBe(true);
+  expect(selected("curl", "tools/waffle-family-metadata.ts")).toBe(true);
   expect(selected("awk", "packages/awk/scripts/build-awk.ts")).toBe(true);
   expect(selected("awk", "packages/jq/src/index.ts")).toBe(false);
   expect(selected("jq", "packages/jq/scripts/build-jq.ts")).toBe(true);
@@ -3196,6 +3201,46 @@ test("Python's browser gates run in browser-webkit on every CPython build or net
     expect(runs(steps)).not.toContain("test:network:browser");
     expect(runs(steps)).not.toContain("--cwd packages/python test:browser");
   }
+});
+
+test("the Python browser filter selects every file the gates' scripts and pages import", () => {
+  // Each gate step runs a package script that is `bun <file>`; that file names the page it
+  // bundles with runBrowserPage. The filter selects the import closure of all of them.
+  const gate = browserWebkitSteps.find((step) =>
+    String(step.run ?? "").includes("--cwd packages/python test:browser"),
+  );
+  const packageScripts = record(
+    record(JSON.parse(readFileSync(join(repositoryRoot, "packages/python/package.json"), "utf8")))
+      .scripts,
+  );
+  const entries = Array.from(
+    String(gate?.run).matchAll(/bun run --cwd packages\/python (\S+)/g),
+    (match) => {
+      const script = String(packageScripts[match[1]!]).match(/^bun (test\/\S+\.ts)$/)?.[1];
+      if (!script) throw new Error(`${match[1]} runs no test file`);
+      return `packages/python/${script}`;
+    },
+  );
+  expect(entries).toEqual([
+    "packages/python/test/browser.ts",
+    "packages/python/test/network-browser.ts",
+  ]);
+  const pages = entries.flatMap((entry) =>
+    Array.from(
+      readFileSync(join(repositoryRoot, entry), "utf8").matchAll(
+        /runBrowserPage\(\s*\w+,\s*"([^"]+)"/g,
+      ),
+      (match) => `packages/python/test/${match[1]!}`,
+    ),
+  );
+  expect(pages).toEqual([
+    "packages/python/test/browser-main.ts",
+    "packages/python/test/network-browser-main.ts",
+  ]);
+  const closure = importClosure(entries.concat(pages));
+  expect(closure).toContain("packages/waffle/tests/dns-world.ts");
+  expect(closure).toContain("packages/waffle/testing/browser-session-bus.ts");
+  for (const path of closure) expect(selected("python_browser", path), path).toBe(true);
 });
 
 /** The path filters behind a selection output, following its `any` and `pick` derivation. */

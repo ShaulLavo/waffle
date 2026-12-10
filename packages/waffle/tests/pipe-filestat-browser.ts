@@ -29,6 +29,7 @@ import {
 import { bootstrap, type RuntimeWorkerMessage } from "../browser/worker.js";
 import { createOwnerCommits } from "./owner-harness.js";
 import { SignalClaim } from "../proc/signals.js";
+import { publishHostSpawn } from "../proc/owner/host-spawn.js";
 
 function childMessage(
   message: RuntimeWorkerMessage,
@@ -137,7 +138,7 @@ export async function browserPipeFilestat(workerUrl = "/pipe-filestat-worker.js"
     assertPipeFilestat(guest, reader, pipeReadRights);
     assertPipeFilestat(guest, writer, pipeWriteRights);
     // A page-thread guest cannot block on the owner, so the page spawns for it.
-    const pid = await service.spawnAsync(service.pid, {
+    const pid = await publishHostSpawn(service, service.pid, {
       executable: "pipe-filestat",
       argv: [],
       env: {},

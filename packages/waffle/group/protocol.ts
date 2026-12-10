@@ -83,6 +83,7 @@ export const WAIT_CLOSED = REPLY_WORDS + 3;
 export const STARTUP_REVOKED = REPLY_WORDS + 4;
 const WAIT_RECORD_WORDS = 5;
 export const MEMBER_CELL_WORDS = REPLY_WORDS + WAIT_RECORD_WORDS;
+export const MEMBER_CELL_BYTES = MEMBER_CELL_WORDS * Int32Array.BYTES_PER_ELEMENT;
 
 /**
  * Watch table in the control buffer. Owned by the group owner, never guest memory.

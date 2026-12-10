@@ -26,7 +26,12 @@ import {
   type TaggedCellsTransfer,
 } from "./control.ts";
 import { arbiterSelection, SELECTION_LIMIT, selectArbiterExit } from "./directory/arbiter.ts";
-import { START_DIAGNOSTIC_WORDS, diagnosticBytes, diagnosticText } from "./start-diagnostic.ts";
+import {
+  START_DIAGNOSTIC_TEXT_WORD,
+  START_DIAGNOSTIC_WORDS,
+  diagnosticBytes,
+  diagnosticText,
+} from "./start-diagnostic.ts";
 import {
   atomicsCompareExchange,
   atomicsLoad,
@@ -120,7 +125,12 @@ export type OutcomeWord = BigInt64Array | OutcomeCell;
  * diagnostic is complete with no text. */
 const STANDALONE_DIAGNOSTIC_WORD = 1;
 const DIAGNOSTIC_COMPLETE_EMPTY = 1n;
-const STANDALONE_WORDS = 1 + Math.ceil((START_DIAGNOSTIC_WORDS * 4) / 8);
+const STANDALONE_WORDS =
+  STANDALONE_DIAGNOSTIC_WORD +
+  Math.ceil(
+    (START_DIAGNOSTIC_WORDS * Int32ArrayConstructor.BYTES_PER_ELEMENT) /
+      BigInt64ArrayConstructor.BYTES_PER_ELEMENT,
+  );
 function diagnosticCells(word: OutcomeWord): ControlCells | undefined {
   if (isInstance(word, OutcomeCell)) return word.diagnostic;
   return standaloneDiagnostic(word);
@@ -128,7 +138,8 @@ function diagnosticCells(word: OutcomeWord): ControlCells | undefined {
 function standaloneDiagnostic(word: BigInt64Array): Int32Array {
   return new Int32ArrayConstructor(
     typedArrayBuffer(word),
-    typedArrayByteOffset(word) + STANDALONE_DIAGNOSTIC_WORD * 8,
+    typedArrayByteOffset(word) +
+      STANDALONE_DIAGNOSTIC_WORD * BigInt64ArrayConstructor.BYTES_PER_ELEMENT,
     START_DIAGNOSTIC_WORDS,
   );
 }
@@ -137,13 +148,14 @@ function writeDiagnostic(word: OutcomeWord, text: string): void {
   if (!cells || controlCas(cells, 0, 0, -1) !== 0) return;
   const bytes = diagnosticBytes(text),
     length = typedArrayLength(bytes);
-  for (let offset = 0; offset < length; offset += 4) {
+  for (let offset = 0; offset < length; offset += Int32ArrayConstructor.BYTES_PER_ELEMENT) {
     const value =
       (bytes[offset] ?? 0) |
       ((bytes[offset + 1] ?? 0) << 8) |
       ((bytes[offset + 2] ?? 0) << 16) |
       ((bytes[offset + 3] ?? 0) << 24);
-    controlStore(cells, 1 + offset / 4, value);
+    const cell = START_DIAGNOSTIC_TEXT_WORD + offset / Int32ArrayConstructor.BYTES_PER_ELEMENT;
+    controlStore(cells, cell, value);
   }
   controlStore(cells, 0, length + 1);
 }
@@ -175,8 +187,11 @@ export function readStartDiagnostic(word: OutcomeWord): string | null {
   if (published <= 0) return null;
   const length = published - 1;
   const bytes = new Uint8ArrayConstructor(length);
-  for (let offset = 0; offset < length; offset++)
-    bytes[offset] = controlLoad(cells, 1 + (offset >>> 2)) >>> ((offset & 3) * 8);
+  for (let offset = 0; offset < length; offset++) {
+    const cell =
+      START_DIAGNOSTIC_TEXT_WORD + ((offset / Int32ArrayConstructor.BYTES_PER_ELEMENT) | 0);
+    bytes[offset] = controlLoad(cells, cell) >>> ((offset & 3) * 8);
+  }
   return diagnosticText(bytes);
 }
 /** Standalone outcomes do not recycle and use the zero running sentinel. */
@@ -184,11 +199,13 @@ export function outcomeWord(source?: OutcomeWord | SharedArrayBuffer): OutcomeWo
   if (isInstance(source, OutcomeCell)) return source;
   const buffer = isBigInt64Array(source)
     ? typedArrayBuffer(source)
-    : (source ?? allocateSharedControl(STANDALONE_WORDS * 8));
+    : (source ??
+      allocateSharedControl(STANDALONE_WORDS * BigInt64ArrayConstructor.BYTES_PER_ELEMENT));
   const offset = isBigInt64Array(source) ? typedArrayByteOffset(source) : 0;
   if (
     !isSharedArrayBuffer(buffer) ||
-    sharedArrayBufferByteLength(buffer) - offset < STANDALONE_WORDS * 8
+    sharedArrayBufferByteLength(buffer) - offset <
+      STANDALONE_WORDS * BigInt64ArrayConstructor.BYTES_PER_ELEMENT
   )
     throw new TypeError("standalone outcome requires its shared diagnostic storage");
   if (isBigInt64Array(source) && typedArrayLength(source) === STANDALONE_WORDS) return source;

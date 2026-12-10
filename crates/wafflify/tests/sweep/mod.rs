@@ -16,6 +16,12 @@
 //!   logs a seeded numeric local of the function (`$log64`, as its bits). Reading the local
 //!   keeps it live across the site, so a value the pass fails to carry through the fork shows
 //!   up in the log;
+//! - gives each `try_table` a seeded numeric local, writes it a seeded constant at the start of
+//!   the body and before each throw or call inside it, and logs it after the end of every block
+//!   the `try_table` catches to and after the `try_table` itself. Every other `try_table` that
+//!   catches all tags instead starts its body by writing an `i32` local and throwing it with a
+//!   tag the harness adds, in one run of instructions the pass can't cut between. A write the
+//!   pass loses when an exception unwinds to the handler shows up in the log;
 //! - adds `entry`, exported as `_start`. It sets its parameters and every mutable global to
 //!   nonzero constants, calls `suspend` over the case's arena, then calls the first exported
 //!   function (the root) with those arguments. It calls `suspend` again once the root returns,
@@ -40,7 +46,9 @@
 
 pub mod fork_at_entry;
 
-use crate::oracle::{Comparison, MEMORY_EXPORT, Mismatch, Suspends, compare_with, reference};
+use crate::oracle::{
+    Comparison, FUEL_RETRIES_ALLOWED, MEMORY_EXPORT, Mismatch, Suspends, compare_with, reference,
+};
 use arbitrary::Unstructured;
 use std::collections::BTreeMap;
 use wafflify::abi;
@@ -49,7 +57,7 @@ use wasm_encoder::reencode::{Error, Reencode};
 use wasm_encoder::{
     CodeSection, ElementSection, EntityType, ExportKind, ExportSection, GlobalSection,
     ImportSection, Instruction, MemArg, MemorySection, MemoryType, Module, NameMap, NameSection,
-    TableSection, TagSection, TypeSection, ValType,
+    TableSection, TagKind, TagSection, TagType, TypeSection, ValType,
 };
 use wasmparser::{CompositeInnerType, ExternalKind, Operator, Parser, Payload};
 
@@ -105,6 +113,12 @@ pub trait Pass {
     /// keeps the import does.
     fn suspends(&self) -> Suspends {
         Suspends::Captured
+    }
+
+    /// The most times a faithful run of case `case`'s output may run again with more fuel
+    /// before the sweep counts it as too slow.
+    fn fuel_retries_allowed(&self, _case: u64) -> u32 {
+        FUEL_RETRIES_ALLOWED
     }
 }
 
@@ -179,6 +193,12 @@ pub struct Tally {
     pub skips: BTreeMap<&'static str, u64>,
     pub rules: BTreeMap<&'static str, u64>,
     pub mismatches: Vec<(u64, Mismatch)>,
+    /// Cases whose run matched only after running again with more fuel, and the most retries
+    /// one needed.
+    pub fuel_retried: u64,
+    pub most_fuel_retries: u32,
+    /// Cases that needed more fuel retries than the pass allows them, with the retries.
+    pub too_slow: Vec<(u64, u32)>,
 }
 
 /// Runs `sweep.cases` generated programs through `pass`.
@@ -193,6 +213,7 @@ pub fn run(pass: &impl Pass, sweep: Sweep) -> Tally {
         let mut shift = Shift {
             random: Random(random.next() | 1),
             arena_length: ARENA_LENGTHS[(case % ARENA_LENGTHS.len() as u64) as usize],
+            throw_tag: 0,
         };
         let prepared = wasm_smith::Module::new(config(), &mut input)
             .map_err(|_| Skip::Generator)
@@ -234,6 +255,12 @@ pub fn run(pass: &impl Pass, sweep: Sweep) -> Tally {
             }
         };
         tally.mirrored += u64::from(compared.mirrored);
+        let retries = compared.fuel_retries;
+        tally.fuel_retried += u64::from(retries > 0);
+        tally.most_fuel_retries = tally.most_fuel_retries.max(retries);
+        if retries > pass.fuel_retries_allowed(case) {
+            tally.too_slow.push((case, retries));
+        }
         match compared.comparison {
             Comparison::Matched { forks } => {
                 tally.compared += 1;
@@ -329,6 +356,8 @@ impl Skip {
 struct Shift {
     random: Random,
     arena_length: i32,
+    /// The tag the harness adds after the generated ones, which throws an `i32`.
+    throw_tag: u32,
 }
 
 impl Reencode for Shift {
@@ -435,6 +464,23 @@ fn access(op: &Operator<'_>) -> Option<Access> {
     })
 }
 
+/// What the harness emits at the start of a `try_table`'s body.
+#[derive(Clone, Copy)]
+enum Opening {
+    /// Write the local a seeded constant.
+    Write((u32, wasmparser::ValType)),
+    /// Write the `i32` local a seeded constant and throw it to the `try_table`'s handler.
+    Throw((u32, wasmparser::ValType)),
+}
+
+/// A construct open in a body being prepared: the local its `try_table` writes, and the locals
+/// to log after its end.
+#[derive(Default)]
+struct Construct {
+    written: Option<(u32, wasmparser::ValType)>,
+    reads: Vec<(u32, wasmparser::ValType)>,
+}
+
 /// Moves the address on top of the stack into the program region.
 const CONFINE: [Instruction<'static>; 4] = [
     Instruction::I32Const(PROGRAM_BASE - 1),
@@ -475,6 +521,117 @@ impl Shift {
             function.instruction(instruction);
         }
         function.instruction(&Instruction::I64Store(runtime::memarg(0)));
+    }
+
+    /// Sets `local` to a seeded constant of its type.
+    fn write(
+        &mut self,
+        function: &mut wasm_encoder::Function,
+        (local, ty): (u32, wasmparser::ValType),
+    ) {
+        let bits = self.random.next();
+        let constant = match ty {
+            wasmparser::ValType::I32 => Instruction::I32Const(bits as i32),
+            wasmparser::ValType::I64 => Instruction::I64Const(bits as i64),
+            wasmparser::ValType::F32 => Instruction::F32Const((bits as u16 as f32).into()),
+            wasmparser::ValType::F64 => Instruction::F64Const((bits as u32 as f64).into()),
+            wasmparser::ValType::V128 => Instruction::V128Const(i128::from(bits as i64)),
+            wasmparser::ValType::Ref(_) => return,
+        };
+        function.instruction(&constant);
+        function.instruction(&Instruction::LocalSet(local));
+    }
+
+    /// Logs a numeric local through `$log64`, as its bits.
+    fn read(function: &mut wasm_encoder::Function, (local, ty): (u32, wasmparser::ValType)) {
+        for instruction in widen(local, ty).expect("numeric local") {
+            function.instruction(&instruction);
+        }
+        function.instruction(&Instruction::Call(LOG64));
+    }
+
+    /// Tracks `op`'s constructs, and returns what to emit at the start of a `try_table`'s body.
+    /// A throw or call inside a `try_table` writes the innermost one's local first.
+    fn track(
+        &mut self,
+        function: &mut wasm_encoder::Function,
+        op: &Operator<'_>,
+        open: &mut Vec<Construct>,
+        locals: &[(u32, wasmparser::ValType)],
+    ) -> Option<Opening> {
+        match op {
+            Operator::TryTable { try_table } => return self.try_table(try_table, open, locals),
+            Operator::Block { .. }
+            | Operator::Loop { .. }
+            | Operator::If { .. }
+            | Operator::Try { .. } => open.push(Construct::default()),
+            Operator::Throw { .. }
+            | Operator::ThrowRef
+            | Operator::Call { .. }
+            | Operator::CallIndirect { .. } => {
+                if let Some(local) = open.iter().rev().find_map(|construct| construct.written) {
+                    self.write(function, local);
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+
+    /// Opens a `try_table` with a seeded local, logged after it and after each block it catches
+    /// to. One that catches every tag throws, every other time, at the start of its body.
+    fn try_table(
+        &mut self,
+        try_table: &wasmparser::TryTable,
+        open: &mut Vec<Construct>,
+        locals: &[(u32, wasmparser::ValType)],
+    ) -> Option<Opening> {
+        let catches_all = try_table.catches.iter().any(|catch| {
+            matches!(
+                catch,
+                wasmparser::Catch::All { .. } | wasmparser::Catch::AllRef { .. }
+            )
+        });
+        let words: Vec<(u32, wasmparser::ValType)> = locals
+            .iter()
+            .filter(|(_, ty)| *ty == wasmparser::ValType::I32)
+            .copied()
+            .collect();
+        let throws = catches_all && !words.is_empty() && self.random.next().is_multiple_of(2);
+        let (choices, opening): (&[_], fn(_) -> Opening) = if throws {
+            (&words, Opening::Throw)
+        } else {
+            (locals, Opening::Write)
+        };
+        if choices.is_empty() {
+            open.push(Construct::default());
+            return None;
+        }
+        let local = choices[(self.random.next() % choices.len() as u64) as usize];
+        for catch in &try_table.catches {
+            let label = match catch {
+                wasmparser::Catch::One { label, .. }
+                | wasmparser::Catch::OneRef { label, .. }
+                | wasmparser::Catch::All { label }
+                | wasmparser::Catch::AllRef { label } => *label as usize,
+            };
+            if let Some(target) = open.len().checked_sub(label + 1) {
+                open[target].reads.push(local);
+            }
+        }
+        open.push(Construct {
+            written: Some(local),
+            reads: vec![local],
+        });
+        Some(opening(local))
+    }
+
+    /// Writes an `i32` local a seeded constant and throws it with the harness's tag, in one run
+    /// of instructions that keeps a value on the stack from the write to the throw.
+    fn throw(&mut self, function: &mut wasm_encoder::Function, local: u32) {
+        function.instruction(&Instruction::I32Const(self.random.next() as i32));
+        function.instruction(&Instruction::LocalTee(local));
+        function.instruction(&Instruction::Throw(self.throw_tag));
     }
 
     /// `op`, with its address confined to the program region and the memory's size fixed.
@@ -536,16 +693,53 @@ impl Shift {
             .zip(types)
             .filter(|(_, ty)| !matches!(ty, wasmparser::ValType::Ref(_)))
             .collect();
+        let mut open = Vec::new();
         let mut reader = body.get_operators_reader().map_err(|_| Skip::Reencode)?;
         while !reader.eof() {
             let op = reader.read().map_err(|_| Skip::Reencode)?;
             if self.random.next().is_multiple_of(FORK_ONE_IN) && !matches!(op, Operator::End) {
                 self.fork(&mut function, &locals);
             }
-            self.confined(&mut function, op, scratch)?;
+            let operator = Tracked {
+                open: &mut open,
+                locals: &locals,
+                scratch,
+            };
+            self.operator(&mut function, op, operator)?;
         }
         Ok(function)
     }
+
+    /// `op`, confined, with the `try_table` writes before it, the opening of a `try_table`'s
+    /// body after it, and the reads after a construct's end.
+    fn operator(
+        &mut self,
+        function: &mut wasm_encoder::Function,
+        op: Operator<'_>,
+        tracked: Tracked<'_>,
+    ) -> Result<(), Skip> {
+        let ends = matches!(op, Operator::End | Operator::Delegate { .. });
+        let opening = self.track(function, &op, tracked.open, tracked.locals);
+        self.confined(function, op, tracked.scratch)?;
+        match opening {
+            Some(Opening::Write(local)) => self.write(function, local),
+            Some(Opening::Throw((local, _))) => self.throw(function, local),
+            None => {}
+        }
+        let closed = if ends { tracked.open.pop() } else { None };
+        for local in closed.map(|construct| construct.reads).unwrap_or_default() {
+            Self::read(function, local);
+        }
+        Ok(())
+    }
+}
+
+/// What preparing one operator reads besides it: the open constructs, the function's numeric
+/// locals and its first scratch local.
+struct Tracked<'t> {
+    open: &'t mut Vec<Construct>,
+    locals: &'t [(u32, wasmparser::ValType)],
+    scratch: u32,
 }
 
 fn memory() -> MemorySection {
@@ -574,6 +768,8 @@ struct Survey {
     globals: Vec<(u32, wasmparser::ValType)>,
     /// Whether the module generated a memory, and so code that may use it.
     with_memory: bool,
+    /// How many tags the module defines.
+    tags: u32,
 }
 
 /// Each type's parameters, and how many results it has.
@@ -623,6 +819,7 @@ fn survey(bytes: &[u8]) -> Result<Survey, Skip> {
     let mut root = None;
     let mut globals = Vec::new();
     let mut with_memory = false;
+    let mut tags = 0;
     for payload in Parser::new(0).parse_all(bytes) {
         match payload.map_err(|_| Skip::Reencode)? {
             Payload::TypeSection(reader) => signatures = Some(function_params(reader)?),
@@ -632,6 +829,7 @@ fn survey(bytes: &[u8]) -> Result<Survey, Skip> {
             }
             Payload::ImportSection(reader) if reader.count() > 0 => return Err(Skip::Imports),
             Payload::MemorySection(reader) => with_memory = reader.count() > 0,
+            Payload::TagSection(reader) => tags = reader.count(),
             Payload::GlobalSection(reader) => globals = mutable_globals(reader)?,
             Payload::ExportSection(reader) => root = first_function_export(reader),
             _ => {}
@@ -645,6 +843,7 @@ fn survey(bytes: &[u8]) -> Result<Survey, Skip> {
         root: root.ok_or(Skip::NoRoot)?,
         globals,
         with_memory,
+        tags,
     })
 }
 
@@ -658,6 +857,9 @@ pub struct Prepared {
 fn prepare(bytes: &[u8], shift: &mut Shift) -> Result<Prepared, Skip> {
     let survey = survey(bytes)?;
     let types = survey.params.len() as u32;
+    // The harness's tag throws an `i32`, as `$log` takes one.
+    let throw_type = types + 1;
+    shift.throw_tag = survey.tags;
     let mut out = Module::new();
     let mut code = CodeSection::new();
     let mut defined = 0;
@@ -676,6 +878,9 @@ fn prepare(bytes: &[u8], shift: &mut Shift) -> Result<Prepared, Skip> {
         if after_memory && !memory_written {
             out.section(&memory());
             memory_written = true;
+            if !matches!(payload, Payload::TagSection(_)) {
+                out.section(&throw_tag(TagSection::new(), throw_type));
+            }
         }
         match payload {
             Payload::TypeSection(reader) => {
@@ -720,7 +925,7 @@ fn prepare(bytes: &[u8], shift: &mut Shift) -> Result<Prepared, Skip> {
                 shift
                     .parse_tag_section(&mut section, reader)
                     .map_err(|_| Skip::Reencode)?;
-                out.section(&section);
+                out.section(&throw_tag(section, throw_type));
             }
             Payload::GlobalSection(reader) => {
                 let mut section = GlobalSection::new();
@@ -768,6 +973,15 @@ fn prepare(bytes: &[u8], shift: &mut Shift) -> Result<Prepared, Skip> {
         wasm: out.finish(),
         with_memory: survey.with_memory,
     })
+}
+
+/// `section` with the harness's tag of type `ty` appended.
+fn throw_tag(mut section: TagSection, ty: u32) -> TagSection {
+    section.tag(TagType {
+        kind: TagKind::Exception,
+        func_type_idx: ty,
+    });
+    section
 }
 
 /// A nonzero constant of `ty` for the `index`th value `entry` sets, or `None` for a reference.

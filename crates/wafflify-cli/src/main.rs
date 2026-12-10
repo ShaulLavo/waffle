@@ -4,20 +4,28 @@
 //!   fork closure for one module and, when the leaf is the `wafflify.suspend` import (the
 //!   default), the transform's stats.
 //! - `wafflify transform <in.wasm> -o <out.wasm> --json [--no-record-helpers]
-//!   [--split-copies-above <bytes>]` runs the fork continuation transform and prints what it did.
+//!   [--split-copies-above <bytes>] [--outline-above <bytes>] [--allow-over-cutoff]` runs the
+//!   fork continuation transform and prints what it did. It fails, writing nothing, when a body
+//!   breaks the optimizing tier's cutoff rules (`cutoffBreaches`), unless `--allow-over-cutoff`
+//!   asks for the module anyway, as when measuring thresholds.
 //! - `wafflify abi --json` prints the fork continuation ABI constants.
+
+// `stats_json` is one `json!` literal with more fields than the default limit expands.
+#![recursion_limit = "256"]
 
 use serde_json::{Value, json};
 use std::process::ExitCode;
 use wafflify::abi::{self, Mode};
 use wafflify::{
-    Analysis, AnalyzeOptions, ClosureRow, MAX_INPUT_BYTES, TransformOptions, TransformStats,
+    Analysis, AnalyzeOptions, ClosureRow, MAX_INPUT_BYTES, OPTIMIZING_TIER_MAX_BODY_BYTES,
+    TransformOptions, TransformStats,
 };
 
 const USAGE: &str = "usage:
   wafflify report <in.wasm> --json [--leaf <module.name | function>]
   wafflify transform <in.wasm> -o <out.wasm> --json [--no-record-helpers]
-                     [--split-copies-above <bytes>]
+                     [--split-copies-above <bytes>] [--outline-above <bytes>]
+                     [--allow-over-cutoff]
   wafflify abi --json";
 
 struct ReportArgs {
@@ -29,6 +37,8 @@ struct TransformArgs {
     input: String,
     output: String,
     options: TransformOptions,
+    /// Write the module even when a body breaks the cutoff rules.
+    allow_over_cutoff: bool,
 }
 
 enum Command {
@@ -42,12 +52,14 @@ fn parse_transform(rest: &[String]) -> Result<Command, String> {
     let mut input = None;
     let mut output = None;
     let mut options = TransformOptions::default();
+    let mut allow_over_cutoff = false;
     let mut rest = rest.iter();
     while let Some(arg) = rest.next() {
         match arg.as_str() {
             "--json" => json = true,
             "-o" => output = Some(rest.next().ok_or("-o needs a path")?.clone()),
             "--no-record-helpers" => options.levers.record_helpers = false,
+            "--allow-over-cutoff" => allow_over_cutoff = true,
             "--split-copies-above" => {
                 let bytes = rest
                     .next()
@@ -55,6 +67,12 @@ fn parse_transform(rest: &[String]) -> Result<Command, String> {
                 options.split_copies_above = bytes
                     .parse()
                     .map_err(|_| format!("--split-copies-above: {bytes} is not a byte count"))?;
+            }
+            "--outline-above" => {
+                let bytes = rest.next().ok_or("--outline-above needs a byte count")?;
+                options.outline_above = bytes
+                    .parse()
+                    .map_err(|_| format!("--outline-above: {bytes} is not a byte count"))?;
             }
             flag if flag.starts_with('-') => return Err(format!("unknown flag {flag}")),
             path if input.is_none() => input = Some(path.to_owned()),
@@ -68,6 +86,7 @@ fn parse_transform(rest: &[String]) -> Result<Command, String> {
         input: input.ok_or("transform needs an input module")?,
         output: output.ok_or("transform needs -o <out.wasm>")?,
         options,
+        allow_over_cutoff,
     }))
 }
 
@@ -169,6 +188,7 @@ fn transform(args: &TransformArgs) -> Result<Value, String> {
     let bytes = read_input(&args.input)?;
     let transformed = wafflify::transform(&bytes, &args.options)
         .map_err(|error| format!("{}: {error}", args.input))?;
+    cutoff_gate(&args.input, &transformed.stats, args.allow_over_cutoff)?;
     std::fs::write(&args.output, &transformed.bytes)
         .map_err(|error| format!("{}: {error}", args.output))?;
     let mut value = stats_json(&transformed.stats, &args.options);
@@ -177,12 +197,26 @@ fn transform(args: &TransformArgs) -> Result<Value, String> {
     Ok(value)
 }
 
+/// Refuses a module with a body that breaks the optimizing tier's cutoff rules, unless `allow`.
+fn cutoff_gate(input: &str, stats: &TransformStats, allow: bool) -> Result<(), String> {
+    if stats.cutoff_breaches == 0 || allow {
+        return Ok(());
+    }
+    Err(format!(
+        "{input}: {} bodies over the {OPTIMIZING_TIER_MAX_BODY_BYTES}-byte optimizing-tier cutoff \
+         break its rules (largest rewind body {} bytes, largest normal body {} bytes); \
+         --allow-over-cutoff writes the module anyway",
+        stats.cutoff_breaches, stats.largest_rewind_body_bytes, stats.largest_normal_body_bytes,
+    ))
+}
+
 fn stats_json(stats: &TransformStats, options: &TransformOptions) -> Value {
     json!({
         "levers": {
             "recordHelpers": options.levers.record_helpers,
         },
         "splitCopiesAbove": options.split_copies_above,
+        "outlineAbove": options.outline_above,
         "inputBytes": stats.input_bytes,
         "outputBytes": stats.output_bytes,
         "inputCodeBytes": stats.input_code_bytes,
@@ -211,8 +245,17 @@ fn stats_json(stats: &TransformStats, options: &TransformOptions) -> Value {
         "splitCopies": stats.split_copies,
         "resumeBase": stats.resume_base,
         "resumeBytes": stats.resume_bytes,
+        "outlinedFunctions": stats.outlined_functions,
+        "outlinedBytes": stats.outlined_bytes,
+        "normalOutlinedFunctions": stats.normal_outlined_functions,
+        "normalOutlinedBytes": stats.normal_outlined_bytes,
         "largestRewindBodyBytes": stats.largest_rewind_body_bytes,
         "rewindBodiesOverCutoff": stats.rewind_bodies_over_cutoff,
+        "largestNormalBodyBytes": stats.largest_normal_body_bytes,
+        "normalBodiesOverCutoff": stats.normal_bodies_over_cutoff,
+        "inputBodiesOverCutoff": stats.input_bodies_over_cutoff,
+        "cutoffBreaches": stats.cutoff_breaches,
+        "wideBodiesOverCutoff": stats.wide_bodies_over_cutoff,
     })
 }
 

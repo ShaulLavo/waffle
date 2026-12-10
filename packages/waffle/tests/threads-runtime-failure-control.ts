@@ -16,6 +16,7 @@ import { createFilesystemDescriptorCodec } from "../proc/filesystem-codec.ts";
 import { RIGHTS_ALL } from "../core/rights.ts";
 import { bytes, declareSharedMemoryPlatform } from "../memory/index.ts";
 import { interceptEventHandler } from "./fixtures/event-handler-property.ts";
+import { publishHostSpawn } from "../proc/owner/host-spawn.ts";
 
 const selected = process.argv[2];
 const NativeWorker = globalThis.Worker;
@@ -265,7 +266,7 @@ try {
   });
   await service.adoptRuntimeRoot(root, { memory: [], stop: () => descriptors.dispose() });
   client.options.processOwner = service.processOwner(root.pid);
-  const pid = await client.spawnAsync(root.pid, {
+  const pid = await publishHostSpawn(client, root.pid, {
     executable: "/failure",
     argv: ["failure"],
     env: {},

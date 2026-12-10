@@ -116,6 +116,7 @@ import { ProcessABI, ProcessSignalExit, type OwnerSpawnTicket } from "../proc/ab
 import type { ProcessOwnerHost } from "../browser/process-broker/process-owner.js";
 import type { RuntimeChild } from "../browser/process-broker/image-records.js";
 import { mainImageOwner } from "./fixtures/image-owner.js";
+import { publishHostSpawn } from "../proc/owner/host-spawn.js";
 
 const module = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
 const request = (overrides: Partial<ExecRequest> = {}): ExecRequest => ({
@@ -2043,7 +2044,7 @@ test("an opaque sibling acquisition stays visible after it constructs an indepen
  * A page-side spawn for `f.pid` through the owner's host-image path, the way a command root
  * spawns: production registers host images only for command roots.
  */
-async function hostSpawn(
+async function spawnThroughHostImage(
   f: Awaited<ReturnType<typeof fixture>>,
   client: WorkerProcessClient,
   request: SpawnRequest,
@@ -2057,7 +2058,7 @@ async function hostSpawn(
   try {
     const child = await owner.hostSpawn(image.key, () => {
       client.options.processOwner = image.channel;
-      return client.spawnAsync(f.pid, request);
+      return publishHostSpawn(client, f.pid, request);
     });
     await f.broker.admitted(child);
     return child;
@@ -2074,7 +2075,10 @@ test("the classified host successor can spawn ordinary phase children in fresh g
     await until(() => f.contexts.length === 2);
     // A host successor has no guest image; the page spawns for it through the owner.
     const host = f.client(f.broker.transportFor(f.pid)!, undefined);
-    const child = await hostSpawn(f, host.service, { ...request({ cwd: "/" }), job: -1 });
+    const child = await spawnThroughHostImage(f, host.service, {
+      ...request({ cwd: "/" }),
+      job: -1,
+    });
     await f.supervisor.start(child);
     expect(f.broker.memoryGroupOf(f.pid)).toBeUndefined();
     expect(f.broker.memoryGroupOf(child)).toBeDefined();
@@ -3307,7 +3311,7 @@ async function childOwnedPipe(
   const read = f.parent.fds.open(reader, 0n, 0n);
   const write = f.parent.fds.open(writer, 0n, 0n);
   // Asynchronous: the owner waits on this page to dispatch the pipe's notice.
-  const pid = await f.parent.service.spawnAsync(f.root.pid, {
+  const pid = await publishHostSpawn(f.parent.service, f.root.pid, {
     ...request({ cwd: "/" }),
     job: -1,
     fds: [

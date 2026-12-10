@@ -1,4 +1,4 @@
-import { packedControl } from "../control.js";
+import { packedControl } from "../control.ts";
 import {
   atomicsAdd,
   atomicsCompareExchange,
@@ -12,7 +12,7 @@ import {
   sharedArrayBufferByteLength,
 } from "../intrinsics.ts";
 import { START_DIAGNOSTIC_WORDS } from "../start-diagnostic.ts";
-import { ProcessErrno, ProcessError } from "../types.js";
+import { ProcessErrno, ProcessError } from "../types.ts";
 
 export const HEADER_BYTES = 32;
 /** Header Int32 word at byte 0: seqlock bumped before (even -> odd) and after (odd -> even)

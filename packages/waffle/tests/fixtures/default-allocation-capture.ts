@@ -183,6 +183,7 @@ try {
   );
   const { DescriptorTable } = await import(url("core/descriptors.ts"));
   const { SignalClaim } = await import(url("proc/signals.ts"));
+  const { publishHostSpawn } = await import(url("proc/owner/host-spawn.ts"));
   const rootTransport = createWorkerProcessTransport({
     pid: active.identities.pid(),
     job: active.identities.job(),
@@ -208,7 +209,7 @@ try {
   const parent = rootTransport.pid;
   for (const purpose of ["guest", "group"]) {
     phase = purpose;
-    const pid = await client.spawnAsync(parent, {
+    const pid = await publishHostSpawn(client, parent, {
       executable: purpose === "group" ? "/group" : "/guest",
       argv: [purpose],
       env: {},

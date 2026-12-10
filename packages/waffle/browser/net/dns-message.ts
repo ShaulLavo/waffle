@@ -3,7 +3,7 @@
 // addresses an answer gives its question's name. Every read stays inside the message, and a
 // compression pointer may only point backwards.
 import type { AddressAnswer } from "./name-hints.js";
-import { IPV4_BYTES, IPV6_BYTES } from "./lookup/inet-text.js";
+import { IPV4_BYTES, IPV6_BYTES } from "./net-constants.js";
 import { formatIpv6Bytes } from "./socket-lane-layout.js";
 
 /** Header RCODE values (RFC 1035 §4.1.1). */
