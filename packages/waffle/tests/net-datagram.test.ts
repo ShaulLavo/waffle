@@ -24,7 +24,7 @@ import {
 } from "../browser/net/endpoints.js";
 import { NetworkOwnerFailure } from "../browser/net/buffer-module.js";
 import { NetNamespace } from "../browser/net/namespace.js";
-import { udp, v4, v6, withTable } from "./datagram-table.js";
+import { sendTo, udp, v4, v6, withTable } from "./datagram-table.js";
 import { receiveDatagram } from "../browser/net/socket-router-datagram.js";
 import { SocketState } from "../browser/net/net-constants.js";
 import {
@@ -101,16 +101,10 @@ test("datagram echo keeps record boundaries, zero-length records, peek and trunc
     let wakes = 0;
     server.onStateChange(() => wakes++);
     // An unbound send binds the wildcard to an ephemeral port first.
-    expect(client.datagram!.send(enc.encode("hello"), v4("127.0.0.1", serverPort), undefined)).toBe(
-      0,
-    );
+    expect(sendTo(client, enc.encode("hello"), v4("127.0.0.1", serverPort), undefined)).toBe(0);
     expect(client.localAddr).toEqual(v4("0.0.0.0", port(client)));
-    expect(client.datagram!.send(new Uint8Array(0), v4("127.0.0.1", serverPort), undefined)).toBe(
-      0,
-    );
-    expect(
-      client.datagram!.send(enc.encode("world!"), v4("127.0.0.1", serverPort), undefined),
-    ).toBe(0);
+    expect(sendTo(client, new Uint8Array(0), v4("127.0.0.1", serverPort), undefined)).toBe(0);
+    expect(sendTo(client, enc.encode("world!"), v4("127.0.0.1", serverPort), undefined)).toBe(0);
     expect(wakes).toBe(1);
     expect(server.readiness().readable).toBe(true);
     expect(receive(server, 3, true)).toEqual({
@@ -124,9 +118,7 @@ test("datagram echo keeps record boundaries, zero-length records, peek and trunc
     expect(receive(server)).toBeUndefined();
     expect(server.readiness().readable).toBe(false);
     // The reply goes back to the source the server saw.
-    expect(
-      server.datagram!.send(enc.encode("pong"), v4("127.0.0.1", port(client)), undefined),
-    ).toBe(0);
+    expect(sendTo(server, enc.encode("pong"), v4("127.0.0.1", port(client)), undefined)).toBe(0);
     expect(receive(client)).toEqual({
       text: "pong",
       length: 4,
@@ -164,35 +156,31 @@ test("dual-stack sources, IPV6_V6ONLY delivery and v4-mapped destinations", asyn
   await withTable((table) => {
     const dual = bound(table, v6("::", 0));
     const v4client = udp(table);
-    expect(v4client.datagram!.send(enc.encode("a"), v4("127.0.0.1", port(dual)), undefined)).toBe(
-      0,
-    );
+    expect(sendTo(v4client, enc.encode("a"), v4("127.0.0.1", port(dual)), undefined)).toBe(0);
     expect(receive(dual)?.source).toEqual(v6("::ffff:127.0.0.1", port(v4client)));
     // A dual-stack socket replies to the v4-mapped source it saw.
-    expect(
-      dual.datagram!.send(enc.encode("b"), v6("::ffff:127.0.0.1", port(v4client)), undefined),
-    ).toBe(0);
+    expect(sendTo(dual, enc.encode("b"), v6("::ffff:127.0.0.1", port(v4client)), undefined)).toBe(
+      0,
+    );
     expect(receive(v4client)?.source).toEqual(v4("127.0.0.1", port(dual)));
 
     const only = udp(table, NetDomain.INET6);
     expect(only.setV6Only(true)).toBe(0);
     expect(only.datagram!.bind(v6("::", 0))).toBe(0);
-    expect(v4client.datagram!.send(enc.encode("c"), v4("127.0.0.1", port(only)), undefined)).toBe(
-      0,
-    );
+    expect(sendTo(v4client, enc.encode("c"), v4("127.0.0.1", port(only)), undefined)).toBe(0);
     expect(receive(only)).toBeUndefined();
-    expect(
-      only.datagram!.send(enc.encode("d"), v6("::ffff:127.0.0.1", port(v4client)), undefined),
-    ).toBe(ENETUNREACH);
+    expect(sendTo(only, enc.encode("d"), v6("::ffff:127.0.0.1", port(v4client)), undefined)).toBe(
+      ENETUNREACH,
+    );
     const v6client = bound(table, v6("::1", 0));
-    expect(v6client.datagram!.send(enc.encode("e"), v6("::1", port(only)), undefined)).toBe(0);
+    expect(sendTo(v6client, enc.encode("e"), v6("::1", port(only)), undefined)).toBe(0);
     expect(receive(only)?.source).toEqual(v6("::1", port(v6client)));
-    expect(
-      v6client.datagram!.send(enc.encode("f"), v6("::ffff:127.0.0.1", port(dual)), undefined),
-    ).toBe(EADDRNOTAVAIL);
+    expect(sendTo(v6client, enc.encode("f"), v6("::ffff:127.0.0.1", port(dual)), undefined)).toBe(
+      EADDRNOTAVAIL,
+    );
     // A v4-only receiver never sees IPv6 traffic.
     const v4server = bound(table, v4("0.0.0.0", 0));
-    expect(v6client.datagram!.send(enc.encode("g"), v6("::1", port(v4server)), undefined)).toBe(0);
+    expect(sendTo(v6client, enc.encode("g"), v6("::1", port(v4server)), undefined)).toBe(0);
     expect(receive(v4server)).toBeUndefined();
   });
 });
@@ -202,24 +190,24 @@ test("connect filters by exact peer, reports refusals and AF_UNSPEC dissolves it
     const server = bound(table, v4("127.0.0.1", 0));
     const other = bound(table, v4("127.0.0.1", 0));
     const client = udp(table);
-    expect(client.datagram!.send(enc.encode("x"), undefined, undefined)).toBe(EDESTADDRREQ);
+    expect(sendTo(client, enc.encode("x"), undefined, undefined)).toBe(EDESTADDRREQ);
     expect(client.datagram!.connect(v4("127.0.0.1", port(server)), undefined)).toBe(0);
     expect(client.state).toBe(SocketState.Connected);
     expect(client.localAddr).toEqual(v4("127.0.0.1", port(client)));
     expect(client.peerAddr).toEqual(v4("127.0.0.1", port(server)));
     expect(
-      server.datagram!.send(enc.encode("from server"), v4("127.0.0.1", port(client)), undefined),
+      sendTo(server, enc.encode("from server"), v4("127.0.0.1", port(client)), undefined),
     ).toBe(0);
-    expect(
-      other.datagram!.send(enc.encode("from other"), v4("127.0.0.1", port(client)), undefined),
-    ).toBe(0);
+    expect(sendTo(other, enc.encode("from other"), v4("127.0.0.1", port(client)), undefined)).toBe(
+      0,
+    );
     expect(receive(client)?.text).toBe("from server");
     expect(receive(client)).toBeUndefined();
-    expect(client.datagram!.send(enc.encode("to server"), undefined, undefined)).toBe(0);
+    expect(sendTo(client, enc.encode("to server"), undefined, undefined)).toBe(0);
     expect(receive(server)?.text).toBe("to server");
 
     table.onLastRef(server.id);
-    expect(client.datagram!.send(enc.encode("lost"), undefined, undefined)).toBe(0);
+    expect(sendTo(client, enc.encode("lost"), undefined, undefined)).toBe(0);
     expect(client.readiness()).toMatchObject({ readable: true, error: true });
     expect(optionInt(client, NET_SO_ERROR)).toBe(ECONNREFUSED);
     expect(client.readiness().error).toBe(false);
@@ -228,9 +216,7 @@ test("connect filters by exact peer, reports refusals and AF_UNSPEC dissolves it
     expect(client.state).toBe(SocketState.Bound);
     expect(client.peerAddr).toBeUndefined();
     expect(client.localAddr).toEqual(v4("0.0.0.0", port(client)));
-    expect(
-      other.datagram!.send(enc.encode("now open"), v4("127.0.0.1", port(client)), undefined),
-    ).toBe(0);
+    expect(sendTo(other, enc.encode("now open"), v4("127.0.0.1", port(client)), undefined)).toBe(0);
     expect(receive(client)?.text).toBe("now open");
     expect(client.datagram!.connect(v6("::1", 1), undefined)).toBe(EAFNOSUPPORT);
     expect(client.datagram!.connect(v4("192.0.2.1", 9), undefined)).toBe(ENETUNREACH);
@@ -245,22 +231,16 @@ test("an explicit sendto reports refusal only for the connected peer", async () 
     expect(client.datagram!.connect(v4("127.0.0.1", port(server)), undefined)).toBe(0);
     const closedPort = port(closed);
     table.onLastRef(closed.id);
-    expect(
-      client.datagram!.send(enc.encode("elsewhere"), v4("127.0.0.1", closedPort), undefined),
-    ).toBe(0);
+    expect(sendTo(client, enc.encode("elsewhere"), v4("127.0.0.1", closedPort), undefined)).toBe(0);
     expect(client.readiness().error).toBe(false);
     expect(optionInt(client, NET_SO_ERROR)).toBe(0);
 
     const serverPort = port(server);
     table.onLastRef(server.id);
     // A different address spelling of the same peer is the same destination.
-    expect(client.datagram!.send(enc.encode("peer"), v4("127.0.0.1", serverPort), undefined)).toBe(
-      0,
-    );
+    expect(sendTo(client, enc.encode("peer"), v4("127.0.0.1", serverPort), undefined)).toBe(0);
     expect(optionInt(client, NET_SO_ERROR)).toBe(ECONNREFUSED);
-    expect(client.datagram!.send(enc.encode("peer"), v4("127.0.0.9", serverPort), undefined)).toBe(
-      0,
-    );
+    expect(sendTo(client, enc.encode("peer"), v4("127.0.0.9", serverPort), undefined)).toBe(0);
     expect(optionInt(client, NET_SO_ERROR)).toBe(ECONNREFUSED);
   });
 });
@@ -312,21 +292,19 @@ test("payload limits, receive budget and whole-record drops", async () => {
     const client = udp(table);
     const client6 = udp(table, NetDomain.INET6);
     const to = v4("127.0.0.1", port(server));
-    expect(client.datagram!.send(new Uint8Array(65_508), to, undefined)).toBe(EMSGSIZE);
-    expect(client.datagram!.send(new Uint8Array(65_507), to, undefined)).toBe(0);
-    expect(
-      client6.datagram!.send(new Uint8Array(65_528), v6("::1", port(server6)), undefined),
-    ).toBe(EMSGSIZE);
-    expect(
-      client6.datagram!.send(new Uint8Array(65_527), v6("::1", port(server6)), undefined),
-    ).toBe(0);
+    expect(sendTo(client, new Uint8Array(65_508), to, undefined)).toBe(EMSGSIZE);
+    expect(sendTo(client, new Uint8Array(65_507), to, undefined)).toBe(0);
+    expect(sendTo(client6, new Uint8Array(65_528), v6("::1", port(server6)), undefined)).toBe(
+      EMSGSIZE,
+    );
+    expect(sendTo(client6, new Uint8Array(65_527), v6("::1", port(server6)), undefined)).toBe(0);
     expect(receive(server)?.length).toBe(65_507);
     expect(receive(server6)?.length).toBe(65_527);
 
     // 4,096 bytes of receive buffer: 2,000-byte records charge 2,024 each, so two fit.
     expect(server.setOption(NET_SOL_SOCKET, NET_SO_RCVBUF, int32(4096))).toBe(0);
     for (let i = 0; i < 3; i++) {
-      expect(client.datagram!.send(new Uint8Array(2000).fill(i + 1), to, undefined)).toBe(0);
+      expect(sendTo(client, new Uint8Array(2000).fill(i + 1), to, undefined)).toBe(0);
     }
     expect(receive(server)?.length).toBe(2000);
     expect(receive(server)?.length).toBe(2000);
@@ -334,7 +312,7 @@ test("payload limits, receive budget and whole-record drops", async () => {
     // Record count: 256 records whatever their size; the 257th is dropped whole.
     expect(server.setOption(NET_SOL_SOCKET, NET_SO_RCVBUF, int32(1 << 20))).toBe(0);
     for (let i = 0; i < 257; i++) {
-      expect(client.datagram!.send(enc.encode(String(i)), to, undefined)).toBe(0);
+      expect(sendTo(client, enc.encode(String(i)), to, undefined)).toBe(0);
     }
     let count = 0;
     while (receive(server)) count++;

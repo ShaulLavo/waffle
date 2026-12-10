@@ -24,7 +24,7 @@ import {
 import type { PeerAddr } from "../browser/net/protocol.js";
 import { encodeWireSockAddr, NET_REPLY_DONE } from "../browser/net/socket-lane-layout.js";
 import { sendDatagram, type DatagramWait } from "../browser/net/socket-router-datagram.js";
-import { udp, v4, v6, withTable } from "./datagram-table.js";
+import { sendTo, udp, v4, v6, withTable } from "./datagram-table.js";
 
 // The kernel half of external UDP: routing through the caller's egress record, the commit and
 // drop rules, the association's single record, failures as pending errors, and its lifetime.
@@ -126,7 +126,7 @@ const from = (address: string, port: number, family: IpFamily = IpFamily.V4): Pe
 });
 
 function send(ep: KernelSocketEndpoint, text: string, egress: NetworkEgress | undefined): number {
-  return ep.datagram!.send(enc.encode(text), v4(PEER, 7000), egress);
+  return sendTo(ep, enc.encode(text), v4(PEER, 7000), egress);
 }
 
 function received(ep: KernelSocketEndpoint) {
@@ -155,7 +155,7 @@ test("a connected external peer leaves the wildcard source; nothing opens before
     expect(opens).toHaveLength(0);
     expect(ep.localAddr).toMatchObject({ domain: 1, address: "0.0.0.0" });
     expect(ep.peerAddr).toEqual(v4(PEER, 7000));
-    expect(ep.datagram!.send(enc.encode("hi"), undefined, egress)).toBe(0);
+    expect(sendTo(ep, enc.encode("hi"), undefined, egress)).toBe(0);
     await settle();
     expect(opens.map((open) => open.family)).toEqual([4]);
     expect(associations[0]!.sent).toEqual([{ target: { host: PEER, port: 7000 }, text: "hi" }]);
@@ -172,10 +172,8 @@ test("IPv6 sockets open IPv6 associations and see IPv4 peers v4-mapped", async (
   await withTable(async (table) => {
     const { egress, opens, associations } = fakeEgress();
     const ep = udp(table, NetDomain.INET6);
-    expect(ep.datagram!.send(new Uint8Array(65_508), v6(`::ffff:${PEER}`, 7000), egress)).toBe(
-      EMSGSIZE,
-    );
-    expect(ep.datagram!.send(enc.encode("v6"), v6("2001:db8::7", 53), egress)).toBe(0);
+    expect(sendTo(ep, new Uint8Array(65_508), v6(`::ffff:${PEER}`, 7000), egress)).toBe(EMSGSIZE);
+    expect(sendTo(ep, enc.encode("v6"), v6("2001:db8::7", 53), egress)).toBe(0);
     await settle();
     expect(opens.map((open) => open.family)).toEqual([6]);
     associations[0]!.deliver(from(PEER, 7000), "mapped");
@@ -208,13 +206,13 @@ test("sends commit before the association opens, within the record and byte boun
     const small = udp(table);
     small.setBufferSize("snd", 4096);
     const carrier = fakeEgress();
-    expect(small.datagram!.send(new Uint8Array(5000), v4(PEER, 7000), carrier.egress)).toBe(0);
+    expect(sendTo(small, new Uint8Array(5000), v4(PEER, 7000), carrier.egress)).toBe(0);
     await settle();
     carrier.associations[0]!.accepting = false;
     for (let i = 0; i < 4; i++) {
-      expect(small.datagram!.send(new Uint8Array(1000), v4(PEER, 7000), carrier.egress)).toBe(0);
+      expect(sendTo(small, new Uint8Array(1000), v4(PEER, 7000), carrier.egress)).toBe(0);
     }
-    expect(small.datagram!.send(new Uint8Array(1000), v4(PEER, 7000), carrier.egress)).toBe(EAGAIN);
+    expect(sendTo(small, new Uint8Array(1000), v4(PEER, 7000), carrier.egress)).toBe(EAGAIN);
     carrier.associations[0]!.open();
     await settle();
     expect(carrier.associations[0]!.sent).toHaveLength(5);
@@ -384,5 +382,41 @@ test("a blocking send parks while committed datagrams are full and finishes once
     association.open();
     await settle();
     expect(association.sent.filter((entry) => entry.text === "parked")).toHaveLength(1);
+  });
+});
+
+test("a parked connected send goes to the peer it addressed, not one connected later", async () => {
+  await withTable(async (table) => {
+    const { egress, associations } = fakeEgress();
+    const ep = udp(table);
+    expect(ep.datagram!.connect(v4(PEER, 7000), egress)).toBe(0);
+    expect(sendTo(ep, enc.encode("open"), undefined, egress)).toBe(0);
+    await settle();
+    const association = associations[0]!;
+    association.accepting = false;
+    for (let i = 0; i < EGRESS_RECORDS; i++) {
+      expect(sendTo(ep, enc.encode(String(i)), undefined, egress)).toBe(0);
+    }
+    const payload = enc.encode("parked");
+    const control = blockingControl(ep, () => false);
+    const parked = sendDatagram(
+      ep,
+      ep.datagram!,
+      payload,
+      payload.byteLength,
+      undefined,
+      egress,
+      control,
+    );
+    await settle();
+    expect(ep.datagram!.connect(v4(PEER, 7001), egress)).toBe(0);
+    association.open();
+    expect(await parked).toMatchObject({ kind: NET_REPLY_DONE, errno: 0 });
+    await settle();
+    expect(association.sent.at(-1)).toEqual({ target: { host: PEER, port: 7000 }, text: "parked" });
+    // Later calls use the new peer.
+    expect(sendTo(ep, enc.encode("after"), undefined, egress)).toBe(0);
+    await settle();
+    expect(association.sent.at(-1)).toEqual({ target: { host: PEER, port: 7001 }, text: "after" });
   });
 });

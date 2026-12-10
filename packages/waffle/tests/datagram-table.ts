@@ -8,6 +8,7 @@ import {
   type KernelSocketEndpoint,
 } from "../browser/net/endpoints.js";
 import { NetNamespace } from "../browser/net/namespace.js";
+import type { NetworkEgress } from "../browser/net/outbound.js";
 
 export async function withTable(
   run: (table: KernelSocketTable) => void | Promise<void>,
@@ -42,3 +43,16 @@ export const v6 = (address: string, port: number): KernelSocketAddr => ({
   port,
   scopeId: 0,
 });
+
+/** One datagram send as the lane makes it: the destination is resolved, then sent to. */
+export function sendTo(
+  ep: KernelSocketEndpoint,
+  bytes: Uint8Array,
+  to: KernelSocketAddr | undefined,
+  egress: NetworkEgress | undefined,
+): number {
+  const datagram = ep.datagram!;
+  const destination = datagram.destination(to);
+  if (typeof destination === "number") return destination;
+  return datagram.send(bytes, destination, egress);
+}

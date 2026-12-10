@@ -69,7 +69,8 @@ export function connectDatagram(
  * One datagram: `total` is the caller's whole length, so a datagram too large for one lane frame
  * fails with `EMSGSIZE` before anything is sent. `egress` is the caller's record. A send to an
  * external peer whose committed datagrams are full parks, or returns `EAGAIN` when nonblocking;
- * a parked send that is cancelled or interrupted has committed nothing.
+ * a parked send that is cancelled or interrupted has committed nothing. The destination is
+ * fixed when the call starts, so a reconnect while it is parked changes only later calls.
  */
 export async function sendDatagram(
   ep: KernelSocketEndpoint,
@@ -83,10 +84,12 @@ export async function sendDatagram(
   if (total !== payload.byteLength) return doneReply(EMSGSIZE);
   const target = to ? decodeWireSockAddr(to) : undefined;
   if (to && !target) return doneReply(EINVAL);
+  const destination = datagram.destination(target);
   for (;;) {
     const stop = parkedStop(ep, control);
     if (stop) return stop;
-    const errno = datagram.send(payload, target, egress);
+    if (typeof destination === "number") return doneReply(destination);
+    const errno = datagram.send(payload, destination, egress);
     if (errno === 0)
       return doneReply(0, payload.byteLength, control.nonBlock ? NET_SEND_FLAG_NONBLOCK : 0);
     if (errno !== EAGAIN || control.nonBlock) return doneReply(errno);

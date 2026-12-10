@@ -55,7 +55,8 @@ type Host = Omit<PeerAddr, "port">;
  * Where a datagram goes: the destination port, its traffic family and the peer as the sender sees
  * it, plus the egress target when the peer is outside the virtual loopback.
  */
-interface Route {
+/** Where one send goes: resolved once per call by `destination`, then fixed across retries. */
+export interface DatagramDestination {
   readonly port: number;
   readonly traffic: IpFamily;
   readonly peer: PeerAddr;
@@ -81,7 +82,9 @@ function kernelAddress(domain: number, addr: PeerAddr): KernelSocketAddr {
 }
 
 /** The route to a peer outside the loopback, reached through datagram egress. */
-function externalRoute(addr: Exclude<KernelSocketAddr, { readonly domain: 3 }>): Route {
+function externalRoute(
+  addr: Exclude<KernelSocketAddr, { readonly domain: 3 }>,
+): DatagramDestination {
   const v6 = addr.domain === NET_DOMAIN_INET6;
   const traffic = v6 && !isIpv4MappedAddress(addr.address) ? IpFamily.V6 : IpFamily.V4;
   const family = v6 ? IpFamily.V6 : IpFamily.V4;
@@ -148,7 +151,7 @@ export interface DatagramHost {
 export class DatagramSocket implements DatagramReceiver, EgressLinkHost {
   private binding: DatagramPort | undefined;
   /** The default peer `connect` set; receives are filtered to it. */
-  private connected: Route | undefined;
+  private connected: DatagramDestination | undefined;
   /** The outbound association to external peers, opened by the first external send. */
   private link: DatagramEgressLink | undefined;
   private readonly unwatch: () => void;
@@ -241,7 +244,7 @@ export class DatagramSocket implements DatagramReceiver, EgressLinkHost {
     this.binding?.limit(bytes);
   }
 
-  private route(addr: KernelSocketAddr): Route | number {
+  private route(addr: KernelSocketAddr): DatagramDestination | number {
     if (addr.domain !== this.endpoint.domain) return EAFNOSUPPORT;
     if (addr.domain === NET_DOMAIN_UNIX) return EAFNOSUPPORT;
     if (!Number.isInteger(addr.port) || addr.port < 1 || addr.port > 65535) return EINVAL;
@@ -294,20 +297,23 @@ export class DatagramSocket implements DatagramReceiver, EgressLinkHost {
   }
 
   /**
-   * Send one datagram to `to`, or to the connected peer. Loopback delivery never blocks: a full
-   * receiver drops the record. A connected send nobody receives leaves `ECONNREFUSED` pending.
-   * An external send commits to the association `egress` opened, or returns `EAGAIN` while its
-   * committed datagrams fill `SO_SNDBUF` or the record bound.
+   * Where a send to `to`, or to the connected peer, goes. A send resolves it once, at call time,
+   * so a send parked on a full egress queue still goes where it was addressed after a reconnect,
+   * as Linux's `udp_sendmsg` takes the connected address before it can block for buffer space.
    */
-  send(
-    bytes: Uint8Array,
-    to: KernelSocketAddr | undefined,
-    egress: NetworkEgress | undefined,
-  ): number {
+  destination(to: KernelSocketAddr | undefined): DatagramDestination | number {
+    if (to) return this.route(to);
+    return this.connected ?? EDESTADDRREQ;
+  }
+
+  /**
+   * Send one datagram to `route`. Loopback delivery never blocks: a full receiver drops the
+   * record. A connected send nobody receives leaves `ECONNREFUSED` pending. An external send
+   * commits to the association `egress` opened, or returns `EAGAIN` while its committed
+   * datagrams fill `SO_SNDBUF` or the record bound.
+   */
+  send(bytes: Uint8Array, route: DatagramDestination, egress: NetworkEgress | undefined): number {
     if (this.endpoint.shutWr) return EPIPE;
-    const route = to ? this.route(to) : this.connected;
-    if (route === undefined) return EDESTADDRREQ;
-    if (typeof route === "number") return route;
     if (bytes.byteLength > PAYLOAD_MAX[route.traffic]) return EMSGSIZE;
     if (route.external) return this.sendExternal(route.external, bytes, egress);
     const bound = this.autobind();
@@ -364,7 +370,7 @@ export class DatagramSocket implements DatagramReceiver, EgressLinkHost {
   }
 
   /** Whether `route` reaches the connected peer, however the destination was spelled. */
-  private isConnectedPeer(route: Route): boolean {
+  private isConnectedPeer(route: DatagramDestination): boolean {
     const peer = this.connected?.peer;
     if (!peer) return false;
     const to = route.peer;

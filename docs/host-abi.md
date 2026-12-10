@@ -2340,7 +2340,9 @@ A send commits when the socket queues it for the association, before the associa
 opened; the call then returns the datagram's length and never reports it retryable. The queue
 holds at most 64 datagrams and `SO_SNDBUF` bytes (an empty queue takes any one datagram); while
 it is full, a nonblocking send returns `EAGAIN`, a blocking send waits (honoring `SO_SNDTIMEO`,
-cancellation and signals, which leave nothing committed), and the socket is not writable. Queued
+cancellation and signals, which leave nothing committed), and the socket is not writable. A send
+goes where it was addressed when the call started: a `connect` while it waits changes only later
+calls. Queued
 datagrams go to `trySend` in order while it returns `true`, then wait for `writable()`. Received
 datagrams are handed over synchronously and queued whole or dropped whole under the receive
 limits above; a connected socket drops those from any other peer.
