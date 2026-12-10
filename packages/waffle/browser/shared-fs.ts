@@ -206,6 +206,25 @@ const KERNEL_EXIT_WAIT_MS = 3 * RECHECK_MS;
 // A kernel without exit proof may still map the runtime's lanes after native termination.
 const unprovenKernelStops = new Set<SharedFilesystem>();
 
+/** `workers.fs` sources that start the runtime's own kernel from a bundle. */
+const runtimeKernels = new WeakSet<URL | (() => Worker)>();
+
+/**
+ * Marks `source` as starting the runtime's own filesystem kernel rather than an embedder's
+ * Worker, so the lanes the runtime posts there stay refundable. Test pages that serve the bundled
+ * kernel use it; the package does not export it.
+ */
+export function runtimeKernelWorker<T extends URL | (() => Worker)>(source: T): T {
+  runtimeKernels.add(source);
+  return source;
+}
+
+/** A supplied `workers.fs` source is the embedder's kernel unless marked as the runtime's own. */
+export function isEmbedderKernel(source: WorkerSource | undefined): boolean {
+  if (source === undefined) return false;
+  return typeof source === "string" || !runtimeKernels.has(source);
+}
+
 /**
  * Start the OPFS I/O Worker that matches the filesystem Worker. The default is its own entry,
  * written as `new Worker(new URL(...))` so a bundler emits it as JavaScript; a bundler drops a

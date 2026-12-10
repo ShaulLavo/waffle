@@ -72,6 +72,8 @@ export interface OwnerSignalNotice {
 
 export interface ProcessOwnerHostOptions {
   readonly worker?: WorkerSource;
+  /** Proves the Worker's exit through these locks; by default the page's, except on Bun. */
+  readonly lifetimeLocks?: LockManager;
   /** The owner's authority lane on the filesystem kernel; absent when the runtime has none. */
   readonly kernel?: {
     /** `stopped` runs once the kernel Worker is stopped, or when admission is refused. */
@@ -1313,7 +1315,7 @@ export class ProcessOwnerHost {
         if (event.isTrusted) this.ownerExited(worker);
       });
     }
-    const locks = bunWorkers ? undefined : lifetimeLocks();
+    const locks = this.options.lifetimeLocks ?? (bunWorkers ? undefined : lifetimeLocks());
     if (locks) {
       const lifetime = new LifetimeAnchors(locks, "waffle-process-owner");
       this.exitWatch = { lifetime, ready: false };

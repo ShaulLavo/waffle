@@ -512,7 +512,10 @@ test("positive projections keep bound public methods, stable identity, and dispo
     writable.worker = {};
   }).toThrow(TypeError);
   // The sealed service refuses a new `options` property.
-  expect(() => Object.defineProperty(service, "options", { value: {} })).toThrow(TypeError);
+  const extensible = service as unknown as { options?: unknown };
+  expect(() => {
+    extensible.options = {};
+  }).toThrow(TypeError);
   expect(Object.getOwnPropertyDescriptor(service, "options")).toBeUndefined();
   const deletable: { createRoot?: unknown } = supervisor;
   expect(() => {
@@ -650,14 +653,15 @@ async function resolveSource(source: Uint8Array | (() => Uint8Array | Promise<Ui
 
 test("source timing measures the original await without observing then twice", async () => {
   let thenReads = 0;
-  const source = bytes.slice();
-  // oxlint-disable-next-line unicorn/no-thenable -- Count the original source await's lookup.
-  Object.defineProperty(source, "then", {
-    get() {
+  // Still a real Uint8Array; the await's `then` lookup reaches the inherited getter.
+  class ThenCountingBytes extends Uint8Array {
+    // oxlint-disable-next-line unicorn/no-thenable -- Count the original source await's lookup.
+    get then(): undefined {
       thenReads++;
       return undefined;
-    },
-  });
+    }
+  }
+  const source = new ThenCountingBytes(bytes);
   const { registry } = await resolveSource(() => source);
   performance.clearMeasures("waffle:program:source");
   const before = performance.now();

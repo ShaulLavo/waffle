@@ -80,6 +80,9 @@ primitives programs need.
 - Keep behavior, ownership, error handling and hot-path costs intact. Guard clauses
   and early returns are valid. Extract helpers when they name a useful operation;
   do not scatter branches into tiny helpers or hide work to lower a score.
+- Tests reach owned code through typed seams, such as a constructor option or an injected
+  strategy whose production default is resolved once, never by setting, defining or deleting a
+  property by its string name. The `string-keyed-reflection` lint rule enforces this.
 - The scorecard reports complexity; existing Oxlint and `standards structure` rules remain hard
   gates. Do not weaken rules, exclude owned code, or add baseline allowances to make
   a report look better. Treat analyzer errors and missing or empty results as failed checks.

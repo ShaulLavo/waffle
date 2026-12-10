@@ -4,7 +4,7 @@
  * fixed `memory.buffer` that `memory.grow()` detaches.
  */
 function replaceConversion(memory: WebAssembly.Memory, descriptor: PropertyDescriptor): void {
-  // The hook is an engine-owned prototype method that the Memory type does not declare.
+  // oxlint-disable-next-line eslint-js/no-restricted-syntax -- The engine hook is undeclared on the Memory type, and the forbidding form needs an accessor.
   Object.defineProperty(memory, "toResizableBuffer", descriptor);
 }
 
