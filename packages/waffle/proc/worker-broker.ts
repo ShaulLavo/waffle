@@ -104,6 +104,11 @@ export interface WorkerProcessBrokerOptions {
   retireRejected?(transport: WorkerProcessTransport): Promise<void> | undefined;
   canExec?(transport: WorkerProcessTransport): boolean;
   /**
+   * The filesystem context key `transport`'s process runs in, which an exec-access query with an
+   * empty cwd resolves against. Without it such a query is unsupported.
+   */
+  filesystemContextKey?(transport: WorkerProcessTransport): number | undefined;
+  /**
    * Exec admission, before the commit: give the successor its own holds on the described
    * descriptors and its own attached filesystem lane, then return its descriptor tokens. A
    * rejection has already released whatever it took. `active` turns false once the source dies.
@@ -190,6 +195,7 @@ export class WorkerProcessBroker {
   private readonly accesses = createBrokerAccesses(
     (sender) => !this.disposed && this.get(sender.pid) !== undefined,
     () => this.ready(),
+    (sender) => this.options.filesystemContextKey?.(sender),
   );
   constructor(private readonly options: WorkerProcessBrokerOptions) {}
   adoptRoot(transport: WorkerProcessTransport): void {

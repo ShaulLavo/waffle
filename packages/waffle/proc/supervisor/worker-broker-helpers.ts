@@ -203,6 +203,7 @@ export function confirmRejectedDirectory(transport: WorkerProcessTransport): voi
 export function createBrokerAccesses(
   active: (sender: WorkerProcessTransport) => boolean,
   ready: () => Promise<ProcessSupervisor>,
+  filesystemContextKey: (sender: WorkerProcessTransport) => number | undefined,
 ): ExecAccessBroker {
   const accesses = new ExecAccessBroker({
     active,
@@ -213,7 +214,11 @@ export function createBrokerAccesses(
         accesses.revoke(sender.pid, workerProcessDirectoryId(sender), sender.generation),
       );
       try {
-        return await supervisor.execAccess(sender.pid, path, cwd, { signal, trackPendingVfs });
+        return await supervisor.execAccess(sender.pid, path, cwd, {
+          signal,
+          trackPendingVfs,
+          filesystemContextKey: filesystemContextKey(sender),
+        });
       } finally {
         stop();
       }

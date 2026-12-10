@@ -35,6 +35,11 @@ export interface SupervisorExecAccessHost {
 export interface SupervisorExecAccessOptions {
   readonly signal?: AbortSignal;
   readonly trackPendingVfs?: (pending: Promise<unknown>) => void;
+  /**
+   * The caller's filesystem context key, which an empty `cwd` resolves against. The process
+   * table does not know it, and a task's pid is not one: without it such a query is unsupported.
+   */
+  readonly filesystemContextKey?: number;
 }
 
 async function runSupervisorExecAccess(
@@ -53,6 +58,8 @@ async function runSupervisorExecAccess(
     return executableAccessResult(error);
   }
   if (!isValidExecAccessInput(path, cwd)) return -ProcessErrno.INVAL;
+  const filesystemContextKey = options?.filesystemContextKey;
+  if (cwd === "" && filesystemContextKey === undefined) return -ProcessErrno.NOTSUP;
   if (signal?.aborted) return -ProcessErrno.CANCELED;
   const image = record.image;
   const abort = new AbortController();
@@ -78,7 +85,10 @@ async function runSupervisorExecAccess(
     active();
     const commandPrograms = record.commandPrograms ?? host.commandPrograms?.(record.rootPid);
     const cwdArg = cwd === "" ? null : cwd;
-    const cwdContext = cwd === "" ? { context: pid } : undefined;
+    const cwdContext =
+      cwd === "" && filesystemContextKey !== undefined
+        ? { context: filesystemContextKey }
+        : undefined;
     await host.registry.check(
       path,
       cwdArg,

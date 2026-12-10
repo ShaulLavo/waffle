@@ -24,6 +24,14 @@ export interface LockHolder {
   readonly fdId: bigint;
 }
 
+/**
+ * The POSIX lock owner of filesystem context `contextKey` when it runs for no task, such as a
+ * public file handle. It is negative, so no task id can take it, and F_GETLK reports no pid.
+ */
+export function taskLessLockOwner(contextKey: number): number {
+  return -contextKey;
+}
+
 type LockMode = "shared" | "exclusive";
 
 interface RangeLockEntry {
