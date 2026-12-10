@@ -28,7 +28,12 @@ import {
   type GraphicsGrant,
   type GraphicsOpen,
 } from "./protocol.js";
-import { createModuleWorker, type WorkerSource } from "../worker/source.js";
+import {
+  createModuleWorker,
+  ServiceWorker,
+  serviceWorkerSource,
+  type WorkerSource,
+} from "../worker/source.js";
 
 export interface DisplaySurface {
   readonly id: number;
@@ -596,9 +601,5 @@ function serviceIncarnation(value: number): ServiceIncarnation {
 }
 
 function createGpuWorker(options: DisplayOwnerOptions): Worker {
-  if (options.worker !== undefined) return createModuleWorker(options.worker);
-  return new Worker(new URL("../gpu/service-worker.ts", import.meta.url), {
-    type: "module",
-    name: "waffle-gpu",
-  });
+  return createModuleWorker(serviceWorkerSource(ServiceWorker.Gpu, options.worker));
 }

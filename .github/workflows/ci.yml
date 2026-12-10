@@ -100,6 +100,8 @@ jobs:
               - "packages/waffle/tooling/check-network-rust.ts"
               - "packages/waffle/build.ts"
               - "packages/waffle/prepare.ts"
+              # The libc gate's Node leg runs on the Node Worker host.
+              - "packages/waffle/adapter/node*.ts"
               - "packages/waffle/core/**"
               - "packages/waffle/vfs/**"
               - "packages/waffle/proc/**"
@@ -870,6 +872,11 @@ jobs:
               - "packages/waffle/package.json"
               - "bun.lock"
               - "packages/waffle/tests/wasi-libc.test.ts"
+              # test:libc ends with the same fixtures under Node through the packed package.
+              - "packages/waffle/adapter/node*.ts"
+              - "packages/waffle/build.ts"
+              - "packages/waffle/prepare.ts"
+              - "packages/waffle/tests/node-host/**"
               - "packages/waffle/tests/preview1-socket-libc.test.ts"
               - "packages/waffle/tests/preview1-socket-support.ts"
               - "packages/waffle/tests/signal-libc.test.ts"
@@ -2975,7 +2982,8 @@ jobs:
       - name: Allow unprivileged user namespaces
         if: needs.artifacts.outputs.libc == 'true'
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-      # The libc gate runs its process and signal fixtures on Waffle Workers in all three engines.
+      # The libc gate runs its process and signal fixtures on Waffle Workers in all three engines,
+      # then under Node through nodeWorkers() against the packed package.
       - run: bun run test:libc
         if: needs.artifacts.outputs.libc == 'true'
         env:
