@@ -3,6 +3,7 @@ import {
   FIRST_WAIT_GENERATION,
   MAX_WAIT_GENERATION,
   NO_WAIT_GENERATION,
+  WaitCell,
   waitGenerationAfter,
 } from "../core/control/park-lane.ts";
 import { createSupervisedWaitImports, type CapturedWaitRegistration } from "../interrupt/wait.ts";
@@ -134,7 +135,7 @@ test("the wait import captures one buffer before registration and a sibling's gr
   expect(Object.is(registrations[0]?.buffer, old)).toBe(true);
   expect(Object.is(registrations[0]?.buffer, f.memory.buffer)).toBe(false);
   expect(clears).toEqual([1]);
-  expect(Atomics.load(f.waits, 0)).toBe(0);
+  expect(Atomics.load(f.waits, WaitCell.Generation)).toBe(NO_WAIT_GENERATION);
 });
 
 for (const failure of ["retain", "release"] as const) {
@@ -196,7 +197,7 @@ test("an image's wait generations wrap past the maximum to 1 instead of trapping
     imports.__waffle_wait64(8, 1n, -1n, 0),
   ]).toEqual([1, 1, 1]);
   expect(generations).toEqual([MAX_WAIT_GENERATION, FIRST_WAIT_GENERATION, 2]);
-  expect(Atomics.load(f.waits, 0)).toBe(NO_WAIT_GENERATION);
+  expect(Atomics.load(f.waits, WaitCell.Generation)).toBe(NO_WAIT_GENERATION);
   for (const last of [-1, MAX_WAIT_GENERATION + 1, 0.5])
     expect(() => createSupervisedWaitImports(f.memory, f.waits, () => 0, undefined, last)).toThrow(
       RangeError,
@@ -241,4 +242,24 @@ test("wait generations order within half the cycle, across the wrap", () => {
   expect(waitGenerationAfter(MAX_WAIT_GENERATION, FIRST_WAIT_GENERATION)).toBe(false);
   expect(waitGenerationAfter(1 + 0x3fffffff, 1)).toBe(true);
   expect(waitGenerationAfter(2 + 0x3fffffff, 1)).toBe(false);
+  // The window edge across the wrap holds only for a cycle of exactly MAX_WAIT_GENERATION.
+  expect(waitGenerationAfter(0x3fffffff, MAX_WAIT_GENERATION)).toBe(true);
+  expect(waitGenerationAfter(0x40000000, MAX_WAIT_GENERATION)).toBe(false);
+  // No generation precedes NO_WAIT_GENERATION, however far ahead of it the other one is.
+  for (const earlier of [1, 0x3fffffff, 0x40000000, 0x40000001, MAX_WAIT_GENERATION - 1])
+    expect(waitGenerationAfter(NO_WAIT_GENERATION, earlier)).toBe(false);
+});
+
+test("a fresh wait owner applies an early clear of any generation", () => {
+  for (const generation of [5, 0x40000000, MAX_WAIT_GENERATION - 1]) {
+    const f = fixture();
+    try {
+      f.clear(generation);
+      // The clear overtook its registration, which must not then retain the buffer.
+      expect(f.owner.receive(f.register(generation))).toBe(false);
+      expect(f.retained.size).toBe(0);
+    } finally {
+      f.idle();
+    }
+  }
 });

@@ -32,10 +32,11 @@ export function nextWaitGeneration(generation: number): number {
 /**
  * Whether `later` was issued after `earlier`, across a wrap: it is at most half the cycle ahead
  * (serial number arithmetic, as RFC 1982 orders sequence numbers). Every issued generation comes
- * after `NO_WAIT_GENERATION`.
+ * after `NO_WAIT_GENERATION`, and `NO_WAIT_GENERATION` comes after none.
  */
 export function waitGenerationAfter(later: number, earlier: number): boolean {
-  if (earlier === NO_WAIT_GENERATION) return later !== NO_WAIT_GENERATION;
+  if (later === NO_WAIT_GENERATION) return false;
+  if (earlier === NO_WAIT_GENERATION) return true;
   const ahead = (later - earlier + MAX_WAIT_GENERATION) % MAX_WAIT_GENERATION;
   return ahead > 0 && ahead <= WAIT_GENERATION_WINDOW;
 }

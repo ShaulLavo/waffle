@@ -1,6 +1,7 @@
 import {
   atomicsStore,
   atomicsWait,
+  numberIsInteger,
   BigInt64ArrayConstructor,
   Int32ArrayConstructor,
   typedArrayLength,
@@ -51,7 +52,7 @@ export function createSupervisedWaitImports(
   if (typedArrayBuffer(cells) === wasmMemoryBuffer(memory))
     throw new TypeError("wait registration must not be guest-writable");
   if (
-    !Number.isInteger(lastGeneration) ||
+    !numberIsInteger(lastGeneration) ||
     lastGeneration < 0 ||
     lastGeneration > MAX_WAIT_GENERATION
   )
