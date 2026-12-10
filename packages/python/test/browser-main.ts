@@ -7,7 +7,11 @@ Reflect.set(
   "pythonPackageResult",
   (async () => {
     const runtime = createRuntime({
-      workers: { fs: "/waffle-dist/browser/fs-worker.js" },
+      workers: {
+        fs: "/waffle-dist/browser/fs-worker.js",
+        notification: "/waffle-dist/browser/notification-worker.js",
+        processOwner: "/waffle-dist/browser/process-owner-worker.js",
+      },
       filesystem: { storage: "memory" },
     });
     try {

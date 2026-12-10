@@ -35,7 +35,9 @@
     "test:composition": "node --test scripts/test-waffle-source.ts scripts/test-stage-assets.ts",
     "prepack": "bun ../../tools/waffle-family-metadata.ts --package . && node ../../tools/program-package.ts check",
     "prepare:package": "node scripts/stage-assets.ts",
-    "test:browser": "bun test/browser.ts"
+    "test:browser": "bun test/browser.ts",
+    "test:network": "bun test/network.ts",
+    "test:network:browser": "bun test/network-browser.ts"
   },
   "devDependencies": {
     "@types/bun": "^1.4.3",
