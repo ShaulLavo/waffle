@@ -159,7 +159,6 @@ function reopenInode(
   const { base, inheriting } = grant;
   const stat = fs.stat(sourceHandle);
   if (stat.kind === NodeKinds.SOCKET) return -60;
-  if (deniesAccess(fs, sourceHandle, base)) return -2;
   if (oflags & O_DIRECTORY) return -54;
   // The filesystem's open empties only a regular file, as Linux ignores O_TRUNC on a device or FIFO.
   const truncate = (oflags & O_TRUNC) !== 0;
@@ -180,7 +179,11 @@ function reopenInode(
   }
 }
 
-/** A new open description owns its flags, offset and one inode reference. */
+/**
+ * A new open description owns its flags, offset and one inode reference. The filesystem's open
+ * decides access, as Linux's `may_open` does: the caller's identity, the inode's mode and a
+ * read-only mount.
+ */
 export function openInode(
   table: DescriptorTable,
   fs: FileSystem,
@@ -190,12 +193,9 @@ export function openInode(
   fdflags: number,
   grant: WasiGrantRequest,
   stat: FileStat = fs.stat(handle),
-  opened = false,
 ): number {
   const { base, inheriting } = grant;
   if (stat.kind === NodeKinds.SOCKET) return -60;
-  // A filesystem create already decided access, including the creator's right to any new mode.
-  if (!opened && deniesAccess(fs, handle, base)) return -2;
   if (oflags & O_DIRECTORY && kind !== NodeKinds.DIRECTORY) return -54;
   // The filesystem's open empties only a regular file, as Linux ignores O_TRUNC on a device or FIFO.
   const truncate = (oflags & O_TRUNC) !== 0;
@@ -206,15 +206,6 @@ export function openInode(
       ? ({ kind, handle: owned } as const)
       : { kind, handle: owned, append: (fdflags & FDFLAG_APPEND) !== 0, fdflags };
   return table.open(resource, base, inheriting, () => releaseOriginOfd(fs, resource));
-}
-
-/** Whether the inode's permission bits refuse the access `base` asks for. */
-function deniesAccess(fs: FileSystem, handle: number, base: bigint): boolean {
-  const access = (base & READ ? 4 : 0) | (base & WRITE ? 2 : 0);
-  const permissions = fs.permissions?.(handle);
-  return (
-    permissions !== undefined && (permissions.accessSupported & access & ~permissions.access) !== 0
-  );
 }
 
 /** These names are process-local WASI paths, never entries in the shared filesystem. */
