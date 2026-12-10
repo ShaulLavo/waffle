@@ -9,7 +9,7 @@ import {
   FD_RIGHT_STAT,
   MAX_OPEN_FDS_PER_PROCESS,
 } from "../vfs/kernel/ofd.js";
-import type { KernelProcessTable } from "../vfs/kernel/process-table.js";
+import type { FsContextTable } from "../vfs/kernel/process-table.js";
 import { LaneKernel } from "../proc/owner/kernel-lane.js";
 import {
   AuthorityOpcode,
@@ -62,7 +62,7 @@ async function kernel() {
   });
   expect(init.ok).toBe(true);
   cleanup.push(() => host.handleRequest({ id: 0, type: "dispose" }));
-  const table = Reflect.get(host, "processTable") as KernelProcessTable;
+  const table = Reflect.get(host, "processTable") as FsContextTable;
   const engine = Reflect.get(host, "engine") as VfsEngine;
   table.createProcess({ context: PARENT, caller: CALLER });
   const open = async (path: string, rights?: bigint): Promise<number> => {

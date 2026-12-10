@@ -1,4 +1,9 @@
-import { GraphicsMessage, type GraphicsOpen } from "./protocol.js";
+import {
+  GraphicsMessage,
+  OPEN_CONTROL_BYTES,
+  RECORD_RING_HEADER_BYTES,
+  type GraphicsOpen,
+} from "./protocol.js";
 import {
   sharedArrayBufferByteLength,
   SharedArrayBufferConstructor,
@@ -29,11 +34,11 @@ export function validGraphicsOpen(
     Number.isSafeInteger(data.id) &&
     Number(data.id) > 0 &&
     "control" in data &&
-    fixedBuffer(data.control, 64) &&
+    fixedBuffer(data.control, OPEN_CONTROL_BYTES) &&
     "commands" in data &&
-    fixedBuffer(data.commands, commandBytes + 64) &&
+    fixedBuffer(data.commands, commandBytes + RECORD_RING_HEADER_BYTES) &&
     "replies" in data &&
-    fixedBuffer(data.replies, completionBytes + 64) &&
+    fixedBuffer(data.replies, completionBytes + RECORD_RING_HEADER_BYTES) &&
     "arena" in data &&
     fixedBuffer(data.arena, gpuPayloadLayout.byteLength) &&
     data.control !== data.commands &&
