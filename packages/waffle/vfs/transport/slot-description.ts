@@ -24,7 +24,7 @@ import {
   ReplyFlagBit,
   VfsOpcode,
 } from "./lane-layout.js";
-import { encodePipeRings } from "./pipe-ring-wire.js";
+import { encodeCursorId, encodePipeRings } from "./pipe-ring-wire.js";
 
 /**
  * Fixed head of a slot description, the payload of `DESCRIBE_SLOT`, `NARROW_GRANT`, `DUP` and
@@ -383,6 +383,8 @@ export interface EndpointInstallRequest {
   readonly targetFd?: number;
   /** A pipe end's ring, which the kernel then holds for the lane (`relay` in the reply). */
   readonly ring?: PipeRing;
+  /** A synthetic file's published shared cursor (`relay` in the reply). */
+  readonly cursor?: string;
 }
 
 /** Install a pipe-end, terminal or device slot and describe it. */
@@ -404,9 +406,15 @@ export function installEndpointSlot(
     arg0,
     BigInt.asUintN(64, request.grant.base),
     BigInt.asUintN(64, request.grant.inheriting),
-    request.ring === undefined ? undefined : encodePipeRings([request.ring]),
+    installPayload(request),
   );
   return decodeSlotReply(Number(reply.res), reply);
+}
+
+/** The `INSTALL_ENDPOINT` payload: a pipe end's ring or a synthetic file's cursor, if any. */
+function installPayload(request: EndpointInstallRequest): Uint8Array | undefined {
+  if (request.ring !== undefined) return encodePipeRings([request.ring]);
+  return request.cursor === undefined ? undefined : encodeCursorId(request.cursor);
 }
 
 /** Install both ends of a new pipe (`INSTALL_PIPE`) and describe them, read end first. */

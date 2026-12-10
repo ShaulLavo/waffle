@@ -151,7 +151,7 @@ for (const activation of ["lazy", "activated"] as const) {
       table,
       registry: new ExecutableRegistry(),
       filesystem: {
-        servePipeRings: () => Promise.resolve(),
+        serveKernelEndpoints: () => Promise.resolve(),
         connect() {
           throw new Error("unused");
         },

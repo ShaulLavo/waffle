@@ -253,7 +253,7 @@ export const KernelRequestType = objectFreeze({
   MOUNT_REMOVE: "mountRemove",
   VIEW_PORT: "viewPort",
   END_PARKED_WAITS: "endParkedWaits",
-  SERVE_PIPE_RINGS: "servePipeRings",
+  SERVE_KERNEL_ENDPOINTS: "serveKernelEndpoints",
   DISPOSE: "dispose",
 } as const);
 
@@ -261,7 +261,7 @@ export type KernelWorkerRequest =
   | {
       /** The page serves the pipes it attached: lanes may hand the kernel their rings from now. */
       readonly id: number;
-      readonly type: typeof KernelRequestType.SERVE_PIPE_RINGS;
+      readonly type: typeof KernelRequestType.SERVE_KERNEL_ENDPOINTS;
     }
   | {
       readonly id: number;
@@ -782,6 +782,31 @@ interface HostPipeRingFaultNotification {
   readonly message: string;
 }
 
+/** The notifications the kernel sends the page about the synthetic-file cursors it relays. */
+export const CursorEventType = objectFreeze({
+  REQUEST: "cursor-request",
+  RELEASED: "cursor-released",
+} as const);
+type CursorEventType = (typeof CursorEventType)[keyof typeof CursorEventType];
+
+/**
+ * The kernel needs cursor `cursor`'s cell to relay an operation on a synthetic file. The page
+ * answers the cell on `reply` once a lane has posted it, or `undefined` once nothing will.
+ */
+interface HostCursorRequestNotification {
+  readonly type: typeof CursorEventType.REQUEST;
+  readonly cursor: string;
+  /** The fs context that installed the description, whose lane posted the cell. */
+  readonly installer: number;
+  readonly reply: MessagePort;
+}
+
+/** The description that installed cursor `cursor` is gone: the page drops the cell. */
+interface HostCursorReleasedNotification {
+  readonly type: typeof CursorEventType.RELEASED;
+  readonly cursor: string;
+}
+
 /** Watch notification for a lane parked on `directory.wake` with `WORD_WATCH_KICK_ARMED`. */
 interface HostWatchWakeNotification {
   readonly type: "watch-wake";
@@ -800,6 +825,8 @@ export type KernelWorkerNotification =
   | HostPipeRingRequestNotification
   | HostPipeRingReleasedNotification
   | HostPipeRingFaultNotification
+  | HostCursorRequestNotification
+  | HostCursorReleasedNotification
   | HostWatchWakeNotification;
 
 /** A notification about the pipe rings the kernel holds. */
@@ -809,6 +836,15 @@ const PIPE_RING_EVENT_TYPES: ReadonlySet<string> = new Set(Object.values(PipeRin
 
 export function isPipeRingEvent(data: KernelWorkerNotification): data is PipeRingEvent {
   return PIPE_RING_EVENT_TYPES.has(data.type);
+}
+
+/** A notification about the synthetic-file cursors the kernel relays. */
+export type CursorEvent = Extract<KernelWorkerNotification, { readonly type: CursorEventType }>;
+
+const CURSOR_EVENT_TYPES: ReadonlySet<string> = new Set(Object.values(CursorEventType));
+
+export function isCursorEvent(data: KernelWorkerNotification): data is CursorEvent {
+  return CURSOR_EVENT_TYPES.has(data.type);
 }
 
 /** Posts one notification to the page, moving `transfer` with it. */

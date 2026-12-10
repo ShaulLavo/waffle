@@ -41,7 +41,7 @@ function fixture(budgetBytes: number) {
     registry: new ExecutableRegistry(),
     memoryGroups: { maximumPages: 2 },
     filesystem: {
-      servePipeRings: () => Promise.resolve(),
+      serveKernelEndpoints: () => Promise.resolve(),
       connect() {
         throw new Error("No filesystem connection is used before launch");
       },

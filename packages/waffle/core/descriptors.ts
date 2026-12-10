@@ -14,7 +14,13 @@ import {
   mapSize,
   mapForEach,
 } from "../proc/intrinsics/core.ts";
-import { DeviceEndpoint, type DeviceEndpointValue, SlotKind } from "./slot-kind.js";
+import {
+  DeviceEndpoint,
+  type DeviceEndpointValue,
+  deviceEndpointId,
+  deviceKindOf,
+  SlotKind,
+} from "./slot-kind.js";
 import { type SlotMaterializer, unmappableEndpoint } from "./descriptor-adopt.js";
 import {
   FilesystemError,
@@ -116,9 +122,13 @@ export interface Stream {
 
 export { DeviceEndpoint };
 
-/** The endpoint slot of a device kind. */
-export function deviceEndpoint(device: DeviceEndpointValue): KernelEndpoint {
-  return { slotKind: SlotKind.DEVICE, endpointId: device, secondary: false };
+/** The endpoint slot of a device kind and, for kinds with several, its unit. */
+export function deviceEndpoint(device: DeviceEndpointValue, unit = 0): KernelEndpoint {
+  return {
+    slotKind: SlotKind.DEVICE,
+    endpointId: deviceEndpointId(device, unit),
+    secondary: false,
+  };
 }
 
 /** Host streams are callbacks in the realm that made them; the kernel marks their slots relay. */
@@ -225,6 +235,7 @@ export class DescriptorTable {
   /** Numbers no allocation takes: the guest's host-call descriptor. */
   readonly #reserved = new MapConstructor<number, true>();
   readonly #materializers = new MapConstructor<number, SlotMaterializer>();
+  readonly #deviceMaterializers = new MapConstructor<number, SlotMaterializer>();
   readonly #tableId = nextTableId++;
   readonly #forkStack: ForkTableSnapshot[] = [];
   #control?: DescriptorControl;
@@ -284,6 +295,10 @@ export class DescriptorTable {
   /** Build the stream of an adopted slot of kind `slotKind` (the fs kernel's `SlotKind`). */
   setSlotMaterializer(slotKind: number, materialize: SlotMaterializer): void {
     mapSet(this.#materializers, slotKind, materialize);
+  }
+  /** Build the stream of an adopted device slot of kind `deviceKind` (`DeviceEndpoint`). */
+  setDeviceMaterializer(deviceKind: DeviceEndpointValue, materialize: SlotMaterializer): void {
+    mapSet(this.#deviceMaterializers, deviceKind, materialize);
   }
   /**
    * Enter Phase 1 fork child mode after the fs kernel has rewritten the borrowed slot table in
@@ -741,7 +756,10 @@ export class DescriptorTable {
           : { kind: NodeKinds.FILE, handle, append: slot.append },
       );
     }
-    const materialize = mapGet(this.#materializers, slot.slotKind);
+    const materialize =
+      slot.slotKind === SlotKind.DEVICE
+        ? mapGet(this.#deviceMaterializers, deviceKindOf(slot.endpointId))
+        : mapGet(this.#materializers, slot.slotKind);
     return describeResource(materialize?.(slot) ?? unmappableEndpoint(slot.slotKind));
   }
   #ownHandleOf(source: Descriptor): FileHandle | undefined {

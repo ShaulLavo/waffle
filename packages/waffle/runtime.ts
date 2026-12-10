@@ -624,7 +624,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
           onWatchWake: (listener) => filesystem.onWatchWake(listener),
           onOwnerLost: (listener) => filesystem.onOwnerLost(listener),
           contextForLane: (laneId) => filesystem.contextForLane(laneId),
-          servePipeRings: (server) => filesystem.servePipeRings(server),
+          serveKernelEndpoints: (server) => filesystem.serveKernelEndpoints(server),
         },
         identities,
         registry: activeRegistry,

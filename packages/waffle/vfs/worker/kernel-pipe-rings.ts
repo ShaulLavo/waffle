@@ -1,7 +1,7 @@
-import { MessageChannelConstructor } from "../../proc/intrinsics/host.js";
 import type { PipeSharedHandle } from "../../proc/pipes.js";
 import type { PipeEndRetirement, PipeRingHooks } from "../kernel/pipe-ring-holds.js";
 import type { PipeRingRelay, PipeRingSource } from "./pipe-ring-relay.js";
+import { askPage } from "./page-request.js";
 import { PipeRingEventType, type KernelEventSink } from "./protocol.js";
 
 /**
@@ -62,15 +62,10 @@ export class KernelPipeRings implements PipeRingHooks {
   }
 
   private request(pipeId: string): Promise<PipeSharedHandle | undefined> {
-    const emit = this.emit();
-    if (!emit || !this.active()) return Promise.resolve(undefined);
-    const channel = new MessageChannelConstructor();
-    return new Promise((resolve) => {
-      channel.port1.onmessage = ({ data }: MessageEvent<PipeSharedHandle | undefined>) => {
-        channel.port1.close();
-        resolve(data);
-      };
-      emit({ type: PipeRingEventType.REQUEST, pipeId, reply: channel.port2 }, [channel.port2]);
-    });
+    return askPage(this.emit(), this.active(), (reply) => ({
+      type: PipeRingEventType.REQUEST,
+      pipeId,
+      reply,
+    }));
   }
 }

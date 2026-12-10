@@ -1,8 +1,19 @@
 import { allocateSharedControl } from "../memory/control.js";
 // Original browser adapter: bounded terminal output between process Workers and the page. It
 // gives host terminal destinations the flow control of a real TTY: a write waits for room or
-// reports the exact prefix it accepted, and each root holds at most one budget of bytes.
-import type { Readiness, Stream } from "../core/descriptors.js";
+// reports the exact prefix it accepted, and each root holds at most one budget of bytes. Every
+// record carries the next value of one word all of the root's images map, so the page delivers
+// a write that happened before another one first, whichever buffers they went to.
+import { markUnmappableEndpoint } from "../core/descriptor-adopt.js";
+import {
+  DeviceEndpoint,
+  deviceEndpoint,
+  type DescriptorTable,
+  type Readiness,
+  type Stream,
+} from "../core/descriptors.js";
+import { NodeKinds } from "../core/node-kinds.js";
+import { deviceUnitOf, runtimeTerminalOf, runtimeTerminalUnit } from "../core/slot-kind.js";
 import {
   atomicsAdd,
   atomicsCompareExchange,
@@ -17,7 +28,6 @@ import {
   setAdd,
   setDelete,
   setForEach,
-  setHas,
   sharedArrayBufferByteLength,
   typedArrayLength,
   typedArraySet,
@@ -31,7 +41,11 @@ const INTR = 27;
 const NOSYS = 52;
 const HEADER_WORDS = 8;
 const HEADER_BYTES = HEADER_WORDS * 4;
-const RECORD_BYTES = 4;
+/** A record's header: its length and target word, then its sequence word. */
+const RECORD_BYTES = 8;
+const SEQUENCE_OFFSET = 4;
+const ORDER_BYTES = 4;
+const ORDER_WORD = 0;
 const STDERR = 0x80000000;
 const DEFAULT_CAPACITY = 65536;
 // Signals publish on the process interrupt word, not this buffer's sequence.
@@ -44,6 +58,14 @@ const WAKE_STEP = 1;
 const H = { write: 0, read: 1, wake: 2, armed: 3, closed: 4, credit: 5, want: 6 } as const;
 /** Buffer bytes, headers included, one root's writers may hold accepted and undelivered. */
 const TERMINAL_OUTPUT_BUDGET = 65536;
+
+/** What a Worker maps to write its root's terminal output. */
+export interface TerminalOutputConnection {
+  /** The Worker's own buffer, which the page alone reads. */
+  readonly buffer: SharedArrayBuffer;
+  /** The root's order word: every image of the root maps it, and each record takes its next value. */
+  readonly order: SharedArrayBuffer;
+}
 
 /** Exact-count host terminal destination. It never drops bytes or reports more than accepted. */
 export interface RuntimeTerminalOutput {
@@ -104,14 +126,54 @@ function copyOut(ring: Uint8Array, index: number, length: number): Uint8Array {
   return result;
 }
 
-function header(target: 1 | 2, length: number): Uint8Array {
+function header(target: 1 | 2, length: number, sequence: number): Uint8Array {
   const word = (length | (target === 2 ? STDERR : 0)) >>> 0;
-  return new Uint8ArrayConstructor([
-    word & 255,
-    (word >>> 8) & 255,
-    (word >>> 16) & 255,
-    word >>> 24,
-  ]);
+  const bytes = new Uint8ArrayConstructor(RECORD_BYTES);
+  writeWord(bytes, 0, word);
+  writeWord(bytes, SEQUENCE_OFFSET, sequence);
+  return bytes;
+}
+
+function writeWord(bytes: Uint8Array, at: number, word: number): void {
+  bytes[at] = word & 255;
+  bytes[at + 1] = (word >>> 8) & 255;
+  bytes[at + 2] = (word >>> 16) & 255;
+  bytes[at + 3] = (word >>> 24) & 255;
+}
+
+/** The little-endian word at ring position `index`, read in place. */
+function ringWord(ring: Uint8Array, index: number): number {
+  const capacity = typedArrayLength(ring);
+  let word = 0;
+  for (let byte = 0; byte < ORDER_BYTES; byte++) {
+    word |= ring[((index + byte) >>> 0) % capacity]! << (byte * 8);
+  }
+  return word >>> 0;
+}
+
+/** Sequence `a` was taken before `b`: the order word wraps, so compare by signed distance. */
+function before(a: number, b: number): boolean {
+  return ((a - b) | 0) < 0;
+}
+
+/**
+ * Where a buffer's head record stands against the order word the pass read: taken before it, so
+ * delivered in order; taken after it, so held for a later pass; or farther after it than any
+ * honest record can be, so delivered at once in buffer order and never held.
+ */
+const HeadPlace = { ORDERED: 0, HELD: 1, STRAY: 2 } as const;
+type HeadPlace = (typeof HeadPlace)[keyof typeof HeadPlace];
+
+/** A buffer with a record to deliver in this pass, and its head record's sequence number. */
+interface Head {
+  readonly reader: TerminalOutputReader;
+  sequence: number;
+  stray: boolean;
+}
+
+/** A root's order word, which its budget and every image's writer map. */
+function createTerminalOrder(): SharedArrayBuffer {
+  return allocateSharedControl(ORDER_BYTES);
 }
 
 function totalLength(chunks: readonly Uint8Array[]): number {
@@ -144,7 +206,10 @@ function notify(state: Int32Array): void {
 /** Page side: allocate one Worker's buffer. The page alone reads it and grants its credit.
  * Positions are 32-bit counters, so the capacity is a power of two that keeps them consistent
  * when they wrap. */
-export function createTerminalOutput(capacity = DEFAULT_CAPACITY): TerminalOutputReader {
+export function createTerminalOutput(
+  capacity = DEFAULT_CAPACITY,
+  order: SharedArrayBuffer = createTerminalOrder(),
+): TerminalOutputReader {
   if (
     !Number.isSafeInteger(capacity) ||
     capacity <= RECORD_BYTES ||
@@ -154,7 +219,7 @@ export function createTerminalOutput(capacity = DEFAULT_CAPACITY): TerminalOutpu
     throw new RangeError("terminal output capacity must be a power of two above 4 bytes");
   const buffer = allocateSharedControl(HEADER_BYTES + capacity);
   atomicsStore(words(buffer), H.armed, Flag.Set);
-  return new TerminalOutputReader(buffer);
+  return new TerminalOutputReader(buffer, order);
 }
 
 export class TerminalOutputReader {
@@ -164,15 +229,18 @@ export class TerminalOutputReader {
   private draining = false;
   /** Credit handed to this writer and not yet returned by delivery, in buffer bytes. */
   granted = 0;
-  constructor(buffer: SharedArrayBuffer) {
+  constructor(
+    buffer: SharedArrayBuffer,
+    private readonly order: SharedArrayBuffer,
+  ) {
     this.state = words(buffer);
     this.ring = ringOf(buffer);
     this.shared = buffer;
   }
-  /** The Worker's shared buffer, until retire() moves its accepted bytes to page memory. */
-  get buffer(): SharedArrayBuffer {
+  /** What the Worker maps, until retire() moves its accepted bytes to page memory. */
+  get connection(): TerminalOutputConnection {
     if (!this.shared) throw new TypeError("terminal output was retired");
-    return this.shared;
+    return { buffer: this.shared, order: this.order };
   }
   get retired(): boolean {
     return !this.shared;
@@ -206,17 +274,19 @@ export class TerminalOutputReader {
     if (this.retired) return;
     this.granted -= atomicsExchange(this.state, H.credit, NO_CREDIT);
   }
+  /** The oldest buffered record's sequence number; read only while bytes are pending. */
+  headSequence(): number {
+    return ringWord(this.ring, atomicsLoad(this.state, H.read) + SEQUENCE_OFFSET);
+  }
   /**
-   * Offers buffered records in order. A short delivery keeps the rest buffered and returns
-   * "blocked"; drain again after the destination reports room. A drain requested from inside
-   * a delivery is part of the running pass: that delivery's returned count decides it.
+   * Offers the oldest buffered record. False when the destination took it short, or when this is
+   * a call from inside a delivery, which that delivery's returned count decides.
    */
-  drain(deliver: TerminalOutputDelivery): "idle" | "blocked" {
-    if (this.draining) return "blocked";
+  deliverNext(deliver: TerminalOutputDelivery): boolean {
+    if (this.draining) return false;
     this.draining = true;
     try {
-      while (this.pending()) if (!this.deliverRecord(deliver)) return "blocked";
-      return "idle";
+      return this.deliverRecord(deliver);
     } finally {
       this.draining = false;
     }
@@ -231,8 +301,7 @@ export class TerminalOutputReader {
   }
   private deliverRecord(deliver: TerminalOutputDelivery): boolean {
     const read = atomicsLoad(this.state, H.read);
-    const head = copyOut(this.ring, read, RECORD_BYTES);
-    const word = (head[0]! | (head[1]! << 8) | (head[2]! << 16) | (head[3]! << 24)) >>> 0;
+    const word = ringWord(this.ring, read);
     const target = word & STDERR ? 2 : 1;
     const length = word & ~STDERR;
     const data = copyOut(this.ring, read + RECORD_BYTES, length);
@@ -245,7 +314,11 @@ export class TerminalOutputReader {
     }
     if (!accepted) return false;
     // Rewrite the shortened record over delivered bytes, then release them to the writer.
-    copyIn(this.ring, read + accepted, header(target, length - accepted));
+    copyIn(
+      this.ring,
+      read + accepted,
+      header(target, length - accepted, ringWord(this.ring, read + SEQUENCE_OFFSET)),
+    );
     this.release(read, accepted);
     return false;
   }
@@ -281,11 +354,38 @@ export class TerminalOutputReader {
  * One root's terminal output: every writer under the root shares one budget, like the buffer
  * of a TTY. Accepted bytes belong to the root's destination, not to the writing process, so
  * they outlive it, and the total stays within the budget however many writers stop.
+ *
+ * The page delivers records in the order their writers took sequence numbers. It reads the order
+ * word first, then delivers the records published below it, oldest first. A record still missing
+ * then was being written, so it overlaps every record that took a number after its own, and may
+ * come after them: the page never waits on a writer, and an image that stopped mid-write leaves a
+ * gap it passes over. A write that returned before another began has published, so it comes first.
+ *
+ * Every record a writer holds unread was accepted within the budget, so an honest head record is
+ * never more than `budget / RECORD_BYTES` numbers after the word the pass read. A head farther after
+ * it was stamped by a Worker that forged its record or moved the shared word back: it is delivered
+ * at once in buffer order rather than held. A head before the word, by any distance, is delivered
+ * in order already, so moving the word forward holds nothing either. Moving it back by less than
+ * that holds the heads after it until the root's writers take that many numbers, which they may
+ * never do once the budget fills: one such move can stall the root's output for good. Only a Worker
+ * that can write the runtime's private order word can make it, which private authority rules out.
  */
 export class TerminalOutputBudget {
   readonly readers = new SetConstructor<TerminalOutputReader>();
   private servicing = false;
-  constructor(readonly budget = TERMINAL_OUTPUT_BUDGET) {}
+  private readonly order = createTerminalOrder();
+  private readonly orderWord = new Int32ArrayConstructor(this.order, 0, 1);
+  /** How far after the word an honest head record's number can be. */
+  private readonly window: number;
+  constructor(readonly budget = TERMINAL_OUTPUT_BUDGET) {
+    this.window = Math.floor(budget / RECORD_BYTES);
+  }
+  /** A new image's buffer under this root. */
+  open(capacity?: number): TerminalOutputReader {
+    const reader = createTerminalOutput(capacity, this.order);
+    setAdd(this.readers, reader);
+    return reader;
+  }
   /** Credit not yet granted to any writer. */
   available(): number {
     let granted = 0;
@@ -309,15 +409,12 @@ export class TerminalOutputBudget {
   service(deliver: TerminalOutputDelivery): void {
     if (this.servicing) return;
     this.servicing = true;
-    const blocked = new SetConstructor<TerminalOutputReader>();
     try {
       for (;;) {
-        setForEach(this.readers, (reader) => {
-          if (!setHas(blocked, reader) && reader.drain(deliver) === "blocked")
-            setAdd(blocked, reader);
-        });
+        // Nothing may overtake a record the destination took short: wait for outputDrained.
+        const blocked = this.deliverInOrder(deliver);
         this.distribute();
-        if (!this.parkAll(blocked)) return;
+        if (blocked || !this.parkAll()) return;
       }
     } finally {
       this.servicing = false;
@@ -326,14 +423,56 @@ export class TerminalOutputBudget {
       });
     }
   }
-  /** True when an unblocked writer has bytes, or wants credit that is now free. */
-  private parkAll(blocked: Set<TerminalOutputReader>): boolean {
+  /**
+   * Delivers the records published below the order word, oldest first. True when blocked. The
+   * buffers' heads are read once per pass; after a delivery only that buffer's head is read again.
+   */
+  private deliverInOrder(deliver: TerminalOutputDelivery): boolean {
+    const bound = atomicsLoad(this.orderWord, ORDER_WORD);
+    const heads: Head[] = [];
+    setForEach(this.readers, (reader) => {
+      const head: Head = { reader, sequence: 0, stray: false };
+      if (this.refresh(head, bound)) heads[heads.length] = head;
+    });
+    for (;;) {
+      const index = oldestHead(heads);
+      if (index < 0) return false;
+      const head = heads[index]!;
+      if (!head.reader.deliverNext(deliver)) return true;
+      if (!this.refresh(head, bound)) heads.splice(index, 1);
+    }
+  }
+  /** Reads `head`'s buffer's head record. False when it has none to deliver in this pass. */
+  private refresh(head: Head, bound: number): boolean {
+    if (!head.reader.pending()) return false;
+    head.sequence = head.reader.headSequence();
+    const place = this.place(head.sequence, bound);
+    head.stray = place === HeadPlace.STRAY;
+    return place !== HeadPlace.HELD;
+  }
+  private place(sequence: number, bound: number): HeadPlace {
+    const distance = (sequence - bound) | 0;
+    if (distance < 0) return HeadPlace.ORDERED;
+    return distance < this.window ? HeadPlace.HELD : HeadPlace.STRAY;
+  }
+  /** True when a writer has bytes, or wants credit that is now free. */
+  private parkAll(): boolean {
     let again = false;
     setForEach(this.readers, (reader) => {
-      if (setHas(blocked, reader) || reader.park()) return;
-      if (reader.pending() || (reader.wants() && this.available() > RECORD_BYTES)) again = true;
+      if (reader.park()) return;
+      if (this.deliverable(reader) || (reader.wants() && this.available() > RECORD_BYTES))
+        again = true;
     });
     return again;
+  }
+  /**
+   * The reader's head record took its number before now, or is a stray. Every published record
+   * did; one a Worker stamped with a number not yet taken waits, so the pass never spins on it.
+   */
+  private deliverable(reader: TerminalOutputReader): boolean {
+    if (!reader.pending()) return false;
+    const bound = atomicsLoad(this.orderWord, ORDER_WORD);
+    return this.place(reader.headSequence(), bound) !== HeadPlace.HELD;
   }
   private distribute(): void {
     const wanting: TerminalOutputReader[] = [];
@@ -355,15 +494,28 @@ export class TerminalOutputBudget {
   }
 }
 
+/** The head to deliver next: the first stray in buffer order, else the smallest number. */
+function oldestHead(heads: readonly Head[]): number {
+  let oldest = -1;
+  for (let index = 0; index < heads.length; index++) {
+    const head = heads[index]!;
+    if (head.stray) return index;
+    if (oldest < 0 || before(head.sequence, heads[oldest]!.sequence)) oldest = index;
+  }
+  return oldest;
+}
+
 /** Worker side: blocking and immediate writes into a page-drained buffer. */
 export function attachTerminalOutput(
-  buffer: SharedArrayBuffer,
+  connection: TerminalOutputConnection,
   options: TerminalOutputWriterOptions,
 ): TerminalOutputWriter {
+  const { buffer } = connection;
   const state = words(buffer),
     ring = ringOf(buffer),
     capacity = typedArrayLength(ring),
-    notification = new Int32ArrayConstructor(buffer, H.wake * 4, 1);
+    notification = new Int32ArrayConstructor(buffer, H.wake * 4, 1),
+    order = new Int32ArrayConstructor(connection.order, 0, 1);
   const free = () => capacity - ((atomicsLoad(state, H.write) - atomicsLoad(state, H.read)) >>> 0);
   const closed = () => atomicsLoad(state, H.closed) !== Flag.Clear;
   const requestCredit = () => {
@@ -393,7 +545,7 @@ export function attachTerminalOutput(
     const count = reserve(total);
     if (!count) return -AGAIN;
     const start = atomicsLoad(state, H.write);
-    copyIn(ring, start, header(target, count));
+    copyIn(ring, start, header(target, count, atomicsAdd(order, ORDER_WORD, 1)));
     let at = start + RECORD_BYTES,
       left = count;
     for (let index = 0; index < chunks.length && left; index++) {
@@ -463,8 +615,12 @@ export function deliveredTerminalOutput(deliver: TerminalOutputDelivery): Runtim
   };
 }
 
-/** A host terminal description. Without `output`, writes fail with NOSYS. */
-/** A host destination. `kind: "pipe"` presents it to the guest as a pipe rather than a TTY. */
+/**
+ * A host destination: the page's stdio for the process's root, `target`. `kind: "pipe"` presents
+ * it to the guest as a pipe rather than a TTY. Without `output`, writes fail with NOSYS. Its kernel
+ * slot names the destination (`runtimeTerminalUnit`), so another lane of the process reaches the
+ * same destination through its own output (`installRuntimeTerminals`).
+ */
 export function hostTerminalStream(
   target: 0 | 1 | 2,
   output: RuntimeTerminalOutput | undefined,
@@ -486,6 +642,10 @@ export function hostTerminalStream(
   };
   return {
     kind,
+    kernelEndpoint: deviceEndpoint(
+      DeviceEndpoint.HOST_STREAM,
+      runtimeTerminalUnit(target, kind === NodeKinds.PIPE),
+    ),
     read,
     tryRead: read,
     write: (chunks) => send(true, chunks),
@@ -496,4 +656,25 @@ export function hostTerminalStream(
     },
     ...(output?.notification ? { notification: output.notification } : {}),
   };
+}
+
+/**
+ * Install the host-stream materializer of a lane in its own realm (a thread's Worker): a runtime
+ * terminal another lane of the process installed is the same page destination here, written
+ * through this lane's own `output`, which the page delivers to the root's destination as it does
+ * the installing lane's. Exec and spawn cannot carry it from here. A host stream with no
+ * destination (an embedder's `WorkerExecutor.stdio`, or `Wasi`'s callback terminal) is a callback
+ * in the realm that made it: it stays unmappable, and every transfer fails `ENOTSUP`.
+ */
+export function installRuntimeTerminals(
+  table: DescriptorTable,
+  output: RuntimeTerminalOutput | undefined,
+  checkActive?: () => void,
+): void {
+  table.setDeviceMaterializer(DeviceEndpoint.HOST_STREAM, (slot) => {
+    const terminal = runtimeTerminalOf(deviceUnitOf(slot.endpointId));
+    if (!terminal) return undefined;
+    const kind = terminal.pipe ? NodeKinds.PIPE : NodeKinds.TERMINAL;
+    return markUnmappableEndpoint(hostTerminalStream(terminal.target, output, checkActive, kind));
+  });
 }

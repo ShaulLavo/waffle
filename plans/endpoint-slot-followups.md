@@ -43,7 +43,16 @@ Pipe ends are relayed. A lane that installs a pipe end hands the kernel the ring
 another lane of the process reaches the end with `ENDPOINT_IO`, which the kernel serves from a
 mapping of the pipe it asks the page for, and the process's last close of the end releases the
 reference from whichever lane closes it (`vfs/kernel/pipe-ring-holds.ts`,
-`vfs/worker/pipe-ring-relay.ts`, `core/relayed-pipe.ts`).
+`vfs/worker/pipe-ring-relay.ts`, `core/relay/pipe.ts`).
+
+Synthetic `/etc` files and the root's page terminal destinations are relayed too. A synthetic
+file's slot names the file as its device unit and carries the id of the offset cell its opener
+posted to the page; another lane builds the text itself and reads, seeks and tells through
+`ENDPOINT_IO`, which the kernel runs on the cell (`core/relay/synthetic.ts`,
+`vfs/worker/cursor-relay.ts`, `browser/process-broker/served-cursors.ts`). A runtime terminal's
+slot names its destination, and another lane writes it through its own terminal output buffer
+(`installRuntimeTerminals` in `browser/terminal-output.ts`). The default launcher's stdin is a
+named destination too, read as end of file.
 
 The thread launch waits for this item. A thread on its own lane adopts the main lane's stdio, so
 until the rest lands, every exact spawn or exec from a non-main thread that carries a sibling's
@@ -55,18 +64,17 @@ pipe, terminal or host stream fails `ENOTSUP`. What remains:
   fork child's cloned pipe slots hold no ring either: the successor and the child install no
   endpoint, so the kernel cannot relay those ends to their other lanes. Exporting by slot gives the
   child or successor the ring it installs.
-- Terminal endpoints, host streams and `SYNTHETIC_FILE` device slots still adopt as unmappable
-  streams, and their I/O fails `ENOTSUP`. A terminal endpoint is served by the process owner, so a
-  lane can build it over its own owner transport; a web-terminal host stream writes the root's
-  terminal output buffer, which every image maps; a synthetic `/etc` file can be built from the
-  page's table. After that, only streams an embedder passes as a Worker's stdio
-  (`WorkerExecutor.stdio`) and the default callback terminal without an output buffer stay
-  `ENOTSUP`; the default launcher uses neither.
-- No launcher calls `installRelayedPipes` yet, since every process still runs one lane. The thread
-  launch calls it on each sibling lane's descriptor table, with the process directory's wake word
-  and the guest's own stop check and signal probe, so a relayed wait parks and interrupts as a
-  local one does. A relayed end of a pipe from another root rechecks every 10 ms, since its ring
-  notifies a word the lane cannot map.
+- Terminal endpoints still adopt as unmappable streams, and their I/O fails `ENOTSUP`. A terminal
+  endpoint is served by the process owner, so a lane can build it over its own image's owner
+  request area, with the controller's holds keyed per process and the last close released once,
+  as pipe rings are. Streams an embedder passes as a Worker's stdio (`WorkerExecutor.stdio`) and
+  the `Wasi` callback terminal stay `ENOTSUP` for good; the default launcher uses neither.
+- No launcher calls `installRelayedEndpoints` or `installRuntimeTerminals` yet, since every process
+  still runs one lane. The thread launch calls both on each sibling lane's descriptor table: the
+  first with the process directory's wake word and the guest's own stop check and signal probe, so
+  a relayed wait parks and interrupts as a local one does, and the second with the lane's own
+  terminal output buffer. A relayed end of a pipe from another root rechecks every 10 ms, since its
+  ring notifies a word the lane cannot map.
 - A lane releases a ring reference itself after it claims the `RELEASE_HERE` reply of its close.
   A thread Worker terminated between that claim and the release leaks the reference until its pid
   is revoked, which for a threaded exec is the successor's lifetime. The thread launch's teardown
