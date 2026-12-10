@@ -336,7 +336,7 @@ test("an empty cwd resolves against the sender's filesystem context, not its tas
   }
 });
 
-test("an empty cwd is unsupported when the broker knows no filesystem context", async () => {
+test("a relative path with an empty cwd is unsupported when the broker knows no filesystem context", async () => {
   const f = createFixture();
   try {
     const ticket = f.client.requestExecAccess(f.client.pid, "./guest", "");
@@ -344,6 +344,18 @@ test("an empty cwd is unsupported when the broker knows no filesystem context", 
     expect(ticket.poll()).toBe(-ProcessErrno.NOTSUP);
     expect(f.contextLookups).toEqual([]);
     expect(f.startedCount()).toBe(0);
+  } finally {
+    f.close();
+  }
+});
+
+test("an absolute path with an empty cwd needs no filesystem context", async () => {
+  const f = createFixture();
+  try {
+    const ticket = f.client.requestExecAccess(f.client.pid, "/bin/guest", "");
+    await f.deliver();
+    expect(ticket.poll()).toBe(0);
+    expect(f.contextLookups).toEqual([]);
   } finally {
     f.close();
   }

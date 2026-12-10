@@ -104,8 +104,8 @@ export interface WorkerProcessBrokerOptions {
   retireRejected?(transport: WorkerProcessTransport): Promise<void> | undefined;
   canExec?(transport: WorkerProcessTransport): boolean;
   /**
-   * The filesystem context key `transport`'s process runs in, which an exec-access query with an
-   * empty cwd resolves against. Without it such a query is unsupported.
+   * The filesystem context key `transport`'s process runs in, which an exec-access query for a
+   * relative path with an empty cwd resolves against. Without it such a query is unsupported.
    */
   filesystemContextKey?(transport: WorkerProcessTransport): number | undefined;
   /**

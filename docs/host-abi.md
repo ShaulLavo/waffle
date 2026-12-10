@@ -494,7 +494,11 @@ replacement, or disposal.
 
 In-process synchronous hosts with a non-VFS standalone `ExecutableRegistry` evaluate
 `exec_access` synchronously via `execAccessSync`; in-process JavaScript embedders query
-`ProcessSupervisor.execAccess(pid, path, cwd)`. An unmigrated single-thread in-process Wasm
+`ProcessSupervisor.execAccess(pid, path, cwd)`. A relative `path` with an empty `cwd` resolves
+against the caller's filesystem context, which the process table does not know: the embedder
+passes it as the `filesystemContextKey` option (for a `WorkerProcessBroker`, its
+`filesystemContextKey(transport)` option), and without it such a query returns `-ENOTSUP` (`-58`).
+Absolute paths need no context. An unmigrated single-thread in-process Wasm
 guest running against an async VFS receives `-ENOTSUP` (`-58`); migrate such guests onto a
 Worker host (`WorkerProcessClient` + `WorkerProcessBroker` / `BrowserProcessBroker`). Poll
 subscription kind 5 is retired and returns `-EINVAL` (`-28`).

@@ -2,6 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { Errno } from "../vfs/errno.js";
 import { slotTableByteLength } from "../vfs/kernel/index.js";
 import { NO_TASK, type TaskBinding } from "../vfs/kernel/task-binding.js";
+import { VfsLockManager } from "../vfs/locks.js";
 import { callersEqual } from "../vfs/transport/dispatcher-state.js";
 import { VfsGuestClient } from "../vfs/transport/index.js";
 import { ROOT_CALLER, type CallerContext } from "../vfs/types.js";
@@ -26,8 +27,8 @@ const caller = (context: number): CallerContext => ({
 const decoder = new TextDecoder();
 const RANGE = { style: "posix", type: "exclusive", length: 8n } as const;
 
-async function kernelEnv(): Promise<KernelEnv> {
-  const env = await createKernelEnv();
+async function kernelEnv(options?: Parameters<typeof createKernelEnv>[0]): Promise<KernelEnv> {
+  const env = await createKernelEnv(options);
   envs.push(env);
   return env;
 }
@@ -183,19 +184,9 @@ test("F_GETLK names the owning task for parent, fork child and embedder locks", 
   expect(await lockPid(observer.client, observerFd, 16n)).toBe(0);
 });
 
-/** Wait until `count` lock requests are parked in the engine's lock manager. */
-async function parkedLockWaiters(env: KernelEnv, count: number): Promise<void> {
-  const inodes = Reflect.get(env.engine.locks, "inodes") as ReadonlyMap<
-    string,
-    { readonly waiters: readonly unknown[] }
-  >;
-  const parked = () =>
-    Array.from(inodes.values()).reduce((n, state) => n + state.waiters.length, 0);
-  while (parked() < count) await Bun.sleep(1);
-}
-
 test("a flock waiter belongs to its context's task, so another task's exit never cancels it", async () => {
-  const env = await kernelEnv();
+  const parked = Promise.withResolvers<void>();
+  const env = await kernelEnv({ locks: new VfsLockManager({ onWaiterParked: parked.resolve }) });
   const holder = guest(env, 70, { taskPid: 41, parentTaskPid: 1 });
   const waiter = guest(env, 71, { taskPid: 42, parentTaskPid: 1 });
   // This task's pid is the waiter's context number.
@@ -204,7 +195,7 @@ test("a flock waiter belongs to its context's task, so another task's exit never
   const waiterFd = await waiter.client.open("/flock", { access: "readwrite" });
   await holder.client.flock(holderFd, "exclusive");
   const waiting = waiter.client.flock(waiterFd, "exclusive");
-  await parkedLockWaiters(env, 1);
+  await parked.promise;
 
   await env.processTable.exitProcess(72);
   await holder.client.flock(holderFd, "unlock");

@@ -10,6 +10,8 @@ export interface LockManagerOptions {
   readonly maxFlocks?: number;
   readonly maxRangeLocks?: number;
   readonly maxWaiters?: number;
+  /** Called each time a blocked request starts waiting, after it is queued. */
+  readonly onWaiterParked?: () => void;
 }
 
 export interface LockIdentity {
@@ -119,6 +121,7 @@ export class VfsLockManager {
   private readonly maxFlocks: number;
   private readonly maxRangeLocks: number;
   private readonly maxWaiters: number;
+  private readonly onWaiterParked: (() => void) | undefined;
   private flockCount = 0;
   private rangeCount = 0;
   private waiterCount = 0;
@@ -128,6 +131,7 @@ export class VfsLockManager {
     this.maxFlocks = options.maxFlocks ?? DEFAULT_MAX_FLOCKS;
     this.maxRangeLocks = options.maxRangeLocks ?? DEFAULT_MAX_RANGE_LOCKS;
     this.maxWaiters = options.maxWaiters ?? DEFAULT_MAX_WAITERS;
+    this.onWaiterParked = options.onWaiterParked;
   }
 
   /** Query conflicting record lock (F_GETLK). Returns undefined when lock would succeed. */
@@ -469,6 +473,7 @@ export class VfsLockManager {
       );
       state.waiters.push(waiter);
       this.waiterCount++;
+      this.onWaiterParked?.();
     });
   }
 
