@@ -2369,7 +2369,7 @@ jobs:
   browser-parallel:
     name: Browser (Chromium and Firefox)
     needs: artifacts
-    # Playwright 1.64.1 browsers are proven on Ubuntu 24.04; move the pin deliberately with a green run.
+    # Playwright 1.65.2 browsers are proven on Ubuntu 24.04; move the pin deliberately with a green run.
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.artifacts.outputs.browser_or_git == 'true'
@@ -2541,7 +2541,7 @@ jobs:
   browser-webkit:
     name: Browser (WebKit, reporter and libc)
     needs: artifacts
-    # Playwright 1.64.1 browsers are proven on Ubuntu 24.04; move the pin deliberately with a green run.
+    # Playwright 1.65.2 browsers are proven on Ubuntu 24.04; move the pin deliberately with a green run.
     runs-on: ubuntu-24.04
     # Runner-pool cost guard; storage has case/phase hang guards.
     timeout-minutes: 45
