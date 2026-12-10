@@ -204,7 +204,7 @@ test("SLOT_WORDS=5 publishes SLOT_INCARNATION and guards same-OFD dup2 replaceme
     new SharedArrayBuffer(slotTableByteLength(MAX_OPEN_FDS_PER_PROCESS)),
   );
   const pinWords = new Int32Array(new SharedArrayBuffer(16));
-  const table = new ProcessFdTable(100, undefined, { slotTable: slots });
+  const table = new ProcessFdTable(undefined, { lockOwnerPid: 100, slotTable: slots });
 
   const ofd = new CanonicalOfd({ kind: "socket-end", endpointId: 77, datagram: false });
   const origFd = table.install(ofd, { rights: ALL_SOCKET_KERNEL_RIGHTS });
@@ -842,8 +842,8 @@ test("real-lane spawn, action-bearing posix_spawn (STAGE_CONTEXT tag=socket), Ex
 
       // 3a. Action-bearing posix_spawn (STAGE_CONTEXT): dup2 socket onto fd 9, drop CLOEXEC sockCloexec!
       const staged = await kernelLane.stageContext({
-        parentPid: parentIdentity.pid,
-        childPid: sharedFs.createIdentity().pid,
+        parentContext: parentIdentity.pid,
+        childContext: sharedFs.createIdentity().pid,
         dropCloexec: true,
         actions: [{ kind: "dup2", oldFd: sockKeep!.fd, newFd: 9 }],
       });
@@ -1470,6 +1470,7 @@ test("I2/I3: spawnFds and ExecStaging atomically refuse sockets substituted afte
         parentIdentity.pid,
         okChildPid,
         [s1!.fd],
+        { taskPid: okChildPid, parentTaskPid: 0 },
         [s1!.slotIncarnation],
       );
       expect(clonedOk).toEqual([0]);

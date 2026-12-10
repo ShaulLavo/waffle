@@ -58,7 +58,7 @@ async function kernel() {
   cleanup.push(() => host.handleRequest({ id: 0, type: "dispose" }));
   const table = Reflect.get(host, "processTable") as KernelProcessTable;
   const engine = Reflect.get(host, "engine") as VfsEngine;
-  table.createProcess({ pid: PARENT, caller: CALLER });
+  table.createProcess({ context: PARENT, caller: CALLER });
   const open = async (path: string, rights?: bigint): Promise<number> => {
     const file = await engine.openPath(
       encodeBytePath(path),
@@ -100,8 +100,8 @@ test("spawnFds clones listed fds in order into a staged record pending under the
   const second = await k.open("/b");
   const response = await k.call({
     type: "spawnFds",
-    parentPid: PARENT,
-    childPid: CHILD,
+    sourceContext: PARENT,
+    childContext: CHILD,
     fds: [second, first],
   });
   expect(response).toMatchObject({ ok: true, result: [0, 1] });
@@ -112,7 +112,9 @@ test("spawnFds clones listed fds in order into a staged record pending under the
   expect(parent.fds.require(first).ofd.refCount).toBe(2);
   expect(child.staged).toBe(true);
   expect(child.pendingPort).toBe(0);
-  expect(child.ppid).toBe(PARENT);
+  // A page-port clone is an exec successor: it keeps its source's task, here none.
+  expect(child.taskPid).toBe(parent.taskPid);
+  expect(child.parentTaskPid).toBe(parent.parentTaskPid);
   expect(child.caller).toEqual({ ...CALLER, pid: CHILD });
   expect(child.caller.groups).not.toBe(parent.caller.groups);
 });
@@ -122,8 +124,8 @@ test("spawnFds copies the kernel entry's rights and ignores any rights the reque
   const fd = await k.open("/narrow", FD_RIGHT_READ | FD_RIGHT_STAT);
   const widened = {
     type: "spawnFds",
-    parentPid: PARENT,
-    childPid: CHILD,
+    sourceContext: PARENT,
+    childContext: CHILD,
     fds: [fd],
     rights: [-1n],
   };
@@ -144,7 +146,12 @@ test("a refused spawnFds retains nothing and leaves no record, not even a tombst
     [tooMany, Errno.EMFILE],
   ];
   for (const [fds, expected] of refusals) {
-    const response = await k.call({ type: "spawnFds", parentPid: PARENT, childPid: CHILD, fds });
+    const response = await k.call({
+      type: "spawnFds",
+      sourceContext: PARENT,
+      childContext: CHILD,
+      fds,
+    });
     expect(errno(response)).toBe(expected);
     expect(ofd.refCount).toBe(1);
     expect(pipeEndOfd.refCount).toBe(1);
@@ -154,9 +161,9 @@ test("a refused spawnFds retains nothing and leaves no record, not even a tombst
   const attach = await k.call({
     type: "attachSpawnedLane",
     ...lane(40),
-    pid: CHILD,
+    context: CHILD,
     mode: "create",
-    parentPid: PARENT,
+    sourceContext: PARENT,
     parentCaller: CALLER,
   });
   expect(attach.ok).toBe(true);
@@ -165,14 +172,16 @@ test("a refused spawnFds retains nothing and leaves no record, not even a tombst
 test("spawnFds refuses a pid in use and a parent that already exited", async () => {
   const k = await kernel();
   const fd = await k.open("/f");
-  k.table.createProcess({ pid: CHILD });
+  k.table.createProcess({ context: CHILD });
   expect(
-    errno(await k.call({ type: "spawnFds", parentPid: PARENT, childPid: CHILD, fds: [fd] })),
+    errno(
+      await k.call({ type: "spawnFds", sourceContext: PARENT, childContext: CHILD, fds: [fd] }),
+    ),
   ).toBe(Errno.EEXIST);
   expect(k.table.requireProcess(PARENT).fds.require(fd).ofd.refCount).toBe(1);
-  await k.call({ type: "exitProcess", pid: PARENT });
+  await k.call({ type: "exitProcess", context: PARENT });
   expect(
-    errno(await k.call({ type: "spawnFds", parentPid: PARENT, childPid: 12, fds: [fd] })),
+    errno(await k.call({ type: "spawnFds", sourceContext: PARENT, childContext: 12, fds: [fd] })),
   ).toBe(Errno.ESRCH);
   expect(k.table.getProcess(12)).toBeUndefined();
 });
@@ -181,13 +190,13 @@ test("a committed clone outlives its source's exit and shares its offset", async
   const k = await kernel();
   const fd = await k.open("/kept");
   expect(
-    (await k.call({ type: "spawnFds", parentPid: PARENT, childPid: CHILD, fds: [fd] })).ok,
+    (await k.call({ type: "spawnFds", sourceContext: PARENT, childContext: CHILD, fds: [fd] })).ok,
   ).toBe(true);
   const source = k.table.requireProcess(PARENT).fds.require(fd).ofd;
   if (source.resource.kind !== "vfs") throw new Error("expected a file");
   await source.resource.file.write(new TextEncoder().encode("still here"));
   const ofd = k.table.requireProcess(CHILD).fds.require(0).ofd;
-  await k.call({ type: "exitProcess", pid: PARENT });
+  await k.call({ type: "exitProcess", context: PARENT });
   expect(ofd.isClosed).toBe(false);
   expect(ofd.refCount).toBe(1);
   if (ofd.resource.kind !== "vfs") throw new Error("expected a file");
@@ -200,15 +209,15 @@ test("a committed clone outlives its source's exit and shares its offset", async
 test("adopt attaches a lane to a pending record, keeps its caller and exit releases the lane", async () => {
   const k = await kernel();
   const fd = await k.open("/f");
-  await k.call({ type: "spawnFds", parentPid: PARENT, childPid: CHILD, fds: [fd] });
+  await k.call({ type: "spawnFds", sourceContext: PARENT, childContext: CHILD, fds: [fd] });
   const stranger: CallerContext = { uid: 1, gid: 1, groups: [], pid: PARENT, umask: 0 };
   const attached = lane(41);
   const attach = await k.call({
     type: "attachSpawnedLane",
     ...attached,
-    pid: CHILD,
+    context: CHILD,
     mode: "adopt",
-    parentPid: PARENT,
+    sourceContext: PARENT,
     parentCaller: stranger,
   });
   expect(attach.ok).toBe(true);
@@ -217,7 +226,7 @@ test("adopt attaches a lane to a pending record, keeps its caller and exit relea
   expect(child.caller).toEqual({ ...CALLER, pid: CHILD });
   expect(laneReleased(attached.sab)).toBe(false);
   // The rollback of a staged exec is this exit: it releases the lane registration too.
-  await k.call({ type: "exitProcess", pid: CHILD });
+  await k.call({ type: "exitProcess", context: CHILD });
   expect(laneReleased(attached.sab)).toBe(true);
 });
 
@@ -228,22 +237,22 @@ test("adopt refuses a missing or exited record and releases the lane registratio
   const refused = await k.call({
     type: "attachSpawnedLane",
     ...missing,
-    pid: CHILD,
+    context: CHILD,
     mode: "adopt",
-    parentPid: PARENT,
+    sourceContext: PARENT,
     parentCaller: CALLER,
   });
   expect(errno(refused)).toBe(Errno.ESRCH);
   expect(laneReleased(missing.sab)).toBe(true);
-  await k.call({ type: "spawnFds", parentPid: PARENT, childPid: CHILD, fds: [fd] });
-  await k.call({ type: "exitProcess", pid: CHILD });
+  await k.call({ type: "spawnFds", sourceContext: PARENT, childContext: CHILD, fds: [fd] });
+  await k.call({ type: "exitProcess", context: CHILD });
   const exited = lane(43);
   const late = await k.call({
     type: "attachSpawnedLane",
     ...exited,
-    pid: CHILD,
+    context: CHILD,
     mode: "adopt",
-    parentPid: PARENT,
+    sourceContext: PARENT,
     parentCaller: CALLER,
   });
   expect(errno(late)).toBe(Errno.ESRCH);
@@ -252,13 +261,13 @@ test("adopt refuses a missing or exited record and releases the lane registratio
 
 test("create keeps the parent's exact caller after the parent exits and refuses a tombstone", async () => {
   const k = await kernel();
-  await k.call({ type: "exitProcess", pid: PARENT });
+  await k.call({ type: "exitProcess", context: PARENT });
   const first = await k.call({
     type: "attachSpawnedLane",
     ...lane(44),
-    pid: CHILD,
+    context: CHILD,
     mode: "create",
-    parentPid: PARENT,
+    sourceContext: PARENT,
     parentCaller: CALLER,
   });
   expect(first.ok).toBe(true);
@@ -272,14 +281,14 @@ test("create keeps the parent's exact caller after the parent exits and refuses 
   });
   expect(child.staged).toBe(true);
   expect(child.pendingPort).toBeUndefined();
-  await k.call({ type: "exitProcess", pid: CHILD });
+  await k.call({ type: "exitProcess", context: CHILD });
   const late = lane(45);
   const revived = await k.call({
     type: "attachSpawnedLane",
     ...late,
-    pid: CHILD,
+    context: CHILD,
     mode: "create",
-    parentPid: PARENT,
+    sourceContext: PARENT,
     parentCaller: CALLER,
   });
   expect(errno(revived)).toBe(Errno.EEXIST);
@@ -290,20 +299,25 @@ test("create keeps the parent's exact caller after the parent exits and refuses 
 test("a pid retired before any record existed refuses a late create attach and a clone", async () => {
   const k = await kernel();
   // The successor's cleanup reaches the kernel before its create-mode attach does.
-  expect((await k.call({ type: "exitProcess", pid: CHILD })).ok).toBe(true);
+  expect((await k.call({ type: "exitProcess", context: CHILD })).ok).toBe(true);
   const late = lane(46);
   const attached = await k.call({
     type: "attachSpawnedLane",
     ...late,
-    pid: CHILD,
+    context: CHILD,
     mode: "create",
-    parentPid: PARENT,
+    sourceContext: PARENT,
     parentCaller: CALLER,
   });
   expect(errno(attached)).toBe(Errno.EEXIST);
   expect(laneReleased(late.sab)).toBe(true);
   const fd = await k.open("/retired");
-  const cloned = await k.call({ type: "spawnFds", parentPid: PARENT, childPid: CHILD, fds: [fd] });
+  const cloned = await k.call({
+    type: "spawnFds",
+    sourceContext: PARENT,
+    childContext: CHILD,
+    fds: [fd],
+  });
   expect(errno(cloned)).toBe(Errno.EEXIST);
   expect(k.table.getProcess(CHILD)).toBeUndefined();
   expect(k.table.requireProcess(PARENT).fds.require(fd).ofd.refCount).toBe(1);
@@ -319,18 +333,20 @@ test("procfs hides a staged record from listing, lookup and exe until it is publ
     expect(errno(await k.call({ type: "stat", path: `/proc/${pid}` }))).toBe(Errno.ENOENT);
     expect(errno(await k.call({ type: "readlink", path: `/proc/${pid}/exe` }))).toBe(Errno.ENOENT);
   };
-  await k.call({ type: "spawnFds", parentPid: PARENT, childPid: CHILD, fds: [fd] });
+  // `/proc` names a context by its task; the clone runs for task `CHILD`.
+  const task = { taskPid: CHILD, parentTaskPid: PARENT };
+  await k.call({ type: "spawnFds", sourceContext: PARENT, childContext: CHILD, task, fds: [fd] });
   await hidden();
   await k.call({
     type: "attachSpawnedLane",
     ...lane(46),
-    pid: CHILD,
+    context: CHILD,
     mode: "adopt",
-    parentPid: PARENT,
+    sourceContext: PARENT,
     parentCaller: CALLER,
   });
   await hidden();
-  expect((await k.call({ type: "publishProcess", pid: CHILD })).ok).toBe(true);
+  expect((await k.call({ type: "publishProcess", context: CHILD })).ok).toBe(true);
   expect(await procNames(k.call)).toContain(pid);
   expect((await k.call({ type: "stat", path: `/proc/${pid}` })).ok).toBe(true);
   expect(await k.call({ type: "readlink", path: `/proc/${pid}/exe` })).toMatchObject({ ok: true });
@@ -339,9 +355,9 @@ test("procfs hides a staged record from listing, lookup and exe until it is publ
 test("a stale publish after exit does not revive the record", async () => {
   const k = await kernel();
   const fd = await k.open("/f");
-  await k.call({ type: "spawnFds", parentPid: PARENT, childPid: CHILD, fds: [fd] });
-  await k.call({ type: "exitProcess", pid: CHILD });
-  expect((await k.call({ type: "publishProcess", pid: CHILD })).ok).toBe(true);
+  await k.call({ type: "spawnFds", sourceContext: PARENT, childContext: CHILD, fds: [fd] });
+  await k.call({ type: "exitProcess", context: CHILD });
+  expect((await k.call({ type: "publishProcess", context: CHILD })).ok).toBe(true);
   expect(k.table.getProcess(CHILD)).toBeUndefined();
   expect(await procNames(k.call)).not.toContain(String(CHILD));
 });
@@ -385,10 +401,12 @@ test("an authority lane tags its pending records and its fence reaps only them",
   const k = await kernel();
   const fd = await k.open("/f");
   const lane = await authorityLane(k);
-  expect(await lane.owner.spawnFds(PARENT, CHILD, [fd])).toEqual([fd]);
+  expect(
+    await lane.owner.spawnFds(PARENT, CHILD, [fd], { taskPid: CHILD, parentTaskPid: 0 }),
+  ).toEqual([fd]);
   expect(k.table.requireProcess(CHILD).pendingPort).toBe(lane.tag);
   // The page's own pending record is not the lane's to reap.
-  await k.call({ type: "spawnFds", parentPid: PARENT, childPid: 12, fds: [fd] });
+  await k.call({ type: "spawnFds", sourceContext: PARENT, childContext: 12, fds: [fd] });
   const ofd = k.table.requireProcess(PARENT).fds.require(fd).ofd;
   expect(ofd.refCount).toBe(3);
   expect((await k.call({ type: "fenceSpawnLane", laneId: lane.tag })).ok).toBe(true);
@@ -404,7 +422,9 @@ test("an authority lane may only spawn and exit, and serves nothing after its fe
   expect(await rawRequest(lane.owner, VfsOpcode.STAT_AT)).toMatchObject({ errno: Errno.EBADF });
   await k.call({ type: "fenceSpawnLane", laneId: lane.tag });
   // The fence released the lane: the owner sees the loss before it publishes.
-  await expect(lane.owner.spawnFds(PARENT, CHILD, [fd])).rejects.toMatchObject({
+  await expect(
+    lane.owner.spawnFds(PARENT, CHILD, [fd], { taskPid: CHILD, parentTaskPid: 0 }),
+  ).rejects.toMatchObject({
     errno: 29,
     published: false,
   });
@@ -417,7 +437,7 @@ test("a guest lane is refused both authority requests and changes nothing", asyn
   const fd = await k.open("/f");
   const guest = lane(60);
   Atomics.store(new Int32Array(guest.sab), WORD_OWNER_EPOCH, 1);
-  const attached = await k.call({ type: "attachLane", ...guest, pid: PARENT, caller: CALLER });
+  const attached = await k.call({ type: "attachLane", ...guest, context: PARENT, caller: CALLER });
   expect(attached.ok).toBe(true);
   const client = new LaneKernel(guest.sab, 1);
   expect(await rawRequest(client, AuthorityOpcode.SPAWN_FDS, [fd])).toMatchObject({
@@ -441,14 +461,18 @@ test("an authority lane refuses more than 1,024 descriptions before it changes a
   expect(k.table.getProcess(CHILD)).toBeUndefined();
   expect(k.table.requireProcess(PARENT).fds.require(fd).ofd.refCount).toBe(1);
   // The lane still serves a clone within the bound.
-  expect(await lane.owner.spawnFds(PARENT, CHILD, [fd])).toEqual([fd]);
+  expect(
+    await lane.owner.spawnFds(PARENT, CHILD, [fd], { taskPid: CHILD, parentTaskPid: 0 }),
+  ).toEqual([fd]);
 });
 
 test("a spawnFds in flight when the fence arrives lands wholly and is reaped by it", async () => {
   const k = await kernel();
   const fd = await k.open("/f");
   const lane = await authorityLane(k);
-  const clone = lane.owner.spawnFds(PARENT, CHILD, [fd]).catch((error: unknown) => error);
+  const clone = lane.owner
+    .spawnFds(PARENT, CHILD, [fd], { taskPid: CHILD, parentTaskPid: 0 })
+    .catch((error: unknown) => error);
   // The fence waits for the dispatcher's request on the lane, whichever side wins.
   const fence = k.call({ type: "fenceSpawnLane", laneId: lane.tag });
   expect((await fence).ok).toBe(true);
@@ -496,7 +520,7 @@ async function parkedClose(k: Awaited<ReturnType<typeof kernel>>) {
   const parent = k.table.requireProcess(PARENT);
   const fd = parent.fds.install(new CanonicalOfd({ kind: "vfs", file: slow }));
   const lane = await authorityLane(k);
-  await lane.owner.spawnFds(PARENT, CHILD, [fd]);
+  await lane.owner.spawnFds(PARENT, CHILD, [fd], { taskPid: CHILD, parentTaskPid: 0 });
   await parent.fds.close(fd);
   return { lane, entered: entered.promise, release: closing.resolve, closed: () => closed };
 }
@@ -508,7 +532,7 @@ for (const first of ["fence", "page exit"] as const)
     const started =
       first === "fence"
         ? k.call({ type: "fenceSpawnLane", laneId: parked.lane.tag })
-        : k.call({ type: "exitProcess", pid: CHILD });
+        : k.call({ type: "exitProcess", context: CHILD });
     await parked.entered;
     // The child is already dead; only its last close is still running.
     expect(k.table.getProcess(CHILD)).toBeUndefined();
@@ -529,17 +553,17 @@ for (const first of ["fence", "page exit"] as const)
 test("an exit for a reused pid settles alone while a fence still joins the old record's close", async () => {
   const k = await kernel();
   const parked = await parkedClose(k);
-  const started = k.call({ type: "exitProcess", pid: CHILD });
+  const started = k.call({ type: "exitProcess", context: CHILD });
   await parked.entered;
   // The pid is free once the old record exited; explicit kernel reuse takes it.
-  const reused = k.table.createProcess({ pid: CHILD, caller: { ...CALLER, pid: CHILD } });
+  const reused = k.table.createProcess({ context: CHILD, caller: { ...CALLER, pid: CHILD } });
   let acknowledged = false;
   const fence = k.call({ type: "fenceSpawnLane", laneId: parked.lane.tag }).then((reply) => {
     acknowledged = true;
     return reply;
   });
   // The new record's exit is its own: it settles while the old close is still parked.
-  expect((await k.call({ type: "exitProcess", pid: CHILD })).ok).toBe(true);
+  expect((await k.call({ type: "exitProcess", context: CHILD })).ok).toBe(true);
   expect(reused.alive).toBe(false);
   expect(parked.closed()).toBe(false);
   // Later requests are answered while the fence still waits for the old record's release.
@@ -554,9 +578,14 @@ test("an exit for a reused pid settles alone while a fence still joins the old r
 test("a late clone into a successor whose record already exited is refused", async () => {
   const k = await kernel();
   const fd = await k.open("/late");
-  const clone = { type: "spawnFds", parentPid: PARENT, childPid: CHILD, fds: [fd] } as const;
+  const clone = {
+    type: "spawnFds",
+    sourceContext: PARENT,
+    childContext: CHILD,
+    fds: [fd],
+  } as const;
   expect((await k.call(clone)).ok).toBe(true);
-  expect((await k.call({ type: "exitProcess", pid: CHILD })).ok).toBe(true);
+  expect((await k.call({ type: "exitProcess", context: CHILD })).ok).toBe(true);
   // The same request delivered again must not stage a live record an adopt could claim.
   expect(errno(await k.call(clone))).toBe(Errno.EEXIST);
   expect(k.table.getProcess(CHILD)).toBeUndefined();
@@ -565,19 +594,26 @@ test("a late clone into a successor whose record already exited is refused", asy
   const adopted = await k.call({
     type: "attachSpawnedLane",
     ...adopt,
-    pid: CHILD,
+    context: CHILD,
     mode: "adopt",
-    parentPid: PARENT,
+    sourceContext: PARENT,
     parentCaller: CALLER,
   });
   expect(errno(adopted)).toBe(Errno.ESRCH);
   // Explicit kernel reuse of the pid still works.
-  expect(k.table.createProcess({ pid: CHILD, caller: { ...CALLER, pid: CHILD } }).alive).toBe(true);
+  expect(k.table.createProcess({ context: CHILD, caller: { ...CALLER, pid: CHILD } }).alive).toBe(
+    true,
+  );
 });
 
 test("a refused duplicate attach leaves the accepted lane and child untouched", async () => {
   const k = await kernel();
-  const create = { pid: CHILD, mode: "create", parentPid: PARENT, parentCaller: CALLER } as const;
+  const create = {
+    context: CHILD,
+    mode: "create",
+    sourceContext: PARENT,
+    parentCaller: CALLER,
+  } as const;
   const first = lane(50);
   expect((await k.call({ type: "attachSpawnedLane", ...first, ...create })).ok).toBe(true);
   // The same lane id with a fresh doorbell, then a fresh lane id, for the same pid.
@@ -593,7 +629,7 @@ test("a refused duplicate attach leaves the accepted lane and child untouched", 
   const lanes = Reflect.get(Reflect.get(k.host, "supervisor"), "lanes") as Map<number, unknown>;
   expect(Array.from(lanes.keys())).toEqual([50]);
   // The accepted lane is still the child's: its exit releases it.
-  await k.call({ type: "exitProcess", pid: CHILD });
+  await k.call({ type: "exitProcess", context: CHILD });
   expect(laneReleased(first.sab)).toBe(true);
 });
 
@@ -608,7 +644,7 @@ test("authority opcodes are numerically disjoint from guest VFS opcodes", async 
   const k = await kernel();
   const guest = lane(61);
   Atomics.store(new Int32Array(guest.sab), WORD_OWNER_EPOCH, 1);
-  expect((await k.call({ type: "attachLane", ...guest, pid: PARENT, caller: CALLER })).ok).toBe(
+  expect((await k.call({ type: "attachLane", ...guest, context: PARENT, caller: CALLER })).ok).toBe(
     true,
   );
   const client = new LaneKernel(guest.sab, 1);
@@ -630,21 +666,27 @@ test("an authority lane admits and clones fds even when all guest lane slots are
     const id = 500 + i;
     const g = lane(id);
     Atomics.store(new Int32Array(g.sab), WORD_OWNER_EPOCH, 1);
-    expect((await k.call({ type: "attachLane", ...g, pid: PARENT, caller: CALLER })).ok).toBe(true);
+    expect((await k.call({ type: "attachLane", ...g, context: PARENT, caller: CALLER })).ok).toBe(
+      true,
+    );
     guestIds.push(id);
   }
   // One more guest lane hits the guest cap.
   const overflow = lane(600);
   expect(
-    errno(await k.call({ type: "attachLane", ...overflow, pid: PARENT, caller: CALLER })),
+    errno(await k.call({ type: "attachLane", ...overflow, context: PARENT, caller: CALLER })),
   ).toBe(Errno.ENOMEM);
   // Authority admission does not compete with guest slots and clones fds both while full and after freeing.
   const auth = await authorityLane(k);
-  expect(await auth.owner.spawnFds(PARENT, CHILD, [fd])).toEqual([fd]);
+  expect(
+    await auth.owner.spawnFds(PARENT, CHILD, [fd], { taskPid: CHILD, parentTaskPid: 0 }),
+  ).toEqual([fd]);
   await auth.owner.exitProcess(CHILD);
   for (const id of guestIds) {
     expect((await k.call({ type: "detachLane", laneId: id })).ok).toBe(true);
   }
-  expect(await auth.owner.spawnFds(PARENT, CHILD + 1, [fd])).toEqual([fd]);
+  expect(
+    await auth.owner.spawnFds(PARENT, CHILD + 1, [fd], { taskPid: CHILD + 1, parentTaskPid: 0 }),
+  ).toEqual([fd]);
   await auth.owner.exitProcess(CHILD + 1);
 });

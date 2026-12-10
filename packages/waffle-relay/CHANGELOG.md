@@ -1,5 +1,16 @@
 # @waffle-os/relay
 
+## 0.0.178
+
+### Patch Changes
+
+- dc635ea: Relay tokens carry a `udp` scope beside `dst`, under the same MAC, and `mintRelayToken` accepts it. The relay client gains `resolve(query, signal)`, which sends one DNS message through the native relay's new `POST /v1/dns` route, and `@waffle-os/relay/node` exports `createNodeFetch(origin)` so Node and Bun hosts supply the page Origin. The native relay answers only names inside the operator's and the token's DNS scope, rebuilds every reply, and refuses private answers for names without an override.
+- A numeric open may carry up to two hostnames the client resolved. The relay admits it when one of those names is granted at that port, has no `connect` override, and still resolves to the address; the client canonicalizes the names and refuses malformed ones before fetching a token.
+- 65622ac: `resolve` works from a browser page: it called the page's `fetch` as a method of an internal object, which browsers reject with "Illegal invocation", so every DNS exchange failed with `ENETUNREACH`.
+- 6b3f402: The relay client gains `datagram.open(family, signal)`, one UDP association over the native relay's new `GET /v1/udp` WebSocket route, and `createNodeWebSocket` caps that route's messages at 66,056 bytes. The relay admits each new peer through pinned admission for UDP, accepts replies only from peers it sent to, and expires each lease at the earliest of the token's expiry, the admitting answer's TTL and five idle minutes. `tcp.limits` gains `udpDatagramsPerSecond` and `udpBytesPerSecond`.
+- Updated dependencies
+  - @waffle-os/runtime@0.0.178
+
 ## 0.0.177
 
 ### Patch Changes

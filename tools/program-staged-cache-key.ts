@@ -74,6 +74,7 @@ const sharedBaseInputs: readonly string[] = [
   "package.json",
   ".github/actions/program-optimizer",
   ".github/actions/setup-tools",
+  ".github/actions/wasi-libc-cache",
   "packages/waffle/scripts/build-wasi-libc.sh",
   "packages/waffle/scripts/wasi-libc.json",
   "tools/tar-gz.ts",

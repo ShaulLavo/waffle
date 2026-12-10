@@ -569,7 +569,7 @@ test("Gate 7 (P1 #2): precommit resolves relative executables against authentica
     await cache.handleResolve(msgRenamed, sender, 1, {
       registry,
       executableName: "./tool",
-      cwdContext: { forkParentPid: 1, childTaskPid: childPid1 },
+      cwdContext: { forkParentPid: 1 },
       active: () => true,
     });
     expect(readExecCompletion(msgRenamed.completion)?.result).toBe(0);
@@ -590,7 +590,7 @@ test("Gate 7 (P1 #2): precommit resolves relative executables against authentica
     await cache.handleResolve(msgRelUnlinked, sender, 1, {
       registry,
       executableName: "./root-tool",
-      cwdContext: { forkParentPid: 1, childTaskPid: childPid1 },
+      cwdContext: { forkParentPid: 1 },
       active: () => true,
     });
     expect(readExecCompletion(msgRelUnlinked.completion)?.result).toBe(-ENOENT);
@@ -603,7 +603,7 @@ test("Gate 7 (P1 #2): precommit resolves relative executables against authentica
     await cache.handleResolve(msgAbsUnlinked, sender, 1, {
       registry,
       executableName: "/abs/tool",
-      cwdContext: { forkParentPid: 1, childTaskPid: childPid1 },
+      cwdContext: { forkParentPid: 1 },
       active: () => true,
     });
     expect(readExecCompletion(msgAbsUnlinked.completion)?.result).toBe(0);

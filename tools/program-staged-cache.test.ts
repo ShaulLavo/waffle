@@ -322,6 +322,7 @@ test("programStagedCacheKey invalidates on a wasi-libc pin-only change", () => {
       "tools/tar-gz.ts",
       "tools/ci-release-download.ts",
       "tools/wasi-libc-install.ts",
+      ".github/actions/wasi-libc-cache",
     ]) {
       expect(tracked, `${family} ${required}`).toContain(required);
     }

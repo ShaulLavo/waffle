@@ -184,7 +184,7 @@ if (control === "stalled-timeout") {
   });
 }
 
-if (control === "named-wait")
+if (control === "named-wait") {
   // Past its 500 ms cap inside a harness wait: the FATAL line names the wait it was blocked on.
   row(
     "control.named-wait",
@@ -196,3 +196,4 @@ if (control === "named-wait")
     },
     500,
   );
+}

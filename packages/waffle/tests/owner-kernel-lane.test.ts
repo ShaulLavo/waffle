@@ -124,7 +124,7 @@ test("a request published while the attach arms the first doorbell is served", a
   const lane = authority(undefined, doorbell.doorbellWait);
   await until(() => Atomics.load(lane.ctrl, WORD_REPLY_INCARNATION) === 500);
   expect(doorbell.pending).toBe(false);
-  expect(lane.served).toEqual([{ type: "exitProcess", pid: 3 }]);
+  expect(lane.served).toEqual([{ type: "exitProcess", context: 3 }]);
 });
 
 test("a request published between the doorbell's idle CAS and its re-arm is served", async () => {
@@ -140,8 +140,8 @@ test("a request published between the doorbell's idle CAS and its re-arm is serv
   expect(doorbell.pending).toBe(false);
   expect(Atomics.load(lane.ctrl, WORD_STATE)).toBe(LaneState.DONE);
   expect(lane.served).toEqual([
-    { type: "exitProcess", pid: 1 },
-    { type: "exitProcess", pid: 2 },
+    { type: "exitProcess", context: 1 },
+    { type: "exitProcess", context: 2 },
   ]);
 });
 
@@ -157,7 +157,7 @@ test("a reply landing between the owner's reply check and its park wakes it at o
     reply.open();
     await until(() => Atomics.load(lane.ctrl, WORD_STATE) === LaneState.DONE);
   });
-  expect(await owner.spawnFds(10, 11, [3, 4])).toEqual([40, 41]);
+  expect(await owner.spawnFds(10, 11, [3, 4], { taskPid: 11, parentTaskPid: 0 })).toEqual([40, 41]);
   expect(parks).toBe(1);
 });
 
@@ -171,7 +171,7 @@ test("a reply to a parked owner wakes it", async () => {
   const owner = lane.owner((step) => {
     if (step === "waiting") parked.open();
   });
-  const spawned = owner.spawnFds(10, 11, [3]);
+  const spawned = owner.spawnFds(10, 11, [3], { taskPid: 11, parentTaskPid: 0 });
   await parked.opened;
   // The park follows the barrier synchronously; a macrotask later the owner is waiting.
   await new Promise((resolve) => setTimeout(resolve, 0));
@@ -188,7 +188,7 @@ test("loss under a parked owner rejects its clone as published", async () => {
   const owner = lane.owner((step) => {
     if (step === "waiting") parked.open();
   });
-  const spawned = owner.spawnFds(10, 11, [3]);
+  const spawned = owner.spawnFds(10, 11, [3], { taskPid: 11, parentTaskPid: 0 });
   await parked.opened;
   await new Promise((resolve) => setTimeout(resolve, 0));
   wakeVfsLaneLost({ sab: lane.sab });
@@ -205,12 +205,12 @@ test("loss between the owner's state read and its CAS publishes nothing, nor any
   const owner = lane.owner((step) => {
     if (step === "publishing") wakeVfsLaneLost({ sab: lane.sab });
   });
-  const first = owner.spawnFds(10, 11, [3]).then(
+  const first = owner.spawnFds(10, 11, [3], { taskPid: 11, parentTaskPid: 0 }).then(
     () => undefined,
     (thrown: unknown) => thrown,
   );
   // Queued behind the first call's turn: it must not publish over the lost lane either.
-  const queued = owner.spawnFds(10, 12, [4]).then(
+  const queued = owner.spawnFds(10, 12, [4], { taskPid: 12, parentTaskPid: 0 }).then(
     () => undefined,
     (thrown: unknown) => thrown,
   );
@@ -234,7 +234,7 @@ test("an exit after loss stays pending until the kernel stop, and a clone fails 
   const exiting = owner.exitProcess(5).then(() => {
     exited = true;
   });
-  const error = await owner.spawnFds(10, 11, [3]).then(
+  const error = await owner.spawnFds(10, 11, [3], { taskPid: 11, parentTaskPid: 0 }).then(
     () => undefined,
     (thrown: unknown) => thrown,
   );
@@ -257,7 +257,7 @@ test("the owner's release waits for a parked clone to drop its view of the lane"
     if (step === "waiting") parked.open();
   });
   const order: string[] = [];
-  const spawned = owner.spawnFds(10, 11, [3]).then(
+  const spawned = owner.spawnFds(10, 11, [3], { taskPid: 11, parentTaskPid: 0 }).then(
     () => order.push("clone resolved"),
     (thrown: unknown) =>
       order.push(`clone lost, published ${(thrown as KernelLaneLost).published}`),

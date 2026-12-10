@@ -1,8 +1,8 @@
 // The kernel's address → name hints, one set per egress record (ADR 008 "Hint set"). The DNS
-// forwarder writes them from live answers; a TCP connect reads them and hands the names to the
-// record's `connect` with the numeric target. Hints are candidates only: the relay resolves each
-// name again and admits the address only if it is still in the answer. docs/host-abi.md
-// "Outbound egress" is the contract.
+// forwarder writes them from live answers; a TCP connect and an external datagram read them and
+// hand the names to the record's `connect` or `datagram` with the numeric target. Hints are
+// candidates only: the relay resolves each name again and admits the address only if it is still
+// in the answer. docs/host-abi.md "Outbound egress" is the contract.
 import type { NetworkEgress } from "./outbound.js";
 
 /** Names one address keeps, the most recent first. The relay accepts at most this many. */

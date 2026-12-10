@@ -16,6 +16,7 @@ import type { WorkspaceBusy } from "../diskfs/workspace-lock.js";
 import { Errno, VfsErrnoError } from "../errno.js";
 import { type WatchBatchKind } from "../../core/watch-batch-kind.js";
 import { objectFreeze } from "../../proc/intrinsics/core.js";
+import type { TaskBinding } from "../kernel/task-binding.js";
 
 export const REPLY_SEND_FAILED = "REPLY_SEND_FAILED";
 
@@ -120,7 +121,7 @@ export interface RemoteReadArg {
 
 export interface AdmittedGuestLane {
   readonly laneId: number;
-  readonly pid: number;
+  readonly context: number;
   readonly sab: SharedArrayBuffer;
   readonly doorbellPort: MessagePort;
   readonly ownerEpoch: number;
@@ -270,14 +271,14 @@ export type KernelWorkerRequest =
   | {
       readonly id: number;
       readonly type: typeof KernelRequestType.ADMIT_LANE;
-      readonly pid: number;
+      readonly context: number;
       readonly caller?: CallerContext;
     }
   | {
       readonly id: number;
       readonly type: typeof KernelRequestType.ATTACH_LANE;
       readonly laneId: number;
-      readonly pid: number;
+      readonly context: number;
       readonly sab: SharedArrayBuffer;
       readonly doorbellPort: MessagePort;
       readonly caller?: CallerContext;
@@ -289,7 +290,7 @@ export type KernelWorkerRequest =
   | {
       readonly id: number;
       readonly type: typeof KernelRequestType.INIT_PROCESS_CWD;
-      readonly pid: number;
+      readonly context: number;
       readonly caller?: CallerContext;
       readonly cwd: string;
     }
@@ -312,36 +313,40 @@ export type KernelWorkerRequest =
   | {
       readonly id: number;
       readonly type: typeof KernelRequestType.SET_TTY_TABLE;
-      readonly pid: number;
+      readonly context: number;
       readonly buffer: SharedArrayBuffer | null;
     }
   | {
       readonly id: number;
       readonly type: typeof KernelRequestType.EXIT_PROCESS;
-      readonly pid: number;
+      readonly context: number;
       readonly retiresChildContextKey?: bigint;
     }
-  /** Clone `fds` of live `parentPid` into a new staged record pending under the sending port. */
+  /** Clone `fds` of live `sourceContext` into a new staged record pending under the sending port. */
   | {
       readonly id: number;
       readonly type: typeof KernelRequestType.SPAWN_FDS;
-      readonly parentPid: number;
-      readonly childPid: number;
+      readonly sourceContext: number;
+      readonly childContext: number;
+      /** Absent: the child is the source's exec successor and keeps its task. */
+      readonly task?: TaskBinding;
       readonly fds: readonly number[];
       readonly expectedIncarnations?: readonly number[];
       /** The child fd each clone lands at; `0..n-1` in request order when absent. */
       readonly targets?: readonly number[];
     }
-  /** Attach a spawned lane: `adopt` a pending record, or `create` one for a pid never used. */
+  /** Attach a spawned lane: `adopt` a pending record, or `create` one for a context never used. */
   | {
       readonly id: number;
       readonly type: typeof KernelRequestType.ATTACH_SPAWNED_LANE;
       readonly laneId: number;
-      readonly pid: number;
+      readonly context: number;
       readonly sab: SharedArrayBuffer;
       readonly doorbellPort: MessagePort;
       readonly mode: "adopt" | "create";
-      readonly parentPid: number;
+      readonly sourceContext: number;
+      /** The task a `create` record runs for; absent, it is the source's exec successor. */
+      readonly task?: TaskBinding;
       readonly parentCaller: CallerContext;
       readonly generation?: number;
       readonly slotTable?: SharedArrayBuffer;
@@ -352,7 +357,7 @@ export type KernelWorkerRequest =
   | {
       readonly id: number;
       readonly type: typeof KernelRequestType.PUBLISH_PROCESS;
-      readonly pid: number;
+      readonly context: number;
     }
   /** Admit the process owner's authority lane; its id tags the records it clones. */
   | {
@@ -518,7 +523,7 @@ export type KernelWorkerRequest =
   | {
       readonly id: number;
       readonly type: typeof KernelRequestType.OPEN_SOCKET_SCOPE;
-      readonly pid: number;
+      readonly context: number;
       readonly dirHandle: number;
       readonly caller: CallerContext;
     }
@@ -549,7 +554,7 @@ export type KernelWorkerRequest =
   | {
       readonly id: number;
       readonly type: typeof KernelRequestType.GET_PROCESS_CONTEXT;
-      readonly pid: number;
+      readonly context: number;
     }
   | {
       readonly id: number;

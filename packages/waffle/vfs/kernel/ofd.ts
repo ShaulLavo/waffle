@@ -570,7 +570,8 @@ export function slotIncarnationOf(slotId: bigint): number {
 }
 
 export interface ProcessFdTableOptions {
-  readonly lockOwnerPid?: number;
+  /** Who owns the table's POSIX record locks; the process table derives it (`lockOwnerOf`). */
+  readonly lockOwnerPid: number;
   readonly slotTable?: SharedSlotTableWriter;
   readonly pinRegistry?: PinWordRegistry;
   readonly onLastFdClosed?: (drop: LastRefDrop) => void;
@@ -624,15 +625,15 @@ export class ProcessFdTable {
   private readonly pipeRingHooks: PipeRingHooks | undefined;
   private readonly rings: PipeRingHolds<CanonicalOfd> | undefined;
 
-  constructor(pid: number, locks?: VfsLockManager, options?: ProcessFdTableOptions) {
-    this.lockOwnerPid = options?.lockOwnerPid ?? pid;
+  constructor(locks: VfsLockManager | undefined, options: ProcessFdTableOptions) {
+    this.lockOwnerPid = options.lockOwnerPid;
     this.locks = locks;
-    this._slotTable = options?.slotTable;
-    this.pinRegistry = options?.pinRegistry;
-    this.onLastFdClosed = options?.onLastFdClosed;
-    this.onLastRef = options?.onLastRef;
-    this.pipeRingHooks = options?.pipeRings;
-    this.rings = options?.pipeRings ? new PipeRingHolds(this, options.pipeRings) : undefined;
+    this._slotTable = options.slotTable;
+    this.pinRegistry = options.pinRegistry;
+    this.onLastFdClosed = options.onLastFdClosed;
+    this.onLastRef = options.onLastRef;
+    this.pipeRingHooks = options.pipeRings;
+    this.rings = options.pipeRings ? new PipeRingHolds(this, options.pipeRings) : undefined;
     this.maxFds = this._slotTable
       ? Math.min(MAX_OPEN_FDS_PER_PROCESS, this._slotTable.capacity)
       : MAX_OPEN_FDS_PER_PROCESS;
@@ -1352,8 +1353,7 @@ export class ProcessFdTable {
    * POSIX record locks are NOT inherited, while OFD/flock locks and status flags stay shared).
    */
   cloneForFork(
-    childPid: number,
-    options?: ProcessFdTableOptions & {
+    options: ProcessFdTableOptions & {
       /** A fork child runs the same image, so it keeps the host-call reservation. */
       readonly keepReservations?: boolean;
       /**
@@ -1364,20 +1364,19 @@ export class ProcessFdTable {
     },
   ): ProcessFdTable {
     const child = this.retainInto(
-      childPid,
-      options?.keepRuntimeBand ? Array.from(this.heldEntries()) : this.listEntries(),
+      options.keepRuntimeBand ? Array.from(this.heldEntries()) : this.listEntries(),
       undefined,
       {
-        lockOwnerPid: options?.lockOwnerPid ?? childPid,
-        slotTable: options?.slotTable,
-        pinRegistry: options?.pinRegistry ?? this.pinRegistry,
-        onLastFdClosed: options?.onLastFdClosed ?? this.onLastFdClosed,
-        onLastRef: options?.onLastRef ?? this.onLastRef,
+        lockOwnerPid: options.lockOwnerPid,
+        slotTable: options.slotTable,
+        pinRegistry: options.pinRegistry ?? this.pinRegistry,
+        onLastFdClosed: options.onLastFdClosed ?? this.onLastFdClosed,
+        onLastRef: options.onLastRef ?? this.onLastRef,
         pipeRings: this.pipeRingHooks,
       },
       true,
     );
-    if (options?.keepReservations) {
+    if (options.keepReservations) {
       for (const fd of this.lifetimeReserved) child.lifetimeReserved.add(fd);
     }
     return child;
@@ -1387,13 +1386,9 @@ export class ProcessFdTable {
    * Synchronously clone all non-`FD_CLOEXEC` descriptors across every resource kind into a new
    * exec successor context sharing `childLockOwnerPid` (I5).
    */
-  cloneForExec(
-    childPid: number,
-    childLockOwnerPid: number,
-    childSlotTable?: SharedSlotTableWriter,
-  ): ProcessFdTable {
+  cloneForExec(childLockOwnerPid: number, childSlotTable?: SharedSlotTableWriter): ProcessFdTable {
     const kept = this.listEntries().filter((entry) => !entry.cloexec);
-    return this.retainInto(childPid, kept, undefined, {
+    return this.retainInto(kept, undefined, {
       lockOwnerPid: childLockOwnerPid,
       slotTable: childSlotTable,
       pinRegistry: this.pinRegistry,
@@ -1409,20 +1404,19 @@ export class ProcessFdTable {
    * entry is checked before any OFD is retained.
    */
   cloneSelected(
-    childPid: number,
     fds: readonly number[],
-    options?: ProcessFdTableOptions & {
+    options: ProcessFdTableOptions & {
       readonly expectedIncarnations?: readonly number[];
       readonly targets?: readonly number[];
     },
   ): ProcessFdTable {
-    const limit = options?.slotTable
+    const limit = options.slotTable
       ? Math.min(MAX_OPEN_FDS_PER_PROCESS, options.slotTable.capacity)
       : MAX_OPEN_FDS_PER_PROCESS;
     if (fds.length > limit) {
       throw new VfsErrnoError(Errno.EMFILE, "Process file descriptor limit reached");
     }
-    const expectedIncarnations = options?.expectedIncarnations;
+    const expectedIncarnations = options.expectedIncarnations;
     const entries = fds.map((fd, index) => {
       const entry = this.require(fd);
       const expectedInc = expectedIncarnations?.[index];
@@ -1435,14 +1429,14 @@ export class ProcessFdTable {
       }
       return entry;
     });
-    const targets = options?.targets ?? Array.from(fds, (_fd, index) => index);
+    const targets = options.targets ?? Array.from(fds, (_fd, index) => index);
     requireDistinctTargets(targets, fds.length);
-    return this.retainInto(childPid, entries, targets, {
-      lockOwnerPid: options?.lockOwnerPid ?? childPid,
-      slotTable: options?.slotTable,
-      pinRegistry: options?.pinRegistry ?? this.pinRegistry,
-      onLastFdClosed: options?.onLastFdClosed ?? this.onLastFdClosed,
-      onLastRef: options?.onLastRef ?? this.onLastRef,
+    return this.retainInto(entries, targets, {
+      lockOwnerPid: options.lockOwnerPid,
+      slotTable: options.slotTable,
+      pinRegistry: options.pinRegistry ?? this.pinRegistry,
+      onLastFdClosed: options.onLastFdClosed ?? this.onLastFdClosed,
+      onLastRef: options.onLastRef ?? this.onLastRef,
       pipeRings: this.pipeRingHooks,
     });
   }
@@ -1451,20 +1445,16 @@ export class ProcessFdTable {
    * Clone each of `fds` the parent holds, at its own number and of any kind, keeping close-on-exec
    * (a spawn's file actions apply next); an fd the parent does not hold is skipped.
    */
-  cloneHeld(
-    childPid: number,
-    fds: readonly number[],
-    options?: ProcessFdTableOptions,
-  ): ProcessFdTable {
+  cloneHeld(fds: readonly number[], options: ProcessFdTableOptions): ProcessFdTable {
     const held = new Set<number>();
     for (const fd of fds) if (this.entries.has(fd) && !isRuntimeFd(fd)) held.add(fd);
     const entries = this.listEntries().filter((entry) => held.has(entry.fd));
-    return this.retainInto(childPid, entries, undefined, {
-      lockOwnerPid: options?.lockOwnerPid ?? childPid,
-      slotTable: options?.slotTable,
-      pinRegistry: options?.pinRegistry ?? this.pinRegistry,
-      onLastFdClosed: options?.onLastFdClosed ?? this.onLastFdClosed,
-      onLastRef: options?.onLastRef ?? this.onLastRef,
+    return this.retainInto(entries, undefined, {
+      lockOwnerPid: options.lockOwnerPid,
+      slotTable: options.slotTable,
+      pinRegistry: options.pinRegistry ?? this.pinRegistry,
+      onLastFdClosed: options.onLastFdClosed ?? this.onLastFdClosed,
+      onLastRef: options.onLastRef ?? this.onLastRef,
       pipeRings: this.pipeRingHooks,
     });
   }
@@ -1474,11 +1464,7 @@ export class ProcessFdTable {
    * their original kernel fd numbers, keeping each entry's own cloexec flag and rights. Every entry
    * is checked before any OFD is retained.
    */
-  cloneSelectedExact(
-    childPid: number,
-    fds: readonly number[],
-    options?: ProcessFdTableOptions,
-  ): ProcessFdTable {
+  cloneSelectedExact(fds: readonly number[], options: ProcessFdTableOptions): ProcessFdTable {
     const seen = new Set<number>();
     const entries: ProcessFdEntry[] = [];
     for (let index = 0; index < fds.length; index++) {
@@ -1492,12 +1478,12 @@ export class ProcessFdTable {
       }
       entries.push(entry);
     }
-    return this.retainInto(childPid, entries, undefined, {
-      lockOwnerPid: options?.lockOwnerPid ?? childPid,
-      slotTable: options?.slotTable,
-      pinRegistry: options?.pinRegistry ?? this.pinRegistry,
-      onLastFdClosed: options?.onLastFdClosed ?? this.onLastFdClosed,
-      onLastRef: options?.onLastRef ?? this.onLastRef,
+    return this.retainInto(entries, undefined, {
+      lockOwnerPid: options.lockOwnerPid,
+      slotTable: options.slotTable,
+      pinRegistry: options.pinRegistry ?? this.pinRegistry,
+      onLastFdClosed: options.onLastFdClosed ?? this.onLastFdClosed,
+      onLastRef: options.onLastRef ?? this.onLastRef,
       pipeRings: this.pipeRingHooks,
     });
   }
@@ -1507,13 +1493,12 @@ export class ProcessFdTable {
    * `i` at `targets[i]`, with close-on-exec clear.
    */
   private retainInto(
-    childPid: number,
     entries: readonly ProcessFdEntry[],
     targets: readonly number[] | undefined,
-    options?: ProcessFdTableOptions,
+    options: ProcessFdTableOptions,
     preserveIncarnation = false,
   ): ProcessFdTable {
-    const child = new ProcessFdTable(childPid, this.locks, options);
+    const child = new ProcessFdTable(this.locks, options);
     for (let index = 0; index < entries.length; index++) {
       const fd = targets ? targets[index]! : entries[index]!.fd;
       if (fd >= child.maxFds && !isRuntimeFd(fd)) {

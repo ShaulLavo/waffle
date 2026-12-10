@@ -32,10 +32,10 @@ export function fakeKernelLane(kernel: FakeKernel): SpawnLane & { close(): void 
     admitted.view,
     (request) => {
       if (request.type === "spawnFds") {
-        return kernel.spawnFds(request.parentPid, request.childPid, request.fds);
+        return kernel.spawnFds(request.sourceContext, request.childContext, request.fds);
       }
       if (request.type === "exitProcess") {
-        return kernel.exitProcess(request.pid);
+        return kernel.exitProcess(request.context);
       }
       return Promise.reject(new Error(`Unsupported fake authority request: ${request.type}`));
     },

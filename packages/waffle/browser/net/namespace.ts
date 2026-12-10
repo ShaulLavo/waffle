@@ -323,7 +323,10 @@ export class NetNamespace {
     return namespace;
   }
 
-  /** `nameHints`: each egress record's address → name hints; the DNS forwarder writes, TCP connects read. */
+  /**
+   * `nameHints`: each egress record's address → name hints. The DNS forwarder writes them; TCP
+   * connects and external datagrams read them.
+   */
   private constructor(
     private readonly module: NetworkModule,
     readonly nameHints: NameHints,

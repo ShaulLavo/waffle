@@ -168,6 +168,28 @@ test("a connected external peer leaves the wildcard source; nothing opens before
   });
 });
 
+test("an external datagram carries the names whose answers gave its own egress the peer", async () => {
+  await withTable(async (table, ns) => {
+    const { egress, associations } = fakeEgress();
+    ns.nameHints.learn(egress, "echo.test", [{ address: PEER, ttlSeconds: 60 }]);
+    // Another record's answers name nobody for this one.
+    ns.nameHints.learn(fakeEgress().egress, "other.test", [{ address: PEER, ttlSeconds: 60 }]);
+    const ep = udp(table);
+    expect(send(ep, "named", egress)).toBe(0);
+    expect(sendTo(ep, enc.encode("bare"), v4("203.0.113.9", 7000), egress)).toBe(0);
+    const mapped = udp(table, NetDomain.INET6);
+    expect(sendTo(mapped, enc.encode("mapped"), v6(`::ffff:${PEER}`, 7000), egress)).toBe(0);
+    await settle();
+    expect(associations[0]!.sent).toEqual([
+      { target: { host: PEER, port: 7000, names: ["echo.test"] }, text: "named" },
+      { target: { host: "203.0.113.9", port: 7000 }, text: "bare" },
+    ]);
+    expect(associations[1]!.sent).toEqual([
+      { target: { host: `::ffff:${PEER}`, port: 7000, names: ["echo.test"] }, text: "mapped" },
+    ]);
+  });
+});
+
 test("IPv6 sockets open IPv6 associations and see IPv4 peers v4-mapped", async () => {
   await withTable(async (table) => {
     const { egress, opens, associations } = fakeEgress();

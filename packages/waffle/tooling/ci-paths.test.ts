@@ -8,6 +8,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -119,7 +120,7 @@ test("CI runs core, programs, browser shards and relay-server in parallel after 
     `(${readyGuard}) && needs.artifacts.outputs.browser_or_git == 'true'`,
   );
   expect(browserWebkitJob.if).toBe(
-    `(${readyGuard}) && needs.artifacts.outputs.libc_or_browser == 'true'`,
+    `(${readyGuard}) && (needs.artifacts.outputs.libc_or_browser == 'true' || needs.artifacts.outputs.python_browser == 'true')`,
   );
   expect(relayServer.if).toBe(`(${readyGuard}) && needs.artifacts.outputs.relay_server == 'true'`);
   expect(gateSteps[0]?.name).toBe("Require a ready PR");
@@ -156,7 +157,7 @@ test("CI runs core, programs, browser shards and relay-server in parallel after 
     TAR: "false",
     GIT_WASI: "false",
     PROCPS: "false",
-    PYTHON_LINK: "false",
+    PYTHON_BROWSER: "false",
     ANY_PROGRAM: "false",
     NEED_WASI_SDK: "false",
     NEED_OPTIMIZER: "false",
@@ -187,7 +188,7 @@ test("CI runs core, programs, browser shards and relay-server in parallel after 
     BROWSER_WEBKIT: "skipped",
     RELAY_SERVER: "skipped",
   };
-  // Valid routes: full run, docs-only, gh-only, Git-only, libc-only, relay-only.
+  // Valid routes: full run, docs-only, gh-only, Git-only, libc-only, Python-only, relay-only.
   expect(runGate({})).toBe(0);
   expect(runGate(allSkippedJobs, allFalseFlags)).toBe(0);
   expect(
@@ -219,6 +220,14 @@ test("CI runs core, programs, browser shards and relay-server in parallel after 
       allFalseFlags,
     ),
   ).toBe(0);
+  expect(
+    runGate(
+      { ...allSkippedJobs, BROWSER_WEBKIT: "success", PYTHON_BROWSER: "true" },
+      allFalseFlags,
+    ),
+  ).toBe(0);
+  // Python-only changes select browser-webkit, so skipping it fails the gate.
+  expect(runGate({ ...allSkippedJobs, PYTHON_BROWSER: "true" }, allFalseFlags)).toBe(1);
   expect(
     runGate(
       {
@@ -370,10 +379,13 @@ test("Git's Chromium backend-loading check runs in browser-parallel only for Git
   }
   // Git-only changes run only browser-parallel and never select the SDK, Wasmtime or compiled fixtures.
   const libcOrBrowser = "needs.artifacts.outputs.libc_or_browser == 'true'";
+  const browserSdk = "needs.artifacts.outputs.need_browser_wasi_sdk == 'true'";
+  const pythonMiss =
+    "needs.artifacts.outputs.python_browser == 'true' && steps.python-assets.outputs.cache-hit != 'true'";
   const fixturePredicates: Record<string, string> = {
-    sdk: "needs.artifacts.outputs.need_browser_wasi_sdk == 'true'",
-    "Install pinned wasi-sdk 34":
-      "needs.artifacts.outputs.need_browser_wasi_sdk == 'true' && steps.sdk.outputs.cache-hit != 'true'",
+    // A Python-only run restores the SDK only to compile CPython on an asset cache miss.
+    sdk: `${browserSdk} || (${pythonMiss})`,
+    "Install pinned wasi-sdk 34": `(${browserSdk} || (${pythonMiss})) && steps.sdk.outputs.cache-hit != 'true'`,
     wasmtime: libcOrBrowser,
     "Add cached Wasmtime to PATH": libcOrBrowser,
     "group-fixture": libcOrBrowser,
@@ -443,7 +455,7 @@ function runCentralSelect(env: Record<string, string>): Record<string, string> {
         P_TAR: "false",
         P_GIT_WASI: "false",
         P_PROCPS: "false",
-        P_PYTHON_LINK: "false",
+        P_PYTHON_BROWSER: "false",
         P_SITE: "false",
         ...env,
       },
@@ -570,13 +582,16 @@ test("selection step resolves path filters, workflow dispatch and filter-failure
   expect(programsOnly.need_optimizer).toBe("true");
   expect(programsOnly.need_rust_wasip1).toBe("true");
 
-  const pythonLinkOnly = runCentralSelect({ P_PYTHON_LINK: "true" });
-  expect(pythonLinkOnly.any_program).toBe("true");
-  expect(pythonLinkOnly.python_link).toBe("true");
-  expect(pythonLinkOnly.need_wasi_sdk).toBe("true");
-  expect(pythonLinkOnly.need_wasi_libc).toBe("true");
-  expect(pythonLinkOnly.need_optimizer).toBe("false");
-  expect(pythonLinkOnly.need_rust_wasip1).toBe("false");
+  // Python's gates and the CPython compile they need run in browser-webkit only.
+  const pythonBrowserOnly = runCentralSelect({ P_PYTHON_BROWSER: "true" });
+  expect(pythonBrowserOnly.python_browser).toBe("true");
+  expect(pythonBrowserOnly.any_program).toBe("false");
+  expect(pythonBrowserOnly.need_wasi_sdk).toBe("false");
+  expect(pythonBrowserOnly.need_wasi_libc).toBe("false");
+  expect(pythonBrowserOnly.libc_or_browser).toBe("false");
+  expect(pythonBrowserOnly.browser_or_git).toBe("false");
+  expect(pythonBrowserOnly.need_browser_wasi_sdk).toBe("false");
+  expect(runCentralSelect({ P_PYTHON_BROWSER: "" }).python_browser).toBe("true");
 
   const ghOnly = runCentralSelect({ P_GH: "true" });
   expect(ghOnly.any_program).toBe("true");
@@ -647,7 +662,7 @@ test("selection step resolves path filters, workflow dispatch and filter-failure
       "tar",
       "git_wasi",
       "procps",
-      "python_link",
+      "python_browser",
       "site",
     ])
       expect(all[key], `${JSON.stringify(fallbackEnv)}: ${key}`).toBe("true");
@@ -708,20 +723,13 @@ test("the native WASI command harness and shared command-cwd startup inputs sele
     "tar",
     "git_wasi",
     "programs",
-    "python_link",
+    "python_browser",
   ]) {
     expect(selected(group, "packages/waffle/scripts/wasi-libc.json"), group).toBe(true);
     expect(selected(group, "tools/tar-gz.ts"), group).toBe(true);
     expect(selected(group, "tools/wasi-libc-install.ts"), group).toBe(true);
     expect(selected(group, "tools/ci-release-download.ts"), group).toBe(true);
   }
-  for (const path of [
-    "packages/python/scripts/build-python.ts",
-    "packages/python/scripts/link-python.ts",
-    "packages/python/third-party/cpython/provenance.json",
-  ])
-    expect(selected("python_link", path), path).toBe(true);
-  expect(selected("python_link", "packages/python/src/index.ts")).toBe(false);
   for (const unrelated of ["relay_server", "network", "curl", "git_browser"]) {
     expect(selected(unrelated, "packages/waffle/scripts/wasi-libc.json"), unrelated).toBe(false);
   }
@@ -820,9 +828,14 @@ test("relay consumers download one executable fixture before their gates", () =>
     "packages/waffle-relay/scripts/build-server.ts",
   ])
     expect(selected("browser", path), path).toBe(true);
-  // tests/dns-relay-libc.test.ts and both halves of the relay DNS exchange it resolves through.
+  // The relay libc tests (DNS and UDP) and both halves of the relay routes they go through.
   for (const path of [
     "packages/waffle/tests/dns-relay-libc.test.ts",
+    "packages/waffle/tests/udp-relay-libc.test.ts",
+    "packages/waffle/tests/udp-relay-browser-runner.ts",
+    "packages/waffle/tests/public-loopback.ts",
+    "packages/waffle-relay/src/udp-websocket.ts",
+    "packages/waffle-relay/server/src/udp/association.rs",
     "packages/waffle-relay/src/dns-exchange.ts",
     "packages/waffle-relay/src/tcp-client.ts",
     "packages/waffle-relay/src/node-fetch.ts",
@@ -839,16 +852,18 @@ test("relay consumers download one executable fixture before their gates", () =>
     "packages/waffle-relay/conformance/launchers/native.ts",
   ])
     expect(selected("libc", path), path).toBe(true);
-  // The WebKit job runs for libc-only changes, so it installs the staged binary unconditionally
-  // instead of leaving test:libc to build it again.
+  // The WebKit job installs the staged binary for every libc or browser run instead of leaving
+  // test:libc to build it again. Python-only runs need no relay, which artifacts may not stage.
   expect(browserWebkitJob.if).toContain("needs.artifacts.outputs.libc_or_browser == 'true'");
   for (const name of ["Install native relay fixture", "Make the relay fixture executable"])
-    expect(browserWebkitSteps.find((step) => step.name === name)?.if, name).toBeUndefined();
+    expect(browserWebkitSteps.find((step) => step.name === name)?.if, name).toBe(
+      "needs.artifacts.outputs.libc_or_browser == 'true'",
+    );
   for (const [job, steps, command] of [
     [core, coreSteps, "bun run relay:check"],
     [browserParallelJob, browserParallelSteps, "bun run test:browser"],
     [browserWebkitJob, browserWebkitSteps, "bun run test:browser"],
-    // tests/dns-relay-libc.test.ts resolves through the native relay.
+    // tests/dns-relay-libc.test.ts and tests/udp-relay-libc.test.ts go through the native relay.
     [browserWebkitJob, browserWebkitSteps, "bun run test:libc"],
   ] as const) {
     expect(job.needs).toBe("artifacts");
@@ -1666,9 +1681,6 @@ test("programs, program leaves and oracles preserve path selection and ordering"
     expect(record(suite?.env).WASI_SDK_PATH).toBe("${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux");
     expect(record(suite?.env).WASI_LIBC_SCRATCH_ROOT).toBe("${{ runner.temp }}");
   }
-
-  const libcCache = programsSteps.find((step) => step.id === "wasi-libc-cache");
-  expect(String(record(libcCache?.with).key)).toContain("wasi-libc-34.0-runner-temp-v1-");
 
   const rustCache = programsSteps.find((step) => step.id === "shared-rust-cache");
   expect(String(record(rustCache?.with).key)).toContain("p1-true-thr-false-v1-");
@@ -2885,7 +2897,8 @@ test("the Core job runs the Node host conformance cases against its packed archi
     ),
   );
   expect(node).toBeGreaterThanOrEqual(0);
-  expect(record(coreSteps[node]?.with)["node-version"]).toBe("26.12.1");
+  expect(record(coreSteps[node]?.with)["node-version"]).toBe("${{ env.NODE_VERSION }}");
+  expect(record(workflow.env).NODE_VERSION).toBe("26.12.1");
   expect(upload).toBeGreaterThan(pack);
   expect(packCheck).toBeGreaterThan(pack);
   expect(conformance).toBeGreaterThan(packCheck);
@@ -2910,4 +2923,231 @@ test("the Core job runs the Node host conformance cases against its packed archi
   expect(runCentralSelect({ P_NODE_HOST: "false" }).node_host).toBe("false");
   expect(runCentralSelect({ P_NODE_HOST: "true" }).node_host).toBe("true");
   expect(runCentralSelect({ PATHS_OUTCOME: "failure", P_NODE_HOST: "" }).node_host).toBe("true");
+});
+
+const repositoryRoot = fileURLToPath(new URL("../../../", import.meta.url));
+
+/**
+ * Real paths, relative to the repository root, of the `entries` and every file they import
+ * transitively. Path filters and hashFiles see a symlink's target, never the link, so the closure
+ * resolves each one and, as Node does, resolves its imports from the target's directory. An
+ * import that resolves to nothing fails instead of being skipped.
+ */
+function importClosure(entries: readonly string[]): string[] {
+  const transpiler = new Bun.Transpiler({ loader: "ts" });
+  const seen = new Set<string>();
+  const pending = entries.map((entry) => join(repositoryRoot, entry));
+  for (let file = pending.pop(); file !== undefined; file = pending.pop()) {
+    const real = realpathSync(file);
+    if (seen.has(real)) continue;
+    seen.add(real);
+    const imports = transpiler
+      .scanImports(readFileSync(real, "utf8"))
+      .filter((entry) => entry.path.startsWith("."));
+    for (const { path } of imports) {
+      const target = resolve(dirname(real), path);
+      if (!existsSync(target))
+        throw new Error(`${relative(repositoryRoot, real)}: unresolved ${path}`);
+      pending.push(target);
+    }
+  }
+  return Array.from(seen, (path) => relative(repositoryRoot, path)).toSorted();
+}
+
+/** Pins set once in the workflow env and read by the CPython asset key and its build steps. */
+const workflowPins = [
+  "NODE_VERSION",
+  "WASI_SDK_SHA256",
+  "PYTHON_DRIVER_URL",
+  "PYTHON_DRIVER_SHA256",
+] as const;
+
+test("Python's browser gates run in browser-webkit on every CPython build or network input", () => {
+  // Every path the retired link-only filter covered still compiles CPython and runs the gates.
+  for (const path of [
+    ".github/workflows/ci.yml",
+    "package.json",
+    "packages/python/package.json",
+    "bun.lock",
+    ".github/actions/release-downloads/action.yml",
+    ".github/actions/save-release-downloads/action.yml",
+    ".github/actions/setup-tools/action.yml",
+    "tools/ci-release-download.ts",
+    "tools/program-build-tools.ts",
+    "tools/program-optimize.ts",
+    "tools/tar-gz.ts",
+    "tools/wasi-libc-install.ts",
+    "tools/wasi-command-startup-inventory.ts",
+    "tools/program-wasi-command.ts",
+    "packages/waffle/scripts/wasi-libc.json",
+    "packages/waffle/scripts/build-wasi-libc.sh",
+    "packages/python/scripts/build-python.ts",
+    "packages/python/scripts/python-source.ts",
+    "packages/python/third-party/cpython/provenance.json",
+    // tools/wasm-format.ts is a symlink; the filter sees its target.
+    "packages/waffle/memory/wasm-format.ts",
+    // The command harness's own runtime imports.
+    "packages/waffle/proc/control.ts",
+    "packages/waffle/core/control/errno.ts",
+    ".github/actions/wasi-libc-cache/action.yml",
+  ])
+    expect(selected("python_browser", path), path).toBe(true);
+  // The package, its gates, and the network module and host behind CPython's runtime_net imports.
+  for (const path of [
+    "packages/python/src/index.ts",
+    "packages/python/test/network-browser.ts",
+    "packages/python/test/browser-page.ts",
+    "packages/python/scripts/build-test-assets.ts",
+    "packages/waffle/network/src/lib.rs",
+    "packages/waffle/browser/net/host.ts",
+    "packages/waffle/tooling/build-network.ts",
+    ".github/actions/playwright-browsers/action.yml",
+  ])
+    expect(selected("python_browser", path), path).toBe(true);
+  for (const path of [
+    "README.md",
+    "docs/host-abi.md",
+    "site/src/pages/index.astro",
+    "packages/git/src/git.ts",
+    "packages/coreutils/package.json",
+    "packages/waffle/proc/abi.ts",
+    "packages/waffle/tests/sockets-libc.test.ts",
+    "packages/waffle-relay/src/tcp-client.ts",
+  ])
+    expect(selected("python_browser", path), path).toBe(false);
+
+  // The compile's cache key hashes exactly the real paths of the asset script's and command
+  // harness's import closures plus the CPython and libc sources, and the filter selects each one.
+  const restore = browserWebkitSteps.find((step) => step.id === "python-assets");
+  const key = String(record(restore?.with).key);
+  const keyInputs = Array.from(
+    key.match(/hashFiles\((.*)\)/)?.[1]?.matchAll(/'([^']+)'/g) ?? [],
+    (match) => match[1]!,
+  );
+  const closure = importClosure([
+    "packages/python/scripts/build-test-assets.ts",
+    "tools/program-wasi-command.ts",
+  ]);
+  expect(closure).toContain("packages/python/scripts/build-python.ts");
+  expect(closure).toContain("packages/waffle/memory/wasm-format.ts");
+  expect(closure).toContain("packages/waffle/proc/control.ts");
+  expect(closure).not.toContain("tools/wasm-format.ts");
+  expect(keyInputs.toSorted()).toEqual(
+    closure
+      .concat([
+        "packages/python/third-party/cpython/**",
+        "packages/waffle/scripts/wasi-libc.json",
+        "packages/waffle/scripts/build-wasi-libc.sh",
+      ])
+      .toSorted(),
+  );
+  for (const pattern of keyInputs)
+    expect(selected("python_browser", pattern.replace("/**", "/provenance.json")), pattern).toBe(
+      true,
+    );
+  expect(() => importClosure(["packages/python/test/missing-entry.ts"])).toThrow();
+  // Pins live once in the workflow env; the key and the steps read them from there.
+  const env = record(workflow.env);
+  for (const name of workflowPins) expect(typeof env[name], name).toBe("string");
+  expect(key).toStartWith(
+    "python-test-assets-v2-${{ runner.os }}-${{ runner.arch }}-sdk-${{ env.WASI_SDK_SHA256 }}-node-${{ env.NODE_VERSION }}-driver-${{ env.PYTHON_DRIVER_SHA256 }}-${{ hashFiles(",
+  );
+  const rawCi = readFileSync(new URL("../../../.github/workflows/ci.yml", import.meta.url), "utf8");
+  for (const name of workflowPins) expect(rawCi.split(String(env[name])).length - 1, name).toBe(1);
+  expect(
+    record(browserWebkitSteps.find((step) => step.uses === "./.github/actions/setup-tools")?.with)[
+      "node-version"
+    ],
+  ).toBe("${{ env.NODE_VERSION }}");
+
+  // Restore, compile only on a miss, run both gates in all three engines after the job's one
+  // Playwright install, and save the assets once the job passed. browser-parallel runs neither.
+  const python = "needs.artifacts.outputs.python_browser == 'true'";
+  const miss = `${python} && steps.python-assets.outputs.cache-hit != 'true'`;
+  const named = (name: string) => browserWebkitSteps.findIndex((step) => step.name === name);
+  const build = named("Build CPython test assets on a cache miss");
+  const save = named("Save verified CPython test assets after the job passes");
+  const install = named("Install Playwright browsers and system dependencies");
+  const gates = named("Run Python's browser and network gates in all three engines");
+  const sdk = browserWebkitSteps.findIndex((step) => step.id === "sdk");
+  expect(restore?.uses).toBe("actions/cache/restore@v4");
+  expect(restore?.if).toBe(python);
+  expect(record(restore?.with).path).toBe("packages/python/assets");
+  expect(browserWebkitSteps.indexOf(record(restore))).toBeLessThan(sdk);
+  expect(String(browserWebkitSteps[sdk]?.if)).toContain(`(${miss})`);
+  expect(browserWebkitSteps[build]?.if).toBe(miss);
+  const buildRun = String(browserWebkitSteps[build]?.run);
+  expect(buildRun).toContain(
+    'node packages/python/scripts/build-test-assets.ts packages/python/assets "$RUNNER_TEMP/python-build"',
+  );
+  expect(buildRun).toContain('node tools/ci-release-download.ts "$PYTHON_DRIVER_URL" "$archive"');
+  expect(buildRun).toContain(`printf '%s  %s\\n' "$PYTHON_DRIVER_SHA256" "$archive"`);
+  const libcCache = browserWebkitSteps.find(
+    (step) => step.name === "Cache singular patched libc for the CPython compile",
+  );
+  expect(libcCache?.uses).toBe("./.github/actions/wasi-libc-cache");
+  expect(libcCache?.if).toBe(miss);
+  expect(save).toBeGreaterThan(gates);
+  expect(browserWebkitSteps[save]?.if).toBe(`success() && ${miss}`);
+  expect(record(browserWebkitSteps[save]?.with)).toEqual({
+    path: "packages/python/assets",
+    key: "${{ steps.python-assets.outputs.cache-primary-key }}",
+  });
+  expect(gates).toBeGreaterThan(install);
+  // After the libc and WebKit gates, so a Python failure does not hide their results.
+  const libcGate = browserWebkitSteps.findIndex((step) => step.run === "bun run test:libc");
+  const webkitMatrix = browserWebkitSteps.findIndex((step) => step.id === "browser-tests");
+  expect(libcGate).toBeGreaterThan(0);
+  expect(webkitMatrix).toBeGreaterThan(0);
+  expect(gates).toBeGreaterThan(Math.max(libcGate, webkitMatrix));
+  expect(browserWebkitSteps[gates]?.if).toBe(python);
+  expect(String(browserWebkitSteps[gates]?.run).trim().split("\n")).toEqual([
+    "bun run --cwd packages/python test:browser -- chromium firefox webkit",
+    "bun run --cwd packages/python test:network:browser -- chromium firefox webkit",
+  ]);
+  const runs = (steps: readonly Record<string, unknown>[]) =>
+    steps.map((step) => String(step.run ?? "")).join("\n");
+  for (const steps of [browserParallelSteps, programsSteps, coreSteps]) {
+    expect(runs(steps)).not.toContain("build-test-assets.ts");
+    expect(runs(steps)).not.toContain("test:network:browser");
+    expect(runs(steps)).not.toContain("--cwd packages/python test:browser");
+  }
+});
+
+/** The path filters behind a selection output, following its `any` and `pick` derivation. */
+function filtersBehind(output: string): string[] {
+  const script = String(select?.run);
+  const combined = script.match(new RegExp(`^ *${output}=\\$\\(any (.*)\\)$`, "m"));
+  if (combined)
+    return Array.from(combined[1]!.matchAll(/"\$([a-z0-9_]+)"/g), (match) =>
+      filtersBehind(match[1]!),
+    ).flat();
+  const picked = script.match(new RegExp(`^ *${output}=\\$\\(pick "\\$(P_[A-Z0-9_]+)"\\)$`, "m"));
+  if (!picked) throw new Error(`no selection derivation for ${output}`);
+  const source = String(record(select?.env)[picked[1]!]).match(
+    /steps\.paths\.outputs\.([a-z0-9_]+)/,
+  );
+  if (!source) throw new Error(`${picked[1]} reads no path filter`);
+  return [source[1]!];
+}
+
+test("one composite action owns the patched libc cache for every job that restores it", () => {
+  const libcCache = programsSteps.find(
+    (step) => step.name === "Cache singular patched libc for guest programs",
+  );
+  expect(libcCache?.uses).toBe("./.github/actions/wasi-libc-cache");
+  expect(libcCache?.if).toBe("needs.artifacts.outputs.need_wasi_libc == 'true'");
+  const libcAction = readFileSync(
+    new URL("../../../.github/actions/wasi-libc-cache/action.yml", import.meta.url),
+    "utf8",
+  );
+  expect(libcAction).toContain("key: wasi-libc-34.0-runner-temp-v1-");
+  // Every filter that selects the programs job's libc restore, and the CPython compile's, selects
+  // the action that defines it.
+  const consumers = filtersBehind("need_wasi_libc");
+  expect(consumers).toContain("findutils");
+  expect(consumers).toContain("coreutils");
+  expect(consumers.length).toBeGreaterThanOrEqual(10);
+  for (const name of consumers.concat(["python_browser"]))
+    expect(selected(name, ".github/actions/wasi-libc-cache/action.yml"), name).toBe(true);
 });

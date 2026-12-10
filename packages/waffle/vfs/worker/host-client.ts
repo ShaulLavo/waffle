@@ -9,6 +9,7 @@ import { LifetimeAnchors, lifetimeLocks } from "../../core/lifetime.js";
 import { MessageChannelConstructor } from "../../proc/intrinsics/host.js";
 import { Errno, VfsErrnoError, type ErrnoCode } from "../errno.js";
 import type { LastRefDrop } from "../kernel/ofd.js";
+import type { TaskBinding } from "../kernel/task-binding.js";
 import type { PipeSharedHandle } from "../../proc/pipes.js";
 import type {
   MountManager,
@@ -598,17 +599,17 @@ export class VfsWorkerHostClient {
     return client;
   }
 
-  admitGuestLane(pid: number, caller?: CallerContext): Promise<AdmittedGuestLane> {
+  admitGuestLane(context: number, caller?: CallerContext): Promise<AdmittedGuestLane> {
     return this.call({
       type: KernelRequestType.ADMIT_LANE,
-      pid,
+      context,
       ...(caller ? { caller } : {}),
     }) as Promise<AdmittedGuestLane>;
   }
 
   attachGuestLane(
     laneId: number,
-    pid: number,
+    context: number,
     sab: SharedArrayBuffer,
     doorbellPort: MessagePort,
     caller?: CallerContext,
@@ -620,7 +621,7 @@ export class VfsWorkerHostClient {
       {
         type: KernelRequestType.ATTACH_LANE,
         laneId,
-        pid,
+        context,
         sab,
         doorbellPort,
         ...(caller ? { caller } : {}),
@@ -640,18 +641,18 @@ export class VfsWorkerHostClient {
     }) as Promise<void>;
   }
 
-  setTtyTable(pid: number, buffer: SharedArrayBuffer | null): Promise<void> {
+  setTtyTable(context: number, buffer: SharedArrayBuffer | null): Promise<void> {
     return this.call({
       type: KernelRequestType.SET_TTY_TABLE,
-      pid,
+      context,
       buffer,
     }) as Promise<void>;
   }
 
-  initProcessCwd(pid: number, cwd: string, caller?: CallerContext): Promise<number> {
+  initProcessCwd(context: number, cwd: string, caller?: CallerContext): Promise<number> {
     return this.call({
       type: KernelRequestType.INIT_PROCESS_CWD,
-      pid,
+      context,
       cwd,
       ...(caller ? { caller } : {}),
     }) as Promise<number>;
@@ -665,29 +666,32 @@ export class VfsWorkerHostClient {
     return this.call({ type: KernelRequestType.ROLLBACK_PROCESS_CWD, txId }) as Promise<void>;
   }
 
-  exitProcess(pid: number, retiresChildContextKey?: bigint): Promise<void> {
+  exitProcess(context: number, retiresChildContextKey?: bigint): Promise<void> {
     return this.call({
       type: KernelRequestType.EXIT_PROCESS,
-      pid,
+      context,
       ...(retiresChildContextKey !== undefined ? { retiresChildContextKey } : {}),
     }) as Promise<void>;
   }
 
   /**
-   * Clone `fds` of `parentPid` into new staged record `childPid`, each at its `targets` entry
-   * (`0..n-1` when absent); resolves to its fds.
+   * Clone `fds` of `sourceContext` into new staged context `childContext`, each at its `targets`
+   * entry (`0..n-1` when absent); resolves to its fds. Without `task` the child is the source's
+   * exec successor and keeps its task.
    */
   spawnFds(
-    parentPid: number,
-    childPid: number,
+    sourceContext: number,
+    childContext: number,
     fds: readonly number[],
     expectedIncarnations?: readonly number[],
     targets?: readonly number[],
+    task?: TaskBinding,
   ): Promise<number[]> {
     return this.call({
       type: KernelRequestType.SPAWN_FDS,
-      parentPid,
-      childPid,
+      sourceContext,
+      childContext,
+      ...(task ? { task } : {}),
       fds,
       ...(expectedIncarnations ? { expectedIncarnations } : {}),
       ...(targets ? { targets } : {}),
@@ -696,27 +700,29 @@ export class VfsWorkerHostClient {
 
   attachSpawnedLane(
     laneId: number,
-    pid: number,
+    context: number,
     sab: SharedArrayBuffer,
     doorbellPort: MessagePort,
     mode: "adopt" | "create",
-    parentPid: number,
+    sourceContext: number,
     parentCaller: CallerContext,
     generation?: number,
     slotTable?: SharedArrayBuffer,
     retiresChildContextKey?: bigint,
     cwd?: string,
     park?: SharedArrayBuffer,
+    task?: TaskBinding,
   ): Promise<{ readonly stagedCwd: string | null } | undefined> {
     return this.call(
       {
         type: KernelRequestType.ATTACH_SPAWNED_LANE,
         laneId,
-        pid,
+        context,
         sab,
         doorbellPort,
         mode,
-        parentPid,
+        sourceContext,
+        ...(task ? { task } : {}),
         parentCaller,
         ...(generation !== undefined ? { generation } : {}),
         ...(slotTable ? { slotTable } : {}),
@@ -728,8 +734,8 @@ export class VfsWorkerHostClient {
     ) as Promise<{ readonly stagedCwd: string | null } | undefined>;
   }
 
-  publishProcess(pid: number): Promise<void> {
-    return this.call({ type: KernelRequestType.PUBLISH_PROCESS, pid }) as Promise<void>;
+  publishProcess(context: number): Promise<void> {
+    return this.call({ type: KernelRequestType.PUBLISH_PROCESS, context }) as Promise<void>;
   }
 
   /** Admit the process owner's authority lane; its id tags the records it clones. */
@@ -980,13 +986,13 @@ export class VfsWorkerHostClient {
   }
 
   openSocketScope(
-    pid: number,
+    context: number,
     dirHandle: number,
     caller: CallerContext,
   ): Promise<{ readonly scopeId: number; readonly rootIno: number }> {
     return this.call({
       type: KernelRequestType.OPEN_SOCKET_SCOPE,
-      pid,
+      context,
       dirHandle,
       caller,
     }) as Promise<{
@@ -1030,10 +1036,10 @@ export class VfsWorkerHostClient {
     };
   }
 
-  getProcessContext(pid: number): Promise<ProcessContextRef> {
+  getProcessContext(context: number): Promise<ProcessContextRef> {
     return this.call({
       type: KernelRequestType.GET_PROCESS_CONTEXT,
-      pid,
+      context,
     }) as Promise<ProcessContextRef>;
   }
 

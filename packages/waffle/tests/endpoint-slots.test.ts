@@ -173,7 +173,10 @@ test("INSTALL_ENDPOINT refuses guest-chosen pipe ids, zero terminal ids, unknown
   const engine = new VfsEngine();
   await engine.mount({ at: "/", driver: new TmpfsDriver({ rootMode: 0o777 }) });
   const table = new KernelProcessTable(engine);
-  const proc = table.createProcess({ pid: 77, caller: { pid: 77, uid: 0, gid: 0, umask: 0o022 } });
+  const proc = table.createProcess({
+    context: 77,
+    caller: { pid: 77, uid: 0, gid: 0, umask: 0o022 },
+  });
   const grant = { base: RIGHT_FD_READ, inheriting: 0n };
   const install = (kind: number, endpointId: number) =>
     proc.fds.installEndpoint({

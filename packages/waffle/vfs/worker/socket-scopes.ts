@@ -466,7 +466,7 @@ export class SocketScopeRegistry {
         await this.closeDirHandle(req.handle);
         return { response: { id: req.id, ok: true } };
       case KernelRequestType.OPEN_SOCKET_SCOPE: {
-        const result = await this.openScope(req.pid, req.dirHandle, req.caller);
+        const result = await this.openScope(req.context, req.dirHandle, req.caller);
         return {
           response: { id: req.id, ok: true, result },
           settle: async (delivered) => {

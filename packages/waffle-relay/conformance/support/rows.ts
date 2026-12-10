@@ -7,7 +7,7 @@ import { stopAll, type RunningServer } from "../launcher.ts";
 import { nativeRole } from "./role.ts";
 import type { Carrier, Diagnostics } from "../contract.ts";
 import { asError, describe } from "./describe.ts";
-import { currentOwner, pendingWaits, runOwned, type Owner } from "./ownership.ts";
+import { currentOwner, pendingWaits, runOwned, waitFor, type Owner } from "./ownership.ts";
 import { closeTargets, type Target } from "./targets.ts";
 import { terminateAll } from "./websocket.ts";
 
@@ -304,17 +304,20 @@ export async function expectClean(
   return value;
 }
 
-/** Fails unless `promise` settles within `ms`. */
-export async function within<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race([
-      promise,
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error(`${label} did not settle within ${ms} ms`)), ms);
-      }),
-    ]);
-  } finally {
-    clearTimeout(timer);
-  }
+/** Fails unless `promise` settles within `ms`. A row's hang cap names it by `label`. */
+export function within<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  return waitFor(label, async () => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        promise,
+        new Promise<never>((_, reject) => {
+          const late = () => reject(new Error(`${label} did not settle within ${ms} ms`));
+          timer = setTimeout(late, ms);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  });
 }

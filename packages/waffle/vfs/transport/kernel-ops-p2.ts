@@ -344,7 +344,7 @@ async function handleFcntlLock(
   const start = BigInt.asIntN(64, req.arg1);
   const length = BigInt.asIntN(64, req.arg2);
   const file = entry.ofd.resource.file;
-  const holder = { pid: proc.taskPid, fdId: entry.slotId };
+  const holder = { pid: proc.fds.lockOwnerPid, fdId: entry.slotId };
 
   if (cmd === FcntlLockCmd.POSIX_GETLK || cmd === FcntlLockCmd.OFD_GETLK) {
     if (lockType === "unlock") throw new VfsErrnoError(Errno.EINVAL, "F_GETLK forbids unlock");

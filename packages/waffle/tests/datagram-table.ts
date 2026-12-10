@@ -11,12 +11,12 @@ import { NetNamespace } from "../browser/net/namespace.js";
 import type { NetworkEgress } from "../browser/net/outbound.js";
 
 export async function withTable(
-  run: (table: KernelSocketTable) => void | Promise<void>,
+  run: (table: KernelSocketTable, ns: NetNamespace) => void | Promise<void>,
 ): Promise<void> {
   const ns = await NetNamespace.create();
   const table = new KernelSocketTable(ns);
   try {
-    await run(table);
+    await run(table, ns);
   } finally {
     table.dispose();
     ns.dispose();
