@@ -220,11 +220,15 @@ int main(int argc, char **argv) {
   sev_none.sigev_notify = SIGEV_NONE;
   timer_t t_none;
   if (timer_create(CLOCK_MONOTONIC, &sev_none, &t_none) != 0) _exit(23);
-  struct itimerspec spec_none = {{0, 0}, {0, 15000000}};
-  if (timer_settime(t_none, 0, &spec_none, NULL) != 0) _exit(24);
+  /* Read the armed state from a long one-shot, so a slow call between timer_settime and
+     timer_gettime cannot let it expire first, then re-arm a short one-shot to expire. */
+  struct itimerspec spec_none_long = {{0, 0}, {5, 0}};
+  if (timer_settime(t_none, 0, &spec_none_long, NULL) != 0) _exit(24);
   struct itimerspec q_none;
   if (timer_gettime(t_none, &q_none) != 0) _exit(25);
   int none_armed = (q_none.it_value.tv_sec > 0 || q_none.it_value.tv_nsec > 0) ? 1 : 0;
+  struct itimerspec spec_none = {{0, 0}, {0, 15000000}};
+  if (timer_settime(t_none, 0, &spec_none, NULL) != 0) _exit(32);
   struct timespec wait30 = {0, 35000000};
   while (nanosleep(&wait30, &wait30) == -1 && errno == EINTR) {
   }
