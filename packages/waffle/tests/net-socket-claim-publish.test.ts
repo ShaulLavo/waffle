@@ -2,6 +2,8 @@ import { afterEach, expect, test } from "bun:test";
 import type { KernelSocketEndpoint } from "../browser/net/endpoints.js";
 import { CLAIM_CONTENDED, claimLaneSocket } from "../browser/net/socket-claim.js";
 import {
+  NET_CANCEL_CLEAR,
+  NET_CANCEL_SET,
   NET_DOMAIN_UNIX,
   NET_LANE_BYTES,
   NET_LANE_HEADER_BYTES,
@@ -122,7 +124,7 @@ async function createSession(): Promise<Session> {
     const send = (req: Request) => {
       const seq = nextSeq++;
       const slot = req.grant ?? (req.fd === undefined ? undefined : readSharedSlot(cells, req.fd));
-      Atomics.store(words, NET_WORD_CANCEL, 0);
+      Atomics.store(words, NET_WORD_CANCEL, NET_CANCEL_CLEAR);
       Atomics.store(words, NET_WORD_SEQ, seq);
       Atomics.store(words, NET_WORD_OP, req.op);
       Atomics.store(words, NET_WORD_FD, req.fd ?? -1);
@@ -225,7 +227,7 @@ test("a guest cancel restarts a deferred claim before it touches the socket", as
   const sent = s.lane.send({ op: NetOp.SEND, fd: fdA, grant, bytes: BYTES });
   await tick(HELD_MS);
   expect(s.lane.pending()).toBe(true);
-  Atomics.store(s.lane.words, NET_WORD_CANCEL, 1);
+  Atomics.store(s.lane.words, NET_WORD_CANCEL, NET_CANCEL_SET);
   s.lane.port.postMessage({ type: "cancel", seq: sent.seq } satisfies SocketLaneMessage);
   expect((await sent.reply).kind).toBe(NET_REPLY_RESTART);
   release();
