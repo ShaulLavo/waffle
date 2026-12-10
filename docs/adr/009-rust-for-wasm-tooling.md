@@ -34,8 +34,9 @@ them regardless.
 - **Native build.** A native binary processes program packages when they are built. Each package
   records the SHA-256 of the processed bytes together with the tool's transform revision and
   profile. At launch, a binary whose bytes, revision and profile match its record is compiled
-  directly, with no rewrite. Any other binary takes the runtime path, so packages prepared by an
-  older revision are processed again instead of loading with stale instrumentation.
+  directly, with no rewrite. A record that doesn't match fails to load and names the rebuild.
+  Processed bytes can't be processed a second time, so packages are rebuilt for each transform
+  revision. A binary with no record takes the runtime path.
 - **Wasm build.** A `wasm32-unknown-unknown` build of the same core. No generated `.wasm` is
   checked in. The runtime loads it lazily, and only for a binary that was not
   prepared, so pay-for-use loading holds: a page that runs only prepared programs never fetches it.
