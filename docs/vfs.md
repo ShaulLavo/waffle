@@ -194,9 +194,9 @@ and SIGTTOU as blocked, as a Linux thread that blocks them does: its read of the
 terminal fails with `EIO` and its write goes through. The process's last slot of the endpoint
 decides when the hold goes. The lane that closes that slot releases it when it installed it;
 otherwise, or when that lane goes before reading its close reply, the kernel tells the page,
-which hands the release to the owner. The epoch's end
-releases every hold it kept, so a release that arrives after it does nothing. An exec moves the
-holds of the endpoints it carries to its successor. Exec and spawn refuse a relayed synthetic file or terminal with `ENOTSUP`.
+which hands the release to the owner. The epoch's end releases every hold it kept, so a release
+that arrives after it does nothing. An exec moves the holds of the endpoints it carries to its
+successor. Exec and spawn refuse a relayed synthetic file or terminal with `ENOTSUP`.
 
 If the kernel cannot release a reference it holds, because the page no longer serves the pipe or
 the relay failed to load, the page reports it as a runtime error. A lost filesystem kernel ends

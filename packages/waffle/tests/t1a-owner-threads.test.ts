@@ -143,6 +143,15 @@ function sealExec(p: Process): void {
   expect(controlCas(p.row.imageAdmission, 0, p.epoch, -p.epoch)).toBe(p.epoch);
 }
 
+/** Seal `p`'s epoch for an exec and start its successor: the successor's epoch. */
+function execToSuccessor(p: Process): number {
+  sealExec(p);
+  const successor = p.epoch + 1;
+  expect(controlCas(p.row.imageAdmission, 0, -p.epoch, successor)).toBe(-p.epoch);
+  expect(releaseArbiterExecing(p.row.signals.arbiter, MAIN_THREAD_ID)).toBe(true);
+  return successor;
+}
+
 function caught(run: () => unknown): unknown {
   try {
     run();
@@ -651,7 +660,7 @@ describe("owner-first thread admission", () => {
     });
     const reservation = state.threads.reserveThread(p.handle, p.epoch);
     sealExec(p);
-    // The seal is observed when the permits are next decided, which drops the reservation.
+    // A later owner turn decides the permits after the seal; the binding still reads the seal.
     state.threads.settlePermits(p.handle.pid);
     const refused = caught(() =>
       state.threads.bindThread(reservation, { key: 54, parkLane: lane().lane }),
@@ -680,6 +689,37 @@ describe("owner-first thread admission", () => {
     expect((refused as ProcessError).errno).toBe(ProcessErrno.AGAIN);
     expect(state.threads.image(56)).toBeUndefined();
   });
+
+  // An exec's successor epoch restarts thread ids, so the predecessor's late bind or drop names
+  // the same tid as the successor's reservation. A reservation is matched by identity, not tid.
+  for (const late of ["bind", "drop"] as const) {
+    test(`a predecessor's late ${late} leaves the exec successor's reservation bindable`, () => {
+      const p = process();
+      const { threads } = owner();
+      threads.registerMain({
+        key: 57,
+        handle: p.handle,
+        generation: p.epoch,
+        parkLane: lane().lane,
+      });
+      const stale = threads.reserveThread(p.handle, p.epoch);
+      const successor = execToSuccessor(p);
+      threads.registerMain({
+        key: 58,
+        handle: p.handle,
+        generation: successor,
+        parkLane: lane().lane,
+      });
+      const fresh = threads.reserveThread(p.handle, successor);
+      expect(fresh.tid).toBe(stale.tid);
+      if (late === "bind")
+        expect(
+          caught(() => threads.bindThread(stale, { key: 59, parkLane: lane().lane })),
+        ).toBeInstanceOf(ProcessError);
+      else threads.dropReservation(stale);
+      expect(threads.bindThread(fresh, { key: 60, parkLane: lane().lane }).tid).toBe(fresh.tid);
+    });
+  }
 
   test("grantPermit defers a bound image's grant through a job stop", () => {
     const p = process();
