@@ -486,19 +486,25 @@ export function closeSlots(
   let errno = 0;
   for (let start = 0; start < slots.length; start += perRequest) {
     const count = Math.min(perRequest, slots.length - start);
-    const payload = new Uint8Array(count * CLOSE_ENTRY_BYTES);
-    const view = new DataView(payload.buffer);
-    for (let index = 0; index < count; index++) {
-      const slot = slots[start + index]!;
-      const word = slot.held ? (slot.fd | CLOSE_ENTRY_HELD) >>> 0 : slot.fd;
-      view.setUint32(index * CLOSE_ENTRY_BYTES, word, true);
-      view.setUint32(index * CLOSE_ENTRY_BYTES + CLOSE_ENTRY_INCARNATION, slot.incarnation, true);
-    }
+    const payload = encodeSlotCloses(slots, start, count);
     const reply = client.invokeSync(VfsOpcode.CLOSE_MANY, 0, BigInt(count), 0n, 0n, payload);
     if (errno === 0) errno = reply.errno;
     if (released) reportReleases(slots, start, reply.payload, released);
   }
   if (errno !== 0) throw new VfsErrnoError(errno as ErrnoCode, "Slot close failed");
+}
+
+/** Encode `count` entries of `slots` from `start` as a `CLOSE_MANY` payload. */
+function encodeSlotCloses(slots: readonly SlotClose[], start: number, count: number): Uint8Array {
+  const payload = new Uint8Array(count * CLOSE_ENTRY_BYTES);
+  const view = new DataView(payload.buffer);
+  for (let index = 0; index < count; index++) {
+    const slot = slots[start + index]!;
+    const word = slot.held ? (slot.fd | CLOSE_ENTRY_HELD) >>> 0 : slot.fd;
+    view.setUint32(index * CLOSE_ENTRY_BYTES, word, true);
+    view.setUint32(index * CLOSE_ENTRY_BYTES + CLOSE_ENTRY_INCARNATION, slot.incarnation, true);
+  }
+  return payload;
 }
 
 /** Run `released` for each entry from `start` whose verdict byte says the lane releases it. */
