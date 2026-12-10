@@ -1,39 +1,19 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { createSocket } from "node:dgram";
 import { releaseWhen, runOk, withLibcRuntime, type Launcher } from "./libc-egress-runtime.js";
-import { UdpEgressWorld, type TransportSocket, type UdpTransport } from "./udp-egress-world.js";
+import { hostUdpTransport } from "./host-udp.js";
+import { UdpEgressWorld } from "./udp-egress-world.js";
 
 // A real C UDP client reaches native UDP peers on this host through the datagram egress of the
 // record its process holds. tooling/test-wasi-libc.ts builds the fixtures.
 const fixtures = process.env.WAFFLE_LIBC_FIXTURES;
-const HOST = "127.0.0.1";
 const UDP = "/bin/udp";
 const FIXTURE = "libc-udp-egress.wasm";
 const CLOSE_WAIT_MS = 30_000;
 
-/** Host UDP sockets on the loopback interface, one per transport endpoint. */
-const hostUdp: UdpTransport = {
-  open(onMessage) {
-    const socket = createSocket("udp4");
-    socket.on("message", (message, from) => onMessage(new Uint8Array(message), from.port));
-    return new Promise<TransportSocket>((resolve, reject) => {
-      socket.once("error", reject);
-      socket.bind(0, HOST, () => {
-        socket.off("error", reject);
-        resolve({
-          port: socket.address().port,
-          send: (bytes, port) => socket.send(bytes, port, HOST),
-          close: () => socket.close(),
-        });
-      });
-    });
-  },
-};
-
 let world: UdpEgressWorld;
 
 beforeEach(async () => {
-  world = new UdpEgressWorld(hostUdp);
+  world = new UdpEgressWorld(hostUdpTransport());
   await world.start();
 });
 

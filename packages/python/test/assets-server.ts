@@ -1,7 +1,8 @@
 import { fileURLToPath } from "node:url";
 import { createServer } from "node:http";
+import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { resolve, sep } from "node:path";
+import { dirname, resolve, sep } from "node:path";
 
 export interface TestServer {
   readonly origin: string;
@@ -16,10 +17,20 @@ function contentType(path: string): string {
   return "application/octet-stream";
 }
 
+/**
+ * The runtime's generated `dist/`. Node resolves the package to `dist/index.js` and Bun to the
+ * source `index.ts`, so walk up from either entry to the package root first.
+ */
+function runtimeDist(): string {
+  let directory = dirname(fileURLToPath(import.meta.resolve("@waffle-os/runtime")));
+  while (!existsSync(resolve(directory, "package.json"))) directory = dirname(directory);
+  return resolve(directory, "dist");
+}
+
 export async function serveTestFiles(root: string): Promise<TestServer> {
+  const runtimeRoot = runtimeDist();
   const server = createServer(async (request, response) => {
     const pathname = new URL(request.url ?? "/", "http://localhost").pathname;
-    const runtimeRoot = fileURLToPath(new URL(".", import.meta.resolve("@waffle-os/runtime")));
     const base = resolve(pathname.startsWith("/waffle-dist/") ? runtimeRoot : root);
     const suffix = pathname.startsWith("/waffle-dist/")
       ? pathname.slice("/waffle-dist".length)

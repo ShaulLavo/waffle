@@ -1,62 +1,17 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { createSocket, type Socket } from "node:dgram";
 import { createRing } from "../browser/net/ring.js";
 import { DNS, dnsCases, exchangeMismatches, HOSTS_PATH } from "./dns-cases.js";
-import { answer, framed, header, query, Rcode, RrType, type Zone } from "./dns-lab.js";
-import { DnsWorld, type DnsTransport } from "./dns-world.js";
+import { framed, header, query, Rcode, RrType } from "./dns-lab.js";
+import { DnsWorld } from "./dns-world.js";
+import { hostDnsTransport } from "./host-udp.js";
 import { runOk, withLibcRuntime, type Launcher, type LibcRuntime } from "./libc-egress-runtime.js";
 
 // musl's resolver in a real C program asks the kernel forwarder at 127.0.0.1:53, which forwards
 // to the `resolve` egress of the program's record; under Bun each record's lab zone is a DNS
 // server on this host's loopback. tooling/test-wasi-libc.ts builds the fixtures.
 const fixtures = process.env.WAFFLE_LIBC_FIXTURES;
-const HOST = "127.0.0.1";
 const FIXTURE = "libc-dns.wasm";
 const ABORT_WAIT_MS = 30_000;
-
-/** Host UDP DNS servers, one per lab zone, and a client socket per exchange. */
-function hostDnsTransport(): DnsTransport {
-  const servers = new Map<Zone, Promise<{ socket: Socket; port: number }>>();
-  const serve = (zone: Zone) => {
-    const socket = createSocket("udp4");
-    socket.on("message", (message, from) => {
-      const answered = answer(zone, new Uint8Array(message));
-      if (!answered) return;
-      setTimeout(() => socket.send(answered.message, from.port, from.address), answered.delayMs);
-    });
-    return new Promise<{ socket: Socket; port: number }>((resolve) =>
-      socket.bind(0, HOST, () => resolve({ socket, port: socket.address().port })),
-    );
-  };
-  return {
-    async exchange(zone, sent, signal) {
-      let server = servers.get(zone);
-      if (!server) servers.set(zone, (server = serve(zone)));
-      const { port } = await server;
-      const client = createSocket("udp4");
-      return new Promise<Uint8Array>((resolve, reject) => {
-        const done = () => {
-          signal.removeEventListener("abort", aborted);
-          client.close();
-        };
-        const aborted = () => {
-          done();
-          reject(new Error("aborted"));
-        };
-        signal.addEventListener("abort", aborted, { once: true });
-        client.on("message", (message) => {
-          done();
-          resolve(new Uint8Array(message));
-        });
-        client.send(sent, port, HOST);
-      });
-    },
-    dispose() {
-      for (const server of servers.values()) void server.then(({ socket }) => socket.close());
-      servers.clear();
-    },
-  };
-}
 
 let world: DnsWorld;
 

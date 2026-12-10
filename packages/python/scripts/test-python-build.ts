@@ -26,6 +26,7 @@ import {
   familyRecipe,
   familyTargetRoot,
   pythonAuditScript,
+  pythonGuestVerification,
   pythonHostRunnerTemplate,
   pythonStartupRouteId,
   repositoryRoot,
@@ -62,26 +63,32 @@ function wasmFunctionBody(instructions: readonly number[]): number[] {
   return wasmInteger(body.length).concat(body);
 }
 
-function sharedCommandCwdFixture(): Buffer {
+/**
+ * A minimal interpreter with Waffle's shared command-cwd startup. `networkImports` adds
+ * `runtime_net` function imports after `runtime_proc.cwd`, the way waffle-sockets.o links them.
+ */
+function sharedCommandCwdFixture(networkImports: readonly string[] = []): Buffer {
+  // Defined functions follow the imports, so their indices shift by the network import count.
+  const at = (index: number) => index + networkImports.length;
   const types = [2, 0x60, 0, 0, 0x60, 2, 0x7f, 0x7f, 1, 0x7f];
-  const imports = [1].concat(wasmText("runtime_proc"), wasmText("cwd"), [0, 1]);
+  const network = networkImports.flatMap((name) =>
+    wasmText("runtime_net").concat(wasmText(name), [0, 1]),
+  );
+  const imports = [1 + networkImports.length].concat(
+    wasmText("runtime_proc"),
+    wasmText("cwd"),
+    [0, 1],
+    network,
+  );
   const functions = [5, 0, 0, 0, 0, 0];
   const memory = [1, 1, 1].concat(wasmInteger(4096));
-  const exports = [2].concat(wasmText("_start"), [0, 1], wasmText("memory"), [2, 0]);
-  const store = (offset: number, value: number) => [
-    0x41,
-    offset,
-    0x41,
-    value,
-    0x36,
-    0x02,
-    0x00,
-  ];
+  const exports = [2].concat(wasmText("_start"), [0, at(1)], wasmText("memory"), [2, 0]);
+  const store = (offset: number, value: number) => [0x41, offset, 0x41, value, 0x36, 0x02, 0x00];
   const code = [5].concat(
     // 1: _start -> __waffle_init_command_cwd, __wasm_call_ctors, __main_void
-    wasmFunctionBody([0x10, 2, 0x10, 3, 0x10, 5]),
+    wasmFunctionBody([0x10, at(2), 0x10, at(3), 0x10, at(5)]),
     // 2: __waffle_init_command_cwd -> runtime_proc.cwd(0, 0), __wasilibc_set_initial_cwd
-    wasmFunctionBody([0x41, 0, 0x41, 0, 0x10, 0, 0x1a, 0x10, 4]),
+    wasmFunctionBody([0x41, 0, 0x41, 0, 0x10, 0, 0x1a, 0x10, at(4)]),
     // 3: __wasm_call_ctors
     wasmFunctionBody(store(4, 1)),
     // 4: __wasilibc_set_initial_cwd
@@ -90,15 +97,15 @@ function sharedCommandCwdFixture(): Buffer {
     wasmFunctionBody(store(12, 3)),
   );
   const names = [5].concat(
-    [1],
+    [at(1)],
     wasmText("_start"),
-    [2],
+    [at(2)],
     wasmText("__waffle_init_command_cwd"),
-    [3],
+    [at(3)],
     wasmText("__wasm_call_ctors"),
-    [4],
+    [at(4)],
     wasmText("__wasilibc_set_initial_cwd"),
-    [5],
+    [at(5)],
     wasmText("__main_void"),
   );
   return Buffer.from(
@@ -145,15 +152,13 @@ test("CPython uses the singular helper with explicit monorepo and family roots",
   assert.equal(familyTargetRoot, resolve(import.meta.dirname, "../.build/python"));
   const source = readFileSync(new URL("./build-python.ts", import.meta.url), "utf8");
   assert.match(source, /wasiSysrootCommand\(recipe\)/);
-  assert.match(
-    source,
-    /wasiBuildConfiguration\(\{ \.\.\.recipe, env \}, \{ commandCwd: true \}\)/,
-  );
+  assert.match(source, /wasiBuildConfiguration\(\{ \.\.\.recipe, env \}, pythonLinkOptions\)/);
+  assert.match(source, /const pythonLinkOptions = \{ commandCwd: true, sockets: true \} as const;/);
   assert.match(source, /verifyLinkedInventoryArtifacts/);
   assert.doesNotMatch(source, /\.\/wasi-build\.ts|\.\/verify-wasi-guests\.ts/);
 });
 
-test("official build stages link shared waffle-command-cwd.o, use the Node WASI command runner, and cap memory", async (context) => {
+test("official build stages link shared waffle-command-cwd.o and waffle-sockets.o, use the Node WASI command runner, and cap memory", async (context) => {
   const wasiFixture = createReceiptedWasiRecipe({
     env: {
       PATH: "/tools",
@@ -228,19 +233,27 @@ test("official build stages link shared waffle-command-cwd.o, use the Node WASI 
       pythonHostRunnerTemplate(),
       "--",
       "--config-cache",
+      "--enable-ipv6",
     ]);
     assert.ok(stageArgs[2]?.includes(commandHarness));
     const optimized = `--target=wasm32-wasip1 --sysroot=${wasiFixture.config.sysroot} -Oz -flto`;
     assert.equal(step.env.CFLAGS, `${optimized} ${expectedSjljCompileFlags.join(" ")}`);
-    assert.equal(step.env.CPPFLAGS, `--target=wasm32-wasip1 --sysroot=${wasiFixture.config.sysroot}`);
+    assert.equal(
+      step.env.CPPFLAGS,
+      `--target=wasm32-wasip1 --sysroot=${wasiFixture.config.sysroot}`,
+    );
     // LTO generates code at the final link, so the link carries the backend SjLj flags.
     assert.equal(
       step.env.LDFLAGS,
-      `${optimized} -Wl,--max-memory=268435456 ${[wasiFixture.config.commandCwdObject].concat(expectedSjljLinkFlags).join(" ")}`,
+      `${optimized} -Wl,--max-memory=268435456 ${[wasiFixture.config.commandCwdObject, wasiFixture.config.socketsObject].concat(expectedSjljLinkFlags).join(" ")}`,
     );
   }
   assert.deepEqual(verified, [
-    { path: result.guest, options: { sdk: wasiFixture.sdk, commandCwd: "shared" } },
+    { path: result.guest, options: pythonGuestVerification(wasiFixture.sdk) },
+  ]);
+  assert.deepEqual(pythonGuestVerification(wasiFixture.sdk).requiredImports, [
+    "runtime_net.socket",
+    "runtime_net.sendto",
   ]);
   assert.deepEqual(inventoryChecks, [
     {
@@ -338,13 +351,21 @@ function createDisassemblerStub(context: TestContext): string {
   context.after(() => rmSync(sdk, { recursive: true, force: true }));
   mkdirSync(resolve(sdk, "bin"), { recursive: true });
   const objdump = resolve(sdk, "bin/llvm-objdump");
+  // The calls sharedCommandCwdFixture's bodies make. Its defined functions follow every import,
+  // so their indices move with the runtime_net imports the fixture carries.
   writeFileSync(
     objdump,
-    `#!/bin/bash
-case "$1" in
-  --disassemble-symbols=_start) printf '  call 2\\n  call 3\\n  call 5\\n' ;;
-  --disassemble-symbols=__waffle_init_command_cwd) printf '  call 0\\n  call 4\\n' ;;
-esac
+    `#!/usr/bin/env node
+const { readFileSync } = process.getBuiltinModule("node:fs");
+const [flag, path] = process.argv.slice(2);
+const module = new WebAssembly.Module(readFileSync(path));
+const imports = WebAssembly.Module.imports(module).filter((entry) => entry.kind === "function");
+const at = (index) => index + imports.length - 1;
+const calls = {
+  "--disassemble-symbols=_start": [at(2), at(3), at(5)],
+  "--disassemble-symbols=__waffle_init_command_cwd": [0, at(4)],
+}[flag] ?? [];
+for (const index of calls) console.log(\`  call \${index}\`);
 `,
   );
   chmodSync(objdump, 0o755);
@@ -360,7 +381,10 @@ function resolveTestSdk(context: TestContext): string {
 test("a validated artifact stages without building and rejects legacy or altered interpreters", (context) => {
   const { directory, output, put } = fixture(context);
   const sdk = resolveTestSdk(context);
-  const interpreter = sharedCommandCwdFixture();
+  const required = pythonGuestVerification().requiredImports ?? [];
+  const interpreter = sharedCommandCwdFixture(
+    required.map((name) => name.slice("runtime_net.".length)),
+  );
   put("artifact/python.wasm", interpreter);
   put("artifact/python.NOTICES.txt", "license text");
   put("artifact/python-licenses.json", "{}");
@@ -369,17 +393,15 @@ test("a validated artifact stages without building and rejects legacy or altered
       (name) => [name, sha256(readFileSync(resolve(output, name)))],
     ),
   );
-  put(
-    "artifact/python-build.json",
-    JSON.stringify({
-      cpython: pythonSource.revision,
-      waffle: "d0c5f8a1a9a6723c2f9fccf5df8544b8aad84a00",
-      appliedPatches: [],
-      startupRouteId: pythonStartupRouteId,
-      commandCwd: "shared",
-      assets,
-    }),
-  );
+  const receipt = {
+    cpython: pythonSource.revision,
+    waffle: "d0c5f8a1a9a6723c2f9fccf5df8544b8aad84a00",
+    appliedPatches: [],
+    startupRouteId: pythonStartupRouteId,
+    commandCwd: "shared",
+    assets,
+  };
+  put("artifact/python-build.json", JSON.stringify(receipt));
   const staged = resolve(directory, "staged");
   stagePythonArtifact(output, staged, sdk);
   assert.deepEqual(
@@ -410,16 +432,24 @@ test("a validated artifact stages without building and rejects legacy or altered
       readFileSync(resolve(output, path)),
       path,
     );
+  // A producer from before the sockets link: same CPython and startup route, an authentic
+  // receipt, but its interpreter still binds the libc socket stubs that return ENOSYS.
+  const preNetwork = sharedCommandCwdFixture();
+  put("artifact/python.wasm", preNetwork);
+  put(
+    "artifact/python-build.json",
+    JSON.stringify({ ...receipt, assets: { ...assets, "python.wasm": sha256(preNetwork) } }),
+  );
+  assert.throws(
+    () => stagePythonArtifact(output, resolve(directory, "pre-network"), sdk),
+    /missing required import runtime_net\.socket/,
+  );
+  put("artifact/python.wasm", interpreter);
   put(
     "artifact/python-build.json",
     JSON.stringify({
-      cpython: pythonSource.revision,
-      waffle: "d0c5f8a1a9a6723c2f9fccf5df8544b8aad84a00",
-      appliedPatches: [],
-      startupRouteId: pythonStartupRouteId,
-      commandCwd: "shared",
+      ...receipt,
       sourcePatch: { path: "patches/cpython-wasi-cwd.patch", sha256: "0".repeat(64) },
-      assets,
     }),
   );
   assert.throws(

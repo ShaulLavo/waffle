@@ -33,6 +33,7 @@ import {
   wasiBuildConfiguration,
   wasiSysrootCommand,
   type WasiBuildRecipe,
+  type WasiGuestVerification,
 } from "../../../tools/program-build-tools.ts";
 import { verifyLinkedInventoryArtifacts } from "../../../tools/wasi-command-startup-inventory.ts";
 import { wasiLibcNotices } from "../../../tools/program-notices.ts";
@@ -49,6 +50,13 @@ export const familyRecipe: WasiBuildRecipe = {
   waffle: waffleSourceRoot,
 };
 const buildPrefix = "cross-build/wasm32-wasip1";
+/**
+ * The interpreter links shared command-cwd startup and Waffle's sockets object, whose musl
+ * resolver and `runtime_net` sockets replace libc.a's failing socket and netdb stubs.
+ */
+const pythonLinkOptions = { commandCwd: true, sockets: true } as const;
+/** Only `waffle-sockets.o` imports `runtime_net`; a link that fell back to the stubs has none. */
+const pythonRequiredImports = ["runtime_net.socket", "runtime_net.sendto"] as const;
 
 export function pythonHostRunnerTemplate(
   nodeExecutable = process.execPath,
@@ -97,6 +105,8 @@ function pythonBuildRecipe(
         pythonHostRunnerTemplate(),
         "--",
         "--config-cache",
+        // configure turns IPv6 off for every WASI host unless asked; Waffle has AF_INET6.
+        "--enable-ipv6",
       ],
       env: hostEnv,
     },
@@ -248,16 +258,19 @@ function assertPythonProducerReceipt(receipt: Record<string, unknown>) {
   assert.equal(receipt.sourcePatch, undefined, "Legacy Python PWD startup patch must be absent");
 }
 
-function guestVerification(sdk?: string) {
-  return sdk === undefined
-    ? { commandCwd: "shared" as const }
-    : { sdk, commandCwd: "shared" as const };
+/**
+ * The checks every interpreter passes, whether freshly linked or staged from an accepted producer.
+ * The required imports reject an interpreter linked against the libc socket stubs.
+ */
+export function pythonGuestVerification(sdk?: string): WasiGuestVerification {
+  const checks = { commandCwd: "shared", requiredImports: pythonRequiredImports } as const;
+  return sdk === undefined ? checks : { sdk, ...checks };
 }
 
 export function stagePythonArtifact(source: string, output: string, sdk?: string) {
   const manifest = validatePythonPayload(source);
   const wasmPath = resolve(source, "python.wasm");
-  const verification = guestVerification(sdk);
+  const verification = pythonGuestVerification(sdk);
   verifyWasiGuest(wasmPath, verification);
   verifyLinkedInventoryArtifacts([{ routeId: pythonStartupRouteId, wasmPath }], sdk ? { sdk } : {});
   const receipt = object(JSON.parse(readFileSync(resolve(source, "python-build.json"), "utf8")));
@@ -311,7 +324,7 @@ import {resolve} from "node:path";
 import {readFileSync} from "node:fs";
 import {Wasi,installLibcProfile,SharedFilesystem,VfsRuntimeClient} from ${JSON.stringify(pathToFileURL(bundle.api).href)};
 import {installNodeWorkers,liveNodeWorkers,stopNodeWorkers} from ${JSON.stringify(pathToFileURL(nodeWorkerHost).href)};
-import {commandProcessImports} from ${JSON.stringify(pathToFileURL(commandHarness).href)};
+import {commandProcessImports,stockRuntimeNet} from ${JSON.stringify(pathToFileURL(commandHarness).href)};
 const output=process.argv[1];
 const module=new WebAssembly.Module(readFileSync(resolve(output,"python.wasm")));
 installNodeWorkers();
@@ -334,13 +347,13 @@ function run(fixture) {
   const env={PYTHONDONTWRITEBYTECODE:"1",...(fixture.env??{})};
   // The kernel cwd feeds both runtime_proc.cwd and libc's runtime_fs cwd calls.
   assert.equal(fs.chdir(cwd),0,cwd);
-  const wasi=new Wasi({args:[${JSON.stringify(pythonSource.argv0)}].concat(fixture.args),env,fs,preopens:{"/":"/"},namespaces:{runtime_proc:commandProcessImports(()=>{if(!memory)throw new Error("Python memory is required before runtime_proc");return memory;},cwd)},stdout:bytes=>out.push(Buffer.from(bytes)),stderr:bytes=>err.push(Buffer.from(bytes)),stdin:cap=>{const chunk=input.subarray(0,cap);input=input.subarray(chunk.length);return chunk;},sleep(){throw Error("Unexpected blocking Python call");}});
+  const wasi=new Wasi({args:[${JSON.stringify(pythonSource.argv0)}].concat(fixture.args),env,fs,preopens:{"/":"/"},namespaces:{runtime_proc:commandProcessImports(()=>{if(!memory)throw new Error("Python memory is required before runtime_proc");return memory;},cwd),runtime_net:stockRuntimeNet},stdout:bytes=>out.push(Buffer.from(bytes)),stderr:bytes=>err.push(Buffer.from(bytes)),stdin:cap=>{const chunk=input.subarray(0,cap);input=input.subarray(chunk.length);return chunk;},sleep(){throw Error("Unexpected blocking Python call");}});
   try {
     if(wasi.needsFilesystemExtension(module))installLibcProfile(wasi);
     const imports=wasi.imports(module);
     for(const entry of WebAssembly.Module.imports(module)) {
       assert.equal(entry.kind,"function");
-      assert.ok(["wasi_snapshot_preview1","runtime_proc","runtime_fs"].includes(entry.module),entry.module+"."+entry.name);
+      assert.ok(["wasi_snapshot_preview1","runtime_proc","runtime_fs","runtime_net"].includes(entry.module),entry.module+"."+entry.name);
       assert.equal(typeof imports[entry.module]?.[entry.name],"function",entry.module+"."+entry.name);
     }
     const instance=new WebAssembly.Instance(module,imports);
@@ -464,6 +477,15 @@ function pythonUsageCases(): readonly PythonUsageCase[] {
       status: 7,
       stdout: "['/home/guest/python-case.py', 'alpha']\npayload input\n",
       stderr: "script-stderr\n",
+    },
+    {
+      // A host without Waffle's kernel sockets reports ENOSYS from every runtime_net import.
+      args: [
+        "-c",
+        "import errno,select,socket\ntry: socket.socket(socket.AF_INET6)\nexcept OSError as e: print(errno.errorcode[e.errno], socket.has_ipv6)",
+      ],
+      status: 0,
+      stdout: "ENOSYS True\n",
     },
     {
       cwd: "/home/guest",
@@ -625,7 +647,7 @@ export async function compilePythonWasi(work: string, options: PythonCompileOpti
     : await preparePythonSource(root, work);
   const [command, args] = wasiSysrootCommand(recipe);
   execute(command, args, { cwd: recipe.root, env, stdio: "inherit" });
-  const config = wasiBuildConfiguration({ ...recipe, env }, { commandCwd: true });
+  const config = wasiBuildConfiguration({ ...recipe, env }, pythonLinkOptions);
   assert.ok(hasSysrootOutputs(config.sysroot), `Incomplete Waffle sysroot: ${config.sysroot}`);
   const steps = pythonBuildRecipe(config, env);
   for (const step of steps) {
@@ -637,7 +659,7 @@ export async function compilePythonWasi(work: string, options: PythonCompileOpti
   }
   const host = resolve(source, buildPrefix);
   const guest = resolve(host, "python.wasm");
-  verifier(guest, { sdk: config.sdk, commandCwd: "shared" });
+  verifier(guest, pythonGuestVerification(config.sdk));
   verifyInventory([{ routeId: pythonStartupRouteId, wasmPath: guest }], {
     sdk: config.sdk,
   });
@@ -662,10 +684,10 @@ async function runPythonBuild(output: string, work: string) {
 
 async function qualifyPythonArtifact(output: string, work: string, nativeOracle: unknown = null) {
   auditWaffleSource(repositoryRoot);
-  const config = wasiBuildConfiguration(familyRecipe, { commandCwd: true });
+  const config = wasiBuildConfiguration(familyRecipe, pythonLinkOptions);
   const recipe = pythonBuildRecipe(config, process.env);
   const wasmPath = resolve(output, "python.wasm");
-  verifyWasiGuest(wasmPath, { sdk: config.sdk, commandCwd: "shared" });
+  verifyWasiGuest(wasmPath, pythonGuestVerification(config.sdk));
   verifyLinkedInventoryArtifacts([{ routeId: pythonStartupRouteId, wasmPath }], {
     sdk: config.sdk,
   });
