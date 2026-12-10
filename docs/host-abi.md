@@ -1135,8 +1135,12 @@ stop cancel every active timer handle.
   `ITIMER_REAL` (`0`), writing/reading a 32-byte little-endian `waffle_raw_itimerval`
   (`interval_sec: i64`, `interval_usec: i64`, `value_sec: i64`, `value_usec: i64`). `ITIMER_VIRTUAL`
   (`1`) and `ITIMER_PROF` (`2`) return `-ENOTSUP`; other values return `-EINVAL`. `ITIMER_REAL`
-  expiry delivers ordinary `SIGALRM`. In Phase 1 fork child mode, `itimer_get` and disarming
-  `itimer_set` report zero without touching parent timers; arming returns `-ENOSYS`.
+  expiry delivers ordinary `SIGALRM`. Once the deadline passes, an armed timer reads 1 µs until
+  ProcessOwner processes the expiration, as on Linux. After that, a one-shot timer reads 0 and a
+  periodic one reads the time to its next deadline. Expiry follows ordinary signal rules: a blocked
+  `SIGALRM` stays pending even when ignored, and an unblocked ignored one is discarded. In Phase 1
+  fork child mode, `itimer_get` and disarming `itimer_set` report zero without touching parent
+  timers; arming returns `-ENOSYS`.
 - `runtime_proc.timer_create(clockid: i32, notify: i32, signo: i32, sival_lo: u32, sival_hi: u32, out_id_ptr: u32) -> i32`:
   creates a per-process POSIX timer (up to 64 active per logical process; `-EAGAIN` when full) on
   `CLOCK_REALTIME` (`0`) or `CLOCK_MONOTONIC` (`1`), writing a positive `i32` timer ID to
@@ -1149,7 +1153,9 @@ stop cancel every active timer handle.
   POSIX timer using a 32-byte `waffle_raw_itimerspec` (`interval_sec: i64`, `interval_nsec: i32`,
   4-byte pad, `value_sec: i64`, `value_nsec: i32`, 4-byte pad). Only `TIMER_ABSTIME` (`1`) is
   valid in `flags`. Relative arming uses ProcessOwner's clock; `TIMER_ABSTIME` on `CLOCK_MONOTONIC`
-  aligns the guest Worker's monotonic origin against ProcessOwner. Each timer queues at most one
+  aligns the guest Worker's monotonic origin against ProcessOwner. Past its deadline, a
+  `SIGEV_SIGNAL` timer reads 1 ns until ProcessOwner processes the expiration, and a periodic
+  `SIGEV_NONE` timer reads the time to its next period. Each timer queues at most one
   pending `SI_TIMER` notification; additional expirations before claim accumulate in the overrun
   counter (clamped to `DELAYTIMER_MAX`), while ignored or default-ignore dispositions reject
   notification without altering `overrunLast`. Timer-generated `SIGCONT` always resumes a stopped
@@ -2207,8 +2213,8 @@ return `EINVAL` (`28`); offsets above `Number.MAX_SAFE_INTEGER` return `EOVERFLO
 
 ## Kernel POSIX sockets (`runtime_net`)
 
-Guests that import `runtime_net`, receive launch network connectors, or inherit a kernel socket
-descriptor receive a per-worker 68 KiB shared lane (`NET_LANE_BYTES`) routed to the Page-owned
+Guests that import `runtime_net` or inherit a kernel socket descriptor receive a per-worker 68 KiB
+shared lane (`NET_LANE_BYTES`) routed to the Page-owned
 `KernelSocketRouter`. All 15 imports return a positive WASI errno (`0` = `SUCCESS`), validate guest
 memory spans before side effects (`EFAULT`, `21`), reacquire guest `Memory` after blocking calls,
 and check process liveness before returning:
@@ -2296,6 +2302,26 @@ non-recycled `NET_WORD_PARK` word with cancel-before-effect signal handling. Non
 or socket writes through `Wasi.fd_write`, `Wasi.sock_send`, `runtime_proc.write`, and
 `runtime_net.send` without `MSG_NOSIGNAL` raise mask-aware `SIGPIPE` on the main thread (and are
 discarded on non-main threads and host diagnostic writes).
+
+### Outbound egress
+
+Each process holds one page-owned `NetworkEgress` record (`{ connect?, datagram?, resolve? }`).
+A worker launch that passes `WorkerLaunchOptions.networkEgress` sets it for that process from that
+launch on, once the page accepts the launch; a refused launch changes nothing. Waffle copies the
+record once and never sends it to a Worker. A launch without one keeps the process's record across
+`exec`. A spawned or `fork()`ed child takes the record of the image that issued it, whether or not
+that image has a socket lane. The page captures it when it receives the spawn, so a parent that
+later execs with another record or is reaped before the child launches does not change it. A spawn
+from an image the page did not launch, such as a host command, gives the child no record. The page
+drops an image's record once the owner settles that image after `exec` or exit. A
+`fork()` child in child mode connects with its parent's record. The record does not decide whether
+a process gets a lane.
+
+A non-loopback TCP `connect` calls the caller's `connect` and keeps that connection for its
+lifetime: a connected descriptor inherited by another process, or kept after its parent exits,
+still reaches the same peer. An unconnected socket carries no authority; its `connect` uses the
+calling process's record and returns `ENETUNREACH` when that record has no `connect`. Waffle does
+not read `datagram` or `resolve` yet.
 
 ## Fork (Phase 1)
 

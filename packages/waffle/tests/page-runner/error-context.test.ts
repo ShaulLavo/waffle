@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { ProcessError } from "../../core/control/errors.js";
 import { spawnError } from "../../proc/start-failure.js";
 import { formatHostError } from "../../testing/page-runner/protocol.js";
+import { hostileErrorField } from "../fixtures/hostile-error.js";
 
 test("native cause class, message, stack and mapped numeric errno reach the page report", () => {
   const native = new RangeError("Out of memory");
@@ -25,13 +26,13 @@ test("nested causes stop at a bounded depth and cyclic causes terminate", () => 
   expect(nested).not.toContain("wrapper 95");
   expect(nested).not.toContain("unreachable tail");
   const cyclic = new Error("cycle");
-  Object.defineProperty(cyclic, "cause", { value: cyclic });
+  cyclic.cause = cyclic;
   expect(formatHostError(cyclic)).toContain("[circular]");
 });
 
 test("oversized values and aggregate width stay within the escaped wire budget", () => {
   const error = new ProcessError(29, '😀\u0000"\\'.repeat(100_000));
-  Object.defineProperty(error, "cause", { value: new Error("native tail") });
+  error.cause = new Error("native tail");
   error.stack = "stack".repeat(100_000);
   const text = formatHostError(new AggregateError(Array(100).fill(error), "aggregate"));
   expect(new TextEncoder().encode(JSON.stringify(text)).byteLength).toBeLessThanOrEqual(8192);
@@ -76,7 +77,7 @@ test("aggregate cause accessors and indexed getters are not invoked", () => {
   const error = new AggregateError([], "safe aggregate");
   Object.defineProperty(error, "errors", { value: values });
   expect(() => formatHostError(error)).not.toThrow();
-  Object.defineProperty(error, "errors", {
+  hostileErrorField(error, "errors", {
     get: () => {
       reads++;
       throw new Error("private");

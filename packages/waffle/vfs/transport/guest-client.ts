@@ -8,9 +8,8 @@ import {
 } from "../../proc/intrinsics/core.js";
 import {
   afterNativePromise,
-  atomicsWaitAsync,
-  atomicsWaitAsyncFor,
   cancelTimeout,
+  hasAtomicsWaitAsync,
   KickFlag,
   closePort,
   createDeferredVoid,
@@ -122,16 +121,21 @@ import {
   createLaneView,
   loadI64,
   storeI64,
+  nativeLaneWordWait,
   type LaneView,
+  type LaneWordWait,
   LaneCancel,
   PIN_DESC_NONE,
   GUEST_FRAME_SEQ_START,
 } from "./lane-layout.js";
 import { OpenAccess } from "../../core/open-access.js";
+import { waitCancellableSync } from "./guest-sync-wait.js";
 import { SLOT_CLOSED, type SlotClosed } from "../../core/slot-closed.js";
 
 /** Longest async park before a reply wait rechecks its lane, should a wake be lost. */
 const REPLY_RECHECK_MS = 50;
+
+const ignoreEvent = (): void => {};
 
 /**
  * Guest-side VFS transport client (Spec Section 10 + frozen Phase 0 transport decision).
@@ -148,6 +152,10 @@ export class VfsGuestClient {
   private readonly port: MessagePort;
   private readonly park: Int32Array | undefined;
   private readonly replyRecheckMs: number | null;
+  /** Undefined where the engine has no `Atomics.waitAsync`. */
+  private readonly replyWait: LaneWordWait | undefined;
+  private readonly onAttachReady: () => void;
+  private readonly beforeWriteFrame: (frameSeq: number) => void;
   private readonly attachGeneration: number;
   private attachReady: boolean;
   private cancelAttachWait: (() => void) | undefined;
@@ -173,6 +181,11 @@ export class VfsGuestClient {
     this.park = options.park;
     this.replyRecheckMs =
       options.replyRecheckMs === undefined ? REPLY_RECHECK_MS : options.replyRecheckMs;
+    this.replyWait =
+      options.replyWait ??
+      (hasAtomicsWaitAsync ? nativeLaneWordWait(this.replyRecheckMs) : undefined);
+    this.onAttachReady = options.onAttachReady ?? ignoreEvent;
+    this.beforeWriteFrame = options.beforeWriteFrame ?? ignoreEvent;
     this.ownerEpoch = options.ownerEpoch;
     this.attachGeneration =
       (options.attachGeneration ?? atomicsLoad(this.view.ctrl, WORD_TARGET_GENERATION)) | 0;
@@ -1118,6 +1131,7 @@ export class VfsGuestClient {
       throw new VfsOwnerLostError("Filesystem lane attachment was replaced");
     }
     this.attachReady = true;
+    this.onAttachReady();
     return true;
   }
 
@@ -1139,7 +1153,7 @@ export class VfsGuestClient {
           if (st === LaneState.OWNER_LOST) throw new VfsOwnerLostError();
           return this.collectTerminalReply(inc);
         }
-        const waited = this.waitCancellableSync(control);
+        const waited = waitCancellableSync(this, this.park, control);
         if (waited.state === LaneState.OWNER_LOST) throw new VfsOwnerLostError();
         const terminal = this.collectTerminalReply(inc);
         if (waited.stoppedByJob && terminal.errno === Errno.EINTR) {
@@ -1157,71 +1171,6 @@ export class VfsGuestClient {
       }
       return reply;
     }
-  }
-
-  /**
-   * Park untimed on the per-Worker park word (or lane wait sequence without one), cancelling the
-   * kernel call once a signal, job-stop, or fatal unwind arrives. Fatal unwinds rethrow only after
-   * the kernel settles, and job-stop parks only after the lane returns to IDLE (I10).
-   */
-  private waitCancellableSync(control: SyncWaitControl): {
-    readonly state: number;
-    readonly stoppedByJob: boolean;
-  } {
-    const ctrl = this.view.ctrl;
-    const park = this.park;
-    let unwind: { readonly error: unknown } | undefined;
-    let cancelled = false;
-    let stoppedByJob = false;
-    while (true) {
-      const seq = park ? atomicsLoad(park, 0) : atomicsLoad(ctrl, WORD_WAIT_SEQ);
-      const st = this.settledLaneState();
-      if (st !== undefined) {
-        this.rethrowIfUnwound(st, unwind);
-        return { state: st, stoppedByJob };
-      }
-      if (!cancelled) {
-        const trigger = this.pollCancelTrigger(control);
-        unwind = trigger.unwind;
-        cancelled = trigger.cancelled;
-        stoppedByJob = trigger.stoppedByJob;
-      }
-      if (park) atomicsWait(park, 0, seq);
-      else atomicsWait(ctrl, WORD_WAIT_SEQ, seq);
-    }
-  }
-
-  private rethrowIfUnwound(state: number, unwind: { readonly error: unknown } | undefined): void {
-    if (!unwind) return;
-    if (state === LaneState.DONE) atomicsStore(this.view.ctrl, WORD_STATE, LaneState.IDLE);
-    throw unwind.error;
-  }
-
-  private pollCancelTrigger(control: SyncWaitControl): {
-    readonly unwind: { readonly error: unknown } | undefined;
-    readonly cancelled: boolean;
-    readonly stoppedByJob: boolean;
-  } {
-    const unwind = pollActive(control);
-    const stopped = control.isJobStopped?.() === true;
-    const interrupted = control.interruptPending?.() === true;
-    const cancelled = unwind !== undefined || stopped || interrupted;
-    if (cancelled) this.requestCancel();
-    return {
-      unwind,
-      cancelled,
-      stoppedByJob: cancelled && stopped && unwind === undefined && !interrupted,
-    };
-  }
-
-  private settledLaneState(): number | undefined {
-    const ctrl = this.view.ctrl;
-    const st = atomicsLoad(ctrl, WORD_STATE);
-    if (st === LaneState.DONE || st === LaneState.FRAME_TO_GUEST || st === LaneState.OWNER_LOST) {
-      return st;
-    }
-    if (atomicsLoad(ctrl, WORD_OWNER_EPOCH) !== this.ownerEpoch) return LaneState.OWNER_LOST;
-    return undefined;
   }
 
   private runSimpleAsync(
@@ -1405,11 +1354,8 @@ export class VfsGuestClient {
       finish();
       return;
     }
-    if (atomicsWaitAsync) {
-      const res =
-        this.replyRecheckMs === null
-          ? atomicsWaitAsync(ctrl, WORD_WAIT_SEQ, seq)
-          : atomicsWaitAsyncFor(ctrl, WORD_WAIT_SEQ, seq, this.replyRecheckMs);
+    if (this.replyWait) {
+      const res = this.replyWait(ctrl, WORD_WAIT_SEQ, seq);
       if (!res.async) {
         finish();
         return;
@@ -1562,6 +1508,7 @@ export class VfsGuestClient {
     iovecs: readonly Uint8Array[],
     cursor: IovecCursor,
   ): boolean {
+    this.beforeWriteFrame(expectedSeq);
     this.assertOwnerLive();
     this.assertFrameMatch(inc, expectedSeq);
     const nextLen = gatherFromIovecs(iovecs, cursor, this.view.payload, LANE_PAYLOAD_BYTES);

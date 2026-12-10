@@ -138,49 +138,43 @@ export function sameStorageEntry(a: StorageEntry, b: StorageEntry): boolean {
     }
   }
 }
+/** A page verdict: a pass, or a failure that carries its error text. */
+function verdict(value: Record<string, unknown>): boolean {
+  return value.status === "pass" || (value.status === "fail" && typeof value.error === "string");
+}
+function caseReport(value: Record<string, unknown>): boolean {
+  return typeof value.caseId === "string";
+}
+function always(): boolean {
+  return true;
+}
+/** The shape check for each page report kind. Kinds outside this closed set are unsupported. */
+const bodyShapes: Readonly<Record<Body["kind"], (value: Record<string, unknown>) => boolean>> = {
+  hello: (value) => typeof value.token === "string" && typeof value.group === "string",
+  "peer-ready": always,
+  "transition-ready": (value) =>
+    typeof value.transitionId === "string" && value.transitionId.length > 0,
+  list: (value) => "cases" in value,
+  allocation: (value) => storageEntry(value.entry),
+  "worker-settled": (value) =>
+    storageEntry(value.entry) &&
+    value.entry.kind === "service-worker" &&
+    (value.outcome === "registered" || value.outcome === "rejected"),
+  "case-start": caseReport,
+  "case-ready": caseReport,
+  "case-teardown": caseReport,
+  "task-end": (value) => caseReport(value) && typeof value.operation === "string" && verdict(value),
+  "case-end": (value) => caseReport(value) && verdict(value),
+  error: (value) => typeof value.message === "string",
+  "doc-complete": always,
+  "retire-ready": always,
+  "run-complete": (value) => Array.isArray(value.remaining) && value.remaining.every(storageEntry),
+};
+function bodyKind(kind: unknown): kind is Body["kind"] {
+  return typeof kind === "string" && Object.hasOwn(bodyShapes, kind);
+}
 function validBody(value: Record<string, unknown>): boolean {
-  switch (value.kind) {
-    case "hello":
-      return typeof value.token === "string" && typeof value.group === "string";
-    case "peer-ready":
-      return true;
-    case "transition-ready":
-      return typeof value.transitionId === "string" && value.transitionId.length > 0;
-    case "list":
-      return "cases" in value;
-    case "allocation":
-      return storageEntry(value.entry);
-    case "worker-settled":
-      return (
-        storageEntry(value.entry) &&
-        value.entry.kind === "service-worker" &&
-        (value.outcome === "registered" || value.outcome === "rejected")
-      );
-    case "case-start":
-    case "case-ready":
-    case "case-teardown":
-      return typeof value.caseId === "string";
-    case "task-end":
-      return (
-        typeof value.caseId === "string" &&
-        typeof value.operation === "string" &&
-        (value.status === "pass" || (value.status === "fail" && typeof value.error === "string"))
-      );
-    case "case-end":
-      return (
-        typeof value.caseId === "string" &&
-        (value.status === "pass" || (value.status === "fail" && typeof value.error === "string"))
-      );
-    case "error":
-      return typeof value.message === "string";
-    case "doc-complete":
-    case "retire-ready":
-      return true;
-    case "run-complete":
-      return Array.isArray(value.remaining) && value.remaining.every(storageEntry);
-    default:
-      return false;
-  }
+  return bodyKind(value.kind) && bodyShapes[value.kind](value);
 }
 export function parseMessage(value: unknown): Message {
   if (

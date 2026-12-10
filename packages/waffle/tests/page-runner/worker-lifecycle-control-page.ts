@@ -1,7 +1,7 @@
 import { startPage } from "../../testing/page-runner/page-main.js";
-import { installPublicationBootstrap } from "./publication-bootstrap.js";
+import { installPublicationCloseBridge } from "./publication-bootstrap.js";
 
-installPublicationBootstrap();
+installPublicationCloseBridge();
 declare global {
   interface Window {
     __lifecycleWorker?: Worker;

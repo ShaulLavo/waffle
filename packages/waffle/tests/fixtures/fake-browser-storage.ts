@@ -3,6 +3,8 @@
  * at a time and roll back on abort) and Web Locks (with `ifAvailable` and abortable waits).
  * The fixture records native BroadcastChannel subscriptions and closes any left at teardown.
  */
+import { replaceNativeProperty } from "./native-property.ts";
+
 type Key = number | string | readonly Key[];
 interface Entry {
   readonly key: Key;
@@ -100,6 +102,8 @@ class FakeTransaction {
   onabort: (() => void) | null = null;
   private readonly ops: (() => void)[] = [];
   private aborted = false;
+  /** The abort records no `error`, as a browser may report one. */
+  private errorless = false;
   private finished = false;
 
   constructor(private readonly db: FakeDatabase) {
@@ -120,6 +124,11 @@ class FakeTransaction {
     if (this.finished) throw new DOMException("Transaction finished", "InvalidStateError");
     this.aborted = true;
   }
+  /** `abort()`, leaving `error` null through `onabort`. */
+  abortWithoutError(): void {
+    this.abort();
+    this.errorless = true;
+  }
   private async run(): Promise<void> {
     const snapshot = new Map(Array.from(this.db.stores, ([name, data]) => [name, new Map(data)]));
     while (this.ops.length > 0 && !this.aborted) {
@@ -132,7 +141,7 @@ class FakeTransaction {
       return;
     }
     for (const [name, data] of snapshot) this.db.stores.set(name, data);
-    this.error ??= new DOMException("Transaction aborted", "AbortError");
+    if (!this.errorless) this.error ??= new DOMException("Transaction aborted", "AbortError");
     this.onabort?.();
   }
   private runOp(op: () => void): void {
@@ -340,19 +349,21 @@ function observeChannels() {
   const channels = new Map<string, Set<BroadcastChannel>>();
   const prototype = BroadcastChannel.prototype;
   const { addEventListener, close } = prototype;
-  const ownAdd = Object.getOwnPropertyDescriptor(prototype, "addEventListener");
-  prototype.addEventListener = function (
-    this: BroadcastChannel,
-    type: string,
-    listener: EventListenerOrEventListenerObject,
-    options?: boolean | AddEventListenerOptions,
-  ) {
-    addEventListener.call(this, type, listener, options);
-    if (type !== "message") return;
-    const peers = channels.get(this.name) ?? new Set();
-    peers.add(this);
-    channels.set(this.name, peers);
-  };
+  const restoreAdd = replaceNativeProperty(prototype, "addEventListener", {
+    writable: true,
+    value: function (
+      this: BroadcastChannel,
+      type: string,
+      listener: EventListenerOrEventListenerObject,
+      options?: boolean | AddEventListenerOptions,
+    ) {
+      addEventListener.call(this, type, listener, options);
+      if (type !== "message") return;
+      const peers = channels.get(this.name) ?? new Set();
+      peers.add(this);
+      channels.set(this.name, peers);
+    },
+  });
   prototype.close = function (this: BroadcastChannel) {
     close.call(this);
     channels.get(this.name)?.delete(this);
@@ -360,8 +371,7 @@ function observeChannels() {
   return {
     channels,
     restore() {
-      if (ownAdd) Object.defineProperty(prototype, "addEventListener", ownAdd);
-      else Reflect.deleteProperty(prototype, "addEventListener");
+      restoreAdd();
       prototype.close = close;
       for (const peers of channels.values()) for (const peer of peers) close.call(peer);
     },

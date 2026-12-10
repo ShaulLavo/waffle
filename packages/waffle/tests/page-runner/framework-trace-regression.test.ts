@@ -213,9 +213,20 @@ test("a body admitted before physical pairing joins before the actual disposal f
   }, false));
 
 const terminal = { event: "response:cleanup", iframeId: "file", messageId: 1 };
-function pageFixture(snapshot: () => string) {
+/** A pending-work set whose reservations fail while `failing` is set. */
+class ReservationSet extends Set<Promise<void>> {
+  failing = false;
+  constructor(private readonly failure: Error) {
+    super();
+  }
+  override add(work: Promise<void>): this {
+    if (this.failing) throw this.failure;
+    return super.add(work);
+  }
+}
+function pageFixture(snapshot: () => string, pending?: Set<Promise<void>>) {
   const bodies: object[] = [];
-  const owner = new FrameworkTracePageOwner("tester", () => true);
+  const owner = new FrameworkTracePageOwner("tester", () => true, pending);
   if (owner.document.kind !== "tester") throw new Error("Wrong trace role");
   owner.document.bind({ snapshot, releaseOriginalRpc: () => {} });
   owner.admit("generation", "file", {
@@ -277,13 +288,11 @@ for (const operation of ["withResolvers", "resolve", "add", "delete"] as const) 
 
 test("an internal bookkeeping allocation failure is sticky without replacing the original return", async () => {
   const marker = new Error("failed owned reservation");
+  const pending = new ReservationSet(marker);
   const control = pageFixture(() => {
-    Reflect.set(control.owner, "addPending", () => {
-      throw marker;
-    });
+    pending.failing = true;
     return "must not commit";
-  });
-  const add = Reflect.get(control.owner, "addPending");
+  }, pending);
   const receiver = {},
     returned = {};
   const post = tracePostObserver(
@@ -295,7 +304,7 @@ test("an internal bookkeeping allocation failure is sticky without replacing the
     expect(post.call(receiver, terminal)).toBe(returned);
     expect(Reflect.get(control.owner, "failed")).toBe(true);
   } finally {
-    Reflect.set(control.owner, "addPending", add);
+    pending.failing = false;
   }
   control.owner.posted(terminal);
   await turn();

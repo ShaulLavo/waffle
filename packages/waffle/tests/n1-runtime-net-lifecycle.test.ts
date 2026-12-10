@@ -1113,9 +1113,11 @@ test("I10 pre-published NET_WORD_CANCEL prevents side effects across send, conne
     slotTable: identity.slotTable!,
     lane: laneSab,
     port: ch.port1,
-    connect: async () => {
-      outboundCalls++;
-      throw new Error("unexpected outbound connect");
+    egress: {
+      connect: async () => {
+        outboundCalls++;
+        throw new Error("unexpected outbound connect");
+      },
     },
   });
 

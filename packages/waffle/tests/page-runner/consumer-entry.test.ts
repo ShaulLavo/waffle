@@ -1134,6 +1134,43 @@ test("signals during bounded teardown neither resurrect dispatch nor invent exec
     expect(d.stopCalls).toBe(1);
     expect(d.navigations).toBe(3);
   }));
+test("a watchdog setup failure leaves no interrupt listener registered", () =>
+  fixture(async (root) => {
+    const controller = new AbortController();
+    const abortListeners = new Set<unknown>();
+    spyOn(controller.signal, "addEventListener").mockImplementation(
+      (type: string, listener: unknown) => {
+        if (type === "abort") abortListeners.add(listener);
+      },
+    );
+    spyOn(controller.signal, "removeEventListener").mockImplementation(
+      (type: string, listener: unknown) => {
+        if (type === "abort") abortListeners.delete(listener);
+      },
+    );
+    const before = { SIGINT: process.listeners("SIGINT"), SIGTERM: process.listeners("SIGTERM") };
+    const host = {
+      ...processSuiteHost,
+      every: () => {
+        throw new Error("WATCHDOG_SETUP");
+      },
+    };
+    let factoryCalls = 0;
+    const run = runPageSuiteWith(
+      adapter(),
+      () => {
+        factoryCalls++;
+        return driver();
+      },
+      options(root, { signal: controller.signal }),
+      host,
+    );
+    await expect(run).rejects.toThrow("WATCHDOG_SETUP");
+    expect(factoryCalls).toBe(0);
+    expect(process.listeners("SIGINT")).toEqual(before.SIGINT);
+    expect(process.listeners("SIGTERM")).toEqual(before.SIGTERM);
+    expect(abortListeners.size).toBe(0);
+  }));
 test("expiry immediately before finish retirement stays a genuine execution failure", () =>
   fixture(async (root) => {
     const clock = { now: 1_000_000 },

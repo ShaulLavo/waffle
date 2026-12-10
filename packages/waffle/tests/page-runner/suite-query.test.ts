@@ -17,7 +17,8 @@ async function queryFixture(query: unknown, inspect?: (url: URL) => Promise<void
     label: "query",
     request: () => ({}),
   };
-  if (query !== undefined) Reflect.set(item, "query", query);
+  const untrusted: { query?: unknown } = item;
+  if (query !== undefined) untrusted.query = query;
   const adapter: SuiteAdapter<Record<string, never>> = {
     suite: "query-control",
     inventory: () => [item],

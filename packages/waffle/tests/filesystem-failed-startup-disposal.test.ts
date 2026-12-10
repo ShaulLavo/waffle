@@ -605,15 +605,12 @@ function abortAfterInit(controller: AbortController, reason: unknown, hops: numb
   return class AbortAfterInit extends Kernel {
     private initId: number | undefined;
     private handler: ((event: MessageEvent) => void) | null = null;
-    constructor() {
-      super();
-      // The fixture's `onmessage` is an own field: wrap whatever the page assigns to it.
-      Object.defineProperty(this, "onmessage", {
-        get: () => (event: MessageEvent) => this.received(event),
-        set: (handler: ((event: MessageEvent) => void) | null) => {
-          this.handler = handler;
-        },
-      });
+    // Wrap whatever handler the page assigns.
+    override get onmessage(): ((event: MessageEvent) => void) | null {
+      return (event: MessageEvent) => this.received(event);
+    }
+    override set onmessage(handler: ((event: MessageEvent) => void) | null) {
+      this.handler = handler;
     }
     override postMessage(message: KernelWorkerRequest): void {
       if (message.type === "init") this.initId = message.id;

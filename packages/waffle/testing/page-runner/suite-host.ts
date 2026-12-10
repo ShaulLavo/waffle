@@ -526,43 +526,12 @@ export async function runPageSuiteWith<R>(
   { timeout, every, pause }: SuiteHost,
 ): Promise<SuiteResult> {
   const { started, port, page } = runConfiguration(adapter, options);
+  const { required, selectedCases, selected, run, collector, budgets } = selectCases(
+    adapter,
+    options,
+  );
   const controller = new AbortController();
-  let expire = () => {};
-  const stopWatchdog = every(25, () => expire());
-  let selection: ReturnType<typeof selectCases<R>>;
-  try {
-    selection = selectCases(adapter, options);
-  } catch (error) {
-    stopWatchdog();
-    throw error;
-  }
-  const { required, selectedCases, selected, run, collector, budgets } = selection;
-  let firstCommandFailure: FirstCommandFailure | null = null;
-  let failureObserved = false;
-  const observeFailure = (facts: NativeCommandFailure): void => {
-    if (failureObserved) return;
-    failureObserved = true;
-    collector.diagnostics.freeze("native-command-failure");
-    const hostNow = performance.now();
-    const state = collector.active;
-    const lastHeartbeatAgeMs = state?.doc ? hostNow - state.heartbeatAt : null;
-    firstCommandFailure = Object.freeze({
-      client: facts.client,
-      operation: null,
-      phase: null,
-      method: facts.method,
-      path: facts.path,
-      dispatchedAt: facts.dispatchedAt,
-      settledAt: facts.settledAt,
-      stage: facts.stage,
-      status: facts.status,
-      abort: facts.abort,
-      errorName: facts.errorName,
-      errorCode: facts.errorCode,
-      hostNow,
-      lastHeartbeatAgeMs,
-    });
-  };
+  const commandFailures = new CommandFailures(collector);
   let scratch = "",
     driver: Driver | undefined,
     fixture: ReturnType<typeof serveCollector> | undefined;
@@ -644,10 +613,6 @@ export async function runPageSuiteWith<R>(
     }
     if (scratch) scratchCleanup = await removeScratch(scratch, stopped && diagnosticsSaved);
   };
-  process.on("SIGINT", interrupted);
-  process.on("SIGTERM", interrupted);
-  options.signal?.addEventListener("abort", interrupted, { once: true });
-  if (options.signal?.aborted) interrupted();
   const signal = controller.signal;
   const runDeadline = started + budgets.run;
   let resultWait: { state: DocumentState; deadline: number } | undefined;
@@ -684,6 +649,7 @@ export async function runPageSuiteWith<R>(
       };
     },
   };
+  const stopWatchdog = every(25, () => decide());
   // Execution ends before cleanup opens: the expiry is settled, and no later deadline can cancel
   // the cleanup that follows.
   const endExecution = () => {
@@ -696,8 +662,6 @@ export async function runPageSuiteWith<R>(
     decide();
     signal.throwIfAborted();
   };
-  expire = decide;
-  decide();
   async function document(
     group: Group,
     item: SuiteCase<R> | null,
@@ -889,6 +853,9 @@ export async function runPageSuiteWith<R>(
       collector.fail("storage-cleanup", String(cleanupError));
     }
   }
+  // Installed after every setup step that can throw, and removed in the outermost `finally`, so a
+  // failed setup or teardown never leaves them registered. `checkExecution` settles any expiry first.
+  const stopInterrupts = onInterrupt(options.signal, interrupted);
   try {
     checkExecution();
     const root =
@@ -940,7 +907,7 @@ export async function runPageSuiteWith<R>(
       await untilAborted(startup, signal);
     }
     checkExecution();
-    driver = factory(scratch, observeFailure);
+    driver = factory(scratch, commandFailures.observe);
     checkExecution();
     const startupTimeoutMs = driver.startupTimeoutMs ?? 20_000;
     await bounded(
@@ -965,36 +932,22 @@ export async function runPageSuiteWith<R>(
       console.log(`${collector.outcomes[item.id]?.status} ${item.id}`);
     }
     await document({ id: "finish", role: "finish", caseIds: [] }, null);
-    storage = {
-      status:
-        collector.runComplete &&
-        !collector.failures.some((item) => item.category === "storage-cleanup")
-          ? "confirmed"
-          : "unconfirmed",
-      detail: "Finish document exact-ledger deletion and final acknowledgement",
-    };
+    storage = storageCleanup(adapter, collector, RunEnd.finished);
   } catch (error) {
     endExecution();
     collector.fail(driver?.uncertain ? "driver-lost" : "host", String(error));
     await interruptedFinish(error);
-    let status: CleanupStep["status"];
-    if (collector.runComplete && collector.remaining?.length === 0) status = "confirmed";
-    else status = collector.ledger.length ? "unconfirmed" : "not-created";
-    storage = {
-      status,
-      detail: "Run stopped; exact registered ledger retained in result",
-    };
+    storage = storageCleanup(adapter, collector, RunEnd.stopped);
   } finally {
-    endExecution();
-    await stop();
-    process.removeListener("SIGINT", interrupted);
-    process.removeListener("SIGTERM", interrupted);
-    options.signal?.removeEventListener("abort", interrupted);
+    try {
+      endExecution();
+      await stop();
+    } finally {
+      stopInterrupts();
+    }
   }
   sealed = true;
   sealAssets(fixture);
-  if (!adapter.policy.allocation && !adapter.serviceWorker)
-    storage = { status: "not-created", detail: "suite declares no durable allocations" };
   const cleanup = {
     ...driverCleanup,
     server,
@@ -1005,7 +958,7 @@ export async function runPageSuiteWith<R>(
   const exit = resultExit(collector, cleanup, options.filter);
   const result: SuiteResult = {
     diagnostics: collector.diagnostics.snapshot(),
-    firstCommandFailure,
+    firstCommandFailure: commandFailures.first,
     suite: adapter.suite,
     run,
     required,
@@ -1057,6 +1010,76 @@ export async function runPageSuiteWith<R>(
   Object.freeze(snapshot.firstCommandFailure);
   await writeResult(options.resultPath, snapshot);
   return snapshot;
+}
+/** Records the first native command failure a driver reports, with the host's view at that time. */
+class CommandFailures {
+  first: FirstCommandFailure | null = null;
+  private observed = false;
+  constructor(private readonly collector: Collector) {}
+  readonly observe = (facts: NativeCommandFailure): void => {
+    if (this.observed) return;
+    this.observed = true;
+    this.collector.diagnostics.freeze("native-command-failure");
+    const hostNow = performance.now();
+    const state = this.collector.active;
+    const lastHeartbeatAgeMs = state?.doc ? hostNow - state.heartbeatAt : null;
+    this.first = Object.freeze({
+      client: facts.client,
+      operation: null,
+      phase: null,
+      method: facts.method,
+      path: facts.path,
+      dispatchedAt: facts.dispatchedAt,
+      settledAt: facts.settledAt,
+      stage: facts.stage,
+      status: facts.status,
+      abort: facts.abort,
+      errorName: facts.errorName,
+      errorCode: facts.errorCode,
+      hostNow,
+      lastHeartbeatAgeMs,
+    });
+  };
+}
+/** Calls `interrupted` on SIGINT, SIGTERM or the caller's abort until the returned stop. */
+function onInterrupt(signal: AbortSignal | undefined, interrupted: () => void): () => void {
+  process.on("SIGINT", interrupted);
+  process.on("SIGTERM", interrupted);
+  signal?.addEventListener("abort", interrupted, { once: true });
+  if (signal?.aborted) interrupted();
+  return () => {
+    process.removeListener("SIGINT", interrupted);
+    process.removeListener("SIGTERM", interrupted);
+    signal?.removeEventListener("abort", interrupted);
+  };
+}
+/** How the run's case execution ended. */
+const RunEnd = { finished: "finished", stopped: "stopped" } as const;
+type RunEnd = (typeof RunEnd)[keyof typeof RunEnd];
+/**
+ * What the run can confirm about its durable storage cleanup. A finished run relies on the finish
+ * document's exact-ledger deletion; a stopped one retains its registered ledger in the result.
+ */
+function storageCleanup<R>(
+  adapter: SuiteAdapter<R>,
+  collector: Collector,
+  end: RunEnd,
+): CleanupStep {
+  if (!adapter.policy.allocation && !adapter.serviceWorker)
+    return { status: "not-created", detail: "suite declares no durable allocations" };
+  if (end === RunEnd.finished) {
+    const cleaned =
+      collector.runComplete &&
+      !collector.failures.some((item) => item.category === "storage-cleanup");
+    return {
+      status: cleaned ? "confirmed" : "unconfirmed",
+      detail: "Finish document exact-ledger deletion and final acknowledgement",
+    };
+  }
+  const detail = "Run stopped; exact registered ledger retained in result";
+  if (collector.runComplete && collector.remaining?.length === 0)
+    return { status: "confirmed", detail };
+  return { status: collector.ledger.length ? "unconfirmed" : "not-created", detail };
 }
 function pageConfiguration<R>(group: Group, item: SuiteCase<R> | null, run: string) {
   if (group.role !== "case") return { role: group.role };

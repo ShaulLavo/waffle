@@ -114,11 +114,13 @@ test("group-local numeric pin ids never select another group's state, including 
 });
 
 test("conversion consumes no id or quota and preserves exhaustion refusal", () => {
-  using f = fixture({ pins: 1 });
+  using f = fixture(
+    {},
+    new MemoryGroups({ pins: 1 }, undefined, undefined, { pinStart: 0xfffffffe }),
+  );
   const a = f.join(1);
   const b = f.join(2, a);
   const [, handle] = f.op(a, GroupOp.CREATE, 32, 16);
-  Reflect.set(Reflect.get(f.owner(a), "pinIds"), "next", 0xfffffffe);
   const [, pin] = f.op(a, GroupOp.PIN, handle!);
   expect(pin).toBe(0xfffffffe);
   const before = f.owner(a).snapshot();

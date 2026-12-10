@@ -30,7 +30,7 @@ import {
   type ConnectResult,
   type KernelSocketAddr,
 } from "./endpoints.js";
-import type { NetConnect } from "./outbound.js";
+import type { NetworkEgress } from "./outbound.js";
 import {
   BacklogOutcome,
   ConnectOutcome,
@@ -104,7 +104,14 @@ import {
   type SocketForkResumeTarget,
   type SocketKernelBridge,
 } from "./socket-router-helpers.js";
-import { claimLaneSocket, type ClaimedSocket } from "./socket-claim.js";
+import {
+  CLAIM_CANCELLED,
+  CLAIM_CONTENDED,
+  claimLaneSocket,
+  settleContendedClaim,
+  type ClaimAttempt,
+  type ClaimedSocket,
+} from "./socket-claim.js";
 import {
   connectDatagram,
   readRequestAddress,
@@ -129,6 +136,8 @@ interface ActiveProcessContext {
   readonly contextKey: bigint;
   readonly contextIncarnation: bigint;
   readonly vfsPid: number;
+  /** Read at each operation that captures outbound authority (a TCP connect). */
+  readonly egress: NetworkEgress | undefined;
 }
 
 interface ActiveOpControl {
@@ -155,7 +164,6 @@ interface AttachedLane {
   readonly park: Int32Array;
   readonly pollNotify: Int32Array;
   readonly payload: Uint8Array;
-  readonly connect: NetConnect | undefined;
   readonly parentContext: ActiveProcessContext;
   activeContext: ActiveProcessContext;
   forkFenced: boolean;
@@ -288,6 +296,7 @@ export class KernelSocketRouter {
       contextKey: ctxRef.contextKey,
       contextIncarnation: ctxRef.contextIncarnation,
       vfsPid: options.vfsPid,
+      egress: options.egress,
     };
     const lanePark = new Int32Array(options.lane, NET_WORD_PARK * 4, 1);
     const lane: AttachedLane = {
@@ -302,7 +311,6 @@ export class KernelSocketRouter {
       park: options.park ? new Int32Array(options.park, 0, 1) : lanePark,
       pollNotify: new Int32Array(options.lane, NET_WORD_POLL_NOTIFY * 4, 1),
       payload: new Uint8Array(options.lane, NET_LANE_HEADER_BYTES, NET_LANE_PAYLOAD_BYTES),
-      connect: options.connect,
       parentContext,
       activeContext: parentContext,
       forkFenced: false,
@@ -407,7 +415,7 @@ export class KernelSocketRouter {
   async resumeForkContext(imageKey: number, target: SocketForkResumeTarget): Promise<void> {
     const lanes = this.lanesByImageKey.get(imageKey);
     if (!lanes || lanes.size === 0) return;
-    let childContext: ActiveProcessContext | undefined;
+    let child: Omit<ActiveProcessContext, "egress"> | undefined;
     if (target.kind === "child") {
       const ref = await this.fs.getProcessContext(target.vfsPid);
       if (ref.contextKey !== target.contextKey) {
@@ -415,7 +423,7 @@ export class KernelSocketRouter {
           `Fork context mismatch for pid ${target.vfsPid}: expected ${target.contextKey}, got ${ref.contextKey}`,
         );
       }
-      childContext = {
+      child = {
         contextKey: ref.contextKey,
         contextIncarnation: ref.contextIncarnation,
         vfsPid: target.vfsPid,
@@ -423,7 +431,10 @@ export class KernelSocketRouter {
     }
     for (const lane of Array.from(lanes)) {
       if (lane.detached || this.disposed) continue;
-      lane.activeContext = childContext ?? lane.parentContext;
+      // A fork child runs with its parent's outbound authority.
+      lane.activeContext = child
+        ? { ...child, egress: lane.parentContext.egress }
+        : lane.parentContext;
       lane.forkFenced = false;
     }
   }
@@ -580,10 +591,7 @@ export class KernelSocketRouter {
     }
   }
 
-  private claimSocket(
-    lane: AttachedLane,
-    requiredAccess: number,
-  ): ClaimedSocket | { readonly error: number } {
+  private claimSocket(lane: AttachedLane, requiredAccess: number): ClaimAttempt {
     const pinWords = this.pagePinWords;
     if (this.disposed || lane.detached || lane.forkFenced || !pinWords) {
       return { error: ECANCELED };
@@ -591,28 +599,25 @@ export class KernelSocketRouter {
     return claimLaneSocket(lane, pinWords, requiredAccess, (id) => this.sockets.get(id));
   }
 
-  /** Run `op` on the lane's claimed socket and release the claim when it returns. */
-  private withClaim(
-    lane: AttachedLane,
-    access: number,
-    op: (claimed: ClaimedSocket) => ReplySpec,
-  ): ReplySpec {
-    const claimed = this.claimSocket(lane, access);
-    if ("error" in claimed) return doneReply(claimed.error);
-    try {
-      return op(claimed);
-    } finally {
-      claimed.release();
-    }
-  }
-
-  /** `withClaim` for an operation that waits: the claim lasts until `op` settles. */
-  private async withClaimAsync(
+  /**
+   * Run `op` on the lane's claimed socket and release the claim when `op` settles. A claim that
+   * meets its slot mid-publish is retried from timers; a guest cancel meanwhile restarts the call.
+   */
+  private async withClaim(
     lane: AttachedLane,
     access: number,
     op: (claimed: ClaimedSocket) => Promise<LaneReply> | LaneReply,
   ): Promise<LaneReply> {
-    const claimed = this.claimSocket(lane, access);
+    const first = this.claimSocket(lane, access);
+    const control = lane.activeControl;
+    const claimed =
+      first === CLAIM_CONTENDED
+        ? await settleContendedClaim(
+            () => this.claimSocket(lane, access),
+            () => control === undefined || isOpCancelled(lane, control),
+          )
+        : first;
+    if (claimed === CLAIM_CANCELLED) return restartReply(false);
     if ("error" in claimed) return doneReply(claimed.error);
     try {
       return await op(claimed);
@@ -724,7 +729,7 @@ export class KernelSocketRouter {
   }
 
   private async opBind(lane: AttachedLane, payload: Uint8Array): Promise<ReplySpec> {
-    return this.withClaimAsync(lane, SlotAccess.CONNECT, async (claimed) => {
+    return this.withClaim(lane, SlotAccess.CONNECT, async (claimed) => {
       const addr = decodeWireSockAddr(payload);
       if (!addr) return doneReply(EINVAL);
       if (addr.domain !== claimed.endpoint.domain) return doneReply(EINVAL);
@@ -775,7 +780,7 @@ export class KernelSocketRouter {
     return doneReply(0);
   }
 
-  private opListen(lane: AttachedLane, backlog: number): ReplySpec {
+  private opListen(lane: AttachedLane, backlog: number): Promise<ReplySpec> {
     return this.withClaim(lane, SlotAccess.CONNECT, (claimed) => {
       return doneReply(this.sockets.listen(claimed.endpoint, backlog));
     });
@@ -786,7 +791,7 @@ export class KernelSocketRouter {
     control: ActiveOpControl,
     payload: Uint8Array,
   ): Promise<ReplySpec> {
-    return this.withClaimAsync(lane, SlotAccess.CONNECT, async (claimed) => {
+    return this.withClaim(lane, SlotAccess.CONNECT, async (claimed) => {
       const datagram = claimed.endpoint.datagram;
       if (datagram) {
         return connectDatagram(datagram, payload, () => isOpCancelled(lane, control));
@@ -818,7 +823,8 @@ export class KernelSocketRouter {
     const shouldAbort = nonBlock
       ? undefined
       : () => this.disposed || lane.detached || isOpCancelled(lane, control);
-    const result = this.sockets.connectTcp(endpoint, addr, lane.connect, shouldAbort);
+    const egress = lane.activeContext.egress;
+    const result = this.sockets.connectTcp(endpoint, addr, egress?.connect, shouldAbort);
     if (result.kind === SocketState.Connected) return doneReply(0);
     if (result.kind === SocketCallResult.Error) return doneReply(result.errno);
     if (result.kind !== ConnectOutcome.Pending) return doneReply(EAGAIN);
@@ -964,7 +970,7 @@ export class KernelSocketRouter {
     if ((flags & ~NET_SOCK_FLAGS_MASK) !== 0) return doneReply(EINVAL);
     const cloexec = (flags & NET_SOCK_CLOEXEC) !== 0;
     const nonBlock = (flags & NET_SOCK_NONBLOCK) !== 0;
-    return this.withClaimAsync(lane, SlotAccess.CONNECT, async (claimed) => {
+    return this.withClaim(lane, SlotAccess.CONNECT, async (claimed) => {
       const listener = claimed.endpoint;
       if (listener.datagram) return doneReply(ENOTSUP);
       if (listener.state !== "listening") return doneReply(EINVAL);
@@ -1096,7 +1102,7 @@ export class KernelSocketRouter {
     }
   }
 
-  private opGetName(lane: AttachedLane, peer: boolean): ReplySpec {
+  private opGetName(lane: AttachedLane, peer: boolean): Promise<ReplySpec> {
     return this.withClaim(lane, SlotAccess.STAT, (claimed) => {
       const ep = claimed.endpoint;
       if (peer) {
@@ -1108,7 +1114,7 @@ export class KernelSocketRouter {
     });
   }
 
-  private opGetSockOpt(lane: AttachedLane, level: number, optname: number): ReplySpec {
+  private opGetSockOpt(lane: AttachedLane, level: number, optname: number): Promise<ReplySpec> {
     return this.withClaim(lane, SlotAccess.STAT, (claimed) => {
       const payload = claimed.endpoint.getOption(level, optname);
       if (!payload) return doneReply(ENOPROTOOPT);
@@ -1121,7 +1127,7 @@ export class KernelSocketRouter {
     level: number,
     optname: number,
     payload: Uint8Array,
-  ): ReplySpec {
+  ): Promise<ReplySpec> {
     return this.withClaim(lane, SlotAccess.SET_FLAGS, (claimed) => {
       return doneReply(claimed.endpoint.setOption(level, optname, payload));
     });
@@ -1138,7 +1144,7 @@ export class KernelSocketRouter {
     to: Uint8Array | undefined,
   ): Promise<ReplySpec> {
     if ((flags & ~NET_MSG_KNOWN_MASK) !== 0) return doneReply(ENOTSUP);
-    return this.withClaimAsync(lane, SlotAccess.WRITE, async (claimed) => {
+    return this.withClaim(lane, SlotAccess.WRITE, async (claimed) => {
       const ep = claimed.endpoint;
       const nonBlock = claimed.snapshot.nonBlock || (flags & NET_MSG_DONTWAIT) !== 0;
       if (ep.datagram) {
@@ -1202,7 +1208,7 @@ export class KernelSocketRouter {
     lane.peekState = undefined;
     if ((flags & ~NET_MSG_DATAGRAM_MASK) !== 0) return doneReply(ENOTSUP);
     if (requestedLen < 0) return doneReply(EINVAL);
-    return this.withClaimAsync(lane, SlotAccess.READ, async (claimed) => {
+    return this.withClaim(lane, SlotAccess.READ, async (claimed) => {
       const ep = claimed.endpoint;
       if (!ep.datagram && (flags & ~NET_MSG_KNOWN_MASK) !== 0) return doneReply(ENOTSUP);
       const isPeek = (flags & NET_MSG_PEEK) !== 0;
@@ -1471,13 +1477,13 @@ export class KernelSocketRouter {
     return doneReply(0, take, peek.bytes.byteLength - peek.offset, 0, 0, slice);
   }
 
-  private opShutdown(lane: AttachedLane, how: number): ReplySpec {
+  private opShutdown(lane: AttachedLane, how: number): Promise<ReplySpec> {
     return this.withClaim(lane, SlotAccess.SHUTDOWN, (claimed) => {
       return doneReply(claimed.endpoint.shutdown(how));
     });
   }
 
-  private opPollReadiness(lane: AttachedLane, watch: boolean): ReplySpec {
+  private opPollReadiness(lane: AttachedLane, watch: boolean): Promise<ReplySpec> {
     return this.withClaim(lane, SlotAccess.POLL, (claimed) => {
       const ep = claimed.endpoint;
       if (watch && !lane.pollWatches.has(ep.id)) {

@@ -145,6 +145,7 @@ for (const kind of [
   "run-complete",
   "doc-complete",
   "retire-ready",
+  "worker-settled",
 ]) {
   test(`peer cannot send coordinator-only ${kind}`, () => {
     const f = peersFixture();
@@ -159,6 +160,13 @@ for (const kind of [
         status: "pass",
         remaining: [],
         cases: [],
+        entry: {
+          kind: "service-worker",
+          name: "http://runner/scope/",
+          clientURL: "http://runner/",
+          scriptURL: "http://runner/worker.js",
+        },
+        outcome: "registered",
       }),
     ).toThrow("authority");
     expect(f.collector.outcomes.case?.status).toBe("running");

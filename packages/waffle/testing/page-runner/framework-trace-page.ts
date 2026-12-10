@@ -51,10 +51,10 @@ export class FrameworkTracePageOwner {
   private snapshotting = false;
   private text: string | undefined;
   private quiet = false;
-  private readonly pending = new Set<Promise<void>>();
-  private readonly addPending = this.pending.add.bind(this.pending);
-  private readonly deletePending = this.pending.delete.bind(this.pending);
-  private readonly pendingValues = this.pending.values.bind(this.pending);
+  private readonly pending: Set<Promise<void>>;
+  private readonly addPending: Set<Promise<void>>["add"];
+  private readonly deletePending: Set<Promise<void>>["delete"];
+  private readonly pendingValues: Set<Promise<void>>["values"];
   private readonly pulse = resolved();
   private readonly fence = deferred<void>();
   private fenceEntered = false;
@@ -65,10 +65,16 @@ export class FrameworkTracePageOwner {
   private releasing = false;
   private outgoing = resolved();
   readonly document: FrameworkTraceDocument;
+  /** `pending` holds the work the page still owes; its methods are captured here. */
   constructor(
     readonly role: Role,
     private readonly valid: () => boolean,
+    pending = new Set<Promise<void>>(),
   ) {
+    this.pending = pending;
+    this.addPending = pending.add.bind(pending);
+    this.deletePending = pending.delete.bind(pending);
+    this.pendingValues = pending.values.bind(pending);
     this.document =
       role === "tester"
         ? { kind: role, bind: (input) => this.bind(input) }

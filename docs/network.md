@@ -190,6 +190,10 @@ Loopback connects never invoke this function. External lookup and non-loopback l
 remain unsupported. The connector resolves names at connect time, while `lookup` remains
 localhost-only. See [Browser TCP addresses](browser-network-addresses.md#outbound-connections).
 
+Guest programs that use kernel sockets (`runtime_net`) get outbound TCP from the
+`networkEgress` record their worker launch carries, inherited by spawned, executed and forked
+processes. See [Outbound egress](host-abi.md#outbound-egress).
+
 ## Verification
 
 `bun test tests/runtime-network.test.ts` checks lazy ownership, retained-capability

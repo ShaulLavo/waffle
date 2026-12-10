@@ -7,6 +7,7 @@ import type {
   FrameworkObservation,
   FrameworkUpdate,
 } from "../../testing/page-runner/framework-page.js";
+import type { Json } from "../../testing/page-runner/framework-types.js";
 
 const expected = Array.from({ length: 38 }, (_, index) => ({
   file: "synthetic.ts",
@@ -221,7 +222,12 @@ async function encodingReentry(
     });
     return "once";
   };
-  const error = Object.defineProperty({}, "toJSON", { value: convert });
+  // Typed as the JSON a page reports, but its encoding re-enters the reporter.
+  const error = new (class {
+    toJSON() {
+      return convert();
+    }
+  })() as unknown as Json;
   const outer = observation.error(() => ({ error, source: "cpu" }));
   await expect(outer).rejects.toThrow("reentry");
   await expect(nested).rejects.toThrow("reentry");

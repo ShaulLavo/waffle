@@ -37,8 +37,8 @@ Reflect.set(globalThis, "setTimeout", () => {
 Reflect.set(globalThis, "setInterval", refuse("setInterval"));
 Reflect.set(globalThis, "clearTimeout", refuse("clearTimeout"));
 Reflect.set(globalThis, "clearInterval", refuse("clearInterval"));
-Reflect.set(AbortSignal, "timeout", refuse("AbortSignal.timeout"));
-Reflect.set(AbortSignal, "any", refuse("AbortSignal.any"));
+AbortSignal.timeout = refuse("AbortSignal.timeout");
+AbortSignal.any = refuse("AbortSignal.any");
 reporter.startHeartbeat(1000);
 await reporter.send({ kind: "doc-complete" });
 await reporter.readyForRetirement();
