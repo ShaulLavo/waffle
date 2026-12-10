@@ -206,8 +206,6 @@ export function takeControllerBindings(
     >;
     readonly fences: ReadonlyMap<number, Promise<void>>;
     readonly controllerStops: Map<number, { pending: Promise<void>; controllerStop: boolean }>;
-    readonly launches: Set<number>;
-    readonly pendingLaunches: Map<number, unknown>;
   },
 ) {
   const controller = maps.controllers.get(pid);
@@ -227,8 +225,6 @@ export function takeControllerBindings(
     controllerStopping: maps.controllerStops.get(pid),
   };
   maps.controllerStops.delete(pid);
-  maps.launches.delete(pid);
-  maps.pendingLaunches.delete(pid);
   return bindings;
 }
 

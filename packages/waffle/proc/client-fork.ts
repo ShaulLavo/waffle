@@ -31,6 +31,7 @@ import { hasLiveDirectoryLeader } from "./owner/directory-siblings.js";
 import type { ProcessObservationTransfer } from "./observation.js";
 import type { ForkExecSignalInit, SignalTransport } from "./signals.js";
 import {
+  FIRST_IMAGE_GENERATION,
   ProcessExitKind,
   type ProcessCompletionKind,
   ProcessErrno,
@@ -417,7 +418,7 @@ function reserveWorkerTransportRecord(
       jobLifetime,
       processKind,
     ),
-    generation: 1,
+    generation: FIRST_IMAGE_GENERATION,
     identity: transport.identity,
     bindings: [],
     resources: [],

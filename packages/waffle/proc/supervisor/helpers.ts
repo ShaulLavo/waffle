@@ -34,6 +34,7 @@ import {
 } from "../signals.js";
 import { createProcessImage, type ProcessRecord, type ProcessTable } from "../table.js";
 import {
+  FIRST_IMAGE_GENERATION,
   CommandPrograms,
   ProcessExitKind,
   ProcessErrno,
@@ -367,7 +368,7 @@ export function admitPresetRecordInto(
     processIdentity: state.processIdentity,
     job,
     ...(parent?.cgroup === undefined ? {} : { cgroup: parent.cgroup }),
-    image: createProcessImage(1, "/", new DescriptorTable(), null),
+    image: createProcessImage(FIRST_IMAGE_GENERATION, "/", new DescriptorTable(), null),
     controlParent,
     rootPid: state.rootPid,
     interrupt: state.signals.interrupt,
@@ -440,7 +441,12 @@ export function buildRootRecord(
     processIdentity: snapshotLogicalProcessIdentity({ pid, parentPid: 0 }),
     job: jobId,
     cgroup: undefined,
-    image: createProcessImage(1, cwd, options.descriptors ?? new DescriptorTable(), null),
+    image: createProcessImage(
+      FIRST_IMAGE_GENERATION,
+      cwd,
+      options.descriptors ?? new DescriptorTable(),
+      null,
+    ),
     ...signals,
     observation,
     state: "running",

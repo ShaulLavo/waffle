@@ -3,22 +3,28 @@ import { objectFreeze } from "./intrinsics.ts";
  * a worker started; only `launched` records successful completion of the adapter launch.
  * `skipped` samples an outcome already selected when admission requests startup; cancellation
  * during module resolution may leave history at `starting`. No teardown lifecycle is reported. */
+/** Admission history stages, in the order a successful launch reports them. */
+export const ProcessAdmissionStage = objectFreeze({
+  QUEUED: "queued",
+  RESERVED: "reserved",
+  BOUND: "bound",
+  STARTING: "starting",
+  SKIPPED: "skipped",
+  LAUNCHING: "launching",
+  LAUNCHED: "launched",
+  REJECTED: "rejected",
+  DROPPED: "dropped",
+} as const);
+export type ProcessAdmissionStage =
+  (typeof ProcessAdmissionStage)[keyof typeof ProcessAdmissionStage];
+
 export interface ProcessAdmissionEvent {
   readonly pid: number;
   readonly parentPid: number;
   readonly job: number;
   /** Opaque shared-directory identity, present for transport-backed events. Never a buffer. */
   readonly directory?: string;
-  readonly stage:
-    | "queued"
-    | "reserved"
-    | "bound"
-    | "starting"
-    | "skipped"
-    | "launching"
-    | "launched"
-    | "rejected"
-    | "dropped";
+  readonly stage: ProcessAdmissionStage;
   readonly reason?:
     | "broker-disposed"
     | "stale-image"
