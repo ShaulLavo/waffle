@@ -34,7 +34,12 @@ import {
   Uint32ArrayConstructor,
   objectCreate,
 } from "../../proc/intrinsics.js";
-import { gpuPayloadLayout, gpuRecordLayout } from "../display/generated/graphics-layout.js";
+import {
+  gpuPayloadLayout,
+  GPU_COMMAND_HEADER_BYTES,
+  GPU_COMPLETION_HEADER_BYTES,
+  GPU_HANDLE_BYTES,
+} from "../display/generated/graphics-layout.js";
 import { PayloadDirectory, terminalErrno } from "./payload.js";
 import { RecordRing, RingResultKind, type RingReadResult } from "./ring.js";
 import { LogicalAppend } from "./transport.js";
@@ -95,7 +100,7 @@ export function createGraphicsGuest(
   };
   const open = (flags: number, ptr: number): number => {
     const output = guestOutput(memory, ptr, Uint32ArrayConstructor.BYTES_PER_ELEMENT);
-    if (flags !== 0) return -EINVAL;
+    if (flags !== 0) return GPU_ERRNO.invalid;
     if (atomicsLoad(revocation, GrantRevocation.flag)) return GPU_ERRNO.terminal;
     if (mapSize(connections) >= GPU_CONNECTION_LIMIT || next > 0xffffffff) return -EMFILE;
     // Admission happens before each fixed backing is constructed. Failed partial opens
@@ -106,8 +111,8 @@ export function createGraphicsGuest(
     const arena = allocateSharedControl(gpuPayloadLayout.byteLength);
     const entry: GuestGpuConnection = {
       control: new Int32ArrayConstructor(control),
-      commands: new RecordRing(commands, gpuRecordLayout.commandHeaderBytes),
-      replies: new RecordRing(replies, gpuRecordLayout.completionHeaderBytes),
+      commands: new RecordRing(commands, GPU_COMMAND_HEADER_BYTES),
+      replies: new RecordRing(replies, GPU_COMPLETION_HEADER_BYTES),
       payload: new PayloadDirectory(arena),
       closed: false,
     };
@@ -210,11 +215,11 @@ export function createGraphicsGuest(
       payload: (id: number, handle: number, ptr: number, length: number) =>
         invoke(() => {
           const destination = guestSpan(memory, ptr, length);
-          const bytes = guestSpan(memory, handle, gpuRecordLayout.handleBytes);
+          const bytes = guestSpan(memory, handle, GPU_HANDLE_BYTES);
           const view = new DataViewConstructor(
             typedArrayBuffer(bytes),
             typedArrayByteOffset(bytes),
-            gpuRecordLayout.handleBytes,
+            GPU_HANDLE_BYTES,
           );
           const identity = {
             id: dataViewGetUint32(view, 0, true),

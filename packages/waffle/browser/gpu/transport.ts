@@ -16,12 +16,22 @@ import {
   GpuResourceError,
   ServiceCredit,
 } from "./protocol.js";
-import { gpuRecordLayout } from "../display/generated/graphics-layout.js";
+import {
+  GPU_CHUNK_FINAL,
+  GPU_CHUNK_LOGICAL_LENGTH_OFFSET,
+  GPU_CHUNK_MORE,
+  GPU_CHUNK_OFFSET_OFFSET,
+  GPU_CHUNK_OPCODE,
+  GPU_CHUNK_PAYLOAD_LENGTH_OFFSET,
+  GPU_CHUNK_PAYLOAD_OFFSET,
+  GPU_CHUNK_RESERVED_OFFSET,
+  GPU_COMMAND_HEADER_BYTES,
+  GPU_RECORD_ALIGN,
+  GPU_RECORD_LENGTH_OFFSET,
+} from "../display/generated/graphics-layout.js";
 
-const { commandHeaderBytes: HEADER, lengthOffset: LENGTH, recordAlign: ALIGN } = gpuRecordLayout;
-const CHUNK = gpuRecordLayout.chunk;
 /** Smallest chunk record: the envelope plus one aligned payload unit. */
-const CHUNK_MIN_BYTES = CHUNK.payloadOffset + ALIGN;
+const CHUNK_MIN_BYTES = GPU_CHUNK_PAYLOAD_OFFSET + GPU_RECORD_ALIGN;
 const minimum = Math.min;
 const ceil = Math.ceil;
 const integer = Number.isSafeInteger;
@@ -40,13 +50,18 @@ function slice(bytes: Uint8Array, start: number, length: number): Uint8Array {
   );
 }
 function header(bytes: Uint8Array, at: number): number {
-  if (typedArrayLength(bytes) - at < HEADER) throw new GpuProtocolError("Truncated append record");
+  if (typedArrayLength(bytes) - at < GPU_COMMAND_HEADER_BYTES)
+    throw new GpuProtocolError("Truncated append record");
   const input = view(bytes);
   const prefix = dataViewGetUint32(input, at, true);
-  const length = dataViewGetUint32(input, at + LENGTH, true);
-  if (!prefix || prefix >>> 16 !== 0 || (prefix & 0xffff) === CHUNK.opcode)
+  const length = dataViewGetUint32(input, at + GPU_RECORD_LENGTH_OFFSET, true);
+  if (!prefix || prefix >>> 16 !== 0 || (prefix & 0xffff) === GPU_CHUNK_OPCODE)
     throw new GpuProtocolError("Invalid source opcode or flags");
-  if (length < HEADER || length % ALIGN || length > typedArrayLength(bytes) - at)
+  if (
+    length < GPU_COMMAND_HEADER_BYTES ||
+    length % GPU_RECORD_ALIGN ||
+    length > typedArrayLength(bytes) - at
+  )
     throw new GpuProtocolError("Invalid append framing");
   return length;
 }
@@ -70,9 +85,9 @@ export class LogicalAppend {
     readonly maxLogical: number = GPU_LIMITS.logicalBytes,
   ) {
     if (
-      ring.recordHeaderBytes !== HEADER ||
+      ring.recordHeaderBytes !== GPU_COMMAND_HEADER_BYTES ||
       !integer(maxLogical) ||
-      maxLogical < HEADER ||
+      maxLogical < GPU_COMMAND_HEADER_BYTES ||
       maxLogical > GPU_LIMITS.logicalBytes
     )
       throw new RangeError("Invalid logical transport configuration");
@@ -86,7 +101,8 @@ export class LogicalAppend {
     this.#chunkBytes = minimum(ring.capacity / 2, GPU_LIMITS.copyBytes);
   }
   advance(budget: number = GPU_LIMITS.copyBytes): AppendProgress {
-    if (!integer(budget) || budget < HEADER) throw new RangeError("Invalid append budget");
+    if (!integer(budget) || budget < GPU_COMMAND_HEADER_BYTES)
+      throw new RangeError("Invalid append budget");
     if (!this.#source) return this.ring.terminal() ? "terminal" : "done";
     if (this.ring.terminal()) return this.#finish("terminal");
     const acquired = this.#acquire();
@@ -149,16 +165,18 @@ export class LogicalAppend {
     if (this.#chunk) return this.#chunk;
     if (this.#chunkBytes < CHUNK_MIN_BYTES)
       throw new GpuResourceError("Command ring cannot hold chunk envelope");
-    const payload = minimum(length - this.#offset, this.#chunkBytes - CHUNK.payloadOffset);
-    const bytes = new Uint8ArrayConstructor(ceil((CHUNK.payloadOffset + payload) / ALIGN) * ALIGN);
+    const payload = minimum(length - this.#offset, this.#chunkBytes - GPU_CHUNK_PAYLOAD_OFFSET);
+    const bytes = new Uint8ArrayConstructor(
+      ceil((GPU_CHUNK_PAYLOAD_OFFSET + payload) / GPU_RECORD_ALIGN) * GPU_RECORD_ALIGN,
+    );
     const output = view(bytes);
-    const flags = payload + this.#offset === length ? CHUNK.final : CHUNK.more;
-    dataViewSetUint32(output, 0, CHUNK.opcode | (flags << 16), true);
-    dataViewSetUint32(output, LENGTH, typedArrayLength(bytes), true);
-    dataViewSetUint32(output, CHUNK.logicalLengthOffset, length, true);
-    dataViewSetUint32(output, CHUNK.offsetOffset, this.#offset, true);
-    dataViewSetUint32(output, CHUNK.payloadLengthOffset, payload, true);
-    typedArraySet(bytes, slice(source, this.#at + this.#offset, payload), CHUNK.payloadOffset);
+    const flags = payload + this.#offset === length ? GPU_CHUNK_FINAL : GPU_CHUNK_MORE;
+    dataViewSetUint32(output, 0, GPU_CHUNK_OPCODE | (flags << 16), true);
+    dataViewSetUint32(output, GPU_RECORD_LENGTH_OFFSET, typedArrayLength(bytes), true);
+    dataViewSetUint32(output, GPU_CHUNK_LOGICAL_LENGTH_OFFSET, length, true);
+    dataViewSetUint32(output, GPU_CHUNK_OFFSET_OFFSET, this.#offset, true);
+    dataViewSetUint32(output, GPU_CHUNK_PAYLOAD_LENGTH_OFFSET, payload, true);
+    typedArraySet(bytes, slice(source, this.#at + this.#offset, payload), GPU_CHUNK_PAYLOAD_OFFSET);
     this.#chunkPayload = payload;
     this.#chunk = bytes;
     return bytes;
@@ -200,9 +218,9 @@ export class LogicalReader {
     readonly maxLogical: number = GPU_LIMITS.logicalBytes,
   ) {
     if (
-      ring.recordHeaderBytes !== HEADER ||
+      ring.recordHeaderBytes !== GPU_COMMAND_HEADER_BYTES ||
       !integer(maxLogical) ||
-      maxLogical < HEADER ||
+      maxLogical < GPU_COMMAND_HEADER_BYTES ||
       maxLogical > GPU_LIMITS.logicalBytes
     )
       throw new RangeError("Invalid logical reader configuration");
@@ -259,7 +277,7 @@ export class LogicalReader {
     this.lastReadBytes = result.bytes;
     const bytes = slice(scratch, 0, result.bytes);
     const prefix = dataViewGetUint32(view(bytes), 0, true);
-    if ((prefix & 0xffff) === CHUNK.opcode) return this.#chunk(bytes, prefix >>> 16);
+    if ((prefix & 0xffff) === GPU_CHUNK_OPCODE) return this.#chunk(bytes, prefix >>> 16);
     if (this.#assembly) throw new GpuProtocolError("Interleaved logical record");
     header(bytes, 0);
     return this.#copy(bytes);
@@ -280,17 +298,17 @@ export class LogicalReader {
   #chunk(bytes: Uint8Array, flags: number): LogicalRead {
     if (
       typedArrayLength(bytes) < CHUNK_MIN_BYTES ||
-      (flags !== CHUNK.more && flags !== CHUNK.final)
+      (flags !== GPU_CHUNK_MORE && flags !== GPU_CHUNK_FINAL)
     )
       throw new GpuProtocolError("Invalid chunk header");
     const input = view(bytes);
-    const total = dataViewGetUint32(input, CHUNK.logicalLengthOffset, true);
-    const offset = dataViewGetUint32(input, CHUNK.offsetOffset, true);
-    const length = dataViewGetUint32(input, CHUNK.payloadLengthOffset, true);
+    const total = dataViewGetUint32(input, GPU_CHUNK_LOGICAL_LENGTH_OFFSET, true);
+    const offset = dataViewGetUint32(input, GPU_CHUNK_OFFSET_OFFSET, true);
+    const length = dataViewGetUint32(input, GPU_CHUNK_PAYLOAD_LENGTH_OFFSET, true);
     if (
-      dataViewGetUint32(input, CHUNK.reservedOffset, true) ||
-      total < HEADER ||
-      total % ALIGN ||
+      dataViewGetUint32(input, GPU_CHUNK_RESERVED_OFFSET, true) ||
+      total < GPU_COMMAND_HEADER_BYTES ||
+      total % GPU_RECORD_ALIGN ||
       !length
     )
       throw new GpuProtocolError("Invalid chunk envelope");
@@ -298,19 +316,20 @@ export class LogicalReader {
     if (
       length > total - offset ||
       offset > total ||
-      ceil((CHUNK.payloadOffset + length) / ALIGN) * ALIGN !== typedArrayLength(bytes)
+      ceil((GPU_CHUNK_PAYLOAD_OFFSET + length) / GPU_RECORD_ALIGN) * GPU_RECORD_ALIGN !==
+        typedArrayLength(bytes)
     )
       throw new GpuProtocolError("Invalid chunk span");
-    if ((flags === CHUNK.final) !== (offset + length === total))
+    if ((flags === GPU_CHUNK_FINAL) !== (offset + length === total))
       throw new GpuProtocolError("Missing or early final chunk");
-    for (let at = CHUNK.payloadOffset + length; at < typedArrayLength(bytes); at++)
+    for (let at = GPU_CHUNK_PAYLOAD_OFFSET + length; at < typedArrayLength(bytes); at++)
       if (bytes[at] !== 0) throw new GpuProtocolError("Nonzero chunk padding");
     const assembly = this.#getAssembly(total, offset);
-    typedArraySet(assembly.bytes, slice(bytes, CHUNK.payloadOffset, length), offset);
+    typedArraySet(assembly.bytes, slice(bytes, GPU_CHUNK_PAYLOAD_OFFSET, length), offset);
     assembly.offset += length;
-    if (flags === CHUNK.more) return { kind: RingResultKind.progress };
+    if (flags === GPU_CHUNK_MORE) return { kind: RingResultKind.progress };
     header(assembly.bytes, 0);
-    if (dataViewGetUint32(view(assembly.bytes), LENGTH, true) !== total)
+    if (dataViewGetUint32(view(assembly.bytes), GPU_RECORD_LENGTH_OFFSET, true) !== total)
       throw new GpuProtocolError("Logical header length mismatch");
     this.#assembly = undefined;
     return {

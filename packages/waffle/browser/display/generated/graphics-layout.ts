@@ -16,22 +16,17 @@ export const gpuPayloadLayout = {
   reading: 2,
   consumed: 3,
 };
-export const gpuRecordLayout = {
-  commandHeaderBytes: 8,
-  completionHeaderBytes: 16,
-  flagsOffset: 2,
-  lengthOffset: 4,
-  handleBytes: 8,
-  tokenBytes: 8,
-  recordAlign: 8,
-  chunk: {
-    opcode: 4100,
-    more: 1,
-    final: 2,
-    logicalLengthOffset: 8,
-    offsetOffset: 12,
-    payloadLengthOffset: 16,
-    reservedOffset: 20,
-    payloadOffset: 24,
-  },
-} as const;
+export const GPU_COMMAND_HEADER_BYTES = 8;
+export const GPU_COMPLETION_HEADER_BYTES = 16;
+export const GPU_RECORD_FLAGS_OFFSET = 2;
+export const GPU_RECORD_LENGTH_OFFSET = 4;
+export const GPU_RECORD_ALIGN = 8;
+export const GPU_HANDLE_BYTES = 8;
+export const GPU_CHUNK_OPCODE = 4100;
+export const GPU_CHUNK_MORE = 1;
+export const GPU_CHUNK_FINAL = 2;
+export const GPU_CHUNK_LOGICAL_LENGTH_OFFSET = 8;
+export const GPU_CHUNK_OFFSET_OFFSET = 12;
+export const GPU_CHUNK_PAYLOAD_LENGTH_OFFSET = 16;
+export const GPU_CHUNK_RESERVED_OFFSET = 20;
+export const GPU_CHUNK_PAYLOAD_OFFSET = 24;

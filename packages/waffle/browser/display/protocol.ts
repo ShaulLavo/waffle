@@ -1,4 +1,5 @@
 import { objectFreeze } from "../../proc/intrinsics/core.js";
+import { EINVAL, ENOMEM, EPIPE } from "../../core/control/errno.js";
 
 /** Cloneable launch authority. Never supplied by a guest or inherited by its children. */
 export interface GraphicsConnection {
@@ -72,10 +73,10 @@ export const GPU_TERMINAL = Object.freeze({
 });
 /** Negative errnos an open reports: resource exhaustion, a terminal reason, or an invalid request. */
 export const GPU_ERRNO = Object.freeze({
-  resource: -48,
-  terminal: -64,
+  resource: -ENOMEM,
+  terminal: -EPIPE,
   /** Malformed or over-limit open request. */
-  invalid: -28,
+  invalid: -EINVAL,
 });
 
 /** Bytes before a record ring's data; the page owner sizes ring backings from it. */

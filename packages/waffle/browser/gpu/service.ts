@@ -14,7 +14,11 @@ import { ServiceRun, type ServiceAccess } from "../display/service-readers.js";
 import { ConnectionAccess, accessed } from "./access.js";
 import { GpuConnection, GpuScheduler } from "./scheduler.js";
 import { RecordRing } from "./ring.js";
-import { gpuPayloadLayout, gpuRecordLayout } from "../display/generated/graphics-layout.js";
+import {
+  gpuPayloadLayout,
+  GPU_COMMAND_HEADER_BYTES,
+  GPU_COMPLETION_HEADER_BYTES,
+} from "../display/generated/graphics-layout.js";
 import { GPU_CONNECTION_LIMIT, GPU_ERRNO, GPU_TERMINAL, ServiceCredit } from "./protocol.js";
 import { ENOTSUP } from "../../core/control/errno.js";
 import { GpuSurfaces, type SurfaceConnection } from "./surfaces.js";
@@ -183,8 +187,8 @@ export class GpuService {
     const access = new ConnectionAccess(grant.access, () => this.#schedule(), this.options.access);
     const retire = (reason: number) => this.#close(message.grant, open.id, reason);
     try {
-      const commands = new RecordRing(open.commands, gpuRecordLayout.commandHeaderBytes),
-        replies = new RecordRing(open.replies, gpuRecordLayout.completionHeaderBytes);
+      const commands = new RecordRing(open.commands, GPU_COMMAND_HEADER_BYTES),
+        replies = new RecordRing(open.replies, GPU_COMPLETION_HEADER_BYTES);
       const target: { root: object; surfaces?: SurfaceTarget } = { root: this.#root };
       connection = new GpuConnection(commands, replies, target, this.#credit, {
         arena: new Uint8Array(open.arena),
@@ -386,8 +390,7 @@ export class GpuService {
     try {
       this.#cleanupConnection(owner, reason);
       const selected =
-        new RecordRing(owner.open.commands, gpuRecordLayout.commandHeaderBytes).terminal()
-          ?.reason ?? reason;
+        new RecordRing(owner.open.commands, GPU_COMMAND_HEADER_BYTES).terminal()?.reason ?? reason;
       Atomics.store(owner.control, OpenControl.reason, selected);
       const previous = Atomics.load(owner.control, OpenControl.status);
       if (previous >= 0)
@@ -489,10 +492,8 @@ function key(grant: number, id: number): string {
   return `${grant}:${id}`;
 }
 function failOpen(open: GraphicsOpen, errno: number, reason: number): void {
-  const selected = new RecordRing(open.commands, gpuRecordLayout.commandHeaderBytes).terminate(
-    reason,
-  ).reason;
-  new RecordRing(open.replies, gpuRecordLayout.completionHeaderBytes).terminate(selected);
+  const selected = new RecordRing(open.commands, GPU_COMMAND_HEADER_BYTES).terminate(reason).reason;
+  new RecordRing(open.replies, GPU_COMPLETION_HEADER_BYTES).terminate(selected);
   Atomics.store(new Int32Array(open.arena, gpuPayloadLayout.terminalOffset, 1), 0, selected);
   const control = new Int32Array(open.control);
   Atomics.store(control, OpenControl.reason, selected);
