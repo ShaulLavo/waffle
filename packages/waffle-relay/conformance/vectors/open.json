@@ -41,6 +41,16 @@
       "result": "protocol"
     },
     {
+      "label": "names-empty",
+      "text": "{\"v\":1,\"token\":\"t\",\"host\":\"93.184.216.34\",\"port\":80,\"window\":262144,\"names\":[]}",
+      "result": "protocol"
+    },
+    {
+      "label": "names-empty-named-host",
+      "text": "{\"v\":1,\"token\":\"t\",\"host\":\"bücher.example\",\"port\":80,\"window\":262144,\"names\":[]}",
+      "result": "protocol"
+    },
+    {
       "label": "missing-window",
       "text": "{\"v\":1,\"token\":\"t\",\"host\":\"a.example\",\"port\":80}",
       "result": "protocol"

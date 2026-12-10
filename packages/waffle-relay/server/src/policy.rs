@@ -330,6 +330,10 @@ impl Policy {
     ) -> Result<SocketAddr, TcpErrorCode> {
         let mut refusal = TcpErrorCode::DestinationDenied;
         for candidate in std::iter::once(requested).chain(names) {
+            // A candidate after the budget ran out would only start lookups nobody waits for.
+            if remaining(deadline).is_none() {
+                return Err(TcpErrorCode::TargetTimeout);
+            }
             let vouched = self
                 .vouch(claims, transport, candidate, pin, resolver, deadline)
                 .await;
@@ -360,15 +364,16 @@ impl Policy {
     }
 }
 
-/// The candidate names of a pinned open, keyed at the open's port. A name that is not one
-/// canonical hostname (an IP literal included) is a malformed open.
+/// The candidate names of a pinned open, keyed at the open's port. A name that is not exactly one
+/// canonical hostname as sent (another spelling, or an IP literal) is a malformed open: the client
+/// canonicalizes before it sends.
 fn candidate_names(names: &[String], port: u16) -> Result<Vec<Target>, TcpErrorCode> {
     names
         .iter()
         .map(|name| {
             canonical_destination(name, Some(port.into()))
                 .ok()
-                .filter(|target| target.ip().is_none())
+                .filter(|target| target.ip().is_none() && target.host == *name)
                 .ok_or(TcpErrorCode::Protocol)
         })
         .collect()
@@ -937,6 +942,8 @@ mod tests {
     struct Zone {
         answers: HashMap<&'static str, Vec<Listing>>,
         incomplete: Vec<&'static str>,
+        /// How long each lookup takes to answer.
+        delay: Duration,
         lookups: std::sync::atomic::AtomicUsize,
         asked: std::sync::Mutex<HashMap<String, usize>>,
     }
@@ -951,22 +958,36 @@ mod tests {
         fn lookups(&self) -> usize {
             self.lookups.load(std::sync::atomic::Ordering::SeqCst)
         }
+
+        /// Lookups of `name` started, both families.
+        fn asked(&self, name: &str) -> usize {
+            let asked = self.asked.lock().unwrap();
+            [Family::V4, Family::V6]
+                .iter()
+                .filter_map(|family| asked.get(&format!("{name}/{family:?}")))
+                .sum()
+        }
     }
 
     impl Resolve for Zone {
         async fn lookup(&self, name: &str, family: Family) -> Answer {
             self.lookups
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // Counted when the lookup starts, so one dropped before it answers still counts.
+            let turn = {
+                let mut asked = self.asked.lock().unwrap();
+                let turn = asked.entry(format!("{name}/{family:?}")).or_default();
+                *turn += 1;
+                *turn - 1
+            };
+            tokio::time::sleep(self.delay).await;
             if self.incomplete.contains(&name) {
                 return Answer::Incomplete;
             }
             let Some(listings) = self.answers.get(name) else {
                 return Answer::Complete(Vec::new());
             };
-            let mut asked = self.asked.lock().unwrap();
-            let turn = asked.entry(format!("{name}/{family:?}")).or_default();
-            let (v4, v6) = &listings[(*turn).min(listings.len() - 1)];
-            *turn += 1;
+            let (v4, v6) = &listings[turn.min(listings.len() - 1)];
             let list = match family {
                 Family::V4 => v4,
                 Family::V6 => v6,
@@ -1148,6 +1169,9 @@ mod tests {
             ("8.8.8.8", &["8.8.8.8"][..]),
             ("8.8.8.8", &["db..example"][..]),
             ("8.8.8.8", &["127.1"][..]),
+            // The exact canonical spelling only: the client canonicalizes before it sends.
+            ("8.8.8.8", &["DB.Example."][..]),
+            ("8.8.8.8", &["db.example."][..]),
         ] {
             let refused = pin(&policy, &zone, any_dst(), host, PORT, names).await;
             assert_eq!(refused, Err(TcpErrorCode::Protocol), "{host} {names:?}");
@@ -1183,6 +1207,29 @@ mod tests {
         // a.example's two families only: b.example is never asked once the budget ran out.
         assert_eq!(stalled.lookups(), 2);
         assert_eq!(admissions.counts().active, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_late_mismatch_ends_the_open_before_the_next_name_is_asked() {
+        let limits = Limits {
+            connect_timeout_ms: 1000,
+            ..Limits::default()
+        };
+        let entries = vec![pinned_entry("a.example"), pinned_entry("b.example")];
+        let policy = Policy::new(&SECRET, entries, None, limits, Vec::new()).unwrap();
+        // a.example's answers are ready exactly at the deadline, so its lookup completes, and
+        // they miss the pin.
+        let zone = Zone {
+            delay: Duration::from_millis(1000),
+            ..Zone::default()
+        }
+        .with("a.example", &["8.8.4.4"], &[])
+        .with("b.example", &["8.8.8.8"], &[]);
+        let names = ["a.example", "b.example"];
+        let refused = pin(&policy, &zone, any_dst(), "8.8.8.8", PORT, &names).await;
+        assert_eq!(refused, Err(TcpErrorCode::TargetTimeout));
+        assert_eq!(zone.asked("a.example"), 2);
+        assert_eq!(zone.asked("b.example"), 0);
     }
 
     #[tokio::test]

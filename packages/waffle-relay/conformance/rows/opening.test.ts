@@ -235,11 +235,15 @@ for (const [label, first, expected] of [
   ["host-credentials", "cred", { code: "destination-denied" }],
   ["binary-first", "binary", { close: 1008 }],
   ["oversized-header", "big", { close: 1008 }],
-  // Pinned-admission candidates (`names`): only a numeric host carries them, at most two.
+  // Pinned-admission candidates (`names`): only a numeric host carries them, one or two, each
+  // spelled canonically.
   ["names-not-a-list", "names-string", { code: "protocol" }],
   ["names-excess", "names-three", { code: "protocol" }],
   ["names-on-a-named-host", "names-named", { code: "protocol" }],
   ["names-numeric-candidate", "names-numeric", { code: "protocol" }],
+  ["names-empty", "names-empty", { code: "protocol" }],
+  ["names-empty-on-a-named-host", "names-empty-named", { code: "protocol" }],
+  ["names-noncanonical-candidate", "names-noncanonical", { code: "protocol" }],
 ] as const)
   row(
     `g2.ws.malformed-${label}`,
@@ -262,6 +266,10 @@ for (const [label, first, expected] of [
         "names-three": header({ host: "127.0.0.1", names: ["a.test", "b.test", HOST] }),
         "names-named": header({ names: [HOST] }),
         "names-numeric": header({ host: "127.0.0.1", names: ["127.0.0.2"] }),
+        "names-empty": header({ host: "127.0.0.1", names: [] }),
+        "names-empty-named": header({ names: [] }),
+        // Only the exact canonical spelling: a client canonicalizes before it sends.
+        "names-noncanonical": header({ host: "127.0.0.1", names: [HOST.toUpperCase() + "."] }),
       }[first];
       const result = await open(server, { host: HOST, port: 9000 }, { rawFirst: raw });
       context.carrier("websocket");

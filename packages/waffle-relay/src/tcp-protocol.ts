@@ -117,10 +117,11 @@ export function parseOpen(text: string, maximum = MAX_OPEN_BYTES): OpenRequest {
     ...openNames(value.names),
   };
 }
-/** An open's optional `names`: an array of at most two strings (ADR 008). */
+/** An open's optional `names`: when present, an array of one to two strings (ADR 008). */
 function openNames(value: unknown): { readonly names?: readonly string[] } {
   if (value === undefined) return {};
-  if (!Array.isArray(value) || value.length > MAX_PIN_NAMES) throw new TcpFailure("protocol");
+  if (!Array.isArray(value) || value.length === 0 || value.length > MAX_PIN_NAMES)
+    throw new TcpFailure("protocol");
   if (!value.every((name) => typeof name === "string")) throw new TcpFailure("protocol");
   return { names: value.slice() };
 }

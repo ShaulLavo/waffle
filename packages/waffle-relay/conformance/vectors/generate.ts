@@ -154,6 +154,8 @@ function open() {
     ["names-null", JSON.stringify({ ...pinned, names: null })],
     ["names-non-string", JSON.stringify({ ...pinned, names: [1] })],
     ["names-three", JSON.stringify({ ...pinned, names: ["a.example", "b.example", "c.example"] })],
+    ["names-empty", JSON.stringify({ ...pinned, names: [] })],
+    ["names-empty-named-host", JSON.stringify({ ...request, names: [] })],
     ["missing-window", JSON.stringify({ v: 1, token: "t", host: "a.example", port: 80 })],
     ["window-below-16384", JSON.stringify({ ...request, window: 16383 })],
     ["window-above-262144", JSON.stringify({ ...request, window: 262145 })],

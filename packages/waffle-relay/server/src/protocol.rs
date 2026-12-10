@@ -34,7 +34,8 @@ pub struct OpenHeader {
     pub host: String,
     pub port: Option<i64>,
     pub window: u32,
-    /// Candidate names for a numeric `host`, as sent; empty when the field is absent.
+    /// Candidate names for a numeric `host`, as sent; empty when the field is absent, which is
+    /// the only way it can be empty.
     pub names: Vec<String>,
 }
 
@@ -44,7 +45,7 @@ pub struct Malformed;
 
 /// Parses the first text message, as the TypeScript `parseOpen` does: at most `maximum` bytes and
 /// UTF-16 units, a JSON object with `v === 1`, string `token` and `host`, numeric `port`, an
-/// integer `window` from 16384 through 262144, and an optional `names` array of at most
+/// integer `window` from 16384 through 262144, and an optional `names` array of one to
 /// [`MAX_PIN_NAMES`] strings.
 pub fn parse_open(text: &str, maximum: usize) -> Result<OpenHeader, Malformed> {
     if text.len() > maximum || js::length(text) > maximum {
@@ -76,7 +77,7 @@ fn names(value: Option<&Value>) -> Result<Vec<String>, Malformed> {
         return Ok(Vec::new());
     };
     let list = value.as_array().ok_or(Malformed)?;
-    if list.len() > MAX_PIN_NAMES {
+    if list.is_empty() || list.len() > MAX_PIN_NAMES {
         return Err(Malformed);
     }
     list.iter()
@@ -320,6 +321,8 @@ mod tests {
             r#"{"v":1,"token":"t","host":"h","port":1,"window":16384,"names":[1]}"#,
             r#"{"v":1,"token":"t","host":"h","port":1,"window":16384,"names":null}"#,
             r#"{"v":1,"token":"t","host":"h","port":1,"window":16384,"names":["a","b","c"]}"#,
+            r#"{"v":1,"token":"t","host":"h","port":1,"window":16384,"names":[]}"#,
+            r#"{"v":1,"token":"t","host":"8.8.8.8","port":1,"window":16384,"names":[]}"#,
             "[]",
             "null",
         ] {
