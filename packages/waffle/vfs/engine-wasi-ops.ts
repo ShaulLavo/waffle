@@ -167,11 +167,11 @@ export async function probeAt(
   const statuses = new Uint8Array(paths.length);
   let allCacheable = true;
   let matched = -1;
-  // A missing path naming a served synthetic `/etc` file is a file.
-  const synthetic = wanted === NodeKinds.FILE;
   for (let i = 0; i < paths.length; i++) {
     let res = await probeSinglePath(engine, paths[i]!, options);
-    if (synthetic && res.status === ProbeStatus.ENOENT)
+    // A missing path naming a served synthetic `/etc` file is a file whatever kind is wanted:
+    // the client caches each status by path for both kinds of query.
+    if (res.status === ProbeStatus.ENOENT)
       res = await probeSynthetic(engine, paths[i]!, res, options);
     if (!res.cacheable) allCacheable = false;
     statuses[i] = res.status;

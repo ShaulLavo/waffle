@@ -86,6 +86,9 @@ function testDirsLinksAndProbes(fs: VfsWasiFileSystem, root: number): void {
   assert(fs.probe(root, probePaths, "file", true) === 2, "probe cold mismatch");
   assert(fs.probe(root, probePaths, "file", true) === 2, "probe warm mismatch");
   assert(fs.probe(root, ["hello.txt", "sub"], "directory", true) === 1, "dir probe mismatch");
+  // A directory probe must not cache a synthetic /etc file as missing for a later file probe.
+  assert(fs.probe(root, ["etc/hosts"], "directory", true) === -1, "synthetic dir probe");
+  assert(fs.probe(root, ["etc/hosts"], "file", true) === 0, "synthetic file probe after dir probe");
 
   const entries = fs.readdir(subDir);
   assert(entries.length === 1 && entries[0]!.name === "item.js", "readdir mismatch");
