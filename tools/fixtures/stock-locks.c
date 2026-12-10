@@ -19,11 +19,13 @@ enum { OFD_GET, OFD_SET, OFD_SETW };
 static int move_fd(int from, int to) { return __wasi_fd_renumber(from, to); }
 
 // wasi-libc's fcntl sends only process-scoped record locks; OFD locks go to the import directly.
+// Its OFD commands are F_OFD_GETLK, F_OFD_SETLK and F_OFD_SETLKW, in OFD_GET's order.
+enum { WAFFLE_F_OFD_GETLK = 3 };
 __attribute__((import_module("runtime_fs"), import_name("fd_lock"))) int
 runtime_fd_lock(int fd, int cmd, int type, int whence, long long start, long long len, void *out);
 static int ofd(int fd, int op, struct flock *fl) {
   struct { unsigned type; int pid; long long start, len; } out;
-  int err = runtime_fd_lock(fd, 3 + op, fl->l_type, fl->l_whence, fl->l_start, fl->l_len, &out);
+  int err = runtime_fd_lock(fd, WAFFLE_F_OFD_GETLK + op, fl->l_type, fl->l_whence, fl->l_start, fl->l_len, &out);
   if (err != 0) return err;
   if (op != OFD_GET) return 0;
   fl->l_type = out.type;

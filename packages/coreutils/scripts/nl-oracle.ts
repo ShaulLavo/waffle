@@ -5,6 +5,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runWasiCommand } from "../../../tools/program-wasi-command.ts";
+import { loadStockLocks } from "../../../tools/program-wasi-locks.ts";
 import { nlCases, type NlCase } from "../fixtures/nl-cases.ts";
 
 const environment = { ...process.env, LC_ALL: "C", LANG: "C", LANGUAGE: "en_US", TZ: "UTC" };
@@ -19,11 +20,13 @@ async function runGuest(path: string, args: string[]) {
     Object.entries(environment).filter((entry): entry is [string, string] => entry[1] !== undefined),
   );
   const module = await WebAssembly.compile(readFileSync(path));
+  const locks = await loadStockLocks();
   process.exitCode = runWasiCommand(module, {
     cwd: "/",
     args: ["nl"].concat(args),
     env,
     preopens: { "/": process.cwd() },
+    locks,
   });
 }
 

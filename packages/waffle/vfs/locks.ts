@@ -1,5 +1,6 @@
-// Node-run tools (tools/program-wasi-locks.ts) load this module directly, so its runtime imports
-// name their `.ts` sources.
+// The imports keep `.js` specifiers because vfs/errno.ts is in the published package's type
+// closure. Node-run tools load this module through loadStockLocks (tools/program-wasi-locks.ts),
+// whose resolve hook maps them to their `.ts` sources.
 import { objectFreeze } from "../proc/intrinsics/core.js";
 import { Errno, VfsErrnoError } from "./errno.js";
 import type { InodeId, LockConflict, LockRequest } from "./types.js";
