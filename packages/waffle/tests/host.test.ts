@@ -158,6 +158,7 @@ test("core uses only the filesystem contract and accepts a zero-valued opaque ha
     append: unexpected,
     seek: unexpected,
     resize: unexpected,
+    truncateInode: unexpected,
     setTimes: unexpected,
     readdir: unexpected,
     readdirPage: unexpected,

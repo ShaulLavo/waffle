@@ -1,4 +1,4 @@
-import { OpenAccess } from "./open-access.js";
+import { OpenAccess } from "./open-access.ts";
 export const RIGHTS_ALL = 0x1fff_ffffn;
 export const RIGHT_FD_DATASYNC = 0x1n;
 export const RIGHT_FD_READ = 0x2n;

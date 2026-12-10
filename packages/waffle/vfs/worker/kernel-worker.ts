@@ -6,7 +6,7 @@ import { DevfsDriver } from "../devfs.js";
 import { DiskfsDriver } from "../diskfs/engine.js";
 import { workspaceDatabaseName } from "../diskfs/workspace-database.js";
 import { VfsEngine } from "../engine.js";
-import { validateRenameTrailingSlash } from "../engine-helpers.js";
+import { refuseSlashedNewName, validateRenameTrailingSlash } from "../engine-helpers.js";
 import { Errno, VfsErrnoError, isVfsErrnoError } from "../errno.js";
 import type { LastRefDrop } from "../kernel/ofd.js";
 import { OfdResourceKind } from "../kernel/ofd-resource-kind.js";
@@ -29,6 +29,7 @@ import type {
 import type { VfsRootedFilesystem } from "../rooted.js";
 import { TmpfsBudget, TmpfsDriver } from "../tmpfs.js";
 import { VfsKernelDispatcher } from "../transport/kernel-dispatcher.js";
+import { RelayTargetKind, type EndpointRelayServer } from "../transport/kernel-ops-relay.js";
 import { LaneSupervisor } from "../transport/supervisor.js";
 import {
   DEFAULT_GUEST_GID,
@@ -46,6 +47,7 @@ import {
   StorageBackend,
 } from "../types.js";
 import { ExecutableLeaseTable } from "./executable-leases.js";
+import { KernelCursors } from "./kernel-cursors.js";
 import { KernelPipeRings } from "./kernel-pipe-rings.js";
 import type { ExtentDisk } from "../diskfs/disk.js";
 import type { OpfsExtentDisk as OpfsDisk } from "../diskfs/opfs-disk.js";
@@ -198,6 +200,20 @@ export class VfsKernelWorkerHost {
     () => this.emitEvent,
     () => !this.disposed,
   );
+  /** `ENDPOINT_IO`'s server: each part loads on the first operation that reaches it. */
+  private readonly endpointRelay: EndpointRelayServer = {
+    serve: async (target, op, request, arg, reply) => {
+      if (target.kind === RelayTargetKind.CURSOR) {
+        return (await this.cursors.server()).serve(target, op, request, arg);
+      }
+      return (await this.pipeRings.server()).serve(target, op, request, Number(arg), reply);
+    },
+  };
+  /** The synthetic-file cursors lanes post to the page, which the kernel relays on request. */
+  private readonly cursors = new KernelCursors(
+    () => this.emitEvent,
+    () => !this.disposed,
+  );
 
   constructor(emitEvent?: KernelEventSink, options: KernelWorkerHostOptions = {}) {
     this.emitEvent = emitEvent;
@@ -214,7 +230,9 @@ export class VfsKernelWorkerHost {
       this.emitEvent?.({ type: "last-fd-closed", drop });
     };
     const onLastRef = (drop: LastRefDrop) => {
-      if (this.disposed || drop.kind !== OfdResourceKind.SOCKET_END) return;
+      if (this.disposed) return;
+      if (drop.cursor !== undefined) this.cursors.ended(drop.descriptionId, drop.cursor);
+      if (drop.kind !== OfdResourceKind.SOCKET_END) return;
       this.emitEvent?.({ type: "last-ref-drop", drop });
     };
     this.processTable = new KernelProcessTable(this.engine, {
@@ -250,7 +268,7 @@ export class VfsKernelWorkerHost {
       onWatchWake: (laneId) => {
         if (!this.disposed) this.emitEvent?.({ type: "watch-wake", laneId });
       },
-      relayEndpoints: () => this.pipeRings.server(),
+      relayEndpoints: () => Promise.resolve(this.endpointRelay),
     });
     this.spawns = new SpawnHost({
       supervisor: this.supervisor,
@@ -404,7 +422,7 @@ export class VfsKernelWorkerHost {
     switch (req.type) {
       case KernelRequestType.ADMIT_LANE:
         return this.admitLane(req.id, req.context, req.caller);
-      case KernelRequestType.SERVE_PIPE_RINGS:
+      case KernelRequestType.SERVE_KERNEL_ENDPOINTS:
         this.pipeRings.serve();
         return ok(req.id);
       case KernelRequestType.ATTACH_LANE: {
@@ -1394,9 +1412,7 @@ export class VfsKernelWorkerHost {
   private async symlinkPath(target: string, path: string): Promise<void> {
     const parent = await this.engine.openParentRootForPath(encodeBytePath(path), ROOT_CALLER);
     try {
-      if (parent.trailingSlash) {
-        throw new VfsErrnoError(Errno.ENOTDIR, "Symlink path cannot end with slash");
-      }
+      if (parent.trailingSlash) await refuseSlashedNewName(parent);
       await parent.parentRoot.symlink(encodeBytePath(target), parent.leaf);
     } finally {
       await parent.parentRoot.close();

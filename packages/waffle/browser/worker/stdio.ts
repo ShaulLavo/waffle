@@ -10,6 +10,7 @@ import type { WorkerProcessTransport } from "../../proc/worker-client.js";
 import { guardedStream } from "../guarded-stream.js";
 import {
   attachTerminalOutput,
+  type TerminalOutputConnection,
   hostTerminalStream,
   type TerminalOutputWriter,
   type TerminalOutputWriterOptions,
@@ -27,10 +28,10 @@ export function ownedStreams(stdio: WorkerExecutor["stdio"]): Stream[] {
 }
 
 export function hostOutputWriter(
-  buffer: SharedArrayBuffer | undefined,
+  connection: TerminalOutputConnection | undefined,
   options: TerminalOutputWriterOptions,
 ): TerminalOutputWriter | undefined {
-  return buffer ? attachTerminalOutput(buffer, options) : undefined;
+  return connection ? attachTerminalOutput(connection, options) : undefined;
 }
 
 export function initialStdio(
@@ -48,9 +49,12 @@ export function initialStdio(
       stdio: { 0: null, 1: null, 2: null },
       discarded: ownedStreams(ownedStdio),
     };
+  // The root's stdio are its page destinations. Stdin has no input, so a read is end of file, as
+  // a child's inherited stdin is; naming it lets every lane of the process reach the same one.
   if (!ownedStdio && hostOutput)
     return {
       stdio: {
+        0: hostTerminalStream(0, hostOutput, checkIoActive),
         1: hostTerminalStream(1, hostOutput, checkIoActive),
         2: hostTerminalStream(2, hostOutput, checkIoActive),
       },

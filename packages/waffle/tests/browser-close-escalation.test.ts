@@ -804,6 +804,54 @@ for (const [name, engine] of [
     SUBPROCESS_TEST_MS,
   );
 
+for (const [name, engine] of [
+  ["chromium", chromium],
+  ["firefox", firefox],
+  ["webkit", webkit],
+] as const)
+  linuxTest.skipIf(!existsSync(engine.executablePath()))(
+    `a ${name} launch never calls the host's session bus`,
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), "wclose-"));
+      // A bus that accepts connections and never answers: a browser that called it would wait for
+      // its replies until the test's cap.
+      let connections = 0;
+      const bus = Bun.listen({
+        unix: join(root, "bus"),
+        socket: {
+          open: () => {
+            connections++;
+          },
+          data: () => {},
+        },
+      });
+      const { creation, processes } = launchTracked(
+        name,
+        {
+          headless: true,
+          env: { ...process.env, TMPDIR: root, DBUS_SESSION_BUS_ADDRESS: `unix:path=${bus.unix}` },
+        },
+        (options) => engine.launchPersistentContext(join(root, "profile"), options),
+      );
+      await guarded(async () => {
+        const context = await creation;
+        await navigateTestPage(await context.newPage(), "about:blank");
+        expect(connections).toBe(0);
+        await confirmGone(await processes.kill(), "browser processes outlived SIGKILL");
+      }, [
+        async () => confirmGone(await processes.kill(), "browser processes outlived SIGKILL"),
+        () =>
+          settledWithin(
+            creation.then((context) => context.close()),
+            "context close",
+          ),
+        () => bus.stop(true),
+        () => rmSync(root, { recursive: true, force: true }),
+      ]);
+    },
+    SUBPROCESS_TEST_MS,
+  );
+
 /** Direct children of this process: Playwright starts each browser as one. */
 function children(): number[] {
   const text = readFileSync(`/proc/${process.pid}/task/${process.pid}/children`, "utf8");

@@ -11,6 +11,7 @@ import {
 import {
   permissionsFor,
   TtyDeviceKind,
+  type CooperativePath,
   type FileHandle,
   type FileStat,
   type ResolvedPath,
@@ -44,12 +45,15 @@ import {
   ENOTSUP,
   followsFinal,
   guestPathname,
+  LOOKUP_SYMLINK_FOLLOW,
   lookupFlags,
   O_CREAT,
   O_DIRECTORY,
   O_EXCL,
   O_NOCTTY,
+  O_WRITE,
   O_TRUNC,
+  PREVIEW1_OFLAGS,
   PROBE_KINDS,
   probePathnames,
   RIGHTS_TTY,
@@ -213,7 +217,7 @@ function openTtyDevice(
   if (out + 4 > state.memory.bytes().length) return EFAULT;
   if (trailingSlash || (oflags & O_DIRECTORY) !== 0) return ENOTDIR;
   if ((oflags & O_CREAT) !== 0 && (oflags & O_EXCL) !== 0) return EEXIST;
-  if ((oflags & ~15) !== 0) return EINVAL;
+  if ((oflags & ~PREVIEW1_OFLAGS) !== 0) return EINVAL;
   const opener = state.openTtyDevice;
   if (!opener) return ENOSYS;
   const { amode, accessFlags } = ttyOpenAccessMode(base);
@@ -260,7 +264,7 @@ function openDevice(
   if ((out >>> 0) + 4 > state.memory.bytes().length) return EFAULT;
   if (oflags & O_DIRECTORY) return ENOTDIR;
   if (oflags & O_CREAT && oflags & O_EXCL) return EEXIST;
-  if (oflags & ~15) return EINVAL;
+  if (oflags & ~PREVIEW1_OFLAGS) return EINVAL;
   return wasiWriteResult(
     state,
     state.descriptors.open(createNullDevice(fdflags), base, inheriting),
@@ -280,7 +284,7 @@ function openSyntheticFile(
   if ((out >>> 0) + 4 > state.memory.bytes().length) return EFAULT;
   if (oflags & O_DIRECTORY) return ENOTDIR;
   if (oflags & O_CREAT && oflags & O_EXCL) return EEXIST;
-  if (oflags & ~15) return EINVAL;
+  if (oflags & ~PREVIEW1_OFLAGS) return EINVAL;
   if ((oflags & O_TRUNC) !== 0 || (base & RIGHT_FD_WRITE) !== 0n) return EACCES;
   const text = syntheticFileText(file, wasiMachineId(state));
   if (text === undefined) return ENOENT;
@@ -519,7 +523,13 @@ export function pathOpenCooperative(
   expected: bigint,
   out: number,
 ): number {
-  if (expected < -1n || expected > 0xffff_ffffn || dirflags & ~1 || oflags & ~31) return EINVAL;
+  if (
+    expected < -1n ||
+    expected > 0xffff_ffffn ||
+    dirflags & ~LOOKUP_SYMLINK_FOLLOW ||
+    oflags & ~(PREVIEW1_OFLAGS | O_NOCTTY)
+  )
+    return EINVAL;
   if (expected !== -1n && oflags & (O_CREAT | O_EXCL)) return EINVAL;
   return pathOpen(
     state,
@@ -534,7 +544,7 @@ export function pathOpenCooperative(
     out,
     undefined,
     expected === -1n ? null : Number(expected),
-    true,
+    O_NOCTTY,
   );
 }
 
@@ -551,11 +561,12 @@ export function pathOpen(
   fdOut: number,
   mode?: number,
   expectedAlias?: number | null,
-  allowNoctty = false,
+  profileOflags = 0,
 ): number {
-  if (oflags & ~(allowNoctty ? 31 : 15)) return EINVAL;
+  if (oflags & ~(PREVIEW1_OFLAGS | profileOflags)) return EINVAL;
   const noctty = (oflags & O_NOCTTY) !== 0;
-  const baseOflags = oflags & ~O_NOCTTY;
+  const write = (oflags & O_WRITE) !== 0;
+  const baseOflags = oflags & ~(O_NOCTTY | O_WRITE);
   const target = resolvePathDir(state, fd);
   if (typeof target === "number") return target;
   const { entry: dir, handle } = target;
@@ -599,6 +610,8 @@ export function pathOpen(
   else if (follow) finalLink = "follow";
   const authority = dir.resource.kind === NodeKinds.DIRECTORY ? dir.resource.handle : undefined;
   return state.descriptors.withGrantRight(dir, RIGHT_PATH_OPEN, () => {
+    if (slashedCreate(baseOflags, name))
+      return slashedCreateOpen(state, dir, handle, name, baseOflags);
     const alias = resolveDescriptorPath(
       state.descriptors,
       state.opts.fs,
@@ -621,6 +634,7 @@ export function pathOpen(
       alias,
       mode,
       noctty,
+      write,
     );
   });
 }
@@ -638,6 +652,7 @@ function openCooperativePath(
   expectedAlias: number | null,
   noctty: boolean,
 ): number {
+  if (slashedCreate(oflags, name)) return slashedCooperativeCreate(state, handle, name, oflags);
   const lease = state.opts.fs.resolveCooperative?.(handle, name, follow, {
     expectedAlias,
     machineId: wasiMachineId(state) !== undefined,
@@ -683,6 +698,63 @@ function openCooperativePath(
   }
 }
 
+/**
+ * Open a virtual entry the lookup named: a terminal device, a synthetic file, `/dev/null` or a
+ * descriptor alias such as `/dev/fd/N`.
+ */
+function openVirtualAlias(
+  state: WasiState,
+  handle: FileHandle,
+  name: string,
+  follow: boolean,
+  alias: Exclude<DescriptorPath, { resolved: ResolvedPath }>,
+  oflags: number,
+  grant: WasiGrantRequest,
+  fdflags: number,
+  fdOut: number,
+  noctty: boolean,
+  write: boolean,
+): number {
+  const { base: rightsBase, inheriting: rightsInheriting } = grant;
+  if ("ttyDevice" in alias) {
+    return openTtyDevice(
+      state,
+      handle,
+      name,
+      follow,
+      alias.ttyDevice,
+      oflags,
+      fdflags,
+      rightsBase,
+      fdOut,
+      false,
+      noctty,
+    );
+  }
+  if ("syntheticFile" in alias) {
+    if (fdOut + 4 > state.memory.bytes().length) return EFAULT;
+    return openSyntheticFile(
+      state,
+      alias.syntheticFile,
+      fdflags,
+      rightsBase,
+      rightsInheriting,
+      oflags,
+      fdOut,
+    );
+  }
+  if ("device" in alias) {
+    if (fdOut + 4 > state.memory.bytes().length) return EFAULT;
+    return openDevice(state, fdflags, rightsBase, rightsInheriting, oflags, fdOut);
+  }
+  const source = state.descriptors.get(alias.source);
+  if (!source) return ENOENT;
+  if (source.resource.kind === NodeKinds.DIRECTORY && refusesDirectory(oflags, write))
+    return EISDIR;
+  if (fdOut + 4 > state.memory.bytes().length) return EFAULT;
+  return reopenFd(state, alias.source, oflags, fdflags, rightsBase, rightsInheriting, fdOut, true);
+}
+
 function openResolvedPath(
   state: WasiState,
   handle: FileHandle,
@@ -695,62 +767,35 @@ function openResolvedPath(
   alias: DescriptorPath | number | undefined,
   mode?: number,
   noctty = false,
+  write = false,
 ): number {
   if (typeof alias === "number") return alias;
-  const { base: rightsBase, inheriting: rightsInheriting } = grant;
+  const rightsBase = grant.base;
   if (alias !== undefined && !("resolved" in alias)) {
-    if ("ttyDevice" in alias) {
-      return openTtyDevice(
-        state,
-        handle,
-        name,
-        follow,
-        alias.ttyDevice,
-        oflags,
-        fdflags,
-        rightsBase,
-        fdOut,
-        false,
-        noctty,
-      );
-    }
-    if ("syntheticFile" in alias) {
-      if (fdOut + 4 > state.memory.bytes().length) return EFAULT;
-      return openSyntheticFile(
-        state,
-        alias.syntheticFile,
-        fdflags,
-        rightsBase,
-        rightsInheriting,
-        oflags,
-        fdOut,
-      );
-    }
-    if ("device" in alias) {
-      if (fdOut + 4 > state.memory.bytes().length) return EFAULT;
-      return openDevice(state, fdflags, rightsBase, rightsInheriting, oflags, fdOut);
-    }
-    if (!state.descriptors.get(alias.source)) return ENOENT;
-    if (fdOut + 4 > state.memory.bytes().length) return EFAULT;
-    return reopenFd(
+    return openVirtualAlias(
       state,
-      alias.source,
+      handle,
+      name,
+      follow,
+      alias,
       oflags,
+      grant,
       fdflags,
-      rightsBase,
-      rightsInheriting,
       fdOut,
-      true,
+      noctty,
+      write,
     );
   }
   const path =
     alias?.resolved ?? resolvePath(state.opts.fs, handle, name, follow, wasiRooted(state));
   if (typeof path === "number") return path;
+  // An embedder's resolution may report the slash for a name that does not spell one.
+  if (oflags & O_CREAT && !(oflags & O_DIRECTORY) && path.trailingSlash) return EISDIR;
   const node = path.node;
   if (node !== undefined && oflags & O_CREAT && oflags & O_EXCL)
     return path.trailingSlash ? ENOTDIR : EEXIST;
   const stat = node === undefined ? undefined : state.opts.fs.stat(node);
-  const refused = refusedOpen(path, stat, oflags);
+  const refused = refusedOpen(path, stat, oflags, write);
   if (refused !== undefined) return refused;
   if (stat?.ttyDevice !== undefined) {
     return openTtyDevice(
@@ -792,12 +837,123 @@ function openResolvedPath(
   );
 }
 
+/** Whether an open is `O_CREAT`, without `O_DIRECTORY`, of a name ending in '/'. */
+function slashedCreate(oflags: number, name: string): boolean {
+  return (oflags & O_CREAT) !== 0 && !(oflags & O_DIRECTORY) && name.endsWith("/");
+}
+
+/** Whether the last component of `bare`, a name without its trailing slashes, is `.`, `..` or the root. */
+function endsInDot(bare: string): boolean {
+  const last = bare.slice(bare.lastIndexOf("/") + 1);
+  return last === "" || last === "." || last === "..";
+}
+
+/**
+ * The answer to a slashed `O_CREAT` open whose parents resolved, as Linux's `open_last_lookups`
+ * and `do_open` give it. A last component of `.`, `..` or the root names a directory that already
+ * exists: EEXIST under `O_EXCL`, otherwise EISDIR. Any other fails EISDIR before it is looked up,
+ * so nothing is created or followed.
+ */
+function slashedCreateAnswer(bare: string, oflags: number): number {
+  return endsInDot(bare) && oflags & O_EXCL ? EEXIST : EISDIR;
+}
+
+/**
+ * A slashed `O_CREAT` open. The bare name is looked up without following its last component, so
+ * an error naming a parent stays. A walk that fails is retried through the descriptor namespace,
+ * where `/dev/null`, `/dev/stdin` and `/dev/fd/N` resolve.
+ */
+function slashedCreateOpen(
+  state: WasiState,
+  dir: Descriptor,
+  handle: FileHandle,
+  name: string,
+  oflags: number,
+): number {
+  const bare = withoutTrailingSlashes(name)!;
+  const lookup = bare || "/";
+  const rooted = wasiRooted(state);
+  const ordinary = resolvePath(state.opts.fs, handle, lookup, false, rooted);
+  if (typeof ordinary !== "number") return slashedCreateAnswer(bare, oflags);
+  const alias = resolveDescriptorPath(
+    state.descriptors,
+    state.opts.fs,
+    dir,
+    lookup,
+    "nofollow",
+    rooted,
+    wasiMachineId(state) !== undefined,
+    handle,
+  );
+  if (alias === undefined) return ordinary;
+  return typeof alias === "number" ? alias : slashedCreateAnswer(bare, oflags);
+}
+
+/**
+ * {@link slashedCreateOpen} through the filesystem's guarded lookup, which holds what it finds and
+ * so refuses some last components (a FIFO) that Linux never looks up. When the bare name fails,
+ * the answer comes from its parents alone.
+ */
+function slashedCooperativeCreate(
+  state: WasiState,
+  handle: FileHandle,
+  name: string,
+  oflags: number,
+): number {
+  const bare = withoutTrailingSlashes(name)!;
+  const found = cooperativeLookup(state, handle, bare || name, false);
+  if (typeof found !== "number") return slashedCreateAnswer(bare, oflags);
+  if (endsInDot(bare)) return found;
+  const parents = cooperativeLookup(
+    state,
+    handle,
+    bare.slice(0, bare.lastIndexOf("/") + 1) || ".",
+    true,
+  );
+  if (typeof parents === "number") return parents;
+  return parents.kind === "inode" && parents.node === undefined
+    ? ENOENT
+    : slashedCreateAnswer(bare, oflags);
+}
+
+/** What the guarded lookup of `path` finds, or its errno. */
+function cooperativeLookup(
+  state: WasiState,
+  handle: FileHandle,
+  path: string,
+  follow: boolean,
+): CooperativePath | number {
+  const lease = state.opts.fs.resolveCooperative?.(handle, path, follow, {
+    expectedAlias: null,
+    machineId: wasiMachineId(state) !== undefined,
+  });
+  if (lease === undefined) return ENOTSUP;
+  if (typeof lease === "number") return lease;
+  try {
+    return capturedCooperativePath(lease.result) ?? ENOTSUP;
+  } finally {
+    lease.release();
+  }
+}
+
+/** As Linux's `do_open` and `may_open`: an existing directory opened with O_CREAT, or for
+ * writing, is EISDIR. */
+function refusesDirectory(oflags: number, write: boolean): boolean {
+  return write || ((oflags & O_CREAT) !== 0 && (oflags & O_DIRECTORY) === 0);
+}
+
 /** The error for opening what the lookup found (or did not find), if the open cannot proceed. */
-function refusedOpen(path: ResolvedPath, stat: FileStat | undefined, oflags: number) {
+function refusedOpen(
+  path: ResolvedPath,
+  stat: FileStat | undefined,
+  oflags: number,
+  write: boolean,
+) {
   if (stat === undefined) {
     if (!(oflags & O_CREAT) || path.trailingSlash) return ENOENT;
     return oflags & O_DIRECTORY ? EINVAL : undefined;
   }
+  if (stat.kind === NodeKinds.DIRECTORY && refusesDirectory(oflags, write)) return EISDIR;
   if (stat.kind === NodeKinds.SYMLINK) return ELOOP;
   if (stat.kind === NodeKinds.SOCKET) return 60;
   return undefined;

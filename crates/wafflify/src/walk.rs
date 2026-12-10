@@ -72,13 +72,15 @@ fn block_params(module: &Module<'_>, ty: BlockType) -> Vec<ValType> {
         .unwrap_or_default()
 }
 
-struct Locals {
-    types: Vec<ValType>,
-    /// Declaration groups in the body.
-    groups: u32,
+/// A function's locals: parameters, then declared locals, in index order.
+pub struct Locals {
+    pub types: Vec<ValType>,
+    /// Declaration groups, as the body declares them: (count, type).
+    pub declared: Vec<(u32, ValType)>,
 }
 
-fn define_locals(
+/// Defines the body's declared locals in the validator, rejecting the types admission refuses.
+pub fn define_locals(
     validator: &mut FuncValidator<ValidatorResources>,
     body: &FunctionBody<'_>,
     params: &[ValType],
@@ -86,9 +88,9 @@ fn define_locals(
     function: u32,
 ) -> Result<Locals, ScanError> {
     let mut types = Vec::from(params);
+    let mut declared = Vec::new();
     let mut reader = body.get_locals_reader()?;
-    let groups = reader.get_count();
-    for _ in 0..groups {
+    for _ in 0..reader.get_count() {
         let offset = reader.original_position();
         let (count, ty) = reader.read()?;
         validator.define_locals(offset, count, ty)?;
@@ -96,8 +98,9 @@ fn define_locals(
             admission.reject(Rule::Gc, format!("{ty} local"), Some(function), offset);
         }
         types.extend(core::iter::repeat_n(ty, count as usize));
+        declared.push((count, ty));
     }
-    Ok(Locals { types, groups })
+    Ok(Locals { types, declared })
 }
 
 /// Validates a function outside the closure.
@@ -524,7 +527,7 @@ impl Walker<'_, '_> {
             spills,
             all_live,
             locals: locals.types.len() as u32,
-            local_groups: locals.groups,
+            local_groups: locals.declared.len() as u32,
             results,
             catch_landings,
             body_bytes: (body.range().end - body.range().start) as u32,
@@ -548,7 +551,7 @@ impl Walker<'_, '_> {
     }
 }
 
-fn catch_label(catch: Catch) -> u32 {
+pub fn catch_label(catch: Catch) -> u32 {
     match catch {
         Catch::One { label, .. }
         | Catch::OneRef { label, .. }

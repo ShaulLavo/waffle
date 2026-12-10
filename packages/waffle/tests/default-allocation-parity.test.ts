@@ -171,6 +171,15 @@ function withBootstrapClaims(expected: string[]) {
       );
   return events.sort();
 }
+/**
+ * Each root's terminal output adds its 4-byte order word, which every Worker of the root maps
+ * to keep their writes in order (browser/terminal-output.ts).
+ */
+function withTerminalOrderWords(expected: string[]) {
+  const events = expected.slice();
+  give(events, ["group", "guest"], { initial: 4, maximum: 4, growable: false });
+  return events.sort();
+}
 /** Nine reply words, four private futex-record words and one startup-revocation word replace the original five replies. */
 function withGroupMemberCells(expected: string[]) {
   const oldReply = '"initial":20,"maximum":20,"growable":false';
@@ -313,23 +322,25 @@ for (const [mode, agent] of [
       expect(current.boundary).toBe("PRE-IMPORT PAGE-OWNED JavaScript");
       expect(current.fixtures).toEqual(baseline.fixtures);
       expect(multiset(current)).toEqual(
-        withRootTtyTables(
-          withKernelSlotTables(
-            withOwnerRequestAreas(
-              withOwnerLaneWatermarks(
-                withKernelLanes(
-                  withProcessOwner(
-                    withPublisherFilesystemWorker(
-                      withReusableRegistryCells(
-                        withGroupMemberCells(
-                          withBootstrapClaims(
-                            withExecutionObservation(withoutIdleWorkers(multiset(baseline))),
+        withTerminalOrderWords(
+          withRootTtyTables(
+            withKernelSlotTables(
+              withOwnerRequestAreas(
+                withOwnerLaneWatermarks(
+                  withKernelLanes(
+                    withProcessOwner(
+                      withPublisherFilesystemWorker(
+                        withReusableRegistryCells(
+                          withGroupMemberCells(
+                            withBootstrapClaims(
+                              withExecutionObservation(withoutIdleWorkers(multiset(baseline))),
+                            ),
                           ),
                         ),
                       ),
                     ),
+                    mode === "fallback",
                   ),
-                  mode === "fallback",
                 ),
               ),
             ),

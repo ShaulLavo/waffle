@@ -692,10 +692,17 @@ impl<'a> Scanner<'a> {
             );
             self.reject(Rule::SuspendReferenced, detail, offset);
         }
-        let image = runtime::record_bytes(&self.saved_globals);
-        if image > runtime::MAX_RECORD_BYTES {
-            let detail = format!("a {image}-byte globals image");
-            self.reject(Rule::RecordTooLarge, detail, offset);
+        match runtime::record_bytes(&self.saved_globals) {
+            Ok(image) if image > runtime::MAX_RECORD_BYTES => {
+                let detail = format!("a {image}-byte globals image");
+                self.reject(Rule::RecordTooLarge, detail, offset);
+            }
+            Ok(_) => {}
+            // `global_section` keeps mutable references out of the image and rejects them.
+            Err(error) => {
+                let detail = format!("a globals image the pass can't record: {error:?}");
+                self.reject(Rule::MutableReferenceGlobal, detail, offset);
+            }
         }
     }
 

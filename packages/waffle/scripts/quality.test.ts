@@ -1,5 +1,5 @@
 import { Glob } from "bun";
-import { expect, test } from "bun:test";
+import { expect, setDefaultTimeout, test } from "bun:test";
 import { createHash } from "node:crypto";
 import {
   chmodSync,
@@ -18,6 +18,10 @@ import { Writable } from "node:stream";
 import manifest from "../package.json" with { type: "json" };
 import { CommandCleanupError, startOwned, type OwnedCommand } from "./owned-command.ts";
 import { runQualitySteps } from "./quality.ts";
+import { CHILD_LIMIT_MS, testCap } from "../tests/subprocess-caps.ts";
+
+// Each test runs a gate child and then its report recorder, one after the other.
+setDefaultTimeout(testCap(2));
 
 const packageRoot = join(import.meta.dir, "..");
 const realStandardsBin = join(packageRoot, "..", "..", "node_modules", ".bin", "standards");
@@ -333,7 +337,7 @@ test("hanging standards report record is terminated, warns, preserves exit codes
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
-}, 20_000);
+});
 
 test("excerpt cleanup failures are fail-open and preserve the child exit code", async () => {
   if (process.getuid?.() === 0) return;
@@ -639,7 +643,7 @@ test("parallel phase overlaps read-only steps via barrier, spools large output i
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
-}, 20_000);
+});
 
 /** `/proc/<pid>/stat` states of a process that has exited and waits for, or is in, reaping. */
 const EXITED_STATES = new Set(["Z", "X", "x"]);
@@ -781,7 +785,7 @@ test("phase 1 failure closes admission before report recording finishes and retu
     });
 
     // Wait until step 0 has finished BOTH its process AND its recording while step 1 is still recording.
-    await waitForFile(step0Recorded, 10_000);
+    await waitForFile(step0Recorded, CHILD_LIMIT_MS);
     expect(existsSync(unstarted)).toBe(false);
     writeFileSync(recordRelease, "go");
 
@@ -803,7 +807,7 @@ test("phase 1 failure closes admission before report recording finishes and retu
     writeFileSync(recordRelease, "go");
     rmSync(scratch, { recursive: true, force: true });
   }
-}, 20_000);
+});
 
 test("phase 1 closes admission on nonzero leader exit even while a descendant is still retiring", async () => {
   const scratch = mkdtempSync(join(tmpdir(), "waffle-quality-retire-gate-"));
@@ -859,7 +863,7 @@ test("phase 1 closes admission on nonzero leader exit even while a descendant is
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
-}, 20_000);
+});
 
 function createAsyncDestroyWritable(failure: Error): Writable {
   return new Writable({
@@ -1237,7 +1241,7 @@ test("spool replay respects destination backpressure, verifies exact digest, and
       {
         cwd: packageRoot,
         output: "pipe",
-        timeoutMs: 15_000,
+        timeoutMs: CHILD_LIMIT_MS,
         onDeadline: () => {
           deadlineFired = true;
         },
@@ -1253,7 +1257,7 @@ test("spool replay respects destination backpressure, verifies exact digest, and
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
-}, 20_000);
+});
 
 test("runQualitySteps rejects invalid concurrency values before running any gate", async () => {
   const scratch = mkdtempSync(join(tmpdir(), "waffle-quality-bad-concurrency-"));
@@ -1330,8 +1334,8 @@ async function waitForActiveGrandchildAndSpool(
   peerPidFile: string,
   tempRoot: string,
 ): Promise<{ readonly leafPid: number; readonly peerPid: number }> {
-  const leafPid = Number(await waitForFile(leafPidFile, 10_000));
-  const peerPid = Number(await waitForFile(peerPidFile, 10_000));
+  const leafPid = Number(await waitForFile(leafPidFile, CHILD_LIMIT_MS));
+  const peerPid = Number(await waitForFile(peerPidFile, CHILD_LIMIT_MS));
   expect(leafPid).toBeGreaterThan(0);
   expect(peerPid).toBeGreaterThan(0);
   expect(readdirSync(tempRoot).some((name) => name.startsWith("waffle-quality-output-"))).toBe(
@@ -1381,7 +1385,7 @@ test("SIGTERM on an outer quality runner retires a nested runQualitySteps TERM-i
       cwd: packageRoot,
       env: { ...baseEnv(undefined), TMPDIR: tempRoot },
       output: "pipe",
-      timeoutMs: 20_000,
+      timeoutMs: CHILD_LIMIT_MS,
       signal: stopOuter.signal,
       marker: "WAFFLE_QUALITY_TEST_MARKER",
     });
@@ -1417,7 +1421,7 @@ test("SIGTERM on an outer quality runner retires a nested runQualitySteps TERM-i
       rmSync(scratch, { recursive: true, force: true });
     }
   }
-}, 20_000);
+});
 
 test("aborting runQualitySteps retires a nested TERM-ignoring grandchild, cleans real spool scratch, and blocks exclusive phase 2", async () => {
   const scratch = mkdtempSync(join(tmpdir(), "waffle-quality-abort-"));
@@ -1500,4 +1504,4 @@ test("aborting runQualitySteps retires a nested TERM-ignoring grandchild, cleans
       rmSync(scratch, { recursive: true, force: true });
     }
   }
-}, 20_000);
+});

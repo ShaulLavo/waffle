@@ -10,7 +10,7 @@ export type RuntimeFilesystem = Omit<
   | "dispose"
   | "attachSocketScope"
   | "socketKernelBridge"
-  | "servePipeRings"
+  | "serveKernelEndpoints"
   | "kernelPipeCount"
   | "onWatchWake"
   | "onOwnerLost"

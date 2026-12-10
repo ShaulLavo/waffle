@@ -36,7 +36,15 @@ import {
   type SharedSlotTableWriter,
   type SlotKindValue,
 } from "./slot-table.js";
-import { DeviceEndpoint, PipeDirection } from "../../core/slot-kind.js";
+import { DeviceEndpoint, deviceEndpointId, PipeDirection } from "../../core/slot-kind.js";
+import {
+  allocatePipeId,
+  endpointResource,
+  pipeEndResource,
+  type EndpointSlotRequest,
+  type PipeSlotsRequest,
+  type SharedCursorBinding,
+} from "./endpoint-resource.js";
 import { boundEndpointGrant } from "./endpoint-grant.js";
 import { OfdResourceKind } from "./ofd-resource-kind.js";
 import { RUNTIME_FD_BASE, RUNTIME_FD_COUNT, isRuntimeFd } from "../../core/fd-numbering.js";
@@ -108,7 +116,17 @@ export type CanonicalOfdResource =
     }
   | { readonly kind: "socket-end"; readonly endpointId: number; readonly datagram: boolean }
   | { readonly kind: "tty"; readonly endpointId: number; readonly role: "master" | "slave" }
-  | { readonly kind: "device"; readonly deviceKind: number };
+  | {
+      readonly kind: "device";
+      readonly deviceKind: number;
+      /** Which file or stream of the kind (`deviceUnitOf`); `0` names the kind itself. */
+      readonly unit: number;
+      /**
+       * A synthetic file's shared cursor, by the id its installing lane published it under: the
+       * kernel relays the file's cursor operations to it for a lane that cannot map it.
+       */
+      readonly cursor?: SharedCursorBinding;
+    };
 
 type DirectPlaneResourceKind = "pipe-end" | "socket-end" | "tty" | "device";
 
@@ -117,6 +135,8 @@ export interface LastRefDrop {
   readonly endpointId: number;
   readonly descriptionId: bigint;
   readonly slotDescId: number;
+  /** A synthetic file's shared cursor, which nothing relays to once its description is gone. */
+  readonly cursor?: string;
 }
 
 export interface CanonicalOfdOptions {
@@ -165,12 +185,20 @@ function isDirectPlaneResource(
 function buildLastRefDrop(ofd: CanonicalOfd): LastRefDrop | undefined {
   const res = ofd.resource;
   if (!isDirectPlaneResource(res)) return undefined;
-  const endpointId = res.kind === OfdResourceKind.DEVICE ? res.deviceKind : res.endpointId;
+  if (res.kind !== OfdResourceKind.DEVICE) {
+    return {
+      kind: res.kind,
+      endpointId: res.endpointId,
+      descriptionId: ofd.id,
+      slotDescId: ofd.slotDescId,
+    };
+  }
   return {
     kind: res.kind,
-    endpointId,
+    endpointId: res.deviceKind,
     descriptionId: ofd.id,
     slotDescId: ofd.slotDescId,
+    ...(res.cursor === undefined ? {} : { cursor: res.cursor.id }),
   };
 }
 
@@ -233,13 +261,13 @@ function slotMetaForResource(resource: CanonicalOfdResource): {
     case OfdResourceKind.DEVICE:
       return {
         kind: SlotKind.DEVICE,
-        endpointId: resource.deviceKind,
+        endpointId: deviceEndpointId(resource.deviceKind, resource.unit),
         append: false,
         datagram: false,
         accessMask: SLOT_ACCESS_ALL,
-        // A host stream's callbacks live in the realm that made it. Nothing reads this bit until
-        // a lane that misses such a slot reaches it through a relay instead of adopting it.
-        relay: resource.deviceKind === DeviceEndpoint.HOST_STREAM,
+        // A host stream's callbacks live in the realm that made it, and a synthetic file's shared
+        // cursor in the realm that opened it: another lane reaches them only some other way.
+        relay: resource.deviceKind === DeviceEndpoint.HOST_STREAM || resource.cursor !== undefined,
       };
   }
 }
@@ -498,100 +526,6 @@ function grantTargetOf(ofd: CanonicalOfd): GrantTargetValue {
   if (res.kind === OfdResourceKind.SOCKET_END) return GrantTarget.SOCKET;
   if (res.kind === OfdResourceKind.VFS && res.file.directory) return GrantTarget.DIRECTORY;
   return GrantTarget.FILE;
-}
-
-/**
- * What an `INSTALL_ENDPOINT` names: a pipe end, a terminal endpoint or a device. A terminal
- * endpoint id is not checked against the caller's terminal holds: the owner area keeps those, so
- * a terminal slot is never proof of a hold and adopting one must check the hold there.
- */
-export interface EndpointSlotRequest {
-  readonly kind: SlotKindValue;
-  /** The terminal endpoint or the device kind; `0` for a pipe end, a new pipe of one end. */
-  readonly endpointId: number;
-  /** A pipe's write end or a terminal pair's slave. */
-  readonly secondary: boolean;
-  readonly cloexec: boolean;
-  readonly grant: SlotGrant;
-  /** A pipe end's ring, which the table holds for the installing lane when it can. */
-  readonly ring?: PipeRing;
-}
-
-/** What an `INSTALL_PIPE` asks for: both ends of a new pipe. */
-export interface PipeSlotsRequest {
-  readonly cloexec: boolean;
-  readonly readBase: bigint;
-  readonly writeBase: bigint;
-  /** The read and write ends' rings, which the table holds for the installing lane when it can. */
-  readonly rings?: readonly [PipeRing, PipeRing];
-}
-
-const MAX_ENDPOINT_ID = 0xffff_ffff;
-/** Pipe `id`'s read end is endpoint `2 * id` and its write end `2 * id + 1`, within 32 bits. */
-const MAX_PIPE_ID = 0x7fff_ffff;
-let nextPipeId = 1;
-
-/**
- * A new pipe id. Ids never wrap onto a live pipe: once every id is spent, new pipes fail with
- * ENFILE, as new terminals fail once terminal endpoint ids run out.
- */
-function allocatePipeId(): number {
-  if (nextPipeId > MAX_PIPE_ID) throw new VfsErrnoError(Errno.ENFILE, "Pipe ids exhausted");
-  return nextPipeId++;
-}
-
-/** The endpoint id of pipe `pipeId`'s end in `direction`. */
-export function pipeEndpointId(pipeId: number, direction: PipeDirection): number {
-  return pipeId * 2 + (direction === PipeDirection.WRITE ? 1 : 0);
-}
-
-function requireEndpointId(endpointId: number): number {
-  if (!Number.isInteger(endpointId) || endpointId <= 0 || endpointId > MAX_ENDPOINT_ID) {
-    throw new VfsErrnoError(Errno.EINVAL, `Invalid endpoint ${endpointId}`);
-  }
-  return endpointId;
-}
-
-function requireDeviceKind(deviceKind: number): number {
-  if (
-    deviceKind !== DeviceEndpoint.NULL &&
-    deviceKind !== DeviceEndpoint.SYNTHETIC_FILE &&
-    deviceKind !== DeviceEndpoint.HOST_STREAM
-  ) {
-    throw new VfsErrnoError(Errno.EINVAL, `Unknown device ${deviceKind}`);
-  }
-  return deviceKind;
-}
-
-function pipeEndResource(pipeId: number, direction: PipeDirection): CanonicalOfdResource {
-  return {
-    kind: OfdResourceKind.PIPE_END,
-    endpointId: pipeEndpointId(pipeId, direction),
-    direction,
-  };
-}
-
-function endpointResource(request: EndpointSlotRequest): CanonicalOfdResource {
-  switch (request.kind) {
-    case SlotKind.PIPE:
-      if (request.endpointId !== 0) {
-        throw new VfsErrnoError(Errno.EINVAL, "The kernel allocates pipe endpoints");
-      }
-      return pipeEndResource(
-        allocatePipeId(),
-        request.secondary ? PipeDirection.WRITE : PipeDirection.READ,
-      );
-    case SlotKind.TTY:
-      return {
-        kind: OfdResourceKind.TTY,
-        endpointId: requireEndpointId(request.endpointId),
-        role: request.secondary ? "slave" : "master",
-      };
-    case SlotKind.DEVICE:
-      return { kind: OfdResourceKind.DEVICE, deviceKind: requireDeviceKind(request.endpointId) };
-    default:
-      throw new VfsErrnoError(Errno.EINVAL, `Slot kind ${request.kind} is not an endpoint`);
-  }
 }
 
 /** The install options of endpoint `resource`: its grant bounded by its kind, and their rights. */
@@ -1058,6 +992,25 @@ export class ProcessFdTable {
     const ofd = this.require(fd).ofd;
     const ring = this.rings?.ring(ofd);
     return ring === undefined ? undefined : { ofd, ring };
+  }
+
+  /**
+   * The synthetic file whose shared cursor the caller's slot `fd` binds at `incarnation`, once its
+   * exact grant holds `right` (any bit of it with `anyOf`); `undefined` for any other endpoint.
+   */
+  heldCursor(
+    fd: number,
+    incarnation: number,
+    right: bigint,
+    anyOf: boolean,
+  ):
+    | { readonly ofd: CanonicalOfd; readonly cursor: SharedCursorBinding; readonly unit: number }
+    | undefined {
+    this.requireWasiRight(fd, incarnation, right, anyOf);
+    const ofd = this.require(fd).ofd;
+    const resource = ofd.resource;
+    if (resource.kind !== OfdResourceKind.DEVICE || resource.cursor === undefined) return undefined;
+    return { ofd, cursor: resource.cursor, unit: resource.unit };
   }
 
   /** Refuse a target fd outside the table, or one held reserved, before anything is built. */

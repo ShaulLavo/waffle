@@ -20,6 +20,12 @@ export const RelayLaneOp = {
   POLL: "poll",
   SPAWN: "spawn",
   EXEC: "exec",
+  /** `fd_seek` by `offset` from `whence`: the errno and the new offset. */
+  SEEK: "seek",
+  /** `fd_tell`: the errno and the offset. */
+  TELL: "tell",
+  /** `fd_filestat_get`: the errno, the file type and the size. */
+  FILESTAT: "filestat",
 } as const;
 export type RelayLaneOpName = (typeof RelayLaneOp)[keyof typeof RelayLaneOp];
 
@@ -28,6 +34,9 @@ export const RelayIo = {
   READ: "read",
   WRITE: "write",
   POLL: "poll",
+  /** Seek by `offset` from `whence`. */
+  SEEK: "seek",
+  TELL: "tell",
 } as const;
 export type RelayIoName = (typeof RelayIo)[keyof typeof RelayIo];
 
@@ -53,11 +62,28 @@ export interface RelayLaneRequest {
   readonly text?: string;
   readonly io?: RelayIoName;
   readonly slot?: RelaySlotRef;
+  readonly offset?: bigint;
+  readonly whence?: number;
+}
+
+/** What a `SEEK` or `TELL` returned. */
+export interface OffsetResult {
+  readonly errno: number;
+  readonly offset: bigint;
+}
+
+/** What a `FILESTAT` returned. */
+export interface FilestatResult {
+  readonly errno: number;
+  readonly filetype: number;
+  readonly size: bigint;
 }
 
 /** What a `RelayLaneOp.RELAY` transfer returned: bytes or a negative errno, or readiness. */
 export interface RelayIoResult {
   readonly result?: number;
+  /** A `SEEK` or `TELL`'s offset. */
+  readonly offset?: bigint;
   readonly text?: string;
   readonly error?: number;
 }
@@ -82,5 +108,54 @@ export function relayLanePreview1(): WebAssembly.Module {
     { name: "fd_close", parameters: ["i32"] },
     { name: "fd_fdstat_set_rights", parameters: ["i32", "i64", "i64"] },
     { name: "poll_oneoff", parameters: ["i32", "i32", "i32", "i32"] },
+    { name: "fd_seek", parameters: ["i32", "i64", "i32", "i32"] },
+    { name: "fd_tell", parameters: ["i32", "i32"] },
+    { name: "fd_filestat_get", parameters: ["i32", "i32"] },
+    {
+      name: "path_open",
+      parameters: ["i32", "i32", "i32", "i32", "i32", "i64", "i64", "i32", "i32"],
+    },
   ]);
+}
+
+/** Scratch the offset and filestat calls write into, past the read and poll buffers. */
+const OFFSET_OUT = 1536;
+const FILESTAT_OUT = 1600;
+const FILESTAT_FILETYPE = 16;
+const FILESTAT_SIZE = 32;
+
+/** The lane calls a relay test makes on either thread. */
+interface CallingLane {
+  readonly memory: WebAssembly.Memory;
+  call(name: string, ...args: (number | bigint)[]): number;
+}
+
+/** `fd_seek` on `lane`. */
+export function seekLane(
+  lane: CallingLane,
+  fd: number,
+  offset: bigint,
+  whence: number,
+): OffsetResult {
+  const errno = lane.call("fd_seek", fd, offset, whence, OFFSET_OUT);
+  const offsetOut = new DataView(lane.memory.buffer).getBigUint64(OFFSET_OUT, true);
+  return { errno, offset: errno === 0 ? offsetOut : 0n };
+}
+
+/** `fd_tell` on `lane`. */
+export function tellLane(lane: CallingLane, fd: number): OffsetResult {
+  const errno = lane.call("fd_tell", fd, OFFSET_OUT);
+  const offsetOut = new DataView(lane.memory.buffer).getBigUint64(OFFSET_OUT, true);
+  return { errno, offset: errno === 0 ? offsetOut : 0n };
+}
+
+/** `fd_filestat_get` on `lane`. */
+export function filestatLane(lane: CallingLane, fd: number): FilestatResult {
+  const errno = lane.call("fd_filestat_get", fd, FILESTAT_OUT);
+  const view = new DataView(lane.memory.buffer);
+  return {
+    errno,
+    filetype: errno === 0 ? view.getUint8(FILESTAT_OUT + FILESTAT_FILETYPE) : 0,
+    size: errno === 0 ? view.getBigUint64(FILESTAT_OUT + FILESTAT_SIZE, true) : 0n,
+  };
 }

@@ -485,6 +485,125 @@ fn output_has_no_intrinsic_and_exports_the_abi() {
     }
 }
 
+/// The operators of defined function `index` (counting imports), each as its `Debug` text.
+fn operators(wasm: &[u8], index: u32) -> Vec<String> {
+    use wasmparser::{Payload, TypeRef};
+    let mut imported = 0;
+    let mut defined = 0;
+    for payload in wasmparser::Parser::new(0).parse_all(wasm) {
+        match payload.expect("parse") {
+            Payload::ImportSection(reader) => {
+                let functions = reader.into_imports().filter(|import| {
+                    matches!(import.as_ref().expect("import").ty, TypeRef::Func(_))
+                });
+                imported += functions.count() as u32;
+            }
+            Payload::CodeSectionEntry(body) => {
+                if imported + defined == index {
+                    let reader = body.get_operators_reader().expect("operators");
+                    return reader
+                        .into_iter()
+                        .map(|operator| format!("{:?}", operator.expect("operator")))
+                        .collect();
+                }
+                defined += 1;
+            }
+            _ => {}
+        }
+    }
+    panic!("no function {index}");
+}
+
+/// Splits a normal body into the code that is not a capture, and the captures: each
+/// `global.get; if … end` the pass added, without its `global.get`, `if` and `end`.
+fn without_captures(body: &[String]) -> (Vec<String>, Vec<Vec<String>>) {
+    let (mut rest, mut captures) = (Vec::new(), Vec::new());
+    let mut position = 0;
+    while position < body.len() {
+        let opens = body[position].starts_with("GlobalGet")
+            && body
+                .get(position + 1)
+                .is_some_and(|next| next.starts_with("If"));
+        if !opens {
+            rest.push(body[position].clone());
+            position += 1;
+            continue;
+        }
+        let end = position
+            + 2
+            + body[position + 2..]
+                .iter()
+                .position(|operator| operator == "End")
+                .expect("capture end");
+        captures.push(body[position + 2..end].to_vec());
+        position = end + 1;
+    }
+    (rest, captures)
+}
+
+/// Shape A: a normal body is its input body with one capture after each site, and nothing
+/// else. The capture passes the site, the locals live after it and the function ID to a save
+/// helper, returns typed zeros, and has no nested control. There is no entry check, so a body
+/// without a mode test before its first site never reads the mode on entry.
+#[test]
+fn normal_bodies_add_only_a_capture_after_each_site() {
+    let input = program(
+        r#"(func (export "_start") (local $x i32) (local $y i64)
+            (local.set $x (i32.const 3))
+            (local.set $y (i64.const 9))
+            (call $log (call $fork))
+            (call $log64 (local.get $y))
+            (call $log (call $fork))
+            (call $log (local.get $x)))"#,
+    );
+    // Imports: suspend, log, log64, logf64; then $fork, $fork_small and `_start`, which the
+    // output moves down one when it drops the suspend import.
+    let (start, fork) = (6, 4);
+    let output = transform(&input, &TransformOptions::default()).expect("transform");
+    let shifted = |operator: &String| match operator.strip_prefix("Call { function_index: ") {
+        Some(index) => {
+            let index: u32 = index.trim_end_matches(" }").parse().expect("index");
+            format!("Call {{ function_index: {} }}", index - 1)
+        }
+        None => operator.clone(),
+    };
+    let original: Vec<String> = operators(&input, start).iter().map(shifted).collect();
+    let (rest, captures) = without_captures(&operators(&output.bytes, start - 1));
+    assert_eq!(
+        rest, original,
+        "the normal body changed outside its captures"
+    );
+    assert_eq!(captures.len(), 2, "one capture per site");
+    for (site, capture) in captures.iter().enumerate() {
+        assert_eq!(capture[0], format!("I32Const {{ value: {site} }}"));
+        assert!(
+            capture
+                .iter()
+                .all(|op| !op.starts_with("Block") && !op.starts_with("If"))
+        );
+        let saved: Vec<&String> = capture[1..capture.len() - 3].iter().collect();
+        assert!(
+            saved.iter().all(|op| op.starts_with("LocalGet")),
+            "{capture:?}"
+        );
+        assert!(
+            capture[capture.len() - 2].starts_with("Call"),
+            "{capture:?}"
+        );
+        assert_eq!(capture[capture.len() - 1], "Return");
+    }
+    // After the first site, $x and $y are live; after the second, only $x.
+    assert_eq!(captures[0].len(), 1 + 2 + 1 + 1 + 1);
+    assert_eq!(captures[1].len(), 1 + 1 + 1 + 1 + 1);
+    let (rest, captures) = without_captures(&operators(&output.bytes, fork - 1));
+    assert_eq!(captures.len(), 1);
+    assert!(
+        rest.iter()
+            .all(|operator| !operator.starts_with("GlobalGet")),
+        "no entry check: {rest:?}"
+    );
+}
+
 /// Every mode test is hinted not taken, the hints point at those `if`s, and an input's own
 /// hints (whose offsets the pass invalidates) are replaced.
 #[test]

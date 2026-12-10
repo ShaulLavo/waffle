@@ -1,6 +1,5 @@
 import type { ProcessTable } from "../../proc/table.js";
 import {
-  createTerminalOutput,
   TerminalOutputBudget,
   type TerminalOutputDelivery,
   type TerminalOutputReader,
@@ -23,11 +22,9 @@ export class TerminalOutputs {
   }
 
   open(rootPid: number): TerminalOutputReader {
-    const output = createTerminalOutput();
     let budget = this.#budgets.get(rootPid);
     if (!budget) this.#budgets.set(rootPid, (budget = new TerminalOutputBudget()));
-    budget.readers.add(output);
-    return output;
+    return budget.open();
   }
 
   pending(rootPid: number): number | undefined {

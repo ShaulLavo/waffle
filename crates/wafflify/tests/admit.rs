@@ -501,7 +501,7 @@ fn pass_export_names_are_reserved() {
 /// The globals image is one record, so it has the same limit as a frame's.
 #[test]
 fn record_too_large() {
-    let v128 = wafflify::runtime::value_bytes(wasmparser::ValType::V128);
+    let v128 = wafflify::runtime::value_bytes(wasmparser::ValType::V128).expect("v128");
     let fits = (wafflify::runtime::MAX_RECORD_BYTES - wafflify::abi::record::TRAILER_BYTES) / v128;
     let globals = |count: u32| -> String {
         (0..count)

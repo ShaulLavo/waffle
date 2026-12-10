@@ -18,7 +18,7 @@ use crate::emit::{self, Copies, Remap};
 use crate::ir;
 use crate::liveness::SolveBudget;
 use crate::module::{self, Module, ScanError};
-use crate::runtime::{self, Levers, PassFunctions, PassGlobals, Shared, TypeTable};
+use crate::runtime::{self, Levers, PassFunctions, PassGlobals, RuntimeError, Shared, TypeTable};
 use alloc::borrow::Cow;
 use alloc::format;
 use alloc::string::String;
@@ -68,6 +68,14 @@ impl From<ScanError> for TransformError {
 impl From<wasmparser::BinaryReaderError> for TransformError {
     fn from(error: wasmparser::BinaryReaderError) -> Self {
         TransformError::Invalid(error.into())
+    }
+}
+
+/// The pass asked its generated code for a value it can't record or encode. Admission keeps
+/// such values from reaching a record, so this is a bug in the pass.
+impl From<RuntimeError> for TransformError {
+    fn from(error: RuntimeError) -> Self {
+        TransformError::Output(format!("{error:?}"))
     }
 }
 
@@ -329,7 +337,7 @@ fn emit_code(
         )?;
         allocations = returned;
         let emitted = if admission.is_admitted() {
-            emit::function(&ir, shared, remap, copies, copies.ordinal[&function])
+            emit::function(&ir, shared, remap, copies, copies.ordinal[&function])?
         } else {
             None
         };
@@ -343,7 +351,7 @@ fn emit_code(
         stats.branch_hints += emitted.copy_hints.len() as u32;
         copy_hints.push((copies.base + copies.ordinal[&function], emitted.copy_hints));
         copy_bodies.push((ty, emitted.copy));
-        let record = runtime::record_bytes(&emitted.layout);
+        let record = runtime::record_bytes(&emitted.layout)?;
         if record > runtime::MAX_RECORD_BYTES {
             let detail = format!("a {record}-byte record");
             admission.reject(Rule::RecordTooLarge, detail, Some(function), 0);
@@ -421,7 +429,7 @@ fn generate(
     copies: Vec<(u32, Function)>,
     saved_globals: &[(u32, ValType)],
     stats: &mut TransformStats,
-) -> Generated {
+) -> Result<Generated, RuntimeError> {
     use ValType::I32;
     let mut generated = Generated {
         types: Vec::new(),
@@ -433,9 +441,12 @@ fn generate(
     }
     let (params, results) = ir::callee_signature(module, module::Callee::Direct(root_input));
     let root_type = module.function_types[root_input as usize];
+    let image: Vec<ValType> = saved_globals.iter().map(|(_, ty)| *ty).collect();
+    // Every layout exists by now, so the chunk class covers every record.
+    let largest = shared.largest_record(&image)?;
     let fixed = [
         (
-            shared.types.index(&[I32, I32], &[I32]),
+            shared.types.index(&[I32, I32], &[I32])?,
             runtime::leaf(shared),
         ),
         (
@@ -447,30 +458,33 @@ fn generate(
                 &params,
                 &results,
                 saved_globals,
-            ),
+            )?,
         ),
-        (shared.types.index(&[I32], &[]), runtime::rewind(shared)),
+        (shared.types.index(&[I32], &[])?, runtime::rewind(shared)),
         (
-            shared.types.index(&[], &[I32]),
+            shared.types.index(&[], &[I32])?,
             runtime::getter(shared.globals.mode),
         ),
         (
-            shared.types.index(&[], &[I32]),
+            shared.types.index(&[], &[I32])?,
             runtime::getter(shared.globals.arena),
         ),
-        (shared.types.index(&[I32], &[]), runtime::grow(shared)),
-        (shared.types.index(&[], &[]), runtime::pop_chunk(shared)),
+        (
+            shared.types.index(&[I32], &[])?,
+            runtime::grow(shared, largest),
+        ),
+        (shared.types.index(&[], &[])?, runtime::pop_chunk(shared)),
     ];
     for (ty, body) in fixed {
         stats.runtime_bytes += generated.push(ty, body);
     }
     if shared.levers.record_helpers {
         let push = (
-            shared.types.index(&[I32, I32, I32], &[I32]),
+            shared.types.index(&[I32, I32, I32], &[I32])?,
             runtime::push(shared),
         );
         let pop = (
-            shared.types.index(&[I32, I32], &[I32]),
+            shared.types.index(&[I32, I32], &[I32])?,
             runtime::pop(shared),
         );
         for (ty, body) in [push, pop] {
@@ -479,17 +493,17 @@ fn generate(
     }
     let layouts = shared.layouts.clone();
     for layout in &layouts {
-        let save = shared.types.index(&runtime::save_signature(layout), &[]);
+        let save = shared.types.index(&runtime::save_signature(layout), &[])?;
         let restore = shared
             .types
-            .index(&[I32], &runtime::restore_results(layout));
-        let save_body = runtime::save_helper(shared, layout);
-        let restore_body = runtime::restore_helper(shared, layout);
+            .index(&[I32], &runtime::restore_results(layout))?;
+        let save_body = runtime::save_helper(shared, layout)?;
+        let restore_body = runtime::restore_helper(shared, layout)?;
         stats.layout_helper_bytes += generated.push(save, save_body);
         stats.layout_helper_bytes += generated.push(restore, restore_body);
     }
     stats.layouts = layouts.len() as u32;
-    generated
+    Ok(generated)
 }
 
 /// Transforms one module.
@@ -511,7 +525,7 @@ pub fn transform(bytes: &[u8], options: &TransformOptions) -> Result<Transformed
     let copies = copies_of(&module, &closure, originals, facts.tables);
     let functions = PassFunctions::after(originals + copies.ordinal.len() as u32, &levers);
     let globals = PassGlobals::after(module.globals);
-    let types = TypeTable::new(module.type_count, facts.plain_types.iter().cloned());
+    let types = TypeTable::new(module.type_count, facts.plain_types.iter().cloned())?;
     let mut shared = Shared::new(levers, globals, functions, types);
     let mut remap = Remap {
         suspend,
@@ -526,7 +540,7 @@ pub fn transform(bytes: &[u8], options: &TransformOptions) -> Result<Transformed
         &mut admission,
     )?;
     let globals_image: Vec<ValType> = facts.saved_globals.iter().map(|(_, ty)| *ty).collect();
-    let image_bytes = runtime::record_bytes(&globals_image);
+    let image_bytes = runtime::record_bytes(&globals_image)?;
     let (Some(root), true) = (root, admission.is_admitted()) else {
         admission.name_functions(|function| module.name(function).map(String::from));
         return Err(TransformError::Rejected {
@@ -549,7 +563,7 @@ pub fn transform(bytes: &[u8], options: &TransformOptions) -> Result<Transformed
         core::mem::take(&mut code.copies),
         &facts.saved_globals,
         &mut code.stats,
-    );
+    )?;
     for body in &generated.bodies {
         code.section.function(body);
     }
@@ -616,6 +630,10 @@ fn verify(output: &[u8]) -> Result<(), TransformError> {
     Ok(())
 }
 
+fn encoded(types: &[ValType]) -> Result<Vec<wasm_encoder::ValType>, RuntimeError> {
+    types.iter().map(|ty| runtime::encode_type(*ty)).collect()
+}
+
 /// Section order, so sections the input lacks are written in place.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Order {
@@ -668,10 +686,9 @@ impl Writer<'_, '_> {
                     let mut section = TypeSection::new();
                     self.remap.parse_type_section(&mut section, reader)?;
                     for (params, results) in &self.shared.types.added {
-                        section.ty().function(
-                            params.iter().map(|ty| runtime::encode_type(*ty)),
-                            results.iter().map(|ty| runtime::encode_type(*ty)),
-                        );
+                        let params = encoded(params)?;
+                        let results = encoded(results)?;
+                        section.ty().function(params, results);
                     }
                     self.out.section(&section);
                 }
@@ -935,8 +952,10 @@ impl Writer<'_, '_> {
             functions.push((fixed.leaf + offset as u32, String::from(*name)));
         }
         for (function, ordinal) in &self.copies.ordinal {
-            let name = self.module.names.get(function).copied().unwrap_or("");
-            functions.push((self.copies.base + ordinal, format!("{name}$rewind")));
+            if let Some(name) = self.module.names.get(function) {
+                let copy = format!("{name}{}", runtime::REWIND_COPY_SUFFIX);
+                functions.push((self.copies.base + ordinal, copy));
+            }
         }
         for layout in 0..self.shared.layouts.len() as u32 {
             let save = fixed.layouts + 2 * layout;

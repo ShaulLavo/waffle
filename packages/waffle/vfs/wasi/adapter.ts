@@ -15,6 +15,7 @@ import {
   type ProbeKind,
   type ResolvedPath,
   type CreateIntent,
+  type CursorPublisher,
   type RetainIntent,
   type WasiGrantRequest,
   type SocketBinding,
@@ -135,6 +136,8 @@ export class VfsWasiFileSystem implements FileSystem {
   private nextIncarnation = 1;
   private readonly dirCursors = new Map<number, DirCursor>();
   private readonly lookups: LookupCaches;
+  /** Where this lane publishes its synthetic files' shared cursors (`publishCursors`). */
+  private cursorPublisher: CursorPublisher | undefined;
 
   constructor(
     readonly client: VfsGuestClient,
@@ -204,9 +207,18 @@ export class VfsWasiFileSystem implements FileSystem {
         const rec = this.handles.get(handle);
         return rec?.kind === "open" ? rec.ringHold : undefined;
       },
+      cursorPublisher: () => this.cursorPublisher,
     });
     this.watches = createVfsWatchAdapter(this.client, (handle) => this.requireOpenFd(handle));
     this.incarnations.set(CWD_HANDLE, this.nextIncarnation++);
+  }
+
+  /**
+   * Publish the shared cursor of each synthetic file this lane installs through `publish`, so
+   * another lane of the process reaches the file's offset through the kernel's relay.
+   */
+  publishCursors(publish: CursorPublisher): void {
+    this.cursorPublisher = publish;
   }
 
   chdir(path: string): number {
@@ -958,6 +970,20 @@ export class VfsWasiFileSystem implements FileSystem {
       BigInt(size),
       0n,
       encodePathBytes(rel),
+    );
+    return posixToWasiErrno(reply.errno);
+  }
+
+  truncateInode(handle: FileHandle, size: number): number {
+    const fd = this.requireOpenFd(handle);
+    if (fd === null) return 8;
+    const reply = this.client.invokeSync(
+      VfsOpcode.TRUNCATE_AT,
+      FtruncateFlagBit.EMPTY_PATH,
+      BigInt(fd),
+      BigInt(size),
+      0n,
+      new Uint8Array(0),
     );
     return posixToWasiErrno(reply.errno);
   }

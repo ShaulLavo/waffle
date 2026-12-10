@@ -2,6 +2,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { constants } from "node:os";
 import { ESRCH, ProcessHandle } from "./pidfd.js";
+import { NO_SESSION_BUS } from "./browser-session-bus.js";
 
 const TAG = "WAFFLE_BROWSER_PROCESS";
 const SWITCH = "--waffle-browser-process";
@@ -395,9 +396,16 @@ export class LaunchedBrowserProcesses implements BrowserProcessTree {
   get recorded(): boolean {
     return this.#leaders.length > 0;
   }
-  /** Adds the tag to `options`; Chromium also gets it as a switch it ignores. */
+  /**
+   * Adds the tag to `options`, and Chromium also gets it as a switch it ignores. The browser is
+   * also cut off from the host's session bus.
+   */
   options<O extends object>(engine: Engine, options: O & Taggable): O & Taggable {
-    const env = { ...(options.env ?? process.env), [TAG]: this.tag };
+    const env = {
+      ...(options.env ?? process.env),
+      [TAG]: this.tag,
+      DBUS_SESSION_BUS_ADDRESS: NO_SESSION_BUS,
+    };
     if (engine !== "chromium") return { ...options, env };
     const args = (options.args ?? []).concat(`${SWITCH}=${this.tag}`);
     return { ...options, env, args };

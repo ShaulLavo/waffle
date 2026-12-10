@@ -1,11 +1,12 @@
 import { isDot, isDotDot, parseBytePath } from "../bytes.js";
 import {
+  refuseSlashedNewName,
   validateRenameTrailingSlash,
   type ResolvePolicy,
   type RetainedDirRef,
   type WasiEngineHost,
 } from "../engine-helpers.js";
-import { Errno, VfsErrnoError } from "../errno.js";
+import { Errno, VfsErrnoError, isVfsErrnoError } from "../errno.js";
 import { FD_RIGHT_STAT, type CanonicalOfd } from "../kernel/index.js";
 import {
   accessAt,
@@ -17,6 +18,7 @@ import {
   realpathAt,
   setTimesDirAt,
   statAtWithCacheability,
+  truncateOpenFile,
 } from "../engine-wasi-ops.js";
 import { decodeTwoPaths, encodePathStat } from "./codec.js";
 import type { Phase2DispatchHost, Phase2OpRequest } from "./kernel-ops-p2.js";
@@ -176,6 +178,7 @@ function withParentPair<T>(
   context: number,
   req: Phase2OpRequest,
   fn: (from: ParentAt, to: ParentAt) => Promise<T>,
+  checkFrom?: (from: ParentAt) => Promise<void>,
 ): Promise<T> {
   const [fromPath, toPath] = decodeTwoPaths(req.payload);
   const rooted = (req.flags & RenameFlagBit.ROOTED) !== 0;
@@ -187,10 +190,18 @@ function withParentPair<T>(
     }
     return fn(from, to);
   };
+  // `checkFrom` answers before the second name's parent opens.
+  const runFrom = async (
+    from: ParentAt,
+    openTo: (next: (to: ParentAt) => Promise<T>) => Promise<T>,
+  ): Promise<T> => {
+    await checkFrom?.(from);
+    return openTo((to) => runPair(from, to));
+  };
   if (fromDirFd < 0 && toDirFd < 0) {
     return host.processTable.withCwdRef(context, (cwd) =>
       withOpenParentRoot(host, req, fromPath, cwd, rooted, (from) =>
-        withOpenParentRoot(host, req, toPath, cwd, rooted, (to) => runPair(from, to)),
+        runFrom(from, (next) => withOpenParentRoot(host, req, toPath, cwd, rooted, next)),
       ),
     );
   }
@@ -199,7 +210,8 @@ function withParentPair<T>(
     context,
     req,
     fromPath,
-    (from) => withParentAt(host, context, req, toPath, (to) => runPair(from, to), toDirFd, rooted),
+    (from) =>
+      runFrom(from, (next) => withParentAt(host, context, req, toPath, next, toDirFd, rooted)),
     fromDirFd,
     rooted,
   );
@@ -435,13 +447,45 @@ async function handleLinkAt(
   context: number,
   req: Phase2OpRequest,
 ): Promise<void> {
-  await withParentPair(host, context, req, async (from, to) => {
-    if (from.trailingSlash || to.trailingSlash) {
-      throw new VfsErrnoError(Errno.ENOTDIR, "Link path cannot end with slash");
-    }
-    await to.parentRoot.linkFrom(from.parentRoot, from.leaf, to.leaf);
-  });
+  await withParentPair(
+    host,
+    context,
+    req,
+    async (from, to) => {
+      if (to.trailingSlash) await refuseSlashedNewName(to);
+      if (from.trailingSlash) await refuseDirectoryLink(to);
+      await to.parentRoot.linkFrom(from.parentRoot, from.leaf, to.leaf);
+    },
+    lookUpLinkSource,
+  );
   host.finishOk(0n, 0);
+}
+
+/**
+ * As Linux's `do_linkat`, the source is looked up before the new name: a missing one is ENOENT,
+ * and one ending in '/' follows a final symlink and must be a directory.
+ */
+async function lookUpLinkSource(from: ParentAt): Promise<void> {
+  const stat = await from.parentRoot.stat(from.leaf, { follow: from.trailingSlash });
+  if (from.trailingSlash && stat.kind !== NodeKinds.DIRECTORY) {
+    throw new VfsErrnoError(Errno.ENOTDIR, "Trailing slash requires a directory");
+  }
+}
+
+/**
+ * A source ending in '/' named a directory, which has no hard links. As on Linux, an existing new
+ * name is EEXIST before the link is refused EPERM.
+ */
+async function refuseDirectoryLink(to: ParentAt): Promise<never> {
+  const exists = await to.parentRoot.stat(to.leaf, { follow: false }).then(
+    () => true,
+    (error: unknown) => {
+      if (isVfsErrnoError(error) && error.errno === Errno.ENOENT) return false;
+      throw error;
+    },
+  );
+  if (exists) throw new VfsErrnoError(Errno.EEXIST, "File exists");
+  throw new VfsErrnoError(Errno.EPERM, "Hard links to directories are not allowed");
 }
 
 async function handleSymlinkAt(
@@ -451,9 +495,7 @@ async function handleSymlinkAt(
 ): Promise<void> {
   const [target, linkPath] = decodeTwoPaths(req.payload);
   await withParentAt(host, context, req, linkPath, async (parent) => {
-    if (parent.trailingSlash) {
-      throw new VfsErrnoError(Errno.ENOTDIR, "Symlink path cannot end with slash");
-    }
+    if (parent.trailingSlash) await refuseSlashedNewName(parent);
     await parent.parentRoot.symlink(target, parent.leaf);
   });
   host.finishOk(0n, 0);
@@ -539,13 +581,18 @@ async function handleTruncateAt(
   context: number,
   req: Phase2OpRequest,
 ): Promise<void> {
-  if ((req.flags & ~(FtruncateFlagBit.GROW_ONLY | FtruncateFlagBit.ROOTED)) !== 0) {
+  const known = FtruncateFlagBit.GROW_ONLY | FtruncateFlagBit.ROOTED | FtruncateFlagBit.EMPTY_PATH;
+  if ((req.flags & ~known) !== 0) {
     throw new VfsErrnoError(Errno.EINVAL, "Invalid truncate_at flags");
   }
   const dirFd = Number(req.arg0);
   const size = req.arg1;
   const rooted = (req.flags & FtruncateFlagBit.ROOTED) !== 0;
   const growOnly = (req.flags & FtruncateFlagBit.GROW_ONLY) !== 0;
+  if ((req.flags & FtruncateFlagBit.EMPTY_PATH) !== 0) {
+    await truncateDescriptorInode(host, context, req, growOnly);
+    return;
+  }
   const file = await withDirFd(host, context, dirFd, async (cwd) => {
     const ops = host.engine.wasiOpsHost();
     await refuseNonRegularTruncate(ops, req.payload, ops.policyFor(req.caller, true, cwd, rooted));
@@ -558,7 +605,32 @@ async function handleTruncateAt(
   try {
     await file.truncate(size, growOnly ? { growOnly: true } : undefined);
   } finally {
-    await file.close();
+    // truncate(2) opens no descriptor, so the caller's record locks stay.
+    await file.close({ skipPosixRelease: true });
+  }
+  host.finishOk(0n, 0);
+}
+
+/** `TRUNCATE_AT` with `EMPTY_PATH`: the inode descriptor `arg0` refers to, whatever its access. */
+async function truncateDescriptorInode(
+  host: Phase2DispatchHost,
+  context: number,
+  req: Phase2OpRequest,
+  growOnly: boolean,
+): Promise<void> {
+  if (req.payload.byteLength !== 0) {
+    throw new VfsErrnoError(Errno.EINVAL, "An empty-path truncate takes no path");
+  }
+  const proc = host.processTable.requireProcess(context);
+  const entry = proc.fds.require(Number(req.arg0), FD_RIGHT_STAT);
+  if (entry.ofd.resource.kind !== OfdResourceKind.VFS) {
+    throw new VfsErrnoError(Errno.EINVAL, "Only a regular file can be truncated");
+  }
+  entry.ofd.pinIo();
+  try {
+    await truncateOpenFile(host.engine, entry.ofd.resource.file, req.arg1, growOnly, req.caller);
+  } finally {
+    await entry.ofd.unpinIo();
   }
   host.finishOk(0n, 0);
 }

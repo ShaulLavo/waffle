@@ -22,7 +22,7 @@ import {
 } from "../proc/intrinsics/host.js";
 import { MAX_OPEN_FDS_PER_PROCESS, slotTableByteLength } from "./kernel/slot-table.js";
 import { VfsGuestClient, type GuestClientOptions } from "./transport/guest-client.js";
-import type { RelayedPipeInstall } from "./wasi/relayed-pipes.js";
+import type { RelayedEndpointInstall } from "./wasi/relayed-endpoints.js";
 import {
   ATTACH_GENERATION_UNSET,
   DoorbellState,
@@ -563,13 +563,13 @@ export class VfsRuntimeClient extends VfsWasiFileSystem {
   }
 
   /**
-   * Serve the pipe ends `table` adopts from another realm through the kernel, over this lane
-   * (`ENDPOINT_IO`), waiting under `wait`. The relay loads on this call, so a lane that never
-   * needs it never loads it.
+   * Serve the endpoints `table` adopts from another realm through the kernel, over this lane
+   * (`ENDPOINT_IO`): pipe ends, waiting under `wait`, and synthetic files. The relay loads on this
+   * call, so a lane that never needs it never loads it.
    */
-  async installRelayedPipes(...install: RelayedPipeInstall): Promise<void> {
-    const { installRelayedPipeEnds } = await import("./wasi/relayed-pipes.js");
-    installRelayedPipeEnds(this.client, this.descriptorControl, ...install);
+  async installRelayedEndpoints(...install: RelayedEndpointInstall): Promise<void> {
+    const { installRelayedEndpoints } = await import("./wasi/relayed-endpoints.js");
+    installRelayedEndpoints(this.client, this.descriptorControl, this.machineId, ...install);
   }
 
   dispose(): void {

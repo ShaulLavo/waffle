@@ -2,6 +2,7 @@ import type { GraphicsConnection } from "../display/protocol.js";
 import type { SharedControlGrant } from "../../memory/control.js";
 import type { NotificationConnection } from "../notification-relay.js";
 import type { NotificationWaitScope } from "../notification-wait.js";
+import type { TerminalOutputConnection } from "../terminal-output.js";
 import type { Preview1NetworkConnection } from "../preview1-network-types.js";
 import type { SocketLaneConnection } from "../net/socket-lane-layout.js";
 import type { ProcessOwnerChannel } from "../process-broker/process-owner.js";
@@ -60,7 +61,7 @@ export interface RuntimeWorkerRequest {
   outcome?: OutcomeTransfer;
   observation?: ProcessObservationTransfer;
   /** Broker-owned bounded buffer for host terminal output. Without it, output is posted. */
-  terminalOutput?: SharedArrayBuffer;
+  terminalOutput?: TerminalOutputConnection;
   /** Broker-owned memory group membership. Its PIE image links into the shared group memory. */
   memoryGroup?: MemoryGroupMemberRequest;
   /** Broker-owned exit-proof arm; held until this Worker thread exits. */

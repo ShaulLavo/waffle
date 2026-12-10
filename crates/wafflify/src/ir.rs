@@ -13,14 +13,14 @@ use crate::admit::{self, Admission, OperatorClass, Rule};
 use crate::closure::Closure;
 use crate::liveness::{self, CfgBuilder, SolveBudget};
 use crate::module::{self, Callee, Module, PendingBody, ScanError};
+use crate::walk::{Locals, catch_label, define_locals, func_type};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use wasmparser::types::{CoreTypeId, Types};
+use wasmparser::types::Types;
 use wasmparser::{
-    BlockType, Catch, CompositeInnerType, FuncType, FuncValidator, FuncValidatorAllocations,
-    Operator, ValType, ValidatorResources,
+    BlockType, FuncValidator, FuncValidatorAllocations, Operator, ValType, ValidatorResources,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,13 +95,6 @@ pub struct FunctionIr<'a> {
     pub all_live: bool,
 }
 
-pub fn func_type(types: &Types, id: CoreTypeId) -> Option<&FuncType> {
-    match &types[id].composite_type.inner {
-        CompositeInnerType::Func(func) => Some(func),
-        _ => None,
-    }
-}
-
 /// Parameter and result types of a block type.
 pub fn block_signature(types: &Types, ty: BlockType) -> (Vec<ValType>, Vec<ValType>) {
     match ty {
@@ -142,15 +135,6 @@ pub fn callee_signature(module: &Module<'_>, callee: Callee) -> (Vec<ValType>, V
     )
 }
 
-pub fn catch_label(catch: Catch) -> u32 {
-    match catch {
-        Catch::One { label, .. }
-        | Catch::OneRef { label, .. }
-        | Catch::All { label }
-        | Catch::AllRef { label } => label,
-    }
-}
-
 struct Builder<'m, 'a> {
     module: &'m Module<'a>,
     closure: &'m Closure,
@@ -181,19 +165,10 @@ pub fn build<'a>(
     let types = &module.types;
     let (params, results) = callee_signature(module, Callee::Direct(function));
     let mut validator = pending.validate.into_validator(allocations);
-    let mut locals = params.clone();
-    let mut declared = Vec::new();
-    let mut reader = pending.body.get_locals_reader()?;
-    for _ in 0..reader.get_count() {
-        let offset = reader.original_position();
-        let (count, ty) = reader.read()?;
-        validator.define_locals(offset, count, ty)?;
-        if !admit::value_type_admitted(ty) {
-            admission.reject(Rule::Gc, format!("{ty} local"), Some(function), offset);
-        }
-        locals.extend(core::iter::repeat_n(ty, count as usize));
-        declared.push((count, ty));
-    }
+    let Locals {
+        types: locals,
+        declared,
+    } = define_locals(&mut validator, &pending.body, &params, admission, function)?;
     let mut builder = Builder {
         module,
         closure,

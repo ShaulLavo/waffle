@@ -114,6 +114,8 @@ export function processBindingOptions(
   const attachments = options.processOwner
     ? modules.ownerAttachmentPort(options.processOwner)
     : undefined;
+  // So are synthetic files' offset cells, which the kernel relays to the process's other lanes.
+  if (attachments) fs.publishCursors(attachments.cursors);
   const fsCodecOptions = options.importSocket ? { importSocket: options.importSocket } : undefined;
   const pipes = new WorkerPipeHost({
     allocateShared: options.allocateShared,

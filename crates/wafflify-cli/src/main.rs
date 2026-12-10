@@ -2,9 +2,8 @@
 //!
 //! - `wafflify report <in.wasm> --json [--leaf <import-or-function>] [--hot <function>]` prints
 //!   admission, the fork closure and the projected cost of the transform for one module.
-//! - `wafflify transform <in.wasm> -o <out.wasm> --json [--no-layout-helpers]
-//!   [--record-helpers] [--union-saves]` runs the fork continuation transform and prints what it
-//!   did.
+//! - `wafflify transform <in.wasm> -o <out.wasm> --json [--no-record-helpers]` runs the fork
+//!   continuation transform and prints what it did.
 //! - `wafflify abi --json` prints the fork continuation ABI constants.
 
 use serde_json::{Value, json};
@@ -18,7 +17,7 @@ use wafflify::{
 
 const USAGE: &str = "usage:
   wafflify report <in.wasm> --json [--leaf <module.name | function>] [--hot <function>]
-  wafflify transform <in.wasm> -o <out.wasm> --json [--no-layout-helpers] [--record-helpers] [--union-saves]
+  wafflify transform <in.wasm> -o <out.wasm> --json [--no-record-helpers]
   wafflify abi --json";
 
 /// How the saved sets are computed, printed with them so the numbers aren't read as exact.
@@ -58,9 +57,7 @@ fn parse_transform(rest: &[String]) -> Result<Command, String> {
         match arg.as_str() {
             "--json" => json = true,
             "-o" => output = Some(rest.next().ok_or("-o needs a path")?.clone()),
-            "--no-layout-helpers" => options.levers.layout_helpers = false,
-            "--record-helpers" => options.levers.record_helpers = true,
-            "--union-saves" => options.levers.site_saves = false,
+            "--no-record-helpers" => options.levers.record_helpers = false,
             flag if flag.starts_with('-') => return Err(format!("unknown flag {flag}")),
             path if input.is_none() => input = Some(path.to_owned()),
             extra => return Err(format!("unexpected argument {extra}")),
@@ -168,9 +165,7 @@ fn transform(args: &TransformArgs) -> Result<Value, String> {
         "input": args.input,
         "output": args.output,
         "levers": {
-            "layoutHelpers": levers.layout_helpers,
             "recordHelpers": levers.record_helpers,
-            "siteSaves": levers.site_saves,
         },
         "inputBytes": stats.input_bytes,
         "outputBytes": stats.output_bytes,

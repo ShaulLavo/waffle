@@ -273,6 +273,13 @@ export interface FileSystem {
   ): { written: number; offset: number } | number;
   /** Zero on success, positive WASI errno on failure. */
   resize(handle: FileHandle, size: number, truncate: boolean): number;
+  /**
+   * Set the size of the regular file behind open handle `handle` as `truncate(2)` of a name for it
+   * (`/proc/self/fd/N`) does: a directory is EISDIR and any other non-regular file EINVAL, then the
+   * inode's write permission decides, not the handle's access. No descriptor is opened or closed,
+   * so the caller's record locks stay. Zero on success, positive WASI errno on failure.
+   */
+  truncateInode(handle: FileHandle, size: number): number;
   /** Set each given time; null leaves it alone. Any change also sets ctime to now.
    * Zero on success, positive WASI errno on failure. */
   setTimes(handle: FileHandle, atime: FileTime | null, mtime: FileTime | null): number;
@@ -392,6 +399,23 @@ export interface KernelEndpoint {
    * returned function does, once, when the kernel says the closing lane releases it.
    */
   holdRing?(): () => void;
+  /**
+   * A synthetic file's cursor, moved to a shared cell `allocate` makes so the kernel can reach it
+   * for another lane of the process. A lane that publishes cursors (`CursorPublisher`) shares it
+   * on install.
+   */
+  shareCursor?(allocate: (bytes: number) => SharedArrayBuffer): SharedArrayBuffer;
+}
+
+/**
+ * Where a lane publishes synthetic files' shared cursors for the kernel to map. The page serves
+ * published cursors to the kernel as it serves pipe rings.
+ */
+export interface CursorPublisher {
+  /** Publish `cursor` before its slot is installed, and return the id it is published under. */
+  post(cursor: SharedArrayBuffer): string;
+  /** The kernel refused the slot cursor `id` was posted for: nothing will relay it. */
+  withdraw(id: string): void;
 }
 
 /** A slot a table adopts: its binding and what the kernel says the slot holds. */

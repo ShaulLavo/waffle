@@ -1,12 +1,15 @@
 //! The fuzz sweep's generator and comparison loop, driven by stand-in passes.
 //!
-//! None of these passes forks: forking needs the transform. They check that the sweep prepares
-//! runnable programs, compares a faithful pass's output with the reference on both resume paths,
-//! reports a pass that changes behavior, and counts rejections by rule.
+//! Forking inside generated code needs the transform, so these passes leave the generated
+//! code's sites on the host's `suspend`. They check that the sweep prepares runnable programs,
+//! compares a faithful pass's output with the reference on both resume paths, reports a pass
+//! that changes behavior, and counts rejections by rule. One of them captures for real at the
+//! harness's `entry`, so captures, rewinds and mirrored chunk growth run on every case.
 
 mod oracle;
 mod sweep;
 
+use sweep::fork_at_entry::ForkAtEntry;
 use sweep::{Applied, Pass, Sweep};
 use wafflify::abi;
 use wasm_encoder::reencode::{Error, Reencode, RoundtripReencoder};
@@ -20,7 +23,7 @@ const CASES: u64 = 200;
 
 /// Adds the ABI exports to a module without changing its code: `__wafflify_state` is always
 /// NORMAL, so the oracle never sees a capture. With `suspend_returns`, calls to the intrinsic
-/// go to a function that returns that value instead.
+/// go to a function that calls it and returns that value instead.
 struct AbiOnly {
     suspend_returns: Option<i32>,
 }
@@ -68,6 +71,23 @@ fn counts(wasm: &[u8]) -> (u32, u32) {
     (types, functions)
 }
 
+/// A stand-in for the intrinsic that still calls it, so the host sees every call, and returns
+/// `value` instead of the host's answer.
+fn answers(value: i32) -> Function {
+    let mut function = Function::new([]);
+    for instruction in [
+        Instruction::LocalGet(0),
+        Instruction::LocalGet(1),
+        Instruction::Call(sweep::SUSPEND),
+        Instruction::Drop,
+        Instruction::I32Const(value),
+        Instruction::End,
+    ] {
+        function.instruction(&instruction);
+    }
+    function
+}
+
 impl AbiOnly {
     /// Generated functions with their signatures: `state`, `arena`, `rewind`, then the
     /// stand-in for the intrinsic.
@@ -94,7 +114,7 @@ impl AbiOnly {
             (&[I32], &[], trap),
         ];
         if let Some(value) = self.suspend_returns {
-            added.push((&[I32, I32], &[I32], constant(value)));
+            added.push((&[I32, I32], &[I32], answers(value)));
         }
         added
     }
@@ -170,6 +190,10 @@ impl Pass for AbiOnly {
     fn apply(&self, wasm: &[u8], _case: u64) -> Result<Applied, String> {
         Ok(Applied::Output(self.rewrite(wasm)))
     }
+
+    fn suspends(&self) -> oracle::Suspends {
+        oracle::Suspends::HostAnswered
+    }
 }
 
 struct RejectAll;
@@ -197,14 +221,37 @@ fn a_faithful_pass_matches_every_case() {
         "{:?}",
         tally.mismatches.first()
     );
-    // Every prepared case ran: none was rejected, and only a reference that couldn't finish
-    // kept one from being compared.
+    // Every prepared case ran: none was rejected, and a reference that couldn't finish was
+    // compared by prefix.
     assert!(tally.compared > 0, "{tally:?}");
-    assert_eq!(tally.compared + tally.incomparable, tally.prepared);
+    assert!(tally.prefix > 0, "{tally:?}");
+    assert_eq!(tally.compared + tally.prefix, tally.prepared, "{tally:?}");
     assert_eq!(tally.forked, 0);
+    assert!(tally.local_logs > 0, "{tally:?}");
+    assert!(tally.wrote_memory > 0, "{tally:?}");
 }
 
-/// The intrinsic's resume value is 1. A pass that makes it 0 changes what the programs log.
+/// A stand-in that captures for real at `entry`, before and after the root's first run: every
+/// case round-trips on both resume paths, and over the smallest arena the captures grow
+/// chunks, which the oracle mirrors in the reference.
+#[test]
+fn a_pass_that_forks_at_entry_matches_every_case() {
+    let tally = sweep::run(&ForkAtEntry, sweep());
+    assert!(
+        tally.mismatches.is_empty(),
+        "{:?}",
+        tally.mismatches.first()
+    );
+    assert_eq!(tally.compared + tally.prefix, tally.prepared, "{tally:?}");
+    assert_eq!(tally.forked, tally.compared, "{tally:?}");
+    // A root that traps in its first run ends the case after one capture; others capture again
+    // after the root has run.
+    assert!(tally.forks > tally.compared, "{tally:?}");
+    assert!(tally.mirrored > 0, "{tally:?}");
+}
+
+/// The intrinsic's resume value is 1. A pass that makes it 0 changes what the programs log,
+/// though every call still reaches the host.
 #[test]
 fn a_pass_that_changes_behavior_is_reported() {
     let tally = sweep::run(
@@ -217,7 +264,7 @@ fn a_pass_that_changes_behavior_is_reported() {
     for (case, mismatch) in &tally.mismatches {
         assert_eq!(mismatch.resume, oracle::Resume::SameInstance, "case {case}");
         assert!(
-            mismatch.actual.0.iter().any(|log| log == "i32 0"),
+            mismatch.actual.logs.iter().any(|log| log == "i32 0"),
             "case {case}"
         );
     }
@@ -226,8 +273,9 @@ fn a_pass_that_changes_behavior_is_reported() {
 #[test]
 fn rejections_are_counted_by_rule() {
     let tally = sweep::run(&RejectAll, sweep());
-    assert!(tally.prepared > 0);
+    // The generator config leaves nearly every case usable.
+    assert!(tally.prepared * 10 >= sweep().cases * 9, "{tally:?}");
     assert_eq!(tally.rejected, tally.prepared);
     assert_eq!(tally.rules.get("unroutable"), Some(&tally.prepared));
-    assert_eq!(tally.compared + tally.incomparable, 0);
+    assert_eq!(tally.compared + tally.prefix, 0);
 }

@@ -92,10 +92,23 @@ The command:
    tracked git-tree contents when a repo root is available before writing the manifest. `oxc-parser`
    reads the comments of `.js`, `.jsx`, `.ts` and `.tsx` files and their `.c`/`.m` variants, parsing
    `.cjs` and `.cts` as CommonJS and the rest as modules, so a classic script's HTML-like `<!--`
-   comments are not read; a script that does not parse is refused. A comment names a licence with an
-   `SPDX-License-Identifier:` line, which must hold an SPDX expression, or with an `@license` tag
-   whose value is one. `spdx-expression-parse` recognises the expression against the full SPDX
-   licence list, and the release policy then decides whether each licence is allowed.
+   comments are not read; a script that does not parse is refused. A package can pin a template that
+   only parses once filled, such as CPython's
+   `Lib/profiling/sampling/_flamegraph_assets/flamegraph.js`, in the `scriptTemplates` list of its
+   `package-artifacts.json` as `{ "path", "sha256", "substitutions" }`: the packed path, the SHA-256
+   of its reviewed bytes, and each `{{NAME}}` placeholder with the replacement `null`. The gate
+   refuses a pinned file whose bytes differ, a placeholder the file lacks or that sits inside a
+   comment, and a pin for a file the package does not ship. It fills the placeholders and reads the
+   comments through the same parse as any other script, so a filled template that still does not
+   parse is refused. Pin a template only when each placeholder stands for a single expression, as
+   CPython's does in `const EMBEDDED_DATA = {{FLAMEGRAPH_DATA}};`. The `null` fill then parses the
+   code around it the way the real value does. A value that is not an expression breaks this: `{}`
+   at the start of a statement is a block, so a `/` after it starts a regular expression in the
+   real file but is a division after `null`, and the gate would read different comments. A comment
+   names a licence with an `SPDX-License-Identifier:` line, which must hold an SPDX expression, or
+   with an `@license` tag whose value is one. `spdx-expression-parse` recognises the expression
+   against the full SPDX licence list, and the release policy then decides whether each licence is
+   allowed.
 8. Writes the package tarballs, corresponding-source tarballs, `program-release.json` using schema
    `waffle-program-release/3`, `SHA256SUMS`, and `SOURCE-SHA256SUMS` into `OUT/assets`.
 
@@ -219,6 +232,11 @@ producer or retroactively apply new C compiler flags to an accepted archive.
 ## Peer rebind
 
 `scripts/program-rebind.ts` rebinds an existing program closure to a newer `@waffle-os/runtime` without rebuilding any guests. It rewrites only `package.json` and proves every other file in every tarball stays byte-identical.
+The target runtime's package version must be newer than the source manifest's runtime version. A
+published target at the same version is refused, because npm versions are immutable and that is
+the runtime the closure already has. A [local runtime candidate](#qualify-a-local-runtime-candidate)
+may keep the source runtime's version, since a candidate's package version stays unchanged until
+its release.
 
 Rebind requires the staged GitHub-format qualification manifest with `assetBase` set to `https://github.com/<owner>/<name>/releases/download/<from-tag>`, along with its matching `SHA256SUMS` and staged tarballs. Do not pass the npm install-verification receipt from the GitHub release, whose `assetBase` is `https://registry.npmjs.org`.
 
