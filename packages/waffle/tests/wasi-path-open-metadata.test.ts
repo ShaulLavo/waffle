@@ -111,8 +111,9 @@ test("path_open preserves WASI error codes, permission denials, and high-bit fdO
   expect(wrapped.counts).toEqual({ stat: 1, preopen: 0, permissions: 1, resolve: 1, create: 0 });
 
   wrapped.reset();
+  // As Linux's may_open, O_TRUNC of a directory is EISDIR before its permissions are read.
   expect(host.openRaw(3, "work/sub/dir", { oflags: O_TRUNC }).errno).toBe(31);
-  expect(wrapped.counts).toEqual({ stat: 1, preopen: 0, permissions: 1, resolve: 1, create: 0 });
+  expect(wrapped.counts).toEqual({ stat: 1, preopen: 0, permissions: 0, resolve: 1, create: 0 });
 
   // Signed i32 pointers above 2^31 (negative in JS i32) must coerce unsigned and fail with EFAULT.
   for (const fdOut of [0x80000000 | 0, 0xfffffff0 | 0, -1]) {
