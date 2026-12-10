@@ -220,11 +220,15 @@ int main(int argc, char **argv) {
   sev_none.sigev_notify = SIGEV_NONE;
   timer_t t_none;
   if (timer_create(CLOCK_MONOTONIC, &sev_none, &t_none) != 0) _exit(23);
-  struct itimerspec spec_none = {{0, 0}, {0, 15000000}};
-  if (timer_settime(t_none, 0, &spec_none, NULL) != 0) _exit(24);
+  /* Read the armed state from a long one-shot, so a slow call between timer_settime and
+   * timer_gettime cannot let it expire first, then re-arm a short one-shot to expire. */
+  struct itimerspec spec_none_long = {{0, 0}, {5, 0}};
+  if (timer_settime(t_none, 0, &spec_none_long, NULL) != 0) _exit(24);
   struct itimerspec q_none;
   if (timer_gettime(t_none, &q_none) != 0) _exit(25);
   int none_armed = (q_none.it_value.tv_sec > 0 || q_none.it_value.tv_nsec > 0) ? 1 : 0;
+  struct itimerspec spec_none = {{0, 0}, {0, 15000000}};
+  if (timer_settime(t_none, 0, &spec_none, NULL) != 0) _exit(32);
   struct timespec wait30 = {0, 35000000};
   while (nanosleep(&wait30, &wait30) == -1 && errno == EINTR) {
   }
@@ -301,15 +305,17 @@ int main(int argc, char **argv) {
   /* 4. Interruptible nanosleep / clock_nanosleep / sleep / usleep */
   install_handler(SIGALRM, on_sigalrm, SA_RESTART);
   alrm_count = 0;
-  slow_handler_busy_ms = 120;
+  /* rem is taken before the handler runs: about 975 ms less delivery delay, against at most
+   * 575 ms if it were taken after the 400 ms handler, so 700 leaves room for a slow runner. */
+  slow_handler_busy_ms = 400;
   struct itimerval arm_sleep = {{0, 0}, {0, 25000}};
   if (setitimer(ITIMER_REAL, &arm_sleep, NULL) != 0) _exit(50);
-  struct timespec req_ns = {0, 350000000};
+  struct timespec req_ns = {1, 0};
   struct timespec rem_ns = {0, 0};
   int ns_rc = nanosleep(&req_ns, &rem_ns);
   int ns_err = errno;
   int64_t rem_ms = (int64_t)rem_ns.tv_sec * 1000 + rem_ns.tv_nsec / 1000000;
-  int rem_pre_dispatch = (rem_ms >= 240) ? 1 : 0;
+  int rem_pre_dispatch = (rem_ms >= 700) ? 1 : 0;
 
   /* TIMER_ABSTIME leaves rem sentinel untouched on EINTR */
   alrm_count = 0;
