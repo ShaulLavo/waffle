@@ -10,7 +10,7 @@ import { refuseSlashedNewName, validateRenameTrailingSlash } from "../engine-hel
 import { Errno, VfsErrnoError, isVfsErrnoError } from "../errno.js";
 import type { LastRefDrop } from "../kernel/ofd.js";
 import { OfdResourceKind } from "../kernel/ofd-resource-kind.js";
-import { KernelProcessTable } from "../kernel/process-table.js";
+import { FsContextTable } from "../kernel/process-table.js";
 import { PinWordRegistry } from "../kernel/slot-table.js";
 import { RuntimeViewHost } from "../ownership/runtime-view.js";
 import { ProcfsDriver } from "../procfs.js";
@@ -145,7 +145,7 @@ export class VfsKernelWorkerHost {
   private readonly engine: VfsEngine;
   private readonly supervisor: LaneSupervisor;
   private readonly pinRegistry: PinWordRegistry;
-  private readonly processTable: KernelProcessTable;
+  private readonly processTable: FsContextTable;
   private readonly dispatcher: VfsKernelDispatcher;
   private readonly socketScopes: SocketScopeRegistry;
   private readonly ttyTables = new Map<number, TtyTableView>();
@@ -236,7 +236,7 @@ export class VfsKernelWorkerHost {
       if (drop.kind !== OfdResourceKind.SOCKET_END) return;
       this.emitEvent?.({ type: "last-ref-drop", drop });
     };
-    this.processTable = new KernelProcessTable(this.engine, {
+    this.processTable = new FsContextTable(this.engine, {
       pinRegistry: this.pinRegistry,
       onLastFdClosed,
       onLastRef,

@@ -1,5 +1,5 @@
 import type { StagedSuccessor } from "../../browser/process-broker/contracts.js";
-import type { KernelProcessTable } from "../../vfs/kernel/process-table.js";
+import type { FsContextTable } from "../../vfs/kernel/process-table.js";
 import type { VfsKernelDispatcher } from "../../vfs/transport/kernel-dispatcher.js";
 import type { LaneSupervisor } from "../../vfs/transport/supervisor.js";
 import type { CallerContext } from "../../vfs/types.js";
@@ -44,7 +44,7 @@ export function createTestConnection(parent?: VfsIdentity): {
 interface LocalKernel {
   readonly supervisor: LaneSupervisor;
   readonly dispatcher: VfsKernelDispatcher;
-  readonly processTable: KernelProcessTable;
+  readonly processTable: FsContextTable;
 }
 
 /**

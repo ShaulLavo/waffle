@@ -1377,22 +1377,6 @@ export class ProcessFdTable {
   }
 
   /**
-   * Synchronously clone all non-`FD_CLOEXEC` descriptors across every resource kind into a new
-   * exec successor context sharing `childLockOwnerPid` (I5).
-   */
-  cloneForExec(childLockOwnerPid: number, childSlotTable?: SharedSlotTableWriter): ProcessFdTable {
-    const kept = this.listEntries().filter((entry) => !entry.cloexec);
-    return this.retainInto(kept, undefined, {
-      lockOwnerPid: childLockOwnerPid,
-      slotTable: childSlotTable,
-      pinRegistry: this.pinRegistry,
-      onLastFdClosed: this.onLastFdClosed,
-      onLastRef: this.onLastRef,
-      endpointHolds: this.holdHooks,
-    });
-  }
-
-  /**
    * Spawn: a fresh table holding the listed file, directory, and canonical socket descriptors at
    * the child fds `targets` names (fds 0..n-1 without it), keeping each entry's own rights. Every
    * entry is checked before any OFD is retained.

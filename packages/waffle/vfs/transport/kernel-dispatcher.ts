@@ -11,7 +11,7 @@ import {
   FD_RIGHT_STAT,
   FD_RIGHT_SYNC,
   FD_RIGHT_WRITE,
-  KernelProcessTable,
+  FsContextTable,
   type EnterForkChildResult,
   type ProcessFdEntry,
   type ProcessFdTable,
@@ -97,7 +97,7 @@ import { ReleaseHandover } from "./release-handover.js";
 export interface KernelDispatcherOptions {
   readonly maxFusedReadBytes?: number;
   readonly maxFramedWriteBytes?: number;
-  readonly processTable?: KernelProcessTable;
+  readonly processTable?: FsContextTable;
   readonly pinRegistry?: PinWordRegistry;
   /** Use Atomics.waitAsync on WORD_DOORBELL_STATE for low-latency Worker wakeups (with MessagePort fallback). */
   readonly useWaitAsyncDoorbell?: boolean;
@@ -147,7 +147,7 @@ function statedFile(resource: CanonicalOfdResource): VfsOpenFile | undefined {
  * and wires termination + lane detachment into one fenced lifecycle.
  */
 export class VfsKernelDispatcher {
-  readonly processTable: KernelProcessTable;
+  readonly processTable: FsContextTable;
   private readonly attached = new Map<number, AttachedLaneState>();
   /** Replacement attachments waiting for an earlier attachment's task on the same lane to settle. */
   private readonly pendingAttach = new Map<number, AttachedLaneState>();
@@ -194,10 +194,7 @@ export class VfsKernelDispatcher {
     this.wasiExt = new WasiExtRegistry((ctrl) => this.handleWatchNotify(ctrl));
     this.processTable =
       options.processTable ??
-      new KernelProcessTable(
-        engine,
-        this.pinRegistry ? { pinRegistry: this.pinRegistry } : undefined,
-      );
+      new FsContextTable(engine, this.pinRegistry ? { pinRegistry: this.pinRegistry } : undefined);
     this.useWaitAsyncDoorbell =
       Boolean(options.useWaitAsyncDoorbell) && atomicsWaitAsync !== undefined;
     this.maxFusedReadBytes = Math.max(
@@ -1656,7 +1653,7 @@ export class VfsKernelDispatcher {
   private ensureProcess(
     caller: CallerContext,
     laneId: number,
-  ): ReturnType<KernelProcessTable["ensureProcess"]> {
+  ): ReturnType<FsContextTable["ensureProcess"]> {
     const existing = this.processTable.getProcess(caller.contextKey);
     if (existing) {
       const next = cloneCaller(caller);

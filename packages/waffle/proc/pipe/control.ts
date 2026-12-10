@@ -39,7 +39,9 @@ export const NO_STAGED = 0;
 
 let defaultWake: Int32Array | undefined;
 export function defaultPipeWake(): Int32Array {
-  return (defaultWake ??= new Int32ArrayConstructor(new SharedArrayBufferConstructor(4)));
+  return (defaultWake ??= new Int32ArrayConstructor(
+    new SharedArrayBufferConstructor(Int32ArrayConstructor.BYTES_PER_ELEMENT),
+  ));
 }
 export function waitChanged(word: Int32Array, observed: number): Promise<unknown> {
   const result = atomicsWaitAsync(word, 0, observed);

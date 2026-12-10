@@ -105,7 +105,7 @@ import {
   FD_RIGHT_SOCK_SHUTDOWN,
   FD_RIGHT_STAT,
   FD_RIGHT_WRITE,
-  KernelProcessTable,
+  FsContextTable,
   MAX_OPEN_FDS_PER_PROCESS,
   PinWordRegistry,
   SlotKind,
@@ -223,7 +223,7 @@ async function createExactOwnerHarness(options?: {
 }) {
   const pinRegistry = new PinWordRegistry();
   const engine = new VfsEngine();
-  const processTable = new KernelProcessTable(engine, { pinRegistry });
+  const processTable = new FsContextTable(engine, { pinRegistry });
   const supervisor = new LaneSupervisor({ ownerEpoch: 1 });
   const dispatcher = new VfsKernelDispatcher(engine, supervisor, {
     useWaitAsyncDoorbell: true,
@@ -2849,7 +2849,7 @@ describe("S1c Round 2 review coverage (exact cwd, long reply rollback, preopen c
   });
 });
 
-function createKernelBackedRegistry(engine: VfsEngine, processTable: KernelProcessTable) {
+function createKernelBackedRegistry(engine: VfsEngine, processTable: FsContextTable) {
   return createEngineExecutableRegistry(engine, processTable, DEFAULT_EXEC_CALLER);
 }
 

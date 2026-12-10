@@ -3,7 +3,7 @@ import { encodeBytePath } from "../bytes.js";
 import type { VfsEngine } from "../engine.js";
 import type { RetainedDirRef, SocketNodeIdentity } from "../engine-helpers.js";
 import { Errno, VfsErrnoError, isVfsErrnoError } from "../errno.js";
-import type { KernelProcessState, KernelProcessTable } from "../kernel/process-table.js";
+import type { FsContext, FsContextTable } from "../kernel/process-table.js";
 import { ACCESS_WRITE } from "../permissions.js";
 import type { VfsRootedFilesystem } from "../rooted.js";
 import { PATH_MAX, RootBinding, type CallerContext, type InodeId, type MountId } from "../types.js";
@@ -69,7 +69,7 @@ function validatePosixSocketPath(rawPath: string): Uint8Array {
 }
 
 /** Whether any slot of the process, its runtime's own preopens included, holds the directory. */
-function contextHoldsDirectory(proc: KernelProcessState, mountId: MountId, ino: InodeId): boolean {
+function contextHoldsDirectory(proc: FsContext, mountId: MountId, ino: InodeId): boolean {
   for (const entry of proc.fds.heldEntries()) {
     const res = entry.ofd.resource;
     if (
@@ -107,7 +107,7 @@ async function releaseDir(entry: RetainedDirEntry): Promise<void> {
 }
 
 function processHoldsDirectory(
-  processTable: KernelProcessTable,
+  processTable: FsContextTable,
   context: number,
   mountId: MountId,
   ino: InodeId,
@@ -173,7 +173,7 @@ export class SocketScopeRegistry {
 
   constructor(
     private readonly engine: VfsEngine,
-    private readonly processTable: KernelProcessTable,
+    private readonly processTable: FsContextTable,
   ) {}
 
   private canonicalRootKey(mountId: MountId, ino: InodeId): number {
@@ -289,7 +289,7 @@ export class SocketScopeRegistry {
   private requireRootedContext(
     contextKey: bigint,
     contextIncarnation: bigint,
-  ): { readonly proc: KernelProcessState; readonly rootIno: number } {
+  ): { readonly proc: FsContext; readonly rootIno: number } {
     const proc = this.processTable.getByContextKey(contextKey);
     if (!proc || !proc.alive || proc.incarnation !== contextIncarnation) {
       throw new VfsErrnoError(Errno.ESRCH, `Context ${contextKey} is no longer active`);
@@ -333,7 +333,7 @@ export class SocketScopeRegistry {
         await this.engine.releaseRetainedDirectory(ref).catch(() => {});
       }
     }
-    let live: { readonly proc: KernelProcessState; readonly rootIno: number };
+    let live: { readonly proc: FsContext; readonly rootIno: number };
     try {
       live = this.requireRootedContext(contextKey, contextIncarnation);
     } catch (err) {
