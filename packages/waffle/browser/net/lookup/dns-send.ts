@@ -57,9 +57,12 @@ class QuerySend {
   start(): Promise<Replies> {
     this.signal.addEventListener("abort", this.aborted, { once: true });
     // A round at 0, then one per interval before the timeout: with two attempts, at 0 and 2.5 s.
+    // A round timer that fires early still sends: it reads the clock only to refuse a late send.
     for (let attempt = 1; attempt < ATTEMPTS; attempt++)
       this.cancels.push(this.clock.schedule(() => this.round(), attempt * RETRY_INTERVAL_MS));
-    this.cancels.push(this.clock.schedule(() => this.expired(), TIMEOUT_MS));
+    // The timeout timer firing is the timeout. Timers can fire a little before `now()` reaches the
+    // deadline, so it settles without reading the clock; a check there would strand the send.
+    this.cancels.push(this.clock.schedule(() => this.timeout(), TIMEOUT_MS));
     this.round();
     return this.done.promise;
   }
@@ -70,6 +73,10 @@ class QuerySend {
     if (this.clock.now() < this.deadline) return false;
     this.settle();
     return true;
+  }
+
+  private timeout(): void {
+    if (!this.outstanding.signal.aborted) this.settle();
   }
 
   /** Send every unanswered query, with a fresh SERVFAIL budget. */

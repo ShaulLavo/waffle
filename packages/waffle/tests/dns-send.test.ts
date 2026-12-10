@@ -11,9 +11,14 @@ import { query, Rcode, response, RrType } from "./dns-lab.js";
 // sendQueries on a clock the test moves: which round sent each query, and what the deadline
 // stops, without waiting on real time.
 
-/** A clock whose time moves only when the test says, firing due timers in order. */
+/**
+ * A clock whose time moves only when the test says, firing due timers in order. With `earlyMs`,
+ * each timer fires that long before its time, as browsers' timers can against `performance.now`.
+ */
 class ManualClock implements DnsClock {
   private time = 0;
+
+  constructor(private readonly earlyMs = 0) {}
   private timers: { at: number; callback: () => void; live: boolean }[] = [];
 
   now = () => this.time;
@@ -32,7 +37,7 @@ class ManualClock implements DnsClock {
       if (due.length === 0) break;
       const next = due.reduce((first, timer) => (timer.at < first.at ? timer : first));
       next.live = false;
-      this.time = Math.max(this.time, next.at);
+      this.time = Math.max(this.time, next.at - this.earlyMs);
       next.callback();
     }
     this.time = end;
@@ -95,8 +100,11 @@ function turn(): Promise<void> {
   return new Promise((resolve) => setImmediate(resolve));
 }
 
-function start(names: readonly string[], signal = new AbortController().signal) {
-  const clock = new ManualClock();
+function start(
+  names: readonly string[],
+  signal = new AbortController().signal,
+  clock = new ManualClock(),
+) {
   const queries = names.map((name) => query(name, RrType.A));
   const wire = new Wire(clock, queries);
   const sending = sendQueries(queries, wire.exchange, signal, clock);
@@ -182,6 +190,23 @@ test("at the deadline an unanswered query has no reply, and timers and exchanges
     [1, 0],
     [0, RETRY_INTERVAL_MS],
   ]);
+  expect(wire.sent.every(({ signal }) => signal.aborted)).toBe(true);
+  expect(clock.pending()).toBe(0);
+});
+
+test("timers that fire just before their time still retry and still time out", async () => {
+  const earlyMs = 0.1;
+  const { clock, wire, sending } = start(["a.test"], undefined, new ManualClock(earlyMs));
+  clock.advance(RETRY_INTERVAL_MS);
+  // The early round still sends.
+  expect(wire.rounds()).toEqual([
+    [0, 0],
+    [0, RETRY_INTERVAL_MS - earlyMs],
+  ]);
+  clock.advance(RETRY_INTERVAL_MS);
+  // The timeout timer fires with now() just under the deadline, and that is the timeout.
+  expect(Bun.peek.status(sending)).toBe("fulfilled");
+  expect(await sending).toEqual([undefined]);
   expect(wire.sent.every(({ signal }) => signal.aborted)).toBe(true);
   expect(clock.pending()).toBe(0);
 });
