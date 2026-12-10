@@ -15,9 +15,9 @@ import {
   RowPhase,
   RunState,
   phaseToken,
-} from "./directory/admission.js";
-import { slotTable, slotToken, slotWord, type SlotTable } from "./directory/state.js";
-import { atomicsLoad, objectFreeze } from "./intrinsics.ts";
+} from "./admission.js";
+import { slotTable, slotToken, slotWord, type SlotTable } from "./state.js";
+import { atomicsLoad, objectFreeze } from "../intrinsics.ts";
 
 /** The state letters `/proc` reports. */
 export const ProcState = objectFreeze({

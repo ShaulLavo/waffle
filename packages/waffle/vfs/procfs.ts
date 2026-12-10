@@ -25,7 +25,7 @@ import {
   DriverKind,
 } from "./types.js";
 import { NodeKinds } from "../core/node-kinds.js";
-import type { ProcState } from "../proc/procfs-rows.js";
+import type { ProcState } from "../proc/directory/procfs-rows.js";
 
 const utf8Encoder = new TextEncoder();
 

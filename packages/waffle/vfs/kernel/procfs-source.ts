@@ -3,8 +3,8 @@ import type { CallerContext } from "../types.js";
 import type { FsContext, FsContextTable } from "./process-table.js";
 import { NO_TASK } from "./task-binding.js";
 
-type ProcRows = typeof import("../../proc/procfs-rows.js");
-type ProcRow = import("../../proc/procfs-rows.js").ProcRow;
+type ProcRows = typeof import("../../proc/directory/procfs-rows.js");
+type ProcRow = import("../../proc/directory/procfs-rows.js").ProcRow;
 
 const utf8Encoder = new TextEncoder();
 const EMPTY_BYTES = new Uint8Array(0);
@@ -44,7 +44,7 @@ export class ProcfsSource implements ProcfsHooks {
       this.directories.delete(root);
       return;
     }
-    this.rows ??= await import("../../proc/procfs-rows.js");
+    this.rows ??= await import("../../proc/directory/procfs-rows.js");
     this.directories.set(root, directory);
   }
 
