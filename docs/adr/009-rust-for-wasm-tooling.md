@@ -36,19 +36,21 @@ them regardless.
   profile. At launch, a binary whose bytes, revision and profile match its record is compiled
   directly, with no rewrite. Any other binary takes the runtime path, so packages prepared by an
   older revision are processed again instead of loading with stale instrumentation.
-- **Wasm build.** A `wasm32-unknown-unknown` build is compiled from source at `prepare`. No
-  generated `.wasm` is checked in. The runtime loads it lazily, and only for a binary that was not
+- **Wasm build.** A `wasm32-unknown-unknown` build of the same core. No generated `.wasm` is
+  checked in. The runtime loads it lazily, and only for a binary that was not
   prepared, so pay-for-use loading holds: a page that runs only prepared programs never fetches it.
 - **Memory.** Unlike the network module (ADR 005), the Wasm build needs a real
   `WebAssembly.Memory` large enough for an input binary and its output. That memory is not shared,
   has a fixed declared maximum, and the page ledger records it at that maximum
   ([shared memory](../shared-memory.md)). The benchmark gate measures it on WebKit.
 - **Builds by place.**
-  - A consumer's `prepare` builds only the Wasm form, with the toolchain ADR 005 already requires.
-  - The native binary is built in this repository's program build and CI. No consumer install runs
-    it.
-  - CI builds and tests both forms in one path-filtered Rust job. The Wasm form is not built a
-    second time in the Core job.
+  - The Wasm form follows ADR 005's split. Source preparation builds it with the pinned Rust
+    toolchain. CI builds it once, and prepared archives carry it with its checksum. A consumer
+    verifies it before installing and never runs Cargo.
+  - The native binary is built only in this repository's program build and CI. No consumer install
+    builds or runs it.
+  - CI builds and tests both forms in one path-filtered Rust job. The Core job does not build them
+    a second time.
 - **TypeScript stays at the edges.** The loader for the Wasm build, the prepared-hash check, the
   host imports and the process runner stay TypeScript.
 
