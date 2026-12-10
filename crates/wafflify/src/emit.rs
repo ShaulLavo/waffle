@@ -304,6 +304,9 @@ pub struct Emitted {
     pub layout: Vec<ValType>,
     pub sites: u32,
     pub checks: u32,
+    /// The function has more values than an outlined function may take as parameters
+    /// ([`outline::MAX_FUNCTION_VALUES`]), so none of its bodies is split or outlined.
+    pub wide: bool,
 }
 
 /// Labels the emitter can branch to.
@@ -802,6 +805,7 @@ pub fn function(
         layout,
         sites: ir.sites.len() as u32,
         checks,
+        wide: !outlinable,
     }))
 }
 
@@ -865,6 +869,10 @@ fn outline_body(
     let Some(measure) = first.measure.filter(|_| best.0 > budget) else {
         return Ok(best.1);
     };
+    debug_assert!(
+        measure.nests(ir, best.0),
+        "the measured arms don't nest in the emitted body"
+    );
     let mut target = budget;
     for _ in 0..OUTLINE_ATTEMPTS {
         let outline = outline::select(ir, frame, &measure, target);
@@ -1075,10 +1083,10 @@ impl Emitter<'_, '_> {
     /// Route blocks for an arm's targets, last target outermost, then the arm's check and the
     /// parameter reload.
     fn arm_prologue(&mut self, node: u32, arm: u32) -> Result<(), RuntimeError> {
+        self.mark(|measure, at| measure.arms[node as usize][arm as usize].0 = at);
         if !self.copy {
             return Ok(());
         }
-        self.mark(|measure, at| measure.arms[node as usize][arm as usize].0 = at);
         let data = &self.ir.nodes[node as usize];
         if data.kind == Kind::Loop && data.catch_target && !data.has_site {
             self.guard();

@@ -36,10 +36,11 @@
 //!   its last log entry and its last `suspend` call the same way. The oracle stops the run there.
 //!
 //! A transformed run whose own stack overflow is the mismatch, whether or not the reference
-//! overflowed, runs again with [`STACK_FACTOR`] times the stack, up to [`OVERFLOW_ROUNDS`] times.
-//! Frames the pass grew let a faithful run get further each time, until it reaches the
-//! reference's end; an overflow the pass caused stops where it did. A run that gets no further,
-//! or is still short after the last round, is a mismatch.
+//! overflowed, runs again with [`STACK_FACTOR`] times the stack; one that ran out of fuel short
+//! of the reference runs again with [`FUEL_FACTOR`] times the fuel. It runs again up to
+//! [`SHORT_ROUNDS`] times. Frames and calls the pass added let a faithful run get further each
+//! time, until it reaches the reference's end; an overflow or a loop the pass caused stops where
+//! it did. A run that gets no further, or is still short after the last round, is a mismatch.
 //!
 //! Whether or not the reference finished, a transformed run is a mismatch when it traps or overflows inside a function the
 //! pass generated (named with [`runtime::GENERATED_PREFIX`]), or ends in the program while the
@@ -80,9 +81,13 @@ pub const MAX_LOGS: usize = 4096;
 pub const MEMORY_EXPORT: &str = "memory";
 /// How many times a prefix comparison may move its stop to where the mirrored reference ends.
 const MIRROR_ROUNDS: usize = 3;
-/// How many times a run that overflowed short of an overflowing reference runs again, each time
-/// with [`STACK_FACTOR`] times the stack.
-const OVERFLOW_ROUNDS: u32 = 3;
+/// How many times a run that overflowed or ran out of fuel short of the reference runs again,
+/// each time with [`STACK_FACTOR`] times the stack or [`FUEL_FACTOR`] times the fuel.
+const SHORT_ROUNDS: u32 = 3;
+/// A transformed run that ran out of fuel runs again with this many times the fuel. Outlining
+/// every run of a body passes the frame's values in and out of each one, so a hot loop can take
+/// many times the reference's instructions.
+pub const FUEL_FACTOR: u64 = 4;
 
 /// FNV-1a's 64-bit offset basis and prime.
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
@@ -841,16 +846,22 @@ fn run_reference(engines: &Engines, module: &Module, plan: Plan) -> Outcome {
 /// Runs the transformed module, resuming every capture.
 pub fn transformed(engines: &Engines, wasm: &[u8], resume: Resume) -> Outcome {
     let module = Module::new(&engines.transformed, wasm).expect("transformed module");
-    run_transformed(engines, &module, resume, Plan::default())
+    run_transformed(engines, &module, resume, Plan::default(), TRANSFORMED_FUEL)
 }
 
-fn run_transformed(engines: &Engines, module: &Module, resume: Resume, plan: Plan) -> Outcome {
+fn run_transformed(
+    engines: &Engines,
+    module: &Module,
+    resume: Resume,
+    plan: Plan,
+    fuel: u64,
+) -> Outcome {
     let engine = &engines.transformed;
     let host = Host {
         plan,
         ..Host::default()
     };
-    let mut run = match Run::new(engine, module, host, TRANSFORMED_FUEL) {
+    let mut run = match Run::new(engine, module, host, fuel) {
         Ok(run) => run,
         Err(error) => return Outcome::failed(&error),
     };
@@ -1086,10 +1097,10 @@ fn mirrored_runs(
     plain: &Module,
     output: &Module,
     resume: Resume,
-    mut plan: Plan,
+    (mut plan, fuel): (Plan, u64),
 ) -> Runs {
     let grew = |outcome: &Outcome| outcome.chunk_growth.iter().any(|pages| *pages > 0);
-    let mut actual = run_transformed(engines, output, resume, plan.clone());
+    let mut actual = run_transformed(engines, output, resume, plan.clone(), fuel);
     let mut regrown = grew(&actual).then(|| mirrored_reference(engines, plain, &actual));
     for _ in 1..MIRROR_ROUNDS {
         let ends = regrown.as_ref().map(Outcome::stop);
@@ -1097,7 +1108,7 @@ fn mirrored_runs(
             break;
         };
         plan.stop = Some(end);
-        actual = run_transformed(engines, output, resume, plan.clone());
+        actual = run_transformed(engines, output, resume, plan.clone(), fuel);
         regrown = grew(&actual).then(|| mirrored_reference(engines, plain, &actual));
     }
     Runs { actual, regrown }
@@ -1129,40 +1140,69 @@ impl Comparer<'_> {
         })
     }
 
-    /// The runs with `stack` bytes of WebAssembly stack for the transformed module.
-    fn deeper(&self, resume: Resume, stack: usize) -> Runs {
+    /// The runs with `budget`'s WebAssembly stack and fuel for the transformed module.
+    fn retried(&self, resume: Resume, budget: Budget) -> Runs {
         let engines = Engines {
             reference: self.engines.reference.clone(),
-            transformed: configured(stack),
+            transformed: configured(budget.stack),
         };
         let output = Module::new(&engines.transformed, self.output).expect("transformed module");
-        mirrored_runs(&engines, &self.plain, &output, resume, self.plan.clone())
+        let plan = (self.plan.clone(), budget.fuel);
+        mirrored_runs(&engines, &self.plain, &output, resume, plan)
     }
 
     /// Runs the module, and judges the runs. When the run overflowed into a mismatch, whether
-    /// or not the reference overflowed too, it runs again with [`STACK_FACTOR`] times the stack,
-    /// up to [`OVERFLOW_ROUNDS`] times. Frames the pass grew let a faithful run get further each
-    /// time, until it reaches the reference's end. A recursion the pass added overflows where it
-    /// did before, and that overflow stands as the mismatch.
+    /// or not the reference overflowed too, it runs again with [`STACK_FACTOR`] times the stack;
+    /// when it ran out of fuel into one, with [`FUEL_FACTOR`] times the fuel; up to
+    /// [`SHORT_ROUNDS`] times. Frames and calls the pass added let a faithful run get further
+    /// each time, until it reaches the reference's end. A recursion or a loop the pass added
+    /// stops where it did before, and that end stands as the mismatch.
     fn judged(&self, output: &Module, resume: Resume) -> (Runs, Option<Reason>) {
-        let mut runs = mirrored_runs(self.engines, &self.plain, output, resume, self.plan.clone());
+        let plan = (self.plan.clone(), TRANSFORMED_FUEL);
+        let mut runs = mirrored_runs(self.engines, &self.plain, output, resume, plan);
         let mut reason = self.reason(&runs);
-        let mut stack = TRANSFORMED_STACK;
-        for _ in 0..OVERFLOW_ROUNDS {
-            let Some(short) = overflowed_short(&runs, reason.as_ref()) else {
+        let mut budget = Budget {
+            stack: TRANSFORMED_STACK,
+            fuel: TRANSFORMED_FUEL,
+        };
+        for _ in 0..SHORT_ROUNDS {
+            let Some((short, grown)) = budget.grown(&runs, reason.as_ref()) else {
                 break;
             };
-            stack *= STACK_FACTOR;
-            let deeper = on_stack(stack, || self.deeper(resume, stack));
-            let deeper_reason = self.reason(&deeper);
-            let stuck = overflowed_short(&deeper, deeper_reason.as_ref())
-                .is_some_and(|actual| !further(actual, short));
+            let retried = on_stack(grown.stack, || self.retried(resume, grown));
+            let retried_reason = self.reason(&retried);
+            let stuck = grown
+                .grown(&retried, retried_reason.as_ref())
+                .is_some_and(|(actual, _)| !further(actual, short));
             if stuck {
                 break;
             }
-            (runs, reason) = (deeper, deeper_reason);
+            (runs, reason, budget) = (retried, retried_reason, grown);
         }
         (runs, reason)
+    }
+}
+
+/// The WebAssembly stack and fuel a transformed run gets.
+#[derive(Clone, Copy)]
+struct Budget {
+    stack: usize,
+    fuel: u64,
+}
+
+impl Budget {
+    /// Where a run stopped when its own stack overflow or its running out of fuel is the
+    /// mismatch, and the larger budget that may take a faithful run further.
+    fn grown(self, runs: &Runs, reason: Option<&Reason>) -> Option<(Stop, Budget)> {
+        if let Some(short) = overflowed_short(runs, reason) {
+            let stack = self.stack * STACK_FACTOR;
+            return Some((short, Budget { stack, ..self }));
+        }
+        if reason.is_none() || runs.actual.end != End::OutOfFuel {
+            return None;
+        }
+        let fuel = self.fuel * FUEL_FACTOR;
+        Some((runs.actual.stop(), Budget { fuel, ..self }))
     }
 }
 
@@ -1336,6 +1376,7 @@ pub fn assert_bodies_fit(input: &[u8], output: &wafflify::Transformed) {
         .collect();
     assert!(over.is_empty(), "rewind bodies over the cutoff: {over:?}");
     assert_eq!(stats.rewind_bodies_over_cutoff, 0);
+    assert_eq!(stats.cutoff_breaches, 0);
     let inputs = body_sizes(input);
     let outputs = body_sizes(&output.bytes);
     let [_, _, outlined] = ranges(stats);

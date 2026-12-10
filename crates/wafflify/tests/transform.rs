@@ -972,6 +972,29 @@ fn resume_bodies_over_the_threshold_are_outlined_under_the_cutoff() {
     }
 }
 
+/// A normal body whose runs sit seven constructs deep is outlined on its own, with whole rewind
+/// copies. Selection reads each construct's arms by their offsets in the measured body, which
+/// debug builds check nest inside the construct; the program still forks and resumes the same
+/// way.
+#[test]
+fn normal_bodies_are_outlined_deep_inside_their_constructs() {
+    let input = deep_sites(2600);
+    let options = TransformOptions {
+        split_copies_above: u32::MAX,
+        outline_above: 20_000,
+        ..TransformOptions::default()
+    };
+    let outlined = transform(&input, &options).expect("transform");
+    assert_eq!(outlined.stats.split_copies, 0);
+    assert!(outlined.stats.normal_outlined_functions > 1);
+    assert!(outlined.stats.largest_normal_body_bytes <= 20_000);
+    let engines = oracle::engine();
+    let expected = oracle::reference(&engines, &input);
+    let comparison = oracle::compare(&engines, &input, &outlined.bytes, &expected)
+        .unwrap_or_else(|mismatch| panic!("{mismatch:?}"));
+    assert_eq!(comparison, oracle::Comparison::Matched { forks: 5 });
+}
+
 /// A small input whose normal body and restore prologue both grow over the cutoff: each site's
 /// capture saves, and each restore pops, a different set of locals. The normal body is outlined
 /// and the prologue's restores move into restore functions, so no body crosses the cutoff, and
@@ -1004,4 +1027,159 @@ fn normal_bodies_and_prologues_over_the_threshold_are_outlined() {
     let comparison = oracle::compare(&engines, &input, &outlined.bytes, &expected)
         .unwrap_or_else(|mismatch| panic!("{mismatch:?}"));
     assert_eq!(comparison, oracle::Comparison::Matched { forks: 4 });
+}
+
+/// `count` statements from `first` on that add to `$acc` and, every third one, to parameter 0,
+/// with a fork every 1,500.
+fn filler(first: u32, count: u32) -> String {
+    let mut body = String::new();
+    for statement in first..first + count {
+        if statement % 1500 == 700 {
+            body.push_str("(drop (call $fork))\n");
+        } else if statement % 3 == 0 {
+            body.push_str("(local.set 0 (i32.add (local.get 0) (i32.const 1)))\n");
+        } else {
+            body.push_str(&format!(
+                "(local.set $acc (i32.add (local.get $acc) (i32.const {statement})))\n"
+            ));
+        }
+    }
+    body
+}
+
+/// A function over the thresholds below whose `try_table` writes `$x` and then calls a function
+/// that throws to the handler, which reads `$x` after the throw. Every run around the
+/// `try_table` writes parameter 0, which is read at the end.
+fn throw_after_a_write() -> Vec<u8> {
+    let before = filler(0, 2000);
+    let try_head = filler(2000, 3000);
+    let try_tail = filler(5000, 3000);
+    let after = filler(8000, 2000);
+    program(&format!(
+        r#"(tag $boom)
+          (func $thrower (param i32) (if (local.get 0) (then (throw $boom))))
+          (func $work (param $p i32) (param $n i32) (result i32) (local $x i32) (local $acc i32)
+            {before}
+            (block $caught
+              (try_table (catch_all $caught)
+                {try_head}
+                (local.set $x (i32.add (local.get $n) (i32.const 40)))
+                (call $thrower (local.get $n))
+                (local.set $x (i32.const 0))
+                {try_tail}))
+            (call $log (local.get $x))
+            {after}
+            (call $log (local.get $p))
+            (local.get $acc))
+          (func (export "_start") (call $log (call $work (i32.const 3) (i32.const 1))))"#
+    ))
+}
+
+/// A throw out of an outlined run would leave its writes in the outlined function's frame, so no
+/// run inside a `try_table` body is outlined: the handler still reads what the body wrote before
+/// the throw, on the normal path and on the resume path.
+#[test]
+fn a_throw_to_a_handler_keeps_the_writes_before_it() {
+    let input = throw_after_a_write();
+    let engines = oracle::engine();
+    let expected = oracle::reference(&engines, &input);
+    let End::Returned(_) = &expected.end else {
+        panic!("{:?}", expected.end);
+    };
+    assert!(
+        expected.logs.contains(&"i32 41".to_string()),
+        "{:?}",
+        expected.logs
+    );
+    let normal = TransformOptions {
+        outline_above: 50_000,
+        ..TransformOptions::default()
+    };
+    let resume = TransformOptions {
+        split_copies_above: 0,
+        outline_above: 20_000,
+        ..TransformOptions::default()
+    };
+    for options in [normal, resume] {
+        let output = transform(&input, &options).expect("transform");
+        assert!(output.stats.outlined_functions + output.stats.normal_outlined_functions > 0);
+        assert_bodies_fit(&input, &output);
+        let comparison = oracle::compare(&engines, &input, &output.bytes, &expected)
+            .unwrap_or_else(|mismatch| panic!("{options:?}: {mismatch:?}"));
+        assert_eq!(comparison, oracle::Comparison::Matched { forks: 5 });
+    }
+}
+
+/// Outlined runs that write a parameter return it to the caller, which reads it between them
+/// and after them, on the normal path and on the resume path.
+#[test]
+fn an_outlined_run_writes_a_parameter() {
+    let first = filler(0, 6000);
+    let second = filler(6000, 6000);
+    let input = program(&format!(
+        r#"(func $work (param $p i32) (result i32) (local $acc i32)
+            {first}
+            (call $log (local.get $p))
+            {second}
+            (call $log (local.get $p))
+            (local.get $acc))
+          (func (export "_start") (call $log (call $work (i32.const 3))))"#
+    ));
+    let engines = oracle::engine();
+    let expected = oracle::reference(&engines, &input);
+    let normal = TransformOptions {
+        outline_above: 20_000,
+        ..TransformOptions::default()
+    };
+    let resume = TransformOptions {
+        split_copies_above: 0,
+        ..normal
+    };
+    for options in [normal, resume] {
+        let output = transform(&input, &options).expect("transform");
+        assert!(output.stats.normal_outlined_functions > 0);
+        assert_bodies_fit(&input, &output);
+        let comparison = oracle::compare(&engines, &input, &output.bytes, &expected)
+            .unwrap_or_else(|mismatch| panic!("{options:?}: {mismatch:?}"));
+        assert_eq!(comparison, oracle::Comparison::Matched { forks: 8 });
+    }
+}
+
+/// A body the pass can't bring under the cutoff breaks its rules, and the stats count it: here
+/// the resume body of a function whose sites all sit in one `try_table` over the cutoff. A
+/// function with more than 1,000 values is neither split nor outlined, so its bodies over the
+/// cutoff are counted apart, as exempt.
+#[test]
+fn bodies_left_over_the_cutoff_are_counted() {
+    let shielded = filler(0, 15_000);
+    let input = program(&format!(
+        r#"(func $work (param $p i32) (result i32) (local $acc i32)
+            (block $caught (try_table (catch_all $caught) {shielded}))
+            (local.get $acc))
+          (func (export "_start") (call $log (call $work (i32.const 3))))"#
+    ));
+    let output = transform(&input, &TransformOptions::default()).expect("transform");
+    assert_eq!(output.stats.split_copies, 1);
+    assert!(output.stats.rewind_bodies_over_cutoff > 0);
+    assert_eq!(
+        output.stats.cutoff_breaches,
+        output.stats.rewind_bodies_over_cutoff
+    );
+    assert_eq!(output.stats.wide_bodies_over_cutoff, 0);
+    let locals = " (local i32)".repeat(1000);
+    let body = filler(0, 15_000);
+    let wide = program(&format!(
+        r#"(func $work (param $p i32) (result i32) (local $acc i32){locals}
+            {body}
+            (local.get $acc))
+          (func (export "_start") (call $log (call $work (i32.const 3))))"#
+    ));
+    let output = transform(&wide, &TransformOptions::default()).expect("transform");
+    assert_eq!(output.stats.split_copies, 0);
+    assert_eq!(output.stats.normal_outlined_functions, 0);
+    assert_eq!(
+        output.stats.wide_bodies_over_cutoff, 2,
+        "the normal body and the copy"
+    );
+    assert_eq!(output.stats.cutoff_breaches, 0);
 }

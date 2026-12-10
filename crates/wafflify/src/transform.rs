@@ -223,6 +223,12 @@ pub struct TransformStats {
     pub largest_normal_body_bytes: usize,
     pub normal_bodies_over_cutoff: u32,
     pub input_bodies_over_cutoff: u32,
+    /// Bodies over the cutoff that the rules allow none to be: one on the rewind path, a
+    /// function outlined from a normal body, or a normal body whose input body was under it.
+    pub cutoff_breaches: u32,
+    /// Bodies over the cutoff in functions with more than 1,000 values (the most an engine
+    /// accepts as a function's parameters), which are neither split nor outlined.
+    pub wide_bodies_over_cutoff: u32,
 }
 
 pub struct Transformed {
@@ -377,9 +383,9 @@ type Typed<B> = (u32, B);
 /// every normal body, which may call them.
 #[derive(Default)]
 struct Pending {
-    /// Every defined function's body, by position, and its group of normal-path outlined
-    /// functions.
-    normal: Vec<(emit::Patched, Option<usize>)>,
+    /// Every defined function's body, by position, its group of normal-path outlined functions,
+    /// and whether the body may be over the optimizing tier's cutoff.
+    normal: Vec<(emit::Patched, Option<usize>, Allowance)>,
     /// Each prologue's slot in the copies, the prologue, and its function's rewind-path group.
     prologues: Vec<(usize, emit::Prologue, Option<usize>)>,
     /// Each resume body's function, type and body, and its function's rewind-path group.
@@ -392,6 +398,43 @@ struct Pending {
 /// A function's outlined functions on one path: the function, the first one's number, and the
 /// functions in number order.
 type Group = (u32, u32, Vec<Typed<emit::Patched>>);
+
+/// Which of a function's bodies may be over [`OPTIMIZING_TIER_MAX_BODY_BYTES`]. Any other body
+/// over it breaks the cutoff rules: no body on the rewind path and no outlined function is over
+/// it, and no normal body crosses it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Allowance {
+    /// None of them.
+    None,
+    /// The normal body, whose input body was already over the cutoff.
+    Input,
+    /// All of them: the function has more values than
+    /// [`outline::MAX_FUNCTION_VALUES`](crate::outline::MAX_FUNCTION_VALUES), too many to pass
+    /// to a function the pass outlines, so it is neither split nor outlined.
+    Wide,
+}
+
+impl Allowance {
+    /// A normal body's allowance, from its input body's size and its function's width.
+    fn normal(input_bytes: usize, wide: bool) -> Allowance {
+        if wide {
+            return Allowance::Wide;
+        }
+        if over_cutoff(input_bytes) {
+            return Allowance::Input;
+        }
+        Allowance::None
+    }
+
+    /// Counts a body over the cutoff on `path` as exempt or as a breach.
+    fn count(self, stats: &mut TransformStats, path: usize) {
+        match (self, path) {
+            (Allowance::Wide, _) => stats.wide_bodies_over_cutoff += 1,
+            (Allowance::Input, NORMAL) => {}
+            _ => stats.cutoff_breaches += 1,
+        }
+    }
+}
 
 /// [`Pending::groups`] by path.
 const REWIND: usize = 0;
@@ -450,7 +493,10 @@ fn emit_code(
                 function,
                 &module.types,
             )?;
-            pending.normal.push((reencoded(remap, &body)?, None));
+            let allowance = Allowance::normal(input_bytes, false);
+            pending
+                .normal
+                .push((reencoded(remap, &body)?, None, allowance));
             continue;
         }
         let (ir, returned) = ir::build(
@@ -472,8 +518,13 @@ fn emit_code(
         };
         let ty = module.function_types[function as usize];
         let Some(mut emitted) = emitted else {
-            pending.normal.push((reencoded(remap, &body)?, None));
-            copy_bodies.push((ty, unreachable_body()));
+            let allowance = Allowance::normal(input_bytes, false);
+            pending
+                .normal
+                .push((reencoded(remap, &body)?, None, allowance));
+            let copy = unreachable_body();
+            measure_rewind_body(&mut stats, copy.len(), Allowance::None);
+            copy_bodies.push((ty, copy));
             continue;
         };
         let mut outlined = Vec::new();
@@ -490,6 +541,8 @@ fn emit_code(
                 stats.copy_body_bytes += copy.byte_len();
                 stats.branch_hints += hints.len() as u32;
                 copy_hints.push((copies.base + copies.ordinal[&function], hints));
+                let allowance = Allowance::normal(0, emitted.wide);
+                measure_rewind_body(&mut stats, copy.byte_len(), allowance);
                 copy_bodies.push((ty, copy.into_raw_body()));
             }
             Rewind::Split(split) => {
@@ -522,7 +575,10 @@ fn emit_code(
         let normal_hints = core::mem::take(&mut emitted.function.hints);
         stats.branch_hints += normal_hints.len() as u32;
         hints.function_hints(remap.function(function), normal_hints);
-        pending.normal.push((emitted.function, normal_group));
+        let allowance = Allowance::normal(input_bytes, emitted.wide);
+        pending
+            .normal
+            .push((emitted.function, normal_group, allowance));
     }
     // Every layout exists by now, so the resume bodies' indices are known.
     let resume_base = shared.after_layouts();
@@ -601,15 +657,16 @@ fn place(
         }
     }
     let first_of = |path: usize, group: Option<usize>| group.map_or(0, |group| first[path][group]);
-    for (normal, group) in pending.normal {
+    for (normal, group, allowance) in pending.normal {
         let bytes = normal.finish(first_of(NORMAL, group));
         stats.transformed_body_bytes += bytes.len();
-        measure_normal_body(stats, bytes.len());
+        measure_normal_body(stats, bytes.len(), allowance);
         section.raw(&bytes);
     }
     for (resume, (slot, prologue, group)) in (resume_base..).zip(pending.prologues) {
         let bytes = prologue.finish(resume, first_of(REWIND, group));
         stats.copy_body_bytes += bytes.len();
+        measure_rewind_body(stats, bytes.len(), Allowance::None);
         copy_bodies[slot].1 = bytes;
     }
     let mut placed = Placed {
@@ -620,7 +677,7 @@ fn place(
     for (index, (function, (ty, body), group)) in (resume_base..).zip(pending.resumes) {
         stats.resume_bytes += body.body.byte_len();
         let bytes = finish(body, (index, first_of(REWIND, group)), copy_hints, stats);
-        measure_rewind_body(stats, bytes.len());
+        measure_rewind_body(stats, bytes.len(), Allowance::None);
         placed.bodies.push((ty, bytes));
         placed.resumed.push(function);
     }
@@ -645,12 +702,12 @@ fn place_outlined(stats: &mut TransformStats, path: usize, bytes: usize) {
     if path == REWIND {
         stats.outlined_functions += 1;
         stats.outlined_bytes += bytes;
-        measure_rewind_body(stats, bytes);
+        measure_rewind_body(stats, bytes, Allowance::None);
         return;
     }
     stats.normal_outlined_functions += 1;
     stats.normal_outlined_bytes += bytes;
-    measure_normal_body(stats, bytes);
+    measure_normal_body(stats, bytes, Allowance::None);
 }
 
 /// A resume body or outlined function at `index`, with its calls of its function's outlined
@@ -672,16 +729,20 @@ fn over_cutoff(bytes: usize) -> bool {
 }
 
 /// Records one normal-path body's size against the optimizing tier's cutoff.
-fn measure_normal_body(stats: &mut TransformStats, bytes: usize) {
+fn measure_normal_body(stats: &mut TransformStats, bytes: usize, allowance: Allowance) {
     stats.largest_normal_body_bytes = stats.largest_normal_body_bytes.max(bytes);
-    stats.normal_bodies_over_cutoff += u32::from(over_cutoff(bytes));
+    if over_cutoff(bytes) {
+        stats.normal_bodies_over_cutoff += 1;
+        allowance.count(stats, NORMAL);
+    }
 }
 
 /// Records one rewind-path body's size against the optimizing tier's cutoff.
-fn measure_rewind_body(stats: &mut TransformStats, bytes: usize) {
+fn measure_rewind_body(stats: &mut TransformStats, bytes: usize, allowance: Allowance) {
     stats.largest_rewind_body_bytes = stats.largest_rewind_body_bytes.max(bytes);
-    if bytes > OPTIMIZING_TIER_MAX_BODY_BYTES as usize {
+    if over_cutoff(bytes) {
         stats.rewind_bodies_over_cutoff += 1;
+        allowance.count(stats, REWIND);
     }
 }
 
@@ -745,9 +806,7 @@ fn generate(
     let (root_input, root_output, root_copy) = root;
     let copy_count = copies.len();
     for (ty, body) in copies {
-        let bytes = generated.push_encoded(ty, body);
-        stats.copy_bytes += bytes;
-        measure_rewind_body(stats, bytes);
+        stats.copy_bytes += generated.push_encoded(ty, body);
     }
     let (params, results) = ir::callee_signature(module, module::Callee::Direct(root_input));
     let root_type = module.function_types[root_input as usize];
@@ -1299,7 +1358,7 @@ impl Writer<'_, '_> {
             }
         }
         for layout in 0..self.shared.layouts.len() as u32 {
-            let save = fixed.layouts + 2 * layout;
+            let save = fixed.layout_helper(layout);
             functions.push((save, format!("{}{layout}", runtime::SAVE_HELPER_PREFIX)));
             functions.push((
                 save + 1,

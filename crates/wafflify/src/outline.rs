@@ -35,6 +35,13 @@ const BYTES_PER_VALUE: usize = 3;
 const REGION_BYTES: usize = 256;
 /// Exit paths a region function is budgeted for.
 const BUDGETED_EXITS: usize = 4;
+/// Encoded bytes a region's call takes in its caller besides the values it passes and takes
+/// back, and per exit it dispatches.
+const CALL_BYTES: usize = 32;
+const BYTES_PER_EXIT: usize = 4;
+/// How many nested constructs selection shrinks through before it packs the arm it is in, so
+/// deeply nested input can't exhaust the native stack.
+const MAX_FIT_DEPTH: u32 = 64;
 /// Encoded bytes a region function adds per site inside it, routing into it again.
 const BYTES_PER_SITE: usize = 4;
 
@@ -98,7 +105,8 @@ impl Outline {
     }
 }
 
-/// Byte offsets the plain resume body recorded: each item's start, and each arm's start and end.
+/// Byte offsets the plain normal or resume body recorded: each item's start, and each arm's start
+/// and end.
 pub struct Measure {
     pub items: Vec<Vec<Vec<u32>>>,
     pub arms: Vec<Vec<(u32, u32)>>,
@@ -138,6 +146,38 @@ impl Measure {
         let (start, end) = self.arms[node][arm];
         end.saturating_sub(start) as usize
     }
+
+    /// Whether the offsets describe one body of `len` bytes: each arm runs forward, inside the
+    /// body, after the arm before it, and inside its construct's item in the parent arm.
+    pub fn nests(&self, ir: &FunctionIr<'_>, len: usize) -> bool {
+        ir.nodes.iter().enumerate().all(|(node, data)| {
+            let arms = &self.arms[node];
+            let ordered = arms.windows(2).all(|pair| pair[0].1 <= pair[1].0);
+            let forward = arms
+                .iter()
+                .all(|&(start, end)| start <= end && end as usize <= len);
+            let Some((parent, arm)) = data.parent else {
+                return ordered && forward;
+            };
+            let starts = &self.items[parent as usize][arm as usize];
+            let Some(position) = ir.nodes[parent as usize].arms[arm as usize]
+                .items
+                .iter()
+                .position(|item| *item == Item::Node(node as u32))
+            else {
+                return false;
+            };
+            let begin = starts[position];
+            let finish = starts
+                .get(position + 1)
+                .copied()
+                .unwrap_or(self.arms[parent as usize][arm as usize].1);
+            let inside = arms
+                .iter()
+                .all(|&(start, end)| begin <= start && end <= finish);
+            ordered && forward && inside
+        })
+    }
 }
 
 /// What selection needs besides the IR.
@@ -162,17 +202,27 @@ pub fn select(ir: &FunctionIr<'_>, frame: &Frame<'_>, measure: &Measure, budget:
             }
         }
     }
+    // A region inside a `try_table` body can't be cut out: an exception it throws would unwind
+    // into the handler without handing back the locals it wrote.
+    let mut shielded = vec![false; ir.nodes.len()];
+    for (node, data) in ir.nodes.iter().enumerate() {
+        let parent = data
+            .parent
+            .is_some_and(|(parent, _)| shielded[parent as usize]);
+        shielded[node] = parent || data.kind == Kind::TryTable;
+    }
     let mut selector = Selector {
         ir,
         frame,
         measure,
         position,
+        shielded,
         region_items: 0,
         outline: Outline::default(),
     };
     selector.region_items = selector.region_budget(budget);
     if frame.values <= MAX_FUNCTION_VALUES {
-        selector.fit_arm(0, 0, budget);
+        selector.fit_arm(0, 0, budget, 0);
     }
     selector.outline
 }
@@ -183,6 +233,8 @@ struct Selector<'s, 'a> {
     measure: &'s Measure,
     /// Per node: its item index in its parent arm.
     position: Vec<u32>,
+    /// Per node: it is a `try_table` or inside one, so no region is cut from its arms.
+    shielded: Vec<bool>,
     /// The most bytes of items one region function holds.
     region_items: usize,
     outline: Outline,
@@ -200,7 +252,7 @@ impl Selector<'_, '_> {
     fn stub_bytes(&self, region: &Region) -> usize {
         let values = self.frame.values * 2 * BYTES_PER_VALUE;
         let returns = self.frame.returns * 2 * BYTES_PER_VALUE;
-        values + returns + 32 + 4 * region.exits.len()
+        values + returns + CALL_BYTES + BYTES_PER_EXIT * region.exits.len()
     }
 
     fn node_size(&self, node: u32) -> usize {
@@ -212,7 +264,7 @@ impl Selector<'_, '_> {
     }
 
     /// Shrinks a construct to about `budget` bytes, giving each arm its share by size.
-    fn fit_node(&mut self, node: u32, budget: usize) -> usize {
+    fn fit_node(&mut self, node: u32, budget: usize, depth: u32) -> usize {
         let size = self.node_size(node);
         if size <= budget {
             return size;
@@ -226,17 +278,17 @@ impl Selector<'_, '_> {
         let room = budget.saturating_sub(fitted);
         for (arm, arm_size) in (0..).zip(sizes) {
             let share = (room as u128 * arm_size as u128 / total.max(1) as u128) as usize;
-            fitted += self.fit_arm(node, arm, share.max(1));
+            fitted += self.fit_arm(node, arm, share.max(1), depth);
         }
         fitted
     }
 
-    /// Shrinks an arm to about `budget` bytes: first each construct too large for a region,
-    /// then by packing its items into regions.
-    fn fit_arm(&mut self, node: u32, arm: u32, budget: usize) -> usize {
+    /// Shrinks an arm to about `budget` bytes: first each construct too large for a region
+    /// (`depth` constructs deep at most), then by packing its items into regions.
+    fn fit_arm(&mut self, node: u32, arm: u32, budget: usize, depth: u32) -> usize {
         let (n, a) = (node as usize, arm as usize);
         let total = self.measure.arm(n, a);
-        if total <= budget {
+        if total <= budget || self.shielded[n] {
             return total;
         }
         let items = &self.ir.nodes[n].arms[a].items;
@@ -246,8 +298,9 @@ impl Selector<'_, '_> {
         let overhead = total.saturating_sub(sizes.iter().sum());
         let region_items = self.region_items;
         for (item, size) in sizes.iter_mut().enumerate() {
-            if let (Item::Node(child), true) = (items[item], *size > region_items) {
-                *size = self.fit_node(child, region_items);
+            let deep = depth >= MAX_FIT_DEPTH;
+            if let (Item::Node(child), true, false) = (items[item], *size > region_items, deep) {
+                *size = self.fit_node(child, region_items, depth + 1);
             }
         }
         let shrunk = overhead + sizes.iter().sum::<usize>();
