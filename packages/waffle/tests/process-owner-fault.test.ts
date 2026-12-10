@@ -17,6 +17,7 @@ import {
 import { START_DIAGNOSTIC_WORDS } from "../proc/start-diagnostic.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { readOutcome } from "../proc/outcome.js";
+import { OwnerControlType, OwnerPageType } from "../proc/owner/message-types.js";
 import { encodeOwnerRequest } from "../proc/owner/request-codec.js";
 import type { OwnerControlMessage, OwnerPageMessage } from "../proc/owner/service.js";
 import type { OwnerSpawnStep } from "../proc/owner/spawn.js";
@@ -1688,5 +1689,30 @@ test("a retired started command keeps its request area charged until its join dr
     expect(baseline).toBeGreaterThan(0);
   } finally {
     host.dispose();
+  }
+});
+
+test("an owner confirm reply reports an auto-reap only for the literal true", async () => {
+  for (const [autoReaped, expected] of [
+    [true, true],
+    [false, false],
+    [1, false],
+    ["true", false],
+  ] as const) {
+    const worker = new InProcessOwnerWorker();
+    const post = worker.postMessage.bind(worker);
+    worker.postMessage = (message: OwnerControlMessage) => {
+      if (message.type !== OwnerControlType.CONFIRM_PROCESS) return post(message);
+      // A reply that skipped the owner's typing: the page must not trust its autoReaped.
+      const data = { ...message, type: OwnerPageType.PROCESS_CONFIRMED, job: 0, autoReaped };
+      queueMicrotask(() => worker.onmessage?.({ data } as MessageEvent));
+    };
+    const { host, key } = registeredRootHost(() => worker as unknown as Worker);
+    try {
+      const confirmed = await settles(host.confirmProcess(key, 1, 2), "the owner's confirm reply");
+      expect(confirmed.autoReaped).toBe(expected);
+    } finally {
+      host.dispose();
+    }
   }
 });

@@ -194,9 +194,9 @@ export function createProgramDefinitions({
         module: sourceModule(source, program.onLoad),
       });
     }
-    // oxlint-disable-next-line typescript/no-unnecessary-boolean-literal-compare -- Validates untyped runtime input: only the literal `true` passes, not any truthy value.
-    if (program.cooperative !== true)
-      throw new TypeError("Compiled modules require cooperative: true");
+    // Untyped runtime input: only the literal `true` grants cooperative trust.
+    const cooperative: unknown = program.cooperative;
+    if (cooperative !== true) throw new TypeError("Compiled modules require cooperative: true");
     if (!(module instanceof WebAssembly.Module) && typeof module !== "function")
       throw new TypeError("Program module must provide a compiled WebAssembly.Module");
     return Object.freeze({ adapter: program.adapter, execution, interruptible: false, module });

@@ -1569,7 +1569,9 @@ export class ProcessOwnerHost {
     const pending = this.pendingConfirms.get(message.id);
     if (!pending) return;
     this.pendingConfirms.delete(message.id);
-    pending.resolve({ pid: message.pid, job: message.job, autoReaped: message.autoReaped });
+    // The owner Worker's reply is unchecked: only the literal `true` means it reaped the child.
+    const autoReaped: unknown = message.autoReaped;
+    pending.resolve({ pid: message.pid, job: message.job, autoReaped: autoReaped === true });
   }
 
   private settleExecCommit(
