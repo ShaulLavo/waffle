@@ -1576,7 +1576,11 @@ const LICENSE_TAG = /@license\b[ \t]*([^\r\n]*)/g;
  * text, such as `@license React v17.0.2`, is a notice.
  */
 export function licenseMarkers(path: string, text: string): string[] {
-  return scriptComments(path, text).flatMap((comment) => {
+  return commentMarkers(path, scriptComments(path, text));
+}
+
+function commentMarkers(path: string, comments: readonly string[]): string[] {
+  return comments.flatMap((comment) => {
     const declared = Array.from(comment.matchAll(SPDX_TAG), (match) => {
       const value = match[1]!.trim();
       const expression = spdxExpression(value);
@@ -1596,32 +1600,167 @@ export interface EmbeddedLicenseMarker {
 }
 
 /**
+ * A file a package ships under a script extension that is a template, not a script, so it does
+ * not parse until its placeholders are filled: its SHA-256 at the exact bytes it was reviewed at,
+ * and the placeholders to fill with `null` before the normal parse. Pinned in the
+ * `scriptTemplates` list of the package's `package-artifacts.json`.
+ */
+export interface ScriptTemplate {
+  readonly sha256: string;
+  readonly placeholders: readonly string[];
+}
+
+/** Script templates by packed path. */
+export type ScriptTemplates = ReadonlyMap<string, ScriptTemplate>;
+
+const NO_SCRIPT_TEMPLATES: ScriptTemplates = new Map();
+const SHA256_HEX = /^[0-9a-f]{64}$/;
+/** A `{{NAME}}` placeholder: no comment delimiter, quote or line terminator can occur in it. */
+const TEMPLATE_PLACEHOLDER = /^\{\{[A-Z][A-Z0-9_]*\}\}$/;
+/** The only replacement: a literal that opens or closes no comment, string or line. */
+const TEMPLATE_REPLACEMENT = "null";
+/** A second fill that differs from `null` inside a comment and parses wherever `null` does. */
+const TEMPLATE_PROBE = "undefined";
+
+/**
+ * A normalized relative packed path to a script-named file outside `node_modules`, which the
+ * marker scan skips.
+ */
+function isTemplatePath(path: unknown): path is string {
+  if (typeof path !== "string") return false;
+  const relativePath =
+    posix.normalize(path) === path && !posix.isAbsolute(path) && !path.startsWith("../");
+  return relativePath && SCRIPT_FILE.test(path) && !path.split("/").includes("node_modules");
+}
+
+/** Exactly `{ placeholder, replacement }`, with a `{{NAME}}` placeholder and `null`. */
+function isTemplateSubstitution(item: unknown): item is { placeholder: string } {
+  return (
+    isRecord(item) &&
+    Object.keys(item).length === 2 &&
+    typeof item.placeholder === "string" &&
+    TEMPLATE_PLACEHOLDER.test(item.placeholder) &&
+    item.replacement === TEMPLATE_REPLACEMENT
+  );
+}
+
+/** Exactly `{ path, sha256, substitutions }`, with at least one substitution. */
+function isScriptTemplatePin(
+  item: unknown,
+): item is { path: string; sha256: string; substitutions: { placeholder: string }[] } {
+  if (!isRecord(item) || Object.keys(item).length !== 3) return false;
+  const { path, sha256: digest, substitutions } = item;
+  if (!isTemplatePath(path) || typeof digest !== "string" || !SHA256_HEX.test(digest)) return false;
+  return (
+    Array.isArray(substitutions) &&
+    substitutions.length > 0 &&
+    substitutions.every(isTemplateSubstitution)
+  );
+}
+
+/** The `scriptTemplates` pins in `package-artifacts.json` under `sourceRoot`, if any. */
+export function readScriptTemplates(sourceRoot: string, packageName: string): ScriptTemplates {
+  const recipe = readJsonIfExists(resolve(sourceRoot, "package-artifacts.json"));
+  const list = recipe?.scriptTemplates;
+  if (list === undefined) return NO_SCRIPT_TEMPLATES;
+  assert.ok(Array.isArray(list), `${packageName}: scriptTemplates must be a list`);
+  const templates = new Map<string, ScriptTemplate>();
+  for (const item of list) {
+    assert.ok(
+      isScriptTemplatePin(item),
+      `${packageName}: invalid scriptTemplates entry ${JSON.stringify(item)}`,
+    );
+    assert.ok(!templates.has(item.path), `${packageName}: duplicate script template ${item.path}`);
+    const placeholders = item.substitutions.map((substitution) => substitution.placeholder);
+    assert.equal(
+      new Set(placeholders).size,
+      placeholders.length,
+      `${packageName}: duplicate placeholder in script template ${item.path}`,
+    );
+    templates.set(item.path, { sha256: item.sha256, placeholders });
+  }
+  return templates;
+}
+
+/**
  * The licence markers in every script a package ships. A bundle or an upstream file can carry
  * code copied from a project its manifest never names, such as isomorphic-git's copy of ZenFS's
- * `path.join`; the markers are what such code keeps.
+ * `path.join`; the markers are what such code keeps. A pinned script template is read only while
+ * its bytes match the pin, with each placeholder filled, through the same parse as every other
+ * script. A pin whose file the package does not ship is refused.
  */
-export function embeddedLicenseMarkers(packedRoot: string, rel = ""): EmbeddedLicenseMarker[] {
+export function embeddedLicenseMarkers(
+  packedRoot: string,
+  templates: ScriptTemplates = NO_SCRIPT_TEMPLATES,
+): EmbeddedLicenseMarker[] {
+  const missing = Array.from(templates.keys()).filter(
+    (path) => lstatIfExists(resolve(packedRoot, path))?.isFile() !== true,
+  );
+  const listed = missing.join(", ");
+  assert.equal(missing.length, 0, `Pinned script templates not in the package: ${listed}`);
+  return packedScriptMarkers(packedRoot, "", templates);
+}
+
+function packedScriptMarkers(
+  packedRoot: string,
+  rel: string,
+  templates: ScriptTemplates,
+): EmbeddedLicenseMarker[] {
   const directory = rel ? resolve(packedRoot, rel) : packedRoot;
   return readdirSync(directory, { withFileTypes: true })
     .toSorted((a, b) => (a.name < b.name ? -1 : 1))
     .flatMap((entry) => {
       const path = rel ? `${rel}/${entry.name}` : entry.name;
       if (entry.isDirectory() && entry.name !== "node_modules")
-        return embeddedLicenseMarkers(packedRoot, path);
+        return packedScriptMarkers(packedRoot, path, templates);
       if (!entry.isFile() || !SCRIPT_FILE.test(entry.name)) return [];
-      const text = readFileSync(resolve(packedRoot, path), "utf8");
-      return Array.from(licenseMarkers(path, text), (expression) => ({ path, expression }));
+      const bytes = readFileSync(resolve(packedRoot, path));
+      const template = templates.get(path);
+      const comments = template
+        ? templateComments(path, bytes, template)
+        : scriptComments(path, bytes.toString("utf8"));
+      return Array.from(commentMarkers(path, comments), (expression) => ({ path, expression }));
     });
+}
+
+/**
+ * The comments of a pinned template, parsed with every placeholder filled, refused unless its
+ * bytes match the pin, every placeholder occurs, and none occurs inside a comment.
+ */
+function templateComments(path: string, bytes: Buffer, template: ScriptTemplate): string[] {
+  const actual = sha256(bytes);
+  assert.equal(
+    actual,
+    template.sha256,
+    `${path} is pinned as a script template at sha256 ${template.sha256}, ` +
+      `but its bytes have sha256 ${actual}`,
+  );
+  const text = bytes.toString("utf8");
+  for (const placeholder of template.placeholders)
+    assert.ok(text.includes(placeholder), `${path} has no template placeholder ${placeholder}`);
+  const fill = (replacement: string) =>
+    template.placeholders.reduce(
+      (filled, placeholder) => filled.replaceAll(placeholder, replacement),
+      text,
+    );
+  const comments = scriptComments(path, fill(TEMPLATE_REPLACEMENT));
+  assert.deepEqual(
+    scriptComments(path, fill(TEMPLATE_PROBE)),
+    comments,
+    `${path} has a template placeholder inside a comment`,
+  );
+  return comments;
 }
 
 /** Refuse a shipped script that embeds code under a licence no closure component declares. */
 function assertEmbeddedLicensesDeclared(
-  packedRoot: string,
+  options: CollectSpdxOptions,
   branches: readonly string[],
-  packageName: string,
 ): void {
+  const { packageName, packedRoot } = options;
   const declared = new Set(branches);
-  for (const marker of embeddedLicenseMarkers(packedRoot)) {
+  const templates = readScriptTemplates(options.sourceRoot, packageName);
+  for (const marker of embeddedLicenseMarkers(packedRoot, templates)) {
     const context = `${packageName}: ${marker.path} embeds code marked ${marker.expression}`;
     const evaluation = evaluateSpdxExpression(marker.expression, "copyleft-opt-in", context);
     const missing = evaluation.selectedBranches.filter((branch) => !declared.has(branch));
@@ -1690,7 +1829,7 @@ export function collectPackageSpdxClosure(options: CollectSpdxOptions): PackageS
     : "permissive";
   assertCategoryPermitted(category, policy, options.packageName);
   assertGpl2OnlyCompatible(components, options.packageName);
-  assertEmbeddedLicensesDeclared(options.packedRoot, allBranches, options.packageName);
+  assertEmbeddedLicensesDeclared(options, allBranches);
   if (options.inBaseClosure) {
     assert.equal(
       category,
