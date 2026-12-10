@@ -37,9 +37,9 @@ export class KernelEndpointHolds implements EndpointHoldHooks {
   retire(retirement: EndpointRetirement): void {
     if (retirement.kind === HeldEndpointKind.TERMINAL) {
       const { endpointId, installer } = retirement;
-      void retirement.unpinned.then(() =>
-        this.emit()?.({ type: TerminalEventType.RELEASED, endpointId, installer }),
-      );
+      retirement.unpinned
+        .then(() => this.emit()?.({ type: TerminalEventType.RELEASED, endpointId, installer }))
+        .catch((error: unknown) => this.fault(error));
       return;
     }
     this.server()
@@ -60,7 +60,7 @@ export class KernelEndpointHolds implements EndpointHoldHooks {
     return this.relay;
   }
 
-  /** A release that cannot happen leaks a ring reference: the page reports it. */
+  /** A release that cannot happen leaks a ring reference or a terminal hold: the page reports it. */
   private fault(error: unknown): void {
     const message = error instanceof Error ? error.message : String(error);
     this.emit()?.({ type: PipeRingEventType.FAULT, message });

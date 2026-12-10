@@ -287,6 +287,7 @@ export function createVfsDescriptorControl(
             ...(targetFd === undefined ? {} : { targetFd }),
             ...(endpoint.ring === undefined ? {} : { ring: endpoint.ring }),
             ...(heldTerminal(endpoint) ? { held: true } : {}),
+            ...(endpoint.viaCtty ? { viaCtty: true } : {}),
             ...(cursor === undefined ? {} : { cursor }),
           }),
         );
@@ -332,6 +333,7 @@ export function createVfsDescriptorControl(
           append: description.append,
           relay: description.relay,
           directoryWake: description.directoryWake,
+          viaCtty: description.viaCtty,
         };
       }),
     closeSlot: (fd) => {

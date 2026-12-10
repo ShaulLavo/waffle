@@ -1,11 +1,13 @@
 import { expect, test } from "bun:test";
-import { EINTR, ENOTSUP } from "../core/control/errno.js";
+import { ENOTSUP, ESRCH } from "../core/control/errno.js";
 import { Signal } from "../proc/types.js";
 import { TtyIoctl } from "../proc/tty/table.js";
 import {
+  filestatLane,
   ioctlLane,
   RelayLaneOp,
   type FdstatResult,
+  type FilestatResult,
   type IoctlResult,
   type PollResult,
   type ProcessAttempt,
@@ -91,25 +93,37 @@ test(
 );
 
 test(
-  "a signal interrupts lane B's blocked terminal read, and the endpoint stays usable",
+  "a fatal signal ends lane B's blocked terminal read",
   async () => {
-    await withTtyLanes(async ({ a, b, openPty, owner, signal, takeSignal }) => {
-      const { master, slave } = openPty();
+    // Lane B runs a thread other than the process's main one, which takes no catchable signal:
+    // only process-wide work, such as a fatal signal, reaches its blocked read.
+    await withTtyLanes(async ({ b, openPty, owner, signal, endEpoch, sharedFs, identity }) => {
+      const { slave } = openPty();
       let answered = false;
       const reading = b.run<ReadResult>(RelayLaneOp.READ, slave, { count: 32 }).finally(() => {
         answered = true;
       });
       await blockedWindow();
       expect(answered).toBe(false);
-      await signal(Signal.SIGUSR1);
-      expect(await reading).toEqual({ errno: EINTR, text: "" });
-      expect(takeSignal()).toBe(Signal.SIGUSR1);
-      expect(writeText(a, master, "after\n")).toBe(0);
-      expect(await b.run<ReadResult>(RelayLaneOp.READ, slave, { count: 32 })).toEqual({
-        errno: 0,
-        text: "after\n",
-      });
+      await signal(Signal.SIGTERM);
+      expect(await reading).toEqual({ errno: ESRCH, text: "" });
       expect(owner.faults).toEqual([]);
+      await endEpoch();
+      await sharedFs.reapProcess(identity);
+    });
+  },
+  TEST_CAP_MS,
+);
+
+test(
+  "a terminal lane A opened through /dev/tty keeps that identity in lane B's fstat",
+  async () => {
+    await withTtyLanes(async ({ a, b, openCtty }) => {
+      const ctty = openCtty();
+      const own = filestatLane(a, ctty);
+      expect(own.errno).toBe(0);
+      // Programs tell their controlling terminal by comparing it with `/dev/tty`'s identity.
+      expect(await b.run<FilestatResult>(RelayLaneOp.FILESTAT, ctty)).toEqual(own);
     });
   },
   TEST_CAP_MS,

@@ -27,6 +27,8 @@ export interface EndpointSlotRequest {
   readonly endpointId: number;
   /** A pipe's write end or a terminal pair's slave. */
   readonly secondary: boolean;
+  /** A terminal opened through `/dev/tty`. */
+  readonly viaCtty?: boolean;
   readonly cloexec: boolean;
   readonly grant: SlotGrant;
   /** A pipe end's ring, which the table holds for the installing lane when it can. */
@@ -141,6 +143,7 @@ export function endpointResource(request: EndpointSlotRequest): CanonicalOfdReso
         kind: OfdResourceKind.TTY,
         endpointId: requireEndpointId(request.endpointId),
         role: request.secondary ? "slave" : "master",
+        ...(request.viaCtty ? { viaCtty: true } : {}),
       };
     case SlotKind.DEVICE:
       return deviceResource(request.endpointId, request.cursor);

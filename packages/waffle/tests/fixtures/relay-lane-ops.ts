@@ -99,6 +99,7 @@ export interface OffsetResult {
 /** What a `FILESTAT` returned. */
 export interface FilestatResult {
   readonly errno: number;
+  readonly ino: bigint;
   readonly filetype: number;
   readonly size: bigint;
 }
@@ -146,6 +147,7 @@ export function relayLanePreview1(): WebAssembly.Module {
 /** Scratch the offset and filestat calls write into, past the read and poll buffers. */
 const OFFSET_OUT = 1536;
 const FILESTAT_OUT = 1600;
+const FILESTAT_INO = 8;
 const FILESTAT_FILETYPE = 16;
 const FILESTAT_SIZE = 32;
 const FDSTAT_OUT = 1664;
@@ -183,6 +185,7 @@ export function filestatLane(lane: CallingLane, fd: number): FilestatResult {
   const view = new DataView(lane.memory.buffer);
   return {
     errno,
+    ino: errno === 0 ? view.getBigUint64(FILESTAT_OUT + FILESTAT_INO, true) : 0n,
     filetype: errno === 0 ? view.getUint8(FILESTAT_OUT + FILESTAT_FILETYPE) : 0,
     size: errno === 0 ? view.getBigUint64(FILESTAT_OUT + FILESTAT_SIZE, true) : 0n,
   };

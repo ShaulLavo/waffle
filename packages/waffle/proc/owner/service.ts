@@ -910,7 +910,8 @@ export class ProcessOwnerService {
     message: Extract<OwnerControlMessage, { type: typeof OwnerControlType.TTY_RETAIN_TRANSFER }>,
   ): void {
     const root = this.roots.get(message.root);
-    if (!root) {
+    const image = this.images.get(message.imageKey);
+    if (!root || !image) {
       this.postPageMessage({
         type: OwnerPageType.TTY_TRANSFER_RETAINED,
         id: message.id,
@@ -920,8 +921,7 @@ export class ProcessOwnerService {
       return;
     }
     try {
-      const holder = this.images.get(message.imageKey)?.holder ?? message.imageKey;
-      const transfer = root.ttys.retainTransfer(holder, message.endpointId);
+      const transfer = root.ttys.retainTransfer(image.holder, message.endpointId);
       this.postPageMessage({
         type: OwnerPageType.TTY_TRANSFER_RETAINED,
         id: message.id,

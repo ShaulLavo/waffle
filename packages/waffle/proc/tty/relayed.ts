@@ -32,7 +32,9 @@ function relayedTerminal(slot: AdoptedSlot, tty: RelayedTerminalTransport): Stre
     if (isInstance(error, ProcessError)) return undefined;
     throw error;
   }
-  return endpoint(tty.wrapEndpoint(info, 0).relayedView());
+  // Opened through `/dev/tty` in another lane, it names that device here too.
+  const described = slot.viaCtty ? { ...info, viaCtty: true } : info;
+  return endpoint(tty.wrapEndpoint(described, 0).relayedView());
 }
 
 /**

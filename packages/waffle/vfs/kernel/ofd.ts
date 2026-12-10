@@ -120,7 +120,13 @@ export type CanonicalOfdResource =
       readonly direction: PipeDirection;
     }
   | { readonly kind: "socket-end"; readonly endpointId: number; readonly datagram: boolean }
-  | { readonly kind: "tty"; readonly endpointId: number; readonly role: "master" | "slave" }
+  | {
+      readonly kind: "tty";
+      readonly endpointId: number;
+      readonly role: "master" | "slave";
+      /** Opened through `/dev/tty`. */
+      readonly viaCtty?: boolean;
+    }
   | {
       readonly kind: "device";
       readonly deviceKind: number;
@@ -501,6 +507,8 @@ export interface SlotDescription {
    * that relays it can wait on that word.
    */
   readonly directoryWake: boolean;
+  /** A terminal description opened through `/dev/tty`. */
+  readonly viaCtty: boolean;
   /** A filesystem slot naming a directory. */
   readonly directory: boolean;
   /** A filesystem slot whose description appends. */
@@ -1325,6 +1333,8 @@ export class ProcessFdTable {
       grant: entry.grant,
       relay: meta.relay || held,
       directoryWake: ring?.directoryWake === true,
+      viaCtty:
+        entry.ofd.resource.kind === OfdResourceKind.TTY && entry.ofd.resource.viaCtty === true,
       directory:
         entry.ofd.resource.kind === OfdResourceKind.VFS && entry.ofd.resource.file.directory,
       append: meta.append,

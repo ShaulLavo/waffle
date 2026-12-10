@@ -1,16 +1,12 @@
 import { PARK_LANE_BYTES, ParkLaneWord } from "../../core/control/park-lane.js";
+import { describeResource } from "../../core/descriptors.js";
+import { RIGHTS_ALL } from "../../core/rights.js";
 import { runTtyOpenPeer, runTtyOpenpt, type TtyAbiHost } from "../../proc/abi/tty.js";
 import { allocateOwnerRequestArea, OWNER_DOORBELL_BYTES } from "../../proc/owner/lane.js";
 import { OwnerControlType, OwnerPageType } from "../../proc/owner/message-types.js";
 import type { OwnerControlMessage, OwnerPageMessage } from "../../proc/owner/service.js";
-import { workerProcessState } from "../../proc/owner/worker-transport.js";
 import { PipePublicationRegistry } from "../../proc/pipe/registry.js";
-import {
-  setSignalDisposition,
-  SignalDisposition,
-  takeSignal,
-  wakeParkWord,
-} from "../../proc/signals.js";
+import { wakeParkWord } from "../../proc/signals.js";
 import type { OwnerTtyTransport, TtyEndpoint } from "../../proc/tty/endpoint.js";
 import { allocateTtyTable, TtyIoctl, TtyOpenFlag, TtyTableView } from "../../proc/tty/table.js";
 import { createWorkerProcessTransport } from "../../proc/worker-client.js";
@@ -50,7 +46,7 @@ class TtyOwner {
   });
   readonly #echoes = new Map<number, () => void>();
   #nextEcho = 1;
-  readonly #transfers = new Map<number, (transferId: number | undefined) => void>();
+  readonly #transfers = new Map<number, (retained: RetainedTransfer) => void>();
   #nextTransfer = 1;
 
   constructor() {
@@ -62,7 +58,10 @@ class TtyOwner {
       }
       if (data.type === OwnerPageType.FAULT) this.faults.push(data.message);
       if (data.type !== OwnerPageType.TTY_TRANSFER_RETAINED) return;
-      this.#transfers.get(data.id)?.(data.transfer?.transferId);
+      const retained: RetainedTransfer = data.transfer
+        ? { transferId: data.transfer.transferId }
+        : { errno: data.errno };
+      this.#transfers.get(data.id)?.(retained);
       this.#transfers.delete(data.id);
     };
     this.#worker.onerror = (event) => {
@@ -92,9 +91,9 @@ class TtyOwner {
    * A transfer hold of `endpointId` that image `imageKey`'s exec or spawn carries, as the page's
    * exec staging retains it; `undefined` when the owner refused it.
    */
-  retainTransfer(imageKey: number, endpointId: number): Promise<number | undefined> {
+  retainTransfer(imageKey: number, endpointId: number): Promise<RetainedTransfer> {
     const id = this.#nextTransfer++;
-    const retained = new Promise<number | undefined>((resolve) => this.#transfers.set(id, resolve));
+    const retained = new Promise<RetainedTransfer>((resolve) => this.#transfers.set(id, resolve));
     this.send({
       type: OwnerControlType.TTY_RETAIN_TRANSFER,
       id,
@@ -108,6 +107,12 @@ class TtyOwner {
   terminate(): void {
     this.#worker.terminate();
   }
+}
+
+/** What the owner answered a transfer retention: the transfer, or why it refused. */
+interface RetainedTransfer {
+  readonly transferId?: number;
+  readonly errno?: number | undefined;
 }
 
 /** A pty a lane opened: both descriptors in that lane's table, and the pair's table slot. */
@@ -135,12 +140,16 @@ export interface TtyLanes extends RelayLanes {
    * neither end its controlling terminal. The process's epoch holds both ends.
    */
   openPty(lane?: KernelLane): LanePty;
-  /** Catch `signal` and send it to the process, as another process's kill does. */
+  /** Open the slave of `master` again on lane A: the epoch then holds the slave once more. */
+  reopenSlave(master: number): number;
+  /** Open a pty whose slave becomes the process's controlling terminal, then `/dev/tty`, on A. */
+  openCtty(): number;
+  /** Send `signal` to the process under its default disposition, as another process's kill does. */
   signal(signal: number): Promise<void>;
-  /** Take the process's next pending signal, as its handler's delivery does; `0` if none. */
-  takeSignal(): number;
   /** Keep the page from handing the owner the terminal holds the kernel retires, until `deliver`. */
   holdReleases(): HeldReleases;
+  /** Retire lane B's thread image alone, as its thread's return does; the epoch goes on. */
+  retireThread(): Promise<void>;
   /**
    * End the epoch, as the process's exit does: its lanes see the exit, and both images retire. The
    * kernel still has the process's descriptors until the test reaps it.
@@ -171,8 +180,8 @@ function laneArea(
 }
 
 /** Open a pty through `tty` and install both ends in `lane`'s table, as the guest ABI does. */
-function openLanePty(lane: KernelLane, tty: OwnerTtyTransport, pid: number): LanePty {
-  const host: TtyAbiHost = {
+function ttyHost(lane: KernelLane, tty: OwnerTtyTransport, pid: number): TtyAbiHost {
+  return {
     pid,
     descriptors: lane.wasi.descriptors,
     openpt: (flags) => tty.openpt(flags),
@@ -180,14 +189,39 @@ function openLanePty(lane: KernelLane, tty: OwnerTtyTransport, pid: number): Lan
     span: (ptr, length) => new Uint8Array(lane.memory.buffer, ptr, length),
     view: (ptr, length) => new DataView(lane.memory.buffer, ptr, length),
   };
-  const opened = (errno: number) => {
-    if (errno !== 0) throw new Error(`the terminal open failed with ${errno}`);
-    return host.view(OPEN_OUT, 4).getUint32(0, true);
-  };
-  const master = opened(runTtyOpenpt(host, TtyOpenFlag.NOCTTY, OPEN_OUT));
+}
+
+/** The descriptor a terminal open on `host` returned in `OPEN_OUT`. */
+function opened(host: TtyAbiHost, errno: number): number {
+  if (errno !== 0) throw new Error(`the terminal open failed with ${errno}`);
+  return host.view(OPEN_OUT, 4).getUint32(0, true);
+}
+
+/** Open the slave of the pty whose master is `master`: another description of the same endpoint. */
+function openLaneSlave(host: TtyAbiHost, master: number): number {
+  return opened(host, runTtyOpenPeer(host, master, TtyOpenFlag.NOCTTY, OPEN_OUT));
+}
+
+/** Open a pty on `lane` whose slave the process takes as its controlling terminal, then `/dev/tty`. */
+function openLaneCtty(lane: KernelLane, tty: OwnerTtyTransport, pid: number): number {
+  const host = ttyHost(lane, tty, pid);
+  const master = opened(host, runTtyOpenpt(host, TtyOpenFlag.NOCTTY, OPEN_OUT));
   const unlock = ioctlLane(lane, host.descriptors, master, TtyIoctl.TIOCSPTLCK, new Uint8Array(4));
   if (unlock.result !== 0) throw new Error(`the unlock failed with ${unlock.result}`);
-  const slave = opened(runTtyOpenPeer(host, master, TtyOpenFlag.NOCTTY, OPEN_OUT));
+  opened(host, runTtyOpenPeer(host, master, 0, OPEN_OUT));
+  return lane.wasi.descriptors.add(describeResource(tty.openCtty(0)), {
+    // The kernel narrows the grant to what a terminal slot allows.
+    rightsBase: RIGHTS_ALL,
+    rightsInheriting: 0n,
+  });
+}
+
+function openLanePty(lane: KernelLane, tty: OwnerTtyTransport, pid: number): LanePty {
+  const host = ttyHost(lane, tty, pid);
+  const master = opened(host, runTtyOpenpt(host, TtyOpenFlag.NOCTTY, OPEN_OUT));
+  const unlock = ioctlLane(lane, host.descriptors, master, TtyIoctl.TIOCSPTLCK, new Uint8Array(4));
+  if (unlock.result !== 0) throw new Error(`the unlock failed with ${unlock.result}`);
+  const slave = openLaneSlave(host, master);
   const endpoint = (fd: number) => lane.wasi.descriptors.get(fd)!.resource as TtyEndpoint;
   return {
     master,
@@ -278,10 +312,8 @@ export async function withTtyLanes(run: (lanes: TtyLanes) => Promise<void>): Pro
   const main = laneArea(shared);
   const thread = laneArea(shared);
   const releases = terminalReleases(owner);
-  const signals = () => workerProcessState(shared.process).signals;
   let signalId = 1;
   const signal = (number: number) => {
-    setSignalDisposition(signals().signalState, number, SignalDisposition.HANDLE);
     const id = signalId++;
     owner.send({
       type: OwnerControlType.SIGNAL_PID,
@@ -338,11 +370,17 @@ export async function withTtyLanes(run: (lanes: TtyLanes) => Promise<void>): Pro
           tty,
           terminals: new TtyTableView(shared.table),
           openPty: (lane = lanes.a) => openLanePty(lane, tty, process.pid),
+          reopenSlave: (master) => openLaneSlave(ttyHost(lanes.a, tty, process.pid), master),
+          openCtty: () => openLaneCtty(lanes.a, tty, process.pid),
           signal,
-          takeSignal: () => takeSignal(signals().signalState, signals().interrupt),
           holdReleases: () => releases.hold(),
+          retireThread: () => {
+            owner.send({ type: OwnerControlType.RETIRE_IMAGE, key: THREAD_IMAGE });
+            return owner.settled();
+          },
           endEpoch,
-          retainForExec: (endpointId) => owner.retainTransfer(MAIN_IMAGE, endpointId),
+          retainForExec: async (endpointId) =>
+            (await owner.retainTransfer(MAIN_IMAGE, endpointId)).transferId,
           admitSuccessor,
         });
       },

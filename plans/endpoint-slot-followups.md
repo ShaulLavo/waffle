@@ -73,14 +73,16 @@ pipe, terminal or host stream fails `ENOTSUP`. What remains:
 - No launcher calls `installRelayedEndpoints`, `installRuntimeTerminals` or
   `installRelayedTerminals` yet, since every process still runs one lane. The thread launch admits
   each thread image with the owner's `ADMIT_THREAD` and calls all three on its lane's descriptor
-  table: the first with the process directory's wake word and the guest's own stop check and
-  signal probe, so a relayed wait parks and interrupts as a local one does, the second with the
+  table: the first with the process directory's wake word, the guest's own stop check and a
+  signal probe that sees only process-wide work (a fatal signal, a stop, a continue, an exec's
+  quiesce), since a thread other than the main one takes no catchable signal, the second with the
   lane's own terminal output buffer, and the third with the thread image's owner terminal
   transport. A relayed end of a pipe from another root rechecks every 10 ms, since its
   ring notifies a word the lane cannot map.
-- A lane releases a ring reference itself after it claims the `RELEASE_HERE` reply of its close.
-  A thread Worker terminated between that claim and the release leaks the reference until its pid
-  is revoked, which for a threaded exec is the successor's lifetime. The thread launch's teardown
+- A lane releases a held endpoint itself after it claims the `RELEASE_HERE` reply of its close: a
+  pipe end's ring reference or a terminal's hold. A thread Worker terminated between that claim and
+  the release leaks a ring reference until its pid is revoked, which for a threaded exec is the
+  successor's lifetime, and a terminal hold until the epoch ends. The thread launch's teardown
   must account for it, for example by terminating a thread only while it is outside a lane
   request and its reply handling.
 - A relayed end shares no fdflags with the holder, so `O_NONBLOCK` set in one lane does not apply

@@ -392,6 +392,8 @@ export interface KernelEndpoint {
   readonly endpointId: number;
   /** A pipe's write end or a terminal pair's slave. */
   readonly secondary: boolean;
+  /** A terminal opened through `/dev/tty`, whose `fstat` names that device in every lane. */
+  readonly viaCtty?: boolean;
   /** A pipe end's ring. */
   readonly ring?: PipeRing;
   /**
@@ -434,6 +436,8 @@ export interface AdoptedSlot {
    * process can wait on. Otherwise it notifies a word only the pipe's own mapping reaches.
    */
   readonly directoryWake: boolean;
+  /** A terminal description opened through `/dev/tty` (`KernelEndpoint.viaCtty`). */
+  readonly viaCtty: boolean;
 }
 
 /** Handle + kernel fd identity bound to one `DescriptorTable` entry. */

@@ -436,6 +436,8 @@ export const EndpointInstallFlag = objectFreeze({
    * or by the kernel through the page.
    */
   HELD: 0x80,
+  /** A terminal opened through `/dev/tty`: the slot's description keeps that identity. */
+  VIA_CTTY: 0x100,
 } as const);
 
 /**

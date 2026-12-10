@@ -5,6 +5,7 @@ import type { DirectoryHandle } from "../../proc/directory/state.js";
 import { OwnerRequestLane } from "../../proc/owner/lane.js";
 import type { OwnerControlMessage } from "../../proc/owner/service.js";
 import { workerProcessState } from "../../proc/owner/worker-transport.js";
+import { readOutcome } from "../../proc/outcome.js";
 import { runOwnerTtyLaneBlocking } from "../../proc/tty/client.js";
 import { createOwnerTtyTransport, type OwnerTtyTransport } from "../../proc/tty/endpoint.js";
 import { TtyTableView } from "../../proc/tty/table.js";
@@ -45,6 +46,7 @@ export interface TtyLaneArea {
 export function ownerTtyTransport(area: TtyLaneArea): OwnerTtyTransport {
   const state = workerProcessState(area.process);
   const ended = new Int32Array(area.ended);
+  const wake = new Int32Array(area.park, ParkLaneWord.PARK * Int32Array.BYTES_PER_ELEMENT, 1);
   const context = {
     owner: {
       lane: area.lane,
@@ -56,10 +58,15 @@ export function ownerTtyTransport(area: TtyLaneArea): OwnerTtyTransport {
     lane: new OwnerRequestLane({ lane: area.lane, body: area.body }, area.doorbell),
     admission: state.imageAdmission,
     generation: area.generation,
-    wake: new Int32Array(area.park, ParkLaneWord.PARK * Int32Array.BYTES_PER_ELEMENT, 1),
+    wake,
     signals: state.signals,
+    // A guest's wait ends once its process has an outcome, as from a fatal signal, or its image
+    // is no longer current.
     checkAlive() {
       if (Atomics.load(ended, 0) !== 0) throw new ProcessError(ProcessErrno.SRCH, "epoch ended");
+      if (readOutcome(state.signals.outcome)) {
+        throw new ProcessError(ProcessErrno.SRCH, "process was killed");
+      }
     },
   };
   return createOwnerTtyTransport(new TtyTableView(area.table), (body, interruptible) =>
