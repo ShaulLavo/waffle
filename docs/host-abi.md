@@ -2440,7 +2440,8 @@ to it closed.
 - **Truncation.** An answer `resolve` returns with `TC` already set may hold partial record sets
   (RFC 2181 §9), so it neither adds nor removes a hint. The forwarder's own truncation of a UDP
   reply over the guest's limit does not affect learning: the hints come from the complete answer
-  `resolve` returned, and the guest's retry over TCP receives that same answer.
+  `resolve` returned. The guest's retry over TCP is a new exchange through `resolve`, so its
+  answer, which the UDP size limit does not cap, may differ and teaches hints of its own.
 - **Bounds.** At most 64 exchanges per runtime wait on `resolve`; another query gets `SERVFAIL`
   at once. At most 16 TCP connections are open; another is closed at once. A connection reads no
   further while 4 of its queries are unanswered or unsent, so at most four replies (up to
