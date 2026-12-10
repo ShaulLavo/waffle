@@ -3,6 +3,7 @@
 // addresses an answer gives its question's name. Every read stays inside the message, and a
 // compression pointer may only point backwards.
 import type { AddressAnswer } from "./name-hints.js";
+import { IPV4_BYTES, IPV6_BYTES } from "./lookup/inet-text.js";
 import { formatIpv6Bytes } from "./socket-lane-layout.js";
 
 /** Header RCODE values (RFC 1035 §4.1.1). */
@@ -28,8 +29,6 @@ export const DnsType = {
 export type DnsType = (typeof DnsType)[keyof typeof DnsType];
 /** The EDNS pseudo-record (RFC 6891). */
 const TYPE_OPT = 41;
-const IPV4_BYTES = 4;
-const IPV6_BYTES = 16;
 /** The most CNAME hops one answer may hold from the question name, as the relay allows. */
 const MAX_CHAIN = 8;
 /** RFC 2181 §8: a TTL with its top bit set is read as zero. */
