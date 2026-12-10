@@ -1,0 +1,310 @@
+//! One accepting and one rejecting fixture per admission rule (S4 §4.2).
+
+mod common;
+
+use common::{SUSPEND, analyze_input, analyze_side, rules};
+use wafflify::admit::Side;
+
+/// A closure function that calls the intrinsic, wrapped around `body`.
+fn in_closure(prelude: &str, params: &str, body: &str) -> String {
+    format!(
+        "(module {SUSPEND} {prelude}
+           (func $f {params}
+             (drop (call $suspend (i32.const 0) (i32.const 0)))
+             {body}))"
+    )
+}
+
+/// A function outside the closure, wrapped around `body`.
+fn outside_closure(prelude: &str, params: &str, body: &str) -> String {
+    format!("(module {SUSPEND} {prelude} (func $g {params} {body}))")
+}
+
+fn assert_rejected(wat: &str, rule: &str) {
+    let found = rules(wat);
+    assert!(
+        found.contains(&rule),
+        "expected {rule}, got {found:?}\n{wat}"
+    );
+}
+
+fn assert_admitted(wat: &str) {
+    let found = rules(wat);
+    assert!(found.is_empty(), "expected admission, got {found:?}\n{wat}");
+}
+
+#[test]
+fn start_section() {
+    assert_rejected("(module (func $s) (start $s))", "start-section");
+    assert_admitted("(module (func $s) (export \"_start\" (func $s)))");
+}
+
+#[test]
+fn legacy_exceptions() {
+    assert_rejected(
+        "(module (tag $t) (func try nop catch $t end))",
+        "legacy-exceptions",
+    );
+    assert_admitted(
+        "(module (tag $t)
+           (func (drop (block $h (result exnref)
+             (try_table (catch_all_ref $h) (throw $t))
+             unreachable))))",
+    );
+}
+
+#[test]
+fn gc() {
+    assert_rejected("(module (type $s (struct (field i32))))", "gc");
+    assert_rejected("(module (func (drop (ref.i31 (i32.const 1)))))", "gc");
+    assert_rejected("(module (type $t (func)) (func (param (ref $t))))", "gc");
+    assert_rejected(
+        "(module (type $t (func)) (func (local (ref null $t))))",
+        "gc",
+    );
+    assert_admitted("(module (func (param funcref externref exnref)))");
+}
+
+#[test]
+fn stack_switching() {
+    assert_rejected(
+        "(module (type $f (func)) (type $c (cont $f)))",
+        "stack-switching",
+    );
+}
+
+#[test]
+fn threads() {
+    assert_rejected(
+        "(module (memory 1) (func (drop (i32.atomic.load (i32.const 0)))))",
+        "threads",
+    );
+    assert_admitted("(module (memory 1) (func (drop (i32.load (i32.const 0)))))");
+}
+
+#[test]
+fn memory64() {
+    assert_rejected("(module (memory i64 1))", "memory64");
+    assert_rejected("(module (table i64 1 funcref))", "memory64");
+    assert_admitted("(module (memory 1) (table 1 funcref))");
+}
+
+#[test]
+fn multi_memory() {
+    assert_rejected("(module (memory 1) (memory 1))", "multi-memory");
+}
+
+#[test]
+fn shared_memory() {
+    assert_rejected("(module (memory 1 1 shared))", "shared-memory");
+}
+
+#[test]
+fn passive_data() {
+    assert_rejected("(module (memory 1) (data \"x\"))", "passive-data");
+    assert_admitted("(module (memory 1) (data (i32.const 0) \"x\"))");
+}
+
+#[test]
+fn table_mutation() {
+    let table = "(table 1 funcref) (elem (i32.const 0) $g) (func $g)";
+    for op in [
+        "(table.set (i32.const 0) (ref.null func))",
+        "(drop (table.grow (ref.null func) (i32.const 1)))",
+        "(table.fill (i32.const 0) (ref.null func) (i32.const 1))",
+        "(table.copy (i32.const 0) (i32.const 0) (i32.const 1))",
+    ] {
+        assert_rejected(&format!("(module {table} (func {op}))"), "table-mutation");
+    }
+    assert_rejected(
+        "(module (table 1 funcref) (elem $e func $g) (func $g)
+           (func (table.init $e (i32.const 0) (i32.const 0) (i32.const 1))))",
+        "table-mutation",
+    );
+    assert_admitted(&format!(
+        "(module {table} (func (drop (table.get (i32.const 0)))))"
+    ));
+}
+
+#[test]
+fn imported_table() {
+    assert_rejected(
+        "(module (import \"env\" \"t\" (table 1 funcref)))",
+        "imported-table",
+    );
+}
+
+#[test]
+fn exported_table() {
+    assert_rejected(
+        "(module (table 1 funcref) (export \"t\" (table 0)))",
+        "exported-table",
+    );
+}
+
+#[test]
+fn non_funcref_table() {
+    assert_rejected("(module (table 1 externref))", "non-funcref-table");
+}
+
+#[test]
+fn imported_mutable_global() {
+    assert_rejected(
+        "(module (import \"env\" \"g\" (global (mut i32))))",
+        "imported-mutable-global",
+    );
+    assert_admitted("(module (import \"env\" \"g\" (global i32)))");
+}
+
+#[test]
+fn mutable_reference_global() {
+    assert_rejected(
+        "(module (global (mut funcref) (ref.null func)))",
+        "mutable-reference-global",
+    );
+    assert_admitted("(module (global funcref (ref.null func)) (global (mut i64) (i64.const 0)))");
+}
+
+#[test]
+fn unadmitted_feature() {
+    assert_rejected(
+        "(module (func (drop (i32x4.relaxed_trunc_f32x4_s (v128.const i64x2 0 0)))))",
+        "unadmitted-feature",
+    );
+    assert_rejected("(module (memory 1 (pagesize 1)))", "unadmitted-feature");
+    assert_admitted("(module (func (drop (i32x4.trunc_sat_f32x4_s (v128.const i64x2 0 0)))))");
+}
+
+#[test]
+fn call_ref_in_closure() {
+    let prelude = "(type $t (func)) (func $h) (elem declare func $h)";
+    assert_rejected(
+        &in_closure(prelude, "", "(call_ref $t (ref.func $h))"),
+        "call-ref-in-closure",
+    );
+    assert_admitted(&outside_closure(prelude, "", "(call_ref $t (ref.func $h))"));
+}
+
+#[test]
+fn tail_call_in_closure() {
+    let prelude = "(func $h)";
+    assert_rejected(
+        &in_closure(prelude, "", "(return_call $h)"),
+        "tail-call-in-closure",
+    );
+    let indirect = "(type $t (func)) (table 1 funcref) (elem (i32.const 0) $h) (func $h)";
+    assert_rejected(
+        &in_closure(
+            indirect,
+            "",
+            "(return_call_indirect (type $t) (i32.const 0))",
+        ),
+        "tail-call-in-closure",
+    );
+    assert_admitted(&outside_closure(prelude, "", "(return_call $h)"));
+}
+
+#[test]
+fn reference_live_across_site() {
+    // A reference local read after the site.
+    assert_rejected(
+        &in_closure("", "(param externref) (result externref)", "(local.get 0)"),
+        "reference-live-across-site",
+    );
+    // A reference beneath the site's arguments on the operand stack.
+    assert_rejected(
+        &format!(
+            "(module {SUSPEND}
+               (func (param externref) (result externref)
+                 (local.get 0)
+                 (drop (call $suspend (i32.const 0) (i32.const 0)))))"
+        ),
+        "reference-live-across-site",
+    );
+    // A reference result of a construct that holds a site.
+    assert_rejected(
+        &format!(
+            "(module {SUSPEND}
+               (func (param externref) (result externref)
+                 (block (result externref)
+                   (drop (call $suspend (i32.const 0) (i32.const 0)))
+                   (local.get 0))))"
+        ),
+        "reference-live-across-site",
+    );
+    // A reference that dies before the site is fine.
+    assert_admitted(&format!(
+        "(module {SUSPEND}
+           (func (param externref) (result i32)
+             (drop (local.get 0))
+             (call $suspend (i32.const 0) (i32.const 0))))"
+    ));
+}
+
+#[test]
+fn suspend_import() {
+    assert_rejected(
+        &format!(
+            "(module {SUSPEND} (import \"wafflify\" \"suspend\" (func (param i32 i32) (result i32))))"
+        ),
+        "suspend-import",
+    );
+    assert_rejected(
+        "(module (import \"wafflify\" \"suspend\" (func (param i32))))",
+        "suspend-import",
+    );
+    assert_rejected(
+        "(module (import \"wafflify\" \"other\" (func)))",
+        "suspend-import",
+    );
+    assert_admitted(&format!("(module {SUSPEND})"));
+}
+
+#[test]
+fn intrinsic_after_pass() {
+    let wat = format!("(module {SUSPEND})");
+    let output: Vec<_> = analyze_side(&wat, Side::Output)
+        .rejections
+        .iter()
+        .map(|r| r.rule.name())
+        .collect();
+    assert_eq!(output, ["intrinsic-after-pass"]);
+    assert!(analyze_side("(module)", Side::Output).rejections.is_empty());
+}
+
+#[test]
+fn rejection_names_function_and_offset() {
+    let wat = format!(
+        "(module {SUSPEND} (func $h)
+           (func $caller (drop (call $suspend (i32.const 0) (i32.const 0))) (return_call $h)))"
+    );
+    let analysis = analyze_input(&wat);
+    let [rejection] = analysis.rejections.as_slice() else {
+        panic!("expected one rejection, got {:?}", analysis.rejections);
+    };
+    assert_eq!(rejection.function, Some(2));
+    assert_eq!(rejection.function_name.as_deref(), Some("caller"));
+    let bytes = common::module(&wat);
+    assert_eq!(
+        bytes[rejection.offset as usize], 0x12,
+        "offset should point at return_call"
+    );
+}
+
+#[test]
+fn invalid_module_is_an_error() {
+    let options = wafflify::AnalyzeOptions {
+        leaf: None,
+        hot: None,
+        side: Side::Input,
+    };
+    let error = wafflify::analyze(b"\0asm\x01\0\0\0\x01", &options)
+        .err()
+        .expect("truncated module");
+    assert!(matches!(error, wafflify::AnalyzeError::Invalid(_)));
+    let invalid = common::module("(module (func (result i32)))");
+    let error = wafflify::analyze(&invalid, &options)
+        .err()
+        .expect("a body missing its result");
+    assert!(matches!(error, wafflify::AnalyzeError::Invalid(_)));
+}

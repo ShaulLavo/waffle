@@ -1,0 +1,16 @@
+[package]
+name = "wafflify-cli"
+version = "0.0.0"
+description = "Command-line driver for the wafflify core: reports and ABI constants"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "wafflify"
+path = "src/main.rs"
+
+[dependencies]
+wafflify = { path = "../wafflify" }
+serde_json = { workspace = true }

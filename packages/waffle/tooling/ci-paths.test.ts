@@ -36,6 +36,7 @@ const browserWebkitJob = record(jobs["browser-webkit"]);
 const gate = record(jobs.gate);
 const publishReport = record(jobs["publish-report"]);
 const relayServer = record(jobs["relay-server"]);
+const wafflifyJob = record(jobs.wafflify);
 const sharedArtifacts = record(jobs.artifacts);
 const packageTestsStepName = "Run package tests";
 if (!Array.isArray(sharedArtifacts.steps)) throw new Error("expected artifacts steps");
@@ -44,6 +45,7 @@ if (!Array.isArray(programsJob.steps)) throw new Error("expected programs steps"
 if (!Array.isArray(browserParallelJob.steps)) throw new Error("expected browser-parallel steps");
 if (!Array.isArray(browserWebkitJob.steps)) throw new Error("expected browser-webkit steps");
 if (!Array.isArray(relayServer.steps)) throw new Error("expected relay-server steps");
+if (!Array.isArray(wafflifyJob.steps)) throw new Error("expected wafflify steps");
 if (!Array.isArray(gate.steps)) throw new Error("expected gate steps");
 if (!Array.isArray(publishReport.steps)) throw new Error("expected publish-report steps");
 const artifactSteps = sharedArtifacts.steps.map(record);
@@ -52,6 +54,7 @@ const programsSteps = programsJob.steps.map(record);
 const browserParallelSteps = browserParallelJob.steps.map(record);
 const browserWebkitSteps = browserWebkitJob.steps.map(record);
 const serverSteps = relayServer.steps.map(record);
+const wafflifySteps = wafflifyJob.steps.map(record);
 const gateSteps = gate.steps.map(record);
 const publishReportSteps = publishReport.steps.map(record);
 const paths = artifactSteps.find((step) => step.id === "paths");
@@ -73,7 +76,7 @@ function artifactStep(steps: readonly Record<string, unknown>[], path: string) {
   return step;
 }
 
-test("CI runs core, programs, browser shards and relay-server in parallel after shared artifacts, behind one Complete CI gate", () => {
+test("CI runs core, programs, browser shards, relay-server and wafflify in parallel after shared artifacts, behind one Complete CI gate", () => {
   expect(Object.keys(jobs)).toEqual([
     "artifacts",
     "core",
@@ -81,6 +84,7 @@ test("CI runs core, programs, browser shards and relay-server in parallel after 
     "browser-parallel",
     "browser-webkit",
     "relay-server",
+    "wafflify",
     "gate",
     "publish-report",
   ]);
@@ -91,6 +95,7 @@ test("CI runs core, programs, browser shards and relay-server in parallel after 
     browserParallelJob,
     browserWebkitJob,
     relayServer,
+    wafflifyJob,
     gate,
     publishReport,
   ])
@@ -101,6 +106,7 @@ test("CI runs core, programs, browser shards and relay-server in parallel after 
   expect(browserParallelJob.needs).toBe("artifacts");
   expect(browserWebkitJob.needs).toBe("artifacts");
   expect(relayServer.needs).toBe("artifacts");
+  expect(wafflifyJob.needs).toBe("artifacts");
   expect(gate.name).toBe("Complete CI gate");
   expect(gate.needs).toEqual([
     "artifacts",
@@ -109,6 +115,7 @@ test("CI runs core, programs, browser shards and relay-server in parallel after 
     "browser-parallel",
     "browser-webkit",
     "relay-server",
+    "wafflify",
   ]);
   expect(gate.if).toBe("always()");
   const readyGuard = "github.event_name != 'pull_request' || !github.event.pull_request.draft";
@@ -122,6 +129,7 @@ test("CI runs core, programs, browser shards and relay-server in parallel after 
     `(${readyGuard}) && needs.artifacts.outputs.libc_or_browser == 'true'`,
   );
   expect(relayServer.if).toBe(`(${readyGuard}) && needs.artifacts.outputs.relay_server == 'true'`);
+  expect(wafflifyJob.if).toBe(`(${readyGuard}) && needs.artifacts.outputs.wafflify == 'true'`);
   expect(gateSteps[0]?.name).toBe("Require a ready PR");
   expect(gateSteps[0]?.if).toBe(
     "github.event_name == 'pull_request' && github.event.pull_request.draft",
@@ -133,6 +141,7 @@ test("CI runs core, programs, browser shards and relay-server in parallel after 
     NETWORK_BUILT: "false",
     RELAY: "false",
     RELAY_SERVER_SELECTED: "false",
+    WAFFLIFY_SELECTED: "false",
     NETWORK: "false",
     BROWSER_SELECTED: "false",
     LIBC: "false",
@@ -177,6 +186,7 @@ test("CI runs core, programs, browser shards and relay-server in parallel after 
         BROWSER_PARALLEL: "success",
         BROWSER_WEBKIT: "success",
         RELAY_SERVER: "success",
+        WAFFLIFY: "success",
         ...baseFlags,
         ...overrides,
       },
@@ -186,8 +196,9 @@ test("CI runs core, programs, browser shards and relay-server in parallel after 
     BROWSER_PARALLEL: "skipped",
     BROWSER_WEBKIT: "skipped",
     RELAY_SERVER: "skipped",
+    WAFFLIFY: "skipped",
   };
-  // Valid routes: full run, docs-only, gh-only, Git-only, libc-only, relay-only.
+  // Valid routes: full run, docs-only, gh-only, Git-only, libc-only, relay-only, wafflify-only.
   expect(runGate({})).toBe(0);
   expect(runGate(allSkippedJobs, allFalseFlags)).toBe(0);
   expect(
@@ -230,6 +241,9 @@ test("CI runs core, programs, browser shards and relay-server in parallel after 
       allFalseFlags,
     ),
   ).toBe(0);
+  expect(
+    runGate({ ...allSkippedJobs, WAFFLIFY: "success", WAFFLIFY_SELECTED: "true" }, allFalseFlags),
+  ).toBe(0);
   // Always-required invariants fail closed.
   for (const field of ["ARTIFACTS", "PATHS_OUTCOME", "CORE"])
     for (const bad of ["failure", "skipped", "cancelled", ""])
@@ -261,6 +275,7 @@ test("CI runs core, programs, browser shards and relay-server in parallel after 
     ["BROWSER_PARALLEL", "BROWSER_OR_GIT"],
     ["BROWSER_WEBKIT", "LIBC_OR_BROWSER"],
     ["RELAY_SERVER", "RELAY_SERVER_SELECTED"],
+    ["WAFFLIFY", "WAFFLIFY_SELECTED"],
   ] as const) {
     for (const bad of ["failure", "skipped", "cancelled", ""])
       expect(runGate({ [resultField]: bad }), `${flagField}=true ${resultField}=${bad}`).toBe(1);
@@ -280,6 +295,7 @@ test("CI runs core, programs, browser shards and relay-server in parallel after 
     ["browser-parallel", browserParallelSteps],
     ["browser-webkit", browserWebkitSteps],
     ["relay-server", serverSteps],
+    ["wafflify", wafflifySteps],
     ["gate", gateSteps],
     ["publish-report", publishReportSteps],
   ] as const) {
@@ -295,6 +311,7 @@ test("CI runs core, programs, browser shards and relay-server in parallel after 
   );
   expect(browserWebkitSteps.filter((step) => step.uses === "actions/checkout@v4")).toHaveLength(1);
   expect(serverSteps.filter((step) => step.uses === "actions/checkout@v4")).toHaveLength(1);
+  expect(wafflifySteps.filter((step) => step.uses === "actions/checkout@v4")).toHaveLength(1);
   expect(gateSteps.filter((step) => step.uses === "actions/checkout@v4")).toHaveLength(0);
   expect(publishReportSteps.filter((step) => step.uses === "actions/checkout@v4")).toHaveLength(0);
   expect(paths?.["continue-on-error"]).toBe(true);
@@ -424,6 +441,7 @@ function runCentralSelect(env: Record<string, string>): Record<string, string> {
         PATHS_OUTCOME: "success",
         P_RELAY: "false",
         P_RELAY_SERVER: "false",
+        P_WAFFLIFY: "false",
         P_NETWORK: "false",
         P_BROWSER: "false",
         P_LIBC: "false",
@@ -601,6 +619,12 @@ test("selection step resolves path filters, workflow dispatch and filter-failure
   expect(relayOnly.any_program).toBe("false");
   expect(relayOnly.browser_or_git).toBe("false");
 
+  const wafflifyOnly = runCentralSelect({ P_WAFFLIFY: "true" });
+  expect(wafflifyOnly.wafflify).toBe("true");
+  expect(wafflifyOnly.any_program).toBe("false");
+  expect(wafflifyOnly.relay_server).toBe("false");
+  expect(docsOnly.wafflify).toBe("false");
+
   const siteOnly = runCentralSelect({ P_SITE: "true" });
   expect(siteOnly.site).toBe("true");
   expect(siteOnly.browser_or_git).toBe("false");
@@ -611,6 +635,7 @@ test("selection step resolves path filters, workflow dispatch and filter-failure
   // Missing or empty filter outputs fail closed instead of silently skipping checks.
   expect(runCentralSelect({ P_COREUTILS: "" }).any_program).toBe("true");
   expect(runCentralSelect({ P_RELAY_SERVER: "" }).relay_server).toBe("true");
+  expect(runCentralSelect({ P_WAFFLIFY: "" }).wafflify).toBe("true");
   expect(runCentralSelect({ P_GIT_BROWSER: "" }).browser_or_git).toBe("true");
   expect(runCentralSelect({ P_SITE: "" }).site).toBe("true");
 
@@ -624,6 +649,7 @@ test("selection step resolves path filters, workflow dispatch and filter-failure
       "selection_valid",
       "relay",
       "relay_server",
+      "wafflify",
       "network",
       "browser",
       "libc",
@@ -1526,6 +1552,38 @@ test("network producer shares its exact cache key with release, echo and xargs w
         expect(String(record(cache.with).path)).toContain(artifact);
     }
   }
+});
+
+test("wafflify builds and tests its native and wasm32 forms in one path-filtered job", () => {
+  for (const path of [
+    "crates/wafflify/src/lib.rs",
+    "crates/wafflify/tests/admit.rs",
+    "crates/wafflify-cli/src/main.rs",
+    "Cargo.toml",
+    "Cargo.lock",
+    "rust-toolchain.toml",
+  ])
+    expect(selected("wafflify", path), path).toBe(true);
+  for (const path of ["docs/concepts.md", "packages/waffle/proc/index.ts"])
+    expect(selected("wafflify", path), path).toBe(false);
+  const toolchain = wafflifySteps.find((step) => step.uses === "dtolnay/rust-toolchain@stable");
+  expect(record(toolchain?.with).targets).toBe("wasm32-unknown-unknown");
+  const commands = wafflifySteps.map((step) => String(step.run ?? "")).join("\n");
+  for (const command of [
+    "cargo clippy --locked -p wafflify -p wafflify-cli --all-targets -- -D warnings",
+    "cargo test --locked -p wafflify -p wafflify-cli",
+    "cargo build --locked --release -p wafflify --target wasm32-unknown-unknown",
+  ])
+    expect(commands).toContain(command);
+  // No other job builds the wafflify crates.
+  for (const [label, steps] of [
+    ["core", coreSteps],
+    ["programs", programsSteps],
+    ["browser-parallel", browserParallelSteps],
+    ["browser-webkit", browserWebkitSteps],
+    ["relay-server", serverSteps],
+  ] as const)
+    for (const step of steps) expect(String(step.run ?? ""), label).not.toContain("-p wafflify");
 });
 
 test("programs, program leaves and oracles preserve path selection and ordering", async () => {
@@ -2541,6 +2599,7 @@ test("CI keeps reporting advisory, scopes report artifacts per attempt, and keep
     "browser-parallel",
     "browser-webkit",
     "relay-server",
+    "wafflify",
     "gate",
   ]);
   expect(publishReport.if).toBe("always()");
@@ -2749,6 +2808,7 @@ test("publish-report install step rejects tampered tarballs and runs the verifie
         BROWSER_PARALLEL_RESULT: "skipped",
         BROWSER_WEBKIT_RESULT: "skipped",
         RELAY_SERVER_RESULT: "skipped",
+        WAFFLIFY_RESULT: "skipped",
       },
     });
     expect(recordRun.exitCode, recordRun.stderr.toString()).toBe(0);
@@ -2778,6 +2838,7 @@ test("publish-report install step rejects tampered tarballs and runs the verifie
         BROWSER_PARALLEL_RESULT: "skipped",
         BROWSER_WEBKIT_RESULT: "skipped",
         RELAY_SERVER_RESULT: "skipped",
+        WAFFLIFY_RESULT: "skipped",
         PR_DRAFT: "true",
         IS_FORK: "false",
       },
@@ -2816,6 +2877,7 @@ test("publish-report derives verdict from Complete CI gate and guards PR comment
           BROWSER_PARALLEL_RESULT: "success",
           BROWSER_WEBKIT_RESULT: "success",
           RELAY_SERVER_RESULT: "success",
+          WAFFLIFY_RESULT: "success",
           PR_DRAFT: "false",
           IS_FORK: "false",
           STANDARDS_REPORT_DIR: join(scratch, "report"),

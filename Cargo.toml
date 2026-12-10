@@ -9,6 +9,8 @@ members = [
   "packages/coreutils/crates/tr",
   "packages/coreutils/crates/wc",
   "packages/findutils",
+  "crates/wafflify",
+  "crates/wafflify-cli",
 ]
 exclude = [
   "packages/coreutils/vendor/uutils-env",
@@ -38,6 +40,9 @@ publish = false
 futures = { version = "0.3.31", default-features = false, features = ["std", "async-await"] }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
+wasmparser = { version = "0.264.0", default-features = false, features = ["validate", "features", "simd"] }
+wasm-encoder = { version = "0.264.0", default-features = false }
+wat = { version = "1.264.0", default-features = false }
 
 [patch.crates-io]
 bytecount = { path = "packages/coreutils/crates/wc/vendor/bytecount" }

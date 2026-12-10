@@ -1,0 +1,497 @@
+//! One walk per function body. Every body is validated here exactly once; closure functions are
+//! analyzed in the same walk, reading the validator's operand and control stacks before each
+//! operator.
+
+use crate::admit::{self, Admission, OperatorClass, Rule};
+use crate::closure::Closure;
+use crate::liveness::{self, CfgBuilder};
+use crate::module::{self, Callee, Module, PendingBody, ScanError};
+use crate::project::{self, SiteModel};
+use crate::shape::{Kind, LoopRows, Shape, ShapeBuilder, Site};
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use wasmparser::types::{CoreTypeId, Types};
+use wasmparser::{
+    BlockType, Catch, CompositeInnerType, FuncType, FuncValidator, FuncValidatorAllocations,
+    FunctionBody, Operator, ValType, ValidatorResources,
+};
+
+/// What one closure function contributes to the report.
+pub struct FunctionFacts {
+    pub shape: Shape,
+    pub sites: Vec<SiteModel>,
+    /// Index and type of each local in U(F).
+    pub saved: Vec<(u32, ValType)>,
+    /// Liveness hit the solver's limits; every local counts as live.
+    pub all_live: bool,
+    pub locals: u32,
+    pub results: Vec<ValType>,
+    pub catch_landings: u32,
+    pub body_bytes: u32,
+}
+
+impl FunctionFacts {
+    pub fn saved_bytes(&self) -> u32 {
+        self.saved
+            .iter()
+            .map(|(_, ty)| project::value_bytes(*ty))
+            .sum()
+    }
+
+    pub fn hottest_loop(&self) -> Option<LoopRows> {
+        self.shape.hottest_loop()
+    }
+}
+
+pub fn func_type(types: &Types, id: CoreTypeId) -> Option<&FuncType> {
+    match &types[id].composite_type.inner {
+        CompositeInnerType::Func(func) => Some(func),
+        _ => None,
+    }
+}
+
+/// Parameter and result counts of a block type.
+fn block_arity(types: &Types, ty: BlockType) -> (u32, u32) {
+    match ty {
+        BlockType::Empty => (0, 0),
+        BlockType::Type(_) => (0, 1),
+        BlockType::FuncType(index) => {
+            func_type(types, types.as_ref().core_type_at_in_module(index)).map_or((0, 0), |func| {
+                (func.params().len() as u32, func.results().len() as u32)
+            })
+        }
+    }
+}
+
+struct Locals {
+    types: Vec<ValType>,
+}
+
+fn define_locals(
+    validator: &mut FuncValidator<ValidatorResources>,
+    body: &FunctionBody<'_>,
+    params: &[ValType],
+    admission: &mut Admission,
+    function: u32,
+) -> Result<Locals, ScanError> {
+    let mut types = Vec::from(params);
+    let mut reader = body.get_locals_reader()?;
+    for _ in 0..reader.get_count() {
+        let offset = reader.original_position();
+        let (count, ty) = reader.read()?;
+        validator.define_locals(offset, count, ty)?;
+        if !admit::value_type_admitted(ty) {
+            admission.reject(Rule::Gc, format!("{ty} local"), Some(function), offset);
+        }
+        types.extend(core::iter::repeat_n(ty, count as usize));
+    }
+    Ok(Locals { types })
+}
+
+/// Validates a function outside the closure.
+pub fn validate(
+    pending: PendingBody<'_>,
+    allocations: FuncValidatorAllocations,
+    admission: &mut Admission,
+    function: u32,
+    types: &Types,
+) -> Result<FuncValidatorAllocations, ScanError> {
+    let mut validator = pending.validate.into_validator(allocations);
+    let params = func_type(types, types.as_ref().core_function_at(function))
+        .map(|func| Vec::from(func.params()));
+    define_locals(
+        &mut validator,
+        &pending.body,
+        &params.unwrap_or_default(),
+        admission,
+        function,
+    )?;
+    let mut reader = pending.body.get_operators_reader()?;
+    while !reader.eof() {
+        let (op, offset) = reader.read_with_offset()?;
+        validator.op(offset, &op)?;
+    }
+    reader.finish()?;
+    Ok(validator.into_allocations())
+}
+
+struct Walker<'m, 'a> {
+    module: &'m Module<'a>,
+    closure: &'m Closure,
+    function: u32,
+    cfg: CfgBuilder,
+    shape: ShapeBuilder,
+    sites: Vec<SiteModel>,
+    site_offsets: Vec<u64>,
+    /// Constructs entered with a reference value beneath them, by node and offset.
+    reference_outer: Vec<(u32, u64)>,
+    landings: Vec<u32>,
+}
+
+/// Validates and analyzes a closure function.
+pub fn analyze(
+    module: &Module<'_>,
+    closure: &Closure,
+    pending: PendingBody<'_>,
+    allocations: FuncValidatorAllocations,
+    admission: &mut Admission,
+    function: u32,
+) -> Result<(FunctionFacts, FuncValidatorAllocations), ScanError> {
+    let types = &module.types;
+    let signature = func_type(types, types.as_ref().core_function_at(function));
+    let params = signature
+        .map(|func| Vec::from(func.params()))
+        .unwrap_or_default();
+    let results = signature
+        .map(|func| Vec::from(func.results()))
+        .unwrap_or_default();
+    let mut validator = pending.validate.into_validator(allocations);
+    let locals = define_locals(&mut validator, &pending.body, &params, admission, function)?;
+    let mut walker = Walker {
+        module,
+        closure,
+        function,
+        cfg: CfgBuilder::new(locals.types.len() as u32),
+        shape: ShapeBuilder::default(),
+        sites: Vec::new(),
+        site_offsets: Vec::new(),
+        reference_outer: Vec::new(),
+        landings: Vec::new(),
+    };
+    let mut reader = pending.body.get_operators_reader()?;
+    while !reader.eof() {
+        let (op, offset) = reader.read_with_offset()?;
+        if let OperatorClass::ClosureOnly(rule) = admit::classify(&op) {
+            admission.reject(
+                rule,
+                String::from("in a closure function"),
+                Some(function),
+                offset,
+            );
+        }
+        walker.operator(&op, offset, &validator, admission);
+        validator.op(offset, &op)?;
+    }
+    reader.finish()?;
+    let facts = walker.finish(locals, results, &pending.body, admission);
+    Ok((facts, validator.into_allocations()))
+}
+
+impl Walker<'_, '_> {
+    fn reject(&self, admission: &mut Admission, rule: Rule, detail: String, offset: u64) {
+        admission.reject(rule, detail, Some(self.function), offset);
+    }
+
+    /// Operand values in the current frame above `skip` from the top, and whether any of them is
+    /// a reference.
+    fn beneath(validator: &FuncValidator<ValidatorResources>, skip: u32) -> (u32, bool) {
+        let Some(frame) = validator.get_control_frame(0) else {
+            return (0, false);
+        };
+        if frame.unreachable {
+            return (0, false);
+        }
+        let above = (validator.operand_stack_height() as usize).saturating_sub(frame.height);
+        let skip = skip as usize;
+        if above <= skip {
+            return (0, false);
+        }
+        let reference = (skip..above).any(|depth| {
+            matches!(validator.get_operand_type(depth), Some(Some(ty)) if admit::is_reference(ty))
+        });
+        ((above - skip) as u32, reference)
+    }
+
+    fn open(
+        &mut self,
+        kind: Kind,
+        ty: BlockType,
+        condition: u32,
+        offset: u64,
+        validator: &FuncValidator<ValidatorResources>,
+    ) -> u32 {
+        let (params, _) = block_arity(&self.module.types, ty);
+        let (outer, reference) = Self::beneath(validator, params + condition);
+        let node = self.shape.open(kind, params, outer, offset);
+        if reference {
+            self.reference_outer.push((node, offset));
+        }
+        node
+    }
+
+    fn operator(
+        &mut self,
+        op: &Operator<'_>,
+        offset: u64,
+        validator: &FuncValidator<ValidatorResources>,
+        admission: &mut Admission,
+    ) {
+        if let Some(callee) = module::callee(op) {
+            self.call(op, callee, offset, validator, admission);
+            return;
+        }
+        match op {
+            Operator::LocalGet { local_index } => self.cfg.local_get(*local_index),
+            Operator::LocalSet { local_index } | Operator::LocalTee { local_index } => {
+                self.cfg.local_set(*local_index)
+            }
+            Operator::Block { blockty } => {
+                self.open(Kind::Block, *blockty, 0, offset, validator);
+                self.cfg.block();
+                return;
+            }
+            Operator::Loop { blockty } => {
+                self.open(Kind::Loop, *blockty, 0, offset, validator);
+                self.cfg.loop_();
+                return;
+            }
+            Operator::If { blockty } => {
+                self.open(Kind::If, *blockty, 1, offset, validator);
+                self.cfg.if_();
+                return;
+            }
+            Operator::TryTable { try_table } => {
+                self.try_table(try_table, offset, validator);
+                return;
+            }
+            Operator::Else => {
+                self.shape.else_();
+                self.cfg.else_();
+                return;
+            }
+            Operator::End => {
+                self.end(admission);
+                return;
+            }
+            Operator::Br { relative_depth } => self.cfg.br(*relative_depth),
+            Operator::BrIf { relative_depth } => self.cfg.br_if(*relative_depth),
+            Operator::BrTable { targets } => {
+                let depths = targets
+                    .targets()
+                    .filter_map(Result::ok)
+                    .chain([targets.default()]);
+                self.cfg.br_table(depths);
+            }
+            Operator::Return => self.cfg.return_(),
+            Operator::Unreachable => self.cfg.unreachable(),
+            Operator::Throw { .. } | Operator::ThrowRef => self.cfg.throw(),
+            _ => {}
+        }
+        self.shape.instruction();
+    }
+
+    fn try_table(
+        &mut self,
+        try_table: &wasmparser::TryTable,
+        offset: u64,
+        validator: &FuncValidator<ValidatorResources>,
+    ) {
+        let labels: Vec<u32> = try_table
+            .catches
+            .iter()
+            .map(|catch| catch_label(*catch))
+            .collect();
+        // Catch labels name frames outside the try_table, so resolve them before opening it.
+        let targets: Vec<Option<u32>> = labels
+            .iter()
+            .map(|label| self.shape.label(*label))
+            .collect();
+        self.cfg.try_table(&labels);
+        let node = self.open(Kind::TryTable, try_table.ty, 0, offset, validator);
+        for (catch, target) in try_table.catches.iter().zip(targets) {
+            let Some(target) = target else { continue };
+            self.landings.push(target);
+            let values = self.payload_values(*catch);
+            if values > 0 && self.shape.nodes[target as usize].kind != Kind::Loop {
+                self.shape.payload_catch(node, target, values);
+            }
+        }
+    }
+
+    fn payload_values(&self, catch: Catch) -> u32 {
+        let tag_params = |tag: u32| {
+            let types = &self.module.types;
+            func_type(types, types.as_ref().tag_at(tag))
+                .map_or(0, |func| func.params().len() as u32)
+        };
+        match catch {
+            Catch::One { tag, .. } => tag_params(tag),
+            Catch::OneRef { tag, .. } => tag_params(tag) + 1,
+            Catch::All { .. } => 0,
+            Catch::AllRef { .. } => 1,
+        }
+    }
+
+    fn end(&mut self, admission: &mut Admission) {
+        self.cfg.end();
+        let Some(node) = self.shape.close() else {
+            return;
+        };
+        if !self.shape.nodes[node as usize].has_site {
+            return;
+        }
+        let Some(&(_, offset)) = self
+            .reference_outer
+            .iter()
+            .find(|(outer, _)| *outer == node)
+        else {
+            return;
+        };
+        let detail = String::from("reference value beneath a construct that holds a site");
+        self.reject(admission, Rule::ReferenceLiveAcrossSite, detail, offset);
+    }
+
+    fn call(
+        &mut self,
+        op: &Operator<'_>,
+        callee: Callee,
+        offset: u64,
+        validator: &FuncValidator<ValidatorResources>,
+        admission: &mut Admission,
+    ) {
+        let tail = matches!(
+            op,
+            Operator::ReturnCall { .. }
+                | Operator::ReturnCallIndirect { .. }
+                | Operator::ReturnCallRef { .. }
+        );
+        let site = self.closure.is_site(self.module, callee);
+        if site {
+            self.site(callee, offset, validator, admission);
+        } else {
+            self.shape.instruction();
+        }
+        self.cfg.call(site);
+        if tail {
+            self.cfg.return_();
+        }
+    }
+
+    fn site(
+        &mut self,
+        callee: Callee,
+        offset: u64,
+        validator: &FuncValidator<ValidatorResources>,
+        admission: &mut Admission,
+    ) {
+        let types = &self.module.types;
+        let (id, type_index, indirect) = match callee {
+            Callee::Direct(function) => (
+                types.as_ref().core_function_at(function),
+                self.module
+                    .function_types
+                    .get(function as usize)
+                    .copied()
+                    .unwrap_or(0),
+                false,
+            ),
+            Callee::Indirect { type_index, .. } => (
+                types.as_ref().core_type_at_in_module(type_index),
+                type_index,
+                true,
+            ),
+        };
+        let (params, results) = func_type(types, id)
+            .map(|func| (Vec::from(func.params()), func.results().len()))
+            .unwrap_or_default();
+        let operands = params.len() as u32 + u32::from(indirect);
+        let (beneath, reference) = Self::beneath(validator, operands);
+        if reference {
+            let detail = String::from("reference value beneath a site's arguments");
+            self.reject(admission, Rule::ReferenceLiveAcrossSite, detail, offset);
+        }
+        let after_type_bytes = if results > 1 {
+            project::leb_bytes(u64::from(type_index))
+        } else {
+            1
+        };
+        self.shape.site(Site { beneath });
+        self.sites.push(SiteModel {
+            indirect,
+            call_bytes: project::call_bytes(callee),
+            zero_bytes: project::zero_bytes(&params),
+            after_type_bytes,
+            post_check_depth: 0,
+        });
+        self.site_offsets.push(offset);
+    }
+
+    fn finish(
+        mut self,
+        locals: Locals,
+        results: Vec<ValType>,
+        body: &FunctionBody<'_>,
+        admission: &mut Admission,
+    ) -> FunctionFacts {
+        let live = core::mem::replace(&mut self.cfg, CfgBuilder::new(0)).solve();
+        let all_live = live.is_none();
+        let mut union = alloc::vec![0u64; locals.types.len().div_ceil(64)];
+        match &live {
+            Some(sets) => {
+                for (set, offset) in sets.iter().zip(&self.site_offsets) {
+                    self.check_references(set, *offset, &locals, admission);
+                    for (word, live) in union.iter_mut().zip(set) {
+                        *word |= live;
+                    }
+                }
+            }
+            None => union.fill(u64::MAX),
+        }
+        if all_live && locals.types.iter().any(|ty| admit::is_reference(*ty)) {
+            let detail =
+                String::from("reference local in a function too large to solve liveness for");
+            let offset = self.site_offsets.first().copied().unwrap_or(0);
+            self.reject(admission, Rule::ReferenceLiveAcrossSite, detail, offset);
+        }
+        let saved = locals
+            .types
+            .iter()
+            .enumerate()
+            .filter(|(index, ty)| {
+                liveness::contains(&union, *index as u32) && !admit::is_reference(**ty)
+            })
+            .map(|(index, ty)| (index as u32, *ty))
+            .collect();
+        let shape = self.shape.finish();
+        for (site, depth) in self.sites.iter_mut().zip(shape.post_check_depths()) {
+            site.post_check_depth = depth;
+        }
+        let catch_landings = shape.catch_landings(&self.landings);
+        FunctionFacts {
+            shape,
+            sites: self.sites,
+            saved,
+            all_live,
+            locals: locals.types.len() as u32,
+            results,
+            catch_landings,
+            body_bytes: (body.range().end - body.range().start) as u32,
+        }
+    }
+
+    fn check_references(
+        &self,
+        set: &[u64],
+        offset: u64,
+        locals: &Locals,
+        admission: &mut Admission,
+    ) {
+        let live_reference = locals.types.iter().enumerate().find(|(index, ty)| {
+            admit::is_reference(**ty) && liveness::contains(set, *index as u32)
+        });
+        if let Some((index, ty)) = live_reference {
+            let detail = format!("{ty} local {index} live across a site");
+            self.reject(admission, Rule::ReferenceLiveAcrossSite, detail, offset);
+        }
+    }
+}
+
+fn catch_label(catch: Catch) -> u32 {
+    match catch {
+        Catch::One { label, .. }
+        | Catch::OneRef { label, .. }
+        | Catch::All { label }
+        | Catch::AllRef { label } => label,
+    }
+}

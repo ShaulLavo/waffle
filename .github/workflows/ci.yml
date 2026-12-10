@@ -31,6 +31,7 @@ jobs:
       network_built: ${{ steps.network-artifact.outputs.cache-hit != 'true' }}
       relay: ${{ steps.select.outputs.relay }}
       relay_server: ${{ steps.select.outputs.relay_server }}
+      wafflify: ${{ steps.select.outputs.wafflify }}
       network: ${{ steps.select.outputs.network }}
       browser: ${{ steps.select.outputs.browser }}
       libc: ${{ steps.select.outputs.libc }}
@@ -877,6 +878,13 @@ jobs:
               - "packages/waffle/tests/fixtures/process-groups-*.ts"
               - "packages/waffle/tests/fixtures/tty-*.ts"
               - "packages/waffle/tests/fixtures/node-worker-scope-entry.ts"
+            wafflify:
+              - ".github/workflows/ci.yml"
+              - "Cargo.toml"
+              - "Cargo.lock"
+              - "rust-toolchain.toml"
+              - "crates/wafflify/**"
+              - "crates/wafflify-cli/**"
             git_browser:
               - ".github/workflows/ci.yml"
               - "packages/git/package.json"
@@ -892,6 +900,7 @@ jobs:
           PATHS_OUTCOME: ${{ steps.paths.outcome }}
           P_RELAY: ${{ steps.paths.outputs.relay }}
           P_RELAY_SERVER: ${{ steps.paths.outputs.relay_server }}
+          P_WAFFLIFY: ${{ steps.paths.outputs.wafflify }}
           P_NETWORK: ${{ steps.paths.outputs.network }}
           P_BROWSER: ${{ steps.paths.outputs.browser }}
           P_LIBC: ${{ steps.paths.outputs.libc }}
@@ -923,6 +932,7 @@ jobs:
           any() { for v in "$@"; do [[ "$v" == true ]] && { echo true; return; }; done; echo false; }
           relay=$(pick "$P_RELAY")
           relay_server=$(pick "$P_RELAY_SERVER")
+          wafflify=$(pick "$P_WAFFLIFY")
           network=$(pick "$P_NETWORK")
           browser=$(pick "$P_BROWSER")
           libc=$(pick "$P_LIBC")
@@ -957,6 +967,7 @@ jobs:
             echo "selection_valid=true"
             echo "relay=$relay"
             echo "relay_server=$relay_server"
+            echo "wafflify=$wafflify"
             echo "network=$network"
             echo "browser=$browser"
             echo "libc=$libc"
@@ -3011,9 +3022,40 @@ jobs:
       - uses: ./.github/actions/save-release-downloads
         if: success() && env.CI_RELEASE_CACHE_INITIAL != ''
 
+  wafflify:
+    name: Wafflify
+    needs: artifacts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.artifacts.outputs.wafflify == 'true'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cache Rust toolchain, Cargo registry and wafflify builds
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.rustup/toolchains
+            ~/.cargo/registry
+            target
+          key: ${{ runner.os }}-${{ runner.arch }}-wafflify-rust-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ hashFiles('crates/wafflify/**', 'crates/wafflify-cli/**') }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-wafflify-rust-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.98.1
+          targets: wasm32-unknown-unknown
+          components: clippy,rustfmt
+      # One job builds and tests both forms: the native CLI and the wasm32-unknown-unknown core.
+      - name: Format, lint and test wafflify natively and for wasm32-unknown-unknown
+        run: |
+          cargo fmt -p wafflify -p wafflify-cli -- --check
+          cargo clippy --locked -p wafflify -p wafflify-cli --all-targets -- -D warnings
+          cargo test --locked -p wafflify -p wafflify-cli
+          cargo clippy --locked -p wafflify --target wasm32-unknown-unknown -- -D warnings
+          cargo build --locked --release -p wafflify --target wasm32-unknown-unknown
+
   gate:
     name: Complete CI gate
-    needs: [artifacts, core, programs, browser-parallel, browser-webkit, relay-server]
+    needs: [artifacts, core, programs, browser-parallel, browser-webkit, relay-server, wafflify]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -3032,6 +3074,7 @@ jobs:
           NETWORK_BUILT: ${{ needs.artifacts.outputs.network_built }}
           RELAY: ${{ needs.artifacts.outputs.relay }}
           RELAY_SERVER_SELECTED: ${{ needs.artifacts.outputs.relay_server }}
+          WAFFLIFY_SELECTED: ${{ needs.artifacts.outputs.wafflify }}
           NETWORK: ${{ needs.artifacts.outputs.network }}
           BROWSER_SELECTED: ${{ needs.artifacts.outputs.browser }}
           LIBC: ${{ needs.artifacts.outputs.libc }}
@@ -3067,6 +3110,7 @@ jobs:
           BROWSER_PARALLEL: ${{ needs.browser-parallel.result }}
           BROWSER_WEBKIT: ${{ needs.browser-webkit.result }}
           RELAY_SERVER: ${{ needs.relay-server.result }}
+          WAFFLIFY: ${{ needs.wafflify.result }}
         run: |
           set -euo pipefail
           if [[ "$ARTIFACTS" != success ]]; then
@@ -3093,7 +3137,7 @@ jobs:
             fi
           }
           for flag in \
-            NETWORK_BUILT RELAY RELAY_SERVER_SELECTED NETWORK BROWSER_SELECTED LIBC NODE_HOST GIT_BROWSER \
+            NETWORK_BUILT RELAY RELAY_SERVER_SELECTED WAFFLIFY_SELECTED NETWORK BROWSER_SELECTED LIBC NODE_HOST GIT_BROWSER \
             LIBC_OR_BROWSER BROWSER_OR_GIT NEED_BROWSER_WASI_SDK PROGRAMS_SELECTED COREUTILS \
             CHECKSUMS SED FINDUTILS SEARCH XARGS_OR_ECHO DIFFUTILS GH JQ CURL AWK TAR GIT_WASI PROCPS PYTHON_LINK \
             ANY_PROGRAM NEED_WASI_SDK NEED_OPTIMIZER NEED_RUST_WASIP1 NEED_WASI_LIBC SITE_SELECTED; do
@@ -3141,10 +3185,11 @@ jobs:
           check_conditional browser-parallel "$BROWSER_PARALLEL" "$BROWSER_OR_GIT"
           check_conditional browser-webkit "$BROWSER_WEBKIT" "$LIBC_OR_BROWSER"
           check_conditional relay-server "$RELAY_SERVER" "$RELAY_SERVER_SELECTED"
+          check_conditional wafflify "$WAFFLIFY" "$WAFFLIFY_SELECTED"
 
   publish-report:
     name: Publish CI report
-    needs: [artifacts, core, programs, browser-parallel, browser-webkit, relay-server, gate]
+    needs: [artifacts, core, programs, browser-parallel, browser-webkit, relay-server, wafflify, gate]
     if: always()
     continue-on-error: true
     runs-on: ubuntu-24.04
@@ -3209,6 +3254,7 @@ jobs:
           BROWSER_PARALLEL_RESULT: ${{ needs.browser-parallel.result }}
           BROWSER_WEBKIT_RESULT: ${{ needs.browser-webkit.result }}
           RELAY_SERVER_RESULT: ${{ needs.relay-server.result }}
+          WAFFLIFY_RESULT: ${{ needs.wafflify.result }}
         run: |
           set -euo pipefail
           record_job() {
@@ -3232,6 +3278,7 @@ jobs:
           record_job "browser-parallel" "$BROWSER_PARALLEL_RESULT"
           record_job "browser-webkit" "$BROWSER_WEBKIT_RESULT"
           record_job "relay-server" "$RELAY_SERVER_RESULT"
+          record_job "wafflify" "$WAFFLIFY_RESULT"
       - name: Publish CI report
         if: steps.install-standards.outcome == 'success'
         continue-on-error: true
@@ -3245,6 +3292,7 @@ jobs:
           BROWSER_PARALLEL_RESULT: ${{ needs.browser-parallel.result }}
           BROWSER_WEBKIT_RESULT: ${{ needs.browser-webkit.result }}
           RELAY_SERVER_RESULT: ${{ needs.relay-server.result }}
+          WAFFLIFY_RESULT: ${{ needs.wafflify.result }}
           PR_DRAFT: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft }}
           IS_FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
           GITHUB_TOKEN: ${{ github.token }}
@@ -3256,7 +3304,7 @@ jobs:
           any_cancelled=false
           for result in \
             "$GATE_RESULT" "$ARTIFACTS_RESULT" "$CORE_RESULT" "$PROGRAMS_RESULT" \
-            "$BROWSER_PARALLEL_RESULT" "$BROWSER_WEBKIT_RESULT" "$RELAY_SERVER_RESULT"; do
+            "$BROWSER_PARALLEL_RESULT" "$BROWSER_WEBKIT_RESULT" "$RELAY_SERVER_RESULT" "$WAFFLIFY_RESULT"; do
             if [[ "$result" == cancelled ]]; then
               any_cancelled=true
               break
