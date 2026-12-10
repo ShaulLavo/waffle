@@ -54,7 +54,8 @@ export async function opConnect(
   return withClaim(services, lane, SlotAccess.CONNECT, async (claimed) => {
     const datagram = claimed.endpoint.datagram;
     if (datagram) {
-      return connectDatagram(datagram, payload, () => isOpCancelled(lane, control));
+      const egress = lane.activeContext.egress;
+      return connectDatagram(datagram, payload, egress, () => isOpCancelled(lane, control));
     }
     if (payload.byteLength === 1 && payload[0] === NET_DOMAIN_UNSPEC) {
       return doneReply(EAFNOSUPPORT);

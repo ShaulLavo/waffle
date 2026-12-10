@@ -1,0 +1,359 @@
+import { expect, test } from "bun:test";
+import {
+  EACCES,
+  EAGAIN,
+  ECONNREFUSED,
+  ECONNRESET,
+  EMSGSIZE,
+  ENETUNREACH,
+} from "../core/control/errno.js";
+import { EGRESS_RECORDS } from "../browser/net/datagram-egress.js";
+import {
+  KernelSocketTable,
+  NetDomain,
+  type KernelSocketEndpoint,
+} from "../browser/net/endpoints.js";
+import { NetNamespace } from "../browser/net/namespace.js";
+import { EndpointWake, IpFamily } from "../browser/net/net-constants.js";
+import {
+  NetConnectError,
+  type NetDatagramAssociation,
+  type NetDatagramTarget,
+  type NetworkEgress,
+} from "../browser/net/outbound.js";
+import type { PeerAddr } from "../browser/net/protocol.js";
+import { encodeWireSockAddr, NET_REPLY_DONE } from "../browser/net/socket-lane-layout.js";
+import { sendDatagram, type DatagramWait } from "../browser/net/socket-router-datagram.js";
+import { udp, v4, v6, withTable } from "./datagram-table.js";
+
+// The kernel half of external UDP: routing through the caller's egress record, the commit and
+// drop rules, the association's single record, failures as pending errors, and its lifetime.
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+const PEER = "198.51.100.7";
+
+/** A page carrier the test drives: it accepts sends while `accepting`, and records them. */
+class FakeAssociation implements NetDatagramAssociation {
+  readonly sent: { readonly target: NetDatagramTarget; readonly text: string }[] = [];
+  accepting = true;
+  closeCalls = 0;
+  private handler: ((from: PeerAddr, bytes: Uint8Array) => void) | undefined;
+  private readonly waiters: (() => void)[] = [];
+  private readonly ended = Promise.withResolvers<NetConnectError | undefined>();
+  readonly closed = this.ended.promise;
+
+  trySend(target: NetDatagramTarget, bytes: Uint8Array): boolean {
+    if (!this.accepting) return false;
+    this.sent.push({ target, text: dec.decode(bytes) });
+    return true;
+  }
+
+  writable(): Promise<void> {
+    if (this.accepting) return Promise.resolve();
+    return new Promise((resolve) => this.waiters.push(resolve));
+  }
+
+  /** Accept sends again and wake the link's `writable()` wait. */
+  open(): void {
+    this.accepting = true;
+    for (const wake of this.waiters.splice(0)) wake();
+  }
+
+  onDatagram(handler: (from: PeerAddr, bytes: Uint8Array) => void): void {
+    this.handler = handler;
+  }
+
+  deliver(from: PeerAddr, text: string): void {
+    this.handler!(from, enc.encode(text));
+  }
+
+  end(error: NetConnectError | undefined): void {
+    this.ended.resolve(error);
+  }
+
+  close(): void {
+    this.closeCalls++;
+    this.ended.resolve(undefined);
+  }
+}
+
+/** A record whose datagram egress hands out `FakeAssociation`s, or holds opens until released. */
+function fakeEgress(options: { hold?: boolean; refuse?: NetConnectError } = {}) {
+  const associations: FakeAssociation[] = [];
+  const opens: { family: number; signal: AbortSignal }[] = [];
+  const held: ((association: FakeAssociation) => void)[] = [];
+  const egress: NetworkEgress = {
+    datagram: {
+      open: async (family, signal) => {
+        opens.push({ family, signal });
+        if (options.refuse) throw options.refuse;
+        const association = new FakeAssociation();
+        associations.push(association);
+        if (options.hold) await new Promise<void>((resolve) => held.push(() => resolve()));
+        return association;
+      },
+    },
+  };
+  return {
+    egress,
+    associations,
+    opens,
+    release: () => {
+      for (const resume of held.splice(0)) resume(associations[0]!);
+    },
+  };
+}
+
+const settle = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+const from = (address: string, port: number, family: IpFamily = IpFamily.V4): PeerAddr => ({
+  address,
+  port,
+  family,
+});
+
+function send(ep: KernelSocketEndpoint, text: string, egress: NetworkEgress | undefined): number {
+  return ep.datagram!.send(enc.encode(text), v4(PEER, 7000), egress);
+}
+
+function received(ep: KernelSocketEndpoint) {
+  const got = ep.datagram!.receive(65_536, false);
+  return got && { text: dec.decode(got.bytes), source: got.source };
+}
+
+test("external UDP without datagram egress is unreachable", async () => {
+  await withTable(async (table) => {
+    const ep = udp(table);
+    const connectOnly: NetworkEgress = { connect: async () => Promise.reject(new Error("no")) };
+    expect(send(ep, "x", undefined)).toBe(ENETUNREACH);
+    expect(send(ep, "x", connectOnly)).toBe(ENETUNREACH);
+    expect(ep.datagram!.connect(v4(PEER, 7000), undefined)).toBe(ENETUNREACH);
+    expect(ep.datagram!.connect(v4(PEER, 7000), connectOnly)).toBe(ENETUNREACH);
+    // Nothing bound a port for the refused calls.
+    expect(ep.localAddr).toBeUndefined();
+  });
+});
+
+test("a connected external peer leaves the wildcard source; nothing opens before a send", async () => {
+  await withTable(async (table) => {
+    const { egress, opens, associations } = fakeEgress();
+    const ep = udp(table);
+    expect(ep.datagram!.connect(v4(PEER, 7000), egress)).toBe(0);
+    expect(opens).toHaveLength(0);
+    expect(ep.localAddr).toMatchObject({ domain: 1, address: "0.0.0.0" });
+    expect(ep.peerAddr).toEqual(v4(PEER, 7000));
+    expect(ep.datagram!.send(enc.encode("hi"), undefined, egress)).toBe(0);
+    await settle();
+    expect(opens.map((open) => open.family)).toEqual([4]);
+    expect(associations[0]!.sent).toEqual([{ target: { host: PEER, port: 7000 }, text: "hi" }]);
+    // Only the connected peer's datagrams are queued, under its address.
+    associations[0]!.deliver(from("203.0.113.9", 7000), "other host");
+    associations[0]!.deliver(from(PEER, 7001), "other port");
+    associations[0]!.deliver(from(PEER, 7000), "peer");
+    expect(received(ep)).toEqual({ text: "peer", source: v4(PEER, 7000) });
+    expect(received(ep)).toBeUndefined();
+  });
+});
+
+test("IPv6 sockets open IPv6 associations and see IPv4 peers v4-mapped", async () => {
+  await withTable(async (table) => {
+    const { egress, opens, associations } = fakeEgress();
+    const ep = udp(table, NetDomain.INET6);
+    expect(ep.datagram!.send(new Uint8Array(65_508), v6(`::ffff:${PEER}`, 7000), egress)).toBe(
+      EMSGSIZE,
+    );
+    expect(ep.datagram!.send(enc.encode("v6"), v6("2001:db8::7", 53), egress)).toBe(0);
+    await settle();
+    expect(opens.map((open) => open.family)).toEqual([6]);
+    associations[0]!.deliver(from(PEER, 7000), "mapped");
+    associations[0]!.deliver(from("2001:0db8:0:0::7", 53, IpFamily.V6), "v6");
+    associations[0]!.deliver(from("not an address", 53), "dropped");
+    associations[0]!.deliver(from(PEER, 0), "dropped");
+    expect(received(ep)).toEqual({ text: "mapped", source: v6(`::ffff:${PEER}`, 7000) });
+    expect(received(ep)).toEqual({ text: "v6", source: v6("2001:db8::7", 53) });
+    expect(received(ep)).toBeUndefined();
+  });
+});
+
+test("sends commit before the association opens, within the record and byte bounds", async () => {
+  await withTable(async (table) => {
+    const { egress, associations, release } = fakeEgress({ hold: true });
+    const ep = udp(table);
+    for (let i = 0; i < EGRESS_RECORDS; i++) expect(send(ep, String(i), egress)).toBe(0);
+    expect(send(ep, "over", egress)).toBe(EAGAIN);
+    expect(ep.readiness().writable).toBe(false);
+    let wakes = 0;
+    ep.onStateChange(() => wakes++);
+    release();
+    await settle();
+    const sent = associations[0]!.sent.map((entry) => entry.text);
+    expect(sent).toEqual(Array.from({ length: EGRESS_RECORDS }, (_, i) => String(i)));
+    expect(ep.readiness().writable).toBe(true);
+    expect(wakes).toBeGreaterThan(0);
+
+    // SO_SNDBUF bounds committed bytes; an empty queue admits any one datagram.
+    const small = udp(table);
+    small.setBufferSize("snd", 4096);
+    const carrier = fakeEgress();
+    expect(small.datagram!.send(new Uint8Array(5000), v4(PEER, 7000), carrier.egress)).toBe(0);
+    await settle();
+    carrier.associations[0]!.accepting = false;
+    for (let i = 0; i < 4; i++) {
+      expect(small.datagram!.send(new Uint8Array(1000), v4(PEER, 7000), carrier.egress)).toBe(0);
+    }
+    expect(small.datagram!.send(new Uint8Array(1000), v4(PEER, 7000), carrier.egress)).toBe(EAGAIN);
+    carrier.associations[0]!.open();
+    await settle();
+    expect(carrier.associations[0]!.sent).toHaveLength(5);
+  });
+});
+
+test("an association is bound to the record that opened it", async () => {
+  await withTable(async (table) => {
+    const a = fakeEgress();
+    const b = fakeEgress();
+    const ep = udp(table);
+    expect(send(ep, "a", a.egress)).toBe(0);
+    expect(send(ep, "b", b.egress)).toBe(EACCES);
+    expect(send(ep, "none", undefined)).toBe(EACCES);
+    expect(send(ep, "a again", a.egress)).toBe(0);
+    await settle();
+    expect(b.opens).toHaveLength(0);
+    expect(a.associations[0]!.sent.map((entry) => entry.text)).toEqual(["a", "a again"]);
+  });
+});
+
+test("an association failure becomes the pending error and drops what was committed", async () => {
+  await withTable(async (table) => {
+    const refused = fakeEgress({ refuse: new NetConnectError("EACCES", "denied") });
+    const ep = udp(table);
+    expect(send(ep, "denied", refused.egress)).toBe(0);
+    await settle();
+    expect(ep.readiness()).toMatchObject({ readable: true, error: true });
+    expect(ep.takeSoError()).toBe(EACCES);
+
+    // A later send opens a fresh association with the caller's record.
+    const working = fakeEgress();
+    expect(send(ep, "fresh", working.egress)).toBe(0);
+    await settle();
+    const association = working.associations[0]!;
+    association.accepting = false;
+    expect(send(ep, "stranded", working.egress)).toBe(0);
+    association.end(new NetConnectError("ECONNREFUSED", "gone"));
+    await settle();
+    expect(ep.takeSoError()).toBe(ECONNREFUSED);
+    expect(association.sent.map((entry) => entry.text)).toEqual(["fresh"]);
+    expect(association.closeCalls).toBe(1);
+
+    // A clean close under the socket is a reset; a throwing carrier is too.
+    const clean = fakeEgress();
+    expect(send(ep, "x", clean.egress)).toBe(0);
+    await settle();
+    clean.associations[0]!.end(undefined);
+    await settle();
+    expect(ep.takeSoError()).toBe(ECONNRESET);
+    const throwing = fakeEgress();
+    expect(send(ep, "x", throwing.egress)).toBe(0);
+    await settle();
+    throwing.associations[0]!.trySend = () => {
+      throw new Error("carrier broke");
+    };
+    expect(send(ep, "y", throwing.egress)).toBe(0);
+    expect(ep.takeSoError()).toBe(ECONNRESET);
+  });
+});
+
+test("last close aborts a pending open and closes the association that opens late", async () => {
+  await withTable(async (table) => {
+    const { egress, opens, associations, release } = fakeEgress({ hold: true });
+    const ep = udp(table);
+    expect(send(ep, "x", egress)).toBe(0);
+    await settle();
+    table.onLastFdClosed(ep.id);
+    expect(opens[0]!.signal.aborted).toBe(true);
+    release();
+    await settle();
+    expect(associations[0]!.closeCalls).toBe(1);
+    expect(associations[0]!.sent).toHaveLength(0);
+  });
+});
+
+test("runtime disposal closes open associations", async () => {
+  const ns = await NetNamespace.create();
+  const table = new KernelSocketTable(ns);
+  const { egress, associations } = fakeEgress();
+  const ep = udp(table);
+  expect(send(ep, "x", egress)).toBe(0);
+  await settle();
+  table.dispose();
+  ns.dispose();
+  expect(associations[0]!.closeCalls).toBe(1);
+  // A datagram arriving after disposal reaches nothing.
+  associations[0]!.deliver(from(PEER, 7000), "late");
+});
+
+/** The reply a test control returns when it interrupts a parked send. */
+const INTERRUPTED = { kind: -1, errno: 0 } as const;
+
+/** A blocking `sendDatagram` control whose wait resolves on the next endpoint change. */
+function blockingControl(ep: KernelSocketEndpoint, cancelled: () => boolean): DatagramWait {
+  return {
+    nonBlock: false,
+    timedOut: () => false,
+    interrupted: () => (cancelled() ? INTERRUPTED : undefined),
+    wait: () =>
+      new Promise((resolve) => {
+        const unsubscribe = ep.onStateChange(() => {
+          unsubscribe();
+          resolve(EndpointWake.Changed);
+        });
+      }),
+  };
+}
+
+test("a blocking send parks while committed datagrams are full and finishes once they drain", async () => {
+  await withTable(async (table) => {
+    const { egress, associations } = fakeEgress();
+    const ep = udp(table);
+    const to = encodeWireSockAddr(v4(PEER, 7000))!;
+    expect(send(ep, "0", egress)).toBe(0);
+    await settle();
+    const association = associations[0]!;
+    association.accepting = false;
+    for (let i = 1; i <= EGRESS_RECORDS; i++) expect(send(ep, String(i), egress)).toBe(0);
+    const payload = enc.encode("parked");
+    const control = blockingControl(ep, () => false);
+    const parked = sendDatagram(ep, ep.datagram!, payload, payload.byteLength, to, egress, control);
+    let done = false;
+    void parked.then(() => (done = true));
+    await settle();
+    expect(done).toBe(false);
+    association.open();
+    const reply = await parked;
+    expect(reply).toMatchObject({ kind: NET_REPLY_DONE, errno: 0, val0: payload.byteLength });
+    await settle();
+    expect(association.sent.at(-1)?.text).toBe("parked");
+
+    // A send interrupted while parked has committed nothing.
+    association.accepting = false;
+    for (let i = 0; i < EGRESS_RECORDS; i++) send(ep, String(i), egress);
+    let cancel = false;
+    const stopping = blockingControl(ep, () => cancel);
+    const interrupted = sendDatagram(
+      ep,
+      ep.datagram!,
+      payload,
+      payload.byteLength,
+      to,
+      egress,
+      stopping,
+    );
+    await settle();
+    cancel = true;
+    ep.notifyChange();
+    expect(await interrupted).toBe(INTERRUPTED);
+    association.open();
+    await settle();
+    expect(association.sent.filter((entry) => entry.text === "parked")).toHaveLength(1);
+  });
+});

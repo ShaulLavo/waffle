@@ -1,6 +1,4 @@
-import { ErrnoName } from "../../core/control/errno-name.ts";
 import {
-  EACCES,
   EADDRINUSE,
   EADDRNOTAVAIL,
   EAFNOSUPPORT,
@@ -9,7 +7,6 @@ import {
   EBADF,
   ECONNREFUSED,
   ECONNRESET,
-  EHOSTUNREACH,
   EINVAL,
   EISCONN,
   ENETUNREACH,
@@ -19,7 +16,6 @@ import {
   ENOTSUP,
   EPIPE,
   EPROTONOSUPPORT,
-  ETIMEDOUT,
 } from "../../core/control/errno.js";
 import { isIpv4MappedAddress, tcpAddress } from "./address.js";
 import { DATAGRAM_BUFFER, DatagramSocket } from "./datagram.js";
@@ -62,7 +58,7 @@ import {
   type SocketKey,
   type SocketSink,
 } from "./namespace.js";
-import type { NetConnect } from "./outbound.js";
+import { netErrorErrno, type NetConnect } from "./outbound.js";
 import { OutboundSocket, type OutboundSink } from "./outbound-socket.js";
 import { AGAIN, type NetError, type PeerAddr } from "./protocol.js";
 import { abstractNameError } from "./unix-paths.js";
@@ -278,23 +274,6 @@ function encodeOptionTimeval(sec: bigint, usec: bigint): Uint8Array {
   view.setBigInt64(0, sec, true);
   view.setBigInt64(8, usec, true);
   return out;
-}
-
-function mapNetErrorCode(code: string | undefined): number {
-  switch (code) {
-    case ErrnoName.EACCES:
-      return EACCES;
-    case "ECONNREFUSED":
-      return ECONNREFUSED;
-    case "ETIMEDOUT":
-      return ETIMEDOUT;
-    case "EHOSTUNREACH":
-      return EHOSTUNREACH;
-    case "ENETUNREACH":
-      return ENETUNREACH;
-    default:
-      return ECONNRESET;
-  }
 }
 
 function mapTcpConnectStatus(status: number): number {
@@ -743,7 +722,7 @@ export class KernelSocketEndpoint {
       },
       error: (failure: NetError) => {
         if (stale()) return;
-        const errno = mapNetErrorCode(failure.code);
+        const errno = netErrorErrno(failure.code);
         this.setSoError(errno);
         if (this.state === SocketState.Connecting) {
           this.state = this.registration ? SocketState.Bound : SocketState.Unbound;

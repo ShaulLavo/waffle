@@ -240,7 +240,7 @@ function bytesToBinaryString(bytes: Uint8Array): string {
   return out;
 }
 
-function parseIpv4Bytes(address: string): Uint8Array | undefined {
+export function parseIpv4Bytes(address: string): Uint8Array | undefined {
   const parts = address.split(".");
   if (parts.length !== 4) return undefined;
   const out = new Uint8Array(4);
@@ -289,7 +289,7 @@ function parseIpv6Halves(input: string):
   return { left, right, hasCompress: doubleIdx >= 0 };
 }
 
-function parseIpv6Bytes(address: string): Uint8Array | undefined {
+export function parseIpv6Bytes(address: string): Uint8Array | undefined {
   let text = address;
   let trailingV4: Uint8Array | undefined;
   const lastColon = text.lastIndexOf(":");
@@ -316,7 +316,7 @@ function parseIpv6Bytes(address: string): Uint8Array | undefined {
   return out;
 }
 
-function formatIpv6Bytes(bytes: Uint8Array): string {
+export function formatIpv6Bytes(bytes: Uint8Array): string {
   const groups: number[] = [];
   for (let i = 0; i < 8; i++) {
     groups.push((bytes[i * 2]! << 8) | bytes[i * 2 + 1]!);
