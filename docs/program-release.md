@@ -101,12 +101,14 @@ The command:
    comment, and a pin for a file the package does not ship. It fills the placeholders and reads the
    comments through the same parse as any other script, so a filled template that still does not
    parse is refused. Pin a template only when each placeholder stands for a single expression, as
-   CPython's JSON does: `null` then reads the surrounding code the way the real value would, while a
-   placeholder at the start of a statement could turn a following `/` into a regular expression and
-   change which comments the parse sees. A comment names a licence with an `SPDX-License-Identifier:` line, which must
-   hold an SPDX expression, or with an `@license` tag whose value is one. `spdx-expression-parse`
-   recognises the expression against the full SPDX licence list, and the release policy then decides
-   whether each licence is allowed.
+   CPython's does in `const EMBEDDED_DATA = {{FLAMEGRAPH_DATA}};`. The `null` fill then parses the
+   code around it the way the real value does. A value that is not an expression breaks this: `{}`
+   at the start of a statement is a block, so a `/` after it starts a regular expression in the
+   real file but is a division after `null`, and the gate would read different comments. A comment
+   names a licence with an `SPDX-License-Identifier:` line, which must hold an SPDX expression, or
+   with an `@license` tag whose value is one. `spdx-expression-parse` recognises the expression
+   against the full SPDX licence list, and the release policy then decides whether each licence is
+   allowed.
 8. Writes the package tarballs, corresponding-source tarballs, `program-release.json` using schema
    `waffle-program-release/3`, `SHA256SUMS`, and `SOURCE-SHA256SUMS` into `OUT/assets`.
 
