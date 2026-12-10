@@ -18,6 +18,11 @@ concurrency:
 env:
   GITHUB_TOKEN: ${{ github.token }}
   BUN_VERSION: "1.4.4"
+  NODE_VERSION: "26.12.1"
+  WASI_SDK_SHA256: b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4
+  # CPython's build driver needs Python 3.13 or later (-X cpu_count); the runner has 3.12.
+  PYTHON_DRIVER_URL: https://github.com/astral-sh/python-build-standalone/releases/download/20261110/cpython-3.14.10%2B20261110-x86_64-unknown-linux-gnu-install_only.tar.gz
+  PYTHON_DRIVER_SHA256: 3fe0d7c0538eb5d190c34582992d26230532551355cbd789fabc6591621cfc07
 
 jobs:
   artifacts:
@@ -213,6 +218,7 @@ jobs:
               - "packages/waffle/tests/runtime-size.test.ts"
             coreutils:
               - ".github/workflows/ci.yml"
+              - ".github/actions/wasi-libc-cache/**"
               - ".github/actions/release-downloads/**"
               - ".github/actions/save-release-downloads/**"
               - ".github/actions/setup-tools/**"
@@ -255,6 +261,7 @@ jobs:
               - "packages/ripgrep/tests/helpers/rg-fixtures.ts"
             checksums:
               - ".github/workflows/ci.yml"
+              - ".github/actions/wasi-libc-cache/**"
               - ".github/actions/release-downloads/**"
               - ".github/actions/save-release-downloads/**"
               - ".github/actions/setup-tools/**"
@@ -316,6 +323,7 @@ jobs:
             sed:
               - "tools/program-locales/**"
               - ".github/workflows/ci.yml"
+              - ".github/actions/wasi-libc-cache/**"
               - ".github/actions/release-downloads/**"
               - ".github/actions/save-release-downloads/**"
               - ".github/actions/setup-tools/**"
@@ -348,6 +356,7 @@ jobs:
               - "packages/sed/**"
             findutils:
               - ".github/workflows/ci.yml"
+              - ".github/actions/wasi-libc-cache/**"
               - ".github/actions/release-downloads/**"
               - ".github/actions/save-release-downloads/**"
               - ".github/actions/setup-tools/**"
@@ -389,6 +398,7 @@ jobs:
               - "packages/ripgrep/tests/helpers/rg-fixtures.ts"
             search:
               - ".github/workflows/ci.yml"
+              - ".github/actions/wasi-libc-cache/**"
               - ".github/actions/release-downloads/**"
               - ".github/actions/save-release-downloads/**"
               - ".github/actions/setup-tools/**"
@@ -462,6 +472,7 @@ jobs:
               - "packages/tar/**"
             diffutils:
               - ".github/workflows/ci.yml"
+              - ".github/actions/wasi-libc-cache/**"
               - ".github/actions/ubuntu-main-archive/**"
               - ".github/actions/release-downloads/**"
               - ".github/actions/save-release-downloads/**"
@@ -506,6 +517,7 @@ jobs:
               - "packages/gh/**"
             jq:
               - ".github/workflows/ci.yml"
+              - ".github/actions/wasi-libc-cache/**"
               - ".github/actions/ubuntu-main-archive/**"
               - ".github/actions/release-downloads/**"
               - ".github/actions/save-release-downloads/**"
@@ -550,6 +562,7 @@ jobs:
               - "packages/curl/**"
             awk:
               - ".github/workflows/ci.yml"
+              - ".github/actions/wasi-libc-cache/**"
               - ".github/actions/ubuntu-main-archive/**"
               - ".github/actions/release-downloads/**"
               - ".github/actions/save-release-downloads/**"
@@ -581,6 +594,7 @@ jobs:
               - "packages/awk/**"
             tar:
               - ".github/workflows/ci.yml"
+              - ".github/actions/wasi-libc-cache/**"
               - ".github/actions/ubuntu-main-archive/**"
               - ".github/actions/release-downloads/**"
               - ".github/actions/save-release-downloads/**"
@@ -612,6 +626,7 @@ jobs:
               - "packages/tar/**"
             git_wasi:
               - ".github/workflows/ci.yml"
+              - ".github/actions/wasi-libc-cache/**"
               - ".github/actions/ubuntu-main-archive/**"
               - ".github/actions/release-downloads/**"
               - ".github/actions/save-release-downloads/**"
@@ -730,9 +745,9 @@ jobs:
               - "packages/waffle/testing/**"
             # CPython's browser and network gates in browser-webkit. CPython is the one sysroot
             # family no other check builds, and its configure decides from the sysroot which libc
-            # functions it calls, so every input of the compile selects the gates (the cache key
-            # on its staged assets is a subset of this list), as do the package, its tests, and
-            # the network module and browser/net host behind its runtime_net imports.
+            # functions it calls, so every input of the compile selects the gates (every cache key
+            # input on its staged assets, by real path), as do the package, its tests, and the
+            # network module and browser/net host behind its runtime_net imports.
             python_browser:
               - ".github/workflows/ci.yml"
               - "package.json"
@@ -741,6 +756,7 @@ jobs:
               - ".github/actions/save-release-downloads/**"
               - ".github/actions/setup-tools/**"
               - ".github/actions/playwright-browsers/**"
+              - ".github/actions/wasi-libc-cache/**"
               - "tools/ci-*.ts"
               - "tools/program-build-tools.ts"
               - "tools/program-derivation.ts"
@@ -750,13 +766,32 @@ jobs:
               - "tools/program-optimize.ts"
               - "tools/program-symbols.ts"
               - "tools/tar-gz.ts"
-              - "tools/wasm-format.ts"
               - "tools/wasi-libc-install.ts"
               - "tools/wasi-command-startup-inventory.ts"
               - "tools/program-wasi-command.ts"
               - "packages/waffle/scripts/wasi-libc.json"
               - "packages/waffle/scripts/build-wasi-libc.sh"
               - "packages/python/**"
+              - "packages/waffle/core/control/bootstrap-claim.ts"
+              - "packages/waffle/core/control/cells.ts"
+              - "packages/waffle/core/control/errno-name.ts"
+              - "packages/waffle/core/control/errno.ts"
+              - "packages/waffle/core/control/errors.ts"
+              - "packages/waffle/core/control/signal-restart.ts"
+              - "packages/waffle/memory/allocator.ts"
+              - "packages/waffle/memory/control.ts"
+              - "packages/waffle/memory/wasm-format.ts"
+              - "packages/waffle/proc/control.ts"
+              - "packages/waffle/proc/directory/arbiter.ts"
+              - "packages/waffle/proc/intrinsics.ts"
+              - "packages/waffle/proc/intrinsics/channels.ts"
+              - "packages/waffle/proc/intrinsics/core.ts"
+              - "packages/waffle/proc/intrinsics/host.ts"
+              - "packages/waffle/proc/outcome.ts"
+              - "packages/waffle/proc/signals.ts"
+              - "packages/waffle/proc/start-diagnostic.ts"
+              - "packages/waffle/proc/start-errno.ts"
+              - "packages/waffle/proc/types.ts"
               - "packages/waffle/Cargo.toml"
               - "packages/waffle/Cargo.lock"
               - "packages/waffle/rust-toolchain.toml"
@@ -1111,7 +1146,7 @@ jobs:
       - uses: ./.github/actions/setup-tools
         with:
           bun-version: ${{ env.BUN_VERSION }}
-          node-version: "26.12.1"
+          node-version: ${{ env.NODE_VERSION }}
       - name: Cache Bun package downloads
         id: bun-cache
         uses: actions/cache@v4
@@ -1482,7 +1517,7 @@ jobs:
       - uses: ./.github/actions/setup-tools
         with:
           bun-version: ${{ env.BUN_VERSION }}
-          node-version: "26.12.1"
+          node-version: ${{ env.NODE_VERSION }}
       - name: Restore Bun package downloads
         uses: actions/cache/restore@v4
         with:
@@ -1514,14 +1549,14 @@ jobs:
         if: needs.artifacts.outputs.need_wasi_sdk == 'true'
         with:
           path: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
-          key: ${{ runner.os }}-wasi-sdk-34-b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4
+          key: ${{ runner.os }}-wasi-sdk-34-${{ env.WASI_SDK_SHA256 }}
       - name: Install pinned wasi-sdk 34
         if: needs.artifacts.outputs.need_wasi_sdk == 'true' && steps.sdk.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP"
           node "$GITHUB_WORKSPACE/tools/ci-release-download.ts" https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-34/wasi-sdk-34.0-x86_64-linux.tar.gz wasi-sdk.tar.gz 300000
-          printf '%s  %s\n' b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4 wasi-sdk.tar.gz | sha256sum --check --status
+          printf '%s  %s\n' "$WASI_SDK_SHA256" wasi-sdk.tar.gz | sha256sum --check --status
           tar -xzf wasi-sdk.tar.gz
           rm wasi-sdk.tar.gz
       - uses: ./.github/actions/program-optimizer
@@ -1548,12 +1583,8 @@ jobs:
           targets: wasm32-wasip1
           components: rustfmt
       - name: Cache singular patched libc for guest programs
-        id: wasi-libc-cache
         if: needs.artifacts.outputs.need_wasi_libc == 'true'
-        uses: actions/cache@v4
-        with:
-          path: .build/wasi-libc
-          key: wasi-libc-34.0-runner-temp-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/program-build-tools.ts', 'tools/program-fork-verifier.ts', 'tools/program-fork-wasm.ts', 'packages/waffle/memory/wasm-format.ts', 'tools/program-optimize.ts', 'tools/program-derivation.ts', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/scripts/wasi-libc.json', 'tools/tar-gz.ts', 'tools/ci-release-download.ts', 'tools/wasi-libc-install.ts') }}
+        uses: ./.github/actions/wasi-libc-cache
 
       # Programs checks (each gated by its exact path filter).
       - name: Fetch locked Cargo sources for selected program checks
@@ -2486,7 +2517,7 @@ jobs:
       - uses: ./.github/actions/setup-tools
         with:
           bun-version: ${{ env.BUN_VERSION }}
-          node-version: "26.12.1"
+          node-version: ${{ env.NODE_VERSION }}
       - name: Restore Bun package downloads
         uses: actions/cache/restore@v4
         with:
@@ -2521,14 +2552,14 @@ jobs:
         if: needs.artifacts.outputs.browser == 'true'
         with:
           path: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
-          key: ${{ runner.os }}-wasi-sdk-34-b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4
+          key: ${{ runner.os }}-wasi-sdk-34-${{ env.WASI_SDK_SHA256 }}
       - name: Install pinned wasi-sdk 34
         if: needs.artifacts.outputs.browser == 'true' && steps.sdk.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP"
           node "$GITHUB_WORKSPACE/tools/ci-release-download.ts" https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-34/wasi-sdk-34.0-x86_64-linux.tar.gz wasi-sdk.tar.gz 300000
-          printf '%s  %s\n' b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4 wasi-sdk.tar.gz | sha256sum --check --status
+          printf '%s  %s\n' "$WASI_SDK_SHA256" wasi-sdk.tar.gz | sha256sum --check --status
           tar -xzf wasi-sdk.tar.gz
           rm wasi-sdk.tar.gz
       - name: Restore Rust threads toolchain for browser fixtures
@@ -2659,7 +2690,7 @@ jobs:
       - uses: ./.github/actions/setup-tools
         with:
           bun-version: ${{ env.BUN_VERSION }}
-          node-version: "26.12.1"
+          node-version: ${{ env.NODE_VERSION }}
       - name: Restore Bun package downloads
         uses: actions/cache/restore@v4
         with:
@@ -2690,39 +2721,37 @@ jobs:
           chmod +x "$binary"
           echo "WAFFLE_RELAY_SERVER_BIN=$binary" >> "$GITHUB_ENV"
       - run: bun run prepare:package
-      # Python's browser gates serve CPython from packages/python/assets. The key hashes exactly
-      # what the compile reads: build-test-assets.ts and its import closure, the CPython pin, the
-      # host runner the build executes guests with, and the libc pin and recipe. The SDK and the
-      # build-driver Python are pinned below; bump the key's version when either moves.
+      # Python's browser gates serve CPython from packages/python/assets. The key hashes every
+      # file the compile reads: the real paths of build-test-assets.ts's import closure and of
+      # the command harness the build runs guests with (with its runtime imports), the CPython
+      # pin, and the libc pin and recipe. The SDK, Node and build-driver pins come from the
+      # workflow env.
       - name: Restore CPython test assets
         id: python-assets
         if: needs.artifacts.outputs.python_browser == 'true'
         uses: actions/cache/restore@v4
         with:
           path: packages/python/assets
-          key: python-test-assets-v1-${{ runner.os }}-${{ runner.arch }}-sdk34-b761e3a0-driver3.14.10-${{ hashFiles('packages/python/scripts/build-test-assets.ts', 'packages/python/scripts/build-python.ts', 'packages/python/scripts/python-source.ts', 'packages/python/scripts/waffle-source.ts', 'packages/python/third-party/cpython/**', 'tools/program-wasi-command.ts', 'tools/program-build-tools.ts', 'tools/program-derivation.ts', 'tools/program-fork-verifier.ts', 'tools/program-fork-wasm.ts', 'tools/program-notices.ts', 'tools/program-optimize.ts', 'tools/program-symbols.ts', 'tools/tar-gz.ts', 'tools/wasm-format.ts', 'tools/wasi-libc-install.ts', 'tools/wasi-command-startup-inventory.ts', 'tools/ci-release-download.ts', 'packages/waffle/scripts/wasi-libc.json', 'packages/waffle/scripts/build-wasi-libc.sh') }}
+          key: python-test-assets-v2-${{ runner.os }}-${{ runner.arch }}-sdk-${{ env.WASI_SDK_SHA256 }}-node-${{ env.NODE_VERSION }}-driver-${{ env.PYTHON_DRIVER_SHA256 }}-${{ hashFiles('packages/python/scripts/build-python.ts', 'packages/python/scripts/build-test-assets.ts', 'packages/python/scripts/python-source.ts', 'packages/python/scripts/waffle-source.ts', 'packages/waffle/core/control/bootstrap-claim.ts', 'packages/waffle/core/control/cells.ts', 'packages/waffle/core/control/errno-name.ts', 'packages/waffle/core/control/errno.ts', 'packages/waffle/core/control/errors.ts', 'packages/waffle/core/control/signal-restart.ts', 'packages/waffle/memory/allocator.ts', 'packages/waffle/memory/control.ts', 'packages/waffle/memory/wasm-format.ts', 'packages/waffle/proc/control.ts', 'packages/waffle/proc/directory/arbiter.ts', 'packages/waffle/proc/intrinsics.ts', 'packages/waffle/proc/intrinsics/channels.ts', 'packages/waffle/proc/intrinsics/core.ts', 'packages/waffle/proc/intrinsics/host.ts', 'packages/waffle/proc/outcome.ts', 'packages/waffle/proc/signals.ts', 'packages/waffle/proc/start-diagnostic.ts', 'packages/waffle/proc/start-errno.ts', 'packages/waffle/proc/types.ts', 'tools/ci-release-download.ts', 'tools/program-build-tools.ts', 'tools/program-derivation.ts', 'tools/program-fork-verifier.ts', 'tools/program-fork-wasm.ts', 'tools/program-notices.ts', 'tools/program-optimize.ts', 'tools/program-symbols.ts', 'tools/program-wasi-command.ts', 'tools/tar-gz.ts', 'tools/wasi-command-startup-inventory.ts', 'tools/wasi-libc-install.ts', 'packages/python/third-party/cpython/**', 'packages/waffle/scripts/wasi-libc.json', 'packages/waffle/scripts/build-wasi-libc.sh') }}
       - uses: actions/cache@v4
         id: sdk
         if: needs.artifacts.outputs.need_browser_wasi_sdk == 'true' || (needs.artifacts.outputs.python_browser == 'true' && steps.python-assets.outputs.cache-hit != 'true')
         with:
           path: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
-          key: ${{ runner.os }}-wasi-sdk-34-b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4
+          key: ${{ runner.os }}-wasi-sdk-34-${{ env.WASI_SDK_SHA256 }}
       - name: Install pinned wasi-sdk 34
         if: (needs.artifacts.outputs.need_browser_wasi_sdk == 'true' || (needs.artifacts.outputs.python_browser == 'true' && steps.python-assets.outputs.cache-hit != 'true')) && steps.sdk.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP"
           node "$GITHUB_WORKSPACE/tools/ci-release-download.ts" https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-34/wasi-sdk-34.0-x86_64-linux.tar.gz wasi-sdk.tar.gz 300000
-          printf '%s  %s\n' b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4 wasi-sdk.tar.gz | sha256sum --check --status
+          printf '%s  %s\n' "$WASI_SDK_SHA256" wasi-sdk.tar.gz | sha256sum --check --status
           tar -xzf wasi-sdk.tar.gz
           rm wasi-sdk.tar.gz
-      # Shares the programs job's patched libc cache, so a cold CPython compile reuses its sysroot.
+      # The programs job's patched libc cache, so a cold CPython compile reuses its sysroot.
       - name: Cache singular patched libc for the CPython compile
         if: needs.artifacts.outputs.python_browser == 'true' && steps.python-assets.outputs.cache-hit != 'true'
-        uses: actions/cache@v4
-        with:
-          path: .build/wasi-libc
-          key: wasi-libc-34.0-runner-temp-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/program-build-tools.ts', 'tools/program-fork-verifier.ts', 'tools/program-fork-wasm.ts', 'packages/waffle/memory/wasm-format.ts', 'tools/program-optimize.ts', 'tools/program-derivation.ts', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/scripts/wasi-libc.json', 'tools/tar-gz.ts', 'tools/ci-release-download.ts', 'tools/wasi-libc-install.ts') }}
+        uses: ./.github/actions/wasi-libc-cache
       # Compiles, links and verifies python.wasm (15 runtime_net imports through waffle-sockets.o)
       # and writes it with the stdlib payload, without the release path's producer receipt.
       - name: Build CPython test assets on a cache miss
@@ -2732,14 +2761,10 @@ jobs:
           WASI_LIBC_SCRATCH_ROOT: ${{ runner.temp }}
         run: |
           set -euo pipefail
-          # CPython's build driver needs Python 3.13 or later (-X cpu_count); the runner has 3.12.
-          python="$RUNNER_TEMP/python-3.14"
-          archive="$RUNNER_TEMP/python-3.14.tar.gz"
-          node tools/ci-release-download.ts \
-            https://github.com/astral-sh/python-build-standalone/releases/download/20261110/cpython-3.14.10%2B20261110-x86_64-unknown-linux-gnu-install_only.tar.gz \
-            "$archive"
-          printf '%s  %s\n' 3fe0d7c0538eb5d190c34582992d26230532551355cbd789fabc6591621cfc07 "$archive" |
-            sha256sum --check --status
+          python="$RUNNER_TEMP/python-driver"
+          archive="$RUNNER_TEMP/python-driver.tar.gz"
+          node tools/ci-release-download.ts "$PYTHON_DRIVER_URL" "$archive"
+          printf '%s  %s\n' "$PYTHON_DRIVER_SHA256" "$archive" | sha256sum --check --status
           mkdir "$python"
           tar -xzf "$archive" --strip-components=1 -C "$python"
           rm "$archive"
@@ -2896,12 +2921,6 @@ jobs:
         uses: ./.github/actions/playwright-browsers
         with:
           browsers: chromium firefox webkit
-      # This job installs all three engines, so Python's gates run here and nowhere else.
-      - name: Run Python's browser and network gates in all three engines
-        if: needs.artifacts.outputs.python_browser == 'true'
-        run: |
-          bun run --cwd packages/python test:browser -- chromium firefox webkit
-          bun run --cwd packages/python test:network:browser -- chromium firefox webkit
       # The libc gate runs its process and signal fixtures on Waffle Workers in all three engines.
       - run: bun run test:libc
         if: needs.artifacts.outputs.libc == 'true'
@@ -2943,6 +2962,13 @@ jobs:
           name: browser-protocol-webkit-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/waffle-browser-webkit-protocol.log
           retention-days: 7
+      # This job installs all three engines, so Python's gates run here and nowhere else,
+      # after the libc and WebKit gates so a Python failure does not hide their results.
+      - name: Run Python's browser and network gates in all three engines
+        if: needs.artifacts.outputs.python_browser == 'true'
+        run: |
+          bun run --cwd packages/python test:browser -- chromium firefox webkit
+          bun run --cwd packages/python test:network:browser -- chromium firefox webkit
       # The kernel records memory faults and its own OOM kills; other process deaths leave nothing here.
       - name: Show kernel crash and out-of-memory records
         if: failure() && needs.artifacts.outputs.browser == 'true'
