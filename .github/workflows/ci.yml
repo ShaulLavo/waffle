@@ -836,6 +836,7 @@ jobs:
               - "packages/waffle/build.ts"
               - "packages/waffle/prepare.ts"
               - "packages/waffle/index.ts"
+              - "packages/waffle/support.ts"
               - "packages/waffle/runtime.ts"
               - "packages/waffle/runtime/**"
               - "packages/waffle/adapter/**"

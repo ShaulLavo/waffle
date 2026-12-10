@@ -6,6 +6,8 @@ import type { OwnerRoots } from "../browser/process-broker/owner-roots.js";
 import { ProcessOwnerHost } from "../browser/process-broker/process-owner.js";
 import type { ProcessFilesystem, SpawnedFilesystem } from "../browser/process-broker/contracts.js";
 import { DescriptorTable } from "../core/descriptors.js";
+import { postSendsOrThrows, registerSendOrThrowPost } from "../core/worker-post.js";
+import { NodeWorker } from "../adapter/node-worker.js";
 import { SharedMemoryLedger, bytes, declareSharedMemoryPlatform } from "../memory/reservations.js";
 import { commandTransferBytes } from "../proc/command-transfer.js";
 import { controlLoad, packedControl } from "../proc/control.js";
@@ -1714,5 +1716,54 @@ test("an owner confirm reply reports an auto-reap only for the literal true", as
     } finally {
       host.dispose();
     }
+  }
+});
+
+test("a refused post drops only that message when the Worker's own post sends or throws", () => {
+  // The browser's native Worker post and Node's NodeWorker post both qualify; a wrapper does not.
+  expect(postSendsOrThrows(Worker.prototype.postMessage)).toBe(true);
+  expect(postSendsOrThrows(NodeWorker.prototype.postMessage)).toBe(true);
+  for (const sendsOrThrows of [true, false]) {
+    const worker = new InProcessOwnerWorker();
+    const post = worker.postMessage.bind(worker);
+    let refuseRoots = false;
+    const refusing = (message: OwnerControlMessage) => {
+      if (refuseRoots && message.type === OwnerControlType.ROOT) throw new Error("post refused");
+      post(message);
+    };
+    if (sendsOrThrows) registerSendOrThrowPost(refusing);
+    worker.postMessage = refusing;
+    let faults = 0;
+    const host = new ProcessOwnerHost({
+      ...pipeFreeOwnerHost,
+      worker: () => worker as unknown as Worker,
+      allocate: (length) => new SharedArrayBuffer(length),
+      allocateGrowable: (initial, maximum) =>
+        new SharedArrayBuffer(initial, { maxByteLength: maximum }),
+      launch() {},
+      fault() {
+        faults++;
+      },
+    });
+    const root = () => {
+      const transport = createWorkerProcessTransport({ capacity: 4 });
+      transport.data = { pipeRegistry: new PipePublicationRegistry().handle() };
+      return transport;
+    };
+    // The first root's image starts the owner; the second root is posted directly.
+    const first = root();
+    const filesystem = createTestVfsIdentity();
+    host.registerImage(host.registerRoot(first, filesystem), first, filesystem);
+    const backings = (Reflect.get(host, "ownerBackings") as Map<number, unknown>).size;
+    refuseRoots = true;
+    expect(() => host.registerRoot(root(), filesystem)).toThrow(
+      sendsOrThrows ? "post refused" : /process owner send failed/,
+    );
+    expect(host.failed === undefined).toBe(sendsOrThrows);
+    expect(faults).toBe(sendsOrThrows ? 0 : 1);
+    // A dropped root leaves no backing behind; the first root is untouched.
+    if (sendsOrThrows)
+      expect((Reflect.get(host, "ownerBackings") as Map<number, unknown>).size).toBe(backings);
+    host.dispose();
   }
 });

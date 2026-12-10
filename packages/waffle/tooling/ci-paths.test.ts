@@ -2727,6 +2727,8 @@ test("the Core job runs the Node host conformance cases against its packed archi
   expect(coreSteps[conformance]?.if).toBe("needs.artifacts.outputs.node_host == 'true'");
   for (const path of [
     "packages/waffle/adapter/node-workers.ts",
+    "packages/waffle/support.ts",
+    "packages/waffle/core/worker-post.ts",
     "packages/waffle/browser/fs-worker.ts",
     "packages/waffle/proc/owner/service.ts",
     "packages/waffle/vfs/worker/kernel-worker.ts",

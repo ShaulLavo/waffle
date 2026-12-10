@@ -8,6 +8,8 @@ const scope = globalThis as unknown as {
   addEventListener(type: string, listener: (event: Event) => void): void;
 };
 
+/** Enough queued messages that some are still undelivered when the parent terminates. */
+const FLOOD = 2000;
 let errors = 0;
 let rejections = 0;
 scope.addEventListener("error", () => {
@@ -30,6 +32,10 @@ scope.onmessage = ({ data }) => {
     void Promise.reject(new Error("rejected in the worker"));
     return;
   }
+  if (data === "flood") {
+    for (let count = 0; count < FLOOD; count++) scope.postMessage(count);
+    return;
+  }
   if (data === "exit") {
     process.exit(3);
   }
@@ -40,5 +46,7 @@ scope.onmessage = ({ data }) => {
     name: scope.name,
     errors,
     rejections,
+    // The runner's `--import` hooks reached this thread with the parent's execArgv.
+    hooks: Symbol.for("waffle.node-host.loaded-modules") in globalThis,
   });
 };

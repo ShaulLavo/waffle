@@ -94,6 +94,24 @@ async function reply(worker: NodeWorker, message: string): Promise<Record<string
   return ((await received) as MessageEvent).data as Record<string, unknown>;
 }
 
+/** Once `terminate()` starts, nothing the thread already queued is delivered, as in a browser. */
+async function floodThenTerminate(): Promise<string[]> {
+  const worker = new NodeWorker(scopeEntry);
+  let afterTerminate = 0;
+  let terminating = false;
+  worker.addEventListener("message", () => {
+    if (terminating) afterTerminate += 1;
+  });
+  const first = next(worker, "message");
+  worker.postMessage("flood");
+  await first;
+  terminating = true;
+  await within(worker.terminate(), "terminate during a flood");
+  await within(worker.exited, "exit during a flood");
+  await new Promise((resolve) => setImmediate(resolve));
+  return afterTerminate === 0 ? [] : [`${afterTerminate} messages arrived after terminate()`];
+}
+
 /**
  * The thread scope behaves as a browser's dedicated Worker scope: messages sent before the
  * entry loaded reach it, an uncaught error fires `error` on the Worker and the thread keeps
@@ -119,7 +137,17 @@ async function workerScope(): Promise<string[]> {
       name: "probe",
       errors: 0,
       rejections: 0,
+      hooks: true,
     });
+    // A post that cannot be cloned throws and sends nothing; the next message is the next reply.
+    let refused = false;
+    try {
+      worker.postMessage(() => {});
+    } catch {
+      refused = true;
+    }
+    expect("uncloneable post refused", refused, true);
+    expect("reply after a refused post", (await reply(worker, "next")).echo, "next");
     const failed = next(worker, "error");
     worker.postMessage("throw");
     expect("uncaught error", ((await failed) as ErrorEvent).message, "thrown in the worker");
@@ -131,6 +159,7 @@ async function workerScope(): Promise<string[]> {
       name: "probe",
       errors: 1,
       rejections: 1,
+      hooks: true,
     });
     expect("Worker error events", errors, 1);
     const ended = next(worker, "error");
@@ -143,7 +172,7 @@ async function workerScope(): Promise<string[]> {
   stopped.addEventListener("error", () => failures.push("terminate fired error"));
   await within(stopped.terminate(), "terminate");
   await within(stopped.exited, "exit after terminate");
-  return failures;
+  return failures.concat(await floodThenTerminate());
 }
 
 const processBroker = "/dist/browser/process-broker.js";
