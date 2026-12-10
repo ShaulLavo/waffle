@@ -1,5 +1,5 @@
 import type { CursorRelay } from "./cursor-relay.js";
-import { askPage } from "./page-request.js";
+import type { PageRequests } from "./page-request.js";
 import { CursorEventType, type KernelEventSink } from "./protocol.js";
 
 /**
@@ -14,7 +14,7 @@ export class KernelCursors {
 
   constructor(
     private readonly emit: () => KernelEventSink | undefined,
-    private readonly active: () => boolean,
+    private readonly page: PageRequests,
   ) {}
 
   /** The relay, loaded on first use. */
@@ -38,11 +38,11 @@ export class KernelCursors {
   }
 
   private request(cursorId: string, installer: number): Promise<SharedArrayBuffer | undefined> {
-    return askPage(this.emit(), this.active(), (reply) => ({
+    return this.page.ask((request) => ({
       type: CursorEventType.REQUEST,
       cursor: cursorId,
       installer,
-      reply,
+      request,
     }));
   }
 }

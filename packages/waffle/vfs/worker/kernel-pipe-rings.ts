@@ -2,7 +2,7 @@ import type { PipeSharedHandle } from "../../proc/pipes.js";
 import type { FifoPipe, FifoPipes } from "../kernel/fifo.js";
 import type { PipeEndRetirement, PipeRingHooks } from "../kernel/pipe-ring-holds.js";
 import type { PipeRingRelay, PipeRingSource } from "./pipe-ring-relay.js";
-import { askPage } from "./page-request.js";
+import type { PageRequests } from "./page-request.js";
 import { PipeRingEventType, type KernelEventSink } from "./protocol.js";
 
 /**
@@ -19,6 +19,7 @@ export class KernelPipeRings implements PipeRingHooks {
   constructor(
     private readonly emit: () => KernelEventSink | undefined,
     private readonly active: () => boolean,
+    private readonly page: PageRequests,
   ) {}
 
   /** The page serves its pipes from now. */
@@ -59,10 +60,10 @@ export class KernelPipeRings implements PipeRingHooks {
    */
   private async createFifo(opener: number, user: bigint): Promise<FifoPipe | undefined> {
     const relay = await this.server();
-    const handle = await askPage<PipeSharedHandle>(this.emit(), this.active(), (reply) => ({
+    const handle = await this.page.ask<PipeSharedHandle>((request) => ({
       type: PipeRingEventType.CREATE,
       opener,
-      reply,
+      request,
     }));
     return handle && relay.adoptFifo(handle, user);
   }
@@ -90,11 +91,11 @@ export class KernelPipeRings implements PipeRingHooks {
   }
 
   private request(pipeId: string, installer: number): Promise<PipeSharedHandle | undefined> {
-    return askPage(this.emit(), this.active(), (reply) => ({
+    return this.page.ask((request) => ({
       type: PipeRingEventType.REQUEST,
       pipeId,
       installer,
-      reply,
+      request,
     }));
   }
 }

@@ -3,6 +3,7 @@ import { CURSOR_CELL_BYTES } from "../core/virtual-cursor.js";
 import { Errno } from "../vfs/errno.js";
 import { EndpointIoOp } from "../vfs/transport/lane-layout.js";
 import { KernelCursors } from "../vfs/worker/kernel-cursors.js";
+import { PageRequests } from "../vfs/worker/page-request.js";
 import { CursorEventType, type KernelWorkerNotification } from "../vfs/worker/protocol.js";
 
 // The fs kernel maps a synthetic file's cursor from the page on a relayed lane's first operation.
@@ -32,15 +33,18 @@ interface Harness {
 function harness(): Harness {
   const events: KernelWorkerNotification[] = [];
   const cells = new Map<string, SharedArrayBuffer>();
-  const cursors = new KernelCursors(
-    () => (event) => {
-      events.push(event);
-      if (event.type !== CursorEventType.REQUEST) return;
-      event.reply.postMessage(cells.get(event.cursor));
-      event.reply.close();
-    },
+  // The page answers each request on its own channel, after the request is posted.
+  const emit = (event: KernelWorkerNotification) => {
+    events.push(event);
+    if (event.type !== CursorEventType.REQUEST) return;
+    const { request, cursor } = event;
+    queueMicrotask(() => page.answered(request, cells.get(cursor)));
+  };
+  const page = new PageRequests(
+    () => emit,
     () => true,
   );
+  const cursors = new KernelCursors(() => emit, page);
   return { cursors, events, cells };
 }
 

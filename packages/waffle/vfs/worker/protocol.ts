@@ -254,6 +254,7 @@ export const KernelRequestType = objectFreeze({
   VIEW_PORT: "viewPort",
   END_PARKED_WAITS: "endParkedWaits",
   SERVE_KERNEL_ENDPOINTS: "serveKernelEndpoints",
+  ANSWER_PAGE_REQUEST: "answerPageRequest",
   DISPOSE: "dispose",
 } as const);
 
@@ -262,6 +263,17 @@ export type KernelWorkerRequest =
       /** The page serves the pipes it attached: lanes may hand the kernel their rings from now. */
       readonly id: number;
       readonly type: typeof KernelRequestType.SERVE_KERNEL_ENDPOINTS;
+    }
+  | {
+      /**
+       * The page's answer to the kernel's request `request` (a pipe ring's `REQUEST` or `CREATE`,
+       * or a cursor's `REQUEST`). It comes as a request of its own, not on a port the kernel made:
+       * Firefox fails to deserialize a `SharedArrayBuffer` the page sends on a port a Worker made.
+       */
+      readonly id: number;
+      readonly type: typeof KernelRequestType.ANSWER_PAGE_REQUEST;
+      readonly request: number;
+      readonly value: unknown;
     }
   | {
       readonly id: number;
@@ -763,14 +775,14 @@ type PipeRingEventType = (typeof PipeRingEventType)[keyof typeof PipeRingEventTy
  * The kernel needs the shared state of pipe `pipeId`, whose ring it holds for a lane, to relay a
  * transfer or release a reference. The page answers the `PipeSharedHandle`, once the pipe's notice
  * from the root of fs context `installer`, which installed the end, arrived, or `undefined` when it
- * no longer serves the pipe, on `reply`, and keeps the pipe's buffers until `RELEASED` or the
+ * no longer serves the pipe, as `ANSWER_PAGE_REQUEST` for `request`, and keeps the pipe's buffers until `RELEASED` or the
  * kernel's proven stop.
  */
 interface HostPipeRingRequestNotification {
   readonly type: typeof PipeRingEventType.REQUEST;
   readonly pipeId: string;
   readonly installer: number;
-  readonly reply: MessagePort;
+  readonly request: number;
 }
 
 /** The kernel no longer maps pipe `pipeId`. */
@@ -782,13 +794,14 @@ interface HostPipeRingReleasedNotification {
 /**
  * The kernel needs a new FIFO pipe for an opener in fs context `opener`. The page creates it under
  * the kernel FIFO holder row of that context's root, charges it to the root's process directory,
- * and answers its `PipeSharedHandle` on `reply`, or `undefined` when the root is not adopted. The
+ * and answers its `PipeSharedHandle`, or `undefined` when the root is not adopted, as
+ * `ANSWER_PAGE_REQUEST` for `request`. The
  * kernel maps the pipe from then until `RELEASED`.
  */
 interface HostPipeRingCreateNotification {
   readonly type: typeof PipeRingEventType.CREATE;
   readonly opener: number;
-  readonly reply: MessagePort;
+  readonly request: number;
 }
 
 /** The kernel could not release a pipe ring reference it holds; the page reports it. */
@@ -806,14 +819,15 @@ type CursorEventType = (typeof CursorEventType)[keyof typeof CursorEventType];
 
 /**
  * The kernel needs cursor `cursor`'s cell to relay an operation on a synthetic file. The page
- * answers the cell on `reply` once a lane has posted it, or `undefined` once nothing will.
+ * answers the cell once a lane has posted it, or `undefined` once nothing will, as
+ * `ANSWER_PAGE_REQUEST` for `request`.
  */
 interface HostCursorRequestNotification {
   readonly type: typeof CursorEventType.REQUEST;
   readonly cursor: string;
   /** The fs context that installed the description, whose lane posted the cell. */
   readonly installer: number;
-  readonly reply: MessagePort;
+  readonly request: number;
 }
 
 /** The description that installed cursor `cursor` is gone: the page drops the cell. */

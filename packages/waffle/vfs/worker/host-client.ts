@@ -451,14 +451,14 @@ export class VfsWorkerHostClient {
    */
   private pipeRingEvent(data: PipeRingEvent): void {
     if (data.type === PipeRingEventType.REQUEST) {
-      const { pipeId, installer, reply } = data;
+      const { pipeId, installer, request } = data;
       this.inPipeOrder(pipeId, () =>
-        this.answerPipeRing(reply, (server) => server.map(pipeId, installer)),
+        this.answerPipeRing(request, (server) => server.map(pipeId, installer)),
       );
       return;
     }
     if (data.type === PipeRingEventType.CREATE) {
-      void this.answerPipeRing(data.reply, (server) => server.create(data.opener));
+      void this.answerPipeRing(data.request, (server) => server.create(data.opener));
       return;
     }
     const server = this.endpointServer;
@@ -492,11 +492,7 @@ export class VfsWorkerHostClient {
       if (server) isolate(() => server.cursorReleased(data.cursor));
       return;
     }
-    const reply = data.reply;
-    const answer = (cell: SharedArrayBuffer | undefined) => {
-      reply.postMessage(cell);
-      reply.close();
-    };
+    const answer = (cell: SharedArrayBuffer | undefined) => this.answerPage(data.request, cell);
     if (!server) return answer(undefined);
     let cell: Promise<SharedArrayBuffer | undefined> = Promise.resolve(undefined);
     isolate(() => (cell = server.cursor(data.cursor, data.installer)));
@@ -509,7 +505,7 @@ export class VfsWorkerHostClient {
    * `PipeRingEventType.FAULT`.
    */
   private async answerPipeRing(
-    reply: MessagePort,
+    request: number,
     answer: (
       server: KernelEndpointServer,
     ) => PipeSharedHandle | undefined | Promise<PipeSharedHandle | undefined>,
@@ -521,8 +517,15 @@ export class VfsWorkerHostClient {
     } catch {
       // The server's owner reports its own failures; the kernel still gets its answer.
     }
-    reply.postMessage(handle);
-    reply.close();
+    this.answerPage(request, handle);
+  }
+
+  /** Answer the kernel's request `request`. A kernel that stopped needs no answer. */
+  private answerPage(request: number, value: unknown): void {
+    isolate(() => {
+      const sent = this.send({ type: KernelRequestType.ANSWER_PAGE_REQUEST, request, value });
+      sent.catch(() => {});
+    });
   }
 
   /**

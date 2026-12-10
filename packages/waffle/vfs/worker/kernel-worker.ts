@@ -49,6 +49,7 @@ import {
 import { ExecutableLeaseTable } from "./executable-leases.js";
 import { KernelCursors } from "./kernel-cursors.js";
 import { KernelPipeRings } from "./kernel-pipe-rings.js";
+import { PageRequests } from "./page-request.js";
 import type { ExtentDisk } from "../diskfs/disk.js";
 import type { OpfsExtentDisk as OpfsDisk } from "../diskfs/opfs-disk.js";
 import { SpawnHost } from "./spawn-host.js";
@@ -196,9 +197,15 @@ export class VfsKernelWorkerHost {
   private readonly joinAdmitted: () => Promise<void>;
   private disposed = false;
   /** The pipe-end rings lanes hand over once the page serves its pipes. */
+  /** The kernel's requests the page answers (`ANSWER_PAGE_REQUEST`). */
+  private readonly page = new PageRequests(
+    () => this.emitEvent,
+    () => !this.disposed,
+  );
   private readonly pipeRings = new KernelPipeRings(
     () => this.emitEvent,
     () => !this.disposed,
+    this.page,
   );
   /** `ENDPOINT_IO`'s server: each part loads on the first operation that reaches it. */
   private readonly endpointRelay: EndpointRelayServer = {
@@ -210,10 +217,7 @@ export class VfsKernelWorkerHost {
     },
   };
   /** The synthetic-file cursors lanes post to the page, which the kernel relays on request. */
-  private readonly cursors = new KernelCursors(
-    () => this.emitEvent,
-    () => !this.disposed,
-  );
+  private readonly cursors = new KernelCursors(() => this.emitEvent, this.page);
 
   constructor(emitEvent?: KernelEventSink, options: KernelWorkerHostOptions = {}) {
     this.emitEvent = emitEvent;
@@ -425,6 +429,9 @@ export class VfsKernelWorkerHost {
         return this.admitLane(req.id, req.context, req.caller);
       case KernelRequestType.SERVE_KERNEL_ENDPOINTS:
         this.pipeRings.serve();
+        return ok(req.id);
+      case KernelRequestType.ANSWER_PAGE_REQUEST:
+        this.page.answered(req.request, req.value);
         return ok(req.id);
       case KernelRequestType.ATTACH_LANE: {
         let registered = false;
