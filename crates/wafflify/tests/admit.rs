@@ -221,16 +221,21 @@ fn reference_live_across_site() {
         ),
         "reference-live-across-site",
     );
-    // A reference result of a construct that holds a site.
-    assert_rejected(
-        &format!(
-            "(module {SUSPEND}
-               (func (param externref) (result externref)
-                 (block (result externref)
-                   (drop (call $suspend (i32.const 0) (i32.const 0)))
-                   (local.get 0))))"
-        ),
-        "reference-live-across-site",
+    // A reference beneath a construct that holds a site. The local is not read after the site,
+    // so only the operand stack keeps the reference live.
+    let analysis = analyze_input(&format!(
+        "(module {SUSPEND}
+           (func (param externref) (result externref)
+             (local.get 0)
+             (block (drop (call $suspend (i32.const 0) (i32.const 0))))))"
+    ));
+    let [rejection] = analysis.rejections.as_slice() else {
+        panic!("expected one rejection, got {:?}", analysis.rejections);
+    };
+    assert_eq!(rejection.rule.name(), "reference-live-across-site");
+    assert_eq!(
+        rejection.detail,
+        "reference value beneath a construct that holds a site"
     );
     // A reference that dies before the site is fine.
     assert_admitted(&format!(
@@ -307,4 +312,86 @@ fn invalid_module_is_an_error() {
         .err()
         .expect("a body missing its result");
     assert!(matches!(error, wafflify::AnalyzeError::Invalid(_)));
+}
+
+#[test]
+fn host_table_entry() {
+    assert_rejected(
+        "(module (import \"env\" \"f\" (global $f funcref))
+           (table 1 funcref) (elem (table 0) (i32.const 0) funcref (global.get $f)))",
+        "host-table-entry",
+    );
+    assert_rejected(
+        "(module (import \"env\" \"f\" (global $f funcref)) (table 1 funcref (global.get $f)))",
+        "host-table-entry",
+    );
+    // A passive segment reaches a table only through `table.init`, which is rejected itself.
+    assert_admitted(
+        "(module (import \"env\" \"f\" (global $f funcref))
+           (table 1 funcref) (elem funcref (global.get $f)))",
+    );
+    assert_admitted(
+        "(module (global $f funcref (ref.func $g)) (func $g)
+           (table 1 funcref (ref.func $g))
+           (elem (table 0) (i32.const 0) funcref (global.get $f)))",
+    );
+}
+
+/// `call_indirect` matches subtypes at run time, so a declared supertype is rejected.
+#[test]
+fn declared_supertype() {
+    assert_rejected(
+        &format!(
+            "(module {SUSPEND}
+               (type $super (sub (func (result i32))))
+               (type $sub (sub $super (func (result i32))))
+               (table 1 funcref) (elem (i32.const 0) $g)
+               (func $g (type $sub) (call $suspend (i32.const 0) (i32.const 0)))
+               (func $f (result i32) (call_indirect (type $super) (i32.const 0))))"
+        ),
+        "gc",
+    );
+    // An open type with no supertype only matches itself, which canonical identity models.
+    assert_admitted(&format!(
+        "(module {SUSPEND}
+               (type $open (sub (func (result i32))))
+               (table 1 funcref) (elem (i32.const 0) $g)
+               (func $g (type $open) (call $suspend (i32.const 0) (i32.const 0)))
+               (func $f (result i32) (call_indirect (type $open) (i32.const 0))))"
+    ));
+}
+
+#[test]
+fn elem_drop() {
+    assert_admitted("(module (table 1 funcref) (elem $e func $g) (func $g) (func (elem.drop $e)))");
+}
+
+/// Indices read from a body before validation are checked: an invalid module is an error,
+/// never a panic.
+#[test]
+fn out_of_range_indices_are_errors() {
+    let options = wafflify::AnalyzeOptions {
+        leaf: None,
+        hot: None,
+        side: Side::Input,
+    };
+    for body in [
+        "(drop (ref.func 999))",
+        "(call 999)",
+        "(call_indirect (type 99) (i32.const 0))",
+        "(call_indirect 7 (type 0) (i32.const 0))",
+        "(block (type 99))",
+        "(block (type 99) (drop (call $suspend (i32.const 0) (i32.const 0))))",
+        "(drop (block (result exnref) (try_table (catch 9 0))))",
+    ] {
+        let wat = format!(
+            "(module {SUSPEND} (type (func)) (table 1 funcref)
+               (func $f (drop (call $suspend (i32.const 0) (i32.const 0))) {body}))"
+        );
+        let result = wafflify::analyze(&common::module(&wat), &options);
+        assert!(
+            matches!(result, Err(wafflify::AnalyzeError::Invalid(_))),
+            "{body}: expected an invalid-module error"
+        );
+    }
 }

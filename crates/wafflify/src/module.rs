@@ -12,17 +12,19 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ops::Range;
-use wasmparser::types::Types;
+use wasmparser::types::{CoreTypeId, Types};
 use wasmparser::{
-    CompositeInnerType, DataKind, ElementItems, ElementKind, ExternalKind, FuncToValidate,
-    FunctionBody, KnownCustom, Name, Operator, Parser, Payload, RefType, TypeRef, ValType,
-    ValidPayload, Validator, ValidatorResources, WasmFeatures,
+    CompositeInnerType, ConstExpr, DataKind, ElementItems, ElementKind, ExternalKind,
+    FuncToValidate, FunctionBody, KnownCustom, Name, Operator, Parser, Payload, RefType, TableInit,
+    TypeRef, ValType, ValidPayload, Validator, ValidatorResources, WasmFeatures,
 };
 
 /// The largest input the tool reads.
 pub const MAX_INPUT_BYTES: usize = 512 * 1024 * 1024;
 
-/// A pseudo-table for `call_ref`: every function a `ref.func` or element segment names.
+/// A pseudo-table for `call_ref`: every function a `ref.func`, an initializer or an element
+/// segment names, and every exported function, since the host can pass an export back as a
+/// `funcref`.
 pub const REFERENCED_FUNCTIONS: u32 = u32::MAX;
 
 #[derive(Debug)]
@@ -80,11 +82,11 @@ pub struct Module<'a> {
     pub bodies: Vec<PendingBody<'a>>,
     /// Calls per defined function, in body order.
     pub calls: Vec<Vec<Call>>,
-    /// Function indices placed in each table by active element segments.
+    /// Function indices placed in each table by its initializer and by active element segments.
     pub table_members: Vec<Vec<u32>>,
     /// Initial size of each table.
     pub table_sizes: Vec<u64>,
-    /// Functions a `ref.func` or any element segment names, the candidates of `call_ref`.
+    /// The candidates of `call_ref`: see [`REFERENCED_FUNCTIONS`].
     pub referenced: Vec<u32>,
     /// Number of globals, imported and defined.
     pub globals: u32,
@@ -108,6 +110,25 @@ impl Module<'_> {
 
     pub fn name(&self, function: u32) -> Option<&str> {
         self.names.get(&function).copied()
+    }
+
+    /// The canonical type at a type index, or `None` if the index is out of range. Bodies are
+    /// read before they are validated, so their indices are checked, never trusted.
+    pub fn type_id(&self, index: u32) -> Option<CoreTypeId> {
+        let types = self.types.as_ref();
+        (index < types.core_type_count_in_module()).then(|| types.core_type_at_in_module(index))
+    }
+
+    /// The canonical type of a function, or `None` if the index is out of range.
+    pub fn function_type_id(&self, function: u32) -> Option<CoreTypeId> {
+        let types = self.types.as_ref();
+        (function < types.function_count()).then(|| types.core_function_at(function))
+    }
+
+    /// The canonical type of a tag, or `None` if the index is out of range.
+    pub fn tag_type_id(&self, tag: u32) -> Option<CoreTypeId> {
+        let types = self.types.as_ref();
+        (tag < types.tag_count()).then(|| types.tag_at(tag))
     }
 }
 
@@ -139,6 +160,7 @@ pub fn scan(bytes: &[u8], side: Side) -> Result<Module<'_>, ScanError> {
         table_sizes: Vec::new(),
         referenced: Vec::new(),
         globals: 0,
+        global_functions: Vec::new(),
         saved_globals: Vec::new(),
         type_count: 0,
         code_section: 0..0,
@@ -195,6 +217,8 @@ struct Scanner<'a> {
     table_sizes: Vec<u64>,
     referenced: Vec<u32>,
     globals: u32,
+    /// Per global: the functions its initializer names, or `None` when the host chooses it.
+    global_functions: Vec<Option<Vec<u32>>>,
     saved_globals: Vec<ValType>,
     type_count: u32,
     code_section: Range<u64>,
@@ -278,6 +302,14 @@ impl<'a> Scanner<'a> {
     }
 
     fn sub_type(&mut self, sub: &wasmparser::SubType, offset: u64) {
+        // `call_indirect` matches subtypes at run time, and the closure matches type identity.
+        if !sub.supertype_idxs.is_empty() {
+            return self.reject(
+                Rule::Gc,
+                String::from("type with a declared supertype"),
+                offset,
+            );
+        }
         let composite = &sub.composite_type;
         let func = match &composite.inner {
             CompositeInnerType::Func(func)
@@ -340,6 +372,7 @@ impl<'a> Scanner<'a> {
                 TypeRef::Memory(memory) => self.memory(memory, offset),
                 TypeRef::Global(global) => {
                     self.globals += 1;
+                    self.global_functions.push(None);
                     if global.mutable {
                         let detail = format!("{}.{}", import.module, import.name);
                         self.reject(Rule::ImportedMutableGlobal, detail, offset);
@@ -421,6 +454,11 @@ impl<'a> Scanner<'a> {
         for table in reader.into_iter_with_offsets() {
             let (offset, table) = table?;
             self.table(table.ty, offset);
+            let TableInit::Expr(init) = table.init else {
+                continue;
+            };
+            let index = self.table_members.len() - 1;
+            self.active_entries(index, &[init], offset)?;
         }
         Ok(())
     }
@@ -463,6 +501,11 @@ impl<'a> Scanner<'a> {
         for global in reader.into_iter_with_offsets() {
             let (offset, global) = global?;
             self.globals += 1;
+            let functions = self.constant_functions(&global.init_expr)?;
+            if let Some(functions) = &functions {
+                self.referenced.extend_from_slice(functions);
+            }
+            self.global_functions.push(functions);
             let ty = global.ty.content_type;
             if !admit::value_type_admitted(ty) {
                 self.reject(Rule::Gc, String::from("typed reference global"), offset);
@@ -489,8 +532,14 @@ impl<'a> Scanner<'a> {
     ) -> Result<(), ScanError> {
         for export in reader.into_iter_with_offsets() {
             let (offset, export) = export?;
-            if export.kind == ExternalKind::Table {
-                self.reject(Rule::ExportedTable, String::from(export.name), offset);
+            match export.kind {
+                ExternalKind::Table => {
+                    self.reject(Rule::ExportedTable, String::from(export.name), offset);
+                }
+                ExternalKind::Func | ExternalKind::FuncExact => {
+                    self.referenced.push(export.index);
+                }
+                _ => {}
             }
         }
         Ok(())
@@ -500,30 +549,89 @@ impl<'a> Scanner<'a> {
         &mut self,
         reader: wasmparser::ElementSectionReader<'a>,
     ) -> Result<(), ScanError> {
-        for element in reader {
-            let element = element?;
-            let mut functions = Vec::new();
+        for element in reader.into_iter_with_offsets() {
+            let (offset, element) = element?;
+            let mut expressions = Vec::new();
             match element.items {
                 ElementItems::Functions(items) => {
                     for item in items {
-                        functions.push(item?);
+                        let function = item?;
+                        self.referenced.push(function);
+                        if let ElementKind::Active { table_index, .. } = element.kind {
+                            let table = table_index.unwrap_or(0) as usize;
+                            if let Some(members) = self.table_members.get_mut(table) {
+                                members.push(function);
+                            }
+                        }
                     }
                 }
                 ElementItems::Expressions(_, items) => {
                     for item in items {
-                        constant_functions(&item?, &mut functions)?;
+                        expressions.push(item?);
                     }
                 }
             }
-            if let ElementKind::Active { table_index, .. } = element.kind {
-                let table = table_index.unwrap_or(0) as usize;
-                if let Some(members) = self.table_members.get_mut(table) {
-                    members.extend_from_slice(&functions);
+            match element.kind {
+                ElementKind::Active { table_index, .. } => {
+                    let table = table_index.unwrap_or(0) as usize;
+                    self.active_entries(table, &expressions, offset)?;
+                }
+                // Passive segments reach a table only through `table.init`, which is rejected.
+                ElementKind::Passive | ElementKind::Declared => {
+                    for expr in &expressions {
+                        let functions = self.constant_functions(expr)?;
+                        self.referenced.extend(functions.into_iter().flatten());
+                    }
                 }
             }
-            self.referenced.extend(functions);
         }
         Ok(())
+    }
+
+    /// Entries an active segment or a table initializer places in a table. An entry the host
+    /// chooses, through an imported global, is rejected: the closure can't see it.
+    fn active_entries(
+        &mut self,
+        table: usize,
+        expressions: &[ConstExpr<'a>],
+        offset: u64,
+    ) -> Result<(), ScanError> {
+        for expr in expressions {
+            let Some(functions) = self.constant_functions(expr)? else {
+                self.reject(
+                    Rule::HostTableEntry,
+                    String::from("table entry read from an imported global"),
+                    offset,
+                );
+                continue;
+            };
+            self.referenced.extend_from_slice(&functions);
+            if let Some(members) = self.table_members.get_mut(table) {
+                members.extend(functions);
+            }
+        }
+        Ok(())
+    }
+
+    /// The functions a constant expression can produce: its `ref.func`s and the functions of
+    /// the globals it reads. `None` when it reads a global the host chooses.
+    fn constant_functions(&self, expr: &ConstExpr<'_>) -> Result<Option<Vec<u32>>, ScanError> {
+        let mut functions = Vec::new();
+        let mut reader = expr.get_operators_reader();
+        while !reader.eof() {
+            match reader.read()? {
+                Operator::RefFunc { function_index } => functions.push(function_index),
+                Operator::GlobalGet { global_index } => {
+                    let global = self.global_functions.get(global_index as usize);
+                    let Some(Some(read)) = global else {
+                        return Ok(None);
+                    };
+                    functions.extend_from_slice(read);
+                }
+                _ => {}
+            }
+        }
+        Ok(Some(functions))
     }
 
     fn data_section(&mut self, reader: wasmparser::DataSectionReader<'a>) -> Result<(), ScanError> {
@@ -559,6 +667,7 @@ impl<'a> Scanner<'a> {
         let mut reader = body.get_operators_reader()?;
         while !reader.eof() {
             let (op, offset) = reader.read_with_offset()?;
+            self.check_indices(&op, offset)?;
             if let Some(callee) = callee(&op) {
                 calls.push(Call { callee, offset });
             }
@@ -573,19 +682,36 @@ impl<'a> Scanner<'a> {
         self.calls.push(calls);
         Ok(())
     }
-}
 
-fn constant_functions(
-    expr: &wasmparser::ConstExpr<'_>,
-    out: &mut Vec<u32>,
-) -> Result<(), ScanError> {
-    let mut reader = expr.get_operators_reader();
-    while !reader.eof() {
-        if let Operator::RefFunc { function_index } = reader.read()? {
-            out.push(function_index);
+    /// Bodies are validated after the scan, so the indices the closure reads from them are
+    /// checked here. An out-of-range index is an invalid module.
+    fn check_indices(&self, op: &Operator<'_>, offset: u64) -> Result<(), ScanError> {
+        let functions = self.function_types.len() as u32;
+        let tables = self.table_members.len() as u32;
+        let (kind, index, bound) = match *op {
+            Operator::Call { function_index }
+            | Operator::ReturnCall { function_index }
+            | Operator::RefFunc { function_index } => ("function", function_index, functions),
+            Operator::CallIndirect { table_index, .. }
+            | Operator::ReturnCallIndirect { table_index, .. }
+                if table_index >= tables =>
+            {
+                ("table", table_index, tables)
+            }
+            Operator::CallIndirect { type_index, .. }
+            | Operator::ReturnCallIndirect { type_index, .. }
+            | Operator::CallRef { type_index }
+            | Operator::ReturnCallRef { type_index } => ("type", type_index, self.type_count),
+            _ => return Ok(()),
+        };
+        if index < bound {
+            return Ok(());
         }
+        Err(ScanError {
+            message: format!("{kind} index {index} out of range"),
+            offset,
+        })
     }
-    Ok(())
 }
 
 /// The callee of a call operator, if it is one.

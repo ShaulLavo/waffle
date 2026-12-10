@@ -292,13 +292,13 @@ fn indirect_call_types(module: &Module<'_>, closure: &Closure) -> u32 {
     let imported = module.imported_functions();
     let mut types = BTreeSet::new();
     for function in closure.functions() {
-        let calls = &module.calls[(function - imported) as usize];
-        for call in calls {
+        let calls = module.calls.get((function - imported) as usize);
+        for call in calls.into_iter().flatten() {
             let Callee::Indirect { type_index, .. } = call.callee else {
                 continue;
             };
             if closure.is_site(module, call.callee) {
-                types.insert(module.types.as_ref().core_type_at_in_module(type_index));
+                types.insert(module.type_id(type_index));
             }
         }
     }

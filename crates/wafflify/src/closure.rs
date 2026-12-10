@@ -1,10 +1,19 @@
 //! The instrumented closure (S4 §4.3): the functions that can reach the suspend leaf.
 //!
 //! The fixpoint runs backwards from the leaf over direct calls and over indirect calls. An
-//! indirect call reaches a table entry only when the entry's type matches the call's type. Tables
-//! are static under admission (no imports, exports or mutation), so the active element segments
-//! give the complete candidate set. `call_ref` is resolved the same way against every function a
-//! `ref.func` or element segment names.
+//! indirect call reaches a table entry only when the entry's type matches the call's type.
+//!
+//! Tables are static under admission, so each table's initializer and its active element
+//! segments give the complete candidate set:
+//! - no table is imported or exported, and no entry reads an imported global;
+//! - `table.set`, `table.fill`, `table.grow`, `table.copy` and `table.init` are rejected, so no
+//!   `ref.func` value, global or passive segment reaches a table at run time;
+//! - an element expression or table initializer that reads a global contributes the functions of
+//!   that global's initializer.
+//!
+//! `call_ref` is resolved the same way against every function a `ref.func`, a global or table
+//! initializer or an element segment names, and every exported function, which the host can hand
+//! back as a `funcref`.
 //!
 //! Matching is by canonical type identity ([`Refinement::Canonical`]): `call_indirect` compares
 //! function types structurally, so two type indices with the same signature match. Comparing
@@ -88,7 +97,10 @@ impl Callers {
             .map(|(table, members)| (table as u32, members));
         for (table, members) in tables.chain([(REFERENCED_FUNCTIONS, &module.referenced)]) {
             for &member in members {
-                let member_key = key(module.function_types[member as usize], Some(member));
+                let Some(&member_type) = module.function_types.get(member as usize) else {
+                    continue;
+                };
+                let member_key = key(member_type, Some(member));
                 let slots = callers.memberships.entry(member).or_default();
                 slots.push((table, member_key));
             }
@@ -223,7 +235,8 @@ impl Closure {
         let mut counts = SiteCounts::default();
         let imported = module.imported_functions();
         for function in self.functions() {
-            for call in &module.calls[(function - imported) as usize] {
+            let calls = module.calls.get((function - imported) as usize);
+            for call in calls.into_iter().flatten() {
                 let site = self.is_site(module, call.callee);
                 match (site, call.callee) {
                     (false, _) => counts.left_alone += 1,
@@ -244,13 +257,13 @@ fn type_key(
     type_index: u32,
     function: Option<u32>,
 ) -> TypeKey {
-    match (refinement, function) {
-        (Refinement::Canonical, Some(function)) => {
-            TypeKey::Canonical(module.types.as_ref().core_function_at(function))
-        }
-        (Refinement::Canonical, None) => {
-            TypeKey::Canonical(module.types.as_ref().core_type_at_in_module(type_index))
-        }
-        (Refinement::TypeIndex | Refinement::Asyncify, _) => TypeKey::Index(type_index),
+    // The scan rejects out-of-range indices, so the fallback to the index is never taken.
+    let canonical = match function {
+        Some(function) => module.function_type_id(function),
+        None => module.type_id(type_index),
+    };
+    match (refinement, canonical) {
+        (Refinement::Canonical, Some(id)) => TypeKey::Canonical(id),
+        _ => TypeKey::Index(type_index),
     }
 }

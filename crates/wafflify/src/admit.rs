@@ -46,6 +46,9 @@ pub enum Rule {
     ImportedTable,
     /// An exported table, which the host could `Table.set`.
     ExportedTable,
+    /// An active element segment or a table initializer that reads an imported global, so the
+    /// host chooses a table entry.
+    HostTableEntry,
     /// A table whose elements are not `funcref`.
     NonFuncrefTable,
     /// An imported mutable global.
@@ -81,6 +84,7 @@ impl Rule {
             Rule::TableMutation => "table-mutation",
             Rule::ImportedTable => "imported-table",
             Rule::ExportedTable => "exported-table",
+            Rule::HostTableEntry => "host-table-entry",
             Rule::NonFuncrefTable => "non-funcref-table",
             Rule::ImportedMutableGlobal => "imported-mutable-global",
             Rule::MutableReferenceGlobal => "mutable-reference-global",

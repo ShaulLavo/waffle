@@ -132,3 +132,52 @@ fn no_leaf_means_empty_closure() {
     assert_eq!(analysis.canonical.functions, 0);
     assert_eq!(analysis.projection.total(), analysis.projection.module);
 }
+
+/// A table initializer expression fills every slot of its table.
+#[test]
+fn table_initializer_places_its_function() {
+    let analysis = analyze_input(&format!(
+        "(module {SUSPEND}
+           (type $v (func))
+           (table 1 funcref (ref.func $g))
+           (func $g (drop (call $suspend (i32.const 0) (i32.const 0))))
+           (func $f (call_indirect (type $v) (i32.const 0))))"
+    ));
+    assert!(analysis.rejections.is_empty(), "{:?}", analysis.rejections);
+    assert_eq!(analysis.canonical.functions, 2, "g and f");
+    assert_eq!(analysis.canonical.sites.indirect, 1);
+}
+
+/// An element expression that reads a global places the global's function in the table, also
+/// through a chain of globals.
+#[test]
+fn element_expression_reads_a_global() {
+    let analysis = analyze_input(&format!(
+        "(module {SUSPEND}
+           (type $v (func))
+           (global $first funcref (ref.func $g))
+           (global $second funcref (global.get $first))
+           (table 1 funcref)
+           (elem (table 0) (i32.const 0) funcref (global.get $second))
+           (func $g (drop (call $suspend (i32.const 0) (i32.const 0))))
+           (func $f (call_indirect (type $v) (i32.const 0))))"
+    ));
+    assert!(analysis.rejections.is_empty(), "{:?}", analysis.rejections);
+    assert_eq!(analysis.canonical.functions, 2, "g and f");
+}
+
+/// The host can hand an exported function back as a `funcref`, so exports are `call_ref`
+/// candidates even when nothing in the module names them.
+#[test]
+fn exported_function_is_a_reference_candidate() {
+    let analysis = analyze_input(&format!(
+        "(module {SUSPEND}
+           (type $v (func))
+           (import \"env\" \"callback\" (global $host funcref))
+           (func $g (export \"g\") (drop (call $suspend (i32.const 0) (i32.const 0))))
+           (func $f (call_ref $v (ref.cast (ref null $v) (global.get $host)))))"
+    ));
+    assert_eq!(analysis.canonical.functions, 2, "g and f");
+    let rules: Vec<_> = analysis.rejections.iter().map(|r| r.rule.name()).collect();
+    assert!(rules.contains(&"call-ref-in-closure"), "{rules:?}");
+}

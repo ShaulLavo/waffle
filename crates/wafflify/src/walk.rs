@@ -51,16 +51,18 @@ pub fn func_type(types: &Types, id: CoreTypeId) -> Option<&FuncType> {
     }
 }
 
-/// Parameter and result counts of a block type.
-fn block_arity(types: &Types, ty: BlockType) -> (u32, u32) {
+/// Parameter and result counts of a block type. The walk reads an operator before the
+/// validator does, so a type index out of range counts as no parameters; validation then fails.
+fn block_arity(module: &Module<'_>, ty: BlockType) -> (u32, u32) {
     match ty {
         BlockType::Empty => (0, 0),
         BlockType::Type(_) => (0, 1),
-        BlockType::FuncType(index) => {
-            func_type(types, types.as_ref().core_type_at_in_module(index)).map_or((0, 0), |func| {
+        BlockType::FuncType(index) => module
+            .type_id(index)
+            .and_then(|id| func_type(&module.types, id))
+            .map_or((0, 0), |func| {
                 (func.params().len() as u32, func.results().len() as u32)
-            })
-        }
+            }),
     }
 }
 
@@ -211,7 +213,7 @@ impl Walker<'_, '_> {
         offset: u64,
         validator: &FuncValidator<ValidatorResources>,
     ) -> u32 {
-        let (params, _) = block_arity(&self.module.types, ty);
+        let (params, _) = block_arity(self.module, ty);
         let (outer, reference) = Self::beneath(validator, params + condition);
         let node = self.shape.open(kind, params, outer, offset);
         if reference {
@@ -311,8 +313,10 @@ impl Walker<'_, '_> {
 
     fn payload_values(&self, catch: Catch) -> u32 {
         let tag_params = |tag: u32| {
-            let types = &self.module.types;
-            func_type(types, types.as_ref().tag_at(tag))
+            let module = self.module;
+            module
+                .tag_type_id(tag)
+                .and_then(|id| func_type(&module.types, id))
                 .map_or(0, |func| func.params().len() as u32)
         };
         match catch {
@@ -375,24 +379,21 @@ impl Walker<'_, '_> {
         validator: &FuncValidator<ValidatorResources>,
         admission: &mut Admission,
     ) {
-        let types = &self.module.types;
+        let module = self.module;
         let (id, type_index, indirect) = match callee {
             Callee::Direct(function) => (
-                types.as_ref().core_function_at(function),
-                self.module
+                module.function_type_id(function),
+                module
                     .function_types
                     .get(function as usize)
                     .copied()
                     .unwrap_or(0),
                 false,
             ),
-            Callee::Indirect { type_index, .. } => (
-                types.as_ref().core_type_at_in_module(type_index),
-                type_index,
-                true,
-            ),
+            Callee::Indirect { type_index, .. } => (module.type_id(type_index), type_index, true),
         };
-        let (params, results) = func_type(types, id)
+        let (params, results) = id
+            .and_then(|id| func_type(&module.types, id))
             .map(|func| (Vec::from(func.params()), func.results().len()))
             .unwrap_or_default();
         let operands = params.len() as u32 + u32::from(indirect);
