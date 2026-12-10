@@ -15,6 +15,7 @@ use crate::abi;
 use crate::admit::{Admission, Rejection, Rule, Side};
 use crate::closure::{Closure, Refinement};
 use crate::emit::{self, Copies, Remap};
+use crate::hints::{self, BRANCH_HINT_SECTION, FunctionHints};
 use crate::ir;
 use crate::liveness::SolveBudget;
 use crate::module::{self, Module, ScanError};
@@ -23,10 +24,9 @@ use alloc::borrow::Cow;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use wasm_encoder::Encode;
 use wasm_encoder::reencode::Reencode;
 use wasm_encoder::{
-    BranchHint, BranchHints, CodeSection, ConstExpr, CustomSection, DataCountSection, DataSection,
+    BranchHint, CodeSection, ConstExpr, CustomSection, DataCountSection, DataSection,
     ElementSection, EntityType, ExportKind, ExportSection, Function, FunctionSection,
     GlobalSection, GlobalType, ImportSection, IndirectNameMap, MemorySection, NameMap, NameSection,
     TableSection, TagSection, TypeSection,
@@ -35,9 +35,6 @@ use wasmparser::{
     CompositeInnerType, ExternalKind, FuncValidatorAllocations, Name, Parser, Payload, TypeRef,
     ValType, Validator, WasmFeatures,
 };
-
-/// The custom section that carries branch hints; the pass replaces any the input has.
-const BRANCH_HINT_SECTION: &str = "metadata.code.branch_hint";
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TransformOptions {
@@ -165,7 +162,10 @@ pub struct TransformStats {
 }
 
 pub struct Transformed {
+    /// The module, with its branch-hint section.
     pub bytes: Vec<u8>,
+    /// The same hints as a list, for a pass that moves code after this one.
+    pub hints: Vec<FunctionHints>,
     pub stats: TransformStats,
 }
 
@@ -303,7 +303,7 @@ struct Code {
     section: CodeSection,
     /// Rewind copies with their type indices, by ordinal.
     copies: Vec<(u32, Function)>,
-    hints: BranchHints,
+    hints: Vec<FunctionHints>,
     stats: TransformStats,
 }
 
@@ -325,7 +325,7 @@ fn emit_code(
 ) -> Result<Code, TransformError> {
     let budget = &mut SolveBudget::default();
     let mut section = CodeSection::new();
-    let mut hints = BranchHints::new();
+    let mut hints = Vec::new();
     let mut copy_bodies: Vec<(u32, Function)> = Vec::new();
     let mut copy_hints: Vec<(u32, Vec<BranchHint>)> = Vec::new();
     let mut stats = TransformStats {
@@ -389,10 +389,10 @@ fn emit_code(
         stats.transformed_body_bytes += emitted.function.byte_len();
         stats.branch_hints += emitted.hints.len() as u32;
         section.function(&emitted.function);
-        hints.function_hints(remap.function(function), emitted.hints);
+        push_hints(&mut hints, remap.function(function), emitted.hints);
     }
     for (index, function_hints) in copy_hints {
-        hints.function_hints(index, function_hints);
+        push_hints(&mut hints, index, function_hints);
     }
     Ok(Code {
         section,
@@ -400,6 +400,11 @@ fn emit_code(
         hints,
         stats,
     })
+}
+
+/// Records one function's hints: functions come in increasing index order.
+fn push_hints(list: &mut Vec<FunctionHints>, function: u32, hints: Vec<BranchHint>) {
+    list.push(FunctionHints { function, hints });
 }
 
 /// The copy of a closure function that has no live site: it is never on a captured stack.
@@ -603,25 +608,16 @@ pub fn transform(bytes: &[u8], options: &TransformOptions) -> Result<Transformed
     let output = writer.write(bytes, code.section, &code.hints)?;
     verify(&output)?;
     let mut stats = code.stats;
-    stats.branch_hint_bytes = encoded_len(&code.hints);
+    stats.branch_hint_bytes = hints::encoded_len(&code.hints);
     stats.input_bytes = bytes.len();
     stats.output_bytes = output.len();
     stats.input_code_bytes = module.code_section.end as usize - module.code_section.start as usize;
     stats.output_code_bytes = code_section_bytes(&output);
     Ok(Transformed {
         bytes: output,
+        hints: code.hints,
         stats,
     })
-}
-
-/// The encoded size of the branch-hint section, or zero when the pass writes none.
-fn encoded_len(hints: &BranchHints) -> usize {
-    if hints.is_empty() {
-        return 0;
-    }
-    let mut sink = Vec::new();
-    hints.encode(&mut sink);
-    sink.len()
 }
 
 fn code_section_bytes(bytes: &[u8]) -> usize {
@@ -694,7 +690,7 @@ impl Writer<'_, '_> {
         mut self,
         bytes: &[u8],
         code: CodeSection,
-        hints: &BranchHints,
+        hints: &[FunctionHints],
     ) -> Result<Vec<u8>, TransformError> {
         let mut code = Some(code);
         for payload in Parser::new(0).parse_all(bytes) {
@@ -759,7 +755,7 @@ impl Writer<'_, '_> {
                     self.before(Order::Code)?;
                     if let Some(code) = code.take() {
                         if !hints.is_empty() {
-                            self.out.section(hints);
+                            self.out.section(&hints::section(hints));
                         }
                         self.out.section(&code);
                     }

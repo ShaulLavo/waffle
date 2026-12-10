@@ -5,18 +5,25 @@
 //!   default), the transform's stats.
 //! - `wafflify transform <in.wasm> -o <out.wasm> --json [--no-record-helpers]` runs the fork
 //!   continuation transform and prints what it did.
+//! - `wafflify process <in.wasm> -o <out.wasm> --json [--profile <name>] [--interval <n>]
+//!   [--policy <name>] [--no-record-helpers]` runs the whole pipeline a guest goes through: the
+//!   fork transform when the module imports `wafflify.suspend`, then interrupt instrumentation.
 //! - `wafflify abi --json` prints the fork continuation ABI constants.
 
 use serde_json::{Value, json};
 use std::process::ExitCode;
 use wafflify::abi::{self, Mode};
+use wafflify::interrupt::{self, InterruptStats, Policy, Profile};
 use wafflify::{
-    Analysis, AnalyzeOptions, ClosureRow, MAX_INPUT_BYTES, TransformOptions, TransformStats,
+    Analysis, AnalyzeOptions, ClosureRow, MAX_INPUT_BYTES, ProcessOptions, TransformOptions,
+    TransformStats,
 };
 
 const USAGE: &str = "usage:
   wafflify report <in.wasm> --json [--leaf <module.name | function>]
   wafflify transform <in.wasm> -o <out.wasm> --json [--no-record-helpers]
+  wafflify process <in.wasm> -o <out.wasm> --json [--profile ordinary|supervised-thread]
+    [--interval <n>] [--policy countdown|entry] [--no-record-helpers]
   wafflify abi --json";
 
 struct ReportArgs {
@@ -30,10 +37,60 @@ struct TransformArgs {
     options: TransformOptions,
 }
 
+struct ProcessArgs {
+    input: String,
+    output: String,
+    options: ProcessOptions,
+}
+
 enum Command {
     Report(ReportArgs),
     Transform(TransformArgs),
+    Process(ProcessArgs),
     Abi,
+}
+
+fn parse_process(rest: &[String]) -> Result<Command, String> {
+    let mut json = false;
+    let mut input = None;
+    let mut output = None;
+    let mut options = ProcessOptions::default();
+    let mut rest = rest.iter();
+    while let Some(arg) = rest.next() {
+        let mut value = |flag: &str| rest.next().cloned().ok_or(format!("{flag} needs a value"));
+        match arg.as_str() {
+            "--json" => json = true,
+            "-o" => output = Some(value("-o")?),
+            "--no-record-helpers" => options.transform.levers.record_helpers = false,
+            "--profile" => {
+                let name = value("--profile")?;
+                options.interrupt.profile =
+                    Profile::from_name(&name).ok_or(format!("unknown profile {name}"))?;
+            }
+            "--policy" => {
+                let name = value("--policy")?;
+                options.interrupt.policy =
+                    Policy::from_name(&name).ok_or(format!("unknown policy {name}"))?;
+            }
+            "--interval" => {
+                let interval = value("--interval")?;
+                options.interrupt.interval = interval
+                    .parse()
+                    .map_err(|_| format!("--interval {interval} is not a number"))?;
+            }
+            flag if flag.starts_with('-') => return Err(format!("unknown flag {flag}")),
+            path if input.is_none() => input = Some(path.to_owned()),
+            extra => return Err(format!("unexpected argument {extra}")),
+        }
+    }
+    if !json {
+        return Err("only --json output is supported".into());
+    }
+    Ok(Command::Process(ProcessArgs {
+        input: input.ok_or("process needs an input module")?,
+        output: output.ok_or("process needs -o <out.wasm>")?,
+        options,
+    }))
 }
 
 fn parse_transform(rest: &[String]) -> Result<Command, String> {
@@ -66,6 +123,9 @@ fn parse(args: &[String]) -> Result<Command, String> {
     let (command, rest) = args.split_first().ok_or("missing command")?;
     if command == "transform" {
         return parse_transform(rest);
+    }
+    if command == "process" {
+        return parse_process(rest);
     }
     let mut json = false;
     let mut input = None;
@@ -108,6 +168,7 @@ fn main() -> ExitCode {
         Command::Abi => Ok(abi_json()),
         Command::Report(args) => report(&args),
         Command::Transform(args) => transform(&args),
+        Command::Process(args) => process(&args),
     };
     match output {
         Ok(value) => {
@@ -166,6 +227,36 @@ fn transform(args: &TransformArgs) -> Result<Value, String> {
     value["input"] = json!(args.input);
     value["output"] = json!(args.output);
     Ok(value)
+}
+
+fn process(args: &ProcessArgs) -> Result<Value, String> {
+    let bytes = read_input(&args.input)?;
+    let processed = wafflify::process(&bytes, &args.options)
+        .map_err(|error| format!("{}: {error}", args.input))?;
+    std::fs::write(&args.output, &processed.bytes)
+        .map_err(|error| format!("{}: {error}", args.output))?;
+    let interrupt = &args.options.interrupt;
+    Ok(json!({
+        "input": args.input,
+        "output": args.output,
+        "inputBytes": bytes.len(),
+        "outputBytes": processed.bytes.len(),
+        "fork": processed.fork.as_ref().map(|stats| stats_json(stats, &args.options.transform)),
+        "interrupt": interrupt_json(&processed.interrupt, interrupt),
+    }))
+}
+
+fn interrupt_json(stats: &InterruptStats, options: &interrupt::InterruptOptions) -> Value {
+    json!({
+        "rewriterRevision": interrupt::REWRITER_REVISION,
+        "profile": options.profile.name(),
+        "interval": options.interval,
+        "policy": options.policy.name(),
+        "functions": stats.functions,
+        "loops": stats.loops,
+        "waits": stats.waits,
+        "branchHints": stats.branch_hints,
+    })
 }
 
 fn stats_json(stats: &TransformStats, options: &TransformOptions) -> Value {

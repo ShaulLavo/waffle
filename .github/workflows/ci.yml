@@ -958,6 +958,18 @@ jobs:
               - ".github/workflows/ci.yml"
               - "rust-toolchain.toml"
               - "crates/**"
+              - ".github/actions/release-downloads/**"
+              - ".github/actions/save-release-downloads/**"
+              - ".github/actions/setup-tools/**"
+              - "tools/ci-*.ts"
+              # The interrupt pass's differential test runs the TypeScript rewriter it ports.
+              - "packages/waffle/interrupt/rewriter.ts"
+              - "packages/waffle/interrupt/rewriter-internal.ts"
+              - "packages/waffle/tests/fixtures/interrupt-oracle.ts"
+              - "packages/waffle/core/interrupt-profile.ts"
+              - "packages/waffle/core/preview1-abi.ts"
+              - "packages/waffle/memory/limits.ts"
+              - "packages/waffle/memory/wasm-format.ts"
             git_browser:
               - ".github/workflows/ci.yml"
               - "packages/git/package.json"
@@ -3149,6 +3161,12 @@ jobs:
           toolchain: 1.98.1
           targets: wasm32-unknown-unknown
           components: clippy,rustfmt
+      # Bun runs the TypeScript interrupt rewriter, the oracle of the interrupt pass's
+      # differential test.
+      - uses: ./.github/actions/release-downloads
+      - uses: ./.github/actions/setup-tools
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
       # One job builds and tests both forms: the native CLI and the wasm32-unknown-unknown core.
       - name: Format, lint and test wafflify natively and for wasm32-unknown-unknown
         working-directory: crates
@@ -3158,6 +3176,8 @@ jobs:
           cargo test --locked -p wafflify -p wafflify-cli
           cargo clippy --locked -p wafflify --target wasm32-unknown-unknown -- -D warnings
           cargo build --locked --release -p wafflify --target wasm32-unknown-unknown
+      - uses: ./.github/actions/save-release-downloads
+        if: success() && env.CI_RELEASE_CACHE_INITIAL != ''
 
   gate:
     name: Complete CI gate

@@ -1,0 +1,723 @@
+//! The interrupt pass against the TypeScript rewriter it ports (S4 §8.2), run by Bun as an
+//! oracle (`packages/waffle/tests/fixtures/interrupt-oracle.ts`).
+//!
+//! On every module the rewriter accepts, the pass must accept it too and produce the same bytes.
+//! The pass may accept a module the rewriter refuses: the rewriter's engine validator is the
+//! host's, and rejection parity is not required. On fork modules the pass also writes the fork
+//! transform's branch hints, which the rewriter drops; the comparison removes that one section,
+//! and checks that every hint names an `if` or `br_if`.
+//!
+//! `WAFFLIFY_BUN` names the Bun binary (default `bun`). `WAFFLIFY_FUZZ_CASES` and
+//! `WAFFLIFY_FUZZ_SEED` widen the generated runs.
+
+mod common;
+mod oracle;
+mod sweep;
+
+use arbitrary::Unstructured;
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::io::{BufReader, BufWriter, Read, Write};
+use std::path::PathBuf;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use sweep::{Applied, Pass, Sweep};
+use wafflify::hints::BRANCH_HINT_SECTION;
+use wafflify::interrupt::{self, InterruptOptions, Policy, Profile, signatures};
+use wafflify::{TransformError, TransformOptions, transform};
+use wasm_encoder::reencode::Reencode;
+use wasmparser::{KnownCustom, Operator, Parser, Payload};
+
+const ORACLE: &str = "packages/waffle/tests/fixtures/interrupt-oracle.ts";
+const STATUS_REWRITTEN: u8 = 0;
+const STATUS_REFUSED: u8 = 1;
+const STATUS_FACTS: u8 = 2;
+const GENERATED_CASES: u64 = 600;
+const FORK_CASES: u64 = 200;
+const CASE_BYTES: usize = 8192;
+
+/// The rewriter, running in Bun.
+struct Rewriter {
+    child: Child,
+    stdin: BufWriter<ChildStdin>,
+    stdout: BufReader<ChildStdout>,
+}
+
+impl Rewriter {
+    fn start() -> Rewriter {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let bun = std::env::var("WAFFLIFY_BUN").unwrap_or_else(|_| String::from("bun"));
+        let mut child = Command::new(&bun)
+            .arg(root.join(ORACLE))
+            .current_dir(&root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap_or_else(|error| panic!("the differential test runs `{bun}`: {error}"));
+        let stdin = BufWriter::new(child.stdin.take().expect("piped stdin"));
+        let stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
+        Rewriter {
+            child,
+            stdin,
+            stdout,
+        }
+    }
+
+    fn request(&mut self, header: &str, module: &[u8]) -> (u8, Vec<u8>) {
+        for frame in [header.as_bytes(), module] {
+            let length = u32::try_from(frame.len()).expect("frame fits a u32");
+            self.stdin.write_all(&length.to_le_bytes()).unwrap();
+            self.stdin.write_all(frame).unwrap();
+        }
+        self.stdin.flush().unwrap();
+        let mut status = [0u8; 1];
+        let mut length = [0u8; 4];
+        self.stdout.read_exact(&mut status).unwrap();
+        self.stdout.read_exact(&mut length).unwrap();
+        let mut payload = vec![0u8; u32::from_le_bytes(length) as usize];
+        self.stdout.read_exact(&mut payload).unwrap();
+        (status[0], payload)
+    }
+
+    fn rewrite(&mut self, module: &[u8], options: &InterruptOptions) -> Result<Vec<u8>, String> {
+        let header = format!(
+            r#"{{"profile":"{}","interval":{},"policy":"{}"}}"#,
+            options.profile.name(),
+            options.interval,
+            options.policy.name()
+        );
+        match self.request(&header, module) {
+            (STATUS_REWRITTEN, bytes) => Ok(bytes),
+            (STATUS_REFUSED, message) => Err(String::from_utf8_lossy(&message).into_owned()),
+            (status, _) => panic!("oracle answered status {status}"),
+        }
+    }
+}
+
+impl Drop for Rewriter {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// How one module came out of both passes.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Clone, Copy)]
+enum Outcome {
+    /// Both rewrote it, to the same bytes.
+    Same,
+    /// Both refused it.
+    BothRefused,
+    /// Only the TypeScript rewriter refused it: allowed.
+    OnlyTypeScriptRefused,
+}
+
+/// Compares one module under `options`. `Err` names a difference.
+fn compare(
+    rewriter: &mut Rewriter,
+    module: &[u8],
+    options: &InterruptOptions,
+) -> Result<Outcome, String> {
+    let expected = rewriter.rewrite(module, options);
+    let actual = interrupt::instrument(module, options, &[]);
+    match (expected, actual) {
+        (Ok(expected), Ok(actual)) if expected == actual.bytes => Ok(Outcome::Same),
+        (Ok(expected), Ok(actual)) => Err(format!(
+            "outputs differ: {} bytes from TypeScript, {} from Rust, first at {:?}",
+            expected.len(),
+            actual.bytes.len(),
+            first_difference(&expected, &actual.bytes)
+        )),
+        (Ok(_), Err(error)) => Err(format!("only Rust refused: {error}")),
+        (Err(_), Err(_)) => Ok(Outcome::BothRefused),
+        (Err(_), Ok(_)) => Ok(Outcome::OnlyTypeScriptRefused),
+    }
+}
+
+fn first_difference(left: &[u8], right: &[u8]) -> Option<usize> {
+    left.iter()
+        .zip(right)
+        .position(|(a, b)| a != b)
+        .or((left.len() != right.len()).then_some(left.len().min(right.len())))
+}
+
+fn options(profile: Profile, interval: u32, policy: Policy) -> InterruptOptions {
+    InterruptOptions {
+        profile,
+        interval,
+        policy,
+    }
+}
+
+/// The port names the rewriter revision it matches, so a change to the rewriter fails here until
+/// the port follows; the interval and the `runtime_proc` table are the rewriter's too.
+#[test]
+fn revision_interval_and_signatures_match_typescript() {
+    let mut rewriter = Rewriter::start();
+    let (status, facts) = rewriter.request(r#"{"facts":true}"#, &[]);
+    assert_eq!(status, STATUS_FACTS);
+    let facts: serde_json::Value = serde_json::from_slice(&facts).unwrap();
+    assert_eq!(facts["revision"], interrupt::REWRITER_REVISION);
+    assert_eq!(facts["interval"], interrupt::INTERVAL);
+    let code = |ty: &wasmparser::ValType| match ty {
+        wasmparser::ValType::I32 => 0x7f,
+        wasmparser::ValType::I64 => 0x7e,
+        other => panic!("unexpected value type {other:?}"),
+    };
+    let rust: Vec<serde_json::Value> = signatures::RUNTIME_PROC_SIGNATURES
+        .iter()
+        .map(|signature| {
+            serde_json::json!({
+                "name": signature.name,
+                "params": signature.params.iter().map(code).collect::<Vec<_>>(),
+                "results": signature.results.iter().map(code).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    assert_eq!(serde_json::Value::Array(rust), facts["signatures"]);
+}
+
+/// Hand-written modules for each rule the rewriter has, under each profile and policy.
+const FIXTURES: &[(&str, &str)] = &[
+    ("empty", "(module)"),
+    (
+        "loops and calls",
+        r#"(module
+            (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+            (memory (export "memory") 1)
+            (global $g (mut i32) (i32.const 7))
+            (table 4 funcref)
+            (elem (i32.const 0) func $a $b)
+            (elem declare func $b)
+            (func $a (export "_start")
+              (local i32)
+              (loop $l (local.set 0 (i32.add (local.get 0) (i32.const 1)))
+                (br_if $l (i32.lt_u (local.get 0) (i32.const 10))))
+              (call $b) (drop (ref.func $b)) (call $exit (i32.const 0)))
+            (func $b (block (loop (br 1)))))"#,
+    ),
+    (
+        "defined start",
+        r#"(module (global (mut i32) (i32.const 0)) (func $s (global.set 0 (i32.const 1))) (start $s))"#,
+    ),
+    (
+        "imported start",
+        r#"(module (import "env" "init" (func $init)) (start $init) (func (export "f")))"#,
+    ),
+    (
+        "element and data forms",
+        r#"(module
+            (memory 1)
+            (table $t 4 funcref)
+            (table $u 4 externref)
+            (global $f funcref (ref.func $a))
+            (func $a)
+            (func $b (result i32) (i32.const 3))
+            (elem (i32.const 0) $a)
+            (elem (table $t) (i32.const 1) func $b)
+            (elem func $a $b)
+            (elem declare func $a)
+            (elem (i32.const 2) funcref (ref.func $a) (ref.null func))
+            (elem (table $t) (i32.const 3) funcref (ref.func $b))
+            (elem funcref (ref.func $a) (item ref.func $b))
+            (elem declare funcref (ref.func $b))
+            (elem (table $u) (i32.const 0) externref (ref.null extern))
+            (data (i32.const 0) "abc")
+            (data $p "passive")
+            (data (memory 0) (i32.const 8) "def")
+            (func (export "use") (memory.init $p (i32.const 0) (i32.const 0) (i32.const 1)) (data.drop $p)))"#,
+    ),
+    (
+        "exceptions and tail calls",
+        r#"(module
+            (import "env" "tag" (tag $i))
+            (tag $e (param i32))
+            (export "e" (tag $e))
+            (func $thrower (throw $e (i32.const 1)))
+            (func $tail (return_call $thrower))
+            (func (export "f") (result i32)
+              (block $h (result i32 exnref)
+                (try_table (catch_ref $e $h) (call $tail))
+                (return (i32.const 0)))
+              (drop) (return))
+            (func (param exnref) (throw_ref (local.get 0))))"#,
+    ),
+    (
+        "runtime_proc imports",
+        r#"(module
+            (import "runtime_proc" "getpid" (func (result i32)))
+            (import "runtime_proc" "fd_reopen" (func (param i32 i32 i32 i64 i32) (result i32)))
+            (func (export "f")))"#,
+    ),
+    (
+        "unknown runtime_proc import",
+        r#"(module (import "runtime_proc" "nope" (func (result i32))))"#,
+    ),
+    (
+        "wrong runtime_proc signature",
+        r#"(module (import "runtime_proc" "getpid" (func (param i32) (result i32))))"#,
+    ),
+    (
+        "runtime_proc fatal import",
+        r#"(module (import "runtime_proc" "__waffle_fatal" (func (result i32))))"#,
+    ),
+    (
+        "runtime_proc global",
+        r#"(module (import "runtime_proc" "getpid" (global i32)))"#,
+    ),
+    (
+        "threads",
+        r#"(module
+            (import "env" "memory" (memory 1 2 shared))
+            (import "env" "g" (global (mut i64)))
+            (func (export "w") (param i32) (result i32)
+              (drop (memory.atomic.notify (local.get 0) (i32.const 1)))
+              (atomic.fence)
+              (drop (memory.atomic.wait64 offset=8 (local.get 0) (i64.const 0) (i64.const -1)))
+              (memory.atomic.wait32 offset=4294967295 (local.get 0) (i32.const 0) (i64.const -1))))"#,
+    ),
+    (
+        "threads without waits",
+        r#"(module
+            (import "env" "memory" (memory 1 2 shared))
+            (func (export "w") (param i32) (result i32)
+              (i32.atomic.rmw.add (local.get 0) (i32.const 1))))"#,
+    ),
+    (
+        "defined memory under supervision",
+        r#"(module (memory 1 2 shared) (func (export "f")))"#,
+    ),
+    (
+        "simd",
+        r#"(module (memory 1)
+            (func (export "f") (param i32) (result v128)
+              (v128.store offset=16 (local.get 0) (v128.const i32x4 1 2 3 4))
+              (i8x16.shuffle 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15
+                (v128.load (local.get 0)) (v128.load32_lane 1 (local.get 0) (v128.const i64x2 0 0)))))"#,
+    ),
+    (
+        "relaxed simd",
+        r#"(module (func (result v128) (i8x16.relaxed_swizzle (v128.const i64x2 0 0) (v128.const i64x2 0 0))))"#,
+    ),
+    (
+        "legacy exceptions",
+        r#"(module (tag $e) (func try nop catch $e end))"#,
+    ),
+    (
+        "multi-value and typed select",
+        r#"(module
+            (func $p (result i32 i64) (i32.const 1) (i64.const 2))
+            (func (export "f") (result i64)
+              (call $p) (select (result i64) (i64.const 3) (i32.const 0)) (drop) (drop) (i64.const 0)))"#,
+    ),
+    (
+        "bulk and table ops",
+        r#"(module
+            (memory 1) (table $t 2 10 funcref) (func $a) (elem $e func $a)
+            (func (export "f")
+              (memory.copy (i32.const 0) (i32.const 1) (i32.const 2))
+              (memory.fill (i32.const 0) (i32.const 1) (i32.const 2))
+              (table.init $t $e (i32.const 0) (i32.const 0) (i32.const 1))
+              (elem.drop $e)
+              (table.copy (i32.const 0) (i32.const 1) (i32.const 1))
+              (drop (table.grow $t (ref.null func) (i32.const 1)))
+              (table.fill $t (i32.const 0) (ref.func $a) (i32.const 1))
+              (drop (table.size $t))
+              (table.set $t (i32.const 0) (table.get $t (i32.const 1)))
+              (drop (i32.trunc_sat_f32_s (f32.const 1)))
+              (drop (i32.extend8_s (i32.const 1)))
+              (drop (memory.grow (i32.const 0))) (drop (memory.size))))"#,
+    ),
+];
+
+#[test]
+fn fixtures_match_typescript() {
+    let mut rewriter = Rewriter::start();
+    let mut outcomes: BTreeMap<&str, Vec<Outcome>> = BTreeMap::new();
+    for (name, wat) in FIXTURES {
+        let module = common::module(wat);
+        for profile in Profile::ALL {
+            for policy in Policy::ALL {
+                for interval in [1, 3, interrupt::INTERVAL, interrupt::MAX_INTERVAL] {
+                    let options = options(profile, interval, policy);
+                    let outcome = compare(&mut rewriter, &module, &options)
+                        .unwrap_or_else(|error| panic!("{name} under {options:?}: {error}"));
+                    outcomes.entry(name).or_default().push(outcome);
+                }
+            }
+        }
+    }
+    eprintln!("fixtures: {outcomes:?}");
+    // Each fixture exists to reach an outcome: rewritten under some profile, or refused.
+    let rewritten = outcomes
+        .values()
+        .filter(|outcomes| outcomes.contains(&Outcome::Same))
+        .count();
+    assert!(rewritten >= 12, "only {rewritten} fixtures rewritten");
+}
+
+#[test]
+fn linking_metadata_is_refused() {
+    let mut module = common::module("(module)");
+    let mut section = Vec::new();
+    wasm_encoder::Encode::encode("linking", &mut section);
+    section.extend([2, 0]);
+    module.push(0);
+    wasm_encoder::Encode::encode(&section.len(), &mut module);
+    module.extend(section);
+    let error = interrupt::instrument(&module, &InterruptOptions::default(), &[]).unwrap_err();
+    assert_eq!(error.reason, "linker metadata linking is unsupported");
+    let mut rewriter = Rewriter::start();
+    let refused = rewriter.rewrite(&module, &InterruptOptions::default());
+    assert!(refused.unwrap_err().contains("linker metadata linking"));
+}
+
+/// The rewriter's feature set, with padded LEBs, custom sections, start functions and imports a
+/// supervised profile can take.
+fn generated_config(case: u64) -> wasm_smith::Config {
+    let imports = common::module(
+        r#"(module
+            (import "env" "memory" (memory 1 4 shared))
+            (import "runtime_proc" "getpid" (func (result i32)))
+            (import "runtime_proc" "kill" (func (param i32 i32) (result i32)))
+            (import "env" "f" (func (param i32) (result i32)))
+            (import "env" "g" (global (mut i32)))
+            (import "env" "t" (table 2 funcref))
+            (import "env" "e" (tag (param i32))))"#,
+    );
+    wasm_smith::Config {
+        available_imports: case.is_multiple_of(2).then_some(imports),
+        allow_start_export: true,
+        min_uleb_size: (case % 3) as u8,
+        generate_custom_sections: true,
+        branch_hinting_enabled: true,
+        max_memories: 1,
+        max_instructions: 200,
+        exceptions_enabled: true,
+        tail_call_enabled: true,
+        threads_enabled: true,
+        simd_enabled: true,
+        reference_types_enabled: true,
+        bulk_memory_enabled: true,
+        multi_value_enabled: true,
+        saturating_float_to_int_enabled: true,
+        sign_extension_ops_enabled: true,
+        gc_enabled: false,
+        relaxed_simd_enabled: false,
+        memory64_enabled: false,
+        custom_page_sizes_enabled: false,
+        extended_const_enabled: false,
+        wide_arithmetic_enabled: false,
+        shared_everything_threads_enabled: false,
+        compact_imports_enabled: false,
+        custom_descriptors_enabled: false,
+        ..wasm_smith::Config::default()
+    }
+}
+
+#[test]
+fn generated_modules_match_typescript() {
+    let sweep = Sweep::from_env(GENERATED_CASES);
+    let mut rewriter = Rewriter::start();
+    let mut random = sweep.seed | 1;
+    let mut buffer = vec![0u8; CASE_BYTES];
+    let mut tally: BTreeMap<(Profile, Outcome), u64> = BTreeMap::new();
+    for case in 0..sweep.cases {
+        for byte in buffer.iter_mut() {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            *byte = random as u8;
+        }
+        let Ok(generated) =
+            wasm_smith::Module::new(generated_config(case), &mut Unstructured::new(&buffer))
+        else {
+            continue;
+        };
+        let module = generated.to_bytes();
+        let policy = Policy::ALL[(case % 2) as usize];
+        let interval = [interrupt::INTERVAL, 1, 256][(case % 3) as usize];
+        for profile in Profile::ALL {
+            let options = options(profile, interval, policy);
+            let outcome = compare(&mut rewriter, &module, &options).unwrap_or_else(|error| {
+                panic!(
+                    "case {case} (seed {:#x}) under {options:?}: {error}",
+                    sweep.seed
+                )
+            });
+            *tally.entry((profile, outcome)).or_default() += 1;
+        }
+    }
+    eprintln!(
+        "generated: {} cases from seed {:#x}: {tally:?}",
+        sweep.cases, sweep.seed
+    );
+    let same = |profile| tally.get(&(profile, Outcome::Same)).copied().unwrap_or(0);
+    assert!(same(Profile::Ordinary) > sweep.cases / 4, "{tally:?}");
+    assert!(same(Profile::Supervised) > 0, "{tally:?}");
+}
+
+/// The module without one custom section.
+fn without_section(module: &[u8], name: &str) -> Vec<u8> {
+    let mut out = module[..8].to_vec();
+    for payload in Parser::new(0).parse_all(module) {
+        let payload = payload.unwrap();
+        let Some((id, range)) = payload.as_section() else {
+            continue;
+        };
+        if let Payload::CustomSection(reader) = &payload
+            && reader.name() == name
+        {
+            continue;
+        }
+        let range = range.start as usize..range.end as usize;
+        out.push(id);
+        wasm_encoder::Encode::encode(&range.len(), &mut out);
+        out.extend_from_slice(&module[range]);
+    }
+    out
+}
+
+/// Every hint in `module` names an `if` or a `br_if`; returns how many there are.
+fn check_hints(module: &[u8]) -> Result<u32, String> {
+    let mut bodies = Vec::new();
+    let mut imported = 0;
+    let mut hinted = Vec::new();
+    for payload in Parser::new(0).parse_all(module) {
+        match payload.map_err(|error| error.to_string())? {
+            Payload::ImportSection(reader) => {
+                imported = reader
+                    .into_imports()
+                    .flatten()
+                    .filter(|import| matches!(import.ty, wasmparser::TypeRef::Func(_)))
+                    .count() as u32;
+            }
+            Payload::CustomSection(reader) => {
+                if let KnownCustom::BranchHints(hints) = reader.as_known() {
+                    for function in hints {
+                        let function = function.map_err(|error| error.to_string())?;
+                        for hint in function.hints {
+                            let hint = hint.map_err(|error| error.to_string())?;
+                            hinted.push((function.func, hint.func_offset));
+                        }
+                    }
+                }
+            }
+            Payload::CodeSectionEntry(body) => bodies.push(body),
+            _ => {}
+        }
+    }
+    for (function, offset) in &hinted {
+        let body = &bodies[(function - imported) as usize];
+        let target = body.range().start + u64::from(*offset);
+        let mut ops = body.get_operators_reader().unwrap();
+        let found = loop {
+            if ops.eof() {
+                break None;
+            }
+            let (op, at) = ops.read_with_offset().unwrap();
+            if at >= target {
+                break (at == target).then_some(op);
+            }
+        };
+        if !matches!(found, Some(Operator::If { .. } | Operator::BrIf { .. })) {
+            return Err(format!(
+                "hint {offset} in function {function} names {found:?}"
+            ));
+        }
+    }
+    Ok(hinted.len() as u32)
+}
+
+/// The fork transform's output through both rewriters: identical but for the hints.
+struct ForkDifferential {
+    rewriter: RefCell<Rewriter>,
+    compared: RefCell<u64>,
+    /// Inputs with a feature outside the rewriter's list, which both refuse.
+    refused: RefCell<u64>,
+}
+
+impl Pass for ForkDifferential {
+    fn apply(&self, wasm: &[u8], case: u64) -> Result<Applied, String> {
+        let transformed = match transform(wasm, &TransformOptions::default()) {
+            Ok(transformed) => transformed,
+            Err(TransformError::Rejected { rejections, .. }) => {
+                let rules = rejections.iter().map(|rejection| rejection.rule.name());
+                return Ok(Applied::Rejected(rules.collect()));
+            }
+            Err(error) => return Err(error.to_string()),
+        };
+        let profile = Profile::Ordinary;
+        let interval = [interrupt::INTERVAL, 1][(case % 2) as usize];
+        let options = options(profile, interval, Policy::Countdown);
+        let mut rewriter = self.rewriter.borrow_mut();
+        let expected = match rewriter.rewrite(&transformed.bytes, &options) {
+            Ok(expected) => expected,
+            // The transform adds nothing the rewriter refuses (S4 §4.8 item 5): whatever it
+            // refuses in the output, it refuses in the input.
+            Err(refused) => {
+                let input = rewriter.rewrite(wasm, &options);
+                if input.as_ref().err() != Some(&refused) {
+                    return Err(format!("the rewriter refused only the output: {refused}"));
+                }
+                *self.refused.borrow_mut() += 1;
+                return Ok(Applied::Output(transformed.bytes));
+            }
+        };
+        let actual = interrupt::instrument(&transformed.bytes, &options, &transformed.hints)
+            .map_err(|error| error.to_string())?;
+        let hints = check_hints(&actual.bytes)?;
+        if hints != transformed.stats.branch_hints || hints != actual.stats.branch_hints {
+            return Err(format!(
+                "{hints} hints in the output, {} from the transform",
+                transformed.stats.branch_hints
+            ));
+        }
+        if without_section(&actual.bytes, BRANCH_HINT_SECTION) != expected {
+            return Err(String::from("outputs differ beyond the branch hints"));
+        }
+        *self.compared.borrow_mut() += 1;
+        Ok(Applied::Output(transformed.bytes))
+    }
+}
+
+#[test]
+fn fork_outputs_match_typescript_but_keep_hints() {
+    let sweep = Sweep::from_env(FORK_CASES);
+    let pass = ForkDifferential {
+        rewriter: RefCell::new(Rewriter::start()),
+        compared: RefCell::new(0),
+        refused: RefCell::new(0),
+    };
+    let tally = sweep::run(&pass, sweep);
+    let compared = *pass.compared.borrow();
+    let refused = *pass.refused.borrow();
+    eprintln!(
+        "fork differential: {compared} compared and {refused} refused by both, of {} cases \
+         from seed {:#x}: {tally:?}",
+        sweep.cases, sweep.seed
+    );
+    assert!(tally.mismatches.is_empty(), "{:?}", tally.mismatches);
+    assert!(compared > sweep.cases / 4, "{tally:?}");
+}
+
+/// The program corpus: every `.wasm` file in the directory `WAFFLIFY_INTERRUPT_CORPUS` names,
+/// under both profiles; a module that imports `wafflify.suspend` goes through the fork
+/// transform first, and is compared as the fork differential compares it.
+#[test]
+#[ignore = "needs WAFFLIFY_INTERRUPT_CORPUS, a directory of program modules"]
+fn program_corpus_matches_typescript() {
+    let directory = std::env::var_os("WAFFLIFY_INTERRUPT_CORPUS")
+        .expect("WAFFLIFY_INTERRUPT_CORPUS names the corpus directory");
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(&directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "wasm")
+        })
+        .collect();
+    paths.sort();
+    assert!(!paths.is_empty(), "no .wasm file in {directory:?}");
+    let mut rewriter = Rewriter::start();
+    let mut failures = Vec::new();
+    for path in &paths {
+        let module = std::fs::read(path).unwrap();
+        let name = path.file_name().unwrap().to_string_lossy();
+        let (module, moved) = move_stale_host_imports(&module);
+        let row = if wafflify::imports_suspend(&module) {
+            corpus_fork(&mut rewriter, &module)
+        } else {
+            corpus_module(&mut rewriter, &module)
+        };
+        let row = row.map(|row| match moved {
+            0 => row,
+            moved => format!("{row} [{moved} stale runtime_proc imports moved to env]"),
+        });
+        match row {
+            Ok(row) => eprintln!("{name}: {} bytes: {row}", module.len()),
+            Err(error) => failures.push(format!("{name}: {error}")),
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+fn corpus_module(rewriter: &mut Rewriter, module: &[u8]) -> Result<String, String> {
+    let mut row = Vec::new();
+    for profile in Profile::ALL {
+        let options = options(profile, interrupt::INTERVAL, Policy::Countdown);
+        let outcome = compare(rewriter, module, &options)?;
+        let reason = match outcome {
+            Outcome::Same => String::new(),
+            _ => format!(" ({})", rewriter.rewrite(module, &options).unwrap_err()),
+        };
+        row.push(format!("{} {outcome:?}{reason}", profile.name()));
+    }
+    Ok(row.join(", "))
+}
+
+fn corpus_fork(rewriter: &mut Rewriter, module: &[u8]) -> Result<String, String> {
+    let transformed =
+        transform(module, &TransformOptions::default()).map_err(|error| error.to_string())?;
+    let options = InterruptOptions::default();
+    let actual = interrupt::instrument(&transformed.bytes, &options, &transformed.hints);
+    let expected = match rewriter.rewrite(&transformed.bytes, &options) {
+        Ok(expected) => expected,
+        Err(refused) if rewriter.rewrite(module, &options).as_ref().err() == Some(&refused) => {
+            let rust = actual.err().map(|error| error.to_string());
+            return Ok(format!(
+                "both refuse input and output: {refused}; Rust: {rust:?}"
+            ));
+        }
+        Err(refused) => return Err(format!("the rewriter refused only the output: {refused}")),
+    };
+    let actual = actual.map_err(|error| error.to_string())?;
+    let hints = check_hints(&actual.bytes)?;
+    if hints != transformed.stats.branch_hints {
+        return Err(format!(
+            "{hints} hints of {}",
+            transformed.stats.branch_hints
+        ));
+    }
+    if without_section(&actual.bytes, BRANCH_HINT_SECTION) != expected {
+        return Err(String::from("outputs differ beyond the branch hints"));
+    }
+    Ok(format!(
+        "fork transform, then identical but for {hints} hints ({} bytes)",
+        actual.bytes.len() - expected.len()
+    ))
+}
+
+/// Published builds can predate the current `runtime_proc` table; both rewriters refuse their
+/// unknown host imports. Moving those imports to `env` keeps the rest of such a module, its code
+/// above all, in the comparison. Returns the module and how many imports moved.
+fn move_stale_host_imports(module: &[u8]) -> (Vec<u8>, usize) {
+    let mut out = module[..8].to_vec();
+    let mut moved = 0;
+    for payload in Parser::new(0).parse_all(module) {
+        let payload = payload.unwrap();
+        let Some((id, range)) = payload.as_section() else {
+            continue;
+        };
+        let range = range.start as usize..range.end as usize;
+        let Payload::ImportSection(reader) = payload else {
+            out.push(id);
+            wasm_encoder::Encode::encode(&range.len(), &mut out);
+            out.extend_from_slice(&module[range]);
+            continue;
+        };
+        let mut section = wasm_encoder::ImportSection::new();
+        for import in reader.into_imports() {
+            let import = import.unwrap();
+            let stale = import.module == interrupt::HOST_MODULE
+                && signatures::runtime_proc(import.name).is_none();
+            moved += usize::from(stale);
+            let module_name = if stale { "env" } else { import.module };
+            let ty = wasm_encoder::reencode::RoundtripReencoder
+                .entity_type(import.ty)
+                .unwrap();
+            section.import(module_name, import.name, ty);
+        }
+        wasm_encoder::Section::append_to(&section, &mut out);
+    }
+    (out, moved)
+}

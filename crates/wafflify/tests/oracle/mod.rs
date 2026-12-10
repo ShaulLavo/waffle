@@ -57,6 +57,7 @@
 use core::ops::Range;
 use std::collections::BTreeSet;
 use wafflify::abi::{self, Mode, chunk, header};
+use wafflify::interrupt;
 use wafflify::runtime::{self, PAGE_BYTES, PAGE_SHIFT};
 use wasmtime::{
     Caller, Config, Engine, Extern, Instance, Linker, Module, Store, Trap, Val, ValType,
@@ -560,9 +561,9 @@ fn suspend(mut caller: Caller<'_, Host>, arena: i32, len: i32) -> wasmtime::Resu
     Ok(abi::suspend::RESUMED as i32)
 }
 
-/// The host imports: `env.log`, `env.log64` and `env.logf64` record their argument, and
+/// The host imports: `env.log`, `env.log64` and `env.logf64` record their argument,
 /// `wafflify.suspend` counts its calls, records its arena and returns
-/// [`abi::suspend::RESUMED`].
+/// [`abi::suspend::RESUMED`], and `runtime_proc.__waffle_fatal` answers every checkpoint with 0.
 pub fn linker(engine: &Engine) -> Linker<Host> {
     let mut linker = Linker::new(engine);
     linker
@@ -599,6 +600,10 @@ pub fn linker(engine: &Engine) -> Linker<Host> {
     linker
         .func_wrap(abi::INTRINSIC_MODULE, abi::SUSPEND_IMPORT, suspend)
         .expect("suspend");
+    // Interrupt checkpoints, for a processed module: the host never asks for a stop.
+    linker
+        .func_wrap(interrupt::HOST_MODULE, interrupt::FATAL_IMPORT, || 0i32)
+        .expect("fatal check");
     linker
 }
 
