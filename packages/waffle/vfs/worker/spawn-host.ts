@@ -1,6 +1,7 @@
 import type { RetainedDirRef } from "../engine-helpers.js";
 import { Errno, VfsErrnoError } from "../errno.js";
 import { ForkExitMode } from "../kernel/fork-exit-mode.js";
+import { requestedImage } from "../kernel/image-record.js";
 import type { FsContextTable } from "../kernel/process-table.js";
 import type { AuthorityRequest } from "../transport/authority-lane.js";
 import type { VfsKernelDispatcher } from "../transport/kernel-dispatcher.js";
@@ -76,7 +77,7 @@ export class SpawnHost {
           req.childContext,
           req.fds,
           tag,
-          req.task,
+          "task" in req ? req.task : undefined,
           req.expectedIncarnations,
           req.targets,
           req.image,
@@ -165,6 +166,9 @@ export class SpawnHost {
         await processTable.discardUnattachedProcess(context, createdProc.incarnation, 0);
       }
       throw err;
+    }
+    if (req.program) {
+      processTable.requestImage(context, requestedImage(req.program.executable, req.program.argv));
     }
     const txId = this.nextCwdTxId++;
     this.pendingCwdTx.set(txId, {

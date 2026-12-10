@@ -47,8 +47,6 @@ export { StageGuestFdFlag, type StageGuestFdSpec, type StageVfsEntry };
 
 const utf8Encoder = new TextEncoder();
 const utf8Decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-/** `comm` is bytes cut at 15, so a multibyte name may end mid-character, as on Linux. */
-const utf8Lenient = new TextDecoder();
 const EMPTY_BYTES = new Uint8Array(0);
 const ROOT_BYTES = new Uint8Array([0x2f]);
 const DOT_BYTES = new Uint8Array([0x2e]);
@@ -66,8 +64,6 @@ export interface FsContext {
   generation: bigint;
   /** The program the context runs, for `/proc`; absent for a context that runs none. */
   image: ImageRecord | undefined;
-  /** Wall-clock milliseconds the process began: its spawn or fork. An exec keeps it. */
-  readonly startTimeMs: number;
   caller: CallerContext;
   cwdRef: RetainedDirRef | undefined;
   cwdGeneration: number;
@@ -91,8 +87,6 @@ export interface CreateProcessOptions {
   readonly lockOwner?: number;
   readonly caller?: CallerContext;
   readonly image?: ImageRecord;
-  /** Absent: the process begins now. An exec successor passes its source's. */
-  readonly startTimeMs?: number;
   readonly cwdRef?: RetainedDirRef;
   readonly slotTable?: SharedSlotTableWriter;
   readonly pinRegistry?: PinWordRegistry;
@@ -334,7 +328,6 @@ export class FsContextTable {
       incarnation: this.nextIncarnation++,
       generation: this.nextGeneration++,
       image: options.image,
-      startTimeMs: options.startTimeMs ?? Date.now(),
       caller,
       cwdRef: options.cwdRef,
       cwdGeneration: 0,
@@ -389,7 +382,6 @@ export class FsContextTable {
           ...lineage,
           caller: source.caller,
           image: image ?? source.image,
-          ...(task ? {} : { startTimeMs: source.startTimeMs }),
           cwdRef: childCwd,
         },
         table,
@@ -431,10 +423,9 @@ export class FsContextTable {
       return this.createStaged(
         {
           context,
-          ...lineageOf(context, undefined, source),
+          ...(source ? inheritedLineage(source) : unboundLineage(context)),
           caller: { ...caller, umask },
-          image,
-          ...(source ? { startTimeMs: source.startTimeMs } : {}),
+          image: image ?? source?.image,
           cwdRef: childCwd,
         },
         undefined,
@@ -483,8 +474,6 @@ export class FsContextTable {
           ...lineage,
           caller: parent.caller,
           image: req.image ?? parent.image,
-          // A same-task successor is an exec, which keeps the process's start time.
-          ...(req.sameTask ? { startTimeMs: parent.startTimeMs } : {}),
           cwdRef: childCwd,
         },
         childFds,
@@ -926,6 +915,12 @@ export class FsContextTable {
     proc.fds.commitStaged();
   }
 
+  /** An adopted root's record names the program its embedder runs it with; a set image stays. */
+  requestImage(context: number, image: ImageRecord): void {
+    const proc = this.processes.get(context);
+    if (proc?.alive && !proc.image) proc.image = image;
+  }
+
   /**
    * The page resolved `context`'s image: replace the staged record once with the argv admission
    * produced and the leased file's path. A record that exited or runs no image stays as it is.
@@ -1238,7 +1233,6 @@ export class FsContextTable {
         incarnation: this.nextIncarnation++,
         generation: this.nextGeneration++,
         image: parent.image,
-        startTimeMs: Date.now(),
         caller: childCaller,
         cwdRef: childCwd,
         cwdGeneration: 0,
@@ -1452,7 +1446,7 @@ export class FsContextTable {
           ppid: proc.parentTaskPid,
           uid: proc.caller.uid,
           gid: proc.caller.gid,
-          comm: utf8Lenient.decode(proc.image?.comm ?? EMPTY_BYTES),
+          comm: proc.image?.comm ?? EMPTY_BYTES,
           cmdline: proc.image?.cmdline ?? EMPTY_BYTES,
           ...(proc.image?.exePath ? { exePath: proc.image.exePath } : {}),
           generation: proc.generation,
@@ -1517,17 +1511,14 @@ function inheritedLineage(source: FsContext): Lineage {
   return { task: taskOf(source), lockOwner: source.fds.lockOwnerPid };
 }
 
-/**
- * A new context runs for `task` when it names one; without one it is `source`'s exec successor,
- * and with neither it runs for no task.
- */
-function lineageOf(
-  context: number,
-  task: TaskBinding | undefined,
-  source: FsContext | undefined,
-): Lineage {
+/** A new context runs for `task` when it names one; without one it is `source`'s exec successor. */
+function lineageOf(context: number, task: TaskBinding | undefined, source: FsContext): Lineage {
   if (task) return { task, lockOwner: lockOwnerOf(context, task.taskPid) };
-  if (source) return inheritedLineage(source);
+  return inheritedLineage(source);
+}
+
+/** A context with no source runs for no task and owns its locks by its own context. */
+function unboundLineage(context: number): Lineage {
   return { task: NO_TASK_BINDING, lockOwner: lockOwnerOf(context, NO_TASK) };
 }
 

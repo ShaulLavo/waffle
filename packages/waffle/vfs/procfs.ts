@@ -1,4 +1,10 @@
-import { RetainedDirCursorTable, bytesEqual, compareBytes, parseDecimalUint } from "./bytes.js";
+import {
+  RetainedDirCursorTable,
+  bytesEqual,
+  compareBytes,
+  concatBytes,
+  parseDecimalUint,
+} from "./bytes.js";
 import { Errno, VfsErrnoError } from "./errno.js";
 import {
   type AppliedMutation,
@@ -27,6 +33,10 @@ const NAME_CMDLINE = utf8Encoder.encode("cmdline");
 const NAME_EXE = utf8Encoder.encode("exe");
 const NAME_FD = utf8Encoder.encode("fd");
 const NAME_STATUS = utf8Encoder.encode("status");
+const STATUS_NAME_FIELD = utf8Encoder.encode("Name:\t");
+const BYTE_NEWLINE = 0x0a;
+const BYTE_BACKSLASH = 0x5c;
+const BYTE_LETTER_N = 0x6e;
 
 export interface ProcfsProcessSnapshot {
   readonly pid: number;
@@ -35,7 +45,8 @@ export interface ProcfsProcessSnapshot {
   readonly gid: number;
   readonly alive: boolean;
   readonly generation: bigint;
-  readonly comm: string;
+  /** The name's bytes as the process set them; `status` escapes them as it prints. */
+  readonly comm: Uint8Array;
   readonly cmdline: Uint8Array;
   /** Absent until the image resolves, or for a program with no file: then there is no `exe`. */
   readonly exePath?: Uint8Array;
@@ -451,13 +462,12 @@ export class ProcfsDriver implements FilesystemDriver {
   private materializeFile(proc: ProcfsProcessSnapshot, tag: ProcTag): Uint8Array {
     if (tag === "cmdline") return proc.cmdline;
     if (tag === "status") {
-      const text =
-        `Name:\t${proc.comm}\n` +
-        `Pid:\t${proc.pid}\n` +
+      const rest =
+        `\nPid:\t${proc.pid}\n` +
         `PPid:\t${proc.ppid}\n` +
         `Uid:\t${proc.uid}\n` +
         `Gid:\t${proc.gid}\n`;
-      return utf8Encoder.encode(text);
+      return concatBytes([STATUS_NAME_FIELD, escapeComm(proc.comm), utf8Encoder.encode(rest)]);
     }
     throw new VfsErrnoError(Errno.EINVAL, "Not a readable procfs file");
   }
@@ -503,4 +513,18 @@ export class ProcfsDriver implements FilesystemDriver {
       ...(magicLink ? { magicLink: true } : {}),
     };
   }
+}
+
+/**
+ * `comm` as Linux's `proc_task_name` prints it: a newline as `\n` and a backslash as `\\`, so
+ * a name can never start a line of its own, and every other byte raw.
+ */
+function escapeComm(comm: Uint8Array): Uint8Array {
+  const out: number[] = [];
+  for (const byte of comm) {
+    if (byte === BYTE_NEWLINE) out.push(BYTE_BACKSLASH, BYTE_LETTER_N);
+    else if (byte === BYTE_BACKSLASH) out.push(BYTE_BACKSLASH, BYTE_BACKSLASH);
+    else out.push(byte);
+  }
+  return Uint8Array.from(out);
 }

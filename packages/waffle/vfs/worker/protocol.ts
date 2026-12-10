@@ -16,8 +16,7 @@ import type { WorkspaceBusy } from "../diskfs/workspace-lock.js";
 import { Errno, VfsErrnoError } from "../errno.js";
 import { type WatchBatchKind } from "../../core/watch-batch-kind.js";
 import { objectFreeze } from "../../proc/intrinsics/core.js";
-import type { ImageRecord } from "../kernel/image-record.js";
-import type { TaskBinding } from "../kernel/task-binding.js";
+import type { ImageRecord, ProgramRequest } from "../kernel/image-record.js";
 
 export const REPLY_SEND_FAILED = "REPLY_SEND_FAILED";
 
@@ -307,6 +306,8 @@ export type KernelWorkerRequest =
       readonly context: number;
       readonly caller?: CallerContext;
       readonly cwd: string;
+      /** The program the root runs, which `/proc` names until the page resolves another. */
+      readonly program?: ProgramRequest;
     }
   | {
       readonly id: number;
@@ -336,14 +337,16 @@ export type KernelWorkerRequest =
       readonly context: number;
       readonly retiresChildContextKey?: bigint;
     }
-  /** Clone `fds` of live `sourceContext` into a new staged record pending under the sending port. */
+  /**
+   * Clone `fds` of live `sourceContext` into a new staged record pending under the sending port.
+   * The page's clone is always an exec successor, which keeps its source's task; a spawn names
+   * its child's task over the process owner's authority lane.
+   */
   | {
       readonly id: number;
       readonly type: typeof KernelRequestType.SPAWN_FDS;
       readonly sourceContext: number;
       readonly childContext: number;
-      /** Absent: the child is the source's exec successor and keeps its task. */
-      readonly task?: TaskBinding;
       /** The program the child runs; absent, it keeps the source's. */
       readonly image?: ImageRecord;
       readonly fds: readonly number[];

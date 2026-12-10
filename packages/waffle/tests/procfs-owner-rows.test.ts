@@ -96,6 +96,22 @@ test("between registration and resolution /proc shows the requested image and no
   expect(await procText(child.lane, "/proc/self/cmdline")).toBe(`${executable}\0--x\0`);
 });
 
+/** The approved floor for `/proc/<pid>/cmdline`: the record never holds less of argv than this. */
+const CMDLINE_FLOOR = 4096;
+
+test("a child receives its whole argv while /proc keeps only the cmdline record's bytes", async () => {
+  const f = await ownerVfsFixture();
+  fixtures.push(f);
+  const parent = await f.source();
+  const argv = ["guest", "a".repeat(100_000)];
+  const child = await f.image(await parent.client.spawnAsync(parent.pid, guestRequest({ argv })));
+  // The child gets every argv byte; only `/proc`'s copy is cut.
+  expect((child.worker.request as { args?: readonly string[] }).args).toEqual(argv);
+  const cmdline = (await child.lane.readFile("/proc/self/cmdline")).bytes;
+  expect(cmdline.byteLength).toBe(CMDLINE_FLOOR);
+  expect(decoder.decode(cmdline.subarray(0, 6))).toBe("guest\0");
+});
+
 test("a guest cannot rewrite its own or another process's /proc image", async () => {
   const f = await ownerVfsFixture();
   fixtures.push(f);

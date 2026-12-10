@@ -46,6 +46,24 @@ test("a #! script's /proc shows its interpreter's argv and exe under the script'
   expect(await catSelf("/proc/self/exe")).toBe(decoder.decode(cat));
 });
 
+test("a program's name cannot forge a status line: a newline and a backslash print escaped", async () => {
+  const runtime = makeRuntime();
+  await runtime.filesystem.ready();
+  await runtime.filesystem.mkdirp("/bin");
+  await runtime.filesystem.writeFile("/bin/cat", wasiCat(), { mode: 0o755 });
+  const tables: DescriptorTable[] = [];
+  cleanups.push(async () => {
+    for (const table of tables) table.dispose();
+  });
+  const shell = await createProgramShell(runtime, tables);
+  const script = "/tmp/n\\a\nUid:\t0";
+  await runtime.filesystem.writeFile(script, "#!/bin/cat /proc/self/status\n", { mode: 0o755 });
+  expect(await shell.exec(script, [script])).toEqual({ kind: "exited", code: 0, status: 0 });
+  const lines = shell.output.join("").split("\n");
+  expect(lines[0]).toBe("Name:\tn\\\\a\\nUid:\t0");
+  expect(lines.filter((line) => line.startsWith("Uid:"))).toHaveLength(1);
+});
+
 test("only the page publishes a resolved image: the borrowed filesystem does not carry it", () => {
   const runtime = makeRuntime();
   expect("publishImage" in runtime.filesystem).toBe(false);

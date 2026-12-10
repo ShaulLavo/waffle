@@ -1,4 +1,5 @@
 import { FilesystemError, type FileHandle, type WatchBatch } from "../../core/filesystem.js";
+import type { ProgramRequest } from "../kernel/image-record.js";
 import { decodePathBytes } from "../../core/path-bytes.js";
 import { Errno, isVfsErrnoError } from "../errno.js";
 import type { MountSpec } from "../public/types.js";
@@ -581,10 +582,11 @@ export async function initProcessCwdOnHost(
   identity: VfsIdentity,
   cwd: string,
   isDisposed: () => boolean,
+  program?: ProgramRequest,
 ): Promise<{ readonly commit: () => Promise<void>; readonly rollback: () => Promise<void> }> {
   let txId: number;
   try {
-    txId = await host.initProcessCwd(identity.contextKey, cwd, identity.caller);
+    txId = await host.initProcessCwd(identity.contextKey, cwd, identity.caller, program);
   } catch (error) {
     if (isVfsErrnoError(error)) {
       throw new FilesystemError(fsErrno(error), error.message);

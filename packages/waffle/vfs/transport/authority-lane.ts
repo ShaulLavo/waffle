@@ -537,7 +537,10 @@ function decodeStageContextPayload(
 } {
   if (payload.byteLength === 0) {
     if (hasSelectedFds || hasGuestFds || withExpectedGrants || withImage) {
-      throw new VfsErrnoError(Errno.EINVAL, "Missing STAGE_CONTEXT exact fd or grants payload");
+      throw new VfsErrnoError(
+        Errno.EINVAL,
+        "Missing STAGE_CONTEXT exact fd, grants or image payload",
+      );
     }
     return { actions: [], preopens: [] };
   }

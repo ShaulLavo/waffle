@@ -9,7 +9,7 @@ import { LifetimeAnchors, lifetimeLocks } from "../../core/lifetime.js";
 import { MessageChannelConstructor } from "../../proc/intrinsics/host.js";
 import { Errno, VfsErrnoError, type ErrnoCode } from "../errno.js";
 import type { LastRefDrop } from "../kernel/ofd.js";
-import type { ImageRecord } from "../kernel/image-record.js";
+import type { ImageRecord, ProgramRequest } from "../kernel/image-record.js";
 import type { PipeSharedHandle } from "../../proc/pipes.js";
 import type {
   MountManager,
@@ -692,12 +692,18 @@ export class VfsWorkerHostClient {
     }) as Promise<void>;
   }
 
-  initProcessCwd(context: number, cwd: string, caller?: CallerContext): Promise<number> {
+  initProcessCwd(
+    context: number,
+    cwd: string,
+    caller?: CallerContext,
+    program?: ProgramRequest,
+  ): Promise<number> {
     return this.call({
       type: KernelRequestType.INIT_PROCESS_CWD,
       context,
       cwd,
       ...(caller ? { caller } : {}),
+      ...(program ? { program } : {}),
     }) as Promise<number>;
   }
 

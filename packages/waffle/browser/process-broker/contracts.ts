@@ -13,7 +13,7 @@ import type { ProcessObservationTransfer } from "../../proc/observation.js";
 import type { ExecutableRegistry } from "../../proc/registry.js";
 import type { KernelEndpointServer } from "../../vfs/worker/host-client.js";
 import type { ProcessTable } from "../../proc/table.js";
-import type { ImageRecord } from "../../vfs/kernel/image-record.js";
+import type { ImageRecord, ProgramRequest } from "../../vfs/kernel/image-record.js";
 import type {
   ChildExitEvent,
   CommandProcessContext,
@@ -114,6 +114,8 @@ export interface ProcessFilesystem {
   initProcessCwd(
     identity: FilesystemIdentity,
     cwd: string,
+    /** The program the root runs, which `/proc` names for it and for the children it forks. */
+    program?: ProgramRequest,
   ): Promise<{ readonly commit: () => Promise<void>; readonly rollback: () => Promise<void> }>;
   /** Bind or clear the shared `TtyTable` for an adopted root's `/dev/pts/N` lookups. */
   setTtyTable?(pid: number, buffer: SharedArrayBuffer | null): void;
@@ -247,6 +249,11 @@ export interface RuntimeRootOptions {
   readonly memory: readonly MemoryDeclaration[] | "group";
   readonly signalDelegation?: SignalDelegation;
   filesystem?: FilesystemIdentity;
+  /**
+   * The program the embedder runs as this root, named in `/proc` for the root and for the
+   * children it forks. A root that runs no guest of its own, such as a command root, has none.
+   */
+  readonly program?: ProgramRequest;
   acknowledged?(): boolean;
   /** Takes every terminal byte of this root's processes, in order. Exclusive with tryOutput. */
   output?(fd: 1 | 2, data: Uint8Array): void;

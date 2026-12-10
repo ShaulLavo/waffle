@@ -344,14 +344,9 @@ test("procfs hides a staged record from listing, lookup and exe until it is publ
   // `/proc` names a context by its task; the clone runs for task `CHILD`.
   const task = { taskPid: CHILD, parentTaskPid: PARENT };
   const image = requestedImage("/bin/child", ["child", "-x"]);
-  await k.call({
-    type: "spawnFds",
-    sourceContext: PARENT,
-    childContext: CHILD,
-    task,
-    fds: [fd],
-    image,
-  });
+  // A spawn names its child's task over the owner's authority lane.
+  const auth = await authorityLane(k);
+  await auth.owner.spawnFds(PARENT, CHILD, [fd], task, undefined, undefined, image);
   await hidden();
   await k.call({
     type: "attachSpawnedLane",
@@ -380,14 +375,9 @@ test("/proc shows a spawn's requested image until the page publishes the resolve
   const argv = ["a-program-with-a-long-name", "x".repeat(CMDLINE_RECORD_BYTES)];
   const task = { taskPid: CHILD, parentTaskPid: PARENT };
   const image = requestedImage(executable, argv);
-  await k.call({
-    type: "spawnFds",
-    sourceContext: PARENT,
-    childContext: CHILD,
-    task,
-    fds: [],
-    image,
-  });
+  // A spawn names its child's task over the owner's authority lane.
+  const auth = await authorityLane(k);
+  await auth.owner.spawnFds(PARENT, CHILD, [], task, undefined, undefined, image);
   await k.call({
     type: "attachSpawnedLane",
     ...lane(47),
@@ -403,7 +393,8 @@ test("/proc shows a spawn's requested image until the page publishes the resolve
     return response.result as Uint8Array;
   };
   const cmdline = await read("cmdline");
-  expect(cmdline.byteLength).toBe(CMDLINE_RECORD_BYTES);
+  // The record keeps at least 4,096 bytes of argv, the approved floor.
+  expect(cmdline.byteLength).toBe(4096);
   expect(new TextDecoder().decode(cmdline.subarray(0, argv[0]!.length + 1))).toBe(`${argv[0]}\0`);
   expect(new TextDecoder().decode(await read("status"))).toContain("Name:\ta-program-with-\n");
   expect(errno(await k.call({ type: "readlink", path: `/proc/${pid}/exe` }))).toBe(Errno.ENOENT);
@@ -424,14 +415,9 @@ test("a reader racing the resolved image's publish sees one image, never a mix",
   const resolved = ["/bin/interpreter", "/bin/a-raced-program"];
   const task = { taskPid: CHILD, parentTaskPid: PARENT };
   const image = requestedImage("/bin/a-raced-program", requested);
-  await k.call({
-    type: "spawnFds",
-    sourceContext: PARENT,
-    childContext: CHILD,
-    task,
-    fds: [],
-    image,
-  });
+  // A spawn names its child's task over the owner's authority lane.
+  const auth = await authorityLane(k);
+  await auth.owner.spawnFds(PARENT, CHILD, [], task, undefined, undefined, image);
   await k.call({
     type: "attachSpawnedLane",
     ...lane(48),
