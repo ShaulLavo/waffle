@@ -37,6 +37,7 @@ import {
   spawnFromRoot,
 } from "./owner-page-helpers.js";
 import { mainImageOwner } from "./fixtures/image-owner.js";
+import { publishHostSpawn } from "../proc/owner/host-spawn.js";
 
 type Transition = "ordinary exit" | "revocation" | "signal";
 
@@ -208,7 +209,9 @@ for (const change of ["ordinary exit", "signal"] as const) {
         const late = () => transition(fixture, change);
         if (timing === "before the prepare turn") late();
         else arm = late;
-        await expect(fixture.sender.spawnAsync(fixture.sender.pid, request)).rejects.toMatchObject({
+        await expect(
+          publishHostSpawn(fixture.sender, fixture.sender.pid, request),
+        ).rejects.toMatchObject({
           errno: ProcessErrno.SRCH,
         });
         expect(arm).toBeUndefined();
@@ -234,7 +237,7 @@ for (const change of ["ordinary exit", "revocation", "signal"] as const) {
     try {
       const owner = fixture.owner.workers[0]!;
       owner.hold();
-      const pid = await fixture.sender.spawnAsync(fixture.sender.pid, request);
+      const pid = await publishHostSpawn(fixture.sender, fixture.sender.pid, request);
       transition(fixture, change);
       await owner.deliver();
       await fixture.broker.admitted(pid);

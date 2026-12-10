@@ -10,6 +10,7 @@ import {
   useGlobalWorkerRestore,
 } from "./helpers/test-worker.js";
 import { SignalClaim } from "../proc/signals.js";
+import { publishHostSpawn } from "../proc/owner/host-spawn.js";
 
 useGlobalWorkerRestore(afterEach);
 const workerUrl = new URL("../browser/preview1-worker.ts", import.meta.url).href;
@@ -54,7 +55,7 @@ async function runChild(runtime: ReturnType<typeof createRuntime>): Promise<void
       postMessage: () => {},
       processOwner: service.processOwner(transport.pid),
     });
-    const pid = await client.spawnAsync(client.pid, {
+    const pid = await publishHostSpawn(client, client.pid, {
       executable: "/bin/fixture",
       argv: [],
       env: {},

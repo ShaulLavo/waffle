@@ -98,7 +98,7 @@ const OWNER_START_CAP_MS = 60_000;
 /**
  * The production process owner and page receipt, run in-process for proc-level tests. The
  * owner serves each image on its own MessagePort, so a guest client in the same thread must
- * spawn with `spawnAsync`; the page side admits through the real `WorkerProcessBroker`.
+ * spawn with `publishHostSpawn`; the page side admits through the real `WorkerProcessBroker`.
  */
 export function createOwnerHarness(options: OwnerHarnessOptions) {
   const { broker, root } = options;

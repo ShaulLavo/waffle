@@ -43,6 +43,8 @@ const {
   workerProcessSlots,
   workerProcessState,
 } = isolated.load<typeof import("../proc/worker-client.js")>("worker-client");
+const { publishHostSpawn } =
+  isolated.load<typeof import("../proc/owner/host-spawn.js")>("owner/host-spawn");
 const { WorkerPipeBroker, WorkerPipeHost, createWorkerPipeCodec, isWorkerPipeDescriptorToken } =
   isolated.load<typeof import("../proc/worker-pipes.js")>("worker-pipes");
 const { ProcessError } = isolated.load<typeof import("../proc/types.js")>("types");
@@ -198,7 +200,7 @@ function processFixture(cellsPerProcess = 32, processCapacity = 16) {
     root,
     /** Spawn from the root through the owner and wait for the page to admit the child. */
     async spawn(spec: ReturnType<typeof request>) {
-      const pid = await root.spawnAsync(1, spec);
+      const pid = await publishHostSpawn(root, 1, spec);
       await owner.admitted(pid);
       return pid;
     },
@@ -638,7 +640,7 @@ function rootRuntime(
     flush,
     /** Spawn from the root through the owner and wait for the page to admit the child. */
     async spawn(spec: ReturnType<typeof request>) {
-      const pid = await root.spawnAsync(rootState.pid, spec);
+      const pid = await publishHostSpawn(root, rootState.pid, spec);
       await owner.admitted(pid);
       return pid;
     },
