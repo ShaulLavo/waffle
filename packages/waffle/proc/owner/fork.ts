@@ -333,8 +333,6 @@ export async function serveForkReserve(image: OwnerImage, host: OwnerForkHost): 
     image.activeChildContext = {
       parentLaneId: image.vfsLaneId!,
       childContextKey,
-      childVfsPid,
-      childTaskPid: childPid,
     };
   }
   return childPid;

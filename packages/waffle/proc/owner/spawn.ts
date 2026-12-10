@@ -126,8 +126,6 @@ export interface OwnerRoot {
 export interface OwnerActiveChildContext {
   readonly parentLaneId: number;
   readonly childContextKey: bigint;
-  readonly childVfsPid: number;
-  readonly childTaskPid: number;
 }
 
 /** Reserved Phase 1 fork child identity, hidden phase-2 row, and terminal credit. */

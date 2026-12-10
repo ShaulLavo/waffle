@@ -142,6 +142,14 @@ type Reply =
     }
   | { readonly kind: typeof ReplyKind.lost; readonly published: boolean };
 
+/**
+ * The process owner's authority lane on the filesystem kernel: the guest client's framing,
+ * doorbell and sequence-before-state reply wait, without a port. Calls run one at a time. The
+ * lane's epoch word is a durable loss latch: the page clears it before it marks the lane lost.
+ * Loss settles clones at once; an exit stays pending until `stopped`, the page's proof that the
+ * kernel Worker and every record it owned are gone. `stopped` also drops the lane's view and
+ * resolves once no call still holds one, so the page can then let the lane and its charge go.
+ */
 export class LaneKernel {
   /** The whole lane: control words, then the payload. Dropped once the kernel is stopped. */
   private ctrl: Int32Array | undefined;

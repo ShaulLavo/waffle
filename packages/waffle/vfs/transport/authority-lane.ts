@@ -26,7 +26,6 @@ import { syntheticFileCode, syntheticFileFromCode } from "../../core/synthetic-f
 import { StageActionKind } from "../kernel/stage-action-kind.js";
 
 const utf8Encoder = new TextEncoder();
-/** One 32-bit half of a packed lane word. */
 const utf8Decoder = new TextDecoder();
 
 const StageActionTag = {
