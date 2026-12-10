@@ -19,6 +19,7 @@ import { TestVfs } from "./vfs-test-fs.js";
 import { createOwnerHarness } from "./owner-harness.js";
 import { encodeOwnerRequest } from "../proc/owner/request-codec.js";
 import { publishRaw } from "./owner-page-helpers.js";
+import { SignalClaim } from "../proc/signals.js";
 
 const cleanups: (() => void | Promise<void>)[] = [];
 afterEach(async () => {
@@ -216,6 +217,7 @@ test("worker-spawned descendants carry the cgroup through transport, broker admi
   const owner = createOwnerHarness({ broker, root: transport });
   cleanups.push(() => owner.dispose());
   const root = new WorkerProcessClient({
+    signalClaim: SignalClaim.MAIN,
     transport,
     descriptors,
     codec,
@@ -238,6 +240,7 @@ test("worker-spawned descendants carry the cgroup through transport, broker admi
     const transport = notice.transport as WorkerProcessTransport;
     await f.supervisor.start(pid);
     const child = new WorkerProcessClient({
+      signalClaim: SignalClaim.MAIN,
       transport,
       descriptors,
       codec,

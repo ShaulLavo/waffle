@@ -20,6 +20,7 @@ import {
 import { DescriptorTable } from "../core/descriptors.js";
 import { createWorkerPipeCodec } from "../proc/worker-pipes.js";
 import { claimOutcome } from "../proc/outcome.js";
+import { SignalClaim } from "../proc/signals.js";
 
 test("sole-member closure uses the exact launched incarnation and preserves earlier joins", () => {
   const groups = new MemoryGroups({ stackBytes: 65536 });
@@ -102,6 +103,7 @@ test("a collected caller cannot stamp spawn intent or raw reservation into its o
     },
   };
   const client = new WorkerProcessClient({
+    signalClaim: SignalClaim.MAIN,
     transport: child,
     descriptors,
     codec: createWorkerPipeCodec(),

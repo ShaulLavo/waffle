@@ -20,6 +20,7 @@ import { fixtureSpawnRequest } from "./fixtures/spawn-request.ts";
 import { createOwnerCommits, type OwnerHarness } from "./owner-harness.js";
 import { readRecord } from "./owner-record.js";
 import { OWNER_PROGRESS, watchdogRunning, type OwnerWatchMessage } from "./owner-watch.js";
+import { SignalClaim } from "../proc/signals.js";
 
 /**
  * The spawn hang cap these tests give the watchdog: short enough to keep them quick (it polls
@@ -63,6 +64,7 @@ async function started(...args: Parameters<typeof createOwnerCommits>) {
 
 function parentClient(root: WorkerProcessTransport, processOwner: WorkerProcessOwner) {
   return new WorkerProcessClient({
+    signalClaim: SignalClaim.MAIN,
     transport: root,
     descriptors: new DescriptorTable(),
     codec,

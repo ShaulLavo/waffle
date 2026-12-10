@@ -312,7 +312,9 @@ Explicit `fd_sync` and `fd_datasync` still invoke the backend barrier. `CREAT` o
 `DIRECTORY` returns `ENOTDIR` (54), and unknown flag bits return `EINVAL`.
 
 Regular-file reopen checks [inode access policy](permissions.md) for read and write access.
-A write-only descriptor can reopen for reading when the inode permits reading. The caller's
+A write-only descriptor can reopen for reading when the inode permits reading. As on Linux, a
+write or `TRUNC` reopen of a file on a read-only mount fails with `EROFS` (69), and one the inode's
+mode refuses fails with `EACCES` (2), whatever access the source descriptor has. The caller's
 live `/` preopen must carry `PATH_OPEN`, every requested right must fit the root preopen's
 inheriting rights, and `TRUNC` requires the root preopen's `PATH_FILESTAT_SET_SIZE` right.
 The source descriptor must also carry any requested [mode-mutation rights](#inode-mode-mutation)
@@ -351,11 +353,19 @@ does not reach the descriptor unless a trailing slash follows the name. Because 
 these names before the filesystem, a filesystem entry at one of them answers `stat` but not an
 open.
 `runtime_fs.path_open_cooperative` does the same when it confirms an alias. `O_TRUNC` empties a
-regular file and leaves a terminal, pipe or other stream alone, so a shell's
-`echo x > /dev/stderr` works. As on Linux, `O_TRUNC` asks for write permission on the file
-(`EACCES`, 2, otherwise) and empties it even in a read-only open, in `path_open` and spawn open
-actions alike. These are WASI-only virtual names: the filesystem does not
+regular file and leaves a terminal, pipe, devfs device such as `/dev/zero` or `/dev/full`, or other
+stream alone, so a shell's `echo x > /dev/stderr` works and `O_WRONLY | O_TRUNC` opens
+`/dev/full`, whose write then fails with `ENOSPC` (51). As on Linux, `O_TRUNC` asks for write
+permission on the file (`EACCES`, 2, otherwise) and empties it even in a read-only open, in
+`path_open` and spawn open actions alike. `fd_pread` of a devfs device reads what `fd_read` reads:
+zeros from `/dev/zero` and `/dev/full`. These are WASI-only virtual names: the filesystem does not
 install per-process entries or symlinks.
+
+`Wasi` does not truncate for an `O_TRUNC` open itself. A `FileSystem` given to `new Wasi({ fs })`,
+such as one an embedder passes through `@waffle-os/runtime/adapter/worker`, receives the flag as
+`truncate: true` in the intent of `retain`, `reopen` or `create`. In that same open it must check
+write permission, empty a regular file, and leave a device, FIFO or other kind untouched. Waffle's
+kernel-backed filesystem does this in the kernel's open.
 
 A `wasi-libc` pathname open requests rights derived from the root preopen's inheriting mask,
 which includes both extended [mode-mutation rights](#inode-mode-mutation). When `path_open`
@@ -1011,8 +1021,11 @@ be ignored or handled.
 ### Logical process stop and continue
 
 Job-control stop and continue state is owned per logical process by the process owner
-(`proc/owner/stop.ts`) and coordinated with live execution rows via two per-row shared `Int32`
-control words (`jobStop` and `jobStopAck`) and a root-level doorbell word:
+(`proc/owner/stop.ts`) and coordinated with live execution rows via each row's shared `Int32`
+`jobStop` control word, a stop acknowledgement word for each image, and a root-level doorbell
+word. An image the owner launched acknowledges in its own park lane, so every thread of a process
+answers for itself; a page-held command or embedder channel, which has no park lane, acknowledges
+in the row's `jobStopAck`.
 
 - `SIGSTOP` (19) cannot be caught, ignored, or blocked; it always requests a logical stop.
 - `SIGTSTP` (20), `SIGTTIN` (21), and `SIGTTOU` (22) respect disposition and mask: ignored signals
@@ -1023,11 +1036,11 @@ control words (`jobStop` and `jobStopAck`) and a root-level doorbell word:
   `jobStop` for every live execution row of the logical process and wakes blocked workers (WASI
   `poll`/`sleep`, pipes, TTYs, shared-memory futex waits, and interrupt-rewritten Wasm loops,
   including pre-entry start sections and linked allocators). Each live member parks on `jobStop`
-  while holding no kernel/VFS/pipe/TTY locks, acknowledges the token in `jobStopAck`, and rings the
-  owner doorbell once. Only once every live member has parked (or physically stopped) does the
-  owner mark the logical stop complete, publish the unconsumed `STOPPED` event to the parent's
-  `waitid(..., WSTOPPED)` / `CHILD_STOPPED` poll, and emit `SIGCHLD` (`CLD_STOPPED`) unless the
-  parent set `SA_NOCLDSTOP`.
+  while holding no kernel/VFS/pipe/TTY locks, acknowledges the token in its acknowledgement word,
+  and rings the owner doorbell once. Only once every live member has parked (or physically
+  stopped) does the owner mark the logical stop complete, publish the unconsumed `STOPPED` event
+  to the parent's `waitid(..., WSTOPPED)` / `CHILD_STOPPED` poll, and emit `SIGCHLD`
+  (`CLD_STOPPED`) unless the parent set `SA_NOCLDSTOP`.
 - `SIGCONT` (18) cancels any pending stop signals (`19..22`) and any in-progress or completed
   logical stop, advances `jobStop` to the next even token, wakes all parked workers, and publishes
   an unconsumed `CONTINUED` event if the process had completed a stop (while also delivering
