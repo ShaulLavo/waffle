@@ -2,10 +2,11 @@
 //! oracle (`packages/waffle/tests/fixtures/interrupt-oracle.ts`).
 //!
 //! On every module the rewriter accepts, the pass must accept it too and produce the same bytes.
-//! The pass may accept a module the rewriter refuses: the rewriter's engine validator is the
-//! host's, and rejection parity is not required. On fork modules the pass also writes the fork
-//! transform's branch hints, which the rewriter drops; the comparison removes that one section,
-//! and checks that every hint names an `if` or `br_if`.
+//! On a module the rewriter refuses by its own rules, the pass must refuse it for the same reason;
+//! only a refusal by the engine's validator, which is the host's, may go unmatched. On fork
+//! modules the pass also writes the fork transform's branch hints, which the rewriter drops; the
+//! comparison removes that one section, and checks that the hints name the input's hinted
+//! branches.
 //!
 //! `WAFFLIFY_BUN` names the Bun binary (default `bun`). `WAFFLIFY_FUZZ_CASES` and
 //! `WAFFLIFY_FUZZ_SEED` widen the generated runs.
@@ -105,11 +106,29 @@ impl Drop for Rewriter {
 enum Outcome {
     /// Both rewrote it, to the same bytes.
     Same,
-    /// Both refused it.
+    /// Both refused it: for the same reason, or with a validator's reason on either side. The
+    /// pass enforces the rewriter's feature list through wasmparser's validator, so the rewriter's
+    /// opcode rules surface there as validation errors.
     BothRefused,
-    /// Only the TypeScript rewriter refused it: allowed.
+    /// Only the engine's validator refused it, in TypeScript: wasmparser and the engine may
+    /// disagree on validity, never on the rewriter's own rules.
     OnlyTypeScriptRefused,
 }
+
+/// The TypeScript rewriter's refusals that come from the engine's `WebAssembly.validate`, not
+/// from its own rules.
+const ENGINE_REFUSALS: [&str; 2] = [
+    "Cannot instrument WebAssembly: original module is not valid WebAssembly",
+    "Cannot instrument WebAssembly: rewritten module failed validation",
+];
+
+fn engine_refused(reason: &str) -> bool {
+    ENGINE_REFUSALS.contains(&reason)
+}
+
+/// The pass's refusals that come from wasmparser's validator, with its message after the colon.
+const VALIDATOR_REFUSAL: &str =
+    "Cannot instrument WebAssembly: original module is not valid WebAssembly: ";
 
 /// Compares one module under `options`. `Err` names a difference.
 fn compare(
@@ -128,8 +147,18 @@ fn compare(
             first_difference(&expected, &actual.bytes)
         )),
         (Ok(_), Err(error)) => Err(format!("only Rust refused: {error}")),
-        (Err(_), Err(_)) => Ok(Outcome::BothRefused),
-        (Err(_), Ok(_)) => Ok(Outcome::OnlyTypeScriptRefused),
+        (Err(expected), Err(actual))
+            if engine_refused(&expected)
+                || actual.to_string().starts_with(VALIDATOR_REFUSAL)
+                || expected == actual.to_string() =>
+        {
+            Ok(Outcome::BothRefused)
+        }
+        (Err(expected), Err(actual)) => Err(format!(
+            "refused for different reasons: \"{expected}\" in TypeScript, \"{actual}\" in Rust"
+        )),
+        (Err(expected), Ok(_)) if engine_refused(&expected) => Ok(Outcome::OnlyTypeScriptRefused),
+        (Err(expected), Ok(_)) => Err(format!("only TypeScript refused: {expected}")),
     }
 }
 
@@ -176,9 +205,33 @@ fn revision_interval_and_signatures_match_typescript() {
     assert_eq!(serde_json::Value::Array(rust), facts["signatures"]);
 }
 
+/// What the pass does with a fixture, under the ordinary and the supervised profile: rewrite it,
+/// or refuse it for a reason that starts with the one given.
+#[derive(Debug, Clone, Copy)]
+enum Expect {
+    Rewritten,
+    Refused(&'static str),
+}
+
+use Expect::{Refused, Rewritten};
+
+const NO_SHARED_MEMORY: &str =
+    "supervised threads require one imported shared env.memory with a maximum";
+/// Rewritten as an ordinary guest; a supervised thread needs a shared memory it doesn't have.
+const ORDINARY_ONLY: [Expect; 2] = [Rewritten, Refused(NO_SHARED_MEMORY)];
+
+/// The rewriter's wording for a type outside its one-byte lists.
+const VALUE_TYPE: &str = "unsupported value type (GC or typed reference)";
+const REFERENCE_TYPE: &str = "unsupported typed reference or GC heap type";
+const BLOCK_TYPE: &str = "unsupported block type (GC or typed reference)";
+
+const fn both(expect: Expect) -> [Expect; 2] {
+    [expect, expect]
+}
+
 /// Hand-written modules for each rule the rewriter has, under each profile and policy.
-const FIXTURES: &[(&str, &str)] = &[
-    ("empty", "(module)"),
+const FIXTURES: &[(&str, &str, [Expect; 2])] = &[
+    ("empty", "(module)", ORDINARY_ONLY),
     (
         "loops and calls",
         r#"(module
@@ -194,14 +247,17 @@ const FIXTURES: &[(&str, &str)] = &[
                 (br_if $l (i32.lt_u (local.get 0) (i32.const 10))))
               (call $b) (drop (ref.func $b)) (call $exit (i32.const 0)))
             (func $b (block (loop (br 1)))))"#,
+        ORDINARY_ONLY,
     ),
     (
         "defined start",
         r#"(module (global (mut i32) (i32.const 0)) (func $s (global.set 0 (i32.const 1))) (start $s))"#,
+        ORDINARY_ONLY,
     ),
     (
         "imported start",
         r#"(module (import "env" "init" (func $init)) (start $init) (func (export "f")))"#,
+        ORDINARY_ONLY,
     ),
     (
         "element and data forms",
@@ -225,6 +281,7 @@ const FIXTURES: &[(&str, &str)] = &[
             (data $p "passive")
             (data (memory 0) (i32.const 8) "def")
             (func (export "use") (memory.init $p (i32.const 0) (i32.const 0) (i32.const 1)) (data.drop $p)))"#,
+        ORDINARY_ONLY,
     ),
     (
         "exceptions and tail calls",
@@ -240,6 +297,7 @@ const FIXTURES: &[(&str, &str)] = &[
                 (return (i32.const 0)))
               (drop) (return))
             (func (param exnref) (throw_ref (local.get 0))))"#,
+        ORDINARY_ONLY,
     ),
     (
         "runtime_proc imports",
@@ -247,22 +305,27 @@ const FIXTURES: &[(&str, &str)] = &[
             (import "runtime_proc" "getpid" (func (result i32)))
             (import "runtime_proc" "fd_reopen" (func (param i32 i32 i32 i64 i32) (result i32)))
             (func (export "f")))"#,
+        ORDINARY_ONLY,
     ),
     (
         "unknown runtime_proc import",
         r#"(module (import "runtime_proc" "nope" (func (result i32))))"#,
+        both(Refused("unsupported runtime_proc import nope")),
     ),
     (
         "wrong runtime_proc signature",
         r#"(module (import "runtime_proc" "getpid" (func (param i32) (result i32))))"#,
+        both(Refused("invalid runtime_proc.getpid signature")),
     ),
     (
         "runtime_proc fatal import",
         r#"(module (import "runtime_proc" "__waffle_fatal" (func (result i32))))"#,
+        both(Refused("unsupported runtime_proc import __waffle_fatal")),
     ),
     (
         "runtime_proc global",
         r#"(module (import "runtime_proc" "getpid" (global i32)))"#,
+        both(Refused("runtime_proc.getpid must be a function import")),
     ),
     (
         "threads",
@@ -274,6 +337,10 @@ const FIXTURES: &[(&str, &str)] = &[
               (atomic.fence)
               (drop (memory.atomic.wait64 offset=8 (local.get 0) (i64.const 0) (i64.const -1)))
               (memory.atomic.wait32 offset=4294967295 (local.get 0) (i32.const 0) (i64.const -1))))"#,
+        [
+            Refused("atomic.wait is unbounded and unsupported"),
+            Rewritten,
+        ],
     ),
     (
         "threads without waits",
@@ -281,10 +348,12 @@ const FIXTURES: &[(&str, &str)] = &[
             (import "env" "memory" (memory 1 2 shared))
             (func (export "w") (param i32) (result i32)
               (i32.atomic.rmw.add (local.get 0) (i32.const 1))))"#,
+        both(Rewritten),
     ),
     (
         "defined memory under supervision",
         r#"(module (memory 1 2 shared) (func (export "f")))"#,
+        ORDINARY_ONLY,
     ),
     (
         "simd",
@@ -293,14 +362,21 @@ const FIXTURES: &[(&str, &str)] = &[
               (v128.store offset=16 (local.get 0) (v128.const i32x4 1 2 3 4))
               (i8x16.shuffle 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15
                 (v128.load (local.get 0)) (v128.load32_lane 1 (local.get 0) (v128.const i64x2 0 0)))))"#,
+        ORDINARY_ONLY,
     ),
     (
         "relaxed simd",
         r#"(module (func (result v128) (i8x16.relaxed_swizzle (v128.const i64x2 0 0) (v128.const i64x2 0 0))))"#,
+        both(Refused(
+            "original module is not valid WebAssembly: relaxed SIMD",
+        )),
     ),
     (
         "legacy exceptions",
         r#"(module (tag $e) (func try nop catch $e end))"#,
+        both(Refused(
+            "original module is not valid WebAssembly: legacy_exceptions",
+        )),
     ),
     (
         "multi-value and typed select",
@@ -308,6 +384,7 @@ const FIXTURES: &[(&str, &str)] = &[
             (func $p (result i32 i64) (i32.const 1) (i64.const 2))
             (func (export "f") (result i64)
               (call $p) (select (result i64) (i64.const 3) (i32.const 0)) (drop) (drop) (i64.const 0)))"#,
+        ORDINARY_ONLY,
     ),
     (
         "bulk and table ops",
@@ -326,33 +403,104 @@ const FIXTURES: &[(&str, &str)] = &[
               (drop (i32.trunc_sat_f32_s (f32.const 1)))
               (drop (i32.extend8_s (i32.const 1)))
               (drop (memory.grow (i32.const 0))) (drop (memory.size))))"#,
+        ORDINARY_ONLY,
+    ),
+    (
+        "bottom heap type in ref.null",
+        r#"(module (import "env" "memory" (memory 1 1 shared)) (func (drop (ref.null noexn))))"#,
+        both(Refused(REFERENCE_TYPE)),
+    ),
+    (
+        "bottom reference local",
+        r#"(module (import "env" "memory" (memory 1 1 shared)) (func (local nullexnref)))"#,
+        both(Refused(VALUE_TYPE)),
+    ),
+    (
+        "non-nullable reference parameter",
+        r#"(module (import "env" "memory" (memory 1 1 shared)) (func (param (ref exn))))"#,
+        both(Refused(VALUE_TYPE)),
+    ),
+    (
+        "bottom reference global",
+        r#"(module (import "env" "memory" (memory 1 1 shared)) (global nullexnref (ref.null noexn)))"#,
+        both(Refused(VALUE_TYPE)),
+    ),
+    (
+        "imported bottom reference global",
+        r#"(module (import "env" "memory" (memory 1 1 shared)) (import "env" "g" (global nullexnref)))"#,
+        both(Refused(VALUE_TYPE)),
+    ),
+    (
+        "bottom reference table",
+        r#"(module (import "env" "memory" (memory 1 1 shared)) (table 1 nullexnref))"#,
+        both(Refused(REFERENCE_TYPE)),
+    ),
+    (
+        "imported bottom reference table",
+        r#"(module (import "env" "memory" (memory 1 1 shared)) (import "env" "t" (table 1 nullexnref)))"#,
+        both(Refused(REFERENCE_TYPE)),
+    ),
+    (
+        "bottom reference element type",
+        r#"(module (import "env" "memory" (memory 1 1 shared)) (elem nullexnref (ref.null noexn)))"#,
+        both(Refused(REFERENCE_TYPE)),
+    ),
+    (
+        "bottom reference block type",
+        r#"(module (import "env" "memory" (memory 1 1 shared)) (func (block (result nullexnref) unreachable) drop))"#,
+        both(Refused(BLOCK_TYPE)),
+    ),
+    (
+        "bottom reference typed select",
+        r#"(module (import "env" "memory" (memory 1 1 shared)) (func unreachable (select (result nullexnref)) drop))"#,
+        both(Refused(VALUE_TYPE)),
     ),
 ];
+
+/// Whether the rewriter refuses `module` for `reason` too. A refusal by the pass's validator may
+/// be one of the rewriter's own rules, which the validator enforces through the feature list.
+fn same_refusal(
+    rewriter: &mut Rewriter,
+    module: &[u8],
+    options: &InterruptOptions,
+    reason: &str,
+) -> bool {
+    let expected = rewriter.rewrite(module, options).unwrap_err();
+    let actual = format!("Cannot instrument WebAssembly: {reason}");
+    actual.starts_with(VALIDATOR_REFUSAL) || expected == actual
+}
 
 #[test]
 fn fixtures_match_typescript() {
     let mut rewriter = Rewriter::start();
-    let mut outcomes: BTreeMap<&str, Vec<Outcome>> = BTreeMap::new();
-    for (name, wat) in FIXTURES {
+    for (name, wat, expect) in FIXTURES {
         let module = common::module(wat);
-        for profile in Profile::ALL {
+        for (profile, expect) in Profile::ALL.into_iter().zip(expect) {
             for policy in Policy::ALL {
                 for interval in [1, 3, interrupt::INTERVAL, interrupt::MAX_INTERVAL] {
                     let options = options(profile, interval, policy);
                     let outcome = compare(&mut rewriter, &module, &options)
                         .unwrap_or_else(|error| panic!("{name} under {options:?}: {error}"));
-                    outcomes.entry(name).or_default().push(outcome);
+                    let reason = interrupt::instrument(&module, &options, &[])
+                        .err()
+                        .map(|error| error.reason);
+                    let met = match (expect, &reason) {
+                        (Rewritten, None) => outcome == Outcome::Same,
+                        (Refused(expected), Some(reason)) => {
+                            outcome == Outcome::BothRefused
+                                && reason.starts_with(expected)
+                                && same_refusal(&mut rewriter, &module, &options, reason)
+                        }
+                        _ => false,
+                    };
+                    assert!(
+                        met,
+                        "{name} under {options:?}: expected {expect:?}, got {outcome:?} ({reason:?})"
+                    );
                 }
             }
         }
     }
-    eprintln!("fixtures: {outcomes:?}");
-    // Each fixture exists to reach an outcome: rewritten under some profile, or refused.
-    let rewritten = outcomes
-        .values()
-        .filter(|outcomes| outcomes.contains(&Outcome::Same))
-        .count();
-    assert!(rewritten >= 12, "only {rewritten} fixtures rewritten");
 }
 
 #[test]
@@ -477,55 +625,138 @@ fn without_section(module: &[u8], name: &str) -> Vec<u8> {
     out
 }
 
-/// Every hint in `module` names an `if` or a `br_if`; returns how many there are.
-fn check_hints(module: &[u8]) -> Result<u32, String> {
+/// One hint, by the branch it names: the defined function, which of its `if`s and `br_if`s in
+/// order, and the hint's value.
+type HintedBranch = (u32, u32, u32);
+
+/// The hints on `input` and those the pass wrote into `output` name the same branches, counting
+/// in the output only the branches the input had: the checkpoints' `if`s are left out. Returns
+/// how many hints there are.
+fn check_hints(
+    input: &[u8],
+    hints: &[wafflify::FunctionHints],
+    output: &[u8],
+) -> Result<u32, String> {
+    let given: Vec<(u32, u32, u32)> = hints
+        .iter()
+        .flat_map(|function| {
+            function.hints.iter().map(|hint| {
+                (
+                    function.function,
+                    hint.branch_func_offset,
+                    hint.branch_hint_value,
+                )
+            })
+        })
+        .collect();
+    let expected = hinted_branches(input, &given)?;
+    let actual = hinted_branches(output, &section_hints(output)?)?;
+    if expected != actual {
+        return Err(format!(
+            "hinted branches moved: {expected:?} in, {actual:?} out"
+        ));
+    }
+    Ok(actual.len() as u32)
+}
+
+/// The module's branch hint section, as (function, offset, value).
+fn section_hints(module: &[u8]) -> Result<Vec<(u32, u32, u32)>, String> {
+    let mut hinted = Vec::new();
+    for payload in Parser::new(0).parse_all(module) {
+        let Payload::CustomSection(reader) = payload.map_err(|error| error.to_string())? else {
+            continue;
+        };
+        let KnownCustom::BranchHints(hints) = reader.as_known() else {
+            continue;
+        };
+        for function in hints {
+            let function = function.map_err(|error| error.to_string())?;
+            for hint in function.hints {
+                let hint = hint.map_err(|error| error.to_string())?;
+                hinted.push((function.func, hint.func_offset, u32::from(hint.taken)));
+            }
+        }
+    }
+    Ok(hinted)
+}
+
+/// Where each hint lands. A hint must name an `if` or a `br_if`.
+fn hinted_branches(module: &[u8], hints: &[(u32, u32, u32)]) -> Result<Vec<HintedBranch>, String> {
     let mut bodies = Vec::new();
     let mut imported = 0;
-    let mut hinted = Vec::new();
+    let mut fatal = None;
+    let mut globals = 0;
     for payload in Parser::new(0).parse_all(module) {
         match payload.map_err(|error| error.to_string())? {
             Payload::ImportSection(reader) => {
-                imported = reader
-                    .into_imports()
-                    .flatten()
-                    .filter(|import| matches!(import.ty, wasmparser::TypeRef::Func(_)))
-                    .count() as u32;
-            }
-            Payload::CustomSection(reader) => {
-                if let KnownCustom::BranchHints(hints) = reader.as_known() {
-                    for function in hints {
-                        let function = function.map_err(|error| error.to_string())?;
-                        for hint in function.hints {
-                            let hint = hint.map_err(|error| error.to_string())?;
-                            hinted.push((function.func, hint.func_offset));
+                for import in reader.into_imports() {
+                    let import = import.map_err(|error| error.to_string())?;
+                    match import.ty {
+                        wasmparser::TypeRef::Func(_) => {
+                            if (import.module, import.name)
+                                == (interrupt::HOST_MODULE, interrupt::FATAL_IMPORT)
+                            {
+                                fatal = Some(imported);
+                            }
+                            imported += 1;
                         }
+                        wasmparser::TypeRef::Global(_) => globals += 1,
+                        _ => {}
                     }
                 }
             }
+            Payload::GlobalSection(reader) => globals += reader.count(),
             Payload::CodeSectionEntry(body) => bodies.push(body),
             _ => {}
         }
     }
-    for (function, offset) in &hinted {
-        let body = &bodies[(function - imported) as usize];
-        let target = body.range().start + u64::from(*offset);
-        let mut ops = body.get_operators_reader().unwrap();
-        let found = loop {
-            if ops.eof() {
-                break None;
-            }
-            let (op, at) = ops.read_with_offset().unwrap();
-            if at >= target {
-                break (at == target).then_some(op);
-            }
-        };
-        if !matches!(found, Some(Operator::If { .. } | Operator::BrIf { .. })) {
-            return Err(format!(
-                "hint {offset} in function {function} names {found:?}"
-            ));
-        }
+    // The pass appends the countdown as the last global.
+    let countdown = fatal.and(globals.checked_sub(1));
+    let mut branches = Vec::new();
+    for &(function, offset, value) in hints {
+        let defined = function - imported;
+        let body = &bodies[defined as usize];
+        let target = body.range().start + u64::from(offset);
+        let branch = branch_at(body, target, fatal, countdown)
+            .ok_or_else(|| format!("hint {offset} in function {function} names no if or br_if"))?;
+        branches.push((defined, branch, value));
     }
-    Ok(hinted.len() as u32)
+    Ok(branches)
+}
+
+/// Which branch, not counting the checkpoints' own `if`s, starts at `target`.
+fn branch_at(
+    body: &wasmparser::FunctionBody<'_>,
+    target: u64,
+    fatal: Option<u32>,
+    countdown: Option<u32>,
+) -> Option<u32> {
+    let mut ops = body.get_operators_reader().unwrap();
+    let mut branches = 0;
+    // The two operators before the current one.
+    let mut previous: [Option<Operator<'_>>; 2] = [None, None];
+    while !ops.eof() {
+        let (op, at) = ops.read_with_offset().unwrap();
+        let branch = matches!(op, Operator::If { .. } | Operator::BrIf { .. });
+        let checkpoint = matches!(op, Operator::If { .. })
+            && match &previous {
+                [_, Some(Operator::Call { function_index })] => Some(*function_index) == fatal,
+                [
+                    Some(Operator::GlobalGet { global_index }),
+                    Some(Operator::I32Eqz),
+                ] => Some(*global_index) == countdown,
+                _ => false,
+            };
+        if at == target {
+            return (branch && !checkpoint).then_some(branches);
+        }
+        if at > target {
+            return None;
+        }
+        branches += u32::from(branch && !checkpoint);
+        previous = [previous[1].take(), Some(op)];
+    }
+    None
 }
 
 /// The fork transform's output through both rewriters: identical but for the hints.
@@ -565,7 +796,7 @@ impl Pass for ForkDifferential {
         };
         let actual = interrupt::instrument(&transformed.bytes, &options, &transformed.hints)
             .map_err(|error| error.to_string())?;
-        let hints = check_hints(&actual.bytes)?;
+        let hints = check_hints(&transformed.bytes, &transformed.hints, &actual.bytes)?;
         if hints != transformed.stats.branch_hints || hints != actual.stats.branch_hints {
             return Err(format!(
                 "{hints} hints in the output, {} from the transform",
@@ -671,7 +902,7 @@ fn corpus_fork(rewriter: &mut Rewriter, module: &[u8]) -> Result<String, String>
         Err(refused) => return Err(format!("the rewriter refused only the output: {refused}")),
     };
     let actual = actual.map_err(|error| error.to_string())?;
-    let hints = check_hints(&actual.bytes)?;
+    let hints = check_hints(&transformed.bytes, &transformed.hints, &actual.bytes)?;
     if hints != transformed.stats.branch_hints {
         return Err(format!(
             "{hints} hints of {}",

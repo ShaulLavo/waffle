@@ -2,11 +2,11 @@
 //! standard section order.
 
 use super::code::{self, Context, Prologue, op};
-use super::signatures;
 use super::{
     FATAL_IMPORT, HOST_MODULE, InterruptError, InterruptOptions, InterruptStats, Policy, Profile,
     WAIT32_IMPORT, WAIT64_IMPORT,
 };
+use super::{signatures, types};
 use crate::hints::{self, FunctionHints};
 use alloc::format;
 use alloc::vec::Vec;
@@ -58,6 +58,8 @@ const I64: u8 = 0x7e;
 const MUTABLE: u8 = 1;
 /// External kinds, in imports and exports; exports past the tag kind are refused.
 const KIND_FUNCTION: u8 = 0;
+const KIND_TABLE: u8 = 1;
+const KIND_GLOBAL: u8 = 3;
 const KIND_TAG: u8 = 4;
 /// The one memory a supervised thread imports, shared and with a maximum.
 const ENV_MODULE: &str = "env";
@@ -172,13 +174,13 @@ impl Output {
     }
 }
 
-/// A vector's count, re-encoded, then the input's bytes after the count.
-fn recount(reader: &BinaryReader<'_>, input: &[u8], count: u32) -> Vec<u8> {
+/// A vector's count, re-encoded, then the rest of the section `reader` is in.
+fn recount(reader: &BinaryReader<'_>, count: u32) -> Result<Vec<u8>, InterruptError> {
+    let mut rest = reader.clone();
     let mut out = Vec::new();
     count.encode(&mut out);
-    let rest = reader.original_position() as usize..reader.range().end as usize;
-    out.extend_from_slice(&input[rest]);
-    out
+    out.extend_from_slice(rest.read_bytes(rest.bytes_remaining())?);
+    Ok(out)
 }
 
 struct Signature {
@@ -188,9 +190,7 @@ struct Signature {
 
 fn value_types(reader: &mut BinaryReader<'_>) -> Result<Vec<ValType>, InterruptError> {
     let count = reader.read_var_u32()?;
-    (0..count)
-        .map(|_| reader.read::<ValType>().map_err(InterruptError::from))
-        .collect()
+    (0..count).map(|_| types::value_type(reader)).collect()
 }
 
 fn signatures(input: &Input<'_>) -> Result<Vec<Signature>, InterruptError> {
@@ -221,7 +221,7 @@ fn type_section(
     let mut reader = input.reader(id::TYPE);
     let count = reader.read_var_u32()?;
     let extra = profile.added_imports() + u32::from(start_wrapper);
-    let mut out = recount(&reader, input.bytes, count + extra);
+    let mut out = recount(&reader, count + extra)?;
     out.extend([FUNC_TYPE, 0, 1, I32]);
     if supervised {
         out.extend([FUNC_TYPE, 4, I32, I32, I64, I32, 1, I32]);
@@ -243,22 +243,26 @@ struct Imports {
     globals: u32,
 }
 
+/// Reads the import section in order, checking each import where the rewriter does: a
+/// `runtime_proc` import by name and signature, then a table's or global's type.
 fn imports(input: &Input<'_>, types: &[Signature]) -> Result<Imports, InterruptError> {
-    let reader = wasmparser::ImportSectionReader::new(input.reader(id::IMPORT))?;
+    let mut reader = input.reader(id::IMPORT);
     let mut summary = Imports {
-        count: reader.count(),
+        count: reader.read_var_u32()?,
         ..Imports::default()
     };
-    for import in reader.into_imports() {
-        let import = import?;
-        if import.module == HOST_MODULE {
-            host_import(import.name, import.ty, types)?;
+    for _ in 0..summary.count {
+        let module = reader.read_string()?;
+        let name = reader.read_string()?;
+        let ty = import_type(&mut reader, module == HOST_MODULE)?;
+        if module == HOST_MODULE {
+            host_import(name, ty, types)?;
         }
-        match import.ty {
+        match ty {
             TypeRef::Func(_) | TypeRef::FuncExact(_) => summary.functions += 1,
             TypeRef::Memory(memory) => {
                 summary.memories += 1;
-                summary.shared_env_memories += u32::from(shared_env(&import, memory));
+                summary.shared_env_memories += u32::from(shared_env(module, name, memory));
             }
             TypeRef::Global(_) => summary.globals += 1,
             TypeRef::Table(_) | TypeRef::Tag(_) => {}
@@ -267,9 +271,35 @@ fn imports(input: &Input<'_>, types: &[Signature]) -> Result<Imports, InterruptE
     Ok(summary)
 }
 
-fn shared_env(import: &wasmparser::Import<'_>, memory: MemoryType) -> bool {
+/// An import's kind and type; a table's or global's type is checked first, except on a
+/// `runtime_proc` import, which must be a function.
+fn import_type(reader: &mut BinaryReader<'_>, host: bool) -> Result<TypeRef, InterruptError> {
+    let mut ty = reader.clone();
+    let kind = ty.read_u8()?;
+    match kind {
+        _ if host => {}
+        KIND_TABLE => types::reference_type(&ty)?,
+        KIND_GLOBAL => {
+            types::value_type(&mut ty)?;
+        }
+        _ => {}
+    }
+    Ok(reader.read()?)
+}
+
+fn shared_env(module: &str, name: &str, memory: MemoryType) -> bool {
     let limits = memory.shared && memory.maximum.is_some() && !memory.memory64;
-    import.module == ENV_MODULE && import.name == MEMORY_IMPORT && limits
+    module == ENV_MODULE && name == MEMORY_IMPORT && limits
+}
+
+/// Each table's reference type.
+fn tables(input: &Input<'_>) -> Result<(), InterruptError> {
+    let mut reader = input.reader(id::TABLE);
+    for _ in 0..reader.read_var_u32()? {
+        types::reference_type(&reader)?;
+        reader.read::<wasmparser::Table<'_>>()?;
+    }
+    Ok(())
 }
 
 /// A `runtime_proc` import must be a function the host provides, with its exact signature.
@@ -302,7 +332,7 @@ fn import_section(
     let mut reader = input.reader(id::IMPORT);
     reader.read_var_u32()?;
     let added = profile.added_imports();
-    let mut out = recount(&reader, input.bytes, imports.count + added);
+    let mut out = recount(&reader, imports.count + added)?;
     let mut append = |name: &str, ty: u32| {
         HOST_MODULE.encode(&mut out);
         name.encode(&mut out);
@@ -329,7 +359,7 @@ fn function_section(
     if added_types.is_empty() {
         return Ok(count);
     }
-    let mut out = recount(&reader, input.bytes, count + added_types.len() as u32);
+    let mut out = recount(&reader, count + added_types.len() as u32)?;
     for ty in added_types {
         ty.encode(&mut out);
     }
@@ -363,6 +393,7 @@ fn global_section(
     (count + 1).encode(&mut out);
     for _ in 0..count {
         let start = reader.original_position() as usize;
+        types::value_type(&mut reader.clone())?;
         reader.read::<wasmparser::GlobalType>()?;
         let end = reader.original_position() as usize;
         out.extend_from_slice(&input.bytes[start..end]);
@@ -448,6 +479,7 @@ fn element_segment(
     }
     if explicit_kind && expressions {
         let start = reader.original_position() as usize;
+        types::reference_type(reader)?;
         reader.read::<RefType>()?;
         out.extend_from_slice(&bytes[start..reader.original_position() as usize]);
     }
@@ -558,7 +590,10 @@ fn code_section(
     let supervised = context.waits.is_some();
     let added = u32::from(supervised) * 2 + u32::from(code_input.imported_start.is_some());
     if input.range(id::CODE).is_none() && added == 0 {
-        return Ok(None);
+        return match code_input.hints.first() {
+            Some(hint) => Err(bodiless(hint)),
+            None => Ok(None),
+        };
     }
     let mut reader = input.reader(id::CODE);
     let bodies = reader.read_var_u32()?;
@@ -607,10 +642,7 @@ fn code_section(
         }
     }
     if let Some(hint) = pending.first() {
-        return Err(InterruptError::new(format!(
-            "branch hints for function {}, which has no body",
-            hint.function
-        )));
+        return Err(bodiless(hint));
     }
     if supervised {
         // The host waits follow the fatal check's import.
@@ -624,6 +656,13 @@ fn code_section(
         section: out,
         hints: moved,
     }))
+}
+
+fn bodiless(hint: &FunctionHints) -> InterruptError {
+    InterruptError::new(format!(
+        "branch hints for function {}, which has no body",
+        hint.function
+    ))
 }
 
 /// The hints for `function`, if the next ones are for it. Hints must come in function order.
@@ -671,6 +710,7 @@ pub(super) fn rewrite(
         added_types.push(void_type);
     }
     let function_count = function_section(&input, &mut output, &added_types)?;
+    tables(&input)?;
     memories(&input, &imports, supervised)?;
     let defined_globals = input.reader(id::GLOBAL).read_var_u32()?;
     // The added functions follow the defined ones: the wait wrappers, then the start wrapper.

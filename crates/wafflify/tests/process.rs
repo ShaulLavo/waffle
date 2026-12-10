@@ -12,7 +12,7 @@ mod sweep;
 use sweep::{Applied, Pass, Sweep};
 use wafflify::interrupt::{self, InterruptOptions, Policy, Profile};
 use wafflify::{ProcessError, ProcessOptions, TransformError, TransformOptions, process};
-use wasmparser::{Parser, Payload, TypeRef};
+use wasmparser::{KnownCustom, Parser, Payload, TypeRef};
 
 const DEFAULT_CASES: u64 = 300;
 
@@ -169,6 +169,25 @@ fn a_module_without_the_intrinsic_is_only_instrumented() {
     assert_eq!(processed.interrupt.loops, 1);
 }
 
+/// The offsets in the module's branch hint section.
+fn hint_offsets(module: &[u8]) -> Vec<u32> {
+    let mut offsets = Vec::new();
+    for payload in Parser::new(0).parse_all(module) {
+        let Ok(Payload::CustomSection(reader)) = payload else {
+            continue;
+        };
+        let KnownCustom::BranchHints(functions) = reader.as_known() else {
+            continue;
+        };
+        for function in functions {
+            for hint in function.unwrap().hints {
+                offsets.push(hint.unwrap().func_offset);
+            }
+        }
+    }
+    offsets
+}
+
 #[test]
 fn a_misplaced_hint_is_a_pass_bug() {
     let module = common::module(r#"(module (func (if (i32.const 1) (then))))"#);
@@ -183,6 +202,13 @@ fn a_misplaced_hint_is_a_pass_bug() {
     let options = InterruptOptions::default();
     let moved = interrupt::instrument(&module, &options, &[hint(3)]).unwrap();
     assert_eq!(moved.stats.branch_hints, 1);
+    // The entry checkpoint goes before `i32.const 1`, with the countdown as global 0 and the
+    // host check as function 0: `global.get 0; i32.const 1; i32.sub; global.set 0; global.get 0;
+    // i32.eqz; if; i32.const <interval>; global.set 0; call 0; if; unreachable; end; end`.
+    let mut interval = Vec::new();
+    wasm_encoder::Encode::encode(&(options.interval as i32), &mut interval);
+    let checkpoint = 2 + 2 + 1 + 2 + 2 + 1 + 2 + 1 + interval.len() + 2 + 2 + 4 + 1;
+    assert_eq!(hint_offsets(&moved.bytes), [3 + checkpoint as u32]);
     for offset in [1, 2, 4] {
         let error = interrupt::instrument(&module, &options, &[hint(offset)]).unwrap_err();
         assert!(

@@ -17,7 +17,9 @@
 mod code;
 mod sections;
 pub mod signatures;
+mod types;
 
+use crate::MAX_INPUT_BYTES;
 use crate::hints::FunctionHints;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -191,6 +193,12 @@ pub fn instrument(
 ) -> Result<Instrumented, InterruptError> {
     if options.interval == 0 || options.interval > MAX_INTERVAL {
         return Err(InterruptError::new("interval must be a positive i32"));
+    }
+    if bytes.len() > MAX_INPUT_BYTES {
+        return Err(InterruptError::new(alloc::format!(
+            "input of {} bytes exceeds the {MAX_INPUT_BYTES}-byte limit",
+            bytes.len()
+        )));
     }
     validate(bytes).map_err(|reason| {
         InterruptError::new(alloc::format!(
