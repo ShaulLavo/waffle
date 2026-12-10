@@ -40,7 +40,7 @@ use crate::flows::Flows;
 use crate::head;
 use crate::issuer;
 use crate::log::{Budget, Endpoint, Event, LOG_QUEUE, Logger};
-use crate::policy::Policy;
+use crate::policy::{self, Policy};
 use crate::protocol::{
     DNS_PATH, DRAIN, MAX_DATA_BYTES, MAX_OPEN_BYTES, SESSION_PATH, TCP_PATH, TOKEN_PATH,
 };
@@ -278,7 +278,8 @@ const SHUTDOWN_CODE: u32 = 4;
 ///   buffers ([`websocket::INBOUND_BYTES`]), the WebSocket write buffer and one reply.
 /// - An admitted stream adds its upload store (one receive window), one target read and one
 ///   outbound frame.
-/// - Each opening stream runs at most two DNS lookups.
+/// - Each opening stream runs at most [`policy::LOOKUPS_PER_OPEN`] DNS lookups: A and AAAA for
+///   each candidate name of a pinned open.
 /// - A `/v1/dns` request holds its lease, its head, a body of at most
 ///   [`dns::MAX_MESSAGE_BYTES`] and the rebuilt reply, and runs one lookup. Every relay lease
 ///   (not the diagnostics ones) can hold one, so a lease holds the larger of the WebSocket and DNS
@@ -305,7 +306,7 @@ pub fn budget(policy: &Policy, session_idle_timeout_ms: Option<u32>) -> Budget {
         false => 0,
     };
     let stream_bytes = u64::from(window) + 2 * frame + read_buffer;
-    let dns_lookups = 2 * streams + relay_leases;
+    let dns_lookups = policy::LOOKUPS_PER_OPEN * streams + relay_leases;
     let log_events = LOG_QUEUE as u64;
     let quic_leases = match webtransport {
         true => (endpoint::MAX_SESSIONS + endpoint::SPARE_LEASES) as u64,
@@ -670,7 +671,7 @@ mod tests {
         let budget = budget(&policy, Some(2000));
         assert_eq!(budget.session_idle_timeout_ms, Some(2000));
         assert_eq!(budget.leases, 64 + 12);
-        assert_eq!(budget.dns_lookups, 128 + 72);
+        assert_eq!(budget.dns_lookups, 4 * 64 + 72);
         assert_eq!(budget.quic_leases, 72);
         assert_eq!(
             budget.total_bytes,

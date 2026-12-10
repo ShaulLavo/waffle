@@ -1,4 +1,4 @@
-import { canonicalDestination } from "./tcp-destination.js";
+import { canonicalOpenTarget } from "./tcp-destination.js";
 import { cancellable } from "./tcp-async.js";
 import {
   RelayConnectError,
@@ -211,7 +211,7 @@ function validateOptions(carriers: readonly string[], maximum: number, deadline:
 }
 function checkedDestination(target: TcpTarget): TcpTarget {
   try {
-    return canonicalDestination(target);
+    return canonicalOpenTarget(target);
   } catch {
     throw new RelayConnectError("EACCES");
   }

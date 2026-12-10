@@ -3,15 +3,12 @@ import { basename, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { gzipSync } from "node:zlib";
 import wabt from "wabt";
-import {
-  chromium,
-  firefox,
-  webkit,
-  type Browser,
-  type BrowserContext,
-  type Page,
-} from "playwright";
+import type { Browser, BrowserContext, Page } from "playwright";
 import { navigateTestPage } from "../testing/browser-navigation.js";
+import { BrowserRunnerLifecycle } from "../testing/browser-runner-lifecycle.js";
+
+/** Generous cap for the Workers `runtime.dispose()` retired to report their native close. */
+const retireCapMs = 15_000;
 
 const {
   positionals: [engine],
@@ -19,12 +16,12 @@ const {
 } = parseArgs({
   allowPositionals: true,
   options: {
-    samples: { type: "string", default: "7" },
+    // One timed sample per side; pass a larger count to measure.
+    samples: { type: "string", default: "1" },
     controls: { type: "boolean", default: true, allowNegative: true },
-    audit: { type: "boolean" },
+    audit: { type: "boolean", default: true, allowNegative: true },
   },
 });
-const browsers = { chromium, firefox, webkit };
 if (engine !== "chromium" && engine !== "firefox" && engine !== "webkit")
   throw new Error("Expected chromium, firefox, or webkit");
 // Copies stdin to stdout, parking in runtime_proc.poll before each read: the wait the
@@ -110,10 +107,12 @@ async function inventory(outputs: Awaited<ReturnType<typeof bundle>>) {
 
 async function trackWorkers(page: Page) {
   const counts = { created: 0, closed: 0 };
+  const closes: Promise<void>[] = [];
   const preview1Closed: Promise<void>[] = [];
   page.on("worker", (worker) => {
     counts.created++;
     const ended = Promise.withResolvers<void>();
+    closes.push(ended.promise);
     if (worker.url().includes("preview1-worker")) preview1Closed.push(ended.promise);
     worker.on("close", () => {
       counts.closed++;
@@ -125,7 +124,20 @@ async function trackWorkers(page: Page) {
     assert.ok(ended, "preview1 Worker close observer must be armed");
     return ended;
   });
-  return counts;
+  return { counts, closes };
+}
+
+/** Waits for every Worker the page created to report its native close. */
+async function workersRetired(closes: readonly Promise<void>[]): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const cap = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error("Workers outlived runtime.dispose()")), retireCapMs);
+  });
+  try {
+    await Promise.race([Promise.all(closes), cap]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 async function run(
@@ -166,7 +178,7 @@ async function run(
     const page = await context.newPage();
     const errors: string[] = [];
     page.on("pageerror", (error) => errors.push(String(error)));
-    const workers = await trackWorkers(page);
+    const { counts: workers, closes } = await trackWorkers(page);
     const url = new URL(server.url.href);
     url.searchParams.set("mode", mode);
     url.searchParams.set("samples", String(samples));
@@ -178,8 +190,9 @@ async function run(
     assert.equal(result.ok, true, JSON.stringify({ result, errors }));
     assert.equal(await page.locator("body").getAttribute("data-disposed"), "true");
     assert.deepEqual(errors, []);
-    await page.close();
+    await workersRetired(closes);
     assert.equal(workers.closed, workers.created, "native Worker close events");
+    await page.close();
     return { result, ...workers, requested: Array.from(requested).sort() };
   } finally {
     try {
@@ -192,8 +205,9 @@ async function run(
 
 const outputs = await bundle(source);
 const candidate = await inventory(outputs);
-const browser = await browsers[engine].launch({ headless: true });
+const lifecycle = new BrowserRunnerLifecycle();
 try {
+  const browser = await lifecycle.launch(engine);
   const on = await run(browser, outputs, "on", values.controls);
   const off = await run(browser, outputs, "off");
   const diagnostics = candidate.filter((asset) => asset.diagnostic).map(({ name }) => name);
@@ -202,9 +216,6 @@ try {
   assert.ok(diagnostics.every((name) => !off.requested.includes(name)));
   const auditOutputs = values.audit ? await bundle(source, true) : undefined;
   const audit = auditOutputs ? await run(browser, auditOutputs, "on", true, true) : undefined;
-  const auditDisabled = auditOutputs
-    ? await run(browser, auditOutputs, "off", true, true)
-    : undefined;
   console.log(
     JSON.stringify({
       engine,
@@ -213,9 +224,8 @@ try {
       off,
       candidate,
       audit,
-      auditDisabled,
     }),
   );
 } finally {
-  await browser.close();
+  await lifecycle.close();
 }

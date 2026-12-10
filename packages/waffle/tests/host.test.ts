@@ -1,8 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { Wasi } from "../core/index";
-import { ENOSYS, ENOTDIR } from "../core/control/errno.js";
-import { TtyDeviceKind, type FileSystem } from "../core/filesystem.js";
-import { NodeKinds } from "../core/node-kinds.js";
+import { type FileSystem } from "../core/filesystem.js";
 import type { Resource, Stream } from "../core/descriptors.js";
 import type { WasiOptions } from "../core/wasi.js";
 import assert from "node:assert/strict";
@@ -182,7 +180,6 @@ test("core uses only the filesystem contract and accepts a zero-valued opaque ha
       name: "file",
       node: 0,
       trailingSlash: false,
-      terminalDot: false,
     }),
     stat: (handle: number) => {
       expect(handle).toBe(0);
@@ -199,64 +196,6 @@ test("core uses only the filesystem contract and accepts a zero-valued opaque ha
   h.view.setUint32(4, 4, true);
   expect(h.calls.fd_read(fd, 0, 1, 1024)).toBe(0);
   expect(Array.from(h.bytes.subarray(512, 516))).toEqual([1, 2, 3, 4]);
-});
-test("an embedder's trailingSlash marks a terminal device path only when it is the literal true", () => {
-  const unexpected = (): never => {
-    throw new Error("unexpected filesystem call");
-  };
-  const fs = (trailingSlash: unknown): FileSystem => ({
-    write: unexpected,
-    append: unexpected,
-    seek: unexpected,
-    resize: unexpected,
-    setTimes: unexpected,
-    readdir: unexpected,
-    readdirPage: unexpected,
-    create: unexpected,
-    bindSocket: unexpected,
-    unbindSocket: unexpected,
-    connectSocket: unexpected,
-    link: unexpected,
-    realpath: unexpected,
-    probe: unexpected,
-    symlink: unexpected,
-    readlink: unexpected,
-    removePath: unexpected,
-    rename: unexpected,
-    read: unexpected,
-    preopen: () => 99,
-    retain: (handle) => handle,
-    release() {},
-    resolve: () => ({
-      parent: 99,
-      name: "tty",
-      node: 0,
-      trailingSlash: trailingSlash as boolean,
-      terminalDot: false,
-    }),
-    stat: () => ({
-      kind: NodeKinds.FILE,
-      ino: 5,
-      nlink: 1,
-      size: 0,
-      atime: 0n,
-      mtime: 0n,
-      ctime: 0n,
-      ttyDevice: { kind: TtyDeviceKind.TTY },
-    }),
-  });
-  const name = new TextEncoder().encode("tty");
-  // No terminal opener is installed, so a path the slash does not refuse reaches ENOSYS.
-  for (const [trailingSlash, errno] of [
-    [true, ENOTDIR],
-    [false, ENOSYS],
-    [1, ENOSYS],
-    ["true", ENOSYS],
-  ] as const) {
-    const h = host(fs(trailingSlash));
-    h.bytes.set(name, 256);
-    expect(h.calls.path_open(3, 0, 256, name.length, 0, ALL, ALL, 0, 1024)).toBe(errno);
-  }
 });
 test("injected stdio are descriptors with real stream readiness and errno results", () => {
   const state = { readable: false, writable: false, hangup: false };

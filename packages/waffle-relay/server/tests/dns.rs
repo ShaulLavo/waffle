@@ -205,6 +205,7 @@ async fn open(relay: &Relay, host: &str) -> Result<String, TcpErrorCode> {
         token: &relay.token,
         host,
         port: Some(5432),
+        names: &[],
         now_seconds: 100,
         now_ms: 0,
     };

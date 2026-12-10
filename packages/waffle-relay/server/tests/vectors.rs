@@ -97,3 +97,26 @@ fn open_error_codes_are_the_same_set() {
     let native: BTreeSet<&str> = TcpErrorCode::ALL.iter().map(|code| code.as_str()).collect();
     assert_eq!(native, shared);
 }
+
+#[test]
+fn open_headers_parse_as_the_typescript_reference_does() {
+    use waffle_relay_server::protocol::{MAX_OPEN_BYTES, parse_open};
+    let file = vectors("open.json");
+    let text = |value: &Value| value.to_string();
+    let request = parse_open(&text(&file["request"]), MAX_OPEN_BYTES).unwrap();
+    assert!(request.names.is_empty());
+    let pinned = parse_open(&text(&file["pinned"]), MAX_OPEN_BYTES).unwrap();
+    let names: Vec<&str> = list(&file["pinned"], "names")
+        .iter()
+        .map(|name| name.as_str().unwrap())
+        .collect();
+    assert_eq!(pinned.names, names);
+    for vector in list(&file, "invalid") {
+        let open = vector["text"].as_str().unwrap();
+        assert!(
+            parse_open(open, MAX_OPEN_BYTES).is_err(),
+            "{}",
+            vector["label"]
+        );
+    }
+}

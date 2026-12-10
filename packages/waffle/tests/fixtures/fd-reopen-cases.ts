@@ -1,3 +1,4 @@
+import { resolvePath } from "../../core/embedder-paths.js";
 import { FilesystemError, type FileSystem } from "../../core/filesystem.js";
 import { Wasi } from "../../core/wasi.js";
 import { TestVfs as MemFS } from "../vfs-test-fs.js";
@@ -189,7 +190,7 @@ test("APPEND and NONBLOCK flags belong to the new description", (f) => {
 });
 test("unlinked open inode survives independent reopen and source close", (f) => {
   const source = seed(f);
-  const path = f.fs.resolve(f.fs.preopen("/"), "file");
+  const path = resolvePath(f.fs, f.fs.preopen("/"), "file");
   if (typeof path === "number") throw new Error("missing fixture path");
   equal(f.fs.removePath(path, false), 0);
   const reopened = f.reopen(source);

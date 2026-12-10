@@ -48,10 +48,17 @@ export function wsUrl(server: RunningServer): string {
   return server.endpoint.replace(/^http/, "ws") + "v1/tcp";
 }
 
+/** An open header's destination; `names` are a numeric `host`'s pinned-admission candidates. */
+export interface OpenDestination {
+  readonly host: string;
+  readonly port: number;
+  readonly names?: readonly string[];
+}
+
 /** Opens one stream (one WebSocket) and resolves after the open reply or a pre-open failure. */
 export function open(
   server: RunningServer,
-  destination: { host: string; port: number },
+  destination: OpenDestination,
   options: OpenOptions = {},
 ): Promise<OpenResult> {
   const origin = options.origin === undefined ? server.origin : options.origin;
@@ -97,6 +104,7 @@ export function open(
         token: options.token ?? mint(server.secret),
         host: destination.host,
         port: destination.port,
+        ...(destination.names ? { names: destination.names } : {}),
         window,
       });
       if (!options.fragmented) {

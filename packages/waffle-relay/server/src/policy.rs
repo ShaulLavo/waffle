@@ -1,10 +1,10 @@
 //! The compiled relay policy: limits, the destination allowlist, Origins, the token key, the
 //! optional issuer and the DNS scope, plus [`Policy::grant`], the transport-qualified operator ∩
 //! token check every route shares, and [`Policy::authorize`], the TCP open policy both carriers
-//! share.
+//! share, with pinned admission for numeric targets (ADR 008).
 
 use std::collections::{HashMap, HashSet};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use tokio::time::Instant;
@@ -12,13 +12,18 @@ use tokio::time::Instant;
 use crate::admission::{Admissions, StreamAdmission, SubjectAdmission};
 use crate::destination::{Target, canonical_destination};
 use crate::error::TcpErrorCode;
-use crate::resolver::{Resolve, resolve_destination};
+use crate::protocol::MAX_PIN_NAMES;
+use crate::resolver::{Resolve, resolve_destination, vouches};
 use crate::token::{self, Claims, TokenKey};
 
 pub const MAX_OPEN_BYTES: u32 = 8192;
 pub const MIN_WINDOW_BYTES: u32 = 16_384;
 pub const MAX_WINDOW_BYTES: u32 = 262_144;
 const MAIL_PORTS: [u16; 3] = [25, 465, 587];
+/// A name is looked up once per address family.
+const LOOKUPS_PER_NAME: u64 = 2;
+/// The most DNS lookups one open runs: each candidate name of a pinned open, A and AAAA.
+pub const LOOKUPS_PER_OPEN: u64 = MAX_PIN_NAMES as u64 * LOOKUPS_PER_NAME;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
@@ -219,7 +224,8 @@ impl Policy {
     }
 
     /// The effective open policy, in the TypeScript server's order: token, subject admission,
-    /// canonical request, token scope, allowlist, then resolution. A denial carries whatever it
+    /// canonical request, token scope, allowlist, then resolution. A numeric `host` takes pinned
+    /// admission instead of the last three ([`Policy::admit_pin`]). A denial carries whatever it
     /// had learned, for the denial log.
     ///
     /// The caller reserves the global stream slot before reading the open header and hands it in,
@@ -257,10 +263,9 @@ impl Policy {
             subject: Some(subject.clone()),
             destination: Some(requested.clone()),
         };
-        let entry = self
-            .grant(&claims, Transport::Tcp, &requested)
-            .map_err(deny)?;
-        let resolved = resolve_destination(entry, resolver, deadline).await;
+        let resolved = self
+            .select_peer(&claims, &requested, open.names, resolver, deadline)
+            .await;
         // The deadline decides first: a lookup that ends at or after it is target-timeout whatever
         // it returned, the same outcome as when the timer is polled before the answers.
         if remaining(deadline).is_none() {
@@ -276,6 +281,102 @@ impl Policy {
             admission,
         })
     }
+
+    /// The one peer a TCP open may dial. A named `host` keeps today's resolver selection and
+    /// operator override, and carries no candidate names. A numeric `host` is the pin.
+    async fn select_peer<R: Resolve>(
+        &self,
+        claims: &Claims,
+        requested: &Target,
+        names: &[String],
+        resolver: &R,
+        deadline: Instant,
+    ) -> Result<SocketAddr, TcpErrorCode> {
+        let Some(pin) = requested.ip() else {
+            if !names.is_empty() {
+                return Err(TcpErrorCode::Protocol);
+            }
+            let entry = self.grant(claims, Transport::Tcp, requested)?;
+            return resolve_destination(entry, resolver, deadline).await;
+        };
+        let names = candidate_names(names, requested.port)?;
+        self.admit_pin(
+            claims,
+            Transport::Tcp,
+            requested,
+            pin,
+            &names,
+            resolver,
+            deadline,
+        )
+        .await
+    }
+
+    /// Pinned admission (ADR 008): the literal `requested`, then each name, is a candidate. Each
+    /// must pass [`Policy::grant`] for `transport` and the exact port, must not be an override
+    /// entry, and must vouch for `pin` ([`vouches`]). The first that does admits exactly the pin.
+    /// Otherwise the open is refused with the last candidate's refusal; it never falls back to an
+    /// unpinned open. Running out of the budget ends it as `target-timeout` at once.
+    #[allow(clippy::too_many_arguments)]
+    async fn admit_pin<R: Resolve>(
+        &self,
+        claims: &Claims,
+        transport: Transport,
+        requested: &Target,
+        pin: IpAddr,
+        names: &[Target],
+        resolver: &R,
+        deadline: Instant,
+    ) -> Result<SocketAddr, TcpErrorCode> {
+        let mut refusal = TcpErrorCode::DestinationDenied;
+        for candidate in std::iter::once(requested).chain(names) {
+            // A candidate after the budget ran out would only start lookups nobody waits for.
+            if remaining(deadline).is_none() {
+                return Err(TcpErrorCode::TargetTimeout);
+            }
+            let vouched = self
+                .vouch(claims, transport, candidate, pin, resolver, deadline)
+                .await;
+            refusal = match vouched {
+                Ok(()) => return Ok(SocketAddr::new(pin, requested.port)),
+                Err(TcpErrorCode::TargetTimeout) => return Err(TcpErrorCode::TargetTimeout),
+                Err(code) => code,
+            };
+        }
+        Err(refusal)
+    }
+
+    async fn vouch<R: Resolve>(
+        &self,
+        claims: &Claims,
+        transport: Transport,
+        candidate: &Target,
+        pin: IpAddr,
+        resolver: &R,
+        deadline: Instant,
+    ) -> Result<(), TcpErrorCode> {
+        let entry = self.grant(claims, transport, candidate)?;
+        // An override remaps the guest-visible endpoint, so it never admits a pin.
+        if entry.connect.is_some() {
+            return Err(TcpErrorCode::DestinationDenied);
+        }
+        vouches(candidate, pin, resolver, deadline).await
+    }
+}
+
+/// The candidate names of a pinned open, keyed at the open's port. A name that is not exactly one
+/// canonical hostname as sent (another spelling, or an IP literal) is a malformed open: the client
+/// canonicalizes before it sends.
+fn candidate_names(names: &[String], port: u16) -> Result<Vec<Target>, TcpErrorCode> {
+    names
+        .iter()
+        .map(|name| {
+            canonical_destination(name, Some(port.into()))
+                .ok()
+                .filter(|target| target.ip().is_none() && target.host == *name)
+                .ok_or(TcpErrorCode::Protocol)
+        })
+        .collect()
 }
 
 fn allowed(entry: DestinationEntry) -> Result<Destination, String> {
@@ -351,6 +452,8 @@ pub struct OpenRequest<'a> {
     pub host: &'a str,
     /// The header's `port`, narrowed by [`crate::js::safe_integer`].
     pub port: Option<i64>,
+    /// Candidate names for a numeric `host`, at most [`MAX_PIN_NAMES`].
+    pub names: &'a [String],
     /// Unix seconds, for token expiry.
     pub now_seconds: i64,
     /// Monotonic milliseconds, for the per-minute admission window.
@@ -454,6 +557,7 @@ mod tests {
             token,
             host,
             port: Some(5432),
+            names: &[],
             now_seconds: 100,
             now_ms: 0,
         };
@@ -465,13 +569,19 @@ mod tests {
             .await
     }
 
-    /// A resolver that never answers, and records that a lookup reached it.
+    /// A resolver that never answers, and counts the lookups that reached it.
     #[derive(Default)]
-    struct Stalled(std::sync::atomic::AtomicBool);
+    struct Stalled(std::sync::atomic::AtomicUsize);
+
+    impl Stalled {
+        fn lookups(&self) -> usize {
+            self.0.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
 
     impl Resolve for Stalled {
         async fn lookup(&self, _: &str, _: Family) -> Answer {
-            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             std::future::pending().await
         }
     }
@@ -510,6 +620,7 @@ mod tests {
             token: &token,
             host: "db.example",
             port: Some(5432),
+            names: &[],
             now_seconds: 100,
             now_ms: 0,
         };
@@ -582,6 +693,7 @@ mod tests {
             token: &token,
             host: "db.example",
             port: Some(5432),
+            names: &[],
             now_seconds: 100,
             now_ms: 0,
         };
@@ -592,7 +704,7 @@ mod tests {
             _ = &mut pending => panic!("the stalled lookup cannot finish"),
             () = tokio::task::yield_now() => {}
         }
-        assert!(stalled.0.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(stalled.lookups() > 0);
         assert_eq!(admissions.counts().active, 1);
         drop(pending);
         assert_eq!(admissions.counts().active, 0);
@@ -819,6 +931,305 @@ mod tests {
         // Every denial released its subject admission.
         assert_eq!(admissions.counts().subjects, 1);
         assert_eq!(admissions.counts().active, 0);
+    }
+
+    /// One listing of a name: its A answers, then its AAAA answers.
+    type Listing = (Vec<&'static str>, Vec<&'static str>);
+
+    /// A zone of A and AAAA answers that counts lookups. A name listed more than once answers
+    /// each listing in turn, one per lookup of each family, and keeps the last.
+    #[derive(Default)]
+    struct Zone {
+        answers: HashMap<&'static str, Vec<Listing>>,
+        incomplete: Vec<&'static str>,
+        /// How long each lookup takes to answer.
+        delay: Duration,
+        lookups: std::sync::atomic::AtomicUsize,
+        asked: std::sync::Mutex<HashMap<String, usize>>,
+    }
+
+    impl Zone {
+        fn with(mut self, name: &'static str, v4: &[&'static str], v6: &[&'static str]) -> Zone {
+            let entry = (v4.to_vec(), v6.to_vec());
+            self.answers.entry(name).or_default().push(entry);
+            self
+        }
+
+        fn lookups(&self) -> usize {
+            self.lookups.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        /// Lookups of `name` started, both families.
+        fn asked(&self, name: &str) -> usize {
+            let asked = self.asked.lock().unwrap();
+            [Family::V4, Family::V6]
+                .iter()
+                .filter_map(|family| asked.get(&format!("{name}/{family:?}")))
+                .sum()
+        }
+    }
+
+    impl Resolve for Zone {
+        async fn lookup(&self, name: &str, family: Family) -> Answer {
+            self.lookups
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // Counted when the lookup starts, so one dropped before it answers still counts.
+            let turn = {
+                let mut asked = self.asked.lock().unwrap();
+                let turn = asked.entry(format!("{name}/{family:?}")).or_default();
+                *turn += 1;
+                *turn - 1
+            };
+            tokio::time::sleep(self.delay).await;
+            if self.incomplete.contains(&name) {
+                return Answer::Incomplete;
+            }
+            let Some(listings) = self.answers.get(name) else {
+                return Answer::Complete(Vec::new());
+            };
+            let (v4, v6) = &listings[turn.min(listings.len() - 1)];
+            let list = match family {
+                Family::V4 => v4,
+                Family::V6 => v6,
+            };
+            Answer::Complete(list.iter().map(|ip| ip.parse().unwrap()).collect())
+        }
+    }
+
+    const PORT: u16 = 443;
+
+    fn pinned_entry(host: &str) -> DestinationEntry {
+        entry(host, PORT)
+    }
+
+    fn overridden(host: &str) -> DestinationEntry {
+        DestinationEntry {
+            connect: Some(target("127.0.0.1", PORT)),
+            ..entry(host, PORT)
+        }
+    }
+
+    /// One open of `host:port` with `names` under `claims`; the dialed peer or the refusal.
+    async fn pin(
+        policy: &Policy,
+        zone: &Zone,
+        claims: serde_json::Value,
+        host: &str,
+        port: u16,
+        names: &[&str],
+    ) -> Result<String, TcpErrorCode> {
+        let admissions = Admissions::new(&policy.limits);
+        let token = token(claims);
+        let names: Vec<String> = names.iter().map(|name| (*name).to_owned()).collect();
+        let request = OpenRequest {
+            token: &token,
+            host,
+            port: Some(port.into()),
+            names: &names,
+            now_seconds: 100,
+            now_ms: 0,
+        };
+        let stream = admissions.reserve().unwrap();
+        let outcome = policy.authorize(stream, &admissions, zone, &request).await;
+        outcome
+            .map(|granted| granted.peer.to_string())
+            .map_err(|denied| denied.code)
+    }
+
+    fn any_dst() -> serde_json::Value {
+        json!({ "exp": 200, "sub": "s" })
+    }
+
+    #[tokio::test]
+    async fn a_pin_is_admitted_by_a_granted_name_whose_answers_contain_it() {
+        let policy = policy(vec![pinned_entry("db.example")]);
+        let zone = Zone::default().with("db.example", &["8.8.8.8", "8.8.4.4"], &[]);
+        // The pin is dialed exactly, though the unpinned path would pick the first answer.
+        let admitted = pin(&policy, &zone, any_dst(), "8.8.4.4", PORT, &["db.example"]).await;
+        assert_eq!(admitted, Ok("8.8.4.4:443".into()));
+        assert_eq!(zone.lookups(), 2);
+        // A v4-mapped pin is its IPv4 address.
+        let mapped = pin(
+            &policy,
+            &zone,
+            any_dst(),
+            "::ffff:8.8.4.4",
+            PORT,
+            &["db.example"],
+        );
+        assert_eq!(mapped.await, Ok("8.8.4.4:443".into()));
+        // The same address on a port the name is not granted for is refused before any lookup.
+        let lookups = zone.lookups();
+        let other_port = pin(&policy, &zone, any_dst(), "8.8.4.4", 80, &["db.example"]).await;
+        assert_eq!(other_port, Err(TcpErrorCode::DestinationDenied));
+        assert_eq!(zone.lookups(), lookups);
+        // An address the name does not resolve to now is refused.
+        let mismatch = pin(&policy, &zone, any_dst(), "1.1.1.1", PORT, &["db.example"]).await;
+        assert_eq!(mismatch, Err(TcpErrorCode::DestinationDenied));
+    }
+
+    #[tokio::test]
+    async fn the_current_resolution_decides_not_an_earlier_one() {
+        let policy = policy(vec![pinned_entry("rotate.example")]);
+        let zone = Zone::default()
+            .with("rotate.example", &["1.1.1.1"], &[])
+            .with("rotate.example", &["9.9.9.9", "8.8.8.8"], &[]);
+        let names = ["rotate.example"];
+        let first = pin(&policy, &zone, any_dst(), "8.8.8.8", PORT, &names).await;
+        assert_eq!(first, Err(TcpErrorCode::DestinationDenied));
+        let second = pin(&policy, &zone, any_dst(), "8.8.8.8", PORT, &names).await;
+        assert_eq!(second, Ok("8.8.8.8:443".into()));
+    }
+
+    #[tokio::test]
+    async fn literals_need_their_own_grant_and_a_public_address() {
+        let policy = policy(vec![pinned_entry("8.8.8.8"), pinned_entry("10.0.0.1")]);
+        let zone = Zone::default();
+        let literal = pin(&policy, &zone, any_dst(), "8.8.8.8", PORT, &[]).await;
+        assert_eq!(literal, Ok("8.8.8.8:443".into()));
+        let private = pin(&policy, &zone, any_dst(), "10.0.0.1", PORT, &[]).await;
+        assert_eq!(private, Err(TcpErrorCode::DestinationDenied));
+        let unlisted = pin(&policy, &zone, any_dst(), "8.8.4.4", PORT, &[]).await;
+        assert_eq!(unlisted, Err(TcpErrorCode::DestinationDenied));
+        // The token scope applies to a literal too.
+        let scoped = json!({ "exp": 200, "dst": [{ "host": "1.1.1.1", "port": PORT }] });
+        let excluded = pin(&policy, &zone, scoped, "8.8.8.8", PORT, &[]).await;
+        assert_eq!(excluded, Err(TcpErrorCode::RelayAuth));
+        assert_eq!(zone.lookups(), 0);
+    }
+
+    #[tokio::test]
+    async fn classification_covers_the_whole_answer_set() {
+        let policy = policy(vec![
+            pinned_entry("private.example"),
+            pinned_entry("mixed.example"),
+            pinned_entry("mapped.example"),
+        ]);
+        let zone = Zone::default()
+            .with("private.example", &["10.0.0.1"], &[])
+            .with("mixed.example", &["8.8.8.8"], &["::1"])
+            .with("mapped.example", &[], &["::ffff:8.8.8.8"]);
+        for (host, name) in [
+            ("10.0.0.1", "private.example"),
+            ("8.8.8.8", "mixed.example"),
+            ("8.8.8.8", "mapped.example"),
+        ] {
+            let refused = pin(&policy, &zone, any_dst(), host, PORT, &[name]).await;
+            assert_eq!(refused, Err(TcpErrorCode::DestinationDenied), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn override_entries_never_admit_a_pin() {
+        let policy = policy(vec![overridden("svc.example"), overridden("8.8.8.8")]);
+        let zone = Zone::default().with("svc.example", &["8.8.8.8"], &[]);
+        let by_name = pin(&policy, &zone, any_dst(), "8.8.8.8", PORT, &["svc.example"]).await;
+        assert_eq!(by_name, Err(TcpErrorCode::DestinationDenied));
+        assert_eq!(zone.lookups(), 0);
+        // The named open still reaches its override, unchanged.
+        let named = pin(&policy, &zone, any_dst(), "svc.example", PORT, &[]).await;
+        assert_eq!(named, Ok("127.0.0.1:443".into()));
+    }
+
+    #[tokio::test]
+    async fn names_are_tried_in_order_within_the_token_scope() {
+        let policy = policy(vec![pinned_entry("a.example"), pinned_entry("b.example")]);
+        let zone = Zone::default().with("a.example", &["8.8.8.8"], &[]).with(
+            "b.example",
+            &["8.8.4.4"],
+            &[],
+        );
+        let names = ["a.example", "b.example"];
+        let second = pin(&policy, &zone, any_dst(), "8.8.4.4", PORT, &names).await;
+        assert_eq!(second, Ok("8.8.4.4:443".into()));
+        assert_eq!(zone.lookups(), 4);
+        // A name outside the token's scope is refused without a lookup, and the refusal is the
+        // last candidate's.
+        let only_a = json!({ "exp": 200, "dst": [{ "host": "a.example", "port": PORT }] });
+        let lookups = zone.lookups();
+        let refused = pin(&policy, &zone, only_a, "8.8.4.4", PORT, &names).await;
+        assert_eq!(refused, Err(TcpErrorCode::RelayAuth));
+        assert_eq!(zone.lookups(), lookups + 2);
+        // A failed or empty resolution only fails that candidate.
+        let zone = Zone {
+            incomplete: vec!["a.example"],
+            ..Zone::default()
+        };
+        let failed = pin(&policy, &zone, any_dst(), "8.8.4.4", PORT, &names).await;
+        assert_eq!(failed, Err(TcpErrorCode::DestinationDenied));
+        assert_eq!(zone.lookups(), 4);
+    }
+
+    #[tokio::test]
+    async fn malformed_candidates_are_protocol_errors_before_any_lookup() {
+        let policy = policy(vec![pinned_entry("db.example"), pinned_entry("8.8.8.8")]);
+        let zone = Zone::default().with("db.example", &["8.8.8.8"], &[]);
+        for (host, names) in [
+            ("db.example", &["db.example"][..]),
+            ("8.8.8.8", &["8.8.8.8"][..]),
+            ("8.8.8.8", &["db..example"][..]),
+            ("8.8.8.8", &["127.1"][..]),
+            // The exact canonical spelling only: the client canonicalizes before it sends.
+            ("8.8.8.8", &["DB.Example."][..]),
+            ("8.8.8.8", &["db.example."][..]),
+        ] {
+            let refused = pin(&policy, &zone, any_dst(), host, PORT, names).await;
+            assert_eq!(refused, Err(TcpErrorCode::Protocol), "{host} {names:?}");
+        }
+        assert_eq!(zone.lookups(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_budget_ends_a_pinned_open_without_trying_more_names() {
+        let limits = Limits {
+            connect_timeout_ms: 1000,
+            ..Limits::default()
+        };
+        let entries = vec![pinned_entry("a.example"), pinned_entry("b.example")];
+        let policy = Policy::new(&SECRET, entries, None, limits, Vec::new()).unwrap();
+        let admissions = Admissions::new(&policy.limits);
+        let token = token(any_dst());
+        let names = vec!["a.example".to_owned(), "b.example".to_owned()];
+        let request = OpenRequest {
+            token: &token,
+            host: "8.8.8.8",
+            port: Some(PORT.into()),
+            names: &names,
+            now_seconds: 100,
+            now_ms: 0,
+        };
+        let stalled = Stalled::default();
+        let stream = admissions.reserve().unwrap();
+        let outcome = policy
+            .authorize(stream, &admissions, &stalled, &request)
+            .await;
+        assert_eq!(outcome.unwrap_err().code, TcpErrorCode::TargetTimeout);
+        // a.example's two families only: b.example is never asked once the budget ran out.
+        assert_eq!(stalled.lookups(), 2);
+        assert_eq!(admissions.counts().active, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_late_mismatch_ends_the_open_before_the_next_name_is_asked() {
+        let limits = Limits {
+            connect_timeout_ms: 1000,
+            ..Limits::default()
+        };
+        let entries = vec![pinned_entry("a.example"), pinned_entry("b.example")];
+        let policy = Policy::new(&SECRET, entries, None, limits, Vec::new()).unwrap();
+        // a.example's answers are ready exactly at the deadline, so its lookup completes, and
+        // they miss the pin.
+        let zone = Zone {
+            delay: Duration::from_millis(1000),
+            ..Zone::default()
+        }
+        .with("a.example", &["8.8.4.4"], &[])
+        .with("b.example", &["8.8.8.8"], &[]);
+        let names = ["a.example", "b.example"];
+        let refused = pin(&policy, &zone, any_dst(), "8.8.8.8", PORT, &names).await;
+        assert_eq!(refused, Err(TcpErrorCode::TargetTimeout));
+        assert_eq!(zone.asked("a.example"), 2);
+        assert_eq!(zone.asked("b.example"), 0);
     }
 
     #[tokio::test]

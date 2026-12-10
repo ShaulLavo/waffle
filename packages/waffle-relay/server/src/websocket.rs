@@ -555,6 +555,7 @@ mod tests {
             token: &token(relay),
             host: "db.example",
             port: Some(5432),
+            names: &[],
             now_seconds: unix_seconds(),
             now_ms: relay.monotonic_ms(),
         };

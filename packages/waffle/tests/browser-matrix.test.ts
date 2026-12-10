@@ -34,6 +34,7 @@ const runners = [
   "interrupt-symbols",
   "process-groups",
   "tty",
+  "operation-diagnostics",
   "gpu",
 ];
 const networkControls = "network-controls";
@@ -73,7 +74,13 @@ function isolatedEngines(runner: string): string {
   if (runner === networkControls) return "--page-controls,chromium,webkit";
   return "chromium";
 }
-const splitEngineRunners = ["process-recycling", "storage", "running-member-reuse", "gpu"];
+const splitEngineRunners = [
+  "process-recycling",
+  "storage",
+  "running-member-reuse",
+  "operation-diagnostics",
+  "gpu",
+];
 function runnerParallelPhases(runner: string): readonly string[] {
   return splitEngineRunners.includes(runner) ? ["chromium", "firefox"] : ["chromium,firefox"];
 }
@@ -639,7 +646,15 @@ test.concurrent("CI shards dispatch each command in the full browser matrix exac
     expect(run.commands.length).toBeGreaterThan(0);
     expect(new Set(run.commands).size).toBe(run.commands.length);
   }
-  expect(full.commands).toHaveLength(61);
+  expect(full.commands).toHaveLength(64);
+  const operationRunner = "tests/operation-diagnostics-browser-runner.ts";
+  const operationCommands = (commands: readonly string[]) =>
+    commands.filter((command) => command.includes(operationRunner)).toSorted();
+  expect(operationCommands(parallel.commands)).toEqual([
+    JSON.stringify([operationRunner, "chromium"]),
+    JSON.stringify([operationRunner, "firefox"]),
+  ]);
+  expect(operationCommands(serial.commands)).toEqual([JSON.stringify([operationRunner, "webkit"])]);
   const processGroupsRunner = "tests/process-groups-browser-runner.ts";
   expect(full.commands.filter((command) => command.includes(processGroupsRunner))).toEqual([
     JSON.stringify([processGroupsRunner, "chromium", "firefox"]),

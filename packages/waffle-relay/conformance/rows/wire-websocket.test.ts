@@ -562,24 +562,40 @@ row(
     // read in small steps until a small queue is left behind the coming FIN, with the withheld
     // credit plus the queue under the threshold, so nothing but the peer-FIN flush can credit the
     // rest once it drains. The margin covers one in-flight message.
+    //
+    // The queue must also outlast the FIN, and a quiet ledger does not prove that: the relay's
+    // kernel still sends into any window the paused target advertised, and holds back one
+    // smaller than a segment until its probe timer, a retransmission timeout later. So the FIN
+    // also waits for the target's window to close. From then on no byte can leave the relay
+    // until the target reads, whatever its socket buffers hold. The ACK that announced the closed
+    // window is the last one the relay's target socket receives before the target reads again,
+    // so it is the last event on that connection that can change the relay's queue (by freeing
+    // send-buffer space). The WebSocket ping barrier cannot show the relay handled it: a ping only
+    // orders frames on the carrier. The ledger is read after the window check, through `settle()`,
+    // which takes it once two readings 20 ms apart agree, the same idle test as every step here.
     while (state.queued === 0) {
       while (stream.sendCredit > 0) await send(Math.min(stream.sendCredit, step));
       state = await settle();
     }
     const margin = 16384;
-    while (state.queued === 0 || state.pending + state.queued >= threshold - margin) {
-      if (state.queued === 0) await send(Math.min(stream.sendCredit, small));
-      else await release(4096);
+    const overLimit = () => state.pending + state.queued >= threshold - margin;
+    for (;;) {
+      const window = hold.openWindow();
       state = await settle();
+      if (state.queued > 0 && !overLimit() && window === 0) break;
+      // A queue under the limit with the window still open needs no step: the relay's kernel
+      // fills the window, or the target's delayed ACK closes it.
+      if (state.queued > 0 && overLimit()) await release(4096);
+      else if (state.queued === 0) await send(Math.min(stream.sendCredit, small));
     }
     const atFin = { ...state, frames: stream.creditFrames.length };
     context.evidence("crossingCredit", crossing);
     context.evidence("atFin", { queued: atFin.queued, pending: atFin.pending, sent });
     expect(crossing).toBeGreaterThanOrEqual(threshold);
     expect(crossing).toBeLessThan(threshold + small);
-    // 4. FIN behind the queue. The target stays paused until the relay has read the FIN, so the
-    // queue is still there when the FIN lands and no credit moves. Then the target drains it: one
-    // sub-threshold flush of everything withheld, before the close.
+    // 4. FIN behind the queue. The target stays paused with its window closed until the relay has
+    // read the FIN, so the queue is still there when the FIN lands and no credit moves. Then the
+    // target drains it: one sub-threshold flush of everything withheld, before the close.
     stream.fin();
     await stream.barrier();
     const finRead = await settle();

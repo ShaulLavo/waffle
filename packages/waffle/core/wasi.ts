@@ -52,6 +52,7 @@ import {
   type FileStat,
   type ResolvedPath,
 } from "./filesystem.js";
+import { resolvePath } from "./embedder-paths.js";
 import {
   DescriptorTable,
   OpenDescription,
@@ -781,7 +782,8 @@ export class Wasi {
     operand: { readonly ptr: number; readonly len: number; readonly final: FinalLookup },
   ): ResolvedPath | number {
     const path = wasiReadPathname(this.state, operand.ptr, operand.len);
-    return this.opts.fs.resolve(
+    return resolvePath(
+      this.opts.fs,
       target.handle,
       path,
       followsFinal(operand.final, path),
@@ -853,7 +855,7 @@ export class Wasi {
     const encode = record.encode;
     const name = wasiReadPathname(this.state, ptr, len);
     const follow = followsFinal(lookupFlags(flags), name);
-    const path = this.opts.fs.resolve(handle, name, follow, wasiRooted(this.state));
+    const path = resolvePath(this.opts.fs, handle, name, follow, wasiRooted(this.state));
     if (typeof path === "number" || path.node === undefined) {
       if (typeof path === "number" && path !== ENOENT) return path;
       const file = resolveSyntheticFile(this.state, entry, name, follow, handle);

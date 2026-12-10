@@ -1,9 +1,34 @@
-import { TcpFailure, type TcpTarget } from "./tcp-protocol.js";
+import { MAX_PIN_NAMES, TcpFailure, type TcpTarget } from "./tcp-protocol.js";
+
+const NUMERIC_HOST = /^(?:\d+\.\d+\.\d+\.\d+|.*:.*)$/;
 
 /** The serialized object, not a host:port concatenation, is the scope identity. */
 export function destinationKey(target: TcpTarget): string {
   return JSON.stringify(canonicalDestination(target));
 }
+
+/**
+ * An open target: the canonical `host` and `port`, and for a numeric `host` its canonical
+ * candidate names, if any. Names with a named host, more than two, or one that is not a
+ * canonical hostname are refused, as the relay refuses them.
+ */
+export function canonicalOpenTarget(target: TcpTarget): TcpTarget {
+  const destination = canonicalDestination(target);
+  const names = target.names;
+  if (names === undefined || (Array.isArray(names) && names.length === 0)) return destination;
+  if (!Array.isArray(names) || names.length > MAX_PIN_NAMES || !NUMERIC_HOST.test(destination.host))
+    throw new TcpFailure("protocol");
+  const canonical = names.map((name: unknown) => candidateName(name, destination.port));
+  return { ...destination, names: canonical };
+}
+
+function candidateName(name: unknown, port: number): string {
+  if (typeof name !== "string") throw new TcpFailure("protocol");
+  const { host } = canonicalDestination({ host: name, port });
+  if (NUMERIC_HOST.test(host)) throw new TcpFailure("protocol");
+  return host;
+}
+
 export function canonicalDestination(target: TcpTarget): TcpTarget {
   const { host, port } = target;
   if (
