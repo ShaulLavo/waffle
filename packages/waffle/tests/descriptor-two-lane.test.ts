@@ -341,15 +341,18 @@ function countDescribes(lane: Lane): { readonly count: number } {
 }
 
 /**
- * Make lane `lane`'s lock-free slot reads answer as they do before the kernel admits the lane: with
- * nothing, so only a kernel call can tell whether a slot is open. Returns the restore.
+ * Make lane `lane` read as it does before the kernel acknowledges its attach: its lock-free slot
+ * reads answer nothing, so only a kernel call can tell whether a slot is open. Returns the restore.
  */
 function beforeAdmission(lane: Lane): () => void {
   const client = lane.fs.client;
   const read = client.readSlotStatus;
+  const awaiting = client.awaitingAttach;
   client.readSlotStatus = () => undefined;
+  client.awaitingAttach = () => true;
   return () => {
     client.readSlotStatus = read;
+    client.awaitingAttach = awaiting;
   };
 }
 

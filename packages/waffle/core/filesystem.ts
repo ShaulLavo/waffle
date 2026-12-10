@@ -491,8 +491,8 @@ export interface DescriptorControl {
     targetFd?: number,
   ): KernelBinding | number;
   /**
-   * Whether kernel slot `fd` is open, read without a kernel call; `undefined` when the lane cannot
-   * read its slot table yet (the kernel has not admitted it) and only a kernel call can tell.
+   * Whether kernel slot `fd` is open, read without a kernel call; `undefined` while the kernel has
+   * not yet acknowledged the lane's attach, when only a kernel call can tell.
    */
   slotOccupied(fd: number): boolean | undefined;
   /**

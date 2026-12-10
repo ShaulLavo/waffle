@@ -226,7 +226,8 @@ export function createVfsDescriptorControl(
       }),
     slotOccupied: (fd) => {
       const status = client.readSlotStatus(fd);
-      return status === undefined ? undefined : status !== SLOT_CLOSED;
+      if (status !== undefined) return status !== SLOT_CLOSED;
+      return client.awaitingAttach() ? undefined : false;
     },
     adoptSlot: (fd) =>
       slotCall((): AdoptedSlot => {

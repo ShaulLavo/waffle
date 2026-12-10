@@ -287,6 +287,16 @@ export class VfsGuestClient {
     }
   }
 
+  /**
+   * The owner is live but has not yet acknowledged this lane's attach, so the lane's slot table
+   * reads nothing; a request it sends waits for the acknowledgement.
+   */
+  awaitingAttach(): boolean {
+    if (atomicsLoad(this.pinCtrl, WORD_OWNER_EPOCH) !== this.ownerEpoch) return false;
+    if (atomicsLoad(this.pinCtrl, WORD_STATE) === LaneState.OWNER_LOST) return false;
+    return !this.isLaneAdmitted();
+  }
+
   /** Direct-plane pinning requires a live owner epoch and a nonzero matching attach acknowledgement. */
   private isLaneAdmitted(): boolean {
     if (atomicsLoad(this.pinCtrl, WORD_OWNER_EPOCH) !== this.ownerEpoch) return false;
