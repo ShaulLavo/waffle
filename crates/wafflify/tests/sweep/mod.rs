@@ -46,7 +46,9 @@
 
 pub mod fork_at_entry;
 
-use crate::oracle::{Comparison, MEMORY_EXPORT, Mismatch, Suspends, compare_with, reference};
+use crate::oracle::{
+    Comparison, FUEL_RETRIES_ALLOWED, MEMORY_EXPORT, Mismatch, Suspends, compare_with, reference,
+};
 use arbitrary::Unstructured;
 use std::collections::BTreeMap;
 use wafflify::abi;
@@ -116,7 +118,7 @@ pub trait Pass {
     /// The most times a faithful run of case `case`'s output may run again with more fuel
     /// before the sweep counts it as too slow.
     fn fuel_retries_allowed(&self, _case: u64) -> u32 {
-        1
+        FUEL_RETRIES_ALLOWED
     }
 }
 

@@ -189,14 +189,12 @@ pub struct Frame<'f> {
 /// Per node: its item index in its parent arm.
 fn positions(ir: &FunctionIr<'_>) -> Vec<u32> {
     let mut position = vec![0u32; ir.nodes.len()];
-    for node in &ir.nodes {
-        for arm in &node.arms {
-            for (index, item) in arm.items.iter().enumerate() {
-                if let Item::Node(child) = item {
-                    position[*child as usize] = index as u32;
-                }
-            }
-        }
+    let arms = ir.nodes.iter().flat_map(|node| &node.arms);
+    for (index, item) in arms.flat_map(|arm| arm.items.iter().enumerate()) {
+        let Item::Node(child) = item else {
+            continue;
+        };
+        position[*child as usize] = index as u32;
     }
     position
 }

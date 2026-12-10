@@ -821,8 +821,8 @@ fn a_prefix_needs_the_reference_logs() {
 }
 
 /// A transformed run that runs out of fuel short of a finished reference, because it takes
-/// more instructions for the same work, runs again with more fuel and matches when it finishes
-/// there. A run that spins gets no further with more fuel and keeps its mismatch.
+/// more instructions for the same work, runs again once with more fuel and matches when it
+/// finishes there. A run that spins gets no further with more fuel and keeps its mismatch.
 #[test]
 fn a_slower_run_that_runs_out_of_fuel_runs_again() {
     let engine = engine();
@@ -845,8 +845,16 @@ fn a_slower_run_that_runs_out_of_fuel_runs_again() {
         End::OutOfFuel,
         "the slower form must run out of fuel first"
     );
-    let comparison = compare(&engine, &slower.plain, &slower.instrumented, &expected);
-    assert_eq!(comparison.ok(), Some(Comparison::Matched { forks: 1 }));
+    let compared = compare_with(
+        &engine,
+        &slower.plain,
+        &slower.instrumented,
+        &expected,
+        Suspends::Captured,
+    )
+    .unwrap_or_else(|mismatch| panic!("{mismatch:?}"));
+    assert_eq!(compared.comparison, Comparison::Matched { forks: 1 });
+    assert_eq!(compared.fuel_retries, 1);
 
     let spins = format!("{SPIN} {logged}");
     let stuck = build(

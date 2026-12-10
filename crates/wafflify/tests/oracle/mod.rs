@@ -88,6 +88,9 @@ const SHORT_ROUNDS: u32 = 3;
 /// every run of a body passes the frame's values in and out of each one, so a hot loop can take
 /// many times the reference's instructions.
 pub const FUEL_FACTOR: u64 = 4;
+/// The most times a faithful run may run again with more fuel, unless every run of its bodies
+/// is outlined (see [`fuel_retries_allowed`]).
+pub const FUEL_RETRIES_ALLOWED: u32 = 1;
 
 /// FNV-1a's 64-bit offset basis and prime.
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
@@ -1315,12 +1318,13 @@ pub fn all_options() -> [wafflify::TransformOptions; 6] {
 /// run of a body (`outline_above` zero) makes each item a region whose call passes the frame's
 /// values in and out, so a hot loop can take tens of times the reference's instructions and use
 /// every round. Any other option set outlines only bodies over a threshold, in large regions, so
-/// a run that needs a second retry there is a slowdown the tests should show.
+/// a run that needs more than [`FUEL_RETRIES_ALLOWED`] retries there is a slowdown the tests
+/// should show.
 pub fn fuel_retries_allowed(options: &wafflify::TransformOptions) -> u32 {
     if options.outline_above == 0 {
         return SHORT_ROUNDS;
     }
-    1
+    FUEL_RETRIES_ALLOWED
 }
 
 /// Transforms `wasm` under every option set and checks both resume paths against the reference
