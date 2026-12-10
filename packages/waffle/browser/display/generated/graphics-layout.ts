@@ -16,3 +16,22 @@ export const gpuPayloadLayout = {
   reading: 2,
   consumed: 3,
 };
+export const gpuRecordLayout = {
+  commandHeaderBytes: 8,
+  completionHeaderBytes: 16,
+  flagsOffset: 2,
+  lengthOffset: 4,
+  handleBytes: 8,
+  tokenBytes: 8,
+  recordAlign: 8,
+  chunk: {
+    opcode: 4100,
+    more: 1,
+    final: 2,
+    logicalLengthOffset: 8,
+    offsetOffset: 12,
+    payloadLengthOffset: 16,
+    reservedOffset: 20,
+    payloadOffset: 24,
+  },
+} as const;

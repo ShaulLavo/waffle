@@ -43,6 +43,12 @@ export const OpenControl = Object.freeze({
   reason: 1,
 });
 export const OpenStatus = Object.freeze({ pending: 0, open: 1 });
+/** Byte length of `GraphicsOpen.control`. */
+export const OPEN_CONTROL_BYTES = 64;
+/** Live graphics connections any one owner admits; each holds two rings and a 1 MiB payload arena. */
+export const GPU_CONNECTION_LIMIT = 8;
+/** Surfaces the page display and the GPU service each track; bounds their per-surface state. */
+export const GPU_SURFACE_LIMIT = 16;
 
 /** Int32 cells of a surface's published info; `version` is a seqlock (odd while writing). */
 export const SurfaceInfoCell = Object.freeze({
@@ -72,6 +78,8 @@ export const GPU_ERRNO = Object.freeze({
   invalid: -28,
 });
 
+/** Bytes before a record ring's data; the page owner sizes ring backings from it. */
+export const RECORD_RING_HEADER_BYTES = 64;
 /** Int32 cell indexes of a record ring header that the page owner must also write. */
 export const RING_PUBLICATION_WORD = 0;
 export const RING_WAKE_CELL = 4;

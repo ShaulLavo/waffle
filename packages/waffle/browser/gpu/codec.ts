@@ -1,4 +1,5 @@
 import { gpuStream } from "./generated/tables.js";
+import { gpuRecordLayout } from "../display/generated/graphics-layout.js";
 import type { CallLayout, Field, WireTables } from "../../tooling/gpu-stream-model.js";
 import { GpuOptionalBool, GpuWireType } from "./wire-names.js";
 import {
@@ -58,12 +59,18 @@ export function recordHeader(
   bytes: Uint8Array,
   offset = 0,
 ): { opcode: number; flags: number; length: number } {
-  checkedSpan(bytes.byteLength, offset, 8);
-  const view = new DataView(bytes.buffer, bytes.byteOffset + offset, 8);
-  const length = view.getUint32(4, true);
-  if (length < 8 || length % 8 !== 0) throw new GpuProtocolError("Invalid record length");
+  const { commandHeaderBytes, recordAlign } = gpuRecordLayout;
+  checkedSpan(bytes.byteLength, offset, commandHeaderBytes);
+  const view = new DataView(bytes.buffer, bytes.byteOffset + offset, commandHeaderBytes);
+  const length = view.getUint32(gpuRecordLayout.lengthOffset, true);
+  if (length < commandHeaderBytes || length % recordAlign !== 0)
+    throw new GpuProtocolError("Invalid record length");
   checkedSpan(bytes.byteLength, offset, length);
-  return { opcode: view.getUint16(0, true), flags: view.getUint16(2, true), length };
+  return {
+    opcode: view.getUint16(0, true),
+    flags: view.getUint16(gpuRecordLayout.flagsOffset, true),
+    length,
+  };
 }
 
 /** Views stay inside a trusted service task. Never pass these through guest-realm code. */
@@ -234,7 +241,7 @@ export function decodeCall(bytes: Uint8Array): DecodedCall {
     throw new GpuProtocolError("Invalid command framing");
   const layout = callsByOpcode.get(header.opcode);
   if (!layout) throw new GpuProtocolError("Unknown selected opcode");
-  const reader = new WireReader(bytes, 8);
+  const reader = new WireReader(bytes, gpuRecordLayout.commandHeaderBytes);
   const fields = reader.fields(layout.fields);
   reader.finish();
   return { layout, fields };
@@ -254,10 +261,9 @@ export function completionBytes(
   const fields = layout.fields.map((field) =>
     prepareCompletionField(field, value[field.name], limit),
   );
-  const length =
-    Math.ceil(
-      (16 + fields.reduce<number>((sum, field) => sum + completionFieldLength(field), 0)) / 8,
-    ) * 8;
+  const { completionHeaderBytes, recordAlign } = gpuRecordLayout;
+  const body = fields.reduce<number>((sum, field) => sum + completionFieldLength(field), 0);
+  const length = Math.ceil((completionHeaderBytes + body) / recordAlign) * recordAlign;
   if (length > limit) throw new GpuResourceError("GPU completion exceeds capacity");
   const writer = new CompletionWriter(length);
   writer.u32(layout.kind);
@@ -286,7 +292,7 @@ function prepareCompletionField(
 function completionFieldLength(field: CompletionField): number {
   if (typeof field === "number") return 4;
   if (field instanceof Uint8Array) return 4 + Math.ceil(field.byteLength / 4) * 4;
-  return 8;
+  return gpuRecordLayout.handleBytes;
 }
 class CompletionWriter {
   readonly bytes: Uint8Array;

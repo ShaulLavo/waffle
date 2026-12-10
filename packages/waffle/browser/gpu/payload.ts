@@ -17,8 +17,13 @@ import {
 } from "../../proc/intrinsics.js";
 import { gpuPayloadLayout as layout } from "../display/generated/graphics-layout.js";
 import { GPU_ERRNO, GPU_TERMINAL, type Handle } from "./protocol.js";
+import { EBADF, ENOBUFS } from "../../core/control/errno.js";
 
 const integer = Number.isInteger;
+/** i64 word index where directory slot `index` starts; its first word is the slot state. */
+function slotWord(index: number): number {
+  return (index * layout.slotBytes) / BigInt64ArrayConstructor.BYTES_PER_ELEMENT;
+}
 
 /** Shared directory reads are untrusted. The allocator keeps its own occupied ranges. */
 export class PayloadDirectory {
@@ -33,7 +38,7 @@ export class PayloadDirectory {
     this.#words = new BigInt64ArrayConstructor(
       backing,
       layout.directoryOffset,
-      (layout.slots * layout.slotBytes) / 8,
+      slotWord(layout.slots),
     );
     this.#view = new DataViewConstructor(backing);
     this.#terminal = new Int32ArrayConstructor(backing, layout.terminalOffset, 1);
@@ -42,7 +47,7 @@ export class PayloadDirectory {
     atomicsStore(this.#terminal, 0, reason);
   }
   state(index: number): bigint {
-    return atomicsLoad(this.#words, (index * layout.slotBytes) / 8);
+    return atomicsLoad(this.#words, slotWord(index));
   }
   consumed(index: number, generation: number): boolean {
     return this.state(index) === pair(generation, layout.consumed);
@@ -51,7 +56,7 @@ export class PayloadDirectory {
     const descriptor = layout.directoryOffset + index * layout.slotBytes;
     dataViewSetUint32(this.#view, descriptor + layout.offsetOffset, offset, true);
     dataViewSetUint32(this.#view, descriptor + layout.lengthOffset, length, true);
-    atomicsStore(this.#words, (index * layout.slotBytes) / 8, pair(generation, layout.ready));
+    atomicsStore(this.#words, slotWord(index), pair(generation, layout.ready));
   }
   span(offset: number, length: number): Uint8Array {
     return new Uint8ArrayConstructor(this.#backing, offset, length);
@@ -72,10 +77,10 @@ export class PayloadDirectory {
       handle.generation < 1 ||
       handle.generation > 0xffffffff
     )
-      return -8;
+      return -EBADF;
     const index = handle.id - 1;
     const ready = pair(handle.generation, layout.ready);
-    if (this.state(index) !== ready) return -8;
+    if (this.state(index) !== ready) return -EBADF;
     const descriptor = layout.directoryOffset + index * layout.slotBytes;
     const offset = dataViewGetUint32(this.#view, descriptor + layout.offsetOffset, true);
     const length = dataViewGetUint32(this.#view, descriptor + layout.lengthOffset, true);
@@ -84,14 +89,14 @@ export class PayloadDirectory {
       offset > layout.byteLength ||
       length > layout.byteLength - offset
     )
-      return -8;
-    if (typedArrayLength(destination) < length) return -42;
-    const word = (index * layout.slotBytes) / 8;
+      return -EBADF;
+    if (typedArrayLength(destination) < length) return -ENOBUFS;
+    const word = slotWord(index);
     if (
       atomicsCompareExchange(this.#words, word, ready, pair(handle.generation, layout.reading)) !==
       ready
     )
-      return -8;
+      return -EBADF;
     // This authoritative load admits the synchronous copy, even if terminal wins just afterward.
     const selected = terminal();
     if (selected) return terminalErrno(selected);
