@@ -4,6 +4,7 @@ nofollow dirlink WRONLY ELOOP
 nofollow dirlink WR|CREAT ELOOP
 nofollow dirlink WR|CREAT|EXCL EEXIST
 nofollow dirlink WR|TRUNC ELOOP
+nofollow dirlink RDONLY|TRUNC ELOOP
 nofollow dirlink CREAT|DIRECTORY EINVAL
 nofollow dirlink/ RDONLY ok
 nofollow dirlink/ DIRECTORY ok
@@ -11,6 +12,7 @@ nofollow dirlink/ WRONLY EISDIR
 nofollow dirlink/ WR|CREAT EISDIR
 nofollow dirlink/ WR|CREAT|EXCL EISDIR
 nofollow dirlink/ WR|TRUNC EISDIR
+nofollow dirlink/ RDONLY|TRUNC EISDIR
 nofollow dirlink/ CREAT|DIRECTORY EINVAL
 nofollow filelink RDONLY ELOOP
 nofollow filelink DIRECTORY ENOTDIR
@@ -18,6 +20,7 @@ nofollow filelink WRONLY ELOOP
 nofollow filelink WR|CREAT ELOOP
 nofollow filelink WR|CREAT|EXCL EEXIST
 nofollow filelink WR|TRUNC ELOOP
+nofollow filelink RDONLY|TRUNC ELOOP
 nofollow filelink CREAT|DIRECTORY EINVAL
 nofollow filelink/ RDONLY ENOTDIR
 nofollow filelink/ DIRECTORY ENOTDIR
@@ -25,6 +28,7 @@ nofollow filelink/ WRONLY ENOTDIR
 nofollow filelink/ WR|CREAT EISDIR
 nofollow filelink/ WR|CREAT|EXCL EISDIR
 nofollow filelink/ WR|TRUNC ENOTDIR
+nofollow filelink/ RDONLY|TRUNC ENOTDIR
 nofollow filelink/ CREAT|DIRECTORY EINVAL
 nofollow dangling RDONLY ELOOP
 nofollow dangling DIRECTORY ENOTDIR
@@ -32,6 +36,7 @@ nofollow dangling WRONLY ELOOP
 nofollow dangling WR|CREAT ELOOP
 nofollow dangling WR|CREAT|EXCL EEXIST
 nofollow dangling WR|TRUNC ELOOP
+nofollow dangling RDONLY|TRUNC ELOOP
 nofollow dangling CREAT|DIRECTORY EINVAL
 nofollow dangling/ RDONLY ENOENT
 nofollow dangling/ DIRECTORY ENOENT
@@ -39,6 +44,7 @@ nofollow dangling/ WRONLY ENOENT
 nofollow dangling/ WR|CREAT EISDIR
 nofollow dangling/ WR|CREAT|EXCL EISDIR
 nofollow dangling/ WR|TRUNC ENOENT
+nofollow dangling/ RDONLY|TRUNC ENOENT
 nofollow dangling/ CREAT|DIRECTORY EINVAL
 nofollow /dev/fd/3 RDONLY ELOOP
 nofollow /dev/fd/3 DIRECTORY ENOTDIR
@@ -46,6 +52,7 @@ nofollow /dev/fd/3 WRONLY ELOOP
 nofollow /dev/fd/3 WR|CREAT ELOOP
 nofollow /dev/fd/3 WR|CREAT|EXCL EEXIST
 nofollow /dev/fd/3 WR|TRUNC ELOOP
+nofollow /dev/fd/3 RDONLY|TRUNC ELOOP
 nofollow /dev/fd/3 CREAT|DIRECTORY EINVAL
 nofollow /dev/fd/3/ RDONLY ok
 nofollow /dev/fd/3/ DIRECTORY ok
@@ -53,6 +60,7 @@ nofollow /dev/fd/3/ WRONLY EISDIR
 nofollow /dev/fd/3/ WR|CREAT EISDIR
 nofollow /dev/fd/3/ WR|CREAT|EXCL EISDIR
 nofollow /dev/fd/3/ WR|TRUNC EISDIR
+nofollow /dev/fd/3/ RDONLY|TRUNC EISDIR
 nofollow /dev/fd/3/ CREAT|DIRECTORY EINVAL
 nofollow /dev/fd/4 RDONLY ELOOP
 nofollow /dev/fd/4 DIRECTORY ENOTDIR
@@ -60,6 +68,7 @@ nofollow /dev/fd/4 WRONLY ELOOP
 nofollow /dev/fd/4 WR|CREAT ELOOP
 nofollow /dev/fd/4 WR|CREAT|EXCL EEXIST
 nofollow /dev/fd/4 WR|TRUNC ELOOP
+nofollow /dev/fd/4 RDONLY|TRUNC ELOOP
 nofollow /dev/fd/4 CREAT|DIRECTORY EINVAL
 nofollow /dev/fd/4/ RDONLY ENOTDIR
 nofollow /dev/fd/4/ DIRECTORY ENOTDIR
@@ -67,6 +76,7 @@ nofollow /dev/fd/4/ WRONLY ENOTDIR
 nofollow /dev/fd/4/ WR|CREAT EISDIR
 nofollow /dev/fd/4/ WR|CREAT|EXCL EISDIR
 nofollow /dev/fd/4/ WR|TRUNC ENOTDIR
+nofollow /dev/fd/4/ RDONLY|TRUNC ENOTDIR
 nofollow /dev/fd/4/ CREAT|DIRECTORY EINVAL
 nofollow /proc/self/fd/3 RDONLY ELOOP
 nofollow /proc/self/fd/3 DIRECTORY ENOTDIR
@@ -74,6 +84,7 @@ nofollow /proc/self/fd/3 WRONLY ELOOP
 nofollow /proc/self/fd/3 WR|CREAT ELOOP
 nofollow /proc/self/fd/3 WR|CREAT|EXCL EEXIST
 nofollow /proc/self/fd/3 WR|TRUNC ELOOP
+nofollow /proc/self/fd/3 RDONLY|TRUNC ELOOP
 nofollow /proc/self/fd/3 CREAT|DIRECTORY EINVAL
 nofollow /proc/self/fd/3/ RDONLY ok
 nofollow /proc/self/fd/3/ DIRECTORY ok
@@ -81,6 +92,7 @@ nofollow /proc/self/fd/3/ WRONLY EISDIR
 nofollow /proc/self/fd/3/ WR|CREAT EISDIR
 nofollow /proc/self/fd/3/ WR|CREAT|EXCL EISDIR
 nofollow /proc/self/fd/3/ WR|TRUNC EISDIR
+nofollow /proc/self/fd/3/ RDONLY|TRUNC EISDIR
 nofollow /proc/self/fd/3/ CREAT|DIRECTORY EINVAL
 follow dirlink RDONLY ok
 follow dirlink DIRECTORY ok
@@ -88,6 +100,7 @@ follow dirlink WRONLY EISDIR
 follow dirlink WR|CREAT EISDIR
 follow dirlink WR|CREAT|EXCL EEXIST
 follow dirlink WR|TRUNC EISDIR
+follow dirlink RDONLY|TRUNC EISDIR
 follow dirlink CREAT|DIRECTORY EINVAL
 follow dirlink/ RDONLY ok
 follow dirlink/ DIRECTORY ok
@@ -95,6 +108,7 @@ follow dirlink/ WRONLY EISDIR
 follow dirlink/ WR|CREAT EISDIR
 follow dirlink/ WR|CREAT|EXCL EISDIR
 follow dirlink/ WR|TRUNC EISDIR
+follow dirlink/ RDONLY|TRUNC EISDIR
 follow dirlink/ CREAT|DIRECTORY EINVAL
 follow filelink RDONLY ok
 follow filelink DIRECTORY ENOTDIR
@@ -102,6 +116,7 @@ follow filelink WRONLY ok
 follow filelink WR|CREAT ok
 follow filelink WR|CREAT|EXCL EEXIST
 follow filelink WR|TRUNC ok
+follow filelink RDONLY|TRUNC ok
 follow filelink CREAT|DIRECTORY EINVAL
 follow filelink/ RDONLY ENOTDIR
 follow filelink/ DIRECTORY ENOTDIR
@@ -109,20 +124,23 @@ follow filelink/ WRONLY ENOTDIR
 follow filelink/ WR|CREAT EISDIR
 follow filelink/ WR|CREAT|EXCL EISDIR
 follow filelink/ WR|TRUNC ENOTDIR
+follow filelink/ RDONLY|TRUNC ENOTDIR
 follow filelink/ CREAT|DIRECTORY EINVAL
 follow dangling RDONLY ENOENT
 follow dangling DIRECTORY ENOENT
 follow dangling WRONLY ENOENT
 follow dangling WR|CREAT ok
 follow dangling WR|CREAT|EXCL EEXIST
-follow dangling WR|TRUNC ok
+follow dangling WR|TRUNC ENOENT
+follow dangling RDONLY|TRUNC ENOENT
 follow dangling CREAT|DIRECTORY EINVAL
-follow dangling/ RDONLY ENOTDIR
-follow dangling/ DIRECTORY ENOTDIR
-follow dangling/ WRONLY ENOTDIR
+follow dangling/ RDONLY ENOENT
+follow dangling/ DIRECTORY ENOENT
+follow dangling/ WRONLY ENOENT
 follow dangling/ WR|CREAT EISDIR
 follow dangling/ WR|CREAT|EXCL EISDIR
-follow dangling/ WR|TRUNC ENOTDIR
+follow dangling/ WR|TRUNC ENOENT
+follow dangling/ RDONLY|TRUNC ENOENT
 follow dangling/ CREAT|DIRECTORY EINVAL
 follow /dev/fd/3 RDONLY ok
 follow /dev/fd/3 DIRECTORY ok
@@ -130,6 +148,7 @@ follow /dev/fd/3 WRONLY EISDIR
 follow /dev/fd/3 WR|CREAT EISDIR
 follow /dev/fd/3 WR|CREAT|EXCL EEXIST
 follow /dev/fd/3 WR|TRUNC EISDIR
+follow /dev/fd/3 RDONLY|TRUNC EISDIR
 follow /dev/fd/3 CREAT|DIRECTORY EINVAL
 follow /dev/fd/3/ RDONLY ok
 follow /dev/fd/3/ DIRECTORY ok
@@ -137,6 +156,7 @@ follow /dev/fd/3/ WRONLY EISDIR
 follow /dev/fd/3/ WR|CREAT EISDIR
 follow /dev/fd/3/ WR|CREAT|EXCL EISDIR
 follow /dev/fd/3/ WR|TRUNC EISDIR
+follow /dev/fd/3/ RDONLY|TRUNC EISDIR
 follow /dev/fd/3/ CREAT|DIRECTORY EINVAL
 follow /dev/fd/4 RDONLY ok
 follow /dev/fd/4 DIRECTORY ENOTDIR
@@ -144,6 +164,7 @@ follow /dev/fd/4 WRONLY ok
 follow /dev/fd/4 WR|CREAT ok
 follow /dev/fd/4 WR|CREAT|EXCL EEXIST
 follow /dev/fd/4 WR|TRUNC ok
+follow /dev/fd/4 RDONLY|TRUNC ok
 follow /dev/fd/4 CREAT|DIRECTORY EINVAL
 follow /dev/fd/4/ RDONLY ENOTDIR
 follow /dev/fd/4/ DIRECTORY ENOTDIR
@@ -151,6 +172,7 @@ follow /dev/fd/4/ WRONLY ENOTDIR
 follow /dev/fd/4/ WR|CREAT EISDIR
 follow /dev/fd/4/ WR|CREAT|EXCL EISDIR
 follow /dev/fd/4/ WR|TRUNC ENOTDIR
+follow /dev/fd/4/ RDONLY|TRUNC ENOTDIR
 follow /dev/fd/4/ CREAT|DIRECTORY EINVAL
 follow /proc/self/fd/3 RDONLY ok
 follow /proc/self/fd/3 DIRECTORY ok
@@ -158,6 +180,7 @@ follow /proc/self/fd/3 WRONLY EISDIR
 follow /proc/self/fd/3 WR|CREAT EISDIR
 follow /proc/self/fd/3 WR|CREAT|EXCL EEXIST
 follow /proc/self/fd/3 WR|TRUNC EISDIR
+follow /proc/self/fd/3 RDONLY|TRUNC EISDIR
 follow /proc/self/fd/3 CREAT|DIRECTORY EINVAL
 follow /proc/self/fd/3/ RDONLY ok
 follow /proc/self/fd/3/ DIRECTORY ok
@@ -165,4 +188,5 @@ follow /proc/self/fd/3/ WRONLY EISDIR
 follow /proc/self/fd/3/ WR|CREAT EISDIR
 follow /proc/self/fd/3/ WR|CREAT|EXCL EISDIR
 follow /proc/self/fd/3/ WR|TRUNC EISDIR
+follow /proc/self/fd/3/ RDONLY|TRUNC EISDIR
 follow /proc/self/fd/3/ CREAT|DIRECTORY EINVAL

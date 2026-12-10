@@ -3,6 +3,8 @@ import { join } from "node:path";
 
 // The opens staged-open-matrix.c makes, in the order it prints them. Built natively it prints
 // Linux's answers, staged-open-matrix.expected; path_open and spawn open actions must match them.
+// Each row starts from the same tree: a harness removes the file an O_CREAT through `dangling`
+// makes after every row.
 
 const NAMES = ["dirlink", "filelink", "dangling", "/dev/fd/3", "/dev/fd/4", "/proc/self/fd/3"];
 
@@ -14,6 +16,7 @@ export const MatrixSet = {
   WR_CREAT: "WR|CREAT",
   WR_CREAT_EXCL: "WR|CREAT|EXCL",
   WR_TRUNC: "WR|TRUNC",
+  RDONLY_TRUNC: "RDONLY|TRUNC",
   CREAT_DIRECTORY: "CREAT|DIRECTORY",
 } as const;
 export type MatrixSet = (typeof MatrixSet)[keyof typeof MatrixSet];

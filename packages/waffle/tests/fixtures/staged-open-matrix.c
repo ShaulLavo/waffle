@@ -6,7 +6,6 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
-#include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -23,10 +22,12 @@ static const struct {
     {"WR|CREAT", O_WRONLY | O_CREAT},
     {"WR|CREAT|EXCL", O_WRONLY | O_CREAT | O_EXCL},
     {"WR|TRUNC", O_WRONLY | O_TRUNC},
+    {"RDONLY|TRUNC", O_RDONLY | O_TRUNC},
     {"CREAT|DIRECTORY", O_RDONLY | O_CREAT | O_DIRECTORY},
 };
 
 static const char *error_name(int error) {
+  static char unnamed[16];
   switch (error) {
   case 0:
     return "ok";
@@ -42,8 +43,12 @@ static const char *error_name(int error) {
     return "EISDIR";
   case ELOOP:
     return "ELOOP";
+  case EACCES:
+    return "EACCES";
   default:
-    return strerror(error);
+    // One word, so the line keeps its four columns.
+    snprintf(unnamed, sizeof unnamed, "E%d", error);
+    return unnamed;
   }
 }
 
@@ -72,7 +77,9 @@ static void print_name(int follow, const char *name) {
       int fd = open(path, sets[set].flags | (follow ? 0 : O_NOFOLLOW), 0644);
       int error = fd >= 0 ? 0 : errno;
       if (fd >= 0) close(fd);
-      // O_TRUNC may have emptied the file; later rows see it as it started.
+      // Every row starts from the same tree: an O_CREAT through `dangling` made `missing`, and
+      // O_TRUNC may have emptied the file.
+      unlink("missing");
       if (ftruncate(4, 5) != 0) return;
       printf("%s %s %s %s\n", follow ? "follow" : "nofollow", path, sets[set].label,
              error_name(error));

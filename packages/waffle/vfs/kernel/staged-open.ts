@@ -32,7 +32,12 @@ import type { PinWordRegistry } from "./slot-table.js";
 import { socketKernelRightsToWasiMask, socketWasiRightsToKernelMask } from "./socket-rights.js";
 import { NodeKinds } from "../../core/node-kinds.js";
 import { OpenAccess } from "../../core/open-access.js";
-import { unfollowedLinkErrno } from "../../core/control/unfollowed-link.js";
+import {
+  descriptorNameErrno,
+  refusesDirectoryOpen,
+  slashedCreateErrno,
+  unfollowedLinkErrno,
+} from "../../core/control/open-rules.js";
 import { SyntheticName, SyntheticKind, stdioFdForName } from "../../core/synthetic-names.js";
 import {
   servedSyntheticFile,
@@ -336,28 +341,23 @@ class StagedNamespaceWalker {
     throw new VfsErrnoError(errno, "Final symbolic link not followed");
   }
 
-  /**
-   * As Linux's `open_last_lookups`, O_CREAT of a name ending in '/' creates and follows nothing:
-   * once the parents resolve it is EISDIR, except that `.` or `..` under O_EXCL is EEXIST.
-   */
+  /** O_CREAT of a name ending in '/' creates and follows nothing; see {@link slashedCreateErrno}. */
   private refuseSlashedCreate(part: string): never {
     const dots = part === "." || part === "..";
-    if (dots && this.finalLink === "exclusive-create") {
-      throw new VfsErrnoError(Errno.EEXIST, "File already exists");
-    }
-    throw new VfsErrnoError(Errno.EISDIR, "O_CREAT of a name ending in '/'");
+    const errno = slashedCreateErrno(dots, this.finalLink === "exclusive-create", Errno);
+    throw new VfsErrnoError(errno, "O_CREAT of a name ending in '/'");
   }
 
   private async enterFdAlias(guestFd: number): Promise<WalkOutcome | typeof WalkStep.CONSUMED> {
     const spec = this.ctx.guestFds.get(guestFd);
     if (!spec) throw new VfsErrnoError(Errno.ENOENT, `Descriptor ${guestFd} is not open`);
     if (this.isFinal()) {
-      // On Linux the name is a symbolic link: O_EXCL finds it, and an open that does not follow it
-      // finds the link.
-      if (this.finalLink === "exclusive-create") {
-        throw new VfsErrnoError(Errno.EEXIST, "File already exists");
-      }
-      if (this.finalLink === "nofollow" && !this.hasTrailingSlash()) this.refuseUnfollowedLink();
+      const exclusive = this.finalLink === "exclusive-create";
+      // A trailing slash follows the name even under O_NOFOLLOW.
+      const follow = this.finalLink === "follow" || this.hasTrailingSlash();
+      const intent = { create: this.create, exclusive, directory: this.directory };
+      const errno = descriptorNameErrno(intent, follow, Errno);
+      if (errno !== undefined) throw new VfsErrnoError(errno, "Descriptor name is a link");
       return { kind: "fd-alias", guestFd, trailingSlash: this.hasTrailingSlash() };
     }
     if ((spec.flags & StageGuestFdFlag.IS_VFS) === 0) {
@@ -794,10 +794,14 @@ async function reopenStagedFdAlias(
   const sourceFile = entry.ofd.resource.file;
   const stat = await sourceFile.stat();
   if (stat.kind === NodeKinds.DIRECTORY) {
-    // As Linux's do_open and may_open, and path_open: O_CREAT, O_TRUNC or write access is EISDIR.
-    const wantsWrite =
+    const write =
       action.options.access === OpenAccess.WRITE || action.options.access === OpenAccess.READWRITE;
-    if (action.options.create || action.options.truncate || wantsWrite) {
+    const intent = {
+      create: action.options.create === true,
+      truncate: action.options.truncate === true,
+      write,
+    };
+    if (refusesDirectoryOpen(intent)) {
       throw new VfsErrnoError(Errno.EISDIR, "Cannot create, truncate or write a directory");
     }
     const rights = intersectNonFileOrThrow(spec, action, RIGHT_FD_WRITE);

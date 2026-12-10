@@ -1,5 +1,6 @@
 import { isDot, isDotDot, joinPathComponents, parseBytePath, validateEntryName } from "./bytes.js";
 import { Errno, VfsErrnoError, isVfsErrnoError } from "./errno.js";
+import { refusesDirectoryOpen } from "../core/control/open-rules.js";
 import type { SharedOfdState, VfsOpenFile } from "./ofd.js";
 import {
   ACCESS_EXEC,
@@ -712,10 +713,12 @@ export function validateOpenTarget(params: {
   ) {
     throw new VfsErrnoError(Errno.ENOTDIR, "O_DIRECTORY requires a directory target");
   }
-  if (
-    params.inode.kind === NodeKinds.DIRECTORY &&
-    (wantsWrite || params.options.truncate || params.options.create)
-  ) {
+  const intent = {
+    create: params.options.create === true,
+    truncate: params.options.truncate === true,
+    write: wantsWrite,
+  };
+  if (params.inode.kind === NodeKinds.DIRECTORY && refusesDirectoryOpen(intent)) {
     throw new VfsErrnoError(Errno.EISDIR, "Cannot open directory with write, truncate, or create");
   }
   if (params.createdNow) return;

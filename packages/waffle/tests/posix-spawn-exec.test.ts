@@ -11,7 +11,7 @@ import {
 } from "./fixtures/staged-open-matrix.js";
 import { ExecStaging } from "../browser/process-broker/exec-staging.js";
 import { createRuntimeTerminalCodec } from "../browser/runtime-terminals.js";
-import { EACCES, EIO, ENOTCAPABLE } from "../core/control/errno.js";
+import { EACCES, EEXIST, EIO, ENOTCAPABLE } from "../core/control/errno.js";
 import { wasiErrnoName } from "../core/control/errno-names.js";
 import { DescriptorTable, OpenDescription, type Stream } from "../core/descriptors.js";
 import { FDFLAG_NONBLOCK } from "../core/fd-flags.js";
@@ -2443,6 +2443,56 @@ describe("S1c Round 2 review coverage (exact cwd, long reply rollback, preopen c
         ]),
       );
       expect(missingStdout).toBe(-44);
+
+      // As `echo x > /dev/stdout` on Linux: O_CREAT | O_TRUNC on a pipe's name opens the pipe, and
+      // O_EXCL finds the name. A name for a virtual descriptor (`/dev/null`) answers the same.
+      const stdoutOpen = (options: OpenOptions) =>
+        stdoutPipeSpawn([
+          {
+            kind: "open",
+            targetFd: 6,
+            path: "/dev/stdout",
+            options,
+            cloexec: false,
+            nonBlock: false,
+          },
+        ]);
+      const createdStdout = await h.submitSpawn(
+        stdoutOpen({ access: "write", create: true, truncate: true }),
+      );
+      expect(createdStdout).toBeGreaterThan(0);
+      const created = h.payloads.at(-1)!;
+      const createdBinding = created.transport.bindings.find((b) => b.fd === 6)!;
+      const createdResources = created.transport.resources as CommittedResource[];
+      expect(createdResources[createdBinding.reference]!.kind).toBe("pipe");
+      expect(
+        await h.submitSpawn(stdoutOpen({ access: "write", create: true, exclusive: true })),
+      ).toBe(-EEXIST);
+      const nullAlias = (options: OpenOptions) =>
+        stdoutPipeSpawn([
+          {
+            kind: "open",
+            targetFd: 7,
+            path: "/dev/null",
+            options: { access: "write" },
+            cloexec: false,
+            nonBlock: false,
+          },
+          {
+            kind: "open",
+            targetFd: 8,
+            path: "/dev/fd/7",
+            options,
+            cloexec: false,
+            nonBlock: false,
+          },
+        ]);
+      expect(
+        await h.submitSpawn(nullAlias({ access: "write", create: true, truncate: true })),
+      ).toBeGreaterThan(0);
+      expect(
+        await h.submitSpawn(nullAlias({ access: "write", create: true, exclusive: true })),
+      ).toBe(-EEXIST);
       pipeWrite.close();
       pipeRead.close();
 
@@ -2709,7 +2759,16 @@ describe("S1c Round 2 review coverage (exact cwd, long reply rollback, preopen c
         [MatrixSet.WR_CREAT]: { access: "write", create: true },
         [MatrixSet.WR_CREAT_EXCL]: { access: "write", create: true, exclusive: true },
         [MatrixSet.WR_TRUNC]: { access: "write", truncate: true },
+        [MatrixSet.RDONLY_TRUNC]: { access: "read", truncate: true },
         [MatrixSet.CREAT_DIRECTORY]: { access: "read", create: true, directory: true },
+      };
+      // An O_CREAT through `dangling` makes `/missing`; each row starts without it.
+      const removeMissing = async () => {
+        const made = await h.parentVfs.stat("/missing", false).then(
+          () => true,
+          () => false,
+        );
+        if (made) await h.parentVfs.unlink("/missing");
       };
       const spawnOpen = (path: string, options: OpenOptions) =>
         h.submitSpawn(
@@ -2738,6 +2797,7 @@ describe("S1c Round 2 review coverage (exact cwd, long reply rollback, preopen c
         const result = await spawnOpen(row.path, { ...options[row.set], noFollow: !row.follow });
         const outcome = result > 0 ? "ok" : (wasiErrnoName(-result) ?? String(result));
         lines.push(matrixLine(row, outcome));
+        await removeMissing();
       }
       expect(lines).toEqual(matrixExpected());
     } finally {

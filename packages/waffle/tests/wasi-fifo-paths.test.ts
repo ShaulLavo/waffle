@@ -410,11 +410,14 @@ test("path_open of final links and descriptor names answers as Linux's open does
     [MatrixSet.WR_CREAT]: O_WRITE | O_CREAT,
     [MatrixSet.WR_CREAT_EXCL]: O_WRITE | O_CREAT | O_EXCL,
     [MatrixSet.WR_TRUNC]: O_WRITE | O_TRUNC,
+    [MatrixSet.RDONLY_TRUNC]: O_TRUNC,
     [MatrixSet.CREAT_DIRECTORY]: O_CREAT | O_DIRECTORY,
   };
   const lines = matrixRows().map((row) => {
     const name = row.path.replace(/^\//, "");
     const errno = g.openMode(name, oflags[row.set], row.follow ? FOLLOW : NOFOLLOW);
+    // An O_CREAT through `dangling` makes its target, `/nowhere` here; each row starts without it.
+    g.fs.remove("/nowhere");
     return matrixLine(row, errno === SUCCESS ? "ok" : (wasiErrnoName(errno) ?? String(errno)));
   });
   expect(lines).toEqual(matrixExpected());
