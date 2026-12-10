@@ -19,10 +19,16 @@ import {
   NetworkOwnerFailure,
   type BufferNetworkModule as NetworkModule,
 } from "./buffer-module.js";
-import { acceptedAddress, moduleAddress as address, tcpAddress } from "./address.js";
+import {
+  acceptedAddress,
+  loopbackAddress,
+  moduleAddress as address,
+  tcpAddress,
+} from "./address.js";
 import { ECONNREFUSED, EADDRINUSE, ENOBUFS } from "./unix-status.js";
 import { EINVAL, ENETDOWN } from "../../core/control/errno.js";
 import { DatagramPort, type DatagramReceiver } from "./datagram-port.js";
+import type { NetworkEgress } from "./outbound.js";
 
 export { TCP_IN_USE, TCP_REFUSED, TCP_PIPE, TCP_INVALID, TCP_RESET };
 /** Shared pre-allocation backlog exhaustion sentinel (distinct from TCP_REFUSED / ECONNREFUSED). */
@@ -50,7 +56,13 @@ export interface TcpListener {
   backlogLimit?: number;
   /** When true on a wildcard IPv6 bind (`::`), IPv4 connects are refused before `net_connect`. */
   v6only?: boolean;
-  accept(peer: PeerAddr, local: PeerAddr, socket: LoopbackSocket): void;
+  /** `egress` is the record of the process whose `connect` made the connection, if any. */
+  accept(
+    peer: PeerAddr,
+    local: PeerAddr,
+    socket: LoopbackSocket,
+    egress: NetworkEgress | undefined,
+  ): void;
 }
 type ListenerBinding = TcpListener & { generation?: number };
 /** Backend node identity of a socket, scoped by the root of the path scope and mount key. */
@@ -114,6 +126,27 @@ export interface PathListener {
   /** Subscribe to backlog space or listener close notifications (returns unsubscribe callback). */
   waitForBacklogSpace?(wake: (outcome: BacklogWake) => void): () => void;
 }
+/** The kernel DNS forwarder's port on 127.0.0.1, reserved for UDP and TCP at creation. */
+export const DNS_PORT = 53;
+const DNS_HOST = { address: "127.0.0.1", family: IpFamily.V4 } as const;
+
+/**
+ * The forwarder behind the reserved DNS port. The first socket lane installs it; until then a
+ * datagram to the port is dropped and a connection to it closed.
+ */
+export interface DnsService {
+  /** One datagram from `binding`, sent by a process holding `egress`. */
+  datagram(
+    source: PeerAddr,
+    bytes: Uint8Array,
+    binding: DatagramPort,
+    egress: NetworkEgress | undefined,
+  ): void;
+  /** One connection, made by a process holding `egress`. */
+  accept(socket: LoopbackSocket, egress: NetworkEgress | undefined): void;
+  dispose(): void;
+}
+
 /** Runtime-wide caps shared by pathname and abstract sockets. Unaccepted connections count as
  * pairs. */
 const PATH_LISTENERS = 128;
@@ -257,7 +290,9 @@ export class NetNamespace {
   static async create(assertActive: () => void = () => {}): Promise<NetNamespace> {
     const compiled = await (compilation ??= loadBufferNetworkModule());
     assertActive();
-    return new NetNamespace(compiled.create());
+    const namespace = new NetNamespace(compiled.create());
+    namespace.reserveDns();
+    return namespace;
   }
 
   private constructor(private readonly module: NetworkModule) {}
@@ -281,6 +316,8 @@ export class NetNamespace {
     if (this.failure) return;
     this.failure = failure;
     this.clearListeners();
+    this.serviceListeners.clear();
+    this.dns?.dispose();
     this.bindings.clear();
     this.abstract.clear();
     const sinks = Array.from(this.sockets, (socket) => socket.fail());
@@ -308,6 +345,46 @@ export class NetNamespace {
     }
   };
   private listeners = new Map<number, ListenerBinding>();
+  /** Kernel services' TCP listeners: reachable, never in snapshots or previews. */
+  private serviceListeners = new Map<number, ListenerBinding>();
+  private dns: DnsService | undefined;
+  /**
+   * Take UDP and TCP port 53 before any guest or helper can bind, so every bind of it on any
+   * loopback alias, family or wildcard gets `EADDRINUSE`.
+   */
+  private reserveDns(): void {
+    const receiver: DatagramReceiver = {
+      sourceFor: (family, port) => {
+        const seen = acceptedAddress(DNS_HOST, loopbackAddress({ address: "", family }));
+        return seen && { ...seen, port };
+      },
+      readable: () => {},
+      serve: (source, bytes, binding, egress) => this.dns?.datagram(source, bytes, binding, egress),
+    };
+    const owner = {};
+    const udp = this.bindDatagram(DNS_HOST, DNS_PORT, receiver);
+    const tcp = this.guard(
+      () => status(this.module.call("net_listen", kind(DNS_HOST), DNS_PORT)),
+      ERROR,
+    );
+    if (typeof udp === "number" || tcp !== DNS_PORT)
+      throw new Error("The network namespace could not reserve the DNS port");
+    this.serviceListeners.set(DNS_PORT, {
+      owner,
+      handle: DNS_PORT,
+      local: Object.freeze({ ...DNS_HOST, port: DNS_PORT }),
+      generation: 0,
+      accept: (_peer, _local, socket, egress) => {
+        if (this.dns) this.dns.accept(socket, egress);
+        else socket.close();
+      },
+    });
+  }
+  /** Install the forwarder that serves the reserved DNS port. Once per namespace. */
+  installDns(service: DnsService): void {
+    if (this.dns) throw new Error("The DNS forwarder is already installed");
+    this.dns = service;
+  }
   private nextListenerGeneration = 0;
   private listenerRevision = 0;
   private listenerObservationStopped = false;
@@ -577,13 +654,15 @@ export class NetNamespace {
     };
   }
 
+  /** `egress` is the connecting process's record, handed to the listener with the connection. */
   connect(
     port: number,
     sink: SocketSink,
     host?: string,
     sourceLocal?: PeerAddr,
+    egress?: NetworkEgress,
   ): { socket: LoopbackSocket; port: number; local: PeerAddr; peer: PeerAddr } | number {
-    const listener = this.listeners.get(port);
+    const listener = this.listeners.get(port) ?? this.serviceListeners.get(port);
     if (!listener || listener.generation === undefined) return TCP_REFUSED;
     const targetKind = target(host, listener.local);
     if (listener.v6only && listener.local.address === "::" && targetKind === 4) {
@@ -614,7 +693,7 @@ export class NetNamespace {
     if (typeof opened === "number") return opened;
     const [client, server] = this.pair(opened.ids, () => {});
     client.receive(sink);
-    listener.accept(opened.remote, opened.accepted, server);
+    listener.accept(opened.remote, opened.accepted, server, egress);
     return { socket: client, port: opened.local.port, local: opened.local, peer: opened.peer };
   }
   /**
@@ -659,12 +738,14 @@ export class NetNamespace {
   }
   dispose(): void {
     try {
+      this.dns?.dispose();
       for (const socket of this.sockets) socket.close();
       for (const port of Array.from(this.datagrams.values())) port.close();
     } finally {
       this.sockets.clear();
       this.datagrams.clear();
       this.clearListeners();
+      this.serviceListeners.clear();
       this.listenerEvents = undefined;
       this.bindings.clear();
       this.abstract.clear();

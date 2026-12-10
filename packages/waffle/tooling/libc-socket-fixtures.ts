@@ -62,6 +62,18 @@ export async function buildSocketFixtures(
   await run(
     wasm.concat([
       "-Wextra",
+      "-Wl,--gc-sections",
+      join(repo, "tests/fixtures/libc-dns.c"),
+      commandCwdObject,
+      processObject,
+      socketsObject,
+      "-o",
+      join(root, "libc-dns.wasm"),
+    ]),
+  );
+  await run(
+    wasm.concat([
+      "-Wextra",
       join(repo, "tests/fixtures/libc-egress-spawner.c"),
       commandCwdObject,
       processObject,

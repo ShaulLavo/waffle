@@ -243,17 +243,22 @@ export async function createRuntimeNetwork(
   const ensureSocketRouter = (): Promise<KernelSocketRouter | undefined> => {
     if (disposed || !socketHost) return Promise.resolve(undefined);
     if (router) return Promise.resolve(router);
-    routerPromise ??= KernelSocketRouter.create({
-      sockets,
-      fs: socketHost.fs,
-      allocatePinTable: socketHost.allocatePinTable,
-      releasePinTable: socketHost.releasePinTable,
-    }).then(
-      async (created) => {
+    // The DNS forwarder loads with the first lane and serves before the router does.
+    routerPromise ??= Promise.all([
+      KernelSocketRouter.create({
+        sockets,
+        fs: socketHost.fs,
+        allocatePinTable: socketHost.allocatePinTable,
+        releasePinTable: socketHost.releasePinTable,
+      }),
+      import("./dns-forwarder.js"),
+    ]).then(
+      async ([created, dns]) => {
         if (disposed) {
           await created.dispose();
           return undefined;
         }
+        namespace.installDns(new dns.DnsForwarder());
         router = created;
         return created;
       },

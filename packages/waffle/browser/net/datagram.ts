@@ -323,8 +323,9 @@ export class DatagramSocket implements DatagramReceiver, EgressLinkHost {
     if (route.external) return this.sendExternal(route.external, bytes, egress);
     const bound = this.autobind();
     if (bound !== 0) return bound;
+    const binding = this.binding!;
     const target = this.namespace.datagramTo(route.port);
-    const delivered = target?.deliver(route.traffic, this.binding!.local.port, bytes);
+    const delivered = target?.deliver(route.traffic, binding.local.port, bytes, binding, egress);
     if (delivered === undefined && this.isConnectedPeer(route)) {
       this.endpoint.setSoError(ECONNREFUSED);
       this.endpoint.notifyChange();

@@ -984,7 +984,7 @@ describe("S1a: I10 both-sides-of-commit semantics on current ABI", () => {
     const r1 = table.connectTcp(
       c1,
       { domain: NetDomain.INET4, address: "93.184.216.34", port: 80 },
-      conn1.connect,
+      { connect: conn1.connect },
     );
     expect(r1.kind).toBe("pending");
     if (r1.kind !== "pending") return;
@@ -1000,7 +1000,7 @@ describe("S1a: I10 both-sides-of-commit semantics on current ABI", () => {
     const r2 = table.connectTcp(
       c2,
       { domain: NetDomain.INET4, address: "93.184.216.34", port: 80 },
-      conn2.connect,
+      { connect: conn2.connect },
     );
     expect(r2.kind).toBe("pending");
     if (r2.kind !== "pending") return;
@@ -1015,7 +1015,7 @@ describe("S1a: I10 both-sides-of-commit semantics on current ABI", () => {
     const r3 = table.connectTcp(
       c3,
       { domain: NetDomain.INET4, address: "93.184.216.34", port: 80 },
-      conn3.connect,
+      { connect: conn3.connect },
     );
     expect(r3.kind).toBe("pending");
     if (r3.kind !== "pending") return;

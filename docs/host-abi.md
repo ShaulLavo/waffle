@@ -2329,8 +2329,8 @@ a process gets a lane.
 A non-loopback TCP `connect` calls the caller's `connect` and keeps that connection for its
 lifetime: a connected descriptor inherited by another process, or kept after its parent exits,
 still reaches the same peer. An unconnected socket carries no authority; its `connect` uses the
-calling process's record and returns `ENETUNREACH` when that record has no `connect`. Waffle does
-not read `resolve` yet.
+calling process's record and returns `ENETUNREACH` when that record has no `connect`. DNS
+queries use `resolve`; see [Name resolution](#name-resolution).
 
 A UDP send to a non-loopback peer uses the caller's `datagram`. The socket's first external send
 opens one association with `datagram.open(4 | 6, signal)` (the socket's family) and binds the
@@ -2358,6 +2358,49 @@ are `ECONNRESET`). The next external send opens a new association with the calle
 socket owns the association: the last close of its descriptors, the namespace's failure and
 runtime disposal abort an open in flight, close the association, and close one that opens late.
 Waffle reports no ICMP errors for external peers.
+
+### Name resolution
+
+Programs linked with `waffle-sockets.o` carry musl 1.2.6's resolver (`getaddrinfo`,
+`getnameinfo`, `gethostbyname`, `res_query`, `res_send` and the rest of `<netdb.h>` and
+`<resolv.h>`). As on Linux with musl, it reads `/etc/hosts`, then asks the nameservers in
+`/etc/resolv.conf` over UDP, retrying over TCP when a reply is truncated; it does not read
+`/etc/nsswitch.conf`. Without `/etc/resolv.conf` it uses musl's defaults: `nameserver 127.0.0.1`,
+`timeout:5`, `attempts:2`.
+
+The namespace reserves UDP and TCP port 53 when the network starts, so `bind` to port 53 on any
+loopback address, wildcard or family returns `EADDRINUSE`. A kernel DNS forwarder serves
+`127.0.0.1:53` (not `::1`), like Docker's embedded DNS or systemd-resolved's stub listener. It is
+not a listener: it never appears in listener snapshots or previews. It starts serving when the
+runtime serves its first socket lane; before that, a datagram to it is dropped and a connection
+to it closed.
+
+- **Queries.** It serves queries with `QR` clear, opcode `QUERY`, one question and class `IN`.
+  Another opcode, another class or an `OPT` question gets `NOTIMP`; an unreadable question, two
+  `OPT` records or a UDP query over its reply limit gets `FORMERR`. A message shorter than a
+  header, or one with `QR` set, gets no reply.
+- **Authority.** A query goes to the `resolve` of the egress record its sender held at that
+  `sendto` (UDP) or at its `connect` (TCP), never one chosen by source port or by whoever started
+  the forwarder. With no `resolve`, as for a process without one or a ring helper's connection,
+  the reply is `SERVFAIL`; musl then retries and `getaddrinfo` returns `EAI_AGAIN` once its
+  timeout passes.
+- **Exchanges.** `resolve` receives the query under a transaction ID the forwarder picks. Only
+  a response with that ID and the same question (name compared ignoring ASCII case, type and
+  class) is answered; any other response is ignored. Each query is its own exchange, so
+  identical queries in flight are not merged and a late response to an earlier, finished one
+  goes nowhere. No usable response within 2 s, or a rejected `resolve`, gets `SERVFAIL`. The
+  exchange's signal aborts at that deadline, at the last close of the asking UDP socket or the
+  close of the asking TCP connection, and at runtime disposal.
+- **Replies.** A reply carries the query's own ID and comes from `127.0.0.1:53`
+  (`::ffff:127.0.0.1` for a dual-stack IPv6 socket). Over UDP a reply may be 512 bytes, or with
+  `OPT` the advertised payload size clamped to 512–4,096; a larger response is sent as its header
+  with `TC` set, its question and, if the query had one, an `OPT` record, so the client retries
+  over TCP. Over TCP each message has a two-byte length; a query may be 4,096 bytes (a longer
+  frame closes the connection) and a reply 65,535.
+- **Bounds.** At most 64 exchanges per runtime wait on `resolve`; another query gets `SERVFAIL`
+  at once. At most 16 TCP connections are open; another is closed at once. A connection reads no
+  further while 4 of its queries are unanswered or unsent, and closes after 10 s with none. The
+  reserved UDP port holds one of the 512 endpoint records.
 
 ## Fork (Phase 1)
 

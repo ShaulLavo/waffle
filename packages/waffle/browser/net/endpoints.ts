@@ -58,7 +58,7 @@ import {
   type SocketKey,
   type SocketSink,
 } from "./namespace.js";
-import { netErrorErrno, type NetConnect } from "./outbound.js";
+import { netErrorErrno, type NetworkEgress } from "./outbound.js";
 import { OutboundSocket, type OutboundSink } from "./outbound-socket.js";
 import { AGAIN, type NetError, type PeerAddr } from "./protocol.js";
 import { abstractNameError } from "./unix-paths.js";
@@ -1228,7 +1228,7 @@ export class KernelSocketTable {
   connectTcp(
     endpoint: KernelSocketEndpoint,
     addr: KernelSocketAddr,
-    outboundConnect?: NetConnect,
+    egress?: NetworkEgress,
     shouldAbortConnect?: () => boolean,
   ): ConnectResult {
     if (this.disposed || endpoint.fdsClosed) return { kind: SocketCallResult.Error, errno: EBADF };
@@ -1267,6 +1267,7 @@ export class KernelSocketTable {
         endpoint.createLoopbackSink(),
         loopbackHost,
         sourceLocal,
+        egress,
       );
       if (typeof connected === "number") {
         return { kind: SocketCallResult.Error, errno: mapTcpConnectStatus(connected) };
@@ -1278,6 +1279,7 @@ export class KernelSocketTable {
       endpoint.notifyChange();
       return { kind: SocketState.Connected };
     }
+    const outboundConnect = egress?.connect;
     if (!outboundConnect) return { kind: SocketCallResult.Error, errno: ENETUNREACH };
     // External NetConnect has no source-bind contract; refuse bound outbound connects honestly
     // instead of reporting a local address/port the connector cannot honor.

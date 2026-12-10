@@ -1,5 +1,5 @@
 import type { NetworkEgress } from "../browser/net/outbound.js";
-import { createRuntime } from "../runtime.js";
+import { pageRuntime, registerEgressProgram } from "./egress-page-programs.js";
 import { UDP, udpCases } from "./udp-egress-cases.js";
 import { pageTransport, UdpEgressWorld } from "./udp-egress-world.js";
 
@@ -32,16 +32,7 @@ export async function runUdpEgressCase(
   if (!udpCase) throw new Error(`unknown case ${name}`);
   const world = new UdpEgressWorld(pageTransport());
   await world.start();
-  const runtime = createRuntime({
-    workers: {
-      fs: "/fs-worker.js",
-      preview1: "/preview1-worker.js",
-      notification: "/notification-worker.js",
-      processOwner: "/process-owner-worker.js",
-    },
-    filesystem: { storage: "memory" },
-  });
-  const worker = new URL("/preview1-worker.js", location.href).href;
+  const runtime = pageRuntime();
   const records = new Map<string, NetworkEgress>();
   const recordOf = (tag: string) => {
     const record = records.get(tag) ?? world.egress(tag);
@@ -52,21 +43,7 @@ export async function runUdpEgressCase(
     for (const program of udpCase.programs) {
       const source = program.spawner ? spawner : udp;
       const record = program.tag === undefined ? undefined : recordOf(program.tag);
-      const adapter = `egress:${program.path}`;
-      runtime.registerAdapter(adapter, (context, service) =>
-        service.launchWorker(context, {
-          worker,
-          ...(record ? { networkEgress: record } : {}),
-          request: {
-            module: context.module,
-            args: context.request.argv,
-            env: context.request.env,
-            interruptible: context.interruptible,
-          },
-        }),
-      );
-      runtime.registerProgram(program.path, { adapter, source });
-      await runtime.filesystem.writeFile(program.path, source, { mode: 0o755 });
+      await registerEgressProgram(runtime, program.path, source, record);
     }
     if (udpCase.gate) world.closeGate();
     let seen = "";

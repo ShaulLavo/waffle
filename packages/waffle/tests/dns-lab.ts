@@ -1,0 +1,223 @@
+// A scripted DNS lab: builds queries, answers them from a zone table and reads replies. The
+// forwarder tests use it directly; the libc suites serve it as a DNS server (Bun, host UDP) or
+// call it in the page (browsers) behind a `resolve` egress.
+
+/** RR TYPE values the lab serves (RFC 1035 §3.2.2, RFC 3596). */
+export const RrType = { A: 1, PTR: 12, MX: 15, TXT: 16, AAAA: 28, OPT: 41 } as const;
+export type RrType = (typeof RrType)[keyof typeof RrType];
+export const Rcode = { NoError: 0, FormErr: 1, ServFail: 2, NxDomain: 3, NotImp: 4 } as const;
+const CLASS_IN = 1;
+const HEADER_BYTES = 12;
+const FLAG_RESPONSE = 0x8000;
+const FLAG_AUTHORITATIVE = 0x0400;
+const FLAG_TRUNCATED = 0x0200;
+const FLAG_RD = 0x0100;
+const FLAG_RA = 0x0080;
+const RCODE_MASK = 0xf;
+const OPCODE_SHIFT = 11;
+const COMPRESSED_QNAME = 0xc00c;
+const TTL = 60;
+const TXT_CHUNK = 255;
+
+/** One name's records and how the lab behaves for it. */
+interface ZoneEntry {
+  readonly A?: readonly string[];
+  readonly AAAA?: readonly string[];
+  readonly MX?: readonly { readonly preference: number; readonly exchange: string }[];
+  /** Each entry is one TXT record; strings longer than 255 bytes are split. */
+  readonly TXT?: readonly string[];
+  readonly PTR?: readonly string[];
+  /** Answer this long after the query. */
+  readonly delayMs?: number;
+  /** Answer with another question. */
+  readonly mismatch?: boolean;
+  /** Never answer. */
+  readonly hold?: boolean;
+}
+export type Zone = Readonly<Record<string, ZoneEntry>>;
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+
+function u16(value: number): number[] {
+  return [value >> 8, value & 0xff];
+}
+
+function u32(value: number): number[] {
+  return [value >>> 24, (value >>> 16) & 0xff, (value >>> 8) & 0xff, value & 0xff];
+}
+
+function encodeName(name: string): number[] {
+  const labels = name.replace(/\.$/, "").split(".").filter(Boolean);
+  return labels
+    .flatMap((label) => {
+      const bytes = Array.from(encoder.encode(label));
+      return [bytes.length].concat(bytes);
+    })
+    .concat([0]);
+}
+
+function ipv4(address: string): number[] {
+  return address.split(".").map(Number);
+}
+
+function ipv6(address: string): number[] {
+  const [head = "", tail = ""] = address.split("::");
+  const groups = (text: string) => (text ? text.split(":").map((part) => parseInt(part, 16)) : []);
+  const left = groups(head);
+  const right = address.includes("::") ? groups(tail) : [];
+  const words = left.concat(
+    Array.from({ length: 8 - left.length - right.length }, () => 0),
+    right,
+  );
+  return words.flatMap(u16);
+}
+
+export interface QueryOptions {
+  readonly id?: number;
+  /** Advertise this EDNS payload size with an OPT record. */
+  readonly edns?: number;
+  readonly flags?: number;
+  readonly opcode?: number;
+  readonly qclass?: number;
+}
+
+/** A standard recursive query for `name` and `type`. */
+export function query(name: string, type: number, options: QueryOptions = {}): Uint8Array {
+  const flags = (options.flags ?? FLAG_RD) | ((options.opcode ?? 0) << OPCODE_SHIFT);
+  const header = u16(options.id ?? 0x1234).concat(
+    u16(flags),
+    u16(1),
+    u16(0),
+    u16(0),
+    u16(options.edns === undefined ? 0 : 1),
+  );
+  const question = encodeName(name).concat(u16(type), u16(options.qclass ?? CLASS_IN));
+  const opt =
+    options.edns === undefined
+      ? []
+      : [0].concat(u16(RrType.OPT), u16(options.edns), u32(0), u16(0));
+  return new Uint8Array(header.concat(question, opt));
+}
+
+/** The question a message names: lowercased name, type, and where the question ends. */
+export function questionOf(message: Uint8Array): { name: string; type: number; end: number } {
+  const labels: string[] = [];
+  let at = HEADER_BYTES;
+  while (message[at]! !== 0) {
+    const length = message[at]!;
+    labels.push(decoder.decode(message.subarray(at + 1, at + 1 + length)));
+    at += length + 1;
+  }
+  const type = (message[at + 1]! << 8) | message[at + 2]!;
+  return { name: labels.join(".").toLowerCase(), type, end: at + 5 };
+}
+
+/** The header facts a test checks. */
+export function header(message: Uint8Array) {
+  const flags = (message[2]! << 8) | message[3]!;
+  return {
+    id: (message[0]! << 8) | message[1]!,
+    response: (flags & FLAG_RESPONSE) !== 0,
+    truncated: (flags & FLAG_TRUNCATED) !== 0,
+    rcode: flags & RCODE_MASK,
+    questions: (message[4]! << 8) | message[5]!,
+    answers: (message[6]! << 8) | message[7]!,
+    additionals: (message[10]! << 8) | message[11]!,
+  };
+}
+
+function txtData(text: string): number[] {
+  const bytes = Array.from(encoder.encode(text));
+  const out: number[] = [];
+  let at = 0;
+  do {
+    const chunk = bytes.slice(at, at + TXT_CHUNK);
+    out.push(chunk.length, ...chunk);
+    at += TXT_CHUNK;
+  } while (at < bytes.length);
+  return out;
+}
+
+function recordData(type: number, entry: ZoneEntry): number[][] {
+  switch (type) {
+    case RrType.A:
+      return (entry.A ?? []).map(ipv4);
+    case RrType.AAAA:
+      return (entry.AAAA ?? []).map(ipv6);
+    case RrType.MX:
+      return (entry.MX ?? []).map((mx) => u16(mx.preference).concat(encodeName(mx.exchange)));
+    case RrType.TXT:
+      return (entry.TXT ?? []).map(txtData);
+    case RrType.PTR:
+      return (entry.PTR ?? []).map(encodeName);
+    default:
+      return [];
+  }
+}
+
+/** A response to `request`: `rcode`, the records, and optionally another question. */
+export function response(
+  request: Uint8Array,
+  rcode: number,
+  records: readonly number[][] = [],
+  options: { readonly id?: number; readonly question?: string } = {},
+): Uint8Array {
+  const asked = questionOf(request);
+  const id = options.id ?? (request[0]! << 8) | request[1]!;
+  const rd = ((request[2]! << 8) | request[3]!) & FLAG_RD;
+  const flags = FLAG_RESPONSE | FLAG_AUTHORITATIVE | rd | FLAG_RA | rcode;
+  const question =
+    options.question === undefined
+      ? Array.from(request.subarray(HEADER_BYTES, asked.end))
+      : encodeName(options.question).concat(u16(asked.type), u16(CLASS_IN));
+  const head = u16(id).concat(u16(flags), u16(1), u16(records.length), u16(0), u16(0));
+  const answers = records.flatMap((data) =>
+    u16(COMPRESSED_QNAME).concat(u16(asked.type), u16(CLASS_IN), u32(TTL), u16(data.length), data),
+  );
+  return new Uint8Array(head.concat(question, answers));
+}
+
+/** The lab's answer to `request` and when to send it, or null to stay silent. */
+export function answer(
+  zone: Zone,
+  request: Uint8Array,
+): { readonly delayMs: number; readonly message: Uint8Array } | null {
+  const { name, type } = questionOf(request);
+  const entry = zone[name];
+  if (!entry) return { delayMs: 0, message: response(request, Rcode.NxDomain) };
+  if (entry.hold) return null;
+  const records = recordData(type, entry);
+  const options = entry.mismatch ? { question: `not-${name}` } : {};
+  return {
+    delayMs: entry.delayMs ?? 0,
+    message: response(request, Rcode.NoError, records, options),
+  };
+}
+
+/** The lab's zone for the libc DNS rows. */
+export function libcZone(who: string): Zone {
+  return {
+    "a.test": { A: ["192.0.2.10"], AAAA: ["2001:db8::10"] },
+    "v4.test": { A: ["192.0.2.11"] },
+    "who.test": { A: [who] },
+    "mx.test": { MX: [{ preference: 10, exchange: "mail.mx.test" }], TXT: ["hello world"] },
+    // About 6 KiB of TXT: past UDP's limits, so it comes over TCP. Late, so TCP waits.
+    "big.test": { TXT: [bigText(6000)], delayMs: 200 },
+    // About 1.5 KiB: fits an EDNS reply, not a 600-byte receive buffer.
+    "medium.test": { TXT: [bigText(1500)] },
+    "mismatch.test": { mismatch: true },
+    "slow.test": { hold: true },
+    "10.2.0.192.in-addr.arpa": { PTR: ["a.test"] },
+  };
+}
+
+/** `length` bytes of printable text whose sum the C fixture checks. */
+export function bigText(length: number): string {
+  return Array.from({ length }, (_, i) => String.fromCharCode(0x61 + (i % 26))).join("");
+}
+
+/** The two-byte length DNS over TCP puts before each message. */
+export function framed(message: Uint8Array): Uint8Array {
+  return new Uint8Array(u16(message.byteLength).concat(Array.from(message)));
+}
