@@ -6,6 +6,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -175,6 +176,9 @@ static const char *outcome(int result) {
     return "ok";
   if (errno == EAGAIN)
     return "EAGAIN";
+  // glibc and musl word EOVERFLOW's message differently.
+  if (errno == EOVERFLOW)
+    return "EOVERFLOW";
   return strerror(errno);
 }
 
@@ -677,14 +681,19 @@ static void case_flock(void) {
 }
 
 // One fcntl record-lock request over [0, 10) with the given type and whence.
-static const char *lock_request(int fd, int cmd, short type, short whence) {
-  struct flock lock = range(type, 0, 10);
+static const char *lock_span(int fd, int cmd, short type, short whence, off_t start, off_t len) {
+  struct flock lock = range(type, start, len);
   lock.l_whence = whence;
   return outcome(fcntl(fd, cmd, &lock));
 }
 
+static const char *lock_request(int fd, int cmd, short type, short whence) {
+  return lock_span(fd, cmd, type, whence, 0, 10);
+}
+
 // Linux's fcntl reports a closed descriptor (EBADF) before it checks the request, and an invalid
-// type or whence (EINVAL) before the descriptor's access mode (EBADF).
+// whence, range or type (EINVAL, or EOVERFLOW for a range past the largest offset) before the
+// descriptor's access mode (EBADF). A range error comes before a bad F_SETLK type.
 static void case_lock_errors(void) {
   say("fcntl record lock errors\n");
   char path[256];
@@ -703,6 +712,15 @@ static void case_lock_errors(void) {
   say("  read-only F_GETLK F_UNLCK: %s\n", lock_request(reader, F_GETLK, F_UNLCK, SEEK_SET));
   say("  read-only F_SETLK F_WRLCK: %s\n", lock_request(reader, F_SETLK, F_WRLCK, SEEK_SET));
   say("  read-only F_GETLK F_WRLCK: %s\n", lock_request(reader, F_GETLK, F_WRLCK, SEEK_SET));
+  say("  read-only F_SETLK F_UNLCK: %s\n", lock_request(reader, F_SETLK, F_UNLCK, SEEK_SET));
+  say("  read-only F_SETLK F_WRLCK negative start: %s\n",
+      lock_span(reader, F_SETLK, F_WRLCK, SEEK_SET, -1, 10));
+  say("  read-only F_SETLK F_WRLCK before SEEK_END: %s\n",
+      lock_span(reader, F_SETLK, F_WRLCK, SEEK_END, -100, 10));
+  say("  read-only F_SETLK bad type past the largest offset: %s\n",
+      lock_span(reader, F_SETLK, 99, SEEK_SET, LLONG_MAX, 2));
+  say("  read-only F_GETLK negative start: %s\n",
+      lock_span(reader, F_GETLK, F_WRLCK, SEEK_SET, -1, 10));
   close(reader);
   close(fd);
   check(unlink(path) == 0, "unlink lock file");

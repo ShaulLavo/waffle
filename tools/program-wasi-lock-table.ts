@@ -30,12 +30,13 @@ import {
   LOCK_UN,
   LOCK_WHENCE_END,
   LOCK_WHENCE_SET,
+  LockRangeFault,
+  resolveLockRange,
 } from "../packages/waffle/core/wasi/lock-commands.ts";
 import { RIGHT_FD_READ, RIGHT_FD_WRITE } from "../packages/waffle/core/rights.ts";
 import { FT_DIR, FT_FILE } from "../packages/waffle/core/wasi/preview1-flags.ts";
 import { Errno, isVfsErrnoError } from "../packages/waffle/vfs/errno.ts";
 import {
-  absoluteLockRange,
   type LockHolder,
   type LockIdentity,
   LockStyle,
@@ -152,19 +153,21 @@ class StockLockTable {
     // As Linux's fcntl, a bad descriptor is EBADF before the request is checked.
     const file = this.describe(fd);
     if (typeof file === "number") return file;
-    const lockType = RANGE_LOCK_TYPES[type];
-    if (cmd < F_GETLK || cmd > F_OFD_SETLKW || lockType === undefined) return EINVAL;
-    if (whence > LOCK_WHENCE_END) return EINVAL;
+    if (cmd < F_GETLK || cmd > F_OFD_SETLKW) return EINVAL;
     const isGet = cmd === F_GETLK || cmd === F_OFD_GETLK;
+    // fcntl_getlk refuses an unlock or unknown type first; F_SETLK checks the type after the range.
+    if (isGet && type !== F_RDLCK && type !== F_WRLCK) return EINVAL;
+    if (whence > LOCK_WHENCE_END) return EINVAL;
+    const range = this.requestRange(fd, file, whence, start, length);
+    if (typeof range === "number") return range;
+    const lockType = RANGE_LOCK_TYPES[type];
+    if (lockType === undefined) return EINVAL;
     if (isGet && out + LOCK_CONFLICT_BYTES > this.memory().buffer.byteLength) return EFAULT;
     const denied = isGet ? SUCCESS : this.checkLockRight(fd, type);
     if (denied !== SUCCESS) return denied;
-    const base = this.lockBase(fd, file, whence);
-    if (typeof base === "number") return base;
     const style = cmd >= F_OFD_GETLK ? LockStyle.OFD : LockStyle.POSIX;
+    const request = { style, type: lockType, start: range.start, length: range.length };
     try {
-      const range = absoluteLockRange(base, start, length);
-      const request = { style, type: lockType, start: range.start, length: range.length };
       if (isGet) return this.writeConflict(out, file.target, fd, request, start, length);
       if (this.table.tryLock(file.target, this.holder(fd), request)) {
         if (style === LockStyle.POSIX && type !== F_UNLCK) this.posixHeld = true;
@@ -243,6 +246,22 @@ class StockLockTable {
       if (described !== SUCCESS) return described;
       return (view.getBigUint64(FDSTAT_RIGHTS_BASE, true) & right) === right ? SUCCESS : EBADF;
     });
+  }
+
+  /** A request's absolute range, or the errno Linux's fcntl gives it before the type and access. */
+  private requestRange(
+    fd: number,
+    file: LockFile,
+    whence: number,
+    start: bigint,
+    length: bigint,
+  ): { readonly start: bigint; readonly length: bigint } | number {
+    const base = this.lockBase(fd, file, whence);
+    if (typeof base === "number") return base;
+    const range = resolveLockRange(base, start, length);
+    if (range === LockRangeFault.NEGATIVE) return EINVAL;
+    if (range === LockRangeFault.OVERFLOW) return EOVERFLOW;
+    return range;
   }
 
   /** The offset `whence` names: the file's start, the descriptor's offset or the file's end. */

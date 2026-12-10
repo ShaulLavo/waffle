@@ -31,3 +31,36 @@ export const LOCK_CONFLICT_TYPE = 0;
 export const LOCK_CONFLICT_PID = 4;
 export const LOCK_CONFLICT_START = 8;
 export const LOCK_CONFLICT_LENGTH = 16;
+
+/** The largest offset a lock range may reach: Preview 1 reports it in a JS number. */
+const MAX_LOCK_OFFSET = BigInt(Number.MAX_SAFE_INTEGER);
+
+/** Why a lock range is refused: it reaches below offset 0 (EINVAL) or past `MAX_LOCK_OFFSET` (EOVERFLOW). */
+export const LockRangeFault = {
+  NEGATIVE: 1,
+  OVERFLOW: 2,
+} as const;
+export type LockRangeFault = (typeof LockRangeFault)[keyof typeof LockRangeFault];
+
+/**
+ * The absolute range of a lock request `start` bytes from `base`, the offset its whence names, or
+ * why Linux's `flock_to_posix_lock` refuses it. A zero `length` runs to EOF, and a negative one
+ * covers the `-length` bytes before `base + start`.
+ */
+export function resolveLockRange(
+  base: bigint,
+  start: bigint,
+  length: bigint,
+): { readonly start: bigint; readonly length: bigint } | LockRangeFault {
+  const pos = base + start;
+  if (length === 0n) {
+    if (pos < 0n) return LockRangeFault.NEGATIVE;
+    if (pos > MAX_LOCK_OFFSET) return LockRangeFault.OVERFLOW;
+    return { start: pos, length: 0n };
+  }
+  const rangeStart = length > 0n ? pos : pos + length;
+  const rangeEnd = length > 0n ? pos + length : pos;
+  if (rangeStart < 0n || rangeEnd < 0n) return LockRangeFault.NEGATIVE;
+  if (rangeStart > MAX_LOCK_OFFSET || rangeEnd > MAX_LOCK_OFFSET) return LockRangeFault.OVERFLOW;
+  return { start: rangeStart, length: rangeEnd - rangeStart };
+}

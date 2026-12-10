@@ -2289,9 +2289,12 @@ POSIX record locks), and `3` = `F_OFD_GETLK`, `4` = `F_OFD_SETLK`, `5` = `F_OFD_
 locks through EOF (infinity); negative `len` locks `[pos + len, pos)`. Resulting negative offsets
 return `EINVAL` (`28`); offsets above `Number.MAX_SAFE_INTEGER` return `EOVERFLOW` (`61`).
 
-- Checks run in Linux `fcntl(2)`'s order: a descriptor that is not open returns `EBADF` (`8`)
-  before anything else; then an unknown `cmd`, `type` or `whence` returns `EINVAL` (`28`); then
-  `out_ptr` is validated; and only then the descriptor's access mode is checked.
+- Checks run in Linux `fcntl(2)`'s order. A descriptor that is not open returns `EBADF` (`8`)
+  before anything else. Then an unknown `cmd`, `whence` or `type` returns `EINVAL`, and so does an
+  invalid range, or `EOVERFLOW` for one past the largest offset. The range is checked before an
+  `F_SETLK` type and the `F_GETLK` type is checked first, as Linux does. Then `F_GETLK` validates
+  `out_ptr` (`EFAULT`, `21`); the other commands never read it. Only then is the descriptor's
+  access mode checked, so an `F_UNLCK` on any open file succeeds.
 - `F_SETLK` / `F_SETLKW` (and their `F_OFD_*` variants) require `RIGHT_FD_READ` for `F_RDLCK` and
   `RIGHT_FD_WRITE` for `F_WRLCK` (`EBADF`, `8`, otherwise).
 - A lock owner never conflicts with itself: overlapping edits split, replace and coalesce ranges.

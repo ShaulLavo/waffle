@@ -621,6 +621,14 @@ describe("runtime_fs advisory locks over the VFS WASI adapter", () => {
       expect(fdLock(fd2, unknown, F_WRLCK, 0, 0n, 10n, 0)).toBe(EINVAL);
       expect(fdLock(roFd, F_SETLK, unknown, 0, 0n, 10n, 0)).toBe(EINVAL);
       expect(fdLock(roFd, F_SETLK, F_WRLCK, unknown, 0n, 10n, 0)).toBe(EINVAL);
+      // The range is checked before the access mode and an F_SETLK type, as flock_to_posix_lock does.
+      const pastLargest = BigInt(Number.MAX_SAFE_INTEGER) + 1n;
+      expect(fdLock(roFd, F_SETLK, F_WRLCK, 0, -1n, 10n, 0)).toBe(EINVAL);
+      expect(fdLock(roFd, F_SETLK, F_WRLCK, 2, -1000n, 10n, 0)).toBe(EINVAL);
+      expect(fdLock(roFd, F_SETLK, F_WRLCK, 0, pastLargest, 0n, 0)).toBe(EOVERFLOW);
+      expect(fdLock(roFd, F_SETLK, unknown, 0, pastLargest, 0n, 0)).toBe(EOVERFLOW);
+      expect(fdLock(roFd, F_GETLK, unknown, 0, pastLargest, 0n, 0)).toBe(EINVAL);
+      expect(fdLock(roFd, F_SETLK, F_UNLCK, 0, 0n, 10n, 0)).toBe(0);
 
       // OFD byte-range locks with SEEK_END + negative length.
       expect(fdLock(fd2, F_OFD_SETLK, F_WRLCK, 2, 0n, -16n, 0)).toBe(0);

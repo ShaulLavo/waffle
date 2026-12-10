@@ -88,6 +88,11 @@ fcntl record lock errors
   read-only F_GETLK F_UNLCK: Invalid argument
   read-only F_SETLK F_WRLCK: Bad file descriptor
   read-only F_GETLK F_WRLCK: ok
+  read-only F_SETLK F_UNLCK: ok
+  read-only F_SETLK F_WRLCK negative start: Invalid argument
+  read-only F_SETLK F_WRLCK before SEEK_END: Invalid argument
+  read-only F_SETLK bad type past the largest offset: EOVERFLOW
+  read-only F_GETLK negative start: Invalid argument
 self-kill signal delivery
   probe count: 0
   immediate handled count: 1
