@@ -1,5 +1,5 @@
 import { resolvePath } from "../../core/embedder-paths.js";
-import { FilesystemError, type FileSystem } from "../../core/filesystem.js";
+import { FilesystemError, type FileSystem, type RetainIntent } from "../../core/filesystem.js";
 import { Wasi } from "../../core/wasi.js";
 import { LOOKUP_SYMLINK_FOLLOW } from "../../core/wasi/constants.js";
 import { TestVfs as MemFS } from "../vfs-test-fs.js";
@@ -334,7 +334,8 @@ test("direct and alias output spans are validated before TRUNC or allocation", (
 test("inode open failures keep positive errno and leave output and bytes untouched", (f) => {
   const source = seed(f);
   const permissions = f.fs.permissions.bind(f.fs);
-  const resize = f.fs.resize.bind(f.fs);
+  const retain = f.fs.retain.bind(f.fs);
+  const reopen = f.fs.reopen!.bind(f.fs);
   f.view().setUint32(128, 0xabcdef01, true);
   const traces = f.traces.length;
   f.fs.permissions = () => {
@@ -345,11 +346,23 @@ test("inode open failures keep positive errno and leave output and bytes untouch
   equal(f.tryPath("file", 8, WRITE), 2);
   equal(f.traces.length, traces);
   f.fs.permissions = permissions;
-  f.fs.resize = () => 29;
+  // The open itself empties the file, so a failed truncation is a failed open.
+  const failTruncation = (intent: RetainIntent | undefined) => {
+    if (intent?.truncate) throw new FilesystemError(29);
+  };
+  f.fs.retain = (handle, intent) => {
+    failTruncation(intent);
+    return retain(handle, intent);
+  };
+  f.fs.reopen = (handle, intent) => {
+    failTruncation(intent);
+    return reopen(handle, intent);
+  };
   equal(f.wasi.fdReopen(source, 8, 0, WRITE, 128), 29);
   equal(f.tryPath(`dev/fd/${source}`, 8, WRITE), 29);
   equal(f.tryPath("file", 8, WRITE), 29);
-  f.fs.resize = resize;
+  f.fs.retain = retain;
+  f.fs.reopen = reopen;
   equal(f.view().getUint32(128, true), 0xabcdef01);
   equal(f.read(f.reopen(source)), "abcdef");
 });

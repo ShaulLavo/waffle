@@ -351,10 +351,12 @@ does not reach the descriptor unless a trailing slash follows the name. Because 
 these names before the filesystem, a filesystem entry at one of them answers `stat` but not an
 open.
 `runtime_fs.path_open_cooperative` does the same when it confirms an alias. `O_TRUNC` empties a
-regular file and leaves a terminal, pipe or other stream alone, so a shell's
-`echo x > /dev/stderr` works. As on Linux, `O_TRUNC` asks for write permission on the file
-(`EACCES`, 2, otherwise) and empties it even in a read-only open, in `path_open` and spawn open
-actions alike. These are WASI-only virtual names: the filesystem does not
+regular file and leaves a terminal, pipe, devfs device such as `/dev/zero` or `/dev/full`, or other
+stream alone, so a shell's `echo x > /dev/stderr` works and `O_WRONLY | O_TRUNC` opens
+`/dev/full`, whose write then fails with `ENOSPC` (51). As on Linux, `O_TRUNC` asks for write
+permission on the file (`EACCES`, 2, otherwise) and empties it even in a read-only open, in
+`path_open` and spawn open actions alike. `fd_pread` of a devfs device reads what `fd_read` reads:
+zeros from `/dev/zero` and `/dev/full`. These are WASI-only virtual names: the filesystem does not
 install per-process entries or symlinks.
 
 A `wasi-libc` pathname open requests rights derived from the root preopen's inheriting mask,
