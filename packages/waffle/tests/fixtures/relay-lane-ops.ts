@@ -35,7 +35,7 @@ export const RelayLaneOp = {
   FDSTAT: "fdstat",
   /** A terminal ioctl `request` with `payload` as its input: the result and any output bytes. */
   IOCTL: "ioctl",
-  /** `path_open` of `text` under `/` with `oflags`, `rights` and `fdflags`: the errno and the fd. */
+  /** `path_open` of `text` under `/` with `oflags`, `rights` and `fdflags`: its errno and fd. */
   OPEN: "open",
 } as const;
 export type RelayLaneOpName = (typeof RelayLaneOp)[keyof typeof RelayLaneOp];

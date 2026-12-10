@@ -101,7 +101,8 @@ function read(target: KernelLane, fd: number, count: number) {
   const length = errno === 0 ? view.getUint32(NBYTES, true) : 0;
   return {
     errno,
-    // A copy: WebKit's decoder refuses a view of Wasm memory, which it backs with a resizable buffer.
+    // A copy: WebKit's decoder refuses a view of Wasm memory, which WebKit backs with a resizable
+    // buffer.
     text: text.decode(new Uint8Array(target.memory.buffer).slice(DATA, DATA + length)),
   };
 }

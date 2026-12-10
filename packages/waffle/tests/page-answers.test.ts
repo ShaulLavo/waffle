@@ -104,3 +104,44 @@ test(
   },
   HANG_CAP_MS * 2,
 );
+
+test(
+  "an answer whose send throws goes as undefined, once",
+  async () => {
+    const answers: Answer[] = [];
+    const Kernel = kernelWorkerClass();
+    let refusals = 1;
+    class RefusingKernel extends Kernel {
+      override postMessage(message: KernelWorkerRequest): void {
+        if (message.type === KernelRequestType.ANSWER_PAGE_REQUEST) {
+          // The first answer cannot be sent, as a value that does not clone cannot.
+          if (refusals-- > 0) throw new DOMException("could not clone", "DataCloneError");
+          answers.push({ request: message.request, value: message.value });
+        }
+        super.postMessage(message);
+      }
+    }
+    const worker = new RefusingKernel();
+    const client = await VfsWorkerHostClient.open(
+      { mounts: [{ at: "/", type: "tmpfs" }] },
+      { worker: worker as unknown as Worker },
+    );
+    try {
+      await client.serveKernelEndpoints({
+        map: () => Promise.resolve(undefined),
+        unmap() {},
+        fault() {},
+        cursor: () => Promise.resolve(new SharedArrayBuffer(8)),
+        cursorReleased() {},
+        terminalReleased() {},
+      });
+      worker.deliver({ type: CursorEventType.REQUEST, cursor: "c", installer: 1, request: 7 });
+      await eventuallyLength(answers, 1);
+      await Bun.sleep(SETTLE_MS);
+      expect(answers).toEqual([{ request: 7, value: undefined }]);
+    } finally {
+      await client.dispose();
+    }
+  },
+  HANG_CAP_MS * 2,
+);
