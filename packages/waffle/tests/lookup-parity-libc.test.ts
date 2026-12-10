@@ -15,8 +15,8 @@ const fixtures = process.env.WAFFLE_LIBC_FIXTURES;
 const FIXTURE = "libc-dns.wasm";
 /** Rows per guest run, so a run's stdout stays under the runner's 4 KiB limit. */
 const BATCH = 3;
-/** musl waits out its resolv.conf timeout (5 s) when every reply is refused. */
-const REFUSED_MS = 30_000;
+/** musl waits out its resolv.conf timeout (5 s) when no reply is accepted. */
+const TIMEOUT_CASE_MS = 60_000;
 
 /** One getaddrinfo call: name, family (0, 4 or 6) and `ai_flags`. */
 type Query = readonly [name: string, family: 0 | 4 | 6, flags: number];
@@ -147,15 +147,32 @@ async function guestRows(runtime: LibcRuntime, queries: readonly Query[]): Promi
   return outputs.join("");
 }
 
-async function expectParity(egress: NetworkEgress, queries: readonly Query[]): Promise<void> {
-  await withLibcRuntime(fixtures!, [{ path: DNS, fixture: FIXTURE, egress }], async (runtime) => {
+const GUEST = "guest";
+const PAGE = "page";
+
+/**
+ * Run `queries` in the guest and through the page API, each side with its own egress record from
+ * `egress` (so a zone that changes its answers over time starts afresh for each), and compare.
+ */
+async function expectParity(
+  egress: (tag: string) => NetworkEgress,
+  queries: readonly Query[],
+): Promise<void> {
+  const guestEgress = egress(GUEST);
+  const fixture = { path: DNS, fixture: FIXTURE, egress: guestEgress };
+  await withLibcRuntime(fixtures!, [fixture], async (runtime) => {
     await runtime.filesystem.mkdirp("/etc");
     await runtime.filesystem.writeFile(HOSTS_PATH, new TextEncoder().encode(HOSTS));
     const guest = await guestRows(runtime, queries);
-    expect(await pageRows(runtime, egress, queries)).toBe(guest);
+    expect(await pageRows(runtime, egress(PAGE), queries)).toBe(guest);
     // The rows say something: a guest that printed nothing would match an empty page.
     expect(guest.split("\n").length).toBe(queries.length + 1);
   });
+}
+
+/** How many exchanges the forwarder made for each of `names`, for one side. */
+function exchanges(tag: string, names: readonly string[]): number[] {
+  return names.map((name) => world.callsFor(name).filter((call) => call.tag === tag).length);
 }
 
 /** A datagram egress no test sends through: `connect` only checks that it exists. */
@@ -167,20 +184,41 @@ describe.skipIf(!fixtures)(
   "RuntimeNetwork.lookup matches guest getaddrinfo (bun run test:libc)",
   () => {
     test("without datagram egress, so only loopback destinations are usable", async () => {
-      await expectParity(world.egress("A", "192.0.2.1"), QUERIES);
+      await expectParity((tag) => world.egress(tag, "192.0.2.1"), QUERIES);
     }, 120_000);
 
     test("with datagram egress, so the kernel's source addresses order every answer", async () => {
-      const egress = { ...world.egress("A", "192.0.2.1"), datagram: unusedDatagram };
-      await expectParity(egress, QUERIES);
+      await expectParity(
+        (tag) => ({ ...world.egress(tag, "192.0.2.1"), datagram: unusedDatagram }),
+        QUERIES,
+      );
     }, 120_000);
 
     test(
-      "a refused reply is a temporary failure, as musl's timeout makes it",
+      "a SERVFAIL reply is retried, at once and again in the timeout's second half",
       async () => {
-        await expectParity(world.egress("A", "192.0.2.1"), [["refused.test", 0, 0]]);
+        const flaky = ["flaky1.test", "flaky2.test", "flaky3.test"];
+        const queries = flaky
+          .map((name): Query => [name, 4, 0])
+          .concat(flaky.map((name): Query => [name, 0, 0]));
+        await expectParity((tag) => world.egress(tag, "192.0.2.1"), queries);
+        // The same retries, not only the same answers.
+        expect(exchanges(PAGE, flaky)).toEqual(exchanges(GUEST, flaky));
+        expect(exchanges(GUEST, flaky)).toEqual([5, 7, 9]);
       },
-      REFUSED_MS * 2,
+      TIMEOUT_CASE_MS,
+    );
+
+    test(
+      "a refused or always-SERVFAIL reply is a temporary failure, as musl's timeout makes it",
+      async () => {
+        const failing = ["refused.test", "servfail.test"];
+        const queries = failing.map((name): Query => [name, 4, 0]);
+        await expectParity((tag) => world.egress(tag, "192.0.2.1"), queries);
+        expect(exchanges(PAGE, failing)).toEqual(exchanges(GUEST, failing));
+        expect(exchanges(GUEST, failing)).toEqual([2, 6]);
+      },
+      TIMEOUT_CASE_MS,
     );
   },
 );

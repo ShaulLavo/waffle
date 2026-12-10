@@ -36,12 +36,16 @@ The steps are musl 1.2.6's `__lookup_name`, the code behind guest `getaddrinfo`:
   directory, a dangling link) has no lines. A physical file over 1 MiB fails the lookup with
   `EAI_SYSTEM`.
 - **DNS.** An A query, then an AAAA query, for the name without one trailing dot, sent to the
-  [kernel DNS forwarder](host-abi.md#name-resolution). Each query is one forwarder exchange, with
-  its 2 s deadline, its 64-exchange budget and its check of the answer's ID and question. Answers
-  are read AAAA first, at most 48 in all, so a name with 48 A records and one AAAA keeps the AAAA.
-  The forwarder asks the `resolve` of `options.egress`. Without one it answers `SERVFAIL`, and the
-  lookup fails with `EAI_AGAIN`. `search` and `ndots` in a physical `/etc/resolv.conf` are not
-  applied.
+  [kernel DNS forwarder](host-abi.md#name-resolution) and retried as a guest's resolver retries
+  under the synthetic `options timeout:5 attempts:2`. Both queries go out at once; a query with
+  no accepted reply goes out again 2.5 s later; a `SERVFAIL` reply is sent again at once, up to
+  twice per query in each of those two rounds; and a reply with any other code but `NOERROR` or
+  `NXDOMAIN` is dropped. A query with no accepted reply after 5 s fails the lookup with
+  `EAI_AGAIN`. Each send is one forwarder exchange, with its 2 s deadline, its 64-exchange budget
+  and its check of the answer's ID and question. Answers are read AAAA first, at most 48 in all,
+  so a name with 48 A records and one AAAA keeps the AAAA. The forwarder asks the `resolve` of
+  `options.egress`. Without one it answers `SERVFAIL`, so the lookup fails with `EAI_AGAIN` after
+  5 s, as a guest's does. `search` and `ndots` in a physical `/etc/resolv.conf` are not applied.
 - **Order.** Mixed-family and IPv6 answers are sorted by musl's subset of RFC 6724: policy
   precedence and label, scope, and whether a UDP socket could connect to the address and with what
   source address. The kernel answers that last question from its routes: loopback addresses always
@@ -56,7 +60,7 @@ The steps are musl 1.2.6's `__lookup_name`, the code behind guest `getaddrinfo`:
 | `family` | `0` (default) for both, `4` or `6` for one family                                                      |
 | `hints`  | getaddrinfo `ai_flags` with musl's values: `AI_PASSIVE` (1), `AI_CANONNAME` (2), `AI_NUMERICHOST` (4), `AI_V4MAPPED` (8), `AI_ALL` (16), `AI_ADDRCONFIG` (32), `AI_NUMERICSERV` (1024) |
 | `egress` | the outbound record whose `resolve` answers DNS; copied once                                           |
-| `signal` | aborting it at any point before the lookup settles, even before the call, rejects with its reason over any answer or error and aborts its pending `resolve` calls |
+| `signal` | aborting it at any point before the lookup settles, even before the call, rejects with its reason over any answer or error, stops retries and aborts its pending `resolve` calls |
 
 `AI_NUMERICHOST` stops after the literal step. `AI_V4MAPPED` with family `6` asks for both
 families and returns IPv4 answers as `::ffff:a.b.c.d`, only when there is no IPv6 answer unless
@@ -74,7 +78,7 @@ musl's `gai_strerror` text in `message`.
 | -------------- | ---------------------------------------------------------------------- |
 | `EAI_NONAME`   | NXDOMAIN, an empty label, a name of 255 bytes or more, or a bad scope  |
 | `EAI_NODATA`   | the name exists but has no address in the requested family             |
-| `EAI_AGAIN`    | any other DNS error code: no egress, a failed `resolve`, the 2 s deadline, `SERVFAIL`, `REFUSED` |
+| `EAI_AGAIN`    | no accepted DNS reply in 5 s: no egress, a failed `resolve`, the 2 s deadline, `SERVFAIL` past its retries, `REFUSED` |
 | `EAI_BADFLAGS` | a `hints` bit outside the table above                                  |
 | `EAI_SYSTEM`   | `/etc/hosts` could not be read                                         |
 

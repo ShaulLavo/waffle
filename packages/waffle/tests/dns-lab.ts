@@ -42,6 +42,8 @@ interface ZoneEntry {
   readonly hold?: boolean;
   /** Answer every question with this RCODE and no records. */
   readonly rcode?: number;
+  /** Answer the first this many questions of each type with SERVFAIL, then normally. */
+  readonly servfail?: number;
 }
 export type Zone = Readonly<Record<string, ZoneEntry>>;
 
@@ -233,6 +235,19 @@ export function truncated(message: Uint8Array): Uint8Array {
   return copy;
 }
 
+/** SERVFAIL replies each entry has sent per question type: an entry belongs to one zone. */
+const servfailsSent = new WeakMap<ZoneEntry, Map<number, number>>();
+
+/** Whether `entry` answers this question of `type` with SERVFAIL, counting it if so. */
+function failsAgain(entry: ZoneEntry, type: number): boolean {
+  const sent = servfailsSent.get(entry) ?? new Map<number, number>();
+  servfailsSent.set(entry, sent);
+  const count = sent.get(type) ?? 0;
+  if (count >= (entry.servfail ?? 0)) return false;
+  sent.set(type, count + 1);
+  return true;
+}
+
 /** The lab's answer to `request` and when to send it, or null to stay silent. */
 export function answer(
   zone: Zone,
@@ -243,6 +258,7 @@ export function answer(
   if (!entry) return { delayMs: 0, message: response(request, Rcode.NxDomain) };
   if (entry.hold) return null;
   if (entry.rcode !== undefined) return { delayMs: 0, message: response(request, entry.rcode) };
+  if (failsAgain(entry, type)) return { delayMs: 0, message: response(request, Rcode.ServFail) };
   const records = recordData(type, entry);
   const options = entry.mismatch ? { question: `not-${name}` } : {};
   return {
@@ -269,6 +285,12 @@ export function libcZone(who: string): Zone {
     "many.test": { A: labAddresses(CAP), AAAA: ["2001:db8::30"] },
     "wide.test": { A: labAddresses(CAP + 1) },
     "refused.test": { rcode: Rcode.Refused },
+    "servfail.test": { rcode: Rcode.ServFail },
+    // musl resends a SERVFAIL query at once, twice per query per round, and every unanswered
+    // query again halfway through its 5 s timeout: flaky3.test is answered by that second round.
+    "flaky1.test": { A: ["192.0.2.33"], servfail: 1 },
+    "flaky2.test": { A: ["192.0.2.34"], servfail: 2 },
+    "flaky3.test": { A: ["192.0.2.35"], servfail: 3 },
   };
 }
 

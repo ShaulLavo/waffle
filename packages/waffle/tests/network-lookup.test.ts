@@ -21,6 +21,11 @@ import { DnsWorld, pageDnsTransport } from "./dns-world.js";
 const LOCALHOST_V4: RuntimeNetworkLookupResult = { address: "127.0.0.1", family: 4 };
 const LOCALHOST_V6: RuntimeNetworkLookupResult = { address: "::1", family: 6 };
 const WAIT_MS = 10_000;
+/** musl's resolv.conf timeout, which a lookup with no accepted reply waits out, and a margin. */
+const DNS_TIMEOUT_MS = 5_000;
+const TIMED_OUT_TEST_MS = DNS_TIMEOUT_MS * 4;
+/** When a query unanswered since the start is sent again: half the timeout, `attempts:2`. */
+const RETRY_ROUND_MS = DNS_TIMEOUT_MS / 2;
 
 let world: DnsWorld;
 
@@ -113,41 +118,45 @@ test("the synthetic /etc/hosts answers localhost without DNS, I/O or processes",
   }
 });
 
-test("a physical /etc/hosts replaces the synthetic one as a whole", async () => {
-  await withNetwork(async (network, runtime) => {
-    await runtime.filesystem.mkdirp("/etc");
-    const hosts = [
-      "# lab hosts",
-      "10.0.0.5\tbox box.lan # comment box-not",
-      " 10.0.0.6 box",
-      "2001:db8::5 box",
-      "not-an-address box",
-      "",
-    ].join("\n");
-    await runtime.filesystem.writeFile("/etc/hosts", hosts);
-    const lab = labEgress("override");
-    expect(await network.lookup("box", { egress: lab })).toEqual([
-      { address: "2001:db8::5", family: 6 },
-      { address: "10.0.0.5", family: 4 },
-    ]);
-    expect(await network.lookup("box.lan", { family: 4 })).toEqual([
-      { address: "10.0.0.5", family: 4 },
-    ]);
-    expect(world.calls).toEqual([]);
-    // localhost is no longer in the hosts file, so it goes to DNS: the lab has no such name.
-    expect((await failure(network.lookup("localhost", { egress: lab }))).code).toBe("EAI_NONAME");
-    expect(world.calls.map(({ name, type }) => [name, type])).toEqual([
-      ["localhost", RrType.A],
-      ["localhost", RrType.AAAA],
-    ]);
-    expect((await failure(network.lookup("localhost"))).code).toBe("EAI_AGAIN");
-    // A directory there hides the synthetic file too: musl reads no lines from it.
-    await runtime.filesystem.remove("/etc/hosts");
-    expect(await network.lookup("localhost")).toEqual([LOCALHOST_V6, LOCALHOST_V4]);
-    await runtime.filesystem.mkdirp("/etc/hosts");
-    expect((await failure(network.lookup("localhost"))).code).toBe("EAI_AGAIN");
-  });
-});
+test(
+  "a physical /etc/hosts replaces the synthetic one as a whole",
+  async () => {
+    await withNetwork(async (network, runtime) => {
+      await runtime.filesystem.mkdirp("/etc");
+      const hosts = [
+        "# lab hosts",
+        "10.0.0.5\tbox box.lan # comment box-not",
+        " 10.0.0.6 box",
+        "2001:db8::5 box",
+        "not-an-address box",
+        "",
+      ].join("\n");
+      await runtime.filesystem.writeFile("/etc/hosts", hosts);
+      const lab = labEgress("override");
+      expect(await network.lookup("box", { egress: lab })).toEqual([
+        { address: "2001:db8::5", family: 6 },
+        { address: "10.0.0.5", family: 4 },
+      ]);
+      expect(await network.lookup("box.lan", { family: 4 })).toEqual([
+        { address: "10.0.0.5", family: 4 },
+      ]);
+      expect(world.calls).toEqual([]);
+      // localhost is no longer in the hosts file, so it goes to DNS: the lab has no such name.
+      expect((await failure(network.lookup("localhost", { egress: lab }))).code).toBe("EAI_NONAME");
+      expect(world.calls.map(({ name, type }) => [name, type])).toEqual([
+        ["localhost", RrType.A],
+        ["localhost", RrType.AAAA],
+      ]);
+      expect((await failure(network.lookup("localhost"))).code).toBe("EAI_AGAIN");
+      // A directory there hides the synthetic file too: musl reads no lines from it.
+      await runtime.filesystem.remove("/etc/hosts");
+      expect(await network.lookup("localhost")).toEqual([LOCALHOST_V6, LOCALHOST_V4]);
+      await runtime.filesystem.mkdirp("/etc/hosts");
+      expect((await failure(network.lookup("localhost"))).code).toBe("EAI_AGAIN");
+    });
+  },
+  TIMED_OUT_TEST_MS,
+);
 
 test("DNS answers come through the egress for each family", async () => {
   await withNetwork(async (network) => {
@@ -370,35 +379,45 @@ test("IP text is read and printed as musl's inet_aton, inet_pton and inet_ntop d
   });
 });
 
-test("failures carry getaddrinfo codes: NXDOMAIN, no egress and a failing resolve", async () => {
-  await withNetwork(async (network) => {
-    const lab = labEgress("errors");
-    const missing = await failure(network.lookup("missing.test", { egress: lab }));
-    expect(missing).toMatchObject({
-      name: "RuntimeNetworkLookupError",
-      code: "EAI_NONAME",
-      syscall: "getaddrinfo",
-      hostname: "missing.test",
+test(
+  "failures carry getaddrinfo codes: NXDOMAIN, no egress and a failing resolve",
+  async () => {
+    await withNetwork(async (network) => {
+      const lab = labEgress("errors");
+      const missing = await failure(network.lookup("missing.test", { egress: lab }));
+      expect(missing).toMatchObject({
+        name: "RuntimeNetworkLookupError",
+        code: "EAI_NONAME",
+        syscall: "getaddrinfo",
+        hostname: "missing.test",
+      });
+      const broken = {
+        resolve: () => Promise.reject(new Error("upstream unreachable")),
+      };
+      // Each is SERVFAIL or REFUSED, which musl's res_msend never accepts: it times out.
+      const timedOut = await Promise.all(
+        [
+          network.lookup("a.test"),
+          network.lookup("a.test", { egress: {} }),
+          network.lookup("a.test", { egress: broken }),
+          network.lookup("refused.test", { egress: lab }),
+          network.lookup("servfail.test", { egress: lab }),
+        ].map(async (pending) => (await failure(pending)).code),
+      );
+      expect(timedOut).toEqual(["EAI_AGAIN", "EAI_AGAIN", "EAI_AGAIN", "EAI_AGAIN", "EAI_AGAIN"]);
+      expect((await failure(network.lookup("a".repeat(255)))).code).toBe("EAI_NONAME");
+      expect((await failure(network.lookup("a..test", { egress: lab }))).code).toBe("EAI_NONAME");
+      await expect(network.lookup("")).rejects.toThrow(TypeError);
+      await expect(
+        Reflect.apply(network.lookup, undefined, ["localhost", { family: 5 }]),
+      ).rejects.toThrow(TypeError);
+      await expect(
+        Reflect.apply(network.lookup, undefined, ["localhost", { egress: 1 }]),
+      ).rejects.toThrow(TypeError);
     });
-    expect((await failure(network.lookup("a.test"))).code).toBe("EAI_AGAIN");
-    expect((await failure(network.lookup("a.test", { egress: {} }))).code).toBe("EAI_AGAIN");
-    const broken = {
-      resolve: () => Promise.reject(new Error("upstream unreachable")),
-    };
-    expect((await failure(network.lookup("a.test", { egress: broken }))).code).toBe("EAI_AGAIN");
-    // musl's res_msend keeps only NOERROR and NXDOMAIN; a refused query times out.
-    expect((await failure(network.lookup("refused.test", { egress: lab }))).code).toBe("EAI_AGAIN");
-    expect((await failure(network.lookup("a".repeat(255)))).code).toBe("EAI_NONAME");
-    expect((await failure(network.lookup("a..test", { egress: lab }))).code).toBe("EAI_NONAME");
-    await expect(network.lookup("")).rejects.toThrow(TypeError);
-    await expect(
-      Reflect.apply(network.lookup, undefined, ["localhost", { family: 5 }]),
-    ).rejects.toThrow(TypeError);
-    await expect(
-      Reflect.apply(network.lookup, undefined, ["localhost", { egress: 1 }]),
-    ).rejects.toThrow(TypeError);
-  });
-});
+  },
+  TIMED_OUT_TEST_MS,
+);
 
 test("aborting a lookup rejects it with the reason and aborts its pending exchanges", async () => {
   await withNetwork(async (network) => {
@@ -478,6 +497,64 @@ test("an abort after DNS answers NXDOMAIN, before the lookup settles, rejects wi
   await expect(pending).rejects.toBe(reason);
 });
 
+test(
+  "a SERVFAIL reply is sent again at once, twice per query, then at the second round",
+  async () => {
+    await withNetwork(async (network) => {
+      const lab = labEgress("flaky");
+      const lookups = ["flaky1.test", "flaky2.test", "flaky3.test"].map(async (name) => {
+        const started = Date.now();
+        const answers = await network.lookup(name, { family: 4, egress: lab });
+        return { answers, sent: world.callsFor(name).length, waited: Date.now() - started };
+      });
+      const [once, twice, thrice] = await Promise.all(lookups);
+      expect(once!.answers).toEqual([{ address: "192.0.2.33", family: 4 }]);
+      expect(twice!.answers).toEqual([{ address: "192.0.2.34", family: 4 }]);
+      expect(thrice!.answers).toEqual([{ address: "192.0.2.35", family: 4 }]);
+      expect([once!.sent, twice!.sent, thrice!.sent]).toEqual([2, 3, 4]);
+      // The third SERVFAIL spends the round's budget, so the answer waits for the next round.
+      expect(thrice!.waited).toBeGreaterThanOrEqual(RETRY_ROUND_MS - 50);
+      // The budget is per round, for all queries: A and AAAA's two SERVFAILs each fit in the first.
+      const both = labEgress("flaky-both");
+      const started = Date.now();
+      expect(await network.lookup("flaky2.test", { egress: both })).toEqual([
+        { address: "192.0.2.34", family: 4 },
+      ]);
+      expect(Date.now() - started).toBeLessThan(RETRY_ROUND_MS);
+      expect(world.calls.filter(({ tag }) => tag === "flaky-both").length).toBe(6);
+      // A query that never gets an accepted reply is sent three times in each of the two rounds.
+      expect(
+        (await failure(network.lookup("servfail.test", { family: 4, egress: lab }))).code,
+      ).toBe("EAI_AGAIN");
+      expect(world.callsFor("servfail.test").length).toBe(6);
+    });
+  },
+  TIMED_OUT_TEST_MS,
+);
+
+test(
+  "aborting a lookup waiting to retry rejects at once and sends nothing more",
+  async () => {
+    await withNetwork(async (network) => {
+      const lab = labEgress("retry-abort");
+      const controller = new AbortController();
+      const signal = controller.signal;
+      const pending = network.lookup("flaky3.test", { family: 4, egress: lab, signal });
+      // Three SERVFAIL replies spend the first round's budget.
+      expect(await world.until(() => world.callsFor("flaky3.test").length === 3, WAIT_MS)).toBe(
+        true,
+      );
+      const reason = new Error("caller gave up");
+      controller.abort(reason);
+      await expect(pending).rejects.toBe(reason);
+      // Past the second round's time, no query went out again.
+      await Bun.sleep(RETRY_ROUND_MS + 500);
+      expect(world.callsFor("flaky3.test").length).toBe(3);
+    });
+  },
+  TIMED_OUT_TEST_MS,
+);
+
 test("runtime disposal rejects a pending lookup and aborts its exchanges", async () => {
   const runtime = create();
   const network = await runtime.network();
@@ -521,57 +598,61 @@ test("lookup gives adapters fresh mutable arrays and records", async () => {
   });
 });
 
-test("helpers resolve through the egress they were created with, and stay separate", async () => {
-  await withNetwork(async (network) => {
-    const hosts: NetHost[] = [];
-    const helpers = [
-      { tag: "one", who: "192.0.2.1" },
-      { tag: "two", who: "192.0.2.2" },
-    ].map(({ tag, who }) => {
-      const ring = createRing();
-      const helper = network.createHelper({
-        ring,
-        fetch: async () => new Response(null),
-        egress: labEgress(tag, who),
+test(
+  "helpers resolve through the egress they were created with, and stay separate",
+  async () => {
+    await withNetwork(async (network) => {
+      const hosts: NetHost[] = [];
+      const helpers = [
+        { tag: "one", who: "192.0.2.1" },
+        { tag: "two", who: "192.0.2.2" },
+      ].map(({ tag, who }) => {
+        const ring = createRing();
+        const helper = network.createHelper({
+          ring,
+          fetch: async () => new Response(null),
+          egress: labEgress(tag, who),
+        });
+        const host = new NetHost(ring, helper.handle);
+        hosts.push(host);
+        return { helper, host };
       });
-      const host = new NetHost(ring, helper.handle);
-      hosts.push(host);
-      return { helper, host };
+      const none = (() => {
+        const ring = createRing();
+        const helper = network.createHelper({ ring, fetch: async () => new Response(null) });
+        return { helper, host: new NetHost(ring, helper.handle) };
+      })();
+      try {
+        const answers = await Promise.all(
+          helpers.map(async ({ host }) => {
+            const handle = host.lookupStart("who.test", { family: 4 });
+            const value = await head(host, handle);
+            if (typeof value === "number") throw Error(`lookup failed: ${host.error(handle)}`);
+            return JSON.parse(new TextDecoder().decode(value)) as RuntimeNetworkLookupResult[];
+          }),
+        );
+        expect(answers).toEqual([
+          [{ address: "192.0.2.1", family: 4 }],
+          [{ address: "192.0.2.2", family: 4 }],
+        ]);
+        expect(world.callsFor("who.test").map(({ tag }) => tag)).toEqual(["one", "two"]);
+        const handle = none.host.lookupStart("who.test");
+        expect(await head(none.host, handle)).toBe(ERROR);
+        expect(JSON.parse(String(none.host.error(handle)))).toMatchObject({
+          name: "RuntimeNetworkLookupError",
+          code: "EAI_AGAIN",
+          syscall: "getaddrinfo",
+          hostname: "who.test",
+        });
+        expect(world.callsFor("who.test").length).toBe(2);
+      } finally {
+        for (const host of hosts.concat(none.host)) host.dispose();
+        for (const { helper } of helpers.concat(none)) helper.dispose();
+      }
     });
-    const none = (() => {
-      const ring = createRing();
-      const helper = network.createHelper({ ring, fetch: async () => new Response(null) });
-      return { helper, host: new NetHost(ring, helper.handle) };
-    })();
-    try {
-      const answers = await Promise.all(
-        helpers.map(async ({ host }) => {
-          const handle = host.lookupStart("who.test", { family: 4 });
-          const value = await head(host, handle);
-          if (typeof value === "number") throw Error(`lookup failed: ${host.error(handle)}`);
-          return JSON.parse(new TextDecoder().decode(value)) as RuntimeNetworkLookupResult[];
-        }),
-      );
-      expect(answers).toEqual([
-        [{ address: "192.0.2.1", family: 4 }],
-        [{ address: "192.0.2.2", family: 4 }],
-      ]);
-      expect(world.callsFor("who.test").map(({ tag }) => tag)).toEqual(["one", "two"]);
-      const handle = none.host.lookupStart("who.test");
-      expect(await head(none.host, handle)).toBe(ERROR);
-      expect(JSON.parse(String(none.host.error(handle)))).toMatchObject({
-        name: "RuntimeNetworkLookupError",
-        code: "EAI_AGAIN",
-        syscall: "getaddrinfo",
-        hostname: "who.test",
-      });
-      expect(world.callsFor("who.test").length).toBe(2);
-    } finally {
-      for (const host of hosts.concat(none.host)) host.dispose();
-      for (const { helper } of helpers.concat(none)) helper.dispose();
-    }
-  });
-});
+  },
+  TIMED_OUT_TEST_MS,
+);
 
 test("closing a lookup handle or disposing its helper aborts the pending exchanges", async () => {
   await withNetwork(async (network) => {

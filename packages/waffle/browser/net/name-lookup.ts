@@ -18,6 +18,7 @@ import {
   type LookupAddress,
 } from "./address-order.js";
 import { DnsRcode, DnsType, nameQuery, parsedAnswers, responseRcode } from "./dns-message.js";
+import { sendQueries } from "./dns-send.js";
 import { inetAton, inetNtop, inetPton6, IPV4_BYTES, IPV6_BYTES, mappedIpv6 } from "./inet-text.js";
 import { LookupFamily } from "./net-constants.js";
 
@@ -253,8 +254,9 @@ function fromHosts(file: Uint8Array, name: string, family: Family): Found {
 
 /**
  * musl's `name_from_dns_search` (the synthetic resolv.conf has no `search`), then `name_from_dns`:
- * A is asked before AAAA, the first reply that failed decides the failure, and the replies are
- * read last first, so AAAA answers come before A answers under the 48-address cap.
+ * A is asked before AAAA, both are sent and retried as `__res_msend_rc` does, the first reply that
+ * failed decides the failure, and the replies are read last first, so AAAA answers come before A
+ * answers under the 48-address cap.
  */
 async function fromDns(
   name: string,
@@ -269,7 +271,8 @@ async function fromDns(
   if (family !== LookupFamily.V4) types.push(DnsType.AAAA);
   const queries = types.map((type) => nameQuery(absolute, type));
   if (queries.some((query) => query === undefined)) return undefined;
-  const responses = await Promise.all(queries.map((query) => sources.exchange(query!, signal)));
+  const exchange = (query: Uint8Array, sent: AbortSignal) => sources.exchange(query, sent);
+  const responses = await sendQueries(queries as Uint8Array[], exchange, signal);
   for (const response of responses) {
     const failure = replyFailure(response);
     if (failure !== null) return failure;
@@ -280,20 +283,14 @@ async function fromDns(
 }
 
 /**
- * musl's reading of a reply: null to use its answers, else what the lookup returns. `res_msend`
- * keeps only NOERROR and NXDOMAIN replies, so any other RCODE leaves the guest with no reply when
- * its timeout ends, which is `EAI_AGAIN`.
+ * musl's reading of a reply (lookup_name.c lines 174-178): null to use its answers, else what the
+ * lookup returns. `sendQueries` keeps only NOERROR and NXDOMAIN replies, so no reply by the
+ * timeout is `EAI_AGAIN`.
  */
-function replyFailure(response: Uint8Array): Found | null {
-  if (response.byteLength < HEADER_FLAGS_END) return LookupErrorCode.Again;
-  switch (responseRcode(response)) {
-    case DnsRcode.NoError:
-      return null;
-    case DnsRcode.NxDomain:
-      return undefined;
-    default:
-      return LookupErrorCode.Again;
-  }
+function replyFailure(response: Uint8Array | undefined): Found | null {
+  if (response === undefined || response.byteLength < HEADER_FLAGS_END)
+    return LookupErrorCode.Again;
+  return responseRcode(response) === DnsRcode.NxDomain ? undefined : null;
 }
 
 /**

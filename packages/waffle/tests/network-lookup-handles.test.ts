@@ -11,6 +11,13 @@ import {
 } from "../index.js";
 import type { LookupWorkerMessage } from "./network-lookup-worker.js";
 
+/**
+ * A name with no egress gets SERVFAIL from the kernel forwarder, which musl, and so the lookup,
+ * retries until its 5 s resolv.conf timeout: these caps leave room for that wait.
+ */
+const NO_EGRESS_HEAD_MS = 10_000;
+const NO_EGRESS_TEST_MS = 20_000;
+
 const noFetch = async () => {
   throw Error("Lookup must not use external fetch");
 };
@@ -40,12 +47,13 @@ async function settle() {
   await Bun.sleep(0);
 }
 async function head(host: NetHost, handle: number) {
-  for (let attempt = 0; attempt < 30; attempt++) {
+  const deadline = Date.now() + NO_EGRESS_HEAD_MS;
+  for (;;) {
     const value = host.lookupHead(handle);
     if (value !== AGAIN) return value;
+    if (Date.now() > deadline) throw Error("Lookup head never became ready");
     await Bun.sleep(1);
   }
-  throw Error("Lookup head never became ready");
 }
 function decode(value: Uint8Array | number): unknown {
   if (typeof value === "number") throw Error(`Expected lookup bytes, got ${value}`);
@@ -118,34 +126,38 @@ for (const shared of [false, true]) {
   });
 }
 
-test("runtime-created helpers delegate every option and error to the runtime lookup", async () => {
-  const owner = runtime();
-  const hosts: NetHost[] = [];
-  const cases: [string, RuntimeNetworkLookupOptions][] = [
-    ["localhost", {}],
-    ["127.0.0.1", { family: 4, hints: 0 }],
-    ["::1", { family: 6 }],
-    ["localhost", { family: 6 }],
-    ["::1", { family: 4 }],
-    ["LOCALHOST", {}],
-    ["localhost", { hints: 1 }],
-    ["example.com", {}],
-    ["", {}],
-  ];
-  try {
-    const network = await owner.network();
-    for (const [hostname, options] of cases) {
-      const ring = createRing();
-      const helper = network.createHelper({ ring, fetch: noFetch });
-      const host = new NetHost(ring, helper.handle);
-      hosts.push(host);
-      await expectPolicy(network, host, hostname, options);
+test(
+  "runtime-created helpers delegate every option and error to the runtime lookup",
+  async () => {
+    const owner = runtime();
+    const hosts: NetHost[] = [];
+    const cases: [string, RuntimeNetworkLookupOptions][] = [
+      ["localhost", {}],
+      ["127.0.0.1", { family: 4, hints: 0 }],
+      ["::1", { family: 6 }],
+      ["localhost", { family: 6 }],
+      ["::1", { family: 4 }],
+      ["LOCALHOST", {}],
+      ["localhost", { hints: 1 }],
+      ["example.com", {}],
+      ["", {}],
+    ];
+    try {
+      const network = await owner.network();
+      for (const [hostname, options] of cases) {
+        const ring = createRing();
+        const helper = network.createHelper({ ring, fetch: noFetch });
+        const host = new NetHost(ring, helper.handle);
+        hosts.push(host);
+        await expectPolicy(network, host, hostname, options);
+      }
+    } finally {
+      for (const host of hosts) host.dispose();
+      await owner.dispose();
     }
-  } finally {
-    for (const host of hosts) host.dispose();
-    await owner.dispose();
-  }
-});
+  },
+  NO_EGRESS_TEST_MS,
+);
 
 test("lookup helpers within one runtime retain separate same-numbered handles and cancellation", async () => {
   const owner = runtime();
@@ -394,7 +406,7 @@ async function blockedLookup(
   const result = Promise.withResolvers<Extract<LookupWorkerMessage, { kind: "result" }>>();
   const timeout = setTimeout(
     () => result.reject(Error("Lookup worker did not reach a terminal head")),
-    2000,
+    NO_EGRESS_HEAD_MS,
   );
   let stopped = false;
   let request: NetRequest | undefined;
@@ -437,30 +449,36 @@ for (const [hostname, options] of [
   ["::1", { family: 6 }],
   ["example.com", {}],
 ] satisfies [string, RuntimeNetworkLookupOptions][]) {
-  test(`actual Worker resolves ${hostname} through the ring while blocked in poll`, async () => {
-    const owner = runtime();
-    try {
-      const network = await owner.network();
-      const ring = createRing();
-      const helper = network.createHelper({ ring, fetch: noFetch });
-      const completed = await blockedLookup(helper, ring, hostname, options);
-      expect(completed.messageEvents).toBe(0);
-      expect(completed.polls).toBeGreaterThan(0);
-      expect(completed.closed).toBe(BADF);
-      if (hostname === "example.com") {
-        expect(completed.head).toBe(ERROR);
-        expect(JSON.parse(String(completed.error))).toMatchObject({
-          name: "RuntimeNetworkLookupError",
-          code: "EAI_AGAIN",
-          hostname,
-          syscall: "getaddrinfo",
-        });
-      } else
-        expect(JSON.parse(String(completed.head))).toEqual(await network.lookup(hostname, options));
-    } finally {
-      await owner.dispose();
-    }
-  });
+  test(
+    `actual Worker resolves ${hostname} through the ring while blocked in poll`,
+    async () => {
+      const owner = runtime();
+      try {
+        const network = await owner.network();
+        const ring = createRing();
+        const helper = network.createHelper({ ring, fetch: noFetch });
+        const completed = await blockedLookup(helper, ring, hostname, options);
+        expect(completed.messageEvents).toBe(0);
+        expect(completed.polls).toBeGreaterThan(0);
+        expect(completed.closed).toBe(BADF);
+        if (hostname === "example.com") {
+          expect(completed.head).toBe(ERROR);
+          expect(JSON.parse(String(completed.error))).toMatchObject({
+            name: "RuntimeNetworkLookupError",
+            code: "EAI_AGAIN",
+            hostname,
+            syscall: "getaddrinfo",
+          });
+        } else
+          expect(JSON.parse(String(completed.head))).toEqual(
+            await network.lookup(hostname, options),
+          );
+      } finally {
+        await owner.dispose();
+      }
+    },
+    NO_EGRESS_TEST_MS,
+  );
 }
 
 const malformedModes = [
