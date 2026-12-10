@@ -146,7 +146,16 @@ function frames() {
 function open() {
   const request = { v: 1, token: "t", host: "bücher.example", port: 80, window: 262144 } as const;
   const encoded = encodeOpenHeader(request);
+  const pinned = { ...request, host: "93.184.216.34", names: ["a.example", "b.example"] };
+  if (JSON.stringify(parseOpen(JSON.stringify(pinned))) !== JSON.stringify(pinned))
+    throw new Error("pinned open did not round-trip");
   const invalid: [string, string][] = [
+    ["names-not-array", JSON.stringify({ ...pinned, names: "a.example" })],
+    ["names-null", JSON.stringify({ ...pinned, names: null })],
+    ["names-non-string", JSON.stringify({ ...pinned, names: [1] })],
+    ["names-three", JSON.stringify({ ...pinned, names: ["a.example", "b.example", "c.example"] })],
+    ["names-empty", JSON.stringify({ ...pinned, names: [] })],
+    ["names-empty-named-host", JSON.stringify({ ...request, names: [] })],
     ["missing-window", JSON.stringify({ v: 1, token: "t", host: "a.example", port: 80 })],
     ["window-below-16384", JSON.stringify({ ...request, window: 16383 })],
     ["window-above-262144", JSON.stringify({ ...request, window: 262145 })],
@@ -165,6 +174,7 @@ function open() {
   }
   return {
     request,
+    pinned,
     webtransportEncoding: hex(encoded),
     maxOpenBytes: 8192,
     invalid: invalid.map(([label, text]) => ({ label, text, result: "protocol" })),

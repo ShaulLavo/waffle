@@ -176,3 +176,49 @@ test("ambiguous destinations fail as redacted policy errors before token retriev
   expect(calls).toBe(0);
   await relay.close();
 });
+
+test("a numeric target sends its canonical candidate names in the open header", async () => {
+  const run = fixture();
+  const names = ["WWW.Example.", "cdn.example"];
+  const stream = await run.relay.connect(
+    { host: "::ffff:93.184.216.34", port: 80, names },
+    new AbortController().signal,
+  );
+  expect(JSON.parse(run.frames[0] as string)).toMatchObject({
+    host: "93.184.216.34",
+    port: 80,
+    names: ["www.example", "cdn.example"],
+  });
+  await stream.writable.abort();
+  const bare = fixture();
+  await bare.relay.connect(
+    { host: "93.184.216.34", port: 80, names: [] },
+    new AbortController().signal,
+  );
+  expect(JSON.parse(bare.frames[0] as string)).not.toHaveProperty("names");
+  await Promise.all([run.relay.close(), bare.relay.close()]);
+});
+
+test("names the relay would refuse fail before token retrieval", async () => {
+  let calls = 0;
+  const relay = createRelayConnect({
+    endpoint: "https://relay.example/",
+    getToken: () => {
+      calls++;
+      return "fixture";
+    },
+  });
+  for (const target of [
+    { host: "db.example", port: 80, names: ["db.example"] },
+    { host: "8.8.8.8", port: 80, names: ["a.example", "b.example", "c.example"] },
+    { host: "8.8.8.8", port: 80, names: ["8.8.4.4"] },
+    { host: "8.8.8.8", port: 80, names: ["bad..example"] },
+    { host: "8.8.8.8", port: 80, names: [1 as unknown as string] },
+  ])
+    await expect(relay.connect(target, new AbortController().signal)).rejects.toHaveProperty(
+      "code",
+      "EACCES",
+    );
+  expect(calls).toBe(0);
+  await relay.close();
+});

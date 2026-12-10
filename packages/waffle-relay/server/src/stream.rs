@@ -317,6 +317,7 @@ async fn admit_and_dial(
         token: &header.token,
         host: &header.host,
         port: header.port,
+        names: &header.names,
         now_seconds: unix_seconds(),
         now_ms: relay.monotonic_ms(),
     };
@@ -889,6 +890,7 @@ mod tests {
             token: &token,
             host: "db.example",
             port: Some(5432),
+            names: &[],
             now_seconds: 100,
             now_ms: 0,
         };

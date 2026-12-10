@@ -12,10 +12,12 @@
 // <host>:<pid>; a run killed outright (SIGKILL) cannot tear down, so each run first removes the
 // resources of owners on this host whose process is gone, by that exact label, never by prune. A creation that loses a name race to another run
 // creates nothing with this label. CONFORMANCE_LAB_DOCKER and CONFORMANCE_LAB_IP replace the docker
-// and ip commands (the meta test uses stubs). CONFORMANCE_LAB_SUBNET (default 11.250.1.0/24) must be
-// a free /24 of public addresses: no Docker subnet and no host route in any table may share an
-// address with it (lab/subnets.ts compares ranges). The server's policy only dials public answers,
-// and the network is --internal, so nothing is routed off the host. The selected server binary is passed through.
+// and ip commands (the meta test uses stubs). CONFORMANCE_LAB_CURL names a prebuilt curl.wasm for
+// the real-client rows; without it the runner builds one (scripts/curl-fixture.ts).
+// CONFORMANCE_LAB_SUBNET (default 11.250.1.0/24) must be a free /24 of public addresses: no Docker
+// subnet and no host route in any table may share an address with it (lab/subnets.ts compares
+// ranges). The server's policy only dials public answers, and the network is --internal, so nothing
+// is routed off the host. The selected server binary is passed through.
 import { execFileSync, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { hostname } from "node:os";
@@ -24,6 +26,7 @@ import { join, resolve } from "node:path";
 import type { Table } from "./dns.ts";
 import { scratchRoot } from "../launcher.ts";
 import { relayServerBinary } from "../../scripts/build-server.ts";
+import { curlFixture } from "../../scripts/curl-fixture.ts";
 import { asError, describe } from "../support/describe.ts";
 import { overlap, routedSubnets } from "./subnets.ts";
 
@@ -41,6 +44,8 @@ const lab = {
   rows: `${base}.50`,
   unreachable: `${base}.200`,
 };
+/** Where the rows container sees curl.wasm. */
+const CURL_IN_LAB = "/opt/waffle-fixtures/curl.wasm";
 const runId = randomBytes(6).toString("hex");
 /** Marks every resource this run creates. */
 const LABEL = `relay-conformance.run=${runId}`;
@@ -99,6 +104,11 @@ function table(): Table {
       AAAA: { delay: 4000, addresses: [] },
     },
     "empty.qual.test": {},
+    // Pinned admission (lab/pinned.test.ts).
+    "second.qual.test": { A: [lab.canary] },
+    "override.qual.test": { A: [lab.canary] },
+    "elsewhere.qual.test": { A: [lab.unreachable] },
+    "rotate.qual.test": { A: { rotate: [[lab.canary], [lab.unreachable]] } },
   };
 }
 
@@ -256,6 +266,7 @@ try {
   // Bun's isolated installs link node_modules into the package cache.
   const cache = execFileSync("bun", ["pm", "cache"], { cwd: root, encoding: "utf8" }).trim();
   const serverBin = relayServerBinary();
+  const curl = process.env.CONFORMANCE_LAB_CURL ?? (await curlFixture());
   mutated = true;
   execFileSync(DOCKER, ["build", "-q", ...LABELS, "-t", names.image, "-"], {
     input: `FROM ${IMAGE}\n`,
@@ -322,6 +333,10 @@ try {
       `${serverBin}:/usr/local/bin/waffle-relay-server:ro`,
       "-e",
       "WAFFLE_RELAY_SERVER_BIN=/usr/local/bin/waffle-relay-server",
+      "-v",
+      `${curl}:${CURL_IN_LAB}:ro`,
+      "-e",
+      `CONFORMANCE_LAB_CURL=${CURL_IN_LAB}`,
       "--tmpfs",
       "/tmp:rw,exec,size=512m",
       "-e",
