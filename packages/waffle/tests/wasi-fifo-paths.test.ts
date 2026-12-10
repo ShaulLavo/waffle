@@ -442,9 +442,17 @@ test("stat follows a stdio or descriptor name to the open file, as Linux's magic
     const expected = g.statRecord();
     expect([name, g.stat(name)]).toEqual([name, SUCCESS]);
     expect([name, g.statRecord()]).toEqual([name, expected]);
+    // Without the follow flag the name is the link itself, never the open file (lstat).
+    expect([name, g.stat(name, NOFOLLOW)]).not.toEqual([name, SUCCESS]);
   }
   expect(g.stat("dev/fd/99")).toBe(ENOENT);
   expect(g.stat(`dev/fd/${file}/`)).toBe(ENOTDIR);
+  // A trailing slash follows the link even without the follow flag, as on Linux.
+  expect(g.stat(`dev/fd/${file}/`, NOFOLLOW)).toBe(ENOTDIR);
+  expect(g.fdStat(dir)).toBe(SUCCESS);
+  const dirRecord = g.statRecord();
+  expect(g.stat(`dev/fd/${dir}/`, NOFOLLOW)).toBe(SUCCESS);
+  expect(g.statRecord()).toEqual(dirRecord);
 });
 
 test("path_truncate reaches a descriptor's inode through /dev/fd and /proc/self/fd", () => {

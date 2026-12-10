@@ -865,7 +865,7 @@ export class Wasi {
       if (typeof path === "number" && path !== ENOENT) return path;
       const missed = resolveMissedPath(this.state, entry, name, follow, handle);
       if (typeof missed === "number") return missed;
-      // As Linux's magic links, a followed descriptor name reports the open file's stat.
+      // As with Linux's magic links, a followed descriptor name reports the open file's stat.
       if (missed !== undefined && "source" in missed && follow) {
         const source = this.state.descriptors.get(missed.source);
         return source ? this.fdFilestat(source.resource, buf, record) : ENOENT;
