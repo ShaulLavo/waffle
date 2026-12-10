@@ -7,6 +7,7 @@ import { KernelProcessTable } from "../vfs/kernel/process-table.js";
 import { TmpfsBudget, TmpfsDriver } from "../vfs/tmpfs.js";
 import { VfsKernelDispatcher } from "../vfs/transport/kernel-dispatcher.js";
 import { LaneSupervisor } from "../vfs/transport/supervisor.js";
+import { InstanceSetup } from "./vfs-test-fs-setup.js";
 
 interface InstanceEntry {
   readonly dispatcher: VfsKernelDispatcher;
@@ -33,6 +34,8 @@ type WorkerMsg =
       readonly cwd?: string;
       readonly park?: SharedArrayBuffer;
       readonly port: MessagePort;
+      /** One `Int32Array` word this Worker sets to an `InstanceSetup` state when setup ends. */
+      readonly setup?: SharedArrayBuffer;
     }
   | {
       readonly type: "attach-lane";
@@ -135,7 +138,23 @@ function startInstance(msg: Extract<WorkerMsg, { type: "create-instance" }>): vo
       ...(msg.park ? { park: msg.park } : {}),
     });
   })();
+  if (msg.setup) reportSetup(msg.instanceId, ready, new Int32Array(msg.setup));
   instances.set(msg.instanceId, { dispatcher, supervisor, processTable, ready });
+}
+
+/** Store `ready`'s outcome in `setup` and wake the constructor waiting on it. */
+function reportSetup(instanceId: number, ready: Promise<void>, setup: Int32Array): void {
+  const settle = (state: number) => {
+    Atomics.store(setup, 0, state);
+    Atomics.notify(setup, 0);
+  };
+  ready.then(
+    () => settle(InstanceSetup.READY),
+    (error: unknown) => {
+      console.error(`test filesystem ${instanceId} setup failed:`, error);
+      settle(InstanceSetup.FAILED);
+    },
+  );
 }
 
 function testCaller(context: number, uid = 1000) {

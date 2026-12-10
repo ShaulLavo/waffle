@@ -17,6 +17,7 @@ import {
   type VfsIdentity,
 } from "../vfs/runtime-bridge.js";
 import { VfsGuestClient } from "../vfs/transport/guest-client.js";
+import { INSTANCE_SETUP_CAP_MS, InstanceSetup } from "./vfs-test-fs-setup.js";
 import { LANE_TOTAL_BYTES, WORD_OWNER_EPOCH } from "../vfs/transport/lane-layout.js";
 import { VfsWasiFileSystem, type VfsWasiFileSystemOptions } from "../vfs/wasi/adapter.js";
 import type { StagedSuccessor } from "../browser/process-broker/contracts.js";
@@ -63,6 +64,19 @@ export function startTestVfsWorker(): Promise<void> {
   });
   getSharedWorker().postMessage({ type: "ping", port: channel.port2 }, [channel.port2]);
   return ready;
+}
+
+/**
+ * Wait, up to a generous cap, for the kernel Worker to finish setting up `instanceId`, and throw
+ * if it failed or never finished, so a broken setup fails the test instead of hanging it.
+ */
+function awaitInstanceSetup(worker: Worker, instanceId: number, setup: Int32Array): void {
+  Atomics.wait(setup, 0, InstanceSetup.PENDING, INSTANCE_SETUP_CAP_MS);
+  const state = Atomics.load(setup, 0);
+  if (state === InstanceSetup.READY) return;
+  worker.postMessage({ type: "dispose-instance", instanceId });
+  const outcome = state === InstanceSetup.FAILED ? "failed" : "did not finish";
+  throw new Error(`Test filesystem ${instanceId} setup ${outcome}; the kernel Worker logged why`);
 }
 
 const cleanupRegistry = new FinalizationRegistry<number>((instanceId) => {
@@ -152,6 +166,7 @@ export class TestVfs extends VfsWasiFileSystem {
     Atomics.store(new Int32Array(sab), WORD_OWNER_EPOCH, 1);
     const channel = new MessageChannel();
     const worker = getSharedWorker();
+    const setup = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
     worker.postMessage(
       {
         type: "create-instance",
@@ -165,9 +180,11 @@ export class TestVfs extends VfsWasiFileSystem {
         ...(options.readOnlyBindAt ? { readOnlyBindAt: options.readOnlyBindAt } : {}),
         ...(options.uid === undefined ? {} : { uid: options.uid }),
         port: channel.port1,
+        setup: setup.buffer,
       },
       [channel.port1],
     );
+    awaitInstanceSetup(worker, instanceId, setup);
     const client = new VfsGuestClient({
       laneId,
       sab,

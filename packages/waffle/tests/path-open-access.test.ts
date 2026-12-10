@@ -8,6 +8,11 @@ import {
 } from "../core/rights.js";
 import { O_WRITE } from "../core/wasi/constants.js";
 import { installLibcProfile } from "../core/wasi/libc-profile.js";
+import { NodeKinds } from "../core/node-kinds.js";
+import { ACCESS_WRITE, checkInodeAccess } from "../vfs/permissions.js";
+import { Errno, type VfsErrnoError } from "../vfs/errno.js";
+import { TmpfsDriver } from "../vfs/tmpfs.js";
+import { ROOT_CALLER } from "../vfs/types.js";
 import { LOOKUP_SYMLINK_FOLLOW, O_DIRECTORY, O_TRUNC } from "../core/wasi/preview1-flags.js";
 import { guestFunction, guestModule } from "./fixtures/publication-wasm.js";
 import { createPathOpenHost } from "./fixtures/wasi-path-open-host.js";
@@ -178,4 +183,51 @@ test("a reopen never widens a descriptor whose rights were narrowed", () => {
   expect(observed).toEqual(expected);
   expect(g.size("/file")).toBe(CONTENT.length);
   g.host.close(source.fd);
+});
+
+test("path_open_cooperative leaves access to the kernel's open too", () => {
+  const g = guest(OWNER);
+  g.fs.writeFile("/locked", CONTENT, 0o444);
+  g.fs.writeFile("/file", CONTENT, 0o644);
+  // The cooperative open asks for every right, so it is a read-write open.
+  const errnos = {
+    owner: g.host.openCooperative("locked").errno,
+    ownerTruncating: g.host.openCooperative("locked", { oflags: O_TRUNC }).errno,
+    readOnlyMount: g.host.openCooperative("ro/file").errno,
+    readOnlyMountTruncating: g.host.openCooperative("ro/file", { oflags: O_TRUNC }).errno,
+  };
+  expect(errnos).toEqual({
+    owner: EACCES,
+    ownerTruncating: EACCES,
+    readOnlyMount: EROFS,
+    readOnlyMountTruncating: EROFS,
+  });
+  expect({ locked: g.size("/locked"), file: g.size("/file") }).toEqual({
+    locked: CONTENT.length,
+    file: CONTENT.length,
+  });
+});
+
+test("the kernel's access check lets only the superuser write a 0444 file, and only off a read-only mount", async () => {
+  // The guest tests above build their filesystems as the superuser, so they cannot run without
+  // this rule; this checks it directly.
+  const driver = new TmpfsDriver({ uid: OWNER, gid: OWNER });
+  const root = await driver.getattr(ROOT_CALLER, driver.rootInode);
+  const locked = { ...root, kind: NodeKinds.FILE, mode: 0o444 };
+  const writable = { readOnly: false, noexec: false, nodev: false };
+  const readOnly = { ...writable, readOnly: true };
+  const errno = (uid: number, mountFlags: typeof writable) => {
+    const caller = { uid, gid: uid, groups: [], contextKey: 0, umask: 0 };
+    try {
+      checkInodeAccess(caller, locked, ACCESS_WRITE, mountFlags);
+      return 0;
+    } catch (error) {
+      return (error as VfsErrnoError).errno;
+    }
+  };
+  expect({
+    superuser: errno(SUPERUSER, writable),
+    owner: errno(OWNER, writable),
+    superuserReadOnly: errno(SUPERUSER, readOnly),
+  }).toEqual({ superuser: 0, owner: Errno.EACCES, superuserReadOnly: Errno.EROFS });
 });
