@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{SUSPEND, analyze_input, analyze_side, rules};
+use common::{PASS_ROOT, SUSPEND, analyze_input, analyze_side, rules};
 use wafflify::admit::Side;
 
 /// A closure function that calls the intrinsic, wrapped around `body`.
@@ -11,13 +11,14 @@ fn in_closure(prelude: &str, params: &str, body: &str) -> String {
         "(module {SUSPEND} {prelude}
            (func $f {params}
              (drop (call $suspend (i32.const 0) (i32.const 0)))
-             {body}))"
+             {body})
+           {PASS_ROOT})"
     )
 }
 
 /// A function outside the closure, wrapped around `body`.
 fn outside_closure(prelude: &str, params: &str, body: &str) -> String {
-    format!("(module {SUSPEND} {prelude} (func $g {params} {body}))")
+    format!("(module {SUSPEND} {prelude} (func $g {params} {body}) {PASS_ROOT})")
 }
 
 fn assert_rejected(wat: &str, rule: &str) {
@@ -227,7 +228,8 @@ fn reference_live_across_site() {
         "(module {SUSPEND}
            (func (param externref) (result externref)
              (local.get 0)
-             (block (drop (call $suspend (i32.const 0) (i32.const 0))))))"
+             (block (drop (call $suspend (i32.const 0) (i32.const 0)))))
+           {PASS_ROOT})"
     ));
     let [rejection] = analysis.rejections.as_slice() else {
         panic!("expected one rejection, got {:?}", analysis.rejections);
@@ -242,7 +244,8 @@ fn reference_live_across_site() {
         "(module {SUSPEND}
            (func (param externref) (result i32)
              (drop (local.get 0))
-             (call $suspend (i32.const 0) (i32.const 0))))"
+             (call $suspend (i32.const 0) (i32.const 0)))
+           {PASS_ROOT})"
     ));
 }
 
@@ -262,7 +265,7 @@ fn suspend_import() {
         "(module (import \"wafflify\" \"other\" (func)))",
         "suspend-import",
     );
-    assert_admitted(&format!("(module {SUSPEND})"));
+    assert_admitted(&format!("(module {SUSPEND} {PASS_ROOT})"));
 }
 
 #[test]
@@ -281,7 +284,8 @@ fn intrinsic_after_pass() {
 fn rejection_names_function_and_offset() {
     let wat = format!(
         "(module {SUSPEND} (func $h)
-           (func $caller (drop (call $suspend (i32.const 0) (i32.const 0))) (return_call $h)))"
+           (func $caller (drop (call $suspend (i32.const 0) (i32.const 0))) (return_call $h))
+           {PASS_ROOT})"
     );
     let analysis = analyze_input(&wat);
     let [rejection] = analysis.rejections.as_slice() else {
@@ -353,7 +357,8 @@ fn declared_supertype() {
                (type $open (sub (func (result i32))))
                (table 1 funcref) (elem (i32.const 0) $g)
                (func $g (type $open) (call $suspend (i32.const 0) (i32.const 0)))
-               (func $f (result i32) (call_indirect (type $open) (i32.const 0))))"
+               (func $f (result i32) (call_indirect (type $open) (i32.const 0)))
+               {PASS_ROOT})"
     ));
 }
 
@@ -386,4 +391,124 @@ fn out_of_range_indices_are_errors() {
             "{body}: expected an invalid-module error"
         );
     }
+}
+
+#[test]
+fn unroutable() {
+    let catch_into_loop = format!(
+        "(module {SUSPEND} (tag $t)
+           (func
+             (loop $l
+               (drop (call $suspend (i32.const 0) (i32.const 0)))
+               (try_table (catch $t $l) (nop))))
+           {PASS_ROOT})"
+    );
+    assert_eq!(rules(&catch_into_loop), ["unroutable"]);
+    let loop_parameters = format!(
+        "(module {SUSPEND} (type $p (func (param i32) (result i32)))
+           (func (result i32)
+             (i32.const 1)
+             (loop (type $p) (i32.add (call $suspend (i32.const 0) (i32.const 0)))))
+           {PASS_ROOT})"
+    );
+    assert_eq!(rules(&loop_parameters), ["unroutable"]);
+    // Neither loop holds a site, so no route enters it.
+    assert_admitted(&format!(
+        "(module {SUSPEND} (tag $t) (type $p (func (param i32) (result i32)))
+           (func (result i32)
+             (drop (call $suspend (i32.const 0) (i32.const 0)))
+             (loop $l (try_table (catch $t $l) (nop)))
+             (i32.const 1)
+             (loop (type $p) (i32.add (i32.const 1))))
+           {PASS_ROOT})"
+    ));
+}
+
+/// A call in code the validator marks unreachable never runs, so it is not a site, even inside
+/// a construct opened there.
+#[test]
+fn dead_code_holds_no_site() {
+    assert_admitted(&format!(
+        "(module {SUSPEND} (type $p (func (param i32) (result i32)))
+           (func (result i32)
+             (drop (call $suspend (i32.const 0) (i32.const 0)))
+             (i32.const 1)
+             (loop (type $p)
+               (return (i32.const 2))
+               (block (result i32) (call $suspend (i32.const 0) (i32.const 0)))
+               (i32.add)))
+           {PASS_ROOT})"
+    ));
+}
+
+#[test]
+fn no_memory() {
+    let wat = format!(
+        "(module {SUSPEND}
+           (func (export \"_start\") (drop (call $suspend (i32.const 0) (i32.const 0)))))"
+    );
+    assert_eq!(rules(&wat), ["no-memory"]);
+}
+
+#[test]
+fn missing_root() {
+    let other_name = format!(
+        "(module {SUSPEND} (memory 1)
+           (func (export \"main\") (drop (call $suspend (i32.const 0) (i32.const 0)))))"
+    );
+    assert_eq!(rules(&other_name), ["missing-root"]);
+    // The root wrapper calls a body it instruments, so an imported `_start` is not a root.
+    let imported = format!(
+        "(module {SUSPEND} (import \"env\" \"start\" (func $start)) (memory 1)
+           (export \"_start\" (func $start))
+           (func (drop (call $suspend (i32.const 0) (i32.const 0)))))"
+    );
+    assert_eq!(rules(&imported), ["missing-root"]);
+    // A module that doesn't import the intrinsic isn't rewritten, so it needs neither.
+    assert_admitted("(module (func (export \"main\")))");
+}
+
+/// The leaf replaces the import, so the import may only be called directly. Every other way to
+/// reach it would leave a table entry, a global or an export pointing at a removed function.
+#[test]
+fn suspend_referenced() {
+    let uses = [
+        "(table 1 funcref) (elem (i32.const 0) $suspend)",
+        "(table 1 funcref (ref.func $suspend))",
+        "(global funcref (ref.func $suspend))",
+        r#"(export "suspend" (func $suspend))"#,
+        "(elem declare func $suspend) (func (drop (ref.func $suspend)))",
+    ];
+    for used in uses {
+        let wat = format!(
+            "(module {SUSPEND} {used}
+               (func (drop (call $suspend (i32.const 0) (i32.const 64))))
+               {PASS_ROOT})"
+        );
+        assert_eq!(rules(&wat), ["suspend-referenced"], "{used}");
+    }
+}
+
+#[test]
+fn pass_export_names_are_reserved() {
+    for name in wafflify::abi::PASS_EXPORTS {
+        let wat = format!("(module {SUSPEND} (func (export \"{name}\")) {PASS_ROOT})");
+        assert_eq!(rules(&wat), ["intrinsic-after-pass"], "{name}");
+        assert_admitted(&format!("(module (func (export \"{name}\")))"));
+    }
+}
+
+/// The globals image is one record, so it has the same limit as a frame's.
+#[test]
+fn record_too_large() {
+    let v128 = wafflify::runtime::value_bytes(wasmparser::ValType::V128);
+    let fits = (wafflify::runtime::MAX_RECORD_BYTES - wafflify::abi::record::TRAILER_BYTES) / v128;
+    let globals = |count: u32| -> String {
+        (0..count)
+            .map(|_| "(global (mut v128) (v128.const i64x2 0 0))")
+            .collect()
+    };
+    let wat = |count: u32| format!("(module {SUSPEND} {} {PASS_ROOT})", globals(count));
+    assert_admitted(&wat(fits));
+    assert_eq!(rules(&wat(fits + 1)), ["record-too-large"]);
 }

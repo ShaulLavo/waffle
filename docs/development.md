@@ -217,7 +217,7 @@ the original monotonic deadline. Handshakes have ten-second hang caps; the whole
 has a two-minute supervisor. It runs once in the serial portion of the CI runtime job. Playwright WebKit is
 engine coverage, not native Safari qualification.
 
-The WebAssembly tool is its own Cargo workspace in `crates/`, separate from the program workspace at the root. From `crates/`, `cargo test` tests it, and `cargo build -p wafflify --target wasm32-unknown-unknown` builds its Wasm form. `cargo run -p wafflify-cli -- report <module.wasm> --json --leaf <module.name>` prints a module's fork admission, closure and projected transform cost. `cargo run -p wafflify-cli -- abi --json` prints the fork continuation ABI constants.
+The WebAssembly tool is its own Cargo workspace in `crates/`, separate from the program workspace at the root. From `crates/`, `cargo test` tests it, and `cargo build -p wafflify --target wasm32-unknown-unknown` builds its Wasm form. `cargo run -p wafflify-cli -- report <module.wasm> --json --leaf <module.name>` prints a module's fork admission, closure and projected transform cost. `cargo run -p wafflify-cli -- abi --json` prints the fork continuation ABI constants. The round-trip tests drive the generated runtime through hand-instrumented programs, capturing and rewinding on the same Wasmtime instance and on a fresh one. `WAFFLIFY_FUZZ_CASES` and `WAFFLIFY_FUZZ_SEED` size and seed the fuzz sweep of generated programs.
 
 The libc suite builds guest binaries with a pinned wasi-sdk and runs them under Wasmtime. See [Guest libc](wasi-libc.md) for its requirements. `bun run test:libc` runs it.
 
@@ -235,7 +235,7 @@ The libc suite builds guest binaries with a pinned wasi-sdk and runs them under 
 | `packages/waffle/tests/`     | Unit tests, browser runners and fixtures.                                                  |
 | `packages/waffle/testing/`   | The published `./testing/*` helpers and the files they need. `tests/` is never published.  |
 | `packages/waffle/tooling/`   | Size gate, quality probes, benchmark and storage tooling.                                  |
-| `crates/wafflify/`           | The Rust WebAssembly tool ([ADR 009](adr/009-rust-for-wasm-tooling.md)): fork admission and closure analysis. `crates/wafflify-cli/` is its native driver. |
+| `crates/wafflify/`           | The Rust WebAssembly tool ([ADR 009](adr/009-rust-for-wasm-tooling.md)): fork admission, closure analysis, and the code the fork transform generates once per module. `crates/wafflify-cli/` is its native driver. |
 | `site/`                      | The landing page. It has its own `package.json` and [README](../site/README.md).           |
 | `docs/`                      | These docs. [The index](README.md) maps them by kind.                                      |
 | `.internal/`                 | Working notes. Not user documentation.                                                     |
