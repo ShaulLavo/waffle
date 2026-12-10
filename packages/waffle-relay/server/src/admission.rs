@@ -135,11 +135,10 @@ impl Admissions {
     }
 
     /// Counts one attempt for `key` without a concurrency slot: a UDP association's admission of a
-    /// new destination, admitted or denied. The caller holds the subject's [`SubjectAdmission`],
-    /// so the subject is in the table.
+    /// new destination, admitted or denied. The caller holds the subject's [`SubjectAdmission`].
     pub fn attempt(&self, key: &str, now_ms: u64) -> Result<(), LimitReached> {
         let mut state = lock(&self.state);
-        let subject = self.entry(&mut state, key, now_ms)?;
+        let subject = held(&mut state, key)?;
         match subject.count_attempt(now_ms, self.attempts_per_minute) {
             true => Ok(()),
             false => Err(LimitReached),
@@ -147,10 +146,11 @@ impl Admissions {
     }
 
     /// Counts one outbound datagram of `bytes` payload bytes for `key` in its fixed one-second
-    /// window. Over either per-second limit the datagram is dropped and not counted.
+    /// window. Over either per-second limit the datagram is dropped and not counted. The caller
+    /// holds the subject's [`SubjectAdmission`].
     pub fn datagram(&self, key: &str, bytes: usize, now_ms: u64) -> Result<(), LimitReached> {
         let mut state = lock(&self.state);
-        let subject = self.entry(&mut state, key, now_ms)?;
+        let subject = held(&mut state, key)?;
         if now_ms.saturating_sub(subject.second) >= SECOND_MS {
             subject.datagrams = 0;
             subject.bytes = 0;
@@ -207,6 +207,12 @@ impl Drop for SubjectAdmission {
             subject.active -= 1;
         }
     }
+}
+
+/// The entry of a subject whose slot the caller holds: one lookup, no pruning. An active subject
+/// is never pruned, so a missing one means no slot is held, and the caller is refused.
+fn held<'a>(state: &'a mut State, key: &str) -> Result<&'a mut Subject, LimitReached> {
+    state.subjects.get_mut(key).ok_or(LimitReached)
 }
 
 /// Admission state stays consistent even if a holder panicked: every critical section is a
@@ -361,6 +367,23 @@ mod tests {
         // An empty datagram is still a datagram.
         assert_eq!(admissions.datagram("a", 0, 3), Err(LimitReached));
         assert_eq!(admissions.datagram("a", 100, 1000), Ok(()));
+    }
+
+    #[test]
+    fn datagrams_and_attempts_look_up_only_a_held_subject() {
+        let admissions = admissions(64, 16, 30, 8);
+        // `b` is inactive and its minute has ended: a path that inserts would prune it.
+        drop(admissions.subject("b", 0).unwrap());
+        let _held = admissions.subject("a", 60_000).unwrap();
+        assert_eq!(admissions.counts().subjects, 1);
+        drop(admissions.subject("b", 60_000).unwrap());
+        assert_eq!(admissions.datagram("a", 1, 200_000), Ok(()));
+        assert_eq!(admissions.attempt("a", 200_000), Ok(()));
+        assert_eq!(admissions.counts().subjects, 2);
+        // Without a held slot there is nothing to count against.
+        assert_eq!(admissions.datagram("c", 1, 200_000), Err(LimitReached));
+        assert_eq!(admissions.attempt("c", 200_000), Err(LimitReached));
+        assert_eq!(admissions.counts().subjects, 2);
     }
 
     #[test]

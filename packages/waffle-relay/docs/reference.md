@@ -39,7 +39,8 @@ with the TCP open's error codes.
 The association has `trySend({ host, port, names? }, bytes)`, `writable()`, `onDatagram(handler)`,
 `closed` and `close()`. `host` is an IP literal and `names` (at most two hostnames) may admit it, as
 a TCP pin's do. `trySend` returns false while the carrier holds more than 256 KiB, until
-`writable()` settles, and throws `EACCES` for a target or payload the relay would refuse.
+`writable()` settles, and throws `EACCES` for a target or payload the relay would refuse, such as an
+IPv6 peer on a family `4` association (an IPv4-mapped address is its IPv4 peer).
 `onDatagram` receives each datagram with its `{ address, port, family }` source. `closed` settles
 with the failure that ended the association, or undefined after `close()`.
 
@@ -146,15 +147,15 @@ opens a dual-stack socket that also reaches IPv4 peers; family `4` reaches IPv4 
 After the reply every message is binary, at most 66,056 bytes in either direction. Integers are
 big-endian. A client datagram is:
 
-| Bytes      | Field                                                     |
-| ---------- | --------------------------------------------------------- |
-| 1          | type `0`                                                  |
-| 2          | destination port, 1 to 65535                              |
-| 1          | address family, `4` or `6`                                |
-| 4 or 16    | destination address                                       |
-| 1          | name count, 0 to 2                                        |
-| 1 + n each | name length (1 to 253) and canonical hostname bytes       |
-| rest       | payload, at most 65,527 bytes                             |
+| Bytes      | Field                                               |
+| ---------- | --------------------------------------------------- |
+| 1          | type `0`                                            |
+| 2          | destination port, 1 to 65535                        |
+| 1          | address family, `4` or `6`                          |
+| 4 or 16    | destination address                                 |
+| 1          | name count, 0 to 2                                  |
+| 1 + n each | name length (1 to 253) and canonical hostname bytes |
+| rest       | payload, at most 65,527 bytes                       |
 
 A server datagram is type `0`, family, source port, source address and payload. A larger message,
 another type, a bad field, an address the association's family cannot reach, a name that is not
@@ -163,16 +164,19 @@ it. Reset codes are those of the TCP route.
 
 Each datagram to a peer without a live lease runs pinned admission for transport `udp`, under
 `connectTimeoutMs`. Every attempt, admitted or denied, counts against the subject's
-`attemptsPerMinute`. A denied datagram is dropped; the association stays open. Only a datagram the
+`attemptsPerMinute`. Past the token's `exp`, such a datagram is dropped before any lookup or
+attempt. Admissions run one at a time, so a slow one also holds back datagrams to leased peers
+until it finishes. A denied datagram is dropped; the association stays open. Only a datagram the
 socket sent installs a lease for its exact address and port. Inbound datagrams are delivered only
 from a live lease; others are dropped. A lease lives until the earliest of the token's `exp`, the
 shortest TTL on the admitting name's CNAME chain and addresses (five minutes for a literal), and
 five minutes without a send. Its expiry is absolute: a send refreshes only the idle limit. An
 expired lease, including one whose answer expired during admission, is not used, and the next
 datagram admits again. An association holds at most 64 live leases; a datagram to a 65th peer is
-dropped. Datagrams to leased peers count against `udpDatagramsPerSecond` and `udpBytesPerSecond`
-per subject; over either limit, a datagram is dropped. Up to 256 datagrams or 256 KiB wait for the
-client; more are dropped. Idle timeout applies to the association.
+dropped. Every client datagram counts against `udpDatagramsPerSecond` and `udpBytesPerSecond` per
+subject before any lease or admission; over either limit, it is dropped. Up to 256 datagrams or
+256 KiB wait for the client, the one being written included; more are dropped. Idle timeout applies
+to the association.
 
 ## TCP limits and diagnostics
 

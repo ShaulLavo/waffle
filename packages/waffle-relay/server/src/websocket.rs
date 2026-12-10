@@ -232,8 +232,10 @@ pub(crate) async fn refuse<S: Io>(
     .await;
 }
 
+/// Relay close codes are this base plus a relay code: 4001 through 4004.
+pub const RELAY_CLOSE_BASE: u16 = 4000;
 /// The target-reset close code, also sent after an open's refusal reply.
-pub(crate) const OPEN_REFUSED: u16 = 4001;
+pub(crate) const OPEN_REFUSED: u16 = RELAY_CLOSE_BASE + 1;
 
 /// One WebSocket as the stream core drives it.
 struct Ws<C>(C);
@@ -347,7 +349,7 @@ fn carrier_failure(message: Option<Result<Message, WsError>>) -> End {
 fn close_code(end: End) -> Option<CloseCode> {
     match end {
         End::Fin => Some(CloseCode::Normal),
-        End::Reset(code, _) => Some(CloseCode::Library(4000 + code)),
+        End::Reset(code, _) => Some(CloseCode::Library(RELAY_CLOSE_BASE + code)),
         End::Protocol(_) => Some(CloseCode::Policy),
         End::PeerClosed(_) | End::Lost => None,
     }

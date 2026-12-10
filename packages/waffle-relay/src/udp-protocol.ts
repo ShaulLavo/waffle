@@ -69,13 +69,20 @@ export function parseUdpReply(text: string): void {
 }
 
 /**
- * One outbound frame. The target is canonicalized as a TCP open target is; a host that is not an
- * IP literal, a bad name or an oversize payload is refused with `EACCES`, as the relay would.
+ * One outbound frame on an association of `family`. The target is canonicalized as a TCP open
+ * target is (an IPv4-mapped address becomes IPv4). A host that is not an IP literal, an IPv6 peer
+ * on an IPv4 association, a bad name or an oversize payload is refused with `EACCES`, as the relay
+ * would.
  */
-export function encodeDatagram(target: UdpTarget, payload: Uint8Array): Uint8Array<ArrayBuffer> {
+export function encodeDatagram(
+  family: UdpFamily,
+  target: UdpTarget,
+  payload: Uint8Array,
+): Uint8Array<ArrayBuffer> {
   const canonical = checkedTarget(target);
   if (payload.byteLength > MAX_PAYLOAD_BYTES) throw new RelayConnectError("EACCES");
   const address = addressBytes(canonical.host);
+  if (family === UdpFamily.V4 && address.length !== V4_BYTES) throw new RelayConnectError("EACCES");
   const names = (canonical.names ?? []).map((name) => new TextEncoder().encode(name));
   const header = 1 + 2 + 1 + address.length + 1 + names.reduce((sum, n) => sum + 1 + n.length, 0);
   const frame = new Uint8Array(header + payload.byteLength);

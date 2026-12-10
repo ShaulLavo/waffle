@@ -69,6 +69,7 @@ class WebSocketAssociation implements UdpAssociation {
   readonly #ws: ClientWebSocket;
   readonly #detach: () => void;
   readonly #signal: AbortSignal;
+  readonly #family: UdpFamily;
   #phase: Phase = "opening";
   #handler: ((from: UdpPeer, bytes: Uint8Array) => void) | undefined;
   #closing = false;
@@ -76,6 +77,7 @@ class WebSocketAssociation implements UdpAssociation {
 
   constructor(options: UdpOpenOptions) {
     this.#signal = options.signal;
+    this.#family = options.family;
     this.#ws = (options.factory ?? browserWebSocket)(options.endpoint);
     const open = JSON.stringify({
       v: 1,
@@ -94,7 +96,7 @@ class WebSocketAssociation implements UdpAssociation {
 
   trySend(target: UdpTarget, bytes: Uint8Array): boolean {
     if (this.#phase !== "open") throw new RelayConnectError("ECONNRESET");
-    const frame = encodeDatagram(target, bytes);
+    const frame = encodeDatagram(this.#family, target, bytes);
     if (this.#ws.bufferedAmount > HIGH_WATER_BYTES) return false;
     const sent = this.#ws.send(frame);
     if (sent) void sent.catch(() => this.#fail(new RelayConnectError("ECONNRESET")));

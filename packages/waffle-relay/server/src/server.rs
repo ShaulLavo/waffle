@@ -286,8 +286,9 @@ const SHUTDOWN_CODE: u32 = 4;
 ///   with the larger message cap (`/v1/udp`).
 /// - An admitted stream adds its upload store (one receive window), one target read and one
 ///   outbound frame. A UDP association takes the same slot and adds
-///   [`udp::ASSOCIATION_BYTES`]: its to-client queue, socket read buffer, the outbound message
-///   held through an admission and its lease table. A slot is charged the larger of the two.
+///   [`udp::ASSOCIATION_BYTES`]: its to-client queue (the frame being written included), socket
+///   read buffer and lease table. The outbound message held through an admission is the decoder's
+///   last message, inside the lease's inbound share. A slot is charged the larger of the two.
 /// - Each opening stream, and each UDP association admitting a new peer (one admission at a
 ///   time), runs at most [`policy::LOOKUPS_PER_OPEN`] DNS lookups: A and AAAA for each candidate
 ///   name of a pinned open.

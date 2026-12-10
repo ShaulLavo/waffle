@@ -11,6 +11,11 @@
 //!   client back.
 //! - **Inbound** receives from the association's socket and keeps only datagrams from a live lease.
 //! - **Delivery** writes inbound frames to the client from a queue bounded by bytes and records.
+//!   A frame stays charged to the queue until the carrier has taken it, and the bound is checked
+//!   before a frame is built, so no frame lives outside the bound.
+//!
+//! Admissions run one at a time, so a slow one (up to `connectTimeoutMs`) also holds back
+//! datagrams to peers that already have a lease, and the client's close is read after it.
 //!
 //! Every outbound datagram counts against the subject's per-second datagram and byte windows.
 //! Whatever UDP would drop (a denied, unleased, rate-limited or overflowing datagram) is dropped
@@ -40,25 +45,28 @@ use crate::policy::Policy;
 use crate::resolver::Resolve;
 use crate::stream::{End, IDLE_TIMEOUT, PROTOCOL, SHUTDOWN, TARGET_RESET};
 use crate::token::Claims;
+use crate::websocket::RELAY_CLOSE_BASE;
 
 use super::leases::{self, Leases};
-use super::wire::{self, Family, MAX_INBOUND_HEADER, MAX_PAYLOAD_BYTES};
+use super::wire::{self, Family, MAX_PAYLOAD_BYTES};
 
-/// Inbound frames one association holds for its client, by count and by bytes. Past either, a
-/// datagram is dropped whole.
+/// Inbound frames one association holds for its client, by count and by bytes, the frame being
+/// written included. Each frame is charged the buffer it is built in. Past either bound, a
+/// datagram is dropped whole before its frame is built.
 pub const TO_CLIENT_RECORDS: usize = 256;
 pub const TO_CLIENT_BYTES: usize = 262_144;
 /// The socket read buffer: one whole datagram of any family.
 pub const RECEIVE_BUFFER_BYTES: usize = 65_536;
 /// A generous bound on one lease table entry, map overhead included.
 const LEASE_ENTRY_BYTES: usize = 128;
-/// What one association holds beside its WebSocket: the to-client queue (each record also pays an
-/// inbound header), the read buffer, the one outbound message held through its admission, and
-/// the lease table.
+/// The queue's own slot for one frame: its `Bytes` handle and charge.
+const RECORD_SLOT_BYTES: usize = std::mem::size_of::<(Bytes, usize)>();
+/// What one association holds beside its WebSocket: the to-client frames with their queue slots,
+/// the read buffer and the lease table. The outbound message held through an admission is the
+/// decoder's last message, which the WebSocket's inbound charge already covers.
 pub const ASSOCIATION_BYTES: usize = TO_CLIENT_BYTES
-    + TO_CLIENT_RECORDS * MAX_INBOUND_HEADER
+    + TO_CLIENT_RECORDS * RECORD_SLOT_BYTES
     + RECEIVE_BUFFER_BYTES
-    + wire::MAX_MESSAGE_BYTES
     + leases::MAX_LEASES * LEASE_ENTRY_BYTES;
 
 /// The association's peer socket. [`tokio::net::UdpSocket`] in the server; tests substitute it.
@@ -247,10 +255,11 @@ pub async fn run<M: Messages, R: Resolve, P: PeerSocket>(
     (end, ws)
 }
 
-/// The close code for a relay end: 4000 plus a relay code, or 1008 for a protocol violation.
+/// The close code for a relay end: a relay code above [`RELAY_CLOSE_BASE`], or 1008 for a
+/// protocol violation.
 pub fn close_code(end: End) -> Option<CloseCode> {
     match end {
-        End::Reset(code, _) => Some(CloseCode::Library(4000 + code)),
+        End::Reset(code, _) => Some(CloseCode::Library(RELAY_CLOSE_BASE + code)),
         End::Protocol(_) => Some(CloseCode::Policy),
         End::Fin | End::PeerClosed(_) | End::Lost => None,
     }
@@ -323,8 +332,13 @@ impl<R: Resolve, P: PeerSocket> Sender<'_, R, P> {
         self.admit(peer, &names, frame.payload).await
     }
 
-    /// The first datagram to `peer` while it holds no live lease.
+    /// The first datagram to `peer` while it holds no live lease. Past the token's expiry no lease
+    /// can be installed, so the datagram is dropped before any lookup or attempt.
     async fn admit(&self, peer: SocketAddr, names: &[String], payload: &[u8]) -> Result<(), End> {
+        if self.session.token_expires <= Instant::now() {
+            self.tallies.one(|tally| &tally.expired);
+            return Ok(());
+        }
         if lock(self.leases).full(Instant::now()) {
             self.tallies.one(|tally| &tally.lease_overflow);
             return Ok(());
@@ -422,7 +436,9 @@ async fn inbound<P: PeerSocket>(
             continue;
         }
         activity.touch();
-        if !queue.push(wire::inbound(from, &buffer[..length])) {
+        if !queue.push(wire::inbound_capacity(length), || {
+            wire::inbound(from, &buffer[..length])
+        }) {
             tallies.one(|tally| &tally.to_client_dropped);
             continue;
         }
@@ -442,14 +458,17 @@ fn transient(error: &io::Error) -> bool {
     )
 }
 
-/// Writes queued inbound frames to the client, one at a time.
+/// Writes queued inbound frames to the client, one at a time. Each stays charged to the queue
+/// until the carrier has taken it.
 async fn deliver<K>(sink: &mut K, queue: &ToClient) -> End
 where
     K: Sink<Message, Error = WsError> + Unpin,
 {
     loop {
-        let frame = queue.pop().await;
-        if sink.send(Message::Binary(frame)).await.is_err() {
+        let (frame, charge) = queue.pop().await;
+        let written = sink.send(Message::Binary(frame)).await;
+        queue.release(charge);
+        if written.is_err() {
             return End::Lost;
         }
     }
@@ -466,44 +485,55 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Inbound frames waiting for the client, bounded by [`TO_CLIENT_RECORDS`] and
-/// [`TO_CLIENT_BYTES`].
+/// Inbound frames waiting for the client and the one being written, bounded by
+/// [`TO_CLIENT_RECORDS`] and [`TO_CLIENT_BYTES`].
 #[derive(Default)]
 struct ToClient {
-    frames: Mutex<(VecDeque<Bytes>, usize)>,
+    state: Mutex<Queued>,
     ready: Notify,
 }
 
+#[derive(Default)]
+struct Queued {
+    /// Each frame with the bytes it was charged.
+    frames: VecDeque<(Bytes, usize)>,
+    /// Records and bytes charged: the queued frames and the one being written.
+    records: usize,
+    bytes: usize,
+}
+
 impl ToClient {
-    /// Queues `frame`, or refuses it whole when either bound would be passed.
-    fn push(&self, frame: Bytes) -> bool {
-        let mut frames = lock(&self.frames);
-        let (queue, bytes) = &mut *frames;
-        if queue.len() >= TO_CLIENT_RECORDS || *bytes + frame.len() > TO_CLIENT_BYTES {
+    /// Builds and queues a frame of `charge` bytes, or refuses it whole, unbuilt, when either bound
+    /// would be passed.
+    fn push(&self, charge: usize, build: impl FnOnce() -> Bytes) -> bool {
+        let mut state = lock(&self.state);
+        if state.records >= TO_CLIENT_RECORDS || state.bytes + charge > TO_CLIENT_BYTES {
             return false;
         }
-        *bytes += frame.len();
-        queue.push_back(frame);
-        drop(frames);
+        state.records += 1;
+        state.bytes += charge;
+        state.frames.push_back((build(), charge));
+        drop(state);
         self.ready.notify_one();
         true
     }
 
-    async fn pop(&self) -> Bytes {
+    /// The next frame and its charge, which stays held until [`ToClient::release`].
+    async fn pop(&self) -> (Bytes, usize) {
         loop {
             let notified = self.ready.notified();
-            let next = {
-                let mut frames = lock(&self.frames);
-                let (queue, bytes) = &mut *frames;
-                let frame = queue.pop_front();
-                *bytes -= frame.as_ref().map_or(0, Bytes::len);
-                frame
-            };
-            if let Some(frame) = next {
-                return frame;
+            if let Some(next) = lock(&self.state).frames.pop_front() {
+                return next;
             }
             notified.await;
         }
+    }
+
+    /// The carrier took (or failed) a popped frame.
+    fn release(&self, charge: usize) {
+        let mut state = lock(&self.state);
+        state.records -= 1;
+        state.bytes -= charge;
     }
 }
 

@@ -18,6 +18,7 @@ use crate::destination::Target;
 use crate::policy::{DestinationEntry, Limits};
 use crate::resolver::{Answer, Family as DnsFamily};
 use crate::token::{self, TokenKey};
+use crate::udp::wire::MAX_INBOUND_HEADER;
 use crate::websocket::{self, Route};
 
 const SECRET: [u8; 32] = [9; 32];
@@ -444,6 +445,32 @@ async fn a_literal_lease_is_bounded_by_the_token() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn past_the_token_a_new_peer_is_dropped_before_lookup_or_attempt() {
+    let mut zone = Zone::default();
+    zone.names.insert(NAMED, (NAMED_PEER, 60, Duration::ZERO));
+    let limits = Limits {
+        // The open's attempt and one more.
+        attempts_per_minute: 2,
+        ..Limits::default()
+    };
+    let world = World::new(limits, Vec::new(), zone);
+    let session = session(default_claims(), Family::V4, Duration::from_secs(10));
+    let start = world.start;
+    world
+        .run(&session, |mut client| async move {
+            tokio::time::advance(Duration::from_secs(10)).await;
+            send_and_settle(&mut client, datagram(NAMED_PEER, DNS, &[NAMED], b"x")).await;
+            client
+        })
+        .await;
+    assert_eq!(world.tally().expired, 1);
+    assert_eq!(world.resolver.lookups.load(Ordering::SeqCst), 0);
+    // The subject's second attempt this minute is still free.
+    let now_ms = start.elapsed().as_millis() as u64;
+    assert!(world.admissions.attempt(SUBJECT, now_ms).is_ok());
+}
+
+#[tokio::test(start_paused = true)]
 async fn every_admission_attempt_counts_against_the_minute() {
     let limits = Limits {
         attempts_per_minute: 3,
@@ -581,6 +608,70 @@ async fn a_v4_association_cannot_address_an_ipv6_peer() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_mapped_private_address_is_denied_on_a_v6_association() {
+    let private = "10.0.0.1";
+    let world = World::new(
+        Limits::default(),
+        vec![entry(private, DNS, true)],
+        Zone::default(),
+    );
+    let scope = json!([{ "host": private, "port": DNS }]);
+    let session = session(claims(scope), Family::V6, Duration::from_secs(600));
+    world
+        .run(&session, |mut client| async move {
+            send_and_settle(&mut client, datagram("::ffff:10.0.0.1", DNS, &[], b"x")).await;
+            client
+        })
+        .await;
+    assert_eq!(world.tally().denied, 1);
+    assert!(world.socket.sent().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_mapped_granted_address_leases_its_ipv4_peer() {
+    let world = World::plain();
+    let session = session(default_claims(), Family::V6, Duration::from_secs(600));
+    let w = &world;
+    world
+        .run(&session, |mut client| async move {
+            send_and_settle(&mut client, datagram("::ffff:8.8.8.8", DNS, &[], b"q")).await;
+            // The dual-stack socket reports an IPv4 peer as mapped; the reply arrives as family 4.
+            w.peers
+                .send((peer("::ffff:8.8.8.8", DNS), b"one".to_vec()))
+                .unwrap();
+            let frame = next_binary(&mut client).await;
+            assert_eq!(&frame[..], &[0, 4, 0, 53, 8, 8, 8, 8, b'o', b'n', b'e']);
+            // The lease is keyed on the plain address: the next send needs no admission.
+            send_and_settle(&mut client, datagram(GRANTED, DNS, &[], b"r")).await;
+            client
+        })
+        .await;
+    assert_eq!(
+        world.socket.sent(),
+        vec![(peer(GRANTED, DNS), 1), (peer(GRANTED, DNS), 1)]
+    );
+    let tally = world.tally();
+    assert_eq!((tally.sent, tally.received, tally.unleased), (2, 1, 0));
+}
+
+#[tokio::test]
+async fn a_dual_stack_socket_reaches_an_ipv4_peer() {
+    let socket = bind(Family::V6).unwrap();
+    let local = socket.local_addr().unwrap().port();
+    let echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let target = echo.local_addr().unwrap();
+    PeerSocket::send_to(&socket, b"ping", target).await.unwrap();
+    let mut buffer = [0; 8];
+    let (length, from) = echo.recv_from(&mut buffer).await.unwrap();
+    assert_eq!((&buffer[..length], from.port()), (&b"ping"[..], local));
+    echo.send_to(b"pong", from).await.unwrap();
+    let (length, from) = PeerSocket::recv_from(&socket, &mut buffer).await.unwrap();
+    // The socket reports the peer as mapped; the association canonicalizes it to the lease key.
+    assert_eq!(&buffer[..length], b"pong");
+    assert_eq!(canonical(from), target);
+}
+
+#[tokio::test(start_paused = true)]
 async fn the_sixty_fifth_peer_is_dropped_and_counted() {
     let limits = Limits {
         attempts_per_minute: 1000,
@@ -662,13 +753,29 @@ async fn a_name_that_is_not_canonical_is_a_protocol_close() {
 fn the_to_client_queue_is_bounded_by_records_and_bytes() {
     let queue = ToClient::default();
     for _ in 0..TO_CLIENT_RECORDS {
-        assert!(queue.push(Bytes::new()));
+        assert!(queue.push(0, Bytes::new));
     }
-    assert!(!queue.push(Bytes::new()));
+    assert!(!queue.push(0, Bytes::new));
     let queue = ToClient::default();
-    let frame = Bytes::from(vec![0; TO_CLIENT_BYTES / 4]);
+    let quarter = TO_CLIENT_BYTES / 4;
     for _ in 0..4 {
-        assert!(queue.push(frame.clone()));
+        assert!(queue.push(quarter, || Bytes::from(vec![0; quarter])));
     }
-    assert!(!queue.push(Bytes::from_static(b"x")));
+    // A refused frame is never built.
+    assert!(!queue.push(1, || unreachable!("a refused frame is built")));
+}
+
+#[tokio::test]
+async fn a_frame_being_written_stays_charged_until_the_carrier_takes_it() {
+    let queue = ToClient::default();
+    let quarter = TO_CLIENT_BYTES / 4;
+    for _ in 0..4 {
+        assert!(queue.push(quarter, || Bytes::from(vec![0; quarter])));
+    }
+    // Popped for writing, the frame still holds its share of the bound.
+    let (frame, charge) = queue.pop().await;
+    assert_eq!((frame.len(), charge), (quarter, quarter));
+    assert!(!queue.push(1, Bytes::new));
+    queue.release(charge);
+    assert!(queue.push(quarter, || Bytes::from(vec![0; quarter])));
 }

@@ -133,10 +133,32 @@ test("datagrams cross both ways with their peers", async () => {
     association.trySend({ host: "93.184.216.34", port: 7, names: ["echo.example"] }, payload),
   ).toBe(true);
   expect(run.frames[1]).toEqual(
-    encodeDatagram({ host: "93.184.216.34", port: 7, names: ["echo.example"] }, payload),
+    encodeDatagram(
+      UdpFamily.V4,
+      { host: "93.184.216.34", port: 7, names: ["echo.example"] },
+      payload,
+    ),
   );
   run.events.message(inbound(UdpFamily.V4, [93, 184, 216, 34], 7, payload).buffer);
   expect(received).toEqual([[{ address: "93.184.216.34", port: 7, family: "IPv4" }, payload]]);
+  association.close();
+  await run.relay.close();
+});
+
+test("an IPv6 peer on an IPv4 association is refused before it is framed", async () => {
+  const run = fixture();
+  const association = await run.relay.datagram.open(UdpFamily.V4, new AbortController().signal);
+  const payload = new Uint8Array(1);
+  expect(() => association.trySend({ host: "2001:db8::1", port: 7 }, payload)).toThrow(
+    expect.objectContaining({ code: "EACCES" }),
+  );
+  // Nothing reached the carrier, and the association still sends; a mapped IPv4 peer is IPv4.
+  expect(run.frames).toHaveLength(1);
+  expect(association.trySend({ host: "::ffff:93.184.216.34", port: 7 }, payload)).toBe(true);
+  expect(run.frames[1]).toEqual(
+    encodeDatagram(UdpFamily.V4, { host: "93.184.216.34", port: 7 }, payload),
+  );
+  expect(run.closes).toEqual([]);
   association.close();
   await run.relay.close();
 });
@@ -177,9 +199,9 @@ test("the largest frame carries the largest payload and metadata in the route's 
   const names = [name("a"), name("b")];
   expect(names[0]!.length).toBe(MAX_NAME_BYTES);
   const target = { host: "2001:db8::1", port: 65535, names };
-  const frame = encodeDatagram(target, new Uint8Array(MAX_PAYLOAD_BYTES));
+  const frame = encodeDatagram(UdpFamily.V6, target, new Uint8Array(MAX_PAYLOAD_BYTES));
   expect(frame.byteLength).toBe(MAX_MESSAGE_BYTES);
-  expect(() => encodeDatagram(target, new Uint8Array(MAX_PAYLOAD_BYTES + 1))).toThrow(
+  expect(() => encodeDatagram(UdpFamily.V6, target, new Uint8Array(MAX_PAYLOAD_BYTES + 1))).toThrow(
     RelayConnectError,
   );
   const back = parseInbound(
@@ -206,5 +228,5 @@ test("a target the relay would refuse is refused before it is framed", () => {
     { host: "93.184.216.34", port: 7, names: ["a", "b", "c"] },
     { host: "93.184.216.34", port: 7, names: ["10.0.0.1"] },
   ])
-    expect(() => encodeDatagram(target, payload)).toThrow(RelayConnectError);
+    expect(() => encodeDatagram(UdpFamily.V6, target, payload)).toThrow(RelayConnectError);
 });

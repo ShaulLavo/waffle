@@ -146,10 +146,15 @@ pub fn parse_outbound(message: &[u8]) -> Result<Outbound<'_>, Violation> {
     })
 }
 
+/// The buffer [`inbound`] allocates for a payload of `length` bytes.
+pub const fn inbound_capacity(length: usize) -> usize {
+    MAX_INBOUND_HEADER + length
+}
+
 /// Encodes one inbound datagram from `from`. An IPv4-mapped source is reported as IPv4.
 pub fn inbound(from: SocketAddr, payload: &[u8]) -> Bytes {
     let address = from.ip().to_canonical();
-    let mut frame = BytesMut::with_capacity(MAX_INBOUND_HEADER + payload.len());
+    let mut frame = BytesMut::with_capacity(inbound_capacity(payload.len()));
     frame.put_u8(DATAGRAM);
     match address {
         IpAddr::V4(v4) => {
