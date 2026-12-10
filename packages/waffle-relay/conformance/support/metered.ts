@@ -15,6 +15,12 @@ const SO_RCVBUF = 8;
 const MSG_DONTWAIT = 0x40;
 const SHUT_WR = 1;
 const EAGAIN = 11;
+const IPPROTO_TCP = 6;
+const TCP_INFO = 11;
+const TCP_QUICKACK = 12;
+/** `struct tcp_info` from linux/tcp.h: its size and the offset of `tcpi_rcv_wnd`. */
+const TCP_INFO_BYTES = 280;
+const TCPI_RCV_WND = 232;
 
 type Libc = ReturnType<typeof load>;
 let loaded: Libc | undefined;
@@ -48,12 +54,6 @@ function libc(): Libc {
 }
 
 export interface MeteredTarget {
-  /**
-   * The most payload the paused target's kernel holds unread: its receive buffer as the kernel
-   * sized it (Linux doubles the pinned SO_RCVBUF for bookkeeping). Payload never exceeds the
-   * buffer, and the window the target advertises never exceeds its free space.
-   */
-  readonly receiveCapacity: number;
   readonly destination: (
     host: string,
     port?: number,
@@ -62,6 +62,14 @@ export interface MeteredTarget {
     port: number;
     connect: { host: string; port: number };
   };
+  /**
+   * Bytes the relay may still send before the target reads again: what is left of the receive
+   * window the target last advertised. It asks for any delayed ACK to go out now; when the ACK is
+   * still pending, the value is the larger window of the previous ACK. 0 means nothing can reach
+   * the paused target: Linux announces a window only from free buffer space, which only a read
+   * creates, and its zero-window probes carry no new data.
+   */
+  openWindow(): number;
   /** Reads exactly `bytes` more, then reads nothing until the next call. */
   release(bytes: number, ms?: number): Promise<void>;
   /** Reads freely from now on, and ends its side at the relay's FIN. */
@@ -96,10 +104,8 @@ export async function meteredTarget(receiveBuffer = 65536): Promise<MeteredTarge
   let connection = -1;
   let closed = false;
   let port: number;
-  let receiveCapacity: number;
   try {
     port = listen(c, listener, receiveBuffer, check);
-    receiveCapacity = bufferSize(c, listener, check);
   } catch (error) {
     c.close(listener);
     throw error;
@@ -145,12 +151,15 @@ export async function meteredTarget(receiveBuffer = 65536): Promise<MeteredTarge
   };
 
   const target: MeteredTarget = {
-    receiveCapacity,
     destination: (host, destinationPort = 9000) => ({
       host,
       port: destinationPort,
       connect: { host: "127.0.0.1", port },
     }),
+    openWindow() {
+      if (connection < 0) throw new Error("metered target: no connection");
+      return advertisedWindow(c, connection, check);
+    },
     async release(count, ms = 10_000) {
       const end = performance.now() + ms;
       await accepted(end);
@@ -211,16 +220,19 @@ function listen(
   return (address[2]! << 8) | address[3]!;
 }
 
-/** The receive buffer the kernel allocated for `socket`, which accepted sockets inherit. */
-function bufferSize(
+/** What is left of the receive window `socket` last advertised, after flushing a delayed ACK. */
+function advertisedWindow(
   c: Libc["symbols"],
   socket: number,
   check: (result: number, what: string) => number,
 ): number {
-  const size = new Int32Array(1);
   check(
-    c.getsockopt(socket, SOL_SOCKET, SO_RCVBUF, ptr(size), ptr(new Uint32Array([4]))),
-    "getsockopt",
+    c.setsockopt(socket, IPPROTO_TCP, TCP_QUICKACK, ptr(new Int32Array([1])), 4),
+    "setsockopt",
   );
-  return size[0]!;
+  const info = new Uint8Array(TCP_INFO_BYTES);
+  const length = new Uint32Array([TCP_INFO_BYTES]);
+  check(c.getsockopt(socket, IPPROTO_TCP, TCP_INFO, ptr(info), ptr(length)), "getsockopt");
+  if (length[0]! < TCPI_RCV_WND + 4) throw new Error("metered target: no tcpi_rcv_wnd in TCP_INFO");
+  return new DataView(info.buffer).getUint32(TCPI_RCV_WND, true);
 }
