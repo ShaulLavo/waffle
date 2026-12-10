@@ -10,12 +10,23 @@ test("runtime-owned objects are rejected", () => {
   expect(owned.count).toBe(1);
 });
 
+test("forwarding objects and owned functions are rejected though their members resolve natively", () => {
+  const forwarding: typeof Atomics = Object.create(Atomics);
+  expect(() => replaceNativeProperty(forwarding, "waitAsync", { value: () => {} })).toThrow(
+    TypeError,
+  );
+  expect(Object.hasOwn(forwarding, "waitAsync")).toBe(false);
+  const owned = () => {};
+  expect(() => replaceNativeProperty(owned, "call", { value: undefined })).toThrow(TypeError);
+  expect(Object.hasOwn(owned, "call")).toBe(false);
+});
+
 test("install and restore ignore inherited descriptor fields", () => {
+  const original = Object.getOwnPropertyDescriptor(Promise.prototype, "then")!;
   const native = Promise.prototype.then;
-  const restoreThen = replaceNativeProperty(Promise.prototype, "then", {
-    writable: true,
-    value: native,
-  });
+  const replacement = function <T>(this: Promise<T>, ...args: Parameters<Promise<T>["then"]>) {
+    return Reflect.apply(native, this, args);
+  };
   let reads = 0;
   const canary = {
     get() {
@@ -23,14 +34,22 @@ test("install and restore ignore inherited descriptor fields", () => {
       return undefined;
     },
   };
+  let installed: unknown;
+  // Install a distinct function while the poison is active, so a restore that did nothing fails.
   const restoreGet = replaceNativeProperty(Object.prototype, "get", canary);
   try {
+    const restoreThen = replaceNativeProperty(Promise.prototype, "then", {
+      writable: true,
+      value: replacement,
+    });
+    installed = Object.getOwnPropertyDescriptor(Promise.prototype, "then")?.value;
     restoreThen();
-    expect(Object.getOwnPropertyDescriptor(Promise.prototype, "then")?.value).toBe(native);
-    expect(reads).toBe(0);
   } finally {
     restoreGet();
   }
+  expect(reads).toBe(0);
+  expect(installed).toBe(replacement);
+  expect(Object.getOwnPropertyDescriptor(Promise.prototype, "then")).toEqual(original);
   expect(Object.hasOwn(Object.prototype, "get")).toBe(false);
 });
 

@@ -512,7 +512,10 @@ test("positive projections keep bound public methods, stable identity, and dispo
     writable.worker = {};
   }).toThrow(TypeError);
   // The sealed service refuses a new `options` property.
-  expect(() => Object.defineProperty(service, "options", { value: {} })).toThrow(TypeError);
+  const extensible = service as unknown as { options?: unknown };
+  expect(() => {
+    extensible.options = {};
+  }).toThrow(TypeError);
   expect(Object.getOwnPropertyDescriptor(service, "options")).toBeUndefined();
   const deletable: { createRoot?: unknown } = supervisor;
   expect(() => {
@@ -651,7 +654,8 @@ async function resolveSource(source: Uint8Array | (() => Uint8Array | Promise<Ui
 test("source timing measures the original await without observing then twice", async () => {
   let thenReads = 0;
   const source = bytes.slice();
-  // oxlint-disable-next-line unicorn/no-thenable -- Count the original source await's lookup.
+  // Only an own accessor counts the await's `then` lookups; a Proxy would not be a Uint8Array.
+  // oxlint-disable-next-line unicorn/no-thenable, eslint-js/no-restricted-syntax -- Count the original source await's lookup.
   Object.defineProperty(source, "then", {
     get() {
       thenReads++;

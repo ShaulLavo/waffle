@@ -60,6 +60,7 @@ export {
 
 import {
   FilesystemStartupStopError,
+  isEmbedderKernel,
   SharedFilesystem,
   SharedFilesystemStatus,
   type SharedFilesystemOptions,
@@ -347,7 +348,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
       settings,
       options.onStartupStage,
       reservations,
-      filesystemWorker !== undefined,
+      isEmbedderKernel(filesystemWorker),
     );
   } catch (error) {
     // As in a failed disposal, Workers that did not stop keep the charges and this page's guard.

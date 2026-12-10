@@ -65,18 +65,32 @@ test("Gate 4 (P1): owner-backed no-lifetime spawns retire pipe registry enrollme
     reap: revokeVfsIdentity,
     async quiesce() {},
   }) as ProcessFilesystem;
-  const broker = new BrowserProcessBroker({
-    processOwnerWorker: owner.source,
-    reservations,
-    identities,
-    table,
-    registry,
-    filesystem,
-    launch() {
-      throw new Error("no-lifetime fallback must never launch a Worker");
+  // Every pid the broker collects; `collectFault.next` fails the next collection once.
+  const collectedPresetPids: number[] = [];
+  const collectFault: { next?: Error } = {};
+  const broker = new BrowserProcessBroker(
+    {
+      processOwnerWorker: owner.source,
+      reservations,
+      identities,
+      table,
+      registry,
+      filesystem,
+      launch() {
+        throw new Error("no-lifetime fallback must never launch a Worker");
+      },
+      onError: (error) => void errors.push(error),
     },
-    onError: (error) => void errors.push(error),
-  });
+    {
+      collectProcess: (collect) => (pid, directory) => {
+        collectedPresetPids.push(pid);
+        const failure = collectFault.next;
+        collectFault.next = undefined;
+        if (failure) throw failure;
+        collect(pid, directory);
+      },
+    },
+  );
 
   // Bound the root's pipe registry to 4 slots (root + 3 children) so leaking even 1 slot per
   // refused spawn would fail the 4th refusal with pipe-registry exhaustion.
@@ -159,20 +173,8 @@ test("Gate 4 (P1): owner-backed no-lifetime spawns retire pipe registry enrollme
   // 2. Open retry path: fail collectRuntimeProcess once so initial admitNoLifetime retains
   // failedFallback without confirming; clearing the fault and fencing retires both pipe registry
   // slot and inherited TTY mapping before confirming via preset bridge.
-  let failCollectOnce = true;
   const collectErr = new Error("transient process collection failure");
-  const origCollect = (
-    Reflect.get(broker, "collectRuntimeProcess") as (pid: number, dir?: string) => void
-  ).bind(broker);
-  const collectedPresetPids: number[] = [];
-  Reflect.set(broker, "collectRuntimeProcess", (pid: number, dir?: string) => {
-    collectedPresetPids.push(pid);
-    if (failCollectOnce) {
-      failCollectOnce = false;
-      throw collectErr;
-    }
-    origCollect(pid, dir);
-  });
+  collectFault.next = collectErr;
 
   const retryPid = await spawnFromRoot(broker, client, { executable: "/guest" });
   expect(errors).toContain(collectErr);

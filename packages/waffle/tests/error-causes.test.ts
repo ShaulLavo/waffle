@@ -161,7 +161,7 @@ test("an unreadable aggregate member is shown as such and the rest are still lis
       throw new Error("getter");
     },
   });
-  Object.defineProperty(aggregate, "errors", { value: members });
+  aggregate.errors = members;
   expect(describeErrorCauses(aggregate)).toBe(
     [
       "  - Error: first",
@@ -206,7 +206,7 @@ test("an aggregate past the depth limit counts its members without reading them"
     });
   }
   const deepest = new AggregateError([], "depth 8");
-  Object.defineProperty(deepest, "errors", { value: hidden });
+  deepest.errors = hidden;
   let chain: Error = deepest;
   for (let level = 7; level >= 0; level--) chain = new Error(`depth ${level}`, { cause: chain });
   const text = describeErrorCauses(chain);

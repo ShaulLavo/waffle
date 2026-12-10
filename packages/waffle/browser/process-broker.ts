@@ -113,6 +113,31 @@ export type {
 } from "./process-broker/contracts.js";
 import { ProcOperation } from "../proc/owner/proc-operation.js";
 
+/** Schedules the transport pump while images are live. */
+export interface BrokerPumpClock {
+  set(pump: () => void, delayMs: number): ReturnType<typeof setTimeout>;
+  clear(timer: ReturnType<typeof setTimeout>): void;
+}
+
+type CollectRuntimeProcess = (pid: number, directory?: string) => void;
+
+/**
+ * Strategies the broker resolves once, at construction. The runtime passes none and gets the
+ * defaults; tests replace one instead of reaching into the broker's private state.
+ */
+export interface BrokerStrategies {
+  readonly pumpClock?: BrokerPumpClock;
+  /** Wraps the broker's process collection, so a test can fail or observe it. */
+  readonly collectProcess?: (collect: CollectRuntimeProcess) => CollectRuntimeProcess;
+  /** Proves the process-owner Worker's exit through these locks instead of the host's own. */
+  readonly ownerLocks?: LockManager;
+}
+
+const hostPumpClock: BrokerPumpClock = {
+  set: (pump, delayMs) => setTimeout(pump, delayMs),
+  clear: (timer) => clearTimeout(timer),
+};
+
 export class BrowserProcessBroker {
   private readonly hostIdentity: RuntimeHostIdentity | null;
   private suspended = false;
@@ -143,9 +168,18 @@ export class BrowserProcessBroker {
   private readonly accesses: ExecAccessBroker;
   private readonly forkPrecommit = new ForkPrecommitCache();
   private timer: ReturnType<typeof setTimeout> | null = null;
+  private readonly pumpClock: BrokerPumpClock;
+  private readonly collectRuntimeProcess: CollectRuntimeProcess;
   private readonly transport: WorkerProcessBroker;
   private readonly owners: OwnerRoots;
-  constructor(private readonly options: BrowserProcessBrokerOptions) {
+  constructor(
+    private readonly options: BrowserProcessBrokerOptions,
+    strategies: BrokerStrategies = {},
+  ) {
+    this.pumpClock = strategies.pumpClock ?? hostPumpClock;
+    const collect: CollectRuntimeProcess = (pid, directory) =>
+      this.collectFromRoots(pid, directory);
+    this.collectRuntimeProcess = strategies.collectProcess?.(collect) ?? collect;
     this.accesses = createBrowserExecAccessBroker({
       registry: options.registry,
       table: options.table,
@@ -182,6 +216,7 @@ export class BrowserProcessBroker {
     this.descriptors = new DescriptorTransport(options, this.pipes, this.terminalOutputs);
     this.owners = new OwnerRoots({
       options,
+      ...(strategies.ownerLocks ? { ownerLocks: strategies.ownerLocks } : {}),
       suspended: () => this.suspended,
       registered: (pid) => this.transport.hasBinding(pid),
       sourceEgress: (sourceImage) => this.images.egress.ofImage(sourceImage),
@@ -974,7 +1009,7 @@ export class BrowserProcessBroker {
   ): RootMemoryGroupMember {
     return this.membership.admitRoot(pid, program, join);
   }
-  private collectRuntimeProcess(pid: number, directory?: string): void {
+  private collectFromRoots(pid: number, directory?: string): void {
     for (const [rootPid, transport] of this.rootDirectories.entries()) {
       if (directory !== undefined && workerProcessDirectoryId(transport) !== directory) continue;
       const root = this.options.table.get(pid)?.rootPid;
@@ -1097,7 +1132,7 @@ export class BrowserProcessBroker {
   }
   private watch(): void {
     if (this.timer !== null || this.suspended) return;
-    this.timer = setTimeout(() => {
+    this.timer = this.pumpClock.set(() => {
       this.timer = null;
       try {
         this.transport.pump();
@@ -1115,7 +1150,7 @@ export class BrowserProcessBroker {
     this.images.cancelExecWaits();
     this.owners.host.dispose();
     this.workers.dispose();
-    if (this.timer !== null) clearTimeout(this.timer);
+    if (this.timer !== null) this.pumpClock.clear(this.timer);
     this.timer = null;
     // Publish every outcome before running user revocation callbacks.
     for (const state of this.states()) requestSignalIfPresent(state.signals, 9);

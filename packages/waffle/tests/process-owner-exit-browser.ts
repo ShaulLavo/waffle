@@ -7,7 +7,11 @@ import {
 import type { ProcessImages } from "../browser/process-broker/process-images.js";
 import type { RootDirectories } from "../browser/process-broker/root-directories.js";
 import { ReadyWorkerPool } from "../browser/process-broker/worker-pool.js";
-import { FilesystemStartupStopError, SharedFilesystem } from "../browser/shared-fs.js";
+import {
+  FilesystemStartupStopError,
+  runtimeKernelWorker,
+  SharedFilesystem,
+} from "../browser/shared-fs.js";
 import type { RuntimeWorkerRequest } from "../browser/worker.js";
 import { allocateSharedControl } from "../memory/control.js";
 import { bytes, declareSharedMemoryPlatform, SharedMemoryLedger } from "../memory/reservations.js";
@@ -107,9 +111,11 @@ function runtimeWithKernel(
   embedder = false,
   filesystem?: { readonly shutdownTimeoutMs?: number },
 ) {
+  // Without `embedder`, the Worker serves the runtime's own kernel.
+  const kernel = () => worker;
   const options = {
     sharedMemory: platform,
-    workers: { fs: () => worker },
+    workers: { fs: embedder ? kernel : runtimeKernelWorker(kernel) },
     ...(filesystem ? { filesystem } : {}),
   };
   if (embedder) return createRuntime(options);
@@ -294,8 +300,6 @@ export async function kernelExit({ forgedHint = false, embedder = false } = {}) 
   const identity = command.identity();
   SharedFilesystem.prototype.createPrivateIdentity = create;
   const fs = filesystems[0]!;
-  // The runtime marks every `workers.fs` Worker as the embedder's; this one serves our own kernel.
-  if (!embedder) Reflect.set(fs, "embedderKernel", false);
   const lane = fs.connect(identity);
   const words = new Int32Array(lane.sab, lane.sab.byteLength - 8);
   const stop = worker.terminate.bind(worker);
@@ -891,22 +895,17 @@ export async function guestExit({ forgedHint = false, lateRefund = false } = {})
   const { platform, charged } = boundedLedger();
   const hint = forgedHint ? observeExitHint("waffle-guest-exit-") : undefined;
   const capture = captureBusyGuest(forgedHint || lateRefund);
-  const filesystems: SharedFilesystem[] = [];
-  const ready = SharedFilesystem.prototype.ready;
-  SharedFilesystem.prototype.ready = function (...args) {
-    filesystems.push(this);
-    return ready.apply(this, args);
-  };
   const runtime = createRuntime({
     sharedMemory: platform,
-    workers: { fs: "/fs-worker.js", notification: "/notification-worker.js" },
+    workers: {
+      // `/fs-worker.js` is the runtime's own kernel, bundled for this page.
+      fs: runtimeKernelWorker(new URL("/fs-worker.js", location.href)),
+      notification: "/notification-worker.js",
+    },
   });
   let words: Int32Array | undefined;
   try {
     await runtime.filesystem.ready();
-    SharedFilesystem.prototype.ready = ready;
-    // The runtime marks every `workers.fs` Worker as the embedder's; `/fs-worker.js` is our kernel.
-    Reflect.set(filesystems[0]!, "embedderKernel", false);
     await installPrograms(runtime, [
       defineProgramPackage({
         name: "busy",
@@ -982,7 +981,6 @@ export async function guestExit({ forgedHint = false, lateRefund = false } = {})
       rootRefunded: rootBuffers.every((buffer) => !charged(buffer)),
     };
   } finally {
-    SharedFilesystem.prototype.ready = ready;
     capture.restore();
     hint?.restore();
     if (words) Atomics.store(words, 1, 1);

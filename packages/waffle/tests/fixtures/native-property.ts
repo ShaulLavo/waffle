@@ -40,6 +40,34 @@ function resolvesToNative(target: object, key: PropertyKey): boolean {
   return false;
 }
 
+/** The global object, or a namespace of engine members such as `Atomics` or `WebAssembly`. */
+function isNativeNamespace(target: object): boolean {
+  return target === globalThis || Object.hasOwn(target, Symbol.toStringTag);
+}
+
+/**
+ * `target` is an instance of an engine class, such as a `WebAssembly.Memory`, `Response` or
+ * `Promise`. Plain objects and functions are not: the test that made them owns them.
+ */
+function isNativeInstance(target: object): boolean {
+  const prototype: object | null = Object.getPrototypeOf(target);
+  if (prototype === null || prototype === Object.prototype || prototype === Function.prototype)
+    return false;
+  return isNativePrototype(prototype);
+}
+
+/**
+ * The property belongs to the engine or host: a member of a native prototype, an own native
+ * member of a native namespace, or a native member that an engine-class instance inherits. A
+ * forwarding object such as `Object.create(Atomics)` and a test-owned function only inherit
+ * theirs, so they are rejected.
+ */
+function isHostProperty(target: object, key: PropertyKey): boolean {
+  if (isNativePrototype(target)) return true;
+  if (isNativeNamespace(target) && Object.hasOwn(target, key)) return resolvesToNative(target, key);
+  return isNativeInstance(target) && resolvesToNative(target, key);
+}
+
 /**
  * Replaces one property of a native built-in or host object: a property on a native
  * constructor's prototype (`%TypedArray%.prototype.buffer`, `MessageChannel.prototype.port1`),
@@ -59,7 +87,7 @@ export function replaceNativeProperty(
   key: PropertyKey,
   descriptor: PropertyDescriptor,
 ): () => void {
-  if (!isNativePrototype(target) && !resolvesToNative(target, key))
+  if (!isHostProperty(target, key))
     throw new TypeError(`replaceNativeProperty: ${String(key)} is not a native or host property`);
   const original = Object.getOwnPropertyDescriptor(target, key);
   const restored = original && ownDescriptor(original);

@@ -5,7 +5,7 @@ import {
   WAIT_EPOCH,
   type MemoryGroupMemberRequest,
 } from "../group/protocol.ts";
-import { RECHECK_MS, type LifetimeArm } from "../core/lifetime.ts";
+import { RECHECK_MS, useLifetimeRecheckClock, type LifetimeArm } from "../core/lifetime.ts";
 import { lockAttacker, type LockAttacker } from "./fixtures/lock-attacker.ts";
 import { runningMemberModule } from "./fixtures/running-member-wasm.ts";
 import type { RunningMemberRequest } from "./fixtures/running-member-worker.ts";
@@ -90,26 +90,31 @@ const MEMBER_SLOTS = 3;
 const now = () => performance.now();
 const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-/**
- * Watches one member's own exit proof, never an earlier repetition's: a terminated WebKit guest
- * keeps running, so its owner keeps re-checking it. `backstop(since)` resolves once a check that
- * started at least `RECHECK_MS` after `since` (the check time alone triggers) has finished, or
- * the proof is over because it was proven or lost. Private on purpose: test-only.
- */
 /** Coarsened `performance.now()` and timer clamping can read a timer as firing slightly early. */
 const CLOCK_SLACK_MS = 5;
 
-function watchProof(owner: MemoryGroupOwner, lease: MemberLease) {
+/**
+ * Watches one member's own exit proof, never an earlier repetition's: a terminated WebKit guest
+ * keeps running, so its owner keeps re-checking it. `backstop(since)` resolves once a re-check
+ * that started at least `RECHECK_MS` after `since` (the check time alone triggers) has finished,
+ * or the proof is over because it was proven or lost. `restore` puts the page's clock back.
+ */
+function watchProof(owner: MemoryGroupOwner, lease: MemberLease, arm: LifetimeArm) {
   const member = (Reflect.get(owner, "members") as object[])[lease.index]!;
   const lifetime = Reflect.get(member, "lifetime") as object;
-  const check = Reflect.get(lifetime, "check") as () => Promise<void>;
   const finished: number[] = [];
-  Reflect.set(lifetime, "check", async function (this: object) {
-    const startedAt = now();
-    await check.call(this);
-    finished.push(startedAt);
+  // Every lifetime on the page re-checks through this clock; only this member's counts.
+  const restore = useLifetimeRecheckClock(navigator.locks, {
+    schedule(run, ms, scheduled) {
+      const timer = setTimeout(async () => {
+        const startedAt = now();
+        await run();
+        if (scheduled.exit === arm.exit) finished.push(startedAt);
+      }, ms);
+      return () => clearTimeout(timer);
+    },
   });
-  return async (since: number): Promise<void> => {
+  const backstop = async (since: number): Promise<void> => {
     const cap = now() + 10_000;
     const done = () =>
       Reflect.get(lifetime, "over") === true ||
@@ -119,6 +124,7 @@ function watchProof(owner: MemoryGroupOwner, lease: MemberLease) {
       await pause(5);
     }
   };
+  return { backstop, restore };
 }
 
 function nonZero(view: Int32Array): boolean {
@@ -329,6 +335,7 @@ async function busyRepetition(
   const busy = group.admit(),
     keeper = group.admit();
   let worker: Worker | undefined;
+  let proof: ReturnType<typeof watchProof> | undefined;
   // The attacker looks only for this member's names: their prefix is unique to it.
   const prefix = lifetimeOf(busy.request).exit.replace(/-exit-.*$/, "");
   const guest = options.attack ? lockAttacker("/attacker.js", prefix) : undefined;
@@ -365,7 +372,7 @@ async function busyRepetition(
       await guestLeft(started.left);
     }
     worker.terminate();
-    const backstop = watchProof(group.owner, busy.lease);
+    proof = watchProof(group.owner, busy.lease, lifetimeOf(busy.request));
     busy.lease.stopRequested();
     await releaseAfter(timing);
     // Before stopped(), which starts the backstop timer.
@@ -376,7 +383,7 @@ async function busyRepetition(
     const held = group.exiting();
     await attack?.finish();
     const provenMs = await group.proven(start, options.proofCapMs);
-    if (provenMs === undefined) await backstop(released);
+    if (provenMs === undefined) await proof.backstop(released);
     const late = tryGrow(group.owner, keeper.lease, pages);
     const view = new Int32Array(group.memory.buffer, page * PAGE_BYTES, pages * WORDS_PER_PAGE);
     const hitAtMs =
@@ -396,6 +403,7 @@ async function busyRepetition(
       unprovable: group.owner.snapshot().exitFailures === 1,
     };
   } finally {
+    proof?.restore();
     guest?.stop();
     worker?.terminate();
     busy.close();

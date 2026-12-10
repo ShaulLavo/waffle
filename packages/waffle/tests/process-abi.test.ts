@@ -1060,6 +1060,7 @@ function holdSignalHintsUntilPollCapture(
   const descriptor = Object.getOwnPropertyDescriptor(signals, "requestedSignal")!;
   const requestedSignal = signals.requestedSignal;
   let paused = false;
+  // oxlint-disable-next-line eslint-js/no-restricted-syntax -- Only an accessor pauses the supervisor's own publisher at its read of this data field.
   Object.defineProperty(signals, "requestedSignal", {
     configurable: true,
     get() {
@@ -1075,6 +1076,7 @@ function holdSignalHintsUntilPollCapture(
       return requestedSignal;
     },
   });
+  // oxlint-disable-next-line eslint-js/no-restricted-syntax -- Restores the record's original data field over the accessor.
   return () => Object.defineProperty(signals, "requestedSignal", descriptor);
 }
 

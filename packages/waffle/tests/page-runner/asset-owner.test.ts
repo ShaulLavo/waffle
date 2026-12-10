@@ -4,6 +4,7 @@ import { Collector, type DocumentState } from "../../testing/page-runner/collect
 import { HostConsumers } from "../../testing/page-runner/owned-consumers.js";
 import { serveCollector } from "../../testing/page-runner/suite-host.js";
 import type { AssetHoldCallback } from "../../testing/page-runner/protocol.js";
+import { replaceNativeProperty } from "../fixtures/native-property.ts";
 
 const path = "/programs/shell-engine.wasm";
 const bytes = new Uint8Array([0, 97, 115, 109, 1, 0, 255, 0]);
@@ -100,14 +101,16 @@ function withAssets(run: (fixture: Fixture) => Promise<void>): () => Promise<voi
 const continueAsset: AssetHoldCallback = async (request) => {
   await request.continue();
 };
+/** A native promise whose `then` lookup throws, to exercise callback assimilation failures. */
 function throwingThen(failure: unknown, read: () => void): Promise<void> {
-  // oxlint-disable-next-line unicorn/no-thenable -- Exercises callback assimilation failures.
-  return Object.defineProperty(Promise.resolve(), "then", {
+  const promise = Promise.resolve();
+  replaceNativeProperty(promise, "then", {
     get() {
       read();
       throw failure;
     },
   });
+  return promise;
 }
 function oneGet(f: Fixture, state: DocumentState) {
   const result = Promise.withResolvers<{
