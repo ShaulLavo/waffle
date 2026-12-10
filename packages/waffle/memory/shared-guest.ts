@@ -61,6 +61,11 @@ export type SharedGuestFence =
    * Every alias is an image. Passes once `revoked`, the joined settlement of every image's
    * attachment revocations, has settled, and every alias is stopped or aborted: none is left
    * transferred or retained. The backing never reaches into the attachments itself.
+   *
+   * Order: call `stop()` on every launched image, and `abortBeforeTransfer()` on every one that
+   * never launched, before this fence. The fence joins those stops but never starts one; called
+   * while any alias has not begun stopping, it throws `SharedGuestFenceOrderError` and leaves the
+   * backing as it was, so the caller can stop the rest and fence again.
    */
   | Readonly<{ kind: "images"; revoked: Promise<unknown> }>
   | Readonly<{
@@ -70,6 +75,11 @@ export type SharedGuestFence =
       filesystem(): void | Promise<void>;
       dispose(): void | Promise<void>;
     }>;
+
+/** The images fence was called before every alias began stopping; nothing changed. */
+export class SharedGuestFenceOrderError extends Error {
+  override readonly name = "SharedGuestFenceOrderError";
+}
 
 export interface SharedGuestSafetyReceipt {
   readonly backing: symbol;

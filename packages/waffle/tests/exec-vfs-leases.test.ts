@@ -5,8 +5,8 @@ import { WorkerForkController } from "../browser/worker/fork-controller.js";
 import { createStandaloneProcImports } from "../browser/worker/standalone-proc-imports.js";
 import { SignalDispatcher } from "../proc/abi/signal-dispatcher.js";
 import { DescriptorTable } from "../core/descriptors.js";
+import { defaultLauncherAbiSummary } from "../core/wasi/preview1-abi-summary.js";
 import {
-  defaultLauncherAbiSummary,
   inspectDefaultLauncherAbi,
   RUNTIME_FS_SIGNATURES,
   RUNTIME_NET_SIGNATURES,

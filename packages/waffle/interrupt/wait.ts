@@ -102,7 +102,9 @@ export function createSupervisedWaitImports(
       lifecycle.cleared(current);
     }
     if (terminal()) return TRAP;
-    return lifecycle.resumed() ? WaitResult.OK : result;
+    if (!lifecycle.resumed()) return result;
+    // A fatal interrupt may have been published while the image was stopped.
+    return terminal() ? TRAP : WaitResult.OK;
   }
 
   function nativeWait(

@@ -19,6 +19,7 @@ import {
   type SharedGuestBacking,
   type SharedGuestCallKey,
   type SharedGuestFence,
+  SharedGuestFenceOrderError,
   type SharedGuestMemoryPlan,
   type SharedGuestMemoryShape,
   type SharedGuestSafetyReceipt,
@@ -222,6 +223,9 @@ export class SharedGuestBackings {
     record: SharedGuestRecord,
     input: SharedGuestAliasRole,
   ): SharedGuestAliasRole {
+    const sibling = record.aliases.values().next().value;
+    if (sibling && (sibling.role.kind === "image") !== (input.kind === "image"))
+      throw new TypeError("Shared guest image aliases cannot share a backing with other roles");
     if (input.kind === "service") {
       if (!Number.isSafeInteger(input.incarnation) || input.incarnation < 0)
         throw new TypeError("Invalid shared guest service incarnation");
@@ -431,6 +435,7 @@ export class SharedGuestBackings {
     if (record.safety) return record.safety;
     if (record.phase !== ChargeState.Draining)
       throw new Error("Shared guest safety requires sealed admission");
+    if (input.kind === "images") assertSharedGuestImagesStopping(record);
     record.safety = Promise.resolve().then(() => this.finishSharedGuestFence(record, input));
     return record.safety;
   }
@@ -465,22 +470,17 @@ export class SharedGuestBackings {
         throw new Error("Shared guest rollback has possible agents");
   }
   /**
-   * The images fence: join the caller's revoke settlement and every stop already under way, then
-   * require each alias to be stopped or aborted. A Worker stop alone never releases the backing
-   * while another alias may still map it.
+   * The images fence: join the caller's revoke settlement and every image's stop, which
+   * `assertSharedGuestImagesStopping` required to be under way. Each joined stop either proves its
+   * Worker gone or retains the backing as debt, which the caller's debt check then reports, so a
+   * Worker stop alone never releases the backing while another alias may still map it.
    */
   private async settleSharedGuestImages(
     record: SharedGuestRecord,
     input: Extract<SharedGuestFence, { kind: "images" }>,
   ): Promise<void> {
-    for (const alias of record.aliases.values())
-      if (alias.role.kind !== "image")
-        throw new TypeError("Shared guest images fence covers only image aliases");
     await input.revoked;
     await Promise.allSettled(Array.from(record.aliases.values(), (alias) => alias.stop));
-    for (const alias of record.aliases.values())
-      if (alias.phase !== AliasPhase.Stopped && alias.phase !== AliasPhase.Aborted)
-        throw new Error(`Shared guest image is still ${alias.phase}`);
   }
   private async drainSharedGuestService(
     record: SharedGuestRecord,
@@ -553,5 +553,21 @@ export class SharedGuestBackings {
       fence: record.fence,
       chargedBytes: record.holder.chargedBytes,
     };
+  }
+}
+
+/**
+ * The images fence's precondition, checked before it changes anything: the backing holds only
+ * image aliases, and each one is stopped, aborted, or has a stop under way.
+ */
+function assertSharedGuestImagesStopping(record: SharedGuestRecord): void {
+  for (const alias of record.aliases.values()) {
+    if (alias.role.kind !== "image")
+      throw new TypeError("Shared guest images fence covers only image aliases");
+    if (alias.stop || alias.phase === AliasPhase.Stopped || alias.phase === AliasPhase.Aborted)
+      continue;
+    throw new SharedGuestFenceOrderError(
+      `Shared guest images fence before every image stopped: an alias is still ${alias.phase}`,
+    );
   }
 }

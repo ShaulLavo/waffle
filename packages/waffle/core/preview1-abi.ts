@@ -1,8 +1,10 @@
 /**
  * Canonical built-in Preview 1 default-launcher Wasm ABI inventory and static binary validator.
- * Imports only the pure wasm-format constants (no runtime/worker/linker code) so both `interrupt/`
- * and `proc/registry.ts` can verify raw VFS `\0asm` modules before irreversible exec/fork commits
- * without breaking pay-for-use loading.
+ * Imports only the pure wasm-format constants (no runtime/worker/linker code). The interrupt
+ * loader inspects each compiled module and records the verdict in
+ * `core/wasi/preview1-abi-summary.ts`, which `proc/registry.ts` reads before irreversible exec/fork
+ * commits of raw VFS `\0asm` modules, so the inspector loads with the loader rather than at the
+ * first spawn.
  */
 
 import {
@@ -12,6 +14,10 @@ import {
   WasmImportModule,
   WasmWaitImport,
 } from "../memory/wasm-format.ts";
+import {
+  type DefaultLauncherAbiSummary,
+  rememberDefaultLauncherAbi,
+} from "./wasi/preview1-abi-summary.ts";
 
 const I32 = 0x7f;
 const I64 = 0x7e;
@@ -50,10 +56,6 @@ export interface WasmFunctionSignature {
   readonly params: readonly number[];
   readonly results: readonly number[];
 }
-
-export type DefaultLauncherAbiSummary =
-  | { readonly valid: true }
-  | { readonly valid: false; readonly reason: string };
 
 const fn = (params: readonly number[], results: readonly number[] = [I32]): WasmFunctionSignature =>
   Object.freeze({ params, results });
@@ -243,8 +245,6 @@ const START_SIGNATURE = fn([], []);
 /** The wasi-threads entry of every image after the first: `wasi_thread_start(tid, start_arg)`. */
 const THREAD_START_SIGNATURE = fn([I32, I32], []);
 
-const defaultLauncherSummaries = new WeakMap<WebAssembly.Module, DefaultLauncherAbiSummary>();
-
 export interface DefaultLauncherAbiOptions {
   /**
    * The bytes are the interrupt rewriter's output. Only then may they import what the rewriter
@@ -274,14 +274,8 @@ export function recordDefaultLauncherAbi(
   rewritten: boolean,
 ): DefaultLauncherAbiSummary {
   const summary = inspectDefaultLauncherAbi(bytes, { rewritten });
-  defaultLauncherSummaries.set(module, summary);
+  rememberDefaultLauncherAbi(module, summary);
   return summary;
-}
-
-export function defaultLauncherAbiSummary(
-  module: WebAssembly.Module,
-): DefaultLauncherAbiSummary | undefined {
-  return defaultLauncherSummaries.get(module);
 }
 
 /**

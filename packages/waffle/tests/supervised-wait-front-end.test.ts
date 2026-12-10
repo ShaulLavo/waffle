@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { Worker } from "node:worker_threads";
 import { waitAttachment } from "../browser/process-broker/thread-attachments.js";
 import { InterruptProfile } from "../core/interrupt-profile.js";
@@ -26,8 +26,15 @@ const STOP_TOKEN = 5;
 const ADDRESS = 8;
 const workers = new Set<Worker>();
 const reports: unknown[] = [];
+/** Ends with its test, so no helper of a failed test keeps polling into the next one. */
+let scope = new AbortController();
+
+beforeEach(() => {
+  scope = new AbortController();
+});
 
 afterEach(async () => {
+  scope.abort();
   for (const worker of workers) await worker.terminate();
   workers.clear();
   expect(reports).toEqual([]);
@@ -75,7 +82,10 @@ function startWaiter(width: 4 | 8, options: { window?: boolean; stopped?: boolea
       clearTimeout(timer);
       reject(error);
     });
+    worker.once("exit", () => clearTimeout(timer));
   });
+  // The test may still be in a helper when the deadline passes; its own await reports the failure.
+  reply.catch(() => {});
   return {
     input,
     reply,
@@ -96,14 +106,22 @@ function publishContinue(input: FrontEndWaitInput): void {
   Atomics.notify(park, 0);
 }
 
-/** A waiter's application wake: notify its address until one sleeper was woken. */
+/**
+ * A waiter's application wake: notify every sleeper on its address until the waiter's own
+ * registration is gone, so no other entry on the address can absorb the wake.
+ */
 async function applicationWake(waiter: Waiter, width: 4 | 8): Promise<void> {
   const buffer = sharedBuffer(waiter.input.memory);
+  const registered = readWaitRegistration(waiter.cells);
+  if (!registered) throw new Error("the waiter is not sleeping");
   const notify =
     width === 4
-      ? () => Atomics.notify(new Int32Array(buffer), ADDRESS / 4, 1)
-      : () => Atomics.notify(new BigInt64Array(buffer), ADDRESS / 8, 1);
-  await until(() => notify() === 1, "a sleeping waiter");
+      ? () => Atomics.notify(new Int32Array(buffer), ADDRESS / 4, Infinity)
+      : () => Atomics.notify(new BigInt64Array(buffer), ADDRESS / 8, Infinity);
+  await until(() => {
+    notify();
+    return readWaitRegistration(waiter.cells)?.generation !== registered.generation;
+  }, "the woken waiter");
 }
 
 /** Revocation's waker over the image's shared memory, as the process broker attaches it. */
@@ -127,7 +145,9 @@ function sharedBuffer(memory: WebAssembly.Memory): SharedArrayBuffer {
 
 async function until(ready: () => boolean, label: string): Promise<void> {
   const deadline = performance.now() + CHILD_LIMIT_MS;
+  const signal = scope.signal;
   while (!ready()) {
+    signal.throwIfAborted();
     if (performance.now() > deadline) throw new Error(`timed out waiting for ${label}`);
     await Bun.sleep(1);
   }
@@ -197,6 +217,18 @@ describe("T-I7: supervised waits on the process front-end", () => {
       publishContinue(waiter.input);
       expect(await waiter.reply).toEqual({ kind: "returned", result: 0, parks: 1 });
       expect(memoryValue(waiter, width)).toBe(waiter.input.expected);
+    });
+
+    test(`wait${width * 8}: a kill published while the waiter is parked traps it when the stop ends`, async () => {
+      const waiter = startWaiter(width);
+      await until(() => sleeping(waiter), "the waiter's sleep");
+      publishStop(waiter.input);
+      await applicationWake(waiter, width);
+      await until(() => Atomics.load(waiter.ack, 0) === STOP_TOKEN, "the parked waiter's ack");
+      // The park returns on continue without reporting the kill; the wait itself must.
+      claimOutcome(waiter.input.outcome, { kind: "signaled", code: Signal.SIGKILL });
+      publishContinue(waiter.input);
+      expect(await waiter.reply).toEqual({ kind: "trapped", native: true, parks: 1 });
     });
 
     test(`wait${width * 8}: a terminal stop of a waiting image traps the waiter without its cooperation`, async () => {

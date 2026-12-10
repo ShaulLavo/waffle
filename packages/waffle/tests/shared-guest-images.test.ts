@@ -14,6 +14,7 @@ import {
   type SharedGuestMemoryPlan,
   type SharedGuestStop,
 } from "../memory/reservations.js";
+import { SharedGuestFenceOrderError } from "../memory/shared-guest.js";
 
 // T-I5, ledger half: a threaded process's shared backing retires on its images' witnesses only.
 
@@ -150,7 +151,32 @@ test("a budget below the declared maximum refuses the backing before constructio
   expect(runtime.snapshot().sharedGuests).toEqual([]);
 });
 
-test("an image still mapped when the fence runs keeps the whole backing as debt", async () => {
+test("an images fence before every image began stopping is refused and changes nothing", async () => {
+  const { ledger } = observedLedger();
+  const runtime = open(ledger);
+  const backing = runtime.sharedGuests.create({ owner, ...shape });
+  const main = launchImage(runtime, backing, 1);
+  const sibling = launchImage(runtime, backing, 2);
+  const unposted = backing.alias({ kind: "image", thread: { ...owner, tid: 3 } });
+  const unpostedTicket = runtime.admit(imagePlan(unposted));
+  backing.seal(exit);
+  await main.alias.stop(stopsAtOnce);
+  const fence = () => backing.fence({ kind: "images", revoked: Promise.resolve() });
+  // The sibling is still mapped and nothing has asked it to stop.
+  expect(fence).toThrow(SharedGuestFenceOrderError);
+  const stopping = sibling.alias.stop(stopsAtOnce);
+  // The reserved image never launched and was never aborted.
+  expect(fence).toThrow(SharedGuestFenceOrderError);
+  expect(backing.retire()).toEqual({ kind: "pending" });
+  expect(runtime.snapshot().debtBytes).toBe(0);
+  unpostedTicket.abort();
+  await stopping;
+  expect(await fence()).toEqual({ backing: backing.id, kind: "fenced" });
+  expect(backing.retire()).toEqual({ kind: "awaiting-collection" });
+  expect(runtime.snapshot().debtBytes).toBe(0);
+});
+
+test("an image stop that fails under the fence keeps the whole backing as debt", async () => {
   const { ledger } = observedLedger();
   const runtime = open(ledger);
   const backing = runtime.sharedGuests.create({ owner, ...shape });
@@ -158,15 +184,36 @@ test("an image still mapped when the fence runs keeps the whole backing as debt"
   const sibling = launchImage(runtime, backing, 2);
   backing.seal(exit);
   await main.alias.stop(stopsAtOnce);
+  const idle = Promise.withResolvers<void>();
+  const stuck: SharedGuestStop = {
+    idle: () => idle.promise,
+    terminate() {
+      throw new Error("the sibling Worker did not stop");
+    },
+    cleanup() {},
+  };
+  const stopping = sibling.alias.stop(stuck);
   const fence = backing.fence({ kind: "images", revoked: Promise.resolve() });
-  expect(fence).rejects.toThrow("Shared guest image is still transferred");
-  await fence.catch(() => {});
+  // Handle both rejections now: they settle together once the stop runs.
+  const outcomes = Promise.allSettled([stopping, fence]);
+  idle.resolve();
+  const [stopped, fenced] = await outcomes;
+  expect(stopped).toMatchObject({
+    status: "rejected",
+    reason: { message: "Shared guest Worker stop failed" },
+  });
+  expect(fenced).toMatchObject({
+    status: "rejected",
+    reason: { message: "Shared guest backing is retained as debt" },
+  });
   expect(backing.retire()).toEqual({ kind: "debt" });
-  expect(runtime.snapshot().debtBytes).toBe(declaredBytes);
-  // A later stop of the sibling proves its own Worker gone, not the backing unmapped earlier.
-  await sibling.alias.stop(stopsAtOnce);
-  expect(backing.retire()).toEqual({ kind: "debt" });
-  expect(runtime.snapshot().debtBytes).toBe(declaredBytes);
+  // The failed Worker's own grants are debt too; the backing's share is its declared maximum.
+  expect(runtime.snapshot().sharedGuests[0]).toMatchObject({
+    chargedBytes: declaredBytes,
+    fence: "failed",
+    aliases: { retained: 1 },
+  });
+  expect(runtime.snapshot().debtBytes).toBeGreaterThanOrEqual(declaredBytes);
 });
 
 test("a filesystem revocation that fails to settle keeps the backing as debt", async () => {
@@ -222,14 +269,34 @@ test("the fence joins the revoke settlement and in-flight stops, then retires to
   expect(runtime.snapshot().debtBytes).toBe(0);
 });
 
-test("the images fence covers image aliases only", async () => {
+test("a backing refuses to mix image aliases with other roles at reservation", () => {
+  const { ledger } = observedLedger();
+  const runtime = open(ledger);
+  const images = runtime.sharedGuests.create({ owner, ...shape });
+  images.alias({ kind: "image", thread: { ...owner, tid: 1 } });
+  expect(() => images.alias({ kind: "service", incarnation: 1 })).toThrow(
+    "image aliases cannot share a backing",
+  );
+  expect(() => images.alias({ kind: "guest", thread: { ...owner, tid: 2 } })).toThrow(
+    "image aliases cannot share a backing",
+  );
+  const service = runtime.sharedGuests.create({ owner: { ...owner, pid: 5 }, ...shape });
+  service.alias({ kind: "service", incarnation: 1 });
+  expect(() => service.alias({ kind: "image", thread: { ...owner, pid: 5, tid: 1 } })).toThrow(
+    "image aliases cannot share a backing",
+  );
+  expect(runtime.snapshot().sharedGuests.map((guest) => guest.aliases.reserved)).toEqual([1, 1]);
+});
+
+test("the images fence refuses a backing of other roles and leaves it as it was", () => {
   const { ledger } = observedLedger();
   const runtime = open(ledger);
   const backing = runtime.sharedGuests.create({ owner, ...shape });
   backing.alias({ kind: "service", incarnation: 1 }).abortBeforeTransfer();
   backing.seal(exit);
-  await expect(backing.fence({ kind: "images", revoked: Promise.resolve() })).rejects.toThrow(
+  expect(() => backing.fence({ kind: "images", revoked: Promise.resolve() })).toThrow(
     "covers only image aliases",
   );
-  expect(backing.retire()).toEqual({ kind: "debt" });
+  expect(backing.retire()).toEqual({ kind: "pending" });
+  expect(runtime.snapshot().debtBytes).toBe(0);
 });

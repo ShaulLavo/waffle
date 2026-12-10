@@ -310,14 +310,19 @@ function loadSupervisedWaits(req: RuntimeWorkerRequest) {
   return loading;
 }
 
+/** `runtime_proc` functions: i32 and i64 parameters, and an i32 result or none. */
+type ProcessImportTarget = Record<string, (...args: never[]) => number | void>;
+
 /** Add the loaded supervised waits to the image's `runtime_proc` imports, before linking. */
 async function installSupervisedWaits(
   loading: ReturnType<typeof loadSupervisedWaits>,
-  processImports: object,
+  processImports: ProcessImportTarget,
   image: Omit<SupervisedWaitImage, "parkLane">,
 ): Promise<void> {
   if (!loading) return;
-  Object.assign(processImports, (await loading)(image));
+  const waits = (await loading)(image);
+  processImports[WasmWaitImport.Wait32] = waits[WasmWaitImport.Wait32];
+  processImports[WasmWaitImport.Wait64] = waits[WasmWaitImport.Wait64];
 }
 
 function initialProcessOutcome<R extends RuntimeWorkerRequest>(

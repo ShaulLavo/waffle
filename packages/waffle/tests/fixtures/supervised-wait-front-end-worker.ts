@@ -40,12 +40,13 @@ const terminal = () => {
   Atomics.wait(input.gate, 1, 0);
   return value;
 };
+// The outcome word stands in for the fatal interrupt word here. The front-end's fatal check does
+// not throw for a fatal interrupt that is published but not yet claimed, so this one never
+// throws: a kill published during a stop reaches the guest only through the wait's terminal check.
 const jobStop = createJobStopController(
   undefined,
   () => true,
-  () => {
-    if (terminalInterrupt(input.outcome)) throw new Error("process is terminal");
-  },
+  () => {},
 );
 jobStop.bind(
   new Int32Array(input.jobStop),
