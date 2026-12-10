@@ -110,7 +110,11 @@ export class PipeRingRelay {
     }
   }
 
-  private use({ ring, descriptionId, installer }: PipeRelayTarget): Promise<SharedPipe | undefined> {
+  private use({
+    ring,
+    descriptionId,
+    installer,
+  }: PipeRelayTarget): Promise<SharedPipe | undefined> {
     const pipeId = ring.pipeId;
     let mapped = this.pipes.get(pipeId);
     if (!mapped) {

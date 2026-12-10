@@ -125,7 +125,12 @@ created it, as a ring in shared memory. A lane that installs a pipe end hands th
 reference to the ring. Another lane of the process, in its own Worker, reads, writes and polls that
 end with `ENDPOINT_IO` requests, which the kernel serves from its own mapping of the pipe. The
 kernel asks the page for that mapping the first time it needs it and drops it once no end it holds
-uses the pipe. The process's last close of an end, from any lane, releases the reference: the
+uses the pipe. A pipe a guest creates in its Worker reaches the page as a notice on its image's
+attachment port, which the image counts before the lane installs an end, so the kernel's request
+can arrive first. The request names the fs context that installed the end, and the page waits for
+the notice by the rule a cursor request follows (below). A pipe whose notice can no longer arrive
+is answered with nothing: a transfer through it fails with `ENOTSUP`, and a release it needed is
+reported. The process's last close of an end, from any lane, releases the reference: the
 closing lane releases it itself when it installed the end and no operation is still using it, and
 the kernel releases it otherwise, once those operations finish. A closing lane that goes away before
 it reads the reply leaves the release to the kernel. A process with one lane makes no extra
@@ -153,10 +158,8 @@ and a refused install withdraws it. Another lane reads, seeks, tells and polls w
 `ENDPOINT_IO`, which the kernel runs on the cell: it asks the page for the cell the first time it
 needs it, waiting for the post if the request arrives first, and drops it, and tells the page to
 drop it, once the description is gone. The request names the fs context that installed the
-description. A cell already posted under another root is not served for it; a request still
-waiting takes the first post of its id, whichever root makes it. No other root can post that id:
-ids are random, and a description never leaves its root, since spawn, fork and exec children
-inherit the root and there is no descriptor passing. Every request is answered. The kernel asks only while the description is open, so the description's release
+description. A cell posted under another root is not served for it, whether the request found it
+posted or waited for it. Every request is answered. The kernel asks only while the description is open, so the description's release
 always follows, and an operation the description outlived fails with `EBADF`. The installing lane
 counts its post before it installs, so by the time a request arrives the post is counted on its
 image. While an image of the root still has counted notices in flight, the request waits. Once

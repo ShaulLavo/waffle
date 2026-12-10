@@ -77,9 +77,11 @@ test(
       const losing = holdNotices();
       const waiting = pipe();
       let answered = false;
-      const reply = b.run<WriteResult>(RelayLaneOp.WRITE, waiting.write, { text: "y" }).finally(() => {
-        answered = true;
-      });
+      const reply = b
+        .run<WriteResult>(RelayLaneOp.WRITE, waiting.write, { text: "y" })
+        .finally(() => {
+          answered = true;
+        });
       await eventually(() => mapped.includes(waiting.controller.sharedHandle().id), true);
       await blockedWindow();
       expect(answered).toBe(false);
@@ -107,6 +109,25 @@ test(
       deliver();
       await reply;
       await exited;
+      await eventually(() => unmapped.includes(id), true);
+      expect(sharedFs.kernelPipeCount).toBe(0);
+    });
+  },
+  TEST_CAP_MS,
+);
+
+test(
+  "a map that waits past the kernel's stop lets the pipe go",
+  async () => {
+    await withRelayLanes(async ({ sharedFs, b, pipe, holdNotices, mapped, unmapped }) => {
+      const { deliver } = holdNotices();
+      const { write, controller } = pipe();
+      const id = controller.sharedHandle().id;
+      // A retirement's map is the kernel's own request, which the kernel's stop does not wait for.
+      expect((await b.run<{ errno: number }>(RelayLaneOp.CLOSE, write)).errno).toBe(0);
+      await eventually(() => mapped.includes(id), true);
+      await sharedFs.dispose();
+      deliver();
       await eventually(() => unmapped.includes(id), true);
       expect(sharedFs.kernelPipeCount).toBe(0);
     });

@@ -451,7 +451,9 @@ export class VfsWorkerHostClient {
    */
   private pipeRingEvent(data: PipeRingEvent): void {
     if (data.type === PipeRingEventType.REQUEST) {
-      this.inPipeOrder(data.pipeId, () => this.answerPipeRing(data.pipeId, data.installer, data.reply));
+      this.inPipeOrder(data.pipeId, () =>
+        this.answerPipeRing(data.pipeId, data.installer, data.reply),
+      );
       return;
     }
     const server = this.endpointServer;
@@ -501,7 +503,11 @@ export class VfsWorkerHostClient {
    * installed. A pipe the page cannot map answers `undefined`, and a release that needed it comes
    * back as a `PipeRingEventType.FAULT`.
    */
-  private async answerPipeRing(pipeId: string, installer: number, reply: MessagePort): Promise<void> {
+  private async answerPipeRing(
+    pipeId: string,
+    installer: number,
+    reply: MessagePort,
+  ): Promise<void> {
     let handle: PipeSharedHandle | undefined;
     try {
       handle = await this.endpointServer?.map(pipeId, installer);
