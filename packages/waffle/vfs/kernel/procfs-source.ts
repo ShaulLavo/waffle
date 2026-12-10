@@ -117,7 +117,11 @@ export class ProcfsSource implements ProcfsHooks {
     return context === 0 ? undefined : this.contexts.getProcess(context);
   }
 
-  /** Keep a leaving context's identity, and drop every kept one no row names any more. */
+  /**
+   * Keep a leaving context's identity, and drop every kept one no row names any more. The kernel
+   * does not see a reap, so a reaped zombie's entry goes here, at the next context exit, not at
+   * the reap itself; the map holds at most the rows plus the context that just left.
+   */
   private keepLeaving(proc: Readonly<FsContext>): void {
     const rows = this.rows;
     if (!rows) return;
