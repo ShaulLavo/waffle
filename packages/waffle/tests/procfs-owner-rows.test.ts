@@ -214,3 +214,91 @@ test("/proc lists the adopted root under its pid with the program its embedder n
   expect(status).toContain(`Pid:\t${f.root.pid}\n`);
   expect(await procText(observer.lane, `/proc/${f.root.pid}/cmdline`)).toBe("sh\0-i\0");
 });
+
+/**
+ * Hold the page's attach of the next spawned child the kernel creates a record for: the window
+ * between the owner publishing the child's row and its record existing.
+ */
+function holdChildAttach(f: OwnerVfsFixture) {
+  const reached = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  f.hooks.onRequest = (req) => {
+    if (req.type !== "attachSpawnedLane" || req.mode !== "create") return;
+    f.hooks.onRequest = undefined;
+    reached.resolve();
+    return release.promise;
+  };
+  return { reached: reached.promise, release: () => release.resolve() };
+}
+
+/** The `Name:` and `Uid:` lines of `status`. */
+function statusIdentity(status: string) {
+  return { name: /^Name:\t(.*)$/m.exec(status)?.[1], uid: /^Uid:\t(.*)$/m.exec(status)?.[1] };
+}
+
+test("a spawned child shows its parent's name and credentials until the page attaches it", async () => {
+  const f = await ownerVfsFixture();
+  fixtures.push(f);
+  const parent = await f.source();
+  const observer = await f.source();
+  const executable = "a-child-name";
+  f.registerGuest(executable, Promise.resolve());
+  const parentStatus = await procText(observer.lane, `/proc/${parent.pid}/status`);
+  const parentCmdline = await procText(observer.lane, `/proc/${parent.pid}/cmdline`);
+  const held = holdChildAttach(f);
+  // The spawn returns at the owner's commit, without waiting for the page's attach.
+  const pid = await parent.client.spawnAsync(
+    parent.pid,
+    guestRequest({ executable, argv: [executable, "--y"] }),
+  );
+  await held.reached;
+  // The kernel has no record for the child yet. Every read answers at once from the parent's;
+  // none of them waits for the attach, which stays held until the end.
+  expect(await procPids(observer.lane)).toContain(String(pid));
+  const window = await procText(observer.lane, `/proc/${pid}/status`);
+  expect(statusIdentity(window)).toEqual(statusIdentity(parentStatus));
+  expect(statusIdentity(window).name).not.toBe("");
+  expect(window).toContain(`Pid:\t${pid}\n`);
+  expect(window).toContain(`PPid:\t${parent.pid}\n`);
+  expect(await procText(observer.lane, `/proc/${pid}/cmdline`)).toBe(parentCmdline);
+  // It borrows the parent's program, never the parent's descriptors.
+  const fds = await observer.lane.readdir(`/proc/${pid}/fd`);
+  expect(
+    fds.map((entry) => decoder.decode(entry.name)).filter((name) => /^\d+$/.test(name)),
+  ).toEqual([]);
+  held.release();
+  const child = await f.image(pid);
+  expect(
+    await statusWhen(observer.lane, pid, (status) => status.includes("Name:\ta-child-name\n")),
+  ).toContain(`Pid:\t${pid}\n`);
+  expect(await procText(observer.lane, `/proc/${pid}/cmdline`)).toBe(`${executable}\0--y\0`);
+  expect(await procText(child.lane, "/proc/self/cmdline")).toBe(`${executable}\0--y\0`);
+});
+
+test("a spawned child whose parent is reaped before the page attaches it is not listed yet", async () => {
+  const f = await ownerVfsFixture();
+  fixtures.push(f);
+  const parent = await f.source();
+  const observer = await f.source();
+  const executable = "an-orphan-name";
+  f.registerGuest(executable, Promise.resolve());
+  const held = holdChildAttach(f);
+  const pid = await parent.client.spawnAsync(
+    parent.pid,
+    guestRequest({ executable, argv: [executable] }),
+  );
+  await held.reached;
+  await f.retire(parent);
+  // With no record of its own and its parent's row gone, it has nothing to show: no empty name,
+  // no default credentials. It is hidden from readdir and its lookup fails.
+  expect(await procPids(observer.lane)).not.toContain(String(pid));
+  await expect(observer.lane.readFile(`/proc/${pid}/status`)).rejects.toMatchObject({
+    errno: Errno.ENOENT,
+  });
+  await expect(observer.lane.stat(`/proc/${pid}`)).rejects.toMatchObject({ errno: Errno.ENOENT });
+  held.release();
+  await f.image(pid);
+  expect(
+    await statusWhen(observer.lane, pid, (status) => status.includes("Name:\tan-orphan-name\n")),
+  ).toContain(`Pid:\t${pid}\n`);
+});

@@ -55,7 +55,7 @@ interface SpawnKernel {
 export class SpawnHost {
   /** Clones and exits served, by where they came from: the page's host port or an authority lane. */
   readonly calls = { port: 0, lane: 0 };
-  /** Lanes attached to a record a spawn or exec staged, and to one an exec attach created. */
+  /** Lanes attached to a record a spawn or exec staged, and to one the attach created. */
   readonly attaches = { adopted: 0, created: 0 };
   private readonly pendingCwdTx = new Map<number, PendingCwdTx>();
   private nextCwdTxId = 1;
@@ -288,6 +288,7 @@ export class SpawnHost {
         req.mode,
         req.sourceContext,
         req.parentCaller,
+        req.task,
         req.image,
       );
       let stagedCwd: string | null | undefined;

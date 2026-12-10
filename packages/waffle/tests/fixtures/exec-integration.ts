@@ -100,9 +100,11 @@ function ownerSpawnKernel(kernel: LocalKernel, localFs: ReturnType<typeof localP
       const identity = createSpawnedVfsIdentity(template, child.contextKey, child.parentCaller);
       table.claimSpawned(
         child.contextKey,
-        "adopt",
+        child.cloned ? "adopt" : "create",
         child.parentContextKey,
         child.parentCaller,
+        child.task,
+        child.image,
       ).pendingPort = undefined;
       localFs.stagePark(identity.laneId, park);
       return {

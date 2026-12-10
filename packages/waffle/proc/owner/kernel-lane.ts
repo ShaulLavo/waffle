@@ -158,6 +158,11 @@ export class LaneKernel {
   /** The whole lane: control words, then the payload. Dropped once the kernel is stopped. */
   private ctrl: Int32Array | undefined;
   private payloadBytes: Uint8Array | undefined;
+  /**
+   * Where a call encodes its payload before `writeFrame` copies it into the lane. Calls run one
+   * at a time and nothing keeps a view of it past its call, so one buffer serves every call.
+   */
+  private readonly scratch = new Uint8ArrayConstructor(LANE_PAYLOAD_BYTES);
   private tail: Promise<void> = PromiseConstructor.resolve();
   private incarnation = 0;
   private lost = false;
@@ -202,7 +207,8 @@ export class LaneKernel {
   ): Promise<number[]> {
     return this.turn(async () => {
       const { flags, wireWords } = encodeSpawnFds(fds, expectedIncarnations, targets);
-      const framed = image === undefined ? undefined : spawnFdsPayload(image, wireWords);
+      const framed =
+        image === undefined ? undefined : spawnFdsPayload(image, wireWords, this.scratch);
       const reply = await this.call(AuthorityOpcode.SPAWN_FDS, {
         flags: framed === undefined ? flags : flags | SpawnFdsFlagBit.WITH_IMAGE,
         arg0: BigInt(sourceContext),
@@ -248,7 +254,7 @@ export class LaneKernel {
         expectedGrants.length > 0 ||
         options.image !== undefined
       ) {
-        const scratch = new Uint8ArrayConstructor(LANE_PAYLOAD_BYTES);
+        const scratch = this.scratch;
         const written = encodeStageContextPayload(actions, preopens, scratch, {
           ...(hasSelectedFds ? { sourceFds: selectedFds } : {}),
           ...(hasGuestFds ? { guestFds: options.guestFds } : {}),
@@ -560,9 +566,12 @@ function kernelError(errno: number, message: string): ProcessError {
   return new ProcessError(posixToWasiErrno(errno), message);
 }
 
-/** A `SPAWN_FDS` payload that opens with `image`, sized to what it holds. */
-function spawnFdsPayload(image: ImageRecord, wireWords: readonly number[]): Uint8Array {
-  const scratch = new Uint8ArrayConstructor(LANE_PAYLOAD_BYTES);
+/** A `SPAWN_FDS` payload in `scratch` that opens with `image`, sized to what it holds. */
+function spawnFdsPayload(
+  image: ImageRecord,
+  wireWords: readonly number[],
+  scratch: Uint8Array,
+): Uint8Array {
   return scratch.subarray(0, encodeSpawnFdsFrame(image, wireWords, scratch));
 }
 
