@@ -223,8 +223,10 @@ No source is copied. Local changes and reasons:
 - DNS goes through the kernel forwarder's in-process `query`, not a UDP socket. The forwarder hands
   the caller the whole answer, as a guest's TCP retry gets it, so `__res_msend_rc`'s TCP path has
   no counterpart, and the port parses the first 4800 bytes as musl does.
-- Aborting the caller's signal rejects the lookup with its reason at once, stops the retry timers
-  and aborts the exchanges still out; a guest has no counterpart.
+- The returned promise belongs to one settle gate (`browser/net/lookup-gate.ts`): aborting the
+  caller's signal, or the start of runtime disposal, rejects it at once with the abort reason or
+  the disposal error and cancels the hosts read, retry timers and exchanges underneath, whose later
+  results are ignored. A guest has no counterpart.
 - The sort asks the kernel's datagram routing (`newSocketSource` in `browser/net/datagram.ts`) what
   a new UDP socket's `connect` and `getsockname` would give, instead of opening one.
 - `/etc/resolv.conf` is not read: the synthetic file names only the forwarder and sets no `search`

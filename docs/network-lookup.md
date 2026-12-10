@@ -60,7 +60,7 @@ The steps are musl 1.2.6's `__lookup_name`, the code behind guest `getaddrinfo`:
 | `family` | `0` (default) for both, `4` or `6` for one family                                                      |
 | `hints`  | getaddrinfo `ai_flags` with musl's values: `AI_PASSIVE` (1), `AI_CANONNAME` (2), `AI_NUMERICHOST` (4), `AI_V4MAPPED` (8), `AI_ALL` (16), `AI_ADDRCONFIG` (32), `AI_NUMERICSERV` (1024) |
 | `egress` | the outbound record whose `resolve` answers DNS; copied once                                           |
-| `signal` | aborting it at any point before the lookup settles, even before the call, rejects with its reason over any answer or error, stops retries and aborts its pending `resolve` calls |
+| `signal` | aborting it while the returned promise is pending, or before the call, rejects that promise at once with its reason, whatever the lookup had found; it stops retries and aborts pending `resolve` calls |
 
 `AI_NUMERICHOST` stops after the literal step. `AI_V4MAPPED` with family `6` asks for both
 families and returns IPv4 answers as `::ffff:a.b.c.d`, only when there is no IPv6 answer unless
@@ -87,8 +87,8 @@ kept. A `NetHelper` with no name service is the exception below.
 
 An empty or non-string hostname, a family outside `0`, `4`, `6`, negative or fractional hints,
 or an `egress` or `signal` of the wrong type rejects with `TypeError`. Once runtime disposal
-starts, pending and new lookups reject with `Error("Runtime is disposed")`, and their pending
-`resolve` calls are aborted. Adapters translate the codes to their own (Bun maps `EAI_NONAME` and
+starts, new lookups reject with `Error("Runtime is disposed")`, pending ones reject with it at
+once, whatever they had found, and their pending `resolve` calls are aborted. Adapters translate the codes to their own (Bun maps `EAI_NONAME` and
 `EAI_NODATA` to `ENOTFOUND`).
 
 The lookup code, `browser/net/name-lookup.ts`, rewrites the steps of musl 1.2.6's

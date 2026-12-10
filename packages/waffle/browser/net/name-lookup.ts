@@ -78,8 +78,6 @@ export interface LookupSources {
   exchange(query: Uint8Array, signal: AbortSignal): Promise<Uint8Array>;
   /** The source address for one destination, as musl's sort reads it from a UDP socket. */
   readonly source: ConnectSource;
-  /** Throws once the owner of these sources is gone; checked as the lookup settles. */
-  live(): void;
 }
 
 type Family = LookupRequest["family"];
@@ -90,25 +88,10 @@ const encoder = new TextEncoder();
 
 /**
  * Resolve `request` as `getaddrinfo` would, into fresh records in musl's order. Failures throw
- * `RuntimeNetworkLookupError`. An aborted `signal` rejects with its reason, whether it aborted
- * before the call or at any point before the lookup settles, over any answer or error.
+ * `RuntimeNetworkLookupError`. `signal` stops the work underneath (the hosts read and DNS); the
+ * caller's settle gate, not this function, decides what a cancelled lookup settles with.
  */
 export async function lookupName(
-  request: LookupRequest,
-  sources: LookupSources,
-  signal: AbortSignal,
-): Promise<RuntimeNetworkLookupResult[]> {
-  signal.throwIfAborted();
-  try {
-    return await resolveName(request, sources, signal);
-  } finally {
-    // Every outcome settles here: a gone owner, then an abort, wins over answers and errors.
-    sources.live();
-    signal.throwIfAborted();
-  }
-}
-
-async function resolveName(
   request: LookupRequest,
   sources: LookupSources,
   signal: AbortSignal,

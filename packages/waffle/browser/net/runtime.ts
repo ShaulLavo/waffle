@@ -32,6 +32,7 @@ import {
 } from "./address.js";
 import { snapshotEgress, type NetworkEgress } from "./outbound.js";
 import type { LookupSources } from "./name-lookup.js";
+import { settleGate } from "./lookup-gate.js";
 import type {
   RuntimeNetworkListener,
   RuntimeNetworkListenerHandle,
@@ -315,19 +316,21 @@ export async function createRuntimeNetwork(
       if (!dns) throw new Error("Network is disposed");
       return dns.query(query, egress, signal);
     },
-    live: assertLive,
     source: (family, address) =>
       newSocketSource(family === LookupFamily.V4 ? IpFamily.V4 : IpFamily.V6, address, egress),
   });
-  const lookup = async (
+  /** Aborts as disposal begins, so pending lookups settle with the disposal error at once. */
+  const closing = new AbortController();
+  const beginDisposal = () => closing.abort(new Error("Runtime is disposed"));
+  const lookup = (
     request: LookupRequest,
     egress: NetworkEgress | undefined,
     signal: AbortSignal,
-  ): Promise<RuntimeNetworkLookupResult[]> => {
-    const { lookupName } = await import("./name-lookup.js");
-    assertLive();
-    return lookupName(request, lookupSources(egress), signal);
-  };
+  ): Promise<RuntimeNetworkLookupResult[]> =>
+    settleGate(signal, closing.signal, async (stop) => {
+      const { lookupName } = await import("./name-lookup.js");
+      return lookupName(request, lookupSources(egress), stop);
+    });
   const ensureSocketRouter = (): Promise<KernelSocketRouter | undefined> => {
     if (disposed || !socketHost) return Promise.resolve(undefined);
     const host = socketHost;
@@ -402,11 +405,16 @@ export async function createRuntimeNetwork(
       }
       return capability;
     },
-    async lookup(hostname: string, options?: RuntimeNetworkLookupOptions) {
-      assertLive();
-      const { request, egress, signal } = snapshotLookup(hostname, options);
-      assertLive();
-      return lookup(request, egress, signal);
+    // Not async: the gate's promise is the one the caller gets, with no wrapper after it.
+    lookup(hostname: string, options?: RuntimeNetworkLookupOptions) {
+      try {
+        assertLive();
+        const { request, egress, signal } = snapshotLookup(hostname, options);
+        assertLive();
+        return lookup(request, egress, signal);
+      } catch (error) {
+        return Promise.reject(error);
+      }
     },
     getListenerSnapshot() {
       if (revision === namespace.revision) return listeners;
@@ -456,13 +464,18 @@ export async function createRuntimeNetwork(
     sockets,
     ensureSocketRouter,
     currentSocketRouter: () => router,
-    fenceListeners: () => namespace.stopListenerObservation(),
+    /** Disposal has begun: settle pending lookups with its error and stop listener observation. */
+    fence() {
+      beginDisposal();
+      namespace.stopListenerObservation();
+    },
     /** Socket cleanup still needs the filesystem after a failed dispose. */
     retained: () => cleanup.retained(),
     /** Rejects while socket cleanup is unsettled; the caller must keep the filesystem alive.
      * Retained cleanup is retried by the next call. */
     async dispose(): Promise<void> {
       disposed = true;
+      beginDisposal();
       namespace.stopListenerObservation();
       const failures: unknown[] = [];
       const activeRouter =

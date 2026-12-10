@@ -9,9 +9,8 @@ import { NetHelper, NetNamespace } from "../browser/net/helper.js";
 import { NetHost } from "../browser/net/host.js";
 import { AGAIN, ERROR } from "../browser/net/protocol.js";
 import { createRing } from "../browser/net/ring.js";
-import { lookupRequest } from "../browser/net/address.js";
-import { LookupHint, lookupName, type LookupSources } from "../browser/net/name-lookup.js";
-import { answer, CAP, labAddresses, RrType } from "./dns-lab.js";
+import { LookupHint } from "../browser/net/name-lookup.js";
+import { answer, CAP, labAddresses, libcZone, RrType } from "./dns-lab.js";
 import { DnsWorld, pageDnsTransport } from "./dns-world.js";
 
 // RuntimeNetwork.lookup and NetHost.lookupStart resolve as a guest's getaddrinfo does: an IP
@@ -443,59 +442,109 @@ test("aborting a lookup rejects it with the reason and aborts its pending exchan
   });
 });
 
-test("an abort while the hosts file is read rejects, though the read itself finishes", async () => {
-  const controller = new AbortController();
-  const reason = new Error("caller gave up");
-  const sources: LookupSources = {
-    async hosts() {
-      controller.abort(reason);
-      return new TextEncoder().encode("192.0.2.1 late.test\n");
-    },
-    exchange: () => Promise.reject(new Error("no DNS here")),
-    source: () => undefined,
-    live() {},
+/** An egress whose replies wait for the test: each held entry answers its query from the lab. */
+function heldEgress() {
+  const zone = libcZone("192.0.2.99");
+  const held: (() => void)[] = [];
+  const egress = {
+    resolve: (query: Uint8Array, signal: AbortSignal) =>
+      new Promise<Uint8Array>((resolve, reject) => {
+        held.push(() => resolve(answer(zone, query)!.message));
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      }),
   };
-  const request = lookupRequest("late.test", {});
-  await expect(lookupName(request, sources, controller.signal)).rejects.toBe(reason);
-});
+  return { egress, held };
+}
 
-test("an abort before a hosts failure settles rejects with the reason, not EAI_NODATA", async () => {
-  const controller = new AbortController();
-  const reason = new Error("caller gave up");
-  const sources: LookupSources = {
-    async hosts() {
-      controller.abort(reason);
-      // Only an IPv6 entry, asked for IPv4: musl's name_from_hosts gives EAI_NODATA.
-      return new TextEncoder().encode("::1 v6only.test\n");
-    },
-    exchange: () => Promise.reject(new Error("no DNS here")),
-    source: () => undefined,
-    live() {},
-  };
-  const request = lookupRequest("v6only.test", { family: 4 });
-  await expect(lookupName(request, sources, controller.signal)).rejects.toBe(reason);
-});
+/** Microtask turns to try between a released reply and a cancellation before giving up. */
+const MAX_TURNS = 1000;
 
-test("an abort after DNS answers NXDOMAIN, before the lookup settles, rejects with the reason", async () => {
+/**
+ * Call `attempt` with 0, 1, 2... microtask turns between releasing a reply and cancelling, until
+ * the lookup settles by itself first. Returns that count, so a caller can check the window between
+ * the reply and the settle was crossed.
+ */
+async function everyTurn(attempt: (turns: number) => Promise<boolean>): Promise<number> {
+  for (let turns = 0; turns < MAX_TURNS; turns++) if (await attempt(turns)) return turns;
+  throw Error("the lookup never settled by itself");
+}
+
+async function passTurns(turns: number): Promise<void> {
+  for (let turn = 0; turn < turns; turn++) await Promise.resolve();
+}
+
+/**
+ * Look `name` up under a held egress, release its reply, let `turns` microtasks run and, if the
+ * public promise is still pending, abort. True once the lookup settled by itself, with `code`.
+ */
+async function abortAfterTurns(
+  network: RuntimeNetwork,
+  name: string,
+  code: string,
+  turns: number,
+): Promise<boolean> {
+  const { egress, held } = heldEgress();
   const controller = new AbortController();
-  const reason = new Error("caller gave up");
-  const asked = Promise.withResolvers<() => void>();
-  const sources: LookupSources = {
-    hosts: async () => new Uint8Array(),
-    exchange: (sent) =>
-      new Promise((resolve) => asked.resolve(() => resolve(answer({}, sent)!.message))),
-    source: () => undefined,
-    live() {},
-  };
-  const request = lookupRequest("gone.test", { family: 4 });
-  const pending = lookupName(request, sources, controller.signal);
-  const deliver = await asked.promise;
-  deliver();
-  // One microtask turn: the reply is taken, and the lookup has not yet resumed with it.
-  await Promise.resolve();
+  const pending = network.lookup(name, { family: 4, egress, signal: controller.signal });
+  void pending.catch(() => {});
+  expect(await world.until(() => held.length === 1, WAIT_MS)).toBe(true);
+  held[0]!();
+  await passTurns(turns);
+  if (Bun.peek.status(pending) !== "pending") {
+    const failed: string = (await failure(pending)).code;
+    expect(failed).toBe(code);
+    return true;
+  }
+  const reason = new Error(`aborted ${turns} turns after the reply`);
   controller.abort(reason);
   await expect(pending).rejects.toBe(reason);
-});
+  return false;
+}
+
+test.each([
+  ["NXDOMAIN", "gone.test", "EAI_NONAME"],
+  ["no A record", "mx.test", "EAI_NODATA"],
+])(
+  "an abort after DNS answers %s, while the public promise is pending, rejects with the reason",
+  async (_, name, code) => {
+    await withNetwork(async (network) => {
+      const settledAt = await everyTurn((turns) => abortAfterTurns(network, name, code, turns));
+      expect(settledAt).toBeGreaterThan(0);
+    });
+  },
+  TIMED_OUT_TEST_MS,
+);
+
+test(
+  "disposal begun after DNS answers, while the public promise is pending, rejects it",
+  async () => {
+    const settledAt = await everyTurn(async (turns) => {
+      const runtime = create();
+      try {
+        const network = await runtime.network();
+        const { egress, held } = heldEgress();
+        const pending = network.lookup("a.test", { family: 4, egress });
+        void pending.catch(() => {});
+        expect(await world.until(() => held.length === 1, WAIT_MS)).toBe(true);
+        held[0]!();
+        await passTurns(turns);
+        if (Bun.peek.status(pending) !== "pending") {
+          expect(await pending).toEqual([{ address: "192.0.2.10", family: 4 }]);
+          return true;
+        }
+        const disposal = runtime.dispose();
+        expect(Bun.peek.status(pending)).toBe("rejected");
+        await expect(pending).rejects.toThrow("Runtime is disposed");
+        await disposal;
+        return false;
+      } finally {
+        await runtime.dispose();
+      }
+    });
+    expect(settledAt).toBeGreaterThan(0);
+  },
+  TIMED_OUT_TEST_MS,
+);
 
 test(
   "a SERVFAIL reply is sent again at once, twice per query, then at the second round",
