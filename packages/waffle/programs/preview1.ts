@@ -1,4 +1,8 @@
-import { ServiceWorker, serviceWorkerSource, type WorkerSource } from "../browser/worker/source.js";
+import {
+  RuntimeService,
+  serviceWorkerSource,
+  type WorkerSource,
+} from "../browser/worker/source.js";
 import type { GuestLauncher, Runtime } from "../runtime.js";
 
 /** Identifies the broker's built-in Preview 1 request protocol. */
@@ -12,7 +16,7 @@ export function programLauncher(runtime: Runtime): GuestLauncher {
   return (context, service) =>
     service.launchWorker(context, {
       [preview1Launch]: true,
-      worker: serviceWorkerSource(ServiceWorker.Preview1, source),
+      worker: serviceWorkerSource(RuntimeService.Preview1, source),
       request: {
         module: context.module,
         args: context.request.argv,

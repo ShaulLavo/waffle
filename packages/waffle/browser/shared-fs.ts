@@ -103,7 +103,7 @@ import type {
 } from "./process-broker/contracts.js";
 import {
   createModuleWorker,
-  ServiceWorker,
+  RuntimeService,
   serviceWorkerSource,
   type WorkerSource,
 } from "./worker/source.js";
@@ -432,7 +432,7 @@ export class SharedFilesystem {
     this.opfsIo = opfsIo;
     let worker: Worker;
     try {
-      worker = createModuleWorker(serviceWorkerSource(ServiceWorker.Filesystem, options.worker));
+      worker = createModuleWorker(serviceWorkerSource(RuntimeService.Filesystem, options.worker));
     } catch (error) {
       // The kernel Worker would have owned the OPFS I/O Worker and its ports.
       opfsIo?.mount.opfsPort.close();

@@ -20,6 +20,11 @@ export type NodeHostCase = (typeof NODE_HOST_CASES)[number];
  * every browser engine: each must print its native Linux output, `tests/fixtures/<name>.expected`.
  * `test:libc` passes its browser list, the run fails unless it equals this one, and
  * `tooling/ci-paths.test.ts` pins it.
+ *
+ * Two descriptor cases stay out of the Node set. `tests/descriptor-two-lane.test.ts` builds the
+ * engine's descriptor lanes in process under Bun, with no runtime and no `workers` sources, so a
+ * Node host has nothing to swap in. The relay for a descriptor that only another thread opened is
+ * not built yet; its case joins this list when it lands.
  */
 export const NODE_HOST_LIBC_FIXTURES = [
   "libc-process",
@@ -33,18 +38,37 @@ export const NODE_HOST_LIBC_FIXTURES = [
   "s3-timers-sleep",
 ] as const;
 
+type NodeHostLibcFixtureName = (typeof NODE_HOST_LIBC_FIXTURES)[number];
+
 /** The libc leg closes with the case that every thread it started has exited. */
 export const NODE_HOST_LIBC_RELEASE = "worker-release";
 
+/**
+ * The option that selects the libc leg: `conformance.ts --libc <built fixture directory>`, which
+ * `test:libc` runs, and the bare `--libc` it passes on to `runner.ts`.
+ */
+export const NODE_HOST_LIBC_OPTION = "libc";
+
+/** Every id a Node run reports: a host case, a libc fixture, or the libc leg's closing case. */
+export type NodeHostResultId =
+  | NodeHostCase
+  | NodeHostLibcFixtureName
+  | typeof NODE_HOST_LIBC_RELEASE;
+
+const libcFixtureIds: readonly NodeHostResultId[] = NODE_HOST_LIBC_FIXTURES;
+
+/** The libc leg's report order: every fixture, then the release case. */
+export const NODE_HOST_LIBC_CASES = libcFixtureIds.concat(NODE_HOST_LIBC_RELEASE);
+
 /** One case's outcome, as the Node run prints it. */
 export interface NodeHostResult {
-  readonly id: string;
+  readonly id: NodeHostResultId;
   readonly failures: readonly string[];
 }
 
 /** One libc fixture: its module and the native output it must print. */
 export interface NodeHostLibcFixture {
-  readonly name: string;
+  readonly name: NodeHostLibcFixtureName;
   readonly wasm: string;
   readonly expected: string;
 }

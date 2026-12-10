@@ -36,7 +36,7 @@ import { isWorkerTtyDescriptorToken } from "../../proc/worker-pipes.js";
 import type { VfsIdentity } from "../../vfs/runtime-bridge.js";
 import {
   createModuleWorker,
-  ServiceWorker,
+  RuntimeService,
   serviceWorkerSource,
   type WorkerSource,
 } from "../worker/source.js";
@@ -1320,7 +1320,7 @@ export class ProcessOwnerHost {
     let worker: Worker;
     try {
       worker = createModuleWorker(
-        serviceWorkerSource(ServiceWorker.ProcessOwner, this.options.worker),
+        serviceWorkerSource(RuntimeService.ProcessOwner, this.options.worker),
       );
     } catch (error) {
       this.failStartup(error);

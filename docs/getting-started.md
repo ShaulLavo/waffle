@@ -65,7 +65,7 @@ try {
 }
 ```
 
-Each `nodeWorkers()` call owns its threads, and `exited()` settles once all of them have ended. Node has no browser Worker, so a runtime that leaves out one of these sources fails with a `TypeError` naming the missing `workers` key. Node 26 is the tested version.
+Each `nodeWorkers()` call owns its threads, and `exited()` settles once all of them have ended. Node has no browser Worker, so a runtime that leaves out one of these sources fails with a `TypeError` naming the missing `workers` key, and so does a source given as a URL rather than a Worker factory. Node 26 is the tested version.
 
 ## Next steps
 
