@@ -29,6 +29,7 @@ import {
 } from "../proc/worker-client.js";
 import { preview1CommandModule } from "./fixtures/preview1-command.js";
 import { attachOwner } from "./owner-page-helpers.js";
+import { publishHostSpawn } from "../proc/owner/host-spawn.js";
 
 function assert(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(message);
@@ -98,7 +99,7 @@ export async function browserBrokerCellClone(): Promise<void> {
     const supervisor = await broker.ready();
     let previousSlot: number | undefined;
     for (let iteration = 0; iteration < 2; iteration++) {
-      const pid = await client.spawnAsync(root.pid, {
+      const pid = await publishHostSpawn(client, root.pid, {
         executable: "clone-fixture",
         argv: ["clone-fixture"],
         env: {},

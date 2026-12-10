@@ -36,6 +36,7 @@ import {
   type WorkerProcessMessage,
   type WorkerProcessTransport,
 } from "../proc/worker-client.js";
+import { publishHostSpawn } from "../proc/owner/host-spawn.js";
 import type { HostTerminalSpawnLease } from "./host-terminal.js";
 import type { BrowserProcessBroker } from "./process-broker.js";
 import { createRuntimeTerminalCodec, hostPipeDestination } from "./runtime-terminals.js";
@@ -426,8 +427,8 @@ class Command {
       };
       // The page is the command image's producer: it publishes on the image's own lane and
       // waits on its directory, as a guest does. No message carries the spawn.
-      pid = await owner.commandSpawn(root, (processOwner) =>
-        new WorkerProcessClient({
+      pid = await owner.commandSpawn(root, (processOwner) => {
+        const client = new WorkerProcessClient({
           transport: root,
           descriptors: this.descriptors,
           codec,
@@ -435,8 +436,9 @@ class Command {
           processOwner,
           // The command image is its process's main image.
           signalClaim: SignalClaim.MAIN,
-        }).spawnAsync(root.pid, request, this.stopped),
-      );
+        });
+        return publishHostSpawn(client, root.pid, request, this.stopped);
+      });
     } catch (error) {
       writer?.close();
       throw error;

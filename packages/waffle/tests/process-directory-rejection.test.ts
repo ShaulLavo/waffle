@@ -24,6 +24,7 @@ import { WorkerPipeHost } from "../proc/worker-pipes.js";
 import { inProcessOwner, spawnableFilesystem } from "./owner-page-helpers.js";
 import { reserveOwnerChild } from "./owner-harness.js";
 import { SignalClaim } from "../proc/signals.js";
+import { publishHostSpawn } from "../proc/owner/host-spawn.js";
 
 const cleanups: (() => void | Promise<void>)[] = [];
 afterEach(async () => {
@@ -98,7 +99,7 @@ for (const rejection of ["external", "unknown-sender"] as const)
       job: -1,
       fds: [{ child: 1, parent: fd }],
     };
-    const pid = await client.spawnAsync(client.pid, request);
+    const pid = await publishHostSpawn(client, client.pid, request);
     descriptors.close(fd);
     await broker.admitted(pid);
     const supervisor = await broker.ready();
