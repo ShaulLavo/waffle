@@ -1256,6 +1256,7 @@ async function runHostVerification(): Promise<void> {
           "./tests/network-egress-libc.test.ts",
           "./tests/network-egress-udp-libc.test.ts",
           "./tests/dns-libc.test.ts",
+          "./tests/dns-relay-libc.test.ts",
         ],
         { ...process.env, WAFFLE_LIBC_FIXTURES: fixtures, WASI_LIBC_SCRATCH_ROOT: scratch },
       ),

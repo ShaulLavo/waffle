@@ -797,10 +797,36 @@ test("relay consumers download one executable fixture before their gates", () =>
     "packages/waffle-relay/scripts/build-server.ts",
   ])
     expect(selected("browser", path), path).toBe(true);
+  // tests/dns-relay-libc.test.ts and both halves of the relay DNS exchange it resolves through.
+  for (const path of [
+    "packages/waffle/tests/dns-relay-libc.test.ts",
+    "packages/waffle-relay/src/dns-exchange.ts",
+    "packages/waffle-relay/src/tcp-client.ts",
+    "packages/waffle-relay/src/node-fetch.ts",
+    "packages/waffle-relay/src/token.ts",
+    "packages/waffle-relay/server/src/dns/mod.rs",
+    "packages/waffle-relay/server/src/dns/scope.rs",
+    "packages/waffle-relay/server/src/resolver.rs",
+    "packages/waffle-relay/server/src/chain.rs",
+    "packages/waffle-relay/server/src/server.rs",
+    "packages/waffle-relay/server/src/address.rs",
+    "packages/waffle-relay/server/Cargo.lock",
+    "packages/waffle-relay/src/tcp-async.ts",
+    "packages/waffle-relay/conformance/launcher.ts",
+    "packages/waffle-relay/conformance/launchers/native.ts",
+  ])
+    expect(selected("libc", path), path).toBe(true);
+  // The WebKit job runs for libc-only changes, so it installs the staged binary unconditionally
+  // instead of leaving test:libc to build it again.
+  expect(browserWebkitJob.if).toContain("needs.artifacts.outputs.libc_or_browser == 'true'");
+  for (const name of ["Install native relay fixture", "Make the relay fixture executable"])
+    expect(browserWebkitSteps.find((step) => step.name === name)?.if, name).toBeUndefined();
   for (const [job, steps, command] of [
     [core, coreSteps, "bun run relay:check"],
     [browserParallelJob, browserParallelSteps, "bun run test:browser"],
     [browserWebkitJob, browserWebkitSteps, "bun run test:browser"],
+    // tests/dns-relay-libc.test.ts resolves through the native relay.
+    [browserWebkitJob, browserWebkitSteps, "bun run test:libc"],
   ] as const) {
     expect(job.needs).toBe("artifacts");
     const downloaded = steps.findIndex((step) => step.name === "Install native relay fixture");
@@ -2159,14 +2185,19 @@ test("artifacts stages one relay binary for every consumer when relay inputs cha
     path: record(binaryCache?.with).path,
     "if-no-files-found": "error",
   });
-  // Every pattern that triggers browser or relay-server must also select the relay artifact.
+  // Every pattern that triggers browser, libc or relay-server must also select the relay artifact.
   const serverPatterns = filters.relay_server;
   const browserPatterns = filters.browser;
-  if (!Array.isArray(serverPatterns) || !Array.isArray(browserPatterns))
-    throw new Error("expected browser and relay_server patterns");
+  const libcPatterns = filters.libc;
+  if (
+    !Array.isArray(serverPatterns) ||
+    !Array.isArray(browserPatterns) ||
+    !Array.isArray(libcPatterns)
+  )
+    throw new Error("expected browser, libc and relay_server patterns");
   const sampleFromPattern = (pattern: string) =>
     pattern.replace(/\/\*\*$/, "/sample.ts").replace(/\*/g, "sample");
-  for (const pattern of browserPatterns.concat(serverPatterns)) {
+  for (const pattern of browserPatterns.concat(serverPatterns, libcPatterns)) {
     const sample = sampleFromPattern(String(pattern));
     expect(selectsRelay(sample), `${pattern} -> ${sample}`).toBe(true);
   }
