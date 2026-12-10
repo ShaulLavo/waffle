@@ -420,7 +420,6 @@ export function createOpenFileHandle(
       }),
     lock: async (request, holder) => {
       ensureOpen();
-      validateLockAccess(shared.access, request);
       if (request.style === LockStyle.FLOCK) {
         await host.locks.lock(lockTarget(), resolveLockHolder(holder), request);
         return;
@@ -428,6 +427,8 @@ export function createOpenFileHandle(
       const { start, length } = await withInFlight(() =>
         resolveLockRequestRange(shared, caller, request),
       );
+      // As Linux's fcntl_setlk, the range is checked before the descriptor's access mode.
+      validateLockAccess(shared.access, request);
       ensureOpen();
       await host.locks.lock(lockTarget(), resolveLockHolder(holder), {
         ...request,
@@ -476,7 +477,6 @@ export function createOpenFileHandle(
 }
 
 function validateLockAccess(access: OpenOptions["access"], request: LockRequest): void {
-  if (request.style === LockStyle.FLOCK) return;
   if (request.type === "shared" && access === OpenAccess.WRITE) {
     throw new VfsErrnoError(Errno.EBADF, "Read lock requires readable descriptor");
   }
