@@ -5,7 +5,7 @@ import type { CallerContext } from "../vfs/types.js";
 import { inProcessKernel } from "./helpers/in-process-kernel.js";
 
 // The filesystem kernel keeps one live umask per process, in its caller context.
-const caller: CallerContext = { pid: 10, uid: 1000, gid: 1000, groups: [], umask: 0o022 };
+const caller: CallerContext = { contextKey: 10, uid: 1000, gid: 1000, groups: [], umask: 0o022 };
 
 const cleanups: (() => unknown)[] = [];
 afterEach(async () => {

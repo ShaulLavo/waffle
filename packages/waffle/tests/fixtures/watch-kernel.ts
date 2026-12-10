@@ -14,7 +14,7 @@ import type { CallerContext } from "../../vfs/types.js";
 import { TestVfs } from "../vfs-test-fs.js";
 import type { WatchGuestReply, WatchGuestRequest } from "./watch-kernel-guest.js";
 
-const USER: Omit<CallerContext, "pid"> = { uid: 1000, gid: 1000, groups: [], umask: 0o022 };
+const USER: Omit<CallerContext, "contextKey"> = { uid: 1000, gid: 1000, groups: [], umask: 0o022 };
 
 /** One guest process in a Worker driving its own VFS lane synchronously. */
 export interface WatchGuestWorker {

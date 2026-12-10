@@ -309,7 +309,7 @@ describe.each(drivers)("recursive unlink symlink and mount bounds (%s)", (_name,
     const top = await vfs.openRoot("/");
     await top.mkdir("/proj");
     await top.chmod("/proj", 0o777);
-    const user: CallerContext = { pid: 2, uid: 1000, gid: 1000, umask: 0o022 };
+    const user: CallerContext = { contextKey: 2, uid: 1000, gid: 1000, umask: 0o022 };
     const proj = await vfs.openRoot("/proj", {}, user);
     await proj.mkdir("tree/a", { recursive: true });
     await proj.mkdir("tree/b/c", { recursive: true });
@@ -332,7 +332,7 @@ describe.each(drivers)("recursive unlink missing-parent and modes (%s)", (_name,
     const top = await vfs.openRoot("/");
     await top.mkdir("/proj");
     await top.chmod("/proj", 0o777);
-    const user: CallerContext = { pid: 2, uid: 1000, gid: 1000, umask: 0o022 };
+    const user: CallerContext = { contextKey: 2, uid: 1000, gid: 1000, umask: 0o022 };
     return vfs.openRoot("/proj", {}, user);
   }
 

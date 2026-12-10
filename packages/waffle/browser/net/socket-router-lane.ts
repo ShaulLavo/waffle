@@ -25,7 +25,7 @@ import {
 export interface ActiveProcessContext {
   readonly contextKey: bigint;
   readonly contextIncarnation: bigint;
-  readonly vfsPid: number;
+  readonly context: number;
   /** Read at each operation that captures outbound authority (a TCP connect). */
   readonly egress: NetworkEgress | undefined;
 }

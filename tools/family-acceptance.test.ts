@@ -224,7 +224,7 @@ test("maintained root cancels pipe enrollment after preparation, export and snap
       _template,
       child,
     ) {
-      await this.exitSpawned(child.pid);
+      await this.exitSpawned(child.contextKey);
       throw new Error("identity preparation failed");
     });
     // The page mints the child's identity at receipt, after spawn returned: a failure there is

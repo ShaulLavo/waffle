@@ -10,7 +10,7 @@ import {
   type VfsIdentityBackings,
 } from "../vfs/runtime-bridge.js";
 
-export interface ChargedLane {
+interface ChargedLane {
   readonly charge: BufferCharge;
   /** Strong pin while the kernel may still map this lane; avoids premature GC receipts. */
   pinned?: SharedArrayBuffer;
@@ -18,7 +18,7 @@ export interface ChargedLane {
   deferred?: boolean;
 }
 
-/** A process's charged lanes, context slot table, and the kernel's release of its pid. */
+/** A context's charged lanes and slot table, and the kernel's release of that context. */
 export interface ChargedLanes {
   readonly lanes: Map<number, ChargedLane>;
   /** The context's slot table, charged with the section and revocation cells minted with it. */
@@ -130,4 +130,189 @@ export class FilesystemBuffers {
   unproven(): void {
     for (const charge of this.charges) charge.unproven();
   }
+}
+
+/**
+ * Ledger lane charge handles by the context whose Workers they were posted to, with which
+ * contexts' lanes left the runtime. Each buffer stays pinned only while the kernel may still map
+ * it, so finalization stays the backstop once the kernel lets go. `take` hands a context's charges
+ * back once its Workers have physically stopped.
+ */
+export class ContextLaneCharges {
+  private readonly byContext = new Map<number, ChargedLanes>();
+  /**
+   * Contexts whose lanes left the runtime through a public handle. Their lanes, and an exec
+   * successor's, keep their charges until their own receipts.
+   */
+  private readonly exposedContexts = new Set<number>();
+  /**
+   * Contexts with a lane posted to an embedder's kernel Worker, which keeps what it is posted: those
+   * lanes are never refunded or reused. Unlike exposure, an exec successor does not inherit it; its
+   * own lane joins once that lane is posted.
+   */
+  private readonly postedContexts = new Set<number>();
+  /**
+   * One-way: the runtime handed its process service to embedder code, which can reach any
+   * lane. From then on every lane, live or later, keeps its charge until its receipt.
+   */
+  private lanesHandedOut = false;
+
+  get handedOut(): boolean {
+    return this.lanesHandedOut;
+  }
+
+  get(context: number): ChargedLanes | undefined {
+    return this.byContext.get(context);
+  }
+
+  /** `context` was exposed through a public handle. */
+  exposed(context: number): boolean {
+    return this.exposedContexts.has(context);
+  }
+
+  /** Record `identity`'s lane charge, and its context's slot table charge if it has none yet. */
+  record(
+    identity: VfsIdentity,
+    charge: BufferCharge | undefined,
+    context: ReturnType<typeof chargeContext>,
+  ): void {
+    const charged: ChargedLanes = this.byContext.get(identity.contextKey) ?? { lanes: new Map() };
+    pruneDetachedLanes(charged);
+    if (charge) charged.lanes.set(identity.laneId, { charge });
+    if (context && !charged.slotTable) {
+      charged.slotTable = { charge: context.charge };
+      charged.cells = context.cells;
+    }
+    this.byContext.set(identity.contextKey, charged);
+    if (this.lanesHandedOut || this.exposedContexts.has(identity.contextKey) || charged.exposed) {
+      charged.exposed = true;
+      charge?.expose();
+      context?.charge.expose();
+    }
+  }
+
+  canRefund(context: number): boolean {
+    return (
+      !this.lanesHandedOut &&
+      !this.exposedContexts.has(context) &&
+      !this.postedContexts.has(context) &&
+      !this.byContext.get(context)?.exposed
+    );
+  }
+
+  /** A guest Worker maps `identity`'s lane and slot table now: hold them until it is detached. */
+  deferGuest(identity: VfsIdentity): void {
+    const charged = this.byContext.get(identity.contextKey);
+    deferLane(charged?.lanes.get(identity.laneId));
+    deferLane(charged?.slotTable);
+  }
+
+  /**
+   * The kernel confirmed `laneId` is unmapped (or never attached it). Clear its strong pin so
+   * page wrappers can be collected; lift the guest-mapping hold only when the guest itself is
+   * detached (`guestStopped`), never on a kernel attach refusal alone.
+   */
+  unpin(context: number, laneId: number, guestStopped: boolean): void {
+    const charged = this.byContext.get(context);
+    if (!charged) return;
+    const entry = charged.lanes.get(laneId);
+    if (entry) {
+      entry.pinned = undefined;
+      if (guestStopped && entry.deferred) {
+        entry.deferred = false;
+        entry.charge.undefer();
+      }
+      if (guestStopped && !this.canRefund(context)) charged.lanes.delete(laneId);
+    }
+    if (charged.lanes.size === 0 && !charged.slotTable && !charged.kernel) {
+      this.byContext.delete(context);
+    }
+  }
+
+  /** Pin `identity`'s lane and slot table while the kernel may still map them. */
+  pinPosted(identity: VfsIdentity): void {
+    const charged = this.byContext.get(identity.contextKey);
+    const entry = charged?.lanes.get(identity.laneId);
+    if (entry) entry.pinned = identity.sab;
+    if (charged?.slotTable) charged.slotTable.pinned = identity.slotTable;
+  }
+
+  /** `context`'s lane was posted to an embedder's kernel Worker, which keeps it. */
+  postedToEmbedder(context: number): void {
+    const charged = this.byContext.get(context);
+    if (charged) charged.exposed = true;
+    this.postedContexts.add(context);
+  }
+
+  /** Every lane is reachable from embedder code from now on; false if that was already so. */
+  handOut(): boolean {
+    if (this.lanesHandedOut) return false;
+    this.lanesHandedOut = true;
+    return true;
+  }
+
+  contexts(): IterableIterator<number> {
+    return this.byContext.keys();
+  }
+
+  /** `context`'s lanes, later ones included, keep their charges until their receipts. */
+  expose(context: number): void {
+    this.exposedContexts.add(context);
+    const charged = this.byContext.get(context);
+    if (!charged) return;
+    charged.exposed = true;
+    for (const lane of charged.lanes.values()) lane.charge.expose();
+    charged.slotTable?.charge.expose();
+  }
+
+  /** Forget `context`'s charges and hand them back. */
+  takeCharges(context: number): ChargedLanes | undefined {
+    const charged = this.byContext.get(context);
+    this.byContext.delete(context);
+    return charged;
+  }
+
+  /** Forget `context` entirely: its charges, and whether its lanes left the runtime. */
+  take(context: number): {
+    readonly charged: ChargedLanes | undefined;
+    readonly leftRuntime: boolean;
+  } {
+    const charged = this.takeCharges(context);
+    const exposed = this.exposedContexts.delete(context);
+    const posted = this.postedContexts.delete(context);
+    return { charged, leftRuntime: this.lanesHandedOut || exposed || posted };
+  }
+
+  /** Disposal began: no context is exposed or posted any more. */
+  clearExposure(): void {
+    this.exposedContexts.clear();
+    this.postedContexts.clear();
+  }
+
+  /**
+   * The kernel stopped. Keep non-root charge handles, unpinned, so a late guest exit proof can
+   * still refund them.
+   */
+  kernelStopped(rootContext: number): void {
+    this.byContext.delete(rootContext);
+    for (const charged of this.byContext.values()) {
+      for (const lane of charged.lanes.values()) lane.pinned = undefined;
+      if (charged.slotTable) charged.slotTable.pinned = undefined;
+    }
+  }
+}
+
+function pruneDetachedLanes(charged: ChargedLanes): void {
+  for (const [laneId, lane] of charged.lanes) {
+    if (!lane.pinned && !lane.charge.charged) charged.lanes.delete(laneId);
+  }
+  if (charged.slotTable && !charged.slotTable.pinned && !charged.slotTable.charge.charged) {
+    charged.slotTable = undefined;
+  }
+}
+
+function deferLane(entry: ChargedLane | undefined): void {
+  if (!entry) return;
+  entry.deferred = true;
+  entry.charge.defer();
 }

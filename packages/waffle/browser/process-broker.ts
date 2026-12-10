@@ -489,7 +489,7 @@ export class BrowserProcessBroker {
     );
     this.stopTracking = subscribeVfsRuntimeHooks(
       options.filesystem,
-      (vfsPid) => this.images.rootTransportForVfsPid(vfsPid),
+      (contextKey) => this.images.rootTransportForContextKey(contextKey),
       () => this.rootDirectories.transports(),
       () => this.owners.host.notifyVfsOwnerLost(),
       options.table.onRemove((record) => {

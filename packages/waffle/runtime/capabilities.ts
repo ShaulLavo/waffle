@@ -14,7 +14,7 @@ export type RuntimeFilesystem = Omit<
   | "kernelPipeCount"
   | "onWatchWake"
   | "onOwnerLost"
-  | "pidForLane"
+  | "contextForLane"
   | "connectSibling"
   | "stageSuccessor"
   | "initProcessCwd"

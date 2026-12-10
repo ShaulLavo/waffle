@@ -308,13 +308,13 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
     const firstBlock = new Uint8Array(BLOCK_SIZE);
     const lastBlock = new Uint8Array(BLOCK_SIZE);
     await recovered.readRange(
-      { pid: 1, uid: 0, gid: 0, umask: 0 },
+      { contextKey: 1, uid: 0, gid: 0, umask: 0 },
       committed.targetIno,
       0n,
       firstBlock,
     );
     await recovered.readRange(
-      { pid: 1, uid: 0, gid: 0, umask: 0 },
+      { contextKey: 1, uid: 0, gid: 0, umask: 0 },
       committed.targetIno,
       BigInt(fullBytes - BLOCK_SIZE),
       lastBlock,
@@ -324,7 +324,7 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
     const recoveredTail = new Uint8Array(tail.byteLength);
     expect(
       await recovered.readRange(
-        { pid: 1, uid: 0, gid: 0, umask: 0 },
+        { contextKey: 1, uid: 0, gid: 0, umask: 0 },
         committed.targetIno,
         BigInt(fullBytes),
         recoveredTail,
@@ -333,7 +333,7 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
     expect(recoveredTail).toEqual(tail);
     // Unlinked orphan inode was reclaimed by crash recovery!
     await expectErrno(
-      recovered.getattr({ pid: 1, uid: 0, gid: 0, umask: 0 }, orphanFd.inode),
+      recovered.getattr({ contextKey: 1, uid: 0, gid: 0, umask: 0 }, orphanFd.inode),
       Errno.ENOENT,
     );
     await recovered.release();
@@ -811,7 +811,7 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
           maxBlocks: 160n,
         });
         await expectErrno(
-          reopenedCap.getattr({ pid: 1, uid: 0, gid: 0, umask: 0 }, abandoned.inode),
+          reopenedCap.getattr({ contextKey: 1, uid: 0, gid: 0, umask: 0 }, abandoned.inode),
           Errno.ENOENT,
         );
         await reopenedCap.release();

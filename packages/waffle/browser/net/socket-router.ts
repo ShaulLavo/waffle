@@ -151,7 +151,7 @@ export class KernelSocketRouter {
     }
     let ctxRef: ProcessContextRef;
     try {
-      ctxRef = await this.services.fs.getProcessContext(options.vfsPid);
+      ctxRef = await this.services.fs.getProcessContext(options.context);
     } catch (error) {
       this.freePinIndices.push(pinIndex);
       options.port.close();
@@ -167,7 +167,7 @@ export class KernelSocketRouter {
     const parentContext: ActiveProcessContext = {
       contextKey: ctxRef.contextKey,
       contextIncarnation: ctxRef.contextIncarnation,
-      vfsPid: options.vfsPid,
+      context: options.context,
       egress: options.egress,
     };
     const lanePark = new Int32Array(options.lane, NET_WORD_PARK * 4, 1);
@@ -289,16 +289,16 @@ export class KernelSocketRouter {
     if (!lanes || lanes.size === 0) return;
     let child: Omit<ActiveProcessContext, "egress"> | undefined;
     if (target.kind === "child") {
-      const ref = await this.services.fs.getProcessContext(target.vfsPid);
+      const ref = await this.services.fs.getProcessContext(target.context);
       if (ref.contextKey !== target.contextKey) {
         throw new Error(
-          `Fork context mismatch for pid ${target.vfsPid}: expected ${target.contextKey}, got ${ref.contextKey}`,
+          `Fork context mismatch for context ${target.context}: expected ${target.contextKey}, got ${ref.contextKey}`,
         );
       }
       child = {
         contextKey: ref.contextKey,
         contextIncarnation: ref.contextIncarnation,
-        vfsPid: target.vfsPid,
+        context: target.context,
       };
     }
     for (const lane of Array.from(lanes)) {

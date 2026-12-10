@@ -907,7 +907,7 @@ describe("owner retirement at the service boundary", () => {
     readonly threads: OwnerThreads;
     readonly jobControl: { readonly logicalMembers: Map<number, Map<string, unknown>> };
   }
-  const caller = { pid: 1, uid: 0, gid: 0, umask: 0o022 };
+  const caller = { contextKey: 1, uid: 0, gid: 0, umask: 0o022 };
 
   function ownerService() {
     const root = createWorkerProcessTransport({ capacity: 8 });
@@ -946,7 +946,7 @@ describe("owner retirement at the service boundary", () => {
         slot: child.slot,
         pid: child.pid,
         generation: epoch,
-        vfsPid: 1000 + key,
+        contextKey: 1000 + key,
         caller,
         lane: area.lane,
         body: area.body,
@@ -1023,7 +1023,7 @@ describe("owner retirement at the service boundary", () => {
       slot: o.child.slot,
       pid: o.child.pid,
       generation: o.epoch,
-      vfsPid: 1030,
+      contextKey: 1030,
       caller,
       lane: area.lane,
       body: area.body,

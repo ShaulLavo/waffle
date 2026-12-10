@@ -1206,7 +1206,7 @@ test("ExecutableLeaseTable releases target revision and mount ref when releasing
     },
     ROOT_CALLER,
   );
-  await expect(table.acquire(1, "/target/app.wasm", { pid: 42 })).rejects.toThrow(
+  await expect(table.acquire(1, "/target/app.wasm", { context: 42 })).rejects.toThrow(
     /detached cwd mount release failure/,
   );
   expect(table.size).toBe(0);

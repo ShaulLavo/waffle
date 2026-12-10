@@ -297,7 +297,7 @@ test("I1: lastFdClosed fires immediately while pagePinWords holds pin; onLastRef
       // Ensure the kernel process exists and register the Page-private 4 KiB pin table.
       client.getcwd();
       await sharedFs.host.registerPinTable(tableId, pinTableSab);
-      const ctx = await sharedFs.host.getProcessContext(identity.pid);
+      const ctx = await sharedFs.host.getProcessContext(identity.contextKey);
 
       const installed = await sharedFs.host.installSocketFds({
         contextKey: ctx.contextKey,
@@ -403,7 +403,7 @@ test("transactional installSocketFds, reserveSocketSlot/commitSocketSlot/cancel,
 
     try {
       client.getcwd();
-      const ctx = await sharedFs.host.getProcessContext(identity.pid);
+      const ctx = await sharedFs.host.getProcessContext(identity.contextKey);
 
       // Pre-publication reserveSocketSlot keeps shared slot invisible to sibling lanes.
       const reserved = await sharedFs.host.reserveSocketSlot({
@@ -596,7 +596,7 @@ test("I2: per-binding socket aliases, independent rights attenuation, live fdfla
     const slotCells = new Int32Array(identity.slotTable);
 
     try {
-      const ctx = await sharedFs.host.getProcessContext(identity.pid);
+      const ctx = await sharedFs.host.getProcessContext(identity.contextKey);
       const [sock] = await sharedFs.host.installSocketFds({
         contextKey: ctx.contextKey,
         contextIncarnation: ctx.contextIncarnation,
@@ -784,7 +784,7 @@ test("real-lane spawn, action-bearing posix_spawn (STAGE_CONTEXT tag=socket), Ex
     const allocator = new ProcessIdentityAllocator();
 
     try {
-      const ctx = await sharedFs.host.getProcessContext(parentIdentity.pid);
+      const ctx = await sharedFs.host.getProcessContext(parentIdentity.contextKey);
       const [sockKeep, sockCloexec] = await sharedFs.host.installSocketFds({
         contextKey: ctx.contextKey,
         contextIncarnation: ctx.contextIncarnation,
@@ -842,8 +842,8 @@ test("real-lane spawn, action-bearing posix_spawn (STAGE_CONTEXT tag=socket), Ex
 
       // 3a. Action-bearing posix_spawn (STAGE_CONTEXT): dup2 socket onto fd 9, drop CLOEXEC sockCloexec!
       const staged = await kernelLane.stageContext({
-        parentContext: parentIdentity.pid,
-        childContext: sharedFs.createIdentity().pid,
+        parentContext: parentIdentity.contextKey,
+        childContext: sharedFs.createIdentity().contextKey,
         dropCloexec: true,
         actions: [{ kind: "dup2", oldFd: sockKeep!.fd, newFd: 9 }],
       });
@@ -940,7 +940,7 @@ test("real-lane spawn, action-bearing posix_spawn (STAGE_CONTEXT tag=socket), Ex
           ? parentKeepBefore.resource.kernelHandle
           : undefined;
 
-      const forkChildPid = sharedFs.createIdentity().pid;
+      const forkChildPid = sharedFs.createIdentity().contextKey;
       const forkKey = await kernelLane.forkEnterChild(
         parentIdentity.laneId,
         forkChildPid,
@@ -997,7 +997,7 @@ test("I7: fork rebinding atomically rejects different-OFD and same-OFD dup2 repl
     const kernelLane = new LaneKernel(spawnLane.sab, spawnLane.ownerEpoch);
 
     try {
-      const ctx = await sharedFs.host.getProcessContext(parentIdentity.pid);
+      const ctx = await sharedFs.host.getProcessContext(parentIdentity.contextKey);
       const [sA, sB, sC, sD, sKeep] = await sharedFs.host.installSocketFds({
         contextKey: ctx.contextKey,
         contextIncarnation: ctx.contextIncarnation,
@@ -1100,7 +1100,7 @@ test("I7: fork rebinding atomically rejects different-OFD and same-OFD dup2 repl
 
       // cloneForFork atomically snapshots each slot's current slotIncarnation; enterForkChild()
       // rejects all four stale bindings without any race-prone pre-check.
-      const childPid = sharedFs.createIdentity().pid;
+      const childPid = sharedFs.createIdentity().contextKey;
       const forkKey = await kernelLane.forkEnterChild(parentIdentity.laneId, childPid, childPid);
       parentWasi.descriptors.enterForkChild();
       // No stale binding survives: each replaced number holds the child's own adoption.
@@ -1150,7 +1150,7 @@ test("I2: dup2 atomically verifies expectedSrcIncarnation on same-OFD and differ
     const slotCells = new Int32Array(identity.slotTable);
 
     try {
-      const ctx = await sharedFs.host.getProcessContext(identity.pid);
+      const ctx = await sharedFs.host.getProcessContext(identity.contextKey);
       const [sSrc1, sSrc2, sOther, sDst] = await sharedFs.host.installSocketFds({
         contextKey: ctx.contextKey,
         contextIncarnation: ctx.contextIncarnation,
@@ -1337,7 +1337,7 @@ function createTestOwnerHarness(
   parentIdentity: VfsIdentity,
   descriptors: DescriptorTable,
   codec: ReturnType<typeof createFilesystemDescriptorCodec>,
-  vfsPidStart: number,
+  contextKeyStart: number,
 ) {
   const launches: OwnerSpawnLaunchPayload[] = [];
   const owner = new ProcessOwnerService({
@@ -1352,7 +1352,7 @@ function createTestOwnerHarness(
   const pipeRegistry = new PipePublicationRegistry({ processCapacity: 8 });
   pipeRegistry.registerProcess(ownerRoot.pid);
   const vfsAllocator = new SharedArrayBuffer(8);
-  Atomics.store(new Int32Array(vfsAllocator), 1, vfsPidStart);
+  Atomics.store(new Int32Array(vfsAllocator), 1, contextKeyStart);
   const area = allocateOwnerRequestArea();
   const imageLane = new OwnerRequestLane(area, doorbell);
   const ownerClient = new WorkerProcessClient({
@@ -1379,7 +1379,7 @@ function createTestOwnerHarness(
     slot: workerProcessState(ownerRoot).slot,
     pid: ownerRoot.pid,
     generation: ownerRoot.generation,
-    vfsPid: parentIdentity.pid,
+    contextKey: parentIdentity.contextKey,
     caller: parentIdentity.caller,
     lane: area.lane,
     body: area.body,
@@ -1410,7 +1410,7 @@ test("I2/I3: spawnFds and ExecStaging atomically refuse sockets substituted afte
     const allocator = new ProcessIdentityAllocator();
 
     try {
-      const ctx = await sharedFs.host.getProcessContext(parentIdentity.pid);
+      const ctx = await sharedFs.host.getProcessContext(parentIdentity.contextKey);
       const [s1, s2, sSub] = await sharedFs.host.installSocketFds({
         contextKey: ctx.contextKey,
         contextIncarnation: ctx.contextIncarnation,
@@ -1465,9 +1465,9 @@ test("I2/I3: spawnFds and ExecStaging atomically refuse sockets substituted afte
       );
 
       // Control: spawnFds succeeds while slotIncarnation still matches.
-      const okChildPid = sharedFs.createIdentity().pid;
+      const okChildPid = sharedFs.createIdentity().contextKey;
       const clonedOk = await kernelLane.spawnFds(
-        parentIdentity.pid,
+        parentIdentity.contextKey,
         okChildPid,
         [s1!.fd],
         { taskPid: okChildPid, parentTaskPid: 0 },
@@ -1511,7 +1511,7 @@ test("I2/I3: spawnFds and ExecStaging atomically refuse sockets substituted afte
         expect(launches.length).toBe(1);
         // The child's slot lands at its descriptor number.
         expect(launches[0]!.transport.resources).toEqual([{ kind: "socket", kernelFd: 3 }]);
-        await kernelLane.exitProcess(launches[0]!.vfsPid);
+        await kernelLane.exitProcess(launches[0]!.contextKey);
 
         const stagedPlan1: OwnerSpawnRequest = {
           ...plan1.request,
@@ -1524,7 +1524,7 @@ test("I2/I3: spawnFds and ExecStaging atomically refuse sockets substituted afte
         const okStagedPid = await publishAndAwait(stagedPlan1);
         expect(okStagedPid).toBeGreaterThan(0);
         expect(launches.length).toBe(2);
-        await kernelLane.exitProcess(launches[1]!.vfsPid);
+        await kernelLane.exitProcess(launches[1]!.contextKey);
 
         // Different-OFD substitution after capture: ordinary AND staged owner spawns refuse BADF!
         parentFs.client.dup2Sync(sSub!.fd, s1!.fd);
@@ -1624,7 +1624,7 @@ test("exact posix_spawn and exact exec preserve canonical socket inheritance, du
     const { launches, ownerRoot, ownerClient, publishAndAwait } = harness;
 
     try {
-      const ctx = await sharedFs.host.getProcessContext(parentIdentity.pid);
+      const ctx = await sharedFs.host.getProcessContext(parentIdentity.contextKey);
       const [s1, s2, sClo, sSub] = await sharedFs.host.installSocketFds({
         contextKey: ctx.contextKey,
         contextIncarnation: ctx.contextIncarnation,
@@ -1727,7 +1727,7 @@ test("exact posix_spawn and exact exec preserve canonical socket inheritance, du
       expect(isSocketKernelFdToken(joined[b1.reference])).toBe(true);
       expect(isSocketKernelFdToken(joined[b9.reference])).toBe(true);
       expect(b9.rightsBase).toBe(RIGHT_FD_READ | RIGHT_FD_WRITE | RIGHT_POLL_FD_READWRITE);
-      await kernelLane.exitProcess(launch.vfsPid);
+      await kernelLane.exitProcess(launch.contextKey);
 
       // 3. Exact exec: refuses surviving legacy socket (NOTSUP), then keeps canonical sockets and drops cloexec socket.
       expect(() => prepareExactExec(parentWasi.descriptors)).toThrow(ProcessError);

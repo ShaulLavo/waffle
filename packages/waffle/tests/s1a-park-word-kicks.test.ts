@@ -191,7 +191,7 @@ function makeFakeOwnerFixture(reservations: RuntimeReservations, workerFactory: 
   const fakeIdentity = {
     owner: 1,
     laneId: 1,
-    pid: 1,
+    contextKey: 1,
     ownerEpoch: 1,
     sab: new SharedArrayBuffer(LANE_TOTAL_BYTES),
     slotTable: new SharedArrayBuffer(81920),
@@ -199,7 +199,7 @@ function makeFakeOwnerFixture(reservations: RuntimeReservations, workerFactory: 
     sections: new SharedArrayBuffer(4),
     revocations: [new SharedArrayBuffer(4)],
     allocator: new SharedArrayBuffer(4),
-    caller: { uid: 1000, gid: 1000, groups: [], pid: 1, umask: 0o022 },
+    caller: { uid: 1000, gid: 1000, groups: [], contextKey: 1, umask: 0o022 },
   };
   transport.data = { pipeRegistry: registry.handle() };
   const rootKey = host.registerRoot(transport, fakeIdentity);
@@ -335,7 +335,7 @@ describe("S1a: Coalesced KICK_ARMED kicks & producer-stop rescan (backstops disa
       pipeRegistry: registry.handle(),
       vfsAllocator: new SharedArrayBuffer(4),
     });
-    const caller = { uid: 1000, gid: 1000, groups: [], pid: 1, umask: 0o022 };
+    const caller = { uid: 1000, gid: 1000, groups: [], contextKey: 1, umask: 0o022 };
     service.handle({
       type: "image",
       key: 11,
@@ -344,7 +344,7 @@ describe("S1a: Coalesced KICK_ARMED kicks & producer-stop rescan (backstops disa
       slot: transport.slot,
       pid: transport.pid,
       generation: transport.generation,
-      vfsPid: 1,
+      contextKey: 1,
       caller,
       lane: areaA.lane,
       body: areaA.body,
@@ -358,7 +358,7 @@ describe("S1a: Coalesced KICK_ARMED kicks & producer-stop rescan (backstops disa
       slot: transport.slot,
       pid: transport.pid,
       generation: transport.generation,
-      vfsPid: 1,
+      contextKey: 1,
       caller,
       lane: areaB.lane,
       body: areaB.body,
@@ -436,7 +436,7 @@ describe("S1a: VFS guest & authority lanes (backstops disabled, dropped waitAsyn
 
     const admitted = supervisor.registerExternalLane(11, sab);
     dispatcher.attachLane(admitted.view, ch.port1, {
-      caller: { uid: 1000, gid: 1000, groups: [], pid: 11, umask: 0o022 },
+      caller: { uid: 1000, gid: 1000, groups: [], contextKey: 11, umask: 0o022 },
     });
 
     const client = new VfsGuestClient({
@@ -444,7 +444,7 @@ describe("S1a: VFS guest & authority lanes (backstops disabled, dropped waitAsyn
       sab,
       doorbellPort: ch.port2,
       ownerEpoch: supervisor.ownerEpoch,
-      caller: { uid: 1000, gid: 1000, groups: [], pid: 11, umask: 0o022 },
+      caller: { uid: 1000, gid: 1000, groups: [], contextKey: 11, umask: 0o022 },
       replyRecheckMs: null, // backstop disabled
     });
     cleanups.push(() => client.close());
@@ -607,7 +607,7 @@ describe("S1a: VFS guest & authority lanes (backstops disabled, dropped waitAsyn
       sab,
       doorbellPort: ch.port2,
       ownerEpoch: 1,
-      caller: { uid: 1000, gid: 1000, groups: [], pid: 22, umask: 0o022 },
+      caller: { uid: 1000, gid: 1000, groups: [], contextKey: 22, umask: 0o022 },
       attachGeneration: 1,
       replyRecheckMs: null,
     });
@@ -846,7 +846,7 @@ describe("S1a: Idle socket polls park cleanly on threadPark and socket detach wa
     });
 
     const attached = await harness.router.attachWorker({
-      vfsPid: identity.pid,
+      context: identity.contextKey,
       slotTable: identity.slotTable!,
       lane: laneSab,
       park: parkSab,
@@ -1189,7 +1189,7 @@ describe("S1a: I10 both-sides-of-commit semantics on current ABI", () => {
       sab,
       doorbellPort: ch.port2,
       ownerEpoch: 1,
-      caller: { uid: 1000, gid: 1000, groups: [], pid: 33, umask: 0o022 },
+      caller: { uid: 1000, gid: 1000, groups: [], contextKey: 33, umask: 0o022 },
       park,
     });
     cleanups.push(() => client.close());
@@ -1622,7 +1622,7 @@ describe("S1a: I13 ThreadParkHold reservation simulator", () => {
       sab,
       doorbellPort: ch.port2,
       ownerEpoch: 1,
-      caller: { uid: 1000, gid: 1000, groups: [], pid: 404, umask: 0o022 },
+      caller: { uid: 1000, gid: 1000, groups: [], contextKey: 404, umask: 0o022 },
       attachGeneration: 1,
       replyRecheckMs: null,
       replyWait: droppedWake,
@@ -1636,7 +1636,7 @@ describe("S1a: I13 ThreadParkHold reservation simulator", () => {
 
     const admitted = supervisor.registerExternalLane(404, sab);
     dispatcher.attachLane(admitted.view, ch.port1, {
-      caller: { uid: 1000, gid: 1000, groups: [], pid: 404, umask: 0o022 },
+      caller: { uid: 1000, gid: 1000, groups: [], contextKey: 404, umask: 0o022 },
       generation: 1,
     });
     const st = await Promise.race([
@@ -1654,7 +1654,7 @@ describe("S1a: I13 ThreadParkHold reservation simulator", () => {
     cleanups.push(() => fs.dispose().catch(ignoreError));
     await fs.ready();
     const identity = fs.createIdentity();
-    const hold = new ThreadParkHold(reservations, identity.pid, false);
+    const hold = new ThreadParkHold(reservations, identity.contextKey, false);
     const conn = fs.connect(identity, hold.vfsHold());
     cleanups.push(() => conn.port.close());
     await Bun.sleep(20);
@@ -1687,7 +1687,7 @@ describe("S1a: I13 ThreadParkHold reservation simulator", () => {
     const origAttach = host.attachGuestLane.bind(host);
     host.attachGuestLane = () => Promise.reject(new Error("refused replacement attach"));
 
-    const hold2 = new ThreadParkHold(reservations, identity.pid, false);
+    const hold2 = new ThreadParkHold(reservations, identity.contextKey, false);
     const conn2 = fs.connect(identity, hold2.vfsHold());
     cleanups.push(() => conn2.port.close());
     await Bun.sleep(20);
@@ -1720,10 +1720,10 @@ describe("S1a: I13 ThreadParkHold reservation simulator", () => {
         refusals.push(reject);
       });
 
-    const hold2 = new ThreadParkHold(reservations, identity.pid, false);
+    const hold2 = new ThreadParkHold(reservations, identity.contextKey, false);
     const conn2 = fs.connect(identity, hold2.vfsHold());
     cleanups.push(() => conn2.port.close());
-    const hold3 = new ThreadParkHold(reservations, identity.pid, false);
+    const hold3 = new ThreadParkHold(reservations, identity.contextKey, false);
     const conn3 = fs.connect(identity, hold3.vfsHold());
     cleanups.push(() => conn3.port.close());
     host.attachGuestLane = origAttach;
@@ -1756,7 +1756,7 @@ describe("S1a: I13 ThreadParkHold reservation simulator", () => {
     }) as Worker["postMessage"];
 
     const identity = fs.createIdentity();
-    const hold = new ThreadParkHold(reservations, identity.pid, false);
+    const hold = new ThreadParkHold(reservations, identity.contextKey, false);
     const conn = fs.connect(identity, hold.vfsHold());
     cleanups.push(() => conn.port.close());
     await Bun.sleep(25);

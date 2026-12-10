@@ -111,7 +111,7 @@ async function createSession(): Promise<Session> {
     const payload = new Uint8Array(sab, NET_LANE_HEADER_BYTES, NET_LANE_PAYLOAD_BYTES);
     const ch = new MessageChannel();
     const attached = await h.router.attachWorker({
-      vfsPid: identity.pid,
+      context: identity.contextKey,
       slotTable: identity.slotTable!,
       lane: sab,
       port: ch.port1,

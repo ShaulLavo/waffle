@@ -62,7 +62,7 @@ export const DEFAULT_EXEC_CALLER: CallerContext = Object.freeze({
   uid: DEFAULT_GUEST_UID,
   gid: DEFAULT_GUEST_GID,
   groups: [],
-  pid: 1,
+  contextKey: 1,
   umask: 0,
 });
 

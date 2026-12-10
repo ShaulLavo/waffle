@@ -106,7 +106,7 @@ async function fixture(
     /** Sees every owner-to-page message before the page; `deliver` hands it on. */
     ownerMessages?: (data: { readonly type: string }, deliver: () => void) => void;
     /** Records the page's release of each process's filesystem lanes. */
-    releaseLanes?: (identity: { readonly pid: number }, unmapped: boolean) => void;
+    releaseLanes?: (identity: { readonly contextKey: number }, unmapped: boolean) => void;
     /** Runs just before the broker launches `context`'s Worker. */
     beforeLaunch?: (context: ProcessContext) => void;
   } = {},
@@ -971,7 +971,7 @@ for (const failure of ["exit before construction", "construct", "publish"] as co
     const released: { readonly pid: number; readonly unmapped: boolean }[] = [];
     const f = await fixture(false, Promise.resolve(), undefined, reservations, {
       failWorker: () => fail,
-      releaseLanes: (identity, unmapped) => released.push({ pid: identity.pid, unmapped }),
+      releaseLanes: (identity, unmapped) => released.push({ pid: identity.contextKey, unmapped }),
       // A kill selected while the launch runs: the broker allocates the park lane, then its
       // pre-construction outcome check refuses before any attachment exists.
       beforeLaunch: (context) => {

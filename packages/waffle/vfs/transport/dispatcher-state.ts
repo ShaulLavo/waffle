@@ -61,10 +61,10 @@ export interface AttachedLaneState {
   readonly park: Int32Array | undefined;
   /** Set on an authority lane: it has no process binding and may only run authority opcodes. */
   readonly authority: AuthorityServer | undefined;
-  readonly basePid: number;
+  readonly baseContext: number;
   readonly baseGeneration: bigint;
   readonly baseContextKey: bigint;
-  pid: number;
+  context: number;
   processGeneration: bigint;
   activeContextKey: bigint;
   readonly attachGeneration: number;
@@ -117,9 +117,13 @@ export function cloneCaller(caller: CallerContext): CallerContext {
   return { ...caller, groups: Array.from(caller.groups ?? []) };
 }
 
-/** Credentials only: the umask is the kernel's live process state, which a lane never sets. */
+/**
+ * The same caller identity: the context key a lane attaches to and its credentials. The umask is
+ * the kernel's live context state, which a lane never sets. A record found by the caller's own key
+ * always matches on the key, so only the credentials can differ there.
+ */
 export function callersEqual(a: CallerContext, b: CallerContext): boolean {
-  if (a.uid !== b.uid || a.gid !== b.gid) return false;
+  if (a.contextKey !== b.contextKey || a.uid !== b.uid || a.gid !== b.gid) return false;
   const ag = a.groups ?? [];
   const bg = b.groups ?? [];
   if (ag.length !== bg.length) return false;
@@ -182,7 +186,7 @@ export function idleLane(
   view: LaneView,
   port: MessagePort | undefined,
   authority: AuthorityServer | undefined,
-  pid: number,
+  context: number,
   processGeneration: bigint,
   contextKey = 0n,
   attachGeneration = 0,
@@ -193,10 +197,10 @@ export function idleLane(
     port,
     park,
     authority,
-    basePid: pid,
+    baseContext: context,
     baseGeneration: processGeneration,
     baseContextKey: contextKey,
-    pid,
+    context,
     processGeneration,
     activeContextKey: contextKey,
     attachGeneration,

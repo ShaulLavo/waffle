@@ -67,9 +67,9 @@ test("a fence never refuses a waiter whose child registered before its receipt s
     root: 1,
     transport,
     request: { executable: "fixture", argv: [], env: {}, cwd: "/", job: 0, fds: [] },
-    vfsPid: 2,
+    contextKey: 2,
     cloned: false,
-    parentVfsPid: template.pid,
+    parentContextKey: template.contextKey,
     parentCaller: template.caller,
     stamp: armDirectoryStampUnit(transport.directory, transport.slot, transport.pid),
     attachment: false,
@@ -163,9 +163,9 @@ test("a receipt whose second pipe bind throws closes the bound end and releases 
     sourceImage: 2,
     attachment: true,
     request: guestRequest,
-    vfsPid: 1000,
+    contextKey: 1000,
     cloned: false,
-    parentVfsPid: 1,
+    parentContextKey: 1,
     parentCaller: {} as never,
     stamp: armDirectoryStampUnit(transport.directory, transport.slot, transport.pid),
   } as OwnerLaunchPayload);
@@ -247,9 +247,9 @@ test("an early refusal while attaching keeps raw reservations off the transport 
     sourceImage: 2,
     attachment: true,
     request: guestRequest,
-    vfsPid: 1001,
+    contextKey: 1001,
     cloned: false,
-    parentVfsPid: 1,
+    parentContextKey: 1,
     parentCaller: {} as never,
     stamp: armDirectoryStampUnit(transport.directory, transport.slot, transport.pid),
   } as OwnerLaunchPayload);
@@ -297,7 +297,10 @@ test("duplicate plain-attached receipts with held attachment settle through earl
     handedOut: () => false,
     report: (error) => void reports.push(error),
   });
-  const payload = (transport: ReturnType<typeof createWorkerProcessTransport>, vfsPid: number) => {
+  const payload = (
+    transport: ReturnType<typeof createWorkerProcessTransport>,
+    contextKey: number,
+  ) => {
     stampDirectoryAdmission(transport.directory);
     return {
       kind: "spawn",
@@ -307,9 +310,9 @@ test("duplicate plain-attached receipts with held attachment settle through earl
       sourceImage: 2,
       attachment: true,
       request: guestRequest,
-      vfsPid,
+      contextKey,
       cloned: false,
-      parentVfsPid: 1,
+      parentContextKey: 1,
       parentCaller: {} as never,
       stamp: armDirectoryStampUnit(transport.directory, transport.slot, transport.pid),
     } as OwnerLaunchPayload;
@@ -383,9 +386,9 @@ test("admitNoLifetime releases prepared executable lease before awaiting a pause
     sourceImage: 2,
     attachment: true,
     request: guestRequest,
-    vfsPid: 1002,
+    contextKey: 1002,
     cloned: false,
-    parentVfsPid: 1,
+    parentContextKey: 1,
     parentCaller: {} as never,
     stamp: armDirectoryStampUnit(transport.directory, transport.slot, transport.pid),
     forkExec: true,

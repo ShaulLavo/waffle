@@ -48,7 +48,7 @@ for (const phase of ["resolution", "subscription"] as const) {
     // Resolve and retain the guest's root handle first, so only registration remains.
     const warm = await guest.call({ op: "open", path: "/" });
     await guest.call({ op: "close", id: Number(warm.ok && warm.value) });
-    const state = reapDuring(k, phase, guest.connection.pid);
+    const state = reapDuring(k, phase, guest.connection.contextKey);
     expect(await guest.call({ op: "open", path: "/", recursive: true })).toMatchObject({
       ok: false,
     });
@@ -104,6 +104,6 @@ test("a force-terminated guest's watches return the kernel to zero subscriptions
   guest.worker.terminate();
   await guest.stopped;
   expect(k.subscriptions()).toBe(1);
-  await k.exit(guest.connection.pid);
+  await k.exit(guest.connection.contextKey);
   expect(k.subscriptions()).toBe(0);
 }, 10000);

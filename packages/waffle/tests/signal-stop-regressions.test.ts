@@ -1545,8 +1545,8 @@ describe("P1 #3..#7, R2 P1 #2 & P2 #8: FORK_EXEC launch ordering, collection-saf
         slot: tHandle.slot,
         pid: threadPid,
         generation: 1,
-        vfsPid: threadPid,
-        caller: { pid: threadPid, uid: 0, gid: 0, umask: 0o022 },
+        contextKey: threadPid,
+        caller: { contextKey: threadPid, uid: 0, gid: 0, umask: 0o022 },
         lane: threadLaneArea.lane,
         body: threadLaneArea.body,
       });
@@ -1802,8 +1802,8 @@ describe("P1 #3..#7, R2 P1 #2 & P2 #8: FORK_EXEC launch ordering, collection-saf
       slot: cHandle.slot,
       pid: childPid,
       generation: 1,
-      vfsPid: childPid,
-      caller: { pid: childPid, uid: 0, gid: 0, umask: 0o022 },
+      contextKey: childPid,
+      caller: { contextKey: childPid, uid: 0, gid: 0, umask: 0o022 },
       lane: childLaneArea.lane,
       body: childLaneArea.body,
     });

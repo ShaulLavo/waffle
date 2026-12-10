@@ -33,57 +33,57 @@ const MAX_PROBE_PATHS = 64;
 /** Dispatch Phase 5 WASI directory-relative and fast-path opcodes. */
 export async function dispatchWasiOp(
   host: Phase2DispatchHost,
-  pid: number,
+  context: number,
   req: Phase2OpRequest,
 ): Promise<boolean> {
   switch (req.opcode) {
     case VfsOpcode.PROBE:
-      await handleProbe(host, pid, req);
+      await handleProbe(host, context, req);
       return true;
     case VfsOpcode.REALPATH:
-      await handleRealpath(host, pid, req);
+      await handleRealpath(host, context, req);
       return true;
     case VfsOpcode.FCHMOD:
-      await handleFchmod(host, pid, req);
+      await handleFchmod(host, context, req);
       return true;
     case VfsOpcode.FUTIMENS:
-      await handleFutimens(host, pid, req);
+      await handleFutimens(host, context, req);
       return true;
     case VfsOpcode.STAT_AT:
-      await handleStatAt(host, pid, req);
+      await handleStatAt(host, context, req);
       return true;
     case VfsOpcode.MKDIR_AT:
-      await handleMkdirAt(host, pid, req);
+      await handleMkdirAt(host, context, req);
       return true;
     case VfsOpcode.UNLINK_AT:
-      await handleUnlinkAt(host, pid, req);
+      await handleUnlinkAt(host, context, req);
       return true;
     case VfsOpcode.RMDIR_AT:
-      await handleRmdirAt(host, pid, req);
+      await handleRmdirAt(host, context, req);
       return true;
     case VfsOpcode.RENAME_AT:
-      await handleRenameAt(host, pid, req);
+      await handleRenameAt(host, context, req);
       return true;
     case VfsOpcode.LINK_AT:
-      await handleLinkAt(host, pid, req);
+      await handleLinkAt(host, context, req);
       return true;
     case VfsOpcode.SYMLINK_AT:
-      await handleSymlinkAt(host, pid, req);
+      await handleSymlinkAt(host, context, req);
       return true;
     case VfsOpcode.READLINK_AT:
-      await handleReadlinkAt(host, pid, req);
+      await handleReadlinkAt(host, context, req);
       return true;
     case VfsOpcode.CHMOD_AT:
-      await handleChmodAt(host, pid, req);
+      await handleChmodAt(host, context, req);
       return true;
     case VfsOpcode.SET_TIMES_AT:
-      await handleSetTimesAt(host, pid, req);
+      await handleSetTimesAt(host, context, req);
       return true;
     case VfsOpcode.TRUNCATE_AT:
-      await handleTruncateAt(host, pid, req);
+      await handleTruncateAt(host, context, req);
       return true;
     case VfsOpcode.ACCESS_AT:
-      await handleAccessAt(host, pid, req);
+      await handleAccessAt(host, context, req);
       return true;
     default:
       return false;
@@ -92,14 +92,14 @@ export async function dispatchWasiOp(
 
 async function withDirFd<T>(
   host: Phase2DispatchHost,
-  pid: number,
+  context: number,
   dirFd: number,
   fn: (dirRef: RetainedDirRef | undefined) => Promise<T>,
 ): Promise<T> {
   if (dirFd < 0) {
-    return host.processTable.withCwdRef(pid, fn);
+    return host.processTable.withCwdRef(context, fn);
   }
-  const proc = host.processTable.requireProcess(pid);
+  const proc = host.processTable.requireProcess(context);
   const entry = proc.fds.require(dirFd, FD_RIGHT_STAT);
   const ofd = entry.ofd;
   const dirRef = extractDirRef(ofd);
@@ -137,14 +137,16 @@ async function withOpenParentRoot<T>(
  */
 function withParentAt<T>(
   host: Phase2DispatchHost,
-  pid: number,
+  context: number,
   req: Phase2OpRequest,
   path: Uint8Array,
   fn: (parent: ParentAt) => Promise<T>,
   dirFd = Number(req.arg0),
   rooted = (req.flags & StatFlagBit.ROOTED) !== 0,
 ): Promise<T> {
-  return withDirFd(host, pid, dirFd, (cwd) => withOpenParentRoot(host, req, path, cwd, rooted, fn));
+  return withDirFd(host, context, dirFd, (cwd) =>
+    withOpenParentRoot(host, req, path, cwd, rooted, fn),
+  );
 }
 
 /**
@@ -162,7 +164,7 @@ function mutationLeaf(parent: ParentAt): Uint8Array {
 /** The two-path form: source beneath `req.arg0`, destination beneath `req.arg1`. */
 function withParentPair<T>(
   host: Phase2DispatchHost,
-  pid: number,
+  context: number,
   req: Phase2OpRequest,
   fn: (from: ParentAt, to: ParentAt) => Promise<T>,
 ): Promise<T> {
@@ -177,7 +179,7 @@ function withParentPair<T>(
     return fn(from, to);
   };
   if (fromDirFd < 0 && toDirFd < 0) {
-    return host.processTable.withCwdRef(pid, (cwd) =>
+    return host.processTable.withCwdRef(context, (cwd) =>
       withOpenParentRoot(host, req, fromPath, cwd, rooted, (from) =>
         withOpenParentRoot(host, req, toPath, cwd, rooted, (to) => runPair(from, to)),
       ),
@@ -185,10 +187,10 @@ function withParentPair<T>(
   }
   return withParentAt(
     host,
-    pid,
+    context,
     req,
     fromPath,
-    (from) => withParentAt(host, pid, req, toPath, (to) => runPair(from, to), toDirFd, rooted),
+    (from) => withParentAt(host, context, req, toPath, (to) => runPair(from, to), toDirFd, rooted),
     fromDirFd,
     rooted,
   );
@@ -226,7 +228,7 @@ function decodeProbePaths(payload: Uint8Array): Uint8Array[] {
 
 async function handleProbe(
   host: Phase2DispatchHost,
-  pid: number,
+  context: number,
   req: Phase2OpRequest,
 ): Promise<void> {
   const dirFd = Number(req.arg0);
@@ -235,7 +237,7 @@ async function handleProbe(
   const hasMachineId = (req.flags & ProbeFlagBit.HAS_MACHINE_ID) !== 0;
   const paths = decodeProbePaths(req.payload);
   const epochBefore = host.currentNamespaceEpoch();
-  const res = await withDirFd(host, pid, dirFd, (cwd) =>
+  const res = await withDirFd(host, context, dirFd, (cwd) =>
     probeAt(host.engine, paths, wanted, { caller: req.caller, cwd, rooted, hasMachineId }),
   );
   const epochAfter = host.currentNamespaceEpoch();
@@ -253,12 +255,12 @@ async function handleProbe(
 
 async function handleRealpath(
   host: Phase2DispatchHost,
-  pid: number,
+  context: number,
   req: Phase2OpRequest,
 ): Promise<void> {
   const dirFd = Number(req.arg0);
   const rooted = (req.flags & 1) !== 0;
-  const canonical = await withDirFd(host, pid, dirFd, (cwd) =>
+  const canonical = await withDirFd(host, context, dirFd, (cwd) =>
     realpathAt(host.engine, req.payload, { caller: req.caller, cwd, rooted }),
   );
   if (canonical.byteLength > LANE_PAYLOAD_BYTES) {
@@ -270,10 +272,10 @@ async function handleRealpath(
 
 async function handleFchmod(
   host: Phase2DispatchHost,
-  pid: number,
+  context: number,
   req: Phase2OpRequest,
 ): Promise<void> {
-  const proc = host.processTable.requireProcess(pid);
+  const proc = host.processTable.requireProcess(context);
   const entry = proc.fds.require(Number(req.arg0), FD_RIGHT_STAT);
   if (entry.ofd.resource.kind !== OfdResourceKind.VFS) {
     throw new VfsErrnoError(Errno.EINVAL, "fchmod requires a VFS file descriptor");
@@ -294,10 +296,10 @@ async function handleFchmod(
 
 async function handleFutimens(
   host: Phase2DispatchHost,
-  pid: number,
+  context: number,
   req: Phase2OpRequest,
 ): Promise<void> {
-  const proc = host.processTable.requireProcess(pid);
+  const proc = host.processTable.requireProcess(context);
   const entry = proc.fds.require(Number(req.arg0), FD_RIGHT_STAT);
   if (entry.ofd.resource.kind !== OfdResourceKind.VFS) {
     throw new VfsErrnoError(Errno.EINVAL, "futimens requires a VFS file descriptor");
@@ -326,14 +328,14 @@ async function handleFutimens(
 
 async function handleStatAt(
   host: Phase2DispatchHost,
-  pid: number,
+  context: number,
   req: Phase2OpRequest,
 ): Promise<void> {
   const dirFd = Number(req.arg0);
   const follow = (req.flags & StatFlagBit.FOLLOW) !== 0;
   const rooted = (req.flags & StatFlagBit.ROOTED) !== 0;
   const epochBefore = host.currentNamespaceEpoch();
-  const res = await withDirFd(host, pid, dirFd, (cwd) =>
+  const res = await withDirFd(host, context, dirFd, (cwd) =>
     statAtWithCacheability(host.engine, req.payload, {
       follow,
       caller: req.caller,
@@ -356,11 +358,11 @@ async function handleStatAt(
 
 async function handleMkdirAt(
   host: Phase2DispatchHost,
-  pid: number,
+  context: number,
   req: Phase2OpRequest,
 ): Promise<void> {
   const mode = Number(req.arg1) & 0o7777;
-  await withParentAt(host, pid, req, req.payload, (parent) =>
+  await withParentAt(host, context, req, req.payload, (parent) =>
     parent.parentRoot.mkdir(parent.leaf, { mode }),
   );
   host.finishOk(0n, 0);
@@ -368,10 +370,10 @@ async function handleMkdirAt(
 
 async function handleUnlinkAt(
   host: Phase2DispatchHost,
-  pid: number,
+  context: number,
   req: Phase2OpRequest,
 ): Promise<void> {
-  await withParentAt(host, pid, req, req.payload, async (parent) => {
+  await withParentAt(host, context, req, req.payload, async (parent) => {
     if (parent.trailingSlash) {
       throw new VfsErrnoError(Errno.ENOTDIR, "Cannot unlink path with trailing slash");
     }
@@ -384,21 +386,23 @@ async function handleUnlinkAt(
 
 async function handleRmdirAt(
   host: Phase2DispatchHost,
-  pid: number,
+  context: number,
   req: Phase2OpRequest,
 ): Promise<void> {
-  await withParentAt(host, pid, req, req.payload, (parent) => parent.parentRoot.rmdir(parent.leaf));
+  await withParentAt(host, context, req, req.payload, (parent) =>
+    parent.parentRoot.rmdir(parent.leaf),
+  );
   host.finishOk(0n, 0);
 }
 
 async function handleRenameAt(
   host: Phase2DispatchHost,
-  pid: number,
+  context: number,
   req: Phase2OpRequest,
 ): Promise<void> {
   const noReplace = (req.flags & RenameFlagBit.NOREPLACE) !== 0;
   const exchange = (req.flags & RenameFlagBit.EXCHANGE) !== 0;
-  await withParentPair(host, pid, req, async (from, to) => {
+  await withParentPair(host, context, req, async (from, to) => {
     await validateRenameTrailingSlash(from, to);
     await to.parentRoot.renameFrom(from.parentRoot, from.leaf, to.leaf, { noReplace, exchange });
   });
@@ -407,10 +411,10 @@ async function handleRenameAt(
 
 async function handleLinkAt(
   host: Phase2DispatchHost,
-  pid: number,
+  context: number,
   req: Phase2OpRequest,
 ): Promise<void> {
-  await withParentPair(host, pid, req, async (from, to) => {
+  await withParentPair(host, context, req, async (from, to) => {
     if (from.trailingSlash || to.trailingSlash) {
       throw new VfsErrnoError(Errno.ENOTDIR, "Link path cannot end with slash");
     }
@@ -421,11 +425,11 @@ async function handleLinkAt(
 
 async function handleSymlinkAt(
   host: Phase2DispatchHost,
-  pid: number,
+  context: number,
   req: Phase2OpRequest,
 ): Promise<void> {
   const [target, linkPath] = decodeTwoPaths(req.payload);
-  await withParentAt(host, pid, req, linkPath, async (parent) => {
+  await withParentAt(host, context, req, linkPath, async (parent) => {
     if (parent.trailingSlash) {
       throw new VfsErrnoError(Errno.ENOTDIR, "Symlink path cannot end with slash");
     }
@@ -436,12 +440,12 @@ async function handleSymlinkAt(
 
 async function handleReadlinkAt(
   host: Phase2DispatchHost,
-  pid: number,
+  context: number,
   req: Phase2OpRequest,
 ): Promise<void> {
   const dirFd = Number(req.arg0);
   const rooted = (req.flags & StatFlagBit.ROOTED) !== 0;
-  const target = await withDirFd(host, pid, dirFd, (cwd) =>
+  const target = await withDirFd(host, context, dirFd, (cwd) =>
     readlinkAt(host.engine, req.payload, { caller: req.caller, cwd, rooted }),
   );
   if (target.byteLength > LANE_PAYLOAD_BYTES) {
@@ -461,19 +465,19 @@ function isSelfOrRootPath(rawPath: Uint8Array): boolean {
 
 async function handleChmodAt(
   host: Phase2DispatchHost,
-  pid: number,
+  context: number,
   req: Phase2OpRequest,
 ): Promise<void> {
   const mode = Number(req.arg1) & 0o7777;
   if (isSelfOrRootPath(req.payload)) {
     const rooted = (req.flags & StatFlagBit.ROOTED) !== 0;
-    await withDirFd(host, pid, Number(req.arg0), (cwd) =>
+    await withDirFd(host, context, Number(req.arg0), (cwd) =>
       chmodDirAt(host.engine, req.payload, mode, req.caller, cwd, rooted),
     );
     host.finishOk(0n, 0);
     return;
   }
-  await withParentAt(host, pid, req, req.payload, async (parent) => {
+  await withParentAt(host, context, req, req.payload, async (parent) => {
     await parent.parentRoot.chmod(mutationLeaf(parent), mode);
   });
   host.finishOk(0n, 0);
@@ -481,7 +485,7 @@ async function handleChmodAt(
 
 async function handleSetTimesAt(
   host: Phase2DispatchHost,
-  pid: number,
+  context: number,
   req: Phase2OpRequest,
 ): Promise<void> {
   const follow = (req.flags & StatFlagBit.FOLLOW) !== 0;
@@ -496,13 +500,13 @@ async function handleSetTimesAt(
   };
   if (isSelfOrRootPath(req.payload)) {
     const rooted = (req.flags & StatFlagBit.ROOTED) !== 0;
-    await withDirFd(host, pid, Number(req.arg0), (cwd) =>
+    await withDirFd(host, context, Number(req.arg0), (cwd) =>
       setTimesDirAt(host.engine, req.payload, times, req.caller, cwd, rooted),
     );
     host.finishOk(0n, 0);
     return;
   }
-  await withParentAt(host, pid, req, req.payload, async (parent) => {
+  await withParentAt(host, context, req, req.payload, async (parent) => {
     // A trailing slash names the directory the final link reaches, as path resolution does.
     await parent.parentRoot.setTimes(mutationLeaf(parent), times, { follow });
   });
@@ -511,7 +515,7 @@ async function handleSetTimesAt(
 
 async function handleTruncateAt(
   host: Phase2DispatchHost,
-  pid: number,
+  context: number,
   req: Phase2OpRequest,
 ): Promise<void> {
   if ((req.flags & ~(FtruncateFlagBit.GROW_ONLY | FtruncateFlagBit.ROOTED)) !== 0) {
@@ -521,7 +525,7 @@ async function handleTruncateAt(
   const size = req.arg1;
   const rooted = (req.flags & FtruncateFlagBit.ROOTED) !== 0;
   const growOnly = (req.flags & FtruncateFlagBit.GROW_ONLY) !== 0;
-  const file = await withDirFd(host, pid, dirFd, (cwd) =>
+  const file = await withDirFd(host, context, dirFd, (cwd) =>
     host.engine
       .wasiOpsHost()
       .openUnder(
@@ -540,7 +544,7 @@ async function handleTruncateAt(
 
 async function handleAccessAt(
   host: Phase2DispatchHost,
-  pid: number,
+  context: number,
   req: Phase2OpRequest,
 ): Promise<void> {
   if ((req.flags & ~(StatFlagBit.FOLLOW | StatFlagBit.ROOTED)) !== 0) {
@@ -553,7 +557,7 @@ async function handleAccessAt(
   }
   const follow = (req.flags & StatFlagBit.FOLLOW) !== 0;
   const rooted = (req.flags & StatFlagBit.ROOTED) !== 0;
-  const res = await withDirFd(host, pid, dirFd, (cwd) =>
+  const res = await withDirFd(host, context, dirFd, (cwd) =>
     accessAt(host.engine, req.payload, amode, {
       follow,
       caller: req.caller,

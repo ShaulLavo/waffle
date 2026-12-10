@@ -2863,7 +2863,7 @@ for (const activation of ["lazy", "eager"] as const)
             guestChannel(
               owner,
               bunTransport,
-              { pid: bunNotice.vfsPid, caller: bunNotice.parentCaller },
+              { contextKey: bunNotice.contextKey, caller: bunNotice.parentCaller },
               broker,
             ),
           ),

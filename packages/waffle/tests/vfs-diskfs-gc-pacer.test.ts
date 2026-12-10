@@ -16,7 +16,7 @@ type Root = Awaited<ReturnType<VfsEngine["openRoot"]>>;
 const FILE_BLOCKS = 64; // 256 KiB per file
 const LIVE_FILES = 4; // 1 MiB live
 
-const CONTEXT = { pid: 1, uid: 0, gid: 0, umask: 0 };
+const CONTEXT = { contextKey: 1, uid: 0, gid: 0, umask: 0 };
 
 async function mount(
   disk: FaultingMemoryDisk,

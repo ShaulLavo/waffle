@@ -313,10 +313,10 @@ export async function kernelExit({ forgedHint = false, embedder = false } = {}) 
     // The lane's per-process release failed. Only the kernel's exit can return its charge.
     const exitProcess = fs.host.exitProcess.bind(fs.host);
     fs.host.exitProcess = (pid) =>
-      pid === lane.pid
+      pid === lane.contextKey
         ? Promise.reject(new Error("injected lane release failure"))
         : exitProcess(pid);
-    await fs.exitSpawned(lane.pid).catch(() => {});
+    await fs.exitSpawned(lane.contextKey).catch(() => {});
     fs.releaseLanes(lane);
     const guard = Symbol.for("waffle.runtime.owner");
     const owner = Reflect.get(globalThis, guard);

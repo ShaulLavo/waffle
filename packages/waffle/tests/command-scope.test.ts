@@ -465,7 +465,7 @@ test("a refused child stays unwaitable until its filesystem rollback finishes", 
     release();
     await until(() => controlLoad(state.confirmed) === 1);
     // Confirmed only once the attach was undone.
-    expect(exited).toContain(child.payload.vfsPid);
+    expect(exited).toContain(child.payload.contextKey);
     // The stop's kill selected the outcome before the refusal could.
     expect(host.wait(f.root.pid, child.pid)).toMatchObject({ kind: "signaled", code: 9 });
     await until(() => f.broker.checkCommandCleanup(f.root, true));

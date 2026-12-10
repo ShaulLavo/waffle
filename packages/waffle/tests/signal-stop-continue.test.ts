@@ -158,8 +158,8 @@ function setupDirectOwner() {
       slot: transport.slot,
       pid: transport.pid,
       generation: transport.generation,
-      vfsPid: 100 + key,
-      caller: { pid: 100 + key, uid: 1000, gid: 1000, umask: 0o022 },
+      contextKey: 100 + key,
+      caller: { contextKey: 100 + key, uid: 1000, gid: 1000, umask: 0o022 },
       lane: area.lane,
       body: area.body,
     });

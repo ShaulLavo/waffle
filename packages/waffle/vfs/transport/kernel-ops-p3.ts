@@ -26,15 +26,15 @@ const READDIR_HAS_MORE_BIT = 1n << 32n;
 /** Dispatch descriptor-relative opcodes (`OPENAT`, `READDIR_FD`). */
 export async function dispatchPhase3Op(
   host: Phase2DispatchHost,
-  pid: number,
+  context: number,
   req: Phase2OpRequest,
 ): Promise<boolean> {
   switch (req.opcode) {
     case VfsOpcode.OPENAT:
-      await handleOpenAt(host, pid, req);
+      await handleOpenAt(host, context, req);
       return true;
     case VfsOpcode.READDIR_FD:
-      await handleReaddirFd(host, pid, req);
+      await handleReaddirFd(host, context, req);
       return true;
     default:
       return false;
@@ -112,10 +112,10 @@ function openAuthorizer(proc: ProcessState, grant: AuthorizedOpenRequest): () =>
 
 async function handleOpenAt(
   host: Phase2DispatchHost,
-  pid: number,
+  context: number,
   request: Phase2OpRequest,
 ): Promise<void> {
-  const proc = host.processTable.requireProcess(pid);
+  const proc = host.processTable.requireProcess(context);
   const { req, grant } = takeGrantRequest(request);
   const dirFd = Number(req.arg0);
   const emptyPath = (req.flags & OpenFlagBit.EMPTY_PATH) !== 0;
@@ -124,7 +124,7 @@ async function handleOpenAt(
       throw new VfsErrnoError(Errno.EBADF, "O_EMPTY_PATH requires an open descriptor");
     }
     const authorize = grant ? openAuthorizer(proc, grant) : undefined;
-    await handleOpenAtCwd(host, pid, proc, req, authorize);
+    await handleOpenAtCwd(host, context, proc, req, authorize);
     return;
   }
   const dirEntry = proc.fds.require(dirFd, FD_RIGHT_STAT);
@@ -166,7 +166,7 @@ function directoryGrantAtCommit(
 
 async function handleOpenAtCwd(
   host: Phase2DispatchHost,
-  pid: number,
+  context: number,
   proc: ProcessState,
   req: Phase2OpRequest,
   authorize: (() => SlotGrant) | undefined,
@@ -177,7 +177,7 @@ async function handleOpenAtCwd(
   let openedOfd: CanonicalOfd | undefined;
   let committed = false;
   try {
-    const file = await host.processTable.withCwdRef(pid, (cwd) =>
+    const file = await host.processTable.withCwdRef(context, (cwd) =>
       openAtDir(host.engine, req.payload, options, {
         caller: req.caller,
         cwd,
@@ -288,10 +288,10 @@ async function handleOpenAtVfsDir(
 
 async function handleReaddirFd(
   host: Phase2DispatchHost,
-  pid: number,
+  context: number,
   req: Phase2OpRequest,
 ): Promise<void> {
-  const proc = host.processTable.requireProcess(pid);
+  const proc = host.processTable.requireProcess(context);
   const dirFd = Number(req.arg0);
   const dirEntry = proc.fds.require(dirFd, FD_RIGHT_READ);
   const limit = Math.max(1, Math.min(256, Number(req.arg1) || 128));

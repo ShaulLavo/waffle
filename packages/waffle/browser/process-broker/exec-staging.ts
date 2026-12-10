@@ -118,7 +118,9 @@ export class ExecStaging {
     return {
       resources: tokens,
       ...(stagedCwd !== undefined ? { stagedCwd } : {}),
-      ...(transport.exactDescriptors ? { cwdContext: { pid: staged.identity.pid } } : {}),
+      ...(transport.exactDescriptors
+        ? { cwdContext: { context: staged.identity.contextKey } }
+        : {}),
     };
   }
 

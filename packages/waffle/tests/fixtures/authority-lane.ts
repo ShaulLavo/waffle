@@ -7,8 +7,8 @@ import type { SpawnHost } from "../../vfs/worker/spawn-host.js";
 
 /** What a fake kernel answers on the owner's authority lane. */
 export interface FakeKernel {
-  spawnFds(parentPid: number, childPid: number, fds: readonly number[]): Promise<number[]>;
-  exitProcess(pid: number): Promise<void>;
+  spawnFds(parentContext: number, childContext: number, fds: readonly number[]): Promise<number[]>;
+  exitProcess(context: number): Promise<void>;
 }
 
 function laneBuffer(epoch: number): SharedArrayBuffer {

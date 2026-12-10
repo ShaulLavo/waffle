@@ -78,7 +78,7 @@ async function runSupervisorExecAccess(
     active();
     const commandPrograms = record.commandPrograms ?? host.commandPrograms?.(record.rootPid);
     const cwdArg = cwd === "" ? null : cwd;
-    const cwdContext = cwd === "" ? { pid } : undefined;
+    const cwdContext = cwd === "" ? { context: pid } : undefined;
     await host.registry.check(
       path,
       cwdArg,

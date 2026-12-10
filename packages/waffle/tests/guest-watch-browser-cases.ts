@@ -149,13 +149,13 @@ export async function guestWatchCase(
       reap: (identity) => page.reap(identity),
       quiesce: (identity) => page.quiesce(identity),
       attachSpawned: (template, child, park) => page.attachSpawned(template, child, park),
-      exitSpawned: (pid) => page.exitSpawned(pid),
+      exitSpawned: (context) => page.exitSpawned(context),
       openSpawnLane: (stopped) => page.openSpawnLane(stopped),
       fenceSpawnLane: (laneId) => page.fenceSpawnLane(laneId),
       releaseSpawnLane: (laneId) => page.releaseSpawnLane(laneId),
       onWatchWake: (listener) => page.onWatchWake(listener),
       onOwnerLost: (listener) => page.onOwnerLost(listener),
-      pidForLane: (laneId) => page.pidForLane(laneId),
+      contextForLane: (laneId) => page.contextForLane(laneId),
     },
     launch(context) {
       return broker.launchWorker<GuestWatchRuntimeRequest>(context, {
