@@ -42,7 +42,7 @@ import { OpenAccess } from "../../core/open-access.js";
 import { ForkExitMode } from "./fork-exit-mode.js";
 import { StageActionKind } from "./stage-action-kind.js";
 import { lockOwnerOf, NO_TASK, NO_TASK_BINDING, type TaskBinding } from "./task-binding.js";
-import { resolvedImage, type ImageRecord } from "./image-record.js";
+import { checkImage, resolvedImage, type ImageRecord } from "./image-record.js";
 export { StageGuestFdFlag, type StageGuestFdSpec, type StageVfsEntry };
 
 const utf8Encoder = new TextEncoder();
@@ -365,6 +365,7 @@ export class FsContextTable {
     targets?: readonly number[],
     image?: ImageRecord,
   ): number[] {
+    this.admitImage(image);
     const source = this.requireProcess(sourceContext);
     this.assertUnusedContext(childContext);
     this.assertContextAvailable(childContext);
@@ -416,6 +417,7 @@ export class FsContextTable {
       throw new VfsErrnoError(Errno.ESRCH, `No such context ${context}`);
     }
     this.assertUnusedContext(context);
+    this.admitImage(image);
     const source = this.processes.get(sourceContext);
     // The child starts with its source's live mask and working directory, as a fork child does.
     const umask = source?.caller.umask ?? caller.umask;
@@ -446,6 +448,7 @@ export class FsContextTable {
    * fd order, and leave the parent untouched on failure (zero parent POSIX lock release).
    */
   async stageContext(req: StageContextRequest): Promise<StageContextResult> {
+    this.admitImage(req.image);
     const parent = this.resolveStageParent(req);
     this.assertUnusedContext(req.childContext);
     this.assertContextAvailable(req.childContext);
@@ -914,6 +917,15 @@ export class FsContextTable {
     if (!proc?.alive || !proc.staged) return;
     proc.staged = false;
     proc.fds.commitStaged();
+  }
+
+  /**
+   * Refuse an image no record may take, before anything is retained. Every request that hands a
+   * record an image passes here: a spawn's clone, stage or attach, an exec successor's, and a
+   * root's adoption.
+   */
+  admitImage(image: ImageRecord | undefined): void {
+    if (image) checkImage(image);
   }
 
   /** An adopted root's record names the program its embedder runs it with; a set image stays. */

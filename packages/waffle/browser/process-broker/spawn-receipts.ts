@@ -808,7 +808,10 @@ export class SpawnReceipts {
             taskPid: payload.transport.pid,
             parentTaskPid: directoryState(transport).parentPid,
           },
-          image: requestedImage(payload.request.executable, payload.request.argv),
+          // Only a record the attach creates takes it; an adopted one was staged with its own.
+          ...(payload.cloned
+            ? {}
+            : { image: requestedImage(payload.request.executable, payload.request.argv) }),
           parentCaller: payload.parentCaller,
           ...(payload.retiresChildContextKey !== undefined
             ? { retiresChildContextKey: payload.retiresChildContextKey }

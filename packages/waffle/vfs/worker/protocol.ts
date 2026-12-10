@@ -340,8 +340,8 @@ export type KernelWorkerRequest =
     }
   /**
    * Clone `fds` of live `sourceContext` into a new staged record pending under the sending port.
-   * The page's clone is always an exec successor, which keeps its source's task; a spawn names
-   * its child's task over the process owner's authority lane.
+   * The page's clone is always an exec successor, which keeps its source's task. A spawn names
+   * its child's task over the authority lane or, with no fds to clone, on the page's attach.
    */
   | {
       readonly id: number;
