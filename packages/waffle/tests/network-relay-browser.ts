@@ -111,11 +111,13 @@ async function helperTraffic(
     fetch: async () => {
       throw new Error("External HTTP fetch forbidden");
     },
-    async connect(target, signal) {
-      liveSignal = signal;
-      const admitted = turn(connects++);
-      if (!released) await admitted.promise;
-      return connect(target, signal);
+    egress: {
+      async connect(target, signal) {
+        liveSignal = signal;
+        const admitted = turn(connects++);
+        if (!released) await admitted.promise;
+        return connect(target, signal);
+      },
     },
   });
   const worker = new Worker("/relay-helper-worker.js", { type: "module" });
@@ -160,7 +162,7 @@ async function preview1(
 ): Promise<number> {
   const owner = await createPreview1Network(runtime, {
     sockets: [{ fd: 3, socket: { connect: target } }],
-    connect,
+    egress: { connect },
   });
   check(owner, "Preview 1 launcher did not allocate its helper");
   check(

@@ -150,6 +150,15 @@ export interface DnsService {
   ): void;
   /** One connection, made by a process holding `egress`. */
   accept(socket: LoopbackSocket, egress: NetworkEgress | undefined): void;
+  /**
+   * One query from inside the kernel, under `egress`: its response, or a SERVFAIL reply. Rejects
+   * with the signal's reason once `signal` aborts, and when the forwarder is disposed.
+   */
+  query(
+    message: Uint8Array,
+    egress: NetworkEgress | undefined,
+    signal: AbortSignal,
+  ): Promise<Uint8Array>;
   dispose(): void;
 }
 

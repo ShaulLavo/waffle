@@ -45,7 +45,7 @@ import {
   loopbackAddress,
   tcpAddress,
   isPeerAddr,
-  type RuntimeNetworkLookupOptions,
+  type NetLookupOptions,
 } from "./address.js";
 
 interface NetworkByteStream {
@@ -326,7 +326,7 @@ export class NetHost {
   }
 
   /** Start runtime-owned name lookup on the same handle/ring transport as fetch. */
-  lookupStart(hostname: string, options: RuntimeNetworkLookupOptions = {}): number {
+  lookupStart(hostname: string, options: NetLookupOptions = {}): number {
     if (this.disposed) return BADF;
     const captured = { family: options.family, hints: options.hints };
     if (this.disposed) return BADF;

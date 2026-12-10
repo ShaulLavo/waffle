@@ -1,13 +1,23 @@
 import { IpFamily, LookupFamily } from "./net-constants.js";
+import type { NetworkEgress } from "./outbound.js";
 import type { PeerAddr } from "./protocol.js";
 
 type TcpAddress = Omit<PeerAddr, "port">;
 
 type RuntimeNetworkLookupFamily = 0 | 4 | 6;
 
-export interface RuntimeNetworkLookupOptions {
+/** What a lookup asks for. Only these cross a guest worker's request channel. */
+export interface NetLookupOptions {
   readonly family?: RuntimeNetworkLookupFamily;
+  /** getaddrinfo(3) `ai_flags` bits, with musl's values. */
   readonly hints?: number;
+}
+
+export interface RuntimeNetworkLookupOptions extends NetLookupOptions {
+  /** Whose `resolve` answers the DNS queries. Without one, DNS answers `SERVFAIL`. */
+  readonly egress?: NetworkEgress;
+  /** Aborting it rejects the lookup with its reason and drops its pending DNS queries. */
+  readonly signal?: AbortSignal;
 }
 
 export interface RuntimeNetworkLookupResult {
@@ -15,7 +25,16 @@ export interface RuntimeNetworkLookupResult {
   family: 4 | 6;
 }
 
-export type RuntimeNetworkLookupErrorCode = "ENOTFOUND" | "ENOTSUP";
+/** The getaddrinfo(3) failures a lookup reports, by musl's `EAI_*` names. */
+export const LookupErrorCode = {
+  NoName: "EAI_NONAME",
+  NoData: "EAI_NODATA",
+  Again: "EAI_AGAIN",
+  Fail: "EAI_FAIL",
+  BadFlags: "EAI_BADFLAGS",
+  System: "EAI_SYSTEM",
+} as const;
+export type RuntimeNetworkLookupErrorCode = (typeof LookupErrorCode)[keyof typeof LookupErrorCode];
 
 export class RuntimeNetworkLookupError extends Error {
   readonly code: RuntimeNetworkLookupErrorCode;
@@ -30,60 +49,24 @@ export class RuntimeNetworkLookupError extends Error {
   }
 }
 
-const IPV4_LOOPBACK_RESULTS = [
-  { address: "127.0.0.1", family: LookupFamily.V4 },
-] as const satisfies readonly RuntimeNetworkLookupResult[];
-const IPV6_LOOPBACK_RESULTS = [
-  { address: "::1", family: LookupFamily.V6 },
-] as const satisfies readonly RuntimeNetworkLookupResult[];
-
-function addressesForHostname(hostname: string): readonly RuntimeNetworkLookupResult[] | undefined {
-  switch (hostname) {
-    case "localhost":
-      return IPV4_LOOPBACK_RESULTS;
-    case "127.0.0.1":
-      return IPV4_LOOPBACK_RESULTS;
-    case "::1":
-      return IPV6_LOOPBACK_RESULTS;
-    default:
-      return undefined;
-  }
+/** A lookup request whose caller-supplied values were each read once and checked. */
+export interface LookupRequest {
+  readonly hostname: string;
+  readonly family: RuntimeNetworkLookupFamily;
+  readonly hints: number;
 }
 
-function copyResults(results: readonly RuntimeNetworkLookupResult[]): RuntimeNetworkLookupResult[] {
-  return results.map((result) => ({ ...result }));
-}
-
-function unsupported(hostname: string, reason: string): RuntimeNetworkLookupError {
-  return new RuntimeNetworkLookupError("ENOTSUP", hostname, reason);
-}
-
-function missing(hostname: string, family: RuntimeNetworkLookupFamily): RuntimeNetworkLookupError {
-  return new RuntimeNetworkLookupError(
-    "ENOTFOUND",
-    hostname,
-    `No ${family === LookupFamily.V4 ? IpFamily.V4 : IpFamily.V6} address found for ${hostname}`,
-  );
-}
-
-export function lookupAddress(
-  hostname: string,
-  options: RuntimeNetworkLookupOptions = {},
-): RuntimeNetworkLookupResult[] {
+/** Read `hostname` and the options' family and hints once; throw `TypeError` for bad values. */
+export function lookupRequest(hostname: unknown, options: NetLookupOptions): LookupRequest {
   if (typeof hostname !== "string" || hostname.length === 0)
     throw new TypeError("Lookup hostname must be a nonempty string");
   const family = options.family ?? LookupFamily.Any;
   if (family !== LookupFamily.Any && family !== LookupFamily.V4 && family !== LookupFamily.V6)
     throw new TypeError("Lookup family must be 0, 4, or 6");
   const hints = options.hints ?? 0;
-  if (hints !== 0) throw unsupported(hostname, "Lookup hints are not supported");
-
-  const addresses = addressesForHostname(hostname);
-  if (!addresses) throw unsupported(hostname, `Lookup is not supported for ${hostname}`);
-  if (family === LookupFamily.Any) return copyResults(addresses);
-  const filtered = addresses.filter((result) => result.family === family);
-  if (filtered.length === 0) throw missing(hostname, family);
-  return copyResults(filtered);
+  if (!Number.isSafeInteger(hints) || hints < 0)
+    throw new TypeError("Lookup hints must be a nonnegative integer");
+  return { hostname, family, hints };
 }
 
 export function isPeerAddr(value: unknown, allowZeroPort = false): value is PeerAddr {

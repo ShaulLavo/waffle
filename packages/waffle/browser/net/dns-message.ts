@@ -19,6 +19,12 @@ type DnsRcode = (typeof DnsRcode)[keyof typeof DnsRcode];
 const OPCODE_QUERY = 0;
 /** QCLASS IN. */
 const CLASS_IN = 1;
+/** The record types a name lookup asks for (RFC 1035 §3.2.2, RFC 3596 §2.1). */
+export const DnsType = {
+  A: 1,
+  AAAA: 28,
+} as const;
+export type DnsType = (typeof DnsType)[keyof typeof DnsType];
 /** The EDNS pseudo-record (RFC 6891). */
 const TYPE_OPT = 41;
 const TYPE_A = 1;
@@ -43,6 +49,7 @@ const HeaderFlag = {
 } as const;
 const OPCODE_SHIFT = 11;
 const OPCODE_MASK = 0xf;
+const RCODE_MASK = 0xf;
 
 /** Byte offsets of the header's 16-bit fields. */
 const Header = {
@@ -65,6 +72,10 @@ const DNS_MESSAGE_MAX = 65_535;
 const POINTER = 0xc0;
 const POINTER_OFFSET = 0x3fff;
 const NAME_MAX = 255;
+/** A label's longest length (RFC 1035 §2.3.4). */
+const LABEL_MAX = 63;
+const DOT = ".";
+const encoder = new TextEncoder();
 /** Type, class, TTL and RDLENGTH after a record's owner name. */
 const RECORD_FIXED = 10;
 const RECORD_CLASS = 2;
@@ -276,6 +287,65 @@ function questionReply(query: DnsQuery, flags: number): Uint8Array {
  */
 export function truncatedReply(query: DnsQuery, response: Uint8Array): Uint8Array {
   return questionReply(query, u16(response, Header.Flags) | HeaderFlag.Truncated);
+}
+
+/**
+ * A standard query with RD set for `name` (without a trailing dot) and `type`, as musl's
+ * `res_mkquery` writes it, or undefined when `name` has an empty or over-long label or does not
+ * fit a name's 255 bytes.
+ */
+export function nameQuery(name: string, type: DnsType): Uint8Array | undefined {
+  const labels = Array.from(name.split(DOT), (label) => encoder.encode(label));
+  let length = 1;
+  for (const label of labels) {
+    if (label.byteLength === 0 || label.byteLength > LABEL_MAX) return undefined;
+    length += 1 + label.byteLength;
+  }
+  if (length > NAME_MAX) return undefined;
+  const bytes = writeHeader(
+    0,
+    HeaderFlag.RecursionDesired,
+    1,
+    0,
+    DNS_HEADER_BYTES + length + QUESTION_FIXED,
+  );
+  let at = DNS_HEADER_BYTES;
+  for (const label of labels) {
+    bytes[at] = label.byteLength;
+    bytes.set(label, at + 1);
+    at += 1 + label.byteLength;
+  }
+  // `at` is the root label's zero byte; QTYPE and QCLASS follow it.
+  setU16(bytes, at + 1, type);
+  setU16(bytes, at + 1 + RECORD_CLASS, CLASS_IN);
+  return bytes;
+}
+
+/** A response's header RCODE. */
+export function responseRcode(response: Uint8Array): number {
+  return u16(response, Header.Flags) & RCODE_MASK;
+}
+
+/**
+ * The RDATA of each Answer-section record of `type` in `response`, in order, whatever its owner
+ * name, as musl's `__dns_parse` hands records to `getaddrinfo`. Reading stops at the first record
+ * that does not parse.
+ */
+export function answerData(response: Uint8Array, type: DnsType): Uint8Array[] {
+  const found: Uint8Array[] = [];
+  const read = readQuestion(response);
+  if (!read) return found;
+  let at = read.end;
+  for (let i = u16(response, Header.Answers); i > 0; i--) {
+    const name = readName(response, at);
+    if (!name || name.end + RECORD_FIXED > response.byteLength) return found;
+    const data = name.end + RECORD_FIXED;
+    const next = data + u16(response, name.end + RECORD_RDLENGTH);
+    if (next > response.byteLength) return found;
+    if (u16(response, name.end) === type) found.push(response.slice(data, next));
+    at = next;
+  }
+  return found;
 }
 
 /** A copy of `message` carrying transaction ID `id`. */

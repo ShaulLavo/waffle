@@ -2,7 +2,6 @@ import {
   NetHelper,
   NetNamespace,
   type ConnectionSink,
-  type NetConnect,
   type NetFetch,
   type NetHelperHooks,
   type PreviewConnection,
@@ -24,10 +23,13 @@ import {
 } from "./unix-paths.js";
 import { ECANCELED, ENOTCAPABLE } from "./unix-status.js";
 import {
-  lookupAddress,
+  lookupRequest,
+  type LookupRequest,
   type RuntimeNetworkLookupOptions,
   type RuntimeNetworkLookupResult,
 } from "./address.js";
+import { snapshotEgress, type NetworkEgress } from "./outbound.js";
+import type { LookupSources } from "./name-lookup.js";
 import type {
   RuntimeNetworkListener,
   RuntimeNetworkListenerHandle,
@@ -51,14 +53,22 @@ export interface RuntimeNetworkPathScope {
 }
 export interface RuntimeNetwork {
   readonly runtimeId: string;
-  lookup(hostname: string, options?: RuntimeNetworkLookupOptions): RuntimeNetworkLookupResult[];
+  /**
+   * Resolve `hostname` as a guest's `getaddrinfo` does: an IP literal, the runtime root's
+   * `/etc/hosts`, then DNS through the kernel forwarder under `options.egress`.
+   */
+  lookup(
+    hostname: string,
+    options?: RuntimeNetworkLookupOptions,
+  ): Promise<RuntimeNetworkLookupResult[]>;
   getListenerSnapshot(): readonly RuntimeNetworkListener[];
   subscribeListeners(callback: () => void): () => void;
   resolveListener(handle: RuntimeNetworkListenerHandle): RuntimeNetworkListenerRoute | undefined;
   createHelper(options: {
     readonly ring: SharedArrayBuffer;
     readonly fetch: NetFetch;
-    readonly connect?: NetConnect;
+    /** The helper's outbound authority: `connect` for outbound TCP, `resolve` for its lookups. */
+    readonly egress?: NetworkEgress;
     readonly hooks?: NetHelperHooks;
     /** The admitted process image that owns this helper. Omit for manually managed helpers. */
     readonly owner?: RuntimeNetworkProcessOwner;
@@ -75,15 +85,13 @@ export type AttachSocketScope = (
 function snapshot(options: Parameters<RuntimeNetwork["createHelper"]>[0]) {
   const ring = options.ring;
   const fetch = options.fetch;
-  const connect = options.connect;
+  const egress = options.egress;
   const hooks = options.hooks;
   const listening = hooks?.listening;
   const stopped = hooks?.stopped;
   if (!(ring instanceof SharedArrayBuffer) || ring.byteLength < CAPACITY + 32)
     throw new TypeError("Networking requires a Waffle ring");
   if (typeof fetch !== "function") throw new TypeError("Network fetch policy is required");
-  if (connect !== undefined && typeof connect !== "function")
-    throw new TypeError("Network connect policy must be a function");
   if (listening !== undefined && typeof listening !== "function")
     throw new TypeError("Network listening hook must be a function");
   if (stopped !== undefined && typeof stopped !== "function")
@@ -91,7 +99,7 @@ function snapshot(options: Parameters<RuntimeNetwork["createHelper"]>[0]) {
   return {
     ring,
     fetch,
-    connect,
+    egress: egress === undefined ? undefined : snapshotEgress(egress),
     hooks: { listening, stopped },
     pathScope: snapshotScope(options.pathScope),
     owner: snapshotOwner(options.owner),
@@ -234,10 +242,37 @@ export interface RuntimeNetworkSocketHost {
    * lazy `dns-forwarder.js` chunk by default.
    */
   loadDns?(hints: NameHints): Promise<DnsService>;
+  /**
+   * The runtime root's `/etc/hosts` as a guest open reads it. Without this hook, lookups read
+   * the synthetic file.
+   */
+  readHosts?(signal: AbortSignal): Promise<string>;
 }
 
 const loadDnsForwarder = (hints: NameHints): Promise<DnsService> =>
   import("./dns-forwarder.js").then((dns) => new dns.DnsForwarder(hints));
+
+const syntheticHosts = (): Promise<string> =>
+  import("../../core/synthetic-files.js").then(
+    (files) => files.syntheticFileText(files.SyntheticFile.HOSTS, undefined) ?? "",
+  );
+
+/** Read a lookup's caller values once: the request, a frozen egress record and the signal. */
+function snapshotLookup(hostname: string, options: RuntimeNetworkLookupOptions | undefined) {
+  if (options !== undefined && (options === null || typeof options !== "object"))
+    throw new TypeError("Lookup options must be an object");
+  const { egress, signal } = options ?? {};
+  const request = lookupRequest(hostname, options ?? {});
+  if (egress !== undefined && (egress === null || typeof egress !== "object"))
+    throw new TypeError("Lookup egress must be an object");
+  if (signal !== undefined && !(signal instanceof AbortSignal))
+    throw new TypeError("Lookup signal must be an AbortSignal");
+  return {
+    request,
+    egress: egress === undefined ? undefined : snapshotEgress(egress),
+    signal: signal ?? new AbortController().signal,
+  };
+}
 
 /** Runtime-only owner. Consumers receive just the frozen network/helper projections. */
 export async function createRuntimeNetwork(
@@ -251,15 +286,56 @@ export async function createRuntimeNetwork(
   let routerPromise: Promise<KernelSocketRouter | undefined> | undefined;
   let disposed = false;
   const loadDns = socketHost?.loadDns ?? loadDnsForwarder;
+  const readHosts = socketHost?.readHosts ?? syntheticHosts;
+  let dnsPromise: Promise<DnsService | undefined> | undefined;
+  /** Load and install the forwarder once; undefined once the network is disposed. */
+  const ensureDns = (): Promise<DnsService | undefined> => {
+    if (disposed) return Promise.resolve(undefined);
+    dnsPromise ??= loadDns(namespace.nameHints)
+      .then((dns) => {
+        if (disposed) {
+          dns.dispose();
+          return undefined;
+        }
+        namespace.installDns(dns);
+        return dns;
+      })
+      .catch((error: unknown) => {
+        dnsPromise = undefined;
+        throw error;
+      });
+    return dnsPromise;
+  };
+  const lookupSources = (egress: NetworkEgress | undefined): LookupSources => ({
+    hosts: readHosts,
+    async exchange(query, signal) {
+      const dns = await ensureDns();
+      if (!dns) throw new Error("Network is disposed");
+      return dns.query(query, egress, signal);
+    },
+  });
+  const lookup = async (
+    request: LookupRequest,
+    egress: NetworkEgress | undefined,
+    signal: AbortSignal,
+  ): Promise<RuntimeNetworkLookupResult[]> => {
+    const { lookupName } = await import("./name-lookup.js");
+    assertLive();
+    try {
+      return await lookupName(request, lookupSources(egress), signal);
+    } finally {
+      assertLive();
+    }
+  };
   const ensureSocketRouter = (): Promise<KernelSocketRouter | undefined> => {
     if (disposed || !socketHost) return Promise.resolve(undefined);
     const host = socketHost;
     if (router) return Promise.resolve(router);
     // The DNS forwarder loads with the first lane and serves before the router does. It loads
     // first, so a failed load leaves no router (and no charged pin table) behind.
-    routerPromise ??= loadDns(namespace.nameHints)
+    routerPromise ??= ensureDns()
       .then(async (dns) => {
-        if (disposed) return undefined;
+        if (!dns || disposed) return undefined;
         const created = await KernelSocketRouter.create({
           sockets,
           fs: host.fs,
@@ -270,7 +346,6 @@ export async function createRuntimeNetwork(
           await created.dispose();
           return undefined;
         }
-        namespace.installDns(dns);
         router = created;
         return created;
       })
@@ -297,9 +372,12 @@ export async function createRuntimeNetwork(
         captured.hooks,
         namespace,
         assertLive,
-        (hostname, options) => network.lookup(hostname, options),
+        (hostname, options, signal) => {
+          assertLive();
+          return lookup(lookupRequest(hostname, options), captured.egress, signal);
+        },
         helperPaths(cleanup, captured.pathScope, attach),
-        captured.connect,
+        captured.egress?.connect,
       );
       let unregister: (() => void) | undefined;
       const capability = project(helper, assertLive, () => {
@@ -323,11 +401,11 @@ export async function createRuntimeNetwork(
       }
       return capability;
     },
-    lookup(hostname: string, options?: RuntimeNetworkLookupOptions) {
+    async lookup(hostname: string, options?: RuntimeNetworkLookupOptions) {
       assertLive();
-      const results = lookupAddress(hostname, options);
+      const { request, egress, signal } = snapshotLookup(hostname, options);
       assertLive();
-      return results;
+      return lookup(request, egress, signal);
     },
     getListenerSnapshot() {
       if (revision === namespace.revision) return listeners;

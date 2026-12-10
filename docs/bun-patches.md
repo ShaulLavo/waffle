@@ -84,6 +84,7 @@ Licensing model: the Waffle runtime is MIT. Program packages carry their own lic
 | `tools/ci-release-download.ts`, `tools/ci-bootstrap-tools.ts`, CI download actions                                                                       | Adapted code          | bun-wasm at `1bf9291451587b9b36786513dba817e855d470cb` and `b753bcd1fa4aff3089c304286c248a3da8a6e1e6`. Node-compatible API downloads and tool bootstrap, adapted to Waffle paths and inventory-based cache saving. See [CI release downloads](#ci-release-downloads).                                                                                                                                                                                                                                                                                                             |
 | `tools/ci-release-cache.ts`, Wasmtime action, CI coverage tests                                                                                          | Original adapter      | Waffle-owned complete-asset inventory, pinned Wasmtime setup, and CI download guards. No external implementation copied. See [CI release downloads](#ci-release-downloads).                                                                                                                                                                                                                                                                                                                                                                                                       |
 | `.internal/wit-surface/microsoft-browser-init.patch`                                                                                                     | Adaptation            | Microsoft vscode-wasm `wasm-component-model/src/browser/ril.ts` at `7585d3902cad4948f2f8852006d3714b2a9afb1f`, MIT. Defer the connection imports until their factories are called so the browser entry can initialize. See [WIT surface experiment](#wit-surface-experiment).                                                                                                                                                                                                                                                                                                     |
+| `browser/net/name-lookup.ts`                                                                                                                             | Adaptation            | The steps of musl 1.2.6 `src/network/lookup_name.c` (`__lookup_name`, `name_from_hosts`, `name_from_dns`) and `lookup_ipliteral.c`, as vendored by wasi-libc at `2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13` (MIT), rewritten in TypeScript over the kernel forwarder. See [Runtime name lookup](#runtime-name-lookup). |
 
 ## FreeBSD grep
 
@@ -190,6 +191,23 @@ helper thread. New synchronous control replies and read-credit notifications
 reuse the existing request transport and ring. Socket ownership follows helper
 lifetimes, with no global registry, Bun ABI code or copied upstream implementation.
 See [network.md](network.md) for the consumer launcher contract and browser tests.
+
+## Runtime name lookup
+
+`browser/net/name-lookup.ts` gives `RuntimeNetwork.lookup` and `NetHost.lookupStart` the result a
+guest's `getaddrinfo` gets. It follows musl 1.2.6 as vendored by wasi-libc at
+`2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13`: `src/network/lookup_name.c` for the backend order
+(literal, `/etc/hosts`, DNS), the hosts-line match, the A-then-AAAA queries and their RCODE
+handling, and `AI_V4MAPPED`/`AI_ALL`; `lookup_ipliteral.c` and `inet_aton.c` for literals. No
+source is copied. Local changes and reasons:
+
+- DNS goes through the kernel forwarder's in-process `query`, not a UDP socket, so the page keeps
+  the forwarder's deadline, budget and answer checks without a socket of its own.
+- No search domains, `ndots` or retries from `/etc/resolv.conf`: its only nameserver is the
+  forwarder, and adapters retry if they want to.
+- No RFC 6724 destination sorting, which needs a source address per destination; answers come
+  back IPv4 first and adapters choose the order.
+- Scoped IPv6 literals are not read as literals, since there are no interface names.
 
 ## Program dependency license texts
 

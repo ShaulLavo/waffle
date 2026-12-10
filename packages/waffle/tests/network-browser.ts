@@ -505,10 +505,14 @@ export async function networkBrowserCases(
     },
   });
   const network = await runtime.network();
-  const localhost = network.lookup("localhost", { family: 0, hints: 0 });
+  const localhost = await network.lookup("localhost", { family: 0, hints: 0 });
   check(
-    localhost.length === 1 && localhost[0]?.address === "127.0.0.1" && localhost[0].family === 4,
-    "Runtime lookup must preserve IPv4 localhost policy before any helper exists",
+    JSON.stringify(localhost) ===
+      JSON.stringify([
+        { address: "127.0.0.1", family: 4 },
+        { address: "::1", family: 6 },
+      ]),
+    "Runtime lookup must read localhost from the synthetic /etc/hosts before any helper exists",
   );
   const isolatedNamespace = await NetNamespace.create();
   const isolatedNetwork: RuntimeNetwork = {

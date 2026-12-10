@@ -552,7 +552,7 @@ test("listening callback revocation never publishes a successful handle", async 
   }
 });
 
-test("connector options are validated, captured once and invoked only for outbound connects", async () => {
+test("egress connectors are validated, captured once and invoked only for outbound connects", async () => {
   const runtime = create();
   let host: NetHost | undefined;
   let signal: AbortSignal | undefined;
@@ -563,7 +563,7 @@ test("connector options are validated, captured once and invoked only for outbou
     for (const connect of [null, false, 1, {}]) {
       expect(() =>
         Reflect.apply(network.createHelper, undefined, [
-          { ring: createRing(), fetch: noFetch, connect },
+          { ring: createRing(), fetch: noFetch, egress: { connect } },
         ]),
       ).toThrow(/connect policy/);
     }
@@ -576,9 +576,11 @@ test("connector options are validated, captured once and invoked only for outbou
     const helper = network.createHelper({
       ring,
       fetch: noFetch,
-      get connect() {
-        reads++;
-        return selected;
+      egress: {
+        get connect() {
+          reads++;
+          return selected;
+        },
       },
     });
     expect(calls).toBe(0);
@@ -603,7 +605,7 @@ test("connector options are validated, captured once and invoked only for outbou
   }
 });
 
-test("connector option getter revocation cannot admit a helper after disposal begins", async () => {
+test("egress option getter revocation cannot admit a helper after disposal begins", async () => {
   const runtime = create();
   try {
     const network = await runtime.network();
@@ -611,10 +613,12 @@ test("connector option getter revocation cannot admit a helper after disposal be
       network.createHelper({
         ring: createRing(),
         fetch: noFetch,
-        get connect() {
+        get egress() {
           void runtime.dispose();
-          return async () => {
-            throw Error("must not be invoked");
+          return {
+            connect: async () => {
+              throw Error("must not be invoked");
+            },
           };
         },
       }),

@@ -37,7 +37,7 @@ function networkPeer(
       ? namespace.createHelper({
           ring,
           hooks,
-          connect,
+          egress: { connect },
           fetch: async () => {
             throw Error("No outbound fetch");
           },

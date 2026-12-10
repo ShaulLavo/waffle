@@ -1,7 +1,8 @@
 // The kernel DNS forwarder behind the namespace's reserved 127.0.0.1:53, like Docker's embedded
 // DNS or systemd-resolved's stub. Each query goes to the `resolve` of the egress record its
 // sender held when it sent (UDP) or connected (TCP); without one, the reply is SERVFAIL. A live
-// answer's addresses become name hints of that same record, which a later connect reads.
+// answer's addresses become name hints of that same record, which a later connect reads. The
+// runtime's own name lookup (name-lookup.ts) asks through `query`, under the same rules.
 // docs/host-abi.md "Name resolution" is the contract.
 import type { DatagramPort } from "./datagram-port.js";
 import {
@@ -36,6 +37,7 @@ const LENGTH_BYTES = 2;
 const BYTE_BITS = 8;
 const BYTE_MASK = 0xff;
 const ID_SPACE = 0x10000;
+const DISPOSED = "The DNS forwarder is disposed";
 
 /** A client the forwarder answers: one UDP socket's binding, or one TCP session. */
 interface Requester {
@@ -65,6 +67,7 @@ export class DnsForwarder implements DnsService {
   private readonly live = new Set<Exchange>();
   private readonly datagramRequesters = new Map<DatagramPort, DatagramRequester>();
   private readonly sessions = new Set<TcpSession>();
+  private readonly callers = new Set<CallerRequester>();
   private nextId = Math.floor(Math.random() * ID_SPACE);
   private disposed = false;
 
@@ -102,9 +105,26 @@ export class DnsForwarder implements DnsService {
     session.start();
   }
 
+  query(
+    message: Uint8Array,
+    egress: NetworkEgress | undefined,
+    signal: AbortSignal,
+  ): Promise<Uint8Array> {
+    if (this.disposed) return Promise.reject(new Error(DISPOSED));
+    if (signal.aborted) return Promise.reject(signal.reason);
+    const reading = readQuery(message, false);
+    if (!reading?.query) return Promise.reject(new TypeError("Not a query the forwarder serves"));
+    const { promise, resolve, reject } = Promise.withResolvers<Uint8Array>();
+    const caller = new CallerRequester(this, signal, resolve, reject);
+    this.callers.add(caller);
+    this.forward(reading.query, message, egress, caller);
+    return promise;
+  }
+
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    for (const caller of Array.from(this.callers)) caller.end(new Error(DISPOSED));
     for (const requester of Array.from(this.datagramRequesters.values())) requester.release();
     for (const session of Array.from(this.sessions)) session.close();
     for (const exchange of this.live) this.stop(exchange);
@@ -160,6 +180,11 @@ export class DnsForwarder implements DnsService {
   }
 
   /** @internal */
+  forgetCaller(caller: CallerRequester): void {
+    this.callers.delete(caller);
+  }
+
+  /** @internal */
   forgetDatagram(binding: DatagramPort, requester: DatagramRequester): void {
     if (this.datagramRequesters.get(binding) === requester) this.datagramRequesters.delete(binding);
     this.discard(requester);
@@ -207,6 +232,40 @@ export class DnsForwarder implements DnsService {
   private stop(exchange: Exchange): void {
     clearTimeout(exchange.timer);
     exchange.controller.abort();
+  }
+}
+
+/** One `query` from inside the kernel: settled once, by its reply or by its end. */
+class CallerRequester implements Requester {
+  readonly exchanges = new Set<Exchange>();
+  private readonly aborted = () => this.end(this.signal.reason);
+
+  constructor(
+    private readonly forwarder: DnsForwarder,
+    private readonly signal: AbortSignal,
+    private readonly resolve: (message: Uint8Array) => void,
+    private readonly reject: (reason: unknown) => void,
+  ) {
+    signal.addEventListener("abort", this.aborted, { once: true });
+  }
+
+  answer(_query: DnsQuery, message: Uint8Array): void {
+    this.release();
+    this.resolve(message);
+  }
+
+  settled(): void {}
+
+  /** Stop waiting: the signal aborted or the forwarder was disposed. Pending work is dropped. */
+  end(reason: unknown): void {
+    this.release();
+    this.forwarder.discard(this);
+    this.reject(reason);
+  }
+
+  private release(): void {
+    this.signal.removeEventListener("abort", this.aborted);
+    this.forwarder.forgetCaller(this);
   }
 }
 

@@ -63,9 +63,11 @@ for (const failure of [false, "shutdown-epipe", "post", "link", "host-call", "bu
       { network: async () => networkOwner.network },
       {
         sockets: [{ fd: 3, socket: { connect: { host: "echo.example", port: 4321 } } }],
-        connect: async () => {
-          connects++;
-          return stream.stream;
+        egress: {
+          connect: async () => {
+            connects++;
+            return stream.stream;
+          },
         },
       },
     );
