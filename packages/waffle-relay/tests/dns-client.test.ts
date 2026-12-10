@@ -53,6 +53,18 @@ test("resolve posts one DNS message with the token in a header only", async () =
   await client.close();
 });
 
+test("resolve calls fetch unbound, as a page's own fetch requires", async () => {
+  const receivers: unknown[] = [];
+  // A browser's fetch throws "Illegal invocation" when called with any receiver but the window.
+  const client = relay(function (this: unknown) {
+    receivers.push(this);
+    return Promise.resolve(dnsResponse(answer.slice()));
+  });
+  expect(await client.resolve(query.slice(), new AbortController().signal)).toEqual(answer);
+  expect(receivers).toEqual([undefined]);
+  await client.close();
+});
+
 test("refusals and bad replies map to connect error codes", async () => {
   const cases: [Response, string][] = [
     [dnsResponse(null, 401, "application/json"), "EACCES"],
