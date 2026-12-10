@@ -367,6 +367,8 @@ export class SharedFilesystem {
   private shuttingDown = false;
   private readonly devfsBootTimeNs = BigInt(Date.now()) * 1_000_000n;
   private readonly stampedTtyTables = new WeakSet<SharedArrayBuffer>();
+  /** Process directories the kernel maps for `/proc`, by root. */
+  private readonly processDirectories = new Map<number, SharedArrayBuffer>();
 
   constructor(
     options: SharedFilesystemOptions = {},
@@ -848,6 +850,24 @@ export class SharedFilesystem {
       return true;
     });
     return { ...identity, port: channel.port2, attachGeneration };
+  }
+
+  /**
+   * Map or drop a process root's directory for `/proc`. The buffer stays referenced here until
+   * the kernel acknowledges dropping it, so its charge outlives the kernel's alias.
+   */
+  setProcessDirectory(root: number, directory: SharedArrayBuffer | null): void {
+    if (this.disposed) return;
+    if (directory) this.processDirectories.set(root, directory);
+    const dropped = directory ? undefined : this.processDirectories.get(root);
+    // A kernel that never acknowledges keeps the buffer held: the kernel may still map it.
+    void this.host.setProcessDirectory(root, directory).then(
+      () => {
+        if (dropped && this.processDirectories.get(root) === dropped)
+          this.processDirectories.delete(root);
+      },
+      () => {},
+    );
   }
 
   setTtyTable(context: number, buffer: SharedArrayBuffer | null): void {

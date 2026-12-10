@@ -20,6 +20,7 @@ export type RuntimeFilesystem = Omit<
   | "publishImage"
   | "initProcessCwd"
   | "setTtyTable"
+  | "setProcessDirectory"
   | "stopped"
   | "kernelStopFailure"
   | "attachSpawned"

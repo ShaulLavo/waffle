@@ -192,6 +192,7 @@ export const KernelRequestType = objectFreeze({
   ROLLBACK_PROCESS_CWD: "rollbackProcessCwd",
   DETACH_LANE: "detachLane",
   SET_TTY_TABLE: "setTtyTable",
+  SET_PROCESS_DIRECTORY: "setProcessDirectory",
   EXIT_PROCESS: "exitProcess",
   SPAWN_FDS: "spawnFds",
   ATTACH_SPAWNED_LANE: "attachSpawnedLane",
@@ -377,6 +378,13 @@ export type KernelWorkerRequest =
       readonly id: number;
       readonly type: typeof KernelRequestType.PUBLISH_PROCESS;
       readonly context: number;
+    }
+  /** Map a process root's directory read-only for `/proc`, or drop it with `null`. */
+  | {
+      readonly id: number;
+      readonly type: typeof KernelRequestType.SET_PROCESS_DIRECTORY;
+      readonly root: number;
+      readonly directory: SharedArrayBuffer | null;
     }
   /** The page resolved a context's image: the argv it runs and the file it leased. */
   | {

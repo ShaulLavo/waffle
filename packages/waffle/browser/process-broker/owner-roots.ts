@@ -539,6 +539,7 @@ export class OwnerRoots {
       this.broker.options.filesystem.setTtyTable?.(template.contextKey, data.ttyTable.buffer);
     }
     const key = this.host.registerRoot(transport, template);
+    this.broker.options.filesystem.setProcessDirectory?.(key, transport.directory);
     this.roots.set(transport.pid, { key, template, transport });
     this.rootKeyToPid.set(key, transport.pid);
     this.templates.set(key, template);
@@ -709,6 +710,7 @@ export class OwnerRoots {
       if (ownerRoot === root.key) this.ttyTransferRoots.delete(transferId);
     }
     this.broker.options.filesystem.setTtyTable?.(root.template.contextKey, null);
+    this.broker.options.filesystem.setProcessDirectory?.(root.key, null);
     this.receipts.forgetRoot(root.key);
     try {
       if (image) this.host.retireImage(image.key);

@@ -115,6 +115,11 @@ export interface ProcessFilesystem {
     identity: FilesystemIdentity,
     cwd: string,
   ): Promise<{ readonly commit: () => Promise<void>; readonly rollback: () => Promise<void> }>;
+  /**
+   * Map process root `root`'s directory read-only for `/proc`, or drop it with `null`. The
+   * filesystem keeps the buffer until its kernel has dropped the mapping.
+   */
+  setProcessDirectory?(root: number, directory: SharedArrayBuffer | null): void;
   /** Bind or clear the shared `TtyTable` for an adopted root's `/dev/pts/N` lookups. */
   setTtyTable?(pid: number, buffer: SharedArrayBuffer | null): void;
   /**
