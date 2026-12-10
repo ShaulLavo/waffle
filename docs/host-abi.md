@@ -924,6 +924,8 @@ pre-entry signal or startup failure arbitrate through that same CAS. A false
 host must not execute guest code. When a result was selected just before entry
 committed, entry withdraws: one CAS publishes that result and clears the entry
 bit, so the start status goes from started to the result and never reads
+pending again. If the selecting claimant publishes first, its result keeps the
+entry bit and reads as one that followed entry; start status still never reads
 pending again. A selected exit code too wide for the selection keeps the entry
 bit, since it is never a startup failure. Entry commitment is not a promise that the
 first guest instruction beats a racing kill. A later host failure cannot become

@@ -320,7 +320,8 @@ export function markStarted(word: OutcomeWord): boolean {
  * so start status goes from started to the result and never reads pending in between, and a live
  * bit a job-control writer changes meanwhile only retries the CAS. An oversized selection's own
  * claimant publishes it and keeps STARTED: it is never a start failure, so it reads as a result
- * that followed entry. A claimant that publishes first leaves nothing to do.
+ * that followed entry. A claimant that publishes first leaves nothing to do: its result keeps
+ * STARTED, so a start failure reads as exit 126.
  */
 function withdrawEntry(word: OutcomeWord, selection: number): void {
   if (selection === OVERSIZED_SELECTION) return;

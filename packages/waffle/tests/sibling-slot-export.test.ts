@@ -1,4 +1,6 @@
 import { expect, test } from "bun:test";
+import { ENOTSUP } from "../core/control/errno.js";
+import { ProcessError } from "../core/control/errors.js";
 import { descriptorKernelFd } from "../core/descriptors.js";
 import { RIGHTS_ALL } from "../core/rights.js";
 import {
@@ -11,6 +13,7 @@ import {
   installWorkerBindings,
   type WorkerProcessMessage,
 } from "../proc/worker-client.js";
+import { commandExecTransfer, commandTransferBytes } from "../proc/command-transfer.js";
 import { joinSpawnResources, type CommittedResource } from "../proc/owner/attachment.js";
 import type { OwnerWireBinding } from "../proc/owner/request-codec.js";
 import { createSiblingVfsIdentity } from "../vfs/runtime-bridge.js";
@@ -48,11 +51,13 @@ function readText(lane: KernelLane, fd: number): string {
   return fromUtf8.decode(new Uint8Array(lane.memory.buffer, BUFFER, count));
 }
 
-/** Open `/file` in A at `SIBLING_FD`, leaving A only its root preopen besides it. */
-function openInA(a: KernelLane): void {
-  // A's stdio are host streams this realm serves; B would adopt them as unmappable endpoints,
-  // which only the endpoint relay can export. This test is about the file.
-  for (const fd of [0, 1, 2]) expect(a.call("fd_close", fd)).toBe(0);
+/**
+ * Open `/file` in A at `SIBLING_FD`. A's stdio are host streams this realm serves, which B adopts as
+ * unmappable endpoints that only the endpoint relay can export; `closeStdio` leaves A only its root
+ * preopen besides the file.
+ */
+function openInA(a: KernelLane, closeStdio: boolean): void {
+  if (closeStdio) for (const fd of [0, 1, 2]) expect(a.call("fd_close", fd)).toBe(0);
   a.fs.writeFile("/file", utf8.encode(TEXT));
   const root = a.fs.preopen("/");
   const resolved = a.fs.resolve(root, "file", true);
@@ -112,7 +117,10 @@ function expectSiblingFile(image: KernelLane): void {
   expect(readText(image, SIBLING_FD)).toBe(TEXT);
 }
 
-async function withSiblingLanes(run: (a: KernelLane, b: KernelLane) => Promise<void>) {
+async function withSiblingLanes(
+  run: (a: KernelLane, b: KernelLane) => Promise<void>,
+  closeStdio = true,
+) {
   const identity = createTestVfsIdentity();
   const a = createKernelLane(connectTestVfsIdentity(identity), laneModule);
   let b: KernelLane | undefined;
@@ -120,7 +128,7 @@ async function withSiblingLanes(run: (a: KernelLane, b: KernelLane) => Promise<v
     b = createKernelLane(connectTestVfsIdentity(createSiblingVfsIdentity(identity)), laneModule, {
       sibling: true,
     });
-    openInA(a);
+    openInA(a, closeStdio);
     expect(b.wasi.descriptors.peek(SIBLING_FD)).toBeUndefined();
     await run(a, b);
   } finally {
@@ -132,9 +140,13 @@ async function withSiblingLanes(run: (a: KernelLane, b: KernelLane) => Promise<v
   }
 }
 
-function processClient(b: KernelLane, posted: WorkerProcessMessage[]): WorkerProcessClient {
+function processClient(
+  b: KernelLane,
+  posted: WorkerProcessMessage[],
+  transport = createWorkerProcessTransport({ pid: PID, job: 1, cwd: "/" }),
+): WorkerProcessClient {
   return new WorkerProcessClient({
-    transport: createWorkerProcessTransport({ pid: PID, job: 1, cwd: "/" }),
+    transport,
     descriptors: b.wasi.descriptors,
     codec: createFilesystemDescriptorCodec(b.fs),
     postMessage: (message) => posted.push(message),
@@ -183,4 +195,42 @@ test("lane B's inheritable descriptors include one only lane A opened", async ()
   await withSiblingLanes(async (_a, b) => {
     expect(b.wasi.descriptors.inheritable()).toEqual([SIBLING_FD]);
   });
+});
+
+function expectNotSupported(run: () => unknown): void {
+  let caught: unknown;
+  try {
+    run();
+  } catch (error) {
+    caught = error;
+  }
+  expect(caught).toBeInstanceOf(ProcessError);
+  expect((caught as ProcessError).errno).toBe(ENOTSUP);
+}
+
+test("an exact spawn from lane B refuses lane A's stdio before anything is staged", async () => {
+  await withSiblingLanes(async (_a, b) => {
+    const posted: WorkerProcessMessage[] = [];
+    expectNotSupported(() => processClient(b, posted).ownerRequest(PID, { ...request(), job: -1 }));
+    expect(posted).toEqual([]);
+    expect(readText(b, SIBLING_FD)).toBe(TEXT);
+  }, false);
+});
+
+test("an exact exec from lane B refuses lane A's stdio and leaves the image running", async () => {
+  await withSiblingLanes(async (_a, b) => {
+    const plain = createWorkerProcessTransport({ pid: PID, job: 1, cwd: "/" });
+    const transport = {
+      ...plain,
+      commandTransfer: new SharedArrayBuffer(commandTransferBytes(plain.directory)),
+    };
+    const handoff = commandExecTransfer(transport)!;
+    const before = Atomics.load(handoff.cells, 0);
+    const posted: WorkerProcessMessage[] = [];
+    expectNotSupported(() => processClient(b, posted, transport).exec(PID, request()));
+    expect(posted).toEqual([]);
+    expect(Atomics.load(handoff.cells, 0)).toBe(before);
+    expect(b.wasi.descriptors.get(0)).toBeDefined();
+    expect(readText(b, SIBLING_FD)).toBe(TEXT);
+  }, false);
 });

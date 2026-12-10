@@ -1,6 +1,6 @@
 # Endpoint slot follow-ups
 
-Status: Approved, scheduled later.
+Status: Approved, scheduled later. Item 3 is required before threads run on their own lanes.
 
 Every pipe end, terminal endpoint, device and host stream a kernel-attached descriptor table binds
 now holds a kernel slot with its exact grant. A process makes one lane request per slot it creates
@@ -49,7 +49,11 @@ Reaching such an endpoint needs a relay from the realm that holds it, which also
 legacy spawn route that still exports stream objects. `SYNTHETIC_FILE` and `HOST_STREAM` device slots
 take the same path. Exec and spawn need it too: a lane exports every slot of its process, and the
 descriptor codec has no token for an unmappable stream, so an exec or spawn that carries one fails
-with a `TypeError` until the relay exports it by slot.
+`ENOTSUP` until the relay exports it by slot.
+
+The thread launch waits for this item. A thread on its own lane adopts the main lane's stdio as
+unmappable streams, so until the relay lands, every exact spawn or exec from a non-main thread that
+carries a sibling's pipe, terminal or host stream fails `ENOTSUP`.
 
 Done when a lane in one Worker can read and write a pipe end, terminal or host stream whose stream
 another Worker holds, and exec or spawn from that lane carries it, with a test that drives I/O both
