@@ -63,6 +63,46 @@ export function fileTimeNow(): FileTime {
 /** The `kind` of each devfs character device the unified TTY open boundary routes. */
 export const TtyDeviceKind = objectFreeze({ PTMX: "ptmx", TTY: "tty", PTS: "pts" });
 
+/** Linux's character device majors (Documentation/admin-guide/devices.txt). */
+const DeviceMajor = {
+  /** Memory devices: null, zero, full, random, urandom. */
+  MEM: 1,
+  /** Alternate TTY devices: tty, console, ptmx. */
+  TTY_ALT: 5,
+  /** Unix98 PTY slaves, `/dev/pts/N`. */
+  PTS: 136,
+} as const;
+
+/** A device number in musl's `dev_t` layout, which libc's `major()` and `minor()` decode. */
+function makedev(major: number, minor: number): bigint {
+  const high = BigInt(major);
+  const low = BigInt(minor);
+  return (
+    ((high & 0xfffff000n) << 32n) |
+    ((high & 0xfffn) << 8n) |
+    ((low & 0xffffff00n) << 12n) |
+    (low & 0xffn)
+  );
+}
+
+/** The number each Waffle character device reports in `st_rdev`, as Linux numbers it. */
+export const DeviceNumber = {
+  NULL: makedev(DeviceMajor.MEM, 3),
+  ZERO: makedev(DeviceMajor.MEM, 5),
+  FULL: makedev(DeviceMajor.MEM, 7),
+  RANDOM: makedev(DeviceMajor.MEM, 8),
+  URANDOM: makedev(DeviceMajor.MEM, 9),
+  TTY: makedev(DeviceMajor.TTY_ALT, 0),
+  /** A terminal with no pseudo-terminal behind it, such as the page's own stdio. */
+  CONSOLE: makedev(DeviceMajor.TTY_ALT, 1),
+  PTMX: makedev(DeviceMajor.TTY_ALT, 2),
+} as const;
+
+/** `/dev/pts/N`'s device number. */
+export function ptsDeviceNumber(index: number): bigint {
+  return makedev(DeviceMajor.PTS, index);
+}
+
 /** Checked devfs character-device identity routed through the unified TTY open boundary. */
 export type TtyDeviceIdentity =
   | { readonly kind: typeof TtyDeviceKind.PTMX }
@@ -91,6 +131,8 @@ export interface FileStat {
   readonly procSelf?: true;
   /** Checked devfs TTY device identity (`ptmx`, `tty`, or generation-bound `pts`). */
   readonly ttyDevice?: TtyDeviceIdentity;
+  /** A character device's number in musl's `dev_t` layout (`st_rdev`); absent otherwise. */
+  readonly rdev?: bigint;
 }
 export interface RetainIntent {
   readonly access?: "read" | "write" | "readwrite";

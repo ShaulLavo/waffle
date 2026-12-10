@@ -49,36 +49,45 @@ const FILESTAT_EXT_OWNER = 2;
 const FILESTAT_EXT_BLOCKS = 4;
 /** Extended filestat flag: a FIFO inode or a pipe, which no Preview 1 filetype names. */
 const FILESTAT_EXT_FIFO = 8;
+/** Extended filestat flag: the rdev word carries a character device's number. */
+const FILESTAT_EXT_RDEV = 16;
 
 const ACCESS_X_OK = 1;
 const ACCESS_W_OK = 2;
 const ACCESS_R_OK = 4;
 
-/** {@link encodeFilestat}, then flags, permission bits, owner uid/gid, and 512-byte blocks. */
+/**
+ * {@link encodeFilestat}, then flags, permission bits, owner uid/gid, 512-byte blocks, and a
+ * character device's number.
+ */
 function encodeFilestatExt(
   write: FilestatWriter,
   ptr: number,
   node: FileStat | null,
   streamType: number,
+  streamRdev?: bigint,
 ): void {
   encodeFilestat(write, ptr, node, streamType);
   const mode = node?.mode;
   const owned = node?.uid !== undefined && node.gid !== undefined;
   const blocks = node?.blocks;
+  const rdev = node ? node.rdev : streamRdev;
   const flags =
     (mode === undefined ? 0 : FILESTAT_EXT_MODE) |
     (owned ? FILESTAT_EXT_OWNER : 0) |
     (blocks === undefined ? 0 : FILESTAT_EXT_BLOCKS) |
-    (describesFifo(node, streamType) ? FILESTAT_EXT_FIFO : 0);
+    (describesFifo(node, streamType) ? FILESTAT_EXT_FIFO : 0) |
+    (rdev === undefined ? 0 : FILESTAT_EXT_RDEV);
   write.u32(ptr + 64, flags);
   write.u32(ptr + 68, (mode ?? 0) & 0o7777);
   write.u32(ptr + 72, owned ? node.uid! >>> 0 : 0);
   write.u32(ptr + 76, owned ? node.gid! >>> 0 : 0);
   write.u64(ptr + 80, blocks ?? 0n);
+  write.u64(ptr + 88, rdev ?? 0n);
 }
 
-/** The 88-byte extended filestat: Preview 1 record, four u32 words, and u64 blocks. */
-const EXTENDED_FILESTAT: FilestatRecord = { bytes: 88, encode: encodeFilestatExt };
+/** The 96-byte extended filestat: Preview 1 record, four u32 words, u64 blocks and u64 rdev. */
+const EXTENDED_FILESTAT: FilestatRecord = { bytes: 96, encode: encodeFilestatExt };
 
 /** A synthetic `/etc` file is a read-only regular file: `R_OK` and `F_OK` only. */
 function syntheticFileAccessError(amode: number): number {

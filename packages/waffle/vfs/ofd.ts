@@ -194,6 +194,7 @@ function toInodeStat(record: InodeRecord): InodeStat {
     atimeNs: record.atimeNs,
     mtimeNs: record.mtimeNs,
     ctimeNs: record.ctimeNs,
+    ...(record.rdev === undefined ? {} : { rdev: record.rdev }),
     inodeSealed: record.inodeSealed,
     treeSealed: record.treeSealed,
     version: {

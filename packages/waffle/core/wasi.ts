@@ -49,6 +49,7 @@ import { releaseOriginOfd } from "./open-file.js";
 // Runs synchronously in a guest worker; services supply blocking I/O and readiness.
 
 import {
+  DeviceNumber,
   FilesystemError,
   type FileHandle,
   type FileStat,
@@ -826,12 +827,17 @@ export class Wasi {
     if (resource.kind === NodeKinds.PIPE) streamType = FT_UNKNOWN;
     else if (resource.kind === NodeKinds.SOCKET) streamType = resource.filetype?.() ?? FT_SOCKET;
     let node: FileStat | null = null;
+    // A stream with no inode still has a device number when it is a character device.
+    let streamRdev: bigint | undefined;
     if (resource.kind === NodeKinds.FILE || resource.kind === NodeKinds.DIRECTORY) {
       node = this.opts.fs.stat(resource.handle);
     } else if (resource.kind === NodeKinds.TERMINAL) {
       node = resource.stat?.() ?? null;
+      streamRdev = DeviceNumber.CONSOLE;
+    } else if (resource.kind === NodeKinds.DEVICE) {
+      streamRdev = DeviceNumber.NULL;
     }
-    encode(this.filestatWriter(), ptr, node, streamType);
+    encode(this.filestatWriter(), ptr, node, streamType, streamRdev);
     return SUCCESS;
   }
 
