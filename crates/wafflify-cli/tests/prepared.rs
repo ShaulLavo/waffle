@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use wafflify::abi;
-use wafflify::runtime::REWIND_COPY_SUFFIX;
+use wafflify::runtime::{RESUME_BODY_SUFFIX, REWIND_COPY_SUFFIX};
 use wasmparser::{KnownCustom, Name, Parser, Payload, TypeRef};
 
 const CHECK: &str = "packages/waffle/tests/fixtures/prepared-check.ts";
@@ -152,7 +152,10 @@ fn prepare_and_load(name: &str, wat: &str, fork: bool) -> (Value, Vec<Option<Str
                 .checked_sub(1)
                 .filter(|index| *index >= before_imported)?;
             let named = before_names.get(&index)?;
-            let base = named.strip_suffix(REWIND_COPY_SUFFIX).unwrap_or(named);
+            let base = [REWIND_COPY_SUFFIX, RESUME_BODY_SUFFIX]
+                .iter()
+                .find_map(|suffix| named.strip_suffix(suffix))
+                .unwrap_or(named);
             known
                 .contains(&&String::from(base))
                 .then(|| String::from(base))

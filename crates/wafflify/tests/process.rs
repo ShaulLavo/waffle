@@ -20,11 +20,9 @@ struct Process;
 
 impl Pass for Process {
     fn apply(&self, wasm: &[u8], case: u64) -> Result<Applied, String> {
-        let levers = oracle::all_levers();
+        let transforms = oracle::all_options();
         let options = ProcessOptions {
-            transform: TransformOptions {
-                levers: levers[(case % levers.len() as u64) as usize],
-            },
+            transform: transforms[(case % transforms.len() as u64) as usize],
             interrupt: InterruptOptions {
                 interval: 1,
                 ..InterruptOptions::default()
@@ -74,9 +72,9 @@ fn processed_programs_round_trip_under_constant_checkpoints() {
     assert!(tally.forked > 0, "no case forked: {tally:?}");
 }
 
-/// The index map names each source definition once, and each rewind copy, and every function
-/// it names carries its source's name in the transform's name section, a copy's with the copy
-/// suffix. The source is renamed first, every definition after its index, so no name is
+/// The index map names each source definition once, each rewind copy and each resume body, and
+/// every function it names carries its source's name in the transform's name section, a copy's
+/// and a resume body's with their suffixes. The source is renamed first, every definition after its index, so no name is
 /// missing; names don't change the transform's code. The interrupt pass adds one import, so the
 /// transform's definitions sit one lower.
 fn check_sources(
@@ -97,8 +95,12 @@ fn check_sources(
             *seen.entry(from).or_default() += 1;
             let name = source_names.get(&from);
             let named = transformed_names.get(&(output - 1));
-            let copy = name.map(|name| format!("{name}{}", wafflify::runtime::REWIND_COPY_SUFFIX));
-            if named != name && named != copy.as_ref() {
+            let suffixed = [
+                wafflify::runtime::REWIND_COPY_SUFFIX,
+                wafflify::runtime::RESUME_BODY_SUFFIX,
+            ]
+            .map(|suffix| name.map(|name| format!("{name}{suffix}")));
+            if named != name && !suffixed.iter().any(|suffixed| named == suffixed.as_ref()) {
                 return Err(format!(
                     "output function {output} maps to {from} ({name:?}) but is named {named:?}"
                 ));
@@ -107,13 +109,15 @@ fn check_sources(
     }
     let mapped: u32 = seen.values().sum();
     if seen.keys().copied().ne(definitions.clone())
-        || mapped != definitions.len() as u32 + fork.copy_count
+        || mapped != definitions.len() as u32 + fork.copy_count + fork.split_copies
     {
         return Err(format!(
-            "the map covers {mapped} functions from {} sources, for {} definitions and {} copies",
+            "the map covers {mapped} functions from {} sources, for {} definitions, {} copies \
+             and {} resume bodies",
             seen.len(),
             definitions.len(),
-            fork.copy_count
+            fork.copy_count,
+            fork.split_copies
         ));
     }
     Ok(())

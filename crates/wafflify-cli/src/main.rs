@@ -3,13 +3,14 @@
 //! - `wafflify report <in.wasm> --json [--leaf <import-or-function>]` prints admission and the
 //!   fork closure for one module and, when the leaf is the `wafflify.suspend` import (the
 //!   default), the transform's stats.
-//! - `wafflify transform <in.wasm> -o <out.wasm> --json [--no-record-helpers]` runs the fork
-//!   continuation transform and prints what it did.
+//! - `wafflify transform <in.wasm> -o <out.wasm> --json [--no-record-helpers]
+//!   [--split-copies-above <bytes>]` runs the fork continuation transform and prints what it did.
 //! - `wafflify process <in.wasm> -o <out.wasm> --json [--receipt <out.json>] [--profile <name>]
-//!   [--interval <n>] [--policy <name>] [--no-record-helpers]` runs the whole pipeline a guest
-//!   goes through: the fork transform when the module imports `wafflify.suspend`, then interrupt
-//!   instrumentation. `--receipt` also writes the prepared program's receipt (S4 §8.4); it takes
-//!   the production interval, policy and levers only.
+//!   [--interval <n>] [--policy <name>] [--no-record-helpers] [--split-copies-above <bytes>]`
+//!   runs the whole pipeline a guest goes through: the fork transform when the module imports
+//!   `wafflify.suspend`, then interrupt instrumentation. `--receipt` also writes the prepared
+//!   program's receipt (S4 §8.4); it takes the production interval, policy, levers and split
+//!   threshold only.
 //! - `wafflify abi --json` prints the fork continuation ABI constants.
 
 use serde_json::{Value, json};
@@ -25,9 +26,10 @@ use wafflify::{
 const USAGE: &str = "usage:
   wafflify report <in.wasm> --json [--leaf <module.name | function>]
   wafflify transform <in.wasm> -o <out.wasm> --json [--no-record-helpers]
+                     [--split-copies-above <bytes>]
   wafflify process <in.wasm> -o <out.wasm> --json [--receipt <out.json>]
     [--profile ordinary|supervised-thread] [--interval <n>] [--policy countdown|entry]
-    [--no-record-helpers]
+    [--no-record-helpers] [--split-copies-above <bytes>]
   wafflify abi --json";
 
 struct ReportArgs {
@@ -69,6 +71,9 @@ fn parse_process(rest: &[String]) -> Result<Command, String> {
             "-o" => output = Some(value("-o")?),
             "--receipt" => receipt = Some(value("--receipt")?),
             "--no-record-helpers" => options.transform.levers.record_helpers = false,
+            "--split-copies-above" => {
+                options.transform.split_copies_above = split_bytes(rest.next())?;
+            }
             "--profile" => {
                 let name = value("--profile")?;
                 options.interrupt.profile =
@@ -97,10 +102,15 @@ fn parse_process(rest: &[String]) -> Result<Command, String> {
         profile: options.interrupt.profile,
         ..InterruptOptions::default()
     };
+    let transform = TransformOptions::default();
     let production = options.interrupt == production
-        && options.transform.levers == TransformOptions::default().levers;
+        && options.transform.levers == transform.levers
+        && options.transform.split_copies_above == transform.split_copies_above;
     if receipt.is_some() && !production {
-        return Err("--receipt takes the production interval, policy and levers only".into());
+        return Err(
+            "--receipt takes the production interval, policy, levers and split threshold only"
+                .into(),
+        );
     }
     Ok(Command::Process(ProcessArgs {
         input: input.ok_or("process needs an input module")?,
@@ -108,6 +118,14 @@ fn parse_process(rest: &[String]) -> Result<Command, String> {
         receipt,
         options,
     }))
+}
+
+/// `--split-copies-above`'s byte count.
+fn split_bytes(value: Option<&String>) -> Result<u32, String> {
+    let bytes = value.ok_or("--split-copies-above needs a byte count")?;
+    bytes
+        .parse()
+        .map_err(|_| format!("--split-copies-above: {bytes} is not a byte count"))
 }
 
 fn parse_transform(rest: &[String]) -> Result<Command, String> {
@@ -121,6 +139,7 @@ fn parse_transform(rest: &[String]) -> Result<Command, String> {
             "--json" => json = true,
             "-o" => output = Some(rest.next().ok_or("-o needs a path")?.clone()),
             "--no-record-helpers" => options.levers.record_helpers = false,
+            "--split-copies-above" => options.split_copies_above = split_bytes(rest.next())?,
             flag if flag.starts_with('-') => return Err(format!("unknown flag {flag}")),
             path if input.is_none() => input = Some(path.to_owned()),
             extra => return Err(format!("unexpected argument {extra}")),
@@ -311,6 +330,7 @@ fn stats_json(stats: &TransformStats, options: &TransformOptions) -> Value {
         "levers": {
             "recordHelpers": options.levers.record_helpers,
         },
+        "splitCopiesAbove": options.split_copies_above,
         "inputBytes": stats.input_bytes,
         "outputBytes": stats.output_bytes,
         "inputCodeBytes": stats.input_code_bytes,
@@ -336,6 +356,11 @@ fn stats_json(stats: &TransformStats, options: &TransformOptions) -> Value {
         "globalsImageBytes": stats.globals_image_bytes,
         "branchHints": stats.branch_hints,
         "branchHintBytes": stats.branch_hint_bytes,
+        "splitCopies": stats.split_copies,
+        "resumeBase": stats.resume_base,
+        "resumeBytes": stats.resume_bytes,
+        "largestRewindBodyBytes": stats.largest_rewind_body_bytes,
+        "rewindBodiesOverCutoff": stats.rewind_bodies_over_cutoff,
     })
 }
 

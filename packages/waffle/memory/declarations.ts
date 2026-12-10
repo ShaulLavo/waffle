@@ -1,10 +1,11 @@
 import {
+  WASM_FATAL_IMPORT,
   WASM_MEMORY_NAME,
   WasmCustomSection,
   WasmImportKind,
   WasmImportModule,
-  WasmInterruptImport,
   WasmValType,
+  WasmWaitImport,
 } from "./wasm-format.ts";
 import { decodeWasmLimits, type WasmLimits } from "./limits.ts";
 import { pages, type WasmPages } from "./reservations.js";
@@ -265,7 +266,9 @@ function threadImportParameters(value: ThreadFunctionImport): readonly number[] 
   throw new UnsupportedThreadImportError(value.module, value.name);
 }
 /** The imports interrupt instrumentation adds, which a prepared module already has. */
-const INSTRUMENTATION_IMPORTS: ReadonlySet<string> = new Set(Object.values(WasmInterruptImport));
+const INSTRUMENTATION_IMPORTS: ReadonlySet<string> = new Set<string>(
+  [WASM_FATAL_IMPORT].concat(Object.values(WasmWaitImport)),
+);
 
 function isInstrumentation(value: ThreadFunctionImport): boolean {
   return value.module === WasmImportModule.RuntimeProc && INSTRUMENTATION_IMPORTS.has(value.name);

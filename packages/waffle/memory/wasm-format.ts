@@ -232,13 +232,26 @@ export const WasmCustomSection = Object.freeze({
   Dylink0: "dylink.0",
 } as const);
 
-/** Function imports of `WasmImportModule.RuntimeProc` that interrupt instrumentation adds: the
- * checkpoint's host call, and the supervised profile's tracked waits. */
-export const WasmInterruptImport = Object.freeze({
-  Fatal: "__waffle_fatal",
+/*
+ * The two domains below are plain `as const` literals, not `Object.freeze` calls, so a bundle
+ * that imports this module without them (core does) drops them.
+ */
+
+/** The wasi-threads ABI: the `wasi.thread-spawn` import and the `wasi_thread_start` entry export. */
+export const WasiThreads = {
+  Module: "wasi",
+  Spawn: "thread-spawn",
+  Start: "wasi_thread_start",
+} as const;
+
+/** The checkpoint's host call, which the interrupt rewriter adds to `WasmImportModule.RuntimeProc`. */
+export const WASM_FATAL_IMPORT = "__waffle_fatal";
+
+/** Supervised wait imports the interrupt rewriter adds to `WasmImportModule.RuntimeProc`. */
+export const WasmWaitImport = {
   Wait32: "__waffle_wait32",
   Wait64: "__waffle_wait64",
-} as const);
+} as const;
 
 /** Fork-profile function imports of `WasmImportModule.RuntimeProc`. */
 export const WasmForkImport = Object.freeze({

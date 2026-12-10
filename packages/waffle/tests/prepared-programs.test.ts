@@ -3,7 +3,7 @@
 // for byte (crates/wafflify/tests/interrupt_differential.rs), so these fixtures prepare with the
 // rewriter. The fork-profile receipt is tested against the tool itself, in the crate's job.
 import { afterEach, expect, test } from "bun:test";
-import { defaultLauncherAbiSummary } from "../core/preview1-abi.js";
+import { defaultLauncherAbiSummary } from "../core/wasi/preview1-abi-summary.js";
 import { InterruptProfile, type InterruptRewriteProfile } from "../core/interrupt-profile.js";
 import { createRuntime, type Runtime } from "../index.js";
 import { sha256Hex } from "../interrupt/admitted-store.js";

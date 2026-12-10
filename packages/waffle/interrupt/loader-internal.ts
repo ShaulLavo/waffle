@@ -1,4 +1,4 @@
-import { WasmImportModule, WasmInterruptImport } from "../memory/wasm-format.js";
+import { WASM_FATAL_IMPORT, WasmImportModule, WasmWaitImport } from "../memory/wasm-format.js";
 import { recordDefaultLauncherAbi } from "../core/preview1-abi.js";
 import { declareModuleMemory } from "../memory/declarations.js";
 import { ExecutableFormatError } from "../proc/start-failure.js";
@@ -595,9 +595,9 @@ function hasRequiredImports(module: WebAssembly.Module, profile: InterruptRewrit
         entry.name === importName &&
         entry.kind === "function",
     );
-  if (!has(WasmInterruptImport.Fatal)) return false;
-  const wait32 = has(WasmInterruptImport.Wait32);
-  const wait64 = has(WasmInterruptImport.Wait64);
+  if (!has(WASM_FATAL_IMPORT)) return false;
+  const wait32 = has(WasmWaitImport.Wait32);
+  const wait64 = has(WasmWaitImport.Wait64);
   return profile === InterruptProfile.Supervised ? wait32 && wait64 : !wait32 && !wait64;
 }
 
