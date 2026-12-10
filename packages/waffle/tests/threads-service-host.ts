@@ -1,6 +1,6 @@
 import { encodeBytePath } from "../vfs/bytes.js";
 import { VfsEngine } from "../vfs/engine.js";
-import { KernelProcessTable } from "../vfs/kernel/process-table.js";
+import { FsContextTable } from "../vfs/kernel/process-table.js";
 import { TmpfsBudget, TmpfsDriver } from "../vfs/tmpfs.js";
 import { VfsKernelDispatcher } from "../vfs/transport/kernel-dispatcher.js";
 import { LaneSupervisor } from "../vfs/transport/supervisor.js";
@@ -110,7 +110,7 @@ async function start(message: HostStart) {
   driver.holdNextWrite = message.mode === "growth";
   const supervisor = new LaneSupervisor();
   dispatcher = new VfsKernelDispatcher(engine, supervisor, {
-    processTable: new KernelProcessTable(engine),
+    processTable: new FsContextTable(engine),
     useWaitAsyncDoorbell: true,
   });
   const admitted = supervisor.registerExternalLane(message.laneId, message.sab);

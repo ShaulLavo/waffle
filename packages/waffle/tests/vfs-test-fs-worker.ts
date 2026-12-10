@@ -3,7 +3,7 @@ import type { TaskBinding } from "../vfs/kernel/task-binding.js";
 import { DiskfsDriver } from "../vfs/diskfs/engine.js";
 import { FaultingMemoryDisk } from "../vfs/diskfs/disk.js";
 import { VfsEngine } from "../vfs/engine.js";
-import { KernelProcessTable } from "../vfs/kernel/process-table.js";
+import { FsContextTable } from "../vfs/kernel/process-table.js";
 import { TmpfsBudget, TmpfsDriver } from "../vfs/tmpfs.js";
 import { VfsKernelDispatcher } from "../vfs/transport/kernel-dispatcher.js";
 import { LaneSupervisor } from "../vfs/transport/supervisor.js";
@@ -12,7 +12,7 @@ import { InstanceSetup } from "./vfs-test-fs-setup.js";
 interface InstanceEntry {
   readonly dispatcher: VfsKernelDispatcher;
   readonly supervisor: LaneSupervisor;
-  readonly processTable: KernelProcessTable;
+  readonly processTable: FsContextTable;
   readonly ready: Promise<void>;
 }
 
@@ -87,7 +87,7 @@ function startInstance(msg: Extract<WorkerMsg, { type: "create-instance" }>): vo
   const budget = new TmpfsBudget(128 * 1024 * 1024);
   const engine = new VfsEngine({ tmpfsBudget: budget });
   const supervisor = new LaneSupervisor();
-  const processTable = new KernelProcessTable(engine);
+  const processTable = new FsContextTable(engine);
   const dispatcher = new VfsKernelDispatcher(engine, supervisor, {
     processTable,
     useWaitAsyncDoorbell: true,
