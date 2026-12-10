@@ -788,9 +788,9 @@ function runCommand(cmd: SocketWorkerCommand): unknown {
       const watchBefore = Atomics.load(ctrl, watchSeqIndex);
       const dirWake = new Int32Array(cmd.directoryWake, cmd.directoryWakeByteOffset, 1);
       const readyCell = new Int32Array(cmd.readySab, 0, 1);
-      Reflect.set(e.fs, "readiness", () => ({
-        ready: Atomics.load(ctrl, watchSeqIndex) !== watchBefore,
-      }));
+      // The ABI's optional directory-watch readiness hook, which the kernel client does not define.
+      const watched: VfsRuntimeClient & { readiness?: () => { ready: boolean } } = e.fs;
+      watched.readiness = () => ({ ready: Atomics.load(ctrl, watchSeqIndex) !== watchBefore });
       let armedDuringWait = false;
       let waitResult = "";
       const procAbi = new ProcessABI({

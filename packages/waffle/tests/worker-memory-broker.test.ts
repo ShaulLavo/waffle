@@ -660,9 +660,12 @@ async function groupAdapterFixture(maximumPages: number, variant = "issued") {
     counts: { fixedBuffer: true, sharedMemory: true, privateMemory: true },
   });
   const reservations = new SharedMemoryLedger(platform).openRuntime(platform);
-  const program = { module: linked.entryModule, linkPlan: linked.shared };
-  if (variant === "missing") Reflect.deleteProperty(program, "linkPlan");
-  if (variant === "forged") Reflect.set(program, "linkPlan", {});
+  const program: { module: WebAssembly.Module; linkPlan?: SharedLinkPlan } = {
+    module: linked.entryModule,
+    linkPlan: linked.shared,
+  };
+  if (variant === "missing") delete program.linkPlan;
+  if (variant === "forged") program.linkPlan = {} as SharedLinkPlan;
   if (variant === "cloned") program.linkPlan = structuredClone(linked.shared);
   if (variant === "adopted") program.linkPlan = adoptLinkPlan(linked.shared).shared;
   if (variant === "mismatched") program.module = (await groupLinkProgram()).module;

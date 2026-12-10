@@ -1073,10 +1073,12 @@ function deviceListener(
 function ignoreResult(): void {}
 
 function nativeLabel(receiver: object, label: unknown): void {
+  // oxlint-disable-next-line eslint-js/no-restricted-syntax -- A refused native label setter must surface as GpuCallError, not a strict-mode TypeError.
   if (!Reflect.set(receiver, "label", label))
     throw new GpuCallError("Native label assignment failed");
 }
 function surfaceLabel(reference: object, label: unknown): void {
   // A Waffle surface is a service-owned reference, not a native canvas/context label setter.
+  // oxlint-disable-next-line eslint-js/no-restricted-syntax -- The opaque reference gets a non-enumerable label, as a native object's is; assignment would enumerate it.
   Object.defineProperty(reference, "label", { value: label, writable: true, configurable: true });
 }

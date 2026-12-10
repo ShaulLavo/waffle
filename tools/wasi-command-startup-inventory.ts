@@ -222,15 +222,16 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     id: "waffle-libc-sockets",
     packageName: "waffle",
     producer: "c-fixture",
-    commands: ["libc-sockets", "libc-udp"],
+    commands: ["libc-sockets", "libc-udp", "libc-udp-egress"],
     buildRoute: "packages/waffle/tooling/test-wasi-libc.ts",
     status: "shared-crt",
     linkedAdmission: "waffle-command-cwd.o",
     sourceFiles: [
       "packages/waffle/tests/fixtures/libc-sockets.c",
       "packages/waffle/tests/fixtures/libc-udp.c",
+      "packages/waffle/tests/fixtures/libc-udp-egress.c",
     ],
-    note: "Compiled C POSIX stream and datagram socket suites linked with waffle-command-cwd.o, waffle-process.o, and waffle-sockets.o.",
+    note: "Compiled C POSIX stream and datagram socket suites, and the external UDP egress client, linked with waffle-command-cwd.o, waffle-process.o, and waffle-sockets.o.",
   },
   {
     id: "waffle-s1b-signal-dispatch",

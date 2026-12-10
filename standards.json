@@ -31,6 +31,7 @@
     },
   ],
   "oxlint": {
+    "optIn": ["string-keyed-reflection"],
     "rules": {
       "complexity": ["error", { "max": 30, "variant": "modified" }],
       "max-nested-callbacks": ["error", 3],

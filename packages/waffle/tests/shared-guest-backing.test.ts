@@ -493,6 +493,58 @@ test("same-ledger scope, directory, PID, exact alias and separate controls authe
   expect(() => backing.alias({ kind: "guest", thread })).toThrow("already reserved");
 });
 
+test("a cross-runtime alias is refused before the plan's owner or PID is read", () => {
+  const { ledger, runtime, backing } = setup();
+  const alias = guest(backing, 1);
+  const reads: string[] = [];
+  const watched: ProcessPlan = {
+    ...plan(alias),
+    get pid(): number {
+      reads.push("pid");
+      throw new Error("pid read");
+    },
+    guest: {
+      kind: "shared-alias",
+      alias,
+      get owner(): typeof owner {
+        reads.push("owner");
+        throw new Error("owner read");
+      },
+    },
+  };
+  const fresh = ledger.openRuntime(platform);
+  runtimes.add(fresh);
+  const other = new SharedMemoryLedger(platform).openRuntime(platform);
+  runtimes.add(other);
+  for (const foreign of [fresh, other]) {
+    expect(() => foreign.admit(watched)).toThrow("scope mismatch");
+    expect(() => foreign.check(watched)).toThrow("scope mismatch");
+  }
+  expect(reads).toEqual([]);
+  expect(() => runtime.admit(watched)).toThrow("owner read");
+  expect(reads).toEqual(["owner"]);
+});
+
+test("an injected shared guest allocator is called with the ledger as this", () => {
+  const receivers: unknown[] = [];
+  const ledger = new SharedMemoryLedger(
+    platform,
+    undefined,
+    undefined,
+    function (this: unknown, input) {
+      receivers.push(this);
+      return new WebAssembly.Memory({
+        initial: input.initialPages,
+        maximum: input.actualMaximumPages,
+        shared: true,
+      });
+    },
+  );
+  setup(ledger);
+  expect(receivers).toHaveLength(1);
+  expect(receivers[0]).toBe(ledger);
+});
+
 test("shape and same-incarnation validation precede constructor, and budget refusal creates no heap", () => {
   const observed: unknown[] = [];
   const ledger = new SharedMemoryLedger(platform, undefined, undefined, (input) => {

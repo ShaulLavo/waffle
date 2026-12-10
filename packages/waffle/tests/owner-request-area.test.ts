@@ -214,8 +214,8 @@ describe("owner request codec", () => {
   });
 
   test("an environment variable named __proto__ survives as an own property", () => {
-    const env: Record<string, string> = { A: "1" };
-    Object.defineProperty(env, "__proto__", { value: "x", enumerable: true });
+    // A computed `__proto__` key defines an own property instead of setting the prototype.
+    const env: Record<string, string> = { A: "1", ["__proto__"]: "x" };
     const decoded = decodeOwnerRequest(encodeOwnerRequest(body({ env })));
     expect(Object.hasOwn(decoded.env, "__proto__")).toBe(true);
     expect(decoded.env["__proto__"]).toBe("x");

@@ -1,6 +1,4 @@
-import { ErrnoName } from "../../core/control/errno-name.ts";
 import {
-  EACCES,
   EADDRINUSE,
   EADDRNOTAVAIL,
   EAFNOSUPPORT,
@@ -9,7 +7,6 @@ import {
   EBADF,
   ECONNREFUSED,
   ECONNRESET,
-  EHOSTUNREACH,
   EINVAL,
   EISCONN,
   ENETUNREACH,
@@ -19,7 +16,6 @@ import {
   ENOTSUP,
   EPIPE,
   EPROTONOSUPPORT,
-  ETIMEDOUT,
 } from "../../core/control/errno.js";
 import { isIpv4MappedAddress, tcpAddress } from "./address.js";
 import { DATAGRAM_BUFFER, DatagramSocket } from "./datagram.js";
@@ -62,7 +58,7 @@ import {
   type SocketKey,
   type SocketSink,
 } from "./namespace.js";
-import type { NetConnect } from "./outbound.js";
+import { netErrorErrno, type NetConnect } from "./outbound.js";
 import { OutboundSocket, type OutboundSink } from "./outbound-socket.js";
 import { AGAIN, type NetError, type PeerAddr } from "./protocol.js";
 import { abstractNameError } from "./unix-paths.js";
@@ -280,23 +276,6 @@ function encodeOptionTimeval(sec: bigint, usec: bigint): Uint8Array {
   return out;
 }
 
-function mapNetErrorCode(code: string | undefined): number {
-  switch (code) {
-    case ErrnoName.EACCES:
-      return EACCES;
-    case "ECONNREFUSED":
-      return ECONNREFUSED;
-    case "ETIMEDOUT":
-      return ETIMEDOUT;
-    case "EHOSTUNREACH":
-      return EHOSTUNREACH;
-    case "ENETUNREACH":
-      return ENETUNREACH;
-    default:
-      return ECONNRESET;
-  }
-}
-
 function mapTcpConnectStatus(status: number): number {
   if (status === BACKLOG_FULL || status === TCP_REFUSED) return ECONNREFUSED;
   if (status === TCP_IN_USE) return EADDRINUSE;
@@ -452,11 +431,22 @@ export class KernelSocketEndpoint {
     if (errno !== 0 && this.soError === 0) this.soError = errno;
   }
 
+  /**
+   * `SO_SNDBUF` bounds only the datagram egress queue. A change that gives it usable room wakes
+   * parked senders and `POLLOUT` waiters; one that adds none (the same size, a smaller one, or a
+   * queue whose records are all taken) wakes nobody, as Linux's `sock_setsockopt` calls
+   * `sk_write_space`, which wakes only when `sock_writeable`.
+   */
   setBufferSize(which: "snd" | "rcv", size: number): void {
     const clamped = clampSockBuf(size);
-    if (which === "snd") this.sndBuf = clamped;
-    else this.rcvBuf = clamped;
-    if (which === "rcv") this.datagram?.limit(clamped);
+    if (which === "rcv") {
+      this.rcvBuf = clamped;
+      this.datagram?.limit(clamped);
+      return;
+    }
+    const previous = this.sndBuf;
+    this.sndBuf = clamped;
+    if (this.datagram?.sendRoomGrew(previous)) this.notifyChange();
   }
 
   setV6Only(enabled: boolean): number {
@@ -743,7 +733,7 @@ export class KernelSocketEndpoint {
       },
       error: (failure: NetError) => {
         if (stale()) return;
-        const errno = mapNetErrorCode(failure.code);
+        const errno = netErrorErrno(failure.code);
         this.setSoError(errno);
         if (this.state === SocketState.Connecting) {
           this.state = this.registration ? SocketState.Bound : SocketState.Unbound;

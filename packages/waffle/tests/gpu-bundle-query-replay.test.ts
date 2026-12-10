@@ -26,7 +26,7 @@ afterEach(() => mock.restore());
 function recording() {
   const target = new RecordingTarget();
   const calls: { receiver: object; member: string; args: unknown[] }[] = [];
-  const encoder: FakeMethods = {};
+  const encoder: FakeMethods & { label?: string } = {};
   const native = {
     encoder,
     bundle: {},
@@ -137,7 +137,7 @@ test("all bundle commands retain exact receivers and finish ownership across bou
       expect(calls.length - before).toBeLessThanOrEqual(1);
     }
     expect(connection.replay.busy).toBe(false);
-    expect<unknown>(Reflect.get(native.encoder, "label")).toBe("renamed");
+    expect(native.encoder.label).toBe("renamed");
     expect(connection.replay.handles.native(h(10), "render_bundle")).toBe(native.bundle);
     expect(
       calls

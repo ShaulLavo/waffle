@@ -56,6 +56,8 @@ export type HostSpawn = (owner: HostOwnerChannel) => Promise<number>;
 /** What the page broker lends the process owner's page half. */
 export interface OwnerRootsHost {
   readonly options: BrowserProcessBrokerOptions;
+  /** Proves the owner Worker's exit through these locks instead of the host's own. */
+  readonly ownerLocks?: LockManager;
   suspended(): boolean;
   /** True once the page registered `pid`. */
   registered(pid: number): boolean;
@@ -221,6 +223,7 @@ export class OwnerRoots {
     const filesystem = options.filesystem;
     this.host = new ProcessOwnerHost({
       ...(options.processOwnerWorker ? { worker: options.processOwnerWorker } : {}),
+      ...(broker.ownerLocks ? { lifetimeLocks: broker.ownerLocks } : {}),
       // A filesystem with an authority lane serves all three; a missing one fails loudly.
       ...(filesystem.openSpawnLane
         ? {

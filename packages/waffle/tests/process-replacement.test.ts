@@ -5,7 +5,11 @@ import {
   swapGlobalWorker,
   useGlobalWorkerRestore,
 } from "./helpers/test-worker.js";
-import { BrowserProcessBroker } from "../browser/process-broker.js";
+import {
+  BrowserProcessBroker,
+  createBrokerWith,
+  type BrokerPumpClock,
+} from "../browser/process-broker.js";
 import { MemoryGroups } from "../group/state.js";
 import {
   GroupOp,
@@ -191,6 +195,8 @@ async function fixture(
     reservations?: ReturnType<typeof testReservations>;
     /** The root's own pipes are charged to its control grant, as a runtime root's are. */
     chargeRootPipes?: boolean;
+    /** Schedules the broker's transport pump; real timers by default. */
+    pumpClock?: BrokerPumpClock;
   } = {},
 ) {
   const workers: FakeWorker[] = [];
@@ -262,83 +268,86 @@ async function fixture(
     }),
   });
   const reservations = options.reservations ?? testReservations();
-  const broker = new BrowserProcessBroker({
-    identities,
-    table,
-    registry,
-    reservations,
-    onError: (error) => diagnostics.push(error),
-    // The real owner Worker, so guest clients on this thread keep the blocking `spawn`.
-    processOwnerWorker: () => {
-      const owner = ownerWorker(realGlobalWorker)();
-      owners.push(owner);
-      return holdableOwner(owner, launches);
-    },
-    filesystem: spawnableFilesystem({
-      connect(identity) {
-        const pair = connectFilesystemIdentity(identity);
-        ports.push(pair.client.port, pair.server.port);
-        return pair.client;
+  const broker = createBrokerWith(
+    {
+      identities,
+      table,
+      registry,
+      reservations,
+      onError: (error) => diagnostics.push(error),
+      // The real owner Worker, so guest clients on this thread keep the blocking `spawn`.
+      processOwnerWorker: () => {
+        const owner = ownerWorker(realGlobalWorker)();
+        owners.push(owner);
+        return holdableOwner(owner, launches);
       },
-      revoke: (identity) => {
-        options.revoke?.(identity);
-        revokeFilesystem(identity);
-      },
-      reap: (identity) => {
-        reaped.push(identity.owner);
-        reapVfsIdentity(identity);
-      },
-      async quiesce(identity) {
-        await options.quiesce?.(identity);
-      },
-      async stageSuccessor(_source, keptFds) {
-        const successor: StagedFixture = {
-          identity: createFilesystemIdentity(),
-          kept: keptFds.slice(),
-          published: 0,
-          rolledBack: 0,
-        };
-        successors.push(successor);
-        const rollback = async () => {
-          successor.rolledBack++;
-          revokeFilesystem(successor.identity);
-        };
-        try {
-          await options.stageSuccessor?.(successor);
-        } catch (error) {
-          await rollback();
-          throw error;
-        }
-        return {
-          identity: successor.identity,
-          kernelFds: Array.from(keptFds, (_fd, index) => 100 + index),
-          publish: () => {
-            successor.published++;
-          },
-          rollback,
-        };
-      },
-    }),
-    launch(context) {
-      if (context.execution?.kind === "host") return context.execution.launch(context);
-      contexts.push(context);
-      const custom = options.launch?.(context);
-      if (custom) return custom;
-      if (options.hostOnly) return { terminate() {} };
-      const handle = broker.launchWorker(context, {
-        worker: "http://localhost/exec-fixture.ts",
-        memoryGroup: shared ? "new" : undefined,
-        request: {
-          module: context.module,
-          args: context.request.argv,
-          env: context.request.env,
-          ...(shared ? { linkPlan: shared.linkPlan } : {}),
+      filesystem: spawnableFilesystem({
+        connect(identity) {
+          const pair = connectFilesystemIdentity(identity);
+          ports.push(pair.client.port, pair.server.port);
+          return pair.client;
         },
-      });
-      const accepted = options.wrap?.(handle) ?? handle;
-      return options.acquired ? options.acquired(context).then(() => accepted) : accepted;
+        revoke: (identity) => {
+          options.revoke?.(identity);
+          revokeFilesystem(identity);
+        },
+        reap: (identity) => {
+          reaped.push(identity.owner);
+          reapVfsIdentity(identity);
+        },
+        async quiesce(identity) {
+          await options.quiesce?.(identity);
+        },
+        async stageSuccessor(_source, keptFds) {
+          const successor: StagedFixture = {
+            identity: createFilesystemIdentity(),
+            kept: keptFds.slice(),
+            published: 0,
+            rolledBack: 0,
+          };
+          successors.push(successor);
+          const rollback = async () => {
+            successor.rolledBack++;
+            revokeFilesystem(successor.identity);
+          };
+          try {
+            await options.stageSuccessor?.(successor);
+          } catch (error) {
+            await rollback();
+            throw error;
+          }
+          return {
+            identity: successor.identity,
+            kernelFds: Array.from(keptFds, (_fd, index) => 100 + index),
+            publish: () => {
+              successor.published++;
+            },
+            rollback,
+          };
+        },
+      }),
+      launch(context) {
+        if (context.execution?.kind === "host") return context.execution.launch(context);
+        contexts.push(context);
+        const custom = options.launch?.(context);
+        if (custom) return custom;
+        if (options.hostOnly) return { terminate() {} };
+        const handle = broker.launchWorker(context, {
+          worker: "http://localhost/exec-fixture.ts",
+          memoryGroup: shared ? "new" : undefined,
+          request: {
+            module: context.module,
+            args: context.request.argv,
+            env: context.request.env,
+            ...(shared ? { linkPlan: shared.linkPlan } : {}),
+          },
+        });
+        const accepted = options.wrap?.(handle) ?? handle;
+        return options.acquired ? options.acquired(context).then(() => accepted) : accepted;
+      },
     },
-  });
+    options.pumpClock ? { pumpClock: options.pumpClock } : {},
+  );
   if (options.unwinds ?? true) unwindOnStop(broker, workers, options.unwindReport);
   const root = createWorkerProcessTransport({ identity: identities.buffer, capacity: 32 });
   const notices: WorkerProcessMessage[] = [];
@@ -1746,15 +1755,27 @@ test("an unclassified shared target is rejected after full module resolution", a
   }
 });
 
+/** The broker's pump on real timers, until `stop()`: no pump that comes due after it runs. */
+class StoppablePumpClock implements BrokerPumpClock {
+  private stopped = false;
+  readonly set = (pump: () => void, delayMs: number): ReturnType<typeof setTimeout> =>
+    setTimeout(() => {
+      if (!this.stopped) pump();
+    }, delayMs);
+  readonly clear = (timer: ReturnType<typeof setTimeout>): void => clearTimeout(timer);
+  stop(): void {
+    this.stopped = true;
+  }
+}
+
 test("a fatal shared outcome during image stop settles without a signal notification or pump", async () => {
   const stopping = deferred();
-  const f = await fixture({ stop: () => stopping.promise });
+  const pumpClock = new StoppablePumpClock();
+  const f = await fixture({ stop: () => stopping.promise, pumpClock });
   const record = f.table.require(f.pid);
   try {
     expect((await f.stage()).result).toBe(0);
-    const timer = Reflect.get(f.broker, "timer") as ReturnType<typeof setTimeout> | null;
-    if (timer) clearTimeout(timer);
-    Reflect.set(f.broker, "timer", null);
+    pumpClock.stop();
     f.workers[0]!.emit({ type: "replaced" });
     await until(() => f.workers[0]!.stops === 1);
     requestSignal(record, 9);

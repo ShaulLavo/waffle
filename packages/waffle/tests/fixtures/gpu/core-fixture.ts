@@ -101,11 +101,14 @@ export function drain(replies: RecordRing): Uint8Array[] {
 /** A fake WebGPU object: its members are methods tests may record, replace or spy on. */
 export type FakeMethods = Record<string, (...args: unknown[]) => unknown>;
 
+/** The fake device's methods, plus the queue and loss promise it holds as data. */
+type FakeDevice = FakeMethods & { readonly queue: FakeMethods; readonly lost: Promise<unknown> };
+
 export class RecordingTarget {
   readonly calls: { receiver: string; member: string; args: readonly unknown[] }[] = [];
   readonly root: FakeMethods;
   readonly adapter: FakeMethods;
-  readonly device: FakeMethods;
+  readonly device: FakeDevice;
   readonly queue: FakeMethods;
   readonly encoder: FakeMethods;
   readonly pass: FakeMethods;
