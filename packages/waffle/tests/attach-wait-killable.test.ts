@@ -88,11 +88,14 @@ function withSiblings(run: (b: KernelLane, ctrl: Int32Array) => void): void {
   }
 }
 
-/** Run `call` with `control` supervising B's lookups, as `Wasi.launch` does while `_start` runs. */
-function supervised<T>(b: KernelLane, control: LockWaitControl, call: () => T): T {
+/**
+ * B's first use of the shared descriptor, with `control` supervising its lookups as `Wasi.launch`
+ * does while `_start` runs: the call's errno.
+ */
+function supervisedFdstat(b: KernelLane, control: LockWaitControl): number {
   b.wasi.descriptors.superviseKernelWaits(control);
   try {
-    return call();
+    return b.call("fd_fdstat_get", SHARED_FD, FDSTAT_OUT);
   } finally {
     b.wasi.descriptors.superviseKernelWaits(undefined);
   }
@@ -104,19 +107,15 @@ test("a caught signal leaves the attach wait running, and stays pending for afte
     let polls = 0;
     let probes = 0;
     try {
-      const errno = supervised(
-        b,
-        {
-          checkFatal() {
-            if (++polls === ACT_AT_POLL) ack.land();
-          },
-          interruptPending: () => {
-            probes++;
-            return true;
-          },
+      const errno = supervisedFdstat(b, {
+        checkFatal() {
+          if (++polls === ACT_AT_POLL) ack.land();
         },
-        () => b.call("fd_fdstat_get", SHARED_FD, FDSTAT_OUT),
-      );
+        interruptPending: () => {
+          probes++;
+          return true;
+        },
+      });
       expect(errno).toBe(0);
       expect(polls).toBe(ACT_AT_POLL);
       // Nothing claimed the signal: the guest's next interruption point dispatches it.
@@ -138,9 +137,7 @@ test("a fatal signal unwinds the attach wait", () => {
           if (++polls === ACT_AT_POLL) throw killed;
         },
       };
-      expect(() =>
-        supervised(b, control, () => b.call("fd_fdstat_get", SHARED_FD, FDSTAT_OUT)),
-      ).toThrow(killed);
+      expect(() => supervisedFdstat(b, control)).toThrow(killed);
       expect(polls).toBe(ACT_AT_POLL);
     } finally {
       ack.dispose();
@@ -154,21 +151,17 @@ test("a job stop parks the attach wait, which goes on after the continue", () =>
     let stopped = true;
     let parks = 0;
     try {
-      const errno = supervised(
-        b,
-        {
-          checkFatal() {},
-          isJobStopped: () => stopped,
-          parkIfJobStopped() {
-            parks++;
-            // The continue arrives while the lane is parked, and the kernel acknowledges meanwhile.
-            stopped = false;
-            ack.land();
-          },
-          interruptPending: () => true,
+      const errno = supervisedFdstat(b, {
+        checkFatal() {},
+        isJobStopped: () => stopped,
+        parkIfJobStopped() {
+          parks++;
+          // The continue arrives while the lane is parked, and the kernel acknowledges meanwhile.
+          stopped = false;
+          ack.land();
         },
-        () => b.call("fd_fdstat_get", SHARED_FD, FDSTAT_OUT),
-      );
+        interruptPending: () => true,
+      });
       expect(errno).toBe(0);
       expect(parks).toBe(1);
     } finally {
