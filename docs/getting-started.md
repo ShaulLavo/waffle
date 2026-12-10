@@ -47,6 +47,26 @@ The default filesystem lives in memory and resets on reload. Pass `filesystem: {
 
 For `Bun.build`, `esbuild`, or production hosting, see [Bundlers and production headers](guides/bundlers.md) for explicit `@waffle-os/runtime/workers/*` entries and cross-origin isolation headers.
 
+## Run on Node
+
+Node runs the same filesystem, process owner and guest Workers on `worker_threads`. Pass `nodeWorkers()` from `@waffle-os/runtime/adapter/node` as the runtime's Worker sources and use memory storage:
+
+```ts
+import { createRuntime } from "@waffle-os/runtime";
+import { nodeWorkers } from "@waffle-os/runtime/adapter/node";
+
+const workers = nodeWorkers();
+const runtime = createRuntime({ filesystem: { storage: "memory" }, workers });
+try {
+  await runtime.filesystem.writeFile("/hello.txt", "hello from node\n");
+} finally {
+  await runtime.dispose();
+  await workers.exited();
+}
+```
+
+Each `nodeWorkers()` call owns its threads, and `exited()` settles once all of them have ended. Node 26 is the tested version.
+
 ## Next steps
 
 - [Run an installed Wasm command](guides/run-an-installed-command.md): stream stdin and stdout, send signals, and set deadlines.

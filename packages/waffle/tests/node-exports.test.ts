@@ -15,15 +15,27 @@ test(
       exports: Record<string, Record<string, string>>;
     };
     const entries = Object.entries(metadata.exports);
-    const nodeEntries = entries.filter(([, target]) => typeof target.node === "string");
-    const browserOnly = entries
-      .filter(([, target]) => target.node === undefined)
-      .map(([key]) => key);
-    expect(browserOnly).toEqual([
+    // Worker entries are started in a Worker thread (adapter/node-workers.ts), never imported.
+    const workerEntries = entries.filter(
+      ([key, target]) => key.startsWith("./workers/") && typeof target.node === "string",
+    );
+    expect(workerEntries.map(([key]) => key)).toEqual([
       "./workers/fs",
       "./workers/preview1",
       "./workers/notification",
       "./workers/process-owner",
+    ]);
+    for (const [, target] of workerEntries) {
+      expect(target.node).toMatch(/^\.\/dist\/browser\/[a-z0-9-]+-worker\.js$/);
+      expect(existsSync(resolve(root, target.node!))).toBe(true);
+    }
+    const nodeEntries = entries.filter(
+      ([key, target]) => typeof target.node === "string" && !key.startsWith("./workers/"),
+    );
+    const browserOnly = entries
+      .filter(([, target]) => target.node === undefined)
+      .map(([key]) => key);
+    expect(browserOnly).toEqual([
       "./workers/gpu",
       "./testing/page-runner",
       "./testing/page-runner/page",
