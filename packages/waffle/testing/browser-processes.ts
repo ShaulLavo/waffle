@@ -5,6 +5,14 @@ import { ESRCH, ProcessHandle } from "./pidfd.js";
 
 const TAG = "WAFFLE_BROWSER_PROCESS";
 const SWITCH = "--waffle-browser-process";
+/**
+ * A session bus address that fails at once: a path under `/dev/null` can never be a socket.
+ * Headless Gecko and WebKitGTK still make blocking calls to the desktop session at startup
+ * (portal registration, GVfs mount listing), each with D-Bus's 25-second reply timeout, so a busy
+ * or activating desktop service stalled a launch for that long. A test browser has no use for the
+ * session, and without a bus those libraries fall back to local defaults.
+ */
+export const NO_SESSION_BUS = "unix:path=/dev/null/no-session-bus";
 /** How long `describeProcesses` waits for `ps` before abandoning it. */
 const DESCRIBE_MS = 2000;
 
@@ -395,9 +403,16 @@ export class LaunchedBrowserProcesses implements BrowserProcessTree {
   get recorded(): boolean {
     return this.#leaders.length > 0;
   }
-  /** Adds the tag to `options`; Chromium also gets it as a switch it ignores. */
+  /**
+   * Adds the tag to `options`, and Chromium also gets it as a switch it ignores. The browser is
+   * also cut off from the host's session bus.
+   */
   options<O extends object>(engine: Engine, options: O & Taggable): O & Taggable {
-    const env = { ...(options.env ?? process.env), [TAG]: this.tag };
+    const env = {
+      ...(options.env ?? process.env),
+      [TAG]: this.tag,
+      DBUS_SESSION_BUS_ADDRESS: NO_SESSION_BUS,
+    };
     if (engine !== "chromium") return { ...options, env };
     const args = (options.args ?? []).concat(`${SWITCH}=${this.tag}`);
     return { ...options, env, args };

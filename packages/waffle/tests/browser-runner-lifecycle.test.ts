@@ -5,6 +5,7 @@ import * as fsPromises from "node:fs/promises";
 import { mkdir, mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
+import { NO_SESSION_BUS } from "../testing/browser-processes.ts";
 import { engines, BrowserRunnerLifecycle } from "../testing/browser-runner-lifecycle.ts";
 import { browserLaunchTimeoutMs } from "../testing/browser-timeouts.ts";
 import type { BrowserResourceOwner } from "../testing/process-recycling-browser-runner-control.ts";
@@ -188,7 +189,8 @@ for (const engine of ["chromium", "firefox", "webkit"] as const) {
           downloadsPath: lifecycle.scratch,
           tracesDir: lifecycle.scratch,
         };
-        // Each launch carries its own process tag, so teardown can find the browser's processes.
+        // Each launch carries its own process tag, so teardown can find the browser's processes,
+        // and no session bus.
         const tag = launch.mock.calls[0]?.[1]?.env?.WAFFLE_BROWSER_PROCESS;
         expect(tag).toMatch(/^[0-9a-f-]{36}$/);
         const tagSwitch = engine === "chromium" ? [`--waffle-browser-process=${tag}`] : [];
@@ -197,7 +199,11 @@ for (const engine of ["chromium", "firefox", "webkit"] as const) {
           "/work/tmp/exact-profile",
           {
             ...options,
-            env: { ...process.env, WAFFLE_BROWSER_PROCESS: tag },
+            env: {
+              ...process.env,
+              WAFFLE_BROWSER_PROCESS: tag,
+              DBUS_SESSION_BUS_ADDRESS: NO_SESSION_BUS,
+            },
             ...(expectedArgs.length ? { args: expectedArgs } : {}),
           },
         ]);
