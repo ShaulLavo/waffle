@@ -562,7 +562,9 @@ applies its explicit `cwd` and descriptor bindings.
   `rightsInheriting` capped by the authorizing root's `rightsInheriting`. Staged `open` actions
   resolve through the same ordinary guest open namespace as `path_open` (`/dev/null`,
   `/dev/stdin`, `/dev/stdout`, `/dev/stderr`, `/dev/fd/N`, `/proc/self/fd/N`, and the synthetic
-  `/etc` files) against the staged descriptor table and root rights cap. Empty pathnames
+  `/etc` files) against the staged descriptor table and root rights cap, and answer as
+  `path_open` does: `O_CREAT` on a descriptor name opens it, `O_EXCL` finds it (`-EEXIST`), and
+  `O_CREAT` of a name ending in `/` is `-EISDIR` once its parents resolve. Empty pathnames
   in `open` or `chdir` fail with `-ENOENT` at action execution time. Leaving a named preopen
   behind an empty slot `>= 3` returns `-EINVAL`.
 - `searchPath`: optional colon-delimited `PATH` string (rejected on `exec` and rejected with

@@ -967,7 +967,6 @@ function unfollowedLinkError(oflags: number): number {
 }
 
 /** The error for opening what the lookup found (or did not find), if the open cannot proceed. */
-
 function refusedOpen(
   path: ResolvedPath,
   stat: FileStat | undefined,

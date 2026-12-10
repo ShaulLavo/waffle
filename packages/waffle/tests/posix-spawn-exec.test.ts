@@ -3,9 +3,16 @@ import {
   createEngineExecutableRegistry,
   createMockVfsExecutableRegistry,
 } from "./fixtures/vfs-executable-registry.js";
+import {
+  matrixExpected,
+  matrixLine,
+  matrixRows,
+  MatrixSet,
+} from "./fixtures/staged-open-matrix.js";
 import { ExecStaging } from "../browser/process-broker/exec-staging.js";
 import { createRuntimeTerminalCodec } from "../browser/runtime-terminals.js";
-import { EACCES, EINVAL, EIO, ELOOP, ENOTCAPABLE, ENOTDIR } from "../core/control/errno.js";
+import { EACCES, EIO, ENOTCAPABLE } from "../core/control/errno.js";
+import { wasiErrnoName } from "../core/control/errno-names.js";
 import { DescriptorTable, OpenDescription, type Stream } from "../core/descriptors.js";
 import { FDFLAG_NONBLOCK } from "../core/fd-flags.js";
 import { RUNTIME_FD_BASE } from "../core/fd-numbering.js";
@@ -112,7 +119,7 @@ import {
 } from "../vfs/transport/lane-layout.js";
 import { LaneSupervisor, VfsGuestClient, VfsKernelDispatcher } from "../vfs/transport/index.js";
 import { encodeSlotDescription } from "../vfs/transport/slot-description.js";
-import { ROOT_CALLER, type CallerContext } from "../vfs/types.js";
+import { ROOT_CALLER, type CallerContext, type OpenOptions } from "../vfs/types.js";
 import { SpawnHost } from "../vfs/worker/spawn-host.js";
 import { VfsWasiFileSystem } from "../vfs/wasi/adapter.js";
 import { FilesystemError } from "../core/filesystem.js";
@@ -2683,43 +2690,56 @@ describe("S1c Round 2 review coverage (exact cwd, long reply rollback, preopen c
     }
   });
 
-  test("a staged open with O_NOFOLLOW finds a final link as path_open does", async () => {
-    // On Linux a spawn open action is a plain open() in the child, so descriptor names and real
-    // links answer as they do for path_open: ENOTDIR with O_DIRECTORY, ELOOP otherwise, and a
-    // trailing slash follows the link. O_CREAT | O_DIRECTORY is EINVAL before any lookup.
+  test("staged opens of final links and descriptor names answer as Linux's open does", async () => {
+    // A spawn open action is a plain open() in the child on Linux, so it answers as path_open
+    // does; wasi-fifo-paths.test.ts holds path_open to the same native lines.
     const h = await createExactOwnerHarness({});
     try {
       const rootKfd = await h.parentVfs.open("/", { access: "read", directory: true });
       await h.parentVfs.mkdir("/dir", 0o755);
+      const fileKfd = await h.parentVfs.open("/file", { access: "readwrite", create: true });
+      await h.parentVfs.writev(fileKfd, [new TextEncoder().encode("hello")]);
       await h.parentVfs.symlink("dir", "/dirlink");
-      const spawnOpen = (path: string, directory: boolean, create = false) =>
+      await h.parentVfs.symlink("file", "/filelink");
+      await h.parentVfs.symlink("missing", "/dangling");
+      const options: Record<MatrixSet, OpenOptions> = {
+        [MatrixSet.RDONLY]: { access: "read" },
+        [MatrixSet.DIRECTORY]: { access: "read", directory: true },
+        [MatrixSet.WRONLY]: { access: "write" },
+        [MatrixSet.WR_CREAT]: { access: "write", create: true },
+        [MatrixSet.WR_CREAT_EXCL]: { access: "write", create: true, exclusive: true },
+        [MatrixSet.WR_TRUNC]: { access: "write", truncate: true },
+        [MatrixSet.CREAT_DIRECTORY]: { access: "read", create: true, directory: true },
+      };
+      const spawnOpen = (path: string, options: OpenOptions) =>
         h.submitSpawn(
           exactRootSpawnRequest(rootKfd, {
-            stageActions: [
+            bindings: [
               {
-                kind: "open",
-                targetFd: 5,
-                path,
-                options: {
-                  access: "read",
-                  noFollow: true,
-                  ...(directory ? { directory } : {}),
-                  ...(create ? { create } : {}),
-                },
-                cloexec: false,
-                nonBlock: false,
+                fd: 3,
+                reference: 0,
+                rightsBase: RIGHTS_ALL,
+                rightsInheriting: RIGHTS_ALL,
+                preopen: "/",
               },
+              { fd: 4, reference: 1, rightsBase: RIGHTS_ALL, rightsInheriting: 0n },
+            ],
+            resources: [
+              { kind: "vfs", resource: "directory", kernelFd: rootKfd },
+              { kind: "vfs", resource: "file", kernelFd: fileKfd },
+            ],
+            stageActions: [
+              { kind: "open", targetFd: 5, path, options, cloexec: false, nonBlock: false },
             ],
           }),
         );
-      for (const path of ["/dev/fd/3", "/proc/self/fd/3", "/dirlink"]) {
-        expect([path, await spawnOpen(path, false)]).toEqual([path, -ELOOP]);
-        expect([path, await spawnOpen(path, true)]).toEqual([path, -ENOTDIR]);
-        const followed = await spawnOpen(`${path}/`, true);
-        expect([path, followed > 0]).toEqual([path, true]);
-        expect([path, await spawnOpen(path, true, true)]).toEqual([path, -EINVAL]);
-        expect([path, await spawnOpen(`${path}/`, true, true)]).toEqual([path, -EINVAL]);
+      const lines: string[] = [];
+      for (const row of matrixRows()) {
+        const result = await spawnOpen(row.path, { ...options[row.set], noFollow: !row.follow });
+        const outcome = result > 0 ? "ok" : (wasiErrnoName(-result) ?? String(result));
+        lines.push(matrixLine(row, outcome));
       }
+      expect(lines).toEqual(matrixExpected());
     } finally {
       await h.dispose();
     }

@@ -14,6 +14,7 @@ import {
   EROFS,
   SUCCESS,
 } from "../core/control/errno.js";
+import { wasiErrnoName } from "../core/control/errno-names.js";
 import { NodeKinds } from "../core/node-kinds.js";
 import { RIGHT_FD_READ, RIGHT_FD_WRITE } from "../core/rights.js";
 import { Wasi } from "../core/wasi.js";
@@ -29,6 +30,12 @@ import { installLibcProfile } from "../core/wasi/libc-profile.js";
 import { Errno } from "../vfs/errno.js";
 import { FtruncateFlagBit, VfsOpcode } from "../vfs/transport/lane-layout.js";
 import { guestFunction, guestModule } from "./fixtures/publication-wasm.js";
+import {
+  matrixExpected,
+  matrixLine,
+  matrixRows,
+  MatrixSet,
+} from "./fixtures/staged-open-matrix.js";
 import { TestVfs } from "./vfs-test-fs.js";
 
 // Preview 1 calls on FIFOs and on names a create call makes. A call that creates its final
@@ -105,6 +112,7 @@ function guest(options?: ConstructorParameters<typeof TestVfs>[0]) {
     ["loop", "loop"],
     ["missing/x", "deep"],
     ["dir", "dirlink"],
+    ["file", "filelink"],
   ] as const;
   for (const [target, name] of links) {
     expect(call("path_symlink", OTHER, put(target, OTHER), ROOT, PATH, put(name))).toBe(SUCCESS);
@@ -388,6 +396,28 @@ test("a no-follow open of a stdio or descriptor name finds a symbolic link, as o
   expect(g.open("dev/null", 0, RIGHT_FD_WRITE, NOFOLLOW)).toBe(SUCCESS);
   expect(g.open("dev/fd/99", 0, RIGHT_FD_WRITE, NOFOLLOW)).toBe(ENOENT);
   expect(g.fs.readFile("/data")?.length).toBe(5);
+});
+
+test("path_open of final links and descriptor names answers as Linux's open does", () => {
+  // posix-spawn-exec.test.ts holds spawn open actions to the same native lines.
+  const g = guest();
+  expect(g.open("file", 0, RIGHT_FD_READ | RIGHT_FD_WRITE)).toBe(SUCCESS);
+  expect(g.opened()).toBe(4);
+  const oflags: Record<MatrixSet, number> = {
+    [MatrixSet.RDONLY]: 0,
+    [MatrixSet.DIRECTORY]: O_DIRECTORY,
+    [MatrixSet.WRONLY]: O_WRITE,
+    [MatrixSet.WR_CREAT]: O_WRITE | O_CREAT,
+    [MatrixSet.WR_CREAT_EXCL]: O_WRITE | O_CREAT | O_EXCL,
+    [MatrixSet.WR_TRUNC]: O_WRITE | O_TRUNC,
+    [MatrixSet.CREAT_DIRECTORY]: O_CREAT | O_DIRECTORY,
+  };
+  const lines = matrixRows().map((row) => {
+    const name = row.path.replace(/^\//, "");
+    const errno = g.openMode(name, oflags[row.set], row.follow ? FOLLOW : NOFOLLOW);
+    return matrixLine(row, errno === SUCCESS ? "ok" : (wasiErrnoName(errno) ?? String(errno)));
+  });
+  expect(lines).toEqual(matrixExpected());
 });
 
 test("an O_CREAT open of a stdio or descriptor name opens what it names", () => {
