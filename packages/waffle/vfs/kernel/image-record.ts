@@ -91,8 +91,22 @@ export function writeImageFrame(image: ImageRecord, out: Uint8Array, offset: num
 }
 
 /**
- * Read an image frame at `offset` in `bytes`. A frame whose lengths overrun the payload or the
- * record limits, or whose `comm` holds a NUL, is refused before anything changes.
+ * Refuse an image the kernel would not keep: a `comm` longer than `COMM_BYTES` or holding a NUL,
+ * which a process name cannot hold, or a `cmdline` past `CMDLINE_RECORD_BYTES`. The context
+ * table checks every image a record takes, whichever request brought it.
+ */
+export function checkImage(image: ImageRecord): void {
+  if (
+    image.comm.byteLength > COMM_BYTES ||
+    image.comm.includes(0) ||
+    image.cmdline.byteLength > CMDLINE_RECORD_BYTES
+  )
+    throw new VfsErrnoError(Errno.EINVAL, "Malformed image");
+}
+
+/**
+ * Read an image frame at `offset` in `bytes`. A frame whose lengths overrun the payload is
+ * refused; the context table checks the image it holds.
  */
 export function readImageFrame(
   bytes: Uint8Array,
@@ -103,11 +117,10 @@ export function readImageFrame(
   const commBytes = bytes[offset]!;
   const cmdlineAt = offset + COMM_LENGTH_BYTES + commBytes;
   const cmdlineStart = cmdlineAt + CMDLINE_LENGTH_BYTES;
-  if (commBytes > COMM_BYTES || cmdlineStart > bytes.byteLength) throw malformed();
+  if (cmdlineStart > bytes.byteLength) throw malformed();
   const cmdlineBytes = new DataView(bytes.buffer, bytes.byteOffset).getUint32(cmdlineAt, true);
   const end = cmdlineStart + cmdlineBytes;
-  if (cmdlineBytes > CMDLINE_RECORD_BYTES || end > bytes.byteLength) throw malformed();
+  if (end > bytes.byteLength) throw malformed();
   const comm = bytes.slice(offset + COMM_LENGTH_BYTES, cmdlineAt);
-  if (comm.includes(0)) throw malformed();
   return { image: { comm, cmdline: bytes.slice(cmdlineStart, end) }, offset: end };
 }

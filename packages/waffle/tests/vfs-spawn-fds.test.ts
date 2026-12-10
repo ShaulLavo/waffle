@@ -811,6 +811,35 @@ test("an image frame that overruns its limits or names a NUL is refused before a
   }
 });
 
+test("a page attach that would create a record with a malformed image is refused, its lane released", async () => {
+  const k = await kernel();
+  const task = { taskPid: CHILD };
+  const attach = (image: { comm: Uint8Array; cmdline: Uint8Array }) =>
+    k.call({
+      type: "attachSpawnedLane",
+      ...lane(40),
+      context: CHILD,
+      mode: "create",
+      sourceContext: PARENT,
+      parentCaller: CALLER,
+      task,
+      image,
+    });
+  // The same limits the kernel lane's frame obeys: one answer for every path that creates a record.
+  const malformed = [
+    { comm: new Uint8Array(COMM_BYTES + 1).fill(0x61), cmdline: new Uint8Array(0) },
+    { comm: new Uint8Array([0x61, 0, 0x62]), cmdline: new Uint8Array(0) },
+    { comm: new Uint8Array([0x61]), cmdline: new Uint8Array(CMDLINE_RECORD_BYTES + 1) },
+  ];
+  for (const image of malformed) {
+    expect(errno(await attach(image))).toBe(Errno.EINVAL);
+    expect(k.table.getProcess(CHILD)).toBeUndefined();
+  }
+  const image = { comm: new Uint8Array([0x61]), cmdline: new Uint8Array([0x61, 0]) };
+  expect((await attach(image)).ok).toBe(true);
+  expect(k.table.requireProcess(CHILD).image?.comm).toEqual(image.comm);
+});
+
 test("an authority lane admits and clones fds even when all guest lane slots are full", async () => {
   const k = await kernel();
   const fd = await k.open("/full-table");

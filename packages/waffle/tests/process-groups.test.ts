@@ -727,11 +727,8 @@ describe("Addendum C R1 #1 interleavings during SPAWN_FDS", () => {
     const exitedContextKeys: number[] = [];
     const kernel: FakeKernel = {
       async spawnFds(_parentPid, _childPid, fds) {
-        // Every spawn stages its context; only the spawn under test carries descriptors.
-        if (fds.length > 0) {
-          parked.resolve();
-          await release.promise;
-        }
+        parked.resolve();
+        await release.promise;
         return Array.from(fds);
       },
       async exitProcess(pid) {
@@ -779,11 +776,8 @@ describe("Addendum C R1 #1 interleavings during SPAWN_FDS", () => {
     const release = Promise.withResolvers<void>();
     const kernel: FakeKernel = {
       async spawnFds(_parentPid, _childPid, fds) {
-        // Every spawn stages its context; only the spawn under test carries descriptors.
-        if (fds.length > 0) {
-          parked.resolve();
-          await release.promise;
-        }
+        parked.resolve();
+        await release.promise;
         return Array.from(fds);
       },
       async exitProcess() {},

@@ -152,6 +152,7 @@ export class SpawnHost {
   ): Promise<number> {
     const { processTable, dispatcher } = this.kernel;
     const { context } = req;
+    processTable.admitImage(req.image);
     const caller: CallerContext = { ...(req.caller ?? ROOT_CALLER), contextKey: context };
     const existing = processTable.getProcess(context);
     const created = !existing;

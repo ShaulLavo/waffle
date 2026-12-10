@@ -159,10 +159,11 @@ export class LaneKernel {
   private ctrl: Int32Array | undefined;
   private payloadBytes: Uint8Array | undefined;
   /**
-   * Where a call encodes its payload before `writeFrame` copies it into the lane. Calls run one
-   * at a time and nothing keeps a view of it past its call, so one buffer serves every call.
+   * Where a call encodes its payload before `writeFrame` copies it into the lane, made on the
+   * first call that sends one. Calls run one at a time and nothing keeps a view of it past its
+   * call, so one buffer serves every call.
    */
-  private readonly scratch = new Uint8ArrayConstructor(LANE_PAYLOAD_BYTES);
+  private scratch: Uint8Array | undefined;
   private tail: Promise<void> = PromiseConstructor.resolve();
   private incarnation = 0;
   private lost = false;
@@ -208,7 +209,7 @@ export class LaneKernel {
     return this.turn(async () => {
       const { flags, wireWords } = encodeSpawnFds(fds, expectedIncarnations, targets);
       const framed =
-        image === undefined ? undefined : spawnFdsPayload(image, wireWords, this.scratch);
+        image === undefined ? undefined : spawnFdsPayload(image, wireWords, this.payloadScratch());
       const reply = await this.call(AuthorityOpcode.SPAWN_FDS, {
         flags: framed === undefined ? flags : flags | SpawnFdsFlagBit.WITH_IMAGE,
         arg0: BigInt(sourceContext),
@@ -254,7 +255,7 @@ export class LaneKernel {
         expectedGrants.length > 0 ||
         options.image !== undefined
       ) {
-        const scratch = this.scratch;
+        const scratch = this.payloadScratch();
         const written = encodeStageContextPayload(actions, preopens, scratch, {
           ...(hasSelectedFds ? { sourceFds: selectedFds } : {}),
           ...(hasGuestFds ? { guestFds: options.guestFds } : {}),
@@ -385,6 +386,7 @@ export class LaneKernel {
     }
     this.ctrl = undefined;
     this.payloadBytes = undefined;
+    this.scratch = undefined;
     this.sequence = undefined;
     this.resolveStop();
     return this.tail;
@@ -398,6 +400,10 @@ export class LaneKernel {
       () => {},
     );
     return run;
+  }
+
+  private payloadScratch(): Uint8Array {
+    return (this.scratch ??= new Uint8ArrayConstructor(LANE_PAYLOAD_BYTES));
   }
 
   private isLost(): boolean {

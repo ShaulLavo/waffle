@@ -78,16 +78,18 @@ test("between registration and resolution /proc shows the requested image and no
     parent.pid,
     guestRequest({ executable, argv: [executable, "--x"] }),
   );
-  // Registration lists the child while its admission still waits on the program.
+  // Until the page attaches the child, /proc shows its parent; the attach then shows the child's
+  // own record while its admission still waits on the program.
+  const cmdline = `${executable}\0--x\0`;
   const deadline = performance.now() + 10_000;
-  let listed = await procPids(observer.lane);
-  while (!listed.includes(String(pid)) && performance.now() < deadline)
-    listed = await procPids(observer.lane);
-  expect(listed).toContain(String(pid));
+  let shown = await procText(observer.lane, `/proc/${pid}/cmdline`);
+  while (shown !== cmdline && performance.now() < deadline)
+    shown = await procText(observer.lane, `/proc/${pid}/cmdline`);
+  expect(shown).toBe(cmdline);
+  expect(await procPids(observer.lane)).toContain(String(pid));
   await expect(observer.lane.readlink(`/proc/${pid}/exe`)).rejects.toMatchObject({
     errno: Errno.ENOENT,
   });
-  expect(await procText(observer.lane, `/proc/${pid}/cmdline`)).toBe(`${executable}\0--x\0`);
   expect(await procText(observer.lane, `/proc/${pid}/status`)).toContain(
     "Name:\ta-window-progra\n",
   );
