@@ -60,7 +60,7 @@ Sizes measured on 2026-12-02 and timings on 2026-11-29 (Bun 1.4.4, Linux x64):
 
 | Browser / platform                 | Status                            | Notes                                                                                                                       |
 | ---------------------------------- | --------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
-| Chromium (Playwright, Linux)       | Tested in CI                      | Storage, process recycling, watches, network; `site/scripts/smoke.ts` runs locally on site changes                          |
+| Chromium (Playwright, Linux)       | Tested in CI                      | Storage, process recycling, watches, network; `site/scripts/smoke.ts` runs in CI on site changes                            |
 | Firefox (Playwright, Linux)        | Tested in CI                      | Browser runtime matrix including `MessageChannel`-safe spawn path; `site/scripts/smoke.ts` runs locally on site changes     |
 | WebKit (Playwright, Linux)         | Tested in CI                      | Browser runtime matrix; Vite plugin disables split workers for WebKit; `site/scripts/smoke.ts` runs locally on site changes |
 | Desktop Safari 26.4 (macOS)        | Tested via separate native runner | 9-case WASI threads fixture runner ([threads-runtime-runner.md](threads-runtime-runner.md))                                 |

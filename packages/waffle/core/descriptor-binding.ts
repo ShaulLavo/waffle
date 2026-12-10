@@ -1,6 +1,11 @@
 import { descriptor, ErrorConstructor, objectHasOwn } from "../proc/intrinsics/core.ts";
 import { SlotKind } from "./slot-kind.js";
-import { FilesystemError, type FileHandle, type SlotGrantView } from "./filesystem.js";
+import {
+  FilesystemError,
+  type FileHandle,
+  type KernelEndpoint,
+  type SlotGrantView,
+} from "./filesystem.js";
 import { EMFILE, ENFILE } from "./control/errno.js";
 import { NodeKinds } from "./node-kinds.js";
 import type { Descriptor, OpenDescription, Resource, Stream } from "./descriptors.js";
@@ -82,6 +87,16 @@ export function isPipeEnd(resource: Resource, secondary: boolean): boolean {
   if (!isStream(resource)) return false;
   const endpoint = resource.kernelEndpoint;
   return endpoint?.slotKind === SlotKind.PIPE && endpoint.secondary === secondary;
+}
+/** The kernel endpoints of a pipe's two ends, read end first, when both are pipe-end streams. */
+export function pipeKernelEndpoints(
+  read: Resource,
+  write: Resource,
+): readonly [KernelEndpoint, KernelEndpoint] | undefined {
+  if (!isStream(read) || !isStream(write)) return undefined;
+  const readEnd = read.kernelEndpoint;
+  const writeEnd = write.kernelEndpoint;
+  return readEnd && writeEnd ? [readEnd, writeEnd] : undefined;
 }
 /**
  * The error a refused kernel bind throws. A full kernel table reads as a full descriptor table,

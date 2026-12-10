@@ -224,6 +224,7 @@ test("CLOSE_MANY closes every other slot when one close fails, then reports that
   let finished = false;
   const host = {
     processTable: { requireProcess: () => ({ fds }) },
+    getPayloadView: () => new Uint8Array(slots.length),
     finishOk: () => {
       finished = true;
     },

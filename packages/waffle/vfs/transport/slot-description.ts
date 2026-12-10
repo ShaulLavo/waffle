@@ -1,4 +1,4 @@
-import type { WasiGrantRequest } from "../../core/filesystem.js";
+import type { PipeRing, WasiGrantRequest } from "../../core/filesystem.js";
 import { decodePathBytes, encodePathBytes } from "../../core/path-bytes.js";
 import { Errno, VfsErrnoError, type ErrnoCode } from "../errno.js";
 import type { SlotGrant } from "../kernel/grant.js";
@@ -15,12 +15,16 @@ import {
   type GuestOpenOptions,
 } from "./guest-client-encoding.js";
 import {
+  CLOSE_ENTRY_HELD,
+  CloseFlag,
   Dup2Flag,
   EndpointInstallFlag,
   NarrowGrantFlag,
   OpenFlagBit,
+  ReplyFlagBit,
   VfsOpcode,
 } from "./lane-layout.js";
+import { encodePipeRings } from "./pipe-ring-wire.js";
 
 /**
  * Fixed head of a slot description, the payload of `DESCRIBE_SLOT`, `NARROW_GRANT`, `DUP` and
@@ -47,6 +51,7 @@ const DescriptionFlag = {
   DATAGRAM: 8,
   DIRECTORY: 16,
   APPEND: 32,
+  DIRECTORY_WAKE: 64,
 } as const;
 
 /**
@@ -79,6 +84,7 @@ export function encodeSlotDescription(description: SlotDescription, dst: Uint8Ar
   if (description.datagram) flags |= DescriptionFlag.DATAGRAM;
   if (description.directory) flags |= DescriptionFlag.DIRECTORY;
   if (description.append) flags |= DescriptionFlag.APPEND;
+  if (description.directoryWake) flags |= DescriptionFlag.DIRECTORY_WAKE;
   view.setUint32(DescriptionLayout.FLAGS, flags, true);
   view.setUint32(DescriptionLayout.ACCESS, description.access, true);
   view.setInt32(DescriptionLayout.GENERATION, description.generation, true);
@@ -115,6 +121,7 @@ function decodeSlotDescription(fd: number, payload: Uint8Array): SlotDescription
     relay: (flags & DescriptionFlag.RELAY) !== 0,
     directory: (flags & DescriptionFlag.DIRECTORY) !== 0,
     append: (flags & DescriptionFlag.APPEND) !== 0,
+    directoryWake: (flags & DescriptionFlag.DIRECTORY_WAKE) !== 0,
   };
 }
 
@@ -300,20 +307,30 @@ export interface Dup2SlotOptions {
   readonly move?: boolean;
   readonly expectedSrcIncarnation?: number;
   readonly expectedDestIncarnation?: number;
+  /** The lane holds the ring of the pipe end at `newFd` (`Dup2Flag.REPLACED_HELD`). */
+  readonly replacedHeld?: boolean;
+}
+
+/** A replacing `DUP2`'s new slot, and whether the lane releases the replaced end's ring now. */
+export interface Dup2SlotResult {
+  readonly description: SlotDescription;
+  readonly releaseReplaced: boolean;
 }
 
 /**
  * Replace slot `newFd` with a duplicate of slot `oldFd` (or move it there) and return the new
- * slot's exact description, which the kernel's reply carries.
+ * slot's exact description, which the kernel's reply carries, with the kernel's verdict on the
+ * replaced end's ring.
  */
 export function dup2Slot(
   client: VfsGuestClient,
   oldFd: number,
   newFd: number,
   options: Dup2SlotOptions,
-): SlotDescription {
+): Dup2SlotResult {
   let flags = options.cloexec ? OpenFlagBit.CLOEXEC : 0;
   if (options.move) flags |= Dup2Flag.MOVE;
+  if (options.replacedHeld) flags |= Dup2Flag.REPLACED_HELD;
   const reply = client.invokeSync(
     VfsOpcode.DUP2,
     flags,
@@ -322,7 +339,10 @@ export function dup2Slot(
     (BigInt((options.expectedSrcIncarnation ?? 0) >>> 0) << 32n) |
       BigInt((options.expectedDestIncarnation ?? 0) >>> 0),
   );
-  return decodeSlotReply(newFd, reply);
+  return {
+    description: decodeSlotReply(newFd, reply),
+    releaseReplaced: (reply.replyFlags & ReplyFlagBit.RELEASE_HERE) !== 0,
+  };
 }
 
 /**
@@ -361,6 +381,8 @@ export interface EndpointInstallRequest {
   readonly grant: WasiGrantRequest;
   /** Install at this fd, replacing any slot there, instead of the lowest free one. */
   readonly targetFd?: number;
+  /** A pipe end's ring, which the kernel then holds for the lane (`relay` in the reply). */
+  readonly ring?: PipeRing;
 }
 
 /** Install a pipe-end, terminal or device slot and describe it. */
@@ -382,6 +404,7 @@ export function installEndpointSlot(
     arg0,
     BigInt.asUintN(64, request.grant.base),
     BigInt.asUintN(64, request.grant.inheriting),
+    request.ring === undefined ? undefined : encodePipeRings([request.ring]),
   );
   return decodeSlotReply(Number(reply.res), reply);
 }
@@ -392,6 +415,7 @@ export function installPipeSlots(
   readBase: bigint,
   writeBase: bigint,
   cloexec: boolean,
+  rings?: readonly [PipeRing, PipeRing],
 ): readonly [SlotDescription, SlotDescription] {
   const reply = client.invokeSync(
     VfsOpcode.INSTALL_PIPE,
@@ -399,6 +423,7 @@ export function installPipeSlots(
     BigInt.asUintN(64, readBase),
     BigInt.asUintN(64, writeBase),
     0n,
+    rings === undefined ? undefined : encodePipeRings(rings),
   );
   if (reply.errno !== 0) {
     throw new VfsErrnoError(reply.errno as ErrnoCode, "Pipe slots install failed");
@@ -424,6 +449,24 @@ export function encodePipeSlotDescriptions(
 export interface SlotClose {
   readonly fd: number;
   readonly incarnation: number;
+  /** The lane holds the ring of the pipe end in this slot (`CLOSE_ENTRY_HELD`). */
+  readonly held?: boolean;
+}
+
+/**
+ * Close slot `fd` (at `incarnation`, `0`: any) whose pipe-end ring the lane holds; whether the
+ * lane releases the ring now (`ReplyFlagBit.RELEASE_HERE`). Throws the close's failure.
+ */
+export function closeHeldSlot(client: VfsGuestClient, fd: number, incarnation: number): boolean {
+  const reply = client.invokeSync(
+    VfsOpcode.CLOSE,
+    CloseFlag.HELD,
+    BigInt(fd),
+    BigInt(incarnation >>> 0),
+    0n,
+  );
+  if (reply.errno !== 0) throw new VfsErrnoError(reply.errno as ErrnoCode, "Slot close failed");
+  return (reply.replyFlags & ReplyFlagBit.RELEASE_HERE) !== 0;
 }
 
 /** A `CLOSE_MANY` entry: its fd, then at this offset its expected incarnation. */
@@ -432,25 +475,57 @@ const CLOSE_ENTRY_INCARNATION = 4;
 
 /**
  * Close `slots` in as few `CLOSE_MANY` requests as the lane payload allows; a slot already
- * closed or replaced is skipped. A refused request does not stop the later ones; the first
- * refusal is thrown once all are sent.
+ * closed or replaced is skipped. A refused request does not stop the later ones; `released`
+ * runs for each held slot whose ring the lane releases now, and the first refusal is thrown once
+ * all are sent.
  */
-export function closeSlots(client: VfsGuestClient, slots: readonly SlotClose[], capacity: number) {
+export function closeSlots(
+  client: VfsGuestClient,
+  slots: readonly SlotClose[],
+  capacity: number,
+  released?: (slot: SlotClose) => void,
+): void {
   const perRequest = Math.floor(capacity / CLOSE_ENTRY_BYTES);
   let errno = 0;
   for (let start = 0; start < slots.length; start += perRequest) {
     const count = Math.min(perRequest, slots.length - start);
-    const payload = new Uint8Array(count * CLOSE_ENTRY_BYTES);
-    const view = new DataView(payload.buffer);
-    for (let index = 0; index < count; index++) {
-      const slot = slots[start + index]!;
-      view.setUint32(index * CLOSE_ENTRY_BYTES, slot.fd, true);
-      view.setUint32(index * CLOSE_ENTRY_BYTES + CLOSE_ENTRY_INCARNATION, slot.incarnation, true);
-    }
+    const payload = encodeSlotCloses(slots, start, count);
     const reply = client.invokeSync(VfsOpcode.CLOSE_MANY, 0, BigInt(count), 0n, 0n, payload);
     if (errno === 0) errno = reply.errno;
+    // The verdicts are this lane's to act on only while the reply flag says the lane claimed them.
+    const claimed = (reply.replyFlags & ReplyFlagBit.RELEASE_HERE) !== 0;
+    if (released && claimed) reportReleases(slots, start, reply.payload, released);
   }
   if (errno !== 0) throw new VfsErrnoError(errno as ErrnoCode, "Slot close failed");
+}
+
+/** Encode `count` entries of `slots` from `start` as a `CLOSE_MANY` payload. */
+export function encodeSlotCloses(
+  slots: readonly SlotClose[],
+  start: number,
+  count: number,
+): Uint8Array {
+  const payload = new Uint8Array(count * CLOSE_ENTRY_BYTES);
+  const view = new DataView(payload.buffer);
+  for (let index = 0; index < count; index++) {
+    const slot = slots[start + index]!;
+    const word = slot.held ? (slot.fd | CLOSE_ENTRY_HELD) >>> 0 : slot.fd;
+    view.setUint32(index * CLOSE_ENTRY_BYTES, word, true);
+    view.setUint32(index * CLOSE_ENTRY_BYTES + CLOSE_ENTRY_INCARNATION, slot.incarnation, true);
+  }
+  return payload;
+}
+
+/** Run `released` for each entry from `start` whose verdict byte says the lane releases it. */
+function reportReleases(
+  slots: readonly SlotClose[],
+  start: number,
+  verdicts: Uint8Array,
+  released: (slot: SlotClose) => void,
+): void {
+  for (let index = 0; index < verdicts.byteLength; index++) {
+    if ((verdicts[index]! & ReplyFlagBit.RELEASE_HERE) !== 0) released(slots[start + index]!);
+  }
 }
 
 /** Decode a `CLOSE_MANY` payload of `count` entries. */
@@ -459,10 +534,14 @@ export function decodeSlotCloses(payload: Uint8Array, count: number): readonly S
     throw new VfsErrnoError(Errno.EINVAL, "Truncated close list");
   }
   const view = new DataView(payload.buffer, payload.byteOffset, count * CLOSE_ENTRY_BYTES);
-  return Array.from({ length: count }, (_, index) => ({
-    fd: view.getUint32(index * CLOSE_ENTRY_BYTES, true),
-    incarnation: view.getUint32(index * CLOSE_ENTRY_BYTES + CLOSE_ENTRY_INCARNATION, true),
-  }));
+  return Array.from({ length: count }, (_, index) => {
+    const word = view.getUint32(index * CLOSE_ENTRY_BYTES, true);
+    return {
+      fd: (word & ~CLOSE_ENTRY_HELD) >>> 0,
+      incarnation: view.getUint32(index * CLOSE_ENTRY_BYTES + CLOSE_ENTRY_INCARNATION, true),
+      held: (word & CLOSE_ENTRY_HELD) !== 0,
+    };
+  });
 }
 
 /** The slot description an `OPENAT` reply carries when its request named WASI rights. */

@@ -142,6 +142,7 @@ async function createAsyncVfsFixture(options?: {
       return import("../proc/index.js");
     },
     filesystem: {
+      servePipeRings: () => Promise.resolve(),
       connect() {
         throw new Error("query must not allocate connections");
       },

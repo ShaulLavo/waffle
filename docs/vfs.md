@@ -120,6 +120,36 @@ doorbell and waits with `Atomics.wait` until the reply lands. Larger reads and w
 The page's own calls, such as `runtime.filesystem.writeFile`, go to the same worker as
 asynchronous messages.
 
+All lanes of a process share its descriptor numbers, but a pipe end lives in the Worker that
+created it, as a ring in shared memory. A lane that installs a pipe end hands the kernel its
+reference to the ring. Another lane of the process, in its own Worker, reads, writes and polls that
+end with `ENDPOINT_IO` requests, which the kernel serves from its own mapping of the pipe. The
+kernel asks the page for that mapping the first time it needs it and drops it once no end it holds
+uses the pipe. The process's last close of an end, from any lane, releases the reference: the
+closing lane releases it itself when it installed the end and no operation is still using it, and
+the kernel releases it otherwise, once those operations finish. A closing lane that goes away before
+it reads the reply leaves the release to the kernel. A process with one lane makes no extra
+request, and the kernel never maps its pipes.
+
+Each descriptor of a relayed end, a dup included, reaches the end through its own slot. An
+`ENDPOINT_IO` request names the slot of the descriptor the guest called with, and its incarnation,
+and the kernel checks that slot's grant for the right the operation needs: `fd_read` to read,
+`fd_write` to write and `poll_fd_readwrite` to poll. A slot that another lane closed or replaced
+fails with `EBADF`, even while another descriptor of the end stays open, and a grant without the
+right fails with `ENOTCAPABLE`, even when another descriptor's grant has it. A blocked relayed read
+or write waits on its process directory's wake word under the same stop and signal checks as a
+local one, so a signal interrupts it with `EINTR` and a job stop parks it. A pipe created under the
+process's root notifies that word, so the wait sleeps until the pipe changes. A pipe from elsewhere
+notifies a word of its own, so the wait rechecks every 10 ms, as a local end of such a pipe does.
+Exec and spawn refuse a relayed end with `ENOTSUP`, since only the kernel reaches
+its ring. Terminals, host streams and the synthetic `/etc` files are not relayed: I/O on one that
+another Worker holds fails with `ENOTSUP`. Pipes a guest creates inside its own realm, which no page
+serves, hand the kernel no ring: their ends release themselves on close as before.
+
+If the kernel cannot release a reference it holds, because the page no longer serves the pipe or
+the relay failed to load, the page reports it as a runtime error. A lost filesystem kernel ends
+the processes whose lanes it served, so their rings go with them.
+
 ## Unit tests without a browser
 
 `@waffle-os/runtime/testing/filesystem` runs the production kernel host and page client in the

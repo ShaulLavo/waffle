@@ -288,7 +288,7 @@ test("the kernel never allocates the host-call number, to any lane of the proces
   );
 });
 
-test("T-I1: B adopts a pipe A created at the same numbers; until the endpoint relay its I/O fails ENOTSUP, and dup and close work", () => {
+test("T-I1: B adopts a pipe A created at the same numbers; without the endpoint relay its I/O fails ENOTSUP, and dup and close work", () => {
   withSiblingLanes((a, b) => {
     const [read, write] = createPipe(a);
     expect(b.wasi.descriptors.peek(read)).toBeUndefined();

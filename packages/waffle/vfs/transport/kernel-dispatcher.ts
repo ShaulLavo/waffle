@@ -32,12 +32,14 @@ import {
   type RequestSnapshot,
 } from "./dispatcher-state.js";
 import { createPhase2HostAdapter, dispatchPhase2Op } from "./kernel-ops-p2.js";
+import { serveEndpointIo, type EndpointRelayServer } from "./kernel-ops-relay.js";
 import { encodeSlotDescription } from "./slot-description.js";
 import { dispatchPhase3Op } from "./kernel-ops-p3.js";
 import { dispatchWasiOp } from "./kernel-ops-wasi.js";
 import { WasiExtRegistry, dispatchWasiExtOp } from "./kernel-ops-wasi-ext.js";
 import {
   AuthorityOpcode,
+  CloseFlag,
   DoorbellState,
   ERRNO_NONE,
   ERRNO_OWNER_LOST,
@@ -51,6 +53,7 @@ import {
   MAX_FUSED_READ_BYTES,
   NAMESPACE_EPOCH_DISABLED,
   OWNER_EPOCH_NONE,
+  ReplyFlagBit,
   VfsOpcode,
   WORD_ATTACH_GENERATION,
   WORD_CANCEL,
@@ -86,6 +89,8 @@ import {
 import type { LaneSupervisor } from "./supervisor.js";
 import { NodeKinds } from "../../core/node-kinds.js";
 import { OfdResourceKind } from "../kernel/ofd.js";
+import type { PipeRingRelease } from "../kernel/pipe-ring-holds.js";
+import { ReleaseHandover } from "./release-handover.js";
 
 export interface KernelDispatcherOptions {
   readonly maxFusedReadBytes?: number;
@@ -103,6 +108,8 @@ export interface KernelDispatcherOptions {
   readonly doorbellWait?: LaneWordWait;
   /** Called when a watch fires on a lane with `WORD_WATCH_KICK_ARMED` set (mixed-poll wake bridge). */
   readonly onWatchWake?: (laneId: number) => void;
+  /** The endpoint relay `ENDPOINT_IO` uses, loaded on first use; without it the opcode is refused. */
+  readonly relayEndpoints?: () => Promise<EndpointRelayServer>;
 }
 
 export interface AttachLaneOptions {
@@ -137,6 +144,7 @@ export class VfsKernelDispatcher {
   private readonly pendingAttach = new Map<number, AttachedLaneState>();
   /** Settling barrier for retired in-flight tasks per lane id; joined by re-attach and detach. */
   private readonly retiring = new Map<number, Promise<void>>();
+  private readonly handover = new ReleaseHandover();
   /** Requests still running on lanes a process exit retired, by pid; each leaves as it settles. */
   private readonly exitingTasks = new Map<number, Set<Promise<void>>>();
   /** Pin-word registrations kept alive across logical revocation until stop/quiescence/exit (I1). */
@@ -156,6 +164,7 @@ export class VfsKernelDispatcher {
   private readonly useWaitAsyncDoorbell: boolean;
   private readonly doorbellWait: LaneWordWait;
   private readonly onWatchWake: ((laneId: number) => void) | undefined;
+  private readonly relayEndpoints: (() => Promise<EndpointRelayServer>) | undefined;
   private closed = false;
   private terminated = false;
   private admissionSealed = false;
@@ -167,6 +176,7 @@ export class VfsKernelDispatcher {
   ) {
     this.pinRegistry = options.pinRegistry;
     this.onWatchWake = options.onWatchWake;
+    this.relayEndpoints = options.relayEndpoints;
     this.doorbellWait =
       options.doorbellWait ??
       nativeLaneWordWait(
@@ -701,6 +711,9 @@ export class VfsKernelDispatcher {
       Atomics.notify(ctrl, WORD_DOORBELL_STATE, 1);
     }
     if (state.port) state.port.onmessage = null;
+    // A detach or a re-attach both end this attachment, whose client never collects its last
+    // reply again: take back the releases it did not claim.
+    this.handover.reclaim(state.view.laneId);
     if (wakeGuest) {
       Atomics.store(ctrl, WORD_NAMESPACE_EPOCH, NAMESPACE_EPOCH_DISABLED);
       Atomics.store(ctrl, WORD_OWNER_EPOCH, OWNER_EPOCH_NONE);
@@ -828,6 +841,8 @@ export class VfsKernelDispatcher {
       LaneState.IN_PROGRESS,
     );
     if (claimed !== LaneState.REQUEST_READY) return;
+    // The lane releases what its last reply handed it before it publishes another request.
+    this.handover.collected(state.view.laneId);
     state.active = true;
     const task = this.runRequest(state);
     state.activeTask = task;
@@ -923,6 +938,8 @@ export class VfsKernelDispatcher {
         return this.handleFlock(state, req, signal);
       case VfsOpcode.READ_FILE_FUSED:
         return this.handleReadFileFused(state, req, signal);
+      case VfsOpcode.ENDPOINT_IO:
+        return this.handleEndpointIo(state, req);
       default: {
         const host = createPhase2HostAdapter(
           state.view,
@@ -931,6 +948,7 @@ export class VfsKernelDispatcher {
           () => this.canAdmit(state),
           (res, len, replyFlags, replyEpoch) =>
             this.finishOk(state, res, len, replyFlags, replyEpoch),
+          (res, len, releases) => this.finishReleasing(state, res, len, releases),
           (errno, replyFlags, replyEpoch) => this.finishError(state, errno, replyFlags, replyEpoch),
           () => this.supervisor.currentNamespaceEpoch,
           () => this.supervisor.bumpNamespaceEpoch(),
@@ -998,8 +1016,22 @@ export class VfsKernelDispatcher {
     const fd = Number(req.arg0);
     const expectedIncarnation = req.arg1 !== 0n ? Number(req.arg1) : undefined;
     const proc = this.processTable.requireProcess(state.pid);
-    proc.fds.close(fd, expectedIncarnation);
-    this.finishOk(state, 0n, 0);
+    const release = proc.fds.releasing((req.flags & CloseFlag.HELD) !== 0, () =>
+      proc.fds.close(fd, expectedIncarnation),
+    );
+    this.finishReleasing(state, 0n, 0, release ? [release] : []);
+  }
+
+  private async handleEndpointIo(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
+    const fds = this.processTable.requireProcess(state.pid).fds;
+    const reply = await serveEndpointIo(
+      fds,
+      this.relayEndpoints,
+      req,
+      req.payload,
+      state.view.payload,
+    );
+    this.finishOk(state, reply.res, reply.replyBytes);
   }
 
   private async handleDup(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
@@ -1544,8 +1576,8 @@ export class VfsKernelDispatcher {
     frameLen: number,
     replyFlags = 0,
     replyEpoch = 0,
-  ): void {
-    if (!this.canAdmit(state)) return;
+  ): boolean {
+    if (!this.canAdmit(state)) return false;
     const ctrl = state.view.ctrl;
     const inc = state.activeIncarnation;
     // Clear cancelController BEFORE publishing DONE so a late signal cannot cancel the next request.
@@ -1560,6 +1592,22 @@ export class VfsKernelDispatcher {
     Atomics.store(ctrl, WORD_ERRNO, ERRNO_NONE);
     Atomics.store(ctrl, WORD_STATE, LaneState.DONE);
     wakeLaneWaiters(ctrl, state.park, state.port);
+    return true;
+  }
+
+  /** A reply that hands `releases` to the lane; one it can no longer receive leaves them here. */
+  private finishReleasing(
+    state: AttachedLaneState,
+    resultVal: bigint,
+    frameLen: number,
+    releases: readonly PipeRingRelease[],
+  ): void {
+    const replyFlags = releases.length > 0 ? ReplyFlagBit.RELEASE_HERE : 0;
+    // Recorded before the reply publishes, so a retire that follows finds it.
+    this.handover.handOver(state.view.laneId, state.view.ctrl, releases, replyFlags);
+    if (!this.finishOk(state, resultVal, frameLen, replyFlags)) {
+      this.handover.undelivered(state.view.laneId);
+    }
   }
 
   private finishError(

@@ -25,6 +25,8 @@ export interface KernelLaneOptions {
   readonly profile?: WebAssembly.Module;
   /** The descriptor number the guest's host calls use, reserved in the kernel. */
   readonly hostCallFd?: number;
+  /** Runs after each request the lane publishes, with its opcode. */
+  readonly onRequest?: (opcode: number) => void;
 }
 
 /**
@@ -36,7 +38,7 @@ export function createKernelLane(
   module: WebAssembly.Module,
   options: KernelLaneOptions = {},
 ): KernelLane {
-  const fs = new VfsRuntimeClient(connection.client);
+  const fs = new VfsRuntimeClient(connection.client, undefined, { onRequest: options.onRequest });
   const memory = new WebAssembly.Memory({ initial: 4 });
   const wasi = new Wasi({
     args: [],

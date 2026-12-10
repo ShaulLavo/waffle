@@ -1,0 +1,218 @@
+import { ProcessError } from "../../core/control/errors.js";
+import {
+  descriptorKernelFd,
+  descriptorSlotIncarnation,
+  type Stream,
+} from "../../core/descriptors.js";
+import type { EndpointRelay } from "../../core/relayed-pipe.js";
+import { createFilesystemDescriptorCodec } from "../../proc/filesystem-codec.js";
+import {
+  WorkerProcessClient,
+  createWorkerProcessTransport,
+  type WorkerProcessMessage,
+} from "../../proc/worker-client.js";
+import type { VfsConnection } from "../../vfs/runtime-bridge.js";
+import { endpointRelayClient } from "../../vfs/wasi/endpoint-relay-client.js";
+import { createKernelLane, type KernelLane } from "./kernel-lane.js";
+import {
+  relayLanePreview1,
+  RelayControl,
+  RelayIo,
+  RelayLaneOp,
+  type PollResult,
+  type ProcessAttempt,
+  type RelayIoResult,
+  type RelayLaneRequest,
+} from "./relay-lane-ops.js";
+
+interface Start {
+  readonly type: "start";
+  readonly connection: VfsConnection;
+  readonly wake: SharedArrayBuffer;
+  readonly control: SharedArrayBuffer;
+}
+
+/** The process the spawn and exec attempts run as. */
+const PID = 1;
+const IOVEC = 64;
+const NBYTES = 96;
+const DATA = 512;
+const RELAY_BYTES = 64;
+const SUBSCRIPTION = 1024;
+const EVENTS = 1152;
+const NEVENTS = 1280;
+const SUBSCRIPTION_BYTES = 48;
+const EVENT_BYTES = 32;
+const SUBSCRIPTION_TAG = 8;
+const SUBSCRIPTION_FD = 16;
+const EVENT_TYPE = 10;
+const EVENTTYPE_FD_READ = 1;
+const utf8 = new TextEncoder();
+const text = new TextDecoder();
+
+let lane: KernelLane | undefined;
+let relay: EndpointRelay | undefined;
+
+function setIovec(target: KernelLane, length: number): DataView {
+  const view = new DataView(target.memory.buffer);
+  view.setUint32(IOVEC, DATA, true);
+  view.setUint32(IOVEC + 4, length, true);
+  return view;
+}
+
+function read(target: KernelLane, fd: number, count: number) {
+  const view = setIovec(target, count);
+  const errno = target.call("fd_read", fd, IOVEC, 1, NBYTES);
+  const length = errno === 0 ? view.getUint32(NBYTES, true) : 0;
+  return {
+    errno,
+    text: text.decode(new Uint8Array(target.memory.buffer, DATA, length)),
+  };
+}
+
+function write(target: KernelLane, fd: number, value: string) {
+  const bytes = utf8.encode(value);
+  new Uint8Array(target.memory.buffer, DATA, bytes.byteLength).set(bytes);
+  const view = setIovec(target, bytes.byteLength);
+  const errno = target.call("fd_write", fd, IOVEC, 1, NBYTES);
+  return { errno, written: errno === 0 ? view.getUint32(NBYTES, true) : 0 };
+}
+
+function slotOf(target: KernelLane, fd: number) {
+  const entry = target.wasi.descriptors.get(fd)!;
+  return { fd: descriptorKernelFd(entry)!, incarnation: descriptorSlotIncarnation(entry) ?? 0 };
+}
+
+function relayIo(request: RelayLaneRequest): RelayIoResult {
+  const slot = request.slot!;
+  if (request.io === RelayIo.POLL) return { error: relay!.readiness(slot).error ?? 0 };
+  if (request.io === RelayIo.WRITE)
+    return { result: relay!.tryWrite(slot, [utf8.encode(request.text ?? "")]) };
+  const buffer = new Uint8Array(RELAY_BYTES);
+  const result = relay!.tryRead(slot, [buffer]);
+  return { result, text: text.decode(buffer.subarray(0, Math.max(result, 0))) };
+}
+
+/** A nonblocking read straight from `fd`'s stream, after the table refreshed its binding. */
+function streamRead(target: KernelLane, fd: number): RelayIoResult {
+  const stream = target.wasi.descriptors.get(fd)!.resource as Stream;
+  const buffer = new Uint8Array(RELAY_BYTES);
+  const result = stream.tryRead!([buffer]);
+  return { result, text: text.decode(buffer.subarray(0, Math.max(result, 0))) };
+}
+
+/** `poll_oneoff` for `fd` readable, with no clock: it returns only once the end is readable. */
+function poll(target: KernelLane, fd: number): PollResult {
+  const view = new DataView(target.memory.buffer);
+  new Uint8Array(target.memory.buffer, SUBSCRIPTION, SUBSCRIPTION_BYTES).fill(0);
+  view.setUint8(SUBSCRIPTION + SUBSCRIPTION_TAG, EVENTTYPE_FD_READ);
+  view.setUint32(SUBSCRIPTION + SUBSCRIPTION_FD, fd, true);
+  const errno = target.call("poll_oneoff", SUBSCRIPTION, EVENTS, 1, NEVENTS);
+  const count = errno === 0 ? view.getUint32(NEVENTS, true) : 0;
+  return {
+    errno,
+    events: Array.from({ length: count }, (_, index) =>
+      view.getUint8(EVENTS + index * EVENT_BYTES + EVENT_TYPE),
+    ),
+  };
+}
+
+function processClient(target: KernelLane, posted: WorkerProcessMessage[]): WorkerProcessClient {
+  return new WorkerProcessClient({
+    transport: createWorkerProcessTransport({ pid: PID, job: 1, cwd: "/" }),
+    descriptors: target.wasi.descriptors,
+    codec: createFilesystemDescriptorCodec(target.fs),
+    postMessage: (message) => posted.push(message),
+    registerRevocation: () => () => {},
+    prepareExec: () => ({ data: {} }),
+  });
+}
+
+/** An exact spawn or exec of the process's descriptors: refused, or planned and posted. */
+function attempt(target: KernelLane, exec: boolean): ProcessAttempt {
+  const posted: WorkerProcessMessage[] = [];
+  const request = {
+    executable: "/bin/next",
+    argv: ["next"],
+    env: {},
+    cwd: "/",
+    fds: [],
+    exactDescriptors: true,
+  };
+  try {
+    const client = processClient(target, posted);
+    if (exec) client.exec(PID, request);
+    else client.ownerRequest(PID, { ...request, job: -1 });
+  } catch (error) {
+    if (!(error instanceof ProcessError)) throw error;
+    return { errno: error.errno, posted: posted.length };
+  }
+  return { errno: 0, posted: posted.length };
+}
+
+function run(target: KernelLane, request: RelayLaneRequest): unknown {
+  switch (request.op) {
+    case RelayLaneOp.READ:
+      return read(target, request.fd, request.count ?? 0);
+    case RelayLaneOp.WRITE:
+      return write(target, request.fd, request.text ?? "");
+    case RelayLaneOp.CLOSE:
+      return { errno: target.call("fd_close", request.fd) };
+    case RelayLaneOp.DUP: {
+      const fd = target.wasi.descriptors.dup(request.fd);
+      return {
+        fd,
+        kernelFd: descriptorKernelFd(target.wasi.descriptors.peek(fd)!),
+      };
+    }
+    case RelayLaneOp.READINESS:
+      return (target.wasi.descriptors.get(request.fd)!.resource as Stream).readiness();
+    case RelayLaneOp.SLOT:
+      return slotOf(target, request.fd);
+    case RelayLaneOp.RELAY:
+      return relayIo(request);
+    case RelayLaneOp.STREAM_READ:
+      return streamRead(target, request.fd);
+    case RelayLaneOp.POLL:
+      return poll(target, request.fd);
+    case RelayLaneOp.SPAWN:
+      return attempt(target, false);
+    case RelayLaneOp.EXEC:
+      return attempt(target, true);
+  }
+}
+
+async function start(data: Start): Promise<void> {
+  lane = createKernelLane({ client: data.connection, dispose() {} }, relayLanePreview1(), {
+    sibling: true,
+  });
+  // The raw relay requests some tests make go straight through a client of their own.
+  relay = endpointRelayClient(lane.fs.client, lane.fs.descriptorControl);
+  const control = new Int32Array(data.control);
+  await lane.fs.installRelayedPipes(lane.wasi.descriptors, {
+    wake: new Int32Array(data.wake),
+    // A stopped job parks here until it continues, as a guest's stop check does.
+    checkActive() {
+      while (Atomics.load(control, RelayControl.STOP) !== 0) {
+        Atomics.wait(control, RelayControl.STOP, 1);
+      }
+    },
+    interrupted: () => Atomics.load(control, RelayControl.INTERRUPT) !== 0,
+  });
+}
+
+// Lane B of a process on its own thread: a sibling lane that adopts the descriptors lane A, on
+// the test's thread, creates, and runs each operation the test posts.
+self.onmessage = async ({ data }: MessageEvent<Start | RelayLaneRequest>) => {
+  try {
+    if (data.type === "start") {
+      await start(data);
+      postMessage({ result: true });
+      return;
+    }
+    if (!lane) throw new Error("relay lane is not started");
+    postMessage({ result: run(lane, data) });
+  } catch (error) {
+    postMessage({ error: String(error) });
+  }
+};

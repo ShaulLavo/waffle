@@ -141,6 +141,7 @@ export async function guestWatchCase(
     registry,
     processOwnerWorker,
     filesystem: {
+      servePipeRings: () => Promise.resolve(),
       connect(identity, park) {
         return page.connect(identity, park);
       },

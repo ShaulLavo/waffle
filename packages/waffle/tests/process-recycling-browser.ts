@@ -1656,6 +1656,7 @@ async function rootCleanupCase(): Promise<void> {
     table,
     registry: new ExecutableRegistry(),
     filesystem: {
+      servePipeRings: () => Promise.resolve(),
       connect() {
         throw new Error("Root fixture must not allocate filesystem channels");
       },

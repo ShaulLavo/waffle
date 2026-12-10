@@ -1028,6 +1028,7 @@ export class ProcessABI {
       capacity: this.options.pipeCapacity,
       wake: this.options.wake,
       interrupted: () => this.pending(),
+      realmLocal: true,
     });
     const read = controller.retain(this.options.pid, PipeDirection.READ);
     let write: PipeEndpoint;
