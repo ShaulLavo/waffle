@@ -52,6 +52,8 @@ export const TtyOwnerRequestKind = objectFreeze({
   TTY_CLOSE: 12,
   TTY_OPEN_SLAVE: 13,
   TTY_OPEN_CTTY: 14,
+  /** Describe an endpoint the caller's process holds, for a lane that adopted its descriptor. */
+  TTY_DESCRIBE: 15,
 } as const);
 
 function isInt(value: unknown): value is number {
@@ -176,6 +178,13 @@ export function encodeOwnerTtyClose(endpointId: number): Uint8Array {
   return bytes;
 }
 
+/** Encode a TTY describe request frame. */
+export function encodeOwnerTtyDescribe(endpointId: number): Uint8Array {
+  const { bytes, view } = allocTtyFrame(TtyOwnerRequestKind.TTY_DESCRIBE, 4);
+  dataViewSetUint32(view, 2, checkedPositiveU32(endpointId), true);
+  return bytes;
+}
+
 /** Transport operations backing a guest `TtyEndpoint` proxy (either owner lane or direct local). */
 export interface TtyEndpointTransport {
   readonly table: TtyTableView;
@@ -268,6 +277,11 @@ export class TtyEndpoint implements Stream {
   readonly kernelEndpoint: KernelEndpoint;
   private readonly fdflagsCell: Int32Array;
   private closed = false;
+  /**
+   * This realm's close releases no hold: the kernel keeps the endpoint's hold for the process
+   * (`kernelEndpoint.hold`), or the endpoint is a view of one another lane holds (`relayedView`).
+   */
+  private holdsNothing = false;
 
   constructor(
     readonly slot: number,
@@ -282,7 +296,12 @@ export class TtyEndpoint implements Stream {
     this.notification = transport.table.notificationCell(slot, role);
     this.fdflagsBuffer = fdflagsBuffer ?? allocateTtyFdflags(initialFdflags);
     this.fdflagsCell = checkedFdflagsBuffer(this.fdflagsBuffer);
-    this.kernelEndpoint = { slotKind: SlotKind.TTY, endpointId, secondary: role === TtyRole.SLAVE };
+    this.kernelEndpoint = {
+      slotKind: SlotKind.TTY,
+      endpointId,
+      secondary: role === TtyRole.SLAVE,
+      hold: () => this.handHold(),
+    };
   }
 
   get fdflags(): number {
@@ -412,6 +431,16 @@ export class TtyEndpoint implements Stream {
     this.closed = true;
   }
 
+  /**
+   * Make this endpoint a view of one another lane of the process holds: it reaches the endpoint
+   * through the process's hold, and its close releases nothing. The process's last slot of the
+   * endpoint decides when the hold goes, in whichever lane closes it.
+   */
+  relayedView(): this {
+    this.holdsNothing = true;
+    return this;
+  }
+
   registerWake(wake: Int32Array): (() => void) | undefined {
     return this.transport.isCoveredWake?.(wake) ? () => {} : undefined;
   }
@@ -419,7 +448,21 @@ export class TtyEndpoint implements Stream {
   close(): void {
     if (this.closed) return;
     this.closed = true;
-    this.transport.close(this.endpointId);
+    if (!this.holdsNothing) this.transport.close(this.endpointId);
+  }
+
+  /**
+   * The kernel keeps this endpoint's hold for the process now: `close` no longer releases it, and
+   * the returned function does, once, when the kernel says the closing lane releases it.
+   */
+  private handHold(): () => void {
+    this.holdsNothing = true;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.transport.close(this.endpointId);
+    };
   }
 
   private performRead(chunks: readonly Uint8Array[], nonBlock: boolean): number {
@@ -518,6 +561,16 @@ export interface ChildTtySignalSnapshot {
   readonly sigttouHandled: boolean;
 }
 
+/** The guest-side owner transport: endpoint operations, opens, and adoption's describe. */
+export interface OwnerTtyTransport extends TtyEndpointTransport {
+  openpt(flags: number): TtyEndpoint;
+  openPeer(masterEndpointId: number, flags: number): TtyEndpoint;
+  openSlave(slot: number, generation: number, flags: number): TtyEndpoint;
+  openCtty(flags: number): TtyEndpoint;
+  /** Describe an endpoint the caller's process holds (`EBADF` when it does not). */
+  describe(endpointId: number): DecodedTtyEndpoint;
+}
+
 /** Guest-side `TtyEndpointTransport` forwarding every TTY operation over `OwnerRequestLane`. */
 export function createOwnerTtyTransport(
   table: TtyTableView,
@@ -525,32 +578,12 @@ export function createOwnerTtyTransport(
   allocateShared?: (bytes: number) => SharedArrayBuffer,
   childSignalState?: () => ChildTtySignalSnapshot,
   isCoveredWake?: (wake: Int32Array) => boolean,
-): TtyEndpointTransport & {
-  openpt(flags: number): TtyEndpoint;
-  openPeer(masterEndpointId: number, flags: number): TtyEndpoint;
-  openSlave(slot: number, generation: number, flags: number): TtyEndpoint;
-  openCtty(flags: number): TtyEndpoint;
-  wrapEndpoint(
-    info: DecodedTtyEndpoint,
-    flags: number,
-    fdflagsBuffer?: SharedArrayBuffer,
-  ): TtyEndpoint;
-} {
+): OwnerTtyTransport {
   const checked = (reply: OwnerTtyRequestReply): OwnerTtyRequestReply => {
     if (reply.result < 0) throw new ProcessError(-reply.result, "TTY operation failed");
     return reply;
   };
-  const transport: TtyEndpointTransport & {
-    openpt(flags: number): TtyEndpoint;
-    openPeer(masterEndpointId: number, flags: number): TtyEndpoint;
-    openSlave(slot: number, generation: number, flags: number): TtyEndpoint;
-    openCtty(flags: number): TtyEndpoint;
-    wrapEndpoint(
-      info: DecodedTtyEndpoint,
-      flags: number,
-      fdflagsBuffer?: SharedArrayBuffer,
-    ): TtyEndpoint;
-  } = {
+  const transport: OwnerTtyTransport = {
     table,
     ...(isCoveredWake ? { isCoveredWake } : {}),
     allocateFdflags(flags) {
@@ -594,6 +627,10 @@ export function createOwnerTtyTransport(
     },
     openCtty(flags) {
       return openWrappedEndpoint(transport, run, encodeOwnerTtyOpenCtty(flags), flags, checked);
+    },
+    describe(endpointId) {
+      const reply = checked(run(encodeOwnerTtyDescribe(endpointId), false));
+      return decodeTtyEndpointReply(reply.payload);
     },
     read(endpointId, maxBytes, nonBlock) {
       const sig = childSignalState?.();

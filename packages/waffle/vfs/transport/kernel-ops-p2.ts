@@ -36,7 +36,11 @@ import {
 } from "./slot-description.js";
 import { decodePathBytes } from "../../core/path-bytes.js";
 import { OfdResourceKind } from "../kernel/ofd.js";
-import type { PipeRingBinding, PipeRingRelease } from "../kernel/pipe-ring-holds.js";
+import type {
+  EndpointRelease,
+  PipeRingBinding,
+  TerminalBinding,
+} from "../kernel/endpoint-holds.js";
 
 export interface Phase2OpRequest {
   readonly opcode: number;
@@ -58,7 +62,7 @@ export interface Phase2DispatchHost {
    * kernel keeps them until the lane's next request, and releases them itself if the lane goes
    * away first.
    */
-  finishReleasing(res: bigint, payloadLen: number, releases: readonly PipeRingRelease[]): void;
+  finishReleasing(res: bigint, payloadLen: number, releases: readonly EndpointRelease[]): void;
   finishError(errno: number, replyFlags?: number, replyEpoch?: number): void;
   currentNamespaceEpoch(): number;
   getPayloadView(): Uint8Array;
@@ -198,14 +202,15 @@ function handleInstallEndpoint(
   const proc = host.processTable.requireProcess(context);
   const exact = (req.flags & EndpointInstallFlag.EXACT_FD) !== 0;
   const kind = (req.flags & EndpointInstallFlag.KIND_MASK) as SlotKindValue;
+  const endpointId = Number(BigInt.asUintN(32, req.arg0));
   const fd = proc.fds.installEndpoint(
     {
       kind,
-      endpointId: Number(BigInt.asUintN(32, req.arg0)),
+      endpointId,
       secondary: (req.flags & EndpointInstallFlag.SECONDARY) !== 0,
       cloexec: (req.flags & EndpointInstallFlag.CLOEXEC) !== 0,
       grant: { base: BigInt.asUintN(64, req.arg1), inheriting: BigInt.asUintN(64, req.arg2) },
-      ...installPayload(kind, req.payload, context),
+      ...installPayload(kind, endpointId, req.flags, req.payload, context),
     },
     exact ? Number(BigInt.asUintN(32, req.arg0 >> 32n)) : undefined,
   );
@@ -213,14 +218,25 @@ function handleInstallEndpoint(
 }
 
 /**
- * What an `INSTALL_ENDPOINT` payload carries: a pipe end's ring, or a synthetic file's cursor, bound
- * to the installing `context`, whose lane sent the pipe's notice or posted the cursor's cell.
+ * What an `INSTALL_ENDPOINT` hands the kernel: a pipe end's ring, a terminal endpoint's hold
+ * (`EndpointInstallFlag.HELD`), or a synthetic file's cursor, bound to the installing `context`,
+ * whose lane sent the pipe's notice, keeps the terminal's hold or posted the cursor's cell.
  */
 function installPayload(
   kind: SlotKindValue,
+  endpointId: number,
+  flags: number,
   payload: Uint8Array,
   context: number,
-): { readonly ring?: PipeRingBinding; readonly cursor?: SharedCursorBinding } {
+): {
+  readonly ring?: PipeRingBinding;
+  readonly terminal?: TerminalBinding;
+  readonly cursor?: SharedCursorBinding;
+} {
+  if (kind === SlotKind.TTY) {
+    if ((flags & EndpointInstallFlag.HELD) === 0) return {};
+    return { terminal: { endpointId, installer: context } };
+  }
   if (kind === SlotKind.PIPE) {
     const [ring] = decodePipeRings(payload, 1);
     return { ring: ring && { ring, installer: context } };
@@ -260,7 +276,7 @@ function handleCloseMany(host: Phase2DispatchHost, context: number, req: Phase2O
   verdicts.fill(0);
   let closed = 0;
   let failure: unknown;
-  const releases: PipeRingRelease[] = [];
+  const releases: EndpointRelease[] = [];
   // Each slot closes on its own, as single closes do: one failure never strands the rest.
   for (let index = 0; index < slots.length; index++) {
     const slot = slots[index]!;

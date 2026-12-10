@@ -19,7 +19,8 @@ export type DecodedTtyOwnerRequest = Extract<
       | typeof OwnerRequestKind.TTY_READ
       | typeof OwnerRequestKind.TTY_WRITE
       | typeof OwnerRequestKind.TTY_IOCTL
-      | typeof OwnerRequestKind.TTY_CLOSE;
+      | typeof OwnerRequestKind.TTY_CLOSE
+      | typeof OwnerRequestKind.TTY_DESCRIBE;
   }
 >;
 
@@ -179,6 +180,13 @@ export function serveGuestTtyRequest(
       if (op.kind === "parked") return { parked: true };
       trackChildPeerIoctl(image, frame.request, op.result, op.payload);
       return { parked: false, result: op.result, replyPayload: op.payload };
+    }
+    case OwnerRequestKind.TTY_DESCRIBE: {
+      const desc = image.root.ttys.describeHeld(
+        buildOwnerTtyCaller(image, isCurrent),
+        frame.endpointId,
+      );
+      return { parked: false, result: 0, replyPayload: encodeTtyDescriptorReply(desc) };
     }
     case OwnerRequestKind.TTY_CLOSE:
       buildOwnerTtyCaller(image, isCurrent);

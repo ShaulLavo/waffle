@@ -139,6 +139,8 @@ export interface RelayLanes {
   readonly cursorInstallers: number[];
   /** Cursors whose descriptions the kernel said are gone, in order. */
   readonly releasedCursors: string[];
+  /** Terminal holds the kernel retired, as `[endpointId, installer]`, in order. */
+  readonly releasedTerminals: [number, number][];
   /**
    * Hold lane A's pipe notices and cursor posts back from the page, as notices still in flight on
    * the image's attachment port are. `deliver` hands them to the page; `lose` drops them, as an
@@ -223,6 +225,7 @@ export async function withRelayLanes(run: (lanes: RelayLanes) => Promise<void>):
   const cursorRequests: string[] = [];
   const cursorInstallers: number[] = [];
   const releasedCursors: string[] = [];
+  const releasedTerminals: [number, number][] = [];
   let a: KernelLane | undefined;
   let worker: Worker | undefined;
   try {
@@ -230,8 +233,12 @@ export async function withRelayLanes(run: (lanes: RelayLanes) => Promise<void>):
     // The page serves the pipes whose notices arrived, and the cursors lanes posted, to the kernel,
     // through the process broker's server.
     const ledger = new KernelMappedPipes(new MappedDirectories(), () => ROOT_DIRECTORY);
-    const server = kernelEndpointServer(pipes, ledger, cursors, (error) =>
-      faults.push(error as Error),
+    const server = kernelEndpointServer(
+      pipes,
+      ledger,
+      cursors,
+      (endpointId, installer) => releasedTerminals.push([endpointId, installer]),
+      (error) => faults.push(error as Error),
     );
     await sharedFs.serveKernelEndpoints({
       map: (id, installer) => {
@@ -253,6 +260,7 @@ export async function withRelayLanes(run: (lanes: RelayLanes) => Promise<void>):
         releasedCursors.push(id);
         server.cursorReleased(id);
       },
+      terminalReleased: (endpointId, installer) => server.terminalReleased(endpointId, installer),
     });
     const identity = sharedFs.createIdentity();
     a = createKernelLane(
@@ -337,6 +345,7 @@ export async function withRelayLanes(run: (lanes: RelayLanes) => Promise<void>):
       cursorRequests,
       cursorInstallers,
       releasedCursors,
+      releasedTerminals,
       holdNotices,
       terminal,
       pipe,

@@ -2,7 +2,7 @@ import type { PipeRing } from "../../core/filesystem.js";
 import type { PipeDirection } from "../../core/slot-kind.js";
 import { SharedPipe, type PipeEndpoint, type PipeSharedHandle } from "../../proc/pipes.js";
 import { Errno, VfsErrnoError } from "../errno.js";
-import type { PipeEndRetirement } from "../kernel/pipe-ring-holds.js";
+import type { PipeEndRetirement } from "../kernel/endpoint-holds.js";
 import {
   ENDPOINT_POLL_NBYTES_SHIFT,
   EndpointIoOp,

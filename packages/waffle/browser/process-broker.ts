@@ -452,8 +452,12 @@ export class BrowserProcessBroker {
     // Before any process lane attaches: every pipe end a process installs hands its ring over.
     options.filesystem
       .serveKernelEndpoints(
-        kernelEndpointServer(this.servedPipes, this.images.kernelPipes, this.cursors, (error) =>
-          this.report(error),
+        kernelEndpointServer(
+          this.servedPipes,
+          this.images.kernelPipes,
+          this.cursors,
+          (endpointId, installer) => this.owners.host.releaseTtyHold(installer, endpointId),
+          (error) => this.report(error),
         ),
       )
       .catch((error: unknown) => this.report(error));

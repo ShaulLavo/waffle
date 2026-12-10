@@ -383,6 +383,8 @@ export interface EndpointInstallRequest {
   readonly targetFd?: number;
   /** A pipe end's ring, which the kernel then holds for the lane (`relay` in the reply). */
   readonly ring?: PipeRing;
+  /** A terminal endpoint whose hold the kernel then keeps for the lane (`relay` in the reply). */
+  readonly held?: boolean;
   /** A synthetic file's published shared cursor (`relay` in the reply). */
   readonly cursor?: string;
 }
@@ -395,6 +397,7 @@ export function installEndpointSlot(
   let flags = request.kind & EndpointInstallFlag.KIND_MASK;
   if (request.cloexec) flags |= EndpointInstallFlag.CLOEXEC;
   if (request.secondary) flags |= EndpointInstallFlag.SECONDARY;
+  if (request.held) flags |= EndpointInstallFlag.HELD;
   let arg0 = BigInt(request.endpointId >>> 0);
   if (request.targetFd !== undefined) {
     flags |= EndpointInstallFlag.EXACT_FD;

@@ -48,7 +48,7 @@ import {
 } from "../types.js";
 import { ExecutableLeaseTable } from "./executable-leases.js";
 import { KernelCursors } from "./kernel-cursors.js";
-import { KernelPipeRings } from "./kernel-pipe-rings.js";
+import { KernelEndpointHolds } from "./kernel-endpoint-holds.js";
 import type { ExtentDisk } from "../diskfs/disk.js";
 import type { OpfsExtentDisk as OpfsDisk } from "../diskfs/opfs-disk.js";
 import { SpawnHost } from "./spawn-host.js";
@@ -196,7 +196,7 @@ export class VfsKernelWorkerHost {
   private readonly joinAdmitted: () => Promise<void>;
   private disposed = false;
   /** The pipe-end rings lanes hand over once the page serves its pipes. */
-  private readonly pipeRings = new KernelPipeRings(
+  private readonly endpointHolds = new KernelEndpointHolds(
     () => this.emitEvent,
     () => !this.disposed,
   );
@@ -206,7 +206,7 @@ export class VfsKernelWorkerHost {
       if (target.kind === RelayTargetKind.CURSOR) {
         return (await this.cursors.server()).serve(target, op, request, arg);
       }
-      return (await this.pipeRings.server()).serve(target, op, request, Number(arg), reply);
+      return (await this.endpointHolds.server()).serve(target, op, request, Number(arg), reply);
     },
   };
   /** The synthetic-file cursors lanes post to the page, which the kernel relays on request. */
@@ -239,7 +239,7 @@ export class VfsKernelWorkerHost {
       pinRegistry: this.pinRegistry,
       onLastFdClosed,
       onLastRef,
-      pipeRings: this.pipeRings,
+      endpointHolds: this.endpointHolds,
       // A terminal table belongs to a context, so an exec predecessor's late retirement drops
       // only its own entry, never its successor's.
       onContextInherited: (sourceContext, childContext) => {
@@ -423,7 +423,7 @@ export class VfsKernelWorkerHost {
       case KernelRequestType.ADMIT_LANE:
         return this.admitLane(req.id, req.context, req.caller);
       case KernelRequestType.SERVE_KERNEL_ENDPOINTS:
-        this.pipeRings.serve();
+        this.endpointHolds.serve();
         return ok(req.id);
       case KernelRequestType.ATTACH_LANE: {
         let registered = false;

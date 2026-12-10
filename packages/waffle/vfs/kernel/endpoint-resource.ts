@@ -13,7 +13,7 @@ import { Errno, VfsErrnoError } from "../errno.js";
 import type { SlotGrant } from "./grant.js";
 import type { CanonicalOfdResource } from "./ofd.js";
 import { OfdResourceKind } from "./ofd-resource-kind.js";
-import type { PipeRingBinding } from "./pipe-ring-holds.js";
+import type { PipeRingBinding, TerminalBinding } from "./endpoint-holds.js";
 import { SlotKind, type SlotKindValue } from "./slot-table.js";
 
 /**
@@ -31,6 +31,11 @@ export interface EndpointSlotRequest {
   readonly grant: SlotGrant;
   /** A pipe end's ring, which the table holds for the installing lane when it can. */
   readonly ring?: PipeRingBinding;
+  /**
+   * A terminal endpoint whose hold the installing lane hands the table, which holds it when it can:
+   * the process's last slot of it then decides when the process owner's hold goes.
+   */
+  readonly terminal?: TerminalBinding;
   /** A synthetic file's shared cursor, by the id its installing lane published it under. */
   readonly cursor?: SharedCursorBinding;
 }

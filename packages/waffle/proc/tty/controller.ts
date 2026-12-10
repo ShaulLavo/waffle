@@ -453,6 +453,21 @@ export class TtyController {
     return this.processCtty.get(logicalPid);
   }
 
+  /**
+   * Describe `endpointId` for a lane of the caller's process that adopted its descriptor from
+   * another lane: `EBADF` unless the process epoch holds it. It adds no hold; the adopting lane
+   * uses the epoch's.
+   */
+  describeHeld(caller: TtyCaller, endpointId: number): TtyEndpointDescriptor {
+    const entry = this.requireHeldEndpoint(caller.holder, endpointId);
+    return {
+      slot: entry.pair.slot,
+      generation: entry.pair.generation,
+      endpointId,
+      role: entry.role,
+    };
+  }
+
   /** Verify holder `source` holds a live endpoint for a deferred exact-spawn transfer. */
   checkTransfer(source: number, endpointId: number): void {
     this.requireHeldEndpoint(source, endpointId);

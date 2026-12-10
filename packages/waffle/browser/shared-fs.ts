@@ -1860,6 +1860,7 @@ export class SharedFilesystem {
       cursor: (cursorId, installer) =>
         this.kernelStopped ? Promise.resolve(undefined) : server.cursor(cursorId, installer),
       cursorReleased: (cursorId) => server.cursorReleased(cursorId),
+      terminalReleased: (endpointId, installer) => server.terminalReleased(endpointId, installer),
     });
   }
 

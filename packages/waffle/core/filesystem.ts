@@ -388,10 +388,11 @@ export interface KernelEndpoint {
   /** A pipe end's ring. */
   readonly ring?: PipeRing;
   /**
-   * The kernel holds `ring` for this end now: the end's own close no longer releases it, and the
-   * returned function does, once, when the kernel says the closing lane releases it.
+   * The kernel holds this endpoint's reference for the process now (a pipe end's ring, or a
+   * terminal endpoint's hold): the endpoint's own close no longer releases it, and the returned
+   * function does, once, when the kernel says the closing lane releases it.
    */
-  holdRing?(): () => void;
+  hold?(): () => void;
   /**
    * A synthetic file's cursor, moved to a shared cell `allocate` makes so the kernel can reach it
    * for another lane of the process. A lane that publishes cursors (`CursorPublisher`) shares it

@@ -1,16 +1,21 @@
 import type { PipeSharedHandle } from "../../proc/pipes.js";
-import type { PipeEndRetirement, PipeRingHooks } from "../kernel/pipe-ring-holds.js";
+import {
+  HeldEndpointKind,
+  type EndpointHoldHooks,
+  type EndpointRetirement,
+} from "../kernel/endpoint-holds.js";
 import type { PipeRingRelay, PipeRingSource } from "./pipe-ring-relay.js";
 import { askPage } from "./page-request.js";
-import { PipeRingEventType, type KernelEventSink } from "./protocol.js";
+import { PipeRingEventType, TerminalEventType, type KernelEventSink } from "./protocol.js";
 
 /**
- * The fs kernel's pipe-ring holds. Once the page serves the pipes it attached, lanes hand the
- * kernel the rings of the pipe ends they install; the relay that moves their bytes for another
- * realm and releases retired references is loaded on its first use, and maps each pipe from the
- * page only while it needs it.
+ * The fs kernel's endpoint holds. Once the page serves the kernel's endpoint requests, lanes hand
+ * the kernel the rings of the pipe ends and the holds of the terminal endpoints they install. The
+ * relay that moves pipe bytes for another realm and releases retired ring references is loaded on
+ * its first use, and maps each pipe from the page only while it needs it. A retired terminal's
+ * hold goes back through the page to the process owner that keeps it.
  */
-export class KernelPipeRings implements PipeRingHooks {
+export class KernelEndpointHolds implements EndpointHoldHooks {
   private served = false;
   private relay: Promise<PipeRingRelay> | undefined;
   private loaded: PipeRingRelay | undefined;
@@ -20,16 +25,23 @@ export class KernelPipeRings implements PipeRingHooks {
     private readonly active: () => boolean,
   ) {}
 
-  /** The page serves its pipes from now. */
+  /** The page serves the kernel's endpoint requests from now. */
   serve(): void {
     this.served = true;
   }
 
-  holdsRings(): boolean {
+  holdsEndpoints(): boolean {
     return this.served && this.active();
   }
 
-  retire(retirement: PipeEndRetirement): void {
+  retire(retirement: EndpointRetirement): void {
+    if (retirement.kind === HeldEndpointKind.TERMINAL) {
+      const { endpointId, installer } = retirement;
+      void retirement.unpinned.then(() =>
+        this.emit()?.({ type: TerminalEventType.RELEASED, endpointId, installer }),
+      );
+      return;
+    }
     this.server()
       .then((relay) => relay.retire(retirement))
       .catch((error: unknown) => this.fault(error));
@@ -39,7 +51,7 @@ export class KernelPipeRings implements PipeRingHooks {
     this.loaded?.ended(descriptionId);
   }
 
-  /** The relay, loaded on first use. */
+  /** The pipe relay, loaded on first use. */
   server(): Promise<PipeRingRelay> {
     this.relay ??= import("./pipe-ring-relay.js").then(({ PipeRingRelay }) => {
       this.loaded = new PipeRingRelay(this.source());

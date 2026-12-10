@@ -15,6 +15,9 @@ const ARRIVED = { rootOf: () => undefined, noticesArrived: () => true };
 const INSTALLER = 1;
 
 /** The pipe tests here ask for no cursor. */
+/** These tests hold no terminal endpoints. */
+const noTerminals = () => {};
+
 function servedCursors(): ServedCursors {
   return new ServedCursors(ARRIVED);
 }
@@ -113,7 +116,7 @@ test("the page's pipe-ring server charges a pipe the kernel maps to the pipe's r
   const pipe = attachedPipe(ROOT_PID);
   const errors: unknown[] = [];
   try {
-    const server = kernelEndpointServer(pipe.pipes, kernel, servedCursors(), (error) =>
+    const server = kernelEndpointServer(pipe.pipes, kernel, servedCursors(), noTerminals, (error) =>
       errors.push(error),
     );
     expect((await server.map(pipe.id, INSTALLER))?.id).toBe(pipe.id);
@@ -136,7 +139,7 @@ test("a pipe the kernel maps with no adopted root is served and reported", async
     const pipe = attachedPipe(root);
     const errors: unknown[] = [];
     try {
-      const server = kernelEndpointServer(pipe.pipes, kernel, servedCursors(), (error) =>
+      const server = kernelEndpointServer(pipe.pipes, kernel, servedCursors(), noTerminals, (error) =>
         errors.push(error),
       );
       // Served even so, or the ring reference the kernel maps it to release would leak.

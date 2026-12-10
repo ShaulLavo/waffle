@@ -6,7 +6,7 @@ import {
 } from "../../core/worker-exit-lock.js";
 import type { CallerContext } from "../../vfs/types.js";
 import { controlLoad } from "../control.js";
-import { directoryState, wakeDirectory } from "../directory.js";
+import { directoryState, isCollectedProcess, wakeDirectory } from "../directory.js";
 import { ProcessIdentityAllocator } from "../identity.js";
 import { readOutcome } from "../outcome.js";
 import {
@@ -98,6 +98,27 @@ import {
 } from "./sigchld.js";
 import { createOwnerTimerStore, serveTimerOwnerRequest } from "./timers.js";
 import { OwnerThreads, refuseStartPermit } from "./threads.js";
+
+/**
+ * What a thread image shares with its main image: the process, its credentials and the epoch's
+ * TTY holder. The main image's VFS lane id stays with it (fork enters the child through the
+ * caller's own lane), as does its per-image fork state.
+ */
+function threadImageBase(
+  main: OwnerImage,
+): Omit<OwnerImage, "key" | "lane" | "park" | "retired" | "vfsLaneId"> {
+  return {
+    root: main.root,
+    handle: main.handle,
+    generation: main.generation,
+    contextKey: main.contextKey,
+    holder: main.holder,
+    caller: main.caller,
+    ...(main.cgroup === undefined ? {} : { cgroup: main.cgroup }),
+    ...(main.hostPrograms === undefined ? {} : { hostPrograms: main.hostPrograms }),
+    ...(main.commandTransfer ? { commandTransfer: main.commandTransfer } : {}),
+  };
+}
 
 /** Backstop for a lost WebKit wake on the owner's doorbell and kernel reply waits. */
 const OWNER_RECHECK_MS = 250;
@@ -201,6 +222,19 @@ export type OwnerControlMessage =
       readonly parkLane?: SharedArrayBuffer;
       readonly kickPort?: MessagePort;
     }
+  | {
+      /**
+       * A secondary thread of the epoch `mainImage` belongs to, with its own owner request area
+       * and park lane. It reaches the process's TTY holds through the main image's holder.
+       */
+      readonly type: typeof OwnerControlType.ADMIT_THREAD;
+      readonly key: number;
+      readonly mainImage: number;
+      readonly lane: SharedArrayBuffer;
+      readonly body: SharedArrayBuffer;
+      readonly parkLane: SharedArrayBuffer;
+      readonly kickPort?: MessagePort;
+    }
   | { readonly type: typeof OwnerControlType.RETIRE_IMAGE; readonly key: number }
   | {
       readonly type: typeof OwnerControlType.IMAGE_STOPPED;
@@ -222,6 +256,16 @@ export type OwnerControlMessage =
       readonly type: typeof OwnerControlType.TTY_RELEASE_TRANSFER;
       readonly root: number;
       readonly transferId: number;
+    }
+  | {
+      /**
+       * The fs kernel saw the process's last slot of terminal endpoint `endpointId` close in a
+       * lane that did not release it (`EndpointHolds`): release the hold of the epoch whose
+       * images run in fs context `contextKey`. An epoch that ended released its holds already.
+       */
+      readonly type: typeof OwnerControlType.TTY_RELEASE_HOLD;
+      readonly contextKey: number;
+      readonly endpointId: number;
     }
   | {
       readonly type: typeof OwnerControlType.TTY_SESSION_LEADER_EXIT;
@@ -568,6 +612,9 @@ export class ProcessOwnerService {
       case OwnerControlType.IMAGE:
         this.register(message);
         return;
+      case OwnerControlType.ADMIT_THREAD:
+        this.admitThread(message);
+        return;
       case OwnerControlType.RETIRE_IMAGE:
         this.retire(message.key);
         return;
@@ -606,6 +653,9 @@ export class ProcessOwnerService {
         return;
       case OwnerControlType.TTY_RELEASE_TRANSFER:
         this.roots.get(message.root)?.ttys.releaseTransfer(message.transferId);
+        return;
+      case OwnerControlType.TTY_RELEASE_HOLD:
+        this.releaseTtyHold(message.contextKey, message.endpointId);
         return;
       case OwnerControlType.TTY_SESSION_LEADER_EXIT:
       case OwnerControlType.TTY_PROCESS_EXIT: {
@@ -739,6 +789,72 @@ export class ProcessOwnerService {
       });
     // The image may have published before its registration arrived: adding it scans it.
     this.doorbell.add(message.key, lane, message.kickPort);
+  }
+
+  /**
+   * Admit a secondary thread into its main image's epoch. The thread image shares the main
+   * image's process, credentials and TTY holder; its permit starts pending and is decided by the
+   * thread set. A main image that retired or an epoch that no longer admits refuses the permit,
+   * so the thread's Worker returns without running guest code.
+   */
+  private admitThread(
+    message: Extract<OwnerControlMessage, { type: typeof OwnerControlType.ADMIT_THREAD }>,
+  ): void {
+    const main = this.images.get(message.mainImage);
+    const row = main && !main.retired && this.doorbell ? this.liveRow(main) : undefined;
+    if (!main || !row || !this.doorbell || !main.root.threads) {
+      refuseStartPermit(message.parkLane);
+      message.kickPort?.close();
+      return;
+    }
+    try {
+      main.root.threads.admitThread(main.handle, main.generation, {
+        key: message.key,
+        parkLane: message.parkLane,
+        ack: row.signals.jobStopAck,
+      });
+    } catch (error) {
+      if (!(error instanceof ProcessError)) throw error;
+      refuseStartPermit(message.parkLane);
+      message.kickPort?.close();
+      return;
+    }
+    const lane = new OwnerLaneView({ lane: message.lane, body: message.body });
+    const park = new Int32Array(message.parkLane, 0, 1);
+    const image: OwnerImage = {
+      ...threadImageBase(main),
+      key: message.key,
+      lane,
+      park,
+      retired: false,
+    };
+    addImagePark(main.root, main.handle.pid, park);
+    this.images.set(message.key, image);
+    this.received.set(message.key, 0);
+    main.root.threads.settlePermits(main.handle.pid, row);
+    this.doorbell.add(message.key, lane, message.kickPort);
+  }
+
+  /**
+   * Release one hold of `endpointId` for the epoch whose images run in fs context `contextKey`.
+   * The hold record is the once-only guard: an epoch that ended (exit or exec) dropped its record
+   * as it retired, so a release that arrives after that finds nothing and does nothing.
+   */
+  private releaseTtyHold(contextKey: number, endpointId: number): void {
+    for (const image of this.images.values()) {
+      if (image.contextKey !== contextKey) continue;
+      image.root.ttys.closeHold(image.holder, endpointId);
+      return;
+    }
+  }
+
+  private liveRow(image: OwnerImage): ReturnType<typeof directoryState> | undefined {
+    try {
+      return directoryState(image.handle);
+    } catch (error) {
+      if (!isCollectedProcess(error)) throw error;
+      return undefined;
+    }
   }
 
   private onDoorbellWake(): void {
@@ -1120,7 +1236,8 @@ export class ProcessOwnerService {
         case OwnerRequestKind.TTY_READ:
         case OwnerRequestKind.TTY_WRITE:
         case OwnerRequestKind.TTY_IOCTL:
-        case OwnerRequestKind.TTY_CLOSE: {
+        case OwnerRequestKind.TTY_CLOSE:
+        case OwnerRequestKind.TTY_DESCRIBE: {
           emitRefused = false;
           isTtyOp = true;
           const ttyReply = serveGuestTtyRequest(image, frame, this.isImageCurrent(image), () =>

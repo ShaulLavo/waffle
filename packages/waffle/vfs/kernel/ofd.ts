@@ -49,11 +49,12 @@ import { boundEndpointGrant } from "./endpoint-grant.js";
 import { OfdResourceKind } from "./ofd-resource-kind.js";
 import { RUNTIME_FD_BASE, RUNTIME_FD_COUNT, isRuntimeFd } from "../../core/fd-numbering.js";
 import {
-  PipeRingHolds,
+  EndpointHolds,
+  HeldEndpointKind,
+  type EndpointHoldHooks,
+  type EndpointRelease,
   type PipeRingBinding,
-  type PipeRingHooks,
-  type PipeRingRelease,
-} from "./pipe-ring-holds.js";
+} from "./endpoint-holds.js";
 export {
   FD_RIGHT_IOCTL,
   FD_RIGHT_LOCK,
@@ -581,8 +582,8 @@ export interface ProcessFdTableOptions {
   readonly pinRegistry?: PinWordRegistry;
   readonly onLastFdClosed?: (drop: LastRefDrop) => void;
   readonly onLastRef?: (drop: LastRefDrop) => void;
-  /** Hold the pipe-end rings lanes hand over, and release or retire them (`PipeRingHolds`). */
-  readonly pipeRings?: PipeRingHooks;
+  /** Hold the endpoints lanes hand over, and release or retire them (`EndpointHolds`). */
+  readonly endpointHolds?: EndpointHoldHooks;
 }
 
 /**
@@ -627,8 +628,8 @@ export class ProcessFdTable {
   private exited = false;
   private readonly reclaiming = new Set<Promise<void>>();
   private reclaimFailures: unknown[] = [];
-  private readonly pipeRingHooks: PipeRingHooks | undefined;
-  private readonly rings: PipeRingHolds<CanonicalOfd> | undefined;
+  private readonly holdHooks: EndpointHoldHooks | undefined;
+  private readonly holds: EndpointHolds<CanonicalOfd> | undefined;
 
   constructor(locks: VfsLockManager | undefined, options: ProcessFdTableOptions) {
     this.lockOwnerPid = options.lockOwnerPid;
@@ -637,8 +638,10 @@ export class ProcessFdTable {
     this.pinRegistry = options.pinRegistry;
     this.onLastFdClosed = options.onLastFdClosed;
     this.onLastRef = options.onLastRef;
-    this.pipeRingHooks = options.pipeRings;
-    this.rings = options.pipeRings ? new PipeRingHolds(this, options.pipeRings) : undefined;
+    this.holdHooks = options.endpointHolds;
+    this.holds = options.endpointHolds
+      ? new EndpointHolds(this, options.endpointHolds)
+      : undefined;
     this.maxFds = this._slotTable
       ? Math.min(MAX_OPEN_FDS_PER_PROCESS, this._slotTable.capacity)
       : MAX_OPEN_FDS_PER_PROCESS;
@@ -940,7 +943,7 @@ export class ProcessFdTable {
       const options = endpointInstallOptions(resource, request.grant, request.cloexec);
       const ofd = new CanonicalOfd(resource);
       const fd = slot.commit(ofd, options);
-      this.holdRing(ofd, request.ring);
+      this.holdEndpoint(ofd, request);
       return fd;
     } catch (error) {
       slot.release();
@@ -955,31 +958,50 @@ export class ProcessFdTable {
     const options = endpointInstallOptions(resource, request.grant, request.cloexec);
     const ofd = new CanonicalOfd(resource);
     const fd = this.installAt(targetFd, ofd, options);
-    this.holdRing(ofd, request.ring);
+    this.holdEndpoint(ofd, request);
     return fd;
   }
 
+  /** Hold what an installed endpoint's lane handed over: a pipe end's ring or a terminal. */
+  private holdEndpoint(ofd: CanonicalOfd, request: EndpointSlotRequest): void {
+    if (request.terminal === undefined) {
+      this.holdRing(ofd, request.ring);
+      return;
+    }
+    if (ofd.resource.kind !== OfdResourceKind.TTY || !this.holds || !this.acceptingHolds()) return;
+    this.holds.hold(ofd, { kind: HeldEndpointKind.TERMINAL, ...request.terminal });
+  }
+
   /**
-   * Hold `ring` for the lane that installed pipe end `ofd`, when this table holds rings: the
+   * Hold `ring` for the lane that installed pipe end `ofd`, when this table holds endpoints: the
    * process's last slot of the end then decides when the ring reference goes.
    */
   private holdRing(ofd: CanonicalOfd, binding: PipeRingBinding | undefined): void {
     const resource = ofd.resource;
     if (binding === undefined || resource.kind !== OfdResourceKind.PIPE_END) return;
-    if (!this.rings?.accepting || !this._slotTable) return;
-    this.rings.hold(ofd, binding, resource.direction);
+    if (!this.holds || !this.acceptingHolds()) return;
+    this.holds.hold(ofd, {
+      kind: HeldEndpointKind.PIPE_RING,
+      ...binding,
+      direction: resource.direction,
+    });
+  }
+
+  /** Whether a new endpoint may be held: something serves held endpoints, and slots publish. */
+  private acceptingHolds(): boolean {
+    return this.holds?.accepting === true && this._slotTable !== undefined;
   }
 
   /**
-   * Run `run`, a request's closes and replacements, for a lane that holds (`held`) the ring of any
-   * pipe end it closes; the ring the lane releases now (`ReplyFlagBit.RELEASE_HERE`), if any.
+   * Run `run`, a request's closes and replacements, for a lane that holds (`held`) the endpoint of
+   * any slot it closes; the endpoint the lane releases now (`ReplyFlagBit.RELEASE_HERE`), if any.
    */
-  releasing(held: boolean, run: () => void): PipeRingRelease | undefined {
-    if (!this.rings) {
+  releasing(held: boolean, run: () => void): EndpointRelease | undefined {
+    if (!this.holds) {
       run();
       return undefined;
     }
-    return this.rings.releasing(held, run);
+    return this.holds.releasing(held, run);
   }
 
   /**
@@ -994,7 +1016,7 @@ export class ProcessFdTable {
   ): ({ readonly ofd: CanonicalOfd } & PipeRingBinding) | undefined {
     this.requireWasiRight(fd, incarnation, right);
     const ofd = this.require(fd).ofd;
-    const binding = this.rings?.ring(ofd);
+    const binding = this.holds?.ring(ofd);
     return binding === undefined ? undefined : { ofd, ...binding };
   }
 
@@ -1109,7 +1131,7 @@ export class ProcessFdTable {
     if (prev) prev.ofd.unbindSlotTable(this);
     ofd.bindSlotTable(this);
     this.syncSlot(next);
-    if (prev) this.rings?.unbound(prev.ofd);
+    if (prev) this.holds?.unbound(prev.ofd);
     if (prev) this.reclaimEntry(prev);
     return targetFd;
   }
@@ -1230,7 +1252,7 @@ export class ProcessFdTable {
   private dropMoved(src: ProcessFdEntry): void {
     this.entries.delete(src.fd);
     src.ofd.unbindSlotTable(this);
-    this.rings?.unbound(src.ofd);
+    this.holds?.unbound(src.ofd);
     this.dirtySlots?.add(src.fd);
     this.clearSlotCell(src.fd);
     this.trackReclaim(src.ofd.drop());
@@ -1290,7 +1312,8 @@ export class ProcessFdTable {
   describe(fd: number, expectedIncarnation?: number): SlotDescription {
     const entry = this.requireGrant(fd, undefined, expectedIncarnation);
     const meta = slotMetaForResource(entry.ofd.resource);
-    const ring = this.rings?.ring(entry.ofd)?.ring;
+    const ring = this.holds?.ring(entry.ofd)?.ring;
+    const held = this.holds?.holds(entry.ofd) === true;
     return {
       fd,
       generation: this.slotGeneration(fd),
@@ -1302,7 +1325,7 @@ export class ProcessFdTable {
       cloexec: entry.cloexec,
       access: rightsToSlotAccess(entry.rights) & meta.accessMask,
       grant: entry.grant,
-      relay: meta.relay || ring !== undefined,
+      relay: meta.relay || held,
       directoryWake: ring?.directoryWake === true,
       directory:
         entry.ofd.resource.kind === OfdResourceKind.VFS && entry.ofd.resource.file.directory,
@@ -1379,7 +1402,7 @@ export class ProcessFdTable {
         pinRegistry: options.pinRegistry ?? this.pinRegistry,
         onLastFdClosed: options.onLastFdClosed ?? this.onLastFdClosed,
         onLastRef: options.onLastRef ?? this.onLastRef,
-        pipeRings: this.pipeRingHooks,
+        endpointHolds: this.holdHooks,
       },
       true,
     );
@@ -1401,7 +1424,7 @@ export class ProcessFdTable {
       pinRegistry: this.pinRegistry,
       onLastFdClosed: this.onLastFdClosed,
       onLastRef: this.onLastRef,
-      pipeRings: this.pipeRingHooks,
+      endpointHolds: this.holdHooks,
     });
   }
 
@@ -1444,7 +1467,7 @@ export class ProcessFdTable {
       pinRegistry: options.pinRegistry ?? this.pinRegistry,
       onLastFdClosed: options.onLastFdClosed ?? this.onLastFdClosed,
       onLastRef: options.onLastRef ?? this.onLastRef,
-      pipeRings: this.pipeRingHooks,
+      endpointHolds: this.holdHooks,
     });
   }
 
@@ -1462,7 +1485,7 @@ export class ProcessFdTable {
       pinRegistry: options.pinRegistry ?? this.pinRegistry,
       onLastFdClosed: options.onLastFdClosed ?? this.onLastFdClosed,
       onLastRef: options.onLastRef ?? this.onLastRef,
-      pipeRings: this.pipeRingHooks,
+      endpointHolds: this.holdHooks,
     });
   }
 
@@ -1491,7 +1514,7 @@ export class ProcessFdTable {
       pinRegistry: options.pinRegistry ?? this.pinRegistry,
       onLastFdClosed: options.onLastFdClosed ?? this.onLastFdClosed,
       onLastRef: options.onLastRef ?? this.onLastRef,
-      pipeRings: this.pipeRingHooks,
+      endpointHolds: this.holdHooks,
     });
   }
 
@@ -1542,7 +1565,7 @@ export class ProcessFdTable {
       this.dirtySlots?.add(entry.fd);
       this.clearSlotCell(entry.fd);
     }
-    for (const entry of detached) this.rings?.unbound(entry.ofd);
+    for (const entry of detached) this.holds?.unbound(entry.ofd);
     return detached;
   }
 
@@ -1559,7 +1582,7 @@ export class ProcessFdTable {
       this.dirtySlots?.add(entry.fd);
       this.clearSlotCell(entry.fd);
     }
-    for (const entry of detached) this.rings?.unbound(entry.ofd);
+    for (const entry of detached) this.holds?.unbound(entry.ofd);
     for (const entry of detached) this.cancelWaitersForEntry(entry);
     for (const entry of detached) this.reclaimEntry(entry);
   }
@@ -1614,7 +1637,7 @@ export class ProcessFdTable {
     entry.ofd.unbindSlotTable(this);
     this.dirtySlots?.add(fd);
     this.clearSlotCell(fd);
-    this.rings?.unbound(entry.ofd);
+    this.holds?.unbound(entry.ofd);
     this.reclaimEntry(entry);
   }
 
@@ -1637,8 +1660,8 @@ export class ProcessFdTable {
   detachAllForExit(options?: { readonly releaseTaskLocks?: boolean }): ProcessFdEntry[] {
     this.exited = true;
     this.deferredLockReleases.clear();
-    // The process's rings are revoked as it stops; none is released for it here.
-    this.rings?.forget();
+    // The process's endpoints are revoked as it stops; none is released for it here.
+    this.holds?.forget();
     const all = Array.from(this.entries.values());
     this.entries.clear();
     this.reserved.clear();
@@ -1666,7 +1689,7 @@ export class ProcessFdTable {
     this.exited = true;
     this.deferredLockReleases.clear();
     // The process lives on in its successor, which holds its own references.
-    this.rings?.retireAll();
+    this.holds?.retireAll();
     const all = Array.from(this.entries.values());
     this.entries.clear();
     this.reserved.clear();
