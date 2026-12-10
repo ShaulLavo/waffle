@@ -56,15 +56,16 @@ export class KernelPipeRings implements PipeRingHooks {
 
   private source(): PipeRingSource {
     return {
-      map: (pipeId) => this.request(pipeId),
+      map: (pipeId, installer) => this.request(pipeId, installer),
       unmap: (pipeId) => this.emit()?.({ type: PipeRingEventType.RELEASED, pipeId }),
     };
   }
 
-  private request(pipeId: string): Promise<PipeSharedHandle | undefined> {
+  private request(pipeId: string, installer: number): Promise<PipeSharedHandle | undefined> {
     return askPage(this.emit(), this.active(), (reply) => ({
       type: PipeRingEventType.REQUEST,
       pipeId,
+      installer,
       reply,
     }));
   }

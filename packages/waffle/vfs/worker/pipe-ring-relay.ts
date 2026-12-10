@@ -11,8 +11,11 @@ import {
 
 /** Where the kernel maps the pipes whose rings it holds: the page that attached them. */
 export interface PipeRingSource {
-  /** The pipe's shared state, or `undefined` once nothing serves it. */
-  map(pipeId: string): Promise<PipeSharedHandle | undefined>;
+  /**
+   * The pipe's shared state, once the root of fs context `installer`, which installed an end of
+   * it, attached it; `undefined` once nothing serves it.
+   */
+  map(pipeId: string, installer: number): Promise<PipeSharedHandle | undefined>;
   /** The kernel no longer maps the pipe. */
   unmap(pipeId: string): void;
 }
@@ -23,6 +26,8 @@ export interface PipeRelayTarget {
   readonly direction: PipeDirection;
   /** The end's description (`CanonicalOfd.id`), a user of the pipe's mapping. */
   readonly descriptionId: bigint;
+  /** The fs context whose lane installed the end. */
+  readonly installer: number;
 }
 
 /** An `ENDPOINT_IO` reply: `res`, and how many bytes of the reply payload it filled. */
@@ -69,7 +74,7 @@ export class PipeRingRelay {
     count: number,
     reply: Uint8Array,
   ): Promise<RelayReply> {
-    const pipe = await this.use(target.ring.pipeId, target.descriptionId);
+    const pipe = await this.use(target);
     if (!pipe) throw new VfsErrnoError(Errno.ENOTSUP, "The pipe is not served to the kernel");
     return transfer(pipe.view(reservation(target)), op, request, count, reply);
   }
@@ -96,7 +101,7 @@ export class PipeRingRelay {
 
   private async release(retirement: PipeEndRetirement): Promise<void> {
     try {
-      const pipe = await this.use(retirement.ring.pipeId, retirement.descriptionId);
+      const pipe = await this.use(retirement);
       if (!pipe) throw new PipeRingFault(retirement.ring.pipeId);
       await retirement.unpinned;
       pipe.release(reservation(retirement));
@@ -105,10 +110,17 @@ export class PipeRingRelay {
     }
   }
 
-  private use(pipeId: string, descriptionId: bigint): Promise<SharedPipe | undefined> {
+  private use({
+    ring,
+    descriptionId,
+    installer,
+  }: PipeRelayTarget): Promise<SharedPipe | undefined> {
+    const pipeId = ring.pipeId;
     let mapped = this.pipes.get(pipeId);
     if (!mapped) {
-      const pipe = this.source.map(pipeId).then((handle) => handle && new SharedPipe(handle));
+      const pipe = this.source
+        .map(pipeId, installer)
+        .then((handle) => handle && new SharedPipe(handle));
       mapped = { pipe, users: new Set() };
       this.pipes.set(pipeId, mapped);
     }

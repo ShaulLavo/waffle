@@ -1,6 +1,5 @@
-import type { WorkerPipeBroker } from "../../proc/worker-pipes.js";
 import type { KernelEndpointServer } from "../../vfs/worker/host-client.js";
-import type { ServedCursors } from "./served-cursors.js";
+import type { ServedAttachments } from "./served-attachments.js";
 
 /**
  * The launched images that may still map each process directory. An image leaves once its
@@ -99,22 +98,18 @@ export class KernelMappedPipes {
   }
 }
 
-/** The page's pipes, as the kernel's pipe-ring server reads them. */
-type ServedPipes = Pick<WorkerPipeBroker, "sharedHandle" | "rootOf">;
-
 /**
  * Serve the page's pipes to the fs kernel, which counts as a mapper of each pipe's root
  * directory in `ledger` until it lets the pipe go, and the synthetic-file cursors guests posted.
  */
 export function kernelEndpointServer(
-  pipes: ServedPipes,
+  { pipes, cursors }: Pick<ServedAttachments, "pipes" | "cursors">,
   ledger: KernelMappedPipes,
-  cursors: ServedCursors,
   report: (error: unknown) => void,
 ): KernelEndpointServer {
   return {
-    map(pipeId) {
-      const handle = pipes.sharedHandle(pipeId);
+    async map(pipeId, installer) {
+      const handle = await pipes.sharedHandle(pipeId, installer);
       if (!handle) return undefined;
       // A map that cannot be charged is still served: refusing it would leak the ring reference
       // the kernel maps the pipe to release.

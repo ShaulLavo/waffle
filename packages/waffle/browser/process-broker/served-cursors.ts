@@ -1,39 +1,18 @@
 import { CURSOR_CELL_BYTES } from "../../core/virtual-cursor.js";
+import { NoticeWaits, type NoticeWaitsHost } from "./notice-waits.js";
 
 interface PostedCursor {
   readonly rootPid: number;
   readonly cell: SharedArrayBuffer;
 }
 
-/** A kernel request for a cell not posted yet, bound to its installer's root when known. */
-interface WaitingRequest {
-  readonly rootPid: number | undefined;
-  readonly resolve: (cell: SharedArrayBuffer | undefined) => void;
-}
-
-export interface ServedCursorsHost {
-  /** The root of the live process with fs context `context`; `undefined` once it is gone. */
-  rootOf(context: number): number | undefined;
-  /**
-   * Every live image of root `rootPid` (of every root, when `undefined`) has had each notice it
-   * counted dispatched. An image whose join released before then lost the rest with it.
-   */
-  noticesArrived(rootPid: number | undefined): boolean;
-}
-
 /**
  * The synthetic-file offset cells guests posted on their images' attachment ports, served to the
  * fs kernel by id. A lane posts a cell before it installs the file's kernel slot, on another
- * channel, so a kernel request can arrive first and waits for the post.
- *
- * Each wait ends. The installing lane counts its post before it installs, and the kernel asks only
- * after the install, so by the time a request arrives its post is counted on its image's join.
- * While some image of the installer's root still has counted notices in flight, the post may be
- * among them and the request waits. Once none does, an id still unknown can no longer arrive: the
- * image that counted it stopped, and its join released, before the post was delivered. The
- * request is then answered `undefined`, and the kernel fails the operation `EIO`. A request also
- * ends with the description's release: the kernel asks only while the description is open, so the
- * release follows. When the installer's process is gone, every root's images are checked.
+ * channel, so a kernel request can arrive first and waits for the post (`NoticeWaits`). A post
+ * that can no longer arrive is answered `undefined`, and the kernel fails the operation `EIO`. A
+ * request also ends with the description's release: the kernel asks only while the description is
+ * open, so the release follows.
  *
  * What the page holds goes with the kernel's release, the guest's withdrawal of a refused install,
  * or the poster's root: a root's retirement drops every cell its processes posted, including one
@@ -46,9 +25,11 @@ export class ServedCursors {
   readonly #posted = new Map<string, PostedCursor>();
   /** Ids the kernel released before their posts arrived. */
   readonly #releasedEarly = new Set<string>();
-  readonly #waiting = new Map<string, WaitingRequest[]>();
+  readonly #notices: NoticeWaits;
 
-  constructor(private readonly host: ServedCursorsHost) {}
+  constructor(private readonly host: NoticeWaitsHost) {
+    this.#notices = new NoticeWaits(host);
+  }
 
   /** Cells the page holds now. */
   get size(): number {
@@ -66,27 +47,19 @@ export class ServedCursors {
     if (!(cell instanceof SharedArrayBuffer) || cell.byteLength !== CURSOR_CELL_BYTES) return;
     if (this.#releasedEarly.delete(cursorId)) return;
     this.#posted.set(cursorId, { rootPid, cell });
-    this.#settle(cursorId, cell);
+    this.#notices.arrived(cursorId);
   }
 
   /**
    * Cursor `cursorId`'s cell, which a lane of fs context `installer` posted. `undefined` when the
    * description goes first, when the post can no longer arrive, or when another root posted it.
    */
-  cursor(cursorId: string, installer: number): Promise<SharedArrayBuffer | undefined> {
+  async cursor(cursorId: string, installer: number): Promise<SharedArrayBuffer | undefined> {
     const rootPid = this.host.rootOf(installer);
+    if (!this.#posted.has(cursorId)) await this.#notices.until(cursorId, rootPid);
     const posted = this.#posted.get(cursorId);
-    if (posted) {
-      const foreign = rootPid !== undefined && posted.rootPid !== rootPid;
-      return Promise.resolve(foreign ? undefined : posted.cell);
-    }
-    if (this.host.noticesArrived(rootPid)) return Promise.resolve(undefined);
-    return new Promise((resolve) => {
-      const request = { rootPid, resolve };
-      const waiting = this.#waiting.get(cursorId);
-      if (waiting) waiting.push(request);
-      else this.#waiting.set(cursorId, [request]);
-    });
+    const foreign = rootPid !== undefined && posted?.rootPid !== rootPid;
+    return foreign ? undefined : posted?.cell;
   }
 
   /**
@@ -94,12 +67,7 @@ export class ServedCursors {
    * root, or of an unknown one, whose post can no longer arrive is answered `undefined`.
    */
   noticed(rootPid: number): void {
-    for (const [cursorId, requests] of this.#waiting) {
-      const kept = requests.filter((request) => !this.#lost(request, rootPid));
-      if (kept.length === requests.length) continue;
-      if (kept.length) this.#waiting.set(cursorId, kept);
-      else this.#waiting.delete(cursorId);
-    }
+    this.#notices.noticed(rootPid);
   }
 
   /**
@@ -109,7 +77,7 @@ export class ServedCursors {
    */
   released(cursorId: string): void {
     if (!this.#posted.delete(cursorId)) this.#releasedEarly.add(cursorId);
-    this.#settle(cursorId, undefined);
+    this.#notices.arrived(cursorId);
   }
 
   /** The kernel refused the slot `cursorId` was posted for; the post came first on the same port. */
@@ -126,20 +94,5 @@ export class ServedCursors {
       if (posted.rootPid === rootPid) this.#posted.delete(cursorId);
     }
     this.#releasedEarly.clear();
-  }
-
-  /** Answers `request` with `undefined` when its post can no longer arrive. */
-  #lost(request: WaitingRequest, rootPid: number): boolean {
-    if (request.rootPid !== undefined && request.rootPid !== rootPid) return false;
-    if (!this.host.noticesArrived(request.rootPid)) return false;
-    request.resolve(undefined);
-    return true;
-  }
-
-  #settle(cursorId: string, cell: SharedArrayBuffer | undefined): void {
-    const waiting = this.#waiting.get(cursorId);
-    if (!waiting) return;
-    this.#waiting.delete(cursorId);
-    for (const request of waiting) request.resolve(cell);
   }
 }
