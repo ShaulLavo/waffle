@@ -28,7 +28,7 @@ import {
   FDFLAG_SYNC,
 } from "./fd-flags.js";
 import { NodeKinds } from "./node-kinds.js";
-import { O_CREAT, O_EXCL, PREVIEW1_OFLAGS } from "./wasi/preview1-flags.js";
+import { O_CREAT, O_DIRECTORY, O_EXCL, O_TRUNC, PREVIEW1_OFLAGS } from "./wasi/preview1-flags.js";
 import { OpenAccess } from "./open-access.js";
 import { SyntheticName } from "./synthetic-names.js";
 import {
@@ -101,8 +101,8 @@ export function reopenDescriptor(
   base = BigInt.asUintN(64, base);
   inheriting = BigInt.asUintN(64, inheriting);
   if (source.resource.kind === NodeKinds.DEVICE && source.resource.virtualFile) {
-    if (oflags & 2) return -54;
-    if ((oflags & 8) !== 0 || (base & WRITE) !== 0n) return -2;
+    if (oflags & O_DIRECTORY) return -54;
+    if ((oflags & O_TRUNC) !== 0 || (base & WRITE) !== 0n) return -2;
     const rights = resolveNonFileRights(
       source,
       base,
@@ -115,8 +115,8 @@ export function reopenDescriptor(
     return table.open(createSyntheticFile(file, text, fdflags), rights.base, rights.inheriting);
   }
   if (source.resource.kind !== NodeKinds.FILE) {
-    if (oflags & 2 && source.resource.kind !== NodeKinds.DIRECTORY) return -54;
-    if (oflags & 8 && source.resource.kind === NodeKinds.DIRECTORY) return -31;
+    if (oflags & O_DIRECTORY && source.resource.kind !== NodeKinds.DIRECTORY) return -54;
+    if (oflags & O_TRUNC && source.resource.kind === NodeKinds.DIRECTORY) return -31;
     const access = source.resource.kind === NodeKinds.DIRECTORY ? WRITE : READ | WRITE;
     const rights = resolveNonFileRights(source, base, inheriting, intersectCapabilities, access);
     if (typeof rights === "number") return rights;
@@ -125,7 +125,7 @@ export function reopenDescriptor(
       rightsInheriting: rights.inheriting,
     });
   }
-  if (oflags & 2) return -54;
+  if (oflags & O_DIRECTORY) return -54;
   const root = table.rootPreopen();
   if (!root || !(root.rightsBase & PATH_OPEN)) return -76;
   if ((base & root.rightsInheriting) !== base) return -76;
@@ -140,7 +140,7 @@ export function reopenDescriptor(
   if (typeof modeRights === "number") return modeRights;
   base = modeRights.base;
   inheriting = modeRights.inheriting;
-  if (oflags & 8 && !(root.rightsBase & PATH_RESIZE)) return -76;
+  if (oflags & O_TRUNC && !(root.rightsBase & PATH_RESIZE)) return -76;
   const authority = root.resource.kind === NodeKinds.DIRECTORY ? root.resource.handle : undefined;
   const grant = { base, inheriting, authority };
   return reopenInode(table, fs, source.resource.handle, oflags, fdflags, grant);
@@ -160,9 +160,9 @@ function reopenInode(
   const stat = fs.stat(sourceHandle);
   if (stat.kind === NodeKinds.SOCKET) return -60;
   if (deniesAccess(fs, sourceHandle, base)) return -2;
-  if (oflags & 2) return -54;
+  if (oflags & O_DIRECTORY) return -54;
   // Linux ignores O_TRUNC on anything but a regular file, such as a FIFO.
-  const truncate = (oflags & 8) !== 0 && stat.kind === NodeKinds.FILE;
+  const truncate = (oflags & O_TRUNC) !== 0 && stat.kind === NodeKinds.FILE;
   const handle = fs.reopen(sourceHandle, { ...retainIntent(base, fdflags, truncate), grant });
   let owned = false;
   try {
@@ -200,10 +200,10 @@ export function openInode(
   if (stat.kind === NodeKinds.SOCKET) return -60;
   // A filesystem create already decided access, including the creator's right to any new mode.
   if (!opened && deniesAccess(fs, handle, base)) return -2;
-  if (oflags & 2 && kind !== NodeKinds.DIRECTORY) return -54;
-  if (oflags & 8 && kind === NodeKinds.DIRECTORY) return -31;
+  if (oflags & O_DIRECTORY && kind !== NodeKinds.DIRECTORY) return -54;
+  if (oflags & O_TRUNC && kind === NodeKinds.DIRECTORY) return -31;
   // Linux ignores O_TRUNC on anything but a regular file, such as a FIFO.
-  if (oflags & 8 && stat.kind === NodeKinds.FILE) {
+  if (oflags & O_TRUNC && stat.kind === NodeKinds.FILE) {
     const error = fs.resize(handle, 0, true);
     if (error) return -error;
   }

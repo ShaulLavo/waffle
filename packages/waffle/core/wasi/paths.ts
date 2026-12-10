@@ -936,13 +936,13 @@ function cooperativeLookup(
   }
 }
 
-/** The error for opening what the lookup found (or did not find), if the open cannot proceed. */
 /** As Linux's `do_open` and `may_open`: an existing directory opened with O_CREAT, or for
  * writing, is EISDIR. */
 function refusesDirectory(oflags: number, write: boolean): boolean {
-  return write || (oflags & O_CREAT && !(oflags & O_DIRECTORY)) !== 0;
+  return write || ((oflags & O_CREAT) !== 0 && (oflags & O_DIRECTORY) === 0);
 }
 
+/** The error for opening what the lookup found (or did not find), if the open cannot proceed. */
 function refusedOpen(
   path: ResolvedPath,
   stat: FileStat | undefined,
