@@ -1,7 +1,7 @@
 import { parentPort, workerData } from "node:worker_threads";
 import { createJobStopController } from "../../browser/worker/job-stop.js";
 import { createFrontEndWaitImports } from "../../browser/worker/supervised-waits.js";
-import { ParkLaneWord } from "../../core/control/park-lane.js";
+import { ParkLaneWord, parkLaneStopAck } from "../../core/control/park-lane.js";
 import { terminalInterrupt } from "../../interrupt/check.js";
 import type { OutcomeWord } from "../../proc/outcome.js";
 
@@ -11,7 +11,6 @@ export interface FrontEndWaitInput {
   readonly memory: WebAssembly.Memory;
   readonly parkLane: SharedArrayBuffer;
   readonly jobStop: SharedArrayBuffer;
-  readonly jobStopAck: SharedArrayBuffer;
   readonly outcome: OutcomeWord;
   /** `[0]` is set once the waiter sits between its terminal check and its sleep; `[1]` lets it on. */
   readonly gate: Int32Array;
@@ -50,7 +49,8 @@ const jobStop = createJobStopController(
 );
 jobStop.bind(
   new Int32Array(input.jobStop),
-  new Int32Array(input.jobStopAck),
+  // An owner-registered image acknowledges in its park lane's own STOP_ACK word.
+  parkLaneStopAck(input.parkLane),
   undefined,
   new Int32Array(input.parkLane, ParkLaneWord.PARK * 4, 1),
 );

@@ -5,6 +5,7 @@ import { InterruptProfile } from "../core/interrupt-profile.js";
 import {
   PARK_LANE_BYTES,
   ParkLaneWord,
+  parkLaneStopAck,
   parkLaneWaitCells,
   readWaitRegistration,
 } from "../core/control/park-lane.js";
@@ -57,7 +58,6 @@ function startWaiter(width: 4 | 8, options: { window?: boolean; stopped?: boolea
     memory: new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true }),
     parkLane: new SharedArrayBuffer(PARK_LANE_BYTES),
     jobStop: new SharedArrayBuffer(4),
-    jobStopAck: new SharedArrayBuffer(4),
     outcome: outcomeWord(),
     gate: new Int32Array(new SharedArrayBuffer(8)),
     address: ADDRESS,
@@ -89,7 +89,7 @@ function startWaiter(width: 4 | 8, options: { window?: boolean; stopped?: boolea
   return {
     input,
     reply,
-    ack: new Int32Array(input.jobStopAck),
+    ack: parkLaneStopAck(input.parkLane),
     cells: parkLaneWaitCells(input.parkLane),
   };
 }
