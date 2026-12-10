@@ -802,16 +802,18 @@ jobs:
               - "packages/waffle/tests/udp-egress-browser-runner.ts"
               - "packages/waffle/tests/dns-libc.test.ts"
               - "packages/waffle/tests/dns-relay-libc.test.ts"
-              # Both halves of the relay DNS exchange that test resolves through.
-              - "packages/waffle-relay/src/dns-exchange.ts"
-              - "packages/waffle-relay/src/tcp-client.ts"
-              - "packages/waffle-relay/src/node-fetch.ts"
-              - "packages/waffle-relay/src/token.ts"
-              - "packages/waffle-relay/server/src/dns/**"
-              - "packages/waffle-relay/server/src/resolver.rs"
-              - "packages/waffle-relay/server/src/chain.rs"
-              - "packages/waffle-relay/conformance/launcher.ts"
-              - "packages/waffle-relay/conformance/launchers/native.ts"
+              # The relay that test resolves through, client and server, the same set the browser
+              # filter uses: the DNS exchange reaches shared dispatch, address classification and
+              # transport code, so a narrower list misses dependencies as they move.
+              - "packages/waffle-relay/src/**"
+              - "packages/waffle-relay/server/src/**"
+              - "packages/waffle-relay/server/vendor/**"
+              - "packages/waffle-relay/server/Cargo.*"
+              - "packages/waffle-relay/server/rust-toolchain.toml"
+              - "packages/waffle-relay/server/.cargo/**"
+              - "packages/waffle-relay/conformance/**"
+              - "packages/waffle-relay/scripts/build-server.ts"
+              - "packages/waffle-relay/package.json"
               - "packages/waffle/tests/dns-lab.ts"
               - "packages/waffle/tests/dns-world.ts"
               - "packages/waffle/tests/dns-cases.ts"

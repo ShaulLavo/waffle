@@ -808,6 +808,10 @@ test("relay consumers download one executable fixture before their gates", () =>
     "packages/waffle-relay/server/src/dns/scope.rs",
     "packages/waffle-relay/server/src/resolver.rs",
     "packages/waffle-relay/server/src/chain.rs",
+    "packages/waffle-relay/server/src/server.rs",
+    "packages/waffle-relay/server/src/address.rs",
+    "packages/waffle-relay/server/Cargo.lock",
+    "packages/waffle-relay/src/tcp-async.ts",
     "packages/waffle-relay/conformance/launcher.ts",
     "packages/waffle-relay/conformance/launchers/native.ts",
   ])
