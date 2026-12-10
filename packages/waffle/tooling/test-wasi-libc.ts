@@ -35,6 +35,7 @@ import {
 } from "../scripts/owned-command.ts";
 import { buildSignalFixtures } from "../tests/signal-libc-tooling.ts";
 import { buildSocketFixtures } from "./libc-socket-fixtures.ts";
+import { inPublicLoopback, publicLoopbackEnv } from "../tests/public-loopback.ts";
 import {
   buildRustSysrootFixtures,
   RUST_CWD_COMMAND_WASM,
@@ -1261,6 +1262,15 @@ async function runHostVerification(): Promise<void> {
         ],
         { ...process.env, WAFFLE_LIBC_FIXTURES: fixtures, WASI_LIBC_SCRATCH_ROOT: scratch },
       ),
+    () =>
+      run(
+        inPublicLoopback(["bun", "test", "./tests/udp-relay-libc.test.ts"]),
+        publicLoopbackEnv({
+          ...process.env,
+          WAFFLE_LIBC_FIXTURES: fixtures,
+          WASI_LIBC_SCRATCH_ROOT: scratch,
+        }),
+      ),
     () => verifyForkFixtures(forkToolRunner()),
     () => runNativeSignalCases(),
     () => runSteppedResetHandler(join(fixtures, "signal-guest.wasm")),
@@ -1345,6 +1355,21 @@ async function runVerificationPhase(): Promise<void> {
             "webkit",
           ],
           { ...process.env, WAFFLE_LIBC_FIXTURES: fixtures, WASI_LIBC_SCRATCH_ROOT: scratch },
+        ),
+      () =>
+        run(
+          inPublicLoopback([
+            "bun",
+            join(repo, "tests/udp-relay-browser-runner.ts"),
+            "chromium",
+            "firefox",
+            "webkit",
+          ]),
+          publicLoopbackEnv({
+            ...process.env,
+            WAFFLE_LIBC_FIXTURES: fixtures,
+            WASI_LIBC_SCRATCH_ROOT: scratch,
+          }),
         ),
       () =>
         run(["bun", join(repo, "tests/dns-browser-runner.ts"), "chromium", "firefox", "webkit"], {
@@ -1488,6 +1513,7 @@ async function runMain(): Promise<void> {
     "libc-udp.wasm",
     "libc-udp-egress.wasm",
     "libc-dns.wasm",
+    "libc-udp-relay.wasm",
     "libc-egress-spawner.wasm",
     "libc-sockets-stock.wasm",
     "libc-sockets-gc-unused.wasm",

@@ -2372,7 +2372,11 @@ socket to an ephemeral port if it has none; `connect` to an external peer only c
 caller has `datagram` and opens nothing. The association stays bound to the record that opened
 it: a send on it by a process holding any other record, or none, returns `EACCES`, including
 through an inherited descriptor. A process with the same record, such as a spawned child that
-inherited it, sends on it normally. Receiving needs no authority.
+inherited it, sends on it normally. Receiving needs no authority. Each datagram's target is
+`{ host, port, names? }`: the numeric peer and the names the calling process's record holds for it,
+chosen as for TCP above but read when the send commits. A committed datagram may wait in the queue,
+so a name can expire before the connector sees it. That is harmless: the relay looks each name up
+again and admits `host` only if the name still answers it.
 
 A send commits when the socket queues it for the association, before the association has
 opened; the call then returns the datagram's length and never reports it retryable. The queue

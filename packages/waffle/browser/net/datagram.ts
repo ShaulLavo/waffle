@@ -368,7 +368,7 @@ export class DatagramSocket implements DatagramReceiver, EgressLinkHost {
   send(bytes: Uint8Array, route: DatagramDestination, egress: NetworkEgress | undefined): number {
     if (this.endpoint.shutWr) return EPIPE;
     if (bytes.byteLength > PAYLOAD_MAX[route.traffic]) return EMSGSIZE;
-    if (route.external) return this.sendExternal(route.external, bytes, egress);
+    if (route.external) return this.sendExternal(this.named(route.external, egress), bytes, egress);
     const bound = this.autobind();
     if (bound !== 0) return bound;
     const binding = this.binding!;
@@ -379,6 +379,15 @@ export class DatagramSocket implements DatagramReceiver, EgressLinkHost {
       this.endpoint.notifyChange();
     }
     return 0;
+  }
+
+  /**
+   * `target` with the names whose answers gave `egress` its address, read as the datagram
+   * commits; the egress authorizes with them, and they never redirect it.
+   */
+  private named(target: NetDatagramTarget, egress: NetworkEgress | undefined): NetDatagramTarget {
+    const names = this.namespace.nameHints.names(egress, target.host);
+    return names?.length ? { host: target.host, port: target.port, names } : target;
   }
 
   /**

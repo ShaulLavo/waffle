@@ -74,6 +74,18 @@ export async function buildSocketFixtures(
   await run(
     wasm.concat([
       "-Wextra",
+      "-Wl,--gc-sections",
+      join(repo, "tests/fixtures/libc-udp-relay.c"),
+      commandCwdObject,
+      processObject,
+      socketsObject,
+      "-o",
+      join(root, "libc-udp-relay.wasm"),
+    ]),
+  );
+  await run(
+    wasm.concat([
+      "-Wextra",
       join(repo, "tests/fixtures/libc-egress-spawner.c"),
       commandCwdObject,
       processObject,

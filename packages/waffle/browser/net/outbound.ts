@@ -47,8 +47,14 @@ export type NetResolve = (query: Uint8Array, signal: AbortSignal) => Promise<Uin
 
 /** Numeric destination of one outbound datagram. */
 export interface NetDatagramTarget {
+  /** The peer's IP literal. */
   readonly host: string;
   readonly port: number;
+  /**
+   * Up to two names, the most recent first, whose live DNS answers through the kernel forwarder
+   * gave this process's egress record `host`, as `NetOutboundTarget.names`.
+   */
+  readonly names?: readonly string[];
 }
 
 /** One outbound UDP association: datagrams to many peers, replies only from those peers. */
