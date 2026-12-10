@@ -25,8 +25,10 @@ import { createKernelLane, type KernelLane } from "./kernel-lane.js";
 import { ownerTtyTransport, type TtyLaneArea } from "./tty-lane-transport.js";
 import {
   fdstatLane,
+  fifoProfile,
   filestatLane,
   ioctlLane,
+  mkfifoLane,
   openLane,
   relayLanePreview1,
   seekLane,
@@ -54,6 +56,8 @@ interface Start {
   readonly tty?: TtyLaneArea;
   /** Lane B is a process of its own, with its own `/` preopen, not a sibling of lane A. */
   readonly own?: boolean;
+  /** The lane makes FIFOs: it links the libc profile with `path_mkfifo`. */
+  readonly fifos?: boolean;
 }
 
 /**
@@ -246,12 +250,15 @@ function run(target: KernelLane, request: RelayLaneRequest): unknown {
       );
     case RelayLaneOp.OPEN:
       return openLane(target, request.text ?? "", request);
+    case RelayLaneOp.MKFIFO:
+      return { errno: mkfifoLane(target, request.text ?? "") };
   }
 }
 
 async function start(data: Start): Promise<void> {
   lane = createKernelLane({ client: data.connection, dispose() {} }, relayLanePreview1(), {
     sibling: data.own !== true,
+    ...(data.fifos ? { profile: fifoProfile() } : {}),
   });
   // The raw relay requests some tests make go straight through a client of their own.
   relay = endpointRelayClient(lane.fs.client, lane.fs.descriptorControl);

@@ -16,11 +16,12 @@ import { describeResource, type Stream } from "../../core/descriptors.js";
 import { RIGHT_FD_READ, RIGHT_FD_WRITE, RIGHT_POLL_FD_READWRITE } from "../../core/rights.js";
 import { PipeController, PipePublicationRegistry } from "../../proc/pipes.js";
 import { WorkerPipeBroker } from "../../proc/worker-pipes.js";
-import { guestModule } from "./publication-wasm.js";
 import type { VfsConnection, VfsIdentity } from "../../vfs/runtime-bridge.js";
 import { createKernelLane, type KernelLane } from "./kernel-lane.js";
 import type { TtyLaneArea } from "./tty-lane-transport.js";
 import {
+  fifoProfile,
+  mkfifoLane,
   openLane,
   RelayControl,
   RELAY_CONTROL_BYTES,
@@ -174,18 +175,10 @@ export interface RelayLanes {
   retireB(): void;
 }
 
-/** What the lanes serve beyond the pipes their tests install. */
-const MKFIFO_PATH = 1792;
-const MKFIFO_MODE = 0o644;
+/** Where `truncate` stages its path in lane A's memory. */
+const TRUNCATE_PATH = 1792;
 /** The `/` preopen lane A starts with. */
 const ROOT_FD = 3;
-
-function fifoProfile(): WebAssembly.Module {
-  return guestModule("runtime_fs", [
-    { name: "path_mkfifo", parameters: ["i32", "i32", "i32", "i32"] },
-    { name: "path_truncate", parameters: ["i32", "i32", "i32", "i64"] },
-  ]);
-}
 
 interface HeldNotices {
   deliver(): void;
@@ -444,15 +437,11 @@ export async function withRelayLanes(
       terminal,
       pipe,
       createdFifos,
-      mkfifo: (name) => {
-        const bytes = utf8.encode(name);
-        new Uint8Array(first.memory.buffer).set(bytes, MKFIFO_PATH);
-        return first.profileCall("path_mkfifo", ROOT_FD, MKFIFO_PATH, bytes.length, MKFIFO_MODE);
-      },
+      mkfifo: (name) => mkfifoLane(first, name),
       truncate: (name, size) => {
         const bytes = utf8.encode(name);
-        new Uint8Array(first.memory.buffer).set(bytes, MKFIFO_PATH);
-        return first.profileCall("path_truncate", ROOT_FD, MKFIFO_PATH, bytes.length, size);
+        new Uint8Array(first.memory.buffer).set(bytes, TRUNCATE_PATH);
+        return first.profileCall("path_truncate", ROOT_FD, TRUNCATE_PATH, bytes.length, size);
       },
       directories,
       registries,
