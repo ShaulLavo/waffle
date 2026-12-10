@@ -28,7 +28,7 @@ import {
   FD_RIGHT_READ,
   FD_RIGHT_SOCK,
   FD_RIGHT_STAT,
-  KernelProcessTable,
+  FsContextTable,
   SlotAccess,
   SlotKind,
 } from "../vfs/kernel/index.js";
@@ -597,7 +597,7 @@ test("T-I1: opens and pipes racing from sibling lanes on two threads get distinc
 test("a sibling lane must attach with its context's caller", async () => {
   const engine = new VfsEngine();
   await engine.mount({ at: "/", driver: new TmpfsDriver({ rootMode: 0o777 }) });
-  const processTable = new KernelProcessTable(engine);
+  const processTable = new FsContextTable(engine);
   const supervisor = new LaneSupervisor({ ownerEpoch: 1 });
   const dispatcher = new VfsKernelDispatcher(engine, supervisor, { processTable });
   const ports: MessagePort[] = [];

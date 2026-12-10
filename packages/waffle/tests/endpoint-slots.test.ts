@@ -12,7 +12,7 @@ import { PipeController } from "../proc/pipes.js";
 import { deviceEndpointId, runtimeTerminalUnit } from "../core/slot-kind.js";
 import { SyntheticFile, syntheticFileCode } from "../core/synthetic-files.js";
 import { Errno, VfsErrnoError } from "../vfs/errno.js";
-import { KernelProcessTable, SlotAccess, SlotKind } from "../vfs/kernel/index.js";
+import { FsContextTable, SlotAccess, SlotKind } from "../vfs/kernel/index.js";
 import { VfsEngine } from "../vfs/engine.js";
 import { createSiblingVfsIdentity, type VfsConnection } from "../vfs/runtime-bridge.js";
 import { TmpfsDriver } from "../vfs/tmpfs.js";
@@ -172,7 +172,7 @@ test("a host stream and a terminal-less stream are bound as host devices", () =>
 test("INSTALL_ENDPOINT refuses guest-chosen pipe ids, zero terminal ids, unknown devices and non-endpoint kinds", async () => {
   const engine = new VfsEngine();
   await engine.mount({ at: "/", driver: new TmpfsDriver({ rootMode: 0o777 }) });
-  const table = new KernelProcessTable(engine);
+  const table = new FsContextTable(engine);
   const proc = table.createProcess({
     context: 77,
     caller: { contextKey: 77, uid: 0, gid: 0, umask: 0o022 },
@@ -252,7 +252,7 @@ test("INSTALL_ENDPOINT refuses guest-chosen pipe ids, zero terminal ids, unknown
 test("INSTALL_ENDPOINT opens only a terminal slave through /dev/tty", async () => {
   const engine = new VfsEngine();
   await engine.mount({ at: "/", driver: new TmpfsDriver({ rootMode: 0o777 }) });
-  const proc = new KernelProcessTable(engine).createProcess({
+  const proc = new FsContextTable(engine).createProcess({
     context: 78,
     caller: { contextKey: 78, uid: 0, gid: 0, umask: 0o022 },
   });

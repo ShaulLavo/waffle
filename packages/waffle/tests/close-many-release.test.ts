@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { EAGAIN } from "../core/control/errno.js";
 import { PipeDirection } from "../core/slot-kind.js";
 import { PipeController, SharedPipe } from "../proc/pipes.js";
-import type { KernelProcessTable } from "../vfs/kernel/index.js";
+import type { FsContextTable } from "../vfs/kernel/index.js";
 import {
   EndpointHolds,
   HeldEndpointKind,
@@ -54,7 +54,7 @@ function host(processTable: unknown, replies: string[]): Phase2DispatchHost {
   const payload = new Uint8Array(LANE_PAYLOAD_BYTES);
   return {
     engine: undefined as unknown as VfsEngine,
-    processTable: processTable as KernelProcessTable,
+    processTable: processTable as FsContextTable,
     canAdmit: () => true,
     finishOk: () => replies.push("ok"),
     finishReleasing: () => replies.push("releasing"),
