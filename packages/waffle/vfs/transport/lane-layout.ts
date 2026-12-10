@@ -289,6 +289,17 @@ export const VfsOpcode = {
    * allocates it (the guest's host-call descriptor). Refused with `EBUSY` while a slot holds it.
    */
   RESERVE_FD: 78,
+  /**
+   * Serve one nonblocking transfer on a pipe end whose ring the calling realm cannot map: the end
+   * the caller's slot `arg0` binds at incarnation `arg2`, whose ring the kernel holds for the lane
+   * that installed it. `flags` is the `EndpointIoOp`; the slot's exact grant must hold
+   * `RIGHT_FD_READ`, `RIGHT_FD_WRITE` or `RIGHT_POLL_FD_READWRITE` for it. `READ` reads at most
+   * `arg1` bytes into the reply payload, `WRITE` writes the request payload, and `res` is the byte
+   * count. `POLL` replies with `EndpointReadiness` bits in `res`. A slot that is gone or replaced
+   * fails `EBADF`, a grant without the right `ENOTCAPABLE`, a transfer that would block `EAGAIN`,
+   * and an end whose ring the kernel does not hold `ENOTSUP`.
+   */
+  ENDPOINT_IO: 79,
 } as const;
 // Frozen in place: the owner-operations check reads the opcode table as a plain object literal.
 objectFreeze(VfsOpcode);
@@ -408,6 +419,38 @@ export const EndpointInstallFlag = objectFreeze({
   EXACT_FD: 0x40,
 } as const);
 
+/**
+ * `CLOSE` flag bits. A lane that holds the ring of the pipe end it closes says so with `HELD`; when
+ * the close removes the process's last slot of that end and nothing pins it, the reply carries
+ * `ReplyFlagBit.RELEASE_HERE` and the lane releases the ring reference itself. Otherwise the
+ * kernel releases it once the last slot goes and the pins drop.
+ */
+export const CloseFlag = objectFreeze({
+  HELD: 1,
+} as const);
+
+/**
+ * A `CLOSE_MANY` entry's fd word with this bit set names a slot whose pipe-end ring the lane
+ * holds, as `CloseFlag.HELD` does for `CLOSE`. Each entry's verdict is one reply payload byte,
+ * `ReplyFlagBit.RELEASE_HERE` or `0`.
+ */
+export const CLOSE_ENTRY_HELD = 0x8000_0000;
+
+/** `ENDPOINT_IO` operations. */
+export const EndpointIoOp = objectFreeze({
+  READ: 0,
+  WRITE: 1,
+  POLL: 2,
+} as const);
+export type EndpointIoOp = (typeof EndpointIoOp)[keyof typeof EndpointIoOp];
+
+/** `ENDPOINT_IO` `POLL` reply bits. */
+export const EndpointReadiness = objectFreeze({
+  READABLE: 1,
+  WRITABLE: 2,
+  HANGUP: 4,
+} as const);
+
 /** `DUP2` flag bits, beside `OpenFlagBit.CLOEXEC`. */
 export const Dup2Flag = objectFreeze({
   /** `dup3`: refuse `oldFd === newFd`. */
@@ -419,6 +462,11 @@ export const Dup2Flag = objectFreeze({
    * free at once while whatever still holds the slot, such as an operation in flight, keeps it.
    */
   PARK: 4,
+  /**
+   * The lane holds the ring of the pipe end at the destination slot, as `CloseFlag.HELD` says for
+   * `CLOSE`; the reply's `ReplyFlagBit.RELEASE_HERE` covers the replaced end.
+   */
+  REPLACED_HELD: 8,
 } as const);
 
 export const NarrowGrantFlag = objectFreeze({
@@ -494,6 +542,16 @@ export const ReplyFlagBit = objectFreeze({
   CACHEABLE: 1 << 0,
   /** Returned on ENOENT from STAT_AT when the immediate parent directory exists and is searchable. */
   PARENT_EXISTS: 1 << 1,
+  /**
+   * The request closed or replaced the calling process's last slot of a pipe end whose ring the
+   * lane said it holds, and nothing pins the end: the lane releases the ring reference now. The
+   * lane claims it by clearing the bit in `WORD_REPLY_FLAGS` with a compare-and-swap as it collects
+   * the reply. A kernel that ends the lane's attachment before that, by a detach or a re-attach
+   * that replaces it, clears it the same way and releases the reference itself, so exactly one
+   * side does. A `CLOSE_MANY` reply sets it when any entry's
+   * verdict byte does, and the verdicts count only while the lane's claim succeeded.
+   */
+  RELEASE_HERE: 1 << 2,
 } as const);
 
 export const ProbeFlagBit = objectFreeze({

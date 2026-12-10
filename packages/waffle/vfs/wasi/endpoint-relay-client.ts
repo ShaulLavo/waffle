@@ -1,0 +1,103 @@
+import type { Readiness } from "../../core/descriptors.js";
+import type { DescriptorControl } from "../../core/filesystem.js";
+import type { EndpointRelay, RelaySlot } from "../../core/relayed-pipe.js";
+import type { VfsGuestClient } from "../transport/guest-client.js";
+import {
+  EndpointIoOp,
+  EndpointReadiness,
+  LANE_PAYLOAD_BYTES,
+  VfsOpcode,
+} from "../transport/lane-layout.js";
+import { posixToWasiErrno } from "./errno-map.js";
+
+/** `ENDPOINT_IO` `POLL` packs the readable byte count above the readiness bits. */
+const NBYTES_SHIFT = 8n;
+
+function totalLength(chunks: readonly Uint8Array[]): number {
+  let total = 0;
+  for (const chunk of chunks) total += chunk.byteLength;
+  return total;
+}
+
+/** Copy `bytes` into `chunks` in order. */
+function scatter(bytes: Uint8Array, chunks: readonly Uint8Array[]): void {
+  let offset = 0;
+  for (const chunk of chunks) {
+    if (offset >= bytes.byteLength) return;
+    const part = bytes.subarray(offset, offset + chunk.byteLength);
+    chunk.set(part);
+    offset += part.byteLength;
+  }
+}
+
+/** At most one lane payload of `chunks`, in order. */
+function gather(chunks: readonly Uint8Array[]): Uint8Array {
+  const bytes = new Uint8Array(Math.min(totalLength(chunks), LANE_PAYLOAD_BYTES));
+  let offset = 0;
+  for (const chunk of chunks) {
+    if (offset >= bytes.byteLength) break;
+    const part = chunk.subarray(0, bytes.byteLength - offset);
+    bytes.set(part, offset);
+    offset += part.byteLength;
+  }
+  return bytes;
+}
+
+/**
+ * The kernel's endpoint relay over `client`'s lane, one `ENDPOINT_IO` per transfer, naming the
+ * slots `control` holds handles for. Only a lane that installs relayed pipes
+ * (`installRelayedPipes`) loads it.
+ */
+export function endpointRelayClient(
+  client: VfsGuestClient,
+  control: Pick<DescriptorControl, "inspectHandle">,
+): EndpointRelay {
+  const invoke = (op: EndpointIoOp, slot: RelaySlot, count: number, payload?: Uint8Array) =>
+    client.invokeSync(
+      VfsOpcode.ENDPOINT_IO,
+      op,
+      BigInt(slot.fd),
+      BigInt(count),
+      BigInt(slot.incarnation),
+      payload,
+    );
+  return {
+    slotOf(handle) {
+      const binding = control.inspectHandle(handle);
+      const live = binding?.snapshot;
+      // A handle whose slot closed or was replaced names no slot: the transfer fails `EBADF`.
+      return live && { fd: binding.kernelFd, incarnation: live.slotIncarnation };
+    },
+    tryRead(slot, chunks) {
+      const count = Math.min(totalLength(chunks), LANE_PAYLOAD_BYTES);
+      const reply = invoke(EndpointIoOp.READ, slot, count);
+      if (reply.errno !== 0) return -posixToWasiErrno(reply.errno);
+      const result = Number(BigInt.asIntN(64, reply.res));
+      if (result > 0) scatter(reply.payload.subarray(0, result), chunks);
+      return result;
+    },
+    tryWrite(slot, chunks) {
+      const reply = invoke(EndpointIoOp.WRITE, slot, 0, gather(chunks));
+      if (reply.errno !== 0) return -posixToWasiErrno(reply.errno);
+      return Number(BigInt.asIntN(64, reply.res));
+    },
+    readiness(slot): Readiness {
+      const reply = invoke(EndpointIoOp.POLL, slot, 0);
+      if (reply.errno !== 0) {
+        return {
+          readable: false,
+          writable: false,
+          hangup: false,
+          error: posixToWasiErrno(reply.errno),
+        };
+      }
+      const bits = Number(BigInt.asUintN(8, reply.res));
+      return {
+        readable: (bits & EndpointReadiness.READABLE) !== 0,
+        writable: (bits & EndpointReadiness.WRITABLE) !== 0,
+        hangup: (bits & EndpointReadiness.HANGUP) !== 0,
+        nbytes: Number(reply.res >> NBYTES_SHIFT),
+      };
+    },
+  };
+}

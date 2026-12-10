@@ -40,6 +40,14 @@ export function unmappableEndpoint(slotKind: number): Stream {
     tryWrite: refuse,
     readiness: () => ({ readable: false, writable: false, hangup: false, error: ENOTSUP }),
   };
+  return markUnmappableEndpoint(stream);
+}
+
+/**
+ * Record `stream` as an endpoint this realm cannot map, though it may reach it some other way (the
+ * kernel's relay): an exec or spawn that would carry it fails `ENOTSUP`.
+ */
+export function markUnmappableEndpoint<T extends Stream>(stream: T): T {
   reflectApply(weakMapSet, unmappableStreams, [stream, true]);
   return stream;
 }

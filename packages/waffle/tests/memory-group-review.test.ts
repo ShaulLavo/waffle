@@ -249,7 +249,13 @@ test("a settled external root no longer retains its group lease", async () => {
     throw new Error("unused");
   };
   const quiet = () => {};
-  const filesystem = { connect: refuse, revoke: quiet, reap: quiet, quiesce: async () => {} };
+  const filesystem = {
+    connect: refuse,
+    revoke: quiet,
+    reap: quiet,
+    quiesce: async () => {},
+    servePipeRings: () => Promise.resolve(),
+  };
   const table = new ProcessTable(identities);
   const registry = new ExecutableRegistry();
   const broker = new BrowserProcessBroker({

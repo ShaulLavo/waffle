@@ -358,6 +358,21 @@ export interface SlotGrantView {
 }
 
 /**
+ * The ring reference a pipe end holds: the pipe, by its stable id, and the process's ring of it
+ * (slot and incarnation) that the end reads or writes. A lane that installs a pipe end names it,
+ * so the kernel can serve the end to a lane that cannot map the ring and release the reference
+ * when the process's last slot of the end closes.
+ */
+export interface PipeRing {
+  readonly pipeId: string;
+  readonly pid: number;
+  readonly slot: number;
+  readonly incarnation: number;
+  /** The pipe's ring changes notify the installing process's directory wake word. */
+  readonly directoryWake: boolean;
+}
+
+/**
  * The kernel slot a stream without its own kernel handle is installed as: a pipe end, a terminal
  * endpoint or a device (`slotKind` is the fs kernel's `SlotKind`).
  */
@@ -367,6 +382,13 @@ export interface KernelEndpoint {
   readonly endpointId: number;
   /** A pipe's write end or a terminal pair's slave. */
   readonly secondary: boolean;
+  /** A pipe end's ring. */
+  readonly ring?: PipeRing;
+  /**
+   * The kernel holds `ring` for this end now: the end's own close no longer releases it, and the
+   * returned function does, once, when the kernel says the closing lane releases it.
+   */
+  holdRing?(): () => void;
 }
 
 /** A slot a table adopts: its binding and what the kernel says the slot holds. */
@@ -379,6 +401,11 @@ export interface AdoptedSlot {
   readonly append: boolean;
   /** The kernel serves the endpoint through a relay, never a direct mapping. */
   readonly relay: boolean;
+  /**
+   * A relayed pipe's ring notifies the process directory's wake word, which every lane of the
+   * process can wait on. Otherwise it notifies a word only the pipe's own mapping reaches.
+   */
+  readonly directoryWake: boolean;
 }
 
 /** Handle + kernel fd identity bound to one `DescriptorTable` entry. */
@@ -482,6 +509,7 @@ export interface DescriptorControl {
     readBase: bigint,
     writeBase: bigint,
     cloexec: boolean,
+    ends?: readonly [KernelEndpoint, KernelEndpoint],
   ): readonly [KernelBinding, KernelBinding] | number;
   /** Adopt an already-installed kernel fd into a fresh owned `FileHandle` (e.g. fork child mode). */
   adoptKernelFd?(kernelFd: number, nodeKind: FileStat["kind"]): KernelBinding;

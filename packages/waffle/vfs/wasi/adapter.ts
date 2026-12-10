@@ -41,6 +41,7 @@ import {
   VfsOpcode,
 } from "../transport/lane-layout.js";
 import {
+  closeHeldSlot,
   closeSlots,
   decodeSlotReply,
   grantOpenFlag,
@@ -85,6 +86,11 @@ import {
 import { CachedStatKind, type CachedStatAt, type HandleRecord } from "./handle-records.js";
 import { NodeKinds } from "../../core/node-kinds.js";
 import { OpenAccess } from "../../core/open-access.js";
+
+/** A slot a released handle frees, with the ring release a held pipe end's close may call for. */
+interface FreedSlot extends SlotClose {
+  readonly ringHold?: () => void;
+}
 
 const MAX_TRANSIENT_HANDLES = 256;
 const CWD_HANDLE: FileHandle = -1;
@@ -189,6 +195,14 @@ export class VfsWasiFileSystem implements FileSystem {
         rec.slotIncarnation = description.slotIncarnation;
         rec.description = description;
         rec.flagStep = undefined;
+      },
+      holdRing: (handle, release) => {
+        const rec = this.handles.get(handle);
+        if (rec?.kind === "open") rec.ringHold = release;
+      },
+      ringHold: (handle) => {
+        const rec = this.handles.get(handle);
+        return rec?.kind === "open" ? rec.ringHold : undefined;
       },
     });
     this.watches = createVfsWatchAdapter(this.client, (handle) => this.requireOpenFd(handle));
@@ -478,12 +492,14 @@ export class VfsWasiFileSystem implements FileSystem {
 
   release(handle: FileHandle): void {
     const freed = this.dropReference(handle);
-    if (freed) this.closeKernelFd(freed.fd, freed.incarnation);
+    if (!freed) return;
+    if (freed.ringHold) this.closeHeldKernelFd(freed.fd, freed.incarnation, freed.ringHold);
+    else this.closeKernelFd(freed.fd, freed.incarnation);
   }
 
   /** `release` each of `handles`, closing the kernel fds they free in one request, best effort. */
   releaseMany(handles: readonly FileHandle[]): void {
-    const freed: SlotClose[] = [];
+    const freed: FreedSlot[] = [];
     for (let index = 0; index < handles.length; index++) {
       const slot = this.dropReference(handles[index]!);
       if (slot) freed.push(slot);
@@ -491,14 +507,16 @@ export class VfsWasiFileSystem implements FileSystem {
     if (freed.length === 0) return;
     for (let index = 0; index < freed.length; index++) this.dropIncarnationCaches(freed[index]!.fd);
     try {
-      closeSlots(this.client, freed, LANE_PAYLOAD_BYTES);
+      closeSlots(this.client, freed, LANE_PAYLOAD_BYTES, (slot) =>
+        (slot as FreedSlot).ringHold?.(),
+      );
     } catch {
       // Best effort, as a single close is (a revoked lane leaves nothing to close).
     }
   }
 
   /** Drop one reference to `handle`; the kernel slot it frees, if that was the last. */
-  private dropReference(handle: FileHandle): SlotClose | undefined {
+  private dropReference(handle: FileHandle): FreedSlot | undefined {
     const rec = this.handles.get(handle);
     if (!rec) return undefined;
     if (rec.kind !== "open") {
@@ -508,7 +526,8 @@ export class VfsWasiFileSystem implements FileSystem {
     rec.refCount--;
     if (rec.refCount > 0) return undefined;
     this.handles.delete(handle);
-    return { fd: rec.fd, incarnation: rec.slotIncarnation ?? 0 };
+    const slot = { fd: rec.fd, incarnation: rec.slotIncarnation ?? 0 };
+    return rec.ringHold ? { ...slot, held: true, ringHold: rec.ringHold } : slot;
   }
 
   resolve(
@@ -1528,6 +1547,19 @@ export class VfsWasiFileSystem implements FileSystem {
   private dropScope(scope: number): void {
     this.lookups.dropScope(scope);
     this.dirCursors.delete(scope);
+  }
+
+  /**
+   * Close a kernel descriptor whose pipe-end ring the kernel holds for this lane, releasing the
+   * ring here when the kernel says so.
+   */
+  private closeHeldKernelFd(fd: number, incarnation: number, release: () => void): void {
+    this.dropIncarnationCaches(fd);
+    try {
+      if (closeHeldSlot(this.client, fd, incarnation)) release();
+    } catch {
+      // Best effort, as closeKernelFd: a slot already gone had its ring released by the kernel.
+    }
   }
 
   /** Close a kernel descriptor (guarded by its slot incarnation) and drop its scoped caches. */

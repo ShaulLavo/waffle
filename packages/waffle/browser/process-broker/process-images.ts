@@ -5,7 +5,7 @@ import { checkGuestImage } from "./guest-admission.js";
 import { filesystemIdentity } from "./descriptor-transport.js";
 import { HeldLanes } from "./held-lanes.js";
 import { HeldLifetimes } from "./held-lifetimes.js";
-import { MappedDirectories } from "./mapped-directories.js";
+import { KernelMappedPipes, MappedDirectories } from "./mapped-directories.js";
 import { WorkerStartError } from "../../proc/start-diagnostic.ts";
 import { requireGroupPlan } from "../../link/issuance.js";
 import { rememberOriginalGraphicsGrant, retainGraphicsControls } from "./graphics-launch.js";
@@ -234,6 +234,11 @@ export class ProcessImages {
   }
 
   readonly #directories = new MappedDirectories();
+  /** The pipes the fs kernel maps, counted as mappers of their roots' directories. */
+  readonly kernelPipes = new KernelMappedPipes(this.#directories, (rootPid) => {
+    const root = this.owners.rootDirectories.transportFor(rootPid);
+    return root && workerProcessDirectoryId(root);
+  });
   readonly #lifetimes: HeldLifetimes;
 
   allocateLifetime(directory: SharedArrayBuffer, pid: number): SharedArrayBuffer {

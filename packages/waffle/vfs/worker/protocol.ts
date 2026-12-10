@@ -252,10 +252,16 @@ export const KernelRequestType = objectFreeze({
   MOUNT_REMOVE: "mountRemove",
   VIEW_PORT: "viewPort",
   END_PARKED_WAITS: "endParkedWaits",
+  SERVE_PIPE_RINGS: "servePipeRings",
   DISPOSE: "dispose",
 } as const);
 
 export type KernelWorkerRequest =
+  | {
+      /** The page serves the pipes it attached: lanes may hand the kernel their rings from now. */
+      readonly id: number;
+      readonly type: typeof KernelRequestType.SERVE_PIPE_RINGS;
+    }
   | {
       readonly id: number;
       readonly type: typeof KernelRequestType.INIT;
@@ -739,6 +745,38 @@ interface HostLastRefDropNotification {
   readonly drop: LastRefDrop;
 }
 
+/** The notifications the kernel sends the page about the pipe rings it holds. */
+export const PipeRingEventType = objectFreeze({
+  REQUEST: "pipe-ring-request",
+  RELEASED: "pipe-ring-released",
+  FAULT: "pipe-ring-fault",
+} as const);
+type PipeRingEventType = (typeof PipeRingEventType)[keyof typeof PipeRingEventType];
+
+/**
+ * The kernel needs the shared state of pipe `pipeId`, whose ring it holds for a lane, to relay a
+ * transfer or release a reference. The page answers the `PipeSharedHandle`, or `undefined` when it
+ * no longer serves the pipe, on `reply`, and keeps the pipe's buffers until `RELEASED` or the
+ * kernel's proven stop.
+ */
+interface HostPipeRingRequestNotification {
+  readonly type: typeof PipeRingEventType.REQUEST;
+  readonly pipeId: string;
+  readonly reply: MessagePort;
+}
+
+/** The kernel no longer maps pipe `pipeId`. */
+interface HostPipeRingReleasedNotification {
+  readonly type: typeof PipeRingEventType.RELEASED;
+  readonly pipeId: string;
+}
+
+/** The kernel could not release a pipe ring reference it holds; the page reports it. */
+interface HostPipeRingFaultNotification {
+  readonly type: typeof PipeRingEventType.FAULT;
+  readonly message: string;
+}
+
 /** Watch notification for a lane parked on `directory.wake` with `WORD_WATCH_KICK_ARMED`. */
 interface HostWatchWakeNotification {
   readonly type: "watch-wake";
@@ -754,7 +792,19 @@ export type KernelWorkerNotification =
   | HostReleaseRequestNotification
   | HostLastFdClosedNotification
   | HostLastRefDropNotification
+  | HostPipeRingRequestNotification
+  | HostPipeRingReleasedNotification
+  | HostPipeRingFaultNotification
   | HostWatchWakeNotification;
+
+/** A notification about the pipe rings the kernel holds. */
+export type PipeRingEvent = Extract<KernelWorkerNotification, { readonly type: PipeRingEventType }>;
+
+const PIPE_RING_EVENT_TYPES: ReadonlySet<string> = new Set(Object.values(PipeRingEventType));
+
+export function isPipeRingEvent(data: KernelWorkerNotification): data is PipeRingEvent {
+  return PIPE_RING_EVENT_TYPES.has(data.type);
+}
 
 /** Posts one notification to the page, moving `transfer` with it. */
 export type KernelEventSink = (msg: KernelWorkerNotification, transfer?: Transferable[]) => void;

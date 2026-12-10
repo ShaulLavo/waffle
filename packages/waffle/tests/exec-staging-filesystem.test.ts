@@ -176,6 +176,7 @@ async function fixture(
       return owner;
     },
     filesystem: {
+      servePipeRings: () => Promise.resolve(),
       connect: (identity, park) => fs.connect(identity, park),
       connectSibling: (identity, park) => fs.connectSibling(identity, park),
       detachSibling: (sibling) => fs.detachSibling(sibling),

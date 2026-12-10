@@ -66,6 +66,7 @@ export async function passiveRoot(width: 4 | 8, gated = false) {
     table: new ProcessTable(identities),
     registry: new ExecutableRegistry(),
     filesystem: {
+      servePipeRings: () => Promise.resolve(),
       connect() {
         throw new Error("unused");
       },

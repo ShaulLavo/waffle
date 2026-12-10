@@ -9,6 +9,7 @@ import { createSharedControlAllocator } from "../memory/control.js";
 import { createDisplayOwner } from "../browser/display/owner.js";
 import { gpuPayloadLayout } from "../browser/display/generated/graphics-layout.js";
 import type { GraphicsOpen } from "../browser/display/protocol.js";
+import { unusedProcessFilesystem } from "./fixtures/unused-process-filesystem.js";
 
 const cleanup: (() => unknown)[] = [];
 afterEach(async () => {
@@ -51,14 +52,7 @@ for (const bounded of [false, true])
         identities,
         table: new ProcessTable(identities),
         registry: new ExecutableRegistry(),
-        filesystem: {
-          connect() {
-            throw new Error("unused");
-          },
-          revoke() {},
-          reap() {},
-          async quiesce() {},
-        },
+        filesystem: unusedProcessFilesystem(),
         launch() {
           throw new Error("unused");
         },

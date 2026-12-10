@@ -24,6 +24,7 @@ import {
   type LastRefDrop,
   OfdResourceKind,
 } from "./ofd.js";
+import type { PipeRingHooks } from "./pipe-ring-holds.js";
 import type { PinWordRegistry, SharedSlotTableWriter } from "./slot-table.js";
 import {
   applyGuestCloseFrom,
@@ -88,6 +89,8 @@ export interface KernelProcessTableOptions {
   readonly pinRegistry?: PinWordRegistry;
   readonly onLastFdClosed?: (drop: LastRefDrop) => void;
   readonly onLastRef?: (drop: LastRefDrop) => void;
+  /** Hold the pipe-end rings lanes hand over (`PipeRingHolds`). */
+  readonly pipeRings?: PipeRingHooks;
   readonly onContextInherited?: (sourcePid: number, childPid: number) => void;
   readonly onContextRetired?: (pid: number) => void;
 }
@@ -250,6 +253,7 @@ export class KernelProcessTable {
   private readonly pinRegistry: PinWordRegistry | undefined;
   private readonly onLastFdClosed: ((drop: LastRefDrop) => void) | undefined;
   private readonly onLastRef: ((drop: LastRefDrop) => void) | undefined;
+  private readonly pipeRings: PipeRingHooks | undefined;
   private readonly onContextInherited: ((sourcePid: number, childPid: number) => void) | undefined;
   private readonly onContextRetired: ((pid: number) => void) | undefined;
   private nextContextKey = 1n;
@@ -263,6 +267,7 @@ export class KernelProcessTable {
     this.pinRegistry = options?.pinRegistry;
     this.onLastFdClosed = options?.onLastFdClosed;
     this.onLastRef = options?.onLastRef;
+    this.pipeRings = options?.pipeRings;
     this.onContextInherited = options?.onContextInherited;
     this.onContextRetired = options?.onContextRetired;
   }
@@ -334,6 +339,7 @@ export class KernelProcessTable {
           pinRegistry: options.pinRegistry ?? this.pinRegistry,
           onLastFdClosed: options.onLastFdClosed ?? this.onLastFdClosed,
           onLastRef: options.onLastRef ?? this.onLastRef,
+          pipeRings: this.pipeRings,
         }),
       threadCancels: new Map(),
       alive: true,

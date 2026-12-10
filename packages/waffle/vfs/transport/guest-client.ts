@@ -115,6 +115,7 @@ import {
   WORD_REPLY_FLAGS,
   WORD_REPLY_INCARNATION,
   WORD_REPLY_KICK_ARMED,
+  ReplyFlagBit,
   WORD_REQUEST_INCARNATION,
   WORD_RES_HI,
   WORD_RES_LO,
@@ -147,6 +148,20 @@ const ignoreEvent = (): void => {};
  * sequences on continuations/terminal replies, binds guest-local stat cache fills to both
  * `namespaceEpoch` and `callerGeneration`, and never supplies untrusted identity over SAB.
  */
+/**
+ * Take the ring releases a reply hands this lane (`ReplyFlagBit.RELEASE_HERE`). A kernel retiring
+ * the lane before it collects the reply clears the bit itself and releases them instead; one
+ * compare-and-swap on the word decides which side does.
+ */
+function claimReleases(ctrl: Int32Array, replyFlags: number): number {
+  if ((replyFlags & ReplyFlagBit.RELEASE_HERE) === 0) return replyFlags;
+  const unclaimed = replyFlags & ~ReplyFlagBit.RELEASE_HERE;
+  if (atomicsCompareExchange(ctrl, WORD_REPLY_FLAGS, replyFlags, unclaimed) === replyFlags) {
+    return replyFlags;
+  }
+  return unclaimed;
+}
+
 export class VfsGuestClient {
   readonly view: LaneView;
   readonly ownerEpoch: number;
@@ -160,6 +175,7 @@ export class VfsGuestClient {
   private readonly replyWait: LaneWordWait | undefined;
   private readonly onAttachReady: () => void;
   private readonly beforeWriteFrame: (frameSeq: number) => void;
+  private readonly onRequest: (opcode: number) => void;
   private readonly attachGeneration: number;
   private attachReady: boolean;
   private cancelAttachWait: (() => void) | undefined;
@@ -190,6 +206,7 @@ export class VfsGuestClient {
       (hasAtomicsWaitAsync ? nativeLaneWordWait(this.replyRecheckMs) : undefined);
     this.onAttachReady = options.onAttachReady ?? ignoreEvent;
     this.beforeWriteFrame = options.beforeWriteFrame ?? ignoreEvent;
+    this.onRequest = options.onRequest ?? ignoreEvent;
     this.ownerEpoch = options.ownerEpoch;
     this.attachGeneration =
       (options.attachGeneration ?? atomicsLoad(this.view.ctrl, WORD_TARGET_GENERATION)) | 0;
@@ -1310,6 +1327,7 @@ export class VfsGuestClient {
     atomicsStore(ctrl, WORD_REQUEST_INCARNATION, inc);
     atomicsStore(ctrl, WORD_STATE, LaneState.REQUEST_READY);
     this.ringDoorbell();
+    this.onRequest(opcode);
   }
 
   private ringDoorbell(): void {
@@ -1434,7 +1452,7 @@ export class VfsGuestClient {
     const res = loadI64(ctrl, WORD_RES_LO, WORD_RES_HI);
     const len = Math.max(0, Math.min(LANE_PAYLOAD_BYTES, atomicsLoad(ctrl, WORD_FRAME_LEN)));
     const payload = this.view.payload.slice(0, len);
-    const replyFlags = atomicsLoad(ctrl, WORD_REPLY_FLAGS);
+    const replyFlags = claimReleases(ctrl, atomicsLoad(ctrl, WORD_REPLY_FLAGS));
     const replyEpoch = atomicsLoad(ctrl, WORD_REPLY_EPOCH);
     atomicsStore(ctrl, WORD_STATE, LaneState.IDLE);
     return { errno, res, payload, replyFlags, replyEpoch };

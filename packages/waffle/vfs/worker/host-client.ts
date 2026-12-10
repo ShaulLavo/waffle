@@ -9,6 +9,7 @@ import { LifetimeAnchors, lifetimeLocks } from "../../core/lifetime.js";
 import { MessageChannelConstructor } from "../../proc/intrinsics/host.js";
 import { Errno, VfsErrnoError, type ErrnoCode } from "../errno.js";
 import type { LastRefDrop } from "../kernel/ofd.js";
+import type { PipeSharedHandle } from "../../proc/pipes.js";
 import type {
   MountManager,
   MountSpec,
@@ -44,6 +45,7 @@ import {
   type HostWatchNotification,
   type HostWriteFileResult,
   type InstalledSocketFd,
+  isPipeRingEvent,
   type KernelWorkerInitConfig,
   type KernelWorkerInitResult,
   type KernelWorkerNotification,
@@ -52,6 +54,8 @@ import {
   KernelRequestType,
   type KernelWorkerRequest,
   type KernelWorkerResponse,
+  type PipeRingEvent,
+  PipeRingEventType,
   type PosixBoundSocketPath,
   type PosixSocketKey,
   type ProcessContextRef,
@@ -121,6 +125,7 @@ export class VfsWorkerHostClient {
   private readonly watchListeners = new Map<number, (event: HostWatchNotification) => void>();
   private readonly lastFdClosedListeners = new Set<(drop: LastRefDrop) => void>();
   private readonly lastRefDropListeners = new Set<(drop: LastRefDrop) => void>();
+  private pipeRingServer: PipeRingServer | undefined;
   private readonly watchWakeListeners = new Set<(laneId: number) => void>();
   /** Page proxies of kernel objects, mapped back to their kernel handle. */
   private readonly remoteHandles = new WeakMap<object, number>();
@@ -300,6 +305,10 @@ export class VfsWorkerHostClient {
       }
       return;
     }
+    if (isPipeRingEvent(data)) {
+      this.pipeRingEvent(data);
+      return;
+    }
     if (data.type === "watch-wake") {
       for (const listener of Array.from(this.watchWakeListeners)) {
         isolate(() => listener(data.laneId));
@@ -423,6 +432,39 @@ export class VfsWorkerHostClient {
     // Settles only on proof or once no proof can come; a caller bounds its own wait on it.
     watch.anchors.expectExit(stopped);
     return watch.exited.promise;
+  }
+
+  /** The kernel's requests and reports about the pipe rings it holds. */
+  private pipeRingEvent(data: PipeRingEvent): void {
+    if (data.type === PipeRingEventType.REQUEST) {
+      this.answerPipeRing(data.pipeId, data.reply);
+      return;
+    }
+    const server = this.pipeRingServer;
+    if (!server) return;
+    if (data.type === PipeRingEventType.RELEASED) isolate(() => server.unmap(data.pipeId));
+    else isolate(() => server.fault(new Error(data.message)));
+  }
+
+  /**
+   * Answer the kernel's map of pipe `pipeId`. A pipe the page cannot map answers `undefined`, and a
+   * release that needed it comes back as a `PipeRingEventType.FAULT`.
+   */
+  private answerPipeRing(pipeId: string, reply: MessagePort): void {
+    let handle: PipeSharedHandle | undefined;
+    const server = this.pipeRingServer;
+    if (server) isolate(() => (handle = server.map(pipeId)));
+    reply.postMessage(handle);
+    reply.close();
+  }
+
+  /**
+   * Serve the pipes this page attached to the kernel: lanes then hand it the rings of the pipe
+   * ends they install, and it maps a pipe through `server` while it relays or releases one.
+   */
+  servePipeRings(server: PipeRingServer): Promise<void> {
+    this.pipeRingServer = server;
+    return this.send({ type: KernelRequestType.SERVE_PIPE_RINGS }) as Promise<void>;
   }
 
   /** A request that arrives once parked waits ended declines without calling the handler. */
@@ -1461,6 +1503,16 @@ export function isAmbiguousWorkerSend(error: unknown): boolean {
 
 function disposedError(): VfsErrnoError {
   return new VfsErrnoError(Errno.EBADF, "VFS Kernel Worker is disposed");
+}
+
+/** What the page serves the kernel for the pipe rings it holds. */
+export interface PipeRingServer {
+  /** Pipe `pipeId`'s shared state, held for the kernel until `unmap`; `undefined` if not served. */
+  map(pipeId: string): PipeSharedHandle | undefined;
+  /** The kernel no longer maps pipe `pipeId`. */
+  unmap(pipeId: string): void;
+  /** The kernel could not release a ring reference it held, so the reference leaked. */
+  fault(error: Error): void;
 }
 
 /** Run a page callback whose throw must not interrupt the caller's cleanup. */

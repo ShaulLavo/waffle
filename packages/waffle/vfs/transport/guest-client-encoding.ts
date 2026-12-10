@@ -212,6 +212,8 @@ export interface GuestClientOptions {
   readonly onAttachReady?: (() => void) | undefined;
   /** Runs before each continuation frame of a multi-frame write is handed to the kernel. */
   readonly beforeWriteFrame?: ((frameSeq: number) => void) | undefined;
+  /** Runs after each request publishes, before the client waits for the kernel's reply. */
+  readonly onRequest?: ((opcode: number) => void) | undefined;
 }
 
 export interface AppendResult {

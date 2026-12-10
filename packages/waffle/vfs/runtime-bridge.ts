@@ -21,7 +21,8 @@ import {
   sharedArrayBufferByteLength,
 } from "../proc/intrinsics/host.js";
 import { MAX_OPEN_FDS_PER_PROCESS, slotTableByteLength } from "./kernel/slot-table.js";
-import { VfsGuestClient } from "./transport/guest-client.js";
+import { VfsGuestClient, type GuestClientOptions } from "./transport/guest-client.js";
+import type { RelayedPipeInstall } from "./wasi/relayed-pipes.js";
 import {
   ATTACH_GENERATION_UNSET,
   DoorbellState,
@@ -530,7 +531,11 @@ export class VfsRuntimeClient extends VfsWasiFileSystem {
   readonly connection: VfsConnection;
   private disposed = false;
 
-  constructor(connection: VfsConnection, park?: Int32Array) {
+  constructor(
+    connection: VfsConnection,
+    park?: Int32Array,
+    hooks: Pick<GuestClientOptions, "onRequest"> = {},
+  ) {
     // A bootstrap's own connection opens nothing once the broker retired its Worker image.
     if (!claimBootstrap(connection))
       throw new FilesystemError(ECANCELED, "Filesystem image was retired before it started");
@@ -543,6 +548,7 @@ export class VfsRuntimeClient extends VfsWasiFileSystem {
       attachGeneration: connection.attachGeneration,
       slotTable: connection.slotTable,
       ...(park ? { park } : {}),
+      onRequest: hooks.onRequest,
     });
     super(guest, connection.machineId !== undefined ? { machineId: connection.machineId } : {});
     this.connection = connection;
@@ -550,6 +556,16 @@ export class VfsRuntimeClient extends VfsWasiFileSystem {
 
   get revoked(): boolean {
     return this.disposed || isVfsIdentityRevoked(this.connection);
+  }
+
+  /**
+   * Serve the pipe ends `table` adopts from another realm through the kernel, over this lane
+   * (`ENDPOINT_IO`), waiting under `wait`. The relay loads on this call, so a lane that never
+   * needs it never loads it.
+   */
+  async installRelayedPipes(...install: RelayedPipeInstall): Promise<void> {
+    const { installRelayedPipeEnds } = await import("./wasi/relayed-pipes.js");
+    installRelayedPipeEnds(this.client, this.descriptorControl, ...install);
   }
 
   dispose(): void {

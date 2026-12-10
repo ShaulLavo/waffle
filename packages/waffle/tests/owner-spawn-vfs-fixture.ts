@@ -115,6 +115,7 @@ const FILESYSTEM_METHODS = [
   "openSpawnLane",
   "fenceSpawnLane",
   "releaseSpawnLane",
+  "servePipeRings",
 ] as const;
 
 /**

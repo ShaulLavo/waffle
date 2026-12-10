@@ -200,6 +200,7 @@ async function rootFixture(
     table: new ProcessTable(identities),
     registry: new ExecutableRegistry(),
     filesystem: {
+      servePipeRings: () => Promise.resolve(),
       connect() {
         throw new Error("No connection is needed by a metadata root");
       },
