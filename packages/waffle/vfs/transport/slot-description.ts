@@ -52,7 +52,8 @@ const DescriptionFlag = {
   DIRECTORY: 16,
   APPEND: 32,
   DIRECTORY_WAKE: 64,
-  KERNEL_STATUS: 128,
+  VIA_CTTY: 128,
+  KERNEL_STATUS: 256,
 } as const;
 
 /**
@@ -86,6 +87,7 @@ export function encodeSlotDescription(description: SlotDescription, dst: Uint8Ar
   if (description.directory) flags |= DescriptionFlag.DIRECTORY;
   if (description.append) flags |= DescriptionFlag.APPEND;
   if (description.directoryWake) flags |= DescriptionFlag.DIRECTORY_WAKE;
+  if (description.viaCtty) flags |= DescriptionFlag.VIA_CTTY;
   if (description.kernelStatus) flags |= DescriptionFlag.KERNEL_STATUS;
   view.setUint32(DescriptionLayout.FLAGS, flags, true);
   view.setUint32(DescriptionLayout.ACCESS, description.access, true);
@@ -124,6 +126,7 @@ function decodeSlotDescription(fd: number, payload: Uint8Array): SlotDescription
     directory: (flags & DescriptionFlag.DIRECTORY) !== 0,
     append: (flags & DescriptionFlag.APPEND) !== 0,
     directoryWake: (flags & DescriptionFlag.DIRECTORY_WAKE) !== 0,
+    viaCtty: (flags & DescriptionFlag.VIA_CTTY) !== 0,
     kernelStatus: (flags & DescriptionFlag.KERNEL_STATUS) !== 0,
   };
 }
@@ -386,6 +389,10 @@ export interface EndpointInstallRequest {
   readonly targetFd?: number;
   /** A pipe end's ring, which the kernel then holds for the lane (`relay` in the reply). */
   readonly ring?: PipeRing;
+  /** A terminal endpoint whose hold the kernel then keeps for the lane (`relay` in the reply). */
+  readonly held?: boolean;
+  /** A terminal opened through `/dev/tty` (`viaCtty` in the reply). */
+  readonly viaCtty?: boolean;
   /** A synthetic file's published shared cursor (`relay` in the reply). */
   readonly cursor?: string;
 }
@@ -398,6 +405,8 @@ export function installEndpointSlot(
   let flags = request.kind & EndpointInstallFlag.KIND_MASK;
   if (request.cloexec) flags |= EndpointInstallFlag.CLOEXEC;
   if (request.secondary) flags |= EndpointInstallFlag.SECONDARY;
+  if (request.held) flags |= EndpointInstallFlag.HELD;
+  if (request.viaCtty) flags |= EndpointInstallFlag.VIA_CTTY;
   let arg0 = BigInt(request.endpointId >>> 0);
   if (request.targetFd !== undefined) {
     flags |= EndpointInstallFlag.EXACT_FD;

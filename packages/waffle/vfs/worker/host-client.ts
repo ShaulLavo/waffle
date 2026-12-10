@@ -48,6 +48,7 @@ import {
   type InstalledSocketFd,
   isCursorEvent,
   isPipeRingEvent,
+  isTerminalEvent,
   type KernelWorkerInitConfig,
   type KernelWorkerInitResult,
   type KernelWorkerNotification,
@@ -317,6 +318,11 @@ export class VfsWorkerHostClient {
     }
     if (isCursorEvent(data)) {
       this.cursorEvent(data);
+      return;
+    }
+    if (isTerminalEvent(data)) {
+      const server = this.endpointServer;
+      if (server) isolate(() => server.terminalReleased(data.endpointId, data.installer));
       return;
     }
     if (data.type === "watch-wake") {
@@ -1603,6 +1609,12 @@ export interface KernelEndpointServer {
   cursor(cursorId: string, installer: number): Promise<SharedArrayBuffer | undefined>;
   /** The description that installed cursor `cursorId` is gone. */
   cursorReleased(cursorId: string): void;
+  /**
+   * The process's last slot of terminal endpoint `endpointId` closed in a lane that did not release
+   * its hold: the process owner releases the hold it keeps for the epoch of fs context `installer`,
+   * once, and only while that epoch lives.
+   */
+  terminalReleased(endpointId: number, installer: number): void;
 }
 
 /** Run a page callback whose throw must not interrupt the caller's cleanup. */

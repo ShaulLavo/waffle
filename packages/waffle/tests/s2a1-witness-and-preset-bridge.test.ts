@@ -80,6 +80,7 @@ function makeOwnerImage(capacity = 4, pidStart?: number, jobStart?: number) {
   const retirement = { retired: false, read: (): boolean => retirement.retired };
   const image: OwnerImage = {
     key: 1,
+    holder: 1,
     root: {
       key: 1,
       directory: root.directory,

@@ -11,7 +11,7 @@ import { KERNEL_FIFO_HOLDER_PID } from "../../proc/identity.js";
 import { SharedPipe } from "../../proc/pipe/shared-pipe.js";
 import type { FifoPipe, FifoReservation } from "../kernel/fifo.js";
 import { Errno, VfsErrnoError, type ErrnoCode } from "../errno.js";
-import type { PipeEndRetirement } from "../kernel/pipe-ring-holds.js";
+import type { PipeEndRetirement } from "../kernel/endpoint-holds.js";
 import {
   ENDPOINT_POLL_NBYTES_SHIFT,
   EndpointIoOp,
@@ -82,7 +82,9 @@ interface MappedPipe {
 /**
  * The kernel's side of the endpoint relay: it maps the pipes whose rings it holds for lanes,
  * moves bytes for a lane whose realm cannot map them, and releases a retired end's reference. A
- * pipe is mapped on first need and unmapped once no held description that touched it remains.
+ * pipe is mapped on first need and unmapped once no held description that touched it remains. The
+ * page checks the installer of each map it is asked for, so descriptions that name a pipe the
+ * kernel already maps share that mapping, and a refused map is asked again.
  */
 export class PipeRingRelay {
   private readonly pipes = new Map<string, MappedPipe>();
@@ -182,17 +184,35 @@ export class PipeRingRelay {
     installer,
   }: InstalledPipeTarget): Promise<SharedPipe | undefined> {
     const pipeId = ring.pipeId;
-    let mapped = this.pipes.get(pipeId);
-    if (!mapped) {
-      const pipe = this.source
-        .map(pipeId, installer)
-        .then((handle) => handle && new SharedPipe(handle));
-      mapped = { pipe, users: new Set() };
-      this.pipes.set(pipeId, mapped);
-    }
+    const mapped = this.pipes.get(pipeId) ?? this.map(pipeId, installer);
     mapped.users.add(descriptionId);
     this.users.set(descriptionId, pipeId);
     return mapped.pipe;
+  }
+
+  /**
+   * Ask the page for pipe `pipeId` on behalf of `installer`. A mapping it serves is shared by every
+   * description that names the pipe until the last one ends. A refusal answers only the
+   * descriptions already waiting on it and is not kept: the page refuses an installer, not a
+   * pipe, so the next description that names the pipe asks again.
+   */
+  private map(pipeId: string, installer: number): MappedPipe {
+    const users = new Set<bigint>();
+    const pipe = this.source.map(pipeId, installer).then((handle) => {
+      if (handle) return new SharedPipe(handle);
+      this.refused(pipeId, users);
+      return undefined;
+    });
+    const mapped = { pipe, users };
+    this.pipes.set(pipeId, mapped);
+    return mapped;
+  }
+
+  /** Forget the refused mapping whose descriptions are `users`, if it is still the current one. */
+  private refused(pipeId: string, users: Set<bigint>): void {
+    if (this.pipes.get(pipeId)?.users !== users) return;
+    this.pipes.delete(pipeId);
+    for (const descriptionId of users) this.users.delete(descriptionId);
   }
 }
 

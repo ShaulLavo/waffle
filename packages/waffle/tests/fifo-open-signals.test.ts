@@ -137,7 +137,11 @@ function spawnCollecting(runtime: Runtime, path: string, stdin?: ReadableStream<
   let output = "";
   const handle = runtime.spawn(path, [], {
     ...(stdin ? { stdin } : {}),
-    stdout: { onChunk: (chunk) => (output += decoder.decode(chunk)) },
+    stdout: {
+      onChunk: (chunk) => {
+        output += decoder.decode(chunk);
+      },
+    },
   });
   return { handle, output: () => output };
 }

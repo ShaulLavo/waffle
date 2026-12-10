@@ -444,6 +444,7 @@ export class BrowserProcessBroker {
           this.images.kernelPipes,
           this.pipes,
           (context) => this.images.rootPidForContextKey(context),
+          (endpointId, installer) => this.owners.host.releaseTtyHold(installer, endpointId),
           (error) => this.report(error),
         ),
       )

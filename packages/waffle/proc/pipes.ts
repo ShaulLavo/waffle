@@ -996,7 +996,7 @@ export class PipeEndpoint implements Stream {
             incarnation,
             directoryWake: state.sharedDirectoryWake,
           },
-          holdRing: () => this.holdRing(),
+          hold: () => this.holdRing(),
         };
     this.lifetime = new Int32ArrayConstructor(lifetime);
     this.flags = new Int32ArrayConstructor(fdflags, 0, 1);

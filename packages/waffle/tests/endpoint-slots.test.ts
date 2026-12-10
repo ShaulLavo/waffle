@@ -249,6 +249,41 @@ test("INSTALL_ENDPOINT refuses guest-chosen pipe ids, zero terminal ids, unknown
   expect(proc.fds.describe(install(SlotKind.DEVICE, DeviceEndpoint.NULL)).relay).toBe(false);
 });
 
+test("INSTALL_ENDPOINT opens only a terminal slave through /dev/tty", async () => {
+  const engine = new VfsEngine();
+  await engine.mount({ at: "/", driver: new TmpfsDriver({ rootMode: 0o777 }) });
+  const proc = new KernelProcessTable(engine).createProcess({
+    context: 78,
+    caller: { contextKey: 78, uid: 0, gid: 0, umask: 0o022 },
+  });
+  const install = (kind: number, endpointId: number, secondary: boolean) =>
+    proc.fds.installEndpoint({
+      kind: kind as never,
+      endpointId,
+      secondary,
+      viaCtty: true,
+      cloexec: false,
+      grant: { base: RIGHT_FD_READ, inheriting: 0n },
+    });
+  const refused = (kind: number, endpointId: number, secondary: boolean) => {
+    try {
+      install(kind, endpointId, secondary);
+    } catch (err) {
+      expect(err).toBeInstanceOf(VfsErrnoError);
+      return (err as VfsErrnoError).errno;
+    }
+    throw new Error("install was not refused");
+  };
+  expect(refused(SlotKind.TTY, 31, false)).toBe(Errno.EINVAL);
+  expect(refused(SlotKind.PIPE, 0, true)).toBe(Errno.EINVAL);
+  expect(refused(SlotKind.DEVICE, DeviceEndpoint.NULL, false)).toBe(Errno.EINVAL);
+  expect(proc.fds.describe(install(SlotKind.TTY, 31, true))).toMatchObject({
+    kind: SlotKind.TTY,
+    endpointId: 31,
+    viaCtty: true,
+  });
+});
+
 test("the kernel posts drop events for socket ends only, never for pipe, terminal or device slots", async () => {
   const sharedFs = new SharedFilesystem({ storage: "memory" });
   const drops: number[] = [];

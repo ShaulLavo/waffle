@@ -19,6 +19,7 @@ import { WorkerPipeBroker } from "../../proc/worker-pipes.js";
 import { guestModule } from "./publication-wasm.js";
 import type { VfsConnection, VfsIdentity } from "../../vfs/runtime-bridge.js";
 import { createKernelLane, type KernelLane } from "./kernel-lane.js";
+import type { TtyLaneArea } from "./tty-lane-transport.js";
 import {
   openLane,
   RelayControl,
@@ -147,6 +148,8 @@ export interface RelayLanes {
   readonly cursorInstallers: number[];
   /** Cursors whose descriptions the kernel said are gone, in order. */
   readonly releasedCursors: string[];
+  /** Terminal holds the kernel retired, as `[endpointId, installer]`, in order. */
+  readonly releasedTerminals: [number, number][];
   /**
    * Hold lane A's pipe notices and cursor posts back from the page, as notices still in flight on
    * the image's attachment port are. `deliver` hands them to the page; `lose` drops them, as an
@@ -172,19 +175,6 @@ export interface RelayLanes {
 }
 
 /** What the lanes serve beyond the pipes their tests install. */
-export interface RelayLanesOptions {
-  /**
-   * The page makes FIFO pipes for the kernel, under one holder row, and lane A adopts relayed
-   * slots (a FIFO end it opens) as lane B does.
-   */
-  readonly fifos?: boolean;
-  /**
-   * Lane B is another process, in root `B_ROOT` under an identity of its own, so a FIFO pipe it
-   * makes is charged to its root, and lane A, in `LANES_ROOT`, opens it across roots.
-   */
-  readonly foreignRoot?: boolean;
-}
-
 const MKFIFO_PATH = 1792;
 const MKFIFO_MODE = 0o644;
 /** The `/` preopen lane A starts with. */
@@ -202,6 +192,24 @@ interface HeldNotices {
   lose(): void;
 }
 
+/** What the lanes' process has beyond its descriptors. */
+export interface RelayLaneOptions {
+  /** Lane B's image's owner request area, when the process holds terminals (`tty-lanes.ts`). */
+  readonly tty?: TtyLaneArea;
+  /** The page's handling of a terminal hold the kernel retired, after it is recorded. */
+  readonly terminalReleased?: (endpointId: number, installer: number) => void;
+  /**
+   * The page makes FIFO pipes for the kernel, under one holder row, and lane A adopts relayed
+   * slots (a FIFO end it opens) as lane B does.
+   */
+  readonly fifos?: boolean;
+  /**
+   * Lane B is another process, in root `B_ROOT` under an identity of its own, so a FIFO pipe it
+   * makes is charged to its root, and lane A, in `LANES_ROOT`, opens it across roots.
+   */
+  readonly foreignRoot?: boolean;
+}
+
 /** Start lane B in `worker` on `connection`, and run each operation in order. */
 async function startRemoteLane(
   worker: Worker,
@@ -209,6 +217,7 @@ async function startRemoteLane(
   wake: Int32Array,
   control: Int32Array,
   terminal: TerminalOutputConnection,
+  tty: TtyLaneArea | undefined,
 ): Promise<RemoteLane> {
   let queue: Promise<unknown> = Promise.resolve();
   const answer = () =>
@@ -222,7 +231,7 @@ async function startRemoteLane(
     });
   const ready = answer();
   worker.postMessage(
-    { type: "start", connection, wake: wake.buffer, control: control.buffer, terminal },
+    { type: "start", connection, wake: wake.buffer, control: control.buffer, terminal, tty },
     [connection.port],
   );
   await ready;
@@ -241,7 +250,7 @@ async function startRemoteLane(
 
 export async function withRelayLanes(
   run: (lanes: RelayLanes) => Promise<void>,
-  options: RelayLanesOptions = {},
+  options: RelayLaneOptions = {},
 ): Promise<void> {
   const sharedFs = new SharedFilesystem({ storage: "memory" });
   const wake = new Int32Array(new SharedArrayBuffer(4));
@@ -272,6 +281,7 @@ export async function withRelayLanes(
   const cursorRequests: string[] = [];
   const cursorInstallers: number[] = [];
   const releasedCursors: string[] = [];
+  const releasedTerminals: [number, number][] = [];
   let a: KernelLane | undefined;
   let worker: Worker | undefined;
   const createdFifos: number[] = [];
@@ -306,6 +316,10 @@ export async function withRelayLanes(
       ledger,
       fifoBroker,
       rootOf,
+      (endpointId, installer) => {
+        releasedTerminals.push([endpointId, installer]);
+        options.terminalReleased?.(endpointId, installer);
+      },
       (error) => faults.push(error as Error),
     );
     await sharedFs.serveKernelEndpoints({
@@ -332,6 +346,7 @@ export async function withRelayLanes(
         releasedCursors.push(id);
         server.cursorReleased(id);
       },
+      terminalReleased: (endpointId, installer) => server.terminalReleased(endpointId, installer),
     });
     a = createKernelLane(
       { client: sharedFs.connect(identity), dispose() {} },
@@ -383,6 +398,7 @@ export async function withRelayLanes(
       wake,
       control,
       terminal.open().connection,
+      options.tty,
     );
     const first = a;
     const pipe = (options: PipeOptions = {}, lane = first): RelayPipe => {
@@ -423,6 +439,7 @@ export async function withRelayLanes(
       cursorRequests,
       cursorInstallers,
       releasedCursors,
+      releasedTerminals,
       holdNotices,
       terminal,
       pipe,

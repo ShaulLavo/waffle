@@ -86,9 +86,9 @@ import { CachedStatKind, type CachedStatAt, type HandleRecord } from "./handle-r
 import { NodeKinds } from "../../core/node-kinds.js";
 import { OpenAccess } from "../../core/open-access.js";
 
-/** A slot a released handle frees, with the ring release a held pipe end's close may call for. */
+/** A slot a released handle frees, with the release a held endpoint's close may call for. */
 interface FreedSlot extends SlotClose {
-  readonly ringHold?: () => void;
+  readonly endpointHold?: () => void;
 }
 
 const MAX_TRANSIENT_HANDLES = 256;
@@ -196,13 +196,13 @@ export class VfsWasiFileSystem implements FileSystem {
         rec.description = description;
         rec.flagStep = undefined;
       },
-      holdRing: (handle, release) => {
+      holdEndpoint: (handle, release) => {
         const rec = this.handles.get(handle);
-        if (rec?.kind === "open") rec.ringHold = release;
+        if (rec?.kind === "open") rec.endpointHold = release;
       },
-      ringHold: (handle) => {
+      endpointHold: (handle) => {
         const rec = this.handles.get(handle);
-        return rec?.kind === "open" ? rec.ringHold : undefined;
+        return rec?.kind === "open" ? rec.endpointHold : undefined;
       },
       cursorPublisher: () => this.cursorPublisher,
     });
@@ -518,7 +518,7 @@ export class VfsWasiFileSystem implements FileSystem {
   release(handle: FileHandle): void {
     const freed = this.dropReference(handle);
     if (!freed) return;
-    if (freed.ringHold) this.closeHeldKernelFd(freed.fd, freed.incarnation, freed.ringHold);
+    if (freed.endpointHold) this.closeHeldKernelFd(freed.fd, freed.incarnation, freed.endpointHold);
     else this.closeKernelFd(freed.fd, freed.incarnation);
   }
 
@@ -533,7 +533,7 @@ export class VfsWasiFileSystem implements FileSystem {
     for (let index = 0; index < freed.length; index++) this.dropIncarnationCaches(freed[index]!.fd);
     try {
       closeSlots(this.client, freed, LANE_PAYLOAD_BYTES, (slot) =>
-        (slot as FreedSlot).ringHold?.(),
+        (slot as FreedSlot).endpointHold?.(),
       );
     } catch {
       // Best effort, as a single close is (a revoked lane leaves nothing to close).
@@ -552,7 +552,7 @@ export class VfsWasiFileSystem implements FileSystem {
     if (rec.refCount > 0) return undefined;
     this.handles.delete(handle);
     const slot = { fd: rec.fd, incarnation: rec.slotIncarnation ?? 0 };
-    return rec.ringHold ? { ...slot, held: true, ringHold: rec.ringHold } : slot;
+    return rec.endpointHold ? { ...slot, held: true, endpointHold: rec.endpointHold } : slot;
   }
 
   resolve(
@@ -1572,8 +1572,8 @@ export class VfsWasiFileSystem implements FileSystem {
   }
 
   /**
-   * Close a kernel descriptor whose pipe-end ring the kernel holds for this lane, releasing the
-   * ring here when the kernel says so.
+   * Close a kernel descriptor whose endpoint the kernel holds for this lane (a pipe end's ring or
+   * a terminal's hold), releasing it here when the kernel says so.
    */
   private closeHeldKernelFd(fd: number, incarnation: number, release: () => void): void {
     this.dropIncarnationCaches(fd);

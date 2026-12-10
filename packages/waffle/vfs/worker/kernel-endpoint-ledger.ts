@@ -25,6 +25,7 @@ export class KernelEndpointLedger {
       cursor: (cursorId, installer) =>
         this.stopped ? Promise.resolve(undefined) : server.cursor(cursorId, installer),
       cursorReleased: (cursorId) => server.cursorReleased(cursorId),
+      terminalReleased: (endpointId, installer) => server.terminalReleased(endpointId, installer),
     };
   }
 

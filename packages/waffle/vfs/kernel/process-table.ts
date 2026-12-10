@@ -26,7 +26,7 @@ import {
   OfdResourceKind,
 } from "./ofd.js";
 import type { FifoPipes, FifoTable } from "./fifo.js";
-import type { PipeRingHooks } from "./pipe-ring-holds.js";
+import type { EndpointHoldHooks } from "./endpoint-holds.js";
 import type { PinWordRegistry, SharedSlotTableWriter } from "./slot-table.js";
 import {
   applyGuestCloseFrom,
@@ -103,8 +103,8 @@ export interface KernelProcessTableOptions {
   readonly onLastRef?: (drop: LastRefDrop) => void;
   readonly onContextInherited?: (sourceContext: number, childContext: number) => void;
   readonly onContextRetired?: (context: number) => void;
-  /** Hold the pipe-end rings lanes hand over (`PipeRingHolds`). */
-  readonly pipeRings?: PipeRingHooks;
+  /** Hold the endpoints lanes hand over (`EndpointHolds`). */
+  readonly endpointHolds?: EndpointHoldHooks;
   /** Where FIFO pipes come from, once a page serves them. */
   readonly fifoPipes?: () => FifoPipes | undefined;
 }
@@ -273,7 +273,7 @@ export class KernelProcessTable {
     | ((sourceContext: number, childContext: number) => void)
     | undefined;
   private readonly onContextRetired: ((context: number) => void) | undefined;
-  private readonly pipeRings: PipeRingHooks | undefined;
+  private readonly endpointHolds: EndpointHoldHooks | undefined;
   private readonly fifoPipes: (() => FifoPipes | undefined) | undefined;
   /** The FIFOs open now, across every process: loaded on the first FIFO open. */
   private fifoTable: Promise<FifoTable> | undefined;
@@ -287,7 +287,7 @@ export class KernelProcessTable {
     this.pinRegistry = options?.pinRegistry;
     this.onLastFdClosed = options?.onLastFdClosed;
     this.onLastRef = options?.onLastRef;
-    this.pipeRings = options?.pipeRings;
+    this.endpointHolds = options?.endpointHolds;
     this.fifoPipes = options?.fifoPipes;
     this.onContextInherited = options?.onContextInherited;
     this.onContextRetired = options?.onContextRetired;
@@ -369,7 +369,7 @@ export class KernelProcessTable {
           pinRegistry: options.pinRegistry ?? this.pinRegistry,
           onLastFdClosed: options.onLastFdClosed ?? this.onLastFdClosed,
           onLastRef: options.onLastRef ?? this.onLastRef,
-          pipeRings: this.pipeRings,
+          endpointHolds: this.endpointHolds,
         }),
       threadCancels: new Map(),
       alive: true,

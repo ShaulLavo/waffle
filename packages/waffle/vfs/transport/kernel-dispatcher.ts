@@ -91,7 +91,7 @@ import {
 import type { LaneSupervisor } from "./supervisor.js";
 import { NodeKinds } from "../../core/node-kinds.js";
 import { OfdResourceKind, type CanonicalOfdResource } from "../kernel/ofd.js";
-import type { PipeRingRelease } from "../kernel/pipe-ring-holds.js";
+import type { EndpointRelease } from "../kernel/endpoint-holds.js";
 import { ReleaseHandover } from "./release-handover.js";
 
 export interface KernelDispatcherOptions {
@@ -1618,7 +1618,7 @@ export class VfsKernelDispatcher {
     state: AttachedLaneState,
     resultVal: bigint,
     frameLen: number,
-    releases: readonly PipeRingRelease[],
+    releases: readonly EndpointRelease[],
   ): void {
     const replyFlags = releases.length > 0 ? ReplyFlagBit.RELEASE_HERE : 0;
     // Recorded before the reply publishes, so a retire that follows finds it.

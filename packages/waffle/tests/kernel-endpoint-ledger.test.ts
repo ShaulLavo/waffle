@@ -30,6 +30,7 @@ function pageServer() {
     ),
     broker,
     () => ROOT_PID,
+    () => {},
     (error) => errors.push(error),
   );
   return { directories, broker, server, errors };
@@ -77,6 +78,7 @@ test("a map that the server answers after the kernel stopped gives the pipe stra
     fault: () => {},
     cursor: () => Promise.resolve(undefined),
     cursorReleased: () => {},
+    terminalReleased: () => {},
   };
   const ledger = new KernelEndpointLedger(server);
   const mapped = ledger.serving().map("late", OPENER);

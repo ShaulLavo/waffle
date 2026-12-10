@@ -999,13 +999,20 @@ export function requestSignal(
   return { action, outcome: readOutcome(transport.outcome) };
 }
 
-/** Nonconsuming readiness: interrupt is only a wake hint and may outlive a delivery. */
-export function signalPending(transport: SignalTransport): boolean {
-  if (
+/**
+ * Whether the whole process is being killed: a `SIGKILL` request or a signal's outcome. Every
+ * thread of the process observes it, unlike a catchable signal, which only its main thread takes.
+ */
+export function processKillPending(transport: SignalTransport): boolean {
+  return (
     controlLoad(transport.requestedSignal, 0) === Signal.SIGKILL ||
     readOutcome(transport.outcome)?.kind === ProcessExitKind.SIGNALED
-  )
-    return true;
+  );
+}
+
+/** Nonconsuming readiness: interrupt is only a wake hint and may outlive a delivery. */
+export function signalPending(transport: SignalTransport): boolean {
+  if (processKillPending(transport)) return true;
   for (let signal = 1; signal <= 64; signal++)
     if (deliverable(transport.signalState, signal)) return true;
   return false;

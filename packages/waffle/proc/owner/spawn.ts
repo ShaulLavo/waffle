@@ -145,6 +145,11 @@ export interface OwnerImage {
   readonly handle: DirectoryHandle;
   readonly generation: number;
   readonly contextKey: number;
+  /**
+   * The process epoch whose TTY holds the image uses: the epoch's main image key. A main image is
+   * its own holder; a thread admitted into the epoch takes its main image's.
+   */
+  readonly holder: number;
   /** The parent image's authenticated VFS guest lane id, used by `FORK_ENTER_CHILD`. */
   readonly vfsLaneId?: number;
   readonly caller: CallerContext;
@@ -913,7 +918,7 @@ function retainTtyResource(
     return;
   }
   if (deferExact) {
-    image.root.ttys.checkTransfer(image.key, resource.endpointId);
+    image.root.ttys.checkTransfer(image.holder, resource.endpointId);
     into.resources.push({
       kind: "deferred-tty",
       endpointId: resource.endpointId,
@@ -921,7 +926,7 @@ function retainTtyResource(
     });
     return;
   }
-  const transfer = image.root.ttys.retainTransfer(image.key, resource.endpointId);
+  const transfer = image.root.ttys.retainTransfer(image.holder, resource.endpointId);
   into.ttyTransfers.push(transfer.transferId);
   into.resources.push({
     kind: ResourceKind.TTY,
@@ -983,7 +988,7 @@ function commitExactResources(
       continue;
     }
     if (resource.kind === "deferred-tty") {
-      const transfer = image.root.ttys.retainTransfer(image.key, resource.endpointId);
+      const transfer = image.root.ttys.retainTransfer(image.holder, resource.endpointId);
       prepared.ttyTransfers.push(transfer.transferId);
       committed.push({
         kind: ResourceKind.TTY,

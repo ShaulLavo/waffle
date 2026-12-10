@@ -280,6 +280,7 @@ describe("owner request codec", () => {
       "TTY_CLOSE",
       "TTY_OPEN_SLAVE",
       "TTY_OPEN_CTTY",
+      "TTY_DESCRIBE",
       "FORK_RESERVE",
       "FORK_CANCEL",
       "FORK_EXEC",

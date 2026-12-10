@@ -5,10 +5,11 @@ import { PipeController } from "../proc/pipes.js";
 import { SharedPipe } from "../proc/pipe/shared-pipe.js";
 import type { KernelProcessTable } from "../vfs/kernel/index.js";
 import {
-  PipeRingHolds,
+  EndpointHolds,
+  HeldEndpointKind,
   type HeldDescription,
   type PipeEndRetirement,
-} from "../vfs/kernel/pipe-ring-holds.js";
+} from "../vfs/kernel/endpoint-holds.js";
 import { dispatchPhase2Op, type Phase2DispatchHost } from "../vfs/transport/kernel-ops-p2.js";
 import { LANE_PAYLOAD_BYTES, VfsOpcode } from "../vfs/transport/lane-layout.js";
 import { encodeSlotCloses } from "../vfs/transport/slot-description.js";
@@ -36,7 +37,7 @@ class ClosingDescription implements HeldDescription {
 }
 
 /** The process's slots: `HELD_FD` is the held end's last slot, and closing `FAILING_FD` throws. */
-function closingProcess(holds: PipeRingHolds<ClosingDescription>, end: ClosingDescription) {
+function closingProcess(holds: EndpointHolds<ClosingDescription>, end: ClosingDescription) {
   const failure = new Error("the second close failed");
   const fds = {
     releasing: (held: boolean, run: () => void) => holds.releasing(held, run),
@@ -80,11 +81,12 @@ test("a failed CLOSE_MANY releases the held entry's ring once, in the kernel", a
     directoryWake: true,
   };
   const released: PipeEndRetirement[] = [];
-  const holds = new PipeRingHolds<ClosingDescription>(
+  const holds = new EndpointHolds<ClosingDescription>(
     {},
     {
-      holdsRings: () => true,
+      holdsEndpoints: () => true,
       retire: (retirement) => {
+        if (retirement.kind !== HeldEndpointKind.PIPE_RING) throw new Error("not a pipe end");
         released.push(retirement);
         new SharedPipe(shared).release({ ...retirement.ring, mode: retirement.direction });
       },
@@ -92,7 +94,12 @@ test("a failed CLOSE_MANY releases the held entry's ring once, in the kernel", a
     },
   );
   const description = new ClosingDescription(1n);
-  holds.hold(description, { ring, installer: PID }, PipeDirection.WRITE);
+  holds.hold(description, {
+    kind: HeldEndpointKind.PIPE_RING,
+    ring,
+    installer: PID,
+    direction: PipeDirection.WRITE,
+  });
   const { failure, processTable } = closingProcess(holds, description);
   const replies: string[] = [];
   const closes = [

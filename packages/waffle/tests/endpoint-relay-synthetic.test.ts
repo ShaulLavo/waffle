@@ -166,7 +166,7 @@ test(
       for (const file of FILES) {
         const fd = openPath(a, etc(file), SYNTHETIC_RIGHTS);
         const own = filestatLane(a, fd);
-        expect(own).toEqual({
+        expect(own).toMatchObject({
           errno: 0,
           filetype: FILETYPE_REGULAR_FILE,
           size: BigInt(syntheticFileText(file, a.fs.machineId)!.length),
