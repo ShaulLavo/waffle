@@ -2623,9 +2623,31 @@ describe("S1c Round 2 review coverage (exact cwd, long reply rollback, preopen c
         0n,
       );
 
+      // dup2 of a reopened inherited file shares its description; a second reopen does not.
+      expect(
+        await spawn([
+          open(6, "/dev/fd/4"),
+          { kind: "dup2", oldFd: 6, newFd: 7 },
+          open(8, "/dev/fd/4"),
+        ]),
+      ).toBeGreaterThan(0);
+      const shared = h.payloads.at(-1)!;
+      const refOf = (fd: number) => shared.transport.bindings.find((b) => b.fd === fd)!.reference;
+      expect(refOf(7)).toBe(refOf(6));
+      expect(refOf(8)).not.toBe(refOf(6));
+      expect(refOf(6)).not.toBe(refOf(4));
+      expect(shared.transport.resources[refOf(8)]).toEqual({
+        kind: "synthetic-file-staged",
+        file: "hosts",
+        text: hosts,
+        fdflags: 0,
+      });
+
       expect(await spawn([open(5, "/etc/resolv.conf", "write")])).toBe(-EACCES);
       expect(await spawn([open(6, "/dev/fd/4", "write")])).toBe(-EACCES);
       expect(await spawn([open(6, "/dev/fd/4", "read", true)])).toBe(-EACCES);
+      // A reopened inherited file stays read-only through its own alias.
+      expect(await spawn([open(6, "/dev/fd/4"), open(7, "/dev/fd/6", "read", true)])).toBe(-EACCES);
       // Without a machine ID the root serves no /etc/machine-id, and nothing else in /etc.
       expect(await spawn([open(5, "/etc/machine-id")])).toBe(-44);
       expect(await spawn([open(5, "/etc/passwd")])).toBe(-44);

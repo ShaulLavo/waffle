@@ -416,8 +416,10 @@ Waffle serves these read-only files in `/etc` from one table, without storing th
   returns `ENOTDIR` (54).
 - **Descriptors:** An open synthetic file is one open description: `dup`, spawn inheritance and
   descriptor transfer share its offset, while `/dev/fd/N` and `fd_reopen` open the file again at
-  offset 0. A transfer carries the file and its contents; the receiver refuses contents that no
-  root serves for that file.
+  offset 0, including in a spawn's staged actions. A spawn request names an inherited synthetic
+  file by its table entry, and the process owner regenerates the contents from the root, failing
+  with `EINVAL` when the root does not serve that file. A transfer between workers carries the
+  contents, and the receiver refuses contents that no root serves for that file.
 
 The same rules hold on every filesystem backend, since they all resolve through one tree.
 Any other preopen layout, such as `/` mapped to a subdirectory or only non-root preopens,

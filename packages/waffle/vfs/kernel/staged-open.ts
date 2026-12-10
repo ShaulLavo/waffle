@@ -36,6 +36,7 @@ import { SyntheticName, SyntheticKind, stdioFdForName } from "../../core/synthet
 import {
   servedSyntheticFile,
   SyntheticDirectory,
+  syntheticFileFromCode,
   type SyntheticFileName,
 } from "../../core/synthetic-files.js";
 
@@ -45,7 +46,7 @@ const WalkStep = objectFreeze({ CONSUMED: "consumed" } as const);
 /** Bit flags describing a staged guest descriptor entry during `STAGE_CONTEXT`. */
 export const StageGuestFdFlag = objectFreeze({
   IS_VFS: 1 << 0,
-  /** A synthetic `/etc` file (core/synthetic-files.ts); `ref` is its original resource index. */
+  /** A synthetic `/etc` file; `ref` is its table code (core/synthetic-files.ts). */
   IS_SYNTHETIC_FILE: 1 << 1,
   IS_UNTRANSFERABLE: 1 << 2,
 } as const);
@@ -54,7 +55,10 @@ export const StageGuestFdFlag = objectFreeze({
 export interface StageGuestFdSpec {
   readonly guestFd: number;
   readonly flags: number;
-  /** Kernel fd when `IS_VFS` is set; original resource index otherwise. */
+  /**
+   * Kernel fd when `IS_VFS` is set, the table code when `IS_SYNTHETIC_FILE` is set, and the
+   * original resource index otherwise.
+   */
   readonly ref: number;
   readonly rightsBase: bigint;
   readonly rightsInheriting: bigint;
@@ -688,8 +692,12 @@ function reopenNonVfsAlias(
   if (action.options.directory || trailingSlash) {
     throw new VfsErrnoError(Errno.ENOTDIR, `Descriptor ${spec.guestFd} is not a directory`);
   }
-  // The owner knows which file the original is and opens it again (proc/owner/exact-stage.ts).
-  if ((spec.flags & StageGuestFdFlag.IS_SYNTHETIC_FILE) !== 0) rejectSyntheticWrite(action);
+  // An inherited synthetic file opens again as a new description of the same table entry.
+  if ((spec.flags & StageGuestFdFlag.IS_SYNTHETIC_FILE) !== 0) {
+    const file = syntheticFileFromCode(spec.ref);
+    if (file === undefined) throw new VfsErrnoError(Errno.EINVAL, "unknown synthetic file code");
+    return reopenSyntheticAlias(ctx, spec, action, file, trailingSlash);
+  }
   const rights = intersectNonFileOrThrow(spec, action, RIGHT_FD_READ | RIGHT_FD_WRITE);
   const ofd = makeVirtualOfd(ctx, action.path, action.nonBlock, {
     kind: "reopen-non-vfs",
