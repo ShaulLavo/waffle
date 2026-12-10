@@ -231,6 +231,13 @@ function holdChildAttach(f: OwnerVfsFixture) {
   return { reached: reached.promise, release: () => release.resolve() };
 }
 
+/** All of an open `/proc` file, read from offset 0 on `fd`. */
+async function preadText(lane: VfsGuestClient, fd: number): Promise<string> {
+  const buffer = new Uint8Array(4096);
+  const count = await lane.readv(fd, [buffer], 0n);
+  return decoder.decode(buffer.subarray(0, count));
+}
+
 /** The `Name:` and `Uid:` lines of `status`. */
 function statusIdentity(status: string) {
   return { name: /^Name:\t(.*)$/m.exec(status)?.[1], uid: /^Uid:\t(.*)$/m.exec(status)?.[1] };
@@ -266,11 +273,20 @@ test("a spawned child shows its parent's name and credentials until the page att
   expect(
     fds.map((entry) => decoder.decode(entry.name)).filter((name) => /^\d+$/.test(name)),
   ).toEqual([]);
+  // One descriptor across the attach: its first read shows the parent, and once the child's own
+  // record exists a read at 0 shows the child, under a new content version. A reader that checks
+  // the version around its read, as readFileAtomically does, sees the change.
+  const fd = await observer.lane.open(`/proc/${pid}/status`, { access: "read" });
+  expect(statusIdentity(await preadText(observer.lane, fd))).toEqual(statusIdentity(parentStatus));
+  const borrowedVersion = (await observer.lane.fstat(fd)).version.content;
   held.release();
   const child = await f.image(pid);
   expect(
     await statusWhen(observer.lane, pid, (status) => status.includes("Name:\ta-child-name\n")),
   ).toContain(`Pid:\t${pid}\n`);
+  expect(await preadText(observer.lane, fd)).toContain("Name:\ta-child-name\n");
+  expect((await observer.lane.fstat(fd)).version.content).not.toBe(borrowedVersion);
+  await observer.lane.closeFd(fd);
   expect(await procText(observer.lane, `/proc/${pid}/cmdline`)).toBe(`${executable}\0--y\0`);
   expect(await procText(child.lane, "/proc/self/cmdline")).toBe(`${executable}\0--y\0`);
 });
