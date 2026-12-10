@@ -7,6 +7,7 @@ import {
   type NetHelperHooks,
   type PreviewConnection,
 } from "./helper.js";
+import type { DnsService } from "./namespace.js";
 import { KernelSocketTable } from "./endpoints.js";
 import { KernelSocketRouter, type SocketKernelBridge } from "./socket-router.js";
 import { CAPACITY } from "./ring.js";
@@ -227,7 +228,12 @@ export interface RuntimeNetworkSocketHost {
   readonly fs: SocketKernelBridge;
   allocatePinTable(length: number): SharedArrayBuffer;
   releasePinTable(buffer: SharedArrayBuffer): void;
+  /** Loads the DNS forwarder the first lane installs; the lazy `dns-forwarder.js` chunk by default. */
+  loadDns?(): Promise<DnsService>;
 }
+
+const loadDnsForwarder = (): Promise<DnsService> =>
+  import("./dns-forwarder.js").then((dns) => new dns.DnsForwarder());
 
 /** Runtime-only owner. Consumers receive just the frozen network/helper projections. */
 export async function createRuntimeNetwork(
@@ -240,33 +246,34 @@ export async function createRuntimeNetwork(
   let router: KernelSocketRouter | undefined;
   let routerPromise: Promise<KernelSocketRouter | undefined> | undefined;
   let disposed = false;
+  const loadDns = socketHost?.loadDns ?? loadDnsForwarder;
   const ensureSocketRouter = (): Promise<KernelSocketRouter | undefined> => {
     if (disposed || !socketHost) return Promise.resolve(undefined);
+    const host = socketHost;
     if (router) return Promise.resolve(router);
-    // The DNS forwarder loads with the first lane and serves before the router does.
-    routerPromise ??= Promise.all([
-      KernelSocketRouter.create({
-        sockets,
-        fs: socketHost.fs,
-        allocatePinTable: socketHost.allocatePinTable,
-        releasePinTable: socketHost.releasePinTable,
-      }),
-      import("./dns-forwarder.js"),
-    ]).then(
-      async ([created, dns]) => {
+    // The DNS forwarder loads with the first lane and serves before the router does. It loads
+    // first, so a failed load leaves no router (and no charged pin table) behind.
+    routerPromise ??= loadDns()
+      .then(async (dns) => {
+        if (disposed) return undefined;
+        const created = await KernelSocketRouter.create({
+          sockets,
+          fs: host.fs,
+          allocatePinTable: host.allocatePinTable,
+          releasePinTable: host.releasePinTable,
+        });
         if (disposed) {
           await created.dispose();
           return undefined;
         }
-        namespace.installDns(new dns.DnsForwarder());
+        namespace.installDns(dns);
         router = created;
         return created;
-      },
-      (error) => {
+      })
+      .catch((error: unknown) => {
         routerPromise = undefined;
         throw error;
-      },
-    );
+      });
     return routerPromise;
   };
   const cleanup = new PathCleanup();

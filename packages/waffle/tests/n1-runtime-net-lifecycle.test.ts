@@ -45,6 +45,8 @@ import {
 } from "../browser/net/socket-router.js";
 import { SignalDispatch } from "../browser/process-broker/signal-dispatch.js";
 import { SocketLaneManager } from "../browser/process-broker/socket-lanes.js";
+import { createRuntimeNetwork } from "../browser/net/runtime.js";
+import { SharedFilesystem } from "../browser/shared-fs.js";
 import { ECANCELED, EINTR, ENOBUFS, SUCCESS } from "../core/control/errno.js";
 import { readSharedSlot } from "../vfs/kernel/slot-table.js";
 import {
@@ -762,6 +764,60 @@ test("I13 pagePinWords (4 KiB) reservation: exact delta, pre-construction refusa
     sockets.dispose();
     ns.dispose();
   }
+});
+
+test("DNS activation: a failed forwarder load leaves no router or pin table, and a retry succeeds", async () => {
+  const fs = new SharedFilesystem({ storage: "memory" });
+  await fs.ready();
+  const platform = declareSharedMemoryPlatform({
+    kind: "bounded",
+    budgetBytes: bytes(65536),
+    counts: BOUNDED_COUNTS,
+  });
+  const ledger = new SharedMemoryLedger(platform, ALLOCATIONS).openRuntime(platform);
+  const bridge = fs.socketKernelBridge();
+  let registered = 0;
+  const failure = new Error("dns-forwarder chunk failed to load");
+  let loads = 0;
+  const owner = await createRuntimeNetwork(() => {}, undefined, {
+    fs: {
+      ...bridge,
+      registerPinTable: (id, buffer) => {
+        registered++;
+        return bridge.registerPinTable(id, buffer);
+      },
+      unregisterPinTable: (id) => {
+        registered--;
+        return bridge.unregisterPinTable(id);
+      },
+    },
+    allocatePinTable: (length) =>
+      ledger.buffer("control", { kind: "fixed-buffer", length: bytes(length) }),
+    releasePinTable: (buffer) => ledger.release("control", buffer),
+    loadDns: () => {
+      loads++;
+      return loads === 1
+        ? Promise.reject(failure)
+        : import("../browser/net/dns-forwarder.js").then((dns) => new dns.DnsForwarder());
+    },
+  });
+  try {
+    await expect(owner.ensureSocketRouter()).rejects.toBe(failure);
+    expect(owner.currentSocketRouter()).toBeUndefined();
+    expect(ledger.snapshot().reservedBytes).toBe(0);
+    expect(registered).toBe(0);
+    const router = await owner.ensureSocketRouter();
+    expect(router).toBeDefined();
+    expect(owner.currentSocketRouter()).toBe(router);
+    expect(loads).toBe(2);
+    expect(ledger.snapshot().reservedBytes).toBe(PAGE_PIN_TABLE_BYTES);
+    expect(registered).toBe(1);
+  } finally {
+    await owner.dispose();
+    await fs.dispose();
+  }
+  expect(ledger.snapshot().reservedBytes).toBe(0);
+  expect(registered).toBe(0);
 });
 
 test("I13 68 KiB socket lane reservation: exact delta, pre-construction refusal, and 3-witness owner-settled gate", async () => {
