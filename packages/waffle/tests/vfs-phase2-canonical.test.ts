@@ -50,7 +50,7 @@ async function createPhase2Harness() {
   const dispatcher = new VfsKernelDispatcher(engine, supervisor, { processTable });
 
   const clients: VfsGuestClient[] = [];
-  // Each lane's context runs for task `caller.pid`, so locks report it as `l_pid`.
+  // Each lane's context runs for the task with the same number, so locks report it as `l_pid`.
   const spawnLane = (caller: CallerContext): VfsGuestClient => {
     if (!processTable.getProcess(caller.contextKey)) {
       processTable.createProcess({
@@ -398,7 +398,7 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K7)", () => {
           laneId: workerLane.view.laneId,
           sab: workerLane.view.sab,
           ownerEpoch: workerLane.ownerEpoch,
-          pid,
+          context: pid,
           sharedFd,
           lockWaitFd,
         },

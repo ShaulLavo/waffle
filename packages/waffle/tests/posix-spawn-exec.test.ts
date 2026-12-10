@@ -1087,7 +1087,7 @@ describe("S1c exact-table exec descriptor compaction", () => {
         stageSuccessor: async (_id: unknown, _kept: unknown, cwd: string | undefined) => {
           seenCwds.push(cwd);
           return {
-            identity: { pid: 99, laneId: 1 } as never,
+            identity: { contextKey: 99, laneId: 1 } as never,
             kernelFds: [],
             publish: () => {},
             rollback: async () => {},
@@ -1097,7 +1097,7 @@ describe("S1c exact-table exec descriptor compaction", () => {
       { retainSuccessor: () => undefined } as never,
       { discard: () => ({ discard: () => {} }) as never },
     );
-    const sourceWithFs = { ...exactTransport, data: { filesystem: { pid: 10, laneId: 1 } } };
+    const sourceWithFs = { ...exactTransport, data: { filesystem: { contextKey: 10, laneId: 1 } } };
     await staging.stage(explicitMsg.transport, sourceWithFs, [], () => true);
     await staging.stage(exactMsg.transport, sourceWithFs, [], () => true);
     expect(seenCwds).toEqual(["/explicit-target", undefined]);
@@ -1988,7 +1988,7 @@ describe("S1c Round 2 review coverage (exact cwd, long reply rollback, preopen c
           stageSuccessor: async (_id: unknown, _kept: unknown, cwd: string | undefined) => {
             expect(cwd).toBeUndefined();
             return {
-              identity: { pid: 301, laneId: 51 } as never,
+              identity: { contextKey: 301, laneId: 51 } as never,
               kernelFds: [],
               stagedCwd: res1?.stagedCwd,
               publish: () => {},
@@ -2001,7 +2001,7 @@ describe("S1c Round 2 review coverage (exact cwd, long reply rollback, preopen c
       );
       const source = {
         ...createWorkerProcessTransport({ pid: 10, job: 20, cwd: "/" }),
-        data: { filesystem: { pid: 100, laneId: 10 } },
+        data: { filesystem: { contextKey: 100, laneId: 10 } },
       };
       const target1 = {
         ...createWorkerProcessTransport({ pid: 10, job: 20, cwd: "/" }),
@@ -2037,7 +2037,7 @@ describe("S1c Round 2 review coverage (exact cwd, long reply rollback, preopen c
       const stagingNull = new ExecStaging(
         {
           stageSuccessor: async () => ({
-            identity: { pid: 302, laneId: 52 } as never,
+            identity: { contextKey: 302, laneId: 52 } as never,
             kernelFds: [],
             stagedCwd: res2?.stagedCwd,
             publish: () => {},
@@ -2907,7 +2907,7 @@ describe("S1c Round 3 review coverage (retained-cwd admission, alias rights, raw
       const execStaging = new ExecStaging(
         {
           stageSuccessor: async () => ({
-            identity: { pid: 311, laneId: 71 } as never,
+            identity: { contextKey: 311, laneId: 71 } as never,
             kernelFds: [],
             stagedCwd: attached?.stagedCwd,
             publish: () => {},
@@ -2919,7 +2919,7 @@ describe("S1c Round 3 review coverage (retained-cwd admission, alias rights, raw
       );
       const source = {
         ...createWorkerProcessTransport({ pid: 10, job: 20, cwd: "/" }),
-        data: { filesystem: { pid: 100, laneId: 10 } },
+        data: { filesystem: { contextKey: 100, laneId: 10 } },
       };
       const target = {
         ...createWorkerProcessTransport({ pid: 10, job: 20, cwd: "/" }),

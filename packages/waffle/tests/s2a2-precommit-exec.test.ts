@@ -454,7 +454,7 @@ test("Gate 7 (P2 #6): abandoned precommit target is evicted end-to-end on FORK_C
     root.data = { pipeRegistry: pipes.handle() };
     const vfsAllocator = new SharedArrayBuffer(8);
     const fsId = {
-      pid: 1,
+      contextKey: 1,
       laneId: 1,
       allocator: vfsAllocator,
       caller: { contextKey: 1, uid: 0, gid: 0, umask: 0o022 },

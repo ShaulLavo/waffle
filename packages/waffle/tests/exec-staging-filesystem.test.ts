@@ -646,7 +646,8 @@ test("with an embedder kernel, a successor whose post disposal refused is never 
   expect(requests).toContain("spawnFds");
   expect(requests).not.toContain("attachSpawnedLane");
   expect(exposed).toHaveLength(0);
-  expect(Reflect.get(f.fs, "postedPids")).toEqual(new Set());
+  const charges = Reflect.get(f.fs, "charges") as object;
+  expect(Reflect.get(charges, "postedContexts")).toEqual(new Set());
   reservations.dispose();
   // Only the fixture's own root and the source's posted lane stay charged after the ledger ends.
   expect(chargedLanes(reservations)).toBe(2);

@@ -823,7 +823,7 @@ test("DNS activation: a failed forwarder load leaves no router or pin table, and
 test("I13 68 KiB socket lane reservation: exact delta, pre-construction refusal, and 3-witness owner-settled gate", async () => {
   const dummyNetModule = new WebAssembly.Module(buildNetParentSpawnEchoWasm());
   const fakeIdentity = {
-    pid: 10,
+    contextKey: 10,
     laneId: 1,
     slotTable: new SharedArrayBuffer(4096),
   } as unknown as VfsIdentity;

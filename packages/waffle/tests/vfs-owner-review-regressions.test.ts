@@ -1,6 +1,7 @@
 import { fileURLToPath } from "node:url";
 import { afterEach, expect, setDefaultTimeout, spyOn, test } from "bun:test";
 import { SharedFilesystem, type SharedFilesystemOptions } from "../browser/shared-fs.js";
+import type { ContextLaneCharges } from "../browser/shared-fs-lanes.js";
 import {
   connectRuntimeView,
   createRuntime,
@@ -980,10 +981,7 @@ async function boundedFilesystemFixture() {
 
 test("detached sibling lanes unpin after kernel detach so thread churn returns receipts while the pid lives", async () => {
   const { platform, Kernel, fs, rootLanes } = await boundedFilesystemFixture();
-  const chargedLanes = Reflect.get(fs, "chargedLanes") as Map<
-    number,
-    { readonly lanes: Map<number, unknown> }
-  >;
+  const chargedLanes = Reflect.get(fs, "charges") as ContextLaneCharges;
 
   const churnOnce = (identity: ReturnType<SharedFilesystem["createPrivateIdentity"]>) => {
     const thread = fs.connectSibling(identity);
@@ -1022,7 +1020,7 @@ test("detached sibling lanes unpin after kernel detach so thread churn returns r
     ),
   ).toBe(true);
 
-  // Exposed PID: detached siblings drop from chargedLanes immediately on detach and collect while PID lives.
+  // Exposed PID: detached siblings drop from the lane charges immediately on detach and collect while PID lives.
   const exposedId = fs.createPrivateIdentity();
   const exposedPrimary = fs.connect(exposedId);
   cleanup.push(() => exposedPrimary.port.close());
@@ -1096,10 +1094,7 @@ test("detached sibling lanes unpin after kernel detach so thread churn returns r
 test("a refused ordinary or sibling lane attach rolls back kernel registration before unpinning", async () => {
   const { fake, fs, rootLanes } = await boundedFilesystemFixture();
   const supervisor = Reflect.get(fake.kernel, "supervisor") as LaneSupervisor;
-  const chargedLanes = Reflect.get(fs, "chargedLanes") as Map<
-    number,
-    { readonly lanes: Map<number, { pinned: SharedArrayBuffer | undefined }> }
-  >;
+  const chargedLanes = Reflect.get(fs, "charges") as ContextLaneCharges;
   const lanesMap = Reflect.get(fs, "lanes") as Map<number, unknown>;
 
   // Intercept attachGuestLane so we can gate kernel execution and observe reply delivery before page catch.
@@ -1191,11 +1186,11 @@ test("a refused ordinary or sibling lane attach rolls back kernel registration b
   const directGate = Promise.withResolvers<void>();
   gate = directGate;
   let directLaneId = -1;
-  let directPid = -1;
+  let directContext = -1;
   const directRef = (() => {
     const identity = fs.createPrivateIdentity();
     directLaneId = identity.laneId;
-    directPid = identity.contextKey;
+    directContext = identity.contextKey;
     const conn = fs.connect(identity);
     conn.port.close();
     return new WeakRef(identity.sab);
@@ -1208,7 +1203,7 @@ test("a refused ordinary or sibling lane attach rolls back kernel registration b
     if (args[0].laneId === directLaneId) throw new VfsErrnoError(Errno.ESRCH, "retired process");
     return origAttach(...args);
   };
-  expect(chargedLanes.get(directPid)?.lanes.get(directLaneId)?.pinned).toBe(directRef.deref());
+  expect(chargedLanes.get(directContext)?.lanes.get(directLaneId)?.pinned).toBe(directRef.deref());
   expect(directRef.deref()).toBeDefined();
 
   let directReplyObserved = false;
@@ -1220,7 +1215,7 @@ test("a refused ordinary or sibling lane attach rolls back kernel registration b
     directErr = err;
     directMappedAtReply = supervisor.hasLane(directLaneId);
     directPinnedAtReply =
-      chargedLanes.get(directPid)?.lanes.get(directLaneId)?.pinned === directRef.deref();
+      chargedLanes.get(directContext)?.lanes.get(directLaneId)?.pinned === directRef.deref();
   };
   directGate.resolve();
   await lastAttach?.catch(() => {});
@@ -1232,18 +1227,18 @@ test("a refused ordinary or sibling lane attach rolls back kernel registration b
   await Promise.resolve();
   await Promise.resolve();
   expect(lanesMap.has(directLaneId)).toBe(false);
-  expect(chargedLanes.get(directPid)?.lanes.get(directLaneId)?.pinned).toBeUndefined();
+  expect(chargedLanes.get(directContext)?.lanes.get(directLaneId)?.pinned).toBeUndefined();
   expect(await collectGarbage(() => directRef.deref() === undefined)).toBe(true);
   expect(rootLanes()).toBe(directBaseline + 1);
   // Guest exit proof then returns the refused attach's lane charge.
   await fs.reapProcess({
-    pid: directPid,
+    contextKey: directContext,
     laneId: directLaneId,
     sab: new SharedArrayBuffer(fs.rootIdentity.sab.byteLength),
     sections: new SharedArrayBuffer(4),
     revocations: [],
   } as unknown as Parameters<SharedFilesystem["reapProcess"]>[0]);
-  fs.releaseLanes({ contextKey: directPid }, true);
+  fs.releaseLanes({ contextKey: directContext }, true);
   await Promise.resolve();
   expect(rootLanes()).toBe(directBaseline);
 });
@@ -1251,10 +1246,7 @@ test("a refused ordinary or sibling lane attach rolls back kernel registration b
 test("reconnecting a lane supersedes a failing earlier attach without revoking or unpinning", async () => {
   const { fake, fs } = await boundedFilesystemFixture();
   const supervisor = Reflect.get(fake.kernel, "supervisor") as LaneSupervisor;
-  const chargedLanes = Reflect.get(fs, "chargedLanes") as Map<
-    number,
-    { readonly lanes: Map<number, { pinned: SharedArrayBuffer | undefined }> }
-  >;
+  const chargedLanes = Reflect.get(fs, "charges") as ContextLaneCharges;
   const lanesMap = Reflect.get(fs, "lanes") as Map<number, unknown>;
 
   const identity = fs.createPrivateIdentity();
