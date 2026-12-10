@@ -1,6 +1,6 @@
-import type { RelayedPipeWait } from "../core/relay/pipe.js";
 import { WasmImportModule, WasmJsKind, WasmWaitImport } from "../memory/wasm-format.js";
 import { preview1Executor, resolvePreview1Executor } from "./worker/preview1.js";
+import { relayedPipeWait } from "./worker/relayed-pipe-wait.js";
 export { preview1Executor } from "./worker/preview1.js";
 
 import {
@@ -429,23 +429,6 @@ async function bootstrapWorker<R extends RuntimeWorkerRequest>(
     restoreAllocator();
   }
 }
-/**
- * How a relayed pipe end waits: on the process directory's wake word, or on a word of its own in a
- * process without a runtime, rechecking for a pipe from elsewhere that notifies another word.
- */
-function relayedPipeWait(
-  runtimeState: { readonly wake: Int32Array } | null,
-  allocateShared: (length: number) => SharedArrayBuffer,
-  checkActive: () => void,
-  interrupted: (() => boolean) | undefined,
-): RelayedPipeWait {
-  return {
-    wake: runtimeState?.wake ?? new Int32ArrayConstructor(allocateShared(4)),
-    checkActive,
-    interrupted: interrupted ?? (() => false),
-  };
-}
-
 async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
   req: R,
   executor: WorkerExecutor<R> | HostProgramExecutor<R>,
