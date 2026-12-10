@@ -11,7 +11,7 @@ import {
 } from "./fixtures/staged-open-matrix.js";
 import { ExecStaging } from "../browser/process-broker/exec-staging.js";
 import { createRuntimeTerminalCodec } from "../browser/runtime-terminals.js";
-import { EACCES, EEXIST, EIO, ENOTCAPABLE } from "../core/control/errno.js";
+import { EACCES, EEXIST, EIO, ENOENT, ENOTCAPABLE } from "../core/control/errno.js";
 import { wasiErrnoName } from "../core/control/errno-names.js";
 import { DescriptorTable, OpenDescription, type Stream } from "../core/descriptors.js";
 import { FDFLAG_NONBLOCK } from "../core/fd-flags.js";
@@ -2839,6 +2839,10 @@ describe("S1c Round 2 review coverage (exact cwd, long reply rollback, preopen c
         await removeMissing();
       }
       expect(lines).toEqual(matrixExpected());
+      // As Linux's name_to_int, a leading zero names no descriptor.
+      for (const path of ["/dev/fd/04", "/proc/self/fd/04", "/dev/fd/00"]) {
+        expect([path, await spawnOpen(path, { access: "read" })]).toEqual([path, -ENOENT]);
+      }
     } finally {
       await h.dispose();
     }

@@ -32,7 +32,7 @@ import {
 import { NodeKinds } from "./node-kinds.js";
 import { O_CREAT, O_DIRECTORY, O_EXCL, O_TRUNC, PREVIEW1_OFLAGS } from "./wasi/preview1-flags.js";
 import { OpenAccess } from "./open-access.js";
-import { SyntheticName } from "./synthetic-names.js";
+import { descriptorForName, SyntheticName } from "./synthetic-names.js";
 import {
   mentionsSyntheticFile,
   servedSyntheticFile,
@@ -253,8 +253,8 @@ function descriptorPath(path: string): number | undefined {
   if (path === "/dev/stdin") return 0;
   if (path === "/dev/stdout") return 1;
   if (path === "/dev/stderr") return 2;
-  const match = /^\/(?:dev\/fd|proc\/self\/fd)\/(\d+)$/.exec(path);
-  return match ? Number(match[1]) : undefined;
+  const match = /^\/(?:dev\/fd|proc\/self\/fd)\/([^/]+)$/.exec(path);
+  return match ? descriptorForName(match[1]!) : undefined;
 }
 
 function devicePath(path: string): "null" | undefined {
@@ -352,7 +352,7 @@ function shadowedParents(name: string): readonly string[] {
     name === SyntheticName.STDERR
   )
     return ["dev"];
-  return /^\d+$/.test(name) ? ["dev/fd", "proc/self/fd"] : [];
+  return descriptorForName(name) === undefined ? [] : ["dev/fd", "proc/self/fd"];
 }
 
 /** Whether an ordinary lookup landed on a physical entry that a virtual name replaces, however

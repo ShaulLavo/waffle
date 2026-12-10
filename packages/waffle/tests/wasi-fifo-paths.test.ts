@@ -452,6 +452,10 @@ test("an O_CREAT open of a stdio or descriptor name opens what it names", () => 
   // A missing descriptor is still missing, and nothing is created under /dev.
   expect(g.open("dev/fd/99", O_CREAT | O_TRUNC)).toBe(ENOENT);
   expect(g.fs.readFile("/dev/fd/99")).toBeUndefined();
+  // As Linux's name_to_int, a leading zero names no descriptor.
+  for (const name of [`dev/fd/0${g.opened()}`, `proc/self/fd/0${g.opened()}`, "dev/fd/00"]) {
+    expect([name, g.open(name, 0, RIGHT_FD_READ)]).toEqual([name, ENOENT]);
+  }
 });
 
 test("stat follows a stdio or descriptor name to the open file, as Linux's magic links do", () => {
@@ -480,6 +484,8 @@ test("stat follows a stdio or descriptor name to the open file, as Linux's magic
     expect([name, g.stat(name, NOFOLLOW)]).not.toEqual([name, SUCCESS]);
   }
   expect(g.stat("dev/fd/99")).toBe(ENOENT);
+  expect(g.stat(`dev/fd/0${file}`)).toBe(ENOENT);
+  expect(g.stat(`proc/self/fd/0${file}`)).toBe(ENOENT);
   expect(g.stat(`dev/fd/${file}/`)).toBe(ENOTDIR);
   // A trailing slash follows the link even without the follow flag, as on Linux.
   expect(g.stat(`dev/fd/${file}/`, NOFOLLOW)).toBe(ENOTDIR);

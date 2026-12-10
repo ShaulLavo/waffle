@@ -85,6 +85,17 @@ pub struct Liveness {
     pub solve_peak_words: u64,
 }
 
+impl Analysis {
+    /// Whether the leaf is the `wafflify.suspend` import, the only leaf the transform takes.
+    pub fn leaf_is_suspend(&self) -> bool {
+        let Some(leaf) = &self.leaf else {
+            return false;
+        };
+        let suspend = format!("{}.{}", abi::INTRINSIC_MODULE, abi::SUSPEND_IMPORT);
+        leaf.function < self.imported_functions && leaf.name == suspend
+    }
+}
+
 pub struct Analysis {
     pub module_bytes: usize,
     pub code_section_bytes: usize,
@@ -117,13 +128,16 @@ fn resolve_leaf(module: &Module<'_>, spec: Option<&str>) -> Result<Option<Leaf>,
     }
     let Some(spec) = spec else { return Ok(None) };
     let named = module.names.iter().find(|(_, name)| **name == spec);
-    match named {
-        Some((&function, name)) => Ok(Some(Leaf {
-            function,
-            name: String::from(*name),
-        })),
-        None => Err(AnalyzeError::UnknownLeaf(String::from(spec))),
-    }
+    let Some((&function, name)) = named else {
+        return Err(AnalyzeError::UnknownLeaf(String::from(spec)));
+    };
+    // A debug name can alias an import; the leaf is still named by what it imports, so every
+    // reader of `Leaf::name` sees the same import whichever way it was requested.
+    let name = match module.imports.get(function as usize) {
+        Some(import) => format!("{}.{}", import.module, import.name),
+        None => String::from(*name),
+    };
+    Ok(Some(Leaf { function, name }))
 }
 
 fn row(module: &Module<'_>, leaf: u32, refinement: Refinement) -> ClosureRow {
