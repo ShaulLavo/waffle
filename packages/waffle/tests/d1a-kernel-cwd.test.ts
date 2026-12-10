@@ -173,18 +173,20 @@ async function createKernelHarness() {
   const spawnHost = new SpawnHost({ supervisor, dispatcher, processTable });
   cleanups.push(() => dispatcher.close());
 
-  function attachGuest(laneId: number, pid: number): VfsGuestClient {
+  function attachGuest(laneId: number, context: number): VfsGuestClient {
     const sab = new SharedArrayBuffer(LANE_TOTAL_BYTES);
     Atomics.store(new Int32Array(sab), WORD_OWNER_EPOCH, 1);
     const ch = new MessageChannel();
     const admitted = supervisor.registerExternalLane(laneId, sab);
-    dispatcher.attachLane(admitted.view, ch.port1, { caller: { ...ROOT_CALLER, contextKey: pid } });
+    dispatcher.attachLane(admitted.view, ch.port1, {
+      caller: { ...ROOT_CALLER, contextKey: context },
+    });
     const client = new VfsGuestClient({
       laneId,
       sab,
       doorbellPort: ch.port2,
       ownerEpoch: 1,
-      caller: { ...ROOT_CALLER, contextKey: pid },
+      caller: { ...ROOT_CALLER, contextKey: context },
     });
     cleanups.push(() => client.close());
     return client;

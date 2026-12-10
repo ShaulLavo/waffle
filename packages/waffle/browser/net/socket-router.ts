@@ -292,7 +292,7 @@ export class KernelSocketRouter {
       const ref = await this.services.fs.getProcessContext(target.context);
       if (ref.contextKey !== target.contextKey) {
         throw new Error(
-          `Fork context mismatch for pid ${target.context}: expected ${target.contextKey}, got ${ref.contextKey}`,
+          `Fork context mismatch for context ${target.context}: expected ${target.contextKey}, got ${ref.contextKey}`,
         );
       }
       child = {

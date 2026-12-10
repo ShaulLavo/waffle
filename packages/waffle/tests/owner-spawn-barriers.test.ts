@@ -133,8 +133,8 @@ function fixture(
         kernel.cloned.push(child);
         return fds.map((_fd, index) => 100 + index);
       },
-      async exitProcess(pid) {
-        kernel.exited.push(pid);
+      async exitProcess(context) {
+        kernel.exited.push(context);
         await kernel.hold;
       },
     },

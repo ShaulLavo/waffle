@@ -26,7 +26,7 @@ export interface SocketProcessContext {
 }
 
 export interface SocketProcessLookup {
-  requireProcess(pid: number): SocketProcessContext;
+  requireProcess(context: number): SocketProcessContext;
   getByContextKey(contextKey: bigint): SocketProcessContext | undefined;
   onContextRelease(listener: (contextKey: bigint) => void): () => void;
 }
@@ -90,8 +90,8 @@ export class SocketReservationTracker {
     });
   }
 
-  getProcessContext(pid: number): ProcessContextRef {
-    const proc = this.processTable.requireProcess(pid);
+  getProcessContext(context: number): ProcessContextRef {
+    const proc = this.processTable.requireProcess(context);
     return { contextKey: proc.contextKey, contextIncarnation: proc.incarnation };
   }
 

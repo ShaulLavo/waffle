@@ -68,7 +68,7 @@ const MAX_TIMEOUT_MS = 2_147_483_647;
 
 /** Trusted fs-kernel RPC surface used solely by the Page-owned `KernelSocketRouter`. */
 export interface SocketKernelBridge {
-  getProcessContext(pid: number): Promise<ProcessContextRef>;
+  getProcessContext(context: number): Promise<ProcessContextRef>;
   installSocketFds(params: {
     readonly contextKey: bigint;
     readonly contextIncarnation: bigint;

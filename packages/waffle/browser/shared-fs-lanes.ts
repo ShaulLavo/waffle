@@ -18,7 +18,7 @@ interface ChargedLane {
   deferred?: boolean;
 }
 
-/** A process's charged lanes, context slot table, and the kernel's release of its pid. */
+/** A context's charged lanes and slot table, and the kernel's release of that context. */
 export interface ChargedLanes {
   readonly lanes: Map<number, ChargedLane>;
   /** The context's slot table, charged with the section and revocation cells minted with it. */
