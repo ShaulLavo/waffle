@@ -161,6 +161,7 @@ test("CI runs core, programs, browser shards and relay-server in parallel after 
     NEED_OPTIMIZER: "false",
     NEED_RUST_WASIP1: "false",
     NEED_WASI_LIBC: "false",
+    SITE_SELECTED: "false",
   };
   const allTrueFlags = Object.fromEntries(Object.keys(allFalseFlags).map((key) => [key, "true"]));
   const runGate = (overrides: Record<string, string>, baseFlags = allTrueFlags) =>
@@ -235,7 +236,15 @@ test("CI runs core, programs, browser shards and relay-server in parallel after 
   for (const bad of ["false", "", "maybe"])
     expect(runGate({ SELECTION_VALID: bad }), `SELECTION_VALID=${bad}`).toBe(1);
   // Missing or malformed leaf outputs fail closed (including the gh-only route).
-  for (const leaf of ["GH", "COREUTILS", "LIBC", "NETWORK", "RELAY", "NEED_WASI_SDK"])
+  for (const leaf of [
+    "GH",
+    "COREUTILS",
+    "LIBC",
+    "NETWORK",
+    "RELAY",
+    "NEED_WASI_SDK",
+    "SITE_SELECTED",
+  ])
     for (const bad of ["", "maybe"]) expect(runGate({ [leaf]: bad }), `${leaf}=${bad}`).toBe(1);
   expect(
     runGate({ ...allSkippedJobs, PROGRAMS: "success", GH: "", ANY_PROGRAM: "true" }, allFalseFlags),
@@ -434,6 +443,7 @@ function runCentralSelect(env: Record<string, string>): Record<string, string> {
         P_GIT_WASI: "false",
         P_PROCPS: "false",
         P_PYTHON_LINK: "false",
+        P_SITE: "false",
         ...env,
       },
     });
@@ -590,10 +600,18 @@ test("selection step resolves path filters, workflow dispatch and filter-failure
   expect(relayOnly.any_program).toBe("false");
   expect(relayOnly.browser_or_git).toBe("false");
 
+  const siteOnly = runCentralSelect({ P_SITE: "true" });
+  expect(siteOnly.site).toBe("true");
+  expect(siteOnly.browser_or_git).toBe("false");
+  expect(siteOnly.any_program).toBe("false");
+  expect(docsOnly.site).toBe("false");
+  expect(browserOnly.site).toBe("false");
+
   // Missing or empty filter outputs fail closed instead of silently skipping checks.
   expect(runCentralSelect({ P_COREUTILS: "" }).any_program).toBe("true");
   expect(runCentralSelect({ P_RELAY_SERVER: "" }).relay_server).toBe("true");
   expect(runCentralSelect({ P_GIT_BROWSER: "" }).browser_or_git).toBe("true");
+  expect(runCentralSelect({ P_SITE: "" }).site).toBe("true");
 
   const fallbacks: readonly Record<string, string>[] = [
     { EVENT_NAME: "workflow_dispatch" },
@@ -629,6 +647,7 @@ test("selection step resolves path filters, workflow dispatch and filter-failure
       "git_wasi",
       "procps",
       "python_link",
+      "site",
     ])
       expect(all[key], `${JSON.stringify(fallbackEnv)}: ${key}`).toBe("true");
   }
@@ -1138,7 +1157,9 @@ test("browser shards partition the complete matrix into parallel and serial grou
 });
 
 test("site runs independently before network preparation and blocks Complete CI gate on failure", () => {
-  const site = coreSteps.filter((step) => step["working-directory"] === "site");
+  const site = coreSteps.filter(
+    (step) => step["working-directory"] === "site" && step.id !== "site-smoke",
+  );
   expect(site.map((step) => step.run)).toEqual([
     "bun install --frozen-lockfile",
     "bun run build",
@@ -1164,12 +1185,76 @@ test("site runs independently before network preparation and blocks Complete CI 
     SITE_BUILD: "success",
     SITE_TYPECHECK: "success",
     SITE_TEST: "success",
+    SITE_SELECTED: "true",
+    SITE_SMOKE: "success",
   };
   const command = ["bash", "-eo", "pipefail", "-c", String(finalGate?.run)];
   expect(Bun.spawnSync(command, { env }).exitCode).toBe(0);
-  for (const field of ["SITE_BUILD", "SITE_TYPECHECK", "SITE_TEST"])
+  for (const field of ["SITE_BUILD", "SITE_TYPECHECK", "SITE_TEST", "SITE_SMOKE"])
     for (const bad of ["failure", "skipped", "cancelled", ""])
       expect(Bun.spawnSync(command, { env: { ...env, [field]: bad } }).exitCode).toBe(1);
+  // A change outside the site skips the smoke check without failing the gate.
+  const unselected = { ...env, SITE_SELECTED: "false", SITE_SMOKE: "skipped" };
+  expect(Bun.spawnSync(command, { env: unselected }).exitCode).toBe(0);
+});
+
+test("site inputs select the Chromium smoke check against the build core already made", () => {
+  for (const path of [
+    "site/src/pages/404.astro",
+    "site/src/home.ts",
+    "site/scripts/smoke.ts",
+    "site/scripts/smoke-ci.ts",
+    "site/package.json",
+    "site/bun.lock",
+    ".github/workflows/ci.yml",
+    ".github/actions/playwright-browsers/action.yml",
+  ])
+    expect(selected("site", path), path).toBe(true);
+  for (const path of [
+    "README.md",
+    "docs/host-abi.md",
+    "packages/waffle/runtime.ts",
+    "packages/waffle/browser/net/host.ts",
+    "package.json",
+    "bun.lock",
+    "standards.json",
+  ])
+    expect(selected("site", path), path).toBe(false);
+
+  const id = (name: string) => coreSteps.findIndex((step) => step.id === name);
+  const rootInstall = coreSteps.findIndex(
+    (step) => step.run === "bun install --frozen-lockfile --ignore-scripts",
+  );
+  const key = coreSteps[id("site-playwright-cache")];
+  const chromium = coreSteps[id("site-chromium")];
+  const smoke = coreSteps[id("site-smoke")];
+  const restore = coreSteps.find(
+    (step) =>
+      step.uses === "actions/cache/restore@v4" &&
+      record(step.with).key === "${{ steps.site-playwright-cache.outputs.key }}",
+  );
+  expect(id("site-build")).toBeLessThan(rootInstall);
+  expect(rootInstall).toBeLessThan(id("site-playwright-cache"));
+  expect(key?.if).toBe(
+    "needs.artifacts.outputs.site == 'true' && steps.site-build.outcome == 'success'",
+  );
+  // The same cache key the browser shards use, so the Chromium download is shared.
+  const shardKey = browserWebkitSteps.find((step) => step.id === "playwright-cache");
+  expect(key?.run).toBe(shardKey?.run);
+  expect(restore?.if).toBe("steps.site-playwright-cache.outcome == 'success'");
+  expect(record(restore?.with).path).toBe("~/.cache/ms-playwright");
+  expect(chromium?.uses).toBe("./.github/actions/playwright-browsers");
+  expect(chromium?.if).toBe("steps.site-playwright-cache.outcome == 'success'");
+  expect(record(chromium?.with).browsers).toBe("chromium");
+  expect(smoke?.if).toBe("steps.site-chromium.outcome == 'success'");
+  expect(smoke?.["working-directory"]).toBe("site");
+  expect(smoke?.run).toBe("bun run smoke:ci");
+  expect(record(smoke?.env).ENGINES).toBe("chromium");
+  expect(smoke?.["continue-on-error"]).toBe(true);
+  const finalGate = coreSteps.find((step) => step.name === "Require successful site checks");
+  expect(record(finalGate?.env).SITE_SELECTED).toBe("${{ needs.artifacts.outputs.site }}");
+  expect(record(finalGate?.env).SITE_SMOKE).toBe("${{ steps.site-smoke.outcome }}");
+  expect(record(sharedArtifacts.outputs).site).toBe("${{ steps.select.outputs.site }}");
 });
 
 test("Bun cache, network verification, workspace install and package checks run once in order", () => {
