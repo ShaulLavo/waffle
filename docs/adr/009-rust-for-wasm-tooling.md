@@ -56,12 +56,14 @@ them regardless.
 
 ## Consequences
 
-- The TypeScript interrupt path is deleted once the Rust build passes a benchmark gate: rewrite
-  throughput, first and repeat launch latency, and download size, each measured for dash, git and
-  CPython. If the Rust build is slower on any of them, the deletion waits for an explicit decision.
-  The deletion covers:
+- The TypeScript interrupt rewriter is deleted once the Rust build passes a benchmark gate. The gate
+  measures rewrite throughput, first, repeat and reload launch latency, and download size, for dash,
+  git and CPython. First launch and download size for unprepared binaries may come out worse, since
+  the tool must be fetched and compiled. Those rows are reported, but they don't block. If the Rust
+  build is slower on any other row, the deletion waits for an explicit decision. The deletion covers:
   - `rewriter-internal.ts` and `rewriter.ts`, `INTERRUPT_REWRITER_REVISION` and its pin test;
-  - `admitted-store.ts` with its store limits and Cache Storage keys;
-  - the admit step and store wiring in `loader-internal.ts`;
-  - the admitted-module diagnostics.
+  - the TypeScript rewrite step in `loader-internal.ts`.
+- The page caches stay. These are the in-page compiled-module cache and the Cache Storage store in
+  `admitted-store.ts`. The store holds the Rust tool's output, keyed by input SHA-256, tool revision
+  and profile, so repeat launches and reloads of an unprepared binary skip the tool.
 - Until then the TypeScript rewriter keeps running on every binary, after any build-time transform.
