@@ -12,7 +12,7 @@ import { syntheticFileFromCode, syntheticFileLength } from "../../core/synthetic
 import { objectFreeze } from "../../proc/intrinsics/core.ts";
 import type { CursorRelayTarget } from "../worker/cursor-relay.js";
 import type { PipeRelayTarget, RelayReply } from "../worker/pipe-ring-relay.js";
-import { EndpointIoOp, EndpointReadiness } from "./lane-layout.js";
+import { ENDPOINT_POLL_NBYTES_SHIFT, EndpointIoOp, EndpointReadiness } from "./lane-layout.js";
 import { PipeDirection } from "../../core/slot-kind.js";
 import type { FifoEnd } from "../kernel/fifo.js";
 
@@ -183,6 +183,8 @@ async function serveFifoIo(
       res |= written.res & BigInt(EndpointReadiness.WRITABLE);
     }
     if (fifo.hidesHangup()) res &= ~BigInt(EndpointReadiness.HANGUP);
+    // Linux's `pipe_poll`: readable only with bytes buffered; end of file shows as a hangup alone.
+    if (res >> ENDPOINT_POLL_NBYTES_SHIFT === 0n) res &= ~BigInt(EndpointReadiness.READABLE);
     return { res, replyBytes: 0 };
   } finally {
     await ofd.unpinIo();
