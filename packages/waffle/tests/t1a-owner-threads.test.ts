@@ -661,6 +661,26 @@ describe("owner-first thread admission", () => {
     expect(state.threads.image(54)).toBeUndefined();
   });
 
+  test("a binding in the seal's own turn, before permits are settled, is refused", () => {
+    const p = process();
+    const state = owner();
+    state.threads.registerMain({
+      key: 55,
+      handle: p.handle,
+      generation: p.epoch,
+      parkLane: lane().lane,
+    });
+    const reservation = state.threads.reserveThread(p.handle, p.epoch);
+    sealExec(p);
+    // No owner turn has observed the seal yet: the binding itself reads the arbiter.
+    const refused = caught(() =>
+      state.threads.bindThread(reservation, { key: 56, parkLane: lane().lane }),
+    );
+    expect(refused).toBeInstanceOf(ProcessError);
+    expect((refused as ProcessError).errno).toBe(ProcessErrno.AGAIN);
+    expect(state.threads.image(56)).toBeUndefined();
+  });
+
   test("grantPermit defers a bound image's grant through a job stop", () => {
     const p = process();
     const state = owner();
