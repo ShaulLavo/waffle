@@ -1,6 +1,7 @@
 import { sameInode } from "../../core/fd-reopen.js";
 import {
   FilesystemError,
+  resolvePath,
   retainCooperativePath,
   type CooperativePath,
   type CooperativePathLease,
@@ -74,7 +75,7 @@ function resolveReservedDir(
   let lastStat: FileStat | undefined;
   for (const part of parts) {
     const nextRel = relPath ? `${relPath}/${part}` : part;
-    const found = fs.resolve(root, nextRel, false, true);
+    const found = resolvePath(fs, root, nextRel, false, true);
     if (typeof found === "number" || found.node === undefined) return undefined;
     const stat = fs.stat(found.node);
     if (stat.kind === NodeKinds.SYMLINK) {
@@ -82,7 +83,7 @@ function resolveReservedDir(
       const target = fs.readlink(found.node);
       if (!/^\d+$/.test(target)) return undefined;
       const pidRel = `proc/${target}`;
-      const pidFound = fs.resolve(root, pidRel, false, true);
+      const pidFound = resolvePath(fs, root, pidRel, false, true);
       if (typeof pidFound === "number" || pidFound.node === undefined) return undefined;
       const pidStat = fs.stat(pidFound.node);
       if (pidStat.kind !== NodeKinds.DIRECTORY) return undefined;
@@ -101,7 +102,7 @@ function checkDirectorySearch(fs: FileSystem, root: FileHandle, entry: WalkEntry
   if (entry.kind !== NodeKinds.DIRECTORY) return 54;
   if (entry.relPath === undefined) return 0;
   const target = entry.relPath === "" ? "." : `${entry.relPath}/.`;
-  const result = fs.resolve(root, target, false, true);
+  const result = resolvePath(fs, root, target, false, true);
   return typeof result === "number" ? result : 0;
 }
 
@@ -131,7 +132,7 @@ type PinnedDir =
  */
 function openSearchDir(fs: FileSystem, rootHandle: FileHandle, relPath: string): PinnedDir {
   if (relPath === "") return { ok: true, handle: rootHandle };
-  const dot = fs.resolve(rootHandle, `${relPath}/.`, false, true);
+  const dot = resolvePath(fs, rootHandle, `${relPath}/.`, false, true);
   if (typeof dot === "number") return { ok: false, errno: dot };
   if (dot.node !== undefined) fs.release(dot.node);
   if (dot.parent === undefined) return { ok: false, errno: 44 };
@@ -182,7 +183,7 @@ function resolvePinnedLeaf(
   const pinned = openSearchDir(fs, rootHandle, parentRel);
   if (!pinned.ok) return pinned.errno;
   try {
-    const resolved = fs.resolve(pinned.handle, leaf, false, true);
+    const resolved = resolvePath(fs, pinned.handle, leaf, false, true);
     if (typeof resolved === "number") return resolved;
     if (resolved.node !== undefined) {
       const ttyLease = ttyDeviceLease(fs.stat(resolved.node), trailingSlash);
@@ -216,7 +217,7 @@ function tryOrdinaryFastPath(
   if (!pinned.ok) return undefined;
   try {
     if (parentRel !== "" && fs.realpath(pinned.handle, ".", true) !== parentLex) return undefined;
-    const raw = fs.resolve(pinned.handle, leaf, false, true);
+    const raw = resolvePath(fs, pinned.handle, leaf, false, true);
     if (typeof raw === "number") return undefined;
     const stat = raw.node === undefined ? undefined : fs.stat(raw.node);
     const kind = stat?.kind;
@@ -282,7 +283,7 @@ class CooperativeWalk {
   private matchesIdentity(identity: DirIdentity | undefined): boolean {
     if (!identity || this.current.relPath === undefined) return false;
     if (this.current.relPath === identity.relPath) return true;
-    const found = this.fs.resolve(this.rootHandle, this.current.relPath || ".", false, true);
+    const found = resolvePath(this.fs, this.rootHandle, this.current.relPath || ".", false, true);
     if (typeof found === "number" || found.node === undefined) return false;
     const stat = this.fs.stat(found.node);
     return stat.ino === identity.ino && stat.dev === identity.dev;
@@ -363,7 +364,7 @@ class CooperativeWalk {
     if (this.current.relPath === undefined) return this.stepMissing(nextPrefix, part);
     if (this.final()) return this.stepFinalPhysical(part);
     const childRel = this.current.relPath === "" ? part : `${this.current.relPath}/${part}`;
-    const resolved = this.fs.resolve(this.rootHandle, childRel, false, true);
+    const resolved = resolvePath(this.fs, this.rootHandle, childRel, false, true);
     if (typeof resolved === "number") return resolved;
     if (resolved.node !== undefined) return this.stepNode(nextPrefix, childRel, resolved);
     return this.stepMissing(nextPrefix, part);
@@ -393,7 +394,7 @@ class CooperativeWalk {
         return 76;
       }
     }
-    const resolved = this.fs.resolve(pinned, part, false, true);
+    const resolved = resolvePath(this.fs, pinned, part, false, true);
     if (typeof resolved === "number") return resolved;
     if (resolved.node === undefined) return this.finishFinalMissing(part, resolved);
     const stat = this.fs.stat(resolved.node);
@@ -472,7 +473,7 @@ class CooperativeWalk {
     const target = this.fs.readlink(link);
     if (!/^\d+$/.test(target)) return undefined;
     const pidRel = `${this.current.relPath}/${target}`;
-    const pidDir = this.fs.resolve(this.rootHandle, pidRel, false, true);
+    const pidDir = resolvePath(this.fs, this.rootHandle, pidRel, false, true);
     if (typeof pidDir === "number" || pidDir.node === undefined) return undefined;
     if (this.fs.stat(pidDir.node).kind !== NodeKinds.DIRECTORY) return undefined;
     this.expansions++;

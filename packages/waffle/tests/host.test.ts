@@ -1,7 +1,12 @@
 import { afterEach, expect, test } from "bun:test";
 import { Wasi } from "../core/index";
-import { ENOSYS, ENOTDIR } from "../core/control/errno.js";
-import { TtyDeviceKind, type FileSystem } from "../core/filesystem.js";
+import { EEXIST, EINVAL, ENOENT, ENOSYS, ENOTDIR, SUCCESS } from "../core/control/errno.js";
+import {
+  FilesystemError,
+  TtyDeviceKind,
+  type FileSystem,
+  type ResolvedPath,
+} from "../core/filesystem.js";
 import { NodeKinds } from "../core/node-kinds.js";
 import type { Resource, Stream } from "../core/descriptors.js";
 import type { WasiOptions } from "../core/wasi.js";
@@ -200,7 +205,20 @@ test("core uses only the filesystem contract and accepts a zero-valued opaque ha
   expect(h.calls.fd_read(fd, 0, 1, 1024)).toBe(0);
   expect(Array.from(h.bytes.subarray(512, 516))).toEqual([1, 2, 3, 4]);
 });
-test("an embedder's trailingSlash marks a terminal device path only when it is the literal true", () => {
+const TRAILING_SLASH_CONTRACT = "FileSystem.resolve() must return trailingSlash as true or false";
+/** path_open as the guest import sees it: the import wrapper answers a FilesystemError's errno. */
+function pathOpen(h: ReturnType<typeof host>, path: string, oflags: number): number {
+  const name = new TextEncoder().encode(path);
+  h.bytes.set(name, 256);
+  try {
+    return h.calls.path_open(3, 0, 256, name.length, oflags, ALL, ALL, 0, 1024);
+  } catch (error) {
+    if (!(error instanceof FilesystemError) || error.message !== TRAILING_SLASH_CONTRACT)
+      throw error;
+    return error.errno;
+  }
+}
+test("an embedder's trailingSlash marks a terminal device path only when it is a boolean", () => {
   const unexpected = (): never => {
     throw new Error("unexpected filesystem call");
   };
@@ -245,17 +263,75 @@ test("an embedder's trailingSlash marks a terminal device path only when it is t
       ttyDevice: { kind: TtyDeviceKind.TTY },
     }),
   });
-  const name = new TextEncoder().encode("tty");
   // No terminal opener is installed, so a path the slash does not refuse reaches ENOSYS.
   for (const [trailingSlash, errno] of [
     [true, ENOTDIR],
     [false, ENOSYS],
-    [1, ENOSYS],
-    ["true", ENOSYS],
+    [1, EINVAL],
+    ["true", EINVAL],
   ] as const) {
-    const h = host(fs(trailingSlash));
-    h.bytes.set(name, 256);
-    expect(h.calls.path_open(3, 0, 256, name.length, 0, ALL, ALL, 0, 1024)).toBe(errno);
+    expect(pathOpen(host(fs(trailingSlash)), "tty", 0)).toBe(errno);
+  }
+});
+const O_CREAT = 1;
+const O_EXCL = 4;
+const MISSING_FIELD = Symbol("missing trailingSlash");
+/** A filesystem whose resolve() reports `trailingSlash` as `reported` once fixtures are written. */
+class TrailingSlashVfs extends MemFS {
+  reported: unknown = undefined;
+  replace = false;
+  override resolve(
+    directory: number,
+    path: string,
+    followFinal?: boolean,
+    rooted?: boolean,
+  ): ResolvedPath | number {
+    const result = super.resolve(directory, path, followFinal, rooted);
+    if (typeof result === "number" || !this.replace) return result;
+    const { parent, name, node, terminalDot } = result;
+    // The embedder's declared type cannot stop a wrong value at runtime; forge one here.
+    if (this.reported === MISSING_FIELD) return { parent, name, node, terminalDot } as ResolvedPath;
+    return { parent, name, node, terminalDot, trailingSlash: this.reported as boolean };
+  }
+}
+const INVALID_TRAILING_SLASHES: readonly unknown[] = [1, "true", null, undefined, MISSING_FIELD];
+function openAt(fs: TrailingSlashVfs, path: string, oflags: number): number {
+  return pathOpen(host(fs), path, oflags);
+}
+/** `/file` exists; with `override`, resolve() then reports `override.reported` for every path. */
+function trailingSlashFs(override?: { readonly reported: unknown }): TrailingSlashVfs {
+  const fs = new TrailingSlashVfs();
+  fs.writeFile("/file", "data");
+  if (override === undefined) return fs;
+  fs.reported = override.reported;
+  fs.replace = true;
+  return fs;
+}
+test("a boolean trailingSlash keeps the create, exclusive-create and refused-open answers", () => {
+  expect(openAt(trailingSlashFs(), "file", O_CREAT | O_EXCL)).toBe(EEXIST);
+  expect(openAt(trailingSlashFs(), "file/", O_CREAT | O_EXCL)).toBe(ENOTDIR);
+  expect(openAt(trailingSlashFs(), "absent/", O_CREAT)).toBe(ENOENT);
+  expect(openAt(trailingSlashFs(), "absent", 0)).toBe(ENOENT);
+  const created = trailingSlashFs();
+  expect(openAt(created, "new", O_CREAT)).toBe(SUCCESS);
+  expect(created.readFile("/new")).toBeDefined();
+  for (const reported of [true, false]) {
+    expect(openAt(trailingSlashFs({ reported }), "file", O_CREAT | O_EXCL)).toBe(
+      reported ? ENOTDIR : EEXIST,
+    );
+    expect(openAt(trailingSlashFs({ reported }), "absent", O_CREAT)).toBe(
+      reported ? ENOENT : SUCCESS,
+    );
+  }
+});
+test("an embedder trailingSlash other than true or false is refused with EINVAL", () => {
+  for (const reported of INVALID_TRAILING_SLASHES) {
+    expect(openAt(trailingSlashFs({ reported }), "file", O_CREAT | O_EXCL)).toBe(EINVAL);
+    expect(openAt(trailingSlashFs({ reported }), "absent", 0)).toBe(EINVAL);
+    const fs = trailingSlashFs({ reported });
+    expect(openAt(fs, "new", O_CREAT)).toBe(EINVAL);
+    fs.replace = false;
+    expect(openAt(fs, "new", 0)).toBe(ENOENT);
   }
 });
 test("injected stdio are descriptors with real stream readiness and errno results", () => {

@@ -11,6 +11,7 @@ import {
 import {
   isCooperativePath,
   permissionsFor,
+  resolvePath,
   TtyDeviceKind,
   type FileHandle,
   type FileStat,
@@ -416,7 +417,7 @@ function permissionsIn(
   follow: boolean,
   out: number,
 ): number {
-  const resolved = state.opts.fs.resolve(handle, path, follow, wasiRooted(state));
+  const resolved = resolvePath(state.opts.fs, handle, path, follow, wasiRooted(state));
   let result =
     typeof resolved !== "number" && resolved.node !== undefined
       ? state.opts.fs.permissions?.(resolved.node)
@@ -467,7 +468,7 @@ function setModeIn(
   if (!path) return EINVAL;
   const follow = followsFinal(lookupFlags(flags), path);
   const fs = state.opts.fs;
-  const resolved = fs.resolve(dirHandle, path, follow, wasiRooted(state));
+  const resolved = resolvePath(fs, dirHandle, path, follow, wasiRooted(state));
   if (typeof resolved === "number") return resolved;
   const handle = resolved.node;
   if (handle === undefined) return ENOENT;
@@ -713,7 +714,8 @@ function openResolvedPath(
       true,
     );
   }
-  const path = alias?.resolved ?? state.opts.fs.resolve(handle, name, follow, wasiRooted(state));
+  const path =
+    alias?.resolved ?? resolvePath(state.opts.fs, handle, name, follow, wasiRooted(state));
   if (typeof path === "number") return path;
   const node = path.node;
   if (node !== undefined && oflags & O_CREAT && oflags & O_EXCL)
@@ -722,21 +724,17 @@ function openResolvedPath(
   const refused = refusedOpen(path, stat, oflags);
   if (refused !== undefined) return refused;
   if (stat?.ttyDevice !== undefined) {
-    // The embedder's FileSystem.resolve() result is unchecked: only the literal `true` marks a
-    // trailing slash. Read the device first so an embedder's getters see main's read order.
-    const ttyDevice = stat.ttyDevice;
-    const trailingSlash: unknown = path.trailingSlash;
     return openTtyDevice(
       state,
       handle,
       name,
       follow,
-      ttyDevice,
+      stat.ttyDevice,
       oflags,
       fdflags,
       rightsBase,
       fdOut,
-      trailingSlash === true,
+      path.trailingSlash,
       noctty,
     );
   }

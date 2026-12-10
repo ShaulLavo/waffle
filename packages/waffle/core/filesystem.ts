@@ -4,6 +4,7 @@ import type { SeekWhence } from "./seek-whence.js";
 import { SyntheticKind, SyntheticName } from "./synthetic-names.js";
 import { isSyntheticFileName, type SyntheticFileName } from "./synthetic-files.js";
 import { SLOT_CLOSED, type SlotClosed } from "./slot-closed.js";
+import { EINVAL } from "./control/errno.js";
 export class FilesystemError extends Error {
   constructor(
     public errno: number,
@@ -137,6 +138,13 @@ export interface ResolvedPath {
   trailingSlash: boolean;
   terminalDot: boolean;
 }
+/**
+ * What an embedder's `FileSystem.resolve()` returns. `trailingSlash` must be the literal `true`
+ * (the path ended in `/`) or `false`; core reads it as `unknown` until `resolvePath` checks it.
+ */
+interface EmbedderResolvedPath extends Omit<ResolvedPath, "trailingSlash"> {
+  readonly trailingSlash: unknown;
+}
 export interface CooperativeResolveOptions {
   readonly expectedAlias: number | null;
   /** The root has a machine ID, so it serves `/etc/machine-id` (core/synthetic-files.ts). */
@@ -209,6 +217,29 @@ function validLookupHandle(value: unknown): boolean {
   );
 }
 
+/**
+ * `fs.resolve()` with the embedder's result checked: a `trailingSlash` other than `true` or
+ * `false` throws an EINVAL FilesystemError, so core reads a real boolean.
+ */
+export function resolvePath(
+  fs: Pick<FileSystem, "resolve">,
+  directory: FileHandle,
+  path: string,
+  followFinal?: boolean,
+  rooted?: boolean,
+): ResolvedPath | number {
+  const result = fs.resolve(directory, path, followFinal, rooted);
+  if (typeof result === "number" || hasBooleanTrailingSlash(result)) return result;
+  throw new FilesystemError(
+    EINVAL,
+    "FileSystem.resolve() must return trailingSlash as true or false",
+  );
+}
+
+function hasBooleanTrailingSlash(result: EmbedderResolvedPath): result is ResolvedPath {
+  return typeof result.trailingSlash === "boolean";
+}
+
 /** Adopt final handles before discarding the previous owner's lookup result. */
 export function retainCooperativePath(
   fs: Pick<FileSystem, "retain" | "release">,
@@ -259,7 +290,7 @@ export interface FileSystem {
     path: string,
     followFinal?: boolean,
     rooted?: boolean,
-  ): ResolvedPath | number;
+  ): EmbedderResolvedPath | number;
   /** Single guarded lookup. Returned inode handles are held until release. */
   resolveCooperative?(
     directory: FileHandle,
