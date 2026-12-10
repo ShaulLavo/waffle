@@ -135,13 +135,18 @@ fn generated(function: Option<&str>) -> bool {
     function.is_some_and(|name| name.starts_with(runtime::GENERATED_PREFIX))
 }
 
-/// The innermost Wasm frame's function, by its name-section name. A rewind copy and a split
-/// copy's resume body run their function's code, so they go by that function's name.
+/// The innermost Wasm frame's function, by its name-section name. A rewind copy, a split copy's
+/// resume body and a function outlined from it run their function's code, so they go by that
+/// function's name.
 fn innermost(error: &wasmtime::Error) -> Option<String> {
     let name = error
         .downcast_ref::<WasmBacktrace>()
         .and_then(|trace| trace.frames().first())
         .and_then(|frame| frame.func_name())?;
+    let name = name
+        .rsplit_once(runtime::OUTLINED_SUFFIX)
+        .filter(|(_, region)| region.bytes().all(|byte| byte.is_ascii_digit()))
+        .map_or(name, |(function, _)| function);
     let name = [runtime::REWIND_COPY_SUFFIX, runtime::RESUME_BODY_SUFFIX]
         .iter()
         .find_map(|suffix| name.strip_suffix(suffix))
@@ -1220,21 +1225,29 @@ pub fn compare_with(
     Ok(compared)
 }
 
-/// Every combination of the encoding levers, each with copies split only above the default
-/// threshold (so small programs keep whole copies) and with every copy split.
-pub fn all_options() -> [wafflify::TransformOptions; 4] {
-    let split = [wafflify::SPLIT_COPIES_ABOVE, 0];
+/// Every combination of the encoding levers, each with the default thresholds (so small
+/// programs keep whole copies), with every copy split, and with every copy split and outlined
+/// wherever it can be.
+pub fn all_options() -> [wafflify::TransformOptions; 6] {
+    let thresholds = [
+        (wafflify::SPLIT_COPIES_ABOVE, wafflify::OUTLINE_ABOVE),
+        (0, wafflify::OUTLINE_ABOVE),
+        (0, 0),
+    ];
     [true, false]
         .map(|record_helpers| wafflify::Levers { record_helpers })
         .map(|levers| {
-            split.map(|split_copies_above| wafflify::TransformOptions {
-                levers,
-                split_copies_above,
-            })
+            thresholds.map(
+                |(split_copies_above, outline_above)| wafflify::TransformOptions {
+                    levers,
+                    split_copies_above,
+                    outline_above,
+                },
+            )
         })
         .as_flattened()
         .try_into()
-        .expect("four option sets")
+        .expect("six option sets")
 }
 
 /// Transforms `wasm` under every option set and checks both resume paths against the reference
@@ -1246,7 +1259,7 @@ pub fn round_trip(wasm: &[u8]) -> (Outcome, u32) {
     for options in all_options() {
         let output = wafflify::transform(wasm, &options)
             .unwrap_or_else(|error| panic!("transform failed under {options:?}: {error}"));
-        assert_rewind_bodies_fit(&output);
+        assert_bodies_fit(wasm, &output);
         let comparison = compare(&engine, wasm, &output.bytes, &expected)
             .unwrap_or_else(|mismatch| panic!("{options:?}: {mismatch:?}"));
         let Comparison::Matched { forks: matched } = comparison else {
@@ -1257,15 +1270,11 @@ pub fn round_trip(wasm: &[u8]) -> (Outcome, u32) {
     (expected, forks)
 }
 
-/// The encoded size of every body on the rewind path (copies, restore prologues and resume
-/// bodies), by function index, read from the output's code section.
-pub fn rewind_body_sizes(output: &wafflify::Transformed) -> Vec<(u32, usize)> {
-    let stats = &output.stats;
-    let copies = stats.copy_base..stats.copy_base + stats.copy_count;
-    let resumes = stats.resume_base..stats.resume_base + stats.split_copies;
+/// Every defined function's encoded body size, by function index.
+pub fn body_sizes(wasm: &[u8]) -> Vec<(u32, usize)> {
     let mut imported = 0;
     let mut sizes = Vec::new();
-    for payload in wasmparser::Parser::new(0).parse_all(&output.bytes) {
+    for payload in wasmparser::Parser::new(0).parse_all(wasm) {
         match payload.expect("parse") {
             wasmparser::Payload::ImportSection(reader) => {
                 let imports = reader
@@ -1283,26 +1292,79 @@ pub fn rewind_body_sizes(output: &wafflify::Transformed) -> Vec<(u32, usize)> {
             _ => {}
         }
     }
+    sizes
+}
+
+/// The output's function ranges: rewind copies, resume bodies with the functions outlined from
+/// them and their prologues, and the functions outlined from normal bodies.
+fn ranges(stats: &wafflify::TransformStats) -> [core::ops::Range<u32>; 3] {
+    let copies = stats.copy_base..stats.copy_base + stats.copy_count;
+    let resumed = stats.resume_base + stats.split_copies + stats.outlined_functions;
+    let normal = resumed..resumed + stats.normal_outlined_functions;
+    [copies, stats.resume_base..resumed, normal]
+}
+
+/// The encoded size of every body on the rewind path (copies, restore prologues, resume bodies
+/// and the functions outlined from them), by function index.
+pub fn rewind_body_sizes(output: &wafflify::Transformed) -> Vec<(u32, usize)> {
+    let [copies, resumes, _] = ranges(&output.stats);
+    let mut sizes = body_sizes(&output.bytes);
     sizes.retain(|(index, _)| copies.contains(index) || resumes.contains(index));
     sizes
 }
 
-/// Fails when a body on the rewind path is over JavaScriptCore's optimizing-tier cutoff, or the
-/// stats disagree with the code section.
-pub fn assert_rewind_bodies_fit(output: &wafflify::Transformed) {
+fn over_cutoff(bytes: usize) -> bool {
+    bytes > wafflify::OPTIMIZING_TIER_MAX_BODY_BYTES as usize
+}
+
+/// Fails when a body on the rewind path, or a function outlined from a normal body, is over
+/// JavaScriptCore's optimizing-tier cutoff, when a normal body is over it though its input body
+/// was not, or when the stats disagree with the code section.
+pub fn assert_bodies_fit(input: &[u8], output: &wafflify::Transformed) {
     let sizes = rewind_body_sizes(output);
     let stats = &output.stats;
     assert_eq!(
         sizes.len() as u32,
-        stats.copy_count + stats.split_copies,
+        stats.copy_count + stats.split_copies + stats.outlined_functions,
         "rewind bodies in the code section"
     );
     let largest = sizes.iter().map(|(_, bytes)| *bytes).max().unwrap_or(0);
     assert_eq!(largest, stats.largest_rewind_body_bytes);
     let over: Vec<&(u32, usize)> = sizes
         .iter()
-        .filter(|(_, bytes)| *bytes > wafflify::OPTIMIZING_TIER_MAX_BODY_BYTES as usize)
+        .filter(|(_, bytes)| over_cutoff(*bytes))
         .collect();
     assert!(over.is_empty(), "rewind bodies over the cutoff: {over:?}");
     assert_eq!(stats.rewind_bodies_over_cutoff, 0);
+    let inputs = body_sizes(input);
+    let outputs = body_sizes(&output.bytes);
+    let [_, _, outlined] = ranges(stats);
+    // Defined functions keep their order, so each input body pairs with the output body at
+    // its position.
+    let mut normal: Vec<(u32, usize, usize)> = inputs
+        .iter()
+        .zip(&outputs)
+        .map(|((_, input), (index, bytes))| (*index, *input, *bytes))
+        .collect();
+    normal.extend(
+        outputs
+            .iter()
+            .filter(|(index, _)| outlined.contains(index))
+            .map(|(index, bytes)| (*index, 0, *bytes)),
+    );
+    let largest = normal.iter().map(|(_, _, bytes)| *bytes).max().unwrap_or(0);
+    assert_eq!(largest, stats.largest_normal_body_bytes);
+    let over = normal
+        .iter()
+        .filter(|(_, _, bytes)| over_cutoff(*bytes))
+        .count() as u32;
+    assert_eq!(over, stats.normal_bodies_over_cutoff);
+    let crossed: Vec<&(u32, usize, usize)> = normal
+        .iter()
+        .filter(|(_, input, bytes)| over_cutoff(*bytes) && !over_cutoff(*input))
+        .collect();
+    assert!(
+        crossed.is_empty(),
+        "normal bodies over the cutoff: {crossed:?}"
+    );
 }

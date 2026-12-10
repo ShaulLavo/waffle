@@ -5,9 +5,10 @@ mod common;
 mod oracle;
 
 use common::{SUSPEND, module};
-use oracle::{End, assert_rewind_bodies_fit, rewind_body_sizes, round_trip};
+use oracle::{End, assert_bodies_fit, rewind_body_sizes, round_trip};
 use wafflify::{
-    OPTIMIZING_TIER_MAX_BODY_BYTES, SPLIT_COPIES_ABOVE, TransformError, TransformOptions, transform,
+    OPTIMIZING_TIER_MAX_BODY_BYTES, OUTLINE_ABOVE, SPLIT_COPIES_ABOVE, TransformError,
+    TransformOptions, transform,
 };
 
 /// A program: the suspend import, three log imports, an exported memory, `$fork` over a 64 KiB
@@ -70,6 +71,58 @@ fn locals_of_every_type_survive() {
             (call $log (i32x4.extract_lane 3 (local.get $e))))"#,
         1,
     );
+}
+
+/// A function with funcref, externref and exnref locals, multi-value results with a `v128`,
+/// entered through `call_indirect`, with a site inside a `try_table` whose `catch_all_ref` takes
+/// the exception. A record can't hold a reference, so the references are set and read on either
+/// side of the site; every split and outlined body still takes and returns them as values.
+#[test]
+fn reference_locals_in_a_split_function() {
+    let input = program(
+        r#"(type $work_type (func (param i32) (result i32 v128 f64)))
+          (table $functions 1 funcref)
+          (elem (table $functions) (i32.const 0) func $work)
+          (tag $t)
+          (func $work (param $n i32) (result i32 v128 f64)
+            (local $f funcref) (local $r externref) (local $e exnref) (local $k i32)
+            (local.set $f (ref.func $work))
+            (local.set $r (ref.null extern))
+            (call $log (ref.is_null (local.get $f)))
+            (call $log (ref.is_null (local.get $r)))
+            (local.set $e
+              (block $caught (result exnref)
+                (try_table (catch_all_ref $caught)
+                  (local.set $k (call $fork))
+                  (call $log (local.get $k))
+                  (if (local.get $n) (then (throw $t))))
+                (ref.null exn)))
+            (call $log (ref.is_null (local.get $e)))
+            (local.set $f (ref.null func))
+            (call $log (ref.is_null (local.get $f)))
+            (i32.add (local.get $k) (i32.const 7))
+            (v128.const i32x4 1 2 3 4)
+            (f64.const 2.5))
+          (func (export "_start") (local $lanes v128)
+            (call $logf64
+              (call_indirect $functions (type $work_type) (i32.const 1) (i32.const 0)))
+            (local.set $lanes)
+            (call $log)
+            (call $log (i32x4.extract_lane 3 (local.get $lanes))))"#,
+    );
+    let split = TransformOptions {
+        split_copies_above: 0,
+        ..TransformOptions::default()
+    };
+    let output = transform(&input, &split).expect("transform");
+    assert!(output.stats.split_copies > 0, "every copy is split");
+    let (expected, forks) = round_trip(&input);
+    assert!(
+        matches!(expected.end, End::Returned(_)),
+        "reference run ended with {:?}",
+        expected.end
+    );
+    assert_eq!(forks, 1);
 }
 
 #[test]
@@ -755,7 +808,7 @@ fn copies_over_the_threshold_are_split_under_the_cutoff() {
     let split = transform(&input, &TransformOptions::default()).expect("transform");
     assert_eq!(split.stats.split_copies, 1);
     assert!(split.stats.resume_bytes > 0);
-    assert_rewind_bodies_fit(&split);
+    assert_bodies_fit(&input, &split);
     // The conformance tests round-trip every program with every copy split, so this one runs
     // only the default split.
     let engines = oracle::engine();
@@ -835,4 +888,120 @@ fn a_copy_with_too_many_locals_for_parameters_stays_whole() {
         wide.stats.split_copies, 2,
         "only $fork and $fork_small are split"
     );
+}
+
+/// A function with results whose sites sit seven constructs deep, in groups of blocks, with a
+/// branch out of the groups on the second pass and a return from among them on the third. Its
+/// resume body is over the cutoff, and the only places to cut it are deep inside.
+fn deep_sites(sites: u32) -> Vec<u8> {
+    let mut groups = String::new();
+    for site in 0..sites {
+        if site % 400 == 0 {
+            groups.push_str("(block\n");
+        }
+        groups.push_str(&format!(
+            "(call $maybe_fork (i32.add (i32.const {site}) (i32.mul (local.get $i) (i32.const 7))))
+             (local.set $acc (i32.add (local.get $acc) (i32.const {site})))\n"
+        ));
+        if site == sites / 2 {
+            groups.push_str("(br_if $next (i32.eq (local.get $i) (i32.const 1)))\n");
+        }
+        if site == sites * 3 / 4 {
+            groups.push_str(
+                "(if (i32.eq (local.get $i) (i32.const 2)) (then (return (local.get $acc))))\n",
+            );
+        }
+        if site % 400 == 399 || site + 1 == sites {
+            groups.push_str(")\n");
+        }
+    }
+    program(&format!(
+        r#"(func $maybe_fork (param i32)
+            (if (i32.eq (i32.rem_u (local.get 0) (i32.const 997)) (i32.const 5))
+              (then (drop (call $fork)))))
+          (func $work (param $n i32) (result i32) (local $acc i32) (local $i i32)
+            (loop $again
+              (block $next
+                (block (block (block (block
+                  (if (i32.ge_s (local.get $n) (i32.const 0))
+                    (then (block {groups}))))))))
+              (local.set $i (i32.add (local.get $i) (i32.const 1)))
+              (br_if $again (i32.lt_u (local.get $i) (i32.const 3))))
+            (local.get $acc))
+          (func (export "_start") (call $log (call $work (i32.const 1))))"#
+    ))
+}
+
+/// A resume body over the outline threshold is cut into functions deep inside its constructs
+/// until every body on the rewind path is under the cutoff, and the program still forks and
+/// resumes the same way, through the branch and the return that leave the outlined runs.
+#[test]
+fn resume_bodies_over_the_threshold_are_outlined_under_the_cutoff() {
+    let input = deep_sites(2600);
+    let split = TransformOptions {
+        outline_above: u32::MAX,
+        ..TransformOptions::default()
+    };
+    let split = transform(&input, &split).expect("transform");
+    assert_eq!(split.stats.outlined_functions, 0);
+    assert!(
+        split.stats.largest_rewind_body_bytes > OPTIMIZING_TIER_MAX_BODY_BYTES as usize,
+        "the fixture's resume body is {} bytes",
+        split.stats.largest_rewind_body_bytes
+    );
+    let engines = oracle::engine();
+    let expected = oracle::reference(&engines, &input);
+    assert!(
+        matches!(expected.end, End::Returned(_)),
+        "{:?}",
+        expected.end
+    );
+    // The default threshold, and a lower one that cuts the groups apart too.
+    for outline_above in [OUTLINE_ABOVE, 20_000] {
+        let options = TransformOptions {
+            outline_above,
+            ..TransformOptions::default()
+        };
+        let outlined = transform(&input, &options).expect("transform");
+        assert!(outlined.stats.outlined_functions > 0);
+        assert!(outlined.stats.largest_rewind_body_bytes <= outline_above as usize);
+        assert_bodies_fit(&input, &outlined);
+        let comparison = oracle::compare(&engines, &input, &outlined.bytes, &expected)
+            .unwrap_or_else(|mismatch| panic!("{outline_above}: {mismatch:?}"));
+        assert_eq!(comparison, oracle::Comparison::Matched { forks: 5 });
+    }
+}
+
+/// A small input whose normal body and restore prologue both grow over the cutoff: each site's
+/// capture saves, and each restore pops, a different set of locals. The normal body is outlined
+/// and the prologue's restores move into restore functions, so no body crosses the cutoff, and
+/// the program still forks and resumes the same way.
+#[test]
+fn normal_bodies_and_prologues_over_the_threshold_are_outlined() {
+    let input = wide_restore(330);
+    let whole = TransformOptions {
+        outline_above: u32::MAX,
+        ..TransformOptions::default()
+    };
+    let whole = transform(&input, &whole).expect("transform");
+    assert!(
+        whole.stats.largest_normal_body_bytes > OPTIMIZING_TIER_MAX_BODY_BYTES as usize,
+        "the fixture's normal body is {} bytes",
+        whole.stats.largest_normal_body_bytes
+    );
+    assert!(
+        whole.stats.largest_rewind_body_bytes > OPTIMIZING_TIER_MAX_BODY_BYTES as usize,
+        "the fixture's prologue is {} bytes",
+        whole.stats.largest_rewind_body_bytes
+    );
+    let outlined = transform(&input, &TransformOptions::default()).expect("transform");
+    assert!(outlined.stats.normal_outlined_functions > 0);
+    assert!(outlined.stats.outlined_functions > 0, "restore functions");
+    assert_eq!(outlined.stats.normal_bodies_over_cutoff, 0);
+    assert_bodies_fit(&input, &outlined);
+    let engines = oracle::engine();
+    let expected = oracle::reference(&engines, &input);
+    let comparison = oracle::compare(&engines, &input, &outlined.bytes, &expected)
+        .unwrap_or_else(|mismatch| panic!("{mismatch:?}"));
+    assert_eq!(comparison, oracle::Comparison::Matched { forks: 4 });
 }

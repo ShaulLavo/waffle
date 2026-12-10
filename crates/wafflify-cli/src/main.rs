@@ -56,6 +56,12 @@ fn parse_transform(rest: &[String]) -> Result<Command, String> {
                     .parse()
                     .map_err(|_| format!("--split-copies-above: {bytes} is not a byte count"))?;
             }
+            "--outline-above" => {
+                let bytes = rest.next().ok_or("--outline-above needs a byte count")?;
+                options.outline_above = bytes
+                    .parse()
+                    .map_err(|_| format!("--outline-above: {bytes} is not a byte count"))?;
+            }
             flag if flag.starts_with('-') => return Err(format!("unknown flag {flag}")),
             path if input.is_none() => input = Some(path.to_owned()),
             extra => return Err(format!("unexpected argument {extra}")),
@@ -183,6 +189,7 @@ fn stats_json(stats: &TransformStats, options: &TransformOptions) -> Value {
             "recordHelpers": options.levers.record_helpers,
         },
         "splitCopiesAbove": options.split_copies_above,
+        "outlineAbove": options.outline_above,
         "inputBytes": stats.input_bytes,
         "outputBytes": stats.output_bytes,
         "inputCodeBytes": stats.input_code_bytes,
@@ -211,8 +218,15 @@ fn stats_json(stats: &TransformStats, options: &TransformOptions) -> Value {
         "splitCopies": stats.split_copies,
         "resumeBase": stats.resume_base,
         "resumeBytes": stats.resume_bytes,
+        "outlinedFunctions": stats.outlined_functions,
+        "outlinedBytes": stats.outlined_bytes,
+        "normalOutlinedFunctions": stats.normal_outlined_functions,
+        "normalOutlinedBytes": stats.normal_outlined_bytes,
         "largestRewindBodyBytes": stats.largest_rewind_body_bytes,
         "rewindBodiesOverCutoff": stats.rewind_bodies_over_cutoff,
+        "largestNormalBodyBytes": stats.largest_normal_body_bytes,
+        "normalBodiesOverCutoff": stats.normal_bodies_over_cutoff,
+        "inputBodiesOverCutoff": stats.input_bodies_over_cutoff,
     })
 }
 

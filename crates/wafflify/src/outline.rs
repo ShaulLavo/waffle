@@ -1,0 +1,489 @@
+//! Outlining a normal body, or a split copy's resume body, that is over the body budget.
+//!
+//! A region is a run of items in one arm whose boundaries have an empty operand stack. It
+//! becomes its own function that takes every value of the frame (the function's parameters and
+//! locals, as the resume body does) and returns them, so the caller's locals see what the region
+//! did. A branch from the region to a label outside it (an *exit*) returns an exit code, and the
+//! caller branches to that label itself; returning from the function is the [`Exit::Root`] exit
+//! and also returns the function's results. Code 0 means the region ran to its end.
+//!
+//! In a resume body, a region holding sites is routed into like a construct: the caller's
+//! routing branches to its call, and the region function routes again from the site local. A
+//! normal body has no routing, so its regions are plain runs. A capture inside it pushes
+//! the frame's record (with the function's ID) and returns, and every caller on the way out
+//! returns without pushing anything, so the frame still has one record.
+//!
+//! Selection works on the item sizes measured in the plain resume body. Every region function
+//! gets the whole budget, less what it adds besides its items. An arm over the room it has first
+//! shrinks each construct too large for any region until it fits one, then packs its items
+//! greedily into regions. A shrunk construct may itself sit in a region, so regions nest, and
+//! the number of regions grows with the body's size, not its depth.
+
+use crate::ir::{Cut, FunctionIr, Item, Kind};
+use alloc::collections::BTreeMap;
+use alloc::vec;
+use alloc::vec::Vec;
+use wasmparser::{Operator, ValType};
+
+/// The most parameters or results an engine accepts on a function type (the JS API's limit).
+pub const MAX_FUNCTION_VALUES: usize = 1000;
+/// How many smaller ends a packing step tries when a region is not outlinable.
+const END_TRIES: usize = 16;
+/// Encoded bytes a region function adds besides its items, per value returned on each path.
+const BYTES_PER_VALUE: usize = 3;
+/// Encoded bytes a region function adds besides its items and its values.
+const REGION_BYTES: usize = 256;
+/// Exit paths a region function is budgeted for.
+const BUDGETED_EXITS: usize = 4;
+/// Encoded bytes a region function adds per site inside it, routing into it again.
+const BYTES_PER_SITE: usize = 4;
+
+/// A label outside a region that a branch inside it targets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Exit {
+    /// The function's own label: a return.
+    Root,
+    /// A construct's label.
+    Node(u32),
+}
+
+/// A run of items `start..end` in arm `arm` of `node`, outlined into its own function.
+pub struct Region {
+    pub node: u32,
+    pub arm: u32,
+    pub start: u32,
+    pub end: u32,
+    /// Live sites inside, as (first ID, count).
+    pub first_site: u32,
+    pub sites: u32,
+    /// The labels outside the region that it branches to; exit `k` returns code `k + 1`.
+    pub exits: Vec<Exit>,
+    /// The input is unreachable after the region.
+    pub ends_unreachable: bool,
+}
+
+impl Region {
+    /// The region function's results: the function's results when it can return, every value
+    /// of the frame, then the exit code when it has exits.
+    pub fn results(&self, values: &[ValType], returns: &[ValType]) -> Vec<ValType> {
+        let mut results = Vec::new();
+        if self.exits.contains(&Exit::Root) {
+            results.extend_from_slice(returns);
+        }
+        results.extend_from_slice(values);
+        if !self.exits.is_empty() {
+            results.push(ValType::I32);
+        }
+        results
+    }
+}
+
+/// The regions of one resume body.
+#[derive(Default)]
+pub struct Outline {
+    pub regions: Vec<Region>,
+    /// Region by (node, arm, start).
+    at: BTreeMap<(u32, u32, u32), u32>,
+}
+
+impl Outline {
+    pub fn at(&self, node: u32, arm: u32, item: usize) -> Option<u32> {
+        self.at.get(&(node, arm, item as u32)).copied()
+    }
+
+    fn push(&mut self, region: Region) {
+        let key = (region.node, region.arm, region.start);
+        self.at.insert(key, self.regions.len() as u32);
+        self.regions.push(region);
+    }
+}
+
+/// Byte offsets the plain resume body recorded: each item's start, and each arm's start and end.
+pub struct Measure {
+    pub items: Vec<Vec<Vec<u32>>>,
+    pub arms: Vec<Vec<(u32, u32)>>,
+}
+
+impl Measure {
+    pub fn new(ir: &FunctionIr<'_>) -> Measure {
+        Measure {
+            items: ir
+                .nodes
+                .iter()
+                .map(|node| {
+                    node.arms
+                        .iter()
+                        .map(|arm| vec![0; arm.items.len()])
+                        .collect()
+                })
+                .collect(),
+            arms: ir
+                .nodes
+                .iter()
+                .map(|node| vec![(0, 0); node.arms.len()])
+                .collect(),
+        }
+    }
+
+    fn item(&self, node: usize, arm: usize, item: usize) -> usize {
+        let starts = &self.items[node][arm];
+        let end = starts
+            .get(item + 1)
+            .copied()
+            .unwrap_or(self.arms[node][arm].1);
+        end.saturating_sub(starts[item]) as usize
+    }
+
+    fn arm(&self, node: usize, arm: usize) -> usize {
+        let (start, end) = self.arms[node][arm];
+        end.saturating_sub(start) as usize
+    }
+}
+
+/// What selection needs besides the IR.
+pub struct Frame<'f> {
+    /// Per node: its body joins its parent arm's check.
+    pub merged: &'f [bool],
+    /// The frame's values: parameters, locals, the site local and temporaries.
+    pub values: usize,
+    pub returns: usize,
+}
+
+/// Chooses regions so the resume body and every region function come to at most `budget`
+/// bytes by the measured sizes.
+pub fn select(ir: &FunctionIr<'_>, frame: &Frame<'_>, measure: &Measure, budget: usize) -> Outline {
+    let mut position = vec![0u32; ir.nodes.len()];
+    for node in &ir.nodes {
+        for arm in &node.arms {
+            for (index, item) in arm.items.iter().enumerate() {
+                if let Item::Node(child) = item {
+                    position[*child as usize] = index as u32;
+                }
+            }
+        }
+    }
+    let mut selector = Selector {
+        ir,
+        frame,
+        measure,
+        position,
+        region_items: 0,
+        outline: Outline::default(),
+    };
+    selector.region_items = selector.region_budget(budget);
+    if frame.values <= MAX_FUNCTION_VALUES {
+        selector.fit_arm(0, 0, budget);
+    }
+    selector.outline
+}
+
+struct Selector<'s, 'a> {
+    ir: &'s FunctionIr<'a>,
+    frame: &'s Frame<'s>,
+    measure: &'s Measure,
+    /// Per node: its item index in its parent arm.
+    position: Vec<u32>,
+    /// The most bytes of items one region function holds.
+    region_items: usize,
+    outline: Outline,
+}
+
+impl Selector<'_, '_> {
+    /// The most bytes of items a region function may hold under `budget`.
+    fn region_budget(&self, budget: usize) -> usize {
+        let paths = BUDGETED_EXITS + 1;
+        let overhead = REGION_BYTES + paths * self.frame.values * BYTES_PER_VALUE;
+        budget.saturating_sub(overhead).max(1)
+    }
+
+    /// The bytes a region's call and exit dispatch take in its caller.
+    fn stub_bytes(&self, region: &Region) -> usize {
+        let values = self.frame.values * 2 * BYTES_PER_VALUE;
+        let returns = self.frame.returns * 2 * BYTES_PER_VALUE;
+        values + returns + 32 + 4 * region.exits.len()
+    }
+
+    fn node_size(&self, node: u32) -> usize {
+        let Some((parent, arm)) = self.ir.nodes[node as usize].parent else {
+            return self.measure.arm(0, 0);
+        };
+        let position = self.position[node as usize] as usize;
+        self.measure.item(parent as usize, arm as usize, position)
+    }
+
+    /// Shrinks a construct to about `budget` bytes, giving each arm its share by size.
+    fn fit_node(&mut self, node: u32, budget: usize) -> usize {
+        let size = self.node_size(node);
+        if size <= budget {
+            return size;
+        }
+        let arms = self.ir.nodes[node as usize].arms.len();
+        let sizes: Vec<usize> = (0..arms)
+            .map(|arm| self.measure.arm(node as usize, arm))
+            .collect();
+        let total: usize = sizes.iter().sum();
+        let mut fitted = size.saturating_sub(total);
+        let room = budget.saturating_sub(fitted);
+        for (arm, arm_size) in (0..).zip(sizes) {
+            let share = (room as u128 * arm_size as u128 / total.max(1) as u128) as usize;
+            fitted += self.fit_arm(node, arm, share.max(1));
+        }
+        fitted
+    }
+
+    /// Shrinks an arm to about `budget` bytes: first each construct too large for a region,
+    /// then by packing its items into regions.
+    fn fit_arm(&mut self, node: u32, arm: u32, budget: usize) -> usize {
+        let (n, a) = (node as usize, arm as usize);
+        let total = self.measure.arm(n, a);
+        if total <= budget {
+            return total;
+        }
+        let items = &self.ir.nodes[n].arms[a].items;
+        let mut sizes: Vec<usize> = (0..items.len())
+            .map(|item| self.measure.item(n, a, item))
+            .collect();
+        let overhead = total.saturating_sub(sizes.iter().sum());
+        let region_items = self.region_items;
+        for (item, size) in sizes.iter_mut().enumerate() {
+            if let (Item::Node(child), true) = (items[item], *size > region_items) {
+                *size = self.fit_node(child, region_items);
+            }
+        }
+        let shrunk = overhead + sizes.iter().sum::<usize>();
+        if shrunk <= budget {
+            return shrunk;
+        }
+        let room = budget.saturating_sub(overhead);
+        overhead + self.pack(node, arm, &sizes, room)
+    }
+
+    /// Packs an arm's items into regions, each from a cut with an empty stack to the farthest
+    /// cut that fits a region, until the items come to at most `room` bytes. Returns their size
+    /// afterwards.
+    fn pack(&mut self, node: u32, arm: u32, sizes: &[usize], room: usize) -> usize {
+        let cuts = &self.ir.nodes[node as usize].arms[arm as usize].cuts;
+        let budget = self.region_items;
+        let mut rest: usize = sizes.iter().sum();
+        let mut total = 0;
+        let mut start = 0;
+        while start < sizes.len() && total + rest > room {
+            let region = self
+                .can_start(node, arm, start)
+                .then(|| self.longest(node, arm, start, sizes, cuts, budget))
+                .flatten();
+            let Some(region) = region else {
+                total += sizes[start];
+                rest -= sizes[start];
+                start += 1;
+                continue;
+            };
+            total += self.stub_bytes(&region);
+            rest -= sizes[start..region.end as usize].iter().sum::<usize>();
+            start = region.end as usize;
+            self.outline.push(region);
+        }
+        total + rest
+    }
+
+    /// The longest outlinable region from `start` within `budget`, or the shortest one when
+    /// even that is over it.
+    fn longest(
+        &self,
+        node: u32,
+        arm: u32,
+        start: usize,
+        sizes: &[usize],
+        cuts: &[Cut],
+        budget: usize,
+    ) -> Option<Region> {
+        let mut ends = Vec::new();
+        let mut size = 0;
+        for end in start + 1..=sizes.len() {
+            let (_, sites) = self.item_sites(node, arm, end - 1);
+            size += sizes[end - 1] + sites as usize * BYTES_PER_SITE;
+            if size > budget && !ends.is_empty() {
+                break;
+            }
+            if cuts[end] != Cut::Held {
+                ends.push(end);
+            }
+        }
+        ends.iter()
+            .rev()
+            .take(END_TRIES)
+            .find_map(|end| self.region(node, arm, start, *end))
+    }
+
+    /// A region may start at an empty, reachable cut, but not before a block whose routing
+    /// check joins its parent's.
+    fn can_start(&self, node: u32, arm: u32, start: usize) -> bool {
+        let data = &self.ir.nodes[node as usize].arms[arm as usize];
+        if data.cuts[start] != Cut::Empty {
+            return false;
+        }
+        !matches!(data.items[start], Item::Node(child) if self.frame.merged[child as usize])
+    }
+
+    /// The region `start..end`, when its exits carry no operands besides a return's results
+    /// and its function type is within the engine's limits.
+    fn region(&self, node: u32, arm: u32, start: usize, end: usize) -> Option<Region> {
+        let exits = self.exits(node, arm, start, end)?;
+        let items = &self.ir.nodes[node as usize].arms[arm as usize];
+        let (mut first_site, mut sites) = (u32::MAX, 0);
+        for item in start..end {
+            let (first, count) = self.item_sites(node, arm, item);
+            if count > 0 {
+                first_site = first_site.min(first);
+                sites += count;
+            }
+        }
+        let region = Region {
+            node,
+            arm,
+            start: start as u32,
+            end: end as u32,
+            first_site: if sites == 0 { 0 } else { first_site },
+            sites,
+            exits,
+            ends_unreachable: items.cuts[end] == Cut::Unreachable,
+        };
+        let results = self.frame.values
+            + usize::from(!region.exits.is_empty())
+            + if region.exits.contains(&Exit::Root) {
+                self.frame.returns
+            } else {
+                0
+            };
+        (results <= MAX_FUNCTION_VALUES).then_some(region)
+    }
+
+    /// The live sites inside an item, as (first ID, count).
+    fn item_sites(&self, node: u32, arm: u32, item: usize) -> (u32, u32) {
+        match self.ir.nodes[node as usize].arms[arm as usize].items[item] {
+            Item::Site(site) => (site, 1),
+            Item::Node(child) => {
+                let child = &self.ir.nodes[child as usize];
+                (child.first_site, child.sites)
+            }
+            Item::Op(_) => (u32::MAX, 0),
+        }
+    }
+
+    /// The labels outside `start..end` its branches target, or `None` when one carries
+    /// operands (a construct with results, or a loop with parameters).
+    fn exits(&self, node: u32, arm: u32, start: usize, end: usize) -> Option<Vec<Exit>> {
+        let mut outside = Vec::new();
+        let mut ancestor = Some(node);
+        while let Some(current) = ancestor {
+            outside.push(current);
+            ancestor = self.ir.nodes[current as usize]
+                .parent
+                .map(|(parent, _)| parent);
+        }
+        outside.reverse();
+        let mut exits = Vec::new();
+        let arm_items =
+            |node: u32, arm: u32| self.ir.nodes[node as usize].arms[arm as usize].items.len();
+        let mut stack: Vec<(u32, u32, usize, usize)> = vec![(node, arm, start, end)];
+        while let Some(&(current, current_arm, item, limit)) = stack.last() {
+            if item >= limit {
+                stack.pop();
+                let arms = self.ir.nodes[current as usize].arms.len() as u32;
+                if !stack.is_empty() && current_arm + 1 < arms {
+                    let next = current_arm + 1;
+                    stack.push((current, next, 0, arm_items(current, next)));
+                }
+                continue;
+            }
+            if let Some(top) = stack.last_mut() {
+                top.2 += 1;
+            }
+            let labels: Vec<u32> = outside
+                .iter()
+                .copied()
+                .chain(stack[1..].iter().map(|frame| frame.0))
+                .collect();
+            match self.ir.nodes[current as usize].arms[current_arm as usize].items[item] {
+                Item::Op(op) => self.op_targets(op, &labels, &mut exits),
+                Item::Site(_) => {}
+                Item::Node(child) => {
+                    self.catch_targets(child, &labels, &mut exits);
+                    stack.push((child, 0, 0, arm_items(child, 0)));
+                }
+            }
+        }
+        exits.sort();
+        exits.dedup();
+        let outer: Vec<Exit> = exits
+            .into_iter()
+            .filter(|exit| match exit {
+                Exit::Root => true,
+                Exit::Node(target) => outside.contains(target),
+            })
+            .collect();
+        outer
+            .iter()
+            .all(|exit| self.carries_nothing(*exit))
+            .then_some(outer)
+    }
+
+    fn carries_nothing(&self, exit: Exit) -> bool {
+        let Exit::Node(node) = exit else {
+            return true;
+        };
+        let data = &self.ir.nodes[node as usize];
+        if data.kind == Kind::Loop {
+            return data.params.is_empty();
+        }
+        data.results.is_empty()
+    }
+
+    fn op_targets(&self, op: u32, labels: &[u32], exits: &mut Vec<Exit>) {
+        let target = |relative: u32| -> Exit {
+            let node = labels
+                .len()
+                .checked_sub(1 + relative as usize)
+                .map_or(0, |position| labels[position]);
+            if node == 0 {
+                Exit::Root
+            } else {
+                Exit::Node(node)
+            }
+        };
+        match &self.ir.ops[op as usize] {
+            Operator::Br { relative_depth } | Operator::BrIf { relative_depth } => {
+                exits.push(target(*relative_depth));
+            }
+            Operator::BrTable { targets } => {
+                let depths = targets.targets().filter_map(Result::ok);
+                exits.extend(depths.chain([targets.default()]).map(target));
+            }
+            Operator::Return => exits.push(Exit::Root),
+            _ => {}
+        }
+    }
+
+    /// A `try_table`'s catch labels, which count from the construct's enclosing label.
+    fn catch_targets(&self, node: u32, labels: &[u32], exits: &mut Vec<Exit>) {
+        let data = &self.ir.nodes[node as usize];
+        let Some(open) = data.open else {
+            return;
+        };
+        let Operator::TryTable { try_table } = &self.ir.ops[open as usize] else {
+            return;
+        };
+        for catch in &try_table.catches {
+            let relative = crate::ir::catch_label(*catch) as usize;
+            let node = labels
+                .len()
+                .checked_sub(1 + relative)
+                .map_or(0, |position| labels[position]);
+            exits.push(if node == 0 {
+                Exit::Root
+            } else {
+                Exit::Node(node)
+            });
+        }
+    }
+}
