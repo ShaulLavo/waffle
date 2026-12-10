@@ -106,12 +106,12 @@ export class DatagramEgressLink {
   /**
    * Whether `SO_SNDBUF` growing from `previous` lets a refused datagram fit: the queue holds
    * something (an empty one admits any datagram), a record slot is free, and the byte bound moved
-   * up past what is committed.
+   * up to at least what is committed, where a zero-length datagram already fits.
    */
   grewFrom(previous: number): boolean {
     const count = this.committed.length;
     if (count === 0 || count >= EGRESS_RECORDS) return false;
-    return this.host.sndBuf > previous && this.committedBytes < this.host.sndBuf;
+    return this.host.sndBuf > previous && this.committedBytes <= this.host.sndBuf;
   }
 
   /**

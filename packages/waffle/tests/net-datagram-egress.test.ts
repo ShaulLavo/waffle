@@ -528,3 +528,19 @@ test("SO_SNDBUF growth wakes a larger send that now fits while smaller ones alre
     expect(await parked).toMatchObject({ kind: NET_REPLY_DONE, errno: 0, val0: 3000 });
   });
 });
+
+test("SO_SNDBUF growth to exactly the committed bytes wakes a parked zero-length send", async () => {
+  await withTable(async (table) => {
+    const { ep, egress } = await heldSocket(table, 4096);
+    // An empty queue admits one datagram larger than SO_SNDBUF.
+    expect(sendTo(ep, new Uint8Array(5000), v4(PEER, 7000), egress)).toBe(0);
+    const { parked, state } = await parkSend(ep, egress, 0);
+    let wakes = 0;
+    ep.onStateChange(() => wakes++);
+    ep.setBufferSize("snd", 5000);
+    expect(wakes).toBeGreaterThan(0);
+    await settle();
+    expect(state.done).toBe(true);
+    expect(await parked).toMatchObject({ kind: NET_REPLY_DONE, errno: 0, val0: 0 });
+  });
+});
