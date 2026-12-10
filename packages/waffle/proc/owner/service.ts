@@ -99,6 +99,15 @@ import {
 import { createOwnerTimerStore, serveTimerOwnerRequest } from "./timers.js";
 import { OwnerThreads, refuseStartPermit } from "./threads.js";
 
+/** Refuse an image or thread the owner cannot admit: fail its start permit, close its kick port. */
+function refuseImage(message: {
+  readonly parkLane?: SharedArrayBuffer;
+  readonly kickPort?: MessagePort;
+}): void {
+  refuseStartPermit(message.parkLane);
+  message.kickPort?.close();
+}
+
 /**
  * What a thread image shares with its main image: the process, its credentials and the epoch's
  * TTY holder. The main image's VFS lane id stays with it (fork enters the child through the
@@ -727,8 +736,7 @@ export class ProcessOwnerService {
   ): void {
     const root = this.roots.get(message.root);
     if (!root || !this.doorbell) {
-      refuseStartPermit(message.parkLane);
-      message.kickPort?.close();
+      refuseImage(message);
       return;
     }
     const lane = new OwnerLaneView({ lane: message.lane, body: message.body });
@@ -755,8 +763,7 @@ export class ProcessOwnerService {
     };
     if (park) addImagePark(root, message.pid, park);
     if (message.ttyTransfers && !adoptImageTtyTransfers(root, image, message.ttyTransfers)) {
-      refuseStartPermit(message.parkLane);
-      message.kickPort?.close();
+      refuseImage(message);
       return;
     }
     this.images.set(message.key, image);
@@ -801,22 +808,21 @@ export class ProcessOwnerService {
     message: Extract<OwnerControlMessage, { type: typeof OwnerControlType.ADMIT_THREAD }>,
   ): void {
     const main = this.images.get(message.mainImage);
-    const row = main && !main.retired && this.doorbell ? this.liveRow(main) : undefined;
-    if (!main || !row || !this.doorbell || !main.root.threads) {
-      refuseStartPermit(message.parkLane);
-      message.kickPort?.close();
+    const threads = main?.root.threads;
+    const row = main && !main.retired ? this.liveRow(main) : undefined;
+    if (!main || !row || !threads || !this.doorbell) {
+      refuseImage(message);
       return;
     }
     try {
-      main.root.threads.admitThread(main.handle, main.generation, {
+      threads.admitThread(main.handle, main.generation, {
         key: message.key,
         parkLane: message.parkLane,
         ack: row.signals.jobStopAck,
       });
     } catch (error) {
       if (!(error instanceof ProcessError)) throw error;
-      refuseStartPermit(message.parkLane);
-      message.kickPort?.close();
+      refuseImage(message);
       return;
     }
     const lane = new OwnerLaneView({ lane: message.lane, body: message.body });
@@ -831,7 +837,7 @@ export class ProcessOwnerService {
     addImagePark(main.root, main.handle.pid, park);
     this.images.set(message.key, image);
     this.received.set(message.key, 0);
-    main.root.threads.settlePermits(main.handle.pid, row);
+    threads.settlePermits(main.handle.pid, row);
     this.doorbell.add(message.key, lane, message.kickPort);
   }
 
