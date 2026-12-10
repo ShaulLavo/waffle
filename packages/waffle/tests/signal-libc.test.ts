@@ -38,6 +38,30 @@ function writeWireInet4(mem: ArrayBuffer, ptr: number, lenPtr: number): void {
   new DataView(mem, lenPtr >>> 0, 4).setUint32(0, 8, true);
 }
 
+type WasiNamespaces = NonNullable<ConstructorParameters<typeof Wasi>[0]["namespaces"]>;
+
+/** A Wasi on a fresh TestVfs whose runtime_fs is the stock command host's. */
+function stockCommandHost(
+  args: string[],
+  namespaces: WasiNamespaces,
+  memory: () => WebAssembly.Memory,
+): { wasi: Wasi; stock: { preview1?: StockPreview1 } } {
+  const wasi = new Wasi({
+    args,
+    env: {},
+    fs: new TestVfs(),
+    preopens: { "/": "/" },
+    stdout() {},
+    stderr() {},
+    sleep() {},
+    namespaces,
+  });
+  // The stock runtime_fs opens and truncates through the instance's own Preview 1.
+  const stock: { preview1?: StockPreview1 } = {};
+  wasi.extendFilesystem(stockRuntimeFs(() => stock.preview1!, memory));
+  return { wasi, stock };
+}
+
 // tests/fixtures/signal-guest.c through one real runtime: each case prints and ends as it does
 // natively on Linux. abort-guest.c linked as a Waffle command ends with SIGABRT.
 // `bun run test:libc` builds the guests and runs this file.
@@ -407,25 +431,10 @@ test.skipIf(!fixtures)(
       runtime_proc: runtimeProc,
       runtime_net: runtimeNet,
     });
-    const wasi = new Wasi({
-      args: ["s1b-signal-dispatch", "rollback-probe", "0", "0"],
-      env: {},
-      fs: new TestVfs(),
-      preopens: { "/": "/" },
-      stdout() {},
-      stderr() {},
-      sleep() {},
-      namespaces: {
-        runtime_proc: runtimeProc,
-        runtime_net: runtimeNet,
-      },
-    });
-    const stock: { preview1?: StockPreview1 } = {};
-    wasi.extendFilesystem(
-      stockRuntimeFs(
-        () => stock.preview1!,
-        () => bound.memory!,
-      ),
+    const { wasi, stock } = stockCommandHost(
+      ["s1b-signal-dispatch", "rollback-probe", "0", "0"],
+      { runtime_proc: runtimeProc, runtime_net: runtimeNet },
+      () => bound.memory!,
     );
     const imports = wasi.imports(module);
     stock.preview1 = imports.wasi_snapshot_preview1 as unknown as StockPreview1;
@@ -502,25 +511,10 @@ test.skipIf(!fixtures)(
       runtime_proc: runtimeProc,
       runtime_net: runtimeNet,
     });
-    const wasi = new Wasi({
-      args: ["s1b-signal-dispatch", "sockaddr-defer-probe", String(LISTEN_FD), "0"],
-      env: {},
-      fs: new TestVfs(),
-      preopens: { "/": "/" },
-      stdout() {},
-      stderr() {},
-      sleep() {},
-      namespaces: {
-        runtime_proc: runtimeProc,
-        runtime_net: runtimeNet,
-      },
-    });
-    const stock: { preview1?: StockPreview1 } = {};
-    wasi.extendFilesystem(
-      stockRuntimeFs(
-        () => stock.preview1!,
-        () => bound.memory!,
-      ),
+    const { wasi, stock } = stockCommandHost(
+      ["s1b-signal-dispatch", "sockaddr-defer-probe", String(LISTEN_FD), "0"],
+      { runtime_proc: runtimeProc, runtime_net: runtimeNet },
+      () => bound.memory!,
     );
     const imports = wasi.imports(module);
     const preview1Base = imports.wasi_snapshot_preview1 as Record<
