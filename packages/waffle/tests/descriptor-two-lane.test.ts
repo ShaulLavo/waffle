@@ -607,7 +607,7 @@ test("a sibling lane must attach with its context's caller", async () => {
     ports.push(channel.port1, channel.port2);
     return dispatcher.attachLaneSettled(lane.view, channel.port1, { caller });
   };
-  const caller: CallerContext = { pid: 300, uid: 1000, gid: 1000, umask: 0o022 };
+  const caller: CallerContext = { contextKey: 300, uid: 1000, gid: 1000, umask: 0o022 };
   try {
     expect(await attach(caller)).toBe(true);
     expect(await attach(caller)).toBe(true);
@@ -618,7 +618,7 @@ test("a sibling lane must attach with its context's caller", async () => {
       expect(err).toBeInstanceOf(VfsErrnoError);
       expect((err as VfsErrnoError).errno).toBe(Errno.EPERM);
     }
-    expect(processTable.requireProcess(caller.pid).caller.uid).toBe(caller.uid);
+    expect(processTable.requireProcess(caller.contextKey).caller.uid).toBe(caller.uid);
   } finally {
     await dispatcher.close();
     for (const port of ports) port.close();
@@ -653,7 +653,7 @@ async function withSharedSiblings(run: (ctx: SiblingContext) => Promise<void>): 
     const b = new VfsRuntimeClient(sharedFs.connectSibling(identity));
     clients.push(b);
     b.getcwd();
-    const context = await sharedFs.host.getProcessContext(identity.pid);
+    const context = await sharedFs.host.getProcessContext(identity.contextKey);
     const install = async (endpointId: number) => {
       const [installed] = await sharedFs.host.installSocketFds({
         contextKey: context.contextKey,

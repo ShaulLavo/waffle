@@ -104,8 +104,8 @@ export function localProcessFilesystem(kernel: LocalKernel, ports: MessagePort[]
       const table = kernel.processTable;
       const kernelFds = keptFds.length
         ? table.spawnProcess(
-            source.pid,
-            identity.pid,
+            source.contextKey,
+            identity.contextKey,
             keptFds,
             0,
             undefined,
@@ -114,19 +114,19 @@ export function localProcessFilesystem(kernel: LocalKernel, ports: MessagePort[]
           )
         : [];
       const mode = keptFds.length ? "adopt" : "create";
-      const proc = table.claimSpawned(identity.pid, mode, source.pid, source.caller);
+      const proc = table.claimSpawned(identity.contextKey, mode, source.contextKey, source.caller);
       staged.set(identity.laneId, attach(identity, proc.caller, park));
       proc.pendingPort = undefined;
       return {
         identity,
         kernelFds,
-        publish: () => table.publishProcess(identity.pid),
+        publish: () => table.publishProcess(identity.contextKey),
         rollback: async () => {
           revokeVfsIdentity(identity);
           staged.delete(identity.laneId);
           releasePark(identity.laneId);
           kernel.supervisor.releaseLane(identity.laneId);
-          await table.exitProcess(identity.pid);
+          await table.exitProcess(identity.contextKey);
         },
       };
     },

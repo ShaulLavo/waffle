@@ -270,7 +270,7 @@ test("I10 managed ProcessOwnerService + SignalDispatch wakes NET_WORD_PARK on ow
       slot: rootTransport.slot,
       pid: rootTransport.pid,
       generation: rootTransport.generation,
-      vfsPid: w.identity.pid,
+      contextKey: w.identity.contextKey,
       caller: ROOT_CALLER,
       lane: reqArea.lane,
       body: reqArea.body,
@@ -609,10 +609,10 @@ test("I7 fenceForkContext cancels active op, rejects fenced claims, resumes pare
     const childIdentity = h.fs.createIdentity();
     const childConn = h.fs.connect(childIdentity);
     childConn.port.close();
-    const childRef = await h.fs.socketKernelBridge().getProcessContext(childIdentity.pid);
+    const childRef = await h.fs.socketKernelBridge().getProcessContext(childIdentity.contextKey);
     await h.router.resumeForkContext(imageKey, {
       kind: "child",
-      vfsPid: childIdentity.pid,
+      context: childIdentity.contextKey,
       contextKey: childRef.contextKey,
     });
     // Now fenced is cleared; resume back to parent context and verify full I/O works again.
@@ -1012,7 +1012,7 @@ test("I7 failed forkEnterChild resumes the parent socket lane instead of leaving
       slot: rootTransport.slot,
       pid: rootTransport.pid,
       generation: rootTransport.generation,
-      vfsPid: w.identity.pid,
+      contextKey: w.identity.contextKey,
       vfsLaneId: 999_999,
       caller: ROOT_CALLER,
       lane: reqArea.lane,
@@ -1117,10 +1117,10 @@ test("I7 SocketLaneManager.fenceForkContext waits for in-flight async socket-lan
     await fencePromise;
     expect(fenceResolved).toBe(true);
 
-    const childRef = await h.fs.socketKernelBridge().getProcessContext(childIdentity.pid);
+    const childRef = await h.fs.socketKernelBridge().getProcessContext(childIdentity.contextKey);
     await mgr.resumeForkContext(imageKey, {
       kind: "child",
-      vfsPid: childIdentity.pid,
+      context: childIdentity.contextKey,
       contextKey: childRef.contextKey,
     });
 
@@ -1165,7 +1165,7 @@ test("I10 pre-published NET_WORD_CANCEL prevents side effects across send, conne
   const ch = new MessageChannel();
   let outboundCalls = 0;
   const attached = await h.router.attachWorker({
-    vfsPid: identity.pid,
+    context: identity.contextKey,
     slotTable: identity.slotTable!,
     lane: laneSab,
     port: ch.port1,

@@ -412,7 +412,10 @@ export class VfsKernelWorkerHost {
         try {
           const { view } = this.supervisor.registerExternalLane(req.laneId, req.sab);
           registered = true;
-          const caller: CallerContext = { ...(req.caller ?? HOST_CREATE_CALLER), pid: req.context };
+          const caller: CallerContext = {
+            ...(req.caller ?? HOST_CREATE_CALLER),
+            contextKey: req.context,
+          };
           const opts = {
             caller,
             generation: req.generation,
@@ -432,7 +435,10 @@ export class VfsKernelWorkerHost {
         await this.dispatcher.detachLaneSettled(req.laneId, { releasePin: req.releasePin });
         return { response: { id: req.id, ok: true } };
       case KernelRequestType.INIT_PROCESS_CWD: {
-        const caller: CallerContext = { ...(req.caller ?? HOST_CREATE_CALLER), pid: req.context };
+        const caller: CallerContext = {
+          ...(req.caller ?? HOST_CREATE_CALLER),
+          contextKey: req.context,
+        };
         return ok(req.id, await this.spawns.handle({ ...req, caller }, 0));
       }
       case KernelRequestType.COMMIT_PROCESS_CWD:
@@ -808,7 +814,7 @@ export class VfsKernelWorkerHost {
           ? new ProcfsDriver(this.processTable.createProcfsHooks())
           : new DevfsDriver({
               bootTimeNs: this.devfsBootTimeNs,
-              ttyTable: (caller) => this.ttyTables.get(caller.pid),
+              ttyTable: (caller) => this.ttyTables.get(caller.contextKey),
             });
       return this.engine.mount({
         at: spec.at,
@@ -1099,9 +1105,9 @@ export class VfsKernelWorkerHost {
   private admitLane(
     reqId: number,
     context: number,
-    caller: CallerContext = { ...HOST_CREATE_CALLER, pid: context },
+    caller: CallerContext = { ...HOST_CREATE_CALLER, contextKey: context },
   ): HandledRequest {
-    const laneCaller: CallerContext = { ...caller, pid: context };
+    const laneCaller: CallerContext = { ...caller, contextKey: context };
     const admitted = this.supervisor.admitLane();
     const channel = new MessageChannel();
     this.dispatcher.attachLane(admitted.view, channel.port1, { caller: laneCaller });

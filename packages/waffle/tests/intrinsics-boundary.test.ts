@@ -900,7 +900,7 @@ test("VFS park, doorbell kick, and public async attach/reply paths bypass live A
     sab,
     doorbellPort: ch.port2,
     ownerEpoch: 1,
-    caller: { uid: 1000, gid: 1000, groups: [], pid: 77, umask: 0o022 },
+    caller: { uid: 1000, gid: 1000, groups: [], contextKey: 77, umask: 0o022 },
     park,
     attachGeneration: 1,
     replyRecheckMs: null,

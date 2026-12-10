@@ -155,7 +155,7 @@ export async function guestWatchCase(
       releaseSpawnLane: (laneId) => page.releaseSpawnLane(laneId),
       onWatchWake: (listener) => page.onWatchWake(listener),
       onOwnerLost: (listener) => page.onOwnerLost(listener),
-      pidForLane: (laneId) => page.pidForLane(laneId),
+      contextForLane: (laneId) => page.contextForLane(laneId),
     },
     launch(context) {
       return broker.launchWorker<GuestWatchRuntimeRequest>(context, {

@@ -420,8 +420,8 @@ async function execOnce(f: Fixture, outcome: Outcome, exposed = false) {
   const image = await f.source();
   if (spare) expect(image.identity.sab).toBe(spare);
   // As the process service's `transportFor` does for a transport it hands out.
-  if (exposed) f.fs.exposeProcess(image.identity.pid);
-  const fd = await f.openKernelFile(image.identity.pid, "/kept");
+  if (exposed) f.fs.exposeProcess(image.identity.contextKey);
+  const fd = await f.openKernelFile(image.identity.contextKey, "/kept");
   const descriptors = new DescriptorTable();
   descriptors.openAt(5, { kind: "file", handle: fd, append: true }, ALL_RIGHTS, 0n);
   let successor: Extract<KernelWorkerRequest, { type: "attachSpawnedLane" }> | undefined;
@@ -452,7 +452,7 @@ async function execOnce(f: Fixture, outcome: Outcome, exposed = false) {
   await image.exit;
   descriptors.dispose();
   await f.fs.drain();
-  expect(f.alive(image.identity.pid)).toBe(false);
+  expect(f.alive(image.identity.contextKey)).toBe(false);
   if (!successor) throw new Error("exec did not attach a successor lane");
   return successor;
 }
@@ -543,7 +543,7 @@ test("spawn and exit cycles return every lane at physical stop, with finalizatio
     image.unwound();
     await image.exit;
     await f.fs.drain();
-    expect(f.alive(image.identity.pid)).toBe(false);
+    expect(f.alive(image.identity.contextKey)).toBe(false);
     await ownerLanesReturned(f);
     // Every byte the cycle charged, lanes, owner lane and grant alike, came back.
     await budgetReturns(reservations, baseline);
@@ -577,7 +577,7 @@ for (const refusal of ["clone", "attach"] as const)
     const reservations = withheldFinalization();
     const f = await fixture(async () => 0, reservations, "runtime", true);
     const image = await f.source();
-    const fd = await f.openKernelFile(image.identity.pid, "/kept");
+    const fd = await f.openKernelFile(image.identity.contextKey, "/kept");
     const descriptors = new DescriptorTable();
     // A clone of a description the kernel does not hold is refused before any lane is attached.
     const handle = refusal === "clone" ? fd + 1000 : fd;
@@ -624,7 +624,7 @@ test("with an embedder kernel, a successor whose post disposal refused is never 
   const reservations = withheldFinalization();
   const f = await fixture(async () => 0, reservations, "runtime", true);
   const image = await f.source();
-  const fd = await f.openKernelFile(image.identity.pid, "/kept");
+  const fd = await f.openKernelFile(image.identity.contextKey, "/kept");
   const exposed: SharedArrayBuffer[] = [];
   const expose = reservations.expose.bind(reservations);
   reservations.expose = (buffer) => {
@@ -677,7 +677,7 @@ test("a rolled-back successor's lane is capacity an immediate retry uses at the 
   const reservations = new SharedMemoryLedger(platform).openRuntime(platform);
   const f = await fixture(async () => 0, reservations);
   const image = await f.source();
-  const fd = await f.openKernelFile(image.identity.pid, "/kept");
+  const fd = await f.openKernelFile(image.identity.contextKey, "/kept");
   const descriptors = new DescriptorTable();
   descriptors.openAt(5, { kind: "file", handle: fd, append: true }, ALL_RIGHTS, 0n);
   // Exactly one more successor lane + slot table + its two cells + park lane fits the budget.
@@ -720,7 +720,7 @@ test("a rolled-back successor's lane is capacity an immediate retry uses at the 
 /** A fresh source keeping `/kept` at fd 5, as `execOnce` sets it up. */
 async function keptSource(f: Fixture) {
   const image = await f.source();
-  const fd = await f.openKernelFile(image.identity.pid, "/kept");
+  const fd = await f.openKernelFile(image.identity.contextKey, "/kept");
   const descriptors = new DescriptorTable();
   descriptors.openAt(5, { kind: "file", handle: fd, append: true }, ALL_RIGHTS, 0n);
   return { image, descriptors };
@@ -883,7 +883,7 @@ test("a host-command successor appends to an inherited file through its own lane
   });
   await f.fs.writeFile("/out", "zero\n");
   const image = await f.source();
-  const fd = await f.openKernelFile(image.identity.pid, "/out");
+  const fd = await f.openKernelFile(image.identity.contextKey, "/out");
   const descriptors = new DescriptorTable();
   descriptors.openAt(5, { kind: "file", handle: fd, append: true }, ALL_RIGHTS, 0n);
   const watch = stdioWatch(f);
@@ -920,8 +920,8 @@ test("stopping a host-command successor during a pending stdin read releases its
   await f.fs.writeFile("/in", "input");
   await f.fs.writeFile("/out", "zero\n");
   const image = await f.source();
-  const input = await f.openKernelFile(image.identity.pid, "/in", "read");
-  const output = await f.openKernelFile(image.identity.pid, "/out");
+  const input = await f.openKernelFile(image.identity.contextKey, "/in", "read");
+  const output = await f.openKernelFile(image.identity.contextKey, "/out");
   const descriptors = new DescriptorTable();
   descriptors.openAt(5, { kind: "file", handle: input, append: false }, ALL_RIGHTS, 0n);
   descriptors.openAt(6, { kind: "file", handle: output, append: true }, ALL_RIGHTS, 0n);
@@ -1447,7 +1447,9 @@ for (const kernel of ["answers late", "fails"] as const)
     const exitProcess = host.exitProcess.bind(host);
     const release = Promise.withResolvers<void>();
     host.exitProcess = (pid) =>
-      pid === image.identity.pid ? release.promise.then(() => exitProcess(pid)) : exitProcess(pid);
+      pid === image.identity.contextKey
+        ? release.promise.then(() => exitProcess(pid))
+        : exitProcess(pid);
     image.worker.emit({ type: "exit", code: 0, sleep: "atomics" });
     await image.exit;
     // The physical stop finished, owner lane included, but the kernel may still have the lane
@@ -1525,7 +1527,9 @@ test("a posted lane with an embedder kernel registers no kernel-retirement react
     const host = Reflect.get(f.fs, "host") as { exitProcess(pid: number): Promise<void> };
     const exitProcess = host.exitProcess.bind(host);
     host.exitProcess = (pid) =>
-      pid === image.identity.pid ? Promise.reject(new Error("ack unavailable")) : exitProcess(pid);
+      pid === image.identity.contextKey
+        ? Promise.reject(new Error("ack unavailable"))
+        : exitProcess(pid);
     image.worker.emit({ type: "exit", code: 0, sleep: "atomics" });
     await image.exit;
     await ownerLanesReturned(f);

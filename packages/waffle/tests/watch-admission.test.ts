@@ -80,9 +80,9 @@ test("subscriptions beyond 128 across processes stay owned and are released per 
   const replacement = await owners[0]!.call({ op: "open", path: "/" });
   expect(replacement.ok && Number(replacement.value)).toBeGreaterThan(ids[0]!.at(-1)!);
   expect(k.subscriptions()).toBe(129);
-  await k.exit(owners[0]!.connection.pid);
+  await k.exit(owners[0]!.connection.contextKey);
   expect(k.subscriptions()).toBe(65);
-  await k.exit(owners[1]!.connection.pid);
+  await k.exit(owners[1]!.connection.contextKey);
   expect(k.subscriptions()).toBe(0);
   const fresh = await k.spawn();
   expect((await fresh.call({ op: "open", path: "/" })).ok).toBe(true);

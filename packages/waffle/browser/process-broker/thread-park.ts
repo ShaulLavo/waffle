@@ -315,14 +315,14 @@ export function registerOwnerWithThreadPark<T>(
 /** Subscribe to VFS watch-wake and owner-loss notifications; returns one combined teardown hook. */
 export function subscribeVfsRuntimeHooks(
   filesystem: ProcessFilesystem,
-  rootForVfsPid: (vfsPid: number) => WorkerProcessTransport | undefined,
+  rootForContextKey: (contextKey: number) => WorkerProcessTransport | undefined,
   allRoots: () => Iterable<WorkerProcessTransport>,
   onOwnerLost: () => void,
   extraCleanup?: () => void,
 ): () => void {
   const stopWatch = filesystem.onWatchWake?.((laneId) => {
-    const vfsPid = filesystem.pidForLane?.(laneId);
-    const root = vfsPid !== undefined ? rootForVfsPid(vfsPid) : undefined;
+    const contextKey = filesystem.contextForLane?.(laneId);
+    const root = contextKey !== undefined ? rootForContextKey(contextKey) : undefined;
     if (root) {
       wakeWorkerProcess(root);
       return;

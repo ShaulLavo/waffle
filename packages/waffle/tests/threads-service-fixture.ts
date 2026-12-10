@@ -53,7 +53,7 @@ export async function serviceFixture(
       kind: "start",
       mode,
       laneId: identity.laneId,
-      pid: identity.pid,
+      context: identity.contextKey,
       sab: identity.sab,
       slotTable: identity.slotTable,
       port: lane.port1,

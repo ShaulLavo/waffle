@@ -1014,7 +1014,7 @@ test("detached sibling lanes unpin after kernel detach so thread churn returns r
     await collectGarbage(() => pruneRef.deref() === undefined && rootLanes() === privateBaseline),
   ).toBe(true);
   const afterPruneRef = churnOnce(privateId);
-  expect(chargedLanes.get(privateId.pid)?.lanes.size).toBe(2);
+  expect(chargedLanes.get(privateId.contextKey)?.lanes.size).toBe(2);
   await fs.drain();
   expect(
     await collectGarbage(
@@ -1026,12 +1026,12 @@ test("detached sibling lanes unpin after kernel detach so thread churn returns r
   const exposedId = fs.createPrivateIdentity();
   const exposedPrimary = fs.connect(exposedId);
   cleanup.push(() => exposedPrimary.port.close());
-  fs.exposeProcess(exposedId.pid);
+  fs.exposeProcess(exposedId.contextKey);
   const exposedBaseline = rootLanes();
   const exposedRefs: WeakRef<SharedArrayBuffer>[] = [];
   for (let i = 0; i < 16; i++) exposedRefs.push(churnOnce(exposedId));
   await fs.drain();
-  expect(chargedLanes.get(exposedId.pid)?.lanes.size).toBe(1);
+  expect(chargedLanes.get(exposedId.contextKey)?.lanes.size).toBe(1);
   expect(
     await collectGarbage(
       () =>
@@ -1145,9 +1145,9 @@ test("a refused ordinary or sibling lane attach rolls back kernel registration b
     return new WeakRef(conn.sab);
   })();
   // Process exits in the kernel while the sibling attachLane request is still in flight.
-  await fake.request({ type: "exitProcess", context: retiredParent.pid });
+  await fake.request({ type: "exitProcess", context: retiredParent.contextKey });
   // Real accounting pin holds the sibling lane before the refusal arrives.
-  expect(chargedLanes.get(retiredParent.pid)?.lanes.get(siblingLaneId)?.pinned).toBe(
+  expect(chargedLanes.get(retiredParent.contextKey)?.lanes.get(siblingLaneId)?.pinned).toBe(
     siblingRef.deref(),
   );
   expect(siblingRef.deref()).toBeDefined();
@@ -1162,7 +1162,8 @@ test("a refused ordinary or sibling lane attach rolls back kernel registration b
     // At reply delivery, the kernel has already rolled back supervisor registration while the page still holds its pin.
     siblingMappedAtReply = supervisor.hasLane(siblingLaneId);
     siblingPinnedAtReply =
-      chargedLanes.get(retiredParent.pid)?.lanes.get(siblingLaneId)?.pinned === siblingRef.deref();
+      chargedLanes.get(retiredParent.contextKey)?.lanes.get(siblingLaneId)?.pinned ===
+      siblingRef.deref();
   };
   siblingGate.resolve();
   await lastAttach?.catch(() => {});
@@ -1173,7 +1174,9 @@ test("a refused ordinary or sibling lane attach rolls back kernel registration b
   expect(siblingPinnedAtReply).toBe(true);
   await Promise.resolve();
   await Promise.resolve();
-  expect(chargedLanes.get(retiredParent.pid)?.lanes.get(siblingLaneId)?.pinned).toBeUndefined();
+  expect(
+    chargedLanes.get(retiredParent.contextKey)?.lanes.get(siblingLaneId)?.pinned,
+  ).toBeUndefined();
   // Kernel refusal drops the page pin so the wrapper collects, while keeping the guest hold
   // until the sibling or process proves exit.
   expect(await collectGarbage(() => siblingRef.deref() === undefined)).toBe(true);
@@ -1192,7 +1195,7 @@ test("a refused ordinary or sibling lane attach rolls back kernel registration b
   const directRef = (() => {
     const identity = fs.createPrivateIdentity();
     directLaneId = identity.laneId;
-    directPid = identity.pid;
+    directPid = identity.contextKey;
     const conn = fs.connect(identity);
     conn.port.close();
     return new WeakRef(identity.sab);
@@ -1240,7 +1243,7 @@ test("a refused ordinary or sibling lane attach rolls back kernel registration b
     sections: new SharedArrayBuffer(4),
     revocations: [],
   } as unknown as Parameters<SharedFilesystem["reapProcess"]>[0]);
-  fs.releaseLanes({ pid: directPid }, true);
+  fs.releaseLanes({ contextKey: directPid }, true);
   await Promise.resolve();
   expect(rootLanes()).toBe(directBaseline);
 });
@@ -1285,7 +1288,9 @@ test("reconnecting a lane supersedes a failing earlier attach without revoking o
   const ctrl = new Int32Array(identity.sab, 0, 64);
   expect(supervisor.hasLane(identity.laneId)).toBe(true);
   expect(lanesMap.get(identity.laneId)).toBe(identity);
-  expect(chargedLanes.get(identity.pid)?.lanes.get(identity.laneId)?.pinned).toBe(identity.sab);
+  expect(chargedLanes.get(identity.contextKey)?.lanes.get(identity.laneId)?.pinned).toBe(
+    identity.sab,
+  );
   expect(isVfsIdentityRevoked(identity)).toBe(false);
   expect(Atomics.load(ctrl, WORD_STATE)).toBe(LaneState.IDLE);
 
@@ -1316,7 +1321,7 @@ async function socketFixture() {
   return { engine, root, registry };
 }
 
-const caller = { uid: 0, gid: 0, groups: [], pid: 7, umask: 0 };
+const caller = { uid: 0, gid: 0, groups: [], contextKey: 7, umask: 0 };
 
 test("a socket scope stays bound to the authenticated directory across a rename", async () => {
   const { engine, root, registry } = await socketFixture();
@@ -1957,9 +1962,9 @@ for (const detached of ["the exit retired", "a revoke detached first"] as const)
       await until(() => !lanes.has(identity.laneId), "the revoke's detach");
     }
     const host = Reflect.get(fs, "host") as { exitProcess(pid: number): Promise<void> };
-    const kernelExit = kernelExitSettled(processTable, identity.pid);
+    const kernelExit = kernelExitSettled(processTable, identity.contextKey);
     let acknowledged = false;
-    const exit = host.exitProcess(identity.pid).then(() => {
+    const exit = host.exitProcess(identity.contextKey).then(() => {
       acknowledged = true;
     });
     // The kernel finished its own exit, and an acknowledgement would have crossed by now.

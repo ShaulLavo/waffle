@@ -278,7 +278,7 @@ for (const useWaitAsyncDoorbell of [true, false]) {
       attachGeneration: nextGen,
     });
     try {
-      expect(laneCancelHookCount(dispatcher, ROOT_CALLER.pid, laneId)).toBe(1);
+      expect(laneCancelHookCount(dispatcher, ROOT_CALLER.contextKey, laneId)).toBe(1);
       // The new client's first request carries incarnation 1, below the old attachment's last.
       expect((await hangCap(next.stat("/first"), "new client's first stat")).kind).toBe(
         "directory",
@@ -321,7 +321,7 @@ for (const useWaitAsyncDoorbell of [true, false]) {
       guest.close();
       await dispatcher.detachLaneSettled(laneId);
     }
-    expect(laneCancelHookCount(dispatcher, ROOT_CALLER.pid, laneId)).toBe(0);
+    expect(laneCancelHookCount(dispatcher, ROOT_CALLER.contextKey, laneId)).toBe(0);
   });
 }
 
@@ -554,7 +554,7 @@ describe("VFS Phase 1 Transport & Ownership", () => {
     await engine.mount({ at: "/", driver: new TmpfsDriver({ budget: engine.tmpfsBudget }) });
     const procDriver = new ProcfsDriver({
       listPids: () => [42],
-      selfPid: (caller) => caller.pid,
+      selfPid: (caller) => caller.contextKey,
       getProcess: (pid) =>
         pid === 42
           ? {
@@ -578,7 +578,7 @@ describe("VFS Phase 1 Transport & Ownership", () => {
     const dispatcher = new VfsKernelDispatcher(engine, supervisor);
     const lane = supervisor.admitLane();
     const ch = new MessageChannel();
-    dispatcher.attachLane(lane.view, ch.port1, { caller: { ...ROOT_CALLER, pid: 77 } });
+    dispatcher.attachLane(lane.view, ch.port1, { caller: { ...ROOT_CALLER, contextKey: 77 } });
     const guest = new VfsGuestClient({
       laneId: lane.view.laneId,
       sab: lane.view.sab,
@@ -696,22 +696,22 @@ describe("VFS Phase 1 Transport & Ownership", () => {
     const l2 = supervisor.admitLane();
     const ch1 = new MessageChannel();
     const ch2 = new MessageChannel();
-    dispatcher.attachLane(l1.view, ch1.port1, { caller: { ...ROOT_CALLER, pid: 10 } });
-    dispatcher.attachLane(l2.view, ch2.port1, { caller: { ...ROOT_CALLER, pid: 20 } });
+    dispatcher.attachLane(l1.view, ch1.port1, { caller: { ...ROOT_CALLER, contextKey: 10 } });
+    dispatcher.attachLane(l2.view, ch2.port1, { caller: { ...ROOT_CALLER, contextKey: 20 } });
 
     const g1 = new VfsGuestClient({
       laneId: l1.view.laneId,
       sab: l1.view.sab,
       doorbellPort: ch1.port2,
       ownerEpoch: l1.ownerEpoch,
-      caller: { ...ROOT_CALLER, pid: 10 },
+      caller: { ...ROOT_CALLER, contextKey: 10 },
     });
     const g2 = new VfsGuestClient({
       laneId: l2.view.laneId,
       sab: l2.view.sab,
       doorbellPort: ch2.port2,
       ownerEpoch: l2.ownerEpoch,
-      caller: { ...ROOT_CALLER, pid: 20 },
+      caller: { ...ROOT_CALLER, contextKey: 20 },
     });
 
     const fd1 = await g1.open("/lock.txt", { access: "readwrite", create: true });
@@ -752,7 +752,7 @@ describe("VFS Phase 1 Transport & Ownership", () => {
     const dispatcher = new VfsKernelDispatcher(engine, supervisor);
     const lane = supervisor.admitLane();
     const ch = new MessageChannel();
-    dispatcher.attachLane(lane.view, ch.port1, { caller: { ...ROOT_CALLER, pid: 77 } });
+    dispatcher.attachLane(lane.view, ch.port1, { caller: { ...ROOT_CALLER, contextKey: 77 } });
 
     const workerUrl = new URL("./fixtures/vfs-sync-guest-worker.ts", import.meta.url);
     const worker = new Worker(workerUrl.href, { type: "module" });
@@ -949,8 +949,8 @@ describe("VFS Phase 1 Transport & Ownership", () => {
       const l2 = sup.admitLane();
       const ch1 = new MessageChannel();
       const ch2 = new MessageChannel();
-      const grpCaller = { pid: 101, uid: 1000, gid: 1000, groups: [2000], umask: 0o022 };
-      const plainCaller = { pid: 102, uid: 1000, gid: 1000, groups: [], umask: 0o022 };
+      const grpCaller = { contextKey: 101, uid: 1000, gid: 1000, groups: [2000], umask: 0o022 };
+      const plainCaller = { contextKey: 102, uid: 1000, gid: 1000, groups: [], umask: 0o022 };
       disp.attachLane(l1.view, ch1.port1, { caller: ROOT_CALLER });
       disp.attachLane(l2.view, ch2.port1, { caller: plainCaller });
       const g1 = new VfsGuestClient({
@@ -976,19 +976,19 @@ describe("VFS Phase 1 Transport & Ownership", () => {
       const firstStat = await pendingStat;
       expect(firstStat.size).toBe(10n);
       expect(g1.cacheStats.size).toBe(0);
-      setProcessCaller(disp, ROOT_CALLER.pid, plainCaller);
+      setProcessCaller(disp, ROOT_CALLER.contextKey, plainCaller);
       await expectErrno(g1.stat("/priv/secret.txt"), Errno.EACCES);
 
       // Populate cache under root, then demote process ONLY in kernel (no guest setCaller!) -> MUST miss & fail EACCES!
-      setProcessCaller(disp, ROOT_CALLER.pid, ROOT_CALLER);
+      setProcessCaller(disp, ROOT_CALLER.contextKey, ROOT_CALLER);
       g1.setCaller(ROOT_CALLER);
       expect((await g1.stat("/priv/secret.txt")).size).toBe(10n);
       expect(g1.cacheStats.size).toBe(1);
-      setProcessCaller(disp, ROOT_CALLER.pid, plainCaller);
+      setProcessCaller(disp, ROOT_CALLER.contextKey, plainCaller);
       await expectErrno(g1.stat("/priv/secret.txt"), Errno.EACCES);
 
       // Supplementary groups enforced from kernel-owned process credentials & FDs isolated by lane PID
-      setProcessCaller(disp, ROOT_CALLER.pid, grpCaller);
+      setProcessCaller(disp, ROOT_CALLER.contextKey, grpCaller);
       g1.setCaller(grpCaller);
       const grpFd = await g1.open("/group-only.txt", { access: "read" });
       await expectErrno(g2.open("/group-only.txt", { access: "read" }), Errno.EACCES);
@@ -996,7 +996,7 @@ describe("VFS Phase 1 Transport & Ownership", () => {
       await g1.closeFd(grpFd);
 
       // Overlapping async call on same lane rejects EBUSY without corrupting active request
-      setProcessCaller(disp, ROOT_CALLER.pid, ROOT_CALLER);
+      setProcessCaller(disp, ROOT_CALLER.contextKey, ROOT_CALLER);
       g1.setCaller(ROOT_CALLER);
       const active = g1.stat("/group-only.txt");
       await expectErrno(g1.stat("/priv/secret.txt"), Errno.EBUSY);
@@ -1134,8 +1134,11 @@ describe("VFS Phase 1 Transport & Ownership", () => {
       await engine.mount({ at: "/", driver: new TmpfsDriver({ budget: engine.tmpfsBudget }) });
       const sup = new LaneSupervisor({ ownerEpoch: 3 });
       const disp = new VfsKernelDispatcher(engine, sup);
-      const { guest: g1 } = attachGuest(sup, disp, { ...ROOT_CALLER, pid: 10 });
-      const { laneId: lane2Id, guest: g2 } = attachGuest(sup, disp, { ...ROOT_CALLER, pid: 20 });
+      const { guest: g1 } = attachGuest(sup, disp, { ...ROOT_CALLER, contextKey: 10 });
+      const { laneId: lane2Id, guest: g2 } = attachGuest(sup, disp, {
+        ...ROOT_CALLER,
+        contextKey: 20,
+      });
 
       const lk1 = await g1.open("/detach.lock", { access: "readwrite", create: true });
       await g1.flock(lk1, "exclusive");
@@ -1149,7 +1152,7 @@ describe("VFS Phase 1 Transport & Ownership", () => {
       // Fatal I/O worker failure path (§15): fatal storage failure triggers terminateOwner and wakes blocked lanes!
       const ioSup = new LaneSupervisor({ ownerEpoch: 4 });
       const ioDisp = new VfsKernelDispatcher(engine, ioSup);
-      const { guest: ioGuest } = attachGuest(ioSup, ioDisp, { ...ROOT_CALLER, pid: 30 });
+      const { guest: ioGuest } = attachGuest(ioSup, ioDisp, { ...ROOT_CALLER, contextKey: 30 });
       const ioLockFd = await ioGuest.open("/detach.lock", { access: "readwrite" });
       const ioBlocked = ioGuest.flock(ioLockFd, "exclusive", false);
       await new Promise((r) => setTimeout(r, 10));
@@ -1161,7 +1164,10 @@ describe("VFS Phase 1 Transport & Ownership", () => {
       // Direct dispatcher.close() (without supervisor.terminateOwner) ALSO wakes blocked guests and settles!
       const closeSup = new LaneSupervisor({ ownerEpoch: 5 });
       const closeDisp = new VfsKernelDispatcher(engine, closeSup);
-      const { guest: closeGuest } = attachGuest(closeSup, closeDisp, { ...ROOT_CALLER, pid: 40 });
+      const { guest: closeGuest } = attachGuest(closeSup, closeDisp, {
+        ...ROOT_CALLER,
+        contextKey: 40,
+      });
       const clFd = await closeGuest.open("/detach.lock", { access: "readwrite" });
       const clBlocked = closeGuest.flock(clFd, "exclusive", false);
       await new Promise((r) => setTimeout(r, 10));
@@ -1390,12 +1396,15 @@ describe("VFS Phase 1 Transport & Ownership", () => {
 
       const sup = new LaneSupervisor({ ownerEpoch: 13 });
       const disp = new VfsKernelDispatcher(engine, sup);
-      const { laneId: lane1, guest: g1 } = attachGuest(sup, disp, { ...ROOT_CALLER, pid: 77 });
+      const { laneId: lane1, guest: g1 } = attachGuest(sup, disp, {
+        ...ROOT_CALLER,
+        contextKey: 77,
+      });
       expect((await g1.stat("/priv2/secret.txt")).size).toBe(6n);
       expect(g1.cacheStats.size).toBe(1);
 
       // A live sibling lane must carry the context's caller; credentials change process-wide.
-      const user = { pid: 77, uid: 1000, gid: 1000, groups: [], umask: 0o022 };
+      const user = { contextKey: 77, uid: 1000, gid: 1000, groups: [], umask: 0o022 };
       try {
         attachGuest(sup, disp, user);
         throw new Error("expected EPERM");
@@ -1628,8 +1637,8 @@ describe("VFS Phase 1 Transport & Ownership", () => {
       await engine.mount({ at: "/", driver: new TmpfsDriver({ budget: engine.tmpfsBudget }) });
       const sup = new LaneSupervisor({ ownerEpoch: 14 });
       const disp = new VfsKernelDispatcher(engine, sup);
-      const { guest: holder } = attachGuest(sup, disp, { ...ROOT_CALLER, pid: 1 });
-      const { guest: blocked } = attachGuest(sup, disp, { ...ROOT_CALLER, pid: 2 });
+      const { guest: holder } = attachGuest(sup, disp, { ...ROOT_CALLER, contextKey: 1 });
+      const { guest: blocked } = attachGuest(sup, disp, { ...ROOT_CALLER, contextKey: 2 });
 
       // Simulate dedicated I/O worker error event hook
       const ioWorkerTarget = new EventTarget();

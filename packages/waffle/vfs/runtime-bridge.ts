@@ -146,7 +146,7 @@ export interface VfsIdentity {
    * The filesystem context key this identity's lanes attach to, drawn from `allocator`. It is
    * never a process id: the process owner issues those and binds one to the context at spawn.
    */
-  readonly pid: number;
+  readonly contextKey: number;
   readonly ownerEpoch: number;
   readonly sab: SharedArrayBuffer;
   readonly slotTable: SharedArrayBuffer;
@@ -345,13 +345,13 @@ export function allocateVfsIdentity(options: {
     uid: options.caller?.uid ?? ROOT_CALLER.uid,
     gid: options.caller?.gid ?? ROOT_CALLER.gid,
     groups: options.caller?.groups ? Array.from(options.caller.groups) : [],
-    pid: context,
+    contextKey: context,
     umask: options.caller?.umask ?? ROOT_CALLER.umask,
   };
   return {
     owner,
     laneId,
-    pid: context,
+    contextKey: context,
     ownerEpoch: options.ownerEpoch,
     sab,
     slotTable,
@@ -416,7 +416,7 @@ export function createSiblingVfsIdentity(
   return {
     owner: parent.owner,
     laneId,
-    pid: parent.pid,
+    contextKey: parent.contextKey,
     ownerEpoch: parent.ownerEpoch,
     sab,
     slotTable: parent.slotTable,

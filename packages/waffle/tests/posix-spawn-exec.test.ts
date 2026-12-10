@@ -226,7 +226,12 @@ async function createExactOwnerHarness(options?: {
   const spawns = new SpawnHost({ dispatcher, processTable, supervisor });
   const ports: MessagePort[] = [];
 
-  const parentCaller: CallerContext = options?.caller ?? { pid: 100, uid: 0, gid: 0, umask: 0o022 };
+  const parentCaller: CallerContext = options?.caller ?? {
+    contextKey: 100,
+    uid: 0,
+    gid: 0,
+    umask: 0o022,
+  };
   const parentSab = makeLaneSab(supervisor.ownerEpoch);
   const parentSlots = new SharedArrayBuffer(slotTableByteLength(64));
   const parentAdmitted = supervisor.registerExternalLane(10, parentSab);
@@ -295,7 +300,7 @@ async function createExactOwnerHarness(options?: {
     slot: workerProcessState(rootTransport).slot,
     pid: rootTransport.pid,
     generation: rootTransport.generation,
-    vfsPid: 100,
+    contextKey: 100,
     caller: parentCaller,
     lane: area.lane,
     body: area.body,
@@ -1368,16 +1373,16 @@ describe("S1c Round 1 review coverage (root authority, stagedCwd, bootstrap fds,
             laneId,
             sab,
             doorbellPort: ch.port1,
-            context: payload.vfsPid,
+            context: payload.contextKey,
             mode: payload.cloned ? "adopt" : "create",
-            sourceContext: payload.parentVfsPid,
+            sourceContext: payload.parentContextKey,
             parentCaller: payload.parentCaller,
             generation: 1,
             slotTable: slotSab,
           },
           0,
         );
-        const beforeFds = h.processTable.getProcess(payload.vfsPid)!.fds.listEntries();
+        const beforeFds = h.processTable.getProcess(payload.contextKey)!.fds.listEntries();
         const worker = new Worker(
           new URL("./fixtures/exact-bootstrap-worker.ts", import.meta.url).href,
           { type: "module" },
@@ -1403,7 +1408,7 @@ describe("S1c Round 1 review coverage (root authority, stagedCwd, bootstrap fds,
               sab,
               slotSab,
               ownerEpoch: h.supervisor.ownerEpoch,
-              caller: { ...payload.parentCaller, pid: payload.vfsPid },
+              caller: { ...payload.parentCaller, pid: payload.contextKey },
               transport: {
                 ...payload.transport,
                 lifetime: createDirectoryLifetime(
@@ -1416,7 +1421,7 @@ describe("S1c Round 1 review coverage (root authority, stagedCwd, bootstrap fds,
           );
           const { rooted } = await bootstrapped.promise;
           expect(rooted).toBe(expectRooted);
-          const kernelFds = h.processTable.getProcess(payload.vfsPid)!.fds.listEntries();
+          const kernelFds = h.processTable.getProcess(payload.contextKey)!.fds.listEntries();
           expect(kernelFds.length).toBe(beforeFds.length);
           expect(kernelFds.length).toBe(payload.transport.bindings.length);
           worker.postMessage({ type: "dispose" });
@@ -1518,7 +1523,7 @@ describe("S1c Round 1 review coverage (root authority, stagedCwd, bootstrap fds,
       const payload = h.payloads.at(-1)!;
       expect(payload.cwdStaged).toBe(true);
       const parentProc = h.processTable.getProcess(100)!;
-      const childProc = h.processTable.getProcess(payload.vfsPid)!;
+      const childProc = h.processTable.getProcess(payload.contextKey)!;
       expect(childProc.cwdRef).toEqual(parentProc.cwdRef);
       // Attach without cwd reset succeeds even though cwd cannot be reopened by name.
       const sab = makeLaneSab(h.supervisor.ownerEpoch);
@@ -1531,15 +1536,15 @@ describe("S1c Round 1 review coverage (root authority, stagedCwd, bootstrap fds,
           laneId: 40,
           sab,
           doorbellPort: ch.port1,
-          context: payload.vfsPid,
+          context: payload.contextKey,
           mode: "adopt",
-          sourceContext: payload.parentVfsPid,
+          sourceContext: payload.parentContextKey,
           parentCaller: payload.parentCaller,
           generation: 1,
         },
         0,
       );
-      expect(h.processTable.getProcess(payload.vfsPid)!.cwdRef).toEqual(parentProc.cwdRef);
+      expect(h.processTable.getProcess(payload.contextKey)!.cwdRef).toEqual(parentProc.cwdRef);
     } finally {
       await h.dispose();
     }
@@ -1861,9 +1866,9 @@ describe("S1c Round 2 review coverage (exact cwd, long reply rollback, preopen c
       expect(payload.request.unresolvedCwd).toBeUndefined();
       expect(payload.transport.cwd).toBe("/real");
 
-      const childProc = h.processTable.getProcess(payload.vfsPid)!;
+      const childProc = h.processTable.getProcess(payload.contextKey)!;
       expect(childProc.fds.listEntries()).toHaveLength(0);
-      expect(await h.processTable.reconstructCwd(payload.vfsPid)).toBe("/real");
+      expect(await h.processTable.reconstructCwd(payload.contextKey)).toBe("/real");
 
       // Registry lookup using published request picks /real/same over /same.
       const modRoot = new WebAssembly.Module(Uint8Array.from([0, 97, 115, 109, 1, 0, 0, 0]));
@@ -1970,7 +1975,7 @@ describe("S1c Round 2 review coverage (exact cwd, long reply rollback, preopen c
           context: 301,
           mode: "create",
           sourceContext: 100,
-          parentCaller: { pid: 100, uid: 0, gid: 0, umask: 0o022 },
+          parentCaller: { contextKey: 100, uid: 0, gid: 0, umask: 0o022 },
           generation: 1,
         },
         0,
@@ -2023,7 +2028,7 @@ describe("S1c Round 2 review coverage (exact cwd, long reply rollback, preopen c
           context: 302,
           mode: "create",
           sourceContext: 100,
-          parentCaller: { pid: 100, uid: 0, gid: 0, umask: 0o022 },
+          parentCaller: { contextKey: 100, uid: 0, gid: 0, umask: 0o022 },
           generation: 1,
         },
         0,
@@ -2067,7 +2072,7 @@ describe("S1c Round 2 review coverage (exact cwd, long reply rollback, preopen c
       expect(deepCwd).not.toBeNull();
       expect(deepCwd!.length).toBeGreaterThan(65_535);
 
-      const nextChildVfsPid = 200;
+      const nextChildContextKey = 200;
       const payloadsBefore = h.payloads.length;
       const res = await h.submitSpawn({
         executable: "/bin/abs-tool",
@@ -2102,7 +2107,7 @@ describe("S1c Round 2 review coverage (exact cwd, long reply rollback, preopen c
       expect(res).toBe(-37);
       expect(h.payloads.length).toBe(payloadsBefore);
       // Staged child record must be completely retired (not alive, no pending port, descriptors & cwd dropped).
-      expect(h.processTable.getProcess(nextChildVfsPid)).toBeUndefined();
+      expect(h.processTable.getProcess(nextChildContextKey)).toBeUndefined();
       const parentProc = h.processTable.getProcess(100)!;
       expect(parentProc.fds.get(rootKfd)!.ofd.refCount).toBe(1);
       expect(parentProc.fds.get(fileKfd)!.ofd.refCount).toBe(1);
@@ -2146,16 +2151,16 @@ describe("S1c Round 2 review coverage (exact cwd, long reply rollback, preopen c
           laneId: 60,
           sab,
           doorbellPort: ch.port1,
-          context: payload.vfsPid,
+          context: payload.contextKey,
           mode: "adopt",
-          sourceContext: payload.parentVfsPid,
+          sourceContext: payload.parentContextKey,
           parentCaller: payload.parentCaller,
           generation: 1,
           cwd: payload.transport.cwd,
         },
         0,
       );
-      expect(await h.processTable.reconstructCwd(payload.vfsPid)).toBe("/explicit");
+      expect(await h.processTable.reconstructCwd(payload.contextKey)).toBe("/explicit");
     } finally {
       await h.dispose();
     }
@@ -2177,7 +2182,7 @@ describe("S1c Round 2 review coverage (exact cwd, long reply rollback, preopen c
       expect(payload.transport.bindings.map((b) => b.fd)).toEqual([3]);
       // Child kernel FD table must hold strictly [rootKfd] (extraKfd was NOT leaked).
       const childKernelFds = h.processTable
-        .getProcess(payload.vfsPid)!
+        .getProcess(payload.contextKey)!
         .fds.listEntries()
         .map((e) => e.fd);
       expect(childKernelFds).toEqual([rootKfd]);
@@ -2261,7 +2266,7 @@ describe("S1c Round 2 review coverage (exact cwd, long reply rollback, preopen c
       // Child kernel fd table has strictly [rootKfd] (no dummy kernel fds for virtual devices).
       expect(
         h.processTable
-          .getProcess(p1.vfsPid)!
+          .getProcess(p1.contextKey)!
           .fds.listEntries()
           .map((e) => e.fd),
       ).toEqual([rootKfd]);
@@ -2838,7 +2843,7 @@ describe("S1c Round 3 review coverage (retained-cwd admission, alias rights, raw
       const payload = h.payloads.at(-1)!;
       // The snapshot string still says "/dir", while cwdContext pins the child's retained /dir-moved inode.
       expect(payload.request.cwd).toBe("/dir");
-      expect(payload.request.cwdContext).toEqual({ pid: payload.vfsPid });
+      expect(payload.request.cwdContext).toEqual({ context: payload.contextKey });
 
       // 1. Direct relative executable resolves from /dir-moved ("orig"), NEVER replacement /dir ("repl").
       const direct = await registry.resolve(
@@ -2893,7 +2898,7 @@ describe("S1c Round 3 review coverage (retained-cwd admission, alias rights, raw
           context: 311,
           mode: "create",
           sourceContext: 100,
-          parentCaller: { pid: 100, uid: 0, gid: 0, umask: 0o022 },
+          parentCaller: { contextKey: 100, uid: 0, gid: 0, umask: 0o022 },
           generation: 1,
         },
         0,
@@ -2921,7 +2926,7 @@ describe("S1c Round 3 review coverage (retained-cwd admission, alias rights, raw
         exactDescriptors: true,
       };
       const stagedExec = await execStaging.stage(target, source, [], () => true);
-      expect(stagedExec.cwdContext).toEqual({ pid: 311 });
+      expect(stagedExec.cwdContext).toEqual({ context: 311 });
 
       // Rename /exec-dir -> /exec-dir-moved and create replacement /exec-dir after exec staging.
       await h.parentVfs.rename("/exec-dir", "/exec-dir-moved");
@@ -2951,7 +2956,7 @@ describe("S1c Round 3 review coverage (retained-cwd admission, alias rights, raw
             cwd: "/",
             job: 0,
             fds: [],
-            cwdContext: { pid: 1 },
+            cwdContext: { context: 1 },
           }),
         ),
       ).toBe(-ProcessErrno.INVAL);
@@ -3367,7 +3372,7 @@ describe("S1c Round 3 review coverage (retained-cwd admission, alias rights, raw
       expect(rawPayload.cwdStaged).toBe(true);
       expect(rawPayload.request.cwd).toBe("/");
       expect(rawPayload.request.unresolvedCwd).toBe(true);
-      expect(rawPayload.request.cwdContext).toEqual({ pid: rawPayload.vfsPid });
+      expect(rawPayload.request.cwdContext).toEqual({ context: rawPayload.contextKey });
 
       const reg = createKernelBackedRegistry(h.engine, h.processTable);
       const registry = reg.registry;
@@ -3409,7 +3414,7 @@ describe("S1c Round 3 review coverage (retained-cwd admission, alias rights, raw
           context: 315,
           mode: "create",
           sourceContext: 100,
-          parentCaller: { pid: 100, uid: 0, gid: 0, umask: 0o022 },
+          parentCaller: { contextKey: 100, uid: 0, gid: 0, umask: 0o022 },
           generation: 1,
         },
         0,
@@ -3422,7 +3427,7 @@ describe("S1c Round 3 review coverage (retained-cwd admission, alias rights, raw
         ["./run"],
         undefined,
         undefined,
-        { pid: 315 },
+        { context: 315 },
       );
       expect(execResolvedRel.kind === "module" && execResolvedRel.adapter).toBe("abs-ok");
 
@@ -3547,7 +3552,7 @@ describe("S1c Round 3 review coverage (retained-cwd admission, alias rights, raw
     const machineId = "fedcba9876543210fedcba9876543210";
     const h = await createExactOwnerHarness({
       machineId,
-      caller: { pid: 100, uid: 1000, gid: 1000, umask: 0o022 },
+      caller: { contextKey: 100, uid: 1000, gid: 1000, umask: 0o022 },
     });
     try {
       await h.parentVfs.mkdir("/real-etc", 0o755);
@@ -4223,7 +4228,7 @@ describe("S1c Round 4 & Round 5 review coverage (ordered alias export, deferred 
       expect(failedResult).toBe(-ProcessErrno.AGAIN);
       expect(h.payloads.length).toBe(payloadsBefore);
       expect(h.errors).toEqual([]);
-      expect(h.processTable.getProcess(cloexecPayload.vfsPid + 1)).toBeUndefined();
+      expect(h.processTable.getProcess(cloexecPayload.contextKey + 1)).toBeUndefined();
       expect(h.processTable.getProcess(100)!.fds.get(rootKfd)!.ofd.refCount).toBe(rootRefsBefore);
       expect(h.pipeRegistry.processCount).toBe(registeredBefore);
 

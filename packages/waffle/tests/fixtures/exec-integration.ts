@@ -72,19 +72,23 @@ function ownerSpawnKernel(kernel: LocalKernel, localFs: ReturnType<typeof localP
       child: SpawnedFilesystem,
       park?: { readonly sab: SharedArrayBuffer; release(): void },
     ): Promise<StagedSuccessor> {
-      const identity = createSpawnedVfsIdentity(template, child.pid, child.parentCaller);
+      const identity = createSpawnedVfsIdentity(template, child.contextKey, child.parentCaller);
       const mode = child.cloned ? "adopt" : "create";
-      table.claimSpawned(child.pid, mode, child.parentPid, child.parentCaller).pendingPort =
-        undefined;
+      table.claimSpawned(
+        child.contextKey,
+        mode,
+        child.parentContextKey,
+        child.parentCaller,
+      ).pendingPort = undefined;
       localFs.stagePark(identity.laneId, park);
       return {
         identity,
         kernelFds: [],
-        publish: () => table.publishProcess(child.pid),
+        publish: () => table.publishProcess(child.contextKey),
         rollback: async () => {
           revokeVfsIdentity(identity);
           localFs.releasePark(identity.laneId);
-          await table.exitProcess(child.pid);
+          await table.exitProcess(child.contextKey);
         },
       };
     },

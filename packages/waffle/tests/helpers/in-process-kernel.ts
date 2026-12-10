@@ -23,7 +23,7 @@ export async function inProcessKernel(caller: CallerContext, cleanups: (() => un
     supervisor.terminateOwner("test cleanup");
   });
   const lane = (pid: number): VfsGuestClient => {
-    const laneCaller: CallerContext = { ...caller, pid };
+    const laneCaller: CallerContext = { ...caller, contextKey: pid };
     const admitted = supervisor.admitLane();
     const channel = new MessageChannel();
     dispatcher.attachLane(admitted.view, channel.port1, { caller: laneCaller });

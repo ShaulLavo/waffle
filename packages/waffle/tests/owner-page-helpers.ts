@@ -92,7 +92,7 @@ export function portedFilesystem(ports: MessagePort[]) {
 export interface SpawnableHooks {
   /** Runs at page receipt before the child's identity is minted; a throw refuses the attach. */
   attach?(child: SpawnedFilesystem): void | Promise<void>;
-  /** Every spawned VFS pid the page exited without attaching, or rolled back. */
+  /** Every spawned context key the page exited without attaching, or rolled back. */
   readonly exited?: number[];
   /** Runs as an attached child's rollback finishes; a throw is the rollback's failure. */
   rollback?(child: SpawnedFilesystem): void | Promise<void>;
@@ -146,7 +146,7 @@ export function spawnableFilesystem<T extends Omit<ProcessFilesystem, "servePipe
         await hooks.attach?.(child);
       } catch (error) {
         park?.release();
-        exited?.push(child.pid);
+        exited?.push(child.contextKey);
         // The real filesystem's contract: a failed exit keeps the refusal and the cleanup apart.
         try {
           await hooks.exit?.(child);
@@ -155,7 +155,7 @@ export function spawnableFilesystem<T extends Omit<ProcessFilesystem, "servePipe
         }
         throw error;
       }
-      const identity = createSpawnedVfsIdentity(template, child.pid, child.parentCaller);
+      const identity = createSpawnedVfsIdentity(template, child.contextKey, child.parentCaller);
       if (park) stagedParks.set(identity.laneId, park);
       return {
         identity,
@@ -163,7 +163,7 @@ export function spawnableFilesystem<T extends Omit<ProcessFilesystem, "servePipe
         publish() {},
         rollback: async () => {
           releasePark(identity.laneId);
-          exited?.push(child.pid);
+          exited?.push(child.contextKey);
           await hooks.rollback?.(child);
         },
       };
@@ -454,7 +454,7 @@ let nextGuestImage = 1_000_000;
 export function guestChannel(
   owner: InProcessOwnerWorker,
   transport: WorkerProcessTransport,
-  filesystem: { readonly pid: number; readonly caller: CallerContext },
+  filesystem: { readonly contextKey: number; readonly caller: CallerContext },
   broker: BrowserProcessBroker,
 ): WorkerProcessOwner {
   const area = allocateOwnerRequestArea();
@@ -475,7 +475,7 @@ export function guestChannel(
     slot: transport.slot,
     pid: transport.pid,
     generation: transport.generation,
-    vfsPid: filesystem.pid,
+    contextKey: filesystem.contextKey,
     caller: filesystem.caller,
     ...(transport.cgroup === undefined ? {} : { cgroup: transport.cgroup }),
     ...(transport.commandTransfer ? { commandTransfer: transport.commandTransfer } : {}),

@@ -720,7 +720,7 @@ describe("Addendum C R1 #1 interleavings during SPAWN_FDS", () => {
   test("Turn C re-checks target pgroup after SPAWN_FDS and rolls back cleanly if group emptied", async () => {
     const parked = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
-    const exitedVfsPids: number[] = [];
+    const exitedContextKeys: number[] = [];
     const kernel: FakeKernel = {
       async spawnFds(_parentPid, _childPid, fds) {
         parked.resolve();
@@ -728,7 +728,7 @@ describe("Addendum C R1 #1 interleavings during SPAWN_FDS", () => {
         return Array.from(fds);
       },
       async exitProcess(pid) {
-        exitedVfsPids.push(pid);
+        exitedContextKeys.push(pid);
       },
     };
     const tree = createProcessTree({ kernel });
@@ -763,7 +763,7 @@ describe("Addendum C R1 #1 interleavings during SPAWN_FDS", () => {
     release.resolve();
     expect(await errnoAsync(() => pendingSpawn)).toBe(ProcessErrno.PERM);
     await tree.harness.settle();
-    expect(exitedVfsPids.length).toBe(1);
+    expect(exitedContextKeys.length).toBe(1);
     expect(directorySlots(tree.root.directory).length).toBe(slotsBefore - 1);
   });
 

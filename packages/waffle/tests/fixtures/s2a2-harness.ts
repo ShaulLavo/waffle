@@ -59,7 +59,7 @@ export function makeS2a2OwnerEnv(
     readonly capacity?: number;
     readonly pidStart?: number;
     readonly jobStart?: number;
-    readonly vfsPid?: number;
+    readonly contextKey?: number;
     readonly vfsLaneId?: number;
     readonly commandTransfer?: SharedArrayBuffer;
   } = {},
@@ -87,7 +87,7 @@ export function makeS2a2OwnerEnv(
   const guestLane = new OwnerRequestLane(area, doorbell);
   const vfsAllocator = new SharedArrayBuffer(8);
   Atomics.store(new Int32Array(vfsAllocator), 1, 100);
-  const vfsPid = options.vfsPid ?? 1;
+  const contextKey = options.contextKey ?? 1;
   const image: OwnerImage = {
     key: 1,
     root: {
@@ -106,9 +106,9 @@ export function makeS2a2OwnerEnv(
     },
     handle: { directory: root.directory, slot: root.slot, pid: root.pid },
     generation: 1,
-    vfsPid,
+    contextKey,
     ...(options.vfsLaneId !== undefined ? { vfsLaneId: options.vfsLaneId } : {}),
-    caller: { pid: vfsPid, uid: 0, gid: 0, umask: 0o022 },
+    caller: { contextKey: contextKey, uid: 0, gid: 0, umask: 0o022 },
     ...(options.commandTransfer ? { commandTransfer: options.commandTransfer } : {}),
     lane: new OwnerLaneView(area),
     retired: false,
@@ -187,9 +187,9 @@ export function mountS2a2OwnerService(
     slot: target.slot,
     pid: target.pid,
     generation: 1,
-    vfsPid: 1,
+    contextKey: 1,
     ...(options.vfsLaneId !== undefined ? { vfsLaneId: options.vfsLaneId } : {}),
-    caller: { pid: 1, uid: 0, gid: 0, umask: 0o022 },
+    caller: { contextKey: 1, uid: 0, gid: 0, umask: 0o022 },
     lane: env.area.lane,
     body: env.area.body,
   });

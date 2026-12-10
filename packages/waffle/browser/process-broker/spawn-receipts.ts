@@ -549,7 +549,7 @@ export class SpawnReceipts {
   private async exitFallback(entry: SpawnReceived, reportOnly = false): Promise<ExitResult> {
     try {
       await this.host.filesystem.exitSpawned?.(
-        entry.payload.vfsPid,
+        entry.payload.contextKey,
         entry.payload.retiresChildContextKey,
       );
       return { exited: true };
@@ -578,7 +578,7 @@ export class SpawnReceipts {
         // `transportFor` may already have handed it out without this lane. A transport only
         // published, never handed out, keeps its lane private: it returns once the transport goes.
         if (this.host.handedOut(transport))
-          this.host.filesystem.exposeProcess?.(filesystem.identity.pid);
+          this.host.filesystem.exposeProcess?.(filesystem.identity.contextKey);
       },
       (error: unknown) => {
         if (!(error instanceof RollbackError)) throw error;
@@ -788,7 +788,7 @@ export class SpawnReceipts {
     const closed = new ProcessError(ProcessErrno.SRCH, "process admission is closed");
     if (!this.host.open() || !template || !filesystem.attachSpawned) {
       try {
-        await filesystem.exitSpawned?.(payload.vfsPid, payload.retiresChildContextKey);
+        await filesystem.exitSpawned?.(payload.contextKey, payload.retiresChildContextKey);
       } catch (cleanup) {
         throw new RollbackError(closed, cleanup);
       }
@@ -800,9 +800,9 @@ export class SpawnReceipts {
       staged = await filesystem.attachSpawned(
         template,
         {
-          pid: payload.vfsPid,
+          contextKey: payload.contextKey,
           cloned: payload.cloned,
-          parentPid: payload.parentVfsPid,
+          parentContextKey: payload.parentContextKey,
           task: {
             taskPid: payload.transport.pid,
             parentTaskPid: directoryState(transport).parentPid,

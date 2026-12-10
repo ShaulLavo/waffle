@@ -921,7 +921,7 @@ describe("diskfs pipelined sync: root barriers run off the mutation path", () =>
     await sync;
     await release;
     const reopened = await DiskfsDriver.open(disk.cloneAfterCrash({ readOnly: true }), {});
-    const caller = { pid: 1, uid: 0, gid: 0, umask: 0 };
+    const caller = { contextKey: 1, uid: 0, gid: 0, umask: 0 };
     expect(await errnoOf(reopened.getattr(caller, ino))).toBe(Errno.ENOENT);
   });
 

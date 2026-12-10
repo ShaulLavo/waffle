@@ -21,7 +21,7 @@ self.onmessage = (ev: MessageEvent) => {
     sab,
     doorbellPort: port,
     ownerEpoch,
-    caller: { ...ROOT_CALLER, pid },
+    caller: { ...ROOT_CALLER, contextKey: pid },
   });
 
   // 1. Relative openSync + getcwdSync + sharedFd readvSync across shared process state

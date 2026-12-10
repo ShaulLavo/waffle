@@ -328,14 +328,14 @@ test("Gate 7 (P1 #1): prepared targets survive newer precommits, parent revocati
   const receipts = new SpawnReceipts({
     filesystem: {
       attachSpawned: async () => ({
-        identity: { pid: 100 } as never,
+        identity: { contextKey: 100 } as never,
         kernelFds: [],
         publish: () => {},
         rollback: async () => {},
       }),
       exitSpawned: async () => {},
     } as never,
-    template: () => ({ pid: 1 }) as never,
+    template: () => ({ contextKey: 1 }) as never,
     open: () => true,
     allocateLifetime: (d, p) => createDirectoryLifetime(d, p),
     admitPresetOutcome: (handle, outcome, stamp, untrack, open) =>
@@ -457,7 +457,7 @@ test("Gate 7 (P2 #6): abandoned precommit target is evicted end-to-end on FORK_C
       pid: 1,
       laneId: 1,
       allocator: vfsAllocator,
-      caller: { pid: 1, uid: 0, gid: 0, umask: 0o022 },
+      caller: { contextKey: 1, uid: 0, gid: 0, umask: 0o022 },
     } as never;
     const rootKey = host.registerRoot(root, fsId);
     const area = allocateOwnerRequestArea();
@@ -510,9 +510,9 @@ test("Gate 7 (P2 #6): abandoned precommit target is evicted end-to-end on FORK_C
 test("Gate 7 (P1 #2): precommit resolves relative executables against authenticated active child cwd across rename/replace and unlinked cwd", async () => {
   const kenv = await createS2a2KernelEnv();
   try {
-    const parent = kenv.attachGuest({ pid: 1, uid: 0, gid: 0, umask: 0o022 });
+    const parent = kenv.attachGuest({ contextKey: 1, uid: 0, gid: 0, umask: 0o022 });
     const auth = await kenv.attachAuthority();
-    const env = makeS2a2OwnerEnv({ vfsPid: 1, vfsLaneId: parent.laneId });
+    const env = makeS2a2OwnerEnv({ contextKey: 1, vfsLaneId: parent.laneId });
     const host = {
       kernel: auth.kernel,
       launch: () => {},
@@ -569,7 +569,7 @@ test("Gate 7 (P1 #2): precommit resolves relative executables against authentica
     await cache.handleResolve(msgRenamed, sender, 1, {
       registry,
       executableName: "./tool",
-      cwdContext: { forkParentPid: 1 },
+      cwdContext: { forkParentContext: 1 },
       active: () => true,
     });
     expect(readExecCompletion(msgRenamed.completion)?.result).toBe(0);
@@ -590,7 +590,7 @@ test("Gate 7 (P1 #2): precommit resolves relative executables against authentica
     await cache.handleResolve(msgRelUnlinked, sender, 1, {
       registry,
       executableName: "./root-tool",
-      cwdContext: { forkParentPid: 1 },
+      cwdContext: { forkParentContext: 1 },
       active: () => true,
     });
     expect(readExecCompletion(msgRelUnlinked.completion)?.result).toBe(-ENOENT);
@@ -603,7 +603,7 @@ test("Gate 7 (P1 #2): precommit resolves relative executables against authentica
     await cache.handleResolve(msgAbsUnlinked, sender, 1, {
       registry,
       executableName: "/abs/tool",
-      cwdContext: { forkParentPid: 1 },
+      cwdContext: { forkParentContext: 1 },
       active: () => true,
     });
     expect(readExecCompletion(msgAbsUnlinked.completion)?.result).toBe(0);

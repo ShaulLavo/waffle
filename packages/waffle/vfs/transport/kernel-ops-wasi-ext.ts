@@ -33,7 +33,7 @@ interface DrainGroup {
 
 interface GuestWatchSub {
   readonly id: number;
-  readonly pid: number;
+  readonly context: number;
   readonly controller: AbortController;
   readonly queue: GuestWatchEvent[];
   /** The opener lane's control words; its watch cell wakes for this watch. */
@@ -95,13 +95,13 @@ export class WasiExtRegistry {
    */
   async openWatch(
     host: Phase2DispatchHost,
-    pid: number,
+    context: number,
     fd: number,
     recursive: boolean,
     laneCtrl: Int32Array,
     drainGroup: number,
   ): Promise<number> {
-    const proc = host.processTable.requireProcess(pid);
+    const proc = host.processTable.requireProcess(context);
     const node = watchedNode(proc.fds.require(fd, FD_RIGHT_READ).ofd);
     const joined = drainGroup === 0 ? undefined : this.groupsByLane.get(laneCtrl)?.get(drainGroup);
     if (drainGroup !== 0 && !joined) {
@@ -112,7 +112,7 @@ export class WasiExtRegistry {
       recursive,
       signal: controller.signal,
     });
-    if (this.closed || !host.processTable.isIncarnationAlive(pid, proc.incarnation)) {
+    if (this.closed || !host.processTable.isIncarnationAlive(context, proc.incarnation)) {
       controller.abort();
       throw new VfsErrnoError(Errno.ECANCELED, "Watch owner exited during registration");
     }
@@ -125,7 +125,7 @@ export class WasiExtRegistry {
     group.open++;
     const sub: GuestWatchSub = {
       id,
-      pid,
+      context,
       controller,
       queue: [],
       ctrl: laneCtrl,
@@ -142,9 +142,9 @@ export class WasiExtRegistry {
   }
 
   /** Take the queued events that fit one reply; a remainder re-arms the watch cell. */
-  readWatch(pid: number, watchId: number): SerializedGuestWatchBatch {
+  readWatch(context: number, watchId: number): SerializedGuestWatchBatch {
     const sub = this.watches.get(watchId);
-    if (!sub || sub.pid !== pid) {
+    if (!sub || sub.context !== context) {
       throw new VfsErrnoError(Errno.EBADF, `Unknown watch id ${watchId}`);
     }
     // A bare batch is the smallest reply: whatever it cannot carry overflows, so this always takes.
@@ -197,15 +197,15 @@ export class WasiExtRegistry {
     return { more: false, entries };
   }
 
-  closeWatch(pid: number, watchId: number): void {
+  closeWatch(context: number, watchId: number): void {
     const sub = this.watches.get(watchId);
-    if (!sub || sub.pid !== pid) return;
+    if (!sub || sub.context !== context) return;
     this.forgetWatch(sub);
   }
 
-  closeProcessWatches(pid: number): void {
+  closeProcessWatches(context: number): void {
     for (const sub of Array.from(this.watches.values())) {
-      if (sub.pid === pid) this.forgetWatch(sub);
+      if (sub.context === context) this.forgetWatch(sub);
     }
   }
 
@@ -382,14 +382,14 @@ export async function dispatchWasiExtOp(
   host: Phase2DispatchHost,
   ext: WasiExtRegistry,
   laneCtrl: Int32Array,
-  pid: number,
+  context: number,
   req: Phase2OpRequest,
 ): Promise<boolean> {
   switch (req.opcode) {
     case VfsOpcode.WATCH_OPEN: {
       const watchId = await ext.openWatch(
         host,
-        pid,
+        context,
         Number(req.arg0),
         (req.flags & 1) !== 0,
         laneCtrl,
@@ -399,7 +399,7 @@ export async function dispatchWasiExtOp(
       return true;
     }
     case VfsOpcode.WATCH_READ: {
-      finishJson(host, ext.readWatch(pid, Number(req.arg0)), (length) => BigInt(length));
+      finishJson(host, ext.readWatch(context, Number(req.arg0)), (length) => BigInt(length));
       return true;
     }
     case VfsOpcode.WATCH_DRAIN: {
@@ -408,19 +408,19 @@ export async function dispatchWasiExtOp(
       return true;
     }
     case VfsOpcode.WATCH_CLOSE: {
-      ext.closeWatch(pid, Number(req.arg0));
+      ext.closeWatch(context, Number(req.arg0));
       host.finishOk(0n, 0);
       return true;
     }
     case VfsOpcode.BIND_SOCKET_AT: {
-      const created = await withSocketDirFd(host, pid, Number(req.arg0), (cwd) =>
+      const created = await withSocketDirFd(host, context, Number(req.arg0), (cwd) =>
         host.engine.createSocketNode(req.payload, req.caller, cwd),
       );
       host.finishOk(created.ino, 0);
       return true;
     }
     case VfsOpcode.CONNECT_SOCKET_AT: {
-      const resolved = await withSocketDirFd(host, pid, Number(req.arg0), (cwd) =>
+      const resolved = await withSocketDirFd(host, context, Number(req.arg0), (cwd) =>
         host.engine.resolveSocketNode(encodeBytePath(req.payload), req.caller, cwd),
       );
       void (req.flags & StatFlagBit.ROOTED);
@@ -434,12 +434,12 @@ export async function dispatchWasiExtOp(
 
 async function withSocketDirFd<T>(
   host: Phase2DispatchHost,
-  pid: number,
+  context: number,
   dirFd: number,
   fn: (cwd: { readonly mountId: string; readonly dirIno: bigint } | undefined) => Promise<T>,
 ): Promise<T> {
-  if (dirFd < 0) return host.processTable.withCwdRef(pid, fn);
-  const proc = host.processTable.requireProcess(pid);
+  if (dirFd < 0) return host.processTable.withCwdRef(context, fn);
+  const proc = host.processTable.requireProcess(context);
   const ofd = proc.fds.require(dirFd, FD_RIGHT_READ).ofd;
   const dirRef = extractVfsDirRef(ofd);
   ofd.pinIo();

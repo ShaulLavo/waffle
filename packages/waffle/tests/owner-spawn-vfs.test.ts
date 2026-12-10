@@ -62,7 +62,7 @@ async function read(image: OwnerVfsImage, kernelFd: number, length: number, offs
   return decoder.decode(into.subarray(0, count));
 }
 
-/** The VFS pid of every child the owner asks the kernel to clone fds for. */
+/** The context key of every child the owner asks the kernel to clone fds for. */
 function clonedChildren(f: OwnerVfsFixture): number[] {
   const children: number[] = [];
   f.hooks.onRequest = (req) => {
@@ -92,7 +92,7 @@ function stampIdle(f: OwnerVfsFixture): boolean {
 async function stopOrphan(f: OwnerVfsFixture, child: OwnerVfsImage) {
   f.supervisor.kill(child.pid, 9);
   child.unwound();
-  await until(() => !f.alive(child.identity.pid), "the child's kernel exit");
+  await until(() => !f.alive(child.identity.contextKey), "the child's kernel exit");
   await f.fs.drain();
 }
 
@@ -129,15 +129,17 @@ test("exporter retirement: a child keeps its inherited files and directories aft
   expect(f.spawnCalls()).toEqual({ port: calls.port, lane: calls.lane + 2 });
   // The parent retires right after spawn returned, before the page has even launched the child.
   expect(await f.retire(parent)).toMatchObject({ kind: "signaled", code: 9 });
-  expect(f.alive(parent.identity.pid)).toBe(false);
+  expect(f.alive(parent.identity.contextKey)).toBe(false);
   const child = await f.image(childPid);
   const sibling = await f.image(siblingPid);
   const file = childKernelFd(child.transport, 3);
   // fd 4 aliases fd 3's description: one clone, two child fds.
   expect(childKernelFd(child.transport, 4)).toBe(file);
   const siblingFile = childKernelFd(sibling.transport, 3);
-  const childEntry = f.processTable.requireProcess(child.identity.pid).fds.require(file);
-  const siblingEntry = f.processTable.requireProcess(sibling.identity.pid).fds.require(siblingFile);
+  const childEntry = f.processTable.requireProcess(child.identity.contextKey).fds.require(file);
+  const siblingEntry = f.processTable
+    .requireProcess(sibling.identity.contextKey)
+    .fds.require(siblingFile);
   expect(childEntry.ofd).toBe(siblingEntry.ofd);
   // One offset across the alias and the sibling: each read continues where the last stopped.
   expect(await read(child, file, 3)).toBe("abc");
@@ -148,8 +150,8 @@ test("exporter retirement: a child keeps its inherited files and directories aft
   // The directory: the same OFD in both, and still usable for lookups after the parent left.
   const directory = childKernelFd(child.transport, 5);
   const siblingDirectory = childKernelFd(sibling.transport, 5);
-  expect(f.processTable.requireProcess(child.identity.pid).fds.require(directory).ofd).toBe(
-    f.processTable.requireProcess(sibling.identity.pid).fds.require(siblingDirectory).ofd,
+  expect(f.processTable.requireProcess(child.identity.contextKey).fds.require(directory).ofd).toBe(
+    f.processTable.requireProcess(sibling.identity.contextKey).fds.require(siblingDirectory).ofd,
   );
   const inside = await child.lane.openAt(directory, "inside", { access: "read" });
   expect(await read(child, inside, 8, 0n)).toBe("in");
@@ -189,7 +191,7 @@ test("a sibling listing /proc during the SPAWN_FDS window does not see the stage
   expect((await procPids(sibling)).toSorted()).toEqual([parent.pid, sibling.pid].toSorted());
   release.resolve();
   const child = await f.image(await spawn);
-  expect(child.identity.pid).toBe(staged);
+  expect(child.identity.contextKey).toBe(staged);
   // Registration publishes the record under the child's task id.
   let listed: number[] = [];
   const deadline = performance.now() + 10_000;
@@ -254,7 +256,7 @@ test("a fatal signal after SPAWN_FDS refuses the spawn and leaves no record, OFD
   await f.fs.writeFile("/data", "abc");
   const parent = await f.source();
   const fd = await f.inherit(parent, 5, "/data");
-  const ofd = f.processTable.requireProcess(parent.identity.pid).fds.require(fd).ofd;
+  const ofd = f.processTable.requireProcess(parent.identity.contextKey).fds.require(fd).ofd;
   const refs = ofd.refCount;
   const slots = directorySlots(f.root.directory).length;
   const lanes = f.pageLanes();
@@ -288,7 +290,7 @@ test("a fatal signal after SPAWN_FDS refuses the spawn and leaves no record, OFD
   // The clone and its rollback exit rode the authority lane; the port carried only the killed
   // parent's own exit.
   expect(f.spawnCalls()).toEqual({ port: calls.port + 1, lane: calls.lane + 2 });
-  expect(portExits).toEqual([parent.identity.pid]);
+  expect(portExits).toEqual([parent.identity.contextKey]);
   // The stamp goes last, after the rollback exited the clone and dropped its OFD reference.
   expect(f.alive(children[0]!)).toBe(false);
   expect(ofd.refCount).toBeLessThanOrEqual(refs);
@@ -346,7 +348,7 @@ test("a live descendant still spawns after the directory's template root exited"
   // The root's own filesystem revocation is set now; the child inherits only the runtime's.
   const childPid = await parent.client.spawnAsync(parent.pid, guestRequest());
   const child = await f.image(childPid);
-  expect(f.alive(child.identity.pid)).toBe(true);
+  expect(f.alive(child.identity.contextKey)).toBe(true);
   expect(await child.lane.readdir("/", 64)).toBeDefined();
   await stopOrphan(f, child);
   await stopOrphan(f, parent);
@@ -392,7 +394,7 @@ test("a descriptor number SPAWN_FDS cannot carry is refused as BADF before any c
   await f.fs.writeFile("/data", "abc");
   const parent = await f.source();
   const fd = await f.inherit(parent, 5, "/data");
-  const ofd = f.processTable.requireProcess(parent.identity.pid).fds.require(fd).ofd;
+  const ofd = f.processTable.requireProcess(parent.identity.contextKey).fds.require(fd).ofd;
   const refs = ofd.refCount;
   // Narrowed to int32 this number is exactly `fd`: an occupied slot, but not the one named.
   parent.descriptors.openAt(6, { kind: "directory", handle: 2 ** 32 + fd }, ALL_RIGHTS, ALL_RIGHTS);

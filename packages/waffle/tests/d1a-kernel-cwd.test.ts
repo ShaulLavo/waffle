@@ -60,7 +60,7 @@ afterEach(async () => {
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
-const ROOT_CALLER = { uid: 1000, gid: 1000, groups: [], pid: 1, umask: 0o022 };
+const ROOT_CALLER = { uid: 1000, gid: 1000, groups: [], contextKey: 1, umask: 0o022 };
 
 const O_CREAT = 1;
 const O_DIRECTORY = 2;
@@ -178,13 +178,13 @@ async function createKernelHarness() {
     Atomics.store(new Int32Array(sab), WORD_OWNER_EPOCH, 1);
     const ch = new MessageChannel();
     const admitted = supervisor.registerExternalLane(laneId, sab);
-    dispatcher.attachLane(admitted.view, ch.port1, { caller: { ...ROOT_CALLER, pid } });
+    dispatcher.attachLane(admitted.view, ch.port1, { caller: { ...ROOT_CALLER, contextKey: pid } });
     const client = new VfsGuestClient({
       laneId,
       sab,
       doorbellPort: ch.port2,
       ownerEpoch: 1,
-      caller: { ...ROOT_CALLER, pid },
+      caller: { ...ROOT_CALLER, contextKey: pid },
     });
     cleanups.push(() => client.close());
     return client;
@@ -430,7 +430,7 @@ describe("D1a-4 kernel cwd, FCHDIR, AT_FDCWD, and WASI I9 invariants", () => {
         doorbellPort: ch301.port1,
         mode: "adopt",
         sourceContext: 300,
-        parentCaller: { ...ROOT_CALLER, pid: 300 },
+        parentCaller: { ...ROOT_CALLER, contextKey: 300 },
         cwd: "/",
       },
       0,
@@ -452,7 +452,7 @@ describe("D1a-4 kernel cwd, FCHDIR, AT_FDCWD, and WASI I9 invariants", () => {
         doorbellPort: ch302.port1,
         mode: "create",
         sourceContext: 300,
-        parentCaller: { ...ROOT_CALLER, pid: 300 },
+        parentCaller: { ...ROOT_CALLER, contextKey: 300 },
         cwd: "/dir-b",
       },
       0,
@@ -486,7 +486,7 @@ describe("D1a-4 kernel cwd, FCHDIR, AT_FDCWD, and WASI I9 invariants", () => {
         doorbellPort: ch303.port1,
         mode: "adopt",
         sourceContext: 300,
-        parentCaller: { ...ROOT_CALLER, pid: 300 },
+        parentCaller: { ...ROOT_CALLER, contextKey: 300 },
       },
       0,
     );
@@ -794,7 +794,7 @@ describe("D1a-4 kernel cwd, FCHDIR, AT_FDCWD, and WASI I9 invariants", () => {
         },
       }),
     ).rejects.toThrow("memory getter failed");
-    expect(processTable.getProcess(id1.pid)).toBeUndefined();
+    expect(processTable.getProcess(id1.contextKey)).toBeUndefined();
 
     const retry1 = createWorkerProcessTransport({
       pid: runtime.identities.pid(),
@@ -833,7 +833,7 @@ describe("D1a-4 kernel cwd, FCHDIR, AT_FDCWD, and WASI I9 invariants", () => {
         },
       }),
     ).rejects.toThrow("stop getter failed");
-    expect(processTable.getProcess(id2.pid)).toBeUndefined();
+    expect(processTable.getProcess(id2.contextKey)).toBeUndefined();
 
     const retry2 = createWorkerProcessTransport({
       pid: runtime.identities.pid(),
@@ -883,7 +883,7 @@ describe("D1a-4 kernel cwd, FCHDIR, AT_FDCWD, and WASI I9 invariants", () => {
         },
       }),
     ).rejects.toThrow("late failure on existing process");
-    expect(processTable.getProcess(id3.pid)).toBeDefined();
+    expect(processTable.getProcess(id3.contextKey)).toBeDefined();
     expect(decoder.decode(await guest3.getcwd())).toBe("/before");
 
     // 4. Pre-existing process whose cwd is unlinked: late failure restores the unlinked inode ref
@@ -906,7 +906,7 @@ describe("D1a-4 kernel cwd, FCHDIR, AT_FDCWD, and WASI I9 invariants", () => {
         },
       }),
     ).rejects.toThrow("late failure on unlinked cwd");
-    expect(processTable.getProcess(id3.pid)).toBeDefined();
+    expect(processTable.getProcess(id3.contextKey)).toBeDefined();
     await expect(guest3.getcwd()).rejects.toThrow();
   });
 
@@ -953,7 +953,7 @@ describe("D1a-4 kernel cwd, FCHDIR, AT_FDCWD, and WASI I9 invariants", () => {
         type: "initProcessCwd",
         context: 620,
         cwd: "/work",
-        caller: { ...ROOT_CALLER, pid: 620 },
+        caller: { ...ROOT_CALLER, contextKey: 620 },
       },
       0,
     )) as number;
@@ -985,7 +985,7 @@ describe("D1a-4 kernel cwd, FCHDIR, AT_FDCWD, and WASI I9 invariants", () => {
           type: "initProcessCwd",
           context: 620,
           cwd: "/work",
-          caller: { ...ROOT_CALLER, pid: 620 },
+          caller: { ...ROOT_CALLER, contextKey: 620 },
         },
         0,
       ) as Promise<number>;
@@ -1053,7 +1053,7 @@ describe("D1a-4 kernel cwd, FCHDIR, AT_FDCWD, and WASI I9 invariants", () => {
     const strictTable = new KernelProcessTable(strictEngine);
     strictTable.createProcess({
       context: 631,
-      caller: { uid: 1000, gid: 1000, groups: [], pid: 631, umask: 0o022 },
+      caller: { uid: 1000, gid: 1000, groups: [], contextKey: 631, umask: 0o022 },
     });
     await expect(strictTable.chdir(631, "/")).rejects.toMatchObject({ errno: Errno.EACCES });
     await expect(strictTable.chdir(631, encoder.encode("/"))).rejects.toMatchObject({
@@ -1082,7 +1082,7 @@ describe("D1a-4 kernel cwd, FCHDIR, AT_FDCWD, and WASI I9 invariants", () => {
           doorbellPort: ch.port1,
           mode: "create",
           sourceContext: 400,
-          parentCaller: { ...ROOT_CALLER, pid: 400 },
+          parentCaller: { ...ROOT_CALLER, contextKey: 400 },
           cwd: "/does-not-exist",
         },
         0,

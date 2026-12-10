@@ -193,7 +193,7 @@ function initialize(
   const interruptCell = new Int32Array(interrupt);
   const memory = new WebAssembly.Memory({ initial: 4 });
   const wasi = new Wasi({
-    pid: connection.pid,
+    pid: connection.contextKey,
     args: ["lock-worker"],
     env: {},
     fs: client,
@@ -222,7 +222,7 @@ function initialize(
     client,
     wasi,
     memory,
-    pid: connection.pid,
+    pid: connection.contextKey,
     fdFlock: guestFunction(lockInst, "fd_flock"),
     fdLock: guestFunction(lockInst, "fd_lock"),
     fdClose: guestFunction(closeInst, "fd_close"),

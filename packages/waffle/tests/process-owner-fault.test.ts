@@ -588,7 +588,7 @@ test("a fault while a receipt waits between attach and registration rolls the at
     await until(() => attaching, "the page's attach");
     f.worker().fail();
     attached();
-    await until(() => f.exited.includes(payload.vfsPid), "the receipt's rollback");
+    await until(() => f.exited.includes(payload.contextKey), "the receipt's rollback");
     await until(() => f.diagnostics.length > 0, "the embedder's fault report");
     expect(f.launched).toEqual([]);
   } finally {
@@ -603,10 +603,10 @@ test("a receipt that attached before the fault refuses when its admission turn c
   const attached: number[] = [];
   const f = await fixture({
     attach: async (child) => {
-      attaching.push(child.pid);
+      attaching.push(child.contextKey);
       // The first child's attach is held, outside the shared admission queue.
       if (attaching.length === 1) await attachGate.promise;
-      attached.push(child.pid);
+      attached.push(child.contextKey);
     },
   });
   // Another child's first turn holds the queue on the supervisor's activation.
@@ -629,7 +629,7 @@ test("a receipt that attached before the fault refuses when its admission turn c
     await f.spawn();
     await until(() => held === 1, "the second child's turn holding the queue");
     attachGate.resolve();
-    await until(() => attached.includes(payload.vfsPid), "the first attach");
+    await until(() => attached.includes(payload.contextKey), "the first attach");
     f.worker().fail();
     queueGate.resolve();
     const receipts = (Reflect.get(f.broker, "owners") as OwnerRoots).receipts;
@@ -637,7 +637,7 @@ test("a receipt that attached before the fault refuses when its admission turn c
     await until(() => f.diagnostics.length > 0, "the embedder's fault report");
     // The page saw the fault before the first child's registration turn: it rolls back.
     expect(f.launched).toEqual([]);
-    expect(f.exited).toContain(payload.vfsPid);
+    expect(f.exited).toContain(payload.contextKey);
   } finally {
     attachGate.resolve();
     queueGate.resolve();

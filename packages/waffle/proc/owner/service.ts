@@ -188,7 +188,7 @@ export type OwnerControlMessage =
       readonly slot: number;
       readonly pid: number;
       readonly generation: number;
-      readonly vfsPid: number;
+      readonly contextKey: number;
       readonly vfsLaneId?: number;
       readonly caller: CallerContext;
       readonly cgroup?: string;
@@ -691,7 +691,7 @@ export class ProcessOwnerService {
       root,
       handle: { directory: message.directory, slot: message.slot, pid: message.pid },
       generation: message.generation,
-      vfsPid: message.vfsPid,
+      contextKey: message.contextKey,
       ...(message.vfsLaneId === undefined ? {} : { vfsLaneId: message.vfsLaneId }),
       caller: message.caller,
       ...(message.cgroup === undefined ? {} : { cgroup: message.cgroup }),
