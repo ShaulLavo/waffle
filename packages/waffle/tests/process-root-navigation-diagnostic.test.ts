@@ -18,6 +18,7 @@ import {
   assertSourceProvenance,
   historicalLockfilePath,
   historicalRunnerPath,
+  launchedWebkitLauncher,
   captureRecordsIntact,
   Failures,
   terminalEvidence,
@@ -240,9 +241,9 @@ test("retained-record integrity requires durable full hex, zero recorded losses/
 
 test("refuses engine/version and approved executable identity mismatch", () => {
   const identity = {
-    playwright: "1.65.2",
+    playwright: "1.64.1",
     webkit: "27.2",
-    revision: "2388",
+    revision: "2370",
     bun: "1.4.4",
     executableSHA256: "fixed",
   };
@@ -252,6 +253,18 @@ test("refuses engine/version and approved executable identity mismatch", () => {
     "Identity mismatch",
   );
   expect(() => assertIdentity(identity, {})).toThrow();
+});
+
+test("the identity hashes the WebKit launcher Playwright launches for its revision", () => {
+  const root = "/browsers";
+  const launched = join(root, "webkit-2370", "pw_run.sh");
+  expect(launchedWebkitLauncher(launched, root, "2370")).toBe(launched);
+  expect(() =>
+    launchedWebkitLauncher(join(root, "webkit-2388", "pw_run.sh"), root, "2370"),
+  ).toThrow("is not the launched");
+  expect(() => launchedWebkitLauncher(launched, "/elsewhere", "2370")).toThrow(
+    "is not the launched",
+  );
 });
 
 test("source provenance accepts the frozen historical reference and rejects wrong bytes", () => {

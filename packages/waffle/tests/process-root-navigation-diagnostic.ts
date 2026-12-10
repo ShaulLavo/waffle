@@ -704,9 +704,9 @@ export function assertIdentity(actual: Record<string, string>, expected: unknown
   if (!expected || typeof expected !== "object" || Array.isArray(expected))
     throw new Error("Missing approved identity");
   if (
-    actual.playwright !== "1.65.2" ||
+    actual.playwright !== "1.64.1" ||
     actual.webkit !== "27.2" ||
-    actual.revision !== "2388" ||
+    actual.revision !== "2370" ||
     actual.bun !== "1.4.4"
   )
     throw new Error("Exact engine/tool versions unavailable");
@@ -740,6 +740,21 @@ export function assertSourceProvenance(lockfilePath: string, runnerPath: string)
     throw new Error("Original runner changed");
 }
 
+/**
+ * The launcher `webkit.launch()` starts, which the identity hashes. It must be the installed build
+ * of the revision the identity reports, so the hashed and the launched browser cannot differ.
+ */
+export function launchedWebkitLauncher(
+  launched: string,
+  browserRoot: string,
+  revision: string,
+): string {
+  const expected = join(browserRoot, `webkit-${revision}`, "pw_run.sh");
+  if (launched !== expected)
+    throw new Error(`Hashed WebKit launcher ${expected} is not the launched ${launched}`);
+  return launched;
+}
+
 function identity(): Record<string, string> {
   if (process.platform !== "linux")
     throw new Error("Linux process and Ethernet capture hooks required");
@@ -767,7 +782,12 @@ function identity(): Record<string, string> {
   const browserRoot = process.env.PLAYWRIGHT_BROWSERS_PATH;
   if (!browserRoot || !isAbsolute(browserRoot))
     throw new Error("Explicit installed browser root required");
-  const executable = join(browserRoot, "webkit-2370", "pw_run.sh");
+  const { webkit: launcher } = require("playwright") as typeof import("playwright");
+  const executable = launchedWebkitLauncher(
+    launcher.executablePath(),
+    browserRoot,
+    String(webkit.revision),
+  );
   assertSourceProvenance(join(import.meta.dir, "../../..", "bun.lock"), historicalRunnerPath);
   return {
     historicalRunnerSHA256: sha256(readFileSync(historicalRunnerPath)),
