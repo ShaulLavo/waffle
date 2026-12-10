@@ -14,6 +14,7 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { chromium, firefox, webkit, type Browser, type BrowserType, type Page } from "playwright";
+import { SITE_HOME } from "../src/home.ts";
 
 const repoRoot = resolve(import.meta.dir, "../..");
 const blobPrefix = "https://github.com/ShaulLavo/waffle/blob/main/";
@@ -476,7 +477,7 @@ async function checkMissing(browser: Browser, engine: string, viewport: Viewport
     assert.equal(page404.lang, "en", `${label}: lang`);
     assert.ok(page404.title.includes("not found"), `${label}: title ${page404.title}`);
     assert.ok(page404.heading.length > 0, `${label}: no heading`);
-    assert.ok(page404.links.includes("/"), `${label}: no link home`);
+    assert.ok(page404.links.includes(SITE_HOME), `${label}: no link to ${SITE_HOME}`);
     assert.ok(
       page404.links.some((href) => href?.endsWith("docs/getting-started.md")),
       `${label}: no Getting started link`,

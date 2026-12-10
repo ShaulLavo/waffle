@@ -1,10 +1,9 @@
 ---
 // Served with a 404 status for any missing URL (`not_found_handling` in wrangler.jsonc).
 import Page from "../layouts/Page.astro";
+import { SITE_HOME as HOME } from "../home.ts";
 
 const START = "https://github.com/ShaulLavo/waffle/blob/main/docs/getting-started.md";
-// Absolute, because this page also answers unknown waffleos.dev names and "home" must leave them.
-const HOME = "https://waffleos.dev/";
 ---
 
 <Page
