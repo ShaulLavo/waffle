@@ -562,24 +562,43 @@ row(
     // read in small steps until a small queue is left behind the coming FIN, with the withheld
     // credit plus the queue under the threshold, so nothing but the peer-FIN flush can credit the
     // rest once it drains. The margin covers one in-flight message.
+    //
+    // The queue must also outlast the FIN with the target paused, and a quiet ledger does not
+    // prove that. The paused target's kernel still takes payload into a window it advertised
+    // that the relay's socket has not filled: Linux holds back a window smaller than one segment
+    // until its probe timer, up to a retransmission timeout later. So count bytes instead. Until
+    // the target reads, every byte it has not read is in its kernel (at most `receiveCapacity`),
+    // unsent in the relay's socket after the relay consumed it, or still queued. The relay
+    // consumes a write only once its socket reports writable, which Linux does below half the
+    // TCP_NOTSENT_LOWAT of half the window, so consumed bytes leave less than a quarter window
+    // unsent. Once the unread bytes reach both bounds together, the queue cannot drain before the
+    // target reads again.
     while (state.queued === 0) {
       while (stream.sendCredit > 0) await send(Math.min(stream.sendCredit, step));
       state = await settle();
     }
     const margin = 16384;
-    while (state.queued === 0 || state.pending + state.queued >= threshold - margin) {
-      if (state.queued === 0) await send(Math.min(stream.sendCredit, small));
-      else await release(4096);
+    const pinned = () => sent - released >= hold.receiveCapacity + threshold;
+    const overLimit = () => state.pending + state.queued >= threshold - margin;
+    while (state.queued === 0 || overLimit() || !pinned()) {
+      if (state.queued > 0 && overLimit()) await release(4096);
+      else await send(Math.min(stream.sendCredit, small));
       state = await settle();
     }
     const atFin = { ...state, frames: stream.creditFrames.length };
     context.evidence("crossingCredit", crossing);
-    context.evidence("atFin", { queued: atFin.queued, pending: atFin.pending, sent });
+    context.evidence("atFin", {
+      queued: atFin.queued,
+      pending: atFin.pending,
+      sent,
+      unread: sent - released,
+      targetCapacity: hold.receiveCapacity,
+    });
     expect(crossing).toBeGreaterThanOrEqual(threshold);
     expect(crossing).toBeLessThan(threshold + small);
-    // 4. FIN behind the queue. The target stays paused until the relay has read the FIN, so the
-    // queue is still there when the FIN lands and no credit moves. Then the target drains it: one
-    // sub-threshold flush of everything withheld, before the close.
+    // 4. FIN behind the queue. The target stays paused until the relay has read the FIN, so by
+    // the count above the queue is still there when the FIN lands and no credit moves. Then the
+    // target drains it: one sub-threshold flush of everything withheld, before the close.
     stream.fin();
     await stream.barrier();
     const finRead = await settle();

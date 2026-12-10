@@ -26,6 +26,10 @@ function load() {
       args: [FFIType.i32, FFIType.i32, FFIType.i32, FFIType.ptr, FFIType.u32],
       returns: FFIType.i32,
     },
+    getsockopt: {
+      args: [FFIType.i32, FFIType.i32, FFIType.i32, FFIType.ptr, FFIType.ptr],
+      returns: FFIType.i32,
+    },
     bind: { args: [FFIType.i32, FFIType.ptr, FFIType.u32], returns: FFIType.i32 },
     listen: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 },
     getsockname: { args: [FFIType.i32, FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
@@ -44,6 +48,12 @@ function libc(): Libc {
 }
 
 export interface MeteredTarget {
+  /**
+   * The most payload the paused target's kernel holds unread: its receive buffer as the kernel
+   * sized it (Linux doubles the pinned SO_RCVBUF for bookkeeping). Payload never exceeds the
+   * buffer, and the window the target advertises never exceeds its free space.
+   */
+  readonly receiveCapacity: number;
   readonly destination: (
     host: string,
     port?: number,
@@ -86,8 +96,10 @@ export async function meteredTarget(receiveBuffer = 65536): Promise<MeteredTarge
   let connection = -1;
   let closed = false;
   let port: number;
+  let receiveCapacity: number;
   try {
     port = listen(c, listener, receiveBuffer, check);
+    receiveCapacity = bufferSize(c, listener, check);
   } catch (error) {
     c.close(listener);
     throw error;
@@ -133,6 +145,7 @@ export async function meteredTarget(receiveBuffer = 65536): Promise<MeteredTarge
   };
 
   const target: MeteredTarget = {
+    receiveCapacity,
     destination: (host, destinationPort = 9000) => ({
       host,
       port: destinationPort,
@@ -196,4 +209,18 @@ function listen(
   check(c.listen(listener, 1), "listen");
   check(c.getsockname(listener, ptr(address), ptr(new Uint32Array([16]))), "getsockname");
   return (address[2]! << 8) | address[3]!;
+}
+
+/** The receive buffer the kernel allocated for `socket`, which accepted sockets inherit. */
+function bufferSize(
+  c: Libc["symbols"],
+  socket: number,
+  check: (result: number, what: string) => number,
+): number {
+  const size = new Int32Array(1);
+  check(
+    c.getsockopt(socket, SOL_SOCKET, SO_RCVBUF, ptr(size), ptr(new Uint32Array([4]))),
+    "getsockopt",
+  );
+  return size[0]!;
 }
