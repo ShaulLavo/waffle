@@ -8,6 +8,7 @@ import {
   ENOTSOCK,
   SUCCESS,
 } from "../../core/control/errno.js";
+import { SlotKind } from "../../core/slot-kind.js";
 import {
   OpenDescription,
   descriptorKernelFd,
@@ -72,7 +73,6 @@ export interface SocketAbiOptions {
   readonly client: KernelSocketClient;
   readonly host: KernelSocketStreamHost;
   readonly descriptors: DescriptorTable;
-  readonly hostCallFd?: number;
   memory(): WebAssembly.Memory;
   checkActive(): void;
   guardImport?(): void;
@@ -151,8 +151,7 @@ function writeOutputSpan(
  * `DescriptorTable`, and `VfsRuntimeClient` host.
  */
 export function createRuntimeNetImports(options: SocketAbiOptions): RuntimeNetImports {
-  const { client, host, descriptors, hostCallFd, checkActive, guardImport, signalDispatcher } =
-    options;
+  const { client, host, descriptors, checkActive, guardImport, signalDispatcher } = options;
   const enterImport = (): void => {
     guardImport?.();
     checkActive();
@@ -212,7 +211,7 @@ export function createRuntimeNetImports(options: SocketAbiOptions): RuntimeNetIm
     });
     let guestFd: number;
     try {
-      guestFd = descriptors.add(desc, { rightsBase, rightsInheriting: 0n, cloexec }, hostCallFd);
+      guestFd = descriptors.add(desc, { rightsBase, rightsInheriting: 0n, cloexec });
     } catch (error) {
       host.release(handle);
       return isInstance(error, RangeErrorConstructor) ? -EMFILE : -EBADF;
@@ -605,7 +604,6 @@ export interface WorkerKernelSocketsBootstrap {
   readonly park?: Int32Array;
   readonly host: KernelSocketStreamHost;
   readonly descriptors: DescriptorTable;
-  readonly hostCallFd?: number;
   readonly netImports: RuntimeNetImports;
   memory(): WebAssembly.Memory;
   checkActive(): void;
@@ -627,6 +625,10 @@ export function attachKernelSockets(options: SocketAbiOptions): {
 } {
   const createStream = (handle: number) =>
     new KernelSocketStream(options.client, options.host, handle);
+  // A socket another lane of this process created is served through this lane's socket client.
+  options.descriptors.setSlotMaterializer(SlotKind.SOCKET, (slot) =>
+    createStream(slot.binding.handle),
+  );
   return {
     imports: createRuntimeNetImports(options),
     createStream,
@@ -654,7 +656,6 @@ export function bootstrapWorkerKernelSockets(
     client,
     host: options.host,
     descriptors: options.descriptors,
-    hostCallFd: options.hostCallFd,
     memory: options.memory,
     checkActive: options.checkActive,
     ...(options.guardImport ? { guardImport: options.guardImport } : {}),

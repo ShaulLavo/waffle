@@ -39,6 +39,7 @@ import {
 import { DeviceEndpoint, PipeDirection } from "../../core/slot-kind.js";
 import { boundEndpointGrant } from "./endpoint-grant.js";
 import { OfdResourceKind } from "./ofd-resource-kind.js";
+import { RUNTIME_FD_BASE, RUNTIME_FD_COUNT, isRuntimeFd } from "../../core/fd-numbering.js";
 export {
   FD_RIGHT_IOCTL,
   FD_RIGHT_LOCK,
@@ -444,6 +445,10 @@ export interface SlotDescription {
    * that misses it reaches it through a relay instead of adopting it.
    */
   readonly relay: boolean;
+  /** A filesystem slot naming a directory. */
+  readonly directory: boolean;
+  /** A filesystem slot whose description appends. */
+  readonly append: boolean;
 }
 
 /**
@@ -619,11 +624,28 @@ export interface ProcessFdTableOptions {
  */
 const EMPTY_DIRTY_SLOTS: ReadonlySet<number> = new Set();
 
+/** Refuse spawn targets that are not one distinct non-negative fd per cloned entry. */
+function requireDistinctTargets(targets: readonly number[], count: number): void {
+  if (targets.length !== count) {
+    throw new VfsErrnoError(Errno.EINVAL, "Spawn targets do not match the cloned descriptors");
+  }
+  const seen = new Set<number>();
+  for (let index = 0; index < targets.length; index++) {
+    const target = targets[index]!;
+    if (!Number.isInteger(target) || target < 0 || seen.has(target)) {
+      throw new VfsErrnoError(Errno.EINVAL, `Invalid spawn target descriptor ${target}`);
+    }
+    seen.add(target);
+  }
+}
+
 export class ProcessFdTable {
   readonly lockOwnerPid: number;
 
   private readonly entries = new Map<number, ProcessFdEntry>();
   private readonly reserved = new Set<number>();
+  /** Fds reserved for the process's lifetime (its host-call descriptor); never allocated. */
+  private readonly lifetimeReserved = new Set<number>();
   private readonly locks: VfsLockManager | undefined;
   private readonly pinRegistry: PinWordRegistry | undefined;
   private readonly onLastFdClosed: ((drop: LastRefDrop) => void) | undefined;
@@ -680,7 +702,7 @@ export class ProcessFdTable {
       throw new VfsErrnoError(Errno.ESRCH, "Process has exited");
     }
     for (const entry of this.entries.values()) {
-      if (entry.fd >= writer.capacity) {
+      if (entry.fd >= writer.capacity && !isRuntimeFd(entry.fd)) {
         throw new VfsErrnoError(Errno.EMFILE, "Slot table capacity smaller than open descriptors");
       }
     }
@@ -833,8 +855,16 @@ export class ProcessFdTable {
     return entry;
   }
 
+  /** Every slot the process holds, its runtime band included, in no particular order. */
+  heldEntries(): IterableIterator<ProcessFdEntry> {
+    return this.entries.values();
+  }
+
+  /** Guest-visible entries in fd order; runtime-band slots stay out of every listing. */
   listEntries(): readonly ProcessFdEntry[] {
-    return Array.from(this.entries.values()).sort((a, b) => a.fd - b.fd);
+    return Array.from(this.entries.values())
+      .filter((entry) => !isRuntimeFd(entry.fd))
+      .sort((a, b) => a.fd - b.fd);
   }
 
   /** Reserve one free descriptor slot >= `minFd` synchronously before dequeueing/creating resources. */
@@ -842,7 +872,23 @@ export class ProcessFdTable {
     if (this.exited) {
       throw new VfsErrnoError(Errno.ESRCH, "Process has exited");
     }
-    const fd = this.findFreeFd(minFd);
+    return this.reserveFree(this.findFreeFd(minFd));
+  }
+
+  /** Reserve the lowest free runtime-band slot (`RUNTIME_FD_BASE`), committed close-on-exec. */
+  reserveRuntimeSlot(): FdSlotReservation {
+    if (this.exited) {
+      throw new VfsErrnoError(Errno.ESRCH, "Process has exited");
+    }
+    let fd = RUNTIME_FD_BASE;
+    while (fd < RUNTIME_FD_BASE + RUNTIME_FD_COUNT && this.isTaken(fd)) fd++;
+    if (fd >= RUNTIME_FD_BASE + RUNTIME_FD_COUNT) {
+      throw new VfsErrnoError(Errno.EMFILE, "Runtime descriptor band is full");
+    }
+    return this.reserveFree(fd);
+  }
+
+  private reserveFree(fd: number): FdSlotReservation {
     this.reserved.add(fd);
     let active = true;
     return {
@@ -864,7 +910,7 @@ export class ProcessFdTable {
           slotId,
           slotIncarnation: slotIncarnationOf(slotId),
           ofd,
-          cloexec: Boolean(options?.cloexec),
+          cloexec: Boolean(options?.cloexec) || isRuntimeFd(fd),
           rights,
           grant: installGrant(ofd, rights, options?.grant),
         };
@@ -879,6 +925,23 @@ export class ProcessFdTable {
         this.reserved.delete(fd);
       },
     };
+  }
+
+  /**
+   * Reserve `fd` for the process's lifetime so no allocation ever lands on it (the guest's
+   * host-call descriptor). A fork child keeps the reservation; spawn and exec successors make
+   * their own. Refused with `EBUSY` while a slot holds `fd`.
+   */
+  reserveFd(fd: number): void {
+    if (!Number.isInteger(fd) || fd < 0) {
+      throw new VfsErrnoError(Errno.EBADF, `Invalid descriptor ${fd}`);
+    }
+    // An fd past the table's capacity can never be allocated, so it needs no reservation.
+    if (fd >= this.maxFds) return;
+    if (this.entries.has(fd) || this.reserved.has(fd)) {
+      throw new VfsErrnoError(Errno.EBUSY, `Descriptor ${fd} is in use`);
+    }
+    this.lifetimeReserved.add(fd);
   }
 
   /** Install a newly created (already refcount=1) or retained OFD at the lowest free fd >= minFd. */
@@ -896,7 +959,8 @@ export class ProcessFdTable {
    * Install a new pipe-end, terminal or device slot at the lowest free fd. Its exact grant is the
    * requested one within what its kind can serve, and its kernel rights are that grant's projection.
    */
-  installEndpoint(request: EndpointSlotRequest): number {
+  installEndpoint(request: EndpointSlotRequest, targetFd?: number): number {
+    if (targetFd !== undefined) return this.installEndpointAt(request, targetFd);
     // Reserved before the resource is built, so a pipe end refused for EMFILE spends no id.
     const slot = this.reserveSlot();
     try {
@@ -906,6 +970,24 @@ export class ProcessFdTable {
     } catch (error) {
       slot.release();
       throw error;
+    }
+  }
+
+  /** Install an endpoint slot at exactly `targetFd`, replacing whatever slot is there. */
+  private installEndpointAt(request: EndpointSlotRequest, targetFd: number): number {
+    this.requireTarget(targetFd);
+    const resource = endpointResource(request);
+    const options = endpointInstallOptions(resource, request.grant, request.cloexec);
+    return this.installAt(targetFd, new CanonicalOfd(resource), options);
+  }
+
+  /** Refuse a target fd outside the table, or one held reserved, before anything is built. */
+  private requireTarget(targetFd: number): void {
+    if (!Number.isInteger(targetFd) || targetFd < 0 || targetFd >= this.maxFds) {
+      throw new VfsErrnoError(Errno.EBADF, `Invalid target descriptor ${targetFd}`);
+    }
+    if (this.reserved.has(targetFd) || this.lifetimeReserved.has(targetFd)) {
+      throw new VfsErrnoError(Errno.EBUSY, `Descriptor ${targetFd} is currently reserved`);
     }
   }
 
@@ -966,7 +1048,7 @@ export class ProcessFdTable {
     if (!Number.isInteger(targetFd) || targetFd < 0 || targetFd >= this.maxFds) {
       throw new VfsErrnoError(Errno.EBADF, `Invalid target descriptor ${targetFd}`);
     }
-    if (this.reserved.has(targetFd)) {
+    if (this.reserved.has(targetFd) || this.lifetimeReserved.has(targetFd)) {
       throw new VfsErrnoError(Errno.EBUSY, `Descriptor ${targetFd} is currently reserved`);
     }
     if (options?.retain) ofd.retain();
@@ -1030,6 +1112,8 @@ export class ProcessFdTable {
       readonly isDup3?: boolean;
       readonly expectedSrcIncarnation?: number;
       readonly expectedDestIncarnation?: number;
+      /** Close `oldFd` in the same turn: `fd_renumber` and exact placement. */
+      readonly move?: boolean;
     },
   ): number {
     const src = this.require(oldFd);
@@ -1053,12 +1137,61 @@ export class ProcessFdTable {
         );
       }
     }
+    if (options?.move) return this.move(src, newFd);
     return this.installAt(newFd, src.ofd, {
       cloexec: options?.cloexec ?? false,
       rights: src.rights,
       grant: withoutPreopen(src.grant),
       retain: true,
     });
+  }
+
+  /**
+   * Renumber `src` to `newFd` in one turn: the same descriptor (flags, rights, grant and preopen
+   * name) under a new number. Unlike `dup2` then `close`, it releases no POSIX record lock.
+   */
+  private move(src: ProcessFdEntry, newFd: number): number {
+    const installed = this.installAt(newFd, src.ofd, {
+      cloexec: src.cloexec,
+      rights: src.rights,
+      grant: src.grant,
+      retain: true,
+    });
+    this.dropMoved(src);
+    return installed;
+  }
+
+  /**
+   * Move slot `fd` to the lowest free runtime-band slot (`RUNTIME_FD_BASE`): its number is free
+   * at once, as `close` frees it, while whatever still holds the slot keeps the open file.
+   */
+  park(fd: number, expectedSrcIncarnation?: number): number {
+    const src = this.require(fd);
+    if (
+      expectedSrcIncarnation !== undefined &&
+      expectedSrcIncarnation !== 0 &&
+      src.slotIncarnation !== expectedSrcIncarnation
+    ) {
+      throw new VfsErrnoError(Errno.EBADF, `Descriptor ${fd} slot incarnation mismatch`);
+    }
+    if (isRuntimeFd(fd)) return fd;
+    const parked = this.reserveRuntimeSlot().commit(src.ofd, {
+      cloexec: true,
+      rights: src.rights,
+      grant: src.grant,
+      retain: true,
+    });
+    this.dropMoved(src);
+    return parked;
+  }
+
+  /** Remove the source of a move: its slot is gone, and its OFD reference went to the new slot. */
+  private dropMoved(src: ProcessFdEntry): void {
+    this.entries.delete(src.fd);
+    src.ofd.unbindSlotTable(this);
+    this.dirtySlots?.add(src.fd);
+    this.clearSlotCell(src.fd);
+    this.trackReclaim(src.ofd.drop());
   }
 
   /** POSIX `posix_spawn_file_actions_adddup2`: clears `FD_CLOEXEC` even when `oldFd === newFd`. */
@@ -1127,6 +1260,9 @@ export class ProcessFdTable {
       access: rightsToSlotAccess(entry.rights) & meta.accessMask,
       grant: entry.grant,
       relay: meta.relay,
+      directory:
+        entry.ofd.resource.kind === OfdResourceKind.VFS && entry.ofd.resource.file.directory,
+      append: meta.append,
     };
   }
 
@@ -1171,6 +1307,7 @@ export class ProcessFdTable {
 
   /** Slot `fd`'s seqlock generation (`0` without a shared slot table). */
   private slotGeneration(fd: number): number {
+    if (!this.hasSlotCell(fd)) return 0;
     return this._slotTable?.generation(fd) ?? 0;
   }
 
@@ -1178,11 +1315,22 @@ export class ProcessFdTable {
    * Synchronously snapshot & clone table for `fork()` (retains shared OFDs, cloexec, and rights;
    * POSIX record locks are NOT inherited, while OFD/flock locks and status flags stay shared).
    */
-  cloneForFork(childPid: number, options?: ProcessFdTableOptions): ProcessFdTable {
-    return this.retainInto(
+  cloneForFork(
+    childPid: number,
+    options?: ProcessFdTableOptions & {
+      /** A fork child runs the same image, so it keeps the host-call reservation. */
+      readonly keepReservations?: boolean;
+      /**
+       * A Phase 1 fork child runs in the parent's realm, whose runtime keeps using the band slots
+       * it opened, so the child keeps them at the same numbers and incarnations.
+       */
+      readonly keepRuntimeBand?: boolean;
+    },
+  ): ProcessFdTable {
+    const child = this.retainInto(
       childPid,
-      this.listEntries(),
-      false,
+      options?.keepRuntimeBand ? Array.from(this.heldEntries()) : this.listEntries(),
+      undefined,
       {
         lockOwnerPid: options?.lockOwnerPid ?? childPid,
         slotTable: options?.slotTable,
@@ -1192,6 +1340,10 @@ export class ProcessFdTable {
       },
       true,
     );
+    if (options?.keepReservations) {
+      for (const fd of this.lifetimeReserved) child.lifetimeReserved.add(fd);
+    }
+    return child;
   }
 
   /**
@@ -1204,7 +1356,7 @@ export class ProcessFdTable {
     childSlotTable?: SharedSlotTableWriter,
   ): ProcessFdTable {
     const kept = this.listEntries().filter((entry) => !entry.cloexec);
-    return this.retainInto(childPid, kept, false, {
+    return this.retainInto(childPid, kept, undefined, {
       lockOwnerPid: childLockOwnerPid,
       slotTable: childSlotTable,
       pinRegistry: this.pinRegistry,
@@ -1215,12 +1367,16 @@ export class ProcessFdTable {
 
   /**
    * Spawn: a fresh table holding the listed file, directory, and canonical socket descriptors at
-   * fds 0..n-1, keeping each entry's own rights. Every entry is checked before any OFD is retained.
+   * the child fds `targets` names (fds 0..n-1 without it), keeping each entry's own rights. Every
+   * entry is checked before any OFD is retained.
    */
   cloneSelected(
     childPid: number,
     fds: readonly number[],
-    options?: ProcessFdTableOptions & { readonly expectedIncarnations?: readonly number[] },
+    options?: ProcessFdTableOptions & {
+      readonly expectedIncarnations?: readonly number[];
+      readonly targets?: readonly number[];
+    },
   ): ProcessFdTable {
     const limit = options?.slotTable
       ? Math.min(MAX_OPEN_FDS_PER_PROCESS, options.slotTable.capacity)
@@ -1241,7 +1397,30 @@ export class ProcessFdTable {
       }
       return entry;
     });
-    return this.retainInto(childPid, entries, true, {
+    const targets = options?.targets ?? Array.from(fds, (_fd, index) => index);
+    requireDistinctTargets(targets, fds.length);
+    return this.retainInto(childPid, entries, targets, {
+      lockOwnerPid: options?.lockOwnerPid ?? childPid,
+      slotTable: options?.slotTable,
+      pinRegistry: options?.pinRegistry ?? this.pinRegistry,
+      onLastFdClosed: options?.onLastFdClosed ?? this.onLastFdClosed,
+      onLastRef: options?.onLastRef ?? this.onLastRef,
+    });
+  }
+
+  /**
+   * Clone each of `fds` the parent holds, at its own number and of any kind, keeping close-on-exec
+   * (a spawn's file actions apply next); an fd the parent does not hold is skipped.
+   */
+  cloneHeld(
+    childPid: number,
+    fds: readonly number[],
+    options?: ProcessFdTableOptions,
+  ): ProcessFdTable {
+    const held = new Set<number>();
+    for (const fd of fds) if (this.entries.has(fd) && !isRuntimeFd(fd)) held.add(fd);
+    const entries = this.listEntries().filter((entry) => held.has(entry.fd));
+    return this.retainInto(childPid, entries, undefined, {
       lockOwnerPid: options?.lockOwnerPid ?? childPid,
       slotTable: options?.slotTable,
       pinRegistry: options?.pinRegistry ?? this.pinRegistry,
@@ -1273,7 +1452,7 @@ export class ProcessFdTable {
       }
       entries.push(entry);
     }
-    return this.retainInto(childPid, entries, false, {
+    return this.retainInto(childPid, entries, undefined, {
       lockOwnerPid: options?.lockOwnerPid ?? childPid,
       slotTable: options?.slotTable,
       pinRegistry: options?.pinRegistry ?? this.pinRegistry,
@@ -1282,33 +1461,35 @@ export class ProcessFdTable {
     });
   }
 
-  /** Retain each entry's OFD into a new table: fork/exec keep fd numbers, spawn renumbers. */
+  /**
+   * Retain each entry's OFD into a new table: fork and exec keep fd numbers; spawn places entry
+   * `i` at `targets[i]`, with close-on-exec clear.
+   */
   private retainInto(
     childPid: number,
     entries: readonly ProcessFdEntry[],
-    renumber: boolean,
+    targets: readonly number[] | undefined,
     options?: ProcessFdTableOptions,
     preserveIncarnation = false,
   ): ProcessFdTable {
     const child = new ProcessFdTable(childPid, this.locks, options);
     for (let index = 0; index < entries.length; index++) {
-      const entry = entries[index]!;
-      const fd = renumber ? index : entry.fd;
-      if (fd >= child.maxFds) {
+      const fd = targets ? targets[index]! : entries[index]!.fd;
+      if (fd >= child.maxFds && !isRuntimeFd(fd)) {
         throw new VfsErrnoError(Errno.EMFILE, "Process file descriptor limit reached");
       }
     }
     entries.forEach((entry, index) => {
       entry.ofd.retain();
       entry.ofd.attachDropHooks(child.pinRegistry, child.onLastRef, child.onLastFdClosed);
-      const fd = renumber ? index : entry.fd;
+      const fd = targets ? targets[index]! : entry.fd;
       const slotId = allocateFdSlotId();
       const cloned: ProcessFdEntry = {
         fd,
         slotId,
         slotIncarnation: preserveIncarnation ? entry.slotIncarnation : slotIncarnationOf(slotId),
         ofd: entry.ofd,
-        cloexec: !renumber && entry.cloexec,
+        cloexec: targets === undefined && entry.cloexec,
         rights: entry.rights,
         grant: entry.grant,
       };
@@ -1326,7 +1507,7 @@ export class ProcessFdTable {
       this.entries.delete(entry.fd);
       entry.ofd.unbindSlotTable(this);
       this.dirtySlots?.add(entry.fd);
-      this.slotTable?.clearSlot(entry.fd);
+      this.clearSlotCell(entry.fd);
     }
     return detached;
   }
@@ -1342,7 +1523,7 @@ export class ProcessFdTable {
       this.entries.delete(entry.fd);
       entry.ofd.unbindSlotTable(this);
       this.dirtySlots?.add(entry.fd);
-      this.slotTable?.clearSlot(entry.fd);
+      this.clearSlotCell(entry.fd);
     }
     for (const entry of detached) this.cancelWaitersForEntry(entry);
     for (const entry of detached) this.reclaimEntry(entry);
@@ -1397,7 +1578,7 @@ export class ProcessFdTable {
     this.entries.delete(fd);
     entry.ofd.unbindSlotTable(this);
     this.dirtySlots?.add(fd);
-    this.slotTable?.clearSlot(fd);
+    this.clearSlotCell(fd);
     this.reclaimEntry(entry);
   }
 
@@ -1490,8 +1671,18 @@ export class ProcessFdTable {
     }
   }
 
+  /** Whether `fd` has a cell in the shared slot table (runtime-band slots never do). */
+  private hasSlotCell(fd: number): boolean {
+    return this._slotTable !== undefined && fd < this._slotTable.capacity;
+  }
+
+  private clearSlotCell(fd: number): void {
+    const table = this._slotTable;
+    if (table !== undefined && fd < table.capacity) table.clearSlot(fd);
+  }
+
   private syncSlot(entry: ProcessFdEntry): void {
-    if (!this.slotTable) return;
+    if (!this.slotTable || !this.hasSlotCell(entry.fd)) return;
     this.dirtySlots?.add(entry.fd);
     const meta = slotMetaForResource(entry.ofd.resource);
     this.slotTable.writeSlot(entry.fd, {
@@ -1507,15 +1698,16 @@ export class ProcessFdTable {
     });
   }
 
+  private isTaken(fd: number): boolean {
+    return this.entries.has(fd) || this.reserved.has(fd) || this.lifetimeReserved.has(fd);
+  }
+
   private findFreeFd(minFd: number): number {
     if (!Number.isInteger(minFd) || minFd < 0 || minFd >= this.maxFds) {
       throw new VfsErrnoError(Errno.EINVAL, `Invalid minimum descriptor ${minFd}`);
     }
-    if (this.entries.size + this.reserved.size >= this.maxFds) {
-      throw new VfsErrnoError(Errno.EMFILE, "Process file descriptor limit reached");
-    }
     let fd = minFd;
-    while (fd < this.maxFds && (this.entries.has(fd) || this.reserved.has(fd))) {
+    while (fd < this.maxFds && this.isTaken(fd)) {
       fd++;
     }
     if (fd >= this.maxFds) {
@@ -1552,7 +1744,11 @@ export class ProcessFdTable {
   /** Release task POSIX locks now and drop the slot's description reference outside the request. */
   private reclaimEntry(entry: ProcessFdEntry): void {
     this.releasePosixLocksForEntry(entry);
-    const reclaim = entry.ofd.drop().then(
+    this.trackReclaim(entry.ofd.drop());
+  }
+
+  private trackReclaim(drop: Promise<void>): void {
+    const reclaim = drop.then(
       () => {
         this.reclaiming.delete(reclaim);
       },

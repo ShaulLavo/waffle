@@ -1,3 +1,4 @@
+import { slotTargets } from "../../core/fd-numbering.js";
 import { EIO } from "../../core/control/errno.ts";
 import type { CallerContext } from "../../vfs/types.js";
 import type {
@@ -341,6 +342,10 @@ export async function runStagePhase(
       cwdStaged,
       host.kernel,
       prepared.stageActions,
+      undefined,
+      undefined,
+      // A fork child keeps every descriptor; a spawn only the ones it names.
+      forkChild === undefined ? stageHeldFds(prepared) : undefined,
     );
   } else if (prepared.kernelFds.length) {
     out.cloned = await cloneKernelFds(image, prepared, host.kernel);
@@ -435,6 +440,35 @@ export async function serveSpawn(
   return committed.transport.pid;
 }
 
+/**
+ * The parent fds a spawn's staged child starts from: the kernel descriptions it exports and every
+ * fd its file actions name. The rest of the parent's table never reaches the child.
+ */
+function stageHeldFds(prepared: PreparedSpawn): number[] {
+  const held = new Set<number>(prepared.kernelFds);
+  for (const action of prepared.stageActions ?? []) {
+    for (const fd of stageActionFds(action)) held.add(fd);
+  }
+  return Array.from(held);
+}
+
+/** The parent fds one staged file action reads. */
+function stageActionFds(action: StageFileAction): readonly number[] {
+  switch (action.kind) {
+    case StageActionKind.CLOSE:
+      return [action.fd];
+    case StageActionKind.DUP2:
+      return [action.oldFd];
+    case StageActionKind.FCHDIR:
+      return action.rootFd === undefined ? [action.fd] : [action.fd, action.rootFd];
+    case StageActionKind.OPEN:
+    case StageActionKind.CHDIR:
+      return action.rootFd === undefined ? [] : [action.rootFd];
+    default:
+      return [];
+  }
+}
+
 function stageKernelContext(
   image: OwnerImage,
   prepared: PreparedSpawn,
@@ -444,6 +478,7 @@ function stageKernelContext(
   actions: readonly StageFileAction[] | undefined,
   sourceFds?: readonly number[],
   guestFds?: readonly StageGuestFdSpec[],
+  heldFds?: readonly number[],
 ): Promise<StageContextResult> {
   if (!kernel) throw fail(ProcessErrno.BADF, "runtime has no filesystem kernel");
   const expectedGrants: StageExpectedGrant[] = [];
@@ -462,6 +497,7 @@ function stageKernelContext(
     actions,
     preopens: prepared.stagePreopens,
     ...(sourceFds !== undefined ? { sourceFds } : {}),
+    ...(heldFds !== undefined ? { heldFds } : {}),
     ...(guestFds !== undefined ? { guestFds } : {}),
     ...(image.root.machineId !== undefined ? { hasMachineId: true } : {}),
     includeCwd,
@@ -480,6 +516,7 @@ function cloneKernelFds(
     prepared.vfsPid,
     prepared.kernelFds,
     prepared.kernelIncarnations,
+    slotTargets(prepared.bindings, prepared.kernelResources),
   );
 }
 

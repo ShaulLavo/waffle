@@ -10,6 +10,7 @@ import {
 } from "../core/descriptors.js";
 import { requireBootstrapClaim } from "../core/control/bootstrap-claim.ts";
 import { FDFLAG_APPEND, FDFLAG_NONBLOCK } from "../core/fd-flags.js";
+import { FIRST_PREOPEN_FD } from "../core/fd-numbering.js";
 import { shareDirectoryOfd } from "../core/open-file.js";
 import { VfsRuntimeClient, type VfsIdentity } from "../vfs/runtime-bridge.js";
 import { directoryState } from "./directory.js";
@@ -18,6 +19,7 @@ import {
   isInstance,
   isSharedArrayBuffer,
   MapConstructor,
+  mapForEach,
   mapGet,
   mapSet,
   SetConstructor,
@@ -221,7 +223,7 @@ function importedResource(
 }
 
 /** Validate every child binding before importing or replacing a descriptor. */
-function validateWorkerBindings(transport: WorkerProcessTransport): void {
+function validateWorkerBindings(transport: WorkerProcessTransport, highest: number): void {
   requireBootstrapClaim(transport);
   const targets = new SetConstructor<number>();
   for (let index = 0; index < transport.bindings.length; index++) {
@@ -234,6 +236,11 @@ function validateWorkerBindings(transport: WorkerProcessTransport): void {
     ) {
       throw new ProcessError(ProcessErrno.INVAL, "invalid descriptor binding");
     }
+    if (binding.fd > highest)
+      throw new ProcessError(
+        ProcessErrno.BADF,
+        `descriptor binding ${binding.fd} is above the per-process limit`,
+      );
     setAdd(targets, binding.fd);
     if (binding.preopen !== undefined && typeof binding.preopen !== "string")
       throw new ProcessError(ProcessErrno.INVAL, "invalid transferred preopen name");
@@ -253,7 +260,7 @@ export function installWorkerBindings(
   descriptors: DescriptorTable,
   codec: WorkerDescriptorCodec,
 ): void {
-  validateWorkerBindings(transport);
+  validateWorkerBindings(transport, descriptors.highestDescriptor);
   const imported = new MapConstructor<
     number,
     { description: OpenDescription; resource: Resource }
@@ -291,21 +298,24 @@ export function installWorkerBindings(
         source = { description, resource: description.resource };
         mapSet(imported, binding.reference, source);
       }
+      // Checked before any descriptor changes: a kernel placement replaces the slot it lands on.
+      if (binding.preopen !== undefined && source.resource.kind !== NodeKinds.DIRECTORY)
+        throw new ProcessError(ProcessErrno.INVAL, "preopen binding requires a directory");
     }
 
+    vacateTargetedSources(transport, imported, descriptors);
     // Hold replaced bindings (descriptions and kernel handles) until the transaction commits.
     // This keeps rollback safe even when an inherited fd replaces an owned duplicate or preopen.
     for (let index = 0; index < transport.bindings.length; index++) {
       const binding = transport.bindings[index]!;
-      const entry = descriptors.get(binding.fd);
+      // A peek, not a lookup: the kernel slot a spawn staged at `binding.fd` is the one installed.
+      const entry = descriptors.peek(binding.fd);
       mapSet(previous, binding.fd, entry);
       if (entry) arrayAppend(held, descriptors.holdBinding(entry));
     }
     for (let index = 0; index < transport.bindings.length; index++) {
       const binding = transport.bindings[index]!;
       const source = mapGet(imported, binding.reference)!;
-      if (binding.preopen !== undefined && source.resource.kind !== NodeKinds.DIRECTORY)
-        throw new ProcessError(ProcessErrno.INVAL, "preopen binding requires a directory");
       const target: Descriptor = {
         ...source,
         rightsBase: binding.rightsBase,
@@ -330,6 +340,29 @@ export function installWorkerBindings(
   if (failed) throw failure;
   if (cleanupErrors.length)
     throw new AggregateError(cleanupErrors, "inherited descriptor cleanup failed");
+  settlePlacedPreopens(descriptors, installed);
+}
+
+/**
+ * A staged spawn clones each kernel slot at the parent's number, and the bindings above move it to
+ * its own number, freeing the parent's. libc discovers preopens upward from fd 3 and stops at the
+ * first number that is not open, so each preopen the runtime placed, never one a binding installed,
+ * moves down into the lowest free number below it.
+ */
+function settlePlacedPreopens(descriptors: DescriptorTable, installed: readonly number[]): void {
+  const bound = new SetConstructor<number>(installed);
+  const placed: number[] = [];
+  descriptors.forEach((entry, fd) => {
+    if (entry.preopen !== undefined && !setHas(bound, fd)) arrayAppend(placed, fd);
+  });
+  placed.sort((a, b) => a - b);
+  let free = FIRST_PREOPEN_FD;
+  for (let index = 0; index < placed.length; index++) {
+    const fd = placed[index]!;
+    while (free < fd && descriptors.occupied(free)) free++;
+    if (free < fd && !descriptors.moveTo(fd, free)) return;
+    free++;
+  }
 }
 
 function rollbackInstalledBindings(
@@ -343,4 +376,31 @@ function rollbackInstalledBindings(
     const entry = mapGet(previous, fd);
     cleanup(entry ? () => descriptors.restore(fd, entry) : () => void descriptors.close(fd));
   }
+}
+
+/**
+ * Park every imported source whose kernel slot sits on a number another binding takes, before
+ * any placement: a staged slot then never stands where an earlier binding lands.
+ */
+function vacateTargetedSources(
+  transport: WorkerProcessTransport,
+  imported: ReadonlyMap<number, { description: OpenDescription; resource: Resource }>,
+  descriptors: DescriptorTable,
+): void {
+  const taken = new SetConstructor<number>();
+  const own = new MapConstructor<number, Set<number>>();
+  for (let index = 0; index < transport.bindings.length; index++) {
+    const binding = transport.bindings[index]!;
+    setAdd(taken, binding.fd);
+    let fds = mapGet(own, binding.reference);
+    if (!fds) mapSet(own, binding.reference, (fds = new SetConstructor<number>()));
+    setAdd(fds, binding.fd);
+  }
+  mapForEach(imported, (source, reference) => {
+    const ownFds = mapGet(own, reference)!;
+    descriptors.vacateSlot(
+      { ...source, rightsBase: 0n, rightsInheriting: 0n },
+      (kernelFd) => setHas(taken, kernelFd) && !setHas(ownFds, kernelFd),
+    );
+  });
 }

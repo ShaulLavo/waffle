@@ -899,13 +899,20 @@ export class VfsKernelDispatcher {
         return this.handleClose(state, req);
       case VfsOpcode.DUP:
         return this.handleDup(state, req);
+      // I/O binds its slot at entry, as `fdget` does: a sibling that closes and reuses the number
+      // while the operation runs leaves it on the file it started with.
       case VfsOpcode.READ:
       case VfsOpcode.PREAD:
-        return this.handleRead(state, req, signal);
+        return this.handleRead(state, req, signal, this.requireIoEntry(state, req, FD_RIGHT_READ));
       case VfsOpcode.WRITE:
       case VfsOpcode.PWRITE:
       case VfsOpcode.APPEND_FD:
-        return this.handleWrite(state, req, signal);
+        return this.handleWrite(
+          state,
+          req,
+          signal,
+          this.requireIoEntry(state, req, FD_RIGHT_WRITE),
+        );
       case VfsOpcode.SEEK:
         return this.handleSeek(state, req);
       case VfsOpcode.FTRUNCATE:
@@ -1001,8 +1008,8 @@ export class VfsKernelDispatcher {
     const hasAttenuate = (req.flags & 2) !== 0;
     const expectedSrcIncarnation = req.arg1 !== 0n ? Number(req.arg1) : undefined;
     const attenuateWasiBase = hasAttenuate ? req.arg2 : undefined;
-    const newFd = proc.fds.dup(Number(req.arg0), {
-      minFd: 0,
+    const newFd = proc.fds.dup(Number(BigInt.asUintN(32, req.arg0)), {
+      minFd: Number(BigInt.asUintN(32, req.arg0 >> 32n)),
       cloexec,
       expectedSrcIncarnation,
       attenuateWasiBase,
@@ -1023,8 +1030,8 @@ export class VfsKernelDispatcher {
     state: AttachedLaneState,
     req: RequestSnapshot,
     signal: AbortSignal,
+    entry: ProcessFdEntry,
   ): Promise<void> {
-    const entry = this.requireFdEntry(state.pid, Number(req.arg0), FD_RIGHT_READ);
     const totalRequested = Number(req.arg2);
     if (!Number.isSafeInteger(totalRequested) || totalRequested < 0) {
       throw new VfsErrnoError(Errno.EINVAL, "Invalid read byte count");
@@ -1150,8 +1157,8 @@ export class VfsKernelDispatcher {
     state: AttachedLaneState,
     req: RequestSnapshot,
     signal: AbortSignal,
+    entry: ProcessFdEntry,
   ): Promise<void> {
-    const entry = this.requireFdEntry(state.pid, Number(req.arg0), FD_RIGHT_WRITE);
     const totalExpected = Number(req.arg2);
     if (!Number.isSafeInteger(totalExpected) || totalExpected < 0) {
       throw new VfsErrnoError(Errno.EINVAL, "Invalid write byte count");
@@ -1602,6 +1609,15 @@ export class VfsKernelDispatcher {
   private getProcessCaller(pid: number, expectedGeneration: bigint): CallerContext {
     const proc = this.processTable.requireProcess(pid, expectedGeneration);
     return cloneCaller(proc.caller);
+  }
+
+  /** The slot an I/O request names (`arg0`), checked for `right`. */
+  private requireIoEntry(
+    state: AttachedLaneState,
+    req: RequestSnapshot,
+    right: bigint,
+  ): ProcessFdEntry {
+    return this.requireFdEntry(state.pid, Number(req.arg0), right);
   }
 
   private requireFdEntry(pid: number, fd: number, requiredRight?: bigint): ProcessFdEntry {

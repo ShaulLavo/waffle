@@ -106,6 +106,8 @@ export interface LaneStageContextOptions {
   readonly actions?: readonly StageFileAction[];
   readonly preopens?: readonly StagePreopenSpec[];
   readonly sourceFds?: readonly number[];
+  /** Clone only these parent fds, each one the parent holds (`StageContextFlagBit.HELD_FDS`). */
+  readonly heldFds?: readonly number[];
   readonly guestFds?: readonly StageGuestFdSpec[];
   readonly hasMachineId?: boolean;
   readonly includeCwd?: boolean;
@@ -184,20 +186,10 @@ export class LaneKernel {
     childPid: number,
     fds: readonly number[],
     expectedIncarnations?: readonly number[],
+    targets?: readonly number[],
   ): Promise<number[]> {
     return this.turn(async () => {
-      const hasIncarnations =
-        expectedIncarnations !== undefined && expectedIncarnations.some((inc) => inc !== 0);
-      let wireWords: readonly number[] = fds;
-      let flags = 0;
-      if (hasIncarnations) {
-        flags = SpawnFdsFlagBit.WITH_INCARNATIONS;
-        const interleaved: number[] = [];
-        for (let i = 0; i < fds.length; i++) {
-          interleaved.push(fds[i]!, (expectedIncarnations[i] ?? 0) | 0);
-        }
-        wireWords = interleaved;
-      }
+      const { flags, wireWords } = encodeSpawnFds(fds, expectedIncarnations, targets);
       const reply = await this.call(AuthorityOpcode.SPAWN_FDS, {
         flags,
         arg0: BigInt(parentPid),
@@ -216,13 +208,15 @@ export class LaneKernel {
   stageContext(options: LaneStageContextOptions): Promise<StageContextResult> {
     return this.turn(async () => {
       const byContextKey = options.parentContextKey !== undefined;
-      const hasSelectedFds = options.sourceFds !== undefined;
+      const selectedFds = options.sourceFds ?? options.heldFds;
+      const hasSelectedFds = selectedFds !== undefined;
       const hasGuestFds = options.guestFds !== undefined;
       let flags = 0;
       if (options.sameTask) flags |= StageContextFlagBit.SAME_TASK;
       if (options.dropCloexec !== false) flags |= StageContextFlagBit.DROP_CLOEXEC;
       if (byContextKey) flags |= StageContextFlagBit.BY_CONTEXT_KEY;
       if (hasSelectedFds) flags |= StageContextFlagBit.SELECTED_FDS;
+      if (options.heldFds !== undefined) flags |= StageContextFlagBit.HELD_FDS;
       if (options.hasMachineId) flags |= StageContextFlagBit.HAS_MACHINE_ID;
       if (hasGuestFds) flags |= StageContextFlagBit.HAS_GUEST_FDS;
       if (options.includeCwd !== false) flags |= StageContextFlagBit.INCLUDE_CWD;
@@ -243,7 +237,7 @@ export class LaneKernel {
       ) {
         const scratch = new Uint8ArrayConstructor(LANE_PAYLOAD_BYTES);
         const written = encodeStageContextPayload(actions, preopens, scratch, {
-          ...(hasSelectedFds ? { sourceFds: options.sourceFds } : {}),
+          ...(hasSelectedFds ? { sourceFds: selectedFds } : {}),
           ...(hasGuestFds ? { guestFds: options.guestFds } : {}),
           ...(expectedGrants.length > 0 ? { expectedGrants } : {}),
         });
@@ -543,4 +537,25 @@ function writeFrame(
 /** ESRCH maps to SRCH: a source record that is gone means the spawning process is gone. */
 function kernelError(errno: number, message: string): ProcessError {
   return new ProcessError(posixToWasiErrno(errno), message);
+}
+
+/** `SPAWN_FDS` words: each fd, then its expected incarnation and child target when carried. */
+function encodeSpawnFds(
+  fds: readonly number[],
+  expectedIncarnations: readonly number[] | undefined,
+  targets: readonly number[] | undefined,
+): { readonly flags: number; readonly wireWords: readonly number[] } {
+  const withIncarnations =
+    expectedIncarnations !== undefined && expectedIncarnations.some((inc) => inc !== 0);
+  if (!withIncarnations && targets === undefined) return { flags: 0, wireWords: fds };
+  let flags = 0;
+  if (withIncarnations) flags |= SpawnFdsFlagBit.WITH_INCARNATIONS;
+  if (targets !== undefined) flags |= SpawnFdsFlagBit.WITH_TARGETS;
+  const wireWords = fds.flatMap((fd, index) => {
+    const words = [fd];
+    if (withIncarnations) words.push((expectedIncarnations[index] ?? 0) | 0);
+    if (targets !== undefined) words.push(targets[index]!);
+    return words;
+  });
+  return { flags, wireWords };
 }

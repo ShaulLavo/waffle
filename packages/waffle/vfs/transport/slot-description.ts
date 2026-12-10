@@ -5,8 +5,22 @@ import type { SlotGrant } from "../kernel/grant.js";
 import type { GenerationStep, SlotDescription } from "../kernel/ofd.js";
 import type { SlotKindValue } from "../kernel/slot-table.js";
 import type { VfsGuestClient } from "./guest-client.js";
-import { encodeDupFlags, type GuestDupOptions } from "./guest-client-encoding.js";
-import { EndpointInstallFlag, NarrowGrantFlag, OpenFlagBit, VfsOpcode } from "./lane-layout.js";
+import { encodeBytePath } from "../bytes.js";
+import type { BytePath } from "../types.js";
+import {
+  encodeDupFlags,
+  encodeDupSource,
+  encodeOpenFlags,
+  type GuestDupOptions,
+  type GuestOpenOptions,
+} from "./guest-client-encoding.js";
+import {
+  Dup2Flag,
+  EndpointInstallFlag,
+  NarrowGrantFlag,
+  OpenFlagBit,
+  VfsOpcode,
+} from "./lane-layout.js";
 
 /**
  * Fixed head of a slot description, the payload of `DESCRIBE_SLOT`, `NARROW_GRANT`, `DUP` and
@@ -31,6 +45,8 @@ const DescriptionFlag = {
   PREOPEN: 2,
   RELAY: 4,
   DATAGRAM: 8,
+  DIRECTORY: 16,
+  APPEND: 32,
 } as const;
 
 /**
@@ -61,6 +77,8 @@ export function encodeSlotDescription(description: SlotDescription, dst: Uint8Ar
   if (name) flags |= DescriptionFlag.PREOPEN;
   if (description.relay) flags |= DescriptionFlag.RELAY;
   if (description.datagram) flags |= DescriptionFlag.DATAGRAM;
+  if (description.directory) flags |= DescriptionFlag.DIRECTORY;
+  if (description.append) flags |= DescriptionFlag.APPEND;
   view.setUint32(DescriptionLayout.FLAGS, flags, true);
   view.setUint32(DescriptionLayout.ACCESS, description.access, true);
   view.setInt32(DescriptionLayout.GENERATION, description.generation, true);
@@ -95,6 +113,8 @@ function decodeSlotDescription(fd: number, payload: Uint8Array): SlotDescription
     access: view.getUint32(DescriptionLayout.ACCESS, true),
     grant,
     relay: (flags & DescriptionFlag.RELAY) !== 0,
+    directory: (flags & DescriptionFlag.DIRECTORY) !== 0,
+    append: (flags & DescriptionFlag.APPEND) !== 0,
   };
 }
 
@@ -238,11 +258,98 @@ export function dupSlot(
   const reply = client.invokeSync(
     VfsOpcode.DUP,
     encodeDupFlags(options),
-    BigInt(fd),
+    encodeDupSource(fd, options),
     BigInt(options.expectedSrcIncarnation ?? 0),
     options.attenuateWasiBase ?? 0n,
   );
   return decodeSlotReply(Number(reply.res), reply);
+}
+
+/** A slot the runtime opened in its band, and the incarnation its close must name. */
+export interface RuntimeSlot {
+  readonly fd: number;
+  readonly slotIncarnation: number;
+}
+
+/**
+ * Open `path` into the runtime band (`OpenFlagBit.RUNTIME`). A band slot has no shared slot-table
+ * cell, so the reply's description is where the runtime learns the incarnation that keeps its
+ * later close from reaching another slot at the same number.
+ */
+export function openRuntimeSlot(
+  client: VfsGuestClient,
+  path: BytePath,
+  options: GuestOpenOptions,
+): RuntimeSlot {
+  const reply = client.invokeSync(
+    VfsOpcode.OPENAT,
+    encodeOpenFlags({ ...options, runtime: true }) | OpenFlagBit.ROOTED,
+    -1n,
+    BigInt((options.mode ?? 0o666) & 0o7777),
+    0n,
+    encodeBytePath(path),
+  );
+  const fd = Number(reply.res);
+  return { fd, slotIncarnation: decodeSlotReply(fd, reply).slotIncarnation };
+}
+
+/** How `DUP2` places a duplicate. */
+export interface Dup2SlotOptions {
+  readonly cloexec?: boolean;
+  /** Close the source slot in the same kernel turn. */
+  readonly move?: boolean;
+  readonly expectedSrcIncarnation?: number;
+  readonly expectedDestIncarnation?: number;
+}
+
+/**
+ * Replace slot `newFd` with a duplicate of slot `oldFd` (or move it there) and return the new
+ * slot's exact description, which the kernel's reply carries.
+ */
+export function dup2Slot(
+  client: VfsGuestClient,
+  oldFd: number,
+  newFd: number,
+  options: Dup2SlotOptions,
+): SlotDescription {
+  let flags = options.cloexec ? OpenFlagBit.CLOEXEC : 0;
+  if (options.move) flags |= Dup2Flag.MOVE;
+  const reply = client.invokeSync(
+    VfsOpcode.DUP2,
+    flags,
+    BigInt(oldFd),
+    BigInt(newFd),
+    (BigInt((options.expectedSrcIncarnation ?? 0) >>> 0) << 32n) |
+      BigInt((options.expectedDestIncarnation ?? 0) >>> 0),
+  );
+  return decodeSlotReply(newFd, reply);
+}
+
+/**
+ * Move slot `fd` (still at `expectedIncarnation`, `0`: any) into the runtime band, freeing its
+ * number, and return the parked slot's description.
+ */
+export function parkSlot(
+  client: VfsGuestClient,
+  fd: number,
+  expectedIncarnation: number,
+): SlotDescription {
+  const reply = client.invokeSync(
+    VfsOpcode.DUP2,
+    Dup2Flag.PARK,
+    BigInt(fd),
+    0n,
+    BigInt(expectedIncarnation >>> 0) << 32n,
+  );
+  return decodeSlotReply(Number(reply.res), reply);
+}
+
+/** Reserve fd `fd` in the lane's process for its lifetime, so the kernel never allocates it. */
+export function reserveSlot(client: VfsGuestClient, fd: number): void {
+  const reply = client.invokeSync(VfsOpcode.RESERVE_FD, 0, BigInt(fd), 0n, 0n);
+  if (reply.errno !== 0) {
+    throw new VfsErrnoError(reply.errno as ErrnoCode, `Reserving fd ${fd} failed`);
+  }
 }
 
 /** What a lane asks `INSTALL_ENDPOINT` to install. */
@@ -252,9 +359,11 @@ export interface EndpointInstallRequest {
   readonly secondary: boolean;
   readonly cloexec: boolean;
   readonly grant: WasiGrantRequest;
+  /** Install at this fd, replacing any slot there, instead of the lowest free one. */
+  readonly targetFd?: number;
 }
 
-/** Install a pipe-end, terminal or device slot at the lowest free fd and describe it. */
+/** Install a pipe-end, terminal or device slot and describe it. */
 export function installEndpointSlot(
   client: VfsGuestClient,
   request: EndpointInstallRequest,
@@ -262,10 +371,15 @@ export function installEndpointSlot(
   let flags = request.kind & EndpointInstallFlag.KIND_MASK;
   if (request.cloexec) flags |= EndpointInstallFlag.CLOEXEC;
   if (request.secondary) flags |= EndpointInstallFlag.SECONDARY;
+  let arg0 = BigInt(request.endpointId >>> 0);
+  if (request.targetFd !== undefined) {
+    flags |= EndpointInstallFlag.EXACT_FD;
+    arg0 |= BigInt(request.targetFd >>> 0) << 32n;
+  }
   const reply = client.invokeSync(
     VfsOpcode.INSTALL_ENDPOINT,
     flags,
-    BigInt(request.endpointId >>> 0),
+    arg0,
     BigInt.asUintN(64, request.grant.base),
     BigInt.asUintN(64, request.grant.inheriting),
   );
@@ -357,7 +471,10 @@ export function decodeSlotReply(
   reply: { readonly errno: number; readonly res: bigint; readonly payload: Uint8Array },
 ): SlotDescription {
   if (reply.errno !== 0) {
-    throw new VfsErrnoError(reply.errno as ErrnoCode, `Slot ${fd} grant request failed`);
+    throw new VfsErrnoError(
+      reply.errno as ErrnoCode,
+      `Slot ${fd} grant request failed (${reply.errno})`,
+    );
   }
   return decodeSlotDescription(fd, reply.payload);
 }

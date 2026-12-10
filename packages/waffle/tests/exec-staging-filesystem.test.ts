@@ -183,8 +183,8 @@ async function fixture(
       reap: (identity) => fs.reap(identity),
       quiesce: (identity) => fs.quiesce(identity),
       releaseLanes: (identity, unmapped) => fs.releaseLanes(identity, unmapped),
-      stageSuccessor: (source, keptFds, cwd, keptIncarnations, park) =>
-        fs.stageSuccessor(source, keptFds, cwd, keptIncarnations, park),
+      stageSuccessor: (source, keptFds, cwd, keptIncarnations, park, targets) =>
+        fs.stageSuccessor(source, keptFds, cwd, keptIncarnations, park, targets),
       initProcessCwd: (identity, cwd) => fs.initProcessCwd(identity, cwd),
       attachSpawned: (template, child, park) => fs.attachSpawned(template, child, park),
       exitSpawned: (pid) => fs.exitSpawned(pid),

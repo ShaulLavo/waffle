@@ -116,7 +116,7 @@ describe("descriptor-scoped caches", () => {
     fs.mkdirp("/c");
     fs.writeFile("/c/f", "x");
     const root = fs.preopen("/");
-    const statCache = (fs as unknown as { statCache: { size: number } }).statCache;
+    const statCache = (fs as unknown as { lookups: { stat: { size: number } } }).lookups.stat;
     const before = statCache.size;
     const c = openDirectory(fs, root, "c");
     exists(fs, c, "f");

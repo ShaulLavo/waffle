@@ -1,0 +1,346 @@
+import type {
+  AdoptedSlot,
+  DescriptorControl,
+  FileHandle,
+  FileStat,
+  KernelBinding,
+  SlotCacheSnapshot,
+  SlotGrantView,
+} from "../../core/filesystem.js";
+import { EBADF } from "../../core/control/errno.js";
+import { NodeKinds } from "../../core/node-kinds.js";
+import { SLOT_CLOSED } from "../../core/slot-closed.js";
+import { SlotKind } from "../../core/slot-kind.js";
+import { Errno, VfsErrnoError } from "../errno.js";
+import { FD_FLAG_CLOEXEC, type GenerationStep, type SlotDescription } from "../kernel/ofd.js";
+import type { SharedSlotSnapshot, SlotKindValue } from "../kernel/slot-table.js";
+import type { GrantRequirement } from "../transport/grant-requirements.js";
+import type { VfsGuestClient } from "../transport/guest-client.js";
+import { laneCanBlock } from "../transport/guest-client-encoding.js";
+import { FcntlFdCmd } from "../transport/lane-layout.js";
+import {
+  describeSlot,
+  dup2Slot,
+  dupSlot,
+  installEndpointSlot,
+  installPipeSlots,
+  narrowSlotGrant,
+  parkSlot,
+  reserveSlot,
+  unpackGenerationStep,
+} from "../transport/slot-description.js";
+import { posixToWasiErrno } from "./errno-map.js";
+
+/** Node kind of an endpoint slot's handle; its stream serves I/O and stat, never this adapter. */
+const ENDPOINT_NODE_KIND = NodeKinds.FILE;
+
+function toSlotCacheSnapshot(snapshot: SharedSlotSnapshot): SlotCacheSnapshot {
+  return {
+    generation: snapshot.generation,
+    descId: snapshot.descId,
+    slotIncarnation: snapshot.slotIncarnation,
+    slotKind: snapshot.kind,
+    endpointId: snapshot.endpointId,
+    cloexec: snapshot.cloexec,
+    nonBlock: snapshot.nonBlock,
+    datagram: snapshot.datagram,
+    access: snapshot.access,
+  };
+}
+
+function toGrantView(description: SlotDescription): SlotGrantView {
+  return {
+    generation: description.generation,
+    descId: description.descId,
+    slotIncarnation: description.slotIncarnation,
+    cloexec: description.cloexec,
+    datagram: description.datagram,
+    access: description.access,
+    rightsBase: description.grant.base,
+    rightsInheriting: description.grant.inheriting,
+    ...(description.grant.preopen === undefined ? {} : { preopen: description.grant.preopen }),
+  };
+}
+
+/** A kernel slot call's result, or its failure as a negative WASI errno. */
+function slotCall<T>(call: () => T): T | number {
+  try {
+    return call();
+  } catch (err) {
+    if (err instanceof VfsErrnoError) return -posixToWasiErrno(err.errno);
+    throw err;
+  }
+}
+
+/** The adapter node kind a described slot's handle takes. */
+function describedNodeKind(description: SlotDescription): FileStat["kind"] {
+  if (description.kind === SlotKind.SOCKET) return NodeKinds.SOCKET;
+  if (description.kind !== SlotKind.VFS) return ENDPOINT_NODE_KIND;
+  return description.directory ? NodeKinds.DIRECTORY : NodeKinds.FILE;
+}
+
+interface OpenHandleInfo {
+  readonly fd: number;
+  readonly nodeKind: FileStat["kind"];
+  readonly refCount: number;
+  readonly slotIncarnation: number | undefined;
+  readonly description?: SlotDescription | undefined;
+  readonly flagStep?: GenerationStep | undefined;
+}
+
+/** The adapter's handle records, as the descriptor control reads and changes them. */
+export interface VfsDescriptorControlHost {
+  inspectOpenHandle(handle: FileHandle): OpenHandleInfo | undefined;
+  noteFlagStep(handle: FileHandle, step: GenerationStep): void;
+  retainOpenHandle(handle: FileHandle): void;
+  releaseOpenHandle(handle: FileHandle): void;
+  releaseOpenHandles(handles: readonly FileHandle[]): void;
+  discardOpenHandle(handle: FileHandle): void;
+  /** Mark where a Phase 1 fork child's records start. */
+  enterForkChild(): void;
+  /** Forget every record since the innermost fork child's mark, without closing its slot. */
+  exitForkChild(): void;
+  /** A fresh record for kernel fd `fd`, which `description` describes when given. */
+  adoptDuplicatedFd(
+    fd: number,
+    nodeKind: FileStat["kind"],
+    description?: SlotDescription,
+  ): FileHandle;
+  /** Re-point `handle`'s record at kernel fd `fd`, which `description` describes. */
+  moveOpenHandle(handle: FileHandle, fd: number, description: SlotDescription): void;
+}
+
+function liveSnapshot(
+  client: VfsGuestClient,
+  fd: number,
+  expectedIncarnation?: number,
+): SlotCacheSnapshot | undefined {
+  const status = client.readSlotStatus(fd);
+  if (status === undefined || status === SLOT_CLOSED) return undefined;
+  if (
+    expectedIncarnation !== undefined &&
+    expectedIncarnation !== 0 &&
+    status.slotIncarnation !== expectedIncarnation
+  ) {
+    return undefined;
+  }
+  return toSlotCacheSnapshot(status);
+}
+
+export function createVfsDescriptorControl(
+  client: VfsGuestClient,
+  host: VfsDescriptorControlHost,
+): DescriptorControl {
+  const bindingFor = (
+    handle: FileHandle,
+    fd: number,
+    expectedIncarnation?: number,
+    description?: SlotDescription,
+  ): KernelBinding => ({
+    handle,
+    kernelFd: fd,
+    snapshot: liveSnapshot(client, fd, expectedIncarnation ?? description?.slotIncarnation),
+    ...(description === undefined ? {} : { grant: toGrantView(description) }),
+  });
+  const described = (description: SlotDescription, nodeKind: FileStat["kind"]): KernelBinding =>
+    bindingFor(
+      host.adoptDuplicatedFd(description.fd, nodeKind, description),
+      description.fd,
+      undefined,
+      description,
+    );
+  return {
+    inspectHandle: (handle) => {
+      const info = host.inspectOpenHandle(handle);
+      return info ? bindingFor(handle, info.fd, info.slotIncarnation, info.description) : undefined;
+    },
+    withGrantRights: (checks, run) => {
+      let requirements: readonly GrantRequirement[] = [];
+      for (let i = 0; i < checks.length; i++) {
+        const { handle, right, anyOf } = checks[i]!;
+        const info = host.inspectOpenHandle(handle);
+        if (!info) continue;
+        const incarnation = info.slotIncarnation ?? 0;
+        requirements = requirements.concat({
+          fd: info.fd,
+          incarnation,
+          right,
+          anyOf: anyOf === true,
+        });
+      }
+      return requirements.length === 0 ? run() : client.withGrantRights(requirements, run);
+    },
+    retainHandle: (handle) => host.retainOpenHandle(handle),
+    releaseHandle: (handle) => host.releaseOpenHandle(handle),
+    releaseHandles: (handles) => host.releaseOpenHandles(handles),
+    dupHandle: (srcHandle, cloexec, options) => {
+      const src = host.inspectOpenHandle(srcHandle);
+      if (!src) return -EBADF;
+      return slotCall(() => {
+        const description = dupSlot(client, src.fd, {
+          cloexec,
+          expectedSrcIncarnation: options?.expectedSrcIncarnation ?? src.slotIncarnation,
+          attenuateWasiBase: options?.attenuateWasiRights,
+          minFd: options?.minFd,
+        });
+        return described(description, src.nodeKind);
+      });
+    },
+    placeHandle: (srcHandle, target, options) => {
+      const src = host.inspectOpenHandle(srcHandle);
+      if (!src) return -EBADF;
+      return slotCall(() => {
+        const description = dup2Slot(client, src.fd, target, {
+          cloexec: options.cloexec,
+          move: options.move,
+          expectedSrcIncarnation: src.slotIncarnation,
+        });
+        // The replaced slot is gone: forget its record before a record names the new one.
+        if (options.replaced !== undefined) host.discardOpenHandle(options.replaced);
+        if (!options.move) return described(description, src.nodeKind);
+        host.moveOpenHandle(srcHandle, target, description);
+        return bindingFor(srcHandle, target, undefined, description);
+      });
+    },
+    installEndpoint: (endpoint, grant, cloexec, targetFd) =>
+      slotCall(() =>
+        described(
+          installEndpointSlot(client, {
+            kind: endpoint.slotKind as SlotKindValue,
+            endpointId: endpoint.endpointId,
+            secondary: endpoint.secondary,
+            cloexec,
+            grant,
+            ...(targetFd === undefined ? {} : { targetFd }),
+          }),
+          ENDPOINT_NODE_KIND,
+        ),
+      ),
+    installPipe: (readBase, writeBase, cloexec) =>
+      slotCall(() => {
+        const ends = installPipeSlots(client, readBase, writeBase, cloexec);
+        return [
+          described(ends[0], ENDPOINT_NODE_KIND),
+          described(ends[1], ENDPOINT_NODE_KIND),
+        ] as const;
+      }),
+    slotOccupied: (fd) => {
+      let status = client.readSlotStatus(fd);
+      // Before the owner acknowledges the lane's attach its slot table reads nothing: wait for the
+      // acknowledgement, as any request would, and read again.
+      if (status === undefined && client.awaitingAttach() && client.settleAttachSync()) {
+        status = client.readSlotStatus(fd);
+      }
+      return status !== undefined && status !== SLOT_CLOSED;
+    },
+    adoptSlot: (fd) =>
+      slotCall((): AdoptedSlot => {
+        const description = describeSlot(client, fd);
+        return {
+          binding: described(description, describedNodeKind(description)),
+          slotKind: description.kind,
+          endpointId: description.endpointId,
+          directory: description.directory,
+          append: description.append,
+          relay: description.relay,
+        };
+      }),
+    closeSlot: (fd) => {
+      try {
+        client.closeFdSync(fd);
+        return true;
+      } catch (err) {
+        if (err instanceof VfsErrnoError && err.errno === Errno.EBADF) return false;
+        throw err;
+      }
+    },
+    parkHandle: (handle) => {
+      const src = host.inspectOpenHandle(handle);
+      if (!src) return -EBADF;
+      return slotCall(() => {
+        const description = parkSlot(client, src.fd, src.slotIncarnation ?? 0);
+        host.moveOpenHandle(handle, description.fd, description);
+        return 0;
+      });
+    },
+    reserveFd: (fd) => {
+      const reserved = slotCall(() => reserveSlot(client, fd));
+      return typeof reserved === "number" ? -reserved : 0;
+    },
+    adoptKernelFd: (kernelFd, nodeKind) => {
+      const handle = host.adoptDuplicatedFd(kernelFd, nodeKind);
+      return bindingFor(handle, kernelFd);
+    },
+    discardHandle: (handle) => host.discardOpenHandle(handle),
+    enterForkChild: () => host.enterForkChild(),
+    exitForkChild: () => host.exitForkChild(),
+    slotGeneration: (kernelFd) => client.slotGeneration(kernelFd),
+    canBlock: () => laneCanBlock(client.view.ctrl),
+    readSlot: (handle) => {
+      const info = host.inspectOpenHandle(handle);
+      if (!info) return SLOT_CLOSED;
+      const status = client.readSlotStatus(info.fd);
+      if (status === undefined || status === SLOT_CLOSED) return status;
+      if (
+        info.slotIncarnation !== undefined &&
+        info.slotIncarnation !== 0 &&
+        status.slotIncarnation !== info.slotIncarnation
+      ) {
+        return SLOT_CLOSED;
+      }
+      return toSlotCacheSnapshot(status);
+    },
+    pinSlot: (handle, requiredAccess = 0) => {
+      const info = host.inspectOpenHandle(handle);
+      if (!info) return undefined;
+      const snapshot = client.pinSlot(info.fd, undefined, requiredAccess, info.slotIncarnation);
+      if (!snapshot) return undefined;
+      return toSlotCacheSnapshot(snapshot);
+    },
+    unpinSlot: () => {
+      client.unpinSlot();
+    },
+    getCloexec: (handle) => {
+      const info = host.inspectOpenHandle(handle);
+      if (!info) return undefined;
+      try {
+        return (Number(client.fcntlFdSync(info.fd, FcntlFdCmd.F_GETFD)) & FD_FLAG_CLOEXEC) !== 0;
+      } catch (err) {
+        if (err instanceof VfsErrnoError && err.errno === Errno.EBADF) return undefined;
+        throw err;
+      }
+    },
+    setCloexec: (handle, cloexec) => {
+      const info = host.inspectOpenHandle(handle);
+      if (!info) return EBADF;
+      try {
+        const res = client.fcntlFdSync(
+          info.fd,
+          FcntlFdCmd.F_SETFD,
+          cloexec ? BigInt(FD_FLAG_CLOEXEC) : 0n,
+          info.slotIncarnation ?? 0,
+        );
+        host.noteFlagStep(handle, unpackGenerationStep(res));
+        return 0;
+      } catch (err) {
+        if (err instanceof VfsErrnoError) return posixToWasiErrno(err.errno);
+        throw err;
+      }
+    },
+    flagStep: (handle) => host.inspectOpenHandle(handle)?.flagStep,
+    describeGrant: (handle) => {
+      const info = host.inspectOpenHandle(handle);
+      if (!info) return -EBADF;
+      return slotCall(() => toGrantView(describeSlot(client, info.fd, info.slotIncarnation ?? 0)));
+    },
+    narrowGrant: (handle, base, inheriting, options) => {
+      const info = host.inspectOpenHandle(handle);
+      if (!info) return -EBADF;
+      return slotCall(() =>
+        toGrantView(
+          narrowSlotGrant(client, info.fd, base, inheriting, info.slotIncarnation ?? 0, options),
+        ),
+      );
+    },
+  };
+}

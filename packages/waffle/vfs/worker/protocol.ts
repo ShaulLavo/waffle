@@ -323,6 +323,8 @@ export type KernelWorkerRequest =
       readonly childPid: number;
       readonly fds: readonly number[];
       readonly expectedIncarnations?: readonly number[];
+      /** The child fd each clone lands at; `0..n-1` in request order when absent. */
+      readonly targets?: readonly number[];
     }
   /** Attach a spawned lane: `adopt` a pending record, or `create` one for a pid never used. */
   | {

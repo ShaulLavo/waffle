@@ -953,6 +953,7 @@ export class SharedFilesystem {
     cwd?: string,
     keptIncarnations?: readonly number[],
     park?: ParkKernelHold,
+    targets?: readonly number[],
   ): Promise<StagedSuccessor> {
     if (this.disposed || isVfsIdentityRevoked(source)) {
       park?.release();
@@ -991,7 +992,7 @@ export class SharedFilesystem {
     };
     try {
       const kernelFds = keptFds.length
-        ? await this.host.spawnFds(source.pid, identity.pid, keptFds, keptIncarnations)
+        ? await this.host.spawnFds(source.pid, identity.pid, keptFds, keptIncarnations, targets)
         : [];
       attaching = true;
       const attachGeneration = beginLaneAttach(identity.sab);

@@ -16,7 +16,11 @@ import { createSiblingVfsIdentity, type VfsConnection } from "../vfs/runtime-bri
 import { TmpfsDriver } from "../vfs/tmpfs.js";
 import { describeSlot, narrowSlotGrant } from "../vfs/transport/slot-description.js";
 import { SharedFilesystem } from "../browser/shared-fs.js";
-import { createKernelLane, type KernelLane } from "./fixtures/kernel-lane.js";
+import {
+  createKernelLane,
+  type KernelLane,
+  type KernelLaneOptions,
+} from "./fixtures/kernel-lane.js";
 import { guestModule } from "./fixtures/publication-wasm.js";
 import { connectTestVfsIdentity, createTestVfsIdentity } from "./vfs-test-fs.js";
 
@@ -34,8 +38,11 @@ const statModule = guestModule("wasi_snapshot_preview1", [
 
 type Lane = KernelLane;
 
-function createLane(connection: { readonly client: VfsConnection; dispose(): void }): Lane {
-  return createKernelLane(connection, statModule);
+function createLane(
+  connection: { readonly client: VfsConnection; dispose(): void },
+  options?: KernelLaneOptions,
+): Lane {
+  return createKernelLane(connection, statModule, options);
 }
 
 function withSiblingLanes(run: (a: Lane, b: Lane) => void): void {
@@ -43,7 +50,7 @@ function withSiblingLanes(run: (a: Lane, b: Lane) => void): void {
   const a = createLane(connectTestVfsIdentity(identity));
   let b: Lane | undefined;
   try {
-    b = createLane(connectTestVfsIdentity(createSiblingVfsIdentity(identity)));
+    b = createLane(connectTestVfsIdentity(createSiblingVfsIdentity(identity)), { sibling: true });
     run(a, b);
   } finally {
     try {

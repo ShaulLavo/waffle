@@ -6,16 +6,19 @@ Every pipe end, terminal endpoint, device and host stream a kernel-attached desc
 now holds a kernel slot with its exact grant. A process makes one lane request per slot it creates
 or closes. `INSTALL_PIPE` installs both ends of a pipe in one request, and `CLOSE_MANY` closes a
 batch (exit, the exec sweep), so the remaining per-descriptor cost falls on single `dup`, `dup2`
-and `close` calls and on device opens. The items below are follow-ups, not known bugs.
+and `close` calls and on device opens. Guest descriptor numbers are the kernel's slot numbers, and a
+lane adopts a slot another lane of its process created on first use. Items 1 to 3 are follow-ups.
+The known bug section below is not: it must be fixed before a process runs two kernel-attached
+descriptor tables.
 
 ## 1. A move flag for `DUP2`
 
 Shells and `posix_spawn` redirect with `dup2(fd, target)` followed by `close(fd)`. That is two lane
-requests where one would do. A `DUP2` flag that also closes the source slot in the same kernel turn
-removes the second request. The guest cannot tell from a `dup2` call alone that a `close` follows,
-so this needs a hint from libc: a Waffle `dup2`-and-close entry point that wasi-libc's spawn file
-actions and the shell's redirection path call. The kernel side is small, because `DUP2` already
-replaces the target slot in place.
+requests where one would do. The kernel side exists: `Dup2Flag.MOVE` replaces the target slot and
+closes the source in one turn, and `fd_renumber` already uses it. What remains is the hint from
+libc: the guest cannot tell from a `dup2` call alone that a `close` follows, so wasi-libc's spawn
+file actions and the shell's redirection path need a Waffle `dup2`-and-close entry point that maps
+to the move.
 
 Done when spawn file actions and shell redirection make one lane request per redirection, with a
 conformance test that the source fd is closed and the target holds the source's description.
@@ -26,7 +29,8 @@ Each lane request costs a few microseconds on Bun, mostly the `Atomics.wait` par
 kernel's asynchronous dispatch. Two directions to measure:
 
 - A bounded spin on the reply word before parking, for the slot bookkeeping requests (`DUP`,
-  `CLOSE`, `INSTALL_ENDPOINT`, `INSTALL_PIPE`, `NARROW_GRANT`) the kernel answers without I/O.
+  `CLOSE`, `INSTALL_ENDPOINT`, `INSTALL_PIPE`, `NARROW_GRANT`, `DESCRIBE_SLOT`) the kernel answers
+  without I/O.
 - A synchronous dispatch path in the kernel for those same requests, so they skip the promise hops
   the I/O requests need.
 
@@ -34,14 +38,31 @@ Measure both with the endpoint microbenchmarks (pipe create and close, pipe-end 
 `/dev/null` open and close) and the spawn latency benchmark, on Bun and in Chromium, Firefox and
 WebKit Workers. Keep either only if it pays without costing idle CPU.
 
-## 3. Pipe ids the broker registers
+## 3. Endpoints another realm holds
 
-The kernel gives each pipe an id, with the read end at endpoint `2 * id` and the write end at
-`2 * id + 1`. `INSTALL_PIPE` assigns one id to both ends; an end installed alone with
-`INSTALL_ENDPOINT`, such as one another process inherits, gets a fresh id, because the kernel
-cannot check a pipe id the guest names. Adopt-on-miss for pipe
-slots and kernel-driven pipe-end retirement both need to map a slot back to its pipe ring.
+A lane that misses a pipe end, terminal or host stream adopts it as an unmappable stream: fdstat,
+dup and close work against its slot, and I/O fails `ENOTSUP`. Every lane of a process runs in its
+own Worker, and the stream lives in the Worker that created it, so no lane can map another's.
+Sockets and files adopt fully: a socket serves I/O through the adopting lane's socket client, and a
+file through its own kernel handle.
 
-Register `pipe id -> pipe capability` with `WorkerPipeBroker` when `INSTALL_PIPE` runs, and let
-`INSTALL_ENDPOINT` accept a registered id for an inherited end. Then every end of one pipe carries
-one id in every process, and the kernel can resolve it.
+Reaching such an endpoint needs a relay from the realm that holds it, which also replaces the
+legacy spawn route that still exports stream objects. `MACHINE_ID` and `HOST_STREAM` device slots
+take the same path.
+
+Done when a lane in one Worker can read and write a pipe end, terminal or host stream whose stream
+another Worker holds, with a test that drives I/O both ways.
+
+## Known bug: a lane's exec or spawn drops descriptors only a sibling lane used
+
+`snapshotAll` and `inheritable` list the bindings a table holds, not every slot its process holds.
+A lane that never touched a sibling's descriptor leaves it out of an exec or spawn it starts: exact
+exec drops it, which POSIX does not allow, and exact spawn does not export it. No process runs two
+kernel-attached tables yet (the legacy threads route keeps one table in its service Worker), so
+nothing reaches this today. Threads on their own lanes do, so the thread launch must fix it.
+
+The fix lists the kernel's slots (`listEntries`, which already hides the runtime band) and adopts
+what the table misses before exporting.
+
+Fixed when a test passes in which lane A opens a descriptor lane B never touches, lane B then execs
+and spawns, and the exec image and the spawned child both hold the descriptor at its number.

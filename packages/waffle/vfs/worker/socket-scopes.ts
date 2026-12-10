@@ -68,8 +68,9 @@ function validatePosixSocketPath(rawPath: string): Uint8Array {
   return bytes;
 }
 
+/** Whether any slot of the process, its runtime's own preopens included, holds the directory. */
 function contextHoldsDirectory(proc: KernelProcessState, mountId: MountId, ino: InodeId): boolean {
-  for (const entry of proc.fds.listEntries()) {
+  for (const entry of proc.fds.heldEntries()) {
     const res = entry.ofd.resource;
     if (
       res.kind === OfdResourceKind.VFS &&

@@ -19,7 +19,7 @@ import {
   type GrantAuthority,
 } from "./slot-description.js";
 import { OpenAccess } from "../../core/open-access.js";
-import { OfdResourceKind } from "../kernel/ofd.js";
+import { OfdResourceKind, type FdSlotReservation } from "../kernel/ofd.js";
 
 const READDIR_HAS_MORE_BIT = 1n << 32n;
 
@@ -138,6 +138,14 @@ async function handleOpenAt(
   await handleOpenAtVfsDir(host, proc, dirEntry.ofd, dirEntry.rights, req, emptyPath, authorize);
 }
 
+/**
+ * A `WASI_GRANT` open replies with the new slot's grant, and a `RUNTIME` open with its incarnation,
+ * which the runtime's later close of that band slot must name.
+ */
+function describesOpen(flags: number): boolean {
+  return (flags & (OpenFlagBit.WASI_GRANT | OpenFlagBit.RUNTIME)) !== 0;
+}
+
 /** Reply with the opened slot's exact grant, so the guest binds it without a second call. */
 function describeOpened(host: Phase2DispatchHost, proc: ProcessState, fd: number): number {
   return encodeSlotDescription(proc.fds.describe(fd), host.getPayloadView());
@@ -165,7 +173,7 @@ async function handleOpenAtCwd(
 ): Promise<void> {
   const options = decodeOpenAtOptions(req.flags, Number(req.arg1));
   const cloexec = (req.flags & OpenFlagBit.CLOEXEC) !== 0;
-  const slot = proc.fds.reserveSlot(0);
+  const slot = reserveOpenSlot(proc, req);
   let openedOfd: CanonicalOfd | undefined;
   let committed = false;
   try {
@@ -193,7 +201,7 @@ async function handleOpenAtCwd(
       ...(grant ? { grant } : {}),
     });
     committed = true;
-    host.finishOk(BigInt(fd), grant ? describeOpened(host, proc, fd) : 0);
+    host.finishOk(BigInt(fd), describesOpen(req.flags) ? describeOpened(host, proc, fd) : 0);
   } catch (err) {
     slot.release();
     if (openedOfd && !committed) {
@@ -244,7 +252,7 @@ async function handleOpenAtVfsDir(
     }
   }
   const cloexec = (req.flags & OpenFlagBit.CLOEXEC) !== 0;
-  const slot = proc.fds.reserveSlot(0);
+  const slot = reserveOpenSlot(proc, req);
   dirOfd.pinIo();
   let openedOfd: CanonicalOfd | undefined;
   let committed = false;
@@ -266,7 +274,7 @@ async function handleOpenAtVfsDir(
     const grant = authorize?.();
     const fd = slot.commit(openedOfd, { cloexec, rights, ...(grant ? { grant } : {}) });
     committed = true;
-    host.finishOk(BigInt(fd), grant ? describeOpened(host, proc, fd) : 0);
+    host.finishOk(BigInt(fd), describesOpen(req.flags) ? describeOpened(host, proc, fd) : 0);
   } catch (err) {
     slot.release();
     if (openedOfd && !committed) {
@@ -322,4 +330,10 @@ async function readDirectoryPageForOfd(
     );
   }
   throw new VfsErrnoError(Errno.ENOTDIR, "Descriptor is not a directory");
+}
+
+/** The slot an `OPENAT` commits into: the runtime band for `OpenFlagBit.RUNTIME`, else lowest free. */
+function reserveOpenSlot(proc: ProcessState, req: Phase2OpRequest): FdSlotReservation {
+  if ((req.flags & OpenFlagBit.RUNTIME) !== 0) return proc.fds.reserveRuntimeSlot();
+  return proc.fds.reserveSlot(Number(req.arg2));
 }

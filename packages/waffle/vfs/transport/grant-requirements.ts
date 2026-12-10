@@ -25,7 +25,7 @@ export const NO_GRANT_REQUIREMENTS: readonly GrantRequirement[] = [];
 
 /**
  * Whether a request with `opcode` runs under the enclosing scope's requirements. Slot bookkeeping
- * (describing or narrowing a grant, closing a slot) may touch another slot inside a scope, so it
+ * (describing or narrowing a grant, closing or reserving a slot) may touch another slot inside a scope, so it
  * never does.
  */
 export function carriesGrantRequirements(opcode: number): boolean {
@@ -33,7 +33,8 @@ export function carriesGrantRequirements(opcode: number): boolean {
     opcode !== VfsOpcode.DESCRIBE_SLOT &&
     opcode !== VfsOpcode.NARROW_GRANT &&
     opcode !== VfsOpcode.CLOSE &&
-    opcode !== VfsOpcode.CLOSE_MANY
+    opcode !== VfsOpcode.CLOSE_MANY &&
+    opcode !== VfsOpcode.RESERVE_FD
   );
 }
 

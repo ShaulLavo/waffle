@@ -250,12 +250,16 @@ Flag bit 0 is close-on-exec. `runtime_proc.pipe(out_ptr)` is `pipe2(out_ptr, 0)`
 `runtime_proc.dup(fd)` creates a binding without the flag. `pipe2` sets the flag on both ends
 before it returns. Other `pipe2` flag bits return `-EINVAL` (`-28`).
 
+A process holds at most 4096 descriptors, numbered 0 to 4095: the kernel allocates every number
+below that limit and keeps the numbers above it for the runtime's own descriptors, which guest
+calls cannot reach. A descriptor table without a kernel numbers up to `0x7fffffff`.
+
 `fd_dup` uses bit 1, EXACT, to choose between two forms. Without EXACT it binds the lowest free
-descriptor at or above `target`, as `F_DUPFD` does. A `target` above `0x7fffffff` returns
-`-EINVAL`, and a valid `target` with no free descriptor at or above it returns `-EMFILE`
+descriptor at or above `target`, as `F_DUPFD` does. A `target` above the process's highest
+descriptor number returns `-EINVAL`, and a valid `target` with no free descriptor at or above it returns `-EMFILE`
 (`-33`). With EXACT it binds exactly `target`, as `dup3` does. The new binding is in place at
 `target` before the replaced binding's close cleanup and release run; both always run, and a
-failure in either goes to the table's teardown owner and does not fail the call. An EXACT `target` above `0x7fffffff` returns `-EBADF` (`-8`), and `target == fd` returns
+failure in either goes to the table's teardown owner and does not fail the call. An EXACT `target` above the highest descriptor number returns `-EBADF` (`-8`), and `target == fd` returns
 `-EINVAL`, because a same-number `dup2` changes nothing and libc answers it itself. The new
 binding has the flag only when bit 0 is set. It shares the source's description and rights,
 but not its preopen metadata. A closed `fd` returns `-EBADF`, and other flag bits return
@@ -623,7 +627,7 @@ Filesystem and process transports use shared-memory completion and readiness wor
 
 When a worker receives inherited descriptor bindings, every binding target is validated and reserved before the WASI descriptor table is initialized. Preopens are then placed at the lowest free descriptor at or above fd 3, skipping all reserved targets. This keeps ordinary guests at fd 3 while preserving every inherited binding's exact descriptor number, including sparse high targets.
 
-Only descriptors created with preopen metadata are reported by `fd_prestat_get`; an inherited stream or other non-preopen descriptor returns `BADF`. The root preopen, its rights and metadata, and its filesystem retain/release ownership move together when fd 3 is reserved. Binding installation happens after this placement and before WebAssembly instantiation, so a module start section observes the final descriptor layout.
+Only descriptors created with preopen metadata are reported by `fd_prestat_get`; an inherited stream or other non-preopen descriptor returns `BADF`. The root preopen, its rights and metadata, and its filesystem retain/release ownership move together when fd 3 is reserved. Binding installation happens after this placement and before WebAssembly instantiation, so a module start section observes the final descriptor layout. A spawn's kernel clones can sit at the parent's numbers until their bindings move them, which frees those numbers, so binding installation ends by moving each placed preopen down to the lowest free descriptor at or above fd 3. A preopen a binding installs keeps its number.
 
 ### Typed wait results
 
