@@ -13,7 +13,7 @@ import type { ProcessObservationTransfer } from "../../proc/observation.js";
 import type { ExecutableRegistry } from "../../proc/registry.js";
 import type { KernelEndpointServer } from "../../vfs/worker/host-client.js";
 import type { ProcessTable } from "../../proc/table.js";
-import type { ImageRecord, ProgramRequest } from "../../vfs/kernel/image-record.js";
+import type { ImageRecord } from "../../vfs/kernel/image-record.js";
 import type {
   ChildExitEvent,
   CommandProcessContext,
@@ -114,8 +114,11 @@ export interface ProcessFilesystem {
   initProcessCwd(
     identity: FilesystemIdentity,
     cwd: string,
-    /** The program the root runs, which `/proc` names for it and for the children it forks. */
-    program?: ProgramRequest,
+    /**
+     * The image of the program the root runs, which `/proc` names for it and for the children it
+     * forks. The kernel applies it when the adoption commits.
+     */
+    image?: ImageRecord,
   ): Promise<{ readonly commit: () => Promise<void>; readonly rollback: () => Promise<void> }>;
   /** Bind or clear the shared `TtyTable` for an adopted root's `/dev/pts/N` lookups. */
   setTtyTable?(pid: number, buffer: SharedArrayBuffer | null): void;
@@ -245,6 +248,12 @@ export interface RootMemoryGroupMember {
   /** The embedder proved its root worker physically stopped. Idempotent. */
   stopped(): void;
 }
+/** A program as an embedder names it: the executable it runs and its argv. */
+export interface ProgramRequest {
+  readonly executable: string;
+  readonly argv: readonly string[];
+}
+
 export interface RuntimeRootOptions {
   readonly memory: readonly MemoryDeclaration[] | "group";
   readonly signalDelegation?: SignalDelegation;

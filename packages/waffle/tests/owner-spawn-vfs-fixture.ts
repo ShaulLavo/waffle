@@ -1,5 +1,5 @@
 import { BrowserProcessBroker } from "../browser/process-broker.js";
-import type { ProcessFilesystem } from "../browser/process-broker/contracts.js";
+import type { ProcessFilesystem, ProgramRequest } from "../browser/process-broker/contracts.js";
 import { SharedFilesystem } from "../browser/shared-fs.js";
 import type { RuntimeWorkerRequest } from "../browser/worker.js";
 import { DescriptorTable, type Resource } from "../core/descriptors.js";
@@ -22,7 +22,6 @@ import {
   type WorkerProcessTransport,
 } from "../proc/worker-client.js";
 import type { VfsEngine } from "../vfs/engine.js";
-import type { ProgramRequest } from "../vfs/kernel/image-record.js";
 import type { FsContextTable } from "../vfs/kernel/process-table.js";
 import type { VfsConnection, VfsIdentity } from "../vfs/runtime-bridge.js";
 import { VfsGuestClient } from "../vfs/transport/guest-client.js";

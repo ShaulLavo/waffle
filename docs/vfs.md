@@ -262,7 +262,10 @@ read-only, and no request a guest can send changes another process's record or i
 An embedder that runs its own guest as a root names that program with
 `adoptRuntimeRoot(transport, { program: { executable, argv } })`. The children the root forks
 then show that name and argv until they exec. A root that runs no guest of its own, such as a
-command root, names none.
+command root, names none. `executable` must be a string and `argv` an array of strings, none
+holding a NUL byte; otherwise the adoption fails with `EINVAL` before anything is admitted. The
+name takes effect only when the adoption completes, so a failed adoption leaves no name behind, and
+a process that already runs a program keeps its own.
 
 `cmdline` keeps at most 4,096 bytes, as Linux did before 4.2. A longer argv is cut there, so
 `ps` shows the first 4,096 bytes and `pgrep -f` cannot match text past that point. The program

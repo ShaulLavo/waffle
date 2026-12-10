@@ -614,8 +614,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
             filesystem.stageSuccessor(source, keptFds, cwd, keptIncarnations, park, targets, image),
           publishImage: (identity, argv, exePath) =>
             filesystem.publishImage(identity, argv, exePath),
-          initProcessCwd: (identity, cwd, program) =>
-            filesystem.initProcessCwd(identity, cwd, program),
+          initProcessCwd: (identity, cwd, image) => filesystem.initProcessCwd(identity, cwd, image),
           setTtyTable: (pid, buffer) => filesystem.setTtyTable(pid, buffer),
           attachSpawned: (template, child, park) => filesystem.attachSpawned(template, child, park),
           exitSpawned: (pid, retiresChildContextKey) =>

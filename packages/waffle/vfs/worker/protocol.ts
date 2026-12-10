@@ -16,7 +16,7 @@ import type { WorkspaceBusy } from "../diskfs/workspace-lock.js";
 import { Errno, VfsErrnoError } from "../errno.js";
 import { type WatchBatchKind } from "../../core/watch-batch-kind.js";
 import { objectFreeze } from "../../proc/intrinsics/core.js";
-import type { ImageRecord, ProgramRequest } from "../kernel/image-record.js";
+import type { ImageRecord } from "../kernel/image-record.js";
 
 export const REPLY_SEND_FAILED = "REPLY_SEND_FAILED";
 
@@ -306,8 +306,8 @@ export type KernelWorkerRequest =
       readonly context: number;
       readonly caller?: CallerContext;
       readonly cwd: string;
-      /** The program the root runs, which `/proc` names until the page resolves another. */
-      readonly program?: ProgramRequest;
+      /** The image of the program the root runs, applied when the adoption commits. */
+      readonly image?: ImageRecord;
     }
   | {
       readonly id: number;

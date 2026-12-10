@@ -1,7 +1,7 @@
 import type { RetainedDirRef } from "../engine-helpers.js";
 import { Errno, VfsErrnoError } from "../errno.js";
 import { ForkExitMode } from "../kernel/fork-exit-mode.js";
-import { requestedImage } from "../kernel/image-record.js";
+import type { ImageRecord } from "../kernel/image-record.js";
 import type { FsContextTable } from "../kernel/process-table.js";
 import type { AuthorityRequest } from "../transport/authority-lane.js";
 import type { VfsKernelDispatcher } from "../transport/kernel-dispatcher.js";
@@ -33,7 +33,12 @@ interface PendingCwdTx {
   readonly created: boolean;
   readonly prevRef: RetainedDirRef | undefined;
   readonly appliedGeneration: number;
+  /** The root's program, applied when the adoption commits and dropped when it rolls back. */
+  readonly image: ImageRecord | undefined;
 }
+
+/** The tag of the page's host port; every other tag names the authority lane a request came from. */
+const PAGE_PORT_TAG = 0;
 
 interface SpawnKernel {
   readonly supervisor: LaneSupervisor;
@@ -57,7 +62,7 @@ export class SpawnHost {
 
   constructor(private readonly kernel: SpawnKernel) {}
 
-  /** `tag` 0 is the page's host port; any other tag is the authority lane it came from. */
+  /** `tag` is `PAGE_PORT_TAG` for the page's host port, or the authority lane a request came from. */
   async handle(req: SpawnRequest, tag: number): Promise<unknown> {
     if (
       req.type === KernelRequestType.SPAWN_FDS ||
@@ -77,7 +82,7 @@ export class SpawnHost {
           req.childContext,
           req.fds,
           tag,
-          "task" in req ? req.task : undefined,
+          tag === PAGE_PORT_TAG || !("task" in req) ? undefined : req.task,
           req.expectedIncarnations,
           req.targets,
           req.image,
@@ -167,9 +172,6 @@ export class SpawnHost {
       }
       throw err;
     }
-    if (req.program) {
-      processTable.requestImage(context, requestedImage(req.program.executable, req.program.argv));
-    }
     const txId = this.nextCwdTxId++;
     this.pendingCwdTx.set(txId, {
       context,
@@ -177,6 +179,7 @@ export class SpawnHost {
       created,
       prevRef: swapped.previousRef,
       appliedGeneration: swapped.appliedGeneration,
+      image: req.image,
     });
     return txId;
   }
@@ -185,6 +188,7 @@ export class SpawnHost {
     const tx = this.pendingCwdTx.get(txId);
     if (!tx) return;
     this.pendingCwdTx.delete(txId);
+    if (tx.image) this.kernel.processTable.requestImage(tx.context, tx.image);
     await this.kernel.processTable.releaseCwdSnapshot(tx.prevRef);
   }
 
@@ -220,7 +224,7 @@ export class SpawnHost {
   }
 
   private count(tag: number): void {
-    if (tag === 0) this.calls.port++;
+    if (tag === PAGE_PORT_TAG) this.calls.port++;
     else this.calls.lane++;
   }
 
