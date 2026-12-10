@@ -302,7 +302,7 @@ fn rejection_names_function_and_offset() {
 
 #[test]
 fn invalid_module_is_an_error() {
-    let options = wafflify::AnalyzeOptions::input(None, None);
+    let options = wafflify::AnalyzeOptions::input(None);
     let error = wafflify::analyze(b"\0asm\x01\0\0\0\x01", &options)
         .err()
         .expect("truncated module");
@@ -371,7 +371,7 @@ fn elem_drop() {
 /// never a panic.
 #[test]
 fn out_of_range_indices_are_errors() {
-    let options = wafflify::AnalyzeOptions::input(None, None);
+    let options = wafflify::AnalyzeOptions::input(None);
     for body in [
         "(drop (ref.func 999))",
         "(call 999)",

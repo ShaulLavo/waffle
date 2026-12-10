@@ -32,7 +32,12 @@ import {
   wasiRooted,
   type WasiState,
 } from "./constants.js";
-import { encodeFilestat, type FilestatRecord, type FilestatWriter } from "./filestat.js";
+import {
+  describesFifo,
+  encodeFilestat,
+  type FilestatRecord,
+  type FilestatWriter,
+} from "./filestat.js";
 import { pathOpen, resolveSyntheticFile, withPathDir, type PathDir } from "./paths.js";
 import { NodeKinds } from "../node-kinds.js";
 
@@ -42,7 +47,7 @@ const FILESTAT_EXT_MODE = 1;
 const FILESTAT_EXT_OWNER = 2;
 /** Extended filestat flag: the blocks word carries the inode's 512-byte block count. */
 const FILESTAT_EXT_BLOCKS = 4;
-/** Extended filestat flag: the inode is a FIFO, which no Preview 1 filetype names. */
+/** Extended filestat flag: a FIFO inode or a pipe, which no Preview 1 filetype names. */
 const FILESTAT_EXT_FIFO = 8;
 
 const ACCESS_X_OK = 1;
@@ -64,7 +69,7 @@ function encodeFilestatExt(
     (mode === undefined ? 0 : FILESTAT_EXT_MODE) |
     (owned ? FILESTAT_EXT_OWNER : 0) |
     (blocks === undefined ? 0 : FILESTAT_EXT_BLOCKS) |
-    (node?.kind === NodeKinds.FIFO ? FILESTAT_EXT_FIFO : 0);
+    (describesFifo(node, streamType) ? FILESTAT_EXT_FIFO : 0);
   write.u32(ptr + 64, flags);
   write.u32(ptr + 68, (mode ?? 0) & 0o7777);
   write.u32(ptr + 72, owned ? node.uid! >>> 0 : 0);

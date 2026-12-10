@@ -37,7 +37,7 @@ fn global_stubs() -> String {
     stubs.join("\n    ")
 }
 
-/// Signatures of the fixed functions, in [`runtime::FUNCTION_NAMES`] order. `_start` takes and
+/// Signatures of the fixed functions, in [`PassFunctions::names`] order. `_start` takes and
 /// returns nothing in every fixture.
 const FIXED_SIGNATURES: [&str; 9] = [
     "(param i32 i32) (result i32)",
@@ -72,6 +72,9 @@ pub struct Program {
     /// The largest record the instrumented form pushes through `$__wafflify_push` directly,
     /// outside any layout; 0 when it pushes none.
     pub raw_record_bytes: u32,
+    /// The instrumented form imports `wafflify.suspend` too, as a stand-in pass that leaves
+    /// some calls on it, for the host to answer.
+    pub host_suspend: bool,
 }
 
 pub struct Built {
@@ -98,13 +101,12 @@ fn list(kind: &str, types: &[ValType]) -> String {
     format!("({kind} {})", types.join(" "))
 }
 
-/// The generated functions as stubs, in [`PassFunctions`] order: the fixed ones named from
-/// [`runtime::FUNCTION_NAMES`], then each layout's save and restore helper.
+/// The generated functions as stubs, in [`PassFunctions`] order: the fixed ones by their names,
+/// then each layout's save and restore helper.
 fn function_stubs(levers: &Levers, layouts: &[Vec<ValType>]) -> String {
-    let fixed = PassFunctions::after(0, levers).fixed(levers) as usize;
-    let names = runtime::FUNCTION_NAMES.iter().zip(FIXED_SIGNATURES);
+    let fixed = PassFunctions::after(0, levers).names(levers);
+    let names = fixed.map(|(_, name)| name).zip(FIXED_SIGNATURES);
     let mut stubs: Vec<String> = names
-        .take(fixed)
         .map(|(name, signature)| format!("(func ${name} {signature} unreachable)"))
         .collect();
     for (index, layout) in layouts.iter().enumerate() {
@@ -235,8 +237,14 @@ pub fn build(program: &Program, levers: Levers) -> Built {
     ));
     let stubs = function_stubs(&levers, &program.layouts);
     let globals = global_stubs();
+    let suspend = if program.host_suspend {
+        r#"(import "wafflify" "suspend" (func $suspend (param i32 i32) (result i32)))"#
+    } else {
+        ""
+    };
     let text = format!(
         r#"(module
+    {suspend}
     (import "env" "log" (func $log (param i32)))
     (import "env" "log64" (func $log64 (param i64)))
     {prelude}
@@ -248,7 +256,8 @@ pub fn build(program: &Program, levers: Levers) -> Built {
     );
     let stubbed = parse(&text);
     let index = index(&stubbed);
-    let fixed = PassFunctions::after(0, &levers).fixed(&levers);
+    // The layout helpers follow the fixed functions, so they start at the fixed count.
+    let fixed = PassFunctions::after(0, &levers).layouts;
     let generated_count = fixed + 2 * program.layouts.len() as u32;
     let functions = PassFunctions::after(index.functions - generated_count, &levers);
     assert_eq!(function(&index, "__wafflify_leaf"), functions.leaf);
@@ -266,7 +275,7 @@ pub fn build(program: &Program, levers: Levers) -> Built {
     let start = function(&index, "start");
     let mut bodies = vec![
         runtime::leaf(&shared),
-        runtime::root(&shared, start, &[], &[], &program.saved_globals).expect("root"),
+        runtime::root(&shared, start, None, &[], &[], &program.saved_globals).expect("root"),
         runtime::rewind(&shared),
         runtime::getter(globals.mode),
         runtime::getter(globals.arena),

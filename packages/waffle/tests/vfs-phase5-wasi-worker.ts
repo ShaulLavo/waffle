@@ -1,4 +1,6 @@
+import { RIGHT_FD_FILESTAT_GET } from "../core/rights.js";
 import { Wasi } from "../core/wasi.js";
+import { FILESTAT_BYTES } from "../core/wasi/filestat.js";
 import { VfsGuestClient } from "../vfs/transport/guest-client.js";
 import { FcntlFdCmd } from "../vfs/transport/lane-layout.js";
 import type { CallerContext } from "../vfs/types.js";
@@ -279,6 +281,8 @@ function testMountedDescriptorAliasesAndCooperative(fs: VfsWasiFileSystem, root:
   const dv = new DataView(memory.buffer);
   const p1 = {
     path_open: wasiCall(wasi, "path_open"),
+    path_filestat_get: wasiCall(wasi, "path_filestat_get"),
+    fd_filestat_get: wasiCall(wasi, "fd_filestat_get"),
     fd_read: wasiCall(wasi, "fd_read"),
     fd_write: wasiCall(wasi, "fd_write"),
     fd_close: wasiCall(wasi, "fd_close"),
@@ -304,8 +308,29 @@ function testMountedDescriptorAliasesAndCooperative(fs: VfsWasiFileSystem, root:
     assert(p1.fd_write(fd, 3100, 1, 3108) === 0, `fd_write ${fd}`);
   };
 
+  const filestat = (result: number, what: string) => {
+    assert(result === 0, what);
+    return Array.from(mem.subarray(3200, 3200 + FILESTAT_BYTES)).join(",");
+  };
+  const statAt = (path: string) => {
+    const raw = enc.encode(path);
+    mem.set(raw, 1024);
+    return filestat(p1.path_filestat_get(3, 1, 1024, raw.byteLength, 3200), `stat ${path}`);
+  };
+  const fstat = (fd: number) => filestat(p1.fd_filestat_get(fd, 3200), `fstat ${fd}`);
+
   // Reopen an open file via mounted /proc/self/fd/N and /dev/fd/N with independent offsets.
-  const sourceFd = openAt("sub/item.js", 2n);
+  const sourceFd = openAt("sub/item.js", 2n | RIGHT_FD_FILESTAT_GET);
+  // Following a descriptor name reaches the open file, as Linux's magic links do.
+  const followed = [
+    [`proc/self/fd/${sourceFd}`, sourceFd],
+    [`dev/fd/${sourceFd}`, sourceFd],
+    ["dev/stdin", 0],
+    ["dev/stdout", 1],
+  ] as const;
+  for (const [path, fd] of followed) {
+    assert(statAt(path) === fstat(fd), `stat ${path} differs from fstat ${fd}`);
+  }
   const viaProc = openAt(`proc/self/fd/${sourceFd}`, 2n);
   const viaDev = openAt(`dev//./fd/${sourceFd}`, 2n);
   assert(readAll(viaProc) === "export default 42;\n", "proc/self/fd/N read mismatch");

@@ -34,13 +34,14 @@
 //!   had at its matching call.
 //! - A reference that ran out of fuel or overflowed the native stack needs a run that reaches
 //!   its last log entry and its last `suspend` call the same way. The oracle stops the run there.
-//!   When both overflowed and the run stopped short, the oracle runs it again with
-//!   [`STACK_FACTOR`] times the stack, up to [`OVERFLOW_ROUNDS`] times. Frames the pass grew let
-//!   a faithful run get further each time, until it reaches the reference's end; an overflow
-//!   the pass caused stops where it did. A run that gets no further, or is still short after
-//!   the last round, is a mismatch.
 //!
-//! Either way, a transformed run is a mismatch when it traps or overflows inside a function the
+//! A transformed run whose own stack overflow is the mismatch, whether or not the reference
+//! overflowed, runs again with [`STACK_FACTOR`] times the stack, up to [`OVERFLOW_ROUNDS`] times.
+//! Frames the pass grew let a faithful run get further each time, until it reaches the
+//! reference's end; an overflow the pass caused stops where it did. A run that gets no further,
+//! or is still short after the last round, is a mismatch.
+//!
+//! Whether or not the reference finished, a transformed run is a mismatch when it traps or overflows inside a function the
 //! pass generated (named with [`runtime::GENERATED_PREFIX`]), or ends in the program while the
 //! pass's mode is CAPTURE or REWIND: no program code runs while frames unwind or rewind, so such
 //! an end is the pass's. The oracle can't place a trap more finely than that. A pass trap inside
@@ -134,13 +135,17 @@ fn generated(function: Option<&str>) -> bool {
     function.is_some_and(|name| name.starts_with(runtime::GENERATED_PREFIX))
 }
 
-/// The innermost Wasm frame's function, by its name-section name.
+/// The innermost Wasm frame's function, by its name-section name. A rewind copy runs its
+/// function's code, so it goes by that function's name.
 fn innermost(error: &wasmtime::Error) -> Option<String> {
-    error
+    let name = error
         .downcast_ref::<WasmBacktrace>()
         .and_then(|trace| trace.frames().first())
-        .and_then(|frame| frame.func_name())
-        .map(String::from)
+        .and_then(|frame| frame.func_name())?;
+    let name = name
+        .strip_suffix(runtime::REWIND_COPY_SUFFIX)
+        .unwrap_or(name);
+    Some(String::from(name))
 }
 
 /// Where a run trapped.
@@ -1018,6 +1023,16 @@ fn prefix_mismatch(expected: &Outcome, actual: &Outcome) -> Option<Reason> {
     Some(Reason::Prefix)
 }
 
+/// Where a run stopped when its own stack overflow is the mismatch, so more stack may take a
+/// faithful run further.
+fn overflowed_short(runs: &Runs, reason: Option<&Reason>) -> Option<Stop> {
+    match reason? {
+        Reason::Overflow { actual, .. } => Some(*actual),
+        _ if matches!(runs.actual.end, End::StackOverflow { .. }) => Some(runs.actual.stop()),
+        _ => None,
+    }
+}
+
 /// Whether a run that stopped at `stop` got further than one that stopped at `short`: as many
 /// log entries and captures at least, and more of one.
 fn further(stop: Stop, short: Stop) -> bool {
@@ -1118,26 +1133,24 @@ impl Comparer<'_> {
         mirrored_runs(&engines, &self.plain, &output, resume, self.plan.clone())
     }
 
-    /// Runs the module, and judges the runs. When both the reference and the run overflowed,
-    /// and the run stopped short, it runs again with [`STACK_FACTOR`] times the stack, up to
-    /// [`OVERFLOW_ROUNDS`] times. Frames the pass grew let a faithful run get further each time,
-    /// until it reaches the reference's end. A recursion the pass added overflows where it did
-    /// before, and that overflow stands as the mismatch.
+    /// Runs the module, and judges the runs. When the run overflowed into a mismatch, whether
+    /// or not the reference overflowed too, it runs again with [`STACK_FACTOR`] times the stack,
+    /// up to [`OVERFLOW_ROUNDS`] times. Frames the pass grew let a faithful run get further each
+    /// time, until it reaches the reference's end. A recursion the pass added overflows where it
+    /// did before, and that overflow stands as the mismatch.
     fn judged(&self, output: &Module, resume: Resume) -> (Runs, Option<Reason>) {
         let mut runs = mirrored_runs(self.engines, &self.plain, output, resume, self.plan.clone());
         let mut reason = self.reason(&runs);
         let mut stack = TRANSFORMED_STACK;
         for _ in 0..OVERFLOW_ROUNDS {
-            let Some(Reason::Overflow { actual: short, .. }) = reason else {
+            let Some(short) = overflowed_short(&runs, reason.as_ref()) else {
                 break;
             };
             stack *= STACK_FACTOR;
             let deeper = on_stack(stack, || self.deeper(resume, stack));
             let deeper_reason = self.reason(&deeper);
-            let stuck = matches!(
-                deeper_reason,
-                Some(Reason::Overflow { actual, .. }) if !further(actual, short)
-            );
+            let stuck = overflowed_short(&deeper, deeper_reason.as_ref())
+                .is_some_and(|actual| !further(actual, short));
             if stuck {
                 break;
             }
@@ -1204,4 +1217,29 @@ pub fn compare_with(
         }
     }
     Ok(compared)
+}
+
+/// Every combination of the encoding levers.
+pub fn all_levers() -> [wafflify::Levers; 2] {
+    [true, false].map(|record_helpers| wafflify::Levers { record_helpers })
+}
+
+/// Transforms `wasm` under every lever combination and checks both resume paths against the
+/// reference run. Returns the reference outcome and the fork count.
+pub fn round_trip(wasm: &[u8]) -> (Outcome, u32) {
+    let engine = engine();
+    let expected = reference(&engine, wasm);
+    let mut forks = 0;
+    for levers in all_levers() {
+        let options = wafflify::TransformOptions { levers };
+        let output = wafflify::transform(wasm, &options)
+            .unwrap_or_else(|error| panic!("transform failed under {levers:?}: {error}"));
+        let comparison = compare(&engine, wasm, &output.bytes, &expected)
+            .unwrap_or_else(|mismatch| panic!("{levers:?}: {mismatch:?}"));
+        let Comparison::Matched { forks: matched } = comparison else {
+            panic!("the reference didn't finish: {expected:?}");
+        };
+        forks = matched;
+    }
+    (expected, forks)
 }

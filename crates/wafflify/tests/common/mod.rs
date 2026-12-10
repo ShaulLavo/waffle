@@ -20,7 +20,7 @@ pub fn module(wat: &str) -> Vec<u8> {
 pub fn analyze_side(wat: &str, side: Side) -> Analysis {
     let options = AnalyzeOptions {
         side,
-        ..AnalyzeOptions::input(None, None)
+        ..AnalyzeOptions::input(None)
     };
     analyze(&module(wat), &options).unwrap_or_else(|error| panic!("analysis failed: {error}"))
 }

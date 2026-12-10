@@ -101,6 +101,7 @@ import {
   FT_DIR,
   FT_FILE,
   FT_SOCKET,
+  FT_UNKNOWN,
   RIGHTS_TTY,
   SUCCESS,
   WASI_AT_FDCWD,
@@ -144,7 +145,7 @@ import {
   reopenAlias,
   reopenFd,
   resolvePathDir,
-  resolveSyntheticFile,
+  resolveMissedPath,
   withPathDir,
   type PathDir,
 } from "./wasi/paths.js";
@@ -822,7 +823,7 @@ export class Wasi {
       return SUCCESS;
     }
     let streamType = FT_CHAR;
-    if (resource.kind === NodeKinds.PIPE) streamType = 0;
+    if (resource.kind === NodeKinds.PIPE) streamType = FT_UNKNOWN;
     else if (resource.kind === NodeKinds.SOCKET) streamType = resource.filetype?.() ?? FT_SOCKET;
     let node: FileStat | null = null;
     if (resource.kind === NodeKinds.FILE || resource.kind === NodeKinds.DIRECTORY) {
@@ -869,15 +870,24 @@ export class Wasi {
     const path = resolvePath(this.opts.fs, handle, name, follow, wasiRooted(this.state));
     if (typeof path === "number" || path.node === undefined) {
       if (typeof path === "number" && path !== ENOENT) return path;
-      const file = resolveSyntheticFile(this.state, entry, name, follow, handle);
-      if (typeof file === "number") return file;
-      if (file === undefined) return ENOENT;
-      const text = syntheticFileText(file, wasiMachineId(this.state));
-      if (text === undefined) return ENOENT;
-      encode(this.filestatWriter(), buf, this.syntheticFileStat(file, text.length), FT_CHAR);
-      return SUCCESS;
+      const missed = resolveMissedPath(this.state, entry, name, follow, handle);
+      if (typeof missed === "number") return missed;
+      // As with Linux's magic links, a followed descriptor name reports the open file's stat.
+      if (missed !== undefined && "source" in missed && follow) {
+        const source = this.state.descriptors.get(missed.source);
+        return source ? this.fdFilestat(source.resource, buf, record) : ENOENT;
+      }
+      if (missed === undefined || !("syntheticFile" in missed)) return ENOENT;
+      return this.syntheticFilestat(missed.syntheticFile, buf, record);
     }
     encode(this.filestatWriter(), buf, this.opts.fs.stat(path.node), FT_CHAR);
+    return SUCCESS;
+  }
+
+  private syntheticFilestat(file: SyntheticFileName, buf: number, record: FilestatRecord): number {
+    const text = syntheticFileText(file, wasiMachineId(this.state));
+    if (text === undefined) return ENOENT;
+    record.encode(this.filestatWriter(), buf, this.syntheticFileStat(file, text.length), FT_CHAR);
     return SUCCESS;
   }
 
@@ -1063,7 +1073,7 @@ export class Wasi {
           filetype = resource.virtualFile ? FT_FILE : FT_CHAR;
         else if (resource.kind === NodeKinds.DIRECTORY) filetype = FT_DIR;
         else if (resource.kind === NodeKinds.SOCKET) filetype = resource.filetype?.() ?? FT_SOCKET;
-        else if (resource.kind === NodeKinds.PIPE) filetype = 0;
+        else if (resource.kind === NodeKinds.PIPE) filetype = FT_UNKNOWN;
         let fdflags = 0;
         if (resource.kind === NodeKinds.FILE) {
           const live = this.opts.fs.getFileFlags?.(resource.handle);

@@ -97,16 +97,16 @@ fn named_leaf() {
          (func $leaf_by_name (call $unrelated))
          (func $unrelated))";
     let bytes = common::module(wat);
-    let by_import = AnalyzeOptions::input(Some("runtime_proc.fork".into()), None);
+    let by_import = AnalyzeOptions::input(Some("runtime_proc.fork".into()));
     let analysis = analyze(&bytes, &by_import).expect("analysis");
     assert_eq!(analysis.leaf.as_ref().map(|leaf| leaf.function), Some(0));
     assert_eq!(analysis.canonical.functions, 2);
 
-    let by_name = AnalyzeOptions::input(Some("unrelated".into()), None);
+    let by_name = AnalyzeOptions::input(Some("unrelated".into()));
     let analysis = analyze(&bytes, &by_name).expect("analysis");
     assert_eq!(analysis.canonical.functions, 1, "leaf_by_name");
 
-    let missing = AnalyzeOptions::input(Some("nowhere".into()), None);
+    let missing = AnalyzeOptions::input(Some("nowhere".into()));
     assert!(matches!(
         analyze(&bytes, &missing),
         Err(wafflify::AnalyzeError::UnknownLeaf(_))
@@ -118,7 +118,6 @@ fn no_leaf_means_empty_closure() {
     let analysis = analyze_input("(module (func $a (call $b)) (func $b))");
     assert!(analysis.leaf.is_none());
     assert_eq!(analysis.canonical.functions, 0);
-    assert_eq!(analysis.projection.total(), analysis.projection.module);
 }
 
 /// A table initializer expression fills every slot of its table.
