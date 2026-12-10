@@ -1,5 +1,5 @@
 //! The WebSocket decoder's inbound memory stays within what the startup budget charges a lease for
-//! it, for the carrier's configuration. A counting allocator measures the peak while the decoder
+//! it, for the carrier's configuration on each route. A counting allocator measures the peak while the decoder
 //! reads, over a real loopback socket so no in-memory transport buffer is counted.
 
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -15,7 +15,7 @@ use waffle_relay_server::destination::Target;
 use waffle_relay_server::policy::{DestinationEntry, Limits, Policy};
 use waffle_relay_server::protocol::MAX_OPEN_BYTES;
 use waffle_relay_server::server::{self, MAX_HEAD_BYTES};
-use waffle_relay_server::websocket::{self, MAX_MESSAGE_BYTES};
+use waffle_relay_server::websocket::{self, Route};
 
 struct Counting;
 
@@ -56,17 +56,18 @@ fn frame(opcode: u8, fin: bool, payload_len: usize, payload: &[u8]) -> Vec<u8> {
     bytes
 }
 
-/// Sends `wire` to a decoder with the carrier's configuration, reads until it stalls, and returns
-/// the decoder's peak memory above what was live before the first byte, with the last message read
-/// still held.
-async fn peak(wire: Vec<u8>) -> usize {
+/// Sends `wire` to a decoder with the carrier's configuration for `route`, reads until it stalls,
+/// and returns the decoder's peak memory above what was live before the first byte, with the last
+/// message read still held.
+async fn peak(route: Route, wire: Vec<u8>) -> usize {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut client = TcpStream::connect(listener.local_addr().unwrap())
         .await
         .unwrap();
     let (server, _) = listener.accept().await.unwrap();
     let mut ws =
-        WebSocketStream::from_raw_socket(server, Role::Server, Some(websocket::config())).await;
+        WebSocketStream::from_raw_socket(server, Role::Server, Some(websocket::config(route)))
+            .await;
     let mut held = Vec::new();
     let baseline = LIVE.load(Ordering::SeqCst);
     PEAK.store(baseline, Ordering::SeqCst);
@@ -90,9 +91,10 @@ async fn peak(wire: Vec<u8>) -> usize {
     peak
 }
 
-/// The decoder's share of the pre-auth charge `server::budget` reports for a lease: the charge less
-/// the lease's request head, WebSocket write buffer and open reply.
-fn decoder_charge() -> usize {
+/// The decoder's share of the pre-auth charge `server::budget` reports for a lease on `route`: the
+/// charge less the lease's request head, the route's WebSocket write buffer and open reply. The
+/// charge covers the larger route, so the smaller one's share is its own decoder bound.
+fn decoder_charge(route: Route) -> usize {
     let entry = DestinationEntry {
         target: Target {
             host: "db.example".into(),
@@ -104,26 +106,36 @@ fn decoder_charge() -> usize {
     };
     let policy = Policy::new(&[1; 32], vec![entry], None, Limits::default(), Vec::new()).unwrap();
     let pre_auth = server::budget(&policy, None).pre_auth_bytes as usize;
-    pre_auth - MAX_HEAD_BYTES - websocket::WRITE_BUFFER_BYTES - MAX_OPEN_BYTES
+    let charge = pre_auth - MAX_HEAD_BYTES - route.write_buffer_bytes() - MAX_OPEN_BYTES;
+    assert!(charge >= route.inbound_bytes());
+    route.inbound_bytes()
 }
 
+/// One test for both routes: the allocator's counters are process-wide, so measurements must not
+/// overlap.
 #[tokio::test(flavor = "current_thread")]
 async fn the_decoder_stays_within_its_inbound_budget() {
-    let charge = decoder_charge();
-    let full = vec![7; MAX_MESSAGE_BYTES];
+    within_budget(Route::Tcp).await;
+    within_budget(Route::Udp).await;
+}
+
+async fn within_budget(route: Route) {
+    let charge = decoder_charge(route);
+    let max_message = route.max_message_bytes();
+    let full = vec![7; max_message];
     // One maximum message in one frame.
-    let single = frame(0x2, true, MAX_MESSAGE_BYTES, &full);
+    let single = frame(0x2, true, max_message, &full);
     // A fragmented message one byte short of the limit, collected one byte at a time so the
     // collector grows through every capacity step, then a maximum continuation frame that is
     // reserved in full and only partly sent while the fragments are still held.
     let mut fragmented = frame(0x2, false, 1, &[7]);
-    for _ in 1..MAX_MESSAGE_BYTES - 1 {
+    for _ in 1..max_message - 1 {
         fragmented.extend(frame(0x0, false, 1, &[7]));
     }
-    fragmented.extend(&frame(0x0, true, MAX_MESSAGE_BYTES, &full)[..MAX_MESSAGE_BYTES / 2]);
+    fragmented.extend(&frame(0x0, true, max_message, &full)[..max_message / 2]);
     // A complete fragmented message of the maximum size, collected one byte at a time and held.
     let mut collected = frame(0x2, false, 1, &[7]);
-    for _ in 1..MAX_MESSAGE_BYTES - 1 {
+    for _ in 1..max_message - 1 {
         collected.extend(frame(0x0, false, 1, &[7]));
     }
     collected.extend(frame(0x0, true, 1, &[7]));
@@ -132,8 +144,8 @@ async fn the_decoder_stays_within_its_inbound_budget() {
         ("fragmented", fragmented),
         ("collected", collected),
     ] {
-        let peak = peak(wire).await;
-        println!("{name}: peak {peak} of {charge}");
+        let peak = peak(route, wire).await;
+        println!("{route:?} {name}: peak {peak} of {charge}");
         assert!(peak <= charge, "{name}: peak {peak} over {charge}");
     }
 }

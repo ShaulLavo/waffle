@@ -89,6 +89,10 @@ pub struct StreamEvent {
     /// to 4004; on WebTransport the application code of its reset, 3 for a protocol violation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reset_code: Option<u16>,
+    /// A UDP association's datagram tally, on its `close` event. `sentBytes` and `receivedBytes`
+    /// then count datagram payload to and from its peers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub udp: Option<crate::udp::TallySnapshot>,
 }
 
 /// The application's worst-case memory budget, logged once after the ready line. Each phase has a
@@ -100,7 +104,8 @@ pub struct Budget {
     /// or refusal.
     pub leases: u64,
     pub pre_auth_bytes: u64,
-    /// Admitted streams (opening, open or draining) and the bytes each may hold.
+    /// Admitted streams (opening, open or draining) and the bytes each may hold. A UDP association
+    /// takes a stream slot, so `streamBytes` is the larger of a TCP stream's and an association's.
     pub streams: u64,
     pub stream_bytes: u64,
     /// DNS lookups in flight (two per opening stream and one per relay lease serving `/v1/dns`)

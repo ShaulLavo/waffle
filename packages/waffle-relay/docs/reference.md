@@ -1,18 +1,19 @@
 # Relay reference
 
 - `@waffle-os/relay` exports `createRelayConnect`, `RelayConnectError`, `RelayConnectOptions`,
-  `RelayFetch`, `TcpTarget`, `TcpRemote` and `TcpStream`.
+  `RelayFetch`, `TcpTarget`, `TcpRemote`, `TcpStream`, `UdpFamily`, `UdpTarget`, `UdpPeer` and
+  `UdpAssociation`.
 - `@waffle-os/relay/node` exports `createNodeWebSocket` and `createNodeFetch` for Node and Bun
   clients.
 - `@waffle-os/relay/token` exports `mintRelayToken` for trusted token issuers.
 
 ## TCP client
 
-`createRelayConnect({ endpoint, getToken, carriers?, webSocket?, fetch?, windowBytes?, connectTimeoutMs? })` returns `{ connect, resolve, carrier, revoke, close }`. It imports no Waffle outbound connector module. Its stream shape is structurally compatible with a page-owned connector.
+`createRelayConnect({ endpoint, getToken, carriers?, webSocket?, fetch?, windowBytes?, connectTimeoutMs? })` returns `{ connect, resolve, datagram, carrier, revoke, close }`. It imports no Waffle outbound connector module. Its stream shape is structurally compatible with a page-owned connector.
 
 `endpoint` is an HTTPS root URL without credentials, query or fragment. HTTP is accepted only for `localhost`, `127.0.0.1` and `[::1]`. `getToken` runs for every connect. Tokens never enter the URL or guest state. Both carrier implementations load dynamically on the first connection. The default order is `["webtransport", "websocket"]`. WebTransport selection includes authenticated discovery, a ready session and creation of a bidirectional stream. That carrier setup has a three-second deadline. An unavailable API, invalid hash, discovery failure, session failure, stream-creation failure or setup timeout can select one WebSocket attempt before the open header is submitted. If setup fails on a reused WebTransport session, that connect falls back without starting cooldown. The client takes the old session out of selection and lets its streams drain while the next connect opens a fresh session. One retired session can drain at a time. While that slot is occupied, another session with a failed allocation stays selectable. Only a failed probe on a session created for that connect can start the five-minute WebSocket preference. Submitting the open header hands the target dial to the relay. From then on only the client deadline below applies, so a target that takes longer than three seconds to accept still opens over WebTransport, and a target timeout reports `ETIMEDOUT`. A failure after header submission is final, even if no reply arrived: the client never sends a second header and never falls back to WebSocket for that connect. A later independent connect can establish a fresh session. No established byte stream is replayed.
 
-Browsers supply Origin. Node and Bun pass `webSocket: createNodeWebSocket(origin)`, imported from `@waffle-os/relay/node`. This adapter sets the exact page origin, disables compression and redirects, and caps messages at 64 KiB plus one type byte. For the HTTP routes (`resolve` and WebTransport discovery) they pass `fetch: createNodeFetch(origin)`, which sends the same origin. Custom `webSocket` and `fetch` functions are trusted host adapters, not guest input.
+Browsers supply Origin. Node and Bun pass `webSocket: createNodeWebSocket(origin)`, imported from `@waffle-os/relay/node`. This adapter sets the exact page origin, disables compression and redirects, and caps messages at 64 KiB plus one type byte on `/v1/tcp` and at 66,056 bytes on `/v1/udp`. For the HTTP routes (`resolve` and WebTransport discovery) they pass `fetch: createNodeFetch(origin)`, which sends the same origin. Custom `webSocket` and `fetch` functions are trusted host adapters, not guest input.
 
 `connect({ host, port, names? }, signal)` resolves after the successful open reply. `names` (at most two hostnames) may accompany only a numeric `host`; see pinned admission below. The result contains `readable`, `writable`, `remote` and diagnostic `counters`. Reader EOF is the target's FIN. Writer close sends FIN without ending reads. Abort, carrier loss and revocation reset the connection. Reader cancellation normally resets too. After writer FIN, reader cancellation instead discards replies while preserving already-sent uploads until both FINs or the drain deadline. Established connections never reconnect. `revoke()` fences admission synchronously. `close()` also joins allocated carrier cleanup. A caller-aborted connection retains the caller's abort reason. Other failures use redacted `RelayConnectError.code` values.
 
@@ -26,6 +27,22 @@ with the relay's reply bytes. It takes a fresh token from `getToken`, sends it o
 request rejects with `RelayConnectError`: `EACCES` for auth or Origin, `ECONNREFUSED` for a limit,
 `ETIMEDOUT` at the deadline, `ENETUNREACH` when the relay is unreachable or shutting down, and
 `ECONNRESET` for a malformed query or reply. DNS outcomes such as `NXDOMAIN` arrive as replies.
+
+## UDP client
+
+`datagram.open(family, signal)` opens one UDP association over `GET /v1/udp`, WebSocket only, and
+resolves after the success reply. `family` is `4` or `6`. It takes a fresh token from `getToken` and
+shares the connect deadline, `revoke()` and `close()`. The signal stays attached after the open:
+aborting it, revocation and `close()` end the association with `ECONNRESET`. A refused open rejects
+with the TCP open's error codes.
+
+The association has `trySend({ host, port, names? }, bytes)`, `writable()`, `onDatagram(handler)`,
+`closed` and `close()`. `host` is an IP literal and `names` (at most two hostnames) may admit it, as
+a TCP pin's do. `trySend` returns false while the carrier holds more than 256 KiB, until
+`writable()` settles, and throws `EACCES` for a target or payload the relay would refuse, such as an
+IPv6 peer on a family `4` association (an IPv4-mapped address is its IPv4 peer).
+`onDatagram` receives each datagram with its `{ address, port, family }` source. `closed` settles
+with the failure that ended the association, or undefined after `close()`.
 
 ## Native server
 
@@ -113,6 +130,54 @@ These two rules apply on both carriers:
 
 Before open, auth, origin and policy errors map to `EACCES`, limits and refusal to `ECONNREFUSED`, DNS failure to `ENOTFOUND`, connect timeout to `ETIMEDOUT`, and target unreachability to `EHOSTUNREACH`. Carrier loss before a reply maps to `ENETUNREACH`, except on WebTransport after the open header is handed off: the relay may already be dialing the target, so that loss maps to `ECONNRESET` and the connect is final. After open, resets map to `ECONNRESET`.
 
+## UDP protocol v1
+
+`GET /v1/udp` upgrades to one WebSocket per guest UDP socket, with the TCP route's Origin and
+pre-authentication rules. The first message is UTF-8 JSON text, at most 8 KiB:
+
+```json
+{ "v": 1, "token": "<app-owned token>", "family": 4 }
+```
+
+The reply is `{ v: 1, ok: true }` or `{ v: 1, ok: false, code }`, then a close with 4001. A token
+without a `udp` claim, or with an empty one, is `relay-auth`. The open holds one of the subject's
+`maxConnectionsPerSubject` slots for the association's life and counts one attempt. Family `6`
+opens a dual-stack socket that also reaches IPv4 peers; family `4` reaches IPv4 only.
+
+After the reply every message is binary, at most 66,056 bytes in either direction. Integers are
+big-endian. A client datagram is:
+
+| Bytes      | Field                                               |
+| ---------- | --------------------------------------------------- |
+| 1          | type `0`                                            |
+| 2          | destination port, 1 to 65535                        |
+| 1          | address family, `4` or `6`                          |
+| 4 or 16    | destination address                                 |
+| 1          | name count, 0 to 2                                  |
+| 1 + n each | name length (1 to 253) and canonical hostname bytes |
+| rest       | payload, at most 65,527 bytes                       |
+
+A server datagram is type `0`, family, source port, source address and payload. A larger message,
+another type, a bad field, an address the association's family cannot reach, a name that is not
+one canonical hostname, or text closes the association with 1008. Close 1000 from the client ends
+it. Reset codes are those of the TCP route.
+
+Each datagram to a peer without a live lease runs pinned admission for transport `udp`, under
+`connectTimeoutMs`. Every attempt, admitted or denied, counts against the subject's
+`attemptsPerMinute`. Past the token's `exp`, such a datagram is dropped before any lookup or
+attempt. Admissions run one at a time, so a slow one also holds back datagrams to leased peers
+until it finishes. A denied datagram is dropped; the association stays open. Only a datagram the
+socket sent installs a lease for its exact address and port. Inbound datagrams are delivered only
+from a live lease; others are dropped. A lease lives until the earliest of the token's `exp`, the
+shortest TTL on the admitting name's CNAME chain and addresses (five minutes for a literal), and
+five minutes without a send. Its expiry is absolute: a send refreshes only the idle limit. An
+expired lease, including one whose answer expired during admission, is not used, and the next
+datagram admits again. An association holds at most 64 live leases; a datagram to a 65th peer is
+dropped. Every client datagram counts against `udpDatagramsPerSecond` and `udpBytesPerSecond` per
+subject before any lease or admission; over either limit, it is dropped. Up to 256 datagrams or
+256 KiB wait for the client, the one being written included; more are dropped. Idle timeout applies
+to the association.
+
 ## TCP limits and diagnostics
 
 | `tcp.limits` field         | Default |
@@ -126,11 +191,16 @@ Before open, auth, origin and policy errors map to `EACCES`, limits and refusal 
 | `connectTimeoutMs`         |   10000 |
 | `idleTimeoutMs`            |  900000 |
 | `windowBytes`              |  262144 |
+| `udpDatagramsPerSecond`    |    1000 |
+| `udpBytesPerSecond`        | 4194304 |
 
 The subject is `sub`, or a SHA-256 token hash when `sub` is absent. Rate accounting uses fixed one-minute windows. Inactive expired subjects are removed before admission. The bounded subject table rejects new subjects when full. Header and window limits may be lowered, not raised above protocol maxima. Client and server windows need not match. Each sender obeys the peer's mandatory advertised window. Idle timeout `0` disables that timer.
 
-Loopback `GET /diagnostics` reports `activeStreams`, `activeSessions`, `activeLeases` and per-stream
-`flows`. A flow reports `toTargetBytes` (upload waiting for the target), `toClientBytes` (download
+Loopback `GET /diagnostics` reports `activeStreams`, `activeSessions`, `activeLeases`, per-stream
+`flows` and `udp`. `udp` holds the live `associations` and cumulative datagram counters: `sent`,
+`sentBytes`, `received`, `receivedBytes`, and drops by cause (`denied`, `rateLimited`,
+`leaseOverflow`, `expired`, `sendFailed`, `unleased`, `toClientDropped`). Each association's close
+event carries the same counters. A flow reports `toTargetBytes` (upload waiting for the target), `toClientBytes` (download
 handed to the carrier and awaiting credit), `serverBufferedBytes` (read from the target and waiting
 for handoff), and cumulative `targetReadBytes`, `payloadHandedToCarrier`, `creditHandedToCarrier`
 and `creditApplied`. The server reads from the target only with available client credit.

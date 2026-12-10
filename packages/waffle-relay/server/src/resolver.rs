@@ -12,6 +12,9 @@
 //! - The dialer receives exactly one admitted numeric address, never a name.
 //! - A numeric `host` is a pin (ADR 008): a candidate vouches for it only when the pin is the
 //!   public literal itself or appears in the name's complete, classified answer set.
+//! - Every complete answer carries its expiry: the shortest TTL on the CNAME path that produced
+//!   it (the links followed and the address records), fixed as an instant when the reply arrived.
+//!   UDP peer leases end there; nothing renews it.
 //!
 //! A reply's CNAME chain is followed only once validated ([`crate::chain`]); an invalid chain
 //! fails closed as `dns-failed`. Grants are exact names and every dialed address is classified.
@@ -57,8 +60,31 @@ pub enum Family {
 /// One family's outcome. `Incomplete` covers every outcome other than an answer or "no records".
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Answer {
-    Complete(Vec<IpAddr>),
+    Complete(Addresses),
     Incomplete,
+}
+
+/// A complete answer: every address of the family (none for "no records") and the instant the
+/// shortest TTL on its CNAME path runs out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Addresses {
+    pub list: Vec<IpAddr>,
+    pub expires: Instant,
+}
+
+/// The largest TTL a record can carry (RFC 2181 section 8). A path with no records at all expires
+/// this far out.
+pub const MAX_TTL_SECONDS: u32 = i32::MAX as u32;
+
+impl Answer {
+    /// `list`, valid for `ttl_seconds` from now.
+    pub fn lasting(list: Vec<IpAddr>, ttl_seconds: u32) -> Answer {
+        let ttl = Duration::from_secs(ttl_seconds.min(MAX_TTL_SECONDS).into());
+        Answer::Complete(Addresses {
+            list,
+            expires: Instant::now() + ttl,
+        })
+    }
 }
 
 /// The resolver seam. Conformance resolver rows and unit tests substitute it; the server uses
@@ -84,39 +110,44 @@ pub async fn resolve_destination<R: Resolve>(
         return Ok(SocketAddr::new(ip, port));
     }
     let answers = resolve_name(&destination.target.host, resolver, deadline).await?;
-    Ok(SocketAddr::new(select(&answers), port))
+    Ok(SocketAddr::new(select(&answers.list), port))
 }
 
 /// Whether `candidate` vouches for the numeric `pin` (ADR 008 pinned admission): a literal when
 /// it is the public pin itself, a name when its complete, classified answer set contains the pin.
 /// A name that cannot vouch, whatever the reason, is `destination-denied`; only the open's budget
 /// running out is `target-timeout`. No address is selected: the caller dials exactly the pin.
+///
+/// A name vouches until its answer expires, which it returns; a literal has no DNS bound (`None`).
 pub async fn vouches<R: Resolve>(
     candidate: &Target,
     pin: IpAddr,
     resolver: &R,
     deadline: Instant,
-) -> Result<(), TcpErrorCode> {
+) -> Result<Option<Instant>, TcpErrorCode> {
     let answers = match candidate.ip() {
-        Some(literal) => classify(&[literal]).map(|()| vec![literal]),
-        None => resolve_name(&candidate.host, resolver, deadline).await,
+        Some(literal) => classify(&[literal]).map(|()| (vec![literal], None)),
+        None => resolve_name(&candidate.host, resolver, deadline)
+            .await
+            .map(|answers| (answers.list, Some(answers.expires))),
     };
-    let answers = answers.map_err(|code| match code {
+    let (answers, expires) = answers.map_err(|code| match code {
         TcpErrorCode::TargetTimeout => code,
         _ => TcpErrorCode::DestinationDenied,
     })?;
     if !answers.contains(&pin) {
         return Err(TcpErrorCode::DestinationDenied);
     }
-    Ok(())
+    Ok(expires)
 }
 
-/// Both families of `name`, looked up together within `deadline`, then classified as a whole.
+/// Both families of `name`, looked up together within `deadline`, then classified as a whole. The
+/// set expires when the first family's answer does.
 async fn resolve_name<R: Resolve>(
     name: &str,
     resolver: &R,
     deadline: Instant,
-) -> Result<Vec<IpAddr>, TcpErrorCode> {
+) -> Result<Addresses, TcpErrorCode> {
     let both = async {
         tokio::join!(
             resolver.lookup(name, Family::V4),
@@ -129,9 +160,10 @@ async fn resolve_name<R: Resolve>(
     let (Answer::Complete(v4), Answer::Complete(v6)) = answers else {
         return Err(TcpErrorCode::DnsFailed);
     };
-    let answers: Vec<IpAddr> = v4.into_iter().chain(v6).collect();
-    classify(&answers)?;
-    Ok(answers)
+    let expires = v4.expires.min(v6.expires);
+    let list: Vec<IpAddr> = v4.list.into_iter().chain(v6.list).collect();
+    classify(&list)?;
+    Ok(Addresses { list, expires })
 }
 
 /// No answer is `dns-failed`; any answer outside global unicast denies the whole set.
@@ -855,7 +887,8 @@ fn exchanged(code: ResponseCode, answers: Vec<Record>) -> Option<Exchange> {
 enum Step {
     Done(Answer),
     /// The reply holds only a CNAME chain for the question, ending at this name: ask it next.
-    Alias(Name),
+    /// The TTL is the shortest on the path so far, the chain's links included.
+    Alias(Name, u32),
 }
 
 impl Resolve for SystemResolver {
@@ -868,13 +901,14 @@ impl Resolve for SystemResolver {
         let Ok(mut question) = Name::from_ascii(format!("{name}.")) else {
             return Answer::Incomplete;
         };
+        let mut ttl = MAX_TTL_SECONDS;
         for _ in 0..=MAX_CHAIN {
             let query = Query::query(question.clone(), record_type);
             let Exchange::Answered { code, answers } = self.exchange(&query).await else {
                 return Answer::Incomplete;
             };
-            match decide(code, &answers, &question, record_type) {
-                Step::Alias(target) => question = target,
+            match decide(code, &answers, &question, record_type, ttl) {
+                Step::Alias(target, path_ttl) => (question, ttl) = (target, path_ttl),
                 Step::Done(answer) => return answer,
             }
         }
@@ -885,31 +919,39 @@ impl Resolve for SystemResolver {
 
 /// An answered exchange is NOERROR or NXDOMAIN. A NOERROR reply can answer for the end of its
 /// validated chain, or send the lookup there for another question. An invalid chain fails closed.
+/// `ttl` is the shortest TTL on the path before this reply; the answer's expiry also takes the
+/// chain's links and the address records into account.
 fn decide(
     code: ResponseCode,
     answers: &[Record],
     question: &Name,
     record_type: RecordType,
+    ttl: u32,
 ) -> Step {
     if code != ResponseCode::NoError {
-        return Step::Done(Answer::Complete(Vec::new()));
+        return Step::Done(Answer::lasting(Vec::new(), ttl));
     }
     let Some(chain) = chain::follow(question, answers) else {
         return Step::Done(Answer::Incomplete);
     };
-    let found = addresses(answers, chain.end, record_type);
-    if found.is_empty() && chain.end != question {
-        return Step::Alias(chain.end.clone());
+    let ttl = chain.links.iter().map(|link| link.ttl).fold(ttl, u32::min);
+    let records = addresses(answers, chain.end, record_type);
+    if records.is_empty() && chain.end != question {
+        return Step::Alias(chain.end.clone(), ttl);
     }
-    Step::Done(Answer::Complete(found))
+    let ttl = records.iter().map(|record| record.ttl).fold(ttl, u32::min);
+    let found = records
+        .iter()
+        .filter_map(|record| record.data.ip_addr())
+        .collect();
+    Step::Done(Answer::lasting(found, ttl))
 }
 
-fn addresses(records: &[Record], owner: &Name, record_type: RecordType) -> Vec<IpAddr> {
+fn addresses<'a>(records: &'a [Record], owner: &Name, record_type: RecordType) -> Vec<&'a Record> {
     records
         .iter()
         .filter(|record| record.dns_class == DNSClass::IN && &record.name == owner)
-        .filter(|record| record.record_type() == record_type)
-        .filter_map(|record| record.data.ip_addr())
+        .filter(|record| record.record_type() == record_type && record.data.ip_addr().is_some())
         .collect()
 }
 
@@ -932,7 +974,7 @@ mod tests {
     }
 
     fn ips(list: &[&str]) -> Answer {
-        Answer::Complete(list.iter().map(|ip| ip.parse().unwrap()).collect())
+        Answer::lasting(list.iter().map(|ip| ip.parse().unwrap()).collect(), 300)
     }
 
     fn named(host: &str) -> Destination {

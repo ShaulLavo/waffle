@@ -23,7 +23,8 @@ export interface ClientWebSocket {
   listen(events: WebSocketEvents): () => void;
   terminate?(): void;
 }
-function browserWebSocket(url: string): ClientWebSocket {
+/** The page's own WebSocket, as a client adapter. Browsers supply Origin themselves. */
+export function browserWebSocket(url: string): ClientWebSocket {
   const ws = new WebSocket(url);
   ws.binaryType = "arraybuffer";
   return {

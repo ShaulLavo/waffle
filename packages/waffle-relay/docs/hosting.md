@@ -35,7 +35,8 @@ Enable it only when the resolver serves the public DNS view. Single-label, reser
 private-network names stay limited to the destinations you list.
 The route asks the system resolver, or the `tcp.resolver.nameservers` list when it is set.
 
-Put the HTTP listener behind an HTTPS proxy that preserves Origin and WebSocket upgrades. To
+Put the HTTP listener behind an HTTPS proxy that preserves Origin and WebSocket upgrades on
+`/v1/tcp` and `/v1/udp`. To
 enable WebTransport, configure `tcp.webtransport` and publish its UDP listener separately.
 
 ```json

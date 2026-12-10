@@ -1,4 +1,5 @@
-//! The WebSocket carrier: `GET /v1/tcp` upgrades to one WebSocket per TCP stream.
+//! The WebSocket carrier: `GET /v1/tcp` upgrades to one WebSocket per TCP stream, and
+//! `GET /v1/udp` to one per UDP association ([`crate::udp`]).
 //!
 //! One task owns one WebSocket. Its first message must be the open header, within
 //! `headerTimeoutMs`; [`crate::stream::serve_open`] then admits, dials and relays. Any message from
@@ -39,14 +40,45 @@ use crate::server::Relay;
 use crate::stream::{
     self, Carrier, End, HEADER_TIMEOUT, Inbox, Outcome, PROTOCOL, Record, SHUTDOWN, within,
 };
+use crate::udp;
 
-/// The carrier's socket read size. Incoming messages accumulate up to [`MAX_MESSAGE_BYTES`].
+/// The carrier's socket read size. Incoming messages accumulate up to the route's message cap.
 pub const READ_BUFFER_BYTES: usize = 16 * 1024;
 /// One DATA message: the type byte and 64 KiB of payload.
 pub const MAX_MESSAGE_BYTES: usize = MAX_DATA_BYTES + 1;
 /// A WebSocket frame header is at most 14 bytes.
 const FRAME_HEADER_BYTES: usize = 14;
-/// What the pinned tungstenite 0.30 decoder can hold for one carrier under [`config`]:
+
+/// The two routes that upgrade, each with its own message cap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Route {
+    /// `GET /v1/tcp`: one TCP stream, messages of at most [`MAX_MESSAGE_BYTES`].
+    Tcp,
+    /// `GET /v1/udp`: one UDP association, messages of at most [`udp::MAX_MESSAGE_BYTES`].
+    Udp,
+}
+
+impl Route {
+    pub const fn max_message_bytes(self) -> usize {
+        match self {
+            Route::Tcp => MAX_MESSAGE_BYTES,
+            Route::Udp => udp::MAX_MESSAGE_BYTES,
+        }
+    }
+
+    /// What the decoder can hold for one carrier of this route; see [`inbound_bytes`].
+    pub const fn inbound_bytes(self) -> usize {
+        inbound_bytes(self.max_message_bytes())
+    }
+
+    /// The library's write buffer: one outbound frame plus one control frame.
+    pub const fn write_buffer_bytes(self) -> usize {
+        self.max_message_bytes() + 2 * FRAME_HEADER_BYTES + 128
+    }
+}
+
+/// What the pinned tungstenite 0.30 decoder can hold for one carrier whose messages are at most
+/// `max_message` bytes, under [`config`]:
 ///
 /// - The frame buffer reserves a whole declared frame on top of up to one read of buffered bytes,
 ///   and a frame's payload can keep that buffer alive while the next one is reserved: two buffers
@@ -55,35 +87,43 @@ const FRAME_HEADER_BYTES: usize = 14;
 ///   next frame is read, and while the collector grows to the power of two above the limit its old
 ///   half-size buffer is still live.
 ///
-/// `tests/websocket_memory.rs` measures the decoder against this bound.
-pub const INBOUND_BYTES: usize = 2 * (READ_BUFFER_BYTES + FRAME_HEADER_BYTES + MAX_MESSAGE_BYTES)
-    + 3 * MAX_MESSAGE_BYTES.next_power_of_two() / 2;
-/// The library's write buffer: one outbound frame plus one control frame (a pong or the close).
-pub const WRITE_BUFFER_BYTES: usize = MAX_MESSAGE_BYTES + 2 * FRAME_HEADER_BYTES + 128;
+/// `tests/websocket_memory.rs` measures the decoder against this bound for both routes.
+pub const fn inbound_bytes(max_message: usize) -> usize {
+    2 * (READ_BUFFER_BYTES + FRAME_HEADER_BYTES + max_message)
+        + 3 * max_message.next_power_of_two() / 2
+}
+/// The TCP route's decoder bound.
+pub const INBOUND_BYTES: usize = Route::Tcp.inbound_bytes();
+/// The TCP route's write buffer: one outbound frame plus one control frame (a pong or the close).
+pub const WRITE_BUFFER_BYTES: usize = Route::Tcp.write_buffer_bytes();
 
 type Upgrade = WebSocketStream<TokioIo<Upgraded>>;
 
 /// The byte stream under a carrier: the upgraded connection, or an in-memory pipe in tests.
-trait Io: AsyncRead + AsyncWrite + Unpin {}
+pub(crate) trait Io: AsyncRead + AsyncWrite + Unpin {}
 
 impl<S> Io for S where S: AsyncRead + AsyncWrite + Unpin {}
 
-/// The carrier's WebSocket limits. [`INBOUND_BYTES`] bounds what the decoder can hold under them.
-pub fn config() -> WebSocketConfig {
+/// The carrier's WebSocket limits for `route`. [`Route::inbound_bytes`] bounds what the decoder
+/// can hold under them.
+pub fn config(route: Route) -> WebSocketConfig {
+    let maximum = route.max_message_bytes();
     WebSocketConfig::default()
         .read_buffer_size(READ_BUFFER_BYTES)
         .write_buffer_size(0)
-        .max_write_buffer_size(WRITE_BUFFER_BYTES)
-        .max_message_size(Some(MAX_MESSAGE_BYTES))
-        .max_frame_size(Some(MAX_MESSAGE_BYTES))
+        .max_write_buffer_size(route.write_buffer_bytes())
+        .max_message_size(Some(maximum))
+        .max_frame_size(Some(maximum))
 }
 
-/// Answers `GET /v1/tcp`. A valid handshake from a disallowed Origin, or one that finds every
-/// stream slot taken, is still upgraded so the client receives a refusal reply, as before.
+/// Answers `GET /v1/tcp` and `GET /v1/udp`. A valid handshake from a disallowed Origin, or one
+/// that finds every stream slot taken, is still upgraded so the client receives a refusal reply,
+/// as before. A UDP association takes one stream slot.
 pub fn upgrade(
     relay: &Arc<Relay>,
     logger: &Logger,
     lease: Arc<Lease>,
+    route: Route,
     mut request: Request<Incoming>,
 ) -> Response<Full<Bytes>> {
     if request.method() != Method::GET {
@@ -106,13 +146,15 @@ pub fn upgrade(
         let Ok(upgraded) = upgrading.await else {
             return;
         };
-        let ws =
-            WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, Some(config()))
-                .await;
+        let io = TokioIo::new(upgraded);
+        let ws = WebSocketStream::from_raw_socket(io, Role::Server, Some(config(route))).await;
         let id = relay_task.next_id();
-        match admitted {
-            Ok(reservation) => serve(ws, &relay_task, &logger, reservation, id).await,
-            Err(code) => refuse_upgrade(ws, &logger, code, id).await,
+        match (admitted, route) {
+            (Ok(reservation), Route::Tcp) => serve(ws, &relay_task, &logger, reservation, id).await,
+            (Ok(reservation), Route::Udp) => {
+                udp::serve(ws, &relay_task, &logger, reservation, id).await
+            }
+            (Err(code), _) => refuse_upgrade(ws, &logger, code, id).await,
         }
         drop(lease);
     });
@@ -176,7 +218,11 @@ async fn refuse_upgrade(mut ws: Upgrade, logger: &Logger, code: TcpErrorCode, id
 /// Sends a refusal reply and closes with `close_code`, waiting at most [`DRAIN`] for the client. A
 /// refused upgrade closes with 1000; a refused open closes with the target-reset code, 4001, the
 /// WebSocket twin of the WebTransport denial's code 1.
-async fn refuse<S: Io>(ws: &mut WebSocketStream<S>, code: TcpErrorCode, close_code: CloseCode) {
+pub(crate) async fn refuse<S: Io>(
+    ws: &mut WebSocketStream<S>,
+    code: TcpErrorCode,
+    close_code: CloseCode,
+) {
     let reply = Message::text(protocol::refusal_reply(code));
     let _ = tokio::time::timeout(DRAIN, async {
         if ws.send(reply).await.is_ok() {
@@ -186,8 +232,10 @@ async fn refuse<S: Io>(ws: &mut WebSocketStream<S>, code: TcpErrorCode, close_co
     .await;
 }
 
+/// Relay close codes are this base plus a relay code: 4001 through 4004.
+pub const RELAY_CLOSE_BASE: u16 = 4000;
 /// The target-reset close code, also sent after an open's refusal reply.
-const OPEN_REFUSED: u16 = 4001;
+pub(crate) const OPEN_REFUSED: u16 = RELAY_CLOSE_BASE + 1;
 
 /// One WebSocket as the stream core drives it.
 struct Ws<C>(C);
@@ -278,6 +326,11 @@ fn peer_closed(frame: Option<CloseFrame>, inbox: &Inbox) -> End {
     End::PeerClosed("carrier-loss")
 }
 
+/// A failed read, as [`carrier_failure`] judges it.
+pub(crate) fn read_failure(error: WsError) -> End {
+    carrier_failure(Some(Err(error)))
+}
+
 /// A message that is not allowed in its phase, or a failed read. A carrier that ends without a
 /// close frame (EOF, a reset, or tungstenite's `ResetWithoutClosingHandshake`) is carrier loss,
 /// not a protocol violation.
@@ -296,7 +349,7 @@ fn carrier_failure(message: Option<Result<Message, WsError>>) -> End {
 fn close_code(end: End) -> Option<CloseCode> {
     match end {
         End::Fin => Some(CloseCode::Normal),
-        End::Reset(code, _) => Some(CloseCode::Library(4000 + code)),
+        End::Reset(code, _) => Some(CloseCode::Library(RELAY_CLOSE_BASE + code)),
         End::Protocol(_) => Some(CloseCode::Policy),
         End::PeerClosed(_) | End::Lost => None,
     }
@@ -344,6 +397,16 @@ async fn read_header<S: Io>(
     ws: &mut WebSocketStream<S>,
     relay: &Relay,
 ) -> Result<protocol::OpenHeader, Outcome> {
+    let text = read_open_text(ws, relay).await?;
+    protocol::parse_open(&text, relay.policy.limits.max_open_bytes as usize)
+        .map_err(|_| Outcome::Refused(TcpErrorCode::Protocol))
+}
+
+/// The first message, text of at most 8 KiB, within `headerTimeoutMs`. Both routes open with it.
+pub(crate) async fn read_open_text<S: Io>(
+    ws: &mut WebSocketStream<S>,
+    relay: &Relay,
+) -> Result<String, Outcome> {
     let timeout = Duration::from_millis(u64::from(relay.policy.limits.header_timeout_ms));
     let deadline = tokio::time::Instant::now() + timeout;
     let text = tokio::select! {
@@ -353,9 +416,7 @@ async fn read_header<S: Io>(
             header.unwrap_or(Err(HEADER_TIMEOUT))
         }
     };
-    let text = text.map_err(Outcome::Ended)?;
-    protocol::parse_open(&text, relay.policy.limits.max_open_bytes as usize)
-        .map_err(|_| Outcome::Refused(TcpErrorCode::Protocol))
+    text.map_err(Outcome::Ended)
 }
 
 async fn first_text<S: Io>(ws: &mut WebSocketStream<S>) -> Result<String, End> {
@@ -373,7 +434,16 @@ async fn first_text<S: Io>(ws: &mut WebSocketStream<S>) -> Result<String, End> {
 
 /// Closes the carrier for `end`, waiting at most [`DRAIN`] for the client's close.
 async fn finish<S: Io>(ws: &mut WebSocketStream<S>, end: End) {
-    if let Some(code) = close_code(end) {
+    finish_with(ws, end, close_code(end)).await;
+}
+
+/// Closes the carrier with `code`, or completes a client's close, waiting at most [`DRAIN`].
+pub(crate) async fn finish_with<S: Io>(
+    ws: &mut WebSocketStream<S>,
+    end: End,
+    code: Option<CloseCode>,
+) {
+    if let Some(code) = code {
         return close(ws, code).await;
     }
     if let End::PeerClosed(_) = end {
@@ -672,8 +742,12 @@ mod tests {
             let relay = relay.clone();
             async move {
                 let (logger, _writer) = Logger::start(log_output);
-                let ws =
-                    WebSocketStream::from_raw_socket(server, Role::Server, Some(config())).await;
+                let ws = WebSocketStream::from_raw_socket(
+                    server,
+                    Role::Server,
+                    Some(config(Route::Tcp)),
+                )
+                .await;
                 serve(ws, &relay, &logger, reservation, 1).await;
             }
         });

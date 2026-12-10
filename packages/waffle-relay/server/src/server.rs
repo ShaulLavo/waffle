@@ -45,7 +45,8 @@ use crate::protocol::{
     DNS_PATH, DRAIN, MAX_DATA_BYTES, MAX_OPEN_BYTES, SESSION_PATH, TCP_PATH, TOKEN_PATH,
 };
 use crate::resolver::SystemResolver;
-use crate::websocket;
+use crate::udp::{self, UDP_PATH};
+use crate::websocket::{self, Route as WsRoute};
 use crate::webtransport::{self, endpoint};
 
 /// Relay-listener leases beyond `maxConnections`: room for health checks and refused upgrades
@@ -70,6 +71,8 @@ pub struct Relay {
     pub leases: Leases,
     pub resolver: SystemResolver,
     pub flows: Arc<Flows>,
+    /// Live UDP associations and their summed datagram tally.
+    pub udp: udp::Totals,
     /// The WebTransport carrier's leases, sessions and discovery. Empty without the carrier.
     pub webtransport: Arc<endpoint::State>,
     pub listen: SocketAddr,
@@ -122,7 +125,8 @@ impl Relay {
 
     /// The conformance contract's `GET /diagnostics` shape. `activeStreams`, `activeSessions` and
     /// `activeLeases` (both carriers' pools) are read by gates A2/A3 and groups 1 and 4, `flows` by
-    /// group 6, `ready` by the launcher.
+    /// group 6, `ready` by the launcher, and `udp` (live associations and the datagram tally) by
+    /// the UDP rows.
     fn diagnostics(&self) -> serde_json::Value {
         let leases = self.leases.counts().active + self.webtransport.leases.counts().active;
         json!({
@@ -131,6 +135,7 @@ impl Relay {
             "activeSessions": self.webtransport.active_sessions(),
             "activeLeases": leases,
             "flows": self.flows.snapshot(),
+            "udp": self.udp.snapshot(),
         })
     }
 }
@@ -146,6 +151,7 @@ impl Relay {
             policy,
             resolver: SystemResolver::with(vec![unused], crate::resolver::Retry::DEFAULT),
             flows: Arc::default(),
+            udp: udp::Totals::default(),
             webtransport: Arc::default(),
             listen: unused,
             shutdown: CancellationToken::new(),
@@ -187,6 +193,7 @@ where
         policy: config.policy,
         resolver,
         flows: Arc::default(),
+        udp: udp::Totals::default(),
         webtransport: Arc::default(),
         listen,
         shutdown: CancellationToken::new(),
@@ -275,11 +282,16 @@ const SHUTDOWN_CODE: u32 = 4;
 /// The application's worst case, from the configured caps and the libraries' configured limits.
 ///
 /// - A relay connection (one lease) holds at most its request head, the WebSocket decoder's inbound
-///   buffers ([`websocket::INBOUND_BYTES`]), the WebSocket write buffer and one reply.
+///   buffers ([`WsRoute::inbound_bytes`]), the WebSocket write buffer and one reply, for the route
+///   with the larger message cap (`/v1/udp`).
 /// - An admitted stream adds its upload store (one receive window), one target read and one
-///   outbound frame.
-/// - Each opening stream runs at most [`policy::LOOKUPS_PER_OPEN`] DNS lookups: A and AAAA for
-///   each candidate name of a pinned open.
+///   outbound frame. A UDP association takes the same slot and adds
+///   [`udp::ASSOCIATION_BYTES`]: its to-client queue (the frame being written included), socket
+///   read buffer and lease table. The outbound message held through an admission is the decoder's
+///   last message, inside the lease's inbound share. A slot is charged the larger of the two.
+/// - Each opening stream, and each UDP association admitting a new peer (one admission at a
+///   time), runs at most [`policy::LOOKUPS_PER_OPEN`] DNS lookups: A and AAAA for each candidate
+///   name of a pinned open.
 /// - A `/v1/dns` request holds its lease, its head, a body of at most
 ///   [`dns::MAX_MESSAGE_BYTES`] and the rebuilt reply, and runs one lookup. Every relay lease
 ///   (not the diagnostics ones) can hold one, so a lease holds the larger of the WebSocket and DNS
@@ -293,10 +305,11 @@ pub fn budget(policy: &Policy, session_idle_timeout_ms: Option<u32>) -> Budget {
     let window = policy.limits.window_bytes;
     let streams = u64::from(policy.limits.max_connections);
     let leases = streams + (SPARE_LEASES + DIAGNOSTICS_LEASES) as u64;
-    let websocket_bytes = (MAX_HEAD_BYTES
-        + websocket::INBOUND_BYTES
-        + websocket::WRITE_BUFFER_BYTES
-        + MAX_OPEN_BYTES) as u64;
+    let websocket_bytes = |route: WsRoute| {
+        (MAX_HEAD_BYTES + route.inbound_bytes() + route.write_buffer_bytes() + MAX_OPEN_BYTES)
+            as u64
+    };
+    let websocket_bytes = websocket_bytes(WsRoute::Tcp).max(websocket_bytes(WsRoute::Udp));
     let dns_request_bytes = (MAX_HEAD_BYTES + dns::MAX_MESSAGE_BYTES) as u64 + DNS_LOOKUP_BYTES;
     let pre_auth_bytes = websocket_bytes.max(dns_request_bytes);
     let relay_leases = streams + SPARE_LEASES as u64;
@@ -305,7 +318,8 @@ pub fn budget(policy: &Policy, session_idle_timeout_ms: Option<u32>) -> Budget {
         true => webtransport::stream::READ_BUFFER_BYTES as u64,
         false => 0,
     };
-    let stream_bytes = u64::from(window) + 2 * frame + read_buffer;
+    let stream_bytes =
+        (u64::from(window) + 2 * frame + read_buffer).max(udp::ASSOCIATION_BYTES as u64);
     let dns_lookups = policy::LOOKUPS_PER_OPEN * streams + relay_leases;
     let log_events = LOG_QUEUE as u64;
     let quic_leases = match webtransport {
@@ -549,7 +563,10 @@ async fn respond(
         (Route::Relay, Some("/healthz")) => json_response(StatusCode::OK, &json!({ "ok": true })),
         (Route::Relay, Some("/readyz")) => readiness(relay),
         (Route::Relay, Some(TCP_PATH)) if request.headers().contains_key(UPGRADE) => {
-            websocket::upgrade(relay, logger, lease, request)
+            websocket::upgrade(relay, logger, lease, WsRoute::Tcp, request)
+        }
+        (Route::Relay, Some(UDP_PATH)) if request.headers().contains_key(UPGRADE) => {
+            websocket::upgrade(relay, logger, lease, WsRoute::Udp, request)
         }
         (Route::Relay, Some(path @ (TOKEN_PATH | SESSION_PATH))) => {
             let discovery = || relay.webtransport.discovery();
@@ -682,6 +699,27 @@ mod tests {
                 + budget.quic_leases * budget.quic_lease_bytes
         );
         assert_eq!(super::budget(&policy, None).quic_leases, 0);
+    }
+
+    /// The pre-auth charge covers a lease on either upgrade route, and the stream charge either a
+    /// TCP stream or a UDP association.
+    #[test]
+    fn budget_covers_both_routes() {
+        let limits = Limits {
+            window_bytes: crate::policy::MIN_WINDOW_BYTES,
+            ..Limits::default()
+        };
+        let policy = Policy::new(&[7; 32], vec![], None, limits, vec![]).unwrap();
+        let budget = budget(&policy, None);
+        for route in [WsRoute::Tcp, WsRoute::Udp] {
+            let lease = MAX_HEAD_BYTES + route.inbound_bytes() + route.write_buffer_bytes();
+            assert!(
+                budget.pre_auth_bytes >= (lease + MAX_OPEN_BYTES) as u64,
+                "{route:?}"
+            );
+        }
+        assert!(WsRoute::Udp.inbound_bytes() > WsRoute::Tcp.inbound_bytes());
+        assert!(budget.stream_bytes >= udp::ASSOCIATION_BYTES as u64);
     }
 
     /// An open burst larger than the standard library's backlog of 128 connects without anyone
