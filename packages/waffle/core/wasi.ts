@@ -13,6 +13,7 @@ import {
   RIGHT_FD_ADVISE,
   RIGHT_FD_ALLOCATE,
   RIGHT_PATH_CREATE_DIRECTORY,
+  RIGHT_PATH_CREATE_FILE,
   RIGHT_PATH_LINK_SOURCE,
   RIGHT_PATH_LINK_TARGET,
   RIGHT_FD_READDIR,
@@ -876,6 +877,16 @@ export class Wasi {
       if (path.node !== undefined) return EEXIST;
       const result = this.opts.fs.create(path, "directory", false, undefined, mode);
       return typeof result === "number" ? SUCCESS : result.error;
+    });
+  }
+
+  /** `mkfifo`: create a FIFO asking `mode`. An existing entry is `EEXIST`, and a trailing slash
+   * on a missing one is `ENOENT`, as Linux reports them. */
+  createFifo(fd: number, ptr: number, len: number, mode: number): number {
+    return this.pathCall(fd, ptr, len, RIGHT_PATH_CREATE_FILE, "strict", (path) => {
+      if (path.node !== undefined) return EEXIST;
+      if (path.trailingSlash) return ENOENT;
+      return this.opts.fs.createFifo(path, mode);
     });
   }
 

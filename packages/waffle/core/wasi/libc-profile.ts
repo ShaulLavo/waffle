@@ -40,6 +40,8 @@ const FILESTAT_EXT_MODE = 1;
 const FILESTAT_EXT_OWNER = 2;
 /** Extended filestat flag: the blocks word carries the inode's 512-byte block count. */
 const FILESTAT_EXT_BLOCKS = 4;
+/** Extended filestat flag: the inode is a FIFO, which no Preview 1 filetype names. */
+const FILESTAT_EXT_FIFO = 8;
 
 const ACCESS_X_OK = 1;
 const ACCESS_W_OK = 2;
@@ -59,7 +61,8 @@ function encodeFilestatExt(
   const flags =
     (mode === undefined ? 0 : FILESTAT_EXT_MODE) |
     (owned ? FILESTAT_EXT_OWNER : 0) |
-    (blocks === undefined ? 0 : FILESTAT_EXT_BLOCKS);
+    (blocks === undefined ? 0 : FILESTAT_EXT_BLOCKS) |
+    (node?.kind === NodeKinds.FIFO ? FILESTAT_EXT_FIFO : 0);
   write.u32(ptr + 64, flags);
   write.u32(ptr + 68, (mode ?? 0) & 0o7777);
   write.u32(ptr + 72, owned ? node.uid! >>> 0 : 0);
@@ -235,6 +238,8 @@ export function installLibcProfile(wasi: Wasi): void {
       ),
     path_create_directory_mode: (fd: number, ptr: number, len: number, mode: number) =>
       wasi.createDirectory(fd, ptr, len, (mode >>> 0) & 0o7777),
+    path_mkfifo: (fd: number, ptr: number, len: number, mode: number) =>
+      wasi.createFifo(fd, ptr, len, (mode >>> 0) & 0o7777),
     umask: (mask: number, previousOut: number) => {
       if (!fs.umask) return ENOTSUP;
       previousOut >>>= 0;

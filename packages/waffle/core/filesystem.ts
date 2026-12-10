@@ -70,7 +70,7 @@ export type TtyDeviceIdentity =
   | { readonly kind: typeof TtyDeviceKind.PTS; readonly slot: number; readonly generation: number };
 
 export interface FileStat {
-  kind: "file" | "directory" | "socket" | "symlink";
+  kind: "file" | "directory" | "socket" | "symlink" | "fifo";
   dev?: number;
   ino: number;
   /** Exact 64-bit unsigned inode number when `ino` may exceed `Number.MAX_SAFE_INTEGER`. */
@@ -297,6 +297,9 @@ export interface FileSystem {
     intent?: CreateIntent,
     mode?: number,
   ): FileHandle | { error: number };
+  /** POSIX `mkfifo` at `path`, whose entry is missing: `mode` is the permission bits the caller
+   * asked for, under the process umask. Returns a WASI errno. */
+  createFifo(path: ResolvedPath, mode: number): number;
   bindSocket(parent: FileHandle, name: string, lease: number): SocketBinding | { error: number };
   unbindSocket(binding: SocketBinding, name: string, lease: number, unlink: boolean): number;
   connectSocket(directory: FileHandle, path: string): { ino: number } | { error: number };

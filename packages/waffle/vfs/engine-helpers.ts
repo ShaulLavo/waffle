@@ -281,8 +281,17 @@ export function validateResolvedSocketTarget(
   };
 }
 
-/** Create a `"socket"` inode inside a resolved parent directory for AF_UNIX `bind()`. */
-export async function createSocketInodeInParent(
+/** The special inodes a path call creates: an AF_UNIX `bind()` name or a `mkfifo` FIFO. */
+export type SpecialNodeKind = typeof NodeKinds.SOCKET | typeof NodeKinds.FIFO;
+
+/**
+ * Create a special inode inside a resolved parent directory, reporting errors in Linux's order
+ * (`filename_create`, then `may_create`): no search permission on the parent, an existing entry,
+ * a trailing slash on the missing leaf, a read-only mount, then no write permission. A socket
+ * reports an existing entry as `EADDRINUSE`, as `bind()` does.
+ */
+export async function createSpecialInodeInParent(
+  kind: SpecialNodeKind,
   mount: {
     readonly id: MountId;
     readonly mountKey: number;
@@ -295,19 +304,20 @@ export async function createSocketInodeInParent(
   trailingSlash: boolean,
   caller: CallerContext,
   emitMutation: (event: MutationWatchEvent) => Promise<void>,
-  requestedMode = 0o600,
+  requestedMode: number,
 ): Promise<SocketNodeIdentity> {
-  if (trailingSlash) throw new VfsErrnoError(Errno.ENOTDIR, "Trailing '/' on socket bind");
+  checkInodeAccess(caller, parent, ACCESS_EXEC, mount.flags);
+  if (await mount.driver.lookup(caller, parent.ino, leaf)) throw existingEntry(kind);
+  if (trailingSlash) throw new VfsErrnoError(Errno.ENOENT, "Trailing '/' names a directory");
   if (mount.flags.readOnly) throw new VfsErrnoError(Errno.EROFS, "Mount is read-only");
   checkInodeAccess(caller, parent, ACCESS_WRITE | ACCESS_EXEC, mount.flags);
-  // Scope binds ask 0600 under umask (docs/unix-sockets.md); POSIX AF_UNIX bind asks 0777.
-  const attrs = computeCreationAttributes(caller, parent, requestedMode, "socket");
+  const attrs = computeCreationAttributes(caller, parent, requestedMode, kind);
   try {
     const applied = await mount.driver.apply(caller, {
       kind: MutationKind.CREATE,
       parent: parent.ino,
       name: leaf,
-      nodeKind: NodeKinds.SOCKET,
+      nodeKind: kind,
       mode: attrs.mode,
       uid: attrs.uid,
       gid: attrs.gid,
@@ -320,7 +330,7 @@ export async function createSocketInodeInParent(
       driver: mount.driver,
       mutation: applied.mutationSeq,
       kind: WatchChangeKind.CREATE,
-      entryKind: "socket",
+      entryKind: kind,
       file: inode.fileIdentity,
       inode: inode.ino,
       parentInode: parent.ino,
@@ -333,11 +343,15 @@ export async function createSocketInodeInParent(
       ino: inode.ino,
     };
   } catch (err) {
-    if (isVfsErrnoError(err) && err.errno === Errno.EEXIST) {
-      throw new VfsErrnoError(Errno.EADDRINUSE, "Socket path already exists");
-    }
+    if (isVfsErrnoError(err) && err.errno === Errno.EEXIST) throw existingEntry(kind);
     throw err;
   }
+}
+
+function existingEntry(kind: SpecialNodeKind): VfsErrnoError {
+  return kind === NodeKinds.SOCKET
+    ? new VfsErrnoError(Errno.EADDRINUSE, "Socket path already exists")
+    : new VfsErrnoError(Errno.EEXIST, "Path already exists");
 }
 
 /** Construct a fresh `SharedOfdState` for `VfsEngine.openInner`. */
@@ -705,8 +719,10 @@ export function validateOpenTarget(params: {
     throw new VfsErrnoError(Errno.EISDIR, "Cannot open directory with write, truncate, or create");
   }
   if (params.createdNow) return;
+  // As Linux's sb_permission: a read-only mount refuses writes to files, directories and links,
+  // never to a device or a FIFO.
   const effectiveFlags =
-    params.inode.kind === NodeKinds.DEVICE
+    params.inode.kind === NodeKinds.DEVICE || params.inode.kind === NodeKinds.FIFO
       ? { ...params.mountFlags, readOnly: false }
       : params.mountFlags;
   checkInodeAccess(
@@ -717,6 +733,11 @@ export function validateOpenTarget(params: {
   );
   if (params.inode.kind === NodeKinds.DEVICE && isTtyDeviceId(params.inode.deviceId)) {
     throw new VfsErrnoError(Errno.ENOTSUP, "Character device requires TTY transport");
+  }
+  // Every open of a FIFO inode ends here until FIFO open exists, before any description,
+  // reservation or rendezvous is made.
+  if (params.inode.kind === NodeKinds.FIFO) {
+    throw new VfsErrnoError(Errno.ENOTSUP, "FIFO open is not implemented");
   }
 }
 

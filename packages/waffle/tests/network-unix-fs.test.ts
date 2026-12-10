@@ -154,6 +154,18 @@ test("bind refuses every occupied name and does not follow a final symlink", asy
     expect(await code(server)).toBe("EADDRINUSE");
   }
   expect(await kind("/nowhere")).toBeUndefined();
+  // Linux's order: an occupied name fails before the parent's write permission is checked, and a
+  // trailing slash on a missing name is ENOENT.
+  await runtime.filesystem.writeFile("/run/sub/taken", "x");
+  await chmod("/run/sub", 0o500);
+  expect(await server.call("listenPath", "/run/sub/taken")).toBe(ERROR);
+  expect(await code(server)).toBe("EADDRINUSE");
+  await chmod("/run/sub", 0o755);
+  expect(await server.call("listenPath", "/run/new.sock/")).toBe(ERROR);
+  expect(await code(server)).toBe("ENOENT");
+  expect(await kind("/run/new.sock")).toBeUndefined();
+  expect(await server.call("listenPath", "/run/file/")).toBe(ERROR);
+  expect(await code(server)).toBe("EADDRINUSE");
 });
 
 test("connect walks the real tree: symlinks, loops, kinds and permissions", async () => {

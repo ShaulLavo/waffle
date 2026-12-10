@@ -129,6 +129,7 @@ function vfsKindToWasiKind(kind: NodeKind): FileStat["kind"] {
   if (kind === NodeKinds.DIRECTORY) return "directory";
   if (kind === NodeKinds.SYMLINK) return "symlink";
   if (kind === NodeKinds.SOCKET) return "socket";
+  if (kind === NodeKinds.FIFO) return "fifo";
   return "file";
 }
 
@@ -185,10 +186,12 @@ export function pathStatToFileStat(stat: PathStat): FileStat & { readonly dev: n
   };
 }
 
+/** A dirent's filetype byte. Preview 1 has no FIFO filetype: a FIFO's dirent carries
+ * `SOCKET_STREAM` (6), which wasi-libc defines as `DT_FIFO`. */
 function wasiFileTypeByte(kind: FileStat["kind"]): number {
   if (kind === NodeKinds.DIRECTORY) return 3;
   if (kind === NodeKinds.SYMLINK) return 7;
-  if (kind === NodeKinds.SOCKET) return 6;
+  if (kind === NodeKinds.SOCKET || kind === NodeKinds.FIFO) return 6;
   return 4;
 }
 

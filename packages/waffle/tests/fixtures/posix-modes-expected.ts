@@ -1,6 +1,6 @@
 /**
- * Output of `tests/fixtures/posix-modes-guest.c` under umask 022. The first four cases print the
- * same lines natively on Linux; `principal` and `spawn-umask` are Waffle's own.
+ * Output of `tests/fixtures/posix-modes-guest.c` under umask 022. The portable cases print the
+ * same lines natively on Linux; `stat-blocks`, `principal` and `spawn-umask` are Waffle's own.
  */
 export const portablePosixModeCases = {
   chmod: [
@@ -85,6 +85,25 @@ export const portablePosixModeCases = {
     "chdir-missing -1 ENOENT",
     "getcwd-tiny 1 ERANGE",
   ],
+  fifo: [
+    "mkfifo-0666-umask-022 0644 fifo=1",
+    "mkfifo-lstat fifo=1 regular=0",
+    "mkfifo-d_type fifo=1",
+    "mkfifoat-0666-umask-077 0600 fifo=1",
+    "mknod-fifo-0640 0640 fifo=1",
+    "mknodat-fifo-0600 0600 fifo=1",
+    "chmod-fifo 0600 fifo=1",
+    "mkfifo-existing-fifo -1 EEXIST",
+    "mkfifo-existing-file -1 EEXIST",
+    "mkfifo-dangling-link -1 EEXIST",
+    "mkfifo-missing-parent -1 ENOENT",
+    "mkfifo-trailing-slash -1 ENOENT",
+    "mkfifo-under-file -1 ENOTDIR",
+    "mknod-char -1 EPERM",
+    "mknod-block -1 EPERM",
+    "mknod-regular 0640 regular=1 size=0",
+    "unlink-fifo gone=1",
+  ],
 } as const;
 
 const waffleOnlyPosixModeCases = {
@@ -128,6 +147,7 @@ export const plainPosixModeLines = [
   "plain-mkstemp 1",
   "plain-mkdtemp 1",
   "plain-uid 1000",
+  "plain-mkfifo -1 ENOSYS",
 ] as const;
 
 export type PosixModeCase =

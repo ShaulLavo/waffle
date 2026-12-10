@@ -80,7 +80,7 @@ export async function resolvePath(
       target: await readlinkPath(engine, resolved),
     };
   }
-  return { path: resolved, kind: stat.kind === NodeKinds.SOCKET ? "socket" : "file" };
+  return { path: resolved, kind: leafKind(stat.kind) };
 }
 
 function entryTimes(stat: Pick<PathStat, "ino" | "mtimeNs" | "ctimeNs">) {
@@ -93,8 +93,14 @@ function entryTimes(stat: Pick<PathStat, "ino" | "mtimeNs" | "ctimeNs">) {
 
 function leafMetadata(stat: Pick<PathStat, "kind" | "ino" | "mtimeNs" | "ctimeNs">) {
   const times = entryTimes(stat);
-  if (stat.kind === NodeKinds.SOCKET) return { ...times, kind: "socket" as const };
-  return { ...times, kind: "file" as const };
+  return { ...times, kind: leafKind(stat.kind) };
+}
+
+/** A leaf's public kind: sockets and FIFOs by name, and every other non-directory a file. */
+function leafKind(kind: PathStat["kind"]): "file" | "socket" | "fifo" {
+  if (kind === NodeKinds.SOCKET) return "socket";
+  if (kind === NodeKinds.FIFO) return "fifo";
+  return "file";
 }
 
 async function lookupChildren(root: VfsRootedFilesystem, mount: MountNode) {

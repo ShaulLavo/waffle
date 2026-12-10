@@ -33,7 +33,7 @@ import { NodeKinds } from "../../core/node-kinds.js";
 import { WatchBatchKind } from "../../core/watch-batch-kind.js";
 
 export interface PathStat {
-  readonly kind: "file" | "dir" | "socket" | "symlink";
+  readonly kind: "file" | "dir" | "socket" | "fifo" | "symlink";
   readonly ino: number;
   readonly nlink: number;
   readonly size: number;
@@ -114,6 +114,7 @@ function mapKind(kind: VfsPathStat["kind"]): PathStat["kind"] {
   if (kind === NodeKinds.DIRECTORY) return "dir";
   if (kind === NodeKinds.SYMLINK) return "symlink";
   if (kind === NodeKinds.SOCKET) return "socket";
+  if (kind === NodeKinds.FIFO) return "fifo";
   return "file";
 }
 

@@ -471,8 +471,8 @@ function setModeIn(
   if (typeof resolved === "number") return resolved;
   const handle = resolved.node;
   if (handle === undefined) return ENOENT;
-  const { kind } = fs.stat(handle);
-  if (kind !== NodeKinds.FILE && kind !== NodeKinds.DIRECTORY) return ENOTSUP;
+  // As on Linux, only a symlink, reached with AT_SYMLINK_NOFOLLOW, keeps its mode.
+  if (fs.stat(handle).kind === NodeKinds.SYMLINK) return ENOTSUP;
   return fs.setMode?.(handle, mode >>> 0) ?? ENOTSUP;
 }
 

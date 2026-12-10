@@ -11,6 +11,7 @@ import { FaultingMemoryDisk } from "../vfs/diskfs/disk.js";
 import { DiskfsDriver } from "../vfs/diskfs/engine.js";
 import { VfsEngine } from "../vfs/engine.js";
 import { Errno, VfsErrnoError } from "../vfs/errno.js";
+import { ENOENT as WASI_ENOENT } from "../core/control/errno.js";
 import {
   TakeoverCoordinator,
   TakeoverDeclinedError,
@@ -2223,11 +2224,11 @@ test("retained roots and open files reject after disposal", async () => {
   expect(await read).toMatchObject({ errno: Errno.EBADF });
 });
 
-test("a scoped socket bind with a trailing slash fails ENOTDIR", async () => {
+test("a scoped socket bind with a trailing slash fails ENOENT, as on Linux", async () => {
   const { root, registry } = await socketFixture();
   const { handle } = await registry.openDirHandle("/scope");
   const { scopeId } = await registry.openScope(7, handle, caller);
-  expect(await registry.bind(scopeId, "/sock/")).toEqual({ error: 54 });
+  expect(await registry.bind(scopeId, "/sock/")).toEqual({ error: WASI_ENOENT });
   expect(await rejection(root.stat("scope/sock"))).toMatchObject({ errno: Errno.ENOENT });
   await registry.closeAll();
   await root.close();

@@ -55,6 +55,9 @@ export async function dispatchWasiOp(
     case VfsOpcode.MKDIR_AT:
       await handleMkdirAt(host, pid, req);
       return true;
+    case VfsOpcode.MKFIFO_AT:
+      await handleMkfifoAt(host, pid, req);
+      return true;
     case VfsOpcode.UNLINK_AT:
       await handleUnlinkAt(host, pid, req);
       return true;
@@ -364,6 +367,18 @@ async function handleMkdirAt(
     parent.parentRoot.mkdir(parent.leaf, { mode }),
   );
   host.finishOk(0n, 0);
+}
+
+async function handleMkfifoAt(
+  host: Phase2DispatchHost,
+  pid: number,
+  req: Phase2OpRequest,
+): Promise<void> {
+  const confined = (req.flags & StatFlagBit.ROOTED) === 0;
+  const created = await withDirFd(host, pid, Number(req.arg0), (cwd) =>
+    host.engine.createFifoNode(req.payload, req.caller, cwd, confined, Number(req.arg1) & 0o7777),
+  );
+  host.finishOk(created.ino, 0);
 }
 
 async function handleUnlinkAt(

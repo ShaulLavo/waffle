@@ -148,6 +148,18 @@ export async function unlinkSocketEntry(
  * original edge even after ancestor renames, enforces parent write permissions, and refuses
  * to unlink a replacement created at the same pathname.
  */
+/**
+ * The leaf to create in its pinned parent. A trailing slash stays on it, so creation fails as
+ * Linux's bind does: EADDRINUSE when the name exists, ENOENT when it does not.
+ */
+function creationLeaf(leaf: Uint8Array, trailingSlash: boolean): Uint8Array {
+  if (!trailingSlash) return leaf;
+  const slashed = new Uint8Array(leaf.byteLength + 1);
+  slashed.set(leaf);
+  slashed[leaf.byteLength] = 0x2f;
+  return slashed;
+}
+
 export class SocketScopeRegistry {
   private readonly dirHandles = new Map<number, RetainedDirEntry>();
   private readonly scopes = new Map<number, SocketScopeEntry>();
@@ -228,13 +240,10 @@ export class SocketScopeRegistry {
         .wasiOpsHost()
         .openParentRoot(rel, scope.caller, scope.ref, false);
       parentRoot = parent.parentRoot;
-      if (parent.trailingSlash) {
-        throw new VfsErrnoError(Errno.ENOTDIR, "Socket path cannot end with a slash");
-      }
       // Create the leaf inside the pinned parent, never by re-walking `rel`: the binding's
       // recorded parent is the directory the socket was created in.
       const created = await this.engine.createSocketNode(
-        parent.leaf,
+        creationLeaf(parent.leaf, parent.trailingSlash),
         scope.caller,
         { mountId: parentRoot.mountId, dirIno: parentRoot.rootInode },
         true,
@@ -307,11 +316,8 @@ export class SocketScopeRegistry {
       const parent = await this.engine.openParentRootForPath(bytes, proc.caller, pinnedCwd);
       parentRoot = parent.parentRoot;
       leaf = parent.leaf;
-      if (parent.trailingSlash) {
-        throw new VfsErrnoError(Errno.ENOTDIR, "Socket path cannot end with a slash");
-      }
       created = await this.engine.createSocketNode(
-        leaf,
+        creationLeaf(leaf, parent.trailingSlash),
         proc.caller,
         { mountId: parentRoot.mountId, dirIno: parentRoot.rootInode },
         true,
