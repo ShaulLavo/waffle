@@ -94,7 +94,6 @@ import {
   type HostExecutableProbe,
   type HostFileIdentityRevision,
 } from "../vfs/worker/protocol.js";
-import type { OperationBinding } from "./operations/protocol.js";
 import { RollbackError } from "./rollback-error.js";
 import type {
   ParkKernelHold,
@@ -854,11 +853,7 @@ export class SharedFilesystem {
    * publish before handoff completes. The caller must ensure the previous client is gone
    * first — closing its port alone does not cancel an async JS call sharing the same lane.
    */
-  connect(
-    identity: VfsIdentity,
-    _operations?: OperationBinding,
-    park?: ParkKernelHold,
-  ): VfsConnection {
+  connect(identity: VfsIdentity, park?: ParkKernelHold): VfsConnection {
     if (this.disposed || isVfsIdentityRevoked(identity)) {
       park?.release();
       throw new FilesystemError(11, "Filesystem is revoked or disposed");
@@ -1194,14 +1189,6 @@ export class SharedFilesystem {
   private dropStagedPort(laneId: number): void {
     this.stagedPorts.get(laneId)?.close();
     this.stagedPorts.delete(laneId);
-  }
-
-  connectObserved(
-    identity: VfsIdentity,
-    operations?: OperationBinding,
-    park?: ParkKernelHold,
-  ): VfsConnection {
-    return this.connect(identity, operations, park);
   }
 
   connectSibling(identity: VfsIdentity, park?: ParkKernelHold): VfsConnection {
