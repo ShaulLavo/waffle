@@ -3,9 +3,16 @@ import {
   createEngineExecutableRegistry,
   createMockVfsExecutableRegistry,
 } from "./fixtures/vfs-executable-registry.js";
+import {
+  matrixExpected,
+  matrixLine,
+  matrixRows,
+  MatrixSet,
+} from "./fixtures/staged-open-matrix.js";
 import { ExecStaging } from "../browser/process-broker/exec-staging.js";
 import { createRuntimeTerminalCodec } from "../browser/runtime-terminals.js";
-import { EACCES, EINVAL, EIO, ELOOP, ENOTCAPABLE, ENOTDIR } from "../core/control/errno.js";
+import { EACCES, EEXIST, EIO, ENOTCAPABLE } from "../core/control/errno.js";
+import { wasiErrnoName } from "../core/control/errno-names.js";
 import { DescriptorTable, OpenDescription, type Stream } from "../core/descriptors.js";
 import { FDFLAG_NONBLOCK } from "../core/fd-flags.js";
 import { RUNTIME_FD_BASE } from "../core/fd-numbering.js";
@@ -112,7 +119,7 @@ import {
 } from "../vfs/transport/lane-layout.js";
 import { LaneSupervisor, VfsGuestClient, VfsKernelDispatcher } from "../vfs/transport/index.js";
 import { encodeSlotDescription } from "../vfs/transport/slot-description.js";
-import { ROOT_CALLER, type CallerContext } from "../vfs/types.js";
+import { ROOT_CALLER, type CallerContext, type OpenOptions } from "../vfs/types.js";
 import { SpawnHost } from "../vfs/worker/spawn-host.js";
 import { VfsWasiFileSystem } from "../vfs/wasi/adapter.js";
 import { FilesystemError } from "../core/filesystem.js";
@@ -1839,6 +1846,32 @@ function exactRootSpawnRequest(
   };
 }
 
+/** An exact spawn whose child holds the root at fd 3 and `fileKfd` at fd 4, then opens `path`. */
+function stagedOpenRequest(
+  rootKfd: number,
+  fileKfd: number,
+  path: string,
+  options: OpenOptions,
+): OwnerSpawnRequest {
+  return exactRootSpawnRequest(rootKfd, {
+    bindings: [
+      {
+        fd: 3,
+        reference: 0,
+        rightsBase: RIGHTS_ALL,
+        rightsInheriting: RIGHTS_ALL,
+        preopen: "/",
+      },
+      { fd: 4, reference: 1, rightsBase: RIGHTS_ALL, rightsInheriting: 0n },
+    ],
+    resources: [
+      { kind: "vfs", resource: "directory", kernelFd: rootKfd },
+      { kind: "vfs", resource: "file", kernelFd: fileKfd },
+    ],
+    stageActions: [{ kind: "open", targetFd: 5, path, options, cloexec: false, nonBlock: false }],
+  });
+}
+
 describe("S1c Round 2 review coverage (exact cwd, long reply rollback, preopen cwd, strict fd set, virtual addopen)", () => {
   test("R2-P1 #1a: descriptorless exact spawn stages and publishes parent's live kernel cwd", async () => {
     const h = await createExactOwnerHarness();
@@ -2436,6 +2469,56 @@ describe("S1c Round 2 review coverage (exact cwd, long reply rollback, preopen c
         ]),
       );
       expect(missingStdout).toBe(-44);
+
+      // As `echo x > /dev/stdout` on Linux: O_CREAT | O_TRUNC on a pipe's name opens the pipe, and
+      // O_EXCL finds the name. A name for a virtual descriptor (`/dev/null`) answers the same.
+      const stdoutOpen = (options: OpenOptions) =>
+        stdoutPipeSpawn([
+          {
+            kind: "open",
+            targetFd: 6,
+            path: "/dev/stdout",
+            options,
+            cloexec: false,
+            nonBlock: false,
+          },
+        ]);
+      const createdStdout = await h.submitSpawn(
+        stdoutOpen({ access: "write", create: true, truncate: true }),
+      );
+      expect(createdStdout).toBeGreaterThan(0);
+      const created = h.payloads.at(-1)!;
+      const createdBinding = created.transport.bindings.find((b) => b.fd === 6)!;
+      const createdResources = created.transport.resources as CommittedResource[];
+      expect(createdResources[createdBinding.reference]!.kind).toBe("pipe");
+      expect(
+        await h.submitSpawn(stdoutOpen({ access: "write", create: true, exclusive: true })),
+      ).toBe(-EEXIST);
+      const nullAlias = (options: OpenOptions) =>
+        stdoutPipeSpawn([
+          {
+            kind: "open",
+            targetFd: 7,
+            path: "/dev/null",
+            options: { access: "write" },
+            cloexec: false,
+            nonBlock: false,
+          },
+          {
+            kind: "open",
+            targetFd: 8,
+            path: "/dev/fd/7",
+            options,
+            cloexec: false,
+            nonBlock: false,
+          },
+        ]);
+      expect(
+        await h.submitSpawn(nullAlias({ access: "write", create: true, truncate: true })),
+      ).toBeGreaterThan(0);
+      expect(
+        await h.submitSpawn(nullAlias({ access: "write", create: true, exclusive: true })),
+      ).toBe(-EEXIST);
       pipeWrite.close();
       pipeRead.close();
 
@@ -2696,32 +2779,7 @@ describe("S1c Round 2 review coverage (exact cwd, long reply rollback, preopen c
       const size = async (path: string) => (await h.parentVfs.stat(path)).size;
       const spawnOpen = (path: string) =>
         h.submitSpawn(
-          exactRootSpawnRequest(rootKfd, {
-            bindings: [
-              {
-                fd: 3,
-                reference: 0,
-                rightsBase: RIGHTS_ALL,
-                rightsInheriting: RIGHTS_ALL,
-                preopen: "/",
-              },
-              { fd: 4, reference: 1, rightsBase: RIGHTS_ALL, rightsInheriting: 0n },
-            ],
-            resources: [
-              { kind: "vfs", resource: "directory", kernelFd: rootKfd },
-              { kind: "vfs", resource: "file", kernelFd: fileKfd },
-            ],
-            stageActions: [
-              {
-                kind: "open",
-                targetFd: 5,
-                path,
-                options: { access: "read", truncate: true },
-                cloexec: false,
-                nonBlock: false,
-              },
-            ],
-          }),
+          stagedOpenRequest(rootKfd, fileKfd, path, { access: "read", truncate: true }),
         );
       for (const path of ["/file", "/dev/fd/4", "/proc/self/fd/4"]) {
         await refill();
@@ -2740,43 +2798,46 @@ describe("S1c Round 2 review coverage (exact cwd, long reply rollback, preopen c
     }
   });
 
-  test("a staged open with O_NOFOLLOW finds a final link as path_open does", async () => {
-    // On Linux a spawn open action is a plain open() in the child, so descriptor names and real
-    // links answer as they do for path_open: ENOTDIR with O_DIRECTORY, ELOOP otherwise, and a
-    // trailing slash follows the link. O_CREAT | O_DIRECTORY is EINVAL before any lookup.
+  test("staged opens of final links and descriptor names answer as Linux's open does", async () => {
+    // A spawn open action is a plain open() in the child on Linux, so it answers as path_open
+    // does; wasi-fifo-paths.test.ts holds path_open to the same native lines.
     const h = await createExactOwnerHarness({});
     try {
       const rootKfd = await h.parentVfs.open("/", { access: "read", directory: true });
       await h.parentVfs.mkdir("/dir", 0o755);
+      const fileKfd = await h.parentVfs.open("/file", { access: "readwrite", create: true });
+      await h.parentVfs.writev(fileKfd, [new TextEncoder().encode("hello")]);
       await h.parentVfs.symlink("dir", "/dirlink");
-      const spawnOpen = (path: string, directory: boolean, create = false) =>
-        h.submitSpawn(
-          exactRootSpawnRequest(rootKfd, {
-            stageActions: [
-              {
-                kind: "open",
-                targetFd: 5,
-                path,
-                options: {
-                  access: "read",
-                  noFollow: true,
-                  ...(directory ? { directory } : {}),
-                  ...(create ? { create } : {}),
-                },
-                cloexec: false,
-                nonBlock: false,
-              },
-            ],
-          }),
+      await h.parentVfs.symlink("file", "/filelink");
+      await h.parentVfs.symlink("missing", "/dangling");
+      const options: Record<MatrixSet, OpenOptions> = {
+        [MatrixSet.RDONLY]: { access: "read" },
+        [MatrixSet.DIRECTORY]: { access: "read", directory: true },
+        [MatrixSet.WRONLY]: { access: "write" },
+        [MatrixSet.WR_CREAT]: { access: "write", create: true },
+        [MatrixSet.WR_CREAT_EXCL]: { access: "write", create: true, exclusive: true },
+        [MatrixSet.WR_TRUNC]: { access: "write", truncate: true },
+        [MatrixSet.RDONLY_TRUNC]: { access: "read", truncate: true },
+        [MatrixSet.CREAT_DIRECTORY]: { access: "read", create: true, directory: true },
+      };
+      // An O_CREAT through `dangling` makes `/missing`; each row starts without it.
+      const removeMissing = async () => {
+        const made = await h.parentVfs.stat("/missing", false).then(
+          () => true,
+          () => false,
         );
-      for (const path of ["/dev/fd/3", "/proc/self/fd/3", "/dirlink"]) {
-        expect([path, await spawnOpen(path, false)]).toEqual([path, -ELOOP]);
-        expect([path, await spawnOpen(path, true)]).toEqual([path, -ENOTDIR]);
-        const followed = await spawnOpen(`${path}/`, true);
-        expect([path, followed > 0]).toEqual([path, true]);
-        expect([path, await spawnOpen(path, true, true)]).toEqual([path, -EINVAL]);
-        expect([path, await spawnOpen(`${path}/`, true, true)]).toEqual([path, -EINVAL]);
+        if (made) await h.parentVfs.unlink("/missing");
+      };
+      const spawnOpen = (path: string, options: OpenOptions) =>
+        h.submitSpawn(stagedOpenRequest(rootKfd, fileKfd, path, options));
+      const lines: string[] = [];
+      for (const row of matrixRows()) {
+        const result = await spawnOpen(row.path, { ...options[row.set], noFollow: !row.follow });
+        const outcome = result > 0 ? "ok" : (wasiErrnoName(-result) ?? String(result));
+        lines.push(matrixLine(row, outcome));
+        await removeMissing();
       }
+      expect(lines).toEqual(matrixExpected());
     } finally {
       await h.dispose();
     }
