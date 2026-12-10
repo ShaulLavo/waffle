@@ -10,7 +10,7 @@ import {
   type VfsIdentityBackings,
 } from "../vfs/runtime-bridge.js";
 
-export interface ChargedLane {
+interface ChargedLane {
   readonly charge: BufferCharge;
   /** Strong pin while the kernel may still map this lane; avoids premature GC receipts. */
   pinned?: SharedArrayBuffer;

@@ -1022,23 +1022,23 @@ describe("VFS Phase 1 Transport & Ownership", () => {
       const l2 = sup.admitLane();
       const ch1 = new MessageChannel();
       const ch2 = new MessageChannel();
-      // Both lanes belong to same process (pid 50) sharing the same FD table!
-      const p50 = { ...ROOT_CALLER, pid: 50 };
-      disp.attachLane(l1.view, ch1.port1, { caller: p50 });
-      disp.attachLane(l2.view, ch2.port1, { caller: p50 });
+      // Both lanes belong to same context (50) sharing the same FD table!
+      const context50 = { ...ROOT_CALLER, contextKey: 50 };
+      disp.attachLane(l1.view, ch1.port1, { caller: context50 });
+      disp.attachLane(l2.view, ch2.port1, { caller: context50 });
       const g1 = new VfsGuestClient({
         laneId: l1.view.laneId,
         sab: l1.view.sab,
         doorbellPort: ch1.port2,
         ownerEpoch: l1.ownerEpoch,
-        caller: p50,
+        caller: context50,
       });
       const g2 = new VfsGuestClient({
         laneId: l2.view.laneId,
         sab: l2.view.sab,
         doorbellPort: ch2.port2,
         ownerEpoch: l2.ownerEpoch,
-        caller: p50,
+        caller: context50,
       });
 
       // Shared OFD multi-frame reads: 180 KiB file with distinct first 90 KiB (0x11) and second 90 KiB (0x22)
@@ -1118,7 +1118,7 @@ describe("VFS Phase 1 Transport & Ownership", () => {
       expect(checkTail[0]).toBe(0x59);
       await g1.closeFd(bigFd);
 
-      // closeProcess(50) fences lanes bound to pid 50 immediately -> guest wakes with OWNER_LOST!
+      // closeProcess(50) fences lanes bound to context 50 immediately -> guest wakes with OWNER_LOST!
       await closeProcess(disp, 50);
       await expect(g1.stat("/five-mib.bin")).rejects.toBeInstanceOf(VfsOwnerLostError);
       expect(openFdCount(disp, 50)).toBe(0);
@@ -1285,13 +1285,13 @@ describe("VFS Phase 1 Transport & Ownership", () => {
       await engine.mount({ at: "/", driver: new TmpfsDriver({ budget: engine.tmpfsBudget }) });
       const sup = new LaneSupervisor({ ownerEpoch: 12 });
       const disp = new VfsKernelDispatcher(engine, sup);
-      const pid88 = { ...ROOT_CALLER, pid: 88 };
-      const { guest: observer } = attachGuest(sup, disp, pid88);
+      const context88 = { ...ROOT_CALLER, contextKey: 88 };
+      const { guest: observer } = attachGuest(sup, disp, context88);
 
       // Attach raw lane on same PID so we control exact frame boundaries without races
       const rawLane = sup.admitLane();
       const rawCh = new MessageChannel();
-      disp.attachLane(rawLane.view, rawCh.port1, { caller: pid88 });
+      disp.attachLane(rawLane.view, rawCh.port1, { caller: context88 });
       const ctrl = rawLane.view.ctrl;
 
       const wfd = await observer.open("/staged-atomic.bin", {
@@ -1471,11 +1471,11 @@ describe("VFS Phase 1 Transport & Ownership", () => {
       await engine.mount({ at: "/", driver: new TmpfsDriver({ budget: engine.tmpfsBudget }) });
       const sup = new LaneSupervisor({ ownerEpoch: 15 });
       const disp = new VfsKernelDispatcher(engine, sup);
-      const pid99 = { ...ROOT_CALLER, pid: 99 };
-      const { guest: gPeer } = attachGuest(sup, disp, pid99);
+      const context99 = { ...ROOT_CALLER, contextKey: 99 };
+      const { guest: gPeer } = attachGuest(sup, disp, context99);
       const rawLane = sup.admitLane();
       const rawCh = new MessageChannel();
-      disp.attachLane(rawLane.view, rawCh.port1, { caller: pid99 });
+      disp.attachLane(rawLane.view, rawCh.port1, { caller: context99 });
       const ctrl = rawLane.view.ctrl;
 
       // Concurrent close on peer lane while staged write is parked at frame 2 MUST preserve frame 1 prefix (no EBADF!)
@@ -1597,13 +1597,13 @@ describe("VFS Phase 1 Transport & Ownership", () => {
         cancelArmed = false;
         Atomics.store(cancelLane.view.ctrl, WORD_CANCEL, 1);
       });
-      disp.attachLane(cancelLane.view, cancelCh.port1, { caller: pid99 });
+      disp.attachLane(cancelLane.view, cancelCh.port1, { caller: context99 });
       const gCancel = new VfsGuestClient({
         laneId: cancelLane.view.laneId,
         sab: cancelLane.view.sab,
         doorbellPort: cancelCh.port2,
         ownerEpoch: cancelLane.ownerEpoch,
-        caller: pid99,
+        caller: context99,
       });
       const grFd = await gCancel.open("/guest-cancel-read.bin", {
         access: "readwrite",

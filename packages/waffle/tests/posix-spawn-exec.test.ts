@@ -1408,7 +1408,7 @@ describe("S1c Round 1 review coverage (root authority, stagedCwd, bootstrap fds,
               sab,
               slotSab,
               ownerEpoch: h.supervisor.ownerEpoch,
-              caller: { ...payload.parentCaller, pid: payload.contextKey },
+              caller: { ...payload.parentCaller, contextKey: payload.contextKey },
               transport: {
                 ...payload.transport,
                 lifetime: createDirectoryLifetime(

@@ -1006,7 +1006,7 @@ describe("D1a-4 kernel cwd, FCHDIR, AT_FDCWD, and WASI I9 invariants", () => {
     const setup = attachGuest(1, 1);
     await setup.mkdir("/before", 0o755);
     await setup.mkdir("/other", 0o755);
-    const caller = { ...ROOT_CALLER, pid: 630 };
+    const caller = { ...ROOT_CALLER, contextKey: 630 };
 
     // 1a. Stale rollback (created=true) after PID exit + replacement process with same PID and cwdGeneration=1.
     const staleCreatedTx = (await spawnHost.handle(
