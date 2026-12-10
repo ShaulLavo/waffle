@@ -135,7 +135,6 @@ import {
 export { FilesystemStartupStopError };
 import { chmodOnHost } from "../vfs/worker/write-file-options.js";
 import { rootMachineId } from "../core/synthetic-files.js";
-import { sharedSpawnBacking } from "../proc/owner/backing.js";
 import type { PipeSharedHandle } from "../proc/pipes.js";
 
 export type { PathStat, StorageKind } from "../vfs/worker/shared-fs-helpers.js";
@@ -303,11 +302,11 @@ export class SharedFilesystem {
   private readonly admitted = new Set<Promise<unknown>>();
   private readonly hostOps: HostPathWriteQueue;
   /**
-   * The buffers of each pipe the kernel maps to relay or release a ring it holds, by pipe id. The
-   * page keeps them reachable, so their charges stay, until the kernel unmaps the pipe or its stop
-   * is proven; an unproven stop keeps this whole filesystem, and so them, reachable.
+   * Each pipe the kernel maps to relay or release a ring it holds, by pipe id. The page keeps its
+   * buffers reachable, so their charges stay, until the kernel unmaps the pipe or its stop is
+   * proven; an unproven stop keeps this whole filesystem, and so them, reachable.
    */
-  private readonly kernelPipes = new Map<string, readonly SharedArrayBuffer[]>();
+  private readonly kernelPipes = new Map<string, PipeSharedHandle>();
   /**
    * Reserves each 68 KiB lane against the runtime's shared-memory ledger before it exists. The
    * reservation is held for as long as the page can reach the lane, so a retired lane that this
@@ -1926,7 +1925,7 @@ export class SharedFilesystem {
     return this.host.servePipeRings({
       map: (pipeId) => {
         const handle = this.kernelStopped ? undefined : resolve(pipeId);
-        if (handle) this.kernelPipes.set(pipeId, Array.from(sharedSpawnBacking(handle)));
+        if (handle) this.kernelPipes.set(pipeId, handle);
         return handle;
       },
       unmap: (pipeId) => {

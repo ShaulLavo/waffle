@@ -36,9 +36,15 @@ interface HeldRing {
   readonly direction: PipeDirection;
 }
 
+/** A ring the kernel told a closing lane to release: opaque outside these holds. */
+export interface PipeRingRelease {
+  readonly description: HeldDescription;
+  readonly held: HeldRing;
+}
+
 interface Verdict {
   readonly held: boolean;
-  releaseHere: boolean;
+  release: PipeRingRelease | undefined;
 }
 
 /**
@@ -74,18 +80,27 @@ export class PipeRingHolds<D extends HeldDescription> {
 
   /**
    * Run `run`, a request's closes and replacements, for a caller that holds (`held`) the ring of
-   * any end it closes; whether the caller releases that ring now.
+   * any end it closes; the ring the caller releases now, if any. A `run` that throws after
+   * deciding one leaves it to the kernel, since its failed reply carries no verdict.
    */
-  releasing(held: boolean, run: () => void): boolean {
+  releasing(held: boolean, run: () => void): PipeRingRelease | undefined {
     const outer = this.verdict;
-    const verdict: Verdict = { held, releaseHere: false };
+    const verdict: Verdict = { held, release: undefined };
     this.verdict = verdict;
     try {
       run();
+    } catch (error) {
+      if (verdict.release) this.undelivered(verdict.release);
+      throw error;
     } finally {
       this.verdict = outer;
     }
-    return verdict.releaseHere;
+    return verdict.release;
+  }
+
+  /** A release the caller never learned of: the kernel releases the ring instead. */
+  undelivered(release: PipeRingRelease): void {
+    this.retire(release.description, release.held);
   }
 
   /** One slot of `description` left the table. */
@@ -94,8 +109,8 @@ export class PipeRingHolds<D extends HeldDescription> {
     if (ring === undefined || description.boundIn(this.table) > 0) return;
     this.held.delete(description);
     const verdict = this.verdict;
-    if (verdict?.held && !verdict.releaseHere && !description.pinned) {
-      verdict.releaseHere = true;
+    if (verdict?.held && !verdict.release && !description.pinned) {
+      verdict.release = { description, held: ring };
       this.hooks.ended(description.id);
       return;
     }
@@ -116,7 +131,7 @@ export class PipeRingHolds<D extends HeldDescription> {
     for (const description of descriptions) this.hooks.ended(description.id);
   }
 
-  private retire(description: D, { ring, direction }: HeldRing): void {
+  private retire(description: HeldDescription, { ring, direction }: HeldRing): void {
     this.hooks.retire({
       ring,
       direction,

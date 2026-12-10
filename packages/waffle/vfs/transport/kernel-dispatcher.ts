@@ -1007,10 +1007,10 @@ export class VfsKernelDispatcher {
     const fd = Number(req.arg0);
     const expectedIncarnation = req.arg1 !== 0n ? Number(req.arg1) : undefined;
     const proc = this.processTable.requireProcess(state.pid);
-    const releaseHere = proc.fds.releasing((req.flags & CloseFlag.HELD) !== 0, () =>
+    const release = proc.fds.releasing((req.flags & CloseFlag.HELD) !== 0, () =>
       proc.fds.close(fd, expectedIncarnation),
     );
-    this.finishOk(state, 0n, 0, releaseHere ? ReplyFlagBit.RELEASE_HERE : 0);
+    this.finishOk(state, 0n, 0, release ? ReplyFlagBit.RELEASE_HERE : 0);
   }
 
   private async handleEndpointIo(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {

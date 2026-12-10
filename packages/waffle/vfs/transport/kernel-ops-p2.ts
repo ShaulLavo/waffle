@@ -33,6 +33,7 @@ import {
 } from "./slot-description.js";
 import { decodePathBytes } from "../../core/path-bytes.js";
 import { OfdResourceKind } from "../kernel/ofd.js";
+import type { PipeRingRelease } from "../kernel/pipe-ring-holds.js";
 
 export interface Phase2OpRequest {
   readonly opcode: number;
@@ -120,7 +121,7 @@ function handleDup2(host: Phase2DispatchHost, pid: number, req: Phase2OpRequest)
   const newFd = Number(req.arg1);
   const expectedSrcIncarnation = Number((req.arg2 >> 32n) & 0xffff_ffffn) || undefined;
   let installed = 0;
-  const releaseHere = proc.fds.releasing((req.flags & Dup2Flag.REPLACED_HELD) !== 0, () => {
+  const release = proc.fds.releasing((req.flags & Dup2Flag.REPLACED_HELD) !== 0, () => {
     installed =
       (req.flags & Dup2Flag.PARK) !== 0
         ? proc.fds.park(oldFd, expectedSrcIncarnation)
@@ -128,7 +129,7 @@ function handleDup2(host: Phase2DispatchHost, pid: number, req: Phase2OpRequest)
   });
   // The reply carries the new slot's exact grant, so the guest binds it without a second call.
   const length = encodeSlotDescription(proc.fds.describe(installed), host.getPayloadView());
-  host.finishOk(BigInt(installed), length, releaseHere ? ReplyFlagBit.RELEASE_HERE : 0);
+  host.finishOk(BigInt(installed), length, release ? ReplyFlagBit.RELEASE_HERE : 0);
 }
 
 function dup2Into(
@@ -224,23 +225,30 @@ function handleCloseMany(host: Phase2DispatchHost, pid: number, req: Phase2OpReq
   verdicts.fill(0);
   let closed = 0;
   let failure: unknown;
+  const releases: PipeRingRelease[] = [];
   // Each slot closes on its own, as single closes do: one failure never strands the rest.
   for (let index = 0; index < slots.length; index++) {
     const slot = slots[index]!;
     try {
       let current = false;
-      const releaseHere = proc.fds.releasing(slot.held === true, () => {
+      const release = proc.fds.releasing(slot.held === true, () => {
         current = proc.fds.closeIfCurrent(slot.fd, expectedSlotIncarnation(slot.incarnation));
       });
       if (current) closed++;
-      if (releaseHere) verdicts[index] = ReplyFlagBit.RELEASE_HERE;
+      if (!release) continue;
+      verdicts[index] = ReplyFlagBit.RELEASE_HERE;
+      releases.push(release);
     } catch (error) {
       failure ??= error;
     }
   }
-  // The reply carries the first failure's errno.
-  if (failure !== undefined) throw failure;
-  host.finishOk(BigInt(closed), verdicts.byteLength);
+  if (failure === undefined) {
+    host.finishOk(BigInt(closed), verdicts.byteLength);
+    return;
+  }
+  // The reply carries the first failure's errno and no verdicts, so the kernel releases those.
+  for (const release of releases) proc.fds.releaseUndelivered(release);
+  throw failure;
 }
 
 function handleFcntlFd(host: Phase2DispatchHost, pid: number, req: Phase2OpRequest): void {

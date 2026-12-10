@@ -41,7 +41,7 @@ import { boundEndpointGrant } from "./endpoint-grant.js";
 import { OfdResourceKind } from "./ofd-resource-kind.js";
 import { RUNTIME_FD_BASE, RUNTIME_FD_COUNT, isRuntimeFd } from "../../core/fd-numbering.js";
 import type { PipeRing } from "../../core/filesystem.js";
-import { PipeRingHolds, type PipeRingHooks } from "./pipe-ring-holds.js";
+import { PipeRingHolds, type PipeRingHooks, type PipeRingRelease } from "./pipe-ring-holds.js";
 export {
   FD_RIGHT_IOCTL,
   FD_RIGHT_LOCK,
@@ -1028,14 +1028,19 @@ export class ProcessFdTable {
 
   /**
    * Run `run`, a request's closes and replacements, for a lane that holds (`held`) the ring of any
-   * pipe end it closes; whether the lane releases that ring now (`ReplyFlagBit.RELEASE_HERE`).
+   * pipe end it closes; the ring the lane releases now (`ReplyFlagBit.RELEASE_HERE`), if any.
    */
-  releasing(held: boolean, run: () => void): boolean {
+  releasing(held: boolean, run: () => void): PipeRingRelease | undefined {
     if (!this.rings) {
       run();
-      return false;
+      return undefined;
     }
     return this.rings.releasing(held, run);
+  }
+
+  /** A release whose reply failed before the lane learned of it: the kernel releases it. */
+  releaseUndelivered(release: PipeRingRelease): void {
+    this.rings?.undelivered(release);
   }
 
   /**

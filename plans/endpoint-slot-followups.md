@@ -40,18 +40,31 @@ WebKit Workers. Keep either only if it pays without costing idle CPU.
 
 ## 3. Endpoints another realm holds
 
-A lane that misses a pipe end, terminal or host stream adopts it as an unmappable stream: fdstat,
-dup and close work against its slot, and I/O fails `ENOTSUP`. Every lane of a process runs in its
-own Worker, and the stream lives in the Worker that created it, so no lane can map another's.
-Sockets and files adopt fully: a socket serves I/O through the adopting lane's socket client, and a
-file through its own kernel handle.
+Pipe ends are done. A lane that installs a pipe end hands the kernel the ring reference it owns;
+another lane of the process reaches the end with `ENDPOINT_IO`, which the kernel serves from a
+mapping of the pipe it asks the page for, and the process's last close of the end releases the
+reference from whichever lane closes it (`vfs/kernel/pipe-ring-holds.ts`,
+`vfs/worker/pipe-ring-relay.ts`, `core/relayed-pipe.ts`).
 
-Reaching such an endpoint needs a relay from the realm that holds it, which also replaces the
-legacy spawn route that still exports stream objects. `SYNTHETIC_FILE` and `HOST_STREAM` device slots
-take the same path.
+What remains:
 
-Done when a lane in one Worker can read and write a pipe end, terminal or host stream whose stream
-another Worker holds, with a test that drives I/O both ways.
+- Terminal endpoints, host streams and `SYNTHETIC_FILE` device slots still adopt as unmappable
+  streams, and their I/O fails `ENOTSUP`. A terminal endpoint is served by the process owner, so a
+  lane can build it over its own owner transport; a web-terminal host stream writes the root's
+  terminal output buffer, which every image maps; a synthetic `/etc` file can be built from the
+  page's table.
+  After that, only streams an embedder passes as a Worker's stdio (`WorkerExecutor.stdio`) and the
+  default callback terminal without an output buffer stay `ENOTSUP`; the default launcher uses
+  neither.
+- An exec successor's and a fork child's cloned pipe slots hold no ring: the successor and the
+  child install no endpoint, so the kernel cannot relay those ends to their other lanes. The
+  thread launch needs these to install, or the clone to carry, the ring.
+- A relayed end shares no fdflags with the holder, so `O_NONBLOCK` set in one lane does not apply in
+  another, and a blocked relayed transfer waits on the process wake word in 50 ms steps without
+  the guest's signal interruption hooks. The thread launch supplies both.
+
+Done when a lane in one Worker can read and write a terminal or host stream whose stream another
+Worker holds, with a test that drives I/O both ways.
 
 ## Known bug: a lane's exec or spawn drops descriptors only a sibling lane used
 

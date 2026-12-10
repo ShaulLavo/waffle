@@ -120,6 +120,17 @@ doorbell and waits with `Atomics.wait` until the reply lands. Larger reads and w
 The page's own calls, such as `runtime.filesystem.writeFile`, go to the same worker as
 asynchronous messages.
 
+All lanes of a process share its descriptor numbers, but a pipe end lives in the Worker that
+created it, as a ring in shared memory. A lane that installs a pipe end hands the kernel its
+reference to the ring. Another lane of the process, in its own Worker, reads, writes and polls that
+end with `ENDPOINT_IO` requests, which the kernel serves from its own mapping of the pipe. The
+kernel asks the page for that mapping the first time it needs it and drops it once no end it holds
+uses the pipe. The process's last close of an end, from any lane, releases the reference: the
+closing lane releases it itself when it installed the end and no operation is still using it, and
+the kernel releases it otherwise, once those operations finish. A process with one lane makes no
+extra request, and the kernel never maps its pipes. Terminals, host streams and the synthetic `/etc`
+files are not relayed: I/O on one that another Worker holds fails with `ENOTSUP`.
+
 ## Unit tests without a browser
 
 `@waffle-os/runtime/testing/filesystem` runs the production kernel host and page client in the
