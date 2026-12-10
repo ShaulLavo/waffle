@@ -101,6 +101,7 @@ import {
   FT_DIR,
   FT_FILE,
   FT_SOCKET,
+  FT_UNKNOWN,
   RIGHTS_TTY,
   SUCCESS,
   WASI_AT_FDCWD,
@@ -822,7 +823,7 @@ export class Wasi {
       return SUCCESS;
     }
     let streamType = FT_CHAR;
-    if (resource.kind === NodeKinds.PIPE) streamType = 0;
+    if (resource.kind === NodeKinds.PIPE) streamType = FT_UNKNOWN;
     else if (resource.kind === NodeKinds.SOCKET) streamType = resource.filetype?.() ?? FT_SOCKET;
     let node: FileStat | null = null;
     if (resource.kind === NodeKinds.FILE || resource.kind === NodeKinds.DIRECTORY) {
@@ -1057,7 +1058,7 @@ export class Wasi {
           filetype = resource.virtualFile ? FT_FILE : FT_CHAR;
         else if (resource.kind === NodeKinds.DIRECTORY) filetype = FT_DIR;
         else if (resource.kind === NodeKinds.SOCKET) filetype = resource.filetype?.() ?? FT_SOCKET;
-        else if (resource.kind === NodeKinds.PIPE) filetype = 0;
+        else if (resource.kind === NodeKinds.PIPE) filetype = FT_UNKNOWN;
         let fdflags = 0;
         if (resource.kind === NodeKinds.FILE) {
           const live = this.opts.fs.getFileFlags?.(resource.handle);
