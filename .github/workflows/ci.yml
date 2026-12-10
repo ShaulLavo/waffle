@@ -794,6 +794,13 @@ jobs:
               - "packages/waffle/scripts/wasi-libc.json"
               - "packages/waffle/scripts/build-wasi-libc.sh"
               - "packages/python/**"
+              # Helpers outside the package that the browser gates' scripts and pages import.
+              - "tools/program-test-root.ts"
+              - "tools/test-assert.ts"
+              - "packages/waffle/testing/browser-session-bus.ts"
+              - "packages/waffle/tests/dns-lab.ts"
+              - "packages/waffle/tests/dns-world.ts"
+              - "packages/waffle/tests/udp-egress-world.ts"
               - "packages/waffle/core/control/bootstrap-claim.ts"
               - "packages/waffle/core/control/cells.ts"
               - "packages/waffle/core/control/errno-name.ts"
