@@ -16,7 +16,7 @@ import {
   LOCK_NB,
   LOCK_SH,
   LOCK_UN,
-} from "../core/filesystem.js";
+} from "../core/wasi/lock-commands.js";
 import { releaseOriginOfd } from "../core/open-file.js";
 import { installLibcProfile } from "../core/wasi/libc-profile.js";
 import { RIGHTS_ALL, RIGHT_FD_READ, RIGHT_FD_WRITE } from "../core/rights.js";

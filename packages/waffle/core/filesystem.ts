@@ -279,14 +279,14 @@ export interface FileSystem {
     chunks: readonly Uint8Array[],
   ): { written: number; offset: number } | number;
   /** Zero on success, positive WASI errno on failure. */
-  resize(handle: FileHandle, size: number, truncate: boolean): number;
+  resize(handle: FileHandle, size: bigint, truncate: boolean): number;
   /**
    * Set the size of the regular file behind open handle `handle` as `truncate(2)` of a name for it
    * (`/proc/self/fd/N`) does: a directory is EISDIR and any other non-regular file EINVAL, then the
    * inode's write permission decides, not the handle's access. No descriptor is opened or closed,
    * so the caller's record locks stay. Zero on success, positive WASI errno on failure.
    */
-  truncateInode(handle: FileHandle, size: number): number;
+  truncateInode(handle: FileHandle, size: bigint): number;
   /** Set each given time; null leaves it alone. Any change also sets ctime to now.
    * Zero on success, positive WASI errno on failure. */
   setTimes(handle: FileHandle, atime: FileTime | null, mtime: FileTime | null): number;
@@ -609,25 +609,6 @@ export function resolveSocketDatagram(
   const described = control.describeGrant(handle);
   return typeof described === "number" ? undefined : described.datagram;
 }
-
-/** Advisory whole-file lock operations matching sys/file.h (flock(2)). */
-export const LOCK_SH = 1;
-export const LOCK_EX = 2;
-export const LOCK_NB = 4;
-export const LOCK_UN = 8;
-
-/** Advisory byte-range lock commands (fcntl(2) POSIX and OFD locks). */
-export const F_GETLK = 0;
-export const F_SETLK = 1;
-export const F_SETLKW = 2;
-export const F_OFD_GETLK = 3;
-export const F_OFD_SETLK = 4;
-export const F_OFD_SETLKW = 5;
-
-/** Advisory byte-range lock types (fcntl(2)). */
-export const F_RDLCK = 0;
-export const F_WRLCK = 1;
-export const F_UNLCK = 2;
 
 interface FileLockRange {
   readonly type: 0 | 1 | 2;

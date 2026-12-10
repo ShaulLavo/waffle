@@ -46,7 +46,7 @@ test("socket entries are exclusive, cannot be hard linked, and expose no bytes",
   expect(fs.read(node, [new Uint8Array(1)], 0)).toBe(-60);
   expect(fs.write(node, [new Uint8Array([1])], 0)).toBe(-60);
   expect(fs.append(node, [new Uint8Array([1])])).toBe(-60);
-  expect(fs.resize(node, 1, true)).toBe(60);
+  expect(fs.resize(node, 1n, true)).toBe(60);
 });
 
 test("ordinary open descriptions cannot treat sockets as regular files", () => {

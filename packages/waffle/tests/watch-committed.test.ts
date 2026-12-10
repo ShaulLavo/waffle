@@ -348,7 +348,7 @@ test("guest subscriptions receive page and peer append, truncate, metadata and o
   expect(readUntil(w, watch, named("one")).length).toBeGreaterThan(0);
   expect(guest.append(handle, [new Uint8Array([2])])).toMatchObject({ written: 1 });
   expect(readUntil(w, watch, named("one")).length).toBeGreaterThan(0);
-  expect(peer.resize(peerHandle, 1, true)).toBe(0);
+  expect(peer.resize(peerHandle, 1n, true)).toBe(0);
   expect(readUntil(w, watch, named("one")).length).toBeGreaterThan(0);
   expect(peer.setMode(peerHandle, 0o400)).toBe(0);
   expect(readUntil(w, watch, named("one")).length).toBeGreaterThan(0);

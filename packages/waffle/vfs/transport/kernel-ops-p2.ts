@@ -11,7 +11,8 @@ import {
 } from "../kernel/index.js";
 import type { SharedCursorBinding } from "../kernel/endpoint-resource.js";
 import type { SlotKindValue } from "../kernel/slot-table.js";
-import { type CallerContext, LockStyle } from "../types.js";
+import { LockStyle } from "../locks.js";
+import type { CallerContext } from "../types.js";
 import {
   Dup2Flag,
   EndpointInstallFlag,

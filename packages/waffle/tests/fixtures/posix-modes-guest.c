@@ -495,6 +495,9 @@ static void fifo_case(const char *dir) {
   refused_line("truncate-fifo", truncate(fifo, 0));
   refused_line("truncate-dir", truncate(dir, 0));
   refused_line("truncate-missing", truncate(at(3, dir, "missing"), 0));
+  // A negative length is EINVAL before the lookup.
+  refused_line("truncate-negative", truncate(path_buffer[1], -1));
+  refused_line("truncate-negative-missing", truncate(path_buffer[3], -1));
   // A descriptor's name reaches its inode, and write permission is the inode's, not the
   // descriptor's access mode. /dev/null is a device.
   char alias[32];
@@ -512,10 +515,13 @@ static void fifo_case(const char *dir) {
   refused_line("truncate-devnull", truncate("/dev/null", 0));
   close(create(at(3, dir, "readonly"), O_EXCL, 0444));
   refused_line("truncate-readonly", truncate(path_buffer[3], 0));
+  // Write permission comes before the size.
+  refused_line("truncate-readonly-huge", truncate(path_buffer[3], INT64_MAX));
   held = open(path_buffer[3], O_RDONLY);
   if (held < 0) fail("open readonly");
   snprintf(alias, sizeof alias, "/dev/fd/%d", held);
   refused_line("truncate-devfd-readonly", truncate(alias, 0));
+  refused_line("truncate-devfd-readonly-huge", truncate(alias, INT64_MAX));
   close(held);
   refused_line("open-fifo-creat-excl", open(fifo, O_RDWR | O_CREAT | O_EXCL, 0600));
   refused_line("open-fifo-directory", open(fifo, O_RDONLY | O_DIRECTORY));

@@ -10,6 +10,7 @@ import {
   ENOTDIR,
   ENOTSUP,
   EPERM,
+  EROFS,
   SUCCESS,
 } from "../core/control/errno.js";
 import { NodeKinds } from "../core/node-kinds.js";
@@ -61,8 +62,8 @@ afterEach(() => {
   for (const fs of filesystems.splice(0)) fs.close();
 });
 
-function guest() {
-  const fs = new TestVfs();
+function guest(options?: ConstructorParameters<typeof TestVfs>[0]) {
+  const fs = new TestVfs(options);
   filesystems.push(fs);
   fs.writeFile("/file", "x");
   fs.mkdirp("/dir", 0o755);
@@ -255,7 +256,7 @@ test("truncating a FIFO by name fails EINVAL without opening it", () => {
   const fifo = g.fs.resolve(root, "fifo", true, true);
   if (typeof fifo === "number" || fifo.node === undefined) throw new Error("missing FIFO");
   // An open would answer ENOTSUP, so EINVAL shows the kernel refused the name before opening it.
-  expect(g.fs.resize(fifo.node, 0, true)).toBe(EINVAL);
+  expect(g.fs.resize(fifo.node, 0n, true)).toBe(EINVAL);
   const rooted = g.fs.client.invokeSync(
     VfsOpcode.TRUNCATE_AT,
     FtruncateFlagBit.ROOTED,
@@ -269,10 +270,10 @@ test("truncating a FIFO by name fails EINVAL without opening it", () => {
   // A directory keeps open's EISDIR, and a regular file still truncates.
   const dir = g.fs.resolve(root, "dir", true, true);
   if (typeof dir === "number" || dir.node === undefined) throw new Error("missing directory");
-  expect(g.fs.resize(dir.node, 0, true)).not.toBe(EINVAL);
+  expect(g.fs.resize(dir.node, 0n, true)).not.toBe(EINVAL);
   const file = g.fs.resolve(root, "file", true, true);
   if (typeof file === "number" || file.node === undefined) throw new Error("missing file");
-  expect(g.fs.resize(file.node, 0, true)).toBe(SUCCESS);
+  expect(g.fs.resize(file.node, 0n, true)).toBe(SUCCESS);
   expect(g.fs.stat(file.node).size).toBe(0);
 });
 
@@ -287,7 +288,11 @@ test("path_truncate sets a regular file's size and refuses a directory or FIFO b
   expect(g.truncate("missing", 0n)).toBe(ENOENT);
   expect(g.truncate("file/", 0n)).toBe(ENOTDIR);
   expect(g.truncate("dangling", 0n)).toBe(ENOENT);
-  expect(g.truncate("file", 1n << 63n)).toBe(EFBIG);
+  expect(g.truncate("file", 1n << 62n)).toBe(EFBIG);
+  // A size of 2^63 or more is a negative off_t: EINVAL before the name is looked up.
+  expect(g.truncate("file", 1n << 63n)).toBe(EINVAL);
+  expect(g.truncate("missing", (1n << 64n) - 1n)).toBe(EINVAL);
+  expect(g.truncate("missing", -1n)).toBe(EINVAL);
   expect(g.fs.readFile("/file")?.length).toBe(3);
 });
 
@@ -297,6 +302,30 @@ test("path_truncate checks write permission before the size", () => {
   expect(g.truncate("readonly", 0n)).toBe(EACCES);
   expect(g.truncate("readonly", 1n << 62n)).toBe(EACCES);
   expect(g.fs.readFile("/readonly")?.length).toBe(3);
+});
+
+test("path_truncate leaves an oversize length to the kernel: EROFS, then EACCES, then EFBIG", () => {
+  const g = guest({ readOnlyBindAt: "/ro" });
+  g.fs.writeFile("/readonly", "abc", 0o444);
+  for (const size of [0n, 1n << 62n]) {
+    expect(g.truncate("ro/file", size)).toBe(EROFS);
+    expect(g.truncate("ro/readonly", size)).toBe(EROFS);
+  }
+  expect(g.open("ro/file", 0, RIGHT_FD_READ)).toBe(SUCCESS);
+  expect(g.truncate(`dev/fd/${g.opened()}`, 1n << 62n)).toBe(EROFS);
+  expect(g.truncate("readonly", 1n << 62n)).toBe(EACCES);
+  expect(g.truncate("file", 1n << 62n)).toBe(EFBIG);
+  expect(g.fs.readFile("/file")?.length).toBe(1);
+  expect(g.fs.readFile("/readonly")?.length).toBe(3);
+});
+
+test("root passes the permission check but not a read-only mount or the size limit", () => {
+  const g = guest({ readOnlyBindAt: "/ro", uid: 0 });
+  g.fs.writeFile("/readonly", "abc", 0o444);
+  expect(g.truncate("ro/readonly", 1n << 62n)).toBe(EROFS);
+  expect(g.truncate("readonly", 1n << 62n)).toBe(EFBIG);
+  expect(g.truncate("readonly", 1n)).toBe(SUCCESS);
+  expect(g.fs.readFile("/readonly")?.length).toBe(1);
 });
 
 test("an O_CREAT open of a stdio or descriptor name opens what it names", () => {
@@ -332,7 +361,8 @@ test("path_truncate reaches a descriptor's inode through /dev/fd and /proc/self/
   expect(g.fs.readFile("/data")?.length).toBe(3);
   expect(g.truncate(`proc/self/fd/${file}`, 1n)).toBe(SUCCESS);
   expect(g.fs.readFile("/data")?.length).toBe(1);
-  expect(g.truncate(`dev/fd/${file}`, 1n << 63n)).toBe(EFBIG);
+  expect(g.truncate(`dev/fd/${file}`, 1n << 62n)).toBe(EFBIG);
+  expect(g.truncate(`dev/fd/${file}`, -1n)).toBe(EINVAL);
   expect(g.truncate(`dev/fd/${file}/`, 0n)).toBe(ENOTDIR);
   expect(g.open("dir", O_DIRECTORY, 0n)).toBe(SUCCESS);
   expect(g.truncate(`dev/fd/${g.opened()}`, 0n)).toBe(EISDIR);

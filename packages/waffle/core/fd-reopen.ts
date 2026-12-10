@@ -168,7 +168,7 @@ function reopenInode(
   let owned = false;
   try {
     if (truncate) {
-      const error = fs.resize(handle, 0, true);
+      const error = fs.resize(handle, 0n, true);
       if (error) return -error;
     }
     const resource = {
@@ -206,7 +206,7 @@ export function openInode(
   if (stat.kind === NodeKinds.FIFO) return openFifoEnd(table, fs, handle, fdflags, grant);
   // Linux ignores O_TRUNC on anything but a regular file, such as a FIFO.
   if (oflags & O_TRUNC && stat.kind === NodeKinds.FILE) {
-    const error = fs.resize(handle, 0, true);
+    const error = fs.resize(handle, 0n, true);
     if (error) return -error;
   }
   // A kernel-backed filesystem authorizes these rights against the authority directory's grant.
@@ -237,7 +237,7 @@ function openFifoEnd(
 }
 
 /** Whether the inode's permission bits refuse the access `base` asks for. */
-export function deniesAccess(fs: FileSystem, handle: number, base: bigint): boolean {
+function deniesAccess(fs: FileSystem, handle: number, base: bigint): boolean {
   const access = (base & READ ? 4 : 0) | (base & WRITE ? 2 : 0);
   const permissions = fs.permissions?.(handle);
   return (
