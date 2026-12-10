@@ -42,6 +42,7 @@ import { createRuntimeTerminalCodec, hostPipeDestination } from "./runtime-termi
 import { CommandInput } from "./command-input.js";
 import { yieldTask } from "./yield-task.js";
 import { NodeKinds } from "../core/node-kinds.js";
+import { SignalClaim } from "../proc/signals.js";
 
 const READ = 1n << 1n;
 const WRITE = 1n << 6n;
@@ -432,6 +433,8 @@ class Command {
           codec,
           postMessage: post,
           processOwner,
+          // The command image is its process's main image.
+          signalClaim: SignalClaim.MAIN,
         }).spawnAsync(root.pid, request, this.stopped),
       );
     } catch (error) {

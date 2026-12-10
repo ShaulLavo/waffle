@@ -1,4 +1,4 @@
-import { WasmJsKind } from "../memory/wasm-format.js";
+import { WasmImportModule, WasmJsKind, WasmWaitImport } from "../memory/wasm-format.js";
 import { preview1Executor, resolvePreview1Executor } from "./worker/preview1.js";
 export { preview1Executor } from "./worker/preview1.js";
 
@@ -89,7 +89,7 @@ import {
   type ProcessExit,
   ObservationSourceKind,
 } from "../proc/types.js";
-import { defaultSignalTerminates, stopsByDefault } from "../proc/signals.js";
+import { defaultSignalTerminates, SignalClaim, stopsByDefault } from "../proc/signals.js";
 import {
   VfsRuntimeClient as FilesystemClient,
   isVfsIdentityRevoked as isRevoked,
@@ -111,6 +111,7 @@ import type { ProcessABI } from "../proc/abi.js";
 import { ExecutableFormatError } from "../proc/start-failure.js";
 
 import type { WorkerProcessClient } from "../proc/worker-client.js";
+import type { SupervisedWaitImage } from "./worker/supervised-waits.js";
 
 function pollWasmFatal(
   observer: ProcessObserver | undefined,
@@ -163,6 +164,7 @@ import {
 } from "../proc/intrinsics.ts";
 import type { GuestOperationBinding, ObservedPreview1Bootstrap } from "./operations/protocol.js";
 import { claimBootstrap } from "../core/control/bootstrap-claim.ts";
+import { parkLaneStopAck } from "../core/control/park-lane.ts";
 
 import { awaitWorkerLifetime, startWorkerLifetime } from "../core/worker-exit-lock.js";
 import { NodeKinds } from "../core/node-kinds.js";
@@ -288,6 +290,42 @@ function loadProcessModules(runtimeProcess: unknown) {
   return { client, host };
 }
 
+/**
+ * The supervised-wait front-end, loaded only for a module the interrupt rewriter gave
+ * `__waffle_wait32/64`, and bound to the image's park lane.
+ */
+function loadSupervisedWaits(req: RuntimeWorkerRequest) {
+  const imported = WebAssembly.Module.imports(req.module).some(
+    (entry) =>
+      entry.module === WasmImportModule.RuntimeProc && entry.name === WasmWaitImport.Wait32,
+  );
+  if (!imported) return undefined;
+  const parkLane = req.parkLane;
+  if (!parkLane) throw new ExecutableFormatError("supervised waits require the image's park lane");
+  const loading = import("./worker/supervised-waits.js").then(
+    ({ createFrontEndWaitImports }) =>
+      (image: Omit<SupervisedWaitImage, "parkLane">) =>
+        createFrontEndWaitImports({ ...image, parkLane }),
+  );
+  loading.catch(() => {});
+  return loading;
+}
+
+/** `runtime_proc` functions: i32 and i64 parameters, and an i32 result or none. */
+type ProcessImportTarget = Record<string, (...args: never[]) => number | void>;
+
+/** Add the loaded supervised waits to the image's `runtime_proc` imports, before linking. */
+async function installSupervisedWaits(
+  loading: ReturnType<typeof loadSupervisedWaits>,
+  processImports: ProcessImportTarget,
+  image: Omit<SupervisedWaitImage, "parkLane">,
+): Promise<void> {
+  if (!loading) return;
+  const waits = (await loading)(image);
+  processImports[WasmWaitImport.Wait32] = waits[WasmWaitImport.Wait32];
+  processImports[WasmWaitImport.Wait64] = waits[WasmWaitImport.Wait64];
+}
+
 function initialProcessOutcome<R extends RuntimeWorkerRequest>(
   request: R,
   executor: WorkerExecutor<R> | HostProgramExecutor<R>,
@@ -394,6 +432,8 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
   let started = false;
   const recording = operations ? await captureOperations(operations) : undefined;
   const threadPark = req.parkLane ? new Int32ArrayConstructor(req.parkLane, 0, 1) : undefined;
+  // Every image this front-end starts is its process's main image, which claims catchable signals.
+  const signalClaim = SignalClaim.MAIN;
   const fs = new FilesystemClient(req.filesystem, threadPark);
   const { cancellation, notifications, startupCancelled, cancelStartup } = startupControl(
     req.notifications,
@@ -866,7 +906,10 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       requestedSignal = runtimeState.signals.requestedSignal;
       jobStop.bind(
         runtimeState.signals.jobStop,
-        runtimeState.signals.jobStopAck,
+        // An image the owner registered acknowledges in its own word, which its stop quorum reads.
+        req.parkLane && req.processOwner
+          ? parkLaneStopAck(req.parkLane)
+          : runtimeState.signals.jobStopAck,
         runtimeState.wake,
         threadPark,
       );
@@ -950,6 +993,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
     initializeObservation();
     graphics = await prepareGraphics(req.graphics, () => boundMemory, checkActive);
     const processModules = loadProcessModules(req.runtimeProcess);
+    const supervisedWaits = loadSupervisedWaits(req);
     if (req.startupStderr) releaseStartupStderr = await attachStartupStderr(req.startupStderr);
     const runtime = processModules ? await processModules.client : null;
     startStep(memorySampler, "runtime-loaded");
@@ -961,7 +1005,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       checkFatal,
       parkIfJobStopped: parkWhileJobStopped,
     });
-    const workerInterrupted = workerSignalProbe(signalView, executor);
+    const workerInterrupted = workerSignalProbe(signalView, executor, signalClaim);
     hostOutput = hostOutputWriter(req.terminalOutput, {
       checkActive: checkIoActive,
       interrupted: workerInterrupted ?? (() => false),
@@ -1112,6 +1156,11 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       parkIfStopped: parkWhileJobStopped,
     });
     const processImports = standaloneProc.imports;
+    await installSupervisedWaits(supervisedWaits, processImports, {
+      memory: () => boundMemory,
+      terminal: checkFatalCheckpoint,
+      stop: jobStop,
+    });
     const hostCallFd = executor.hostCallFd;
     const reservedFds = bindingTargets(req.runtimeProcess, req.network, hostCallFd);
     const netImports: Record<string, (...args: number[]) => number> = {};
@@ -1124,6 +1173,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       signalDispatcher,
     });
     wasi = createWorkerWasi({
+      signalClaim,
       req,
       env,
       fs,
@@ -1212,6 +1262,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
           ttyTransport: () => runtimeProcess!.ttyTransport(),
           importSocket: socketImporter(kernelSockets),
           processOwner: req.processOwner,
+          signalClaim,
           signalView,
         },
         {

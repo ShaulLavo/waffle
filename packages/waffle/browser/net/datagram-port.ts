@@ -23,7 +23,7 @@ const ADDRESS_PORT_OFFSET = 4;
 const ADDRESS_IP_OFFSET = 8;
 const IPV6_BYTES = 16;
 /** `net_udp_send` takes the source address as four big-endian 32-bit words. */
-const WORD_BYTES = 4;
+const WORD_BYTES = Uint32Array.BYTES_PER_ELEMENT;
 
 /** A source address as `net_udp_send` takes it: its family, then four big-endian words. */
 type SourceWords = readonly [number, number, number, number, number];

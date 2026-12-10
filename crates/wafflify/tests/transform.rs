@@ -5,8 +5,10 @@ mod common;
 mod oracle;
 
 use common::{SUSPEND, module};
-use oracle::{End, round_trip};
-use wafflify::{TransformError, TransformOptions, transform};
+use oracle::{End, assert_rewind_bodies_fit, rewind_body_sizes, round_trip};
+use wafflify::{
+    OPTIMIZING_TIER_MAX_BODY_BYTES, SPLIT_COPIES_ABOVE, TransformError, TransformOptions, transform,
+};
 
 /// A program: the suspend import, three log imports, an exported memory, `$fork` over a 64 KiB
 /// arena at 1024, and `$fork_small` over a 256-byte arena that has to grow.
@@ -617,7 +619,7 @@ fn normal_bodies_add_only_a_capture_after_each_site() {
 }
 
 /// Every mode test is hinted not taken, the hints point at those `if`s, and an input's own
-/// hints (whose offsets the pass invalidates) are replaced.
+/// hints (whose offsets the pass invalidates) are replaced, with copies whole and split.
 #[test]
 fn mode_tests_are_hinted_not_taken() {
     let input = program(
@@ -633,13 +635,19 @@ fn mode_tests_are_hinted_not_taken() {
             end)"#,
     );
     assert_eq!(hinted_instructions(&input).len(), 1);
-    let output = transform(&input, &TransformOptions::default()).expect("transform");
-    assert!(output.stats.branch_hints > 0);
-    let hinted = hinted_instructions(&output.bytes);
-    assert_eq!(hinted.len(), output.stats.branch_hints as usize);
-    for (function, offset, taken, instruction) in hinted {
-        assert!(!taken, "function {function} offset {offset} hinted taken");
-        assert_eq!(instruction, "if", "function {function} offset {offset}");
+    let split = TransformOptions {
+        split_copies_above: 0,
+        ..TransformOptions::default()
+    };
+    for options in [TransformOptions::default(), split] {
+        let output = transform(&input, &options).expect("transform");
+        assert!(output.stats.branch_hints > 0);
+        let hinted = hinted_instructions(&output.bytes);
+        assert_eq!(hinted.len(), output.stats.branch_hints as usize);
+        for (function, offset, taken, instruction) in hinted {
+            assert!(!taken, "function {function} offset {offset} hinted taken");
+            assert_eq!(instruction, "if", "function {function} offset {offset}");
+        }
     }
 }
 
@@ -700,4 +708,131 @@ fn hinted_instructions(wasm: &[u8]) -> Vec<(u32, u32, bool, &'static str)> {
             (function, offset, taken, name)
         })
         .collect()
+}
+
+/// A function whose copy is over the optimizing tier's cutoff because of its entry restore: each
+/// of `sites` sites saves a different set of `sites` locals (the local read right after a site is
+/// never read again), so every site has its own layout and restore.
+fn wide_restore(sites: u32) -> Vec<u8> {
+    let locals = " (local i32)".repeat(sites as usize);
+    let mut body = String::new();
+    for local in 0..sites {
+        body.push_str(&format!(
+            "(local.set {local} (i32.const {}))\n",
+            local * 7 + 1
+        ));
+    }
+    for site in 0..sites {
+        body.push_str(&format!(
+            "(call $maybe_fork (i32.const {site})) (call $log (local.get {site}))\n"
+        ));
+    }
+    program(&format!(
+        r#"(func $maybe_fork (param i32)
+            (if (i32.eq (i32.rem_u (local.get 0) (i32.const 97)) (i32.const 5))
+              (then (drop (call $fork)))))
+          (func (export "_start"){locals}
+            {body})"#
+    ))
+}
+
+/// A copy over the split threshold becomes a restore prologue and a resume body, and no body on
+/// the rewind path is then over the cutoff. Whole, the same copy is over it.
+#[test]
+fn copies_over_the_threshold_are_split_under_the_cutoff() {
+    let input = wide_restore(230);
+    let whole = TransformOptions {
+        split_copies_above: u32::MAX,
+        ..TransformOptions::default()
+    };
+    let whole = transform(&input, &whole).expect("transform");
+    assert_eq!(whole.stats.split_copies, 0);
+    assert!(
+        whole.stats.largest_rewind_body_bytes > OPTIMIZING_TIER_MAX_BODY_BYTES as usize,
+        "the fixture's whole copy is {} bytes",
+        whole.stats.largest_rewind_body_bytes
+    );
+    let split = transform(&input, &TransformOptions::default()).expect("transform");
+    assert_eq!(split.stats.split_copies, 1);
+    assert!(split.stats.resume_bytes > 0);
+    assert_rewind_bodies_fit(&split);
+    // The conformance tests round-trip every program with every copy split, so this one runs
+    // only the default split.
+    let engines = oracle::engine();
+    let expected = oracle::reference(&engines, &input);
+    assert!(
+        matches!(expected.end, End::Returned(_)),
+        "{:?}",
+        expected.end
+    );
+    let comparison = oracle::compare(&engines, &input, &split.bytes, &expected)
+        .unwrap_or_else(|mismatch| panic!("{mismatch:?}"));
+    assert_eq!(comparison, oracle::Comparison::Matched { forks: 3 });
+}
+
+/// The threshold compares the copy's emitted body, so a small copy stays whole by default and is
+/// split when the threshold is lower than it.
+#[test]
+fn the_threshold_compares_the_emitted_copy() {
+    let input = program(
+        r#"(func (export "_start") (local $x i32)
+            (local.set $x (call $fork))
+            (call $log (local.get $x)))"#,
+    );
+    let whole = transform(&input, &TransformOptions::default()).expect("transform");
+    assert_eq!(whole.stats.split_copies, 0);
+    let sizes = rewind_body_sizes(&whole);
+    let largest = sizes.iter().map(|(_, bytes)| *bytes).max().expect("copies");
+    assert!(largest < SPLIT_COPIES_ABOVE as usize);
+    let at = TransformOptions {
+        split_copies_above: largest as u32,
+        ..TransformOptions::default()
+    };
+    assert_eq!(
+        transform(&input, &at)
+            .expect("transform")
+            .stats
+            .split_copies,
+        0
+    );
+    let below = TransformOptions {
+        split_copies_above: largest as u32 - 1,
+        ..TransformOptions::default()
+    };
+    assert_eq!(
+        transform(&input, &below)
+            .expect("transform")
+            .stats
+            .split_copies,
+        1
+    );
+}
+
+/// A resume body takes every local as a parameter, so a copy whose function has more locals than
+/// a function type may have parameters stays whole.
+#[test]
+fn a_copy_with_too_many_locals_for_parameters_stays_whole() {
+    let input = program(
+        r#"(func (export "_start") (local i32) (local i64)
+            (local.set 0 (call $fork))
+            (call $log (local.get 0)))"#,
+    );
+    let locals = " (local i32)".repeat(1000);
+    let wide = program(&format!(
+        r#"(func (export "_start"){locals}
+            (local.set 0 (call $fork))
+            (local.set 999 (local.get 0))
+            (call $log (local.get 999)))"#
+    ));
+    let every = TransformOptions {
+        split_copies_above: 0,
+        ..TransformOptions::default()
+    };
+    let narrow = transform(&input, &every).expect("transform");
+    assert_eq!(narrow.stats.split_copies, 3, "every copy is split");
+    let wide = transform(&wide, &every).expect("transform");
+    assert_eq!(
+        wide.stats.split_copies, 2,
+        "only $fork and $fork_small are split"
+    );
 }

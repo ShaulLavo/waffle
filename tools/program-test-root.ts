@@ -12,6 +12,7 @@ import {
   WorkerProcessClient,
   ownerAttachmentPort,
   type WorkerProcessMessage,
+  SignalClaim,
 } from "@waffle-os/runtime/adapter/worker";
 
 export type TestExecution = { status: number; stdout: string; stderr: string };
@@ -108,6 +109,8 @@ export async function createProgramTestRoot(runtime: Runtime) {
     descriptors,
     codec: createRuntimeTerminalCodec({ descriptors, fallback: pipes.codec() }),
     processOwner: service.processOwner(transport.pid),
+    // The root is the process's only image, so it claims its catchable signals.
+    signalClaim: SignalClaim.MAIN,
     postMessage: (message) => notices.push(message),
   });
   const active = new Set<number>();

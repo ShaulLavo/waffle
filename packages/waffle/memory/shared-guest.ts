@@ -30,7 +30,9 @@ export type SharedGuestThreadKey = BackingOwner & Readonly<{ tid: number }>;
 export type SharedGuestCallKey = Readonly<{ thread: SharedGuestThreadKey; sequence: number }>;
 export type SharedGuestAliasRole =
   | Readonly<{ kind: "service"; incarnation: number }>
-  | Readonly<{ kind: "guest"; thread: SharedGuestThreadKey }>;
+  | Readonly<{ kind: "guest"; thread: SharedGuestThreadKey }>
+  /** A process image (main or thread) with its own filesystem connection and controls. */
+  | Readonly<{ kind: "image"; thread: SharedGuestThreadKey }>;
 
 export interface SharedGuestSnapshot extends SharedGuestMemoryPlan {
   readonly id: symbol;
@@ -55,6 +57,19 @@ export interface SharedGuestStopReceipt {
 
 export type SharedGuestFence =
   | Readonly<{ kind: "no-agent" }>
+  /**
+   * Every alias is an image. Passes once `revoked`, the joined settlement of every image's
+   * attachment revocations, has settled, and every alias is stopped or aborted: none is left
+   * transferred or retained. The backing never reaches into the attachments itself.
+   *
+   * Order: before this fence, settle every image. Call `stop()` on a launched image. Call its
+   * admission ticket's `abort()` for an image admitted but never launched, and the alias's
+   * `abortBeforeTransfer()` for one never admitted (that call throws once a ticket holds the
+   * alias). The fence joins the stops but never starts one. Called while any alias has not begun
+   * stopping, it throws `SharedGuestFenceOrderError` and leaves the backing as it was, so the
+   * caller can stop the rest and fence again.
+   */
+  | Readonly<{ kind: "images"; revoked: Promise<unknown> }>
   | Readonly<{
       kind: "service";
       alias: SharedGuestAlias;
@@ -62,6 +77,11 @@ export type SharedGuestFence =
       filesystem(): void | Promise<void>;
       dispose(): void | Promise<void>;
     }>;
+
+/** The images fence was called before every alias began stopping; nothing changed. */
+export class SharedGuestFenceOrderError extends Error {
+  override readonly name = "SharedGuestFenceOrderError";
+}
 
 export interface SharedGuestSafetyReceipt {
   readonly backing: symbol;

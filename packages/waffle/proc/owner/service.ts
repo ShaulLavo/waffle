@@ -15,14 +15,14 @@ import {
   type PipeSharedHandle,
 } from "../pipes.js";
 import {
+  claimedSignalPending,
   SIGNAL_BLOCKED,
+  SignalClaim,
   SignalDisposition,
-  processKillPending,
-  signalPending,
   wakeParkWord,
 } from "../signals.js";
 import { spawnError } from "../start-failure.js";
-import { claimsCatchableSignals, HOST_TTY_IMAGE_KEY, type TtyCaller } from "../tty/caller.js";
+import { callerSignalClaim, HOST_TTY_IMAGE_KEY, type TtyCaller } from "../tty/caller.js";
 import { TtyController, type TtyParkContext, type TtyTransferRecord } from "../tty/controller.js";
 import { allocateTtyTable } from "../tty/table.js";
 import { CommandPrograms, ProcessErrno, ProcessError, Signal } from "../types.js";
@@ -798,7 +798,7 @@ export class ProcessOwnerService {
         handle: image.handle,
         generation: message.generation,
         parkLane: message.parkLane,
-        ...(row ? { row, ack: row.signals.jobStopAck } : {}),
+        ...(row ? { row } : {}),
       });
     // The image may have published before its registration arrived: adding it scans it.
     this.doorbell.add(message.key, lane, message.kickPort);
@@ -824,7 +824,6 @@ export class ProcessOwnerService {
       threads.admitThread(main.handle, main.generation, {
         key: message.key,
         parkLane: message.parkLane,
-        ack: row.signals.jobStopAck,
       });
     } catch (error) {
       if (!(error instanceof ProcessError)) throw error;
@@ -890,7 +889,13 @@ export class ProcessOwnerService {
     }
   }
 
+  /**
+   * Whether `signal` is ignored or blocked for the caller. A thread other than the main image takes
+   * no catchable signal, so its mask reports every catchable signal blocked: a background read gets
+   * `EIO` and a background write goes through, as on Linux for a thread that blocks them.
+   */
   private isCallerSignalIgnoredOrBlocked(caller: TtyCaller, signal: number): boolean {
+    if (callerSignalClaim(caller) !== SignalClaim.MAIN) return true;
     const row = this.resolveLiveImageRow(caller.imageKey);
     if (!row) return false;
     try {
@@ -906,8 +911,7 @@ export class ProcessOwnerService {
     const row = this.resolveLiveImageRow(caller.imageKey);
     if (!row) return false;
     try {
-      if (!claimsCatchableSignals(caller)) return processKillPending(row.signals);
-      return signalPending(row.signals);
+      return claimedSignalPending(callerSignalClaim(caller), row.signals);
     } catch {
       return false;
     }

@@ -34,6 +34,7 @@ import {
   NET_ADDR_BYTE_OFFSET,
   NET_DATAGRAM_MAX,
   NET_LANE_HEADER_BYTES,
+  NET_LANE_HEADER_WORDS,
   NET_LANE_PAYLOAD_BYTES,
   NET_RECV_CONTINUE_NONBLOCK,
   NET_RECV_STOP,
@@ -85,6 +86,7 @@ import {
   type NetOpCode,
   type SocketLaneConnection,
   type SocketLaneMessage,
+  netWordByteOffset,
 } from "../net/socket-lane-layout.js";
 import { SLOT_CLOSED } from "../../core/slot-closed.js";
 import { slotGenerationPublishing } from "../../vfs/kernel/slot-table.js";
@@ -258,10 +260,10 @@ export class KernelSocketClient {
 
   constructor(options: KernelSocketClientOptions) {
     const sab = options.connection.lane;
-    this.words = new Int32ArrayConstructor(sab, 0, NET_LANE_HEADER_BYTES / 4);
-    this.lanePark = new Int32ArrayConstructor(sab, NET_WORD_PARK * 4, 1);
+    this.words = new Int32ArrayConstructor(sab, 0, NET_LANE_HEADER_WORDS);
+    this.lanePark = new Int32ArrayConstructor(sab, netWordByteOffset(NET_WORD_PARK), 1);
     this.park = options.park ?? this.lanePark;
-    this.pollNotify = new Int32ArrayConstructor(sab, NET_WORD_POLL_NOTIFY * 4, 1);
+    this.pollNotify = new Int32ArrayConstructor(sab, netWordByteOffset(NET_WORD_POLL_NOTIFY), 1);
     this.payload = new Uint8ArrayConstructor(sab, NET_LANE_HEADER_BYTES, NET_LANE_PAYLOAD_BYTES);
     this.address = new Uint8ArrayConstructor(sab, NET_ADDR_BYTE_OFFSET, NET_ADDR_BYTES);
     this.port = options.connection.port;

@@ -21,12 +21,13 @@ import {
   WasmSignedType,
   WasmSimd,
   WasmValType,
+  WasmWaitImport,
 } from "../memory/wasm-format.ts";
 import { decodeWasmLimits } from "../memory/limits.ts";
 import { InterruptProfile, type InterruptRewriteProfile } from "../core/interrupt-profile.ts";
 
 // Bump on every edit. interrupt-transform-pin.test.ts binds this revision to the implementation.
-export const INTERRUPT_REWRITER_REVISION = 30;
+export const INTERRUPT_REWRITER_REVISION = 31;
 
 /**
  * Fail-closed core-Wasm interrupt instrumentation. Supported features are MVP,
@@ -781,8 +782,8 @@ function rewriteImportSection(
   writer.bytes(reader.bytes.subarray(start));
   appendFunctionImport(writer, FATAL_IMPORT_NAME, functionTypes.length);
   if (supervised) {
-    appendFunctionImport(writer, "__waffle_wait32", functionTypes.length + 1);
-    appendFunctionImport(writer, "__waffle_wait64", functionTypes.length + 2);
+    appendFunctionImport(writer, WasmWaitImport.Wait32, functionTypes.length + 1);
+    appendFunctionImport(writer, WasmWaitImport.Wait64, functionTypes.length + 2);
   }
   return { ...summary, bytes: writer.finish() };
 }
