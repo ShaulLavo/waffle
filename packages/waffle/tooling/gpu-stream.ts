@@ -753,23 +753,107 @@ function fieldAlignment(size: number | null, member: Field): number {
     : 4;
 }
 
-function cFields(name: string, members: readonly Field[], start = 0): string[] {
+/** Wire offset of each member, or null once a variable-length member precedes it. */
+function fieldOffsets(members: readonly Field[], start: number): (number | null)[] {
   let offset: number | null = start;
+  return members.map((member) => {
+    const size = fixedSize(member.type);
+    const align = fieldAlignment(size, member);
+    if (offset !== null) offset = Math.ceil(offset / align) * align;
+    const at = offset;
+    offset = offset !== null && size !== null ? offset + size : null;
+    return at;
+  });
+}
+
+function cFields(name: string, members: readonly Field[], start = 0): string[] {
+  const offsets = fieldOffsets(members, start);
   const lines = [
     `/* ${name}: wire order; *_OFFSET is present only before variable-length data. */`,
   ];
   for (const [index, member] of members.entries()) {
     const prefix = `WAFFLE_GPU_${macro(name)}_${macro(member.name)}`;
-    const size = fixedSize(member.type);
-    const align = fieldAlignment(size, member);
-    if (offset !== null) offset = Math.ceil(offset / align) * align;
+    const offset = offsets[index];
     lines.push(
       `#define ${prefix}_INDEX ${index}u /* ${member.type}${member.optional ? "; optional" : ""} */`,
     );
-    if (offset !== null) lines.push(`#define ${prefix}_OFFSET ${offset}u`);
-    offset = offset !== null && size !== null ? offset + size : null;
+    if (offset !== null && offset !== undefined) lines.push(`#define ${prefix}_OFFSET ${offset}u`);
   }
   return lines;
+}
+
+/** Byte width of each scalar type named in stream.json `encoding` header lists. */
+const encodingWidths: Readonly<Record<string, number>> = { u16: 2, u32: 4, i32: 4 };
+
+/** Size and member offsets of an `encoding` list such as `["u16 opcode", "u32 length"]`. */
+function encodedLayout(entries: readonly string[]): { bytes: number; at(name: string): number } {
+  const offsets = new Map<string, number>();
+  let bytes = 0;
+  for (const entry of entries) {
+    const [type = "", name] = entry.split(" ");
+    const width = encodingWidths[type];
+    if (width === undefined || name === undefined)
+      throw new Error(`Unknown encoding member ${entry}`);
+    offsets.set(name, bytes);
+    bytes += width;
+  }
+  return {
+    bytes,
+    at(name: string): number {
+      const offset = offsets.get(name);
+      if (offset === undefined) throw new Error(`Missing encoding member ${name}`);
+      return offset;
+    },
+  };
+}
+
+const commandHeader = encodedLayout(selection.encoding.commandHeader);
+const completionHeader = encodedLayout(selection.encoding.completionHeader);
+/** Record framing read from stream.json `encoding`, shared by every generated output. */
+const recordFraming = {
+  commandHeaderBytes: commandHeader.bytes,
+  completionHeaderBytes: completionHeader.bytes,
+  flagsOffset: commandHeader.at("flags"),
+  lengthOffset: commandHeader.at("length"),
+  handleBytes: encodedLayout(selection.encoding.handle).bytes,
+  tokenBytes: encodedLayout(selection.encoding.token).bytes,
+  recordAlign: selection.encoding.recordAlignment,
+};
+// Rings read flags and length from either record kind at the same offsets.
+if (
+  completionHeader.at("flags") !== recordFraming.flagsOffset ||
+  completionHeader.at("length") !== recordFraming.lengthOffset
+)
+  throw new Error("Command and completion headers disagree on flags or length");
+/** Chunk header flags, as stream.json `encoding.chunk` describes them in prose. */
+const chunkFlags = { more: 1, final: 2 } as const;
+
+/** Flat generated constants: bundlers rename top-level bindings, never property names. */
+function recordConstants(tables: WireTables): [string, number][] {
+  const chunk = tables.records.find((entry) => entry.name === "chunk");
+  if (!chunk) throw new Error("Missing chunk record");
+  const offsets = fieldOffsets(chunk.fields, recordFraming.commandHeaderBytes);
+  const at = (name: string): number => {
+    const offset = offsets[chunk.fields.findIndex((member) => member.name === name)];
+    if (offset === null || offset === undefined) throw new Error(`Unplaced chunk field ${name}`);
+    return offset;
+  };
+  return [
+    ["GPU_COMMAND_HEADER_BYTES", recordFraming.commandHeaderBytes],
+    ["GPU_COMPLETION_HEADER_BYTES", recordFraming.completionHeaderBytes],
+    ["GPU_RECORD_FLAGS_OFFSET", recordFraming.flagsOffset],
+    ["GPU_RECORD_LENGTH_OFFSET", recordFraming.lengthOffset],
+    ["GPU_RECORD_ALIGN", recordFraming.recordAlign],
+    ["GPU_HANDLE_BYTES", recordFraming.handleBytes],
+    ["GPU_CHUNK_OPCODE", chunk.opcode],
+    ["GPU_CHUNK_MORE", chunkFlags.more],
+    ["GPU_CHUNK_FINAL", chunkFlags.final],
+    ["GPU_CHUNK_LOGICAL_LENGTH_OFFSET", at("logical_length")],
+    ["GPU_CHUNK_OFFSET_OFFSET", at("offset")],
+    ["GPU_CHUNK_PAYLOAD_LENGTH_OFFSET", at("payload_length")],
+    ["GPU_CHUNK_RESERVED_OFFSET", at("reserved")],
+    ["GPU_CHUNK_PAYLOAD_OFFSET", at("payload")],
+  ];
 }
 
 function cHeader(
@@ -801,14 +885,18 @@ function cHeader(
     .flatMap((call) =>
       [
         `/* C return: ${call.cReturn}; receiver: ${call.receiver}, ${call.context}; callback future stays guest-local. */`,
-      ].concat(cFields(call.name, call.fields, 8)),
+      ].concat(cFields(call.name, call.fields, recordFraming.commandHeaderBytes)),
     )
     .concat(
       Object.entries(tables.structs).flatMap(([name, value]) => cFields(name, value.fields)),
-      tables.completions.flatMap((entry) => cFields(`reply_${entry.name}`, entry.fields, 16)),
-      tables.records.flatMap((entry) => cFields(entry.name, entry.fields, 8)),
+      tables.completions.flatMap((entry) =>
+        cFields(`reply_${entry.name}`, entry.fields, recordFraming.completionHeaderBytes),
+      ),
+      tables.records.flatMap((entry) =>
+        cFields(entry.name, entry.fields, recordFraming.commandHeaderBytes),
+      ),
     );
-  return `/* Generated by tooling/gpu-stream.ts. Do not edit.\n * YAML: BSD-3-Clause, webgpu-native/webgpu-headers a1dc77409bb2b8bd80540cbf4b8db219e123e909.\n * Wire layouts, not C ABI struct layouts. Include alongside <webgpu/webgpu.h>.\n * Input digest: ${sha256(JSON.stringify(hashes))}\n */\n#ifndef WAFFLE_GPU_STREAM_H\n#define WAFFLE_GPU_STREAM_H\n#include <stddef.h>\n#include <stdint.h>\n#include <string.h>\n#define WAFFLE_GPU_ROOT_ID 1u\n#define WAFFLE_GPU_ROOT_GENERATION 1u\n#define WAFFLE_GPU_SURFACE_SOURCE_WAFFLE 4096u\n#define WAFFLE_GPU_COMMAND_HEADER_SIZE 8u\n#define WAFFLE_GPU_COMPLETION_HEADER_SIZE 16u\n#define WAFFLE_GPU_TOKEN_SIZE 8u\n${constants.concat(objects, arena).join("\n")}\n${values.join("\n")}\n${layouts.join("\n")}\n${cWriter}\n#endif\n`;
+  return `/* Generated by tooling/gpu-stream.ts. Do not edit.\n * YAML: BSD-3-Clause, webgpu-native/webgpu-headers a1dc77409bb2b8bd80540cbf4b8db219e123e909.\n * Wire layouts, not C ABI struct layouts. Include alongside <webgpu/webgpu.h>.\n * Input digest: ${sha256(JSON.stringify(hashes))}\n */\n#ifndef WAFFLE_GPU_STREAM_H\n#define WAFFLE_GPU_STREAM_H\n#include <stddef.h>\n#include <stdint.h>\n#include <string.h>\n#define WAFFLE_GPU_ROOT_ID 1u\n#define WAFFLE_GPU_ROOT_GENERATION 1u\n#define WAFFLE_GPU_SURFACE_SOURCE_WAFFLE 4096u\n#define WAFFLE_GPU_COMMAND_HEADER_SIZE ${recordFraming.commandHeaderBytes}u\n#define WAFFLE_GPU_COMPLETION_HEADER_SIZE ${recordFraming.completionHeaderBytes}u\n#define WAFFLE_GPU_TOKEN_SIZE ${recordFraming.tokenBytes}u\n${constants.concat(objects, arena).join("\n")}\n${values.join("\n")}\n${layouts.join("\n")}\n${cWriter}\n#endif\n`;
 }
 
 const cWriter = `/* Cursors avoid native padding, alignment and endianness assumptions. */
@@ -985,7 +1073,11 @@ export async function generate(
     ),
   );
   const raw = `// Generated by tooling/gpu-stream.ts. Do not edit.\n// YAML and numeric enums: BSD-3-Clause; see ../upstream/LICENSE.\nimport type { Field, WireTables } from "../../../tooling/gpu-stream-model.ts";\n${tableSource(tables)}\nexport const gpuStreamSources = ${JSON.stringify(hashes, null, 2)};\nexport const gpuDescriptorAdapters = ${JSON.stringify(record(input).descriptors, null, 2)};\nexport const gpuEventRoutes = ${JSON.stringify(record(input).events, null, 2)};\nexport const gpuSentinels = ${JSON.stringify(record(input).sentinels, null, 2)};\nexport const gpuDictionaryMembers = ${JSON.stringify(record(input).dictionaryMembers, null, 2)};\nexport const gpuDictionaryRules = ${JSON.stringify(record(input).dictionaryRules, null, 2)};\nexport const gpuObjectKinds = ${JSON.stringify(record(input).objectKinds, null, 2)};\nexport const gpuCOutputs = ${JSON.stringify(record(input).cOutput, null, 2)};\nexport const gpuWholeMapSize = 0xffffffffffffffffn;\n`;
-  const geometry = `// Generated by tooling/gpu-stream.ts. Geometry only; no GPU activation.\nexport const gpuPayloadLayout = ${JSON.stringify(record(input).payloadArena, null, 2)};\n`;
+  const geometry = `// Generated by tooling/gpu-stream.ts. Geometry only; no GPU activation.\nexport const gpuPayloadLayout = ${JSON.stringify(record(input).payloadArena, null, 2)};\n${recordConstants(
+    tables,
+  )
+    .map(([name, value]) => `export const ${name} = ${value};\n`)
+    .join("")}`;
   const formatter = { bin: pinnedOxfmt(), config: await syncFormatterConfig(options) };
   const content = [
     await formatOutput(outputs[0], raw, formatter, options),

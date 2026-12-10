@@ -12,7 +12,7 @@ import {
 import type { VfsEngine } from "../../vfs/engine.js";
 import { DEFAULT_EXEC_CALLER } from "../../vfs/engine-host-ops.js";
 import { Errno, isVfsErrnoError } from "../../vfs/errno.js";
-import type { KernelProcessTable } from "../../vfs/kernel/process-table.js";
+import type { FsContextTable } from "../../vfs/kernel/process-table.js";
 import {
   EXEC_LEASE_PREFIX_BYTES,
   type CallerContext,
@@ -84,7 +84,7 @@ export interface EngineExecutableRegistryFixture {
 /** Build a VFS-lease-backed `ExecutableRegistry` directly over a `VfsEngine` for unit tests. */
 export function createEngineExecutableRegistry(
   engine: VfsEngine,
-  processTable?: KernelProcessTable,
+  processTable?: FsContextTable,
   caller: CallerContext = DEFAULT_EXEC_CALLER,
 ): EngineExecutableRegistryFixture {
   const bindings = new ExecutableBindingStore<RegisteredExecutable | ScriptExecutable>({

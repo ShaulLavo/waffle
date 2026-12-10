@@ -321,7 +321,13 @@ Explicit `fd_sync` and `fd_datasync` still invoke the backend barrier. `CREAT` o
 `DIRECTORY` returns `ENOTDIR` (54), and unknown flag bits return `EINVAL`.
 
 Regular-file reopen checks [inode access policy](permissions.md) for read and write access.
-A write-only descriptor can reopen for reading when the inode permits reading. The caller's
+A write-only descriptor can reopen for reading when the inode permits reading. As on Linux, a
+write or `TRUNC` reopen of a file on a read-only mount fails with `EROFS` (69), and one the inode's
+mode refuses fails with `EACCES` (2), whatever access the source descriptor has. After those
+inode and mount checks, the kernel still checks the source descriptor's own rights: a reopen
+asking for access they do not cover fails with `EACCES` (2), so reopening never widens a
+descriptor whose rights were narrowed. A `TRUNC` reopen of a directory fails with `EISDIR` (31)
+on any mount. The caller's
 live `/` preopen must carry `PATH_OPEN`, every requested right must fit the root preopen's
 inheriting rights, and `TRUNC` requires the root preopen's `PATH_FILESTAT_SET_SIZE` right.
 The source descriptor must also carry any requested [mode-mutation rights](#inode-mode-mutation)

@@ -9,7 +9,7 @@ import {
   FD_RIGHT_SET_FLAGS,
   FD_RIGHT_STAT,
   FD_RIGHT_WRITE,
-  KernelProcessTable,
+  FsContextTable,
   PinWordRegistry,
   ProcessFdTable,
   SLOT_BYTES,
@@ -65,7 +65,7 @@ async function createKernelEnv(options?: {
 }) {
   const engine = new VfsEngine();
   await engine.mount({ at: "/", driver: new TmpfsDriver({ rootMode: 0o755 }), type: "tmpfs" });
-  const processTable = new KernelProcessTable(engine, options);
+  const processTable = new FsContextTable(engine, options);
   const supervisor = new LaneSupervisor({ ownerEpoch: 1 });
   const dispatcher = new VfsKernelDispatcher(engine, supervisor, { processTable });
   const clients: VfsGuestClient[] = [];
@@ -91,7 +91,20 @@ async function createKernelEnv(options?: {
     supervisor.terminateOwner("d1a-1 test teardown");
   };
 
-  return { engine, processTable, attachClient, dispose };
+  /**
+   * Stage `child` as `parent`'s exec successor the way a fork child's exec does
+   * (`proc/owner/spawn.ts`): same task, `FD_CLOEXEC` descriptors dropped.
+   */
+  const stageExec = (parent: number, child: number) =>
+    processTable.stageContext({
+      parentContext: parent,
+      childContext: child,
+      sameTask: true,
+      dropCloexec: true,
+      port: 0,
+    });
+
+  return { engine, processTable, attachClient, stageExec, dispose };
 }
 
 describe("D1a-1: shared slot table, pin-word last-close scan, task lock owner, fchdir", () => {
@@ -495,7 +508,7 @@ describe("D1a-1: shared slot table, pin-word last-close scan, task lock owner, f
       ).toBe(100);
 
       // Rolling back a staged exec successor must NOT release either inherited or CLOEXEC locks!
-      env.processTable.stageExecSuccessor(7, 80);
+      await env.stageExec(7, 80);
       await env.processTable.retireContext(80);
       expect(
         (
@@ -519,7 +532,10 @@ describe("D1a-1: shared slot table, pin-word last-close scan, task lock owner, f
       ).toBe(100);
 
       // Stage exec successor Context A2 sharing taskPid=100 with a fresh contextKey.
-      const ctxA2 = env.processTable.stageExecSuccessor(7, 8, { slotTable: slotsA2 });
+      await env.stageExec(7, 8);
+      const ctxA2 = env.processTable.requireProcess(8);
+      // The successor's lane attach hydrates its slot table from the staged descriptors.
+      ctxA2.fds.attachSlotTable(slotsA2);
       expect(ctxA2.taskPid).toBe(100);
       expect(ctxA2.contextKey).not.toBe(ctxA.contextKey);
       expect(env.processTable.getByContextKey(ctxA2.contextKey)).toBe(ctxA2);
@@ -682,9 +698,9 @@ describe("D1a-1: shared slot table, pin-word last-close scan, task lock owner, f
         pinSharedSlot(slots.cells, pipeFd, pinWords, 0, SlotKind.PIPE, SlotAccess.WRITE),
       ).toBeDefined();
 
-      // Pre-retiring an unused context PID fences both stageExecSuccessor and createProcess.
+      // Pre-retiring an unused context PID fences both exec staging and createProcess.
       await env.processTable.retireContext(99);
-      expect(() => env.processTable.stageExecSuccessor(70, 99)).toThrow(VfsErrnoError);
+      await expect(env.stageExec(70, 99)).rejects.toThrow(VfsErrnoError);
       expect(() => env.processTable.createProcess({ context: 99 })).toThrow(VfsErrnoError);
 
       let listenerRetirePid: Promise<void> | undefined;

@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { VfsEngine } from "../vfs/engine.js";
-import { KernelProcessTable } from "../vfs/kernel/index.js";
+import { FsContextTable } from "../vfs/kernel/index.js";
 import type { CallerContext } from "../vfs/types.js";
 import { inProcessKernel } from "./helpers/in-process-kernel.js";
 
@@ -13,13 +13,12 @@ afterEach(async () => {
 });
 
 function table() {
-  const processes = new KernelProcessTable(new VfsEngine());
+  const processes = new FsContextTable(new VfsEngine());
   processes.createProcess({ context: 10, caller });
   return processes;
 }
 
-const maskOf = (processes: KernelProcessTable, pid: number) =>
-  processes.getProcess(pid)!.caller.umask;
+const maskOf = (processes: FsContextTable, pid: number) => processes.getProcess(pid)!.caller.umask;
 
 test("umask exchanges the process's live mask and returns the previous one", () => {
   const processes = table();

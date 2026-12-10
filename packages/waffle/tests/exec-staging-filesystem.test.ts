@@ -41,7 +41,7 @@ import { encodeBytePath } from "../vfs/bytes.js";
 import type { VfsEngine } from "../vfs/engine.js";
 import { Errno, VfsErrnoError } from "../vfs/errno.js";
 import { CanonicalOfd } from "../vfs/kernel/ofd.js";
-import type { KernelProcessTable } from "../vfs/kernel/process-table.js";
+import type { FsContextTable } from "../vfs/kernel/process-table.js";
 import { VfsGuestClient } from "../vfs/transport/guest-client.js";
 import type { VfsKernelDispatcher } from "../vfs/transport/kernel-dispatcher.js";
 import type { LaneSupervisor } from "../vfs/transport/supervisor.js";
@@ -271,7 +271,7 @@ async function fixture(
   const supervisor = await broker.ready();
   const kernel = fake.kernel;
   const hooks = hookKernelRequests(kernel);
-  const processTable = Reflect.get(kernel, "processTable") as KernelProcessTable;
+  const processTable = Reflect.get(kernel, "processTable") as FsContextTable;
   const engine = Reflect.get(kernel, "engine") as VfsEngine;
   /** Guest lanes the kernel holds; the process owner's authority lane lives as long as the runtime. */
   const guestLanes = (lanes: Map<number, unknown>) => {

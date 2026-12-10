@@ -38,8 +38,10 @@ const imports = createSupervisedWaitImports(
     registered: (registration) => {
       send({ kind: "wait-registered", thread: input.thread, registration });
       if (input.grow && registration.generation === input.sleeper) input.memory.grow(1);
+      return true;
     },
     cleared: (generation) => send({ kind: "wait-cleared", thread: input.thread, generation }),
+    resumed: () => false,
   },
   MAX_WAIT_GENERATION - 1,
 );
