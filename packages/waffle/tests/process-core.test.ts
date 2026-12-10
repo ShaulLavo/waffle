@@ -1163,8 +1163,8 @@ test("generic self-raise rejects out-of-range signals and KILL bypasses raw igno
 });
 
 test("shared signal helper imports directly under Node strip-only TypeScript", () => {
-  // Every module package source loads by its `.ts` file must load the same way under Node.
-  expect(sourceGraphViolations()).toEqual([]);
+  // Every module these entries reach, including ones loaded only on some paths, loads under Node.
+  expect(sourceGraphViolations(["proc/signals.ts", "proc/outcome.ts"])).toEqual([]);
   const url = new URL("../proc/signals.ts", import.meta.url).href;
   const script = `
     import assert from "node:assert/strict";
