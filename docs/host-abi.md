@@ -2082,6 +2082,10 @@ filetype 0 (unknown), and the extended filestat sets bit 3 (`FILESTAT_EXT_FIFO`)
 profile's `fstat` of a pipe reports `S_IFIFO`, as Linux's does. A directory entry for a FIFO reports
 filetype 6, which wasi-libc's `<dirent.h>` names `DT_FIFO`.
 
+Every devfs device, such as `/dev/null`, `/dev/zero`, `/dev/urandom` or a terminal, reports
+filetype 2 (`CHARACTER_DEVICE`) in `fd_filestat_get`, `path_filestat_get` and its directory entry,
+from the main thread and from a thread alike.
+
 Every VFS inode sets bit 2 (`FILESTAT_EXT_BLOCKS`) with its 512-byte block count (0 for empty
 regular files and non-regular VFS inodes). A descriptor with no inode, such as a pipe, terminal
 stream or socket, reports zero words, and flags zero apart from a pipe's bit 3. The rights, lookup flags and errors are those

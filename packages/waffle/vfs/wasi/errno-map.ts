@@ -6,7 +6,7 @@ import {
   type TtyDeviceIdentity,
 } from "../../core/filesystem.js";
 import { encodePathBytes } from "../../core/path-bytes.js";
-import { FT_CHAR } from "../../core/wasi/preview1-flags.js";
+import { FT_CHAR, FT_DIR, FT_FILE, FT_SOCKET, FT_SYMLINK } from "../../core/wasi/preview1-flags.js";
 import {
   E2BIG,
   EACCES,
@@ -193,10 +193,10 @@ export function pathStatToFileStat(stat: PathStat): FileStat & { readonly dev: n
  * device, as on Linux. */
 function wasiFileTypeByte(kind: NodeKind): number {
   if (kind === NodeKinds.DEVICE) return FT_CHAR;
-  if (kind === NodeKinds.DIRECTORY) return 3;
-  if (kind === NodeKinds.SYMLINK) return 7;
-  if (kind === NodeKinds.SOCKET || kind === NodeKinds.FIFO) return 6;
-  return 4;
+  if (kind === NodeKinds.DIRECTORY) return FT_DIR;
+  if (kind === NodeKinds.SYMLINK) return FT_SYMLINK;
+  if (kind === NodeKinds.SOCKET || kind === NodeKinds.FIFO) return FT_SOCKET;
+  return FT_FILE;
 }
 
 /** One `fd_readdir` record: a 24-byte header, then the name bytes. */

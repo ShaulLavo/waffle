@@ -1,6 +1,6 @@
 import type { FileStat } from "../filesystem.ts";
 import { NodeKinds } from "../node-kinds.js";
-import { FT_CHAR, FT_UNKNOWN } from "./preview1-flags.js";
+import { FT_CHAR, FT_DIR, FT_FILE, FT_SOCKET, FT_SYMLINK, FT_UNKNOWN } from "./preview1-flags.js";
 
 /** Preview 1 `filestat`: dev, ino, filetype, nlink, size and three times (docs/host-abi.md). */
 export const FILESTAT_BYTES = 64;
@@ -33,14 +33,21 @@ export class DataViewFilestatWriter implements FilestatWriter {
   }
 }
 
-function filetype(node: FileStat): number {
+/** An inode's Preview 1 filetype. Every reader of a stat asks here, the thread service included. */
+export function filetype(node: FileStat): number {
   if (node.kind === NodeKinds.FIFO) return FT_UNKNOWN;
-  if (node.kind === NodeKinds.DIRECTORY) return 3;
-  if (node.kind === NodeKinds.SYMLINK) return 7;
-  if (node.kind === NodeKinds.SOCKET) return 6;
+  if (node.kind === NodeKinds.DIRECTORY) return FT_DIR;
+  if (node.kind === NodeKinds.SYMLINK) return FT_SYMLINK;
+  if (node.kind === NodeKinds.SOCKET) return FT_SOCKET;
   if (node.charDevice || node.ttyDevice !== undefined) return FT_CHAR;
-  return 4;
+  return FT_FILE;
 }
+
+/** The inode fields a Preview 1 `filestat` carries besides its filetype. */
+export type FilestatFields = Pick<
+  FileStat,
+  "ino" | "ino64" | "nlink" | "size" | "atime" | "mtime" | "ctime"
+>;
 
 /**
  * Whether a record describes a FIFO: a FIFO inode, or a descriptor-only pipe, whose stream type is
@@ -60,11 +67,21 @@ export function encodeFilestat(
   node: FileStat | null,
   streamType: number,
 ): void {
+  writeFilestat(write, ptr, node, node ? filetype(node) : streamType);
+}
+
+/** Write a Preview 1 `filestat` of `type` for `node`, or for a stream with no inode. */
+export function writeFilestat(
+  write: FilestatWriter,
+  ptr: number,
+  node: FilestatFields | null,
+  type: number,
+): void {
   write.u64(ptr, 0n); // dev
   if (node?.ino64 !== undefined) write.u64(ptr + 8, node.ino64);
   else write.u64Number(ptr + 8, node?.ino ?? 0);
   // filetype is one byte, followed by seven padding bytes.
-  write.u64Number(ptr + 16, node ? filetype(node) : streamType);
+  write.u64Number(ptr + 16, type);
   write.u64Number(ptr + 24, node?.nlink ?? 1);
   write.u64Number(ptr + 32, node?.size ?? 0);
   write.u64(ptr + 40, node?.atime ?? 0n);

@@ -1,7 +1,7 @@
 import type { CapturedWaitRegistration } from "../interrupt/wait.ts";
 import { readWaitRegistration, WAIT_REGISTRATION_WORDS } from "../core/control/park-lane.ts";
 import { SeekWhence } from "../core/seek-whence.ts";
-import type { FileStat } from "../core/filesystem.ts";
+import { FT_SYMLINK } from "../core/wasi/preview1-flags.ts";
 import {
   scheduleTimeout,
   cancelTimeout,
@@ -71,8 +71,6 @@ const ReplyTag = {
 } as const;
 /** `LaneWord.Errno` value of a successful reply. */
 const NO_ERRNO = 0;
-/** `mode` cell value of a stat without a mode. */
-const NO_MODE = -1;
 // A stat reply ends with three 64-bit times at bytes 48, 56 and 64.
 export const THREAD_LANE_BYTES = 72;
 export const THREAD_GUEST_CONTROL_LAYOUT = {
@@ -236,7 +234,8 @@ function parseSeek(value: object, fd: number): ThreadOperation | undefined {
   return { kind: ThreadOp.Seek, fd, offset: value.offset, whence: value.whence };
 }
 
-const kinds: readonly FileStat["kind"][] = ["file", "directory", "socket", "symlink"];
+/** Preview 1's largest filetype, `SYMBOLIC_LINK`. */
+const MAX_FILETYPE = FT_SYMLINK;
 function encodeResult(words: Int32Array, view: DataView, result: ThreadResult): void {
   atomicsStore(
     words,
@@ -271,8 +270,7 @@ function encodeResult(words: Int32Array, view: DataView, result: ThreadResult): 
   }
   const stat = result.value;
   atomicsStore(words, LaneWord.Tag, ReplyTag.Stat);
-  atomicsStore(words, LaneWord.First, kinds.indexOf(stat.kind));
-  atomicsStore(words, LaneWord.Second, stat.mode ?? NO_MODE);
+  atomicsStore(words, LaneWord.First, stat.inodeType);
   storeNumber(view, 24, stat.ino);
   storeNumber(view, 32, stat.nlink);
   storeNumber(view, 40, stat.size);
@@ -307,20 +305,18 @@ function decodeResult(words: Int32Array, view: DataView): ThreadResult {
   if (tag === ReplyTag.Stream)
     return { kind: ThreadResultKind.OK, value: { stream: atomicsLoad(words, LaneWord.First) } };
   if (tag !== ReplyTag.Stat) throw new Error("invalid thread service reply tag");
-  const kind = kinds[atomicsLoad(words, LaneWord.First)];
-  if (!kind) throw new Error("invalid thread stat reply");
-  const mode = atomicsLoad(words, LaneWord.Second);
+  const inodeType = atomicsLoad(words, LaneWord.First);
+  if (inodeType < 0 || inodeType > MAX_FILETYPE) throw new Error("invalid thread stat reply");
   return {
     kind: ThreadResultKind.OK,
     value: {
-      kind,
+      inodeType,
       ino: readNumber(view, 24),
       nlink: readNumber(view, 32),
       size: readNumber(view, 40),
       atime: dataViewGetBigUint64(view, 48, true),
       mtime: dataViewGetBigUint64(view, 56, true),
       ctime: dataViewGetBigUint64(view, 64, true),
-      ...(mode === NO_MODE ? {} : { mode }),
     },
   };
 }

@@ -23,7 +23,7 @@ import {
   objectKeys,
   wasmModuleImports,
 } from "../proc/intrinsics.ts";
-import { encodeFilestat, FILESTAT_BYTES } from "../core/wasi/filestat.ts";
+import { FILESTAT_BYTES, writeFilestat } from "../core/wasi/filestat.ts";
 import { EFAULT, EINVAL, EIO } from "../core/control/errno.ts";
 import { guestProcExit, type GuestTerminal } from "./entry.ts";
 import type { ThreadLane } from "./lane.ts";
@@ -223,8 +223,8 @@ function stat(options: GuestImportOptions, memory: GuestMemory, fd: number, out:
   const value = result.value;
   if (typeof value !== "object" || value === null || "filetype" in value) return EIO;
   memory.span(out, FILESTAT_BYTES);
-  if ("stream" in value) encodeFilestat(memory, out >>> 0, null, value.stream);
-  else encodeFilestat(memory, out >>> 0, value, 0);
+  if ("stream" in value) writeFilestat(memory, out >>> 0, null, value.stream);
+  else writeFilestat(memory, out >>> 0, value, value.inodeType);
   return 0;
 }
 function fdstat(options: GuestImportOptions, memory: GuestMemory, fd: number, out: number): number {

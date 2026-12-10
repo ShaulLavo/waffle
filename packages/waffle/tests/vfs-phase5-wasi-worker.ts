@@ -278,6 +278,7 @@ function testDevfsCharacterDevices(fs: VfsWasiFileSystem): void {
   const pathFilestatGet = wasiCall(wasi, "path_filestat_get");
   const pathOpen = wasiCall(wasi, "path_open");
   const fdReaddir = wasiCall(wasi, "fd_readdir");
+  const fdFilestatGet = wasiCall(wasi, "fd_filestat_get");
   const fdClose = wasiCall(wasi, "fd_close");
   const devices = ["null", "zero", "urandom", "tty", "ptmx"];
   for (const name of devices) {
@@ -285,6 +286,17 @@ function testDevfsCharacterDevices(fs: VfsWasiFileSystem): void {
     mem.set(raw, 1024);
     assert(pathFilestatGet(3, 1, 1024, raw.byteLength, 2048) === 0, `stat dev/${name}`);
     assert(dv.getUint8(2048 + 16) === FT_CHAR, `stat dev/${name} is not a character device`);
+  }
+  // fstat of an opened device agrees; null opens as a device stream, zero and urandom as files.
+  for (const name of ["null", "zero", "urandom"]) {
+    const raw = enc.encode(`dev/${name}`);
+    mem.set(raw, 1024);
+    const rights = RIGHT_FD_FILESTAT_GET;
+    assert(pathOpen(3, 1, 1024, raw.byteLength, 0, rights, 0n, 0, 3072) === 0, `open dev/${name}`);
+    const device = dv.getUint32(3072, true);
+    assert(fdFilestatGet(device, 2048) === 0, `fstat dev/${name}`);
+    assert(dv.getUint8(2048 + 16) === FT_CHAR, `fstat dev/${name} is not a character device`);
+    assert(fdClose(device) === 0, `close dev/${name}`);
   }
   const dir = enc.encode("dev");
   mem.set(dir, 1024);
