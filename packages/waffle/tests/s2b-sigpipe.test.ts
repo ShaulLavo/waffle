@@ -33,6 +33,7 @@ import {
   setSignalDisposition,
   SignalDisposition,
   SignalMaskHow,
+  SignalClaim,
 } from "../proc/signals.js";
 import { Signal } from "../proc/types.js";
 import { createRuntime } from "../runtime.ts";
@@ -809,6 +810,7 @@ describe("S2b: unified SIGPIPE across Wasi.fd_write, sock_send, ProcessABI.write
     });
     const notices: Parameters<typeof service.runtimeMessage>[0][] = [];
     const client = new WorkerProcessClient({
+      signalClaim: SignalClaim.MAIN,
       transport: root,
       descriptors,
       codec: pipes.codec(),

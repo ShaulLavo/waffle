@@ -94,7 +94,7 @@ export {
   type ProcessExit,
   type DescriptorBinding,
 } from "../proc/types.js";
-export { SIGNAL_PENDING, setSignalDisposition, takeSignal } from "../proc/signals.js";
+export { SIGNAL_PENDING, setSignalDisposition, SignalClaim, takeSignal } from "../proc/signals.js";
 export { captureProcessObserver, captureNativeReturn } from "../proc/observation.js";
 export { drainDiagnostic, DIAGNOSTIC_STALL_TIMEOUT_MS } from "../browser/diagnostic.js";
 export { resolvePreview1Executor } from "../browser/worker/preview1.js";

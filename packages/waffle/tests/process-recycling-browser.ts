@@ -70,12 +70,14 @@ import {
   createWorkerProcessTransport,
   WorkerProcessClient,
   workerProcessState,
+  type ImageOwnerOptions,
   type WorkerDescriptorCodec,
   type WorkerProcessMessage,
   type WorkerProcessOwner,
   type WorkerProcessTransport,
 } from "../proc/worker-client.js";
 import { createOwnerHarness, type OwnerHarness } from "./owner-harness.js";
+import { SignalClaim } from "../proc/signals.js";
 
 type Command =
   | { operation: "spawn"; job?: number }
@@ -181,6 +183,9 @@ export function installProcessTestWorker(): void {
       if (request.operation === "init" && client)
         throw new Error("Process fixture initialized twice");
       if (request.operation === "init") {
+        const owner: ImageOwnerOptions = request.processOwner
+          ? { processOwner: request.processOwner, signalClaim: SignalClaim.MAIN }
+          : {};
         client = new WorkerProcessClient({
           transport: request.transport,
           descriptors,
@@ -188,7 +193,7 @@ export function installProcessTestWorker(): void {
           postMessage(message) {
             send(message);
           },
-          ...(request.processOwner ? { processOwner: request.processOwner } : {}),
+          ...owner,
         });
         client.installBindings();
         captured = workerProcessState(request.transport);

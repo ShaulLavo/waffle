@@ -27,6 +27,7 @@ import { testReservations } from "./shared-memory-platform.js";
 import type { StagedSuccessor } from "../../browser/process-broker/contracts.js";
 import { attachOwner, guestChannel, inProcessOwner } from "../owner-page-helpers.js";
 import { onAbandonedTest, realGlobalWorker, swapGlobalWorker } from "../helpers/global-worker.js";
+import { mainImageOwner } from "./image-owner.js";
 
 type Options = {
   owned?: boolean;
@@ -231,7 +232,7 @@ export async function admissionControl(capacity = 16) {
         discard() {},
       },
       postMessage: (message) => notices.push({ sender: transport.pid, message }),
-      ...(processOwner ? { processOwner } : {}),
+      ...mainImageOwner(processOwner),
     });
   }
   const root = createWorkerProcessTransport({

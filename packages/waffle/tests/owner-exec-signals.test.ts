@@ -48,6 +48,7 @@ import {
   signalPending,
   takeSignal,
   type SignalTransport,
+  SignalClaim,
 } from "../proc/signals.js";
 import { ProcessTable } from "../proc/table.js";
 import {
@@ -304,6 +305,7 @@ async function createBrokerFixture(options: BrokerFixtureOptions = {}) {
   });
   const notices: WorkerProcessMessage[] = [];
   const rootClient = new WorkerProcessClient({
+    signalClaim: SignalClaim.MAIN,
     transport: root,
     descriptors: new DescriptorTable(),
     codec: pipes.codec(),
@@ -936,6 +938,7 @@ async function setupJobKillSource(barrier?: (step: OwnerSpawnStep) => Promise<vo
 
   const descriptors = new DescriptorTable();
   const rootClient = new WorkerProcessClient({
+    signalClaim: SignalClaim.MAIN,
     transport: root,
     descriptors,
     codec,
@@ -954,6 +957,7 @@ async function setupJobKillSource(barrier?: (step: OwnerSpawnStep) => Promise<vo
   const sourceTransport = await owner.launched(sourcePid);
   const job = workerProcessState(sourceTransport).job;
   const sourceClient = new WorkerProcessClient({
+    signalClaim: SignalClaim.MAIN,
     transport: sourceTransport,
     descriptors,
     codec,
@@ -1115,6 +1119,7 @@ test("guest self-delivery checks exact image slot, successive signals deliver cl
     attachments: attachments.port2,
   };
   const rootClient = new WorkerProcessClient({
+    signalClaim: SignalClaim.MAIN,
     transport: root,
     descriptors,
     codec,
