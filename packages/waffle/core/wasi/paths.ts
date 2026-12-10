@@ -100,10 +100,11 @@ function withoutTrailingSlashes(name: string): string | undefined {
 
 /**
  * The target of a call that creates the final component of `name` (mkdir, mkfifo, symlink, the
- * new name of link), from its no-follow lookup `resolved`. As Linux's `filename_create` reports
- * it, an existing final entry is EEXIST, even when `name` ends in '/' and the entry is not a
- * directory (the lookup says ENOTDIR) or is a dangling symlink (the lookup found nothing). An
- * error naming a parent stays.
+ * new name of link), from its lookup `resolved`. As Linux's `filename_create` reports it, an
+ * existing final entry is EEXIST. When `name` ends in '/', the lookup follows a final symlink and
+ * needs a directory, so it can fail (ENOTDIR, ELOOP, or ENOENT or EACCES past a link) or find
+ * nothing for an entry that exists; the bare name is looked up again without following. An error
+ * naming a parent stays, because that second lookup walks the same parents.
  */
 export function createTarget(
   state: WasiState,
@@ -112,8 +113,7 @@ export function createTarget(
   resolved: ResolvedPath | number,
 ): ResolvedPath | number {
   if (typeof resolved !== "number" && resolved.node !== undefined) return EEXIST;
-  const slashed = resolved === ENOTDIR || (typeof resolved !== "number" && resolved.trailingSlash);
-  const bare = slashed ? withoutTrailingSlashes(name) : undefined;
+  const bare = withoutTrailingSlashes(name);
   if (bare === undefined) return resolved;
   if (bare === "") return EEXIST;
   const found = resolvePath(state.opts.fs, handle, bare, false, wasiRooted(state));

@@ -67,8 +67,14 @@ function guest() {
   };
   const call = (name: string, ...args: (number | bigint)[]) =>
     guestFunction(standard, name)(...args);
-  const dangling = call("path_symlink", OTHER, put("nowhere", OTHER), ROOT, PATH, put("dangling"));
-  expect(dangling).toBe(SUCCESS);
+  const links = [
+    ["nowhere", "dangling"],
+    ["loop", "loop"],
+    ["missing/x", "deep"],
+  ];
+  for (const [target, name] of links) {
+    expect(call("path_symlink", OTHER, put(target, OTHER), ROOT, PATH, put(name))).toBe(SUCCESS);
+  }
   return {
     fs,
     mkdir: (name: string) => call("path_create_directory", ROOT, PATH, put(name)),
@@ -86,7 +92,9 @@ function guest() {
 test("creating an existing entry behind a trailing slash fails EEXIST", () => {
   const g = guest();
   expect(g.mkfifo("fifo")).toBe(SUCCESS);
-  for (const name of ["file/", "fifo/", "dir/", "dangling/", "file//"]) {
+  // A trailing slash makes the lookup follow a final link: a dangling one finds nothing, a loop
+  // fails ELOOP, and one through a missing directory fails ENOENT. Each is still an existing entry.
+  for (const name of ["file/", "fifo/", "dir/", "dangling/", "loop/", "deep/", "file//"]) {
     expect([name, g.mkdir(name)]).toEqual([name, EEXIST]);
     expect([name, g.mkfifo(name)]).toEqual([name, EEXIST]);
     expect([name, g.symlink(name)]).toEqual([name, EEXIST]);

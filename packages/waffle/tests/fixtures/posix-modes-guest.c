@@ -506,6 +506,11 @@ static void create_slash_case(const char *dir) {
   if (mkdir(at(0, dir, "dir"), 0755) != 0) fail("mkdir dir");
   if (mkfifo(at(0, dir, "fifo"), 0644) != 0) fail("mkfifo fifo");
   if (symlink("missing", at(0, dir, "dangling")) != 0) fail("symlink dangling");
+  if (symlink("loop", at(0, dir, "loop")) != 0) fail("symlink loop");
+  if (symlink("missing/x", at(0, dir, "deep")) != 0) fail("symlink deep");
+  if (mkdir(at(0, dir, "nosearch"), 0755) != 0) fail("mkdir nosearch");
+  if (symlink("nosearch/x", at(0, dir, "blocked")) != 0) fail("symlink blocked");
+  if (chmod(at(0, dir, "nosearch"), 0644) != 0) fail("chmod nosearch");
   struct stat st;
   refused_line("mkdir-file-slash", mkdir(at(0, dir, "file/"), 0755));
   refused_line("mkdir-fifo-slash", mkdir(at(0, dir, "fifo/"), 0755));
@@ -517,10 +522,21 @@ static void create_slash_case(const char *dir) {
   refused_line("symlink-file-slash", symlink("x", at(0, dir, "file/")));
   refused_line("symlink-dir-slash", symlink("x", at(0, dir, "dir/")));
   refused_line("link-file-slash", link(at(1, dir, "file"), at(0, dir, "file/")));
+  refused_line("mkdir-loop-slash", mkdir(at(0, dir, "loop/"), 0755));
+  refused_line("mkfifo-loop-slash", mkfifo(at(0, dir, "loop/"), 0644));
+  refused_line("symlink-loop-slash", symlink("x", at(0, dir, "loop/")));
+  refused_line("mkdir-deep-slash", mkdir(at(0, dir, "deep/"), 0755));
+  refused_line("mkfifo-deep-slash", mkfifo(at(0, dir, "deep/"), 0644));
+  refused_line("link-deep-slash", link(at(1, dir, "file"), at(0, dir, "deep/")));
+  refused_line("mkdir-blocked-slash", mkdir(at(0, dir, "blocked/"), 0755));
+  refused_line("mkfifo-blocked-slash", mkfifo(at(0, dir, "blocked/"), 0644));
+  refused_line("mkfifo-under-nosearch", mkfifo(at(0, dir, "nosearch/x"), 0644));
+  refused_line("mkdir-under-nosearch-slash", mkdir(at(0, dir, "nosearch/x/"), 0755));
   refused_line("mkfifo-new-slash", mkfifo(at(0, dir, "new/"), 0644));
   refused_line("mkdir-new-slash", mkdir(at(0, dir, "new/"), 0755));
   refused_line("mkdir-under-file-slash", mkdir(at(0, dir, "file/sub/"), 0755));
   refused_line("stat-file-slash", stat(at(0, dir, "file/"), &st));
+  if (chmod(at(0, dir, "nosearch"), 0755) != 0) fail("unlock nosearch");
 }
 
 // A program linked without Waffle's profile keeps stock Preview 1: no modes to
