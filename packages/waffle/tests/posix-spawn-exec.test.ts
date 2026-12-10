@@ -2579,16 +2579,21 @@ describe("S1c Round 2 review coverage (exact cwd, long reply rollback, preopen c
           ],
           resources: [
             { kind: "vfs", resource: "directory", kernelFd: rootKfd },
-            { kind: "synthetic-file", file: "hosts", text: hosts, fdflags: 0 },
+            { kind: "synthetic-file", file: "hosts", fdflags: 0 },
           ],
           stageActions,
           launchData: false,
         });
-      const open = (targetFd: number, path: string, access: "read" | "write" = "read") => ({
+      const open = (
+        targetFd: number,
+        path: string,
+        access: "read" | "write" = "read",
+        truncate = false,
+      ) => ({
         kind: "open" as const,
         targetFd,
         path,
-        options: { access },
+        options: { access, ...(truncate ? { truncate } : {}) },
         cloexec: false,
         nonBlock: false,
       });
@@ -2620,11 +2625,12 @@ describe("S1c Round 2 review coverage (exact cwd, long reply rollback, preopen c
 
       expect(await spawn([open(5, "/etc/resolv.conf", "write")])).toBe(-EACCES);
       expect(await spawn([open(6, "/dev/fd/4", "write")])).toBe(-EACCES);
+      expect(await spawn([open(6, "/dev/fd/4", "read", true)])).toBe(-EACCES);
       // Without a machine ID the root serves no /etc/machine-id, and nothing else in /etc.
       expect(await spawn([open(5, "/etc/machine-id")])).toBe(-44);
       expect(await spawn([open(5, "/etc/passwd")])).toBe(-44);
-      // An inherited synthetic file must carry a text some root serves for it.
-      const inherit = (text: string) =>
+      // An inherited synthetic file must name an entry this root serves.
+      const inherit = (file: "hosts" | "machine-id") =>
         h.submitSpawn({
           executable: "/bin/child",
           argv: ["child"],
@@ -2634,11 +2640,17 @@ describe("S1c Round 2 review coverage (exact cwd, long reply rollback, preopen c
           fds: [],
           exactDescriptors: true,
           bindings: [{ fd: 4, reference: 0, rightsBase: RIGHT_FD_READ, rightsInheriting: 0n }],
-          resources: [{ kind: "synthetic-file", file: "hosts", text, fdflags: 0 }],
+          resources: [{ kind: "synthetic-file", file, fdflags: 0 }],
           launchData: false,
         });
-      expect(await inherit(hosts)).toBeGreaterThan(0);
-      expect(await inherit("192.0.2.9 x\n")).toBe(-28);
+      expect(await inherit("hosts")).toBeGreaterThan(0);
+      expect(h.payloads.at(-1)!.transport.resources[0]).toEqual({
+        kind: "synthetic-file",
+        file: "hosts",
+        text: hosts,
+        fdflags: 0,
+      });
+      expect(await inherit("machine-id")).toBe(-28);
     } finally {
       await h.dispose();
     }

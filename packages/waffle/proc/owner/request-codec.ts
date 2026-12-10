@@ -469,7 +469,6 @@ function writeResource(writer: Writer, resource: WireResource): void {
   if (resource.kind === ResourceKind.SYNTHETIC_FILE) {
     writer.u8(RESOURCE_SYNTHETIC_FILE);
     writer.u8(syntheticFileCode(resource.file));
-    writer.string(resource.text);
     return writer.u32(resource.fdflags);
   }
   if (resource.kind === ResourceKind.PLAIN) {
@@ -531,12 +530,7 @@ function readResource(reader: Reader): WireResource {
   if (kind === RESOURCE_SYNTHETIC_FILE) {
     const file = syntheticFileFromCode(reader.u8());
     if (file === undefined) throw malformed();
-    return {
-      kind: ResourceKind.SYNTHETIC_FILE,
-      file,
-      text: reader.string(),
-      fdflags: reader.u32(),
-    };
+    return { kind: ResourceKind.SYNTHETIC_FILE, file, fdflags: reader.u32() };
   }
   if (kind === RESOURCE_PLAIN) return { kind: ResourceKind.PLAIN, token: readValue(reader, 0) };
   if (kind === RESOURCE_PLAIN_ATTACHED) return { kind: ResourceKind.PLAIN_ATTACHED };

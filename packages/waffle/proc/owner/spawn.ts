@@ -82,6 +82,7 @@ import type { OwnerTimerStore } from "./timers.js";
 import type { OwnerThreads } from "./threads.js";
 import { checkedRequest } from "./spawn-validate.js";
 import { NodeKinds } from "../../core/node-kinds.js";
+import { syntheticFileText } from "../../core/synthetic-files.js";
 import { StageActionKind } from "../../vfs/kernel/stage-action-kind.js";
 import { ResourceKind } from "./resource-kind.js";
 export { checkedRequest };
@@ -808,7 +809,27 @@ function retainResource(
     retainTtyResource(image, resource, deferExact, into, request);
     return;
   }
+  if (resource.kind === ResourceKind.SYNTHETIC_FILE) {
+    into.resources.push(syntheticFileResource(image, resource));
+    return;
+  }
   into.resources.push(resource);
+}
+
+/** The child's description of an inherited synthetic `/etc` file, with the root's text for it. */
+function syntheticFileResource(
+  image: OwnerImage,
+  resource: Extract<WireResource, { readonly kind: typeof ResourceKind.SYNTHETIC_FILE }>,
+): CommittedResource {
+  const text = syntheticFileText(resource.file, image.root.machineId);
+  if (text === undefined)
+    throw fail(ProcessErrno.INVAL, `the root serves no /etc/${resource.file}`);
+  return {
+    kind: ResourceKind.SYNTHETIC_FILE,
+    file: resource.file,
+    text,
+    fdflags: resource.fdflags,
+  };
 }
 
 function resolveHostPrograms(

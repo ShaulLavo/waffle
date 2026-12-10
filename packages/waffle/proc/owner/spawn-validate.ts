@@ -15,7 +15,7 @@ import type { OwnerWireBinding } from "./request-codec.js";
 import type { OwnerSpawnRequest } from "./spawn.js";
 import { NodeKinds } from "../../core/node-kinds.js";
 import { OpenAccess } from "../../core/open-access.js";
-import { isSyntheticFileName, isSyntheticFileText } from "../../core/synthetic-files.js";
+import { isSyntheticFileName } from "../../core/synthetic-files.js";
 import { StageActionKind } from "../../vfs/kernel/stage-action-kind.js";
 import { TtyRole } from "../tty/table.js";
 import { ResourceKind } from "./resource-kind.js";
@@ -107,15 +107,13 @@ function checkedTtyResource(
   };
 }
 
-/** A synthetic `/etc` file serves only what some root serves for it (core/synthetic-files.ts). */
+/** A synthetic `/etc` file travels as its table entry; the owner regenerates its text. */
 function checkedSyntheticFile(
   resource: Extract<WireResource, { readonly kind: typeof ResourceKind.SYNTHETIC_FILE }>,
 ): WireResource {
-  const { file, text, fdflags } = resource;
-  if (!isSyntheticFileName(file) || typeof text !== "string" || !Number.isInteger(fdflags))
-    throw malformed();
-  if (!isSyntheticFileText(file, text)) throw malformed();
-  return { kind: ResourceKind.SYNTHETIC_FILE, file, text, fdflags };
+  const { file, fdflags } = resource;
+  if (!isSyntheticFileName(file) || !Number.isInteger(fdflags)) throw malformed();
+  return { kind: ResourceKind.SYNTHETIC_FILE, file, fdflags };
 }
 
 function checkedResource(value: unknown): WireResource {

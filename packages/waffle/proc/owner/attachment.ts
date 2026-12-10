@@ -79,10 +79,10 @@ export type WireResource =
       readonly viaCtty?: boolean;
       readonly hostTerminalSlave?: boolean;
     }
+  /** A synthetic `/etc` file by its table entry: the owner regenerates the text from the root. */
   | {
       readonly kind: typeof ResourceKind.SYNTHETIC_FILE;
       readonly file: SyntheticFileName;
-      readonly text: string;
       readonly fdflags: number;
     }
   /** A description with no shared state, such as a terminal or the null device. */
@@ -445,7 +445,6 @@ function splitToken(token: unknown, allowInlineObject: boolean): SplitToken {
       resource: {
         kind: ResourceKind.SYNTHETIC_FILE,
         file: synthetic.file,
-        text: synthetic.text,
         fdflags: synthetic.fdflags,
       },
       entry: { kind: ResourceKind.SYNTHETIC_FILE, offset: synthetic.offset },

@@ -2,7 +2,8 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, spyOn, test } from "bun:test";
 import { createRuntimeTerminalCodec, hostPipeDestination } from "../browser/runtime-terminals.ts";
 import { DescriptorTable } from "../core/descriptors.ts";
-import { createNullDevice } from "../core/devices.ts";
+import { createNullDevice, createSyntheticFile } from "../core/devices.ts";
+import { SyntheticFile, syntheticFileText } from "../core/synthetic-files.ts";
 import {
   joinSpawnResources,
   markInlinePlainToken,
@@ -94,7 +95,7 @@ describe("owner request codec", () => {
         { kind: "pipe", pipeId: "id-1", mode: "write", slot: 3, incarnation: 7 },
         { kind: "tty", slot: 2, generation: 5, endpointId: 42, role: "slave" },
         { kind: "vfs", resource: "directory", kernelFd: 0x7fff_ffff },
-        { kind: "synthetic-file", file: "machine-id", text: `${"a".repeat(32)}\n`, fdflags: 4 },
+        { kind: "synthetic-file", file: "machine-id", fdflags: 4 },
         { kind: "plain", token: { kind: "terminal", fd: 1, name: null } },
       ],
       launchData: true,
@@ -581,6 +582,36 @@ describe("owner request codec", () => {
       );
       expect(joined).toEqual([token]);
     }
+    descriptors.dispose();
+  });
+
+  test("many synthetic file descriptions travel as table entries, not their text", () => {
+    const count = 132;
+    const services = syntheticFileText(SyntheticFile.SERVICES, undefined)!;
+    const descriptors = new DescriptorTable();
+    const codec = createRuntimeTerminalCodec({
+      fallback: {
+        export: () => {
+          throw new Error("unexpected fallback export");
+        },
+        import: () => {
+          throw new Error("unexpected fallback import");
+        },
+        discard: () => {},
+      },
+    });
+    const tokens: unknown[] = [];
+    const bindings: OwnerRequestBody["bindings"] = [];
+    for (let index = 0; index < count; index++) {
+      descriptors.openAt(3 + index, createSyntheticFile(SyntheticFile.SERVICES, services), 64n, 0n);
+      tokens.push(codec.export(descriptors.get(3 + index)!, 1));
+      bindings.push({ fd: 3 + index, reference: index, rightsBase: 64n, rightsInheriting: 0n });
+    }
+    const split = splitSpawnResources(tokens, undefined);
+    const request = body({ argv: ["c"], env: {}, fds: [], bindings, resources: split.resources });
+    const decoded = decodeOwnerRequest(encodeOwnerRequest(request));
+    expect(decoded.resources).toHaveLength(count);
+    expect(decoded.resources[0]).toEqual({ kind: "synthetic-file", file: "services", fdflags: 0 });
     descriptors.dispose();
   });
 
