@@ -8,7 +8,7 @@ import { ExecutableFormatError } from "../../proc/start-failure.ts";
 import type { JobStopController } from "./job-stop.ts";
 
 /** The image's own stop cells, as its job-stop controller binds them. */
-export type WaitStopCells = Pick<
+type WaitStopCells = Pick<
   JobStopController,
   "onFutexWaitEnter" | "onFutexWaitExit" | "isStopped" | "parkWhileStopped"
 >;
@@ -31,7 +31,7 @@ export interface SupervisedWaitImage {
  * instead. A waiter woken while its image is stopped (by an application wake or a waker) parks on
  * the park word until continue, then returns as a spurious wake.
  */
-export function waitStopLifecycle(stop: WaitStopCells): WaitLifecycle {
+function waitStopLifecycle(stop: WaitStopCells): WaitLifecycle {
   return {
     registered: () => stop.onFutexWaitEnter(),
     cleared: () => stop.onFutexWaitExit(),

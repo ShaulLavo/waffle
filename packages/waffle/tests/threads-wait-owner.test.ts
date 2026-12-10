@@ -119,10 +119,12 @@ test("the wait import captures one buffer before registration and a sibling's gr
     registered(registration) {
       registrations.push(registration);
       f.memory.grow(1);
+      return true;
     },
     cleared: (generation) => {
       clears.push(generation);
     },
+    resumed: () => false,
   });
   expect(imports.__waffle_wait64(8, 1n, 0n, 0)).toBe(1);
   expect(Object.is(registrations[0]?.buffer, old)).toBe(true);

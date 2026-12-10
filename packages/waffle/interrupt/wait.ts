@@ -46,12 +46,19 @@ export interface WaitLifecycle {
   resumed(): boolean;
 }
 
+/** A wait outside any stop protocol: it always sleeps and never parks. */
+const UNSUPERVISED: WaitLifecycle = {
+  registered: () => true,
+  cleared() {},
+  resumed: () => false,
+};
+
 /** Internal imports. Bind once per guest, before instantiation, including its start section. */
 export function createSupervisedWaitImports(
   memory: WebAssembly.Memory,
   cells: Int32Array,
   terminal: () => number,
-  lifecycle?: WaitLifecycle,
+  lifecycle: WaitLifecycle = UNSUPERVISED,
 ) {
   if (!isSharedArrayBuffer(wasmMemoryBuffer(memory)))
     throw new TypeError("supervised waits require shared guest memory");
@@ -82,16 +89,20 @@ export function createSupervisedWaitImports(
     atomicsStore(cells, WaitCell.Generation, current);
     let result: number;
     try {
-      const sleeps =
-        lifecycle?.registered({ generation: current, address: effective, width, buffer }) ?? true;
+      const sleeps = lifecycle.registered({
+        generation: current,
+        address: effective,
+        width,
+        buffer,
+      });
       if (terminal()) result = TRAP;
       else result = sleeps ? nativeWait(buffer, effective, expected, timeout) : WaitResult.OK;
     } finally {
       atomicsStore(cells, WaitCell.Generation, NO_WAIT_GENERATION);
-      lifecycle?.cleared(current);
+      lifecycle.cleared(current);
     }
     if (terminal()) return TRAP;
-    return lifecycle?.resumed() ? WaitResult.OK : result;
+    return lifecycle.resumed() ? WaitResult.OK : result;
   }
 
   function nativeWait(

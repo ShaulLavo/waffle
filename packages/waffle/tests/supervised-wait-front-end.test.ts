@@ -98,7 +98,7 @@ function publishContinue(input: FrontEndWaitInput): void {
 
 /** A waiter's application wake: notify its address until one sleeper was woken. */
 async function applicationWake(waiter: Waiter, width: 4 | 8): Promise<void> {
-  const buffer = waiter.input.memory.buffer as SharedArrayBuffer;
+  const buffer = sharedBuffer(waiter.input.memory);
   const notify =
     width === 4
       ? () => Atomics.notify(new Int32Array(buffer), ADDRESS / 4, 1)
@@ -110,13 +110,19 @@ async function applicationWake(waiter: Waiter, width: 4 | 8): Promise<void> {
 function revokeWaits(waiter: Waiter) {
   const provider = waitAttachment(
     waiter.input.parkLane,
-    () => waiter.input.memory.buffer as SharedArrayBuffer,
+    () => sharedBuffer(waiter.input.memory),
     (error) => reports.push(error),
   );
   const thread = { tid: 1 };
   provider.attach(thread, { noMoreAccess() {} });
   void provider.revoke(thread);
   return () => provider.detach(thread, "stopped");
+}
+
+function sharedBuffer(memory: WebAssembly.Memory): SharedArrayBuffer {
+  const buffer = memory.buffer;
+  if (!(buffer instanceof SharedArrayBuffer)) throw new TypeError("guest memory is not shared");
+  return buffer;
 }
 
 async function until(ready: () => boolean, label: string): Promise<void> {
@@ -131,7 +137,7 @@ const sleeping = (waiter: Waiter) =>
   readWaitRegistration(waiter.cells) !== null && Atomics.load(waiter.ack, 0) === JOB_STOP_ACK_FUTEX;
 
 function memoryValue(waiter: Waiter, width: 4 | 8): number | bigint {
-  const buffer = waiter.input.memory.buffer as SharedArrayBuffer;
+  const buffer = sharedBuffer(waiter.input.memory);
   return width === 4
     ? Atomics.load(new Int32Array(buffer), ADDRESS / 4)
     : Atomics.load(new BigInt64Array(buffer), ADDRESS / 8);
