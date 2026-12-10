@@ -1,5 +1,9 @@
 import { expect, test } from "bun:test";
-import { findDirectoryProcess } from "../proc/directory.js";
+import {
+  collectDirectoryProcess,
+  findDirectoryProcess,
+  peekConfirmedDirectoryProcess,
+} from "../proc/directory.js";
 import { claimOutcome } from "../proc/outcome.js";
 import { OwnerControlType, OwnerPageType } from "../proc/owner/message-types.js";
 import type { OwnerControlMessage, OwnerPageMessage } from "../proc/owner/service.js";
@@ -142,13 +146,20 @@ test("a signal reply reports found and delivered only for the literal true", asy
   }
 });
 
-/** Whether the owner collected an exited root's row when the page asked to retire it. */
+/**
+ * Confirm an exited root's row with `retire`, and report whether the owner collected it. A row the
+ * owner keeps must still be confirmed and collectible by a later wait.
+ */
 async function retiredRow(retire: unknown): Promise<boolean> {
   const { host, root, key } = registeredRoot({ retire });
   try {
     claimOutcome(workerProcessState(root).signals.outcome, { kind: "exited", code: 0 });
     await settles(host.confirmProcess(key, root.slot, root.pid), "the confirm reply");
-    return findDirectoryProcess(root, root.pid) === undefined;
+    if (findDirectoryProcess(root, root.pid) === undefined) return true;
+    expect(peekConfirmedDirectoryProcess(root)).toMatchObject({ kind: "exited", code: 0 });
+    expect(collectDirectoryProcess(root)).toMatchObject({ kind: "exited", code: 0 });
+    expect(findDirectoryProcess(root, root.pid)).toBeUndefined();
+    return false;
   } finally {
     host.dispose();
   }
