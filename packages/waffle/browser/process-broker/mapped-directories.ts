@@ -1,6 +1,5 @@
 import type { KernelEndpointServer } from "../../vfs/worker/host-client.js";
-import type { ServedCursors } from "./served-cursors.js";
-import type { ServedPipes } from "./served-pipes.js";
+import type { ServedAttachments } from "./served-attachments.js";
 
 /**
  * The launched images that may still map each process directory. An image leaves once its
@@ -104,9 +103,8 @@ export class KernelMappedPipes {
  * directory in `ledger` until it lets the pipe go, and the synthetic-file cursors guests posted.
  */
 export function kernelEndpointServer(
-  pipes: ServedPipes,
+  { pipes, cursors }: Pick<ServedAttachments, "pipes" | "cursors">,
   ledger: KernelMappedPipes,
-  cursors: ServedCursors,
   report: (error: unknown) => void,
 ): KernelEndpointServer {
   return {

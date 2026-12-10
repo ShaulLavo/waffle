@@ -230,7 +230,7 @@ export async function withRelayLanes(run: (lanes: RelayLanes) => Promise<void>):
     // The page serves the pipes whose notices arrived, and the cursors lanes posted, to the kernel,
     // through the process broker's server.
     const ledger = new KernelMappedPipes(new MappedDirectories(), () => ROOT_DIRECTORY);
-    const server = kernelEndpointServer(pipes, ledger, cursors, (error) =>
+    const server = kernelEndpointServer({ pipes, cursors }, ledger, (error) =>
       faults.push(error as Error),
     );
     await sharedFs.serveKernelEndpoints({

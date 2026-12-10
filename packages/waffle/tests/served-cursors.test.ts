@@ -1,5 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
-import { ServedCursors, type ServedCursorsHost } from "../browser/process-broker/served-cursors.js";
+import type { NoticeWaitsHost } from "../browser/process-broker/notice-waits.js";
+import { ServedCursors } from "../browser/process-broker/served-cursors.js";
 import {
   ATTACHMENT_DRAIN_MS,
   AttachmentJoins,
@@ -33,7 +34,7 @@ const ROOTS = new Map([
 const cell = () => new SharedArrayBuffer(8);
 
 /** The page's cells, with every root's images still owing notices unless `host` says otherwise. */
-function servedCursors(host: Partial<ServedCursorsHost> = {}): ServedCursors {
+function servedCursors(host: Partial<NoticeWaitsHost> = {}): ServedCursors {
   return new ServedCursors({
     rootOf: (context) => ROOTS.get(context),
     noticesArrived: () => false,
@@ -173,6 +174,15 @@ test("a cell another root posted is not served for a description this root insta
   const cursors = servedCursors();
   cursors.post(OTHER_ROOT, "theirs", cell());
   expect(await settled(cursors.cursor("theirs", INSTALLER))).toBeUndefined();
+});
+
+test("a waiting request refuses a cell another root posts for its id", async () => {
+  const cursors = servedCursors();
+  const request = cursors.cursor("forged", INSTALLER);
+  cursors.post(OTHER_ROOT, "forged", cell());
+  expect(await settled(request)).toBeUndefined();
+  // The cell stays the other root's: a request of that root is served it.
+  expect(await settled(cursors.cursor("forged", OTHER_INSTALLER))).toBeInstanceOf(SharedArrayBuffer);
 });
 
 test("a posted cell still serves once the process that installed it is gone", async () => {

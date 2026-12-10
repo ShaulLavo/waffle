@@ -6,11 +6,6 @@ interface PostedCursor {
   readonly cell: SharedArrayBuffer;
 }
 
-export interface ServedCursorsHost extends NoticeWaitsHost {
-  /** The root of the live process with fs context `context`; `undefined` once it is gone. */
-  rootOf(context: number): number | undefined;
-}
-
 /**
  * The synthetic-file offset cells guests posted on their images' attachment ports, served to the
  * fs kernel by id. A lane posts a cell before it installs the file's kernel slot, on another
@@ -32,7 +27,7 @@ export class ServedCursors {
   readonly #releasedEarly = new Set<string>();
   readonly #notices: NoticeWaits;
 
-  constructor(private readonly host: ServedCursorsHost) {
+  constructor(private readonly host: NoticeWaitsHost) {
     this.#notices = new NoticeWaits(host);
   }
 

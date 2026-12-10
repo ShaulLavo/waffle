@@ -90,8 +90,7 @@ export class PipeRingHolds<D extends HeldDescription> {
 
   /** The ring a held description's reads and writes go to, and the context that installed it. */
   ring(description: D): PipeRingBinding | undefined {
-    const held = this.held.get(description);
-    return held && { ring: held.ring, installer: held.installer };
+    return this.held.get(description);
   }
 
   /**
