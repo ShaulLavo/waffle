@@ -29,6 +29,7 @@ import { relayServerBinary } from "../../scripts/build-server.ts";
 import { curlFixture } from "../../scripts/curl-fixture.ts";
 import { asError, describe } from "../support/describe.ts";
 import { overlap, routedSubnets } from "./subnets.ts";
+import { OWNER_KEY, ownerLabel, runLabel } from "../support/docker-labels.ts";
 
 const IMAGE =
   "debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0";
@@ -48,10 +49,9 @@ const lab = {
 const CURL_IN_LAB = "/opt/waffle-fixtures/curl.wasm";
 const runId = randomBytes(6).toString("hex");
 /** Marks every resource this run creates. */
-const LABEL = `relay-conformance.run=${runId}`;
-const OWNER_KEY = "relay-conformance.owner";
+const LABEL = runLabel(runId);
 /** The process that must tear this run down; a later run sweeps it once that process is gone. */
-const OWNER = `${OWNER_KEY}=${hostname()}:${process.pid}`;
+const OWNER = ownerLabel();
 const LABELS = ["--label", LABEL, "--label", OWNER];
 const names = {
   network: `${prefix}net`,
