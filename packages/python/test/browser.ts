@@ -1,5 +1,6 @@
 // The package qualification in each browser engine named on the command line, or all three.
-// Needs staged assets (scripts/stage-assets.ts) and `bun run prepare:package`.
+// Needs assets in assets/: a qualified artifact staged by scripts/stage-assets.ts, or a local
+// build from scripts/build-test-assets.ts. Then `bun run prepare:package`.
 import assert from "node:assert/strict";
 import { requestedEngines, runBrowserPage } from "./browser-page.ts";
 
