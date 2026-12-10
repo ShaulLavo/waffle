@@ -54,8 +54,9 @@ fn a_loop_carries_liveness_back_to_the_site() {
     let payload = largest_payload(&format!(
         "(func (param i32)
            (loop $again
+             (drop (local.get 0))
              {SITE}
-             (br_if $again (local.tee 0 (i32.sub (local.get 0) (i32.const 1))))))"
+             (br_if $again (i32.const 1))))"
     ));
     assert_eq!(payload, 4);
 }

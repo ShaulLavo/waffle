@@ -1,7 +1,8 @@
 //! `wafflify`: the native driver for the wafflify core.
 //!
 //! - `wafflify report <in.wasm> --json [--leaf <import-or-function>]` prints admission and the
-//!   fork closure for one module and, for the `wafflify.suspend` leaf, the transform's stats.
+//!   fork closure for one module and, when the leaf is the `wafflify.suspend` import (the
+//!   default), the transform's stats.
 //! - `wafflify transform <in.wasm> -o <out.wasm> --json [--no-record-helpers]` runs the fork
 //!   continuation transform and prints what it did.
 //! - `wafflify abi --json` prints the fork continuation ABI constants.
@@ -137,14 +138,15 @@ fn report(args: &ReportArgs) -> Result<Value, String> {
     let analysis = wafflify::analyze(&bytes, &args.options)
         .map_err(|error| format!("{}: {error}", args.input))?;
     let mut value = report_json(&args.input, &analysis);
-    value["transform"] = report_transform(&bytes, args, &analysis);
+    value["transform"] = report_transform(&bytes, &analysis);
     Ok(value)
 }
 
-/// The transform's own stats when the leaf is `wafflify.suspend`, which is the only leaf the
-/// transform takes, and the module is admitted; its error when it refuses the module.
-fn report_transform(bytes: &[u8], args: &ReportArgs, analysis: &Analysis) -> Value {
-    if args.options.leaf.is_some() || analysis.leaf.is_none() || !analysis.rejections.is_empty() {
+/// The transform's own stats when the leaf resolves to the `wafflify.suspend` import, which is
+/// the only leaf the transform takes, and the module is admitted; its error when it refuses the
+/// module.
+fn report_transform(bytes: &[u8], analysis: &Analysis) -> Value {
+    if !is_suspend_leaf(analysis) || !analysis.rejections.is_empty() {
         return Value::Null;
     }
     let options = TransformOptions::default();
@@ -152,6 +154,14 @@ fn report_transform(bytes: &[u8], args: &ReportArgs, analysis: &Analysis) -> Val
         Ok(transformed) => stats_json(&transformed.stats, &options),
         Err(error) => json!({ "error": error.to_string() }),
     }
+}
+
+fn is_suspend_leaf(analysis: &Analysis) -> bool {
+    let Some(leaf) = &analysis.leaf else {
+        return false;
+    };
+    let suspend = format!("{}.{}", abi::INTRINSIC_MODULE, abi::SUSPEND_IMPORT);
+    leaf.function < analysis.imported_functions && leaf.name == suspend
 }
 
 fn transform(args: &TransformArgs) -> Result<Value, String> {

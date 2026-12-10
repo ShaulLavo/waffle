@@ -346,7 +346,9 @@ fn emit_code(
         )?;
         allocations = returned;
         let emitted = if admission.is_admitted() {
-            emit::function(&ir, shared, remap, copies, copies.ordinal[&function])?
+            emit::function(&ir, shared, remap, copies, copies.ordinal[&function]).map_err(
+                |error| TransformError::Output(format!("function {function}: {error:?}")),
+            )?
         } else {
             None
         };
