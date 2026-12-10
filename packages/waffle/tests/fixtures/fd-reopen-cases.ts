@@ -358,9 +358,17 @@ test("inode open failures keep positive errno and leave output and bytes untouch
     failTruncation(intent);
     return reopen(handle, intent);
   };
+  const descriptors = () => {
+    let count = 0;
+    f.wasi.descriptors.forEach(() => count++);
+    return count;
+  };
+  const open = descriptors();
   equal(f.wasi.fdReopen(source, 8, 0, WRITE, 128), 29);
   equal(f.tryPath(`dev/fd/${source}`, 8, WRITE), 29);
   equal(f.tryPath("file", 8, WRITE), 29);
+  // No failed open installs a descriptor.
+  equal(descriptors(), open);
   f.fs.retain = retain;
   f.fs.reopen = reopen;
   equal(f.view().getUint32(128, true), 0xabcdef01);

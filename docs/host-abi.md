@@ -359,6 +359,12 @@ permission on the file (`EACCES`, 2, otherwise) and empties it even in a read-on
 zeros from `/dev/zero` and `/dev/full`. These are WASI-only virtual names: the filesystem does not
 install per-process entries or symlinks.
 
+`Wasi` does not truncate for an `O_TRUNC` open itself. A `FileSystem` given to `new Wasi({ fs })`,
+such as one an embedder passes through `@waffle-os/runtime/adapter/worker`, receives the flag as
+`truncate: true` in the intent of `retain`, `reopen` or `create`. In that same open it must check
+write permission, empty a regular file, and leave a device, FIFO or other kind untouched. Waffle's
+kernel-backed filesystem does this in the kernel's open.
+
 A `wasi-libc` pathname open requests rights derived from the root preopen's inheriting mask,
 which includes both extended [mode-mutation rights](#inode-mode-mutation). When `path_open`
 reopens a regular-file descriptor alias, Waffle keeps requested mode-mutation bits that the
