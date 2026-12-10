@@ -39,6 +39,15 @@ export function bytesToKey(bytes: Uint8Array): string {
   return out;
 }
 
+/** Copy `bytes` from `offset` into `into`; past the end reads nothing. */
+export function copyBytesFrom(bytes: Uint8Array, offset: bigint, into: Uint8Array): number {
+  if (offset >= BigInt(bytes.byteLength) || into.byteLength === 0) return 0;
+  const start = Number(offset);
+  const count = Math.min(into.byteLength, bytes.byteLength - start);
+  into.set(bytes.subarray(start, start + count), 0);
+  return count;
+}
+
 export function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
   if (a.byteLength !== b.byteLength) return false;
   for (let i = 0; i < a.byteLength; i++) {

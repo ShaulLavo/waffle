@@ -394,6 +394,7 @@ export function buildSharedOfdState(params: {
     closingFinal: false,
     finalReleaseDone: false,
     cursorChain: Promise.resolve(),
+    rendered: undefined,
   };
 }
 

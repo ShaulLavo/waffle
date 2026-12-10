@@ -3,6 +3,7 @@ import {
   bytesEqual,
   compareBytes,
   concatBytes,
+  copyBytesFrom,
   parseDecimalUint,
 } from "./bytes.js";
 import { Errno, VfsErrnoError, type ErrnoCode } from "./errno.js";
@@ -191,15 +192,15 @@ export class ProcfsDriver implements FilesystemDriver {
     into: Uint8Array,
   ): Promise<number> {
     if (offset < 0n) throw new VfsErrnoError(Errno.EINVAL, "Negative offset");
+    return copyBytesFrom(await this.renderFile(_context, inode), offset, into);
+  }
+
+  /** One whole render of a `/proc/<pid>` file; an open file description keeps it (`seq_file`). */
+  async renderFile(_context: CallerContext, inode: InodeId): Promise<Uint8Array> {
     const binding = this.requireBinding(inode);
     // An open file whose process was reaped reads ESRCH, as Linux's proc_single_show does.
     const proc = this.requireProcess(binding, Errno.ESRCH);
-    const bytes = this.materializeFile(proc, binding.tag);
-    if (offset >= BigInt(bytes.byteLength) || into.byteLength === 0) return 0;
-    const start = Number(offset);
-    const count = Math.min(into.byteLength, bytes.byteLength - start);
-    into.set(bytes.subarray(start, start + count), 0);
-    return count;
+    return this.materializeFile(proc, binding.tag);
   }
 
   async readDirectory(

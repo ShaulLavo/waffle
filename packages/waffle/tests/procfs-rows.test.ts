@@ -4,6 +4,7 @@ import { encodeBytePath } from "../vfs/bytes.js";
 import type { VfsEngine } from "../vfs/engine.js";
 import { Errno } from "../vfs/errno.js";
 import { requestedImage } from "../vfs/kernel/image-record.js";
+import { CanonicalOfd, OfdResourceKind } from "../vfs/kernel/ofd.js";
 import type { FsContextTable } from "../vfs/kernel/process-table.js";
 import { ProcfsSource, type ProcIdentity } from "../vfs/kernel/procfs-source.js";
 import { ROOT_CALLER, type CallerContext } from "../vfs/types.js";
@@ -222,4 +223,109 @@ test("a reaped zombie's kept name goes with the next exit, so fork and exit cycl
     // Only the context that just left is kept; every earlier one went when no row named it.
     expect(Array.from(left.keys())).toEqual([context]);
   }
+});
+
+// Each open `/proc` file keeps one render, as Linux's `seq_file` does: the read at offset 0
+// renders, later reads and ranged reads serve that copy, and a seek to 0 renders again.
+
+/** Read `file` one byte per call from its cursor, the way a shell's `read` builtin does. */
+async function readByteAtATime(
+  file: { read(into: Uint8Array): Promise<number> },
+  onByte: (count: number) => void = () => {},
+): Promise<string> {
+  const bytes: number[] = [];
+  const one = new Uint8Array(1);
+  while ((await file.read(one)) === 1) {
+    bytes.push(one[0]!);
+    onByte(bytes.length);
+  }
+  return decoder.decode(new Uint8Array(bytes));
+}
+
+test("a byte-at-a-time reader sees one render while the process execs and stops", async () => {
+  const k = await kernel();
+  const before = await k.text(`/proc/${CHILD}/status`);
+  const file = await k.open(`/proc/${CHILD}/status`);
+  cleanup.push(() => file.close());
+  const read = await readByteAtATime(file, (count) => {
+    if (count !== 3) return;
+    k.rows.bindContext(k.child, SECOND);
+    k.rows.setRunState(k.child, RunState.STOPPED);
+  });
+  expect(read).toBe(before);
+  expect(stateLine(read)).toBe("R (running)");
+  expect(stateLine(await k.text(`/proc/${CHILD}/status`))).toBe("T (stopped)");
+});
+
+test("a framed read serves the same render one chunk at a time", async () => {
+  const k = await kernel();
+  const before = await k.text(`/proc/${CHILD}/status`);
+  const file = await k.open(`/proc/${CHILD}/status`);
+  cleanup.push(() => file.close());
+  const chunks: Uint8Array[] = [];
+  await file.readFramed(4096, 1, async (chunk) => {
+    chunks.push(chunk.slice());
+    if (chunks.length === 3) k.rows.setRunState(k.child, RunState.STOPPED);
+    return true;
+  });
+  expect(decoder.decode(new Uint8Array(chunks.flatMap((chunk) => Array.from(chunk))))).toBe(before);
+});
+
+test("a duplicated and a forked descriptor continue the same render", async () => {
+  const k = await kernel();
+  const before = await k.text(`/proc/${CHILD}/status`);
+  const file = await k.open(`/proc/${CHILD}/status`);
+  const ofd = new CanonicalOfd({ kind: OfdResourceKind.VFS, file });
+  const fd = k.table.getProcess(ROOT)!.fds.install(ofd);
+  const forked = await k.table.forkProcess(ROOT, 50, 50);
+  const dup = await file.duplicate();
+  cleanup.push(async () => {
+    await dup.close();
+    await k.table.exitProcess(50);
+  });
+  const head = new Uint8Array(4);
+  expect(await file.read(head)).toBe(4);
+  k.rows.bindContext(k.child, SECOND);
+  k.rows.setRunState(k.child, RunState.STOPPED);
+  const middle = new Uint8Array(6);
+  expect(await dup.read(middle)).toBe(6);
+  const child = forked.fds.get(fd)!.ofd.resource;
+  if (child.kind !== OfdResourceKind.VFS) throw new Error("expected a file description");
+  const rest = await readByteAtATime(child.file);
+  expect(decoder.decode(head) + decoder.decode(middle) + rest).toBe(before);
+});
+
+test("a seek to 0 or a ranged read at 0 renders again; other ranged reads serve the copy", async () => {
+  const k = await kernel();
+  const file = await k.open(`/proc/${CHILD}/status`);
+  cleanup.push(() => file.close());
+  const whole = async (offset: bigint) => {
+    const into = new Uint8Array(4096);
+    return decoder.decode(into.subarray(0, await file.read(into, { offset })));
+  };
+  const first = await readByteAtATime(file);
+  expect(stateLine(first)).toBe("R (running)");
+  k.rows.setRunState(k.child, RunState.STOPPED);
+  // A ranged read past 0 serves the copy the description already holds.
+  expect(await whole(1n)).toBe(first.slice(1));
+  await file.seek(0n, "start");
+  const second = await readByteAtATime(file);
+  expect(stateLine(second)).toBe("T (stopped)");
+  k.rows.setRunState(k.child, RunState.RUNNING);
+  expect(stateLine(await whole(0n))).toBe("R (running)");
+});
+
+test("a reaped process's open file finishes its render, and a new render fails ESRCH", async () => {
+  const k = await kernel();
+  const before = await k.text(`/proc/${CHILD}/status`);
+  const file = await k.open(`/proc/${CHILD}/status`);
+  cleanup.push(() => file.close());
+  const head = new Uint8Array(5);
+  expect(await file.read(head)).toBe(5);
+  k.rows.exit(k.child);
+  k.rows.reap(k.child);
+  // Linux's seq_read hands out what it already rendered; only a new render asks the process.
+  expect(decoder.decode(head) + (await readByteAtATime(file))).toBe(before);
+  await file.seek(0n, "start");
+  await expect(file.read(new Uint8Array(8))).rejects.toMatchObject({ errno: Errno.ESRCH });
 });

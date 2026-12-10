@@ -1,4 +1,5 @@
 import { Errno, VfsErrnoError, isVfsErrnoError } from "./errno.js";
+import { copyBytesFrom } from "./bytes.js";
 import { OpenAccess } from "../core/open-access.js";
 import { SeekWhence } from "../core/seek-whence.js";
 import { absoluteLockRange, LockStyle, taskLessLockOwner, type VfsLockManager } from "./locks.js";
@@ -148,6 +149,8 @@ export interface SharedOfdState {
   closingFinal: boolean;
   finalReleaseDone: boolean;
   cursorChain: Promise<void>;
+  /** The copy of a generated file this description serves reads from; see `renderFile`. */
+  rendered: Promise<Uint8Array> | undefined;
 }
 
 /** Per-inode write serializer so multi-frame writes/appends never interleave on the same inode. */
@@ -228,6 +231,7 @@ function runOnCursorQueue<T>(shared: SharedOfdState, fn: () => Promise<T>): Prom
 async function finishFinalOfdRelease(host: OfdHost, shared: SharedOfdState): Promise<void> {
   if (!shared.closingFinal || shared.inFlightOps > 0 || shared.finalReleaseDone) return;
   shared.finalReleaseDone = true;
+  shared.rendered = undefined;
   shared.mount.driver.releaseOpen(shared.inode);
   await host.releaseMountRef(shared.mount.id);
 }
@@ -561,7 +565,30 @@ async function readFromOfd(
   into: Uint8Array,
   offset: bigint,
 ): Promise<number> {
-  return shared.mount.driver.readRange(caller, shared.inode, offset, into);
+  const driver = shared.mount.driver;
+  const renderFile = driver.renderFile;
+  if (!renderFile) return driver.readRange(caller, shared.inode, offset, into);
+  const render = () => renderFile.call(driver, caller, shared.inode);
+  return copyBytesFrom(await renderedCopy(shared, offset, render), offset, into);
+}
+
+/**
+ * The generated file `shared` reads from: rendered afresh for a read at offset 0 or when the
+ * description holds no copy, as Linux's `seq_read_iter` restarts at position 0. A failed render
+ * keeps nothing, so the next read renders again.
+ */
+function renderedCopy(
+  shared: SharedOfdState,
+  offset: bigint,
+  render: () => Promise<Uint8Array>,
+): Promise<Uint8Array> {
+  if (offset !== 0n && shared.rendered) return shared.rendered;
+  const rendered = render();
+  shared.rendered = rendered;
+  rendered.catch(() => {
+    if (shared.rendered === rendered) shared.rendered = undefined;
+  });
+  return rendered;
 }
 
 async function tryCaptureOfdRevision(
@@ -645,7 +672,7 @@ async function streamFromOfdLoop(
     const slice = scratch.subarray(0, want);
     const n = rev
       ? await readFromRevision(shared.mount.driver, rev, slice, curOffset)
-      : await shared.mount.driver.readRange(caller, shared.inode, curOffset, slice);
+      : await readFromOfd(shared, caller, slice, curOffset);
     if (n === 0) break;
     const isFinal = totalSent + n >= available || n < want;
     const keepGoing = await onChunk(slice.subarray(0, n), isFinal);

@@ -253,11 +253,19 @@ publishes a state only when it changes the process, not on every blocking call. 
 directory holds only `status`, which keeps its name and ids until its parent reaps it.
 
 A pid is never reused, so each `/proc/<pid>` entry belongs to one process for its whole life,
-across `exec`. A file opened before the process is reaped answers later reads with `ESRCH`, and
+across `exec`. A file opened before the process is reaped fails a new render with `ESRCH`, and
 looking up the path of a reaped pid fails with `ENOENT`. Across an `exec`, `/proc` keeps showing
-the old program until the new image binds its context. Each read captures the row, renders it and
-checks that the row did not change meanwhile; if it did, the read renders once more from a fresh
-capture, so one read never mixes two states of the process.
+the old program until the new image binds its context. A render captures the row, builds the
+file and checks that the row did not change meanwhile; if it did, it renders once more from a
+fresh capture, so a render never mixes two states of the process.
+
+An open `/proc` file keeps one render, as Linux's `seq_file` does. A read at offset 0 renders the
+whole file, and every later read of that open file, ranged or not, serves the same bytes until
+the next read at offset 0. A shell
+reading `status` a byte at a time therefore sees one state of the process, even if the process
+stops or execs meanwhile. A duplicated or inherited descriptor shares the open file and its
+render. To see the process again, seek back to 0 or open the file again. Once the process is
+reaped, the open file still finishes the render it holds; a new render fails with `ESRCH`.
 
 A spawn or exec records the program it asked for before the new pid becomes visible, so `/proc`
 never shows a process without a name:
