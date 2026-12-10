@@ -184,8 +184,10 @@ async function createAdmittedGuestHarness() {
     );
     const staged = await sharedFs.attachSpawned(parentConn, {
       contextKey: launch.contextKey,
+      cloned: true,
       parentContextKey: parentConn.contextKey,
       parentCaller: parentConn.caller,
+      task: { taskPid: launch.transport.pid, parentTaskPid: 0 },
     });
     staged.publish();
     const childClient = new VfsRuntimeClient(sharedFs.connect(staged.identity));
@@ -985,6 +987,7 @@ describe("D1a-3: STAGE_CONTEXT file actions, Phase 1 fork child context, and aut
       expect(childPid).toBeGreaterThan(0);
       expect(launches.length).toBe(1);
       const launch1 = launches[0]!;
+      expect(launch1.cloned).toBe(true);
       expect(launch1.transport.bindings.map((b) => b.fd)).toEqual([0, 2, 4, 6]);
       expect(launch1.transport.bindings[0]!.rightsBase & RIGHT_FD_READ).toBe(RIGHT_FD_READ);
       expect(launch1.transport.bindings[0]!.rightsBase & RIGHT_FD_WRITE).toBe(0n);

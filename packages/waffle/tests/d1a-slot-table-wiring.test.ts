@@ -661,6 +661,8 @@ describe("D1a-2a: slot-table ticketing, WORD_PIN_DESC_ID wiring, and attachSlotT
       contextKey: childPid,
       parentContextKey: parent.contextKey,
       parentCaller: parent.caller,
+      task: { taskPid: 9001, parentTaskPid: 0 },
+      cloned: true,
     });
     expect(spawned.identity.slotTable).toBe(rolledBackSlotSab);
     const spawnedSlot = readSharedSlot(new Int32Array(spawned.identity.slotTable), 0);

@@ -1028,7 +1028,7 @@ export class SharedFilesystem {
         identity.contextKey,
         identity.sab,
         channel.port1,
-        "adopt",
+        child.cloned ? "adopt" : "create",
         child.parentContextKey,
         child.parentCaller,
         attachGeneration,
@@ -1036,6 +1036,8 @@ export class SharedFilesystem {
         child.retiresChildContextKey,
         child.cwd,
         parkSab,
+        child.image,
+        child.task,
       );
       if (this.ownershipLost) wakeVfsLaneLost(identity, this.parks.viewFor(identity.laneId));
       const publish = () =>

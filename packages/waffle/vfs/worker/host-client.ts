@@ -10,6 +10,7 @@ import { MessageChannelConstructor } from "../../proc/intrinsics/host.js";
 import { Errno, VfsErrnoError, type ErrnoCode } from "../errno.js";
 import type { LastRefDrop } from "../kernel/ofd.js";
 import type { ImageRecord } from "../kernel/image-record.js";
+import type { TaskBinding } from "../kernel/task-binding.js";
 import type { PipeSharedHandle } from "../../proc/pipes.js";
 import type {
   MountManager,
@@ -761,6 +762,7 @@ export class VfsWorkerHostClient {
     cwd?: string,
     park?: SharedArrayBuffer,
     image?: ImageRecord,
+    task?: TaskBinding,
   ): Promise<{ readonly stagedCwd: string | null } | undefined> {
     return this.call(
       {
@@ -772,6 +774,7 @@ export class VfsWorkerHostClient {
         mode,
         sourceContext,
         ...(image ? { image } : {}),
+        ...(task ? { task } : {}),
         parentCaller,
         ...(generation !== undefined ? { generation } : {}),
         ...(slotTable ? { slotTable } : {}),

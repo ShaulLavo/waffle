@@ -14,6 +14,7 @@ import type { ExecutableRegistry } from "../../proc/registry.js";
 import type { KernelEndpointServer } from "../../vfs/worker/host-client.js";
 import type { ProcessTable } from "../../proc/table.js";
 import type { ImageRecord } from "../../vfs/kernel/image-record.js";
+import type { TaskBinding } from "../../vfs/kernel/task-binding.js";
 import type {
   ChildExitEvent,
   CommandProcessContext,
@@ -51,8 +52,14 @@ export interface StagedSuccessor {
 export interface SpawnedFilesystem {
   /** The filesystem context key the owner drew from the shared allocator. */
   readonly contextKey: number;
+  /** SPAWN_FDS or STAGE_CONTEXT created the record, so the attach adopts it. */
+  readonly cloned: boolean;
   /** The parent's filesystem context key. */
   readonly parentContextKey: number;
+  /** The owner task the child runs for: a record the attach creates carries it. */
+  readonly task: TaskBinding;
+  /** The program a record the attach creates runs, for `/proc`; absent, it keeps the parent's. */
+  readonly image?: ImageRecord;
   readonly parentCaller: FilesystemIdentity["caller"];
   /** Optional Phase 1 fork child context key to retire idempotently before hydrating or refusing. */
   readonly retiresChildContextKey?: bigint;

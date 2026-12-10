@@ -397,16 +397,17 @@ export class FsContextTable {
   }
 
   /**
-   * The record a spawned lane attaches to. `adopt` takes a live pending record as it is: every
-   * spawn stages its record before the owner publishes it. `create` makes an exec successor the
-   * page staged with no descriptors to clone, only when the context has no record at all, not
-   * even a tombstone; it keeps its source's task, lock owner and start time and runs `image`.
+   * The record a spawned lane attaches to. `adopt` takes a live pending record as it is; `create`
+   * makes a staged one only when the context has no record at all, not even a tombstone. A
+   * created record runs for `task`, or without one is its source's exec successor and keeps the
+   * source's task, lock owner and start time. It runs `image`, or the source's without one.
    */
   claimSpawned(
     context: number,
     mode: "adopt" | "create",
     sourceContext: number,
     caller: CallerContext,
+    task?: TaskBinding,
     image?: ImageRecord,
   ): FsContext {
     const proc = this.processes.get(context);
@@ -423,7 +424,7 @@ export class FsContextTable {
       return this.createStaged(
         {
           context,
-          ...(source ? inheritedLineage(source) : unboundLineage(context)),
+          ...lineageOf(context, task, source),
           caller: { ...caller, umask },
           image: image ?? source?.image,
           cwdRef: childCwd,
@@ -1511,14 +1512,17 @@ function inheritedLineage(source: FsContext): Lineage {
   return { task: taskOf(source), lockOwner: source.fds.lockOwnerPid };
 }
 
-/** A new context runs for `task` when it names one; without one it is `source`'s exec successor. */
-function lineageOf(context: number, task: TaskBinding | undefined, source: FsContext): Lineage {
+/**
+ * A new context runs for `task` when it names one; without one it is `source`'s exec successor,
+ * and with neither it runs for no task.
+ */
+function lineageOf(
+  context: number,
+  task: TaskBinding | undefined,
+  source: FsContext | undefined,
+): Lineage {
   if (task) return { task, lockOwner: lockOwnerOf(context, task.taskPid) };
-  return inheritedLineage(source);
-}
-
-/** A context with no source runs for no task and owns its locks by its own context. */
-function unboundLineage(context: number): Lineage {
+  if (source) return inheritedLineage(source);
   return { task: NO_TASK_BINDING, lockOwner: lockOwnerOf(context, NO_TASK) };
 }
 

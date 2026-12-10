@@ -906,15 +906,18 @@ describe("D1a-1: shared slot table, pin-word last-close scan, task lock owner, f
       await env.processTable.fchdir(50, dirFd);
       expect(dec.decode(await env.processTable.getcwd(50))).toBe("/workspace/nested");
 
-      // A spawn with fds and one with none both inherit the parent's cwdRef and carry their taskPid.
+      // Both spawnProcess and claimSpawned("create") inherit parent's cwdRef and propagate explicit taskPid.
       env.processTable.spawnProcess(50, 51, [regFd], 1, { taskPid: 501, parentTaskPid: 0 });
       expect(dec.decode(await env.processTable.getcwd(51))).toBe("/workspace/nested");
 
       const child52Caller: CallerContext = { contextKey: 52, uid: 0, gid: 0, umask: 0o022 };
-      env.processTable.spawnProcess(50, 52, [], 1, { taskPid: 502, parentTaskPid: 0 });
+      env.processTable.claimSpawned(52, "create", 50, child52Caller, {
+        taskPid: 502,
+        parentTaskPid: 0,
+      });
       expect(dec.decode(await env.processTable.getcwd(52))).toBe("/workspace/nested");
 
-      // Live F_GETLK on both spawns and forkProcess reports explicit taskPid
+      // Live F_GETLK on spawnProcess, claimSpawned("create"), and forkProcess reports explicit taskPid
       // (501 / 502 / 504), not VFS context PID (51 / 52 / 54), and clears on close/exit.
       const child51Client = env.attachClient({ contextKey: 51, uid: 0, gid: 0, umask: 0o022 });
       const child52Client = env.attachClient(child52Caller);
@@ -947,7 +950,7 @@ describe("D1a-1: shared slot table, pin-word last-close scan, task lock owner, f
         }),
       ).toBeUndefined();
 
-      // Fd-less spawned child (taskPid=502) acquires a lock -> parent observes 502, close clears it.
+      // Claimed child (taskPid=502) acquires a lock -> parent observes 502, close clears it.
       await child52Client.fcntlLock(child52Fd, {
         style: "posix",
         type: "exclusive",

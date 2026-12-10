@@ -335,30 +335,39 @@ test("a spawned host command writes its redirected stdout through its own connec
   expect(f.diagnostics).toEqual([]);
 });
 
-test("a spawn with no inherited fds stages its record before commit, so the page adopts it", async () => {
+test("a spawn with no inherited fds makes no kernel trip: the page's attach creates its record with its image", async () => {
   const f = await fixture();
   const parent = await f.source();
   const calls = f.spawnCalls();
   const attaches = f.spawnAttaches();
   const published: unknown[] = [];
+  const atPublish: { comm: string; cmdline: string }[] = [];
+  const text = (bytes: Uint8Array | undefined) => new TextDecoder().decode(bytes);
   f.hooks.onRequest = (req) => {
-    if (req.type === "publishImage") published.push({ argv: req.argv, exePath: req.exePath });
+    if (req.type !== "publishImage") return;
+    published.push({ argv: req.argv, exePath: req.exePath });
+    // The launch resolves the image only after the attach created the record.
+    const image = f.processTable.getProcess(req.context)?.image;
+    atPublish.push({ comm: text(image?.comm), cmdline: text(image?.cmdline) });
   };
   const childPid = await parent.client.spawnAsync(
     parent.pid,
     guestRequest({ argv: ["guest", "--flag"] }),
   );
   const child = await f.image(childPid);
-  // Its launch publishes the resolved image once: a registered program has no file for `exe`.
   await until(() => published.length > 0, "the resolved image");
   f.hooks.onRequest = undefined;
+  // The owner's lane served nothing: the spawn returned without waiting on the kernel.
+  expect(f.spawnCalls()).toEqual(calls);
+  expect(f.spawnAttaches()).toEqual({ adopted: attaches.adopted, created: attaches.created + 1 });
+  // The attach carried the requested image; the launch then published the resolved one once.
+  expect(atPublish).toEqual([{ comm: "guest", cmdline: "guest\0--flag\0" }]);
   expect(published).toEqual([{ argv: ["guest", "--flag"], exePath: undefined }]);
-  // One zero-fd clone on the owner's lane; the page attach adopted it and created nothing.
-  expect(f.spawnCalls()).toEqual({ port: calls.port, lane: calls.lane + 1 });
-  expect(f.spawnAttaches()).toEqual({ adopted: attaches.adopted + 1, created: attaches.created });
+  // Running keeps the name the attach gave it.
   const record = f.processTable.requireProcess(child.identity.contextKey);
-  expect(new TextDecoder().decode(record.image?.comm)).toBe("guest");
-  expect(new TextDecoder().decode(record.image?.cmdline)).toBe("guest\0--flag\0");
+  expect(text(record.image?.comm)).toBe("guest");
+  expect(text(record.image?.cmdline)).toBe("guest\0--flag\0");
+  expect(record.taskPid).toBe(childPid);
   await stopOrphan(f, child);
   expect(f.diagnostics).toEqual([]);
 });

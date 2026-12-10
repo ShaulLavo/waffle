@@ -189,6 +189,8 @@ export interface OwnerSpawnLaunchPayload {
   readonly attachment: boolean;
   readonly request: SpawnRequest;
   readonly contextKey: number;
+  /** Whether SPAWN_FDS or STAGE_CONTEXT created the child's kernel record, so the page adopts it. */
+  readonly cloned: boolean;
   readonly parentContextKey: number;
   readonly parentCaller: CallerContext;
   readonly stamp: DirectoryStampUnit;
@@ -351,9 +353,9 @@ export async function runStagePhase(
       // A fork child keeps every descriptor; a spawn only the ones it names.
       forkChild === undefined ? stageHeldFds(prepared) : undefined,
     );
-  } else if (prepared.kernelFds.length > 0 || host.kernel !== undefined) {
-    // Every child the kernel serves is staged here, before the commit publishes its pid, so
-    // `/proc` names its program from the first moment it is visible.
+  } else if (prepared.kernelFds.length > 0) {
+    // A child with no kernel fds to clone costs the spawn no kernel trip: the page creates its
+    // record, with its image, when it attaches the child's lane.
     out.cloned = await cloneKernelFds(image, prepared, host.kernel);
   }
   await host.barrier?.("cloned");
@@ -436,6 +438,7 @@ export async function serveSpawn(
     transport: committed.transport,
     request: publishedRequest,
     contextKey: prepared.contextKey,
+    cloned: cloned !== undefined || staged !== undefined,
     parentContextKey: image.contextKey,
     parentCaller: image.caller,
     stamp: committed.stamp,
