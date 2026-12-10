@@ -59,8 +59,10 @@ function changedFiles(repository: string, base: string, head: string): ChangedFi
     .split("\0")
     .filter(Boolean);
   const files: ChangedFile[] = [];
-  for (let index = 0; index + 1 < fields.length; index += 2)
-    files.push({ status: fields[index], path: fields[index + 1] });
+  for (let index = 0; index + 1 < fields.length; index += 2) {
+    const [status, path] = fields.slice(index, index + 2);
+    if (status !== undefined && path !== undefined) files.push({ status, path });
+  }
   return files;
 }
 
