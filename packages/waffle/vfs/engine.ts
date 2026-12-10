@@ -1497,7 +1497,8 @@ export class VfsEngine {
         }),
       );
     } catch (err) {
-      await opened.file.close().catch(() => {});
+      // The failed open never became a descriptor, so the caller's record locks stay.
+      await opened.file.close({ skipPosixRelease: true }).catch(() => {});
       throw err;
     }
     return opened.file;
