@@ -94,7 +94,7 @@ describe("owner request codec", () => {
         { kind: "pipe", pipeId: "id-1", mode: "write", slot: 3, incarnation: 7 },
         { kind: "tty", slot: 2, generation: 5, endpointId: 42, role: "slave" },
         { kind: "vfs", resource: "directory", kernelFd: 0x7fff_ffff },
-        { kind: "machine-id-file", machineId: "abc", fdflags: 4 },
+        { kind: "synthetic-file", file: "machine-id", text: `${"a".repeat(32)}\n`, fdflags: 4 },
         { kind: "plain", token: { kind: "terminal", fd: 1, name: null } },
       ],
       launchData: true,

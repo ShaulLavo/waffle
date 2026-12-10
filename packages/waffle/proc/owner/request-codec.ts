@@ -40,7 +40,7 @@ import {
 } from "./timer-codec.ts";
 import { NodeKinds } from "../../core/node-kinds.js";
 import { OpenAccess } from "../../core/open-access.js";
-import { SyntheticKind } from "../../core/synthetic-names.js";
+import { syntheticFileCode, syntheticFileFromCode } from "../../core/synthetic-files.js";
 import { StageActionKind } from "../../vfs/kernel/stage-action-kind.js";
 
 /**
@@ -333,7 +333,7 @@ const MAX_U64 = 0xffff_ffff_ffff_ffffn;
 const RESOURCE_VFS = 1;
 const RESOURCE_PIPE = 2;
 const RESOURCE_TTY = 3;
-const RESOURCE_MACHINE_ID_FILE = 4;
+const RESOURCE_SYNTHETIC_FILE = 4;
 const RESOURCE_PLAIN = 5;
 const RESOURCE_PLAIN_ATTACHED = 6;
 const RESOURCE_SOCKET = 7;
@@ -466,9 +466,10 @@ function writeResource(writer: Writer, resource: WireResource): void {
     writeIndex(writer, resource.kernelFd);
     return writeOptionalIncarnation(writer, resource.slotIncarnation);
   }
-  if (resource.kind === SyntheticKind.MACHINE_ID_FILE) {
-    writer.u8(RESOURCE_MACHINE_ID_FILE);
-    writer.string(resource.machineId);
+  if (resource.kind === ResourceKind.SYNTHETIC_FILE) {
+    writer.u8(RESOURCE_SYNTHETIC_FILE);
+    writer.u8(syntheticFileCode(resource.file));
+    writer.string(resource.text);
     return writer.u32(resource.fdflags);
   }
   if (resource.kind === ResourceKind.PLAIN) {
@@ -527,12 +528,16 @@ function readResource(reader: Reader): WireResource {
       ...(slotIncarnation !== 0 ? { slotIncarnation } : {}),
     };
   }
-  if (kind === RESOURCE_MACHINE_ID_FILE)
+  if (kind === RESOURCE_SYNTHETIC_FILE) {
+    const file = syntheticFileFromCode(reader.u8());
+    if (file === undefined) throw malformed();
     return {
-      kind: SyntheticKind.MACHINE_ID_FILE,
-      machineId: reader.string(),
+      kind: ResourceKind.SYNTHETIC_FILE,
+      file,
+      text: reader.string(),
       fdflags: reader.u32(),
     };
+  }
   if (kind === RESOURCE_PLAIN) return { kind: ResourceKind.PLAIN, token: readValue(reader, 0) };
   if (kind === RESOURCE_PLAIN_ATTACHED) return { kind: ResourceKind.PLAIN_ATTACHED };
   if (kind === RESOURCE_UNTRANSFERABLE)

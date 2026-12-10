@@ -66,13 +66,16 @@ import { isCanonicalPath, pathByteLength, writePathBytes } from "./path-bytes.js
 import { DeviceEndpoint, SlotKind } from "./slot-kind.js";
 import {
   createNullDevice,
-  MACHINE_ID_FILE_SIZE,
-  MACHINE_ID_INO,
   readVirtualFileBytes,
   seekVirtualFile,
   tellVirtualFile,
-  validateMachineId,
 } from "./devices.js";
+import {
+  syntheticFileInode,
+  syntheticFileText,
+  validateMachineId,
+  type SyntheticFileName,
+} from "./synthetic-files.js";
 import {
   EACCES,
   EBADF,
@@ -106,6 +109,7 @@ import {
   lookupFlags,
   nowNs,
   requestedTimes,
+  wasiMachineId,
   wasiReadPathname,
   wasiRootNamespace,
   wasiRooted,
@@ -136,12 +140,11 @@ import {
   reopenAlias,
   reopenFd,
   resolvePathDir,
-  resolveVirtualMachineId,
+  resolveSyntheticFile,
   withPathDir,
   type PathDir,
 } from "./wasi/paths.js";
 import { NodeKinds } from "./node-kinds.js";
-import { SyntheticName } from "./synthetic-names.js";
 
 export type { WasiOptions } from "./wasi/constants.js";
 
@@ -188,12 +191,13 @@ export class Wasi {
   private hostWrite?: FdWrite;
   private args: Uint8Array[];
   private env: Uint8Array[];
-  private virtualMachineIdStat(): FileStat {
+  /** A synthetic `/etc` file (core/synthetic-files.ts) stats as a read-only regular file. */
+  private syntheticFileStat(file: SyntheticFileName, size: number): FileStat {
     return {
       kind: NodeKinds.FILE,
-      ino: MACHINE_ID_INO,
+      ino: syntheticFileInode(file),
       nlink: 1,
-      size: MACHINE_ID_FILE_SIZE,
+      size,
       atime: 0n,
       mtime: 0n,
       ctime: 0n,
@@ -806,7 +810,8 @@ export class Wasi {
     if (ptr + record.bytes > this.bytes().length) return EFAULT;
     const encode = record.encode;
     if (resource.kind === NodeKinds.DEVICE && resource.virtualFile) {
-      encode(this.filestatWriter(), ptr, this.virtualMachineIdStat(), FT_CHAR);
+      const { file, data } = resource.virtualFile;
+      encode(this.filestatWriter(), ptr, this.syntheticFileStat(file, data.length), FT_CHAR);
       return SUCCESS;
     }
     let streamType = FT_CHAR;
@@ -851,10 +856,12 @@ export class Wasi {
     const path = this.opts.fs.resolve(handle, name, follow, wasiRooted(this.state));
     if (typeof path === "number" || path.node === undefined) {
       if (typeof path === "number" && path !== ENOENT) return path;
-      const virtual = resolveVirtualMachineId(this.state, entry, name, follow, handle);
-      if (typeof virtual === "number") return virtual;
-      if (virtual !== SyntheticName.MACHINE_ID) return ENOENT;
-      encode(this.filestatWriter(), buf, this.virtualMachineIdStat(), FT_CHAR);
+      const file = resolveSyntheticFile(this.state, entry, name, follow, handle);
+      if (typeof file === "number") return file;
+      if (file === undefined) return ENOENT;
+      const text = syntheticFileText(file, wasiMachineId(this.state));
+      if (text === undefined) return ENOENT;
+      encode(this.filestatWriter(), buf, this.syntheticFileStat(file, text.length), FT_CHAR);
       return SUCCESS;
     }
     encode(this.filestatWriter(), buf, this.opts.fs.stat(path.node), FT_CHAR);

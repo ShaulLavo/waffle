@@ -2,15 +2,19 @@
 import { OpenDescription, type DescriptorTable, type Stream } from "../core/descriptors.js";
 import { requireBootstrapClaim, type BootstrapClaimed } from "../core/control/bootstrap-claim.ts";
 import {
-  createMachineIdFile,
   createNullDevice,
-  isValidMachineId,
-  shareMachineIdOffset,
+  createSyntheticFile,
+  shareSyntheticFileOffset,
 } from "../core/devices.js";
+import { isSyntheticFileName, isSyntheticFileText } from "../core/synthetic-files.js";
 import { ProcessError } from "../proc/types.js";
 import { TtyEndpoint } from "../proc/tty/endpoint.js";
 import type { WorkerDescriptorCodec } from "../proc/worker-client.js";
-import { HostTerminalTarget, markInlinePlainToken } from "../proc/owner/attachment.js";
+import {
+  HostTerminalTarget,
+  markInlinePlainToken,
+  type SyntheticFileToken,
+} from "../proc/owner/attachment.js";
 import {
   isInstance,
   isSharedArrayBuffer,
@@ -23,6 +27,7 @@ import {
 import { hostTerminalStream, type RuntimeTerminalOutput } from "./terminal-output.js";
 import { NodeKinds } from "../core/node-kinds.js";
 import { SyntheticName, SyntheticKind } from "../core/synthetic-names.js";
+import { ResourceKind } from "../proc/owner/resource-kind.js";
 
 type TerminalTarget = HostTerminalTarget;
 interface TerminalToken {
@@ -35,12 +40,7 @@ interface NullDeviceToken {
   kind: "null-device";
   fdflags: number;
 }
-interface MachineIdFileToken extends BootstrapClaimed {
-  kind: "machine-id-file";
-  machineId: string;
-  offset: SharedArrayBuffer;
-  fdflags: number;
-}
+type ClaimedSyntheticFileToken = SyntheticFileToken & BootstrapClaimed;
 // A remapped fd is not a new destination. Imported terminals retain their provenance across
 // codec instances and later generations; WeakMap entries disappear with their local streams.
 const targets = new WeakMapConstructor<Stream, TerminalTarget>();
@@ -68,8 +68,8 @@ function hasTokenKind(value: unknown, kind: string): value is Record<string, unk
   return typeof value === "object" && value !== null && "kind" in value && value.kind === kind;
 }
 
-export function isMachineIdFileTokenRecord(value: unknown): value is Record<string, unknown> {
-  return hasTokenKind(value, SyntheticKind.MACHINE_ID_FILE);
+export function isSyntheticFileTokenRecord(value: unknown): value is Record<string, unknown> {
+  return hasTokenKind(value, ResourceKind.SYNTHETIC_FILE);
 }
 
 function validateFdflags(value: Record<string, unknown>, label: string): number {
@@ -85,16 +85,16 @@ function nullDeviceToken(value: unknown): NullDeviceToken | undefined {
   return value as unknown as NullDeviceToken;
 }
 
-function machineIdFileToken(value: unknown): MachineIdFileToken | undefined {
-  if (!isMachineIdFileTokenRecord(value)) return;
-  const machineId = value.machineId;
-  if (typeof machineId !== "string" || !isValidMachineId(machineId))
-    throw new TypeError("invalid machine-id file token");
+function syntheticFileToken(value: unknown): ClaimedSyntheticFileToken | undefined {
+  if (!isSyntheticFileTokenRecord(value)) return;
+  const { file, text } = value;
+  if (!isSyntheticFileName(file) || typeof text !== "string" || !isSyntheticFileText(file, text))
+    throw new TypeError("invalid synthetic file token");
   const offset = value.offset;
   if (!isSharedArrayBuffer(offset) || sharedArrayBufferByteLength(offset) !== 8)
-    throw new TypeError("invalid machine-id file offset");
-  validateFdflags(value, "machine-id file");
-  return value as unknown as MachineIdFileToken;
+    throw new TypeError("invalid synthetic file offset");
+  validateFdflags(value, "synthetic file");
+  return value as unknown as ClaimedSyntheticFileToken;
 }
 
 function terminalToken(value: unknown): TerminalToken | undefined {
@@ -127,15 +127,16 @@ export function createRuntimeTerminalCodec(
         } satisfies NullDeviceToken);
       if (
         resource.kind === NodeKinds.DEVICE &&
-        resource.device === SyntheticName.MACHINE_ID &&
+        resource.device === SyntheticKind.SYNTHETIC_FILE &&
         resource.virtualFile
       )
         return {
-          kind: SyntheticKind.MACHINE_ID_FILE,
-          machineId: resource.virtualFile.machineId,
-          offset: shareMachineIdOffset(resource.virtualFile),
+          kind: ResourceKind.SYNTHETIC_FILE,
+          file: resource.virtualFile.file,
+          text: resource.virtualFile.text,
+          offset: shareSyntheticFileOffset(resource.virtualFile),
           fdflags: resource.fdflags ?? 0,
-        } satisfies MachineIdFileToken;
+        } satisfies SyntheticFileToken;
       if (resource.kind !== NodeKinds.TERMINAL && resource.kind !== NodeKinds.PIPE)
         return options.fallback.export(descriptor, pid);
       const target = weakMapGet(targets, resource);
@@ -159,11 +160,11 @@ export function createRuntimeTerminalCodec(
     import(value, pid) {
       const nullDevice = nullDeviceToken(value);
       if (nullDevice) return new OpenDescription(createNullDevice(nullDevice.fdflags));
-      const machineIdFile = machineIdFileToken(value);
-      if (machineIdFile) {
-        requireBootstrapClaim(machineIdFile);
+      const synthetic = syntheticFileToken(value);
+      if (synthetic) {
+        requireBootstrapClaim(synthetic);
         return new OpenDescription(
-          createMachineIdFile(machineIdFile.machineId, machineIdFile.fdflags, machineIdFile.offset),
+          createSyntheticFile(synthetic.file, synthetic.text, synthetic.fdflags, synthetic.offset),
         );
       }
       const token = terminalToken(value);
@@ -183,7 +184,7 @@ export function createRuntimeTerminalCodec(
       return new OpenDescription(stream);
     },
     discard(value) {
-      if (nullDeviceToken(value) || machineIdFileToken(value) || terminalToken(value)) return;
+      if (nullDeviceToken(value) || syntheticFileToken(value) || terminalToken(value)) return;
       options.fallback.discard(value);
     },
   };

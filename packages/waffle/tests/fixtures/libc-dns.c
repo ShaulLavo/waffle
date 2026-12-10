@@ -1,12 +1,14 @@
-// Name resolution through musl's resolver in waffle-sockets.o: it reads /etc/hosts and
-// /etc/resolv.conf when they exist and speaks DNS over UDP and TCP to the kernel forwarder at
-// 127.0.0.1:53, which forwards to the `resolve` egress of the process's record. The test's lab
+// Name resolution through musl's resolver in waffle-sockets.o: it reads /etc/hosts,
+// /etc/services and /etc/resolv.conf, which the kernel synthesizes unless a physical file
+// replaces them, and speaks DNS over UDP and TCP to the kernel forwarder at 127.0.0.1:53, which
+// forwards to the `resolve` egress of the process's record. The test's lab
 // zone (tests/dns-lab.ts) serves a.test, v4.test, who.test, mx.test, big.test, medium.test,
 // mismatch.test, slow.test and the PTR of 192.0.2.10; every other name is NXDOMAIN.
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <arpa/nameser.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <resolv.h>
@@ -14,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 enum {
@@ -26,6 +29,10 @@ enum {
   EDNS_SIZE = 4096,
   OPT_BYTES = 11,
   LETTERS = 26,
+  /* machine-id(5): 32 lowercase hexadecimal digits and a newline. */
+  MACHINE_ID_DIGITS = 32,
+  FILE_BYTES = 4096,
+  HTTPS_PORT = 443,
 };
 
 static void fail(const char *msg, int line) {
@@ -271,6 +278,62 @@ static int run_mapped(void) {
   return 0;
 }
 
+/* getservbyname and getservbyport read /etc/services; getaddrinfo maps a service name with it. */
+static int run_services(void) {
+  struct servent *entry = getservbyname("ssh", "tcp");
+  CHECK(entry != NULL);
+  printf("ssh/tcp: %d\n", ntohs(entry->s_port));
+  entry = getservbyname("domain", "udp");
+  CHECK(entry != NULL);
+  printf("domain/udp: %d\n", ntohs(entry->s_port));
+  entry = getservbyport(htons(HTTPS_PORT), "tcp");
+  CHECK(entry != NULL);
+  printf("%d/tcp: %s\n", HTTPS_PORT, entry->s_name);
+  printf("nosuch/tcp: %s\n", getservbyname("nosuch", "tcp") ? "found" : "none");
+  lookup("http service", "192.0.2.1", "http", AF_INET, SOCK_STREAM, 0);
+  return 0;
+}
+
+/* The whole of `path`, NUL-terminated, or NULL with errno set. */
+static char *read_file(const char *path) {
+  static char text[FILE_BYTES];
+  int fd = open(path, O_RDONLY);
+  if (fd < 0) return NULL;
+  ssize_t total = 0;
+  for (;;) {
+    ssize_t n = read(fd, text + total, sizeof text - 1 - total);
+    CHECK(n >= 0);
+    if (n == 0) break;
+    total += n;
+  }
+  CHECK(close(fd) == 0);
+  text[total] = 0;
+  return text;
+}
+
+/* resolv.conf names the forwarder; /etc/machine-id is unchanged; /etc itself stays absent. */
+static int run_files(void) {
+  const char *resolv = read_file("/etc/resolv.conf");
+  CHECK(resolv != NULL);
+  CHECK(strncmp(resolv, "nameserver 127.0.0.1\n", strlen("nameserver 127.0.0.1\n")) == 0);
+  printf("resolv.conf: %.*s\n", (int)(strchr(resolv, '\n') - resolv), resolv);
+  const char *id = read_file("/etc/machine-id");
+  CHECK(id != NULL);
+  CHECK(strlen(id) == MACHINE_ID_DIGITS + 1 && id[MACHINE_ID_DIGITS] == '\n');
+  CHECK(strspn(id, "0123456789abcdef") == MACHINE_ID_DIGITS);
+  puts("machine-id: 32 lowercase hex digits");
+  struct stat st;
+  CHECK(stat("/etc/hosts", &st) == 0);
+  printf("hosts: regular %d, mode %o\n", S_ISREG(st.st_mode) ? 1 : 0, st.st_mode & 0777);
+  errno = 0;
+  CHECK(open("/etc/hosts", O_WRONLY) < 0);
+  printf("write hosts: %s\n", errno == EACCES ? "EACCES" : "other");
+  errno = 0;
+  CHECK(stat("/etc", &st) < 0);
+  printf("stat /etc: %s\n", errno == ENOENT ? "ENOENT" : "other");
+  return 0;
+}
+
 int main(int argc, char **argv) {
   const char *mode = argc >= 2 ? argv[1] : "";
   if (argc == 2 && strcmp(mode, "lookup") == 0)
@@ -281,8 +344,16 @@ int main(int argc, char **argv) {
     return run_trunc();
   if (argc == 2 && strcmp(mode, "mapped") == 0)
     return run_mapped();
+  if (argc == 2 && strcmp(mode, "services") == 0)
+    return run_services();
+  if (argc == 2 && strcmp(mode, "files") == 0)
+    return run_files();
   if (argc == 3 && strcmp(mode, "name") == 0) {
     lookup(argv[2], argv[2], NULL, AF_INET, SOCK_STREAM, 0);
+    return 0;
+  }
+  if (argc == 3 && strcmp(mode, "both") == 0) {
+    lookup(argv[2], argv[2], NULL, AF_UNSPEC, SOCK_STREAM, 0);
     return 0;
   }
   if (argc == 3 && strcmp(mode, "announce") == 0) {
@@ -295,6 +366,9 @@ int main(int argc, char **argv) {
     host_row(argv[2]);
     return 0;
   }
-  fprintf(stderr, "usage: %s lookup|big|trunc|mapped|name NAME|announce NAME|host NAME\n", argv[0]);
+  fprintf(stderr,
+          "usage: %s lookup|big|trunc|mapped|services|files|name NAME|both NAME|announce NAME|"
+          "host NAME\n",
+          argv[0]);
   return 64;
 }

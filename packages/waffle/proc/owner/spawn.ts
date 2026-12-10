@@ -104,7 +104,7 @@ export interface OwnerRoot {
   readonly jobControl: LogicalStopStore;
   /** The filesystem's shared lane and pid counter; the owner issues each child's VFS pid. */
   readonly vfsAllocator: SharedArrayBuffer;
-  /** Optional virtual `/etc/machine-id` configured on the root's filesystem. */
+  /** The root's machine ID, which `/etc/machine-id` serves (core/synthetic-files.ts). */
   readonly machineId?: string;
   /** Whether fatal guest signals wait for the page's synchronous host-revocation acknowledgement. */
   readonly acknowledgeSignals?: boolean;

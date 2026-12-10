@@ -161,8 +161,35 @@ function testCooperativeSocketsWatchesAndHandles(fs: VfsWasiFileSystem, root: nu
     expectedAlias: null,
     machineId: true,
   });
-  assert(typeof midLease !== "number" && midLease.result.kind === "machine-id", "machine-id");
+  assert(
+    typeof midLease !== "number" &&
+      midLease.result.kind === "synthetic-file" &&
+      midLease.result.file === "machine-id",
+    "machine-id",
+  );
   midLease.release();
+
+  // The cooperative path serves the whole /etc table, and machine-id only on a root with an id.
+  const hostsLease = fs.resolveCooperative(root, "etc/hosts", true, {
+    expectedAlias: null,
+    machineId: false,
+  });
+  assert(
+    typeof hostsLease !== "number" &&
+      hostsLease.result.kind === "synthetic-file" &&
+      hostsLease.result.file === "hosts",
+    "hosts",
+  );
+  hostsLease.release();
+  const noIdLease = fs.resolveCooperative(root, "etc/machine-id", true, {
+    expectedAlias: null,
+    machineId: false,
+  });
+  assert(
+    typeof noIdLease === "number" || noIdLease.result.kind !== "synthetic-file",
+    "machine-id without an id",
+  );
+  if (typeof noIdLease !== "number") noIdLease.release();
 
   const aliasLease = fs.resolveCooperative(root, "dev/fd/7", true, {
     expectedAlias: 7,

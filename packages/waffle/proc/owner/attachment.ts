@@ -23,6 +23,17 @@ import { ProcessErrno, ProcessError } from "../types.js";
 import { NodeKinds } from "../../core/node-kinds.js";
 import { SyntheticKind } from "../../core/synthetic-names.js";
 import { ResourceKind } from "./resource-kind.js";
+import type { SyntheticFileName } from "../../core/synthetic-files.js";
+
+/** A worker's transfer token for an open synthetic `/etc` file: the file, the text it serves,
+ * and the description's shared offset. */
+export interface SyntheticFileToken {
+  readonly kind: typeof ResourceKind.SYNTHETIC_FILE;
+  readonly file: SyntheticFileName;
+  readonly text: string;
+  readonly fdflags: number;
+  readonly offset: SharedArrayBuffer;
+}
 
 /**
  * A spawn's descriptors split in two. The request names each one as plain data, so it holds no
@@ -69,8 +80,9 @@ export type WireResource =
       readonly hostTerminalSlave?: boolean;
     }
   | {
-      readonly kind: typeof ResourceKind.MACHINE_ID_FILE;
-      readonly machineId: string;
+      readonly kind: typeof ResourceKind.SYNTHETIC_FILE;
+      readonly file: SyntheticFileName;
+      readonly text: string;
       readonly fdflags: number;
     }
   /** A description with no shared state, such as a terminal or the null device. */
@@ -95,8 +107,9 @@ export type CommittedResource =
     }
   | { readonly kind: typeof ResourceKind.NULL_DEVICE_STAGED; readonly fdflags: number }
   | {
-      readonly kind: typeof ResourceKind.MACHINE_ID_STAGED;
-      readonly machineId: string;
+      readonly kind: typeof ResourceKind.SYNTHETIC_FILE_STAGED;
+      readonly file: SyntheticFileName;
+      readonly text: string;
       readonly fdflags: number;
     }
   | { readonly kind: typeof ResourceKind.PIPE; readonly reservation: PipeReservation }
@@ -110,8 +123,9 @@ export type CommittedResource =
       readonly viaCtty?: boolean;
     }
   | {
-      readonly kind: typeof ResourceKind.MACHINE_ID_FILE;
-      readonly machineId: string;
+      readonly kind: typeof ResourceKind.SYNTHETIC_FILE;
+      readonly file: SyntheticFileName;
+      readonly text: string;
       readonly fdflags: number;
     }
   | { readonly kind: typeof ResourceKind.PLAIN; readonly token: unknown }
@@ -129,7 +143,7 @@ export type AttachmentEntry =
     }
   | { readonly kind: typeof ResourceKind.PIPE; readonly fdflags: SharedArrayBuffer }
   | { readonly kind: typeof ResourceKind.TTY; readonly fdflags: SharedArrayBuffer }
-  | { readonly kind: typeof ResourceKind.MACHINE_ID_FILE; readonly offset: SharedArrayBuffer }
+  | { readonly kind: typeof ResourceKind.SYNTHETIC_FILE; readonly offset: SharedArrayBuffer }
   | { readonly kind: typeof ResourceKind.PLAIN; readonly token: unknown };
 
 export interface SpawnAttachment {
@@ -296,7 +310,7 @@ function isSharedBuiltInKind(kind: unknown): boolean {
     kind === NodeKinds.SOCKET ||
     kind === NodeKinds.PIPE ||
     kind === ResourceKind.TTY ||
-    kind === SyntheticKind.MACHINE_ID_FILE
+    kind === ResourceKind.SYNTHETIC_FILE
   );
 }
 
@@ -425,15 +439,16 @@ function splitToken(token: unknown, allowInlineObject: boolean): SplitToken {
       entry: { kind: ResourceKind.TTY, fdflags: tty.fdflags },
     };
   }
-  if (kind === SyntheticKind.MACHINE_ID_FILE) {
-    const file = token as { machineId: string; fdflags: number; offset: SharedArrayBuffer };
+  if (kind === ResourceKind.SYNTHETIC_FILE) {
+    const synthetic = token as SyntheticFileToken;
     return {
       resource: {
-        kind: SyntheticKind.MACHINE_ID_FILE,
-        machineId: file.machineId,
-        fdflags: file.fdflags,
+        kind: ResourceKind.SYNTHETIC_FILE,
+        file: synthetic.file,
+        text: synthetic.text,
+        fdflags: synthetic.fdflags,
       },
-      entry: { kind: SyntheticKind.MACHINE_ID_FILE, offset: file.offset },
+      entry: { kind: ResourceKind.SYNTHETIC_FILE, offset: synthetic.offset },
     };
   }
   if (isLosslessInlineToken(token, allowInlineObject))
@@ -495,7 +510,7 @@ function isOwnerSynthesized(resource: CommittedResource): boolean {
   return (
     resource.kind === ResourceKind.VFS_STAGED ||
     resource.kind === ResourceKind.NULL_DEVICE_STAGED ||
-    resource.kind === ResourceKind.MACHINE_ID_STAGED
+    resource.kind === ResourceKind.SYNTHETIC_FILE_STAGED
   );
 }
 
@@ -527,13 +542,14 @@ function appendSynthesizedResource(tokens: unknown[], resource: CommittedResourc
     arrayAppend(tokens, { kind: SyntheticKind.NULL_DEVICE, fdflags: resource.fdflags });
     return true;
   }
-  if (resource.kind === ResourceKind.MACHINE_ID_STAGED) {
+  if (resource.kind === ResourceKind.SYNTHETIC_FILE_STAGED) {
     arrayAppend(tokens, {
-      kind: SyntheticKind.MACHINE_ID_FILE,
-      machineId: resource.machineId,
+      kind: ResourceKind.SYNTHETIC_FILE,
+      file: resource.file,
+      text: resource.text,
       fdflags: resource.fdflags,
       offset: allocateSharedControl(8),
-    });
+    } satisfies SyntheticFileToken);
     return true;
   }
   return false;
@@ -586,7 +602,7 @@ export function joinSpawnResources(
             readonly kind:
               | typeof ResourceKind.VFS_STAGED
               | typeof ResourceKind.NULL_DEVICE_STAGED
-              | typeof ResourceKind.MACHINE_ID_STAGED
+              | typeof ResourceKind.SYNTHETIC_FILE_STAGED
               | typeof ResourceKind.DROPPED;
           }
         >,
@@ -615,7 +631,7 @@ function joinResource(
       readonly kind:
         | typeof ResourceKind.VFS_STAGED
         | typeof ResourceKind.NULL_DEVICE_STAGED
-        | typeof ResourceKind.MACHINE_ID_STAGED
+        | typeof ResourceKind.SYNTHETIC_FILE_STAGED
         | typeof ResourceKind.DROPPED;
     }
   >,
@@ -651,14 +667,15 @@ function joinResource(
       ...(ofd ? { ofd } : {}),
     };
   }
-  if (resource.kind === SyntheticKind.MACHINE_ID_FILE) {
-    const file = requireEntry(entry, SyntheticKind.MACHINE_ID_FILE);
+  if (resource.kind === ResourceKind.SYNTHETIC_FILE) {
+    const shared = requireEntry(entry, ResourceKind.SYNTHETIC_FILE);
     return {
-      kind: SyntheticKind.MACHINE_ID_FILE,
-      machineId: resource.machineId,
+      kind: ResourceKind.SYNTHETIC_FILE,
+      file: resource.file,
+      text: resource.text,
       fdflags: resource.fdflags,
-      offset: checkedCell(file.offset, 8, "machine-id offset"),
-    };
+      offset: checkedCell(shared.offset, 8, "synthetic file offset"),
+    } satisfies SyntheticFileToken;
   }
   if (resource.kind === NodeKinds.PIPE) {
     const pipe = requireEntry(entry, ResourceKind.PIPE);

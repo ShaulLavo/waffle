@@ -154,7 +154,7 @@ export interface StageContextRequest {
   readonly heldFds?: boolean;
   /** Initial staged guest-fd table for `/dev/fd/N` and `/dev/std*` open-action resolution. */
   readonly guestFds?: readonly StageGuestFdSpec[];
-  /** Whether the filesystem exposes virtual `/etc/machine-id`. */
+  /** The root has a machine ID, so it serves `/etc/machine-id` (core/synthetic-files.ts). */
   readonly hasMachineId?: boolean;
   /** Whether to reconstruct and return `stagedCwd` (defaults to `true`; omit when unused). */
   readonly includeCwd?: boolean;

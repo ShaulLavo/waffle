@@ -31,9 +31,8 @@ import {
   type WasiState,
 } from "./constants.js";
 import { encodeFilestat, type FilestatRecord, type FilestatWriter } from "./filestat.js";
-import { pathOpen, resolveVirtualMachineId, withPathDir, type PathDir } from "./paths.js";
+import { pathOpen, resolveSyntheticFile, withPathDir, type PathDir } from "./paths.js";
 import { NodeKinds } from "../node-kinds.js";
-import { SyntheticName } from "../synthetic-names.js";
 
 /** Extended filestat flag: the mode word carries the inode's permission bits. */
 const FILESTAT_EXT_MODE = 1;
@@ -71,7 +70,8 @@ function encodeFilestatExt(
 /** The 88-byte extended filestat: Preview 1 record, four u32 words, and u64 blocks. */
 const EXTENDED_FILESTAT: FilestatRecord = { bytes: 88, encode: encodeFilestatExt };
 
-function virtualMachineIdAccessError(amode: number): number {
+/** A synthetic `/etc` file is a read-only regular file: `R_OK` and `F_OK` only. */
+function syntheticFileAccessError(amode: number): number {
   if ((amode & ACCESS_W_OK) !== 0) return EROFS;
   if ((amode & ACCESS_X_OK) !== 0) return EACCES;
   return SUCCESS;
@@ -120,10 +120,10 @@ function accessIn(
   let isDirectory = result.isDirectory === true;
   if (result.errno !== SUCCESS) {
     if (result.errno !== ENOENT) return result.errno;
-    const virtual = resolveVirtualMachineId(state, entry, name, follow, handle);
-    if (typeof virtual === "number") return virtual;
-    if (virtual !== SyntheticName.MACHINE_ID) return ENOENT;
-    const virtualErr = virtualMachineIdAccessError(amode);
+    const file = resolveSyntheticFile(state, entry, name, follow, handle);
+    if (typeof file === "number") return file;
+    if (file === undefined) return ENOENT;
+    const virtualErr = syntheticFileAccessError(amode);
     if (virtualErr !== SUCCESS) return virtualErr;
     isDirectory = false;
   }

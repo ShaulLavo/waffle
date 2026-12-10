@@ -47,7 +47,7 @@ Sockets and files adopt fully: a socket serves I/O through the adopting lane's s
 file through its own kernel handle.
 
 Reaching such an endpoint needs a relay from the realm that holds it, which also replaces the
-legacy spawn route that still exports stream objects. `MACHINE_ID` and `HOST_STREAM` device slots
+legacy spawn route that still exports stream objects. `SYNTHETIC_FILE` and `HOST_STREAM` device slots
 take the same path.
 
 Done when a lane in one Worker can read and write a pipe end, terminal or host stream whose stream

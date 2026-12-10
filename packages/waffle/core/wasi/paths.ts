@@ -1,5 +1,5 @@
 import { type Descriptor } from "../descriptors.js";
-import { createMachineIdFile, createNullDevice } from "../devices.js";
+import { createNullDevice, createSyntheticFile } from "../devices.js";
 import { descriptorFlagError, FDFLAG_NONBLOCK } from "../fd-flags.js";
 import {
   openInode,
@@ -64,7 +64,12 @@ import {
 } from "./constants.js";
 import { NodeKinds } from "../node-kinds.js";
 import { OpenAccess } from "../open-access.js";
-import { SyntheticName } from "../synthetic-names.js";
+import { SyntheticKind, SyntheticName } from "../synthetic-names.js";
+import {
+  SyntheticDirectory,
+  syntheticFileText,
+  type SyntheticFileName,
+} from "../synthetic-files.js";
 
 /** Resolve a WASI directory descriptor, mapping reserved `WASI_AT_FDCWD` to the root preopen's
  * rights paired with the filesystem's kernel cwd handle (preserving preopen attenuation). */
@@ -105,14 +110,14 @@ export function withPathDir(
   return state.descriptors.withGrantRight(target.entry, right, () => op(target));
 }
 
-export function resolveVirtualMachineId(
+/** The synthetic `/etc` file (core/synthetic-files.ts) a path that found nothing names. */
+export function resolveSyntheticFile(
   state: WasiState,
   entry: Descriptor,
   path: string,
   follow: boolean,
   startHandle?: FileHandle,
-): "machine-id" | number | undefined {
-  if (wasiMachineId(state) === undefined) return undefined;
+): SyntheticFileName | number | undefined {
   const alias = resolveDescriptorPath(
     state.descriptors,
     state.opts.fs,
@@ -120,23 +125,27 @@ export function resolveVirtualMachineId(
     path,
     follow ? "follow" : "nofollow",
     wasiRooted(state),
-    true,
+    wasiMachineId(state) !== undefined,
     startHandle,
   );
   if (typeof alias === "number") return alias;
-  if (alias !== undefined && "virtualFile" in alias) return alias.virtualFile;
+  if (alias !== undefined && "syntheticFile" in alias) return alias.syntheticFile;
   return undefined;
 }
 
-function relativeVirtualMachineId(state: WasiState, handle: FileHandle): string {
-  if (handle === state.literalRoot) return "etc/machine-id";
+/** The synthetic file's path as `realpath` reports it relative to `handle`. */
+function relativeSyntheticPath(
+  state: WasiState,
+  handle: FileHandle,
+  file: SyntheticFileName,
+): string {
+  const fromRoot = `${SyntheticDirectory.NAME}/${file}`;
+  if (handle === state.literalRoot) return fromRoot;
   const fs = state.opts.fs;
-  if (fs.isRootDirectory)
-    return fs.isRootDirectory(handle) ? "etc/machine-id" : SyntheticName.MACHINE_ID;
+  if (fs.isRootDirectory) return fs.isRootDirectory(handle) ? fromRoot : file;
   const rootHandle = fs.preopen("/");
-  if (handle === rootHandle || fs.stat(handle).ino === fs.stat(rootHandle).ino)
-    return "etc/machine-id";
-  return SyntheticName.MACHINE_ID;
+  if (handle === rootHandle || fs.stat(handle).ino === fs.stat(rootHandle).ino) return fromRoot;
+  return file;
 }
 
 const TTY_OPEN_NONBLOCK = 2;
@@ -229,8 +238,9 @@ function openDevice(
   );
 }
 
-function openVirtualMachineId(
+function openSyntheticFile(
   state: WasiState,
+  file: SyntheticFileName,
   fdflags: number,
   base: bigint,
   inheriting: bigint,
@@ -242,11 +252,11 @@ function openVirtualMachineId(
   if (oflags & O_CREAT && oflags & O_EXCL) return EEXIST;
   if (oflags & ~15) return EINVAL;
   if ((oflags & O_TRUNC) !== 0 || (base & RIGHT_FD_WRITE) !== 0n) return EACCES;
-  const id = wasiMachineId(state);
-  if (id === undefined) return ENOENT;
+  const text = syntheticFileText(file, wasiMachineId(state));
+  if (text === undefined) return ENOENT;
   return wasiWriteResult(
     state,
-    state.descriptors.open(createMachineIdFile(id, fdflags), base, inheriting),
+    state.descriptors.open(createSyntheticFile(file, text, fdflags), base, inheriting),
     out >>> 0,
   );
 }
@@ -332,10 +342,12 @@ function realpathIn(
   const rooted = wasiRooted(state);
   let real = state.opts.fs.realpath(handle, path, rooted);
   if (real === ENOENT) {
-    const virtual = resolveVirtualMachineId(state, entry, path, true, handle);
-    if (typeof virtual === "number") return virtual;
-    if (virtual === SyntheticName.MACHINE_ID)
-      real = rooted ? "/etc/machine-id" : relativeVirtualMachineId(state, handle);
+    const file = resolveSyntheticFile(state, entry, path, true, handle);
+    if (typeof file === "number") return file;
+    if (file !== undefined)
+      real = rooted
+        ? `${SyntheticDirectory.PATH}/${file}`
+        : relativeSyntheticPath(state, handle, file);
   }
   if (typeof real === "number") return real;
   const length = pathByteLength(real);
@@ -411,9 +423,9 @@ function permissionsIn(
       : undefined;
   if (typeof resolved === "number" || resolved.node === undefined) {
     if (typeof resolved === "number" && resolved !== ENOENT) return resolved;
-    const virtual = resolveVirtualMachineId(state, entry, path, follow, handle);
-    if (typeof virtual === "number") return virtual;
-    if (virtual !== SyntheticName.MACHINE_ID) return ENOENT;
+    const file = resolveSyntheticFile(state, entry, path, follow, handle);
+    if (typeof file === "number") return file;
+    if (file === undefined) return ENOENT;
     result = permissionsFor("file", 0o444);
   }
   if (!result) return ENOTSUP;
@@ -614,8 +626,7 @@ function openCooperativePath(
     if (result.kind === "alias") return ENOTCAPABLE;
     let resolved: DescriptorPath = { device: SyntheticName.NULL };
     if (result.kind === "inode") resolved = { resolved: result };
-    if (result.kind === SyntheticName.MACHINE_ID)
-      resolved = { virtualFile: SyntheticName.MACHINE_ID };
+    if (result.kind === SyntheticKind.SYNTHETIC_FILE) resolved = { syntheticFile: result.file };
     if (result.kind === "tty-device") {
       resolved = {
         ttyDevice: result.device,
@@ -673,9 +684,17 @@ function openResolvedPath(
         noctty,
       );
     }
-    if ("virtualFile" in alias) {
+    if ("syntheticFile" in alias) {
       if (fdOut + 4 > state.memory.bytes().length) return EFAULT;
-      return openVirtualMachineId(state, fdflags, rightsBase, rightsInheriting, oflags, fdOut);
+      return openSyntheticFile(
+        state,
+        alias.syntheticFile,
+        fdflags,
+        rightsBase,
+        rightsInheriting,
+        oflags,
+        fdOut,
+      );
     }
     if ("device" in alias) {
       if (fdOut + 4 > state.memory.bytes().length) return EFAULT;

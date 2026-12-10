@@ -9,7 +9,7 @@ import {
   type WasiEngineHost,
 } from "./engine-helpers.js";
 import { Errno, VfsErrnoError, isVfsErrnoError } from "./errno.js";
-import { namesVirtualMachineId } from "./machine-id-path.js";
+import { namesSyntheticFile } from "./synthetic-file-path.js";
 import { toPathStat, type VfsOpenFile } from "./ofd.js";
 import {
   ACCESS_READ,
@@ -160,18 +160,19 @@ export async function probeAt(
     readonly caller?: CallerContext;
     readonly cwd?: RetainedDirRef;
     readonly rooted?: boolean;
-    /** The guest serves a virtual `/etc/machine-id`; a missing path naming it is a file. */
-    readonly virtualMachineId?: boolean;
+    /** The root has a machine ID, so it serves `/etc/machine-id` (core/synthetic-files.ts). */
+    readonly hasMachineId?: boolean;
   } = {},
 ): Promise<ProbeAtResult> {
   const statuses = new Uint8Array(paths.length);
   let allCacheable = true;
   let matched = -1;
-  const virtual = wanted === NodeKinds.FILE && options.virtualMachineId === true;
+  // A missing path naming a served synthetic `/etc` file is a file.
+  const synthetic = wanted === NodeKinds.FILE;
   for (let i = 0; i < paths.length; i++) {
     let res = await probeSinglePath(engine, paths[i]!, options);
-    if (virtual && res.status === ProbeStatus.ENOENT)
-      res = await probeVirtual(engine, paths[i]!, res, options);
+    if (synthetic && res.status === ProbeStatus.ENOENT)
+      res = await probeSynthetic(engine, paths[i]!, res, options);
     if (!res.cacheable) allCacheable = false;
     statuses[i] = res.status;
     const isHit =
@@ -185,7 +186,7 @@ export async function probeAt(
   return { index: matched, statuses, cacheable: allCacheable };
 }
 
-async function probeVirtual(
+async function probeSynthetic(
   engine: VfsEngine,
   path: Uint8Array,
   missing: { readonly status: number; readonly cacheable: boolean },
@@ -193,6 +194,7 @@ async function probeVirtual(
     readonly caller?: CallerContext;
     readonly cwd?: RetainedDirRef;
     readonly rooted?: boolean;
+    readonly hasMachineId?: boolean;
   },
 ): Promise<{ readonly status: number; readonly cacheable: boolean }> {
   const scope = {
@@ -200,7 +202,8 @@ async function probeVirtual(
     rooted: options.rooted ?? true,
     ...(options.cwd ? { cwd: options.cwd } : {}),
   };
-  if (!(await namesVirtualMachineId(engine, path, scope))) return missing;
+  if (!(await namesSyntheticFile(engine, path, scope, options.hasMachineId === true)))
+    return missing;
   return { status: ProbeStatus.FILE, cacheable: missing.cacheable };
 }
 

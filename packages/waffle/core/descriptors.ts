@@ -1,4 +1,5 @@
 import type { StreamReceive } from "./sock-flags.js";
+import type { SyntheticFileName } from "./synthetic-files.ts";
 import {
   arrayAppend,
   arraySort,
@@ -56,7 +57,9 @@ export interface Readiness {
 }
 export interface VirtualFileState {
   readonly ino: number;
-  readonly machineId: string;
+  /** The table entry (core/synthetic-files.ts) and the text this description serves. */
+  readonly file: SyntheticFileName;
+  readonly text: string;
   readonly data: Uint8Array;
   offset: number;
 }
@@ -65,8 +68,8 @@ export interface VirtualFileState {
  */
 export interface Stream {
   kind: "pipe" | "terminal" | "device" | "socket";
-  device?: "null" | "machine-id";
-  /** Present on read-only virtual regular files backed by a Stream (such as `/etc/machine-id`). */
+  device?: "null" | "synthetic-file";
+  /** Present on read-only synthetic regular files backed by a Stream (such as `/etc/hosts`). */
   readonly virtualFile?: VirtualFileState;
   /** Supported fdflags share open-description state across duplication and endpoint transfer. */
   fdflags?: number;

@@ -13,7 +13,8 @@ import {
 import { dirname, normalize } from "../../core/path.js";
 import { canonical, splitParentAndLeaf } from "./adapter-helpers.js";
 import { NodeKinds } from "../../core/node-kinds.js";
-import { SyntheticName, stdioFdForName } from "../../core/synthetic-names.js";
+import { SyntheticKind, SyntheticName, stdioFdForName } from "../../core/synthetic-names.js";
+import { servedSyntheticFile, SyntheticDirectory } from "../../core/synthetic-files.js";
 
 const VIRTUAL_DIRECTORIES: readonly string[] = [
   "/dev",
@@ -104,10 +105,9 @@ function checkDirectorySearch(fs: FileSystem, root: FileHandle, entry: WalkEntry
   return typeof result === "number" ? result : 0;
 }
 
-function isVirtualDirectory(prefix: string | undefined, machineId: boolean): boolean {
+function isVirtualDirectory(prefix: string | undefined): boolean {
   if (prefix === undefined) return false;
-  if (VIRTUAL_DIRECTORIES.includes(prefix)) return true;
-  return machineId && prefix === "/etc";
+  return VIRTUAL_DIRECTORIES.includes(prefix) || prefix === SyntheticDirectory.PATH;
 }
 
 function isReservedPrefix(normPath: string): boolean {
@@ -116,8 +116,8 @@ function isReservedPrefix(normPath: string): boolean {
     normPath.startsWith("/dev/") ||
     normPath === "/proc" ||
     normPath.startsWith("/proc/") ||
-    normPath === "/etc" ||
-    normPath.startsWith("/etc/")
+    normPath === SyntheticDirectory.PATH ||
+    normPath.startsWith(`${SyntheticDirectory.PATH}/`)
   );
 }
 
@@ -275,9 +275,7 @@ class CooperativeWalk {
     this.reserved.dev = resolveReservedDir(this.fs, this.rootHandle, ["dev"]);
     this.reserved.devFd = resolveReservedDir(this.fs, this.rootHandle, ["dev", "fd"]);
     this.reserved.procFd = resolveReservedDir(this.fs, this.rootHandle, ["proc", "self", "fd"]);
-    if (this.options.machineId) {
-      this.reserved.etc = resolveReservedDir(this.fs, this.rootHandle, ["etc"]);
-    }
+    this.reserved.etc = resolveReservedDir(this.fs, this.rootHandle, [SyntheticDirectory.NAME]);
     return this.reserved;
   }
 
@@ -294,7 +292,9 @@ class CooperativeWalk {
     if (!part) return undefined;
     const searchErr = checkDirectorySearch(this.fs, this.rootHandle, this.current);
     if (searchErr) return searchErr;
-    if (this.current.syntheticEtc && part !== "." && part !== SyntheticName.MACHINE_ID) return 44;
+    const etcEntry =
+      part === "." || servedSyntheticFile(part, this.options.machineId) !== undefined;
+    if (this.current.syntheticEtc && !etcEntry) return 44;
     if (part === ".") return undefined;
     if (part === "..") return this.up();
     const special = this.matchReserved(part);
@@ -327,7 +327,17 @@ class CooperativeWalk {
   }
 
   private isEtcParent(): boolean {
-    return this.current.prefix === "/etc" || this.matchesIdentity(this.loadReserved().etc);
+    return (
+      this.current.prefix === SyntheticDirectory.PATH ||
+      this.matchesIdentity(this.loadReserved().etc)
+    );
+  }
+
+  /** The synthetic file a missing `part` of `/etc` names, when the root serves it. */
+  private syntheticFile(part: string): CooperativePathLease | number | undefined {
+    const file = servedSyntheticFile(part, this.options.machineId);
+    if (file === undefined || !this.isEtcParent()) return undefined;
+    return this.finishNonAlias({ kind: SyntheticKind.SYNTHETIC_FILE, file });
   }
 
   private finishAlias(logical: number): CooperativePathLease | number {
@@ -340,7 +350,7 @@ class CooperativeWalk {
   }
 
   private finishNonAlias(
-    endpoint: Extract<CooperativePath, { readonly kind: "null" | "machine-id" }>,
+    endpoint: Extract<CooperativePath, { readonly kind: "null" | "synthetic-file" }>,
   ): CooperativePathLease | number {
     if (!this.final() || this.trailing()) return 54;
     if (this.options.expectedAlias !== null) return 76;
@@ -396,9 +406,8 @@ class CooperativeWalk {
   }
 
   private finishFinalMissing(part: string, resolved: ResolvedPath): CooperativePathLease | number {
-    if (this.options.machineId && part === SyntheticName.MACHINE_ID && this.isEtcParent()) {
-      return this.finishNonAlias({ kind: SyntheticName.MACHINE_ID });
-    }
+    const synthetic = this.syntheticFile(part);
+    if (synthetic !== undefined) return synthetic;
     if (this.options.expectedAlias !== null) return 76;
     return retainInode(this.fs, resolved, this.trailing());
   }
@@ -476,15 +485,14 @@ class CooperativeWalk {
     prefix: string | undefined,
     part: string,
   ): CooperativePathLease | number | undefined {
-    if (this.options.machineId && part === SyntheticName.MACHINE_ID && this.isEtcParent()) {
-      return this.finishNonAlias({ kind: SyntheticName.MACHINE_ID });
-    }
-    if (!this.final() && isVirtualDirectory(prefix, this.options.machineId)) {
+    const synthetic = this.syntheticFile(part);
+    if (synthetic !== undefined) return synthetic;
+    if (!this.final() && isVirtualDirectory(prefix)) {
       this.parents.push(this.current);
       this.current = {
         prefix,
         kind: NodeKinds.DIRECTORY,
-        ...(prefix === "/etc" ? { syntheticEtc: true as const } : {}),
+        ...(prefix === SyntheticDirectory.PATH ? { syntheticEtc: true as const } : {}),
       };
       return undefined;
     }
@@ -526,7 +534,7 @@ class CooperativeWalk {
 /**
  * Guarded lookup for `runtime_fs.path_open_cooperative` (see `docs/host-abi.md`).
  * Uses a symlink-verified fast path for ordinary paths and a handle-free component walker
- * for descriptor aliases, `/dev/null`, virtual `/etc/machine-id`, and symlink targets.
+ * for descriptor aliases, `/dev/null`, the synthetic `/etc` files, and symlink targets.
  */
 export function resolveCooperativePath(
   fs: FileSystem,
