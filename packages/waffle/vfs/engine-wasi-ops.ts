@@ -55,16 +55,8 @@ export async function reopenOpenFile(
   host.retainMountRef(mount.id);
   await retainReopenResources(mount, inode, () => host.releaseMountRef(mount.id));
   const file = host.createOfd(mount, inode, options, caller);
-  const wantsWrite = options.access === OpenAccess.WRITE || options.access === OpenAccess.READWRITE;
-  if (!options.truncate || !wantsWrite || inode.kind !== NodeKinds.FILE) return file;
-  try {
-    await file.truncate(0n);
-    return file;
-  } catch (err) {
-    // The failed open never became a descriptor, so the caller's record locks stay.
-    await file.close({ skipPosixRelease: true }).catch(() => {});
-    throw err;
-  }
+  if (!options.truncate || inode.kind !== NodeKinds.FILE) return file;
+  return host.truncateOpened(file, { mount, inode, caller });
 }
 
 /**

@@ -33,6 +33,7 @@ import {
   type DriverAttachment,
   type ExistingTarget,
   type MountNode,
+  type OpenTruncation,
   type ResolvePolicy,
   type RetainedDirRef,
   type UnifiedResolveResult,
@@ -110,7 +111,6 @@ import {
 import { VfsWatchManager } from "./watch.js";
 import { retainWalkedInode, retryVanishedInode, useWalkedInode } from "./walk-retry.js";
 import { NodeKinds } from "../core/node-kinds.js";
-import { OpenAccess } from "../core/open-access.js";
 
 export interface MountDriverOptions {
   readonly at: BytePath;
@@ -1475,7 +1475,20 @@ export class VfsEngine {
       ? await this.runSerializedMutation(() => this.openInner(rawPath, options, policy, assertLive))
       : await retryVanishedInode(() => this.openInner(rawPath, options, policy, assertLive));
     if (!opened.pendingTruncate) return opened.file;
-    const { mount, inode, caller } = opened.pendingTruncate;
+    return this.truncateOpened(opened.file, opened.pendingTruncate, assertLive);
+  }
+
+  /**
+   * Empty the regular file an `O_TRUNC` open reached, whatever its access mode, as Linux's
+   * `do_open` does; the open already checked write permission. A failed truncation closes `file`,
+   * which never became a descriptor, so the caller's record locks stay.
+   */
+  private async truncateOpened(
+    file: VfsOpenFile,
+    target: OpenTruncation,
+    assertLive?: () => Promise<void>,
+  ): Promise<VfsOpenFile> {
+    const { mount, inode, caller } = target;
     try {
       await this.inodeWrites.run(mount.driverRef.fsId, inode.ino, () =>
         this.runSerializedMutation(async () => {
@@ -1497,11 +1510,10 @@ export class VfsEngine {
         }),
       );
     } catch (err) {
-      // The failed open never became a descriptor, so the caller's record locks stay.
-      await opened.file.close({ skipPosixRelease: true }).catch(() => {});
+      await file.close({ skipPosixRelease: true }).catch(() => {});
       throw err;
     }
-    return opened.file;
+    return file;
   }
 
   private async openInner(
@@ -1511,16 +1523,10 @@ export class VfsEngine {
     assertLive?: () => Promise<void>,
   ): Promise<{
     readonly file: VfsOpenFile;
-    readonly pendingTruncate?: {
-      readonly mount: MountNode;
-      readonly inode: InodeRecord;
-      readonly caller: CallerContext;
-    };
+    readonly pendingTruncate?: OpenTruncation;
   }> {
     // Revalidate rooted capability liveness inside the commit turn BEFORE any open or truncate.
     if (assertLive) await assertLive();
-    const wantsWrite =
-      options.access === OpenAccess.WRITE || options.access === OpenAccess.READWRITE;
     const resolved = options.create
       ? await this.resolveOrCreateTarget(rawPath, options, policy, assertLive)
       : {
@@ -1565,7 +1571,7 @@ export class VfsEngine {
     });
     const file = createOpenFileHandle(this.ofdHost(), shared, policy.caller);
     const needsTruncate = Boolean(
-      options.truncate && wantsWrite && target.inode.kind === NodeKinds.FILE && !createdNow,
+      options.truncate && target.inode.kind === NodeKinds.FILE && !createdNow,
     );
     return needsTruncate
       ? {
@@ -1628,6 +1634,7 @@ export class VfsEngine {
         ),
       emitMutation: (ev) => this.emitMutationAndInvalidate(ev),
       runMutation: (fn) => this.runSerializedMutation(fn),
+      truncateOpened: (file, target) => this.truncateOpened(file, target),
       openParentRoot: async (rawPath, caller, cwd, rooted = true) => {
         if (rooted || !cwd) return this.openParentRootForPath(rawPath, caller, cwd);
         const res = await this.resolveParentAndLeaf(rawPath, policyFor(caller, false, cwd, false));
