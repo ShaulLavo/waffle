@@ -14,7 +14,8 @@ export interface PageRun {
 
 /**
  * Bundle `entry`, open it in headless Chromium against this package's files, and return the value
- * the page publishes as `globalThis[resultName]`. The build output and server are removed after.
+ * the page publishes as `globalThis[resultName]`. The browser, server and build output are removed
+ * after, each even when another fails.
  */
 export async function runChromiumPage(entry: string, resultName: string): Promise<PageRun> {
   const dist = resolve(root, ".build", `browser-${resultName}`);
@@ -33,36 +34,35 @@ export async function runChromiumPage(entry: string, resultName: string): Promis
     resolve(dist, "index.html"),
     `<!doctype html><meta charset="utf-8"><script type="module" src="./${script}"></script>`,
   );
-  const server = await serveTestFiles(root);
-  let browser;
-  try {
-    browser = await chromium.launch({ headless: true, args: ["--no-sandbox"] });
-    const page = await browser.newPage();
-    const diagnostics: string[] = [];
-    page.on("console", (message) => diagnostics.push(`console:${message.type()}:${message.text()}`));
-    page.on("pageerror", (error) => diagnostics.push(`pageerror:${error.stack ?? error.message}`));
-    page.on("requestfailed", (request) =>
-      diagnostics.push(`requestfailed:${request.url()}:${request.failure()?.errorText}`),
-    );
-    page.on("response", (response) => {
-      if (response.status() >= 400) diagnostics.push(`http:${response.status()}:${response.url()}`);
-    });
-    await page.goto(`${server.origin}/.build/browser-${resultName}/index.html`);
-    await page.waitForFunction((name) => Reflect.has(globalThis, name), resultName, {
-      timeout: RESULT_TIMEOUT_MS,
-    });
-    const result = await page
-      .evaluate((name) => Reflect.get(globalThis, name), resultName)
-      .catch((error: unknown) => {
-        throw new Error(`${resultName} failed; page diagnostics: ${diagnostics.join("\n")}`, {
-          cause: error,
-        });
+  // Every step of teardown runs even when an earlier one fails, then the failures are rethrown.
+  await using cleanup = new AsyncDisposableStack();
+  cleanup.defer(() => rmSync(dist, { recursive: true, force: true }));
+  const server = cleanup.adopt(await serveTestFiles(root), (served) => served.close());
+  const browser = cleanup.adopt(
+    await chromium.launch({ headless: true, args: ["--no-sandbox"] }),
+    (launched) => launched.close(),
+  );
+  const page = await browser.newPage();
+  const diagnostics: string[] = [];
+  page.on("console", (message) => diagnostics.push(`console:${message.type()}:${message.text()}`));
+  page.on("pageerror", (error) => diagnostics.push(`pageerror:${error.stack ?? error.message}`));
+  page.on("requestfailed", (request) =>
+    diagnostics.push(`requestfailed:${request.url()}:${request.failure()?.errorText}`),
+  );
+  page.on("response", (response) => {
+    if (response.status() >= 400) diagnostics.push(`http:${response.status()}:${response.url()}`);
+  });
+  await page.goto(`${server.origin}/.build/browser-${resultName}/index.html`);
+  await page.waitForFunction((name) => Reflect.has(globalThis, name), resultName, {
+    timeout: RESULT_TIMEOUT_MS,
+  });
+  const result = await page
+    .evaluate((name) => Reflect.get(globalThis, name), resultName)
+    .catch((error: unknown) => {
+      throw new Error(`${resultName} failed; page diagnostics: ${diagnostics.join("\n")}`, {
+        cause: error,
       });
-    const disposed = await page.locator("body").getAttribute("data-disposed");
-    return { result, disposed, diagnostics: diagnostics.slice() };
-  } finally {
-    await browser?.close();
-    await server.close();
-    rmSync(dist, { recursive: true, force: true });
-  }
+    });
+  const disposed = await page.locator("body").getAttribute("data-disposed");
+  return { result, disposed, diagnostics: diagnostics.slice() };
 }

@@ -104,7 +104,10 @@ export const networkCases = [
       "connected: connected datagram",
     ],
   },
-  { mode: "loopback", stdout: ["AF_INET loopback: PING True True", "AF_INET6 loopback: PING True True"] },
+  {
+    mode: "loopback",
+    stdout: ["AF_INET loopback: PING True True", "AF_INET6 loopback: PING True True"],
+  },
   { mode: "tcp", stdout: ["request: GET /hello HTTP/1.1", "response: 200 hi from waffle"] },
 ] as const;
 
