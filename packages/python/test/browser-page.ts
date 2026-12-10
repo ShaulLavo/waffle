@@ -1,10 +1,32 @@
 import { rmSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { chromium } from "playwright";
+import { chromium, firefox, webkit } from "playwright";
 import { serveTestFiles } from "./assets-server.ts";
 
 const root = resolve(import.meta.dirname, "..");
 const RESULT_TIMEOUT_MS = 60_000;
+
+/** The engines the Python browser gates run in. */
+export const browserEngines = { chromium, firefox, webkit } as const;
+export type BrowserEngine = keyof typeof browserEngines;
+
+const launchArgs: Readonly<Record<BrowserEngine, readonly string[]>> = {
+  chromium: ["--no-sandbox"],
+  firefox: [],
+  webkit: [],
+};
+
+function isEngine(name: string): name is BrowserEngine {
+  return Object.hasOwn(browserEngines, name);
+}
+
+/** The engines named on the command line, or all of them. */
+export function requestedEngines(names: readonly string[]): BrowserEngine[] {
+  const unknown = names.filter((name) => !isEngine(name));
+  if (unknown.length) throw new Error(`Unknown browser engine: ${unknown.join(", ")}`);
+  const requested = names.filter(isEngine);
+  return requested.length ? requested : Object.keys(browserEngines).filter(isEngine);
+}
 
 export interface PageRun {
   readonly result: unknown;
@@ -13,12 +35,17 @@ export interface PageRun {
 }
 
 /**
- * Bundle `entry`, open it in headless Chromium against this package's files, and return the value
+ * Bundle `entry`, open it in headless `engine` against this package's files, and return the value
  * the page publishes as `globalThis[resultName]`. The browser, server and build output are removed
  * after, each even when another fails.
  */
-export async function runChromiumPage(entry: string, resultName: string): Promise<PageRun> {
-  const dist = resolve(root, ".build", `browser-${resultName}`);
+export async function runBrowserPage(
+  engine: BrowserEngine,
+  entry: string,
+  resultName: string,
+): Promise<PageRun> {
+  const build = `browser-${resultName}-${engine}`;
+  const dist = resolve(root, ".build", build);
   rmSync(dist, { recursive: true, force: true });
   const built = await Bun.build({
     entrypoints: [resolve(root, "test", entry)],
@@ -39,7 +66,7 @@ export async function runChromiumPage(entry: string, resultName: string): Promis
   cleanup.defer(() => rmSync(dist, { recursive: true, force: true }));
   const server = cleanup.adopt(await serveTestFiles(root), (served) => served.close());
   const browser = cleanup.adopt(
-    await chromium.launch({ headless: true, args: ["--no-sandbox"] }),
+    await browserEngines[engine].launch({ headless: true, args: launchArgs[engine].slice() }),
     (launched) => launched.close(),
   );
   const page = await browser.newPage();
@@ -52,7 +79,7 @@ export async function runChromiumPage(entry: string, resultName: string): Promis
   page.on("response", (response) => {
     if (response.status() >= 400) diagnostics.push(`http:${response.status()}:${response.url()}`);
   });
-  await page.goto(`${server.origin}/.build/browser-${resultName}/index.html`);
+  await page.goto(`${server.origin}/.build/${build}/index.html`);
   await page.waitForFunction((name) => Reflect.has(globalThis, name), resultName, {
     timeout: RESULT_TIMEOUT_MS,
   });

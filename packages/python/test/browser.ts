@@ -1,13 +1,18 @@
+// The package qualification in each browser engine named on the command line, or all three.
+// Needs staged assets (scripts/stage-assets.ts) and `bun run prepare:package`.
 import assert from "node:assert/strict";
-import { runChromiumPage } from "./chromium-page.ts";
+import { requestedEngines, runBrowserPage } from "./browser-page.ts";
 
-const { result, disposed, diagnostics } = await runChromiumPage(
-  "browser-main.ts",
-  "pythonPackageResult",
-);
-const results = result as { results: unknown[]; publicUsage: unknown[] };
-console.log(JSON.stringify({ browser: "chromium", results, diagnostics }));
-assert.equal(results.results.length, 5);
-assert.equal(results.publicUsage.length, 3);
-assert.equal(disposed, "true");
-assert.deepEqual(diagnostics, []);
+for (const engine of requestedEngines(process.argv.slice(2))) {
+  const { result, disposed, diagnostics } = await runBrowserPage(
+    engine,
+    "browser-main.ts",
+    "pythonPackageResult",
+  );
+  const results = result as { results: unknown[]; publicUsage: unknown[] };
+  console.log(JSON.stringify({ browser: engine, results, diagnostics }));
+  assert.equal(results.results.length, 5, engine);
+  assert.equal(results.publicUsage.length, 3, engine);
+  assert.equal(disposed, "true", engine);
+  assert.deepEqual(diagnostics, [], engine);
+}

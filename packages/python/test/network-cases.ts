@@ -1,4 +1,4 @@
-// The socket rows CPython runs under Bun and in Chromium: one script using only the stdlib, the
+// The socket rows CPython runs under Bun and in the browsers: one script using only the stdlib, the
 // output each mode must print, and what the launch's egress record must have been asked. The
 // caller supplies the worlds behind the record: lab DNS zones for `resolve`, and a UDP echo peer
 // at 198.51.100.7:7000 for `datagram`, over host sockets under Bun or in-page transports.
