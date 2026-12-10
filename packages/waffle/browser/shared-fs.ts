@@ -118,7 +118,6 @@ import {
   kernelMounts,
   listFilesOnHost,
   lookupPathOnHost,
-  machineIdFor,
   mkdirpOnHost,
   movePathOnHost,
   normalizeError,
@@ -135,6 +134,7 @@ import {
 } from "../vfs/worker/shared-fs-helpers.js";
 export { FilesystemStartupStopError };
 import { chmodOnHost } from "../vfs/worker/write-file-options.js";
+import { rootMachineId } from "../core/synthetic-files.js";
 
 export type { PathStat, StorageKind } from "../vfs/worker/shared-fs-helpers.js";
 
@@ -410,7 +410,7 @@ export class SharedFilesystem {
     this.releaseAuthorityLane = reservations
       ? (sab) => reservations.release("control", sab)
       : undefined;
-    this.machineId = machineIdFor(options.machineId, storage);
+    this.machineId = rootMachineId(options.machineId, storage !== StorageBackend.MEMORY);
     this.embedderKernel = embedderKernel;
     this.onStateChange = options.onStateChange;
     this.descriptor = getVfsDescriptor(storage);

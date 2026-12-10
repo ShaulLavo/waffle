@@ -2273,8 +2273,9 @@ describe("S1c Round 2 review coverage (exact cwd, long reply rollback, preopen c
       expect(res1[b1.reference]).toEqual({ kind: "null-device-staged", fdflags: 0 });
       expect(res1[b2.reference]).toEqual({ kind: "null-device-staged", fdflags: 0 });
       expect(res1[b5.reference]).toEqual({
-        kind: "machine-id-staged",
-        machineId,
+        kind: "synthetic-file-staged",
+        file: "machine-id",
+        text: `${machineId}\n`,
         fdflags: 0,
       });
 
@@ -2546,6 +2547,132 @@ describe("S1c Round 2 review coverage (exact cwd, long reply rollback, preopen c
         kind: "vfs-staged",
         resource: "file",
       });
+    } finally {
+      await h.dispose();
+    }
+  });
+
+  test("N2-4: staged opens serve the synthetic /etc files on a root without a machine ID, and /dev/fd/N opens an inherited one again", async () => {
+    const hosts = "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n";
+    const resolvConf = "nameserver 127.0.0.1\noptions timeout:5 attempts:2\n";
+    const h = await createExactOwnerHarness({});
+    try {
+      const rootKfd = await h.parentVfs.open("/", { access: "read", directory: true });
+      const spawn = (stageActions: OwnerSpawnRequest["stageActions"]) =>
+        h.submitSpawn({
+          executable: "/bin/child",
+          argv: ["child"],
+          env: {},
+          cwd: "/",
+          job: 20,
+          fds: [],
+          exactDescriptors: true,
+          bindings: [
+            {
+              fd: 3,
+              reference: 0,
+              rightsBase: RIGHTS_ALL,
+              rightsInheriting: RIGHTS_ALL,
+              preopen: "/",
+            },
+            { fd: 4, reference: 1, rightsBase: RIGHT_FD_READ, rightsInheriting: 0n },
+          ],
+          resources: [
+            { kind: "vfs", resource: "directory", kernelFd: rootKfd },
+            { kind: "synthetic-file", file: "hosts", fdflags: 0 },
+          ],
+          stageActions,
+          launchData: false,
+        });
+      const open = (
+        targetFd: number,
+        path: string,
+        access: "read" | "write" = "read",
+        truncate = false,
+      ) => ({
+        kind: "open" as const,
+        targetFd,
+        path,
+        options: { access, ...(truncate ? { truncate } : {}) },
+        cloexec: false,
+        nonBlock: false,
+      });
+
+      const pid = await spawn([open(5, "/etc/resolv.conf"), open(6, "/dev/fd/4")]);
+      expect(pid).toBeGreaterThan(0);
+      const payload = h.payloads.at(-1)!;
+      expect(payload.transport.bindings.map((b) => b.fd)).toEqual([3, 4, 5, 6]);
+      const resources = payload.transport.resources as CommittedResource[];
+      const at = (fd: number) =>
+        resources[payload.transport.bindings.find((b) => b.fd === fd)!.reference];
+      expect(at(4)).toEqual({ kind: "synthetic-file", file: "hosts", text: hosts, fdflags: 0 });
+      expect(at(5)).toEqual({
+        kind: "synthetic-file-staged",
+        file: "resolv.conf",
+        text: resolvConf,
+        fdflags: 0,
+      });
+      // A new open description of the same file, not the inherited one.
+      expect(at(6)).toEqual({
+        kind: "synthetic-file-staged",
+        file: "hosts",
+        text: hosts,
+        fdflags: 0,
+      });
+      expect(payload.transport.bindings.find((b) => b.fd === 5)!.rightsBase & RIGHT_FD_WRITE).toBe(
+        0n,
+      );
+
+      // dup2 of a reopened inherited file shares its description; a second reopen does not.
+      expect(
+        await spawn([
+          open(6, "/dev/fd/4"),
+          { kind: "dup2", oldFd: 6, newFd: 7 },
+          open(8, "/dev/fd/4"),
+        ]),
+      ).toBeGreaterThan(0);
+      const shared = h.payloads.at(-1)!;
+      const refOf = (fd: number) => shared.transport.bindings.find((b) => b.fd === fd)!.reference;
+      expect(refOf(7)).toBe(refOf(6));
+      expect(refOf(8)).not.toBe(refOf(6));
+      expect(refOf(6)).not.toBe(refOf(4));
+      expect(shared.transport.resources[refOf(8)]).toEqual({
+        kind: "synthetic-file-staged",
+        file: "hosts",
+        text: hosts,
+        fdflags: 0,
+      });
+
+      expect(await spawn([open(5, "/etc/resolv.conf", "write")])).toBe(-EACCES);
+      expect(await spawn([open(6, "/dev/fd/4", "write")])).toBe(-EACCES);
+      expect(await spawn([open(6, "/dev/fd/4", "read", true)])).toBe(-EACCES);
+      // A reopened inherited file stays read-only through its own alias.
+      expect(await spawn([open(6, "/dev/fd/4"), open(7, "/dev/fd/6", "read", true)])).toBe(-EACCES);
+      // Without a machine ID the root serves no /etc/machine-id, and nothing else in /etc.
+      expect(await spawn([open(5, "/etc/machine-id")])).toBe(-44);
+      expect(await spawn([open(5, "/etc/passwd")])).toBe(-44);
+      // An inherited synthetic file must name an entry this root serves.
+      const inherit = (file: "hosts" | "machine-id") =>
+        h.submitSpawn({
+          executable: "/bin/child",
+          argv: ["child"],
+          env: {},
+          cwd: "/",
+          job: 20,
+          fds: [],
+          exactDescriptors: true,
+          bindings: [{ fd: 4, reference: 0, rightsBase: RIGHT_FD_READ, rightsInheriting: 0n }],
+          resources: [{ kind: "synthetic-file", file, fdflags: 0 }],
+          launchData: false,
+        });
+      expect(await inherit("hosts")).toBeGreaterThan(0);
+      expect(h.payloads.at(-1)!.transport.resources[0]).toEqual({
+        kind: "synthetic-file",
+        file: "hosts",
+        text: hosts,
+        fdflags: 0,
+      });
+      expect(await inherit("machine-id")).toBe(-28);
     } finally {
       await h.dispose();
     }
@@ -3451,8 +3578,9 @@ describe("S1c Round 3 review coverage (retained-cwd admission, alias rights, raw
         const p = h.payloads.at(-1)!;
         const b5 = p.transport.bindings.find((b) => b.fd === 5)!;
         expect((p.transport.resources as CommittedResource[])[b5.reference]).toEqual({
-          kind: "machine-id-staged",
-          machineId,
+          kind: "synthetic-file-staged",
+          file: "machine-id",
+          text: `${machineId}\n`,
           fdflags: 0,
         });
       }
@@ -3829,6 +3957,7 @@ describe("S1c Round 4 & Round 5 review coverage (ordered alias export, deferred 
         // The codec exports the real kernel fds, so placement only renumbers the guest binding.
         placeHandle: (handle, target) => ({ handle, kernelFd: target, snapshot: undefined }),
         slotOccupied: () => false,
+        listSlots: () => [],
         adoptSlot: () => -8,
         closeSlot: () => false,
         parkHandle: () => 0,

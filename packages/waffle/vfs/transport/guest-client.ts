@@ -28,6 +28,7 @@ import {
 } from "./grant-requirements.js";
 import { Errno, VfsErrnoError, type ErrnoCode } from "../errno.js";
 import {
+  listSharedSlots,
   pinSharedSlot,
   readSharedSlotGeneration,
   readSharedSlotStatus,
@@ -74,6 +75,7 @@ import {
   type IovecCursor,
 } from "./codec.js";
 import {
+  ATTACH_GENERATION_UNSET,
   GRANT_REQUIREMENT_SLOTS,
   DoorbellState,
   ERRNO_OWNER_LOST,
@@ -247,6 +249,15 @@ export class VfsGuestClient {
     return status;
   }
 
+  /**
+   * The fds the context's slot table holds, ascending, read lock-free; empty when the lane is not
+   * admitted. Each still needs a `readSlotStatus` to confirm it.
+   */
+  listSlots(): number[] {
+    if (!this.slotTableCells || !this.isLaneAdmitted()) return [];
+    return listSharedSlots(this.slotTableCells);
+  }
+
   /** Publish a direct-plane hazard-pointer pin for `fd` into this lane's `WORD_PIN_DESC_ID`. */
   pinSlot(
     fd: number,
@@ -288,28 +299,18 @@ export class VfsGuestClient {
   }
 
   /**
-   * The owner is live but has not yet acknowledged this lane's attach, so the lane's slot table
-   * reads nothing; a request it sends waits for the acknowledgement. False once the owner is lost
-   * or a newer attach replaced this one.
-   */
-  awaitingAttach(): boolean {
-    if (atomicsLoad(this.pinCtrl, WORD_OWNER_EPOCH) !== this.ownerEpoch) return false;
-    if (atomicsLoad(this.pinCtrl, WORD_STATE) === LaneState.OWNER_LOST) return false;
-    const attached = atomicsLoad(this.pinCtrl, WORD_ATTACH_GENERATION);
-    const own =
-      this.attachGeneration !== 0
-        ? this.attachGeneration
-        : atomicsLoad(this.pinCtrl, WORD_TARGET_GENERATION);
-    return attached === 0 || compareAttachGeneration(attached, own) < 0;
-  }
-
-  /**
-   * Wait until the owner acknowledges this lane's attach, as the lane's next request would. False
-   * when the owner was lost or a newer attach replaced this one instead.
+   * Wait until the owner acknowledges this lane's attach, as the lane's next request would; at once
+   * when it already has. False when the owner was lost or a newer attach replaced this one instead.
+   * A lane's lock-free slot reads see nothing until then, so a read that came back empty settles
+   * and reads again.
    */
   settleAttachSync(): boolean {
     try {
-      this.waitForAttachSync();
+      // A lane attached without a target generation sends requests at once, which the kernel
+      // serves once attached; its slot reads still see nothing until the kernel acknowledges.
+      if (this.attachGeneration === ATTACH_GENERATION_UNSET)
+        this.waitUntilSync(() => this.acknowledgedAny());
+      else this.waitForAttachSync();
       return true;
     } catch (error) {
       if (error instanceof VfsOwnerLostError) return false;
@@ -1088,11 +1089,16 @@ export class VfsGuestClient {
 
   private waitForAttachSync(control?: SyncWaitControl): void {
     if (this.attachReady) return;
+    this.waitUntilSync(() => this.checkAttachReady(), control);
+  }
+
+  /** Park on this lane's wake word until `ready` holds; the kernel wakes it on every attach. */
+  private waitUntilSync(ready: () => boolean, control?: SyncWaitControl): void {
     const ctrl = this.view.ctrl;
     const park = this.park;
     while (true) {
       const seq = park ? atomicsLoad(park, 0) : atomicsLoad(ctrl, WORD_WAIT_SEQ);
-      if (this.checkAttachReady()) return;
+      if (ready()) return;
       if (control) {
         const unwind = pollActive(control);
         if (unwind) throw unwind.error;
@@ -1146,6 +1152,15 @@ export class VfsGuestClient {
         this.replyWake?.();
       }
     }
+  }
+
+  /** Whether the kernel acknowledged any attach of this lane; throws once the owner is lost. */
+  private acknowledgedAny(): boolean {
+    this.assertOwnerLive();
+    if (atomicsLoad(this.view.ctrl, WORD_STATE) === LaneState.OWNER_LOST) {
+      throw new VfsOwnerLostError();
+    }
+    return atomicsLoad(this.view.ctrl, WORD_ATTACH_GENERATION) !== ATTACH_GENERATION_UNSET;
   }
 
   private checkAttachReady(): boolean {

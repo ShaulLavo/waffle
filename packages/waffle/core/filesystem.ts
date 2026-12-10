@@ -1,7 +1,8 @@
 import { objectFreeze } from "../proc/intrinsics/core.js";
 import { NodeKinds } from "./node-kinds.js";
 import type { SeekWhence } from "./seek-whence.js";
-import { SyntheticName } from "./synthetic-names.js";
+import { SyntheticKind, SyntheticName } from "./synthetic-names.js";
+import { isSyntheticFileName, type SyntheticFileName } from "./synthetic-files.js";
 import { SLOT_CLOSED, type SlotClosed } from "./slot-closed.js";
 export class FilesystemError extends Error {
   constructor(
@@ -138,12 +139,14 @@ export interface ResolvedPath {
 }
 export interface CooperativeResolveOptions {
   readonly expectedAlias: number | null;
+  /** The root has a machine ID, so it serves `/etc/machine-id` (core/synthetic-files.ts). */
   readonly machineId: boolean;
 }
 export type CooperativePath =
   | (ResolvedPath & { readonly kind: "inode" })
   | { readonly kind: "alias"; readonly logical: number }
-  | { readonly kind: "null" | "machine-id" }
+  | { readonly kind: "null" }
+  | { readonly kind: "synthetic-file"; readonly file: SyntheticFileName }
   | {
       readonly kind: "tty-device";
       readonly device: TtyDeviceIdentity;
@@ -181,7 +184,8 @@ export function isCooperativePath(value: unknown): value is CooperativePath {
       result.logical >= 0 &&
       result.logical <= 0xffff_ffff
     );
-  if (result.kind === SyntheticName.NULL || result.kind === SyntheticName.MACHINE_ID) return true;
+  if (result.kind === SyntheticName.NULL) return true;
+  if (result.kind === SyntheticKind.SYNTHETIC_FILE) return isSyntheticFileName(result.file);
   if (result.kind === "tty-device") {
     return (
       isTtyDeviceIdentity(result.device) &&
@@ -351,7 +355,7 @@ export interface FileSystem {
   readonly locks?: FileLockSystem;
   /** Kernel descriptor slot-cache validation and fd control (`dup`/`dup2`/`cloexec`/rights). */
   readonly descriptorControl?: DescriptorControl;
-  /** Stable 32-char lowercase hex machine identifier served via virtual `/etc/machine-id`. */
+  /** Stable 32-char lowercase hex machine identifier served as synthetic `/etc/machine-id`. */
   readonly machineId?: string;
 }
 
@@ -495,6 +499,12 @@ export interface DescriptorControl {
    * the lane's attach; before that, the read first waits for the acknowledgement.
    */
   slotOccupied(fd: number): boolean;
+  /**
+   * The guest-numbered fds the kernel may hold a slot at, ascending, read without a kernel call
+   * once the kernel has acknowledged the lane's attach. A superset: confirm each with
+   * `slotOccupied` or `adoptSlot`.
+   */
+  listSlots(): readonly number[];
   /**
    * Describe kernel slot `fd` and bind it to a fresh owned `FileHandle`, for a descriptor this
    * table never bound. Negative = -WASI errno.

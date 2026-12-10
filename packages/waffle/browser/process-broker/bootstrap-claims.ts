@@ -1,7 +1,7 @@
 import type { PipeEndpointHandle } from "../../proc/pipes.js";
 import type { OutcomeCellTransfer, OutcomeWordTransfer } from "../../proc/outcome.js";
 import type { WorkerProcessTransport } from "../../proc/worker-client.js";
-import { isMachineIdFileTokenRecord } from "../runtime-terminals.js";
+import { isSyntheticFileTokenRecord } from "../runtime-terminals.js";
 import {
   isWorkerPipeDescriptorToken,
   isWorkerTtyDescriptorToken,
@@ -20,7 +20,7 @@ export interface BootstrapCapabilities<Filesystem extends object, Outcome extend
  * The only builder of the runtime-owned capability records a Worker's bootstrap carries. It
  * puts the image's claim (see core/control/bootstrap-claim) on each one: the transport, the
  * filesystem connection and the identity nested in the transport, the pipe registry handle,
- * inherited pipe and pty tokens with their endpoints' registries, machine-ID tokens, the
+ * inherited pipe and pty tokens with their endpoints' registries, synthetic file tokens, the
  * startup stderr endpoint, and the outcome and its diagnostic. User spawn metadata beside
  * them is never copied or changed.
  */
@@ -37,7 +37,7 @@ export function claimBootstrapCapabilities<
   const token = (value: unknown): unknown => {
     if (isWorkerPipeDescriptorToken(value)) return { ...value, endpoint: endpoint(value.endpoint) };
     if (isWorkerTtyDescriptorToken(value)) return stamp(value);
-    if (isMachineIdFileTokenRecord(value)) return stamp(value);
+    if (isSyntheticFileTokenRecord(value)) return stamp(value);
     return value;
   };
   const transport = records.runtimeProcess;

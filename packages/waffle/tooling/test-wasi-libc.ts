@@ -1255,6 +1255,8 @@ async function runHostVerification(): Promise<void> {
           "./tests/sockets-libc.test.ts",
           "./tests/network-egress-libc.test.ts",
           "./tests/network-egress-udp-libc.test.ts",
+          "./tests/dns-libc.test.ts",
+          "./tests/dns-relay-libc.test.ts",
         ],
         { ...process.env, WAFFLE_LIBC_FIXTURES: fixtures, WASI_LIBC_SCRATCH_ROOT: scratch },
       ),
@@ -1343,6 +1345,12 @@ async function runVerificationPhase(): Promise<void> {
           ],
           { ...process.env, WAFFLE_LIBC_FIXTURES: fixtures, WASI_LIBC_SCRATCH_ROOT: scratch },
         ),
+      () =>
+        run(["bun", join(repo, "tests/dns-browser-runner.ts"), "chromium", "firefox", "webkit"], {
+          ...process.env,
+          WAFFLE_LIBC_FIXTURES: fixtures,
+          WASI_LIBC_SCRATCH_ROOT: scratch,
+        }),
       runLibcFixtureBrowserRunner,
     ],
     4,
@@ -1396,6 +1404,7 @@ async function runSetupPhase(): Promise<void> {
       { routeId: "waffle-libc-sockets", wasmPath: join(fixtures, "libc-sockets.wasm") },
       { routeId: "waffle-libc-sockets", wasmPath: join(fixtures, "libc-udp.wasm") },
       { routeId: "waffle-libc-sockets", wasmPath: join(fixtures, "libc-udp-egress.wasm") },
+      { routeId: "waffle-libc-sockets", wasmPath: join(fixtures, "libc-dns.wasm") },
       {
         routeId: "waffle-s1b-signal-dispatch",
         wasmPath: join(fixtures, `${s1bSignalFixture}.wasm`),
@@ -1477,6 +1486,7 @@ async function runMain(): Promise<void> {
     "libc-sockets.wasm",
     "libc-udp.wasm",
     "libc-udp-egress.wasm",
+    "libc-dns.wasm",
     "libc-egress-spawner.wasm",
     "libc-sockets-stock.wasm",
     "libc-sockets-gc-unused.wasm",

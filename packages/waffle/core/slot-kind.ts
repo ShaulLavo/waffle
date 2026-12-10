@@ -16,7 +16,8 @@ export type SlotKindValue = (typeof SlotKind)[keyof typeof SlotKind];
 /** Device kinds of `SlotKind.DEVICE` endpoint slots; the kernel refuses any other. */
 export const DeviceEndpoint = objectFreeze({
   NULL: 1,
-  MACHINE_ID: 2,
+  /** A synthetic `/etc` file (core/synthetic-files.ts). */
+  SYNTHETIC_FILE: 2,
   /** A stream the host serves (stdio callbacks, launch sockets, page outputs). */
   HOST_STREAM: 3,
 } as const);

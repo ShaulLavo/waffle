@@ -193,7 +193,9 @@ localhost-only. See [Browser TCP addresses](browser-network-addresses.md#outboun
 
 Guest programs that use kernel sockets (`runtime_net`) get outbound TCP and UDP from the
 `networkEgress` record their worker launch carries, inherited by spawned, executed and forked
-processes. See [Outbound egress](host-abi.md#outbound-egress).
+processes. See [Outbound egress](host-abi.md#outbound-egress). Their DNS goes to a kernel
+forwarder at `127.0.0.1:53`, which forwards each query to the record's `resolve`; see
+[Name resolution](host-abi.md#name-resolution).
 
 ## Verification
 

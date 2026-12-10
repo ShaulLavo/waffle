@@ -15,7 +15,7 @@ import type { OwnerWireBinding } from "./request-codec.js";
 import type { OwnerSpawnRequest } from "./spawn.js";
 import { NodeKinds } from "../../core/node-kinds.js";
 import { OpenAccess } from "../../core/open-access.js";
-import { SyntheticKind } from "../../core/synthetic-names.js";
+import { isSyntheticFileName } from "../../core/synthetic-files.js";
 import { StageActionKind } from "../../vfs/kernel/stage-action-kind.js";
 import { TtyRole } from "../tty/table.js";
 import { ResourceKind } from "./resource-kind.js";
@@ -107,6 +107,15 @@ function checkedTtyResource(
   };
 }
 
+/** A synthetic `/etc` file travels as its table entry; the owner regenerates its text. */
+function checkedSyntheticFile(
+  resource: Extract<WireResource, { readonly kind: typeof ResourceKind.SYNTHETIC_FILE }>,
+): WireResource {
+  const { file, fdflags } = resource;
+  if (!isSyntheticFileName(file) || !Number.isInteger(fdflags)) throw malformed();
+  return { kind: ResourceKind.SYNTHETIC_FILE, file, fdflags };
+}
+
 function checkedResource(value: unknown): WireResource {
   const resource = value as WireResource;
   if (!resource || typeof resource !== "object") throw malformed();
@@ -139,14 +148,8 @@ function checkedResource(value: unknown): WireResource {
       return { kind: NodeKinds.PIPE, ...checkedPipe(resource) };
     case ResourceKind.TTY:
       return checkedTtyResource(resource);
-    case SyntheticKind.MACHINE_ID_FILE:
-      if (typeof resource.machineId !== "string" || !Number.isInteger(resource.fdflags))
-        throw malformed();
-      return {
-        kind: SyntheticKind.MACHINE_ID_FILE,
-        machineId: resource.machineId,
-        fdflags: resource.fdflags,
-      };
+    case ResourceKind.SYNTHETIC_FILE:
+      return checkedSyntheticFile(resource);
     case ResourceKind.PLAIN:
       return { kind: ResourceKind.PLAIN, token: resource.token };
     case ResourceKind.PLAIN_ATTACHED:

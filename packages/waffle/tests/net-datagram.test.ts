@@ -330,7 +330,8 @@ test("datagram sockets share the namespace's endpoint records with TCP", async (
       sockets.push(ep);
     }
     expect(errno).toBe(ENOBUFS);
-    expect(sockets.length).toBe(513);
+    // 512 records; the namespace's reserved DNS port holds one.
+    expect(sockets.length).toBe(512);
     table.onLastRef(sockets[0]!.id);
     expect(udp(table).datagram!.bind(v4("127.0.0.1", 0))).toBe(0);
   });

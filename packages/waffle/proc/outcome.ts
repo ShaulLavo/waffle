@@ -307,14 +307,31 @@ export function markStarted(word: OutcomeWord): boolean {
     const observed = atomicsCompareExchange(cells(word), 0, previous, previous | STARTED);
     if (isInstance(word, OutcomeCell)) word.check();
     if (observed !== previous) continue;
-    if (!hasSelection(word)) return true;
-    // A result selected before this entry committed wins and the image never enters: withdraw
-    // STARTED, so the result publishes as one selected before entry. A failed withdrawal means
-    // a claimant already published it.
-    atomicsCompareExchange(cells(word), 0, previous | STARTED, previous);
-    if (isInstance(word, OutcomeCell)) word.check();
-    publishSelected(word);
+    const arbiter = arbiterOf(word);
+    const selection = arbiter ? arbiterSelection(arbiter) : undefined;
+    if (selection === undefined) return true;
+    withdrawEntry(word, selection);
     return false;
+  }
+}
+/**
+ * A result `selection` made before an entry committed wins, and the image never enters. Publish it
+ * as one selected before entry, in one CAS from the current live word that also clears STARTED,
+ * so start status goes from started to the result and never reads pending in between, and a live
+ * bit a job-control writer changes meanwhile only retries the CAS. An oversized selection's own
+ * claimant publishes it and keeps STARTED: it is never a start failure, so it reads as a result
+ * that followed entry. A claimant that publishes first leaves nothing to do: its result keeps
+ * STARTED, so a start failure reads as exit 126.
+ */
+function withdrawEntry(word: OutcomeWord, selection: number): void {
+  if (selection === OVERSIZED_SELECTION) return;
+  const value = BigIntConstructor(selection);
+  for (;;) {
+    const current = load(word);
+    if ((current & 3n) !== 0n) return;
+    const observed = atomicsCompareExchange(cells(word), 0, current, value);
+    if (isInstance(word, OutcomeCell)) word.check();
+    if (observed === current) return;
   }
 }
 function outcomeTag(kind: ProcessExit["kind"]): bigint {
@@ -395,10 +412,6 @@ function publishTerminal(
     if (observed === previous) return { encoded, published: true };
   }
 }
-function hasSelection(word: OutcomeWord): boolean {
-  const arbiter = arbiterOf(word);
-  return arbiter !== undefined && arbiterSelection(arbiter) !== undefined;
-}
 /** Publish the row's selected result if the arbiter holds one. Returns whether it did or was. */
 function publishSelected(word: OutcomeWord): boolean {
   const arbiter = arbiterOf(word);
@@ -434,7 +447,8 @@ export function selectOutcome(
  * Claim the terminal outcome. On a row with an arbiter, the arbiter's selection decides: the
  * first selection wins in one transition, and any claimant publishes it, so a caller that loses
  * the selection still sees the winner's result and never replaces it. A stale producer can only
- * CAS its captured running sentinel, not a new occupant's. STARTED is sticky, but never itself a
+ * CAS its captured running sentinel, not a new occupant's. STARTED stays set once entry commits,
+ * unless a result selected just before entry withdraws it (`markStarted`), and is never itself a
  * terminal result. onClaim only runs for the claimant that made the selection (or, without an
  * arbiter, published it), so host failures need not await a failed executor.
  */

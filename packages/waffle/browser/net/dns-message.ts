@@ -1,0 +1,267 @@
+// The DNS message facts the kernel forwarder checks (RFC 1035 §4.1, RFC 6891 §6.1): the header,
+// the one question and a query's EDNS payload size, plus the replies it writes itself. Every read
+// stays inside the message, and a compression pointer may only point backwards.
+
+/** Header RCODE values (RFC 1035 §4.1.1). */
+export const DnsRcode = {
+  NoError: 0,
+  FormErr: 1,
+  ServFail: 2,
+  NxDomain: 3,
+  NotImp: 4,
+} as const;
+type DnsRcode = (typeof DnsRcode)[keyof typeof DnsRcode];
+
+/** The only header OPCODE the forwarder serves: a standard query. */
+const OPCODE_QUERY = 0;
+/** QCLASS IN. */
+const CLASS_IN = 1;
+/** The EDNS pseudo-record (RFC 6891). */
+const TYPE_OPT = 41;
+
+const HeaderFlag = {
+  Response: 0x8000,
+  Truncated: 0x0200,
+  RecursionDesired: 0x0100,
+  RecursionAvailable: 0x0080,
+} as const;
+const OPCODE_SHIFT = 11;
+const OPCODE_MASK = 0xf;
+
+/** Byte offsets of the header's 16-bit fields. */
+const Header = {
+  Id: 0,
+  Flags: 2,
+  Questions: 4,
+  Answers: 6,
+  Authorities: 8,
+  Additionals: 10,
+} as const;
+const DNS_HEADER_BYTES = 12;
+/** A reply over UDP to a query without EDNS (RFC 1035 §4.2.1). */
+const DNS_UDP_CLASSIC = 512;
+/** The largest EDNS payload size the forwarder honors, and the one it advertises. */
+export const DNS_UDP_MAX = 4096;
+/** A DNS message's largest size: a TCP message's two-byte length. */
+const DNS_MESSAGE_MAX = 65_535;
+
+/** Label length byte: the top two bits mark a compression pointer. */
+const POINTER = 0xc0;
+const POINTER_OFFSET = 0x3fff;
+const NAME_MAX = 255;
+/** Type, class, TTL and RDLENGTH after a record's owner name. */
+const RECORD_FIXED = 10;
+const RECORD_CLASS = 2;
+const RECORD_RDLENGTH = 8;
+/** Type and class after the question name. */
+const QUESTION_FIXED = 4;
+/** An OPT record with an empty name and no options. */
+const OPT_RECORD_BYTES = 11;
+const ASCII_UPPER_A = 0x41;
+const ASCII_UPPER_Z = 0x5a;
+const ASCII_CASE = 0x20;
+
+/** The question of a message: its bytes as sent and a canonical form for comparisons. */
+export interface DnsQuestion {
+  /** The question section exactly as it appeared, uncompressed in a query. */
+  readonly bytes: Uint8Array;
+  /** Lowercased, uncompressed name, then type and class. */
+  readonly key: string;
+}
+
+/** A query the forwarder serves. */
+export interface DnsQuery {
+  readonly id: number;
+  readonly flags: number;
+  readonly question: DnsQuestion;
+  /** Whether the query carried an OPT record. */
+  readonly edns: boolean;
+  /** The largest reply that may go back over UDP: 512 without EDNS, else the advertised size. */
+  readonly udpLimit: number;
+}
+
+/** What a query reads as: one to serve, an error to answer at once, or nothing to answer. */
+export type QueryReading =
+  | { readonly query: DnsQuery; readonly reply?: undefined }
+  | { readonly query?: undefined; readonly reply: Uint8Array };
+
+const u16 = (bytes: Uint8Array, at: number): number => (bytes[at]! << 8) | bytes[at + 1]!;
+
+function setU16(bytes: Uint8Array, at: number, value: number): void {
+  bytes[at] = value >> 8;
+  bytes[at + 1] = value & 0xff;
+}
+
+const lower = (byte: number): number =>
+  byte >= ASCII_UPPER_A && byte <= ASCII_UPPER_Z ? byte | ASCII_CASE : byte;
+
+/**
+ * Read the name at `start`: its canonical bytes and where the name ends in the message. Only
+ * backward pointers are followed, so the walk always terminates.
+ */
+function readName(
+  bytes: Uint8Array,
+  start: number,
+): { readonly canonical: number[]; readonly end: number } | undefined {
+  const canonical: number[] = [];
+  let at = start;
+  let end: number | undefined;
+  let floor = start;
+  for (;;) {
+    const length = bytes[at];
+    if (length === undefined) return undefined;
+    if ((length & POINTER) === POINTER) {
+      const target = u16(bytes, at) & POINTER_OFFSET;
+      if (at + 1 >= bytes.byteLength || target >= floor) return undefined;
+      end ??= at + 2;
+      at = floor = target;
+      continue;
+    }
+    if (length & POINTER) return undefined;
+    canonical.push(length);
+    if (length === 0) return { canonical, end: end ?? at + 1 };
+    // The label, then at least the root's zero byte, must fit the name's 255 bytes.
+    if (at + 1 + length > bytes.byteLength || canonical.length + length + 1 > NAME_MAX)
+      return undefined;
+    for (let i = at + 1; i <= at + length; i++) canonical.push(lower(bytes[i]!));
+    at += 1 + length;
+  }
+}
+
+/** The question at the header's end and where it stops, if the header names exactly one. */
+function readQuestion(
+  bytes: Uint8Array,
+): { readonly question: DnsQuestion; readonly end: number } | undefined {
+  if (u16(bytes, Header.Questions) !== 1) return undefined;
+  const name = readName(bytes, DNS_HEADER_BYTES);
+  if (!name) return undefined;
+  const end = name.end + QUESTION_FIXED;
+  if (end > bytes.byteLength) return undefined;
+  const key = String.fromCharCode(...name.canonical, ...bytes.subarray(name.end, end));
+  return { question: { bytes: bytes.slice(DNS_HEADER_BYTES, end), key }, end };
+}
+
+/**
+ * The query's EDNS payload size: undefined without OPT, or null when its records do not parse or
+ * it has more than one OPT (RFC 6891 §6.1.1).
+ */
+function readEdnsSize(bytes: Uint8Array, start: number): number | undefined | null {
+  const records =
+    u16(bytes, Header.Answers) + u16(bytes, Header.Authorities) + u16(bytes, Header.Additionals);
+  let size: number | undefined;
+  let at = start;
+  for (let i = 0; i < records; i++) {
+    const name = readName(bytes, at);
+    if (!name || name.end + RECORD_FIXED > bytes.byteLength) return null;
+    const fixed = name.end;
+    const next = fixed + RECORD_FIXED + u16(bytes, fixed + RECORD_RDLENGTH);
+    if (next > bytes.byteLength) return null;
+    if (u16(bytes, fixed) === TYPE_OPT) {
+      if (size !== undefined) return null;
+      size = u16(bytes, fixed + RECORD_CLASS);
+    }
+    at = next;
+  }
+  return size;
+}
+
+function writeHeader(
+  id: number,
+  flags: number,
+  questions: number,
+  additionals: number,
+  length: number,
+): Uint8Array {
+  const bytes = new Uint8Array(length);
+  setU16(bytes, Header.Id, id);
+  setU16(bytes, Header.Flags, flags);
+  setU16(bytes, Header.Questions, questions);
+  setU16(bytes, Header.Additionals, additionals);
+  return bytes;
+}
+
+/** An OPT record advertising the forwarder's own payload size, at `at`. */
+function writeOpt(bytes: Uint8Array, at: number): void {
+  // Empty owner name, then TYPE, CLASS (the payload size), TTL and RDLENGTH.
+  setU16(bytes, at + 1, TYPE_OPT);
+  setU16(bytes, at + 3, DNS_UDP_MAX);
+}
+
+/** Response flags for a reply to a query with `flags`: its opcode and RD, then RA and `rcode`. */
+function replyFlags(flags: number, rcode: DnsRcode): number {
+  const kept = flags & ((OPCODE_MASK << OPCODE_SHIFT) | HeaderFlag.RecursionDesired);
+  return HeaderFlag.Response | kept | HeaderFlag.RecursionAvailable | rcode;
+}
+
+/** A reply that is only a header: for a query whose question could not be read. */
+function headerReply(bytes: Uint8Array, rcode: DnsRcode): Uint8Array {
+  const flags = replyFlags(u16(bytes, Header.Flags), rcode);
+  return writeHeader(u16(bytes, Header.Id), flags, 0, 0, DNS_HEADER_BYTES);
+}
+
+/**
+ * Read a query that arrived over UDP (`udp`) or TCP. A message too short for a header, or one
+ * that is itself a response, gets no reply. One the forwarder does not serve gets FORMERR or
+ * NOTIMP.
+ */
+export function readQuery(bytes: Uint8Array, udp: boolean): QueryReading | undefined {
+  if (bytes.byteLength < DNS_HEADER_BYTES) return undefined;
+  const flags = u16(bytes, Header.Flags);
+  if (flags & HeaderFlag.Response) return undefined;
+  if (((flags >> OPCODE_SHIFT) & OPCODE_MASK) !== OPCODE_QUERY)
+    return { reply: headerReply(bytes, DnsRcode.NotImp) };
+  const read = readQuestion(bytes);
+  if (!read) return { reply: headerReply(bytes, DnsRcode.FormErr) };
+  const size = readEdnsSize(bytes, read.end);
+  if (size === null) return { reply: headerReply(bytes, DnsRcode.FormErr) };
+  const edns = size !== undefined;
+  const udpLimit = edns ? Math.min(Math.max(size, DNS_UDP_CLASSIC), DNS_UDP_MAX) : DNS_UDP_CLASSIC;
+  const id = u16(bytes, Header.Id);
+  const query: DnsQuery = { id, flags, question: read.question, edns, udpLimit };
+  if (udp && bytes.byteLength > udpLimit) return { reply: errorReply(query, DnsRcode.FormErr) };
+  const type = u16(read.question.bytes, read.question.bytes.byteLength - QUESTION_FIXED);
+  const qclass = u16(read.question.bytes, read.question.bytes.byteLength - RECORD_CLASS);
+  if (qclass !== CLASS_IN || type === TYPE_OPT)
+    return { reply: errorReply(query, DnsRcode.NotImp) };
+  return { query };
+}
+
+/** A response's ID and question, if it is a response with exactly one readable question. */
+export function readResponse(
+  bytes: Uint8Array,
+): { readonly id: number; readonly question: DnsQuestion } | undefined {
+  if (bytes.byteLength < DNS_HEADER_BYTES || bytes.byteLength > DNS_MESSAGE_MAX) return undefined;
+  if (!(u16(bytes, Header.Flags) & HeaderFlag.Response)) return undefined;
+  const read = readQuestion(bytes);
+  return read && { id: u16(bytes, Header.Id), question: read.question };
+}
+
+/** A reply with `rcode` that repeats the query's question, and an OPT if the query had one. */
+export function errorReply(query: DnsQuery, rcode: DnsRcode): Uint8Array {
+  return questionReply(query, replyFlags(query.flags, rcode));
+}
+
+function questionReply(query: DnsQuery, flags: number): Uint8Array {
+  const question = query.question.bytes;
+  const opt = query.edns ? OPT_RECORD_BYTES : 0;
+  const length = DNS_HEADER_BYTES + question.byteLength + opt;
+  const bytes = writeHeader(query.id, flags, 1, opt ? 1 : 0, length);
+  bytes.set(question, DNS_HEADER_BYTES);
+  if (opt) writeOpt(bytes, DNS_HEADER_BYTES + question.byteLength);
+  return bytes;
+}
+
+/**
+ * The UDP reply to `query` for a `response` larger than its limit: the header with TC set, the
+ * question and an OPT if the query had one (RFC 2181 §9), so the client retries over TCP.
+ */
+export function truncatedReply(query: DnsQuery, response: Uint8Array): Uint8Array {
+  return questionReply(query, u16(response, Header.Flags) | HeaderFlag.Truncated);
+}
+
+/** A copy of `message` carrying transaction ID `id`. */
+export function withId(message: Uint8Array, id: number): Uint8Array {
+  const copy = message.slice();
+  setU16(copy, Header.Id, id);
+  return copy;
+}

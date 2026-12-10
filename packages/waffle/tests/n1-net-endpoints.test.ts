@@ -222,7 +222,7 @@ test("TCP bind/listen generation reuse, IPV6_V6ONLY, immutable peek snapshot, an
         table.connectTcp(
           v6OnlyClient,
           { domain: 2, address: extMapped, port: 443, scopeId: 0 },
-          spyConnect,
+          { connect: spyConnect },
         ),
       ).toEqual({ kind: "error", errno: ENETUNREACH });
     }
@@ -709,7 +709,7 @@ test("OutboundSocket over OutboundSink: ENETUNREACH without connector, stream I/
       const pending = table.connectTcp(
         ep,
         { domain: 1, address: "93.184.216.34", port: 443 },
-        echoConnect,
+        { connect: echoConnect },
       );
       expect(pending.kind).toBe("pending");
       await waitUntil(() => ep.state === "connected");
@@ -735,7 +735,7 @@ test("OutboundSocket over OutboundSink: ENETUNREACH without connector, stream I/
     const pendingFail = table.connectTcp(
       epFail,
       { domain: 1, address: "93.184.216.34", port: 81 },
-      failConnect,
+      { connect: failConnect },
     );
     expect(pendingFail.kind).toBe("pending");
     await waitUntil(() => epFail.state === "unbound");
@@ -807,7 +807,11 @@ test("bound TCP sockets reserve one port on loopback connect and reject unhonora
       const outClient = mustEndpoint(table.createSocket(NetDomain.INET4, NetType.STREAM, 0));
       expect(table.bindTcp(outClient, { domain: 1, address, port: outPort })).toBe(0);
       expect(
-        table.connectTcp(outClient, { domain: 1, address: "93.184.216.34", port: 443 }, spyConnect),
+        table.connectTcp(
+          outClient,
+          { domain: 1, address: "93.184.216.34", port: 443 },
+          { connect: spyConnect },
+        ),
       ).toEqual({ kind: "error", errno: EADDRNOTAVAIL });
       expect(outClient.state).toBe("bound");
       expect(outClient.localAddr).toEqual({ domain: 1, address, port: outPort });

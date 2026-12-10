@@ -162,15 +162,16 @@ test("the real bootstrap of a retired Worker posts nothing and never runs its gu
   expect(posted).toEqual([]);
 });
 
-test.each(["diagnostic", "machine-id", "filesystem"] as const)(
+test.each(["diagnostic", "synthetic-file", "filesystem"] as const)(
   "the %s decoder refuses its record from the broker's retired bootstrap",
   (kind) => {
     const claim = allocateBootstrapClaim();
     const filesystem = createTestVfsIdentity();
     const transport = createWorkerProcessTransport();
     transport.resources.push({
-      kind: "machine-id-file",
-      machineId: "1".repeat(32),
+      kind: "synthetic-file",
+      file: "machine-id",
+      text: `${"1".repeat(32)}\n`,
       offset: new SharedArrayBuffer(8),
       fdflags: 0,
     });
@@ -190,7 +191,7 @@ test.each(["diagnostic", "machine-id", "filesystem"] as const)(
     const rejectRetired = "retired before it started";
     const use = {
       diagnostic: () => reviveTaggedCells(diagnostic),
-      "machine-id": () => terminal.import(bootstrap.runtimeProcess.resources[0], 1),
+      "synthetic-file": () => terminal.import(bootstrap.runtimeProcess.resources[0], 1),
       filesystem: () => fs.import({ kind: "filesystem", resource: "directory", kernelFd: 4 }, 1),
     };
     expect(use[kind]).toThrow(rejectRetired);

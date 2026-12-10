@@ -2,6 +2,7 @@
 // receive queue; this edge only forwards calls and the first-record and failure events.
 import type { NetworkModule } from "./owner.js";
 import { IpFamily } from "./net-constants.js";
+import type { NetworkEgress } from "./outbound.js";
 import type { PeerAddr } from "./protocol.js";
 import { formatIpv6Bytes, parseIpv4Bytes, parseIpv6Bytes } from "./socket-lane-layout.js";
 
@@ -70,6 +71,16 @@ export interface DatagramReceiver {
   sourceFor(family: IpFamily, port: number): PeerAddr | undefined;
   /** The first record arrived in an empty queue. */
   readable(): void;
+  /**
+   * A kernel service's port takes each datagram itself instead of queueing it, with the sending
+   * socket's binding and the egress record its process held at the send.
+   */
+  serve?(
+    source: PeerAddr,
+    bytes: Uint8Array,
+    binding: DatagramPort,
+    egress: NetworkEgress | undefined,
+  ): void;
 }
 
 /** A queued record's payload length and the source its receiver sees. */
@@ -83,6 +94,7 @@ type Guard = <T>(operation: () => T, failed: T) => T;
 export class DatagramPort {
   private closed = false;
   private failed = false;
+  private readonly closeWatchers = new Set<() => void>();
   constructor(
     private readonly module: NetworkModule,
     private readonly id: number,
@@ -106,12 +118,39 @@ export class DatagramPort {
   /**
    * Queue one datagram of `family` traffic from loopback port `port`, or drop it whole when the
    * receiver is full. Undefined when no socket here accepts it, the case ICMP reports as refused.
+   * `from` and `egress` are the sending socket's binding and its process's record; a kernel
+   * service's port hands the datagram to the service with them.
    */
-  deliver(family: IpFamily, port: number, bytes: Uint8Array): DatagramDelivery | undefined {
+  deliver(
+    family: IpFamily,
+    port: number,
+    bytes: Uint8Array,
+    from?: DatagramPort,
+    egress?: NetworkEgress,
+  ): DatagramDelivery | undefined {
     if (!this.live) return undefined;
     const source = this.receiver.sourceFor(family, port);
     if (!source) return undefined;
-    return this.queue(source, bytes);
+    if (!this.receiver.serve) return this.queue(source, bytes);
+    if (!from) return DatagramDelivery.Dropped;
+    this.receiver.serve(source, bytes, from, egress);
+    return DatagramDelivery.Queued;
+  }
+
+  /** Call `watcher` once when this port closes or fails. Returns the unsubscribe. */
+  watchClose(watcher: () => void): () => void {
+    if (!this.live) {
+      watcher();
+      return () => {};
+    }
+    this.closeWatchers.add(watcher);
+    return () => this.closeWatchers.delete(watcher);
+  }
+
+  private ended(): void {
+    const watchers = Array.from(this.closeWatchers);
+    this.closeWatchers.clear();
+    for (const watcher of watchers) watcher();
   }
 
   /** Queue one datagram from `source` as the receiver sees it, or drop it whole. */
@@ -150,6 +189,7 @@ export class DatagramPort {
   /** Terminal module failure: queued records are lost and the module is never called again. */
   fail(): void {
     this.failed = true;
+    this.ended();
   }
 
   close(): void {
@@ -157,5 +197,6 @@ export class DatagramPort {
     this.closed = true;
     this.release();
     if (!this.failed) this.guard(() => this.module.call("net_udp_close", this.id), 0);
+    this.ended();
   }
 }

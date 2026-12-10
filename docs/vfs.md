@@ -143,10 +143,13 @@ over an in-memory disk, the format IndexedDB and OPFS workspaces use, so `durabi
 publications return receipts. `dispose()` tears the kernel down as `runtime.dispose()` does. The
 runtime and the kernel worker never import this module.
 
-## Virtual `/etc/machine-id`
+## Synthetic `/etc` files
 
-A memory root gets a random machine ID for the runtime's lifetime. Set `filesystem.machineId` to
-choose the value. The file's rules are in [Host ABI](host-abi.md#virtual-etcmachine-id).
+Every root serves read-only `/etc/hosts`, `/etc/resolv.conf` and `/etc/services` without storing
+them, and a physical file at the same path replaces the synthetic one. A memory root also serves
+`/etc/machine-id` with a random machine ID for the runtime's lifetime; set `filesystem.machineId`
+to choose the value, or to serve it from a persistent root. The rules are in
+[Host ABI](host-abi.md#synthetic-etc-files).
 
 See also [Persist the filesystem](guides/persist-the-filesystem.md),
 [Committed filesystem watches](filesystem-watch.md) and [Startup observation](runtime-startup.md).

@@ -30,8 +30,13 @@ export type NetConnect = (
   signal: AbortSignal,
 ) => Promise<NetOutboundStream>;
 
-/** Page-owned DNS exchange: one DNS wire query in, one DNS wire response out. */
-type NetResolve = (query: Uint8Array, signal: AbortSignal) => Promise<Uint8Array>;
+/**
+ * Page-owned DNS exchange: one DNS wire query in, the DNS wire response out, as a DoH
+ * (`application/dns-message`) exchange. The response must answer the query's transaction ID and
+ * question. Honor `signal`: Waffle aborts it at its deadline, when the asking socket closes and
+ * at runtime disposal.
+ */
+export type NetResolve = (query: Uint8Array, signal: AbortSignal) => Promise<Uint8Array>;
 
 /** Numeric destination of one outbound datagram. */
 export interface NetDatagramTarget {
@@ -69,7 +74,7 @@ export interface NetworkEgress {
   readonly connect?: NetConnect;
   /** Outbound UDP egress for datagrams to non-loopback peers. */
   readonly datagram?: NetDatagramEgress;
-  /** DNS exchange. Waffle does not read it yet. */
+  /** DNS exchange for queries the process sends to the kernel forwarder at 127.0.0.1:53. */
   readonly resolve?: NetResolve;
 }
 

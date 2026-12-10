@@ -62,6 +62,7 @@ import type { OwnerWireBinding } from "./request-codec.js";
 import { NodeKinds } from "../../core/node-kinds.js";
 import { OpenAccess } from "../../core/open-access.js";
 import { SyntheticKind } from "../../core/synthetic-names.js";
+import { syntheticFileCode, syntheticFileText } from "../../core/synthetic-files.js";
 import { StageActionKind } from "../../vfs/kernel/stage-action-kind.js";
 import { ResourceKind } from "./resource-kind.js";
 
@@ -392,11 +393,20 @@ function buildInitialGuestFds(
       });
       continue;
     }
+    // The kernel reopens an inherited synthetic file by its table code (`/dev/fd/N`).
+    if (resource?.kind === ResourceKind.SYNTHETIC_FILE) {
+      specs.push({
+        guestFd: binding.fd,
+        flags: StageGuestFdFlag.IS_SYNTHETIC_FILE,
+        ref: syntheticFileCode(resource.file),
+        rightsBase,
+        rightsInheriting,
+      });
+      continue;
+    }
     const pipeMode = pipeModeOf(resource);
     if (pipeMode !== undefined) {
       rightsBase &= pipeMode === PipeDirection.READ ? ~RIGHT_FD_WRITE : ~RIGHT_FD_READ;
-    } else if (resource?.kind === SyntheticKind.MACHINE_ID_FILE) {
-      flags |= StageGuestFdFlag.IS_MACHINE_ID;
     } else if (resource?.kind === ResourceKind.UNTRANSFERABLE) {
       flags |= StageGuestFdFlag.IS_UNTRANSFERABLE;
     }
@@ -768,16 +778,18 @@ function resolveVfsReference(
     ctx.virtualRefByGroup.set(live.virtualGroup, reference);
     return reference;
   }
-  if (live.resource === SyntheticKind.MACHINE_ID) {
-    if (ctx.rootMachineId === undefined) {
-      throw new ProcessError(EIO, "virtual /etc/machine-id opened without root machineId");
+  if (live.resource === SyntheticKind.SYNTHETIC_FILE) {
+    const text = syntheticFileText(live.file, ctx.rootMachineId);
+    if (text === undefined) {
+      throw new ProcessError(EIO, `synthetic /etc/${live.file} opened on a root that lacks it`);
     }
     const existingRef = ctx.virtualRefByGroup.get(live.virtualGroup);
     if (existingRef !== undefined) return existingRef;
     const reference = ctx.resources.length;
     ctx.resources.push({
-      kind: ResourceKind.MACHINE_ID_STAGED,
-      machineId: ctx.rootMachineId,
+      kind: ResourceKind.SYNTHETIC_FILE_STAGED,
+      file: live.file,
+      text,
       fdflags: live.fdflags,
     });
     ctx.virtualRefByGroup.set(live.virtualGroup, reference);
@@ -790,18 +802,6 @@ function resolveVfsReference(
         EIO,
         `staged reopened resource index ${live.sourceIndex} out of range`,
       );
-    }
-    if (original.kind === SyntheticKind.MACHINE_ID_FILE) {
-      const existingRef = ctx.stagedRefByKfd.get(live.fd);
-      if (existingRef !== undefined) return existingRef;
-      const reference = ctx.resources.length;
-      ctx.resources.push({
-        kind: ResourceKind.MACHINE_ID_STAGED,
-        machineId: original.machineId,
-        fdflags: live.fdflags,
-      });
-      ctx.stagedRefByKfd.set(live.fd, reference);
-      return reference;
     }
     return live.sourceIndex;
   }
@@ -850,7 +850,7 @@ function exactSlotRights(
       : kernelRightsToWasiMask(live.rights, live.resource);
   const cap = slot.actionRootCap ?? 0n;
   let base = kernelMask & cap;
-  if (live.resource === SyntheticKind.MACHINE_ID) base &= ~RIGHT_FD_WRITE;
+  if (live.resource === SyntheticKind.SYNTHETIC_FILE) base &= ~RIGHT_FD_WRITE;
   return {
     rightsBase: base,
     rightsInheriting: live.resource === NodeKinds.DIRECTORY ? base : 0n,
@@ -914,9 +914,7 @@ function checkReopenedNonVfs(
         : "untransferable descriptor survived staging",
     );
   }
-  if (original.kind !== SyntheticKind.MACHINE_ID_FILE) {
-    usedOriginalIndices.add(live.sourceIndex);
-  }
+  usedOriginalIndices.add(live.sourceIndex);
 }
 
 /**

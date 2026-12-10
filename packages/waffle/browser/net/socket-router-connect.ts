@@ -84,7 +84,7 @@ async function connectTcp(
   if (isOpCancelled(lane, control)) return restartReply(true);
   const shouldAbort = nonBlock ? undefined : () => isOpCancelled(lane, control);
   const egress = lane.activeContext.egress;
-  const result = services.sockets.connectTcp(endpoint, addr, egress?.connect, shouldAbort);
+  const result = services.sockets.connectTcp(endpoint, addr, egress, shouldAbort);
   if (result.kind === SocketState.Connected) return doneReply(0);
   if (result.kind === SocketCallResult.Error) return doneReply(result.errno);
   if (result.kind !== ConnectOutcome.Pending) return doneReply(EAGAIN);

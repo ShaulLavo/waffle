@@ -227,11 +227,19 @@ export function createVfsDescriptorControl(
     slotOccupied: (fd) => {
       let status = client.readSlotStatus(fd);
       // Before the owner acknowledges the lane's attach its slot table reads nothing: wait for the
-      // acknowledgement, as any request would, and read again.
-      if (status === undefined && client.awaitingAttach() && client.settleAttachSync()) {
+      // acknowledgement, as any request would, and read again. The acknowledgement can land between
+      // the read and the wait, so an empty read always settles rather than first asking whether
+      // the attach is still pending.
+      if (status === undefined && client.settleAttachSync()) {
         status = client.readSlotStatus(fd);
       }
       return status !== undefined && status !== SLOT_CLOSED;
+    },
+    listSlots: () => {
+      // As in `slotOccupied`: the slot table reads nothing until the attach is acknowledged, and
+      // settling returns at once when it already is.
+      client.settleAttachSync();
+      return client.listSlots();
     },
     adoptSlot: (fd) =>
       slotCall((): AdoptedSlot => {

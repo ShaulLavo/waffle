@@ -381,28 +381,45 @@ if the guest later closes or renumbers the `/` preopen.
   in for it. Lookups continuing below a directory descriptor's alias (`/dev/fd/N/name`) use
   that directory and its real parent, within the same 40-link budget.
 
-### Virtual `/etc/machine-id`
+### Synthetic `/etc` files
 
-Waffle serves a stable, read-only virtual `/etc/machine-id` following `machine-id(5)`: 32 lowercase
-hexadecimal characters plus a trailing newline (33 bytes, regular file, mode `0444`).
+Waffle serves these read-only files in `/etc` from one table, without storing them:
 
-- **Source:** Set explicitly via `filesystem.machineId` / `WasiOptions.machineId`. A memory root
-  without one gets a random value for the runtime's lifetime. A persistent root serves the file only
-  when `filesystem.machineId` is set. Every lane the runtime creates carries the same value, so all
-  workers and spawned processes observe it, and the page reads it from
-  `runtime.filesystem.machineId`.
-- **Empty root preserved:** No `/etc` directory or `/etc/machine-id` node is created in the VFS tree.
-  `stat("/etc")` still returns `ENOENT` unless a physical `/etc` exists.
-- **Physical override:** Unlike `/dev/null`, a real file or symlink created at `/etc/machine-id`
-  always takes precedence over the virtual fallback. If a physical `/etc` directory exists without
-  `machine-id`, both `/etc/machine-id` and `openat(etcFd, "machine-id")` serve the virtual file
-  while still enforcing `/etc`'s search permissions.
+| Path               | Served on               | Contents                                                                      |
+| ------------------ | ----------------------- | ----------------------------------------------------------------------------- |
+| `/etc/hosts`       | every root              | `127.0.0.1 localhost` and `::1 localhost ip6-localhost ip6-loopback`          |
+| `/etc/resolv.conf` | every root              | `nameserver 127.0.0.1` and `options timeout:5 attempts:2`                     |
+| `/etc/services`    | every root              | common ports from the IANA service name registry                              |
+| `/etc/machine-id`  | roots with a machine ID | `machine-id(5)`: 32 lowercase hexadecimal characters and a newline (33 bytes) |
+
+- **Machine ID:** Set explicitly via `filesystem.machineId` / `WasiOptions.machineId`. A memory
+  root without one gets a random value for the runtime's lifetime. A persistent root has a
+  machine ID, and so serves `/etc/machine-id`, only when `filesystem.machineId` is set. Every lane
+  the runtime creates carries the same value, so all workers and spawned processes observe it,
+  and the page reads it from `runtime.filesystem.machineId`.
+- **File shape:** Each is a regular file with mode `0444`, one link, zero timestamps, its own
+  inode number outside every backend's range, and the size of its contents.
+- **Empty root preserved:** No `/etc` directory or file node is created in the VFS tree.
+  `stat("/etc")` still returns `ENOENT` unless a physical `/etc` exists. Directory listings never
+  show the synthetic files, including a listing of a physical `/etc`, and with no physical
+  `/etc` any other name in it returns `ENOENT`.
+- **Physical override:** Unlike `/dev/null`, a real file or symlink at one of these paths always
+  takes precedence, as a whole: a physical `/etc/hosts` replaces the synthetic one and nothing is
+  merged. If a physical `/etc` directory exists without the entry, both `/etc/<name>` and
+  `openat(etcFd, "<name>")` serve the synthetic file while still enforcing `/etc`'s search
+  permissions.
 - **WASI & host calls:** `path_open` (read-only), `path_filestat_get`, `path_permissions_get`,
   `path_probe`, `path_realpath`, `fd_fdstat_get`, `fd_filestat_get`, `fd_read`, `fd_pread`,
   `fd_seek`, `fd_tell`, `fd_dup`, `fd_reopen`, and `runtime_proc.fd_kind` (returns `3`, regular
-  file) all support virtual `/etc/machine-id`. Write, truncate (`O_TRUNC`), and `fd_filestat_set_size`
+  file) all support the synthetic files. Write, truncate (`O_TRUNC`), and `fd_filestat_set_size`
   return `EACCES` (2); `O_CREAT | O_EXCL` returns `EEXIST` (20); `O_DIRECTORY` or a trailing slash
   returns `ENOTDIR` (54).
+- **Descriptors:** An open synthetic file is one open description: `dup`, spawn inheritance and
+  descriptor transfer share its offset, while `/dev/fd/N` and `fd_reopen` open the file again at
+  offset 0, including in a spawn's staged actions. A spawn request names an inherited synthetic
+  file by its table entry, and the process owner regenerates the contents from the root, failing
+  with `EINVAL` when the root does not serve that file. A transfer between workers carries the
+  contents, and the receiver refuses contents that no root serves for that file.
 
 The same rules hold on every filesystem backend, since they all resolve through one tree.
 Any other preopen layout, such as `/` mapped to a subdirectory or only non-root preopens,
@@ -427,7 +444,7 @@ result span before lookup. Directory search permissions and the symlink limit ap
 the original components. The filesystem holds the final inode and parent through the open.
 
 An `expected_alias` of `-1` requests an ordinary open. Its result is two little-endian
-`u32` words `[0, fd]`. Ordinary lookup includes `/dev/null` and virtual `/etc/machine-id`.
+`u32` words `[0, fd]`. Ordinary lookup includes `/dev/null` and the synthetic `/etc` files.
 
 An `expected_alias` in `0..0xffffffff` confirms a direct logical alias and returns
 `[1, logical]`. Direct aliases include `dev/stdin`, `dev/stdout`, `dev/stderr`, `dev/fd/N`,
@@ -521,8 +538,8 @@ applies its explicit `cwd` and descriptor bindings.
   access) are enforced; descriptors opened by an `open` action have both `rightsBase` and
   `rightsInheriting` capped by the authorizing root's `rightsInheriting`. Staged `open` actions
   resolve through the same ordinary guest open namespace as `path_open` (`/dev/null`,
-  `/dev/stdin`, `/dev/stdout`, `/dev/stderr`, `/dev/fd/N`, `/proc/self/fd/N`, and virtual
-  `/etc/machine-id`) against the staged descriptor table and root rights cap. Empty pathnames
+  `/dev/stdin`, `/dev/stdout`, `/dev/stderr`, `/dev/fd/N`, `/proc/self/fd/N`, and the synthetic
+  `/etc` files) against the staged descriptor table and root rights cap. Empty pathnames
   in `open` or `chdir` fail with `-ENOENT` at action execution time. Leaving a named preopen
   behind an empty slot `>= 3` returns `-EINVAL`.
 - `searchPath`: optional colon-delimited `PATH` string (rejected on `exec` and rejected with
@@ -885,13 +902,13 @@ already had its only failure condition (a missing memory export) checked.
 A broker-launched Worker claims its bootstrap automatically. Every runtime-owned capability
 record the bootstrap carries holds one claim word for that Worker image: the process
 transport, the filesystem connection and the filesystem identity nested in the transport,
-the pipe registry handle, inherited pipe, TTY, and virtual machine-ID tokens, the startup stderr
+the pipe registry handle, inherited pipe, TTY, and synthetic `/etc` file tokens, the startup stderr
 endpoint, and the serialized outcome and its tagged diagnostic. The broker publishes user
 spawn metadata unchanged. The first use of a capability claims the Worker image. This includes
 constructing `WorkerProcessClient`,
 `workerProcessPipeRegistry`, `installWorkerBindings`, the filesystem client or a
-`FilesystemSection`, importing a descriptor with the filesystem identity or a virtual
-machine-ID token, attaching the pipe registry or a pipe or TTY endpoint (including
+`FilesystemSection`, importing a descriptor with the filesystem identity or a synthetic
+`/etc` file token, attaching the pipe registry or a pipe or TTY endpoint (including
 importing an inherited token), or reviving the diagnostic or outcome (and so `started()` or
 `markStarted()`). A sibling identity derived from a claimed identity carries its claim.
 Custom workers need no extra call. Before the broker releases the peer of a port the
@@ -901,10 +918,16 @@ retired, those calls throw `SRCH` (the filesystem client and `FilesystemSection`
 errno 11), so the Worker can begin no process, terminal, pipe or filesystem section. A
 claimed image keeps the fenced stop.
 
-The sticky entry bit shares the terminal outcome's atomic word. Entry and a
+The entry bit shares the terminal outcome's atomic word. Entry and a
 pre-entry signal or startup failure arbitrate through that same CAS. A false
 `started()`/`markStarted()` result means a terminal result prevented entry: the
-host must not execute guest code. Entry commitment is not a promise that the
+host must not execute guest code. When a result was selected just before entry
+committed, entry withdraws: one CAS publishes that result and clears the entry
+bit, so the start status goes from started to the result and never reads
+pending again. If the selecting claimant publishes first, its result keeps the
+entry bit and reads as one that followed entry; start status still never reads
+pending again. A selected exit code too wide for the selection keeps the entry
+bit, since it is never a startup failure. Entry commitment is not a promise that the
 first guest instruction beats a racing kill. A later host failure cannot become
 START_FAILED after successful entry. `readOutcome` still returns no outcome for a
 started-but-running process, and terminal claiming still chooses exactly one
@@ -1980,7 +2003,7 @@ pathname from `dirfd` in one VFS call. `dirfd` must be an open directory with
 When the underlying filesystem does not implement `access`, `path_access` returns `ENOSYS`.
 Inside VFS, `F_OK` verifies existence and ancestor search permissions, and `R_OK`/`W_OK`/`X_OK`
 check the target inode's mode bits and resolved mount flags (`W_OK` on a read-only mount returns
-`EROFS`). Only when VFS returns `ENOENT` does the adapter check virtual `/etc/machine-id`
+`EROFS`). Only when VFS returns `ENOENT` does the adapter check the synthetic `/etc` files
 (`F_OK`/`R_OK` allowed, `W_OK` returns `EROFS`, `X_OK` returns `EACCES`). On success, `dirfd`'s
 inheriting rights are checked (`RIGHT_FD_READDIR` for directories and `RIGHT_FD_READ` for
 non-directories on `R_OK`, `RIGHT_FD_WRITE` on `W_OK`, returning `EACCES` when absent). Because
@@ -2329,8 +2352,8 @@ a process gets a lane.
 A non-loopback TCP `connect` calls the caller's `connect` and keeps that connection for its
 lifetime: a connected descriptor inherited by another process, or kept after its parent exits,
 still reaches the same peer. An unconnected socket carries no authority; its `connect` uses the
-calling process's record and returns `ENETUNREACH` when that record has no `connect`. Waffle does
-not read `resolve` yet.
+calling process's record and returns `ENETUNREACH` when that record has no `connect`. DNS
+queries use `resolve`; see [Name resolution](#name-resolution).
 
 A UDP send to a non-loopback peer uses the caller's `datagram`. The socket's first external send
 opens one association with `datagram.open(4 | 6, signal)` (the socket's family) and binds the
@@ -2358,6 +2381,56 @@ are `ECONNRESET`). The next external send opens a new association with the calle
 socket owns the association: the last close of its descriptors, the namespace's failure and
 runtime disposal abort an open in flight, close the association, and close one that opens late.
 Waffle reports no ICMP errors for external peers.
+
+### Name resolution
+
+Programs linked with `waffle-sockets.o` carry musl 1.2.6's resolver (`getaddrinfo`,
+`getnameinfo`, `gethostbyname`, `res_query`, `res_send` and the rest of `<netdb.h>` and
+`<resolv.h>`). As on Linux with musl, it reads `/etc/hosts`, then asks the nameservers in
+`/etc/resolv.conf` over UDP, retrying over TCP when a reply is truncated; it does not read
+`/etc/nsswitch.conf`, and it maps service names with `/etc/services`. Waffle synthesizes all three
+files (see [Synthetic `/etc` files](#synthetic-etc-files)): `/etc/resolv.conf` names the forwarder
+below with musl's default `timeout:5` and `attempts:2` written out, and `/etc/hosts` names
+`localhost` for both loopback families. A physical file at one of those paths replaces the
+synthetic one.
+
+The namespace reserves UDP and TCP port 53 when the network starts, so `bind` to port 53 on any
+loopback address, wildcard or family returns `EADDRINUSE`. A kernel DNS forwarder serves
+`127.0.0.1:53` (not `::1`), like Docker's embedded DNS or systemd-resolved's stub listener. It is
+not a listener: it never appears in listener snapshots or previews. It starts serving when the
+runtime serves its first socket lane; before that, a datagram to it is dropped and a connection
+to it closed.
+
+- **Queries.** It serves queries with `QR` clear, opcode `QUERY`, one question and class `IN`.
+  Another opcode, another class or an `OPT` question gets `NOTIMP`; an unreadable question, two
+  `OPT` records or a UDP query over its reply limit gets `FORMERR`. A message shorter than a
+  header, or one with `QR` set, gets no reply.
+- **Authority.** A query goes to the `resolve` of the egress record its sender held at that
+  `sendto` (UDP) or at its `connect` (TCP), never one chosen by source port or by whoever started
+  the forwarder. With no `resolve`, as for a process without one or a ring helper's connection,
+  the reply is `SERVFAIL`; musl then retries and `getaddrinfo` returns `EAI_AGAIN` once its
+  timeout passes.
+- **Exchanges.** `resolve` receives the query under a transaction ID the forwarder picks. Only
+  a response with that ID and the same question (name compared ignoring ASCII case, type and
+  class) is answered; any other response is ignored. Each query is its own exchange, so
+  identical queries in flight are not merged and a late response to an earlier, finished one
+  goes nowhere. No usable response within 2 s, or a rejected `resolve`, gets `SERVFAIL`. The
+  exchange's signal aborts at that deadline, at the last close of the asking UDP socket or the
+  client's full close of the asking TCP connection, and at runtime disposal. A full close also
+  drops the connection's unsent replies; after a write half-close (`shutdown(SHUT_WR)`) the
+  connection still gets its answers, then closes.
+- **Replies.** A reply carries the query's own ID and comes from `127.0.0.1:53`
+  (`::ffff:127.0.0.1` for a dual-stack IPv6 socket). Over UDP a reply may be 512 bytes, or with
+  `OPT` the advertised payload size clamped to 512–4,096; a larger response is sent as its header
+  with `TC` set, its question and, if the query had one, an `OPT` record, so the client retries
+  over TCP. Over TCP each message has a two-byte length; a query may be 4,096 bytes (a longer
+  frame closes the connection) and a reply 65,535.
+- **Bounds.** At most 64 exchanges per runtime wait on `resolve`; another query gets `SERVFAIL`
+  at once. At most 16 TCP connections are open; another is closed at once. A connection reads no
+  further while 4 of its queries are unanswered or unsent, so at most four replies (up to
+  65,537 framed bytes each) wait for a client that does not read. It closes after 10 s in which
+  it neither read a query nor wrote reply bytes, unless an exchange is still pending. The
+  reserved UDP port holds one of the 512 endpoint records.
 
 ## Fork (Phase 1)
 

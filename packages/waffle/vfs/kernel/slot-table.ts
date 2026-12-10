@@ -6,6 +6,7 @@ import { RUNTIME_FD_BASE } from "../../core/fd-numbering.js";
 export const MAX_OPEN_FDS_PER_PROCESS = RUNTIME_FD_BASE;
 import {
   Int32ArrayConstructor,
+  arrayAppend,
   atomicsCompareExchange,
   atomicsExchange,
   atomicsLoad,
@@ -317,6 +318,22 @@ export function readSharedSlotStatus(
     return unpackSlotSnapshot(g1, descId, flags, endpointId, slotIncarnation);
   }
   return undefined;
+}
+
+/**
+ * Every fd whose slot holds a description, ascending. A caller confirms each with
+ * `readSharedSlotStatus`, since a slot can close or open again after this pass. The pass reads only
+ * the description words, without `Atomics`, which costs a spawn several times less: a slot published
+ * before the caller's request synchronized with its writer is visible to a plain read, and one
+ * published while the pass runs may be missed, as an open racing the caller may come after it.
+ */
+export function listSharedSlots(cells: Int32Array): number[] {
+  const fds: number[] = [];
+  const capacity = (typedArrayLength(cells) / SLOT_WORDS) | 0;
+  for (let fd = 0; fd < capacity; fd++) {
+    if (cells[fd * SLOT_WORDS + SLOT_DESC_ID] !== SLOT_WORD_EMPTY) arrayAppend(fds, fd);
+  }
+  return fds;
 }
 
 /** Lock-free seqlock snapshot reader for one slot in a context's shared slot table. */
