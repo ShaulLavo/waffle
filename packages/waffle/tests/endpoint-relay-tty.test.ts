@@ -28,6 +28,10 @@ const EVENTTYPE_FD_READ = 1;
 /** `c_lflag` in the termios bytes, and its `ECHO` bit. */
 const TERMIOS_LFLAG = 12;
 const LFLAG_ECHO = 0x8;
+/** Exec and spawn carry every descriptor, so they take no descriptor argument. */
+const NO_FD = -1;
+const STDIO = [0, 1, 2];
+const PROCESS_OPS = [RelayLaneOp.EXEC, RelayLaneOp.SPAWN];
 const ROWS = 40;
 const COLUMNS = 100;
 
@@ -115,9 +119,17 @@ test(
   "exec and spawn from lane B refuse a relayed terminal with ENOTSUP",
   async () => {
     await withTtyLanes(async ({ b, openPty }) => {
+      // The process's stdio is a host stream another realm serves, which exec and spawn refuse
+      // too. Closing it leaves the terminal as the only endpoint they could refuse.
+      for (const fd of STDIO) {
+        expect(await b.run<{ errno: number }>(RelayLaneOp.CLOSE, fd)).toEqual({ errno: 0 });
+      }
+      for (const op of PROCESS_OPS) {
+        expect(await b.run<ProcessAttempt>(op, NO_FD)).toMatchObject({ errno: 0 });
+      }
       const { slave } = openPty();
       expect(await b.run<FdstatResult>(RelayLaneOp.FDSTAT, slave)).toMatchObject({ errno: 0 });
-      for (const op of [RelayLaneOp.EXEC, RelayLaneOp.SPAWN]) {
+      for (const op of PROCESS_OPS) {
         expect(await b.run<ProcessAttempt>(op, slave)).toEqual({ errno: ENOTSUP, posted: 0 });
       }
     });

@@ -11,7 +11,9 @@ import {
 } from "../../browser/terminal-output.js";
 import { hostOutputWriter } from "../../browser/worker/stdio.js";
 import { createFilesystemDescriptorCodec } from "../../proc/filesystem-codec.js";
+import type { OwnerTtyTransport } from "../../proc/tty/endpoint.js";
 import { installRelayedTerminals } from "../../proc/tty/relayed.js";
+import { createWorkerPipeCodec } from "../../proc/worker-pipes.js";
 import {
   WorkerProcessClient,
   createWorkerProcessTransport,
@@ -71,6 +73,8 @@ const text = new TextDecoder();
 
 let lane: KernelLane | undefined;
 let relay: EndpointRelay | undefined;
+/** Lane B's owner terminal transport, when the process holds terminals. */
+let tty: OwnerTtyTransport | undefined;
 
 function setIovec(target: KernelLane, length: number): DataView {
   const view = new DataView(target.memory.buffer);
@@ -148,7 +152,11 @@ function processClient(target: KernelLane, posted: WorkerProcessMessage[]): Work
   return new WorkerProcessClient({
     transport: createWorkerProcessTransport({ pid: PID, job: 1, cwd: "/" }),
     descriptors: target.wasi.descriptors,
-    codec: createFilesystemDescriptorCodec(target.fs),
+    // A thread's codec exports terminals through its own owner transport, as a launched one does.
+    codec: createWorkerPipeCodec({
+      fallback: createFilesystemDescriptorCodec(target.fs),
+      ...(tty ? { ttyTransport: tty } : {}),
+    }),
     postMessage: (message) => posted.push(message),
     registerRevocation: () => () => {},
     prepareExec: () => ({ data: {} }),
@@ -240,7 +248,10 @@ async function start(data: Start): Promise<void> {
     doorbell() {},
   });
   installRuntimeTerminals(lane.wasi.descriptors, output);
-  if (data.tty) installRelayedTerminals(lane.wasi.descriptors, ownerTtyTransport(data.tty));
+  if (data.tty) {
+    tty = ownerTtyTransport(data.tty);
+    installRelayedTerminals(lane.wasi.descriptors, tty);
+  }
   await lane.fs.installRelayedEndpoints(lane.wasi.descriptors, {
     wake: new Int32Array(data.wake),
     // A stopped job parks here until it continues, as a guest's stop check does.
