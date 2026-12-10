@@ -35,7 +35,7 @@ function holding(id: bigint) {
   const holds = new PipeRingHolds<FakeDescription>({}, hooks.hooks);
   const description = new FakeDescription(id);
   const ring = { pipeId: "pipe", pid: 7, slot: 1, incarnation: 1, directoryWake: true };
-  holds.hold(description, ring, PipeDirection.READ);
+  holds.hold(description, { ring, installer: 1 }, PipeDirection.READ);
   return { holds, hooks, description };
 }
 

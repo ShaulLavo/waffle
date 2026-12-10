@@ -48,8 +48,12 @@ import {
 import { boundEndpointGrant } from "./endpoint-grant.js";
 import { OfdResourceKind } from "./ofd-resource-kind.js";
 import { RUNTIME_FD_BASE, RUNTIME_FD_COUNT, isRuntimeFd } from "../../core/fd-numbering.js";
-import type { PipeRing } from "../../core/filesystem.js";
-import { PipeRingHolds, type PipeRingHooks, type PipeRingRelease } from "./pipe-ring-holds.js";
+import {
+  PipeRingHolds,
+  type PipeRingBinding,
+  type PipeRingHooks,
+  type PipeRingRelease,
+} from "./pipe-ring-holds.js";
 export {
   FD_RIGHT_IOCTL,
   FD_RIGHT_LOCK,
@@ -959,11 +963,11 @@ export class ProcessFdTable {
    * Hold `ring` for the lane that installed pipe end `ofd`, when this table holds rings: the
    * process's last slot of the end then decides when the ring reference goes.
    */
-  private holdRing(ofd: CanonicalOfd, ring: PipeRing | undefined): void {
+  private holdRing(ofd: CanonicalOfd, binding: PipeRingBinding | undefined): void {
     const resource = ofd.resource;
-    if (ring === undefined || resource.kind !== OfdResourceKind.PIPE_END) return;
+    if (binding === undefined || resource.kind !== OfdResourceKind.PIPE_END) return;
     if (!this.rings?.accepting || !this._slotTable) return;
-    this.rings.hold(ofd, ring, resource.direction);
+    this.rings.hold(ofd, binding, resource.direction);
   }
 
   /**
@@ -987,11 +991,11 @@ export class ProcessFdTable {
     fd: number,
     incarnation: number,
     right: bigint,
-  ): { readonly ofd: CanonicalOfd; readonly ring: PipeRing } | undefined {
+  ): ({ readonly ofd: CanonicalOfd } & PipeRingBinding) | undefined {
     this.requireWasiRight(fd, incarnation, right);
     const ofd = this.require(fd).ofd;
-    const ring = this.rings?.ring(ofd);
-    return ring === undefined ? undefined : { ofd, ring };
+    const binding = this.rings?.ring(ofd);
+    return binding === undefined ? undefined : { ofd, ...binding };
   }
 
   /**
@@ -1286,7 +1290,7 @@ export class ProcessFdTable {
   describe(fd: number, expectedIncarnation?: number): SlotDescription {
     const entry = this.requireGrant(fd, undefined, expectedIncarnation);
     const meta = slotMetaForResource(entry.ofd.resource);
-    const ring = this.rings?.ring(entry.ofd);
+    const ring = this.rings?.ring(entry.ofd)?.ring;
     return {
       fd,
       generation: this.slotGeneration(fd),
