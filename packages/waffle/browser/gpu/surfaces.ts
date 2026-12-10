@@ -4,6 +4,7 @@ import type { SurfaceTarget } from "./replay.js";
 import type { CompletionOwner } from "./completions.js";
 import type { ServiceSurface } from "../display/service-protocol.js";
 import { GPU_SURFACE_LIMIT, GpuCallError, GpuResourceError, type Handle } from "./protocol.js";
+import { EINVAL } from "../../core/control/errno.js";
 
 const SurfaceAttachmentKind = objectFreeze({
   PENDING: "pending",
@@ -456,5 +457,8 @@ function presentErrors(
 ): void {
   for (const error of errors)
     if (error)
-      owner?.publish("present-failed", 0, -28, { surface: { ...handle }, message: error.message });
+      owner?.publish("present-failed", 0, -EINVAL, {
+        surface: { ...handle },
+        message: error.message,
+      });
 }

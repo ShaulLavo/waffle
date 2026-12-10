@@ -6,12 +6,11 @@ import {
   NET_POLL_HANGUP,
   NET_POLL_READABLE,
   NET_POLL_WRITABLE,
+  NET_WORD_BYTES,
   wakeSocketWord,
 } from "./socket-lane-layout.js";
 import { withClaim, type AttachedLane, type SocketOpServices } from "./socket-router-lane.js";
 import { doneReply, type ReplySpec } from "./socket-router-helpers.js";
-
-const WAKE_WORD_BYTES = Int32Array.BYTES_PER_ELEMENT;
 
 /** Reply with the socket's readiness mask, and with `watch` keep waking the lane on changes. */
 export function opPollReadiness(
@@ -48,7 +47,7 @@ export function clearPollWatches(lane: AttachedLane): void {
 export function setExternalPollWake(lane: AttachedLane, wake: unknown, byteOffset: number): void {
   if (!(wake instanceof SharedArrayBuffer)) return;
   if (!Number.isInteger(byteOffset) || byteOffset < 0) return;
-  if (byteOffset % WAKE_WORD_BYTES !== 0) return;
-  if (byteOffset + WAKE_WORD_BYTES > wake.byteLength) return;
+  if (byteOffset % NET_WORD_BYTES !== 0) return;
+  if (byteOffset + NET_WORD_BYTES > wake.byteLength) return;
   lane.externalPollWake = new Int32Array(wake, byteOffset, 1);
 }
