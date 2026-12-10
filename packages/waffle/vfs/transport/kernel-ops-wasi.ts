@@ -1,11 +1,12 @@
 import { isDot, isDotDot, parseBytePath } from "../bytes.js";
 import {
+  refuseSlashedNewName,
   validateRenameTrailingSlash,
   type ResolvePolicy,
   type RetainedDirRef,
   type WasiEngineHost,
 } from "../engine-helpers.js";
-import { Errno, VfsErrnoError } from "../errno.js";
+import { Errno, VfsErrnoError, isVfsErrnoError } from "../errno.js";
 import { FD_RIGHT_STAT, type CanonicalOfd } from "../kernel/index.js";
 import {
   accessAt,
@@ -176,6 +177,7 @@ function withParentPair<T>(
   context: number,
   req: Phase2OpRequest,
   fn: (from: ParentAt, to: ParentAt) => Promise<T>,
+  checkFrom?: (from: ParentAt) => Promise<void>,
 ): Promise<T> {
   const [fromPath, toPath] = decodeTwoPaths(req.payload);
   const rooted = (req.flags & RenameFlagBit.ROOTED) !== 0;
@@ -187,10 +189,18 @@ function withParentPair<T>(
     }
     return fn(from, to);
   };
+  // `checkFrom` answers before the second name's parent opens.
+  const runFrom = async (
+    from: ParentAt,
+    openTo: (next: (to: ParentAt) => Promise<T>) => Promise<T>,
+  ): Promise<T> => {
+    await checkFrom?.(from);
+    return openTo((to) => runPair(from, to));
+  };
   if (fromDirFd < 0 && toDirFd < 0) {
     return host.processTable.withCwdRef(context, (cwd) =>
       withOpenParentRoot(host, req, fromPath, cwd, rooted, (from) =>
-        withOpenParentRoot(host, req, toPath, cwd, rooted, (to) => runPair(from, to)),
+        runFrom(from, (next) => withOpenParentRoot(host, req, toPath, cwd, rooted, next)),
       ),
     );
   }
@@ -199,7 +209,8 @@ function withParentPair<T>(
     context,
     req,
     fromPath,
-    (from) => withParentAt(host, context, req, toPath, (to) => runPair(from, to), toDirFd, rooted),
+    (from) =>
+      runFrom(from, (next) => withParentAt(host, context, req, toPath, next, toDirFd, rooted)),
     fromDirFd,
     rooted,
   );
@@ -435,13 +446,45 @@ async function handleLinkAt(
   context: number,
   req: Phase2OpRequest,
 ): Promise<void> {
-  await withParentPair(host, context, req, async (from, to) => {
-    if (from.trailingSlash || to.trailingSlash) {
-      throw new VfsErrnoError(Errno.ENOTDIR, "Link path cannot end with slash");
-    }
-    await to.parentRoot.linkFrom(from.parentRoot, from.leaf, to.leaf);
-  });
+  await withParentPair(
+    host,
+    context,
+    req,
+    async (from, to) => {
+      if (to.trailingSlash) await refuseSlashedNewName(to);
+      if (from.trailingSlash) await refuseDirectoryLink(to);
+      await to.parentRoot.linkFrom(from.parentRoot, from.leaf, to.leaf);
+    },
+    lookUpLinkSource,
+  );
   host.finishOk(0n, 0);
+}
+
+/**
+ * As Linux's `do_linkat`, the source is looked up before the new name: a missing one is ENOENT,
+ * and one ending in '/' follows a final symlink and must be a directory.
+ */
+async function lookUpLinkSource(from: ParentAt): Promise<void> {
+  const stat = await from.parentRoot.stat(from.leaf, { follow: from.trailingSlash });
+  if (from.trailingSlash && stat.kind !== NodeKinds.DIRECTORY) {
+    throw new VfsErrnoError(Errno.ENOTDIR, "Trailing slash requires a directory");
+  }
+}
+
+/**
+ * A source ending in '/' named a directory, which has no hard links. As on Linux, an existing new
+ * name is EEXIST before the link is refused EPERM.
+ */
+async function refuseDirectoryLink(to: ParentAt): Promise<never> {
+  const exists = await to.parentRoot.stat(to.leaf, { follow: false }).then(
+    () => true,
+    (error: unknown) => {
+      if (isVfsErrnoError(error) && error.errno === Errno.ENOENT) return false;
+      throw error;
+    },
+  );
+  if (exists) throw new VfsErrnoError(Errno.EEXIST, "File exists");
+  throw new VfsErrnoError(Errno.EPERM, "Hard links to directories are not allowed");
 }
 
 async function handleSymlinkAt(
@@ -451,9 +494,7 @@ async function handleSymlinkAt(
 ): Promise<void> {
   const [target, linkPath] = decodeTwoPaths(req.payload);
   await withParentAt(host, context, req, linkPath, async (parent) => {
-    if (parent.trailingSlash) {
-      throw new VfsErrnoError(Errno.ENOTDIR, "Symlink path cannot end with slash");
-    }
+    if (parent.trailingSlash) await refuseSlashedNewName(parent);
     await parent.parentRoot.symlink(target, parent.leaf);
   });
   host.finishOk(0n, 0);

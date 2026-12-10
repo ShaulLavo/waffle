@@ -6,7 +6,7 @@ import { DevfsDriver } from "../devfs.js";
 import { DiskfsDriver } from "../diskfs/engine.js";
 import { workspaceDatabaseName } from "../diskfs/workspace-database.js";
 import { VfsEngine } from "../engine.js";
-import { validateRenameTrailingSlash } from "../engine-helpers.js";
+import { refuseSlashedNewName, validateRenameTrailingSlash } from "../engine-helpers.js";
 import { Errno, VfsErrnoError, isVfsErrnoError } from "../errno.js";
 import type { LastRefDrop } from "../kernel/ofd.js";
 import { OfdResourceKind } from "../kernel/ofd-resource-kind.js";
@@ -1394,9 +1394,7 @@ export class VfsKernelWorkerHost {
   private async symlinkPath(target: string, path: string): Promise<void> {
     const parent = await this.engine.openParentRootForPath(encodeBytePath(path), ROOT_CALLER);
     try {
-      if (parent.trailingSlash) {
-        throw new VfsErrnoError(Errno.ENOTDIR, "Symlink path cannot end with slash");
-      }
+      if (parent.trailingSlash) await refuseSlashedNewName(parent);
       await parent.parentRoot.symlink(encodeBytePath(target), parent.leaf);
     } finally {
       await parent.parentRoot.close();

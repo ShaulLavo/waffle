@@ -1,6 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import {
   EEXIST,
+  EISDIR,
   EINVAL,
   ENOENT,
   ENOSYS,
@@ -92,8 +93,9 @@ function reportingTrailingSlash(value: unknown) {
 test("a boolean trailingSlash keeps the create, exclusive-create and refused-open answers", () => {
   const real = createPathOpenHost(seeded());
   expect(real.openRaw(ROOT, "file", { oflags: EXCLUSIVE }).errno).toBe(EEXIST);
-  expect(real.openRaw(ROOT, "file/", { oflags: EXCLUSIVE }).errno).toBe(ENOTDIR);
-  expect(real.openRaw(ROOT, "absent/", { oflags: O_CREAT }).errno).toBe(ENOENT);
+  // O_CREAT with a trailing slash is EISDIR before the last component matters, as on Linux.
+  expect(real.openRaw(ROOT, "file/", { oflags: EXCLUSIVE }).errno).toBe(EISDIR);
+  expect(real.openRaw(ROOT, "absent/", { oflags: O_CREAT }).errno).toBe(EISDIR);
   expect(real.openRaw(ROOT, "absent").errno).toBe(ENOENT);
   const created = seeded();
   expect(createPathOpenHost(created).openRaw(ROOT, "new", { oflags: O_CREAT }).errno).toBe(SUCCESS);
@@ -101,10 +103,10 @@ test("a boolean trailingSlash keeps the create, exclusive-create and refused-ope
   for (const reported of [true, false]) {
     const host = createPathOpenHost(forgingResolve(seeded(), reportingTrailingSlash(reported)));
     expect(host.openRaw(ROOT, "file", { oflags: EXCLUSIVE }).errno).toBe(
-      reported ? ENOTDIR : EEXIST,
+      reported ? EISDIR : EEXIST,
     );
     expect(host.openRaw(ROOT, "absent", { oflags: O_CREAT }).errno).toBe(
-      reported ? ENOENT : SUCCESS,
+      reported ? EISDIR : SUCCESS,
     );
   }
 });
