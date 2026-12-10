@@ -16,6 +16,7 @@ import {
 import { rm } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { tmpdir } from "node:os";
+import { pathToFileURL } from "node:url";
 import {
   assertLockfile,
   assertOnePhysicalRuntime,
@@ -83,6 +84,23 @@ function pack(root: string, archive: string) {
   execFileSync("bun", ["pm", "pack", "--quiet", "--ignore-scripts", "--filename", archive], {
     cwd: root,
   });
+}
+
+function packRuntime(root: string, version: string, gitHead?: string): string {
+  mkdirSync(root, { recursive: true });
+  const manifest = {
+    name: "@waffle-os/runtime",
+    version,
+    waffleHostInterface: 1,
+    type: "module",
+    exports: { ".": "./index.js" },
+    ...(gitHead ? { gitHead } : {}),
+  };
+  writeFileSync(resolve(root, "package.json"), `${JSON.stringify(manifest, null, 2)}\n`);
+  writeFileSync(resolve(root, "index.js"), "export const runtime = true;\n");
+  const archive = resolve(root, `waffle-${version}.tgz`);
+  pack(root, archive);
+  return archive;
 }
 
 function packageManifest(
@@ -894,6 +912,46 @@ describe("program peer rebind", () => {
         runtime: { url: targetRuntimeUrl, sha256: sha256(wrongArchive), tarball: wrongArchive },
       }),
     ).rejects.toThrow(/Runtime URL names 0.0.106, its package is 0.0.105/);
+  }, 60_000);
+
+  test("refuses a target runtime older than the source runtime, and a published one at its version", async () => {
+    scratch = mkdtempSync(resolve(tmpdir(), "waffle-program-rebind-test-"));
+    const fixture = createFixture();
+    for (const version of ["0.0.104", "0.0.105"]) {
+      const archive = packRuntime(resolve(scratch, `published-${version}`), version);
+      await expect(
+        buildRebind({
+          ...fixture.options,
+          out: resolve(fixture.root, `published-${version}-out`),
+          runtime: { url: runtimeReleaseUrl(version), sha256: sha256(archive), tarball: archive },
+        }),
+      ).rejects.toThrow(`target runtime ${version} is not newer than source runtime 0.0.105`);
+    }
+
+    const candidateCommit = "c".repeat(40);
+    const candidate = (version: string) => {
+      const archive = packRuntime(resolve(scratch, `candidate-${version}`), version, candidateCommit);
+      return {
+        url: pathToFileURL(archive).href,
+        sha256: sha256(archive),
+        tarball: archive,
+        candidateSourceCommit: candidateCommit,
+      };
+    };
+    await expect(
+      buildRebind({
+        ...fixture.options,
+        out: resolve(fixture.root, "candidate-older-out"),
+        runtime: candidate("0.0.104"),
+      }),
+    ).rejects.toThrow("target runtime 0.0.104 is not newer than source runtime 0.0.105");
+    const manifest = await buildRebind({
+      ...fixture.options,
+      out: resolve(fixture.root, "candidate-same-out"),
+      runtime: candidate("0.0.105"),
+    });
+    expect(manifest.runtime.version).toBe("0.0.105");
+    expect(manifest.runtime.input).toEqual({ kind: "local-candidate", sourceCommit: candidateCommit });
   }, 60_000);
 
   test("runtime checksum and publication metadata never change program archive bytes", async () => {

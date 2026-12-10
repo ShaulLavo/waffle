@@ -1819,10 +1819,20 @@ layout throws an error that names both versions. There is no negotiation or down
 the same `@waffle-os/runtime` version for the host and every bundled worker. Runtime builds from
 before layout version 2 cannot detect a newer buffer.
 
-Installable Waffle packages also carry a positive safe integer named `waffleHostInterface`.
-The runtime provides the integer, and every family requires one. A family can run only when
-its required integer equals the runtime integer. Missing, malformed, non-positive, non-safe,
-and mismatched values fail before installation or execution.
+Installable Waffle packages also carry a positive safe integer named `waffleHostInterface` in
+their `package.json`. The runtime package provides the integer, and every family requires one. A
+family is released only against a runtime whose integer equals its own. The release, rebind and
+npm publish scripts (`scripts/program-release.ts`, `scripts/program-rebind.ts` and
+`scripts/publish-programs-npm.ts`) refuse missing, malformed, non-positive, non-safe and
+mismatched values, so every published family carries the integer of the runtime it was qualified
+with.
+
+The runtime does not read the integer when it loads a family. A family reaches the runtime through
+the wildcard peer, so a consumer can install any family beside any runtime. At load time the
+runtime checks each guest's imports by name instead: an import it does not provide refuses the
+guest before instantiation with `unsupported import`. An import that keeps its name but changes its
+signature or meaning is not caught at load time; only the release-time integer check guards
+against it. Install families from a release qualified against the runtime you pin.
 
 The integer covers the guest imports and public family modules that a family can observe. This
 includes Preview 1, `runtime_fs`, `runtime_proc`, `runtime_shm`, the filesystem, process, and
@@ -1834,8 +1844,10 @@ Package versions, source commits, URLs, archive hashes, transformer inputs, prod
 and artifact hashes remain integrity evidence. They do not substitute for
 `waffleHostInterface`. A runtime implementation can change without an interface bump when the
 observable contract stays compatible. Increase the integer monotonically when an old family cannot safely run on
-the new contract. A family changes its required integer only when it starts using a newer
-contract. A new export that preserves existing calls does not require a bump. A removed export,
+the new contract. The integer counts breaking changes only. Adding a guest import or module export
+never bumps it, even when a family starts calling the addition; an older runtime refuses that
+guest as an unknown import, or fails to link that module import. A family's required integer
+changes only when it is released or rebound for a runtime with a new integer. A removed export,
 changed signature, or incompatible result, error, readiness, authority, or lifetime rule does
 when a family can depend on it: a guest import any family calls, or a module export a family
 imports. Every family is type-checked against the runtime in this repository
@@ -1847,8 +1859,8 @@ always asked for.
 The family peer `waffle: "*"` controls package-manager placement only. It does not assert any
 compatibility range. Source workspaces keep `devDependencies.waffle = "workspace:*"`; published
 families have only the wildcard peer and never a Waffle dependency or optional dependency.
-Release and consumer tools enforce integer equality and one physical runtime independently of
-that wildcard.
+The release, rebind and publish scripts enforce integer equality and one physical runtime
+independently of that wildcard.
 
 ## Byte pathnames
 
