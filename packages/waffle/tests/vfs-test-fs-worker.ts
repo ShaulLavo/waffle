@@ -68,6 +68,10 @@ type WorkerMsg =
   | {
       readonly type: "ping";
       readonly port: MessagePort;
+    }
+  | {
+      readonly type: "stall";
+      readonly ms: number;
     };
 
 function startInstance(msg: Extract<WorkerMsg, { type: "create-instance" }>): void {
@@ -218,6 +222,11 @@ scope.onmessage = (event: MessageEvent<WorkerMsg>) => {
   if (msg.type === "ping") {
     msg.port.postMessage(null);
     msg.port.close();
+    return;
+  }
+  if (msg.type === "stall") {
+    // Hold this Worker's event loop, so messages posted after this one wait behind it.
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, msg.ms);
     return;
   }
   const existing = instances.get(msg.instanceId);

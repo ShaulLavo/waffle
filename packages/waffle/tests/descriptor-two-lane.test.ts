@@ -62,7 +62,11 @@ import {
 import { guestModule } from "./fixtures/publication-wasm.js";
 import { GateState, OpenGate } from "./fixtures/sibling-open-gate.js";
 import type { CallerContext } from "../vfs/types.js";
-import { connectTestVfsIdentity, createTestVfsIdentity } from "./vfs-test-fs.js";
+import {
+  connectTestVfsIdentity,
+  createTestVfsIdentity,
+  stallTestVfsWorker,
+} from "./vfs-test-fs.js";
 
 // Two lanes of one process share one fs context: one kernel fd table, one shared slot table and
 // one grant per slot. Lane A and lane B are siblings (`createSiblingVfsIdentity`), as two threads
@@ -80,6 +84,8 @@ const WHENCE_SET = 0;
 const WHENCE_CUR = 1;
 const FD_OUT = 1024;
 const PIN_TIMEOUT_MS = 10_000;
+/** How long the kernel Worker holds a sibling's attach back: far longer than B's construction. */
+const ATTACH_STALL_MS = 500;
 const GATE_POLL_MS = 50;
 const utf8 = new TextEncoder();
 
@@ -394,6 +400,30 @@ test("a lane whose attach is pending never places a descriptor over a slot the p
     ).toThrow("descriptor 3 is already open");
     expect(a.wasi.descriptors.get(3)?.preopen).toBe("/");
   });
+});
+
+test("a sibling lane's first adopt waits for a real attach the kernel has not yet acknowledged", () => {
+  const identity = createTestVfsIdentity();
+  const a = createLane(connectTestVfsIdentity(identity));
+  let b: Lane | undefined;
+  try {
+    // The kernel Worker reaches B's attach only after the stall, so B starts unacknowledged and
+    // carries no target generation, as a lane attached without one does.
+    stallTestVfsWorker(ATTACH_STALL_MS);
+    b = createLane(connectTestVfsIdentity(createSiblingVfsIdentity(identity)), { sibling: true });
+    const ctrl = b.fs.client.view.ctrl;
+    expect(Atomics.load(ctrl, WORD_TARGET_GENERATION)).toBe(0);
+    expect(Atomics.load(ctrl, WORD_ATTACH_GENERATION)).toBe(0);
+    expect(b.fs.client.awaitingAttach()).toBe(true);
+    expect(b.wasi.descriptors.get(3)?.preopen).toBe("/");
+    expect(Atomics.load(ctrl, WORD_ATTACH_GENERATION)).not.toBe(0);
+  } finally {
+    try {
+      b?.dispose();
+    } finally {
+      a.dispose();
+    }
+  }
 });
 
 test("a lane awaits its attach only while the owner is live and has not acknowledged it", () => {

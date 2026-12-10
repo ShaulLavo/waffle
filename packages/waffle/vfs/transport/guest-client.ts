@@ -74,6 +74,7 @@ import {
   type IovecCursor,
 } from "./codec.js";
 import {
+  ATTACH_GENERATION_UNSET,
   GRANT_REQUIREMENT_SLOTS,
   DoorbellState,
   ERRNO_OWNER_LOST,
@@ -309,7 +310,11 @@ export class VfsGuestClient {
    */
   settleAttachSync(): boolean {
     try {
-      this.waitForAttachSync();
+      // A lane attached without a target generation sends requests at once, which the kernel
+      // serves once attached; its slot reads still see nothing until the kernel acknowledges.
+      if (this.attachGeneration === ATTACH_GENERATION_UNSET)
+        this.waitUntilSync(() => this.acknowledgedAny());
+      else this.waitForAttachSync();
       return true;
     } catch (error) {
       if (error instanceof VfsOwnerLostError) return false;
@@ -1088,11 +1093,16 @@ export class VfsGuestClient {
 
   private waitForAttachSync(control?: SyncWaitControl): void {
     if (this.attachReady) return;
+    this.waitUntilSync(() => this.checkAttachReady(), control);
+  }
+
+  /** Park on this lane's wake word until `ready` holds; the kernel wakes it on every attach. */
+  private waitUntilSync(ready: () => boolean, control?: SyncWaitControl): void {
     const ctrl = this.view.ctrl;
     const park = this.park;
     while (true) {
       const seq = park ? atomicsLoad(park, 0) : atomicsLoad(ctrl, WORD_WAIT_SEQ);
-      if (this.checkAttachReady()) return;
+      if (ready()) return;
       if (control) {
         const unwind = pollActive(control);
         if (unwind) throw unwind.error;
@@ -1146,6 +1156,15 @@ export class VfsGuestClient {
         this.replyWake?.();
       }
     }
+  }
+
+  /** Whether the kernel acknowledged any attach of this lane; throws once the owner is lost. */
+  private acknowledgedAny(): boolean {
+    this.assertOwnerLive();
+    if (atomicsLoad(this.view.ctrl, WORD_STATE) === LaneState.OWNER_LOST) {
+      throw new VfsOwnerLostError();
+    }
+    return atomicsLoad(this.view.ctrl, WORD_ATTACH_GENERATION) !== ATTACH_GENERATION_UNSET;
   }
 
   private checkAttachReady(): boolean {
