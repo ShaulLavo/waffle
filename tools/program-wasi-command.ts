@@ -30,25 +30,114 @@ export const ENOSYS = 52;
 const ENOTTY = 59;
 const unsupported = () => ENOSYS;
 
+/** The Preview 1 calls a stock host serves the profile's opens and truncates with. */
+export interface StockPreview1 {
+  path_open(
+    fd: number,
+    dirflags: number,
+    path: number,
+    pathLength: number,
+    oflags: number,
+    rightsBase: bigint,
+    rightsInheriting: bigint,
+    fdflags: number,
+    opened: number,
+  ): number;
+  fd_filestat_set_size(fd: number, size: bigint): number;
+  fd_close(fd: number): number;
+}
+
+/** The Preview 1 oflags (`creat`, `directory`, `excl`, `trunc`); the profile's private bits sit above. */
+const PREVIEW1_OFLAGS = 0b1111;
+const LOOKUP_SYMLINK_FOLLOW = 1;
+const RIGHT_FD_WRITE = 0x40n;
+const RIGHT_FD_FILESTAT_SET_SIZE = 0x40_0000n;
+const FD_BYTES = 4;
+
 /**
  * The `runtime_fs` imports of Waffle's libc profile (`waffle-command-cwd.o`) for a stock host,
- * which keeps no modes, owners or umask. Each reports `ENOSYS`, and libc falls back to plain
+ * which keeps no modes, owners or umask. The open and truncate hooks' answers are final, so the
+ * host serves them through its own Preview 1: `path_open_mode` drops the mode and the profile's
+ * private flag bits, and `path_truncate` opens the file for writing and sets its size, as libc
+ * does without the profile. Every other import reports `ENOSYS`, and libc falls back to plain
  * Preview 1: the host's default creation modes, no ownership, and a fixed `022` umask.
  */
-export const stockRuntimeFs = {
-  umask: unsupported,
-  path_open_mode: unsupported,
-  path_create_directory_mode: unsupported,
-  path_mkfifo: unsupported,
-  fd_filestat_ext: unsupported,
-  path_filestat_ext: unsupported,
-  path_access: unsupported,
-  fd_filestat_set_mode: unsupported,
-  path_filestat_set_mode: unsupported,
-  chdir: unsupported,
-  fchdir: unsupported,
-  getcwd: unsupported,
-};
+export function stockRuntimeFs(preview1: () => StockPreview1, memory: () => WebAssembly.Memory) {
+  return {
+    umask: unsupported,
+    path_open_mode: (
+      fd: number,
+      dirflags: number,
+      path: number,
+      pathLength: number,
+      oflags: number,
+      rightsBase: bigint,
+      rightsInheriting: bigint,
+      fdflags: number,
+      _mode: number,
+      opened: number,
+    ) =>
+      preview1().path_open(
+        fd,
+        dirflags,
+        path,
+        pathLength,
+        oflags & PREVIEW1_OFLAGS,
+        rightsBase,
+        rightsInheriting,
+        fdflags,
+        opened,
+      ),
+    path_create_directory_mode: unsupported,
+    path_mkfifo: unsupported,
+    path_truncate: (fd: number, path: number, pathLength: number, size: bigint) =>
+      stockTruncate(preview1(), memory(), fd, path >>> 0, pathLength, size),
+    fd_filestat_ext: unsupported,
+    path_filestat_ext: unsupported,
+    path_access: unsupported,
+    fd_filestat_set_mode: unsupported,
+    path_filestat_set_mode: unsupported,
+    chdir: unsupported,
+    fchdir: unsupported,
+    getcwd: unsupported,
+  };
+}
+
+/**
+ * Truncate by path through Preview 1, which has no such call: open, set the size, close. The
+ * opened descriptor is written over the first bytes of the guest's own path, which Preview 1 has
+ * read by then, and those bytes are put back; the guest is blocked in this call meanwhile.
+ */
+function stockTruncate(
+  preview1: StockPreview1,
+  memory: WebAssembly.Memory,
+  dirfd: number,
+  path: number,
+  pathLength: number,
+  size: bigint,
+): number {
+  if (path + Math.max(pathLength, FD_BYTES) > memory.buffer.byteLength) return EFAULT;
+  const view = new DataView(memory.buffer);
+  const saved = view.getUint32(path, true);
+  const rights = RIGHT_FD_WRITE | RIGHT_FD_FILESTAT_SET_SIZE;
+  const opened = preview1.path_open(
+    dirfd,
+    LOOKUP_SYMLINK_FOLLOW,
+    path,
+    pathLength,
+    0,
+    rights,
+    0n,
+    0,
+    path,
+  );
+  const fd = view.getUint32(path, true);
+  view.setUint32(path, saved, true);
+  if (opened !== 0) return opened;
+  const resized = preview1.fd_filestat_set_size(fd, size);
+  const closed = preview1.fd_close(fd);
+  return resized === 0 ? closed : resized;
+}
 
 /**
  * The `runtime_net` imports of Waffle's sockets object (`waffle-sockets.o`) for a stock host,
@@ -305,10 +394,14 @@ export function runWasiCommand(module: WebAssembly.Module, options: WasiCommandO
     cwd,
     () => dispatchExport,
   );
+  const preview1 = wasi.wasiImport as unknown as StockPreview1;
   const instance = new WebAssembly.Instance(module, {
     ...wasi.getImportObject(),
     runtime_proc: runtimeProc,
-    runtime_fs: stockRuntimeFs,
+    runtime_fs: stockRuntimeFs(() => preview1, () => {
+      if (!memory) throw new Error("WASI command memory is required before runtime_fs");
+      return memory;
+    }),
     runtime_net: stockRuntimeNet,
   });
   if (!(instance.exports.memory instanceof WebAssembly.Memory))

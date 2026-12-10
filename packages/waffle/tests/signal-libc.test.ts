@@ -1,7 +1,11 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { commandProcessImports, stockRuntimeFs } from "../../../tools/program-wasi-command.ts";
+import {
+  commandProcessImports,
+  stockRuntimeFs,
+  type StockPreview1,
+} from "../../../tools/program-wasi-command.ts";
 import { Wasi } from "../core/wasi.js";
 import { createRuntime } from "../runtime.ts";
 import { defineProgramPackage, installPrograms } from "../programs/index.ts";
@@ -416,8 +420,16 @@ test.skipIf(!fixtures)(
         runtime_net: runtimeNet,
       },
     });
-    wasi.extendFilesystem(stockRuntimeFs);
-    const instance = new WebAssembly.Instance(module, wasi.imports(module));
+    let preview1: StockPreview1 | undefined;
+    wasi.extendFilesystem(
+      stockRuntimeFs(
+        () => preview1!,
+        () => bound.memory!,
+      ),
+    );
+    const imports = wasi.imports(module);
+    preview1 = imports.wasi_snapshot_preview1 as unknown as StockPreview1;
+    const instance = new WebAssembly.Instance(module, imports);
     bound.memory = instance.exports.memory as WebAssembly.Memory;
     bound.dispatch = instance.exports.__waffle_signal_dispatch;
     expect(wasi.start(instance)).toBe(0);
@@ -503,7 +515,13 @@ test.skipIf(!fixtures)(
         runtime_net: runtimeNet,
       },
     });
-    wasi.extendFilesystem(stockRuntimeFs);
+    let stockPreview1: StockPreview1 | undefined;
+    wasi.extendFilesystem(
+      stockRuntimeFs(
+        () => stockPreview1!,
+        () => bound.memory!,
+      ),
+    );
     const imports = wasi.imports(module);
     const preview1Base = imports.wasi_snapshot_preview1 as Record<
       string,
@@ -519,6 +537,7 @@ test.skipIf(!fixtures)(
         return preview1Base.fd_close!(fd);
       },
     };
+    stockPreview1 = preview1 as unknown as StockPreview1;
     const instance = new WebAssembly.Instance(module, {
       ...imports,
       wasi_snapshot_preview1: preview1,
