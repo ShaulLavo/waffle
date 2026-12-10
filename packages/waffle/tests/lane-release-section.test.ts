@@ -93,8 +93,8 @@ interface StopShape {
 }
 
 const stopShapes: readonly StopShape[] = [
-  { name: "exec replacement", replacing: true },
-  { name: "process stop", replacing: false },
+  { name: "an exec replacement", replacing: true },
+  { name: "a process stop", replacing: false },
 ];
 
 interface LaunchOptions extends WorkerImageOptions {
@@ -219,7 +219,7 @@ function closeOnB(lanes: TtyLanes, end: HeldEnd): void {
 for (const kind of kinds) {
   for (const shape of stopShapes)
     test(
-      `a ${shape.name} waits for the lane to run the ${kind.name} release it claimed`,
+      `${shape.name} waits for the lane to run the ${kind.name} release it claimed`,
       async () => {
         const claim = releaseClaim();
         const gate = new Int32Array(new SharedArrayBuffer(RELEASE_GATE_BYTES));
