@@ -55,6 +55,7 @@ jobs:
       git_wasi: ${{ steps.select.outputs.git_wasi }}
       procps: ${{ steps.select.outputs.procps }}
       python_link: ${{ steps.select.outputs.python_link }}
+      site: ${{ steps.select.outputs.site }}
       any_program: ${{ steps.select.outputs.any_program }}
       need_wasi_sdk: ${{ steps.select.outputs.need_wasi_sdk }}
       need_optimizer: ${{ steps.select.outputs.need_optimizer }}
@@ -650,6 +651,19 @@ jobs:
               - "standards.json"
               - "packages/waffle/**"
               - "packages/procps/**"
+            site:
+              - ".github/workflows/ci.yml"
+              - ".github/actions/playwright-browsers/**"
+              - ".github/actions/ubuntu-main-archive/**"
+              - "site/**"
+              # Repository files the site reads or links; ci-paths.test.ts derives this list
+              # from the site sources and fails if it drifts.
+              - "docs/README.md"
+              - "docs/architecture.md"
+              - "docs/getting-started.md"
+              - "docs/host-abi.md"
+              - "docs/status.md"
+              - "packages/waffle/scripts/owned-command.ts"
             browser:
               - ".github/workflows/ci.yml"
               - ".github/actions/playwright-browsers/**"
@@ -892,6 +906,7 @@ jobs:
           P_GIT_WASI: ${{ steps.paths.outputs.git_wasi }}
           P_PROCPS: ${{ steps.paths.outputs.procps }}
           P_PYTHON_LINK: ${{ steps.paths.outputs.python_link }}
+          P_SITE: ${{ steps.paths.outputs.site }}
         run: |
           set -euo pipefail
           fallback=false
@@ -925,6 +940,7 @@ jobs:
           git_wasi=$(pick "$P_GIT_WASI")
           procps=$(pick "$P_PROCPS")
           python_link=$(pick "$P_PYTHON_LINK")
+          site=$(pick "$P_SITE")
           xargs_or_echo=$(any "$findutils" "$coreutils")
           any_program=$(any "$programs" "$coreutils" "$checksums" "$sed" "$findutils" "$search" "$diffutils" "$gh" "$jq" "$curl" "$awk" "$tar" "$git_wasi" "$procps" "$python_link")
           need_wasi_sdk=$(any "$programs" "$awk" "$search" "$sed" "$diffutils" "$jq" "$tar" "$git_wasi" "$xargs_or_echo" "$checksums" "$python_link")
@@ -959,6 +975,7 @@ jobs:
             echo "git_wasi=$git_wasi"
             echo "procps=$procps"
             echo "python_link=$python_link"
+            echo "site=$site"
             echo "any_program=$any_program"
             echo "need_wasi_sdk=$need_wasi_sdk"
             echo "need_optimizer=$need_optimizer"
@@ -1167,7 +1184,9 @@ jobs:
         run: |
           bun run --cwd packages/waffle tooling/build-network.ts --verify
           echo 'WAFFLE_NETWORK_PREBUILT=1' >> "$GITHUB_ENV"
-      - run: bun install --frozen-lockfile --ignore-scripts
+      - name: Install workspace dependencies
+        id: root-install
+        run: bun install --frozen-lockfile --ignore-scripts
       - run: bun run prepare:package
       - name: Prepare the trusted Bun adapter without rerunning native install scripts
         run: bun run --cwd packages/git/node_modules/bun-wasm prepare
@@ -1373,15 +1392,54 @@ jobs:
           bun run --cwd packages/waffle test:node-host --archive "$RUNTIME_ARCHIVE"
       - run: test -z "$(git ls-files packages/waffle/dist)"
 
+      # The smoke check serves the site built above and drives it in Chromium. It runs only when
+      # site inputs change, so other changes skip the browser download and its system packages.
+      # It runs after the package tests: the shared browser cache also restores WebKit and Firefox
+      # without their system packages, and tests that launch an engine whenever it is present
+      # must not see them. `!cancelled()` keeps its verdict when an earlier step failed.
+      - name: Resolve the Playwright browser cache key for the site smoke check
+        id: site-playwright-cache
+        if: ${{ !cancelled() && needs.artifacts.outputs.site == 'true' && steps.site-build.outcome == 'success' && steps.root-install.outcome == 'success' }}
+        run: |
+          browsers=$(bun --no-install -e 'const { createRequire } = require("node:module"); const { dirname, join } = require("node:path"); const local = createRequire(require.resolve("playwright/package.json")); console.log(join(dirname(local.resolve("playwright-core/package.json")), "browsers.json"))')
+          test -s "$browsers"
+          . /etc/os-release
+          echo "key=${RUNNER_OS:?}-${RUNNER_ARCH:?}-${ID:?}${VERSION_ID:?}-playwright-v1-$(sha256sum "$browsers" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+      - name: Restore Playwright browsers for the site smoke check
+        if: ${{ !cancelled() && steps.site-playwright-cache.outcome == 'success' }}
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ steps.site-playwright-cache.outputs.key }}
+      - name: Install Chromium for the site smoke check
+        id: site-chromium
+        if: ${{ !cancelled() && steps.site-playwright-cache.outcome == 'success' }}
+        uses: ./.github/actions/playwright-browsers
+        with:
+          browsers: chromium
+      - name: Smoke-check the built site in Chromium
+        id: site-smoke
+        if: ${{ !cancelled() && steps.site-chromium.outcome == 'success' }}
+        continue-on-error: true
+        working-directory: site
+        env:
+          ENGINES: chromium
+        run: bun run smoke:ci
       - name: Require successful site checks
         if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
         env:
           SITE_BUILD: ${{ steps.site-build.outcome }}
           SITE_TYPECHECK: ${{ steps.site-typecheck.outcome }}
           SITE_TEST: ${{ steps.site-test.outcome }}
+          SITE_SELECTED: ${{ needs.artifacts.outputs.site }}
+          SITE_SMOKE: ${{ steps.site-smoke.outcome }}
         run: |
           if [[ "$SITE_BUILD" != success || "$SITE_TYPECHECK" != success || "$SITE_TEST" != success ]]; then
             echo '::error::Complete CI requires a successful site build, typecheck and Worker test.'
+            exit 1
+          fi
+          if [[ "$SITE_SELECTED" != false && "$SITE_SMOKE" != success ]]; then
+            echo '::error::Complete CI requires a successful site smoke check when site inputs change.'
             exit 1
           fi
       - name: Upload standards report records
@@ -2987,6 +3045,7 @@ jobs:
           GIT_WASI: ${{ needs.artifacts.outputs.git_wasi }}
           PROCPS: ${{ needs.artifacts.outputs.procps }}
           PYTHON_LINK: ${{ needs.artifacts.outputs.python_link }}
+          SITE_SELECTED: ${{ needs.artifacts.outputs.site }}
           ANY_PROGRAM: ${{ needs.artifacts.outputs.any_program }}
           NEED_WASI_SDK: ${{ needs.artifacts.outputs.need_wasi_sdk }}
           NEED_OPTIMIZER: ${{ needs.artifacts.outputs.need_optimizer }}
@@ -3026,7 +3085,7 @@ jobs:
             NETWORK_BUILT RELAY RELAY_SERVER_SELECTED NETWORK BROWSER_SELECTED LIBC NODE_HOST GIT_BROWSER \
             LIBC_OR_BROWSER BROWSER_OR_GIT NEED_BROWSER_WASI_SDK PROGRAMS_SELECTED COREUTILS \
             CHECKSUMS SED FINDUTILS SEARCH XARGS_OR_ECHO DIFFUTILS GH JQ CURL AWK TAR GIT_WASI PROCPS PYTHON_LINK \
-            ANY_PROGRAM NEED_WASI_SDK NEED_OPTIMIZER NEED_RUST_WASIP1 NEED_WASI_LIBC; do
+            ANY_PROGRAM NEED_WASI_SDK NEED_OPTIMIZER NEED_RUST_WASIP1 NEED_WASI_LIBC SITE_SELECTED; do
             require_bool "$flag"
           done
           any() { for v in "$@"; do [[ "$v" == true ]] && { echo true; return; }; done; echo false; }

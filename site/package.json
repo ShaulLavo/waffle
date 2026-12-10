@@ -9,6 +9,7 @@
     "typecheck": "astro check",
     "deploy": "bun run build && wrangler deploy",
     "smoke": "bun scripts/smoke.ts",
+    "smoke:ci": "bun scripts/smoke-ci.ts",
     "test": "bun test worker.test.ts"
   },
   "dependencies": {
