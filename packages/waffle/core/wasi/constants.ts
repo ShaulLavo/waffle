@@ -34,7 +34,6 @@ export {
   EINVAL,
   EIO,
   EISDIR,
-  ELOOP,
   ENOBUFS,
   ENOENT,
   ENOLCK,

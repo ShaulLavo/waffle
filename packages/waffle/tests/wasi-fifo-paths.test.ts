@@ -5,6 +5,7 @@ import {
   EFBIG,
   EINVAL,
   EISDIR,
+  ELOOP,
   EMFILE,
   ENOENT,
   ENOTDIR,
@@ -16,7 +17,14 @@ import {
 import { NodeKinds } from "../core/node-kinds.js";
 import { RIGHT_FD_READ, RIGHT_FD_WRITE } from "../core/rights.js";
 import { Wasi } from "../core/wasi.js";
-import { O_CREAT, O_DIRECTORY, O_EXCL, O_TRUNC, O_WRITE } from "../core/wasi/constants.js";
+import {
+  LOOKUP_SYMLINK_FOLLOW,
+  O_CREAT,
+  O_DIRECTORY,
+  O_EXCL,
+  O_TRUNC,
+  O_WRITE,
+} from "../core/wasi/constants.js";
 import { installLibcProfile } from "../core/wasi/libc-profile.js";
 import { Errno } from "../vfs/errno.js";
 import { FtruncateFlagBit, VfsOpcode } from "../vfs/transport/lane-layout.js";
@@ -32,6 +40,9 @@ const PATH = 128;
 const OTHER = 512;
 const OUT = 1024;
 const encoder = new TextEncoder();
+/** Preview 1 lookup flags: follow a final symbolic link, or not (`O_NOFOLLOW`). */
+const FOLLOW = LOOKUP_SYMLINK_FOLLOW;
+const NOFOLLOW = 0;
 
 const preview1 = guestModule("wasi_snapshot_preview1", [
   { name: "path_create_directory", parameters: ["i32", "i32", "i32"] },
@@ -108,15 +119,15 @@ function guest(options?: ConstructorParameters<typeof TestVfs>[0]) {
       call("path_symlink", OTHER, put("target", OTHER), ROOT, PATH, put(name)),
     link: (name: string, source = "file") =>
       call("path_link", ROOT, 0, OTHER, put(source, OTHER), ROOT, PATH, put(name)),
-    open: (name: string, oflags: number, rights = RIGHT_FD_WRITE) =>
-      call("path_open", ROOT, 1, PATH, put(name), oflags, rights, 0n, 0, OUT),
+    open: (name: string, oflags: number, rights = RIGHT_FD_WRITE, lookup = FOLLOW) =>
+      call("path_open", ROOT, lookup, PATH, put(name), oflags, rights, 0n, 0, OUT),
     stat: (name: string) => call("path_filestat_get", ROOT, 1, PATH, put(name), OUT),
     truncate: (name: string, size: bigint) =>
       guestFunction(extension, "path_truncate")(ROOT, PATH, put(name), size),
-    openMode: (name: string, oflags: number) =>
+    openMode: (name: string, oflags: number, lookup = FOLLOW) =>
       guestFunction(extension, "path_open_mode")(
         ROOT,
-        1,
+        lookup,
         PATH,
         put(name),
         oflags,
@@ -126,17 +137,17 @@ function guest(options?: ConstructorParameters<typeof TestVfs>[0]) {
         0o644,
         OUT,
       ),
-    cooperative: (name: string, oflags: number) =>
+    cooperative: (name: string, oflags: number, lookup = FOLLOW, expectedAlias = -1n) =>
       guestFunction(extension, "path_open_cooperative")(
         ROOT,
-        1,
+        lookup,
         PATH,
         put(name),
         oflags,
         RIGHT_FD_WRITE,
         0n,
         0,
-        -1n,
+        expectedAlias,
         OUT,
       ),
   };
@@ -327,6 +338,58 @@ test("root passes the permission check but not a read-only mount or the size lim
   expect(g.fs.readFile("/readonly")?.length).toBe(1);
 });
 
+test("a no-follow open of a stdio or descriptor name finds a symbolic link, as on Linux", () => {
+  // /dev/stdin, /dev/stdout, /dev/stderr and /proc/self/fd/N are symbolic links on Linux, and
+  // /dev/fd/N reaches one. O_NOFOLLOW finds the link: O_DIRECTORY refuses it with ENOTDIR, O_EXCL
+  // with EEXIST, and anything else with ELOOP.
+  const g = guest();
+  const names = [
+    ["dev/stdin", 0n],
+    ["dev/stdout", 1n],
+    ["dev/stderr", 2n],
+    ["dev/fd/1", 1n],
+    ["dev/fd/2", 2n],
+    ["proc/self/fd/2", 2n],
+  ] as const;
+  for (const [name, logical] of names) {
+    expect([name, g.open(name, 0, RIGHT_FD_WRITE, NOFOLLOW)]).toEqual([name, ELOOP]);
+    expect([name, g.open(name, O_CREAT | O_TRUNC, RIGHT_FD_WRITE, NOFOLLOW)]).toEqual([
+      name,
+      ELOOP,
+    ]);
+    expect([name, g.open(name, O_DIRECTORY, 0n, NOFOLLOW)]).toEqual([name, ENOTDIR]);
+    expect([name, g.open(name, O_CREAT | O_EXCL, RIGHT_FD_WRITE, NOFOLLOW)]).toEqual([
+      name,
+      EEXIST,
+    ]);
+    expect([name, g.openMode(name, O_WRITE, NOFOLLOW)]).toEqual([name, ELOOP]);
+    // A cooperative guest confirms the alias it names; that open finds the link as well.
+    expect([name, g.cooperative(name, 0, FOLLOW, logical)]).toEqual([name, SUCCESS]);
+    expect([name, g.cooperative(name, 0, NOFOLLOW, logical)]).toEqual([name, ELOOP]);
+    expect([name, g.cooperative(name, O_DIRECTORY, NOFOLLOW, logical)]).toEqual([name, ENOTDIR]);
+  }
+  // A regular file and a directory behind /dev/fd/N are reached through the same link, and a
+  // trailing slash follows it.
+  g.fs.writeFile("/data", "hello");
+  expect(g.open("data", 0, RIGHT_FD_READ)).toBe(SUCCESS);
+  const data = `dev/fd/${g.opened()}`;
+  expect(g.open(data, 0, RIGHT_FD_READ, NOFOLLOW)).toBe(ELOOP);
+  expect(g.open(data, O_TRUNC, RIGHT_FD_WRITE, NOFOLLOW)).toBe(ELOOP);
+  expect(g.open("dir", O_DIRECTORY, 0n)).toBe(SUCCESS);
+  const dir = `dev/fd/${g.opened()}`;
+  expect(g.open(dir, O_DIRECTORY, 0n, NOFOLLOW)).toBe(ENOTDIR);
+  expect(g.open(`${dir}/`, O_DIRECTORY, 0n, NOFOLLOW)).toBe(SUCCESS);
+  // A real link is found the same way, dangling or not.
+  expect(g.open("dirlink", 0, 0n, NOFOLLOW)).toBe(ELOOP);
+  expect(g.open("dirlink", O_DIRECTORY, 0n, NOFOLLOW)).toBe(ENOTDIR);
+  expect(g.open("dangling", O_DIRECTORY, 0n, NOFOLLOW)).toBe(ENOTDIR);
+  expect(g.open("dirlink/", O_DIRECTORY, 0n, NOFOLLOW)).toBe(SUCCESS);
+  // /dev/null is a device, not a link, and a missing descriptor is still missing.
+  expect(g.open("dev/null", 0, RIGHT_FD_WRITE, NOFOLLOW)).toBe(SUCCESS);
+  expect(g.open("dev/fd/99", 0, RIGHT_FD_WRITE, NOFOLLOW)).toBe(ENOENT);
+  expect(g.fs.readFile("/data")?.length).toBe(5);
+});
+
 test("an O_CREAT open of a stdio or descriptor name opens what it names", () => {
   // A shell's `echo x > /dev/stderr` opens O_WRONLY | O_CREAT | O_TRUNC. As on Linux, O_CREAT on
   // the existing name creates nothing, O_TRUNC leaves a stream alone, and O_EXCL finds the name.
@@ -434,6 +497,8 @@ test("path_open_mode's write bit refuses a directory, and O_CREAT does too", () 
   expect(g.open(dir, O_DIRECTORY, 0n)).toBe(SUCCESS);
   expect(g.open(dir, creatDirectory, 0n)).toBe(EINVAL);
   expect(g.open(dir, creatDirectory | O_EXCL, 0n)).toBe(EINVAL);
+  expect(g.openMode(dir, creatDirectory)).toBe(EINVAL);
+  expect(g.cooperative(dir, creatDirectory)).toBe(EINVAL);
   // The name exists, so O_EXCL finds it before the directory refusal.
   expect(g.open(dir, O_CREAT | O_EXCL)).toBe(EEXIST);
   // Only path_open_mode carries the bit.
