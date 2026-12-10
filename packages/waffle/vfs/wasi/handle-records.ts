@@ -18,10 +18,11 @@ export type HandleRecord =
       cachedStat?: PathStat;
       cachedEpoch: number;
       /**
-       * The pipe-end ring reference the kernel holds for this lane: released here only when the
-       * kernel says a close of this record's slot was the process's last and nothing pins it.
+       * The endpoint reference the kernel holds for this lane (a pipe end's ring or a terminal's
+       * hold): released here only when the kernel says a close of this record's slot was the
+       * process's last and nothing pins it.
        */
-      ringHold?: () => void;
+      endpointHold?: () => void;
     }
   | {
       kind: "transient";

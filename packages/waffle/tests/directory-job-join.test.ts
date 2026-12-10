@@ -133,6 +133,7 @@ function ownerImage(caller: WorkerProcessTransport): OwnerImage {
   });
   return {
     key: 1,
+    holder: 1,
     root: {
       key: 1,
       directory: caller.directory,

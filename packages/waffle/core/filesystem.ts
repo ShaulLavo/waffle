@@ -392,13 +392,16 @@ export interface KernelEndpoint {
   readonly endpointId: number;
   /** A pipe's write end or a terminal pair's slave. */
   readonly secondary: boolean;
+  /** A terminal opened through `/dev/tty`, whose `fstat` names that device in every lane. */
+  readonly viaCtty?: boolean;
   /** A pipe end's ring. */
   readonly ring?: PipeRing;
   /**
-   * The kernel holds `ring` for this end now: the end's own close no longer releases it, and the
-   * returned function does, once, when the kernel says the closing lane releases it.
+   * The kernel holds this endpoint's reference for the process now (a pipe end's ring, or a
+   * terminal endpoint's hold): the endpoint's own close no longer releases it, and the returned
+   * function does, once, when the kernel says the closing lane releases it.
    */
-  holdRing?(): () => void;
+  hold?(): () => void;
   /**
    * A synthetic file's cursor, moved to a shared cell `allocate` makes so the kernel can reach it
    * for another lane of the process. A lane that publishes cursors (`CursorPublisher`) shares it
@@ -433,6 +436,8 @@ export interface AdoptedSlot {
    * process can wait on. Otherwise it notifies a word only the pipe's own mapping reaches.
    */
   readonly directoryWake: boolean;
+  /** A terminal description opened through `/dev/tty` (`KernelEndpoint.viaCtty`). */
+  readonly viaCtty: boolean;
 }
 
 /** Handle + kernel fd identity bound to one `DescriptorTable` entry. */

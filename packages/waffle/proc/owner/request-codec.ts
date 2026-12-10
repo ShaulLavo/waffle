@@ -119,7 +119,7 @@ export const OwnerRequestKind = objectFreeze({
   TTY_CLOSE: TtyOwnerRequestKind.TTY_CLOSE,
   TTY_OPEN_SLAVE: TtyOwnerRequestKind.TTY_OPEN_SLAVE,
   TTY_OPEN_CTTY: TtyOwnerRequestKind.TTY_OPEN_CTTY,
-  // 15 reserved for future TTY request kind.
+  TTY_DESCRIBE: TtyOwnerRequestKind.TTY_DESCRIBE,
   FORK_RESERVE: 16,
   FORK_CANCEL: 17,
   FORK_EXEC: 18,
@@ -208,7 +208,7 @@ export type DecodedOwnerRequest =
       readonly payload: Uint8Array;
     }
   | {
-      readonly kind: typeof OwnerRequestKind.TTY_CLOSE;
+      readonly kind: typeof OwnerRequestKind.TTY_CLOSE | typeof OwnerRequestKind.TTY_DESCRIBE;
       readonly endpointId: number;
     }
   | {
@@ -1203,10 +1203,11 @@ export function decodeOwnerRequestFrame(bytes: Uint8Array, length?: number): Dec
         payload,
       };
     }
-    case OwnerRequestKind.TTY_CLOSE: {
+    case OwnerRequestKind.TTY_CLOSE:
+    case OwnerRequestKind.TTY_DESCRIBE: {
       const endpointId = reader.u32();
       reader.end();
-      return { kind: OwnerRequestKind.TTY_CLOSE, endpointId };
+      return { kind, endpointId };
     }
     case OwnerRequestKind.TTY_OPEN_SLAVE: {
       const slot = reader.u32();

@@ -1263,6 +1263,7 @@ describe("S1a: I10 both-sides-of-commit semantics on current ABI", () => {
     const ttyCtrl = new TtyController(ttyTable);
     const ttyCaller = {
       imageKey: 1,
+      holder: 1,
       pid: 1,
       logicalPid: 1,
       pgid: 1,

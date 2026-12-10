@@ -367,3 +367,35 @@ test("a terminal endpoint binds a TTY slot bounded by the stream ceiling, releas
     expect(lane.fs.client.readSlot(slot)).toBeUndefined();
   });
 });
+
+test("a relayed terminal view installs as a new slot without handing the kernel a hold", () => {
+  withLane((lane) => {
+    const closed: number[] = [];
+    const transport: TtyEndpointTransport = {
+      table: new TtyTableView(allocateTtyTable()),
+      read: () => ({ result: 0, payload: new Uint8Array(0) }),
+      write: () => 0,
+      ioctl: () => ({ result: 0, payload: new Uint8Array(0) }),
+      close: (endpointId) => closed.push(endpointId),
+      wrapEndpoint: () => {
+        throw new Error("no terminal is reopened");
+      },
+    };
+    const control = lane.fs.descriptorControl!;
+    const install = control.installEndpoint;
+    const handed: boolean[] = [];
+    control.installEndpoint = (endpoint, ...rest) => {
+      handed.push(endpoint.hold !== undefined);
+      return install(endpoint, ...rest);
+    };
+    const view = new TtyEndpoint(0, 1, 7, TtyRole.SLAVE, transport).relayedView();
+    const fd = lane.wasi.descriptors.add(describeResource(view), {
+      rightsBase: RIGHTS_ALL,
+      rightsInheriting: RIGHTS_ALL,
+    });
+    expect(handed).toEqual([false]);
+    lane.wasi.descriptors.close(fd);
+    // Another lane holds the endpoint: this view's close releases nothing.
+    expect(closed).toEqual([]);
+  });
+});

@@ -11,6 +11,9 @@ import {
 } from "../../browser/terminal-output.js";
 import { hostOutputWriter } from "../../browser/worker/stdio.js";
 import { createFilesystemDescriptorCodec } from "../../proc/filesystem-codec.js";
+import type { OwnerTtyTransport } from "../../proc/tty/endpoint.js";
+import { installRelayedTerminals } from "../../proc/tty/relayed.js";
+import { createWorkerPipeCodec } from "../../proc/worker-pipes.js";
 import {
   WorkerProcessClient,
   createWorkerProcessTransport,
@@ -19,8 +22,11 @@ import {
 import type { VfsConnection } from "../../vfs/runtime-bridge.js";
 import { endpointRelayClient } from "../../vfs/wasi/endpoint-relay-client.js";
 import { createKernelLane, type KernelLane } from "./kernel-lane.js";
+import { ownerTtyTransport, type TtyLaneArea } from "./tty-lane-transport.js";
 import {
+  fdstatLane,
   filestatLane,
+  ioctlLane,
   relayLanePreview1,
   seekLane,
   tellLane,
@@ -40,6 +46,11 @@ interface Start {
   readonly control: SharedArrayBuffer;
   /** Lane B's own terminal output buffer, which the page delivers to the root's destination. */
   readonly terminal: TerminalOutputConnection;
+  /**
+   * Lane B's image's owner request area, when the process holds terminals: B reaches each one
+   * through it, by the process's hold.
+   */
+  readonly tty?: TtyLaneArea;
 }
 
 /** The process the spawn and exec attempts run as. */
@@ -62,6 +73,8 @@ const text = new TextDecoder();
 
 let lane: KernelLane | undefined;
 let relay: EndpointRelay | undefined;
+/** Lane B's owner terminal transport, when the process holds terminals. */
+let tty: OwnerTtyTransport | undefined;
 
 function setIovec(target: KernelLane, length: number): DataView {
   const view = new DataView(target.memory.buffer);
@@ -139,7 +152,11 @@ function processClient(target: KernelLane, posted: WorkerProcessMessage[]): Work
   return new WorkerProcessClient({
     transport: createWorkerProcessTransport({ pid: PID, job: 1, cwd: "/" }),
     descriptors: target.wasi.descriptors,
-    codec: createFilesystemDescriptorCodec(target.fs),
+    // A thread's codec exports terminals through its own owner transport, as a launched one does.
+    codec: createWorkerPipeCodec({
+      fallback: createFilesystemDescriptorCodec(target.fs),
+      ...(tty ? { ttyTransport: tty } : {}),
+    }),
     postMessage: (message) => posted.push(message),
     registerRevocation: () => () => {},
     prepareExec: () => ({ data: {} }),
@@ -203,6 +220,16 @@ function run(target: KernelLane, request: RelayLaneRequest): unknown {
       return tellLane(target, request.fd);
     case RelayLaneOp.FILESTAT:
       return filestatLane(target, request.fd);
+    case RelayLaneOp.FDSTAT:
+      return fdstatLane(target, request.fd);
+    case RelayLaneOp.IOCTL:
+      return ioctlLane(
+        target,
+        target.wasi.descriptors,
+        request.fd,
+        request.request ?? 0,
+        request.payload,
+      );
   }
 }
 
@@ -221,6 +248,10 @@ async function start(data: Start): Promise<void> {
     doorbell() {},
   });
   installRuntimeTerminals(lane.wasi.descriptors, output);
+  if (data.tty) {
+    tty = ownerTtyTransport(data.tty);
+    installRelayedTerminals(lane.wasi.descriptors, tty);
+  }
   await lane.fs.installRelayedEndpoints(lane.wasi.descriptors, {
     wake: new Int32Array(data.wake),
     // A stopped job parks here until it continues, as a guest's stop check does.

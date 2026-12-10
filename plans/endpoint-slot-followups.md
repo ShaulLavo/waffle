@@ -42,7 +42,7 @@ WebKit Workers. Keep either only if it pays without costing idle CPU.
 Pipe ends are relayed. A lane that installs a pipe end hands the kernel the ring reference it owns;
 another lane of the process reaches the end with `ENDPOINT_IO`, which the kernel serves from a
 mapping of the pipe it asks the page for, and the process's last close of the end releases the
-reference from whichever lane closes it (`vfs/kernel/pipe-ring-holds.ts`,
+reference from whichever lane closes it (`vfs/kernel/endpoint-holds.ts`,
 `vfs/worker/pipe-ring-relay.ts`, `core/relay/pipe.ts`).
 
 Synthetic `/etc` files and the root's page terminal destinations are relayed too. A synthetic
@@ -52,7 +52,11 @@ posted to the page; another lane builds the text itself and reads, seeks and tel
 `vfs/worker/cursor-relay.ts`, `browser/process-broker/served-cursors.ts`). A runtime terminal's
 slot names its destination, and another lane writes it through its own terminal output buffer
 (`installRuntimeTerminals` in `browser/terminal-output.ts`). The default launcher's stdin is a
-named destination too, read as end of file.
+named destination too, read as end of file. A pseudoterminal endpoint is held by the process's
+epoch in the process owner: a lane that installs it hands the kernel the hold, another lane reaches
+it through its own image's owner request area (`installRelayedTerminals` in
+`proc/tty/relayed.ts`), and the process's last close releases the hold once, from the lane that
+installed it or through the page (`vfs/worker/kernel-endpoint-holds.ts`).
 
 The thread launch waits for this item. A thread on its own lane adopts the main lane's stdio, so
 until the rest lands, every exact spawn or exec from a non-main thread that carries a sibling's
@@ -64,22 +68,28 @@ pipe, terminal or host stream fails `ENOTSUP`. What remains:
   fork child's cloned pipe slots hold no ring either: the successor and the child install no
   endpoint, so the kernel cannot relay those ends to their other lanes. Exporting by slot gives the
   child or successor the ring it installs.
-- Terminal endpoints still adopt as unmappable streams, and their I/O fails `ENOTSUP`. A terminal
-  endpoint is served by the process owner, so a lane can build it over its own image's owner
-  request area, with the controller's holds keyed per process and the last close released once,
-  as pipe rings are. Streams an embedder passes as a Worker's stdio (`WorkerExecutor.stdio`) and
-  the `Wasi` callback terminal stay `ENOTSUP` for good; the default launcher uses neither.
-- No launcher calls `installRelayedEndpoints` or `installRuntimeTerminals` yet, since every process
-  still runs one lane. The thread launch calls both on each sibling lane's descriptor table: the
-  first with the process directory's wake word and the guest's own stop check and signal probe, so
-  a relayed wait parks and interrupts as a local one does, and the second with the lane's own
-  terminal output buffer. A relayed end of a pipe from another root rechecks every 10 ms, since its
+- Streams an embedder passes as a Worker's stdio (`WorkerExecutor.stdio`) and the `Wasi` callback
+  terminal stay `ENOTSUP` for good; the default launcher uses neither.
+- No launcher calls `installRelayedEndpoints`, `installRuntimeTerminals` or
+  `installRelayedTerminals` yet, since every process still runs one lane. The thread launch admits
+  each thread image with the owner's `ADMIT_THREAD` and calls all three on its lane's descriptor
+  table: the first with the process directory's wake word, the guest's own stop check and a
+  signal probe that sees only process-wide work (a fatal signal, a stop, a continue, an exec's
+  quiesce), since a thread other than the main one takes no catchable signal, the second with the
+  lane's own terminal output buffer, and the third with the thread image's owner terminal
+  transport. Every non-main image's transport is built with `TtySignalClaim.PROCESS_WIDE`, and the
+  owner treats every image admitted by `ADMIT_THREAD` the same way, so a catchable signal stays
+  pending for the main thread. A relayed end of a pipe from another root rechecks every 10 ms, since its
   ring notifies a word the lane cannot map.
-- A lane releases a ring reference itself after it claims the `RELEASE_HERE` reply of its close.
-  A thread Worker terminated between that claim and the release leaks the reference until its pid
-  is revoked, which for a threaded exec is the successor's lifetime. The thread launch's teardown
+- A lane releases a held endpoint itself after it claims the `RELEASE_HERE` reply of its close: a
+  pipe end's ring reference or a terminal's hold. A thread Worker terminated between that claim and
+  the release leaks a ring reference until its pid is revoked, which for a threaded exec is the
+  successor's lifetime, and a terminal hold until the epoch ends. The thread launch's teardown
   must account for it, for example by terminating a thread only while it is outside a lane
   request and its reply handling.
+- A retired thread image stays known to the owner until its requests settle, and in that window
+  an exec transfer request naming it is still served. Threaded exec must refuse it, for example by
+  checking `image.retired` in `handleTtyRetainTransfer`.
 - A relayed end shares no fdflags with the holder, so `O_NONBLOCK` set in one lane does not apply
   in another.
 - A kernel request for a pipe or cursor whose installer process is gone waits until no image of
