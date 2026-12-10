@@ -12,7 +12,11 @@ import { ProcessErrno, ProcessError } from "./errors.ts";
 const CLAIMED = 1;
 const RETIRED = 2;
 const RESERVING_PIPE = 4;
-const OWNER_SHIFT = 3;
+/** The lane claimed a reply's releases (`ReplyFlagBit.RELEASE_HERE`) and has not yet run them. */
+const RELEASING = 8;
+/** A section the broker's stop waits out before it terminates the Worker. */
+const IN_SECTION = RESERVING_PIPE | RELEASING;
+const OWNER_SHIFT = 4;
 const MAX_OWNER = 0xffffffff >>> OWNER_SHIFT;
 let nextOwner = 0;
 
@@ -25,7 +29,9 @@ let nextOwner = 0;
  * registry, pipe and pty endpoints, inherited bindings, the filesystem client and its sections,
  * and the outcome that commits entry. A Worker that claimed already holds its ports and may be
  * inside a section, so it keeps the fenced stop. A retired Worker can claim nothing, so it
- * holds no section, and terminating it abandons nothing. See "Terminated Worker stays alive
+ * holds no section, and terminating it abandons nothing. The same word marks the two sections a
+ * stop waits out before it ends a claimed Worker: a pipe slot reservation, and the run of ring and
+ * terminal releases its lane claimed from a reply. See "Terminated Worker stays alive
  * after a received port's peer closes" in plans/browser-workarounds.md.
  */
 export interface BootstrapClaimed {
@@ -86,12 +92,44 @@ export function enterPipeReservation(claim: Int32Array | undefined): void {
   }
 }
 
-/** Page side. Close admission and return the value to wait on if the Worker is in a reservation. */
-export function closePipeReservationAdmission(
-  claim: Int32Array<SharedArrayBuffer>,
-): number | undefined {
+/**
+ * Page side. Close admission to both sections, and return the value to wait on while the Worker
+ * is inside one (`stopSectionsLeft` tells when it has left them).
+ */
+export function closeStopAdmission(claim: Int32Array<SharedArrayBuffer>): number | undefined {
   const state = Atomics.or(claim, 0, RETIRED);
-  if (state & RESERVING_PIPE) return state | RETIRED;
+  if (state & IN_SECTION) return state | RETIRED;
+}
+
+/** Page side: whether `state`, read after `closeStopAdmission`, is outside both sections. */
+export function stopSectionsLeft(state: number): boolean {
+  return (state & IN_SECTION) === 0;
+}
+
+/**
+ * Lane side, before it claims a reply's releases: false once the broker is stopping the image,
+ * which leaves the releases to the kernel; otherwise the image is in its release section until
+ * `leaveClaimedReleases`. A lane without a claim word belongs to no retirable image.
+ */
+export function enterClaimedReleases(claim: Int32Array | undefined): boolean {
+  if (!claim) return true;
+  for (;;) {
+    const state = atomicsLoad(claim, 0);
+    if (state & RETIRED) return false;
+    if (atomicsCompareExchange(claim, 0, state, state | RELEASING) === state) return true;
+  }
+}
+
+/** Lane side: the claimed releases ran, or the claim lost to the kernel's. */
+export function leaveClaimedReleases(claim: Int32Array | undefined): void {
+  if (!claim) return;
+  const previous = atomicsAnd(claim, 0, ~RELEASING);
+  if (previous & RETIRED) atomicsNotify(claim, 0);
+}
+
+/** Page side: whether the Worker was ended between claiming a reply's releases and running them. */
+export function releasesClaimed(claim: Int32Array): boolean {
+  return (atomicsLoad(claim, 0) & RELEASING) !== 0;
 }
 
 /** Clear only the reservation bit. A late Worker release can race the broker's clear. */

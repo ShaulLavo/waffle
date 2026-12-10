@@ -17,15 +17,20 @@ import type { RuntimeWorkerMessage, RuntimeWorkerRequest } from "../worker.js";
 import type { ReadyWorkerPool } from "./worker-pool.js";
 import {
   clearPipeReservation,
-  closePipeReservationAdmission,
+  closeStopAdmission,
   pipeReservationOwner,
+  releasesClaimed,
   retireBootstrap,
+  stopSectionsLeft,
 } from "../../core/control/bootstrap-claim.ts";
 import type { WorkerPipeBroker } from "../../proc/worker-pipes.js";
 import type { WorkerSource } from "../worker/source.js";
 import { WorkerMessageType } from "../worker/message-types.js";
 
-/** Caps the grace periods for guest unwind and an in-flight pipe reservation. */
+/**
+ * Caps the grace periods for guest unwind, and for the Worker to leave its pipe reservation and
+ * its claimed releases.
+ */
 const STOP_UNWIND_MS = 1000;
 
 interface ImageMessages {
@@ -137,6 +142,16 @@ class WorkerExitObserver {
   }
 
   /**
+   * The Worker was ended inside a section whose effects outlive it (claimed ring and terminal
+   * releases it never ran): its stop is unproven, so what it held stays charged as debt.
+   */
+  stopUnproven(): void {
+    if (this.outcome !== undefined) return;
+    this.releaseWatch();
+    this.settle(false);
+  }
+
+  /**
    * Run `callback` once this Worker's physical exit is proven (`true`) or unprovable (`false`).
    * Native `terminate()` returning is never proof on its own.
    */
@@ -173,6 +188,21 @@ class WorkerExitObserver {
     const waiters = this.waiters;
     this.waiters = [];
     for (const waiter of waiters) waiter(proven);
+  }
+}
+
+/**
+ * Close the Worker's stop admission, then wait, within `STOP_UNWIND_MS`, until it has left its
+ * pipe reservation and its claimed releases. Either may still be open when the bound runs out.
+ */
+async function leaveStopSections(claim: Int32Array<SharedArrayBuffer>): Promise<void> {
+  let state = closeStopAdmission(claim);
+  const deadline = performance.now() + STOP_UNWIND_MS;
+  while (state !== undefined && !stopSectionsLeft(state)) {
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) return;
+    await atomicsWaitAsyncFor(claim, 0, state, remaining).value;
+    state = Atomics.load(claim, 0);
   }
 }
 
@@ -356,8 +386,7 @@ export class WorkerImage {
       if (unwinding) await unwinding;
     }
     try {
-      const active = closePipeReservationAdmission(claim);
-      if (active !== undefined) await atomicsWaitAsyncFor(claim, 0, active, STOP_UNWIND_MS).value;
+      await leaveStopSections(claim);
       const draining = attachments?.drain();
       if (draining) await draining;
       ended = this.endWorker(worker);
@@ -370,7 +399,8 @@ export class WorkerImage {
     worker.onmessage = null;
     worker.onerror = null;
     this.#worker = undefined;
-    this.#exit.expectExit(this.#posted, this.#grouped, this.#stopped);
+    if (releasesClaimed(claim)) this.#exit.stopUnproven();
+    else this.#exit.expectExit(this.#posted, this.#grouped, this.#stopped);
     this.clearLiveState();
   }
 

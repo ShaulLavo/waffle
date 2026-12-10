@@ -1,4 +1,6 @@
+import { enterClaimedReleases, leaveClaimedReleases } from "../../core/control/bootstrap-claim.js";
 import {
+  Int32ArrayConstructor,
   atomicsAdd,
   atomicsCompareExchange,
   atomicsLoad,
@@ -151,14 +153,17 @@ const ignoreEvent = (): void => {};
 /**
  * Take the ring releases a reply hands this lane (`ReplyFlagBit.RELEASE_HERE`). A kernel retiring
  * the lane before it collects the reply clears the bit itself and releases them instead; one
- * compare-and-swap on the word decides which side does.
+ * compare-and-swap on the word decides which side does. The lane enters its image's release
+ * section first, and leaves the releases to the kernel once the image is stopping.
  */
-function claimReleases(ctrl: Int32Array, replyFlags: number): number {
+function claimReleases(ctrl: Int32Array, replyFlags: number, claim: Int32Array | undefined): number {
   if ((replyFlags & ReplyFlagBit.RELEASE_HERE) === 0) return replyFlags;
   const unclaimed = replyFlags & ~ReplyFlagBit.RELEASE_HERE;
+  if (!enterClaimedReleases(claim)) return unclaimed;
   if (atomicsCompareExchange(ctrl, WORD_REPLY_FLAGS, replyFlags, unclaimed) === replyFlags) {
     return replyFlags;
   }
+  leaveClaimedReleases(claim);
   return unclaimed;
 }
 
@@ -176,6 +181,11 @@ export class VfsGuestClient {
   private readonly onAttachReady: () => void;
   private readonly beforeWriteFrame: (frameSeq: number) => void;
   private readonly onRequest: (opcode: number) => void;
+  private readonly onReleasesClaimed: () => void;
+  /** The image's bootstrap claim word, whose release section this lane enters. */
+  private readonly releaseClaim: Int32Array | undefined;
+  /** The lane claimed its last reply's releases and they have not all run yet. */
+  private releasing = false;
   private readonly attachGeneration: number;
   private attachReady: boolean;
   private cancelAttachWait: (() => void) | undefined;
@@ -207,6 +217,8 @@ export class VfsGuestClient {
     this.onAttachReady = options.onAttachReady ?? ignoreEvent;
     this.beforeWriteFrame = options.beforeWriteFrame ?? ignoreEvent;
     this.onRequest = options.onRequest ?? ignoreEvent;
+    this.onReleasesClaimed = options.onReleasesClaimed ?? ignoreEvent;
+    this.releaseClaim = options.bootstrapClaim && new Int32ArrayConstructor(options.bootstrapClaim);
     this.ownerEpoch = options.ownerEpoch;
     this.attachGeneration =
       (options.attachGeneration ?? atomicsLoad(this.view.ctrl, WORD_TARGET_GENERATION)) | 0;
@@ -319,15 +331,16 @@ export class VfsGuestClient {
    * Wait until the owner acknowledges this lane's attach, as the lane's next request would; at once
    * when it already has. False when the owner was lost or a newer attach replaced this one instead.
    * A lane's lock-free slot reads see nothing until then, so a read that came back empty settles
-   * and reads again.
+   * and reads again. `control` ends the wait as the calling guest's own waits end; a signal it
+   * reports pending throws `EINTR`.
    */
-  settleAttachSync(): boolean {
+  settleAttachSync(control?: SyncWaitControl): boolean {
     try {
       // A lane attached without a target generation sends requests at once, which the kernel
       // serves once attached; its slot reads still see nothing until the kernel acknowledges.
       if (this.attachGeneration === ATTACH_GENERATION_UNSET)
-        this.waitUntilSync(() => this.acknowledgedAny());
-      else this.waitForAttachSync();
+        this.waitUntilSync(() => this.acknowledgedAny(), control);
+      else this.waitForAttachSync(control);
       return true;
     } catch (error) {
       if (error instanceof VfsOwnerLostError) return false;
@@ -357,7 +370,18 @@ export class VfsGuestClient {
     this.replyWake?.();
   }
 
+  /**
+   * The releases the last reply handed this lane have run (or never will): leave the image's
+   * release section, so a stop waiting on it ends the Worker.
+   */
+  releasesRan(): void {
+    if (!this.releasing) return;
+    this.releasing = false;
+    leaveClaimedReleases(this.releaseClaim);
+  }
+
   close(): void {
+    this.releasesRan();
     this.unpinSlot();
     this.statCache.clear();
     this.ownerLost = true;
@@ -1069,6 +1093,8 @@ export class VfsGuestClient {
   // ---- Exclusive Lane Lock & Protocol Helpers ----
 
   private acquireLane(): number {
+    // Releases a caller left unrun are gone by the next request; never hold a stop on them.
+    this.releasesRan();
     this.assertOwnerLive();
     if (this.inFlight) {
       throw new VfsErrnoError(Errno.EBUSY, "VFS lane already has an active request");
@@ -1452,9 +1478,17 @@ export class VfsGuestClient {
     const res = loadI64(ctrl, WORD_RES_LO, WORD_RES_HI);
     const len = Math.max(0, Math.min(LANE_PAYLOAD_BYTES, atomicsLoad(ctrl, WORD_FRAME_LEN)));
     const payload = this.view.payload.slice(0, len);
-    const replyFlags = claimReleases(ctrl, atomicsLoad(ctrl, WORD_REPLY_FLAGS));
+    const replyFlags = claimReleases(
+      ctrl,
+      atomicsLoad(ctrl, WORD_REPLY_FLAGS),
+      this.releaseClaim,
+    );
     const replyEpoch = atomicsLoad(ctrl, WORD_REPLY_EPOCH);
     atomicsStore(ctrl, WORD_STATE, LaneState.IDLE);
+    if ((replyFlags & ReplyFlagBit.RELEASE_HERE) !== 0) {
+      this.releasing = true;
+      this.onReleasesClaimed();
+    }
     return { errno, res, payload, replyFlags, replyEpoch };
   }
 

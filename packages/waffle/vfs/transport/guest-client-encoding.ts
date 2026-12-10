@@ -215,6 +215,16 @@ export interface GuestClientOptions {
   readonly beforeWriteFrame?: ((frameSeq: number) => void) | undefined;
   /** Runs after each request publishes, before the client waits for the kernel's reply. */
   readonly onRequest?: ((opcode: number) => void) | undefined;
+  /**
+   * The image's bootstrap claim word (`core/control/bootstrap-claim`), which marks the lane's
+   * release section so a stop of the image waits it out.
+   */
+  readonly bootstrapClaim?: SharedArrayBuffer | undefined;
+  /**
+   * Runs once the lane claimed a reply's releases, before they run: a test seam that holds the
+   * lane inside its release section.
+   */
+  readonly onReleasesClaimed?: (() => void) | undefined;
 }
 
 export interface AppendResult {

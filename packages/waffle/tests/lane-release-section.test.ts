@@ -1,0 +1,241 @@
+import { expect, test } from "bun:test";
+import { WorkerImage } from "../browser/process-broker/worker-image.js";
+import { ReadyWorkerPool } from "../browser/process-broker/worker-pool.js";
+import {
+  closeStopAdmission,
+  initializeBootstrapClaim,
+  releasesClaimed,
+} from "../core/control/bootstrap-claim.ts";
+import { outcomeWord } from "../proc/outcome.js";
+import type { LanePty } from "./fixtures/lane-pty.js";
+import {
+  RELEASE_GATE_BYTES,
+  RelayLaneOp,
+  ReleaseGate,
+  type FdstatResult,
+  type PipeFds,
+} from "./fixtures/relay-lane-ops.js";
+import { blockedWindow, eventually, PIPE_PID, TEST_CAP_MS } from "./fixtures/relay-lanes.js";
+import { withTtyLanes, type TtyLanes } from "./fixtures/tty-lanes.js";
+
+// Lane B claims the releases a close's reply hands it (`ReplyFlagBit.RELEASE_HERE`) and then runs
+// them: a pipe end's ring reference, or a terminal's hold. A stop of B's image between the two
+// would end the Worker with the releases claimed and never run, and the kernel no longer makes
+// them. So the stop waits, bounded, for the lane to leave that section, and a lane whose image is
+// already stopping leaves the releases to the kernel. An exec replacement keeps the process, so no
+// process-wide revocation stands behind either path.
+
+/** One endpoint lane B holds and then closes: its descriptor and how its release shows. */
+interface HeldEnd {
+  /** B's descriptor whose close is the process's last slot of the endpoint. */
+  readonly fd: number;
+  /** Another descriptor of B's, for a request that is not a close. */
+  readonly other: number;
+  /** Whether the endpoint's hold went: the peer sees EOF, or the slave hung up. */
+  released(): Promise<boolean>;
+  /** Whether the kernel made the release, rather than lane B. */
+  byKernel(): boolean;
+}
+
+interface HeldKind {
+  readonly name: string;
+  open(lanes: TtyLanes): Promise<HeldEnd>;
+}
+
+const PIPE_EOF = 0;
+
+const kinds: readonly HeldKind[] = [
+  {
+    name: "pipe ring",
+    async open(lanes) {
+      const controller = lanes.servedPipe();
+      const reader = controller.retain(PIPE_PID, "read");
+      const pipe = {
+        read: controller.retain(PIPE_PID, "read").handle(),
+        write: controller.retain(PIPE_PID, "write").handle(),
+      };
+      const fds = await lanes.b.run<PipeFds>(RelayLaneOp.PIPE, 0, { pipe });
+      const id = controller.sharedHandle().id;
+      return {
+        fd: fds.write,
+        other: fds.read,
+        released: async () => reader.tryRead([new Uint8Array(1)]) === PIPE_EOF,
+        byKernel: () => lanes.mapped.includes(id),
+      };
+    },
+  },
+  {
+    name: "terminal hold",
+    async open(lanes) {
+      const pty = await lanes.b.run<LanePty>(RelayLaneOp.OPEN_PTY, 0, { pid: lanes.pid });
+      return {
+        fd: pty.master,
+        other: pty.slave,
+        async released() {
+          await lanes.owner.settled();
+          return lanes.terminals.readSlot(pty.slot).slave.hangup;
+        },
+        byKernel: () => lanes.releasedTerminals.some(([endpointId]) => endpointId === pty.masterId),
+      };
+    },
+  },
+];
+
+/** Lane B's Worker as the broker launched it, which the test stops as an exec replacement does. */
+interface LaunchedLane {
+  /** Stop the image: whether its Worker's stop was proven. */
+  stop(): Promise<boolean>;
+  readonly terminated: boolean;
+}
+
+function launchedLane(worker: Worker, claim: Int32Array<SharedArrayBuffer>): LaunchedLane {
+  const start = { pid: 3, parentPid: 1, job: 1, generation: 1, executable: "/b", at: {} };
+  const image = new WorkerImage(start, new BigInt64Array(1), claim, outcomeWord(), {
+    recoverReservations() {},
+  });
+  const pool = new ReadyWorkerPool();
+  const terminate = worker.terminate.bind(worker);
+  let terminated = false;
+  worker.terminate = () => {
+    terminated = true;
+    return terminate();
+  };
+  image.construct(
+    pool,
+    () => worker,
+    () => ({ controlAllocated() {}, stopped() {}, failed() {} }),
+    undefined,
+    () => {},
+  );
+  const proven = new Promise<boolean>((resolve) =>
+    image.detachExitObserver().observer.whenExited(resolve),
+  );
+  return {
+    async stop() {
+      try {
+        await image.terminate(true, undefined, () => {});
+        return await proven;
+      } finally {
+        pool.dispose();
+      }
+    },
+    get terminated() {
+      return terminated;
+    },
+  };
+}
+
+function releaseClaim(): Int32Array<SharedArrayBuffer> {
+  const claim = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
+  initializeBootstrapClaim(claim);
+  return claim;
+}
+
+async function parked(gate: Int32Array): Promise<void> {
+  while (Atomics.load(gate, ReleaseGate.PARKED) === 0)
+    await Atomics.waitAsync(gate, ReleaseGate.PARKED, 0).value;
+}
+
+function openGate(gate: Int32Array): void {
+  Atomics.store(gate, ReleaseGate.OPEN, 1);
+  Atomics.notify(gate, ReleaseGate.OPEN);
+}
+
+/** Close `end` on lane B; B stops at the gate, so the answer may never come. */
+function closeOnB(lanes: TtyLanes, end: HeldEnd): void {
+  lanes.b.run(RelayLaneOp.CLOSE, end.fd).catch(() => {});
+}
+
+for (const kind of kinds) {
+  test(
+    `a stop waits for the lane to run the ${kind.name} release it claimed`,
+    async () => {
+      const claim = releaseClaim();
+      const gate = new Int32Array(new SharedArrayBuffer(RELEASE_GATE_BYTES));
+      try {
+        await withTtyLanes(
+          async (lanes) => {
+            const end = await kind.open(lanes);
+            closeOnB(lanes, end);
+            await parked(gate);
+            expect(releasesClaimed(claim)).toBe(true);
+            const lane = launchedLane(lanes.bWorker, claim);
+            const stopping = lane.stop();
+            await blockedWindow();
+            expect(lane.terminated).toBe(false);
+            expect(await end.released()).toBe(false);
+            openGate(gate);
+            expect(await stopping).toBe(true);
+            expect(lane.terminated).toBe(true);
+            expect(await end.released()).toBe(true);
+            expect(end.byKernel()).toBe(false);
+            expect(lanes.faults).toEqual([]);
+            expect(lanes.owner.faults).toEqual([]);
+          },
+          { bootstrapClaim: claim.buffer, releaseGate: gate.buffer },
+        );
+      } finally {
+        openGate(gate);
+      }
+    },
+    TEST_CAP_MS,
+  );
+
+  test(
+    `a lane still holding a claimed ${kind.name} release past the bound leaves an unproven stop`,
+    async () => {
+      const claim = releaseClaim();
+      const gate = new Int32Array(new SharedArrayBuffer(RELEASE_GATE_BYTES));
+      try {
+        await withTtyLanes(
+          async (lanes) => {
+            const end = await kind.open(lanes);
+            closeOnB(lanes, end);
+            await parked(gate);
+            const lane = launchedLane(lanes.bWorker, claim);
+            expect(await lane.stop()).toBe(false);
+            expect(lane.terminated).toBe(true);
+            // The Worker ended holding the release: what it held stays charged as debt.
+            expect(await end.released()).toBe(false);
+            expect(end.byKernel()).toBe(false);
+          },
+          { bootstrapClaim: claim.buffer, releaseGate: gate.buffer },
+        );
+      } finally {
+        openGate(gate);
+      }
+    },
+    TEST_CAP_MS,
+  );
+
+  test(
+    `a lane whose image is stopping leaves the ${kind.name} release to the kernel`,
+    async () => {
+      const claim = releaseClaim();
+      const gate = new Int32Array(new SharedArrayBuffer(RELEASE_GATE_BYTES));
+      try {
+        await withTtyLanes(
+          async (lanes) => {
+            const end = await kind.open(lanes);
+            closeStopAdmission(claim);
+            const closed = await lanes.b.run<{ errno: number }>(RelayLaneOp.CLOSE, end.fd);
+            expect(closed.errno).toBe(0);
+            expect(Atomics.load(gate, ReleaseGate.PARKED)).toBe(0);
+            expect(releasesClaimed(claim)).toBe(false);
+            // B's next request shows the kernel it collected the reply without claiming it.
+            const next = await lanes.b.run<FdstatResult>(RelayLaneOp.FDSTAT, end.other);
+            expect(next.errno).toBe(0);
+            await eventually(end.byKernel, true);
+            expect(await end.released()).toBe(true);
+            expect(lanes.faults).toEqual([]);
+            expect(lanes.owner.faults).toEqual([]);
+          },
+          { bootstrapClaim: claim.buffer, releaseGate: gate.buffer },
+        );
+      } finally {
+        openGate(gate);
+      }
+    },
+    TEST_CAP_MS,
+  );
+}

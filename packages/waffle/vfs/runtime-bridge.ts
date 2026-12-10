@@ -538,7 +538,7 @@ export class VfsRuntimeClient extends VfsWasiFileSystem {
   constructor(
     connection: VfsConnection,
     park?: Int32Array,
-    hooks: Pick<GuestClientOptions, "onRequest"> = {},
+    hooks: Pick<GuestClientOptions, "onRequest" | "onReleasesClaimed"> = {},
   ) {
     // A bootstrap's own connection opens nothing once the broker retired its Worker image.
     if (!claimBootstrap(connection))
@@ -552,7 +552,9 @@ export class VfsRuntimeClient extends VfsWasiFileSystem {
       attachGeneration: connection.attachGeneration,
       slotTable: connection.slotTable,
       ...(park ? { park } : {}),
+      bootstrapClaim: connection.bootstrapClaim,
       onRequest: hooks.onRequest,
+      onReleasesClaimed: hooks.onReleasesClaimed,
     });
     super(guest, connection.machineId !== undefined ? { machineId: connection.machineId } : {});
     this.connection = connection;

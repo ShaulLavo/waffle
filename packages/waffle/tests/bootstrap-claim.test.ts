@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import {
   claimBootstrap,
   clearPipeReservation,
-  closePipeReservationAdmission,
+  closeStopAdmission,
   enterPipeReservation,
   initializeBootstrapClaim,
   pipeReservationOwner,
@@ -63,7 +63,7 @@ test("a late Worker release preserves the owner tag after the broker clears the 
   const owner = pipeReservationOwner(claim);
   expect(claimBootstrap(claimed(claim))).toBe(true);
   enterPipeReservation(claim);
-  expect(closePipeReservationAdmission(claim)).toBeDefined();
+  expect(closeStopAdmission(claim)).toBeDefined();
   expect(clearPipeReservation(claim)).toBe(true);
   const stopped = Atomics.load(claim, 0);
   expect(clearPipeReservation(claim)).toBe(false);

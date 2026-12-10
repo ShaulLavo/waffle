@@ -1592,7 +1592,7 @@ export class VfsWasiFileSystem implements FileSystem {
   private closeHeldKernelFd(fd: number, incarnation: number, release: () => void): void {
     this.dropIncarnationCaches(fd);
     try {
-      if (closeHeldSlot(this.client, fd, incarnation)) release();
+      closeHeldSlot(this.client, fd, incarnation, release);
     } catch {
       // Best effort, as closeKernelFd: a slot already gone had its ring released by the kernel.
     }

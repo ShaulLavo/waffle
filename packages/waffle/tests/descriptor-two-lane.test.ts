@@ -46,6 +46,7 @@ import {
   WORD_ATTACH_GENERATION,
   WORD_STATE,
   WORD_TARGET_GENERATION,
+  WORD_WAIT_SEQ,
 } from "../vfs/transport/lane-layout.js";
 import {
   describeSlot,
@@ -61,6 +62,7 @@ import {
 } from "./fixtures/kernel-lane.js";
 import { guestModule } from "./fixtures/publication-wasm.js";
 import { GateState, OpenGate } from "./fixtures/sibling-open-gate.js";
+import type { DelayedWordStore } from "./fixtures/delayed-word-store-worker.js";
 import type { CallerContext } from "../vfs/types.js";
 import {
   connectTestVfsIdentity,
@@ -86,6 +88,9 @@ const FD_OUT = 1024;
 const PIN_TIMEOUT_MS = 10_000;
 /** How long the kernel Worker holds a sibling's attach back: far longer than B's construction. */
 const ATTACH_STALL_MS = 500;
+const WASI_EINTR = 27;
+/** When the acknowledgement a test withheld arrives anyway, if the lane failed to give up first. */
+const WITHHELD_ACK_MS = 2000;
 const GATE_POLL_MS = 50;
 const utf8 = new TextEncoder();
 
@@ -416,6 +421,47 @@ test("a sibling lane's first adopt waits for a real attach the kernel has not ye
   } finally {
     try {
       b?.dispose();
+    } finally {
+      a.dispose();
+    }
+  }
+});
+
+test("a claimed signal fails a lane's first descriptor use with EINTR while its attach is unacknowledged", () => {
+  let pending = false;
+  const identity = createTestVfsIdentity();
+  const a = createLane(connectTestVfsIdentity(identity));
+  const b = createLane(connectTestVfsIdentity(createSiblingVfsIdentity(identity)), {
+    sibling: true,
+    interruptPending: () => pending,
+  });
+  const ctrl = b.fs.client.view.ctrl;
+  let late: Worker | undefined;
+  try {
+    expect(b.fs.client.settleAttachSync()).toBe(true);
+    const attached = Atomics.load(ctrl, WORD_ATTACH_GENERATION);
+    // B looks as it does before the kernel acknowledges its attach, and a signal its image claims
+    // arrives. Should B wait anyway, the acknowledgement lands later and the call goes through.
+    Atomics.store(ctrl, WORD_ATTACH_GENERATION, 0);
+    late = new Worker(new URL("./fixtures/delayed-word-store-worker.ts", import.meta.url).href, {
+      workerData: {
+        cells: ctrl,
+        index: WORD_ATTACH_GENERATION,
+        value: attached,
+        wakeIndex: WORD_WAIT_SEQ,
+        delayMs: WITHHELD_ACK_MS,
+      } satisfies DelayedWordStore,
+    });
+    pending = true;
+    expect(b.fdstat(3).errno).toBe(WASI_EINTR);
+    // Once the handler ran and the acknowledgement arrived, the same call adopts A's descriptor.
+    pending = false;
+    Atomics.store(ctrl, WORD_ATTACH_GENERATION, attached);
+    expect(b.fdstat(3).errno).toBe(0);
+  } finally {
+    late?.terminate();
+    try {
+      b.dispose();
     } finally {
       a.dispose();
     }

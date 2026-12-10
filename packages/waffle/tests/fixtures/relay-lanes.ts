@@ -12,12 +12,13 @@ import {
   type TerminalOutputReader,
 } from "../../browser/terminal-output.js";
 import { describeResource, type Stream } from "../../core/descriptors.js";
-import { RIGHT_FD_READ, RIGHT_FD_WRITE, RIGHT_POLL_FD_READWRITE } from "../../core/rights.js";
 import { PipeController } from "../../proc/pipes.js";
 import type { VfsConnection, VfsIdentity } from "../../vfs/runtime-bridge.js";
 import { createKernelLane, type KernelLane } from "./kernel-lane.js";
 import type { TtyLaneArea } from "./tty-lane-transport.js";
 import {
+  PIPE_READ_RIGHTS,
+  PIPE_WRITE_RIGHTS,
   RELAY_CONTROL_BYTES,
   relayLanePreview1,
   type RelayLaneOpName,
@@ -36,8 +37,6 @@ const ROOT_DIRECTORY = "root";
 const IOVEC = 64;
 const NBYTES = 96;
 const DATA = 512;
-const PIPE_READ_RIGHTS = RIGHT_FD_READ | RIGHT_POLL_FD_READWRITE;
-const PIPE_WRITE_RIGHTS = RIGHT_FD_WRITE | RIGHT_POLL_FD_READWRITE;
 /** How long a test waits for a lane in another realm before it fails rather than hangs. */
 const HANG_CAP_MS = 10_000;
 /** How long a blocked operation gets to show it is still blocked. */
@@ -152,6 +151,13 @@ export interface RelayLanes {
   readonly terminal: RootTerminal;
   /** A pipe `lane` (A by default) installs. */
   pipe(options?: PipeOptions, lane?: KernelLane): RelayPipe;
+  /**
+   * A pipe whose notice reached the page, as `pipe` makes one, that no lane installed yet: the
+   * page serves it to the kernel should the kernel release a ring of it.
+   */
+  servedPipe(): PipeController;
+  /** The Worker lane B runs in. */
+  readonly bWorker: Worker;
 }
 
 interface HeldNotices {
@@ -165,7 +171,14 @@ export interface RelayLaneOptions {
   readonly tty?: TtyLaneArea;
   /** The page's handling of a terminal hold the kernel retired, after it is recorded. */
   readonly terminalReleased?: (endpointId: number, installer: number) => void;
+  /** Lane B's image's bootstrap claim word, which marks its release section. */
+  readonly bootstrapClaim?: SharedArrayBuffer;
+  /** Where lane B stops between claiming a reply's releases and running them (`ReleaseGate`). */
+  readonly releaseGate?: SharedArrayBuffer;
 }
+
+/** What lane B's start carries besides its connection and wait cells. */
+type RemoteLaneStart = Pick<RelayLaneOptions, "tty" | "bootstrapClaim" | "releaseGate">;
 
 /** Start lane B in `worker` on `connection`, and run each operation in order. */
 async function startRemoteLane(
@@ -174,7 +187,7 @@ async function startRemoteLane(
   wake: Int32Array,
   control: Int32Array,
   terminal: TerminalOutputConnection,
-  tty: TtyLaneArea | undefined,
+  extra: RemoteLaneStart,
 ): Promise<RemoteLane> {
   let queue: Promise<unknown> = Promise.resolve();
   const answer = () =>
@@ -188,7 +201,16 @@ async function startRemoteLane(
     });
   const ready = answer();
   worker.postMessage(
-    { type: "start", connection, wake: wake.buffer, control: control.buffer, terminal, tty },
+    {
+      type: "start",
+      connection,
+      wake: wake.buffer,
+      control: control.buffer,
+      terminal,
+      tty: extra.tty,
+      bootstrapClaim: extra.bootstrapClaim,
+      releaseGate: extra.releaseGate,
+    },
     [connection.port],
   );
   await ready;
@@ -320,12 +342,12 @@ export async function withRelayLanes(
       wake,
       control,
       terminal.open().connection,
-      options.tty,
+      options,
     );
     const first = a;
-    const pipe = (options: PipeOptions = {}, lane = first): RelayPipe => {
+    const servedPipe = (ownWake = false): PipeController => {
       const controller = new PipeController(
-        options.ownWake
+        ownWake
           ? { capacity: 64, wake: new Int32Array(new SharedArrayBuffer(4)) }
           : { capacity: 64, wake, sharedDirectoryWake: true },
       );
@@ -334,6 +356,10 @@ export async function withRelayLanes(
         attached.set(id, controller);
         pipes.attached(id);
       });
+      return controller;
+    };
+    const pipe = (options: PipeOptions = {}, lane = first): RelayPipe => {
+      const controller = servedPipe(options.ownWake);
       const [read, write] = lane.wasi.descriptors.addPipe(
         describeResource(controller.retain(PIPE_PID, "read")),
         describeResource(controller.retain(PIPE_PID, "write")),
@@ -365,6 +391,8 @@ export async function withRelayLanes(
       holdNotices,
       terminal,
       pipe,
+      servedPipe: () => servedPipe(),
+      bWorker: worker,
     });
   } finally {
     worker?.terminate();

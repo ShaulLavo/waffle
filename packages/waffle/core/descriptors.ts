@@ -30,6 +30,7 @@ import {
   type FileStat,
   type GrantRightCheck,
   type KernelBinding,
+  type LockWaitControl,
   type KernelEndpoint,
   type SlotCacheSnapshot,
   type SlotGrantView,
@@ -239,6 +240,8 @@ export class DescriptorTable {
   readonly #tableId = nextTableId++;
   readonly #forkStack: ForkTableSnapshot[] = [];
   #control?: DescriptorControl;
+  /** How a wait on the kernel inside a descriptor lookup ends: as the guest call's own waits do. */
+  #wait?: LockWaitControl;
   /** Handles a bulk close releases together, in one kernel call, once it finishes. */
   #pendingReleases: FileHandle[] | undefined;
   #onClose?: (entry: Descriptor) => void;
@@ -246,8 +249,11 @@ export class DescriptorTable {
   get inForkChild(): boolean {
     return this.#forkStack.length > 0;
   }
-  /** Attach the kernel descriptor-control bridge for slot-cache validation and fd control. */
-  attachKernelControl(control: DescriptorControl | undefined): void {
+  /**
+   * Attach the kernel descriptor-control bridge for slot-cache validation and fd control. `wait`
+   * ends the waits a lookup makes on the kernel as the guest call's own waits end.
+   */
+  attachKernelControl(control: DescriptorControl | undefined, wait?: LockWaitControl): void {
     // Kernel slot installs and closes are synchronous lane calls, so they need a realm that blocks.
     if (control && !control.canBlock()) {
       throw new ErrorConstructor(
@@ -256,6 +262,7 @@ export class DescriptorTable {
       );
     }
     this.#control = control;
+    this.#wait = wait;
     if (!control) return;
     mapForEach(this.#reserved, (_reserved, fd) => this.#reserveKernelFd(fd));
     // On a kernel-attached table the kernel slot number is the descriptor number.
@@ -490,7 +497,7 @@ export class DescriptorTable {
   #unboundSlotAt(fd: number): boolean {
     const control = this.#control;
     if (!control || mapHas(this.#reserved, fd) || isRuntimeFd(fd)) return false;
-    return control.slotOccupied(fd);
+    return control.slotOccupied(fd, this.#wait);
   }
   /** Publish a direct-plane hazard-pointer pin for `fd`'s underlying kernel slot, if backed. */
   pinSlot(fd: number, requiredAccess = 0): SlotCacheSnapshot | undefined {
@@ -1051,7 +1058,7 @@ export class DescriptorTable {
   #processDescriptors(): number[] {
     const numbers = new MapConstructor<number, true>();
     mapForEach(this.entries, (_entry, fd) => mapSet(numbers, fd, true));
-    const slots = this.#control?.listSlots() ?? [];
+    const slots = this.#control?.listSlots(this.#wait) ?? [];
     for (let index = 0; index < slots.length; index++) mapSet(numbers, slots[index]!, true);
     const fds: number[] = [];
     mapForEach(numbers, (_present, fd) => arrayAppend(fds, fd));
@@ -1230,7 +1237,7 @@ export class DescriptorTable {
   /** Whether the kernel holds a slot at `fd` other than `binding`'s own. */
   #kernelSlotTaken(fd: number, binding: Binding): boolean {
     const control = this.#control;
-    if (!control?.slotOccupied(fd)) return false;
+    if (!control?.slotOccupied(fd, this.#wait)) return false;
     const handle = bindingHandle(binding);
     return handle === undefined || control.inspectHandle(handle)?.kernelFd !== fd;
   }

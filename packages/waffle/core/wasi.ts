@@ -132,6 +132,7 @@ import {
   watchOpen,
   watchRead,
   watchTable,
+  wasiWaitControl,
 } from "./wasi/poll-locks.js";
 import {
   createTarget,
@@ -249,7 +250,7 @@ export class Wasi {
         throw new RangeError("invalid or duplicate reserved descriptor number");
       reserved.add(fd);
     }
-    this.descriptors.attachKernelControl(opts.fs.descriptorControl);
+    this.descriptors.attachKernelControl(opts.fs.descriptorControl, wasiWaitControl(opts));
     // A `/dev/null` slot another lane opened is the same device here.
     this.descriptors.setDeviceMaterializer(DeviceEndpoint.NULL, () => createNullDevice());
     // The kernel never allocates the host-call number, so no descriptor can collide with it.
