@@ -20,9 +20,16 @@ import { isCollectedProcess } from "../../proc/directory.js";
 import { ExecutableFormatError } from "../../proc/start-failure.js";
 import { isSignalImportName } from "../../proc/abi/signal-handlers.js";
 import type { SignalDispatcher } from "../../proc/abi/signal-dispatcher.js";
-import { requestSignal, signalPending, type SignalView, SignalAction } from "../../proc/signals.js";
+import {
+  claimedSignalPending,
+  requestSignal,
+  SignalAction,
+  SignalClaim,
+  type SignalView,
+} from "../../proc/signals.js";
 import { ProcessError, ProcessExitKind, Signal } from "../../proc/types.js";
 import type {
+  ImageOwnerOptions,
   WorkerProcessClient,
   WorkerProcessClientOptions,
   WorkerProcessMessage,
@@ -84,6 +91,8 @@ interface ProcessBindingOptions {
   onExecCommit(handoff: ExecDescriptorHandoff): void;
   onThreadSpawn(): void;
   processOwner?: WorkerProcessOwner;
+  /** The image's signal claim, which its owner terminal transport takes. */
+  signalClaim: SignalClaim;
   signalView?: SignalView;
   ttyTransport?(): TtyEndpointTransport;
   importSocket?: (kernelFd: number, handle: number) => Stream;
@@ -164,6 +173,9 @@ export function processBindingOptions(
     };
   };
 
+  const owner: ImageOwnerOptions = options.processOwner
+    ? { processOwner: options.processOwner, signalClaim: options.signalClaim }
+    : {};
   return {
     transport,
     descriptors,
@@ -193,7 +205,7 @@ export function processBindingOptions(
     describeSpawn,
     ...(options.park ? { park: options.park } : {}),
     ...(options.parkIfStopped ? { parkIfStopped: options.parkIfStopped } : {}),
-    ...(options.processOwner ? { processOwner: options.processOwner } : {}),
+    ...owner,
     ...(options.signalView ? { signalView: options.signalView } : {}),
   };
 }
@@ -356,11 +368,16 @@ export async function prepareKernelSockets(options: {
   });
 }
 
+/**
+ * The image's interrupt probe: the pending work its claim observes (`claimedSignalPending`), or
+ * the executor's own probe for an executor-owned signal transport.
+ */
 export function workerSignalProbe(
   signalView: SignalView | undefined,
   executor: { interruptPending?(): boolean },
+  claim: SignalClaim,
 ): (() => boolean) | undefined {
-  if (signalView) return () => signalPending(signalView.signals);
+  if (signalView) return () => claimedSignalPending(claim, signalView.signals);
   if (executor.interruptPending) return () => executor.interruptPending!();
   return undefined;
 }
@@ -516,6 +533,7 @@ export function createWorkerWasi<R extends RuntimeWorkerRequest>(options: {
   readonly reservedFds: number[];
   readonly interrupt: ControlCells | undefined;
   readonly signalView: SignalView | undefined;
+  readonly signalClaim: SignalClaim;
   readonly executor: WorkerExecutor<R> | HostProgramExecutor<R>;
   readonly forkController: WorkerForkController | undefined;
   readonly namespaces: WebAssembly.Imports | undefined;
@@ -555,7 +573,7 @@ export function createWorkerWasi<R extends RuntimeWorkerRequest>(options: {
     ...(options.runtimeState?.wake ? { directoryWake: options.runtimeState.wake } : {}),
     guardImport: () => options.forkController?.assertNotLanding(),
     interrupt: options.interrupt,
-    interruptPending: workerSignalProbe(options.signalView, options.executor),
+    interruptPending: workerSignalProbe(options.signalView, options.executor, options.signalClaim),
     ...(options.signalDispatcher ? { signalDispatcher: options.signalDispatcher } : {}),
     ...(options.raiseSigpipe ? { raiseSigpipe: options.raiseSigpipe } : {}),
     wait: (word, expected, ms) => {
