@@ -1,7 +1,7 @@
 import { fileURLToPath } from "node:url";
 import { YAML } from "bun";
 import { expect, setDefaultTimeout, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -14,8 +14,9 @@ const workflow = readFileSync(
   "utf8",
 );
 const archiveAction = "./.github/actions/ubuntu-main-archive";
-const fullInstallCommand = "bunx playwright install --with-deps chromium firefox webkit";
-const parallelInstallCommand = "bunx playwright install --with-deps chromium firefox";
+const browsersAction = "./.github/actions/playwright-browsers";
+const fullBrowsers = "chromium firefox webkit";
+const parallelBrowsers = "chromium firefox";
 const browserJobNames = ["browser-parallel", "browser-webkit"] as const;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -127,23 +128,69 @@ function jobSteps(name: string) {
   return Array.isArray(job.steps) ? job.steps.map(record) : [];
 }
 
-test("the main-archive action immediately precedes the Playwright install in every browser shard", () => {
+function browserInstallIndex(steps: readonly Record<string, unknown>[], browsers: string) {
+  return steps.findIndex(
+    (step) => step.uses === browsersAction && record(step.with ?? {}).browsers === browsers,
+  );
+}
+
+function browsersActionSteps() {
+  const action = record(
+    YAML.parse(
+      readFileSync(new URL(`../../.${browsersAction}/action.yml`, import.meta.url), "utf8"),
+    ),
+  );
+  const steps = record(action.runs).steps;
+  if (!Array.isArray(steps)) throw new Error("expected browser action steps");
+  return steps.map(record);
+}
+
+test("every browser shard installs its engines once through the Playwright browsers action", () => {
   const expected: readonly [(typeof browserJobNames)[number], string][] = [
-    ["browser-parallel", parallelInstallCommand],
-    ["browser-webkit", fullInstallCommand],
+    ["browser-parallel", parallelBrowsers],
+    ["browser-webkit", fullBrowsers],
   ];
-  for (const [name, command] of expected) {
+  for (const [name, browsers] of expected) {
     const steps = browserSteps(name);
-    const install = steps.findIndex((step) => step.run === command);
-    expect(install, name).toBeGreaterThan(0);
-    expect(steps[install - 1]?.uses, name).toBe(archiveAction);
-    expect(steps[install - 1]?.if, name).toBe(steps[install]?.if);
-    expect(steps[install]?.run, name).toBe(command);
+    expect(browserInstallIndex(steps, browsers), name).toBeGreaterThan(0);
     expect(
-      steps.filter((step) => step.run === command),
+      steps.filter((step) => step.uses === browsersAction),
       name,
     ).toHaveLength(1);
   }
+});
+
+test("no workflow lets Playwright run apt itself", () => {
+  const directory = new URL("../../../.github/workflows/", import.meta.url);
+  for (const file of readdirSync(directory)) {
+    const text = readFileSync(new URL(file, directory), "utf8");
+    expect(text, file).not.toMatch(/playwright install[^\n]*--with-deps/);
+    expect(text, file).not.toMatch(/playwright install-deps(?! --dry-run)/);
+  }
+});
+
+test("the Playwright browsers action keeps installed packages and gates on Playwright's check", () => {
+  const [archive, install, ...rest] = browsersActionSteps();
+  expect(rest).toHaveLength(0);
+  expect(archive?.uses).toBe(archiveAction);
+  const command = install?.run;
+  if (typeof command !== "string") throw new Error("expected an install command");
+  expect(command).not.toContain("/etc/apt");
+  expect(command).toContain('echo \'APT::Get::Upgrade "false";\' > "$probe_config"');
+  const lines = command.split("\n").map((line) => line.trim());
+  const installs = lines.filter(
+    (line) => line.startsWith("sudo") && line.includes("apt-get install"),
+  );
+  expect(installs).toHaveLength(1);
+  expect(installs[0]).toContain("apt-get install -y --no-upgrade --no-install-recommends");
+  const probes = lines.filter(
+    (line) => !line.startsWith("#") && line.includes("install-deps --dry-run"),
+  );
+  expect(probes).toHaveLength(2);
+  for (const probe of probes) expect(probe).toContain('APT_CONFIG="$probe_config" bunx playwright');
+  expect(command.trimEnd().split("\n").at(-1)).toBe(
+    'APT_CONFIG="$probe_config" bunx playwright install-deps --dry-run "${browsers[@]}"',
+  );
 });
 
 test("every workflow apt-get install runs right after the main-archive action", () => {
@@ -218,10 +265,10 @@ test("browser shards pin the runner image their cached Playwright browsers were 
 test("Playwright cache key comes from the resolved browser revisions and OS release", () => {
   expect(cacheKeyCommand("browser-parallel")).toBe(cacheKeyCommand("browser-webkit"));
   const expectations: readonly [(typeof browserJobNames)[number], string, string][] = [
-    ["browser-parallel", parallelInstallCommand, "actions/cache/restore@v4"],
-    ["browser-webkit", fullInstallCommand, "actions/cache@v4"],
+    ["browser-parallel", parallelBrowsers, "actions/cache/restore@v4"],
+    ["browser-webkit", fullBrowsers, "actions/cache@v4"],
   ];
-  for (const [name, installCommand, cacheAction] of expectations) {
+  for (const [name, browsers, cacheAction] of expectations) {
     const steps = browserSteps(name);
     const resolve = steps.findIndex((step) => step.name === cacheKeyName);
     const cache = steps.findIndex(
@@ -230,7 +277,7 @@ test("Playwright cache key comes from the resolved browser revisions and OS rele
     const packages = steps.findIndex(
       (step) => step.run === "bun install --frozen-lockfile --ignore-scripts",
     );
-    const install = steps.findIndex((step) => step.run === installCommand);
+    const install = browserInstallIndex(steps, browsers);
     expect(packages, name).toBeGreaterThanOrEqual(0);
     expect(resolve, name).toBeGreaterThan(packages);
     expect(cache, name).toBe(resolve + 1);

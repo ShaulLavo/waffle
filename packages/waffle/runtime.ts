@@ -602,10 +602,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
         processesPrivate: () => !processesHandedOut,
         hostIdentity,
         filesystem: {
-          connect: (identity, operations, park) =>
-            operations
-              ? filesystem.connectObserved(identity, operations, park)
-              : filesystem.connect(identity, undefined, park),
+          connect: (identity, park) => filesystem.connect(identity, park),
           connectSibling: (identity, park) => filesystem.connectSibling(identity, park),
           detachSibling: (sibling) => filesystem.detachSibling(sibling),
           revoke: (identity) => filesystem.revoke(identity),

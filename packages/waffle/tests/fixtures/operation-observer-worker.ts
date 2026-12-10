@@ -3,7 +3,6 @@ import type { RuntimeWorkerMessage, RuntimeWorkerRequest } from "../../browser/w
 import { poisonProcessIntrinsics } from "./process-intrinsics.js";
 
 const nativePost = globalThis.postMessage.bind(globalThis);
-const nativeApply = Reflect.apply;
 const scope = globalThis as unknown as {
   onmessage: (event: MessageEvent<RuntimeWorkerRequest | ObservedPreview1Bootstrap>) => void;
   postMessage: (message: RuntimeWorkerMessage, transfer?: Transferable[]) => void;
@@ -23,13 +22,6 @@ scope.postMessage = (message, transfer) => {
 scope.onmessage = async ({ data }) => {
   const { bootstrap, bootstrapObservedPreview1, preview1Executor } =
     await import("../../browser/worker.js");
-  const { VfsWasiFileSystem } = await import("../../vfs/wasi/adapter.js");
-  const resolve = VfsWasiFileSystem.prototype.resolve;
-  VfsWasiFileSystem.prototype.resolve = function (...args) {
-    const value = nativeApply(resolve, this, args);
-    if (typeof value === "number") nativePost({ type: "operation-errno-audit", errno: value });
-    return value;
-  };
   if (!Array.isArray(data)) {
     await bootstrap(data, preview1Executor);
     return;

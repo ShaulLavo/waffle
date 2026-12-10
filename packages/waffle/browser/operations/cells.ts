@@ -6,15 +6,6 @@ import {
 } from "../../proc/intrinsics/core.js";
 import type { GuestOperationBinding, OperationBinding } from "./protocol.js";
 
-export const OPERATION_SLOTS = 16;
-const ROW_WORDS = 20;
-export const OPERATION_BYTES = OPERATION_SLOTS * ROW_WORDS * 8;
-export const MAX_VALUE = 0xffffffff;
-const MASK = 0xffffffffn;
-
-export const PIPE_OFFSET = 0;
-export const RESOLVE_OFFSET = 9;
-export const ACKNOWLEDGED = 18;
 export const Field = {
   sequence: 0,
   active: 1,
@@ -24,18 +15,19 @@ export const Field = {
   completed: 5,
   cancelled: 6,
   failed: 7,
-  timed: 8,
 } as const;
+
+export const OPERATION_SLOTS = 16;
+const ROW_WORDS = Object.keys(Field).length;
+export const OPERATION_BYTES = OPERATION_SLOTS * ROW_WORDS * 8;
+export const MAX_VALUE = 0xffffffff;
+const MASK = 0xffffffffn;
 
 export const Result = {
   completed: 1,
   signalPending: 2,
   processStop: 3,
-  filesystemCancelled: 4,
-  pollError: 5,
-  resolveError: 6,
-  transportError: 7,
-  submissionError: 8,
+  pollError: 4,
 } as const;
 export type ResultName = keyof typeof Result;
 export type ResultCode = (typeof Result)[ResultName];

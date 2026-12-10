@@ -47,9 +47,10 @@ jobs:
           toolchain: 1.98.1
           targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
       - run: bun install --frozen-lockfile --ignore-scripts
-      - uses: ./.github/actions/ubuntu-main-archive
       - name: Install Chromium and its system dependencies
-        run: bunx playwright install --with-deps chromium
+        uses: ./.github/actions/playwright-browsers
+        with:
+          browsers: chromium
       - name: Build the OCI archive and import it by digest
         id: image
         run: |

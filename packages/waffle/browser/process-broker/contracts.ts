@@ -25,7 +25,6 @@ import type { ThreadLaunchOptions } from "../../thread/runtime-protocol.js";
 import type { GraphicsGrant } from "../display/protocol.js";
 import type { NetworkEgress } from "../net/outbound.js";
 import type { KernelSocketRouter } from "../net/socket-router.js";
-import type { OperationBinding } from "../operations/protocol.js";
 import type { Preview1Network } from "../preview1-network-types.js";
 import type { RuntimeHostIdentity } from "../process-context.js";
 import type { ProcessStartRecord } from "../process-start.js";
@@ -146,11 +145,7 @@ export interface ProcessFilesystem {
   onOwnerLost?(listener: () => void): () => void;
   /** Resolve the VFS pid owning an attached guest lane id, if still live. */
   pidForLane?(laneId: number): number | undefined;
-  connect(
-    identity: FilesystemIdentity,
-    operations?: OperationBinding,
-    park?: ParkKernelHold,
-  ): FilesystemConnection;
+  connect(identity: FilesystemIdentity, park?: ParkKernelHold): FilesystemConnection;
   connectSibling?(identity: FilesystemIdentity, park?: ParkKernelHold): FilesystemConnection;
   detachSibling?(sibling: FilesystemIdentity): void;
   revoke(identity: FilesystemIdentity): void;

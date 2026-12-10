@@ -238,10 +238,10 @@ export class LocalBrowserDriver implements Driver {
       throw error;
     }
   }
-  stop(): Promise<DriverCleanup> {
-    return (this.stopping ??= this.stopOnce());
+  stop(signal?: AbortSignal): Promise<DriverCleanup> {
+    return (this.stopping ??= this.stopOnce(signal));
   }
-  private async stopOnce(): Promise<DriverCleanup> {
+  private async stopOnce(signal: AbortSignal | undefined): Promise<DriverCleanup> {
     // An async wrapper turns a synchronous stop failure into a rejection, so every owner stops.
     const results = await Promise.allSettled(
       Array.from(this.observations.values(), async (owner) => owner.stop()),
@@ -254,7 +254,7 @@ export class LocalBrowserDriver implements Driver {
       // succeeded, so an unconfirmed close is reported instead of waiting on them.
       if (this.suppliedPage)
         await bounded(this.suppliedPage.close(), suppliedPageCloseMs, "supplied page close");
-      await this.lifecycle.close();
+      await this.lifecycle.close(signal);
       await Promise.allSettled(this.evaluations);
     } catch (error) {
       failures.push(error);

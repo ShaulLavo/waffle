@@ -41,6 +41,24 @@ export interface BrowserProcessTree {
   kill(deadline?: number): Promise<Signalled>;
   /** A process listing for a teardown diagnostic. */
   describe(pids: readonly number[]): Promise<string>;
+  /** Watches the browser's groups for their last process to exit, without signalling any. */
+  exitWatch(): GroupExit;
+}
+
+/** One inventory of a watched group. */
+export interface GroupExitRound {
+  /** Members still running. */
+  readonly running: readonly number[];
+  /**
+   * True only when this inventory and the one before it found no running member and no member
+   * not already seen to exit, so nothing a member forked before exiting can be missing.
+   */
+  readonly settled: boolean;
+}
+
+/** Repeated inventories of the groups of a browser whose leader is gone. */
+export interface GroupExit {
+  poll(): Promise<GroupExitRound>;
 }
 
 /** A browser's first process: it leads the group, and its start time pins its identity. */
@@ -155,6 +173,61 @@ function launchedLeader(pid: number, tag: string): BrowserLeader | undefined {
   }
 }
 
+/** True while `pid` is still the process that started at `start` and some thread of it runs. */
+async function runningAs(pid: number, start: string): Promise<boolean> {
+  const handle = ProcessHandle.open(pid);
+  if (!handle) return false;
+  try {
+    return (await stat(pid))?.start === start && !handle.exited();
+  } finally {
+    handle.close();
+  }
+}
+
+/**
+ * Watches process groups by number, since their leaders are gone. A helper can fork and exit
+ * between the scan of `/proc` and the check of its liveness, so a member seen exiting keeps its
+ * round unsettled: only a later scan, which begins after that exit, can include every child it
+ * forked. A member can also fork and be reaped between the listing of `/proc` and the read of
+ * its stat, leaving no trace in that round, so the watch settles only on its second quiet round
+ * in a row, whose listing includes that child. This tolerates one such missed handoff, not the
+ * same race in both rounds; the browser supervisor stays the final fence. Each process is
+ * identified by its PID and start time.
+ */
+class GroupExitWatch implements GroupExit {
+  readonly #exited = new Map<number, string>();
+  #quiet = false;
+  constructor(
+    private readonly groups: readonly number[],
+    /** Runs between a round's scan and its liveness checks. */
+    private readonly scanned: () => void | Promise<void> = () => {},
+  ) {}
+  async poll(): Promise<GroupExitRound> {
+    const ids = processIds();
+    const stats = await Promise.all(ids.map(stat));
+    const members = ids.flatMap((pid, index) => {
+      const found = stats[index];
+      return found && this.groups.includes(found.group) ? [{ pid, start: found.start }] : [];
+    });
+    await this.scanned();
+    const running: number[] = [];
+    let exitSeen = false;
+    for (const { pid, start } of members) {
+      if (this.#exited.get(pid) === start) continue;
+      if (await runningAs(pid, start)) {
+        running.push(pid);
+        continue;
+      }
+      this.#exited.set(pid, start);
+      exitSeen = true;
+    }
+    const quiet = running.length === 0 && !exitSeen;
+    const settled = quiet && this.#quiet;
+    this.#quiet = quiet;
+    return { running, settled };
+  }
+}
+
 /** True when `found` is `leader`: the same start time, still leading its group. */
 function isLeader(found: Stat | undefined, leader: BrowserLeader): boolean {
   return found?.start === leader.start && found.group === leader.pid;
@@ -244,10 +317,19 @@ async function provenGroup(leader: BrowserLeader): Promise<ProcessHandle[] | und
   }
 }
 
-function unproven(leader: BrowserLeader, live: readonly number[]): Error {
-  return new Error(
-    `Browser leader ${leader.pid} is gone, so processes ${live.join(", ")} in its group cannot be proven to be the browser's; none was signalled`,
-  );
+/**
+ * The browser's leader is gone while processes remain in its group. They cannot be proven to be
+ * the browser's, so none was signalled.
+ */
+export class UnprovenGroupError extends Error {
+  constructor(
+    readonly leader: number,
+    readonly live: readonly number[],
+  ) {
+    super(
+      `Browser leader ${leader} is gone, so processes ${live.join(", ")} in its group cannot be proven to be the browser's; none was signalled`,
+    );
+  }
 }
 
 function sendAll(handles: readonly ProcessHandle[], signal: NodeJS.Signals): string[] {
@@ -272,7 +354,7 @@ export async function signalGroup(
   const handles = await provenGroup(leader);
   if (!handles) {
     const live = await liveInGroup(leader.pid);
-    if (live.length) throw unproven(leader, live);
+    if (live.length) throw new UnprovenGroupError(leader.pid, live);
     return new SignalledGroup(leader.pid, []);
   }
   const failures =
@@ -349,6 +431,14 @@ export class LaunchedBrowserProcesses implements BrowserProcessTree {
   describe(pids: readonly number[]): Promise<string> {
     return describeProcesses(pids);
   }
+  exitWatch(): GroupExit {
+    return new GroupExitWatch(
+      this.#leaders.map((leader) => leader.pid),
+      () => this.scanned(),
+    );
+  }
+  /** Runs between an exit watch's scan and its liveness checks. Tests place a fork here. */
+  protected scanned(): void | Promise<void> {}
 }
 
 /** Launches with a tag and records the browser's leader once the launch resolves. */

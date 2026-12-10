@@ -141,7 +141,7 @@ export class HostDrive {
           this.state,
           until,
         ),
-      stop: () => driver.stop(),
+      stop: (signal) => driver.stop(signal),
       get uncertain() {
         return isUncertain();
       },

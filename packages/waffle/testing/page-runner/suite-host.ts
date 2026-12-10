@@ -374,7 +374,8 @@ function absent(): CleanupStep {
 }
 async function stopDriver(driver: Driver, ms: number): Promise<DriverCleanup> {
   try {
-    return await bounded(driver.stop(), ms, "driver teardown");
+    // The signal ends the browser's orphan wait at the same bound this report gives up at.
+    return await bounded(driver.stop(AbortSignal.timeout(ms)), ms, "driver teardown");
   } catch (error) {
     return {
       session: { status: "unconfirmed", detail: String(error) },

@@ -141,8 +141,8 @@ export async function guestWatchCase(
     registry,
     processOwnerWorker,
     filesystem: {
-      connect(identity, operations, park) {
-        return page.connect(identity, operations, park);
+      connect(identity, park) {
+        return page.connect(identity, park);
       },
       revoke: (identity) => page.revoke(identity),
       reap: (identity) => page.reap(identity),

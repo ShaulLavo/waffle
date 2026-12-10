@@ -13,7 +13,6 @@ export type RuntimeFilesystem = Omit<
   | "onWatchWake"
   | "onOwnerLost"
   | "pidForLane"
-  | "connectObserved"
   | "connectSibling"
   | "stageSuccessor"
   | "initProcessCwd"
