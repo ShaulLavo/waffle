@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import type { ProcessContext, SpawnRequest } from "../proc/index.js";
 type ProcessSupervisor = import("../proc/index.js").ProcessSupervisor;
 import { isolatedProcess } from "./fixtures/isolated-process.js";
+import { sourceGraphViolations } from "./helpers/source-graph.ts";
 import { CHILD_LIMIT_MS, SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
 
 setDefaultTimeout(SUBPROCESS_TEST_MS);
@@ -1162,6 +1163,8 @@ test("generic self-raise rejects out-of-range signals and KILL bypasses raw igno
 });
 
 test("shared signal helper imports directly under Node strip-only TypeScript", () => {
+  // Every module package source loads by its `.ts` file must load the same way under Node.
+  expect(sourceGraphViolations()).toEqual([]);
   const url = new URL("../proc/signals.ts", import.meta.url).href;
   const script = `
     import assert from "node:assert/strict";
