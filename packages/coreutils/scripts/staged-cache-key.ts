@@ -75,6 +75,7 @@ export const coreutilsStagedTrackedInputPaths = [
   ".github/actions/program-optimizer",
   ".github/actions/setup-tools",
   ".github/actions/rust-build-cache",
+  ".github/actions/wasi-libc-cache",
   "packages/waffle/scripts/build-wasi-libc.sh",
   "packages/waffle/scripts/wasi-libc.json",
   "tools/tar-gz.ts",

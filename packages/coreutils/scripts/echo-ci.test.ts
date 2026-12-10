@@ -53,14 +53,14 @@ test("echo-only changes select a same-run xargs producer without repeating its u
       path,
     );
   const xargsBuild = gateSteps.find((step) => String(step.run ?? "").includes("build:xargs"));
-  const xargsQualify = gateSteps.find((step) => String(step.run ?? "").includes("xargs-artifact.ts"));
+  const xargsQualify = gateSteps.find((step) =>
+    String(step.run ?? "").includes("xargs-artifact.ts"),
+  );
   const xargsSuite = gateSteps.find(
     (step) => step.run === "bun run --cwd packages/findutils test:xargs:wasi",
   );
   const echoBuild = gateSteps.find((step) => String(step.run ?? "").includes("build:echo"));
-  const echoQualify = gateSteps.find((step) =>
-    String(step.run ?? "").includes("echo-artifact.ts"),
-  );
+  const echoQualify = gateSteps.find((step) => String(step.run ?? "").includes("echo-artifact.ts"));
   assert.ok(xargsBuild && xargsQualify && xargsSuite && echoBuild && echoQualify);
   assert.equal(
     xargsBuild.if,
@@ -142,7 +142,12 @@ test("network and singular libc caches are shared exactly and native compilation
   const artifactSteps = steps(jobs.artifacts);
   const network = artifactSteps.find((step) => step.id === "network-artifact");
   const libc = steps(producer).find((step) => step.id === "libc");
-  const gateLibc = gateSteps.find((step) => step.id === "wasi-libc-cache");
+  // The programs job restores the patched libc through the one action that owns its key.
+  assert.ok(gateSteps.some((step) => step.uses === "./.github/actions/wasi-libc-cache"));
+  const action = parse(".github/actions/wasi-libc-cache/action.yml");
+  const gateLibc = steps(action.runs).find((step) =>
+    String(step.uses).startsWith("actions/cache@"),
+  );
   assert.equal(record(gateLibc?.with).path, record(libc?.with).path);
   assert.equal(
     record(gateLibc?.with).key,
