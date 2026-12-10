@@ -155,16 +155,16 @@ async function stageSuccessor(msg: Extract<WorkerMsg, { type: "stage-successor" 
   await existing.ready;
   const { processTable, supervisor, dispatcher } = existing;
   try {
-    // A spawn always stages its record; an exec stages one only for the fds it keeps.
-    const staged = msg.task !== undefined || msg.keptFds.length > 0;
-    const kernelFds = staged
+    const kernelFds = msg.keptFds.length
       ? processTable.spawnProcess(msg.sourceContext, msg.context, msg.keptFds, 0, msg.task)
       : [];
+    const mode = msg.keptFds.length ? "adopt" : "create";
     const proc = processTable.claimSpawned(
       msg.context,
-      staged ? "adopt" : "create",
+      mode,
       msg.sourceContext,
       testCaller(msg.sourceContext),
+      msg.task,
     );
     let stagedCwd: string | null | undefined;
     if (msg.cwd !== undefined) {

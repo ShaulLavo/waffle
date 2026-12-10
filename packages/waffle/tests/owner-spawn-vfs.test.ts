@@ -378,6 +378,31 @@ test("a spawn with no inherited fds makes no kernel trip: the page's attach crea
   expect(f.diagnostics).toEqual([]);
 });
 
+test("a program name or argument holding a NUL is refused as INVAL, with or without inherited fds", async () => {
+  const f = await fixture();
+  await f.fs.writeFile("/data", "abc");
+  const bare = await f.source();
+  const inheriting = await f.source();
+  await f.inherit(inheriting, 5, "/data");
+  const calls = f.spawnCalls();
+  const attaches = f.spawnAttaches();
+  const refusal = (parent: typeof bare, request: Parameters<typeof guestRequest>[0]) =>
+    parent.client.spawnAsync(parent.pid, guestRequest(request)).then(
+      () => 0,
+      (error: { errno?: number }) => error.errno,
+    );
+  // One answer whether the spawn would stage over the kernel lane or create on the page's attach.
+  for (const parent of [bare, inheriting]) {
+    expect(await refusal(parent, { executable: "bad\0name" })).toBe(ProcessErrno.INVAL);
+    expect(await refusal(parent, { argv: ["guest", "a\0b"] })).toBe(ProcessErrno.INVAL);
+  }
+  expect(f.spawnCalls()).toEqual(calls);
+  expect(f.spawnAttaches()).toEqual(attaches);
+  for (const parent of [bare, inheriting])
+    expect(await f.retire(parent)).toMatchObject({ kind: "signaled", code: 9 });
+  expect(f.diagnostics).toEqual([]);
+});
+
 test("a live descendant still spawns after the directory's template root exited", async () => {
   const f = await fixture();
   // Independent, so the root's exit leaves it running and the directory stays adopted.
