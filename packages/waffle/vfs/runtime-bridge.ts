@@ -540,6 +540,11 @@ export function getVfsDescriptor(
   });
 }
 
+/** Loads the chunk with the relay for endpoints a process adopts from another realm. */
+export type RelayedEndpointsLoader = () => Promise<typeof import("./wasi/relayed-endpoints.js")>;
+
+const importRelayedEndpoints: RelayedEndpointsLoader = () => import("./wasi/relayed-endpoints.js");
+
 /**
  * Guest-worker runtime client wrapping `VfsGuestClient` + `VfsWasiFileSystem`.
  * Replaces legacy `FilesystemClient` inside guest workers (`browser/worker.ts`).
@@ -547,11 +552,15 @@ export function getVfsDescriptor(
 export class VfsRuntimeClient extends VfsWasiFileSystem {
   readonly connection: VfsConnection;
   private disposed = false;
+  private readonly loadRelay: RelayedEndpointsLoader;
 
   constructor(
     connection: VfsConnection,
     park?: Int32Array,
-    hooks: Pick<GuestClientOptions, "onRequest"> = {},
+    hooks: Pick<GuestClientOptions, "onRequest"> & {
+      /** Loads the endpoint relay's chunk; the production import by default. */
+      readonly loadRelay?: RelayedEndpointsLoader | undefined;
+    } = {},
   ) {
     // A bootstrap's own connection opens nothing once the broker retired its Worker image.
     if (!claimBootstrap(connection))
@@ -569,6 +578,7 @@ export class VfsRuntimeClient extends VfsWasiFileSystem {
     });
     super(guest, connection.machineId !== undefined ? { machineId: connection.machineId } : {});
     this.connection = connection;
+    this.loadRelay = hooks.loadRelay ?? importRelayedEndpoints;
   }
 
   get revoked(): boolean {
@@ -584,7 +594,7 @@ export class VfsRuntimeClient extends VfsWasiFileSystem {
   async relayedEndpoints(): Promise<(...install: RelayedEndpointInstall) => void> {
     let loaded: typeof import("./wasi/relayed-endpoints.js");
     try {
-      loaded = await import("./wasi/relayed-endpoints.js");
+      loaded = await this.loadRelay();
     } catch (cause) {
       throw new EndpointRelayLoadError(cause);
     }

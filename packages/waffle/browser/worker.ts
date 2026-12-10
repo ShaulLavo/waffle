@@ -93,6 +93,7 @@ import {
 import { defaultSignalTerminates, stopsByDefault } from "../proc/signals.js";
 import {
   VfsRuntimeClient as FilesystemClient,
+  type RelayedEndpointsLoader,
   isVfsIdentityRevoked as isRevoked,
   revokeVfsIdentity as revokeFilesystem,
 } from "../vfs/runtime-bridge.js";
@@ -325,12 +326,19 @@ function closeOptionalPort(port: MessagePort | undefined): void {
 }
 
 /** Instantiate one process using explicit capabilities; never creates a page runtime. */
+/** What a bootstrap loads, replaceable where it runs in-process. */
+export interface WorkerBootstrapLoads {
+  /** The endpoint relay's chunk; the production import by default. */
+  readonly loadRelay?: RelayedEndpointsLoader;
+}
+
 export function bootstrap<R extends RuntimeWorkerRequest>(
   req: R,
   executor: WorkerExecutor<R> | HostProgramExecutor<R>,
   host: RuntimeWorkerHost = globalThis as unknown as RuntimeWorkerHost,
+  loads: WorkerBootstrapLoads = {},
 ): Promise<void> {
-  return bootstrapWorker(req, executor, host);
+  return bootstrapWorker(req, executor, host, undefined, loads);
 }
 
 export async function bootstrapPreview1(request: RuntimeWorkerRequest): Promise<void> {
@@ -367,6 +375,7 @@ async function bootstrapWorker<R extends RuntimeWorkerRequest>(
   executor: WorkerExecutor<R> | HostProgramExecutor<R>,
   host: RuntimeWorkerHost,
   operations?: GuestOperationBinding,
+  loads: WorkerBootstrapLoads = {},
 ): Promise<void> {
   // A Worker the broker already retired is being terminated: it must not report or enter.
   if (!claimBootstrap(req.runtimeProcess)) return;
@@ -377,7 +386,7 @@ async function bootstrapWorker<R extends RuntimeWorkerRequest>(
   );
   const restoreAllocator = installSharedControlAllocator(allocateShared);
   try {
-    await bootstrapAllocated(req, executor, host, hooks, allocateShared, operations);
+    await bootstrapAllocated(req, executor, host, hooks, allocateShared, operations, loads);
   } finally {
     restoreAllocator();
   }
@@ -405,14 +414,15 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
   host: RuntimeWorkerHost,
   { postToHost, addListener, removeListener }: ReturnType<typeof captureWorkerHost>,
   allocateShared: (length: number) => SharedArrayBuffer,
-  operations?: GuestOperationBinding,
+  operations: GuestOperationBinding | undefined,
+  loads: WorkerBootstrapLoads,
 ): Promise<void> {
   postToHost({ type: WorkerMessageType.PHASE, name: "worker-start", duration: 0 });
   const lifetimeReady = startWorkerLifetime(req.lifetime, postToHost);
   let started = false;
   const recording = operations ? await captureOperations(operations) : undefined;
   const threadPark = req.parkLane ? new Int32ArrayConstructor(req.parkLane, 0, 1) : undefined;
-  const fs = new FilesystemClient(req.filesystem, threadPark);
+  const fs = new FilesystemClient(req.filesystem, threadPark, { loadRelay: loads.loadRelay });
   // Every process may adopt a relayed slot (a FIFO end, another lane's pipe end), so the relay loads
   // beside the rest of bootstrap and installs before the first adoption.
   const relayedEndpoints = fs.relayedEndpoints();

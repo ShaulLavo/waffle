@@ -11,6 +11,7 @@ import {
   RuntimeWorkerSignal,
   type RuntimeWorkerMessage,
   type RuntimeWorkerRequest,
+  type WorkerBootstrapLoads,
   type WorkerExecutor,
 } from "../browser/worker.js";
 import { createTestVfsPair as createFilesystemConnection } from "./vfs-test-fs.js";
@@ -208,6 +209,7 @@ async function fixture(
     module?: WebAssembly.Module;
     interruptible?: boolean;
     env?: Record<string, string>;
+    loads?: WorkerBootstrapLoads;
   } = {},
 ) {
   const connection = createFilesystemConnection();
@@ -250,6 +252,7 @@ async function fixture(
           if (message.type === "exit" || message.type === "error") order.push("acknowledgement");
         },
       },
+      options.loads,
     );
     return { messages, order };
   } finally {
@@ -608,6 +611,26 @@ test("generic startup failure reports 126 and never enters its injected executor
   expect(
     result.messages.filter((message) => message.type === "exit" || message.type === "error"),
   ).toMatchObject([{ type: "error", code: 126, message: expect.stringContaining("_start") }]);
+  expect(result.order).toEqual(["descriptor release", "filesystem release", "acknowledgement"]);
+});
+
+test("a process whose endpoint relay fails to load reports why and runs no guest code", async () => {
+  let ran = false;
+  const result = await fixture(
+    {
+      run() {
+        ran = true;
+        return 0;
+      },
+    },
+    { loads: { loadRelay: () => Promise.reject(new Error("chunk load failed")) } },
+  );
+  expect(ran).toBe(false);
+  expect(
+    result.messages.filter((message) => message.type === "exit" || message.type === "error"),
+  ).toMatchObject([
+    { type: "error", message: expect.stringContaining("endpoint relay failed to load") },
+  ]);
   expect(result.order).toEqual(["descriptor release", "filesystem release", "acknowledgement"]);
 });
 
