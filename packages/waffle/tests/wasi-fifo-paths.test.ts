@@ -283,7 +283,7 @@ test("path_truncate sets a regular file's size and refuses a directory or FIFO b
   expect(g.truncate("file/", 0n)).toBe(ENOTDIR);
   expect(g.truncate("dangling", 0n)).toBe(ENOENT);
   expect(g.truncate("file", 1n << 63n)).toBe(EFBIG);
-  expect(g.fs.readFile("/file").length).toBe(3);
+  expect(g.fs.readFile("/file")?.length).toBe(3);
 });
 
 test("path_open_mode's write bit refuses a directory, and O_CREAT does too", () => {

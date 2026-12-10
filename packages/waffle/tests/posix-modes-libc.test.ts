@@ -195,19 +195,19 @@ describe.skipIf(!fixtures)("shared libc file modes, umask, identity and mkstemp"
     },
   );
 
-  test("profile hooks that return ENOSYS fall back to Preview 1's private creation", async () => {
+  test("an open hook's ENOSYS is final: mkstemp fails and creates nothing", async () => {
     const module = await fixtureModule("posix-modes.wasm");
-    fs!.mkdirp("/fallback");
+    fs!.mkdirp("/no-profile");
     const calls = { count: 0 };
     const result = runPreview1(
       fs!,
       module,
-      ["mkstemp-once", "/fallback"],
+      ["mkstemp-once", "/no-profile"],
       constantRandom(2, calls),
       false,
     );
-    expect(result).toEqual({ exit: 0, lines: ["mkstemp-once once.CCCCCC"] });
-    expect(fs!.stat(fs!.lookupHandle("/fallback/once.CCCCCC", true)!).mode).toBe(0o600);
+    expect(result).toEqual({ exit: 0, lines: ["mkstemp-once -1 ENOSYS once.XXXXXX"] });
+    expect(Array.from(fs!.readdir(fs!.preopen("/no-profile")), (entry) => entry.name)).toEqual([]);
   });
 
   test("mkstemp retries a name collision and leaves the existing file alone", async () => {

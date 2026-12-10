@@ -420,15 +420,15 @@ test.skipIf(!fixtures)(
         runtime_net: runtimeNet,
       },
     });
-    let preview1: StockPreview1 | undefined;
+    const stock: { preview1?: StockPreview1 } = {};
     wasi.extendFilesystem(
       stockRuntimeFs(
-        () => preview1!,
+        () => stock.preview1!,
         () => bound.memory!,
       ),
     );
     const imports = wasi.imports(module);
-    preview1 = imports.wasi_snapshot_preview1 as unknown as StockPreview1;
+    stock.preview1 = imports.wasi_snapshot_preview1 as unknown as StockPreview1;
     const instance = new WebAssembly.Instance(module, imports);
     bound.memory = instance.exports.memory as WebAssembly.Memory;
     bound.dispatch = instance.exports.__waffle_signal_dispatch;
@@ -515,10 +515,10 @@ test.skipIf(!fixtures)(
         runtime_net: runtimeNet,
       },
     });
-    let stockPreview1: StockPreview1 | undefined;
+    const stock: { preview1?: StockPreview1 } = {};
     wasi.extendFilesystem(
       stockRuntimeFs(
-        () => stockPreview1!,
+        () => stock.preview1!,
         () => bound.memory!,
       ),
     );
@@ -537,7 +537,7 @@ test.skipIf(!fixtures)(
         return preview1Base.fd_close!(fd);
       },
     };
-    stockPreview1 = preview1 as unknown as StockPreview1;
+    stock.preview1 = preview1 as unknown as StockPreview1;
     const instance = new WebAssembly.Instance(module, {
       ...imports,
       wasi_snapshot_preview1: preview1,
