@@ -136,7 +136,6 @@ export interface ResolvedPath {
   name: string;
   node: FileHandle | undefined;
   trailingSlash: boolean;
-  terminalDot: boolean;
 }
 /**
  * What an embedder's `FileSystem.resolve()` returns. `trailingSlash` must be the literal `true`
@@ -205,7 +204,6 @@ export function isCooperativePath(value: unknown): value is CooperativePath {
     result.kind === "inode" &&
     typeof result.name === "string" &&
     typeof result.trailingSlash === "boolean" &&
-    typeof result.terminalDot === "boolean" &&
     validLookupHandle(result.parent) &&
     validLookupHandle(result.node)
   );

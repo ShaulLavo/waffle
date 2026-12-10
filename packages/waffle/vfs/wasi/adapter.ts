@@ -551,7 +551,7 @@ export class VfsWasiFileSystem implements FileSystem {
     res: CachedStatAt,
     openDir?: FileHandle,
   ): ResolvedPath | number {
-    const { parent, leaf, trailingSlash, terminalDot } = splitParentAndLeaf(path);
+    const { parent, leaf, trailingSlash } = splitParentAndLeaf(path);
     if (res.kind === CachedStatKind.ENOENT && !res.parentExists) return 44;
     const reuseOpenDir =
       parent === "" && openDir !== undefined && this.handles.get(openDir)?.kind === "open";
@@ -564,7 +564,7 @@ export class VfsWasiFileSystem implements FileSystem {
           rooted,
         });
     if (res.kind === CachedStatKind.ENOENT) {
-      return { parent: parentHandle, name: leaf, node: undefined, trailingSlash, terminalDot };
+      return { parent: parentHandle, name: leaf, node: undefined, trailingSlash };
     }
     const nodeHandle = this.registerTransient({
       kind: "transient",
@@ -575,7 +575,7 @@ export class VfsWasiFileSystem implements FileSystem {
       stat: res.stat,
       epoch: this.client.currentNamespaceEpoch,
     });
-    return { parent: parentHandle, name: leaf, node: nodeHandle, trailingSlash, terminalDot };
+    return { parent: parentHandle, name: leaf, node: nodeHandle, trailingSlash };
   }
 
   resolveCooperative(

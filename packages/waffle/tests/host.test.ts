@@ -187,7 +187,6 @@ test("core uses only the filesystem contract and accepts a zero-valued opaque ha
       name: "file",
       node: 0,
       trailingSlash: false,
-      terminalDot: false,
     }),
     stat: (handle: number) => {
       expect(handle).toBe(0);
@@ -250,7 +249,6 @@ test("an embedder's trailingSlash marks a terminal device path only when it is a
       name: "tty",
       node: 0,
       trailingSlash: trailingSlash as boolean,
-      terminalDot: false,
     }),
     stat: () => ({
       kind: NodeKinds.FILE,
@@ -288,10 +286,10 @@ class TrailingSlashVfs extends MemFS {
   ): ResolvedPath | number {
     const result = super.resolve(directory, path, followFinal, rooted);
     if (typeof result === "number" || !this.replace) return result;
-    const { parent, name, node, terminalDot } = result;
+    const { parent, name, node } = result;
     // The embedder's declared type cannot stop a wrong value at runtime; forge one here.
-    if (this.reported === MISSING_FIELD) return { parent, name, node, terminalDot } as ResolvedPath;
-    return { parent, name, node, terminalDot, trailingSlash: this.reported as boolean };
+    if (this.reported === MISSING_FIELD) return { parent, name, node } as ResolvedPath;
+    return { parent, name, node, trailingSlash: this.reported as boolean };
   }
 }
 const INVALID_TRAILING_SLASHES: readonly unknown[] = [1, "true", null, undefined, MISSING_FIELD];

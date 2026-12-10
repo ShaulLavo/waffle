@@ -154,7 +154,6 @@ function stubTestFs(
     name: "pts",
     node: 2,
     trailingSlash: false,
-    terminalDot: false,
   });
   fs.stat = (handle: number) =>
     handle === 2
