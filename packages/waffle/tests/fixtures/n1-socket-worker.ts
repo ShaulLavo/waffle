@@ -131,6 +131,24 @@ export type SocketWorkerCommandBody =
     }
   | { readonly op: "send"; readonly fd: number; readonly data: Uint8Array; readonly flags: number }
   | { readonly op: "recv"; readonly fd: number; readonly len: number; readonly flags: number }
+  | {
+      readonly op: "sendto";
+      readonly fd: number;
+      readonly data: Uint8Array;
+      readonly flags: number;
+      /** Destination wire address; omitted sends with a zero-length address. */
+      readonly addr?: Uint8Array;
+    }
+  | {
+      readonly op: "recvfrom";
+      readonly fd: number;
+      readonly len: number;
+      readonly flags: number;
+      readonly addrBufLen?: number;
+      readonly omitAddr?: boolean;
+      /** Point this output past the end of memory to probe EFAULT before any record is taken. */
+      readonly fault?: "outLen" | "outFlags" | "addr";
+    }
   | { readonly op: "shutdown"; readonly fd: number; readonly how: number }
   | { readonly op: "close"; readonly fd: number }
   | { readonly op: "dup"; readonly fd: number }
@@ -366,6 +384,51 @@ const SCRATCH_LEN = 80;
 const SCRATCH_BUF = 4096;
 const NOT_HANDLED = Symbol("not-handled");
 
+const SCRATCH_ADDR = 2048;
+const SCRATCH_FLAGS = 72;
+const OUT_OF_RANGE = 0xffff_fff0;
+
+function runRecvFrom(
+  e: WorkerEnv,
+  view: DataView,
+  bytes: Uint8Array,
+  cmd: Extract<SocketWorkerCommand, { readonly op: "recvfrom" }>,
+): unknown {
+  const maxLen = cmd.addrBufLen ?? 128;
+  if (!cmd.omitAddr) view.setUint32(SCRATCH_LEN, maxLen, true);
+  view.setUint32(SCRATCH_FLAGS, 0xdead, true);
+  const addrPtr = cmd.omitAddr ? 0 : SCRATCH_ADDR;
+  const errno = e.net.recvfrom!(
+    cmd.fd,
+    SCRATCH_BUF,
+    cmd.len,
+    cmd.flags,
+    cmd.fault === "addr" ? OUT_OF_RANGE : addrPtr,
+    cmd.omitAddr ? 0 : SCRATCH_LEN,
+    cmd.fault === "outLen" ? OUT_OF_RANGE : SCRATCH_OUT,
+    cmd.fault === "outFlags" ? OUT_OF_RANGE : SCRATCH_FLAGS,
+  );
+  if (errno !== 0)
+    return {
+      errno,
+      read: 0,
+      data: new Uint8Array(0),
+      outFlags: 0,
+      addr: new Uint8Array(0),
+      addrLen: 0,
+    };
+  const read = view.getUint32(SCRATCH_OUT, true);
+  const addrLen = cmd.omitAddr ? 0 : view.getUint32(SCRATCH_LEN, true);
+  return {
+    errno,
+    read,
+    data: bytes.slice(SCRATCH_BUF, SCRATCH_BUF + Math.min(read, cmd.len)),
+    outFlags: view.getUint32(SCRATCH_FLAGS, true),
+    addr: bytes.slice(SCRATCH_ADDR, SCRATCH_ADDR + Math.min(maxLen, addrLen)),
+    addrLen,
+  };
+}
+
 function runNetCommand(
   e: WorkerEnv,
   view: DataView,
@@ -464,6 +527,23 @@ function runNetCommand(
       const read = errno === 0 ? view.getUint32(SCRATCH_OUT, true) : 0;
       return { errno, read, data: bytes.slice(SCRATCH_BUF, SCRATCH_BUF + read) };
     }
+    case "sendto": {
+      bytes.set(cmd.data, SCRATCH_BUF);
+      const addr = cmd.addr ?? new Uint8Array(0);
+      bytes.set(addr, SCRATCH_ADDR);
+      const errno = e.net.sendto!(
+        cmd.fd,
+        SCRATCH_BUF,
+        cmd.data.byteLength,
+        cmd.flags,
+        SCRATCH_ADDR,
+        addr.byteLength,
+        SCRATCH_OUT,
+      );
+      return { errno, written: errno === 0 ? view.getUint32(SCRATCH_OUT, true) : 0 };
+    }
+    case "recvfrom":
+      return runRecvFrom(e, view, bytes, cmd);
     case "shutdown":
       return { errno: e.net.shutdown!(cmd.fd, cmd.how) };
     default:
@@ -624,7 +704,8 @@ function runCommand(cmd: SocketWorkerCommand): unknown {
         SCRATCH_LEN + 8,
       );
       const read = errno === 0 ? view.getUint32(SCRATCH_LEN, true) : 0;
-      return { errno, read, data: bytes.slice(SCRATCH_BUF, SCRATCH_BUF + read) };
+      const roflags = errno === 0 ? view.getUint16(SCRATCH_LEN + 8, true) : 0;
+      return { errno, read, roflags, data: bytes.slice(SCRATCH_BUF, SCRATCH_BUF + read) };
     }
     case "wasiSockSend": {
       bytes.set(cmd.data, SCRATCH_BUF);

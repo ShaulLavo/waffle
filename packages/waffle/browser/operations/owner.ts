@@ -1,5 +1,4 @@
 import {
-  ACKNOWLEDGED,
   elapsedFrom,
   Field,
   MAX_VALUE,
@@ -7,15 +6,12 @@ import {
   OPERATION_SLOTS,
   OperationCells,
   operationClock,
-  PIPE_OFFSET,
-  RESOLVE_OFFSET,
   Result,
 } from "./cells.js";
 import type { GuestOperationBinding } from "./protocol.js";
 import type {
   OperationDiagnostics,
   OperationImage,
-  OperationPhase,
   OperationResult,
   OperationSummary,
 } from "./types.js";
@@ -26,7 +22,6 @@ interface Capture {
   readonly cells: OperationCells;
   readonly origin: number;
   pipeReadWait?: OperationSummary;
-  fsResolve?: OperationSummary;
 }
 
 function result(code: number): OperationResult | undefined {
@@ -37,34 +32,24 @@ function result(code: number): OperationResult | undefined {
       return { phase: "cancelled", reason: "signal-pending" };
     case Result.processStop:
       return { phase: "cancelled", reason: "process-stop" };
-    case Result.filesystemCancelled:
-      return { phase: "cancelled", reason: "filesystem-cancelled" };
     case Result.pollError:
       return { phase: "failed", reason: "poll-error" };
-    case Result.resolveError:
-      return { phase: "failed", reason: "resolve-error" };
-    case Result.transportError:
-      return { phase: "failed", reason: "transport-error" };
-    case Result.submissionError:
-      return { phase: "failed", reason: "submission-error" };
   }
 }
 
-function readSummary(capture: Capture, offset: number, now: number): OperationSummary | undefined {
+function readSummary(capture: Capture, now: number): OperationSummary | undefined {
   const { cells, origin } = capture;
   for (let attempt = 0; attempt < 2; attempt++) {
-    const first = cells.read(offset + Field.sequence);
+    const first = cells.read(Field.sequence);
     if (first === undefined || first % 2 !== 0) continue;
-    const active = cells.read(offset + Field.active);
-    const started = cells.read(offset + Field.started);
-    const code = cells.read(offset + Field.result);
-    const duration = cells.read(offset + Field.duration);
-    const timed = cells.read(offset + Field.timed);
-    const completed = cells.read(offset + Field.completed);
-    const cancelled = cells.read(offset + Field.cancelled);
-    const failed = cells.read(offset + Field.failed);
-    const accepted = offset === RESOLVE_OFFSET && cells.read(ACKNOWLEDGED) === active;
-    if (cells.read(offset + Field.sequence) !== first) continue;
+    const active = cells.read(Field.active);
+    const started = cells.read(Field.started);
+    const code = cells.read(Field.result);
+    const duration = cells.read(Field.duration);
+    const completed = cells.read(Field.completed);
+    const cancelled = cells.read(Field.cancelled);
+    const failed = cells.read(Field.failed);
+    if (cells.read(Field.sequence) !== first) continue;
     if (
       active === undefined ||
       started === undefined ||
@@ -75,19 +60,17 @@ function readSummary(capture: Capture, offset: number, now: number): OperationSu
       failed === undefined
     )
       continue;
-    const resolvePhase = accepted ? "accepted" : "submitted";
-    const phase: OperationPhase = offset === PIPE_OFFSET ? "waiting" : resolvePhase;
     const latest = result(code);
     return {
       ...(active
         ? {
             active: {
-              phase,
+              phase: "waiting",
               elapsedMs: started === MAX_VALUE ? null : elapsedFrom(origin + started, now),
             },
           }
         : {}),
-      ...(latest ? { latest: { ...latest, elapsedMs: timed ? duration : null } } : {}),
+      ...(latest ? { latest: { ...latest, elapsedMs: duration } } : {}),
       completed,
       cancelled,
       failed,
@@ -116,18 +99,40 @@ function copy(summary: OperationSummary | undefined): OperationSummary | undefin
   };
 }
 
+/**
+ * Where an owner's counters start. A new owner starts both at zero; a start value is an integer
+ * from 0 to `MAX_VALUE`.
+ */
+export interface OperationOwnerStart {
+  /** The capture tag the latest enrollment took; the next enrollment takes the one after it. */
+  readonly captureId?: number;
+  /** Images already refused for want of a slot. */
+  readonly skippedImages?: number;
+}
+
+function counterStart(name: keyof OperationOwnerStart, value: number | undefined): number {
+  if (value === undefined) return 0;
+  if (!Number.isSafeInteger(value) || value < 0 || value > MAX_VALUE)
+    throw new RangeError(`Operation ${name} must start at an integer from 0 to ${MAX_VALUE}`);
+  return value;
+}
+
 export class OperationOwner {
   private buffer?: SharedArrayBuffer;
   private unavailable = false;
   private readonly slots = Array.from<Capture | undefined>({ length: OPERATION_SLOTS });
   private readonly history: OperationImage[] = [];
   private nextHistory = 0;
-  private captureId = 0;
-  private skippedImages = 0;
+  private captureId: number;
+  private skippedImages: number;
   constructor(
     private readonly allocate: (length: number) => SharedArrayBuffer,
     private readonly owned: (image: Image) => boolean,
-  ) {}
+    start: OperationOwnerStart = {},
+  ) {
+    this.captureId = counterStart("captureId", start.captureId);
+    this.skippedImages = counterStart("skippedImages", start.skippedImages);
+  }
 
   enroll(pid: number, generation: number): GuestOperationBinding | undefined {
     if (this.unavailable || this.captureId === MAX_VALUE) return;
@@ -161,10 +166,9 @@ export class OperationOwner {
     const history = this.history
       .slice(this.nextHistory)
       .concat(this.history.slice(0, this.nextHistory));
-    const departed = history.map(({ pipeReadWait, fsResolve, ...image }) => ({
+    const departed = history.map(({ pipeReadWait, ...image }) => ({
       ...image,
       pipeReadWait: copy(pipeReadWait),
-      fsResolve: copy(fsResolve),
     }));
     return { status: "recording", owned, departed, skippedImages: this.skippedImages };
   }
@@ -175,15 +179,13 @@ export class OperationOwner {
     for (let slot = 0; slot < OPERATION_SLOTS; slot++) {
       const capture = this.slots[slot];
       if (!capture) continue;
-      const pipeReadWait = readSummary(capture, PIPE_OFFSET, now);
-      const fsResolve = readSummary(capture, RESOLVE_OFFSET, now);
+      const pipeReadWait = readSummary(capture, now);
       if (pipeReadWait) capture.pipeReadWait = pipeReadWait;
-      if (fsResolve) capture.fsResolve = fsResolve;
       if (!this.owned(capture.image)) {
         this.archive(slot, capture);
         continue;
       }
-      rows.push({ ...capture.image, pipeReadWait: copy(pipeReadWait), fsResolve: copy(fsResolve) });
+      rows.push({ ...capture.image, pipeReadWait: copy(pipeReadWait) });
     }
     return rows;
   }
@@ -194,7 +196,6 @@ export class OperationOwner {
     this.history[this.nextHistory] = {
       ...capture.image,
       pipeReadWait: retire(capture.pipeReadWait),
-      fsResolve: retire(capture.fsResolve),
     };
     this.nextHistory = (this.nextHistory + 1) % OPERATION_SLOTS;
   }

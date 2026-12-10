@@ -160,3 +160,16 @@ export function acceptedAddress(bind: TcpAddress, target: TcpAddress): TcpAddres
   if (bind.address === "::") return { address: "::ffff:127.0.0.1", family: IpFamily.V6 };
   return undefined;
 }
+
+/** Decode the network module's 32-byte address of a virtual endpoint: always a loopback. */
+export function moduleAddress(bytes: Uint8Array): PeerAddr {
+  const data = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const v4 = data.getUint32(0, true) === LookupFamily.V4;
+  const mapped = !v4 && bytes[18] === 255 && bytes[19] === 255;
+  const loopback = mapped ? "::ffff:127.0.0.1" : "::1";
+  return {
+    address: v4 ? "127.0.0.1" : loopback,
+    family: v4 ? IpFamily.V4 : IpFamily.V6,
+    port: data.getUint32(4, true),
+  };
+}

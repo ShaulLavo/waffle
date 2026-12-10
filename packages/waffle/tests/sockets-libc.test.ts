@@ -22,6 +22,18 @@ describe.skipIf(!fixtures)("patched libc POSIX sockets (bun run test:libc)", () 
     expect(exit).toMatchObject({ kind: "exited", code: 0 });
   }, 60_000);
 
+  test("UDP datagrams over the virtual loopback: echo, flags, peers, ports, budgets and spawn inheritance", async () => {
+    const { exit, stdout, stderr } = await runLibcGuestFixture(
+      fixtures!,
+      "libc-udp.wasm",
+      "/bin/libc-udp",
+      8192,
+    );
+    expect(new TextDecoder().decode(stderr.bytes)).toBe("");
+    expect(new TextDecoder().decode(stdout.bytes)).toBe("libc-udp: ok\n");
+    expect(exit).toMatchObject({ kind: "exited", code: 0 });
+  }, 60_000);
+
   test("non-blocking outbound connect returns EINPROGRESS, wakes poll(POLLOUT), and clears sticky SO_ERROR", async () => {
     const source = new Uint8Array(
       await Bun.file(join(fixtures!, "libc-sockets.wasm")).arrayBuffer(),
@@ -37,9 +49,11 @@ describe.skipIf(!fixtures)("patched libc POSIX sockets (bun run test:libc)", () 
       runtime.registerAdapter("libc-net", (context, service) =>
         service.launchWorker(context, {
           worker: new URL("../browser/preview1-worker.ts", import.meta.url).href,
-          networkConnect: async () => {
-            await new Promise((resolve) => setTimeout(resolve, 15));
-            throw new NetConnectError("ECONNREFUSED", "refused");
+          networkEgress: {
+            connect: async () => {
+              await new Promise((resolve) => setTimeout(resolve, 15));
+              throw new NetConnectError("ECONNREFUSED", "refused");
+            },
           },
           request: {
             module: context.module,
@@ -128,21 +142,23 @@ describe.skipIf(!fixtures)("patched libc POSIX sockets (bun run test:libc)", () 
         };
         return service.launchWorker(context, {
           worker: new URL("./fixtures/n1-signal-gate-worker.ts", import.meta.url).href,
-          networkConnect: async (target) => {
-            if (target.port === 9001) {
-              return {
-                remote: { address: "198.51.100.42", port: 9001, family: "IPv4" as const },
-                readable: new ReadableStream<Uint8Array>({
-                  start(controller) {
-                    ctrlController = controller;
-                  },
-                }),
-                writable: new WritableStream<Uint8Array>(),
-              };
-            }
-            if (target.port === 9002) return createDataStream(0x61, 0x31, 0x41, 9002);
-            if (target.port === 9003) return createDataStream(0x00, 0x32, 0x42, 9003);
-            throw new NetConnectError("ECONNREFUSED", "unexpected port");
+          networkEgress: {
+            connect: async (target) => {
+              if (target.port === 9001) {
+                return {
+                  remote: { address: "198.51.100.42", port: 9001, family: "IPv4" as const },
+                  readable: new ReadableStream<Uint8Array>({
+                    start(controller) {
+                      ctrlController = controller;
+                    },
+                  }),
+                  writable: new WritableStream<Uint8Array>(),
+                };
+              }
+              if (target.port === 9002) return createDataStream(0x61, 0x31, 0x41, 9002);
+              if (target.port === 9003) return createDataStream(0x00, 0x32, 0x42, 9003);
+              throw new NetConnectError("ECONNREFUSED", "unexpected port");
+            },
           },
           request: workerRequest,
         });

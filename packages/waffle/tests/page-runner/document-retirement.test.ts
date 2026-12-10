@@ -47,8 +47,12 @@ for (const timing of ["missing", "before-stop", "after-stop"] as const)
     });
     expect(Object.isFrozen(proof)).toBe(true);
     expect(Object.isFrozen(proof.outstandingWorkers)).toBe(true);
-    expect(Reflect.set(proof, "intent", "navigation")).toBe(false);
-    expect(Reflect.set(proof.outstandingWorkers, "0", 999)).toBe(false);
+    expect(() => {
+      (proof as { intent: string }).intent = "navigation";
+    }).toThrow(TypeError);
+    expect(() => {
+      (proof.outstandingWorkers as number[])[0] = 999;
+    }).toThrow(TypeError);
     f.ledger.documentClosed("playwright-page-close");
     expect(await f.ledger.documentRetirement()).toBe(proof);
     expect(settled).toBe(false);

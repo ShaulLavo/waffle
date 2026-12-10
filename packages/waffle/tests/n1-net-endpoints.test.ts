@@ -425,6 +425,7 @@ test("I1: SharedFilesystem lastFdClosed wakes listener immediately while pin def
         endpoints: [
           {
             endpointId: listener.id,
+            datagram: false,
             cloexec: false,
             nonBlock: false,
             rights: FD_RIGHT_READ | FD_RIGHT_WRITE | FD_RIGHT_POLL,

@@ -192,6 +192,7 @@ describe("D1a-2a: slot-table ticketing, WORD_PIN_DESC_ID wiring, and attachSlotT
       append: false,
       access: SlotAccess.READ,
       endpointId: 5,
+      datagram: false,
     });
 
     // Reject undersized capacity before mutating anything.

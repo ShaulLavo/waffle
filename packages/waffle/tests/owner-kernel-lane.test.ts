@@ -5,7 +5,7 @@ import { wakeVfsLaneLost } from "../vfs/runtime-bridge.js";
 import { collectGarbage } from "./collect-garbage.js";
 import { VfsEngine } from "../vfs/engine.js";
 import type { AuthorityRequest } from "../vfs/transport/authority-lane.js";
-import { VfsKernelDispatcher } from "../vfs/transport/kernel-dispatcher.js";
+import { DOORBELL_RECHECK_MS, VfsKernelDispatcher } from "../vfs/transport/kernel-dispatcher.js";
 import {
   AuthorityOpcode,
   DoorbellState,
@@ -20,6 +20,8 @@ import {
   WORD_REPLY_INCARNATION,
   WORD_REQUEST_INCARNATION,
   WORD_STATE,
+  nativeLaneWordWait,
+  type LaneWordWait,
 } from "../vfs/transport/lane-layout.js";
 import { LaneSupervisor } from "../vfs/transport/supervisor.js";
 
@@ -51,16 +53,19 @@ async function until(check: () => boolean): Promise<void> {
 /** The production dispatcher serving one authority lane; `served` lists what reached `serve`. */
 function authority(
   serve: (request: AuthorityRequest) => Promise<unknown> = async () => [],
-  beforeAttach?: (dispatcher: VfsKernelDispatcher, ctrl: Int32Array) => void,
+  doorbellWait?: LaneWordWait,
 ) {
   const supervisor = new LaneSupervisor();
-  const dispatcher = new VfsKernelDispatcher(new VfsEngine(), supervisor);
+  const dispatcher = new VfsKernelDispatcher(
+    new VfsEngine(),
+    supervisor,
+    doorbellWait ? { doorbellWait } : {},
+  );
   cleanup.push(() => dispatcher.close());
   const sab = new SharedArrayBuffer(LANE_TOTAL_BYTES);
   const ctrl = new Int32Array(sab);
   Atomics.store(ctrl, WORD_OWNER_EPOCH, supervisor.ownerEpoch);
   const served: AuthorityRequest[] = [];
-  beforeAttach?.(dispatcher, ctrl);
   const admitted = supervisor.registerExternalLane(LANE, sab);
   dispatcher.attachAuthorityLane(admitted.view, (request) => {
     served.push(request);
@@ -89,50 +94,50 @@ function publishExit(ctrl: Int32Array, pid: number, incarnation: number): void {
   if (doorbell === DoorbellState.IDLE) Atomics.notify(ctrl, WORD_DOORBELL_STATE, 1);
 }
 
-/** Run `publish` once, inside the dispatcher's next doorbell arm and before its waiter exists. */
-function publishInNextArm(dispatcher: VfsKernelDispatcher, publish: () => void) {
-  const arm = Reflect.get(dispatcher, "armWaitAsyncDoorbell") as (state: unknown) => boolean;
-  const pending = { fired: false };
-  Reflect.set(dispatcher, "armWaitAsyncDoorbell", (state: unknown) => {
-    if (!pending.fired) {
-      pending.fired = true;
-      publish();
-    }
-    return arm.call(dispatcher, state);
-  });
-  return pending;
+/** The dispatcher's default doorbell wait, able to publish once inside an arm. */
+function injectableDoorbell() {
+  const native = nativeLaneWordWait(DOORBELL_RECHECK_MS);
+  let next: ((ctrl: Int32Array) => void) | undefined;
+  const doorbellWait: LaneWordWait = (ctrl, index, value) => {
+    const publish = next;
+    next = undefined;
+    publish?.(ctrl);
+    return native(ctrl, index, value);
+  };
+  return {
+    doorbellWait,
+    /** Run `publish` once, inside the dispatcher's next doorbell arm and before its waiter exists. */
+    publishInNextArm(publish: (ctrl: Int32Array) => void): void {
+      next = publish;
+    },
+    get pending(): boolean {
+      return next !== undefined;
+    },
+  };
 }
 
 test("a request published while the attach arms the first doorbell is served", async () => {
   // The owner holds the lane before the kernel admits it: it can publish after the attach read
   // the state as IDLE and before the first waiter exists.
-  let injected: { fired: boolean } | undefined;
-  const lane = authority(undefined, (dispatcher, ctrl) => {
-    injected = publishInNextArm(dispatcher, () => publishExit(ctrl, 3, 500));
-  });
+  const doorbell = injectableDoorbell();
+  doorbell.publishInNextArm((ctrl) => publishExit(ctrl, 3, 500));
+  const lane = authority(undefined, doorbell.doorbellWait);
   await until(() => Atomics.load(lane.ctrl, WORD_REPLY_INCARNATION) === 500);
-  expect(injected?.fired).toBe(true);
+  expect(doorbell.pending).toBe(false);
   expect(lane.served).toEqual([{ type: "exitProcess", pid: 3 }]);
 });
 
 test("a request published between the doorbell's idle CAS and its re-arm is served", async () => {
-  const lane = authority();
+  const doorbell = injectableDoorbell();
+  const lane = authority(undefined, doorbell.doorbellWait);
   await lane.owner().exitProcess(1);
   // The doorbell's waiter is armed again. Wake it with no request, and publish exactly in the
   // gap that pass leaves between its IDLE CAS and the re-arm, when no waiter exists.
-  const arm = Reflect.get(lane.dispatcher, "armWaitAsyncDoorbell") as (state: unknown) => boolean;
-  let inject = true;
-  Reflect.set(lane.dispatcher, "armWaitAsyncDoorbell", (state: unknown) => {
-    if (inject) {
-      inject = false;
-      publishExit(lane.ctrl, 2, 1_000);
-    }
-    return arm.call(lane.dispatcher, state);
-  });
+  doorbell.publishInNextArm((ctrl) => publishExit(ctrl, 2, 1_000));
   Atomics.store(lane.ctrl, WORD_DOORBELL_STATE, DoorbellState.SCHEDULED);
   Atomics.notify(lane.ctrl, WORD_DOORBELL_STATE, 1);
   await until(() => Atomics.load(lane.ctrl, WORD_REPLY_INCARNATION) === 1_000);
-  expect(inject).toBe(false);
+  expect(doorbell.pending).toBe(false);
   expect(Atomics.load(lane.ctrl, WORD_STATE)).toBe(LaneState.DONE);
   expect(lane.served).toEqual([
     { type: "exitProcess", pid: 1 },

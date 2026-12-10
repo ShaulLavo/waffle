@@ -31,11 +31,25 @@ export function networkOwner(
       buffer(bytes.length).set(bytes);
       return invoke(name, [id, bytes.length]);
     },
-    read(name: string, id: number, length: number): Uint8Array | number {
+    read(name: string, id: number, length: number, ...rest: number[]): Uint8Array | number {
       check(name);
       buffer(length);
-      const count = invoke(name, [id, length]);
+      const count = invoke(name, [id, length].concat(rest));
       return count < 0 ? count : buffer(count).slice();
+    },
+    /** Copy `bytes` to the scratch buffer and call `name(...args, bytes.length)`. */
+    send(name: string, bytes: Uint8Array, ...args: number[]): number {
+      check(name);
+      buffer(bytes.length).set(bytes);
+      return invoke(name, args.concat(bytes.length));
+    },
+    /** Call `name`; on success copy out the 32-byte address it left in the scratch buffer. */
+    addressOf(
+      name: string,
+      ...args: number[]
+    ): { readonly status: number; readonly bytes: Uint8Array } {
+      const status = call(name, ...args);
+      return { status, bytes: status < 0 ? new Uint8Array(0) : buffer(32).slice() };
     },
     address(id: number, peer = false): Uint8Array {
       const result = call("net_address", id, peer ? 1 : 0);

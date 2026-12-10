@@ -1,5 +1,5 @@
 import { groupLinkProgram } from "./fixtures/group-link-program.js";
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import {
   BrowserProcessBroker,
   type ProcessController,
@@ -10,6 +10,7 @@ import { ProcessTable } from "../proc/table.ts";
 import { ExecutableRegistry } from "../proc/registry.ts";
 import { createWorkerProcessTransport } from "../proc/worker-client.ts";
 import { captureProcessObserver } from "../proc/observation.ts";
+import type { NativeStopHandle } from "../browser/process-broker/native-consumers.ts";
 import { createTestVfsIdentity as createFilesystemIdentity } from "./vfs-test-fs.js";
 import { testReservations } from "./fixtures/shared-memory-platform.ts";
 import { WAIT_ADDR, WAIT_WIDTH, WAIT_EPOCH, WAIT_CLOSED } from "../group/protocol.ts";
@@ -76,7 +77,10 @@ test("a retained old root membership cannot terminate or acknowledge the new inc
   const f = await rootFixture({ stop() {} }, "group");
   const program = await groupLinkProgram();
   const old = f.broker.admitRootMemoryGroup(f.transport.pid, program);
-  const handles: unknown = Reflect.get(f.broker, "controllerNativeStops");
+  const handles: unknown = Reflect.get(
+    Reflect.get(f.broker, "controllers"),
+    "controllerNativeStops",
+  );
   if (!(handles instanceof Map)) throw new Error("missing native controller captures");
   const oldHandle: unknown = handles.get(f.transport.pid);
   if (
@@ -129,12 +133,14 @@ for (const mode of ["throw", "reject"] as const) {
 
 test("failed exact-consumer binding releases a bootstrap that never escaped", async () => {
   const f = await rootFixture({ stop() {} }, "group");
-  const captures: unknown = Reflect.get(f.broker, "controllerNativeStops");
+  const captures: unknown = Reflect.get(
+    Reflect.get(f.broker, "controllers"),
+    "controllerNativeStops",
+  );
   if (!(captures instanceof Map)) throw new Error("missing native consumer captures");
   const handle: unknown = captures.get(f.transport.pid);
   if (!handle || typeof handle !== "object") throw new Error("missing native consumer");
-  const bind = Reflect.get(handle, "bindGroup");
-  Reflect.set(handle, "bindGroup", () => {
+  const bindGroup = spyOn(handle as NativeStopHandle, "bindGroup").mockImplementation(() => {
     throw new Error("binding refused");
   });
   try {
@@ -144,7 +150,7 @@ test("failed exact-consumer binding releases a bootstrap that never escaped", as
     );
     expect(f.broker.memoryGroups()).toEqual([]);
   } finally {
-    Reflect.set(handle, "bindGroup", bind);
+    bindGroup.mockRestore();
     await f.broker.dispose();
   }
 });
@@ -185,9 +191,10 @@ test("an earlier directory stamp defers root cancellation and settlement retries
 async function rootFixture(
   controller: ProcessController = {},
   memory: RuntimeRootOptions["memory"] = [],
+  Broker: typeof BrowserProcessBroker = BrowserProcessBroker,
 ) {
   const identities = new ProcessIdentityAllocator();
-  const broker = new BrowserProcessBroker({
+  const broker = new Broker({
     reservations: testReservations(),
     identities,
     table: new ProcessTable(identities),
@@ -215,6 +222,35 @@ async function rootFixture(
     throw error;
   }
 }
+
+test("native controller disposal notifies a host broker's rootStopped override", async () => {
+  const events: string[] = [];
+  let stoppedPid: number | undefined;
+  class HostBroker extends BrowserProcessBroker {
+    override rootStopped(pid: number): void {
+      events.push("rootStopped");
+      stoppedPid = pid;
+      super.rootStopped(pid);
+    }
+  }
+  const f = await rootFixture(
+    {
+      stop() {
+        events.push("stop");
+      },
+    },
+    [],
+    HostBroker,
+  );
+  try {
+    await f.broker.rootExit(f.transport.pid, 0);
+    await f.broker.dispose();
+    expect(events).toEqual(["stop", "rootStopped", "rootStopped"]);
+    expect(stoppedPid).toBe(f.transport.pid);
+  } finally {
+    await f.broker.dispose();
+  }
+});
 
 test("a captured external root stop survives map retirement and is idempotent", async () => {
   const { broker, transport, observer } = await rootFixture();

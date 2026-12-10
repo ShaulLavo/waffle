@@ -1,6 +1,7 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { connectRuntimeView, createRuntime, type Runtime } from "../index.js";
 import type { DiskfsDriver } from "../vfs/diskfs/engine.js";
+import type { VfsEngine } from "../vfs/engine.js";
 import { Errno } from "../vfs/errno.js";
 import { TakeoverDeclinedError, consentToRelease } from "../vfs/ownership/takeover.js";
 import type { WorkspaceReleaseHandler, WorkspaceReleaseRequest } from "../vfs/public/types.js";
@@ -11,6 +12,7 @@ import {
 } from "./fixtures/fake-browser-storage.js";
 import { kernelWorkerClass, type KernelWorkerFake } from "./fixtures/runtime-kernel-worker.js";
 import { askPageRelease } from "../vfs/worker/workspace-takeover.js";
+import { DriverKind } from "../vfs/types.js";
 
 let storage: FakeBrowserStorage;
 const cleanup: (() => unknown)[] = [];
@@ -474,20 +476,30 @@ test("a page answer that reaches the kernel after its deadline declines", async 
   ).toBeInstanceOf(TakeoverDeclinedError);
 });
 
-type AttachDiskfs = (spec: unknown, driver: DiskfsDriver, parsed: unknown) => Promise<unknown>;
-
 /** Pause the kernel's next diskfs attach until `resume()`. */
 function holdAttach(kernel: object) {
-  const attach = Reflect.get(kernel, "attachDiskfs") as AttachDiskfs;
+  const engine = Reflect.get(kernel, "engine") as VfsEngine;
+  const mount = engine.mount.bind(engine);
   const attaching = Promise.withResolvers<void>();
   const resumed = Promise.withResolvers<void>();
-  Reflect.set(kernel, "attachDiskfs", async (...args: Parameters<AttachDiskfs>) => {
-    Reflect.deleteProperty(kernel, "attachDiskfs");
+  let held = true;
+  const spy = spyOn(engine, "mount");
+  const release = () => {
+    if (!held) return;
+    held = false;
+    spy.mockRestore();
+  };
+  spy.mockImplementation(async (...args) => {
+    if (args[0].type !== DriverKind.DISKFS) return mount(...args);
+    release();
     attaching.resolve();
     await resumed.promise;
-    return attach.apply(kernel, args);
+    return mount(...args);
   });
-  cleanup.push(() => resumed.resolve());
+  cleanup.push(() => {
+    release();
+    resumed.resolve();
+  });
   return { attaching: attaching.promise, resume: () => resumed.resolve() };
 }
 

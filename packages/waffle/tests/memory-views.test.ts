@@ -1,13 +1,10 @@
 import { expect, test } from "bun:test";
 import { memoryViews } from "../core/memory-views.ts";
+import { forbidResizableBuffer } from "./fixtures/memory-conversion.ts";
 
 test("forbidden conversion never reads the conversion hook and refreshes after native shared growth", () => {
   const memory = new WebAssembly.Memory({ initial: 1, maximum: 3, shared: true });
-  Object.defineProperty(memory, "toResizableBuffer", {
-    get() {
-      throw new Error("forbidden conversion hook was read");
-    },
-  });
+  forbidResizableBuffer(memory, "forbidden conversion hook was read");
   const views = memoryViews(memory, "forbidden");
   const old = views.bytes();
   views.view().setUint32(8, 42, true);

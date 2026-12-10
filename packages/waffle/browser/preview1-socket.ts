@@ -1,4 +1,4 @@
-import { EAGAIN, EHOSTUNREACH, EIO, EPIPE } from "../core/control/errno.js";
+import { EAGAIN, EHOSTUNREACH, EIO, ENOTSUP, EPIPE } from "../core/control/errno.js";
 import { wasiErrnoFromCode } from "../core/control/errno-names.js";
 import { guardedStream } from "./guarded-stream.js";
 import {
@@ -11,6 +11,7 @@ import {
   RIGHT_SOCK_ACCEPT,
 } from "../core/rights.js";
 import type { DescriptorTable, Readiness, Stream } from "../core/descriptors.js";
+import { Riflags, type StreamReceive } from "../core/sock-flags.js";
 import { NetHost } from "./net/host.js";
 import { AGAIN, BADF, type NetRequest } from "./net/protocol.js";
 import type { Preview1NetworkConnection } from "./preview1-network-types.js";
@@ -95,9 +96,15 @@ class SocketStream implements Stream {
     return total;
   }
   read(chunks: readonly Uint8Array[]): number {
-    return this.recv(chunks, false);
+    return this.receive(chunks, false);
   }
-  recv(chunks: readonly Uint8Array[], waitall: boolean): number {
+  /** Bridged TCP streams take `RECV_WAITALL`; they have no peek. */
+  recv(chunks: readonly Uint8Array[], riflags: number): StreamReceive | number {
+    if (riflags & Riflags.RECV_PEEK) return -ENOTSUP;
+    const count = this.receive(chunks, (riflags & Riflags.RECV_WAITALL) !== 0);
+    return count < 0 ? count : { count, truncated: false };
+  }
+  private receive(chunks: readonly Uint8Array[], waitall: boolean): number {
     const blocking = !(this.fdflags & 4);
     if (!waitall) return this.io(() => this.tryRead(chunks), blocking);
     let total = 0;

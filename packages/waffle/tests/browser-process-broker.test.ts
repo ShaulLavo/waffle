@@ -875,11 +875,11 @@ test("root retirement waits for the filesystem fence", async () => {
     const pid = broker.reserveRoot({}, controller);
     completion = broker.rootExit(pid, 0);
     expect(retired).toBe(0);
-    expect((Reflect.get(broker, "controllers") as Map<number, unknown>).has(pid)).toBe(true);
+    expect(registeredControllers(broker).has(pid)).toBe(true);
     release();
     await completion;
     expect(retired).toBe(1);
-    expect((Reflect.get(broker, "controllers") as Map<number, unknown>).has(pid)).toBe(false);
+    expect(registeredControllers(broker).has(pid)).toBe(false);
   } finally {
     release();
     await completion;
@@ -957,7 +957,7 @@ test("a direct root retains its controller while immutable-root descendants outl
     expect(table.get(child)?.rootPid).toBe(root);
     expect(table.get(grandchild)?.rootPid).toBe(root);
     expect(retired).toBe(0);
-    expect((Reflect.get(broker, "controllers") as Map<number, unknown>).has(root)).toBe(true);
+    expect(registeredControllers(broker).has(root)).toBe(true);
     const childExit = supervisor.waitForExit(root, child);
     supervisor.exit(child, 1);
     await childExit;
@@ -967,7 +967,7 @@ test("a direct root retains its controller while immutable-root descendants outl
     supervisor.exit(grandchild, 2);
     await grandchildExit;
     expect(retired).toBe(1);
-    expect((Reflect.get(broker, "controllers") as Map<number, unknown>).has(root)).toBe(false);
+    expect(registeredControllers(broker).has(root)).toBe(false);
   } finally {
     await broker.dispose();
   }
@@ -2142,7 +2142,7 @@ for (const completion of [
         expect(record.result).not.toBeNull();
         expect(controlLoad(workerProcessState(transport).confirmed, 0)).toBe(1);
         expect(events).toContain("retired");
-        expect((Reflect.get(broker, "controllers") as Map<number, unknown>).has(pid)).toBe(false);
+        expect(registeredControllers(broker).has(pid)).toBe(false);
       }
     } finally {
       releaseAdapter();
@@ -2389,12 +2389,12 @@ test("a controller registered before module rejection fences and settles physica
     expect(supervisor.get(pid)!.result?.kind).toBe("start-failed");
     expect(supervisor.jobCleanupReady(root, supervisor.jobOf(pid))).toBe(false);
     expect(events).toEqual(["revoke", "fence", "stop"]);
-    expect((Reflect.get(broker, "controllers") as Map<number, unknown>).has(pid)).toBe(true);
+    expect(registeredControllers(broker).has(pid)).toBe(true);
     releaseStop();
     await new Promise<void>((resolve) => setTimeout(resolve, 0));
     expect(supervisor.jobCleanupReady(root, supervisor.jobOf(pid))).toBe(true);
     expect(events).toEqual(["revoke", "fence", "stop", "retired"]);
-    expect((Reflect.get(broker, "controllers") as Map<number, unknown>).has(pid)).toBe(false);
+    expect(registeredControllers(broker).has(pid)).toBe(false);
     expect((Reflect.get(broker, "fences") as Map<number, unknown>).has(pid)).toBe(false);
   } finally {
     release();
@@ -2513,7 +2513,7 @@ test("a pending external launcher retains authority until its late rejection wit
     await starting;
     await new Promise<void>((resolve) => setTimeout(resolve, 0));
     expect(events).toEqual(["revoke", "stop", "retired"]);
-    expect((Reflect.get(broker, "controllers") as Map<number, unknown>).has(pid)).toBe(false);
+    expect(registeredControllers(broker).has(pid)).toBe(false);
   } finally {
     rejectLaunch(new Error("test cleanup"));
     await starting;
@@ -2590,7 +2590,7 @@ test("a throwing exited notification still settles failed-start cleanup before r
     await new Promise<void>((resolve) => setTimeout(resolve, 0));
     expect(events).toEqual(["revoke", "fence", "exited", "stop", "retired", "error"]);
     expect(errors).toEqual([failure]);
-    expect((Reflect.get(broker, "controllers") as Map<number, unknown>).has(pid)).toBe(false);
+    expect(registeredControllers(broker).has(pid)).toBe(false);
   } finally {
     release();
     releaseStop();
@@ -2667,7 +2667,7 @@ for (const settlement of ["resolve", "reject"] as const)
       expect(events).not.toContain("retired");
       expect(disposed).toBe(false);
       expect(events).toEqual(["revoke"]);
-      expect((Reflect.get(broker, "controllers") as Map<number, unknown>).has(pid)).toBe(true);
+      expect(registeredControllers(broker).has(pid)).toBe(true);
       if (settlement === "resolve") resolveLaunch(handle);
       else rejectLaunch(new Error("late launcher rejection"));
       await starting;
@@ -2676,7 +2676,7 @@ for (const settlement of ["resolve", "reject"] as const)
         expect(events[0]).toBe("revoke");
         expect(events.slice(1).sort()).toEqual(["stop", "terminate"]);
         expect(disposed).toBe(false);
-        expect((Reflect.get(broker, "controllers") as Map<number, unknown>).has(pid)).toBe(true);
+        expect(registeredControllers(broker).has(pid)).toBe(true);
       }
       releaseStop();
       if (settlement === "reject") await expect(disposal).rejects.toBeInstanceOf(AggregateError);
@@ -2687,9 +2687,8 @@ for (const settlement of ["resolve", "reject"] as const)
       expect(events.filter((event) => event === "terminate")).toHaveLength(
         settlement === "resolve" ? 1 : 0,
       );
-      if (settlement === "resolve")
-        expect((Reflect.get(broker, "controllers") as Map<number, unknown>).size).toBe(0);
-      else expect((Reflect.get(broker, "controllers") as Map<number, unknown>).has(pid)).toBe(true);
+      if (settlement === "resolve") expect(registeredControllers(broker).size).toBe(0);
+      else expect(registeredControllers(broker).has(pid)).toBe(true);
     } finally {
       resolveLaunch(handle);
       releaseStop();
@@ -3942,6 +3941,11 @@ function expectRootOwnersEmpty(broker: BrowserProcessBroker): void {
   });
   const outputs: TerminalOutputs = Reflect.get(broker, "terminalOutputs");
   expect(outputs.rootCount).toBe(0);
-  for (const name of ["controllers", "fences"])
-    expect((Reflect.get(broker, name) as Map<unknown, unknown>).size).toBe(0);
+  expect(registeredControllers(broker).size).toBe(0);
+  expect((Reflect.get(broker, "fences") as Map<unknown, unknown>).size).toBe(0);
+}
+
+/** Adapter controllers registered without a worker image, by pid. */
+function registeredControllers(broker: BrowserProcessBroker): Map<number, unknown> {
+  return Reflect.get(Reflect.get(broker, "controllers"), "registered") as Map<number, unknown>;
 }

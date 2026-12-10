@@ -120,3 +120,19 @@ test("same-job unrelated queries remain ambiguous candidates without consuming t
   expect(manager.requests).toBe(1);
   expect(manager.queries).toBe(2);
 });
+
+test("inherited read-only request and query are still observed", async () => {
+  class ReadOnlyManager extends Manager {}
+  for (const method of ["request", "query"] as const)
+    Object.defineProperty(ReadOnlyManager.prototype, method, {
+      value: Manager.prototype[method],
+      writable: false,
+      configurable: true,
+    });
+  const manager = new ReadOnlyManager();
+  const observer = observeContinuityLocks(manager, owner);
+  await manager.request(key, {}, () => false);
+  expect(Object.hasOwn(manager, "request")).toBe(true);
+  expect(Object.hasOwn(manager, "query")).toBe(true);
+  expectInitialEvidence(observer.snapshot());
+});

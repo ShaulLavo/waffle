@@ -826,6 +826,83 @@ describe("S3 OwnerTimerStore: ITIMER_REAL & POSIX timers", () => {
     expect(claimed?.overrun).toBe(DELAYTIMER_MAX);
     expect(timers.timerGetoverrun(logicalPid, id)).toBe(DELAYTIMER_MAX);
   });
+
+  test("a timer past its deadline whose host callback has not run reads 1 unit until its signal is pending", () => {
+    const { clock, env, timers, row, logicalPid } = createTimerTestEnv();
+    const alrmBit = 1n << BigInt(Signal.SIGALRM - 1);
+    const usr1Bit = 1n << BigInt(Signal.SIGUSR1 - 1);
+    const pending = (sig: number) =>
+      (controlLoad(row.signals.signalState, sig) & (SIGNAL_PENDING | SIGNAL_TIMER_PENDING)) !== 0;
+    serveGuestSignalDisposition(env.image, Signal.SIGALRM, SignalDisposition.HANDLE, []);
+    serveGuestSignalDisposition(env.image, Signal.SIGUSR1, SignalDisposition.HANDLE, []);
+    serveGuestSignalMask(env.image, SignalMaskHow.BLOCK, alrmBit | usr1Bit, []);
+
+    // ITIMER_REAL survives exec, then the new image reads it after the deadline but before the
+    // owner's host timeout has published SIGALRM.
+    timers.itimerSet(logicalPid, ItimerWhich.REAL, {
+      intervalSec: 0n,
+      intervalUsec: 0n,
+      valueSec: 0n,
+      valueUsec: 200_000n,
+    });
+    controlStore(row.imageAdmission, 0, -env.image.generation);
+    expect(
+      serveExecCommit(env.image.root, env.root.slot, env.root.pid, env.image.generation),
+    ).toEqual({ ok: true, fatal: 0 });
+    clock.monotonicNs += 250n * NS_PER_MS;
+    expect(pending(Signal.SIGALRM)).toBe(false);
+    expect(timers.itimerGet(logicalPid, ItimerWhich.REAL)).toEqual({
+      intervalSec: 0n,
+      intervalUsec: 0n,
+      valueSec: 0n,
+      valueUsec: 1n,
+    });
+    clock.advanceMs(200);
+    expect(pending(Signal.SIGALRM)).toBe(true);
+    expect(timers.itimerGet(logicalPid, ItimerWhich.REAL).valueUsec).toBe(0n);
+
+    // A signal-notify POSIX timer reads 1ns over the same window.
+    const signalId = timers.timerCreate(
+      logicalPid,
+      TimerClock.MONOTONIC,
+      TimerNotify.SIGNAL,
+      Signal.SIGUSR1,
+      0,
+      0,
+    );
+    const tenMs = { intervalSec: 0n, intervalNsec: 0, valueSec: 0n, valueNsec: 10_000_000 };
+    timers.timerSettime(logicalPid, signalId, 0, tenMs, 0n);
+    clock.monotonicNs += 20n * NS_PER_MS;
+    expect(pending(Signal.SIGUSR1)).toBe(false);
+    expect(timers.timerGettime(logicalPid, signalId).valueNsec).toBe(1);
+    clock.advanceMs(10);
+    expect(pending(Signal.SIGUSR1)).toBe(true);
+    expect(timers.timerGettime(logicalPid, signalId).valueNsec).toBe(0);
+
+    // SIGEV_NONE publishes nothing: a one-shot reads 0 and a periodic timer reads the time to
+    // its next period.
+    const oneShotId = timers.timerCreate(
+      logicalPid,
+      TimerClock.MONOTONIC,
+      TimerNotify.NONE,
+      0,
+      0,
+      0,
+    );
+    const periodicId = timers.timerCreate(
+      logicalPid,
+      TimerClock.MONOTONIC,
+      TimerNotify.NONE,
+      0,
+      0,
+      0,
+    );
+    timers.timerSettime(logicalPid, oneShotId, 0, tenMs, 0n);
+    timers.timerSettime(logicalPid, periodicId, 0, { ...tenMs, intervalNsec: 10_000_000 }, 0n);
+    clock.monotonicNs += 25n * NS_PER_MS;
+    expect(timers.timerGettime(logicalPid, oneShotId).valueNsec).toBe(0);
+    expect(timers.timerGettime(logicalPid, periodicId).valueNsec).toBe(5_000_000);
+  });
 });
 
 describe("S3 ProcessABI: clock_nanosleep, SI_TIMER claim, and Phase 1 fork child mode", () => {

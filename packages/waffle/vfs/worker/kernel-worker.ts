@@ -50,19 +50,10 @@ import type { ExtentDisk } from "../diskfs/disk.js";
 import type { OpfsExtentDisk as OpfsDisk } from "../diskfs/opfs-disk.js";
 import { SpawnHost } from "./spawn-host.js";
 import {
-  emitHostPublish,
-  HOST_PUBLISH,
-  isDirectoryLeaf,
-  lastComponent,
-  newFile,
   removeWholeFileIfContentMatches,
   replaceWholeFileIfMatches,
-  replacesExisting,
-  runDiskfsStagedPublish,
-  symlinkReferent,
   validateMatchFileRequest,
   validateWriteFileRequest,
-  type HostPublish,
 } from "./conditional-write.js";
 import {
   abortError,
@@ -71,6 +62,7 @@ import {
   rejectLegacyOpfsWorkspace,
 } from "./legacy-format.js";
 import { diskWorkspaceId, lockEligibleDisk, pageOpfsControl } from "./disk-open.js";
+import { HOST_CREATE_CALLER, readWholeFile, writeWholeFile } from "./host-file-io.js";
 import { lookupPath, readlinkPath, resolvePath } from "./path-metadata.js";
 import { mainThreadGrace } from "./main-thread-grace.js";
 import {
@@ -104,18 +96,8 @@ import {
   type MountedDiskHandle,
 } from "./workspace-takeover.js";
 import { NodeKinds } from "../../core/node-kinds.js";
-import { OpenAccess } from "../../core/open-access.js";
 
 const DEFAULT_TMPFS_BUDGET_BYTES = 512 * 1024 * 1024;
-const MAX_WRITE_SYMLINK_HOPS = 40;
-const HOST_CREATE_CALLER: CallerContext = {
-  uid: DEFAULT_GUEST_UID,
-  gid: DEFAULT_GUEST_GID,
-  groups: [],
-  pid: 1,
-  umask: 0,
-};
-
 interface WorkerMessageScope {
   onmessage: ((event: MessageEvent) => void) | null;
   postMessage(message: unknown, transfer?: Transferable[]): void;
@@ -140,8 +122,14 @@ function bytePathText(path: BytePath): string {
   return typeof path === "string" ? path : decodePathBytes(path);
 }
 
-function hasErrno(err: unknown, errno: number): boolean {
-  return isVfsErrnoError(err) && err.errno === errno;
+/** Strategies a kernel host resolves once, at construction. */
+export interface KernelWorkerHostOptions {
+  /**
+   * Joins admitted host requests and guest-lane requests before a drain answers, a takeover
+   * commits or disposal closes the disks. It receives the host's own join and settles with it;
+   * the default runs that join directly.
+   */
+  readonly joinAdmitted?: (join: () => Promise<void>) => Promise<void>;
 }
 
 /**
@@ -201,10 +189,15 @@ export class VfsKernelWorkerHost {
   /** A takeover is settling which disks it closes: no further diskfs mount attaches. */
   private mountsHeld = false;
   private readonly attachingMounts = new Set<Promise<MountInfo>>();
+  /** Join every admitted host request and every admitted guest lane request. */
+  private readonly joinAdmitted: () => Promise<void>;
   private disposed = false;
 
-  constructor(emitEvent?: KernelEventSink) {
+  constructor(emitEvent?: KernelEventSink, options: KernelWorkerHostOptions = {}) {
     this.emitEvent = emitEvent;
+    const join = () => this.joinAdmittedWork();
+    const joinAdmitted = options.joinAdmitted;
+    this.joinAdmitted = joinAdmitted ? () => joinAdmitted(join) : join;
     this.engine = new VfsEngine({ tmpfsBudget: this.tmpfsBudget });
     this.supervisor = new LaneSupervisor();
     this.pinRegistry = new PinWordRegistry();
@@ -322,8 +315,7 @@ export class VfsKernelWorkerHost {
     await this.remote.endWatches();
   }
 
-  /** Join every admitted host request and every admitted guest lane request. */
-  private async joinAdmitted(): Promise<void> {
+  private async joinAdmittedWork(): Promise<void> {
     while (this.hostOps.size > 0) await Promise.allSettled(Array.from(this.hostOps));
     await this.dispatcher.drain();
   }
@@ -468,7 +460,7 @@ export class VfsKernelWorkerHost {
         return { response: { id: req.id, ok: true, result: st } };
       }
       case KernelRequestType.READ_FILE: {
-        const bytes = await this.readWholeFile(req.path, req.maxBytes);
+        const bytes = await readWholeFile(this.engine, req.path, req.maxBytes);
         return { response: { id: req.id, ok: true, result: bytes } };
       }
       case KernelRequestType.WRITE_FILE:
@@ -1126,33 +1118,6 @@ export class VfsKernelWorkerHost {
     return this.executableLeases.size;
   }
 
-  private async readWholeFile(path: string, maxBytes = 16 * 1024 * 1024): Promise<Uint8Array> {
-    const file = await this.engine.openPath(
-      encodeBytePath(path),
-      { access: OpenAccess.READ },
-      HOST_CREATE_CALLER,
-    );
-    try {
-      const st = await file.stat();
-      if (st.kind === NodeKinds.DIRECTORY) {
-        throw new VfsErrnoError(Errno.EISDIR, `Cannot read directory: ${path}`);
-      }
-      if (Number(st.size) > maxBytes) {
-        throw new VfsErrnoError(Errno.ERANGE, `File exceeds maxBytes (${maxBytes})`);
-      }
-      const out = new Uint8Array(Number(st.size));
-      let off = 0;
-      while (off < out.byteLength) {
-        const n = await file.read(out.subarray(off), { offset: BigInt(off) });
-        if (n <= 0) break;
-        off += n;
-      }
-      return off === out.byteLength ? out : out.subarray(0, off);
-    } finally {
-      await file.close();
-    }
-  }
-
   private async handleWriteFileRequest(
     req: Extract<KernelWorkerRequest, { readonly type: typeof KernelRequestType.WRITE_FILE }>,
   ): Promise<{
@@ -1172,153 +1137,14 @@ export class VfsKernelWorkerHost {
         req.ifContentVersion,
       );
     }
-    return this.writeWholeFile(
+    return writeWholeFile(
+      this.engine,
       req.path,
       req.bytes,
       req.durable ?? false,
       req.mode ?? 0o644,
       req.exclusive ?? false,
     );
-  }
-
-  private async writeWholeFile(
-    path: string,
-    bytes: Uint8Array,
-    durable: boolean,
-    mode: number,
-    exclusive = false,
-  ): Promise<{
-    readonly durable: boolean;
-    readonly file?: FileIdentity;
-    readonly contentVersion?: ContentVersion;
-  }> {
-    const target = await this.writeTarget(path, exclusive);
-    if (isDirectoryLeaf(lastComponent(target))) {
-      await this.engine.statPath(target);
-      throw new VfsErrnoError(exclusive ? Errno.EEXIST : Errno.EISDIR, `Directory: ${path}`);
-    }
-    const parent = await this.engine.openParentRootForPath(target, HOST_CREATE_CALLER);
-    try {
-      if (parent.trailingSlash) throw new VfsErrnoError(Errno.EISDIR, `Not a file path: ${path}`);
-      const driver = this.engine.getDriverForMount(parent.mountId);
-      if (durable && !(driver instanceof DiskfsDriver)) {
-        throw new VfsErrnoError(Errno.ENOTSUP, `A ${driver?.kind} mount cannot commit durably`);
-      }
-      if (!(driver instanceof DiskfsDriver) && !(driver instanceof TmpfsDriver)) {
-        await this.writeInPlace(target, bytes, mode, exclusive);
-        return { durable: false };
-      }
-      const publish = { root: parent.parentRoot, leaf: parent.leaf, bytes, mode, exclusive };
-      if (driver instanceof TmpfsDriver) {
-        const rev = await this.publishTmpfs(driver, publish);
-        return { durable: false, file: rev.file, contentVersion: rev.contentVersion };
-      }
-      return await this.publishDiskfs(driver, publish, durable);
-    } finally {
-      await parent.parentRoot.close();
-    }
-  }
-
-  private async publishTmpfs(
-    driver: TmpfsDriver,
-    publish: HostPublish,
-  ): Promise<{ readonly file: FileIdentity; readonly contentVersion: ContentVersion }> {
-    let file!: FileIdentity;
-    let contentVersion!: ContentVersion;
-    await this.engine.runRootedPublish(publish.root, publish.leaf, HOST_PUBLISH, async (ctx) => {
-      if (ctx.driver !== driver) throw new VfsErrnoError(Errno.EXDEV, "Mount changed");
-      const replace = await replacesExisting(ctx, publish, HOST_CREATE_CALLER);
-      const published = replace
-        ? driver.replaceFileContent(ctx.parent.ino, ctx.leaf, publish.bytes, {})
-        : driver.publishStagedFile(ctx.parent.ino, ctx.leaf, publish.bytes, newFile(publish));
-      file = published.entryVersion.file;
-      contentVersion = published.entryVersion.content;
-      await emitHostPublish(ctx, replace, published.inode.ino, published);
-    });
-    return { file, contentVersion };
-  }
-
-  private async publishDiskfs(
-    driver: DiskfsDriver,
-    publish: HostPublish,
-    durable: boolean,
-  ): Promise<{
-    readonly durable: boolean;
-    readonly file: FileIdentity;
-    readonly contentVersion: ContentVersion;
-  }> {
-    const { durable: committedDurable, value } = await runDiskfsStagedPublish(
-      this.engine,
-      driver,
-      publish.root,
-      publish.leaf,
-      publish.bytes,
-      newFile(publish),
-      durable,
-      async (ctx, stage) => {
-        const replace = await replacesExisting(ctx, publish, HOST_CREATE_CALLER);
-        const committed = replace
-          ? await driver.replaceContentFromStage(stage, ctx.parent.ino, ctx.leaf, { durable })
-          : await driver.commitFileStage(stage, ctx.parent.ino, ctx.leaf, {
-              exclusive: true,
-              durable,
-            });
-        return {
-          replace,
-          committed,
-          value: {
-            file: committed.entryVersion.file,
-            contentVersion: committed.entryVersion.content,
-          },
-        };
-      },
-    );
-    return { durable: committedDurable, file: value.file, contentVersion: value.contentVersion };
-  }
-
-  private async writeInPlace(
-    target: Uint8Array,
-    bytes: Uint8Array,
-    mode: number,
-    exclusive: boolean,
-  ): Promise<void> {
-    const file = await this.engine.openPath(
-      target,
-      { access: OpenAccess.WRITE, create: true, exclusive, truncate: !exclusive, mode },
-      HOST_CREATE_CALLER,
-    );
-    try {
-      for (let off = 0; off < bytes.byteLength;) {
-        const n = await file.write(bytes.subarray(off), { offset: BigInt(off) });
-        if (n <= 0) throw new VfsErrnoError(Errno.EIO, "Short write");
-        off += n;
-      }
-    } finally {
-      await file.close();
-    }
-  }
-
-  /**
-   * The entry a write replaces. Final symlinks are followed and a dangling one names the file to
-   * create, as `open(O_CREAT)` does; an exclusive create never follows one.
-   */
-  private async writeTarget(path: string, exclusive: boolean): Promise<Uint8Array> {
-    let target = encodeBytePath(path);
-    if (exclusive) return target;
-    for (let hops = 0; hops < MAX_WRITE_SYMLINK_HOPS; hops++) {
-      if ((await this.entryKind(target)) !== NodeKinds.SYMLINK) return target;
-      target = symlinkReferent(target, await this.engine.readlinkPath(target));
-    }
-    throw new VfsErrnoError(Errno.ELOOP, `Too many symlinks writing ${path}`);
-  }
-
-  private async entryKind(path: Uint8Array): Promise<string | undefined> {
-    try {
-      return (await this.engine.statPath(path, { follow: false })).kind;
-    } catch (err) {
-      if (hasErrno(err, Errno.ENOENT)) return undefined;
-      throw err;
-    }
   }
 
   private async mkdirPath(path: string, recursive: boolean, mode: number): Promise<void> {

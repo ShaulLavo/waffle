@@ -47,7 +47,6 @@ class FakePage {
 }
 /** Deterministic host/lifecycle control. Never used to claim browser suite coverage. */
 export class FakeDriver implements Driver {
-  uncertain = false;
   stopCalls = 0;
   navigations = 0;
   origin = "";
@@ -56,11 +55,25 @@ export class FakeDriver implements Driver {
   closed = false;
   private page = new FakePage(blankObservation());
   private halted = false;
+  private lost = false;
+  private uncertaintySource: { readonly uncertain: boolean } | undefined;
+  /** Runs before each report is sent, in the order the page sends them. */
+  beforeSend: ((body: Body) => void) | undefined;
   protected configuration: Record<string, unknown> = {};
   constructor(
     readonly mode: FakeMode,
     readonly command?: FakeCommand,
   ) {}
+  get uncertain(): boolean {
+    return this.uncertaintySource ? this.uncertaintySource.uncertain : this.lost;
+  }
+  set uncertain(value: boolean) {
+    this.lost = value;
+  }
+  /** Reports another driver's uncertainty as this driver's own from now on. */
+  followUncertainty(source: { readonly uncertain: boolean }): void {
+    this.uncertaintySource = source;
+  }
   async press(_key: HostKey, control: DriverPressControl): Promise<void> {
     await control.dispatch(async () => {});
   }
@@ -166,6 +179,7 @@ export class FakeDriver implements Driver {
     if (this.mode === "driver-lost") this.uncertain = true;
   }
   protected async send(body: Body): Promise<void> {
+    this.beforeSend?.(body);
     // The report belongs to the page that sent it: leaving that page aborts it.
     const { observation, requests } = this.page;
     const response = await fetch(`${this.origin}/report`, {

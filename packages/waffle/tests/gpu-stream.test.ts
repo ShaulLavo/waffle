@@ -26,6 +26,7 @@ import expected from "./fixtures/gpu/expected.json";
 import enums from "./fixtures/gpu/enums.json";
 import { defaultSteps } from "../scripts/quality.ts";
 import { compileSchema, generate, sha256 } from "../tooling/gpu-stream.ts";
+import { record } from "../tooling/gpu-stream-model.ts";
 import { SubprocessBudget } from "./owned-subprocess.ts";
 import {
   encodeGpuCommand,
@@ -170,7 +171,7 @@ describe("pinned C schema and generator", () => {
     reserved.calls[0]!.opcode = 0x1000;
     expect(() => compileSchema(yaml, reserved)).toThrow();
     const missing = selected();
-    Reflect.deleteProperty(missing.calls[0]!, "opcode");
+    delete record(missing.calls[0]).opcode;
     expect(() => compileSchema(yaml, missing)).toThrow();
     const retired = { ...selected(), retiredOpcodes: [1] };
     expect(() => compileSchema(yaml, retired)).toThrow("retired");
@@ -187,16 +188,16 @@ describe("pinned C schema and generator", () => {
     badReturn.calls[0]!.result.kind = "void";
     expect(() => compileSchema(yaml, badReturn)).toThrow("Callback result mismatch");
     const badAdapter = selected();
-    Reflect.set(badAdapter.calls[0]!, "lowering", { kind: "guess-from-yaml" });
+    record(badAdapter.calls[0]).lowering = { kind: "guess-from-yaml" };
     expect(() => compileSchema(yaml, badAdapter)).toThrow("named lowering");
     const missingReply = selected();
     missingReply.calls[0]!.token = null;
     expect(() => compileSchema(yaml, missingReply)).toThrow("reply/token");
     const missingEnums = selected();
-    Reflect.deleteProperty(missingEnums.browserEnums, "enum.error_filter");
+    delete record(missingEnums.browserEnums)["enum.error_filter"];
     expect(() => compileSchema(yaml, missingEnums)).toThrow("Missing explicit enum");
     const incompleteEnums = selected();
-    Reflect.deleteProperty(incompleteEnums.browserEnums["enum.error_filter"], "validation");
+    delete record(incompleteEnums.browserEnums["enum.error_filter"]).validation;
     expect(() => compileSchema(yaml, incompleteEnums)).toThrow("Incomplete enum");
   });
 });

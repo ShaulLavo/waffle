@@ -1216,7 +1216,10 @@ for (const mode of ["non-command", "command-transfer", "disposal-during-stop"] a
       number,
       NativeObservationOwner
     >;
-    const controllers = Reflect.get(f.broker, "controllers") as Map<number, unknown>;
+    const controllers = Reflect.get(Reflect.get(f.broker, "controllers"), "registered") as Map<
+      number,
+      unknown
+    >;
     expect(obsOwners.has(childPid)).toBe(true);
     expect(controllers.has(childPid)).toBe(true);
     expect(Atomics.load(raw, 78)).toBe(packedControl(childPid, 0));

@@ -610,7 +610,7 @@ test("native result identity, release stamps and producer attribution stay cumul
 
 test("native pending settlements and aggregate timings retain their recorded meaning", () => {
   rejects((v) => {
-    Reflect.set(v.phases[2]!.service.fairness.queue.at(-1)!.settlement, "kind", "unknown");
+    v.phases[2]!.service.fairness.queue.at(-1)!.settlement.kind = "unknown";
   }, /invalid native queue settlement/);
   rejects((v) => {
     v.phases[2]!.service.fairness.native["2:draw"]!.totalMs = 0;

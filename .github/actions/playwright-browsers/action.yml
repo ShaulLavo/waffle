@@ -1,0 +1,35 @@
+name: Playwright browsers
+description: Install Playwright browsers and the Ubuntu packages they need, tolerating archive publication skew.
+inputs:
+  browsers:
+    description: Space-separated Playwright browser names.
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: ./.github/actions/ubuntu-main-archive
+    - shell: bash
+      env:
+        BROWSERS: ${{ inputs.browsers }}
+      run: |
+        set -euo pipefail
+        read -ra browsers <<< "$BROWSERS"
+        bunx playwright install "${browsers[@]}"
+        # Ubuntu publishes a pocket's InRelease before every archive host serves the matching
+        # Packages files and pool files. For hours afterwards `apt-get update` can hit a Hash Sum
+        # mismatch and `apt-get install` can 404 on a newer build of a package the runner image
+        # already has. So keep installed packages as they are (apt still upgrades one when a new
+        # package depends on the newer build), install the missing packages from whichever indexes
+        # loaded, and let Playwright's own check fail the step if anything it needs is absent.
+        # Playwright's dry run simulates `apt-get install -s` and exits non-zero while packages are
+        # missing; APT_CONFIG gives that simulation the same no-upgrade rule as the real install.
+        probe_config=$(mktemp "$RUNNER_TEMP/playwright-apt.XXXXXX")
+        trap 'rm -f "$probe_config"' EXIT
+        echo 'APT::Get::Upgrade "false";' > "$probe_config"
+        sudo apt-get update || echo "::warning::apt-get update left some indexes stale; installing from the ones it loaded"
+        # The dry run lists what the simulation would install, one indented name per line.
+        mapfile -t missing < <(APT_CONFIG="$probe_config" bunx playwright install-deps --dry-run "${browsers[@]}" | sed -n 's/^  \([^ ]\+\)$/\1/p')
+        if ((${#missing[@]})); then
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-upgrade --no-install-recommends "${missing[@]}"
+        fi
+        APT_CONFIG="$probe_config" bunx playwright install-deps --dry-run "${browsers[@]}"

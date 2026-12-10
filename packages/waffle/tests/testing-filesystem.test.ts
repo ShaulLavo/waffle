@@ -1,5 +1,6 @@
 import { expect, setDefaultTimeout, test } from "bun:test";
 import { collectGarbage } from "./collect-garbage.ts";
+import { RetentionProbe } from "./precise-retainers.ts";
 import { execFileSync } from "node:child_process";
 import { join, resolve } from "node:path";
 import type { RootedFilesystem } from "@waffle-os/runtime";
@@ -224,12 +225,12 @@ for (const storage of ["memory", "disk"] as const) {
   });
 }
 
-/** Run `create`, recording a weak reference to the kernel host that serves its first request. */
-async function withKernelRef<T>(create: () => Promise<T>): Promise<[T, WeakRef<object>]> {
+/** Run `create`, probing the retention of the kernel host that serves its first request. */
+async function withKernelProbe<T>(create: () => Promise<T>): Promise<[T, RetentionProbe]> {
   const handleRequest = VfsKernelWorkerHost.prototype.handleRequest;
-  let kernel: WeakRef<object> | undefined;
+  let kernel: RetentionProbe | undefined;
   VfsKernelWorkerHost.prototype.handleRequest = function (this: VfsKernelWorkerHost, request) {
-    kernel ??= new WeakRef(this);
+    kernel ??= new RetentionProbe(this);
     return handleRequest.call(this, request);
   };
   try {
@@ -242,13 +243,16 @@ async function withKernelRef<T>(create: () => Promise<T>): Promise<[T, WeakRef<o
 
 for (const storage of ["memory", "disk"] as const) {
   test(`a disposed ${storage} fixture the caller still holds frees its kernel`, async () => {
-    const [fs, kernel] = await withKernelRef(() => createTestFilesystem({ storage }));
+    const [fs, kernel] = await withKernelProbe(() => createTestFilesystem({ storage }));
     const root = await fs.root("/");
     const file = await root.open("big", { access: "write", create: true });
     await file.write(new Uint8Array(4 * 1024 * 1024));
     await fs.dispose();
 
-    expect(await collectGarbage(() => kernel.deref() === undefined)).toBe(true);
+    const freed = await collectGarbage(() => kernel.collected());
+    // A kernel still held names its retainer, from a heap snapshot, in the failure.
+    const retainer = freed ? undefined : await kernel.preciseRetainerPath();
+    expect({ freed, retainer }).toEqual({ freed: true, retainer: undefined });
     // The fixture and its handles stay reachable, and refuse calls as before.
     expect(await errnoOf(root.stat("."))).toBe(EBADF);
     expect(await errnoOf(fs.sync())).toBe(EBADF);

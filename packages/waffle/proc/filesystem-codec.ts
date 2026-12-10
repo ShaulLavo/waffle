@@ -27,6 +27,8 @@ import {
 import { ProcessErrno, ProcessError } from "./types.js";
 import type { WorkerDescriptorCodec, WorkerProcessTransport } from "./worker-client.js";
 import { NodeKinds } from "../core/node-kinds.js";
+import { resolveSocketDatagram } from "../core/filesystem.js";
+import { FT_SOCKET, FT_SOCKET_DGRAM } from "../core/wasi/constants.js";
 
 /**
  * A source's own kernel fd. Spawn's owner and exec's page clone it into the child's table and
@@ -89,15 +91,23 @@ export interface FilesystemDescriptorCodecOptions {
   readonly importSocket?: (kernelFd: number, handle: number) => Stream;
 }
 
-function passiveKernelSocketStream(handle: number): Stream {
-  return {
+/**
+ * A socket a realm holds without a socket lane: the thread service and page-side hosts. A guest
+ * import resolves the socket's type once, when it adopts the descriptor, so `filetype()` stays a
+ * constant on the thread service's non-blocking fast path.
+ */
+function passiveKernelSocketStream(handle: number, datagram?: boolean): Stream {
+  const stream: Stream = {
     kind: NodeKinds.SOCKET,
     kernelHandle: handle,
     read: () => -58,
     write: () => -58,
     readiness: () => ({ readable: false, writable: false, hangup: false }),
-    withHandle: (nextHandle) => passiveKernelSocketStream(nextHandle),
+    withHandle: (nextHandle) => passiveKernelSocketStream(nextHandle, datagram),
   };
+  if (datagram === undefined) return stream;
+  const filetype = datagram ? FT_SOCKET_DGRAM : FT_SOCKET;
+  return { ...stream, filetype: () => filetype };
 }
 
 /**
@@ -165,7 +175,11 @@ export function createFilesystemDescriptorCodec(
         }
         const handle = client.adoptKernelFd(token.kernelFd, "socket");
         const stream =
-          options?.importSocket?.(token.kernelFd, handle) ?? passiveKernelSocketStream(handle);
+          options?.importSocket?.(token.kernelFd, handle) ??
+          passiveKernelSocketStream(
+            handle,
+            resolveSocketDatagram(client.descriptorControl, handle),
+          );
         return new OpenDescription(stream, () => {
           client.release(handle);
         });

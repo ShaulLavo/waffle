@@ -121,7 +121,9 @@ test("unrelated guarded writes retain Proxy receiver semantics and cleanup keeps
   });
   expect(guarded.read([])).toBe(0);
   active = false;
-  expect(Reflect.set(guarded, "marker", 2)).toBe(true);
+  // The Proxy's set lands on the guarded receiver, never on the stream.
+  const marked = guarded as Stream & { marker: number };
+  marked.marker = 2;
   expect(stream.marker).toBe(1);
   expect(Object.getOwnPropertyDescriptor(guarded, "marker")?.value).toBe(2);
   expect(Reflect.get(guarded, "marker")).toBe(1);

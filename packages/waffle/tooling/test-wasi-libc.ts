@@ -34,6 +34,7 @@ import {
   startOwned,
 } from "../scripts/owned-command.ts";
 import { buildSignalFixtures } from "../tests/signal-libc-tooling.ts";
+import { buildSocketFixtures } from "./libc-socket-fixtures.ts";
 import {
   buildRustSysrootFixtures,
   RUST_CWD_COMMAND_WASM,
@@ -699,7 +700,13 @@ async function buildProcessFixtures(sysroot: string, commandCwdObject: string): 
       join(root, "libc-cloexec-stock.wasm"),
     ]),
   );
-  await buildSocketFixtures(sysroot, commandCwdObject, processObject, wasm);
+  await buildSocketFixtures(
+    { repo, root, sdk, run },
+    sysroot,
+    commandCwdObject,
+    processObject,
+    wasm,
+  );
   await run([
     process.env.CC ?? "cc",
     "-O2",
@@ -719,99 +726,6 @@ async function buildProcessFixtures(sysroot: string, commandCwdObject: string): 
     join(root, "libc-posix-spawn-exec-native"),
   ]);
   await verifySysWaitHeaderAndKillLinks(sysroot, processObject, commandCwdObject);
-}
-
-async function buildSocketFixtures(
-  sysroot: string,
-  commandCwdObject: string,
-  processObject: string,
-  wasm: readonly string[],
-): Promise<void> {
-  const socketsObject = join(sysroot, "lib/wasm32-wasip1/waffle-sockets.o");
-  assert.ok(existsSync(socketsObject), `Missing POSIX sockets object: ${socketsObject}`);
-  await run(
-    wasm.concat([
-      "-Wextra",
-      "-Wl,--gc-sections",
-      "-Wl,--wrap=malloc",
-      "-Wl,--wrap=free",
-      join(repo, "tests/fixtures/libc-sockets.c"),
-      commandCwdObject,
-      processObject,
-      socketsObject,
-      "-o",
-      join(root, "libc-sockets.wasm"),
-    ]),
-  );
-  await run(
-    wasm.concat([
-      join(repo, "tests/fixtures/libc-sockets-stock.c"),
-      "-o",
-      join(root, "libc-sockets-stock.wasm"),
-    ]),
-  );
-  const gcUnused = join(root, "libc-sockets-gc-unused.c");
-  writeFileSync(
-    gcUnused,
-    '#include <stdio.h>\nint main(void){puts("libc-sockets-gc: ok");return 0;}\n',
-  );
-  await run(
-    wasm.concat([
-      "-Wl,--gc-sections",
-      gcUnused,
-      socketsObject,
-      "-o",
-      join(root, "libc-sockets-gc-unused.wasm"),
-    ]),
-  );
-  const pairOnly = join(root, "libc-sockets-pair-only.c");
-  writeFileSync(
-    pairOnly,
-    [
-      "#include <sys/socket.h>",
-      "int main(void){int sv[2];char b='a';if(socketpair(AF_UNIX,SOCK_STREAM,0,sv)!=0)return 1;",
-      "if(send(sv[0],&b,1,0)!=1)return 2;if(recv(sv[1],&b,1,0)!=1)return 3;return 0;}",
-      "",
-    ].join("\n"),
-  );
-  await run(
-    wasm.concat([
-      "-Wl,--gc-sections",
-      pairOnly,
-      socketsObject,
-      "-o",
-      join(root, "libc-sockets-pair-only.wasm"),
-    ]),
-  );
-  verifyWasiGuest(join(root, "libc-sockets-stock.wasm"), {
-    sdk,
-    commandCwd: "none",
-    runtimeProc: "none",
-    runtimeNet: "none",
-  });
-  verifyWasiGuest(join(root, "libc-sockets-gc-unused.wasm"), {
-    sdk,
-    commandCwd: "none",
-    runtimeProc: "none",
-    runtimeNet: "none",
-  });
-  // Sockets-only link (without waffle-command-cwd.o) passes commandCwd: "none",
-  // and fails only when runtimeNet: "none" is requested explicitly.
-  verifyWasiGuest(join(root, "libc-sockets-pair-only.wasm"), {
-    sdk,
-    commandCwd: "none",
-    runtimeProc: "none",
-  });
-  assert.throws(
-    () =>
-      verifyWasiGuest(join(root, "libc-sockets-pair-only.wasm"), {
-        sdk,
-        commandCwd: "none",
-        runtimeProc: "none",
-        runtimeNet: "none",
-      }),
-    /must not import runtime_net\./,
-  );
 }
 
 function forkToolRunner(): ForkToolRunner {
@@ -1339,6 +1253,7 @@ async function runHostVerification(): Promise<void> {
           "./tests/tty-libc.test.ts",
           "./tests/fork-libc.test.ts",
           "./tests/sockets-libc.test.ts",
+          "./tests/network-egress-libc.test.ts",
         ],
         { ...process.env, WAFFLE_LIBC_FIXTURES: fixtures, WASI_LIBC_SCRATCH_ROOT: scratch },
       ),
@@ -1467,6 +1382,7 @@ async function runSetupPhase(): Promise<void> {
         wasmPath: join(fixtures, "libc-fork-start-command.wasm"),
       },
       { routeId: "waffle-libc-sockets", wasmPath: join(fixtures, "libc-sockets.wasm") },
+      { routeId: "waffle-libc-sockets", wasmPath: join(fixtures, "libc-udp.wasm") },
       {
         routeId: "waffle-s1b-signal-dispatch",
         wasmPath: join(fixtures, `${s1bSignalFixture}.wasm`),
@@ -1546,6 +1462,8 @@ async function runMain(): Promise<void> {
     "spawn-builders-stock.wasm",
     "libc-cloexec-stock.wasm",
     "libc-sockets.wasm",
+    "libc-udp.wasm",
+    "libc-egress-spawner.wasm",
     "libc-sockets-stock.wasm",
     "libc-sockets-gc-unused.wasm",
     "libc-sockets-pair-only.wasm",

@@ -1,6 +1,7 @@
 import { expect, spyOn, test } from "bun:test";
 import { describeErrorCauses, reportWithCauses } from "../core/control/error-causes.ts";
 import { ProcessError } from "../core/control/errors.ts";
+import { hostileErrorField } from "./fixtures/hostile-error.ts";
 
 test("an error without causes adds no lines", () => {
   expect(describeErrorCauses(new Error("plain"))).toBe("");
@@ -89,7 +90,7 @@ test("a report keeps its console call when a cause cannot be read", () => {
   const spy = spyOn(console, "error").mockImplementation(() => {});
   try {
     const error = new Error("controller failed");
-    Object.defineProperty(error, "cause", {
+    hostileErrorField(error, "cause", {
       get() {
         throw new Error("hostile getter");
       },

@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import { GPU_TERMINAL } from "../browser/gpu/protocol.ts";
 import { LogicalAppend } from "../browser/gpu/transport.ts";
 import {
@@ -13,6 +13,7 @@ import {
 } from "./fixtures/gpu/bundle-query-fixture.ts";
 import {
   drain,
+  type FakeMethods,
   openDevice,
   RecordingTarget,
   rig,
@@ -20,11 +21,14 @@ import {
   words,
 } from "./fixtures/gpu/core-fixture.ts";
 
+afterEach(() => mock.restore());
+
 function recording() {
   const target = new RecordingTarget();
   const calls: { receiver: object; member: string; args: unknown[] }[] = [];
+  const encoder: FakeMethods = {};
   const native = {
-    encoder: {},
+    encoder,
     bundle: {},
     query: {},
     pipeline: {},
@@ -133,7 +137,7 @@ test("all bundle commands retain exact receivers and finish ownership across bou
       expect(calls.length - before).toBeLessThanOrEqual(1);
     }
     expect(connection.replay.busy).toBe(false);
-    expect(Reflect.get(native.encoder, "label")).toBe("renamed");
+    expect<unknown>(Reflect.get(native.encoder, "label")).toBe("renamed");
     expect(connection.replay.handles.native(h(10), "render_bundle")).toBe(native.bundle);
     expect(
       calls
@@ -291,7 +295,7 @@ test("finish exceptions bind dependent results without replacing native validati
     await openDevice(connection);
     drain(replies);
     create(connection, "render_bundle_encoder", 6, bundleDescriptor());
-    Reflect.set(native.encoder, "finish", () => {
+    spyOn(native.encoder, "finish").mockImplementation(() => {
       throw new TypeError("WebIDL conversion");
     });
     send(connection, blob(0x1002, 6, [finish()]));
@@ -380,7 +384,7 @@ test("query calls cannot enter compute passes and a released bundle cannot be ex
       release(connection, "render_bundle", 10);
       create(connection, "command_encoder", 20, null);
       bind(connection, 17, "texture_view", target.view);
-      Reflect.set(target.encoder, "beginComputePass", () => ({}));
+      target.encoder.beginComputePass = () => ({});
       send(
         connection,
         blob(0x1001, 20, [

@@ -14,7 +14,7 @@ Every Waffle import a guest can call, by module. The sections below specify them
 - `runtime_proc`: `getpid`, `process_id`, `parent_process_id`, `cwd`, `exec_access`, `spawn`, `spawn_error`, `exec`, `fork_begin`, `fork_restore`, `fork_exit`, `job_of`, `pipe`, `pipe2`, `tty_openpt`, `tty_open_peer`, `tty_ioctl`, `dup`, `fd_dup`, `fd_cloexec`, `fd_kind`, `fd_reopen`, `read`, `write`, `waitid`, `wait_job`, `kill`, `kill_job`, `kill_group`, `setpgid`, `setsid`, `getpgid`, `getsid`, `probe_process`, `start_status`, `release_start_status`, `poll`, `interrupted`, `signal`, `signal_mask`, `signal_pending`, `claim_signal`, `sigsuspend`, `default_signal`, `itimer_get`, `itimer_set`, `timer_create`, `timer_settime`, `timer_gettime`, `timer_getoverrun`, `timer_delete`, `clock_nanosleep`, `inherited_fd`, `__waffle_fatal`
 - `runtime_fs`: `path_open_cooperative`, `fd_reopen_alias`, `path_permissions_get`, `path_filestat_set_mode`, `fd_filestat_set_mode`, `path_filestat_ext`, `fd_filestat_ext`, `path_access`, `path_open_mode`, `path_create_directory_mode`, `umask`, `chdir`, `fchdir`, `getcwd`, `path_realpath`, `path_probe`, `watch_open`, `watch_ready`, `watch_read`, `watch_next`, `watch_close`, `fd_flock`, `fd_lock`
 - `runtime_shm`: `group_grow`, `shm_create`, `shm_attach`, `shm_detach`, `shm_pin`, `shm_route`, `shm_route_group`, `shm_accept`, `shm_unpin`, `shm_publish`, `shm_publication_open`, `shm_withdraw`, `futex_wait32`, `futex_wait64`, `futex_wake`, `futex_watch`, `futex_unwatch`, `parallelism`
-- `runtime_net`: `socket`, `socketpair`, `bind`, `listen`, `connect`, `accept4`, `getsockname`, `getpeername`, `getsockopt`, `setsockopt`, `send`, `recv`, `shutdown`
+- `runtime_net`: `socket`, `socketpair`, `bind`, `listen`, `connect`, `accept4`, `getsockname`, `getpeername`, `getsockopt`, `setsockopt`, `send`, `recv`, `sendto`, `recvfrom`, `shutdown`
 
 ## Host filesystem writes
 
@@ -1135,8 +1135,12 @@ stop cancel every active timer handle.
   `ITIMER_REAL` (`0`), writing/reading a 32-byte little-endian `waffle_raw_itimerval`
   (`interval_sec: i64`, `interval_usec: i64`, `value_sec: i64`, `value_usec: i64`). `ITIMER_VIRTUAL`
   (`1`) and `ITIMER_PROF` (`2`) return `-ENOTSUP`; other values return `-EINVAL`. `ITIMER_REAL`
-  expiry delivers ordinary `SIGALRM`. In Phase 1 fork child mode, `itimer_get` and disarming
-  `itimer_set` report zero without touching parent timers; arming returns `-ENOSYS`.
+  expiry delivers ordinary `SIGALRM`. Once the deadline passes, an armed timer reads 1 µs until
+  ProcessOwner processes the expiration, as on Linux. After that, a one-shot timer reads 0 and a
+  periodic one reads the time to its next deadline. Expiry follows ordinary signal rules: a blocked
+  `SIGALRM` stays pending even when ignored, and an unblocked ignored one is discarded. In Phase 1
+  fork child mode, `itimer_get` and disarming `itimer_set` report zero without touching parent
+  timers; arming returns `-ENOSYS`.
 - `runtime_proc.timer_create(clockid: i32, notify: i32, signo: i32, sival_lo: u32, sival_hi: u32, out_id_ptr: u32) -> i32`:
   creates a per-process POSIX timer (up to 64 active per logical process; `-EAGAIN` when full) on
   `CLOCK_REALTIME` (`0`) or `CLOCK_MONOTONIC` (`1`), writing a positive `i32` timer ID to
@@ -1149,7 +1153,9 @@ stop cancel every active timer handle.
   POSIX timer using a 32-byte `waffle_raw_itimerspec` (`interval_sec: i64`, `interval_nsec: i32`,
   4-byte pad, `value_sec: i64`, `value_nsec: i32`, 4-byte pad). Only `TIMER_ABSTIME` (`1`) is
   valid in `flags`. Relative arming uses ProcessOwner's clock; `TIMER_ABSTIME` on `CLOCK_MONOTONIC`
-  aligns the guest Worker's monotonic origin against ProcessOwner. Each timer queues at most one
+  aligns the guest Worker's monotonic origin against ProcessOwner. Past its deadline, a
+  `SIGEV_SIGNAL` timer reads 1 ns until ProcessOwner processes the expiration, and a periodic
+  `SIGEV_NONE` timer reads the time to its next period. Each timer queues at most one
   pending `SI_TIMER` notification; additional expirations before claim accumulate in the overrun
   counter (clamped to `DELAYTIMER_MAX`), while ignored or default-ignore dispositions reject
   notification without altering `overrunLast`. Timer-generated `SIGCONT` always resumes a stopped
@@ -1716,7 +1722,9 @@ preopen placement, and installs them before instantiation. The root preopen move
 the lowest free number. Socket targets 0, 1 and 2 replace default stdio. `inherited_fd` includes these sockets; `fd_prestat_get` excludes them.
 
 A socket is a `Stream` with `kind: "socket"`. `fd_kind` returns 5. Both `fd_fdstat_get` and
-`fd_filestat_get` report `SOCKET_STREAM`, filetype 6. Its rights allow read, write, setting fd
+`fd_filestat_get` report `SOCKET_STREAM`, filetype 6, or `SOCKET_DGRAM`, filetype 5, for a
+`runtime_net` datagram socket, in every thread of the process. The kernel publishes the socket type in the
+descriptor's slot, so an inherited descriptor reads it without a request. Its rights allow read, write, setting fd
 flags, filestat, polling and shutdown. Listeners additionally carry `SOCK_ACCEPT`, right bit 29.
 Accepted descriptors receive the listener's current rights without `SOCK_ACCEPT`, with zero inheriting
 rights. Duplicate fds share flags, the handle and its final-close
@@ -2205,9 +2213,9 @@ return `EINVAL` (`28`); offsets above `Number.MAX_SAFE_INTEGER` return `EOVERFLO
 
 ## Kernel POSIX sockets (`runtime_net`)
 
-Guests that import `runtime_net`, receive launch network connectors, or inherit a kernel socket
-descriptor receive a per-worker 68 KiB shared lane (`NET_LANE_BYTES`) routed to the Page-owned
-`KernelSocketRouter`. All 13 imports return a positive WASI errno (`0` = `SUCCESS`), validate guest
+Guests that import `runtime_net` or inherit a kernel socket descriptor receive a per-worker 68 KiB
+shared lane (`NET_LANE_BYTES`) routed to the Page-owned
+`KernelSocketRouter`. All 15 imports return a positive WASI errno (`0` = `SUCCESS`), validate guest
 memory spans before side effects (`EFAULT`, `21`), reacquire guest `Memory` after blocking calls,
 and check process liveness before returning:
 
@@ -2223,13 +2231,59 @@ and check process liveness before returning:
 - `runtime_net.setsockopt(fd: u32, level: i32, optname: i32, val_ptr: u32, val_len: u32) -> u32`
 - `runtime_net.send(fd: u32, buf_ptr: u32, buf_len: u32, flags: u32, out_len_ptr: u32) -> u32`
 - `runtime_net.recv(fd: u32, buf_ptr: u32, buf_len: u32, flags: u32, out_len_ptr: u32) -> u32`
+- `runtime_net.sendto(fd: u32, buf_ptr: u32, buf_len: u32, flags: u32, addr_ptr: u32, addr_len: u32, out_len_ptr: u32) -> u32`
+- `runtime_net.recvfrom(fd: u32, buf_ptr: u32, buf_len: u32, flags: u32, addr_ptr: u32, addr_len_ptr: u32, out_len_ptr: u32, out_flags_ptr: u32) -> u32`
 - `runtime_net.shutdown(fd: u32, how: u32) -> u32`
 
 Wire constants: `domain` is `1` (`INET4`), `2` (`INET6`), or `3` (`UNIX`); `type` base (`& 0xff`)
-is `1` (`STREAM`) with optional `SOCK_CLOEXEC` (`0x2000`) and `SOCK_NONBLOCK` (`0x4000`); `protocol`
-is `0` (default) or `6` (`TCP`); `shutdown` `how` is `1` (`RD`), `2` (`WR`), or `3` (`RDWR`);
-`send`/`recv` flags are `MSG_PEEK` (`1`), `MSG_WAITALL` (`2`), `MSG_DONTWAIT` (`0x40`), and
-`MSG_NOSIGNAL` (`0x4000`). Unsupported flags return `EOPNOTSUPP`.
+is `1` (`STREAM`) or `2` (`DGRAM`) with optional `SOCK_CLOEXEC` (`0x2000`) and `SOCK_NONBLOCK`
+(`0x4000`); `protocol` is `0` (default), `6` (`TCP`, stream only) or `17` (`UDP`, datagram only);
+`shutdown` `how` is `1` (`RD`), `2` (`WR`), or `3` (`RDWR`); send and receive flags are `MSG_PEEK`
+(`1`), `MSG_WAITALL` (`2`), `MSG_TRUNC` (`0x20`, datagram receives only), `MSG_DONTWAIT` (`0x40`),
+and `MSG_NOSIGNAL` (`0x4000`). Unsupported flags return `EOPNOTSUPP`. `AF_UNIX` datagram sockets
+and `socketpair(AF_UNIX, SOCK_DGRAM)` return `EOPNOTSUPP`.
+
+Datagram sockets (`DGRAM`) move one whole datagram per call:
+
+- `sendto` sends to the wire address at `addr_ptr`, or to the connected peer when `addr_len` is
+  `0`; `send` is `sendto` with no address. A datagram larger than 65,507 bytes of IPv4 traffic or
+  65,527 of IPv6 traffic returns `EMSGSIZE` before anything is sent; a span over 65,527 bytes is
+  refused before any of it is copied out of guest memory. A socket with no peer and no address
+  returns `EDESTADDRREQ`. A zero-length datagram is a record.
+- `recvfrom` takes the oldest record. `*out_len_ptr` is the bytes copied, or the record's full
+  length when the input flags include `MSG_TRUNC`; `*out_flags_ptr` is `MSG_TRUNC` (`0x20`) when the
+  record did not fit, whatever the input flags. The source address is written like an output
+  address below. `MSG_PEEK` copies without taking the record. Every output span is checked before
+  the record is taken. Receive staging never exceeds 65,527 bytes, however large the buffer or
+  vectors. On a stream socket `recvfrom` is `recv` with no source (length `0`), and
+  `sendto` ignores the address (TCP) or returns `EISCONN`/`EOPNOTSUPP` (`AF_UNIX`).
+- `recv` takes one record too and honors input `MSG_TRUNC` the same way. A zero-capacity receive
+  waits for a record and takes it; like every blocking receive it is interruptible, so a handled
+  signal returns `EINTR`. A cancel observed before `connect`, `AF_UNSPEC`, a send or a receive
+  takes effect leaves the socket unchanged.
+- The first `sendto` or `connect` of an unbound socket binds the wildcard to an ephemeral port.
+  Ports are exclusive across loopback aliases, wildcards, families and `IPV6_V6ONLY`
+  (`SO_REUSEADDR` is accepted and shares nothing); the UDP port space is separate from TCP's.
+- `connect` needs no listener. It sets the default destination and accepts only datagrams from
+  that exact address and port; `getsockname` then reports the loopback address in the socket's
+  family. `connect` with the one-byte wire family `0` (`AF_UNSPEC`) dissolves the association and
+  keeps the port; on a stream socket it returns `EAFNOSUPPORT`. A send to the connected peer, with
+  no address or with any address naming that peer, that no socket receives leaves `ECONNREFUSED`
+  pending for the next call and `SO_ERROR`. Sends to other destinations leave nothing pending.
+- A receiver sees the loopback source in its own family: `127.0.0.1`, `::1`, or
+  `::ffff:127.0.0.1` for IPv4 traffic to a dual-stack IPv6 socket. Destinations outside the
+  loopback return `ENETUNREACH`; an `IPV6_V6ONLY` socket neither sends to nor hears IPv4.
+- A receive queue holds `SO_RCVBUF` bytes (default 212,992) and at most 256 records, each charged
+  its payload plus a 24-byte header and at least 64 bytes. A datagram that does not fit is
+  dropped whole; the sender is not told.
+- Readiness: readable while a record (even empty) or a pending error is queued, writable while
+  open, and the error bit for a pending error without clearing `SO_ERROR`.
+- If the namespace's network module fails, every datagram socket, bound or not, gets `ENETDOWN`
+  in `SO_ERROR` once and stays readable; its receives return `ENETDOWN` instead of waiting. `listen` and `accept4`
+  return `EOPNOTSUPP`; `shutdown` of an unconnected socket returns `ENOTCONN`.
+- WASI `fd_read`, `fd_write`, `sock_recv` and `sock_send` on a datagram socket move one record per
+  call. `sock_recv` accepts `RECV_PEEK` and `RECV_WAITALL` and reports `RECV_DATA_TRUNCATED` (`1`)
+  in its `roflags` when the record did not fit.
 
 Addresses use an ABI-neutral wire format: `INET4` is 7 bytes (`[1, port_be: u16, ipv4: 4B]`),
 `INET6` is 23 bytes (`[2, port_be: u16, ipv6: 16B, scope_id_le: u32]`), and `UNIX` is `1 + N`
@@ -2241,12 +2295,33 @@ truncate to `*addr_len_ptr`, and write the full wire byte length to `*addr_len_p
 Options (`getsockopt`/`setsockopt`) support `SOL_SOCKET` (`1`: read-only `SO_TYPE` `3`, `SO_ERROR`
 `4` which clears on read, `SO_ACCEPTCONN` `30`, `SO_PROTOCOL` `38`, `SO_DOMAIN` `39`; read-write
 `SO_REUSEADDR` `2`, `SO_SNDBUF` `7`, `SO_RCVBUF` `8`, `SO_KEEPALIVE` `9`, `SO_LINGER` `13`,
-`SO_RCVTIMEO` `20`, `SO_SNDTIMEO` `21`), `SOL_TCP` (`6`: `TCP_NODELAY` `1`), and `SOL_IPV6` (`41`:
+`SO_RCVTIMEO` `20`, `SO_SNDTIMEO` `21`; on datagram sockets `SO_BROADCAST` `6`, which reads `0` and
+refuses `1` with `EOPNOTSUPP`), `SOL_TCP` (`6`: `TCP_NODELAY` `1`, TCP only), and `SOL_IPV6` (`41`:
 `IPV6_V6ONLY` `26`). Blocking `recv`/`send`/`connect`/`accept4` park directly on the lane's
 non-recycled `NET_WORD_PARK` word with cancel-before-effect signal handling. Non-empty broken pipe
 or socket writes through `Wasi.fd_write`, `Wasi.sock_send`, `runtime_proc.write`, and
 `runtime_net.send` without `MSG_NOSIGNAL` raise mask-aware `SIGPIPE` on the main thread (and are
 discarded on non-main threads and host diagnostic writes).
+
+### Outbound egress
+
+Each process holds one page-owned `NetworkEgress` record (`{ connect?, datagram?, resolve? }`).
+A worker launch that passes `WorkerLaunchOptions.networkEgress` sets it for that process from that
+launch on, once the page accepts the launch; a refused launch changes nothing. Waffle copies the
+record once and never sends it to a Worker. A launch without one keeps the process's record across
+`exec`. A spawned or `fork()`ed child takes the record of the image that issued it, whether or not
+that image has a socket lane. The page captures it when it receives the spawn, so a parent that
+later execs with another record or is reaped before the child launches does not change it. A spawn
+from an image the page did not launch, such as a host command, gives the child no record. The page
+drops an image's record once the owner settles that image after `exec` or exit. A
+`fork()` child in child mode connects with its parent's record. The record does not decide whether
+a process gets a lane.
+
+A non-loopback TCP `connect` calls the caller's `connect` and keeps that connection for its
+lifetime: a connected descriptor inherited by another process, or kept after its parent exits,
+still reaches the same peer. An unconnected socket carries no authority; its `connect` uses the
+calling process's record and returns `ENETUNREACH` when that record has no `connect`. Waffle does
+not read `datagram` or `resolve` yet.
 
 ## Fork (Phase 1)
 

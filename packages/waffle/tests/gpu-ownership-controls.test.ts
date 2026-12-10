@@ -367,7 +367,8 @@ test("blocked partial assembly requires its full observed logical credit", () =>
 test("all intermediate service credit observations are present, finite byte counts", () => {
   for (const index of [0, 1, 2, 3, 4]) {
     const value = proof();
-    Reflect.deleteProperty(value.phases[index]!.service, "heapBytes");
+    const service: Record<string, unknown> = value.phases[index]!.service;
+    delete service.heapBytes;
     expect(() => validateOwnershipResult(value)).toThrow();
   }
   for (const invalid of [NaN, Infinity, -1, 1.5]) {

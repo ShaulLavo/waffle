@@ -66,6 +66,8 @@ export { SlotKind, type SlotKindValue } from "../../core/slot-kind.js";
 export const SLOT_FLAG_CLOEXEC = 1 << 4;
 export const SLOT_FLAG_NONBLOCK = 1 << 5;
 export const SLOT_FLAG_APPEND = 1 << 6;
+/** A socket slot whose endpoint is a datagram socket (`SOCK_DGRAM`). */
+const SLOT_FLAG_DATAGRAM = 1 << 7;
 
 export const STATUS_FLAG_APPEND = 0x400;
 export const STATUS_FLAG_NONBLOCK = 0x800;
@@ -102,6 +104,13 @@ export const FD_RIGHT_SET_FLAGS = 1n << 10n;
 
 const DEFAULT_PIN_POLL_MS = 2;
 const DEFAULT_SEQLOCK_MAX_RETRIES = 1024;
+/** The seqlock generation bit a slot write or clear holds set until its last store lands. */
+const SLOT_GEN_PUBLISHING = 1;
+
+/** Whether a slot at seqlock `generation` is mid-publish, so a lock-free read cannot settle it. */
+export function slotGenerationPublishing(generation: number): boolean {
+  return (generation & SLOT_GEN_PUBLISHING) !== 0;
+}
 
 export interface SharedSlotEntry {
   readonly descId: number;
@@ -109,6 +118,8 @@ export interface SharedSlotEntry {
   readonly cloexec: boolean;
   readonly nonBlock: boolean;
   readonly append: boolean;
+  /** The slot's socket endpoint is a datagram socket; false for every other kind. */
+  readonly datagram: boolean;
   readonly access: number;
   readonly endpointId: number;
   /** Non-zero monotonic grant incarnation for this descriptor slot. */
@@ -151,6 +162,7 @@ function packSlotFlags(entry: SharedSlotEntry): number {
   if (entry.cloexec) flags |= SLOT_FLAG_CLOEXEC;
   if (entry.nonBlock) flags |= SLOT_FLAG_NONBLOCK;
   if (entry.append) flags |= SLOT_FLAG_APPEND;
+  if (entry.datagram) flags |= SLOT_FLAG_DATAGRAM;
   flags |= entry.access & SLOT_ACCESS_MASK;
   return flags;
 }
@@ -170,6 +182,7 @@ function unpackSlotSnapshot(
     cloexec: (flags & SLOT_FLAG_CLOEXEC) !== 0,
     nonBlock: (flags & SLOT_FLAG_NONBLOCK) !== 0,
     append: (flags & SLOT_FLAG_APPEND) !== 0,
+    datagram: (flags & SLOT_FLAG_DATAGRAM) !== 0,
     access: flags & SLOT_ACCESS_MASK,
     endpointId,
     slotIncarnation,
@@ -289,7 +302,7 @@ export function readSharedSlotStatus(
   for (let attempt = 0; attempt < DEFAULT_SEQLOCK_MAX_RETRIES; attempt++) {
     if (attempt > 0 && shouldContinue && !shouldContinue()) return undefined;
     const g1 = atomicsLoad(cells, base + SLOT_GEN);
-    if ((g1 & 1) !== 0) continue;
+    if (slotGenerationPublishing(g1)) continue;
     const descId = atomicsLoad(cells, base + SLOT_DESC_ID);
     const flags = atomicsLoad(cells, base + SLOT_FLAGS);
     const endpointId = atomicsLoad(cells, base + SLOT_ENDPOINT) >>> 0;

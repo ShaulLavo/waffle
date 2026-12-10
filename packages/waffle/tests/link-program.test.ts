@@ -16,6 +16,7 @@ import { bootstrap, type RuntimeWorkerRequest } from "../browser/worker.js";
 import type { ProcessContext } from "../proc/types.js";
 import { inspectProfile } from "../link/metadata.js";
 import { nodeWorkerTransfers } from "./fixtures/node-worker-transfers.js";
+import { wireLinkPlan } from "./fixtures/link-wire-plan.js";
 
 const u32 = (n: number): number[] =>
   n < 128 ? [n] : [(n % 128) + 128].concat(u32(Math.floor(n / 128)));
@@ -630,7 +631,7 @@ test("shared metadata and adopted snapshots cannot mutate an existing plan", asy
   const restored = adoptLinkPlan(received);
   expect(plan.shared).toBe(plan.shared);
   expect(Object.isFrozen(plan.shared)).toBe(true);
-  Reflect.set(received, "reserve", "absent");
+  wireLinkPlan(received).reserve = "absent";
   for (const local of [plan, restored]) {
     const group = instantiateLinkPlan(local, host());
     try {
@@ -730,7 +731,87 @@ test("GOT.func without a function provider and true Wasm start fail before any i
       },
     }),
   ).rejects.toThrow("true Wasm start");
+  await expect(
+    prepareLinkPlan({
+      ...input,
+      libraries: [{ ...input.libraries[0]!, source: side("absent", "GOT.func") }],
+    }),
+  ).rejects.toThrow("GOT.func.absent requires a core or same-side function export");
 });
+
+const sideMemory = imp("env", "memory", [2, 1, 1].concat(u32(128)));
+const sideTable = imp("env", "__indirect_function_table", [1, 0x70, 1, 0, 32]);
+const sideStack = imp("env", "__stack_pointer", [3, 0x7f, 1]);
+const sideLinking = section(0, text("dylink.0").concat([1, 4, 16, 4, 1, 0]));
+const layoutCases: readonly (readonly [string, number[][], boolean, string])[] = [
+  [
+    "renamed table import",
+    [sideLinking, section(2, vector([sideMemory, imp("env", "table", [1, 0x70, 1, 0, 32])]))],
+    true,
+    "side table must import env.__indirect_function_table",
+  ],
+  [
+    "renamed memory import",
+    [sideLinking, section(2, vector([imp("env", "mem", [2, 1, 1].concat(u32(128))), sideTable]))],
+    true,
+    "side memory must import env.memory",
+  ],
+  [
+    "second memory import",
+    [sideLinking, section(2, vector([sideMemory, sideMemory, sideTable]))],
+    true,
+    "multiple memories/tables are unsupported",
+  ],
+  [
+    "missing table import",
+    [sideLinking, section(2, vector([sideMemory, sideStack]))],
+    true,
+    "side requires one imported memory and table",
+  ],
+  ["missing import section", [sideLinking], true, "side requires imports"],
+  [
+    "missing stack pointer",
+    [sideLinking, section(2, vector([sideMemory, sideTable]))],
+    true,
+    "side must import the core stack pointer",
+  ],
+  [
+    "defined table",
+    [
+      sideLinking,
+      section(2, vector([sideMemory, sideTable, sideStack])),
+      section(4, [1, 0x70, 0, 1]),
+    ],
+    true,
+    "side cannot define tables or memory",
+  ],
+  ["duplicate known section", [section(1, [0]), section(1, [0])], false, "duplicate section 1"],
+  ["second dylink.0", [sideLinking, sideLinking], true, "unsupported custom section dylink.0"],
+  [
+    "linking custom section",
+    [section(0, text("linking"))],
+    false,
+    "unsupported custom section linking",
+  ],
+  ["exception tag section", [section(13, [0])], false, "exception tags are unsupported"],
+  ["side without dylink.0", [], true, "side requires dylink.0"],
+  [
+    "plain core importing memory",
+    [section(2, vector([sideMemory]))],
+    false,
+    "core must define its own memory and table",
+  ],
+  [
+    "tag import",
+    [section(2, vector([imp("env", "tag", [4, 0, 0])]))],
+    false,
+    "tags and unknown import kinds are unsupported",
+  ],
+];
+for (const [label, sections, isSide, message] of layoutCases)
+  test(`module layout rejects ${label}`, () => {
+    expect(() => inspectProfile(binary(...sections), "engine", isSide)).toThrow(message);
+  });
 
 for (const member of ["core", "engine"]) {
   test(`duplicate ${member} initializers reject during preparation`, async () => {
@@ -1340,6 +1421,14 @@ function frozenMetadata(value: unknown): void {
   for (const entry of Object.values(value)) frozenMetadata(entry);
 }
 
+/** A strict-mode write to a frozen record or a non-writable field throws instead of landing. */
+function refusesWrite(target: object, field: string, value: unknown): void {
+  expect(target).toBeObject();
+  expect(() => {
+    (target as Record<string, unknown>)[field] = value;
+  }).toThrow(TypeError);
+}
+
 test("all shared and adopted metadata is recursively frozen plain data without source bytes", async () => {
   const plan = await prepareLinkPlan(selfSource(selfSide({ got: true, alias: "g" })));
   frozenMetadata(plan.shared);
@@ -1349,11 +1438,11 @@ test("all shared and adopted metadata is recursively frozen plain data without s
   const before = structuredClone(plan.shared);
   const coreImage = Reflect.get(plan.shared, "core");
   const library = Reflect.get(plan.shared, "libraries")[0];
-  expect(Reflect.set(coreImage.baseOffsets, "memory", 900)).toBe(false);
-  expect(Reflect.set(coreImage.initialize, "0", "absent")).toBe(false);
-  expect(Reflect.set(library.self.targets, "0", "absent")).toBe(false);
-  expect(Reflect.set(library.self.targetSlots[0], "slot", 100)).toBe(false);
-  expect(Reflect.set(Reflect.get(plan.shared, "libraries"), "length", 0)).toBe(false);
+  refusesWrite(coreImage.baseOffsets, "memory", 900);
+  refusesWrite(coreImage.initialize, "0", "absent");
+  refusesWrite(library.self.targets, "0", "absent");
+  refusesWrite(library.self.targetSlots[0], "slot", 100);
+  refusesWrite(Reflect.get(plan.shared, "libraries"), "length", 0);
   expect(plan.shared).toEqual(before);
   const receivedLibrary = Reflect.get(received, "libraries")[0];
   receivedLibrary.self.targets[0] = "absent";
@@ -1380,11 +1469,18 @@ for (const backing of ["buffer", "view", "shared"] as const) {
         : new ArrayBuffer(raw.length + 22);
     const bytes = new Uint8Array(buffer, 11, raw.length);
     bytes.set(raw);
-    const member = { ...input.core, source: backing === "buffer" ? raw : bytes };
+    const checkpoint = { ...input.core.checkpoint };
+    const initialize = input.core.initialize.slice();
+    const member = {
+      ...input.core,
+      source: backing === "buffer" ? raw : bytes,
+      checkpoint,
+      initialize,
+    };
     const pending = prepareLinkPlan({ ...input, core: member });
     member.source.fill(0);
-    Reflect.set(member.checkpoint, "name", "absent");
-    Reflect.set(member.initialize, "0", "absent");
+    checkpoint.name = "absent";
+    initialize[0] = "absent";
     const plan = await pending;
     const group = instantiateLinkPlan(adoptLinkPlan(structuredClone(plan.shared)), host());
     try {

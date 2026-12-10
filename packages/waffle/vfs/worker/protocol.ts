@@ -142,6 +142,8 @@ export type KernelExitLockMessage =
 
 export interface SocketInstallSpec {
   readonly endpointId: number;
+  /** The endpoint is a datagram socket; the kernel publishes it in the slot's flags. */
+  readonly datagram: boolean;
   readonly cloexec: boolean;
   readonly nonBlock: boolean;
   readonly rights: bigint;
@@ -561,6 +563,7 @@ export type KernelWorkerRequest =
       readonly type: typeof KernelRequestType.COMMIT_SOCKET_SLOT;
       readonly reservationId: number;
       readonly endpointId: number;
+      readonly datagram: boolean;
       readonly cloexec: boolean;
       readonly nonBlock: boolean;
       readonly rights: bigint;

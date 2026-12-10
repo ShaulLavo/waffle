@@ -7,6 +7,7 @@ import { Wasi } from "../core/wasi.js";
 import { TestVfs as MemFS } from "./vfs-test-fs.js";
 import { withStrictDecoder } from "./fixtures/buffer-boundaries.js";
 import { countingFs, createPathOpenHost } from "./fixtures/wasi-path-open-host.js";
+import { withoutResizableBuffer } from "./fixtures/memory-conversion.js";
 
 const O_CREAT = 1;
 const O_DIRECTORY = 2;
@@ -194,7 +195,7 @@ test("str uses a zero-copy view on fixed unshared memory and copies resizable or
 
   // Force a fixed unshared backing buffer (as on hosts without toResizableBuffer).
   const fixedMemory = new WebAssembly.Memory({ initial: 4 });
-  Object.defineProperty(fixedMemory, "toResizableBuffer", { value: undefined });
+  withoutResizableBuffer(fixedMemory);
   const fixedHost = makeHost(mem, { "/": "/" }, fixedMemory);
   withStrictDecoder((backings) => {
     const opened = fixedHost.openRaw(3, "fixed.txt", { base: RIGHT_FD_READ });

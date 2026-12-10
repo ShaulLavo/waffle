@@ -295,6 +295,8 @@ export interface ProcessHandle {
   /** Physical teardown only: revoked shared buffers are never reused, even after this returns. */
   terminate(): void | Promise<void>;
 }
+/** A process's first image; each exec replacement increments its generation. */
+export const FIRST_IMAGE_GENERATION = 1;
 export interface ProcessLifecycle {
   readonly processIdentity: LogicalProcessIdentity;
   readonly generation: number;

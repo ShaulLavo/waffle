@@ -1,7 +1,9 @@
 import {
   WASM_MEMORY_NAME,
+  WasmCustomSection,
   WasmImportKind,
   WasmImportModule,
+  WasmSection,
   WasmValType,
 } from "../memory/wasm-format.js";
 import { decodeWasmLimits } from "../memory/declarations.js";
@@ -24,11 +26,11 @@ interface FunctionImport extends FunctionSignature {
   readonly index: number;
   readonly binding: "required" | "weak";
 }
-interface GlobalType {
+export interface GlobalType {
   readonly value: typeof WasmValType.I32;
   readonly mutable: boolean;
 }
-interface GlobalImport extends GlobalType {
+export interface GlobalImport extends GlobalType {
   readonly module: string;
   readonly name: string;
   readonly index: number;
@@ -47,7 +49,6 @@ export interface ModuleProfile {
   readonly globalImports: readonly GlobalImport[];
   readonly globalExports: ReadonlyMap<string, GlobalType>;
   readonly importInfo: readonly ImportInfo[];
-  readonly immutableI32Exports: ReadonlySet<string>;
   /** A position-independent executable core: imports memory, table, bases and stack. */
   readonly pie: boolean;
   /** PIE core exports whose constant value is an address relative to __memory_base. */
@@ -111,6 +112,13 @@ function limits(reader: Reader, shared = false): void {
   );
 }
 
+const IMPORTED_BASES: readonly string[] = ["__memory_base", "__table_base"];
+
+/** `env.__memory_base` or `env.__table_base`: where the loader placed this image. */
+export function isImportedBase(namespace: string, name: string): boolean {
+  return namespace === WasmImportModule.Env && IMPORTED_BASES.includes(name);
+}
+
 function importGlobal(
   reader: Reader,
   relocatable: boolean,
@@ -128,7 +136,7 @@ function importGlobal(
     invalid(reader.member, `core GOT.mem.${name} is unsupported`);
   if (namespace === "env" && name === "__stack_pointer" && mutable !== 1)
     invalid(reader.member, `${core ? "core" : "side"} stack pointer must be mutable i32`);
-  if (namespace === "env" && ["__memory_base", "__table_base"].includes(name) && mutable !== 0)
+  if (isImportedBase(namespace, name) && mutable !== 0)
     invalid(reader.member, `${core ? "core" : "side"} bases must be immutable i32`);
   if (namespace.startsWith("GOT.") && mutable !== 1)
     invalid(reader.member, `${namespace} requires mutable i32 address globals`);
@@ -138,6 +146,50 @@ function importGlobal(
       `${core ? "core" : "side"} globals must import env, GOT.mem or GOT.func`,
     );
   return { module: namespace, name, index, value: WasmValType.I32, mutable: mutable === 1 };
+}
+
+function importTable(
+  reader: Reader,
+  relocatable: boolean,
+  core: boolean,
+  namespace: string,
+  name: string,
+): void {
+  if (reader.byte() !== WasmValType.FuncRef)
+    invalid(reader.member, "only funcref tables are supported");
+  limits(reader);
+  if (relocatable && (namespace !== WasmImportModule.Env || name !== "__indirect_function_table"))
+    invalid(
+      reader.member,
+      `${core ? "core" : "side"} table must import env.__indirect_function_table`,
+    );
+}
+
+function importMemory(
+  reader: Reader,
+  relocatable: boolean,
+  core: boolean,
+  namespace: string,
+  name: string,
+): void {
+  limits(reader, relocatable);
+  if (relocatable && (namespace !== WasmImportModule.Env || name !== WASM_MEMORY_NAME))
+    invalid(reader.member, `${core ? "core" : "side"} memory must import env.memory`);
+}
+
+/** A plain core defines its memory and table; a relocatable image imports exactly one of each. */
+function requireImportedLayout(
+  member: string,
+  relocatable: boolean,
+  core: boolean,
+  memories: number,
+  tables: number,
+): void {
+  if (!relocatable && (memories || tables))
+    invalid(member, "core must define its own memory and table");
+  if (memories > 1 || tables > 1) invalid(member, "multiple memories/tables are unsupported");
+  if (relocatable && (memories !== 1 || tables !== 1))
+    invalid(member, `${core ? "core" : "side"} requires one imported memory and table`);
 }
 
 function imports(
@@ -158,39 +210,32 @@ function imports(
     const got = namespace === "GOT.mem" || namespace === "GOT.func";
     if (namespace.startsWith("GOT.") && (!got || !relocatable || kind !== WasmImportKind.Global))
       invalid(reader.member, `unsupported ${namespace}.${name}`);
-    if (kind === WasmImportKind.Function)
-      functions.push({
-        ...functionType(reader, types),
-        module: namespace,
-        name,
-        index: functions.length,
-        binding: "required",
-      });
-    else if (kind === WasmImportKind.Table) {
-      if (reader.byte() !== WasmValType.FuncRef)
-        invalid(reader.member, "only funcref tables are supported");
-      limits(reader);
-      tables++;
-      if (relocatable && (namespace !== "env" || name !== "__indirect_function_table"))
-        invalid(
-          reader.member,
-          `${core ? "core" : "side"} table must import env.__indirect_function_table`,
-        );
-    } else if (kind === WasmImportKind.Memory) {
-      limits(reader, relocatable);
-      memories++;
-      if (relocatable && (namespace !== WasmImportModule.Env || name !== WASM_MEMORY_NAME))
-        invalid(reader.member, `${core ? "core" : "side"} memory must import env.memory`);
-    } else if (kind === WasmImportKind.Global) {
-      globals.push(importGlobal(reader, relocatable, core, namespace, name, globals.length));
-    } else invalid(reader.member, "tags and unknown import kinds are unsupported");
+    switch (kind) {
+      case WasmImportKind.Function:
+        functions.push({
+          ...functionType(reader, types),
+          module: namespace,
+          name,
+          index: functions.length,
+          binding: "required",
+        });
+        break;
+      case WasmImportKind.Table:
+        importTable(reader, relocatable, core, namespace, name);
+        tables++;
+        break;
+      case WasmImportKind.Memory:
+        importMemory(reader, relocatable, core, namespace, name);
+        memories++;
+        break;
+      case WasmImportKind.Global:
+        globals.push(importGlobal(reader, relocatable, core, namespace, name, globals.length));
+        break;
+      default:
+        invalid(reader.member, "tags and unknown import kinds are unsupported");
+    }
   }
-  if (!relocatable && (memories || tables))
-    invalid(reader.member, "core must define its own memory and table");
-  if (memories > 1 || tables > 1)
-    invalid(reader.member, "multiple memories/tables are unsupported");
-  if (relocatable && (memories !== 1 || tables !== 1))
-    invalid(reader.member, `${core ? "core" : "side"} requires one imported memory and table`);
+  requireImportedLayout(reader.member, relocatable, core, memories, tables);
   reader.done();
   return { globals, functions };
 }
@@ -364,14 +409,13 @@ function functionExports(
   imported: readonly FunctionSignature[],
   member: string,
 ): ReadonlyMap<string, FunctionExport> {
-  const copy = (id: number) => new Reader(sections.get(id)?.bytes ?? new Uint8Array([0]), member);
-  const defined = copy(3),
+  const defined = sectionReader(sections, WasmSection.Function, member),
     size = defined.u32();
   const signatures = imported.concat(
     Array.from({ length: size }, () => functionType(defined, types)),
   );
   defined.done();
-  const exports = copy(7),
+  const exports = sectionReader(sections, WasmSection.Export, member),
     result = new Map<string, FunctionExport>();
   const exported = exports.u32();
   for (let index = 0; index < exported; index++) {
@@ -421,12 +465,7 @@ function relativeGlobal(
   offsets[info.kind] = Math.max(offsets[info.kind], offset);
 }
 
-function definedGlobals(
-  section: Reader | undefined,
-  member: string,
-  bases: ReadonlyMap<number, BaseInfo>,
-) {
-  const globals = section ?? new Reader(new Uint8Array([0]), member);
+function definedGlobals(globals: Reader, member: string, bases: ReadonlyMap<number, BaseInfo>) {
   const result: GlobalType[] = [];
   const offsets = { memory: 0, table: 0 };
   const constant: boolean[] = [];
@@ -451,8 +490,8 @@ function definedGlobals(
 }
 
 function coreLayout(sections: Map<number, Reader>, member: string): void {
-  const table = sections.get(4),
-    memory = sections.get(5);
+  const table = sections.get(WasmSection.Table),
+    memory = sections.get(WasmSection.Memory);
   if (!table || table.u32() !== 1 || table.byte() !== WasmValType.FuncRef)
     invalid(member, "core requires one defined funcref table");
   limits(table);
@@ -463,11 +502,10 @@ function coreLayout(sections: Map<number, Reader>, member: string): void {
 }
 
 function globalExports(
-  section: Reader | undefined,
+  exports: Reader,
   globals: readonly GlobalType[],
   member: string,
 ): ReadonlyMap<string, GlobalType> {
-  const exports = new Reader(section?.bytes ?? new Uint8Array([0]), member);
   const result = new Map<string, GlobalType>();
   const size = exports.u32();
   for (let index = 0; index < size; index++) {
@@ -498,13 +536,11 @@ function importedBases(imports: readonly GlobalImport[], memory: MemoryInfo | un
 
 /** PIE core immutable exports with a constant initializer: addresses relative to __memory_base. */
 function relativeConstantExports(
-  section: Reader | undefined,
+  exports: Reader,
   imported: number,
   defined: { readonly globals: readonly GlobalType[]; readonly constant: readonly boolean[] },
-  member: string,
 ): ReadonlySet<string> {
   const relative = new Set<string>();
-  const exports = new Reader(section?.bytes ?? new Uint8Array([0]), member);
   for (let index = 0, size = exports.u32(); index < size; index++) {
     const name = exports.name(),
       kind = exports.byte(),
@@ -515,82 +551,110 @@ function relativeConstantExports(
   return relative;
 }
 
-export function inspectProfile(bytes: Uint8Array, member: string, side: boolean): ModuleProfile {
+const WASM_HEADER = "0,97,115,109,1,0,0,0";
+const LINKING_SECTION = /^(dylink|linking|reloc\.)/;
+/** An absent vector section reads as a zero count. */
+const EMPTY_VECTOR = new Uint8Array([0]);
+
+function sectionReader(sections: ReadonlyMap<number, Reader>, id: number, member: string): Reader {
+  return new Reader(sections.get(id)?.bytes ?? EMPTY_VECTOR, member);
+}
+
+/** Splits a module into its known sections and the one dylink.0 it may carry. */
+function readSections(bytes: Uint8Array, member: string) {
   const reader = new Reader(bytes, member);
-  const header = reader.take(8).bytes;
-  if (header.join() !== "0,97,115,109,1,0,0,0") invalid(member, "invalid wasm header");
-  let memory: MemoryInfo | undefined;
-  let importInfo: readonly ImportInfo[] = [];
+  if (reader.take(8).bytes.join() !== WASM_HEADER) invalid(member, "invalid wasm header");
+  let linking: ReturnType<typeof dylink> | undefined;
   const sections = new Map<number, Reader>();
   while (reader.position < bytes.length) {
     const id = reader.byte(),
       section = reader.take(reader.u32());
-    if (id === 0) {
-      const name = section.name();
-      if (name === "dylink.0" && !memory) ({ memory, importInfo } = dylink(section));
-      else if (/^(dylink|linking|reloc\.)/.test(name))
-        invalid(member, `unsupported custom section ${name}`);
+    if (id !== WasmSection.Custom) {
+      if (sections.has(id)) invalid(member, `duplicate section ${id}`);
+      sections.set(id, section);
       continue;
     }
-    if (sections.has(id)) invalid(member, `duplicate section ${id}`);
-    sections.set(id, section);
+    const name = section.name();
+    if (name === WasmCustomSection.Dylink0 && !linking) linking = dylink(section);
+    else if (LINKING_SECTION.test(name)) invalid(member, `unsupported custom section ${name}`);
   }
-  if (sections.has(8)) invalid(member, "true Wasm start sections are unsupported");
-  if (sections.has(13)) invalid(member, "exception tags are unsupported");
-  if (side && !memory) invalid(member, "side requires dylink.0");
+  if (sections.has(WasmSection.Start)) invalid(member, "true Wasm start sections are unsupported");
+  if (sections.has(WasmSection.Tag)) invalid(member, "exception tags are unsupported");
+  return { sections, linking };
+}
+
+/** A relocatable image shares the core's stack, table and memory; its segments fit dylink.0. */
+function relocatableLayout(
+  sections: ReadonlyMap<number, Reader>,
+  memory: MemoryInfo,
+  globalImports: readonly GlobalImport[],
+  member: string,
+): boolean {
+  if (!sections.has(WasmSection.Import)) invalid(member, "side requires imports");
+  const base = (name: string) =>
+    globalImports.find((entry) => entry.module === WasmImportModule.Env && entry.name === name)
+      ?.index;
+  if (base("__stack_pointer") === undefined)
+    invalid(member, "side must import the core stack pointer");
+  for (const id of [WasmSection.Table, WasmSection.Memory]) {
+    const section = sections.get(id);
+    if (section && section.u32() !== 0) invalid(member, "side cannot define tables or memory");
+  }
+  const data = sections.get(WasmSection.Data),
+    elements = sections.get(WasmSection.Element);
+  const passiveData = data ? segments(data, memory, base("__memory_base"), true) : false;
+  if (elements) segments(elements, memory, base("__table_base"), false);
+  return passiveData;
+}
+
+export function inspectProfile(bytes: Uint8Array, member: string, side: boolean): ModuleProfile {
+  const { sections, linking } = readSections(bytes, member);
+  if (side && !linking) invalid(member, "side requires dylink.0");
+  const memory = linking?.memory;
+  const importInfo = linking?.importInfo ?? [];
   // A core with dylink.0 is a PIE member image: relocated like a side, entered like a core.
   const relocatable = Boolean(memory);
-  const imported = sections.get(2);
-  const types = functionTypes(new Reader(sections.get(1)?.bytes ?? new Uint8Array([0]), member));
-  const core = relocatable && !side;
+  const pie = relocatable && !side;
+  const imported = sections.get(WasmSection.Import);
+  const types = functionTypes(sectionReader(sections, WasmSection.Type, member));
   const entries = imported
-    ? imports(imported, relocatable, core, types)
+    ? imports(imported, relocatable, pie, types)
     : { globals: [], functions: [] };
-  const functionImports = bindImports(entries.functions, entries.globals, importInfo, member, core);
-  const globalImports = entries.globals;
+  const functionImports = bindImports(entries.functions, entries.globals, importInfo, member, pie);
+  const importedGlobals: readonly GlobalType[] = entries.globals;
   const functions = functionExports(sections, types, functionImports, member);
-  const importedGlobals: readonly GlobalType[] = globalImports;
-  const bases = importedBases(globalImports, memory);
-  const defined = definedGlobals(sections.get(6), member, bases);
-  const globals = importedGlobals.concat(defined.globals);
-  const exportedGlobals = globalExports(sections.get(7), globals, member);
-  const immutableI32Exports = new Set<string>();
-  for (const [name, type] of exportedGlobals) {
-    if (!type.mutable) immutableI32Exports.add(name);
-  }
-  const relativeExports =
-    relocatable && !side
-      ? relativeConstantExports(sections.get(7), importedGlobals.length, defined, member)
-      : new Set<string>();
+  const bases = importedBases(entries.globals, memory);
+  const defined = definedGlobals(
+    sectionReader(sections, WasmSection.Global, member),
+    member,
+    bases,
+  );
+  const exportedGlobals = globalExports(
+    sectionReader(sections, WasmSection.Export, member),
+    importedGlobals.concat(defined.globals),
+    member,
+  );
+  const relativeExports = pie
+    ? relativeConstantExports(
+        sectionReader(sections, WasmSection.Export, member),
+        importedGlobals.length,
+        defined,
+      )
+    : new Set<string>();
   const profile = {
-    pie: relocatable && !side,
+    pie,
     relativeExports,
     baseOffsets: defined.offsets,
     functions,
     functionImports,
     memory,
-    globalImports,
+    globalImports: entries.globals,
     globalExports: exportedGlobals,
     importInfo,
-    immutableI32Exports,
   };
-  if (!relocatable) {
+  if (!memory) {
     coreLayout(sections, member);
     return { ...profile, passiveData: false };
   }
-  if (!imported) invalid(member, "side requires imports");
-  const base = (name: string) =>
-    globalImports.find((entry) => entry.module === "env" && entry.name === name)?.index;
-  if (base("__stack_pointer") === undefined)
-    invalid(member, "side must import the core stack pointer");
-  for (const id of [4, 5]) {
-    const section = sections.get(id);
-    if (section && section.u32() !== 0) invalid(member, "side cannot define tables or memory");
-  }
-  if (!memory) invalid(member, "missing memory-info");
-  const data = sections.get(11),
-    elements = sections.get(9);
-  const passiveData = data ? segments(data, memory, base("__memory_base"), true) : false;
-  if (elements) segments(elements, memory, base("__table_base"), false);
-  return { ...profile, passiveData };
+  return { ...profile, passiveData: relocatableLayout(sections, memory, entries.globals, member) };
 }

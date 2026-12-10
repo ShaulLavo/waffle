@@ -11,7 +11,9 @@ export const NetModuleError = {
   WouldBlock: -1,
   InvalidInput: -2,
   AddrInUse: -3,
+  AddrNotAvailable: -4,
   ConnectionRefused: -5,
   BrokenPipe: -6,
   Unsupported: -10,
+  QuotaExceeded: -17,
 } as const;

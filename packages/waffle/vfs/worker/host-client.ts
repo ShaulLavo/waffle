@@ -154,11 +154,18 @@ export class VfsWorkerHostClient {
     | ((workspace: string, expiresAt: number, ended: AbortSignal) => Promise<"release" | "decline">)
     | undefined;
 
+  /** The lock manager that proves an owned Worker's exit; none for a caller-owned Worker. */
+  private readonly ownedLocks: LockManager | undefined;
+
   private constructor(
     worker: Worker,
     private readonly ownsWorker: boolean,
+    locks: LockManager | undefined,
   ) {
     this.worker = worker;
+    this.ownedLocks = ownsWorker
+      ? (locks ?? (bunWorkers ? undefined : lifetimeLocks()))
+      : undefined;
     this.worker.onmessage = (event: MessageEvent) => {
       const data = event.data as KernelWorkerResponse | KernelWorkerNotification;
       if (typeof data === "object" && data !== null && "type" in data) {
@@ -308,9 +315,9 @@ export class VfsWorkerHostClient {
    * Worker's backing and needs the stronger lifetime proof before it mints its first request.
    */
   private watchExit(): void {
+    if (this.ownedLocks) return this.watchLifetime(this.ownedLocks);
     const locks = lifetimeLocks();
     if (!locks) return;
-    if (this.ownsWorker && !bunWorkers) return this.watchLifetime(locks);
     const name = `waffle-vfs-kernel-exit-${crypto.randomUUID()}`;
     this.exitWatch = { name, withdraw: new AbortController() };
     // Sent before `init`; the Worker answers with an `exit-lock` notification naming it.
@@ -449,24 +456,30 @@ export class VfsWorkerHostClient {
     config: KernelWorkerInitConfig,
     options: { readonly worker: Worker },
   ): StartedKernelClient {
-    return VfsWorkerHostClient.start(config, options.worker, false);
+    return VfsWorkerHostClient.start(config, options.worker, false, undefined);
   }
 
   /**
    * `create` for the filesystem facade, which owns the Worker's whole life: a failed startup keeps
    * the lifetime watch, since the kernel may still run. The facade needs its anchors to prove exit.
-   * No `create` or `open` option reaches this.
+   * No `create` or `open` option reaches this. `locks` proves the Worker's exit; it defaults to
+   * the page's Web Locks, which Bun Workers do without.
    */
-  static createForOwner(config: KernelWorkerInitConfig, worker: Worker): StartedKernelClient {
-    return VfsWorkerHostClient.start(config, worker, true);
+  static createForOwner(
+    config: KernelWorkerInitConfig,
+    worker: Worker,
+    locks?: LockManager,
+  ): StartedKernelClient {
+    return VfsWorkerHostClient.start(config, worker, true, locks);
   }
 
   private static start(
     config: KernelWorkerInitConfig,
     worker: Worker,
     retainExitWatch: boolean,
+    locks: LockManager | undefined,
   ): StartedKernelClient {
-    const client = new VfsWorkerHostClient(worker, retainExitWatch);
+    const client = new VfsWorkerHostClient(worker, retainExitWatch, locks);
     client.watchExit();
     const transfer: MessagePort[] = [];
     for (const m of config.mounts) {
@@ -977,6 +990,7 @@ export class VfsWorkerHostClient {
   commitSocketSlot(params: {
     readonly reservationId: number;
     readonly endpointId: number;
+    readonly datagram: boolean;
     readonly cloexec: boolean;
     readonly nonBlock: boolean;
     readonly rights: bigint;
@@ -986,6 +1000,7 @@ export class VfsWorkerHostClient {
       type: KernelRequestType.COMMIT_SOCKET_SLOT,
       reservationId: params.reservationId,
       endpointId: params.endpointId,
+      datagram: params.datagram,
       cloexec: params.cloexec,
       nonBlock: params.nonBlock,
       rights: params.rights,

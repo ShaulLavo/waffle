@@ -3,6 +3,7 @@ import { expect, test } from "bun:test";
 import { runInNewContext } from "node:vm";
 import { createWorkerMemorySampler } from "../browser/worker/memory.js";
 import { isSharedArrayBuffer } from "../proc/intrinsics.js";
+import { replaceNativeProperty } from "./fixtures/native-property.js";
 
 function cell() {
   const value = new BigInt64Array(new SharedArrayBuffer(8));
@@ -148,19 +149,17 @@ for (const shared of [false, true])
     const memory = new WebAssembly.Memory({ initial: 1, maximum: 4, shared });
     sampler.bind(memory);
     const prototype = shared ? SharedArrayBuffer.prototype : ArrayBuffer.prototype;
-    const descriptor = Object.getOwnPropertyDescriptor(prototype, "byteLength")!;
+    const restore = replaceNativeProperty(prototype, "byteLength", {
+      get: () => {
+        throw Error("replaced buffer length getter");
+      },
+    });
     try {
-      Object.defineProperty(prototype, "byteLength", {
-        configurable: true,
-        get: () => {
-          throw Error("replaced buffer length getter");
-        },
-      });
       memory.grow(1);
       sampler.sample();
       expect(Atomics.load(bytes, 0)).toBe(131072n);
     } finally {
-      Object.defineProperty(prototype, "byteLength", descriptor);
+      restore();
     }
   });
 

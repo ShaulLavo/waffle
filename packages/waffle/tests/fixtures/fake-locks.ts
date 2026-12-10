@@ -18,6 +18,9 @@ interface Options {
   readonly signal?: AbortSignal;
 }
 
+/** The client id requests carry unless made inside `as`. */
+export const PAGE_CLIENT = "page";
+
 const abortError = (message: string) => new DOMException(message, "AbortError");
 
 export class FakeLocks {
@@ -33,7 +36,7 @@ export class FakeLocks {
   /** How many of the next `query()` calls reject, as a browser may reject one. */
   queryFailures = 0;
   /** Client id given to requests made now; see `as`. */
-  private client = "page";
+  private client = PAGE_CLIENT;
 
   /** Runs `run` with its lock requests made by `client`, as another Worker would. */
   as<T>(client: string, run: () => T): T {

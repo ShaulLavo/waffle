@@ -347,10 +347,9 @@ test("Git's Chromium backend-loading check runs in browser-parallel only for Git
     const named = (name: string) => steps.find((step) => step.name === name);
     const playwrightSteps = [record(named("Resolve the Playwright browser cache key"))].concat(
       steps.filter((step) => isRecord(step.with) && step.with.path === "~/.cache/ms-playwright"),
-      steps.filter((step) => step.uses === "./.github/actions/ubuntu-main-archive"),
-      [record(named("Install Playwright browsers and system dependencies"))],
+      steps.filter((step) => step.uses === "./.github/actions/playwright-browsers"),
     );
-    expect(playwrightSteps, label).toHaveLength(4);
+    expect(playwrightSteps, label).toHaveLength(3);
     for (const step of playwrightSteps)
       expect(step.if, `${label}: ${String(step.name ?? step.uses)}`).toBeUndefined();
     expect(steps.map((step) => step.run).filter(Boolean), label).toContain(
@@ -658,6 +657,7 @@ test("the native WASI command harness and shared command-cwd startup inputs sele
   expect(selected("libc", "packages/waffle/tests/fixtures/signal-guest.c")).toBe(true);
   expect(selected("libc", "packages/waffle/tests/signal-libc.test.ts")).toBe(true);
   expect(selected("libc", "packages/waffle/tests/signal-libc-runtime.ts")).toBe(true);
+  expect(selected("libc", "packages/waffle/tests/signal-libc-tooling.ts")).toBe(true);
   expect(selected("libc", "packages/waffle/tests/signal-libc-browser-runner.ts")).toBe(true);
   expect(selected("libc", "packages/waffle/tests/fixtures/wasi-command-guest.c")).toBe(true);
   expect(selected("libc", "packages/waffle/tests/fixtures/command-cwd-guest.c")).toBe(true);
@@ -710,6 +710,11 @@ test("the native WASI command harness and shared command-cwd startup inputs sele
   );
   const fixturesCache = browserWebkitSteps.find((step) => step.id === "fixtures");
   const fixturesKey = String(record(fixturesCache?.with).key);
+  // Every byte-producing input must reach the key, directly or through a fixture source glob.
+  const keyInputs = Array.from(
+    fixturesKey.match(/hashFiles\((.*)\)/)?.[1]?.matchAll(/'([^']+)'/g) ?? [],
+    (match) => match[1]!,
+  );
   for (const input of [
     "packages/waffle/tests/fixtures/libc-process.c",
     "packages/waffle/tests/fixtures/libc-cloexec-stock.c",
@@ -719,6 +724,10 @@ test("the native WASI command harness and shared command-cwd startup inputs sele
     "packages/waffle/tests/fixtures/signal-guest.c",
     "packages/waffle/tests/fixtures/abort-guest.c",
     "packages/waffle/tests/signal-libc-runtime.ts",
+    "packages/waffle/tests/signal-libc-tooling.ts",
+    ".github/actions/program-optimizer/action.yml",
+    "packages/waffle/tests/fixtures/libc-udp.c",
+    "packages/waffle/tests/fixtures/tty-libc-guest.c",
     "tools/program-fork-verifier.ts",
     "tools/program-fork-wasm.ts",
     "packages/waffle/tests/fixtures/libc-fork-s2q.c",
@@ -734,7 +743,10 @@ test("the native WASI command harness and shared command-cwd startup inputs sele
     "rust-toolchain.toml",
     "packages/waffle/rust-toolchain.toml",
   ]) {
-    expect(fixturesKey, input).toContain(input);
+    expect(
+      keyInputs.some((pattern) => new Glob(pattern).match(input)),
+      input,
+    ).toBe(true);
   }
   expect(fixturesKey).toContain("-rust1.98.1-");
 });
@@ -750,6 +762,7 @@ for (const name of ["browser", "libc"]) {
       "packages/waffle/browser/net/host.ts",
       "packages/waffle/index.ts",
       "packages/waffle/runtime.ts",
+      "packages/waffle/runtime/capabilities.ts",
       "package.json",
       "bun.lock",
       ".github/workflows/ci.yml",

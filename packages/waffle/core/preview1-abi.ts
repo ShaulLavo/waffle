@@ -195,6 +195,8 @@ export const RUNTIME_NET_SIGNATURES: ReadonlyMap<string, WasmFunctionSignature> 
   ["setsockopt", fn([I32, I32, I32, I32, I32])],
   ["send", fn([I32, I32, I32, I32, I32])],
   ["recv", fn([I32, I32, I32, I32, I32])],
+  ["sendto", fn([I32, I32, I32, I32, I32, I32, I32])],
+  ["recvfrom", fn([I32, I32, I32, I32, I32, I32, I32, I32])],
   ["shutdown", fn([I32, I32])],
 ]);
 

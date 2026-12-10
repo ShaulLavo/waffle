@@ -258,7 +258,8 @@ for (const timeoutMs of [undefined, null, "20000", false, 0, -1, NaN, Infinity, 
     const { collector, actual, send } = fixture([20000]);
     const item = actual.find((item) => item.type === "test");
     if (!item) throw new Error("Missing fixture case");
-    Reflect.set(item, "timeoutMs", timeoutMs);
+    const untrusted: { timeoutMs?: unknown } = item;
+    untrusted.timeoutMs = timeoutMs;
     expect(() => send({ kind: "collected", tasks: actual })).toThrow();
     expect(collector.collection).toEqual([]);
     expect(collector.cases[0]?.actualId).toBeNull();

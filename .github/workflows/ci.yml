@@ -76,6 +76,8 @@ jobs:
               - ".github/actions/save-release-downloads/**"
               - ".github/actions/setup-tools/**"
               - ".github/actions/relay-cargo-cache/**"
+              - ".github/actions/playwright-browsers/**"
+              - ".github/actions/ubuntu-main-archive/**"
               - "tools/ci-*.ts"
               - "packages/waffle/Cargo.toml"
               - "packages/waffle/Cargo.lock"
@@ -100,6 +102,7 @@ jobs:
               - "packages/waffle/group/**"
               - "packages/waffle/link/**"
               - "packages/waffle/runtime.ts"
+              - "packages/waffle/runtime/**"
               - "packages/waffle/index.ts"
               - "package.json"
               - "packages/waffle/package.json"
@@ -264,6 +267,7 @@ jobs:
               - "tools/family-acceptance.ts"
               - "tools/tsconfig.programs.json"
               - "packages/waffle/runtime.ts"
+              - "packages/waffle/runtime/**"
               - "packages/waffle/index.ts"
               - "packages/waffle/core/**"
               - "packages/waffle/vfs/**"
@@ -635,6 +639,8 @@ jobs:
               - "packages/procps/**"
             browser:
               - ".github/workflows/ci.yml"
+              - ".github/actions/playwright-browsers/**"
+              - ".github/actions/ubuntu-main-archive/**"
               - ".github/workflows/threads-fixture.yml"
               - ".github/actions/release-downloads/**"
               - ".github/actions/save-release-downloads/**"
@@ -663,6 +669,7 @@ jobs:
               - "packages/waffle/group/**"
               - "packages/waffle/link/**"
               - "packages/waffle/runtime.ts"
+              - "packages/waffle/runtime/**"
               - "packages/waffle/index.ts"
               - "package.json"
               - "packages/waffle/package.json"
@@ -738,6 +745,7 @@ jobs:
               - "packages/waffle/scripts/wasi-libc.json"
               - "packages/waffle/scripts/build-wasi-libc.sh"
               - "packages/waffle/tooling/test-wasi-libc.ts"
+              - "packages/waffle/tooling/libc-socket-fixtures.ts"
               - "packages/waffle/scripts/build-rust-sysroot-fixtures.ts"
               - "packages/waffle/scripts/fixture-sysroot.ts"
               - "packages/waffle/tests/fixtures/threads.rs"
@@ -751,6 +759,7 @@ jobs:
               - "packages/waffle/interrupt/**"
               - "packages/waffle/browser/**"
               - "packages/waffle/runtime.ts"
+              - "packages/waffle/runtime/**"
               - "packages/waffle/index.ts"
               - "package.json"
               - "packages/waffle/package.json"
@@ -760,6 +769,7 @@ jobs:
               - "packages/waffle/tests/preview1-socket-support.ts"
               - "packages/waffle/tests/signal-libc.test.ts"
               - "packages/waffle/tests/signal-libc-runtime.ts"
+              - "packages/waffle/tests/signal-libc-tooling.ts"
               - "packages/waffle/tests/signal-libc-browser-runner.ts"
               - "packages/waffle/tests/libc-fixture-browser.ts"
               - "packages/waffle/tests/libc-fixture-browser-runner.ts"
@@ -771,6 +781,7 @@ jobs:
               - "packages/waffle/tests/fork-libc-tooling.ts"
               - "packages/waffle/tests/fork-libc-browser-runner.ts"
               - "packages/waffle/tests/sockets-libc.test.ts"
+              - "packages/waffle/tests/network-egress-libc.test.ts"
               - "packages/waffle/tests/isolated-page-runner.ts"
               - "packages/waffle/testing/**"
               - "packages/waffle/tests/fixtures/**"
@@ -2441,9 +2452,10 @@ jobs:
         with:
           path: ~/.cache/ms-playwright
           key: ${{ steps.playwright-cache.outputs.key }}
-      - uses: ./.github/actions/ubuntu-main-archive
       - name: Install Playwright browsers and system dependencies
-        run: bunx playwright install --with-deps chromium firefox
+        uses: ./.github/actions/playwright-browsers
+        with:
+          browsers: chromium firefox
       - name: Check Git's lazy backend loading in Chromium
         if: needs.artifacts.outputs.git_browser == 'true'
         env:
@@ -2606,7 +2618,7 @@ jobs:
         if: needs.artifacts.outputs.libc == 'true'
         with:
           path: ${{ runner.temp }}/libc-fixtures
-          key: ${{ runner.os }}-libc-sdk34-bun${{ env.BUN_VERSION }}-rust1.98.1-${{ hashFiles('rust-toolchain.toml', 'packages/waffle/rust-toolchain.toml', 'packages/waffle/tests/fixtures/threads.rs', 'tools/program-build-tools.ts', 'tools/program-fork-verifier.ts', 'tools/program-fork-wasm.ts', 'packages/waffle/memory/wasm-format.ts', 'tools/program-optimize.ts', 'tools/wasi-command-startup-inventory.ts', 'packages/waffle/tooling/vfs-guest.ts', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/tooling/test-wasi-libc.ts', 'packages/waffle/scripts/build-rust-sysroot-fixtures.ts', 'packages/waffle/scripts/fixture-sysroot.ts', 'packages/waffle/scripts/owned-command.ts', 'packages/waffle/scripts/wasi-libc.json', 'tools/tar-gz.ts', 'tools/ci-release-download.ts', 'tools/wasi-libc-install.ts', 'packages/waffle/tests/fixtures/preopen-guest.c', 'packages/waffle/tests/fixtures/preview1-socket.c', 'packages/waffle/tests/fixtures/wasi-command-guest.c', 'packages/waffle/tests/fixtures/command-cwd-guest.c', 'packages/waffle/tests/fixtures/command-cwd-rust.rs', 'packages/waffle/tests/fixtures/reactor-cwd-guest.c', 'packages/waffle/tests/fixtures/wasm-start-section.ts', 'packages/waffle/tests/fixtures/libc-process.c', 'packages/waffle/tests/fixtures/process-groups-guest.c', 'packages/waffle/tests/fixtures/posix-modes-guest.c', 'packages/waffle/tests/fixtures/libc-cloexec-stock.c', 'packages/waffle/tests/fixtures/libc-posix-wiring.c', 'packages/waffle/tests/fixtures/libc-sjlj.c', 'packages/waffle/tests/fixtures/libc-fixture.h', 'packages/waffle/tests/fixtures/signal-guest.c', 'packages/waffle/tests/fixtures/abort-guest.c', 'packages/waffle/tests/signal-libc-runtime.ts', 'packages/waffle/tests/fixtures/libc-fork-s2q.c', 'packages/waffle/tests/fixtures/libc-fork-wrapper.c', 'packages/waffle/tests/fixtures/libc-fork-start-command.c', 'packages/waffle/tests/fixtures/s1b-fork-sendmsg.c', 'packages/waffle/tests/fork-libc-tooling.ts', 'packages/waffle/tests/fixtures/libc-sockets.c', 'packages/waffle/tests/fixtures/libc-sockets-stock.c', 'packages/waffle/tests/fixtures/s1b-signal-dispatch.c', 'packages/waffle/tests/fixtures/s2a-sigchld-waitid.c') }}
+          key: ${{ runner.os }}-libc-sdk34-bun${{ env.BUN_VERSION }}-rust1.98.1-${{ hashFiles('rust-toolchain.toml', 'packages/waffle/rust-toolchain.toml', 'tools/program-build-tools.ts', 'tools/program-fork-verifier.ts', 'tools/program-fork-wasm.ts', 'packages/waffle/memory/wasm-format.ts', 'tools/program-optimize.ts', 'tools/wasi-command-startup-inventory.ts', 'packages/waffle/tooling/vfs-guest.ts', 'packages/waffle/scripts/build-wasi-libc.sh', 'packages/waffle/tooling/test-wasi-libc.ts', 'packages/waffle/tooling/libc-socket-fixtures.ts', 'packages/waffle/scripts/build-rust-sysroot-fixtures.ts', 'packages/waffle/scripts/fixture-sysroot.ts', 'packages/waffle/scripts/owned-command.ts', 'packages/waffle/scripts/wasi-libc.json', 'tools/tar-gz.ts', 'tools/ci-release-download.ts', 'tools/wasi-libc-install.ts', 'packages/waffle/tests/fixtures/wasm-start-section.ts', 'packages/waffle/tests/signal-libc-runtime.ts', 'packages/waffle/tests/signal-libc-tooling.ts', 'packages/waffle/tests/fork-libc-tooling.ts', '.github/actions/program-optimizer/action.yml', 'packages/waffle/tests/fixtures/**/*.c', 'packages/waffle/tests/fixtures/**/*.h', 'packages/waffle/tests/fixtures/**/*.rs') }}
       - uses: actions/cache@v4
         if: needs.artifacts.outputs.libc == 'true' && steps.fixtures.outputs.cache-hit != 'true'
         with:
@@ -2695,9 +2707,10 @@ jobs:
         with:
           path: ~/.cache/ms-playwright
           key: ${{ steps.playwright-cache.outputs.key }}
-      - uses: ./.github/actions/ubuntu-main-archive
       - name: Install Playwright browsers and system dependencies
-        run: bunx playwright install --with-deps chromium firefox webkit
+        uses: ./.github/actions/playwright-browsers
+        with:
+          browsers: chromium firefox webkit
       # The libc gate runs its process and signal fixtures on Waffle Workers in all three engines.
       - run: bun run test:libc
         if: needs.artifacts.outputs.libc == 'true'
@@ -2982,8 +2995,8 @@ jobs:
         timeout-minutes: 2
         env:
           GITHUB_TOKEN: ""
-          STANDARDS_VERSION: "0.2.13"
-          STANDARDS_INTEGRITY: "sha512-KwiclujxVSx+GATPZ1oaxj05XI8jOKzPAuQI03/LDfHkbUk71jxQzXHVzUJR5LCz19OdPdec14tD932oE5Ck8g=="
+          STANDARDS_VERSION: "0.2.14"
+          STANDARDS_INTEGRITY: "sha512-EbQZcvNbIQK9PQnGPUh4KKfxzz/vk/+okZCQE+lTNf9jtjitkDWm5vSUEZNIynQqitT3xQMnAlm1/F4rWg/Cxg=="
         run: |
           set -euo pipefail
           cli_dir="$RUNNER_TEMP/standards-cli"
