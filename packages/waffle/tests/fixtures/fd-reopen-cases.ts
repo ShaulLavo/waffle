@@ -1,4 +1,5 @@
-import { FilesystemError, resolvePath, type FileSystem } from "../../core/filesystem.js";
+import { resolvePath } from "../../core/embedder-paths.js";
+import { FilesystemError, type FileSystem } from "../../core/filesystem.js";
 import { Wasi } from "../../core/wasi.js";
 import { TestVfs as MemFS } from "../vfs-test-fs.js";
 import { ProcessABI } from "../../proc/abi.js";

@@ -70,6 +70,15 @@ const pathOpenModule = guestModule("wasi_snapshot_preview1", [
   },
 ]);
 
+const cooperativeModule = guestModule("runtime_fs", [
+  {
+    name: "path_open_cooperative",
+    parameters: ["i32", "i32", "i32", "i32", "i32", "i64", "i64", "i32", "i64", "i32"],
+  },
+]);
+/** `path_open_cooperative`'s expected-alias argument when the open is not an alias check. */
+const NO_EXPECTED_ALIAS = -1n;
+
 export function createPathOpenHost(
   fs: FileSystem,
   preopens: Record<string, string> = { "/": "/" },
@@ -152,5 +161,39 @@ export function createPathOpenHost(
     return view().getUint16(514, true);
   };
   const close = (fd: number) => fdClose(fd);
-  return { wasi, memory, pathOpen, openRaw, readAll, readDirNames, fdFlags, close, setRights };
+  let cooperativeOpen: ((...args: (number | bigint)[]) => number) | undefined;
+  /** `runtime_fs.path_open_cooperative` from the root preopen (fd 3), through the guest import. */
+  const openCooperative = (path: string, options: { dirflags?: number; oflags?: number } = {}) => {
+    cooperativeOpen ??= guestFunction(
+      new WebAssembly.Instance(cooperativeModule, wasi.imports(cooperativeModule)),
+      "path_open_cooperative",
+    );
+    const encoded = encoder.encode(path);
+    new Uint8Array(memory.buffer).set(encoded, 1024);
+    const errno = cooperativeOpen(
+      3,
+      options.dirflags ?? 1,
+      1024,
+      encoded.length,
+      options.oflags ?? 0,
+      RIGHTS_ALL,
+      RIGHTS_ALL,
+      0,
+      NO_EXPECTED_ALIAS,
+      128,
+    );
+    return { errno, fd: errno === 0 ? view().getUint32(132, true) : -1 };
+  };
+  return {
+    wasi,
+    memory,
+    pathOpen,
+    openRaw,
+    openCooperative,
+    readAll,
+    readDirNames,
+    fdFlags,
+    close,
+    setRights,
+  };
 }

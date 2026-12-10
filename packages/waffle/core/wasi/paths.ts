@@ -9,9 +9,7 @@ import {
   type DescriptorPath,
 } from "../fd-reopen.js";
 import {
-  isCooperativePath,
   permissionsFor,
-  resolvePath,
   TtyDeviceKind,
   type FileHandle,
   type FileStat,
@@ -19,6 +17,7 @@ import {
   type TtyDeviceIdentity,
   type WasiGrantRequest,
 } from "../filesystem.js";
+import { capturedCooperativePath, resolvePath } from "../embedder-paths.js";
 import { pathByteLength, writePathBytes } from "../path-bytes.js";
 import {
   RIGHT_FD_READ,
@@ -616,8 +615,8 @@ function openCooperativePath(
   if (lease === undefined) return ENOTSUP;
   if (typeof lease === "number") return lease;
   try {
-    const result = lease.result;
-    if (!isCooperativePath(result)) return ENOTSUP;
+    const result = capturedCooperativePath(lease.result);
+    if (result === undefined) return ENOTSUP;
     if (expectedAlias !== null) {
       if (result.kind !== "alias" || result.logical !== expectedAlias) return ENOTCAPABLE;
       state.memory.view().setUint32(out + 4, result.logical, true);

@@ -1,7 +1,6 @@
 import { sameInode } from "../../core/fd-reopen.js";
 import {
   FilesystemError,
-  resolvePath,
   retainCooperativePath,
   type CooperativePath,
   type CooperativePathLease,
@@ -11,6 +10,7 @@ import {
   type FileSystem,
   type ResolvedPath,
 } from "../../core/filesystem.js";
+import { resolvePath } from "../../core/embedder-paths.js";
 import { dirname, normalize } from "../../core/path.js";
 import { canonical, splitParentAndLeaf } from "./adapter-helpers.js";
 import { NodeKinds } from "../../core/node-kinds.js";

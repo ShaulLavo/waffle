@@ -48,11 +48,11 @@ import { releaseOriginOfd } from "./open-file.js";
 
 import {
   FilesystemError,
-  resolvePath,
   type FileHandle,
   type FileStat,
   type ResolvedPath,
 } from "./filesystem.js";
+import { resolvePath } from "./embedder-paths.js";
 import {
   DescriptorTable,
   OpenDescription,

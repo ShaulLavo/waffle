@@ -8,14 +8,14 @@ import {
 } from "./rights.js";
 import type { Descriptor, DescriptorTable } from "./descriptors.js";
 import { createSyntheticFile } from "./devices.js";
-import {
-  resolvePath,
-  type FileStat,
-  type FileSystem,
-  type ResolvedPath,
-  type RetainIntent,
-  type TtyDeviceIdentity,
-  type WasiGrantRequest,
+import { resolvePath } from "./embedder-paths.js";
+import type {
+  FileStat,
+  FileSystem,
+  ResolvedPath,
+  RetainIntent,
+  TtyDeviceIdentity,
+  WasiGrantRequest,
 } from "./filesystem.js";
 import { releaseOriginOfd } from "./open-file.js";
 import { normalize } from "./path.js";
