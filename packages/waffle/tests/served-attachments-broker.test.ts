@@ -18,11 +18,14 @@ const HANG = Symbol("hang");
 /** Generous: it only turns a hang into a failure. */
 const HANG_CAP_MS = 5_000;
 
-function settled<T>(promise: Promise<T>): Promise<T | typeof HANG> {
-  return Promise.race([
+/** `promise`'s value; a map that hangs fails the test instead. */
+async function settled<T>(promise: Promise<T>): Promise<T> {
+  const result = await Promise.race([
     promise,
     new Promise<typeof HANG>((resolve) => setTimeout(() => resolve(HANG), HANG_CAP_MS)),
   ]);
+  if (result === HANG) throw new Error("the kernel's map was never answered");
+  return result;
 }
 
 /**

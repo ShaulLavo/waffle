@@ -182,7 +182,9 @@ test("a waiting request refuses a cell another root posts for its id", async () 
   cursors.post(OTHER_ROOT, "forged", cell());
   expect(await settled(request)).toBeUndefined();
   // The cell stays the other root's: a request of that root is served it.
-  expect(await settled(cursors.cursor("forged", OTHER_INSTALLER))).toBeInstanceOf(SharedArrayBuffer);
+  expect(await settled(cursors.cursor("forged", OTHER_INSTALLER))).toBeInstanceOf(
+    SharedArrayBuffer,
+  );
 });
 
 test("a posted cell still serves once the process that installed it is gone", async () => {
