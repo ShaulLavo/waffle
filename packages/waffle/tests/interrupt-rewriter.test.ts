@@ -85,6 +85,25 @@ test("validates the original, preserves the input, and validates the output", ()
   refused(new Uint8Array([1, 2, 3]), /valid|wasm/i);
 });
 
+/** A block type index to type `index`, in a module with 129 types, so `80 01` (128) names one. */
+const indexedBlock = (index: number[]) =>
+  binary(
+    types(...Array.from({ length: 129 }, () => type())),
+    funcs(0),
+    exports(["run", 0, 0]),
+    code([0x02].concat(index, [0x0b, 0x0b])),
+  );
+/** The empty block type (-64), padded to two and to five bytes. */
+const PADDED_EMPTY_BLOCKS = [
+  [0x02, 0xc0, 0x7f, 0x0b, 0x0b],
+  [0x02, 0xc0, 0xff, 0xff, 0xff, 0x7f, 0x0b, 0x0b],
+].map((body) => Array.from(simple(body)));
+/** i32 (-1) padded to two bytes, which V8 and JavaScriptCore both refuse to validate. */
+const PADDED_I32_BLOCK = Array.from(simple([0x02, 0xff, 0x7f, 0x41, 0, 0x0b, 0x1a, 0x0b]));
+const INDEXED_BLOCKS = [indexedBlock([0x80, 0x00]), indexedBlock([0x80, 0x01])].map((bytes) =>
+  Array.from(bytes),
+);
+
 test("runs under Node's native strip-only TypeScript and WebAssembly engine", () => {
   const source = `
     import { rewriteInterrupts } from ${JSON.stringify(new URL("../interrupt/rewriter.ts", import.meta.url).href)};
@@ -100,6 +119,20 @@ test("runs under Node's native strip-only TypeScript and WebAssembly engine", ()
       trapped = true;
     }
     if (!trapped || calls !== 2 || !WebAssembly.validate(output)) throw Error("Node interrupt smoke failed");
+    // V8 validates a padded empty block type, so the rewriter's own check is what refuses it.
+    for (const padded of ${JSON.stringify(PADDED_EMPTY_BLOCKS)}) {
+      const bytes = new Uint8Array(padded);
+      if (!WebAssembly.validate(bytes)) throw Error("V8 refused a padded empty block type");
+      let reason = "";
+      try { rewriteInterrupts(bytes); } catch (error) { reason = String(error); }
+      if (!/unsupported block type/.test(reason)) throw Error("padded block type: " + reason);
+    }
+    if (WebAssembly.validate(new Uint8Array(${JSON.stringify(PADDED_I32_BLOCK)})))
+      throw Error("V8 validated a padded i32 block type");
+    // A type index is an ordinary LEB33: padded, or two bytes long.
+    for (const indexed of ${JSON.stringify(INDEXED_BLOCKS)})
+      if (!WebAssembly.validate(rewriteInterrupts(new Uint8Array(indexed))))
+        throw Error("block type index did not round-trip");
   `;
   const result = spawnSync("node", ["--input-type=module", "--eval", source], {
     encoding: "utf8",
@@ -700,12 +733,15 @@ test("takes ref.null's abstract heap type as its one byte and refuses a padded o
 
 test("takes an abstract block type as its one byte and refuses a padded one", () => {
   run(instance(rewriteInterrupts(simple([0x02, 0x40, 0x0b, 0x0b]))));
-  // The empty block type (-64), padded to two bytes; then i32 (-1), padded the same way. V8
-  // validates the padded empty type, so in Chromium the rewriter's own check refuses it;
-  // JavaScriptCore refuses both before the rewriter reads them.
-  const padded = /not valid WebAssembly|unsupported block type/;
-  refused(simple([0x02, 0xc0, 0x7f, 0x0b, 0x0b]), padded);
-  refused(simple([0x02, 0xff, 0x7f, 0x41, 0, 0x0b, 0x1a, 0x0b]), padded);
+  for (const index of [
+    [0x80, 0x00],
+    [0x80, 0x01],
+  ])
+    run(instance(rewriteInterrupts(indexedBlock(index))));
+  // JavaScriptCore refuses a padded empty block type before the rewriter reads it; V8 validates
+  // it, and the Node test above checks the rewriter's own refusal there.
+  for (const padded of PADDED_EMPTY_BLOCKS)
+    refused(new Uint8Array(padded), /not valid WebAssembly/);
 });
 
 test("supports saturating conversion opcodes and sign extension", () => {
