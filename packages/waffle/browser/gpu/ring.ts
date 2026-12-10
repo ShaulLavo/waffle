@@ -24,9 +24,18 @@ import {
 } from "../../proc/intrinsics.js";
 
 import { descriptor } from "../../proc/intrinsics/core.js";
-import { RING_WAKE_CELL } from "../display/protocol.js";
+import { RECORD_RING_HEADER_BYTES, RING_WAKE_CELL } from "../display/protocol.js";
+import {
+  GPU_COMMAND_HEADER_BYTES,
+  GPU_COMPLETION_HEADER_BYTES,
+  GPU_RECORD_ALIGN,
+  GPU_RECORD_LENGTH_OFFSET,
+} from "../display/generated/graphics-layout.js";
 
-export const RECORD_RING_HEADER_BYTES = 64;
+/** Header bytes of the two record kinds a ring carries: commands and completions. */
+export type RecordHeaderBytes =
+  | typeof GPU_COMMAND_HEADER_BYTES
+  | typeof GPU_COMPLETION_HEADER_BYTES;
 
 // The first eight bytes are one atomic word: low 32 bits head, high 32 bits
 // terminal reason. Never access it through narrower views: closure and record
@@ -36,7 +45,8 @@ const WRITER = 3;
 const WAKE = RING_WAKE_CELL;
 const WRITER_FREE = 0;
 const WRITER_HELD = 1;
-const COMMON_HEADER_BYTES = 8;
+/** Both record kinds start with the command header: u16 kind, u16 flags, u32 length. */
+const COMMON_HEADER_BYTES = GPU_COMMAND_HEADER_BYTES;
 const WAIT_SLICE_MS = 10;
 const integer = Number.isInteger;
 const NumberConstructor = Number;
@@ -110,24 +120,31 @@ export type RingWaitResult = "ok" | "not-equal" | "timed-out" | "terminal";
  */
 export class RecordRing {
   readonly capacity: number;
-  readonly recordHeaderBytes: 8 | 16;
+  readonly recordHeaderBytes: RecordHeaderBytes;
   readonly #cells: Int32Array;
   readonly #publication: BigInt64Array;
   readonly #data: Uint8Array;
   readonly #view: DataView;
 
-  constructor(backing: SharedArrayBuffer, recordHeaderBytes: 8 | 16) {
+  constructor(backing: SharedArrayBuffer, recordHeaderBytes: RecordHeaderBytes) {
     const bytes = sharedArrayBufferByteLength(backing);
     const capacity = bytes - RECORD_RING_HEADER_BYTES;
     if (growableGetter && reflectApply(growableGetter, backing, []))
       throw new RangeErrorConstructor("record ring backing must be fixed");
-    if (recordHeaderBytes !== 8 && recordHeaderBytes !== 16)
+    if (
+      recordHeaderBytes !== GPU_COMMAND_HEADER_BYTES &&
+      recordHeaderBytes !== GPU_COMPLETION_HEADER_BYTES
+    )
       throw new RangeErrorConstructor("record ring header must be 8 or 16 bytes");
     if (capacity < recordHeaderBytes || capacity >= 0x80000000 || (capacity & (capacity - 1)) !== 0)
       throw new RangeErrorConstructor("record ring capacity must be a power of two below 2^31");
     this.capacity = capacity;
     this.recordHeaderBytes = recordHeaderBytes;
-    this.#cells = new Int32ArrayConstructor(backing, 0, RECORD_RING_HEADER_BYTES / 4);
+    this.#cells = new Int32ArrayConstructor(
+      backing,
+      0,
+      RECORD_RING_HEADER_BYTES / Int32ArrayConstructor.BYTES_PER_ELEMENT,
+    );
     this.#publication = new BigInt64ArrayConstructor(backing, 0, 1);
     this.#data = new Uint8ArrayConstructor(backing, RECORD_RING_HEADER_BYTES, capacity);
     this.#view = new DataViewConstructor(backing, RECORD_RING_HEADER_BYTES, capacity);
@@ -250,7 +267,11 @@ export class RecordRing {
     if (terminal) return terminal;
     const source = this.#externalView(record);
     const length = typedArrayLength(source);
-    if (length < this.recordHeaderBytes || length > this.capacity || length % 8 !== 0)
+    if (
+      length < this.recordHeaderBytes ||
+      length > this.capacity ||
+      length % GPU_RECORD_ALIGN !== 0
+    )
       throw new RangeErrorConstructor("record does not fit the ring's aligned framing");
     const sourceView = new DataViewConstructor(
       typedArrayBuffer(source),
@@ -259,7 +280,7 @@ export class RecordRing {
     );
     if (
       (dataViewGetUint32(sourceView, 0, true) & 0xffff) === 0 ||
-      dataViewGetUint32(sourceView, 4, true) !== length
+      dataViewGetUint32(sourceView, GPU_RECORD_LENGTH_OFFSET, true) !== length
     )
       throw new RangeErrorConstructor("invalid record ring source header");
     const head = NumberConstructor(atomicsLoad(this.#publication, 0) & 0xffffffffn);
@@ -271,7 +292,7 @@ export class RecordRing {
     if (free < padding || (padding === 0 && free < length)) return { kind: RingResultKind.full };
     if (padding > 0) {
       dataViewSetUint32(this.#view, offset, 0, true);
-      dataViewSetUint32(this.#view, offset + 4, padding, true);
+      dataViewSetUint32(this.#view, offset + GPU_RECORD_LENGTH_OFFSET, padding, true);
       if (free < padding + length) {
         const stopped = this.#publish(head, padding);
         return stopped ?? { kind: RingResultKind.full };
@@ -283,7 +304,7 @@ export class RecordRing {
     // racing source mutation must never publish an invalid record boundary.
     if (
       (dataViewGetUint32(this.#view, at, true) & 0xffff) === 0 ||
-      dataViewGetUint32(this.#view, at + 4, true) !== length
+      dataViewGetUint32(this.#view, at + GPU_RECORD_LENGTH_OFFSET, true) !== length
     )
       throw new RangeErrorConstructor("record ring source header changed during copying");
     return this.#publish(head, padding + length) ?? { kind: RingResultKind.written };
@@ -307,14 +328,14 @@ export class RecordRing {
 
   #distance(head: number, tail: number): number {
     const used = (head - tail) >>> 0;
-    if (head % 8 !== 0 || tail % 8 !== 0 || used > this.capacity)
+    if (head % GPU_RECORD_ALIGN !== 0 || tail % GPU_RECORD_ALIGN !== 0 || used > this.capacity)
       throw new ErrorConstructor("corrupt record ring counters");
     return used;
   }
 
   #recordLength(offset: number, used: number): number {
-    const length = dataViewGetUint32(this.#view, offset + 4, true);
-    if (length < COMMON_HEADER_BYTES || length % 8 !== 0 || length > used)
+    const length = dataViewGetUint32(this.#view, offset + GPU_RECORD_LENGTH_OFFSET, true);
+    if (length < COMMON_HEADER_BYTES || length % GPU_RECORD_ALIGN !== 0 || length > used)
       throw new ErrorConstructor("corrupt record ring length");
     if (length > this.capacity - offset)
       throw new ErrorConstructor("record ring record crosses the end");
