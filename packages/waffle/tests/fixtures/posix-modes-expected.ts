@@ -225,6 +225,24 @@ export const portablePosixModeCases = {
     "new-created 0",
     "missing-created 0",
   ],
+  "open-devname": [
+    "creat-trunc-devstderr ok",
+    "creat-trunc-devfd2 ok",
+    "creat-trunc-procfd2 ok",
+    "creat-excl-devstderr EEXIST",
+    "creat-devnull ok",
+    "creat-devfd-file ok",
+    "creat-devfd-file-size 5",
+    "creat-excl-devfd-file EEXIST",
+    "creat-trunc-devfd-file ok",
+    "creat-trunc-devfd-file-size 0",
+    "creat-excl-devfd-dir EEXIST",
+    "creat-directory-devfd-dir EINVAL",
+    "creat-excl-directory-devfd-dir EINVAL",
+    "creat-directory-dir EINVAL",
+    "creat-directory-missing EINVAL",
+    "creat-directory-missing-exists 0",
+  ],
 } as const;
 
 const waffleOnlyPosixModeCases = {
