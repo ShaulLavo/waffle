@@ -1,6 +1,7 @@
 // CPython's socket rows in each browser engine named on the command line, or all three, with the
 // lab DNS zone and the UDP echo peer in the page.
-// Needs staged assets (scripts/stage-assets.ts) and `bun run prepare:package`.
+// Needs assets in assets/: a qualified artifact staged by scripts/stage-assets.ts, or a local
+// build from scripts/build-test-assets.ts. Then `bun run prepare:package`.
 import assert from "node:assert/strict";
 import { requestedEngines, runBrowserPage } from "./browser-page.ts";
 import { networkCases } from "./network-cases.ts";
