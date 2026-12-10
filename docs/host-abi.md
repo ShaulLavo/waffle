@@ -2342,7 +2342,7 @@ holds at most 64 datagrams and `SO_SNDBUF` bytes (an empty queue takes any one d
 it is full, a nonblocking send returns `EAGAIN`, a blocking send waits (honoring `SO_SNDTIMEO`,
 cancellation and signals, which leave nothing committed), and the socket is not writable. A send
 goes where it was addressed when the call started: a `connect` while it waits changes only later
-calls. Queued
+calls. Raising `SO_SNDBUF` wakes waiting senders and `POLLOUT` waiters. Queued
 datagrams go to `trySend` in order while it returns `true`, then wait for `writable()`. Received
 datagrams are handed over synchronously and queued whole or dropped whole under the receive
 limits above; a connected socket drops those from any other peer.

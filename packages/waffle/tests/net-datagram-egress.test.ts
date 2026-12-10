@@ -420,3 +420,33 @@ test("a parked connected send goes to the peer it addressed, not one connected l
     expect(association.sent.at(-1)).toEqual({ target: { host: PEER, port: 7001 }, text: "after" });
   });
 });
+
+test("raising SO_SNDBUF wakes a send parked on committed bytes and POLLOUT waiters", async () => {
+  await withTable(async (table) => {
+    const { egress, associations } = fakeEgress();
+    const ep = udp(table);
+    ep.setBufferSize("snd", 4096);
+    const to = encodeWireSockAddr(v4(PEER, 7000))!;
+    expect(send(ep, "open", egress)).toBe(0);
+    await settle();
+    associations[0]!.accepting = false;
+    for (let i = 0; i < 4; i++) {
+      expect(sendTo(ep, new Uint8Array(1024), v4(PEER, 7000), egress)).toBe(0);
+    }
+    expect(ep.readiness().writable).toBe(false);
+    const payload = new Uint8Array(1);
+    const control = blockingControl(ep, () => false);
+    const parked = sendDatagram(ep, ep.datagram!, payload, payload.byteLength, to, egress, control);
+    let done = false;
+    void parked.then(() => (done = true));
+    await settle();
+    expect(done).toBe(false);
+    let wakes = 0;
+    ep.onStateChange(() => wakes++);
+    ep.setBufferSize("snd", 8192);
+    expect(wakes).toBeGreaterThan(0);
+    await settle();
+    expect(done).toBe(true);
+    expect(await parked).toMatchObject({ kind: NET_REPLY_DONE, errno: 0, val0: 1 });
+  });
+});

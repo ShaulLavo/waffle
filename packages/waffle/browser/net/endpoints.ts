@@ -431,11 +431,19 @@ export class KernelSocketEndpoint {
     if (errno !== 0 && this.soError === 0) this.soError = errno;
   }
 
+  /**
+   * A send buffer change can admit a parked sender or satisfy a `POLLOUT` waiter, so it wakes
+   * them, as Linux's `sock_setsockopt` calls `sk_write_space` after `SO_SNDBUF`.
+   */
   setBufferSize(which: "snd" | "rcv", size: number): void {
     const clamped = clampSockBuf(size);
-    if (which === "snd") this.sndBuf = clamped;
-    else this.rcvBuf = clamped;
-    if (which === "rcv") this.datagram?.limit(clamped);
+    if (which === "rcv") {
+      this.rcvBuf = clamped;
+      this.datagram?.limit(clamped);
+      return;
+    }
+    this.sndBuf = clamped;
+    this.notifyChange();
   }
 
   setV6Only(enabled: boolean): number {
