@@ -1189,6 +1189,13 @@ jobs:
         with:
           bun-version: ${{ env.BUN_VERSION }}
           node-version: ${{ env.NODE_VERSION }}
+      # Needs only Bun and the full history fetched above, so it fails before the install.
+      - name: Require a changeset for published package changes
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: bun tools/ci-changeset-check.ts "$BASE_SHA" "$HEAD_SHA"
       - name: Cache Bun package downloads
         id: bun-cache
         uses: actions/cache@v4

@@ -2253,6 +2253,7 @@ test("all eight non-Coreutils WASI program families use exact-input staged cache
 import "../../../tools/ci-release-coverage.test.ts";
 import "../../../tools/ci-release-download.test.ts";
 import "../../../tools/ci-cache-save.test.ts";
+import "../../../tools/ci-changeset-check.test.ts";
 
 test("relay-server checks, builds the candidate image once and runs the rows on it, only when its inputs change", () => {
   expect(relayServer["runs-on"]).toBe("ubuntu-24.04");
