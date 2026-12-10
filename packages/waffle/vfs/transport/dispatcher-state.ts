@@ -119,7 +119,8 @@ export function cloneCaller(caller: CallerContext): CallerContext {
 
 /**
  * The same caller identity: the context key a lane attaches to and its credentials. The umask is
- * the kernel's live context state, which a lane never sets.
+ * the kernel's live context state, which a lane never sets. A record found by the caller's own key
+ * always matches on the key, so only the credentials can differ there.
  */
 export function callersEqual(a: CallerContext, b: CallerContext): boolean {
   if (a.contextKey !== b.contextKey || a.uid !== b.uid || a.gid !== b.gid) return false;

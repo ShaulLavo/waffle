@@ -52,7 +52,6 @@ interface GuestState {
   readonly client: VfsRuntimeClient;
   readonly wasi: Wasi;
   readonly memory: WebAssembly.Memory;
-  readonly pid: number;
   readonly fdFlock: (fd: number, op: number) => number;
   readonly fdLock: LockCall;
   readonly fdClose: (fd: number) => number;
@@ -127,17 +126,23 @@ function rawFlock(cmd: Extract<Command, { op: "rawFlock" }>): number {
   return client.locks.flock(entry.resource.handle, cmd.ofdId, cmd.operation);
 }
 
+/** These guests run for no owner process; the filesystem codec ignores the process id. */
+const NO_PROCESS = 0;
+
 /** Describe `fd` by this process's own kernel fd; the page clones it into the child's table. */
 function exportDescriptor(fd: number): FilesystemKernelFdToken {
-  const { client, wasi, pid } = guest();
+  const { client, wasi } = guest();
   const entry = wasi.descriptors.get(fd);
   if (!entry) throw new Error(`bad fd ${fd}`);
-  return createFilesystemDescriptorCodec(client).export(entry, pid) as FilesystemKernelFdToken;
+  return createFilesystemDescriptorCodec(client).export(
+    entry,
+    NO_PROCESS,
+  ) as FilesystemKernelFdToken;
 }
 
 function importDescriptor(token: FilesystemKernelFdToken): number {
-  const { client, wasi, pid } = guest();
-  const description = createFilesystemDescriptorCodec(client).import(token, pid);
+  const { client, wasi } = guest();
+  const description = createFilesystemDescriptorCodec(client).import(token, NO_PROCESS);
   return wasi.descriptors.add(description, { rightsBase: RIGHTS_ALL, rightsInheriting: 0n });
 }
 
@@ -193,7 +198,6 @@ function initialize(
   const interruptCell = new Int32Array(interrupt);
   const memory = new WebAssembly.Memory({ initial: 4 });
   const wasi = new Wasi({
-    pid: connection.contextKey,
     args: ["lock-worker"],
     env: {},
     fs: client,
@@ -222,7 +226,6 @@ function initialize(
     client,
     wasi,
     memory,
-    pid: connection.contextKey,
     fdFlock: guestFunction(lockInst, "fd_flock"),
     fdLock: guestFunction(lockInst, "fd_lock"),
     fdClose: guestFunction(closeInst, "fd_close"),

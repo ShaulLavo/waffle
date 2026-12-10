@@ -92,7 +92,7 @@ function ownerSpawnKernel(kernel: LocalKernel, localFs: ReturnType<typeof localP
         },
       };
     },
-    exitSpawned: (pid: number) => table.exitProcess(pid),
+    exitSpawned: (context: number) => table.exitProcess(context),
   };
 }
 

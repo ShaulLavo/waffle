@@ -146,7 +146,6 @@ function lockGuestModule() {
 function makeWasi(client: VfsRuntimeClient) {
   const memory = new WebAssembly.Memory({ initial: 4 });
   const wasi = new Wasi({
-    pid: client.connection.contextKey,
     args: ["lock-guest"],
     env: {},
     fs: client,
