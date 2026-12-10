@@ -197,17 +197,17 @@ describe.skipIf(!fixtures)("shared libc file modes, umask, identity and mkstemp"
 
   test("an open hook's ENOSYS is final: mkstemp fails and creates nothing", async () => {
     const module = await fixtureModule("posix-modes.wasm");
-    fs!.mkdirp("/no-profile");
+    fs!.mkdirp("/hook-enosys");
     const calls = { count: 0 };
     const result = runPreview1(
       fs!,
       module,
-      ["mkstemp-once", "/no-profile"],
+      ["mkstemp-once", "/hook-enosys"],
       constantRandom(2, calls),
       false,
     );
     expect(result).toEqual({ exit: 0, lines: ["mkstemp-once -1 ENOSYS once.XXXXXX"] });
-    expect(Array.from(fs!.readdir(fs!.preopen("/no-profile")), (entry) => entry.name)).toEqual([]);
+    expect(Array.from(fs!.readdir(fs!.preopen("/hook-enosys")), (entry) => entry.name)).toEqual([]);
   });
 
   test("mkstemp retries a name collision and leaves the existing file alone", async () => {

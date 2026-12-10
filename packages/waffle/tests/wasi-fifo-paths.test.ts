@@ -1,5 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import {
+  EACCES,
   EEXIST,
   EFBIG,
   EINVAL,
@@ -97,6 +98,8 @@ function guest() {
   }
   return {
     fs,
+    /** The descriptor the last successful open wrote. */
+    opened: () => new DataView(memory.buffer).getUint32(OUT, true),
     mkdir: (name: string) => call("path_create_directory", ROOT, PATH, put(name)),
     mkfifo: (name: string) => guestFunction(extension, "path_mkfifo")(ROOT, PATH, put(name), 0o644),
     symlink: (name: string) =>
@@ -286,6 +289,36 @@ test("path_truncate sets a regular file's size and refuses a directory or FIFO b
   expect(g.fs.readFile("/file")?.length).toBe(3);
 });
 
+test("path_truncate checks write permission before the size", () => {
+  const g = guest();
+  g.fs.writeFile("/readonly", "abc", 0o444);
+  expect(g.truncate("readonly", 0n)).toBe(EACCES);
+  expect(g.truncate("readonly", 1n << 62n)).toBe(EACCES);
+  expect(g.fs.readFile("/readonly")?.length).toBe(3);
+});
+
+test("path_truncate reaches a descriptor's inode through /dev/fd and /proc/self/fd", () => {
+  const g = guest();
+  g.fs.writeFile("/data", "hello");
+  expect(g.open("data", 0, RIGHT_FD_READ)).toBe(SUCCESS);
+  const file = g.opened();
+  expect(g.truncate(`dev/fd/${file}`, 3n)).toBe(SUCCESS);
+  expect(g.fs.readFile("/data")?.length).toBe(3);
+  expect(g.truncate(`proc/self/fd/${file}`, 1n)).toBe(SUCCESS);
+  expect(g.fs.readFile("/data")?.length).toBe(1);
+  expect(g.truncate(`dev/fd/${file}`, 1n << 63n)).toBe(EFBIG);
+  expect(g.truncate(`dev/fd/${file}/`, 0n)).toBe(ENOTDIR);
+  expect(g.open("dir", O_DIRECTORY, 0n)).toBe(SUCCESS);
+  expect(g.truncate(`dev/fd/${g.opened()}`, 0n)).toBe(EISDIR);
+  expect(g.truncate("dev/fd/99", 0n)).toBe(ENOENT);
+  expect(g.truncate("dev/null", 0n)).toBe(EINVAL);
+  // Write permission is the inode's, not the descriptor's access mode.
+  g.fs.writeFile("/readonly", "abc", 0o444);
+  expect(g.open("readonly", 0, RIGHT_FD_READ)).toBe(SUCCESS);
+  expect(g.truncate(`dev/fd/${g.opened()}`, 0n)).toBe(EACCES);
+  expect(g.fs.readFile("/readonly")?.length).toBe(3);
+});
+
 test("path_open_mode's write bit refuses a directory, and O_CREAT does too", () => {
   const g = guest();
   for (const name of ["dir", "dirlink", "dir/", "dirlink/"]) {
@@ -297,6 +330,13 @@ test("path_open_mode's write bit refuses a directory, and O_CREAT does too", () 
   expect(g.open("dir", O_CREAT)).toBe(EISDIR);
   expect(g.openMode("dir", 0)).toBe(SUCCESS);
   expect(g.openMode("file", O_WRITE)).toBe(SUCCESS);
+  // The same refusals through a descriptor's name.
+  expect(g.open("dir", O_DIRECTORY, 0n)).toBe(SUCCESS);
+  const dir = `dev/fd/${g.opened()}`;
+  expect(g.openMode(dir, O_WRITE)).toBe(EISDIR);
+  expect(g.openMode(dir, O_CREAT)).toBe(EISDIR);
+  expect(g.open(dir, O_CREAT)).toBe(EISDIR);
+  expect(g.open(dir, O_DIRECTORY, 0n)).toBe(SUCCESS);
   // Only path_open_mode carries the bit.
   expect(g.open("file", O_WRITE)).toBe(EINVAL);
   expect(g.cooperative("file", O_WRITE)).toBe(EINVAL);
