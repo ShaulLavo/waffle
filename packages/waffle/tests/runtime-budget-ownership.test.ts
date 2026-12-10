@@ -1009,9 +1009,19 @@ const handOuts = {
 } as const;
 
 /** Script prelude: a page ledger without finalization, a runtime, and an installed cat. */
-function commandRootScript(handOut: keyof typeof handOuts, body: string): string {
+/** How a command-root script builds its runtime; `prelude` runs before `createRuntime`. */
+interface HandOut {
+  readonly runtime: string;
+  readonly setup: string;
+  readonly install: string;
+  readonly program: string;
+  readonly prelude?: string;
+}
+
+function commandRootScript(handOut: keyof typeof handOuts | HandOut, body: string): string {
   const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
-  const { runtime, setup, install, program } = handOuts[handOut];
+  const config: HandOut = typeof handOut === "string" ? handOuts[handOut] : handOut;
+  const { runtime, setup, install, program } = config;
   return `
     import assert from "node:assert/strict";
     const {SharedMemoryLedger,declareSharedMemoryPlatform,bytes}=await import(${url("../memory/reservations.ts")});
@@ -1023,6 +1033,7 @@ function commandRootScript(handOut: keyof typeof handOuts, body: string): string
     const preview1Url=new URL(${url("../browser/preview1-worker.ts")});
     const ownerUrl=new URL(${url("../browser/process-owner-worker.ts")});
     const fsUrl=new URL(${url("../browser/fs-worker.ts")});
+    ${config.prelude ?? ""}
     const runtime=createRuntime({${runtime}sharedMemory:platform});
     const {defineProgramPackage,installPrograms}=await import(${url("../programs/index.ts")});
     const {wasiCat}=await import(${url("./fixtures/wasi-cat.ts")});
@@ -1316,21 +1327,32 @@ test("a command root's directory stays charged until the kernel drops its /proc 
 
 test("a /proc drop the kernel rejects keeps the directory charged until the kernel's stop is proven", () => {
   const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+  // The runtime's own kernel, run in this realm, answers each /proc drop as a lost kernel would.
+  const lostDrops: HandOut = {
+    prelude: `
+      const {runtimeKernelWorker}=await import(${url("../browser/shared-fs.ts")});
+      const {kernelWorkerClass}=await import(${url("./fixtures/runtime-kernel-worker.ts")});
+      let rejected=0;
+      class LostDrops extends kernelWorkerClass() {
+        postMessage(message){
+          if (message.type!=="setProcessDirectory"||message.directory) return super.postMessage(message);
+          rejected++;
+          this.deliver({id:message.id,ok:false,message:"filesystem kernel lost"});
+        }
+      }
+      const lostDropsKernel=runtimeKernelWorker(()=>new LostDrops());
+    `,
+    runtime: "workers:{fs:lostDropsKernel},",
+    setup: "",
+    install: "",
+    program: "",
+  };
   runScript(
     commandRootScript(
-      "none",
+      lostDrops,
       `
       const ledger=globalThis[Symbol.for("waffle.shared-memory.ledger")];
       const charged=(sab)=>Reflect.get(ledger,"holders").has(Reflect.get(ledger,"values").get(sab)?.id);
-      // A lost kernel rejects the drop, yet it may still map the buffer until its stop is proven.
-      const {VfsWorkerHostClient}=await import(${url("../vfs/worker/host-client.ts")});
-      const post=VfsWorkerHostClient.prototype.setProcessDirectory;
-      let rejected=0;
-      VfsWorkerHostClient.prototype.setProcessDirectory=function(root,directory){
-        if (directory) return post.call(this,root,directory);
-        rejected++;
-        return Promise.reject(new Error("filesystem kernel lost"));
-      };
       let directory;
       const retire=broker.retireCommandRoot;
       broker.retireCommandRoot=function(root){
@@ -1340,6 +1362,7 @@ test("a /proc drop the kernel rejects keeps the directory charged until the kern
       assert.equal((await runtime.run("/usr/bin/cat",["/hello"])).exit.code,0);
       await settled();
       assert.equal(rejected,1);
+      // The kernel may still map the buffer: only its proven stop returns the charge.
       assert.equal(charged(directory),true);
       await runtime.dispose();
       assert.equal(charged(directory),false);
