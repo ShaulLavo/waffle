@@ -20,11 +20,15 @@ export interface BuiltThreadImage {
   readonly stopped: Promise<void>;
 }
 
-/** How the page builds a thread image; `ProcessImages` supplies the production steps. */
+/**
+ * How the page builds a thread image. `ProcessImages` supplies the production steps through its
+ * one image launcher (`launchOwnedWorker` and the same Worker entry), never a second launch path.
+ */
 export interface ThreadImageSteps {
   /**
    * Attach the image's park lane, wait cells, sockets, filesystem sibling lane and owner request
-   * area, ticket the shared memory alias, and construct its Worker. Binds nothing.
+   * area, ticket the shared memory alias, and construct its Worker through the image launcher.
+   * Binds nothing.
    */
   build(payload: ThreadLaunchPayload): Promise<BuiltThreadImage>;
 }
