@@ -50,47 +50,6 @@ function isGlobalBinding(target: object): boolean {
   return false;
 }
 
-const nativeThen = Promise.prototype.then;
-const ignoreRejection = (): void => {};
-
-/**
- * Native `then` refuses a receiver without the promise slots before it reads anything. On a real
- * promise it adds one silent reaction, which marks that promise handled.
- */
-function isPromise(target: object): boolean {
-  try {
-    Reflect.apply(nativeThen, target, [undefined, ignoreRejection]);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/** The first engine-provided getter `owner` defines; it checks its receiver's internal slots. */
-function nativeGetter(owner: object): ((this: unknown) => unknown) | undefined {
-  for (const key of Reflect.ownKeys(owner)) {
-    const getter = Object.getOwnPropertyDescriptor(owner, key)?.get;
-    if (isNativeFunction(getter)) return getter;
-  }
-  return undefined;
-}
-
-/**
- * `target` was made by the engine or host: a native getter from its class accepts it as a
- * receiver, or, for a promise, native `then` does. An object that only inherits from a native
- * prototype, such as `Object.create(Promise.prototype)`, lacks the slots those check.
- */
-function isBranded(target: object): boolean {
-  for (let owner = Object.getPrototypeOf(target) as object | null; owner;) {
-    if (owner === Object.prototype || owner === Function.prototype) return false;
-    if (owner === Promise.prototype) return isPromise(target);
-    const getter = nativeGetter(owner);
-    if (getter) return readsWith(getter, target);
-    owner = Object.getPrototypeOf(owner) as object | null;
-  }
-  return false;
-}
-
 function readsWith(getter: (this: unknown) => unknown, receiver: object): boolean {
   try {
     Reflect.apply(getter, receiver, []);
@@ -100,17 +59,61 @@ function readsWith(getter: (this: unknown) => unknown, receiver: object): boolea
   }
 }
 
+/** Proves an object is a real instance of one engine or host class, without running test code. */
+type BrandCheck = (target: object) => boolean;
+
+/**
+ * The native getter `key` on an intrinsic `prototype`, captured when this module loads. It is
+ * kept only if it refuses an object that merely inherits that prototype, so it checks its
+ * receiver's internal slots rather than reading a property the receiver could supply.
+ */
+function slotCheck(prototype: object | undefined, key: string): BrandCheck | undefined {
+  if (!prototype) return undefined;
+  const descriptor = Object.getOwnPropertyDescriptor(prototype, key);
+  if (!descriptor || !Object.hasOwn(descriptor, "get")) return undefined;
+  const getter: unknown = descriptor.get;
+  if (!isNativeFunction(getter)) return undefined;
+  const check = (target: object) => readsWith(getter as (this: unknown) => unknown, target);
+  return check(Object.create(prototype) as object) ? undefined : check;
+}
+
+interface HostGlobals {
+  readonly Response?: { readonly prototype: object };
+  readonly GPUShaderModule?: { readonly prototype: object };
+  readonly process?: { readonly getBuiltinModule?: (id: string) => unknown };
+}
+
+const host = globalThis as HostGlobals;
+
+/**
+ * `node:util`'s promise test reads only the internal slot: no `then`, `constructor` or
+ * `Symbol.species` lookup, and no reaction on the promise. Browsers have no equivalent, so there
+ * promises are not accepted as instances.
+ */
+const util = host.process?.getBuiltinModule?.("node:util") as
+  | typeof import("node:util")
+  | undefined;
+
+/** Every engine or host class whose instances may be patched, each with its own brand check. */
+const brandChecks = [
+  slotCheck(WebAssembly.Memory.prototype, "buffer"),
+  slotCheck(host.Response?.prototype, "url"),
+  slotCheck(host.GPUShaderModule?.prototype, "label"),
+  util?.types.isPromise,
+].filter((check): check is BrandCheck => check !== undefined);
+
 /**
  * The property belongs to the engine or host, judged by where the target came from, not by its
  * shape: a member of a native prototype, an own native member of the global object or one of its
- * bindings (`Atomics.waitAsync`, `Promise.resolve`), or a native member that an object the engine
- * made inherits (`memory.buffer`, `promise.then`). Test-owned objects are rejected even when they
- * copy a native method, carry a native tag or inherit from a native prototype.
+ * bindings (`Atomics.waitAsync`, `Promise.resolve`), or a native member of a real instance of a
+ * class in `brandChecks` (`memory.buffer`, `response.url`, `promise.then` under Bun). The brand is
+ * proven before the key is looked up. Test-owned objects are rejected even when they copy a native
+ * method, carry a native tag or getter, or inherit from a native prototype.
  */
 function isHostProperty(target: object, key: PropertyKey): boolean {
   if (isNativePrototype(target)) return true;
   if (Object.hasOwn(target, key) && isGlobalBinding(target)) return resolvesToNative(target, key);
-  return resolvesToNative(target, key) && isBranded(target);
+  return brandChecks.some((isInstance) => isInstance(target)) && resolvesToNative(target, key);
 }
 
 /**

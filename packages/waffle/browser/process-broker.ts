@@ -136,6 +136,16 @@ const hostPumpClock: BrokerPumpClock = { set: setTimeout, clear: clearTimeout };
 const constructionStrategies = new WeakMap<BrowserProcessBrokerOptions, BrokerStrategies>();
 
 /**
+ * Removes the handoff before the constructor builds anything, so a broker built while a strategy
+ * runs, even from the same options, gets the host's behaviour.
+ */
+function takeStrategies(options: BrowserProcessBrokerOptions): BrokerStrategies | undefined {
+  const strategies = constructionStrategies.get(options);
+  constructionStrategies.delete(options);
+  return strategies;
+}
+
+/**
  * Builds a broker with test strategies in place of the host's pump clock, process collection or
  * process-owner exit proof. The package does not export it: `adapter/host` re-exports only the
  * class, whose constructor takes the options alone and always uses the host's behaviour.
@@ -148,6 +158,7 @@ export function createBrokerWith(
   try {
     return new BrowserProcessBroker(options);
   } finally {
+    // A backstop: the constructor takes the entry first, unless something throws before it runs.
     constructionStrategies.delete(options);
   }
 }
@@ -187,7 +198,7 @@ export class BrowserProcessBroker {
   private readonly transport: WorkerProcessBroker;
   private readonly owners: OwnerRoots;
   constructor(private readonly options: BrowserProcessBrokerOptions) {
-    const strategies = constructionStrategies.get(options);
+    const strategies = takeStrategies(options);
     this.pumpClock = strategies?.pumpClock ?? hostPumpClock;
     // The host's collection is the method itself, called with the broker as its receiver.
     this.collectRuntimeProcess =

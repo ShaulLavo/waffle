@@ -27,6 +27,49 @@ test("test-owned objects are rejected whatever their shape", () => {
   expect(tagged.waitAsync).toBe(Atomics.waitAsync);
 });
 
+test("a borrowed native getter is no brand, and a test-owned getter never runs", () => {
+  const rejects = (target: object) => {
+    expect(() => replaceNativeProperty(target, "waitAsync", { value: () => {} })).toThrow(
+      TypeError,
+    );
+    expect(Object.hasOwn(target, "waitAsync")).toBe(false);
+  };
+  // The typed-array tag getter returns undefined for any receiver instead of throwing.
+  const typedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype) as object;
+  const tag = Object.getOwnPropertyDescriptor(typedArrayPrototype, Symbol.toStringTag)!;
+  rejects(
+    Object.create(Object.defineProperty({ waitAsync: Atomics.waitAsync }, Symbol.toStringTag, tag)),
+  );
+  // A bound function's source reads as native code.
+  let getterRuns = 0;
+  const brand = Symbol("brand");
+  const counted = function () {
+    getterRuns++;
+    return true;
+  }.bind(undefined);
+  rejects(
+    Object.create(Object.defineProperty({ waitAsync: Atomics.waitAsync }, brand, { get: counted })),
+  );
+  expect(getterRuns).toBe(0);
+});
+
+test("a promise is recognised without subscribing to it", () => {
+  // Native then, catch and finally each read the instance's species before adding a reaction.
+  let speciesReads = 0;
+  class Watched<T> extends Promise<T> {
+    static override get [Symbol.species](): PromiseConstructor {
+      speciesReads++;
+      return Promise;
+    }
+  }
+  const watched = new Watched<number>((resolve) => resolve(1));
+  const restore = replaceNativeProperty(watched, "then", { value: () => "replaced" });
+  expect(Object.hasOwn(watched, "then")).toBe(true);
+  restore();
+  expect(Object.hasOwn(watched, "then")).toBe(false);
+  expect(speciesReads).toBe(0);
+});
+
 test("native statics, prototypes and engine-made instances are accepted", () => {
   const resolve = Promise.resolve;
   const restoreResolve = replaceNativeProperty(Promise, "resolve", { value: () => "replaced" });
@@ -71,6 +114,8 @@ test("install and restore ignore inherited descriptor fields", () => {
     });
     installed = Object.getOwnPropertyDescriptor(Promise.prototype, "then")?.value;
     restoreThen();
+    // An instance's brand check reads no descriptor field the poison could supply.
+    replaceNativeProperty(new WebAssembly.Memory({ initial: 1 }), "buffer", { get: () => null })();
   } finally {
     restoreGet();
   }
