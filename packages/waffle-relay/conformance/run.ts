@@ -2,16 +2,20 @@
 // fresh scratch root, waits for it to exit, then kills the whole group and removes the root,
 // whatever the command did. Teardown after an anomaly is this wrapper's job, not the harness's:
 // the harness exits at once (support/rows.ts `fatal`), and the servers under test, targets and
-// helpers it started die with the group. See README.md, "Threat model and non-goals".
+// helpers it started die with the group. Containers the command started belong to the Docker
+// daemon, so the wrapper then removes those labelled with the command's owner label. See README.md,
+// "Threat model and non-goals".
 //
 //   bun conformance/run.ts -- <command> [args...]
 //
-// Exits with the command's code; a command that died from a signal is a failure.
+// Exits with the command's code; a command that died from a signal, or that left a container the
+// wrapper could not remove, is a failure.
 import { relayServerBinary } from "../scripts/build-server.ts";
 import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { scratchRoot } from "./launcher.ts";
+import { removeOwned } from "./support/docker-labels.ts";
 
 // Bun may or may not keep the `--` in argv; the command is whatever follows it.
 const rest = process.argv.slice(2);
@@ -52,4 +56,10 @@ const status = await new Promise<{ code: number | null; signal: string | null }>
 signalGroup("SIGKILL");
 rmSync(root, { recursive: true, force: true });
 if (status.signal) process.stderr.write(`conformance command ended by ${status.signal}\n`);
-process.exit(status.signal || status.code === null ? 1 : status.code);
+// Containers belong to the daemon, not the group: remove the ones labelled with the command's own
+// owner label (launchers/native.ts), however it ended. Bun runs no exit handler when a test run
+// ends on its own or by a signal.
+const left = group ? removeOwned(group) : [];
+if (left.length) process.stderr.write(`containers not removed: ${left.join(" ")}\n`);
+const failed = Boolean(status.signal) || status.code === null || left.length > 0;
+process.exit(failed ? 1 : status.code!);

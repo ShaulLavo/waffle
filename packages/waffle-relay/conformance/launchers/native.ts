@@ -6,8 +6,11 @@
 // the daemon and hold the CLI open) and never to a cached host PID; before the container exists a
 // signal fails, so the stop kills the CLI at once instead of waiting for it. The row's stop removes
 // the container and fails unless the daemon confirms the removal. Every container carries this
-// process's run and owner labels (support/docker-labels.ts): at exit the process removes whatever
-// still has its run label, including a container the daemon created after its row gave up on it.
+// process's run and owner labels (support/docker-labels.ts), so a container the daemon created
+// after its row gave up on it is still removed: by conformance/run.ts, which removes the command's
+// owner label once it exits however it ended, and by this process's exit sweep of its run label,
+// which Bun runs only on an explicit process.exit (the harness's fatal path) and covers runs
+// outside the wrapper that end that way.
 import { spawnSync } from "node:child_process";
 import { constants } from "node:os";
 import { randomBytes } from "node:crypto";
@@ -83,7 +86,7 @@ export interface ImageLauncher extends Launcher {
   readonly label: string;
   /**
    * Removes every container carrying this launcher's label, including one the daemon created
-   * after its row had already given up on it. Returns the IDs it removed. Runs at process exit.
+   * after its row had already given up on it. Returns the IDs it removed. Runs on process.exit.
    */
   sweep(): string[];
 }
@@ -97,6 +100,8 @@ export interface ImageLauncherOptions {
 
 /** The daemon's answers to a signal or a removal for a container that is gone or stopped. */
 const GONE = /No such container/i;
+/** A whole container ID as `docker run --cidfile` writes it. */
+const CONTAINER_ID = /^[0-9a-f]{64}$/;
 const STOPPED = /is not running/i;
 
 export function imageLauncher(image: string, options: ImageLauncherOptions = {}): ImageLauncher {
@@ -120,6 +125,7 @@ export function imageLauncher(image: string, options: ImageLauncherOptions = {})
     plan(config, scratch) {
       // A run that ends before a row's teardown finishes (the harness's fatal path), or a container
       // the daemon created after its launch was abandoned, is removed on exit by this run's label.
+      // Bun runs exit handlers only on process.exit; conformance/run.ts covers every other end.
       if (!sweepsAtExit) process.once("exit", () => attempt(sweep));
       sweepsAtExit = true;
       const file = join(scratch, "relay.json");
@@ -127,9 +133,11 @@ export function imageLauncher(image: string, options: ImageLauncherOptions = {})
       const name = `${prefix}${randomBytes(6).toString("hex")}`;
       const cidfile = join(scratch, "container-id");
       const user = `${process.getuid!()}:${process.getgid!()}`;
-      // `docker run` writes the daemon's ID for the container once it has created it.
-      const created = () => existsSync(cidfile);
-      const container = () => (created() ? readFileSync(cidfile, "utf8").trim() : name);
+      // `docker run` creates the cidfile empty when it starts and writes the daemon's ID for the
+      // container once the daemon has created it. Until a whole ID is there, the name stands in.
+      const id = () => (existsSync(cidfile) ? readFileSync(cidfile, "utf8").trim() : "");
+      const created = () => CONTAINER_ID.test(id());
+      const container = () => (created() ? id() : name);
       return {
         command: cli,
         args: [
