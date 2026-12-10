@@ -25,6 +25,7 @@ import {
 } from "../proc/owner/request-codec.js";
 import type { OwnerPageMessage } from "../proc/owner/service.js";
 import { deliverOwnerGroupTargets } from "../proc/owner/signals.js";
+import { checkedRequest } from "../proc/owner/spawn-validate.js";
 import { ExecutableRegistry } from "../proc/registry.js";
 import {
   SIGNAL_PENDING,
@@ -811,6 +812,17 @@ describe("owner request codec for process groups and sessions", () => {
     resources: [],
     launchData: false,
     ...overrides,
+  });
+
+  test("the owner enables launch data only for the literal true", () => {
+    for (const [launchData, expected] of [
+      [true, true],
+      [false, false],
+      [1, false],
+      ["true", false],
+    ] as const) {
+      expect(checkedRequest({ ...baseBody(), launchData }).launchData).toBe(expected);
+    }
   });
 
   test("round-trips pgroup and setsid on SPAWN frames and rejects malformed values", () => {

@@ -1030,8 +1030,9 @@ export class PublicRootedHandle implements RootedFilesystem {
     options: TreePublishOptions<D>,
   ): Promise<Publication<D>> {
     assertValidOperationId(options.operation);
-    // oxlint-disable-next-line typescript/no-unnecessary-boolean-literal-compare -- Validates untyped runtime input: only the literal `true` passes, not any truthy value.
-    if (options.exclusive !== true) {
+    // Untyped runtime input: only the literal `true` requests an exclusive publication.
+    const exclusive: unknown = options.exclusive;
+    if (exclusive !== true) {
       throw new VfsErrnoError(Errno.EINVAL, "publishTree requires exclusive: true");
     }
     assertDurabilitySupported(this.internals.driver, options.durability);
