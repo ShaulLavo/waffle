@@ -1,7 +1,7 @@
 import type { RetainedDirRef } from "../engine-helpers.js";
 import { Errno, VfsErrnoError } from "../errno.js";
 import { ForkExitMode } from "../kernel/fork-exit-mode.js";
-import type { KernelProcessTable } from "../kernel/process-table.js";
+import type { FsContextTable } from "../kernel/process-table.js";
 import type { AuthorityRequest } from "../transport/authority-lane.js";
 import type { VfsKernelDispatcher } from "../transport/kernel-dispatcher.js";
 import type { LaneSupervisor } from "../transport/supervisor.js";
@@ -36,7 +36,7 @@ interface PendingCwdTx {
 interface SpawnKernel {
   readonly supervisor: LaneSupervisor;
   readonly dispatcher: VfsKernelDispatcher;
-  readonly processTable: KernelProcessTable;
+  readonly processTable: FsContextTable;
 }
 
 /**

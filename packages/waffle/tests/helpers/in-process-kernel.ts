@@ -1,5 +1,5 @@
 import { VfsEngine } from "../../vfs/engine.js";
-import { KernelProcessTable } from "../../vfs/kernel/index.js";
+import { FsContextTable } from "../../vfs/kernel/index.js";
 import { TmpfsBudget, TmpfsDriver } from "../../vfs/tmpfs.js";
 import { LaneSupervisor, VfsGuestClient, VfsKernelDispatcher } from "../../vfs/transport/index.js";
 import type { CallerContext } from "../../vfs/types.js";
@@ -13,7 +13,7 @@ export async function inProcessKernel(caller: CallerContext, cleanups: (() => un
     type: "tmpfs",
     driver: new TmpfsDriver({ budget, rootMode: 0o777, uid: 0, gid: 0 }),
   });
-  const processTable = new KernelProcessTable(engine);
+  const processTable = new FsContextTable(engine);
   const supervisor = new LaneSupervisor({ ownerEpoch: 1 });
   const dispatcher = new VfsKernelDispatcher(engine, supervisor, { processTable });
   const lanes: VfsGuestClient[] = [];
