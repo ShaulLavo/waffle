@@ -490,8 +490,11 @@ export interface DescriptorControl {
     cloexec: boolean,
     targetFd?: number,
   ): KernelBinding | number;
-  /** Whether kernel slot `fd` is open, read without a kernel call. */
-  slotOccupied(fd: number): boolean;
+  /**
+   * Whether kernel slot `fd` is open, read without a kernel call; `undefined` when the lane cannot
+   * read its slot table yet (the kernel has not admitted it) and only a kernel call can tell.
+   */
+  slotOccupied(fd: number): boolean | undefined;
   /**
    * Describe kernel slot `fd` and bind it to a fresh owned `FileHandle`, for a descriptor this
    * table never bound. Negative = -WASI errno.

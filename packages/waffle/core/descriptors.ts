@@ -453,13 +453,14 @@ export class DescriptorTable {
   /** Whether `fd` is taken: bound here, reserved, or a kernel slot this table has not adopted. */
   occupied(fd: number): boolean {
     if (mapHas(this.entries, fd) || mapHas(this.#reserved, fd)) return true;
-    return this.#unboundSlotAt(fd);
+    return this.#unboundSlotAt(fd) === true;
   }
   /**
    * Whether the kernel holds a guest-numbered slot at `fd` this table may adopt or close: never a
-   * reserved number or the runtime band, which belong to the runtime.
+   * reserved number or the runtime band, which belong to the runtime. `undefined` when the lane
+   * cannot read its slot table yet (the kernel has not admitted it): a kernel call must decide.
    */
-  #unboundSlotAt(fd: number): boolean {
+  #unboundSlotAt(fd: number): boolean | undefined {
     const control = this.#control;
     if (!control || mapHas(this.#reserved, fd) || isRuntimeFd(fd)) return false;
     return control.slotOccupied(fd);
@@ -686,7 +687,7 @@ export class DescriptorTable {
    */
   #adopt(fd: number): Binding | undefined {
     const control = this.#control;
-    if (!control || !this.#unboundSlotAt(fd)) return undefined;
+    if (!control || this.#unboundSlotAt(fd) === false) return undefined;
     const slot = control.adoptSlot(fd);
     if (typeof slot === "number") return undefined;
     const grant = slot.binding.grant;
@@ -1192,7 +1193,7 @@ export class DescriptorTable {
   /** Whether the kernel holds a slot at `fd` other than `binding`'s own. */
   #kernelSlotTaken(fd: number, binding: Binding): boolean {
     const control = this.#control;
-    if (!control?.slotOccupied(fd)) return false;
+    if (control?.slotOccupied(fd) !== true) return false;
     const handle = bindingHandle(binding);
     return handle === undefined || control.inspectHandle(handle)?.kernelFd !== fd;
   }
@@ -1560,7 +1561,7 @@ export class DescriptorTable {
   /** Close the kernel slot at `fd` that no binding here holds. */
   #closeUnbound(fd: number): boolean {
     const control = this.#control;
-    if (!control || this.#forkStack.length > 0 || !this.#unboundSlotAt(fd)) return false;
+    if (!control || this.#forkStack.length > 0 || this.#unboundSlotAt(fd) === false) return false;
     return control.closeSlot(fd);
   }
   #closeEntry(entry: Binding): void {

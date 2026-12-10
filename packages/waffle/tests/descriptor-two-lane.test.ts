@@ -340,6 +340,36 @@ function countDescribes(lane: Lane): { readonly count: number } {
   return counter;
 }
 
+/**
+ * Make lane `lane`'s lock-free slot reads answer as they do before the kernel admits the lane: with
+ * nothing, so only a kernel call can tell whether a slot is open. Returns the restore.
+ */
+function beforeAdmission(lane: Lane): () => void {
+  const client = lane.fs.client;
+  const read = client.readSlotStatus;
+  client.readSlotStatus = () => undefined;
+  return () => {
+    client.readSlotStatus = read;
+  };
+}
+
+test("a lane the kernel has not admitted yet adopts, opens through and closes A's descriptors", () => {
+  withSiblingLanes((a, b) => {
+    const fileA = a.pathOpen(3, "file", RIGHT_FD_READ | RIGHT_FD_FILESTAT_GET, 0n);
+    if (typeof fileA === "number") throw new Error(`open failed: ${fileA}`);
+    const restore = beforeAdmission(b);
+    try {
+      expect(b.wasi.descriptors.get(3)?.preopen).toBe("/");
+      const opened = b.pathOpen(3, "file", RIGHT_FD_READ, 0n);
+      expect(typeof opened).toBe("object");
+      expect(b.call("fd_close", fileA.fd)).toBe(0);
+    } finally {
+      restore();
+    }
+    expect(a.fdstat(fileA.fd).errno).toBe(8);
+  });
+});
+
 test("B binds a dup and a path_open at the slot's real generation, with no describe call", () => {
   withSiblingLanes((_a, b) => {
     // B's first use of the root preopen adopts it: one describe, before the count starts.
