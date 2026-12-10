@@ -131,7 +131,7 @@ test("Gate 1: pre-import SharedArrayBuffer interceptor proves zero owner SABs ac
     const parentSlotTable = new RealSAB(slotTableByteLength(32));
     const ch = new MessageChannel();
     const admitted = supervisor.registerExternalLane(10, parentSab);
-    dispatcher.attachLane(admitted.view, ch.port1, { caller: { pid: 1, uid: 0, gid: 0, umask: 0o022 }, slotTable: parentSlotTable });
+    dispatcher.attachLane(admitted.view, ch.port1, { caller: { contextKey: 1, uid: 0, gid: 0, umask: 0o022 }, slotTable: parentSlotTable });
     const authSab = new RealSAB(LANE_TOTAL_BYTES);
     Atomics.store(new Int32Array(authSab), WORD_OWNER_EPOCH, 1);
     await spawns.handle({ id: 0, type: "attachAuthorityLane", laneId: 11, sab: authSab }, 0);
@@ -159,8 +159,8 @@ test("Gate 1: pre-import SharedArrayBuffer interceptor proves zero owner SABs ac
         vfsAllocator, ttyTable, ttys, jobControl: createLogicalStopStore(),
       },
       handle: { directory: root.directory, slot: root.slot, pid: root.pid },
-      generation: 1, vfsPid: 1, vfsLaneId: 10,
-      caller: { pid: 1, uid: 0, gid: 0, umask: 0o022 },
+      generation: 1, contextKey: 1, vfsLaneId: 10,
+      caller: { contextKey: 1, uid: 0, gid: 0, umask: 0o022 },
       lane: new OwnerLaneView(area),
       retired: false,
     };
@@ -323,13 +323,13 @@ test("Gate 2: 31-bit authority-lane incarnation wrap (0x7fffffff -> 1) works acr
   for (const mode of ["exit", "cancel"] as const) {
     const kenv = await createS2a2KernelEnv();
     try {
-      const parent = kenv.attachGuest({ pid: 1, uid: 0, gid: 0, umask: 0o022 });
+      const parent = kenv.attachGuest({ contextKey: 1, uid: 0, gid: 0, umask: 0o022 });
       const auth = await kenv.attachAuthority();
       // Fast-forward authority-lane incarnation to AUTHORITY_INCARNATION_MAX - 1 so ENTER uses 0x7fffffff and EXIT wraps to 1.
       const seqRef = auth.kernel as unknown as { incarnation: number };
       seqRef.incarnation = AUTHORITY_INCARNATION_MAX - 1;
 
-      const env = makeS2a2OwnerEnv({ vfsPid: 1, vfsLaneId: parent.laneId });
+      const env = makeS2a2OwnerEnv({ contextKey: 1, vfsLaneId: parent.laneId });
       const launched: OwnerLaunchPayload[] = [];
       const host = {
         kernel: auth.kernel,
@@ -366,10 +366,10 @@ test("Gate 2: 31-bit authority-lane incarnation wrap (0x7fffffff -> 1) works acr
 test("Gate 2: multiple sequential forks with child fd mutations, parent re-hydration, (fd, slotGen) flush, and pre-entry rollback", async () => {
   const kenv = await createS2a2KernelEnv();
   try {
-    const caller = { pid: 1, uid: 0, gid: 0, umask: 0o022 };
+    const caller = { contextKey: 1, uid: 0, gid: 0, umask: 0o022 };
     const parent = kenv.attachGuest(caller);
     const auth = await kenv.attachAuthority();
-    const env = makeS2a2OwnerEnv({ vfsPid: 1, vfsLaneId: parent.laneId });
+    const env = makeS2a2OwnerEnv({ contextKey: 1, vfsLaneId: parent.laneId });
     const launched: OwnerLaunchPayload[] = [];
     const host = {
       kernel: auth.kernel,
@@ -492,9 +492,9 @@ test("Gate 2: commandTransferFailed blocks FORK_EXEC (-ESRCH) while allowing FOR
 test("Gate 2: ProcessOwnerService retire(key) settles active fork reservation and child context before posting image-settled", async () => {
   const kenv = await createS2a2KernelEnv();
   try {
-    const parent = kenv.attachGuest({ pid: 1, uid: 0, gid: 0, umask: 0o022 });
+    const parent = kenv.attachGuest({ contextKey: 1, uid: 0, gid: 0, umask: 0o022 });
     const auth = await kenv.attachAuthority();
-    const env = makeS2a2OwnerEnv({ vfsPid: 1, vfsLaneId: parent.laneId });
+    const env = makeS2a2OwnerEnv({ contextKey: 1, vfsLaneId: parent.laneId });
     const { service, messages } = mountS2a2OwnerService(env, {
       kernel: auth,
       vfsLaneId: parent.laneId,
@@ -642,9 +642,9 @@ test("Gate 2 (P2 #5): idle lane refuses ordinary publish at 0x7fffffff, and chil
 async function runRejectedForkExitChildCase(mode: "exec-commit" | "retire-image"): Promise<void> {
   const kenv = await createS2a2KernelEnv();
   try {
-    const parent = kenv.attachGuest({ pid: 1, uid: 0, gid: 0, umask: 0o022 });
+    const parent = kenv.attachGuest({ contextKey: 1, uid: 0, gid: 0, umask: 0o022 });
     const auth = await kenv.attachAuthority();
-    const env = makeS2a2OwnerEnv({ vfsPid: 1, vfsLaneId: parent.laneId });
+    const env = makeS2a2OwnerEnv({ contextKey: 1, vfsLaneId: parent.laneId });
     const { service, messages } = mountS2a2OwnerService(env, {
       kernel: auth,
       vfsLaneId: parent.laneId,

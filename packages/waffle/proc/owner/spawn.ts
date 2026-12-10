@@ -104,7 +104,7 @@ export interface OwnerRoot {
   readonly ttys: TtyController;
   /** Owner-local job-control state (logical stop records, execution members, orphan edge set). */
   readonly jobControl: LogicalStopStore;
-  /** The filesystem's shared lane and pid counter; the owner issues each child's VFS pid. */
+  /** The filesystem's shared lane and context counter; the owner draws each child's context key. */
   readonly vfsAllocator: SharedArrayBuffer;
   /** The root's machine ID, which `/etc/machine-id` serves (core/synthetic-files.ts). */
   readonly machineId?: string;
@@ -144,7 +144,7 @@ export interface OwnerImage {
   readonly root: OwnerRoot;
   readonly handle: DirectoryHandle;
   readonly generation: number;
-  readonly vfsPid: number;
+  readonly contextKey: number;
   /** The parent image's authenticated VFS guest lane id, used by `FORK_ENTER_CHILD`. */
   readonly vfsLaneId?: number;
   readonly caller: CallerContext;
@@ -182,10 +182,10 @@ export interface OwnerSpawnLaunchPayload {
   /** Whether the request's launch attachment is on the image's attachment port. */
   readonly attachment: boolean;
   readonly request: SpawnRequest;
-  readonly vfsPid: number;
+  readonly contextKey: number;
   /** Whether SPAWN_FDS created the child's kernel record, so the page adopts it. */
   readonly cloned: boolean;
-  readonly parentVfsPid: number;
+  readonly parentContextKey: number;
   readonly parentCaller: CallerContext;
   readonly stamp: DirectoryStampUnit;
   /** Optional Phase 1 fork child context key to retire idempotently at page receipt. */
@@ -244,7 +244,7 @@ export interface PreparedSpawn {
   readonly cwd: string;
   readonly cgroup: string | undefined;
   readonly hostPrograms: CommandPrograms | undefined;
-  readonly vfsPid: number;
+  readonly contextKey: number;
   readonly bindings: OwnerWireBinding[];
   readonly resources: readonly ExactStageResource[];
   /** Child-side ring reservations this spawn holds until the page owns the child. */
@@ -429,9 +429,9 @@ export async function serveSpawn(
     attachment: prepared.needsAttachment,
     transport: committed.transport,
     request: publishedRequest,
-    vfsPid: prepared.vfsPid,
+    contextKey: prepared.contextKey,
     cloned: cloned !== undefined || staged !== undefined,
-    parentVfsPid: image.vfsPid,
+    parentContextKey: image.contextKey,
     parentCaller: image.caller,
     stamp: committed.stamp,
     ...(cwdStaged ? { cwdStaged: true } : {}),
@@ -491,8 +491,8 @@ function stageKernelContext(
   return kernel.stageContext({
     ...(forkChild
       ? { parentContextKey: forkChild.childContextKey }
-      : { parentContext: image.vfsPid }),
-    childContext: prepared.vfsPid,
+      : { parentContext: image.contextKey }),
+    childContext: prepared.contextKey,
     ...(forkChild ? {} : { task: spawnTask(image, prepared) }),
     sameTask: forkChild !== undefined,
     dropCloexec: true,
@@ -514,8 +514,8 @@ function cloneKernelFds(
 ): Promise<number[]> {
   if (!kernel) throw fail(ProcessErrno.BADF, "runtime has no filesystem kernel");
   return kernel.spawnFds(
-    image.vfsPid,
-    prepared.vfsPid,
+    image.contextKey,
+    prepared.contextKey,
     prepared.kernelFds,
     spawnTask(image, prepared),
     prepared.kernelIncarnations,
@@ -597,11 +597,13 @@ async function unwindKernelContext(
   host: OwnerSpawnHost,
 ): Promise<void> {
   if (!sameTask) {
-    await host.kernel!.exitProcess(prepared.vfsPid).catch((error) => host.report(error));
+    await host.kernel!.exitProcess(prepared.contextKey).catch((error) => host.report(error));
     return;
   }
   const target =
-    stagedContextKey !== undefined ? { contextKey: stagedContextKey } : { pid: prepared.vfsPid };
+    stagedContextKey !== undefined
+      ? { contextKey: stagedContextKey }
+      : { context: prepared.contextKey };
   await host.kernel!.retireContext(target).catch((error) => host.report(error));
 }
 
@@ -717,7 +719,11 @@ export function prepareSpawnResources(
     throw error;
   }
   // The child's filesystem context key, never a pid: staging binds the task `pid` to it.
-  const vfsPid = Atomics.add(new Int32Array(root.vfsAllocator), IdentityCounter.NEXT_CONTEXT, 1);
+  const contextKey = Atomics.add(
+    new Int32Array(root.vfsAllocator),
+    IdentityCounter.NEXT_CONTEXT,
+    1,
+  );
   return {
     pipes: root.pipes,
     ttys: root.ttys,
@@ -729,7 +735,7 @@ export function prepareSpawnResources(
     cwd,
     cgroup,
     hostPrograms,
-    vfsPid,
+    contextKey,
     bindings: request.bindings,
     ...retained,
     needsAttachment: requestNeedsAttachment(request),
@@ -1222,7 +1228,7 @@ export function resolveStagedCwd(
 ): { readonly effectiveCwd: string; readonly publishedRequest: SpawnRequest } {
   const unresolvedCwd = cwdStaged && staged !== undefined && staged.stagedCwd === undefined;
   const cwdContext =
-    cwdStaged && staged !== undefined ? ({ pid: prepared.vfsPid } as const) : undefined;
+    cwdStaged && staged !== undefined ? ({ context: prepared.contextKey } as const) : undefined;
   const effectiveCwd =
     cwdStaged && staged?.stagedCwd !== undefined
       ? checkedProcessCwd(staged.stagedCwd)

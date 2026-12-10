@@ -13,6 +13,8 @@ import {
 export const UDP_PATH = "/v1/udp";
 /** The largest UDP payload: an IPv6 datagram's 65,535-byte length less its 8-byte header. */
 export const MAX_PAYLOAD_BYTES = 65527;
+/** IPv4's 65,535-byte total length also counts its 20-byte header, leaving 65,507 bytes. */
+export const MAX_IPV4_PAYLOAD_BYTES = 65507;
 /** The longest candidate name: one hostname without its trailing dot. */
 export const MAX_NAME_BYTES = 253;
 const V4_BYTES = 4;
@@ -37,6 +39,11 @@ const ADDRESS_BYTES = new Map<number, number>([
   [UdpFamily.V4, V4_BYTES],
   [UdpFamily.V6, V6_BYTES],
 ]);
+
+/** The largest payload a datagram to or from an address of `length` bytes can carry. */
+function maxPayload(length: number): number {
+  return length === V4_BYTES ? MAX_IPV4_PAYLOAD_BYTES : MAX_PAYLOAD_BYTES;
+}
 
 /** Where one outbound datagram goes: a numeric peer, with up to two names that may admit it. */
 export interface UdpTarget {
@@ -71,8 +78,8 @@ export function parseUdpReply(text: string): void {
 /**
  * One outbound frame on an association of `family`. The target is canonicalized as a TCP open
  * target is (an IPv4-mapped address becomes IPv4). A host that is not an IP literal, an IPv6 peer
- * on an IPv4 association, a bad name or an oversize payload is refused with `EACCES`, as the relay
- * would.
+ * on an IPv4 association, a bad name or a payload over the peer family's UDP maximum (65,507 bytes
+ * to IPv4, 65,527 to IPv6) is refused with `EACCES`, as the relay would.
  */
 export function encodeDatagram(
   family: UdpFamily,
@@ -80,9 +87,9 @@ export function encodeDatagram(
   payload: Uint8Array,
 ): Uint8Array<ArrayBuffer> {
   const canonical = checkedTarget(target);
-  if (payload.byteLength > MAX_PAYLOAD_BYTES) throw new RelayConnectError("EACCES");
   const address = addressBytes(canonical.host);
   if (family === UdpFamily.V4 && address.length !== V4_BYTES) throw new RelayConnectError("EACCES");
+  if (payload.byteLength > maxPayload(address.length)) throw new RelayConnectError("EACCES");
   const names = (canonical.names ?? []).map((name) => new TextEncoder().encode(name));
   const header = 1 + 2 + 1 + address.length + 1 + names.reduce((sum, n) => sum + 1 + n.length, 0);
   const frame = new Uint8Array(header + payload.byteLength);
@@ -116,7 +123,10 @@ function checkedTarget(target: UdpTarget): UdpTarget {
   return canonical;
 }
 
-/** One inbound frame: its source and payload (a view of `frame`), or a protocol failure. */
+/**
+ * One inbound frame: its source and payload (a view of `frame`), or a protocol failure, such as a
+ * payload over its source family's UDP maximum.
+ */
 export function parseInbound(frame: Uint8Array): {
   from: UdpPeer;
   payload: Uint8Array;
@@ -132,7 +142,7 @@ export function parseInbound(frame: Uint8Array): {
     throw new TcpFailure("protocol");
   const raw = frame.subarray(4, header);
   const payload = frame.subarray(header);
-  if (payload.byteLength > MAX_PAYLOAD_BYTES) throw new TcpFailure("protocol");
+  if (payload.byteLength > maxPayload(length)) throw new TcpFailure("protocol");
   const from: UdpPeer =
     length === V4_BYTES
       ? { address: Array.from(raw).join("."), port, family: "IPv4" }

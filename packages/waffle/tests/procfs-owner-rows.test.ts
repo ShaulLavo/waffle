@@ -55,8 +55,10 @@ test("/proc and the process owner agree on a child after its parent exits", asyn
   expect(owner).toBeDefined();
   expect(await procStatus(observer, owner!.pid)).toEqual(owner!);
   // The context key is not a pid: no /proc entry answers to it.
-  expect(child.identity.pid).not.toBe(owner!.pid);
-  await expect(observer.lane.readFile(`/proc/${child.identity.pid}/status`)).rejects.toThrow();
+  expect(child.identity.contextKey).not.toBe(owner!.pid);
+  await expect(
+    observer.lane.readFile(`/proc/${child.identity.contextKey}/status`),
+  ).rejects.toThrow();
 });
 
 test("/proc/self names the caller's owner task, and an embedder identity has none", async () => {
@@ -78,7 +80,7 @@ test("/proc/self names the caller's owner task, and an embedder identity has non
   try {
     expect(await embedder.readdir("/")).toBeDefined();
     await expect(embedder.readlink("/proc/self")).rejects.toMatchObject({ errno: Errno.ENOENT });
-    expect(await procPids(embedder)).not.toContain(String(connection.pid));
+    expect(await procPids(embedder)).not.toContain(String(connection.contextKey));
   } finally {
     embedder.close();
   }

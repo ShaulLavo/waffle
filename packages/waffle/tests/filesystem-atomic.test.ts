@@ -93,9 +93,9 @@ async function kernelFixture(tmpfsBytes = 64 * 1024 * 1024) {
     return { ...identity, port: channel.port2 };
   };
 
-  /** An async lane on this thread for a process `pid`. */
-  const lane = (pid: number): VfsGuestClient => {
-    const caller: CallerContext = { pid, uid: 0, gid: 0, umask: 0o022 };
+  /** An async lane on this thread for context `context`. */
+  const lane = (context: number): VfsGuestClient => {
+    const caller: CallerContext = { contextKey: context, uid: 0, gid: 0, umask: 0o022 };
     // One allocator names every lane, so a guest connection never reuses a lane id.
     const identity = allocateVfsIdentity({ allocator, ownerEpoch: 1, rootRevocation });
     const admitted = supervisor.registerExternalLane(identity.laneId, identity.sab);

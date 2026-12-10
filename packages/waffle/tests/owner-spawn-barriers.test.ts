@@ -133,8 +133,8 @@ function fixture(
         kernel.cloned.push(child);
         return fds.map((_fd, index) => 100 + index);
       },
-      async exitProcess(pid) {
-        kernel.exited.push(pid);
+      async exitProcess(context) {
+        kernel.exited.push(context);
         await kernel.hold;
       },
     },
@@ -357,7 +357,7 @@ test("a payload the page refuses at receipt drops its pipe holds and kernel reco
   // The child's pipe end was a raw reservation: released, so the reader sees EOF.
   expect(spawned.reader.tryRead([new Uint8Array(1)])).toBe(0);
   // The page exits the pending clone through its own kernel connection.
-  expect(f.pageExited).toEqual([payload.vfsPid]);
+  expect(f.pageExited).toEqual([payload.contextKey]);
   expect(f.launched.map((context) => context.pid)).not.toContain(spawned.pid);
   expect(payload.cloned).toBe(true);
   expect(() => directoryAdmissionVersion(f.root.directory)).not.toThrow();
@@ -537,16 +537,16 @@ function heldAttach(rollback: () => Promise<void> = async () => {}) {
   const gate = Promise.withResolvers<void>();
   const attaching: number[] = [];
   const rolledBack: number[] = [];
-  const attachSpawned = async (_template: unknown, child: { pid: number }) => {
-    attaching.push(child.pid);
+  const attachSpawned = async (_template: unknown, child: { contextKey: number }) => {
+    attaching.push(child.contextKey);
     if (attaching.length === 1) await gate.promise;
     return {
-      identity: { pid: child.pid } as never,
+      identity: { contextKey: child.contextKey } as never,
       kernelFds: [],
       publish() {},
       async rollback() {
         await rollback();
-        rolledBack.push(child.pid);
+        rolledBack.push(child.contextKey);
       },
     } satisfies StagedSuccessor;
   };

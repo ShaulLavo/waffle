@@ -531,7 +531,7 @@ export class OwnerRoots {
     const template = filesystemIdentity(transport);
     const data = transport.data as { readonly ttyTable?: { readonly buffer: SharedArrayBuffer } };
     if (data?.ttyTable?.buffer) {
-      this.broker.options.filesystem.setTtyTable?.(template.pid, data.ttyTable.buffer);
+      this.broker.options.filesystem.setTtyTable?.(template.contextKey, data.ttyTable.buffer);
     }
     const key = this.host.registerRoot(transport, template);
     this.roots.set(transport.pid, { key, template, transport });
@@ -672,7 +672,7 @@ export class OwnerRoots {
       readonly ttyTable?: { readonly buffer: SharedArrayBuffer };
     };
     if (rootData?.ttyTable?.buffer) {
-      this.broker.options.filesystem.setTtyTable?.(filesystem.pid, rootData.ttyTable.buffer);
+      this.broker.options.filesystem.setTtyTable?.(filesystem.contextKey, rootData.ttyTable.buffer);
     }
     const registered = this.host.registerImage(
       root.key,
@@ -703,7 +703,7 @@ export class OwnerRoots {
     for (const [transferId, ownerRoot] of this.ttyTransferRoots) {
       if (ownerRoot === root.key) this.ttyTransferRoots.delete(transferId);
     }
-    this.broker.options.filesystem.setTtyTable?.(root.template.pid, null);
+    this.broker.options.filesystem.setTtyTable?.(root.template.contextKey, null);
     this.receipts.forgetRoot(root.key);
     try {
       if (image) this.host.retireImage(image.key);

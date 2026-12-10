@@ -188,7 +188,7 @@ export interface EnterForkChildResult {
   readonly parentContextKey: bigint;
   readonly childContextKey: bigint;
   /** The child's context, which the parent's lane rebinds to. */
-  readonly childPid: number;
+  readonly childContext: number;
   readonly childIncarnation: bigint;
 }
 
@@ -206,9 +206,9 @@ interface StageRunState {
   readonly hasMachineId: boolean;
 }
 
-/** A context's caller names the context in `pid`, the lane attach key. */
+/** A context's caller names the context in `contextKey`, the lane attach key. */
 function cloneCaller(caller: CallerContext, context: number): CallerContext {
-  return { ...caller, pid: context, groups: Array.from(caller.groups ?? []) };
+  return { ...caller, contextKey: context, groups: Array.from(caller.groups ?? []) };
 }
 
 function encodeCmdline(args: readonly string[]): Uint8Array {
@@ -853,7 +853,7 @@ export class KernelProcessTable {
     return {
       parentContextKey: parent.contextKey,
       childContextKey: child.contextKey,
-      childPid: child.context,
+      childContext: child.context,
       childIncarnation: child.incarnation,
     };
   }
@@ -941,15 +941,15 @@ export class KernelProcessTable {
   }
 
   ensureProcess(caller: CallerContext): KernelProcessState {
-    const existing = this.processes.get(caller.pid);
-    if (!existing) this.assertUnusedContext(caller.pid);
+    const existing = this.processes.get(caller.contextKey);
+    if (!existing) this.assertUnusedContext(caller.contextKey);
     if (existing) {
       if (!existing.alive) {
-        throw new VfsErrnoError(Errno.EBADF, `Process ${caller.pid} has already exited`);
+        throw new VfsErrnoError(Errno.EBADF, `Process ${caller.contextKey} has already exited`);
       }
       return existing;
     }
-    return this.createProcess({ context: caller.pid, caller });
+    return this.createProcess({ context: caller.contextKey, caller });
   }
 
   getProcess(context: number): KernelProcessState | undefined {
@@ -1018,13 +1018,13 @@ export class KernelProcessTable {
       }
       return this.withCwdRef(proc.context, fn);
     }
-    if ("forkParentPid" in cwdContext) {
-      const parent = this.getProcess(cwdContext.forkParentPid);
+    if ("forkParentContext" in cwdContext) {
+      const parent = this.getProcess(cwdContext.forkParentContext);
       if (!parent) {
         return Promise.reject(
           new VfsErrnoError(
             Errno.ESRCH,
-            `Parent process ${cwdContext.forkParentPid} is not active`,
+            `Parent context ${cwdContext.forkParentContext} is not active`,
           ),
         );
       }
@@ -1033,13 +1033,13 @@ export class KernelProcessTable {
         return Promise.reject(
           new VfsErrnoError(
             Errno.ESRCH,
-            `Context ${cwdContext.forkParentPid} has no active fork child`,
+            `Context ${cwdContext.forkParentContext} has no active fork child`,
           ),
         );
       }
       return this.withCwdRef(child.context, fn);
     }
-    return this.withCwdRef(cwdContext.pid, fn);
+    return this.withCwdRef(cwdContext.context, fn);
   }
 
   /** The fork child borrowing `parentContextKey`'s lane; a parent has at most one. */
@@ -1492,7 +1492,7 @@ export class KernelProcessTable {
         return Array.from(pids);
       },
       selfPid: (caller: CallerContext) => {
-        const proc = this.getProcess(caller.pid);
+        const proc = this.getProcess(caller.contextKey);
         return proc && proc.taskPid !== NO_TASK ? proc.taskPid : undefined;
       },
       getProcess: (pid: number): ProcfsProcessSnapshot | undefined => {

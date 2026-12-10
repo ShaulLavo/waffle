@@ -50,11 +50,11 @@ export interface StagedSuccessor {
 /** What the page knows of a spawned child's filesystem when the process owner hands it over. */
 export interface SpawnedFilesystem {
   /** The filesystem context key the owner drew from the shared allocator. */
-  readonly pid: number;
+  readonly contextKey: number;
   /** SPAWN_FDS or STAGE_CONTEXT created the record, so the attach adopts it. */
   readonly cloned: boolean;
   /** The parent's filesystem context key. */
-  readonly parentPid: number;
+  readonly parentContextKey: number;
   /** The owner task the child runs for: a record the attach creates carries it. */
   readonly task: TaskBinding;
   readonly parentCaller: FilesystemIdentity["caller"];
@@ -148,8 +148,8 @@ export interface ProcessFilesystem {
   onWatchWake?(listener: (laneId: number) => void): () => void;
   /** Subscribe to Page-side VFS owner loss notifications (fired after `OWNER_LOST` is published). */
   onOwnerLost?(listener: () => void): () => void;
-  /** Resolve the VFS pid owning an attached guest lane id, if still live. */
-  pidForLane?(laneId: number): number | undefined;
+  /** Resolve the context owning an attached guest lane id, if still live. */
+  contextForLane?(laneId: number): number | undefined;
   connect(identity: FilesystemIdentity, park?: ParkKernelHold): FilesystemConnection;
   connectSibling?(identity: FilesystemIdentity, park?: ParkKernelHold): FilesystemConnection;
   detachSibling?(sibling: FilesystemIdentity): void;
@@ -162,7 +162,7 @@ export interface ProcessFilesystem {
    * memory group member whose stop is no exit proof) the lanes are only forgotten, and keep their
    * charges until their receipts.
    */
-  releaseLanes?(identity: Pick<FilesystemIdentity, "pid">, unmapped: boolean): void;
+  releaseLanes?(identity: Pick<FilesystemIdentity, "contextKey">, unmapped: boolean): void;
   /**
    * Serve the pipes `server` maps to the kernel, which then holds the rings of the pipe ends
    * lanes install: it relays them to lanes that cannot map them and releases them on the

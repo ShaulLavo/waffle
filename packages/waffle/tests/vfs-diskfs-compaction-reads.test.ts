@@ -7,7 +7,7 @@ import { ReadEpochs } from "../vfs/diskfs/gc-pacer.js";
 // Above every `eventually` cap: a stuck checkpoint fails inside its test, so its cleanup runs.
 setDefaultTimeout(30_000);
 
-const CONTEXT = { pid: 1, uid: 0, gid: 0, umask: 0 };
+const CONTEXT = { contextKey: 1, uid: 0, gid: 0, umask: 0 };
 const KEEP_BLOCKS = 32;
 const SPARSE_EXTENT = 1;
 

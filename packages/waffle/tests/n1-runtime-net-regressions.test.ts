@@ -146,7 +146,7 @@ async function createRawLaneSession(connect?: NetConnect): Promise<RawLaneSessio
   const payload = new Uint8Array(laneSab, NET_LANE_HEADER_BYTES, NET_LANE_PAYLOAD_BYTES);
   const ch = new MessageChannel();
   const attached = await h.router.attachWorker({
-    vfsPid: identity.pid,
+    context: identity.contextKey,
     slotTable: identity.slotTable!,
     lane: laneSab,
     port: ch.port1,
@@ -565,7 +565,7 @@ test("R2 P1 #5: adoptKernelFd and runtime_net.socket reject stale slotIncarnatio
   const conn = h.fs.connect(identity);
   const vfs = new VfsRuntimeClient(conn);
   try {
-    const { installed: inst1 } = await installUnixSocket(h, identity.pid);
+    const { installed: inst1 } = await installUnixSocket(h, identity.contextKey);
     expect(inst1).toBeDefined();
     const staleFd = inst1.fd;
     const staleInc = inst1.slotIncarnation;
@@ -573,7 +573,7 @@ test("R2 P1 #5: adoptKernelFd and runtime_net.socket reject stale slotIncarnatio
     // Sibling closes staleFd and installs a replacement socket into the same numeric fd slot.
     const h1 = vfs.adoptKernelFd(staleFd, "socket", staleInc);
     vfs.release(h1);
-    const { endpoint: ep2, installed: inst2 } = await installUnixSocket(h, identity.pid);
+    const { endpoint: ep2, installed: inst2 } = await installUnixSocket(h, identity.contextKey);
     expect(inst2.fd).toBe(staleFd);
     expect(inst2.slotIncarnation).not.toBe(staleInc);
 
@@ -1025,7 +1025,7 @@ test("R3 P1 #5: sibling slot replacement after adoption is rejected by Descripto
   const conn = h.fs.connect(identity);
   const vfs = new VfsRuntimeClient(conn);
   try {
-    const { installed: inst1 } = await installUnixSocket(h, identity.pid);
+    const { installed: inst1 } = await installUnixSocket(h, identity.contextKey);
     const fd = inst1.fd;
     const inc1 = inst1.slotIncarnation;
 
@@ -1053,7 +1053,7 @@ test("R3 P1 #5: sibling slot replacement after adoption is rejected by Descripto
     // Sibling closes fd (via its own handle) and installs ep2 (inc2) into the SAME numeric fd!
     const siblingHandle = vfs.adoptKernelFd(fd, "socket", inc1);
     vfs.release(siblingHandle);
-    const { endpoint: ep2, installed: inst2 } = await installUnixSocket(h, identity.pid);
+    const { endpoint: ep2, installed: inst2 } = await installUnixSocket(h, identity.contextKey);
     expect(inst2.fd).toBe(fd);
     expect(inst2.slotIncarnation).not.toBe(inc1);
 
@@ -1107,7 +1107,7 @@ test("R3 P1: concurrent AF_UNIX connects on aliases of the same socket settle bo
     const payload = new Uint8Array(laneSab, NET_LANE_HEADER_BYTES, NET_LANE_PAYLOAD_BYTES);
     const ch = new MessageChannel();
     const attached = await h.router.attachWorker({
-      vfsPid: identity.pid,
+      context: identity.contextKey,
       slotTable: identity.slotTable!,
       lane: laneSab,
       port: ch.port1,

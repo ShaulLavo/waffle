@@ -48,7 +48,7 @@ import {
 
 /** Post-rewrite Phase 1 fork resume target supplied by the process owner via Page. */
 export type SocketForkResumeTarget =
-  | { readonly kind: "child"; readonly vfsPid: number; readonly contextKey: bigint }
+  | { readonly kind: "child"; readonly context: number; readonly contextKey: bigint }
   | { readonly kind: "parent" };
 
 /** Fixed size (4 KiB = 1024 Int32 slots) of the Page-private `pagePinWords` table (I13). */
@@ -68,7 +68,7 @@ const MAX_TIMEOUT_MS = 2_147_483_647;
 
 /** Trusted fs-kernel RPC surface used solely by the Page-owned `KernelSocketRouter`. */
 export interface SocketKernelBridge {
-  getProcessContext(pid: number): Promise<ProcessContextRef>;
+  getProcessContext(context: number): Promise<ProcessContextRef>;
   installSocketFds(params: {
     readonly contextKey: bigint;
     readonly contextIncarnation: bigint;
@@ -125,7 +125,7 @@ export interface KernelSocketRouterOptions {
 }
 
 export interface AttachSocketLaneOptions {
-  readonly vfsPid: number;
+  readonly context: number;
   readonly slotTable: SharedArrayBuffer;
   readonly lane: SharedArrayBuffer;
   readonly port: MessagePort;

@@ -10,7 +10,7 @@ import type { PinnedDiskRevision } from "../vfs/diskfs/revision-pins.js";
 type LentRaw = NonNullable<Awaited<ReturnType<CowBTree["getRaw"]>>>;
 type LentEntry = NonNullable<Parameters<Parameters<CowBTree["visitAllNodes"]>[1]>[1]>[number];
 
-const ctx: CallerContext = { pid: 1, uid: 0, gid: 0, umask: 0o022 };
+const ctx: CallerContext = { contextKey: 1, uid: 0, gid: 0, umask: 0o022 };
 
 /** The driver and tree state these tests observe; none of it is public API. */
 interface DriverInternals {

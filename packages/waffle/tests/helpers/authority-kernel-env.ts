@@ -54,12 +54,12 @@ export async function createKernelEnv() {
     const sab = makeLaneSab(supervisor.ownerEpoch);
     const st = slotTable ?? new SharedArrayBuffer(slotTableByteLength(64));
     const admitted = supervisor.registerExternalLane(laneId, sab);
-    // Guests here stand in for owner-spawned processes: a fresh context runs as task `caller.pid`.
-    if (!processTable.getProcess(caller.pid)) {
+    // Guests stand in for owner-spawned processes: a fresh context runs as task `caller.contextKey`.
+    if (!processTable.getProcess(caller.contextKey)) {
       processTable.createProcess({
-        context: caller.pid,
+        context: caller.contextKey,
         caller,
-        task: { taskPid: caller.pid, parentTaskPid: NO_TASK },
+        task: { taskPid: caller.contextKey, parentTaskPid: NO_TASK },
       });
     }
     const ch = new MessageChannel();

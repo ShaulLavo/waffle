@@ -241,8 +241,8 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     const vfs = new VfsEngine();
     const tmpDriver = new TmpfsDriver({ budget: vfs.tmpfsBudget, rootMode: 0o755 });
     await vfs.mount({ at: "/", driver: tmpDriver, noexec: true });
-    const alice: CallerContext = { pid: 10, uid: 1000, gid: 1000, umask: 0o027 };
-    const bob: CallerContext = { pid: 11, uid: 2000, gid: 2000, umask: 0o022 };
+    const alice: CallerContext = { contextKey: 10, uid: 1000, gid: 1000, umask: 0o027 };
+    const bob: CallerContext = { contextKey: 11, uid: 2000, gid: 2000, umask: 0o022 };
 
     const adminRoot = await vfs.openRoot("/");
     await adminRoot.mkdir("sticky", { mode: 0o1777 });
@@ -333,8 +333,8 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
   test("three-class advisory locks: flock, POSIX record (with EDEADLK & close-any), OFD record", async () => {
     const vfs = new VfsEngine();
     await mountDefaultEphemeral(vfs);
-    const p1: CallerContext = { pid: 101, uid: 0, gid: 0, umask: 0o022 };
-    const p2: CallerContext = { pid: 202, uid: 0, gid: 0, umask: 0o022 };
+    const p1: CallerContext = { contextKey: 101, uid: 0, gid: 0, umask: 0o022 };
+    const p2: CallerContext = { contextKey: 202, uid: 0, gid: 0, umask: 0o022 };
 
     const r1 = await vfs.openRoot("/", {}, p1);
     const r2 = await vfs.openRoot("/", {}, p2);
@@ -482,7 +482,7 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     ]);
     const procfs = new ProcfsDriver({
       listPids: () => Array.from(procs.keys()),
-      selfPid: (caller) => caller.pid,
+      selfPid: (caller) => caller.contextKey,
       getProcess: (pid) => procs.get(pid),
     });
 
@@ -491,8 +491,8 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     await vfs.mount({ at: "/proc", driver: procfs, createMountPoint: true });
     await vfs.mount({ at: "/dev", driver: devfs, createMountPoint: true });
 
-    const caller42: CallerContext = { pid: 42, uid: 1000, gid: 1000, umask: 0o022 };
-    // /proc/self/status reads authenticated caller.pid
+    const caller42: CallerContext = { contextKey: 42, uid: 1000, gid: 1000, umask: 0o022 };
+    // /proc/self/status names the authenticated caller's context
     const statusFd = await vfs.openPath("/proc/self/status", { access: "read" }, caller42);
     expect(dec.decode(await readAllBytes(statusFd))).toContain("Pid:\t42");
     await statusFd.close();
@@ -695,7 +695,7 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     await paused;
     // Swap victim.txt directly in inner driver while unlink is paused after lookup
     await inner.apply(
-      { pid: 1, uid: 0, gid: 0, umask: 0 },
+      { contextKey: 1, uid: 0, gid: 0, umask: 0 },
       {
         kind: "unlink",
         parent: inner.rootInode,
@@ -703,7 +703,7 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
       },
     );
     await inner.apply(
-      { pid: 1, uid: 0, gid: 0, umask: 0 },
+      { contextKey: 1, uid: 0, gid: 0, umask: 0 },
       {
         kind: "create",
         parent: inner.rootInode,
@@ -1097,7 +1097,7 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     let procCmd = enc.encode("first-proc\0");
     const procDriver = new ProcfsDriver({
       listPids: () => [99],
-      selfPid: (caller) => caller.pid,
+      selfPid: (caller) => caller.contextKey,
       getProcess: (pid) =>
         pid === 99
           ? {
@@ -1115,7 +1115,7 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
           : undefined,
     });
     const pm = await vfs.mount({ at: "/proc2", driver: procDriver, createMountPoint: true });
-    const c99: CallerContext = { pid: 99, uid: 0, gid: 0, umask: 0o022 };
+    const c99: CallerContext = { contextKey: 99, uid: 0, gid: 0, umask: 0o022 };
     await expectErrno(
       vfs.openPath("/proc2/self/exe", { access: "write", truncate: true }, c99),
       Errno.ENOENT,
@@ -1216,7 +1216,7 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     // Procfs/devfs reject missing generation and bound idle generation cache!
     const badProc = new ProcfsDriver({
       listPids: () => [5],
-      selfPid: (caller) => caller.pid,
+      selfPid: (caller) => caller.contextKey,
       getProcess: () =>
         ({
           pid: 5,
@@ -1237,7 +1237,7 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     // 260 live processes in /proc: listing returns exact inodes resolvable via immediate getattr!
     const manyProc = new ProcfsDriver({
       listPids: () => Array.from({ length: 260 }, (_, idx) => idx + 1),
-      selfPid: (caller) => caller.pid,
+      selfPid: (caller) => caller.contextKey,
       getProcess: (pid) =>
         pid >= 1 && pid <= 260
           ? {
@@ -1266,7 +1266,7 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     }
     expect(listedPid1Ino).toBeDefined();
     const pid1Attr = await manyProc.getattr(
-      { pid: 1, uid: 0, gid: 0, groups: [], umask: 0o022 },
+      { contextKey: 1, uid: 0, gid: 0, groups: [], umask: 0o022 },
       listedPid1Ino!,
     );
     expect(pid1Attr.ino).toBe(listedPid1Ino!);

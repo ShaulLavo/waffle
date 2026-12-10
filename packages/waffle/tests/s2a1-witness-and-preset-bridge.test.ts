@@ -96,8 +96,8 @@ function makeOwnerImage(capacity = 4, pidStart?: number, jobStart?: number) {
     },
     handle: { directory: root.directory, slot: root.slot, pid: root.pid },
     generation: 1,
-    vfsPid: 1,
-    caller: { pid: 1, uid: 0, gid: 0, umask: 0o022 },
+    contextKey: 1,
+    caller: { contextKey: 1, uid: 0, gid: 0, umask: 0o022 },
     lane: new OwnerLaneView(allocateOwnerRequestArea()),
     get retired() {
       return retirement.read();
@@ -661,10 +661,10 @@ test("Gate 4: buffer-free no-lifetime fallback adopts new/existing shared jobs, 
       cwd: "/",
     },
     request: guestRequest,
-    vfsPid: 501,
+    contextKey: 501,
     cloned: true,
-    parentVfsPid: 1,
-    parentCaller: { pid: 1, uid: 0, gid: 0, umask: 0o022 },
+    parentContextKey: 1,
+    parentCaller: { contextKey: 1, uid: 0, gid: 0, umask: 0o022 },
     stamp: stamp1,
     retiresChildContextKey: 77n,
   } as OwnerLaunchPayload);
@@ -708,10 +708,10 @@ test("Gate 4: buffer-free no-lifetime fallback adopts new/existing shared jobs, 
       cwd: "/",
     },
     request: guestRequest,
-    vfsPid: 502,
+    contextKey: 502,
     cloned: false,
-    parentVfsPid: 1,
-    parentCaller: { pid: 1, uid: 0, gid: 0, umask: 0o022 },
+    parentContextKey: 1,
+    parentCaller: { contextKey: 1, uid: 0, gid: 0, umask: 0o022 },
     stamp: stamp2,
   } as OwnerLaunchPayload);
   await receipts.admitted(child2Pid);
@@ -752,10 +752,10 @@ test("Gate 4: buffer-free no-lifetime fallback adopts new/existing shared jobs, 
       cwd: "/",
     },
     request: guestRequest,
-    vfsPid: 503,
+    contextKey: 503,
     cloned: false,
-    parentVfsPid: 1,
-    parentCaller: { pid: 1, uid: 0, gid: 0, umask: 0o022 },
+    parentContextKey: 1,
+    parentCaller: { contextKey: 1, uid: 0, gid: 0, umask: 0o022 },
     stamp: stamp3,
   } as OwnerLaunchPayload);
   await receipts.admitted(child3Pid);
@@ -784,7 +784,7 @@ function stageNoLifetimeSpawn(
     readonly job: number;
     readonly jobSlot?: number;
     readonly id: number;
-    readonly vfsPid: number;
+    readonly contextKey: number;
     readonly resources: unknown[];
     readonly preselectSignal?: number;
   },
@@ -826,10 +826,10 @@ function stageNoLifetimeSpawn(
     attachment: false,
     transport,
     request: { ...guestRequest, job: options.job },
-    vfsPid: options.vfsPid,
+    contextKey: options.contextKey,
     cloned: false,
-    parentVfsPid: 1,
-    parentCaller: { pid: 1, uid: 0, gid: 0, umask: 0o022 },
+    parentContextKey: 1,
+    parentCaller: { contextKey: 1, uid: 0, gid: 0, umask: 0o022 },
     stamp,
   } as OwnerLaunchPayload;
   return { pid, child, raw, transport, payload };
@@ -919,7 +919,7 @@ test("Gate 4: no-lifetime fallback retry routes through preset reap bridge when 
     job: rootState.job,
     jobSlot: rootState.jobSlot,
     id: 1,
-    vfsPid: 601,
+    contextKey: 601,
     resources: [{ kind: "plain" as const, token: badToken }],
   });
   receipts.receive(s1.payload);
@@ -977,7 +977,7 @@ test("Gate 4: no-lifetime fallback retry routes through preset reap bridge when 
   const s2 = stageNoLifetimeSpawn(root, identities, {
     job: child2Job,
     id: 2,
-    vfsPid: 602,
+    contextKey: 602,
     resources: [
       { kind: "pipe", reservation: pipeRes2 },
       { kind: "tty", slot: 0, generation: 1, endpointId: 1, role: "slave", transferId: 77 },
@@ -1029,7 +1029,7 @@ test("Gate 4: no-lifetime fallback retry routes through preset reap bridge when 
     job: rootState.job,
     jobSlot: rootState.jobSlot,
     id: 3,
-    vfsPid: 603,
+    contextKey: 603,
     resources: [{ kind: "plain" as const, token: { bad: true } }],
   });
   receipts.receive(s3.payload);
@@ -1104,7 +1104,7 @@ test("Gate 4: no-lifetime fallback keeps failed resources reachable for fence(tr
     job: rootState.job,
     jobSlot: rootState.jobSlot,
     id: 1,
-    vfsPid: 610,
+    contextKey: 610,
     resources: [
       { kind: "plain" as const, token: tokenA },
       { kind: "pipe" as const, reservation: pipeA },
@@ -1155,7 +1155,7 @@ test("Gate 4: no-lifetime fallback keeps failed resources reachable for fence(tr
     job: rootState.job,
     jobSlot: rootState.jobSlot,
     id: 2,
-    vfsPid: 611,
+    contextKey: 611,
     resources: [{ kind: "plain" as const, token: tokenB }],
   });
   receipts.receive(sB.payload);
@@ -1262,7 +1262,7 @@ test("Gate 4 (P2): closed-at-receive dropSpawn retains failed cleanup for fence 
     job: rootState.job,
     jobSlot: rootState.jobSlot,
     id: 1,
-    vfsPid: 620,
+    contextKey: 620,
     resources: [
       { kind: "pipe" as const, reservation: pipeRes },
       {
@@ -1349,7 +1349,7 @@ test("Gate 4 (P2): abandonment fence(true) retains and surfaces still-failing cl
     job: rootState.job,
     jobSlot: rootState.jobSlot,
     id: 1,
-    vfsPid: 621,
+    contextKey: 621,
     resources: [
       {
         kind: "tty" as const,
@@ -1453,7 +1453,7 @@ test("Gate 4 (P2): failed exitSpawned alone retains receipt across abandonment a
     job: rootState.job,
     jobSlot: rootState.jobSlot,
     id: 1,
-    vfsPid: 630,
+    contextKey: 630,
     resources: [],
   });
   receipts.receive(staged.payload);
@@ -1514,7 +1514,7 @@ test("Gate 4 (P2): failed exitSpawned alone retains receipt across abandonment a
     job: rootState.job,
     jobSlot: rootState.jobSlot,
     id: 2,
-    vfsPid: 631,
+    contextKey: 631,
     resources: [],
   });
   closedReceipts.receive(dropped.payload);
@@ -1798,10 +1798,10 @@ test("Gate 4: live launch keeps its SpawnReceipts entry tracked until closed-roo
       cwd: "/",
     },
     request: { ...guestRequest, executable: "live-app", job: childJob },
-    vfsPid: 701,
+    contextKey: 701,
     cloned: false,
-    parentVfsPid: 1,
-    parentCaller: { pid: 1, uid: 0, gid: 0, umask: 0o022 },
+    parentContextKey: 1,
+    parentCaller: { contextKey: 1, uid: 0, gid: 0, umask: 0o022 },
     stamp,
   } as OwnerLaunchPayload);
 

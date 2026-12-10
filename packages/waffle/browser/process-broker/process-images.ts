@@ -195,8 +195,9 @@ export class ProcessImages {
     this.#handedOut.add(transport);
     this.#lifetimes.expose(transport.lifetime);
     this.threadParks.exposePid(pid);
-    const lanes = (transport.data as { filesystem?: { pid: number } } | undefined)?.filesystem;
-    if (lanes) this.options.filesystem.exposeProcess?.(lanes.pid);
+    const lanes = (transport.data as { filesystem?: { contextKey: number } } | undefined)
+      ?.filesystem;
+    if (lanes) this.options.filesystem.exposeProcess?.(lanes.contextKey);
     return transport;
   }
 
@@ -209,16 +210,20 @@ export class ProcessImages {
 
   readonly #heldLanes = new HeldLanes(
     (pid) =>
-      (this.owners.transport.get(pid)?.data as { filesystem?: { pid: number } } | undefined)
-        ?.filesystem?.pid,
+      (this.owners.transport.get(pid)?.data as { filesystem?: { contextKey: number } } | undefined)
+        ?.filesystem?.contextKey,
     (identity, unmapped) => {
-      this.#workerLanes.delete(identity.pid);
+      this.#workerLanes.delete(identity.contextKey);
       this.options.filesystem.releaseLanes?.(identity, unmapped);
     },
   );
 
   /** Every Worker that held a process's lanes stopped; see `HeldLanes`. */
-  lanesStopped(pid: number, identity: Pick<FilesystemIdentity, "pid">, unmapped: boolean): void {
+  lanesStopped(
+    pid: number,
+    identity: Pick<FilesystemIdentity, "contextKey">,
+    unmapped: boolean,
+  ): void {
     this.#heldLanes.stopped(pid, identity, unmapped);
   }
 
@@ -287,10 +292,10 @@ export class ProcessImages {
     this.threadParks.exposeAll();
   }
 
-  /** Resolve the root directory transport owning a live child with VFS `vfsPid`. */
-  rootTransportForVfsPid(vfsPid: number): WorkerProcessTransport | undefined {
+  /** Resolve the root directory transport owning a live child with filesystem context `contextKey`. */
+  rootTransportForContextKey(contextKey: number): WorkerProcessTransport | undefined {
     for (const child of this.children.values()) {
-      if (child.filesystem.pid === vfsPid) {
+      if (child.filesystem.contextKey === contextKey) {
         return this.owners.rootDirectories.transportFor(child.identity.rootPid);
       }
     }
@@ -318,7 +323,8 @@ export class ProcessImages {
     if (controller?.filesystem && filesystem.sections === controller.filesystem.sections) return;
     // A Worker-owned lane is released only by that Worker's own exit proof, even after exec
     // replacement removed the outgoing child entry from `this.children`.
-    if (this.#workerLanes.has(filesystem.pid)) return this.options.filesystem.quiesce(filesystem);
+    if (this.#workerLanes.has(filesystem.contextKey))
+      return this.options.filesystem.quiesce(filesystem);
     const stopped = () => this.lanesStopped(pid, filesystem, true);
     return this.options.filesystem.quiesce(filesystem).then(stopped);
   }
@@ -407,7 +413,7 @@ export class ProcessImages {
         !isRevoked(child.filesystem) &&
         this.options.table.get(pid)?.image.phase === ImagePhase.CURRENT,
       hostPrograms: child.transport.hostPrograms,
-      filesystemPid: child.filesystem.pid,
+      filesystemContextKey: child.filesystem.contextKey,
     };
   }
 
@@ -768,7 +774,7 @@ export class ProcessImages {
     this.captureImageState(child);
     this.children.set(context.pid, child);
     this.egress.hold(context.pid, egress);
-    this.#workerLanes.add(filesystem.pid);
+    this.#workerLanes.add(filesystem.contextKey);
     this.#directories.mapped(child.identity.directory, child.directoryToken);
     this.#lifetimes.workerMapped(transport.lifetime);
     context.registerRevocation(() => {
@@ -1020,7 +1026,7 @@ export class ProcessImages {
                 filesystem,
                 launch.preAttachedVfs ? undefined : park.vfsHold(),
               );
-              this.#workerLanes.add(filesystem.pid);
+              this.#workerLanes.add(filesystem.contextKey);
               return connection;
             },
             revoke: () => {
@@ -1028,7 +1034,8 @@ export class ProcessImages {
               this.options.filesystem.revoke(filesystem);
               return this.quiesceChild(child);
             },
-            stopped: (proven) => this.lanesStopped(context.pid, { pid: filesystem.pid }, proven),
+            stopped: (proven) =>
+              this.lanesStopped(context.pid, { contextKey: filesystem.contextKey }, proven),
           },
           report,
         ),

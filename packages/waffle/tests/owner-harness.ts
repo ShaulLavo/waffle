@@ -91,7 +91,7 @@ export interface OwnerHarnessOptions {
   readonly acknowledgeSignals?: boolean;
 }
 
-const caller: CallerContext = { pid: 1, uid: 0, gid: 0, umask: 0o022 };
+const caller: CallerContext = { contextKey: 1, uid: 0, gid: 0, umask: 0o022 };
 /** A hang cap on the owner thread's start, not a timing assertion: it takes milliseconds. */
 const OWNER_START_CAP_MS = 60_000;
 
@@ -113,15 +113,15 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
   /** Images the owner settled while one of their payloads was still held. */
   const deferredSettles = new Set<number>();
   let nextKey = 2;
-  let nextVfsPid = 1000;
+  let nextContextKey = 1000;
   const pipeRegistry = ensurePipeRegistry(root);
   const vfsAllocator = new SharedArrayBuffer(8);
-  Atomics.store(new Int32Array(vfsAllocator), 1, nextVfsPid);
+  Atomics.store(new Int32Array(vfsAllocator), 1, nextContextKey);
   const filesystem = {
     attachSpawned:
       options.attachSpawned ??
-      (async (_template: VfsIdentity, child: { pid: number }): Promise<StagedSuccessor> => ({
-        identity: { pid: child.pid, caller } as VfsIdentity,
+      (async (_template: VfsIdentity, child: { contextKey: number }): Promise<StagedSuccessor> => ({
+        identity: { contextKey: child.contextKey, caller } as VfsIdentity,
         kernelFds: [],
         publish() {},
         rollback: async () => {},
@@ -150,7 +150,7 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
   });
   const receipts = new SpawnReceipts({
     filesystem,
-    template: () => ({ pid: 1, caller }) as VfsIdentity,
+    template: () => ({ contextKey: 1, caller }) as VfsIdentity,
     open: () => open,
     allocateLifetime: (directory, pid) => createDirectoryLifetime(directory, pid),
     advanceDisposed: (sourceImage, id) => joins.advanceDisposed(sourceImage, id),
@@ -288,7 +288,7 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
         slot: transport.slot,
         pid: transport.pid,
         generation: transport.generation,
-        vfsPid: nextVfsPid++,
+        contextKey: nextContextKey++,
         caller,
         ...(transport.cgroup === undefined ? {} : { cgroup: transport.cgroup }),
         ...(transport.commandTransfer ? { commandTransfer: transport.commandTransfer } : {}),

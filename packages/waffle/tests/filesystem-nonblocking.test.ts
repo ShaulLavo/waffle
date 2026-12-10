@@ -96,7 +96,7 @@ async function coldVolume(failReads?: { active: boolean }) {
   const dispatcher = new VfsKernelDispatcher(engine, supervisor, { processTable });
   const admitted = supervisor.admitLane();
   const channel = new MessageChannel();
-  const caller = { pid: 70, uid: 0, gid: 0, umask: 0o022 };
+  const caller = { contextKey: 70, uid: 0, gid: 0, umask: 0o022 };
   dispatcher.attachLane(admitted.view, channel.port1, { caller });
   const lane = new VfsGuestClient({
     laneId: admitted.view.laneId,

@@ -259,7 +259,7 @@ function receiveSyntheticSpawn(
   root: WorkerProcessTransport,
   options: {
     readonly executable?: string;
-    readonly vfsPid: number;
+    readonly contextKey: number;
     readonly sourceImage?: number;
     readonly attachment?: boolean;
     readonly id?: number;
@@ -313,10 +313,10 @@ function receiveSyntheticSpawn(
       executable: options.executable ?? guestRequest.executable,
       job: childJob,
     },
-    vfsPid: options.vfsPid,
+    contextKey: options.contextKey,
     cloned: false,
-    parentVfsPid: 1,
-    parentCaller: { pid: 1, uid: 0, gid: 0, umask: 0o022 },
+    parentContextKey: 1,
+    parentCaller: { contextKey: 1, uid: 0, gid: 0, umask: 0o022 },
     stamp,
   } as OwnerLaunchPayload);
   return { childPid, childJob, child, raw, owners };
@@ -329,7 +329,7 @@ test("Gate 4: real BrowserProcessBroker disposal holds word 78 & STAMP_WITNESS t
 
   const { childPid, raw } = receiveSyntheticSpawn(f, root, {
     executable: "held-child",
-    vfsPid: 200,
+    contextKey: 200,
   });
 
   await entered.promise;
@@ -556,7 +556,7 @@ test("Gate 4: failed broker disposal discard after takeover rejects disposeProce
 
   const { childPid, raw } = receiveSyntheticSpawn(f, root, {
     executable: "held-discard",
-    vfsPid: 210,
+    contextKey: 210,
     resources: [{ kind: "plain", token: { fail: true } }],
   });
 
@@ -611,7 +611,7 @@ test("Gate 4: held-await closed-root abandonment (SpawnReceipts.fence(true)) cla
 
   const retainedToken = { kind: "retained-token" };
   const { childPid, raw, owners } = receiveSyntheticSpawn(f, root, {
-    vfsPid: 220,
+    contextKey: 220,
     bindings: [{ fd: 3, reference: 0, rightsBase: 0n, rightsInheriting: 0n }],
     resources: [{ kind: "plain", token: retainedToken }],
   });
@@ -658,7 +658,7 @@ test("Gate 4: failed non-command rollback after disposal takeover rejects broker
   };
 
   const { childPid, raw } = receiveSyntheticSpawn(f, root, {
-    vfsPid: 230,
+    contextKey: 230,
     bindings: [{ fd: 3, reference: 0, rightsBase: 0n, rightsInheriting: 0n }],
     resources: [{ kind: "plain", token: { id: "fail-rollback-token" } }],
   });
@@ -719,10 +719,10 @@ test("Gate 4: non-command attachment refusal drains registered child controller 
       cwd: "/",
     },
     request: { ...guestRequest, job: childJob },
-    vfsPid: 250,
+    contextKey: 250,
     cloned: false,
-    parentVfsPid: 1,
-    parentCaller: { pid: 1, uid: 0, gid: 0, umask: 0o022 },
+    parentContextKey: 1,
+    parentCaller: { contextKey: 1, uid: 0, gid: 0, umask: 0o022 },
     stamp,
   } as OwnerLaunchPayload);
 
@@ -782,10 +782,10 @@ test("Gate 4: non-command attachment refusal drains registered child controller 
       cwd: "/",
     },
     request: { ...guestRequest, job: failJob },
-    vfsPid: 251,
+    contextKey: 251,
     cloned: false,
-    parentVfsPid: 1,
-    parentCaller: { pid: 1, uid: 0, gid: 0, umask: 0o022 },
+    parentContextKey: 1,
+    parentCaller: { contextKey: 1, uid: 0, gid: 0, umask: 0o022 },
     stamp: failStamp,
   } as OwnerLaunchPayload);
   await failOwners.receipts.admitted(failPid);
@@ -818,7 +818,7 @@ test("Gate 4: admitted no-Worker retirement failure landing BEFORE dispose() sta
   mockImportFailure(f.broker, "force failAdmitted before dispose", () => {});
 
   const { childPid, raw, owners } = receiveSyntheticSpawn(f, root, {
-    vfsPid: 235,
+    contextKey: 235,
     bindings: [{ fd: 3, reference: 0, rightsBase: 0n, rightsInheriting: 0n }],
     resources: [{ kind: "plain", token: { id: "pre-disposal-token" } }],
   });
@@ -933,7 +933,7 @@ test("Gate 4: unadmitted rejectSpawn held-await closed-root abandonment claims a
 
   const retainedToken = { kind: "unadmitted-token" };
   const { childPid, raw, owners } = receiveSyntheticSpawn(f, root, {
-    vfsPid: 240,
+    contextKey: 240,
     resources: [{ kind: "plain", token: retainedToken }],
   });
 
@@ -1154,7 +1154,7 @@ test("Gate 4: BrowserProcessBroker disposal (suspend + fence(false)) cleans a re
 
   const token = { teardownToken: true };
   const { childPid, raw, owners } = receiveSyntheticSpawn(f, root, {
-    vfsPid: 260,
+    contextKey: 260,
     resources: [{ kind: "plain", token }],
   });
   await owners.receipts.admitted(childPid);
@@ -1194,7 +1194,7 @@ for (const mode of ["non-command", "command-transfer", "disposal-during-stop"] a
       sourceImage: 999,
       attachment: true,
       commandTransfer: mode === "command-transfer",
-      vfsPid: 270,
+      contextKey: 270,
       beforeReceive: (pid) => {
         f.broker.registerController(pid, {
           async stop() {
@@ -1296,12 +1296,12 @@ for (const mode of ["fence-only", "fence-plus-discard", "discard-only-fence-ok"]
     const fenceGate = Promise.withResolvers<void>();
     const fenceError = new Error(`admitted quiescence fence failed (${mode})`);
     const discardError = new Error(`admitted disposal discard failed (${mode})`);
-    const targetVfsPid = 280;
+    const targetContextKey = 280;
     const baseFs = defaultTestFilesystem();
     const filesystem: ProcessFilesystem = {
       ...baseFs,
       async quiesce(identity) {
-        if (identity.pid !== targetVfsPid) return;
+        if (identity.contextKey !== targetContextKey) return;
         fenceEntered.resolve();
         await fenceGate.promise;
         if (mode !== "discard-only-fence-ok") throw fenceError;
@@ -1326,7 +1326,7 @@ for (const mode of ["fence-only", "fence-plus-discard", "discard-only-fence-ok"]
     }
 
     const { childPid, raw, owners } = receiveSyntheticSpawn(f, root, {
-      vfsPid: targetVfsPid,
+      contextKey: targetContextKey,
       preselectExitCode: 0,
       resources:
         mode === "fence-only" ? [] : [{ kind: "plain", token: { failAdmittedDiscard: true } }],
@@ -1390,7 +1390,7 @@ test("Gate 4 (P2): admitted retirement fence waits for held rollback and discard
   const fenceGate = Promise.withResolvers<void>();
   const fenceError = new Error("host fence rejected while rollback was still held");
   const discardError = new Error("late discard failed after host fence rejection");
-  const targetVfsPid = 285;
+  const targetContextKey = 285;
   const {
     filesystem: rollbackFs,
     entered: rollbackEntered,
@@ -1399,7 +1399,7 @@ test("Gate 4 (P2): admitted retirement fence waits for held rollback and discard
   const filesystem: ProcessFilesystem = {
     ...rollbackFs,
     async quiesce(identity) {
-      if (identity.pid !== targetVfsPid) return;
+      if (identity.contextKey !== targetContextKey) return;
       fenceEntered.resolve();
       await fenceGate.promise;
       throw fenceError;
@@ -1414,7 +1414,7 @@ test("Gate 4 (P2): admitted retirement fence waits for held rollback and discard
   });
 
   const { childPid, raw, owners } = receiveSyntheticSpawn(f, root, {
-    vfsPid: targetVfsPid,
+    contextKey: targetContextKey,
     bindings: [{ fd: 3, reference: 0, rightsBase: 0n, rightsInheriting: 0n }],
     resources: [{ kind: "plain", token: { lateDiscardFail: true } }],
   });
@@ -1474,7 +1474,7 @@ test("Gate 4 (P2): admitted retirement fence waits for held rollback and discard
 test("Gate 4 (P2): reasonless host quiescence rejection while rollback is held still rejects abandoned finalizer", async () => {
   const fenceEntered = Promise.withResolvers<void>();
   const fenceGate = Promise.withResolvers<void>();
-  const targetVfsPid = 286;
+  const targetContextKey = 286;
   const {
     filesystem: rollbackFs,
     entered: rollbackEntered,
@@ -1483,7 +1483,7 @@ test("Gate 4 (P2): reasonless host quiescence rejection while rollback is held s
   const filesystem: ProcessFilesystem = {
     ...rollbackFs,
     async quiesce(identity) {
-      if (identity.pid !== targetVfsPid) return;
+      if (identity.contextKey !== targetContextKey) return;
       fenceEntered.resolve();
       await fenceGate.promise;
       return Promise.reject();
@@ -1496,7 +1496,7 @@ test("Gate 4 (P2): reasonless host quiescence rejection while rollback is held s
   mockImportFailure(f.broker, "force admitted binding failure");
 
   const { childPid, raw, owners } = receiveSyntheticSpawn(f, root, {
-    vfsPid: targetVfsPid,
+    contextKey: targetContextKey,
     bindings: [{ fd: 3, reference: 0, rightsBase: 0n, rightsInheriting: 0n }],
     resources: [{ kind: "plain", token: { ok: true } }],
   });

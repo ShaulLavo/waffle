@@ -33,7 +33,7 @@ async function withForkRig(run: (rig: ForkRig) => Promise<void>): Promise<void> 
       await run({
         lane,
         async inForkChild(body) {
-          const childPid = sharedFs.createIdentity().pid;
+          const childPid = sharedFs.createIdentity().contextKey;
           const forkKey = await kernel.forkEnterChild(identity.laneId, childPid, childPid);
           lane.wasi.descriptors.enterForkChild();
           try {

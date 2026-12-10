@@ -142,8 +142,8 @@ test("Gate 1: pre-import SharedArrayBuffer interceptor + positive control proves
       },
       handle: { directory: root.directory, slot: root.slot, pid: root.pid },
       generation: 1,
-      vfsPid: 1,
-      caller: { pid: 1, uid: 0, gid: 0, umask: 0o022 },
+      contextKey: 1,
+      caller: { contextKey: 1, uid: 0, gid: 0, umask: 0o022 },
       lane: new OwnerLaneView(area),
       retired: false,
     };

@@ -33,7 +33,13 @@ type Body = KernelWorkerRequest extends infer R
 
 const PARENT = 10;
 const CHILD = 11;
-const CALLER: CallerContext = { uid: 1000, gid: 1000, groups: [27, 44], pid: PARENT, umask: 0o022 };
+const CALLER: CallerContext = {
+  uid: 1000,
+  gid: 1000,
+  groups: [27, 44],
+  contextKey: PARENT,
+  umask: 0o022,
+};
 const cleanup: (() => unknown)[] = [];
 
 afterEach(async () => {
@@ -115,7 +121,7 @@ test("spawnFds clones listed fds in order into a staged record pending under the
   // A page-port clone is an exec successor: it keeps its source's task, here none.
   expect(child.taskPid).toBe(parent.taskPid);
   expect(child.parentTaskPid).toBe(parent.parentTaskPid);
-  expect(child.caller).toEqual({ ...CALLER, pid: CHILD });
+  expect(child.caller).toEqual({ ...CALLER, contextKey: CHILD });
   expect(child.caller.groups).not.toBe(parent.caller.groups);
 });
 
@@ -210,7 +216,7 @@ test("adopt attaches a lane to a pending record, keeps its caller and exit relea
   const k = await kernel();
   const fd = await k.open("/f");
   await k.call({ type: "spawnFds", sourceContext: PARENT, childContext: CHILD, fds: [fd] });
-  const stranger: CallerContext = { uid: 1, gid: 1, groups: [], pid: PARENT, umask: 0 };
+  const stranger: CallerContext = { uid: 1, gid: 1, groups: [], contextKey: PARENT, umask: 0 };
   const attached = lane(41);
   const attach = await k.call({
     type: "attachSpawnedLane",
@@ -223,7 +229,7 @@ test("adopt attaches a lane to a pending record, keeps its caller and exit relea
   expect(attach.ok).toBe(true);
   const child = k.table.requireProcess(CHILD);
   expect(child.pendingPort).toBeUndefined();
-  expect(child.caller).toEqual({ ...CALLER, pid: CHILD });
+  expect(child.caller).toEqual({ ...CALLER, contextKey: CHILD });
   expect(laneReleased(attached.sab)).toBe(false);
   // The rollback of a staged exec is this exit: it releases the lane registration too.
   await k.call({ type: "exitProcess", context: CHILD });
@@ -276,7 +282,7 @@ test("create keeps the parent's exact caller after the parent exits and refuses 
     uid: 1000,
     gid: 1000,
     groups: [27, 44],
-    pid: CHILD,
+    contextKey: CHILD,
     umask: 0o022,
   });
   expect(child.staged).toBe(true);
@@ -556,7 +562,10 @@ test("an exit for a reused pid settles alone while a fence still joins the old r
   const started = k.call({ type: "exitProcess", context: CHILD });
   await parked.entered;
   // The pid is free once the old record exited; explicit kernel reuse takes it.
-  const reused = k.table.createProcess({ context: CHILD, caller: { ...CALLER, pid: CHILD } });
+  const reused = k.table.createProcess({
+    context: CHILD,
+    caller: { ...CALLER, contextKey: CHILD },
+  });
   let acknowledged = false;
   const fence = k.call({ type: "fenceSpawnLane", laneId: parked.lane.tag }).then((reply) => {
     acknowledged = true;
@@ -601,9 +610,9 @@ test("a late clone into a successor whose record already exited is refused", asy
   });
   expect(errno(adopted)).toBe(Errno.ESRCH);
   // Explicit kernel reuse of the pid still works.
-  expect(k.table.createProcess({ context: CHILD, caller: { ...CALLER, pid: CHILD } }).alive).toBe(
-    true,
-  );
+  expect(
+    k.table.createProcess({ context: CHILD, caller: { ...CALLER, contextKey: CHILD } }).alive,
+  ).toBe(true);
 });
 
 test("a refused duplicate attach leaves the accepted lane and child untouched", async () => {

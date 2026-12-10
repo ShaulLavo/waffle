@@ -157,7 +157,7 @@ async function createAdmittedGuestHarness() {
     slot: workerProcessState(root).slot,
     pid: root.pid,
     generation: root.generation,
-    vfsPid: parentConn.pid,
+    contextKey: parentConn.contextKey,
     caller: parentConn.caller,
     lane: area.lane,
     body: area.body,
@@ -183,9 +183,9 @@ async function createAdmittedGuestHarness() {
       () => ({}) as never,
     );
     const staged = await sharedFs.attachSpawned(parentConn, {
-      pid: launch.vfsPid,
+      contextKey: launch.contextKey,
       cloned: true,
-      parentPid: parentConn.pid,
+      parentContextKey: parentConn.contextKey,
       parentCaller: parentConn.caller,
       task: { taskPid: launch.transport.pid, parentTaskPid: 0 },
     });
@@ -292,7 +292,7 @@ describe("D1a-3: STAGE_CONTEXT file actions, Phase 1 fork child context, and aut
   test("I6: STAGE_CONTEXT runs ordered posix_spawn actions, drops CLOEXEC before implicit preopens, and preserves parent", async () => {
     const env = await createKernelEnv();
     try {
-      const parentCaller: CallerContext = { pid: 100, uid: 0, gid: 0, umask: 0o022 };
+      const parentCaller: CallerContext = { contextKey: 100, uid: 0, gid: 0, umask: 0o022 };
       const parent = env.attachGuest(parentCaller);
       await parent.client.mkdir("/workspace", 0o755);
       await parent.client.mkdir("/sub", 0o755);
@@ -382,7 +382,7 @@ describe("D1a-3: STAGE_CONTEXT file actions, Phase 1 fork child context, and aut
         sab: childLaneSab,
         doorbellPort: childCh.port2,
         ownerEpoch: env.supervisor.ownerEpoch,
-        caller: { ...parentCaller, pid: 200 },
+        caller: { ...parentCaller, contextKey: 200 },
         slotTable: childSlotSab,
       });
       try {
@@ -424,8 +424,8 @@ describe("D1a-3: STAGE_CONTEXT file actions, Phase 1 fork child context, and aut
   test("I5/I6: failed STAGE_CONTEXT and aborted sameTask staging preserve live context cwd, fds, and POSIX locks", async () => {
     const env = await createKernelEnv();
     try {
-      const parent = env.attachGuest({ pid: 110, uid: 0, gid: 0, umask: 0o022 });
-      const observer = env.attachGuest({ pid: 111, uid: 0, gid: 0, umask: 0o022 });
+      const parent = env.attachGuest({ contextKey: 110, uid: 0, gid: 0, umask: 0o022 });
+      const observer = env.attachGuest({ contextKey: 111, uid: 0, gid: 0, umask: 0o022 });
       await parent.client.mkdir("/work", 0o755);
       await parent.client.mkdir("/other", 0o755);
       await parent.client.chdir("/work");
@@ -541,8 +541,8 @@ describe("D1a-3: STAGE_CONTEXT file actions, Phase 1 fork child context, and aut
   test("I7/I13: FORK_ENTER_CHILD / FORK_EXIT_CHILD reuse parent slotTableSab in place, isolate locks/cwd, and rehydrate dirty slots", async () => {
     const env = await createKernelEnv();
     try {
-      const parent = env.attachGuest({ pid: 120, uid: 0, gid: 0, umask: 0o022 });
-      const peer = env.attachGuest({ pid: 121, uid: 0, gid: 0, umask: 0o022 });
+      const parent = env.attachGuest({ contextKey: 120, uid: 0, gid: 0, umask: 0o022 });
+      const peer = env.attachGuest({ contextKey: 121, uid: 0, gid: 0, umask: 0o022 });
       await parent.client.mkdir("/parent-dir", 0o755);
       await parent.client.mkdir("/child-dir", 0o755);
       await parent.client.chdir("/parent-dir");
@@ -649,9 +649,9 @@ describe("D1a-3: STAGE_CONTEXT file actions, Phase 1 fork child context, and aut
   test("I5/I7: keyed idempotent retiresChildContextKey works on both attachSpawnedLane and pre-attach refusal exitProcess", async () => {
     const env = await createKernelEnv();
     try {
-      const parentCaller: CallerContext = { pid: 130, uid: 0, gid: 0, umask: 0o022 };
+      const parentCaller: CallerContext = { contextKey: 130, uid: 0, gid: 0, umask: 0o022 };
       const parent = env.attachGuest(parentCaller);
-      const observer = env.attachGuest({ pid: 131, uid: 0, gid: 0, umask: 0o022 });
+      const observer = env.attachGuest({ contextKey: 131, uid: 0, gid: 0, umask: 0o022 });
       const auth = await env.attachAuthority();
 
       // Branch A: FORK_EXEC commit where page attachSpawnedLane(..., retiresChildContextKey) runs first.
@@ -791,7 +791,7 @@ describe("D1a-3: STAGE_CONTEXT file actions, Phase 1 fork child context, and aut
       expect(nextAuthorityIncarnation(AUTHORITY_INCARNATION_MAX)).toBe(1);
 
       // 2. Multi-threaded parent (2 active lanes for same pid) refuses FORK_ENTER_CHILD with ENOSYS (WASI 52).
-      const callerMt: CallerContext = { pid: 140, uid: 0, gid: 0, umask: 0o022 };
+      const callerMt: CallerContext = { contextKey: 140, uid: 0, gid: 0, umask: 0o022 };
       const sharedSt = new SharedArrayBuffer(slotTableByteLength(64));
       const laneA = env.attachGuest(callerMt, sharedSt);
       env.attachGuest(callerMt, sharedSt);
@@ -806,7 +806,7 @@ describe("D1a-3: STAGE_CONTEXT file actions, Phase 1 fork child context, and aut
       expect((mtErr as ProcessError).errno).toBe(52); // WASI ENOSYS
 
       // 3. Guest lane sending authority opcode is refused with EBADF.
-      const badGuest = env.attachGuest({ pid: 142, uid: 0, gid: 0, umask: 0o022 });
+      const badGuest = env.attachGuest({ contextKey: 142, uid: 0, gid: 0, umask: 0o022 });
       const guestCtrl = new Int32Array(badGuest.sab, 0, 64);
       Atomics.store(guestCtrl, WORD_OPCODE, AuthorityOpcode.FORK_ENTER_CHILD);
       Atomics.store(guestCtrl, WORD_REQUEST_INCARNATION, 1);
@@ -819,7 +819,7 @@ describe("D1a-3: STAGE_CONTEXT file actions, Phase 1 fork child context, and aut
       expect(Atomics.load(guestCtrl, WORD_ERRNO)).toBe(Errno.EBADF);
 
       // 4. fenceSpawnLane sweeps BOTH an active fork child AND a staged successor, restoring parent lane.
-      const single = env.attachGuest({ pid: 141, uid: 0, gid: 0, umask: 0o022 });
+      const single = env.attachGuest({ contextKey: 141, uid: 0, gid: 0, umask: 0o022 });
       const parentFd = await single.client.open("/before-fence.txt", {
         access: "readwrite",
         create: true,
@@ -881,7 +881,7 @@ describe("D1a-3: STAGE_CONTEXT file actions, Phase 1 fork child context, and aut
       },
     });
     try {
-      const parentCaller: CallerContext = { pid: 150, uid: 0, gid: 0, umask: 0o022 };
+      const parentCaller: CallerContext = { contextKey: 150, uid: 0, gid: 0, umask: 0o022 };
       const parent = env.attachGuest(parentCaller);
       await parent.client.mkdir("/sub", 0o755);
       await parent.client.mkdir("/pre-ro", 0o755);
@@ -937,7 +937,7 @@ describe("D1a-3: STAGE_CONTEXT file actions, Phase 1 fork child context, and aut
         slot: workerProcessState(root).slot,
         pid: root.pid,
         generation: root.generation,
-        vfsPid: parentCaller.pid,
+        contextKey: parentCaller.contextKey,
         vfsLaneId: parent.laneId,
         caller: parentCaller,
         lane: area.lane,
@@ -1016,14 +1016,14 @@ describe("D1a-3: STAGE_CONTEXT file actions, Phase 1 fork child context, and aut
         { kind: "filesystem", resource: "directory", kernelFd: 6 },
       ]);
       // Verify the actual staged kernel child executed every action & installed preopens!
-      const staged1 = env.processTable.requireProcess(launch1.vfsPid);
+      const staged1 = env.processTable.requireProcess(launch1.contextKey);
       expect(staged1.fds.get(0)).toBeDefined();
       expect(staged1.fds.get(2)?.ofd).toBe(staged1.fds.get(0)?.ofd);
       expect(staged1.fds.get(dropFd)).toBeUndefined();
       expect(staged1.fds.get(4)).toBeDefined();
       expect(staged1.fds.get(6)?.rights).toBe(0n);
-      expect(dec.decode(await env.processTable.getcwd(launch1.vfsPid))).toBe("/sub");
-      await env.processTable.exitProcess(launch1.vfsPid);
+      expect(dec.decode(await env.processTable.getcwd(launch1.contextKey))).toBe("/sub");
+      await env.processTable.exitProcess(launch1.contextKey);
 
       // 2. FORK_RESERVE -> FORK_EXEC carrying stageActions + stagePreopens executes in sameTask mode & retires forkChild.
       const reserveLen = writeOwnerForkReserveFixed(imageLane.scratch);
@@ -1076,10 +1076,10 @@ describe("D1a-3: STAGE_CONTEXT file actions, Phase 1 fork child context, and aut
         rightsInheriting: RIGHTS_ALL | RIGHTS_SET_MODE,
         preopen: "/sub",
       });
-      const staged2 = env.processTable.requireProcess(launch2.vfsPid);
+      const staged2 = env.processTable.requireProcess(launch2.contextKey);
       expect(staged2.taskPid).toBe(reservedPid);
-      expect(dec.decode(await env.processTable.getcwd(launch2.vfsPid))).toBe("/sub");
-      await env.processTable.exitProcess(launch2.vfsPid);
+      expect(dec.decode(await env.processTable.getcwd(launch2.contextKey))).toBe("/sub");
+      await env.processTable.exitProcess(launch2.contextKey);
       expect(env.processTable.getByContextKey(forkChildKey)).toBeUndefined();
 
       // 3. Oversized stagePreopens fails E2BIG cleanly before reaching the kernel.
@@ -1107,9 +1107,9 @@ describe("D1a-3: STAGE_CONTEXT file actions, Phase 1 fork child context, and aut
   test("R2-F2: refused committed successor releases dead task's non-CLOEXEC POSIX locks while uncommitted rollback preserves live task's locks", async () => {
     const env = await createKernelEnv();
     try {
-      const parentCaller: CallerContext = { pid: 160, uid: 0, gid: 0, umask: 0o022 };
+      const parentCaller: CallerContext = { contextKey: 160, uid: 0, gid: 0, umask: 0o022 };
       const parent = env.attachGuest(parentCaller);
-      const observer = env.attachGuest({ pid: 161, uid: 0, gid: 0, umask: 0o022 });
+      const observer = env.attachGuest({ contextKey: 161, uid: 0, gid: 0, umask: 0o022 });
       const auth = await env.attachAuthority();
 
       // Part A: Fork child acquires a non-CLOEXEC lock + CLOEXEC lock on taskPid=320.
@@ -1257,8 +1257,8 @@ describe("D1a-3: STAGE_CONTEXT file actions, Phase 1 fork child context, and aut
   test("R2-F3: staged close, closefrom, and replacing dup2 preserve locks on rollback and release them on publishProcess commit", async () => {
     const env = await createKernelEnv();
     try {
-      const parent = env.attachGuest({ pid: 170, uid: 0, gid: 0, umask: 0o022 });
-      const observer = env.attachGuest({ pid: 171, uid: 0, gid: 0, umask: 0o022 });
+      const parent = env.attachGuest({ contextKey: 170, uid: 0, gid: 0, umask: 0o022 });
+      const observer = env.attachGuest({ contextKey: 171, uid: 0, gid: 0, umask: 0o022 });
       const auth = await env.attachAuthority();
 
       const fdKeep = await parent.client.open("/act-keep.txt", {
@@ -1349,7 +1349,7 @@ describe("D1a-3: STAGE_CONTEXT file actions, Phase 1 fork child context, and aut
   test("R2-F4: STAGE_CONTEXT authority codec preserves explicit rights: 0n vs omitted rights for open and preopens", async () => {
     const env = await createKernelEnv();
     try {
-      const parentCaller: CallerContext = { pid: 180, uid: 0, gid: 0, umask: 0o022 };
+      const parentCaller: CallerContext = { contextKey: 180, uid: 0, gid: 0, umask: 0o022 };
       const parent = env.attachGuest(parentCaller);
       await parent.client.mkdir("/zero-dir", 0o755);
       await parent.client.mkdir("/def-dir", 0o755);
@@ -1423,7 +1423,7 @@ describe("D1a-3: STAGE_CONTEXT file actions, Phase 1 fork child context, and aut
         sab: childSab,
         doorbellPort: ch.port2,
         ownerEpoch: env.supervisor.ownerEpoch,
-        caller: { ...parentCaller, pid: 280 },
+        caller: { ...parentCaller, contextKey: 280 },
         slotTable: childSlots,
       });
       try {

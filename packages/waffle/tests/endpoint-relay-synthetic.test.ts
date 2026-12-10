@@ -194,7 +194,7 @@ test(
       expect((await b.run<{ errno: number }>(RelayLaneOp.CLOSE, copy)).errno).toBe(0);
       await eventually(() => releasedCursors.length, 1);
       // A round trip after the release orders any second one before the check.
-      await sharedFs.host.getProcessContext(identity.pid);
+      await sharedFs.host.getProcessContext(identity.contextKey);
       expect(releasedCursors).toEqual(cursorRequests);
       expect(cursors.size).toBe(0);
     });
@@ -261,7 +261,7 @@ for (const microseconds of [0, 150, 300, 600]) {
         expect(a.call("fd_close", fd)).toBe(0);
         expect([0, EBADF]).toContain((await reply).errno);
         await eventually(() => cursors.size, 0);
-        await sharedFs.host.getProcessContext(identity.pid);
+        await sharedFs.host.getProcessContext(identity.contextKey);
         expect(cursors.releasedEarly).toBe(0);
       });
     },

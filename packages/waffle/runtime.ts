@@ -623,7 +623,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
           releaseSpawnLane: (laneId) => filesystem.releaseSpawnLane(laneId),
           onWatchWake: (listener) => filesystem.onWatchWake(listener),
           onOwnerLost: (listener) => filesystem.onOwnerLost(listener),
-          pidForLane: (laneId) => filesystem.pidForLane(laneId),
+          contextForLane: (laneId) => filesystem.contextForLane(laneId),
           serveKernelEndpoints: (server) => filesystem.serveKernelEndpoints(server),
         },
         identities,

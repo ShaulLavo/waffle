@@ -237,13 +237,13 @@ export function createRegistryExecAccessBroker(options: {
   readonly registry: ExecutableRegistry;
   active(sender: WorkerProcessTransport): boolean;
   commandPrograms(sender: WorkerProcessTransport): CommandPrograms | undefined;
-  filesystemPid(sender: WorkerProcessTransport): number;
+  filesystemContextKey(sender: WorkerProcessTransport): number;
 }): ExecAccessBroker {
   return new ExecAccessBroker({
     active: options.active,
     check: async (sender, path, cwd, active, signal, trackPendingVfs) => {
       const cwdArg = cwd === "" ? null : cwd;
-      const cwdContext = cwd === "" ? { pid: options.filesystemPid(sender) } : undefined;
+      const cwdContext = cwd === "" ? { context: options.filesystemContextKey(sender) } : undefined;
       await options.registry.check(
         path,
         cwdArg,

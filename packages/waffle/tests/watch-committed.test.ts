@@ -424,7 +424,7 @@ for (const killed of [false, true])
     if (killed) {
       guest.worker.terminate();
       await guest.stopped;
-      await kernel.exit(guest.connection.pid);
+      await kernel.exit(guest.connection.contextKey);
       expect(kernel.subscriptions()).toBe(0);
       return;
     }

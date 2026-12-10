@@ -417,7 +417,7 @@ test("I1: SharedFilesystem lastFdClosed wakes listener immediately while pin def
       expect(table.listen(listener, 2)).toBe(0);
       expect(ns.has(port)).toBe(true);
 
-      const ctx = await sharedFs.host.getProcessContext(identity.pid);
+      const ctx = await sharedFs.host.getProcessContext(identity.contextKey);
       const [installed] = await sharedFs.host.installSocketFds({
         contextKey: ctx.contextKey,
         contextIncarnation: ctx.contextIncarnation,
@@ -491,7 +491,7 @@ test("Mount-disambiguated SocketKey, POSIX bind/commit/rollback/connect, cwd, sy
       const rootHandle = fs.preopen("/");
       expect(typeof rootHandle).toBe("number");
       if (typeof rootHandle !== "number") throw new Error("preopen failed");
-      const ctx = await sharedFs.host.getProcessContext(identity.pid);
+      const ctx = await sharedFs.host.getProcessContext(identity.contextKey);
 
       // Bind POSIX sockets at /mnt/a/app.sock and /mnt/b/app.sock: identical ino, distinct mountKeys!
       expect(ns.reservePathListener()).toBe(true);

@@ -902,8 +902,8 @@ describe("ProcessABI TTY imports & OwnerRequestLane cancellation", () => {
       slot: root.slot,
       pid: root.pid,
       generation: root.generation,
-      vfsPid: 1,
-      caller: { pid: 1, uid: 0, gid: 0, umask: 0o022 },
+      contextKey: 1,
+      caller: { contextKey: 1, uid: 0, gid: 0, umask: 0o022 },
       lane: area.lane,
       body: area.body,
     });
@@ -1373,7 +1373,7 @@ describe("ProcessABI TTY imports & OwnerRequestLane cancellation", () => {
     const { tableBuf, controller } = makeController();
     const c = makeCaller({ uid: 1000, gid: 1000 });
     const devfs = new DevfsDriver({ ttyTable: tableBuf });
-    const ctx = { pid: 1, uid: 1000, gid: 1000, umask: 0o022 };
+    const ctx = { contextKey: 1, uid: 1000, gid: 1000, umask: 0o022 };
     const ptsDir = await devfs.lookup(ctx, devfs.rootInode, enc.encode("pts"));
     expect(ptsDir).toBeDefined();
 
@@ -1483,8 +1483,8 @@ describe("ProcessABI TTY imports & OwnerRequestLane cancellation", () => {
       slot: root.slot,
       pid: root.pid,
       generation: root.generation,
-      vfsPid: 1,
-      caller: { pid: 1, uid: 0, gid: 0, umask: 0o022 },
+      contextKey: 1,
+      caller: { contextKey: 1, uid: 0, gid: 0, umask: 0o022 },
       lane: area1.lane,
       body: area1.body,
     });
@@ -1522,8 +1522,8 @@ describe("ProcessABI TTY imports & OwnerRequestLane cancellation", () => {
         slot: badRoot.slot,
         pid: badRoot.pid,
         generation: badRoot.generation,
-        vfsPid: 1,
-        caller: { pid: 1, uid: 0, gid: 0, umask: 0o022 },
+        contextKey: 1,
+        caller: { contextKey: 1, uid: 0, gid: 0, umask: 0o022 },
         lane: area2.lane,
         body: area2.body,
         ttyTransfers: [999_999],
@@ -1828,7 +1828,7 @@ describe("ProcessABI TTY imports & OwnerRequestLane cancellation", () => {
           engine: {
             statPath(
               p: Uint8Array,
-              o: { caller: { pid: number; uid: number; gid: number; umask: number } },
+              o: { caller: { contextKey: number; uid: number; gid: number; umask: number } },
             ): Promise<{ kind: string; uid: number; gid: number; ino: bigint }>;
           };
         }
@@ -1837,7 +1837,7 @@ describe("ProcessABI TTY imports & OwnerRequestLane cancellation", () => {
 
       // Grandchild (pid 12) STILL resolves Root A's /dev/pts/0 (uid 1111) after parent 11 exited!
       const stA = await engine.statPath(pts0, {
-        caller: { pid: 12, uid: 1111, gid: 1111, umask: 0o022 },
+        caller: { contextKey: 12, uid: 1111, gid: 1111, umask: 0o022 },
       });
       expect(stA.kind).toBe("device");
       expect(stA.uid).toBe(1111);
@@ -1845,7 +1845,7 @@ describe("ProcessABI TTY imports & OwnerRequestLane cancellation", () => {
 
       // Root B (pid 20) resolves Root B's /dev/pts/0 (uid 2222)!
       const stB = await engine.statPath(pts0, {
-        caller: { pid: 20, uid: 2222, gid: 2222, umask: 0o022 },
+        caller: { contextKey: 20, uid: 2222, gid: 2222, umask: 0o022 },
       });
       expect(stB.kind).toBe("device");
       expect(stB.uid).toBe(2222);
@@ -1854,7 +1854,7 @@ describe("ProcessABI TTY imports & OwnerRequestLane cancellation", () => {
       // Unbound foreign pid (99) NEVER sees Root A or Root B's /dev/pts/0 (even if only 1 table exists)!
       await host.handleRequest({ id: 9, type: "setTtyTable", context: 20, buffer: null });
       await expect(
-        engine.statPath(pts0, { caller: { pid: 99, uid: 0, gid: 0, umask: 0o022 } }),
+        engine.statPath(pts0, { caller: { contextKey: 99, uid: 0, gid: 0, umask: 0o022 } }),
       ).rejects.toThrow(VfsErrnoError);
 
       ctrlA.dispose();
@@ -1874,7 +1874,7 @@ describe("ProcessABI TTY imports & OwnerRequestLane cancellation", () => {
       engine: {
         statPath(
           p: Uint8Array,
-          o: { caller: { pid: number; uid: number; gid: number; umask: number } },
+          o: { caller: { contextKey: number; uid: number; gid: number; umask: number } },
         ): Promise<{ kind: string; uid: number; gid: number }>;
       };
       processTable: {
@@ -1888,7 +1888,7 @@ describe("ProcessABI TTY imports & OwnerRequestLane cancellation", () => {
     const pts0 = enc.encode("/dev/pts/0");
     const statPts0 = (pid: number) =>
       internals.engine.statPath(pts0, {
-        caller: { pid, uid: 1111, gid: 1111, umask: 0o022 },
+        caller: { contextKey: pid, uid: 1111, gid: 1111, umask: 0o022 },
       });
 
     let authKernel: LaneKernel | undefined;
@@ -1915,7 +1915,7 @@ describe("ProcessABI TTY imports & OwnerRequestLane cancellation", () => {
         type: "initProcessCwd",
         context: 10,
         cwd: "/",
-        caller: { pid: 10, uid: 1111, gid: 1111, umask: 0o022 },
+        caller: { contextKey: 10, uid: 1111, gid: 1111, umask: 0o022 },
       });
       const rootContextKey = internals.processTable.getProcess(10)!.contextKey;
 
@@ -1998,7 +1998,7 @@ describe("ProcessABI TTY imports & OwnerRequestLane cancellation", () => {
         sab: guestSab,
         doorbellPort: ch.port1,
         context: 10,
-        caller: { pid: 10, uid: 1111, gid: 1111, umask: 0o022 },
+        caller: { contextKey: 10, uid: 1111, gid: 1111, umask: 0o022 },
         generation: 1,
       });
       ch.port2.close();
@@ -2308,7 +2308,7 @@ describe("ProcessABI TTY imports & OwnerRequestLane cancellation", () => {
     ]);
     const devfs = new DevfsDriver({
       bootTimeNs: mountBootNs,
-      ttyTable: (caller) => tablesByPid.get(caller.pid),
+      ttyTable: (caller) => tablesByPid.get(caller.contextKey),
     });
     const viewA = devfs.attachTtyTable(tableA);
     tablesByPid.set(10, viewA);
@@ -2347,10 +2347,10 @@ describe("ProcessABI TTY imports & OwnerRequestLane cancellation", () => {
         new Uint8Array(0),
       );
 
-      const callerA = { pid: 10, uid: 1000, gid: 1000, umask: 0o022 };
-      const callerUnstamped = { pid: 20, uid: 1000, gid: 1000, umask: 0o022 };
-      const callerForeign = { pid: 30, uid: 1000, gid: 1000, umask: 0o022 };
-      const callerNone = { pid: 40, uid: 1000, gid: 1000, umask: 0o022 };
+      const callerA = { contextKey: 10, uid: 1000, gid: 1000, umask: 0o022 };
+      const callerUnstamped = { contextKey: 20, uid: 1000, gid: 1000, umask: 0o022 };
+      const callerForeign = { contextKey: 30, uid: 1000, gid: 1000, umask: 0o022 };
+      const callerNone = { contextKey: 40, uid: 1000, gid: 1000, umask: 0o022 };
       for (const ino of [5n, 7n]) {
         const a = await devfs.getattr(callerA, ino);
         const n = await devfs.getattr(callerNone, ino);
@@ -2432,18 +2432,18 @@ describe("ProcessABI TTY imports & OwnerRequestLane cancellation", () => {
         engine: {
           statPath(
             path: Uint8Array,
-            opts: { caller: { pid: number; uid: number; gid: number; umask: number } },
+            opts: { caller: { contextKey: number; uid: number; gid: number; umask: number } },
           ): Promise<{ atimeNs: bigint; mtimeNs: bigint; ctimeNs: bigint }>;
         };
       };
       const ptmxStatA = await internals.engine.statPath(enc.encode("/dev/ptmx"), {
-        caller: { pid: 101, uid: 1000, gid: 1000, umask: 0o022 },
+        caller: { contextKey: 101, uid: 1000, gid: 1000, umask: 0o022 },
       });
       const ptmxStatB = await internals.engine.statPath(enc.encode("/dev/ptmx"), {
-        caller: { pid: 202, uid: 1000, gid: 1000, umask: 0o022 },
+        caller: { contextKey: 202, uid: 1000, gid: 1000, umask: 0o022 },
       });
       const ptmxStatNone = await internals.engine.statPath(enc.encode("/dev/ptmx"), {
-        caller: { pid: 999, uid: 1000, gid: 1000, umask: 0o022 },
+        caller: { contextKey: 999, uid: 1000, gid: 1000, umask: 0o022 },
       });
       expect(ptmxStatA.mtimeNs).toBe(vA.bootTimeNs);
       expect(ptmxStatB.mtimeNs).toBe(vB.bootTimeNs);
@@ -2549,7 +2549,7 @@ describe("ProcessABI TTY imports & OwnerRequestLane cancellation", () => {
       await runtime.filesystem.ready();
       const service = await runtime.processes();
       const rootIdentity = runtime.filesystem.createIdentity();
-      rootPidForDone = rootIdentity.pid;
+      rootPidForDone = rootIdentity.contextKey;
       const transport = createWorkerProcessTransport({
         pid: runtime.identities.pid(),
         job: runtime.identities.job(),
@@ -2575,17 +2575,17 @@ describe("ProcessABI TTY imports & OwnerRequestLane cancellation", () => {
       expect(ownerSeenBootNs!).toBeGreaterThan(0n);
       expect(ownerSeenSeq).toBe(2);
       expect(tableView.bootTimeNs).toBe(ownerSeenBootNs!);
-      expect(heldSetTtyPids).toContain(rootIdentity.pid);
+      expect(heldSetTtyPids).toContain(rootIdentity.contextKey);
 
       const internals = fakeFsWorker!.kernel as unknown as {
         engine: {
           statPath(
             path: Uint8Array,
-            opts: { caller: { pid: number; uid: number; gid: number; umask: number } },
+            opts: { caller: { contextKey: number; uid: number; gid: number; umask: number } },
           ): Promise<{ atimeNs: bigint; mtimeNs: bigint; ctimeNs: bigint }>;
         };
       };
-      const caller = { pid: rootIdentity.pid, uid: 1000, gid: 1000, umask: 0o022 };
+      const caller = { contextKey: rootIdentity.contextKey, uid: 1000, gid: 1000, umask: 0o022 };
       const ptmxStat = await internals.engine.statPath(enc.encode("/dev/ptmx"), { caller });
       const ttyStat = await internals.engine.statPath(enc.encode("/dev/tty"), { caller });
       expect(ptmxStat.mtimeNs).toBe(tableView.bootTimeNs);
@@ -2595,7 +2595,7 @@ describe("ProcessABI TTY imports & OwnerRequestLane cancellation", () => {
       // master, peer-opened slave, and inherited /dev/tty endpoints all report the mount timestamp.
       const ctrl = new TtyController(tableBuf);
       controllerToDispose.push(ctrl);
-      const ttyCaller = makeCaller({ pid: rootIdentity.pid, sid: rootIdentity.pid });
+      const ttyCaller = makeCaller({ pid: rootIdentity.contextKey, sid: rootIdentity.contextKey });
       const master = ctrl.openPtmx(ttyCaller, 0);
       ctrl.ioctl(ttyCaller, master.endpointId, TtyIoctl.TIOCSPTLCK, 0, new Uint8Array(0));
       const slave = ctrl.openPeerByMaster(ttyCaller, master.endpointId, 0);

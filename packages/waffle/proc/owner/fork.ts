@@ -92,7 +92,7 @@ export function bodyNeedsAttachment(request: unknown): boolean {
 
 /** Target context for resuming a Page socket lane after a Phase 1 fork rewrite. */
 export type ForkResumeTarget =
-  | { readonly kind: "child"; readonly vfsPid: number; readonly contextKey: bigint }
+  | { readonly kind: "child"; readonly context: number; readonly contextKey: bigint }
   | { readonly kind: "parent" };
 
 /** Control messages from Page acknowledging fork socket-lane fence/resume. */
@@ -265,12 +265,12 @@ export async function serveForkReserve(image: OwnerImage, host: OwnerForkHost): 
     return forkFailure(error);
   }
 
-  let childVfsPid = 0;
+  let childContext = 0;
   let childContextKey = 0n;
   let fenced = false;
   if (host.kernel) {
     // The child's filesystem context key, never a pid: the kernel binds task `childPid` to it.
-    childVfsPid = Atomics.add(
+    childContext = Atomics.add(
       new Int32Array(image.root.vfsAllocator),
       IdentityCounter.NEXT_CONTEXT,
       1,
@@ -285,7 +285,7 @@ export async function serveForkReserve(image: OwnerImage, host: OwnerForkHost): 
         releaseDirectoryTerminalCredit(directory);
         return -ProcessErrno.SRCH;
       }
-      childContextKey = await host.kernel.forkEnterChild(image.vfsLaneId!, childVfsPid, childPid);
+      childContextKey = await host.kernel.forkEnterChild(image.vfsLaneId!, childContext, childPid);
     } catch (error) {
       if (fenced && !image.retired) {
         await host.resumeForkContext?.(image, { kind: "parent" }).catch(() => {});
@@ -308,7 +308,7 @@ export async function serveForkReserve(image: OwnerImage, host: OwnerForkHost): 
     try {
       await host.resumeForkContext(image, {
         kind: "child",
-        vfsPid: childVfsPid,
+        context: childContext,
         contextKey: childContextKey,
       });
     } catch (error) {
@@ -606,9 +606,9 @@ export async function serveForkExec(
     attachment: prepared.needsAttachment,
     transport,
     request: publishedRequest,
-    vfsPid: prepared.vfsPid,
+    contextKey: prepared.contextKey,
     cloned: stage.cloned !== undefined || stage.staged !== undefined,
-    parentVfsPid: image.vfsPid,
+    parentContextKey: image.contextKey,
     parentCaller: image.caller,
     stamp: publishedStamp,
     forkExec: true,

@@ -43,7 +43,7 @@ export function senderRevoked(
 export interface ChildExecAccessState {
   readonly active: boolean;
   readonly hostPrograms: CommandPrograms | undefined;
-  readonly filesystemPid: number;
+  readonly filesystemContextKey: number;
 }
 
 /** Single `ExecAccessBroker` shared across root and child image generations in `BrowserProcessBroker`. */
@@ -71,9 +71,9 @@ export function createBrowserExecAccessBroker(options: {
         options.commands.programsFor(record?.rootPid ?? sender.pid)
       );
     },
-    filesystemPid: (sender) =>
-      options.childState(sender.pid, sender.generation)?.filesystemPid ??
-      filesystemIdentity(sender).pid,
+    filesystemContextKey: (sender) =>
+      options.childState(sender.pid, sender.generation)?.filesystemContextKey ??
+      filesystemIdentity(sender).contextKey,
   });
 }
 

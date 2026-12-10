@@ -175,7 +175,7 @@ test("INSTALL_ENDPOINT refuses guest-chosen pipe ids, zero terminal ids, unknown
   const table = new KernelProcessTable(engine);
   const proc = table.createProcess({
     context: 77,
-    caller: { pid: 77, uid: 0, gid: 0, umask: 0o022 },
+    caller: { contextKey: 77, uid: 0, gid: 0, umask: 0o022 },
   });
   const grant = { base: RIGHT_FD_READ, inheriting: 0n };
   const install = (kind: number, endpointId: number) =>
@@ -275,7 +275,7 @@ test("the kernel posts drop events for socket ends only, never for pipe, termina
       lane.wasi.descriptors.close(devNull);
       // A round trip after the closes orders every drop event before the check.
       lane.fs.getcwd();
-      await sharedFs.host.getProcessContext(identity.pid);
+      await sharedFs.host.getProcessContext(identity.contextKey);
     } finally {
       unsubscribeClosed();
       unsubscribeRef();

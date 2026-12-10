@@ -50,12 +50,12 @@ async function createPhase2Harness() {
   const dispatcher = new VfsKernelDispatcher(engine, supervisor, { processTable });
 
   const clients: VfsGuestClient[] = [];
-  // Each lane's context runs for task `caller.pid`, so locks report it as `l_pid`.
+  // Each lane's context runs for the task with the same number, so locks report it as `l_pid`.
   const spawnLane = (caller: CallerContext): VfsGuestClient => {
-    if (!processTable.getProcess(caller.pid)) {
+    if (!processTable.getProcess(caller.contextKey)) {
       processTable.createProcess({
-        context: caller.pid,
-        task: { taskPid: caller.pid, parentTaskPid: 0 },
+        context: caller.contextKey,
+        task: { taskPid: caller.contextKey, parentTaskPid: 0 },
         caller,
       });
     }
@@ -139,12 +139,12 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K7)", () => {
   test("K5: single-thread vs multi-thread shared-process route parity", async () => {
     const h = await createPhase2Harness();
     try {
-      const caller1: CallerContext = { pid: 101, uid: 0, gid: 0, umask: 0o022 };
+      const caller1: CallerContext = { contextKey: 101, uid: 0, gid: 0, umask: 0o022 };
       const single = h.spawnLane(caller1);
       await runCanonicalCorpus(single, single, "/single-corpus");
 
       // Multi-thread: two distinct SAB lanes attached to the SAME pid sharing ONE ProcessFdTable!
-      const caller2: CallerContext = { pid: 102, uid: 0, gid: 0, umask: 0o022 };
+      const caller2: CallerContext = { contextKey: 102, uid: 0, gid: 0, umask: 0o022 };
       const t1 = h.spawnLane(caller2);
       const t2 = h.spawnLane(caller2);
       await runCanonicalCorpus(t1, t2, "/threaded-corpus");
@@ -156,7 +156,7 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K7)", () => {
   test("K6 & K7: fork OFD sharing vs POSIX/OFD locks, close-any lock release, exec FD_CLOEXEC, monotonic rights, and signal EINTR", async () => {
     const h = await createPhase2Harness();
     try {
-      const parentCaller: CallerContext = { pid: 200, uid: 0, gid: 0, umask: 0o022 };
+      const parentCaller: CallerContext = { contextKey: 200, uid: 0, gid: 0, umask: 0o022 };
       const parent = h.spawnLane(parentCaller);
 
       const fdKeep = await parent.open("/shared.txt", {
@@ -178,7 +178,7 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K7)", () => {
 
       // Monotonic rights attenuation: dropping WRITE prevents write and cannot be escalated back!
       const fdRo = await parent.dup(fdKeep);
-      const parentFds = h.processTable.requireProcess(parentCaller.pid).fds;
+      const parentFds = h.processTable.requireProcess(parentCaller.contextKey).fds;
       const readOnlyBase = wasiBaseWithin(FD_RIGHT_READ | FD_RIGHT_STAT, false);
       const narrowed = parentFds.narrowGrant(fdRo, readOnlyBase, WASI_GRANT_ALL, {
         kernelRights: true,
@@ -210,7 +210,7 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K7)", () => {
 
       // Fork child pid 201 sharing OFDs with parent!
       await h.processTable.forkProcess(200, 201, 201);
-      const child = h.spawnLane({ pid: 201, uid: 0, gid: 0, umask: 0o022 });
+      const child = h.spawnLane({ contextKey: 201, uid: 0, gid: 0, umask: 0o022 });
 
       // Child shares OFD offset with parent!
       const cbuf = new Uint8Array(4);
@@ -254,7 +254,7 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K7)", () => {
       await parkedExit;
 
       // Meanwhile, an unrelated process 202 STILL sees the OFD lock on [5, 10) held by the shared OFD!
-      const outsider = h.spawnLane({ pid: 202, uid: 0, gid: 0, umask: 0o022 });
+      const outsider = h.spawnLane({ contextKey: 202, uid: 0, gid: 0, umask: 0o022 });
       const outFd = await outsider.open("/shared.txt", { access: "readwrite" });
       const ofdConflict = await outsider.fcntlGetLock(outFd, {
         style: "ofd",
@@ -302,9 +302,9 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K7)", () => {
   test("Responsiveness: runnable dispatch stays responsive while a thread is parked on F_SETLKW", async () => {
     const h = await createPhase2Harness();
     try {
-      const holder = h.spawnLane({ pid: 500, uid: 0, gid: 0, umask: 0o022 });
-      const tLock = h.spawnLane({ pid: 501, uid: 0, gid: 0, umask: 0o022 });
-      const tRunner = h.spawnLane({ pid: 501, uid: 0, gid: 0, umask: 0o022 });
+      const holder = h.spawnLane({ contextKey: 500, uid: 0, gid: 0, umask: 0o022 });
+      const tLock = h.spawnLane({ contextKey: 501, uid: 0, gid: 0, umask: 0o022 });
+      const tRunner = h.spawnLane({ contextKey: 501, uid: 0, gid: 0, umask: 0o022 });
 
       const lockFileHolder = await holder.open("/contended.lock", {
         access: "readwrite",
@@ -354,7 +354,7 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K7)", () => {
   test("K5 & K6 real Worker: dedicated Worker shares pid/cwd/FD table and wakes from Atomics.wait with EINTR", async () => {
     const h = await createPhase2Harness();
     const pid = 600;
-    const caller: CallerContext = { pid, uid: 0, gid: 0, umask: 0o022 };
+    const caller: CallerContext = { contextKey: pid, uid: 0, gid: 0, umask: 0o022 };
     const mainLane = h.spawnLane(caller);
 
     const workerLane = h.supervisor.admitLane();
@@ -398,7 +398,7 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K7)", () => {
           laneId: workerLane.view.laneId,
           sab: workerLane.view.sab,
           ownerEpoch: workerLane.ownerEpoch,
-          pid,
+          context: pid,
           sharedFd,
           lockWaitFd,
         },
@@ -433,7 +433,7 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K7)", () => {
   test("Adversarial K5-K7 edge cases: symlink chdir/dotdot and idle signal", async () => {
     const h = await createPhase2Harness();
     try {
-      const proc = h.spawnLane({ pid: 700, uid: 0, gid: 0, umask: 0o022 });
+      const proc = h.spawnLane({ contextKey: 700, uid: 0, gid: 0, umask: 0o022 });
 
       // 1. Signal delivered while lane is IDLE must NOT poison the next syscall!
       h.processTable.deliverSignal(700, 28); // SIGWINCH on idle lane
@@ -462,7 +462,7 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K7)", () => {
   test("shared OFD across fork, FD-slot lock cancel & non-stale POSIX release, and exitProcess lane retirement", async () => {
     const h = await createPhase2Harness();
     try {
-      const p1 = h.spawnLane({ pid: 810, uid: 0, gid: 0, umask: 0o022 });
+      const p1 = h.spawnLane({ contextKey: 810, uid: 0, gid: 0, umask: 0o022 });
       const fd = await p1.open("/shared-ofd.txt", {
         access: "readwrite",
         create: true,
@@ -472,18 +472,18 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K7)", () => {
 
       // Fork shares ONE CanonicalOfd: F_SETFL O_NONBLOCK and O_APPEND propagate across fork!
       await h.processTable.forkProcess(810, 811, 811);
-      const child = h.spawnLane({ pid: 811, uid: 0, gid: 0, umask: 0o022 });
+      const child = h.spawnLane({ contextKey: 811, uid: 0, gid: 0, umask: 0o022 });
       await p1.fcntlFd(fd, FcntlFdCmd.F_SETFL, BigInt(STATUS_FLAG_NONBLOCK | STATUS_FLAG_APPEND));
       const childFl = Number(await child.fcntlFd(fd, FcntlFdCmd.F_GETFL));
       expect((childFl & STATUS_FLAG_NONBLOCK) !== 0).toBe(true);
       expect((childFl & STATUS_FLAG_APPEND) !== 0).toBe(true);
 
       await h.processTable.forkProcess(810, 812, 812);
-      const exitChild = h.spawnLane({ pid: 812, uid: 0, gid: 0, umask: 0o022 });
+      const exitChild = h.spawnLane({ contextKey: 812, uid: 0, gid: 0, umask: 0o022 });
 
       // Closing waiting FD cancels parked F_SETLKW with EBADF immediately, AND later dropping
       // child's shared copy MUST NOT release a fresh POSIX lock acquired by parent after closing!
-      const p1b = h.spawnLane({ pid: 810, uid: 0, gid: 0, umask: 0o022 });
+      const p1b = h.spawnLane({ contextKey: 810, uid: 0, gid: 0, umask: 0o022 });
       await child.fcntlLock(fd, { style: "posix", type: "exclusive", start: 0n, length: 4n });
       const parked = p1.fcntlLock(fd, {
         style: "posix",
@@ -502,7 +502,7 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K7)", () => {
       const p1NewFd = await p1.open("/shared-ofd.txt", { access: "readwrite" });
       await p1.fcntlLock(p1NewFd, { style: "posix", type: "exclusive", start: 0n, length: 4n });
       await child.closeFd(fd);
-      const observer = h.spawnLane({ pid: 813, uid: 0, gid: 0, umask: 0o022 });
+      const observer = h.spawnLane({ contextKey: 813, uid: 0, gid: 0, umask: 0o022 });
       const obsFd = await observer.open("/shared-ofd.txt", { access: "readwrite" });
       const conflict = await observer.fcntlGetLock(obsFd, {
         style: "posix",
@@ -525,7 +525,7 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K7)", () => {
   test("inode-bound cwd survives rename, ignores recreated old path, and unlinked cwd fails ENOENT", async () => {
     const h = await createPhase2Harness();
     try {
-      const proc = h.spawnLane({ pid: 820, uid: 0, gid: 0, umask: 0o022 });
+      const proc = h.spawnLane({ contextKey: 820, uid: 0, gid: 0, umask: 0o022 });
       await proc.mkdir("/cwd-old", 0o755);
       await proc.chdir("/cwd-old");
       const f = await proc.open("inside.txt", {
@@ -599,7 +599,7 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K7)", () => {
   test("exit PID lock reuse, poll sub cleanup, and O_SYNC F_GETFL", async () => {
     const h = await createPhase2Harness();
     try {
-      const rootCaller: CallerContext = { pid: 900, uid: 0, gid: 0, umask: 0o022 };
+      const rootCaller: CallerContext = { contextKey: 900, uid: 0, gid: 0, umask: 0o022 };
       const p1 = h.spawnLane(rootCaller);
       const syncFd = await p1.open("/r3-lock", {
         access: "readwrite",
@@ -629,7 +629,7 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K7)", () => {
       });
       await exitPromise;
       // Replacement process's POSIX lock MUST still be held after old exitPromise finishes!
-      const pOther = h.spawnLane({ pid: 901, uid: 0, gid: 0, umask: 0o022 });
+      const pOther = h.spawnLane({ contextKey: 901, uid: 0, gid: 0, umask: 0o022 });
       const otherFd = await pOther.open("/r3-lock", { access: "readwrite" });
       const conflict = await pOther.fcntlGetLock(otherFd, {
         style: "posix",

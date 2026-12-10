@@ -70,61 +70,61 @@ const LOCK_WHENCE_BY_CODE = ["set", "current", "end"] as const;
 /** Dispatch Phase 2 canonical opcodes (`dup2`, `fcntl`, `chdir`/`getcwd`, `umask`, `poll`). */
 export async function dispatchPhase2Op(
   host: Phase2DispatchHost,
-  pid: number,
+  context: number,
   req: Phase2OpRequest,
   signal: AbortSignal,
 ): Promise<boolean> {
   switch (req.opcode) {
     case VfsOpcode.DUP2:
-      handleDup2(host, pid, req);
+      handleDup2(host, context, req);
       return true;
     case VfsOpcode.DESCRIBE_SLOT:
-      handleDescribeSlot(host, pid, req);
+      handleDescribeSlot(host, context, req);
       return true;
     case VfsOpcode.NARROW_GRANT:
-      handleNarrowGrant(host, pid, req);
+      handleNarrowGrant(host, context, req);
       return true;
     case VfsOpcode.INSTALL_ENDPOINT:
-      handleInstallEndpoint(host, pid, req);
+      handleInstallEndpoint(host, context, req);
       return true;
     case VfsOpcode.INSTALL_PIPE:
-      handleInstallPipe(host, pid, req);
+      handleInstallPipe(host, context, req);
       return true;
     case VfsOpcode.CLOSE_MANY:
-      handleCloseMany(host, pid, req);
+      handleCloseMany(host, context, req);
       return true;
     case VfsOpcode.RESERVE_FD:
-      host.processTable.requireProcess(pid).fds.reserveFd(Number(req.arg0));
+      host.processTable.requireProcess(context).fds.reserveFd(Number(req.arg0));
       host.finishOk(0n, 0);
       return true;
     case VfsOpcode.FCNTL_FD:
-      handleFcntlFd(host, pid, req);
+      handleFcntlFd(host, context, req);
       return true;
     case VfsOpcode.FCNTL_LOCK:
-      await handleFcntlLock(host, pid, req, signal);
+      await handleFcntlLock(host, context, req, signal);
       return true;
     case VfsOpcode.CHDIR:
-      await handleChdir(host, pid, req);
+      await handleChdir(host, context, req);
       return true;
     case VfsOpcode.FCHDIR:
-      await handleFchdir(host, pid, req);
+      await handleFchdir(host, context, req);
       return true;
     case VfsOpcode.GETCWD:
-      await handleGetcwd(host, pid);
+      await handleGetcwd(host, context);
       return true;
     case VfsOpcode.UMASK:
-      host.finishOk(BigInt(host.processTable.exchangeUmask(pid, Number(req.arg0 & 0o777n))), 0);
+      host.finishOk(BigInt(host.processTable.exchangeUmask(context, Number(req.arg0 & 0o777n))), 0);
       return true;
     case VfsOpcode.POLL:
-      await handlePoll(host, pid, req, signal);
+      await handlePoll(host, context, req, signal);
       return true;
     default:
       return false;
   }
 }
 
-function handleDup2(host: Phase2DispatchHost, pid: number, req: Phase2OpRequest): void {
-  const proc = host.processTable.requireProcess(pid);
+function handleDup2(host: Phase2DispatchHost, context: number, req: Phase2OpRequest): void {
+  const proc = host.processTable.requireProcess(context);
   const oldFd = Number(req.arg0);
   const newFd = Number(req.arg1);
   const expectedSrcIncarnation = Number((req.arg2 >> 32n) & 0xffff_ffffn) || undefined;
@@ -168,15 +168,15 @@ function expectedSlotIncarnation(value: number | bigint): number | undefined {
   return incarnation === 0 ? undefined : incarnation;
 }
 
-function handleDescribeSlot(host: Phase2DispatchHost, pid: number, req: Phase2OpRequest): void {
-  const proc = host.processTable.requireProcess(pid);
+function handleDescribeSlot(host: Phase2DispatchHost, context: number, req: Phase2OpRequest): void {
+  const proc = host.processTable.requireProcess(context);
   const description = proc.fds.describe(Number(req.arg0), expectedSlotIncarnation(req.arg1));
   const length = encodeSlotDescription(description, host.getPayloadView());
   host.finishOk(BigInt(description.fd), length);
 }
 
-function handleNarrowGrant(host: Phase2DispatchHost, pid: number, req: Phase2OpRequest): void {
-  const proc = host.processTable.requireProcess(pid);
+function handleNarrowGrant(host: Phase2DispatchHost, context: number, req: Phase2OpRequest): void {
+  const proc = host.processTable.requireProcess(context);
   const preopen = req.payload.byteLength > 0 ? decodePathBytes(req.payload) : undefined;
   const payload = host.getPayloadView();
   assertDescriptionFits(preopen, payload.byteLength);
@@ -189,8 +189,12 @@ function handleNarrowGrant(host: Phase2DispatchHost, pid: number, req: Phase2OpR
   host.finishOk(BigInt(description.fd), length);
 }
 
-function handleInstallEndpoint(host: Phase2DispatchHost, pid: number, req: Phase2OpRequest): void {
-  const proc = host.processTable.requireProcess(pid);
+function handleInstallEndpoint(
+  host: Phase2DispatchHost,
+  context: number,
+  req: Phase2OpRequest,
+): void {
+  const proc = host.processTable.requireProcess(context);
   const exact = (req.flags & EndpointInstallFlag.EXACT_FD) !== 0;
   const kind = (req.flags & EndpointInstallFlag.KIND_MASK) as SlotKindValue;
   const fd = proc.fds.installEndpoint(
@@ -218,8 +222,8 @@ function installPayload(
   return cursor === undefined ? {} : { cursor };
 }
 
-function handleInstallPipe(host: Phase2DispatchHost, pid: number, req: Phase2OpRequest): void {
-  const proc = host.processTable.requireProcess(pid);
+function handleInstallPipe(host: Phase2DispatchHost, context: number, req: Phase2OpRequest): void {
+  const proc = host.processTable.requireProcess(context);
   const rings = decodePipeRings(req.payload, 2);
   const [readFd, writeFd] = proc.fds.installPipe({
     cloexec: (req.flags & EndpointInstallFlag.CLOEXEC) !== 0,
@@ -240,8 +244,8 @@ function handleInstallPipe(host: Phase2DispatchHost, pid: number, req: Phase2OpR
  * payload holds one verdict byte per entry: `ReplyFlagBit.RELEASE_HERE` when the lane releases
  * that held entry's ring now.
  */
-function handleCloseMany(host: Phase2DispatchHost, pid: number, req: Phase2OpRequest): void {
-  const proc = host.processTable.requireProcess(pid);
+function handleCloseMany(host: Phase2DispatchHost, context: number, req: Phase2OpRequest): void {
+  const proc = host.processTable.requireProcess(context);
   const slots = decodeSlotCloses(req.payload, Number(BigInt.asUintN(32, req.arg0)));
   const verdicts = host.getPayloadView().subarray(0, slots.length);
   verdicts.fill(0);
@@ -273,8 +277,8 @@ function handleCloseMany(host: Phase2DispatchHost, pid: number, req: Phase2OpReq
   throw failure;
 }
 
-function handleFcntlFd(host: Phase2DispatchHost, pid: number, req: Phase2OpRequest): void {
-  const proc = host.processTable.requireProcess(pid);
+function handleFcntlFd(host: Phase2DispatchHost, context: number, req: Phase2OpRequest): void {
+  const proc = host.processTable.requireProcess(context);
   const fd = Number(req.arg0);
   const cmd = req.flags;
   const expectedIncarnation = req.arg2 !== 0n ? Number(req.arg2) : undefined;
@@ -310,11 +314,11 @@ function handleFcntlFd(host: Phase2DispatchHost, pid: number, req: Phase2OpReque
 
 async function handleFcntlLock(
   host: Phase2DispatchHost,
-  pid: number,
+  context: number,
   req: Phase2OpRequest,
   signal: AbortSignal,
 ): Promise<void> {
-  const proc = host.processTable.requireProcess(pid);
+  const proc = host.processTable.requireProcess(context);
   const entry = proc.fds.require(Number(req.arg0), FD_RIGHT_LOCK);
   if (entry.ofd.resource.kind !== OfdResourceKind.VFS) {
     throw new VfsErrnoError(Errno.EINVAL, "fcntl record locks require a VFS file descriptor");
@@ -402,26 +406,26 @@ async function handleFcntlGetLock(
 
 async function handleChdir(
   host: Phase2DispatchHost,
-  pid: number,
+  context: number,
   req: Phase2OpRequest,
 ): Promise<void> {
-  await host.processTable.chdir(pid, req.payload);
+  await host.processTable.chdir(context, req.payload);
   host.bumpNamespaceEpoch();
   host.finishOk(0n, 0);
 }
 
 async function handleFchdir(
   host: Phase2DispatchHost,
-  pid: number,
+  context: number,
   req: Phase2OpRequest,
 ): Promise<void> {
-  await host.processTable.fchdir(pid, Number(req.arg0));
+  await host.processTable.fchdir(context, Number(req.arg0));
   host.bumpNamespaceEpoch();
   host.finishOk(0n, 0);
 }
 
-async function handleGetcwd(host: Phase2DispatchHost, pid: number): Promise<void> {
-  const cwd = await host.processTable.getcwd(pid);
+async function handleGetcwd(host: Phase2DispatchHost, context: number): Promise<void> {
+  const cwd = await host.processTable.getcwd(context);
   if (cwd.byteLength > LANE_PAYLOAD_BYTES) {
     throw new VfsErrnoError(Errno.ERANGE, "cwd exceeds lane payload");
   }
@@ -431,11 +435,11 @@ async function handleGetcwd(host: Phase2DispatchHost, pid: number): Promise<void
 
 async function handlePoll(
   host: Phase2DispatchHost,
-  pid: number,
+  context: number,
   req: Phase2OpRequest,
   signal: AbortSignal,
 ): Promise<void> {
-  const proc = host.processTable.requireProcess(pid);
+  const proc = host.processTable.requireProcess(context);
   const count = Number(req.arg0);
   const timeoutMs = Number(req.arg1);
   if (!Number.isInteger(count) || count < 0 || count * 8 > req.payload.byteLength) {

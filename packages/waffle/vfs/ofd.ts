@@ -246,7 +246,7 @@ export function createOpenFileHandle(
   };
   const lockTarget = () => ({ fsId: shared.mount.fsId, ino: shared.inode });
   const resolveLockHolder = (override?: LockHolderOverride) => ({
-    pid: override?.pid ?? caller.pid,
+    pid: override?.pid ?? caller.contextKey,
     ofdId: shared.id,
     fdId: override?.fdId ?? fdId,
   });

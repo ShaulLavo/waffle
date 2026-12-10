@@ -128,7 +128,7 @@ test("a thread service reports SOCKET_DGRAM for an inherited UDP socket", async 
       );
       const service = new ThreadService({
         directory: "thread-socket-filetype",
-        pid: child.pid,
+        pid: child.contextKey,
         memory: new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true }),
         filesystem: fs,
         descriptors: wasi.descriptors,
@@ -137,7 +137,7 @@ test("a thread service reports SOCKET_DGRAM for an inherited UDP socket", async 
       const ask = (kind: typeof ThreadOp.FdStat | typeof ThreadOp.Stat, fd: number) =>
         service.submit(
           {
-            thread: { directory: "thread-socket-filetype", pid: child.pid, tid: 1 },
+            thread: { directory: "thread-socket-filetype", pid: child.contextKey, tid: 1 },
             sequence: ++sequence,
           },
           { kind, fd },

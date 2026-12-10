@@ -99,12 +99,12 @@ async function createAsyncVfsFixture(options?: {
   let activations = 0;
   let launches = 0;
   let transfers = 0;
-  const lookups: { path: string; cwdPid?: number }[] = [];
+  const lookups: { path: string; cwdContextKey?: number }[] = [];
 
   const reg = createMockVfsExecutableRegistry({
     lookup: async (path, cwdContext) => {
-      const cwdPid = cwdContext && "pid" in cwdContext ? cwdContext.pid : undefined;
-      lookups.push({ path, ...(cwdPid === undefined ? {} : { cwdPid }) });
+      const cwdContextKey = cwdContext && "context" in cwdContext ? cwdContext.context : undefined;
+      lookups.push({ path, ...(cwdContextKey === undefined ? {} : { cwdContextKey }) });
       if (deferred) {
         lookupStarted?.resolve();
         await deferred.promise;
@@ -386,9 +386,9 @@ test("Worker Wasm guest and ProcessSupervisor.execAccess return identical outcom
       );
     }
     // Empty cwd forwarded the caller's kernel filesystem PID via cwdContext.
-    expect(f.lookups.some((l) => l.path === "local-tool" && l.cwdPid === f.fsIdentity.pid)).toBe(
-      true,
-    );
+    expect(
+      f.lookups.some((l) => l.path === "local-tool" && l.cwdContextKey === f.fsIdentity.contextKey),
+    ).toBe(true);
 
     // Live revalidation after unregister (-ENOEXEC) and unlink (-ENOENT).
     f.unregister("/bin/guest");

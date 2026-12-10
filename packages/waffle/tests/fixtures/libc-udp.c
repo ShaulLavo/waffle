@@ -296,15 +296,45 @@ static void test_dual_stack_and_conflicts(void) {
   CHECK(close(dual) == 0);
 }
 
+enum {
+  /* The largest UDP payloads: 65,535 less the 8-byte UDP header, and for IPv4 its 20-byte header. */
+  MAX_IPV4_PAYLOAD = 65507,
+  MAX_IPV6_PAYLOAD = 65527,
+};
+
 static void test_limits(void) {
   int server = udp4_bound(0);
   int client = socket(AF_INET, SOCK_DGRAM, 0);
-  static char big[65508];
+  static char big[MAX_IPV6_PAYLOAD + 1];
   struct sockaddr_in to = loopback4(port_of(server));
-  CHECK(sendto(client, big, sizeof(big), 0, (struct sockaddr *)&to, sizeof(to)) == -1 &&
+  CHECK(sendto(client, big, MAX_IPV4_PAYLOAD + 1, 0, (struct sockaddr *)&to, sizeof(to)) == -1 &&
         errno == EMSGSIZE);
-  CHECK(sendto(client, big, sizeof(big) - 1, 0, (struct sockaddr *)&to, sizeof(to)) == 65507);
-  CHECK(recv(server, big, sizeof(big), MSG_TRUNC) == 65507);
+  CHECK(sendto(client, big, MAX_IPV4_PAYLOAD, 0, (struct sockaddr *)&to, sizeof(to)) ==
+        MAX_IPV4_PAYLOAD);
+  CHECK(recv(server, big, sizeof(big), MSG_TRUNC) == MAX_IPV4_PAYLOAD);
+
+  // IPv6 traffic carries 20 bytes more; IPv4 traffic from a dual-stack socket does not.
+  int dual = socket(AF_INET6, SOCK_DGRAM, 0);
+  int server6 = socket(AF_INET6, SOCK_DGRAM, 0);
+  struct sockaddr_in6 any6 = address6(&in6addr_any, 0);
+  CHECK(bind(server6, (struct sockaddr *)&any6, sizeof(any6)) == 0);
+  struct sockaddr_in6 to6 = address6(&in6addr_loopback, port_of(server6));
+  CHECK(sendto(dual, big, MAX_IPV6_PAYLOAD + 1, 0, (struct sockaddr *)&to6, sizeof(to6)) == -1 &&
+        errno == EMSGSIZE);
+  CHECK(sendto(dual, big, MAX_IPV6_PAYLOAD, 0, (struct sockaddr *)&to6, sizeof(to6)) ==
+        MAX_IPV6_PAYLOAD);
+  CHECK(recv(server6, big, sizeof(big), MSG_TRUNC) == MAX_IPV6_PAYLOAD);
+  struct in6_addr mapped;
+  CHECK(inet_pton(AF_INET6, "::ffff:127.0.0.1", &mapped) == 1);
+  struct sockaddr_in6 mapped_to = address6(&mapped, port_of(server));
+  CHECK(sendto(dual, big, MAX_IPV4_PAYLOAD + 1, 0, (struct sockaddr *)&mapped_to,
+               sizeof(mapped_to)) == -1 &&
+        errno == EMSGSIZE);
+  CHECK(sendto(dual, big, MAX_IPV4_PAYLOAD, 0, (struct sockaddr *)&mapped_to, sizeof(mapped_to)) ==
+        MAX_IPV4_PAYLOAD);
+  CHECK(recv(server, big, sizeof(big), MSG_TRUNC) == MAX_IPV4_PAYLOAD);
+  CHECK(close(dual) == 0);
+  CHECK(close(server6) == 0);
 
   // A full receive buffer drops whole datagrams; the sender never sees an error. Each
   // 1,000-byte record is charged with its 24-byte header, so 4,096 bytes hold four.

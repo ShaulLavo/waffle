@@ -266,13 +266,13 @@ export class LaneKernel {
   }
 
   /**
-   * Retire a context without releasing its task's inherited POSIX locks (I5). `pid` names the
-   * context key the owner drew, never a process id.
+   * Retire a context without releasing its task's inherited POSIX locks (I5), by the context the
+   * owner drew or by its kernel `contextKey`.
    */
   async retireContext(
-    target: { readonly pid: number } | { readonly contextKey: bigint },
+    target: { readonly context: number } | { readonly contextKey: bigint },
   ): Promise<void> {
-    const arg0 = "pid" in target ? BigInt(target.pid) : 0n;
+    const arg0 = "context" in target ? BigInt(target.context) : 0n;
     const arg1 = "contextKey" in target ? target.contextKey : 0n;
     const reply = await this.turn(() =>
       this.call(AuthorityOpcode.RETIRE_CONTEXT, {

@@ -2,6 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { Errno } from "../vfs/errno.js";
 import { slotTableByteLength } from "../vfs/kernel/index.js";
 import { NO_TASK, type TaskBinding } from "../vfs/kernel/task-binding.js";
+import { callersEqual } from "../vfs/transport/dispatcher-state.js";
 import { VfsGuestClient } from "../vfs/transport/index.js";
 import type { CallerContext } from "../vfs/types.js";
 import { createKernelEnv, makeLaneSab, type KernelEnv } from "./helpers/authority-kernel-env.js";
@@ -16,7 +17,12 @@ afterEach(async () => {
   for (const env of envs.splice(0)) await env.dispose();
 });
 
-const caller = (context: number): CallerContext => ({ pid: context, uid: 0, gid: 0, umask: 0o022 });
+const caller = (context: number): CallerContext => ({
+  contextKey: context,
+  uid: 0,
+  gid: 0,
+  umask: 0o022,
+});
 const decoder = new TextDecoder();
 const RANGE = { style: "posix", type: "exclusive", length: 8n } as const;
 
@@ -121,6 +127,40 @@ test("every route that makes a context binds the owner task it runs for", async 
   expect(taskOf(env, 46)).toEqual({ taskPid: NO_TASK, parentTaskPid: NO_TASK });
 });
 
+test("every route that makes a context gives its caller that context's key", async () => {
+  const env = await kernelEnv();
+  const parent = guest(env, 80, { taskPid: 41, parentTaskPid: 1 });
+  const fd = await parent.client.open("/caller", { access: "readwrite", create: true });
+  const auth = await env.attachAuthority();
+  await auth.kernel.stageContext({
+    parentContext: 80,
+    childContext: 81,
+    task: { taskPid: 42, parentTaskPid: 41 },
+  });
+  await auth.kernel.spawnFds(80, 82, [fd], { taskPid: 43, parentTaskPid: 41 });
+  const childKey = await auth.kernel.forkEnterChild(parent.laneId, 83, 44);
+  await auth.kernel.stageContext({ parentContextKey: childKey, childContext: 84, sameTask: true });
+  const created = await attachSpawned(env, 901, 85, 80, "create");
+  try {
+    // Each child is made from its parent's caller, yet names its own context, so a sibling lane
+    // that attaches with the context's caller compares equal to it.
+    for (const context of [80, 81, 82, 83, 84, 85]) {
+      const recorded = env.processTable.requireProcess(context).caller;
+      expect(recorded.contextKey).toBe(context);
+      expect(callersEqual(recorded, caller(context))).toBe(true);
+    }
+  } finally {
+    created.close();
+  }
+});
+
+test("caller equality compares the context key with the credentials, never the umask", () => {
+  expect(callersEqual(caller(90), caller(90))).toBe(true);
+  expect(callersEqual(caller(90), { ...caller(90), umask: 0o077 })).toBe(true);
+  expect(callersEqual(caller(90), caller(91))).toBe(false);
+  expect(callersEqual(caller(90), { ...caller(90), uid: 1000 })).toBe(false);
+});
+
 test("F_GETLK names the owning task for parent, fork child and embedder locks", async () => {
   const env = await kernelEnv();
   const parent = guest(env, 50, { taskPid: 21, parentTaskPid: 1 });
@@ -212,7 +252,7 @@ test("a fork exec resolves in the parent context's active fork child, never by t
   const childKey = await auth.kernel.forkEnterChild(parent.laneId, 71, 42);
   await parent.client.chdir("/child-dir");
   const forkCwd = () =>
-    env.processTable.withCwdRefForContext({ forkParentPid: 70 }, async (cwd) =>
+    env.processTable.withCwdRefForContext({ forkParentContext: 70 }, async (cwd) =>
       decoder.decode(await env.engine.reconstructRetainedDirPath(cwd!)),
     );
   expect(await forkCwd()).toBe("/child-dir");
