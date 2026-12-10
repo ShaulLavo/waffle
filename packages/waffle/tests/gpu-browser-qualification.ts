@@ -197,7 +197,26 @@ async function command(page: Page, request: PageRequest): Promise<Record<string,
   );
 }
 
+/** Screenshots a settled capture needs at most before the page is treated as hung. */
+const SETTLE_CAPTURES = 20;
+
+/**
+ * The page's pixels once two consecutive screenshots agree. WebKit 27.2 (Playwright build 2388)
+ * returns the previous composite for the first screenshot after a transferred canvas receives its
+ * first frame; the next screenshot shows the frame. A blank capture therefore proves nothing until
+ * a second one confirms it.
+ */
 async function pixels(page: Page): Promise<Pixels> {
+  let previous = await capture(page);
+  for (let attempt = 1; attempt < SETTLE_CAPTURES; attempt++) {
+    const current = await capture(page);
+    if (JSON.stringify(current) === JSON.stringify(previous)) return current;
+    previous = current;
+  }
+  throw new Error(`Screenshots did not settle: ${JSON.stringify(previous)}`);
+}
+
+async function capture(page: Page): Promise<Pixels> {
   const image = await page.screenshot({
     clip: { x: 0, y: 0, width: canvasSize, height: canvasSize },
     animations: "disabled",
