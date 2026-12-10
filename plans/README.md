@@ -30,6 +30,8 @@ Approved (2026-12-10): [FIFO file type in Rust std programs](rust-std-fifo-filet
 
 Approved (2026-12-10): [FIFO ends across processes](fifo-ends-across-processes.md), so exec, spawn and fork carry a FIFO end; until then only the opening process can use one.
 
+Approved (2026-12-10): [Device mark on open descriptors](device-mark.md), so `fd_fdstat_get` reports devices as character devices from every thread and process, plus the `/dev/full` empty write and device `lseek`.
+
 Idea: [Shared libc follow-ups](shared-libc-followups.md), renaming the shared startup object.
 
 Approved, scheduled later: [Endpoint slot follow-ups](endpoint-slot-followups.md), a `DUP2` move
