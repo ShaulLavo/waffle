@@ -244,6 +244,30 @@ The libc suite builds guest binaries with a pinned wasi-sdk and runs them under 
 
 Run `bun run format:check` and `bun run test:ci` after a docs change. Public pages live in `docs/` and never link into `.internal/` or `plans/`. Several source files point at a doc path, so check with `grep -rn "docs/" --include='*.ts' .` before you move or rename a page.
 
+## Changesets
+
+A pull request that changes a file `@waffle-os/runtime` or `@waffle-os/relay` publishes must add a
+changeset. Run `bunx changeset`, pick each changed package, choose `patch`, and describe the change
+for its users. The Version Packages pull request turns those files into the changelogs.
+
+If the change releases nothing a user could notice, run `bunx changeset --empty` instead. It adds a
+changeset holding only `---` and `---`, which releases nothing and records that the pull request
+chose not to.
+
+CI enforces this in the Core job with `tools/ci-changeset-check.ts`. It packs both packages at the
+pull request's merge base and head with `bun pm pack --dry-run`, the packer the release uses, so
+each package's `files` field, `.npmignore` and Bun's always-included files decide what counts as
+published. Tests, fixtures, `crates/`, `scripts/` and docs outside a package never count, and
+neither does `tools/`, except the program tools the runtime's prepare step copies into its
+published `tooling/program/` (`programToolSources` in
+`packages/waffle/tooling/program-tools-package.ts`). A change to one of those counts as a change to
+the runtime. A `package.json` edit that only changes `version` passes, so the Version Packages pull
+request passes. Run the check locally with `bun tools/ci-changeset-check.ts origin/main HEAD`.
+
+The check reads tracked files, not build output. The relay's `scripts/build.ts` produces its
+published `dist/` but is not published itself, so a change to that build script alone is not
+caught; add the changeset by hand.
+
 ## Release the runtime
 
 Cut a release from a clean checkout when you are ready to publish. Changesets versions
