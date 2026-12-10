@@ -130,6 +130,7 @@ test("a malformed program fails the adoption before the kernel keeps any record"
     { executable: "sh", argv: "sh" },
     { executable: "a\0b", argv: ["a"] },
     { executable: "sh", argv: ["sh", "-c\0x"] },
+    { executable: "sh", argv: ["sh", 7] },
     { executable: 7, argv: [] },
   ]) {
     const identity = runtime.filesystem.createIdentity();
