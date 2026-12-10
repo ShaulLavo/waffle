@@ -37,7 +37,8 @@ export interface ProcfsProcessSnapshot {
   readonly generation: bigint;
   readonly comm: string;
   readonly cmdline: Uint8Array;
-  readonly exePath: Uint8Array;
+  /** Absent until the image resolves, or for a program with no file: then there is no `exe`. */
+  readonly exePath?: Uint8Array;
   readonly fds: readonly { readonly fd: number; readonly label: Uint8Array }[];
 }
 
@@ -154,6 +155,7 @@ export class ProcfsDriver implements FilesystemDriver {
     const binding = this.requireBinding(inode);
     const proc = this.requireLiveProcess(binding.pid, binding.generation);
     if (binding.tag === "exe") {
+      if (!proc.exePath) throw new VfsErrnoError(Errno.ENOENT, "Process image has no executable");
       return { target: new Uint8Array(proc.exePath), magicLink: true };
     }
     if (binding.tag === "fd_entry") {
@@ -207,11 +209,15 @@ export class ProcfsDriver implements FilesystemDriver {
             ino: this.internIno(proc.pid, gen, "cmdline", 0),
             kind: NodeKinds.FILE,
           },
-          {
-            name: new Uint8Array(NAME_EXE),
-            ino: this.internIno(proc.pid, gen, "exe", 0),
-            kind: NodeKinds.SYMLINK,
-          },
+          ...(proc.exePath === undefined
+            ? []
+            : [
+                {
+                  name: new Uint8Array(NAME_EXE),
+                  ino: this.internIno(proc.pid, gen, "exe", 0),
+                  kind: NodeKinds.SYMLINK,
+                },
+              ]),
           {
             name: new Uint8Array(NAME_FD),
             ino: this.internIno(proc.pid, gen, "fd_dir", 0),
@@ -322,7 +328,8 @@ export class ProcfsDriver implements FilesystemDriver {
   private lookupPidDir(proc: ProcfsProcessSnapshot, name: Uint8Array): LookupResult | undefined {
     const gen = requireProcGeneration(proc);
     let tag: ProcTag | undefined;
-    if (bytesEqual(name, NAME_EXE)) tag = "exe";
+    // A program that has not resolved, or runs from no file, has no `exe` to name.
+    if (bytesEqual(name, NAME_EXE)) tag = proc.exePath === undefined ? undefined : "exe";
     else if (bytesEqual(name, NAME_STATUS)) tag = "status";
     else if (bytesEqual(name, NAME_CMDLINE)) tag = "cmdline";
     else if (bytesEqual(name, NAME_FD)) tag = "fd_dir";
@@ -376,7 +383,7 @@ export class ProcfsDriver implements FilesystemDriver {
         0o777,
         proc.uid,
         proc.gid,
-        BigInt(proc.exePath.byteLength),
+        BigInt(proc.exePath?.byteLength ?? 0),
         1n,
         gen,
         true,

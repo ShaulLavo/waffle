@@ -13,7 +13,7 @@ import type { ProcessObservationTransfer } from "../../proc/observation.js";
 import type { ExecutableRegistry } from "../../proc/registry.js";
 import type { KernelEndpointServer } from "../../vfs/worker/host-client.js";
 import type { ProcessTable } from "../../proc/table.js";
-import type { TaskBinding } from "../../vfs/kernel/task-binding.js";
+import type { ImageRecord } from "../../vfs/kernel/image-record.js";
 import type {
   ChildExitEvent,
   CommandProcessContext,
@@ -51,12 +51,8 @@ export interface StagedSuccessor {
 export interface SpawnedFilesystem {
   /** The filesystem context key the owner drew from the shared allocator. */
   readonly contextKey: number;
-  /** SPAWN_FDS or STAGE_CONTEXT created the record, so the attach adopts it. */
-  readonly cloned: boolean;
   /** The parent's filesystem context key. */
   readonly parentContextKey: number;
-  /** The owner task the child runs for: a record the attach creates carries it. */
-  readonly task: TaskBinding;
   readonly parentCaller: FilesystemIdentity["caller"];
   /** Optional Phase 1 fork child context key to retire idempotently before hydrating or refusing. */
   readonly retiresChildContextKey?: bigint;
@@ -90,6 +86,11 @@ export interface SpawnLane {
 export interface ProcessFilesystem {
   fork?(): FilesystemConnection;
   /**
+   * The process on `identity` resolved its image: `/proc` shows `argv` as its command line and
+   * `exePath`, the file it leased, as its `exe`. Fire-and-forget, after the image is staged.
+   */
+  publishImage?(identity: FilesystemIdentity, argv: readonly string[], exePath?: string): void;
+  /**
    * Mint an exec successor's identity, clone the kept kernel fds into its staged record and
    * attach its lane. A rejection has already undone every step, or rejects with
    * `RollbackError` when that undo failed.
@@ -102,6 +103,8 @@ export interface ProcessFilesystem {
     park?: ParkKernelHold,
     /** The successor fd each kept fd lands at (`0..n-1` when absent). */
     targets?: readonly number[],
+    /** The program the successor runs; absent, it keeps the source's. */
+    image?: ImageRecord,
   ): Promise<StagedSuccessor>;
   /**
    * Initialize an adopted root process's kernel working directory before its guest runs.

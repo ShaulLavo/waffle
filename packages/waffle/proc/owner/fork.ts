@@ -607,7 +607,6 @@ export async function serveForkExec(
     transport,
     request: publishedRequest,
     contextKey: prepared.contextKey,
-    cloned: stage.cloned !== undefined || stage.staged !== undefined,
     parentContextKey: image.contextKey,
     parentCaller: image.caller,
     stamp: publishedStamp,

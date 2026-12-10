@@ -7,8 +7,10 @@ import type {
 } from "../../vfs/kernel/process-table.js";
 import {
   decodeStageContextReply,
+  encodeSpawnFdsFrame,
   encodeStageContextPayload,
 } from "../../vfs/transport/authority-lane.js";
+import type { ImageRecord } from "../../vfs/kernel/image-record.js";
 import {
   AUTHORITY_INCARNATION_MAX,
   AUX_LEN_NONE,
@@ -114,6 +116,8 @@ export interface LaneStageContextOptions {
   readonly hasMachineId?: boolean;
   readonly includeCwd?: boolean;
   readonly expectedGrants?: readonly StageExpectedGrant[];
+  /** The program the child runs; absent, it keeps its parent's. */
+  readonly image?: ImageRecord;
 }
 
 /** How a lane call reads its reply: not at all, as integers, or as a byte frame. */
@@ -183,7 +187,10 @@ export class LaneKernel {
     }
   }
 
-  /** Clone `fds` of `sourceContext` into new context `childContext`, which runs for `task`. */
+  /**
+   * Clone `fds` of `sourceContext` into new context `childContext`, which runs for `task` and, when
+   * `image` is given, that program; without it the child keeps the source's.
+   */
   spawnFds(
     sourceContext: number,
     childContext: number,
@@ -191,15 +198,17 @@ export class LaneKernel {
     task: TaskBinding,
     expectedIncarnations?: readonly number[],
     targets?: readonly number[],
+    image?: ImageRecord,
   ): Promise<number[]> {
     return this.turn(async () => {
       const { flags, wireWords } = encodeSpawnFds(fds, expectedIncarnations, targets);
+      const framed = image === undefined ? undefined : spawnFdsPayload(image, wireWords);
       const reply = await this.call(AuthorityOpcode.SPAWN_FDS, {
-        flags,
+        flags: framed === undefined ? flags : flags | SpawnFdsFlagBit.WITH_IMAGE,
         arg0: BigInt(sourceContext),
         arg1: BigInt(childContext),
         arg2: packTaskBinding(task),
-        fds: wireWords,
+        ...(framed === undefined ? { fds: wireWords } : { payload: framed }),
         readReply: ReplyRead.INTS,
       });
       if (reply.kind === ReplyKind.lost) throw new KernelLaneLost(reply.published);
@@ -229,19 +238,22 @@ export class LaneKernel {
       const preopens = options.preopens ?? [];
       const expectedGrants = options.expectedGrants ?? [];
       if (expectedGrants.length > 0) flags |= StageContextFlagBit.WITH_EXPECTED_GRANTS;
+      if (options.image !== undefined) flags |= StageContextFlagBit.WITH_IMAGE;
       let payload: Uint8Array | undefined;
       if (
         actions.length > 0 ||
         preopens.length > 0 ||
         hasSelectedFds ||
         hasGuestFds ||
-        expectedGrants.length > 0
+        expectedGrants.length > 0 ||
+        options.image !== undefined
       ) {
         const scratch = new Uint8ArrayConstructor(LANE_PAYLOAD_BYTES);
         const written = encodeStageContextPayload(actions, preopens, scratch, {
           ...(hasSelectedFds ? { sourceFds: selectedFds } : {}),
           ...(hasGuestFds ? { guestFds: options.guestFds } : {}),
           ...(expectedGrants.length > 0 ? { expectedGrants } : {}),
+          ...(options.image === undefined ? {} : { image: options.image }),
         });
         payload = scratch.subarray(0, written);
       }
@@ -546,6 +558,12 @@ function writeFrame(
 /** ESRCH maps to SRCH: a source record that is gone means the spawning process is gone. */
 function kernelError(errno: number, message: string): ProcessError {
   return new ProcessError(posixToWasiErrno(errno), message);
+}
+
+/** A `SPAWN_FDS` payload that opens with `image`, sized to what it holds. */
+function spawnFdsPayload(image: ImageRecord, wireWords: readonly number[]): Uint8Array {
+  const scratch = new Uint8ArrayConstructor(LANE_PAYLOAD_BYTES);
+  return scratch.subarray(0, encodeSpawnFdsFrame(image, wireWords, scratch));
 }
 
 /** `SPAWN_FDS` words: each fd, then its expected incarnation and child target when carried. */

@@ -230,5 +230,24 @@ them, and a physical file at the same path replaces the synthetic one. A memory 
 to choose the value, or to serve it from a persistent root. The rules are in
 [Host ABI](host-abi.md#synthetic-etc-files).
 
+## `/proc`
+
+`/proc/<pid>` lists each running process by its pid, and `/proc/self` names the caller's own.
+Each process directory holds `cmdline`, `status`, `fd/` and, once the program is known, `exe`.
+
+A spawn or exec records the program it asked for before the new pid becomes visible, so `/proc`
+never shows a process without a name:
+
+- `status` reports `Name:` as the requested executable's basename, cut at 15 bytes. Linux sets
+  `comm` the same way, and a script keeps the name it was run by.
+- `cmdline` holds argv, each argument ending in a NUL byte. Once the program resolves, it holds
+  the argv the program runs with, such as a script's interpreter line.
+- `exe` appears when the program resolves and links to the file the kernel read it from. A
+  registered program or host command that has no file has no `exe`.
+
+`cmdline` keeps at most 4,096 bytes, as Linux did before 4.2. A longer argv is cut there, so
+`ps` shows the first 4,096 bytes and `pgrep -f` cannot match text past that point. The program
+itself still receives its whole argv.
+
 See also [Persist the filesystem](guides/persist-the-filesystem.md),
 [Committed filesystem watches](filesystem-watch.md) and [Startup observation](runtime-startup.md).

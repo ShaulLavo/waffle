@@ -72,6 +72,11 @@ export interface SupervisorOptions extends ProcessRetirementOptions {
     generation: number,
     resolved: ResolvedExecutable,
   ): { rollback(): void } | undefined;
+  /**
+   * The image `generation` of `pid` resolved and is about to launch: the argv it runs and the
+   * file it leased, if any. A spawn and an exec successor each report once.
+   */
+  imageResolved?(pid: number, generation: number, argv: readonly string[], exePath?: string): void;
   /** Owner-serialized exec-commit for a fenced generation; resolves to fatal signal or 0. */
   commitExec?(pid: number, generation: number): Promise<number>;
   /** Owner-serialized catchable signal delivery for a managed directory-backed process. */

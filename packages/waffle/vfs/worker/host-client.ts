@@ -9,7 +9,7 @@ import { LifetimeAnchors, lifetimeLocks } from "../../core/lifetime.js";
 import { MessageChannelConstructor } from "../../proc/intrinsics/host.js";
 import { Errno, VfsErrnoError, type ErrnoCode } from "../errno.js";
 import type { LastRefDrop } from "../kernel/ofd.js";
-import type { TaskBinding } from "../kernel/task-binding.js";
+import type { ImageRecord } from "../kernel/image-record.js";
 import type { PipeSharedHandle } from "../../proc/pipes.js";
 import type {
   MountManager,
@@ -719,8 +719,8 @@ export class VfsWorkerHostClient {
 
   /**
    * Clone `fds` of `sourceContext` into new staged context `childContext`, each at its `targets`
-   * entry (`0..n-1` when absent); resolves to its fds. Without `task` the child is the source's
-   * exec successor and keeps its task.
+   * entry (`0..n-1` when absent); resolves to its fds. The child is the source's exec successor:
+   * it keeps the source's task, and runs `image` (the source's program when absent).
    */
   spawnFds(
     sourceContext: number,
@@ -728,13 +728,13 @@ export class VfsWorkerHostClient {
     fds: readonly number[],
     expectedIncarnations?: readonly number[],
     targets?: readonly number[],
-    task?: TaskBinding,
+    image?: ImageRecord,
   ): Promise<number[]> {
     return this.call({
       type: KernelRequestType.SPAWN_FDS,
       sourceContext,
       childContext,
-      ...(task ? { task } : {}),
+      ...(image ? { image } : {}),
       fds,
       ...(expectedIncarnations ? { expectedIncarnations } : {}),
       ...(targets ? { targets } : {}),
@@ -754,7 +754,7 @@ export class VfsWorkerHostClient {
     retiresChildContextKey?: bigint,
     cwd?: string,
     park?: SharedArrayBuffer,
-    task?: TaskBinding,
+    image?: ImageRecord,
   ): Promise<{ readonly stagedCwd: string | null } | undefined> {
     return this.call(
       {
@@ -765,7 +765,7 @@ export class VfsWorkerHostClient {
         doorbellPort,
         mode,
         sourceContext,
-        ...(task ? { task } : {}),
+        ...(image ? { image } : {}),
         parentCaller,
         ...(generation !== undefined ? { generation } : {}),
         ...(slotTable ? { slotTable } : {}),
@@ -779,6 +779,15 @@ export class VfsWorkerHostClient {
 
   publishProcess(context: number): Promise<void> {
     return this.call({ type: KernelRequestType.PUBLISH_PROCESS, context }) as Promise<void>;
+  }
+
+  publishImage(context: number, argv: readonly string[], exePath?: string): Promise<void> {
+    return this.call({
+      type: KernelRequestType.PUBLISH_IMAGE,
+      context,
+      argv,
+      ...(exePath === undefined ? {} : { exePath }),
+    }) as Promise<void>;
   }
 
   /** Admit the process owner's authority lane; its id tags the records it clones. */

@@ -425,7 +425,8 @@ export class RootDirectories {
           kind: "fixed-buffer",
           length: bytes(TTY_TABLE_BYTES),
         });
-      if (cwd !== "/" && this.options.filesystem.initProcessCwd) {
+      // The root's filesystem record exists before it can spawn: a spawn stages its child from it.
+      if (this.options.filesystem.initProcessCwd) {
         cwdTx = await this.options.filesystem.initProcessCwd(identity, cwd);
       }
       if (this.host.suspended()) throw new Error("Process broker is disposed");

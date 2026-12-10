@@ -109,6 +109,7 @@ const FILESYSTEM_METHODS = [
   "releaseLanes",
   "exposeProcess",
   "stageSuccessor",
+  "publishImage",
   "initProcessCwd",
   "attachSpawned",
   "exitSpawned",
@@ -326,6 +327,8 @@ export async function ownerVfsFixture(options: OwnerVfsOptions = {}) {
     fs,
     /** Clones and exits the kernel served, by transport: the page's port or an authority lane. */
     spawnCalls: () => ({ ...spawns.calls }),
+    /** Lanes attached to staged records, and to records the attach created. */
+    spawnAttaches: () => ({ ...spawns.attaches }),
     kernel,
     engine,
     processTable,

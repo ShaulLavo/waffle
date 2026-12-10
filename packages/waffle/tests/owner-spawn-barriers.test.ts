@@ -359,7 +359,6 @@ test("a payload the page refuses at receipt drops its pipe holds and kernel reco
   // The page exits the pending clone through its own kernel connection.
   expect(f.pageExited).toEqual([payload.contextKey]);
   expect(f.launched.map((context) => context.pid)).not.toContain(spawned.pid);
-  expect(payload.cloned).toBe(true);
   expect(() => directoryAdmissionVersion(f.root.directory)).not.toThrow();
   expect(directorySlots(f.root.directory).length).toBeLessThanOrEqual(slots + 1);
 });

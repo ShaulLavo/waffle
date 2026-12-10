@@ -335,6 +335,34 @@ test("a spawned host command writes its redirected stdout through its own connec
   expect(f.diagnostics).toEqual([]);
 });
 
+test("a spawn with no inherited fds stages its record before commit, so the page adopts it", async () => {
+  const f = await fixture();
+  const parent = await f.source();
+  const calls = f.spawnCalls();
+  const attaches = f.spawnAttaches();
+  const published: unknown[] = [];
+  f.hooks.onRequest = (req) => {
+    if (req.type === "publishImage") published.push({ argv: req.argv, exePath: req.exePath });
+  };
+  const childPid = await parent.client.spawnAsync(
+    parent.pid,
+    guestRequest({ argv: ["guest", "--flag"] }),
+  );
+  const child = await f.image(childPid);
+  // Its launch publishes the resolved image once: a registered program has no file for `exe`.
+  await until(() => published.length > 0, "the resolved image");
+  f.hooks.onRequest = undefined;
+  expect(published).toEqual([{ argv: ["guest", "--flag"], exePath: undefined }]);
+  // One zero-fd clone on the owner's lane; the page attach adopted it and created nothing.
+  expect(f.spawnCalls()).toEqual({ port: calls.port, lane: calls.lane + 1 });
+  expect(f.spawnAttaches()).toEqual({ adopted: attaches.adopted + 1, created: attaches.created });
+  const record = f.processTable.requireProcess(child.identity.contextKey);
+  expect(new TextDecoder().decode(record.image?.comm)).toBe("guest");
+  expect(new TextDecoder().decode(record.image?.cmdline)).toBe("guest\0--flag\0");
+  await stopOrphan(f, child);
+  expect(f.diagnostics).toEqual([]);
+});
+
 test("a live descendant still spawns after the directory's template root exited", async () => {
   const f = await fixture();
   // Independent, so the root's exit leaves it running and the directory stays adopted.

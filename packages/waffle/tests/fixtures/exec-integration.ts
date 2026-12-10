@@ -73,10 +73,9 @@ function ownerSpawnKernel(kernel: LocalKernel, localFs: ReturnType<typeof localP
       park?: { readonly sab: SharedArrayBuffer; release(): void },
     ): Promise<StagedSuccessor> {
       const identity = createSpawnedVfsIdentity(template, child.contextKey, child.parentCaller);
-      const mode = child.cloned ? "adopt" : "create";
       table.claimSpawned(
         child.contextKey,
-        mode,
+        "adopt",
         child.parentContextKey,
         child.parentCaller,
       ).pendingPort = undefined;

@@ -9,6 +9,7 @@ import type {
   StagePreopenSpec,
   StageVfsEntry,
 } from "../../vfs/kernel/process-table.js";
+import { requestedImage } from "../../vfs/kernel/image-record.js";
 import { commandTransferFailed, initializeCommandExec } from "../command-transfer.js";
 import { controlLoad } from "../control.js";
 import {
@@ -188,8 +189,6 @@ export interface OwnerSpawnLaunchPayload {
   readonly attachment: boolean;
   readonly request: SpawnRequest;
   readonly contextKey: number;
-  /** Whether SPAWN_FDS created the child's kernel record, so the page adopts it. */
-  readonly cloned: boolean;
   readonly parentContextKey: number;
   readonly parentCaller: CallerContext;
   readonly stamp: DirectoryStampUnit;
@@ -352,7 +351,9 @@ export async function runStagePhase(
       // A fork child keeps every descriptor; a spawn only the ones it names.
       forkChild === undefined ? stageHeldFds(prepared) : undefined,
     );
-  } else if (prepared.kernelFds.length) {
+  } else if (prepared.kernelFds.length > 0 || host.kernel !== undefined) {
+    // Every child the kernel serves is staged here, before the commit publishes its pid, so
+    // `/proc` names its program from the first moment it is visible.
     out.cloned = await cloneKernelFds(image, prepared, host.kernel);
   }
   await host.barrier?.("cloned");
@@ -435,7 +436,6 @@ export async function serveSpawn(
     transport: committed.transport,
     request: publishedRequest,
     contextKey: prepared.contextKey,
-    cloned: cloned !== undefined || staged !== undefined,
     parentContextKey: image.contextKey,
     parentCaller: image.caller,
     stamp: committed.stamp,
@@ -509,6 +509,7 @@ function stageKernelContext(
     ...(image.root.machineId !== undefined ? { hasMachineId: true } : {}),
     includeCwd,
     ...(expectedGrants.length > 0 ? { expectedGrants } : {}),
+    image: requestedImage(prepared.request.executable, prepared.request.argv),
   });
 }
 
@@ -525,6 +526,7 @@ function cloneKernelFds(
     spawnTask(image, prepared),
     prepared.kernelIncarnations,
     slotTargets(prepared.bindings, prepared.kernelResources),
+    requestedImage(prepared.request.executable, prepared.request.argv),
   );
 }
 

@@ -10,6 +10,7 @@ import { filesystemIdentity, type DescriptorTransport } from "./descriptor-trans
 import type { ThreadParkManager } from "./thread-park.js";
 import { NodeKinds } from "../../core/node-kinds.js";
 import { slotTargets } from "../../core/fd-numbering.js";
+import type { ImageRecord } from "../../vfs/kernel/image-record.js";
 
 export interface StagedExecResult {
   readonly resources: unknown[];
@@ -53,6 +54,7 @@ export class ExecStaging {
     source: WorkerProcessTransport,
     described: readonly unknown[],
     active: () => boolean,
+    image?: ImageRecord,
   ): Promise<StagedExecResult> {
     if (!this.filesystem.stageSuccessor)
       throw new ProcessError(ProcessErrno.NOTSUP, "filesystem cannot stage an exec successor");
@@ -80,6 +82,7 @@ export class ExecStaging {
         park?.vfsHold(),
         // Each clone lands at the successor's own number for it, so its guest fd is its slot.
         slotTargets(transport.bindings, keptReferences),
+        image,
       )
       .catch((error: unknown) => {
         if (!(error instanceof RollbackError)) throw error;

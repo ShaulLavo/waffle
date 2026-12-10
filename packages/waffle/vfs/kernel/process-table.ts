@@ -42,10 +42,14 @@ import { OpenAccess } from "../../core/open-access.js";
 import { ForkExitMode } from "./fork-exit-mode.js";
 import { StageActionKind } from "./stage-action-kind.js";
 import { lockOwnerOf, NO_TASK, NO_TASK_BINDING, type TaskBinding } from "./task-binding.js";
+import { resolvedImage, type ImageRecord } from "./image-record.js";
 export { StageGuestFdFlag, type StageGuestFdSpec, type StageVfsEntry };
 
 const utf8Encoder = new TextEncoder();
 const utf8Decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+/** `comm` is bytes cut at 15, so a multibyte name may end mid-character, as on Linux. */
+const utf8Lenient = new TextDecoder();
+const EMPTY_BYTES = new Uint8Array(0);
 const ROOT_BYTES = new Uint8Array([0x2f]);
 const DOT_BYTES = new Uint8Array([0x2e]);
 
@@ -60,9 +64,10 @@ export interface FsContext {
   readonly parentTaskPid: number;
   readonly incarnation: bigint;
   generation: bigint;
-  comm: string;
-  cmdline: Uint8Array;
-  exePath: Uint8Array;
+  /** The program the context runs, for `/proc`; absent for a context that runs none. */
+  image: ImageRecord | undefined;
+  /** Wall-clock milliseconds the process began: its spawn or fork. An exec keeps it. */
+  readonly startTimeMs: number;
   caller: CallerContext;
   cwdRef: RetainedDirRef | undefined;
   cwdGeneration: number;
@@ -85,9 +90,9 @@ export interface CreateProcessOptions {
    */
   readonly lockOwner?: number;
   readonly caller?: CallerContext;
-  readonly comm?: string;
-  readonly cmdline?: readonly string[];
-  readonly exePath?: BytePath;
+  readonly image?: ImageRecord;
+  /** Absent: the process begins now. An exec successor passes its source's. */
+  readonly startTimeMs?: number;
   readonly cwdRef?: RetainedDirRef;
   readonly slotTable?: SharedSlotTableWriter;
   readonly pinRegistry?: PinWordRegistry;
@@ -159,6 +164,8 @@ export interface StageContextRequest {
   /** The new task a spawned child runs for; `sameTask` successors keep their parent's. */
   readonly task?: TaskBinding;
   readonly sameTask?: boolean;
+  /** The image the child runs; absent, it keeps its parent's. */
+  readonly image?: ImageRecord;
   readonly dropCloexec?: boolean;
   readonly actions?: readonly StageFileAction[];
   readonly preopens?: readonly StagePreopenSpec[];
@@ -209,21 +216,6 @@ interface StageRunState {
 /** A context's caller names the context in `contextKey`, the lane attach key. */
 function cloneCaller(caller: CallerContext, context: number): CallerContext {
   return { ...caller, contextKey: context, groups: Array.from(caller.groups ?? []) };
-}
-
-function encodeCmdline(args: readonly string[]): Uint8Array {
-  if (args.length === 0) return new Uint8Array(0);
-  const parts = args.map((a) => utf8Encoder.encode(a));
-  let total = 0;
-  for (const p of parts) total += p.byteLength + 1;
-  const out = new Uint8Array(total);
-  let pos = 0;
-  for (const p of parts) {
-    out.set(p, pos);
-    pos += p.byteLength;
-    out[pos++] = 0;
-  }
-  return out;
 }
 
 function adjustCount(counts: Map<number, number>, key: number, delta: number): void {
@@ -341,9 +333,8 @@ export class FsContextTable {
       parentTaskPid: task.parentTaskPid,
       incarnation: this.nextIncarnation++,
       generation: this.nextGeneration++,
-      comm: options.comm ?? "waffle-proc",
-      cmdline: encodeCmdline(options.cmdline ?? [options.comm ?? "waffle-proc"]),
-      exePath: options.exePath ? encodeBytePath(options.exePath) : utf8Encoder.encode("/bin/app"),
+      image: options.image,
+      startTimeMs: options.startTimeMs ?? Date.now(),
       caller,
       cwdRef: options.cwdRef,
       cwdGeneration: 0,
@@ -366,9 +357,10 @@ export class FsContextTable {
   /**
    * Spawn and exec successors: clone the listed fds of a live source into a new staged record
    * pending under `port`, each at its `targets` entry (`0..n-1` when absent). A spawned child
-   * runs for `task`; without one the record is the source's exec successor and keeps its task.
-   * Every entry is checked before any is retained, so a refused request retains nothing and
-   * leaves no record. Returns the child fds, in request order.
+   * runs for `task`; without one the record is the source's exec successor and keeps its task
+   * and start time. The record runs `image`, or the source's without one. Every entry is checked
+   * before any is retained, so a refused request retains nothing and leaves no record. Returns
+   * the child fds, in request order.
    */
   spawnProcess(
     sourceContext: number,
@@ -378,6 +370,7 @@ export class FsContextTable {
     task?: TaskBinding,
     expectedIncarnations?: readonly number[],
     targets?: readonly number[],
+    image?: ImageRecord,
   ): number[] {
     const source = this.requireProcess(sourceContext);
     this.assertUnusedContext(childContext);
@@ -391,7 +384,14 @@ export class FsContextTable {
     const childCwd = source.cwdRef ? this.engine.cloneRetainedDirectory(source.cwdRef) : undefined;
     try {
       const child = this.createStaged(
-        { context: childContext, ...lineage, caller: source.caller, cwdRef: childCwd },
+        {
+          context: childContext,
+          ...lineage,
+          caller: source.caller,
+          image: image ?? source.image,
+          ...(task ? {} : { startTimeMs: source.startTimeMs }),
+          cwdRef: childCwd,
+        },
         table,
         sourceContext,
       );
@@ -405,16 +405,17 @@ export class FsContextTable {
   }
 
   /**
-   * The record a spawned lane attaches to. `adopt` takes a live pending record as it is;
-   * `create` makes a staged one only when the context has no record at all, not even a
-   * tombstone. A created record runs for `task`, or without one keeps its source's (exec).
+   * The record a spawned lane attaches to. `adopt` takes a live pending record as it is: every
+   * spawn stages its record before the owner publishes it. `create` makes an exec successor the
+   * page staged with no descriptors to clone, only when the context has no record at all, not
+   * even a tombstone; it keeps its source's task, lock owner and start time and runs `image`.
    */
   claimSpawned(
     context: number,
     mode: "adopt" | "create",
     sourceContext: number,
     caller: CallerContext,
-    task?: TaskBinding,
+    image?: ImageRecord,
   ): FsContext {
     const proc = this.processes.get(context);
     if (mode === "adopt") {
@@ -430,8 +431,10 @@ export class FsContextTable {
       return this.createStaged(
         {
           context,
-          ...lineageOf(context, task, source),
+          ...lineageOf(context, undefined, source),
           caller: { ...caller, umask },
+          image,
+          ...(source ? { startTimeMs: source.startTimeMs } : {}),
           cwdRef: childCwd,
         },
         undefined,
@@ -479,14 +482,14 @@ export class FsContextTable {
           context: req.childContext,
           ...lineage,
           caller: parent.caller,
-          comm: parent.comm,
-          exePath: parent.exePath,
+          image: req.image ?? parent.image,
+          // A same-task successor is an exec, which keeps the process's start time.
+          ...(req.sameTask ? { startTimeMs: parent.startTimeMs } : {}),
           cwdRef: childCwd,
         },
         childFds,
         parent.context,
       );
-      staged.cmdline = new Uint8Array(parent.cmdline);
       staged.pendingPort = req.port;
     } catch (err) {
       if (childCwd) void this.engine.releaseRetainedDirectory(childCwd).catch(() => {});
@@ -821,14 +824,12 @@ export class FsContextTable {
           context: childContext,
           task: { taskPid: childTaskPid, parentTaskPid: parent.taskPid },
           caller: parent.caller,
-          comm: parent.comm,
-          exePath: parent.exePath,
+          image: parent.image,
           cwdRef: childCwd,
         },
         childFds,
         parentContext,
       );
-      child.cmdline = new Uint8Array(parent.cmdline);
       child.pendingPort = authorityTag;
     } catch (err) {
       if (childCwd) void this.engine.releaseRetainedDirectory(childCwd).catch(() => {});
@@ -923,6 +924,16 @@ export class FsContextTable {
     if (!proc?.alive || !proc.staged) return;
     proc.staged = false;
     proc.fds.commitStaged();
+  }
+
+  /**
+   * The page resolved `context`'s image: replace the staged record once with the argv admission
+   * produced and the leased file's path. A record that exited or runs no image stays as it is.
+   */
+  publishImage(context: number, argv: readonly string[], exePath: string | undefined): void {
+    const proc = this.processes.get(context);
+    if (!proc?.alive || !proc.image) return;
+    proc.image = resolvedImage(proc.image, argv, exePath);
   }
 
   /**
@@ -1226,9 +1237,8 @@ export class FsContextTable {
         parentTaskPid: parent.taskPid,
         incarnation: this.nextIncarnation++,
         generation: this.nextGeneration++,
-        comm: parent.comm,
-        cmdline: new Uint8Array(parent.cmdline),
-        exePath: new Uint8Array(parent.exePath),
+        image: parent.image,
+        startTimeMs: Date.now(),
         caller: childCaller,
         cwdRef: childCwd,
         cwdGeneration: 0,
@@ -1264,15 +1274,14 @@ export class FsContextTable {
           context: newContext,
           ...lineage,
           caller: prev.caller,
-          comm: prev.comm,
-          exePath: prev.exePath,
+          image: prev.image,
+          startTimeMs: prev.startTimeMs,
           cwdRef: nextCwd,
           slotTable: opts?.slotTable,
         },
         nextFds,
         prev.context,
       );
-      successor.cmdline = new Uint8Array(prev.cmdline);
       return successor;
     } catch (err) {
       if (nextCwd) void this.engine.releaseRetainedDirectory(nextCwd).catch(() => {});
@@ -1480,9 +1489,9 @@ export class FsContextTable {
           ppid: proc.parentTaskPid,
           uid: proc.caller.uid,
           gid: proc.caller.gid,
-          comm: proc.comm,
-          cmdline: proc.cmdline,
-          exePath: proc.exePath,
+          comm: utf8Lenient.decode(proc.image?.comm ?? EMPTY_BYTES),
+          cmdline: proc.image?.cmdline ?? EMPTY_BYTES,
+          ...(proc.image?.exePath ? { exePath: proc.image.exePath } : {}),
           generation: proc.generation,
           alive: proc.alive,
           fds: proc.fds.listEntries().map((entry) => ({

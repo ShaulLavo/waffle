@@ -68,6 +68,7 @@ import {
   useGlobalWorkerRestore,
 } from "./helpers/test-worker.js";
 import { countThenReactions } from "./fixtures/promise-reactions.js";
+import { requestedImage } from "../vfs/kernel/image-record.js";
 
 useGlobalWorkerRestore(afterEach);
 
@@ -184,8 +185,8 @@ async function fixture(
       reap: (identity) => fs.reap(identity),
       quiesce: (identity) => fs.quiesce(identity),
       releaseLanes: (identity, unmapped) => fs.releaseLanes(identity, unmapped),
-      stageSuccessor: (source, keptFds, cwd, keptIncarnations, park, targets) =>
-        fs.stageSuccessor(source, keptFds, cwd, keptIncarnations, park, targets),
+      stageSuccessor: (source, keptFds, cwd, keptIncarnations, park, targets, image) =>
+        fs.stageSuccessor(source, keptFds, cwd, keptIncarnations, park, targets, image),
       initProcessCwd: (identity, cwd) => fs.initProcessCwd(identity, cwd),
       attachSpawned: (template, child, park) => fs.attachSpawned(template, child, park),
       exitSpawned: (context) => fs.exitSpawned(context),
@@ -490,7 +491,34 @@ test("an exec clones its successor over the page's host port, not the owner's au
   expect(f.alive((await execOnce(f, "retired")).context)).toBe(false);
   const after = f.spawnCalls();
   expect(after.port).toBeGreaterThan(before.port);
-  expect(after.lane).toBe(before.lane);
+  // The source's spawn stages its record over the lane once; the exec adds nothing there.
+  expect(after.lane - before.lane).toBe(1);
+});
+
+test("an exec stages its successor's record with the program the exec asked for", async () => {
+  const f = await fixture();
+  const image = await f.source();
+  const fd = await f.openKernelFile(image.identity.contextKey, "/kept");
+  const descriptors = new DescriptorTable();
+  descriptors.openAt(5, { kind: "file", handle: fd, append: true }, ALL_RIGHTS, 0n);
+  const staged: unknown[] = [];
+  f.hooks.onRequest = (req) => {
+    if (req.type === "spawnFds") staged.push(req.image);
+  };
+  try {
+    const kept = { ...request("cmd", [{ parent: 5, child: 1 }]), argv: ["cmd", "--long"] };
+    const { completion, admitted } = f.exec(image, descriptors, kept);
+    await admitted;
+    await until(() => readExecCompletion(completion) !== null, "exec completion");
+    expect(readExecCompletion(completion)!.result).toBe(0);
+    expect(staged).toEqual([requestedImage("cmd", ["cmd", "--long"])]);
+  } finally {
+    f.hooks.onRequest = undefined;
+  }
+  image.worker.emit({ type: "replaced" });
+  await image.exit;
+  descriptors.dispose();
+  await f.fs.drain();
 });
 
 /** A bounded ledger whose finalization callbacks never run, as ECMAScript allows. */

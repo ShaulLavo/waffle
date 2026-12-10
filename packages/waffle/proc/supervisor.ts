@@ -783,6 +783,12 @@ export class ProcessSupervisor {
   ): Promise<void> {
     try {
       const context = this.imageLifecycle(record, image, executable);
+      this.options.imageResolved?.(
+        record.pid,
+        image.generation,
+        context.request.argv,
+        executable.lease?.path,
+      );
       let acquired!: () => void;
       image.acquiring = new Promise<void>((resolve) => {
         acquired = resolve;

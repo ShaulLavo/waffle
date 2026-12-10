@@ -1381,7 +1381,7 @@ describe("S1c Round 1 review coverage (root authority, stagedCwd, bootstrap fds,
             sab,
             doorbellPort: ch.port1,
             context: payload.contextKey,
-            mode: payload.cloned ? "adopt" : "create",
+            mode: "adopt",
             sourceContext: payload.parentContextKey,
             parentCaller: payload.parentCaller,
             generation: 1,
@@ -1893,7 +1893,6 @@ describe("S1c Round 2 review coverage (exact cwd, long reply rollback, preopen c
       });
       expect(childPid).toBeGreaterThan(0);
       const payload = h.payloads.at(-1)!;
-      expect(payload.cloned).toBe(true);
       expect(payload.cwdStaged).toBe(true);
       expect(payload.request.cwd).toBe("/real");
       expect(payload.request.unresolvedCwd).toBeUndefined();

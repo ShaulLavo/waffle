@@ -801,12 +801,7 @@ export class SpawnReceipts {
         template,
         {
           contextKey: payload.contextKey,
-          cloned: payload.cloned,
           parentContextKey: payload.parentContextKey,
-          task: {
-            taskPid: payload.transport.pid,
-            parentTaskPid: directoryState(transport).parentPid,
-          },
           parentCaller: payload.parentCaller,
           ...(payload.retiresChildContextKey !== undefined
             ? { retiresChildContextKey: payload.retiresChildContextKey }

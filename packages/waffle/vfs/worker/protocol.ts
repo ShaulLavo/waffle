@@ -16,6 +16,7 @@ import type { WorkspaceBusy } from "../diskfs/workspace-lock.js";
 import { Errno, VfsErrnoError } from "../errno.js";
 import { type WatchBatchKind } from "../../core/watch-batch-kind.js";
 import { objectFreeze } from "../../proc/intrinsics/core.js";
+import type { ImageRecord } from "../kernel/image-record.js";
 import type { TaskBinding } from "../kernel/task-binding.js";
 
 export const REPLY_SEND_FAILED = "REPLY_SEND_FAILED";
@@ -195,6 +196,7 @@ export const KernelRequestType = objectFreeze({
   SPAWN_FDS: "spawnFds",
   ATTACH_SPAWNED_LANE: "attachSpawnedLane",
   PUBLISH_PROCESS: "publishProcess",
+  PUBLISH_IMAGE: "publishImage",
   ATTACH_AUTHORITY_LANE: "attachAuthorityLane",
   FENCE_SPAWN_LANE: "fenceSpawnLane",
   STAT: "stat",
@@ -342,12 +344,17 @@ export type KernelWorkerRequest =
       readonly childContext: number;
       /** Absent: the child is the source's exec successor and keeps its task. */
       readonly task?: TaskBinding;
+      /** The program the child runs; absent, it keeps the source's. */
+      readonly image?: ImageRecord;
       readonly fds: readonly number[];
       readonly expectedIncarnations?: readonly number[];
       /** The child fd each clone lands at; `0..n-1` in request order when absent. */
       readonly targets?: readonly number[];
     }
-  /** Attach a spawned lane: `adopt` a pending record, or `create` one for a context never used. */
+  /**
+   * Attach a spawned lane: `adopt` the pending record a spawn or exec staged, or `create` an exec
+   * successor's record for a context never used.
+   */
   | {
       readonly id: number;
       readonly type: typeof KernelRequestType.ATTACH_SPAWNED_LANE;
@@ -357,8 +364,8 @@ export type KernelWorkerRequest =
       readonly doorbellPort: MessagePort;
       readonly mode: "adopt" | "create";
       readonly sourceContext: number;
-      /** The task a `create` record runs for; absent, it is the source's exec successor. */
-      readonly task?: TaskBinding;
+      /** The program a `create` record runs; absent, it keeps the source's. */
+      readonly image?: ImageRecord;
       readonly parentCaller: CallerContext;
       readonly generation?: number;
       readonly slotTable?: SharedArrayBuffer;
@@ -370,6 +377,14 @@ export type KernelWorkerRequest =
       readonly id: number;
       readonly type: typeof KernelRequestType.PUBLISH_PROCESS;
       readonly context: number;
+    }
+  /** The page resolved a context's image: the argv it runs and the file it leased. */
+  | {
+      readonly id: number;
+      readonly type: typeof KernelRequestType.PUBLISH_IMAGE;
+      readonly context: number;
+      readonly argv: readonly string[];
+      readonly exePath?: string;
     }
   /** Admit the process owner's authority lane; its id tags the records it clones. */
   | {

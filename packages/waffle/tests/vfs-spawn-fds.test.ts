@@ -11,6 +11,8 @@ import {
 } from "../vfs/kernel/ofd.js";
 import type { FsContextTable } from "../vfs/kernel/process-table.js";
 import { LaneKernel } from "../proc/owner/kernel-lane.js";
+import { CMDLINE_RECORD_BYTES, COMM_BYTES, requestedImage } from "../vfs/kernel/image-record.js";
+import { ProcessErrno } from "../core/control/errors.js";
 import {
   AuthorityOpcode,
   LaneState,
@@ -341,7 +343,15 @@ test("procfs hides a staged record from listing, lookup and exe until it is publ
   };
   // `/proc` names a context by its task; the clone runs for task `CHILD`.
   const task = { taskPid: CHILD, parentTaskPid: PARENT };
-  await k.call({ type: "spawnFds", sourceContext: PARENT, childContext: CHILD, task, fds: [fd] });
+  const image = requestedImage("/bin/child", ["child", "-x"]);
+  await k.call({
+    type: "spawnFds",
+    sourceContext: PARENT,
+    childContext: CHILD,
+    task,
+    fds: [fd],
+    image,
+  });
   await hidden();
   await k.call({
     type: "attachSpawnedLane",
@@ -355,7 +365,56 @@ test("procfs hides a staged record from listing, lookup and exe until it is publ
   expect((await k.call({ type: "publishProcess", context: CHILD })).ok).toBe(true);
   expect(await procNames(k.call)).toContain(pid);
   expect((await k.call({ type: "stat", path: `/proc/${pid}` })).ok).toBe(true);
+  // Until the page resolves the image there is no file to name.
+  expect(errno(await k.call({ type: "readlink", path: `/proc/${pid}/exe` }))).toBe(Errno.ENOENT);
+  const argv = ["child", "-x"];
+  await k.call({ type: "publishImage", context: CHILD, argv, exePath: "/bin/child" });
   expect(await k.call({ type: "readlink", path: `/proc/${pid}/exe` })).toMatchObject({ ok: true });
+});
+
+test("/proc shows a spawn's requested image until the page publishes the resolved one", async () => {
+  const k = await kernel();
+  const pid = String(CHILD);
+  // A name longer than `comm` holds and an argv longer than the cmdline record.
+  const executable = "/usr/bin/a-program-with-a-long-name";
+  const argv = ["a-program-with-a-long-name", "x".repeat(CMDLINE_RECORD_BYTES)];
+  const task = { taskPid: CHILD, parentTaskPid: PARENT };
+  const image = requestedImage(executable, argv);
+  await k.call({
+    type: "spawnFds",
+    sourceContext: PARENT,
+    childContext: CHILD,
+    task,
+    fds: [],
+    image,
+  });
+  await k.call({
+    type: "attachSpawnedLane",
+    ...lane(47),
+    context: CHILD,
+    mode: "adopt",
+    sourceContext: PARENT,
+    parentCaller: CALLER,
+  });
+  await k.call({ type: "publishProcess", context: CHILD });
+  const read = async (name: string) => {
+    const response = await k.call({ type: "readFile", path: `/proc/${pid}/${name}` });
+    if (!response.ok) throw new Error(response.message);
+    return response.result as Uint8Array;
+  };
+  const cmdline = await read("cmdline");
+  expect(cmdline.byteLength).toBe(CMDLINE_RECORD_BYTES);
+  expect(new TextDecoder().decode(cmdline.subarray(0, argv[0]!.length + 1))).toBe(`${argv[0]}\0`);
+  expect(new TextDecoder().decode(await read("status"))).toContain("Name:\ta-program-with-\n");
+  expect(errno(await k.call({ type: "readlink", path: `/proc/${pid}/exe` }))).toBe(Errno.ENOENT);
+
+  // A script resolves to its interpreter's argv; `comm` keeps the name it was asked for.
+  const resolved = ["/bin/sh", executable, "arg"];
+  await k.call({ type: "publishImage", context: CHILD, argv: resolved, exePath: executable });
+  expect(new TextDecoder().decode(await read("cmdline"))).toBe(`${resolved.join("\0")}\0`);
+  expect(new TextDecoder().decode(await read("status"))).toContain("Name:\ta-program-with-\n");
+  const link = await k.call({ type: "readlink", path: `/proc/${pid}/exe` });
+  expect(link).toMatchObject({ ok: true, result: executable });
 });
 
 test("a stale publish after exit does not revive the record", async () => {
@@ -665,6 +724,71 @@ test("authority opcodes are numerically disjoint from guest VFS opcodes", async 
   expect(await rawRequest(client, AuthorityOpcode.EXIT_PROCESS)).toMatchObject({
     errno: Errno.EBADF,
   });
+});
+
+test("an authority lane's SPAWN_FDS and STAGE_CONTEXT carry the child's requested image", async () => {
+  const k = await kernel();
+  const fd = await k.open("/image-frame");
+  const auth = await authorityLane(k);
+  const task = { taskPid: CHILD, parentTaskPid: 0 };
+  const spawned = requestedImage("/bin/spawned", ["spawned", "one"]);
+  // The words follow the frame at a word boundary: a 3-byte name leaves the frame unaligned.
+  const odd = requestedImage("/bin/abc", ["abc"]);
+  const targets = [7];
+  expect(await auth.owner.spawnFds(PARENT, CHILD, [fd], task, [0], targets, odd)).toEqual(targets);
+  expect(k.table.requireProcess(CHILD).image).toEqual(odd);
+  expect(k.table.requireProcess(CHILD).fds.require(7)).toBeDefined();
+  await auth.owner.exitProcess(CHILD);
+  // A context number is never reused, so each child takes its own.
+  const bare = CHILD + 2;
+  const bareTask = { taskPid: bare, parentTaskPid: 0 };
+  expect(
+    await auth.owner.spawnFds(PARENT, bare, [], bareTask, undefined, undefined, spawned),
+  ).toEqual([]);
+  expect(k.table.requireProcess(bare).image).toEqual(spawned);
+  await auth.owner.exitProcess(bare);
+  const staged = requestedImage("staged", ["staged", "two"]);
+  await auth.owner.stageContext({
+    parentContext: PARENT,
+    childContext: CHILD + 1,
+    task: { taskPid: CHILD + 1, parentTaskPid: 0 },
+    image: staged,
+  });
+  expect(k.table.requireProcess(CHILD + 1).image).toEqual(staged);
+  await auth.owner.exitProcess(CHILD + 1);
+});
+
+test("an image frame that overruns its limits or names a NUL is refused before any record", async () => {
+  const k = await kernel();
+  const auth = await authorityLane(k);
+  const task = { taskPid: CHILD, parentTaskPid: 0 };
+  const malformed = [
+    { comm: new Uint8Array(COMM_BYTES + 1).fill(0x61), cmdline: new Uint8Array(0) },
+    { comm: new Uint8Array([0x61, 0, 0x62]), cmdline: new Uint8Array(0) },
+    { comm: new Uint8Array([0x61]), cmdline: new Uint8Array(CMDLINE_RECORD_BYTES + 1) },
+  ];
+  for (const image of malformed) {
+    const spawn = auth.owner.spawnFds(PARENT, CHILD, [], task, undefined, undefined, image);
+    expect(
+      await spawn.then(
+        () => 0,
+        (error: { errno: number }) => error.errno,
+      ),
+    ).toBe(ProcessErrno.INVAL);
+    const stage = auth.owner.stageContext({
+      parentContext: PARENT,
+      childContext: CHILD,
+      task,
+      image,
+    });
+    expect(
+      await stage.then(
+        () => 0,
+        (error: { errno: number }) => error.errno,
+      ),
+    ).toBe(ProcessErrno.INVAL);
+    expect(k.table.getProcess(CHILD)).toBeUndefined();
+  }
 });
 
 test("an authority lane admits and clones fds even when all guest lane slots are full", async () => {
