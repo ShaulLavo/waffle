@@ -1864,6 +1864,9 @@ test("leaf filters stay isolated from unrelated packages", () => {
   expect(selected("curl", "packages/curl/src/index.ts")).toBe(true);
   // curl's tests compile against runtime internals, so a runtime source change typechecks them.
   expect(selected("curl", "packages/waffle/proc/worker-client.ts")).toBe(true);
+  // It resolves the runtime through its manifest, and its pack step checks the host interface.
+  expect(selected("curl", "packages/waffle/package.json")).toBe(true);
+  expect(selected("curl", "tools/waffle-family-metadata.ts")).toBe(true);
   expect(selected("awk", "packages/awk/scripts/build-awk.ts")).toBe(true);
   expect(selected("awk", "packages/jq/src/index.ts")).toBe(false);
   expect(selected("jq", "packages/jq/scripts/build-jq.ts")).toBe(true);
