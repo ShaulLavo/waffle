@@ -1,7 +1,7 @@
 // One bound UDP port of the virtual namespace. Rust owns the port table and the whole-record
 // receive queue; this edge only forwards calls and the first-record and failure events.
 import type { NetworkModule } from "./owner.js";
-import { IpFamily } from "./net-constants.js";
+import { IPV6_BYTES, IpFamily } from "./net-constants.js";
 import type { NetworkEgress } from "./outbound.js";
 import type { PeerAddr } from "./protocol.js";
 import { formatIpv6Bytes, parseIpv4Bytes, parseIpv6Bytes } from "./socket-lane-layout.js";
@@ -21,7 +21,6 @@ const SourceFamily = { V4: 4, V6: 6 } as const;
 /** An encoded address: family (u32 LE), port (u32 LE), then the 4- or 16-byte address. */
 const ADDRESS_PORT_OFFSET = 4;
 const ADDRESS_IP_OFFSET = 8;
-const IPV6_BYTES = 16;
 /** `net_udp_send` takes the source address as four big-endian 32-bit words. */
 const WORD_BYTES = Uint32Array.BYTES_PER_ELEMENT;
 
