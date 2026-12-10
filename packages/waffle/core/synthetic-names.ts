@@ -14,6 +14,14 @@ export const SyntheticKind = objectFreeze({
   SYNTHETIC_FILE: "synthetic-file",
 } as const);
 
+/**
+ * The descriptor a `/dev/fd` or `/proc/self/fd` entry name names, read as Linux's `name_to_int`
+ * reads it: decimal digits without a leading zero, so `03` names no descriptor (ENOENT).
+ */
+export function descriptorForName(name: string): number | undefined {
+  return /^(?:0|[1-9]\d{0,9})$/.test(name) ? Number(name) : undefined;
+}
+
 /** The descriptor a `/dev/stdin`, `/dev/stdout` or `/dev/stderr` alias names. */
 export function stdioFdForName(name: string): number | undefined {
   if (name === SyntheticName.STDIN) return 0;

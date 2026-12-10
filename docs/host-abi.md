@@ -338,7 +338,8 @@ of ordinary filesystem resolution. A trailing slash or `/.` requires a directory
 current descriptor table**, including inherited/remapped stdio and fd 3 when the root preopen
 has moved. They use the same reopen operation, while also checking the path-open directory's
 rights and the requested inheriting rights. A missing descriptor returns `ENOENT` (44), not
-`EBADF`. On Linux each name is a symbolic link to an open file, and opens treat it as one.
+`EBADF`. `N` is a decimal number without a leading zero, as Linux's `name_to_int` reads it, so
+`/dev/fd/03` names no descriptor and returns `ENOENT` too. On Linux each name is a symbolic link to an open file, and opens treat it as one.
 `O_CREAT` opens it without creating anything, `O_CREAT | O_EXCL` returns `EEXIST` (20), and
 `O_CREAT | O_DIRECTORY` returns `EINVAL` (28) here as on every name. An open without the follow
 flag finds the link, unless a trailing slash follows it, and fails as it does on any
