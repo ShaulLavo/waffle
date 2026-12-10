@@ -428,6 +428,24 @@ test("runtime_fs.path_access handles virtual /etc/machine-id only on real ENOENT
   expect(plainHarness.access("etc/machine-id", F_OK)).toBe(ENOENT);
 });
 
+test("runtime_fs.path_access serves the synthetic /etc files on every root", () => {
+  const fs = new TestVfs();
+  cleanup.push(() => fs.close());
+  const harness = createExtHarness(fs);
+  for (const name of ["hosts", "resolv.conf", "services"]) {
+    expect(harness.access(`etc/${name}`, F_OK)).toBe(0);
+    expect(harness.access(`etc/${name}`, R_OK)).toBe(0);
+    expect(harness.access(`etc/${name}`, W_OK)).toBe(EROFS);
+    expect(harness.access(`etc/${name}`, X_OK)).toBe(EACCES);
+    expect(harness.access(`etc/${name}/`, F_OK)).toBe(ENOTDIR);
+  }
+  expect(harness.access("etc/passwd", F_OK)).toBe(ENOENT);
+  // A physical file replaces the synthetic one, permissions and all.
+  fs.writeFile("/etc/hosts", "192.0.2.1 physical.test\n", 0o600);
+  expect(harness.access("etc/hosts", W_OK)).toBe(0);
+  expect(harness.access("etc/resolv.conf", W_OK)).toBe(EROFS);
+});
+
 test("runtime_fs.path_access respects confined non-root preopens", () => {
   const fs = new TestVfs();
   cleanup.push(() => fs.close());

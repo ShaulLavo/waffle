@@ -49,8 +49,9 @@ export const dnsCases: readonly DnsCase[] = [
           "addrconfig: [2001:db8::10] 192.0.2.10",
           "no aaaa: EAI_NODATA",
           "nxdomain: EAI_NONAME",
-          "ptr: a.test 53",
-          "no ptr: 192.0.2.99 53",
+          // getnameinfo names port 53 from the synthetic /etc/services.
+          "ptr: a.test domain",
+          "no ptr: 192.0.2.99 domain",
           "no ptr namereqd: EAI_NONAME",
           "numeric: 192.0.2.10 53",
           "mx: 10 mail.mx.test",
@@ -105,8 +106,59 @@ export const dnsCases: readonly DnsCase[] = [
     name: "hosts",
     programs: withRecord,
     hosts: "192.0.2.77 override.test\n",
-    runs: [{ path: DNS, args: ["name", "override.test"], stdout: "override.test: 192.0.2.77\n" }],
-    exchanges: { "override.test": 0 },
+    runs: [
+      { path: DNS, args: ["name", "override.test"], stdout: "override.test: 192.0.2.77\n" },
+      // The physical file replaces the synthetic one whole, so localhost goes to DNS.
+      { path: DNS, args: ["name", "localhost"], stdout: "localhost: EAI_NONAME\n" },
+    ],
+    exchanges: { "override.test": 0, localhost: 1 },
+  },
+  {
+    name: "synthetic hosts",
+    programs: withRecord,
+    runs: [
+      { path: DNS, args: ["both", "localhost"], stdout: "localhost: [::1] 127.0.0.1\n" },
+      { path: DNS, args: ["host", "localhost"], stdout: "gethostbyname localhost: 127.0.0.1\n" },
+    ],
+    exchanges: { localhost: 0 },
+  },
+  {
+    name: "services",
+    programs: withRecord,
+    runs: [
+      {
+        path: DNS,
+        args: ["services"],
+        stdout: [
+          "ssh/tcp: 22",
+          "domain/udp: 53",
+          "443/tcp: https",
+          "nosuch/tcp: none",
+          "http service: 192.0.2.1:80",
+          "",
+        ].join("\n"),
+      },
+    ],
+    exchanges: {},
+  },
+  {
+    name: "files",
+    programs: withRecord,
+    runs: [
+      {
+        path: DNS,
+        args: ["files"],
+        stdout: [
+          "resolv.conf: nameserver 127.0.0.1",
+          "machine-id: 32 lowercase hex digits",
+          "hosts: regular 1, mode 444",
+          "write hosts: EACCES",
+          "stat /etc: ENOENT",
+          "",
+        ].join("\n"),
+      },
+    ],
+    exchanges: {},
   },
   {
     name: "two roots",

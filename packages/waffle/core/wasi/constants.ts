@@ -102,7 +102,7 @@ export interface WasiOptions {
   args: readonly string[];
   env: Record<string, string>;
   fs: FileSystem;
-  /** Optional explicit 32-char lowercase hex machine-id(5) override for virtual `/etc/machine-id`. */
+  /** Optional explicit 32-char lowercase hex machine-id(5) override for synthetic `/etc/machine-id`. */
   machineId?: string;
   /** Explicit guest adapter namespaces; unknown imports fail before instantiation. */
   namespaces?: WebAssembly.Imports;

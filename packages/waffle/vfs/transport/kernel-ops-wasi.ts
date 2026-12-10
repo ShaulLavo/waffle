@@ -19,6 +19,7 @@ import {
   FtruncateFlagBit,
   LANE_PAYLOAD_BYTES,
   NAMESPACE_EPOCH_DISABLED,
+  ProbeFlagBit,
   RenameFlagBit,
   ReplyFlagBit,
   StatFlagBit,
@@ -229,13 +230,13 @@ async function handleProbe(
   req: Phase2OpRequest,
 ): Promise<void> {
   const dirFd = Number(req.arg0);
-  const rooted = (req.flags & 1) !== 0;
-  const wanted = (req.flags & 2) !== 0 ? "directory" : "file";
-  const virtualMachineId = (req.flags & 4) !== 0;
+  const rooted = (req.flags & ProbeFlagBit.ROOTED) !== 0;
+  const wanted = (req.flags & ProbeFlagBit.DIRECTORY) !== 0 ? "directory" : "file";
+  const hasMachineId = (req.flags & ProbeFlagBit.HAS_MACHINE_ID) !== 0;
   const paths = decodeProbePaths(req.payload);
   const epochBefore = host.currentNamespaceEpoch();
   const res = await withDirFd(host, pid, dirFd, (cwd) =>
-    probeAt(host.engine, paths, wanted, { caller: req.caller, cwd, rooted, virtualMachineId }),
+    probeAt(host.engine, paths, wanted, { caller: req.caller, cwd, rooted, hasMachineId }),
   );
   const epochAfter = host.currentNamespaceEpoch();
   const cacheable =

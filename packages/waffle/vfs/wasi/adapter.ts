@@ -21,7 +21,7 @@ import {
   type WatchFileSystem,
 } from "../../core/filesystem.js";
 import { FDFLAG_APPEND, FDFLAG_NONBLOCK } from "../../core/fd-flags.js";
-import { validateMachineId } from "../../core/devices.js";
+import { validateMachineId } from "../../core/synthetic-files.js";
 import { decodePathBytes, encodePathBytes } from "../../core/path-bytes.js";
 import { Errno, VfsErrnoError } from "../errno.js";
 import { STATUS_FLAG_APPEND, STATUS_FLAG_NONBLOCK } from "../kernel/slot-table.js";
@@ -33,6 +33,7 @@ import {
   LANE_PAYLOAD_BYTES,
   NAMESPACE_EPOCH_DISABLED,
   OpenFlagBit,
+  ProbeFlagBit,
   ProbeStatus,
   RenameFlagBit,
   ReplyFlagBit,
@@ -622,11 +623,11 @@ export class VfsWasiFileSystem implements FileSystem {
       const cachedHit = this.lookups.probeHit(scope, paths, wantedStatus, rooted);
       if (cachedHit !== undefined) return cachedHit;
     }
-    // Flag 4: the kernel reports a missing path naming the virtual /etc/machine-id as a file.
+    // The kernel reports a missing path naming a served synthetic /etc file as a file.
     const flags =
-      (rooted ? 1 : 0) |
-      (kind === NodeKinds.DIRECTORY ? 2 : 0) |
-      (this.machineId !== undefined ? 4 : 0);
+      (rooted ? ProbeFlagBit.ROOTED : 0) |
+      (kind === NodeKinds.DIRECTORY ? ProbeFlagBit.DIRECTORY : 0) |
+      (this.machineId !== undefined ? ProbeFlagBit.HAS_MACHINE_ID : 0);
     const reply = this.client.invokeSync(
       VfsOpcode.PROBE,
       flags,

@@ -340,6 +340,7 @@ export const StageContextFlagBit = objectFreeze({
   BY_CONTEXT_KEY: 1 << 2,
   WITH_EXPECTED_GRANTS: 1 << 3,
   SELECTED_FDS: 1 << 4,
+  /** The root has a machine ID, so it serves `/etc/machine-id` (core/synthetic-files.ts). */
   HAS_MACHINE_ID: 1 << 5,
   HAS_GUEST_FDS: 1 << 6,
   INCLUDE_CWD: 1 << 7,
@@ -493,6 +494,15 @@ export const ReplyFlagBit = objectFreeze({
   CACHEABLE: 1 << 0,
   /** Returned on ENOENT from STAT_AT when the immediate parent directory exists and is searchable. */
   PARENT_EXISTS: 1 << 1,
+} as const);
+
+export const ProbeFlagBit = objectFreeze({
+  /** Resolve relative to directory FD with POSIX root-namespace semantics. */
+  ROOTED: 1 << 0,
+  /** Probe for a directory rather than a file. */
+  DIRECTORY: 1 << 1,
+  /** The caller's root has a machine ID, so it serves `/etc/machine-id` (core/synthetic-files.ts). */
+  HAS_MACHINE_ID: 1 << 2,
 } as const);
 
 export const ProbeStatus = objectFreeze({

@@ -86,6 +86,9 @@ function testDirsLinksAndProbes(fs: VfsWasiFileSystem, root: number): void {
   assert(fs.probe(root, probePaths, "file", true) === 2, "probe cold mismatch");
   assert(fs.probe(root, probePaths, "file", true) === 2, "probe warm mismatch");
   assert(fs.probe(root, ["hello.txt", "sub"], "directory", true) === 1, "dir probe mismatch");
+  // A directory probe must not cache a synthetic /etc file as missing for a later file probe.
+  assert(fs.probe(root, ["etc/hosts"], "directory", true) === -1, "synthetic dir probe");
+  assert(fs.probe(root, ["etc/hosts"], "file", true) === 0, "synthetic file probe after dir probe");
 
   const entries = fs.readdir(subDir);
   assert(entries.length === 1 && entries[0]!.name === "item.js", "readdir mismatch");
@@ -161,8 +164,35 @@ function testCooperativeSocketsWatchesAndHandles(fs: VfsWasiFileSystem, root: nu
     expectedAlias: null,
     machineId: true,
   });
-  assert(typeof midLease !== "number" && midLease.result.kind === "machine-id", "machine-id");
+  assert(
+    typeof midLease !== "number" &&
+      midLease.result.kind === "synthetic-file" &&
+      midLease.result.file === "machine-id",
+    "machine-id",
+  );
   midLease.release();
+
+  // The cooperative path serves the whole /etc table, and machine-id only on a root with an id.
+  const hostsLease = fs.resolveCooperative(root, "etc/hosts", true, {
+    expectedAlias: null,
+    machineId: false,
+  });
+  assert(
+    typeof hostsLease !== "number" &&
+      hostsLease.result.kind === "synthetic-file" &&
+      hostsLease.result.file === "hosts",
+    "hosts",
+  );
+  hostsLease.release();
+  const noIdLease = fs.resolveCooperative(root, "etc/machine-id", true, {
+    expectedAlias: null,
+    machineId: false,
+  });
+  assert(
+    typeof noIdLease === "number" || noIdLease.result.kind !== "synthetic-file",
+    "machine-id without an id",
+  );
+  if (typeof noIdLease !== "number") noIdLease.release();
 
   const aliasLease = fs.resolveCooperative(root, "dev/fd/7", true, {
     expectedAlias: 7,
