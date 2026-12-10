@@ -71,7 +71,7 @@ function guest() {
     ["nowhere", "dangling"],
     ["loop", "loop"],
     ["missing/x", "deep"],
-  ];
+  ] as const;
   for (const [target, name] of links) {
     expect(call("path_symlink", OTHER, put(target, OTHER), ROOT, PATH, put(name))).toBe(SUCCESS);
   }
