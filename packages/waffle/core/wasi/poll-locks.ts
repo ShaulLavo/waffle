@@ -176,7 +176,8 @@ function writeWatch(
   return SUCCESS;
 }
 
-function lockWaitControl(opts: WasiOptions): LockWaitControl | undefined {
+/** The blocking-wait hooks a lane's call that can park in the kernel takes: a lock or a FIFO open. */
+export function lockWaitControl(opts: WasiOptions): LockWaitControl | undefined {
   if (
     !opts.checkActive &&
     !opts.checkFatal &&
@@ -379,7 +380,7 @@ export function fdLock(
   );
 }
 
-function isInterruptPending(opts: WasiOptions): boolean {
+export function isInterruptPending(opts: WasiOptions): boolean {
   if (opts.interruptPending) return opts.interruptPending();
   return opts.interrupt !== undefined && controlLoad(opts.interrupt, 0) !== 0;
 }

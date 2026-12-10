@@ -126,6 +126,7 @@ class RelayedPipe implements Stream {
  */
 class RelayedFifo extends RelayedPipe {
   readonly fifo = true;
+  /** The shared slot table answers this; only the rare lane without one asks with `F_GETFL`. */
   get fdflags(): number {
     const slot = this.slot();
     return slot && this.relay.nonBlocking(slot) ? FDFLAG_NONBLOCK : 0;

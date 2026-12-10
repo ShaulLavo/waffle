@@ -13,6 +13,7 @@ import { resolvePath } from "./embedder-paths.js";
 import type {
   FileStat,
   FileSystem,
+  LockWaitControl,
   ResolvedPath,
   RetainIntent,
   TtyDeviceIdentity,
@@ -196,6 +197,7 @@ export function openInode(
   grant: WasiGrantRequest,
   stat: FileStat = fs.stat(handle),
   opened = false,
+  fifoWait?: LockWaitControl,
 ): number {
   const { base, inheriting } = grant;
   if (stat.kind === NodeKinds.SOCKET) return -60;
@@ -203,7 +205,7 @@ export function openInode(
   if (!opened && deniesAccess(fs, handle, base)) return -2;
   if (oflags & O_DIRECTORY && kind !== NodeKinds.DIRECTORY) return -54;
   if (oflags & O_TRUNC && kind === NodeKinds.DIRECTORY) return -31;
-  if (stat.kind === NodeKinds.FIFO) return openFifoEnd(table, fs, handle, fdflags, grant);
+  if (stat.kind === NodeKinds.FIFO) return openFifoEnd(table, fs, handle, fdflags, grant, fifoWait);
   // Linux ignores O_TRUNC on anything but a regular file, such as a FIFO.
   if (oflags & O_TRUNC && stat.kind === NodeKinds.FILE) {
     const error = fs.resize(handle, 0n, true);
@@ -220,7 +222,8 @@ export function openInode(
 
 /**
  * A FIFO end is a kernel slot: the kernel opens it, parking until a partner arrives when POSIX says
- * so, and the table adopts the slot as a relayed pipe end. `O_TRUNC` does nothing to a FIFO.
+ * so, and the table adopts the slot as a relayed pipe end. `wait` lets a signal or a job stop reach
+ * the parked open. `O_TRUNC` does nothing to a FIFO.
  */
 function openFifoEnd(
   table: DescriptorTable,
@@ -228,9 +231,10 @@ function openFifoEnd(
   handle: number,
   fdflags: number,
   grant: WasiGrantRequest,
+  wait: LockWaitControl | undefined,
 ): number {
   if (!fs.openFifo) return -ENOTSUP;
-  const fd = fs.openFifo(handle, { ...retainIntent(grant.base, fdflags), grant });
+  const fd = fs.openFifo(handle, { ...retainIntent(grant.base, fdflags), grant }, wait);
   if (table.get(fd) !== undefined) return fd;
   table.close(fd);
   return -EBADF;

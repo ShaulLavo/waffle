@@ -1674,8 +1674,9 @@ export class VfsGuestClient {
     arg1: bigint,
     arg2: bigint,
     payload: Uint8Array = EMPTY,
+    control?: SyncWaitControl,
   ): TerminalReply {
-    return this.runSimpleSync(opcode, flags, arg0, arg1, arg2, payload);
+    return this.runSimpleSync(opcode, flags, arg0, arg1, arg2, payload, control);
   }
 }
 

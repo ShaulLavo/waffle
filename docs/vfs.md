@@ -157,16 +157,20 @@ and every end of every process reserves on that pipe under one holder pid,
 references are the FIFO's reader and writer counts, and the node keeps how many readers and
 writers have ever arrived. A blocking `O_RDONLY` waits until a writer arrives and a blocking
 `O_WRONLY` until a reader does; a reader or writer already open counts, and so does one parked on
-the other side, so an opener that arrives and leaves again still releases it. A signal interrupts
-the wait with `EINTR` unless the partner already arrived. `O_WRONLY | O_NONBLOCK` with no reader
+the other side, so an opener that arrives and leaves again still releases it. A handled signal ends
+the wait with `EINTR`, or restarts it when every handler is `SA_RESTART`, unless the partner already
+arrived, and a job stop parks the waiting opener until it continues. `O_WRONLY | O_NONBLOCK` with no reader
 fails with `ENXIO` before any pipe is made, `O_RDONLY | O_NONBLOCK` opens alone and polls without a
 hangup until a writer arrives, and `O_RDWR` never waits. Every lane, the opener's included, reaches
 a FIFO end with `ENDPOINT_IO`. When the last end closes the pipe retires, and its unread bytes go
-with it: the next open makes a fresh pipe. A reader that stays open while writers come and go keeps
-reading each new writer's bytes after the earlier writer's end of file. Exec and spawn refuse a FIFO
-end with `ENOTSUP` for now, as they refuse any relayed end. Every other open path, such as
-`O_EMPTY_PATH`, a `posix_spawn` file action or the page's own file calls, refuses a FIFO with
-`ENOTSUP`.
+with it: the next open makes a fresh pipe. A reader sees end of file only once no writer is open,
+as on Linux, and a reader that stays open while writers come and go keeps reading each new writer's
+bytes after that. The pipe stays charged to the root that made it: an end held in another root keeps
+the retired creator root's charge until it closes, as Linux keeps a pipe inode while any holder
+lives. Only the process that opened a FIFO end can use it for now: exec and spawn refuse a FIFO end
+with `ENOTSUP`, as they refuse any relayed end, so `cat < fifo` fails its exec. Every other open
+path, such as `O_EMPTY_PATH`, a `posix_spawn` file action or the page's own file calls, refuses a
+FIFO with `ENOTSUP`, and so does a runtime whose page serves no pipes.
 
 A synthetic `/etc` file has the same text in every Worker, so another lane builds it itself and
 shares only its open description's offset. The lane that opens the file posts the offset's 8-byte

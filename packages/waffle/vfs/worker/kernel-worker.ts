@@ -196,12 +196,12 @@ export class VfsKernelWorkerHost {
   /** Join every admitted host request and every admitted guest lane request. */
   private readonly joinAdmitted: () => Promise<void>;
   private disposed = false;
-  /** The pipe-end rings lanes hand over once the page serves its pipes. */
   /** The kernel's requests the page answers (`ANSWER_PAGE_REQUEST`). */
   private readonly page = new PageRequests(
     () => this.emitEvent,
     () => !this.disposed,
   );
+  /** The pipe-end rings lanes hand over once the page serves its pipes. */
   private readonly pipeRings = new KernelPipeRings(
     () => this.emitEvent,
     () => !this.disposed,

@@ -9,15 +9,20 @@ import {
   type DescriptorPath,
 } from "../fd-reopen.js";
 import {
+  FilesystemError,
   permissionsFor,
   TtyDeviceKind,
   type CooperativePath,
   type FileHandle,
   type FileStat,
+  type LockWaitControl,
   type ResolvedPath,
   type TtyDeviceIdentity,
   type WasiGrantRequest,
 } from "../filesystem.js";
+import { EINTR } from "../control/errno.js";
+import { RestartClass, RestartError, runInterruptibleImport } from "../control/signal-restart.js";
+import { isInterruptPending, lockWaitControl } from "./poll-locks.js";
 import { capturedCooperativePath, resolvePath } from "../embedder-paths.js";
 import { pathByteLength, writePathBytes } from "../path-bytes.js";
 import {
@@ -832,19 +837,39 @@ function openResolvedPath(
   if (oflags & O_CREAT && (stat === undefined || stat.kind === NodeKinds.FILE)) {
     return openCreatedFile(state, path, oflags, grant, fdflags, follow, mode, fdOut);
   }
-  return wasiWriteResult(
-    state,
-    openInode(
-      state.descriptors,
-      state.opts.fs,
-      node!,
-      stat!.kind === NodeKinds.DIRECTORY ? "directory" : "file",
-      oflags,
-      fdflags,
-      grant,
-      stat,
-    ),
-    fdOut,
+  return wasiWriteResult(state, openExisting(state, node!, stat!, oflags, fdflags, grant), fdOut);
+}
+
+/**
+ * Open the inode a lookup found. A FIFO's open parks in the kernel until a partner arrives, as
+ * Linux's `fifo_open` sleeps: a handled signal ends it with `EINTR`, or restarts it when every
+ * handler is `SA_RESTART`, and a job stop parks it until the process continues.
+ */
+function openExisting(
+  state: WasiState,
+  node: FileHandle,
+  stat: FileStat,
+  oflags: number,
+  fdflags: number,
+  grant: WasiGrantRequest,
+): number {
+  const kind = stat.kind === NodeKinds.DIRECTORY ? "directory" : "file";
+  const open = (wait?: LockWaitControl) =>
+    openInode(state.descriptors, state.opts.fs, node, kind, oflags, fdflags, grant, stat, false, wait);
+  if (stat.kind !== NodeKinds.FIFO) return open();
+  const wait = lockWaitControl(state.opts);
+  return runInterruptibleImport(
+    state.opts.signalDispatcher,
+    () => {
+      try {
+        return open(wait);
+      } catch (error) {
+        if (error instanceof FilesystemError && error.errno === EINTR && isInterruptPending(state.opts))
+          throw new RestartError(RestartClass.SYS);
+        throw error;
+      }
+    },
+    () => -EINTR,
   );
 }
 

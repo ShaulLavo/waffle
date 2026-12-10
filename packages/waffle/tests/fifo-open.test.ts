@@ -15,6 +15,7 @@ import {
 } from "./fixtures/relay-lane-ops.js";
 import {
   blockedWindow,
+  readEventually,
   readText,
   TEST_CAP_MS,
   withRelayLanes,
@@ -159,6 +160,96 @@ test(
           errno: EAGAIN,
           text: "",
         });
+      },
+      { fifos: true },
+    );
+  },
+  TEST_CAP_MS,
+);
+
+test(
+  "a held reader sees no end of file while a second writer is open, and one after it closes",
+  async () => {
+    await withRelayLanes(
+      async ({ a, b, mkfifo }) => {
+        expect(mkfifo("p")).toBe(SUCCESS);
+        // A reader that opens again while a writer holds the pipe puts it in relay mode, where each
+        // writer's last close stops the held reader's delivery until the next pump restarts it.
+        const first = await b.run<OpenResult>(RelayLaneOp.OPEN, 0, {
+          text: "p",
+          rights: READ,
+          ...NONBLOCK,
+        });
+        const writer = await b.run<OpenResult>(RelayLaneOp.OPEN, 0, { text: "p", rights: WRITE });
+        expect([first.errno, writer.errno]).toEqual([SUCCESS, SUCCESS]);
+        expect(await b.run(RelayLaneOp.CLOSE, first.fd)).toEqual({ errno: SUCCESS });
+        const reader = openLane(a, "p", { rights: READ, ...NONBLOCK });
+        expect(reader.errno).toBe(SUCCESS);
+        expect(await b.run<WriteResult>(RelayLaneOp.WRITE, writer.fd, { text: "a" })).toEqual({
+          errno: SUCCESS,
+          written: 1,
+        });
+        expect(await b.run(RelayLaneOp.CLOSE, writer.fd)).toEqual({ errno: SUCCESS });
+        await blockedWindow();
+        const second = await b.run<OpenResult>(RelayLaneOp.OPEN, 0, { text: "p", rights: WRITE });
+        expect(second.errno).toBe(SUCCESS);
+        // Lane A blocks the page's thread, so no pump runs between these two reads: the second
+        // meets the stop behind `a` while the second writer is open.
+        expect(await readEventually(a, reader.fd)).toEqual({ errno: SUCCESS, text: "a" });
+        expect(readText(a, reader.fd, 16)).toEqual({ errno: EAGAIN, text: "" });
+        expect(await b.run<WriteResult>(RelayLaneOp.WRITE, second.fd, { text: "b" })).toEqual({
+          errno: SUCCESS,
+          written: 1,
+        });
+        expect(await readEventually(a, reader.fd)).toEqual({ errno: SUCCESS, text: "b" });
+        expect(await b.run(RelayLaneOp.CLOSE, second.fd)).toEqual({ errno: SUCCESS });
+        expect(await readEventually(a, reader.fd)).toEqual({ errno: SUCCESS, text: "" });
+        expect(a.call("fd_close", reader.fd)).toBe(SUCCESS);
+      },
+      { fifos: true },
+    );
+  },
+  TEST_CAP_MS,
+);
+
+/** POSIX's `PIPE_BUF`: a FIFO write of at most this many bytes is never interleaved with another. */
+const PIPE_BUF = 4096;
+
+test(
+  "writes of PIPE_BUF bytes from writers in two realms arrive whole",
+  async () => {
+    await withRelayLanes(
+      async ({ a, b, mkfifo }) => {
+        expect(mkfifo("p")).toBe(SUCCESS);
+        const reader = await b.run<OpenResult>(RelayLaneOp.OPEN, 0, {
+          text: "p",
+          rights: READ,
+          ...NONBLOCK,
+        });
+        const theirs = await b.run<OpenResult>(RelayLaneOp.OPEN, 0, { text: "p", rights: WRITE });
+        const ours = openLane(a, "p", { rights: WRITE, ...NONBLOCK });
+        expect([reader.errno, theirs.errno, ours.errno]).toEqual([SUCCESS, SUCCESS, SUCCESS]);
+        const rounds = 4;
+        // Each round B's write runs in its Worker while A writes on this thread.
+        for (let round = 0; round < rounds; round++) {
+          const pending = b.run<WriteResult>(RelayLaneOp.WRITE, theirs.fd, {
+            text: "b".repeat(PIPE_BUF),
+          });
+          expect(writeText(a, ours.fd, "a".repeat(PIPE_BUF))).toBe(SUCCESS);
+          expect(await pending).toEqual({ errno: SUCCESS, written: PIPE_BUF });
+        }
+        let text = "";
+        while (text.length < rounds * 2 * PIPE_BUF) {
+          const read = await b.run<ReadResult>(RelayLaneOp.READ, reader.fd, { count: PIPE_BUF });
+          expect(read.errno).toBe(SUCCESS);
+          text += read.text;
+        }
+        const blocks = Array.from({ length: rounds * 2 }, (_, index) =>
+          text.slice(index * PIPE_BUF, (index + 1) * PIPE_BUF),
+        );
+        const whole = blocks.filter((block) => /^(a+|b+)$/.test(block));
+        expect(whole).toHaveLength(rounds * 2);
+        expect(blocks.filter((block) => block.startsWith("a"))).toHaveLength(rounds);
       },
       { fifos: true },
     );

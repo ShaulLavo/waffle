@@ -45,6 +45,8 @@ export const RING_HEADER = 48;
 export const SECTION_MASK = 0xff;
 export const INCARNATION_SHIFT = 8;
 export const LAST_INCARNATION = 0x7fffff;
+/** The ring header word holding a home slot's incarnation, above its section bits. */
+export const RING_EPOCH_AT = 36;
 export const RECLAIMING = -0x80000000;
 const HOST_RESERVATION = -1;
 const ABANDONED_RESERVATION = -1n;
@@ -576,7 +578,7 @@ export class Ring {
     this.localConsumed = new BigInt64ArrayConstructor(buffer, offset + 16, 1);
     this.mapping = new Int32ArrayConstructor(buffer, offset + 24, 2);
     this.demand = new Int32ArrayConstructor(buffer, offset + 32, 1);
-    this.epoch = new Int32ArrayConstructor(buffer, offset + 36, 1);
+    this.epoch = new Int32ArrayConstructor(buffer, offset + RING_EPOCH_AT, 1);
     this.reservation = new BigInt64ArrayConstructor(buffer, offset + 40, 1);
     this.cellWords = registry?.cellWords;
     this.capacity = space.capacity;

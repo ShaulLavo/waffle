@@ -3,6 +3,7 @@ import {
   type FileHandle,
   type FileLockConflict,
   type FileLockSystem,
+  type LockWaitControl,
   type RetainIntent,
   type WatchBatch,
   type WatchDrainResult,
@@ -250,6 +251,8 @@ export interface RelativeOpenOptions {
   /** A lookup base only the adapter holds: allocated in the runtime band (`OpenFlagBit.RUNTIME`). */
   readonly runtime?: boolean;
   readonly grant?: WasiGrantRequest | undefined;
+  /** The blocking-wait hooks of an open that can park in the kernel (a FIFO's). */
+  readonly control?: LockWaitControl;
 }
 
 /** A kernel fd an `OPENAT` produced, with the slot description its reply carried, if any. */

@@ -168,6 +168,7 @@ async function serveFifoIo(
           direction,
           descriptionId: fifo.mappingUser,
           adopted: true,
+          writerOpen: () => fifo.node.present(PipeDirection.WRITE),
         },
         request.flags,
         payload,

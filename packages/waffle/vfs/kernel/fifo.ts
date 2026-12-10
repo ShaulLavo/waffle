@@ -72,6 +72,8 @@ interface FifoBacking {
   /** The kernel's pipe number for the ends' endpoint ids. */
   readonly kernelPipeId: number;
   ended: boolean;
+  /** A release failed and was reported: the pipe leaked once, however many ends close after. */
+  faulted: boolean;
 }
 
 /** The reservations one FIFO description holds, one per direction it can move bytes in. */
@@ -215,22 +217,25 @@ export class FifoNode {
 
   private async openRegistered(request: FifoOpenRequest): Promise<FifoEnd> {
     // A nonblocking writer with no reader fails before any CREATE, reservation or counter change.
-    if (
-      request.access === OpenAccess.WRITE &&
-      request.nonBlock &&
-      !this.present(PipeDirection.READ)
-    ) {
-      throw new VfsErrnoError(Errno.ENXIO, "No process has the FIFO open for reading");
-    }
+    if (this.lacksReader(request)) throw noReader();
     const { backing, reservations } = await this.register(request);
-    this.arrived(request.access);
     try {
+      // The last reader may have left while this writer reserved: it still fails, and never parks.
+      if (this.lacksReader(request)) throw noReader();
+      this.arrived(request.access);
       const hupBaseline = await this.awaitPartner(backing, request);
       return new FifoEnd(this, request.access, backing, reservations, hupBaseline);
     } catch (error) {
       this.release(backing, reservations, Promise.resolve());
       throw error;
     }
+  }
+
+  /** A nonblocking writer that finds no reader, which Linux refuses with `ENXIO` and never parks. */
+  private lacksReader(request: FifoOpenRequest): boolean {
+    return (
+      request.access === OpenAccess.WRITE && request.nonBlock && !this.present(PipeDirection.READ)
+    );
   }
 
   /** Whether the pipe has a reserved or live end in `direction`. */
@@ -295,7 +300,7 @@ export class FifoNode {
       const user = this.table.allocateUser();
       const pipe = await pipes.create(opener, user);
       if (!pipe) return undefined;
-      const backing = { pipe, user, kernelPipeId, ended: false };
+      const backing = { pipe, user, kernelPipeId, ended: false, faulted: false };
       this.backing = backing;
       return backing;
     } finally {
@@ -325,6 +330,7 @@ export class FifoNode {
     const partner = request.access === OpenAccess.READ ? PipeDirection.WRITE : PipeDirection.READ;
     if (this.present(partner) && this.backing === backing) return undefined;
     if (request.access === OpenAccess.READ && request.nonBlock) return this.writerArrivals;
+    if (request.nonBlock) throw noReader();
     const counter = () =>
       request.access === OpenAccess.READ ? this.writerArrivals : this.readerArrivals;
     const seen = counter();
@@ -379,7 +385,10 @@ export class FifoNode {
     ).then((results) => {
       this.registered--;
       const failed = results.find((result) => result.status === "rejected");
-      if (failed) pipes.fault(failed.reason);
+      if (failed && !backing.faulted) {
+        backing.faulted = true;
+        pipes.fault(failed.reason);
+      }
       if (failed || backing.pipe.closed) this.endMapping(backing);
       this.wake();
       this.settle();
@@ -430,15 +439,19 @@ export class FifoTable {
    * Open an end of the FIFO `file` names. The table keeps `file` as the node's inode when it makes
    * the node, and closes it otherwise.
    */
-  async open(file: VfsOpenFile, request: FifoOpenRequest): Promise<FifoEnd> {
+  open(file: VfsOpenFile, request: FifoOpenRequest): Promise<FifoEnd> {
     const key = `${file.mountId}:${file.inode}`;
-    let node = this.nodes.get(key);
-    if (node) await closeInode(file);
-    else {
-      node = new FifoNode(this, key, file);
+    const known = this.nodes.get(key);
+    if (!known) {
+      const node = new FifoNode(this, key, file);
       this.nodes.set(key, node);
+      return node.open(request);
     }
-    return node.open(request);
+    // Join before the duplicate's close, which waits: a last end's release that finishes meanwhile
+    // would forget the node, and this opener would meet no partner on it.
+    const opened = known.open(request);
+    void closeInode(file);
+    return opened;
   }
 
   forget(node: FifoNode): void {
@@ -446,6 +459,10 @@ export class FifoTable {
     this.nodes.delete(node.key);
     void closeInode(node.inode);
   }
+}
+
+function noReader(): VfsErrnoError {
+  return new VfsErrnoError(Errno.ENXIO, "No process has the FIFO open for reading");
 }
 
 /** A FIFO's inode holds no record locks of its own, so closing it releases nobody's locks. */

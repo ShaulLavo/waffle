@@ -10,6 +10,7 @@ import {
   type FileLockSystem,
   type FilePermissions,
   type FileStat,
+  type LockWaitControl,
   type FileSystem,
   type FileTime,
   type ProbeKind,
@@ -478,7 +479,7 @@ export class VfsWasiFileSystem implements FileSystem {
     return this.registerOpen(fd, rec.nodeKind, 1, undefined, description);
   }
 
-  openFifo(handle: FileHandle, intent: RetainIntent): number {
+  openFifo(handle: FileHandle, intent: RetainIntent, control?: LockWaitControl): number {
     const rec = this.handles.get(handle);
     if (rec?.kind !== "transient") throw new FilesystemError(8, "Invalid file handle");
     this.handles.delete(handle);
@@ -489,6 +490,7 @@ export class VfsWasiFileSystem implements FileSystem {
       rooted: rec.rooted,
       nonblock: intent.nonblock === true,
       grant: intent.grant,
+      ...(control ? { control } : {}),
     });
     return fd;
   }
@@ -1485,6 +1487,7 @@ export class VfsWasiFileSystem implements FileSystem {
       BigInt(0o600),
       0n,
       grantOpenPayload(grant, encodePathBytes(relPath)),
+      options.control,
     );
     if (reply.errno !== 0) throw new FilesystemError(posixToWasiErrno(reply.errno));
     const fd = this.adoptFd(Number(reply.res));

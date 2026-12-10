@@ -24,6 +24,7 @@ import {
 import { OpenAccess } from "../../core/open-access.js";
 import { DeviceEndpoint, PipeDirection } from "../../core/slot-kind.js";
 import type { SlotGrant } from "./grant.js";
+import type { FifoAccess } from "./fifo.js";
 import { OfdResourceKind } from "./ofd-resource-kind.js";
 
 // The kernel bounds every endpoint slot's grant by what its kind can serve, whatever the lane
@@ -70,7 +71,7 @@ export type EndpointCeilingTarget =
       readonly kind: typeof OfdResourceKind.PIPE_END;
       readonly direction: PipeDirection;
       /** A FIFO end opened for both directions reads and writes. */
-      readonly fifo?: { readonly access: string };
+      readonly fifo?: { readonly access: FifoAccess };
     }
   | { readonly kind: typeof OfdResourceKind.TTY }
   | { readonly kind: typeof OfdResourceKind.DEVICE; readonly deviceKind: number };

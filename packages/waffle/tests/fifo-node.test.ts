@@ -27,8 +27,12 @@ class Page implements FifoPipes {
   readonly endedUsers: bigint[] = [];
   readonly faults: unknown[] = [];
   created = 0;
+  /** Reservations released, once each release finished. */
+  released = 0;
   /** Holds each `CREATE` until it settles. */
   gate: Promise<void> | undefined;
+  /** Holds each write-side reservation until it settles. */
+  writerReserveGate: Promise<void> | undefined;
   failRelease = false;
 
   constructor() {
@@ -41,7 +45,18 @@ class Page implements FifoPipes {
     const controller = new PipeController({ registry: this.registry, reopenable: true });
     const shared = new SharedPipe(controller.sharedHandle());
     this.pipes.set(user, { controller, shared });
-    return fifoPipe(shared);
+    const pipe = fifoPipe(shared);
+    return {
+      get closed() {
+        return pipe.closed;
+      },
+      present: (direction) => pipe.present(direction),
+      release: (reservation) => pipe.release(reservation),
+      reserve: async (direction, signal) => {
+        if (direction === PipeDirection.WRITE) await this.writerReserveGate;
+        return pipe.reserve(direction, signal);
+      },
+    };
   }
 
   async releaseHeld(
@@ -53,6 +68,7 @@ class Page implements FifoPipes {
     if (!pipe || this.failRelease) throw new Error(`pipe ${reservation.ring.pipeId} is not mapped`);
     await unpinned;
     pipe.shared.release(pipeReservation(reservation));
+    this.released++;
   }
 
   ended(user: bigint): void {
@@ -84,6 +100,7 @@ function fifo() {
     () => nextUser++,
   );
   let closed = 0;
+  let heldClose: Promise<void> | undefined;
   // Each open hands the table its own reference to the FIFO's inode.
   const inode = () =>
     ({
@@ -91,16 +108,28 @@ function fifo() {
       inode: 7n,
       close: () => {
         closed++;
-        return Promise.resolve();
+        const held = heldClose;
+        heldClose = undefined;
+        return held ?? Promise.resolve();
       },
     }) as unknown as VfsOpenFile;
   const open = (access: FifoAccess, nonBlock = false, signal = new AbortController().signal) =>
     table.open(inode(), { access, nonBlock, opener: 1, signal });
-  return { page, table, open, closed: () => closed };
+  /** The next inode close waits for `until`, as a real close waits on its mount. */
+  const holdNextClose = (until: Promise<void>) => (heldClose = until);
+  return { page, table, open, closed: () => closed, holdNextClose };
 }
 
 async function settled<T>(promise: Promise<T>): Promise<"pending" | T> {
   return Promise.race([promise, new Promise<"pending">((r) => setTimeout(() => r("pending"), 20))]);
+}
+
+/** `promise`, or a rejection once the hang cap passes. */
+function within<T>(promise: Promise<T>, what: string): Promise<T> {
+  const cap = new Promise<never>((_, reject) =>
+    setTimeout(() => reject(new Error(`${what} within ${HANG_CAP_MS} ms`)), HANG_CAP_MS),
+  );
+  return Promise.race([promise, cap]);
 }
 
 async function eventually(probe: () => boolean): Promise<void> {
@@ -220,4 +249,51 @@ test("a release the page cannot make ends the mapping once and reports one fault
   close(both);
   await eventually(() => page.endedUsers.length === 1 && table.size === 0);
   expect(page.faults).toHaveLength(1);
+});
+
+test("ends that close after a failed release report no further fault", async () => {
+  const { page, table, open } = fifo();
+  const reader = open(OpenAccess.READ);
+  const writer = await open(OpenAccess.WRITE);
+  const both = await open(OpenAccess.READWRITE);
+  const parked = await reader;
+  page.failRelease = true;
+  for (const end of [writer, parked, both]) close(end);
+  await eventually(() => page.endedUsers.length === 1 && table.size === 0);
+  expect(page.faults).toHaveLength(1);
+});
+
+test("an opener that joins while the last end's release finishes meets the next writer", async () => {
+  const { page, table, open, holdNextClose } = fifo();
+  const both = await open(OpenAccess.READWRITE);
+  const unpinned = Promise.withResolvers<void>();
+  both.release(unpinned.promise);
+  // The next reader's own inode reference closes only after the release has finished.
+  const duplicate = Promise.withResolvers<void>();
+  holdNextClose(duplicate.promise);
+  const reader = open(OpenAccess.READ);
+  unpinned.resolve();
+  // Both of O_RDWR's reservations are released, and the release has settled the node.
+  await eventually(() => page.released === 2);
+  duplicate.resolve();
+  const writer = open(OpenAccess.WRITE);
+  const [read, write] = await within(Promise.all([reader, writer]), "the reader and writer met");
+  expect(table.size).toBe(1);
+  close(read);
+  close(write);
+  await eventually(() => table.size === 0 && page.pipes.size === 0);
+});
+
+test("a nonblocking writer whose reader leaves while it reserves fails ENXIO and never parks", async () => {
+  const { page, table, open } = fifo();
+  const reader = await open(OpenAccess.READ, true);
+  const reserving = Promise.withResolvers<void>();
+  page.writerReserveGate = reserving.promise;
+  // A reader is there, so the writer passes the first check and waits in its reservation.
+  const writer = open(OpenAccess.WRITE, true).catch(errnoOf);
+  close(reader);
+  await eventually(() => page.endedUsers.length === 1);
+  reserving.resolve();
+  expect(await within(writer, "the writer settled")).toBe(Errno.ENXIO);
+  await eventually(() => table.size === 0);
 });

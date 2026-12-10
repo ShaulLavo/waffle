@@ -2027,8 +2027,10 @@ link included, never followed), then `ENOENT` for a trailing slash, then `EROFS`
 mount, then `EACCES` without write and search permission on the parent. `path_open` opens a
 FIFO as POSIX does, after the `EEXIST` of `O_CREAT | O_EXCL` and the `ENOTDIR` of `O_DIRECTORY`:
 read-only and write-only opens wait for the other side, `O_WRONLY | O_NONBLOCK` with no reader
-fails with `ENXIO`, and `O_RDWR` never waits (see [the filesystem kernel](vfs.md)). A signal
-interrupts a waiting open with `EINTR`. The descriptor is a pipe end: `fd_filestat_get` reports the
+fails with `ENXIO`, and `O_RDWR` never waits (see [the filesystem kernel](vfs.md)). A handled
+signal ends a waiting open with `EINTR`, or restarts it when every handler is `SA_RESTART`, and a
+job stop stops the process while its open waits. Only the opening process can use the end: exec and
+spawn refuse it with `ENOTSUP`. The descriptor is a pipe end: `fd_filestat_get` reports the
 FIFO's inode, and seeking fails with `ESPIPE`. Its `O_NONBLOCK` belongs to the open file
 description, as on Linux: `fd_fdstat_set_flags` on one descriptor changes it for every duplicate. A runtime without a page that makes pipes, and any
 open path other than `path_open`, refuses a FIFO with `ENOTSUP`. As on Linux, `O_TRUNC` does not

@@ -1,6 +1,8 @@
 import type { PipeRing } from "../../core/filesystem.js";
 import type { PipeDirection } from "../../core/slot-kind.js";
+import { ProcessError } from "../../core/control/errors.js";
 import {
+  PipeErrno,
   type PipeEndpoint,
   type PipeReservation,
   type PipeSharedHandle,
@@ -8,7 +10,7 @@ import {
 import { KERNEL_FIFO_HOLDER_PID } from "../../proc/identity.js";
 import { SharedPipe } from "../../proc/pipe/shared-pipe.js";
 import type { FifoPipe, FifoReservation } from "../kernel/fifo.js";
-import { Errno, VfsErrnoError } from "../errno.js";
+import { Errno, VfsErrnoError, type ErrnoCode } from "../errno.js";
 import type { PipeEndRetirement } from "../kernel/pipe-ring-holds.js";
 import {
   ENDPOINT_POLL_NBYTES_SHIFT,
@@ -47,6 +49,11 @@ export interface InstalledPipeTarget extends PipeTargetEnd {
  */
 interface AdoptedPipeTarget extends PipeTargetEnd {
   readonly adopted: true;
+  /**
+   * Whether the FIFO has a writer open. Linux's `pipe_read` returns 0 only with no writers, so a
+   * read that meets an earlier writer's end of file while one is open waits instead.
+   */
+  readonly writerOpen: () => boolean;
 }
 
 /** A held pipe end a relayed transfer goes to. */
@@ -98,7 +105,8 @@ export class PipeRingRelay {
   ): Promise<RelayReply> {
     const pipe = await (target.adopted ? this.adopted(target.descriptionId) : this.use(target));
     if (!pipe) throw new VfsErrnoError(Errno.ENOTSUP, "The pipe is not served to the kernel");
-    return transfer(pipe.view(pipeReservation(target)), op, request, count, reply);
+    const writerOpen = target.adopted ? target.writerOpen : undefined;
+    return transfer(pipe.view(pipeReservation(target)), op, request, count, reply, writerOpen);
   }
 
   /**
@@ -188,17 +196,33 @@ export class PipeRingRelay {
   }
 }
 
+/**
+ * A read into `into`. A FIFO's relay stops a held reader's delivery at each writer's last close and
+ * restarts it on a later pump, so the reader can meet that stop after the next writer opened: while
+ * a writer is open it is no end of file, and the read would block until the relay delivers again.
+ */
+function read(
+  end: PipeEndpoint,
+  into: Uint8Array,
+  writerOpen: (() => boolean) | undefined,
+): RelayReply {
+  const result = end.tryRead([into]);
+  if (result !== 0 || into.byteLength === 0 || !writerOpen?.()) {
+    return { res: BigInt(result), replyBytes: Math.max(result, 0) };
+  }
+  end.requestDelivery();
+  return { res: BigInt(-PipeErrno.AGAIN), replyBytes: 0 };
+}
+
 function transfer(
   end: PipeEndpoint,
   op: number,
   request: Uint8Array,
   count: number,
   reply: Uint8Array,
+  writerOpen: (() => boolean) | undefined,
 ): RelayReply {
-  if (op === EndpointIoOp.READ) {
-    const result = end.tryRead([reply.subarray(0, Math.min(count, reply.byteLength))]);
-    return { res: BigInt(result), replyBytes: Math.max(result, 0) };
-  }
+  if (op === EndpointIoOp.READ) return read(end, reply.subarray(0, count), writerOpen);
   if (op === EndpointIoOp.WRITE) return { res: BigInt(end.tryWrite([request])), replyBytes: 0 };
   if (op !== EndpointIoOp.POLL) throw new VfsErrnoError(Errno.EINVAL, `Unknown relay op ${op}`);
   const state = end.readiness();
@@ -237,11 +261,31 @@ export function fifoPipe(pipe: SharedPipe): FifoPipe {
     },
     present: (direction) => pipe.holderPresent(KERNEL_FIFO_HOLDER_PID, direction),
     async reserve(direction, signal) {
-      const reservation = await pipe.reopenHolderSlot(KERNEL_FIFO_HOLDER_PID, direction, signal);
-      return reservation && fifoReservation(reservation);
+      try {
+        const reservation = await pipe.reopenHolderSlot(KERNEL_FIFO_HOLDER_PID, direction, signal);
+        return reservation && fifoReservation(reservation);
+      } catch (error) {
+        throw kernelError(error);
+      }
     },
     release: (reservation) => pipe.release(pipeReservation(reservation)),
   };
+}
+
+/** The kernel's errno for each refusal the pipe layer reports in WASI numbering. */
+const KERNEL_ERRNO: Readonly<Record<number, ErrnoCode>> = {
+  [PipeErrno.AGAIN]: Errno.EAGAIN,
+  [PipeErrno.BADF]: Errno.EBADF,
+  [PipeErrno.INTR]: Errno.EINTR,
+  [PipeErrno.INVAL]: Errno.EINVAL,
+  [PipeErrno.NFILE]: Errno.ENFILE,
+  [PipeErrno.PIPE]: Errno.EPIPE,
+};
+
+/** A pipe-layer refusal (the holder's slot or the registry ran out: `ENFILE`) as the kernel's. */
+function kernelError(error: unknown): unknown {
+  if (!(error instanceof ProcessError)) return error;
+  return new VfsErrnoError(KERNEL_ERRNO[error.errno] ?? Errno.EIO, error.message);
 }
 
 function fifoReservation(reservation: PipeReservation): FifoReservation {

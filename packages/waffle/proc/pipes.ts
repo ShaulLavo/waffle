@@ -1119,6 +1119,11 @@ export class PipeEndpoint implements Stream {
     }
   }
 
+  /** Wake the relay to pump: a reader met a stopped delivery while a writer is open again. */
+  requestDelivery(): void {
+    if (this.state.relay) this.state.signal();
+  }
+
   read(chunks: readonly Uint8Array[]): number {
     return this.block(() => this.tryRead(chunks));
   }

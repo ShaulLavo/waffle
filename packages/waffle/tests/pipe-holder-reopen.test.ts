@@ -1,6 +1,8 @@
 import { afterEach, expect, test } from "bun:test";
 import { ENFILE } from "../core/control/errno.ts";
 import { PipeDirection } from "../core/slot-kind.js";
+import { KERNEL_FIFO_HOLDER_PID as HOLDER } from "../proc/identity.js";
+import { INCARNATION_SHIFT, LAST_INCARNATION, RING_EPOCH_AT } from "../proc/pipe/ring.js";
 import type { PipeController as ProductionPipeController, PipeReservation } from "../proc/pipes.js";
 import { isolatedPipes } from "./fixtures/pipes-intrinsics.ts";
 
@@ -12,10 +14,6 @@ const { PipeController, PipePublicationRegistry, SharedPipe, pipeRingOffset } = 
 type PipeController = ProductionPipeController;
 type Endpoint = ReturnType<PipeController["retain"]>;
 
-const HOLDER = 0x7fffffff;
-const LAST_INCARNATION = 0x7fffff;
-const EPOCH_OFFSET = 36;
-const INCARNATION_SHIFT = 8;
 const PAUSE = hooks.pipePause;
 const controllers: PipeController[] = [];
 afterEach(() => {
@@ -120,7 +118,12 @@ function readsUntil(fifo: Fifo, reader: Endpoint, expected: string): (string | 0
   return reads;
 }
 
-/** An end of file may come between the writers' bytes, never once the second writer's are read. */
+/**
+ * The ring alone may still report the earlier writer's end of file between the writers' bytes, never
+ * once the second writer's are read. A FIFO reader never sees that one: while a writer is open, the
+ * kernel's relay turns it into a wait, as Linux's `pipe_read` returns 0 only with no writers
+ * (`fifo-open.test.ts`).
+ */
 function noEndOfFileAfter(reads: readonly (string | 0)[], marker: string): void {
   const seen = reads.findIndex((read) => read !== 0 && read.includes(marker));
   expect(reads.slice(seen).includes(0)).toBe(false);
@@ -210,7 +213,7 @@ test("a home slot at its last incarnation refuses the next reopen with ENFILE", 
   const slot = writer.handle().slot;
   writer.close();
   const offset = pipeRingOffset({ ...writer.handle(), mode: PipeDirection.WRITE, slot });
-  const epoch = new Int32Array(fifo.pipe.sharedHandle().buffer, offset + EPOCH_OFFSET, 1);
+  const epoch = new Int32Array(fifo.pipe.sharedHandle().buffer, offset + RING_EPOCH_AT, 1);
   Atomics.store(epoch, 0, LAST_INCARNATION << INCARNATION_SHIFT);
   const error = await reopen(fifo, PipeDirection.WRITE).catch((caught: unknown) => caught);
   expect(error).toMatchObject({ errno: ENFILE });

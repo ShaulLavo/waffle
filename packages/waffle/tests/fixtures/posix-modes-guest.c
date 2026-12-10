@@ -1,6 +1,6 @@
 // POSIX file modes, umask, identity and temporary files through the shared libc.
 // `posix-modes CASE DIR` works in the existing directory DIR and prints one line
-// per check. The chmod, umask, mkstemp, identity, access, cwd, fifo, fifo-open,
+// per check. The chmod, umask, mkstemp, identity, access, cwd, fifo, fifo-open, fifo-peers,
 // create-slash and open-slash cases print the same lines natively on Linux
 // under umask 022; stat-blocks, principal and spawn-umask are Waffle-only.
 // mkstemp-once makes one temporary file, for hosts that script random_get.
@@ -10,7 +10,9 @@
 #include <errno.h>
 #include <dirent.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pwd.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -77,6 +79,8 @@ static const char *error_name(int error) {
     return "ESPIPE";
   case EPERM:
     return "EPERM";
+  case EPIPE:
+    return "EPIPE";
   default:
     return strerror(error);
   }
@@ -583,6 +587,75 @@ static void fifo_open_case(const char *dir) {
   printf("fifo-size %lld\n", (long long)st.st_size);
 }
 
+#ifndef POSIX_MODES_PLAIN
+static void poll_line(const char *label, int fd) {
+  struct pollfd entry = {.fd = fd, .events = POLLIN};
+  if (poll(&entry, 1, 0) < 0) fail("poll");
+  printf("%s in=%d hup=%d\n", label, (entry.revents & POLLIN) != 0,
+         (entry.revents & POLLHUP) != 0);
+}
+
+static void read_line(const char *label, int fd) {
+  char buffer[16];
+  errno = 0;
+  ssize_t got = read(fd, buffer, sizeof buffer);
+  if (got < 0) {
+    refused_line(label, (int)got);
+    return;
+  }
+  printf("%s %zd%s%.*s\n", label, got, got ? " " : "", (int)got, buffer);
+}
+
+static int open_or_fail(const char *path, int flags, const char *what) {
+  int fd = open(path, flags);
+  if (fd < 0) fail(what);
+  return fd;
+}
+
+// A FIFO's peers within one process. A reader polls no hangup before any writer
+// came, a hangup once the last writer left, and none while a later writer is
+// open, when a read would block rather than end. An unlinked FIFO keeps serving
+// its open ends, and a new FIFO at the path is a separate pipe. With SIGPIPE
+// ignored, a write with no reader left fails EPIPE.
+static void fifo_peers_case(const char *dir) {
+  const char *fifo = at(0, dir, "fifo");
+  if (mkfifo(fifo, 0644) != 0) fail("mkfifo");
+  int reader = open_or_fail(fifo, O_RDONLY | O_NONBLOCK, "open reader");
+  poll_line("poll-before-writer", reader);
+  int first = open_or_fail(fifo, O_WRONLY | O_NONBLOCK, "open first writer");
+  printf("first-write %zd\n", write(first, "a", 1));
+  close(first);
+  poll_line("poll-after-writer", reader);
+  read_line("read-first", reader);
+  poll_line("poll-drained", reader);
+  read_line("read-no-writer", reader);
+  int second = open_or_fail(fifo, O_WRONLY | O_NONBLOCK, "open second writer");
+  poll_line("poll-second-writer", reader);
+  read_line("read-second-writer", reader);
+  int third = open_or_fail(fifo, O_WRONLY | O_NONBLOCK, "open third writer");
+  printf("second-write %zd\n", write(second, "b", 1));
+  close(second);
+  read_line("read-second", reader);
+  read_line("read-third-writer", reader);
+  poll_line("poll-third-writer", reader);
+  if (unlink(fifo) != 0) fail("unlink fifo");
+  printf("unlinked-write %zd\n", write(third, "c", 1));
+  read_line("read-unlinked", reader);
+  if (mkfifo(fifo, 0644) != 0) fail("mkfifo again");
+  int fresh = open_or_fail(fifo, O_RDONLY | O_NONBLOCK, "open fresh reader");
+  printf("old-write %zd\n", write(third, "d", 1));
+  read_line("read-fresh", fresh);
+  read_line("read-old", reader);
+  close(fresh);
+  if (signal(SIGPIPE, SIG_IGN) == SIG_ERR) fail("ignore SIGPIPE");
+  close(reader);
+  errno = 0;
+  ssize_t written = write(third, "e", 1);
+  printf("write-no-reader %zd %s\n", written, error_name(errno));
+  close(third);
+}
+#endif
+
 // A call that creates its final component finds an existing entry EEXIST even
 // behind a trailing slash, where a lookup of the same name says ENOTDIR.
 static void create_slash_case(const char *dir) {
@@ -1018,6 +1091,7 @@ int main(int argc, char **argv) {
   else if (strcmp(mode, "plain") == 0) plain_case(dir);
 #ifndef POSIX_MODES_PLAIN
   else if (strcmp(mode, "cwd") == 0) cwd_case(dir);
+  else if (strcmp(mode, "fifo-peers") == 0) fifo_peers_case(dir);
 #endif
   else if (strcmp(mode, "report-umask") == 0 && argc == 4) report_umask(dir, argv[3]);
 #if defined(__wasi__) && !defined(POSIX_MODES_PLAIN)
