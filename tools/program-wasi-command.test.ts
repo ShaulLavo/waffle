@@ -184,3 +184,80 @@ int main(void) {
     rmSync(scratch, { recursive: true, force: true });
   }
 });
+
+// tools/fixtures/stock-locks.c built with gcc and run on Linux 7.2 prints these lines.
+const LINUX_LOCK_LINES = [
+  "flock a ex ok",
+  "flock b ex nb Resource temporarily unavailable",
+  "flock a sh ok",
+  "flock b sh nb ok",
+  "flock b un ok",
+  "flock a sh|ex Invalid argument",
+  "flock b ex nb after a closes ok",
+  "setlk b write 10+5 ok",
+  "setlk b write 0+0 ok",
+  "ofd getlk r read write 0+0",
+  "ofd setlk r read Resource temporarily unavailable",
+  "setlk r write Bad file descriptor",
+  "setlk b write -1+0 Invalid argument",
+  "ofd getlk r read after another close none",
+  "ofd setlk r read after another close ok",
+  "ofd unlock r ok",
+  "ofd setlk moved write 100+1 ok",
+  "move moved to b ok",
+  "ofd getlk r write after the move write 100+1",
+  "ofd getlk r write after last close none",
+];
+
+test("the command harness serves waffle-locks.o's flock and fcntl locks as Linux does", () => {
+  const [command, args] = wasiSysrootCommand(recipe);
+  execFileSync(command, args, { cwd: repoRoot, stdio: "inherit" });
+  const config = wasiBuildConfiguration(recipe, { commandCwd: true });
+  const locksObject = resolve(config.sysroot, "lib", config.target, "waffle-locks.o");
+  const scratch = mkdtempSync(resolve(repoRoot, ".build/wasi-command-locks-"));
+  try {
+    const program = resolve(scratch, "locks.wasm");
+    execFileSync(config.linker, [
+      `--target=${config.target}`,
+      `--sysroot=${config.sysroot}`,
+      resolve(import.meta.dirname, "fixtures/stock-locks.c"),
+      config.commandCwdObject,
+      locksObject,
+      "-o",
+      program,
+    ]);
+    // The program starts only if the harness answers both imports.
+    const imports = WebAssembly.Module.imports(new WebAssembly.Module(readFileSync(program)))
+      .filter((entry) => entry.module === RUNTIME_FS)
+      .map((entry) => entry.name);
+    assert.ok(imports.includes("fd_flock") && imports.includes("fd_lock"), imports.join(" "));
+    const work = resolve(scratch, "work");
+    mkdirSync(work);
+    const run = (extra: readonly string[]) =>
+      execFileSync(
+        "node",
+        [
+          "--disable-warning=ExperimentalWarning",
+          harness,
+          "--cwd",
+          "/work",
+          "--dir",
+          `/work=${work}`,
+          "--",
+          program,
+          "/work/lock",
+        ].concat(extra),
+        { encoding: "utf8" },
+      )
+        .trimEnd()
+        .split("\n");
+    assert.deepEqual(run([]), LINUX_LOCK_LINES);
+    // Only this command holds locks, and it waits in the call: Linux would wait forever.
+    const blocking = run(["wait"]);
+    assert.equal(blocking[2], "flock b ex Resource deadlock would occur");
+    assert.equal(blocking[12], "ofd setlkw r read Resource deadlock would occur");
+    assert.deepEqual(blocking.toSpliced(12, 1).toSpliced(2, 1), LINUX_LOCK_LINES);
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});

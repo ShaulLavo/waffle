@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runWasiCommand } from "../../../tools/program-wasi-command.ts";
+import { loadStockLocks } from "../../../tools/program-wasi-locks.ts";
 import { sleepCases, type SleepCase } from "../fixtures/sleep-cases.ts";
 import source from "../provenance/sleep.source.json" with { type: "json" };
 
@@ -60,11 +61,13 @@ async function runGuest(path: string, args: string[]) {
     Object.entries(environment).filter((entry): entry is [string, string] => entry[1] !== undefined),
   );
   const module = await WebAssembly.compile(readFileSync(path));
+  const locks = await loadStockLocks();
   process.exitCode = runWasiCommand(module, {
     cwd: "/",
     args: ["sleep"].concat(args),
     env,
     preopens: {},
+    locks,
   });
 }
 
