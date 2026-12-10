@@ -232,7 +232,11 @@ class DatagramRequester implements Requester {
   }
 }
 
-/** One accepted TCP connection: length-prefixed queries in, length-prefixed replies out. */
+/**
+ * One accepted TCP connection: length-prefixed queries in, length-prefixed replies out. A write
+ * half-close still gets its answers; the client's full close drops its queries and unsent replies
+ * at once. Unsent replies are bounded by `SESSION_QUERIES`, each at most 65,537 framed bytes.
+ */
 class TcpSession implements Requester, SocketSink {
   readonly exchanges = new Set<Exchange>();
   /** Received bytes not parsed yet; the client's credit returns as each query is parsed. */
@@ -241,6 +245,7 @@ class TcpSession implements Requester, SocketSink {
   private readonly output: Uint8Array[] = [];
   private ended = false;
   private closed = false;
+  private pumping = false;
   private idle: ReturnType<typeof setTimeout> | undefined;
 
   constructor(
@@ -260,7 +265,7 @@ class TcpSession implements Requester, SocketSink {
     joined.set(this.received);
     joined.set(bytes, this.received.byteLength);
     this.received = joined;
-    this.parse();
+    this.pump();
   }
 
   end(): void {
@@ -269,90 +274,119 @@ class TcpSession implements Requester, SocketSink {
   }
 
   writable(): void {
-    this.flush();
+    this.pump();
   }
 
   reset(): void {
     this.close();
   }
 
+  peerClosed(): void {
+    this.close();
+  }
+
   answer(_query: DnsQuery, message: Uint8Array): void {
-    this.send(message);
+    this.queue(message);
   }
 
   settled(): void {}
 
-  close(): void {
-    if (this.closed) return;
-    this.closed = true;
-    clearTimeout(this.idle);
-    this.forwarder.forgetSession(this);
-    this.socket.close();
-  }
-
-  private send(message: Uint8Array): void {
+  private queue(message: Uint8Array): void {
     if (this.closed) return;
     const framed = new Uint8Array(LENGTH_BYTES + message.byteLength);
     framed[0] = message.byteLength >> BYTE_BITS;
     framed[1] = message.byteLength & BYTE_MASK;
     framed.set(message, LENGTH_BYTES);
     this.output.push(framed);
-    this.flush();
+    this.pump();
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    clearTimeout(this.idle);
+    this.output.length = 0;
+    this.forwarder.forgetSession(this);
+    this.socket.close();
   }
 
   private get outstanding(): number {
     return this.exchanges.size + this.output.length;
   }
 
-  /** Take each whole query while few enough are outstanding; a too-large one ends the session. */
-  private parse(): void {
-    while (!this.closed && this.outstanding < SESSION_QUERIES) {
-      const received = this.received;
-      if (received.byteLength < LENGTH_BYTES) return;
-      const length = (received[0]! << BYTE_BITS) | received[1]!;
-      if (length > DNS_UDP_MAX) return this.close();
-      const end = LENGTH_BYTES + length;
-      if (received.byteLength < end) return;
-      const message = received.slice(LENGTH_BYTES, end);
-      this.received = received.subarray(end);
-      this.socket.consumed(end);
-      this.armIdle();
-      this.query(message);
+  /**
+   * Write what the client has credit for, then take the next query, until neither moves. Replies
+   * produced while pumping (SERVFAIL, FORMERR) only queue, so the work is a loop, not recursion.
+   */
+  private pump(): void {
+    if (this.pumping) return;
+    this.pumping = true;
+    try {
+      while (this.flush() && this.take());
+    } finally {
+      this.pumping = false;
     }
+    this.closeIfDone();
+  }
+
+  /** Write queued replies; false once the session closed. */
+  private flush(): boolean {
+    while (!this.closed && this.output.length > 0) {
+      const head = this.output[0]!;
+      const count = this.socket.write(head);
+      if (count === AGAIN) return true;
+      if (count < 0) {
+        this.close();
+        return false;
+      }
+      this.armIdle();
+      if (count < head.byteLength) this.output[0] = head.subarray(count);
+      else this.output.shift();
+    }
+    return !this.closed;
+  }
+
+  /** Take one whole query if few enough are outstanding; a too-large one ends the session. */
+  private take(): boolean {
+    if (this.closed || this.outstanding >= SESSION_QUERIES) return false;
+    const received = this.received;
+    if (received.byteLength < LENGTH_BYTES) return false;
+    const length = (received[0]! << BYTE_BITS) | received[1]!;
+    if (length > DNS_UDP_MAX) {
+      this.close();
+      return false;
+    }
+    const end = LENGTH_BYTES + length;
+    if (received.byteLength < end) return false;
+    const message = received.slice(LENGTH_BYTES, end);
+    this.received = received.subarray(end);
+    this.socket.consumed(end);
+    this.armIdle();
+    this.query(message);
+    return true;
   }
 
   private query(message: Uint8Array): void {
     const reading = readQuery(message, false);
     if (!reading) return;
-    if (reading.reply) return this.send(reading.reply);
+    if (reading.reply) return this.queue(reading.reply);
     this.forwarder.forward(reading.query, message, this.egress, this);
-  }
-
-  private flush(): void {
-    while (!this.closed && this.output.length > 0) {
-      const head = this.output[0]!;
-      const count = this.socket.write(head);
-      if (count === AGAIN) return;
-      if (count < 0) return this.close();
-      if (count < head.byteLength) {
-        this.output[0] = head.subarray(count);
-        continue;
-      }
-      this.output.shift();
-    }
-    this.parse();
-    this.closeIfDone();
   }
 
   private closeIfDone(): void {
     if (this.ended && this.outstanding === 0) this.close();
   }
 
+  /**
+   * Close after `TCP_IDLE_MS` without reading a query or writing a reply. Exchanges in flight end
+   * at their deadline, so only they hold the session; unsent replies to a client that never reads
+   * do not.
+   */
   private armIdle(): void {
     clearTimeout(this.idle);
     this.idle = setTimeout(() => {
-      if (this.outstanding === 0) this.close();
-      else this.armIdle();
+      if (this.exchanges.size > 0) this.armIdle();
+      else this.close();
     }, TCP_IDLE_MS);
   }
 }

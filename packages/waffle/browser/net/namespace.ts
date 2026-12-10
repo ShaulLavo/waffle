@@ -43,6 +43,11 @@ export interface SocketSink {
   writable?(): void;
   /** The network module failed: bytes not yet delivered are lost. Called at most once. */
   reset?(): void;
+  /**
+   * The peer closed its socket, after the bytes it sent and `end()` were delivered. Unlike the
+   * `end()` a write half-close also gives, nothing written back can be read any more.
+   */
+  peerClosed?(): void;
 }
 /** Runs a module operation; a terminal failure retires the namespace and yields `failed`. */
 type Guard = <T>(operation: () => T, failed: T) => T;
@@ -283,6 +288,11 @@ export class LoopbackSocket {
       this.wakeWriters();
       this.peer?.wakeWriters();
     }
+    this.peer?.closedByPeer();
+  }
+  private closedByPeer(): void {
+    if (this.closed || this.failed) return;
+    this.sink?.peerClosed?.();
   }
 }
 /** One module instance per namespace; JS retains only callbacks and owner identity. */

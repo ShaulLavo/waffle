@@ -2390,7 +2390,9 @@ to it closed.
   identical queries in flight are not merged and a late response to an earlier, finished one
   goes nowhere. No usable response within 2 s, or a rejected `resolve`, gets `SERVFAIL`. The
   exchange's signal aborts at that deadline, at the last close of the asking UDP socket or the
-  close of the asking TCP connection, and at runtime disposal.
+  client's full close of the asking TCP connection, and at runtime disposal. A full close also
+  drops the connection's unsent replies; after a write half-close (`shutdown(SHUT_WR)`) the
+  connection still gets its answers, then closes.
 - **Replies.** A reply carries the query's own ID and comes from `127.0.0.1:53`
   (`::ffff:127.0.0.1` for a dual-stack IPv6 socket). Over UDP a reply may be 512 bytes, or with
   `OPT` the advertised payload size clamped to 512–4,096; a larger response is sent as its header
@@ -2399,7 +2401,9 @@ to it closed.
   frame closes the connection) and a reply 65,535.
 - **Bounds.** At most 64 exchanges per runtime wait on `resolve`; another query gets `SERVFAIL`
   at once. At most 16 TCP connections are open; another is closed at once. A connection reads no
-  further while 4 of its queries are unanswered or unsent, and closes after 10 s with none. The
+  further while 4 of its queries are unanswered or unsent, so at most four replies (up to
+  65,537 framed bytes each) wait for a client that does not read. It closes after 10 s in which
+  it neither read a query nor wrote reply bytes, unless an exchange is still pending. The
   reserved UDP port holds one of the 512 endpoint records.
 
 ## Fork (Phase 1)

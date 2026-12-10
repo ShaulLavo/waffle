@@ -1,9 +1,10 @@
-import { expect, test } from "bun:test";
+import { expect, jest, test } from "bun:test";
 import { EADDRINUSE, ECONNREFUSED } from "../core/control/errno.js";
 import {
   DnsForwarder,
   EXCHANGE_DEADLINE_MS,
   PENDING_EXCHANGES,
+  TCP_IDLE_MS,
   TCP_SESSIONS,
 } from "../browser/net/dns-forwarder.js";
 import {
@@ -276,8 +277,9 @@ function txt(bytes: Uint8Array): number[] {
   return out;
 }
 
-/** A TCP client of the forwarder: frames in, the byte stream out. */
-function tcpClient(ns: NetNamespace, egress: NetworkEgress | undefined) {
+/** A TCP client of the forwarder: frames in, the byte stream out. One that does not read
+ * returns no credit, so the forwarder's replies stall once the 1 MiB window is full. */
+function tcpClient(ns: NetNamespace, egress: NetworkEgress | undefined, reads = true) {
   const chunks: Uint8Array[] = [];
   let ended = false;
   // The sink needs the socket that `connect` returns.
@@ -287,7 +289,7 @@ function tcpClient(ns: NetNamespace, egress: NetworkEgress | undefined) {
     {
       data: (bytes) => {
         chunks.push(bytes.slice());
-        opened.socket?.consumed(bytes.byteLength);
+        if (reads) opened.socket?.consumed(bytes.byteLength);
       },
       end: () => (ended = true),
     },
@@ -383,13 +385,83 @@ test("closing the asking socket aborts its exchanges; late completions go nowher
     calls[0]!.settle(answer(zone, calls[0]!.query)!.message);
     await settle();
     expect(received(next)).toBeUndefined();
-    // A TCP session's close does the same.
+    // A TCP client's close does the same, at once rather than at the exchange deadline.
     const tcp = tcpClient(ns, egress);
     tcp.socket.write(framed(query("a.test", RrType.A)));
     await until(() => calls.length === 2);
     tcp.socket.close();
-    await until(() => calls[1]!.signal.aborted);
-    await until(() => forwarder.usage.sessions === 0);
+    expect(calls[1]!.signal.aborted).toBe(true);
+    expect(forwarder.usage).toEqual({ exchanges: 0, sessions: 0 });
+  });
+});
+
+test("a TCP client that half-closes still gets its answers", async () => {
+  await withForwarder(async ({ ns, forwarder }) => {
+    const { egress, calls } = heldResolve();
+    const tcp = tcpClient(ns, egress);
+    tcp.socket.write(framed(query("a.test", RrType.A, { id: 11 })));
+    await until(() => calls.length === 1);
+    tcp.socket.shutdown();
+    await settle();
+    expect(calls[0]!.signal.aborted).toBe(false);
+    calls[0]!.settle(answer(zone, calls[0]!.query)!.message);
+    await until(() => tcp.messages().length === 1);
+    expect(header(tcp.messages()[0]!)).toMatchObject({ id: 11, rcode: Rcode.NoError });
+    // With nothing left to answer, the session ends.
+    await until(() => tcp.ended());
+    expect(forwarder.usage.sessions).toBe(0);
+  });
+});
+
+/** Pipeline big-answer queries on a client that never reads until the replies stall. */
+async function stalledClient(ns: NetNamespace) {
+  const egress: NetworkEgress = {
+    resolve: async (sent) =>
+      response(sent, Rcode.NoError, [txt(new TextEncoder().encode(bigText(60_000)))]),
+  };
+  const client = tcpClient(ns, egress, false);
+  const queries = 40;
+  for (let id = 0; id < queries; id++)
+    client.socket.write(framed(query("big.test", RrType.TXT, { id })));
+  let seen = -1;
+  while (seen !== client.received()) {
+    seen = client.received();
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+  }
+  expect(client.messages().length).toBeLessThan(queries);
+  return client;
+}
+
+test("a TCP client that closes with replies stalled frees its session at once", async () => {
+  await withForwarder(async ({ ns, forwarder }) => {
+    const sessions = await Promise.all(
+      Array.from({ length: TCP_SESSIONS }, () => stalledClient(ns)),
+    );
+    expect(forwarder.usage.sessions).toBe(TCP_SESSIONS);
+    for (const client of sessions) client.socket.close();
+    expect(forwarder.usage).toEqual({ exchanges: 0, sessions: 0 });
+    // The forwarder takes new connections again.
+    const fresh = tcpClient(ns, undefined);
+    fresh.socket.write(framed(query("a.test", RrType.A, { id: 12 })));
+    await until(() => fresh.messages().length === 1);
+    expect(header(fresh.messages()[0]!)).toMatchObject({ id: 12, rcode: Rcode.ServFail });
+  });
+});
+
+test("a TCP client that never reads is closed once its session stays idle", async () => {
+  await withForwarder(async ({ ns, forwarder }) => {
+    jest.useFakeTimers();
+    try {
+      const client = await stalledClient(ns);
+      expect(forwarder.usage).toEqual({ exchanges: 0, sessions: 1 });
+      jest.advanceTimersByTime(TCP_IDLE_MS - 1);
+      expect(forwarder.usage.sessions).toBe(1);
+      jest.advanceTimersByTime(1);
+      expect(forwarder.usage.sessions).toBe(0);
+      expect(client.ended()).toBe(true);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 });
 
