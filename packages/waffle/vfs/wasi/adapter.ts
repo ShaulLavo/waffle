@@ -26,7 +26,7 @@ import { FDFLAG_APPEND, FDFLAG_NONBLOCK } from "../../core/fd-flags.js";
 import { validateMachineId } from "../../core/synthetic-files.js";
 import { decodePathBytes, encodePathBytes } from "../../core/path-bytes.js";
 import { Errno, VfsErrnoError } from "../errno.js";
-import { EBADF } from "../../core/control/errno.js";
+import { EACCES, EBADF, EROFS } from "../../core/control/errno.js";
 import { STATUS_FLAG_APPEND, STATUS_FLAG_NONBLOCK } from "../kernel/slot-table.js";
 import { decodePathStat, encodeTwoPaths } from "../transport/codec.js";
 import type { VfsGuestClient } from "../transport/guest-client.js";
@@ -1467,7 +1467,8 @@ export class VfsWasiFileSystem implements FileSystem {
     try {
       return this.openRelativeFd(dirFd, relPath, { ...options, access: OpenAccess.READWRITE });
     } catch (err) {
-      if (!(err instanceof FilesystemError) || (err.errno !== 2 && err.errno !== 69)) throw err;
+      if (!(err instanceof FilesystemError) || (err.errno !== EACCES && err.errno !== EROFS))
+        throw err;
       return this.openRelativeFd(dirFd, relPath, {
         ...options,
         access: intent?.access ?? OpenAccess.READ,
