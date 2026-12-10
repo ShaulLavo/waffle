@@ -69,7 +69,7 @@ const cleanupRegistry = new FinalizationRegistry<number>((instanceId) => {
 });
 
 export interface TestVfsNode {
-  readonly kind: "dir" | "file" | "symlink" | "socket";
+  readonly kind: "dir" | "file" | "symlink" | "socket" | "fifo";
   readonly ino: number;
   readonly handle: FileHandle;
   mode: number;

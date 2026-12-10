@@ -168,16 +168,29 @@ const perfNow = performance.now.bind(performance);
 const timeOrigin = performance.timeOrigin;
 export const getRandomValues = crypto.getRandomValues.bind(crypto);
 
-/** How a path call treats a final symlink. "strict" never follows it (unlink, rename, rmdir:
- * `link/` there is ENOTDIR); "nofollow" follows only when a trailing slash demands a directory,
- * as Linux lookups with the follow flag clear do; "follow" always follows. */
-export type FinalLookup = "strict" | "nofollow" | "follow";
+/**
+ * How a path call treats its final component.
+ * - `STRICT` never follows a final symlink (unlink, rename, rmdir: `link/` there is ENOTDIR).
+ * - `CREATE` is `STRICT` for a call that creates the final component (mkdir, mkfifo, symlink, the
+ *   new name of link). An existing entry is EEXIST even behind a trailing slash, as Linux's
+ *   `filename_create` reports it, where a lookup alone would say ENOTDIR.
+ * - `NOFOLLOW` follows only when a trailing slash demands a directory, as Linux lookups with the
+ *   follow flag clear do.
+ * - `FOLLOW` always follows.
+ */
+export const FinalLookup = {
+  STRICT: "strict",
+  CREATE: "create",
+  NOFOLLOW: "nofollow",
+  FOLLOW: "follow",
+} as const;
+export type FinalLookup = (typeof FinalLookup)[keyof typeof FinalLookup];
 export function followsFinal(final: FinalLookup, path: string): boolean {
-  return final === "follow" || (final === "nofollow" && path.endsWith("/"));
+  return final === FinalLookup.FOLLOW || (final === FinalLookup.NOFOLLOW && path.endsWith("/"));
 }
 /** The lookup a Preview1 lookupflags word asks for. */
 export function lookupFlags(flags: number): FinalLookup {
-  return flags & 1 ? "follow" : "nofollow";
+  return flags & 1 ? FinalLookup.FOLLOW : FinalLookup.NOFOLLOW;
 }
 
 export function guestPathname(bytes: Uint8Array, ptr: number, len: number): string {

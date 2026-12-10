@@ -1,0 +1,233 @@
+//! The fuzz sweep's generator and comparison loop, driven by stand-in passes.
+//!
+//! None of these passes forks: forking needs the transform. They check that the sweep prepares
+//! runnable programs, compares a faithful pass's output with the reference on both resume paths,
+//! reports a pass that changes behavior, and counts rejections by rule.
+
+mod oracle;
+mod sweep;
+
+use sweep::{Applied, Pass, Sweep};
+use wafflify::abi;
+use wasm_encoder::reencode::{Error, Reencode, RoundtripReencoder};
+use wasm_encoder::{
+    CodeSection, ExportKind, ExportSection, Function, FunctionSection, Instruction, RawSection,
+    TypeSection,
+};
+use wasmparser::{Parser, Payload};
+
+const CASES: u64 = 200;
+
+/// Adds the ABI exports to a module without changing its code: `__wafflify_state` is always
+/// NORMAL, so the oracle never sees a capture. With `suspend_returns`, calls to the intrinsic
+/// go to a function that returns that value instead.
+struct AbiOnly {
+    suspend_returns: Option<i32>,
+}
+
+/// Points calls to the intrinsic at `to`.
+struct Redirect {
+    to: Option<u32>,
+}
+
+impl Reencode for Redirect {
+    type Error = std::convert::Infallible;
+
+    fn function_index(&mut self, function: u32) -> Result<u32, Error<Self::Error>> {
+        Ok(match self.to {
+            Some(to) if function == sweep::SUSPEND => to,
+            _ => function,
+        })
+    }
+}
+
+fn counts(wasm: &[u8]) -> (u32, u32) {
+    let (mut types, mut functions) = (0, 0);
+    for payload in Parser::new(0).parse_all(wasm) {
+        match payload.expect("prepared module parses") {
+            Payload::TypeSection(reader) => {
+                for group in reader {
+                    types += group.expect("type").types().len() as u32;
+                }
+            }
+            Payload::ImportSection(reader) => {
+                functions += reader
+                    .into_imports()
+                    .filter(|import| {
+                        matches!(
+                            import.as_ref().map(|import| import.ty),
+                            Ok(wasmparser::TypeRef::Func(_))
+                        )
+                    })
+                    .count() as u32
+            }
+            Payload::FunctionSection(reader) => functions += reader.count(),
+            _ => {}
+        }
+    }
+    (types, functions)
+}
+
+impl AbiOnly {
+    /// Generated functions with their signatures: `state`, `arena`, `rewind`, then the
+    /// stand-in for the intrinsic.
+    fn added(
+        &self,
+    ) -> Vec<(
+        &'static [wasm_encoder::ValType],
+        &'static [wasm_encoder::ValType],
+        Function,
+    )> {
+        use wasm_encoder::ValType::I32;
+        let constant = |value: i32| {
+            let mut function = Function::new([]);
+            function.instruction(&Instruction::I32Const(value));
+            function.instruction(&Instruction::End);
+            function
+        };
+        let mut trap = Function::new([]);
+        trap.instruction(&Instruction::Unreachable);
+        trap.instruction(&Instruction::End);
+        let mut added: Vec<(&[_], &[_], Function)> = vec![
+            (&[], &[I32], constant(abi::Mode::Normal.value() as i32)),
+            (&[], &[I32], constant(0)),
+            (&[I32], &[], trap),
+        ];
+        if let Some(value) = self.suspend_returns {
+            added.push((&[I32, I32], &[I32], constant(value)));
+        }
+        added
+    }
+
+    fn rewrite(&self, wasm: &[u8]) -> Vec<u8> {
+        let (types, functions) = counts(wasm);
+        let added = self.added();
+        let mut redirect = Redirect {
+            to: self.suspend_returns.map(|_| functions + 3),
+        };
+        let mut out = wasm_encoder::Module::new();
+        let mut code: Option<CodeSection> = None;
+        for payload in Parser::new(0).parse_all(wasm) {
+            let payload = payload.expect("prepared module parses");
+            match payload {
+                Payload::TypeSection(reader) => {
+                    let mut section = TypeSection::new();
+                    RoundtripReencoder
+                        .parse_type_section(&mut section, reader)
+                        .expect("types");
+                    for (params, results, _) in &added {
+                        section
+                            .ty()
+                            .function(params.iter().copied(), results.iter().copied());
+                    }
+                    out.section(&section);
+                }
+                Payload::FunctionSection(reader) => {
+                    let mut section = FunctionSection::new();
+                    RoundtripReencoder
+                        .parse_function_section(&mut section, reader)
+                        .expect("functions");
+                    for offset in 0..added.len() as u32 {
+                        section.function(types + offset);
+                    }
+                    out.section(&section);
+                }
+                Payload::ExportSection(reader) => {
+                    let mut section = ExportSection::new();
+                    RoundtripReencoder
+                        .parse_export_section(&mut section, reader)
+                        .expect("exports");
+                    let names = [abi::STATE_EXPORT, abi::ARENA_EXPORT, abi::REWIND_EXPORT];
+                    for (offset, name) in names.into_iter().enumerate() {
+                        section.export(name, ExportKind::Func, functions + offset as u32);
+                    }
+                    out.section(&section);
+                }
+                Payload::CodeSectionStart { .. } => code = Some(CodeSection::new()),
+                Payload::CodeSectionEntry(body) => {
+                    let section = code.as_mut().expect("code section");
+                    redirect.parse_function_body(section, body).expect("body");
+                }
+                other => {
+                    if let Some(mut section) = code.take() {
+                        for (_, _, body) in &added {
+                            section.function(body);
+                        }
+                        out.section(&section);
+                    }
+                    if let Some((id, range)) = other.as_section() {
+                        let data = &wasm[range.start as usize..range.end as usize];
+                        out.section(&RawSection { id, data });
+                    }
+                }
+            }
+        }
+        out.finish()
+    }
+}
+
+impl Pass for AbiOnly {
+    fn apply(&self, wasm: &[u8], _case: u64) -> Result<Applied, String> {
+        Ok(Applied::Output(self.rewrite(wasm)))
+    }
+}
+
+struct RejectAll;
+
+impl Pass for RejectAll {
+    fn apply(&self, _wasm: &[u8], _case: u64) -> Result<Applied, String> {
+        Ok(Applied::Rejected(vec!["unroutable"]))
+    }
+}
+
+fn sweep() -> Sweep {
+    Sweep::from_env(CASES)
+}
+
+#[test]
+fn a_faithful_pass_matches_every_case() {
+    let tally = sweep::run(
+        &AbiOnly {
+            suspend_returns: None,
+        },
+        sweep(),
+    );
+    assert!(
+        tally.mismatches.is_empty(),
+        "{:?}",
+        tally.mismatches.first()
+    );
+    // Every prepared case ran: none was rejected, and only a reference that couldn't finish
+    // kept one from being compared.
+    assert!(tally.compared > 0, "{tally:?}");
+    assert_eq!(tally.compared + tally.incomparable, tally.prepared);
+    assert_eq!(tally.forked, 0);
+}
+
+/// The intrinsic's resume value is 1. A pass that makes it 0 changes what the programs log.
+#[test]
+fn a_pass_that_changes_behavior_is_reported() {
+    let tally = sweep::run(
+        &AbiOnly {
+            suspend_returns: Some(0),
+        },
+        sweep(),
+    );
+    assert!(!tally.mismatches.is_empty(), "{tally:?}");
+    for (case, mismatch) in &tally.mismatches {
+        assert_eq!(mismatch.resume, oracle::Resume::SameInstance, "case {case}");
+        assert!(
+            mismatch.actual.0.iter().any(|log| log == "i32 0"),
+            "case {case}"
+        );
+    }
+}
+
+#[test]
+fn rejections_are_counted_by_rule() {
+    let tally = sweep::run(&RejectAll, sweep());
+    assert!(tally.prepared > 0);
+    assert_eq!(tally.rejected, tally.prepared);
+    assert_eq!(tally.rules.get("unroutable"), Some(&tally.prepared));
+    assert_eq!(tally.compared + tally.incomparable, 0);
+}

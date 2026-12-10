@@ -305,6 +305,11 @@ export const VfsOpcode = {
    * kernel does not reach `ENOTSUP`.
    */
   ENDPOINT_IO: 79,
+  /**
+   * POSIX `mkfifo`: create a FIFO at `payload` beneath directory slot `arg0` (`-1`: the cwd) asking
+   * permission bits `arg1`, under the caller's umask. `ROOTED` resolves it as `MKDIR_AT` does.
+   */
+  MKFIFO_AT: 80,
 } as const;
 // Frozen in place: the owner-operations check reads the opcode table as a plain object literal.
 objectFreeze(VfsOpcode);

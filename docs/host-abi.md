@@ -12,7 +12,7 @@ Every Waffle import a guest can call, by module. The sections below specify them
 `bun run check:owners` fails when this index and the host's import tables differ.
 
 - `runtime_proc`: `getpid`, `process_id`, `parent_process_id`, `cwd`, `exec_access`, `spawn`, `spawn_error`, `exec`, `fork_begin`, `fork_restore`, `fork_exit`, `job_of`, `pipe`, `pipe2`, `tty_openpt`, `tty_open_peer`, `tty_ioctl`, `dup`, `fd_dup`, `fd_cloexec`, `fd_kind`, `fd_reopen`, `read`, `write`, `waitid`, `wait_job`, `kill`, `kill_job`, `kill_group`, `setpgid`, `setsid`, `getpgid`, `getsid`, `probe_process`, `start_status`, `release_start_status`, `poll`, `interrupted`, `signal`, `signal_mask`, `signal_pending`, `claim_signal`, `sigsuspend`, `default_signal`, `itimer_get`, `itimer_set`, `timer_create`, `timer_settime`, `timer_gettime`, `timer_getoverrun`, `timer_delete`, `clock_nanosleep`, `inherited_fd`, `__waffle_fatal`
-- `runtime_fs`: `path_open_cooperative`, `fd_reopen_alias`, `path_permissions_get`, `path_filestat_set_mode`, `fd_filestat_set_mode`, `path_filestat_ext`, `fd_filestat_ext`, `path_access`, `path_open_mode`, `path_create_directory_mode`, `umask`, `chdir`, `fchdir`, `getcwd`, `path_realpath`, `path_probe`, `watch_open`, `watch_ready`, `watch_read`, `watch_next`, `watch_close`, `fd_flock`, `fd_lock`
+- `runtime_fs`: `path_open_cooperative`, `fd_reopen_alias`, `path_permissions_get`, `path_filestat_set_mode`, `fd_filestat_set_mode`, `path_filestat_ext`, `fd_filestat_ext`, `path_access`, `path_open_mode`, `path_create_directory_mode`, `path_mkfifo`, `umask`, `chdir`, `fchdir`, `getcwd`, `path_realpath`, `path_probe`, `watch_open`, `watch_ready`, `watch_read`, `watch_next`, `watch_close`, `fd_flock`, `fd_lock`
 - `runtime_shm`: `group_grow`, `shm_create`, `shm_attach`, `shm_detach`, `shm_pin`, `shm_route`, `shm_route_group`, `shm_accept`, `shm_unpin`, `shm_publish`, `shm_publication_open`, `shm_withdraw`, `futex_wait32`, `futex_wait64`, `futex_wake`, `futex_watch`, `futex_unwatch`, `parallelism`
 - `runtime_net`: `socket`, `socketpair`, `bind`, `listen`, `connect`, `accept4`, `getsockname`, `getpeername`, `getsockopt`, `setsockopt`, `send`, `recv`, `sendto`, `recvfrom`, `shutdown`
 
@@ -375,6 +375,10 @@ if the guest later closes or renumbers the `/` preopen.
   and rename. A trailing slash demands a directory, so stat, open and readlink follow a final
   link when the path ends in `/` (readlink of `link/` then returns `EINVAL`, 28), while unlink,
   rmdir and rename return `ENOTDIR` (54) for it.
+- Calls that create their last component (`path_create_directory`, `path_create_directory_mode`,
+  `runtime_fs.path_mkfifo`, `path_symlink` and the new name of `path_link`) do not follow it and
+  return `EEXIST` (20) for any existing entry, including a file, a FIFO or a dangling link named
+  with a trailing slash, as Linux's `filename_create` does.
 - For `path_open`, a path that reaches `/dev/null`, `/dev/stdin`, `/dev/stdout`, `/dev/stderr`,
   `/dev/fd/N` or `/proc/self/fd/N` through a link or `..`, from any directory, opens the same
   virtual entry as spelling that path out; a physical file at one of those paths never stands
@@ -1944,6 +1948,7 @@ runtime_fs.umask(mask: u32, previous_ptr: u32) -> errno
 runtime_fs.path_open_mode(dirfd: u32, dirflags: u32, path_ptr: u32, path_len: u32, oflags: u32,
   rights_base: u64, rights_inheriting: u64, fdflags: u32, mode: u32, fd_ptr: u32) -> errno
 runtime_fs.path_create_directory_mode(dirfd: u32, path_ptr: u32, path_len: u32, mode: u32) -> errno
+runtime_fs.path_mkfifo(dirfd: u32, path_ptr: u32, path_len: u32, mode: u32) -> errno
 runtime_fs.fd_filestat_ext(fd: u32, buf_ptr: u32, buf_len: u32) -> errno
 runtime_fs.path_filestat_ext(dirfd: u32, lookupflags: u32, path_ptr: u32, path_len: u32,
   buf_ptr: u32, buf_len: u32) -> errno
@@ -1973,6 +1978,21 @@ target the requested mode. The open that creates a file gets the access it asked
 new mode is; the kernel's one open decides whether it created the file, so an entry that appears
 or disappears during the call is either opened as an existing file or replaced by the caller's.
 
+`path_mkfifo` is POSIX `mkfifo`: it creates a FIFO at a relative pathname from `dirfd`, which
+must hold `RIGHT_PATH_CREATE_FILE`, with permission bits `mode & 0777 & ~umask`. Set-user-ID,
+set-group-ID and sticky bits in the request are dropped, as for a file: the filesystem keeps
+set-group-ID and sticky bits only on directories and set-user-ID on no inode, and `chmod` refuses
+them on a FIFO with `ENOTSUP`. It reports
+errors in Linux's order: a walk error, then `EEXIST` for any existing entry (a dangling symbolic
+link included, never followed), then `ENOENT` for a trailing slash, then `EROFS` for a read-only
+mount, then `EACCES` without write and search permission on the parent. Opening a FIFO is not
+implemented yet: every open of a FIFO inode fails with `ENOTSUP` before it takes a descriptor,
+after the `EEXIST` of `O_CREAT | O_EXCL` and the `ENOTDIR` of `O_DIRECTORY`. As on Linux,
+`O_TRUNC` does not truncate a FIFO, and truncating one by name fails with `EINVAL` before any
+permission check, without opening it. A
+read-only mount never refuses that open with `EROFS`, because, as on Linux, it refuses writes to
+files, directories and links only.
+
 Preview 1's own `path_open` and `path_create_directory` request `0600` for files and `0700` for
 directories, and the umask applies to them. A program linked without the profile therefore
 creates private files and directories: `mkstemp` and `mkdtemp` get `0600` and `0700` or less,
@@ -1986,11 +2006,15 @@ returns `EINVAL` without writing any destination byte.
 | Offset | Field    | Meaning                                                                                  |
 | ------ | -------- | ---------------------------------------------------------------------------------------- |
 | 0      | filestat | The Preview 1 record                                                                     |
-| 64     | flags    | Bit 0: `mode` is set. Bit 1: `uid` and `gid` are set. Bit 2: `blocks` is set             |
+| 64     | flags    | Bit 0: `mode` is set. Bit 1: `uid` and `gid` are set. Bit 2: `blocks` is set. Bit 3: a FIFO |
 | 68     | mode     | Permission, set-id and sticky bits (`07777`)                                             |
 | 72     | uid      | The inode's owner                                                                        |
 | 76     | gid      | The inode's group                                                                        |
 | 80     | blocks   | Logical-size 512-byte block estimate (`ceil(size / 4096) * 8` for non-empty regular files, else 0; not always physical storage allocation, e.g. inline diskfs files) |
+
+Preview 1 has no FIFO filetype, so a FIFO's Preview 1 record reports filetype 0 (unknown) and
+the extended filestat sets bit 3 (`FILESTAT_EXT_FIFO`). A directory entry for a FIFO reports
+filetype 6, which wasi-libc's `<dirent.h>` names `DT_FIFO`.
 
 Every VFS inode sets bit 2 (`FILESTAT_EXT_BLOCKS`) with its 512-byte block count (0 for empty
 regular files and non-regular VFS inodes). A descriptor with no inode, such as a pipe, terminal

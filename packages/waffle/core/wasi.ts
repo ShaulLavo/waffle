@@ -13,6 +13,7 @@ import {
   RIGHT_FD_ADVISE,
   RIGHT_FD_ALLOCATE,
   RIGHT_PATH_CREATE_DIRECTORY,
+  RIGHT_PATH_CREATE_FILE,
   RIGHT_PATH_LINK_SOURCE,
   RIGHT_PATH_LINK_TARGET,
   RIGHT_FD_READDIR,
@@ -80,7 +81,6 @@ import {
 import {
   EACCES,
   EBADF,
-  EEXIST,
   EFAULT,
   EFBIG,
   EINTR,
@@ -115,7 +115,7 @@ import {
   wasiRootNamespace,
   wasiRooted,
   wasiWriteResult,
-  type FinalLookup,
+  FinalLookup,
   type TtyDeviceOpener,
   type WasiOptions,
   type WasiState,
@@ -132,6 +132,7 @@ import {
   watchTable,
 } from "./wasi/poll-locks.js";
 import {
+  createTarget,
   pathOpen,
   pathOpenCooperative,
   pathPermissions,
@@ -780,13 +781,15 @@ export class Wasi {
     operand: { readonly ptr: number; readonly len: number; readonly final: FinalLookup },
   ): ResolvedPath | number {
     const path = wasiReadPathname(this.state, operand.ptr, operand.len);
-    return resolvePath(
+    const resolved = resolvePath(
       this.opts.fs,
       target.handle,
       path,
       followsFinal(operand.final, path),
       wasiRooted(this.state),
     );
+    if (operand.final !== FinalLookup.CREATE) return resolved;
+    return createTarget(this.state, target.handle, path, resolved);
   }
 
   /** Readiness of this process's guest watches, when its filesystem can watch. */
@@ -870,11 +873,18 @@ export class Wasi {
 
   /** Create a directory asking `mode`, or Preview 1's default without one. */
   createDirectory(fd: number, ptr: number, len: number, mode?: number): number {
-    return this.pathCall(fd, ptr, len, RIGHT_PATH_CREATE_DIRECTORY, "strict", (path) => {
-      if (path.node !== undefined) return EEXIST;
+    return this.pathCall(fd, ptr, len, RIGHT_PATH_CREATE_DIRECTORY, FinalLookup.CREATE, (path) => {
       const result = this.opts.fs.create(path, "directory", false, undefined, mode);
       return typeof result === "number" ? SUCCESS : result.error;
     });
+  }
+
+  /** `mkfifo`: create a FIFO asking `mode`. The `CREATE` lookup answers an existing entry with
+   * `EEXIST`; the filesystem answers a trailing slash on a missing one with `ENOENT`. */
+  createFifo(fd: number, ptr: number, len: number, mode: number): number {
+    return this.pathCall(fd, ptr, len, RIGHT_PATH_CREATE_FILE, FinalLookup.CREATE, (path) =>
+      this.opts.fs.createFifo(path, mode),
+    );
   }
 
   /** Write the target of symlink `node` to guest `buf` (at most `capacity` bytes), its length to `used`. */
@@ -1326,7 +1336,13 @@ export class Wasi {
             right: RIGHT_PATH_LINK_SOURCE,
             final: lookupFlags(flags),
           },
-          { fd: newFd, ptr: newPtr, len: newLen, right: RIGHT_PATH_LINK_TARGET, final: "strict" },
+          {
+            fd: newFd,
+            ptr: newPtr,
+            len: newLen,
+            right: RIGHT_PATH_LINK_TARGET,
+            final: FinalLookup.CREATE,
+          },
           (from, to) => this.opts.fs.link(from, to),
         );
       },
@@ -1369,13 +1385,18 @@ export class Wasi {
         const size = this.bytes().length;
         if (ptr + len > size || buf + capacity > size || used + 4 > size) return 21;
         // `link/` names what the link points to, so readlink of it fails EINVAL, as on Linux.
-        return this.pathCall(fd, ptr, len, RIGHT_PATH_READLINK, "nofollow", ({ node }) =>
+        return this.pathCall(fd, ptr, len, RIGHT_PATH_READLINK, FinalLookup.NOFOLLOW, ({ node }) =>
           node === undefined ? ENOENT : this.readlinkInto(node, buf, capacity, used),
         );
       },
       path_remove_directory: (fd: number, ptr: number, len: number) => {
-        return this.pathCall(fd, ptr, len, RIGHT_PATH_REMOVE_DIRECTORY, "strict", (path) =>
-          this.opts.fs.removePath(path, true),
+        return this.pathCall(
+          fd,
+          ptr,
+          len,
+          RIGHT_PATH_REMOVE_DIRECTORY,
+          FinalLookup.STRICT,
+          (path) => this.opts.fs.removePath(path, true),
         );
       },
       path_rename: (
@@ -1387,8 +1408,20 @@ export class Wasi {
         newLen: number,
       ) => {
         return this.pathPairCall(
-          { fd: oldFd, ptr: oldPtr, len: oldLen, right: RIGHT_PATH_RENAME_SOURCE, final: "strict" },
-          { fd: newFd, ptr: newPtr, len: newLen, right: RIGHT_PATH_RENAME_TARGET, final: "strict" },
+          {
+            fd: oldFd,
+            ptr: oldPtr,
+            len: oldLen,
+            right: RIGHT_PATH_RENAME_SOURCE,
+            final: FinalLookup.STRICT,
+          },
+          {
+            fd: newFd,
+            ptr: newPtr,
+            len: newLen,
+            right: RIGHT_PATH_RENAME_TARGET,
+            final: FinalLookup.STRICT,
+          },
           (from, to) => this.opts.fs.rename(from, to),
         );
       },
@@ -1400,12 +1433,12 @@ export class Wasi {
         len: number,
       ) => {
         const target = wasiReadPathname(this.state, targetPtr, targetLen);
-        return this.pathCall(fd, ptr, len, RIGHT_PATH_SYMLINK, "strict", (path) =>
+        return this.pathCall(fd, ptr, len, RIGHT_PATH_SYMLINK, FinalLookup.CREATE, (path) =>
           this.opts.fs.symlink(path, target),
         );
       },
       path_unlink_file: (fd: number, ptr: number, len: number) => {
-        return this.pathCall(fd, ptr, len, RIGHT_PATH_UNLINK_FILE, "strict", (path) =>
+        return this.pathCall(fd, ptr, len, RIGHT_PATH_UNLINK_FILE, FinalLookup.STRICT, (path) =>
           this.opts.fs.removePath(path, false),
         );
       },

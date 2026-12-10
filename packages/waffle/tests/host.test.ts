@@ -162,6 +162,7 @@ test("core uses only the filesystem contract and accepts a zero-valued opaque ha
     readdir: unexpected,
     readdirPage: unexpected,
     create: unexpected,
+    createFifo: unexpected,
     bindSocket: unexpected,
     unbindSocket: unexpected,
     connectSocket: unexpected,

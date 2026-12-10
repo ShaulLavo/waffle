@@ -35,7 +35,7 @@ export interface DirectoryHandleLease {
 }
 
 export type ResolvedEntry = { readonly path: string } & (
-  | { readonly kind: "file" | "dir" | "socket" }
+  | { readonly kind: "file" | "dir" | "socket" | "fifo" }
   | { readonly kind: "symlink"; readonly target: string }
 );
 

@@ -1,6 +1,7 @@
 //! A UDP association whose client stops reading stays within what the startup budget charges it:
 //! [`ASSOCIATION_BYTES`] beside its WebSocket's write buffer and read buffer. A counting allocator
-//! measures the peak while a leased peer floods the association.
+//! measures the peak while a leased peer floods the association. The test's own client is built
+//! before the measurement starts: its decoder is the browser's memory, not the relay's.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::io;
@@ -21,8 +22,12 @@ use waffle_relay_server::policy::{DestinationEntry, Limits, Policy};
 use waffle_relay_server::resolver::{Answer, Family as DnsFamily, Resolve};
 use waffle_relay_server::token::{self, TokenKey};
 use waffle_relay_server::udp::ASSOCIATION_BYTES;
-use waffle_relay_server::udp::association::{self, Context, PeerSocket, Session, Tallies, Tally};
-use waffle_relay_server::udp::wire::{DATAGRAM, FAMILY_V4, FAMILY_V6, Family, MAX_PAYLOAD_BYTES};
+use waffle_relay_server::udp::association::{
+    self, Context, PeerSocket, Session, TO_CLIENT_BYTES, Tallies, Tally,
+};
+use waffle_relay_server::udp::wire::{
+    self, DATAGRAM, FAMILY_V4, FAMILY_V6, Family, MAX_IPV4_PAYLOAD_BYTES, MAX_PAYLOAD_BYTES,
+};
 use waffle_relay_server::websocket::{self, READ_BUFFER_BYTES, Route};
 
 struct Counting;
@@ -165,12 +170,13 @@ async fn peak(flood: Flood) -> (usize, u64) {
         total: &total,
     };
     let message = datagram(flood.from);
+    let (server, client) = tokio::io::duplex(CARRIER_BYTES);
+    // The client's decoder takes tungstenite's default 128 KiB read buffer when it is built.
+    let mut client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
     let baseline = LIVE.load(Ordering::SeqCst);
     PEAK.store(baseline, Ordering::SeqCst);
-    let (server, client) = tokio::io::duplex(CARRIER_BYTES);
     let config = websocket::config(Route::Udp);
     let server = WebSocketStream::from_raw_socket(server, Role::Server, Some(config)).await;
-    let mut client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
     let running = association::run(server, &cx, &session, &flood, tallies);
     let driving = async {
         client.send(message).await.unwrap();
@@ -189,7 +195,36 @@ async fn peak(flood: Flood) -> (usize, u64) {
     (peak, local.snapshot().to_client_dropped)
 }
 
-/// One test for both floods: the allocator's counters are process-wide, so measurements must not
+/// The largest payload whose frames fill the to-client queue's bytes `frames` at a time, within
+/// what a peer can send. Each fill level peaks with its largest frames.
+fn filling(frames: usize) -> usize {
+    (TO_CLIENT_BYTES / frames - wire::inbound_capacity(0)).min(MAX_PAYLOAD_BYTES)
+}
+
+/// The peer that can send `size` bytes: IPv4 within its limit, IPv6 past it.
+fn sender(size: usize) -> IpAddr {
+    if size > wire::max_payload(PEER_V4) {
+        PEER_V6
+    } else {
+        PEER_V4
+    }
+}
+
+/// Floods the association from `from` with `count` datagrams of `size` bytes, checks its peak
+/// against `charge`, and returns the datagrams it dropped for the full queue.
+async fn within(charge: usize, from: IpAddr, size: usize, count: usize) -> u64 {
+    let flood = Flood {
+        from,
+        size,
+        remaining: AtomicUsize::new(count),
+    };
+    let (peak, dropped) = peak(flood).await;
+    println!("{size} B from {from}: peak {peak} of {charge}, {dropped} dropped");
+    assert!(peak <= charge, "{size} B: peak {peak} over {charge}");
+    dropped
+}
+
+/// One test for every flood: the allocator's counters are process-wide, so measurements must not
 /// overlap.
 #[tokio::test(flavor = "current_thread")]
 async fn a_blocked_client_holds_the_association_within_its_budget() {
@@ -198,20 +233,26 @@ async fn a_blocked_client_holds_the_association_within_its_budget() {
     // frame held outside the queue's bound.
     let charge =
         ASSOCIATION_BYTES + Route::Udp.write_buffer_bytes() + READ_BUFFER_BYTES + 2 * CARRIER_BYTES;
-    // The largest datagrams, which only an IPv6 peer can send, fill the queue's bytes in the
-    // largest frames; single-byte ones fill its records.
-    for (name, from, size, count) in [
-        ("maximum", PEER_V6, MAX_PAYLOAD_BYTES, 64),
-        ("small", PEER_V4, 1, 1_024),
-    ] {
-        let flood = Flood {
-            from,
-            size,
-            remaining: AtomicUsize::new(count),
-        };
-        let (peak, dropped) = peak(flood).await;
-        println!("{name}: peak {peak} of {charge}, {dropped} dropped");
-        assert!(dropped > 0, "{name}: the queue never filled");
-        assert!(peak <= charge, "{name}: peak {peak} over {charge}");
+    // Large datagrams fill the queue's bytes, three to eight frames at a time, the first at the
+    // maximum payload, which only an IPv6 peer can send, and one at IPv4's maximum. The charge
+    // counts the frame being written twice, in the queue and as its copy in the write buffer, and
+    // a client that never reads leaves only the copy alive, so the peak cannot tell whether that
+    // frame stays charged until the carrier takes it. The drop count can: the carrier is smaller
+    // than one frame, so the first frame stays in flight and the queue admits exactly `fit`
+    // frames, that one included.
+    let count = 64;
+    let sizes = (3..=8).map(filling).chain([MAX_IPV4_PAYLOAD_BYTES]);
+    for size in sizes {
+        let fit = TO_CLIENT_BYTES / wire::inbound_capacity(size);
+        let dropped = within(charge, sender(size), size, count).await;
+        let expected = (count - fit) as u64;
+        assert_eq!(
+            dropped, expected,
+            "{size} B: the in-flight frame was not charged"
+        );
     }
+    // Single-byte datagrams fill its records. How many the carrier and the write buffer absorb
+    // first decides the exact count.
+    let dropped = within(charge, PEER_V4, 1, 1_024).await;
+    assert!(dropped > 0, "1 B: the queue never filled");
 }

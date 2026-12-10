@@ -1165,6 +1165,21 @@ export class VfsWasiFileSystem implements FileSystem {
     return handle;
   }
 
+  createFifo(path: ResolvedPath, mode: number): number {
+    if (!canonical(path.name)) return 28;
+    const loc = this.resolveTargetLocation(path);
+    if (!loc) return 8;
+    const reply = this.client.invokeSync(
+      VfsOpcode.MKFIFO_AT,
+      loc.rooted ? StatFlagBit.ROOTED : 0,
+      BigInt(loc.dirFd),
+      BigInt(mode & 0o7777),
+      0n,
+      encodePathBytes(loc.relPath),
+    );
+    return reply.errno === 0 ? 0 : posixToWasiErrno(reply.errno);
+  }
+
   bindSocket(parent: FileHandle, name: string, _lease: number): SocketBinding | { error: number } {
     if (!canonical(name)) return { error: 28 };
     const dirFd = this.requireDirFd(parent);

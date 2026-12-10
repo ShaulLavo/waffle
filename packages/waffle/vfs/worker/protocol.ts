@@ -872,7 +872,7 @@ export type KernelWorkerResponse =
 
 /** Canonical name of an absolute path, walked without following its final symlink. */
 export type HostResolvedPath = { readonly path: string } & (
-  | { readonly kind: "file" | "dir" | "socket" }
+  | { readonly kind: "file" | "dir" | "socket" | "fifo" }
   | { readonly kind: "symlink"; readonly target: string }
 );
 
@@ -919,7 +919,7 @@ interface EntryStat {
 }
 
 type LeafEntry = EntryStat &
-  ({ kind: "file" } | { kind: "socket" } | { kind: "symlink"; target: string });
+  ({ kind: "file" } | { kind: "socket" } | { kind: "fifo" } | { kind: "symlink"; target: string });
 
 export type EntryMetadata = LeafEntry | (EntryStat & { kind: "dir" });
 export type Entry = LeafEntry | (EntryStat & { kind: "dir"; children: Map<string, EntryMetadata> });
