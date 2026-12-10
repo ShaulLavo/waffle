@@ -21,7 +21,6 @@ import {
 import { OpenAccess } from "../../core/open-access.js";
 import { OfdResourceKind, type FdSlotReservation } from "../kernel/ofd.js";
 import type { VfsOpenFile } from "../ofd.js";
-import { fifoInstallOptions, openFifoDescription } from "./kernel-fifo-open.js";
 
 const READDIR_HAS_MORE_BIT = 1n << 32n;
 
@@ -174,6 +173,15 @@ async function finishFifoOpen(
   host.finishOk(BigInt(fd), describesOpen(req.flags) ? describeOpened(host, proc, fd) : 0);
 }
 
+/** The FIFO open code and the kernel's FIFO table, loaded on the first FIFO open. */
+async function loadFifos(host: Phase2DispatchHost) {
+  const [open, table] = await Promise.all([
+    import("./kernel-fifo-open.js"),
+    host.processTable.fifos(),
+  ]);
+  return { ...open, table };
+}
+
 async function commitFifoOpen(
   host: Phase2DispatchHost,
   call: OpenAtCall,
@@ -182,15 +190,19 @@ async function commitFifoOpen(
   slot: FdSlotReservation,
 ): Promise<number> {
   let grant: SlotGrant | undefined;
+  let fifos: Awaited<ReturnType<typeof loadFifos>>;
   try {
     grant = call.authorize?.();
+    // FIFO opens are rare: their code loads on the first one.
+    fifos = await loadFifos(host);
   } catch (error) {
     await file.close({ skipPosixRelease: true }).catch(() => {});
     throw error;
   }
+  const { openFifoDescription, fifoInstallOptions, table } = fifos;
   const nonBlock = (call.req.flags & OpenFlagBit.NONBLOCK) !== 0;
   const ofd = await openFifoDescription({
-    table: host.processTable.fifos,
+    table,
     file,
     options,
     context: call.context,

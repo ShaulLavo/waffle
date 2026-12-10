@@ -25,7 +25,7 @@ import {
   type LastRefDrop,
   OfdResourceKind,
 } from "./ofd.js";
-import { FifoTable, type FifoPipes } from "./fifo.js";
+import type { FifoPipes, FifoTable } from "./fifo.js";
 import type { PipeRingHooks } from "./pipe-ring-holds.js";
 import type { PinWordRegistry, SharedSlotTableWriter } from "./slot-table.js";
 import {
@@ -274,8 +274,9 @@ export class KernelProcessTable {
     | undefined;
   private readonly onContextRetired: ((context: number) => void) | undefined;
   private readonly pipeRings: PipeRingHooks | undefined;
-  /** The FIFOs open now, across every process. */
-  readonly fifos: FifoTable;
+  private readonly fifoPipes: (() => FifoPipes | undefined) | undefined;
+  /** The FIFOs open now, across every process: loaded on the first FIFO open. */
+  private fifoTable: Promise<FifoTable> | undefined;
   private nextIncarnation = 1n;
   private nextGeneration = 1n;
 
@@ -287,10 +288,16 @@ export class KernelProcessTable {
     this.onLastFdClosed = options?.onLastFdClosed;
     this.onLastRef = options?.onLastRef;
     this.pipeRings = options?.pipeRings;
-    const fifoPipes = options?.fifoPipes;
-    this.fifos = new FifoTable(() => fifoPipes?.(), allocateDescriptionId);
+    this.fifoPipes = options?.fifoPipes;
     this.onContextInherited = options?.onContextInherited;
     this.onContextRetired = options?.onContextRetired;
+  }
+  /** The FIFOs open now, across every process. The table loads on the first FIFO open. */
+  fifos(): Promise<FifoTable> {
+    this.fifoTable ??= import("./fifo.js").then(
+      ({ FifoTable }) => new FifoTable(() => this.fifoPipes?.(), allocateDescriptionId),
+    );
+    return this.fifoTable;
   }
 
   onSignalDelivered(listener: (context: number, signal: number) => void): () => void {
