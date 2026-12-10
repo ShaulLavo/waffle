@@ -15,6 +15,8 @@ use wafflify::{ProcessError, ProcessOptions, TransformError, process};
 use wasmparser::{KnownCustom, Parser, Payload, TypeRef};
 
 const DEFAULT_CASES: u64 = 300;
+/// The interrupt pass's refusal when its validator rejects the input.
+const NOT_VALID: &str = "original module is not valid WebAssembly";
 
 struct Process;
 
@@ -51,8 +53,11 @@ impl Pass for Process {
                 Ok(Applied::Rejected(rules.collect()))
             }
             // A generated feature outside the interrupt pass's list, such as an extended
-            // constant expression.
-            Err(ProcessError::Interrupt(_)) => Ok(Applied::Rejected(vec!["interrupt"])),
+            // constant expression, which its validator refuses. Any other refusal of the
+            // transform's output is a bug.
+            Err(ProcessError::Interrupt(error)) if error.reason.starts_with(NOT_VALID) => {
+                Ok(Applied::Rejected(vec!["interrupt"]))
+            }
             Err(error) => Err(error.to_string()),
         }
     }
@@ -184,6 +189,28 @@ fn hint_offsets(module: &[u8]) -> Vec<u32> {
         }
     }
     offsets
+}
+
+#[test]
+fn hints_for_a_module_without_bodies_are_refused() {
+    let module = common::module("(module)");
+    let hint = wafflify::FunctionHints {
+        function: 0,
+        hints: vec![wasm_encoder::BranchHint {
+            branch_func_offset: 1,
+            branch_hint_value: 0,
+        }],
+    };
+    let error = interrupt::instrument(&module, &InterruptOptions::default(), &[hint]).unwrap_err();
+    assert!(error.reason.contains("no body"), "{error}");
+}
+
+#[test]
+fn input_over_the_size_limit_is_refused() {
+    let input = vec![0u8; wafflify::MAX_INPUT_BYTES + 1];
+    let error = interrupt::instrument(&input, &InterruptOptions::default(), &[]).unwrap_err();
+    let limit = format!("exceeds the {}-byte limit", wafflify::MAX_INPUT_BYTES);
+    assert!(error.reason.contains(&limit), "{error}");
 }
 
 #[test]

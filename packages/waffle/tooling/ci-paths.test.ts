@@ -1572,17 +1572,13 @@ test("wafflify builds and tests its native and wasm32 forms in one path-filtered
     "crates/Cargo.toml",
     "crates/Cargo.lock",
     "rust-toolchain.toml",
-    // The differential test runs the TypeScript rewriter the interrupt pass ports: the oracle
-    // and every module it imports.
-    "packages/waffle/tests/fixtures/interrupt-oracle.ts",
-    "packages/waffle/interrupt/rewriter.ts",
-    "packages/waffle/interrupt/rewriter-internal.ts",
-    "packages/waffle/core/interrupt-profile.ts",
-    "packages/waffle/core/preview1-abi.ts",
-    "packages/waffle/memory/limits.ts",
-    "packages/waffle/memory/wasm-format.ts",
   ])
     expect(selected("wafflify", path), path).toBe(true);
+  // The differential test runs the TypeScript rewriter the interrupt pass ports: the oracle and
+  // every module it imports, directly or not.
+  const oracle = importClosure(["packages/waffle/tests/fixtures/interrupt-oracle.ts"]);
+  expect(oracle).toContain("packages/waffle/interrupt/rewriter-internal.ts");
+  for (const path of oracle) expect(selected("wafflify", path), path).toBe(true);
   // The tool is its own Cargo workspace, so the program workspace's manifests don't select it.
   for (const path of [
     "docs/concepts.md",

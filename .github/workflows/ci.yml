@@ -968,6 +968,7 @@ jobs:
               - "packages/waffle/tests/fixtures/interrupt-oracle.ts"
               - "packages/waffle/core/interrupt-profile.ts"
               - "packages/waffle/core/preview1-abi.ts"
+              - "packages/waffle/core/wasi/preview1-abi-summary.ts"
               - "packages/waffle/memory/limits.ts"
               - "packages/waffle/memory/wasm-format.ts"
             git_browser:

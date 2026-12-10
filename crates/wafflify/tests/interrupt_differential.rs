@@ -446,6 +446,11 @@ const FIXTURES: &[(&str, &str, [Expect; 2])] = &[
         both(Refused(REFERENCE_TYPE)),
     ),
     (
+        "itemless bottom reference element type",
+        r#"(module (import "env" "memory" (memory 1 1 shared)) (elem nullexnref))"#,
+        both(Refused(REFERENCE_TYPE)),
+    ),
+    (
         "bottom reference block type",
         r#"(module (import "env" "memory" (memory 1 1 shared)) (func (block (result nullexnref) unreachable) drop))"#,
         both(Refused(BLOCK_TYPE)),
@@ -680,36 +685,55 @@ fn section_hints(module: &[u8]) -> Result<Vec<(u32, u32, u32)>, String> {
     Ok(hinted)
 }
 
+/// What the import section says about the checkpoints: how many functions and globals it
+/// imports, and which function is the host check.
+#[derive(Default)]
+struct Imports {
+    functions: u32,
+    fatal: Option<u32>,
+    globals: u32,
+}
+
+impl Imports {
+    fn read(reader: wasmparser::ImportSectionReader<'_>) -> Result<Imports, String> {
+        let mut imports = Imports::default();
+        for import in reader.into_imports() {
+            let import = import.map_err(|error| error.to_string())?;
+            match import.ty {
+                wasmparser::TypeRef::Func(_) => {
+                    let host = (interrupt::HOST_MODULE, interrupt::FATAL_IMPORT);
+                    if (import.module, import.name) == host {
+                        imports.fatal = Some(imports.functions);
+                    }
+                    imports.functions += 1;
+                }
+                wasmparser::TypeRef::Global(_) => imports.globals += 1,
+                _ => {}
+            }
+        }
+        Ok(imports)
+    }
+}
+
 /// Where each hint lands. A hint must name an `if` or a `br_if`.
 fn hinted_branches(module: &[u8], hints: &[(u32, u32, u32)]) -> Result<Vec<HintedBranch>, String> {
     let mut bodies = Vec::new();
-    let mut imported = 0;
-    let mut fatal = None;
+    let mut imports = Imports::default();
     let mut globals = 0;
     for payload in Parser::new(0).parse_all(module) {
         match payload.map_err(|error| error.to_string())? {
-            Payload::ImportSection(reader) => {
-                for import in reader.into_imports() {
-                    let import = import.map_err(|error| error.to_string())?;
-                    match import.ty {
-                        wasmparser::TypeRef::Func(_) => {
-                            if (import.module, import.name)
-                                == (interrupt::HOST_MODULE, interrupt::FATAL_IMPORT)
-                            {
-                                fatal = Some(imported);
-                            }
-                            imported += 1;
-                        }
-                        wasmparser::TypeRef::Global(_) => globals += 1,
-                        _ => {}
-                    }
-                }
-            }
-            Payload::GlobalSection(reader) => globals += reader.count(),
+            Payload::ImportSection(reader) => imports = Imports::read(reader)?,
+            Payload::GlobalSection(reader) => globals = reader.count(),
             Payload::CodeSectionEntry(body) => bodies.push(body),
             _ => {}
         }
     }
+    let Imports {
+        functions: imported,
+        fatal,
+        globals: imported_globals,
+    } = imports;
+    let globals = imported_globals + globals;
     // The pass appends the countdown as the last global.
     let countdown = fatal.and(globals.checked_sub(1));
     let mut branches = Vec::new();
