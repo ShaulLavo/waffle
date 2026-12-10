@@ -1,8 +1,7 @@
 import { objectFreeze } from "../proc/intrinsics/core.js";
 import { NodeKinds } from "./node-kinds.js";
 import type { SeekWhence } from "./seek-whence.js";
-import { SyntheticKind, SyntheticName } from "./synthetic-names.js";
-import { isSyntheticFileName, type SyntheticFileName } from "./synthetic-files.js";
+import type { SyntheticFileName } from "./synthetic-files.js";
 import { SLOT_CLOSED, type SlotClosed } from "./slot-closed.js";
 export class FilesystemError extends Error {
   constructor(
@@ -135,7 +134,14 @@ export interface ResolvedPath {
   name: string;
   node: FileHandle | undefined;
   trailingSlash: boolean;
-  terminalDot: boolean;
+}
+/**
+ * What an embedder's `FileSystem.resolve()` returns. `trailingSlash` must be the literal `true`
+ * (the path ended in `/`) or `false`; core reads it as `unknown` until `resolvePath`
+ * (core/embedder-paths.ts) captures it.
+ */
+interface EmbedderResolvedPath extends Omit<ResolvedPath, "trailingSlash"> {
+  readonly trailingSlash: unknown;
 }
 export interface CooperativeResolveOptions {
   readonly expectedAlias: number | null;
@@ -155,58 +161,6 @@ export type CooperativePath =
 export interface CooperativePathLease {
   readonly result: CooperativePath;
   release(): void;
-}
-
-function isTtyDeviceIdentity(value: unknown): value is TtyDeviceIdentity {
-  if (typeof value !== "object" || value === null) return false;
-  const device = value as Record<string, unknown>;
-  if (device.kind === TtyDeviceKind.PTMX || device.kind === TtyDeviceKind.TTY) return true;
-  return (
-    device.kind === TtyDeviceKind.PTS &&
-    typeof device.slot === "number" &&
-    Number.isInteger(device.slot) &&
-    device.slot >= 0 &&
-    device.slot < 64 &&
-    typeof device.generation === "number" &&
-    Number.isInteger(device.generation) &&
-    device.generation > 0 &&
-    device.generation <= 0xffff_ffff
-  );
-}
-
-export function isCooperativePath(value: unknown): value is CooperativePath {
-  if (typeof value !== "object" || value === null) return false;
-  const result = value as Record<string, unknown>;
-  if (result.kind === "alias")
-    return (
-      typeof result.logical === "number" &&
-      Number.isInteger(result.logical) &&
-      result.logical >= 0 &&
-      result.logical <= 0xffff_ffff
-    );
-  if (result.kind === SyntheticName.NULL) return true;
-  if (result.kind === SyntheticKind.SYNTHETIC_FILE) return isSyntheticFileName(result.file);
-  if (result.kind === "tty-device") {
-    return (
-      isTtyDeviceIdentity(result.device) &&
-      (result.mode === undefined ||
-        (typeof result.mode === "number" && Number.isInteger(result.mode) && result.mode >= 0))
-    );
-  }
-  return (
-    result.kind === "inode" &&
-    typeof result.name === "string" &&
-    typeof result.trailingSlash === "boolean" &&
-    typeof result.terminalDot === "boolean" &&
-    validLookupHandle(result.parent) &&
-    validLookupHandle(result.node)
-  );
-}
-
-function validLookupHandle(value: unknown): boolean {
-  return (
-    value === undefined || (typeof value === "number" && Number.isSafeInteger(value) && value >= 0)
-  );
 }
 
 /** Adopt final handles before discarding the previous owner's lookup result. */
@@ -259,7 +213,7 @@ export interface FileSystem {
     path: string,
     followFinal?: boolean,
     rooted?: boolean,
-  ): ResolvedPath | number;
+  ): EmbedderResolvedPath | number;
   /** Single guarded lookup. Returned inode handles are held until release. */
   resolveCooperative?(
     directory: FileHandle,

@@ -8,6 +8,7 @@ import {
 } from "./rights.js";
 import type { Descriptor, DescriptorTable } from "./descriptors.js";
 import { createSyntheticFile } from "./devices.js";
+import { resolvePath } from "./embedder-paths.js";
 import type {
   FileStat,
   FileSystem,
@@ -280,7 +281,8 @@ function lookupEntry(
       : `${parent.prefix}/${name}`;
   const virtual = prefix === undefined ? undefined : virtualEntry(table, prefix);
   if (virtual !== undefined) return virtual;
-  const path = parent.handle === undefined ? undefined : fs.resolve(parent.handle, name, false);
+  const path =
+    parent.handle === undefined ? undefined : resolvePath(fs, parent.handle, name, false);
   if (typeof path === "number") return path;
   if (path?.node !== undefined)
     return { prefix, handle: path.node, kind: fs.stat(path.node).kind, resolved: path };
@@ -297,7 +299,7 @@ function lookupEntry(
 function searchEntry(fs: FileSystem, entry: PathEntry): number {
   if (entry.kind !== NodeKinds.DIRECTORY) return 54;
   if (entry.handle === undefined) return 0;
-  const result = fs.resolve(entry.handle, ".");
+  const result = resolvePath(fs, entry.handle, ".");
   return typeof result === "number" ? result : 0;
 }
 
@@ -333,7 +335,7 @@ function shadowedParents(name: string): readonly string[] {
 function virtualShadow(fs: FileSystem, root: number, path: ResolvedPath): boolean {
   if (path.parent === undefined) return false;
   for (const directory of shadowedParents(path.name)) {
-    const found = fs.resolve(root, directory);
+    const found = resolvePath(fs, root, directory);
     if (
       typeof found !== "number" &&
       found.node !== undefined &&
@@ -355,7 +357,7 @@ function syntheticFileMatch(
   if (resolved.node !== undefined || resolved.parent === undefined) return undefined;
   const file = servedSyntheticFile(resolved.name, hasMachineId);
   if (file === undefined) return undefined;
-  const etc = fs.resolve(root, SyntheticDirectory.NAME, true, true);
+  const etc = resolvePath(fs, root, SyntheticDirectory.NAME, true, true);
   if (typeof etc === "number" || etc.node === undefined) return undefined;
   if (!sameInode(fs, etc.node, resolved.parent)) return undefined;
   return resolved.trailingSlash ? 54 : { syntheticFile: file };
@@ -377,7 +379,7 @@ function resolveOrdinaryPath(
     if (descriptorPath(normalized) !== undefined || devicePath(normalized) !== undefined)
       return undefined;
   }
-  const resolved = fs.resolve(handle, path, finalLink === "follow", rooted);
+  const resolved = resolvePath(fs, handle, path, finalLink === "follow", rooted);
   if (typeof resolved === "number") return resolved === 44 ? undefined : resolved;
   if (virtualShadow(fs, root(), resolved)) return undefined;
   const syntheticFile = syntheticFileMatch(fs, root(), resolved, hasMachineId);
@@ -465,7 +467,7 @@ class AliasWalk {
     if (this.expansions >= 40) return 32;
     const target = this.fs.readlink(next.handle);
     if (!/^\d+$/.test(target)) return undefined;
-    const pidDir = this.fs.resolve(this.current.handle, target, false);
+    const pidDir = resolvePath(this.fs, this.current.handle, target, false);
     if (typeof pidDir === "number" || pidDir.node === undefined) return undefined;
     if (this.fs.stat(pidDir.node).kind !== NodeKinds.DIRECTORY) return undefined;
     this.expansions++;
@@ -527,7 +529,7 @@ class AliasWalk {
   }
   private physicalParent(entry: PathEntry): number | undefined {
     if (entry.handle === undefined) return 44;
-    const parent = this.fs.resolve(entry.handle, "..", false, true);
+    const parent = resolvePath(this.fs, entry.handle, "..", false, true);
     if (typeof parent === "number") return parent;
     if (parent.node === undefined) return 44;
     const atRoot = sameInode(this.fs, parent.node, this.root.handle);
@@ -549,7 +551,7 @@ class AliasWalk {
     if (current.handle === undefined) return undefined;
     if (!this.dot && current.resolved)
       return { resolved: { ...current.resolved, trailingSlash: trailing } };
-    const here = this.fs.resolve(current.handle, ".");
+    const here = resolvePath(this.fs, current.handle, ".");
     return typeof here === "number" ? here : { resolved: { ...here, trailingSlash: trailing } };
   }
 }
@@ -587,7 +589,7 @@ export function resolveDescriptorPath(
   const handle = startHandle ?? directory.resource.handle;
   if (!rooted && directory.preopen !== "/" && !isRootHandle(fs, handle)) {
     if (!mentionsSyntheticFile(path)) return undefined;
-    const resolved = fs.resolve(handle, path, finalLink === "follow", false);
+    const resolved = resolvePath(fs, handle, path, finalLink === "follow", false);
     if (typeof resolved === "number") return undefined;
     return syntheticFileMatch(fs, fs.preopen("/"), resolved, hasMachineId);
   }
