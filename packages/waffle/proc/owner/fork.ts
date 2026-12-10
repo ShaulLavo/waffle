@@ -200,7 +200,7 @@ export interface OwnerForkHost extends OwnerSpawnHost {
 function releaseChildTtyHolds(image: OwnerImage, reservation: OwnerForkReservation): void {
   if (reservation.childTtyHolds.size === 0) return;
   for (const [endpointId, count] of Array.from(reservation.childTtyHolds.entries())) {
-    for (let i = 0; i < count; i++) image.root.ttys.closeHold(image.key, endpointId);
+    for (let i = 0; i < count; i++) image.root.ttys.closeHold(image.holder, endpointId);
   }
   reservation.childTtyHolds.clear();
 }

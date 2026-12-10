@@ -74,6 +74,7 @@ export function buildOwnerTtyCaller(
   const forkChild = image.forkReservation !== undefined || image.activeChildContext !== undefined;
   return {
     imageKey: image.key,
+    holder: image.holder,
     pid: image.handle.pid,
     logicalPid: member.logicalPid,
     pgid: member.pgid,
@@ -181,7 +182,7 @@ export function serveGuestTtyRequest(
     }
     case OwnerRequestKind.TTY_CLOSE:
       buildOwnerTtyCaller(image, isCurrent);
-      image.root.ttys.closeHold(image.key, frame.endpointId);
+      image.root.ttys.closeHold(image.holder, frame.endpointId);
       trackChildTtyClose(image, frame.endpointId);
       return { parked: false, result: 0 };
   }

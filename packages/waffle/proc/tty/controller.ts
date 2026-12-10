@@ -200,8 +200,11 @@ export class TtyController {
   );
   private readonly generations: number[] = Array.from({ length: MAX_PTYS }, () => 0);
   private readonly endpoints = new Map<number, EndpointLookup>();
-  /** Per-image live holds: imageKey -> (endpointId -> refCount). */
-  private readonly imageHolds = new Map<number, Map<number, number>>();
+  /**
+   * Live holds per process epoch: holder (the epoch's main image key) -> (endpointId ->
+   * refCount). Every image of the epoch reaches them; the holder's retirement drops them.
+   */
+  private readonly holds = new Map<number, Map<number, number>>();
   /** In-flight spawn/exec transfer holds: transferId -> record. */
   private readonly transfers = new Map<number, TtyTransferRecord>();
   /** Per-logical-process controlling terminal slot (inherited on spawn; cleared by TIOCNOTTY). */
@@ -255,7 +258,7 @@ export class TtyController {
     }
   }
 
-  /** Allocate a new PTY master/slave slot and grant one master hold to `caller.imageKey`. */
+  /** Allocate a new PTY master/slave slot and grant one master hold to `caller.holder`. */
   openPtmx(caller: TtyCaller, flags: number): TtyEndpointDescriptor {
     if ((flags & ~TTY_OPEN_FLAGS_MASK) !== 0) throw fail(EINVAL, "invalid tty_openpt flags");
     if (this.nextEndpointId > MAX_TTY_ENDPOINT_ID - 1) {
@@ -289,7 +292,7 @@ export class TtyController {
     this.slots[slot] = pair;
     this.endpoints.set(masterEndpointId, { pair, role: TtyRole.MASTER });
     this.endpoints.set(slaveEndpointId, { pair, role: TtyRole.SLAVE });
-    this.addHold(caller.imageKey, pair, TtyRole.MASTER, masterEndpointId);
+    this.addHold(caller.holder, pair, TtyRole.MASTER, masterEndpointId);
     this.publish(pair);
     return { slot, generation, endpointId: masterEndpointId, role: TtyRole.MASTER };
   }
@@ -416,7 +419,7 @@ export class TtyController {
     flags: number,
   ): TtyEndpointDescriptor {
     if ((flags & ~TTY_OPEN_FLAGS_MASK) !== 0) throw fail(EINVAL, "invalid tty_open_peer flags");
-    const entry = this.requireHeldEndpoint(caller.imageKey, masterEndpointId);
+    const entry = this.requireHeldEndpoint(caller.holder, masterEndpointId);
     if (entry.role !== TtyRole.MASTER) throw fail(ENOTTY, "descriptor is not a PTY master");
     return this.openSlavePair(caller, entry.pair, flags);
   }
@@ -450,14 +453,14 @@ export class TtyController {
     return this.processCtty.get(logicalPid);
   }
 
-  /** Verify `sourceImageKey` holds a live endpoint for a deferred exact-spawn transfer. */
-  checkTransfer(sourceImageKey: number, endpointId: number): void {
-    this.requireHeldEndpoint(sourceImageKey, endpointId);
+  /** Verify holder `source` holds a live endpoint for a deferred exact-spawn transfer. */
+  checkTransfer(source: number, endpointId: number): void {
+    this.requireHeldEndpoint(source, endpointId);
   }
 
-  /** Create a transfer hold for spawn/exec inheritance, checked against `sourceImageKey`. */
-  retainTransfer(sourceImageKey: number, endpointId: number): TtyTransferRecord {
-    const entry = this.requireHeldEndpoint(sourceImageKey, endpointId);
+  /** Create a transfer hold for spawn/exec inheritance, checked against holder `source`. */
+  retainTransfer(source: number, endpointId: number): TtyTransferRecord {
+    const entry = this.requireHeldEndpoint(source, endpointId);
     const transferId = this.host.allocateTransferId
       ? this.host.allocateTransferId()
       : this.nextTransferId++;
@@ -474,8 +477,8 @@ export class TtyController {
     return record;
   }
 
-  /** Adopt a transfer hold exactly once into `targetImageKey` on admission. */
-  adoptTransfer(targetImageKey: number, transferId: number): TtyEndpointDescriptor {
+  /** Adopt a transfer hold exactly once into holder `target` on admission. */
+  adoptTransfer(target: number, transferId: number): TtyEndpointDescriptor {
     const record = this.transfers.get(transferId);
     if (!record) throw fail(EBADF, "unknown or already-adopted TTY transfer");
     this.transfers.delete(transferId);
@@ -484,7 +487,7 @@ export class TtyController {
       throw fail(EBADF, "TTY transfer target is no longer live");
     }
     entry.pair.transferHolds--;
-    this.addImageHoldRecord(targetImageKey, record.endpointId);
+    this.addHoldRecord(target, record.endpointId);
     this.publish(entry.pair);
     return {
       slot: record.slot,
@@ -505,23 +508,27 @@ export class TtyController {
     this.releaseEndpointRef(entry.pair, entry.role);
   }
 
-  /** Release one hold owned by `imageKey` for `endpointId` (called on `close`). */
-  closeHold(imageKey: number, endpointId: number): void {
-    const holds = this.imageHolds.get(imageKey);
+  /** Release one hold of holder `holder` for `endpointId` (called on `close`). */
+  closeHold(holder: number, endpointId: number): void {
+    const holds = this.holds.get(holder);
     const count = holds?.get(endpointId);
     if (!holds || !count) return;
     if (count > 1) {
       holds.set(endpointId, count - 1);
     } else {
       holds.delete(endpointId);
-      if (holds.size === 0) this.imageHolds.delete(imageKey);
+      if (holds.size === 0) this.holds.delete(holder);
     }
     const entry = this.endpoints.get(endpointId);
     if (!entry) return;
     this.releaseEndpointRef(entry.pair, entry.role);
   }
 
-  /** Release all holds and cancel all parked waiters owned by `imageKey` on image retirement. */
+  /**
+   * Cancel the parked waiters of `imageKey` on image retirement, and release the holds it keeps
+   * when it is a holder: an epoch's main image, whose retirement ends the epoch. A thread image
+   * holds nothing under its own key.
+   */
   retireImage(imageKey: number): void {
     this.clearStoppedTtyWaiter(imageKey);
     for (let i = 0; i < MAX_PTYS; i++) {
@@ -529,9 +536,9 @@ export class TtyController {
       if (!pair) continue;
       this.cancelWaitersForImage(pair, imageKey);
     }
-    const holds = this.imageHolds.get(imageKey);
+    const holds = this.holds.get(imageKey);
     if (!holds) return;
-    this.imageHolds.delete(imageKey);
+    this.holds.delete(imageKey);
     for (const [endpointId, count] of Array.from(holds.entries())) {
       const entry = this.endpoints.get(endpointId);
       if (!entry) continue;
@@ -685,7 +692,7 @@ export class TtyController {
     park?: TtyParkContext,
     keepOpenOnSlaveHup = false,
   ): TtyOpResult {
-    const entry = this.requireHeldEndpoint(caller.imageKey, endpointId);
+    const entry = this.requireHeldEndpoint(caller.holder, endpointId);
     if (maxBytes < 0 || maxBytes > 65_536) throw fail(EINVAL, "invalid TTY read length");
     const stopped = this.checkFirstPassStopped(caller);
     if (stopped) return stopped;
@@ -737,7 +744,7 @@ export class TtyController {
     nonBlock: boolean,
     park?: TtyParkContext,
   ): TtyOpResult {
-    const entry = this.requireHeldEndpoint(caller.imageKey, endpointId);
+    const entry = this.requireHeldEndpoint(caller.holder, endpointId);
     const stopped = this.checkFirstPassStopped(caller);
     if (stopped) return stopped;
     if (entry.role === TtyRole.SLAVE) this.checkBackgroundWrite(caller, entry.pair);
@@ -775,7 +782,7 @@ export class TtyController {
     payload: Uint8Array,
     park?: TtyParkContext,
   ): TtyOpResult {
-    const entry = this.requireHeldEndpoint(caller.imageKey, endpointId);
+    const entry = this.requireHeldEndpoint(caller.holder, endpointId);
     const stopped = this.checkFirstPassStopped(caller);
     if (stopped) return stopped;
     const req = request >>> 0;
@@ -980,7 +987,7 @@ export class TtyController {
       this.publishCleared(i, pair.generation);
     }
     this.endpoints.clear();
-    this.imageHolds.clear();
+    this.holds.clear();
     this.transfers.clear();
     this.processCtty.clear();
   }
@@ -1105,7 +1112,7 @@ export class TtyController {
     if (!pair.openable || !pair.discipline.masterOpen)
       throw fail(ENOENT, "PTY is no longer openable");
     if (pair.locked) throw fail(EACCES, "PTY slave is locked");
-    this.addHold(caller.imageKey, pair, TtyRole.SLAVE, pair.slaveEndpointId);
+    this.addHold(caller.holder, pair, TtyRole.SLAVE, pair.slaveEndpointId);
     if (
       !caller.forkChild &&
       (flags & TtyOpenFlag.NOCTTY) === 0 &&
@@ -1501,11 +1508,11 @@ export class TtyController {
     }
   }
 
-  private addImageHoldRecord(imageKey: number, endpointId: number): void {
-    let holds = this.imageHolds.get(imageKey);
+  private addHoldRecord(holder: number, endpointId: number): void {
+    let holds = this.holds.get(holder);
     if (!holds) {
       holds = new Map<number, number>();
-      this.imageHolds.set(imageKey, holds);
+      this.holds.set(holder, holds);
     }
     holds.set(endpointId, (holds.get(endpointId) ?? 0) + 1);
   }
@@ -1520,8 +1527,8 @@ export class TtyController {
     pair.discipline.slaveHolds = pair.slaveHolds;
   }
 
-  private addHold(imageKey: number, pair: TtyPair, role: TtyRole, endpointId: number): void {
-    this.addImageHoldRecord(imageKey, endpointId);
+  private addHold(holder: number, pair: TtyPair, role: TtyRole, endpointId: number): void {
+    this.addHoldRecord(holder, endpointId);
     this.retainEndpointRef(pair, role);
   }
 
@@ -1578,9 +1585,9 @@ export class TtyController {
     this.publishCleared(pair.slot, pair.generation);
   }
 
-  private requireHeldEndpoint(imageKey: number, endpointId: number): EndpointLookup {
-    const count = this.imageHolds.get(imageKey)?.get(endpointId);
-    if (!count) throw fail(EBADF, "image does not hold TTY endpoint");
+  private requireHeldEndpoint(holder: number, endpointId: number): EndpointLookup {
+    const count = this.holds.get(holder)?.get(endpointId);
+    if (!count) throw fail(EBADF, "process does not hold TTY endpoint");
     const entry = this.endpoints.get(endpointId);
     if (!entry) throw fail(EBADF, "TTY endpoint is no longer live");
     return entry;

@@ -91,6 +91,7 @@ const dec = new TextDecoder();
 function makeCaller(overrides: Partial<TtyCaller> = {}): TtyCaller {
   return {
     imageKey: 1,
+    holder: overrides.imageKey ?? 1,
     pid: 100,
     logicalPid: 100,
     pgid: 100,

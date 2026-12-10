@@ -71,6 +71,7 @@ const runtimeFsMod = guestModule("runtime_fs", [
 function makeCaller(overrides: Partial<TtyCaller> = {}): TtyCaller {
   return {
     imageKey: 1,
+    holder: overrides.imageKey ?? 1,
     pid: 10,
     logicalPid: 10,
     pgid: 10,

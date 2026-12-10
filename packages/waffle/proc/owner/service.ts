@@ -688,6 +688,7 @@ export class ProcessOwnerService {
         : undefined;
     const image: OwnerImage = {
       key: message.key,
+      holder: message.key,
       root,
       handle: { directory: message.directory, slot: message.slot, pid: message.pid },
       generation: message.generation,
@@ -797,7 +798,8 @@ export class ProcessOwnerService {
       return;
     }
     try {
-      const transfer = root.ttys.retainTransfer(message.imageKey, message.endpointId);
+      const holder = this.images.get(message.imageKey)?.holder ?? message.imageKey;
+      const transfer = root.ttys.retainTransfer(holder, message.endpointId);
       this.postPageMessage({
         type: OwnerPageType.TTY_TRANSFER_RETAINED,
         id: message.id,

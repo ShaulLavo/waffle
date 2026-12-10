@@ -1,6 +1,12 @@
 /** Who is calling the terminal controller, and which process epoch holds its endpoints. */
 export interface TtyCaller {
+  /** The calling image: its parked waiters and job-stop routing are its own. */
   readonly imageKey: number;
+  /**
+   * The process epoch whose endpoint holds the caller uses: the epoch's main image key. Every
+   * image of the epoch, its threads included, reaches the same holds.
+   */
+  readonly holder: number;
   readonly pid: number;
   readonly logicalPid: number;
   readonly pgid: number;
@@ -24,6 +30,7 @@ export interface TtyCaller {
 export const HOST_TTY_IMAGE_KEY = -1;
 export const HOST_TTY_CALLER: TtyCaller = Object.freeze({
   imageKey: HOST_TTY_IMAGE_KEY,
+  holder: HOST_TTY_IMAGE_KEY,
   pid: 0,
   logicalPid: 0,
   pgid: 0,

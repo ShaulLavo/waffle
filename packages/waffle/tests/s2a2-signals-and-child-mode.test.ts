@@ -1739,6 +1739,7 @@ test("S2a-2 R2-P2 #3: background child TTY writes and termios mutations honor ch
     const drained = ttys.read(
       {
         imageKey: 2,
+        holder: 2,
         pid: env.root.pid,
         logicalPid: env.root.pid,
         pgid: env.root.pid,

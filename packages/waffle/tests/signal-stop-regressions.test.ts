@@ -616,6 +616,7 @@ describe("P1 #2 & R2 P1 #1: Phase 1 fork-child TTY isolation, real WorkerForkCon
 
     const hostCaller = {
       imageKey: 0,
+      holder: 0,
       pid: 0,
       logicalPid: 0,
       pgid: 0,
@@ -942,6 +943,7 @@ describe("P1 #2 & R2 P1 #1: Phase 1 fork-child TTY isolation, real WorkerForkCon
     expect(
       host.isCallerInterrupted?.({
         imageKey: env.image.key,
+        holder: env.image.key,
         pid: env.root.pid,
         logicalPid: env.root.pid,
         pgid: env.root.pid,
@@ -1496,6 +1498,7 @@ describe("P1 #3..#7, R2 P1 #2 & P2 #8: FORK_EXEC launch ordering, collection-saf
 
       const hostCaller = {
         imageKey: 0,
+        holder: 0,
         pid: 0,
         logicalPid: 0,
         pgid: 0,
@@ -1508,6 +1511,7 @@ describe("P1 #3..#7, R2 P1 #2 & P2 #8: FORK_EXEC launch ordering, collection-saf
       root.ttys.openSlaveBySlot(
         {
           imageKey: 2,
+          holder: 2,
           pid: env.root.pid,
           logicalPid: env.root.pid,
           pgid: env.root.pid,

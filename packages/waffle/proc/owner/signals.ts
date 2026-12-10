@@ -660,7 +660,7 @@ export function adoptImageTtyTransfers(
   transferIds: readonly number[],
 ): boolean {
   try {
-    for (const transferId of transferIds) root.ttys.adoptTransfer(image.key, transferId);
+    for (const transferId of transferIds) root.ttys.adoptTransfer(image.holder, transferId);
     return true;
   } catch {
     root.ttys.retireImage(image.key);
