@@ -176,7 +176,7 @@ async function fixture(
       return owner;
     },
     filesystem: {
-      connect: (identity, operations, park) => fs.connect(identity, operations, park),
+      connect: (identity, park) => fs.connect(identity, park),
       connectSibling: (identity, park) => fs.connectSibling(identity, park),
       detachSibling: (sibling) => fs.detachSibling(sibling),
       revoke: (identity) => fs.revoke(identity),

@@ -202,7 +202,7 @@ async function fixture(
       return owner;
     },
     filesystem: spawnableFilesystem({
-      connect(identity, _operations, park) {
+      connect(identity, park) {
         const connection = connectTestVfsIdentity(identity, "tmpfs", undefined, park?.sab);
         connections.push(connection);
         return connection.client;

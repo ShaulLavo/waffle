@@ -203,10 +203,12 @@ class StorageDriver extends PlaywrightDriver {
     return super.script(source, signal, until);
   }
   private stoppingStorage: ReturnType<PlaywrightDriver["stop"]> | undefined;
-  override stop(): ReturnType<PlaywrightDriver["stop"]> {
-    return (this.stoppingStorage ??= this.observeAndStop());
+  override stop(signal?: AbortSignal): ReturnType<PlaywrightDriver["stop"]> {
+    return (this.stoppingStorage ??= this.observeAndStop(signal));
   }
-  private async observeAndStop(): ReturnType<PlaywrightDriver["stop"]> {
+  private async observeAndStop(
+    signal: AbortSignal | undefined,
+  ): ReturnType<PlaywrightDriver["stop"]> {
     try {
       this.observation = await this.script(
         "return window.__storageControl.snapshot();",
@@ -215,7 +217,7 @@ class StorageDriver extends PlaywrightDriver {
     } catch (error) {
       this.observation = { error: String(error) };
     }
-    return super.stop();
+    return super.stop(signal);
   }
 }
 export async function hostStorageControl(

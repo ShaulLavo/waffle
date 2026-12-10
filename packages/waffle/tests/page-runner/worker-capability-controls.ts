@@ -203,9 +203,9 @@ class ControlDriver extends PlaywrightDriver {
         "Stale A worker identity was not retained",
       );
   }
-  override stop(): Promise<DriverCleanup> {
+  override stop(signal?: AbortSignal): Promise<DriverCleanup> {
     this.diagnostics?.shutdown("runner cleanup");
-    return super.stop();
+    return super.stop(signal);
   }
   async verifyBeforeStop(signal: AbortSignal): Promise<void> {
     if (!this.origin) return;

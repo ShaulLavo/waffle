@@ -10,7 +10,10 @@ import {
   leaderAt,
   liveInGroup,
   signalGroup,
+  UnprovenGroupError,
   type BrowserLeader,
+  type GroupExit,
+  type GroupExitRound,
   type BrowserProcessTree,
   type Signalled,
 } from "../testing/browser-processes.ts";
@@ -142,11 +145,13 @@ class FakeBrowser {
     readonly tree: LaunchedBrowserProcesses,
     /** Leader code that runs once the helper's PID is written. */
     then = "",
+    /** The helper's code. */
+    helperCode = idle,
   ) {
     this.helperFile = join(root, "helper");
     const script = `const env = { ...process.env };
 delete env.WAFFLE_BROWSER_PROCESS;
-const helper = Bun.spawn([process.execPath, "-e", ${JSON.stringify(idle)}], { env, stdout: "ignore", stderr: "ignore" });
+const helper = Bun.spawn([process.execPath, "-e", ${JSON.stringify(helperCode)}], { env, stdout: "ignore", stderr: "ignore" });
 await Bun.write(${JSON.stringify(this.helperFile)}, String(helper.pid));
 ${idle};
 ${then}`;
@@ -225,6 +230,9 @@ function killAll(children: readonly ReturnType<typeof Bun.spawn>[]): void {
 }
 
 const never = <T = void>(): Promise<T> => new Promise<T>(() => {});
+const noExitWatch = (): GroupExit => {
+  throw new Error("This tree's leader is never gone");
+};
 function hungOwner(processes?: BrowserProcessTree): BrowserResourceOwner {
   return { creation: Promise.resolve({ close: never }), processes, stopped: false };
 }
@@ -240,6 +248,49 @@ const released = (pids: number[], remaining: number[] = []): Signalled => ({
   remaining: async () => remaining,
   release: () => {},
 });
+
+/**
+ * A tracker whose exit watch, on its first scan, has the helper fork a child into the group and
+ * exit before the scan's liveness checks run.
+ */
+class ForkOnFirstScan extends LaunchedBrowserProcesses {
+  scans = 0;
+  /** The forked child, held from the moment its PID is known. */
+  child: ProcessHandle | undefined;
+  /** The helper that forks; the first scan is released only once it has exited. */
+  helper: ProcessHandle | undefined;
+  constructor(private readonly files: { go: string; child: string }) {
+    super();
+  }
+  /** The first scan's fork, while it may still be acquiring the child; cleanup joins it. */
+  forking: Promise<void> | undefined;
+  protected override async scanned(): Promise<void> {
+    this.scans++;
+    if (this.scans !== 1) return;
+    this.forking = this.fork();
+    await this.forking;
+  }
+  /** Bounded: each wait is capped by the fixture's own bound. */
+  private async fork(): Promise<void> {
+    await Bun.write(this.files.go, "fork");
+    this.child = ProcessHandle.open(Number(await waitForFile(this.files.child)));
+    const helper = this.helper;
+    if (!helper) throw new Error("ForkOnFirstScan needs the helper's handle");
+    await eventually(() => helper.exited(), "the forking helper did not exit");
+  }
+}
+/** Helper code: once `go` exists, start a child that runs until `stop` exists, then exit. */
+function forkingHelper(files: { go: string; child: string; stop: string }): string {
+  const child = `setInterval(async () => { if (await Bun.file(${JSON.stringify(files.stop)}).exists()) process.exit(0); }, 10);`;
+  return `const timer = setInterval(async () => {
+  if (!(await Bun.file(${JSON.stringify(files.go)}).exists())) return;
+  clearInterval(timer);
+  const child = Bun.spawn([process.execPath, "-e", ${JSON.stringify(child)}], { stdout: "ignore", stderr: "ignore" });
+  child.unref();
+  await Bun.write(${JSON.stringify(files.child)}, String(child.pid));
+  process.exit(0);
+}, 10);`;
+}
 
 /** A tracker whose listing runs a test hook instead of `ps`. */
 class ListingHook extends LaunchedBrowserProcesses {
@@ -329,6 +380,56 @@ describe("browser close escalation", () => {
   );
 
   linuxTest(
+    "a helper that forks during an inventory and exits keeps the wait open until the fork exits",
+    async () => {
+      const files = {
+        go: join(root, "go"),
+        child: join(root, "child"),
+        stop: join(root, "stop"),
+      };
+      const tree = new ForkOnFirstScan(files);
+      const fake = new FakeBrowser(root, tree, "", forkingHelper(files));
+      const cancel = new AbortController();
+      const keptPolling = (): boolean => tree.scans >= 4;
+      // Every step runs even when the body fails early: the wait ends, the fork is told to stop
+      // and is killed through its handle, and the helpers go with the fake browser.
+      const cleanups: (() => unknown)[] = [
+        () => cancel.abort("test cleanup"),
+        () => Bun.write(files.stop, "stop"),
+        // A scan still acquiring the child would open its handle after this cleanup ran.
+        () => tree.forking?.catch(caught),
+        () => tree.child?.signal(9),
+        () => tree.child?.close(),
+        () => tree.helper?.close(),
+      ];
+      await guarded(async () => {
+        const helper = await fake.ready();
+        tree.helper = ProcessHandle.open(helper);
+        fake.leader.kill("SIGKILL");
+        await fake.leader.exited;
+        const owner = hungOwner(tree);
+        const stopping = stopBrowserResource(new Set([owner]), owner, 200, {
+          graceMs: 15_000,
+          signal: cancel.signal,
+        });
+        await eventually(keptPolling, "the exit watch did not keep polling");
+        const child = tree.child;
+        if (!child) throw new Error("the helper did not fork");
+        expect(alive(helper)).toBe(false);
+        expect(child.exited()).toBe(false);
+        // The helper exited during the first round, after that round's scan; its fork is alive.
+        expect(owner.stopped).toBe(false);
+        await Bun.write(files.stop, "stop");
+        await stopping;
+        expect(owner.stopped).toBe(true);
+        expect(child.exited()).toBe(true);
+        expect(printed()).toContain("its group emptied without a signal");
+      }, cleanups.concat(fake.cleanups()));
+    },
+    SUBPROCESS_TEST_MS,
+  );
+
+  linuxTest(
     "a browser whose leader exited is not signalled, and teardown fails while its helper lives",
     async () => {
       const fake = new FakeBrowser(root, new LaunchedBrowserProcesses());
@@ -337,9 +438,12 @@ describe("browser close escalation", () => {
         fake.leader.kill("SIGKILL");
         await fake.leader.exited;
         const owner = hungOwner(fake.tree);
-        const failures = await closeBrowserResources(noContexts(), new Set([owner]), 200);
+        const failures = await closeBrowserResources(noContexts(), new Set([owner]), 200, {
+          graceMs: 200,
+        });
         expect(failures).toHaveLength(1);
         const failure = failures[0] as Error;
+        expect(failure.message).toContain("Process browser orphans did not exit within 200 ms");
         expect(failure.message).toContain(`cannot be proven to be the browser's`);
         expect(String(failure.cause)).toContain("did not settle during teardown");
         expect(owner.stopped).toBe(false);
@@ -438,6 +542,7 @@ dlopen("libc.so.6", { pthread_exit: { args: [FFIType.ptr], returns: FFIType.void
         return released([]);
       },
       describe: async () => "",
+      exitWatch: noExitWatch,
     });
     const failure = await stopBrowserResource(new Set([owner]), owner, 50).catch(
       (error: unknown) => error,
@@ -522,6 +627,7 @@ dlopen("libc.so.6", { pthread_exit: { args: [FFIType.ptr], returns: FFIType.void
       members: async () => [],
       kill: async () => released([]),
       describe: async () => "",
+      exitWatch: noExitWatch,
     });
     const failure = await stopBrowserResource(new Set([owner]), owner, 50).catch(
       (error: unknown) => error,
@@ -536,12 +642,110 @@ dlopen("libc.so.6", { pthread_exit: { args: [FFIType.ptr], returns: FFIType.void
       members: async () => [process.pid],
       kill: async () => released([process.pid], [process.pid]),
       describe: async () => "survivor",
+      exitWatch: noExitWatch,
     });
     const failure = await stopBrowserResource(new Set([owner]), owner, 50).catch(
       (error: unknown) => error,
     );
     expect(String(failure)).toContain(`Process browser processes outlived SIGKILL: ${process.pid}`);
     expect(String((failure as Error).cause)).toContain("did not settle during teardown");
+    expect(owner.stopped).toBe(false);
+  }, 15_000);
+
+  /**
+   * A process table whose leader is gone, leaving orphan 4242 in its group. Each exit-watch poll
+   * returns the next of `rounds`, repeating the last.
+   */
+  function orphanTree(
+    rounds: readonly (() => Promise<GroupExitRound>)[],
+    listing?: () => Promise<string>,
+  ) {
+    let polls = 0;
+    let signals = 0;
+    const orphan = 4242;
+    const tree: BrowserProcessTree = {
+      recorded: true,
+      members: async () => [orphan],
+      kill: async () => {
+        signals++;
+        throw new UnprovenGroupError(4200, [orphan]);
+      },
+      describe: async (pids) =>
+        listing
+          ? listing()
+          : `    PID    PPID    PGID STAT WCHAN    ELAPSED COMMAND\n  ${pids.join(",")}       1    4200 ILl  do_exit       12 WPEWebProcess`,
+      exitWatch: () => ({
+        poll: () => {
+          const round = rounds[Math.min(polls, rounds.length - 1)];
+          polls++;
+          if (!round) throw new Error("orphanTree needs a round");
+          return round();
+        },
+      }),
+    };
+    return { tree, signals: () => signals, polls: () => polls };
+  }
+  const running = async (): Promise<GroupExitRound> => ({ running: [4242], settled: false });
+  const settled = async (): Promise<GroupExitRound> => ({ running: [], settled: true });
+  test("an orphan group that empties within the grace confirms teardown unsignalled", async () => {
+    const { tree, signals } = orphanTree([running, running, settled]);
+    const owner = hungOwner(tree);
+    await stopBrowserResource(new Set([owner]), owner, 50, { graceMs: 5000 });
+    expect(owner.stopped).toBe(true);
+    expect(signals()).toBe(1);
+    expect(printed()).toContain("its group emptied without a signal (4242 were left)");
+  });
+  test("an orphan still running past the grace fails teardown with its listing", async () => {
+    const { tree, signals } = orphanTree([running]);
+    const owner = hungOwner(tree);
+    const failure = await stopBrowserResource(new Set([owner]), owner, 50, {
+      graceMs: 300,
+    }).catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(Error);
+    const message = (failure as Error).message;
+    expect(message).toContain("Process browser orphans did not exit within 300 ms");
+    expect(message).toContain("Browser leader 4200 is gone, so processes 4242");
+    expect(message).toContain("4242       1    4200 ILl  do_exit");
+    expect(String((failure as Error).cause)).toContain("did not settle during teardown");
+    expect([owner.stopped, signals()]).toEqual([false, 1]);
+  });
+  test("the grace is a deadline: a pause past it cannot reach a later settled round", async () => {
+    // The first round still runs; the poll pause is longer than the grace, so the settled second
+    // round can only be read after the deadline.
+    const { tree, polls } = orphanTree([running, settled]);
+    const owner = hungOwner(tree);
+    const failure = await stopBrowserResource(new Set([owner]), owner, 50, { graceMs: 25 }).catch(
+      (error: unknown) => error,
+    );
+    expect(String(failure)).toContain("Process browser orphans did not exit within 25 ms");
+    expect([owner.stopped, polls()]).toEqual([false, 1]);
+  });
+  test("the grace also bounds an inventory that never finishes", async () => {
+    const { tree } = orphanTree([never<GroupExitRound>]);
+    const owner = hungOwner(tree);
+    const failure = await stopBrowserResource(new Set([owner]), owner, 50, { graceMs: 50 }).catch(
+      (error: unknown) => error,
+    );
+    expect(String(failure)).toContain("Process browser orphans did not exit within 50 ms");
+    expect(owner.stopped).toBe(false);
+  });
+  test("the caller's signal ends the orphan wait long before its grace", async () => {
+    // A listing that never finishes must not hold a cancelled teardown either.
+    const { tree } = orphanTree([running], never<string>);
+    const owner = hungOwner(tree);
+    const cancel = new AbortController();
+    const stopping = stopBrowserResource(new Set([owner]), owner, 50, {
+      graceMs: 600_000,
+      signal: cancel.signal,
+    }).catch((error: unknown) => error);
+    await Bun.sleep(100);
+    cancel.abort("caller deadline");
+    const failure = await stopping;
+    expect(String(failure)).toContain(
+      "Process browser orphan wait was cancelled before its 600000 ms grace ended",
+    );
+    expect(String(failure)).toContain("still running: 4242");
+    expect(String(failure)).toContain("process listing skipped: teardown was cancelled");
     expect(owner.stopped).toBe(false);
   }, 15_000);
 
@@ -553,6 +757,7 @@ dlopen("libc.so.6", { pthread_exit: { args: [FFIType.ptr], returns: FFIType.void
         throw new Error("Cannot send SIGKILL to 1: errno 1");
       },
       describe: async () => "unsignalable",
+      exitWatch: noExitWatch,
     });
     const failure = await stopBrowserResource(new Set([owner]), owner, 50).catch(
       (error: unknown) => error,

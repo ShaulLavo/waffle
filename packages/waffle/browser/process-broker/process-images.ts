@@ -108,7 +108,6 @@ import {
 } from "./native-consumers.js";
 import type {
   BrowserProcessBrokerOptions,
-  ParkKernelHold,
   ProcessController,
   StagedSuccessor,
   WorkerLaunchOptions,
@@ -577,15 +576,6 @@ export class ProcessImages {
       return;
     }
   }
-  private connectWorkerFilesystem(
-    filesystem: FilesystemIdentity,
-    binding: GuestOperationBinding | undefined,
-    park: ParkKernelHold | undefined,
-  ): FilesystemConnection {
-    if (!binding) return this.options.filesystem.connect(filesystem, undefined, park);
-    const { buffer, slot, captureId } = binding;
-    return this.options.filesystem.connect(filesystem, { buffer, slot, captureId }, park);
-  }
   /** Includes pending/failed physical cleanup. Each result is a fresh, authority-free snapshot. */
   workerMemory(): readonly WorkerMemoryObservation[] {
     return this.unproven.observe(this.children.values());
@@ -919,10 +909,7 @@ export class ProcessImages {
         );
       if (readOutcome(context.outcome))
         throw new ProcessError(ProcessErrno.SRCH, "process exited before worker construction");
-      const attachments = this.mainImageAttachments(child, options, {
-        operations,
-        preAttachedVfs,
-      });
+      const attachments = this.mainImageAttachments(child, options, { preAttachedVfs });
       child.attachments = attachments;
       posted = attachments.attach(MAIN_THREAD);
       connection = posted[AttachmentName.FS] as FilesystemConnection;
@@ -1007,10 +994,7 @@ export class ProcessImages {
   private mainImageAttachments(
     child: RuntimeChild,
     options: WorkerLaunchOptions,
-    launch: {
-      readonly operations: GuestOperationBinding | undefined;
-      readonly preAttachedVfs: boolean;
-    },
+    launch: { readonly preAttachedVfs: boolean },
   ): ThreadAttachmentEpoch {
     const { context, transport, filesystem } = child;
     const park = child.threadPark!;
@@ -1027,9 +1011,8 @@ export class ProcessImages {
         filesystemAttachment(
           {
             connect: () => {
-              const connection = this.connectWorkerFilesystem(
+              const connection = this.options.filesystem.connect(
                 filesystem,
-                launch.operations,
                 launch.preAttachedVfs ? undefined : park.vfsHold(),
               );
               this.#workerLanes.add(filesystem.pid);
