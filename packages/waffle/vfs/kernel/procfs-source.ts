@@ -10,7 +10,7 @@ const utf8Encoder = new TextEncoder();
 const EMPTY_BYTES = new Uint8Array(0);
 
 /** What `status` names a process by: kept past its context's exit for as long as it is a zombie. */
-interface ProcIdentity {
+export interface ProcIdentity {
   readonly comm: Uint8Array;
   readonly uid: number;
   readonly gid: number;
@@ -26,13 +26,15 @@ export class ProcfsSource implements ProcfsHooks {
   /** Loaded with the first root, so a page that runs no process never loads it. */
   private rows: ProcRows | undefined;
   /**
-   * The identities of contexts that left while a row still names them. A process frees its
-   * descriptors at exit but, as Linux keeps `comm` and credentials until reap, its zombie keeps
-   * its name; the entry goes once no row names the context.
+   * @param left The identities of contexts that left while a row still names them. A process
+   * frees its descriptors at exit but, as Linux keeps `comm` and credentials until reap, its
+   * zombie keeps its name. Each context exit drops the entries no row names any more, so the map
+   * never holds more than the rows plus the context that just left.
    */
-  private readonly left = new Map<number, ProcIdentity>();
-
-  constructor(private readonly contexts: FsContextTable) {
+  constructor(
+    private readonly contexts: FsContextTable,
+    private readonly left = new Map<number, ProcIdentity>(),
+  ) {
     contexts.onContextLeaving((proc) => this.keepLeaving(proc));
   }
 

@@ -696,7 +696,33 @@ export const familyAcceptanceCases: readonly FamilyAcceptanceCase[] = [
     run: envDescriptors,
   },
   { name: "cat interrupted on an open pipe", family: "coreutils", run: interruption },
+  { name: "/proc/self names each program from the owner's rows", family: "coreutils", run: procSelf },
 ];
+
+/**
+ * Real programs read their own `/proc/self`: `cat` its status, `ls -l` its descriptors and its
+ * executable link, and `find -printf %l` the same link through `readlink`.
+ */
+async function procSelf(session: FamilyAcceptanceSession) {
+  const status = await session.exec(request(["cat", "/proc/self/status"]));
+  expectExit(status.exit, 0);
+  const text = decoder.decode(status.stdout);
+  assert(text.startsWith("Name:\tcat\nState:\tR (running)\n"), `cat status: ${text}`);
+  const pid = /^Pid:\t(\d+)$/m.exec(text)?.[1];
+  assert(pid && text.includes(`Tgid:\t${pid}\n`), `cat status pid: ${text}`);
+  const link = await session.exec(request(["find", "/proc/self/exe", "-printf", "%l\\n"]));
+  expectExit(link.exit, 0);
+  expectBytes(link.stdout, "/usr/bin/find\n", "find readlink /proc/self/exe");
+  const exe = await session.exec(request(["ls", "-l", "/proc/self/exe"]));
+  expectExit(exe.exit, 0);
+  const exeLine = decoder.decode(exe.stdout);
+  assert(exeLine.trimEnd().endsWith("/proc/self/exe -> /usr/bin/ls"), `ls -l exe: ${exeLine}`);
+  const fds = await session.exec(request(["ls", "-l", "/proc/self/fd"]));
+  expectExit(fds.exit, 0);
+  const listing = decoder.decode(fds.stdout);
+  for (const fd of [0, 1, 2])
+    assert(new RegExp(` ${fd} -> `).test(listing), `ls -l /proc/self/fd lacks ${fd}: ${listing}`);
+}
 
 async function ordinaryCooperative(session: FamilyAcceptanceSession) {
   await session.filesystem.writeFile("/family-lines", "alpha\nbeta\n");

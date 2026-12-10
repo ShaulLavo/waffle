@@ -232,9 +232,32 @@ to choose the value, or to serve it from a persistent root. The rules are in
 
 ## `/proc`
 
-`/proc/<pid>` lists each process a spawn or fork started, by its pid, and `/proc/self` names the
-caller's own. An adopted root is not listed yet. Each process directory holds `cmdline`, `status`,
-`fd/` and, once the program is known, `exe`.
+`/proc/<pid>` lists each process in the page's process directories by its pid: every adopted root
+and every process a spawn or fork started. `/proc/self` names the caller's own. Each process
+directory holds `cmdline`, `status`, `fd/` and, once the program is known, `exe`. `/proc` reads
+the process owner's rows directly, so a process appears as soon as its row is live and leaves when
+its parent reaps it.
+
+`status` reports `State:`, `Tgid:`, `Pid:`, `PPid:`, `Uid:`, `Gid:`, `NSpgid:` and `NSsid:` from
+the process's row. The state is one of:
+
+| State | Meaning |
+| --- | --- |
+| `R (running)` | The process is running. |
+| `S (sleeping)` | A stop signal is being delivered, or a fork is waiting for its child. |
+| `T (stopped)` | Every thread of the process has stopped for a job-control signal. |
+| `Z (zombie)` | The process has exited and its parent has not reaped it yet. |
+
+A process blocked in `read`, `poll` or another wait shows `R`, where Linux shows `S`: the owner
+publishes a state only when it changes the process, not on every blocking call. A zombie's
+directory holds only `status`, which keeps its name and ids until its parent reaps it.
+
+A pid is never reused, so each `/proc/<pid>` entry belongs to one process for its whole life,
+across `exec`. A file opened before the process is reaped answers later reads with `ESRCH`, and
+looking up the path of a reaped pid fails with `ENOENT`. Across an `exec`, `/proc` keeps showing
+the old program until the new image binds its context. Each read captures the row, renders it and
+checks that the row did not change meanwhile; if it did, the read renders once more from a fresh
+capture, so one read never mixes two states of the process.
 
 A spawn or exec records the program it asked for before the new pid becomes visible, so `/proc`
 never shows a process without a name:

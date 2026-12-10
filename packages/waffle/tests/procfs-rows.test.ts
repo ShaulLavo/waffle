@@ -5,7 +5,7 @@ import type { VfsEngine } from "../vfs/engine.js";
 import { Errno } from "../vfs/errno.js";
 import { requestedImage } from "../vfs/kernel/image-record.js";
 import type { FsContextTable } from "../vfs/kernel/process-table.js";
-import { ProcfsSource } from "../vfs/kernel/procfs-source.js";
+import { ProcfsSource, type ProcIdentity } from "../vfs/kernel/procfs-source.js";
 import { ROOT_CALLER, type CallerContext } from "../vfs/types.js";
 import { VfsKernelWorkerHost } from "../vfs/worker/kernel-worker.js";
 import type { KernelWorkerRequest, KernelWorkerResponse } from "../vfs/worker/protocol.js";
@@ -195,4 +195,31 @@ test("a zombie keeps its name and ids after its context exits, as Linux keeps co
   expect(zombie).toContain("Uid:\t1000\t1000\t1000\t1000\n");
   k.rows.reap(k.child);
   expect(await k.errno({ type: "stat", path: `/proc/${CHILD}` })).toBe(Errno.ENOENT);
+});
+
+test("a reaped zombie's kept name goes with the next exit, so fork and exit cycles keep no more", async () => {
+  const k = await kernel();
+  const left = new Map<number, ProcIdentity>();
+  const source = new ProcfsSource(k.table, left);
+  await source.setDirectory(ROOT, k.rows.directory);
+  await k.table.exitProcess(FIRST);
+  k.rows.exit(k.child);
+  expect(left.has(FIRST)).toBe(true);
+  k.rows.reap(k.child);
+  // The fixture directory holds 8 rows and the root and first child take two.
+  for (let cycle = 0; cycle < 6; cycle++) {
+    const context = 100 + cycle;
+    k.table.createProcess({
+      context,
+      caller: { ...CALLER, contextKey: context },
+      image: requestedImage("/bin/true", ["true"]),
+    });
+    const child = k.rows.add(200 + cycle, context);
+    await k.table.exitProcess(context);
+    k.rows.exit(child);
+    expect(decoder.decode(source.getProcess(200 + cycle)!.comm)).toBe("true");
+    k.rows.reap(child);
+    // Only the context that just left is kept; every earlier one went when no row named it.
+    expect(Array.from(left.keys())).toEqual([context]);
+  }
 });
