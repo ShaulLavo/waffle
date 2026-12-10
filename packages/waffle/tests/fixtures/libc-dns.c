@@ -63,12 +63,14 @@ static const char *eai_name(int code) {
     return "EAI_FAMILY";
   case EAI_SYSTEM:
     return "EAI_SYSTEM";
+  case EAI_BADFLAGS:
+    return "EAI_BADFLAGS";
   default:
     return "EAI_OTHER";
   }
 }
 
-/* "addr" or "[addr]" for IPv6, then ":port" when it is not 0. */
+/* "addr" or "[addr]" for IPv6 ("[addr%scope]" when scoped), then ":port" when it is not 0. */
 static void print_address(const struct sockaddr *sa) {
   char text[INET6_ADDRSTRLEN];
   if (sa->sa_family == AF_INET) {
@@ -81,7 +83,9 @@ static void print_address(const struct sockaddr *sa) {
   const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)sa;
   CHECK(sa->sa_family == AF_INET6);
   CHECK(inet_ntop(AF_INET6, &sin6->sin6_addr, text, sizeof text) != NULL);
-  printf(" [%s]", text);
+  printf(" [%s", text);
+  if (sin6->sin6_scope_id) printf("%%%u", (unsigned)sin6->sin6_scope_id);
+  printf("]");
   if (sin6->sin6_port) printf(":%d", ntohs(sin6->sin6_port));
 }
 
@@ -334,6 +338,22 @@ static int run_files(void) {
   return 0;
 }
 
+static int address_family(int family) {
+  if (family == 4) return AF_INET;
+  if (family == 6) return AF_INET6;
+  return AF_UNSPEC;
+}
+
+/* One row per NAME FAMILY FLAGS triple, FAMILY being 0, 4 or 6 and FLAGS getaddrinfo's ai_flags,
+ * for tests/lookup-parity-libc.test.ts to compare with RuntimeNetwork.lookup. */
+static int run_gai(int count, char **triples) {
+  for (int i = 0; i + 2 < count; i += 3) {
+    int af = address_family(atoi(triples[i + 1]));
+    lookup(triples[i], triples[i], NULL, af, SOCK_STREAM, atoi(triples[i + 2]));
+  }
+  return 0;
+}
+
 int main(int argc, char **argv) {
   const char *mode = argc >= 2 ? argv[1] : "";
   if (argc == 2 && strcmp(mode, "lookup") == 0)
@@ -362,13 +382,15 @@ int main(int argc, char **argv) {
     lookup(argv[2], argv[2], NULL, AF_INET, SOCK_STREAM, 0);
     return 0;
   }
+  if (argc >= 2 && strcmp(mode, "gai") == 0 && (argc - 2) % 3 == 0)
+    return run_gai(argc - 2, argv + 2);
   if (argc == 3 && strcmp(mode, "host") == 0) {
     host_row(argv[2]);
     return 0;
   }
   fprintf(stderr,
           "usage: %s lookup|big|trunc|mapped|services|files|name NAME|both NAME|announce NAME|"
-          "host NAME\n",
+          "host NAME|gai [NAME FAMILY FLAGS]...\n",
           argv[0]);
   return 64;
 }

@@ -6,6 +6,7 @@ import {
   ENETUNREACH,
   ETIMEDOUT,
 } from "../../core/control/errno.js";
+import { objectFreeze } from "../../proc/intrinsics/core.js";
 import type { PeerAddr } from "./protocol.js";
 
 export interface NetOutboundTarget {
@@ -82,6 +83,20 @@ export interface NetworkEgress {
   readonly datagram?: NetDatagramEgress;
   /** DNS exchange for queries the process sends to the kernel forwarder at 127.0.0.1:53. */
   readonly resolve?: NetResolve;
+}
+
+/** A frozen copy of `egress`, each capability read once. */
+export function snapshotEgress(egress: NetworkEgress): NetworkEgress {
+  const { connect, datagram, resolve } = egress;
+  if (connect !== undefined && typeof connect !== "function")
+    throw new TypeError("Network connect policy must be a function");
+  if (resolve !== undefined && typeof resolve !== "function")
+    throw new TypeError("Network resolve policy must be a function");
+  return objectFreeze({
+    ...(connect === undefined ? {} : { connect }),
+    ...(datagram === undefined ? {} : { datagram }),
+    ...(resolve === undefined ? {} : { resolve }),
+  });
 }
 
 export type NetConnectErrorCode =

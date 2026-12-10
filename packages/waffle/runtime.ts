@@ -865,7 +865,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
       filesystem.cancelUnsentStartup();
       // Every wait on the kernel from here on, requests already in flight included, is timed.
       filesystem.beginShutdown();
-      networkSlot.current?.fenceListeners();
+      networkSlot.current?.fence();
       const watchRetirement = filesystem.stopWatches();
       const programRemoval = programCollection.close();
       void programRemoval.catch(() => {});

@@ -84,6 +84,7 @@ Licensing model: the Waffle runtime is MIT. Program packages carry their own lic
 | `tools/ci-release-download.ts`, `tools/ci-bootstrap-tools.ts`, CI download actions                                                                       | Adapted code          | bun-wasm at `1bf9291451587b9b36786513dba817e855d470cb` and `b753bcd1fa4aff3089c304286c248a3da8a6e1e6`. Node-compatible API downloads and tool bootstrap, adapted to Waffle paths and inventory-based cache saving. See [CI release downloads](#ci-release-downloads).                                                                                                                                                                                                                                                                                                             |
 | `tools/ci-release-cache.ts`, Wasmtime action, CI coverage tests                                                                                          | Original adapter      | Waffle-owned complete-asset inventory, pinned Wasmtime setup, and CI download guards. No external implementation copied. See [CI release downloads](#ci-release-downloads).                                                                                                                                                                                                                                                                                                                                                                                                       |
 | `.internal/wit-surface/microsoft-browser-init.patch`                                                                                                     | Adaptation            | Microsoft vscode-wasm `wasm-component-model/src/browser/ril.ts` at `7585d3902cad4948f2f8852006d3714b2a9afb1f`, MIT. Defer the connection imports until their factories are called so the browser entry can initialize. See [WIT surface experiment](#wit-surface-experiment).                                                                                                                                                                                                                                                                                                     |
+| `browser/net/lookup/name-lookup.ts`, `browser/net/lookup/address-order.ts`, `browser/net/lookup/inet-text.ts`, `browser/net/lookup/dns-send.ts`, `parsedAnswers` in `browser/net/dns-message.ts` | Adaptation | Ports of musl 1.2.6 `src/network/lookup_name.c` (`__lookup_name`, `name_from_hosts`, `name_from_dns`, `dns_parse_callback` and the destination sort), `res_msend.c` (the retry loop of `__res_msend_rc`), `lookup_ipliteral.c`, `dns_parse.c`, `inet_aton.c`, `inet_pton.c` and `inet_ntop.c`, as vendored by wasi-libc at `2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13` (MIT) with the `ShaulLavo/wasi-libc` `waffle-v0.4.5` change to `lookup_ipliteral.c`, rewritten in TypeScript over the kernel forwarder. See [Runtime name lookup](#runtime-name-lookup). |
 
 ## FreeBSD grep
 
@@ -190,6 +191,50 @@ helper thread. New synchronous control replies and read-credit notifications
 reuse the existing request transport and ring. Socket ownership follows helper
 lifetimes, with no global registry, Bun ABI code or copied upstream implementation.
 See [network.md](network.md) for the consumer launcher contract and browser tests.
+
+## Runtime name lookup
+
+`browser/net/lookup/name-lookup.ts` gives `RuntimeNetwork.lookup` and `NetHost.lookupStart` the result a
+guest's `getaddrinfo` gets: the same addresses, scope IDs, order and error for the same name,
+flags, egress record and `/etc/hosts` bytes. It ports musl 1.2.6 as the pinned wasi-libc builds it
+(upstream `2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13`, fork tag `waffle-v0.4.5`):
+
+- `src/network/lookup_name.c`: the backend order (literal, `/etc/hosts`, DNS); `name_from_hosts`
+  with its `fgets` into a 512-byte line, the `#` cut, the `strstr` match that needs whitespace on
+  both sides of the name (lines 64-69) and the 48-address cap; `name_from_dns` with A asked before
+  AAAA, its RCODE checks, the replies read last first and `dns_parse_callback`'s cap and length
+  checks; `AI_V4MAPPED`/`AI_ALL`; and the destination sort (`defpolicy`, `scopeof`, `prefixmatch`,
+  the `DAS_*` key). `browser/net/lookup/address-order.ts` holds the sort.
+- `src/network/lookup_ipliteral.c` with the fork's change: a scope must be decimal digits up to
+  `UINT_MAX`, since WASI has no interface names.
+- `src/network/res_msend.c`, lines 179-271: `browser/net/lookup/dns-send.ts` sends the queries and retries
+  them as `__res_msend_rc` does with the synthetic `options timeout:5 attempts:2`. Every query
+  goes out at the start and again after `retry_interval` (2.5 s) while it has no accepted reply. A
+  `SERVFAIL` reply is sent again at once while the round's `servfail_retry` budget (twice the
+  number of queries, reset each round) lasts, and is dropped after that. A reply with any RCODE
+  but NOERROR or NXDOMAIN is dropped. The deadline is `t0 + timeout` from the start, by the
+  monotonic clock, and is checked before every send and on every reply, so a page that resumes
+  after a stall sends no overdue retry and takes no late reply; a query still without a reply then
+  is `EAI_AGAIN`.
+- `src/network/dns_parse.c`: `parsedAnswers` in `browser/net/dns-message.ts`, including its name
+  skip and its use of TYPE's low byte.
+- `src/network/inet_aton.c`, `inet_pton.c` and `inet_ntop.c`: `browser/net/lookup/inet-text.ts`, with
+  `strtoul` saturating at wasm32's `ULONG_MAX`.
+
+No source is copied. Local changes and reasons:
+
+- DNS goes through the kernel forwarder's in-process `query`, not a UDP socket. The forwarder hands
+  the caller the whole answer, as a guest's TCP retry gets it, so `__res_msend_rc`'s TCP path has
+  no counterpart, and the port parses the first 4800 bytes as musl does.
+- The returned promise belongs to one settle gate (`browser/net/lookup/lookup-gate.ts`): aborting the
+  caller's signal, or the start of runtime disposal, rejects it at once with the abort reason or
+  the disposal error and cancels the hosts read, retry timers and exchanges underneath, whose later
+  results are ignored. A guest has no counterpart.
+- The sort asks the kernel's datagram routing (`newSocketSource` in `browser/net/datagram.ts`) what
+  a new UDP socket's `connect` and `getsockname` would give, instead of opening one.
+- `/etc/resolv.conf` is not read: the synthetic file names only the forwarder and sets no `search`
+  or `ndots`. A physical `/etc/resolv.conf` changes what guests do but not runtime lookups.
+- A physical `/etc/hosts` over 1 MiB fails the lookup with `EAI_SYSTEM`; musl scans any size.
 
 ## Program dependency license texts
 

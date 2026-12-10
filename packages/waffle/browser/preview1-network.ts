@@ -1,6 +1,6 @@
 import { MessageChannelConstructor } from "../proc/intrinsics/host.js";
 import type { RuntimeNetworkProcessOwner } from "./net/listeners.js";
-import type { NetConnect } from "./net/outbound.js";
+import type { NetworkEgress } from "./net/outbound.js";
 import type { NetRequest } from "./net/protocol.js";
 import type { RuntimeNetwork } from "./net/runtime.js";
 import { createRing } from "./net/ring.js";
@@ -9,7 +9,8 @@ export type { Preview1Network } from "./preview1-network-types.js";
 
 export interface Preview1NetworkOptions {
   readonly sockets: readonly Preview1SocketBinding[];
-  readonly connect?: NetConnect;
+  /** The launch's outbound authority, as `RuntimeNetwork.createHelper` takes it. */
+  readonly egress?: NetworkEgress;
   readonly owner?: RuntimeNetworkProcessOwner;
 }
 
@@ -41,7 +42,7 @@ export async function createPreview1Network(
 ): Promise<Preview1Network | undefined> {
   const sockets = snapshot(options.sockets);
   if (!sockets.length) return;
-  const connect = options.connect;
+  const egress = options.egress;
   const owner = options.owner;
   const network = await runtime.network();
   const ring = createRing();
@@ -58,7 +59,7 @@ export async function createPreview1Network(
   try {
     const helper = network.createHelper({
       ring,
-      connect,
+      egress,
       // Revocation only stops serving. The port's peer closes in dispose(), which the process
       // broker calls once the guest can no longer be entangling the port it was handed.
       owner: owner && {
