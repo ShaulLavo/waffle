@@ -76,10 +76,7 @@ async function assertProjectionParity(
 
 async function fileMutationParityProbes(workspace: ProbeWorkspace): Promise<void> {
   const { kernelSeed } = workspace;
-  await writeFile(
-    kernelSeed,
-    'export type { ProcessTable } from "../../proc/table.js";\n',
-  );
+  await writeFile(kernelSeed, 'export type { ProcessTable } from "../../proc/table.js";\n');
   await assertOwnersParity("same-path violation write", {}, 1, "imports proc/table.ts");
   await writeFile(kernelSeed, "export const clean = 1;\n");
   await assertOwnersParity("same-path overwrite to clean", {}, 0);

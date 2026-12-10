@@ -32,10 +32,7 @@ async function retiredImportProbes(workspace: ProbeWorkspace): Promise<void> {
     ownersCheck(retired),
     `${seed}:1 loads CreateProcessOptions from vfs/kernel/process-table.ts`,
   );
-  await writeFile(
-    kernelSeed,
-    'export const probe = () => import("../kernel/process-table.js");\n',
-  );
+  await writeFile(kernelSeed, 'export const probe = () => import("../kernel/process-table.js");\n');
   await ownersMustFail(
     "retired module through a literal dynamic import",
     ownersOptions(retired),
