@@ -10,11 +10,20 @@ moves FIFO ends across exec, spawn and fork.
 
 ## Dependency: export by slot
 
-The lane-teardown change (branch `feat/t1b-lane-teardown`) adds one export mechanism for every
-kernel-backed endpoint. Exec and spawn export such an end by its `(fd, incarnation)`, and kernel
-staging gives the child or the exec successor its own ring reference through the page map. Its
-first user is the relayed plain-pipe end. FIFO ends use that mechanism and add no export path of
-their own. This plan starts once it is on `main`.
+The export-by-slot slice that follows this PR gives every kernel-backed endpoint one way across
+exec and spawn. Exec and spawn export such an end by its `(fd, incarnation)`, and kernel staging
+gives the child or the exec successor its own ring reference through the page map. That slice also:
+
+- makes the kernel's descriptor-table clone refuse a pipe slot, so a child never inherits one by
+  copying the parent's table;
+- gives a cloned table no endpoint holds of its own: the child takes its references through
+  staging;
+- keys the endpoint relay by a description id the parent and the child share, not by the process
+  that installed the end;
+- makes an exec that rolls back forget the holds staging took for the successor.
+
+Its first user is the relayed plain-pipe end. FIFO ends use the same mechanism and add no export
+path of their own. This plan starts once that slice is on `main`.
 
 ## 1. A FIFO end crosses on the adopted slot path
 
