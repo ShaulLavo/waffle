@@ -3204,6 +3204,46 @@ test("Python's browser gates run in browser-webkit on every CPython build or net
   }
 });
 
+test("the Python browser filter selects every file the gates' scripts and pages import", () => {
+  // Each gate step runs a package script that is `bun <file>`; that file names the page it
+  // bundles with runBrowserPage. The filter selects the import closure of all of them.
+  const gate = browserWebkitSteps.find((step) =>
+    String(step.run ?? "").includes("--cwd packages/python test:browser"),
+  );
+  const packageScripts = record(
+    record(JSON.parse(readFileSync(join(repositoryRoot, "packages/python/package.json"), "utf8")))
+      .scripts,
+  );
+  const entries = Array.from(
+    String(gate?.run).matchAll(/bun run --cwd packages\/python (\S+)/g),
+    (match) => {
+      const script = String(packageScripts[match[1]!]).match(/^bun (test\/\S+\.ts)$/)?.[1];
+      if (!script) throw new Error(`${match[1]} runs no test file`);
+      return `packages/python/${script}`;
+    },
+  );
+  expect(entries).toEqual([
+    "packages/python/test/browser.ts",
+    "packages/python/test/network-browser.ts",
+  ]);
+  const pages = entries.flatMap((entry) =>
+    Array.from(
+      readFileSync(join(repositoryRoot, entry), "utf8").matchAll(
+        /runBrowserPage\(\s*\w+,\s*"([^"]+)"/g,
+      ),
+      (match) => `packages/python/test/${match[1]!}`,
+    ),
+  );
+  expect(pages).toEqual([
+    "packages/python/test/browser-main.ts",
+    "packages/python/test/network-browser-main.ts",
+  ]);
+  const closure = importClosure(entries.concat(pages));
+  expect(closure).toContain("packages/waffle/tests/dns-world.ts");
+  expect(closure).toContain("packages/waffle/testing/browser-session-bus.ts");
+  for (const path of closure) expect(selected("python_browser", path), path).toBe(true);
+});
+
 /** The path filters behind a selection output, following its `any` and `pick` derivation. */
 function filtersBehind(output: string): string[] {
   const script = String(select?.run);

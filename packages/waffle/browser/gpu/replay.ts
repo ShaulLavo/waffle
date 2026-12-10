@@ -38,6 +38,7 @@ import {
 } from "./protocol.js";
 import type { LogicalRecord } from "./transport.js";
 import { ServiceRun } from "../display/service-readers.js";
+import { EINVAL } from "../../core/control/errno.js";
 
 export interface SurfaceTarget {
   /** The trusted display implementation must reject ids outside this connection's grant. */
@@ -352,7 +353,7 @@ export class GpuReplay {
         this.completions.publish(
           name,
           token,
-          -28,
+          -EINVAL,
           name === "queue-work-result"
             ? { status, message }
             : { status, message, payload: null, length: 0 },
@@ -365,7 +366,7 @@ export class GpuReplay {
     this.completions.publish(
       "call-exception",
       typeof call.fields.token === "number" ? call.fields.token : 0,
-      -28,
+      -EINVAL,
       { opcode: call.layout.opcode, message },
     );
   }
@@ -837,7 +838,7 @@ export class GpuReplay {
   ): void {
     const message = errorMessage(error);
     this.handles.bind(result, kind, { kind: SlotKind.exception, message });
-    owner.publish(kind, token, -28, {
+    owner.publish(kind, token, -EINVAL, {
       status: cValue(
         `enum.request_${kind}_status`,
         unavailable && kind === "adapter" ? "unavailable" : "error",
@@ -859,7 +860,7 @@ export class GpuReplay {
       () => Promise.resolve(nativeCall(receiver, "popErrorScope", [])),
       (owner, error) => publishScope(owner, token, error),
       (owner, error) =>
-        owner.publish("error-scope", token, -28, {
+        owner.publish("error-scope", token, -EINVAL, {
           status: cValue("enum.pop_error_scope_status", "error"),
           type: cValue("enum.error_type", "unknown"),
           message: errorMessage(error),

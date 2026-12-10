@@ -1,5 +1,8 @@
 import {
   WASM_BLOCK_VOID,
+  WASM_F32_BYTES,
+  WASM_F64_BYTES,
+  WASM_V128_BYTES,
   WasmAtomic,
   WasmCatch,
   WasmOp,
@@ -40,8 +43,6 @@ class Cursor {
   }
 }
 
-const F32_BYTES = 4;
-const F64_BYTES = 8;
 const SINGLE_BYTE_BLOCK_TYPES = new Set<number>([
   WASM_BLOCK_VOID,
   WasmValType.I32,
@@ -89,7 +90,7 @@ function simd(cursor: Cursor): void {
   const sub = cursor.leb();
   if (sub <= WasmSimd.MemoryLast || sub === WasmSimd.LoadZero32 || sub === WasmSimd.LoadZero64)
     memarg(cursor);
-  else if (sub === WasmSimd.V128Const || sub === WasmSimd.Shuffle) cursor.skip(16);
+  else if (sub === WasmSimd.V128Const || sub === WasmSimd.Shuffle) cursor.skip(WASM_V128_BYTES);
   else if (sub >= WasmSimd.LaneFirst && sub <= WasmSimd.LaneLast) cursor.skip(1);
   else if (sub >= WasmSimd.LoadLaneFirst && sub <= WasmSimd.LoadLaneLast) {
     memarg(cursor);
@@ -128,7 +129,7 @@ function instruction(cursor: Cursor): boolean {
   else if (opcode === WasmOp.I32Const || opcode === WasmOp.I64Const || opcode === WasmOp.RefNull)
     cursor.leb();
   else if (opcode === WasmOp.F32Const || opcode === WasmOp.F64Const)
-    cursor.skip(opcode === WasmOp.F32Const ? F32_BYTES : F64_BYTES);
+    cursor.skip(opcode === WasmOp.F32Const ? WASM_F32_BYTES : WASM_F64_BYTES);
   else if (opcode === WasmOp.PrefixMisc) bulk(cursor);
   else if (opcode === WasmOp.PrefixSimd) simd(cursor);
   else if (opcode === WasmOp.PrefixAtomic) atomic(cursor);

@@ -68,6 +68,7 @@ import {
   useGlobalWorkerRestore,
 } from "./helpers/test-worker.js";
 import { countThenReactions } from "./fixtures/promise-reactions.js";
+import { publishHostSpawn } from "../proc/owner/host-spawn.js";
 
 useGlobalWorkerRestore(afterEach);
 
@@ -267,7 +268,7 @@ async function fixture(
   const spawnFromRoot = (spec: SpawnRequest) =>
     scope === "command"
       ? commandSpawn(broker, root, parent, spec)
-      : parent.spawnAsync(root.pid, spec);
+      : publishHostSpawn(parent, root.pid, spec);
   const supervisor = await broker.ready();
   const kernel = fake.kernel;
   const hooks = hookKernelRequests(kernel);

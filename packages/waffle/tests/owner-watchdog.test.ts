@@ -21,6 +21,7 @@ import { createOwnerCommits, type OwnerHarness } from "./owner-harness.js";
 import { readRecord } from "./owner-record.js";
 import { OWNER_PROGRESS, watchdogRunning, type OwnerWatchMessage } from "./owner-watch.js";
 import { SignalClaim } from "../proc/signals.js";
+import { publishHostSpawn } from "../proc/owner/host-spawn.ts";
 
 /**
  * The spawn hang cap these tests give the watchdog: short enough to keep them quick (it polls
@@ -376,8 +377,7 @@ test("the watchdog's fault reaches every guest of the harness, in every director
   const wake = new Int32Array(second.directory, 4, 1);
   const before = Atomics.load(wake, 0);
   let parkedSettled = false;
-  const waiting = parked
-    .spawnAsync(1, fixtureSpawnRequest())
+  const waiting = publishHostSpawn(parked, 1, fixtureSpawnRequest())
     .catch((error: ProcessError) => error.errno)
     .finally(() => {
       parkedSettled = true;
