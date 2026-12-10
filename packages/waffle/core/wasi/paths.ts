@@ -1,3 +1,4 @@
+import { ENXIO } from "../control/errno.js";
 import { type Descriptor } from "../descriptors.js";
 import { createNullDevice, createSyntheticFile } from "../devices.js";
 import { descriptorFlagError, FDFLAG_NONBLOCK } from "../fd-flags.js";
@@ -666,6 +667,8 @@ function openCooperativePath(
     if (result === undefined) return ENOTSUP;
     if (expectedAlias !== null) {
       if (result.kind !== "alias" || result.logical !== expectedAlias) return ENOTCAPABLE;
+      // The descriptor name is a symbolic link on Linux; see openVirtualAlias.
+      if (!follow) return unfollowedLinkError(oflags);
       state.memory.view().setUint32(out + 4, result.logical, true);
       state.memory.view().setUint32(out, 1, true);
       return SUCCESS;
@@ -754,6 +757,8 @@ function openVirtualAlias(
   // The name links to an open file, so as on Linux O_EXCL finds it there, and O_CREAT opens it
   // without creating anything. The reopen itself takes neither flag.
   if (oflags & O_CREAT && oflags & O_EXCL) return EEXIST;
+  // On Linux the name is a symbolic link, so an open that does not follow it finds the link.
+  if (!follow) return unfollowedLinkError(oflags);
   if (source.resource.kind === NodeKinds.DIRECTORY && refusesDirectory(oflags, write))
     return EISDIR;
   if (fdOut + 4 > state.memory.bytes().length) return EFAULT;
@@ -954,6 +959,14 @@ function refusesDirectory(oflags: number, write: boolean): boolean {
 }
 
 /** The error for opening what the lookup found (or did not find), if the open cannot proceed. */
+/**
+ * The error an open that does not follow a final symbolic link reports for it. Linux's `do_open`
+ * refuses `O_DIRECTORY` with ENOTDIR before `may_open` refuses everything else with ELOOP.
+ */
+function unfollowedLinkError(oflags: number): number {
+  return oflags & O_DIRECTORY ? ENOTDIR : ELOOP;
+}
+
 function refusedOpen(
   path: ResolvedPath,
   stat: FileStat | undefined,
@@ -964,8 +977,8 @@ function refusedOpen(
     return !(oflags & O_CREAT) || path.trailingSlash ? ENOENT : undefined;
   }
   if (stat.kind === NodeKinds.DIRECTORY && refusesDirectory(oflags, write)) return EISDIR;
-  if (stat.kind === NodeKinds.SYMLINK) return ELOOP;
-  if (stat.kind === NodeKinds.SOCKET) return 60;
+  if (stat.kind === NodeKinds.SYMLINK) return unfollowedLinkError(oflags);
+  if (stat.kind === NodeKinds.SOCKET) return ENXIO;
   return undefined;
 }
 

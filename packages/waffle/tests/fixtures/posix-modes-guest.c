@@ -53,6 +53,8 @@ static const char *error_name(int error) {
     return "ENOTDIR";
   case EISDIR:
     return "EISDIR";
+  case ELOOP:
+    return "ELOOP";
   case ERANGE:
     return "ERANGE";
   case EPERM:
@@ -623,6 +625,12 @@ static void open_slash_case(const char *dir) {
       {"rdwr-directory-dir", "dir", O_RDWR | O_DIRECTORY},
       {"wr-dirlink", "dirlink", O_WRONLY},
       {"rd-dir", "dir", O_RDONLY},
+      // O_NOFOLLOW finds a final link: O_DIRECTORY refuses it with ENOTDIR, anything else with
+      // ELOOP, and a trailing slash follows it.
+      {"nofollow-dirlink", "dirlink", O_RDONLY | O_NOFOLLOW},
+      {"nofollow-directory-dirlink", "dirlink", O_RDONLY | O_DIRECTORY | O_NOFOLLOW},
+      {"nofollow-directory-dangling", "dangling", O_RDONLY | O_DIRECTORY | O_NOFOLLOW},
+      {"nofollow-directory-dirlink-slash", "dirlink/", O_RDONLY | O_DIRECTORY | O_NOFOLLOW},
   };
   for (unsigned i = 0; i < sizeof directories / sizeof directories[0]; i++)
     open_line(directories[i].label, at(0, dir, directories[i].name), directories[i].flags);
@@ -695,6 +703,15 @@ static void open_devname_case(const char *dir) {
   open_line("creat-trunc-procfd2", "/proc/self/fd/2", O_CREAT | O_TRUNC | O_WRONLY);
   open_line("creat-excl-devstderr", "/dev/stderr", O_CREAT | O_EXCL | O_WRONLY);
   open_line("creat-devnull", "/dev/null", O_CREAT | O_TRUNC | O_WRONLY);
+  // The stdio and descriptor names are symbolic links, so O_NOFOLLOW finds the link: O_DIRECTORY
+  // refuses it with ENOTDIR, O_EXCL with EEXIST and anything else with ELOOP. /dev/null is a device.
+  open_line("nofollow-devstderr", "/dev/stderr", O_WRONLY | O_NOFOLLOW);
+  open_line("nofollow-devfd2", "/dev/fd/2", O_WRONLY | O_NOFOLLOW);
+  open_line("nofollow-procfd2", "/proc/self/fd/2", O_WRONLY | O_NOFOLLOW);
+  open_line("nofollow-creat-devstderr", "/dev/stderr", O_CREAT | O_TRUNC | O_WRONLY | O_NOFOLLOW);
+  open_line("nofollow-creat-excl-devfd2", "/dev/fd/2", O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW);
+  open_line("nofollow-directory-devfd2", "/dev/fd/2", O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+  open_line("nofollow-devnull", "/dev/null", O_WRONLY | O_NOFOLLOW);
   int held = open(at(0, dir, "file"), O_CREAT | O_EXCL | O_RDWR, 0644);
   if (held < 0) fail("create file");
   if (write(held, "hello", 5) != 5) fail("write file");
@@ -702,6 +719,7 @@ static void open_devname_case(const char *dir) {
   snprintf(alias, sizeof alias, "/dev/fd/%d", held);
   struct stat st;
   open_line("creat-devfd-file", alias, O_CREAT | O_WRONLY);
+  open_line("nofollow-trunc-devfd-file", alias, O_TRUNC | O_WRONLY | O_NOFOLLOW);
   if (fstat(held, &st) != 0) fail("fstat file");
   printf("creat-devfd-file-size %lld\n", (long long)st.st_size);
   open_line("creat-excl-devfd-file", alias, O_CREAT | O_EXCL | O_WRONLY);
@@ -715,6 +733,11 @@ static void open_devname_case(const char *dir) {
   if (held < 0) fail("open dir");
   snprintf(alias, sizeof alias, "/dev/fd/%d", held);
   open_line("creat-excl-devfd-dir", alias, O_CREAT | O_EXCL | O_WRONLY);
+  open_line("nofollow-directory-devfd-dir", alias, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+  // A trailing slash follows the final link even under O_NOFOLLOW.
+  strcat(alias, "/");
+  open_line("nofollow-slash-devfd-dir", alias, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+  alias[strlen(alias) - 1] = '\0';
   // O_CREAT with O_DIRECTORY is EINVAL before the lookup, on any name.
   open_line("creat-directory-devfd-dir", alias, O_CREAT | O_DIRECTORY);
   open_line("creat-excl-directory-devfd-dir", alias, O_CREAT | O_EXCL | O_DIRECTORY);
