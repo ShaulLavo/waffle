@@ -264,8 +264,11 @@ Each read captures the row, renders it and checks that the row did not change me
 did, the read renders once more from a fresh capture, so one read never mixes two states of the
 process.
 
-A spawn or exec records the program it asked for before the new pid becomes visible, so `/proc`
-never shows a process without a name:
+A spawned child's row goes live when the process owner commits the spawn, a moment before the
+page attaches the child and records the program it asked for. In that window the child shows its
+parent's `Name:`, ids, `cmdline` and `exe` with an empty `fd/`, as a Linux child shows its parent's
+image between `clone` and `execve`. A child whose parent is reaped first is not listed until the
+attach. A read never waits for the attach. Once recorded, the program shows this way:
 
 - `status` reports `Name:` as the requested executable's basename, cut at 15 bytes. Linux sets
   `comm` the same way, and a script keeps its own name. As on Linux, a newline in the name prints
