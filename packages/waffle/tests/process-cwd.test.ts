@@ -213,6 +213,7 @@ test("browser root adoption preserves explicit cwd across lazy activation", asyn
     table: f.supervisor.table,
     registry: new ExecutableRegistry(),
     filesystem: {
+      servePipeRings: () => Promise.resolve(),
       connect(): never {
         throw new Error("cwd must not connect to a filesystem");
       },

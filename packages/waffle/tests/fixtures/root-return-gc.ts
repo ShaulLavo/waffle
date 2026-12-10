@@ -20,6 +20,7 @@ function fixture() {
     table: new ProcessTable(identities),
     registry: new ExecutableRegistry(),
     filesystem: {
+      servePipeRings: () => Promise.resolve(),
       connect() {
         throw new Error("No filesystem connection is needed");
       },

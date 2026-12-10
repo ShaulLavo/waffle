@@ -16,6 +16,7 @@ import {
   declareSharedMemoryPlatform,
   SharedMemoryAdmissionError,
 } from "../index.js";
+import { unusedProcessFilesystem } from "./fixtures/unused-process-filesystem.js";
 
 useGlobalWorkerRestore(afterEach);
 
@@ -64,14 +65,7 @@ function boundedRootFixture() {
     identities,
     table: new ProcessTable(identities),
     registry: new ExecutableRegistry(),
-    filesystem: {
-      connect() {
-        throw new Error("unused");
-      },
-      revoke() {},
-      reap() {},
-      async quiesce() {},
-    },
+    filesystem: unusedProcessFilesystem(),
     launch() {
       throw new Error("unused");
     },

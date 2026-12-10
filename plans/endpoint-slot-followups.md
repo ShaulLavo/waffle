@@ -56,6 +56,8 @@ What remains:
   After that, only streams an embedder passes as a Worker's stdio (`WorkerExecutor.stdio`) and the
   default callback terminal without an output buffer stay `ENOTSUP`; the default launcher uses
   neither.
+- No launcher calls `installRelayedPipes` yet, since every process still runs one lane. The
+  thread launch calls it on each sibling lane's descriptor table with the process's wake word.
 - An exec successor's and a fork child's cloned pipe slots hold no ring: the successor and the
   child install no endpoint, so the kernel cannot relay those ends to their other lanes. The
   thread launch needs these to install, or the clone to carry, the ring.

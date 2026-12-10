@@ -104,10 +104,10 @@ export interface SpawnableHooks {
  * A test filesystem with the page-receipt half of owner spawn: `attachSpawned` mints the
  * child's identity from the root template, and `exitSpawned` records the pid.
  */
-export function spawnableFilesystem<T extends ProcessFilesystem>(
+export function spawnableFilesystem<T extends Omit<ProcessFilesystem, "servePipeRings">>(
   filesystem: T,
   hooks: SpawnableHooks = {},
-): T {
+): T & ProcessFilesystem {
   const exited = hooks.exited;
   const origConnect = filesystem.connect.bind(filesystem);
   const origReap = filesystem.reap.bind(filesystem);
@@ -120,6 +120,8 @@ export function spawnableFilesystem<T extends ProcessFilesystem>(
     hold.release();
   };
   return Object.assign(filesystem, {
+    // A fake page serves no pipes, so the kernel holds no lane's rings.
+    servePipeRings: () => Promise.resolve(),
     connect(identity: VfsIdentity, park?: { readonly sab: SharedArrayBuffer; release(): void }) {
       const staged = stagedParks.get(identity.laneId);
       const effective = park ?? staged;

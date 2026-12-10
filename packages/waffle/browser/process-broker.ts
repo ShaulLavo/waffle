@@ -237,7 +237,7 @@ export class BrowserProcessBroker {
     });
     // Before any process lane attaches: every pipe end a process installs hands its ring over.
     options.filesystem
-      .servePipeRings?.((id) => this.pipes.sharedHandle(id))
+      .servePipeRings((id) => this.pipes.sharedHandle(id))
       .catch((error: unknown) => this.report(error));
     void this.retirementGate.promise.catch(() => {});
     this.hostIdentity = snapshotHostIdentity(options.hostIdentity);

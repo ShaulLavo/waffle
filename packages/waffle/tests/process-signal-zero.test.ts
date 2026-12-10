@@ -421,6 +421,7 @@ test("browser process broker kill(pid, 0) checks existence without waking or sig
   const identities = new ProcessIdentityAllocator();
   const table = new ProcessTable(identities);
   const filesystem: ProcessFilesystem = {
+    servePipeRings: () => Promise.resolve(),
     connect() {
       throw new Error("unused");
     },

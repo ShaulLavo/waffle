@@ -164,7 +164,7 @@ export interface ProcessFilesystem {
    * lanes install: it relays them to lanes that cannot map them and releases them on the
    * process's last close of each end.
    */
-  servePipeRings?(resolve: (pipeId: string) => PipeSharedHandle | undefined): Promise<void>;
+  servePipeRings(resolve: (pipeId: string) => PipeSharedHandle | undefined): Promise<void>;
   sweep?(): void;
 }
 export interface ProcessController {

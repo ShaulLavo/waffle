@@ -807,6 +807,7 @@ test("browser global shutdown joins failed-launch controller stops and parent ha
     registry,
     onError() {},
     filesystem: {
+      servePipeRings: () => Promise.resolve(),
       connect(): never {
         throw new Error("unused");
       },
@@ -1342,6 +1343,7 @@ test("the default browser broker console report lists a failed physical stop cau
     table: new ProcessTable(identities),
     registry,
     filesystem: {
+      servePipeRings: () => Promise.resolve(),
       connect(): never {
         throw new Error("unused");
       },
