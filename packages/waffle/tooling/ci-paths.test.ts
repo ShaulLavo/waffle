@@ -2716,14 +2716,35 @@ test("the Core job runs the Node host conformance cases against its packed archi
     "independent-runtimes",
     "worker-release",
   ]);
-  const pack = coreSteps.findIndex((step) => step.run === "bun run pack");
+  // One archive path, produced by the pack step outside dist/ (later packs rebuild dist/), and
+  // read by both the upload and the conformance run. An unmatched glob fails the pack step.
+  const pack = coreSteps.findIndex((step) => step.id === "pack");
+  const packRun = String(coreSteps[pack]?.run ?? "");
+  expect(pack).toBeGreaterThanOrEqual(0);
+  expect(packRun).toContain("shopt -s failglob");
+  expect(packRun).toContain('archives=("$PWD"/packages/waffle/.build/pack/*.tgz)');
+  const packageScripts = record(
+    record(JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"))).scripts,
+  );
+  expect(String(packageScripts.pack)).toContain("--destination .build/pack");
+  const archive = "${{ steps.pack.outputs.archive }}";
+  const upload = coreSteps.findIndex(
+    (step) => isRecord(step.with) && String(step.with.name).startsWith("waffle-runtime-tarball-"),
+  );
+  expect(record(coreSteps[upload]?.with).path).toBe(archive);
   const node = coreSteps.findIndex((step) => step.uses === "./.github/actions/setup-tools");
+  const packCheck = coreSteps.findIndex((step) => step.run === "bun run pack:check");
   const conformance = coreSteps.findIndex((step) =>
-    String(step.run ?? "").includes("bun run --cwd packages/waffle test:node-host --archive"),
+    String(step.run ?? "").includes(
+      'bun run --cwd packages/waffle test:node-host --archive "$RUNTIME_ARCHIVE"',
+    ),
   );
   expect(node).toBeGreaterThanOrEqual(0);
   expect(record(coreSteps[node]?.with)["node-version"]).toBe("26.12.1");
-  expect(conformance).toBeGreaterThan(pack);
+  expect(upload).toBeGreaterThan(pack);
+  expect(packCheck).toBeGreaterThan(pack);
+  expect(conformance).toBeGreaterThan(packCheck);
+  expect(record(coreSteps[conformance]?.env).RUNTIME_ARCHIVE).toBe(archive);
   expect(coreSteps[conformance]?.if).toBe("needs.artifacts.outputs.node_host == 'true'");
   for (const path of [
     "packages/waffle/adapter/node-workers.ts",

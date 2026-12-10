@@ -1340,11 +1340,23 @@ jobs:
             )
           fi
           bun packages/waffle/tooling/test-stall/reporter.ts "${args[@]}" && bun run test:ci
-      - run: bun run pack
+      # The archive lives outside dist/: every later pack runs prepare, which rebuilds dist/.
+      - name: Pack the runtime archive
+        id: pack
+        run: |
+          rm -rf packages/waffle/.build/pack
+          bun run pack
+          shopt -s failglob
+          archives=("$PWD"/packages/waffle/.build/pack/*.tgz)
+          if [ "${#archives[@]}" -ne 1 ]; then
+            echo "::error::expected one runtime archive, found: ${archives[*]}"
+            exit 1
+          fi
+          echo "archive=${archives[0]}" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         with:
           name: waffle-runtime-tarball-${{ github.run_id }}-${{ github.run_attempt }}
-          path: packages/waffle/dist/*.tgz
+          path: ${{ steps.pack.outputs.archive }}
           if-no-files-found: error
           retention-days: 7
       - run: bun run pack:check
@@ -1354,9 +1366,10 @@ jobs:
         if: needs.artifacts.outputs.node_host == 'true'
         env:
           TMPDIR: ${{ runner.temp }}
+          RUNTIME_ARCHIVE: ${{ steps.pack.outputs.archive }}
         run: |
-          archives=("$PWD"/packages/waffle/dist/*.tgz)
-          bun run --cwd packages/waffle test:node-host --archive "${archives[0]}"
+          test -f "$RUNTIME_ARCHIVE" || { echo "::error::runtime archive missing: '$RUNTIME_ARCHIVE'"; exit 1; }
+          bun run --cwd packages/waffle test:node-host --archive "$RUNTIME_ARCHIVE"
       - run: test -z "$(git ls-files packages/waffle/dist)"
 
       - name: Require successful site checks

@@ -272,7 +272,7 @@
     "build:network": "bun tooling/build-network.ts",
     "size:network": "bun tooling/network-size.ts",
     "test:network:rust": "cargo test --release -p waffle-tcp --features module-tests --locked",
-    "pack": "bun tooling/check-package-metadata.ts && bun pm pack --destination dist",
+    "pack": "bun tooling/check-package-metadata.ts && bun pm pack --destination .build/pack",
     "pack:check": "bun tooling/tarball-smoke.ts",
     "check:gpu-stream": "bun tooling/gpu-stream.ts --check",
     "size:gpu": "bun tooling/gpu-size.ts",
