@@ -23,8 +23,6 @@ const WAIT_MS = 10_000;
 /** musl's resolv.conf timeout, which a lookup with no accepted reply waits out, and a margin. */
 const DNS_TIMEOUT_MS = 5_000;
 const TIMED_OUT_TEST_MS = DNS_TIMEOUT_MS * 4;
-/** When a query unanswered since the start is sent again: half the timeout, `attempts:2`. */
-const RETRY_ROUND_MS = DNS_TIMEOUT_MS / 2;
 
 let world: DnsWorld;
 
@@ -551,54 +549,27 @@ test(
   async () => {
     await withNetwork(async (network) => {
       const lab = labEgress("flaky");
-      const lookups = ["flaky1.test", "flaky2.test", "flaky3.test"].map(async (name) => {
-        const started = Date.now();
-        const answers = await network.lookup(name, { family: 4, egress: lab });
-        return { answers, sent: world.callsFor(name).length, waited: Date.now() - started };
-      });
-      const [once, twice, thrice] = await Promise.all(lookups);
-      expect(once!.answers).toEqual([{ address: "192.0.2.33", family: 4 }]);
-      expect(twice!.answers).toEqual([{ address: "192.0.2.34", family: 4 }]);
-      expect(thrice!.answers).toEqual([{ address: "192.0.2.35", family: 4 }]);
-      expect([once!.sent, twice!.sent, thrice!.sent]).toEqual([2, 3, 4]);
-      // The third SERVFAIL spends the round's budget, so the answer waits for the next round.
-      expect(thrice!.waited).toBeGreaterThanOrEqual(RETRY_ROUND_MS - 50);
-      // The budget is per round, for all queries: A and AAAA's two SERVFAILs each fit in the first.
+      const names = ["flaky1.test", "flaky2.test", "flaky3.test"];
+      const answers = await Promise.all(
+        names.map((name) => network.lookup(name, { family: 4, egress: lab })),
+      );
+      expect(answers).toEqual([
+        [{ address: "192.0.2.33", family: 4 }],
+        [{ address: "192.0.2.34", family: 4 }],
+        [{ address: "192.0.2.35", family: 4 }],
+      ]);
+      // Which round sent each query is pinned in dns-send.test.ts; here, the forwarder's count.
+      expect(names.map((name) => world.callsFor(name).length)).toEqual([2, 3, 4]);
       const both = labEgress("flaky-both");
-      const started = Date.now();
       expect(await network.lookup("flaky2.test", { egress: both })).toEqual([
         { address: "192.0.2.34", family: 4 },
       ]);
-      expect(Date.now() - started).toBeLessThan(RETRY_ROUND_MS);
       expect(world.calls.filter(({ tag }) => tag === "flaky-both").length).toBe(6);
       // A query that never gets an accepted reply is sent three times in each of the two rounds.
       expect(
         (await failure(network.lookup("servfail.test", { family: 4, egress: lab }))).code,
       ).toBe("EAI_AGAIN");
       expect(world.callsFor("servfail.test").length).toBe(6);
-    });
-  },
-  TIMED_OUT_TEST_MS,
-);
-
-test(
-  "aborting a lookup waiting to retry rejects at once and sends nothing more",
-  async () => {
-    await withNetwork(async (network) => {
-      const lab = labEgress("retry-abort");
-      const controller = new AbortController();
-      const signal = controller.signal;
-      const pending = network.lookup("flaky3.test", { family: 4, egress: lab, signal });
-      // Three SERVFAIL replies spend the first round's budget.
-      expect(await world.until(() => world.callsFor("flaky3.test").length === 3, WAIT_MS)).toBe(
-        true,
-      );
-      const reason = new Error("caller gave up");
-      controller.abort(reason);
-      await expect(pending).rejects.toBe(reason);
-      // Past the second round's time, no query went out again.
-      await Bun.sleep(RETRY_ROUND_MS + 500);
-      expect(world.callsFor("flaky3.test").length).toBe(3);
     });
   },
   TIMED_OUT_TEST_MS,

@@ -212,7 +212,10 @@ flags, egress record and `/etc/hosts` bytes. It ports musl 1.2.6 as the pinned w
   goes out at the start and again after `retry_interval` (2.5 s) while it has no accepted reply. A
   `SERVFAIL` reply is sent again at once while the round's `servfail_retry` budget (twice the
   number of queries, reset each round) lasts, and is dropped after that. A reply with any RCODE
-  but NOERROR or NXDOMAIN is dropped, and a query still without a reply after 5 s is `EAI_AGAIN`.
+  but NOERROR or NXDOMAIN is dropped. The deadline is `t0 + timeout` from the start, by the
+  monotonic clock, and is checked before every send and on every reply, so a page that resumes
+  after a stall sends no overdue retry and takes no late reply; a query still without a reply then
+  is `EAI_AGAIN`.
 - `src/network/dns_parse.c`: `parsedAnswers` in `browser/net/dns-message.ts`, including its name
   skip and its use of TYPE's low byte.
 - `src/network/inet_aton.c`, `inet_pton.c` and `inet_ntop.c`: `browser/net/inet-text.ts`, with

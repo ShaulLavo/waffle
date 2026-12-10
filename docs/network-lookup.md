@@ -40,7 +40,8 @@ The steps are musl 1.2.6's `__lookup_name`, the code behind guest `getaddrinfo`:
   under the synthetic `options timeout:5 attempts:2`. Both queries go out at once; a query with
   no accepted reply goes out again 2.5 s later; a `SERVFAIL` reply is sent again at once, up to
   twice per query in each of those two rounds; and a reply with any other code but `NOERROR` or
-  `NXDOMAIN` is dropped. A query with no accepted reply after 5 s fails the lookup with
+  `NXDOMAIN` is dropped. The 5 s run from the first send, by the monotonic clock: after them nothing
+  more is sent or accepted, even on a page whose thread was held, and a query with no accepted reply fails the lookup with
   `EAI_AGAIN`. Each send is one forwarder exchange, with its 2 s deadline, its 64-exchange budget
   and its check of the answer's ID and question. Answers are read AAAA first, at most 48 in all,
   so a name with 48 A records and one AAAA keeps the AAAA. The forwarder asks the `resolve` of
