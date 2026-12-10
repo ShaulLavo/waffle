@@ -21,6 +21,7 @@ mod emit;
 mod ir;
 pub mod liveness;
 mod module;
+mod outline;
 pub mod runtime;
 pub mod transform;
 
@@ -28,6 +29,6 @@ pub use analysis::{Analysis, AnalyzeError, AnalyzeOptions, ClosureRow, Leaf, Liv
 pub use module::MAX_INPUT_BYTES;
 pub use runtime::{Levers, MAX_RECORD_BYTES};
 pub use transform::{
-    OPTIMIZING_TIER_MAX_BODY_BYTES, SPLIT_COPIES_ABOVE, TransformError, TransformOptions,
-    TransformStats, Transformed, transform,
+    OPTIMIZING_TIER_MAX_BODY_BYTES, OUTLINE_ABOVE, SPLIT_COPIES_ABOVE, TransformError,
+    TransformOptions, TransformStats, Transformed, transform,
 };
