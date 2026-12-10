@@ -1,4 +1,5 @@
 import { NodeKinds } from "../../core/node-kinds.ts";
+import { SyntheticKind } from "../../core/synthetic-names.ts";
 import { objectFreeze } from "../intrinsics/core.ts";
 
 /**
@@ -10,12 +11,13 @@ export const ResourceKind = objectFreeze({
   SOCKET: NodeKinds.SOCKET,
   PIPE: NodeKinds.PIPE,
   TTY: "tty",
-  MACHINE_ID_FILE: "machine-id-file",
+  /** A synthetic `/etc` file (core/synthetic-files.ts). */
+  SYNTHETIC_FILE: SyntheticKind.SYNTHETIC_FILE,
   PLAIN: "plain",
   PLAIN_ATTACHED: "plain-attached",
   UNTRANSFERABLE: "untransferable",
   VFS_STAGED: "vfs-staged",
   NULL_DEVICE_STAGED: "null-device-staged",
-  MACHINE_ID_STAGED: "machine-id-staged",
+  SYNTHETIC_FILE_STAGED: "synthetic-file-staged",
   DROPPED: "dropped",
 });

@@ -21,6 +21,7 @@ import {
 } from "./lane-layout.js";
 import { NodeKinds } from "../../core/node-kinds.js";
 import { SyntheticKind } from "../../core/synthetic-names.js";
+import { syntheticFileCode, syntheticFileFromCode } from "../../core/synthetic-files.js";
 import { StageActionKind } from "../kernel/stage-action-kind.js";
 
 const utf8Encoder = new TextEncoder();
@@ -43,7 +44,7 @@ const StageReplyResourceTag = {
   DIRECTORY: 1,
   SOCKET: 2,
   NULL_DEVICE: 3,
-  MACHINE_ID: 4,
+  SYNTHETIC_FILE: 4,
   REOPEN_NON_VFS: 5,
 } as const;
 
@@ -620,11 +621,12 @@ function writeStageVfsEntry(cursor: BinaryCursor, entry: StageVfsEntry): void {
       cursor.writeU32(entry.virtualGroup);
       writeOptionalWasiRights(cursor, entry.wasiRightsBase, entry.wasiRightsInheriting);
       return;
-    case SyntheticKind.MACHINE_ID:
-      cursor.writeU8(StageReplyResourceTag.MACHINE_ID);
+    case SyntheticKind.SYNTHETIC_FILE:
+      cursor.writeU8(StageReplyResourceTag.SYNTHETIC_FILE);
       cursor.writeU64(entry.rights);
       cursor.writeU32(entry.fdflags);
       cursor.writeU32(entry.virtualGroup);
+      cursor.writeU8(syntheticFileCode(entry.file));
       writeOptionalWasiRights(cursor, entry.wasiRightsBase, entry.wasiRightsInheriting);
       return;
     case "reopen-non-vfs":
@@ -660,12 +662,17 @@ function readStageVfsEntry(cursor: BinaryCursor): StageVfsEntry {
         ...readOptionalWasiRights(cursor),
       };
     }
-    case StageReplyResourceTag.MACHINE_ID: {
+    case StageReplyResourceTag.SYNTHETIC_FILE: {
       const fdflags = cursor.readU32();
       const virtualGroup = cursor.readU32();
+      const code = cursor.readU8();
+      const file = syntheticFileFromCode(code);
+      if (file === undefined)
+        throw new VfsErrnoError(Errno.EINVAL, `Invalid STAGE_CONTEXT synthetic file ${code}`);
       return {
         fd,
-        resource: SyntheticKind.MACHINE_ID,
+        resource: SyntheticKind.SYNTHETIC_FILE,
+        file,
         rights,
         fdflags,
         virtualGroup,

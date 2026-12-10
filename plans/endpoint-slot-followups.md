@@ -1,15 +1,14 @@
 # Endpoint slot follow-ups
 
-Status: Approved, scheduled later.
+Status: Approved, scheduled later. Item 3 is required before threads run on their own lanes.
 
 Every pipe end, terminal endpoint, device and host stream a kernel-attached descriptor table binds
 now holds a kernel slot with its exact grant. A process makes one lane request per slot it creates
 or closes. `INSTALL_PIPE` installs both ends of a pipe in one request, and `CLOSE_MANY` closes a
 batch (exit, the exec sweep), so the remaining per-descriptor cost falls on single `dup`, `dup2`
-and `close` calls and on device opens. Guest descriptor numbers are the kernel's slot numbers, and a
-lane adopts a slot another lane of its process created on first use. Items 1 to 3 are follow-ups.
-The known bug section below is not: it must be fixed before a process runs two kernel-attached
-descriptor tables.
+and `close` calls and on device opens. Guest descriptor numbers are the kernel's slot numbers. A lane adopts a slot
+another lane of its process created on first use, and its exec or spawn exports every slot the
+process holds, adopting the ones it never used.
 
 ## 1. A move flag for `DUP2`
 
@@ -47,22 +46,21 @@ Sockets and files adopt fully: a socket serves I/O through the adopting lane's s
 file through its own kernel handle.
 
 Reaching such an endpoint needs a relay from the realm that holds it, which also replaces the
-legacy spawn route that still exports stream objects. `MACHINE_ID` and `HOST_STREAM` device slots
-take the same path.
+legacy spawn route that still exports stream objects. `SYNTHETIC_FILE` and `HOST_STREAM` device slots
+take the same path. Exec and spawn need it too: a lane exports every slot of its process, and the
+descriptor codec has no token for an unmappable stream, so an exec or spawn that carries one fails
+`ENOTSUP` until the relay exports it by slot.
+
+The thread launch waits for this item. A thread on its own lane adopts the main lane's stdio as
+unmappable streams, so until the relay lands, every exact spawn or exec from a non-main thread that
+carries a sibling's pipe, terminal or host stream fails `ENOTSUP`.
 
 Done when a lane in one Worker can read and write a pipe end, terminal or host stream whose stream
-another Worker holds, with a test that drives I/O both ways.
+another Worker holds, and exec or spawn from that lane carries it, with a test that drives I/O both
+ways.
 
-## Known bug: a lane's exec or spawn drops descriptors only a sibling lane used
+## 4. An interruptible attach wait
 
-`snapshotAll` and `inheritable` list the bindings a table holds, not every slot its process holds.
-A lane that never touched a sibling's descriptor leaves it out of an exec or spawn it starts: exact
-exec drops it, which POSIX does not allow, and exact spawn does not export it. No process runs two
-kernel-attached tables yet (the legacy threads route keeps one table in its service Worker), so
-nothing reaches this today. Threads on their own lanes do, so the thread launch must fix it.
-
-The fix lists the kernel's slots (`listEntries`, which already hides the runtime band) and adopts
-what the table misses before exporting.
-
-Fixed when a test passes in which lane A opens a descriptor lane B never touches, lane B then execs
-and spawns, and the exec image and the spawned child both hold the descriptor at its number.
+A lane whose attach the kernel has not yet acknowledged waits for the acknowledgement on its first
+slot read (`settleAttachSync`), and a signal cannot interrupt that wait. A thread lane attaches
+while its process runs, so the thread launch makes the wait interruptible as other lane waits are.

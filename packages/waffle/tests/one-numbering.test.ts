@@ -411,14 +411,19 @@ test("a kernel-backed process numbers descriptors below the kernel's limit, and 
   });
 });
 
-test("a preopen never sits above the number a staged clone leaves when its binding moves it", () => {
+/**
+ * A child whose staged spawn cloned the parent's fd 3 at the parent's number, with `/` preopened
+ * by the runtime above it, at fd 4 (`reservedFds` keeps further numbers out).
+ */
+function withStagedCloneAt3(
+  reservedFds: readonly number[],
+  run: (fs: VfsRuntimeClient, wasi: Wasi) => void,
+): void {
   const connection = connectTestVfsIdentity(createTestVfsIdentity());
   const fs = new VfsRuntimeClient(connection.client);
   let wasi: Wasi | undefined;
   try {
     fs.writeFile("/file", utf8.encode("staged"));
-    // A staged spawn cloned the parent's fd 3 into the child at the parent's number; the child's
-    // binding puts that description at its fd 1.
     const opened = fs.client.openSync(encodePathBytes("/file"), { access: OpenAccess.READ });
     expect(fs.client.dup2Sync(opened, 3)).toBe(3);
     fs.client.closeFdSync(opened);
@@ -427,11 +432,26 @@ test("a preopen never sits above the number a staged clone leaves when its bindi
       env: {},
       fs,
       preopens: { "/": "/" },
-      reservedFds: [1],
+      reservedFds: Array.from(reservedFds),
       stdout() {},
       stderr() {},
       sleep() {},
     });
+    expect(wasi.descriptors.get(4)?.preopen).toBe("/");
+    run(fs, wasi);
+  } finally {
+    try {
+      wasi?.descriptors.dispose();
+    } finally {
+      fs.dispose();
+      connection.dispose();
+    }
+  }
+}
+
+test("a preopen never sits above the number a staged clone leaves when its binding moves it", () => {
+  withStagedCloneAt3([1], (fs, wasi) => {
+    // The child's binding puts the clone's description at its fd 1.
     const transport = createWorkerProcessTransport();
     transport.resources.push({ kind: "filesystem", resource: NodeKinds.FILE, kernelFd: 3 });
     transport.bindings.push({
@@ -447,14 +467,31 @@ test("a preopen never sits above the number a staged clone leaves when its bindi
     while (wasi.descriptors.get(fd) && wasi.descriptors.get(fd)?.preopen === undefined) fd++;
     expect(wasi.descriptors.get(fd)?.preopen).toBe("/");
     expect(fs.client.readSlot(1)).toBeDefined();
-  } finally {
-    try {
-      wasi?.descriptors.dispose();
-    } finally {
-      fs.dispose();
-      connection.dispose();
-    }
-  }
+  });
+});
+
+test("a preopen whose move down to a free number is refused fails the binding install", () => {
+  withStagedCloneAt3([], (fs, wasi) => {
+    fs.client.closeFdSync(3);
+    const moves: (readonly [number, number])[] = [];
+    const control = fs.descriptorControl;
+    wasi.descriptors.attachKernelControl({
+      ...control,
+      placeHandle: (handle, target, options) => {
+        if (!options.move) return control.placeHandle(handle, target, options);
+        moves.push([control.inspectHandle(handle)!.kernelFd!, target]);
+        return -EBADF;
+      },
+    });
+    const install = () =>
+      installWorkerBindings(
+        createWorkerProcessTransport(),
+        wasi.descriptors,
+        createFilesystemDescriptorCodec(fs),
+      );
+    expect(install).toThrow("preopen 4 could not move to free descriptor 3");
+    expect(moves).toEqual([[4, 3]]);
+  });
 });
 
 test("no binding of any kind may target the executor's host-call number", () => {

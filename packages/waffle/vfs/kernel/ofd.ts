@@ -528,7 +528,7 @@ function requireEndpointId(endpointId: number): number {
 function requireDeviceKind(deviceKind: number): number {
   if (
     deviceKind !== DeviceEndpoint.NULL &&
-    deviceKind !== DeviceEndpoint.MACHINE_ID &&
+    deviceKind !== DeviceEndpoint.SYNTHETIC_FILE &&
     deviceKind !== DeviceEndpoint.HOST_STREAM
   ) {
     throw new VfsErrnoError(Errno.EINVAL, `Unknown device ${deviceKind}`);

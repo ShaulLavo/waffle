@@ -347,7 +347,8 @@ export function installWorkerBindings(
  * A staged spawn clones each kernel slot at the parent's number, and the bindings above move it to
  * its own number, freeing the parent's. libc discovers preopens upward from fd 3 and stops at the
  * first number that is not open, so each preopen the runtime placed, never one a binding installed,
- * moves down into the lowest free number below it.
+ * moves down into the lowest free number below it. The number was just read free, so a refused
+ * move is a broken invariant, never a guest error.
  */
 function settlePlacedPreopens(descriptors: DescriptorTable, installed: readonly number[]): void {
   const bound = new SetConstructor<number>(installed);
@@ -360,7 +361,8 @@ function settlePlacedPreopens(descriptors: DescriptorTable, installed: readonly 
   for (let index = 0; index < placed.length; index++) {
     const fd = placed[index]!;
     while (free < fd && descriptors.occupied(free)) free++;
-    if (free < fd && !descriptors.moveTo(fd, free)) return;
+    if (free < fd && !descriptors.moveTo(fd, free))
+      throw new Error(`preopen ${fd} could not move to free descriptor ${free}`);
     free++;
   }
 }

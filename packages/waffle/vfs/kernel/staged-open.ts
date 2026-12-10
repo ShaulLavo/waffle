@@ -33,6 +33,12 @@ import { socketKernelRightsToWasiMask, socketWasiRightsToKernelMask } from "./so
 import { NodeKinds } from "../../core/node-kinds.js";
 import { OpenAccess } from "../../core/open-access.js";
 import { SyntheticName, SyntheticKind, stdioFdForName } from "../../core/synthetic-names.js";
+import {
+  servedSyntheticFile,
+  SyntheticDirectory,
+  syntheticFileFromCode,
+  type SyntheticFileName,
+} from "../../core/synthetic-files.js";
 
 /** Marks a walk step that consumed its path part itself, so no further outcome applies. */
 const WalkStep = objectFreeze({ CONSUMED: "consumed" } as const);
@@ -40,7 +46,8 @@ const WalkStep = objectFreeze({ CONSUMED: "consumed" } as const);
 /** Bit flags describing a staged guest descriptor entry during `STAGE_CONTEXT`. */
 export const StageGuestFdFlag = objectFreeze({
   IS_VFS: 1 << 0,
-  IS_MACHINE_ID: 1 << 1,
+  /** A synthetic `/etc` file; `ref` is its table code (core/synthetic-files.ts). */
+  IS_SYNTHETIC_FILE: 1 << 1,
   IS_UNTRANSFERABLE: 1 << 2,
 } as const);
 
@@ -48,7 +55,10 @@ export const StageGuestFdFlag = objectFreeze({
 export interface StageGuestFdSpec {
   readonly guestFd: number;
   readonly flags: number;
-  /** Kernel fd when `IS_VFS` is set; original resource index otherwise. */
+  /**
+   * Kernel fd when `IS_VFS` is set, the table code when `IS_SYNTHETIC_FILE` is set, and the
+   * original resource index otherwise.
+   */
   readonly ref: number;
   readonly rightsBase: bigint;
   readonly rightsInheriting: bigint;
@@ -57,7 +67,7 @@ export interface StageGuestFdSpec {
 /** Temporary virtual OFD metadata stored per staged `CanonicalOfd.id` until reply collection. */
 export type StagedVirtualOfdMeta =
   | { readonly kind: "null-device"; readonly fdflags: number }
-  | { readonly kind: "machine-id"; readonly fdflags: number }
+  | { readonly kind: "synthetic-file"; readonly file: SyntheticFileName; readonly fdflags: number }
   | { readonly kind: "reopen-non-vfs"; readonly sourceIndex: number; readonly fdflags: number };
 
 export interface StagedOpenContext {
@@ -114,7 +124,11 @@ interface WalkNode {
 
 type WalkOutcome =
   | { readonly kind: "null-device"; readonly trailingSlash: boolean }
-  | { readonly kind: "machine-id"; readonly trailingSlash: boolean }
+  | {
+      readonly kind: "synthetic-file";
+      readonly file: SyntheticFileName;
+      readonly trailingSlash: boolean;
+    }
   | { readonly kind: "fd-alias"; readonly guestFd: number; readonly trailingSlash: boolean }
   | {
       readonly kind: "physical";
@@ -239,9 +253,7 @@ class StagedNamespaceWalker {
     this.reserved.dev = await resolvePhysicalReserved(this.host, caller, "/dev");
     this.reserved.devFd = await resolvePhysicalReserved(this.host, caller, "/dev/fd");
     this.reserved.procFd = await resolvePhysicalReserved(this.host, caller, "/proc/self/fd");
-    if (this.ctx.hasMachineId) {
-      this.reserved.etc = await resolvePhysicalReserved(this.host, caller, "/etc");
-    }
+    this.reserved.etc = await resolvePhysicalReserved(this.host, caller, SyntheticDirectory.PATH);
     return this.reserved;
   }
 
@@ -264,7 +276,7 @@ class StagedNamespaceWalker {
 
   private async isEtcDir(): Promise<boolean> {
     if (this.current.fromAlias) return false;
-    if (this.current.prefix === "/etc") return true;
+    if (this.current.prefix === SyntheticDirectory.PATH) return true;
     const reserved = await this.loadReserved();
     return sameDir(reserved.etc, this.current.mount, this.current.ino);
   }
@@ -280,7 +292,8 @@ class StagedNamespaceWalker {
 
   private async step(part: string): Promise<WalkOutcome | undefined> {
     this.checkCurrentSearch();
-    if (this.current.syntheticEtc && part !== "." && part !== SyntheticName.MACHINE_ID) {
+    const etcEntry = part === "." || servedSyntheticFile(part, this.ctx.hasMachineId) !== undefined;
+    if (this.current.syntheticEtc && !etcEntry) {
       throw new VfsErrnoError(Errno.ENOENT, "Path does not exist");
     }
     if (part === ".") return undefined;
@@ -491,16 +504,17 @@ class StagedNamespaceWalker {
     nextPrefix: string | undefined,
     part: string,
   ): Promise<WalkOutcome | undefined> {
-    if (this.ctx.hasMachineId && part === SyntheticName.MACHINE_ID && (await this.isEtcDir())) {
+    const file = servedSyntheticFile(part, this.ctx.hasMachineId);
+    if (file !== undefined && (await this.isEtcDir())) {
       if (!this.isFinal()) throw new VfsErrnoError(Errno.ENOTDIR, "Not a directory");
-      return { kind: SyntheticKind.MACHINE_ID, trailingSlash: this.hasTrailingSlash() };
+      return { kind: SyntheticKind.SYNTHETIC_FILE, file, trailingSlash: this.hasTrailingSlash() };
     }
     if (!this.isFinal() && this.isSyntheticDir(nextPrefix)) {
       this.parents.push(this.current);
       this.current = {
         prefix: nextPrefix,
         kind: "synthetic-dir",
-        ...(nextPrefix === "/etc" ? { syntheticEtc: true as const } : {}),
+        ...(nextPrefix === SyntheticDirectory.PATH ? { syntheticEtc: true as const } : {}),
       };
       return undefined;
     }
@@ -517,8 +531,7 @@ class StagedNamespaceWalker {
 
   private isSyntheticDir(prefix: string | undefined): boolean {
     if (prefix === undefined) return false;
-    if (VIRTUAL_DIRS.has(prefix)) return true;
-    return this.ctx.hasMachineId && prefix === "/etc";
+    return VIRTUAL_DIRS.has(prefix) || prefix === SyntheticDirectory.PATH;
   }
 
   private finish(originalPath: string): WalkOutcome {
@@ -575,24 +588,27 @@ function openNullDevice(
   });
 }
 
-function openMachineId(
+/** A synthetic `/etc` file is a read-only regular file. */
+function openSyntheticFile(
   ctx: StagedOpenContext,
   action: StagedOpenAction,
+  file: SyntheticFileName,
   trailingSlash: boolean,
 ): CanonicalOfd {
   if (action.options.directory || trailingSlash) {
-    throw new VfsErrnoError(Errno.ENOTDIR, "/etc/machine-id is not a directory");
+    throw new VfsErrnoError(Errno.ENOTDIR, `${action.path} is not a directory`);
   }
   if (action.options.create && action.options.exclusive) {
-    throw new VfsErrnoError(Errno.EEXIST, "/etc/machine-id already exists");
+    throw new VfsErrnoError(Errno.EEXIST, `${action.path} already exists`);
   }
   const wantsWrite =
     action.options.access === OpenAccess.WRITE || action.options.access === OpenAccess.READWRITE;
   if (action.options.truncate || wantsWrite) {
-    throw new VfsErrnoError(Errno.EACCES, "/etc/machine-id is read-only");
+    throw new VfsErrnoError(Errno.EACCES, `${action.path} is read-only`);
   }
   return makeVirtualOfd(ctx, action.path, action.nonBlock, {
-    kind: SyntheticKind.MACHINE_ID,
+    kind: SyntheticKind.SYNTHETIC_FILE,
+    file,
     fdflags: stagedOpenFdflags(action.options, action.nonBlock),
   });
 }
@@ -616,19 +632,25 @@ function intersectNonFileOrThrow(
   return rights;
 }
 
-function reopenMachineIdAlias(
+/** `/dev/fd/N` of a synthetic file opens it again read-only, as a path open would. */
+function rejectSyntheticWrite(action: StagedOpenAction): void {
+  const wantsWrite = (action.wasiRightsBase & RIGHT_FD_WRITE) !== 0n;
+  if (action.options.truncate || wantsWrite) {
+    throw new VfsErrnoError(Errno.EACCES, `${action.path} is read-only`);
+  }
+}
+
+function reopenSyntheticAlias(
   ctx: StagedOpenContext,
   spec: StageGuestFdSpec,
   action: StagedOpenAction,
+  file: SyntheticFileName,
   trailingSlash: boolean,
 ): StagedOpenResult {
-  const wantsWrite = (action.wasiRightsBase & RIGHT_FD_WRITE) !== 0n;
-  if (action.options.truncate || wantsWrite) {
-    throw new VfsErrnoError(Errno.EACCES, "/etc/machine-id is read-only");
-  }
+  rejectSyntheticWrite(action);
   const rights = intersectNonFileOrThrow(spec, action, RIGHT_FD_READ | RIGHT_FD_WRITE);
   return {
-    ofd: openMachineId(ctx, action, trailingSlash),
+    ofd: openSyntheticFile(ctx, action, file, trailingSlash),
     rights: action.rights,
     retain: false,
     wasiRightsBase: rights.base,
@@ -648,8 +670,8 @@ function reopenVirtualAlias(
   if (action.options.directory || trailingSlash) {
     throw new VfsErrnoError(Errno.ENOTDIR, "Descriptor is not a directory");
   }
-  if (meta.kind === SyntheticKind.MACHINE_ID) {
-    return reopenMachineIdAlias(ctx, spec, action, trailingSlash);
+  if (meta.kind === SyntheticKind.SYNTHETIC_FILE) {
+    return reopenSyntheticAlias(ctx, spec, action, meta.file, trailingSlash);
   }
   const rights = intersectNonFileOrThrow(spec, action, RIGHT_FD_READ | RIGHT_FD_WRITE);
   return {
@@ -670,8 +692,11 @@ function reopenNonVfsAlias(
   if (action.options.directory || trailingSlash) {
     throw new VfsErrnoError(Errno.ENOTDIR, `Descriptor ${spec.guestFd} is not a directory`);
   }
-  if ((spec.flags & StageGuestFdFlag.IS_MACHINE_ID) !== 0) {
-    return reopenMachineIdAlias(ctx, spec, action, trailingSlash);
+  // An inherited synthetic file opens again as a new description of the same table entry.
+  if ((spec.flags & StageGuestFdFlag.IS_SYNTHETIC_FILE) !== 0) {
+    const file = syntheticFileFromCode(spec.ref);
+    if (file === undefined) throw new VfsErrnoError(Errno.EINVAL, "unknown synthetic file code");
+    return reopenSyntheticAlias(ctx, spec, action, file, trailingSlash);
   }
   const rights = intersectNonFileOrThrow(spec, action, RIGHT_FD_READ | RIGHT_FD_WRITE);
   const ofd = makeVirtualOfd(ctx, action.path, action.nonBlock, {
@@ -792,7 +817,7 @@ async function reopenStagedFdAlias(
 /**
  * Resolve and open a staged `addopen` action through the ordinary guest open namespace
  * (`/dev/null`, `/dev/stdin`, `/dev/stdout`, `/dev/stderr`, `/dev/fd/N`, `/proc/self/fd/N`,
- * and virtual `/etc/machine-id`) against the staged descriptor table and root namespace.
+ * and the synthetic `/etc` files) against the staged descriptor table and root namespace.
  */
 export async function openInStagedNamespace(
   ctx: StagedOpenContext,
@@ -843,9 +868,9 @@ export async function openInStagedNamespace(
       wasiRightsInheriting: 0n,
     };
   }
-  if (outcome.kind === SyntheticKind.MACHINE_ID) {
+  if (outcome.kind === SyntheticKind.SYNTHETIC_FILE) {
     return {
-      ofd: openMachineId(ctx, action, outcome.trailingSlash),
+      ofd: openSyntheticFile(ctx, action, outcome.file, outcome.trailingSlash),
       rights: action.rights,
       retain: false,
       wasiRightsBase: action.wasiRightsBase & ~RIGHT_FD_WRITE,
@@ -907,7 +932,8 @@ export type StageVfsEntry =
     }
   | {
       readonly fd: number;
-      readonly resource: "machine-id";
+      readonly resource: "synthetic-file";
+      readonly file: SyntheticFileName;
       readonly rights: bigint;
       readonly fdflags: number;
       readonly virtualGroup: number;
@@ -985,10 +1011,11 @@ export async function collectStagedVfsEntries(
       });
       continue;
     }
-    if (meta.kind === SyntheticKind.MACHINE_ID) {
+    if (meta.kind === SyntheticKind.SYNTHETIC_FILE) {
       vfsEntries.push({
         fd: entry.fd,
-        resource: SyntheticKind.MACHINE_ID,
+        resource: SyntheticKind.SYNTHETIC_FILE,
+        file: meta.file,
         rights: entry.rights,
         fdflags: meta.fdflags,
         virtualGroup: groupFor(entry.ofd.id),

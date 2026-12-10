@@ -1,4 +1,3 @@
-import { validateMachineId } from "../../core/devices.js";
 import { FilesystemError, type FileHandle, type WatchBatch } from "../../core/filesystem.js";
 import { decodePathBytes } from "../../core/path-bytes.js";
 import { Errno, isVfsErrnoError } from "../errno.js";
@@ -109,17 +108,6 @@ export function resolveStorageKind(
     if (typeof indexedDB !== "undefined") return StorageBackend.INDEXEDDB;
   }
   return StorageBackend.MEMORY;
-}
-
-/** A memory root has no workspace identity to derive from: it gets one random id for its
- * lifetime, shared by every lane (docs/host-abi.md). */
-export function machineIdFor(
-  explicit: string | undefined,
-  storage: "opfs" | "indexeddb" | "memory",
-): string | undefined {
-  if (explicit !== undefined) return validateMachineId(explicit);
-  if (storage !== StorageBackend.MEMORY) return undefined;
-  return crypto.randomUUID().replaceAll("-", "");
 }
 
 function mapKind(kind: VfsPathStat["kind"]): PathStat["kind"] {

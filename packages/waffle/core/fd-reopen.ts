@@ -7,7 +7,7 @@ import {
   resolveNonFileAliasRights,
 } from "./rights.js";
 import type { Descriptor, DescriptorTable } from "./descriptors.js";
-import { createMachineIdFile } from "./devices.js";
+import { createSyntheticFile } from "./devices.js";
 import type {
   FileStat,
   FileSystem,
@@ -29,6 +29,12 @@ import {
 import { NodeKinds } from "./node-kinds.js";
 import { OpenAccess } from "./open-access.js";
 import { SyntheticName } from "./synthetic-names.js";
+import {
+  mentionsSyntheticFile,
+  servedSyntheticFile,
+  SyntheticDirectory,
+  type SyntheticFileName,
+} from "./synthetic-files.js";
 
 export function retainIntent(
   base: bigint,
@@ -53,7 +59,7 @@ export function retainIntent(
 export type DescriptorPath =
   | { source: number }
   | { device: "null" }
-  | { virtualFile: "machine-id" }
+  | { syntheticFile: SyntheticFileName }
   | { ttyDevice: TtyDeviceIdentity; readonly mode?: number }
   | { resolved: ResolvedPath };
 
@@ -103,11 +109,8 @@ export function reopenDescriptor(
       READ | WRITE,
     );
     if (typeof rights === "number") return rights;
-    return table.open(
-      createMachineIdFile(source.resource.virtualFile.machineId, fdflags),
-      rights.base,
-      rights.inheriting,
-    );
+    const { file, text } = source.resource.virtualFile;
+    return table.open(createSyntheticFile(file, text, fdflags), rights.base, rights.inheriting);
   }
   if (source.resource.kind !== NodeKinds.FILE) {
     if (oflags & 2 && source.resource.kind !== NodeKinds.DIRECTORY) return -54;
@@ -238,6 +241,8 @@ function devicePath(path: string): "null" | undefined {
 interface PathEntry {
   prefix: string | undefined;
   kind: FileStat["kind"] | "device" | "virtual-file" | "missing";
+  /** The synthetic `/etc` file a `virtual-file` entry is. */
+  file?: SyntheticFileName;
   handle?: number;
   source?: number;
   resolved?: ResolvedPath;
@@ -279,8 +284,10 @@ function lookupEntry(
   if (typeof path === "number") return path;
   if (path?.node !== undefined)
     return { prefix, handle: path.node, kind: fs.stat(path.node).kind, resolved: path };
-  if (hasMachineId && prefix === "/etc/machine-id") return { prefix, kind: "virtual-file" };
-  if (hasMachineId && prefix === "/etc")
+  const file =
+    parent.prefix === SyntheticDirectory.PATH ? servedSyntheticFile(name, hasMachineId) : undefined;
+  if (file !== undefined) return { prefix, kind: "virtual-file", file };
+  if (prefix === SyntheticDirectory.PATH)
     return { prefix, kind: NodeKinds.DIRECTORY, syntheticEtc: true };
   if (prefix !== undefined && virtualDirectories.includes(prefix))
     return { prefix, kind: "directory" };
@@ -337,19 +344,21 @@ function virtualShadow(fs: FileSystem, root: number, path: ResolvedPath): boolea
   return false;
 }
 
-function virtualMachineIdMatch(
+/** The synthetic file a lookup that found nothing names: a served table entry missing from the
+ * physical `/etc`, however the path reached that directory. */
+function syntheticFileMatch(
   fs: FileSystem,
   root: number,
   resolved: ResolvedPath,
   hasMachineId: boolean,
-): { virtualFile: "machine-id" } | number | undefined {
-  if (!hasMachineId || resolved.node !== undefined || resolved.name !== SyntheticName.MACHINE_ID)
-    return undefined;
-  if (resolved.parent === undefined) return undefined;
-  const etc = fs.resolve(root, "etc", true, true);
+): { syntheticFile: SyntheticFileName } | number | undefined {
+  if (resolved.node !== undefined || resolved.parent === undefined) return undefined;
+  const file = servedSyntheticFile(resolved.name, hasMachineId);
+  if (file === undefined) return undefined;
+  const etc = fs.resolve(root, SyntheticDirectory.NAME, true, true);
   if (typeof etc === "number" || etc.node === undefined) return undefined;
   if (!sameInode(fs, etc.node, resolved.parent)) return undefined;
-  return resolved.trailingSlash ? 54 : { virtualFile: SyntheticName.MACHINE_ID };
+  return resolved.trailingSlash ? 54 : { syntheticFile: file };
 }
 
 type FinalLinkPolicy = "follow" | "nofollow" | "exclusive-create";
@@ -371,8 +380,8 @@ function resolveOrdinaryPath(
   const resolved = fs.resolve(handle, path, finalLink === "follow", rooted);
   if (typeof resolved === "number") return resolved === 44 ? undefined : resolved;
   if (virtualShadow(fs, root(), resolved)) return undefined;
-  const virtualFile = virtualMachineIdMatch(fs, root(), resolved, hasMachineId);
-  if (virtualFile !== undefined) return virtualFile;
+  const syntheticFile = syntheticFileMatch(fs, root(), resolved, hasMachineId);
+  if (syntheticFile !== undefined) return syntheticFile;
   return { resolved };
 }
 
@@ -428,7 +437,8 @@ class AliasWalk {
     if (!part) return undefined;
     const error = searchEntry(this.fs, this.current);
     if (error) return error;
-    if (this.current.syntheticEtc && part !== "." && part !== SyntheticName.MACHINE_ID) return 44;
+    const etcEntry = part === "." || servedSyntheticFile(part, this.hasMachineId) !== undefined;
+    if (this.current.syntheticEtc && !etcEntry) return 44;
     this.dot = part === "." || part === "..";
     if (part === ".") return undefined;
     if (part === "..") return this.up();
@@ -534,7 +544,7 @@ class AliasWalk {
     if (trailing && current.kind !== NodeKinds.DIRECTORY) return 54;
     if (current.source !== undefined) return { source: current.source };
     if (current.kind === NodeKinds.DEVICE) return { device: SyntheticName.NULL };
-    if (current.kind === "virtual-file") return { virtualFile: SyntheticName.MACHINE_ID };
+    if (current.kind === "virtual-file" && current.file) return { syntheticFile: current.file };
     // A virtual directory with no physical one behind it: ordinary resolution answers.
     if (current.handle === undefined) return undefined;
     if (!this.dot && current.resolved)
@@ -576,10 +586,10 @@ export function resolveDescriptorPath(
   if (directory.resource.kind !== NodeKinds.DIRECTORY) return undefined;
   const handle = startHandle ?? directory.resource.handle;
   if (!rooted && directory.preopen !== "/" && !isRootHandle(fs, handle)) {
-    if (!hasMachineId || !path.includes(SyntheticName.MACHINE_ID)) return undefined;
+    if (!mentionsSyntheticFile(path)) return undefined;
     const resolved = fs.resolve(handle, path, finalLink === "follow", false);
     if (typeof resolved === "number") return undefined;
-    return virtualMachineIdMatch(fs, fs.preopen("/"), resolved, true);
+    return syntheticFileMatch(fs, fs.preopen("/"), resolved, hasMachineId);
   }
   let rootCache: number | undefined;
   const root = () => (rootCache ??= rooted ? rootHandle(table, fs, directory) : handle);
