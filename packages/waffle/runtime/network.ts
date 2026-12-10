@@ -1,6 +1,33 @@
 import type { RuntimeNetwork } from "../browser/net/runtime.js";
 import type { SharedFilesystem } from "../browser/shared-fs.js";
 import { bytes, type RuntimeReservations } from "../memory/reservations.js";
+import { SyntheticDirectory, SyntheticFile, syntheticFileText } from "../core/synthetic-files.js";
+import { Errno, isVfsErrnoError } from "../vfs/errno.js";
+
+/** The most of a physical `/etc/hosts` one lookup reads; a larger file fails it (`EAI_SYSTEM`). */
+const HOSTS_READ_LIMIT = 1 << 20;
+const HOSTS_PATH = `${SyntheticDirectory.PATH}/${SyntheticFile.HOSTS}`;
+
+/**
+ * The runtime root's `/etc/hosts` as a guest open reads it: a physical entry wins as a whole, and
+ * one musl cannot read (a directory, a dangling link, `/etc` not a directory, no permission) has
+ * no lines. Otherwise the synthetic file.
+ */
+async function rootHosts(filesystem: SharedFilesystem, signal: AbortSignal): Promise<Uint8Array> {
+  try {
+    const file = await filesystem.readFile(HOSTS_PATH, { maxBytes: HOSTS_READ_LIMIT, signal });
+    if (file !== undefined) return file;
+    if (await filesystem.stat(HOSTS_PATH, { follow: false })) return new Uint8Array();
+  } catch (error) {
+    const unreadable =
+      isVfsErrnoError(error) && (error.errno === Errno.ENOTDIR || error.errno === Errno.EACCES);
+    if (!unreadable) throw error;
+    return new Uint8Array();
+  }
+  return new TextEncoder().encode(
+    syntheticFileText(SyntheticFile.HOSTS, filesystem.machineId) ?? "",
+  );
+}
 
 type RuntimeNetworkOwner = Awaited<
   ReturnType<(typeof import("../browser/net/runtime.js"))["createRuntimeNetwork"]>
@@ -55,6 +82,7 @@ export function createNetworkSlot({
                       length: bytes(length),
                     }),
                   releasePinTable: (buffer) => reservations.release("control", buffer),
+                  readHosts: (signal) => rootHosts(filesystem, signal),
                 },
               ),
         )

@@ -1,13 +1,14 @@
-import { createRuntime } from "../../runtime.js";
+import { createRuntime, type WorkerSource } from "../../runtime.js";
 import { PG, PG_GATED, PG_SCENARIOS } from "./process-groups-paths.js";
 
 export type ProcessGroupGuests = Record<string, Uint8Array<ArrayBuffer>>;
 
 export interface ProcessGroupRunOptions {
   readonly guests: ProcessGroupGuests;
-  readonly fsWorker: string | URL;
-  readonly processOwnerWorker?: string | URL;
-  readonly preview1Worker: string;
+  readonly fsWorker: WorkerSource;
+  readonly processOwnerWorker?: WorkerSource;
+  readonly notificationWorker?: WorkerSource;
+  readonly preview1Worker: WorkerSource;
 }
 
 export type ProcessGroupReports = Record<string, readonly number[]>;
@@ -21,6 +22,7 @@ async function runScenario(path: string, options: ProcessGroupRunOptions): Promi
     workers: {
       fs: options.fsWorker,
       ...(options.processOwnerWorker ? { processOwner: options.processOwnerWorker } : {}),
+      ...(options.notificationWorker ? { notification: options.notificationWorker } : {}),
     },
     filesystem: { storage: "memory" },
   });

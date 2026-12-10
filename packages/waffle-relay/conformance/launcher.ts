@@ -1,5 +1,5 @@
 // Launches a relay server for one row and owns its process, scratch files and teardown.
-import { refuseLate, Tracked, type Owner } from "./support/ownership.ts";
+import { refuseLate, Tracked, waitFor, type Owner } from "./support/ownership.ts";
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -69,6 +69,8 @@ const STOP_MS = 25_000;
 const KILL_MS = 5_000;
 /** How long a server's output may take to drain after it exited. */
 const DRAIN_MS = 5_000;
+/** How much of a server's stderr a hang report quotes. */
+const STDERR_TAIL = 400;
 
 export interface RunningServer {
   readonly kind: "native";
@@ -277,38 +279,42 @@ function attach(
       if (!response.ok) throw new Error(`diagnostics ${response.status}`);
       return (await response.json()) as Diagnostics;
     },
-    async until(
+    until(
       predicate: (value: Diagnostics) => boolean,
       ms = 5000,
       label = "diagnostics condition",
     ) {
-      const end = performance.now() + ms;
-      let last: Diagnostics | undefined;
-      for (;;) {
-        last = await server.diagnostics();
-        if (predicate(last)) return last;
-        if (performance.now() > end)
-          throw new Error(`${label} not reached in ${ms} ms: ${JSON.stringify(last)}`);
-        await Bun.sleep(5);
-      }
+      return waitFor(`server.until: ${label}`, async () => {
+        const end = performance.now() + ms;
+        let last: Diagnostics | undefined;
+        for (;;) {
+          last = await server.diagnostics();
+          if (predicate(last)) return last;
+          if (performance.now() > end)
+            throw new Error(`${label} not reached in ${ms} ms: ${JSON.stringify(last)}`);
+          await Bun.sleep(5);
+        }
+      });
     },
-    async untilLog(
+    untilLog(
       predicate: (value: readonly LogEvent[]) => boolean,
       ms = 5000,
       label = "log condition",
     ) {
-      const end = performance.now() + ms;
-      while (!predicate(logs)) {
-        if (performance.now() > end)
-          throw new Error(`${label} not reached in ${ms} ms: ${JSON.stringify(logs)}`);
-        await Bun.sleep(5);
-      }
+      return waitFor(`server.untilLog: ${label}`, async () => {
+        const end = performance.now() + ms;
+        while (!predicate(logs)) {
+          if (performance.now() > end)
+            throw new Error(`${label} not reached in ${ms} ms: ${JSON.stringify(logs)}`);
+          await Bun.sleep(5);
+        }
+      });
     },
     signal(name: NodeJS.Signals) {
       deliver(name);
     },
     stop(signal: NodeJS.Signals = "SIGTERM", expected: ExitStatus = cleanExit(signal)) {
-      stopped ??= (async () => {
+      stopped ??= waitFor(`server.stop: ${signal}`, async () => {
         clearTimeout(timer);
         running.delete(server);
         // Cleanup runs however the stop ended, and its own failure is reported with the stop's.
@@ -331,7 +337,7 @@ function attach(
             : new AggregateError(failures, "server stop failed");
         if (server.ready) await portsReleased(server.ready);
         return status;
-      })();
+      }, output);
       return stopped;
     },
   };
@@ -377,8 +383,13 @@ function attach(
       );
     return status;
   }
+  /** The tail of the process's stderr, for a hang report while it starts or stops. */
+  function output(): string {
+    const tail = err.trim().slice(-STDERR_TAIL);
+    return tail ? `stderr: ${JSON.stringify(tail)}` : "no stderr";
+  }
   running.add(server);
-  return readyLine.promise.then(
+  const started = readyLine.promise.then(
     (ready) => {
       clearTimeout(timer);
       server.ready = ready;
@@ -391,6 +402,7 @@ function attach(
       throw error;
     },
   );
+  return waitFor("launch", () => started, output);
 }
 
 /** Proves the server's TCP and UDP ports are free again by binding them. */

@@ -559,7 +559,14 @@ fn serves_health_and_diagnostics_then_stops_on_sigterm() {
     until(|| diagnostics(diagnostics_port)["activeLeases"] == 0);
     assert_eq!(
         diagnostics(diagnostics_port),
-        json!({ "ready": true, "activeStreams": 0, "activeSessions": 0, "activeLeases": 0, "flows": [] })
+        json!({
+            "ready": true, "activeStreams": 0, "activeSessions": 0, "activeLeases": 0, "flows": [],
+            "udp": {
+                "associations": 0, "sent": 0, "sentBytes": 0, "received": 0, "receivedBytes": 0,
+                "denied": 0, "rateLimited": 0, "leaseOverflow": 0, "expired": 0, "sendFailed": 0,
+                "unleased": 0, "toClientDropped": 0
+            }
+        })
     );
 
     running.signal(libc::SIGTERM);

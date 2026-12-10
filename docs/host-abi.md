@@ -2409,8 +2409,10 @@ The namespace reserves UDP and TCP port 53 when the network starts, so `bind` to
 loopback address, wildcard or family returns `EADDRINUSE`. A kernel DNS forwarder serves
 `127.0.0.1:53` (not `::1`), like Docker's embedded DNS or systemd-resolved's stub listener. It is
 not a listener: it never appears in listener snapshots or previews. It starts serving when the
-runtime serves its first socket lane; before that, a datagram to it is dropped and a connection
-to it closed.
+runtime serves its first socket lane or a page-side [name lookup](network-lookup.md) first needs
+DNS; before that, a datagram to it is dropped and a connection to it closed. Page-side lookups
+(`RuntimeNetwork.lookup`, `NetHost.lookupStart`) send their queries through the same exchanges,
+under the egress record their caller or helper holds.
 
 - **Queries.** It serves queries with `QR` clear, opcode `QUERY`, one question and class `IN`.
   Another opcode, another class or an `OPT` question gets `NOTIMP`; an unreadable question, two

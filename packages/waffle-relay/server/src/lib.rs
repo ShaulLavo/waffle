@@ -22,5 +22,6 @@ pub mod resolver;
 pub mod server;
 pub mod stream;
 pub mod token;
+pub mod udp;
 pub mod websocket;
 pub mod webtransport;

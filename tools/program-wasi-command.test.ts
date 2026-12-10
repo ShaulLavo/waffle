@@ -4,11 +4,12 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { test } from "node:test";
 import { wasiBuildConfiguration, wasiSysrootCommand } from "./program-build-tools.ts";
-import { commandProcessImports, ENOSYS } from "./program-wasi-command.ts";
+import { commandProcessImports, ENOSYS, stockRuntimeNet } from "./program-wasi-command.ts";
 
 const repoRoot = resolve(import.meta.dirname, "..");
 const recipe = { root: repoRoot, waffle: resolve(repoRoot, "packages/waffle") };
 const RUNTIME_PROC = "runtime_proc";
+const RUNTIME_NET = "runtime_net";
 // libc.a's alarm, setitimer and timer_* import these; no host timer can deliver their signal.
 const TIMER_IMPORTS = [
   "itimer_get",
@@ -58,6 +59,42 @@ test("the command harness answers every runtime_proc import libc.a and waffle-co
       const stub = Reflect.get(answered, name) as () => number;
       assert.equal(stub(), -ENOSYS, `${name} must report ENOSYS so libc never thinks a timer is armed`);
     }
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+test("the command harness answers every runtime_net import of waffle-sockets.o with ENOSYS", () => {
+  const [command, args] = wasiSysrootCommand(recipe);
+  execFileSync(command, args, { cwd: repoRoot, stdio: "inherit" });
+  const config = wasiBuildConfiguration(recipe, { commandCwd: true, sockets: true });
+  const scratch = mkdtempSync(resolve(repoRoot, ".build/wasi-command-net-imports-"));
+  try {
+    const main = resolve(scratch, "main.c");
+    const output = resolve(scratch, "net.wasm");
+    writeFileSync(main, "int main(void) { return 0; }\n");
+    // Without --gc-sections the whole object stays, with every import it can link.
+    execFileSync(config.linker, [
+      `--target=${config.target}`,
+      `--sysroot=${config.sysroot}`,
+      "-Wl,--no-gc-sections",
+      main,
+      config.commandCwdObject,
+      config.socketsObject,
+      "-o",
+      output,
+    ]);
+    const imports = WebAssembly.Module.imports(new WebAssembly.Module(readFileSync(output)))
+      .filter((entry) => entry.module === RUNTIME_NET)
+      .map((entry) => entry.name);
+    assert.ok(imports.length > 0, "expected waffle-sockets.o to link runtime_net imports");
+    assert.deepEqual(
+      imports.filter((name) => !Object.hasOwn(stockRuntimeNet, name)),
+      [],
+      "runtime_net imports a command can link but the harness does not answer",
+    );
+    // runtime_net reports a positive WASI errno, unlike runtime_proc's negative one.
+    for (const name of imports) assert.equal(Reflect.get(stockRuntimeNet, name)(), ENOSYS, name);
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }

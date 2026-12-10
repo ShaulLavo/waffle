@@ -176,6 +176,7 @@ impl Record {
             duration_ms: self.started.elapsed().as_millis() as u64,
             reason,
             reset_code,
+            udp: None,
         }
     }
 

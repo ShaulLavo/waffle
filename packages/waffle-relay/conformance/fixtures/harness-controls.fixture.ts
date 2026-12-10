@@ -183,3 +183,16 @@ if (control === "stalled-timeout") {
     marker("started");
   });
 }
+
+if (control === "named-wait")
+  // Past its 500 ms cap inside a harness wait: the FATAL line names the wait it was blocked on.
+  row(
+    "control.named-wait",
+    "waits for a connection that never comes",
+    async (context) => {
+      context.carrier("websocket");
+      const destination = await target(sink);
+      await destination.waitAccepted(1, 60_000);
+    },
+    500,
+  );

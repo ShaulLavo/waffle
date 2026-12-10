@@ -127,6 +127,66 @@ function bindHost(domain: number, address: string): Host | undefined {
   return host;
 }
 
+/** What decides a socket's routes: its domain, `IPV6_V6ONLY` and the address it is bound to. */
+interface RouteContext {
+  readonly domain: number;
+  readonly v6only: boolean;
+  readonly bound: string | undefined;
+}
+
+/** Where a socket sends to `addr`, or the errno a send or `connect` fails with. */
+function routeFrom(socket: RouteContext, addr: KernelSocketAddr): DatagramDestination | number {
+  if (addr.domain !== socket.domain) return EAFNOSUPPORT;
+  if (addr.domain === NET_DOMAIN_UNIX) return EAFNOSUPPORT;
+  if (!Number.isInteger(addr.port) || addr.port < 1 || addr.port > 65535) return EINVAL;
+  const v6 = addr.domain === NET_DOMAIN_INET6;
+  if (v6 && socket.v6only && isIpv4MappedAddress(addr.address)) return ENETUNREACH;
+  const host = tcpAddress(addr.address);
+  if (!host) return externalRoute(addr);
+  const traffic = host.address === "::" || host.address === "::1" ? IpFamily.V6 : IpFamily.V4;
+  if (v6 && traffic === IpFamily.V4 && socket.bound === "::1") return EADDRNOTAVAIL;
+  const loopback = traffic === IpFamily.V6 ? "::1" : "127.0.0.1";
+  const address = v6 && traffic === IpFamily.V4 ? MAPPED_LOOPBACK : loopback;
+  const family = v6 ? IpFamily.V6 : IpFamily.V4;
+  return { port: addr.port, traffic, peer: { address, family, port: addr.port } };
+}
+
+/** `connect` refuses an external peer without the caller's datagram egress. */
+function unreachable(route: DatagramDestination, egress: NetworkEgress | undefined): boolean {
+  return route.external !== undefined && !egress?.datagram;
+}
+
+/**
+ * The local address a socket of `domain` reports once connected along `route`. On loopback the
+ * source address is the destination address; egress has no interface address, so an external peer
+ * leaves the wildcard.
+ */
+function connectedSource(domain: number, route: DatagramDestination): Host {
+  return route.external ? wildcard(domain) : route.peer;
+}
+
+/**
+ * The address `getsockname` reports after a new UDP socket of `family` connects to `address`,
+ * as bytes, or undefined when that `connect` fails. Name lookup orders its answers by it, as
+ * musl's `getaddrinfo` does with a real socket.
+ */
+export function newSocketSource(
+  family: IpFamily,
+  address: string,
+  egress: NetworkEgress | undefined,
+): Uint8Array | undefined {
+  const v4 = family === IpFamily.V4;
+  const domain = v4 ? NET_DOMAIN_INET4 : NET_DOMAIN_INET6;
+  const addr: KernelSocketAddr = v4
+    ? { domain: NET_DOMAIN_INET4, address, port: PORT_MAX }
+    : { domain: NET_DOMAIN_INET6, address, port: PORT_MAX, scopeId: 0 };
+  // A new socket is unbound, with `IPV6_V6ONLY` off.
+  const route = routeFrom({ domain, v6only: false, bound: undefined }, addr);
+  if (typeof route === "number" || unreachable(route, egress)) return undefined;
+  const local = connectedSource(domain, route).address;
+  return v4 ? parseIpv4Bytes(local) : parseIpv6Bytes(local);
+}
+
 /** What a datagram socket needs from its descriptor: options, shutdown, the pending error and
  * the state and addresses `getsockname`/`getpeername` report. */
 export interface DatagramHost {
@@ -250,20 +310,8 @@ export class DatagramSocket implements DatagramReceiver, EgressLinkHost {
   }
 
   private route(addr: KernelSocketAddr): DatagramDestination | number {
-    if (addr.domain !== this.endpoint.domain) return EAFNOSUPPORT;
-    if (addr.domain === NET_DOMAIN_UNIX) return EAFNOSUPPORT;
-    if (!Number.isInteger(addr.port) || addr.port < 1 || addr.port > 65535) return EINVAL;
-    const v6 = addr.domain === NET_DOMAIN_INET6;
-    if (v6 && this.endpoint.v6only && isIpv4MappedAddress(addr.address)) return ENETUNREACH;
-    const host = tcpAddress(addr.address);
-    if (!host) return externalRoute(addr);
-    const traffic = host.address === "::" || host.address === "::1" ? IpFamily.V6 : IpFamily.V4;
-    if (v6 && traffic === IpFamily.V4 && this.binding?.local.address === "::1")
-      return EADDRNOTAVAIL;
-    const loopback = traffic === IpFamily.V6 ? "::1" : "127.0.0.1";
-    const address = v6 && traffic === IpFamily.V4 ? MAPPED_LOOPBACK : loopback;
-    const family = v6 ? IpFamily.V6 : IpFamily.V4;
-    return { port: addr.port, traffic, peer: { address, family, port: addr.port } };
+    const { domain, v6only } = this.endpoint;
+    return routeFrom({ domain, v6only, bound: this.binding?.local.address }, addr);
   }
 
   /**
@@ -273,14 +321,14 @@ export class DatagramSocket implements DatagramReceiver, EgressLinkHost {
   connect(addr: KernelSocketAddr, egress: NetworkEgress | undefined): number {
     const route = this.route(addr);
     if (typeof route === "number") return route;
-    if (route.external && !egress?.datagram) return ENETUNREACH;
+    if (unreachable(route, egress)) return ENETUNREACH;
     const bound = this.autobind();
     if (bound !== 0) return bound;
     this.connected = route;
-    // On loopback the source address is the destination address; egress has no interface
-    // address, so an external peer leaves the wildcard.
-    const source = route.external ? wildcard(this.endpoint.domain) : route.peer;
-    const local = { ...source, port: this.binding!.local.port };
+    const local = {
+      ...connectedSource(this.endpoint.domain, route),
+      port: this.binding!.local.port,
+    };
     this.endpoint.publishAddresses(
       SocketState.Connected,
       kernelAddress(this.endpoint.domain, local),

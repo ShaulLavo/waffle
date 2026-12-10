@@ -4,7 +4,10 @@
 //! - [`Leases`] bound work an unauthenticated peer can create. A lease is taken before the first
 //!   allocation for that work (an accepted connection) and released by dropping it.
 //! - [`Admissions`] bound admitted streams: a global count, a per-subject count, a per-subject
-//!   fixed one-minute attempt window, and a bounded subject table.
+//!   fixed one-minute attempt window, and a bounded subject table. A UDP association is one admitted
+//!   stream; each new destination it admits is one more attempt ([`Admissions::attempt`]), and its
+//!   datagrams share the subject's fixed one-second datagram and byte windows
+//!   ([`Admissions::datagram`]).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -14,6 +17,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use crate::policy::Limits;
 
 const MINUTE_MS: u64 = 60_000;
+const SECOND_MS: u64 = 1000;
 
 /// An admission limit was reached (`limit`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,6 +28,33 @@ struct Subject {
     active: u32,
     attempts: u32,
     start: u64,
+    /// Datagrams and their payload bytes sent in the one-second window from `second`.
+    datagrams: u32,
+    bytes: u64,
+    second: u64,
+}
+
+impl Subject {
+    fn new(now_ms: u64) -> Subject {
+        Subject {
+            active: 0,
+            attempts: 0,
+            start: now_ms,
+            datagrams: 0,
+            bytes: 0,
+            second: now_ms,
+        }
+    }
+
+    /// Counts one attempt in the current minute; whether it stays within `per_minute`.
+    fn count_attempt(&mut self, now_ms: u64, per_minute: u32) -> bool {
+        if now_ms.saturating_sub(self.start) >= MINUTE_MS {
+            self.attempts = 0;
+            self.start = now_ms;
+        }
+        self.attempts += 1;
+        self.attempts <= per_minute
+    }
 }
 
 #[derive(Debug, Default)]
@@ -39,6 +70,8 @@ pub struct Admissions {
     per_subject: u32,
     attempts_per_minute: u32,
     max_subjects: usize,
+    datagrams_per_second: u32,
+    bytes_per_second: u64,
 }
 
 /// One admitted stream in the global count. Dropping it releases the slot exactly once.
@@ -68,6 +101,8 @@ impl Admissions {
             per_subject: limits.max_connections_per_subject,
             attempts_per_minute: limits.attempts_per_minute,
             max_subjects: limits.max_subjects as usize,
+            datagrams_per_second: limits.udp_datagrams_per_second,
+            bytes_per_second: limits.udp_bytes_per_second.into(),
         }
     }
 
@@ -87,23 +122,9 @@ impl Admissions {
     /// minute, as it did in the TypeScript server.
     pub fn subject(&self, key: &str, now_ms: u64) -> Result<SubjectAdmission, LimitReached> {
         let mut state = lock(&self.state);
-        state.subjects.retain(|_, subject| {
-            subject.active > 0 || now_ms.saturating_sub(subject.start) < MINUTE_MS
-        });
-        if !state.subjects.contains_key(key) && state.subjects.len() >= self.max_subjects {
-            return Err(LimitReached);
-        }
-        let subject = state.subjects.entry(key.to_owned()).or_insert(Subject {
-            active: 0,
-            attempts: 0,
-            start: now_ms,
-        });
-        if now_ms.saturating_sub(subject.start) >= MINUTE_MS {
-            subject.attempts = 0;
-            subject.start = now_ms;
-        }
-        subject.attempts += 1;
-        if subject.attempts > self.attempts_per_minute || subject.active >= self.per_subject {
+        let subject = self.entry(&mut state, key, now_ms)?;
+        let within = subject.count_attempt(now_ms, self.attempts_per_minute);
+        if !within || subject.active >= self.per_subject {
             return Err(LimitReached);
         }
         subject.active += 1;
@@ -111,6 +132,57 @@ impl Admissions {
             state: self.state.clone(),
             key: key.to_owned(),
         })
+    }
+
+    /// Counts one attempt for `key` without a concurrency slot: a UDP association's admission of a
+    /// new destination, admitted or denied. The caller holds the subject's [`SubjectAdmission`].
+    pub fn attempt(&self, key: &str, now_ms: u64) -> Result<(), LimitReached> {
+        let mut state = lock(&self.state);
+        let subject = held(&mut state, key)?;
+        match subject.count_attempt(now_ms, self.attempts_per_minute) {
+            true => Ok(()),
+            false => Err(LimitReached),
+        }
+    }
+
+    /// Counts one outbound datagram of `bytes` payload bytes for `key` in its fixed one-second
+    /// window. Over either per-second limit the datagram is dropped and not counted. The caller
+    /// holds the subject's [`SubjectAdmission`].
+    pub fn datagram(&self, key: &str, bytes: usize, now_ms: u64) -> Result<(), LimitReached> {
+        let mut state = lock(&self.state);
+        let subject = held(&mut state, key)?;
+        if now_ms.saturating_sub(subject.second) >= SECOND_MS {
+            subject.datagrams = 0;
+            subject.bytes = 0;
+            subject.second = now_ms;
+        }
+        let bytes = subject.bytes + bytes as u64;
+        if subject.datagrams >= self.datagrams_per_second || bytes > self.bytes_per_second {
+            return Err(LimitReached);
+        }
+        subject.datagrams += 1;
+        subject.bytes = bytes;
+        Ok(())
+    }
+
+    /// The subject's entry, after removing inactive subjects whose minute has ended. A new subject
+    /// is refused while the table is full.
+    fn entry<'a>(
+        &self,
+        state: &'a mut State,
+        key: &str,
+        now_ms: u64,
+    ) -> Result<&'a mut Subject, LimitReached> {
+        state.subjects.retain(|_, subject| {
+            subject.active > 0 || now_ms.saturating_sub(subject.start) < MINUTE_MS
+        });
+        if !state.subjects.contains_key(key) && state.subjects.len() >= self.max_subjects {
+            return Err(LimitReached);
+        }
+        Ok(state
+            .subjects
+            .entry(key.to_owned())
+            .or_insert_with(|| Subject::new(now_ms)))
     }
 
     pub fn counts(&self) -> AdmissionCounts {
@@ -135,6 +207,12 @@ impl Drop for SubjectAdmission {
             subject.active -= 1;
         }
     }
+}
+
+/// The entry of a subject whose slot the caller holds: one lookup, no pruning. An active subject
+/// is never pruned, so a missing one means no slot is held, and the caller is refused.
+fn held<'a>(state: &'a mut State, key: &str) -> Result<&'a mut Subject, LimitReached> {
+    state.subjects.get_mut(key).ok_or(LimitReached)
 }
 
 /// Admission state stays consistent even if a holder panicked: every critical section is a
@@ -258,6 +336,54 @@ mod tests {
             assert!(admissions.subject("s", 1_000).is_err());
             drop(admissions.subject("s", 60_000).unwrap());
         }
+    }
+
+    #[test]
+    fn attempts_share_the_subject_minute() {
+        let admissions = admissions(64, 16, 3, 8);
+        let held = admissions.subject("a", 0).unwrap();
+        // The open was one attempt; two more fit, the fourth is refused until the minute ends.
+        assert_eq!(admissions.attempt("a", 1), Ok(()));
+        assert_eq!(admissions.attempt("a", 2), Ok(()));
+        assert_eq!(admissions.attempt("a", 3), Err(LimitReached));
+        // A refused attempt still counts, and refuses a concurrent open too.
+        assert_eq!(admissions.subject("a", 4).unwrap_err(), LimitReached);
+        assert_eq!(admissions.attempt("a", 60_000), Ok(()));
+        drop(held);
+    }
+
+    #[test]
+    fn datagrams_share_per_second_windows() {
+        let admissions = Admissions::new(&Limits {
+            udp_datagrams_per_second: 2,
+            udp_bytes_per_second: 100,
+            ..Limits::default()
+        });
+        let _held = admissions.subject("a", 0).unwrap();
+        assert_eq!(admissions.datagram("a", 60, 0), Ok(()));
+        // 60 + 50 bytes is over the byte window; the refused datagram is not counted.
+        assert_eq!(admissions.datagram("a", 50, 1), Err(LimitReached));
+        assert_eq!(admissions.datagram("a", 0, 2), Ok(()));
+        // An empty datagram is still a datagram.
+        assert_eq!(admissions.datagram("a", 0, 3), Err(LimitReached));
+        assert_eq!(admissions.datagram("a", 100, 1000), Ok(()));
+    }
+
+    #[test]
+    fn datagrams_and_attempts_look_up_only_a_held_subject() {
+        let admissions = admissions(64, 16, 30, 8);
+        // `b` is inactive and its minute has ended: a path that inserts would prune it.
+        drop(admissions.subject("b", 0).unwrap());
+        let _held = admissions.subject("a", 60_000).unwrap();
+        assert_eq!(admissions.counts().subjects, 1);
+        drop(admissions.subject("b", 60_000).unwrap());
+        assert_eq!(admissions.datagram("a", 1, 200_000), Ok(()));
+        assert_eq!(admissions.attempt("a", 200_000), Ok(()));
+        assert_eq!(admissions.counts().subjects, 2);
+        // Without a held slot there is nothing to count against.
+        assert_eq!(admissions.datagram("c", 1, 200_000), Err(LimitReached));
+        assert_eq!(admissions.attempt("c", 200_000), Err(LimitReached));
+        assert_eq!(admissions.counts().subjects, 2);
     }
 
     #[test]

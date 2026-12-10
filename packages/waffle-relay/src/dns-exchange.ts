@@ -30,11 +30,13 @@ export interface DnsExchange {
 
 /** Sends one query and returns the relay's rebuilt reply. The token travels only in a header. */
 export async function exchangeDns(exchange: DnsExchange): Promise<Uint8Array> {
-  const { query, signal } = exchange;
+  // Called unbound: a browser's own fetch throws "Illegal invocation" when called as a method of
+  // any object but the window.
+  const { query, signal, fetch } = exchange;
   if (query.byteLength < DNS_HEADER_BYTES || query.byteLength > MAX_QUERY_BYTES)
     throw new RelayConnectError("ECONNRESET");
   const response = await cancellable(
-    exchange.fetch(`${exchange.endpoint}v1/dns`, {
+    fetch(`${exchange.endpoint}v1/dns`, {
       method: "POST",
       headers: { authorization: `Bearer ${exchange.token}`, "content-type": DNS_MESSAGE },
       // A copy: the caller may reuse its buffer, and fetch refuses shared memory.

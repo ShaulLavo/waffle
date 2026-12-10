@@ -1,13 +1,14 @@
-import { createRuntime, type Runtime } from "../../runtime.js";
+import { createRuntime, type Runtime, type WorkerSource } from "../../runtime.js";
 import { TTY, TTY_SCENARIOS } from "./tty-paths.js";
 
 export type TtyGuests = Record<string, Uint8Array<ArrayBuffer>>;
 
 export interface TtyRunOptions {
   readonly guests: TtyGuests;
-  readonly fsWorker: string | URL;
-  readonly processOwnerWorker?: string | URL;
-  readonly preview1Worker: string;
+  readonly fsWorker: WorkerSource;
+  readonly processOwnerWorker?: WorkerSource;
+  readonly notificationWorker?: WorkerSource;
+  readonly preview1Worker: WorkerSource;
 }
 
 export type TtyReports = Record<string, readonly number[]>;
@@ -20,6 +21,7 @@ async function createTtyRuntime(options: TtyRunOptions): Promise<Runtime> {
     workers: {
       fs: options.fsWorker,
       ...(options.processOwnerWorker ? { processOwner: options.processOwnerWorker } : {}),
+      ...(options.notificationWorker ? { notification: options.notificationWorker } : {}),
     },
     filesystem: { storage: "memory" },
   });

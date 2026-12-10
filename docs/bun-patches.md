@@ -36,6 +36,7 @@ Licensing model: the Waffle runtime is MIT. Program packages carry their own lic
 | `ShaulLavo/wasi-libc` (`waffle` branch, `fork-profile`; pinned by `packages/waffle/scripts/wasi-libc.json`) | Adaptation | Adapts wasi-libc `libc-bottom-half/{CMakeLists.txt,cloudlibc/src/libc/stdlib/_Exit.c}` and vendored musl `libc-top-half/musl/include/unistd.h` at revision `2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13` (wasi-sdk 34.0), extends original Waffle `sources/waffle-process.c` (`execve`, child-mode `kill`), and adds original Waffle units `headers/private/wasi/waffle_fork.h` and `sources/waffle-fork.c` (`waffle-fork.o`). Provides the opt-in `-D_WAFFLE_FORK_PROFILE` `fork()` macro and Phase 1 child-mode landing over `runtime_proc.{fork_begin,fork_exit,fork_restore}` without adding imports to non-fork builds. See [Opt-in fork profile in shared libc](#opt-in-fork-profile-in-shared-libc). |
 | `ShaulLavo/wasi-libc` (`waffle` branch, `sockets`; pinned by `packages/waffle/scripts/wasi-libc.json`) | Adaptation | Adapts wasi-libc `libc-bottom-half/{CMakeLists.txt,headers/public/{__header_sys_socket.h,__struct_sockaddr_storage.h,__struct_sockaddr_un.h},cloudlibc/src/libc/sys/socket/{getsockopt,recv,send,shutdown}.c,sources/accept-wasip1.c}` and vendored musl `libc-top-half/musl/include/sys/socket.h` at revision `2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13` (wasi-sdk 34.0), and adds original Waffle units `sources/__waffle_sockets_default.c` and `sources/waffle-sockets.c` (`waffle-sockets.o`, compiled with `-ffunction-sections`). Exposes POSIX socket declarations, 108-byte `sockaddr_un.sun_path`, 128-byte `sockaddr_storage`, and opt-in `runtime_net.*` wrappers while stock links keep weak defaults and zero `runtime_net` imports. See [POSIX sockets in shared libc](#posix-sockets-in-shared-libc). |
 | `ShaulLavo/wasi-libc` (`waffle` branch, `posix-net-timers`; pinned by `packages/waffle/scripts/wasi-libc.json`) | Adaptation | Adapts wasi-libc `libc-bottom-half/{CMakeLists.txt,cloudlibc/src/libc/{time/clock_nanosleep.c,unistd/sleep.c}}` and vendored musl `libc-top-half/{CMakeLists.txt,musl/include/{netdb.h,signal.h,sys/time.h,time.h,unistd.h}}` at revision `2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13` (wasi-sdk 34.0), builds unmodified musl `src/network/{gai_strerror,hstrerror}.c`, and adds original Waffle units `sources/waffle-timers.c` and `sources/waffle_netdb_stubs.c` (plus `SI_TIMER` metadata in `waffle-signal.c` and weak `__waffle_clock_nanosleep_hook` in `waffle-process.c`). Exposes `<netdb.h>`, `EAI_SYSTEM`/`NO_RECOVERY` resolver stubs, real `alarm`/`getitimer`/`setitimer`/`timer_*` over `runtime_proc`, and opt-in interruptible `clock_nanosleep`/`nanosleep`/`sleep`/`usleep` while stock WASI links keep zero `runtime_proc` imports. See [POSIX resolver and timer stubs in shared libc](#posix-resolver-and-timer-stubs-in-shared-libc). |
+| `ShaulLavo/wasi-libc` (`waffle` branch, `waffle-v0.4.5`: UDP sockets and the musl resolver in `waffle-sockets.o`; pinned by `packages/waffle/scripts/wasi-libc.json`) | Adaptation | Adapts musl 1.2.6 `libc-top-half/musl/src/network/{freeaddrinfo,getnameinfo,lookup_ipliteral,lookup_name,res_msend}.c`, `musl/include/netdb.h`, `musl/src/include/errno.h`, wasi-libc `libc-bottom-half/headers/public/__header_sys_socket.h` and both `CMakeLists.txt` at revision `2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13`, compiles 29 unmodified-or-ported musl resolver sources into a relocatable `waffle-sockets.o`, and adds original `sources/waffle_h_errno.c` and `musl/src/include/netdb.h`. CPython (`packages/python`) is the first program package that links it. See [UDP sockets and the musl resolver in waffle-sockets.o](#udp-sockets-and-the-musl-resolver-in-waffle-socketso). |
 | `tools/wasi-command-startup-inventory.ts`                                                                                                                | Original adapter      | Waffle build-route and linked-admission inventory and source/binary verifier for shared Preview 1 command-cwd startup. No upstream code copied. See [WASI Preview 1 command cwd startup](#wasi-preview-1-command-cwd-startup).                                                                                                                                                                                                                                                                                                                                                    |
 | `network/src/{lib,queue,native}.rs`, `network/tests/`                                                                                                    | Adaptation            | bun-wasm PR116 `crates/bunwasm-host/src/net/{tcp,mod}.rs` at `4a734933901f5ff4c403925d1589afc2a4ce2e71`; retain dual-stack bind, fallback, byte queue, graceful output drain, FIN completion and input discard; replace native threads with bounded progress turns and interruptible Unix wait-many.                                                                                                                                                                                                                                                                              |
 | `network/src/{abi,module,virtual_net}.rs`, `browser/net/module.ts`                                                                                       | Original adapter      | Waffle binary ABI, virtual-only namespace, explicit loader and per-runtime module ownership. No Bun API facade copied.                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
@@ -84,6 +85,7 @@ Licensing model: the Waffle runtime is MIT. Program packages carry their own lic
 | `tools/ci-release-download.ts`, `tools/ci-bootstrap-tools.ts`, CI download actions                                                                       | Adapted code          | bun-wasm at `1bf9291451587b9b36786513dba817e855d470cb` and `b753bcd1fa4aff3089c304286c248a3da8a6e1e6`. Node-compatible API downloads and tool bootstrap, adapted to Waffle paths and inventory-based cache saving. See [CI release downloads](#ci-release-downloads).                                                                                                                                                                                                                                                                                                             |
 | `tools/ci-release-cache.ts`, Wasmtime action, CI coverage tests                                                                                          | Original adapter      | Waffle-owned complete-asset inventory, pinned Wasmtime setup, and CI download guards. No external implementation copied. See [CI release downloads](#ci-release-downloads).                                                                                                                                                                                                                                                                                                                                                                                                       |
 | `.internal/wit-surface/microsoft-browser-init.patch`                                                                                                     | Adaptation            | Microsoft vscode-wasm `wasm-component-model/src/browser/ril.ts` at `7585d3902cad4948f2f8852006d3714b2a9afb1f`, MIT. Defer the connection imports until their factories are called so the browser entry can initialize. See [WIT surface experiment](#wit-surface-experiment).                                                                                                                                                                                                                                                                                                     |
+| `browser/net/lookup/name-lookup.ts`, `browser/net/lookup/address-order.ts`, `browser/net/lookup/inet-text.ts`, `browser/net/lookup/dns-send.ts`, `parsedAnswers` in `browser/net/dns-message.ts` | Adaptation | Ports of musl 1.2.6 `src/network/lookup_name.c` (`__lookup_name`, `name_from_hosts`, `name_from_dns`, `dns_parse_callback` and the destination sort), `res_msend.c` (the retry loop of `__res_msend_rc`), `lookup_ipliteral.c`, `dns_parse.c`, `inet_aton.c`, `inet_pton.c` and `inet_ntop.c`, as vendored by wasi-libc at `2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13` (MIT) with the `ShaulLavo/wasi-libc` `waffle-v0.4.5` change to `lookup_ipliteral.c`, rewritten in TypeScript over the kernel forwarder. See [Runtime name lookup](#runtime-name-lookup). |
 
 ## FreeBSD grep
 
@@ -190,6 +192,50 @@ helper thread. New synchronous control replies and read-credit notifications
 reuse the existing request transport and ring. Socket ownership follows helper
 lifetimes, with no global registry, Bun ABI code or copied upstream implementation.
 See [network.md](network.md) for the consumer launcher contract and browser tests.
+
+## Runtime name lookup
+
+`browser/net/lookup/name-lookup.ts` gives `RuntimeNetwork.lookup` and `NetHost.lookupStart` the result a
+guest's `getaddrinfo` gets: the same addresses, scope IDs, order and error for the same name,
+flags, egress record and `/etc/hosts` bytes. It ports musl 1.2.6 as the pinned wasi-libc builds it
+(upstream `2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13`, fork tag `waffle-v0.4.5`):
+
+- `src/network/lookup_name.c`: the backend order (literal, `/etc/hosts`, DNS); `name_from_hosts`
+  with its `fgets` into a 512-byte line, the `#` cut, the `strstr` match that needs whitespace on
+  both sides of the name (lines 64-69) and the 48-address cap; `name_from_dns` with A asked before
+  AAAA, its RCODE checks, the replies read last first and `dns_parse_callback`'s cap and length
+  checks; `AI_V4MAPPED`/`AI_ALL`; and the destination sort (`defpolicy`, `scopeof`, `prefixmatch`,
+  the `DAS_*` key). `browser/net/lookup/address-order.ts` holds the sort.
+- `src/network/lookup_ipliteral.c` with the fork's change: a scope must be decimal digits up to
+  `UINT_MAX`, since WASI has no interface names.
+- `src/network/res_msend.c`, lines 179-271: `browser/net/lookup/dns-send.ts` sends the queries and retries
+  them as `__res_msend_rc` does with the synthetic `options timeout:5 attempts:2`. Every query
+  goes out at the start and again after `retry_interval` (2.5 s) while it has no accepted reply. A
+  `SERVFAIL` reply is sent again at once while the round's `servfail_retry` budget (twice the
+  number of queries, reset each round) lasts, and is dropped after that. A reply with any RCODE
+  but NOERROR or NXDOMAIN is dropped. The deadline is `t0 + timeout` from the start, by the
+  monotonic clock, and is checked before every send and on every reply, so a page that resumes
+  after a stall sends no overdue retry and takes no late reply; a query still without a reply then
+  is `EAI_AGAIN`.
+- `src/network/dns_parse.c`: `parsedAnswers` in `browser/net/dns-message.ts`, including its name
+  skip and its use of TYPE's low byte.
+- `src/network/inet_aton.c`, `inet_pton.c` and `inet_ntop.c`: `browser/net/lookup/inet-text.ts`, with
+  `strtoul` saturating at wasm32's `ULONG_MAX`.
+
+No source is copied. Local changes and reasons:
+
+- DNS goes through the kernel forwarder's in-process `query`, not a UDP socket. The forwarder hands
+  the caller the whole answer, as a guest's TCP retry gets it, so `__res_msend_rc`'s TCP path has
+  no counterpart, and the port parses the first 4800 bytes as musl does.
+- The returned promise belongs to one settle gate (`browser/net/lookup/lookup-gate.ts`): aborting the
+  caller's signal, or the start of runtime disposal, rejects it at once with the abort reason or
+  the disposal error and cancels the hosts read, retry timers and exchanges underneath, whose later
+  results are ignored. A guest has no counterpart.
+- The sort asks the kernel's datagram routing (`newSocketSource` in `browser/net/datagram.ts`) what
+  a new UDP socket's `connect` and `getsockname` would give, instead of opening one.
+- `/etc/resolv.conf` is not read: the synthetic file names only the forwarder and sets no `search`
+  or `ndots`. A physical `/etc/resolv.conf` changes what guests do but not runtime lookups.
+- A physical `/etc/hosts` over 1 MiB fails the lookup with `EAI_SYSTEM`; musl scans any size.
 
 ## Program dependency license texts
 
@@ -1085,6 +1131,28 @@ Original Waffle additions:
 - `libc-bottom-half/sources/waffle-timers.c`: implements `alarm`, `getitimer`, `setitimer`, `timer_create`, `timer_settime`, `timer_gettime`, `timer_getoverrun`, and `timer_delete` over `runtime_proc.{itimer_get,itimer_set,timer_create,timer_settime,timer_gettime,timer_getoverrun,timer_delete}` (`-ffunction-sections` so unused timer calls emit zero imports).
 - `libc-bottom-half/sources/waffle-signal.c` and `sources/waffle-process.c`: populate `si_timerid`/`si_overrun`/`si_value.sival_int` on `SI_TIMER (-2)` and define `__waffle_clock_nanosleep_hook` over `runtime_proc.clock_nanosleep`.
 - `libc-bottom-half/sources/waffle_netdb_stubs.c`: defines `_Thread_local int h_errno`, returns `EAI_SYSTEM` with `ENOSYS` from `getaddrinfo`/`getnameinfo`, makes `freeaddrinfo` a no-op, sets `h_errno = NO_RECOVERY` and returns `NULL` from `gethostbyname`/`gethostbyaddr`, and returns `NULL` from `getservbyname`/`getservbyport`. Zero host imports are added.
+## UDP sockets and the musl resolver in waffle-sockets.o
+
+`ShaulLavo/wasi-libc` tag `waffle-v0.4.5` (`waffle` branch, fork pull requests 7 and 8, pinned by `packages/waffle/scripts/wasi-libc.json`) builds on `sockets` and `posix-net-timers` against [`WebAssembly/wasi-libc`](https://github.com/WebAssembly/wasi-libc/tree/2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13) at revision `2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13`, which vendors musl 1.2.6 (Apache-2.0 with LLVM Exception / MIT; musl MIT). Programs get it only by linking `waffle-sockets.o`; CPython does, through `packages/python/scripts/build-python.ts`.
+
+Adapted upstream files:
+
+- `libc-bottom-half/headers/public/__header_sys_socket.h`: `MSG_TRUNC` becomes `0x20`, the wire flag, instead of WASI's `RECV_DATA_TRUNCATED`; adds `SO_BROADCAST` (`6`).
+- `libc-top-half/musl/src/network/res_msend.c`: closes descriptors with `close()` instead of `__syscall(SYS_close)` and leaves out the TCP Fast Open branch.
+- `libc-top-half/musl/src/network/{lookup_ipliteral,lookup_name,getnameinfo}.c`: scoped IPv6 literals and `getnameinfo` use numeric scope ids only, so `if_nametoindex` and `if_indextoname` stay out.
+- `libc-top-half/musl/src/network/freeaddrinfo.c`: uses WASI's `WEAK_LOCK`/`WEAK_UNLOCK`.
+- `libc-top-half/musl/include/netdb.h`: the `const` attribute applies only to `__h_errno_location`, not to the Preview 1 `h_errno` variable.
+- `libc-top-half/musl/src/include/errno.h`: under `__waffle_relocatable_object`, `errno` goes through `__errno_location()`, because `wasm-ld -r` rejects thread-local accesses to symbols the object does not define.
+- `libc-top-half/CMakeLists.txt`: builds `getaddrinfo`, `freeaddrinfo`, `getnameinfo`, `gethostbyname{,2}{,_r}`, `gethostbyaddr{,_r}`, `getservbyname{,_r}`, `getservbyport{,_r}`, the `res_*`, `dn_*` and `ns_*` calls and their shared lookup, `resolv.conf` and DNS parsing helpers as one object library with `-ffunction-sections -fdata-sections`, and installs `<resolv.h>` on Preview 1.
+- `libc-bottom-half/CMakeLists.txt`: links `waffle-sockets.o` with `wasm-ld -r` from `waffle-sockets.c` and the resolver objects, so a final `--gc-sections` link keeps only what the program reaches, and moves `h_errno` into `libc.a` as `waffle_h_errno.c`.
+- `libc-bottom-half/sources/waffle_netdb_stubs.c`: the `EAI_SYSTEM`/`ENOSYS`/`NO_RECOVERY` stubs stay in `libc.a` for stock links but become weak, so `waffle-sockets.o`'s resolver wins in any link order.
+
+Original Waffle additions:
+
+- `libc-bottom-half/sources/waffle-sockets.c`: `SOCK_DGRAM` over `runtime_net.sendto` and `runtime_net.recvfrom`; `sendmsg` with `msg_name` and `recvmsg` with the source and `MSG_TRUNC` in `msg_flags`; `connect` with `AF_UNSPEC` drops a UDP association; `sendmsg` refuses a datagram larger than any UDP payload with `EMSGSIZE`.
+- `libc-bottom-half/sources/waffle_h_errno.c`: the thread-local `h_errno` and `__h_errno_location()`.
+- `libc-top-half/musl/src/include/netdb.h`: under `__waffle_relocatable_object`, `h_errno` goes through `__h_errno_location()`.
+
 ## Native Git line endings and work-tree cleanup
 
 `packages/git/src/git-convert.ts`, `packages/git/src/git-wildmatch.ts` and `packages/git/src/git-worktree.ts` restate Git v2.56.0 (`a018953688f1b10bddf91bff8747068f5f4746a4`) behaviour in TypeScript. No Git source is copied.

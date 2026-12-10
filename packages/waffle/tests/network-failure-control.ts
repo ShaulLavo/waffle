@@ -302,7 +302,7 @@ async function runtimeFailure(initial: boolean, metadata = false): Promise<void>
     assert.equal(host.write(server, new Uint8Array([2])), -1);
     assert.match(String(host.error(server)), /ECONNRESET/);
     assert.equal(await runtime.network(), network);
-    assert.ok(network.lookup("localhost").length > 0);
+    assert.ok((await network.lookup("localhost")).length > 0);
     network.createHelper({ ring: createRing(), fetch: async () => new Response("later") });
     const external = host.fetch(
       JSON.stringify({ url: "https://example.test/", method: "GET", headers: [] }),
