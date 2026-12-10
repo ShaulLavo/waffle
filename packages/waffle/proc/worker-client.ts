@@ -120,7 +120,7 @@ export { installWorkerBindings } from "./filesystem-codec.js";
 import {
   bindWorkerTtyTransport,
   openWorkerTtyDevice,
-  TtySignalClaim,
+  type ClaimedProcessOwner,
   type OwnerTtyClientTransport,
 } from "./tty/client.js";
 export { workerProcessTtyTable } from "./tty/client.js";
@@ -192,6 +192,8 @@ import {
   type WorkerDescriptorCodec,
   type WorkerExecTransfer,
   type WorkerExitRequest,
+  type ImageOwnerOptions,
+  type WorkerProcessClientBaseOptions,
   type WorkerProcessClientOptions,
   type WorkerProcessMessage,
   type WorkerProcessOwner,
@@ -212,6 +214,8 @@ export {
   type WorkerDescriptorCodec,
   type WorkerExecTransfer,
   type WorkerExitRequest,
+  type ImageOwnerOptions,
+  type WorkerProcessClientBaseOptions,
   type WorkerProcessClientOptions,
   type WorkerProcessMessage,
   type WorkerProcessOwner,
@@ -233,6 +237,12 @@ interface DescribedSpawn {
   /** The request's encoded body, encoded at call time: an oversized request fails there. */
   readonly body: Uint8Array;
 }
+/** The image's owner channel with the claim its terminal waits take, when it has an owner. */
+function claimedOwner(options: WorkerProcessClientOptions): ClaimedProcessOwner | undefined {
+  if (!options.processOwner) return undefined;
+  return { channel: options.processOwner, signalClaim: options.signalClaim };
+}
+
 /** Synchronous guest-side process service; only notifications cross the message boundary. */
 export class WorkerProcessClient {
   readonly processIdentity: LogicalProcessIdentity;
@@ -1430,15 +1440,12 @@ export class WorkerProcessClient {
     if (this.ttyTransportCache) return this.ttyTransportCache;
     this.ttyTransportCache = bindWorkerTtyTransport(
       this.options.transport,
-      this.options.processOwner,
+      claimedOwner(this.options),
       () => this.ownerTurns()?.lane,
       workerProcessState(this.options.transport).imageAdmission,
       this.wake,
       () => this.options.signalView?.signals ?? this.signals,
       () => this.checkAlive(),
-      // A process client serves its process's main image; a thread image's terminal transport
-      // takes `TtySignalClaim.PROCESS_WIDE`.
-      TtySignalClaim.MAIN,
       this.options.allocateShared,
       this.options.parkIfStopped,
       this.signals,

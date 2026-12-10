@@ -23,6 +23,7 @@ import {
   swapGlobalWorker,
   useGlobalWorkerRestore,
 } from "./helpers/test-worker.js";
+import { SignalClaim } from "../proc/signals.js";
 
 useGlobalWorkerRestore(afterEach);
 
@@ -191,6 +192,7 @@ for (const failure of [false, "shutdown-epipe", "post", "link", "host-call", "bu
     try {
       await broker.adoptRuntimeRoot(root, { memory: [], output: (_fd, data) => output.push(data) });
       const parent = new WorkerProcessClient({
+        signalClaim: SignalClaim.MAIN,
         transport: root,
         descriptors,
         codec,

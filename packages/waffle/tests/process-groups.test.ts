@@ -34,6 +34,7 @@ import {
   changeSignalMask,
   createSignalState,
   setSignalDisposition,
+  SignalClaim,
 } from "../proc/signals.js";
 import { ProcessSupervisor } from "../proc/supervisor.js";
 import { ProcessErrno, Signal, type SpawnRequest } from "../proc/types.js";
@@ -129,6 +130,7 @@ function createProcessTree(options: TreeOptions = {}) {
     descriptorsByPid.set(transport.pid, descriptors);
     cleanup.push(() => descriptors.dispose());
     return new WorkerProcessClient({
+      signalClaim: SignalClaim.MAIN,
       transport,
       descriptors,
       codec: testCodec,

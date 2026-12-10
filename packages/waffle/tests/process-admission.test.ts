@@ -10,7 +10,7 @@ import type { ProcessAdmissionEvent } from "../proc/admission.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { PipeErrno } from "../proc/pipes.js";
 import { ExecutableRegistry } from "../proc/registry.js";
-import { requestSignal } from "../proc/signals.js";
+import { requestSignal, SignalClaim } from "../proc/signals.js";
 import { claimOutcome, readOutcome } from "../proc/outcome.js";
 import { ProcessTable } from "../proc/table.js";
 import {
@@ -125,6 +125,7 @@ async function fixture(
     reader.close();
   });
   const client = new WorkerProcessClient({
+    signalClaim: SignalClaim.MAIN,
     transport: root,
     descriptors,
     codec: host.codec(),

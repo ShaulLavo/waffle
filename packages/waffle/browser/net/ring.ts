@@ -27,6 +27,7 @@ const WRITE = 1;
 const READ = 2;
 const SPACE = 3;
 const HEADER_BYTES = 32;
+const HEADER_WORDS = HEADER_BYTES / Int32ArrayConstructor.BYTES_PER_ELEMENT;
 const RECORD_HEADER = 12;
 /** Must be a power of two and comfortably larger than MAX_RECORD. */
 export const CAPACITY = 1 << 20;
@@ -52,7 +53,7 @@ class RingBase {
   protected readonly waitAsyncImpl: WaitAsync | null;
 
   constructor(sab: SharedArrayBuffer, waitAsyncImpl: WaitAsync | null = defaultWaitAsync) {
-    this.cells = new Int32Array(sab, 0, HEADER_BYTES / 4);
+    this.cells = new Int32Array(sab, 0, HEADER_WORDS);
     this.data = new Uint8Array(sab, HEADER_BYTES, CAPACITY);
     this.waitAsyncImpl = waitAsyncImpl;
   }

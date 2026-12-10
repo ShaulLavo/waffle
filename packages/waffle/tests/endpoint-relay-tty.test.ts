@@ -36,6 +36,18 @@ const STDIO = [0, 1, 2];
 const PROCESS_OPS = [RelayLaneOp.EXEC, RelayLaneOp.SPAWN];
 const ROWS = 40;
 const COLUMNS = 100;
+/** How long a lane gets to acknowledge a stop, and how often the test looks. */
+const ACK_CAP_MS = 10_000;
+const ACK_POLL_MS = 5;
+
+/** Settles once `word` holds a non-zero value: the lane acknowledged a stop in it. */
+async function acknowledged(word: Int32Array): Promise<void> {
+  const deadline = performance.now() + ACK_CAP_MS;
+  while (Atomics.load(word, 0) === 0) {
+    if (performance.now() >= deadline) throw new Error("the lane did not acknowledge the stop");
+    await Bun.sleep(ACK_POLL_MS);
+  }
+}
 
 function winsize(rows: number, columns: number): Uint8Array {
   const bytes = new Uint8Array(8);
@@ -134,6 +146,35 @@ test(
       expect(writeText(a, master, "after\n")).toBe(0);
       expect(await reading).toEqual({ errno: 0, text: "after\n" });
       expect(takeSignal()).toBe(Signal.SIGUSR1);
+      expect(owner.faults).toEqual([]);
+    });
+  },
+  TEST_CAP_MS,
+);
+
+test(
+  "a stop parks lane B's blocked terminal read, acknowledged in B's own word, until SIGCONT",
+  async () => {
+    await withTtyLanes(async ({ a, b, openPty, owner, signal, stopAcks }) => {
+      const { master, slave } = openPty();
+      let answered = false;
+      const reading = b.run<ReadResult>(RelayLaneOp.READ, slave, { count: 32 }).finally(() => {
+        answered = true;
+      });
+      await blockedWindow();
+      // B withdraws its read and parks; its acknowledgement is its own, not the process's.
+      await signal(Signal.SIGSTOP);
+      await acknowledged(stopAcks.thread);
+      expect(Atomics.load(stopAcks.main, 0)).toBe(0);
+      await blockedWindow();
+      expect(answered).toBe(false);
+      // Continue clears the acknowledgement, and B reads again.
+      await signal(Signal.SIGCONT);
+      await blockedWindow();
+      expect(answered).toBe(false);
+      expect(Atomics.load(stopAcks.thread, 0)).toBe(0);
+      expect(writeText(a, master, "resumed\n")).toBe(0);
+      expect(await reading).toEqual({ errno: 0, text: "resumed\n" });
       expect(owner.faults).toEqual([]);
     });
   },

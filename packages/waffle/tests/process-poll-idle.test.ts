@@ -17,6 +17,7 @@ import {
   type WorkerProcessTransport,
 } from "../proc/worker-client.js";
 import { createOwnerCommits, createOwnerHarness, type OwnerHarness } from "./owner-harness.js";
+import { SignalClaim } from "../proc/signals.js";
 
 const ALL = (1n << 29n) - 1n;
 const INPUT = 256;
@@ -39,6 +40,7 @@ function fixture(ownerFor: OwnerFor = (transport) => createOwnerCommits(transpor
   };
   const owner = ownerFor(transport, codec);
   const service = new WorkerProcessClient({
+    signalClaim: SignalClaim.MAIN,
     transport,
     descriptors,
     codec,

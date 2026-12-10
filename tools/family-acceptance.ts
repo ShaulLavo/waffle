@@ -16,6 +16,7 @@ import {
   ownerAttachmentPort,
   WorkerProcessClient,
   type WorkerProcessMessage,
+  SignalClaim,
 } from "@waffle-os/runtime/adapter/worker";
 import {
   installPrograms,
@@ -444,6 +445,8 @@ async function createSession(
       descriptors,
       codec: terminalCodec,
       processOwner: service.processOwner(transport.pid),
+      // The root is the process's only image, so it claims its catchable signals.
+      signalClaim: SignalClaim.MAIN,
       ...(redirectFiles
         ? {
             describeSpawn: () => ({

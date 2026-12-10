@@ -1,3 +1,5 @@
+import { SignalClaim } from "../signals.js";
+
 /** Who is calling the terminal controller, and which process epoch holds its endpoints. */
 export interface TtyCaller {
   /** The calling image: its parked waiters and job-stop routing are its own. */
@@ -27,12 +29,12 @@ export interface TtyCaller {
 }
 
 /**
- * Whether the caller's waits claim the process's catchable signals. Only an epoch's main image
- * does: a thread image is admitted with the main image's holder, and its terminal waits wake only
- * on process-wide events, leaving catchable signals pending for the main thread.
+ * The caller's signal claim. Only an epoch's main image claims catchable signals: a thread image
+ * is admitted with the main image's holder, its terminal waits wake only on process-wide events,
+ * and it counts every catchable signal as blocked, leaving them pending for the main image.
  */
-export function claimsCatchableSignals(caller: TtyCaller): boolean {
-  return caller.holder === caller.imageKey;
+export function callerSignalClaim(caller: TtyCaller): SignalClaim {
+  return caller.holder === caller.imageKey ? SignalClaim.MAIN : SignalClaim.PROCESS_WIDE;
 }
 
 /** Synthetic image key reserved for page-held host masters opened via `runtime.openTerminal()`. */
