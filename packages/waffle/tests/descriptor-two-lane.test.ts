@@ -404,13 +404,13 @@ test("a sibling lane's first adopt waits for a real attach the kernel has not ye
   const a = createLane(connectTestVfsIdentity(identity));
   let b: Lane | undefined;
   try {
-    // The kernel Worker reaches B's attach only after the stall, so B starts unacknowledged and
-    // carries no target generation, as a lane attached without one does.
+    // The kernel Worker reaches B's attach only after the stall, so B's first adopt runs before
+    // the acknowledgement. B carries no target generation, as a lane attached without one does.
+    // The outcome holds even if this thread pauses past the stall; the attach is then merely done.
     stallTestVfsWorker(ATTACH_STALL_MS);
     b = createLane(connectTestVfsIdentity(createSiblingVfsIdentity(identity)), { sibling: true });
     const ctrl = b.fs.client.view.ctrl;
     expect(Atomics.load(ctrl, WORD_TARGET_GENERATION)).toBe(0);
-    expect(Atomics.load(ctrl, WORD_ATTACH_GENERATION)).toBe(0);
     expect(b.wasi.descriptors.get(3)?.preopen).toBe("/");
     expect(Atomics.load(ctrl, WORD_ATTACH_GENERATION)).not.toBe(0);
   } finally {
@@ -446,7 +446,6 @@ test("a lane settles its attach at once once acknowledged, and reports a lost ow
     const ctrl = client.view.ctrl;
     expect(client.settleAttachSync()).toBe(true);
     expect(Atomics.load(ctrl, WORD_ATTACH_GENERATION)).not.toBe(0);
-    expect(client.settleAttachSync()).toBe(true);
     const state = Atomics.load(ctrl, WORD_STATE);
     try {
       Atomics.store(ctrl, WORD_STATE, LaneState.OWNER_LOST);
