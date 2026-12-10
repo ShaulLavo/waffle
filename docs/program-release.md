@@ -92,10 +92,16 @@ The command:
    tracked git-tree contents when a repo root is available before writing the manifest. `oxc-parser`
    reads the comments of `.js`, `.jsx`, `.ts` and `.tsx` files and their `.c`/`.m` variants, parsing
    `.cjs` and `.cts` as CommonJS and the rest as modules, so a classic script's HTML-like `<!--`
-   comments are not read; a script that does not parse is refused. A comment names a licence with an
-   `SPDX-License-Identifier:` line, which must hold an SPDX expression, or with an `@license` tag
-   whose value is one. `spdx-expression-parse` recognises the expression against the full SPDX
-   licence list, and the release policy then decides whether each licence is allowed.
+   comments are not read; a script that does not parse is refused. A package can pin a file that
+   only looks like a script, such as CPython's
+   `Lib/profiling/sampling/_flamegraph_assets/flamegraph.js` template, in the `scriptTemplates` list
+   of its `package-artifacts.json` as `{ "path", "sha256" }`, with the packed path and the SHA-256
+   of its reviewed bytes. The gate then reads that file's whole text for licence markers, but only
+   while its bytes match the pin, and it refuses a pin for a file the package does not ship. A
+   comment names a licence with an `SPDX-License-Identifier:` line, which must hold an SPDX
+   expression, or with an `@license` tag whose value is one. `spdx-expression-parse` recognises the
+   expression against the full SPDX licence list, and the release policy then decides whether each
+   licence is allowed.
 8. Writes the package tarballs, corresponding-source tarballs, `program-release.json` using schema
    `waffle-program-release/3`, `SHA256SUMS`, and `SOURCE-SHA256SUMS` into `OUT/assets`.
 

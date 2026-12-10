@@ -1609,6 +1609,24 @@ export type ScriptTemplates = ReadonlyMap<string, string>;
 const NO_SCRIPT_TEMPLATES: ScriptTemplates = new Map();
 const SHA256_HEX = /^[0-9a-f]{64}$/;
 
+/**
+ * A pin is exactly `{ path, sha256 }`: a normalized relative packed path to a script-named file
+ * outside `node_modules`, which the marker scan skips, and a lowercase hex SHA-256.
+ */
+function isScriptTemplatePin(item: unknown): item is { path: string; sha256: string } {
+  if (!isRecord(item) || Object.keys(item).length !== 2) return false;
+  const { path, sha256: digest } = item;
+  if (typeof path !== "string" || typeof digest !== "string") return false;
+  const relativePath =
+    posix.normalize(path) === path && !posix.isAbsolute(path) && !path.startsWith("../");
+  return (
+    relativePath &&
+    SCRIPT_FILE.test(path) &&
+    !path.split("/").includes("node_modules") &&
+    SHA256_HEX.test(digest)
+  );
+}
+
 /** The `scriptTemplates` pins in `package-artifacts.json` under `sourceRoot`, if any. */
 export function readScriptTemplates(sourceRoot: string, packageName: string): ScriptTemplates {
   const recipe = readJsonIfExists(resolve(sourceRoot, "package-artifacts.json"));
@@ -1618,16 +1636,7 @@ export function readScriptTemplates(sourceRoot: string, packageName: string): Sc
   const templates = new Map<string, string>();
   for (const item of list) {
     assert.ok(
-      isRecord(item) &&
-        typeof item.path === "string" &&
-        SCRIPT_FILE.test(item.path) &&
-        posix.normalize(item.path) === item.path &&
-        !item.path.startsWith("../") &&
-        !item.path.split("/").includes("node_modules") &&
-        !posix.isAbsolute(item.path) &&
-        typeof item.sha256 === "string" &&
-        SHA256_HEX.test(item.sha256) &&
-        Object.keys(item).length === 2,
+      isScriptTemplatePin(item),
       `${packageName}: invalid scriptTemplates entry ${JSON.stringify(item)}`,
     );
     assert.ok(!templates.has(item.path), `${packageName}: duplicate script template ${item.path}`);
@@ -1650,7 +1659,8 @@ export function embeddedLicenseMarkers(
   const missing = Array.from(templates.keys()).filter(
     (path) => lstatIfExists(resolve(packedRoot, path))?.isFile() !== true,
   );
-  assert.equal(missing.length, 0, `Pinned script templates not in the package: ${missing.join(", ")}`);
+  const listed = missing.join(", ");
+  assert.equal(missing.length, 0, `Pinned script templates not in the package: ${listed}`);
   return packedScriptMarkers(packedRoot, "", templates);
 }
 
