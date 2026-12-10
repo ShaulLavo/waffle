@@ -890,7 +890,8 @@ export async function openInStagedNamespace(
   try {
     isDir = (await file.stat()).kind === NodeKinds.DIRECTORY;
   } catch (err) {
-    await file.close().catch(() => {});
+    // The failed open never became a descriptor, so the caller's record locks stay.
+    await file.close({ skipPosixRelease: true }).catch(() => {});
     throw err;
   }
   const ofd = new CanonicalOfd(
