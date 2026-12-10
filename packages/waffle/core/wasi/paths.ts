@@ -564,6 +564,8 @@ export function pathOpen(
   profileOflags = 0,
 ): number {
   if (oflags & ~(PREVIEW1_OFLAGS | profileOflags)) return EINVAL;
+  // As Linux's build_open_flags, O_CREAT with O_DIRECTORY is EINVAL before any lookup.
+  if (oflags & O_CREAT && oflags & O_DIRECTORY) return EINVAL;
   const noctty = (oflags & O_NOCTTY) !== 0;
   const write = (oflags & O_WRITE) !== 0;
   const baseOflags = oflags & ~(O_NOCTTY | O_WRITE);
@@ -803,7 +805,7 @@ function openResolvedPath(
     alias?.resolved ?? resolvePath(state.opts.fs, handle, name, follow, wasiRooted(state));
   if (typeof path === "number") return path;
   // An embedder's resolution may report the slash for a name that does not spell one.
-  if (oflags & O_CREAT && !(oflags & O_DIRECTORY) && path.trailingSlash) return EISDIR;
+  if (oflags & O_CREAT && path.trailingSlash) return EISDIR;
   const node = path.node;
   if (node !== undefined && oflags & O_CREAT && oflags & O_EXCL)
     return path.trailingSlash ? ENOTDIR : EEXIST;
@@ -827,11 +829,7 @@ function openResolvedPath(
   }
   fdOut >>>= 0;
   if (fdOut + 4 > state.memory.bytes().length) return EFAULT;
-  if (
-    oflags & O_CREAT &&
-    !(oflags & O_DIRECTORY) &&
-    (stat === undefined || stat.kind === NodeKinds.FILE)
-  ) {
+  if (oflags & O_CREAT && (stat === undefined || stat.kind === NodeKinds.FILE)) {
     return openCreatedFile(state, path, oflags, grant, fdflags, follow, mode, fdOut);
   }
   return wasiWriteResult(
@@ -850,9 +848,9 @@ function openResolvedPath(
   );
 }
 
-/** Whether an open is `O_CREAT`, without `O_DIRECTORY`, of a name ending in '/'. */
+/** Whether an open is `O_CREAT` of a name ending in '/'. */
 function slashedCreate(oflags: number, name: string): boolean {
-  return (oflags & O_CREAT) !== 0 && !(oflags & O_DIRECTORY) && name.endsWith("/");
+  return (oflags & O_CREAT) !== 0 && name.endsWith("/");
 }
 
 /** Whether the last component of `bare`, a name without its trailing slashes, is `.`, `..` or the root. */
@@ -952,7 +950,7 @@ function cooperativeLookup(
 /** As Linux's `do_open` and `may_open`: an existing directory opened with O_CREAT, or for
  * writing, is EISDIR. */
 function refusesDirectory(oflags: number, write: boolean): boolean {
-  return write || ((oflags & O_CREAT) !== 0 && (oflags & O_DIRECTORY) === 0);
+  return write || (oflags & O_CREAT) !== 0;
 }
 
 /** The error for opening what the lookup found (or did not find), if the open cannot proceed. */
@@ -963,8 +961,7 @@ function refusedOpen(
   write: boolean,
 ) {
   if (stat === undefined) {
-    if (!(oflags & O_CREAT) || path.trailingSlash) return ENOENT;
-    return oflags & O_DIRECTORY ? EINVAL : undefined;
+    return !(oflags & O_CREAT) || path.trailingSlash ? ENOENT : undefined;
   }
   if (stat.kind === NodeKinds.DIRECTORY && refusesDirectory(oflags, write)) return EISDIR;
   if (stat.kind === NodeKinds.SYMLINK) return ELOOP;

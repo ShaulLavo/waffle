@@ -679,7 +679,8 @@ static void open_slash_case(const char *dir) {
 static void open_devname_case(const char *dir) {
 #ifndef __wasi__
   // Waffle runs the program with pipes for stdio. A native runner may pass sockets, which Linux
-  // will not open by name (ENXIO), so the native build puts stderr on a pipe first.
+  // will not open by name (ENXIO), so the native build puts stderr on a pipe first. Both ends stay
+  // open on purpose: the open read end keeps writes to stderr from failing EPIPE.
   int pipe_fds[2];
   if (pipe(pipe_fds) != 0 || dup2(pipe_fds[1], 2) < 0) fail("stderr pipe");
 #endif
@@ -708,6 +709,12 @@ static void open_devname_case(const char *dir) {
   if (held < 0) fail("open dir");
   snprintf(alias, sizeof alias, "/dev/fd/%d", held);
   open_line("creat-excl-devfd-dir", alias, O_CREAT | O_EXCL | O_WRONLY);
+  // O_CREAT with O_DIRECTORY is EINVAL before the lookup, on any name.
+  open_line("creat-directory-devfd-dir", alias, O_CREAT | O_DIRECTORY);
+  open_line("creat-excl-directory-devfd-dir", alias, O_CREAT | O_EXCL | O_DIRECTORY);
+  open_line("creat-directory-dir", path_buffer[0], O_CREAT | O_DIRECTORY);
+  open_line("creat-directory-missing", at(0, dir, "missing"), O_CREAT | O_DIRECTORY);
+  printf("creat-directory-missing-exists %d\n", access(path_buffer[0], F_OK) == 0);
   close(held);
 }
 

@@ -381,11 +381,17 @@ test("path_open_mode's write bit refuses a directory, and O_CREAT does too", () 
   }
   expect(g.openMode("dir", O_CREAT)).toBe(EISDIR);
   expect(g.openMode("dir", O_CREAT | O_EXCL)).toBe(EEXIST);
-  // O_DIRECTORY asks for the directory, so O_CREAT alone does not refuse it. Linux 6.4 and later
-  // refuse O_CREAT | O_DIRECTORY with EINVAL; that difference is recorded separately.
-  expect(g.openMode("dir", O_CREAT | O_DIRECTORY)).toBe(SUCCESS);
-  expect(g.open("dir", O_CREAT | O_DIRECTORY, 0n)).toBe(SUCCESS);
-  expect(g.open("dirlink", O_CREAT | O_DIRECTORY, 0n)).toBe(SUCCESS);
+  // As Linux 6.4 and later, O_CREAT | O_DIRECTORY is EINVAL before the lookup, on any name and
+  // with or without O_EXCL, through every open call.
+  const creatDirectory = O_CREAT | O_DIRECTORY;
+  for (const name of ["dir", "dirlink", "dir/", "missing", "file"]) {
+    for (const oflags of [creatDirectory, creatDirectory | O_EXCL]) {
+      expect([name, g.open(name, oflags, 0n)]).toEqual([name, EINVAL]);
+      expect([name, g.openMode(name, oflags)]).toEqual([name, EINVAL]);
+      expect([name, g.cooperative(name, oflags)]).toEqual([name, EINVAL]);
+    }
+  }
+  expect(g.fs.lookupHandle("/missing")).toBeUndefined();
   expect(g.open("dir", O_CREAT)).toBe(EISDIR);
   expect(g.openMode("dir", 0)).toBe(SUCCESS);
   expect(g.openMode("file", O_WRITE)).toBe(SUCCESS);
@@ -396,8 +402,8 @@ test("path_open_mode's write bit refuses a directory, and O_CREAT does too", () 
   expect(g.openMode(dir, O_CREAT)).toBe(EISDIR);
   expect(g.open(dir, O_CREAT)).toBe(EISDIR);
   expect(g.open(dir, O_DIRECTORY, 0n)).toBe(SUCCESS);
-  // O_CREAT | O_DIRECTORY opens it as the same open by name does.
-  expect(g.open(dir, O_CREAT | O_DIRECTORY, 0n)).toBe(SUCCESS);
+  expect(g.open(dir, creatDirectory, 0n)).toBe(EINVAL);
+  expect(g.open(dir, creatDirectory | O_EXCL, 0n)).toBe(EINVAL);
   // The name exists, so O_EXCL finds it before the directory refusal.
   expect(g.open(dir, O_CREAT | O_EXCL)).toBe(EEXIST);
   // Only path_open_mode carries the bit.

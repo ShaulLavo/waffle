@@ -233,6 +233,11 @@ export const portablePosixModeCases = {
     "creat-trunc-devfd-file ok",
     "creat-trunc-devfd-file-size 0",
     "creat-excl-devfd-dir EEXIST",
+    "creat-directory-devfd-dir EINVAL",
+    "creat-excl-directory-devfd-dir EINVAL",
+    "creat-directory-dir EINVAL",
+    "creat-directory-missing EINVAL",
+    "creat-directory-missing-exists 0",
   ],
 } as const;
 
