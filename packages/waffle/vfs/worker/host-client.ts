@@ -67,6 +67,7 @@ import {
   type SocketInstallSpec,
 } from "./protocol.js";
 import { WatchBatchKind } from "../../core/watch-batch-kind.js";
+import { postSendsOrThrows } from "../../core/worker-post.js";
 
 type MountMutation = DistributiveOmit<
   Extract<
@@ -1460,7 +1461,7 @@ export class VfsWorkerHostClient {
       Reflect.apply(send, this.worker, [{ ...body, id }, transfer]);
     } catch (error) {
       this.pending.delete(id);
-      if (send && send !== nativeWorkerPost) {
+      if (send && !postSendsOrThrows(send)) {
         if (error !== null && (typeof error === "object" || typeof error === "function")) {
           ambiguousWorkerSends.add(error);
           throw error;
@@ -1489,7 +1490,6 @@ class AmbiguousWorkerSendError extends Error {
   }
 }
 
-const nativeWorkerPost = typeof Worker === "function" ? Worker.prototype.postMessage : undefined;
 const ambiguousWorkerSends = new WeakSet<object>();
 
 /** True when a Worker send threw through a non-native wrapper and may still have delivered. */

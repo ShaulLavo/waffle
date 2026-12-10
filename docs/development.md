@@ -40,6 +40,7 @@ bun run size
 - `bun run size:gpu` measures the gzip sizes of the display, GPU guest and GPU service bundles. CI combines the three measurements in the core job summary and compares each result with the pull request merge base.
 - `bun run --cwd packages/waffle format` rewrites files that `bun run format:check` rejects. The formatter covers every page in `docs/`, so run it after editing Markdown.
 - `bun run test:ci` checks which paths trigger which CI jobs.
+- `bun run --cwd packages/waffle test:node-host` packs the runtime, installs the archive into a scratch project and runs the Node host conformance cases (`tests/node-host/cases.ts`) with Node 26. It reuses the process-group and TTY fixtures the Bun and browser suites run, so every service starts from the installed package's Worker entries.
 
 Prepare the JS inputs, source archives, and locked Cargo crates before running
 `bun run programs:tools` on a fresh checkout.

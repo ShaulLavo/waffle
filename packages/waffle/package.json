@@ -167,21 +167,25 @@
     "./workers/fs": {
       "types": "./browser/fs-worker.ts",
       "bun": "./browser/fs-worker.ts",
+      "node": "./dist/browser/fs-worker.js",
       "browser": "./browser/fs-worker.ts"
     },
     "./workers/preview1": {
       "types": "./browser/preview1-worker.ts",
       "bun": "./browser/preview1-worker.ts",
+      "node": "./dist/browser/preview1-worker.js",
       "browser": "./browser/preview1-worker.ts"
     },
     "./workers/notification": {
       "types": "./browser/notification-worker.ts",
       "bun": "./browser/notification-worker.ts",
+      "node": "./dist/browser/notification-worker.js",
       "browser": "./browser/notification-worker.ts"
     },
     "./workers/process-owner": {
       "types": "./browser/process-owner-worker.ts",
       "bun": "./browser/process-owner-worker.ts",
+      "node": "./dist/browser/process-owner-worker.js",
       "browser": "./browser/process-owner-worker.ts"
     },
     "./workers/gpu": {
@@ -248,6 +252,7 @@
     "prepare": "bun prepare.ts",
     "test": "bun scripts/test-unit.ts",
     "test:ci": "bun test ./tooling/ci-paths.test.ts",
+    "test:node-host": "bun tests/node-host/conformance.ts",
     "test:libc": "bun tooling/test-wasi-libc.ts",
     "test:browser": "bun scripts/test-browser.ts",
     "check": "tsc -p .",
@@ -267,7 +272,7 @@
     "build:network": "bun tooling/build-network.ts",
     "size:network": "bun tooling/network-size.ts",
     "test:network:rust": "cargo test --release -p waffle-tcp --features module-tests --locked",
-    "pack": "bun tooling/check-package-metadata.ts && bun pm pack --destination dist",
+    "pack": "bun tooling/check-package-metadata.ts && bun pm pack --destination .build/pack",
     "pack:check": "bun tooling/tarball-smoke.ts",
     "check:gpu-stream": "bun tooling/gpu-stream.ts --check",
     "size:gpu": "bun tooling/gpu-size.ts",

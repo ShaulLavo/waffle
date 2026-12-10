@@ -138,6 +138,9 @@
           "tests/fixtures/{exec,kernel-dispose,kernel-exit}-node-control.ts",
           "tests/fixtures/{lifetime-live,group-member}-node-control.ts",
           "tests/fixtures/lifetime-node-worker.ts",
+          // The Node host conformance run's bundle entries (tests/node-host/conformance.ts).
+          "tests/node-host/{runner,load-hooks}.ts",
+          "tests/fixtures/node-worker-scope-entry.ts",
           "tests/fixtures/{browser-cell-clone,private-authority-cases}.ts",
           "tests/fixtures/wait-async-{waiter,notifier}.ts",
           "tests/fixtures/size-flows/entry.ts",

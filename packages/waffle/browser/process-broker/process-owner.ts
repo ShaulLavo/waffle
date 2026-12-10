@@ -35,6 +35,7 @@ import { workerProcessState, type WorkerProcessTransport } from "../../proc/work
 import { isWorkerTtyDescriptorToken } from "../../proc/worker-pipes.js";
 import type { VfsIdentity } from "../../vfs/runtime-bridge.js";
 import { createModuleWorker, type WorkerSource } from "../worker/source.js";
+import { postSendsOrThrows } from "../../core/worker-post.js";
 import type { SpawnLane } from "./contracts.js";
 import type { StopDrain } from "./worker-image.js";
 import { ATTACHMENT_DRAIN_MS, AttachmentJoins } from "./spawn-attachments.js";
@@ -125,7 +126,6 @@ const defaultOwnerWorker = (): Worker =>
     name: "waffle-process-owner",
   });
 
-const nativeWorkerPost = globalThis.Worker?.prototype.postMessage;
 const nativePortPost = globalThis.MessagePort?.prototype.postMessage;
 const WASI_EIO = 29;
 
@@ -1237,7 +1237,7 @@ export class ProcessOwnerHost {
       send = worker.postMessage;
       Reflect.apply(send, worker, [message, transfer]);
     } catch (error) {
-      if (!send || send === nativeWorkerPost) this.dropUnsent(message, transfer);
+      if (!send || postSendsOrThrows(send)) this.dropUnsent(message, transfer);
       else this.enterFault(new ProcessOwnerFault(`process owner send failed: ${String(error)}`));
       throw this.faulted ?? error;
     }

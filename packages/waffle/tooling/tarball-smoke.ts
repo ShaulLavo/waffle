@@ -244,7 +244,8 @@ async function prepareArchive(
   for (const [key, target] of Object.entries(exports)) {
     const entry = record(target);
     verifyExportTargets(packedRoot, entry);
-    if (typeof entry.node === "string")
+    // A Worker entry runs in a Worker thread (adapter/node-workers.ts); importing it is no check.
+    if (typeof entry.node === "string" && !key.startsWith("./workers/"))
       nodeSpecifiers.push(key === "." ? "@waffle-os/runtime" : `@waffle-os/runtime${key.slice(1)}`);
   }
   return { archive, packedRoot, nodeSpecifiers };
