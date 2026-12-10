@@ -23,7 +23,7 @@ import { RIGHTS_ALL, RIGHT_FD_READ, RIGHT_FD_WRITE } from "../core/rights.js";
 import type { FilesystemKernelFdToken } from "../proc/filesystem-codec.js";
 import { VfsEngine } from "../vfs/engine.js";
 import { Errno, VfsErrnoError } from "../vfs/errno.js";
-import { KernelProcessTable } from "../vfs/kernel/index.js";
+import { FsContextTable } from "../vfs/kernel/index.js";
 import { VfsLockManager, type LockHolder, type LockIdentity } from "../vfs/locks.js";
 import { VfsRuntimeClient, type VfsConnection, type VfsIdentity } from "../vfs/runtime-bridge.js";
 import { LaneSupervisor, VfsGuestClient, VfsKernelDispatcher } from "../vfs/transport/index.js";
@@ -1254,7 +1254,7 @@ describe("runtime_fs advisory locks over the VFS WASI adapter", () => {
 
 async function createKernelHarness() {
   const engine = new VfsEngine();
-  const processTable = new KernelProcessTable(engine);
+  const processTable = new FsContextTable(engine);
   await mountDefaultEphemeral(engine);
   const supervisor = new LaneSupervisor({ ownerEpoch: 1 });
   const dispatcher = new VfsKernelDispatcher(engine, supervisor, { processTable });
@@ -1321,7 +1321,12 @@ test("POSIX record locks survive exec for inherited descriptors, release for CLO
     await image.fcntlLock(keepFd, write);
     await image.fcntlLock(cloexecFd, write);
 
-    await h.processTable.execProcess(110, { comm: "next", cmdline: ["next"], exePath: "/next" });
+    // Exec: stage the successor without the FD_CLOEXEC descriptors, attach it, retire the predecessor.
+    const predecessorKey = h.processTable.requireProcess(110).contextKey;
+    h.processTable.stageExecSuccessor(110, 111);
+    const successor = h.spawnLane(111);
+    h.processTable.publishProcess(111);
+    await h.processTable.retireContextByKey(predecessorKey);
 
     // The CLOEXEC descriptor's POSIX lock was released; the inherited descriptor's lock SURVIVED.
     expect(await errnoOf(rival.fcntlLock(rivalCloexecFd, write))).toBe(0);
@@ -1332,14 +1337,16 @@ test("POSIX record locks survive exec for inherited descriptors, release for CLO
 
     // The new image owns the lock (F_GETLK reports unlocked for itself; it can extend the range).
     expect(
-      await image.fcntlGetLock(keepFd, { style: "posix", type: "exclusive", length: 40n }),
+      await successor.fcntlGetLock(keepFd, { style: "posix", type: "exclusive", length: 40n }),
     ).toBeUndefined();
     expect(
-      await errnoOf(image.fcntlLock(keepFd, { style: "posix", type: "exclusive", length: 60n })),
+      await errnoOf(
+        successor.fcntlLock(keepFd, { style: "posix", type: "exclusive", length: 60n }),
+      ),
     ).toBe(0);
 
     // Closing the inherited descriptor in the post-exec image releases the lock immediately.
-    await image.closeFd(keepFd);
+    await successor.closeFd(keepFd);
     expect(await errnoOf(rival.fcntlLock(rivalKeepFd, write))).toBe(0);
 
     // A process whose exec fails exits, and its POSIX locks drop with it.

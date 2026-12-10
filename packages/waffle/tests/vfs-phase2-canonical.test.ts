@@ -9,7 +9,7 @@ import {
   FD_RIGHT_READ,
   FD_RIGHT_STAT,
   FD_RIGHT_WRITE,
-  KernelProcessTable,
+  FsContextTable,
   PollEvent,
   STATUS_FLAG_APPEND,
   STATUS_FLAG_NONBLOCK,
@@ -41,7 +41,7 @@ async function expectErrno(promise: Promise<unknown>, errno: ErrnoCode): Promise
 
 async function createPhase2Harness() {
   const engine = new VfsEngine();
-  const processTable = new KernelProcessTable(engine);
+  const processTable = new FsContextTable(engine);
   const devfs = new DevfsDriver();
   const procfs = new ProcfsDriver(processTable.createProcfsHooks());
   await mountDefaultEphemeral(engine, { devfs, procfs });
@@ -277,23 +277,21 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K7)", () => {
         }),
       ).toBeUndefined();
 
-      // K7 exec(): closes fdCloexec, preserves fdKeep, and updates /proc/201/{cmdline,exe,fd}!
-      await h.processTable.execProcess(201, {
-        comm: "runner",
-        cmdline: ["runner", "--fast"],
-        exePath: "/bin/runner",
-      });
-      await expectErrno(child.fstat(fdCloexec), Errno.EBADF);
-      expect((await child.fstat(fdKeep)).size).toBe(10n);
-      const procExe = dec.decode(await child.readlink("/proc/201/exe"));
-      expect(procExe).toBe("/bin/runner");
-      // Inspect pid 201's fd table from outsider so opening /proc/201/fd doesn't allocate fd 1 in child.
+      // Exec: the successor context keeps fdKeep, drops fdCloexec, and /proc/201/fd shows it.
+      const predecessorKey = h.processTable.requireProcess(201).contextKey;
+      h.processTable.stageExecSuccessor(201, 203);
+      const successor = h.spawnLane({ contextKey: 203, uid: 0, gid: 0, umask: 0o022 });
+      h.processTable.publishProcess(203);
+      await h.processTable.retireContextByKey(predecessorKey);
+      await expectErrno(successor.fstat(fdCloexec), Errno.EBADF);
+      expect((await successor.fstat(fdKeep)).size).toBe(10n);
+      // Inspect pid 201's fd table from outsider so opening /proc/201/fd doesn't allocate an fd in the successor.
       const procFds = (await outsider.readdir("/proc/201/fd")).map((e) => dec.decode(e.name));
       expect(procFds).toContain(String(fdKeep));
       expect(procFds).not.toContain(String(fdCloexec));
 
       await outsider.closeFd(outFd);
-      await child.closeFd(fdKeep);
+      await successor.closeFd(fdKeep);
     } finally {
       await h.cleanup();
     }

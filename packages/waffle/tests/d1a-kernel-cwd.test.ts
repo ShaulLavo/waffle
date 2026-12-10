@@ -30,7 +30,7 @@ import type { RuntimeWorkerRequest } from "../browser/worker.js";
 import type { VfsConnection } from "../vfs/runtime-bridge.js";
 import { Errno } from "../vfs/errno.js";
 import { VfsEngine } from "../vfs/engine.js";
-import { KernelProcessTable } from "../vfs/kernel/process-table.js";
+import { FsContextTable } from "../vfs/kernel/process-table.js";
 import { TmpfsBudget, TmpfsDriver } from "../vfs/tmpfs.js";
 import { VfsGuestClient } from "../vfs/transport/guest-client.js";
 import { VfsKernelDispatcher } from "../vfs/transport/kernel-dispatcher.js";
@@ -168,7 +168,7 @@ async function createKernelHarness() {
     type: "tmpfs",
   });
   const supervisor = new LaneSupervisor();
-  const processTable = new KernelProcessTable(engine);
+  const processTable = new FsContextTable(engine);
   const dispatcher = new VfsKernelDispatcher(engine, supervisor, { processTable });
   const spawnHost = new SpawnHost({ supervisor, dispatcher, processTable });
   cleanups.push(() => dispatcher.close());
@@ -777,7 +777,7 @@ describe("D1a-4 kernel cwd, FCHDIR, AT_FDCWD, and WASI I9 invariants", () => {
     await runtime.filesystem.mkdirp("/work");
     await runtime.filesystem.mkdirp("/before");
     const service = await runtime.processes();
-    const processTable = Reflect.get(kernels[0]!.kernel, "processTable") as KernelProcessTable;
+    const processTable = Reflect.get(kernels[0]!.kernel, "processTable") as FsContextTable;
 
     // 1. Early failure (throwing `memory` getter): kernel never retains a process record,
     //    and retrying with the same filesystem identity and cwd "/" starts at "/".
@@ -1052,7 +1052,7 @@ describe("D1a-4 kernel cwd, FCHDIR, AT_FDCWD, and WASI I9 invariants", () => {
       }),
       type: "tmpfs",
     });
-    const strictTable = new KernelProcessTable(strictEngine);
+    const strictTable = new FsContextTable(strictEngine);
     strictTable.createProcess({
       context: 631,
       caller: { uid: 1000, gid: 1000, groups: [], contextKey: 631, umask: 0o022 },

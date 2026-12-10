@@ -9,7 +9,7 @@ import {
   FD_RIGHT_SET_FLAGS,
   FD_RIGHT_STAT,
   FD_RIGHT_WRITE,
-  KernelProcessTable,
+  FsContextTable,
   PinWordRegistry,
   ProcessFdTable,
   SLOT_BYTES,
@@ -65,7 +65,7 @@ async function createKernelEnv(options?: {
 }) {
   const engine = new VfsEngine();
   await engine.mount({ at: "/", driver: new TmpfsDriver({ rootMode: 0o755 }), type: "tmpfs" });
-  const processTable = new KernelProcessTable(engine, options);
+  const processTable = new FsContextTable(engine, options);
   const supervisor = new LaneSupervisor({ ownerEpoch: 1 });
   const dispatcher = new VfsKernelDispatcher(engine, supervisor, { processTable });
   const clients: VfsGuestClient[] = [];

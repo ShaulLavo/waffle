@@ -49,7 +49,7 @@ const utf8Decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const ROOT_BYTES = new Uint8Array([0x2f]);
 const DOT_BYTES = new Uint8Array([0x2e]);
 
-export interface KernelProcessState {
+export interface FsContext {
   /** The context key: the filesystem kernel's only identity for a context. Never a pid. */
   readonly context: number;
   /** `context` as the bigint the fork, retire and socket requests name it by. */
@@ -95,7 +95,7 @@ export interface CreateProcessOptions {
   readonly onLastRef?: (drop: LastRefDrop) => void;
 }
 
-export interface KernelProcessTableOptions {
+export interface FsContextTableOptions {
   readonly pinRegistry?: PinWordRegistry;
   readonly onLastFdClosed?: (drop: LastRefDrop) => void;
   readonly onLastRef?: (drop: LastRefDrop) => void;
@@ -233,14 +233,15 @@ function adjustCount(counts: Map<number, number>, key: number, delta: number): v
 }
 
 /**
- * Authoritative canonical kernel process table for VFS contexts:
+ * The filesystem kernel's contexts, by context key:
  * - multiple thread lanes share ONE `ProcessFdTable`, inode-bound `cwdRef`, and `caller`
  * - signal delivery cancels parked lanes (`EINTR`); `exitProcess` retires incarnation lanes, releases POSIX locks, `cwdRef`, and FDs
- * - `forkProcess` atomically snapshots shared OFDs and `cwdRef` synchronously; `execProcess` applies `FD_CLOEXEC`
+ * - `forkProcess` atomically snapshots shared OFDs and `cwdRef` synchronously; an exec stages a
+ *   successor context without the `FD_CLOEXEC` descriptors and retires the predecessor
  */
-export class KernelProcessTable {
+export class FsContextTable {
   /** Every context by its key. A released record stays as a tombstone until replaced. */
-  private readonly processes = new Map<number, KernelProcessState>();
+  private readonly processes = new Map<number, FsContext>();
   /**
    * Contexts retired before any record existed, kept like tombstones: a successor's cleanup can
    * reach the kernel before its create-mode attach does, and that late attach must refuse.
@@ -252,7 +253,7 @@ export class KernelProcessTable {
    * Exits and context retirements still dropping descriptors, by record: a repeated exit,
    * retirement, or fence joins that record's release.
    */
-  private readonly exiting = new Map<KernelProcessState, Promise<void>>();
+  private readonly exiting = new Map<FsContext, Promise<void>>();
   /** In-flight retirements indexed by monotonic `contextKey` for joinable teardown by key. */
   private readonly retiringByKey = new Map<bigint, Promise<void>>();
   /** Active Phase 1 fork child contexts borrowing their parent's `slotTableSab` in place (I7). */
@@ -275,7 +276,7 @@ export class KernelProcessTable {
 
   constructor(
     private readonly engine: VfsEngine,
-    options?: KernelProcessTableOptions,
+    options?: FsContextTableOptions,
   ) {
     this.pinRegistry = options?.pinRegistry;
     this.onLastFdClosed = options?.onLastFdClosed;
@@ -306,7 +307,7 @@ export class KernelProcessTable {
     };
   }
 
-  createProcess(options: CreateProcessOptions, fds?: ProcessFdTable): KernelProcessState {
+  createProcess(options: CreateProcessOptions, fds?: ProcessFdTable): FsContext {
     return this.commitChild(this.buildProcess(options, fds));
   }
 
@@ -315,13 +316,13 @@ export class KernelProcessTable {
     options: CreateProcessOptions,
     fds?: ProcessFdTable,
     sourceContext?: number,
-  ): KernelProcessState {
+  ): FsContext {
     const proc = this.buildProcess(options, fds);
     proc.staged = true;
     return this.commitChild(proc, sourceContext);
   }
 
-  private buildProcess(options: CreateProcessOptions, fds?: ProcessFdTable): KernelProcessState {
+  private buildProcess(options: CreateProcessOptions, fds?: ProcessFdTable): FsContext {
     const { context } = options;
     this.assertContextAvailable(context);
     const task = options.task ?? NO_TASK_BINDING;
@@ -333,7 +334,7 @@ export class KernelProcessTable {
       );
     }
     const caller = cloneCaller(options.caller ?? ROOT_CALLER, context);
-    const proc: KernelProcessState = {
+    const proc: FsContext = {
       context,
       contextKey: BigInt(context),
       taskPid: task.taskPid,
@@ -414,7 +415,7 @@ export class KernelProcessTable {
     sourceContext: number,
     caller: CallerContext,
     task?: TaskBinding,
-  ): KernelProcessState {
+  ): FsContext {
     const proc = this.processes.get(context);
     if (mode === "adopt") {
       if (proc?.alive && proc.pendingPort !== undefined) return proc;
@@ -470,7 +471,7 @@ export class KernelProcessTable {
     const childFds = cloneStageFds(parent.fds, req, lineage.lockOwner);
     childFds.setStaged(true);
     let childCwd: RetainedDirRef | undefined;
-    let staged: KernelProcessState;
+    let staged: FsContext;
     try {
       childCwd = parent.cwdRef ? this.engine.cloneRetainedDirectory(parent.cwdRef) : undefined;
       staged = this.createStaged(
@@ -537,7 +538,7 @@ export class KernelProcessTable {
     }
   }
 
-  private resolveStageParent(req: StageContextRequest): KernelProcessState {
+  private resolveStageParent(req: StageContextRequest): FsContext {
     if (req.parentContextKey !== undefined) {
       const byKey = this.getByContextKey(req.parentContextKey);
       if (!byKey) {
@@ -553,7 +554,7 @@ export class KernelProcessTable {
   }
 
   private async applyStageAction(
-    staged: KernelProcessState,
+    staged: FsContext,
     action: StageFileAction,
     runState: StageRunState,
   ): Promise<void> {
@@ -599,7 +600,7 @@ export class KernelProcessTable {
     }
   }
 
-  private requireStageRootAuthority(staged: KernelProcessState, rootFd: number | undefined): void {
+  private requireStageRootAuthority(staged: FsContext, rootFd: number | undefined): void {
     if (rootFd === undefined) return;
     const entry = staged.fds.get(rootFd);
     if (!entry || entry.ofd.isClosed || entry.ofd.resource.kind !== OfdResourceKind.VFS) {
@@ -615,7 +616,7 @@ export class KernelProcessTable {
   }
 
   private async applyStageFchdir(
-    staged: KernelProcessState,
+    staged: FsContext,
     action: Extract<StageFileAction, { readonly kind: "fchdir" }>,
   ): Promise<void> {
     const entry = staged.fds.get(action.fd);
@@ -635,7 +636,7 @@ export class KernelProcessTable {
     return (await this.reconstructStagedCwd(proc)) ?? null;
   }
 
-  private async reconstructStagedCwd(staged: KernelProcessState): Promise<string | undefined> {
+  private async reconstructStagedCwd(staged: FsContext): Promise<string | undefined> {
     if (!staged.cwdRef) return "/";
     try {
       const bytes = await this.withCwdRef(staged.context, async (cwd) => {
@@ -650,7 +651,7 @@ export class KernelProcessTable {
   }
 
   private async applyStageOpen(
-    staged: KernelProcessState,
+    staged: FsContext,
     action: Extract<StageFileAction, { readonly kind: "open" }>,
     runState: StageRunState,
   ): Promise<void> {
@@ -748,7 +749,7 @@ export class KernelProcessTable {
   }
 
   private async installStagePreopens(
-    staged: KernelProcessState,
+    staged: FsContext,
     preopens: readonly StagePreopenSpec[],
   ): Promise<number[]> {
     const fds: number[] = [];
@@ -813,7 +814,7 @@ export class KernelProcessTable {
       keepRuntimeBand: true,
     });
     const childCwd = parent.cwdRef ? this.engine.cloneRetainedDirectory(parent.cwdRef) : undefined;
-    let child: KernelProcessState;
+    let child: FsContext;
     try {
       child = this.createStaged(
         {
@@ -940,7 +941,7 @@ export class KernelProcessTable {
     await Promise.all(releases);
   }
 
-  ensureProcess(caller: CallerContext): KernelProcessState {
+  ensureProcess(caller: CallerContext): FsContext {
     const existing = this.processes.get(caller.contextKey);
     if (!existing) this.assertUnusedContext(caller.contextKey);
     if (existing) {
@@ -952,12 +953,12 @@ export class KernelProcessTable {
     return this.createProcess({ context: caller.contextKey, caller });
   }
 
-  getProcess(context: number): KernelProcessState | undefined {
+  getProcess(context: number): FsContext | undefined {
     const proc = this.processes.get(context);
     return proc?.alive ? proc : undefined;
   }
 
-  getByContextKey(key: bigint): KernelProcessState | undefined {
+  getByContextKey(key: bigint): FsContext | undefined {
     return this.getProcess(contextOfKey(key));
   }
 
@@ -973,7 +974,7 @@ export class KernelProcessTable {
     return proc !== undefined && !proc.alive;
   }
 
-  requireProcess(context: number, expectedIncarnation?: bigint): KernelProcessState {
+  requireProcess(context: number, expectedIncarnation?: bigint): FsContext {
     const proc = this.processes.get(context);
     if (!proc || !proc.alive) {
       throw new VfsErrnoError(Errno.ESRCH, `Context ${context} is not active`);
@@ -1043,7 +1044,7 @@ export class KernelProcessTable {
   }
 
   /** The fork child borrowing `parentContextKey`'s lane; a parent has at most one. */
-  private activeForkChildForParent(parentContextKey: bigint): KernelProcessState | undefined {
+  private activeForkChildForParent(parentContextKey: bigint): FsContext | undefined {
     for (const record of this.forkChildren.values()) {
       if (record.parentContextKey === parentContextKey)
         return this.getByContextKey(record.childContextKey);
@@ -1208,7 +1209,7 @@ export class KernelProcessTable {
     parentContext: number,
     childContext: number,
     childTaskPid: number = NO_TASK,
-  ): Promise<KernelProcessState> {
+  ): Promise<FsContext> {
     const parent = this.requireProcess(parentContext);
     this.assertContextAvailable(childContext);
     const childCaller = cloneCaller(parent.caller, childContext);
@@ -1218,7 +1219,7 @@ export class KernelProcessTable {
         lockOwnerPid: lockOwnerOf(childContext, childTaskPid),
         keepReservations: true,
       });
-      const child: KernelProcessState = {
+      const child: FsContext = {
         context: childContext,
         contextKey: BigInt(childContext),
         taskPid: childTaskPid,
@@ -1250,7 +1251,7 @@ export class KernelProcessTable {
     oldContext: number,
     newContext: number,
     opts?: { readonly slotTable?: SharedSlotTableWriter },
-  ): KernelProcessState {
+  ): FsContext {
     const prev = this.requireProcess(oldContext);
     this.assertUnusedContext(newContext);
     this.assertContextAvailable(newContext);
@@ -1302,30 +1303,6 @@ export class KernelProcessTable {
     const proc = this.getByContextKey(contextKey);
     if (proc) return this.retireContext(proc.context);
     return this.retiringByKey.get(contextKey) ?? Promise.resolve();
-  }
-
-  /**
-   * K7 `exec()`: detach every `FD_CLOEXEC` descriptor, bump the `procfs` generation and swap
-   * process metadata synchronously BEFORE any `await`, then release the detached descriptors.
-   */
-  async execProcess(
-    context: number,
-    next: {
-      readonly comm: string;
-      readonly cmdline: readonly string[];
-      readonly exePath: BytePath;
-    },
-  ): Promise<void> {
-    const proc = this.requireProcess(context);
-    // Validate & encode all incoming metadata BEFORE mutating FDs or process state!
-    const nextCmdline = encodeCmdline(next.cmdline);
-    const nextExePath = encodeBytePath(next.exePath);
-    const detached = proc.fds.detachCloexec();
-    proc.generation = this.nextGeneration++;
-    proc.comm = next.comm;
-    proc.cmdline = nextCmdline;
-    proc.exePath = nextExePath;
-    await proc.fds.releaseDetachedEntries(detached);
   }
 
   /** Release a retained cwd ref returned by `swapCwd`. */
@@ -1410,7 +1387,7 @@ export class KernelProcessTable {
 
   /** Register the teardown promise before running synchronous release hooks so listeners join it. */
   private startRelease(
-    proc: KernelProcessState,
+    proc: FsContext,
     mode: "exit" | "retire",
     options?: { readonly releaseCloexecLocks?: boolean },
   ): Promise<void> {
@@ -1430,7 +1407,7 @@ export class KernelProcessTable {
   }
 
   private async release(
-    proc: KernelProcessState,
+    proc: FsContext,
     mode: "exit" | "retire",
     options?: { readonly releaseCloexecLocks?: boolean },
   ): Promise<void> {
@@ -1521,9 +1498,9 @@ export class KernelProcessTable {
    * The context `/proc/<taskPid>` shows: the task's newest published live context. An exec
    * predecessor still draining shows until its successor publishes.
    */
-  private taskImage(taskPid: number): KernelProcessState | undefined {
+  private taskImage(taskPid: number): FsContext | undefined {
     if (taskPid === NO_TASK) return undefined;
-    let newest: KernelProcessState | undefined;
+    let newest: FsContext | undefined;
     for (const proc of this.processes.values()) {
       if (!isProcfsVisible(proc) || proc.taskPid !== taskPid) continue;
       if (!newest || proc.context > newest.context) newest = proc;
@@ -1532,7 +1509,7 @@ export class KernelProcessTable {
   }
 
   /** Publish a fully built record: shared by create, fork and spawn. */
-  private commitChild(proc: KernelProcessState, sourceContext?: number): KernelProcessState {
+  private commitChild(proc: FsContext, sourceContext?: number): FsContext {
     this.processes.set(proc.context, proc);
     adjustCount(this.liveLockOwners, proc.fds.lockOwnerPid, 1);
     if (sourceContext !== undefined) this.onContextInherited?.(sourceContext, proc.context);
@@ -1564,7 +1541,7 @@ interface Lineage {
 }
 
 /** An exec successor keeps its source's task and lock owner, so the task's locks survive (I5). */
-function inheritedLineage(source: KernelProcessState): Lineage {
+function inheritedLineage(source: FsContext): Lineage {
   return { task: taskOf(source), lockOwner: source.fds.lockOwnerPid };
 }
 
@@ -1575,7 +1552,7 @@ function inheritedLineage(source: KernelProcessState): Lineage {
 function lineageOf(
   context: number,
   task: TaskBinding | undefined,
-  source: KernelProcessState | undefined,
+  source: FsContext | undefined,
 ): Lineage {
   if (task) return { task, lockOwner: lockOwnerOf(context, task.taskPid) };
   if (source) return inheritedLineage(source);
@@ -1583,7 +1560,7 @@ function lineageOf(
 }
 
 /** The task a context runs for, as its exec successor inherits it. */
-function taskOf(proc: KernelProcessState): TaskBinding {
+function taskOf(proc: FsContext): TaskBinding {
   return { taskPid: proc.taskPid, parentTaskPid: proc.parentTaskPid };
 }
 
@@ -1593,7 +1570,7 @@ function contextOfKey(key: bigint): number {
 }
 
 /** Listed in `/proc`: live, published, and running for a task. */
-function isProcfsVisible(proc: KernelProcessState): boolean {
+function isProcfsVisible(proc: FsContext): boolean {
   return proc.alive && !proc.staged && proc.taskPid !== NO_TASK;
 }
 

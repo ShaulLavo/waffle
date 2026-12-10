@@ -22,7 +22,7 @@ import {
   type WorkerProcessTransport,
 } from "../proc/worker-client.js";
 import type { VfsEngine } from "../vfs/engine.js";
-import type { KernelProcessTable } from "../vfs/kernel/process-table.js";
+import type { FsContextTable } from "../vfs/kernel/process-table.js";
 import type { VfsConnection, VfsIdentity } from "../vfs/runtime-bridge.js";
 import { VfsGuestClient } from "../vfs/transport/guest-client.js";
 import type { LaneSupervisor } from "../vfs/transport/supervisor.js";
@@ -233,7 +233,7 @@ export async function ownerVfsFixture(options: OwnerVfsOptions = {}) {
   const supervisor = await broker.ready();
   const kernel = host.kernel;
   const hooks = hookKernelRequests(kernel);
-  const processTable = Reflect.get(kernel, "processTable") as KernelProcessTable;
+  const processTable = Reflect.get(kernel, "processTable") as FsContextTable;
   const engine = Reflect.get(kernel, "engine") as VfsEngine;
   const kernelLanes = Reflect.get(
     Reflect.get(kernel, "supervisor") as LaneSupervisor,

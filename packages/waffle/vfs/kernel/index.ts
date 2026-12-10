@@ -21,7 +21,7 @@ export {
   type LastRefDrop,
   type ProcessFdEntry,
 } from "./ofd.js";
-export { KernelProcessTable, type EnterForkChildResult } from "./process-table.js";
+export { FsContextTable, type EnterForkChildResult } from "./process-table.js";
 export { PollEvent, pollDescriptors, type PollTarget } from "./readiness.js";
 export {
   PinWordRegistry,
