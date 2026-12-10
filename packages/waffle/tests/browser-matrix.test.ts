@@ -648,11 +648,13 @@ test.concurrent("CI shards dispatch each command in the full browser matrix exac
   }
   expect(full.commands).toHaveLength(64);
   const operationRunner = "tests/operation-diagnostics-browser-runner.ts";
-  expect(full.commands.filter((command) => command.includes(operationRunner))).toEqual([
+  const operationCommands = (commands: readonly string[]) =>
+    commands.filter((command) => command.includes(operationRunner)).toSorted();
+  expect(operationCommands(parallel.commands)).toEqual([
     JSON.stringify([operationRunner, "chromium"]),
     JSON.stringify([operationRunner, "firefox"]),
-    JSON.stringify([operationRunner, "webkit"]),
   ]);
+  expect(operationCommands(serial.commands)).toEqual([JSON.stringify([operationRunner, "webkit"])]);
   const processGroupsRunner = "tests/process-groups-browser-runner.ts";
   expect(full.commands.filter((command) => command.includes(processGroupsRunner))).toEqual([
     JSON.stringify([processGroupsRunner, "chromium", "firefox"]),
