@@ -24,7 +24,8 @@ async function control(mode: FakeMode, filtered = true) {
         assets: {},
         filter: filtered ? "IndexedDB diskfs commit survives" : undefined,
         scratchRoot: root,
-        cleanupTimeoutMs: 30,
+        // A hung storage delete holds cleanup open, so this short bound is what ends it.
+        cleanupTimeoutMs: mode === "hang-delete" ? 30 : 2000,
         budgets: { ...storageBudgets, heartbeat: 1500, hello: 1000, group: 1500, run: 8000 },
       },
     );

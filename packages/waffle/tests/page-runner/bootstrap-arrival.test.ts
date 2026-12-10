@@ -281,7 +281,7 @@ async function suiteFixture(
     signal,
     scratchRoot: root,
     resultPath: join(root, "result.json"),
-    cleanupTimeoutMs: 100,
+    cleanupTimeoutMs: 2000,
   });
   try {
     await control(running);
