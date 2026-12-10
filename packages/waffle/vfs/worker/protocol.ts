@@ -17,6 +17,7 @@ import { Errno, VfsErrnoError } from "../errno.js";
 import { type WatchBatchKind } from "../../core/watch-batch-kind.js";
 import { objectFreeze } from "../../proc/intrinsics/core.js";
 import type { ImageRecord } from "../kernel/image-record.js";
+import type { TaskBinding } from "../kernel/task-binding.js";
 
 export const REPLY_SEND_FAILED = "REPLY_SEND_FAILED";
 
@@ -356,8 +357,8 @@ export type KernelWorkerRequest =
       readonly targets?: readonly number[];
     }
   /**
-   * Attach a spawned lane: `adopt` the pending record a spawn or exec staged, or `create` an exec
-   * successor's record for a context never used.
+   * Attach a spawned lane: `adopt` the pending record a spawn or exec staged, or `create` one for
+   * a context never used: a spawned child's, which runs for `task`, or an exec successor's.
    */
   | {
       readonly id: number;
@@ -368,6 +369,8 @@ export type KernelWorkerRequest =
       readonly doorbellPort: MessagePort;
       readonly mode: "adopt" | "create";
       readonly sourceContext: number;
+      /** The task a `create` record runs for; absent, it is the source's exec successor. */
+      readonly task?: TaskBinding;
       /** The program a `create` record runs; absent, it keeps the source's. */
       readonly image?: ImageRecord;
       readonly parentCaller: CallerContext;

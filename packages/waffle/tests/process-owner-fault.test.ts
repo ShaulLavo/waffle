@@ -41,8 +41,14 @@ import {
   type WorkerProcessOwner,
 } from "../proc/worker-client.js";
 import { wakeVfsLaneLost } from "../vfs/runtime-bridge.js";
-import { LANE_TOTAL_BYTES } from "../vfs/transport/lane-layout.js";
-import { fakeKernelLane } from "./fixtures/authority-lane.js";
+import {
+  AuthorityOpcode,
+  LANE_TOTAL_BYTES,
+  LaneState,
+  WORD_OPCODE,
+  WORD_OWNER_EPOCH,
+  WORD_STATE,
+} from "../vfs/transport/lane-layout.js";
 import { collectGarbage } from "./collect-garbage.js";
 import { testReservations } from "./fixtures/shared-memory-platform.js";
 import {
@@ -134,23 +140,18 @@ async function fixture(options: FixtureOptions = {}) {
   const diagnostics: unknown[] = [];
   const launched: number[] = [];
   const exited: number[] = [];
-  // The owner's authority lane. Every spawn stages its child's context there: one with no
-  // descriptors is answered, and one that clones descriptors waits on a kernel that never answers.
-  let cloning = false;
-  const served = fakeKernelLane({
-    spawnFds(_source, _child, fds) {
-      if (fds.length === 0) return Promise.resolve([]);
-      cloning = true;
-      return new Promise<number[]>(() => {});
-    },
-    exitProcess: () => Promise.resolve(),
-  });
+  /** The owner's authority lane on a kernel that never answers. */
   const kernel = {
-    lane: served.sab,
-    laneId: served.laneId,
+    lane: new SharedArrayBuffer(LANE_TOTAL_BYTES),
     fenced: [] as number[],
-    /** Whether the owner sent a SPAWN_FDS that clones descriptors. */
-    cloning: () => cloning,
+    /** Whether the owner published a SPAWN_FDS the kernel could take. */
+    cloning(): boolean {
+      const ctrl = new Int32Array(kernel.lane);
+      return (
+        Atomics.load(ctrl, WORD_STATE) === LaneState.REQUEST_READY &&
+        Atomics.load(ctrl, WORD_OPCODE) === AuthorityOpcode.SPAWN_FDS
+      );
+    },
     /** Loses the VFS kernel Worker: the page clears the lane's epoch and wakes it. */
     lose: () => wakeVfsLaneLost({ sab: kernel.lane }),
     /** The page's proof that the kernel Worker stopped. */
@@ -158,6 +159,7 @@ async function fixture(options: FixtureOptions = {}) {
     /** Exits the owner holds until that proof arrives. */
     held: 0,
   };
+  Atomics.store(new Int32Array(kernel.lane), WORD_OWNER_EPOCH, 1);
   const identities = new ProcessIdentityAllocator();
   const table = new ProcessTable(identities);
   const registry = new ExecutableRegistry();
@@ -196,10 +198,10 @@ async function fixture(options: FixtureOptions = {}) {
         openSpawnLane(stopped: () => void) {
           kernel.stop = stopped;
           return {
-            laneId: served.laneId,
+            laneId: 7,
             sab: kernel.lane,
-            ownerEpoch: served.ownerEpoch,
-            port: served.port,
+            ownerEpoch: 1,
+            port: new MessageChannel().port2,
           };
         },
         async fenceSpawnLane(laneId: number) {
@@ -257,7 +259,6 @@ async function fixture(options: FixtureOptions = {}) {
     async close() {
       descriptors.dispose();
       await broker.dispose().catch(() => {});
-      served.close();
     },
   };
 }
@@ -289,7 +290,7 @@ test("an owner error between the prepare and commit turns refuses the spawn and 
     await until(() => park.reached.includes("prepared"), "the prepare turn");
     f.worker().fail();
     await expectTornDown(f, spawn);
-    expect(f.kernel.fenced).toEqual([f.kernel.laneId]);
+    expect(f.kernel.fenced).toEqual([7]);
   } finally {
     await f.close();
   }
@@ -303,7 +304,7 @@ test("terminating the owner while it waits on SPAWN_FDS fences the port that cre
     f.worker().fail("terminated during SPAWN_FDS");
     await expectTornDown(f, spawn);
     // The kernel reaps whatever is still pending under the fenced tag.
-    expect(f.kernel.fenced).toEqual([f.kernel.laneId]);
+    expect(f.kernel.fenced).toEqual([7]);
   } finally {
     await f.close();
   }
@@ -399,7 +400,7 @@ test("a failed owner stop still rejects pending spawns and fences kernel admissi
       worker.fail();
       expect(f.broker.processFault()?.error).toMatchObject({ name: "ProcessOwnerFault" });
       await expectTornDown(f, spawn);
-      expect(f.kernel.fenced).toEqual([f.kernel.laneId]);
+      expect(f.kernel.fenced).toEqual([7]);
       await f.broker.processFaultSettled();
       expect(stop).toHaveBeenCalledTimes(2);
       f.broker.suspend();
@@ -504,7 +505,7 @@ test("a launch post that throws before delivery settles the published child's wi
     expect(published).toBeDefined();
     expect(armedAtThrow).toBe(true);
     expect(unresolvedAtThrow).toBe(true);
-    expect(f.kernel.fenced).toEqual([f.kernel.laneId]);
+    expect(f.kernel.fenced).toEqual([7]);
     // Post-publication failure: the published row stays in the directory and stays unconfirmed.
     const child = findDirectoryProcess(f.root, published!.pid);
     expect(child).toBeDefined();
@@ -549,7 +550,7 @@ test("a launch post throw holds the published child's witness until a failed own
       await expectTornDown(f, spawn);
       await f.broker.processFaultSettled();
       expect(published).toBeDefined();
-      expect(f.kernel.fenced).toEqual([f.kernel.laneId]);
+      expect(f.kernel.fenced).toEqual([7]);
       // Owner stop has not succeeded yet: witness must stay armed while the owner could still run.
       expect(Atomics.load(processRow(f.root.directory, published!.slot), STAMP_WITNESS)).toBe(
         packedControl(published!.pid, 1),
@@ -660,10 +661,8 @@ test("losing the VFS kernel while the owner waits on SPAWN_FDS refuses that spaw
     expect(await settles(spawn, "the claimed spawn")).toMatchObject({ errno: 29 });
     // The rollback released the stamp unit: a drain sees no admission in flight.
     expect(() => directoryAdmissionVersion(f.root.directory)).not.toThrow();
-    // The owner did not fault. A later spawn stages its context on the lost kernel too, so
-    // it fails with the same EIO.
-    const later = f.spawn().catch((error: unknown) => error);
-    expect(await settles(later, "a later spawn")).toMatchObject({ errno: 29 });
+    // The owner still serves: a spawn that needs no kernel fds succeeds.
+    expect(await settles(f.spawn(), "a later spawn")).toBeGreaterThan(0);
     expect(f.diagnostics).toEqual([]);
   } finally {
     await f.close();
