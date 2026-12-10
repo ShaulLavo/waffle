@@ -214,7 +214,7 @@ fn three_frames_round_trip() {
             ["i64 121", "i32 1", "i64 22", "i32 2"],
             "the plain program"
         );
-        let forks = compare(&engine, &instrumented, &expected)
+        let forks = compare(&engine, &plain, &instrumented, &expected)
             .unwrap_or_else(|mismatch| panic!("{levers:?}: {mismatch:?}"));
         assert_eq!(forks, Comparison::Matched { forks: 2 }, "{levers:?}");
         assert_eq!(
@@ -251,7 +251,7 @@ fn deep_stack_grows_the_arena_and_reuses_chunks() {
         let built = build(&deep("2"), levers);
         let expected = reference(&engine, &built.plain);
         returned(&expected);
-        let forks = compare(&engine, &built.instrumented, &expected)
+        let forks = compare(&engine, &built.plain, &built.instrumented, &expected)
             .unwrap_or_else(|mismatch| panic!("{levers:?}: {mismatch:?}"));
         assert_eq!(forks, Comparison::Matched { forks: 3 }, "{levers:?}");
         for resume in [Resume::SameInstance, Resume::FreshInstance] {
@@ -285,7 +285,7 @@ fn oracle_flags_an_unsaved_local() {
         Levers::default(),
     );
     let expected = reference(&engine, &built.plain);
-    let mismatch = compare(&engine, &built.instrumented, &expected)
+    let mismatch = compare(&engine, &built.plain, &built.instrumented, &expected)
         .expect_err("a frame that skips a live local must not match");
     assert_eq!(mismatch.resume, Resume::SameInstance);
     assert_eq!(mismatch.actual.logs[0], "i64 81", "$y came back as 0");
@@ -303,7 +303,7 @@ fn fresh_instance_flags_an_unsaved_global() {
     let expected = reference(&engine, &built.plain);
     let same = transformed(&engine, &built.instrumented, Resume::SameInstance);
     assert_eq!((&same.logs, &same.end), (&expected.logs, &expected.end));
-    let mismatch = compare(&engine, &built.instrumented, &expected)
+    let mismatch = compare(&engine, &built.plain, &built.instrumented, &expected)
         .expect_err("a root that skips a global must not match on a fresh instance");
     assert_eq!(mismatch.resume, Resume::FreshInstance);
     assert_eq!(mismatch.actual.logs[1], "i32 0", "$g came back as 0");
@@ -464,7 +464,7 @@ fn oracle_matches_a_program_trap() {
             function: Some(String::from("da")),
         });
         assert_eq!(expected.end, program_trap);
-        let forks = compare(&engine, &built.instrumented, &expected)
+        let forks = compare(&engine, &built.plain, &built.instrumented, &expected)
             .unwrap_or_else(|mismatch| panic!("{levers:?}: {mismatch:?}"));
         assert_eq!(forks, Comparison::Matched { forks: 1 }, "{levers:?}");
     }
@@ -478,7 +478,7 @@ fn oracle_flags_a_trap_that_is_not_the_programs() {
     for levers in BOTH_ENCODINGS {
         let built = build(&traps_after_fork(&da_instrumented(99, "")), levers);
         let expected = reference(&engine, &built.plain);
-        let mismatch = compare(&engine, &built.instrumented, &expected)
+        let mismatch = compare(&engine, &built.plain, &built.instrumented, &expected)
             .expect_err("a trap in the pass's pop must not match the program's trap");
         let End::Trapped(trap) = &mismatch.actual.end else {
             panic!("{levers:?}: {mismatch:?}");
@@ -494,7 +494,7 @@ fn oracle_flags_a_trap_that_is_not_the_programs() {
 
         let divides = "i32.const 1 i32.const 0 i32.div_u drop";
         let built = build(&traps_after_fork(&da_instrumented(4, divides)), levers);
-        let mismatch = compare(&engine, &built.instrumented, &expected)
+        let mismatch = compare(&engine, &built.plain, &built.instrumented, &expected)
             .expect_err("a different trap code must not match");
         let End::Trapped(trap) = &mismatch.actual.end else {
             panic!("{levers:?}: {mismatch:?}");
@@ -563,7 +563,7 @@ fn compare_da(
     );
     let expected = reference(&engine, &built.plain);
     returned(&expected);
-    compare(&engine, &built.instrumented, &expected)
+    compare(&engine, &built.plain, &built.instrumented, &expected)
 }
 
 /// A frame that writes linear memory after the fork and a global the program exports: the oracle
@@ -607,21 +607,195 @@ fn oracle_compares_memory_the_program_grew() {
     assert_eq!(mismatch.reason, Reason::Memory { address: 131_200 });
 }
 
-/// A 64-byte arena makes the capture grow a chunk. When the program grew memory before that,
-/// the chunk is the last page and comes out of the comparison. When it grows memory after, its
-/// page lies above the chunk, at another address than in the reference, and the case is
-/// incomparable.
+/// Grows memory by a page, stores `value` 128 bytes into it and logs the memory size. A program
+/// grown above an arena chunk finds that page, and that size, one page higher than the plain
+/// program does.
+fn grow_page(value: u32) -> String {
+    format!(
+        "i32.const 1 memory.grow i32.const 16 i32.shl i32.const {value} i32.store offset=128
+      memory.size call $log"
+    )
+}
+
+/// The address `grow_page` stores to when a 64-byte arena's chunk takes the page above the
+/// fixture's two.
+const ABOVE_THE_CHUNK: usize = 3 * 65_536 + 128;
+
+/// Compares `$da` over a 64-byte arena, so that its capture grows a chunk.
+fn over_a_chunk(program: &Program) -> Result<Comparison, oracle::Mismatch> {
+    let engine = engine();
+    let built = build(program, Levers::default());
+    let chunks = transformed(&engine, &built.instrumented, Resume::SameInstance).chunk_pages;
+    assert_eq!(chunks.len(), 1);
+    let expected = reference(&engine, &built.plain);
+    returned(&expected);
+    compare(&engine, &built.plain, &built.instrumented, &expected)
+}
+
+/// Memory the program grows before a chunk lies below it, and memory it grows after lies above
+/// it. Both compare: the reference grows memory by the chunk's pages at the matching `suspend`
+/// call, so the program's pages and the sizes it reads match the transformed run's.
 #[test]
-fn arena_chunks_leave_memory_comparable_unless_the_program_grows_past_them() {
-    let store = grow_and_store(7);
-    let before = compare_da(&store, "", "", 64);
+fn program_growth_on_either_side_of_a_chunk_is_compared() {
+    let grow = grow_page(7);
+    let before = over_a_chunk(&da(1, &grow, "", "", 64));
     assert_eq!(before.ok(), Some(Comparison::Matched { forks: 1 }));
-    let after = compare_da("", &store, &store, 64);
-    assert_eq!(after.ok(), Some(Comparison::Incomparable));
+    let after = over_a_chunk(&da(1, "", &grow, &grow, 64));
+    assert_eq!(after.ok(), Some(Comparison::Matched { forks: 1 }));
+
+    let wrong = grow_page(8);
+    let mismatch = over_a_chunk(&da(1, "", &grow, &wrong, 64))
+        .expect_err("a different byte above a chunk must not match");
+    assert_eq!(
+        mismatch.reason,
+        Reason::Memory {
+            address: ABOVE_THE_CHUNK
+        }
+    );
+
+    let low = "i32.const 200 i32.const 7 i32.store";
+    let mismatch = over_a_chunk(&da(1, "", &format!("{grow} {low}"), &grow, 64))
+        .expect_err("a different byte below a chunk must not match");
+    assert_eq!(mismatch.reason, Reason::Memory { address: 200 });
+}
+
+/// A root that drops `$h` from its record loses it only on the fresh instance, and growth past a
+/// chunk doesn't stop that path from running.
+#[test]
+fn growth_past_a_chunk_still_compares_the_fresh_instance() {
+    let grow = grow_page(7);
+    let mut program = da(1, "i32.const 9 global.set $h", &grow, &grow, 64);
+    program.saved_globals.clear();
+    let mismatch = over_a_chunk(&program).expect_err("an unsaved global must not match");
+    assert_eq!(mismatch.resume, Resume::FreshInstance);
+    assert_eq!(mismatch.reason, Reason::Observed);
+}
+
+/// A transformed run that points the spare list at a program page after its last capture can't
+/// hide that page: only chunks a capture grew leave the comparison.
+#[test]
+fn a_corrupt_spare_list_hides_no_program_page() {
+    let spare_head = ARENA + abi::header::SPARE_HEAD;
+    let write = |value: u32| format!("i32.const 67584 i32.const {value} i32.store");
+    let corrupt = format!(
+        "i32.const {spare_head} i32.const 65536 i32.store {}",
+        write(8)
+    );
+    let mismatch = compare_da("", &write(7), &corrupt, abi::STATIC_ARENA_BYTES)
+        .expect_err("a different byte in a page the spare list names must not match");
+    assert_eq!(mismatch.reason, Reason::Memory { address: 67_584 });
+}
+
+/// `$spam` logs 0 until `$n` entries are logged, the last one `$last`.
+const SPAM: &str = r#"
+    (func $spam (param $n i32) (param $last i32)
+      (block $done
+        (loop $more
+          (br_if $done (i32.le_u (local.get $n) (i32.const 1)))
+          (call $log (i32.const 0))
+          (local.set $n (i32.sub (local.get $n) (i32.const 1)))
+          (br $more)))
+      (call $log (local.get $last)))"#;
+
+/// A value logged after the entries the oracle keeps as text is still compared.
+#[test]
+fn a_log_past_the_kept_entries_is_compared() {
+    let logs = |last: u32| format!("i32.const 5000 i32.const {last} call $spam");
+    let (plain, wrong) = (logs(7), logs(8));
+    let engine = engine();
+    let mut program = da(1, "", &plain, &plain, abi::STATIC_ARENA_BYTES);
+    program.plain += SPAM;
+    program.instrumented += SPAM;
+    let built = build(&program, Levers::default());
+    let expected = reference(&engine, &built.plain);
+    returned(&expected);
+    assert!(expected.logged.log_count > oracle::MAX_LOGS as u64);
+    let matched = compare(&engine, &built.plain, &built.instrumented, &expected);
+    assert_eq!(matched.ok(), Some(Comparison::Matched { forks: 1 }));
+
+    let mut program = da(1, "", &plain, &wrong, abi::STATIC_ARENA_BYTES);
+    program.plain += SPAM;
+    program.instrumented += SPAM;
+    let built = build(&program, Levers::default());
+    let mismatch = compare(&engine, &built.plain, &built.instrumented, &expected)
+        .expect_err("a different value at entry 5,000 must not match");
+    assert_eq!(mismatch.reason, Reason::Observed);
+}
+
+/// A reference that logs 7 after the fork and then spins runs out of fuel. A transformed run
+/// that spins before the log never reaches the reference's last entry and is flagged.
+#[test]
+fn a_prefix_needs_the_reference_logs() {
+    let engine = engine();
+    let spin = "loop $spin br $spin end";
+    let logged = format!("i32.const 7 call $log {spin}");
+    let faithful = build(
+        &da(1, "", &logged, &logged, abi::STATIC_ARENA_BYTES),
+        Levers::default(),
+    );
+    let expected = reference(&engine, &faithful.plain);
+    assert_eq!(expected.end, End::OutOfFuel);
+    let comparison = compare(&engine, &faithful.plain, &faithful.instrumented, &expected);
+    assert_eq!(comparison.ok(), Some(Comparison::Prefix));
+
+    let early = format!("{spin} i32.const 7 call $log");
+    let stuck = build(
+        &da(1, "", &logged, &early, abi::STATIC_ARENA_BYTES),
+        Levers::default(),
+    );
+    let mismatch = compare(&engine, &stuck.plain, &stuck.instrumented, &expected)
+        .expect_err("a run that stops before the reference's logs must not match");
+    assert_eq!(mismatch.reason, Reason::Prefix);
+}
+
+/// A reference that calls `suspend` past the fork limit needs a transformed run that captures
+/// up to the limit. One that never captures is flagged.
+#[test]
+fn a_reference_past_the_fork_limit_needs_the_captures() {
+    let engine = engine();
+    let calls = oracle::MAX_FORKS as usize + 6;
+    let mut program = da(calls, "", "", "", abi::STATIC_ARENA_BYTES);
+    program.instrumented = program
+        .instrumented
+        .replace("call $__wafflify_leaf", "drop drop i32.const 1");
+    let built = build(&program, Levers::default());
+    let expected = reference(&engine, &built.plain);
+    returned(&expected);
+    let mismatch = compare(&engine, &built.plain, &built.instrumented, &expected)
+        .expect_err("a run that never captures must not match");
+    assert_eq!(
+        mismatch.reason,
+        Reason::Forks {
+            expected: calls as u32,
+            actual: 0
+        }
+    );
+}
+
+/// A call site the pass left on the `wafflify.suspend` import reaches the host, which answers
+/// it. That is the pass's mistake, not a capture.
+#[test]
+fn a_call_left_on_the_import_is_flagged() {
+    let mut program = da(1, "", "", "", abi::STATIC_ARENA_BYTES);
+    program.prelude = format!(
+        r#"(import "wafflify" "suspend" (func $host_suspend (param i32 i32) (result i32)))
+    {}"#,
+        program.prelude
+    );
+    program.instrumented = program
+        .instrumented
+        .replace("call $__wafflify_leaf", "call $host_suspend");
+    let engine = engine();
+    let built = build(&program, Levers::default());
+    let expected = reference(&engine, &built.plain);
+    returned(&expected);
+    let mismatch = compare(&engine, &built.plain, &built.instrumented, &expected)
+        .expect_err("a host answer must not count as a capture");
+    assert_eq!(mismatch.reason, Reason::HostSuspend { calls: 1 });
 }
 
 /// A frame that captures again each time it resumes never finishes. The reference called
-/// `suspend` once, so the run that hits the fork limit is a mismatch, not an incomparable case.
+/// `suspend` once, so the run that hits the fork limit is a mismatch.
 #[test]
 fn oracle_flags_a_rewind_that_never_completes() {
     let recapture = "i32.const 1024 i32.const 65536 call $__wafflify_leaf local.set $t
@@ -660,7 +834,7 @@ fn oracle_flags_a_trap_mid_rewind() {
       unreachable)"#;
     let built = build(&traps_after_fork(da), Levers::default());
     let expected = reference(&engine, &built.plain);
-    let mismatch = compare(&engine, &built.instrumented, &expected)
+    let mismatch = compare(&engine, &built.plain, &built.instrumented, &expected)
         .expect_err("a trap mid-rewind must not match a trap after the fork");
     assert_eq!(mismatch.actual.end, expected.end);
     assert_eq!(
@@ -683,14 +857,14 @@ fn a_program_that_forks_past_the_limit_is_compared_by_prefix() {
     );
     let expected = reference(&engine, &faithful.plain);
     assert_eq!(expected.suspends, calls as u32);
-    let comparison = compare(&engine, &faithful.instrumented, &expected);
+    let comparison = compare(&engine, &faithful.plain, &faithful.instrumented, &expected);
     assert_eq!(comparison.ok(), Some(Comparison::Prefix));
 
     let six = build(
         &da(calls, "", "", "i64.const 6 return", abi::STATIC_ARENA_BYTES),
         Levers::default(),
     );
-    let mismatch = compare(&engine, &six.instrumented, &expected)
+    let mismatch = compare(&engine, &six.plain, &six.instrumented, &expected)
         .expect_err("a different value before the limit must not match");
     assert_eq!(mismatch.reason, Reason::Prefix);
 }
@@ -789,7 +963,7 @@ fn records_round_trip_across_chains_of_grown_chunks() {
         let built = build(&chain(even, odd, &depths, "2"), Levers::default());
         let expected = reference(&engine, &built.plain);
         returned(&expected);
-        let forks = compare(&engine, &built.instrumented, &expected)
+        let forks = compare(&engine, &built.plain, &built.instrumented, &expected)
             .unwrap_or_else(|mismatch| panic!("{even}/{odd}: {mismatch:?}"));
         assert_eq!(
             forks,
@@ -816,7 +990,7 @@ fn spare_chunks_keep_memory_flat_across_forks_of_varied_depth() {
         let built = build(&chain(even, odd, &depths, "2"), Levers::default());
         let expected = reference(&engine, &built.plain);
         returned(&expected);
-        compare(&engine, &built.instrumented, &expected)
+        compare(&engine, &built.plain, &built.instrumented, &expected)
             .unwrap_or_else(|mismatch| panic!("{even}/{odd}: {mismatch:?}"));
         for resume in [Resume::SameInstance, Resume::FreshInstance] {
             let pages = transformed(&engine, &built.instrumented, resume).pages;

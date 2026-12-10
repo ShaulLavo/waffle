@@ -22,6 +22,7 @@ use crate::abi::{self, Mode, chunk, header, record};
 use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cell::Cell;
 use wasm_encoder::reencode::{Reencode, RoundtripReencoder};
 use wasm_encoder::{BlockType, Encode, Function, Instruction, MemArg, MemArgTarget};
 use wasmparser::ValType;
@@ -250,6 +251,8 @@ pub struct Shared {
     /// `layouts + 2i + 1` (restore).
     pub layouts: Vec<Vec<ValType>>,
     layout_index: BTreeMap<Vec<u8>, u32>,
+    /// The record size [`grow`] sized the chunks for, once it is built.
+    chunk_class: Cell<Option<u32>>,
 }
 
 impl Shared {
@@ -266,7 +269,19 @@ impl Shared {
             types,
             layouts: Vec::new(),
             layout_index: BTreeMap::new(),
+            chunk_class: Cell::new(None),
         }
+    }
+
+    /// Debug builds check that a record fits the chunks [`grow`] was built for. The class is
+    /// only as large as the records known when `grow` was built, so a later, larger record would
+    /// trap at run time.
+    fn check_chunk_class(&self, record: u32) {
+        debug_assert!(
+            self.chunk_class.get().is_none_or(|class| record <= class),
+            "a {record}-byte record is above the chunk class: build `grow` after every layout \
+             and the globals image"
+        );
     }
 
     /// The largest record a push asks for: a layout's record or the globals image.
@@ -286,6 +301,7 @@ impl Shared {
         let index = match self.layout_index.get(&key) {
             Some(index) => *index,
             None => {
+                self.check_chunk_class(record_bytes(layout)?);
                 let index = self.layouts.len() as u32;
                 self.layouts.push(Vec::from(layout));
                 self.layout_index.insert(key, index);
@@ -703,6 +719,7 @@ pub fn root(
     let types: Vec<ValType> = saved_globals.iter().map(|(_, ty)| *ty).collect();
     let payload = payload_bytes(&types)?;
     let size = payload + record::TRAILER_BYTES;
+    shared.check_chunk_class(size);
     let mut code = Vec::new();
     mode_is(&mut code, g, Mode::Rewind, true);
     code.push(Instruction::If(BlockType::Empty));
@@ -902,6 +919,13 @@ pub fn chunk_pages(largest_record: u32) -> u32 {
 /// flat once the deepest fork's chunks exist. A refused growth sets FAILED. A `need` above
 /// `largest_record` breaks the pass's own sizing and traps.
 pub fn grow(shared: &Shared, largest_record: u32) -> Function {
+    debug_assert!(
+        shared
+            .largest_record(&[])
+            .is_ok_and(|layouts| layouts <= largest_record),
+        "a layout's record is above the chunk class of {largest_record} bytes"
+    );
+    shared.chunk_class.set(Some(largest_record));
     let g = &shared.globals;
     let pages = chunk_pages(largest_record);
     let (need, base, capacity) = (0, 1, 2);
@@ -1211,6 +1235,18 @@ mod tests {
         assert_eq!(chunk_pages(PAGE_BYTES - slack), 1);
         assert_eq!(chunk_pages(PAGE_BYTES - slack + 1), 2);
         assert_eq!(chunk_pages(MAX_RECORD_BYTES), 17);
+    }
+
+    /// `grow` fixes the chunk size, so a layout registered after it must still fit its chunks.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "chunk class")]
+    fn a_layout_registered_after_growth_must_fit_its_chunks() {
+        let mut shared = shared(Levers::default());
+        shared.layout_helpers(&[I32]).expect("layout");
+        let class = shared.largest_record(&[]).expect("records");
+        grow(&shared, class);
+        let _ = shared.layout_helpers(&[I64, I64]);
     }
 
     /// The oracle tells a trap in generated code from a program trap by this prefix.

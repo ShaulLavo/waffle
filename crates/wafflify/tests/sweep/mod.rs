@@ -27,12 +27,13 @@
 //! Each prepared module goes through a [`Pass`]. A module the pass rejects is counted by rule.
 //! Otherwise the oracle runs the input as the reference and the pass's output on both resume
 //! paths, and a difference is recorded as a mismatch. A reference that runs out of fuel,
-//! overflows the stack or forks past the oracle's limit is compared by log prefix.
+//! overflows the stack or forks past the oracle's limit is compared up to where it stopped:
+//! the output must get as far, logging the same entries and capturing as often.
 //! `WAFFLIFY_FUZZ_CASES` and `WAFFLIFY_FUZZ_SEED` widen a local run.
 
 #![allow(dead_code)]
 
-use crate::oracle::{Comparison, MEMORY_EXPORT, Mismatch, compare, reference};
+use crate::oracle::{Comparison, MEMORY_EXPORT, Mismatch, Suspends, compare_with, reference};
 use arbitrary::Unstructured;
 use std::collections::BTreeMap;
 use wafflify::abi;
@@ -81,6 +82,12 @@ pub enum Applied {
 /// bug in the pass, and fails the sweep.
 pub trait Pass {
     fn apply(&self, wasm: &[u8], case: u64) -> Result<Applied, String>;
+
+    /// Whether the pass's output may call the host's `wafflify.suspend`: only a stand-in that
+    /// keeps the import does.
+    fn suspends(&self) -> Suspends {
+        Suspends::Captured
+    }
 }
 
 /// The sweep's size and seed.
@@ -118,7 +125,7 @@ pub struct Tally {
     pub wrote_memory: u64,
     /// Cases both runs finished and matched, with memory compared.
     pub compared: u64,
-    /// Cases whose reference couldn't finish, matched by log prefix.
+    /// Cases whose reference couldn't finish, matched up to where it stopped.
     pub prefix: u64,
     /// Locals the reference runs logged after a site.
     pub local_logs: u64,
@@ -129,7 +136,6 @@ pub struct Tally {
     /// wasm-smith produced nothing usable, by reason.
     pub skipped: u64,
     pub skips: BTreeMap<&'static str, u64>,
-    pub incomparable: u64,
     pub rules: BTreeMap<&'static str, u64>,
     pub mismatches: Vec<(u64, Mismatch)>,
 }
@@ -179,14 +185,13 @@ pub fn run(pass: &impl Pass, sweep: Sweep) -> Tally {
         let local_logs = expected.logs.iter().filter(|log| log.starts_with("i64 "));
         tally.local_logs += local_logs.count() as u64;
         tally.wrote_memory += u64::from(expected.wrote_memory());
-        match compare(&engine, &output, &expected) {
+        match compare_with(&engine, &wasm, &output, &expected, pass.suspends()) {
             Ok(Comparison::Matched { forks }) => {
                 tally.compared += 1;
                 tally.forked += u64::from(forks > 0);
                 tally.forks += u64::from(forks);
             }
             Ok(Comparison::Prefix) => tally.prefix += 1,
-            Ok(Comparison::Incomparable) => tally.incomparable += 1,
             Err(mismatch) => tally.mismatches.push((case, mismatch)),
         }
     }

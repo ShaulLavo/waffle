@@ -170,6 +170,10 @@ impl Pass for AbiOnly {
     fn apply(&self, wasm: &[u8], _case: u64) -> Result<Applied, String> {
         Ok(Applied::Output(self.rewrite(wasm)))
     }
+
+    fn suspends(&self) -> oracle::Suspends {
+        oracle::Suspends::HostAnswered
+    }
 }
 
 struct RejectAll;
@@ -197,8 +201,8 @@ fn a_faithful_pass_matches_every_case() {
         "{:?}",
         tally.mismatches.first()
     );
-    // Every prepared case ran: none was rejected, a reference that couldn't finish was compared
-    // by prefix, and no program grows memory past the arena's chunks.
+    // Every prepared case ran: none was rejected, and a reference that couldn't finish was
+    // compared by prefix.
     assert!(tally.compared > 0, "{tally:?}");
     assert!(tally.prefix > 0, "{tally:?}");
     assert_eq!(tally.compared + tally.prefix, tally.prepared, "{tally:?}");
@@ -233,5 +237,5 @@ fn rejections_are_counted_by_rule() {
     assert!(tally.prepared * 10 >= sweep().cases * 9, "{tally:?}");
     assert_eq!(tally.rejected, tally.prepared);
     assert_eq!(tally.rules.get("unroutable"), Some(&tally.prepared));
-    assert_eq!(tally.compared + tally.prefix + tally.incomparable, 0);
+    assert_eq!(tally.compared + tally.prefix, 0);
 }

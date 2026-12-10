@@ -5,20 +5,31 @@
 //! returns on resume. The transformed run drives only the ABI exports of §4.6: it calls `_start`,
 //! and each time the instance ends CAPTURED it either rewinds the same instance (the parent's
 //! path) or instantiates the module again, grows the fresh memory to the parent's size, copies
-//! the parent's memory into it and rewinds there (the child's path).
+//! the parent's memory into it and rewinds there (the child's path). A transformed module's
+//! call that reaches the host's `suspend` is a mismatch: the pass must replace every one.
+//!
+//! A capture that grows arena chunks moves every page the program grows later. So when the
+//! transformed run grew chunks, the oracle runs the reference again, and that run grows memory
+//! by the same number of pages at the matching `suspend` call. The program's pages, and the
+//! memory sizes it reads, then match the transformed run's.
 //!
 //! When the reference run finishes, each transformed run must:
 //! - capture once per reference `suspend` call;
-//! - log the same values and return the same results;
+//! - log the same values, compared in full through a digest of every entry, and return the
+//!   same results;
 //! - end the same way: a trap must have the same trap code in a function of the same name;
 //! - leave the same exported globals, other than the pass's own;
-//! - leave the same linear memory, with every arena the program passed to `suspend` zeroed and
-//!   the pages of grown arena chunks removed. When the program grew memory after the arena did,
-//!   its pages sit at other addresses in the two runs, and the case is incomparable.
+//! - leave the same linear memory, with every arena the program passed to `suspend` and every
+//!   page of a grown arena chunk zeroed.
 //!
-//! When the reference can't finish (it ran out of fuel, overflowed the native stack or called
-//! `suspend` more than [`MAX_FORKS`] times), the logs must agree up to where the shorter run
-//! stopped, and a transformed run that finished must have logged at least as much.
+//! When the reference can't finish, the transformed run must get as far:
+//! - A reference that called `suspend` more than [`MAX_FORKS`] times needs a run that captures
+//!   [`MAX_FORKS`] times, stops at the next capture, and has logged exactly what the reference
+//!   had at its matching call.
+//! - A reference that ran out of fuel or overflowed the native stack needs a run that logs as
+//!   many entries, the same ones, and captures once per reference `suspend` call before the
+//!   last of them. The oracle stops the run there. Transformed frames are larger, so a run that
+//!   overflows the stack first only has to agree as far as it got.
 //!
 //! Either way, a transformed run is a mismatch when it traps inside a function the pass
 //! generated (named with [`runtime::GENERATED_PREFIX`]), or ends while the pass's mode is CAPTURE
@@ -37,22 +48,24 @@ use std::collections::BTreeSet;
 use wafflify::abi::{self, Mode, chunk, header};
 use wafflify::runtime::{self, PAGE_BYTES, PAGE_SHIFT};
 use wasmtime::{
-    Config, Engine, Extern, Instance, Linker, Module, Store, Trap, Val, ValType, WasmBacktrace,
+    Caller, Config, Engine, Extern, Instance, Linker, Module, Store, Trap, Val, ValType,
+    WasmBacktrace,
 };
 
 /// Fuel for the reference run, so a generated program that loops forever ends.
 pub const FUEL: u64 = 2_000_000;
 /// The transformed run executes more instructions for the same work.
 pub const TRANSFORMED_FUEL: u64 = 8 * FUEL;
-/// Fuel for a transformed run compared by prefix with a reference that couldn't finish. Any
-/// amount keeps the comparison sound; this much reaches past most references' logs.
-pub const PREFIX_FUEL: u64 = 2 * FUEL;
 /// The most captures one run may take.
 pub const MAX_FORKS: u32 = 64;
-/// The most log entries a run records. Later ones are only counted, so a program that loops
-/// and logs costs a count, not a string per iteration.
+/// The most log entries a run keeps as text, for a mismatch report. Every entry, kept or not,
+/// goes into the run's [`Digest`].
 pub const MAX_LOGS: usize = 4096;
 pub const MEMORY_EXPORT: &str = "memory";
+
+/// FNV-1a's 64-bit offset basis and prime.
+const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
 /// How the transformed run resumes after each capture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,6 +74,15 @@ pub enum Resume {
     SameInstance,
     /// Copy memory into a new instance and rewind that one.
     FreshInstance,
+}
+
+/// Whether the transformed module may call the host's `wafflify.suspend`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Suspends {
+    /// The pass replaces every call with a capture. A call that reaches the host is a mismatch.
+    Captured,
+    /// A stand-in pass that keeps the import: each host answer counts as a capture.
+    HostAnswered,
 }
 
 /// Where a run trapped.
@@ -105,6 +127,8 @@ pub enum End {
     Exhausted,
     /// The program kept forking past [`MAX_FORKS`].
     ForkLimit,
+    /// The oracle stopped the run at the reference's last log entry.
+    Reached,
 }
 
 impl End {
@@ -112,6 +136,40 @@ impl End {
     pub fn finished(&self) -> bool {
         matches!(self, End::Returned(_) | End::Trapped(_))
     }
+}
+
+/// FNV-1a over every log entry, each as its kind and its value's bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Digest(u64);
+
+impl Default for Digest {
+    fn default() -> Digest {
+        Digest(FNV_OFFSET_BASIS)
+    }
+}
+
+impl Digest {
+    fn add(&mut self, kind: LogKind, bits: u64) {
+        let bytes = core::iter::once(kind as u8).chain(bits.to_le_bytes());
+        for byte in bytes {
+            self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(FNV_PRIME);
+        }
+    }
+}
+
+/// The host's log imports.
+#[derive(Clone, Copy)]
+enum LogKind {
+    I32,
+    I64,
+    F64,
+}
+
+/// How far a run had logged.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Point {
+    pub log_count: u64,
+    pub digest: Digest,
 }
 
 /// Linear memory at the end of a run.
@@ -126,9 +184,10 @@ impl core::fmt::Debug for Snapshot {
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Outcome {
-    /// The first [`MAX_LOGS`] entries, and how many there were in all.
+    /// The first [`MAX_LOGS`] entries as text.
     pub logs: Vec<String>,
-    pub log_count: u64,
+    /// How far the run logged: every entry's count and digest.
+    pub logged: Point,
     pub end: End,
     /// Exported globals other than the pass's, by name, at the end of the run.
     pub globals: Vec<(String, String)>,
@@ -138,12 +197,19 @@ pub struct Outcome {
     /// Calls the host's `wafflify.suspend` answered. A transformed module has none: the leaf
     /// replaces the import.
     pub suspends: u32,
+    /// How far the run had logged at each `suspend` call, up to `MAX_FORKS + 1` calls.
+    pub at_suspends: Vec<Point>,
     pub forks: u32,
     /// Memory size in pages after each capture.
     pub pages: Vec<u64>,
     /// The arena header's generation after each capture.
     pub generations: Vec<u32>,
-    /// Pages of the grown arena chunks the transformed run's captures and spare list held.
+    /// Pages each capture grew for arena chunks, in capture order.
+    pub chunk_growth: Vec<u64>,
+    /// Pages of the arena chunks the transformed run's captures grew, found by walking the
+    /// captured chain and the spare list after each capture. Only a capture grows a chunk, so
+    /// no walk follows the last one: a spare-list pointer the program corrupted later can't take
+    /// one of its pages out of the comparison.
     pub chunk_pages: BTreeSet<usize>,
     /// The pass's mode when the transformed run ended, when it could be read.
     pub final_mode: Option<u32>,
@@ -153,7 +219,7 @@ pub struct Outcome {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Observed {
     pub logs: Vec<String>,
-    pub log_count: u64,
+    pub logged: Point,
     pub end: End,
     pub globals: Vec<(String, String)>,
 }
@@ -162,15 +228,17 @@ impl Outcome {
     fn failed(error: &wasmtime::Error) -> Outcome {
         Outcome {
             logs: Vec::new(),
-            log_count: 0,
+            logged: Point::default(),
             end: End::Trapped(Trapped::from_error(error)),
             globals: Vec::new(),
             memory: Snapshot::default(),
             arenas: Vec::new(),
             suspends: 0,
+            at_suspends: Vec::new(),
             forks: 0,
             pages: Vec::new(),
             generations: Vec::new(),
+            chunk_growth: Vec::new(),
             chunk_pages: BTreeSet::new(),
             final_mode: None,
         }
@@ -179,35 +247,39 @@ impl Outcome {
     pub fn observed(&self) -> Observed {
         Observed {
             logs: self.logs.clone(),
-            log_count: self.log_count,
+            logged: self.logged,
             end: self.end.clone(),
             globals: self.globals.clone(),
         }
     }
 
-    /// Whether the run left a non-zero byte in memory outside its arenas.
+    /// Whether the run left a non-zero byte in memory outside its arenas and chunks.
     pub fn wrote_memory(&self) -> bool {
-        self.program_memory(&self.arenas)
-            .is_some_and(|bytes| bytes.iter().any(|byte| *byte != 0))
+        self.program_memory(&self.arenas, &self.chunk_pages)
+            .iter()
+            .any(|byte| *byte != 0)
     }
 
-    /// Memory with the grown chunks' pages removed and every arena in `arenas` zeroed, or
-    /// `None` when a page the program grew lies above a chunk page.
-    fn program_memory(&self, arenas: &[Range<usize>]) -> Option<Vec<u8>> {
+    /// Memory with every arena in `arenas` and every page in `chunk_pages` zeroed.
+    fn program_memory(&self, arenas: &[Range<usize>], chunk_pages: &BTreeSet<usize>) -> Vec<u8> {
         let page = PAGE_BYTES as usize;
-        let pages = self.memory.0.len() / page;
-        let chunks: Vec<usize> = self.chunk_pages.range(..pages).copied().collect();
-        let program_pages = pages - chunks.len();
-        if chunks.iter().any(|&chunk| chunk < program_pages) {
-            return None;
-        }
-        let mut bytes = self.memory.0[..program_pages * page].to_vec();
-        for arena in arenas {
-            let end = arena.end.min(bytes.len());
-            let start = arena.start.min(end);
+        let chunks = chunk_pages
+            .iter()
+            .map(|chunk| chunk * page..(chunk + 1) * page);
+        let mut bytes = self.memory.0.clone();
+        for range in arenas.iter().cloned().chain(chunks) {
+            let end = range.end.min(bytes.len());
+            let start = range.start.min(end);
             bytes[start..end].fill(0);
         }
-        Some(bytes)
+        bytes
+    }
+
+    /// The `suspend` calls the reference made before its last log entry.
+    fn suspends_before_the_last_log(&self) -> u32 {
+        let last = self.logged.log_count;
+        let before = self.at_suspends.iter().filter(|at| at.log_count < last);
+        before.count() as u32
     }
 }
 
@@ -224,7 +296,10 @@ pub enum Reason {
     Unfinished { mode: u32 },
     /// The run captured `actual` times, where the reference called `suspend` `expected` times.
     Forks { expected: u32, actual: u32 },
-    /// The reference couldn't finish, and the logs disagree before either run stopped.
+    /// The transformed module called the host's `suspend` this many times.
+    HostSuspend { calls: u32 },
+    /// The reference couldn't finish, and the transformed run stopped short of it or logged
+    /// something else on the way.
     Prefix,
 }
 
@@ -242,26 +317,95 @@ pub struct Mismatch {
 pub enum Comparison {
     /// Both runs finished and agree, after this many captures on each path.
     Matched { forks: u32 },
-    /// The reference couldn't finish, and the logs agree as far as both runs got.
+    /// The reference couldn't finish, and the transformed runs got as far, the same way.
     Prefix,
-    /// The program grew memory after the arena did, so its pages sit at other addresses.
-    Incomparable,
+}
+
+/// What the reference couldn't finish, and so what the transformed run is held to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Check {
+    /// The reference finished: the whole run is compared.
+    Finished,
+    /// The reference called `suspend` more than [`MAX_FORKS`] times.
+    ForkLimit,
+    /// The reference ran out of fuel or overflowed the native stack.
+    Prefix,
+}
+
+impl Check {
+    fn of(reference: &Outcome) -> Check {
+        if reference.suspends > MAX_FORKS {
+            return Check::ForkLimit;
+        }
+        if reference.end.finished() {
+            return Check::Finished;
+        }
+        Check::Prefix
+    }
+}
+
+/// What a run's host does beyond recording: where it stops the run, and the memory it grows.
+#[derive(Clone, Default)]
+struct Plan {
+    /// Stop the run once it has logged this many entries.
+    stop_at_log: Option<u64>,
+    /// Stop the run at the `suspend` call past this many.
+    suspend_limit: Option<u32>,
+    /// Pages to grow memory by at each `suspend` call.
+    growth: Vec<u64>,
 }
 
 #[derive(Default)]
 pub struct Host {
     logs: Vec<String>,
-    log_count: u64,
+    logged: Point,
+    at_suspends: Vec<Point>,
     arenas: Vec<Range<usize>>,
     suspends: u32,
+    plan: Plan,
+    /// How the run ended, when the host stopped it.
+    stopped: Option<End>,
 }
 
 impl Host {
-    fn log(&mut self, entry: impl FnOnce() -> String) {
-        self.log_count += 1;
+    fn log(
+        &mut self,
+        kind: LogKind,
+        bits: u64,
+        entry: impl FnOnce() -> String,
+    ) -> wasmtime::Result<()> {
+        self.logged.log_count += 1;
+        self.logged.digest.add(kind, bits);
         if self.logs.len() < MAX_LOGS {
             self.logs.push(entry());
         }
+        if self.plan.stop_at_log == Some(self.logged.log_count) {
+            return self.stop(End::Reached);
+        }
+        Ok(())
+    }
+
+    /// Records one `suspend` call, and returns the pages to grow memory by before answering.
+    fn suspend(&mut self, arena: Range<usize>) -> wasmtime::Result<u64> {
+        if let Some(limit) = self.plan.suspend_limit
+            && self.suspends >= limit
+        {
+            return self.stop(End::ForkLimit);
+        }
+        let call = self.suspends as usize;
+        self.suspends += 1;
+        if self.at_suspends.len() <= MAX_FORKS as usize {
+            self.at_suspends.push(self.logged);
+        }
+        if !self.arenas.contains(&arena) {
+            self.arenas.push(arena);
+        }
+        Ok(self.plan.growth.get(call).copied().unwrap_or(0))
+    }
+
+    fn stop<T>(&mut self, end: End) -> wasmtime::Result<T> {
+        self.stopped = Some(end);
+        Err(wasmtime::Error::msg("the oracle stopped the run"))
     }
 }
 
@@ -275,26 +419,43 @@ pub fn engine() -> Engine {
     Engine::new(&config).expect("engine")
 }
 
+/// The host's `wafflify.suspend`: records the call, grows memory when the plan says so, and
+/// returns [`abi::suspend::RESUMED`].
+fn suspend(mut caller: Caller<'_, Host>, arena: i32, len: i32) -> wasmtime::Result<i32> {
+    let start = arena as u32 as usize;
+    let range = start..start.saturating_add(len as u32 as usize);
+    let pages = caller.data_mut().suspend(range)?;
+    if pages > 0 {
+        let memory = caller
+            .get_export(MEMORY_EXPORT)
+            .and_then(Extern::into_memory)
+            .ok_or_else(|| wasmtime::Error::msg("no memory to grow"))?;
+        memory.grow(&mut caller, pages)?;
+    }
+    Ok(abi::suspend::RESUMED as i32)
+}
+
 /// The host imports: `env.log`, `env.log64` and `env.logf64` record their argument, and
 /// `wafflify.suspend` counts its calls, records its arena and returns
 /// [`abi::suspend::RESUMED`].
 pub fn linker(engine: &Engine) -> Linker<Host> {
     let mut linker = Linker::new(engine);
     linker
-        .func_wrap(
-            "env",
-            "log",
-            |mut caller: wasmtime::Caller<'_, Host>, value: i32| {
-                caller.data_mut().log(|| format!("i32 {value}"));
-            },
-        )
+        .func_wrap("env", "log", |mut caller: Caller<'_, Host>, value: i32| {
+            let bits = u64::from(value as u32);
+            caller
+                .data_mut()
+                .log(LogKind::I32, bits, || format!("i32 {value}"))
+        })
         .expect("log");
     linker
         .func_wrap(
             "env",
             "log64",
-            |mut caller: wasmtime::Caller<'_, Host>, value: i64| {
-                caller.data_mut().log(|| format!("i64 {value}"));
+            |mut caller: Caller<'_, Host>, value: i64| {
+                caller
+                    .data_mut()
+                    .log(LogKind::I64, value as u64, || format!("i64 {value}"))
             },
         )
         .expect("log64");
@@ -302,28 +463,16 @@ pub fn linker(engine: &Engine) -> Linker<Host> {
         .func_wrap(
             "env",
             "logf64",
-            |mut caller: wasmtime::Caller<'_, Host>, value: f64| {
+            |mut caller: Caller<'_, Host>, value: f64| {
+                let bits = value.to_bits();
                 caller
                     .data_mut()
-                    .log(|| format!("f64 {:#x}", value.to_bits()));
+                    .log(LogKind::F64, bits, || format!("f64 {bits:#x}"))
             },
         )
         .expect("logf64");
     linker
-        .func_wrap(
-            abi::INTRINSIC_MODULE,
-            abi::SUSPEND_IMPORT,
-            |mut caller: wasmtime::Caller<'_, Host>, arena: i32, len: i32| {
-                let host = caller.data_mut();
-                host.suspends += 1;
-                let start = arena as u32 as usize;
-                let range = start..start.saturating_add(len as u32 as usize);
-                if !host.arenas.contains(&range) {
-                    host.arenas.push(range);
-                }
-                abi::suspend::RESUMED as i32
-            },
-        )
+        .func_wrap(abi::INTRINSIC_MODULE, abi::SUSPEND_IMPORT, suspend)
         .expect("suspend");
     linker
 }
@@ -371,14 +520,19 @@ impl Run {
         let ty = start.ty(&self.store);
         let params: Vec<Val> = ty.params().map(|ty| zero(&ty)).collect();
         let mut results: Vec<Val> = ty.results().map(|ty| zero(&ty)).collect();
-        match start.call(&mut self.store, &params, &mut results) {
-            Ok(()) => Ok(results.iter().map(render).collect()),
-            Err(_) if self.store.get_fuel().unwrap_or(0) == 0 => Err(End::OutOfFuel),
-            Err(error) if error.downcast_ref::<Trap>() == Some(&Trap::StackOverflow) => {
-                Err(End::StackOverflow)
-            }
-            Err(error) => Err(End::Trapped(Trapped::from_error(&error))),
+        let Err(error) = start.call(&mut self.store, &params, &mut results) else {
+            return Ok(results.iter().map(render).collect());
+        };
+        if let Some(end) = self.store.data_mut().stopped.take() {
+            return Err(end);
         }
+        if self.store.get_fuel().unwrap_or(0) == 0 {
+            return Err(End::OutOfFuel);
+        }
+        if error.downcast_ref::<Trap>() == Some(&Trap::StackOverflow) {
+            return Err(End::StackOverflow);
+        }
+        Err(End::Trapped(Trapped::from_error(&error)))
     }
 
     fn pages(&mut self) -> u64 {
@@ -495,18 +649,20 @@ impl Run {
     fn finish(mut self, end: End, captures: Captures) -> Outcome {
         let globals = self.globals();
         let memory = Snapshot(self.memory().data(&self.store).to_vec());
-        let host = self.store.data_mut();
+        let host = core::mem::take(self.store.data_mut());
         Outcome {
-            logs: core::mem::take(&mut host.logs),
-            log_count: host.log_count,
+            logs: host.logs,
+            logged: host.logged,
             end,
             globals,
             memory,
-            arenas: core::mem::take(&mut host.arenas),
+            arenas: host.arenas,
             suspends: host.suspends,
+            at_suspends: host.at_suspends,
             forks: captures.forks,
             pages: captures.pages,
             generations: captures.generations,
+            chunk_growth: captures.chunk_growth,
             chunk_pages: captures.chunk_pages,
             final_mode: captures.final_mode,
         }
@@ -519,14 +675,23 @@ struct Captures {
     forks: u32,
     pages: Vec<u64>,
     generations: Vec<u32>,
+    chunk_growth: Vec<u64>,
     chunk_pages: BTreeSet<usize>,
     final_mode: Option<u32>,
 }
 
 /// Runs the untransformed module.
 pub fn reference(engine: &Engine, wasm: &[u8]) -> Outcome {
+    run_reference(engine, wasm, Plan::default())
+}
+
+fn run_reference(engine: &Engine, wasm: &[u8], plan: Plan) -> Outcome {
     let module = Module::new(engine, wasm).expect("reference module");
-    let mut run = match Run::new(engine, &module, Host::default(), FUEL) {
+    let host = Host {
+        plan,
+        ..Host::default()
+    };
+    let mut run = match Run::new(engine, &module, host, FUEL) {
         Ok(run) => run,
         Err(error) => return Outcome::failed(&error),
     };
@@ -539,17 +704,20 @@ pub fn reference(engine: &Engine, wasm: &[u8]) -> Outcome {
 
 /// Runs the transformed module, resuming every capture.
 pub fn transformed(engine: &Engine, wasm: &[u8], resume: Resume) -> Outcome {
-    transformed_with_fuel(engine, wasm, resume, TRANSFORMED_FUEL)
+    run_transformed(engine, wasm, resume, Plan::default())
 }
 
-fn transformed_with_fuel(engine: &Engine, wasm: &[u8], resume: Resume, fuel: u64) -> Outcome {
+fn run_transformed(engine: &Engine, wasm: &[u8], resume: Resume, plan: Plan) -> Outcome {
     let module = Module::new(engine, wasm).expect("transformed module");
-    let mut run = match Run::new(engine, &module, Host::default(), fuel) {
+    let host = Host {
+        plan,
+        ..Host::default()
+    };
+    let mut run = match Run::new(engine, &module, host, TRANSFORMED_FUEL) {
         Ok(run) => run,
         Err(error) => return Outcome::failed(&error),
     };
     let mut captures = Captures::default();
-    let mut arena = None;
     let end = loop {
         let results = match run.start() {
             Ok(results) => results,
@@ -570,8 +738,10 @@ fn transformed_with_fuel(engine: &Engine, wasm: &[u8], resume: Resume, fuel: u64
         let base = run.call_i32(abi::ARENA_EXPORT);
         let generation = run.read_u32(base as u32 + header::GENERATION);
         captures.generations.push(generation.unwrap_or(0));
+        let known = captures.chunk_pages.len();
         run.chunks(base as u32, &mut captures.chunk_pages);
-        arena = Some(base as u32);
+        let grown = captures.chunk_pages.len() - known;
+        captures.chunk_growth.push(grown as u64);
         if resume == Resume::FreshInstance {
             run = run.fork(engine, &module);
         }
@@ -579,19 +749,22 @@ fn transformed_with_fuel(engine: &Engine, wasm: &[u8], resume: Resume, fuel: u64
             break end;
         }
     };
-    if let Some(arena) = arena {
-        run.chunks(arena, &mut captures.chunk_pages);
-    }
     captures.final_mode = run.mode();
     run.finish(end, captures)
 }
 
-/// A fault no program can cause: a trap in generated code, or an end mid-unwind or mid-rewind.
-fn pass_fault(outcome: &Outcome) -> Option<Reason> {
+/// A fault no program can cause: a trap in generated code, an end mid-unwind or mid-rewind, or
+/// a call the pass left on the host's `suspend`.
+fn pass_fault(outcome: &Outcome, suspends: Suspends) -> Option<Reason> {
     if let End::Trapped(trap) = &outcome.end
         && trap.in_generated_code()
     {
         return Some(Reason::GeneratedTrap);
+    }
+    if suspends == Suspends::Captured && outcome.suspends > 0 {
+        return Some(Reason::HostSuspend {
+            calls: outcome.suspends,
+        });
     }
     let unwinding = [Mode::Capture.value(), Mode::Rewind.value()];
     match outcome.final_mode {
@@ -602,12 +775,9 @@ fn pass_fault(outcome: &Outcome) -> Option<Reason> {
     }
 }
 
-/// Whether the logs agree as far as both runs got. A transformed run that finished must have
-/// logged at least what the reference did before it stopped.
-fn agrees_as_far_as_both_got(expected: &Outcome, actual: &Outcome) -> bool {
-    let shorter = expected.logs.len().min(actual.logs.len());
-    let agree = expected.logs[..shorter] == actual.logs[..shorter];
-    agree && !(actual.end.finished() && actual.log_count < expected.log_count)
+/// The captures a transformed run took: its own, and any host answers a stand-in counts.
+fn captures(outcome: &Outcome) -> u32 {
+    outcome.forks + outcome.suspends
 }
 
 /// The first address at which two memories differ, counting a length difference.
@@ -619,59 +789,119 @@ fn first_difference(expected: &[u8], actual: &[u8]) -> Option<usize> {
     differs.or((expected.len() != actual.len()).then_some(expected.len().min(actual.len())))
 }
 
-/// Compares one finished transformed run with a finished reference.
-fn finished_mismatch(expected: &Outcome, actual: &Outcome) -> Result<Option<Reason>, Comparison> {
-    let captures = actual.forks + actual.suspends;
+/// Compares a transformed run with a finished reference.
+fn finished_mismatch(expected: &Outcome, actual: &Outcome) -> Option<Reason> {
+    let captures = captures(actual);
     if captures != expected.suspends {
-        return Ok(Some(Reason::Forks {
+        return Some(Reason::Forks {
             expected: expected.suspends,
             actual: captures,
-        }));
+        });
     }
     if actual.observed() != expected.observed() {
-        return Ok(Some(Reason::Observed));
+        return Some(Reason::Observed);
     }
-    let arenas = &expected.arenas;
-    let expected_memory = expected
-        .program_memory(arenas)
-        .ok_or(Comparison::Incomparable)?;
-    let actual_memory = actual
-        .program_memory(arenas)
-        .ok_or(Comparison::Incomparable)?;
+    let unowned = (&expected.arenas, &actual.chunk_pages);
+    let expected_memory = expected.program_memory(unowned.0, unowned.1);
+    let actual_memory = actual.program_memory(unowned.0, unowned.1);
     let address = first_difference(&expected_memory, &actual_memory);
-    Ok(address.map(|address| Reason::Memory { address }))
+    address.map(|address| Reason::Memory { address })
 }
 
-/// Checks both resume paths of one transformed module against the reference outcome.
-pub fn compare(engine: &Engine, output: &[u8], expected: &Outcome) -> Result<Comparison, Mismatch> {
-    let finished = expected.end.finished() && expected.suspends <= MAX_FORKS;
-    let mut comparison = Comparison::Prefix;
-    let fuel = if finished {
-        TRANSFORMED_FUEL
-    } else {
-        PREFIX_FUEL
+/// Compares a transformed run with a reference that called `suspend` past the fork limit: the
+/// run must stop at the capture past the limit, as far along as the reference's matching call.
+fn fork_limit_mismatch(expected: &Outcome, actual: &Outcome) -> Option<Reason> {
+    let captures = captures(actual);
+    if actual.end != End::ForkLimit || captures != MAX_FORKS {
+        return Some(Reason::Forks {
+            expected: expected.suspends,
+            actual: captures,
+        });
+    }
+    let at_limit = expected.at_suspends.get(MAX_FORKS as usize);
+    (at_limit != Some(&actual.logged)).then_some(Reason::Prefix)
+}
+
+/// Compares a transformed run with a reference that ran out of fuel or stack: the run must
+/// reach the reference's last log entry the same way, unless it overflowed the stack first.
+fn prefix_mismatch(expected: &Outcome, actual: &Outcome) -> Option<Reason> {
+    if actual.end == End::StackOverflow {
+        let shorter = expected.logs.len().min(actual.logs.len());
+        let agree = expected.logs[..shorter] == actual.logs[..shorter];
+        return (!agree).then_some(Reason::Prefix);
+    }
+    if expected.logged.log_count == 0 {
+        return None;
+    }
+    if actual.end != End::Reached || actual.logged != expected.logged {
+        return Some(Reason::Prefix);
+    }
+    let before = expected.suspends_before_the_last_log();
+    let captures = captures(actual);
+    (captures != before).then_some(Reason::Forks {
+        expected: before,
+        actual: captures,
+    })
+}
+
+/// The reference run again, growing memory at each `suspend` call by the pages the transformed
+/// run's matching capture grew for arena chunks, or `None` when its captures grew none.
+fn regrown(engine: &Engine, plain: &[u8], actual: &Outcome) -> Option<Outcome> {
+    if actual.chunk_growth.iter().all(|pages| *pages == 0) {
+        return None;
+    }
+    let plan = Plan {
+        growth: actual.chunk_growth.clone(),
+        ..Plan::default()
     };
+    Some(run_reference(engine, plain, plan))
+}
+
+/// Checks both resume paths of one transformed module against the reference outcome. `plain`
+/// is the untransformed module the reference ran.
+pub fn compare(
+    engine: &Engine,
+    plain: &[u8],
+    output: &[u8],
+    expected: &Outcome,
+) -> Result<Comparison, Mismatch> {
+    compare_with(engine, plain, output, expected, Suspends::Captured)
+}
+
+/// [`compare`], with the transformed module's host `suspend` calls treated as `suspends` says.
+pub fn compare_with(
+    engine: &Engine,
+    plain: &[u8],
+    output: &[u8],
+    expected: &Outcome,
+    suspends: Suspends,
+) -> Result<Comparison, Mismatch> {
+    let check = Check::of(expected);
+    let plan = Plan {
+        stop_at_log: (check == Check::Prefix && expected.logged.log_count > 0)
+            .then_some(expected.logged.log_count),
+        suspend_limit: (suspends == Suspends::HostAnswered).then_some(MAX_FORKS),
+        growth: Vec::new(),
+    };
+    let mut comparison = Comparison::Prefix;
     for resume in [Resume::SameInstance, Resume::FreshInstance] {
-        let actual = transformed_with_fuel(engine, output, resume, fuel);
-        let reason = match pass_fault(&actual) {
-            Some(reason) => Some(reason),
-            None if !finished => {
-                (!agrees_as_far_as_both_got(expected, &actual)).then_some(Reason::Prefix)
-            }
-            None => match finished_mismatch(expected, &actual) {
-                Ok(reason) => reason,
-                Err(incomparable) => return Ok(incomparable),
-            },
-        };
+        let actual = run_transformed(engine, output, resume, plan.clone());
+        let regrown = regrown(engine, plain, &actual);
+        let reference = regrown.as_ref().unwrap_or(expected);
+        let reason = pass_fault(&actual, suspends).or_else(|| match check {
+            Check::Finished => finished_mismatch(reference, &actual),
+            Check::ForkLimit => fork_limit_mismatch(reference, &actual),
+            Check::Prefix => prefix_mismatch(reference, &actual),
+        });
         if let Some(reason) = reason {
             return Err(Mismatch {
                 resume,
                 reason,
-                expected: Box::new(expected.observed()),
+                expected: Box::new(reference.observed()),
                 actual: Box::new(actual.observed()),
             });
         }
-        if finished {
+        if check == Check::Finished {
             comparison = Comparison::Matched {
                 forks: actual.forks,
             };
