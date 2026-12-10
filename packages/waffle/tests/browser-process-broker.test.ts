@@ -49,7 +49,7 @@ import {
   createTestVfsIdentity as createFilesystemIdentity,
 } from "./vfs-test-fs.js";
 import { revokeVfsIdentity as revokeFilesystem, type VfsIdentity } from "../vfs/runtime-bridge.js";
-import { createSignalState, type SignalTransport } from "../proc/signals.js";
+import { createSignalState, type SignalTransport, SignalClaim } from "../proc/signals.js";
 
 useGlobalWorkerRestore(afterEach);
 import {
@@ -68,6 +68,7 @@ import {
 import { pipeSharedHandle, SharedPipe } from "../proc/pipe/shared-pipe.js";
 import { claimBootstrap } from "../core/control/bootstrap-claim.ts";
 import { WorkerPipeHost, type WorkerPipeBroker } from "../proc/worker-pipes.js";
+import { mainImageOwner } from "./fixtures/image-owner.js";
 
 function chargedRegistry(
   reservations: RuntimeReservations,
@@ -1869,7 +1870,7 @@ for (const activation of ["lazy", "eager"] as const)
           postMessage(message) {
             messages.push(structuredClone(message));
           },
-          ...(processOwner ? { processOwner } : {}),
+          ...mainImageOwner(processOwner),
         });
         client.installBindings();
         return { client, descriptors, host };
@@ -2825,7 +2826,7 @@ for (const activation of ["lazy", "eager"] as const)
           descriptors,
           codec: host.codec(),
           postMessage: (message) => messages.push(message),
-          ...(processOwner ? { processOwner } : {}),
+          ...mainImageOwner(processOwner),
         });
         const abi = new ProcessABI({
           processIdentity: client.processIdentity,
@@ -3095,6 +3096,7 @@ async function admissionFixture(
   });
   const codec = host.codec();
   const client = new WorkerProcessClient({
+    signalClaim: SignalClaim.MAIN,
     transport: root,
     descriptors,
     codec,

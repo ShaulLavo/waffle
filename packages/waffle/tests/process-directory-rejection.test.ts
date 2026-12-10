@@ -23,6 +23,7 @@ import {
 import { WorkerPipeHost } from "../proc/worker-pipes.js";
 import { inProcessOwner, spawnableFilesystem } from "./owner-page-helpers.js";
 import { reserveOwnerChild } from "./owner-harness.js";
+import { SignalClaim } from "../proc/signals.js";
 
 const cleanups: (() => void | Promise<void>)[] = [];
 afterEach(async () => {
@@ -82,6 +83,7 @@ for (const rejection of ["external", "unknown-sender"] as const)
     const reader = pair[0];
     const fd = descriptors.open(pair[1], 1n, 1n);
     const client = new WorkerProcessClient({
+      signalClaim: SignalClaim.MAIN,
       transport: root,
       descriptors,
       codec: host.codec(),

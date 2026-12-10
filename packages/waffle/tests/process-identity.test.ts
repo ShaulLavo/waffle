@@ -19,6 +19,7 @@ import {
   changeSignalMask,
   requestSignal,
   signalMask,
+  SignalClaim,
 } from "../proc/signals.js";
 import { ProcessSupervisor } from "../proc/supervisor.js";
 import { ProcessTable } from "../proc/table.js";
@@ -106,6 +107,7 @@ function fixture(capacity = 16, barrier?: (step: OwnerSpawnStep) => Promise<void
     const descriptors = new DescriptorTable();
     cleanups.push(() => descriptors.dispose());
     return new WorkerProcessClient({
+      signalClaim: SignalClaim.MAIN,
       transport,
       descriptors,
       codec,
@@ -497,6 +499,7 @@ test("a request too large for the guest's request area reserves nothing", async 
   const f = fixture(2);
   const channel = f.owner.channel(f.root);
   const failing = new WorkerProcessClient({
+    signalClaim: SignalClaim.MAIN,
     transport: f.root,
     descriptors: new DescriptorTable(),
     codec,

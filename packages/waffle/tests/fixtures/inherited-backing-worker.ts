@@ -3,6 +3,7 @@ import { requireBootstrapClaim } from "../../core/control/bootstrap-claim.js";
 import { DescriptorTable } from "../../core/descriptors.js";
 import { markStarted } from "../../proc/outcome.js";
 import { WorkerProcessClient } from "../../proc/worker-client.js";
+import { SignalClaim } from "../../proc/signals.js";
 
 interface InheritedBackingRequest extends RuntimeWorkerRequest {
   readonly markers: Int32Array<SharedArrayBuffer>;
@@ -15,6 +16,7 @@ self.onmessage = ({ data: request }: MessageEvent<InheritedBackingRequest>) => {
   const { probe } = transport.data as { probe: SharedArrayBuffer };
   const descriptors = new DescriptorTable();
   const client = new WorkerProcessClient({
+    signalClaim: SignalClaim.MAIN,
     transport,
     descriptors,
     processOwner: request.processOwner,

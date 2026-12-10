@@ -67,6 +67,7 @@ import {
   swapGlobalWorker,
   useGlobalWorkerRestore,
 } from "./helpers/test-worker.js";
+import { SignalClaim } from "../proc/signals.js";
 
 useGlobalWorkerRestore(afterEach);
 let runtime: Runtime | undefined;
@@ -221,6 +222,7 @@ async function runChild(
   descriptorTables.push(descriptors);
   const notices: WorkerProcessMessage[] = [];
   const client = new WorkerProcessClient({
+    signalClaim: SignalClaim.MAIN,
     transport,
     descriptors,
     codec: {

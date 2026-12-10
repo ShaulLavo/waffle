@@ -25,7 +25,7 @@ import {
 } from "./attachment.js";
 import type { OwnerSpawnRequest } from "./spawn.js";
 import type { PipePublicationRegistryHandle } from "../pipes.js";
-import type { SignalView } from "../signals.js";
+import type { SignalClaim, SignalView } from "../signals.js";
 import { ProcOperation } from "./proc-operation.js";
 import {
   CommandPrograms,
@@ -210,13 +210,26 @@ export interface WorkerExecTransfer {
   commit?(): void;
 }
 
-export interface WorkerProcessClientOptions {
+/**
+ * An image with a process owner names its signal claim, which its owner terminal transport takes;
+ * an image without one has no such transport.
+ */
+export type WorkerProcessClientOptions = WorkerProcessClientBaseOptions & ImageOwnerOptions;
+
+export type ImageOwnerOptions =
+  | { processOwner?: undefined; signalClaim?: undefined }
+  | {
+      /** This image's process-owner channel; without one the image cannot spawn. */
+      processOwner: WorkerProcessOwner;
+      /** `SignalClaim.MAIN` only for the process's main image. */
+      signalClaim: SignalClaim;
+    };
+
+export interface WorkerProcessClientBaseOptions {
   transport: WorkerProcessTransport;
   descriptors: DescriptorTable;
   postMessage(message: WorkerProcessMessage): void;
   codec: WorkerDescriptorCodec;
-  /** This image's process-owner channel; without one the image cannot spawn. */
-  processOwner?: WorkerProcessOwner;
   /** Spawn descriptions: the executor's adapter data and the describing codec. */
   describeSpawn?(processKind: ProcessKind): WorkerSpawnDescription;
   /** Exec holds nothing of its own: the page stages the successor's descriptors. */
