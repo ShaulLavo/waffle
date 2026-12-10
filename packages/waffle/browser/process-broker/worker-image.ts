@@ -37,8 +37,9 @@ export interface WorkerImageOptions {
   /** The grace-period cap; `DEFAULT_STOP_UNWIND_MS` unless a test shortens it. */
   readonly stopUnwindMs?: number;
   /**
-   * The stop ended the Worker inside its claimed releases: they never ran here, and the kernel
-   * takes them back when the process is revoked or its lane re-attaches.
+   * The stop ended the Worker inside its claimed releases: they never ran here. A re-attach
+   * cannot reclaim them, because they were claimed; their ring references wait for the process's
+   * endpoint revocation at exit, and a terminal hold ends with the replaced image's owner epoch.
    */
   readonly releasesLost?: () => void;
 }

@@ -862,8 +862,9 @@ export class ProcessImages {
       releasesLost: () =>
         this.host.report(
           new Error(
-            `process ${context.pid} stopped inside its lane's pipe or terminal releases; the kernel ` +
-              "takes them back when the process is revoked or its lane re-attaches",
+            `process ${context.pid} stopped inside its lane's pipe or terminal releases; their ring ` +
+              "references wait for the process's endpoint revocation at exit, and a terminal hold " +
+              "ends with the replaced image's owner epoch",
           ),
         ),
     });
