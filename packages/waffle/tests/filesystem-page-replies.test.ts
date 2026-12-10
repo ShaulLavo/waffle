@@ -248,6 +248,33 @@ test("failed socket bind reply removes the socket from its renamed parent", asyn
   }
 });
 
+test("a host symlink onto a name ending in a slash answers as Linux's filename_create", async () => {
+  const worker = new Worker(fixture, { type: "module" });
+  const { client, ready } = VfsWorkerHostClient.create(
+    { mounts: [{ at: "/", type: "tmpfs", rootMode: 0o755 }] },
+    { worker },
+  );
+  try {
+    await ready;
+    await client.writeFile("/file", new TextEncoder().encode("x"));
+    await client.mkdir("/dir");
+    await client.symlink("nowhere", "/dangling");
+    // An existing entry, followed or not, is EEXIST; a missing one is ENOENT and stays missing.
+    for (const name of ["/file/", "/dir/", "/dangling/", "/file//"]) {
+      const error = await client.symlink("target", name).catch((reason: unknown) => reason);
+      expect([name, error]).toMatchObject([name, { errno: Errno.EEXIST }]);
+    }
+    const missing = await client.symlink("target", "/new/").catch((reason: unknown) => reason);
+    expect(missing).toMatchObject({ errno: Errno.ENOENT });
+    expect(await client.lookup("/new")).toBeUndefined();
+    expect(
+      await client.symlink("target", "/file/x/").catch((reason: unknown) => reason),
+    ).toMatchObject({ errno: Errno.ENOTDIR });
+  } finally {
+    await client.dispose().finally(() => worker.terminate());
+  }
+});
+
 test("a refused view request whose refusal reply is lost still settles the handshake", async () => {
   const worker = new Worker(fixture, { type: "module" });
   const mounts: KernelWorkerMountConfig[] = [

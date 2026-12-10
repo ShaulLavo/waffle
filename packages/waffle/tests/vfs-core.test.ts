@@ -349,9 +349,10 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     await f2.lock({ style: "posix", type: "exclusive", start: 0n, length: 10n });
     await f1a.lock({ style: "flock", type: "unlock" });
 
-    // POSIX record lock: F_GETLK reports conflict with pid 202
+    // POSIX record lock: F_GETLK reports the conflict, and no pid, since an engine handle's
+    // context runs for no task
     const conflict = await f1a.getLock({ style: "posix", type: "shared", start: 5n, length: 10n });
-    expect(conflict).toEqual({ type: "exclusive", pid: 202, start: 0n, length: 10n });
+    expect(conflict).toEqual({ type: "exclusive", pid: 0, start: 0n, length: 10n });
 
     // POSIX deadlock detection (P1 holds [100..110), P2 holds [0..10); P1 waits on [0..10), P2 requests [100..110) -> EDEADLK)
     await f1a.lock({ style: "posix", type: "exclusive", start: 100n, length: 10n });

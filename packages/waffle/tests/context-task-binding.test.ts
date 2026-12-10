@@ -2,9 +2,10 @@ import { afterEach, expect, test } from "bun:test";
 import { Errno } from "../vfs/errno.js";
 import { slotTableByteLength } from "../vfs/kernel/index.js";
 import { NO_TASK, type TaskBinding } from "../vfs/kernel/task-binding.js";
+import { VfsLockManager } from "../vfs/locks.js";
 import { callersEqual } from "../vfs/transport/dispatcher-state.js";
 import { VfsGuestClient } from "../vfs/transport/index.js";
-import type { CallerContext } from "../vfs/types.js";
+import { ROOT_CALLER, type CallerContext } from "../vfs/types.js";
 import { createKernelEnv, makeLaneSab, type KernelEnv } from "./helpers/authority-kernel-env.js";
 
 // The filesystem kernel names a process by its context key. The owner task id rides on the
@@ -26,8 +27,8 @@ const caller = (context: number): CallerContext => ({
 const decoder = new TextDecoder();
 const RANGE = { style: "posix", type: "exclusive", length: 8n } as const;
 
-async function kernelEnv(): Promise<KernelEnv> {
-  const env = await createKernelEnv();
+async function kernelEnv(options?: Parameters<typeof createKernelEnv>[0]): Promise<KernelEnv> {
+  const env = await createKernelEnv(options);
   envs.push(env);
   return env;
 }
@@ -181,6 +182,46 @@ test("F_GETLK names the owning task for parent, fork child and embedder locks", 
   expect(await lockPid(observer.client, observerFd, 32n)).toBe(23);
   // An owner with no task reports 0, as a lock held by no process does.
   expect(await lockPid(observer.client, observerFd, 16n)).toBe(0);
+});
+
+test("a flock waiter belongs to its context's task, so another task's exit never cancels it", async () => {
+  const parked = Promise.withResolvers<void>();
+  const env = await kernelEnv({ locks: new VfsLockManager({ onWaiterParked: parked.resolve }) });
+  const holder = guest(env, 70, { taskPid: 41, parentTaskPid: 1 });
+  const waiter = guest(env, 71, { taskPid: 42, parentTaskPid: 1 });
+  // This task's pid is the waiter's context number.
+  guest(env, 72, { taskPid: 71, parentTaskPid: 1 });
+  const holderFd = await holder.client.open("/flock", { access: "readwrite", create: true });
+  const waiterFd = await waiter.client.open("/flock", { access: "readwrite" });
+  await holder.client.flock(holderFd, "exclusive");
+  const waiting = waiter.client.flock(waiterFd, "exclusive");
+  await parked.promise;
+
+  await env.processTable.exitProcess(72);
+  await holder.client.flock(holderFd, "unlock");
+  await expect(waiting).resolves.toBeUndefined();
+});
+
+test("a public handle and a task with the same number are separate POSIX lock owners", async () => {
+  const env = await kernelEnv();
+  // A public handle runs in context 1 for no task; this guest runs for task 1.
+  const task = guest(env, 90, { taskPid: ROOT_CALLER.contextKey, parentTaskPid: 0 });
+  const root = await env.engine.openRoot("/", {}, ROOT_CALLER);
+  const handle = await root.open("ranges", { access: "readwrite", create: true });
+  try {
+    await handle.lock({ ...RANGE, start: 0n });
+    const fd = await task.client.open("/ranges", { access: "readwrite" });
+    await expect(task.client.fcntlLock(fd, { ...RANGE, start: 0n })).rejects.toMatchObject({
+      errno: Errno.EAGAIN,
+    });
+    // The handle's lock names no process, and the task's unlock leaves it in place.
+    expect(await lockPid(task.client, fd, 0n)).toBe(0);
+    await task.client.fcntlLock(fd, { ...RANGE, start: 0n, type: "unlock" });
+    expect(await lockPid(task.client, fd, 0n)).toBe(0);
+  } finally {
+    await handle.close();
+    await root.close();
+  }
 });
 
 const EXEC_ROUTES = ["page port", "authority lane", "page attach"] as const;

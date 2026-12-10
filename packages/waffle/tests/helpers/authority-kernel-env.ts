@@ -1,5 +1,6 @@
 import { LaneKernel } from "../../proc/owner/kernel-lane.js";
 import { VfsEngine } from "../../vfs/engine.js";
+import type { VfsLockManager } from "../../vfs/locks.js";
 import {
   KernelProcessTable,
   PinWordRegistry,
@@ -23,8 +24,8 @@ export function makeLaneSab(ownerEpoch: number): SharedArrayBuffer {
  * A kernel served in this realm with guest lanes and owner authority lanes attached directly:
  * the filesystem side of owner spawn, fork and exec without the page or the owner Worker.
  */
-export async function createKernelEnv() {
-  const engine = new VfsEngine();
+export async function createKernelEnv(options: { readonly locks?: VfsLockManager } = {}) {
+  const engine = new VfsEngine(options);
   await engine.mount({ at: "/", driver: new TmpfsDriver({ rootMode: 0o777 }) });
   const pinRegistry = new PinWordRegistry();
   const processTable = new KernelProcessTable(engine, { pinRegistry });

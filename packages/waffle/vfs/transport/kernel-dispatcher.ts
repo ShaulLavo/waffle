@@ -14,6 +14,7 @@ import {
   KernelProcessTable,
   type EnterForkChildResult,
   type ProcessFdEntry,
+  type ProcessFdTable,
 } from "../kernel/index.js";
 import { SharedSlotTableWriter, type PinWordRegistry } from "../kernel/slot-table.js";
 import type { VfsOpenFile } from "../ofd.js";
@@ -1345,7 +1346,8 @@ export class VfsKernelDispatcher {
     req: RequestSnapshot,
     signal: AbortSignal,
   ): Promise<void> {
-    const entry = this.requireFdEntry(state.context, Number(req.arg0), FD_RIGHT_LOCK);
+    const fds = this.requireFds(state.context);
+    const entry = fds.require(Number(req.arg0), FD_RIGHT_LOCK);
     if (entry.ofd.resource.kind !== OfdResourceKind.VFS) {
       throw new VfsErrnoError(Errno.EINVAL, "flock requires a VFS file descriptor");
     }
@@ -1360,7 +1362,9 @@ export class VfsKernelDispatcher {
           wait: (req.flags & 1) === 0,
           signal,
         },
-        { pid: state.context, fdId: entry.slotId },
+        // A flock belongs to its open file description; its waiter belongs to the context's
+        // lock owner, so that owner's exit cancels it and no other task's does.
+        { pid: fds.lockOwnerPid, fdId: entry.slotId },
       );
       this.finishOk(state, 0n, 0);
     } finally {
@@ -1673,10 +1677,14 @@ export class VfsKernelDispatcher {
     return this.requireFdEntry(state.context, Number(req.arg0), right);
   }
 
-  private requireFdEntry(context: number, fd: number, requiredRight?: bigint): ProcessFdEntry {
+  private requireFds(context: number): ProcessFdTable {
     const proc = this.processTable.getProcess(context);
     if (!proc) throw new VfsErrnoError(Errno.EBADF, "Process has exited");
-    return proc.fds.require(fd, requiredRight);
+    return proc.fds;
+  }
+
+  private requireFdEntry(context: number, fd: number, requiredRight?: bigint): ProcessFdEntry {
+    return this.requireFds(context).require(fd, requiredRight);
   }
 
   private requireVfsEntry(

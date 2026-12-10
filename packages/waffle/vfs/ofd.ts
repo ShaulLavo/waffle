@@ -1,7 +1,7 @@
 import { Errno, VfsErrnoError, isVfsErrnoError } from "./errno.js";
 import { OpenAccess } from "../core/open-access.js";
 import { SeekWhence } from "../core/seek-whence.js";
-import type { VfsLockManager } from "./locks.js";
+import { taskLessLockOwner, type VfsLockManager } from "./locks.js";
 import { assertUnsealedForContent, assertWritableMount } from "./permissions.js";
 import {
   WatchChangeKind,
@@ -245,8 +245,9 @@ export function createOpenFileHandle(
     if (closed) throw new VfsErrnoError(Errno.EBADF, "File descriptor is closed");
   };
   const lockTarget = () => ({ fsId: shared.mount.fsId, ino: shared.inode });
+  // A handle opened outside a kernel context runs for no task: it locks as its context alone.
   const resolveLockHolder = (override?: LockHolderOverride) => ({
-    pid: override?.pid ?? caller.contextKey,
+    pid: override?.pid ?? taskLessLockOwner(caller.contextKey),
     ofdId: shared.id,
     fdId: override?.fdId ?? fdId,
   });

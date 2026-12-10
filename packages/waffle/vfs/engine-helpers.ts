@@ -874,6 +874,15 @@ export function walkVirtualDirectory(component: Uint8Array, depth: number): numb
   return depth + 1;
 }
 
+/**
+ * A symlink or hard link's new name ending in '/', as Linux's `filename_create` answers it: an
+ * existing entry, followed or not, is EEXIST and a missing one ENOENT.
+ */
+export async function refuseSlashedNewName(parent: ParentLeafTarget): Promise<never> {
+  await parent.parentRoot.stat(parent.leaf, { follow: false });
+  throw new VfsErrnoError(Errno.EEXIST, "File exists");
+}
+
 /** Enforce POSIX trailing-slash directory requirements on rename operands before mutation. */
 export async function validateRenameTrailingSlash(
   from: ParentLeafTarget,
