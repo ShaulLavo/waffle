@@ -4,8 +4,8 @@
 // it does inside a guest. The port works on code units; the C code's bytes are the UTF-8 of the
 // same text, and every byte outside ASCII fails these parsers either way.
 
-export const IPV4_BYTES = 4;
-export const IPV6_BYTES = 16;
+import { IPV4_BYTES, IPV6_BYTES } from "../net-constants.js";
+
 const IPV6_WORDS = 8;
 const BYTE_MAX = 0xff;
 /** `ULONG_MAX` on wasm32, where `strtoul` saturates. */

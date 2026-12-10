@@ -10,6 +10,7 @@ import {
 } from "../../../proc/worker-client.js";
 import { createWorkerPipeCodec } from "../../../proc/worker-pipes.js";
 import { SignalClaim } from "../../../proc/signals.js";
+import { publishHostSpawn } from "../../../proc/owner/host-spawn.js";
 
 type Run = {
   pid: number;
@@ -86,7 +87,7 @@ export async function launchAsync(args: string[] = [], slot = 0) {
     service = await runtime.processes();
   const { input, output } = gpuFixturePipes(descriptors, rootPid, service);
   grant = (await runtime.display()).grant({ surfaces: [], gpu: true });
-  const pid = await client.spawnAsync(rootPid, {
+  const pid = await publishHostSpawn(client, rootPid, {
     executable: "/bin/async",
     argv: ["async"].concat(args),
     env: {},

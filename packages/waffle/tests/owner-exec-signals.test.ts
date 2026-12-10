@@ -73,6 +73,7 @@ import { kernelWorkerClass } from "./fixtures/runtime-kernel-worker.js";
 import { testReservations } from "./fixtures/shared-memory-platform.js";
 import { swapGlobalWorker, useGlobalWorkerRestore } from "./helpers/test-worker.js";
 import { createOwnerHarness, reserveOwnerChild } from "./owner-harness.js";
+import { publishHostSpawn } from "../proc/owner/host-spawn.js";
 
 useGlobalWorkerRestore(afterEach);
 setDefaultTimeout(30_000);
@@ -317,7 +318,7 @@ async function createBrokerFixture(options: BrokerFixtureOptions = {}) {
   const supervisor = await broker.ready();
 
   async function spawnGuest(executable = "source", job = -1) {
-    const pid = await rootClient.spawnAsync(root.pid, {
+    const pid = await publishHostSpawn(rootClient, root.pid, {
       executable,
       argv: [executable],
       env: {},
@@ -337,7 +338,7 @@ async function createBrokerFixture(options: BrokerFixtureOptions = {}) {
   }
 
   async function spawnCommand(executable = "cmd", job = -1) {
-    const pid = await rootClient.spawnAsync(root.pid, {
+    const pid = await publishHostSpawn(rootClient, root.pid, {
       executable,
       argv: [executable],
       env: {},
@@ -945,7 +946,7 @@ async function setupJobKillSource(barrier?: (step: OwnerSpawnStep) => Promise<vo
     processOwner: owner.channel(root),
     postMessage() {},
   });
-  const sourcePid = await rootClient.spawnAsync(root.pid, {
+  const sourcePid = await publishHostSpawn(rootClient, root.pid, {
     executable: "source",
     argv: ["source"],
     env: {},
@@ -985,19 +986,17 @@ test("job-wide SIGKILL via process owner refuses an in-flight spawn into that jo
 
   // Source S starts spawning child C into S's existing job J; pause between Turn P and Turn C.
   armBarrier = true;
-  const pendingChild = sourceClient
-    .spawnAsync(sourceTransport.pid, {
-      executable: "child",
-      argv: ["child"],
-      env: {},
-      cwd: "/",
-      job,
-      fds: [],
-    })
-    .then(
-      (pid) => ({ ok: true as const, pid }),
-      (error) => ({ ok: false as const, error }),
-    );
+  const pendingChild = publishHostSpawn(sourceClient, sourceTransport.pid, {
+    executable: "child",
+    argv: ["child"],
+    env: {},
+    cwd: "/",
+    job,
+    fds: [],
+  }).then(
+    (pid) => ({ ok: true as const, pid }),
+    (error) => ({ ok: false as const, error }),
+  );
   await atPrepared.promise;
 
   // Root sends job-wide SIGKILL through the process owner while S's spawn is paused.
@@ -1020,7 +1019,7 @@ test("job-wide SIGKILL right after Turn C kills a published child before page la
 
   // Hold launch payloads so Turn C commits the child row before the page admits/launches it.
   owner.hold();
-  const childPid = await sourceClient.spawnAsync(sourceTransport.pid, {
+  const childPid = await publishHostSpawn(sourceClient, sourceTransport.pid, {
     executable: "child",
     argv: ["child"],
     env: {},

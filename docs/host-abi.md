@@ -320,14 +320,18 @@ for the shared open description.
 Explicit `fd_sync` and `fd_datasync` still invoke the backend barrier. `CREAT` or `EXCL` returns `EINVAL` (28),
 `DIRECTORY` returns `ENOTDIR` (54), and unknown flag bits return `EINVAL`.
 
-Regular-file reopen checks [inode access policy](permissions.md) for read and write access.
-A write-only descriptor can reopen for reading when the inode permits reading. As on Linux, a
-write or `TRUNC` reopen of a file on a read-only mount fails with `EROFS` (69), and one the inode's
-mode refuses fails with `EACCES` (2), whatever access the source descriptor has. After those
-inode and mount checks, the kernel still checks the source descriptor's own rights: a reopen
-asking for access they do not cover fails with `EACCES` (2), so reopening never widens a
-descriptor whose rights were narrowed. A `TRUNC` reopen of a directory fails with `EISDIR` (31)
-on any mount. The caller's
+A regular-file reopen is a fresh open of the inode, and the filesystem's open decides its
+[access](permissions.md) as Linux's `may_open` does: from the caller's uid and groups, the inode's
+owner and mode, and the mount. A write-only descriptor can reopen for reading when the inode
+permits reading. A write or `TRUNC` open of a file on a read-only mount fails with `EROFS` (69),
+before the mode is consulted, as on a read-only Linux filesystem; a write or `TRUNC` open the mode
+refuses fails with `EACCES` (2). The same rules answer an open by name. After those inode and
+mount checks, the kernel still checks the source descriptor's own rights: a reopen asking for
+access they do not cover fails with `EACCES` (2), so reopening never widens a descriptor whose
+rights were narrowed. A write open (the libc's `O_WRONLY` or `O_RDWR`, which
+`path_open_mode` carries) or a `TRUNC` open of a directory fails with `EISDIR` (31) on any mount,
+by name or through a descriptor name. `O_DIRECTORY` on a regular file fails with `ENOTDIR` (54)
+before access is checked. The caller's
 live `/` preopen must carry `PATH_OPEN`, every requested right must fit the root preopen's
 inheriting rights, and `TRUNC` requires the root preopen's `PATH_FILESTAT_SET_SIZE` right.
 The source descriptor must also carry any requested [mode-mutation rights](#inode-mode-mutation)
@@ -374,11 +378,13 @@ permission on the file (`EACCES`, 2, otherwise) and empties it even in a read-on
 zeros from `/dev/zero` and `/dev/full`. These are WASI-only virtual names: the filesystem does not
 install per-process entries or symlinks.
 
-`Wasi` does not truncate for an `O_TRUNC` open itself. A `FileSystem` given to `new Wasi({ fs })`,
-such as one an embedder passes through `@waffle-os/runtime/adapter/worker`, receives the flag as
-`truncate: true` in the intent of `retain`, `reopen` or `create`. In that same open it must check
-write permission, empty a regular file, and leave a device, FIFO or other kind untouched. Waffle's
-kernel-backed filesystem does this in the kernel's open.
+`Wasi` neither checks an open's access nor truncates for an `O_TRUNC` open itself. A `FileSystem`
+given to `new Wasi({ fs })`, such as one an embedder passes through
+`@waffle-os/runtime/adapter/worker`, receives the access as `access` and the flag as
+`truncate: true` in the intent of `retain`, `reopen` or `create`. In that same open it must refuse
+an access the caller lacks (`EROFS` on a read-only mount, `EACCES` from the inode's mode), empty a
+regular file, and leave a device, FIFO or other kind untouched. Waffle's kernel-backed filesystem
+does this in the kernel's open.
 
 A `wasi-libc` pathname open requests rights derived from the root preopen's inheriting mask,
 which includes both extended [mode-mutation rights](#inode-mode-mutation). When `path_open`

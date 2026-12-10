@@ -24,6 +24,7 @@ import {
 } from "../proc/worker-client.js";
 import { WorkerPipeHost } from "../proc/worker-pipes.js";
 import { inProcessOwner, payloadPipeReleased, spawnableFilesystem } from "./owner-page-helpers.js";
+import { publishHostSpawn } from "../proc/owner/host-spawn.js";
 
 const cleanups: (() => void | Promise<void>)[] = [];
 afterEach(async () => {
@@ -140,7 +141,7 @@ async function fixture(
    */
   async function spawn(hold = false) {
     if (hold) owner.hold();
-    const pid = await client.spawnAsync(client.pid, {
+    const pid = await publishHostSpawn(client, client.pid, {
       executable: "fixture",
       argv: ["private argument"],
       env: { SECRET: "private environment" },

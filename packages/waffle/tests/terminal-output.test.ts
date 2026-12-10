@@ -18,6 +18,7 @@ import {
   type WorkerProcessMessage,
 } from "../proc/worker-client.js";
 import { wasiWrite, writePattern } from "./fixtures/wasi-write.js";
+import { publishHostSpawn } from "../proc/owner/host-spawn.js";
 
 // The Shell #168 case: one 400000-byte write into Shell's 262144-byte terminal ring.
 const SIZE = 400000;
@@ -648,7 +649,7 @@ describe("generic preview1 Worker terminal output", () => {
       reap: (child: number) => client.wait(pid, child),
       async spawn() {
         const fds = [{ parent: 1, child: 1 }];
-        const child = await client.spawnAsync(pid, {
+        const child = await publishHostSpawn(client, pid, {
           executable: "/bin/writer",
           argv: ["writer"],
           env: {},

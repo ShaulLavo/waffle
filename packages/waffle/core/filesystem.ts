@@ -135,6 +135,11 @@ export interface FileStat {
   readonly rdev?: bigint;
 }
 export interface RetainIntent {
+  /**
+   * The access the new open description asks for. `Wasi` does not check it: the filesystem's open
+   * must refuse an access the caller lacks itself, with `EROFS` on a read-only mount and `EACCES`
+   * when the inode's mode refuses it, as Linux's `may_open` does.
+   */
   readonly access?: "read" | "write" | "readwrite";
   readonly append?: boolean;
   readonly sync?: boolean;
@@ -245,10 +250,19 @@ export interface FileSystem {
   preopen(path: string, fd?: number): FileHandle;
   /** True iff `handle` opens the active filesystem root (`/`), without opening a new kernel fd. */
   isRootDirectory?(handle: FileHandle): boolean;
-  /** One retain/release pair per open description; duplicates share that lifetime. Returns the
-   * handle the new reference owns: `handle`, or a new one when the open needs its own description. */
+  /**
+   * One retain/release pair per open description; duplicates share that lifetime. Returns the
+   * handle the new reference owns: `handle`, or a new one when the open needs its own description.
+   * With an `intent`, this is an open: throw a `FilesystemError` for an access the caller lacks
+   * (`EROFS` on a read-only mount, `EACCES` from the inode's mode), because `Wasi` does not check
+   * it and `permissions` does not gate opens.
+   */
   retain(handle: FileHandle, intent?: RetainIntent): FileHandle;
-  /** Reopen an open file handle as a fresh independent OFD on the same inode (cursor at 0). */
+  /**
+   * Reopen an open file handle as a fresh independent OFD on the same inode (cursor at 0). It is a
+   * fresh open of the inode: refuse an access the caller lacks as `retain` does, whatever access
+   * the source description has.
+   */
   reopen?(handle: FileHandle, intent?: RetainIntent): FileHandle;
   release(handle: FileHandle): void;
   /** `rooted` resolves in the guest's root namespace, as Linux does: an absolute link target

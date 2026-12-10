@@ -163,9 +163,17 @@ export function typedArraySubarray<T extends Int32Array | Uint8Array | BigInt64A
     offset = typedArrayByteOffset(view);
   switch (apply(tagGetter, view, noArguments)) {
     case "BigInt64Array":
-      return new BigInt64ArrayConstructor(buffer, offset + start * 8, count) as T;
+      return new BigInt64ArrayConstructor(
+        buffer,
+        offset + start * BigInt64ArrayConstructor.BYTES_PER_ELEMENT,
+        count,
+      ) as T;
     case "Int32Array":
-      return new Int32ArrayConstructor(buffer, offset + start * 4, count) as T;
+      return new Int32ArrayConstructor(
+        buffer,
+        offset + start * Int32ArrayConstructor.BYTES_PER_ELEMENT,
+        count,
+      ) as T;
     case "Uint8Array":
       return new Uint8ArrayConstructor(buffer, offset + start, count) as T;
     default:

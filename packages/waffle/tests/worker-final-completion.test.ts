@@ -34,6 +34,7 @@ import {
 } from "../proc/worker-client.js";
 import { testReservations } from "./fixtures/shared-memory-platform.js";
 import { guestChannel, inProcessOwner, spawnableFilesystem } from "./owner-page-helpers.js";
+import { publishHostSpawn } from "../proc/owner/host-spawn.js";
 
 const emptyModule = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
 
@@ -127,7 +128,7 @@ async function fixture() {
     }
   }
   async function spawn(parent: WorkerProcessClient, job: number) {
-    const pid = await parent.spawnAsync(parent.pid, {
+    const pid = await publishHostSpawn(parent, parent.pid, {
       executable: "fixture",
       argv: [],
       env: {},

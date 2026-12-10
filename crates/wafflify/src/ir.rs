@@ -40,9 +40,22 @@ pub enum Item {
     Node(u32),
 }
 
+/// The operand stack at a boundary between an arm's items, in the arm's own frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cut {
+    /// Reachable and empty: the items on either side share no operand.
+    Empty,
+    /// Unreachable: no operand is defined.
+    Unreachable,
+    /// Operands cross the boundary.
+    Held,
+}
+
 #[derive(Default)]
 pub struct Arm {
     pub items: Vec<Item>,
+    /// The operand stack before each item and, last, at the arm's end.
+    pub cuts: Vec<Cut>,
 }
 
 pub struct Node {
@@ -214,6 +227,8 @@ struct Builder<'m, 'a> {
     reference_outer: Vec<(u32, u64)>,
     /// Loops a `catch` clause names, by node and offset.
     loop_catches: Vec<(u32, u64)>,
+    /// The operand stack before the operator being built.
+    cut: Cut,
 }
 
 /// Validates and builds the IR of a closure function. Closure-only rules are reported to
@@ -260,6 +275,7 @@ pub fn build<'a>(
         cfg: CfgBuilder::new(locals.len() as u32),
         reference_outer: Vec::new(),
         loop_catches: Vec::new(),
+        cut: Cut::Empty,
     };
     let mut reader = pending.body.get_operators_reader()?;
     while !reader.eof() {
@@ -285,11 +301,34 @@ impl<'a> Builder<'_, 'a> {
         self.frames.last().copied().unwrap_or(0)
     }
 
-    fn push_item(&mut self, item: Item) {
+    fn push_item(&mut self, item: Item, cut: Cut) {
         let node = self.current_node() as usize;
         if let Some(arm) = self.nodes[node].arms.last_mut() {
             arm.items.push(item);
+            arm.cuts.push(cut);
         }
+    }
+
+    /// Ends the current arm with the operand stack at its end.
+    fn end_arm(&mut self, cut: Cut) {
+        let node = self.current_node() as usize;
+        if let Some(arm) = self.nodes[node].arms.last_mut() {
+            arm.cuts.push(cut);
+        }
+    }
+
+    /// The operand stack at the current position, before the next operator.
+    fn cut(&self, validator: &FuncValidator<ValidatorResources>) -> Cut {
+        let Some(frame) = validator.get_control_frame(0) else {
+            return Cut::Unreachable;
+        };
+        if frame.unreachable || self.nodes[self.current_node() as usize].dead {
+            return Cut::Unreachable;
+        }
+        if validator.operand_stack_height() as usize == frame.height {
+            return Cut::Empty;
+        }
+        Cut::Held
     }
 
     /// Whether code at the current position is dead: the validator's frame is unreachable, or
@@ -322,6 +361,7 @@ impl<'a> Builder<'_, 'a> {
     ) {
         let index = self.ops.len() as u32;
         let dead = self.dead(validator);
+        self.cut = self.cut(validator);
         if let Some(callee) = module::callee(&op) {
             self.call(&op, index, callee, offset, dead, validator);
             self.ops.push(op);
@@ -389,6 +429,7 @@ impl<'a> Builder<'_, 'a> {
                 return;
             }
             Operator::Else => {
+                self.end_arm(self.cut);
                 let node = self.current_node() as usize;
                 self.nodes[node].arms.push(Arm::default());
                 self.cfg.else_();
@@ -396,6 +437,7 @@ impl<'a> Builder<'_, 'a> {
                 return;
             }
             Operator::End => {
+                self.end_arm(self.cut);
                 self.cfg.end();
                 self.close();
                 self.ops.push(op);
@@ -415,7 +457,7 @@ impl<'a> Builder<'_, 'a> {
             Operator::Throw { .. } | Operator::ThrowRef => self.cfg.throw(),
             _ => {}
         }
-        self.push_item(Item::Op(index));
+        self.push_item(Item::Op(index), self.cut);
         self.ops.push(op);
     }
 
@@ -455,7 +497,7 @@ impl<'a> Builder<'_, 'a> {
         if outer.iter().any(|ty| admit::is_reference(*ty)) {
             self.reference_outer.push((id, offset));
         }
-        self.push_item(Item::Node(id));
+        self.push_item(Item::Node(id), self.cut);
         self.nodes.push(Node {
             kind,
             open: Some(index),
@@ -511,7 +553,7 @@ impl<'a> Builder<'_, 'a> {
             self.cfg.return_();
         }
         if !site {
-            self.push_item(Item::Op(index));
+            self.push_item(Item::Op(index), self.cut);
             return;
         }
         let (params, results) = callee_signature(self.module, callee);
@@ -525,7 +567,7 @@ impl<'a> Builder<'_, 'a> {
             beneath,
         });
         self.site_offsets.push(offset);
-        self.push_item(Item::Site(id));
+        self.push_item(Item::Site(id), self.cut);
     }
 
     fn reject(&self, admission: &mut Admission, rule: Rule, detail: String, offset: u64) {

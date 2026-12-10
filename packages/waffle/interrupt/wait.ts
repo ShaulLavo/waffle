@@ -16,6 +16,8 @@ import {
   MAX_WAIT_GENERATION,
   NO_WAIT_GENERATION,
   nextWaitGeneration,
+  WAIT32_BYTES,
+  WAIT64_BYTES,
   WAIT_REGISTRATION_WORDS,
   WaitCell,
   type WaitRegistration,
@@ -92,7 +94,7 @@ export function createSupervisedWaitImports(
   ): number {
     const buffer = wasmMemoryBuffer(memory);
     if (!isSharedArrayBuffer(buffer)) return TRAP;
-    const width = typeof expected === "bigint" ? 8 : 4;
+    const width = typeof expected === "bigint" ? WAIT64_BYTES : WAIT32_BYTES;
     const effective = (address >>> 0) + (offset >>> 0);
     if (effective % width !== 0 || effective + width > sharedArrayBufferByteLength(buffer))
       return TRAP;
@@ -129,8 +131,18 @@ export function createSupervisedWaitImports(
     const milliseconds = timeout < 0n ? Infinity : number(timeout) / 1_000_000;
     const result =
       typeof expected === "bigint"
-        ? atomicsWait(new BigInt64ArrayConstructor(buffer), address / 8, expected, milliseconds)
-        : atomicsWait(new Int32ArrayConstructor(buffer), address / 4, expected, milliseconds);
+        ? atomicsWait(
+            new BigInt64ArrayConstructor(buffer),
+            address / WAIT64_BYTES,
+            expected,
+            milliseconds,
+          )
+        : atomicsWait(
+            new Int32ArrayConstructor(buffer),
+            address / WAIT32_BYTES,
+            expected,
+            milliseconds,
+          );
     if (result === "ok") return WaitResult.OK;
     return result === "not-equal" ? WaitResult.NOT_EQUAL : WaitResult.TIMED_OUT;
   }
