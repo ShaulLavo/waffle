@@ -14,7 +14,6 @@ import { programLauncher } from "../programs/preview1.js";
 import { createProgramShell } from "./fixtures/program-shell.js";
 import { wasiCat } from "./fixtures/wasi-cat.js";
 import { guestModule, wait32 } from "./threads-guest-module.js";
-import { replaceNativeProperty } from "./fixtures/native-property.js";
 
 const refused = { kind: "start-failed", code: 8, error: "ENOEXEC", status: null } as const;
 const threaded = () =>
@@ -268,8 +267,9 @@ test("a custom interpreter launcher receives the hook's context object unchanged
 
 test("a script hook with its own call property is invoked directly", async () => {
   runtime = createRuntime();
-  const launch: ProgramLaunch = (context, service, fallback) => fallback(context, service);
-  replaceNativeProperty(launch, "call", { value: undefined });
+  const hook: ProgramLaunch = (context, service, fallback) => fallback(context, service);
+  // An own `call` shadows Function.prototype.call, so a runner that used it would fail.
+  const launch: ProgramLaunch = Object.assign(hook, { call: undefined });
   const { exit, output } = await hookedScript(runtime, launch);
   expect(exit).toEqual(ok);
   expect(output).toContain("script payload");

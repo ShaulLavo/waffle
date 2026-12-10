@@ -9,6 +9,7 @@ import type { ProcessFilesystem, StagedSuccessor } from "./contracts.js";
 import { filesystemIdentity, type DescriptorTransport } from "./descriptor-transport.js";
 import type { ThreadParkManager } from "./thread-park.js";
 import { NodeKinds } from "../../core/node-kinds.js";
+import { slotTargets } from "../../core/fd-numbering.js";
 
 export interface StagedExecResult {
   readonly resources: unknown[];
@@ -57,10 +58,13 @@ export class ExecStaging {
       throw new ProcessError(ProcessErrno.NOTSUP, "filesystem cannot stage an exec successor");
     const kept: number[] = [];
     const keptIncarnations: number[] = [];
-    for (const token of described) {
+    const keptReferences: number[] = [];
+    for (let reference = 0; reference < described.length; reference++) {
+      const token = described[reference];
       if (isFilesystemKernelFdToken(token) || isSocketKernelFdToken(token)) {
         kept.push(token.kernelFd);
         keptIncarnations.push(token.slotIncarnation ?? 0);
+        keptReferences.push(reference);
       } else if (claimsFilesystem(token) || claimsSocket(token)) {
         throw new ProcessError(ProcessErrno.INVAL, "exec kernel descriptor is malformed");
       }
@@ -74,6 +78,8 @@ export class ExecStaging {
         transport.exactDescriptors ? undefined : transport.cwd,
         hasIncarnations ? keptIncarnations : undefined,
         park?.vfsHold(),
+        // Each clone lands at the successor's own number for it, so its guest fd is its slot.
+        slotTargets(transport.bindings, keptReferences),
       )
       .catch((error: unknown) => {
         if (!(error instanceof RollbackError)) throw error;

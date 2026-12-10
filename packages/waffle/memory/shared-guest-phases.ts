@@ -1,4 +1,4 @@
-// Lifecycle values of the shared-guest records `memory/reservations.ts` owns.
+// Lifecycle values of the shared-guest records `memory/shared-guest-backings.ts` owns.
 
 /** How an alias stands against its backing. */
 export const AliasPhase = {

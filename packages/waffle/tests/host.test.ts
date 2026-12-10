@@ -209,31 +209,40 @@ test("injected stdio are descriptors with real stream readiness and errno result
   expect(h.calls.fd_write(0, 0, 1, 1024)).toBe(64);
 });
 
-test("filesystem handles live once per open description, not once per duplicate", () => {
+test("a duplicate holds its own kernel slot on the open description it shares", () => {
   const fs = new MemFS();
   fs.writeFile("/file", "data");
-  let retains = 0,
-    releases = 0;
-  // Stdio endpoint slot handles are released too; count only the handles this test retains.
-  const counted = new Set<unknown>();
+  // Stdio endpoint slot handles are released too; track only the handles this test retains.
+  const retained = new Set<unknown>();
+  const released = new Set<unknown>();
+  const retain = fs.retain.bind(fs);
+  const release = fs.release.bind(fs);
+  // The kernel slot is real, so the tracking wrappers keep the handle's real lifetime.
   fs.retain = (handle) => {
-    retains++;
-    counted.add(handle);
-    return handle;
+    retained.add(handle);
+    return retain(handle);
   };
   fs.release = (handle) => {
-    if (counted.has(handle)) releases++;
+    if (retained.has(handle)) released.add(handle);
+    release(handle);
   };
   const h = host(fs);
   const fd = h.open("file");
+  const file = h.wasi.descriptors.get(fd)?.resource;
   const dup = h.wasi.descriptors.dup(fd);
-  expect(retains).toBe(2); // preopen + one file description
+  // The kernel duplicates the slot itself: no second filesystem handle is retained.
+  expect(retained.size).toBe(2); // preopen + the opened file
+  expect(h.wasi.descriptors.get(dup)?.description).toBe(h.wasi.descriptors.get(fd)?.description);
   expect(h.calls.fd_close(fd)).toBe(0);
-  expect(releases).toBe(0);
+  expect(file?.kind === "file" && released.has(file.handle)).toBe(true); // fd's own slot.
+  // The duplicate's slot keeps the open description, and its offset, alive.
+  h.view.setUint32(0, 512, true);
+  h.view.setUint32(4, 4, true);
+  expect(h.calls.fd_read(dup, 0, 1, 1024)).toBe(0);
+  expect(new TextDecoder().decode(h.bytes.slice(512, 516))).toBe("data");
   expect(h.calls.fd_close(dup)).toBe(0);
-  expect(releases).toBe(1);
   h.wasi.descriptors.dispose();
-  expect(releases).toBe(2);
+  expect(released).toEqual(retained);
 });
 
 test("opaque handles distinguish separate nodes with the same serialized inode", () => {

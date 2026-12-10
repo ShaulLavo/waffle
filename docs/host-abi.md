@@ -250,12 +250,16 @@ Flag bit 0 is close-on-exec. `runtime_proc.pipe(out_ptr)` is `pipe2(out_ptr, 0)`
 `runtime_proc.dup(fd)` creates a binding without the flag. `pipe2` sets the flag on both ends
 before it returns. Other `pipe2` flag bits return `-EINVAL` (`-28`).
 
+A process holds at most 4096 descriptors, numbered 0 to 4095: the kernel allocates every number
+below that limit and keeps the numbers above it for the runtime's own descriptors, which guest
+calls cannot reach. A descriptor table without a kernel numbers up to `0x7fffffff`.
+
 `fd_dup` uses bit 1, EXACT, to choose between two forms. Without EXACT it binds the lowest free
-descriptor at or above `target`, as `F_DUPFD` does. A `target` above `0x7fffffff` returns
-`-EINVAL`, and a valid `target` with no free descriptor at or above it returns `-EMFILE`
+descriptor at or above `target`, as `F_DUPFD` does. A `target` above the process's highest
+descriptor number returns `-EINVAL`, and a valid `target` with no free descriptor at or above it returns `-EMFILE`
 (`-33`). With EXACT it binds exactly `target`, as `dup3` does. The new binding is in place at
 `target` before the replaced binding's close cleanup and release run; both always run, and a
-failure in either goes to the table's teardown owner and does not fail the call. An EXACT `target` above `0x7fffffff` returns `-EBADF` (`-8`), and `target == fd` returns
+failure in either goes to the table's teardown owner and does not fail the call. An EXACT `target` above the highest descriptor number returns `-EBADF` (`-8`), and `target == fd` returns
 `-EINVAL`, because a same-number `dup2` changes nothing and libc answers it itself. The new
 binding has the flag only when bit 0 is set. It shares the source's description and rights,
 but not its preopen metadata. A closed `fd` returns `-EBADF`, and other flag bits return
@@ -623,7 +627,7 @@ Filesystem and process transports use shared-memory completion and readiness wor
 
 When a worker receives inherited descriptor bindings, every binding target is validated and reserved before the WASI descriptor table is initialized. Preopens are then placed at the lowest free descriptor at or above fd 3, skipping all reserved targets. This keeps ordinary guests at fd 3 while preserving every inherited binding's exact descriptor number, including sparse high targets.
 
-Only descriptors created with preopen metadata are reported by `fd_prestat_get`; an inherited stream or other non-preopen descriptor returns `BADF`. The root preopen, its rights and metadata, and its filesystem retain/release ownership move together when fd 3 is reserved. Binding installation happens after this placement and before WebAssembly instantiation, so a module start section observes the final descriptor layout.
+Only descriptors created with preopen metadata are reported by `fd_prestat_get`; an inherited stream or other non-preopen descriptor returns `BADF`. The root preopen, its rights and metadata, and its filesystem retain/release ownership move together when fd 3 is reserved. Binding installation happens after this placement and before WebAssembly instantiation, so a module start section observes the final descriptor layout. A spawn's kernel clones can sit at the parent's numbers until their bindings move them, which frees those numbers, so binding installation ends by moving each placed preopen down to the lowest free descriptor at or above fd 3. A preopen a binding installs keeps its number.
 
 ### Typed wait results
 
@@ -2266,18 +2270,23 @@ Datagram sockets (`DGRAM`) move one whole datagram per call:
   (`SO_REUSEADDR` is accepted and shares nothing); the UDP port space is separate from TCP's.
 - `connect` needs no listener. It sets the default destination and accepts only datagrams from
   that exact address and port; `getsockname` then reports the loopback address in the socket's
-  family. `connect` with the one-byte wire family `0` (`AF_UNSPEC`) dissolves the association and
-  keeps the port; on a stream socket it returns `EAFNOSUPPORT`. A send to the connected peer, with
+  family for a loopback peer and the wildcard for an external one. `connect` with the one-byte
+  wire family `0` (`AF_UNSPEC`) drops the default destination and keeps the port and any external
+  association; on a stream socket it returns `EAFNOSUPPORT`. A send to the connected peer, with
   no address or with any address naming that peer, that no socket receives leaves `ECONNREFUSED`
   pending for the next call and `SO_ERROR`. Sends to other destinations leave nothing pending.
 - A receiver sees the loopback source in its own family: `127.0.0.1`, `::1`, or
-  `::ffff:127.0.0.1` for IPv4 traffic to a dual-stack IPv6 socket. Destinations outside the
-  loopback return `ENETUNREACH`; an `IPV6_V6ONLY` socket neither sends to nor hears IPv4.
+  `::ffff:127.0.0.1` for IPv4 traffic to a dual-stack IPv6 socket. An `IPV6_V6ONLY` socket
+  neither sends to nor hears IPv4.
+- Destinations outside the loopback go through the calling process's `datagram` egress (see
+  Outbound egress below); without one, `sendto` and `connect` return `ENETUNREACH`. Datagrams
+  from external peers arrive with the peer's address, v4-mapped on a dual-stack IPv6 socket.
 - A receive queue holds `SO_RCVBUF` bytes (default 212,992) and at most 256 records, each charged
   its payload plus a 24-byte header and at least 64 bytes. A datagram that does not fit is
   dropped whole; the sender is not told.
 - Readiness: readable while a record (even empty) or a pending error is queued, writable while
-  open, and the error bit for a pending error without clearing `SO_ERROR`.
+  the socket's committed external datagrams leave room (below), and the error bit for a pending
+  error without clearing `SO_ERROR`.
 - If the namespace's network module fails, every datagram socket, bound or not, gets `ENETDOWN`
   in `SO_ERROR` once and stays readable; its receives return `ENETDOWN` instead of waiting. `listen` and `accept4`
   return `EOPNOTSUPP`; `shutdown` of an unconnected socket returns `ENOTCONN`.
@@ -2321,7 +2330,34 @@ A non-loopback TCP `connect` calls the caller's `connect` and keeps that connect
 lifetime: a connected descriptor inherited by another process, or kept after its parent exits,
 still reaches the same peer. An unconnected socket carries no authority; its `connect` uses the
 calling process's record and returns `ENETUNREACH` when that record has no `connect`. Waffle does
-not read `datagram` or `resolve` yet.
+not read `resolve` yet.
+
+A UDP send to a non-loopback peer uses the caller's `datagram`. The socket's first external send
+opens one association with `datagram.open(4 | 6, signal)` (the socket's family) and binds the
+socket to an ephemeral port if it has none; `connect` to an external peer only checks that the
+caller has `datagram` and opens nothing. The association stays bound to the record that opened
+it: a send on it by a process holding any other record, or none, returns `EACCES`, including
+through an inherited descriptor. A process with the same record, such as a spawned child that
+inherited it, sends on it normally. Receiving needs no authority.
+
+A send commits when the socket queues it for the association, before the association has
+opened; the call then returns the datagram's length and never reports it retryable. The queue
+holds at most 64 datagrams and `SO_SNDBUF` bytes (an empty queue takes any one datagram); while
+it is full, a nonblocking send returns `EAGAIN`, a blocking send waits (honoring `SO_SNDTIMEO`,
+cancellation and signals, which leave nothing committed), and the socket is not writable. A send
+goes where it was addressed when the call started: a `connect` while it waits changes only later
+calls. Raising `SO_SNDBUF` so that more fits wakes waiting senders and `POLLOUT` waiters; a change that adds no room wakes nobody. Queued
+datagrams go to `trySend` in order while it returns `true`, then wait for `writable()`. Received
+datagrams are handed over synchronously and queued whole or dropped whole under the receive
+limits above; a connected socket drops those from any other peer.
+
+If `open` throws or rejects, or `closed` settles, the association is gone: its queued datagrams are
+dropped, and the socket gets a pending error that the next call returns and `SO_ERROR` reports
+(`NetConnectError` codes map as for TCP, anything else and a close the socket did not ask for
+are `ECONNRESET`). The next external send opens a new association with the caller's record. The
+socket owns the association: the last close of its descriptors, the namespace's failure and
+runtime disposal abort an open in flight, close the association, and close one that opens late.
+Waffle reports no ICMP errors for external peers.
 
 ## Fork (Phase 1)
 

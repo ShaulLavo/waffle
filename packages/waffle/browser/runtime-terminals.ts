@@ -111,8 +111,9 @@ function terminalToken(value: unknown): TerminalToken | undefined {
 export function createRuntimeTerminalCodec(
   options: RuntimeTerminalCodecOptions,
 ): WorkerDescriptorCodec {
+  // A peek, not a lookup: only this table's own terminals, never a staged slot it would adopt.
   for (const fd of [0, 1, 2] as const) {
-    const resource = options.descriptors?.get(fd)?.resource;
+    const resource = options.descriptors?.peek(fd)?.resource;
     if (resource?.kind === NodeKinds.TERMINAL && !weakMapHas(targets, resource))
       weakMapSet(targets, resource, fd);
   }

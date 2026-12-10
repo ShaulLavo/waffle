@@ -1310,7 +1310,7 @@ async function socketFixture() {
   const mountId = engine.listMounts()[0]!.id;
   const directory = { kind: "vfs", file: { mountId, inode: scope.ino } };
   const processTable = {
-    getProcess: () => ({ fds: { listEntries: () => [{ ofd: { resource: directory } }] } }),
+    getProcess: () => ({ fds: { heldEntries: () => [{ ofd: { resource: directory } }] } }),
   };
   const registry = new SocketScopeRegistry(engine, processTable as unknown as KernelProcessTable);
   return { engine, root, registry };

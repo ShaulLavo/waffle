@@ -21,6 +21,7 @@ import { ExecutableRegistry } from "../proc/registry.ts";
 import { pipeWriteRights } from "./fixtures/pipe-filestat-guest.ts";
 import { runCommandCwdIntegration } from "./fixtures/command-cwd-integration.js";
 import { useGlobalWorkerRestore } from "./helpers/test-worker.js";
+import { MAX_OPEN_FDS_PER_PROCESS } from "../vfs/kernel/slot-table.js";
 
 useGlobalWorkerRestore(afterEach);
 
@@ -29,7 +30,9 @@ const VFS_BACKEND_KINDS = ["tmpfs", "diskfs"] as const;
 const fixtures = process.env.WAFFLE_LIBC_FIXTURES;
 const all = (1n << 29n) - 1n;
 const decoder = new TextDecoder();
-const layouts = [[], [3], [3, 4, 5, 6, 7, 8, 9], [5], [3, 10, 11, 12], [3, 1_000_000]];
+/** The highest number a process can hold: one numbering puts a guest fd in the kernel's own table. */
+const HIGHEST_FD = MAX_OPEN_FDS_PER_PROCESS - 1;
+const layouts = [[], [3], [3, 4, 5, 6, 7, 8, 9], [5], [3, 10, 11, 12], [3, HIGHEST_FD]];
 async function guest(flavor: "patched" | "stock", start = false): Promise<WebAssembly.Module> {
   return new WebAssembly.Module(
     await Bun.file(join(fixtures!, `${flavor}${start ? "-start" : ""}.wasm`)).arrayBuffer(),
@@ -104,6 +107,13 @@ describe.skipIf(!fixtures)("real wasi-sdk 34 libc preopen discovery (bun run tes
           if (typeof binding !== "number") created++;
           return binding;
         };
+        // A copy placed at an inherited stream's exact number is a duplicate too; a move is not.
+        const placeHandle = control.placeHandle.bind(control);
+        control.placeHandle = (handle, target, options) => {
+          const binding = placeHandle(handle, target, options);
+          if (typeof binding !== "number" && !options.move) created++;
+          return binding;
+        };
         // Bulk closes (dispose, the exec sweep) release their handles in one batch.
         const releaseHandles = control.releaseHandles.bind(control);
         control.releaseHandles = (handles) => {
@@ -143,7 +153,7 @@ describe.skipIf(!fixtures)("real wasi-sdk 34 libc preopen discovery (bun run tes
           expect(wasi.start(instance)).toBe(0);
           expect(output.join("")).toBe(reserved.includes(3) ? "early\nmain\n" : "");
           expect(Math.max(...probes)).toBeLessThanOrEqual(12);
-          expect(probes).not.toContain(1_000_000);
+          expect(probes).not.toContain(HIGHEST_FD);
           expect(rootEntry.description.references).toBe(1);
           expect(wasi.descriptors.get(root)).toBe(rootEntry);
           expect(created).toBe(3 + reserved.length); // Stdio, then each inherited stream.

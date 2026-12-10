@@ -6,6 +6,7 @@ import { decodePathStat } from "./codec.js";
 import {
   FcntlLockCmd,
   NAMESPACE_EPOCH_DISABLED,
+  Dup2Flag,
   OpenFlagBit,
   openOptionFlags,
   ReplyFlagBit,
@@ -59,10 +60,25 @@ export interface GuestDupOptions {
   readonly expectedSrcIncarnation?: number;
   /** Narrow the new slot's WASI rights base to this mask in the same kernel turn. */
   readonly attenuateWasiBase?: bigint;
+  /** The lowest fd the new slot may take (`F_DUPFD`); `0` when absent. */
+  readonly minFd?: number;
+}
+
+/** A `DUP` request's `arg0`: the source fd, and the lowest fd the new slot may take. */
+export function encodeDupSource(fd: number, options?: GuestDupOptions): bigint {
+  return BigInt(fd >>> 0) | (BigInt((options?.minFd ?? 0) >>> 0) << 32n);
 }
 
 export function encodeDupFlags(options?: GuestDupOptions): number {
   return (options?.cloexec ? 1 : 0) | (options?.attenuateWasiBase !== undefined ? 2 : 0);
+}
+
+/** `DUP2` request flags: dup3 semantics and close-on-exec on the new slot. */
+export function encodeDup2Flags(options?: {
+  readonly cloexec?: boolean;
+  readonly isDup3?: boolean;
+}): number {
+  return (options?.isDup3 ? Dup2Flag.DUP3 : 0) | (options?.cloexec ? OpenFlagBit.CLOEXEC : 0);
 }
 
 export interface GuestOpenOptions {
@@ -77,6 +93,10 @@ export interface GuestOpenOptions {
   readonly cloexec?: boolean;
   readonly nonBlock?: boolean;
   readonly noctty?: boolean;
+  /** Allocate in the runtime band (`OpenFlagBit.RUNTIME`): a runtime-held descriptor. */
+  readonly runtime?: boolean;
+  /** The lowest fd the new slot may take (`OPENAT`'s `arg2`). */
+  readonly minFd?: number;
   readonly mode?: number;
 }
 
@@ -102,6 +122,7 @@ export function encodeOpenFlags(options: GuestOpenOptions): number {
   if (options.cloexec) flags |= OpenFlagBit.CLOEXEC;
   if (options.nonBlock) flags |= OpenFlagBit.NONBLOCK;
   if (options.noctty) flags |= OpenFlagBit.NOCTTY;
+  if (options.runtime) flags |= OpenFlagBit.RUNTIME;
   return flags;
 }
 

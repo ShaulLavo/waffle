@@ -67,7 +67,7 @@ test("only safe scalar error descriptors are read, never accessors or object con
 test("aggregate cause accessors and indexed getters are not invoked", () => {
   let reads = 0;
   const values: Error[] = [];
-  Object.defineProperty(values, "0", {
+  Object.defineProperty(values, 0, {
     get: () => {
       reads++;
       throw new Error("private");
@@ -75,7 +75,7 @@ test("aggregate cause accessors and indexed getters are not invoked", () => {
   });
   values.length = 100_000;
   const error = new AggregateError([], "safe aggregate");
-  Object.defineProperty(error, "errors", { value: values });
+  error.errors = values;
   expect(() => formatHostError(error)).not.toThrow();
   hostileErrorField(error, "errors", {
     get: () => {

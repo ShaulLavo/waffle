@@ -183,8 +183,8 @@ async function fixture(
       reap: (identity) => fs.reap(identity),
       quiesce: (identity) => fs.quiesce(identity),
       releaseLanes: (identity, unmapped) => fs.releaseLanes(identity, unmapped),
-      stageSuccessor: (source, keptFds, cwd, keptIncarnations, park) =>
-        fs.stageSuccessor(source, keptFds, cwd, keptIncarnations, park),
+      stageSuccessor: (source, keptFds, cwd, keptIncarnations, park, targets) =>
+        fs.stageSuccessor(source, keptFds, cwd, keptIncarnations, park, targets),
       initProcessCwd: (identity, cwd) => fs.initProcessCwd(identity, cwd),
       attachSpawned: (template, child, park) => fs.attachSpawned(template, child, park),
       exitSpawned: (pid) => fs.exitSpawned(pid),
@@ -1558,19 +1558,22 @@ test("a refused spawn's lane never reaches the spare pool while its transport is
   };
   // Whenever a lane joins the pool, no admitted transport may still serve it.
   const pooledWhileServed: SharedArrayBuffer[] = [];
-  const spareLane = Reflect.get(f.fs, "spareLane") as (identity: VfsIdentity) => void;
-  Reflect.set(f.fs, "spareLane", (identity: VfsIdentity) => {
+  const spares = Reflect.get(f.fs, "spareLanes") as SharedArrayBuffer[];
+  const pooled = spyOn(spares, "push").mockImplementation((...lanes) => {
     const data = refused && (admitted(f, refused.pid)?.data as { filesystem?: VfsIdentity });
-    if (data?.filesystem?.sab === identity.sab) pooledWhileServed.push(identity.sab);
-    spareLane.call(f.fs, identity);
+    for (const lane of lanes) if (data?.filesystem?.sab === lane) pooledWhileServed.push(lane);
+    return Array.prototype.push.apply(spares, lanes);
   });
-  await f.source().catch(() => {});
-  await f.fs.drain();
+  try {
+    await f.source().catch(() => {});
+    await f.fs.drain();
+  } finally {
+    pooled.mockRestore();
+  }
   expect(refused).toBeDefined();
   expect(pooledWhileServed).toEqual([]);
   // The refused transport is gone, and nothing handed it out: its lane's charge came back.
   await until(() => admitted(f, refused!.pid) === undefined, "the refused transport drop");
-  const spares = Reflect.get(f.fs, "spareLanes") as SharedArrayBuffer[];
   expect(spares.includes(refused!.sab)).toBe(false);
   expect(reservations.ownsBuffer("filesystem-root", refused!.sab)).toBe(false);
   await budgetReturns(reservations, baseline);

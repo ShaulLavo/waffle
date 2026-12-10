@@ -14,7 +14,7 @@ self.onmessage = ({ data }: MessageEvent<VfsConnection>) => {
     try {
       const tmp = rooted.openDirectory("tmp");
       const rootedHandle = rooted.handleOf(tmp);
-      const confinedHandle = confined.handleOf(3);
+      const confinedHandle = confined.handleOf(confined.root);
       if (rootedHandle === undefined || confinedHandle === undefined)
         throw new Error("missing directory handles");
       const same = client.stat(rootedHandle).ino === client.stat(confinedHandle).ino;

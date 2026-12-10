@@ -134,10 +134,26 @@ function context(fs: MemFS, shared: boolean, diagnostics: string[]) {
   return { wasi, memory, instance, call, bytes, view, put, open, io };
 }
 
+/** `length` bytes from a pipe's read end, read without blocking. */
+function drain(reader: { tryRead(chunks: Uint8Array[]): number }, length: number): string {
+  const received = new Uint8Array(length);
+  let total = 0;
+  for (let attempt = 0; total < length && attempt < length; attempt++) {
+    const count = reader.tryRead([received.subarray(total)]);
+    equal(count > 0, true, "actual pipe read makes progress");
+    total += count;
+  }
+  equal(total, length, "actual pipe output count");
+  return decoder.decode(received);
+}
+
 export function nestedWasi(shared: boolean): void {
+  // A guest process numbers its descriptors once, so the nested context is a process of its own,
+  // on its own filesystem process with its own pipes.
   const fs = new MemFS();
   fs.writeFile("/input", "abcdef");
-  fs.writeFile("/nested", "nested-file");
+  const nestedFs = new MemFS();
+  nestedFs.writeFile("/nested", "nested-file");
   const diagnostics: string[] = [];
   const input = new PipeController({ capacity: 256, relay: "manual" });
   const output = new PipeController({ capacity: 256, relay: "manual" });
@@ -145,6 +161,12 @@ export function nestedWasi(shared: boolean): void {
     feeder = input.retain(2, "write");
   const stdout = output.retain(1, "write"),
     reader = output.retain(2, "read");
+  const nestedInput = new PipeController({ capacity: 256, relay: "manual" });
+  const nestedOutput = new PipeController({ capacity: 256, relay: "manual" });
+  const nestedStdin = nestedInput.retain(1, "read"),
+    nestedFeeder = nestedInput.retain(2, "write");
+  const nestedStdout = nestedOutput.retain(1, "write"),
+    nestedReader = nestedOutput.retain(2, "read");
   let outer: ReturnType<typeof context> | undefined;
   let nested: ReturnType<typeof context> | undefined;
   try {
@@ -160,16 +182,19 @@ export function nestedWasi(shared: boolean): void {
     equal(outer.io("fd_read", file, 512, 2), 2, "outer initial file count");
     equal(decoder.decode(outer.bytes().slice(576, 578)), "ab", "outer initial file bytes");
     outer.bytes().fill(0xa5, 1024, 1152);
-    nested = context(fs, shared, diagnostics);
+    nested = context(nestedFs, shared, diagnostics);
     equal(nested.memory instanceof native.Memory, true, "native provider");
     equal(nested.memory.buffer instanceof SharedArrayBuffer, shared, "shared memory selection");
     const outerStdin = outer.wasi.descriptors.get(0)!;
     const outerStdout = outer.wasi.descriptors.get(1)!;
-    for (const fd of [0, 1, 2])
-      nested.wasi.descriptors.inherit(fd, outer.wasi.descriptors.get(fd)!);
-    nested.wasi.descriptors.inherit(9, outer.wasi.descriptors.get(file)!);
-    equal(nested.io("fd_read", 9, 1024, 2), 2, "nested shared-offset count");
-    equal(decoder.decode(nested.bytes().slice(1088, 1090)), "cd", "nested shared-offset bytes");
+    nested.wasi.descriptors.openAt(10, nestedStdin, all, 0n);
+    nested.wasi.descriptors.inherit(0, nested.wasi.descriptors.get(10)!);
+    nested.wasi.descriptors.close(10);
+    nested.wasi.descriptors.openAt(10, nestedStdout, all, 0n);
+    nested.wasi.descriptors.inherit(1, nested.wasi.descriptors.get(10)!);
+    nested.wasi.descriptors.inherit(2, nested.wasi.descriptors.get(10)!);
+    nested.wasi.descriptors.close(10);
+    nested.put("x", 1024);
     equal(
       outer
         .bytes()
@@ -191,13 +216,12 @@ export function nestedWasi(shared: boolean): void {
     const fixedBufferLength = shared ? 4 * page : 0;
     equal(oldBuffer.byteLength, tracksGrowth ? 5 * page : fixedBufferLength, "old buffer lifetime");
     const at = 4 * page + 128;
-    equal(feeder.tryWrite([encoder.encode("stdin")]), 5, "feed real pipe");
+    equal(nestedFeeder.tryWrite([encoder.encode("stdin")]), 5, "feed real pipe");
     equal(nested.io("fd_read", 0, at, 5), 5, "grown stdin count");
     equal(decoder.decode(nested.bytes().slice(at + 64, at + 69)), "stdin", "grown stdin bytes");
     equal(nested.io("fd_write", 1, at, 5), 5, "grown stdout count");
     equal(nested.io("fd_write", 2, at, 5), 5, "grown stderr count");
     const nestedFile = nested.open("nested", at);
-    equal(nestedFile, file, "descriptor numbers belong to each WASI context");
     equal(nested.io("fd_read", nestedFile, at, 11), 11, "grown file count");
     equal(
       decoder.decode(nested.bytes().slice(at + 64, at + 75)),
@@ -207,7 +231,7 @@ export function nestedWasi(shared: boolean): void {
     nested.put("nested-edit", at + 64);
     equal(nested.io("fd_write", nestedFile, at, 11), 11, "grown file write count");
     equal(
-      decoder.decode(fs.readFile("/nested")),
+      decoder.decode(nestedFs.readFile("/nested")),
       "nested-filenested-edit",
       "actual filesystem bytes",
     );
@@ -223,32 +247,27 @@ export function nestedWasi(shared: boolean): void {
     equal(outerStdin.description.references, 1, "outer stdin retains ownership");
     equal(outerStdout.description.references, 2, "outer stdout and stderr retain ownership");
     equal(outer.io("fd_read", file, 512, 2), 2, "outer file count after nested exit");
-    equal(decoder.decode(outer.bytes().slice(576, 578)), "ef", "outer shared offset survives");
+    equal(decoder.decode(outer.bytes().slice(576, 578)), "cd", "outer offset survives");
     equal(feeder.tryWrite([encoder.encode("outer")]), 5, "outer feed after nested exit");
     equal(outer.io("fd_read", 0, 512, 5), 5, "outer stdin after nested exit");
     equal(outer.io("fd_write", 1, 512, 5), 5, "outer stdout after nested exit");
-    const received = new Uint8Array(15);
-    let total = 0;
-    for (let attempt = 0; total < received.length && attempt < received.length; attempt++) {
-      const count = reader.tryRead([received.subarray(total)]);
-      equal(count > 0, true, "actual pipe read makes progress");
-      total += count;
-    }
-    equal(total, 15, "actual pipe output count");
-    equal(decoder.decode(received.slice(0, 15)), "stdinstdinouter", "actual pipe output bytes");
-    const reopened = outer.open("nested");
-    equal(outer.io("fd_read", reopened, 512, 22), 22, "outer preopen remains usable");
-    equal(
-      decoder.decode(outer.bytes().slice(576, 598)),
-      "nested-filenested-edit",
-      "outer sees nested file writes",
-    );
+    equal(drain(nestedReader, 10), "stdinstdin", "nested pipe output bytes");
+    equal(drain(reader, 5), "outer", "outer pipe output bytes");
+    const reopened = outer.open("input");
+    equal(outer.io("fd_read", reopened, 512, 6), 6, "outer preopen remains usable");
+    equal(decoder.decode(outer.bytes().slice(576, 582)), "abcdef", "outer reopened bytes");
     equal(diagnostics.length, 0, "unexpected WASI diagnostics");
   } finally {
     nested?.wasi.descriptors.dispose();
     outer?.wasi.descriptors.dispose();
     stdin.close();
     stdout.close();
+    nestedStdin.close();
+    nestedStdout.close();
+    nestedFeeder.close();
+    nestedReader.close();
+    nestedInput.dispose();
+    nestedOutput.dispose();
     feeder.close();
     reader.close();
     input.dispose();

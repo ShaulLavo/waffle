@@ -47,6 +47,33 @@ const StageReplyResourceTag = {
   REOPEN_NON_VFS: 5,
 } as const;
 
+/** A `SPAWN_FDS` frame's fds, with their expected incarnations and child targets when carried. */
+function decodeSpawnFds(frame: AuthorityFrame): {
+  readonly fds: number[];
+  readonly expectedIncarnations?: number[];
+  readonly targets?: number[];
+} {
+  const withIncarnations = (frame.flags & SpawnFdsFlagBit.WITH_INCARNATIONS) !== 0;
+  const withTargets = (frame.flags & SpawnFdsFlagBit.WITH_TARGETS) !== 0;
+  const stride = 1 + (withIncarnations ? 1 : 0) + (withTargets ? 1 : 0);
+  const count = frame.frameLen / (stride * 4);
+  if (!Number.isInteger(count)) throw new VfsErrnoError(Errno.EINVAL, "Malformed SPAWN_FDS");
+  // Checked before anything changes: the reply must fit the payload too.
+  if (count > MAX_SPAWN_FDS) throw new VfsErrnoError(Errno.E2BIG, "Too many SPAWN_FDS fds");
+  const { payload } = frame;
+  const words = new Int32Array(payload.buffer, payload.byteOffset, count * stride);
+  const column = (offset: number) =>
+    Array.from({ length: count }, (_, index) => words[index * stride + offset]!);
+  const targetColumn = withIncarnations ? 2 : 1;
+  return {
+    fds: column(0),
+    ...(withIncarnations
+      ? { expectedIncarnations: column(1).map((incarnation) => incarnation >>> 0) }
+      : {}),
+    ...(withTargets ? { targets: column(targetColumn) } : {}),
+  };
+}
+
 /** Requests an authority lane may make, as the kernel's spawn host serves them. */
 export type AuthorityRequest =
   | {
@@ -55,6 +82,7 @@ export type AuthorityRequest =
       readonly childPid: number;
       readonly fds: readonly number[];
       readonly expectedIncarnations?: readonly number[];
+      readonly targets?: readonly number[];
     }
   | {
       readonly type: "exitProcess";
@@ -72,6 +100,7 @@ export type AuthorityRequest =
       readonly actions: readonly StageFileAction[];
       readonly preopens: readonly StagePreopenSpec[];
       readonly sourceFds?: readonly number[];
+      readonly heldFds?: boolean;
       readonly guestFds?: readonly StageGuestFdSpec[];
       readonly hasMachineId?: boolean;
       readonly includeCwd?: boolean;
@@ -732,35 +761,14 @@ export async function serveAuthorityFrame(
       await serve({ type: "exitProcess", pid: Number(frame.arg0) });
       return { res: 0n, replyBytes: 0 };
     case AuthorityOpcode.SPAWN_FDS: {
-      const withIncarnations = (frame.flags & SpawnFdsFlagBit.WITH_INCARNATIONS) !== 0;
-      const stride = withIncarnations ? 8 : 4;
-      const count = frame.frameLen / stride;
-      if (!Number.isInteger(count)) throw new VfsErrnoError(Errno.EINVAL, "Malformed SPAWN_FDS");
-      // Checked before anything changes: the reply must fit the payload too.
-      if (count > MAX_SPAWN_FDS) throw new VfsErrnoError(Errno.E2BIG, "Too many SPAWN_FDS fds");
-      const { payload } = frame;
-      const words = new Int32Array(payload.buffer, payload.byteOffset, count * (stride / 4));
-      let fds: number[];
-      let expectedIncarnations: number[] | undefined;
-      if (withIncarnations) {
-        fds = [];
-        expectedIncarnations = [];
-        for (let i = 0; i < count; i++) {
-          fds.push(words[i * 2]!);
-          expectedIncarnations.push(words[i * 2 + 1]! >>> 0);
-        }
-      } else {
-        fds = Array.from(words);
-      }
-      const parentPid = Number(frame.arg0);
-      const childPid = Number(frame.arg1);
+      const decoded = decodeSpawnFds(frame);
       const cloned = (await serve({
         type: "spawnFds",
-        parentPid,
-        childPid,
-        fds,
-        ...(expectedIncarnations ? { expectedIncarnations } : {}),
+        parentPid: Number(frame.arg0),
+        childPid: Number(frame.arg1),
+        ...decoded,
       })) as number[];
+      const count = decoded.fds.length;
       reply.set(cloned);
       return { res: BigInt(count), replyBytes: count * 4 };
     }
@@ -773,6 +781,7 @@ export async function serveAuthorityFrame(
       const hasMachineId = (frame.flags & StageContextFlagBit.HAS_MACHINE_ID) !== 0;
       const hasGuestFds = (frame.flags & StageContextFlagBit.HAS_GUEST_FDS) !== 0;
       const includeCwd = (frame.flags & StageContextFlagBit.INCLUDE_CWD) !== 0;
+      const heldFds = (frame.flags & StageContextFlagBit.HELD_FDS) !== 0;
       const { actions, preopens, sourceFds, guestFds, expectedGrants } = decodeStageContextPayload(
         frame.payload,
         hasSelectedFds,
@@ -791,6 +800,7 @@ export async function serveAuthorityFrame(
         actions,
         preopens,
         ...(sourceFds !== undefined ? { sourceFds } : {}),
+        ...(heldFds ? { heldFds: true } : {}),
         ...(guestFds !== undefined ? { guestFds } : {}),
         ...(hasMachineId ? { hasMachineId: true } : {}),
         includeCwd,

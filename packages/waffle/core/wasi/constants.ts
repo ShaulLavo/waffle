@@ -106,7 +106,10 @@ export interface WasiOptions {
   machineId?: string;
   /** Explicit guest adapter namespaces; unknown imports fail before instantiation. */
   namespaces?: WebAssembly.Imports;
-  /** Reserved socket number used by a guest adapter, not an ordinary descriptor. */
+  /**
+   * Reserved socket number used by a guest adapter, not an ordinary descriptor. The kernel keeps
+   * it out of its allocator for the process's lifetime.
+   */
   hostCallFd?: number;
   /** Preopened directories: guest name -> absolute path in `fs`. */
   preopens: Record<string, string>;

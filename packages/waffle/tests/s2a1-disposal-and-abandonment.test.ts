@@ -1,10 +1,16 @@
 import { expect, test } from "bun:test";
-import { BrowserProcessBroker } from "../browser/process-broker.js";
+import { BrowserProcessBroker, createBrokerWith } from "../browser/process-broker.js";
 import type { ProcessFilesystem } from "../browser/process-broker/contracts.js";
 import type { NativeObservationOwner } from "../browser/process-broker/native-consumers.js";
 import type { OwnerRoots } from "../browser/process-broker/owner-roots.js";
 import type { ProcessOwnerHost } from "../browser/process-broker/process-owner.js";
-import { holdLifetimeArm, LifetimeAnchors } from "../core/lifetime.js";
+import type { LifetimeArm } from "../core/lifetime.js";
+import {
+  reportWorkerLifetime,
+  WorkerLifetimeType,
+  type HoldWorkerLifetime,
+  type WorkerLifetimeReply,
+} from "../core/worker-exit-lock.js";
 import { issuePlatform } from "../memory/platform.js";
 import { SharedMemoryLedger } from "../memory/reservations.js";
 import { controlLoad, packedControl } from "../proc/control.js";
@@ -35,6 +41,9 @@ import {
   spawnableFilesystem,
 } from "./owner-page-helpers.js";
 import { createTestVfsIdentity } from "./vfs-test-fs.js";
+
+/** The owner Worker's lock client id, distinct from the page's. */
+const OWNER_LOCK_CLIENT = "owner-worker";
 
 const PROCESS_WORDS = 92 + START_DIAGNOSTIC_WORDS;
 const STAMP_WITNESS = 86 + START_DIAGNOSTIC_WORDS;
@@ -74,6 +83,8 @@ function createBrokerFixture(options: {
   filesystem?: ProcessFilesystem;
   registry?: ExecutableRegistry;
   onError?: (error: unknown) => void;
+  /** Proves the owner Worker's exit through these locks, as a browser page does. */
+  ownerLocks?: FakeLocks;
 }) {
   const identities = new ProcessIdentityAllocator();
   const table = new ProcessTable(identities);
@@ -82,18 +93,21 @@ function createBrokerFixture(options: {
   const owner = inProcessOwner();
   const filesystem = options.filesystem ?? defaultTestFilesystem();
   const errors: unknown[] = [];
-  const broker = new BrowserProcessBroker({
-    processOwnerWorker: options.ownerSource ?? owner.source,
-    reservations,
-    identities,
-    table,
-    registry,
-    filesystem,
-    launch() {
-      return { terminate() {} };
+  const broker = createBrokerWith(
+    {
+      processOwnerWorker: options.ownerSource ?? owner.source,
+      reservations,
+      identities,
+      table,
+      registry,
+      filesystem,
+      launch() {
+        return { terminate() {} };
+      },
+      onError: options.onError ?? ((error) => void errors.push(error)),
     },
-    onError: options.onError ?? ((error) => void errors.push(error)),
-  });
+    options.ownerLocks ? { ownerLocks: options.ownerLocks } : {},
+  );
   return { identities, table, registry, reservations, owner, filesystem, broker, errors };
 }
 
@@ -151,14 +165,23 @@ function createHeldRollbackFilesystem(options: { readonly failRollback?: Error }
   return { filesystem, entered, gate };
 }
 
+function lifetimeHold(message: unknown): HoldWorkerLifetime | undefined {
+  if (typeof message !== "object" || message === null) return undefined;
+  const hold = message as HoldWorkerLifetime;
+  return hold.type === WorkerLifetimeType.HOLD ? hold : undefined;
+}
+
 function createControlledOwnerWorker(options: {
   readonly armed: boolean;
   readonly shouldFailTerminate?: () => Error | undefined;
+  /** The owner answers the page's lifetime hold on these locks, under its own lock client. */
+  readonly lifetimeLocks?: FakeLocks;
 }) {
   let closeCb: ((event: Pick<Event, "isTrusted">) => void) | undefined;
   let innerWorker: InProcessOwnerWorker | undefined;
   let workerRef: Worker | undefined;
   let terminated = Promise.withResolvers<void>();
+  const reported = Promise.withResolvers<LifetimeArm>();
 
   const source = () => {
     const inner = new InProcessOwnerWorker();
@@ -177,7 +200,14 @@ function createControlledOwnerWorker(options: {
         inner.onerror = fn;
       },
       postMessage(message: unknown) {
-        inner.postMessage(message as never);
+        const hold = lifetimeHold(message);
+        const locks = options.lifetimeLocks;
+        if (!hold || !locks) return inner.postMessage(message as never);
+        const report = (reply: WorkerLifetimeReply) => {
+          inner.onmessage?.({ data: reply } as MessageEvent);
+          reported.resolve(hold.arm);
+        };
+        void locks.as(OWNER_LOCK_CLIENT, () => reportWorkerLifetime(hold, report));
       },
       terminate() {
         const failure = options.shouldFailTerminate?.();
@@ -204,6 +234,8 @@ function createControlledOwnerWorker(options: {
       terminated = Promise.withResolvers<void>();
     },
     terminated: () => terminated.promise,
+    /** The arm the owner held and reported, once the page received its report. */
+    lifetimeReported: () => reported.promise,
     inner: () => innerWorker,
     worker: () => workerRef,
   };
@@ -827,23 +859,21 @@ test("Gate 4: actual Web Locks loss (LifetimeAnchors anchor theft) with BOTH pro
     writable: true,
   });
   try {
-    const controlled = createControlledOwnerWorker({ armed: false });
+    const controlled = createControlledOwnerWorker({ armed: false, lifetimeLocks: locks });
     const { filesystem: fsWithLane, triggerKernelStopped } = createUnfencedLaneFs();
-    const f = createBrokerFixture({ filesystem: fsWithLane, ownerSource: controlled.source });
+    const f = createBrokerFixture({
+      filesystem: fsWithLane,
+      ownerSource: controlled.source,
+      ownerLocks: locks,
+    });
     const { root, member } = await adoptGroupRoot(f);
     f.broker.processOwner(root.pid);
 
-    // Arm a real LifetimeAnchors Web Locks watch on ProcessOwnerHost through armExitWatch.
+    // The owner held the host's real LifetimeAnchors arm and reported its lock client, so the
+    // host armed its Web Locks exit watch.
     const owners: OwnerRoots = Reflect.get(f.broker, "owners");
     const host: ProcessOwnerHost = owners.host;
-    const lifetime = new LifetimeAnchors(locks, "waffle-process-owner");
-    const client = await locks.as("owner-worker", () => holdLifetimeArm(lifetime.arm, () => false));
-    expect(client).toBeDefined();
-    Reflect.set(host, "exitWatch", { lifetime, ready: false });
-    (Reflect.get(host, "armExitWatch") as (reply: { name: string; client: string }) => void).call(
-      host,
-      { name: lifetime.arm.exit, client: client! },
-    );
+    const arm = await controlled.lifetimeReported();
 
     const { dropped, raw } = stageDroppedRow(f, root);
     member.stopped();
@@ -856,7 +886,7 @@ test("Gate 4: actual Web Locks loss (LifetimeAnchors anchor theft) with BOTH pro
     expect(Reflect.get(host, "disposed")).toBe(true);
 
     // Steal every anchor lock via FakeLocks so LifetimeAnchors.drop() -> lose() -> onLost() fires naturally!
-    for (const anchor of lifetime.arm.anchors) {
+    for (const anchor of arm.anchors) {
       await locks.as("attacker", () => locks.request(anchor, { steal: true }, () => {}));
     }
 
@@ -871,7 +901,6 @@ test("Gate 4: actual Web Locks loss (LifetimeAnchors anchor theft) with BOTH pro
     expect(f.broker.unendedMemoryGroups()).toBe(1);
     expect(Atomics.load(raw, 71)).toBe(packedControl(dropped.pid, 0));
     expect(Atomics.load(raw, 72)).toBe(packedControl(dropped.pid, 0));
-    lifetime.release();
     f.reservations.dispose();
   } finally {
     if (prevLocks) Object.defineProperty(globalThis.navigator, "locks", prevLocks);

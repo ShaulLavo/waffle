@@ -77,10 +77,6 @@ function compilationCount(serial: number): number {
   return serial >= 8 ? 64 : 0;
 }
 
-/** A compilation observed while still pending has no settlement time yet, so the field is nullable. */
-function settlementTime(index: number): number | null {
-  return index === 64 ? 205.001 : 145 + index / 100 + 0.001;
-}
 function payloadEvents(serial: number) {
   const count = compilationCount(serial);
   const subject = (order: number, at: number) => ({
@@ -95,7 +91,8 @@ function payloadEvents(serial: number) {
     ...subject(3 + index * 3, index === 64 ? 205 : 145 + index / 100),
     call: index + 1,
     settled: "fulfilled",
-    settledAt: settlementTime(index),
+    // A compilation observed while still pending has no settlement time yet.
+    settledAt: (index === 64 ? 205.001 : 145 + index / 100 + 0.001) as number | null,
     pending: 1,
   }));
   const allocations = Array.from({ length: count }, (_, index) => ({

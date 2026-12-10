@@ -95,6 +95,8 @@ export interface ProcessFilesystem {
     cwd?: string,
     keptIncarnations?: readonly number[],
     park?: ParkKernelHold,
+    /** The successor fd each kept fd lands at (`0..n-1` when absent). */
+    targets?: readonly number[],
   ): Promise<StagedSuccessor>;
   /**
    * Initialize an adopted root process's kernel working directory before its guest runs.

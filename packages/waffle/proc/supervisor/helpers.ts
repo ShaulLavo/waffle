@@ -270,7 +270,6 @@ export function inheritSpawnDescriptors(
   descriptors: DescriptorTable,
   revocations: Set<() => void>,
 ): void {
-  descriptors.shareKernelControl(parentDescriptors);
   const inherited = new Map<OpenDescription, Descriptor>();
   for (const binding of bindings) {
     const source = parentDescriptors.get(binding.parent)!;

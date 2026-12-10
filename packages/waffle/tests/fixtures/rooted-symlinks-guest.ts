@@ -30,12 +30,14 @@ export function preview1(
   const bytes = new Uint8Array(memory.buffer);
   const view = new DataView(memory.buffer);
   const calls = wasi["functions"]();
+  // Its first preopen: another guest on the same process shares one numbering and may hold 3.
+  const root = firstPreopen(wasi);
   const put = (value: string, at: number) => {
     const encoded = encoder.encode(value);
     bytes.set(encoded, at);
     return encoded.length;
   };
-  const open = (name: string, follow = true, oflags = 0, fd = 3) => {
+  const open = (name: string, follow = true, oflags = 0, fd = root) => {
     const error = calls.path_open(
       fd,
       Number(follow),
@@ -58,8 +60,9 @@ export function preview1(
   };
   return {
     wasi,
+    root,
     dispose: () => wasi.descriptors.dispose(),
-    rmdir: (name: string) => calls.path_remove_directory(3, 256, put(name, 256)),
+    rmdir: (name: string) => calls.path_remove_directory(root, 256, put(name, 256)),
     /** The open description's inode handle, to tell a live descriptor from a physical file. */
     handleOf: (fd: number) => {
       const resource = wasi.descriptors.get(fd)?.resource;
@@ -67,21 +70,21 @@ export function preview1(
         ? resource.handle
         : undefined;
     },
-    symlink: (target: string, name: string, fd = 3) =>
+    symlink: (target: string, name: string, fd = root) =>
       calls.path_symlink(256, put(target, 256), fd, 2048, put(name, 2048)),
     /** The filetype, or a negative errno. */
-    stat: (name: string, follow: boolean, fd = 3) => {
+    stat: (name: string, follow: boolean, fd = root) => {
       const error = calls.path_filestat_get(fd, Number(follow), 256, put(name, 256), 4096);
       return error ? -error : view.getUint8(4112);
     },
-    readlink: (name: string, fd = 3) => {
+    readlink: (name: string, fd = root) => {
       const error = calls.path_readlink(fd, 256, put(name, 256), 5000, 1024, 4096);
       return error ? -error : decoder.decode(bytes.slice(5000, 5000 + view.getUint32(4096, true)));
     },
     open,
     read,
     /** The file's contents through a followed open, or a negative errno. */
-    contents: (name: string, fd = 3) => {
+    contents: (name: string, fd = root) => {
       const opened = open(name, true, 0, fd);
       return opened < 0 ? opened : read(opened);
     },
@@ -94,10 +97,10 @@ export function preview1(
       calls.fd_close(fd);
       return -error;
     },
-    mkdir: (name: string, fd = 3) => calls.path_create_directory(fd, 256, put(name, 256)),
-    unlink: (name: string) => calls.path_unlink_file(3, 256, put(name, 256)),
+    mkdir: (name: string, fd = root) => calls.path_create_directory(fd, 256, put(name, 256)),
+    unlink: (name: string) => calls.path_unlink_file(root, 256, put(name, 256)),
     rename: (from: string, to: string) =>
-      calls.path_rename(3, 256, put(from, 256), 3, 2048, put(to, 2048)),
+      calls.path_rename(root, 256, put(from, 256), root, 2048, put(to, 2048)),
     openDirectory: (name: string) => open(name, true, O_DIRECTORY),
     close: (fd: number) => calls.fd_close(fd),
   };
@@ -191,3 +194,11 @@ export const rootedSymlinkExpected = {
   rename: [0, SYMLINK, "/tmp/x/d"],
   unlink: [0, -NOENT, REGULAR],
 };
+
+/** The lowest descriptor this guest's own table bound as a preopen, else 3. */
+function firstPreopen(wasi: Wasi): number {
+  for (let fd = 3; fd < 64; fd++) {
+    if (wasi.descriptors.peek(fd)?.preopen !== undefined) return fd;
+  }
+  return 3;
+}

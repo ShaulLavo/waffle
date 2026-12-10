@@ -39,14 +39,26 @@ import {
 } from "../vfs/runtime-bridge.js";
 import { TmpfsDriver } from "../vfs/tmpfs.js";
 import { LaneSupervisor, VfsKernelDispatcher } from "../vfs/transport/index.js";
-import { OpenFlagBit, VfsOpcode } from "../vfs/transport/lane-layout.js";
+import {
+  LaneState,
+  OpenFlagBit,
+  VfsOpcode,
+  WORD_ATTACH_GENERATION,
+  WORD_STATE,
+  WORD_TARGET_GENERATION,
+} from "../vfs/transport/lane-layout.js";
 import {
   describeSlot,
   grantOpenFlag,
   grantOpenPayload,
+  installPipeSlots,
   narrowSlotGrant,
 } from "../vfs/transport/slot-description.js";
-import { createKernelLane, type KernelLane } from "./fixtures/kernel-lane.js";
+import {
+  createKernelLane,
+  type KernelLane,
+  type KernelLaneOptions,
+} from "./fixtures/kernel-lane.js";
 import { guestModule } from "./fixtures/publication-wasm.js";
 import { GateState, OpenGate } from "./fixtures/sibling-open-gate.js";
 import type { CallerContext } from "../vfs/types.js";
@@ -97,8 +109,11 @@ interface Lane extends KernelLane {
   pathOpen(dirFd: number, path: string, base: bigint, inheriting: bigint): number | { fd: number };
 }
 
-function createLane(connection: { readonly client: VfsConnection; dispose(): void }): Lane {
-  const lane = createKernelLane(connection, grantGuestModule);
+function createLane(
+  connection: { readonly client: VfsConnection; dispose(): void },
+  options?: KernelLaneOptions,
+): Lane {
+  const lane = createKernelLane(connection, grantGuestModule, options);
   const { memory, call } = lane;
   return {
     ...lane,
@@ -138,7 +153,7 @@ function withSiblingLanes(run: (a: Lane, b: Lane) => void): void {
   const a = createLane(connectTestVfsIdentity(identity));
   let b: Lane | undefined;
   try {
-    b = createLane(connectTestVfsIdentity(createSiblingVfsIdentity(identity)));
+    b = createLane(connectTestVfsIdentity(createSiblingVfsIdentity(identity)), { sibling: true });
     a.fs.writeFile("/file", utf8.encode("two lanes"));
     run(a, b);
   } finally {
@@ -150,26 +165,25 @@ function withSiblingLanes(run: (a: Lane, b: Lane) => void): void {
   }
 }
 
-/** Bind lane A's descriptor `fd` into lane B's table, as a second thread warming its cache. */
-function warmInB(a: Lane, b: Lane, fd: number, kind: "file" | "directory"): number {
-  const entry = a.wasi.descriptors.get(fd)!;
-  const kernelFd = descriptorKernelFd(entry)!;
-  const handle = b.fs.adoptKernelFd(kernelFd, kind);
-  const resource = kind === "file" ? { kind, handle, append: false } : { kind, handle };
-  return b.wasi.descriptors.open(
-    resource,
-    entry.rightsBase,
-    entry.rightsInheriting,
-    () => b.fs.release(handle),
-    entry.preopen,
-  );
+/**
+ * Lane B's first use of lane A's descriptor `fd`, as a second thread warming its cache: B adopts
+ * the process's slot at the same number.
+ */
+function warmInB(a: Lane, b: Lane, fd: number): number {
+  expect(b.wasi.descriptors.peek(fd)).toBeUndefined();
+  const adopted = b.wasi.descriptors.get(fd)!;
+  const owner = a.wasi.descriptors.get(fd)!;
+  expect(descriptorKernelFd(adopted)).toBe(fd);
+  expect(adopted.rightsBase).toBe(owner.rightsBase);
+  expect(adopted.rightsInheriting).toBe(owner.rightsInheriting);
+  return fd;
 }
 
 test("B's cached preopen follows A's narrowing: fdstat, guest path_open and kernel path_open", () => {
   withSiblingLanes((a, b) => {
     const dirA = { fd: 3 };
     expect(a.wasi.descriptors.get(dirA.fd)?.preopen).toBe("/");
-    const dirB = warmInB(a, b, dirA.fd, "directory");
+    const dirB = warmInB(a, b, dirA.fd);
     expect(b.wasi.descriptors.get(dirB)?.preopen).toBe("/");
     const initial = b.fdstat(dirB);
     expect(initial).toEqual(a.fdstat(dirA.fd));
@@ -281,7 +295,7 @@ test("B's cached file grant loses fd_filestat_get when A keeps only read and pol
   withSiblingLanes((a, b) => {
     const fileA = a.pathOpen(3, "file", RIGHTS_ALL, 0n);
     if (typeof fileA === "number") throw new Error(`open failed: ${fileA}`);
-    const fileB = warmInB(a, b, fileA.fd, "file");
+    const fileB = warmInB(a, b, fileA.fd);
     expect(b.call("fd_filestat_get", fileB, FILESTAT_OUT)).toBe(0);
 
     const kept = RIGHT_FD_READ | RIGHT_POLL_FD_READWRITE;
@@ -301,7 +315,7 @@ test("the kernel refuses a request whose right A drops between B's check and B's
   withSiblingLanes((a, b) => {
     const fileA = a.pathOpen(3, "file", RIGHTS_ALL, 0n);
     if (typeof fileA === "number") throw new Error(`open failed: ${fileA}`);
-    const fileB = warmInB(a, b, fileA.fd, "file");
+    const fileB = warmInB(a, b, fileA.fd);
     const kernelFd = descriptorKernelFd(b.wasi.descriptors.get(fileB)!)!;
 
     // B has validated its cached grant; A narrows the slot just before B's FSTAT reaches the kernel.
@@ -333,8 +347,88 @@ function countDescribes(lane: Lane): { readonly count: number } {
   return counter;
 }
 
+/**
+ * Make lane `lane` read as it does before the owner acknowledges its attach: its lock-free slot
+ * reads answer nothing until it waits for the acknowledgement, which then arrives. Counts the waits.
+ */
+function pendingAttach(lane: Lane): { readonly waits: number } {
+  const client = lane.fs.client;
+  const read = client.readSlotStatus;
+  const awaiting = client.awaitingAttach;
+  const settle = client.settleAttachSync;
+  const counter = { waits: 0 };
+  client.readSlotStatus = () => undefined;
+  client.awaitingAttach = () => true;
+  client.settleAttachSync = () => {
+    counter.waits++;
+    client.readSlotStatus = read;
+    client.awaitingAttach = awaiting;
+    client.settleAttachSync = settle;
+    return settle.call(client);
+  };
+  return counter;
+}
+
+test("a lane whose attach is pending adopts, opens through and closes A's descriptors", () => {
+  withSiblingLanes((a, b) => {
+    const fileA = a.pathOpen(3, "file", RIGHT_FD_READ | RIGHT_FD_FILESTAT_GET, 0n);
+    if (typeof fileA === "number") throw new Error(`open failed: ${fileA}`);
+    const pending = pendingAttach(b);
+    expect(b.wasi.descriptors.get(3)?.preopen).toBe("/");
+    expect(pending.waits).toBe(1);
+    expect(typeof b.pathOpen(3, "file", RIGHT_FD_READ, 0n)).toBe("object");
+    expect(b.call("fd_close", fileA.fd)).toBe(0);
+    expect(a.fdstat(fileA.fd).errno).toBe(8);
+  });
+});
+
+test("a lane whose attach is pending never places a descriptor over a slot the process holds", () => {
+  withSiblingLanes((a, b) => {
+    const pending = pendingAttach(b);
+    expect(b.wasi.descriptors.occupied(3)).toBe(true);
+    expect(pending.waits).toBe(1);
+    const description = a.wasi.descriptors.get(3)!.description;
+    pendingAttach(b);
+    expect(() =>
+      b.wasi.descriptors.addAt(3, description, { rightsBase: 0n, rightsInheriting: 0n }),
+    ).toThrow("descriptor 3 is already open");
+    expect(a.wasi.descriptors.get(3)?.preopen).toBe("/");
+  });
+});
+
+test("a lane awaits its attach only while the owner is live and has not acknowledged it", () => {
+  withSiblingLanes((_a, b) => {
+    const client = b.fs.client;
+    const ctrl = client.view.ctrl;
+    const acknowledged = Atomics.load(ctrl, WORD_ATTACH_GENERATION);
+    const state = Atomics.load(ctrl, WORD_STATE);
+    const target = Atomics.load(ctrl, WORD_TARGET_GENERATION);
+    expect(acknowledged).not.toBe(0);
+    expect(client.awaitingAttach()).toBe(false);
+    try {
+      Atomics.store(ctrl, WORD_ATTACH_GENERATION, 0);
+      expect(client.awaitingAttach()).toBe(true);
+      Atomics.store(ctrl, WORD_STATE, LaneState.OWNER_LOST);
+      expect(client.awaitingAttach()).toBe(false);
+      Atomics.store(ctrl, WORD_STATE, state);
+      // A newer attach replaced this lane's own generation: it is not pending, and waiting
+      // reports the loss.
+      Atomics.store(ctrl, WORD_TARGET_GENERATION, acknowledged);
+      Atomics.store(ctrl, WORD_ATTACH_GENERATION, acknowledged + 1);
+      expect(client.awaitingAttach()).toBe(false);
+    } finally {
+      Atomics.store(ctrl, WORD_ATTACH_GENERATION, acknowledged);
+      Atomics.store(ctrl, WORD_TARGET_GENERATION, target);
+      Atomics.store(ctrl, WORD_STATE, state);
+    }
+    expect(client.awaitingAttach()).toBe(false);
+  });
+});
+
 test("B binds a dup and a path_open at the slot's real generation, with no describe call", () => {
   withSiblingLanes((_a, b) => {
+    // B's first use of the root preopen adopts it: one describe, before the count starts.
+    expect(b.wasi.descriptors.get(3)?.preopen).toBe("/");
     const describes = countDescribes(b);
     const opened = b.pathOpen(3, "file", RIGHT_FD_READ | RIGHT_FD_FILESTAT_GET, 0n);
     if (typeof opened === "number") throw new Error(`open failed: ${opened}`);
@@ -425,7 +519,7 @@ test("a narrowing that lands between B's check and B's own flag change still rea
   });
 });
 
-test("opens racing from sibling lanes on two threads get distinct kernel slots", async () => {
+test("T-I1: opens and pipes racing from sibling lanes on two threads get distinct kernel slots", async () => {
   const rounds = 32;
   const identity = createTestVfsIdentity();
   const a = createLane(connectTestVfsIdentity(identity));
@@ -453,12 +547,14 @@ test("opens racing from sibling lanes on two threads get distinct kernel slots",
     Atomics.store(gate, OpenGate.GO, GateState.OPEN);
     Atomics.notify(gate, OpenGate.GO);
     const path = encodePathBytes("/file");
-    const fromA = Array.from({ length: rounds }, () =>
-      a.fs.client.openSync(path, { access: "read" }),
-    );
+    const fromA = Array.from({ length: rounds }, () => {
+      const [read, write] = installPipeSlots(a.fs.client, 0n, 0n, false);
+      return [a.fs.client.openSync(path, { access: "read" }), read.fd, write.fd];
+    }).flat();
     const fromB = await reply;
     const all = fromA.concat(fromB);
-    expect(new Set(all).size).toBe(2 * rounds);
+    // Each round makes one file slot and two pipe-end slots on each lane.
+    expect(new Set(all).size).toBe(2 * 3 * rounds);
     for (const fd of all) a.fs.client.closeFdSync(fd);
   } finally {
     worker.terminate();

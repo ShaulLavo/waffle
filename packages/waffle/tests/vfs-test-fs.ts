@@ -164,13 +164,13 @@ export class TestVfs extends VfsWasiFileSystem {
     cleanupRegistry.register(this, instanceId, this);
   }
 
-  override preopen(path: string): FileHandle {
+  override preopen(path: string, fd?: number): FileHandle {
     const norm = path.startsWith("/") ? path : `/${path}`;
     const clean = norm.replace(/\/+$/, "") || "/";
     if (clean !== "/" && this.lookupHandle(clean, true) === undefined) {
       this.mkdirp(clean);
     }
-    return super.preopen(clean);
+    return super.preopen(clean, fd);
   }
 
   mkdirp(path: string, mode = 0o755): void {

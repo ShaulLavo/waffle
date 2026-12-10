@@ -7,15 +7,10 @@ import {
   F_RDLCK,
   F_WRLCK,
   F_UNLCK,
-  type DescriptorControl,
   type FileHandle,
   type FileLockConflict,
   type FileLockSystem,
-  type FileStat,
-  type KernelBinding,
   type RetainIntent,
-  type SlotCacheSnapshot,
-  type SlotGrantView,
   type WatchBatch,
   type WatchDrainResult,
   type WatchFileSystem,
@@ -24,24 +19,11 @@ import {
 import { atomicsLoad, atomicsStore } from "../../proc/intrinsics/core.js";
 import { isCanonicalPath } from "../../core/path-bytes.js";
 import { ExecutionUnwind } from "../../core/unwind.js";
-import { Errno, VfsErrnoError } from "../errno.js";
 import { EBADF } from "../../core/control/errno.js";
-import { FD_FLAG_CLOEXEC, type GenerationStep, type SlotDescription } from "../kernel/ofd.js";
-import type { SharedSlotSnapshot, SlotKindValue } from "../kernel/slot-table.js";
+import type { SlotDescription } from "../kernel/ofd.js";
 import type { VfsGuestClient } from "../transport/guest-client.js";
-import { laneCanBlock } from "../transport/guest-client-encoding.js";
-import type { GrantRequirement } from "../transport/grant-requirements.js";
-import {
-  describeSlot,
-  dupSlot,
-  installEndpointSlot,
-  installPipeSlots,
-  narrowSlotGrant,
-  unpackGenerationStep,
-} from "../transport/slot-description.js";
 import type { SerializedGuestWatchBatch, SerializedGuestWatchEntry } from "../transport/codec.js";
 import {
-  FcntlFdCmd,
   LaneState,
   OpenFlagBit,
   openAccessFlags,
@@ -60,7 +42,6 @@ import {
   type WasiDirent,
 } from "./errno-map.js";
 import { NodeKinds } from "../../core/node-kinds.js";
-import { SLOT_CLOSED } from "../../core/slot-closed.js";
 import { WatchBatchKind, WatchDrainKind } from "../../core/watch-batch-kind.js";
 export { wasiErrnoFromError as mapErrno };
 
@@ -263,6 +244,8 @@ export interface RelativeOpenOptions {
   readonly nonblock?: boolean;
   /** Reopen the directory descriptor's own inode (`O_EMPTY_PATH`); the path is empty. */
   readonly emptyPath?: boolean;
+  /** A lookup base only the adapter holds: allocated in the runtime band (`OpenFlagBit.RUNTIME`). */
+  readonly runtime?: boolean;
   readonly grant?: WasiGrantRequest | undefined;
 }
 
@@ -278,6 +261,7 @@ export function encodeRelativeOpenFlags(options: RelativeOpenOptions): number {
   if (options.noFollow) flags |= OpenFlagBit.NOFOLLOW;
   if (options.rooted) flags |= OpenFlagBit.ROOTED;
   if (options.emptyPath) flags |= OpenFlagBit.EMPTY_PATH;
+  if (options.runtime) flags |= OpenFlagBit.RUNTIME;
   return flags;
 }
 
@@ -356,276 +340,6 @@ export function createVfsLockAdapter(
       } catch {
         // A closed lane or exited process has already released them in the kernel.
       }
-    },
-  };
-}
-
-/** Node kind of an endpoint slot's handle; its stream serves I/O and stat, never this adapter. */
-const ENDPOINT_NODE_KIND = NodeKinds.FILE;
-
-function toSlotCacheSnapshot(snapshot: SharedSlotSnapshot): SlotCacheSnapshot {
-  return {
-    generation: snapshot.generation,
-    descId: snapshot.descId,
-    slotIncarnation: snapshot.slotIncarnation,
-    slotKind: snapshot.kind,
-    endpointId: snapshot.endpointId,
-    cloexec: snapshot.cloexec,
-    nonBlock: snapshot.nonBlock,
-    datagram: snapshot.datagram,
-    access: snapshot.access,
-  };
-}
-
-function toGrantView(description: SlotDescription): SlotGrantView {
-  return {
-    generation: description.generation,
-    descId: description.descId,
-    slotIncarnation: description.slotIncarnation,
-    cloexec: description.cloexec,
-    datagram: description.datagram,
-    access: description.access,
-    rightsBase: description.grant.base,
-    rightsInheriting: description.grant.inheriting,
-    ...(description.grant.preopen === undefined ? {} : { preopen: description.grant.preopen }),
-  };
-}
-
-/** A kernel grant call's result, or its failure as a negative WASI errno. */
-function grantCall(call: () => SlotDescription): SlotGrantView | number {
-  try {
-    return toGrantView(call());
-  } catch (err) {
-    if (err instanceof VfsErrnoError) return -posixToWasiErrno(err.errno);
-    throw err;
-  }
-}
-
-interface OpenHandleInfo {
-  readonly fd: number;
-  readonly nodeKind: FileStat["kind"];
-  readonly refCount: number;
-  readonly slotIncarnation: number | undefined;
-  readonly description?: SlotDescription | undefined;
-  readonly flagStep?: GenerationStep | undefined;
-}
-
-interface VfsDescriptorControlHost {
-  inspectOpenHandle(handle: FileHandle): OpenHandleInfo | undefined;
-  noteFlagStep(handle: FileHandle, step: GenerationStep): void;
-  retainOpenHandle(handle: FileHandle): void;
-  releaseOpenHandle(handle: FileHandle): void;
-  releaseOpenHandles(handles: readonly FileHandle[]): void;
-  discardOpenHandle(handle: FileHandle): void;
-  adoptDuplicatedFd(fd: number, nodeKind: FileStat["kind"]): FileHandle;
-  replaceAfterDup2(dstHandle: FileHandle, newFd: number, nodeKind: FileStat["kind"]): FileHandle;
-}
-
-function liveSnapshot(
-  client: VfsGuestClient,
-  fd: number,
-  expectedIncarnation?: number,
-): SlotCacheSnapshot | undefined {
-  const status = client.readSlotStatus(fd);
-  if (status === undefined || status === SLOT_CLOSED) return undefined;
-  if (
-    expectedIncarnation !== undefined &&
-    expectedIncarnation !== 0 &&
-    status.slotIncarnation !== expectedIncarnation
-  ) {
-    return undefined;
-  }
-  return toSlotCacheSnapshot(status);
-}
-
-export function createVfsDescriptorControl(
-  client: VfsGuestClient,
-  host: VfsDescriptorControlHost,
-): DescriptorControl {
-  const bindingFor = (
-    handle: FileHandle,
-    fd: number,
-    expectedIncarnation?: number,
-    description?: SlotDescription,
-  ): KernelBinding => ({
-    handle,
-    kernelFd: fd,
-    snapshot: liveSnapshot(client, fd, expectedIncarnation),
-    ...(description === undefined ? {} : { grant: toGrantView(description) }),
-  });
-  return {
-    inspectHandle: (handle) => {
-      const info = host.inspectOpenHandle(handle);
-      return info ? bindingFor(handle, info.fd, info.slotIncarnation, info.description) : undefined;
-    },
-    withGrantRights: (checks, run) => {
-      let requirements: readonly GrantRequirement[] = [];
-      for (let i = 0; i < checks.length; i++) {
-        const { handle, right, anyOf } = checks[i]!;
-        const info = host.inspectOpenHandle(handle);
-        if (!info) continue;
-        const incarnation = info.slotIncarnation ?? 0;
-        requirements = requirements.concat({
-          fd: info.fd,
-          incarnation,
-          right,
-          anyOf: anyOf === true,
-        });
-      }
-      return requirements.length === 0 ? run() : client.withGrantRights(requirements, run);
-    },
-    retainHandle: (handle) => host.retainOpenHandle(handle),
-    releaseHandle: (handle) => host.releaseOpenHandle(handle),
-    releaseHandles: (handles) => host.releaseOpenHandles(handles),
-    dupHandle: (srcHandle, cloexec, options) => {
-      const src = host.inspectOpenHandle(srcHandle);
-      if (!src) return -8;
-      try {
-        const expectedSrcIncarnation = options?.expectedSrcIncarnation ?? src.slotIncarnation;
-        const attenuateWasiBase = options?.attenuateWasiRights;
-        const description = dupSlot(client, src.fd, {
-          cloexec,
-          expectedSrcIncarnation,
-          attenuateWasiBase,
-        });
-        const handle = host.adoptDuplicatedFd(description.fd, src.nodeKind);
-        return bindingFor(handle, description.fd, undefined, description);
-      } catch (err) {
-        if (err instanceof VfsErrnoError) return -posixToWasiErrno(err.errno);
-        throw err;
-      }
-    },
-    installEndpoint: (endpoint, grant, cloexec) => {
-      try {
-        const description = installEndpointSlot(client, {
-          kind: endpoint.slotKind as SlotKindValue,
-          endpointId: endpoint.endpointId,
-          secondary: endpoint.secondary,
-          cloexec,
-          grant,
-        });
-        const handle = host.adoptDuplicatedFd(description.fd, ENDPOINT_NODE_KIND);
-        return bindingFor(handle, description.fd, undefined, description);
-      } catch (err) {
-        if (err instanceof VfsErrnoError) return -posixToWasiErrno(err.errno);
-        throw err;
-      }
-    },
-    installPipe: (readBase, writeBase, cloexec) => {
-      try {
-        const ends = installPipeSlots(client, readBase, writeBase, cloexec);
-        return [
-          bindingFor(
-            host.adoptDuplicatedFd(ends[0].fd, ENDPOINT_NODE_KIND),
-            ends[0].fd,
-            undefined,
-            ends[0],
-          ),
-          bindingFor(
-            host.adoptDuplicatedFd(ends[1].fd, ENDPOINT_NODE_KIND),
-            ends[1].fd,
-            undefined,
-            ends[1],
-          ),
-        ] as const;
-      } catch (err) {
-        if (err instanceof VfsErrnoError) return -posixToWasiErrno(err.errno);
-        throw err;
-      }
-    },
-    adoptKernelFd: (kernelFd, nodeKind) => {
-      const handle = host.adoptDuplicatedFd(kernelFd, nodeKind);
-      return bindingFor(handle, kernelFd);
-    },
-    discardHandle: (handle) => host.discardOpenHandle(handle),
-    dup2Handle: (srcHandle, dstHandle, cloexec) => {
-      const src = host.inspectOpenHandle(srcHandle);
-      if (!src) return -8;
-      const dst = host.inspectOpenHandle(dstHandle);
-      if (!dst) return "stale-dst";
-      if (dst.refCount > 1) return "held-dst";
-      if (dst.slotIncarnation === undefined) return "stale-dst";
-      try {
-        const newFd = client.dup2Sync(src.fd, dst.fd, {
-          cloexec,
-          expectedSrcIncarnation: src.slotIncarnation,
-          expectedDestIncarnation: dst.slotIncarnation,
-        });
-        const handle = host.replaceAfterDup2(dstHandle, newFd, src.nodeKind);
-        return bindingFor(handle, newFd);
-      } catch (err) {
-        if (err instanceof VfsErrnoError) {
-          if (err.errno === Errno.ESTALE) return "stale-dst";
-          return -posixToWasiErrno(err.errno);
-        }
-        throw err;
-      }
-    },
-    slotGeneration: (kernelFd) => client.slotGeneration(kernelFd),
-    canBlock: () => laneCanBlock(client.view.ctrl),
-    readSlot: (handle) => {
-      const info = host.inspectOpenHandle(handle);
-      if (!info) return SLOT_CLOSED;
-      const status = client.readSlotStatus(info.fd);
-      if (status === undefined || status === SLOT_CLOSED) return status;
-      if (
-        info.slotIncarnation !== undefined &&
-        info.slotIncarnation !== 0 &&
-        status.slotIncarnation !== info.slotIncarnation
-      ) {
-        return SLOT_CLOSED;
-      }
-      return toSlotCacheSnapshot(status);
-    },
-    pinSlot: (handle, requiredAccess = 0) => {
-      const info = host.inspectOpenHandle(handle);
-      if (!info) return undefined;
-      const snapshot = client.pinSlot(info.fd, undefined, requiredAccess, info.slotIncarnation);
-      if (!snapshot) return undefined;
-      return toSlotCacheSnapshot(snapshot);
-    },
-    unpinSlot: () => {
-      client.unpinSlot();
-    },
-    getCloexec: (handle) => {
-      const info = host.inspectOpenHandle(handle);
-      if (!info) return undefined;
-      try {
-        return (Number(client.fcntlFdSync(info.fd, FcntlFdCmd.F_GETFD)) & FD_FLAG_CLOEXEC) !== 0;
-      } catch (err) {
-        if (err instanceof VfsErrnoError && err.errno === Errno.EBADF) return undefined;
-        throw err;
-      }
-    },
-    setCloexec: (handle, cloexec) => {
-      const info = host.inspectOpenHandle(handle);
-      if (!info) return EBADF;
-      try {
-        const res = client.fcntlFdSync(
-          info.fd,
-          FcntlFdCmd.F_SETFD,
-          cloexec ? BigInt(FD_FLAG_CLOEXEC) : 0n,
-          info.slotIncarnation ?? 0,
-        );
-        host.noteFlagStep(handle, unpackGenerationStep(res));
-        return 0;
-      } catch (err) {
-        if (err instanceof VfsErrnoError) return posixToWasiErrno(err.errno);
-        throw err;
-      }
-    },
-    flagStep: (handle) => host.inspectOpenHandle(handle)?.flagStep,
-    describeGrant: (handle) => {
-      const info = host.inspectOpenHandle(handle);
-      if (!info) return -EBADF;
-      return grantCall(() => describeSlot(client, info.fd, info.slotIncarnation ?? 0));
-    },
-    narrowGrant: (handle, base, inheriting, options) => {
-      const info = host.inspectOpenHandle(handle);
-      if (!info) return -EBADF;
-      return grantCall(() =>
-        narrowSlotGrant(client, info.fd, base, inheriting, info.slotIncarnation ?? 0, options),
-      );
     },
   };
 }

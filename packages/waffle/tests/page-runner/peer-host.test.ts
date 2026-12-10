@@ -11,6 +11,7 @@ async function fixture(
   driver: PeerDriverFixture,
   callback: (host: HostCase) => Promise<unknown>,
   inspect?: (result: Awaited<ReturnType<typeof runPageSuite>>) => void,
+  cleanupTimeoutMs = 2000,
 ): Promise<void> {
   const root = await mkdtemp(join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "peer-unit-"));
   const adapter: SuiteAdapter<null> = {
@@ -31,7 +32,7 @@ async function fixture(
     const result = await runPageSuite(adapter, () => driver, {
       scratchRoot: root,
       resultPath: join(root, "result.json"),
-      cleanupTimeoutMs: 40,
+      cleanupTimeoutMs,
     });
     inspect?.(result);
   } finally {
@@ -211,6 +212,8 @@ test("uncertain create remains owned after its waiter aborts and cannot navigate
       );
       expect(driver.navigations).toBe(2);
     },
+    // The hung create holds cleanup open, so this short bound is what ends the join.
+    40,
   );
   await Bun.sleep(0);
   expect(driver.navigations).toBe(2);

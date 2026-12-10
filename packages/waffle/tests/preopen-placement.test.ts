@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { Wasi, type WasiOptions } from "../core/wasi.ts";
 import { RIGHTS_SET_MODE } from "../core/rights.ts";
-import { DescriptorTable, OpenDescription } from "../core/descriptors.ts";
+import { DescriptorTable, OpenDescription, descriptorKernelFd } from "../core/descriptors.ts";
 import { TestVfs as MemFS } from "./vfs-test-fs.js";
 import {
   createWorkerProcessTransport,
@@ -141,66 +141,36 @@ test("closed stdio does not acquire callback terminals", () => {
   wasi.descriptors.dispose();
 });
 
-test("moved preopens preserve names, rights and lifetime while inherited files share offsets", () => {
+test("a reserved number moves the preopen while a file opened through it keeps its own slot", () => {
   const fs = new MemFS();
   fs.writeFile("/file", "abcd");
-  let retained = 0,
-    released = 0;
-  const origRetain = fs.retain.bind(fs);
-  const origRelease = fs.release.bind(fs);
-  // Stdio endpoint slot handles are released too; count only the handles this test retains.
-  const counted = new Set<unknown>();
-  fs.retain = (handle) => {
-    retained++;
-    counted.add(handle);
-    return origRetain(handle);
-  };
-  fs.release = (handle) => {
-    if (counted.has(handle)) released++;
-    origRelease(handle);
-  };
-  const parent = new Wasi(options(fs));
-  const child = new Wasi({ ...options(fs), reservedFds: [3] });
-  const p = memory(parent),
-    c = memory(child);
+  const wasi = new Wasi({ ...options(fs), reservedFds: [3] });
+  const m = memory(wasi);
   try {
-    p.bytes.set(new TextEncoder().encode("file"), 256);
-    expect(p.calls.path_open!(3, 0, 256, 4, 0, all, all, 0, 1024)).toBe(0);
-    const parentFd = p.view.getUint32(1024, true);
-    child.descriptors.inherit(3, parent.descriptors.get(parentFd)!);
-    expect(child.descriptors.get(3)?.preopen).toBeUndefined();
-    child.descriptors.get(3)!.rightsBase = 1n << 1n; // FD_READ only.
-    expect(parent.descriptors.get(parentFd)?.rightsBase).toBe(all);
-    expect(c.calls.fd_prestat_get!(3, 0)).toBe(8);
-    expect(c.calls.fd_prestat_get!(4, 0)).toBe(0);
-    expect(c.view.getUint32(4, true)).toBe(1);
-    expect(c.calls.fd_prestat_dir_name!(4, 128, 1)).toBe(0);
-    expect(c.bytes[128]).toBe(47);
-    expect(child.descriptors.get(4)?.rightsBase).toBe(all | RIGHTS_SET_MODE);
-    expect(child.descriptors.get(4)?.rightsInheriting).toBe(all | RIGHTS_SET_MODE);
-    for (const m of [p, c]) {
-      m.view.setUint32(0, 512, true);
-      m.view.setUint32(4, 1, true);
-    }
-    expect(p.calls.fd_read!(parentFd, 0, 1, 1024)).toBe(0);
-    expect(p.bytes[512]).toBe(97);
-    expect(c.calls.fd_read!(3, 0, 1, 1024)).toBe(0);
-    expect(c.bytes[512]).toBe(98);
-    expect(parent.descriptors.get(parentFd)!.resource).toBe(child.descriptors.get(3)!.resource);
-    expect(p.calls.fd_close!(parentFd)).toBe(0);
-    expect(released).toBe(0); // Neither shared file nor moved root was released.
-    expect(c.calls.fd_read!(3, 0, 1, 1024)).toBe(0);
-    expect(c.bytes[512]).toBe(99);
-    expect(c.calls.fd_write!(3, 0, 1, 1024)).toBe(76); // NOTCAPABLE.
-    expect(retained - released).toBe(3); // Two roots, one file description.
-    child.descriptors.dispose();
-    expect(released).toBe(2);
-    expect(parent.descriptors.get(3)?.preopen).toBe("/");
+    // fd 3 is held back for an inherited descriptor, so the root preopen lands at 4.
+    expect(m.calls.fd_prestat_get!(3, 0)).toBe(8);
+    expect(m.calls.fd_prestat_get!(4, 0)).toBe(0);
+    expect(m.view.getUint32(4, true)).toBe(1);
+    expect(m.calls.fd_prestat_dir_name!(4, 128, 1)).toBe(0);
+    expect(m.bytes[128]).toBe(47);
+    expect(wasi.descriptors.get(4)?.rightsBase).toBe(all | RIGHTS_SET_MODE);
+    expect(wasi.descriptors.get(4)?.rightsInheriting).toBe(all | RIGHTS_SET_MODE);
+    m.bytes.set(new TextEncoder().encode("file"), 256);
+    expect(m.calls.path_open!(4, 0, 256, 4, 0, all, all, 0, 1024)).toBe(0);
+    const fileFd = m.view.getUint32(1024, true);
+    // A reserved number only steers preopen placement; until a binding installs there it is the
+    // lowest free slot, and the guest number is the kernel slot.
+    expect(fileFd).toBe(3);
+    expect(descriptorKernelFd(wasi.descriptors.get(fileFd)!)).toBe(fileFd);
+    m.view.setUint32(0, 512, true);
+    m.view.setUint32(4, 1, true);
+    expect(m.calls.fd_read!(fileFd, 0, 1, 1024)).toBe(0);
+    expect(m.bytes[512]).toBe(97);
+    expect(m.calls.fd_close!(fileFd)).toBe(0);
+    expect(wasi.descriptors.get(4)?.preopen).toBe("/");
   } finally {
-    child.descriptors.dispose();
-    parent.descriptors.dispose();
+    wasi.descriptors.dispose();
   }
-  expect(retained).toBe(released);
 });
 
 test("exec retains per-binding preopen metadata and rights while pruning the bootstrap preopen", () => {

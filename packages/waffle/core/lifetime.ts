@@ -49,7 +49,8 @@ export const RECHECK_MS = 2000;
 const QUERY_ATTEMPTS = 3;
 
 export interface LifetimeRecheckClock {
-  schedule(run: () => Promise<void>, ms: number): () => void;
+  /** `arm` names the incarnation whose proof `run` re-reads. */
+  schedule(run: () => Promise<void>, ms: number, arm: LifetimeArm): () => void;
 }
 
 const defaultRecheckClock: LifetimeRecheckClock = {
@@ -357,10 +358,14 @@ export class LifetimeAnchors {
   private scheduleRecheck(): void {
     if (this.over) return;
     const clock = recheckClocks.get(this.locks) ?? defaultRecheckClock;
-    this.cancelRecheck = clock.schedule(async () => {
-      this.cancelRecheck = undefined;
-      await this.check();
-      this.scheduleRecheck();
-    }, RECHECK_MS);
+    this.cancelRecheck = clock.schedule(
+      async () => {
+        this.cancelRecheck = undefined;
+        await this.check();
+        this.scheduleRecheck();
+      },
+      RECHECK_MS,
+      this.arm,
+    );
   }
 }

@@ -127,7 +127,7 @@ async function reloadCallbackControl(
     const result = await runPageSuite(adapter, () => driver, {
       scratchRoot: root,
       resultPath: join(root, "result.json"),
-      cleanupTimeoutMs: 50,
+      cleanupTimeoutMs: 2000,
     });
     if (mode === "never-retire") {
       expect(result.exit).not.toBe(0);

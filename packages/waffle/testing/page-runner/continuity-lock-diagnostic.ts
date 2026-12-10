@@ -220,6 +220,7 @@ export function observeContinuityLocks(
     const nativeQuery = manager.query;
     // Own data properties shadow the manager's methods even when the inherited members are
     // read-only, which assignment cannot do. The native LockManager defines both on its prototype.
+    // oxlint-disable-next-line eslint-js/no-restricted-syntax -- Shadowing read-only inherited methods needs own data descriptors.
     Object.defineProperties(manager, {
       request: {
         configurable: true,

@@ -42,7 +42,9 @@ import {
   SEEK_WHENCE_CODE,
   createSlotTableCells,
   decodeFcntlGetLockReply,
+  encodeDup2Flags,
   encodeDupFlags,
+  encodeDupSource,
   encodeFcntlGetLockFlags,
   encodeFcntlLockFlags,
   encodeOpenFlags,
@@ -285,6 +287,36 @@ export class VfsGuestClient {
     }
   }
 
+  /**
+   * The owner is live but has not yet acknowledged this lane's attach, so the lane's slot table
+   * reads nothing; a request it sends waits for the acknowledgement. False once the owner is lost
+   * or a newer attach replaced this one.
+   */
+  awaitingAttach(): boolean {
+    if (atomicsLoad(this.pinCtrl, WORD_OWNER_EPOCH) !== this.ownerEpoch) return false;
+    if (atomicsLoad(this.pinCtrl, WORD_STATE) === LaneState.OWNER_LOST) return false;
+    const attached = atomicsLoad(this.pinCtrl, WORD_ATTACH_GENERATION);
+    const own =
+      this.attachGeneration !== 0
+        ? this.attachGeneration
+        : atomicsLoad(this.pinCtrl, WORD_TARGET_GENERATION);
+    return attached === 0 || compareAttachGeneration(attached, own) < 0;
+  }
+
+  /**
+   * Wait until the owner acknowledges this lane's attach, as the lane's next request would. False
+   * when the owner was lost or a newer attach replaced this one instead.
+   */
+  settleAttachSync(): boolean {
+    try {
+      this.waitForAttachSync();
+      return true;
+    } catch (error) {
+      if (error instanceof VfsOwnerLostError) return false;
+      throw error;
+    }
+  }
+
   /** Direct-plane pinning requires a live owner epoch and a nonzero matching attach acknowledgement. */
   private isLaneAdmitted(): boolean {
     if (atomicsLoad(this.pinCtrl, WORD_OWNER_EPOCH) !== this.ownerEpoch) return false;
@@ -356,7 +388,7 @@ export class VfsGuestClient {
       encodeOpenFlags(options) | OpenFlagBit.ROOTED,
       -1n,
       BigInt((options.mode ?? 0o666) & 0o7777),
-      0n,
+      BigInt(options.minFd ?? 0),
       encodeBytePath(path),
     );
     return Number(this.unwrapSimple(res).res);
@@ -389,7 +421,7 @@ export class VfsGuestClient {
       readonly expectedDestIncarnation?: number;
     },
   ): number {
-    const flags = (options?.isDup3 ? 1 : 0) | (options?.cloexec ? OpenFlagBit.CLOEXEC : 0);
+    const flags = encodeDup2Flags(options);
     const packedInc =
       (BigInt((options?.expectedSrcIncarnation ?? 0) >>> 0) << 32n) |
       BigInt((options?.expectedDestIncarnation ?? 0) >>> 0);
@@ -563,7 +595,7 @@ export class VfsGuestClient {
     const res = await this.runSimpleAsync(
       VfsOpcode.DUP,
       encodeDupFlags(options),
-      BigInt(fd),
+      encodeDupSource(fd, options),
       BigInt(options?.expectedSrcIncarnation ?? 0),
       options?.attenuateWasiBase ?? 0n,
       EMPTY,
@@ -839,7 +871,7 @@ export class VfsGuestClient {
     newFd: number,
     options?: { readonly cloexec?: boolean; readonly isDup3?: boolean },
   ): Promise<number> {
-    const flags = (options?.isDup3 ? 1 : 0) | (options?.cloexec ? OpenFlagBit.CLOEXEC : 0);
+    const flags = encodeDup2Flags(options);
     const res = this.unwrapSimple(
       await this.runSimpleAsync(VfsOpcode.DUP2, flags, BigInt(oldFd), BigInt(newFd), 0n, EMPTY),
     );

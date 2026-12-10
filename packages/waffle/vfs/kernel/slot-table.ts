@@ -1,5 +1,9 @@
-/** Default per-process descriptor limit and shared slot-table capacity. */
-export const MAX_OPEN_FDS_PER_PROCESS = 4096;
+import { RUNTIME_FD_BASE } from "../../core/fd-numbering.js";
+/**
+ * Default per-process descriptor limit and shared slot-table capacity: every guest fd is below the
+ * runtime band.
+ */
+export const MAX_OPEN_FDS_PER_PROCESS = RUNTIME_FD_BASE;
 import {
   Int32ArrayConstructor,
   atomicsCompareExchange,

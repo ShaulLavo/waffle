@@ -232,7 +232,13 @@ export function retainCooperativePath(
  * No tree nodes or owned file buffers cross this interface.
  */
 export interface FileSystem {
-  preopen(path: string): FileHandle;
+  /**
+   * A directory handle for preopen `path`. Without `fd` it is the filesystem's own cached handle.
+   * With `fd`, the guest's preopen number, a filesystem that numbers with the kernel opens a new
+   * slot at the lowest free fd from `fd` and keeps no reference of its own: the caller's retain is
+   * the first, and the guest's close of that number closes the slot.
+   */
+  preopen(path: string, fd?: number): FileHandle;
   /** True iff `handle` opens the active filesystem root (`/`), without opening a new kernel fd. */
   isRootDirectory?(handle: FileHandle): boolean;
   /** One retain/release pair per open description; duplicates share that lifetime. Returns the
@@ -405,6 +411,18 @@ export interface KernelEndpoint {
   readonly secondary: boolean;
 }
 
+/** A slot a table adopts: its binding and what the kernel says the slot holds. */
+export interface AdoptedSlot {
+  readonly binding: KernelBinding;
+  /** The fs kernel's `SlotKind`. */
+  readonly slotKind: number;
+  readonly endpointId: number;
+  readonly directory: boolean;
+  readonly append: boolean;
+  /** The kernel serves the endpoint through a relay, never a direct mapping. */
+  readonly relay: boolean;
+}
+
 /** Handle + kernel fd identity bound to one `DescriptorTable` entry. */
 export interface KernelBinding {
   readonly handle: FileHandle;
@@ -433,24 +451,65 @@ export interface DescriptorControl {
   releaseHandle(handle: FileHandle): void;
   /** `releaseHandle` each of `handles`, closing the kernel slots they free in one kernel call. */
   releaseHandles(handles: readonly FileHandle[]): void;
-  /** Duplicate `srcHandle`'s kernel fd into a new owned `FileHandle`. Negative = -WASI errno. */
+  /**
+   * Duplicate `srcHandle`'s kernel fd to the lowest free fd at or above `minFd` (default `0`), into
+   * a new owned `FileHandle`. Negative = -WASI errno.
+   */
   dupHandle(
     srcHandle: FileHandle,
     cloexec: boolean,
     options?: {
       readonly expectedSrcIncarnation?: number;
       readonly attenuateWasiRights?: bigint;
+      readonly minFd?: number;
     },
   ): KernelBinding | number;
   /**
-   * Install `endpoint` as a new slot with exact grant `grant` and bind it to a fresh owned
-   * `FileHandle`. Negative = -WASI errno.
+   * Place `srcHandle`'s slot at fd `target`, replacing any slot there (`DUP2`). A copy binds a new
+   * owned `FileHandle`; `move` closes the source slot in the same kernel turn and re-points
+   * `srcHandle` at `target`. `replaced`, the handle bound to the slot `target` held, is forgotten
+   * without a close. Negative = -WASI errno.
+   */
+  placeHandle(
+    srcHandle: FileHandle,
+    target: number,
+    options: {
+      readonly cloexec: boolean;
+      readonly move: boolean;
+      readonly replaced?: FileHandle;
+    },
+  ): KernelBinding | number;
+  /**
+   * Install `endpoint` as a new slot with exact grant `grant`, at the lowest free fd or at
+   * `targetFd` (replacing any slot there), and bind it to a fresh owned `FileHandle`.
+   * Negative = -WASI errno.
    */
   installEndpoint(
     endpoint: KernelEndpoint,
     grant: WasiGrantRequest,
     cloexec: boolean,
+    targetFd?: number,
   ): KernelBinding | number;
+  /**
+   * Whether kernel slot `fd` is open, read without a kernel call once the kernel has acknowledged
+   * the lane's attach; before that, the read first waits for the acknowledgement.
+   */
+  slotOccupied(fd: number): boolean;
+  /**
+   * Describe kernel slot `fd` and bind it to a fresh owned `FileHandle`, for a descriptor this
+   * table never bound. Negative = -WASI errno.
+   */
+  adoptSlot(fd: number): AdoptedSlot | number;
+  /** Close kernel slot `fd`, which no handle here names. False when no slot is open there. */
+  closeSlot(fd: number): boolean;
+  /**
+   * Move `handle`'s slot into the runtime band, freeing its descriptor number at once while the
+   * handle's other holders (an operation in flight, another table) keep the open file. 0 on
+   * success, else -WASI errno.
+   */
+  parkHandle(handle: FileHandle): number;
+  /** Keep fd `fd` out of the kernel's allocator for the process's lifetime. WASI errno, 0 on success. */
+  reserveFd(fd: number): number;
   /**
    * Install both ends of a new pipe, read end first, or neither, with WASI grant bases `readBase`
    * and `writeBase`, each bound to a fresh owned `FileHandle`. Negative = -WASI errno.
@@ -464,12 +523,10 @@ export interface DescriptorControl {
   adoptKernelFd?(kernelFd: number, nodeKind: FileStat["kind"]): KernelBinding;
   /** Forget a `FileHandle` locally without closing its kernel fd (used after fork child exit). */
   discardHandle?(handle: FileHandle): void;
-  /** Atomically `DUP2` `srcHandle` onto `dstHandle`'s kernel fd (guarded by `dstHandle`'s slot incarnation). */
-  dup2Handle(
-    srcHandle: FileHandle,
-    dstHandle: FileHandle,
-    cloexec: boolean,
-  ): KernelBinding | "stale-dst" | "held-dst" | number;
+  /** A Phase 1 fork child starts in this realm: what the runtime opens from here on is the child's. */
+  enterForkChild?(): void;
+  /** The fork child exited: forget what the runtime opened in it, whose slots died with the child. */
+  exitForkChild?(): void;
   /** Kernel slot `kernelFd`'s seqlock generation, or `undefined` without a slot table. */
   slotGeneration(kernelFd: number): number | undefined;
   /** Whether this realm can block on the control's lane, as every kernel slot call does. */

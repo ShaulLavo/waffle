@@ -317,13 +317,40 @@ pub extern "C" fn net_udp_local(id: u32) -> i32 {
 pub extern "C" fn net_udp_limit(id: u32, bytes: u32) -> i32 {
     run(|module| module.net.udp_limit(id, bytes as usize).map(|()| 0))
 }
-/// Queue the first `length` buffer bytes on `to` from a loopback source. 0 dropped, 1 queued,
-/// 2 queued into an empty queue.
+/// The source of a delivered datagram: family 4 or 6, the port, and the address as four
+/// big-endian words (an IPv4 address uses the first).
+fn datagram_source(family: u32, port: u32, words: [u32; 4]) -> io::Result<SocketAddr> {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    let port = u16::try_from(port).map_err(|_| io::ErrorKind::InvalidInput)?;
+    let ip = match family {
+        4 => Ipv4Addr::from(words[0]).into(),
+        6 => Ipv6Addr::from(
+            words
+                .iter()
+                .fold(0u128, |high, &word| (high << 32) | u128::from(word)),
+        )
+        .into(),
+        _ => return Err(io::ErrorKind::InvalidInput.into()),
+    };
+    Ok(SocketAddr::new(ip, port))
+}
+/// Queue the first `length` buffer bytes on `to` from the source `family`, `port` and address
+/// words `a`..`d`. 0 dropped, 1 queued, 2 queued into an empty queue.
 #[unsafe(no_mangle)]
-pub extern "C" fn net_udp_send(to: u32, source_kind: u32, source_port: u32, length: u32) -> i32 {
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn net_udp_send(
+    to: u32,
+    family: u32,
+    port: u32,
+    a: u32,
+    b: u32,
+    c: u32,
+    d: u32,
+    length: u32,
+) -> i32 {
     use crate::virtual_udp::Delivery;
     run(|module| {
-        let source = virtual_addr(source_kind, source_port)?;
+        let source = datagram_source(family, port, [a, b, c, d])?;
         let bytes = module
             .buffer
             .get(..length as usize)

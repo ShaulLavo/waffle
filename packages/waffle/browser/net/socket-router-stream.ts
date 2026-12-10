@@ -67,10 +67,6 @@ export async function opSend(
   return withClaim(services, lane, SlotAccess.WRITE, async (claimed) => {
     const ep = claimed.endpoint;
     const nonBlock = claimed.snapshot.nonBlock || (flags & NET_MSG_DONTWAIT) !== 0;
-    if (ep.datagram) {
-      if (isOpCancelled(lane, control)) return restartReply(false);
-      return sendDatagram(ep, ep.datagram, payload, total, to, nonBlock);
-    }
     // TCP ignores a destination; a Unix stream socket refuses one.
     if (to && ep.domain === NET_DOMAIN_UNIX)
       return doneReply(ep.state === SocketState.Connected ? EISCONN : ENOTSUP);
@@ -79,6 +75,14 @@ export async function opSend(
     lane.sendCallDeadline = resolved.next;
     const timed = !nonBlock && resolved.timed;
     if (timed && resolved.expired) return doneReply(EAGAIN);
+    if (ep.datagram) {
+      return await sendDatagram(ep, ep.datagram, payload, total, to, lane.activeContext.egress, {
+        nonBlock,
+        timedOut: () => timed && performance.now() >= resolved.deadline,
+        interrupted: () => parkedOpGuard(lane, control, ep, timed),
+        wait: () => waitForProgress(lane, control, ep, timed, resolved.deadline),
+      });
+    }
     return await sendLoop(lane, control, ep, payload, nonBlock, timed, resolved.deadline);
   });
 }
@@ -145,7 +149,7 @@ export async function opRecv(
       return await receiveDatagram(ep, ep.datagram, requestedLen, flags, {
         nonBlock,
         timedOut: () => timed && performance.now() >= resolved.deadline,
-        interrupted: () => recvLoopGuard(lane, control, ep, timed),
+        interrupted: () => parkedOpGuard(lane, control, ep, timed),
         wait: () => waitForProgress(lane, control, ep, timed, resolved.deadline),
       });
     }
@@ -330,7 +334,7 @@ async function runRecvLoop(
 ): Promise<ReplySpec> {
   const target = waitAll ? cap : 1;
   for (;;) {
-    const abort = recvLoopGuard(lane, control, ep, timed);
+    const abort = parkedOpGuard(lane, control, ep, timed);
     if (abort) {
       const eligible = tracker.eligible();
       if (abort.kind !== NET_REPLY_DONE && eligible > 0 && ep.queuedBytes > 0) {
@@ -360,7 +364,7 @@ async function runRecvLoop(
   }
 }
 
-function recvLoopGuard(
+function parkedOpGuard(
   lane: AttachedLane,
   control: ActiveOpControl,
   ep: KernelSocketEndpoint,
