@@ -315,6 +315,7 @@ export async function createRuntimeNetwork(
       if (!dns) throw new Error("Network is disposed");
       return dns.query(query, egress, signal);
     },
+    live: assertLive,
     source: (family, address) =>
       newSocketSource(family === LookupFamily.V4 ? IpFamily.V4 : IpFamily.V6, address, egress),
   });
@@ -325,11 +326,7 @@ export async function createRuntimeNetwork(
   ): Promise<RuntimeNetworkLookupResult[]> => {
     const { lookupName } = await import("./name-lookup.js");
     assertLive();
-    try {
-      return await lookupName(request, lookupSources(egress), signal);
-    } finally {
-      assertLive();
-    }
+    return lookupName(request, lookupSources(egress), signal);
   };
   const ensureSocketRouter = (): Promise<KernelSocketRouter | undefined> => {
     if (disposed || !socketHost) return Promise.resolve(undefined);

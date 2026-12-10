@@ -56,7 +56,7 @@ The steps are musl 1.2.6's `__lookup_name`, the code behind guest `getaddrinfo`:
 | `family` | `0` (default) for both, `4` or `6` for one family                                                      |
 | `hints`  | getaddrinfo `ai_flags` with musl's values: `AI_PASSIVE` (1), `AI_CANONNAME` (2), `AI_NUMERICHOST` (4), `AI_V4MAPPED` (8), `AI_ALL` (16), `AI_ADDRCONFIG` (32), `AI_NUMERICSERV` (1024) |
 | `egress` | the outbound record whose `resolve` answers DNS; copied once                                           |
-| `signal` | aborting it, even before the call, rejects the lookup with its reason and aborts its pending `resolve` calls |
+| `signal` | aborting it at any point before the lookup settles, even before the call, rejects with its reason over any answer or error and aborts its pending `resolve` calls |
 
 `AI_NUMERICHOST` stops after the literal step. `AI_V4MAPPED` with family `6` asks for both
 families and returns IPv4 answers as `::ffff:a.b.c.d`, only when there is no IPv6 answer unless

@@ -70,10 +70,15 @@ const LOOKUP_MESSAGES: Readonly<Record<RuntimeNetworkLookupErrorCode, string>> =
 export interface LookupSources {
   /** The bytes of the runtime root's `/etc/hosts` as a guest open reads them. */
   hosts(signal: AbortSignal): Promise<Uint8Array>;
-  /** One DNS query through the kernel forwarder: its response, or a SERVFAIL reply. */
+  /**
+   * One DNS query through the kernel forwarder: its response, or a SERVFAIL reply. It rejects only
+   * when aborted or when the forwarder is gone.
+   */
   exchange(query: Uint8Array, signal: AbortSignal): Promise<Uint8Array>;
   /** The source address for one destination, as musl's sort reads it from a UDP socket. */
   readonly source: ConnectSource;
+  /** Throws once the owner of these sources is gone; checked as the lookup settles. */
+  live(): void;
 }
 
 type Family = LookupRequest["family"];
@@ -84,7 +89,8 @@ const encoder = new TextEncoder();
 
 /**
  * Resolve `request` as `getaddrinfo` would, into fresh records in musl's order. Failures throw
- * `RuntimeNetworkLookupError`; an aborted `signal` rejects with its reason, even for a literal.
+ * `RuntimeNetworkLookupError`. An aborted `signal` rejects with its reason, whether it aborted
+ * before the call or at any point before the lookup settles, over any answer or error.
  */
 export async function lookupName(
   request: LookupRequest,
@@ -92,6 +98,20 @@ export async function lookupName(
   signal: AbortSignal,
 ): Promise<RuntimeNetworkLookupResult[]> {
   signal.throwIfAborted();
+  try {
+    return await resolveName(request, sources, signal);
+  } finally {
+    // Every outcome settles here: a gone owner, then an abort, wins over answers and errors.
+    sources.live();
+    signal.throwIfAborted();
+  }
+}
+
+async function resolveName(
+  request: LookupRequest,
+  sources: LookupSources,
+  signal: AbortSignal,
+): Promise<RuntimeNetworkLookupResult[]> {
   const { hostname, hints } = request;
   // Bound the value first: `&` reads only its low 32 bits.
   if (hints > HINT_MASK || (hints & ~HINT_MASK) !== 0)
@@ -106,9 +126,7 @@ export async function lookupName(
   if (found === undefined || found.length === 0)
     throw lookupFailure(LookupErrorCode.NoName, hostname);
   const answers = mapped ? mapToIpv6(found, (hints & LookupHint.All) !== 0) : found;
-  const ordered = orderAddresses(answers, family, sources.source);
-  signal.throwIfAborted();
-  return ordered.map(lookupResult);
+  return orderAddresses(answers, family, sources.source).map(lookupResult);
 }
 
 function lookupFailure(
@@ -138,7 +156,6 @@ async function findAddresses(
   try {
     file = await sources.hosts(signal);
   } catch {
-    signal.throwIfAborted();
     return LookupErrorCode.System;
   }
   const hosts = fromHosts(file, name, family);

@@ -11,7 +11,7 @@ import { AGAIN, ERROR } from "../browser/net/protocol.js";
 import { createRing } from "../browser/net/ring.js";
 import { lookupRequest } from "../browser/net/address.js";
 import { LookupHint, lookupName, type LookupSources } from "../browser/net/name-lookup.js";
-import { CAP, labAddresses, RrType } from "./dns-lab.js";
+import { answer, CAP, labAddresses, RrType } from "./dns-lab.js";
 import { DnsWorld, pageDnsTransport } from "./dns-world.js";
 
 // RuntimeNetwork.lookup and NetHost.lookupStart resolve as a guest's getaddrinfo does: an IP
@@ -434,9 +434,48 @@ test("an abort while the hosts file is read rejects, though the read itself fini
     },
     exchange: () => Promise.reject(new Error("no DNS here")),
     source: () => undefined,
+    live() {},
   };
   const request = lookupRequest("late.test", {});
   await expect(lookupName(request, sources, controller.signal)).rejects.toBe(reason);
+});
+
+test("an abort before a hosts failure settles rejects with the reason, not EAI_NODATA", async () => {
+  const controller = new AbortController();
+  const reason = new Error("caller gave up");
+  const sources: LookupSources = {
+    async hosts() {
+      controller.abort(reason);
+      // Only an IPv6 entry, asked for IPv4: musl's name_from_hosts gives EAI_NODATA.
+      return new TextEncoder().encode("::1 v6only.test\n");
+    },
+    exchange: () => Promise.reject(new Error("no DNS here")),
+    source: () => undefined,
+    live() {},
+  };
+  const request = lookupRequest("v6only.test", { family: 4 });
+  await expect(lookupName(request, sources, controller.signal)).rejects.toBe(reason);
+});
+
+test("an abort after DNS answers NXDOMAIN, before the lookup settles, rejects with the reason", async () => {
+  const controller = new AbortController();
+  const reason = new Error("caller gave up");
+  const asked = Promise.withResolvers<() => void>();
+  const sources: LookupSources = {
+    hosts: async () => new Uint8Array(),
+    exchange: (sent) =>
+      new Promise((resolve) => asked.resolve(() => resolve(answer({}, sent)!.message))),
+    source: () => undefined,
+    live() {},
+  };
+  const request = lookupRequest("gone.test", { family: 4 });
+  const pending = lookupName(request, sources, controller.signal);
+  const deliver = await asked.promise;
+  deliver();
+  // One microtask turn: the reply is taken, and the lookup has not yet resumed with it.
+  await Promise.resolve();
+  controller.abort(reason);
+  await expect(pending).rejects.toBe(reason);
 });
 
 test("runtime disposal rejects a pending lookup and aborts its exchanges", async () => {
