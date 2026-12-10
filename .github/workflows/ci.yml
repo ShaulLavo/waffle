@@ -134,6 +134,18 @@ jobs:
               - "packages/waffle-relay/package.json"
               - "packages/waffle/tests/**"
               - "packages/waffle/testing/**"
+              # The libc gate runs tests/dns-relay-libc.test.ts against the relay binary.
+              - ".github/actions/setup-wasmtime/**"
+              - ".github/actions/program-optimizer/action.yml"
+              - "tools/program-fork-verifier.ts"
+              - "tools/program-fork-wasm.ts"
+              - "tools/program-optimize.ts"
+              - "tools/program-wasi-command.ts"
+              - "tools/wasi-command-startup-inventory.ts"
+              - "packages/waffle/tooling/test-wasi-libc.ts"
+              - "packages/waffle/tooling/libc-socket-fixtures.ts"
+              - "packages/waffle/scripts/build-rust-sysroot-fixtures.ts"
+              - "packages/waffle/tooling/vfs-guest.ts"
             relay_server:
               - ".github/workflows/ci.yml"
               - ".github/workflows/relay-image.yml"
@@ -789,6 +801,7 @@ jobs:
               - "packages/waffle/tests/udp-egress-browser.ts"
               - "packages/waffle/tests/udp-egress-browser-runner.ts"
               - "packages/waffle/tests/dns-libc.test.ts"
+              - "packages/waffle/tests/dns-relay-libc.test.ts"
               - "packages/waffle/tests/dns-lab.ts"
               - "packages/waffle/tests/dns-world.ts"
               - "packages/waffle/tests/dns-cases.ts"
@@ -2545,13 +2558,13 @@ jobs:
           echo 'WAFFLE_NETWORK_PREBUILT=1' >> "$GITHUB_ENV"
       - run: bun install --frozen-lockfile --ignore-scripts
       - name: Install native relay fixture
-        if: needs.artifacts.outputs.browser == 'true'
+        if: needs.artifacts.outputs.libc_or_browser == 'true'
         uses: actions/download-artifact@v4
         with:
           name: waffle-relay-x86_64-linux-musl
           path: ${{ runner.temp }}/waffle-relay-fixture
       - name: Make the relay fixture executable
-        if: needs.artifacts.outputs.browser == 'true'
+        if: needs.artifacts.outputs.libc_or_browser == 'true'
         run: |
           binary="$RUNNER_TEMP/waffle-relay-fixture/waffle-relay"
           chmod +x "$binary"

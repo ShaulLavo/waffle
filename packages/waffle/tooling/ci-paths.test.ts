@@ -797,10 +797,13 @@ test("relay consumers download one executable fixture before their gates", () =>
     "packages/waffle-relay/scripts/build-server.ts",
   ])
     expect(selected("browser", path), path).toBe(true);
+  expect(selected("libc", "packages/waffle/tests/dns-relay-libc.test.ts")).toBe(true);
   for (const [job, steps, command] of [
     [core, coreSteps, "bun run relay:check"],
     [browserParallelJob, browserParallelSteps, "bun run test:browser"],
     [browserWebkitJob, browserWebkitSteps, "bun run test:browser"],
+    // tests/dns-relay-libc.test.ts resolves through the native relay.
+    [browserWebkitJob, browserWebkitSteps, "bun run test:libc"],
   ] as const) {
     expect(job.needs).toBe("artifacts");
     const downloaded = steps.findIndex((step) => step.name === "Install native relay fixture");
@@ -2159,14 +2162,19 @@ test("artifacts stages one relay binary for every consumer when relay inputs cha
     path: record(binaryCache?.with).path,
     "if-no-files-found": "error",
   });
-  // Every pattern that triggers browser or relay-server must also select the relay artifact.
+  // Every pattern that triggers browser, libc or relay-server must also select the relay artifact.
   const serverPatterns = filters.relay_server;
   const browserPatterns = filters.browser;
-  if (!Array.isArray(serverPatterns) || !Array.isArray(browserPatterns))
-    throw new Error("expected browser and relay_server patterns");
+  const libcPatterns = filters.libc;
+  if (
+    !Array.isArray(serverPatterns) ||
+    !Array.isArray(browserPatterns) ||
+    !Array.isArray(libcPatterns)
+  )
+    throw new Error("expected browser, libc and relay_server patterns");
   const sampleFromPattern = (pattern: string) =>
     pattern.replace(/\/\*\*$/, "/sample.ts").replace(/\*/g, "sample");
-  for (const pattern of browserPatterns.concat(serverPatterns)) {
+  for (const pattern of browserPatterns.concat(serverPatterns, libcPatterns)) {
     const sample = sampleFromPattern(String(pattern));
     expect(selectsRelay(sample), `${pattern} -> ${sample}`).toBe(true);
   }
