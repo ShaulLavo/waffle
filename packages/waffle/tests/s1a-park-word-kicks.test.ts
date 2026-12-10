@@ -550,7 +550,7 @@ describe("S1a: VFS guest & authority lanes (backstops disabled, dropped waitAsyn
     const worker = Reflect.get(fs, "kernelWorker") as Worker;
     worker.terminate();
     const pendingGuest = guest.stat(encodeBytePath("/after-crash"));
-    const pendingAuth = auth.spawnFds(1, 2, [0], { taskPid: 2, parentTaskPid: 0 });
+    const pendingAuth = auth.spawnFds(1, 2, [0], { taskPid: 2 });
     await waitUntil(
       () =>
         Atomics.load(ctrlGuest, WORD_REPLY_KICK_ARMED) === 1 &&

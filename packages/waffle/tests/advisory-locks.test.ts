@@ -1267,7 +1267,7 @@ async function createKernelHarness() {
     if (options?.taskPid !== undefined && !processTable.getProcess(pid)) {
       processTable.createProcess({
         context: pid,
-        task: { taskPid: options.taskPid, parentTaskPid: 0 },
+        task: { taskPid: options.taskPid },
         caller,
       });
     }

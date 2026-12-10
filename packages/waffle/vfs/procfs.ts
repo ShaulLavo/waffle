@@ -25,7 +25,7 @@ import {
   DriverKind,
 } from "./types.js";
 import { NodeKinds } from "../core/node-kinds.js";
-import type { ProcState } from "../proc/directory/procfs-rows.js";
+import type { ProcState } from "../proc/procfs-rows.js";
 
 const utf8Encoder = new TextEncoder();
 
@@ -391,9 +391,7 @@ export class ProcfsDriver implements FilesystemDriver {
   }
 
   private snapshotPidEntries(proc: ProcfsProcessSnapshot): readonly DirectoryEntry[] {
-    const entries = PID_ENTRIES.filter(
-      (entry) => pidEntryTag(proc, entry.name) === entry.tag,
-    );
+    const entries = PID_ENTRIES.filter((entry) => pidEntryTag(proc, entry.name) === entry.tag);
     return entries.map((entry) => ({
       name: new Uint8Array(entry.name),
       ino: encodeProcIno(proc.pid, entry.tag, 0),

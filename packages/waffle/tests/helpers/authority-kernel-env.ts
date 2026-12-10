@@ -56,7 +56,7 @@ export async function createKernelEnv(options: { readonly locks?: VfsLockManager
       processTable.createProcess({
         context: caller.contextKey,
         caller,
-        task: { taskPid: caller.contextKey, parentTaskPid: NO_TASK },
+        task: { taskPid: caller.contextKey },
       });
     }
     const ch = new MessageChannel();

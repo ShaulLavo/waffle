@@ -321,9 +321,8 @@ objectFreeze(VfsOpcode);
 export const AuthorityOpcode = {
   /**
    * Authority lanes only. Clone the fds of live context `arg0` that the payload lists as int32
-   * values into new context `arg1`, staged under the lane's id. `arg2` packs the child's task
-   * binding `taskPid | (parentTaskPid << 32)`; 0 keeps the source's task and lock owner (an exec
-   * successor). The reply payload holds the child's fds in the same order.
+   * values into new context `arg1`, staged under the lane's id. `arg2` is the child's task pid;
+   * 0 keeps the source's task and lock owner (an exec successor). The reply payload holds the child's fds in the same order.
    */
   SPAWN_FDS: 0x100,
   /** Authority lanes only: exit context `arg0` and release its descriptions. */

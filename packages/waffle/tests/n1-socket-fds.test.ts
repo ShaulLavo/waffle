@@ -1473,7 +1473,7 @@ test("I2/I3: spawnFds and ExecStaging atomically refuse sockets substituted afte
         parentIdentity.contextKey,
         okChildPid,
         [s1!.fd],
-        { taskPid: okChildPid, parentTaskPid: 0 },
+        { taskPid: okChildPid },
         [s1!.slotIncarnation],
       );
       expect(clonedOk).toEqual([0]);

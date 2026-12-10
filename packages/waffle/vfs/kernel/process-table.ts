@@ -55,10 +55,7 @@ export interface FsContext {
   readonly contextKey: bigint;
   /** The owner task this context runs for (process identity and lock owner only), or `NO_TASK`. */
   readonly taskPid: number;
-  /** The owner task's parent, or `NO_TASK`. */
-  readonly parentTaskPid: number;
   readonly incarnation: bigint;
-  generation: bigint;
   /** The program the context runs, for `/proc`; absent for a context that runs none. */
   image: ImageRecord | undefined;
   caller: CallerContext;
@@ -255,7 +252,6 @@ export class FsContextTable {
   private readonly onContextRetired: ((context: number) => void) | undefined;
   private readonly endpointHolds: EndpointHoldHooks | undefined;
   private nextIncarnation = 1n;
-  private nextGeneration = 1n;
 
   constructor(
     private readonly engine: VfsEngine,
@@ -321,9 +317,7 @@ export class FsContextTable {
       context,
       contextKey: BigInt(context),
       taskPid: task.taskPid,
-      parentTaskPid: task.parentTaskPid,
       incarnation: this.nextIncarnation++,
-      generation: this.nextGeneration++,
       image: options.image,
       caller,
       cwdRef: options.cwdRef,
@@ -808,7 +802,7 @@ export class FsContextTable {
       child = this.createStaged(
         {
           context: childContext,
-          task: { taskPid: childTaskPid, parentTaskPid: parent.taskPid },
+          task: { taskPid: childTaskPid },
           caller: parent.caller,
           image: parent.image,
           cwdRef: childCwd,
@@ -1226,9 +1220,7 @@ export class FsContextTable {
         context: childContext,
         contextKey: BigInt(childContext),
         taskPid: childTaskPid,
-        parentTaskPid: parent.taskPid,
         incarnation: this.nextIncarnation++,
-        generation: this.nextGeneration++,
         image: parent.image,
         caller: childCaller,
         cwdRef: childCwd,
@@ -1468,7 +1460,7 @@ function unboundLineage(context: number): Lineage {
 
 /** The task a context runs for, as its exec successor inherits it. */
 function taskOf(proc: FsContext): TaskBinding {
-  return { taskPid: proc.taskPid, parentTaskPid: proc.parentTaskPid };
+  return { taskPid: proc.taskPid };
 }
 
 /** The context a bigint context key names; a key no context can have names none. */

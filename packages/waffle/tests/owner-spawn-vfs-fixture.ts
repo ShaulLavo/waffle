@@ -114,6 +114,7 @@ const FILESYSTEM_METHODS = [
   "stageSuccessor",
   "publishImage",
   "initProcessCwd",
+  "setProcessDirectory",
   "attachSpawned",
   "exitSpawned",
   "openSpawnLane",

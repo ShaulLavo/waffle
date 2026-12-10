@@ -464,8 +464,11 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
       ppid: 1,
       uid: 1000,
       gid: 1000,
-      generation: 1n,
-      alive: true,
+      pgid: 1,
+      sid: 1,
+      state: "R",
+      zombie: false,
+      image: 1n,
       comm,
       cmdline: new Uint8Array(0),
       fds: [],
@@ -480,7 +483,10 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     const expected = concatBytes([
       enc.encode("Name:\tn\\\\a\\nUid:\t0"),
       NOT_UTF8,
-      enc.encode("\nPid:\t7\nPPid:\t1\nUid:\t1000\nGid:\t1000\n"),
+      enc.encode(
+        "\nState:\tR (running)\nTgid:\t7\nPid:\t7\nPPid:\t1\n" +
+          "Uid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\nNSpgid:\t1\nNSsid:\t1\n",
+      ),
     ]);
     expect(await readAllBytes(fd)).toEqual(expected);
     await fd.close();
@@ -504,10 +510,11 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
           ppid: 1,
           uid: 1000,
           gid: 1000,
-          generation: 7n,
-          get alive() {
-            return alive;
-          },
+          pgid: 1,
+          sid: 1,
+          state: "R",
+          zombie: false,
+          image: 7n,
           comm: enc.encode("app"),
           cmdline: enc.encode("app\0--flag\0"),
           exePath: enc.encode("/app.wasm"),
@@ -518,7 +525,7 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     const procfs = new ProcfsDriver({
       listPids: () => Array.from(procs.keys()),
       selfPid: (caller) => caller.contextKey,
-      getProcess: (pid) => procs.get(pid),
+      getProcess: (pid) => (alive ? procs.get(pid) : undefined),
     });
 
     const devfs = new DevfsDriver();
@@ -1142,25 +1149,30 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     expect(c1.done).toBe(false);
     expect(c2.done).toBe(true);
 
-    // Opening /proc/self/exe with write+truncate fails WITHOUT emptying the file,
-    // PID reuse invalidates old cmdline FD, and devfs readdir clones name bytes!
+    // Opening /proc/self/exe with write+truncate fails WITHOUT emptying the file, an open cmdline
+    // follows its pid into a new image and fails ESRCH once the pid is gone, and devfs readdir
+    // clones name bytes!
     const exeF = await root.open("bin.wasm", { access: "write", create: true, mode: 0o755 });
     await exeF.write(enc.encode("KEEP-ME"));
     await exeF.close();
-    let procGen = 1n;
+    let procImage = 1n;
+    let procGone = false;
     let procCmd = enc.encode("first-proc\0");
     const procDriver = new ProcfsDriver({
       listPids: () => [99],
       selfPid: (caller) => caller.contextKey,
       getProcess: (pid) =>
-        pid === 99
+        pid === 99 && !procGone
           ? {
               pid: 99,
               ppid: 1,
               uid: 0,
               gid: 0,
-              alive: true,
-              generation: procGen,
+              pgid: 1,
+              sid: 1,
+              state: "R",
+              zombie: false,
+              image: procImage,
               comm: enc.encode("p"),
               cmdline: procCmd,
               exePath: enc.encode("/bin.wasm"),
@@ -1176,9 +1188,11 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     );
     expect(dec.decode((await root.readFile("bin.wasm")).bytes)).toBe("KEEP-ME");
     const cmdFd = await vfs.openPath("/proc2/99/cmdline", { access: "read" }, c99);
-    procGen = 2n;
+    procImage = 2n;
     procCmd = enc.encode("second-proc\0");
-    await expectErrno(cmdFd.read(new Uint8Array(32)), Errno.ENOENT);
+    expect(dec.decode(await readAllBytes(cmdFd))).toBe("second-proc\0");
+    procGone = true;
+    await expectErrno(cmdFd.read(new Uint8Array(32), { offset: 0n }), Errno.ESRCH);
     await cmdFd.close();
     await vfs.unmount(pm.id);
 
@@ -1267,27 +1281,6 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     await raceRoot.close();
     await vfs.unmount(raceMnt.id);
 
-    // Procfs/devfs reject missing generation and bound idle generation cache!
-    const badProc = new ProcfsDriver({
-      listPids: () => [5],
-      selfPid: (caller) => caller.contextKey,
-      getProcess: () =>
-        ({
-          pid: 5,
-          ppid: 1,
-          uid: 0,
-          gid: 0,
-          alive: true,
-          comm: enc.encode("bad"),
-          cmdline: new Uint8Array(0),
-          exePath: new Uint8Array(0),
-          fds: [],
-        }) as unknown as ProcfsProcessSnapshot,
-    });
-    const bpMnt = await vfs.mount({ at: "/badproc", driver: badProc, createMountPoint: true });
-    await expectErrno(vfs.statPath("/badproc/5"), Errno.EINVAL);
-    await vfs.unmount(bpMnt.id);
-
     // 260 live processes in /proc: listing returns exact inodes resolvable via immediate getattr!
     const manyProc = new ProcfsDriver({
       listPids: () => Array.from({ length: 260 }, (_, idx) => idx + 1),
@@ -1299,8 +1292,11 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
               ppid: 1,
               uid: 0,
               gid: 0,
-              alive: true,
-              generation: BigInt(pid),
+              pgid: 1,
+              sid: 1,
+              state: "R",
+              zombie: false,
+              image: BigInt(pid),
               comm: enc.encode(`p${pid}`),
               cmdline: enc.encode(`p${pid}`),
               exePath: enc.encode("/bin/p"),

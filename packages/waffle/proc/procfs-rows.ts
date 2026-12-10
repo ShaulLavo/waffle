@@ -15,12 +15,12 @@ import {
   RowPhase,
   RunState,
   phaseToken,
-} from "./admission.js";
-import { slotTable, slotToken, slotWord, type SlotTable } from "./state.js";
-import { atomicsLoad } from "../intrinsics.ts";
+} from "./directory/admission.js";
+import { slotTable, slotToken, slotWord, type SlotTable } from "./directory/state.js";
+import { atomicsLoad, objectFreeze } from "./intrinsics.ts";
 
 /** The state letters `/proc` reports. */
-export const ProcState = Object.freeze({
+export const ProcState = objectFreeze({
   RUNNING: "R",
   SLEEPING: "S",
   STOPPED: "T",

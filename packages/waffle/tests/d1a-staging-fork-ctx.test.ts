@@ -333,7 +333,7 @@ describe("D1a-3: STAGE_CONTEXT file actions, Phase 1 fork child context, and aut
       const staged = await auth.kernel.stageContext({
         parentContext: 100,
         childContext: 200,
-        task: { taskPid: 200, parentTaskPid: 0 },
+        task: { taskPid: 200 },
         sameTask: false,
         dropCloexec: true,
         actions: [

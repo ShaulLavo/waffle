@@ -3,6 +3,7 @@ import { VfsKernelWorkerHost } from "../vfs/worker/kernel-worker.js";
 import type { AdmittedGuestLane } from "../vfs/worker/protocol.js";
 import { makeLaneSab } from "./helpers/authority-kernel-env.js";
 import { LaneKernel } from "../proc/owner/kernel-lane.js";
+import { procRows } from "./fixtures/proc-rows.js";
 import { LANE_TOTAL_BYTES, WORD_OWNER_EPOCH } from "../vfs/transport/lane-layout.js";
 
 /** A lane id clear of the guest lanes this test admits. */
@@ -44,8 +45,17 @@ describe("VFS Phase 5 WASI adapter & kernel worker host", () => {
       expect(authority.response.ok).toBe(true);
       await new LaneKernel(authoritySab, 1).spawnFds(source.context, 43, [], {
         taskPid: 43,
-        parentTaskPid: 42,
       });
+      // `/proc` lists the processes the owner's rows hold: 42's row, and 43's under it.
+      const rows = procRows(42, source.context);
+      rows.add(43, 43);
+      const mapped = await host.handleRequest({
+        id: 5,
+        type: "setProcessDirectory",
+        root: 42,
+        directory: rows.directory,
+      });
+      expect(mapped.response.ok).toBe(true);
       const sab = makeLaneSab(source.ownerEpoch);
       const channel = new MessageChannel();
       const attached = await host.handleRequest({
