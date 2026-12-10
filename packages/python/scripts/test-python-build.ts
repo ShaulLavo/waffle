@@ -351,13 +351,21 @@ function createDisassemblerStub(context: TestContext): string {
   context.after(() => rmSync(sdk, { recursive: true, force: true }));
   mkdirSync(resolve(sdk, "bin"), { recursive: true });
   const objdump = resolve(sdk, "bin/llvm-objdump");
+  // The calls sharedCommandCwdFixture's bodies make. Its defined functions follow every import,
+  // so their indices move with the runtime_net imports the fixture carries.
   writeFileSync(
     objdump,
-    `#!/bin/bash
-case "$1" in
-  --disassemble-symbols=_start) printf '  call 2\\n  call 3\\n  call 5\\n' ;;
-  --disassemble-symbols=__waffle_init_command_cwd) printf '  call 0\\n  call 4\\n' ;;
-esac
+    `#!/usr/bin/env node
+const { readFileSync } = process.getBuiltinModule("node:fs");
+const [flag, path] = process.argv.slice(2);
+const module = new WebAssembly.Module(readFileSync(path));
+const imports = WebAssembly.Module.imports(module).filter((entry) => entry.kind === "function");
+const at = (index) => index + imports.length - 1;
+const calls = {
+  "--disassemble-symbols=_start": [at(2), at(3), at(5)],
+  "--disassemble-symbols=__waffle_init_command_cwd": [0, at(4)],
+}[flag] ?? [];
+for (const index of calls) console.log(\`  call \${index}\`);
 `,
   );
   chmodSync(objdump, 0o755);
