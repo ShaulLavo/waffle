@@ -1,4 +1,5 @@
 import type { Readiness } from "../../core/descriptors.js";
+import type { DescriptorControl } from "../../core/filesystem.js";
 import type { EndpointRelay, RelaySlot } from "../../core/relayed-pipe.js";
 import type { VfsGuestClient } from "../transport/guest-client.js";
 import {
@@ -43,10 +44,14 @@ function gather(chunks: readonly Uint8Array[]): Uint8Array {
 }
 
 /**
- * The kernel's endpoint relay over `client`'s lane, one `ENDPOINT_IO` per transfer. Only a lane
- * that installs relayed pipes (`installRelayedPipes`) loads it.
+ * The kernel's endpoint relay over `client`'s lane, one `ENDPOINT_IO` per transfer, naming the
+ * slots `control` holds handles for. Only a lane that installs relayed pipes
+ * (`installRelayedPipes`) loads it.
  */
-export function endpointRelayClient(client: VfsGuestClient): EndpointRelay {
+export function endpointRelayClient(
+  client: VfsGuestClient,
+  control: Pick<DescriptorControl, "inspectHandle">,
+): EndpointRelay {
   const invoke = (op: EndpointIoOp, slot: RelaySlot, count: number, payload?: Uint8Array) =>
     client.invokeSync(
       VfsOpcode.ENDPOINT_IO,
@@ -57,6 +62,12 @@ export function endpointRelayClient(client: VfsGuestClient): EndpointRelay {
       payload,
     );
   return {
+    slotOf(handle) {
+      const binding = control.inspectHandle(handle);
+      const live = binding?.snapshot;
+      // A handle whose slot closed or was replaced names no slot: the transfer fails `EBADF`.
+      return live && { fd: binding.kernelFd, incarnation: live.slotIncarnation };
+    },
     tryRead(slot, chunks) {
       const count = Math.min(totalLength(chunks), LANE_PAYLOAD_BYTES);
       const reply = invoke(EndpointIoOp.READ, slot, count);

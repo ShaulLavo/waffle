@@ -565,7 +565,7 @@ export class VfsRuntimeClient extends VfsWasiFileSystem {
    */
   async installRelayedPipes(...install: RelayedPipeInstall): Promise<void> {
     const { installRelayedPipeEnds } = await import("./wasi/relayed-pipes.js");
-    installRelayedPipeEnds(this.client, ...install);
+    installRelayedPipeEnds(this.client, this.descriptorControl, ...install);
   }
 
   dispose(): void {

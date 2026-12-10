@@ -546,8 +546,9 @@ export const ReplyFlagBit = objectFreeze({
    * The request closed or replaced the calling process's last slot of a pipe end whose ring the
    * lane said it holds, and nothing pins the end: the lane releases the ring reference now. The
    * lane claims it by clearing the bit in `WORD_REPLY_FLAGS` with a compare-and-swap as it collects
-   * the reply. A kernel retiring the lane before that clears it the same way and releases the
-   * reference itself, so exactly one side does. A `CLOSE_MANY` reply sets it when any entry's
+   * the reply. A kernel that ends the lane's attachment before that, by a detach or a re-attach
+   * that replaces it, clears it the same way and releases the reference itself, so exactly one
+   * side does. A `CLOSE_MANY` reply sets it when any entry's
    * verdict byte does, and the verdicts count only while the lane's claim succeeded.
    */
   RELEASE_HERE: 1 << 2,

@@ -463,6 +463,11 @@ export interface SlotDescription {
    * that misses it reaches it through a relay instead of adopting it.
    */
   readonly relay: boolean;
+  /**
+   * A relayed pipe end's ring notifies the process directory's wake word (`PipeRing`), so a lane
+   * that relays it can wait on that word.
+   */
+  readonly directoryWake: boolean;
   /** A filesystem slot naming a directory. */
   readonly directory: boolean;
   /** A filesystem slot whose description appends. */
@@ -1327,6 +1332,7 @@ export class ProcessFdTable {
   describe(fd: number, expectedIncarnation?: number): SlotDescription {
     const entry = this.requireGrant(fd, undefined, expectedIncarnation);
     const meta = slotMetaForResource(entry.ofd.resource);
+    const ring = this.rings?.ring(entry.ofd);
     return {
       fd,
       generation: this.slotGeneration(fd),
@@ -1338,7 +1344,8 @@ export class ProcessFdTable {
       cloexec: entry.cloexec,
       access: rightsToSlotAccess(entry.rights) & meta.accessMask,
       grant: entry.grant,
-      relay: meta.relay || this.rings?.ring(entry.ofd) !== undefined,
+      relay: meta.relay || ring !== undefined,
+      directoryWake: ring?.directoryWake === true,
       directory:
         entry.ofd.resource.kind === OfdResourceKind.VFS && entry.ofd.resource.file.directory,
       append: meta.append,

@@ -877,7 +877,13 @@ export class PipeEndpoint implements Stream {
       ? endpoint
       : {
           ...endpoint,
-          ring: { pipeId: state.id, pid, slot, incarnation },
+          ring: {
+            pipeId: state.id,
+            pid,
+            slot,
+            incarnation,
+            directoryWake: state.sharedDirectoryWake,
+          },
           holdRing: () => this.holdRing(),
         };
     this.lifetime = new Int32ArrayConstructor(lifetime);

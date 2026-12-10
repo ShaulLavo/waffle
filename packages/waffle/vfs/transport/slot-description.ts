@@ -51,6 +51,7 @@ const DescriptionFlag = {
   DATAGRAM: 8,
   DIRECTORY: 16,
   APPEND: 32,
+  DIRECTORY_WAKE: 64,
 } as const;
 
 /**
@@ -83,6 +84,7 @@ export function encodeSlotDescription(description: SlotDescription, dst: Uint8Ar
   if (description.datagram) flags |= DescriptionFlag.DATAGRAM;
   if (description.directory) flags |= DescriptionFlag.DIRECTORY;
   if (description.append) flags |= DescriptionFlag.APPEND;
+  if (description.directoryWake) flags |= DescriptionFlag.DIRECTORY_WAKE;
   view.setUint32(DescriptionLayout.FLAGS, flags, true);
   view.setUint32(DescriptionLayout.ACCESS, description.access, true);
   view.setInt32(DescriptionLayout.GENERATION, description.generation, true);
@@ -119,6 +121,7 @@ function decodeSlotDescription(fd: number, payload: Uint8Array): SlotDescription
     relay: (flags & DescriptionFlag.RELAY) !== 0,
     directory: (flags & DescriptionFlag.DIRECTORY) !== 0,
     append: (flags & DescriptionFlag.APPEND) !== 0,
+    directoryWake: (flags & DescriptionFlag.DIRECTORY_WAKE) !== 0,
   };
 }
 

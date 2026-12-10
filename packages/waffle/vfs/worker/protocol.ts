@@ -745,27 +745,35 @@ interface HostLastRefDropNotification {
   readonly drop: LastRefDrop;
 }
 
+/** The notifications the kernel sends the page about the pipe rings it holds. */
+export const PipeRingEventType = objectFreeze({
+  REQUEST: "pipe-ring-request",
+  RELEASED: "pipe-ring-released",
+  FAULT: "pipe-ring-fault",
+} as const);
+type PipeRingEventType = (typeof PipeRingEventType)[keyof typeof PipeRingEventType];
+
 /**
  * The kernel needs the shared state of pipe `pipeId`, whose ring it holds for a lane, to relay a
  * transfer or release a reference. The page answers the `PipeSharedHandle`, or `undefined` when it
- * no longer serves the pipe, on `reply`, and keeps the pipe's buffers until `pipe-ring-released`
- * or the kernel's proven stop.
+ * no longer serves the pipe, on `reply`, and keeps the pipe's buffers until `RELEASED` or the
+ * kernel's proven stop.
  */
 interface HostPipeRingRequestNotification {
-  readonly type: "pipe-ring-request";
+  readonly type: typeof PipeRingEventType.REQUEST;
   readonly pipeId: string;
   readonly reply: MessagePort;
 }
 
 /** The kernel no longer maps pipe `pipeId`. */
 interface HostPipeRingReleasedNotification {
-  readonly type: "pipe-ring-released";
+  readonly type: typeof PipeRingEventType.RELEASED;
   readonly pipeId: string;
 }
 
 /** The kernel could not release a pipe ring reference it holds; the page reports it. */
 interface HostPipeRingFaultNotification {
-  readonly type: "pipe-ring-fault";
+  readonly type: typeof PipeRingEventType.FAULT;
   readonly message: string;
 }
 
@@ -788,6 +796,15 @@ export type KernelWorkerNotification =
   | HostPipeRingReleasedNotification
   | HostPipeRingFaultNotification
   | HostWatchWakeNotification;
+
+/** A notification about the pipe rings the kernel holds. */
+export type PipeRingEvent = Extract<KernelWorkerNotification, { readonly type: PipeRingEventType }>;
+
+const PIPE_RING_EVENT_TYPES: ReadonlySet<string> = new Set(Object.values(PipeRingEventType));
+
+export function isPipeRingEvent(data: KernelWorkerNotification): data is PipeRingEvent {
+  return PIPE_RING_EVENT_TYPES.has(data.type);
+}
 
 /** Posts one notification to the page, moving `transfer` with it. */
 export type KernelEventSink = (msg: KernelWorkerNotification, transfer?: Transferable[]) => void;

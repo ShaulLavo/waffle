@@ -234,7 +234,11 @@ export class ProcessImages {
   }
 
   readonly #directories = new MappedDirectories();
-  readonly #kernelPipes = new KernelMappedPipes(this.#directories);
+  /** The pipes the fs kernel maps, counted as mappers of their roots' directories. */
+  readonly kernelPipes = new KernelMappedPipes(this.#directories, (rootPid) => {
+    const root = this.owners.rootDirectories.transportFor(rootPid);
+    return root && workerProcessDirectoryId(root);
+  });
   readonly #lifetimes: HeldLifetimes;
 
   allocateLifetime(directory: SharedArrayBuffer, pid: number): SharedArrayBuffer {
@@ -243,18 +247,6 @@ export class ProcessImages {
 
   releaseLifetime(lifetime: SharedArrayBuffer): void {
     this.#lifetimes.releaseUnused(lifetime);
-  }
-
-  /** The fs kernel maps pipe `pipeId` of root `rootPid`, so it maps that root's directory too. */
-  kernelMappedPipe(pipeId: string, rootPid: number | undefined): void {
-    if (rootPid === undefined) return;
-    const root = this.owners.rootDirectories.transportFor(rootPid);
-    if (root) this.#kernelPipes.mapped(pipeId, workerProcessDirectoryId(root));
-  }
-
-  /** The fs kernel no longer maps pipe `pipeId`. */
-  kernelUnmappedPipe(pipeId: string): void {
-    this.#kernelPipes.unmapped(pipeId);
   }
 
   /**

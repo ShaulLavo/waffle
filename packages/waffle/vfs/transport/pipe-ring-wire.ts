@@ -3,14 +3,20 @@ import { Errno, VfsErrnoError } from "../errno.js";
 
 /**
  * One ring in an `INSTALL_ENDPOINT` or `INSTALL_PIPE` request payload: process, ring slot, ring
- * incarnation and the pipe id's UTF-8 length, then the id itself.
+ * incarnation, `RingFlag` bits and the pipe id's UTF-8 length, then the id itself.
  */
 const RingLayout = {
   PID: 0,
   SLOT: 4,
   INCARNATION: 8,
-  ID_LENGTH: 12,
-  BYTES: 16,
+  FLAGS: 12,
+  ID_LENGTH: 16,
+  BYTES: 20,
+} as const;
+
+const RingFlag = {
+  /** `PipeRing.directoryWake`. */
+  DIRECTORY_WAKE: 1,
 } as const;
 
 const encoder = new TextEncoder();
@@ -30,6 +36,11 @@ export function encodePipeRings(rings: readonly PipeRing[]): Uint8Array {
     view.setUint32(offset + RingLayout.PID, ring.pid, true);
     view.setUint32(offset + RingLayout.SLOT, ring.slot, true);
     view.setUint32(offset + RingLayout.INCARNATION, ring.incarnation, true);
+    view.setUint32(
+      offset + RingLayout.FLAGS,
+      ring.directoryWake ? RingFlag.DIRECTORY_WAKE : 0,
+      true,
+    );
     view.setUint32(offset + RingLayout.ID_LENGTH, id.byteLength, true);
     payload.set(id, offset + RingLayout.BYTES);
     offset += RingLayout.BYTES + id.byteLength;
@@ -55,6 +66,8 @@ export function decodePipeRings(payload: Uint8Array, count: number): readonly Pi
       pid: view.getUint32(offset + RingLayout.PID, true),
       slot: view.getUint32(offset + RingLayout.SLOT, true),
       incarnation: view.getUint32(offset + RingLayout.INCARNATION, true),
+      directoryWake:
+        (view.getUint32(offset + RingLayout.FLAGS, true) & RingFlag.DIRECTORY_WAKE) !== 0,
       pipeId: decoder.decode(payload.subarray(idStart, idStart + idLength)),
     });
     offset = idStart + idLength;

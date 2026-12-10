@@ -131,12 +131,17 @@ the kernel releases it otherwise, once those operations finish. A closing lane t
 it reads the reply leaves the release to the kernel. A process with one lane makes no extra
 request, and the kernel never maps its pipes.
 
-An `ENDPOINT_IO` request names the caller's own slot and its incarnation, and the kernel checks
-that slot's grant for the right the operation needs: `fd_read` to read, `fd_write` to write and
-`poll_fd_readwrite` to poll. A slot that another lane closed fails with `EBADF`, and a grant without
-the right fails with `ENOTCAPABLE`. A blocked relayed read or write waits on the pipe's wake word
-under the same stop and signal checks as a local one, so a signal interrupts it with `EINTR` and a
-job stop parks it. Exec and spawn refuse a relayed end with `ENOTSUP`, since only the kernel reaches
+Each descriptor of a relayed end, a dup included, reaches the end through its own slot. An
+`ENDPOINT_IO` request names the slot of the descriptor the guest called with, and its incarnation,
+and the kernel checks that slot's grant for the right the operation needs: `fd_read` to read,
+`fd_write` to write and `poll_fd_readwrite` to poll. A slot that another lane closed or replaced
+fails with `EBADF`, even while another descriptor of the end stays open, and a grant without the
+right fails with `ENOTCAPABLE`, even when another descriptor's grant has it. A blocked relayed read
+or write waits on its process directory's wake word under the same stop and signal checks as a
+local one, so a signal interrupts it with `EINTR` and a job stop parks it. A pipe created under the
+process's root notifies that word, so the wait sleeps until the pipe changes. A pipe from elsewhere
+notifies a word of its own, so the wait rechecks every 10 ms, as a local end of such a pipe does.
+Exec and spawn refuse a relayed end with `ENOTSUP`, since only the kernel reaches
 its ring. Terminals, host streams and the synthetic `/etc` files are not relayed: I/O on one that
 another Worker holds fails with `ENOTSUP`. Pipes a guest creates inside its own realm, which no page
 serves, hand the kernel no ring: their ends release themselves on close as before.

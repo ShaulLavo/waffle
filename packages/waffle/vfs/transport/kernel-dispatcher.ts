@@ -711,8 +711,10 @@ export class VfsKernelDispatcher {
       Atomics.notify(ctrl, WORD_DOORBELL_STATE, 1);
     }
     if (state.port) state.port.onmessage = null;
+    // A detach or a re-attach both end this attachment, whose client never collects its last
+    // reply again: take back the releases it did not claim.
+    this.handover.reclaim(state.view.laneId);
     if (wakeGuest) {
-      this.handover.reclaim(state.view.laneId, ctrl);
       Atomics.store(ctrl, WORD_NAMESPACE_EPOCH, NAMESPACE_EPOCH_DISABLED);
       Atomics.store(ctrl, WORD_OWNER_EPOCH, OWNER_EPOCH_NONE);
       Atomics.store(ctrl, WORD_ERRNO, ERRNO_OWNER_LOST);
@@ -1602,7 +1604,7 @@ export class VfsKernelDispatcher {
   ): void {
     const replyFlags = releases.length > 0 ? ReplyFlagBit.RELEASE_HERE : 0;
     // Recorded before the reply publishes, so a retire that follows finds it.
-    this.handover.handOver(state.view.laneId, releases, replyFlags);
+    this.handover.handOver(state.view.laneId, state.view.ctrl, releases, replyFlags);
     if (!this.finishOk(state, resultVal, frameLen, replyFlags)) {
       this.handover.undelivered(state.view.laneId);
     }

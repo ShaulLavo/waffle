@@ -1,19 +1,11 @@
 import { atomicsLoad, atomicsWait } from "../proc/intrinsics/core.js";
 import { EAGAIN, EBADF, EINTR } from "./control/errno.js";
 import { markUnmappableEndpoint } from "./descriptor-adopt.js";
-import {
-  descriptorKernelFd,
-  descriptorSlotIncarnation,
-  type Descriptor,
-  type DescriptorTable,
-  type Readiness,
-  type Stream,
-} from "./descriptors.js";
-import type { AdoptedSlot } from "./filesystem.js";
-import { RIGHT_FD_READ, RIGHT_FD_WRITE, RIGHT_POLL_FD_READWRITE } from "./rights.js";
+import type { DescriptorTable, Readiness, Stream } from "./descriptors.js";
+import type { AdoptedSlot, FileHandle } from "./filesystem.js";
 import { SlotKind } from "./slot-kind.js";
 
-/** The caller's kernel slot a relayed transfer names: the kernel checks its exact grant. */
+/** The kernel slot a relayed transfer names: the kernel checks that slot's exact grant. */
 export interface RelaySlot {
   readonly fd: number;
   readonly incarnation: number;
@@ -24,6 +16,8 @@ export interface RelaySlot {
  * its installing lane handed over (`ENDPOINT_IO`). Results are byte counts or negative WASI errnos.
  */
 export interface EndpointRelay {
+  /** The slot a binding's handle holds now, or `undefined` once it holds none. */
+  slotOf(handle: FileHandle): RelaySlot | undefined;
   tryRead(slot: RelaySlot, chunks: readonly Uint8Array[]): number;
   tryWrite(slot: RelaySlot, chunks: readonly Uint8Array[]): number;
   readiness(slot: RelaySlot): Readiness;
@@ -32,8 +26,8 @@ export interface EndpointRelay {
 /** How a relayed transfer blocks: on the same word, and under the same checks, as a local one. */
 export interface RelayedPipeWait {
   /**
-   * The word every ring change of the process's pipes notifies, and a job stop too: its process
-   * directory's wake. The wait on it has no timeout, so it must be the pipes' own word.
+   * The lane's process directory wake: a job stop notifies it, and so does every ring change of a
+   * pipe created under the process's root. A pipe from elsewhere notifies its own word instead.
    */
   readonly wake: Int32Array;
   /** The guest's stop and fatal check, run before each attempt: a job stop parks here. */
@@ -41,6 +35,12 @@ export interface RelayedPipeWait {
   /** Whether a signal is pending: a blocked transfer then returns `-EINTR`. */
   interrupted(): boolean;
 }
+
+/**
+ * How long a blocked transfer on a pipe whose ring notifies another word sleeps between attempts,
+ * as a local pipe end whose wake word is not its directory's does.
+ */
+const FOREIGN_WAKE_RECHECK_MS = 10;
 
 /**
  * Install the pipe-end materializer of a lane that cannot map the pipe rings its process holds
@@ -52,41 +52,53 @@ export function installRelayedPipes(
   relay: EndpointRelay,
   wait: RelayedPipeWait,
 ): void {
-  table.setSlotMaterializer(SlotKind.PIPE, (slot) => relayedPipe(slot, table, relay, wait));
+  table.setSlotMaterializer(SlotKind.PIPE, (slot) => relayedPipe(slot, relay, wait));
 }
 
 function relayedPipe(
   slot: AdoptedSlot,
-  table: DescriptorTable,
   relay: EndpointRelay,
   wait: RelayedPipeWait,
 ): Stream | undefined {
   if (!slot.relay) return undefined;
-  // Only the kernel reaches the ring, so exec and spawn cannot carry the end yet.
-  return markUnmappableEndpoint(new RelayedPipe(table, relay, wait));
+  return endpoint(new RelayedPipe(slot.binding.handle, relay, wait, slot.directoryWake));
+}
+
+/** Only the kernel reaches the ring, so exec and spawn cannot carry the end yet. */
+function endpoint(pipe: RelayedPipe): RelayedPipe {
+  return markUnmappableEndpoint(pipe);
 }
 
 /**
- * A pipe end whose ring another realm maps, served by the kernel. It keeps no state of its own:
- * every transfer and readiness read goes to the kernel's view of the ring, so it sees what the
- * holding lane sees. Its fdflags are not shared with the holder, so a blocking read stays a
- * blocking read here whatever the holder sets.
+ * One binding's view of a pipe end whose ring another realm maps, served by the kernel. Each
+ * binding, a dup's included, has its own view on its own slot (`withHandle`), and every transfer
+ * names that slot, so the kernel authorizes it against the grant of the descriptor the guest
+ * named. A view keeps no state of the pipe: the kernel's view of the ring is what the holding lane
+ * sees. Its fdflags are not shared with the holder, so a blocking read stays a blocking read here
+ * whatever the holder sets.
  */
 class RelayedPipe implements Stream {
   readonly kind = "pipe" as const;
   constructor(
-    private readonly table: DescriptorTable,
+    readonly kernelHandle: FileHandle,
     private readonly relay: EndpointRelay,
     private readonly wait: RelayedPipeWait,
+    /** The ring notifies `wait.wake`, the process directory's word, so a wait on it never misses. */
+    private readonly directoryWake: boolean,
   ) {}
   get notification(): Int32Array {
     return this.wait.wake;
   }
+  withHandle(handle: FileHandle): Stream {
+    return endpoint(new RelayedPipe(handle, this.relay, this.wait, this.directoryWake));
+  }
   tryRead(chunks: readonly Uint8Array[]): number {
-    return this.throughSlot(RIGHT_FD_READ, (slot) => this.relay.tryRead(slot, chunks));
+    const slot = this.relay.slotOf(this.kernelHandle);
+    return slot ? this.relay.tryRead(slot, chunks) : -EBADF;
   }
   tryWrite(chunks: readonly Uint8Array[]): number {
-    return this.throughSlot(RIGHT_FD_WRITE, (slot) => this.relay.tryWrite(slot, chunks));
+    const slot = this.relay.slotOf(this.kernelHandle);
+    return slot ? this.relay.tryWrite(slot, chunks) : -EBADF;
   }
   read(chunks: readonly Uint8Array[]): number {
     return this.block(() => this.tryRead(chunks));
@@ -95,35 +107,9 @@ class RelayedPipe implements Stream {
     return this.block(() => this.tryWrite(chunks));
   }
   readiness(): Readiness {
-    let state: Readiness = { readable: false, writable: false, hangup: false, error: EBADF };
-    this.throughSlot(RIGHT_POLL_FD_READWRITE, (slot) => {
-      state = this.relay.readiness(slot);
-      return state.error === EBADF ? -EBADF : 0;
-    });
-    return state;
-  }
-  /**
-   * Run `operation` through a slot of this lane that binds this end with `right`. Dups share the
-   * stream, and another lane may have closed the slot this lane still lists, so a slot the kernel
-   * finds gone (`-EBADF`) gives way to the next; with none left the end is gone.
-   */
-  private throughSlot(right: bigint, operation: (slot: RelaySlot) => number): number {
-    for (const slot of this.slotsWith(right)) {
-      const result = operation(slot);
-      if (result !== -EBADF) return result;
-    }
-    return -EBADF;
-  }
-  private slotsWith(right: bigint): RelaySlot[] {
-    const slots: RelaySlot[] = [];
-    this.table.forEach((entry) => {
-      const slot = this.grants(entry, right) ? relaySlot(entry) : undefined;
-      if (slot) slots.push(slot);
-    });
-    return slots;
-  }
-  private grants(entry: Descriptor, right: bigint): boolean {
-    return entry.resource === this && (entry.rightsBase & right) === right;
+    const slot = this.relay.slotOf(this.kernelHandle);
+    if (slot) return this.relay.readiness(slot);
+    return { readable: false, writable: false, hangup: false, error: EBADF };
   }
   private block(transfer: () => number): number {
     for (;;) {
@@ -132,13 +118,8 @@ class RelayedPipe implements Stream {
       const result = transfer();
       if (result !== -EAGAIN) return result;
       if (this.wait.interrupted()) return -EINTR;
-      atomicsWait(this.wait.wake, 0, observed);
+      if (this.directoryWake) atomicsWait(this.wait.wake, 0, observed);
+      else atomicsWait(this.wait.wake, 0, observed, FOREIGN_WAKE_RECHECK_MS);
     }
   }
-}
-
-function relaySlot(entry: Descriptor): RelaySlot | undefined {
-  const fd = descriptorKernelFd(entry);
-  if (fd === undefined) return undefined;
-  return { fd, incarnation: descriptorSlotIncarnation(entry) ?? 0 };
 }

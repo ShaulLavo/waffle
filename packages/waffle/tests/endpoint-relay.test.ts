@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { SlotKind } from "../core/slot-kind.js";
 import { SlotAccess } from "../vfs/kernel/index.js";
 import { VfsOpcode } from "../vfs/transport/lane-layout.js";
+import { describeSlot } from "../vfs/transport/slot-description.js";
 import { RelayLaneOp } from "./fixtures/relay-lane-ops.js";
 import {
   blockedWindow,
@@ -49,22 +50,36 @@ test(
   TEST_CAP_MS,
 );
 
+/**
+ * B blocks reading a pipe A installed, and only A's write ends the wait: no signal and no job
+ * change notifies B. `ownWake`: the pipe's ring notifies a word of its own, as a pipe created under
+ * another root does, rather than the process directory's word B waits on.
+ */
+async function expectBlockedReadWakesOnWrite(ownWake: boolean): Promise<void> {
+  await withRelayLanes(async ({ a, b, pipe }) => {
+    const { read, write } = pipe({ ownWake });
+    expect(describeSlot(a.fs.client, read).directoryWake).toBe(!ownWake);
+    let answered = false;
+    const reply = b.run<ReadResult>(RelayLaneOp.READ, read, { count: 16 }).finally(() => {
+      answered = true;
+    });
+    await blockedWindow();
+    expect(answered).toBe(false);
+    expect(writeText(a, write, "wake")).toBe(0);
+    expect(await reply).toEqual({ errno: 0, text: "wake" });
+  });
+}
+
 test(
   "B's blocking read wakes when A writes, with no timed recheck to hide a lost wakeup",
-  async () => {
-    await withRelayLanes(async ({ a, b, pipe }) => {
-      const { read, write } = pipe();
-      // B's wait has no timeout: a lost notify leaves the read blocked until the test's cap.
-      let answered = false;
-      const reply = b.run<ReadResult>(RelayLaneOp.READ, read, { count: 16 }).finally(() => {
-        answered = true;
-      });
-      await blockedWindow();
-      expect(answered).toBe(false);
-      expect(writeText(a, write, "wake")).toBe(0);
-      expect(await reply).toEqual({ errno: 0, text: "wake" });
-    });
-  },
+  // B's wait on its directory's word has no timeout: a lost notify blocks it until the test's cap.
+  () => expectBlockedReadWakesOnWrite(false),
+  TEST_CAP_MS,
+);
+
+test(
+  "B's blocking read of a pipe whose ring notifies another word still wakes when A writes",
+  () => expectBlockedReadWakesOnWrite(true),
   TEST_CAP_MS,
 );
 

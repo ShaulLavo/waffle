@@ -71,7 +71,13 @@ test("a failed CLOSE_MANY releases the held entry's ring once, in the kernel", a
   const end = controller.retain(PID, PipeDirection.WRITE);
   // A second reference to the same write ring: one release leaves the pipe open, two close it.
   const extra = controller.retain(PID, PipeDirection.WRITE);
-  const ring = { pipeId: shared.id, pid: PID, slot: end.slot, incarnation: end.incarnation };
+  const ring = {
+    pipeId: shared.id,
+    pid: PID,
+    slot: end.slot,
+    incarnation: end.incarnation,
+    directoryWake: true,
+  };
   const released: PipeEndRetirement[] = [];
   const holds = new PipeRingHolds<ClosingDescription>(
     {},

@@ -2,7 +2,7 @@ import { MessageChannelConstructor } from "../../proc/intrinsics/host.js";
 import type { PipeSharedHandle } from "../../proc/pipes.js";
 import type { PipeEndRetirement, PipeRingHooks } from "../kernel/pipe-ring-holds.js";
 import type { PipeRingRelay, PipeRingSource } from "./pipe-ring-relay.js";
-import type { KernelEventSink } from "./protocol.js";
+import { PipeRingEventType, type KernelEventSink } from "./protocol.js";
 
 /**
  * The fs kernel's pipe-ring holds. Once the page serves the pipes it attached, lanes hand the
@@ -51,13 +51,13 @@ export class KernelPipeRings implements PipeRingHooks {
   /** A release that cannot happen leaks a ring reference: the page reports it. */
   private fault(error: unknown): void {
     const message = error instanceof Error ? error.message : String(error);
-    this.emit()?.({ type: "pipe-ring-fault", message });
+    this.emit()?.({ type: PipeRingEventType.FAULT, message });
   }
 
   private source(): PipeRingSource {
     return {
       map: (pipeId) => this.request(pipeId),
-      unmap: (pipeId) => this.emit()?.({ type: "pipe-ring-released", pipeId }),
+      unmap: (pipeId) => this.emit()?.({ type: PipeRingEventType.RELEASED, pipeId }),
     };
   }
 
@@ -70,7 +70,7 @@ export class KernelPipeRings implements PipeRingHooks {
         channel.port1.close();
         resolve(data);
       };
-      emit({ type: "pipe-ring-request", pipeId, reply: channel.port2 }, [channel.port2]);
+      emit({ type: PipeRingEventType.REQUEST, pipeId, reply: channel.port2 }, [channel.port2]);
     });
   }
 }

@@ -1,3 +1,6 @@
+import type { WorkerPipeBroker } from "../../proc/worker-pipes.js";
+import type { PipeRingServer } from "../../vfs/worker/host-client.js";
+
 /**
  * The launched images that may still map each process directory. An image leaves once its
  * physical stop is proven. A stop that proves nothing, such as a memory group member's, leaves
@@ -45,6 +48,15 @@ export class MappedDirectories {
   }
 }
 
+/** The fs kernel maps a pipe no adopted root's directory can be charged for. */
+class UnchargedPipeMap extends Error {
+  constructor(pipeId: string, rootPid: number | undefined) {
+    const root = rootPid === undefined ? "no root" : `root ${rootPid}, which is no longer adopted`;
+    super(`The fs kernel mapped pipe ${pipeId} of ${root}, so no process directory counts it`);
+    this.name = "UnchargedPipeMap";
+  }
+}
+
 /**
  * The pipes the fs kernel maps, as mappers of their roots' directories. A mapped pipe's shared
  * state includes its root directory's wake word and the root's growable pipe registry, so a
@@ -56,10 +68,22 @@ export class KernelMappedPipes {
     { readonly directory: string; readonly token: object }
   >();
 
-  constructor(private readonly directories: MappedDirectories) {}
+  /** `directoryOf`: an adopted root's process directory id. */
+  constructor(
+    private readonly directories: MappedDirectories,
+    private readonly directoryOf: (rootPid: number) => string | undefined,
+  ) {}
 
-  mapped(pipeId: string, directory: string): void {
+  /**
+   * The kernel maps pipe `pipeId`, attached for root `rootPid`. Every pipe a process can install
+   * was attached for that process's root while the root was adopted, and a mapping needs a live
+   * process of it, so a pipe with no adopted root throws: its directory would be refunded while
+   * the kernel still maps it.
+   */
+  mapped(pipeId: string, rootPid: number | undefined): void {
     if (this.pipes.has(pipeId)) return;
+    const directory = rootPid === undefined ? undefined : this.directoryOf(rootPid);
+    if (directory === undefined) throw new UnchargedPipeMap(pipeId, rootPid);
     const token = {};
     this.pipes.set(pipeId, { directory, token });
     this.directories.mapped(directory, token);
@@ -72,4 +96,34 @@ export class KernelMappedPipes {
     this.pipes.delete(pipeId);
     this.directories.stopped(pipe.directory, pipe.token, true);
   }
+}
+
+/** The page's pipes, as the kernel's pipe-ring server reads them. */
+type ServedPipes = Pick<WorkerPipeBroker, "sharedHandle" | "rootOf">;
+
+/**
+ * Serve the page's pipes to the fs kernel, which counts as a mapper of each pipe's root
+ * directory in `ledger` until it lets the pipe go.
+ */
+export function kernelPipeServer(
+  pipes: ServedPipes,
+  ledger: KernelMappedPipes,
+  report: (error: unknown) => void,
+): PipeRingServer {
+  return {
+    map(pipeId) {
+      const handle = pipes.sharedHandle(pipeId);
+      if (!handle) return undefined;
+      // A map that cannot be charged is still served: refusing it would leak the ring reference
+      // the kernel maps the pipe to release.
+      try {
+        ledger.mapped(pipeId, pipes.rootOf(pipeId));
+      } catch (error) {
+        report(error);
+      }
+      return handle;
+    },
+    unmap: (pipeId) => ledger.unmapped(pipeId),
+    fault: report,
+  };
 }

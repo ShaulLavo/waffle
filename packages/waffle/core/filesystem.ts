@@ -414,6 +414,8 @@ export interface PipeRing {
   readonly pid: number;
   readonly slot: number;
   readonly incarnation: number;
+  /** The pipe's ring changes notify the installing process's directory wake word. */
+  readonly directoryWake: boolean;
 }
 
 /**
@@ -445,6 +447,11 @@ export interface AdoptedSlot {
   readonly append: boolean;
   /** The kernel serves the endpoint through a relay, never a direct mapping. */
   readonly relay: boolean;
+  /**
+   * A relayed pipe's ring notifies the process directory's wake word, which every lane of the
+   * process can wait on. Otherwise it notifies a word only the pipe's own mapping reaches.
+   */
+  readonly directoryWake: boolean;
 }
 
 /** Handle + kernel fd identity bound to one `DescriptorTable` entry. */

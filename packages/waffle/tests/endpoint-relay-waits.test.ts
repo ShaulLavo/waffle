@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { EAGAIN, EBADF, EINTR, ENOTCAPABLE, ENOTSUP } from "../core/control/errno.js";
-import { RIGHT_FD_READ } from "../core/rights.js";
+import { RIGHT_FD_READ, RIGHT_POLL_FD_READWRITE } from "../core/rights.js";
 import {
   RelayControl,
   RelayIo,
@@ -104,6 +104,28 @@ test(
       expect((await relay(RelayIo.READ, readSlot)).result).toBe(-EAGAIN);
       expect((await relay(RelayIo.READ, writeSlot)).result).toBe(-ENOTCAPABLE);
       expect((await relay(RelayIo.POLL, writeSlot)).error).toBe(0);
+    });
+  },
+  TEST_CAP_MS,
+);
+
+test(
+  "a relayed transfer is authorized by the slot it names, never a dup that holds the right",
+  async () => {
+    await withRelayLanes(async ({ a, b, pipe }) => {
+      const { read, write } = pipe();
+      expect(writeText(a, write, "x")).toBe(0);
+      const { fd: copy } = await b.run<{ fd: number }>(RelayLaneOp.DUP, read);
+      // Another lane takes the read right from the slot B named; B's dup keeps its own grant.
+      expect(a.call("fd_fdstat_set_rights", read, RIGHT_POLL_FD_READWRITE, 0n)).toBe(0);
+      expect(await b.run<RelayIoResult>(RelayLaneOp.STREAM_READ, read)).toEqual({
+        result: -ENOTCAPABLE,
+        text: "",
+      });
+      expect(await b.run<ReadResult>(RelayLaneOp.READ, copy, { count: 16 })).toEqual({
+        errno: 0,
+        text: "x",
+      });
     });
   },
   TEST_CAP_MS,

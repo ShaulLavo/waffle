@@ -52,9 +52,14 @@ interface RelayPipe {
   readonly controller: PipeController;
 }
 
-interface PipeRights {
+interface PipeOptions {
   readonly readBase?: bigint;
   readonly writeBase?: bigint;
+  /**
+   * The pipe's ring notifies a word of its own, as a pipe created under another root does, rather
+   * than the `wake` word the lanes wait on.
+   */
+  readonly ownWake?: boolean;
 }
 
 export interface RelayLanes {
@@ -62,18 +67,20 @@ export interface RelayLanes {
   readonly identity: VfsIdentity;
   readonly a: KernelLane;
   readonly b: RemoteLane;
-  /** Every pipe's ring wake word. */
+  /** The process directory wake word the lanes wait on, which every pipe not `ownWake` notifies. */
   readonly wake: Int32Array;
   /** Lane B's wait cells (`RelayControl`). */
   readonly control: Int32Array;
   /** Each request lane A published, by opcode. */
   readonly aRequests: number[];
+  /** Pipes the kernel asked the page for, in order. */
+  readonly mapped: string[];
   /** Pipes the kernel let go of, in order. */
   readonly unmapped: string[];
   /** Ring releases the kernel reported it could not make. */
   readonly faults: Error[];
   /** A pipe `lane` (A by default) installs. */
-  pipe(rights?: PipeRights, lane?: KernelLane): RelayPipe;
+  pipe(options?: PipeOptions, lane?: KernelLane): RelayPipe;
 }
 
 /** Start lane B in `worker` on `connection`, and run each operation in order. */
@@ -116,6 +123,7 @@ export async function withRelayLanes(run: (lanes: RelayLanes) => Promise<void>):
   const wake = new Int32Array(new SharedArrayBuffer(4));
   const control = new Int32Array(new SharedArrayBuffer(RELAY_CONTROL_BYTES));
   const aRequests: number[] = [];
+  const mapped: string[] = [];
   const unmapped: string[] = [];
   const faults: Error[] = [];
   let a: KernelLane | undefined;
@@ -125,7 +133,10 @@ export async function withRelayLanes(run: (lanes: RelayLanes) => Promise<void>):
     await sharedFs.ready();
     // The page serves the pipes it made to the kernel, as the process broker does.
     await sharedFs.servePipeRings({
-      map: (id) => controllers.get(id)?.sharedHandle(),
+      map: (id) => {
+        mapped.push(id);
+        return controllers.get(id)?.sharedHandle();
+      },
       unmap: (id) => unmapped.push(id),
       fault: (error) => faults.push(error),
     });
@@ -142,20 +153,36 @@ export async function withRelayLanes(run: (lanes: RelayLanes) => Promise<void>):
     });
     const b = await startRemoteLane(worker, sharedFs.connectSibling(identity), wake, control);
     const first = a;
-    const pipe = (rights: PipeRights = {}, lane = first): RelayPipe => {
-      const controller = new PipeController({ capacity: 64, wake });
+    const pipe = (options: PipeOptions = {}, lane = first): RelayPipe => {
+      const controller = new PipeController(
+        options.ownWake
+          ? { capacity: 64, wake: new Int32Array(new SharedArrayBuffer(4)) }
+          : { capacity: 64, wake, sharedDirectoryWake: true },
+      );
       controllers.set(controller.sharedHandle().id, controller);
       const [read, write] = lane.wasi.descriptors.addPipe(
         describeResource(controller.retain(PIPE_PID, "read")),
         describeResource(controller.retain(PIPE_PID, "write")),
         {
-          readBase: rights.readBase ?? PIPE_READ_RIGHTS,
-          writeBase: rights.writeBase ?? PIPE_WRITE_RIGHTS,
+          readBase: options.readBase ?? PIPE_READ_RIGHTS,
+          writeBase: options.writeBase ?? PIPE_WRITE_RIGHTS,
         },
       );
       return { read, write, controller };
     };
-    await run({ sharedFs, identity, a, b, wake, control, aRequests, unmapped, faults, pipe });
+    await run({
+      sharedFs,
+      identity,
+      a,
+      b,
+      wake,
+      control,
+      aRequests,
+      mapped,
+      unmapped,
+      faults,
+      pipe,
+    });
   } finally {
     worker?.terminate();
     a?.dispose();

@@ -45,6 +45,7 @@ import {
   type HostWatchNotification,
   type HostWriteFileResult,
   type InstalledSocketFd,
+  isPipeRingEvent,
   type KernelWorkerInitConfig,
   type KernelWorkerInitResult,
   type KernelWorkerNotification,
@@ -53,6 +54,8 @@ import {
   KernelRequestType,
   type KernelWorkerRequest,
   type KernelWorkerResponse,
+  type PipeRingEvent,
+  PipeRingEventType,
   type PosixBoundSocketPath,
   type PosixSocketKey,
   type ProcessContextRef,
@@ -432,19 +435,19 @@ export class VfsWorkerHostClient {
 
   /** The kernel's requests and reports about the pipe rings it holds. */
   private pipeRingEvent(data: PipeRingEvent): void {
-    if (data.type === "pipe-ring-request") {
+    if (data.type === PipeRingEventType.REQUEST) {
       this.answerPipeRing(data.pipeId, data.reply);
       return;
     }
     const server = this.pipeRingServer;
     if (!server) return;
-    if (data.type === "pipe-ring-released") isolate(() => server.unmap(data.pipeId));
+    if (data.type === PipeRingEventType.RELEASED) isolate(() => server.unmap(data.pipeId));
     else isolate(() => server.fault(new Error(data.message)));
   }
 
   /**
    * Answer the kernel's map of pipe `pipeId`. A pipe the page cannot map answers `undefined`, and a
-   * release that needed it comes back as a `pipe-ring-fault`.
+   * release that needed it comes back as a `PipeRingEventType.FAULT`.
    */
   private answerPipeRing(pipeId: string, reply: MessagePort): void {
     let handle: PipeSharedHandle | undefined;
@@ -1510,19 +1513,6 @@ export interface PipeRingServer {
   unmap(pipeId: string): void;
   /** The kernel could not release a ring reference it held, so the reference leaked. */
   fault(error: Error): void;
-}
-
-type PipeRingEvent = Extract<
-  KernelWorkerNotification,
-  { readonly type: "pipe-ring-request" | "pipe-ring-released" | "pipe-ring-fault" }
->;
-
-function isPipeRingEvent(data: KernelWorkerNotification): data is PipeRingEvent {
-  return (
-    data.type === "pipe-ring-request" ||
-    data.type === "pipe-ring-released" ||
-    data.type === "pipe-ring-fault"
-  );
 }
 
 /** Run a page callback whose throw must not interrupt the caller's cleanup. */

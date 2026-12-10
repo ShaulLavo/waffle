@@ -11,6 +11,11 @@ export const RelayLaneOp = {
   SLOT: "slot",
   /** One `ENDPOINT_IO` on `slot`, straight through the relay client. */
   RELAY: "relay",
+  /**
+   * One nonblocking read of `fd`'s stream, past the WASI layer's own right check, as a transfer
+   * that passed that check before another lane narrowed the slot does.
+   */
+  STREAM_READ: "stream-read",
   SPAWN: "spawn",
   EXEC: "exec",
 } as const;
@@ -67,5 +72,6 @@ export function relayLanePreview1(): WebAssembly.Module {
     { name: "fd_read", parameters: ["i32", "i32", "i32", "i32"] },
     { name: "fd_write", parameters: ["i32", "i32", "i32", "i32"] },
     { name: "fd_close", parameters: ["i32"] },
+    { name: "fd_fdstat_set_rights", parameters: ["i32", "i64", "i64"] },
   ]);
 }

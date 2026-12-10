@@ -83,6 +83,14 @@ function relayIo(request: RelayLaneRequest): RelayIoResult {
   return { result, text: text.decode(buffer.subarray(0, Math.max(result, 0))) };
 }
 
+/** A nonblocking read straight from `fd`'s stream, after the table refreshed its binding. */
+function streamRead(target: KernelLane, fd: number): RelayIoResult {
+  const stream = target.wasi.descriptors.get(fd)!.resource as Stream;
+  const buffer = new Uint8Array(RELAY_BYTES);
+  const result = stream.tryRead!([buffer]);
+  return { result, text: text.decode(buffer.subarray(0, Math.max(result, 0))) };
+}
+
 function processClient(target: KernelLane, posted: WorkerProcessMessage[]): WorkerProcessClient {
   return new WorkerProcessClient({
     transport: createWorkerProcessTransport({ pid: PID, job: 1, cwd: "/" }),
@@ -137,6 +145,8 @@ function run(target: KernelLane, request: RelayLaneRequest): unknown {
       return slotOf(target, request.fd);
     case RelayLaneOp.RELAY:
       return relayIo(request);
+    case RelayLaneOp.STREAM_READ:
+      return streamRead(target, request.fd);
     case RelayLaneOp.SPAWN:
       return attempt(target, false);
     case RelayLaneOp.EXEC:
@@ -149,7 +159,7 @@ async function start(data: Start): Promise<void> {
     sibling: true,
   });
   // The raw relay requests some tests make go straight through a client of their own.
-  relay = endpointRelayClient(lane.fs.client);
+  relay = endpointRelayClient(lane.fs.client, lane.fs.descriptorControl);
   const control = new Int32Array(data.control);
   await lane.fs.installRelayedPipes(lane.wasi.descriptors, {
     wake: new Int32Array(data.wake),

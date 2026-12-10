@@ -65,7 +65,13 @@ pipe, terminal or host stream fails `ENOTSUP`. What remains:
 - No launcher calls `installRelayedPipes` yet, since every process still runs one lane. The thread
   launch calls it on each sibling lane's descriptor table, with the process directory's wake word
   and the guest's own stop check and signal probe, so a relayed wait parks and interrupts as a
-  local one does.
+  local one does. A relayed end of a pipe from another root rechecks every 10 ms, since its ring
+  notifies a word the lane cannot map.
+- A lane releases a ring reference itself after it claims the `RELEASE_HERE` reply of its close.
+  A thread Worker terminated between that claim and the release leaks the reference until its pid
+  is revoked, which for a threaded exec is the successor's lifetime. The thread launch's teardown
+  must account for it, for example by terminating a thread only while it is outside a lane
+  request and its reply handling.
 - A relayed end shares no fdflags with the holder, so `O_NONBLOCK` set in one lane does not apply
   in another.
 

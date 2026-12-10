@@ -92,6 +92,7 @@ import {
 } from "./process-broker/native-consumers.js";
 import { ProcessControllers } from "./process-broker/process-controllers.js";
 import { AdapterLaunches } from "./process-broker/adapter-launches.js";
+import { kernelPipeServer } from "./process-broker/mapped-directories.js";
 import type {
   BrowserProcessBrokerOptions,
   MemoryGroupLaunch,
@@ -235,18 +236,6 @@ export class BrowserProcessBroker {
       },
       onReleaseTtyTransfer: (transferId) => this.owners.releaseTtyTransfer(transferId),
     });
-    // Before any process lane attaches: every pipe end a process installs hands its ring over.
-    options.filesystem
-      .servePipeRings({
-        map: (id) => {
-          const handle = this.pipes.sharedHandle(id);
-          if (handle) this.images.kernelMappedPipe(id, this.pipes.rootOf(id));
-          return handle;
-        },
-        unmap: (id) => this.images.kernelUnmappedPipe(id),
-        fault: (error) => this.report(error),
-      })
-      .catch((error: unknown) => this.report(error));
     void this.retirementGate.promise.catch(() => {});
     this.hostIdentity = snapshotHostIdentity(options.hostIdentity);
     this.descriptors = new DescriptorTransport(options, this.pipes, this.terminalOutputs);
@@ -437,6 +426,12 @@ export class BrowserProcessBroker {
           this.accesses.revoke(pid, directory, generation),
       },
     );
+    // Before any process lane attaches: every pipe end a process installs hands its ring over.
+    options.filesystem
+      .servePipeRings(
+        kernelPipeServer(this.pipes, this.images.kernelPipes, (error) => this.report(error)),
+      )
+      .catch((error: unknown) => this.report(error));
     this.controllers = new ProcessControllers(
       options,
       {
