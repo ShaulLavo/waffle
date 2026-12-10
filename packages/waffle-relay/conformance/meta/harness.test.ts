@@ -181,6 +181,17 @@ for (const [name, rows, reason] of [
     expect(left).toEqual([]);
   }, 150_000);
 
+test("a row past its hang cap names the harness wait it was blocked on", () => {
+  const { status, all, left, output } = control("named-wait");
+  expect(status).toBe(1);
+  expect(outcomes(all)).toEqual([["control.named-wait", "fail"]]);
+  const reason =
+    /row control\.named-wait hit its 500 ms hang cap; waiting on target\.waitAccepted \(\d+ ms\)/;
+  expect(output).toMatch(new RegExp(`FATAL ${reason.source}`));
+  expect(all[0]!.fatal).toMatch(reason);
+  expect(left).toEqual([]);
+}, 150_000);
+
 test("a .env image setting never interferes with the stubbed live-relay control", () => {
   const dotenvDir = mkdtempSync(join(scratchRoot(), "relay-harness-dotenv-"));
   try {

@@ -4,7 +4,7 @@ import { randomBytes } from "node:crypto";
 import { connect, type Socket } from "node:net";
 import { WebSocket } from "ws";
 import type { RunningServer } from "../launcher.ts";
-import { refuseLate, Tracked, type Owner } from "./ownership.ts";
+import { refuseLate, Tracked, waitFor, type Owner } from "./ownership.ts";
 import { mint } from "./token.ts";
 
 export interface OpenOptions {
@@ -80,7 +80,7 @@ export function open(
   );
   ws.on("error", () => {});
   const ms = options.ms ?? 15_000;
-  return new Promise<OpenResult>((resolve) => {
+  const reply = new Promise<OpenResult>((resolve) => {
     let settled = false;
     const done = (result: OpenResult) => {
       if (settled) return;
@@ -140,6 +140,7 @@ export function open(
     };
     ws.on("message", onMessage);
   });
+  return waitFor("open", () => reply);
 }
 
 /** One open stream with explicit receive accounting. */
@@ -244,19 +245,24 @@ export class WireStream {
     this.waiters.clear();
   }
   /** Waits for a condition re-checked on every frame and close, with a hang cap. */
-  async until(predicate: () => boolean, ms = 10_000, label = "stream condition"): Promise<void> {
-    const end = performance.now() + ms;
-    while (!predicate()) {
-      const remaining = end - performance.now();
-      if (remaining <= 0) throw new Error(`${label} not reached in ${ms} ms`);
-      await Promise.race([
-        new Promise<void>((resolve) => this.waiters.add(resolve)),
-        Bun.sleep(Math.min(remaining, 50)),
-      ]);
-    }
+  until(predicate: () => boolean, ms = 10_000, label = "stream condition"): Promise<void> {
+    return waitFor(`stream.until: ${label}`, async () => {
+      const end = performance.now() + ms;
+      while (!predicate()) {
+        const remaining = end - performance.now();
+        if (remaining <= 0) throw new Error(`${label} not reached in ${ms} ms`);
+        await Promise.race([
+          new Promise<void>((resolve) => this.waiters.add(resolve)),
+          Bun.sleep(Math.min(remaining, 50)),
+        ]);
+      }
+    });
   }
   /** Sends bytes as DATA frames of at most 64 KiB, waiting for credit. */
-  async write(bytes: Uint8Array, ms = 30_000): Promise<void> {
+  write(bytes: Uint8Array, ms = 30_000): Promise<void> {
+    return waitFor("stream.write", () => this.send(bytes, ms));
+  }
+  private async send(bytes: Uint8Array, ms: number): Promise<void> {
     for (let at = 0; at < bytes.length;) {
       if (!this.isOpen) throw new Error("carrier closed during write");
       if (this.sendCredit === 0) {
@@ -291,7 +297,9 @@ export class WireStream {
       this.ws.on("pong", onPong);
     });
     this.ws.ping(token);
-    const pong = await Promise.race([answered, Bun.sleep(ms).then(() => false)]);
+    const pong = await waitFor("stream.barrier", () =>
+      Promise.race([answered, Bun.sleep(ms).then(() => false)]),
+    );
     if (!pong) throw new Error(`no pong within ${ms} ms`);
   }
   /** Sends a raw binary or text message (protocol violation rows). */
@@ -303,7 +311,9 @@ export class WireStream {
   }
   /** Resolves with the close, or fails after `ms`. */
   async close(ms = 10_000): Promise<CloseResult> {
-    const result = await Promise.race([this.closed, Bun.sleep(ms).then(() => undefined)]);
+    const result = await waitFor("stream.close", () =>
+      Promise.race([this.closed, Bun.sleep(ms).then(() => undefined)]),
+    );
     if (!result) throw new Error(`stream did not close within ${ms} ms`);
     return result;
   }
