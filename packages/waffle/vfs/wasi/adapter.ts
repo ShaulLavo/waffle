@@ -474,6 +474,7 @@ export class VfsWasiFileSystem implements FileSystem {
       append: intent?.append === true,
       sync: intent?.sync === true,
       nonblock: intent?.nonblock === true,
+      truncate: !directory && intent?.truncate === true,
       grant,
     });
     return this.registerOpen(fd, rec.nodeKind, 1, undefined, description);
@@ -843,13 +844,9 @@ export class VfsWasiFileSystem implements FileSystem {
     if (!rec) return -8;
     const fd = rec.kind === "open" ? rec.fd : this.requireOpenFd(handle);
     if (fd === null) return -this.unopenedErrno(handle);
-    // Bypass the file content cache for sequential reads so the kernel OFD cursor advances.
-    if (
-      offset !== undefined &&
-      rec.kind === "open" &&
-      rec.nodeKind === NodeKinds.FILE &&
-      rec.cachedStat
-    ) {
+    // Bypass the file content cache for sequential reads so the kernel OFD cursor advances. Only a
+    // regular file's bytes are cached: a device such as /dev/zero answers every read itself.
+    if (offset !== undefined && rec.kind === "open" && rec.cachedStat?.kind === NodeKinds.FILE) {
       const cached = this.tryCachedPositionedRead(rec, fd, chunks, offset);
       if (cached !== undefined) return cached;
     }
@@ -1137,7 +1134,6 @@ export class VfsWasiFileSystem implements FileSystem {
       encodeIntentOpenFlags(intent?.access ?? OpenAccess.READWRITE, intent) |
       OpenFlagBit.CREATE |
       (exclusive ? OpenFlagBit.EXCLUSIVE : 0) |
-      (intent?.truncate ? OpenFlagBit.TRUNCATE : 0) |
       (intent?.follow === false ? OpenFlagBit.NOFOLLOW : 0) |
       (loc.rooted ? OpenFlagBit.ROOTED : 0);
     const grant = this.grantWire(intent?.grant);
@@ -1465,6 +1461,7 @@ export class VfsWasiFileSystem implements FileSystem {
       append: intent?.append === true,
       sync: intent?.sync === true,
       nonblock: intent?.nonblock === true,
+      truncate: intent?.truncate === true,
       grant,
     };
     try {

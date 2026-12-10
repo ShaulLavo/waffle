@@ -1090,12 +1090,10 @@ function createFile(
   follow: boolean,
   mode: number | undefined,
 ): FileHandle | { error: number } {
-  const truncate = (oflags & O_TRUNC) !== 0;
-  const retained = retainIntent(grant.base, fdflags, truncate);
+  const retained = retainIntent(grant.base, fdflags, (oflags & O_TRUNC) !== 0);
   const intent = {
     ...retained,
     access: retained?.access ?? OpenAccess.READWRITE,
-    truncate,
     follow,
     grant,
   };
