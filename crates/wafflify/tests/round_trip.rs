@@ -318,10 +318,10 @@ fn rewind_checks_the_arena_and_the_mode() {
         &three_frames(B_INSTRUMENTED, STATIC_ARENA, vec![(0, I32)]),
         Levers::default(),
     );
-    let module = Module::new(&engine, &built.instrumented).expect("module");
-    let mut store = Store::new(&engine, oracle::Host::default());
+    let module = Module::new(&engine.transformed, &built.instrumented).expect("module");
+    let mut store = Store::new(&engine.transformed, oracle::Host::default());
     store.set_fuel(oracle::FUEL).expect("fuel");
-    let instance = oracle::linker(&engine)
+    let instance = oracle::linker(&engine.transformed)
         .instantiate(&mut store, &module)
         .expect("instance");
     let abi_global = instance
@@ -792,6 +792,187 @@ fn a_call_left_on_the_import_is_flagged() {
     let mismatch = compare(&engine, &built.plain, &built.instrumented, &expected)
         .expect_err("a host answer must not count as a capture");
     assert_eq!(mismatch.reason, Reason::HostSuspend { calls: 1 });
+}
+
+/// Recursion that runs the native stack out: `$rec`, and the same under a name the pass's own
+/// functions use.
+const RECURSE: &str = r#"
+    (func $rec call $rec)
+    (func $__wafflify_zz_recurse call $__wafflify_zz_recurse)"#;
+
+/// Spins until the run is out of fuel.
+const SPIN: &str = "loop $spin br $spin end";
+
+/// `$da` whose plain form logs 7 after the fork and then spins out of fuel. The instrumented
+/// form runs `after` after the fork.
+fn logs_seven_then_spins(after: &str) -> Program {
+    let logged = format!("i32.const 7 call $log {SPIN}");
+    let mut program = da(1, "", &logged, after, abi::STATIC_ARENA_BYTES);
+    program.plain += RECURSE;
+    program.instrumented += RECURSE;
+    program
+}
+
+fn compare_program(program: &Program) -> Result<Comparison, oracle::Mismatch> {
+    let engine = engine();
+    let built = build(program, Levers::default());
+    let expected = reference(&engine, &built.plain);
+    compare(&engine, &built.plain, &built.instrumented, &expected)
+}
+
+/// Transformed runs get more native stack than the reference, so a faithful one doesn't
+/// overflow where the reference didn't.
+#[test]
+fn a_faithful_run_does_not_overflow_first() {
+    let logged = format!("i32.const 7 call $log {SPIN}");
+    let comparison = compare_program(&logs_seven_then_spins(&logged));
+    assert_eq!(comparison.ok(), Some(Comparison::Prefix));
+}
+
+/// The reference ran out of fuel, so an overflow right after the fork is the pass's.
+#[test]
+fn an_overflow_after_the_fork_is_flagged() {
+    let mismatch = compare_program(&logs_seven_then_spins("call $rec"))
+        .expect_err("an overflow right after the fork must not match");
+    assert_eq!(mismatch.reason, Reason::Prefix);
+}
+
+/// An overflow before the run ever captures is flagged too.
+#[test]
+fn an_overflow_before_the_capture_is_flagged() {
+    let logged = format!("i32.const 7 call $log {SPIN}");
+    let mut early = logs_seven_then_spins(&logged);
+    early.instrumented = early
+        .instrumented
+        .replace("call $__wafflify_leaf", "call $rec call $__wafflify_leaf");
+    let mismatch =
+        compare_program(&early).expect_err("an overflow before the capture must not match");
+    assert_eq!(
+        mismatch.reason,
+        Reason::Forks {
+            expected: 1,
+            actual: 0
+        }
+    );
+}
+
+/// An overflow whose innermost frame is named like the pass's code is the pass's.
+#[test]
+fn an_overflow_in_pass_code_is_flagged() {
+    let mismatch = compare_program(&logs_seven_then_spins("call $__wafflify_zz_recurse"))
+        .expect_err("an overflow in pass code must not match");
+    assert_eq!(mismatch.reason, Reason::GeneratedTrap);
+}
+
+/// An overflow while the mode is still REWIND is the pass's.
+#[test]
+fn an_overflow_mid_rewind_is_flagged() {
+    let logged = format!("i32.const 7 call $log {SPIN}");
+    let mut rewinding = logs_seven_then_spins(&logged);
+    rewinding.instrumented = rewinding.instrumented.replace(
+        "i32.const 4 call $__wafflify_restore_0",
+        "call $rec i32.const 4 call $__wafflify_restore_0",
+    );
+    let mismatch = compare_program(&rewinding).expect_err("an overflow mid-rewind must not match");
+    assert_eq!(
+        mismatch.reason,
+        Reason::Unfinished {
+            mode: Mode::Rewind.value()
+        }
+    );
+}
+
+/// `$deep` logs `$n` and recurses forever. `$hops` does the same through eight more frames per
+/// level, so it overflows first even with the transformed run's larger stack.
+const DEEP_LOGS: &str = r#"
+    (func $deep (param $n i32)
+      (call $log (local.get $n))
+      (call $deep (i32.add (local.get $n) (i32.const 1))))
+    (func $hops (param $n i32) (param $step i32)
+      (call $log (i32.add (local.get $n) (local.get $step)))
+      (call $hop1 (local.get $n) (local.get $step)))
+    (func $hop1 (param i32 i32) (call $hop2 (local.get 0) (local.get 1)))
+    (func $hop2 (param i32 i32) (call $hop3 (local.get 0) (local.get 1)))
+    (func $hop3 (param i32 i32) (call $hop4 (local.get 0) (local.get 1)))
+    (func $hop4 (param i32 i32) (call $hop5 (local.get 0) (local.get 1)))
+    (func $hop5 (param i32 i32) (call $hop6 (local.get 0) (local.get 1)))
+    (func $hop6 (param i32 i32) (call $hop7 (local.get 0) (local.get 1)))
+    (func $hop7 (param i32 i32) (call $hop8 (local.get 0) (local.get 1)))
+    (func $hop8 (param i32 i32)
+      (call $hops (i32.add (local.get 0) (i32.const 1)) (local.get 1)))"#;
+
+/// When both runs overflow, the transformed run's logs and captures must be the reference's, as
+/// far as the transformed run got.
+#[test]
+fn an_overflow_matches_a_reference_overflow_as_far_as_it_got() {
+    let deep = |after: &str| {
+        let mut program = da(
+            1,
+            "",
+            "i32.const 0 call $deep",
+            after,
+            abi::STATIC_ARENA_BYTES,
+        );
+        program.plain += DEEP_LOGS;
+        program.instrumented += DEEP_LOGS;
+        program
+    };
+    let engine = engine();
+    let built = build(
+        &deep("i32.const 0 i32.const 0 call $hops"),
+        Levers::default(),
+    );
+    let expected = reference(&engine, &built.plain);
+    assert!(
+        matches!(expected.end, End::StackOverflow { .. }),
+        "{:?}",
+        expected.end
+    );
+    let comparison = compare(&engine, &built.plain, &built.instrumented, &expected);
+    assert_eq!(comparison.ok(), Some(Comparison::Prefix));
+
+    let built = build(
+        &deep("i32.const 0 i32.const 1 call $hops"),
+        Levers::default(),
+    );
+    let mismatch = compare(&engine, &built.plain, &built.instrumented, &expected)
+        .expect_err("a different value before the overflow must not match");
+    assert_eq!(mismatch.reason, Reason::Prefix);
+}
+
+/// A reference that forks once and spins without logging still needs its capture.
+#[test]
+fn a_reference_that_logged_nothing_needs_its_captures() {
+    let mut program = da(1, "", SPIN, SPIN, abi::STATIC_ARENA_BYTES);
+    program.instrumented = program
+        .instrumented
+        .replace("call $__wafflify_leaf", "drop drop i32.const 1")
+        .replace(SPIN, "");
+    let mismatch = compare_program(&program).expect_err("a run that never captures must not match");
+    assert_eq!(
+        mismatch.reason,
+        Reason::Forks {
+            expected: 1,
+            actual: 0
+        }
+    );
+}
+
+/// The plain program logs the memory size, logs again while memory has its two pages, then
+/// spins. With the chunk's page mirrored, the reference logs once, and the transformed run is
+/// stopped and compared there.
+#[test]
+fn a_prefix_is_held_to_the_mirrored_reference() {
+    let after = format!(
+        "memory.size call $log
+      memory.size i32.const 2 i32.eq if i32.const 2 call $log end {SPIN}"
+    );
+    let engine = engine();
+    let built = build(&da(1, "", &after, &after, 64), Levers::default());
+    let expected = reference(&engine, &built.plain);
+    assert_eq!(expected.logs, ["i32 2", "i32 2"]);
+    let comparison = compare(&engine, &built.plain, &built.instrumented, &expected);
+    assert_eq!(comparison.ok(), Some(Comparison::Prefix));
 }
 
 /// A frame that captures again each time it resumes never finishes. The reference called

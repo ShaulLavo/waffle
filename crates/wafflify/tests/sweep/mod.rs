@@ -16,10 +16,12 @@
 //!   logs a seeded numeric local of the function (`$log64`, as its bits). Reading the local
 //!   keeps it live across the site, so a value the pass fails to carry through the fork shows
 //!   up in the log;
-//! - exports the first exported function as `_start`, and drops table exports and the start
-//!   section;
-//! - names every generated function `f<index>` in a name section, so the oracle can tell which
-//!   function trapped.
+//! - adds `entry`, exported as `_start`: it calls `suspend` over the case's arena, then the
+//!   first exported function (the root) with its own arguments. A stand-in pass can capture
+//!   there for real, with no generated frame under it. The harness drops table exports and the
+//!   start section;
+//! - names every generated function `f<index>`, and `entry`, in a name section, so the oracle
+//!   can tell which function trapped.
 //!
 //! wasm-smith may still emit an empty import section; the harness drops it. A module it can't
 //! use is counted as skipped, by reason.
@@ -32,6 +34,8 @@
 //! `WAFFLIFY_FUZZ_CASES` and `WAFFLIFY_FUZZ_SEED` widen a local run.
 
 #![allow(dead_code)]
+
+pub mod fork_at_entry;
 
 use crate::oracle::{Comparison, MEMORY_EXPORT, Mismatch, Suspends, compare_with, reference};
 use arbitrary::Unstructured;
@@ -50,8 +54,12 @@ const DEFAULT_SEED: u64 = 0x5eed_f00d;
 const CASE_BYTES: usize = 4096;
 /// The arena sits at address 0 of the module's memory.
 pub const ARENA: i32 = 0;
-/// Arena sizes: the static arena, and one so small that every capture grows.
-const ARENA_LENGTHS: [i32; 2] = [abi::STATIC_ARENA_BYTES as i32, 64];
+/// Arena sizes: the static arena, and the smallest the leaf accepts, whose first chunk holds
+/// only a record's trailer, so every capture of more than one record grows a chunk.
+const ARENA_LENGTHS: [i32; 2] = [
+    abi::STATIC_ARENA_BYTES as i32,
+    runtime::MIN_ARENA_BYTES as i32,
+];
 /// Generated loads and stores reach `[PROGRAM_BASE, 2 * PROGRAM_BASE + OFFSET_SPAN + 16)`,
 /// above the largest arena.
 const PROGRAM_BASE: i32 = abi::STATIC_ARENA_BYTES as i32;
@@ -65,6 +73,8 @@ const MEMORY_PAGES: u64 = 3;
 const GROW_REFUSED: i32 = -1;
 /// The harness's imports, before every generated function.
 pub const SUSPEND: u32 = 0;
+/// The name of the harness's `entry` function.
+pub const ENTRY: &str = "entry";
 pub const LOG: u32 = 1;
 pub const LOG64: u32 = 2;
 const IMPORTS: u32 = 3;
@@ -132,6 +142,8 @@ pub struct Tally {
     /// Compared cases with at least one capture, and the captures they took.
     pub forked: u64,
     pub forks: u64,
+    /// Cases whose captures grew arena chunks, so the reference ran again to mirror them.
+    pub mirrored: u64,
     pub rejected: u64,
     /// wasm-smith produced nothing usable, by reason.
     pub skipped: u64,
@@ -185,14 +197,21 @@ pub fn run(pass: &impl Pass, sweep: Sweep) -> Tally {
         let local_logs = expected.logs.iter().filter(|log| log.starts_with("i64 "));
         tally.local_logs += local_logs.count() as u64;
         tally.wrote_memory += u64::from(expected.wrote_memory());
-        match compare_with(&engine, &wasm, &output, &expected, pass.suspends()) {
-            Ok(Comparison::Matched { forks }) => {
+        let compared = match compare_with(&engine, &wasm, &output, &expected, pass.suspends()) {
+            Ok(compared) => compared,
+            Err(mismatch) => {
+                tally.mismatches.push((case, mismatch));
+                continue;
+            }
+        };
+        tally.mirrored += u64::from(compared.mirrored);
+        match compared.comparison {
+            Comparison::Matched { forks } => {
                 tally.compared += 1;
                 tally.forked += u64::from(forks > 0);
                 tally.forks += u64::from(forks);
             }
-            Ok(Comparison::Prefix) => tally.prefix += 1,
-            Err(mismatch) => tally.mismatches.push((case, mismatch)),
+            Comparison::Prefix => tally.prefix += 1,
         }
     }
     tally
@@ -518,7 +537,8 @@ struct Survey {
     params: Vec<Vec<wasmparser::ValType>>,
     /// Each defined function's type index.
     functions: Vec<u32>,
-    root: String,
+    /// The first exported function: its export name and its index.
+    root: (String, u32),
     /// Whether the module generated a memory, and so code that may use it.
     with_memory: bool,
 }
@@ -541,11 +561,11 @@ fn function_params(
     Ok(params)
 }
 
-fn first_function_export(reader: wasmparser::ExportSectionReader<'_>) -> Option<String> {
+fn first_function_export(reader: wasmparser::ExportSectionReader<'_>) -> Option<(String, u32)> {
     let mut exports = reader.into_iter().filter_map(Result::ok);
     exports
         .find(|export| export.kind == ExternalKind::Func)
-        .map(|export| String::from(export.name))
+        .map(|export| (String::from(export.name), export.index))
 }
 
 fn survey(bytes: &[u8]) -> Result<Survey, Skip> {
@@ -631,6 +651,7 @@ fn prepare(bytes: &[u8], shift: &mut Shift) -> Result<Prepared, Skip> {
                 shift
                     .parse_function_section(&mut section, reader)
                     .map_err(|_| Skip::Reencode)?;
+                section.function(survey.functions[survey.root.1 as usize]);
                 out.section(&section);
             }
             Payload::TableSection(reader) => {
@@ -655,7 +676,8 @@ fn prepare(bytes: &[u8], shift: &mut Shift) -> Result<Prepared, Skip> {
                 out.section(&section);
             }
             Payload::ExportSection(reader) => {
-                out.section(&exports(reader, &survey.root, shift).ok_or(Skip::Reencode)?);
+                let entry = IMPORTS + survey.functions.len() as u32;
+                out.section(&exports(reader, entry, shift).ok_or(Skip::Reencode)?);
             }
             Payload::ElementSection(reader) => {
                 let mut section = ElementSection::new();
@@ -670,6 +692,9 @@ fn prepare(bytes: &[u8], shift: &mut Shift) -> Result<Prepared, Skip> {
                 code.function(&shift.body(body, &survey.params[ty])?);
             }
             Payload::End(_) => {
+                let root = survey.root.1;
+                let params = survey.params[survey.functions[root as usize] as usize].len();
+                code.function(&entry(params as u32, root + IMPORTS, shift.arena_length));
                 out.section(&code);
                 out.section(&names(defined as u32));
             }
@@ -684,43 +709,56 @@ fn prepare(bytes: &[u8], shift: &mut Shift) -> Result<Prepared, Skip> {
     })
 }
 
-/// Names each of `defined` generated functions `f<index>`, by its index before the shift.
+/// `entry`: forks over the case's arena, then calls the root with its own `params` arguments.
+fn entry(params: u32, root: u32, arena_length: i32) -> wasm_encoder::Function {
+    let mut function = wasm_encoder::Function::new([]);
+    function.instruction(&Instruction::I32Const(ARENA));
+    function.instruction(&Instruction::I32Const(arena_length));
+    function.instruction(&Instruction::Call(SUSPEND));
+    function.instruction(&Instruction::Drop);
+    for param in 0..params {
+        function.instruction(&Instruction::LocalGet(param));
+    }
+    function.instruction(&Instruction::Call(root));
+    function.instruction(&Instruction::End);
+    function
+}
+
+/// Names each of `defined` generated functions `f<index>`, by its index before the shift, and
+/// `entry` after them.
 fn names(defined: u32) -> NameSection {
     let mut map = NameMap::new();
     for function in 0..defined {
         map.append(function + IMPORTS, &format!("f{function}"));
     }
+    map.append(defined + IMPORTS, ENTRY);
     let mut section = NameSection::new();
     section.functions(&map);
     section
 }
 
-/// The generated exports, `root` renamed to `_start`, tables dropped (an exported table is
-/// rejected), and the memory. A generated export that would collide with `_start` or `memory`
-/// is dropped.
+/// The generated exports with tables dropped (an exported table is rejected), `entry` as
+/// `_start`, and the memory. A generated export that would collide with `_start` or `memory` is
+/// dropped.
 fn exports(
     reader: wasmparser::ExportSectionReader<'_>,
-    root: &str,
+    entry: u32,
     shift: &mut Shift,
 ) -> Option<ExportSection> {
     let mut section = ExportSection::new();
     for export in reader {
         let export = export.ok()?;
         let reserved = [abi::ROOT_EXPORT, MEMORY_EXPORT].contains(&export.name);
-        if export.kind == ExternalKind::Table || (reserved && export.name != root) {
+        if export.kind == ExternalKind::Table || reserved {
             continue;
         }
-        let name = if export.name == root {
-            abi::ROOT_EXPORT
-        } else {
-            export.name
-        };
         let index = match export.kind {
             ExternalKind::Func => shift.function_index(export.index).ok()?,
             _ => export.index,
         };
-        section.export(name, shift.export_kind(export.kind).ok()?, index);
+        section.export(export.name, shift.export_kind(export.kind).ok()?, index);
     }
+    section.export(abi::ROOT_EXPORT, ExportKind::Func, entry);
     section.export(MEMORY_EXPORT, ExportKind::Memory, 0);
     Some(section)
 }
