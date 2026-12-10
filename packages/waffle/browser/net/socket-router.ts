@@ -2,6 +2,7 @@ import { EAGAIN, ECANCELED, EINVAL } from "../../core/control/errno.js";
 import type { ProcessContextRef } from "../../vfs/worker/protocol.js";
 import {
   NET_LANE_HEADER_BYTES,
+  NET_LANE_HEADER_WORDS,
   NET_LANE_PAYLOAD_BYTES,
   NET_WORD_ARG0,
   NET_WORD_ARG1,
@@ -15,6 +16,7 @@ import {
   closeSocketLaneViews,
   wakeSocketWord,
   type SocketLaneMessage,
+  netWordByteOffset,
 } from "./socket-lane-layout.js";
 import {
   PAGE_PIN_SLOT_COUNT,
@@ -170,7 +172,7 @@ export class KernelSocketRouter {
       context: options.context,
       egress: options.egress,
     };
-    const lanePark = new Int32Array(options.lane, NET_WORD_PARK * 4, 1);
+    const lanePark = new Int32Array(options.lane, netWordByteOffset(NET_WORD_PARK), 1);
     const lane: AttachedLane = {
       laneId,
       ownerToken,
@@ -178,10 +180,10 @@ export class KernelSocketRouter {
       pinIndex,
       slotTable: new Int32Array(options.slotTable),
       port: options.port,
-      words: new Int32Array(options.lane, 0, NET_LANE_HEADER_BYTES / 4),
+      words: new Int32Array(options.lane, 0, NET_LANE_HEADER_WORDS),
       lanePark,
       park: options.park ? new Int32Array(options.park, 0, 1) : lanePark,
-      pollNotify: new Int32Array(options.lane, NET_WORD_POLL_NOTIFY * 4, 1),
+      pollNotify: new Int32Array(options.lane, netWordByteOffset(NET_WORD_POLL_NOTIFY), 1),
       payload: new Uint8Array(options.lane, NET_LANE_HEADER_BYTES, NET_LANE_PAYLOAD_BYTES),
       parentContext,
       activeContext: parentContext,

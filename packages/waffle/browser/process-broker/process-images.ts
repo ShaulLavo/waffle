@@ -1022,7 +1022,8 @@ export class ProcessImages {
       child.generation,
       [
         parkAttachment(park, (view) => this.owners.signals.registerPark(context.pid, view)),
-        waitAttachment(park.sab, () => undefined, report),
+        // The image's shared memory, which a revocation's waker notifies: its group's today.
+        waitAttachment(park.sab, () => child.group?.group.buffer(), report),
         socketAttachment(this.socketLanes, () => {
           child.socketLane = this.socketLanes.prepare(options, transport, filesystem);
           return child.socketLane;

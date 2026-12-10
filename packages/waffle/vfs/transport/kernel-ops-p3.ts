@@ -49,6 +49,14 @@ function openRightsFor(access: OpenOptions["access"]): bigint {
   return openRightsForAccess(access, true);
 }
 
+/** Refuse a reopen whose access the source descriptor's rights do not cover. */
+function requireEmptyPathRights(sourceRights: bigint, options: OpenOptions): void {
+  const required = requiredEmptyPathRights(options);
+  if ((sourceRights & required) !== required) {
+    throw new VfsErrnoError(Errno.EACCES, "Source descriptor lacks required right for reopen");
+  }
+}
+
 function requiredEmptyPathRights(options: OpenOptions): bigint {
   let required = FD_RIGHT_STAT;
   if (options.access === OpenAccess.READ || options.access === OpenAccess.READWRITE)
@@ -296,6 +304,7 @@ async function handleOpenAtCwd(host: Phase2DispatchHost, call: OpenAtCall): Prom
 async function openAtTargetFile(
   host: Phase2DispatchHost,
   dirOfd: CanonicalOfd,
+  dirRights: bigint,
   req: Phase2OpRequest,
   options: OpenOptions,
   emptyPath: boolean,
@@ -307,7 +316,11 @@ async function openAtTargetFile(
     if (req.payload.byteLength !== 0) {
       throw new VfsErrnoError(Errno.EINVAL, "O_EMPTY_PATH requires an empty path");
     }
-    return reopenOpenFile(host.engine, dirFile, options, req.caller);
+    // The source descriptor bounds the reopen's access, after the inode and mount have had their
+    // say, so a read-only mount answers EROFS and the inode's mode EACCES, as on Linux.
+    return reopenOpenFile(host.engine, dirFile, options, req.caller, () =>
+      requireEmptyPathRights(dirRights, options),
+    );
   }
   return openAtDir(
     host.engine,
@@ -338,12 +351,6 @@ async function handleOpenAtVfsDir(
   const { ofd: dirOfd, rights: dirRights, emptyPath } = directory;
   if (dirOfd.resource.kind !== OfdResourceKind.VFS) return;
   const options = decodeOpenAtOptions(req.flags, Number(req.arg1));
-  if (emptyPath) {
-    const required = requiredEmptyPathRights(options);
-    if ((dirRights & required) !== required) {
-      throw new VfsErrnoError(Errno.EACCES, "Source descriptor lacks required right for reopen");
-    }
-  }
   const cloexec = (req.flags & OpenFlagBit.CLOEXEC) !== 0;
   const slot = reserveOpenSlot(proc, req);
   dirOfd.pinIo();
@@ -356,7 +363,7 @@ async function handleOpenAtVfsDir(
   let openedOfd: CanonicalOfd | undefined;
   let committed = false;
   try {
-    const file = await openAtTargetFile(host, dirOfd, req, options, emptyPath);
+    const file = await openAtTargetFile(host, dirOfd, dirRights, req, options, emptyPath);
     if (file.fifo) {
       // The name is resolved: a parked open holds the FIFO's inode, never the directory.
       await unpinDirectory();
