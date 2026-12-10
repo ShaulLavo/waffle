@@ -345,6 +345,11 @@ impl CfgBuilder {
             return None;
         }
         let limit = MAX_SOLVE_WORK.min(budget.remaining);
+        // Every block's live-in set is read at least once, so a solve whose sets alone exceed
+        // the work left can only fail. Refuse it before allocating them.
+        if allocated as u64 > limit {
+            return None;
+        }
         budget.peak_words = budget.peak_words.max(allocated as u64);
         let mut predecessors: Vec<Vec<u32>> = vec![Vec::new(); count];
         for (block, data) in self.blocks.iter().enumerate() {

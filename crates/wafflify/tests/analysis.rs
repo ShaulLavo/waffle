@@ -313,5 +313,6 @@ fn solver_budget_is_module_wide() {
     };
     let analysis = analyze(&common::module(&three), &options).expect("analysis");
     assert_eq!(analysis.saved.all_live_functions, 2);
-    assert!(analysis.saved.solve_work <= 3 * work);
+    // A spent budget refuses the later solves before they allocate or do any work.
+    assert_eq!(analysis.saved.solve_work, work);
 }

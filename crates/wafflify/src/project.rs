@@ -142,6 +142,8 @@ const MULTI_VALUE_TYPE_INDEX_BYTES: u64 = 5;
 const MAP_ENTRY_BYTES: u64 = 4;
 /// A WebAssembly page is `1 << PAGE_SHIFT` bytes.
 const PAGE_SHIFT: i32 = 16;
+/// What `memory.grow` returns when it refuses to grow.
+const MEMORY_GROW_FAILED: i32 = -1;
 /// Sections the pass grows: type, function, global, export, code and data.
 const GROWN_SECTIONS: u64 = 6;
 /// A section's count and size prefixes are LEB128 `u32`s of one to five bytes, so each grows by
@@ -845,7 +847,7 @@ fn grow_helper(indices: &Indices) -> u64 {
         Instruction::I32ShrU,
         Instruction::MemoryGrow(0),
         Instruction::LocalTee(base),
-        Instruction::I32Const(-1),
+        Instruction::I32Const(MEMORY_GROW_FAILED),
         Instruction::I32Eq,
         Instruction::If(BlockType::Empty),
         Instruction::I32Const(Mode::Failed.value() as i32),
