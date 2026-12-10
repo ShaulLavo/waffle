@@ -41,7 +41,7 @@ them regardless.
   prepared, so pay-for-use loading holds: a page that runs only prepared programs never fetches it.
 - **Memory.** Unlike the network module (ADR 005), the Wasm build needs a real
   `WebAssembly.Memory` large enough for an input binary and its output. That memory is not shared,
-  has a fixed declared maximum and is charged to the page ledger at that maximum
+  has a fixed declared maximum, and the page ledger records it at that maximum
   ([shared memory](../shared-memory.md)). The benchmark gate measures it on WebKit.
 - **Builds by place.**
   - A consumer's `prepare` builds only the Wasm form, with the toolchain ADR 005 already requires.
