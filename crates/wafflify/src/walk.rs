@@ -1,6 +1,11 @@
 //! One walk per function body. Every body is validated here exactly once; closure functions are
 //! analyzed in the same walk, reading the validator's operand and control stacks before each
 //! operator.
+//!
+//! Code the validator marks unreachable is dead, and so is everything inside a construct opened
+//! there. A call in dead code never runs, so it is not a site: it adds nothing to liveness, to
+//! the shape or to the closure-only rules about sites. A tail call is not a site either: its
+//! frame is gone before the callee runs, so nothing is live after it.
 
 use crate::admit::{self, Admission, OperatorClass, Rule};
 use crate::closure::Closure;
@@ -133,6 +138,10 @@ struct Walker<'m, 'a> {
     /// Constructs entered with a reference value beneath them, by node and offset.
     reference_outer: Vec<(u32, u64)>,
     landings: Vec<u32>,
+    /// Per open construct, the function first: whether it was opened in dead code.
+    dead: Vec<bool>,
+    /// Loops a `catch` clause names, by node and the clause's offset.
+    loop_catches: Vec<(u32, u64)>,
 }
 
 /// Validates and analyzes a closure function.
@@ -165,6 +174,8 @@ pub fn analyze(
         site_offsets: Vec::new(),
         reference_outer: Vec::new(),
         landings: Vec::new(),
+        dead: alloc::vec![false],
+        loop_catches: Vec::new(),
     };
     let mut reader = pending.body.get_operators_reader()?;
     while !reader.eof() {
@@ -188,6 +199,15 @@ pub fn analyze(
 impl Walker<'_, '_> {
     fn reject(&self, admission: &mut Admission, rule: Rule, detail: String, offset: u64) {
         admission.reject(rule, detail, Some(self.function), offset);
+    }
+
+    /// Whether code at the current position is dead: the validator's frame is unreachable, or a
+    /// construct around it was opened in dead code.
+    fn is_dead(&self, validator: &FuncValidator<ValidatorResources>) -> bool {
+        let unreachable = validator
+            .get_control_frame(0)
+            .is_none_or(|frame| frame.unreachable);
+        unreachable || self.dead.last().copied().unwrap_or(false)
     }
 
     /// Operand values in the current frame beneath the top `skip`, by type, and whether any of
@@ -224,6 +244,7 @@ impl Walker<'_, '_> {
     ) -> u32 {
         let params = block_params(self.module, ty);
         let (outer, reference) = Self::beneath(validator, params.len() as u32 + condition);
+        self.dead.push(self.is_dead(validator));
         let node = self.shape.open(kind, Values::of(params), outer, offset);
         if reference {
             self.reference_outer.push((node, offset));
@@ -313,6 +334,9 @@ impl Walker<'_, '_> {
         for (catch, target) in try_table.catches.iter().zip(targets) {
             let Some(target) = target else { continue };
             self.landings.push(target);
+            if self.shape.nodes[target as usize].kind == Kind::Loop {
+                self.loop_catches.push((target, offset));
+            }
             let values = self.payload_values(*catch);
             if !values.is_empty() && self.shape.nodes[target as usize].kind != Kind::Loop {
                 self.shape.payload_catch(node, target, values);
@@ -345,6 +369,7 @@ impl Walker<'_, '_> {
 
     fn end(&mut self, admission: &mut Admission) {
         self.cfg.end();
+        self.dead.pop();
         let Some(node) = self.shape.close() else {
             return;
         };
@@ -376,7 +401,8 @@ impl Walker<'_, '_> {
                 | Operator::ReturnCallIndirect { .. }
                 | Operator::ReturnCallRef { .. }
         );
-        let site = self.closure.is_site(self.module, callee);
+        let dead = self.is_dead(validator);
+        let site = !dead && !tail && self.closure.is_site(self.module, callee);
         if site {
             self.site(callee, offset, validator, admission);
         } else {
@@ -426,6 +452,24 @@ impl Walker<'_, '_> {
         self.site_offsets.push(offset);
     }
 
+    /// The routing rule: routes enter loops only at the top and never through a catch landing,
+    /// so a loop that holds a site can't be a catch target or take parameters.
+    fn check_routes(&self, admission: &mut Admission) {
+        let nodes = &self.shape.nodes;
+        for &(node, offset) in &self.loop_catches {
+            if nodes[node as usize].has_site {
+                let detail = String::from("a catch clause names a loop that holds a site");
+                self.reject(admission, Rule::Unroutable, detail, offset);
+            }
+        }
+        for node in nodes {
+            if node.kind == Kind::Loop && node.has_site && !node.params.is_empty() {
+                let detail = String::from("loop parameters on a route");
+                self.reject(admission, Rule::Unroutable, detail, node.offset);
+            }
+        }
+    }
+
     fn finish(
         mut self,
         locals: Locals,
@@ -434,6 +478,7 @@ impl Walker<'_, '_> {
         admission: &mut Admission,
         budget: &mut SolveBudget,
     ) -> FunctionFacts {
+        self.check_routes(admission);
         let live = core::mem::replace(&mut self.cfg, CfgBuilder::new(0)).solve(budget);
         let all_live = live.is_none();
         let mut union = alloc::vec![0u64; locals.types.len().div_ceil(64)];

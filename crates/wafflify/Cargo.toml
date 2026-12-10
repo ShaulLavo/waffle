@@ -9,7 +9,10 @@ publish.workspace = true
 
 [dependencies]
 wasmparser = { workspace = true }
-wasm-encoder = { workspace = true }
+wasm-encoder = { workspace = true, features = ["wasmparser"] }
 
 [dev-dependencies]
 wat = { workspace = true }
+wasm-smith = { version = "0.228.0", default-features = false, features = ["wasmparser"] }
+arbitrary = "1.4.2"
+wasmtime = { version = "48.0.10", default-features = false, features = ["cranelift", "runtime", "std", "gc", "gc-drc"] }

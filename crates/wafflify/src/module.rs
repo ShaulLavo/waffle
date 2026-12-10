@@ -7,6 +7,7 @@
 
 use crate::abi;
 use crate::admit::{self, Admission, OperatorClass, Rule, Side};
+use crate::runtime;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
@@ -19,8 +20,10 @@ use wasmparser::{
     TypeRef, ValType, ValidPayload, Validator, ValidatorResources, WasmFeatures,
 };
 
-/// The largest input the tool reads.
-pub const MAX_INPUT_BYTES: usize = 512 * 1024 * 1024;
+/// The largest input the tool reads: the same 48 MiB as the largest module the runtime's
+/// admitted store keeps (`packages/waffle/interrupt/admitted-store.ts`), so the tool's memory can
+/// be sized from it.
+pub const MAX_INPUT_BYTES: usize = 48 * 1024 * 1024;
 
 /// A pseudo-table for `call_ref`: every function a `ref.func`, an initializer or an element
 /// segment names, and every exported function, since the host can pass an export back as a
@@ -167,11 +170,13 @@ pub fn scan(bytes: &[u8], side: Side) -> Result<Module<'_>, ScanError> {
         admission: Admission::default(),
         types: None,
         memories: 0,
+        suspend: None,
+        root: false,
     };
     for payload in Parser::new(0).parse_all(bytes) {
         scanner.payload(payload?)?;
     }
-    let Some(types) = scanner.types else {
+    let Some(types) = scanner.types.take() else {
         return Err(ScanError {
             message: String::from("module has no end"),
             offset: bytes.len() as u64,
@@ -183,6 +188,7 @@ pub fn scan(bytes: &[u8], side: Side) -> Result<Module<'_>, ScanError> {
     }
     scanner.referenced.sort_unstable();
     scanner.referenced.dedup();
+    scanner.pass_requirements();
     let defined = scanner.bodies.len() as u32;
     Ok(Module {
         types,
@@ -225,6 +231,10 @@ struct Scanner<'a> {
     admission: Admission,
     types: Option<Types>,
     memories: u32,
+    /// The input's `wafflify.suspend` import: its function index and byte offset.
+    suspend: Option<(u32, u64)>,
+    /// A defined function is exported as `_start`.
+    root: bool,
 }
 
 impl<'a> Scanner<'a> {
@@ -400,6 +410,9 @@ impl<'a> Scanner<'a> {
             );
         }
         self.suspend_imports += 1;
+        if self.suspend.is_none() {
+            self.suspend = Some((self.imports.len() as u32, offset));
+        }
         if self.suspend_imports > 1 {
             self.reject(
                 Rule::SuspendImport,
@@ -539,8 +552,15 @@ impl<'a> Scanner<'a> {
                 }
                 ExternalKind::Func | ExternalKind::FuncExact => {
                     self.referenced.push(export.index);
+                    let defined = export.index >= self.imports.len() as u32;
+                    self.root |= defined && export.name == abi::ROOT_EXPORT;
                 }
                 _ => {}
+            }
+            // Imports come first, so the suspend import is known here.
+            if self.suspend.is_some() && abi::PASS_EXPORTS.contains(&export.name) {
+                let detail = format!("the input already exports `{}`", export.name);
+                self.reject(Rule::IntrinsicAfterPass, detail, offset);
             }
         }
         Ok(())
@@ -644,6 +664,38 @@ impl<'a> Scanner<'a> {
             for naming in map.into_iter().flatten() {
                 self.names.insert(naming.index, naming.name);
             }
+        }
+    }
+
+    /// What the pass needs from a module it will rewrite: one that imports `wafflify.suspend`.
+    fn pass_requirements(&mut self) {
+        let Some((suspend, offset)) = self.suspend else {
+            return;
+        };
+        if self.memories == 0 {
+            self.reject(
+                Rule::NoMemory,
+                String::from("no memory for the arena"),
+                offset,
+            );
+        }
+        if !self.root {
+            let detail = format!("no defined function exported as `{}`", abi::ROOT_EXPORT);
+            self.reject(Rule::MissingRoot, detail, offset);
+        }
+        if self.referenced.binary_search(&suspend).is_ok() {
+            let detail = format!(
+                "{}.{} used other than by a call: an element segment, a table initializer, a \
+                 global, an export or ref.func",
+                abi::INTRINSIC_MODULE,
+                abi::SUSPEND_IMPORT
+            );
+            self.reject(Rule::SuspendReferenced, detail, offset);
+        }
+        let image = runtime::record_bytes(&self.saved_globals);
+        if image > runtime::MAX_RECORD_BYTES {
+            let detail = format!("a {image}-byte globals image");
+            self.reject(Rule::RecordTooLarge, detail, offset);
         }
     }
 

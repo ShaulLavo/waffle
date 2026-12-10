@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{SUSPEND, analyze_input};
+use common::{PASS_ROOT, SUSPEND, analyze_input};
 use wafflify::{AnalyzeOptions, analyze};
 
 #[test]
@@ -129,7 +129,8 @@ fn table_initializer_places_its_function() {
            (type $v (func))
            (table 1 funcref (ref.func $g))
            (func $g (drop (call $suspend (i32.const 0) (i32.const 0))))
-           (func $f (call_indirect (type $v) (i32.const 0))))"
+           (func $f (call_indirect (type $v) (i32.const 0)))
+           {PASS_ROOT})"
     ));
     assert!(analysis.rejections.is_empty(), "{:?}", analysis.rejections);
     assert_eq!(analysis.canonical.functions, 2, "g and f");
@@ -148,7 +149,8 @@ fn element_expression_reads_a_global() {
            (table 1 funcref)
            (elem (table 0) (i32.const 0) funcref (global.get $second))
            (func $g (drop (call $suspend (i32.const 0) (i32.const 0))))
-           (func $f (call_indirect (type $v) (i32.const 0))))"
+           (func $f (call_indirect (type $v) (i32.const 0)))
+           {PASS_ROOT})"
     ));
     assert!(analysis.rejections.is_empty(), "{:?}", analysis.rejections);
     assert_eq!(analysis.canonical.functions, 2, "g and f");

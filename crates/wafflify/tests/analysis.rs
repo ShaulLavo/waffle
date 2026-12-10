@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{SUSPEND, analyze_input};
+use common::{PASS_ROOT, SUSPEND, analyze_input};
 use wafflify::{AnalyzeOptions, analyze};
 
 const SITE: &str = "(drop (call $suspend (i32.const 0) (i32.const 0)))";
@@ -240,7 +240,8 @@ fn saved_set_holds_pass_temporaries_live_across_a_site() {
            (func $leafward {SITE})
            (func (result i64)
              (i64.const 1)
-             (call_indirect (type $v) (i32.const 0))))"
+             (call_indirect (type $v) (i32.const 0)))
+           {PASS_ROOT})"
     ));
     assert!(analysis.rejections.is_empty(), "{:?}", analysis.rejections);
     assert_eq!(
@@ -315,4 +316,28 @@ fn solver_budget_is_module_wide() {
     assert_eq!(analysis.saved.all_live_functions, 2);
     // A spent budget refuses the later solves before they allocate or do any work.
     assert_eq!(analysis.saved.solve_work, work);
+}
+
+/// A call in dead code is not a site, so a local read after it is not saved.
+#[test]
+fn dead_call_adds_nothing_to_the_saved_set() {
+    let wat = |dead: &str| {
+        format!(
+            "(module {SUSPEND}
+               (func (result i64) (local $x i64)
+                 (local.set $x (i64.const 5))
+                 (block {dead} (drop (call $suspend (i32.const 0) (i32.const 0))))
+                 (local.get $x))
+               {PASS_ROOT})"
+        )
+    };
+    let live = analyze_input(&wat(""));
+    assert_eq!(live.saved.total_bytes, 8, "$x is live across the site");
+    let dead = analyze_input(&wat("(br 0)"));
+    assert!(dead.rejections.is_empty(), "{:?}", dead.rejections);
+    assert_eq!(
+        dead.canonical.functions, 1,
+        "the dead call still names the leaf"
+    );
+    assert_eq!(dead.saved.total_bytes, 0, "the dead call is not a site");
 }

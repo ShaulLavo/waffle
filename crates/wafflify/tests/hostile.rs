@@ -38,7 +38,8 @@ fn seed() -> Vec<u8> {
              (i32.const 9)
              (block (type $pair) (drop) (i32.const 3) (i32.const 4))
              i32.add
-             i32.add))"
+             i32.add)
+           (func (export \"_start\")))"
     ))
 }
 
