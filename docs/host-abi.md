@@ -2355,6 +2355,17 @@ still reaches the same peer. An unconnected socket carries no authority; its `co
 calling process's record and returns `ENETUNREACH` when that record has no `connect`. DNS
 queries use `resolve`; see [Name resolution](#name-resolution).
 
+The target a guest `connect` hands to `connect` is numeric: `{ host, port, names? }`. `names`
+holds up to two names, the most recent first, whose answers through the kernel DNS forwarder gave
+the calling process's record that address. Each record keeps these hints for at most 4,096
+addresses, dropping the least recently used, and at most two names per address. A name lasts
+until the shortest TTL along its answer's CNAME path runs out; a later answer for it sets a new
+expiry from its own TTL (a TTL of zero removes the hint at once), and a connect never renews it.
+The names are read when the connector is called, so none has expired by then. A v4-mapped IPv6 address finds the hints
+of the IPv4 address it maps. Hints are candidates only: `host` is still the one target, and a
+connector such as the relay client resolves each name again before it lets the name authorize
+`host`. Without a live hint the target has no `names`.
+
 A UDP send to a non-loopback peer uses the caller's `datagram`. The socket's first external send
 opens one association with `datagram.open(4 | 6, signal)` (the socket's family) and binds the
 socket to an ephemeral port if it has none; `connect` to an external peer only checks that the
@@ -2425,6 +2436,18 @@ to it closed.
   with `TC` set, its question and, if the query had one, an `OPT` record, so the client retries
   over TCP. Over TCP each message has a two-byte length; a query may be 4,096 bytes (a longer
   frame closes the connection) and a reply 65,535.
+- **Hints.** When `resolve` returns a complete `NOERROR` answer to an `A` or `AAAA` question,
+  the question's record learns each address of that type and class `IN` at the end of the
+  answer's CNAME chain, under the question name, as described in
+  [Outbound egress](#outbound-egress). The chain must start at the question name, give each name
+  on it at most one `IN` CNAME to a name not yet on it, and hold at most eight hops; any other
+  shape, an unreadable record or a question name that is not a hostname adds nothing. Ignored,
+  late and failed exchanges add nothing.
+- **Truncation.** An answer `resolve` returns with `TC` already set may hold partial record sets
+  (RFC 2181 §9), so it neither adds nor removes a hint. The forwarder's own truncation of a UDP
+  reply over the guest's limit does not affect learning: the hints come from the complete answer
+  `resolve` returned. The guest's retry over TCP is a new exchange through `resolve`, so its
+  answer, which the UDP size limit does not cap, may differ and teaches hints of its own.
 - **Bounds.** At most 64 exchanges per runtime wait on `resolve`; another query gets `SERVFAIL`
   at once. At most 16 TCP connections are open; another is closed at once. A connection reads no
   further while 4 of its queries are unanswered or unsent, so at most four replies (up to

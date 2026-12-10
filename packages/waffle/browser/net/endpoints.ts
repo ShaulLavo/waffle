@@ -1285,7 +1285,13 @@ export class KernelSocketTable {
     // instead of reporting a local address/port the connector cannot honor.
     if (sourceLocal) return { kind: SocketCallResult.Error, errno: EADDRNOTAVAIL };
     const { sink, attempt } = endpoint.createOutboundSink(shouldAbortConnect);
-    const outbound = new OutboundSocket({ host: addr.address, port: addr.port }, sink, () => {});
+    const names = () => this.namespace.nameHints.names(egress, addr.address);
+    const outbound = new OutboundSocket(
+      { host: addr.address, port: addr.port },
+      sink,
+      () => {},
+      names,
+    );
     endpoint.setTransport({ kind: "outbound", socket: outbound });
     endpoint.state = SocketState.Connecting;
     outbound.start(outboundConnect);

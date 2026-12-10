@@ -56,10 +56,15 @@ export class OutboundSocket {
   private blocked = false;
   private writeEnded = false;
 
+  /**
+   * `names` gives the target's candidate names, read when the connector is called so none has
+   * expired by then.
+   */
   constructor(
     private readonly target: NetOutboundTarget,
     private readonly sink: OutboundSink,
     private readonly release: () => void,
+    private readonly names?: () => readonly string[] | undefined,
   ) {}
 
   start(connect: NetConnect): void {
@@ -70,7 +75,9 @@ export class OutboundSocket {
     // Publish the synchronous pending reply before invoking page code.
     await Promise.resolve();
     if (this.state.kind !== SocketState.Connecting) return;
-    const stream = await connect(Object.freeze({ ...this.target }), this.controller.signal);
+    const names = this.names?.();
+    const target = Object.freeze({ ...this.target, ...(names ? { names } : {}) });
+    const stream = await connect(target, this.controller.signal);
     if (this.state.kind !== SocketState.Connecting) {
       resetStream(stream);
       return;

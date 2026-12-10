@@ -794,11 +794,11 @@ test("DNS activation: a failed forwarder load leaves no router or pin table, and
     allocatePinTable: (length) =>
       ledger.buffer("control", { kind: "fixed-buffer", length: bytes(length) }),
     releasePinTable: (buffer) => ledger.release("control", buffer),
-    loadDns: () => {
+    loadDns: (hints) => {
       loads++;
       return loads === 1
         ? Promise.reject(failure)
-        : import("../browser/net/dns-forwarder.js").then((dns) => new dns.DnsForwarder());
+        : import("../browser/net/dns-forwarder.js").then((dns) => new dns.DnsForwarder(hints));
     },
   });
   try {
