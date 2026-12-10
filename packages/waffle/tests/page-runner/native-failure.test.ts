@@ -245,7 +245,9 @@ for (const cleanupFails of [false, true]) {
       });
       if (!facts) throw new Error("Missing first command failure");
       expect(Object.isFrozen(facts)).toBe(true);
-      expect(Reflect.set(facts, "errorCode", "invalid session id")).toBe(false);
+      expect(() => {
+        (facts as { errorCode: string | null }).errorCode = "invalid session id";
+      }).toThrow(TypeError);
       expect(facts.hostNow).toBeGreaterThanOrEqual(facts.settledAt);
       expect(facts.lastHeartbeatAgeMs).toBeGreaterThanOrEqual(15);
       expect(JSON.stringify(facts)).not.toContain(secret);
@@ -314,7 +316,9 @@ for (const kind of ["accessor", "proxy", "private-name", "type-error"] as const)
     const driver = new SafariDriver(udid, "no-native-resources", (fact) => {
       facts.push(fact);
       expect(Object.isFrozen(fact)).toBe(true);
-      expect(Reflect.set(fact, "errorCode", secret)).toBe(false);
+      expect(() => {
+        (fact as { errorCode: unknown }).errorCode = secret;
+      }).toThrow(TypeError);
     });
     try {
       await driver.startControl(fixture.server.url.origin, AbortSignal.timeout(2000));

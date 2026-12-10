@@ -5,6 +5,7 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { writeResult } from "@waffle-os/runtime/testing/page-runner";
 import { PlaywrightDriver } from "@waffle-os/runtime/testing/page-runner/playwright";
+import { firefox, type BrowserContext } from "playwright";
 
 for (const [specifier, suffix] of [
   ["@waffle-os/runtime/testing/page-runner", "/testing/page-runner/consumer.ts"],
@@ -22,20 +23,40 @@ for (const [specifier, suffix] of [
   assert(entry.endsWith(suffix), entry);
 }
 
-function resource(reason: unknown, label: string, closed: string[]) {
-  return {
-    creation: Promise.resolve({
-      close: async () => {
-        closed.push(label);
-        throw reason;
-      },
-    }),
-    stopped: false,
+function failingClose(reason: unknown, label: string, closed: string[]) {
+  return async () => {
+    closed.push(label);
+    throw reason;
   };
 }
+/**
+ * Stands in for the persistent Firefox launch the driver's own lifecycle makes. The page only
+ * takes listeners; the context and its browser fail to close.
+ */
+function failingContext(context: Error, browser: Error, closed: string[]): BrowserContext {
+  const page = { on: () => page };
+  const fake = {
+    pages: () => [page],
+    browser: () => ({ close: failingClose(browser, "browser", closed) }),
+    close: failingClose(context, "context", closed),
+  };
+  return fake as unknown as BrowserContext;
+}
 
-const scratch = await mkdtemp(join(tmpdir(), "waffle-installed-errors-"));
-const driver = new PlaywrightDriver("firefox", scratch);
+// Keep the lifecycle's directories short and inside the removed scratch.
+const scratch = await mkdtemp(join(tmpdir(), "wie-"));
+const launchPersistentContext = firefox.launchPersistentContext.bind(firefox);
+// The published constructor seeds nothing, so the observations go through the installed
+// implementation module that PlaywrightDriver extends, beside its public entry.
+const implementation: typeof import("../../testing/page-runner/local-browser-driver.js") =
+  await import(
+    new URL(
+      "local-browser-driver.ts",
+      import.meta.resolve("@waffle-os/runtime/testing/page-runner/playwright"),
+    ).href
+  );
+assert(PlaywrightDriver.prototype instanceof implementation.LocalBrowserDriver);
+let driver: InstanceType<typeof implementation.LocalBrowserDriver> | undefined;
 try {
   const closed: string[] = [];
   const leaf = Object.assign(new Error("transport leaf"), { code: "TRANSPORT_CLOSED" });
@@ -59,9 +80,6 @@ try {
         ] as const,
     ),
   );
-  Reflect.set(driver, "observations", observations);
-  const lifecycle: unknown = Reflect.get(driver, "lifecycle");
-  assert(lifecycle && typeof lifecycle === "object");
   const context = new Error("context close", {
     cause: new Error("context cause", { cause: leaf }),
   });
@@ -73,8 +91,11 @@ try {
     "browser close",
     { cause: new Error("browser cause") },
   );
-  Reflect.set(lifecycle, "contexts", new Set([resource(context, "context", closed)]));
-  Reflect.set(lifecycle, "browsers", new Set([resource(browser, "browser", closed)]));
+  firefox.launchPersistentContext = async () => failingContext(context, browser, closed);
+  driver = new implementation.LocalBrowserDriver("firefox", join(scratch, "host"), undefined, {
+    observations,
+  });
+  await driver.start(new AbortController().signal);
   const stopping = driver.stop();
   assert.equal(driver.stop(), stopping);
   const cleanup = await stopping;
@@ -119,8 +140,9 @@ try {
   assert(cleanup.session.detail.includes('"stack":'));
   console.log("installed page-runner cleanup errors: pass");
 } finally {
+  firefox.launchPersistentContext = launchPersistentContext;
   try {
-    await driver.stop();
+    await driver?.stop();
   } finally {
     await rm(scratch, { recursive: true, force: true });
   }

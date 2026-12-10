@@ -42,10 +42,10 @@ test("session creation accepts headers after five seconds without changing comma
       bounds.push(ms);
       return AbortSignal.timeout(ms);
     },
-  });
-  Reflect.set(driver, "startLauncher", async (signal: AbortSignal) => {
-    signal.throwIfAborted();
-    Reflect.set(driver, "base", server.url.origin);
+    async launcher(signal) {
+      signal.throwIfAborted();
+      return server.url.origin;
+    },
   });
   const signal = new AbortController().signal;
   try {
