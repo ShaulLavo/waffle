@@ -53,7 +53,7 @@ import {
   signalPending,
   takeSignal,
 } from "../proc/signals.ts";
-import { bindWorkerTtyTransport } from "../proc/tty/client.ts";
+import { bindWorkerTtyTransport, TtySignalClaim } from "../proc/tty/client.ts";
 import { decodeTtyEndpointReply } from "../proc/tty/endpoint.ts";
 import {
   decodeTermios,
@@ -884,6 +884,7 @@ describe("P1 #2 & R2 P1 #1: Phase 1 fork-child TTY isolation, real WorkerForkCon
       clientState.wake,
       () => signalView.signals,
       () => {},
+      TtySignalClaim.MAIN,
       undefined,
       undefined,
       parentSignals,

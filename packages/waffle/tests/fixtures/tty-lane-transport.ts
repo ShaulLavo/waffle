@@ -6,7 +6,7 @@ import { OwnerRequestLane } from "../../proc/owner/lane.js";
 import type { OwnerControlMessage } from "../../proc/owner/service.js";
 import { workerProcessState } from "../../proc/owner/worker-transport.js";
 import { readOutcome } from "../../proc/outcome.js";
-import { runOwnerTtyLaneBlocking } from "../../proc/tty/client.js";
+import { runOwnerTtyLaneBlocking, TtySignalClaim } from "../../proc/tty/client.js";
 import { createOwnerTtyTransport, type OwnerTtyTransport } from "../../proc/tty/endpoint.js";
 import { TtyTableView } from "../../proc/tty/table.js";
 
@@ -48,6 +48,8 @@ export function ownerTtyTransport(area: TtyLaneArea): OwnerTtyTransport {
   const ended = new Int32Array(area.ended);
   const wake = new Int32Array(area.park, ParkLaneWord.PARK * Int32Array.BYTES_PER_ELEMENT, 1);
   const context = {
+    // Lane B runs a thread other than the process's main one.
+    signalClaim: TtySignalClaim.PROCESS_WIDE,
     owner: {
       lane: area.lane,
       body: area.body,

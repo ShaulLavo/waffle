@@ -14,9 +14,15 @@ import {
   type PipePublicationRegistryHandle,
   type PipeSharedHandle,
 } from "../pipes.js";
-import { SIGNAL_BLOCKED, SignalDisposition, signalPending, wakeParkWord } from "../signals.js";
+import {
+  SIGNAL_BLOCKED,
+  SignalDisposition,
+  processKillPending,
+  signalPending,
+  wakeParkWord,
+} from "../signals.js";
 import { spawnError } from "../start-failure.js";
-import { HOST_TTY_IMAGE_KEY, type TtyCaller } from "../tty/caller.js";
+import { claimsCatchableSignals, HOST_TTY_IMAGE_KEY, type TtyCaller } from "../tty/caller.js";
 import { TtyController, type TtyParkContext, type TtyTransferRecord } from "../tty/controller.js";
 import { allocateTtyTable } from "../tty/table.js";
 import { CommandPrograms, ProcessErrno, ProcessError, Signal } from "../types.js";
@@ -900,6 +906,7 @@ export class ProcessOwnerService {
     const row = this.resolveLiveImageRow(caller.imageKey);
     if (!row) return false;
     try {
+      if (!claimsCatchableSignals(caller)) return processKillPending(row.signals);
       return signalPending(row.signals);
     } catch {
       return false;

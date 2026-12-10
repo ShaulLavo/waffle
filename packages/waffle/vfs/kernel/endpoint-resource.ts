@@ -128,7 +128,15 @@ export function pipeEndResource(pipeId: number, direction: PipeDirection): Canon
   };
 }
 
+/** Refuses `/dev/tty` on anything but a terminal pair's slave, as spawn validation does. */
+function checkViaCtty(request: EndpointSlotRequest): void {
+  if (!request.viaCtty) return;
+  if (request.kind === SlotKind.TTY && request.secondary) return;
+  throw new VfsErrnoError(Errno.EINVAL, "Only a terminal slave is opened through /dev/tty");
+}
+
 export function endpointResource(request: EndpointSlotRequest): CanonicalOfdResource {
+  checkViaCtty(request);
   switch (request.kind) {
     case SlotKind.PIPE:
       if (request.endpointId !== 0) {

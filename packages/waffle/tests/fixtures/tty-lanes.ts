@@ -6,7 +6,13 @@ import { allocateOwnerRequestArea, OWNER_DOORBELL_BYTES } from "../../proc/owner
 import { OwnerControlType, OwnerPageType } from "../../proc/owner/message-types.js";
 import type { OwnerControlMessage, OwnerPageMessage } from "../../proc/owner/service.js";
 import { PipePublicationRegistry } from "../../proc/pipe/registry.js";
-import { wakeParkWord } from "../../proc/signals.js";
+import {
+  setSignalDisposition,
+  SignalDisposition,
+  takeSignal,
+  wakeParkWord,
+} from "../../proc/signals.js";
+import { workerProcessState } from "../../proc/owner/worker-transport.js";
 import type { OwnerTtyTransport, TtyEndpoint } from "../../proc/tty/endpoint.js";
 import { allocateTtyTable, TtyIoctl, TtyOpenFlag, TtyTableView } from "../../proc/tty/table.js";
 import { createWorkerProcessTransport } from "../../proc/worker-client.js";
@@ -146,6 +152,10 @@ export interface TtyLanes extends RelayLanes {
   openCtty(): number;
   /** Send `signal` to the process under its default disposition, as another process's kill does. */
   signal(signal: number): Promise<void>;
+  /** Install a handler for `signal`, then send it to the process. */
+  signalCaught(signal: number): Promise<void>;
+  /** Take the process's next pending signal, as its main thread's handler delivery does; `0` if none. */
+  takeSignal(): number;
   /** Keep the page from handing the owner the terminal holds the kernel retires, until `deliver`. */
   holdReleases(): HeldReleases;
   /** Retire lane B's thread image alone, as its thread's return does; the epoch goes on. */
@@ -313,6 +323,7 @@ export async function withTtyLanes(run: (lanes: TtyLanes) => Promise<void>): Pro
   const thread = laneArea(shared);
   const releases = terminalReleases(owner);
   let signalId = 1;
+  const signals = () => workerProcessState(process).signals;
   const signal = (number: number) => {
     const id = signalId++;
     owner.send({
@@ -373,6 +384,11 @@ export async function withTtyLanes(run: (lanes: TtyLanes) => Promise<void>): Pro
           reopenSlave: (master) => openLaneSlave(ttyHost(lanes.a, tty, process.pid), master),
           openCtty: () => openLaneCtty(lanes.a, tty, process.pid),
           signal,
+          signalCaught: (number) => {
+            setSignalDisposition(signals().signalState, number, SignalDisposition.HANDLE);
+            return signal(number);
+          },
+          takeSignal: () => takeSignal(signals().signalState, signals().interrupt),
           holdReleases: () => releases.hold(),
           retireThread: () => {
             owner.send({ type: OwnerControlType.RETIRE_IMAGE, key: THREAD_IMAGE });

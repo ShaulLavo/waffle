@@ -116,6 +116,55 @@ test(
 );
 
 test(
+  "a caught signal leaves lane B's blocked terminal read waiting, for the main thread to take",
+  async () => {
+    await withTtyLanes(async ({ a, b, openPty, owner, signalCaught, takeSignal }) => {
+      const { master, slave } = openPty();
+      let answered = false;
+      const reading = b.run<ReadResult>(RelayLaneOp.READ, slave, { count: 32 }).finally(() => {
+        answered = true;
+      });
+      await blockedWindow();
+      expect(answered).toBe(false);
+      // Lane B's thread takes no catchable signal: its read keeps waiting, and the signal stays
+      // pending for the main thread.
+      await signalCaught(Signal.SIGUSR1);
+      await blockedWindow();
+      expect(answered).toBe(false);
+      expect(writeText(a, master, "after\n")).toBe(0);
+      expect(await reading).toEqual({ errno: 0, text: "after\n" });
+      expect(takeSignal()).toBe(Signal.SIGUSR1);
+      expect(owner.faults).toEqual([]);
+    });
+  },
+  TEST_CAP_MS,
+);
+
+test(
+  "a handled SIGCONT wakes lane B's blocked terminal read without interrupting it",
+  async () => {
+    await withTtyLanes(async ({ a, b, openPty, owner, signalCaught, takeSignal }) => {
+      const { master, slave } = openPty();
+      let answered = false;
+      const reading = b.run<ReadResult>(RelayLaneOp.READ, slave, { count: 32 }).finally(() => {
+        answered = true;
+      });
+      await blockedWindow();
+      // Continue is process-wide, so it wakes B's wait; its handler belongs to the main thread,
+      // so B waits again instead of failing with EINTR.
+      await signalCaught(Signal.SIGCONT);
+      await blockedWindow();
+      expect(answered).toBe(false);
+      expect(writeText(a, master, "resumed\n")).toBe(0);
+      expect(await reading).toEqual({ errno: 0, text: "resumed\n" });
+      expect(takeSignal()).toBe(Signal.SIGCONT);
+      expect(owner.faults).toEqual([]);
+    });
+  },
+  TEST_CAP_MS,
+);
+
+test(
   "a terminal lane A opened through /dev/tty keeps that identity in lane B's fstat",
   async () => {
     await withTtyLanes(async ({ a, b, openCtty }) => {

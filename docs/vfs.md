@@ -187,8 +187,9 @@ the process reaches the endpoint through its own image's owner request area, whi
 serves only while the epoch holds it, so reads, writes, polls, `isatty` and ioctls such as termios
 and window size behave as in the lane that opened it, and `fstat` of one opened through `/dev/tty`
 names that device. A blocked read ends when the process does. A thread other than the main one
-takes no catchable signal, so only process-wide work such as a fatal signal or a stop reaches its
-wait. The process's last slot of the endpoint decides when the hold goes. The lane that closes
+takes no catchable signal: its blocked read keeps waiting through one, which stays pending for the
+main thread, and only a fatal signal, a stop or a continue reaches its wait. A handled continue
+wakes it to wait again rather than failing it with `EINTR`. The process's last slot of the endpoint decides when the hold goes. The lane that closes
 that slot releases it when it installed it; otherwise, or when that lane goes before reading its
 close reply, the kernel tells the page, which hands the release to the owner. The epoch's end
 releases every hold it kept, so a release that arrives after it does nothing. An exec moves the

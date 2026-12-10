@@ -285,7 +285,7 @@ export class TtyEndpoint implements Stream {
   readonly notification: Int32Array;
   readonly fdflagsBuffer: SharedArrayBuffer;
   /** The endpoint's kernel slot; a relayed view's carries no hold to hand over (`relayedView`). */
-  kernelEndpoint: KernelEndpoint;
+  private slotEndpoint: KernelEndpoint;
   private readonly fdflagsCell: Int32Array;
   private closed = false;
   /**
@@ -307,10 +307,14 @@ export class TtyEndpoint implements Stream {
     this.notification = transport.table.notificationCell(slot, role);
     this.fdflagsBuffer = fdflagsBuffer ?? allocateTtyFdflags(initialFdflags);
     this.fdflagsCell = checkedFdflagsBuffer(this.fdflagsBuffer);
-    this.kernelEndpoint = {
+    this.slotEndpoint = {
       ...terminalSlot(endpointId, role, viaCtty),
       hold: () => this.handHold(),
     };
+  }
+
+  get kernelEndpoint(): KernelEndpoint {
+    return this.slotEndpoint;
   }
 
   get fdflags(): number {
@@ -449,7 +453,7 @@ export class TtyEndpoint implements Stream {
     this.holdsNothing = true;
     // The process holds the endpoint once, through the lane that installed it: a view installed
     // as a new slot must not hand the kernel a second hold.
-    this.kernelEndpoint = terminalSlot(this.endpointId, this.role, this.viaCtty);
+    this.slotEndpoint = terminalSlot(this.endpointId, this.role, this.viaCtty);
     return this;
   }
 

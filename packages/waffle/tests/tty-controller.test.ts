@@ -44,7 +44,7 @@ import {
   type TtyControllerHost,
   type TtyParkContext,
 } from "../proc/tty/controller.js";
-import { runOwnerTtyLaneBlocking } from "../proc/tty/client.js";
+import { runOwnerTtyLaneBlocking, TtySignalClaim } from "../proc/tty/client.js";
 import {
   createOwnerTtyTransport,
   decodeTtyEndpointReply,
@@ -858,6 +858,7 @@ describe("ProcessABI TTY imports & OwnerRequestLane cancellation", () => {
           wake: state.wake,
           signals: state.signals,
           checkAlive() {},
+          signalClaim: TtySignalClaim.MAIN,
         },
         encodeOwnerTtyRead(1, 16, false),
         true,
@@ -1356,6 +1357,7 @@ describe("ProcessABI TTY imports & OwnerRequestLane cancellation", () => {
           wake: raceState.wake,
           signals: raceState.signals,
           checkAlive() {},
+          signalClaim: TtySignalClaim.MAIN,
         },
         encodeOwnerTtyRead(1, 16, false),
         true,

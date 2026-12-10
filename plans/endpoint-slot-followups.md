@@ -77,7 +77,9 @@ pipe, terminal or host stream fails `ENOTSUP`. What remains:
   signal probe that sees only process-wide work (a fatal signal, a stop, a continue, an exec's
   quiesce), since a thread other than the main one takes no catchable signal, the second with the
   lane's own terminal output buffer, and the third with the thread image's owner terminal
-  transport. A relayed end of a pipe from another root rechecks every 10 ms, since its
+  transport. Every non-main image's transport is built with `TtySignalClaim.PROCESS_WIDE`, and the
+  owner treats every image admitted by `ADMIT_THREAD` the same way, so a catchable signal stays
+  pending for the main thread. A relayed end of a pipe from another root rechecks every 10 ms, since its
   ring notifies a word the lane cannot map.
 - A lane releases a held endpoint itself after it claims the `RELEASE_HERE` reply of its close: a
   pipe end's ring reference or a terminal's hold. A thread Worker terminated between that claim and
@@ -85,6 +87,9 @@ pipe, terminal or host stream fails `ENOTSUP`. What remains:
   successor's lifetime, and a terminal hold until the epoch ends. The thread launch's teardown
   must account for it, for example by terminating a thread only while it is outside a lane
   request and its reply handling.
+- A retired thread image stays known to the owner until its requests settle, and in that window
+  an exec transfer request naming it is still served. Threaded exec must refuse it, for example by
+  checking `image.retired` in `handleTtyRetainTransfer`.
 - A relayed end shares no fdflags with the holder, so `O_NONBLOCK` set in one lane does not apply
   in another.
 - A kernel request for a pipe or cursor whose installer process is gone waits until no image of
