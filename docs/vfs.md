@@ -232,14 +232,17 @@ to choose the value, or to serve it from a persistent root. The rules are in
 
 ## `/proc`
 
-`/proc/<pid>` lists each running process by its pid, and `/proc/self` names the caller's own.
-Each process directory holds `cmdline`, `status`, `fd/` and, once the program is known, `exe`.
+`/proc/<pid>` lists each process a spawn or fork started, by its pid, and `/proc/self` names the
+caller's own. An adopted root is not listed yet. Each process directory holds `cmdline`, `status`,
+`fd/` and, once the program is known, `exe`.
 
 A spawn or exec records the program it asked for before the new pid becomes visible, so `/proc`
 never shows a process without a name:
 
 - `status` reports `Name:` as the requested executable's basename, cut at 15 bytes. Linux sets
-  `comm` the same way, and a script keeps its own name.
+  `comm` the same way, and a script keeps its own name. As on Linux, a newline in the name prints
+  as `\n` and a backslash as `\\`, so a name cannot start a line of its own; other bytes print
+  as they are.
 - `cmdline` holds argv, each argument ending in a NUL byte. Once the program resolves, it holds
   the argv the program runs with. For a `#!` script that is the interpreter, its argument and the
   script path.
@@ -252,6 +255,11 @@ the argv the spawn asked for, much as a Linux child shows its parent's image bet
 `execve`. The resolved record replaces the requested one whole, so a reader that sees `exe` also
 sees the resolved `cmdline`. Only the page that runs the process replaces it: `/proc` is
 read-only, and no request a guest can send changes another process's record or its own.
+
+An embedder that runs its own guest as a root names that program with
+`adoptRuntimeRoot(transport, { program: { executable, argv } })`. The children the root forks
+then show that name and argv until they exec. A root that runs no guest of its own, such as a
+command root, names none.
 
 `cmdline` keeps at most 4,096 bytes, as Linux did before 4.2. A longer argv is cut there, so
 `ps` shows the first 4,096 bytes and `pgrep -f` cannot match text past that point. The program

@@ -7,8 +7,12 @@ export const COMM_BYTES = 15;
  * longer argv is cut there, so `/proc/<pid>/cmdline` and `pgrep -f` see only its first 4096 bytes.
  */
 export const CMDLINE_RECORD_BYTES = 4096;
+/** The `comm` length field: one byte, since `comm` is at most `COMM_BYTES`. */
+const COMM_LENGTH_BYTES = 1;
+/** The `cmdline` length field: a little-endian 32-bit count. */
+const CMDLINE_LENGTH_BYTES = 4;
 /** Bytes an image frame takes besides its `comm` and `cmdline`. */
-const FRAME_HEADER_BYTES = 1 + 4;
+const FRAME_HEADER_BYTES = COMM_LENGTH_BYTES + CMDLINE_LENGTH_BYTES;
 
 const utf8Encoder = new TextEncoder();
 const SLASH = 0x2f;
@@ -24,6 +28,12 @@ export interface ImageRecord {
   readonly cmdline: Uint8Array;
   /** The resolved executable's path; absent until the image resolves, or for a host command. */
   readonly exePath?: Uint8Array;
+}
+
+/** A program as an embedder names it to the kernel: the executable it runs and its argv. */
+export interface ProgramRequest {
+  readonly executable: string;
+  readonly argv: readonly string[];
 }
 
 /** The image a spawn or exec asks for: `comm` from the executable's name, `cmdline` from argv. */
@@ -79,10 +89,10 @@ export function writeImageFrame(image: ImageRecord, out: Uint8Array, offset: num
   const end = offset + imageFrameBytes(image);
   if (end > out.byteLength) throw new VfsErrnoError(Errno.E2BIG, "Image frame exceeds payload");
   out[offset] = image.comm.byteLength;
-  out.set(image.comm, offset + 1);
-  const cmdlineAt = offset + 1 + image.comm.byteLength;
+  out.set(image.comm, offset + COMM_LENGTH_BYTES);
+  const cmdlineAt = offset + COMM_LENGTH_BYTES + image.comm.byteLength;
   new DataView(out.buffer, out.byteOffset).setUint32(cmdlineAt, image.cmdline.byteLength, true);
-  out.set(image.cmdline, cmdlineAt + 4);
+  out.set(image.cmdline, cmdlineAt + CMDLINE_LENGTH_BYTES);
   return end;
 }
 
@@ -97,12 +107,13 @@ export function readImageFrame(
   const malformed = () => new VfsErrnoError(Errno.EINVAL, "Malformed image frame");
   if (offset + FRAME_HEADER_BYTES > bytes.byteLength) throw malformed();
   const commBytes = bytes[offset]!;
-  const cmdlineAt = offset + 1 + commBytes;
-  if (commBytes > COMM_BYTES || cmdlineAt + 4 > bytes.byteLength) throw malformed();
+  const cmdlineAt = offset + COMM_LENGTH_BYTES + commBytes;
+  const cmdlineStart = cmdlineAt + CMDLINE_LENGTH_BYTES;
+  if (commBytes > COMM_BYTES || cmdlineStart > bytes.byteLength) throw malformed();
   const cmdlineBytes = new DataView(bytes.buffer, bytes.byteOffset).getUint32(cmdlineAt, true);
-  const end = cmdlineAt + 4 + cmdlineBytes;
+  const end = cmdlineStart + cmdlineBytes;
   if (cmdlineBytes > CMDLINE_RECORD_BYTES || end > bytes.byteLength) throw malformed();
-  const comm = bytes.slice(offset + 1, cmdlineAt);
+  const comm = bytes.slice(offset + COMM_LENGTH_BYTES, cmdlineAt);
   if (comm.includes(0)) throw malformed();
-  return { image: { comm, cmdline: bytes.slice(cmdlineAt + 4, end) }, offset: end };
+  return { image: { comm, cmdline: bytes.slice(cmdlineStart, end) }, offset: end };
 }

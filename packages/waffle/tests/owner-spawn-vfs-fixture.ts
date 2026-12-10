@@ -22,6 +22,7 @@ import {
   type WorkerProcessTransport,
 } from "../proc/worker-client.js";
 import type { VfsEngine } from "../vfs/engine.js";
+import type { ProgramRequest } from "../vfs/kernel/image-record.js";
 import type { FsContextTable } from "../vfs/kernel/process-table.js";
 import type { VfsConnection, VfsIdentity } from "../vfs/runtime-bridge.js";
 import { VfsGuestClient } from "../vfs/transport/guest-client.js";
@@ -74,6 +75,8 @@ export interface OwnerVfsOptions {
   readonly barrier?: (step: OwnerSpawnStep) => Promise<void> | void;
   readonly command?: HostCommand;
   readonly beforeStart?: (fs: SharedFilesystem, kernel: VfsKernelWorkerHost) => Promise<void>;
+  /** The program the root names as its own, as an embedder that runs a guest root does. */
+  readonly rootProgram?: ProgramRequest;
 }
 
 /** Describes descriptors as a guest's codec does: kernel fds, never transfer tokens. */
@@ -222,7 +225,10 @@ export async function ownerVfsFixture(options: OwnerVfsOptions = {}) {
   pipeRegistry.registerProcess(root.pid);
   root.data = { filesystem: fs.createIdentity(), pipeRegistry: pipeRegistry.handle() };
   await options.beforeStart?.(fs, host.kernel);
-  await broker.adoptRuntimeRoot(root, { memory: [] });
+  await broker.adoptRuntimeRoot(root, {
+    memory: [],
+    ...(options.rootProgram ? { program: options.rootProgram } : {}),
+  });
   const rootClient = new WorkerProcessClient({
     transport: root,
     descriptors: new DescriptorTable(),

@@ -7,8 +7,6 @@ type ProcRows = typeof import("../../proc/directory/procfs-rows.js");
 type ProcRow = import("../../proc/directory/procfs-rows.js").ProcRow;
 
 const utf8Encoder = new TextEncoder();
-/** `comm` is bytes cut at 15, so a multibyte name may end mid-character, as on Linux. */
-const utf8Lenient = new TextDecoder();
 const EMPTY_BYTES = new Uint8Array(0);
 
 /**
@@ -83,7 +81,7 @@ export class ProcfsSource implements ProcfsHooks {
       uid: context?.caller.uid ?? 0,
       gid: context?.caller.gid ?? 0,
       image: BigInt(row.context),
-      comm: utf8Lenient.decode(image?.comm ?? EMPTY_BYTES),
+      comm: image?.comm ?? EMPTY_BYTES,
       cmdline: image?.cmdline ?? EMPTY_BYTES,
       ...(image?.exePath ? { exePath: image.exePath } : {}),
       fds: context && !zombie

@@ -188,6 +188,7 @@ async function fixture(
       stageSuccessor: (source, keptFds, cwd, keptIncarnations, park, targets, image) =>
         fs.stageSuccessor(source, keptFds, cwd, keptIncarnations, park, targets, image),
       initProcessCwd: (identity, cwd) => fs.initProcessCwd(identity, cwd),
+      publishImage: (identity, argv, exePath) => fs.publishImage(identity, argv, exePath),
       attachSpawned: (template, child, park) => fs.attachSpawned(template, child, park),
       exitSpawned: (context) => fs.exitSpawned(context),
       exposeProcess: (context) => fs.exposeProcess(context),
@@ -519,6 +520,35 @@ test("an exec stages its successor's record with the program the exec asked for"
   await image.exit;
   descriptors.dispose();
   await f.fs.drain();
+});
+
+test("an exec successor's launch publishes its resolved image on the successor's record", async () => {
+  const f = await fixture();
+  const image = await f.source();
+  const published: { context: number; argv: readonly string[] }[] = [];
+  f.hooks.onRequest = (req) => {
+    if (req.type === "publishImage") published.push({ context: req.context, argv: req.argv });
+  };
+  try {
+    const argv = ["source", "--after-exec"];
+    const { completion, admitted } = f.exec(image, new DescriptorTable(), {
+      ...request("source"),
+      argv,
+    });
+    await admitted;
+    await until(() => readExecCompletion(completion) !== null, "exec completion");
+    expect(readExecCompletion(completion)!.result).toBe(0);
+    image.worker.emit({ type: "replaced" });
+    await until(() => published.length > 0, "successor image publish");
+    const successor = published[0]!.context;
+    expect(successor).not.toBe(image.identity.contextKey);
+    expect(published).toEqual([{ context: successor, argv }]);
+    await f.fs.drain();
+    const record = f.processTable.requireProcess(successor).image!;
+    expect(new TextDecoder().decode(record.cmdline)).toBe("source\0--after-exec\0");
+  } finally {
+    f.hooks.onRequest = undefined;
+  }
 });
 
 /** A bounded ledger whose finalization callbacks never run, as ECMAScript allows. */
