@@ -1,13 +1,12 @@
-import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 
 // A relative import that names a `.ts` file loads that source file as it is, which is how Node's
-// type stripping runs the guest-realm and host modules without a build. Every module reached that
-// way must name its own runtime imports by `.ts` too: Node resolves `../control.js` beside the
-// source, where only `control.ts` exists, and fails with ERR_MODULE_NOT_FOUND.
+// strip-only TypeScript runs the shared guest-realm and host modules without a build. Every module
+// reached that way must name its own runtime imports by `.ts` too: Node resolves `../control.js`
+// beside the source, where only `control.ts` exists, and fails with ERR_MODULE_NOT_FOUND.
 
-const root = resolve(import.meta.dir, "..");
+const root = resolve(import.meta.dir, "../..");
 const transpiler = new Bun.Transpiler({ loader: "ts" });
 
 /** Package source files, without tests, generated output or dependencies. */
@@ -34,10 +33,13 @@ function runtimeImports(path: string): string[] {
 const packagePath = (from: string, specifier: string) =>
   relative(root, resolve(dirname(join(root, from)), specifier));
 
-test("a module loaded as source names each runtime import by its .ts file", () => {
-  const files = sourceFiles();
+/**
+ * Each runtime import, in a module some package source loads by its `.ts` file, that does not
+ * name a `.ts` file itself, as `"<module> imports <specifier>"`.
+ */
+export function sourceGraphViolations(): string[] {
   const reached = new Set<string>();
-  for (const file of files) {
+  for (const file of sourceFiles()) {
     for (const specifier of runtimeImports(file)) {
       if (specifier.endsWith(".ts")) reached.add(packagePath(file, specifier));
     }
@@ -57,5 +59,5 @@ test("a module loaded as source names each runtime import by its .ts file", () =
       pending.push(target);
     }
   }
-  expect(violations).toEqual([]);
-});
+  return violations.sort();
+}
