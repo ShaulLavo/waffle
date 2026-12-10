@@ -5,13 +5,35 @@ interface PostedCursor {
   readonly cell: SharedArrayBuffer;
 }
 
+/** A kernel request for a cell not posted yet, bound to its installer's root when known. */
+interface WaitingRequest {
+  readonly rootPid: number | undefined;
+  readonly resolve: (cell: SharedArrayBuffer | undefined) => void;
+}
+
+export interface ServedCursorsHost {
+  /** The root of the live process with fs context `context`; `undefined` once it is gone. */
+  rootOf(context: number): number | undefined;
+  /**
+   * Every live image of root `rootPid` (of every root, when `undefined`) has had each notice it
+   * counted dispatched. An image whose join released before then lost the rest with it.
+   */
+  noticesArrived(rootPid: number | undefined): boolean;
+}
+
 /**
  * The synthetic-file offset cells guests posted on their images' attachment ports, served to the
  * fs kernel by id. A lane posts a cell before it installs the file's kernel slot, on another
- * channel, so a kernel request can arrive first and waits for the post. Each wait ends: with the
- * post, which an image's stop waits for because the image counts it, or with the description's
- * release. The kernel asks only while the description is open, so the release always follows,
- * and comes once the description's last holder closes it or exits.
+ * channel, so a kernel request can arrive first and waits for the post.
+ *
+ * Each wait ends. The installing lane counts its post before it installs, and the kernel asks only
+ * after the install, so by the time a request arrives its post is counted on its image's join.
+ * While some image of the installer's root still has counted notices in flight, the post may be
+ * among them and the request waits. Once none does, an id still unknown can no longer arrive: the
+ * image that counted it stopped, and its join released, before the post was delivered. The
+ * request is then answered `undefined`, and the kernel fails the operation `EIO`. A request also
+ * ends with the description's release: the kernel asks only while the description is open, so the
+ * release follows. When the installer's process is gone, every root's images are checked.
  *
  * What the page holds goes with the kernel's release, the guest's withdrawal of a refused install,
  * or the poster's root: a root's retirement drops every cell its processes posted, including one
@@ -24,7 +46,9 @@ export class ServedCursors {
   readonly #posted = new Map<string, PostedCursor>();
   /** Ids the kernel released before their posts arrived. */
   readonly #releasedEarly = new Set<string>();
-  readonly #waiting = new Map<string, ((cell: SharedArrayBuffer | undefined) => void)[]>();
+  readonly #waiting = new Map<string, WaitingRequest[]>();
+
+  constructor(private readonly host: ServedCursorsHost) {}
 
   /** Cells the page holds now. */
   get size(): number {
@@ -45,15 +69,37 @@ export class ServedCursors {
     this.#settle(cursorId, cell);
   }
 
-  /** Cursor `cursorId`'s cell, once posted; `undefined` if its description goes first. */
-  cursor(cursorId: string): Promise<SharedArrayBuffer | undefined> {
+  /**
+   * Cursor `cursorId`'s cell, which a lane of fs context `installer` posted. `undefined` when the
+   * description goes first, when the post can no longer arrive, or when another root posted it.
+   */
+  cursor(cursorId: string, installer: number): Promise<SharedArrayBuffer | undefined> {
+    const rootPid = this.host.rootOf(installer);
     const posted = this.#posted.get(cursorId);
-    if (posted) return Promise.resolve(posted.cell);
+    if (posted) {
+      const foreign = rootPid !== undefined && posted.rootPid !== rootPid;
+      return Promise.resolve(foreign ? undefined : posted.cell);
+    }
+    if (this.host.noticesArrived(rootPid)) return Promise.resolve(undefined);
     return new Promise((resolve) => {
+      const request = { rootPid, resolve };
       const waiting = this.#waiting.get(cursorId);
-      if (waiting) waiting.push(resolve);
-      else this.#waiting.set(cursorId, [resolve]);
+      if (waiting) waiting.push(request);
+      else this.#waiting.set(cursorId, [request]);
     });
+  }
+
+  /**
+   * An image of root `rootPid` had a notice dispatched or its join released: a request of that
+   * root, or of an unknown one, whose post can no longer arrive is answered `undefined`.
+   */
+  noticed(rootPid: number): void {
+    for (const [cursorId, requests] of this.#waiting) {
+      const kept = requests.filter((request) => !this.#lost(request, rootPid));
+      if (kept.length === requests.length) continue;
+      if (kept.length) this.#waiting.set(cursorId, kept);
+      else this.#waiting.delete(cursorId);
+    }
   }
 
   /**
@@ -72,8 +118,8 @@ export class ServedCursors {
   }
 
   /**
-   * Root `rootPid` retired: the cells its processes posted go. A request for one after this waits
-   * for the description's release, which the root's exit brings.
+   * Root `rootPid` retired: the cells its processes posted go. No image of the root is left, so a
+   * request for one after this is answered `undefined`.
    */
   rootRetired(rootPid: number): void {
     for (const [cursorId, posted] of this.#posted) {
@@ -82,10 +128,18 @@ export class ServedCursors {
     this.#releasedEarly.clear();
   }
 
+  /** Answers `request` with `undefined` when its post can no longer arrive. */
+  #lost(request: WaitingRequest, rootPid: number): boolean {
+    if (request.rootPid !== undefined && request.rootPid !== rootPid) return false;
+    if (!this.host.noticesArrived(request.rootPid)) return false;
+    request.resolve(undefined);
+    return true;
+  }
+
   #settle(cursorId: string, cell: SharedArrayBuffer | undefined): void {
     const waiting = this.#waiting.get(cursorId);
     if (!waiting) return;
     this.#waiting.delete(cursorId);
-    for (const resolve of waiting) resolve(cell);
+    for (const request of waiting) request.resolve(cell);
   }
 }

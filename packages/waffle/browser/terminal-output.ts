@@ -141,15 +141,34 @@ function writeWord(bytes: Uint8Array, at: number, word: number): void {
   bytes[at + 3] = (word >>> 24) & 255;
 }
 
-function readWord(bytes: Uint8Array, at: number): number {
-  return (
-    (bytes[at]! | (bytes[at + 1]! << 8) | (bytes[at + 2]! << 16) | (bytes[at + 3]! << 24)) >>> 0
-  );
+/** The little-endian word at ring position `index`, read in place. */
+function ringWord(ring: Uint8Array, index: number): number {
+  const capacity = typedArrayLength(ring);
+  let word = 0;
+  for (let byte = 0; byte < ORDER_BYTES; byte++) {
+    word |= ring[((index + byte) >>> 0) % capacity]! << (byte * 8);
+  }
+  return word >>> 0;
 }
 
 /** Sequence `a` was taken before `b`: the order word wraps, so compare by signed distance. */
 function before(a: number, b: number): boolean {
   return ((a - b) | 0) < 0;
+}
+
+/**
+ * Where a buffer's head record stands against the order word the pass read: taken before it, so
+ * delivered in order; taken after it, so held for a later pass; or farther after it than any
+ * honest record can be, so delivered at once in buffer order and never held.
+ */
+const HeadPlace = { ORDERED: 0, HELD: 1, STRAY: 2 } as const;
+type HeadPlace = (typeof HeadPlace)[keyof typeof HeadPlace];
+
+/** A buffer with a record to deliver in this pass, and its head record's sequence number. */
+interface Head {
+  readonly reader: TerminalOutputReader;
+  sequence: number;
+  stray: boolean;
 }
 
 /** A root's order word, which its budget and every image's writer map. */
@@ -255,25 +274,9 @@ export class TerminalOutputReader {
     if (this.retired) return;
     this.granted -= atomicsExchange(this.state, H.credit, NO_CREDIT);
   }
-  /**
-   * Offers buffered records in order. A short delivery keeps the rest buffered and returns
-   * "blocked"; drain again after the destination reports room. A drain requested from inside
-   * a delivery is part of the running pass: that delivery's returned count decides it.
-   */
-  drain(deliver: TerminalOutputDelivery): "idle" | "blocked" {
-    if (this.draining) return "blocked";
-    this.draining = true;
-    try {
-      while (this.pending()) if (!this.deliverRecord(deliver)) return "blocked";
-      return "idle";
-    } finally {
-      this.draining = false;
-    }
-  }
   /** The oldest buffered record's sequence number; read only while bytes are pending. */
   headSequence(): number {
-    const read = atomicsLoad(this.state, H.read);
-    return readWord(copyOut(this.ring, read + SEQUENCE_OFFSET, ORDER_BYTES), 0);
+    return ringWord(this.ring, atomicsLoad(this.state, H.read) + SEQUENCE_OFFSET);
   }
   /**
    * Offers the oldest buffered record. False when the destination took it short, or when this is
@@ -298,8 +301,7 @@ export class TerminalOutputReader {
   }
   private deliverRecord(deliver: TerminalOutputDelivery): boolean {
     const read = atomicsLoad(this.state, H.read);
-    const head = copyOut(this.ring, read, RECORD_BYTES);
-    const word = readWord(head, 0);
+    const word = ringWord(this.ring, read);
     const target = word & STDERR ? 2 : 1;
     const length = word & ~STDERR;
     const data = copyOut(this.ring, read + RECORD_BYTES, length);
@@ -315,7 +317,7 @@ export class TerminalOutputReader {
     copyIn(
       this.ring,
       read + accepted,
-      header(target, length - accepted, readWord(head, SEQUENCE_OFFSET)),
+      header(target, length - accepted, ringWord(this.ring, read + SEQUENCE_OFFSET)),
     );
     this.release(read, accepted);
     return false;
@@ -358,13 +360,25 @@ export class TerminalOutputReader {
  * then was being written, so it overlaps every record that took a number after its own, and may
  * come after them: the page never waits on a writer, and an image that stopped mid-write leaves a
  * gap it passes over. A write that returned before another began has published, so it comes first.
+ *
+ * Every record a writer holds unread was accepted within the budget, so an honest head record is
+ * never more than `budget / RECORD_BYTES` numbers after the word the pass read. A head farther after
+ * it was stamped by a Worker that forged its record or moved the shared word back: it is delivered
+ * at once in buffer order rather than held. A head before the word, by any distance, is delivered
+ * in order already, so moving the word forward holds nothing either. No image can hold back
+ * another's output by moving the word far; one that keeps nudging it back within that range can
+ * delay the others while it does.
  */
 export class TerminalOutputBudget {
   readonly readers = new SetConstructor<TerminalOutputReader>();
   private servicing = false;
   private readonly order = createTerminalOrder();
   private readonly orderWord = new Int32ArrayConstructor(this.order, 0, 1);
-  constructor(readonly budget = TERMINAL_OUTPUT_BUDGET) {}
+  /** How far after the word an honest head record's number can be. */
+  private readonly window: number;
+  constructor(readonly budget = TERMINAL_OUTPUT_BUDGET) {
+    this.window = Math.floor(budget / RECORD_BYTES);
+  }
   /** A new image's buffer under this root. */
   open(capacity?: number): TerminalOutputReader {
     const reader = createTerminalOutput(capacity, this.order);
@@ -408,27 +422,37 @@ export class TerminalOutputBudget {
       });
     }
   }
-  /** Delivers the records published below the order word, oldest first. True when blocked. */
+  /**
+   * Delivers the records published below the order word, oldest first. True when blocked. The
+   * buffers' heads are read once per pass; after a delivery only that buffer's head is read again.
+   */
   private deliverInOrder(deliver: TerminalOutputDelivery): boolean {
     const bound = atomicsLoad(this.orderWord, ORDER_WORD);
+    const heads: Head[] = [];
+    setForEach(this.readers, (reader) => {
+      const head: Head = { reader, sequence: 0, stray: false };
+      if (this.refresh(head, bound)) heads[heads.length] = head;
+    });
     for (;;) {
-      const oldest = this.oldest(bound);
-      if (!oldest) return false;
-      if (!oldest.deliverNext(deliver)) return true;
+      const index = oldestHead(heads);
+      if (index < 0) return false;
+      const head = heads[index]!;
+      if (!head.reader.deliverNext(deliver)) return true;
+      if (!this.refresh(head, bound)) heads.splice(index, 1);
     }
   }
-  /** The buffer whose head record took the smallest sequence number below `bound`. */
-  private oldest(bound: number): TerminalOutputReader | undefined {
-    let oldest: TerminalOutputReader | undefined;
-    let oldestSequence = bound;
-    setForEach(this.readers, (reader) => {
-      if (!reader.pending()) return;
-      const sequence = reader.headSequence();
-      if (!before(sequence, oldestSequence)) return;
-      oldest = reader;
-      oldestSequence = sequence;
-    });
-    return oldest;
+  /** Reads `head`'s buffer's head record. False when it has none to deliver in this pass. */
+  private refresh(head: Head, bound: number): boolean {
+    if (!head.reader.pending()) return false;
+    head.sequence = head.reader.headSequence();
+    const place = this.place(head.sequence, bound);
+    head.stray = place === HeadPlace.STRAY;
+    return place !== HeadPlace.HELD;
+  }
+  private place(sequence: number, bound: number): HeadPlace {
+    const distance = (sequence - bound) | 0;
+    if (distance < 0) return HeadPlace.ORDERED;
+    return distance < this.window ? HeadPlace.HELD : HeadPlace.STRAY;
   }
   /** True when a writer has bytes, or wants credit that is now free. */
   private parkAll(): boolean {
@@ -441,12 +465,13 @@ export class TerminalOutputBudget {
     return again;
   }
   /**
-   * The reader's head record took its number before now. Every published record did; one a
-   * Worker stamped with a number not yet taken waits, so the pass never spins on it.
+   * The reader's head record took its number before now, or is a stray. Every published record
+   * did; one a Worker stamped with a number not yet taken waits, so the pass never spins on it.
    */
   private deliverable(reader: TerminalOutputReader): boolean {
     if (!reader.pending()) return false;
-    return before(reader.headSequence(), atomicsLoad(this.orderWord, ORDER_WORD));
+    const bound = atomicsLoad(this.orderWord, ORDER_WORD);
+    return this.place(reader.headSequence(), bound) !== HeadPlace.HELD;
   }
   private distribute(): void {
     const wanting: TerminalOutputReader[] = [];
@@ -466,6 +491,17 @@ export class TerminalOutputBudget {
       pool -= share;
     }
   }
+}
+
+/** The head to deliver next: the first stray in buffer order, else the smallest number. */
+function oldestHead(heads: readonly Head[]): number {
+  let oldest = -1;
+  for (let index = 0; index < heads.length; index++) {
+    const head = heads[index]!;
+    if (head.stray) return index;
+    if (oldest < 0 || before(head.sequence, heads[oldest]!.sequence)) oldest = index;
+  }
+  return oldest;
 }
 
 /** Worker side: blocking and immediate writes into a page-drained buffer. */

@@ -152,10 +152,16 @@ carries. The image counts the post as it counts a pipe notice, so an exec or sto
 and a refused install withdraws it. Another lane reads, seeks, tells and polls with
 `ENDPOINT_IO`, which the kernel runs on the cell: it asks the page for the cell the first time it
 needs it, waiting for the post if the request arrives first, and drops it, and tells the page to
-drop it, once the description is gone. The kernel asks only while the description is open, so
-the page answers every request: with the cell, or, once the description is gone, with nothing,
-and the operation fails with `EBADF`. A post that arrives after its description is gone is
-dropped on arrival. `fd_read` claims the span it reads, so reads from both lanes never overlap.
+drop it, once the description is gone. The request names the fs context that installed the
+description, and the page serves only a cell posted under that context's root. Every request is
+answered. The kernel asks only while the description is open, so the description's release
+always follows, and an operation the description outlived fails with `EBADF`. The installing lane
+counts its post before it installs, so by the time a request arrives the post is counted on its
+image. While an image of the root still has counted notices in flight, the request waits. Once
+none does, an id still unknown was lost with an image whose stop gave up waiting for it: the page
+answers with nothing, and every operation on that description from another lane fails with `EIO`,
+while the opening lane keeps its own offset. A post that arrives after its description is gone
+is dropped on arrival. `fd_read` claims the span it reads, so reads from both lanes never overlap.
 `fd_seek` needs `fd_seek` in the slot's grant, and reading the offset (`fd_tell`, or `fd_seek` by
 0 from it) either right; polling needs the right to poll. A root's retirement drops every cell its
 processes posted, including one whose lane was killed before installing it.

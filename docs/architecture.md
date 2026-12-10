@@ -348,7 +348,13 @@ records published below that word's current value, oldest first. A write that re
 another began comes out first, so a thread's output precedes what its joiner prints after it.
 Writes in progress at once may come out in either order, and a Worker that stopped mid-write
 leaves a number the page passes over rather than waits for. A record the destination took only
-part of holds back every later record until `outputDrained`.
+part of holds back every later record until `outputDrained`. Every record a writer holds unread
+fits in the root's budget, so an honest record's number is never more than the budget in 8-byte
+headers (8192 at 64 KiB) after the word. A head record farther after the word than that is
+delivered at once in buffer order instead of waiting, and one before it by any distance is
+delivered in order already. A Worker that forges its record's number or moves the shared word far
+cannot hold back another Worker's output, though one that keeps nudging the word back within that
+range can delay it while it does.
 
 Accepted bytes belong to the root's terminal, not to the process that wrote them. All writers
 under one root share one 64 KiB budget, headers included. A writer stores bytes only with

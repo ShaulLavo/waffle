@@ -121,19 +121,29 @@ export interface RelayLanes {
   readonly faults: Error[];
   /** The page's posted synthetic-file cursors, as the process broker keeps them. */
   readonly cursors: ServedCursors;
+  /** Cursors lane A posted, in order. */
+  readonly postedCursors: string[];
   /** Cursors the kernel asked the page for, in order. */
   readonly cursorRequests: string[];
+  /** The fs context each request named as the description's installer, in order. */
+  readonly cursorInstallers: number[];
   /** Cursors whose descriptions the kernel said are gone, in order. */
   readonly releasedCursors: string[];
   /**
    * Hold lane A's cursor posts back from the page, as a post still in flight on the image's
-   * attachment port is; the returned call delivers them.
+   * attachment port is. `deliver` hands them to the page; `lose` drops them, as an image whose
+   * join released before they arrived does.
    */
-  holdCursorPosts(): () => void;
+  holdCursorPosts(): HeldCursorPosts;
   /** The root's page terminal: lane B writes it through a buffer of its own. */
   readonly terminal: RootTerminal;
   /** A pipe `lane` (A by default) installs. */
   pipe(options?: PipeOptions, lane?: KernelLane): RelayPipe;
+}
+
+interface HeldCursorPosts {
+  deliver(): void;
+  lose(): void;
 }
 
 /** Start lane B in `worker` on `connection`, and run each operation in order. */
@@ -182,10 +192,16 @@ export async function withRelayLanes(run: (lanes: RelayLanes) => Promise<void>):
   const unmapped: string[] = [];
   const faults: Error[] = [];
   const terminal = new RootTerminal();
-  const cursors = new ServedCursors();
-  const cursorRequests: string[] = [];
-  const releasedCursors: string[] = [];
   let heldPosts: (() => void)[] | undefined;
+  // The root's one image counts each post it holds back; nothing else is in flight.
+  const cursors = new ServedCursors({
+    rootOf: () => CURSOR_ROOT,
+    noticesArrived: () => heldPosts === undefined,
+  });
+  const postedCursors: string[] = [];
+  const cursorRequests: string[] = [];
+  const cursorInstallers: number[] = [];
+  const releasedCursors: string[] = [];
   let a: KernelLane | undefined;
   let worker: Worker | undefined;
   const controllers = new Map<string, PipeController>();
@@ -200,9 +216,10 @@ export async function withRelayLanes(run: (lanes: RelayLanes) => Promise<void>):
       },
       unmap: (id) => unmapped.push(id),
       fault: (error) => faults.push(error),
-      cursor: (id) => {
+      cursor: (id, installer) => {
         cursorRequests.push(id);
-        return cursors.cursor(id);
+        cursorInstallers.push(installer);
+        return cursors.cursor(id, installer);
       },
       cursorReleased: (id) => {
         releasedCursors.push(id);
@@ -221,6 +238,7 @@ export async function withRelayLanes(run: (lanes: RelayLanes) => Promise<void>):
     a.fs.publishCursors({
       post: (cell) => {
         const id = crypto.randomUUID();
+        postedCursors.push(id);
         const post = () => cursors.post(CURSOR_ROOT, id, cell);
         if (heldPosts) heldPosts.push(post);
         else post();
@@ -228,13 +246,15 @@ export async function withRelayLanes(run: (lanes: RelayLanes) => Promise<void>):
       },
       withdraw: (id) => cursors.withdrawn(id),
     });
-    const holdCursorPosts = () => {
+    const holdCursorPosts = (): HeldCursorPosts => {
       const held: (() => void)[] = [];
       heldPosts = held;
-      return () => {
+      const end = (arrive: boolean) => {
         heldPosts = undefined;
-        for (const post of held) post();
+        if (arrive) for (const post of held) post();
+        cursors.noticed(CURSOR_ROOT);
       };
+      return { deliver: () => end(true), lose: () => end(false) };
     };
     worker = new Worker(new URL("./relay-lane-worker.ts", import.meta.url).href, {
       type: "module",
@@ -276,7 +296,9 @@ export async function withRelayLanes(run: (lanes: RelayLanes) => Promise<void>):
       unmapped,
       faults,
       cursors,
+      postedCursors,
       cursorRequests,
+      cursorInstallers,
       releasedCursors,
       holdCursorPosts,
       terminal,

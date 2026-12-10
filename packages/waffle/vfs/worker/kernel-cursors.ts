@@ -20,7 +20,9 @@ export class KernelCursors {
   /** The relay, loaded on first use. */
   server(): Promise<CursorRelay> {
     this.relay ??= import("./cursor-relay.js").then(({ CursorRelay }) => {
-      this.loaded = new CursorRelay({ map: (cursorId) => this.request(cursorId) });
+      this.loaded = new CursorRelay({
+        map: (cursorId, installer) => this.request(cursorId, installer),
+      });
       return this.loaded;
     });
     return this.relay;
@@ -35,10 +37,11 @@ export class KernelCursors {
     this.emit()?.({ type: CursorEventType.RELEASED, cursor: cursorId });
   }
 
-  private request(cursorId: string): Promise<SharedArrayBuffer | undefined> {
+  private request(cursorId: string, installer: number): Promise<SharedArrayBuffer | undefined> {
     return askPage(this.emit(), this.active(), (reply) => ({
       type: CursorEventType.REQUEST,
       cursor: cursorId,
+      installer,
       reply,
     }));
   }

@@ -471,7 +471,7 @@ export class VfsWorkerHostClient {
     };
     if (!server) return answer(undefined);
     let cell: Promise<SharedArrayBuffer | undefined> = Promise.resolve(undefined);
-    isolate(() => (cell = server.cursor(data.cursor)));
+    isolate(() => (cell = server.cursor(data.cursor, data.installer)));
     void cell.then(answer, () => answer(undefined));
   }
 
@@ -1548,10 +1548,10 @@ export interface KernelEndpointServer {
   /** The kernel could not release a ring reference it held, so the reference leaked. */
   fault(error: Error): void;
   /**
-   * Synthetic-file cursor `cursorId`'s cell, once a lane posted it; `undefined` once nothing will.
-   * The page keeps the cell for the kernel until `cursorReleased`.
+   * Synthetic-file cursor `cursorId`'s cell, once a lane of fs context `installer` posted it;
+   * `undefined` once nothing will. The page keeps the cell for the kernel until `cursorReleased`.
    */
-  cursor(cursorId: string): Promise<SharedArrayBuffer | undefined>;
+  cursor(cursorId: string, installer: number): Promise<SharedArrayBuffer | undefined>;
   /** The description that installed cursor `cursorId` is gone. */
   cursorReleased(cursorId: string): void;
 }

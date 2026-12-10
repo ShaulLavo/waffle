@@ -32,7 +32,16 @@ export interface EndpointSlotRequest {
   /** A pipe end's ring, which the table holds for the installing lane when it can. */
   readonly ring?: PipeRing;
   /** A synthetic file's shared cursor, by the id its installing lane published it under. */
-  readonly cursor?: string;
+  readonly cursor?: SharedCursorBinding;
+}
+
+/**
+ * A synthetic file's shared cursor: the id its installing lane posted the cell under, and that
+ * lane's fs context. The page serves the cell for the root that context belongs to.
+ */
+export interface SharedCursorBinding {
+  readonly id: string;
+  readonly installer: number;
 }
 
 /** What an `INSTALL_PIPE` asks for: both ends of a new pipe. */
@@ -88,7 +97,10 @@ function deviceHasUnit(deviceKind: number, unit: number): boolean {
  * The device resource endpoint `endpointId` names, with `cursor` for a synthetic file: refuses an
  * unknown device kind, a unit its kind does not have, and a cursor on anything but a synthetic file.
  */
-function deviceResource(endpointId: number, cursor: string | undefined): CanonicalOfdResource {
+function deviceResource(
+  endpointId: number,
+  cursor: SharedCursorBinding | undefined,
+): CanonicalOfdResource {
   const deviceKind = deviceKindOf(endpointId);
   const unit = deviceUnitOf(endpointId);
   if (!deviceHasUnit(deviceKind, unit)) {

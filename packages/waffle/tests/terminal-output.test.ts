@@ -146,7 +146,7 @@ describe("bounded terminal output buffer", () => {
   });
 
   test("short deliveries keep the rest buffered in order, across targets", () => {
-    const { reader, writer } = granted(64);
+    const { budget, reader, writer } = granted(64);
     expect(writer.tryWrite(1, [Uint8Array.of(1, 2, 3), Uint8Array.of(4)])).toBe(4);
     expect(writer.tryWrite(2, [Uint8Array.of(5, 6)])).toBe(2);
     const seen: [number, number[]][] = [];
@@ -157,10 +157,11 @@ describe("bounded terminal output buffer", () => {
       if (count) seen.push([target, Array.from(data.subarray(0, count))]);
       return count;
     };
-    expect(reader.drain(deliver)).toBe("blocked");
+    budget.service(deliver);
     expect(reader.pending()).toBe(8 + 1 + 8 + 2);
     room = 100;
-    expect(reader.drain(deliver)).toBe("idle");
+    budget.service(deliver);
+    expect(reader.pending()).toBe(0);
     expect(seen).toEqual([
       [1, [1, 2, 3]],
       [1, [4]],
@@ -191,10 +192,10 @@ describe("bounded terminal output buffer", () => {
       first = false;
       seen.push(data[0]!);
       budget.service(deliver);
-      expect(reader.drain(deliver)).toBe("blocked");
+      expect(reader.deliverNext(deliver)).toBe(false);
       return 1;
     };
-    expect(reader.drain(deliver)).toBe("blocked");
+    budget.service(deliver);
     expect(seen).toEqual([1]);
     budget.service(deliver);
     expect(seen).toEqual([1, 2, 3, 4]);
@@ -210,12 +211,12 @@ describe("bounded terminal output buffer", () => {
       calls++;
       if (calls > 3) throw new Error("drain spun without progress");
       budget.service(deliver);
-      reader.drain(deliver);
+      reader.deliverNext(deliver);
       return 0;
     };
     budget.service(deliver);
     expect(calls).toBe(1);
-    expect(reader.drain(deliver)).toBe("blocked");
+    budget.service(deliver);
     expect(calls).toBe(2);
     expect(reader.pending()).toBe(9);
   });
@@ -257,7 +258,7 @@ describe("bounded terminal output buffer", () => {
 
   test("close and revocation stop writers without discarding accepted bytes", () => {
     let active = true;
-    const { reader, writer } = granted(16, {
+    const { budget, reader, writer } = granted(16, {
       checkActive() {
         if (!active) throw new Error("revoked");
       },
@@ -270,39 +271,39 @@ describe("bounded terminal output buffer", () => {
     active = false;
     expect(() => writer.tryWrite(1, [Uint8Array.of(1)])).toThrow("revoked");
     const delivered: number[] = [];
-    expect(reader.drain((_target, data) => delivered.push(...data) && data.length)).toBe("idle");
+    budget.service((_target, data) => delivered.push(...data) && data.length);
     expect(delivered).toEqual([9, 9]);
   });
 
   test("flush waits for delivery and gives up when stopped", () => {
-    const { reader, writer } = granted(16);
+    const { budget, writer } = granted(16);
     expect(writer.flush(() => false)).toBe(true);
     writer.tryWrite(1, [Uint8Array.of(1)]);
     expect(writer.flush(() => true)).toBe(false);
-    reader.drain(accept);
+    budget.service(accept);
     expect(writer.flush(() => false)).toBe(true);
   });
 
   test("an invalid delivery count fails loudly and keeps the bytes", () => {
-    const { reader, writer } = granted(16);
+    const { budget, reader, writer } = granted(16);
     writer.tryWrite(1, [Uint8Array.of(1, 2)]);
     for (const count of [3, -1, 0.5, Number.NaN]) {
       const deliver = () => count;
-      expect(() => reader.drain(deliver)).toThrow("invalid count");
+      expect(() => budget.service(deliver)).toThrow("invalid count");
     }
     expect(reader.pending()).toBe(10);
   });
 
   test("a throwing destination keeps the exact record for a later delivery", () => {
-    const { reader, writer } = granted(16);
+    const { budget, reader, writer } = granted(16);
     writer.tryWrite(2, [Uint8Array.of(1, 2, 3)]);
     const fail = () => {
       throw new Error("destination threw");
     };
-    expect(() => reader.drain(fail)).toThrow("destination threw");
+    expect(() => budget.service(fail)).toThrow("destination threw");
     expect(reader.pending()).toBe(11);
     const received: number[] = [];
-    reader.drain((target, data) => received.push(target, ...data) && data.length);
+    budget.service((target, data) => received.push(target, ...data) && data.length);
     expect(received).toEqual([2, 1, 2, 3]);
   });
 
@@ -391,6 +392,8 @@ describe("root terminal output budget", () => {
 describe("root write order", () => {
   /** The buffer's header ahead of its ring: eight 32-bit words. */
   const RING_HEADER_BYTES = 32;
+  /** How far after the word an honest record's number can be: the default budget in records. */
+  const WINDOW = 65536 / 8;
   const text = new TextEncoder();
   const decoder = new TextDecoder();
 
@@ -463,18 +466,64 @@ describe("root write order", () => {
     expect(delivered).toBe("early late");
   });
 
-  test("a record stamped with a number not yet taken neither spins the page nor holds others", () => {
+  test("a record stamped far from the order word, on either side, is delivered and never held", () => {
+    for (const distance of [0x4000_0000, -0x4000_0000, WINDOW, -WINDOW - 1]) {
+      const { budget, readers, writers, deliver, out } = rootOf(2);
+      const [forged, honest] = writers;
+      expect(honest!.tryWrite(1, [text.encode("h")])).toBe(1);
+      expect(forged!.tryWrite(1, [text.encode("f")])).toBe(1);
+      // The Worker rewrites its own record's number, far past or far behind the order word.
+      const order = Atomics.load(new Int32Array(readers[0]!.connection.order), 0);
+      const ring = new DataView(readers[0]!.connection.buffer);
+      ring.setInt32(RING_HEADER_BYTES + 4, (order + distance) | 0, true);
+      budget.service(deliver);
+      // Far after the word, it goes first in buffer order: the forging image opened its buffer
+      // first. Far before it, its number is the oldest.
+      expect(out()).toBe("fh");
+    }
+  });
+
+  test("a record stamped just after the order word waits for the word, and holds only its image", () => {
     const { budget, readers, writers, deliver, out } = rootOf(2);
-    const [forged, honest] = writers;
-    expect(forged!.tryWrite(1, [text.encode("f")])).toBe(1);
-    // The Worker rewrites its own record's number far past the order word.
-    const order = Atomics.load(new Int32Array(readers[0]!.connection.order), 0);
+    const [early, honest] = writers;
+    expect(early!.tryWrite(1, [text.encode("e")])).toBe(1);
+    const order = new Int32Array(readers[0]!.connection.order);
     const ring = new DataView(readers[0]!.connection.buffer);
-    ring.setInt32(RING_HEADER_BYTES + 4, order + 0x4000_0000, true);
+    ring.setInt32(RING_HEADER_BYTES + 4, Atomics.load(order, 0) + 2, true);
     expect(honest!.tryWrite(1, [text.encode("h")])).toBe(1);
     budget.service(deliver);
     expect(out()).toBe("h");
     expect(readers[0]!.pending()).toBeGreaterThan(0);
+    // Its number is the next but one: once two more are taken, the word has passed it.
+    expect(honest!.tryWrite(1, [text.encode("i")])).toBe(1);
+    budget.service(deliver);
+    expect(out()).toBe("hi");
+    expect(honest!.tryWrite(1, [text.encode("j")])).toBe(1);
+    budget.service(deliver);
+    expect(out()).toBe("hiej");
+  });
+
+  test("one image moving the shared order word far does not stall another image's output", () => {
+    const { budget, readers, writers, deliver, out } = rootOf(2);
+    const honest = writers[1]!;
+    expect(honest.tryWrite(1, [text.encode("before ")])).toBe(7);
+    // The forging image never touches the honest image's buffer, only the shared word.
+    Atomics.add(new Int32Array(readers[0]!.connection.order), 0, 0x8000_0000 | 0);
+    budget.service(deliver);
+    expect(honest.tryWrite(1, [text.encode("after")])).toBe(5);
+    budget.service(deliver);
+    expect(out()).toBe("before after");
+    // It keeps writing past a whole budget, and every byte comes out.
+    let accepted = 0;
+    const line = text.encode("y".repeat(64));
+    while (accepted < 4 * 65536) {
+      const count = honest.tryWrite(1, [line]);
+      if (count < 0) budget.service(deliver);
+      else accepted += count;
+    }
+    budget.service(deliver);
+    expect(out().length).toBe(12 + accepted);
+    expect(readers[1]!.pending()).toBe(0);
   });
 
   test("order survives the order word wrapping", () => {

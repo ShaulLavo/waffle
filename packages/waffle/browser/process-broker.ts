@@ -182,7 +182,10 @@ export class BrowserProcessBroker {
   private readonly launches: AdapterLaunches;
   private readonly terminalOutputs: TerminalOutputs;
   /** Synthetic-file offset cells guests posted, which the fs kernel maps to relay them. */
-  private readonly cursors = new ServedCursors();
+  private readonly cursors = new ServedCursors({
+    rootOf: (context) => this.images.rootPidForContextKey(context),
+    noticesArrived: (rootPid) => this.owners.host.joins.noticesArrived(rootPid),
+  });
   private readonly images: ProcessImages;
   private readonly fences = new Map<number, Promise<void>>();
   private readonly diagnostics: StartupDiagnostics;
@@ -254,6 +257,7 @@ export class BrowserProcessBroker {
       attachPipe: (handle, rootPid) => this.pipes.attach(handle, rootPid),
       postCursor: (rootPid, cursorId, cell) => this.cursors.post(rootPid, cursorId, cell),
       withdrawCursor: (cursorId) => this.cursors.withdrawn(cursorId),
+      attachmentsNoticed: (rootPid) => this.cursors.noticed(rootPid),
       bindPipe: (reservation, fdflags) => this.pipes.bind(reservation, fdflags),
       releasePipe: (reservation) => this.pipes.release(reservation),
       settlePorts: (key) => this.images.settleOwnerPorts(key),

@@ -796,6 +796,8 @@ type CursorEventType = (typeof CursorEventType)[keyof typeof CursorEventType];
 interface HostCursorRequestNotification {
   readonly type: typeof CursorEventType.REQUEST;
   readonly cursor: string;
+  /** The fs context that installed the description, whose lane posted the cell. */
+  readonly installer: number;
   readonly reply: MessagePort;
 }
 

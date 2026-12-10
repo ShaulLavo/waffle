@@ -8,6 +8,11 @@ import { ServedCursors } from "../browser/process-broker/served-cursors.js";
 import { PipeController } from "../proc/pipes.js";
 import { WorkerPipeBroker } from "../proc/worker-pipes.js";
 
+/** The pipe tests here ask for no cursor. */
+function servedCursors(): ServedCursors {
+  return new ServedCursors({ rootOf: () => undefined, noticesArrived: () => true });
+}
+
 test("a directory is unmapped once every image that mapped it stopped with proof", async () => {
   const directories = new MappedDirectories();
   const first = {};
@@ -102,7 +107,7 @@ test("the page's pipe-ring server charges a pipe the kernel maps to the pipe's r
   const pipe = attachedPipe(ROOT_PID);
   const errors: unknown[] = [];
   try {
-    const server = kernelEndpointServer(pipe.pipes, kernel, new ServedCursors(), (error) =>
+    const server = kernelEndpointServer(pipe.pipes, kernel, servedCursors(), (error) =>
       errors.push(error),
     );
     expect(server.map(pipe.id)?.id).toBe(pipe.id);
@@ -125,7 +130,7 @@ test("a pipe the kernel maps with no adopted root is served and reported", async
     const pipe = attachedPipe(root);
     const errors: unknown[] = [];
     try {
-      const server = kernelEndpointServer(pipe.pipes, kernel, new ServedCursors(), (error) =>
+      const server = kernelEndpointServer(pipe.pipes, kernel, servedCursors(), (error) =>
         errors.push(error),
       );
       // Served even so, or the ring reference the kernel maps it to release would leak.

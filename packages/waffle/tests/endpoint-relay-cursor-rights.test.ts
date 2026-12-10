@@ -80,7 +80,7 @@ test(
   "B polls a synthetic file with the right to poll alone, and not without it",
   async () => {
     await withRelayLanes(async ({ a, b }) => {
-      const pollOnly = await narrowed(a, b, RIGHT_FD_READ | RIGHT_POLL_FD_READWRITE);
+      const pollOnly = await narrowed(a, b, RIGHT_POLL_FD_READWRITE);
       expect(await relayed(b, pollOnly, RelayIo.POLL)).toEqual({ error: 0 });
       const readiness = await b.run<Readiness>(RelayLaneOp.READINESS, pollOnly.fd);
       expect(readiness.readable).toBe(true);

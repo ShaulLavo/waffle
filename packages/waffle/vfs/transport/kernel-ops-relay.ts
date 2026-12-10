@@ -87,7 +87,8 @@ async function serveCursorIo(
   if (!relay || file === undefined) throw unrelayed();
   const target = {
     kind: RelayTargetKind.CURSOR,
-    cursor: held.cursor,
+    cursor: held.cursor.id,
+    installer: held.cursor.installer,
     length: syntheticFileLength(file),
     descriptionId: held.ofd.id,
     open: () => !held.ofd.isClosed,

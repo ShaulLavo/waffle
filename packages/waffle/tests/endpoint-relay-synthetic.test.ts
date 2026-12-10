@@ -1,5 +1,7 @@
 import { expect, test } from "bun:test";
-import { EBADF, EINVAL, ENOTSUP } from "../core/control/errno.js";
+import { EBADF, EINVAL, EIO, ENOTSUP } from "../core/control/errno.js";
+import { OpenDescription } from "../core/descriptors.js";
+import { createSyntheticFile } from "../core/devices.js";
 import {
   RIGHT_FD_FILESTAT_GET,
   RIGHT_FD_READ,
@@ -14,7 +16,7 @@ import {
   syntheticFileText,
   type SyntheticFileName,
 } from "../core/synthetic-files.js";
-import { describeSlot } from "../vfs/transport/slot-description.js";
+import { describeSlot, reserveSlot } from "../vfs/transport/slot-description.js";
 import {
   RelayLaneOp,
   filestatLane,
@@ -205,9 +207,9 @@ test(
 test(
   "a relayed operation that reaches the kernel before A's cursor post waits for it",
   async () => {
-    await withRelayLanes(async ({ a, b, holdCursorPosts }) => {
+    await withRelayLanes(async ({ a, b, holdCursorPosts, cursorInstallers, identity }) => {
       const text = syntheticFileText(SyntheticFile.HOSTS, a.fs.machineId)!;
-      const deliver = holdCursorPosts();
+      const { deliver } = holdCursorPosts();
       const fd = openPath(a, etc(SyntheticFile.HOSTS), SYNTHETIC_RIGHTS);
       let answered = false;
       const reply = b.run<ReadResult>(RelayLaneOp.READ, fd, { count: 4 }).finally(() => {
@@ -217,6 +219,8 @@ test(
       expect(answered).toBe(false);
       deliver();
       expect(await reply).toEqual({ errno: 0, text: text.slice(0, 4) });
+      // The request names the context that installed the description: A's process.
+      expect(cursorInstallers).toEqual([identity.contextKey]);
     });
   },
   TEST_CAP_MS,
@@ -273,7 +277,7 @@ test(
   "a close while B waits for A's post fails B's operation, and the late post is dropped",
   async () => {
     await withRelayLanes(async ({ a, b, cursors, releasedCursors, holdCursorPosts }) => {
-      const deliver = holdCursorPosts();
+      const { deliver } = holdCursorPosts();
       const fd = openPath(a, etc(SyntheticFile.HOSTS), SYNTHETIC_RIGHTS);
       const reply = b.run<ReadResult>(RelayLaneOp.READ, fd, { count: 4 });
       await blockedWindow();
@@ -290,17 +294,59 @@ test(
 );
 
 test(
-  "B's first operation after A's root retired with the cell ends with the description's close",
+  "B's first operation after A's root retired with the cell fails EIO: no image is left to post it",
   async () => {
     await withRelayLanes(async ({ a, b, cursors, releasedCursors }) => {
       const fd = openPath(a, etc(SyntheticFile.HOSTS), SYNTHETIC_RIGHTS);
       cursors.rootRetired(CURSOR_ROOT);
-      const reply = b.run<ReadResult>(RelayLaneOp.READ, fd, { count: 4 });
-      await blockedWindow();
+      expect((await b.run<ReadResult>(RelayLaneOp.READ, fd, { count: 4 })).errno).toBe(EIO);
       // The root's exit closes its descriptions; here A closes the last one.
       expect(a.call("fd_close", fd)).toBe(0);
-      expect((await reply).errno).toBe(EBADF);
       await eventually(() => releasedCursors.length, 1);
+      expect(cursors.size).toBe(0);
+    });
+  },
+  TEST_CAP_MS,
+);
+
+test(
+  "B's operation on a cell whose post was lost fails EIO, and A's own reads go on",
+  async () => {
+    await withRelayLanes(async ({ a, b, cursors, holdCursorPosts }) => {
+      const text = syntheticFileText(SyntheticFile.HOSTS, a.fs.machineId)!;
+      const { lose } = holdCursorPosts();
+      const fd = openPath(a, etc(SyntheticFile.HOSTS), SYNTHETIC_RIGHTS);
+      let answered = false;
+      const reply = b.run<ReadResult>(RelayLaneOp.READ, fd, { count: 4 }).finally(() => {
+        answered = true;
+      });
+      await blockedWindow();
+      expect(answered).toBe(false);
+      // A's image stopped with the post undelivered, and its join released without it.
+      lose();
+      expect((await reply).errno).toBe(EIO);
+      expect((await b.run<ReadResult>(RelayLaneOp.READ, fd, { count: 4 })).errno).toBe(EIO);
+      expect(readText(a, fd, 4)).toEqual({ errno: 0, text: text.slice(0, 4) });
+      expect(a.call("fd_close", fd)).toBe(0);
+      expect(cursors.size).toBe(0);
+    });
+  },
+  TEST_CAP_MS,
+);
+
+/** A number the kernel holds for A's process without A's table knowing. */
+const KERNEL_RESERVED_FD = 1000;
+
+test(
+  "an install the kernel refuses withdraws the cursor A posted for it",
+  async () => {
+    await withRelayLanes(async ({ a, cursors, postedCursors }) => {
+      const text = syntheticFileText(SyntheticFile.HOSTS, a.fs.machineId)!;
+      const description = new OpenDescription(createSyntheticFile(SyntheticFile.HOSTS, text));
+      reserveSlot(a.fs.client, KERNEL_RESERVED_FD);
+      const rights = { rightsBase: SYNTHETIC_RIGHTS, rightsInheriting: 0n };
+      expect(() => a.wasi.descriptors.addAt(KERNEL_RESERVED_FD, description, rights)).toThrow();
+      expect(postedCursors).toHaveLength(1);
       expect(cursors.size).toBe(0);
     });
   },

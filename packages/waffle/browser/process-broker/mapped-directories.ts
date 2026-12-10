@@ -127,7 +127,7 @@ export function kernelEndpointServer(
     },
     unmap: (pipeId) => ledger.unmapped(pipeId),
     fault: report,
-    cursor: (cursorId) => cursors.cursor(cursorId),
+    cursor: (cursorId, installer) => cursors.cursor(cursorId, installer),
     cursorReleased: (cursorId) => cursors.released(cursorId),
   };
 }

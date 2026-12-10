@@ -1861,8 +1861,8 @@ export class SharedFilesystem {
       },
       unmap: (pipeId) => this.kernelUnmapped(pipeId),
       fault: (error) => server.fault(error),
-      cursor: (cursorId) =>
-        this.kernelStopped ? Promise.resolve(undefined) : server.cursor(cursorId),
+      cursor: (cursorId, installer) =>
+        this.kernelStopped ? Promise.resolve(undefined) : server.cursor(cursorId, installer),
       cursorReleased: (cursorId) => server.cursorReleased(cursorId),
     });
   }

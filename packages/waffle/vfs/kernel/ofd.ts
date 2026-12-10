@@ -43,6 +43,7 @@ import {
   pipeEndResource,
   type EndpointSlotRequest,
   type PipeSlotsRequest,
+  type SharedCursorBinding,
 } from "./endpoint-resource.js";
 import { boundEndpointGrant } from "./endpoint-grant.js";
 import { OfdResourceKind } from "./ofd-resource-kind.js";
@@ -124,7 +125,7 @@ export type CanonicalOfdResource =
        * A synthetic file's shared cursor, by the id its installing lane published it under: the
        * kernel relays the file's cursor operations to it for a lane that cannot map it.
        */
-      readonly cursor?: string;
+      readonly cursor?: SharedCursorBinding;
     };
 
 type DirectPlaneResourceKind = "pipe-end" | "socket-end" | "tty" | "device";
@@ -197,7 +198,7 @@ function buildLastRefDrop(ofd: CanonicalOfd): LastRefDrop | undefined {
     endpointId: res.deviceKind,
     descriptionId: ofd.id,
     slotDescId: ofd.slotDescId,
-    ...(res.cursor === undefined ? {} : { cursor: res.cursor }),
+    ...(res.cursor === undefined ? {} : { cursor: res.cursor.id }),
   };
 }
 
@@ -1002,7 +1003,9 @@ export class ProcessFdTable {
     incarnation: number,
     right: bigint,
     anyOf: boolean,
-  ): { readonly ofd: CanonicalOfd; readonly cursor: string; readonly unit: number } | undefined {
+  ):
+    | { readonly ofd: CanonicalOfd; readonly cursor: SharedCursorBinding; readonly unit: number }
+    | undefined {
     this.requireWasiRight(fd, incarnation, right, anyOf);
     const ofd = this.require(fd).ofd;
     const resource = ofd.resource;

@@ -10,13 +10,18 @@ import type { RelayReply } from "./pipe-ring-relay.js";
 
 /** Where the kernel maps the cursors of synthetic files it relays: the page they were posted to. */
 export interface CursorSource {
-  /** Cursor `cursorId`'s cell, or `undefined` once nothing serves it. */
-  map(cursorId: string): Promise<SharedArrayBuffer | undefined>;
+  /**
+   * Cursor `cursorId`'s cell, which fs context `installer`'s lane posted; `undefined` once the
+   * description is gone or the post can no longer arrive.
+   */
+  map(cursorId: string, installer: number): Promise<SharedArrayBuffer | undefined>;
 }
 
 /** A synthetic file's description whose offset a relayed operation moves. */
 export interface CursorRelayTarget {
   readonly cursor: string;
+  /** The fs context that installed the description, whose lane posted the cursor's cell. */
+  readonly installer: number;
   /** The file's length: its text is the same in every realm. */
   readonly length: number;
   /** The description (`CanonicalOfd.id`), the one user of the cursor's mapping. */
@@ -43,12 +48,14 @@ export class CursorRelay {
   /**
    * One operation on `target`'s offset. A description already gone is never mapped: the kernel
    * asks the page for a cursor only before it says the description is gone, on the same channel,
-   * so the page settles every request it gets.
+   * so the page settles every request it gets. A cell the page cannot serve for an open
+   * description was lost with the image that posted it, and every operation on it fails `EIO`.
    */
   async serve(target: CursorRelayTarget, op: number, request: Uint8Array, arg: bigint) {
     if (!target.open()) throw closed();
     const cell = await this.use(target);
-    if (!cell || !target.open()) throw closed();
+    if (!target.open()) throw closed();
+    if (!cell) throw lost();
     return operate(cell, target.length, op, request, arg);
   }
 
@@ -60,7 +67,7 @@ export class CursorRelay {
   private use(target: CursorRelayTarget): Promise<CursorCell | undefined> {
     let cell = this.cells.get(target.descriptionId);
     if (!cell) {
-      cell = this.source.map(target.cursor).then(mappedCell);
+      cell = this.source.map(target.cursor, target.installer).then(mappedCell);
       this.cells.set(target.descriptionId, cell);
     }
     return cell;
@@ -69,6 +76,10 @@ export class CursorRelay {
 
 function closed(): VfsErrnoError {
   return new VfsErrnoError(Errno.EBADF, "The synthetic file's description is closed");
+}
+
+function lost(): VfsErrnoError {
+  return new VfsErrnoError(Errno.EIO, "The synthetic file's offset was lost with its opener");
 }
 
 function mappedCell(buffer: SharedArrayBuffer | undefined): CursorCell | undefined {

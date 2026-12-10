@@ -26,6 +26,11 @@ export interface AttachmentJoinsHost {
   postCursor?(rootPid: number, cursorId: unknown, cell: unknown): void;
   /** The kernel refused the slot cursor `cursorId` was posted for. */
   withdrawCursor?(cursorId: unknown): void;
+  /**
+   * An image of root `rootPid` had a counted notice dispatched, or its join released and took
+   * any undelivered ones with it: `noticesArrived` may have changed.
+   */
+  noticed?(rootPid: number): void;
   /** Forward the notice's terminal disposition to the owner. */
   forward(image: number, seq: number, disposition: PipeNoticeDisposition): void;
   /** Notices (pipe notices and cursor posts) the image counted on its lane. */
@@ -105,6 +110,18 @@ export class AttachmentJoins {
 
   has(key: number): boolean {
     return this.joins.has(key);
+  }
+
+  /**
+   * Every live image of root `rootPid`, or of every root when `undefined`, has had each notice it
+   * counted so far dispatched. A released join's undelivered notices are gone for good.
+   */
+  noticesArrived(rootPid: number | undefined): boolean {
+    for (const join of this.joins.values()) {
+      if (rootPid !== undefined && join.rootPid !== rootPid) continue;
+      if (join.dispatched < this.host.announced(join.key)) return false;
+    }
+    return true;
   }
 
   /** The page's end of a new image's attachment port, bound to the root it was admitted under. */
@@ -214,6 +231,15 @@ export class AttachmentJoins {
       this.host.forward(join.key, seq, disposition);
     } finally {
       this.settle(join);
+      this.noticed(join);
+    }
+  }
+
+  private noticed(join: Join): void {
+    try {
+      this.host.noticed?.(join.rootPid);
+    } catch (error) {
+      this.host.report(error);
     }
   }
 
@@ -339,6 +365,7 @@ export class AttachmentJoins {
     const refusal = error ?? new ProcessError(ProcessErrno.SRCH, "attachment join is released");
     for (const entry of waiting) entry.reject(refusal);
     this.host.released?.(join.key);
+    this.noticed(join);
   }
 
   /**

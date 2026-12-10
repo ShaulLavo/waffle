@@ -9,6 +9,7 @@ import {
   type KernelProcessTable,
   type PollTarget,
 } from "../kernel/index.js";
+import type { SharedCursorBinding } from "../kernel/endpoint-resource.js";
 import type { SlotKindValue } from "../kernel/slot-table.js";
 import { type CallerContext, LockStyle } from "../types.js";
 import {
@@ -204,22 +205,26 @@ function handleInstallEndpoint(
       secondary: (req.flags & EndpointInstallFlag.SECONDARY) !== 0,
       cloexec: (req.flags & EndpointInstallFlag.CLOEXEC) !== 0,
       grant: { base: BigInt.asUintN(64, req.arg1), inheriting: BigInt.asUintN(64, req.arg2) },
-      ...installPayload(kind, req.payload),
+      ...installPayload(kind, req.payload, context),
     },
     exact ? Number(BigInt.asUintN(32, req.arg0 >> 32n)) : undefined,
   );
   host.finishOk(BigInt(fd), encodeSlotDescription(proc.fds.describe(fd), host.getPayloadView()));
 }
 
-/** What an `INSTALL_ENDPOINT` payload carries: a pipe end's ring or a synthetic file's cursor. */
+/**
+ * What an `INSTALL_ENDPOINT` payload carries: a pipe end's ring, or a synthetic file's cursor, bound
+ * to the installing `context`, whose lane posted the cursor's cell.
+ */
 function installPayload(
   kind: SlotKindValue,
   payload: Uint8Array,
-): { readonly ring?: PipeRing; readonly cursor?: string } {
+  context: number,
+): { readonly ring?: PipeRing; readonly cursor?: SharedCursorBinding } {
   if (kind === SlotKind.PIPE) return { ring: decodePipeRings(payload, 1)[0] };
   if (kind !== SlotKind.DEVICE) return {};
-  const cursor = decodeCursorId(payload);
-  return cursor === undefined ? {} : { cursor };
+  const id = decodeCursorId(payload);
+  return id === undefined ? {} : { cursor: { id, installer: context } };
 }
 
 function handleInstallPipe(host: Phase2DispatchHost, context: number, req: Phase2OpRequest): void {

@@ -12,6 +12,8 @@ const HANG = Symbol("hang");
 /** Generous: it only turns a hang into a failure. */
 const HANG_CAP_MS = 5_000;
 const LENGTH = 16;
+/** The fs context that installed each description here. */
+const INSTALLER = 41;
 
 function settled<T>(promise: Promise<T>): Promise<T | typeof HANG | unknown> {
   return Promise.race([
@@ -43,7 +45,7 @@ function harness(): Harness {
 }
 
 function target(cursor: string, descriptionId: bigint, open: () => boolean) {
-  return { cursor, length: LENGTH, descriptionId, open };
+  return { cursor, installer: INSTALLER, length: LENGTH, descriptionId, open };
 }
 
 test("a last close while the relay first loads fails the operation and asks the page nothing", async () => {
@@ -97,4 +99,30 @@ test("an open description's operations run on the mapped cell", async () => {
     replyBytes: 0,
   });
   expect(new BigInt64Array(cell)[0]).toBe(4n);
+});
+
+test("the request names the context that installed the description", async () => {
+  const { cursors, events, cells } = harness();
+  cells.set("c", new SharedArrayBuffer(CURSOR_CELL_BYTES));
+  const relay = await cursors.server();
+  await relay.serve(
+    target("c", 4n, () => true),
+    EndpointIoOp.TELL,
+    new Uint8Array(),
+    0n,
+  );
+  const request = events.find((event) => event.type === CursorEventType.REQUEST);
+  expect(request).toMatchObject({ cursor: "c", installer: INSTALLER });
+});
+
+test("a cell the page cannot serve for an open description fails each operation EIO", async () => {
+  const { cursors, events } = harness();
+  const relay = await cursors.server();
+  const file = target("lost", 5n, () => true);
+  for (const op of [EndpointIoOp.READ, EndpointIoOp.TELL]) {
+    const outcome = await settled(relay.serve(file, op, new Uint8Array(), 4n));
+    expect((outcome as { errno?: number }).errno).toBe(Errno.EIO);
+  }
+  // The page's answer stands for the description: it is asked once.
+  expect(events.filter((event) => event.type === CursorEventType.REQUEST)).toHaveLength(1);
 });

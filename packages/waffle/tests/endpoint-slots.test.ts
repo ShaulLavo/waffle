@@ -217,7 +217,7 @@ test("INSTALL_ENDPOINT refuses guest-chosen pipe ids, zero terminal ids, unknown
       secondary: false,
       cloexec: false,
       grant,
-      cursor: "cursor",
+      cursor: { id: "cursor", installer: 1 },
     }),
   ).toThrow(VfsErrnoError);
   for (const file of Object.values(SyntheticFile)) {

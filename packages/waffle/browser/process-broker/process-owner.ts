@@ -111,6 +111,8 @@ export interface ProcessOwnerHostOptions {
   postCursor?(rootPid: number, cursorId: unknown, cell: unknown): void;
   /** The kernel refused the slot cursor `cursorId` was posted for. */
   withdrawCursor?(cursorId: unknown): void;
+  /** An image of root `rootPid` had a counted notice dispatched, or its join released. */
+  attachmentsNoticed?(rootPid: number): void;
   /** The image's `settlePorts` step, before its attachment port's page end closes. */
   settlePorts?(key: number): void;
   /** The owner refused request `id` on image `key` (evicts stale precommit targets). */
@@ -319,6 +321,7 @@ export class ProcessOwnerHost {
       rootLive: (rootPid) => options.rootLive(rootPid),
       postCursor: (rootPid, cursorId, cell) => options.postCursor?.(rootPid, cursorId, cell),
       withdrawCursor: (cursorId) => options.withdrawCursor?.(cursorId),
+      noticed: (rootPid) => options.attachmentsNoticed?.(rootPid),
       forward: (image, seq, disposition) => this.forwardNotice(image, seq, disposition),
       announced: (key) => this.lanes.get(key)?.announced() ?? 0,
       attached: (key) => this.lanes.get(key)?.attached() ?? 0,
