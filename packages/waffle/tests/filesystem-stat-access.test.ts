@@ -249,6 +249,26 @@ test("pathStatToFileStat computes blocks 0n for device and fifo", () => {
   expect(harness.pathExt("fifonode").stat).toMatchObject({ filetype: 0, flags: 15, blocks: 0n });
 });
 
+test("fd_filestat_ext reports a pipe descriptor as a FIFO, as Linux's fstat does", () => {
+  const fs = new TestVfs();
+  cleanup.push(() => fs.close());
+  const harness = createExtHarness(fs);
+  const pipe = harness.wasi.descriptors.open(
+    {
+      kind: "pipe",
+      read: () => 0,
+      write: () => 0,
+      readiness: () => ({ readable: true, writable: true, hangup: false }),
+    },
+    RIGHTS_ALL,
+    0n,
+  );
+  // filetype 0 with FILESTAT_EXT_FIFO (bit 3) and no inode fields, so libc reports S_IFIFO.
+  expect(harness.fdExt(pipe).stat).toMatchObject({ filetype: 0, flags: 8, mode: 0, blocks: 0n });
+  // A stream that is not a pipe, such as stdout here, is not a FIFO.
+  expect(harness.fdExt(1).stat).toMatchObject({ flags: 0 });
+});
+
 test("runtime_fs.path_access validates descriptors, arguments, modes, and ancestor search", () => {
   const fs = new TestVfs();
   cleanup.push(() => fs.close());

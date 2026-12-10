@@ -343,9 +343,17 @@ rights and the requested inheriting rights. A missing descriptor returns `ENOENT
 `O_CREAT | O_DIRECTORY` returns `EINVAL` (28) here as on every name. An open without the follow
 flag finds the link, unless a trailing slash follows it, and fails as it does on any
 [final link](#symbolic-links): `ENOTDIR` (54) with `O_DIRECTORY` and `ELOOP` (32) otherwise.
+`path_filestat_get` asks the filesystem first. When the filesystem has no entry for one of these
+names, a stat with the follow flag reports what `fd_filestat_get` reports for the descriptor, as
+following Linux's `/proc/self/fd` links reaches the open file. A stat without the follow flag
+does not reach the descriptor unless a trailing slash follows the name. Because `path_open` checks
+these names before the filesystem, a filesystem entry at one of them answers `stat` but not an
+open.
 `runtime_fs.path_open_cooperative` does the same when it confirms an alias. `O_TRUNC` empties a
 regular file and leaves a terminal, pipe or other stream alone, so a shell's
-`echo x > /dev/stderr` works. These are WASI-only virtual names: the filesystem does not
+`echo x > /dev/stderr` works. As on Linux, `O_TRUNC` asks for write permission on the file
+(`EACCES`, 2, otherwise) and empties it even in a read-only open, in `path_open` and spawn open
+actions alike. These are WASI-only virtual names: the filesystem does not
 install per-process entries or symlinks.
 
 A `wasi-libc` pathname open requests rights derived from the root preopen's inheriting mask,
@@ -2069,13 +2077,14 @@ returns `EINVAL` without writing any destination byte.
 | 76     | gid      | The inode's group                                                                        |
 | 80     | blocks   | Logical-size 512-byte block estimate (`ceil(size / 4096) * 8` for non-empty regular files, else 0; not always physical storage allocation, e.g. inline diskfs files) |
 
-Preview 1 has no FIFO filetype, so a FIFO's Preview 1 record reports filetype 0 (unknown) and
-the extended filestat sets bit 3 (`FILESTAT_EXT_FIFO`). A directory entry for a FIFO reports
+Preview 1 has no FIFO filetype, so the Preview 1 record of a FIFO or a pipe descriptor reports
+filetype 0 (unknown), and the extended filestat sets bit 3 (`FILESTAT_EXT_FIFO`), so the libc
+profile's `fstat` of a pipe reports `S_IFIFO`, as Linux's does. A directory entry for a FIFO reports
 filetype 6, which wasi-libc's `<dirent.h>` names `DT_FIFO`.
 
 Every VFS inode sets bit 2 (`FILESTAT_EXT_BLOCKS`) with its 512-byte block count (0 for empty
 regular files and non-regular VFS inodes). A descriptor with no inode, such as a pipe, terminal
-stream or socket, reports flags zero and zero words. The rights, lookup flags and errors are those
+stream or socket, reports zero words, and flags zero apart from a pipe's bit 3. The rights, lookup flags and errors are those
 of `fd_filestat_get` and `path_filestat_get`.
 
 `path_access` checks effective permissions (`F_OK` 0, `X_OK` 1, `W_OK` 2, `R_OK` 4) on a relative

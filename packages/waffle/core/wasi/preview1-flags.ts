@@ -11,6 +11,8 @@ export const PREVIEW1_OFLAGS = O_CREAT | O_DIRECTORY | O_EXCL | O_TRUNC;
 export const LOOKUP_SYMLINK_FOLLOW = 1;
 
 // filetype
+/** `UNKNOWN`: Preview 1 has no FIFO type, so a FIFO inode and a pipe descriptor report this one. */
+export const FT_UNKNOWN = 0;
 export const FT_CHAR = 2;
 export const FT_DIR = 3;
 export const FT_FILE = 4;

@@ -208,6 +208,31 @@ fn sweep() -> Sweep {
     Sweep::from_env(CASES)
 }
 
+/// The sweep's variables take a decimal or `0x` hexadecimal number, and refuse anything else
+/// instead of running with the defaults.
+#[test]
+fn sweep_variables_take_decimal_or_hex() {
+    let vars = |cases: Option<&str>, seed: Option<&str>| {
+        Sweep::from_vars(7, |name| match name {
+            sweep::CASES_VAR => cases.map(String::from),
+            sweep::SEED_VAR => seed.map(String::from),
+            _ => None,
+        })
+    };
+    let unset = vars(None, None).expect("defaults");
+    assert_eq!((unset.cases, unset.seed), (7, sweep::DEFAULT_SEED));
+    let set = vars(Some("40000"), Some("0xbeef")).expect("hex seed");
+    assert_eq!((set.cases, set.seed), (40000, 0xbeef));
+    assert_eq!(vars(None, Some("0XBEEF")).expect("upper case").seed, 0xbeef);
+    assert_eq!(vars(None, Some("12345")).expect("decimal").seed, 12345);
+    for bad in ["beef", "0x", "12a", "", "-1"] {
+        let error = vars(None, Some(bad)).expect_err(bad);
+        assert!(error.contains(sweep::SEED_VAR), "{error}");
+    }
+    let error = vars(Some("lots"), None).expect_err("cases");
+    assert!(error.contains(sweep::CASES_VAR), "{error}");
+}
+
 #[test]
 fn a_faithful_pass_matches_every_case() {
     let tally = sweep::run(
