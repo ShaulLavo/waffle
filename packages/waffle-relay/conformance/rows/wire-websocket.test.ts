@@ -567,8 +567,12 @@ row(
     // kernel still sends into any window the paused target advertised, and holds back one
     // smaller than a segment until its probe timer, a retransmission timeout later. So the FIN
     // also waits for the target's window to close. From then on no byte can leave the relay
-    // until the target reads, whatever its socket buffers hold. The barrier and settle after the
-    // window check let the relay handle the target's last ACK first.
+    // until the target reads, whatever its socket buffers hold. The ACK that announced the closed
+    // window is the last one the relay's target socket receives before the target reads again,
+    // so it is the last event on that connection that can change the relay's queue (by freeing
+    // send-buffer space). The WebSocket ping barrier cannot show the relay handled it: a ping only
+    // orders frames on the carrier. The ledger is read after the window check, through `settle()`,
+    // which takes it once two readings 20 ms apart agree, the same idle test as every step here.
     while (state.queued === 0) {
       while (stream.sendCredit > 0) await send(Math.min(stream.sendCredit, step));
       state = await settle();
@@ -577,7 +581,6 @@ row(
     const overLimit = () => state.pending + state.queued >= threshold - margin;
     for (;;) {
       const window = hold.openWindow();
-      await stream.barrier();
       state = await settle();
       if (state.queued > 0 && !overLimit() && window === 0) break;
       // A queue under the limit with the window still open needs no step: the relay's kernel
