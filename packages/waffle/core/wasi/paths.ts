@@ -1,5 +1,11 @@
 import { ELOOP, ENXIO } from "../control/errno.js";
-import { unfollowedLinkErrno } from "../control/unfollowed-link.js";
+import {
+  finalLinkErrno,
+  type OpenIntent,
+  refusesDirectoryOpen,
+  slashedCreateErrno,
+  unfollowedLinkErrno,
+} from "../control/open-rules.js";
 import { type Descriptor } from "../descriptors.js";
 import { createNullDevice, createSyntheticFile } from "../devices.js";
 import { descriptorFlagError, FDFLAG_NONBLOCK } from "../fd-flags.js";
@@ -768,13 +774,11 @@ function openVirtualAlias(
   }
   const source = state.descriptors.get(alias.source);
   if (!source) return ENOENT;
-  // The name links to an open file, so as on Linux O_EXCL finds it there, and O_CREAT opens it
-  // without creating anything. The reopen itself takes neither flag.
-  if (oflags & O_CREAT && oflags & O_EXCL) return EEXIST;
-  // On Linux the name is a symbolic link, so an open that does not follow it finds the link.
-  if (!follow) return unfollowedLinkError(oflags);
-  if (source.resource.kind === NodeKinds.DIRECTORY && refusesDirectory(oflags, write))
-    return EISDIR;
+  const intent = openIntent(oflags, write);
+  const refused = finalLinkErrno(intent, follow, OPEN_ERRNOS);
+  if (refused !== undefined) return refused;
+  if (source.resource.kind === NodeKinds.DIRECTORY && refusesDirectoryOpen(intent)) return EISDIR;
+  // The reopen itself takes neither O_CREAT nor O_EXCL.
   if (fdOut + 4 > state.memory.bytes().length) return EFAULT;
   const reopenFlags = oflags & ~(O_CREAT | O_EXCL);
   return reopenFd(
@@ -878,14 +882,9 @@ function endsInDot(bare: string): boolean {
   return last === "" || last === "." || last === "..";
 }
 
-/**
- * The answer to a slashed `O_CREAT` open whose parents resolved, as Linux's `open_last_lookups`
- * and `do_open` give it. A last component of `.`, `..` or the root names a directory that already
- * exists: EEXIST under `O_EXCL`, otherwise EISDIR. Any other fails EISDIR before it is looked up,
- * so nothing is created or followed.
- */
+/** The answer to a slashed `O_CREAT` open whose parents resolved; see {@link slashedCreateErrno}. */
 function slashedCreateAnswer(bare: string, oflags: number): number {
-  return endsInDot(bare) && oflags & O_EXCL ? EEXIST : EISDIR;
+  return slashedCreateErrno(endsInDot(bare), (oflags & O_EXCL) !== 0, OPEN_ERRNOS);
 }
 
 /**
@@ -966,22 +965,26 @@ function cooperativeLookup(
   }
 }
 
-/** As Linux's `do_open` and `may_open`: an existing directory opened with O_CREAT, or for
- * writing, is EISDIR. */
-function refusesDirectory(oflags: number, write: boolean): boolean {
-  return write || (oflags & O_CREAT) !== 0;
-}
+/** The WASI numbering of the errnos the shared open rules (core/control/open-rules.ts) choose. */
+const OPEN_ERRNOS = { EEXIST, EISDIR, ELOOP, ENOTDIR } as const;
 
-/** The WASI numbering of the errnos {@link unfollowedLinkErrno} chooses between. */
-const UNFOLLOWED_LINK_ERRNOS = { ENOTDIR, ELOOP } as const;
+/** What an open of `oflags`, for writing when `write` is set, asks of the file it reaches. */
+function openIntent(oflags: number, write: boolean): OpenIntent {
+  return {
+    create: (oflags & O_CREAT) !== 0,
+    exclusive: (oflags & O_EXCL) !== 0,
+    truncate: (oflags & O_TRUNC) !== 0,
+    write,
+    directory: (oflags & O_DIRECTORY) !== 0,
+  };
+}
 
 /** The WASI errno an open reports for a final symbolic link it does not follow. */
 function unfollowedLinkError(oflags: number): number {
-  return unfollowedLinkErrno((oflags & O_DIRECTORY) !== 0, UNFOLLOWED_LINK_ERRNOS);
+  return unfollowedLinkErrno((oflags & O_DIRECTORY) !== 0, OPEN_ERRNOS);
 }
 
 /** The error for opening what the lookup found (or did not find), if the open cannot proceed. */
-
 function refusedOpen(
   path: ResolvedPath,
   stat: FileStat | undefined,
@@ -991,7 +994,8 @@ function refusedOpen(
   if (stat === undefined) {
     return !(oflags & O_CREAT) || path.trailingSlash ? ENOENT : undefined;
   }
-  if (stat.kind === NodeKinds.DIRECTORY && refusesDirectory(oflags, write)) return EISDIR;
+  if (stat.kind === NodeKinds.DIRECTORY && refusesDirectoryOpen(openIntent(oflags, write)))
+    return EISDIR;
   if (stat.kind === NodeKinds.SYMLINK) return unfollowedLinkError(oflags);
   if (stat.kind === NodeKinds.SOCKET) return ENXIO;
   return undefined;
