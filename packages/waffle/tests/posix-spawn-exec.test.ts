@@ -1846,6 +1846,32 @@ function exactRootSpawnRequest(
   };
 }
 
+/** An exact spawn whose child holds the root at fd 3 and `fileKfd` at fd 4, then opens `path`. */
+function stagedOpenRequest(
+  rootKfd: number,
+  fileKfd: number,
+  path: string,
+  options: OpenOptions,
+): OwnerSpawnRequest {
+  return exactRootSpawnRequest(rootKfd, {
+    bindings: [
+      {
+        fd: 3,
+        reference: 0,
+        rightsBase: RIGHTS_ALL,
+        rightsInheriting: RIGHTS_ALL,
+        preopen: "/",
+      },
+      { fd: 4, reference: 1, rightsBase: RIGHTS_ALL, rightsInheriting: 0n },
+    ],
+    resources: [
+      { kind: "vfs", resource: "directory", kernelFd: rootKfd },
+      { kind: "vfs", resource: "file", kernelFd: fileKfd },
+    ],
+    stageActions: [{ kind: "open", targetFd: 5, path, options, cloexec: false, nonBlock: false }],
+  });
+}
+
 describe("S1c Round 2 review coverage (exact cwd, long reply rollback, preopen cwd, strict fd set, virtual addopen)", () => {
   test("R2-P1 #1a: descriptorless exact spawn stages and publishes parent's live kernel cwd", async () => {
     const h = await createExactOwnerHarness();
@@ -2753,32 +2779,7 @@ describe("S1c Round 2 review coverage (exact cwd, long reply rollback, preopen c
       const size = async (path: string) => (await h.parentVfs.stat(path)).size;
       const spawnOpen = (path: string) =>
         h.submitSpawn(
-          exactRootSpawnRequest(rootKfd, {
-            bindings: [
-              {
-                fd: 3,
-                reference: 0,
-                rightsBase: RIGHTS_ALL,
-                rightsInheriting: RIGHTS_ALL,
-                preopen: "/",
-              },
-              { fd: 4, reference: 1, rightsBase: RIGHTS_ALL, rightsInheriting: 0n },
-            ],
-            resources: [
-              { kind: "vfs", resource: "directory", kernelFd: rootKfd },
-              { kind: "vfs", resource: "file", kernelFd: fileKfd },
-            ],
-            stageActions: [
-              {
-                kind: "open",
-                targetFd: 5,
-                path,
-                options: { access: "read", truncate: true },
-                cloexec: false,
-                nonBlock: false,
-              },
-            ],
-          }),
+          stagedOpenRequest(rootKfd, fileKfd, path, { access: "read", truncate: true }),
         );
       for (const path of ["/file", "/dev/fd/4", "/proc/self/fd/4"]) {
         await refill();
@@ -2828,27 +2829,7 @@ describe("S1c Round 2 review coverage (exact cwd, long reply rollback, preopen c
         if (made) await h.parentVfs.unlink("/missing");
       };
       const spawnOpen = (path: string, options: OpenOptions) =>
-        h.submitSpawn(
-          exactRootSpawnRequest(rootKfd, {
-            bindings: [
-              {
-                fd: 3,
-                reference: 0,
-                rightsBase: RIGHTS_ALL,
-                rightsInheriting: RIGHTS_ALL,
-                preopen: "/",
-              },
-              { fd: 4, reference: 1, rightsBase: RIGHTS_ALL, rightsInheriting: 0n },
-            ],
-            resources: [
-              { kind: "vfs", resource: "directory", kernelFd: rootKfd },
-              { kind: "vfs", resource: "file", kernelFd: fileKfd },
-            ],
-            stageActions: [
-              { kind: "open", targetFd: 5, path, options, cloexec: false, nonBlock: false },
-            ],
-          }),
-        );
+        h.submitSpawn(stagedOpenRequest(rootKfd, fileKfd, path, options));
       const lines: string[] = [];
       for (const row of matrixRows()) {
         const result = await spawnOpen(row.path, { ...options[row.set], noFollow: !row.follow });
