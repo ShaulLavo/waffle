@@ -804,6 +804,11 @@ jobs:
               - "packages/waffle/tests/dns-libc.test.ts"
               - "packages/waffle/tests/dns-relay-libc.test.ts"
               - "packages/waffle/tests/lookup-parity-libc.test.ts"
+              - "packages/waffle/tests/udp-relay-libc.test.ts"
+              - "packages/waffle/tests/udp-relay-world.ts"
+              - "packages/waffle/tests/udp-relay-browser.ts"
+              - "packages/waffle/tests/udp-relay-browser-runner.ts"
+              - "packages/waffle/tests/public-loopback.ts"
               # The relay that test resolves through, client and server, the same set the browser
               # filter uses: the DNS exchange reaches shared dispatch, address classification and
               # transport code, so a narrower list misses dependencies as they move.
@@ -2804,6 +2809,11 @@ jobs:
         uses: ./.github/actions/playwright-browsers
         with:
           browsers: chromium firefox webkit
+      # The UDP relay rows run in a private user and network namespace (tests/public-loopback.ts),
+      # which Ubuntu's AppArmor policy refuses to unprivileged users by default.
+      - name: Allow unprivileged user namespaces
+        if: needs.artifacts.outputs.libc == 'true'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       # The libc gate runs its process and signal fixtures on Waffle Workers in all three engines.
       - run: bun run test:libc
         if: needs.artifacts.outputs.libc == 'true'

@@ -800,9 +800,14 @@ test("relay consumers download one executable fixture before their gates", () =>
     "packages/waffle-relay/scripts/build-server.ts",
   ])
     expect(selected("browser", path), path).toBe(true);
-  // tests/dns-relay-libc.test.ts and both halves of the relay DNS exchange it resolves through.
+  // The relay libc tests (DNS and UDP) and both halves of the relay routes they go through.
   for (const path of [
     "packages/waffle/tests/dns-relay-libc.test.ts",
+    "packages/waffle/tests/udp-relay-libc.test.ts",
+    "packages/waffle/tests/udp-relay-browser-runner.ts",
+    "packages/waffle/tests/public-loopback.ts",
+    "packages/waffle-relay/src/udp-websocket.ts",
+    "packages/waffle-relay/server/src/udp/association.rs",
     "packages/waffle-relay/src/dns-exchange.ts",
     "packages/waffle-relay/src/tcp-client.ts",
     "packages/waffle-relay/src/node-fetch.ts",
