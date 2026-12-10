@@ -40,5 +40,6 @@ lost datagram costs it one retransmit.
 - Admission, leases, rate limits and teardown stay as ADR 008 defines them. Only the carrier
   changes. ADR 008 lists WebTransport datagrams as out of scope, so building this amends it.
 - Gate: add `packages/waffle-relay/conformance/bench/udp.ts` with a round-trip probe, and a
-  `tc netem` loss harness on the relay port next to `packages/waffle-relay/conformance/lab/`. The new path passes when its p99 at 1% loss is within 2 ms of plain UDP, for payloads
-  up to the datagram limit.
+  `tc netem` loss harness on the relay port next to `packages/waffle-relay/conformance/lab/`.
+  The new path passes when its p99 at 1% loss is within 2 ms of plain UDP, for payloads up to
+  the datagram limit.
