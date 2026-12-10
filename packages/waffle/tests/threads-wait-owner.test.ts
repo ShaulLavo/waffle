@@ -1,4 +1,10 @@
 import { expect, test } from "bun:test";
+import {
+  FIRST_WAIT_GENERATION,
+  MAX_WAIT_GENERATION,
+  NO_WAIT_GENERATION,
+  waitGenerationAfter,
+} from "../core/control/park-lane.ts";
 import { createSupervisedWaitImports, type CapturedWaitRegistration } from "../interrupt/wait.ts";
 import { ThreadWaitOwner } from "../thread/lane.ts";
 
@@ -167,3 +173,72 @@ for (const failure of ["retain", "release"] as const) {
     expect(releases).toBe(failure === "retain" ? 0 : 1);
   });
 }
+
+test("an image's wait generations wrap past the maximum to 1 instead of trapping", () => {
+  const f = fixture();
+  const generations: number[] = [];
+  const imports = createSupervisedWaitImports(
+    f.memory,
+    f.waits,
+    () => 0,
+    {
+      registered: (registration) => {
+        generations.push(registration.generation);
+      },
+      cleared() {},
+    },
+    MAX_WAIT_GENERATION - 1,
+  );
+  // Memory holds 0, so each wait returns "not-equal" at once rather than sleeping.
+  expect([
+    imports.__waffle_wait32(8, 1, -1n, 0),
+    imports.__waffle_wait32(8, 1, -1n, 0),
+    imports.__waffle_wait64(8, 1n, -1n, 0),
+  ]).toEqual([1, 1, 1]);
+  expect(generations).toEqual([MAX_WAIT_GENERATION, FIRST_WAIT_GENERATION, 2]);
+  expect(Atomics.load(f.waits, 0)).toBe(NO_WAIT_GENERATION);
+  for (const last of [-1, MAX_WAIT_GENERATION + 1, 0.5])
+    expect(() => createSupervisedWaitImports(f.memory, f.waits, () => 0, undefined, last)).toThrow(
+      RangeError,
+    );
+});
+
+test("the wait owner orders generations across the wrap", () => {
+  const f = fixture();
+  try {
+    expect(f.owner.receive(f.register(MAX_WAIT_GENERATION - 1))).toBe(true);
+    f.clear(MAX_WAIT_GENERATION - 1);
+    expect(f.owner.receive(f.register(MAX_WAIT_GENERATION))).toBe(true);
+    f.clear(MAX_WAIT_GENERATION);
+    expect(f.owner.receive(f.register(FIRST_WAIT_GENERATION))).toBe(true);
+    // A stale registration or clear from before the wrap neither parks nor releases anything.
+    expect(f.owner.receive(f.register(MAX_WAIT_GENERATION))).toBe(false);
+    f.clear(MAX_WAIT_GENERATION);
+    expect(f.retained.size).toBe(1);
+    f.clear(FIRST_WAIT_GENERATION);
+    expect(f.retained.size).toBe(0);
+    expect(f.released).toEqual([
+      MAX_WAIT_GENERATION - 1,
+      MAX_WAIT_GENERATION,
+      FIRST_WAIT_GENERATION,
+    ]);
+    // A clear that overtook its registration after the wrap still prevents resurrecting it.
+    f.clear(3);
+    expect(f.owner.receive(f.register(3))).toBe(false);
+    expect(f.failures).toEqual([]);
+  } finally {
+    f.idle();
+  }
+});
+
+test("wait generations order within half the cycle, across the wrap", () => {
+  expect(waitGenerationAfter(FIRST_WAIT_GENERATION, NO_WAIT_GENERATION)).toBe(true);
+  expect(waitGenerationAfter(NO_WAIT_GENERATION, NO_WAIT_GENERATION)).toBe(false);
+  expect(waitGenerationAfter(2, 1)).toBe(true);
+  expect(waitGenerationAfter(1, 2)).toBe(false);
+  expect(waitGenerationAfter(5, 5)).toBe(false);
+  expect(waitGenerationAfter(FIRST_WAIT_GENERATION, MAX_WAIT_GENERATION)).toBe(true);
+  expect(waitGenerationAfter(MAX_WAIT_GENERATION, FIRST_WAIT_GENERATION)).toBe(false);
+  expect(waitGenerationAfter(1 + 0x3fffffff, 1)).toBe(true);
+  expect(waitGenerationAfter(2 + 0x3fffffff, 1)).toBe(false);
+});

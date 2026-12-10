@@ -17,6 +17,28 @@ export const WaitCell = objectFreeze({
   Width: 2,
 } as const);
 export const NO_WAIT_GENERATION = 0;
+/** The first generation an image's waits issue, and the one they wrap back to. */
+export const FIRST_WAIT_GENERATION = 1;
+/** The last generation before the counter wraps; generations always fit the Int32 cell. */
+export const MAX_WAIT_GENERATION = 0x7fffffff;
+/** Half the generation cycle: how far ahead a generation may be and still order as later. */
+const WAIT_GENERATION_WINDOW = 0x3fffffff;
+
+/** The generation after `generation`: the counter wraps past the maximum and skips `0`. */
+export function nextWaitGeneration(generation: number): number {
+  return generation === MAX_WAIT_GENERATION ? FIRST_WAIT_GENERATION : generation + 1;
+}
+
+/**
+ * Whether `later` was issued after `earlier`, across a wrap: it is at most half the cycle ahead
+ * (serial number arithmetic, as RFC 1982 orders sequence numbers). Every issued generation comes
+ * after `NO_WAIT_GENERATION`.
+ */
+export function waitGenerationAfter(later: number, earlier: number): boolean {
+  if (earlier === NO_WAIT_GENERATION) return later !== NO_WAIT_GENERATION;
+  const ahead = (later - earlier + MAX_WAIT_GENERATION) % MAX_WAIT_GENERATION;
+  return ahead > 0 && ahead <= WAIT_GENERATION_WINDOW;
+}
 
 export interface WaitRegistration {
   readonly generation: number;
