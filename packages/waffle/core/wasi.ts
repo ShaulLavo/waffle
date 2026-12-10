@@ -773,6 +773,8 @@ export class Wasi {
     return this.descriptors.withGrantRights(checks, () => {
       const fromPath = this.resolveIn(source, from);
       if (typeof fromPath === "number") return fromPath;
+      // A pair that creates its second name is link(2), which looks its source up first.
+      if (to.final === FinalLookup.CREATE && fromPath.node === undefined) return ENOENT;
       const toPath = this.resolveIn(target, to);
       return typeof toPath === "number" ? toPath : op(fromPath, toPath);
     });

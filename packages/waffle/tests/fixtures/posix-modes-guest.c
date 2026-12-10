@@ -1,8 +1,9 @@
 // POSIX file modes, umask, identity and temporary files through the shared libc.
 // `posix-modes CASE DIR` works in the existing directory DIR and prints one line
-// per check. The chmod, umask, mkstemp, identity, access, cwd, fifo and
-// create-slash cases print the same lines natively on Linux under umask 022;
-// stat-blocks, principal, spawn-umask and fifo-open are Waffle-only.
+// per check. The chmod, umask, mkstemp, identity, access, cwd, fifo,
+// create-slash and open-slash cases print the same lines natively on Linux
+// under umask 022; stat-blocks, principal, spawn-umask and fifo-open are
+// Waffle-only.
 // mkstemp-once makes one temporary file, for hosts that script random_get.
 // Built with POSIX_MODES_PLAIN, the program links no Waffle profile and runs the
 // `plain` case on stock Preview 1 hosts.
@@ -50,6 +51,8 @@ static const char *error_name(int error) {
     return "EBADF";
   case ENOTDIR:
     return "ENOTDIR";
+  case EISDIR:
+    return "EISDIR";
   case ERANGE:
     return "ERANGE";
   case EPERM:
@@ -539,6 +542,90 @@ static void create_slash_case(const char *dir) {
   if (chmod(at(0, dir, "nosearch"), 0755) != 0) fail("unlock nosearch");
 }
 
+static void open_line(const char *label, const char *path, int flags) {
+  int fd = open(path, flags, 0644);
+  if (fd >= 0) close(fd);
+  printf("%s %s\n", label, fd >= 0 ? "ok" : error_name(errno));
+}
+
+static int opens_directory(const char *name) {
+  return strcmp(name, "dir") == 0 || strcmp(name, "dirlink") == 0;
+}
+
+// An open with O_CREAT of a name ending in '/' fails EISDIR once the parents resolve, whatever the
+// entry is, and creates nothing; a last component of `.` or `..` is EEXIST under O_EXCL. Without
+// O_CREAT the slash follows a final link and needs a directory. symlink and link onto a missing name
+// with a trailing slash fail ENOENT, and link reports its source's errors first.
+static void open_slash_case(const char *dir) {
+  close(create(at(0, dir, "file"), O_EXCL, 0644));
+  if (mkdir(at(0, dir, "dir"), 0755) != 0) fail("mkdir dir");
+  if (mkfifo(at(0, dir, "fifo"), 0644) != 0) fail("mkfifo fifo");
+  if (symlink("file", at(0, dir, "filelink")) != 0) fail("symlink filelink");
+  if (symlink("dir", at(0, dir, "dirlink")) != 0) fail("symlink dirlink");
+  if (symlink("missing", at(0, dir, "dangling")) != 0) fail("symlink dangling");
+  static const char *const names[] = {"file", "dir", "filelink", "dirlink", "dangling", "fifo", "new"};
+  static const struct {
+    const char *label;
+    int flags;
+  } opens[] = {
+      {"creat", O_CREAT | O_WRONLY},   {"creat-excl", O_CREAT | O_EXCL | O_WRONLY},
+      {"creat-rd", O_CREAT | O_RDONLY}, {"rd", O_RDONLY | O_NONBLOCK},
+      {"wr", O_WRONLY | O_NONBLOCK},
+  };
+  char label[64], name[64];
+  for (unsigned i = 0; i < sizeof names / sizeof names[0]; i++) {
+    snprintf(name, sizeof name, "%s/", names[i]);
+    for (unsigned j = 0; j < sizeof opens / sizeof opens[0]; j++) {
+      // Waffle still opens a directory for writing, where Linux says EISDIR, slash or not.
+      if (opens[j].flags & O_WRONLY && !(opens[j].flags & O_CREAT) && opens_directory(names[i]))
+        continue;
+      snprintf(label, sizeof label, "%s-%s-slash", opens[j].label, names[i]);
+      open_line(label, at(0, dir, name), opens[j].flags);
+    }
+  }
+  open_line("creat-under-file-slash", at(0, dir, "file/x/"), O_CREAT | O_WRONLY);
+  open_line("creat-under-missing-slash", at(0, dir, "missing/x/"), O_CREAT | O_WRONLY);
+  // `.` and `..` name a directory that exists, so O_EXCL makes it EEXIST.
+  static const struct {
+    const char *label;
+    const char *name;
+  } dots[] = {{"dot", "dir/./"}, {"dotdot", "dir/../"}, {"dot-slashes", "dir/.//"}};
+  for (unsigned i = 0; i < sizeof dots / sizeof dots[0]; i++) {
+    snprintf(label, sizeof label, "creat-%s", dots[i].label);
+    open_line(label, at(0, dir, dots[i].name), O_CREAT | O_WRONLY);
+    snprintf(label, sizeof label, "creat-excl-%s", dots[i].label);
+    open_line(label, at(0, dir, dots[i].name), O_CREAT | O_EXCL | O_WRONLY);
+  }
+  static const struct {
+    const char *label;
+    const char *path;
+  } devices[] = {{"devnull", "/dev/null/"}, {"devstdin", "/dev/stdin/"}, {"devfd0", "/dev/fd/0/"}};
+  for (unsigned i = 0; i < sizeof devices / sizeof devices[0]; i++) {
+    snprintf(label, sizeof label, "creat-%s-slash", devices[i].label);
+    open_line(label, devices[i].path, O_CREAT | O_WRONLY);
+    snprintf(label, sizeof label, "creat-excl-%s-slash", devices[i].label);
+    open_line(label, devices[i].path, O_CREAT | O_EXCL | O_WRONLY);
+  }
+  refused_line("symlink-new-slash", symlink("x", at(0, dir, "new/")));
+  refused_line("link-new-slash", link(at(1, dir, "file"), at(0, dir, "new/")));
+  // link looks its source up before the new name.
+  static const struct {
+    const char *label;
+    const char *from;
+    const char *to;
+  } links[] = {
+      {"link-missing-file-slash", "missing", "file/"}, {"link-missing-file", "missing", "file"},
+      {"link-missing-new-slash", "missing", "new/"},   {"link-file-slash-new", "file/", "new"},
+      {"link-dir-new", "dir", "new"},                  {"link-dir-slash-file", "dir/", "file"},
+      {"link-dirlink-slash-new", "dirlink/", "new"},
+  };
+  for (unsigned i = 0; i < sizeof links / sizeof links[0]; i++)
+    refused_line(links[i].label, link(at(1, dir, links[i].from), at(0, dir, links[i].to)));
+  struct stat st;
+  printf("new-created %d\n", lstat(at(0, dir, "new"), &st) == 0);
+  printf("missing-created %d\n", lstat(at(0, dir, "missing"), &st) == 0);
+}
+
 // A program linked without Waffle's profile keeps stock Preview 1: no modes to
 // change, a fixed 022 umask, and the host's default creation modes, which the
 // test reads from the host.
@@ -780,6 +867,7 @@ int main(int argc, char **argv) {
   else if (strcmp(mode, "fifo") == 0) fifo_case(dir);
   else if (strcmp(mode, "fifo-open") == 0) fifo_open_case(dir);
   else if (strcmp(mode, "create-slash") == 0) create_slash_case(dir);
+  else if (strcmp(mode, "open-slash") == 0) open_slash_case(dir);
   else if (strcmp(mode, "plain") == 0) plain_case(dir);
 #ifndef POSIX_MODES_PLAIN
   else if (strcmp(mode, "cwd") == 0) cwd_case(dir);

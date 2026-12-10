@@ -378,7 +378,14 @@ if the guest later closes or renumbers the `/` preopen.
 - Calls that create their last component (`path_create_directory`, `path_create_directory_mode`,
   `runtime_fs.path_mkfifo`, `path_symlink` and the new name of `path_link`) do not follow it and
   return `EEXIST` (20) for any existing entry, including a file, a FIFO or a dangling link named
-  with a trailing slash, as Linux's `filename_create` does.
+  with a trailing slash, as Linux's `filename_create` does. A missing name with a trailing slash
+  is `ENOENT` (44) for every one of them except a directory, which `path_create_directory`
+  creates. `path_link` looks its source up first, so a missing source is `ENOENT` (44) whatever
+  the new name is. A `path_open` or `runtime_fs.path_open_cooperative` with `O_CREAT` and without
+  `O_DIRECTORY` of a name ending in `/` creates and follows nothing. Once its parents resolve it
+  returns `EISDIR` (31) whatever the last component is, including `/dev/null` and the other
+  virtual entries, except that a last component of `.` or `..` with `O_EXCL` returns `EEXIST`
+  (20).
 - For `path_open`, a path that reaches `/dev/null`, `/dev/stdin`, `/dev/stdout`, `/dev/stderr`,
   `/dev/fd/N` or `/proc/self/fd/N` through a link or `..`, from any directory, opens the same
   virtual entry as spelling that path out; a physical file at one of those paths never stands
