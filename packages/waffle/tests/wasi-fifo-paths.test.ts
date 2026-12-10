@@ -1,6 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import {
   EEXIST,
+  EFBIG,
   EINVAL,
   EISDIR,
   ENOENT,
@@ -12,7 +13,7 @@ import {
 import { NodeKinds } from "../core/node-kinds.js";
 import { RIGHT_FD_READ, RIGHT_FD_WRITE } from "../core/rights.js";
 import { Wasi } from "../core/wasi.js";
-import { O_CREAT, O_DIRECTORY, O_EXCL, O_TRUNC } from "../core/wasi/constants.js";
+import { O_CREAT, O_DIRECTORY, O_EXCL, O_TRUNC, O_WRITE } from "../core/wasi/constants.js";
 import { installLibcProfile } from "../core/wasi/libc-profile.js";
 import { Errno } from "../vfs/errno.js";
 import { FtruncateFlagBit, VfsOpcode } from "../vfs/transport/lane-layout.js";
@@ -41,6 +42,11 @@ const preview1 = guestModule("wasi_snapshot_preview1", [
 ]);
 const runtimeFs = guestModule("runtime_fs", [
   { name: "path_mkfifo", parameters: ["i32", "i32", "i32", "i32"] },
+  { name: "path_truncate", parameters: ["i32", "i32", "i32", "i64"] },
+  {
+    name: "path_open_mode",
+    parameters: ["i32", "i32", "i32", "i32", "i32", "i64", "i64", "i32", "i32", "i32"],
+  },
   {
     name: "path_open_cooperative",
     parameters: ["i32", "i32", "i32", "i32", "i32", "i64", "i64", "i32", "i64", "i32"],
@@ -100,6 +106,21 @@ function guest() {
     open: (name: string, oflags: number, rights = RIGHT_FD_WRITE) =>
       call("path_open", ROOT, 1, PATH, put(name), oflags, rights, 0n, 0, OUT),
     stat: (name: string) => call("path_filestat_get", ROOT, 1, PATH, put(name), OUT),
+    truncate: (name: string, size: bigint) =>
+      guestFunction(extension, "path_truncate")(ROOT, PATH, put(name), size),
+    openMode: (name: string, oflags: number) =>
+      guestFunction(extension, "path_open_mode")(
+        ROOT,
+        1,
+        PATH,
+        put(name),
+        oflags,
+        RIGHT_FD_WRITE,
+        0n,
+        0,
+        0o644,
+        OUT,
+      ),
     cooperative: (name: string, oflags: number) =>
       guestFunction(extension, "path_open_cooperative")(
         ROOT,
@@ -248,4 +269,35 @@ test("truncating a FIFO by name fails EINVAL without opening it", () => {
   if (typeof file === "number" || file.node === undefined) throw new Error("missing file");
   expect(g.fs.resize(file.node, 0, true)).toBe(SUCCESS);
   expect(g.fs.stat(file.node).size).toBe(0);
+});
+
+test("path_truncate sets a regular file's size and refuses a directory or FIFO by name", () => {
+  const g = guest();
+  expect(g.mkfifo("fifo")).toBe(SUCCESS);
+  expect(g.truncate("file", 3n)).toBe(SUCCESS);
+  expect(g.fs.readFile("/file")).toEqual(new Uint8Array([0x78, 0, 0]));
+  expect(g.truncate("dirlink/", 0n)).toBe(EISDIR);
+  expect(g.truncate("dir", 0n)).toBe(EISDIR);
+  expect(g.truncate("fifo", 0n)).toBe(EINVAL);
+  expect(g.truncate("missing", 0n)).toBe(ENOENT);
+  expect(g.truncate("file/", 0n)).toBe(ENOTDIR);
+  expect(g.truncate("dangling", 0n)).toBe(ENOENT);
+  expect(g.truncate("file", 1n << 63n)).toBe(EFBIG);
+  expect(g.fs.readFile("/file").length).toBe(3);
+});
+
+test("path_open_mode's write bit refuses a directory, and O_CREAT does too", () => {
+  const g = guest();
+  for (const name of ["dir", "dirlink", "dir/", "dirlink/"]) {
+    expect([name, g.openMode(name, O_WRITE)]).toEqual([name, EISDIR]);
+    expect([name, g.openMode(name, O_WRITE | O_DIRECTORY)]).toEqual([name, EISDIR]);
+  }
+  expect(g.openMode("dir", O_CREAT)).toBe(EISDIR);
+  expect(g.openMode("dir", O_CREAT | O_EXCL)).toBe(EEXIST);
+  expect(g.open("dir", O_CREAT)).toBe(EISDIR);
+  expect(g.openMode("dir", 0)).toBe(SUCCESS);
+  expect(g.openMode("file", O_WRITE)).toBe(SUCCESS);
+  // Only path_open_mode carries the bit.
+  expect(g.open("file", O_WRITE)).toBe(EINVAL);
+  expect(g.cooperative("file", O_WRITE)).toBe(EINVAL);
 });

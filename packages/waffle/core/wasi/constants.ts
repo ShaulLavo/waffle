@@ -73,6 +73,12 @@ export const O_EXCL = 4;
 export const O_TRUNC = 8;
 /** Waffle libc-profile open flag bit (carried by `path_open_mode` and `path_open_cooperative`). */
 export const O_NOCTTY = 16;
+/**
+ * Waffle libc-profile open flag bit carried by `path_open_mode`: the open is for writing
+ * (`O_WRONLY` or `O_RDWR`), so a directory fails EISDIR in the same lookup, as Linux's `may_open`
+ * refuses it. Preview 1 rights carry no access mode.
+ */
+export const O_WRITE = 32;
 
 /** Callback opening a checked devfs TTY device identity (`ptmx`, `tty`, or `pts`), returning a
  * `Stream` on success or a positive WASI errno on failure. */

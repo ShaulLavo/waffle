@@ -50,6 +50,7 @@ import {
   O_DIRECTORY,
   O_EXCL,
   O_NOCTTY,
+  O_WRITE,
   O_TRUNC,
   PROBE_KINDS,
   probePathnames,
@@ -535,7 +536,7 @@ export function pathOpenCooperative(
     out,
     undefined,
     expected === -1n ? null : Number(expected),
-    true,
+    O_NOCTTY,
   );
 }
 
@@ -552,11 +553,12 @@ export function pathOpen(
   fdOut: number,
   mode?: number,
   expectedAlias?: number | null,
-  allowNoctty = false,
+  profileOflags = 0,
 ): number {
-  if (oflags & ~(allowNoctty ? 31 : 15)) return EINVAL;
+  if (oflags & ~(15 | profileOflags)) return EINVAL;
   const noctty = (oflags & O_NOCTTY) !== 0;
-  const baseOflags = oflags & ~O_NOCTTY;
+  const write = (oflags & O_WRITE) !== 0;
+  const baseOflags = oflags & ~(O_NOCTTY | O_WRITE);
   const target = resolvePathDir(state, fd);
   if (typeof target === "number") return target;
   const { entry: dir, handle } = target;
@@ -624,6 +626,7 @@ export function pathOpen(
       alias,
       mode,
       noctty,
+      write,
     );
   });
 }
@@ -752,6 +755,7 @@ function openResolvedPath(
   alias: DescriptorPath | number | undefined,
   mode?: number,
   noctty = false,
+  write = false,
 ): number {
   if (typeof alias === "number") return alias;
   const rightsBase = grant.base;
@@ -778,7 +782,7 @@ function openResolvedPath(
   if (node !== undefined && oflags & O_CREAT && oflags & O_EXCL)
     return path.trailingSlash ? ENOTDIR : EEXIST;
   const stat = node === undefined ? undefined : state.opts.fs.stat(node);
-  const refused = refusedOpen(path, stat, oflags);
+  const refused = refusedOpen(path, stat, oflags, write);
   if (refused !== undefined) return refused;
   if (stat?.ttyDevice !== undefined) {
     return openTtyDevice(
@@ -920,11 +924,20 @@ function cooperativeLookup(
 }
 
 /** The error for opening what the lookup found (or did not find), if the open cannot proceed. */
-function refusedOpen(path: ResolvedPath, stat: FileStat | undefined, oflags: number) {
+function refusedOpen(
+  path: ResolvedPath,
+  stat: FileStat | undefined,
+  oflags: number,
+  write: boolean,
+) {
   if (stat === undefined) {
     if (!(oflags & O_CREAT) || path.trailingSlash) return ENOENT;
     return oflags & O_DIRECTORY ? EINVAL : undefined;
   }
+  // As Linux's `do_open` and `may_open`: an existing directory opened with O_CREAT, or for
+  // writing, is EISDIR.
+  if (stat.kind === NodeKinds.DIRECTORY && (write || (oflags & O_CREAT && !(oflags & O_DIRECTORY))))
+    return EISDIR;
   if (stat.kind === NodeKinds.SYMLINK) return ELOOP;
   if (stat.kind === NodeKinds.SOCKET) return 60;
   return undefined;

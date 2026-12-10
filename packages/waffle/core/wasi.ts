@@ -26,6 +26,7 @@ import {
   RIGHT_FD_FILESTAT_GET,
   RIGHT_FD_FILESTAT_SET_SIZE,
   RIGHT_FD_FILESTAT_SET_TIMES,
+  RIGHT_PATH_FILESTAT_SET_SIZE,
   RIGHT_PATH_REMOVE_DIRECTORY,
   RIGHT_PATH_UNLINK_FILE,
   RIGHT_SOCK_SHUTDOWN,
@@ -889,6 +890,22 @@ export class Wasi {
     return this.pathCall(fd, ptr, len, RIGHT_PATH_CREATE_FILE, FinalLookup.CREATE, (path) =>
       this.opts.fs.createFifo(path, mode),
     );
+  }
+
+  /**
+   * `truncate`: set the size of the file `path` names, following a final link. As Linux's
+   * `vfs_truncate`, a directory is EISDIR and any other non-regular file EINVAL, each before the
+   * filesystem checks write permission, and nothing is opened.
+   */
+  truncatePath(fd: number, ptr: number, len: number, size: bigint): number {
+    return this.pathCall(fd, ptr, len, RIGHT_PATH_FILESTAT_SET_SIZE, FinalLookup.FOLLOW, (path) => {
+      if (path.node === undefined) return ENOENT;
+      const kind = this.opts.fs.stat(path.node).kind;
+      if (kind === NodeKinds.DIRECTORY) return EISDIR;
+      if (kind !== NodeKinds.FILE) return EINVAL;
+      if (!isSupportedFileSize(size)) return EFBIG;
+      return this.opts.fs.resize(path.node, Number(size), true);
+    });
   }
 
   /** Write the target of symlink `node` to guest `buf` (at most `capacity` bytes), its length to `used`. */
