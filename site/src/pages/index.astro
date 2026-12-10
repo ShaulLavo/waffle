@@ -1,6 +1,7 @@
 ---
 import Home from "../components/Home.astro";
 import Page from "../layouts/Page.astro";
+import { SITE_HOME } from "../home";
 
 const title = "Waffle: a POSIX and WASI kernel built natively for WebAssembly";
 const description =
@@ -10,7 +11,7 @@ const description =
 <Page
   title={title}
   description={description}
-  canonical="https://waffleos.dev/"
+  canonical={SITE_HOME}
   preload={["text", "display", "mono"]}
 >
   <Home />
