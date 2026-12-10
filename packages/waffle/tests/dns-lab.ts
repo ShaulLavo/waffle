@@ -5,7 +5,14 @@
 /** RR TYPE values the lab serves (RFC 1035 §3.2.2, RFC 3596). */
 export const RrType = { A: 1, CNAME: 5, PTR: 12, MX: 15, TXT: 16, AAAA: 28, OPT: 41 } as const;
 export type RrType = (typeof RrType)[keyof typeof RrType];
-export const Rcode = { NoError: 0, FormErr: 1, ServFail: 2, NxDomain: 3, NotImp: 4 } as const;
+export const Rcode = {
+  NoError: 0,
+  FormErr: 1,
+  ServFail: 2,
+  NxDomain: 3,
+  NotImp: 4,
+  Refused: 5,
+} as const;
 const CLASS_IN = 1;
 const HEADER_BYTES = 12;
 const FLAG_RESPONSE = 0x8000;
@@ -33,6 +40,10 @@ interface ZoneEntry {
   readonly mismatch?: boolean;
   /** Never answer. */
   readonly hold?: boolean;
+  /** Answer every question with this RCODE and no records. */
+  readonly rcode?: number;
+  /** Answer the first this many questions of each type with SERVFAIL, then normally. */
+  readonly servfail?: number;
 }
 export type Zone = Readonly<Record<string, ZoneEntry>>;
 
@@ -224,6 +235,19 @@ export function truncated(message: Uint8Array): Uint8Array {
   return copy;
 }
 
+/** SERVFAIL replies each entry has sent per question type: an entry belongs to one zone. */
+const servfailsSent = new WeakMap<ZoneEntry, Map<number, number>>();
+
+/** Whether `entry` answers this question of `type` with SERVFAIL, counting it if so. */
+function failsAgain(entry: ZoneEntry, type: number): boolean {
+  const sent = servfailsSent.get(entry) ?? new Map<number, number>();
+  servfailsSent.set(entry, sent);
+  const count = sent.get(type) ?? 0;
+  if (count >= (entry.servfail ?? 0)) return false;
+  sent.set(type, count + 1);
+  return true;
+}
+
 /** The lab's answer to `request` and when to send it, or null to stay silent. */
 export function answer(
   zone: Zone,
@@ -233,6 +257,8 @@ export function answer(
   const entry = zone[name];
   if (!entry) return { delayMs: 0, message: response(request, Rcode.NxDomain) };
   if (entry.hold) return null;
+  if (entry.rcode !== undefined) return { delayMs: 0, message: response(request, entry.rcode) };
+  if (failsAgain(entry, type)) return { delayMs: 0, message: response(request, Rcode.ServFail) };
   const records = recordData(type, entry);
   const options = entry.mismatch ? { question: `not-${name}` } : {};
   return {
@@ -255,7 +281,25 @@ export function libcZone(who: string): Zone {
     "mismatch.test": { mismatch: true },
     "slow.test": { hold: true },
     "10.2.0.192.in-addr.arpa": { PTR: ["a.test"] },
+    // musl's 48-address cap: one AAAA past 48 A records, and 49 A records.
+    "many.test": { A: labAddresses(CAP), AAAA: ["2001:db8::30"] },
+    "wide.test": { A: labAddresses(CAP + 1) },
+    "refused.test": { rcode: Rcode.Refused },
+    "servfail.test": { rcode: Rcode.ServFail },
+    // musl resends a SERVFAIL query at once, twice per query per round, and every unanswered
+    // query again halfway through its 5 s timeout: flaky3.test is answered by that second round.
+    "flaky1.test": { A: ["192.0.2.33"], servfail: 1 },
+    "flaky2.test": { A: ["192.0.2.34"], servfail: 2 },
+    "flaky3.test": { A: ["192.0.2.35"], servfail: 3 },
   };
+}
+
+/** musl's `MAXADDRS`. */
+export const CAP = 48;
+
+/** `count` addresses 192.0.2.100, 192.0.2.101, and so on. */
+export function labAddresses(count: number): string[] {
+  return Array.from({ length: count }, (_, i) => `192.0.2.${100 + i}`);
 }
 
 /** `length` bytes of printable text whose sum the C fixture checks. */

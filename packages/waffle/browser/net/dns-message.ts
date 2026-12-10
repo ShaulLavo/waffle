@@ -19,11 +19,15 @@ type DnsRcode = (typeof DnsRcode)[keyof typeof DnsRcode];
 const OPCODE_QUERY = 0;
 /** QCLASS IN. */
 const CLASS_IN = 1;
+/** The record types a name lookup asks for (RFC 1035 §3.2.2, RFC 3596 §2.1). */
+export const DnsType = {
+  A: 1,
+  CNAME: 5,
+  AAAA: 28,
+} as const;
+export type DnsType = (typeof DnsType)[keyof typeof DnsType];
 /** The EDNS pseudo-record (RFC 6891). */
 const TYPE_OPT = 41;
-const TYPE_A = 1;
-const TYPE_CNAME = 5;
-const TYPE_AAAA = 28;
 const IPV4_BYTES = 4;
 const IPV6_BYTES = 16;
 /** The most CNAME hops one answer may hold from the question name, as the relay allows. */
@@ -65,6 +69,10 @@ const DNS_MESSAGE_MAX = 65_535;
 const POINTER = 0xc0;
 const POINTER_OFFSET = 0x3fff;
 const NAME_MAX = 255;
+/** A label's longest length (RFC 1035 §2.3.4). */
+const LABEL_MAX = 63;
+const DOT = ".";
+const encoder = new TextEncoder();
 /** Type, class, TTL and RDLENGTH after a record's owner name. */
 const RECORD_FIXED = 10;
 const RECORD_CLASS = 2;
@@ -278,6 +286,94 @@ export function truncatedReply(query: DnsQuery, response: Uint8Array): Uint8Arra
   return questionReply(query, u16(response, Header.Flags) | HeaderFlag.Truncated);
 }
 
+/**
+ * A standard query with RD set for `name` (without a trailing dot) and `type`, as musl's
+ * `res_mkquery` writes it, or undefined when `name` has an empty or over-long label or does not
+ * fit a name's 255 bytes.
+ */
+export function nameQuery(name: string, type: DnsType): Uint8Array | undefined {
+  const labels = Array.from(name.split(DOT), (label) => encoder.encode(label));
+  let length = 1;
+  for (const label of labels) {
+    if (label.byteLength === 0 || label.byteLength > LABEL_MAX) return undefined;
+    length += 1 + label.byteLength;
+  }
+  if (length > NAME_MAX) return undefined;
+  const bytes = writeHeader(
+    0,
+    HeaderFlag.RecursionDesired,
+    1,
+    0,
+    DNS_HEADER_BYTES + length + QUESTION_FIXED,
+  );
+  let at = DNS_HEADER_BYTES;
+  for (const label of labels) {
+    bytes[at] = label.byteLength;
+    bytes.set(label, at + 1);
+    at += 1 + label.byteLength;
+  }
+  // `at` is the root label's zero byte; QTYPE and QCLASS follow it.
+  setU16(bytes, at + 1, type);
+  setU16(bytes, at + 1 + RECORD_CLASS, CLASS_IN);
+  return bytes;
+}
+
+/** A response's header RCODE. */
+export function responseRcode(response: Uint8Array): number {
+  return u16(response, Header.Flags) & RCODE_MASK;
+}
+
+/** One Answer-section record as musl's `__dns_parse` hands it to its callback. */
+export interface ParsedRecord {
+  /** The low byte of TYPE: musl passes `p[1]`. */
+  readonly type: number;
+  readonly data: Uint8Array;
+}
+
+/** Bytes a question needs after its name, and an answer record after its name, in musl's checks. */
+const PARSE_QUESTION_TAIL = 6;
+const PARSE_RECORD_TAIL = 12;
+/** Bytes after a name's last byte: the root label or the second byte of a pointer. */
+const PARSE_QUESTION_SKIP = 5;
+const LABEL_BYTE_MAX = 127;
+const TYPE_LOW = 1;
+const RDLENGTH_HIGH = 8;
+const RDLENGTH_LOW = 9;
+const BYTE_BITS = 8;
+
+/** musl's name skip: past every byte from 1 to 127, stopping at a root or pointer byte. */
+function skipParsedName(response: Uint8Array, from: number): number {
+  let at = from;
+  while (at < response.byteLength && (response[at]! - 1) >>> 0 < LABEL_BYTE_MAX) at++;
+  return at;
+}
+
+/**
+ * Each Answer-section record of `response` in order, read exactly as musl 1.2.6's `__dns_parse`
+ * (src/network/dns_parse.c) reads them for `getaddrinfo`: owner names and classes are not checked,
+ * and reading stops where musl's would return -1. A reply with a nonzero RCODE has none.
+ */
+export function* parsedAnswers(response: Uint8Array): Generator<ParsedRecord, void, undefined> {
+  const length = response.byteLength;
+  if (length < DNS_HEADER_BYTES || responseRcode(response) !== DnsRcode.NoError) return;
+  let at = DNS_HEADER_BYTES;
+  for (let questions = u16(response, Header.Questions); questions > 0; questions--) {
+    at = skipParsedName(response, at);
+    if (at > length - PARSE_QUESTION_TAIL) return;
+    at += PARSE_QUESTION_SKIP + (response[at] === 0 ? 0 : 1);
+  }
+  for (let answers = u16(response, Header.Answers); answers > 0; answers--) {
+    at = skipParsedName(response, at);
+    if (at > length - PARSE_RECORD_TAIL) return;
+    at += response[at] === 0 ? 1 : 2;
+    const rdlength = (response[at + RDLENGTH_HIGH]! << BYTE_BITS) | response[at + RDLENGTH_LOW]!;
+    if (rdlength + RECORD_FIXED > length - at) return;
+    const data = at + RECORD_FIXED;
+    yield { type: response[at + TYPE_LOW]!, data: response.subarray(data, data + rdlength) };
+    at = data + rdlength;
+  }
+}
+
 /** A copy of `message` carrying transaction ID `id`. */
 export function withId(message: Uint8Array, id: number): Uint8Array {
   const copy = message.slice();
@@ -318,8 +414,8 @@ function hostName(canonical: readonly number[]): string | undefined {
 }
 
 function addressText(bytes: Uint8Array, type: number): string | undefined {
-  if (type === TYPE_A && bytes.byteLength === IPV4_BYTES) return bytes.join(".");
-  if (type === TYPE_AAAA && bytes.byteLength === IPV6_BYTES) return formatIpv6Bytes(bytes);
+  if (type === DnsType.A && bytes.byteLength === IPV4_BYTES) return bytes.join(".");
+  if (type === DnsType.AAAA && bytes.byteLength === IPV6_BYTES) return formatIpv6Bytes(bytes);
   return undefined;
 }
 
@@ -342,12 +438,12 @@ function readRecord(
     qclass: u16(bytes, fixed + RECORD_CLASS),
     ttl: ttl > TTL_MAX ? 0 : ttl,
   };
-  if (type === TYPE_CNAME) {
+  if (type === DnsType.CNAME) {
     const target = readName(bytes, data);
     if (!target || target.end > next) return undefined;
     return { record: { ...record, target: nameKey(target.canonical) }, next };
   }
-  if (type !== TYPE_A && type !== TYPE_AAAA) return { record, next };
+  if (type !== DnsType.A && type !== DnsType.AAAA) return { record, next };
   const address = addressText(bytes.subarray(data, next), type);
   return address === undefined ? undefined : { record: { ...record, address }, next };
 }
@@ -377,7 +473,9 @@ function followChain(
   let name = question;
   let ttl = TTL_MAX;
   for (;;) {
-    const links = records.filter((record) => record.type === TYPE_CNAME && record.owner === name);
+    const links = records.filter(
+      (record) => record.type === DnsType.CNAME && record.owner === name,
+    );
     const link = links[0];
     if (!link) return { end: name, ttl };
     const target = link.target!;
@@ -407,7 +505,7 @@ export function readAddressAnswers(bytes: Uint8Array): NamedAnswers | undefined 
     return undefined;
   const question = readName(bytes, DNS_HEADER_BYTES)!;
   const type = u16(bytes, question.end);
-  if (type !== TYPE_A && type !== TYPE_AAAA) return undefined;
+  if (type !== DnsType.A && type !== DnsType.AAAA) return undefined;
   if (u16(bytes, question.end + RECORD_CLASS) !== CLASS_IN) return undefined;
   const name = hostName(question.canonical);
   if (!name) return undefined;

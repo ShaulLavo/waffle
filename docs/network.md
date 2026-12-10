@@ -150,18 +150,19 @@ validation, and lifetime rules.
 
 ## Outbound connectors
 
-The page can supply `connect?: NetConnect` alongside its fetch policy:
+The page can supply an `egress` record alongside its fetch policy. Its `connect` serves outbound
+TCP and its `resolve` serves the helper's [name lookups](network-lookup.md):
 
 ```ts
 import type { NetConnect } from "@waffle-os/runtime/network";
 
 const connect: NetConnect = appConnect;
-const helper = network.createHelper({ ring, fetch: fetchPolicy, connect });
+const helper = network.createHelper({ ring, fetch: fetchPolicy, egress: { connect, resolve } });
 ```
 
 `appConnect` is trusted page code. It receives `{ host, port }` with the original unresolved
 host and an `AbortSignal`. It returns `Promise<NetOutboundStream>` with `readable`, `writable`,
-and the actual remote `PeerAddr`. The function is captured once when the helper is created.
+and the actual remote `PeerAddr`. The record is copied once when the helper is created.
 Low-level `NetHelper` construction accepts the same connector as its optional eighth argument.
 No connector function, stream, token or carrier object crosses into the guest worker.
 Waffle imports no relay or carrier implementation. See [ADR 006](adr/006-outbound-tcp-through-an-injected-connector.md).
@@ -187,9 +188,9 @@ writes and cancels reads without aborting an established connector. Closing whil
 the connect signal. Helper disposal aborts the signal, writer and reader immediately, including
 a graceful close still draining. The connector owns its underlying socket cleanup and drain deadline.
 
-Loopback connects never invoke this function. External lookup and non-loopback listeners
-remain unsupported. The connector resolves names at connect time, while `lookup` remains
-localhost-only. See [Browser TCP addresses](browser-network-addresses.md#outbound-connections).
+Loopback connects never invoke this function. Non-loopback listeners remain unsupported. The
+connector resolves names at connect time; `lookup` resolves them through the record's `resolve`.
+See [Browser TCP addresses](browser-network-addresses.md#outbound-connections).
 
 Guest programs that use kernel sockets (`runtime_net`) get outbound TCP and UDP from the
 `networkEgress` record their worker launch carries, inherited by spawned, executed and forked

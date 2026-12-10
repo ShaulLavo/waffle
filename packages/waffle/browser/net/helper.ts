@@ -50,8 +50,9 @@ import {
   acceptedAddress,
   loopbackAddress,
   tcpAddress,
-  lookupAddress,
-  type RuntimeNetworkLookupOptions,
+  LookupErrorCode,
+  RuntimeNetworkLookupError,
+  type NetLookupOptions,
   type RuntimeNetworkLookupResult,
 } from "./address.js";
 import {
@@ -130,11 +131,24 @@ export type {
   NetOutboundTarget,
 } from "./outbound.js";
 
-/** The helper invokes the runtime's name policy on its responsive I/O thread. */
+/**
+ * The helper invokes the runtime's name lookup on its responsive I/O thread. `signal` aborts when
+ * the guest closes the handle or the helper is disposed.
+ */
 export type NetLookup = (
   hostname: string,
-  options?: RuntimeNetworkLookupOptions,
+  options: NetLookupOptions,
+  signal: AbortSignal,
 ) => RuntimeNetworkLookupResult[] | PromiseLike<RuntimeNetworkLookupResult[]>;
+
+/** A helper built without the runtime's lookup has no name service. */
+const noNameService: NetLookup = (hostname) => {
+  throw new RuntimeNetworkLookupError(
+    LookupErrorCode.Fail,
+    hostname,
+    `This network helper has no name service: ${hostname}`,
+  );
+};
 
 export interface NetHelperHooks {
   /** A guest server started listening on `port`. */
@@ -155,7 +169,7 @@ export interface PreviewRequestOptions {
 export class NetHelper {
   private ring: RingWriter;
   private fetches = new Map<number, FetchJob>();
-  private lookups = new Map<number, object>();
+  private lookups = new Map<number, AbortController>();
   private listeners = new Map<number, PeerAddr>();
   private sharedListeners = new Set<number>();
   private connections = new Map<number, ConnectionSink>();
@@ -179,7 +193,7 @@ export class NetHelper {
     private hooks: NetHelperHooks = {},
     private namespace: NetNamespace,
     private assertOwnerLive: () => void = () => {},
-    private lookupRequest: NetLookup = lookupAddress,
+    private lookupRequest: NetLookup = noNameService,
     private paths?: HelperPaths,
     private connectRequest?: NetConnect,
   ) {
@@ -249,7 +263,9 @@ export class NetHelper {
     this.outbound.clear();
     this.pending.clear();
     this.fetches.clear();
+    const lookups = Array.from(this.lookups.values());
     this.lookups.clear();
+    for (const job of lookups) job.abort();
     this.connections.clear();
     this.listeners.clear();
     this.sharedListeners.clear();
@@ -902,13 +918,13 @@ export class NetHelper {
   // ---------- fetch ----------
 
   private async lookup(req: NetRequest & { type: typeof NetRequestType.LOOKUP }): Promise<void> {
-    const job = {};
+    const job = new AbortController();
     this.lookups.set(req.id, job);
     try {
       await Promise.resolve();
       if (!this.lookupLive(req.id, job)) return;
       const lookupRequest = this.lookupRequest;
-      const results = await lookupRequest(req.hostname, req.options);
+      const results = await lookupRequest(req.hostname, req.options, job.signal);
       if (!this.lookupLive(req.id, job)) return;
       const payload = json(results);
       if (payload.length === 0) throw new TypeError("Lookup result is not JSON serializable");
@@ -923,7 +939,7 @@ export class NetHelper {
 
   private async publishLookup(
     id: number,
-    job: object,
+    job: AbortController,
     kind: typeof Kind.LookupHead | typeof Kind.Error,
     payload: Uint8Array,
   ): Promise<void> {
@@ -938,13 +954,14 @@ export class NetHelper {
     }
   }
 
-  private lookupLive(id: number, job: object): boolean {
+  private lookupLive(id: number, job: AbortController): boolean {
     if (this.disposed || this.lookups.get(id) !== job) return false;
     try {
       this.assertOwnerLive();
       return true;
     } catch {
       this.lookups.delete(id);
+      job.abort();
       return false;
     }
   }
@@ -1164,7 +1181,12 @@ export class NetHelper {
   // ---------- listeners and connections ----------
 
   private close(id: number): void {
-    if (this.lookups.delete(id)) return;
+    const lookup = this.lookups.get(id);
+    if (lookup) {
+      this.lookups.delete(id);
+      lookup.abort();
+      return;
+    }
     if (this.pathOperations.delete(id)) return;
     if (this.closePath(id) || this.closeAbstract(id)) return;
     const socket = this.sockets.get(id);
@@ -1249,15 +1271,11 @@ function snapshotRequest(req: NetRequest): NetRequest {
       return { type, id, reply: req.reply, data: req.data };
     case NetRequestType.TCP_READY:
       return { type, id, reply: req.reply };
-    case NetRequestType.UNIX_LISTEN:
-      return {
-        type,
-        id,
-        reply: req.reply,
-        path: req.path,
-        // oxlint-disable-next-line typescript/no-unnecessary-boolean-literal-compare -- The request crossed a message boundary; only the literal `false` turns unlinking off.
-        unlinkOnClose: req.unlinkOnClose !== false,
-      };
+    case NetRequestType.UNIX_LISTEN: {
+      // The request crossed a message boundary; only the literal `false` turns unlinking off.
+      const unlinkOnClose: unknown = req.unlinkOnClose;
+      return { type, id, reply: req.reply, path: req.path, unlinkOnClose: unlinkOnClose !== false };
+    }
     case NetRequestType.UNIX_CONNECT:
       return { type, id, reply: req.reply, path: req.path };
     case NetRequestType.UNIX_CLOSE:

@@ -9,7 +9,7 @@
 // on the ring with Atomics.wait. Sending works fine from a blocked thread, so requests use postMessage.
 
 import { objectFreeze } from "../../proc/intrinsics/core.js";
-import type { RuntimeNetworkLookupOptions } from "./address.js";
+import type { NetLookupOptions } from "./address.js";
 import type { IpFamily } from "./net-constants.js";
 
 /** Results of the bun_wasm host functions (docs/host-abi.md). */
@@ -130,7 +130,7 @@ export type NetRequest =
       type: typeof NetRequestType.LOOKUP;
       id: number;
       hostname: string;
-      options: RuntimeNetworkLookupOptions;
+      options: NetLookupOptions;
     }
   | { type: typeof NetRequestType.TCP_READ; id: number; bytes: number }
   | { type: typeof NetRequestType.TCP_ACCEPT; id: number; listener: number }

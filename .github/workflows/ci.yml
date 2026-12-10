@@ -802,6 +802,7 @@ jobs:
               - "packages/waffle/tests/udp-egress-browser-runner.ts"
               - "packages/waffle/tests/dns-libc.test.ts"
               - "packages/waffle/tests/dns-relay-libc.test.ts"
+              - "packages/waffle/tests/lookup-parity-libc.test.ts"
               # The relay that test resolves through, client and server, the same set the browser
               # filter uses: the DNS exchange reaches shared dispatch, address classification and
               # transport code, so a narrower list misses dependencies as they move.

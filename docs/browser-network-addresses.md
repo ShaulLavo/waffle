@@ -36,8 +36,8 @@ same protocol. Fetch still uses the injected transport for external requests.
 
 ## Outbound connections
 
-A shared host can connect to other hosts only when its page-owned helper has a `NetConnect`
-capability. Without one, connect retains `UNSUPPORTED` and the existing `ENOTSUP` message.
+A shared host can connect to other hosts only when its page-owned helper's egress has a
+`connect` capability. Without one, connect retains `UNSUPPORTED` and the existing `ENOTSUP` message.
 Standalone hosts cannot use an outbound connector.
 
 The request preserves the guest's unresolved hostname or IP literal. While connecting,
@@ -45,5 +45,5 @@ The request preserves the guest's unresolved hostname or IP literal. While conne
 connector's actual remote address and port. `localAddr` reports `0.0.0.0:0` for IPv4 or
 `[::]:0` for IPv6. It never exposes the connector's physical local endpoint.
 
-Name lookup remains localhost-only. Non-localhost `lookup` calls still return `ENOTSUP`;
-only the connector resolves outbound names. See [Networking](network.md#outbound-connectors).
+Name lookup reads `/etc/hosts`, then asks DNS through the helper egress's `resolve`. See
+[Name lookup](network-lookup.md) and [Networking](network.md#outbound-connectors).

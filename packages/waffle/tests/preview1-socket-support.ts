@@ -105,7 +105,7 @@ export async function socketGuest(options: {
   const network = await createPreview1Network(
     { network: async () => runtimeNetwork },
     {
-      connect: options.connect,
+      egress: { connect: options.connect },
       owner: options.owner,
       sockets:
         options.bindings ??

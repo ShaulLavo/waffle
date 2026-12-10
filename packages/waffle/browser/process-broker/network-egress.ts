@@ -1,15 +1,5 @@
-import { objectFreeze } from "../../proc/intrinsics/core.js";
 import type { ProcessTable } from "../../proc/table.js";
-import type { NetworkEgress } from "../net/outbound.js";
-
-function snapshotEgress(egress: NetworkEgress): NetworkEgress {
-  const { connect, datagram, resolve } = egress;
-  return objectFreeze({
-    ...(connect === undefined ? {} : { connect }),
-    ...(datagram === undefined ? {} : { datagram }),
-    ...(resolve === undefined ? {} : { resolve }),
-  });
-}
+import { snapshotEgress, type NetworkEgress } from "../net/outbound.js";
 
 /**
  * The page-owned outbound authority of every process, like a Linux network namespace reference.

@@ -11,10 +11,19 @@ import {
 } from "../index.js";
 import type { LookupWorkerMessage } from "./network-lookup-worker.js";
 
+/**
+ * A name with no egress gets SERVFAIL from the kernel forwarder, which musl, and so the lookup,
+ * retries until its 5 s resolv.conf timeout: these caps leave room for that wait.
+ */
+const NO_EGRESS_HEAD_MS = 10_000;
+const NO_EGRESS_TEST_MS = 20_000;
+
 const noFetch = async () => {
   throw Error("Lookup must not use external fetch");
 };
 const records: RuntimeNetworkLookupResult[] = [{ address: "127.0.0.1", family: 4 }];
+/** A provider that answers every name with `records`. */
+const stub: NetLookup = () => records;
 async function fixture(lookup?: NetLookup, shared = false, assertLive = () => {}) {
   const ring = createRing();
   const namespace = await NetNamespace.create();
@@ -38,12 +47,13 @@ async function settle() {
   await Bun.sleep(0);
 }
 async function head(host: NetHost, handle: number) {
-  for (let attempt = 0; attempt < 30; attempt++) {
+  const deadline = Date.now() + NO_EGRESS_HEAD_MS;
+  for (;;) {
     const value = host.lookupHead(handle);
     if (value !== AGAIN) return value;
+    if (Date.now() > deadline) throw Error("Lookup head never became ready");
     await Bun.sleep(1);
   }
-  throw Error("Lookup head never became ready");
 }
 function decode(value: Uint8Array | number): unknown {
   if (typeof value === "number") throw Error(`Expected lookup bytes, got ${value}`);
@@ -68,7 +78,7 @@ async function expectPolicy(
   const id = host.lookupStart(hostname, options);
   let expected: RuntimeNetworkLookupResult[];
   try {
-    expected = network.lookup(hostname, options);
+    expected = await network.lookup(hostname, options);
   } catch (error) {
     expect(await head(host, id)).toBe(ERROR);
     if (!(error instanceof Error)) throw error;
@@ -82,7 +92,7 @@ async function expectPolicy(
 
 for (const shared of [false, true]) {
   test(`lookup heads share allocation, remain repeatable and reject other handle operations shared=${shared}`, async () => {
-    const f = await fixture(undefined, shared);
+    const f = await fixture(stub, shared);
     try {
       const lookup = f.host.lookupStart("localhost");
       expect(lookup).toBe(1);
@@ -116,34 +126,38 @@ for (const shared of [false, true]) {
   });
 }
 
-test("runtime-created helpers delegate every option and error to the existing lookup policy", async () => {
-  const owner = runtime();
-  const hosts: NetHost[] = [];
-  const cases: [string, RuntimeNetworkLookupOptions][] = [
-    ["localhost", {}],
-    ["127.0.0.1", { family: 4, hints: 0 }],
-    ["::1", { family: 6 }],
-    ["localhost", { family: 6 }],
-    ["::1", { family: 4 }],
-    ["LOCALHOST", {}],
-    ["localhost", { hints: 1 }],
-    ["example.com", {}],
-    ["", {}],
-  ];
-  try {
-    const network = await owner.network();
-    for (const [hostname, options] of cases) {
-      const ring = createRing();
-      const helper = network.createHelper({ ring, fetch: noFetch });
-      const host = new NetHost(ring, helper.handle);
-      hosts.push(host);
-      await expectPolicy(network, host, hostname, options);
+test(
+  "runtime-created helpers delegate every option and error to the runtime lookup",
+  async () => {
+    const owner = runtime();
+    const hosts: NetHost[] = [];
+    const cases: [string, RuntimeNetworkLookupOptions][] = [
+      ["localhost", {}],
+      ["127.0.0.1", { family: 4, hints: 0 }],
+      ["::1", { family: 6 }],
+      ["localhost", { family: 6 }],
+      ["::1", { family: 4 }],
+      ["LOCALHOST", {}],
+      ["localhost", { hints: 1 }],
+      ["example.com", {}],
+      ["", {}],
+    ];
+    try {
+      const network = await owner.network();
+      for (const [hostname, options] of cases) {
+        const ring = createRing();
+        const helper = network.createHelper({ ring, fetch: noFetch });
+        const host = new NetHost(ring, helper.handle);
+        hosts.push(host);
+        await expectPolicy(network, host, hostname, options);
+      }
+    } finally {
+      for (const host of hosts) host.dispose();
+      await owner.dispose();
     }
-  } finally {
-    for (const host of hosts) host.dispose();
-    await owner.dispose();
-  }
-});
+  },
+  NO_EGRESS_TEST_MS,
+);
 
 test("lookup helpers within one runtime retain separate same-numbered handles and cancellation", async () => {
   const owner = runtime();
@@ -160,7 +174,7 @@ test("lookup helpers within one runtime retain separate same-numbered handles an
     expect(first.lookupStart("localhost")).toBe(1);
     expect(second.lookupStart("::1", { family: 6 })).toBe(1);
     first.close(1);
-    expect(decode(await head(second, 1))).toEqual(network.lookup("::1", { family: 6 }));
+    expect(decode(await head(second, 1))).toEqual(await network.lookup("::1", { family: 6 }));
     expect(new RingReader(rings[0]!).drain()).toEqual([]);
     expect(first.lookupHead(1)).toBe(BADF);
     const invalid = Reflect.apply(second.lookupStart, second, ["localhost", { family: 5 }]);
@@ -259,7 +273,7 @@ for (const action of ["close", "host-dispose", "helper-dispose", "owner-revoke"]
           if (!live) throw Error("Runtime is disposed");
         },
       );
-      const sibling = await fixture();
+      const sibling = await fixture(stub);
       try {
         const id = f.host.lookupStart("delayed.example");
         await settle();
@@ -329,7 +343,7 @@ test("lookup admission snapshots accessors before liveness and rolls back transp
   host.dispose();
 });
 
-test("lookup fragments preserve long provider results and full default-policy error identity", async () => {
+test("lookup fragments preserve long provider results and the default helper's error identity", async () => {
   const result: RuntimeNetworkLookupResult[] = Array.from({ length: 4000 }, () => ({
     address: "::1",
     family: 6,
@@ -340,6 +354,7 @@ test("lookup fragments preserve long provider results and full default-policy er
   } finally {
     f.close();
   }
+  // A helper built without the runtime's lookup has no name service.
   const failed = await fixture();
   const hostname = "unsupported-".repeat(10000);
   try {
@@ -347,11 +362,16 @@ test("lookup fragments preserve long provider results and full default-policy er
     expect(await head(failed.host, id)).toBe(ERROR);
     expect(JSON.parse(String(failed.host.error(id)))).toMatchObject({
       name: "RuntimeNetworkLookupError",
-      code: "ENOTSUP",
+      code: "EAI_FAIL",
       hostname,
       syscall: "getaddrinfo",
     });
-    expect(decode(await head(failed.host, failed.host.lookupStart("localhost")))).toEqual(records);
+    const next = failed.host.lookupStart("localhost");
+    expect(await head(failed.host, next)).toBe(ERROR);
+    expect(JSON.parse(String(failed.host.error(next)))).toMatchObject({
+      code: "EAI_FAIL",
+      hostname: "localhost",
+    });
   } finally {
     failed.close();
   }
@@ -386,7 +406,7 @@ async function blockedLookup(
   const result = Promise.withResolvers<Extract<LookupWorkerMessage, { kind: "result" }>>();
   const timeout = setTimeout(
     () => result.reject(Error("Lookup worker did not reach a terminal head")),
-    2000,
+    NO_EGRESS_HEAD_MS,
   );
   let stopped = false;
   let request: NetRequest | undefined;
@@ -429,29 +449,36 @@ for (const [hostname, options] of [
   ["::1", { family: 6 }],
   ["example.com", {}],
 ] satisfies [string, RuntimeNetworkLookupOptions][]) {
-  test(`actual Worker resolves ${hostname} through the ring while blocked in poll`, async () => {
-    const owner = runtime();
-    try {
-      const network = await owner.network();
-      const ring = createRing();
-      const helper = network.createHelper({ ring, fetch: noFetch });
-      const completed = await blockedLookup(helper, ring, hostname, options);
-      expect(completed.messageEvents).toBe(0);
-      expect(completed.polls).toBeGreaterThan(0);
-      expect(completed.closed).toBe(BADF);
-      if (hostname === "example.com") {
-        expect(completed.head).toBe(ERROR);
-        expect(JSON.parse(String(completed.error))).toMatchObject({
-          name: "RuntimeNetworkLookupError",
-          code: "ENOTSUP",
-          hostname,
-          syscall: "getaddrinfo",
-        });
-      } else expect(JSON.parse(String(completed.head))).toEqual(network.lookup(hostname, options));
-    } finally {
-      await owner.dispose();
-    }
-  });
+  test(
+    `actual Worker resolves ${hostname} through the ring while blocked in poll`,
+    async () => {
+      const owner = runtime();
+      try {
+        const network = await owner.network();
+        const ring = createRing();
+        const helper = network.createHelper({ ring, fetch: noFetch });
+        const completed = await blockedLookup(helper, ring, hostname, options);
+        expect(completed.messageEvents).toBe(0);
+        expect(completed.polls).toBeGreaterThan(0);
+        expect(completed.closed).toBe(BADF);
+        if (hostname === "example.com") {
+          expect(completed.head).toBe(ERROR);
+          expect(JSON.parse(String(completed.error))).toMatchObject({
+            name: "RuntimeNetworkLookupError",
+            code: "EAI_AGAIN",
+            hostname,
+            syscall: "getaddrinfo",
+          });
+        } else
+          expect(JSON.parse(String(completed.head))).toEqual(
+            await network.lookup(hostname, options),
+          );
+      } finally {
+        await owner.dispose();
+      }
+    },
+    NO_EGRESS_TEST_MS,
+  );
 }
 
 const malformedModes = [
