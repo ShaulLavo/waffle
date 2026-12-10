@@ -24,6 +24,7 @@ import {
   mkfifoLane,
   openLane,
   RelayControl,
+  RelayLaneOp,
   RELAY_CONTROL_BYTES,
   relayLanePreview1,
   type RelayLaneOpName,
@@ -101,6 +102,12 @@ class RootTerminal {
 /** Lane B on its own thread. */
 export interface RemoteLane {
   run<T>(op: RelayLaneOpName, fd: number, extra?: Partial<RelayLaneRequest>): Promise<T>;
+  /** Like `run`, but settles once the request is posted to the Worker, with its reply inside. */
+  post<T>(
+    op: RelayLaneOpName,
+    fd: number,
+    extra?: Partial<RelayLaneRequest>,
+  ): Promise<{ readonly reply: Promise<T> }>;
 }
 
 /** A pipe a lane installed: its read and write ends at their slot numbers. */
@@ -228,16 +235,19 @@ async function startRemoteLane(
     [connection.port],
   );
   await ready;
+  const post = <T>(op: RelayLaneOpName, fd: number, extra: Partial<RelayLaneRequest> = {}) => {
+    const posted = queue.then(() => {
+      const reply = answer() as Promise<T>;
+      worker.postMessage({ type: "op", op, fd, ...extra } satisfies RelayLaneRequest);
+      return { reply };
+    });
+    queue = posted.then(({ reply }) => reply).catch(() => undefined);
+    return posted;
+  };
   return {
-    run<T>(op: RelayLaneOpName, fd: number, extra: Partial<RelayLaneRequest> = {}) {
-      const reply = queue.then(() => {
-        const answered = answer();
-        worker.postMessage({ type: "op", op, fd, ...extra } satisfies RelayLaneRequest);
-        return answered as Promise<T>;
-      });
-      queue = reply.catch(() => undefined);
-      return reply;
-    },
+    post,
+    run: <T>(op: RelayLaneOpName, fd: number, extra?: Partial<RelayLaneRequest>) =>
+      post<T>(op, fd, extra).then(({ reply }) => reply),
   };
 }
 
@@ -487,6 +497,16 @@ export async function readEventually(lane: KernelLane, fd: number): Promise<Read
   const deadline = Date.now() + TEST_CAP_MS / 2;
   for (;;) {
     const result = readText(lane, fd, 16);
+    if (result.errno !== EAGAIN || Date.now() >= deadline) return result;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
+/** `readEventually` for a nonblocking end on lane B. */
+export async function readRemoteEventually(lane: RemoteLane, fd: number): Promise<ReadResult> {
+  const deadline = Date.now() + TEST_CAP_MS / 2;
+  for (;;) {
+    const result = await lane.run<ReadResult>(RelayLaneOp.READ, fd, { count: 16 });
     if (result.errno !== EAGAIN || Date.now() >= deadline) return result;
     await new Promise((resolve) => setTimeout(resolve, 5));
   }

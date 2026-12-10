@@ -132,6 +132,7 @@ import {
   LaneCancel,
   PIN_DESC_NONE,
   GUEST_FRAME_SEQ_START,
+  READDIR_HAS_MORE_BIT,
 } from "./lane-layout.js";
 import { OpenAccess } from "../../core/open-access.js";
 import { waitCancellableSync } from "./guest-sync-wait.js";
@@ -835,7 +836,7 @@ export class VfsGuestClient {
         const page = decodeDirectoryEntries(res.payload);
         if (page.length === 0) break;
         all.push(...(page.length > room ? page.slice(0, room) : page));
-        if ((res.res & (1n << 32n)) === 0n) break;
+        if ((res.res & READDIR_HAS_MORE_BIT) === 0n) break;
         after = page[page.length - 1]!.name;
       }
       return all;

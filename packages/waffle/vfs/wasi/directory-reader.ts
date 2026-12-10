@@ -1,7 +1,7 @@
 import { FilesystemError } from "../../core/filesystem.js";
 import { decodeDirectoryEntries } from "../transport/codec.js";
 import type { VfsGuestClient } from "../transport/guest-client.js";
-import { VfsOpcode } from "../transport/lane-layout.js";
+import { READDIR_HAS_MORE_BIT, VfsOpcode } from "../transport/lane-layout.js";
 import type { DirectoryEntry as VfsDirectoryEntry } from "../types.js";
 import { pushDirent, takeDirents, type DirCursor } from "./adapter-helpers.js";
 import { encodeWasiDirents, posixToWasiErrno, type WasiDirent } from "./errno-map.js";
@@ -122,7 +122,7 @@ export class DirectoryReader {
       payload,
     );
     if (reply.errno !== 0) throw new FilesystemError(posixToWasiErrno(reply.errno));
-    const hasMore = (reply.res & (1n << 32n)) !== 0n;
+    const hasMore = (reply.res & READDIR_HAS_MORE_BIT) !== 0n;
     return { entries: decodeDirectoryEntries(reply.payload), hasMore };
   }
 }

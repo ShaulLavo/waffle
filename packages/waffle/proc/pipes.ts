@@ -751,7 +751,9 @@ export class PipeState {
     const owner = ring.owner;
     if (owner === RING_UNOWNED || (owner === holder && ring.references > 0))
       return this.reserveSlot(holder, mode);
-    if (owner !== holder) throw new Error("pipe holder slot belongs to another process");
+    // Only the holder reserves on a FIFO's pipe, so another owner here is a kernel bug.
+    if (owner !== holder)
+      throw new ProcessError(PipeErrno.INVAL, "pipe holder slot belongs to another process");
     const incarnation = this.reopenFrozen(ring, holder, mode);
     if (typeof incarnation !== "number") return incarnation;
     return this.reserved(holder, mode, slot, incarnation);

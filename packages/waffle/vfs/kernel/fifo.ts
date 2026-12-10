@@ -221,6 +221,7 @@ export class FifoNode {
     const { backing, reservations } = await this.register(request);
     try {
       // The last reader may have left while this writer reserved: it still fails, and never parks.
+      // `awaitPartner` checks again against the backing, for a backing that changed meanwhile.
       if (this.lacksReader(request)) throw noReader();
       this.arrived(request.access);
       const hupBaseline = await this.awaitPartner(backing, request);
@@ -330,6 +331,8 @@ export class FifoNode {
     const partner = request.access === OpenAccess.READ ? PipeDirection.WRITE : PipeDirection.READ;
     if (this.present(partner) && this.backing === backing) return undefined;
     if (request.access === OpenAccess.READ && request.nonBlock) return this.writerArrivals;
+    // Also covers a backing replaced between `register` and this commit, which the recheck in
+    // `openRegistered` does not see. Keep both checks.
     if (request.nonBlock) throw noReader();
     const counter = () =>
       request.access === OpenAccess.READ ? this.writerArrivals : this.readerArrivals;

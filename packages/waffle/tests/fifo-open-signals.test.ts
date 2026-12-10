@@ -58,8 +58,8 @@ function readerWat(name: string, handler: "none" | "plain" | "restart", expectEi
   const after = expectEintr
     ? `
           (if (i32.ne (local.get $rc) (i32.const ${EINTR})) (then (call $proc_exit (i32.const 4))))
+          (if (i32.eqz (local.get $ran)) (then (call $proc_exit (i32.const 5))))
           (call $emit (i32.const 130) (i32.const 2))
-          (if (i32.eqz (i32.load (i32.const 0))) (then (call $proc_exit (i32.const 5))))
           (call $proc_exit (i32.const 0))`
     : `
           (if (local.get $rc) (then (call $proc_exit (i32.const 6))))
@@ -90,11 +90,14 @@ function readerWat(name: string, handler: "none" | "plain" | "restart", expectEi
         ${dispatch}
         (func (export "_start")
           (local $rc i32)
+          (local $ran i32)
           ${install}
           (drop (call $mkfifo (i32.const ${ROOT_FD}) (i32.const 200) (i32.const ${name.length}) (i32.const ${FIFO_MODE})))
           (call $emit (i32.const 100) (i32.const 8))
           (local.set $rc (call $path_open (i32.const ${ROOT_FD}) (i32.const 0) (i32.const 200) (i32.const ${name.length})
             (i32.const 0) (i64.const ${RIGHT_FD_READ}) (i64.const 0) (i32.const 0) (i32.const 300)))
+          ;; Whether the handler ran before the open returned, read before any other call can run it.
+          (local.set $ran (i32.load (i32.const 0)))
           ${after})
       )`;
 }

@@ -12,7 +12,7 @@ import { openAtDir, readdirOpenDir, reopenOpenFile } from "../engine-wasi-ops.js
 import { encodeDirectoryEntries } from "./codec.js";
 import { decodeOpenOptions } from "./dispatcher-state.js";
 import type { Phase2DispatchHost, Phase2OpRequest } from "./kernel-ops-p2.js";
-import { OpenFlagBit, VfsOpcode } from "./lane-layout.js";
+import { OpenFlagBit, READDIR_HAS_MORE_BIT, VfsOpcode } from "./lane-layout.js";
 import {
   encodeSlotDescription,
   takeGrantOpenPayload,
@@ -21,8 +21,6 @@ import {
 import { OpenAccess } from "../../core/open-access.js";
 import { OfdResourceKind, type FdSlotReservation } from "../kernel/ofd.js";
 import type { VfsOpenFile } from "../ofd.js";
-
-const READDIR_HAS_MORE_BIT = 1n << 32n;
 
 /** Dispatch descriptor-relative opcodes (`OPENAT`, `READDIR_FD`). */
 export async function dispatchPhase3Op(

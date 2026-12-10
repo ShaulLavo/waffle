@@ -7,6 +7,7 @@ import { ServedCursors } from "../browser/process-broker/served-cursors.js";
 import { ServedPipes } from "../browser/process-broker/served-pipes.js";
 import { SharedFilesystem } from "../browser/shared-fs.js";
 import { TerminalOutputBudget } from "../browser/terminal-output.js";
+import { FDFLAG_NONBLOCK } from "../core/fd-flags.js";
 import {
   RIGHT_FD_READ,
   RIGHT_FD_SEEK,
@@ -30,8 +31,10 @@ import {
 // Lane B reads a synthetic file lane A opened, so the kernel asks the page for the offset cell A
 // posted, and the page answers with that `SharedArrayBuffer`. Every engine must deliver the
 // answer: Firefox fails to deliver shared memory posted on a port its sender closes in the same
-// task, as a one-shot reply port is. Two lanes in Workers also share a FIFO through the kernel: a
-// held reader sees no end of file while a second writer is open, and sees it after the last one.
+// task, as a one-shot reply port is. Two lanes in Workers also share a FIFO through the kernel. The
+// reader opens again while a writer holds the pipe, so the page relays it, and the relay ends the
+// reader's delivery at the first writer's close: the reader still sees no end of file while a
+// second writer is open, receives the second writer's bytes, and sees end of file after it closes.
 
 /** Generous cap: a lane answers within milliseconds unless the kernel never gets the cell. */
 const HANG_CAP_MS = 15_000;
@@ -181,8 +184,8 @@ const NO_EOF_WINDOW_MS = 200;
 
 interface FifoReport {
   readonly mkfifo: number;
-  /** The errnos of the reader's open and the two writers' opens. */
-  readonly opens: readonly [number, number, number];
+  /** The opens' errnos: the first reader, the first writer, the reader again, the second writer. */
+  readonly opens: readonly [number, number, number, number];
   /** The reader's read after the first writer wrote and closed. */
   readonly first: ReadResult;
   /** Whether the reader's next read was still waiting with the second writer open. */
@@ -216,8 +219,9 @@ function opened(result: OpenResult, what: string): number {
 }
 
 /**
- * @browserEntry Lane A makes FIFO `p` and opens two writers; lane B's reader, opened first, parks
- * until A's first writer arrives. The report says what each of B's reads returned.
+ * @browserEntry Lane A makes FIFO `p` and opens two writers, one after the other. Lane B opens a
+ * nonblocking reader, then closes it while A's first writer holds the pipe and opens a blocking
+ * reader again, which puts the pipe in relay mode. The report says what each of B's reads returned.
  */
 export async function fifoAcrossWorkers(): Promise<FifoReport> {
   const fs = new SharedFilesystem({
@@ -268,17 +272,22 @@ export async function fifoAcrossWorkers(): Promise<FifoReport> {
     await startFifoLane(a, fs.connect(identity), true);
     await startFifoLane(b, fs.connectSibling(identity), false);
     const mkfifo = (await a.op<{ errno: number }>(RelayLaneOp.MKFIFO, 0, { text: FIFO })).errno;
-    // B's blocking reader parks until A's first writer arrives.
-    const parked = b.op<OpenResult>(RelayLaneOp.OPEN, 0, { text: FIFO, rights: FIFO_READ });
+    const probe = await b.op<OpenResult>(RelayLaneOp.OPEN, 0, {
+      text: FIFO,
+      rights: FIFO_READ,
+      fdflags: FDFLAG_NONBLOCK,
+    });
     const first = await a.op<OpenResult>(RelayLaneOp.OPEN, 0, { text: FIFO, rights: FIFO_WRITE });
-    const reader = await parked;
-    const second = await a.op<OpenResult>(RelayLaneOp.OPEN, 0, { text: FIFO, rights: FIFO_WRITE });
-    const r = opened(reader, "the reader's open");
+    await b.op(RelayLaneOp.CLOSE, opened(probe, "the first reader's open"));
+    const reader = await b.op<OpenResult>(RelayLaneOp.OPEN, 0, { text: FIFO, rights: FIFO_READ });
+    const r = opened(reader, "the reader's second open");
     const w1 = opened(first, "the first writer's open");
-    const w2 = opened(second, "the second writer's open");
     await a.op(RelayLaneOp.WRITE, w1, { text: "one" });
     await a.op(RelayLaneOp.CLOSE, w1);
+    // The relay delivers `one` and ends the reader's delivery behind it.
     const firstRead = await b.op<ReadResult>(RelayLaneOp.READ, r, { count: 16 });
+    const second = await a.op<OpenResult>(RelayLaneOp.OPEN, 0, { text: FIFO, rights: FIFO_WRITE });
+    const w2 = opened(second, "the second writer's open");
     // With the second writer open, B's next read waits instead of returning end of file.
     let settled = false;
     const waiting = b.op<ReadResult>(RelayLaneOp.READ, r, { count: 16 });
@@ -293,7 +302,7 @@ export async function fifoAcrossWorkers(): Promise<FifoReport> {
     finished = true;
     return {
       mkfifo,
-      opens: [reader.errno, first.errno, second.errno],
+      opens: [probe.errno, first.errno, reader.errno, second.errno],
       first: firstRead,
       waitedForSecond,
       second: secondRead,

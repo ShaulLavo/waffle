@@ -12,15 +12,17 @@ import {
   openLane,
   type OpenResult,
   type ProcessAttempt,
+  type RelayLaneRequest,
 } from "./fixtures/relay-lane-ops.js";
 import {
   blockedWindow,
-  readEventually,
+  readRemoteEventually,
   readText,
   TEST_CAP_MS,
   withRelayLanes,
   writeText,
   type ReadResult,
+  type RemoteLane,
   type WriteResult,
 } from "./fixtures/relay-lanes.js";
 import type { KernelLane } from "./fixtures/kernel-lane.js";
@@ -167,44 +169,100 @@ test(
   TEST_CAP_MS,
 );
 
+// In relay mode, a held reader asks the relay for bytes when its ring is empty. The relay delivers
+// what the writers wrote and, once the last writer closes, ends delivery behind those bytes, until
+// a pump sees a writer back and restarts it. A reader that meets that end while a newer writer is
+// open must wait for the newer writer's bytes, never read end of file. A reader opened again while
+// a writer holds the pipe puts it in relay mode. Lane B reads through the kernel, so the kernel
+// decides between waiting and end of file; lane A's calls block the page's thread, so no pump runs
+// while lane A opens the newer writer.
+
+/** How long the page's thread stays blocked while lane B's read is served, so no pump runs. */
+const PUMPLESS_WINDOW_MS = 300;
+
+/** The page's thread blocked, as if lane A were in a long call. */
+function holdPageThread(): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, PUMPLESS_WINDOW_MS);
+}
+
+/**
+ * Lane B's held reader, in relay mode, with one writer on lane A that wrote `a` and closed, so the
+ * relay ends delivery behind `a`.
+ */
+async function readerPastFirstWriter(
+  a: KernelLane,
+  b: RemoteLane,
+  fdflags: Partial<RelayLaneRequest>,
+): Promise<number> {
+  const first = await b.run<OpenResult>(RelayLaneOp.OPEN, 0, {
+    text: "p",
+    rights: READ,
+    ...NONBLOCK,
+  });
+  expect(first.errno).toBe(SUCCESS);
+  const writer = openLane(a, "p", { rights: WRITE });
+  expect(writer.errno).toBe(SUCCESS);
+  expect(await b.run(RelayLaneOp.CLOSE, first.fd)).toEqual({ errno: SUCCESS });
+  const reader = await b.run<OpenResult>(RelayLaneOp.OPEN, 0, {
+    text: "p",
+    rights: READ,
+    ...fdflags,
+  });
+  expect(reader.errno).toBe(SUCCESS);
+  expect(writeText(a, writer.fd, "a")).toBe(SUCCESS);
+  expect(a.call("fd_close", writer.fd)).toBe(SUCCESS);
+  expect(await readRemoteEventually(b, reader.fd)).toEqual({ errno: SUCCESS, text: "a" });
+  await blockedWindow();
+  return reader.fd;
+}
+
 test(
-  "a held reader sees no end of file while a second writer is open, and one after it closes",
+  "a nonblocking held reader sees no end of file while a second writer is open, and one after it closes",
   async () => {
     await withRelayLanes(
       async ({ a, b, mkfifo }) => {
         expect(mkfifo("p")).toBe(SUCCESS);
-        // A reader that opens again while a writer holds the pipe puts it in relay mode, where each
-        // writer's last close stops the held reader's delivery until the next pump restarts it.
-        const first = await b.run<OpenResult>(RelayLaneOp.OPEN, 0, {
-          text: "p",
-          rights: READ,
-          ...NONBLOCK,
-        });
-        const writer = await b.run<OpenResult>(RelayLaneOp.OPEN, 0, { text: "p", rights: WRITE });
-        expect([first.errno, writer.errno]).toEqual([SUCCESS, SUCCESS]);
-        expect(await b.run(RelayLaneOp.CLOSE, first.fd)).toEqual({ errno: SUCCESS });
-        const reader = openLane(a, "p", { rights: READ, ...NONBLOCK });
-        expect(reader.errno).toBe(SUCCESS);
-        expect(await b.run<WriteResult>(RelayLaneOp.WRITE, writer.fd, { text: "a" })).toEqual({
-          errno: SUCCESS,
-          written: 1,
-        });
-        expect(await b.run(RelayLaneOp.CLOSE, writer.fd)).toEqual({ errno: SUCCESS });
-        await blockedWindow();
-        const second = await b.run<OpenResult>(RelayLaneOp.OPEN, 0, { text: "p", rights: WRITE });
+        const reader = await readerPastFirstWriter(a, b, NONBLOCK);
+        const second = openLane(a, "p", { rights: WRITE, ...NONBLOCK });
         expect(second.errno).toBe(SUCCESS);
-        // Lane A blocks the page's thread, so no pump runs between these two reads: the second
-        // meets the stop behind `a` while the second writer is open.
-        expect(await readEventually(a, reader.fd)).toEqual({ errno: SUCCESS, text: "a" });
-        expect(readText(a, reader.fd, 16)).toEqual({ errno: EAGAIN, text: "" });
-        expect(await b.run<WriteResult>(RelayLaneOp.WRITE, second.fd, { text: "b" })).toEqual({
+        const { reply } = await b.post<ReadResult>(RelayLaneOp.READ, reader, { count: 16 });
+        holdPageThread();
+        expect(await reply).toEqual({ errno: EAGAIN, text: "" });
+        expect(writeText(a, second.fd, "b")).toBe(SUCCESS);
+        expect(await readRemoteEventually(b, reader)).toEqual({ errno: SUCCESS, text: "b" });
+        expect(a.call("fd_close", second.fd)).toBe(SUCCESS);
+        expect(await readRemoteEventually(b, reader)).toEqual({ errno: SUCCESS, text: "" });
+        expect(await b.run(RelayLaneOp.CLOSE, reader)).toEqual({ errno: SUCCESS });
+      },
+      { fifos: true },
+    );
+  },
+  TEST_CAP_MS,
+);
+
+test(
+  "a blocking held reader waits through a writer's close for the next writer's bytes",
+  async () => {
+    await withRelayLanes(
+      async ({ a, b, mkfifo }) => {
+        expect(mkfifo("p")).toBe(SUCCESS);
+        const reader = await readerPastFirstWriter(a, b, {});
+        const second = openLane(a, "p", { rights: WRITE, ...NONBLOCK });
+        expect(second.errno).toBe(SUCCESS);
+        let settled: ReadResult | undefined;
+        const { reply } = await b.post<ReadResult>(RelayLaneOp.READ, reader, { count: 16 });
+        void reply.then((result) => (settled = result));
+        holdPageThread();
+        await blockedWindow();
+        expect(settled).toBeUndefined();
+        expect(writeText(a, second.fd, "b")).toBe(SUCCESS);
+        expect(await reply).toEqual({ errno: SUCCESS, text: "b" });
+        expect(a.call("fd_close", second.fd)).toBe(SUCCESS);
+        expect(await b.run<ReadResult>(RelayLaneOp.READ, reader, { count: 16 })).toEqual({
           errno: SUCCESS,
-          written: 1,
+          text: "",
         });
-        expect(await readEventually(a, reader.fd)).toEqual({ errno: SUCCESS, text: "b" });
-        expect(await b.run(RelayLaneOp.CLOSE, second.fd)).toEqual({ errno: SUCCESS });
-        expect(await readEventually(a, reader.fd)).toEqual({ errno: SUCCESS, text: "" });
-        expect(a.call("fd_close", reader.fd)).toBe(SUCCESS);
+        expect(await b.run(RelayLaneOp.CLOSE, reader)).toEqual({ errno: SUCCESS });
       },
       { fifos: true },
     );
