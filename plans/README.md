@@ -35,3 +35,5 @@ Approved: [Thread fixture cutover](thread-fixture-cutover.md), deleting the lega
 bundled-libc Rust fixture and C control when the thread route runs Waffle-sysroot threads.
 
 Approved, scheduled later (owner, 2026-12-03): [Library adoption](library-adoption.md), terminal behavior from `line-discipline` and a disk image import and export tool. It also records the packet networking, Preview 2 and source-line ideas, and why `tcpip.js` was rejected.
+
+Idea: [UDP over WebTransport datagrams](udp-over-webtransport.md), deferred until a real-time UDP program needs it.
