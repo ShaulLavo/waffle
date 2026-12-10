@@ -111,7 +111,7 @@ export interface ProcessFilesystem {
    * Returns transactional commit/rollback callbacks so failed adoption restores the exact retained
    * directory inode or discards a speculative process record.
    */
-  initProcessCwd?(
+  initProcessCwd(
     identity: FilesystemIdentity,
     cwd: string,
   ): Promise<{ readonly commit: () => Promise<void>; readonly rollback: () => Promise<void> }>;

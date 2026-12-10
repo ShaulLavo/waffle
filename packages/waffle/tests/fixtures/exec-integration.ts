@@ -13,6 +13,7 @@ import { createTestIdentity, localProcessFilesystem } from "./vfs-test-identity.
 import { attachOwner, inProcessOwner } from "../owner-page-helpers.js";
 import type { SpawnedFilesystem, StagedSuccessor } from "../../browser/process-broker/contracts.js";
 import { SpawnHost } from "../../vfs/worker/spawn-host.js";
+import { KernelRequestType } from "../../vfs/worker/protocol.js";
 import { localSpawnLanes } from "./authority-lane.js";
 import {
   createSpawnedVfsIdentity,
@@ -62,8 +63,24 @@ interface LocalKernel {
  */
 function ownerSpawnKernel(kernel: LocalKernel, localFs: ReturnType<typeof localProcessFilesystem>) {
   const table = kernel.processTable;
-  const lanes = localSpawnLanes(new SpawnHost(kernel), kernel.supervisor);
+  const spawnHost = new SpawnHost(kernel);
+  const lanes = localSpawnLanes(spawnHost, kernel.supervisor);
+  const settleCwd = async (
+    type: typeof KernelRequestType.COMMIT_PROCESS_CWD | typeof KernelRequestType.ROLLBACK_PROCESS_CWD,
+    txId: number,
+  ) => {
+    await spawnHost.handle({ id: 0, type, txId }, 0);
+  };
   return {
+    // The root's record, made at adoption as the kernel Worker makes it.
+    async initProcessCwd(identity: VfsIdentity, cwd: string) {
+      const request = { id: 0, type: KernelRequestType.INIT_PROCESS_CWD, context: identity.contextKey, caller: identity.caller, cwd } as const;
+      const txId = (await spawnHost.handle(request, 0)) as number;
+      return {
+        commit: () => settleCwd(KernelRequestType.COMMIT_PROCESS_CWD, txId),
+        rollback: () => settleCwd(KernelRequestType.ROLLBACK_PROCESS_CWD, txId),
+      };
+    },
     openSpawnLane: lanes.openSpawnLane,
     fenceSpawnLane: lanes.fenceSpawnLane,
     releaseSpawnLane: lanes.releaseSpawnLane,
