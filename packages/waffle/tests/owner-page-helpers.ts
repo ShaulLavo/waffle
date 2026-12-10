@@ -49,6 +49,7 @@ import {
 import { createSpawnedVfsIdentity, type VfsIdentity } from "../vfs/runtime-bridge.js";
 import type { CallerContext } from "../vfs/types.js";
 import { connectTestIdentity } from "./fixtures/vfs-test-identity.js";
+import { noRootRecord } from "./fixtures/unused-process-filesystem.js";
 
 /** The smallest valid module: an empty image the owner can stage without running anything. */
 export const emptyModule = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
@@ -87,11 +88,6 @@ export function portedFilesystem(ports: MessagePort[]) {
     reap() {},
     async quiesce() {},
   });
-}
-
-/** A root's record on a filesystem whose fake kernel keeps no records: nothing to set up. */
-export async function noRootRecord(): ReturnType<ProcessFilesystem["initProcessCwd"]> {
-  return { commit: async () => {}, rollback: async () => {} };
 }
 
 /** What a fixture hands `spawnableFilesystem`; a fixture without a kernel needs no root record. */

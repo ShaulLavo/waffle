@@ -66,7 +66,9 @@ function ownerSpawnKernel(kernel: LocalKernel, localFs: ReturnType<typeof localP
   const spawnHost = new SpawnHost(kernel);
   const lanes = localSpawnLanes(spawnHost, kernel.supervisor);
   const settleCwd = async (
-    type: typeof KernelRequestType.COMMIT_PROCESS_CWD | typeof KernelRequestType.ROLLBACK_PROCESS_CWD,
+    type:
+      | typeof KernelRequestType.COMMIT_PROCESS_CWD
+      | typeof KernelRequestType.ROLLBACK_PROCESS_CWD,
     txId: number,
   ) => {
     await spawnHost.handle({ id: 0, type, txId }, 0);
@@ -74,7 +76,13 @@ function ownerSpawnKernel(kernel: LocalKernel, localFs: ReturnType<typeof localP
   return {
     // The root's record, made at adoption as the kernel Worker makes it.
     async initProcessCwd(identity: VfsIdentity, cwd: string) {
-      const request = { id: 0, type: KernelRequestType.INIT_PROCESS_CWD, context: identity.contextKey, caller: identity.caller, cwd } as const;
+      const request = {
+        id: 0,
+        type: KernelRequestType.INIT_PROCESS_CWD,
+        context: identity.contextKey,
+        caller: identity.caller,
+        cwd,
+      } as const;
       const txId = (await spawnHost.handle(request, 0)) as number;
       return {
         commit: () => settleCwd(KernelRequestType.COMMIT_PROCESS_CWD, txId),

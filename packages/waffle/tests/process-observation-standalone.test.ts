@@ -19,6 +19,7 @@ import {
   waitForVfsQuiescence as waitForFilesystemQuiescence,
 } from "../vfs/runtime-bridge.js";
 import { testReservations } from "./fixtures/shared-memory-platform.ts";
+import { noRootRecord } from "./fixtures/unused-process-filesystem.js";
 
 for (const mode of ["held", "void", "promise", "rejected"] as const) {
   test(`direct-supervisor standalone native return uses its original canonical word: ${mode}`, async () => {
@@ -152,6 +153,7 @@ for (const activation of ["lazy", "activated"] as const) {
       registry: new ExecutableRegistry(),
       filesystem: {
         serveKernelEndpoints: () => Promise.resolve(),
+        initProcessCwd: noRootRecord,
         connect() {
           throw new Error("unused");
         },

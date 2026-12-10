@@ -76,7 +76,7 @@ import {
   type WorkerProcessTransport,
 } from "../proc/worker-client.js";
 import { createOwnerHarness, type OwnerHarness } from "./owner-harness.js";
-import { noRootRecord } from "./owner-page-helpers.js";
+import { noRootRecord } from "./fixtures/unused-process-filesystem.js";
 
 type Command =
   | { operation: "spawn"; job?: number }

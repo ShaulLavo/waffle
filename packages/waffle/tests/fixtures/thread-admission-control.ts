@@ -27,6 +27,7 @@ import { testReservations } from "./shared-memory-platform.js";
 import type { StagedSuccessor } from "../../browser/process-broker/contracts.js";
 import { attachOwner, guestChannel, inProcessOwner } from "../owner-page-helpers.js";
 import { onAbandonedTest, realGlobalWorker, swapGlobalWorker } from "../helpers/global-worker.js";
+import { noRootRecord } from "./unused-process-filesystem.js";
 
 type Options = {
   owned?: boolean;
@@ -153,6 +154,7 @@ export async function admissionControl(capacity = 16) {
     processOwnerWorker: owner.source,
     filesystem: {
       serveKernelEndpoints: () => Promise.resolve(),
+      initProcessCwd: noRootRecord,
       // Page receipt mints each spawned child's identity; its sections name the child's actor.
       async attachSpawned(): Promise<StagedSuccessor> {
         const entry = actor(0, supplied);

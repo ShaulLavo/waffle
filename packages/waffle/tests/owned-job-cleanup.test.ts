@@ -51,6 +51,7 @@ import {
 } from "../proc/filesystem-codec.js";
 import { createOwnerHarness, type OwnerHarnessOptions } from "./owner-harness.js";
 import { spawnableFilesystem } from "./owner-page-helpers.js";
+import { noRootRecord } from "./fixtures/unused-process-filesystem.js";
 
 const cleanups: (() => void | Promise<void>)[] = [];
 afterEach(async () => {
@@ -808,6 +809,7 @@ test("browser global shutdown joins failed-launch controller stops and parent ha
     onError() {},
     filesystem: {
       serveKernelEndpoints: () => Promise.resolve(),
+      initProcessCwd: noRootRecord,
       connect(): never {
         throw new Error("unused");
       },
@@ -1344,6 +1346,7 @@ test("the default browser broker console report lists a failed physical stop cau
     registry,
     filesystem: {
       serveKernelEndpoints: () => Promise.resolve(),
+      initProcessCwd: noRootRecord,
       connect(): never {
         throw new Error("unused");
       },

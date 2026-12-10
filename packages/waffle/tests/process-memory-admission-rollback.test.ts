@@ -20,6 +20,7 @@ import { ExecutableRegistry } from "../proc/registry.js";
 import { ProcessTable } from "../proc/table.js";
 import { PipePublicationRegistry } from "../proc/pipes.js";
 import { createWorkerProcessTransport, workerProcessState } from "../proc/worker-client.js";
+import { noRootRecord } from "./fixtures/unused-process-filesystem.js";
 
 const controlQuota = 64 * 1024 ** 2;
 const registryBytes = 1_056_784;
@@ -42,6 +43,7 @@ function fixture(budgetBytes: number) {
     memoryGroups: { maximumPages: 2 },
     filesystem: {
       serveKernelEndpoints: () => Promise.resolve(),
+      initProcessCwd: noRootRecord,
       connect() {
         throw new Error("No filesystem connection is used before launch");
       },

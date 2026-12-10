@@ -8,6 +8,7 @@ import { groupLinkProgram } from "./fixtures/group-link-program.ts";
 import { testReservations } from "./fixtures/shared-memory-platform.ts";
 import { MemoryGroups } from "../group/state.ts";
 import type { MemoryGroupMemberRequest } from "../group/protocol.ts";
+import { noRootRecord } from "./fixtures/unused-process-filesystem.js";
 
 function consumer(
   request: MemoryGroupMemberRequest,
@@ -67,6 +68,7 @@ export async function passiveRoot(width: 4 | 8, gated = false) {
     registry: new ExecutableRegistry(),
     filesystem: {
       serveKernelEndpoints: () => Promise.resolve(),
+      initProcessCwd: noRootRecord,
       connect() {
         throw new Error("unused");
       },
