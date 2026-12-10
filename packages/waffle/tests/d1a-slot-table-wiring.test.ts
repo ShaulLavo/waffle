@@ -655,6 +655,7 @@ describe("D1a-2a: slot-table ticketing, WORD_PIN_DESC_ID wiring, and attachSlotT
       pid: childPid,
       parentPid: parent.pid,
       parentCaller: parent.caller,
+      task: { taskPid: 9001, parentTaskPid: 0 },
       cloned: true,
     });
     expect(spawned.identity.slotTable).toBe(rolledBackSlotSab);

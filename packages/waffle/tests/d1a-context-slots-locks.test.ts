@@ -414,14 +414,14 @@ describe("D1a-1: shared slot table, pin-word last-close scan, task lock owner, f
       const callerA: CallerContext = { pid: 7, uid: 0, gid: 0, umask: 0o022 };
       const callerB: CallerContext = { pid: 9, uid: 0, gid: 0, umask: 0o022 };
       const ctxA = env.processTable.createProcess({
-        pid: 7,
-        taskPid: 100,
+        context: 7,
+        task: { taskPid: 100, parentTaskPid: 0 },
         caller: callerA,
         slotTable: slotsA,
       });
       const ctxB = env.processTable.createProcess({
-        pid: 9,
-        taskPid: 101,
+        context: 9,
+        task: { taskPid: 101, parentTaskPid: 0 },
         caller: callerB,
       });
 
@@ -606,17 +606,20 @@ describe("D1a-1: shared slot table, pin-word last-close scan, task lock owner, f
       });
       expect(conflictAfterExit).toBeUndefined();
 
-      // Supplied ProcessFdTable must agree with taskPid (mismatch rejected; omitted taskPid derived).
+      // A supplied ProcessFdTable must agree with the context's task lock owner.
       expect(() =>
         env.processTable.createProcess(
-          { pid: 12, taskPid: 700 },
+          { context: 12, task: { taskPid: 700, parentTaskPid: 0 } },
           new ProcessFdTable(12, env.engine.locks),
         ),
       ).toThrow(VfsErrnoError);
       expect(env.processTable.getProcess(12)).toBeUndefined();
 
       const customFds = new ProcessFdTable(13, env.engine.locks, { lockOwnerPid: 713 });
-      const derivedProc = env.processTable.createProcess({ pid: 13 }, customFds);
+      const derivedProc = env.processTable.createProcess(
+        { context: 13, task: { taskPid: 713, parentTaskPid: 0 } },
+        customFds,
+      );
       expect(derivedProc.taskPid).toBe(713);
       const client13 = env.attachClient({ pid: 13, uid: 0, gid: 0, umask: 0o022 });
       const fd13 = await client13.open("/post-exec.txt", { access: "readwrite" });
@@ -661,11 +664,10 @@ describe("D1a-1: shared slot table, pin-word last-close scan, task lock owner, f
     const unregister = pinRegistry.register(70, pinWords, 0);
     try {
       const slots = makeSlotTable(16);
-      env.processTable.createProcess({ pid: 70, taskPid: 700 });
+      env.processTable.createProcess({ context: 70, task: { taskPid: 700, parentTaskPid: 0 } });
       const child = env.processTable.createProcess({
-        pid: 71,
-        taskPid: 701,
-        ppid: 70,
+        context: 71,
+        task: { taskPid: 701, parentTaskPid: 700 },
         slotTable: slots,
       });
       const pipeOfd = new CanonicalOfd({ kind: "pipe-end", endpointId: 303, direction: "write" });
@@ -677,7 +679,7 @@ describe("D1a-1: shared slot table, pin-word last-close scan, task lock owner, f
       // Pre-retiring an unused context PID fences both stageExecSuccessor and createProcess.
       await env.processTable.retireContext(99);
       expect(() => env.processTable.stageExecSuccessor(70, 99)).toThrow(VfsErrnoError);
-      expect(() => env.processTable.createProcess({ pid: 99 })).toThrow(VfsErrnoError);
+      expect(() => env.processTable.createProcess({ context: 99 })).toThrow(VfsErrnoError);
 
       let listenerRetirePid: Promise<void> | undefined;
       let listenerRetireKey: Promise<void> | undefined;
@@ -708,7 +710,7 @@ describe("D1a-1: shared slot table, pin-word last-close scan, task lock owner, f
       expect(() =>
         env.processTable.ensureProcess({ pid: 71, uid: 0, gid: 0, umask: 0o022 }),
       ).toThrow(VfsErrnoError);
-      expect(() => env.processTable.createProcess({ pid: 71 })).toThrow(VfsErrnoError);
+      expect(() => env.processTable.createProcess({ context: 71 })).toThrow(VfsErrnoError);
 
       // Listener joins, repeated retireContext, and exitAll must ALL wait for the pin.
       const retire2 = env.processTable.retireContext(71).then(() => {
@@ -739,8 +741,8 @@ describe("D1a-1: shared slot table, pin-word last-close scan, task lock owner, f
       // Ordinary exitProcess followed by listener retireContext + retireContextByKey must also join the pin.
       const exitChildSlots = makeSlotTable(16);
       const exitChild = env.processTable.createProcess({
-        pid: 72,
-        taskPid: 702,
+        context: 72,
+        task: { taskPid: 702, parentTaskPid: 0 },
         slotTable: exitChildSlots,
       });
       const exitPipe = new CanonicalOfd({ kind: "pipe-end", endpointId: 304, direction: "write" });
@@ -812,7 +814,11 @@ describe("D1a-1: shared slot table, pin-word last-close scan, task lock owner, f
         [82, 402, "retire"],
       ] as const) {
         const slots = makeSlotTable(16);
-        const proc = env.processTable.createProcess({ pid, taskPid: pid * 10, slotTable: slots });
+        const proc = env.processTable.createProcess({
+          context: pid,
+          task: { taskPid: pid * 10, parentTaskPid: 0 },
+          slotTable: slots,
+        });
         const pipe = new CanonicalOfd({ kind: "pipe-end", endpointId, direction: "write" });
         const fd = proc.fds.install(pipe);
         expect(
@@ -843,7 +849,7 @@ describe("D1a-1: shared slot table, pin-word last-close scan, task lock owner, f
       const parentSlots = makeSlotTable(32);
       const parentCaller: CallerContext = { pid: 50, uid: 0, gid: 0, umask: 0o022 };
       const parent = env.processTable.createProcess({
-        pid: 50,
+        context: 50,
         caller: parentCaller,
         slotTable: parentSlots,
       });
@@ -879,11 +885,14 @@ describe("D1a-1: shared slot table, pin-word last-close scan, task lock owner, f
       expect(dec.decode(await env.processTable.getcwd(50))).toBe("/workspace/nested");
 
       // Both spawnProcess and claimSpawned("create") inherit parent's cwdRef and propagate explicit taskPid.
-      env.processTable.spawnProcess(50, 51, [regFd], 1, 501);
+      env.processTable.spawnProcess(50, 51, [regFd], 1, { taskPid: 501, parentTaskPid: 0 });
       expect(dec.decode(await env.processTable.getcwd(51))).toBe("/workspace/nested");
 
       const child52Caller: CallerContext = { pid: 52, uid: 0, gid: 0, umask: 0o022 };
-      env.processTable.claimSpawned(52, "create", 50, child52Caller, 502);
+      env.processTable.claimSpawned(52, "create", 50, child52Caller, {
+        taskPid: 502,
+        parentTaskPid: 0,
+      });
       expect(dec.decode(await env.processTable.getcwd(52))).toBe("/workspace/nested");
 
       // Live F_GETLK on spawnProcess, claimSpawned("create"), and forkProcess reports explicit taskPid

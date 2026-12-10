@@ -482,6 +482,7 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     ]);
     const procfs = new ProcfsDriver({
       listPids: () => Array.from(procs.keys()),
+      selfPid: (caller) => caller.pid,
       getProcess: (pid) => procs.get(pid),
     });
 
@@ -1096,6 +1097,7 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     let procCmd = enc.encode("first-proc\0");
     const procDriver = new ProcfsDriver({
       listPids: () => [99],
+      selfPid: (caller) => caller.pid,
       getProcess: (pid) =>
         pid === 99
           ? {
@@ -1214,6 +1216,7 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     // Procfs/devfs reject missing generation and bound idle generation cache!
     const badProc = new ProcfsDriver({
       listPids: () => [5],
+      selfPid: (caller) => caller.pid,
       getProcess: () =>
         ({
           pid: 5,
@@ -1234,6 +1237,7 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     // 260 live processes in /proc: listing returns exact inodes resolvable via immediate getattr!
     const manyProc = new ProcfsDriver({
       listPids: () => Array.from({ length: 260 }, (_, idx) => idx + 1),
+      selfPid: (caller) => caller.pid,
       getProcess: (pid) =>
         pid >= 1 && pid <= 260
           ? {

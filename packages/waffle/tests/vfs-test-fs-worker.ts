@@ -184,7 +184,7 @@ async function attachLane(msg: Extract<WorkerMsg, { type: "attach-lane" }>): Pro
   const caller = { uid: 1000, gid: 1000, groups: [], pid: msg.pid, umask: 0 };
   if (msg.cwd !== undefined) {
     if (!existing.processTable.getProcess(msg.pid)) {
-      existing.processTable.createProcess({ pid: msg.pid, caller });
+      existing.processTable.createProcess({ context: msg.pid, caller });
     }
     if (msg.cwd === "/") await existing.processTable.resetCwdToRoot(msg.pid);
     else await existing.processTable.chdir(msg.pid, msg.cwd);

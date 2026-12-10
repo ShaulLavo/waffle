@@ -458,7 +458,7 @@ async function execOnce(f: Fixture, outcome: Outcome, exposed = false) {
 
 async function expectExecReleased(f: Fixture, outcome: Outcome): Promise<void> {
   const successor = await execOnce(f, outcome);
-  expect(f.alive(successor.pid)).toBe(false);
+  expect(f.alive(successor.context)).toBe(false);
   expect(f.pageLanes()).toBe(0);
   expect(f.lanes()).toBe(0);
   expect(f.dispatcherLanes()).toBe(0);
@@ -486,7 +486,7 @@ test("repeated execs retire every successor and reuse rolled-back lanes", async 
 test("an exec clones its successor over the page's host port, not the owner's authority lane", async () => {
   const f = await fixture();
   const before = f.spawnCalls();
-  expect(f.alive((await execOnce(f, "retired")).pid)).toBe(false);
+  expect(f.alive((await execOnce(f, "retired")).context)).toBe(false);
   const after = f.spawnCalls();
   expect(after.port).toBeGreaterThan(before.port);
   expect(after.lane).toBe(before.lane);
@@ -660,7 +660,7 @@ for (const outcome of ["attach-refused", "killed-in-clone", "retired"] as const)
     const spare = outcome === "retired" ? 0 : VFS_LANE_BYTES + VFS_SLOT_TABLE_BYTES;
     const baseline = reservations.snapshot().availableBytes! - spare;
     for (let cycle = 0; cycle < 6; cycle++) {
-      expect(f.alive((await execOnce(f, outcome)).pid)).toBe(false);
+      expect(f.alive((await execOnce(f, outcome)).context)).toBe(false);
       await ownerLanesReturned(f);
       await budgetReturns(reservations, baseline);
     }
@@ -733,8 +733,8 @@ test("a failed exec reports its result only after the successor's kernel exit se
   let successor = 0;
   let exitHeld = false;
   f.hooks.onRequest = (req) => {
-    if (req.type === "spawnFds") successor = req.childPid;
-    if (req.type !== "exitProcess" || req.pid !== successor) return;
+    if (req.type === "spawnFds") successor = req.childContext;
+    if (req.type !== "exitProcess" || req.context !== successor) return;
     exitHeld = true;
     return held.promise;
   };
@@ -866,7 +866,7 @@ function stdioWatch(f: Fixture) {
   let successor = 0;
   let detaches = 0;
   f.hooks.onRequest = (req) => {
-    if (req.type === "spawnFds") successor = req.childPid;
+    if (req.type === "spawnFds") successor = req.childContext;
     if (req.type === "detachLane") detaches++;
     if (req.type === "attachLane" || req.type === "attachSpawnedLane") attaches.push(req.type);
   };
@@ -980,7 +980,7 @@ test("a source killed while its successor's attach is held finishes retiring onl
   const attaching = Promise.withResolvers<void>();
   let successor = 0;
   f.hooks.onRequest = (req) => {
-    if (req.type === "spawnFds") successor = req.childPid;
+    if (req.type === "spawnFds") successor = req.childContext;
     if (req.type !== "attachSpawnedLane") return;
     attaching.resolve();
     return held.promise;
@@ -1036,8 +1036,8 @@ test("disposal empties the spare lanes, and a rollback that settles later does n
   let successor = 0;
   let exitHeld = false;
   f.hooks.onRequest = (req) => {
-    if (req.type === "spawnFds") successor = req.childPid;
-    if (req.type !== "exitProcess" || req.pid !== successor) return;
+    if (req.type === "spawnFds") successor = req.childContext;
+    if (req.type !== "exitProcess" || req.context !== successor) return;
     exitHeld = true;
     return held.promise;
   };
@@ -1113,7 +1113,7 @@ async function overlappingExecs(f: Fixture, second: "exec" | "replay" = "exec") 
   };
   const successors: number[] = [];
   f.hooks.onRequest = (req) => {
-    if (req.type === "spawnFds") successors.push(req.childPid);
+    if (req.type === "spawnFds") successors.push(req.childContext);
   };
   const kept = request("cmd", [{ parent: 5, child: 1 }]);
   const first = f.exec(image, descriptors, kept);
@@ -1122,7 +1122,7 @@ async function overlappingExecs(f: Fixture, second: "exec" | "replay" = "exec") 
   cleanup.push(() => held.resolve());
   let attachHeld = false;
   f.hooks.onRequest = (req) => {
-    if (req.type === "spawnFds") successors.push(req.childPid);
+    if (req.type === "spawnFds") successors.push(req.childContext);
     if (req.type !== "attachSpawnedLane") return;
     attachHeld = true;
     return held.promise;
@@ -1224,7 +1224,7 @@ test("a refused replay of a command exec leaves its handoff, so quiescence waits
   cleanup.push(() => exit.resolve());
   let exitHeld = false;
   f.hooks.onRequest = (req) => {
-    if (req.type !== "exitProcess" || req.pid !== successor) return;
+    if (req.type !== "exitProcess" || req.context !== successor) return;
     exitHeld = true;
     return exit.promise;
   };
@@ -1254,7 +1254,7 @@ test("a failed staging rollback after the source is killed fails the source's re
   const attaching = Promise.withResolvers<void>();
   let successor = 0;
   f.hooks.onRequest = (req) => {
-    if (req.type === "spawnFds") successor = req.childPid;
+    if (req.type === "spawnFds") successor = req.childContext;
     if (req.type !== "attachSpawnedLane") return;
     attaching.resolve();
     return attach.promise;
@@ -1317,7 +1317,7 @@ async function failedRollback(
 ) {
   let successor = 0;
   f.hooks.onRequest = (req) => {
-    if (req.type === "spawnFds") successor = req.childPid;
+    if (req.type === "spawnFds") successor = req.childContext;
   };
   const exit = f.processTable.exitProcess;
   f.processTable.exitProcess = (pid) =>

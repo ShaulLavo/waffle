@@ -12,6 +12,7 @@ import type { ProcessAdmissionObserver } from "../../proc/admission.js";
 import type { ProcessObservationTransfer } from "../../proc/observation.js";
 import type { ExecutableRegistry } from "../../proc/registry.js";
 import type { ProcessTable } from "../../proc/table.js";
+import type { TaskBinding } from "../../vfs/kernel/task-binding.js";
 import type {
   ChildExitEvent,
   CommandProcessContext,
@@ -47,11 +48,14 @@ export interface StagedSuccessor {
 }
 /** What the page knows of a spawned child's filesystem when the process owner hands it over. */
 export interface SpawnedFilesystem {
-  /** The VFS pid the owner drew from the shared allocator. */
+  /** The filesystem context key the owner drew from the shared allocator. */
   readonly pid: number;
   /** SPAWN_FDS or STAGE_CONTEXT created the record, so the attach adopts it. */
   readonly cloned: boolean;
+  /** The parent's filesystem context key. */
   readonly parentPid: number;
+  /** The owner task the child runs for: a record the attach creates carries it. */
+  readonly task: TaskBinding;
   readonly parentCaller: FilesystemIdentity["caller"];
   /** Optional Phase 1 fork child context key to retire idempotently before hydrating or refusing. */
   readonly retiresChildContextKey?: bigint;

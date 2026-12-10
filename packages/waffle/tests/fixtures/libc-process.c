@@ -297,10 +297,8 @@ static int role_record_locks(const char *path) {
   check(fd >= 0, "child open");
   struct flock probe = range(F_WRLCK, 2, 4);
   check(fcntl(fd, F_GETLK, &probe) == 0, "F_GETLK");
-  // l_pid is not checked against getppid() yet: Waffle's F_GETLK currently
-  // reports the filesystem kernel's internal process id, not the task pid. The
-  // check returns once the kernel's lock record carries the task id.
   say_lock("F_GETLK over the parent's lock", &probe);
+  say("  F_GETLK names the parent: %d\n", probe.l_pid == getppid());
   probe = range(F_RDLCK, 20, 10);
   check(fcntl(fd, F_GETLK, &probe) == 0, "F_GETLK free");
   say_lock("F_GETLK over a free range", &probe);
@@ -315,6 +313,22 @@ static int role_record_locks(const char *path) {
   say("  F_SETLK overlapping: %s\n", outcome(fcntl(fd, F_SETLK, &want)));
   want = range(F_WRLCK, 20, 10);
   say("  F_SETLK disjoint: %s\n", outcome(fcntl(fd, F_SETLK, &want)));
+  // The same process after exec still sees the parent as the lock's owner. The
+  // successor probes through a descriptor kept across exec: an explicit exec
+  // request carries no root preopen, so it cannot open paths.
+  int kept = open(path, O_RDWR);
+  check(kept >= 0, "open kept descriptor");
+  char *argv[] = {(char *)self_path, "record-locks-exec", number(kept), NULL};
+  exec_self(argv);
+  return 1;
+}
+
+// Runs in the prober after exec: the lock owner and the parent are unchanged.
+static int role_record_locks_exec(int fd) {
+  struct flock probe = range(F_WRLCK, 2, 4);
+  check(fcntl(fd, F_GETLK, &probe) == 0, "F_GETLK after exec");
+  say_lock("F_GETLK after exec", &probe);
+  say("  F_GETLK after exec names the parent: %d\n", probe.l_pid == getppid());
   return 0;
 }
 
@@ -380,6 +394,8 @@ static int role_main(int argc, char **argv) {
     return role_interrupted(atoi(argv[2]));
   if (!strcmp(role, "record-locks") && argc == 3)
     return role_record_locks(argv[2]);
+  if (!strcmp(role, "record-locks-exec") && argc == 3)
+    return role_record_locks_exec(atoi(argv[2]));
   if (!strcmp(role, "lock-wait") && argc == 4)
     return role_lock_wait(argv[2], atoi(argv[3]));
   if (!strcmp(role, "lock-interrupt") && argc == 4)

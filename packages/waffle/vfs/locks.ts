@@ -18,6 +18,7 @@ export interface LockIdentity {
 }
 
 export interface LockHolder {
+  /** The POSIX lock owner: a task id, or a negative key for a context that runs for no task. */
   readonly pid: number;
   readonly ofdId: bigint;
   readonly fdId: bigint;
@@ -62,6 +63,15 @@ function inodeKeyOf(target: LockIdentity): string {
 function rangeOwnerKey(style: "posix" | "ofd", holder: LockHolder): string {
   if (style === LockStyle.POSIX) return `p:${holder.pid}`;
   return `o:${holder.ofdId.toString(16)}`;
+}
+
+/**
+ * `l_pid` for a conflicting lock: -1 for an OFD lock (Linux), and 0 for a holder with no
+ * process id, as Linux reports a holder outside the caller's pid namespace.
+ */
+function reportedLockPid(entry: RangeLockEntry): number {
+  if (entry.style === LockStyle.OFD) return -1;
+  return entry.pid > 0 ? entry.pid : 0;
 }
 
 function normalizeRange(
@@ -131,7 +141,7 @@ export class VfsLockManager {
       if (!modesConflict(request.type, entry.mode)) continue;
       return {
         type: entry.mode,
-        pid: entry.style === LockStyle.OFD ? -1 : entry.pid,
+        pid: reportedLockPid(entry),
         start: entry.start,
         length: entry.end === MAX_OFFSET ? 0n : entry.end - entry.start + 1n,
       };

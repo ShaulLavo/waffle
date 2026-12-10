@@ -66,7 +66,7 @@ async function read(image: OwnerVfsImage, kernelFd: number, length: number, offs
 function clonedChildren(f: OwnerVfsFixture): number[] {
   const children: number[] = [];
   f.hooks.onRequest = (req) => {
-    if (req.type === "spawnFds") children.push(req.childPid);
+    if (req.type === "spawnFds") children.push(req.childContext);
   };
   return children;
 }
@@ -184,18 +184,18 @@ test("a sibling listing /proc during the SPAWN_FDS window does not see the stage
   );
   await parked.promise;
   const staged = children[0]!;
-  // The kernel holds the staged record and its clone, but procfs does not list it yet.
+  // The kernel holds the staged record and its clone, but procfs lists only the running tasks.
   expect(f.alive(staged)).toBe(true);
-  expect(await procPids(sibling)).toContain(parent.identity.pid);
-  expect(await procPids(sibling)).not.toContain(staged);
+  expect((await procPids(sibling)).toSorted()).toEqual([parent.pid, sibling.pid].toSorted());
   release.resolve();
   const child = await f.image(await spawn);
   expect(child.identity.pid).toBe(staged);
-  // Registration publishes the record.
+  // Registration publishes the record under the child's task id.
   let listed: number[] = [];
   const deadline = performance.now() + 10_000;
-  while (!listed.includes(staged) && performance.now() < deadline) listed = await procPids(sibling);
-  expect(listed).toContain(staged);
+  while (!listed.includes(child.pid) && performance.now() < deadline)
+    listed = await procPids(sibling);
+  expect(listed).toContain(child.pid);
   expect(f.diagnostics).toEqual([]);
 });
 
@@ -262,8 +262,8 @@ test("a fatal signal after SPAWN_FDS refuses the spawn and leaves no record, OFD
   // Page requests carry an id; the owner's authority-lane requests do not.
   const portExits: number[] = [];
   f.hooks.onRequest = (req) => {
-    if (req.type === "spawnFds") children.push(req.childPid);
-    if ("id" in req && req.type === "exitProcess") portExits.push(req.pid);
+    if (req.type === "spawnFds") children.push(req.childContext);
+    if ("id" in req && req.type === "exitProcess") portExits.push(req.context);
   };
   let cloned = 0;
   const calls = f.spawnCalls();
@@ -315,7 +315,7 @@ test("a spawned host command writes its redirected stdout through its own connec
   const attaches: KernelWorkerRequest["type"][] = [];
   const children: number[] = [];
   f.hooks.onRequest = (req) => {
-    if (req.type === "spawnFds") children.push(req.childPid);
+    if (req.type === "spawnFds") children.push(req.childContext);
     if (req.type === "attachLane" || req.type === "attachSpawnedLane") attaches.push(req.type);
   };
   const childPid = await parent.client.spawnAsync(
@@ -399,7 +399,7 @@ test("a descriptor number SPAWN_FDS cannot carry is refused as BADF before any c
   const calls = f.spawnCalls();
   const children: number[] = [];
   f.hooks.onRequest = (req) => {
-    if (req.type === "spawnFds") children.push(req.childPid);
+    if (req.type === "spawnFds") children.push(req.childContext);
   };
   const refused = await parent.client
     .spawnAsync(parent.pid, guestRequest({ fds: [{ parent: 6, child: 3 }] }))

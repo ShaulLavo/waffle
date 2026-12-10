@@ -14,7 +14,7 @@ afterEach(async () => {
 
 function table() {
   const processes = new KernelProcessTable(new VfsEngine());
-  processes.createProcess({ pid: 10, caller });
+  processes.createProcess({ context: 10, caller });
   return processes;
 }
 

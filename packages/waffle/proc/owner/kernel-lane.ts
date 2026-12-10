@@ -48,6 +48,11 @@ import {
   WORD_WAIT_SEQ,
 } from "../../vfs/transport/lane-layout.js";
 import { forkExitModeToWire, type ForkExitMode } from "../../vfs/kernel/fork-exit-mode.js";
+import {
+  NO_TASK_BINDING,
+  packTaskBinding,
+  type TaskBinding,
+} from "../../vfs/kernel/task-binding.js";
 import { posixToWasiErrno } from "../../vfs/wasi/errno-map.js";
 import {
   atomicsAdd,
@@ -97,10 +102,11 @@ export class KernelLaneLost extends ProcessError {
 }
 
 export interface LaneStageContextOptions {
-  readonly parentPid?: number;
+  readonly parentContext?: number;
   readonly parentContextKey?: bigint;
-  readonly childPid: number;
-  readonly taskPid?: number;
+  readonly childContext: number;
+  /** The task a spawned child runs for; a `sameTask` child keeps its parent's. */
+  readonly task?: TaskBinding;
   readonly sameTask?: boolean;
   readonly dropCloexec?: boolean;
   readonly actions?: readonly StageFileAction[];
@@ -139,6 +145,22 @@ type Reply =
       readonly bytes: Uint8Array;
     }
   | { readonly kind: typeof ReplyKind.lost; readonly published: boolean };
+
+/**
+ * STAGE_CONTEXT's frame words: the parent (context key or context), the child context with the
+ * task it runs for in the high half, and that task's parent.
+ */
+function stageContextWords(options: LaneStageContextOptions) {
+  const task = options.task ?? NO_TASK_BINDING;
+  return {
+    arg0:
+      options.parentContextKey !== undefined
+        ? options.parentContextKey
+        : BigInt(options.parentContext ?? 0),
+    arg1: (BigInt(task.taskPid >>> 0) << 32n) | BigInt(options.childContext >>> 0),
+    arg2: BigInt(task.parentTaskPid >>> 0),
+  };
+}
 
 /**
  * The process owner's authority lane on the filesystem kernel: the guest client's framing,
@@ -181,10 +203,12 @@ export class LaneKernel {
     }
   }
 
+  /** Clone `fds` of `sourceContext` into new context `childContext`, which runs for `task`. */
   spawnFds(
-    parentPid: number,
-    childPid: number,
+    sourceContext: number,
+    childContext: number,
     fds: readonly number[],
+    task: TaskBinding,
     expectedIncarnations?: readonly number[],
     targets?: readonly number[],
   ): Promise<number[]> {
@@ -192,9 +216,9 @@ export class LaneKernel {
       const { flags, wireWords } = encodeSpawnFds(fds, expectedIncarnations, targets);
       const reply = await this.call(AuthorityOpcode.SPAWN_FDS, {
         flags,
-        arg0: BigInt(parentPid),
-        arg1: BigInt(childPid),
-        arg2: 0n,
+        arg0: BigInt(sourceContext),
+        arg1: BigInt(childContext),
+        arg2: packTaskBinding(task),
         fds: wireWords,
         readReply: ReplyRead.INTS,
       });
@@ -220,9 +244,7 @@ export class LaneKernel {
       if (options.hasMachineId) flags |= StageContextFlagBit.HAS_MACHINE_ID;
       if (hasGuestFds) flags |= StageContextFlagBit.HAS_GUEST_FDS;
       if (options.includeCwd !== false) flags |= StageContextFlagBit.INCLUDE_CWD;
-      const arg0 = byContextKey ? options.parentContextKey! : BigInt(options.parentPid ?? 0);
-      const taskPid = options.taskPid ?? 0;
-      const arg1 = (BigInt(taskPid >>> 0) << 32n) | BigInt(options.childPid >>> 0);
+      const { arg0, arg1, arg2 } = stageContextWords(options);
       const actions = options.actions ?? [];
       const preopens = options.preopens ?? [];
       const expectedGrants = options.expectedGrants ?? [];
@@ -247,7 +269,7 @@ export class LaneKernel {
         flags,
         arg0,
         arg1,
-        arg2: 0n,
+        arg2,
         payload,
         readReply: ReplyRead.BYTES,
       });
@@ -263,7 +285,10 @@ export class LaneKernel {
     });
   }
 
-  /** Retire a context without releasing inherited `taskPid` POSIX locks (I5). */
+  /**
+   * Retire a context without releasing its task's inherited POSIX locks (I5). `pid` names the
+   * context key the owner drew, never a process id.
+   */
   async retireContext(
     target: { readonly pid: number } | { readonly contextKey: bigint },
   ): Promise<void> {
@@ -287,12 +312,16 @@ export class LaneKernel {
   }
 
   /** Atomically enter Phase 1 fork child mode on `parentLaneId`, borrowing its `slotTableSab` in place (I7). */
-  forkEnterChild(parentLaneId: number, childPid: number, childTaskPid: number): Promise<bigint> {
+  forkEnterChild(
+    parentLaneId: number,
+    childContext: number,
+    childTaskPid: number,
+  ): Promise<bigint> {
     return this.turn(async () => {
       const reply = await this.call(AuthorityOpcode.FORK_ENTER_CHILD, {
         flags: 0,
         arg0: BigInt(parentLaneId),
-        arg1: BigInt(childPid),
+        arg1: BigInt(childContext),
         arg2: BigInt(childTaskPid),
         readReply: ReplyRead.NONE,
       });
@@ -318,11 +347,11 @@ export class LaneKernel {
   }
 
   /** Resolves once the record is gone: on the kernel's reply, or after loss only on `stopped`. */
-  async exitProcess(pid: number): Promise<void> {
+  async exitProcess(context: number): Promise<void> {
     const reply = await this.turn(() =>
       this.call(AuthorityOpcode.EXIT_PROCESS, {
         flags: 0,
-        arg0: BigInt(pid),
+        arg0: BigInt(context),
         arg1: 0n,
         arg2: 0n,
         readReply: ReplyRead.NONE,
