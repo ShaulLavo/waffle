@@ -39,6 +39,7 @@ export const stockRuntimeFs = {
   umask: unsupported,
   path_open_mode: unsupported,
   path_create_directory_mode: unsupported,
+  path_mkfifo: unsupported,
   fd_filestat_ext: unsupported,
   path_filestat_ext: unsupported,
   path_access: unsupported,

@@ -37,6 +37,10 @@ Licensing model: the Waffle runtime is MIT. Program packages carry their own lic
 | `ShaulLavo/wasi-libc` (`waffle` branch, `sockets`; pinned by `packages/waffle/scripts/wasi-libc.json`) | Adaptation | Adapts wasi-libc `libc-bottom-half/{CMakeLists.txt,headers/public/{__header_sys_socket.h,__struct_sockaddr_storage.h,__struct_sockaddr_un.h},cloudlibc/src/libc/sys/socket/{getsockopt,recv,send,shutdown}.c,sources/accept-wasip1.c}` and vendored musl `libc-top-half/musl/include/sys/socket.h` at revision `2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13` (wasi-sdk 34.0), and adds original Waffle units `sources/__waffle_sockets_default.c` and `sources/waffle-sockets.c` (`waffle-sockets.o`, compiled with `-ffunction-sections`). Exposes POSIX socket declarations, 108-byte `sockaddr_un.sun_path`, 128-byte `sockaddr_storage`, and opt-in `runtime_net.*` wrappers while stock links keep weak defaults and zero `runtime_net` imports. See [POSIX sockets in shared libc](#posix-sockets-in-shared-libc). |
 | `ShaulLavo/wasi-libc` (`waffle` branch, `posix-net-timers`; pinned by `packages/waffle/scripts/wasi-libc.json`) | Adaptation | Adapts wasi-libc `libc-bottom-half/{CMakeLists.txt,cloudlibc/src/libc/{time/clock_nanosleep.c,unistd/sleep.c}}` and vendored musl `libc-top-half/{CMakeLists.txt,musl/include/{netdb.h,signal.h,sys/time.h,time.h,unistd.h}}` at revision `2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13` (wasi-sdk 34.0), builds unmodified musl `src/network/{gai_strerror,hstrerror}.c`, and adds original Waffle units `sources/waffle-timers.c` and `sources/waffle_netdb_stubs.c` (plus `SI_TIMER` metadata in `waffle-signal.c` and weak `__waffle_clock_nanosleep_hook` in `waffle-process.c`). Exposes `<netdb.h>`, `EAI_SYSTEM`/`NO_RECOVERY` resolver stubs, real `alarm`/`getitimer`/`setitimer`/`timer_*` over `runtime_proc`, and opt-in interruptible `clock_nanosleep`/`nanosleep`/`sleep`/`usleep` while stock WASI links keep zero `runtime_proc` imports. See [POSIX resolver and timer stubs in shared libc](#posix-resolver-and-timer-stubs-in-shared-libc). |
 | `ShaulLavo/wasi-libc` (`waffle` branch, `waffle-v0.4.5`: UDP sockets and the musl resolver in `waffle-sockets.o`; pinned by `packages/waffle/scripts/wasi-libc.json`) | Adaptation | Adapts musl 1.2.6 `libc-top-half/musl/src/network/{freeaddrinfo,getnameinfo,lookup_ipliteral,lookup_name,res_msend}.c`, `musl/include/netdb.h`, `musl/src/include/errno.h`, wasi-libc `libc-bottom-half/headers/public/__header_sys_socket.h` and both `CMakeLists.txt` at revision `2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13`, compiles 29 unmodified-or-ported musl resolver sources into a relocatable `waffle-sockets.o`, and adds original `sources/waffle_h_errno.c` and `musl/src/include/netdb.h`. CPython (`packages/python`) is the first program package that links it. See [UDP sockets and the musl resolver in waffle-sockets.o](#udp-sockets-and-the-musl-resolver-in-waffle-socketso). |
+| `ShaulLavo/wasi-libc` (`waffle` branch, `waffle-v0.4.8`: spawn scheduler flags and the `pthread_atfork` walk; pinned by `packages/waffle/scripts/wasi-libc.json`) | Adaptation | Adapts musl `libc-top-half/musl/include/spawn.h`, `musl/src/process/posix_spawnattr_setflags.c` and `musl/src/thread/wasi-threads/pthread_atfork.c` at revision `2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13` (wasi-sdk 34.0), and changes original Waffle `sources/waffle-process.c`. `<spawn.h>` defines the scheduler flags only with their calls, which it hides, and the `pthread_atfork` passes walk a fork-local cursor. See [Spawn scheduler flags and the pthread_atfork walk](#spawn-scheduler-flags-and-the-pthread_atfork-walk). |
+| `ShaulLavo/wasi-libc` (`waffle` branch, `waffle-v0.4.8`: continuation `fork()` in `waffle-continuation-fork.o`; pinned by `packages/waffle/scripts/wasi-libc.json`) | Adaptation | Adapts wasi-libc `libc-bottom-half/CMakeLists.txt`, `libc-top-half/CMakeLists.txt` and musl `musl/include/unistd.h`, `musl/src/internal/libc.h` and `musl/src/thread/wasi-threads/pthread_atfork.c` at revision `2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13` (wasi-sdk 34.0), and adds original Waffle `sources/waffle-continuation-fork.c`. Builds `pthread_atfork` into `libc.a` and installs the opt-in continuation `fork()` object. See [Continuation fork in shared libc](#continuation-fork-in-shared-libc). |
+| `ShaulLavo/wasi-libc` (`waffle` branch, `waffle-v0.4.9`: `mkfifo` and `mknod`; pinned by `packages/waffle/scripts/wasi-libc.json`) | Adaptation | Adapts wasi-libc `libc-bottom-half/{CMakeLists.txt,sources/at_fdcwd.c,sources/posix.c}` and musl `musl/include/sys/stat.h` at revision `2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13` (wasi-sdk 34.0), extends original Waffle `crt/waffle-command-cwd.c` and `headers/private/wasi/waffle_posix.h`, and adds original Waffle `sources/waffle_mkfifo.c`. Creates FIFOs over `runtime_fs.path_mkfifo`, and `mknod` of type 0 or `S_IFREG` creates a regular file. See [FIFO creation in shared libc](#fifo-creation-in-shared-libc). |
+| `ShaulLavo/wasi-libc` (`waffle` branch, `waffle-v0.4.8`: empty pathnames; pinned by `packages/waffle/scripts/wasi-libc.json`) | Adaptation | Adapts wasi-libc `libc-bottom-half/sources/{chdir.c,preopens.c}` at revision `2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13` (wasi-sdk 34.0) so an empty pathname fails `ENOENT`. See [Empty pathnames in shared libc](#empty-pathnames-in-shared-libc). |
 | `tools/wasi-command-startup-inventory.ts`                                                                                                                | Original adapter      | Waffle build-route and linked-admission inventory and source/binary verifier for shared Preview 1 command-cwd startup. No upstream code copied. See [WASI Preview 1 command cwd startup](#wasi-preview-1-command-cwd-startup).                                                                                                                                                                                                                                                                                                                                                    |
 | `network/src/{lib,queue,native}.rs`, `network/tests/`                                                                                                    | Adaptation            | bun-wasm PR116 `crates/bunwasm-host/src/net/{tcp,mod}.rs` at `4a734933901f5ff4c403925d1589afc2a4ce2e71`; retain dual-stack bind, fallback, byte queue, graceful output drain, FIN completion and input discard; replace native threads with bounded progress turns and interruptible Unix wait-many.                                                                                                                                                                                                                                                                              |
 | `network/src/{abi,module,virtual_net}.rs`, `browser/net/module.ts`                                                                                       | Original adapter      | Waffle binary ABI, virtual-only namespace, explicit loader and per-runtime module ownership. No Bun API facade copied.                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
@@ -198,7 +202,7 @@ See [network.md](network.md) for the consumer launcher contract and browser test
 `browser/net/lookup/name-lookup.ts` gives `RuntimeNetwork.lookup` and `NetHost.lookupStart` the result a
 guest's `getaddrinfo` gets: the same addresses, scope IDs, order and error for the same name,
 flags, egress record and `/etc/hosts` bytes. It ports musl 1.2.6 as the pinned wasi-libc builds it
-(upstream `2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13`, fork tag `waffle-v0.4.5`):
+(upstream `2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13`, fork tag `waffle-v0.4.9`):
 
 - `src/network/lookup_name.c`: the backend order (literal, `/etc/hosts`, DNS); `name_from_hosts`
   with its `fgets` into a 512-byte line, the `#` cut, the `strstr` match that needs whitespace on
@@ -990,7 +994,7 @@ Original Waffle files:
 
 Adapted upstream files:
 
-- `libc-bottom-half/cloudlibc/src/libc/sys/stat/stat_impl.h`: adds `to_public_stat_ext`, which fills `st_mode` permission bits, `st_uid`/`st_gid`, and (when `__WAFFLE_FILESTAT_EXT_BLOCKS` is set) `st_blocks` and `st_blksize = 4096` from Waffle's 88-byte extended filestat. The upstream conversion is unchanged.
+- `libc-bottom-half/cloudlibc/src/libc/sys/stat/stat_impl.h`: adds `to_public_stat_ext`, which fills `st_mode` permission bits, `st_uid`/`st_gid`, and (when `__WAFFLE_FILESTAT_EXT_BLOCKS` is set) `st_blocks` and `st_blksize = 4096` from Waffle's 88-byte extended filestat. From tag `waffle-v0.4.9` (fork pull request 15) it reports `S_IFIFO` when `__WAFFLE_FILESTAT_EXT_FIFO` is set, because Preview 1 has no FIFO filetype; `headers/private/wasi/waffle_posix.h` defines the flag. The upstream conversion is unchanged.
 - `libc-bottom-half/cloudlibc/src/libc/sys/stat/{fstat.c,fstatat.c}`: call the extended-filestat hook first and fall back to Preview 1's `fd_filestat_get` and `path_filestat_get` when it is absent or returns `ENOSYS`.
 - `libc-bottom-half/cloudlibc/src/libc/unistd/faccessat.c`: keeps upstream `amode`/`flag` validation (`AT_EACCESS` accepted, unknown flags `EINVAL`), calls `__waffle_path_access_hook` on Preview 1 when present, and falls back to Preview 1 only when the hook is absent or returns `ENOSYS`.
 - `libc-bottom-half/cloudlibc/src/libc/fcntl/openat.c` and `libc-bottom-half/cloudlibc/src/libc/sys/stat/mkdirat.c`: add `__waffle_nocwd_openat_mode` and `__waffle_nocwd_mkdirat_mode`, which send the mode through the creation hooks and fall back to Preview 1's `path_open` and `path_create_directory` on `ENOSYS`.
@@ -1152,6 +1156,55 @@ Original Waffle additions:
 - `libc-bottom-half/sources/waffle-sockets.c`: `SOCK_DGRAM` over `runtime_net.sendto` and `runtime_net.recvfrom`; `sendmsg` with `msg_name` and `recvmsg` with the source and `MSG_TRUNC` in `msg_flags`; `connect` with `AF_UNSPEC` drops a UDP association; `sendmsg` refuses a datagram larger than any UDP payload with `EMSGSIZE`.
 - `libc-bottom-half/sources/waffle_h_errno.c`: the thread-local `h_errno` and `__h_errno_location()`.
 - `libc-top-half/musl/src/include/netdb.h`: under `__waffle_relocatable_object`, `h_errno` goes through `__h_errno_location()`.
+
+## Spawn scheduler flags and the pthread_atfork walk
+
+`ShaulLavo/wasi-libc` tag `waffle-v0.4.8` (`waffle` branch, fork pull request 9, pinned by `packages/waffle/scripts/wasi-libc.json`) builds on `posix-spawn-exec` and `fork-profile` against [`WebAssembly/wasi-libc`](https://github.com/WebAssembly/wasi-libc/tree/2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13) at revision `2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13` (Apache-2.0 with LLVM Exception / MIT; cloudlibc BSD-2-Clause; musl MIT).
+
+Adapted upstream files:
+
+- `libc-top-half/musl/include/spawn.h`: `POSIX_SPAWN_SETSCHEDPARAM` and `POSIX_SPAWN_SETSCHEDULER` move inside the guard that already hid `posix_spawnattr_{get,set}sched{policy,param}`. A program that tests the macros, such as CPython's `posixmodule.c`, then takes its no-scheduler branch instead of calling undeclared functions.
+- `libc-top-half/musl/src/process/posix_spawnattr_setflags.c`: on Preview 1 the two scheduler bits are unknown flags and fail `EINVAL`.
+- `libc-top-half/musl/src/thread/wasi-threads/pthread_atfork.c`: each pass walks the handler list from a fork-local cursor instead of moving the shared head, so a nonlocal jump out of `fork()` cannot make the next `fork()` skip newer prepare handlers. It takes `lock.h`'s `STRONG_LOCK`, a real lock on `wasm32-wasip1-threads`, from prepare to completion, even with no handler registered.
+
+Original Waffle code changed: `libc-bottom-half/sources/waffle-process.c` rejects only `POSIX_SPAWN_SETPGROUP` and `POSIX_SPAWN_SETSID` with `ENOSYS`.
+
+## Continuation fork in shared libc
+
+`ShaulLavo/wasi-libc` tag `waffle-v0.4.8` (`waffle` branch, fork pull request 10, pinned by `packages/waffle/scripts/wasi-libc.json`) builds on the `pthread_atfork` walk against [`WebAssembly/wasi-libc`](https://github.com/WebAssembly/wasi-libc/tree/2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13) at revision `2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13` (Apache-2.0 with LLVM Exception / MIT; cloudlibc BSD-2-Clause; musl MIT).
+
+Adapted upstream files:
+
+- `libc-top-half/musl/src/thread/wasi-threads/pthread_atfork.c` and `musl/src/internal/libc.h`: musl's single `__fork_handler(int)` becomes `__fork_prepare`, which returns the newest handler it ran, `__fork_unlock`, and `__fork_complete`, which runs parent or child handlers oldest first up to that handler. The registry lock is released before any parent or child handler runs, and a handler registered during `fork()` waits for the next one.
+- `libc-top-half/CMakeLists.txt`: builds `pthread_atfork` into `libc.a` on both Preview 1 targets.
+- `libc-bottom-half/CMakeLists.txt`: installs `lib/<target>/waffle-continuation-fork.o`, which `wasiSysrootOutputs` in `tools/wasi-libc-install.ts` lists.
+- `libc-top-half/musl/include/unistd.h`: declares `fork()` under `_WAFFLE_CONTINUATION_FORK` and rejects selecting it together with `_WAFFLE_FORK_PROFILE`.
+
+Original Waffle addition: `libc-bottom-half/sources/waffle-continuation-fork.c` defines `fork()` over `runtime_proc.fork_reserve`, `runtime_proc.signal`'s critical-section deferral, the `wafflify.suspend` intrinsic on a zeroed, 16-byte-aligned 64 KiB static arena, and `runtime_proc.fork_resume`. Waffle does not serve `fork_reserve` or `fork_resume` yet, and no program links the object.
+
+## FIFO creation in shared libc
+
+`ShaulLavo/wasi-libc` tag `waffle-v0.4.9` (`waffle` branch, fork pull requests 11 and 14, pinned by `packages/waffle/scripts/wasi-libc.json`) builds on `kernel-cwd` against [`WebAssembly/wasi-libc`](https://github.com/WebAssembly/wasi-libc/tree/2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13) at revision `2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13` (Apache-2.0 with LLVM Exception / MIT; cloudlibc BSD-2-Clause; musl MIT).
+
+Adapted upstream files:
+
+- `libc-top-half/musl/include/sys/stat.h`: declares `mkfifo`, `mkfifoat`, `mknod` and `mknodat` on Preview 1.
+- `libc-bottom-half/sources/posix.c`: `mkfifo` resolves its path as the other path calls do, from the kernel working directory when the profile is active.
+- `libc-bottom-half/sources/at_fdcwd.c`: `mkfifoat`, `mknod` and `mknodat`. `mknod` is `mknodat(AT_FDCWD, ...)` as in musl; `S_IFIFO` creates a FIFO; type 0 or `S_IFREG` creates an empty regular file through `openat(O_CREAT|O_EXCL)` and `close`, so an existing entry fails `EEXIST`, as Linux creates one without opening it; a directory, device or socket type fails `EPERM`, and bits naming no type fail `EINVAL`, before the host is reached.
+- `libc-bottom-half/CMakeLists.txt`: builds `sources/waffle_mkfifo.c`.
+
+Original Waffle code:
+
+- `libc-bottom-half/sources/waffle_mkfifo.c`: `__waffle_nocwd_mkfifoat` calls the weak `__waffle_path_mkfifo_hook` with `mode & 07777`, or fails `ENOSYS` when no hook is linked.
+- `libc-bottom-half/crt/waffle-command-cwd.c` and `headers/private/wasi/waffle_posix.h`: the hook over `runtime_fs.path_mkfifo`, so only a Waffle command link imports it.
+
+The `fifo` case of `packages/waffle/tests/fixtures/posix-modes-guest.c`, `packages/waffle/tests/vfs-fifo-create.test.ts` and the kernel's FIFO creation (`MKFIFO_AT`, `createSpecialInodeInParent` in `vfs/engine-helpers.ts`) are original Waffle code.
+
+## Empty pathnames in shared libc
+
+`ShaulLavo/wasi-libc` tag `waffle-v0.4.8` (`waffle` branch, fork pull request 13, pinned by `packages/waffle/scripts/wasi-libc.json`) against [`WebAssembly/wasi-libc`](https://github.com/WebAssembly/wasi-libc/tree/2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13) at revision `2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13` (Apache-2.0 with LLVM Exception / MIT; cloudlibc BSD-2-Clause; musl MIT).
+
+Adapted upstream files: `libc-bottom-half/sources/chdir.c` (`__wasilibc_find_relpath_alloc`) and `libc-bottom-half/sources/preopens.c` (`__wasilibc_find_abspath`) fail an empty pathname with `ENOENT`. Upstream joined `""` to the working directory or turned it into a preopen's root, so `stat("")` and `open("")` named that directory, `mkdir("")` failed `EEXIST`, and `rmdir("")` removed the working directory.
 
 ## Native Git line endings and work-tree cleanup
 

@@ -9,6 +9,10 @@ use wafflify::{Analysis, AnalyzeOptions, analyze};
 pub const SUSPEND: &str =
     r#"(import "wafflify" "suspend" (func $suspend (param i32 i32) (result i32)))"#;
 
+/// What the pass needs from a module that imports the intrinsic: a memory for the arena and a
+/// defined `_start` to wrap. Fixtures add it last, so it shifts no function index they name.
+pub const PASS_ROOT: &str = r#"(memory 1) (func (export "_start"))"#;
+
 pub fn module(wat: &str) -> Vec<u8> {
     wat::parse_str(wat).unwrap_or_else(|error| panic!("fixture does not parse: {error}\n{wat}"))
 }

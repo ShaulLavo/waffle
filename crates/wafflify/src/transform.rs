@@ -39,11 +39,6 @@ use wasmparser::{
 /// The custom section that carries branch hints; the pass replaces any the input has.
 const BRANCH_HINT_SECTION: &str = "metadata.code.branch_hint";
 
-/// The largest record the pass emits: one frame's saved values, or the globals image. A
-/// function past this is rejected (`record-too-large`); it is also the most a single growth
-/// asks for.
-pub const MAX_RECORD_BYTES: u32 = 1024 * 1024;
-
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TransformOptions {
     pub levers: Levers,
@@ -170,7 +165,6 @@ pub struct Transformed {
 #[derive(Default)]
 struct Facts<'a> {
     imported_globals: u32,
-    memories: u32,
     /// Imported and defined tables: the copies table comes after them.
     tables: u32,
     /// Defined mutable numeric globals: the globals image, in index order.
@@ -192,7 +186,6 @@ fn facts(bytes: &[u8]) -> Result<Facts<'_>, TransformError> {
                 for import in reader.into_imports() {
                     match import?.ty {
                         TypeRef::Global(_) => facts.imported_globals += 1,
-                        TypeRef::Memory(_) => facts.memories += 1,
                         TypeRef::Table(_) => facts.tables += 1,
                         _ => {}
                     }
@@ -200,7 +193,6 @@ fn facts(bytes: &[u8]) -> Result<Facts<'_>, TransformError> {
                 globals = facts.imported_globals;
             }
             Payload::TypeSection(reader) => type_facts(reader, &mut facts)?,
-            Payload::MemorySection(reader) => facts.memories += reader.count(),
             Payload::TableSection(reader) => facts.tables += reader.count(),
             Payload::GlobalSection(reader) => {
                 for global in reader {
@@ -276,53 +268,15 @@ fn name_facts<'a>(reader: wasmparser::NameSectionReader<'a>, facts: &mut Facts<'
     }
 }
 
-/// Module-wide rules the transform adds to admission.
-fn admit_module(
-    module: &Module<'_>,
-    facts: &Facts<'_>,
-    suspend: u32,
-    admission: &mut Admission,
-) -> Option<u32> {
-    if facts.memories == 0 {
-        admission.reject(
-            Rule::NoMemory,
-            String::from("no memory for the arena"),
-            None,
-            0,
-        );
-    }
-    if module.referenced.binary_search(&suspend).is_ok() {
-        let detail = format!(
-            "{}.{} used other than by a call: an element segment, a table initializer, a global, \
-             an export or ref.func",
-            abi::INTRINSIC_MODULE,
-            abi::SUSPEND_IMPORT
-        );
-        admission.reject(Rule::SuspendReferenced, detail, None, 0);
-    }
-    let root = facts
+/// The root: the defined function exported as `_start`. Admission rejects a module without one
+/// (`missing-root`).
+fn root_of(module: &Module<'_>, facts: &Facts<'_>) -> Option<u32> {
+    facts
         .exports
         .iter()
         .find(|(name, kind, _)| *name == abi::ROOT_EXPORT && *kind == ExternalKind::Func)
         .map(|(_, _, index)| *index)
-        .filter(|index| *index >= module.imported_functions());
-    if root.is_none() {
-        let detail = format!("no defined function exported as `{}`", abi::ROOT_EXPORT);
-        admission.reject(Rule::MissingRoot, detail, None, 0);
-    }
-    for (name, _, _) in &facts.exports {
-        let taken = [
-            abi::STATE_EXPORT,
-            abi::ARENA_EXPORT,
-            abi::REWIND_EXPORT,
-            abi::ABI_GLOBAL_EXPORT,
-        ];
-        if taken.contains(name) {
-            let detail = format!("the input already exports `{name}`");
-            admission.reject(Rule::IntrinsicAfterPass, detail, None, 0);
-        }
-    }
-    root
+        .filter(|index| *index >= module.imported_functions())
 }
 
 /// The transformed code of every defined function.
@@ -390,7 +344,7 @@ fn emit_code(
         copy_hints.push((copies.base + copies.ordinal[&function], emitted.copy_hints));
         copy_bodies.push((ty, emitted.copy));
         let record = runtime::record_bytes(&emitted.layout);
-        if record > MAX_RECORD_BYTES {
+        if record > runtime::MAX_RECORD_BYTES {
             let detail = format!("a {record}-byte record");
             admission.reject(Rule::RecordTooLarge, detail, Some(function), 0);
         }
@@ -488,7 +442,8 @@ fn generate(
             root_type,
             runtime::root(
                 shared,
-                (root_output, root_copy, root_type),
+                root_output,
+                root_copy.map(|copy| (copy, root_type)),
                 &params,
                 &results,
                 saved_globals,
@@ -549,7 +504,7 @@ pub fn transform(bytes: &[u8], options: &TransformOptions) -> Result<Transformed
         .ok_or(TransformError::NoSuspend)? as u32;
     let facts = facts(bytes)?;
     let mut admission = core::mem::take(&mut module.admission);
-    let root = admit_module(&module, &facts, suspend, &mut admission);
+    let root = root_of(&module, &facts);
     let closure = Closure::compute(&module, suspend, Refinement::Canonical);
     let levers = options.levers;
     let originals = module.function_count() - 1;
@@ -572,10 +527,6 @@ pub fn transform(bytes: &[u8], options: &TransformOptions) -> Result<Transformed
     )?;
     let globals_image: Vec<ValType> = facts.saved_globals.iter().map(|(_, ty)| *ty).collect();
     let image_bytes = runtime::record_bytes(&globals_image);
-    if image_bytes > MAX_RECORD_BYTES {
-        let detail = format!("a {image_bytes}-byte globals image");
-        admission.reject(Rule::RecordTooLarge, detail, None, 0);
-    }
     let (Some(root), true) = (root, admission.is_admitted()) else {
         admission.name_functions(|function| module.name(function).map(String::from));
         return Err(TransformError::Rejected {
@@ -718,8 +669,8 @@ impl Writer<'_, '_> {
                     self.remap.parse_type_section(&mut section, reader)?;
                     for (params, results) in &self.shared.types.added {
                         section.ty().function(
-                            params.iter().map(|ty| emit::encode_type(*ty)),
-                            results.iter().map(|ty| emit::encode_type(*ty)),
+                            params.iter().map(|ty| runtime::encode_type(*ty)),
+                            results.iter().map(|ty| runtime::encode_type(*ty)),
                         );
                     }
                     self.out.section(&section);

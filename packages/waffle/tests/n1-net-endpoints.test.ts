@@ -582,30 +582,23 @@ test("Mount-disambiguated SocketKey, POSIX bind/commit/rollback/connect, cwd, sy
       });
       expect(keyViaLink).toEqual(keyA);
 
-      // Trailing slash rejected ENOTDIR; existing path rejected EADDRINUSE; non-socket rejected ECONNREFUSED.
-      let trailingErr: unknown;
-      try {
-        await sharedFs.host.bindProcessSocketPath({
-          contextKey: ctx.contextKey,
-          contextIncarnation: ctx.contextIncarnation,
-          path: "/mnt/a/bad/",
-        });
-      } catch (err) {
-        trailingErr = err;
-      }
-      expect((trailingErr as VfsErrnoError).errno).toBe(Errno.ENOTDIR);
-
-      let existsErr: unknown;
-      try {
-        await sharedFs.host.bindProcessSocketPath({
-          contextKey: ctx.contextKey,
-          contextIncarnation: ctx.contextIncarnation,
-          path: "/mnt/a/app.sock",
-        });
-      } catch (err) {
-        existsErr = err;
-      }
-      expect((existsErr as VfsErrnoError).errno).toBe(Errno.EADDRINUSE);
+      // As on Linux, an existing path is EADDRINUSE with or without a trailing slash, a trailing
+      // slash on a missing name is ENOENT, and a non-socket refuses connect with ECONNREFUSED.
+      const bindErrno = async (path: string) => {
+        try {
+          await sharedFs.host.bindProcessSocketPath({
+            contextKey: ctx.contextKey,
+            contextIncarnation: ctx.contextIncarnation,
+            path,
+          });
+        } catch (err) {
+          return (err as VfsErrnoError).errno;
+        }
+        return undefined;
+      };
+      expect(await bindErrno("/mnt/a/bad/")).toBe(Errno.ENOENT);
+      expect(await bindErrno("/mnt/a/app.sock")).toBe(Errno.EADDRINUSE);
+      expect(await bindErrno("/mnt/a/app.sock/")).toBe(Errno.EADDRINUSE);
 
       await sharedFs.writeFile("/mnt/a/regular.txt", enc.encode("hi"));
       let notSockErr: unknown;

@@ -183,6 +183,7 @@ function terminalFilesystem(trailingSlash: unknown, mutate = false): FileSystem 
     readdir: unexpected,
     readdirPage: unexpected,
     create: unexpected,
+    createFifo: unexpected,
     bindSocket: unexpected,
     unbindSocket: unexpected,
     connectSocket: unexpected,

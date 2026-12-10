@@ -7,8 +7,13 @@
 //! Module-wide rules are checked while the module is scanned. Rules that depend on the closure
 //! (`call_ref` and tail calls inside it, reference values live across a site) are checked while
 //! closure functions are analyzed. The routing rule of §4.2 ("a forward jump into a construct
-//! that structured routing cannot reach") is defined on the routes the transform builds, so it
-//! lands with routing.
+//! that structured routing cannot reach") is checked on the construct tree: a `catch` clause
+//! that names a loop holding a site, and a loop with parameters that holds a site.
+//!
+//! A module that imports `wafflify.suspend` is one the pass will rewrite, so it must also give
+//! the pass what it needs: a memory for the arena, a defined `_start` to wrap, a suspend import
+//! that only direct calls use, ABI export names of its own, and records within
+//! [`crate::runtime::MAX_RECORD_BYTES`].
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -65,19 +70,22 @@ pub enum Rule {
     ReferenceLiveAcrossSite,
     /// More than one `wafflify.suspend` import, a wrong signature, or an unknown intrinsic.
     SuspendImport,
-    /// A `wafflify.*` import left in the pass's output.
+    /// A `wafflify.*` import left in the pass's output, or an input export that takes one of
+    /// the pass's ABI export names.
     IntrinsicAfterPass,
     /// A site or construct that structured routing can't reach: a `catch` clause naming a loop
     /// that holds a site, or a loop with parameters on a route.
     Unroutable,
-    /// The transform needs a memory for the arena and finds none.
+    /// A module that imports `wafflify.suspend` has no memory for the arena.
     NoMemory,
-    /// No `_start` function export for the root wrapper.
+    /// A module that imports `wafflify.suspend` exports no defined function as `_start` for the
+    /// root wrapper.
     MissingRoot,
     /// `wafflify.suspend` used other than by a direct call: placed in a table by an element
     /// segment or a table initializer, held by a global, exported, or named by `ref.func`.
     SuspendReferenced,
-    /// A record over [`crate::transform::MAX_RECORD_BYTES`].
+    /// A record over [`crate::runtime::MAX_RECORD_BYTES`]: the globals image here, and a
+    /// frame's full layout in the transform.
     RecordTooLarge,
 }
 

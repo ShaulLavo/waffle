@@ -32,7 +32,5 @@ pub use analysis::{
     analyze,
 };
 pub use module::MAX_INPUT_BYTES;
-pub use runtime::Levers;
-pub use transform::{
-    MAX_RECORD_BYTES, TransformError, TransformOptions, TransformStats, Transformed, transform,
-};
+pub use runtime::{Levers, MAX_RECORD_BYTES};
+pub use transform::{TransformError, TransformOptions, TransformStats, Transformed, transform};

@@ -29,6 +29,8 @@ pub const ARENA_EXPORT: &str = "__wafflify_arena";
 pub const REWIND_EXPORT: &str = "__wafflify_rewind";
 /// Exported immutable i32 global holding [`ABI_REVISION`].
 pub const ABI_GLOBAL_EXPORT: &str = "__wafflify_abi";
+/// Every export the pass adds. An input that already exports one of these names is rejected.
+pub const PASS_EXPORTS: [&str; 4] = [STATE_EXPORT, ARENA_EXPORT, REWIND_EXPORT, ABI_GLOBAL_EXPORT];
 
 /// The pass's mode, held in a private global and read through `__wafflify_state`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

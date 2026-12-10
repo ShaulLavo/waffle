@@ -47,7 +47,7 @@
 
 use crate::ir::{FunctionIr, Item, Kind};
 use crate::module::Callee;
-use crate::runtime::{self, Levers, Shared};
+use crate::runtime::{self, Levers, Shared, encode_type, zero};
 use alloc::borrow::Cow;
 use alloc::collections::BTreeMap;
 use alloc::vec;
@@ -95,28 +95,6 @@ pub fn type_rank(ty: ValType) -> u8 {
         ValType::F64 => 3,
         ValType::V128 => 4,
         ValType::Ref(_) => 5,
-    }
-}
-
-pub fn encode_type(ty: ValType) -> wasm_encoder::ValType {
-    RoundtripReencoder
-        .val_type(ty)
-        .unwrap_or(wasm_encoder::ValType::I32)
-}
-
-pub fn zero(ty: ValType) -> Instruction<'static> {
-    match ty {
-        ValType::I32 => Instruction::I32Const(0),
-        ValType::I64 => Instruction::I64Const(0),
-        ValType::F32 => Instruction::F32Const(0.0f32.into()),
-        ValType::F64 => Instruction::F64Const(0.0f64.into()),
-        ValType::V128 => Instruction::V128Const(0),
-        ValType::Ref(reference) => {
-            let heap = RoundtripReencoder
-                .heap_type(reference.heap_type())
-                .unwrap_or(wasm_encoder::HeapType::FUNC);
-            Instruction::RefNull(heap)
-        }
     }
 }
 

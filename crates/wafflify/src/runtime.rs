@@ -1,5 +1,9 @@
 //! Code the pass generates once per module (S4 §4.5–4.7): the leaf, the root wrapper, the ABI
-//! exports, arena chunk management, and the record helpers.
+//! exports, arena chunk management, and the record and layout helpers.
+//!
+//! None of it depends on how a function's body is rewritten. A rewritten body only calls these
+//! functions, reads the mode global, and pushes or pops its records through [`push_record`] and
+//! [`pop_record`] or a layout's save and restore helpers.
 //!
 //! **Records.** A record is the payload in its function's layout, then the trailer
 //! `u32 site, u32 function ID`. Push and pop check bounds before they touch memory:
@@ -18,12 +22,16 @@
 //!   function saves the union of those sets, U(F).
 
 use crate::abi::{self, Mode, chunk, header, record};
-use crate::emit::{encode_type, zero};
 use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
+use wasm_encoder::reencode::{Reencode, RoundtripReencoder};
 use wasm_encoder::{BlockType, Encode, Function, Instruction, MemArg, MemArgTarget};
 use wasmparser::ValType;
+
+/// The largest record the pass emits: one frame's saved values, or the globals image. A larger
+/// one is rejected (`record-too-large`); it is also the most a single growth asks for.
+pub const MAX_RECORD_BYTES: u32 = 1024 * 1024;
 
 /// Encoding choices, each measured in the size report.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,6 +47,29 @@ impl Default for Levers {
             layout_helpers: true,
             record_helpers: false,
             site_saves: true,
+        }
+    }
+}
+
+pub fn encode_type(ty: ValType) -> wasm_encoder::ValType {
+    RoundtripReencoder
+        .val_type(ty)
+        .unwrap_or(wasm_encoder::ValType::I32)
+}
+
+/// The typed zero of a value type.
+pub fn zero(ty: ValType) -> Instruction<'static> {
+    match ty {
+        ValType::I32 => Instruction::I32Const(0),
+        ValType::I64 => Instruction::I64Const(0),
+        ValType::F32 => Instruction::F32Const(0.0f32.into()),
+        ValType::F64 => Instruction::F64Const(0.0f64.into()),
+        ValType::V128 => Instruction::V128Const(0),
+        ValType::Ref(reference) => {
+            let heap = RoundtripReencoder
+                .heap_type(reference.heap_type())
+                .unwrap_or(wasm_encoder::HeapType::FUNC);
+            Instruction::RefNull(heap)
         }
     }
 }
@@ -613,22 +644,22 @@ pub fn leaf(shared: &Shared) -> Function {
 }
 
 /// The `_start` wrapper. In REWIND it pops the globals image and restores the globals first.
-/// It marks the instance started and calls the root: its rewind copy in REWIND, its normal body
-/// otherwise. `root` is (the normal body, the rewind copy, the type); a root outside the closure
-/// has no copy and is never rewound into. Afterwards:
+/// It marks the instance started and calls the root: in REWIND its rewind copy, given as (index,
+/// type), and otherwise `original`. A root outside the closure has no copy and is never rewound
+/// into. Afterwards:
 /// - NORMAL returns the root's results;
 /// - CAPTURE pushes the globals image, writes the arena's top fields and sets CAPTURED;
 /// - FAILED returns zeros, and the runner reports the exhausted arena;
 /// - anything else traps: a rewind that never reached the leaf.
 pub fn root(
     shared: &Shared,
-    root: (u32, Option<u32>, u32),
+    original: u32,
+    copy: Option<(u32, u32)>,
     params: &[ValType],
     results: &[ValType],
     saved_globals: &[(u32, ValType)],
 ) -> Function {
     let g = &shared.globals;
-    let (original, copy, ty) = root;
     let pointer = params.len() as u32;
     let types: Vec<ValType> = saved_globals.iter().map(|(_, ty)| *ty).collect();
     let payload = payload_bytes(&types);
@@ -678,7 +709,7 @@ pub fn root(
     for index in 0..params.len() as u32 {
         code.push(Instruction::LocalGet(index));
     }
-    if let Some(copy) = copy {
+    if let Some((copy, ty)) = copy {
         mode_is(&mut code, g, Mode::Rewind, true);
         code.extend([
             Instruction::If(BlockType::FunctionType(ty)),
@@ -1101,4 +1132,41 @@ pub fn restore_results(layout: &[ValType]) -> Vec<ValType> {
     let mut results = Vec::from(layout);
     results.push(ValType::I32);
     results
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ValType::{F64, I32, I64};
+
+    /// A signature the module already has keeps its index; a new one is added once.
+    #[test]
+    fn type_table_reuses_and_adds_signatures() {
+        let existing = [(0, vec![I32], vec![]), (1, vec![I32, I32], vec![I32])];
+        let mut table = TypeTable::new(2, existing.into_iter());
+        assert_eq!(table.index(&[I32, I32], &[I32]), 1);
+        assert_eq!(table.index(&[I64], &[F64]), 2);
+        assert_eq!(table.index(&[], &[I32]), 3);
+        assert_eq!(table.index(&[I64], &[F64]), 2);
+        assert_eq!(table.added, [(vec![I64], vec![F64]), (vec![], vec![I32])]);
+    }
+
+    /// Layouts are numbered in first-use order, and each has a save then a restore helper.
+    #[test]
+    fn layout_helpers_are_shared_by_layout() {
+        let levers = Levers::default();
+        let functions = PassFunctions::after(10, &levers);
+        let mut shared = Shared::new(
+            levers,
+            PassGlobals::after(0),
+            functions,
+            TypeTable::new(0, core::iter::empty()),
+        );
+        let first = shared.layout_helpers(&[I32, I64]);
+        let second = shared.layout_helpers(&[I64]);
+        assert_eq!(first, (functions.layouts, functions.layouts + 1));
+        assert_eq!(second, (functions.layouts + 2, functions.layouts + 3));
+        assert_eq!(shared.layout_helpers(&[I32, I64]), first);
+        assert_eq!(shared.layouts.len(), 2);
+    }
 }

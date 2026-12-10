@@ -570,7 +570,8 @@ async function proveNegativeControls(session: FamilyAcceptanceSession) {
     expectExited(resNoP, 0, `default -xf ${label}`);
   }
 
-  // 5. Special device / FIFO nodes fail cleanly without creating fake files.
+  // 5. A FIFO entry extracts as a FIFO; device nodes fail with EPERM, as for an unprivileged
+  // user, without creating fake files.
   const specialNodes = makeRawTar([
     { name: "myfifo", mode: 0o644, typeflag: "6" },
     { name: "mychar", mode: 0o644, typeflag: "3" },
@@ -579,12 +580,15 @@ async function proveNegativeControls(session: FamilyAcceptanceSession) {
   const specialDest = "/owned-tar/neg-special";
   await session.filesystem.mkdirp(specialDest);
   const specialRes = await execute(session, {
-    name: "reject special nodes",
+    name: "reject device nodes",
     args: ["-xf", "-", "-C", specialDest],
     input: specialNodes,
   });
-  expectFailed(specialRes, "reject special nodes");
-  assert.equal((await session.filesystem.listFiles(specialDest)).length, 0);
+  expectFailed(specialRes, "reject device nodes");
+  assert.match(text(specialRes.stderr), /mychar: .*Operation not permitted/);
+  assert.match(text(specialRes.stderr), /myblk: .*Operation not permitted/);
+  assert.equal((await session.filesystem.lookup(`${specialDest}/myfifo`))?.kind, "fifo");
+  assert.deepEqual(await session.filesystem.listFiles(specialDest), [`${specialDest}/myfifo`]);
 
   // 6. Path traversal ('..') is refused without writing outside extraction root.
   const traversal = makeRawTar([{ name: "../escaped.txt", mode: 0o644, content: "nope\n" }]);

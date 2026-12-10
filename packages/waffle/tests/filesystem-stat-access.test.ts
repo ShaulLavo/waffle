@@ -222,25 +222,30 @@ describe.each(["tmpfs", "diskfs"] as const)("st_blocks parity on %s", (backend) 
   });
 });
 
-test("pathStatToFileStat computes blocks 0n for device and fifo before kind collapse", () => {
+test("pathStatToFileStat computes blocks 0n for device and fifo", () => {
   const deviceStat = pathStatToFileStat(syntheticPathStat("device", 4096n));
   const fifoStat = pathStatToFileStat(syntheticPathStat("fifo", 4096n));
   const fileStat = pathStatToFileStat(syntheticPathStat("file", 4096n));
   expect(deviceStat).toMatchObject({ kind: "file", blocks: 0n });
-  expect(fifoStat).toMatchObject({ kind: "file", blocks: 0n });
+  expect(fifoStat).toMatchObject({ kind: "fifo", blocks: 0n });
   expect(fileStat).toMatchObject({ kind: "file", blocks: 8n });
 
   const inner = new TestVfs();
   cleanup.push(() => inner.close());
   inner.writeFile("/devnode", "x");
+  inner.writeFile("/fifonode", "x");
+  const fifoIno = inner.stat(inner.lookupHandle("/fifonode", false)!).ino;
   const wrapped: FileSystem = Object.assign(Object.create(inner) as FileSystem, {
     stat(handle: number): FileStat {
       const st = inner.stat(handle);
+      if (st.ino === fifoIno) return fifoStat;
       return st.kind === "file" ? deviceStat : st;
     },
   });
   const harness = createExtHarness(wrapped);
   expect(harness.pathExt("devnode").stat).toMatchObject({ filetype: 4, flags: 7, blocks: 0n });
+  // Preview 1 has no FIFO filetype: filetype 0 with FILESTAT_EXT_FIFO (bit 3) set.
+  expect(harness.pathExt("fifonode").stat).toMatchObject({ filetype: 0, flags: 15, blocks: 0n });
 });
 
 test("runtime_fs.path_access validates descriptors, arguments, modes, and ancestor search", () => {

@@ -1,16 +1,20 @@
 //! The fresh-instance round-trip oracle (S4 §7 G2b).
 //!
 //! The reference run executes the untransformed module with a host `wafflify.suspend` that
-//! returns 1, the value the leaf returns on resume. The transformed run calls `_start`; each time
-//! it ends CAPTURED, the oracle either rewinds the same instance (the parent's path) or
-//! instantiates the module again, grows the fresh memory to the parent's size, copies the
-//! parent's memory into it and rewinds there (the child's path). Both runs must log the same
-//! values, return the same results, and trap at the same point if they trap.
+//! returns 1, the value the leaf returns on resume. The transformed run drives only the ABI
+//! exports of §4.6: it calls `_start`, and each time the instance ends CAPTURED it either rewinds
+//! the same instance (the parent's path) or instantiates the module again, grows the fresh memory
+//! to the parent's size, copies the parent's memory into it and rewinds there (the child's path).
+//! Both runs must log the same values, return the same results, and trap at the same point if
+//! they trap.
+//!
+//! A same-instance rewind can hide state the module failed to save: globals and anything else
+//! outside linear memory survive in the old instance. The fresh instance starts from the module's
+//! initial state, so only what the arena carries comes back.
 
 #![allow(dead_code)]
 
 use wafflify::abi::{self, Mode};
-use wafflify::{Levers, TransformOptions, transform};
 use wasmtime::{Config, Engine, Instance, Linker, Module, Store, Trap, Val, ValType};
 
 /// Fuel for the reference run, so a generated program that loops forever ends.
@@ -29,7 +33,7 @@ pub enum Resume {
     FreshInstance,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum End {
     Returned(Vec<String>),
     Trapped,
@@ -55,13 +59,24 @@ pub struct Outcome {
     pub logs: Vec<String>,
     pub end: End,
     pub forks: u32,
+    /// Memory size in pages after each capture.
+    pub pages: Vec<u64>,
+}
+
+/// A transformed run that differs from the reference run.
+#[derive(Debug)]
+pub struct Mismatch {
+    pub resume: Resume,
+    pub expected: (Vec<String>, End),
+    pub actual: (Vec<String>, End),
 }
 
 #[derive(Default)]
-struct Host {
+pub struct Host {
     logs: Vec<String>,
 }
 
+/// The engine both runs use: fuel, so generated programs end, and exception handling.
 pub fn engine() -> Engine {
     let mut config = Config::new();
     config.consume_fuel(true);
@@ -71,7 +86,9 @@ pub fn engine() -> Engine {
     Engine::new(&config).expect("engine")
 }
 
-fn linker(engine: &Engine) -> Linker<Host> {
+/// The host imports: `env.log`, `env.log64` and `env.logf64` record their argument, and
+/// `wafflify.suspend` returns 1 for the reference run.
+pub fn linker(engine: &Engine) -> Linker<Host> {
     let mut linker = Linker::new(engine);
     linker
         .func_wrap(
@@ -160,6 +177,14 @@ impl Run {
         }
     }
 
+    fn pages(&mut self) -> u64 {
+        let memory = self
+            .instance
+            .get_memory(&mut self.store, "memory")
+            .expect("memory export");
+        memory.size(&self.store)
+    }
+
     fn call_i32(&mut self, name: &str) -> i32 {
         self.instance
             .get_typed_func::<(), i32>(&mut self.store, name)
@@ -209,6 +234,7 @@ pub fn reference(engine: &Engine, wasm: &[u8]) -> Outcome {
             logs: Vec::new(),
             end: End::Trapped,
             forks: 0,
+            pages: Vec::new(),
         };
     };
     let end = match run.start() {
@@ -219,6 +245,7 @@ pub fn reference(engine: &Engine, wasm: &[u8]) -> Outcome {
         logs: core::mem::take(&mut run.store.data_mut().logs),
         end,
         forks: 0,
+        pages: Vec::new(),
     }
 }
 
@@ -230,9 +257,11 @@ pub fn transformed(engine: &Engine, wasm: &[u8], resume: Resume) -> Outcome {
             logs: Vec::new(),
             end: End::Trapped,
             forks: 0,
+            pages: Vec::new(),
         };
     };
     let mut forks = 0;
+    let mut pages = Vec::new();
     let end = loop {
         let results = match run.start() {
             Ok(results) => results,
@@ -249,6 +278,7 @@ pub fn transformed(engine: &Engine, wasm: &[u8], resume: Resume) -> Outcome {
             break End::ForkLimit;
         }
         forks += 1;
+        pages.push(run.pages());
         let arena = run.call_i32(abi::ARENA_EXPORT);
         if resume == Resume::FreshInstance {
             run = run.fork(engine, &module);
@@ -261,39 +291,46 @@ pub fn transformed(engine: &Engine, wasm: &[u8], resume: Resume) -> Outcome {
         logs: core::mem::take(&mut run.store.data_mut().logs),
         end,
         forks,
+        pages,
     }
 }
 
+/// Checks both resume paths of one transformed module against the reference outcome. Returns
+/// the number of captures, or `None` when the program forked past [`MAX_FORKS`].
+pub fn compare(
+    engine: &Engine,
+    output: &[u8],
+    expected: &Outcome,
+) -> Result<Option<u32>, Mismatch> {
+    let mut forks = 0;
+    for resume in [Resume::SameInstance, Resume::FreshInstance] {
+        let actual = transformed(engine, output, resume);
+        if actual.end == End::ForkLimit {
+            return Ok(None);
+        }
+        if (&actual.logs, &actual.end) != (&expected.logs, &expected.end) {
+            return Err(Mismatch {
+                resume,
+                expected: (expected.logs.clone(), expected.end.clone()),
+                actual: (actual.logs, actual.end),
+            });
+        }
+        forks = actual.forks;
+    }
+    Ok(Some(forks))
+}
+
 /// Every combination of the encoding levers.
-pub fn all_levers() -> Vec<Levers> {
+pub fn all_levers() -> Vec<wafflify::Levers> {
     let mut levers = Vec::new();
     for bits in 0..8u8 {
-        levers.push(Levers {
+        levers.push(wafflify::Levers {
             layout_helpers: bits & 1 != 0,
             record_helpers: bits & 2 != 0,
             site_saves: bits & 4 != 0,
         });
     }
     levers
-}
-
-/// Checks both resume paths of one transformed module against the reference outcome. Returns
-/// the number of captures, or `None` when the program forked past [`MAX_FORKS`].
-pub fn compare(engine: &Engine, output: &[u8], expected: &Outcome, context: &str) -> Option<u32> {
-    let mut forks = 0;
-    for resume in [Resume::SameInstance, Resume::FreshInstance] {
-        let actual = transformed(engine, output, resume);
-        if actual.end == End::ForkLimit {
-            return None;
-        }
-        assert_eq!(
-            (&actual.logs, &actual.end),
-            (&expected.logs, &expected.end),
-            "{context} {resume:?}"
-        );
-        forks = actual.forks;
-    }
-    Some(forks)
 }
 
 /// Transforms `wasm` under every lever combination and checks both resume paths against the
@@ -303,10 +340,12 @@ pub fn round_trip(wasm: &[u8]) -> (Outcome, u32) {
     let expected = reference(&engine, wasm);
     let mut forks = 0;
     for levers in all_levers() {
-        let output = transform(wasm, &TransformOptions { levers })
+        let options = wafflify::TransformOptions { levers };
+        let output = wafflify::transform(wasm, &options)
             .unwrap_or_else(|error| panic!("transform failed under {levers:?}: {error}"));
-        forks =
-            compare(&engine, &output.bytes, &expected, &format!("{levers:?}")).expect("fork limit");
+        forks = compare(&engine, &output.bytes, &expected)
+            .unwrap_or_else(|mismatch| panic!("{levers:?}: {mismatch:?}"))
+            .expect("fork limit");
     }
     (expected, forks)
 }
