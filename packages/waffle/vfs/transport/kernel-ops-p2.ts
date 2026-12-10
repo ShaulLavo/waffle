@@ -50,6 +50,16 @@ export interface Phase2DispatchHost {
   readonly processTable: KernelProcessTable;
   canAdmit(): boolean;
   finishOk(res: bigint, payloadLen: number, replyFlags?: number, replyEpoch?: number): void;
+  /**
+   * Reply with ring releases the lane performs (`ReplyFlagBit.RELEASE_HERE`). The kernel keeps
+   * them until the lane's next request, and releases them itself if the lane goes away first.
+   */
+  finishReleasing(
+    res: bigint,
+    payloadLen: number,
+    releases: readonly PipeRingRelease[],
+    replyFlags?: number,
+  ): void;
   finishError(errno: number, replyFlags?: number, replyEpoch?: number): void;
   currentNamespaceEpoch(): number;
   getPayloadView(): Uint8Array;
@@ -121,15 +131,21 @@ function handleDup2(host: Phase2DispatchHost, pid: number, req: Phase2OpRequest)
   const newFd = Number(req.arg1);
   const expectedSrcIncarnation = Number((req.arg2 >> 32n) & 0xffff_ffffn) || undefined;
   let installed = 0;
+  let length = 0;
+  // Describing runs inside the scope, so a failure there leaves any decided release to the kernel.
   const release = proc.fds.releasing((req.flags & Dup2Flag.REPLACED_HELD) !== 0, () => {
     installed =
       (req.flags & Dup2Flag.PARK) !== 0
         ? proc.fds.park(oldFd, expectedSrcIncarnation)
         : dup2Into(proc, oldFd, newFd, req, expectedSrcIncarnation);
+    // The reply carries the new slot's exact grant, so the guest binds it without a second call.
+    length = encodeSlotDescription(proc.fds.describe(installed), host.getPayloadView());
   });
-  // The reply carries the new slot's exact grant, so the guest binds it without a second call.
-  const length = encodeSlotDescription(proc.fds.describe(installed), host.getPayloadView());
-  host.finishOk(BigInt(installed), length, release ? ReplyFlagBit.RELEASE_HERE : 0);
+  if (!release) {
+    host.finishOk(BigInt(installed), length);
+    return;
+  }
+  host.finishReleasing(BigInt(installed), length, [release], ReplyFlagBit.RELEASE_HERE);
 }
 
 function dup2Into(
@@ -243,11 +259,16 @@ function handleCloseMany(host: Phase2DispatchHost, pid: number, req: Phase2OpReq
     }
   }
   if (failure === undefined) {
-    host.finishOk(BigInt(closed), verdicts.byteLength);
+    host.finishReleasing(
+      BigInt(closed),
+      verdicts.byteLength,
+      releases,
+      releases.length > 0 ? ReplyFlagBit.RELEASE_HERE : 0,
+    );
     return;
   }
   // The reply carries the first failure's errno and no verdicts, so the kernel releases those.
-  for (const release of releases) proc.fds.releaseUndelivered(release);
+  for (const release of releases) release.reclaim();
   throw failure;
 }
 
@@ -471,6 +492,7 @@ export function createPhase2HostAdapter(
   processTable: KernelProcessTable,
   canAdmit: () => boolean,
   finishOk: (res: bigint, payloadLen: number, replyFlags?: number, replyEpoch?: number) => void,
+  finishReleasing: Phase2DispatchHost["finishReleasing"],
   finishError: (errno: number, replyFlags?: number, replyEpoch?: number) => void,
   currentNamespaceEpoch: () => number,
   bumpNamespaceEpoch: () => void,
@@ -480,6 +502,7 @@ export function createPhase2HostAdapter(
     processTable,
     canAdmit,
     finishOk,
+    finishReleasing,
     finishError,
     currentNamespaceEpoch,
     getPayloadView: () => view.payload,

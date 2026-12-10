@@ -1,182 +1,22 @@
 import { expect, test } from "bun:test";
-import { SharedFilesystem } from "../browser/shared-fs.js";
-import { describeResource, type Stream } from "../core/descriptors.js";
-import { RIGHT_FD_READ, RIGHT_FD_WRITE, RIGHT_POLL_FD_READWRITE } from "../core/rights.js";
 import { SlotKind } from "../core/slot-kind.js";
-import { PipeController } from "../proc/pipes.js";
 import { SlotAccess } from "../vfs/kernel/index.js";
 import { VfsOpcode } from "../vfs/transport/lane-layout.js";
-import { createKernelLane, type KernelLane } from "./fixtures/kernel-lane.js";
+import { RelayLaneOp } from "./fixtures/relay-lane-ops.js";
 import {
-  relayLanePreview1,
-  RelayLaneOp,
-  type RelayLaneOpName,
-  type RelayLaneRequest,
-} from "./fixtures/relay-lane-ops.js";
+  blockedWindow,
+  eventually,
+  readText,
+  TEST_CAP_MS,
+  tryReadA,
+  withRelayLanes,
+  writeText,
+  type ReadResult,
+  type WriteResult,
+} from "./fixtures/relay-lanes.js";
 
-// Lane A runs on the test's thread and lane B in a Worker: two lanes of one process in separate
-// realms. B cannot map a pipe ring A created, so it reaches A's pipe ends through the kernel.
-
-const PID = 4242;
-const IOVEC = 64;
-const NBYTES = 96;
-const DATA = 512;
-const PIPE_READ_RIGHTS = RIGHT_FD_READ | RIGHT_POLL_FD_READWRITE;
-const PIPE_WRITE_RIGHTS = RIGHT_FD_WRITE | RIGHT_POLL_FD_READWRITE;
 const WASI_EAGAIN = 6;
 const WASI_EPIPE = 64;
-/** How long a test waits for a lane in another realm before it fails rather than hangs. */
-const HANG_CAP_MS = 10_000;
-/** How long a blocked read gets to show it is still blocked before data arrives. */
-const BLOCKED_WINDOW_MS = 100;
-const POLL_MS = 5;
-/** Each test's own cap: several lane round trips, each under `HANG_CAP_MS`. */
-const TEST_CAP_MS = 30_000;
-const utf8 = new TextEncoder();
-const text = new TextDecoder();
-
-interface ReadResult {
-  readonly errno: number;
-  readonly text: string;
-}
-interface WriteResult {
-  readonly errno: number;
-  readonly written: number;
-}
-
-/** Lane B on its own thread. */
-interface RemoteLane {
-  run<T>(op: RelayLaneOpName, fd: number, extra?: Partial<RelayLaneRequest>): Promise<T>;
-}
-
-/** The guest client's one synchronous request path, which a test wraps to count requests. */
-interface RequestSeam {
-  runSimpleSync(this: unknown, opcode: number, ...rest: unknown[]): unknown;
-}
-
-interface RelayLanes {
-  readonly sharedFs: SharedFilesystem;
-  readonly a: KernelLane;
-  readonly b: RemoteLane;
-  /** A pipe A creates: its read and write ends at their slot numbers. */
-  pipe(): { readonly read: number; readonly write: number };
-}
-
-/** Start lane B in `worker` on `connection`, and run each operation in order. */
-async function startRemoteLane(
-  worker: Worker,
-  connection: unknown,
-  wake: Int32Array,
-): Promise<RemoteLane> {
-  let queue: Promise<unknown> = Promise.resolve();
-  const answer = () =>
-    new Promise<unknown>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error("lane B did not answer")), HANG_CAP_MS);
-      worker.onmessage = ({ data }) => {
-        clearTimeout(timer);
-        if (data.error) reject(new Error(data.error));
-        else resolve(data.result);
-      };
-    });
-  const ready = answer();
-  worker.postMessage({ type: "start", connection, wake: wake.buffer }, [
-    (connection as { readonly port: MessagePort }).port,
-  ]);
-  await ready;
-  return {
-    run<T>(op: RelayLaneOpName, fd: number, extra: Partial<RelayLaneRequest> = {}) {
-      const reply = queue.then(() => {
-        const answered = answer();
-        worker.postMessage({
-          type: "op",
-          op,
-          fd,
-          ...extra,
-        } satisfies RelayLaneRequest);
-        return answered as Promise<T>;
-      });
-      queue = reply.catch(() => undefined);
-      return reply;
-    },
-  };
-}
-
-async function withRelayLanes(run: (lanes: RelayLanes) => Promise<void>): Promise<void> {
-  const sharedFs = new SharedFilesystem({ storage: "memory" });
-  const wake = new Int32Array(new SharedArrayBuffer(4));
-  let a: KernelLane | undefined;
-  let worker: Worker | undefined;
-  const controllers = new Map<string, PipeController>();
-  try {
-    await sharedFs.ready();
-    // The page serves the pipes it made to the kernel, as the process broker does.
-    await sharedFs.servePipeRings((id) => controllers.get(id)?.sharedHandle());
-    const identity = sharedFs.createIdentity();
-    a = createKernelLane({ client: sharedFs.connect(identity), dispose() {} }, relayLanePreview1());
-    worker = new Worker(new URL("./fixtures/relay-lane-worker.ts", import.meta.url).href, {
-      type: "module",
-    });
-    const b = await startRemoteLane(worker, sharedFs.connectSibling(identity), wake);
-    const lane = a;
-    const pipe = () => {
-      const controller = new PipeController({ capacity: 64, wake });
-      controllers.set(controller.sharedHandle().id, controller);
-      const [read, write] = lane.wasi.descriptors.addPipe(
-        describeResource(controller.retain(PID, "read")),
-        describeResource(controller.retain(PID, "write")),
-        { readBase: PIPE_READ_RIGHTS, writeBase: PIPE_WRITE_RIGHTS },
-      );
-      return { read, write };
-    };
-    await run({ sharedFs, a: lane, b, pipe });
-  } finally {
-    worker?.terminate();
-    a?.dispose();
-    await sharedFs.dispose();
-  }
-}
-
-function setIovec(lane: KernelLane, length: number): DataView {
-  const view = new DataView(lane.memory.buffer);
-  view.setUint32(IOVEC, DATA, true);
-  view.setUint32(IOVEC + 4, length, true);
-  return view;
-}
-
-function readText(lane: KernelLane, fd: number, count: number): ReadResult {
-  const view = setIovec(lane, count);
-  const errno = lane.call("fd_read", fd, IOVEC, 1, NBYTES);
-  const length = errno === 0 ? view.getUint32(NBYTES, true) : 0;
-  return {
-    errno,
-    text: text.decode(new Uint8Array(lane.memory.buffer, DATA, length)),
-  };
-}
-
-function writeText(lane: KernelLane, fd: number, value: string): number {
-  const bytes = utf8.encode(value);
-  new Uint8Array(lane.memory.buffer, DATA, bytes.byteLength).set(bytes);
-  setIovec(lane, bytes.byteLength);
-  return lane.call("fd_write", fd, IOVEC, 1, NBYTES);
-}
-
-/** A's read end, read without waiting: its bytes, `0` at EOF, or a negative errno. */
-function tryReadA(lane: KernelLane, fd: number): number | string {
-  const stream = lane.wasi.descriptors.get(fd)!.resource as Stream;
-  const buffer = new Uint8Array(16);
-  const read = stream.tryRead!([buffer]);
-  return read > 0 ? text.decode(buffer.subarray(0, read)) : read;
-}
-
-/** Wait until `probe` returns `expected`, failing at the hang cap. */
-async function eventually<T>(probe: () => T, expected: T): Promise<void> {
-  const deadline = Date.now() + HANG_CAP_MS;
-  while (probe() !== expected) {
-    if (Date.now() >= deadline)
-      throw new Error(`expected ${String(expected)}, got ${String(probe())}`);
-    await new Promise((resolve) => setTimeout(resolve, POLL_MS));
-  }
-}
 
 test(
   "B reads and writes a pipe A created, in both directions",
@@ -210,15 +50,16 @@ test(
 );
 
 test(
-  "B's blocking read wakes when A writes",
+  "B's blocking read wakes when A writes, with no timed recheck to hide a lost wakeup",
   async () => {
     await withRelayLanes(async ({ a, b, pipe }) => {
       const { read, write } = pipe();
+      // B's wait has no timeout: a lost notify leaves the read blocked until the test's cap.
       let answered = false;
       const reply = b.run<ReadResult>(RelayLaneOp.READ, read, { count: 16 }).finally(() => {
         answered = true;
       });
-      await new Promise((resolve) => setTimeout(resolve, BLOCKED_WINDOW_MS));
+      await blockedWindow();
       expect(answered).toBe(false);
       expect(writeText(a, write, "wake")).toBe(0);
       expect(await reply).toEqual({ errno: 0, text: "wake" });
@@ -275,7 +116,7 @@ test(
       ).toBeDefined();
       expect((await b.run<{ errno: number }>(RelayLaneOp.CLOSE, write)).errno).toBe(0);
       expect(a.fs.client.readSlot(write)).toBeUndefined();
-      await new Promise((resolve) => setTimeout(resolve, BLOCKED_WINDOW_MS));
+      await blockedWindow();
       expect(tryReadA(a, read)).toBe(-WASI_EAGAIN);
       a.fs.client.unpinSlot();
       await eventually(() => tryReadA(a, read), 0);
@@ -287,15 +128,8 @@ test(
 test(
   "a lane alone with its pipe makes no request beyond install and close",
   async () => {
-    await withRelayLanes(async ({ a, pipe }) => {
-      // Every synchronous lane request leaves through `runSimpleSync`.
-      const client = a.fs.client as unknown as RequestSeam;
-      const run = client.runSimpleSync;
-      const opcodes: number[] = [];
-      client.runSimpleSync = function (this: unknown, opcode, ...rest) {
-        opcodes.push(opcode);
-        return run.call(this, opcode, ...rest);
-      };
+    await withRelayLanes(async ({ a, aRequests, pipe }) => {
+      aRequests.length = 0;
       const { read, write } = pipe();
       expect(writeText(a, write, "solo")).toBe(0);
       expect(readText(a, read, 16)).toEqual({ errno: 0, text: "solo" });
@@ -303,7 +137,7 @@ test(
       // The single-lane close still retires the end at once: EOF with no kernel round trip.
       expect(tryReadA(a, read)).toBe(0);
       expect(a.call("fd_close", read)).toBe(0);
-      expect(opcodes).toEqual([VfsOpcode.INSTALL_PIPE, VfsOpcode.CLOSE, VfsOpcode.CLOSE]);
+      expect(aRequests).toEqual([VfsOpcode.INSTALL_PIPE, VfsOpcode.CLOSE, VfsOpcode.CLOSE]);
     });
   },
   TEST_CAP_MS,
@@ -337,6 +171,25 @@ test(
       expect((await b.run<{ errno: number }>(RelayLaneOp.CLOSE, retired.write)).errno).toBe(0);
       await eventually(() => tryReadA(a, retired.read), 0);
       await eventually(() => sharedFs.kernelPipeCount, 0);
+    });
+  },
+  TEST_CAP_MS,
+);
+
+test(
+  "a stopped kernel returns every pipe it still mapped to the page",
+  async () => {
+    await withRelayLanes(async ({ sharedFs, a, b, unmapped, pipe }) => {
+      const { read, write, controller } = pipe();
+      expect(writeText(a, write, "kept")).toBe(0);
+      expect(await b.run<ReadResult>(RelayLaneOp.READ, read, { count: 16 })).toEqual({
+        errno: 0,
+        text: "kept",
+      });
+      expect(sharedFs.kernelPipeCount).toBe(1);
+      await sharedFs.dispose();
+      expect(sharedFs.kernelPipeCount).toBe(0);
+      expect(unmapped).toEqual([controller.sharedHandle().id]);
     });
   },
   TEST_CAP_MS,

@@ -290,12 +290,14 @@ export const VfsOpcode = {
    */
   RESERVE_FD: 78,
   /**
-   * Serve one nonblocking transfer on a pipe end whose ring the calling realm cannot map: the
-   * description with slot description id `arg0`, which a slot of the calling process binds, and
-   * whose ring the kernel holds for the lane that installed it. `flags` is the `EndpointIoOp`.
-   * `READ` reads at most `arg1` bytes into the reply payload, `WRITE` writes the request payload,
-   * and `res` is the byte count. `POLL` replies with `EndpointReadiness` bits in `res`. A transfer
-   * that would block fails `EAGAIN`; an end whose ring the kernel does not hold fails `ENOTSUP`.
+   * Serve one nonblocking transfer on a pipe end whose ring the calling realm cannot map: the end
+   * the caller's slot `arg0` binds at incarnation `arg2`, whose ring the kernel holds for the lane
+   * that installed it. `flags` is the `EndpointIoOp`; the slot's exact grant must hold
+   * `RIGHT_FD_READ`, `RIGHT_FD_WRITE` or `RIGHT_POLL_FD_READWRITE` for it. `READ` reads at most
+   * `arg1` bytes into the reply payload, `WRITE` writes the request payload, and `res` is the byte
+   * count. `POLL` replies with `EndpointReadiness` bits in `res`. A slot that is gone or replaced
+   * fails `EBADF`, a grant without the right `ENOTCAPABLE`, a transfer that would block `EAGAIN`,
+   * and an end whose ring the kernel does not hold `ENOTSUP`.
    */
   ENDPOINT_IO: 79,
 } as const;
@@ -542,7 +544,11 @@ export const ReplyFlagBit = objectFreeze({
   PARENT_EXISTS: 1 << 1,
   /**
    * The request closed or replaced the calling process's last slot of a pipe end whose ring the
-   * lane said it holds, and nothing pins the end: the lane releases the ring reference now.
+   * lane said it holds, and nothing pins the end: the lane releases the ring reference now. The
+   * lane claims it by clearing the bit in `WORD_REPLY_FLAGS` with a compare-and-swap as it collects
+   * the reply. A kernel retiring the lane before that clears it the same way and releases the
+   * reference itself, so exactly one side does. A `CLOSE_MANY` reply sets it when any entry's
+   * verdict byte does, and the verdicts count only while the lane's claim succeeded.
    */
   RELEASE_HERE: 1 << 2,
 } as const);

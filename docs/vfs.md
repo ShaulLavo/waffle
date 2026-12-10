@@ -127,9 +127,23 @@ end with `ENDPOINT_IO` requests, which the kernel serves from its own mapping of
 kernel asks the page for that mapping the first time it needs it and drops it once no end it holds
 uses the pipe. The process's last close of an end, from any lane, releases the reference: the
 closing lane releases it itself when it installed the end and no operation is still using it, and
-the kernel releases it otherwise, once those operations finish. A process with one lane makes no
-extra request, and the kernel never maps its pipes. Terminals, host streams and the synthetic `/etc`
-files are not relayed: I/O on one that another Worker holds fails with `ENOTSUP`.
+the kernel releases it otherwise, once those operations finish. A closing lane that goes away before
+it reads the reply leaves the release to the kernel. A process with one lane makes no extra
+request, and the kernel never maps its pipes.
+
+An `ENDPOINT_IO` request names the caller's own slot and its incarnation, and the kernel checks
+that slot's grant for the right the operation needs: `fd_read` to read, `fd_write` to write and
+`poll_fd_readwrite` to poll. A slot that another lane closed fails with `EBADF`, and a grant without
+the right fails with `ENOTCAPABLE`. A blocked relayed read or write waits on the pipe's wake word
+under the same stop and signal checks as a local one, so a signal interrupts it with `EINTR` and a
+job stop parks it. Exec and spawn refuse a relayed end with `ENOTSUP`, since only the kernel reaches
+its ring. Terminals, host streams and the synthetic `/etc` files are not relayed: I/O on one that
+another Worker holds fails with `ENOTSUP`. Pipes a guest creates inside its own realm, which no page
+serves, hand the kernel no ring: their ends release themselves on close as before.
+
+If the kernel cannot release a reference it holds, because the page no longer serves the pipe or
+the relay failed to load, the page reports it as a runtime error. A lost filesystem kernel ends
+the processes whose lanes it served, so their rings go with them.
 
 ## Unit tests without a browser
 

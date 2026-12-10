@@ -4,7 +4,6 @@ import type { SeekWhence } from "./seek-whence.js";
 import { SyntheticKind, SyntheticName } from "./synthetic-names.js";
 import { isSyntheticFileName, type SyntheticFileName } from "./synthetic-files.js";
 import { SLOT_CLOSED, type SlotClosed } from "./slot-closed.js";
-import type { Readiness } from "./descriptors.js";
 export class FilesystemError extends Error {
   constructor(
     public errno: number,
@@ -448,17 +447,6 @@ export interface AdoptedSlot {
   readonly relay: boolean;
 }
 
-/**
- * Nonblocking transfers on an endpoint description this realm cannot map, which the kernel serves
- * from the ring its installing lane handed over (`ENDPOINT_IO`). `descId` is the description's
- * slot description id; results are byte counts or negative WASI errnos.
- */
-export interface EndpointRelay {
-  tryRead(descId: number, chunks: readonly Uint8Array[]): number;
-  tryWrite(descId: number, chunks: readonly Uint8Array[]): number;
-  readiness(descId: number): Readiness;
-}
-
 /** Handle + kernel fd identity bound to one `DescriptorTable` entry. */
 export interface KernelBinding {
   readonly handle: FileHandle;
@@ -474,8 +462,6 @@ export interface KernelBinding {
  * kernel fd, so validation, I/O, path operations, locks, transfer, and close all act on one slot.
  */
 export interface DescriptorControl {
-  /** The kernel's transfers on endpoints this realm cannot map. */
-  readonly endpointRelay?: EndpointRelay;
   /** Inspect an open `FileHandle`, or `undefined` if unmanaged. */
   inspectHandle(handle: FileHandle): KernelBinding | undefined;
   /**

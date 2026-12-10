@@ -372,6 +372,10 @@ export class WorkerPipeBroker {
     const lifetime = (this.options.allocateShared ?? allocatePipeBuffer)(4);
     return controller.bind(reservation, lifetime, fdflags).handle();
   }
+  /** The root pipe `id` was attached for, if any. */
+  rootOf(id: string): number | undefined {
+    return this.controllers.get(id)?.root;
+  }
   /** Pipe `id`'s shared state while this broker serves it. */
   sharedHandle(id: string): PipeSharedHandle | undefined {
     const attached = this.controllers.get(id);

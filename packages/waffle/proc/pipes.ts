@@ -105,6 +105,11 @@ export interface PipeOptions extends BootstrapClaimed {
   sharedDirectoryWake?: boolean;
   /** Realm-local accounting hook. Never placed in cloneable endpoint handles. */
   allocateShared?: (length: number) => SharedArrayBuffer;
+  /**
+   * Only this realm maps the pipe, so no page serves it to the kernel: its ends hand the kernel
+   * no ring and release their own references on close.
+   */
+  realmLocal?: boolean;
   /** How an automatic relay yields one task after its own progress. Defaults to
    * setTimeout(0), which browsers clamp to 4 ms when nested; page relays pass a
    * message-channel yield so a pipeline is not paced at 4 ms per write. */
@@ -217,6 +222,8 @@ class PipeState {
   readonly checkActive?: () => void;
   readonly interrupted?: () => boolean;
   readonly sharedDirectoryWake: boolean;
+  /** `PipeOptions.realmLocal`. */
+  realmLocal = false;
   constructor(
     handle: Pick<
       PipeEndpointHandle,
@@ -861,13 +868,18 @@ export class PipeEndpoint implements Stream {
     fdflags: SharedArrayBuffer | ArrayBuffer,
   ) {
     this.notification = state.wake;
-    this.kernelEndpoint = {
+    const endpoint = {
       slotKind: SlotKind.PIPE,
       endpointId: 0,
       secondary: mode === PipeDirection.WRITE,
-      ring: { pipeId: state.id, pid, slot, incarnation },
-      holdRing: () => this.holdRing(),
     };
+    this.kernelEndpoint = state.realmLocal
+      ? endpoint
+      : {
+          ...endpoint,
+          ring: { pipeId: state.id, pid, slot, incarnation },
+          holdRing: () => this.holdRing(),
+        };
     this.lifetime = new Int32ArrayConstructor(lifetime);
     this.flags = new Int32ArrayConstructor(fdflags, 0, 1);
   }
@@ -1136,6 +1148,7 @@ export class PipeController {
         options.interrupted,
       );
     }
+    this.state.realmLocal = options.realmLocal === true;
     if (options.relay !== "manual") this.startRelay();
   }
   get closed(): boolean {

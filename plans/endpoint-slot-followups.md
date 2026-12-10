@@ -63,7 +63,9 @@ pipe, terminal or host stream fails `ENOTSUP`. What remains:
   (`WorkerExecutor.stdio`) and the default callback terminal without an output buffer stay
   `ENOTSUP`; the default launcher uses neither.
 - No launcher calls `installRelayedPipes` yet, since every process still runs one lane. The thread
-  launch calls it on each sibling lane's descriptor table.
+  launch calls it on each sibling lane's descriptor table, with the process directory's wake word
+  and the guest's own stop check and signal probe, so a relayed wait parks and interrupts as a
+  local one does.
 - A relayed end shares no fdflags with the holder, so `O_NONBLOCK` set in one lane does not apply
   in another.
 

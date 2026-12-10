@@ -5,7 +5,7 @@ import { checkGuestImage } from "./guest-admission.js";
 import { filesystemIdentity } from "./descriptor-transport.js";
 import { HeldLanes } from "./held-lanes.js";
 import { HeldLifetimes } from "./held-lifetimes.js";
-import { MappedDirectories } from "./mapped-directories.js";
+import { KernelMappedPipes, MappedDirectories } from "./mapped-directories.js";
 import { WorkerStartError } from "../../proc/start-diagnostic.ts";
 import { requireGroupPlan } from "../../link/issuance.js";
 import { rememberOriginalGraphicsGrant, retainGraphicsControls } from "./graphics-launch.js";
@@ -234,6 +234,7 @@ export class ProcessImages {
   }
 
   readonly #directories = new MappedDirectories();
+  readonly #kernelPipes = new KernelMappedPipes(this.#directories);
   readonly #lifetimes: HeldLifetimes;
 
   allocateLifetime(directory: SharedArrayBuffer, pid: number): SharedArrayBuffer {
@@ -242,6 +243,18 @@ export class ProcessImages {
 
   releaseLifetime(lifetime: SharedArrayBuffer): void {
     this.#lifetimes.releaseUnused(lifetime);
+  }
+
+  /** The fs kernel maps pipe `pipeId` of root `rootPid`, so it maps that root's directory too. */
+  kernelMappedPipe(pipeId: string, rootPid: number | undefined): void {
+    if (rootPid === undefined) return;
+    const root = this.owners.rootDirectories.transportFor(rootPid);
+    if (root) this.#kernelPipes.mapped(pipeId, workerProcessDirectoryId(root));
+  }
+
+  /** The fs kernel no longer maps pipe `pipeId`. */
+  kernelUnmappedPipe(pipeId: string): void {
+    this.#kernelPipes.unmapped(pipeId);
   }
 
   /**

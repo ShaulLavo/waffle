@@ -44,3 +44,32 @@ export class MappedDirectories {
     return !this.unproven.delete(directory);
   }
 }
+
+/**
+ * The pipes the fs kernel maps, as mappers of their roots' directories. A mapped pipe's shared
+ * state includes its root directory's wake word and the root's growable pipe registry, so a
+ * command root's refund, which waits for `MappedDirectories.unmapped`, waits for the kernel too.
+ */
+export class KernelMappedPipes {
+  private readonly pipes = new Map<
+    string,
+    { readonly directory: string; readonly token: object }
+  >();
+
+  constructor(private readonly directories: MappedDirectories) {}
+
+  mapped(pipeId: string, directory: string): void {
+    if (this.pipes.has(pipeId)) return;
+    const token = {};
+    this.pipes.set(pipeId, { directory, token });
+    this.directories.mapped(directory, token);
+  }
+
+  /** The kernel let go of the pipe, or its stop was proven. */
+  unmapped(pipeId: string): void {
+    const pipe = this.pipes.get(pipeId);
+    if (!pipe) return;
+    this.pipes.delete(pipeId);
+    this.directories.stopped(pipe.directory, pipe.token, true);
+  }
+}

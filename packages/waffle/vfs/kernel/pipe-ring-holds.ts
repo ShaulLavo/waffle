@@ -36,10 +36,13 @@ interface HeldRing {
   readonly direction: PipeDirection;
 }
 
-/** A ring the kernel told a closing lane to release: opaque outside these holds. */
+/** A ring the kernel told a closing lane to release. */
 export interface PipeRingRelease {
-  readonly description: HeldDescription;
-  readonly held: HeldRing;
+  /**
+   * The lane never learned of this release or never acted on it: the kernel releases the ring
+   * once the end is unpinned, unless the process exited, whose revocation releases it.
+   */
+  reclaim(): void;
 }
 
 interface Verdict {
@@ -57,6 +60,8 @@ interface Verdict {
 export class PipeRingHolds<D extends HeldDescription> {
   private readonly held = new Map<D, HeldRing>();
   private verdict: Verdict | undefined;
+  /** The process exited: its pipe ends' revocation releases every ring it held. */
+  private exited = false;
 
   /** `table` is the descriptor table whose slots these holds count. */
   constructor(
@@ -90,17 +95,12 @@ export class PipeRingHolds<D extends HeldDescription> {
     try {
       run();
     } catch (error) {
-      if (verdict.release) this.undelivered(verdict.release);
+      verdict.release?.reclaim();
       throw error;
     } finally {
       this.verdict = outer;
     }
     return verdict.release;
-  }
-
-  /** A release the caller never learned of: the kernel releases the ring instead. */
-  undelivered(release: PipeRingRelease): void {
-    this.retire(release.description, release.held);
   }
 
   /** One slot of `description` left the table. */
@@ -110,7 +110,7 @@ export class PipeRingHolds<D extends HeldDescription> {
     this.held.delete(description);
     const verdict = this.verdict;
     if (verdict?.held && !verdict.release && !description.pinned) {
-      verdict.release = { description, held: ring };
+      verdict.release = { reclaim: () => this.reclaim(description, ring) };
       this.hooks.ended(description.id);
       return;
     }
@@ -126,9 +126,14 @@ export class PipeRingHolds<D extends HeldDescription> {
 
   /** The process exited: its rings are revoked with it, so none is released here. */
   forget(): void {
+    this.exited = true;
     const descriptions = Array.from(this.held.keys());
     this.held.clear();
     for (const description of descriptions) this.hooks.ended(description.id);
+  }
+
+  private reclaim(description: HeldDescription, ring: HeldRing): void {
+    if (!this.exited) this.retire(description, ring);
   }
 
   private retire(description: HeldDescription, { ring, direction }: HeldRing): void {

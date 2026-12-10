@@ -27,6 +27,14 @@ export interface RelayReply {
   readonly replyBytes: number;
 }
 
+/** The page no longer serves a pipe whose ring reference the kernel must release. */
+class PipeRingFault extends Error {
+  constructor(pipeId: string) {
+    super(`Pipe ${pipeId} is not served to the kernel, so a ring reference it holds leaked`);
+    this.name = "PipeRingFault";
+  }
+}
+
 /** `ENDPOINT_IO` `POLL` packs the readable byte count above the readiness bits. */
 const NBYTES_SHIFT = 8n;
 
@@ -65,9 +73,12 @@ export class PipeRingRelay {
     return transfer(pipe.view(reservation(target)), op, request, count, reply);
   }
 
-  /** Release a retired end's ring reference once nothing pins the end. */
-  retire(retirement: PipeEndRetirement): void {
-    void this.release(retirement);
+  /**
+   * Release a retired end's ring reference once nothing pins the end. Rejects when the page no
+   * longer serves the pipe, so the reference could not be released.
+   */
+  retire(retirement: PipeEndRetirement): Promise<void> {
+    return this.release(retirement);
   }
 
   /** The kernel no longer holds description `descriptionId`'s ring. */
@@ -85,8 +96,9 @@ export class PipeRingRelay {
   private async release(retirement: PipeEndRetirement): Promise<void> {
     try {
       const pipe = await this.use(retirement.ring.pipeId, retirement.descriptionId);
+      if (!pipe) throw new PipeRingFault(retirement.ring.pipeId);
       await retirement.unpinned;
-      pipe?.release(reservation(retirement));
+      pipe.release(reservation(retirement));
     } finally {
       this.ended(retirement.descriptionId);
     }

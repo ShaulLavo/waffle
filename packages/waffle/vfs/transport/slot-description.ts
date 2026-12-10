@@ -489,13 +489,19 @@ export function closeSlots(
     const payload = encodeSlotCloses(slots, start, count);
     const reply = client.invokeSync(VfsOpcode.CLOSE_MANY, 0, BigInt(count), 0n, 0n, payload);
     if (errno === 0) errno = reply.errno;
-    if (released) reportReleases(slots, start, reply.payload, released);
+    // The verdicts are this lane's to act on only while the reply flag says the lane claimed them.
+    const claimed = (reply.replyFlags & ReplyFlagBit.RELEASE_HERE) !== 0;
+    if (released && claimed) reportReleases(slots, start, reply.payload, released);
   }
   if (errno !== 0) throw new VfsErrnoError(errno as ErrnoCode, "Slot close failed");
 }
 
 /** Encode `count` entries of `slots` from `start` as a `CLOSE_MANY` payload. */
-function encodeSlotCloses(slots: readonly SlotClose[], start: number, count: number): Uint8Array {
+export function encodeSlotCloses(
+  slots: readonly SlotClose[],
+  start: number,
+  count: number,
+): Uint8Array {
   const payload = new Uint8Array(count * CLOSE_ENTRY_BYTES);
   const view = new DataView(payload.buffer);
   for (let index = 0; index < count; index++) {

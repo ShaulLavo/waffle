@@ -742,8 +742,7 @@ export class DescriptorTable {
       );
     }
     const materialize = mapGet(this.#materializers, slot.slotKind);
-    const stream = materialize?.(slot, this.#control?.endpointRelay);
-    return describeResource(stream ?? unmappableEndpoint(slot.slotKind));
+    return describeResource(materialize?.(slot) ?? unmappableEndpoint(slot.slotKind));
   }
   #ownHandleOf(source: Descriptor): FileHandle | undefined {
     if (ownValue(source, "tableId") !== this.#tableId) return undefined;

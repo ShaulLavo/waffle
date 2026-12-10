@@ -85,7 +85,7 @@ import {
 import { consentToRelease, releaseTimeout, timeoutOption } from "../vfs/ownership/takeover.js";
 import { VfsOwnerLostError } from "../vfs/transport/lane-layout.js";
 import { createPageOpfsIo, type PageOpfsIo } from "../vfs/worker/opfs-io-host.js";
-import { VfsWorkerHostClient } from "../vfs/worker/host-client.js";
+import { VfsWorkerHostClient, type PipeRingServer } from "../vfs/worker/host-client.js";
 import {
   ReplySendError,
   type Entry,
@@ -307,6 +307,7 @@ export class SharedFilesystem {
    * proven; an unproven stop keeps this whole filesystem, and so them, reachable.
    */
   private readonly kernelPipes = new Map<string, PipeSharedHandle>();
+  private pipeRingServer: PipeRingServer | undefined;
   /**
    * Reserves each 68 KiB lane against the runtime's shared-memory ledger before it exists. The
    * reservation is held for as long as the page can reach the lane, so a retired lane that this
@@ -1596,7 +1597,8 @@ export class SharedFilesystem {
       if (charged.slotTable) charged.slotTable.pinned = undefined;
     }
     this.parks.releaseAll();
-    this.kernelPipes.clear();
+    // The stopped kernel maps nothing: each pipe it still mapped returns to its server.
+    for (const pipeId of Array.from(this.kernelPipes.keys())) this.kernelUnmapped(pipeId);
     unprovenKernelStops.delete(this);
     this.kernelExited();
     this.exitDeadline.settled();
@@ -1921,17 +1923,21 @@ export class SharedFilesystem {
    * ends they install, so a lane that cannot map a ring reaches it through the kernel and the
    * process's last close of an end releases it whichever lane closes it.
    */
-  servePipeRings(resolve: (pipeId: string) => PipeSharedHandle | undefined): Promise<void> {
+  servePipeRings(server: PipeRingServer): Promise<void> {
+    this.pipeRingServer = server;
     return this.host.servePipeRings({
       map: (pipeId) => {
-        const handle = this.kernelStopped ? undefined : resolve(pipeId);
+        const handle = this.kernelStopped ? undefined : server.map(pipeId);
         if (handle) this.kernelPipes.set(pipeId, handle);
         return handle;
       },
-      unmap: (pipeId) => {
-        this.kernelPipes.delete(pipeId);
-      },
+      unmap: (pipeId) => this.kernelUnmapped(pipeId),
+      fault: (error) => server.fault(error),
     });
+  }
+
+  private kernelUnmapped(pipeId: string): void {
+    if (this.kernelPipes.delete(pipeId)) this.pipeRingServer?.unmap(pipeId);
   }
 
   /** Pipes the kernel maps now. */

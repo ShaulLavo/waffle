@@ -89,6 +89,8 @@ import {
 import type { LaneSupervisor } from "./supervisor.js";
 import { NodeKinds } from "../../core/node-kinds.js";
 import { OfdResourceKind } from "../kernel/ofd.js";
+import type { PipeRingRelease } from "../kernel/pipe-ring-holds.js";
+import { ReleaseHandover } from "./release-handover.js";
 
 export interface KernelDispatcherOptions {
   readonly maxFusedReadBytes?: number;
@@ -142,6 +144,7 @@ export class VfsKernelDispatcher {
   private readonly pendingAttach = new Map<number, AttachedLaneState>();
   /** Settling barrier for retired in-flight tasks per lane id; joined by re-attach and detach. */
   private readonly retiring = new Map<number, Promise<void>>();
+  private readonly handover = new ReleaseHandover();
   /** Requests still running on lanes a process exit retired, by pid; each leaves as it settles. */
   private readonly exitingTasks = new Map<number, Set<Promise<void>>>();
   /** Pin-word registrations kept alive across logical revocation until stop/quiescence/exit (I1). */
@@ -709,6 +712,7 @@ export class VfsKernelDispatcher {
     }
     if (state.port) state.port.onmessage = null;
     if (wakeGuest) {
+      this.handover.reclaim(state.view.laneId, ctrl);
       Atomics.store(ctrl, WORD_NAMESPACE_EPOCH, NAMESPACE_EPOCH_DISABLED);
       Atomics.store(ctrl, WORD_OWNER_EPOCH, OWNER_EPOCH_NONE);
       Atomics.store(ctrl, WORD_ERRNO, ERRNO_OWNER_LOST);
@@ -835,6 +839,8 @@ export class VfsKernelDispatcher {
       LaneState.IN_PROGRESS,
     );
     if (claimed !== LaneState.REQUEST_READY) return;
+    // The lane releases what its last reply handed it before it publishes another request.
+    this.handover.collected(state.view.laneId);
     state.active = true;
     const task = this.runRequest(state);
     state.activeTask = task;
@@ -940,6 +946,8 @@ export class VfsKernelDispatcher {
           () => this.canAdmit(state),
           (res, len, replyFlags, replyEpoch) =>
             this.finishOk(state, res, len, replyFlags, replyEpoch),
+          (res, len, releases, replyFlags) =>
+            this.finishReleasing(state, res, len, releases, replyFlags),
           (errno, replyFlags, replyEpoch) => this.finishError(state, errno, replyFlags, replyEpoch),
           () => this.supervisor.currentNamespaceEpoch,
           () => this.supervisor.bumpNamespaceEpoch(),
@@ -1010,7 +1018,11 @@ export class VfsKernelDispatcher {
     const release = proc.fds.releasing((req.flags & CloseFlag.HELD) !== 0, () =>
       proc.fds.close(fd, expectedIncarnation),
     );
-    this.finishOk(state, 0n, 0, release ? ReplyFlagBit.RELEASE_HERE : 0);
+    if (!release) {
+      this.finishOk(state, 0n, 0);
+      return;
+    }
+    this.finishReleasing(state, 0n, 0, [release], ReplyFlagBit.RELEASE_HERE);
   }
 
   private async handleEndpointIo(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {
@@ -1567,8 +1579,8 @@ export class VfsKernelDispatcher {
     frameLen: number,
     replyFlags = 0,
     replyEpoch = 0,
-  ): void {
-    if (!this.canAdmit(state)) return;
+  ): boolean {
+    if (!this.canAdmit(state)) return false;
     const ctrl = state.view.ctrl;
     const inc = state.activeIncarnation;
     // Clear cancelController BEFORE publishing DONE so a late signal cannot cancel the next request.
@@ -1583,6 +1595,22 @@ export class VfsKernelDispatcher {
     Atomics.store(ctrl, WORD_ERRNO, ERRNO_NONE);
     Atomics.store(ctrl, WORD_STATE, LaneState.DONE);
     wakeLaneWaiters(ctrl, state.park, state.port);
+    return true;
+  }
+
+  /** A reply that hands `releases` to the lane; one it can no longer receive leaves them here. */
+  private finishReleasing(
+    state: AttachedLaneState,
+    resultVal: bigint,
+    frameLen: number,
+    releases: readonly PipeRingRelease[],
+    replyFlags = 0,
+  ): void {
+    // Recorded before the reply publishes, so a retire that follows finds it.
+    this.handover.handOver(state.view.laneId, releases, replyFlags);
+    if (!this.finishOk(state, resultVal, frameLen, replyFlags)) {
+      this.handover.undelivered(state.view.laneId);
+    }
   }
 
   private finishError(

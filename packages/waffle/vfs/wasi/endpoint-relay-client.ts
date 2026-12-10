@@ -1,5 +1,5 @@
 import type { Readiness } from "../../core/descriptors.js";
-import type { EndpointRelay } from "../../core/filesystem.js";
+import type { EndpointRelay, RelaySlot } from "../../core/relayed-pipe.js";
 import type { VfsGuestClient } from "../transport/guest-client.js";
 import {
   EndpointIoOp,
@@ -42,26 +42,36 @@ function gather(chunks: readonly Uint8Array[]): Uint8Array {
   return bytes;
 }
 
-/** The kernel's endpoint relay over `client`'s lane, one `ENDPOINT_IO` per transfer. */
+/**
+ * The kernel's endpoint relay over `client`'s lane, one `ENDPOINT_IO` per transfer. Only a lane
+ * that installs relayed pipes (`installRelayedPipes`) loads it.
+ */
 export function endpointRelayClient(client: VfsGuestClient): EndpointRelay {
-  const invoke = (op: EndpointIoOp, descId: number, count: number, payload?: Uint8Array) =>
-    client.invokeSync(VfsOpcode.ENDPOINT_IO, op, BigInt(descId), BigInt(count), 0n, payload);
+  const invoke = (op: EndpointIoOp, slot: RelaySlot, count: number, payload?: Uint8Array) =>
+    client.invokeSync(
+      VfsOpcode.ENDPOINT_IO,
+      op,
+      BigInt(slot.fd),
+      BigInt(count),
+      BigInt(slot.incarnation),
+      payload,
+    );
   return {
-    tryRead(descId, chunks) {
+    tryRead(slot, chunks) {
       const count = Math.min(totalLength(chunks), LANE_PAYLOAD_BYTES);
-      const reply = invoke(EndpointIoOp.READ, descId, count);
+      const reply = invoke(EndpointIoOp.READ, slot, count);
       if (reply.errno !== 0) return -posixToWasiErrno(reply.errno);
       const result = Number(BigInt.asIntN(64, reply.res));
       if (result > 0) scatter(reply.payload.subarray(0, result), chunks);
       return result;
     },
-    tryWrite(descId, chunks) {
-      const reply = invoke(EndpointIoOp.WRITE, descId, 0, gather(chunks));
+    tryWrite(slot, chunks) {
+      const reply = invoke(EndpointIoOp.WRITE, slot, 0, gather(chunks));
       if (reply.errno !== 0) return -posixToWasiErrno(reply.errno);
       return Number(BigInt.asIntN(64, reply.res));
     },
-    readiness(descId): Readiness {
-      const reply = invoke(EndpointIoOp.POLL, descId, 0);
+    readiness(slot): Readiness {
+      const reply = invoke(EndpointIoOp.POLL, slot, 0);
       if (reply.errno !== 0) {
         return {
           readable: false,

@@ -763,6 +763,12 @@ interface HostPipeRingReleasedNotification {
   readonly pipeId: string;
 }
 
+/** The kernel could not release a pipe ring reference it holds; the page reports it. */
+interface HostPipeRingFaultNotification {
+  readonly type: "pipe-ring-fault";
+  readonly message: string;
+}
+
 /** Watch notification for a lane parked on `directory.wake` with `WORD_WATCH_KICK_ARMED`. */
 interface HostWatchWakeNotification {
   readonly type: "watch-wake";
@@ -780,6 +786,7 @@ export type KernelWorkerNotification =
   | HostLastRefDropNotification
   | HostPipeRingRequestNotification
   | HostPipeRingReleasedNotification
+  | HostPipeRingFaultNotification
   | HostWatchWakeNotification;
 
 /** Posts one notification to the page, moving `transfer` with it. */

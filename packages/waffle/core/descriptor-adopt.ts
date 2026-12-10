@@ -1,17 +1,11 @@
 import { ENOTSUP } from "./control/errno.js";
 import { reflectApply } from "../proc/intrinsics/core.ts";
-import type { AdoptedSlot, EndpointRelay } from "./filesystem.js";
+import type { AdoptedSlot } from "./filesystem.js";
 import { SlotKind } from "./slot-kind.js";
 import type { Stream } from "./descriptors.js";
 
-/**
- * Builds the stream for an adopted slot of one kind, or `undefined` when it cannot here. `relay`
- * serves the slot's transfers when its endpoint lives in another realm and the kernel relays it.
- */
-export type SlotMaterializer = (
-  slot: AdoptedSlot,
-  relay: EndpointRelay | undefined,
-) => Stream | undefined;
+/** Builds the stream for an adopted slot of one kind, or `undefined` when it cannot here. */
+export type SlotMaterializer = (slot: AdoptedSlot) => Stream | undefined;
 
 const UNMAPPABLE_STREAM_KIND = {
   [SlotKind.PIPE]: "pipe",
@@ -46,6 +40,14 @@ export function unmappableEndpoint(slotKind: number): Stream {
     tryWrite: refuse,
     readiness: () => ({ readable: false, writable: false, hangup: false, error: ENOTSUP }),
   };
+  return markUnmappableEndpoint(stream);
+}
+
+/**
+ * Record `stream` as an endpoint this realm cannot map, though it may reach it some other way (the
+ * kernel's relay): an exec or spawn that would carry it fails `ENOTSUP`.
+ */
+export function markUnmappableEndpoint<T extends Stream>(stream: T): T {
   reflectApply(weakMapSet, unmappableStreams, [stream, true]);
   return stream;
 }

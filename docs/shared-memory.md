@@ -61,7 +61,7 @@ Guest-memory charges return only after successful physical Worker termination an
 
 Each bounded Worker claims bytes from its own control quota before constructing a control or pipe buffer. A successful physical stop returns unused quota only. Consumed bytes stay as page-lifetime debt, because transferred endpoints can outlive their creator.
 
-The filesystem kernel maps a pipe's existing buffers, and allocates none, only while it relays an end of the pipe to a lane in another Worker or releases a lane's reference to one. The page keeps those buffers reachable, so their charges stay, until the kernel reports it unmapped the pipe or its exit is proven; an unproven kernel exit keeps them charged.
+The filesystem kernel maps a pipe's existing buffers, and allocates none, only while it relays an end of the pipe to a lane in another Worker or releases a lane's reference to one. Those buffers include the pipe's root directory wake word and the root's growable pipe registry, so the kernel counts as one more mapper of that root's process directory: a command root's directory and registry are refunded only once the kernel also reports it unmapped the root's pipes, or its exit is proven. An unproven kernel exit keeps them charged.
 
 ## External roots
 

@@ -47,7 +47,7 @@ describe("pipe ring holds", () => {
   test("a holding lane's last close releases the ring on that lane", () => {
     const { holds, hooks, description } = holding(1n);
     const release = holds.releasing(true, () => close(holds, description));
-    expect(release?.description).toBe(description);
+    expect(release).toBeDefined();
     expect(hooks.retired).toEqual([]);
     expect(hooks.ended).toEqual([1n]);
   });
@@ -77,11 +77,19 @@ describe("pipe ring holds", () => {
     expect(hooks.retired[0]?.ring.pipeId).toBe("pipe");
   });
 
-  test("an undelivered release is handed back to the kernel", () => {
+  test("a release the lane never collected is reclaimed by the kernel", () => {
     const { holds, hooks, description } = holding(5n);
     const release = holds.releasing(true, () => close(holds, description));
     expect(release).toBeDefined();
-    holds.undelivered(release!);
+    release!.reclaim();
     expect(hooks.retired.map((r) => r.descriptionId)).toEqual([5n]);
+  });
+
+  test("a reclaim after the process exited leaves the ring to its revocation", () => {
+    const { holds, hooks, description } = holding(6n);
+    const release = holds.releasing(true, () => close(holds, description));
+    holds.forget();
+    release!.reclaim();
+    expect(hooks.retired).toEqual([]);
   });
 });

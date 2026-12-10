@@ -30,7 +30,6 @@ import {
   reserveSlot,
   unpackGenerationStep,
 } from "../transport/slot-description.js";
-import { endpointRelayClient } from "./endpoint-relay-client.js";
 import { posixToWasiErrno } from "./errno-map.js";
 
 /** Node kind of an endpoint slot's handle; its stream serves I/O and stat, never this adapter. */
@@ -186,7 +185,6 @@ export function createVfsDescriptorControl(
       description,
     );
   return {
-    endpointRelay: endpointRelayClient(client),
     inspectHandle: (handle) => {
       const info = host.inspectOpenHandle(handle);
       return info ? bindingFor(handle, info.fd, info.slotIncarnation, info.description) : undefined;

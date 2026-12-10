@@ -1038,27 +1038,20 @@ export class ProcessFdTable {
     return this.rings.releasing(held, run);
   }
 
-  /** A release whose reply failed before the lane learned of it: the kernel releases it. */
-  releaseUndelivered(release: PipeRingRelease): void {
-    this.rings?.undelivered(release);
-  }
-
   /**
-   * The ring of the pipe end with slot description id `descId` that a slot of this table binds
-   * with `access` (`SlotAccess` bits), and its OFD; `undefined` when no slot binds it so or this
-   * table does not hold its ring.
+   * The held ring of the pipe end slot `fd` binds at `incarnation`, and its OFD, once the slot's
+   * exact grant holds WASI `right`: `EBADF` when the slot is gone or replaced, `ENOTCAPABLE` when
+   * its grant lacks the right, `undefined` when this table does not hold the end's ring.
    */
   heldRing(
-    descId: number,
-    access: number,
+    fd: number,
+    incarnation: number,
+    right: bigint,
   ): { readonly ofd: CanonicalOfd; readonly ring: PipeRing } | undefined {
-    for (const entry of this.entries.values()) {
-      if (entry.ofd.slotDescId !== descId) continue;
-      const ring = this.rings?.ring(entry.ofd);
-      if (ring === undefined) return undefined;
-      if ((rightsToSlotAccess(entry.rights) & access) === access) return { ofd: entry.ofd, ring };
-    }
-    return undefined;
+    this.requireWasiRight(fd, incarnation, right);
+    const ofd = this.require(fd).ofd;
+    const ring = this.rings?.ring(ofd);
+    return ring === undefined ? undefined : { ofd, ring };
   }
 
   /** Refuse a target fd outside the table, or one held reserved, before anything is built. */

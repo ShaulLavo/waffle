@@ -30,7 +30,9 @@ export class KernelPipeRings implements PipeRingHooks {
   }
 
   retire(retirement: PipeEndRetirement): void {
-    void this.server().then((relay) => relay.retire(retirement));
+    this.server()
+      .then((relay) => relay.retire(retirement))
+      .catch((error: unknown) => this.fault(error));
   }
 
   ended(descriptionId: bigint): void {
@@ -44,6 +46,12 @@ export class KernelPipeRings implements PipeRingHooks {
       return this.loaded;
     });
     return this.relay;
+  }
+
+  /** A release that cannot happen leaks a ring reference: the page reports it. */
+  private fault(error: unknown): void {
+    const message = error instanceof Error ? error.message : String(error);
+    this.emit()?.({ type: "pipe-ring-fault", message });
   }
 
   private source(): PipeRingSource {

@@ -310,6 +310,11 @@ export class VfsWorkerHostClient {
       if (server) isolate(() => server.unmap(data.pipeId));
       return;
     }
+    if (data.type === "pipe-ring-fault") {
+      const server = this.pipeRingServer;
+      if (server) isolate(() => server.fault(new Error(data.message)));
+      return;
+    }
     if (data.type === "watch-wake") {
       for (const listener of Array.from(this.watchWakeListeners)) {
         isolate(() => listener(data.laneId));
@@ -435,7 +440,10 @@ export class VfsWorkerHostClient {
     return watch.exited.promise;
   }
 
-  /** A request that arrives once parked waits ended declines without calling the handler. */
+  /**
+   * Answer the kernel's map of pipe `pipeId`. A pipe the page cannot map answers `undefined`, and a
+   * release that needed it comes back as a `pipe-ring-fault`.
+   */
   private answerPipeRing(pipeId: string, reply: MessagePort): void {
     let handle: PipeSharedHandle | undefined;
     const server = this.pipeRingServer;
@@ -453,6 +461,7 @@ export class VfsWorkerHostClient {
     return this.send({ type: KernelRequestType.SERVE_PIPE_RINGS }) as Promise<void>;
   }
 
+  /** A request that arrives once parked waits ended declines without calling the handler. */
   private answerRelease(workspace: string, expiresAt: number, reply: MessagePort): void {
     const ended = new AbortController();
     if (this.parkedWaitsEnded) ended.abort();
@@ -1491,15 +1500,17 @@ function disposedError(): VfsErrnoError {
   return new VfsErrnoError(Errno.EBADF, "VFS Kernel Worker is disposed");
 }
 
-/** Run a page callback whose throw must not interrupt the caller's cleanup. */
 /** What the page serves the kernel for the pipe rings it holds. */
 export interface PipeRingServer {
   /** Pipe `pipeId`'s shared state, held for the kernel until `unmap`; `undefined` if not served. */
   map(pipeId: string): PipeSharedHandle | undefined;
   /** The kernel no longer maps pipe `pipeId`. */
   unmap(pipeId: string): void;
+  /** The kernel could not release a ring reference it held, so the reference leaked. */
+  fault(error: Error): void;
 }
 
+/** Run a page callback whose throw must not interrupt the caller's cleanup. */
 function isolate(callback: () => void): void {
   try {
     callback();
