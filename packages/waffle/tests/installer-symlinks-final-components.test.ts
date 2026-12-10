@@ -210,7 +210,8 @@ test.each([
   { suffix: "", follow: false, oflags: 5, errno: 20 },
   { suffix: "", follow: true, oflags: 5, errno: 20 },
   { suffix: "///", follow: false, oflags: 8, errno: 54 },
-  { suffix: "/", follow: false, oflags: 5, errno: 54 },
+  // O_CREAT with a trailing slash is EISDIR before the last component is looked up, as on Linux.
+  { suffix: "/", follow: false, oflags: 5, errno: 31 },
 ])("D2 actual-final real alias link policy %j", ({ suffix, follow, oflags, errno }) => {
   const f = aliasFixture();
   const source = fileResource(f, f.fd),
@@ -278,7 +279,7 @@ test("D2 no-follow slash follows a real final link to a virtual directory alias,
   expectDirectory(f, openedFd, (original!.resource as { handle: number }).handle);
 });
 
-test.each([0, 1, 2])(
+test.each([0, 2])(
   "ordinary explicit-follow final directory-link slash opens without namespace effects, oflags=%i",
   (oflags) => {
     const f = wasiFixture(),
@@ -307,8 +308,10 @@ test.each([
 });
 
 test.each([
-  { path: "link/", follow: false, oflags: 5, errno: 54 },
-  { path: "link/", follow: true, oflags: 5, errno: 54 },
+  // O_CREAT with a trailing slash is EISDIR whatever the link names, and creates nothing.
+  { path: "link/", follow: false, oflags: 5, errno: 31 },
+  { path: "link/", follow: true, oflags: 5, errno: 31 },
+  { path: "link///", follow: true, oflags: 1, errno: 31 },
   { path: "link", follow: false, oflags: 0, errno: 32 },
   { path: "link", follow: false, oflags: 8, errno: 32 },
   { path: "link", follow: false, oflags: 5, errno: 20 },

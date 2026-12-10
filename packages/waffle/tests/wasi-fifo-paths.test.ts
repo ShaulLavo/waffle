@@ -1,5 +1,13 @@
 import { afterEach, expect, test } from "bun:test";
-import { EEXIST, EINVAL, ENOENT, ENOTDIR, ENOTSUP, SUCCESS } from "../core/control/errno.js";
+import {
+  EEXIST,
+  EINVAL,
+  EISDIR,
+  ENOENT,
+  ENOTDIR,
+  ENOTSUP,
+  SUCCESS,
+} from "../core/control/errno.js";
 import { NodeKinds } from "../core/node-kinds.js";
 import { RIGHT_FD_READ, RIGHT_FD_WRITE } from "../core/rights.js";
 import { Wasi } from "../core/wasi.js";
@@ -12,7 +20,7 @@ import { TestVfs } from "./vfs-test-fs.js";
 
 // Preview 1 calls on FIFOs and on names a create call makes. A call that creates its final
 // component reports an existing entry as EEXIST even behind a trailing slash, while a plain lookup
-// of the same name keeps ENOTDIR. Every open of a FIFO fails ENOTSUP after the errors Linux reports
+// of the same name keeps ENOTDIR, and an O_CREAT open of it is EISDIR. Every open of a FIFO fails ENOTSUP after the errors Linux reports
 // first, and truncating one fails EINVAL without opening it. Expected values come from Linux 7.2.
 const ROOT = 3;
 const PATH = 128;
@@ -108,7 +116,25 @@ test("a trailing slash keeps ENOTDIR for lookups and ENOENT for a missing name",
   expect(g.mkdir("file/sub/")).toBe(ENOTDIR);
   expect(g.mkdir("file/sub")).toBe(ENOTDIR);
   expect(g.mkfifo("new/")).toBe(ENOENT);
+  expect(g.symlink("new/")).toBe(ENOENT);
+  expect(g.link("new/")).toBe(ENOENT);
+  expect(g.stat("new")).toBe(ENOENT);
   expect(g.mkdir("new/")).toBe(SUCCESS);
+});
+
+test("an O_CREAT open of a name ending in a slash is EISDIR and creates nothing", () => {
+  const g = guest();
+  expect(g.mkfifo("fifo")).toBe(SUCCESS);
+  const names = ["file/", "dir/", "fifo/", "dangling/", "loop/", "deep/", "new/", "file//"];
+  for (const name of names) {
+    expect([name, g.open(name, O_CREAT)]).toEqual([name, EISDIR]);
+    expect([name, g.open(name, O_CREAT | O_EXCL)]).toEqual([name, EISDIR]);
+  }
+  // A parent error comes first: the slash only decides the last component.
+  expect(g.open("file/x/", O_CREAT)).toBe(ENOTDIR);
+  expect(g.open("missing/x/", O_CREAT)).toBe(ENOENT);
+  expect(g.stat("new")).toBe(ENOENT);
+  expect(g.stat("missing")).toBe(ENOENT);
 });
 
 test("every open of a FIFO fails without changing it", () => {

@@ -683,6 +683,59 @@ function openCooperativePath(
   }
 }
 
+/**
+ * Open a virtual entry the lookup named: a terminal device, a synthetic file, `/dev/null` or a
+ * descriptor alias such as `/dev/fd/N`.
+ */
+function openVirtualAlias(
+  state: WasiState,
+  handle: FileHandle,
+  name: string,
+  follow: boolean,
+  alias: Exclude<DescriptorPath, { resolved: ResolvedPath }>,
+  oflags: number,
+  grant: WasiGrantRequest,
+  fdflags: number,
+  fdOut: number,
+  noctty: boolean,
+): number {
+  const { base: rightsBase, inheriting: rightsInheriting } = grant;
+  if ("ttyDevice" in alias) {
+    return openTtyDevice(
+      state,
+      handle,
+      name,
+      follow,
+      alias.ttyDevice,
+      oflags,
+      fdflags,
+      rightsBase,
+      fdOut,
+      false,
+      noctty,
+    );
+  }
+  if ("syntheticFile" in alias) {
+    if (fdOut + 4 > state.memory.bytes().length) return EFAULT;
+    return openSyntheticFile(
+      state,
+      alias.syntheticFile,
+      fdflags,
+      rightsBase,
+      rightsInheriting,
+      oflags,
+      fdOut,
+    );
+  }
+  if ("device" in alias) {
+    if (fdOut + 4 > state.memory.bytes().length) return EFAULT;
+    return openDevice(state, fdflags, rightsBase, rightsInheriting, oflags, fdOut);
+  }
+  if (!state.descriptors.get(alias.source)) return ENOENT;
+  if (fdOut + 4 > state.memory.bytes().length) return EFAULT;
+  return reopenFd(state, alias.source, oflags, fdflags, rightsBase, rightsInheriting, fdOut, true);
+}
+
 function openResolvedPath(
   state: WasiState,
   handle: FileHandle,
@@ -696,56 +749,30 @@ function openResolvedPath(
   mode?: number,
   noctty = false,
 ): number {
+  if (oflags & O_CREAT && !(oflags & O_DIRECTORY) && name.endsWith("/")) {
+    return slashedCreateOpen(state, handle, name);
+  }
   if (typeof alias === "number") return alias;
-  const { base: rightsBase, inheriting: rightsInheriting } = grant;
+  const rightsBase = grant.base;
   if (alias !== undefined && !("resolved" in alias)) {
-    if ("ttyDevice" in alias) {
-      return openTtyDevice(
-        state,
-        handle,
-        name,
-        follow,
-        alias.ttyDevice,
-        oflags,
-        fdflags,
-        rightsBase,
-        fdOut,
-        false,
-        noctty,
-      );
-    }
-    if ("syntheticFile" in alias) {
-      if (fdOut + 4 > state.memory.bytes().length) return EFAULT;
-      return openSyntheticFile(
-        state,
-        alias.syntheticFile,
-        fdflags,
-        rightsBase,
-        rightsInheriting,
-        oflags,
-        fdOut,
-      );
-    }
-    if ("device" in alias) {
-      if (fdOut + 4 > state.memory.bytes().length) return EFAULT;
-      return openDevice(state, fdflags, rightsBase, rightsInheriting, oflags, fdOut);
-    }
-    if (!state.descriptors.get(alias.source)) return ENOENT;
-    if (fdOut + 4 > state.memory.bytes().length) return EFAULT;
-    return reopenFd(
+    return openVirtualAlias(
       state,
-      alias.source,
+      handle,
+      name,
+      follow,
+      alias,
       oflags,
+      grant,
       fdflags,
-      rightsBase,
-      rightsInheriting,
       fdOut,
-      true,
+      noctty,
     );
   }
   const path =
     alias?.resolved ?? resolvePath(state.opts.fs, handle, name, follow, wasiRooted(state));
   if (typeof path === "number") return path;
+  // An embedder's resolution may report the slash for a name that does not spell one.
+  if (oflags & O_CREAT && !(oflags & O_DIRECTORY) && path.trailingSlash) return EISDIR;
   const node = path.node;
   if (node !== undefined && oflags & O_CREAT && oflags & O_EXCL)
     return path.trailingSlash ? ENOTDIR : EEXIST;
@@ -790,6 +817,18 @@ function openResolvedPath(
     ),
     fdOut,
   );
+}
+
+/**
+ * An `O_CREAT` open of a name ending in '/'. As Linux's `open_last_lookups`, it fails EISDIR once
+ * the parents resolve, whatever the last component is, without creating or following anything;
+ * an error naming a parent stays.
+ */
+function slashedCreateOpen(state: WasiState, handle: FileHandle, name: string): number {
+  const bare = withoutTrailingSlashes(name);
+  if (!bare) return EISDIR;
+  const parents = resolvePath(state.opts.fs, handle, bare, false, wasiRooted(state));
+  return typeof parents === "number" ? parents : EISDIR;
 }
 
 /** The error for opening what the lookup found (or did not find), if the open cannot proceed. */

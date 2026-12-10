@@ -436,9 +436,10 @@ async function handleLinkAt(
   req: Phase2OpRequest,
 ): Promise<void> {
   await withParentPair(host, context, req, async (from, to) => {
-    if (from.trailingSlash || to.trailingSlash) {
+    if (from.trailingSlash) {
       throw new VfsErrnoError(Errno.ENOTDIR, "Link path cannot end with slash");
     }
+    if (to.trailingSlash) await refuseSlashedNewName(to);
     await to.parentRoot.linkFrom(from.parentRoot, from.leaf, to.leaf);
   });
   host.finishOk(0n, 0);
@@ -451,12 +452,19 @@ async function handleSymlinkAt(
 ): Promise<void> {
   const [target, linkPath] = decodeTwoPaths(req.payload);
   await withParentAt(host, context, req, linkPath, async (parent) => {
-    if (parent.trailingSlash) {
-      throw new VfsErrnoError(Errno.ENOTDIR, "Symlink path cannot end with slash");
-    }
+    if (parent.trailingSlash) await refuseSlashedNewName(parent);
     await parent.parentRoot.symlink(target, parent.leaf);
   });
   host.finishOk(0n, 0);
+}
+
+/**
+ * A symlink or hard link's new name ending in '/', as Linux's `filename_create` answers it: an
+ * existing entry, followed or not, is EEXIST and a missing one ENOENT.
+ */
+async function refuseSlashedNewName(parent: ParentAt): Promise<never> {
+  await parent.parentRoot.stat(parent.leaf, { follow: false });
+  throw new VfsErrnoError(Errno.EEXIST, "File exists");
 }
 
 async function handleReadlinkAt(
