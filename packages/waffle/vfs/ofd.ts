@@ -565,11 +565,21 @@ async function readFromOfd(
   into: Uint8Array,
   offset: bigint,
 ): Promise<number> {
+  const rendered = renderFor(shared, caller, offset);
+  if (!rendered) return shared.mount.driver.readRange(caller, shared.inode, offset, into);
+  return copyBytesFrom(await rendered, offset, into);
+}
+
+/** The render a read at `offset` serves, or undefined when the driver generates no files. */
+function renderFor(
+  shared: SharedOfdState,
+  caller: CallerContext,
+  offset: bigint,
+): Promise<Uint8Array> | undefined {
   const driver = shared.mount.driver;
   const renderFile = driver.renderFile;
-  if (!renderFile) return driver.readRange(caller, shared.inode, offset, into);
-  const render = () => renderFile.call(driver, caller, shared.inode);
-  return copyBytesFrom(await renderedCopy(shared, offset, render), offset, into);
+  if (!renderFile) return undefined;
+  return renderedCopy(shared, offset, () => renderFile.call(driver, caller, shared.inode));
 }
 
 /**
@@ -660,6 +670,7 @@ async function streamFromOfdLoop(
 ): Promise<number> {
   const available = computeAvailableBytes(rev, startOffset, maxBytes);
   if (available === 0) return 0;
+  const readChunk = await framedChunkReader(shared, caller, rev, startOffset);
   const scratch = new Uint8Array(Math.min(chunkSize, available));
   let totalSent = 0;
   let curOffset = startOffset;
@@ -670,9 +681,7 @@ async function streamFromOfdLoop(
     }
     const want = Math.min(available - totalSent, scratch.byteLength);
     const slice = scratch.subarray(0, want);
-    const n = rev
-      ? await readFromRevision(shared.mount.driver, rev, slice, curOffset)
-      : await readFromOfd(shared, caller, slice, curOffset);
+    const n = await readChunk(slice, curOffset);
     if (n === 0) break;
     const isFinal = totalSent + n >= available || n < want;
     const keepGoing = await onChunk(slice.subarray(0, n), isFinal);
@@ -683,6 +692,25 @@ async function streamFromOfdLoop(
     if (isFinal) break;
   }
   return totalSent;
+}
+
+/**
+ * How one framed read fills its chunks. It is chosen once, so every chunk comes from the same
+ * revision or the same render, even if a concurrent `pread` at 0 renders the file again.
+ */
+async function framedChunkReader(
+  shared: SharedOfdState,
+  caller: CallerContext,
+  rev: ContentRoot | undefined,
+  startOffset: bigint,
+): Promise<(into: Uint8Array, offset: bigint) => Promise<number> | number> {
+  if (rev) return (into, offset) => readFromRevision(shared.mount.driver, rev, into, offset);
+  const rendered = renderFor(shared, caller, startOffset);
+  if (!rendered) {
+    return (into, offset) => shared.mount.driver.readRange(caller, shared.inode, offset, into);
+  }
+  const bytes = await rendered;
+  return (into, offset) => copyBytesFrom(bytes, offset, into);
 }
 
 async function streamWriteToOfd(

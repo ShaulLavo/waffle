@@ -253,6 +253,25 @@ test("a framed read serves the same render one chunk at a time", async () => {
   expect(decoder.decode(new Uint8Array(chunks.flatMap((chunk) => Array.from(chunk))))).toBe(before);
 });
 
+test("a pread at 0 during a framed read renders again without splicing the framed read", async () => {
+  const k = await kernel();
+  const before = await k.text(`/proc/${CHILD}/status`);
+  const file = await k.open(`/proc/${CHILD}/status`);
+  cleanup.push(() => file.close());
+  const chunks: Uint8Array[] = [];
+  let reread = "";
+  await file.readFramed(4096, 1, async (chunk) => {
+    chunks.push(chunk.slice());
+    if (chunks.length !== 3) return true;
+    k.rows.bindContext(k.child, SECOND);
+    const into = new Uint8Array(4096);
+    reread = decoder.decode(into.subarray(0, await file.read(into, { offset: 0n })));
+    return true;
+  });
+  expect(decoder.decode(new Uint8Array(chunks.flatMap((chunk) => Array.from(chunk))))).toBe(before);
+  expect(reread).toContain("Name:\tsecond\n");
+});
+
 test("a duplicated and a forked descriptor continue the same render", async () => {
   const k = await kernel();
   const before = await k.text(`/proc/${CHILD}/status`);
@@ -275,6 +294,37 @@ test("a duplicated and a forked descriptor continue the same render", async () =
   if (child.kind !== OfdResourceKind.VFS) throw new Error("expected a file description");
   const rest = await readByteAtATime(child.file);
   expect(decoder.decode(head) + decoder.decode(middle) + rest).toBe(before);
+});
+
+test("the render outlives a closed duplicate: the other descriptor finishes it", async () => {
+  const k = await kernel();
+  const before = await k.text(`/proc/${CHILD}/status`);
+  const file = await k.open(`/proc/${CHILD}/status`);
+  const dup = await file.duplicate();
+  cleanup.push(() => dup.close());
+  const head = new Uint8Array(4);
+  expect(await file.read(head)).toBe(4);
+  await file.close();
+  k.rows.bindContext(k.child, SECOND);
+  k.rows.setRunState(k.child, RunState.STOPPED);
+  expect(decoder.decode(head) + (await readByteAtATime(dup))).toBe(before);
+});
+
+test("the render outlives a forked child that exits: the parent finishes it", async () => {
+  const k = await kernel();
+  const before = await k.text(`/proc/${CHILD}/status`);
+  const file = await k.open(`/proc/${CHILD}/status`);
+  const ofd = new CanonicalOfd({ kind: OfdResourceKind.VFS, file });
+  const fd = k.table.getProcess(ROOT)!.fds.install(ofd);
+  const forked = await k.table.forkProcess(ROOT, 50, 50);
+  const child = forked.fds.get(fd)!.ofd.resource;
+  if (child.kind !== OfdResourceKind.VFS) throw new Error("expected a file description");
+  const head = new Uint8Array(4);
+  expect(await child.file.read(head)).toBe(4);
+  await k.table.exitProcess(50);
+  k.rows.bindContext(k.child, SECOND);
+  k.rows.setRunState(k.child, RunState.STOPPED);
+  expect(decoder.decode(head) + (await readByteAtATime(file))).toBe(before);
 });
 
 test("a seek to 0 or a ranged read at 0 renders again; other ranged reads serve the copy", async () => {
