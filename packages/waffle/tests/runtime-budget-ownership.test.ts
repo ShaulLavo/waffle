@@ -953,7 +953,7 @@ test("a filesystem lane collected before its kernel exit resolves still returns 
 const handOuts = {
   // runtime.run reaches the process layer only through the private command-owner channel.
   none: { runtime: "", setup: "", install: "", program: "" },
-  // An embedder filesystem Worker receives process lanes, never a process directory.
+  // An embedder filesystem Worker receives process lanes and, for `/proc`, every root's directory.
   filesystemWorker: {
     runtime: `workers:{fs:()=>new Worker(fsUrl,{type:"module"})},`,
     setup: "",
@@ -1308,6 +1308,40 @@ test("a command root's directory stays charged until the kernel drops its /proc 
       assert.equal(charged(directory),true);
       for (const release of held) release();
       await settled();
+      assert.equal(charged(directory),false);
+    `,
+    ),
+  );
+}, 30_000);
+
+test("a /proc drop the kernel rejects keeps the directory charged until the kernel's stop is proven", () => {
+  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+  runScript(
+    commandRootScript(
+      "none",
+      `
+      const ledger=globalThis[Symbol.for("waffle.shared-memory.ledger")];
+      const charged=(sab)=>Reflect.get(ledger,"holders").has(Reflect.get(ledger,"values").get(sab)?.id);
+      // A lost kernel rejects the drop, yet it may still map the buffer until its stop is proven.
+      const {VfsWorkerHostClient}=await import(${url("../vfs/worker/host-client.ts")});
+      const post=VfsWorkerHostClient.prototype.setProcessDirectory;
+      let rejected=0;
+      VfsWorkerHostClient.prototype.setProcessDirectory=function(root,directory){
+        if (directory) return post.call(this,root,directory);
+        rejected++;
+        return Promise.reject(new Error("filesystem kernel lost"));
+      };
+      let directory;
+      const retire=broker.retireCommandRoot;
+      broker.retireCommandRoot=function(root){
+        directory=root.directory;
+        return retire.call(this,root);
+      };
+      assert.equal((await runtime.run("/usr/bin/cat",["/hello"])).exit.code,0);
+      await settled();
+      assert.equal(rejected,1);
+      assert.equal(charged(directory),true);
+      await runtime.dispose();
       assert.equal(charged(directory),false);
     `,
     ),

@@ -121,7 +121,7 @@ export const PROCESS_WORDS = PROCESS_ID + 15;
 /** Values of `PROCESS_RUN_STATE`. An exited process's state comes from its outcome instead. */
 export const RunState = objectFreeze({
   RUNNING: 0,
-  /** Stopping until every image acknowledges, or parked by the owner, as in a fork wait. */
+  /** A job-control stop that not every image has acknowledged yet. */
   SLEEPING: 1,
   /** A completed job stop. */
   STOPPED: 2,
