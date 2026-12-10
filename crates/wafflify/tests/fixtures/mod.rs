@@ -69,6 +69,9 @@ pub struct Program {
     pub layouts: Vec<Vec<ValType>>,
     /// The globals the root wrapper saves and restores, by index and type.
     pub saved_globals: Vec<(u32, ValType)>,
+    /// The largest record the instrumented form pushes through `$__wafflify_push` directly,
+    /// outside any layout; 0 when it pushes none.
+    pub raw_record_bytes: u32,
 }
 
 pub struct Built {
@@ -255,6 +258,11 @@ pub fn build(program: &Program, levers: Levers) -> Built {
     for layout in &program.layouts {
         shared.layout_helpers(layout).expect("a numeric layout");
     }
+    let saved: Vec<ValType> = program.saved_globals.iter().map(|(_, ty)| *ty).collect();
+    let largest_record = shared
+        .largest_record(&saved)
+        .expect("numeric records")
+        .max(program.raw_record_bytes);
     let start = function(&index, "start");
     let mut bodies = vec![
         runtime::leaf(&shared),
@@ -262,7 +270,7 @@ pub fn build(program: &Program, levers: Levers) -> Built {
         runtime::rewind(&shared),
         runtime::getter(globals.mode),
         runtime::getter(globals.arena),
-        runtime::grow(&shared),
+        runtime::grow(&shared, largest_record),
         runtime::pop_chunk(&shared),
     ];
     if levers.record_helpers {

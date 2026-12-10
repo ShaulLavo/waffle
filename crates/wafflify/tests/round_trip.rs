@@ -9,7 +9,9 @@ mod fixtures;
 mod oracle;
 
 use fixtures::{ARENA, Built, Program, build, start};
-use oracle::{End, Outcome, Resume, Trapped, compare, engine, reference, transformed};
+use oracle::{
+    Comparison, End, Outcome, Reason, Resume, Trapped, compare, engine, reference, transformed,
+};
 use wafflify::abi::{self, Mode};
 use wafflify::runtime::{self, Levers};
 use wasmparser::ValType::{I32, I64};
@@ -154,6 +156,7 @@ fn three_frames(b: &str, length: &str, saved_globals: Vec<(u32, wasmparser::ValT
         instrumented: format!("{}\n{b}\n{start}", c_instrumented(length)),
         layouts: layouts(),
         saved_globals,
+        raw_record_bytes: 0,
     }
 }
 
@@ -173,6 +176,7 @@ fn deep(memory: &str) -> Program {
         instrumented: format!("{DEEP_INSTRUMENTED}\n{start}"),
         layouts: layouts(),
         saved_globals: Vec::new(),
+        raw_record_bytes: 0,
     }
 }
 
@@ -212,7 +216,7 @@ fn three_frames_round_trip() {
         );
         let forks = compare(&engine, &instrumented, &expected)
             .unwrap_or_else(|mismatch| panic!("{levers:?}: {mismatch:?}"));
-        assert_eq!(forks, Some(2), "{levers:?}");
+        assert_eq!(forks, Comparison::Matched { forks: 2 }, "{levers:?}");
         assert_eq!(
             expected.globals,
             [(String::from("g"), String::from("i32 2"))]
@@ -249,7 +253,7 @@ fn deep_stack_grows_the_arena_and_reuses_chunks() {
         returned(&expected);
         let forks = compare(&engine, &built.instrumented, &expected)
             .unwrap_or_else(|mismatch| panic!("{levers:?}: {mismatch:?}"));
-        assert_eq!(forks, Some(3), "{levers:?}");
+        assert_eq!(forks, Comparison::Matched { forks: 3 }, "{levers:?}");
         for resume in [Resume::SameInstance, Resume::FreshInstance] {
             let pages = transformed(&engine, &built.instrumented, resume).pages;
             assert_eq!(pages, [3, 3, 3], "{levers:?} {resume:?}");
@@ -443,6 +447,7 @@ fn traps_after_fork(da: &str) -> Program {
         instrumented: format!("{da}\n{start}"),
         layouts: vec![vec![]],
         saved_globals: Vec::new(),
+        raw_record_bytes: 0,
     }
 }
 
@@ -461,7 +466,7 @@ fn oracle_matches_a_program_trap() {
         assert_eq!(expected.end, program_trap);
         let forks = compare(&engine, &built.instrumented, &expected)
             .unwrap_or_else(|mismatch| panic!("{levers:?}: {mismatch:?}"));
-        assert_eq!(forks, Some(1), "{levers:?}");
+        assert_eq!(forks, Comparison::Matched { forks: 1 }, "{levers:?}");
     }
 }
 
@@ -499,27 +504,29 @@ fn oracle_flags_a_trap_that_is_not_the_programs() {
     }
 }
 
-/// A frame that writes linear memory after the fork and a global the program exports: the oracle
-/// compares both at the end, so a transformed run that changes either is flagged even when it
-/// logs the same values.
-#[test]
-fn oracle_compares_memory_and_exported_globals() {
-    let engine = engine();
-    let plain = r#"
+/// `$start` calls `$da` (function ID 4, an empty record) `calls` times over a `length`-byte
+/// arena at 1024. Both forms run `before` ahead of the fork, which a rewind skips, and return 5.
+/// After the fork the plain form runs `plain_after` and the instrumented form `after`. The
+/// program exports the global `$h`, which the root saves.
+fn da(calls: usize, before: &str, plain_after: &str, after: &str, length: u32) -> Program {
+    let plain = format!(
+        r#"
     (func $da (result i64)
-      (drop (call $suspend (i32.const 1024) (i32.const 65536)))
-      (i32.store (i32.const 128) (i32.const 7))
-      (global.set $h (i32.const 9))
-      (i64.const 5))"#;
-    let instrumented = |after: &str| {
-        format!(
-            r#"
+      {before}
+      i32.const 1024 i32.const {length} call $suspend drop
+      {plain_after}
+      i64.const 5)"#
+    );
+    let instrumented = format!(
+        r#"
     (func $da (result i64) (local $t i32)
       global.get $__wafflify_mode i32.const 2 i32.eq
       if
         i32.const 4 call $__wafflify_restore_0 drop
+      else
+        {before}
       end
-      i32.const 1024 i32.const 65536 call $__wafflify_leaf local.set $t
+      i32.const 1024 i32.const {length} call $__wafflify_leaf local.set $t
       global.get $__wafflify_mode
       if
         i32.const 0 i32.const 4 call $__wafflify_save_0
@@ -527,45 +534,165 @@ fn oracle_compares_memory_and_exported_globals() {
       end
       {after}
       i64.const 5)"#
-        )
-    };
-    let program = |after: &str| {
-        let (plain_start, start) = start(&["call $da"], "");
-        Program {
-            prelude: String::from(
-                r#"(memory (export "memory") 2) (global $h (export "h") (mut i32) (i32.const 0))"#,
-            ),
-            plain: format!("{plain}\n{plain_start}"),
-            instrumented: format!("{}\n{start}", instrumented(after)),
-            layouts: vec![vec![]],
-            saved_globals: vec![(0, I32)],
-        }
-    };
-    let faithful = "i32.const 128 i32.const 7 i32.store i32.const 9 global.set $h";
-    let built = build(&program(faithful), Levers::default());
-    let expected = reference(&engine, &built.plain);
-    assert_eq!(expected.logs, ["i64 5"]);
-    assert_eq!(
-        compare(&engine, &built.instrumented, &expected).ok(),
-        Some(Some(1))
     );
+    let calls = vec!["call $da"; calls];
+    let (plain_start, start) = start(&calls, "");
+    Program {
+        prelude: String::from(
+            r#"(memory (export "memory") 2) (global $h (export "h") (mut i32) (i32.const 0))"#,
+        ),
+        plain: format!("{plain}\n{plain_start}"),
+        instrumented: format!("{instrumented}\n{start}"),
+        layouts: vec![vec![]],
+        saved_globals: vec![(0, I32)],
+        raw_record_bytes: 0,
+    }
+}
+
+/// Compares `$da` run once, with `plain_after` and `after` after the fork.
+fn compare_da(
+    before: &str,
+    plain_after: &str,
+    after: &str,
+    length: u32,
+) -> Result<Comparison, oracle::Mismatch> {
+    let engine = engine();
+    let built = build(
+        &da(1, before, plain_after, after, length),
+        Levers::default(),
+    );
+    let expected = reference(&engine, &built.plain);
+    returned(&expected);
+    compare(&engine, &built.instrumented, &expected)
+}
+
+/// A frame that writes linear memory after the fork and a global the program exports: the oracle
+/// compares both at the end, so a transformed run that changes either is flagged even when it
+/// logs the same values.
+#[test]
+fn oracle_compares_memory_and_exported_globals() {
+    let plain = "i32.const 128 i32.const 7 i32.store i32.const 9 global.set $h";
+    let matched = compare_da("", plain, plain, abi::STATIC_ARENA_BYTES);
+    assert_eq!(matched.ok(), Some(Comparison::Matched { forks: 1 }));
 
     let wrong_memory = "i32.const 128 i32.const 8 i32.store i32.const 9 global.set $h";
-    let built = build(&program(wrong_memory), Levers::default());
-    let mismatch = compare(&engine, &built.instrumented, &expected)
+    let mismatch = compare_da("", plain, wrong_memory, abi::STATIC_ARENA_BYTES)
         .expect_err("a different byte outside the arena must not match");
-    assert_eq!(mismatch.actual.logs, mismatch.expected.logs);
-    assert_ne!(mismatch.actual.memory, mismatch.expected.memory);
+    assert_eq!(mismatch.reason, Reason::Memory { address: 128 });
+    assert_eq!(mismatch.actual, mismatch.expected);
 
     let wrong_global = "i32.const 128 i32.const 7 i32.store i32.const 8 global.set $h";
-    let built = build(&program(wrong_global), Levers::default());
-    let mismatch = compare(&engine, &built.instrumented, &expected)
+    let mismatch = compare_da("", plain, wrong_global, abi::STATIC_ARENA_BYTES)
         .expect_err("a different exported global must not match");
-    assert_eq!(mismatch.actual.memory, mismatch.expected.memory);
+    assert_eq!(mismatch.reason, Reason::Observed);
     assert_eq!(
         mismatch.actual.globals,
         [(String::from("h"), String::from("i32 8"))]
     );
+}
+
+/// Stores into a page the program grew itself, at 128 bytes into memory's third page.
+fn grow_and_store(value: u32) -> String {
+    format!("i32.const 1 memory.grow drop i32.const 131200 i32.const {value} i32.store")
+}
+
+/// Memory the program grows is compared too, not only its initial pages.
+#[test]
+fn oracle_compares_memory_the_program_grew() {
+    let (plain, wrong) = (grow_and_store(7), grow_and_store(8));
+    let matched = compare_da("", &plain, &plain, abi::STATIC_ARENA_BYTES);
+    assert_eq!(matched.ok(), Some(Comparison::Matched { forks: 1 }));
+    let mismatch = compare_da("", &plain, &wrong, abi::STATIC_ARENA_BYTES)
+        .expect_err("a different byte in a grown page must not match");
+    assert_eq!(mismatch.reason, Reason::Memory { address: 131_200 });
+}
+
+/// A 64-byte arena makes the capture grow a chunk. When the program grew memory before that,
+/// the chunk is the last page and comes out of the comparison. When it grows memory after, its
+/// page lies above the chunk, at another address than in the reference, and the case is
+/// incomparable.
+#[test]
+fn arena_chunks_leave_memory_comparable_unless_the_program_grows_past_them() {
+    let store = grow_and_store(7);
+    let before = compare_da(&store, "", "", 64);
+    assert_eq!(before.ok(), Some(Comparison::Matched { forks: 1 }));
+    let after = compare_da("", &store, &store, 64);
+    assert_eq!(after.ok(), Some(Comparison::Incomparable));
+}
+
+/// A frame that captures again each time it resumes never finishes. The reference called
+/// `suspend` once, so the run that hits the fork limit is a mismatch, not an incomparable case.
+#[test]
+fn oracle_flags_a_rewind_that_never_completes() {
+    let recapture = "i32.const 1024 i32.const 65536 call $__wafflify_leaf local.set $t
+      global.get $__wafflify_mode
+      if
+        i32.const 0 i32.const 4 call $__wafflify_save_0
+        i64.const 0 return
+      end";
+    let mismatch = compare_da("", "", recapture, abi::STATIC_ARENA_BYTES)
+        .expect_err("a frame that recaptures on every resume must not match");
+    assert_eq!(
+        mismatch.reason,
+        Reason::Forks {
+            expected: 1,
+            actual: oracle::MAX_FORKS
+        }
+    );
+}
+
+/// `$da` traps on REWIND before it reaches the leaf, where the plain `$da` traps after the
+/// fork with the same code in the same function. The run ends in REWIND, which only the pass can
+/// cause.
+#[test]
+fn oracle_flags_a_trap_mid_rewind() {
+    let engine = engine();
+    let da = r#"
+    (func $da (result i64) (local $t i32)
+      global.get $__wafflify_mode i32.const 2 i32.eq
+      if unreachable end
+      i32.const 1024 i32.const 65536 call $__wafflify_leaf local.set $t
+      global.get $__wafflify_mode
+      if
+        i32.const 0 i32.const 4 call $__wafflify_save_0
+        i64.const 0 return
+      end
+      unreachable)"#;
+    let built = build(&traps_after_fork(da), Levers::default());
+    let expected = reference(&engine, &built.plain);
+    let mismatch = compare(&engine, &built.instrumented, &expected)
+        .expect_err("a trap mid-rewind must not match a trap after the fork");
+    assert_eq!(mismatch.actual.end, expected.end);
+    assert_eq!(
+        mismatch.reason,
+        Reason::Unfinished {
+            mode: Mode::Rewind.value()
+        }
+    );
+}
+
+/// A reference that forks more than the limit allows can't be compared to the end, but the
+/// transformed run's logs must still agree with it as far as the run got.
+#[test]
+fn a_program_that_forks_past_the_limit_is_compared_by_prefix() {
+    let engine = engine();
+    let calls = oracle::MAX_FORKS as usize + 6;
+    let faithful = build(
+        &da(calls, "", "", "", abi::STATIC_ARENA_BYTES),
+        Levers::default(),
+    );
+    let expected = reference(&engine, &faithful.plain);
+    assert_eq!(expected.suspends, calls as u32);
+    let comparison = compare(&engine, &faithful.instrumented, &expected);
+    assert_eq!(comparison.ok(), Some(Comparison::Prefix));
+
+    let six = build(
+        &da(calls, "", "", "i64.const 6 return", abi::STATIC_ARENA_BYTES),
+        Levers::default(),
+    );
+    let mismatch = compare(&engine, &six.instrumented, &expected)
+        .expect_err("a different value before the limit must not match");
+    assert_eq!(mismatch.reason, Reason::Prefix);
 }
 
 /// Plain `$even` and `$odd` recurse into each other down to the intrinsic.
@@ -645,11 +772,12 @@ fn chain(even_bytes: u32, odd_bytes: u32, depths: &[u32], memory: &str) -> Progr
         instrumented: format!("{even}\n{odd}\n{start}"),
         layouts: vec![vec![]],
         saved_globals: Vec::new(),
+        raw_record_bytes: even_bytes.max(odd_bytes),
     }
 }
 
 /// The record sizes the chain tests use: frames of tens of kilobytes, so captures build chains
-/// of one-, two- and three-page chunks linked to grown chunks as well as to the first.
+/// of two- and three-page chunks linked to grown chunks as well as to the first.
 const CHAIN_RECORDS: [(u32, u32); 2] = [(20_000, 100_000), (140_000, 70_000)];
 
 /// Captures that span several grown chunks round-trip on both paths.
@@ -663,7 +791,13 @@ fn records_round_trip_across_chains_of_grown_chunks() {
         returned(&expected);
         let forks = compare(&engine, &built.instrumented, &expected)
             .unwrap_or_else(|mismatch| panic!("{even}/{odd}: {mismatch:?}"));
-        assert_eq!(forks, Some(depths.len() as u32), "{even}/{odd}");
+        assert_eq!(
+            forks,
+            Comparison::Matched {
+                forks: depths.len() as u32
+            },
+            "{even}/{odd}"
+        );
         let pages = transformed(&engine, &built.instrumented, Resume::SameInstance).pages;
         assert!(pages.iter().max() > Some(&4), "{even}/{odd}: {pages:?}");
     }
@@ -721,4 +855,19 @@ fn a_chain_that_outgrows_the_maximum_ends_exhausted() {
             );
         }
     }
+}
+
+/// A push larger than the record size the chunks were sized for breaks the pass's own sizing,
+/// and the growth helper traps rather than overrunning a chunk.
+#[test]
+fn growth_traps_on_a_record_above_the_chunk_size() {
+    let engine = engine();
+    let mut program = chain(140_000, 70_000, &[3], "2");
+    program.raw_record_bytes = 70_000;
+    let built = build(&program, Levers::default());
+    let outcome = transformed(&engine, &built.instrumented, Resume::SameInstance);
+    let End::Trapped(trap) = outcome.end else {
+        panic!("{:?}", outcome.end);
+    };
+    assert_eq!(trap.function.as_deref(), Some("__wafflify_grow"));
 }

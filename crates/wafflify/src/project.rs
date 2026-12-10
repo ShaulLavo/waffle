@@ -33,7 +33,7 @@
 
 use crate::abi::{self, Mode, header, record};
 use crate::module::{Callee, REFERENCED_FUNCTIONS};
-use crate::runtime::{MEMORY_GROW_FAILED, PAGE_SHIFT};
+use crate::runtime::{self, Levers, PassFunctions, PassGlobals, Shared, TypeTable};
 use crate::shape::{CAPTURE_LABEL, Check, Normalization, Spills};
 use alloc::borrow::Cow;
 use alloc::vec::Vec;
@@ -618,6 +618,8 @@ fn trampolines(model: &FunctionModel<'_>, temps: &Temporaries) -> u64 {
 /// Module-level code and data the pass adds once.
 pub struct ModuleModel<'a> {
     pub saved_globals: &'a [ValType],
+    /// The largest frame record: the largest U(F) payload and its trailer.
+    pub largest_frame_record: u32,
     pub indirect_types: u32,
     pub table_slots: u64,
 }
@@ -634,11 +636,16 @@ pub fn module(model: &ModuleModel<'_>, indices: &Indices) -> u64 {
     .iter()
     .map(|name| leb(name.len() as u64) + name.len() as u64 + 1 + leb(u64::from(indices.functions)))
     .sum();
+    let image: u32 = model.saved_globals.iter().map(|ty| value_bytes(*ty)).sum();
+    let largest_record = model
+        .largest_frame_record
+        .max(image + record::TRAILER_BYTES);
+    let [grow, pop_chunk] = chunk_helpers(indices, largest_record);
     let functions = [
         root_wrapper(model.saved_globals, indices),
         leaf(indices),
-        grow_helper(indices),
-        pop_chunk_helper(indices),
+        grow,
+        pop_chunk,
         encoded(&[
             Instruction::GlobalGet(indices.global(PassGlobal::Mode)),
             Instruction::End,
@@ -830,69 +837,23 @@ fn leaf(indices: &Indices) -> u64 {
     encoded(&code)
 }
 
-fn grow_helper(indices: &Indices) -> u64 {
-    let mode = indices.global(PassGlobal::Mode);
-    let top = indices.global(PassGlobal::Top);
-    let chunk = indices.global(PassGlobal::ChunkBase);
-    let limit = indices.global(PassGlobal::ChunkLimit);
-    let (bytes, base) = (0, 1);
-    encoded(&[
-        Instruction::LocalGet(bytes),
-        Instruction::I32Const((abi::chunk::BYTES + (1 << PAGE_SHIFT) - 1) as i32),
-        Instruction::I32Add,
-        Instruction::I32Const(PAGE_SHIFT as i32),
-        Instruction::I32ShrU,
-        Instruction::MemoryGrow(0),
-        Instruction::LocalTee(base),
-        Instruction::I32Const(MEMORY_GROW_FAILED),
-        Instruction::I32Eq,
-        Instruction::If(BlockType::Empty),
-        Instruction::I32Const(Mode::Failed.value() as i32),
-        Instruction::GlobalSet(mode),
-        Instruction::Return,
-        Instruction::End,
-        Instruction::LocalGet(base),
-        Instruction::I32Const(PAGE_SHIFT as i32),
-        Instruction::I32Shl,
-        Instruction::LocalTee(base),
-        Instruction::GlobalGet(chunk),
-        Instruction::I32Store(memarg(abi::chunk::PREVIOUS_BASE)),
-        Instruction::LocalGet(base),
-        Instruction::GlobalGet(top),
-        Instruction::I32Store(memarg(abi::chunk::PREVIOUS_TOP)),
-        Instruction::LocalGet(base),
-        Instruction::LocalGet(bytes),
-        Instruction::I32Store(memarg(abi::chunk::CAPACITY)),
-        Instruction::LocalGet(base),
-        Instruction::GlobalSet(chunk),
-        Instruction::LocalGet(base),
-        Instruction::LocalGet(bytes),
-        Instruction::I32Add,
-        Instruction::GlobalSet(limit),
-        Instruction::LocalGet(base),
-        Instruction::I32Const(abi::chunk::BYTES as i32),
-        Instruction::I32Add,
-        Instruction::GlobalSet(top),
-        Instruction::End,
-    ])
-}
-
-fn pop_chunk_helper(indices: &Indices) -> u64 {
-    let chunk = indices.global(PassGlobal::ChunkBase);
-    encoded(&[
-        Instruction::GlobalGet(chunk),
-        Instruction::I32Load(memarg(abi::chunk::PREVIOUS_TOP)),
-        Instruction::GlobalSet(indices.global(PassGlobal::Top)),
-        Instruction::GlobalGet(chunk),
-        Instruction::I32Load(memarg(abi::chunk::PREVIOUS_BASE)),
-        Instruction::GlobalSet(chunk),
-        Instruction::GlobalGet(chunk),
-        Instruction::GlobalGet(chunk),
-        Instruction::I32Load(memarg(abi::chunk::CAPACITY)),
-        Instruction::I32Add,
-        Instruction::GlobalSet(indices.global(PassGlobal::ChunkLimit)),
-        Instruction::End,
-    ])
+/// The growth and pop helpers as the runtime generates them, measured by encoding them: growth
+/// takes the head of the spare list when there is one and otherwise grows memory by one chunk of
+/// the module's size class, and pop returns the finished chunk to the spare list. The framing
+/// already counts each body's locals vector count byte.
+fn chunk_helpers(indices: &Indices, largest_record: u32) -> [u64; 2] {
+    let levers = Levers::default();
+    let shared = Shared::new(
+        levers,
+        PassGlobals::after(indices.globals),
+        PassFunctions::after(indices.functions, &levers),
+        TypeTable::empty(indices.types),
+    );
+    let measured = |function: wasm_encoder::Function| function.byte_len() as u64 - 1;
+    [
+        measured(runtime::grow(&shared, largest_record)),
+        measured(runtime::pop_chunk(&shared)),
+    ]
 }
 
 fn rewind_export(indices: &Indices) -> u64 {

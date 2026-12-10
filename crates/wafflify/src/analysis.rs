@@ -265,6 +265,7 @@ pub fn analyze(bytes: &[u8], options: &AnalyzeOptions) -> Result<Analysis, Analy
     collector.projection.module = project::module(
         &ModuleModel {
             saved_globals: &module.saved_globals,
+            largest_frame_record: collector.max_saved.0 + abi::record::TRAILER_BYTES,
             indirect_types,
             table_slots,
         },

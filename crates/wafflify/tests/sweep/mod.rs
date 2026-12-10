@@ -2,48 +2,66 @@
 //! oracle.
 //!
 //! wasm-smith generates a module with at least one function, every function and global
-//! exported, and no imports or memory. The harness then:
+//! exported, no imports and at most one memory. The harness then:
 //! - imports `wafflify.suspend`, `env.log` and `env.log64` as functions 0 to 2, shifting the
 //!   rest;
-//! - adds a memory that only the arena uses, so generated code can't clobber records;
+//! - gives the module one memory of [`MEMORY_PAGES`], replacing any it generated. The arena sits
+//!   at address 0. Generated loads and stores are confined to the program region above it: the
+//!   harness masks each address into `[PROGRAM_BASE, 2 * PROGRAM_BASE)` and each offset below
+//!   [`OFFSET_SPAN`], so no access clobbers a record or reaches past the memory's initial
+//!   pages, and `memory.size` and `memory.grow` see a memory that never grows. What a program
+//!   stores there is under the oracle's memory comparison;
 //! - inserts `(call $log (call $suspend arena len))` at seeded points of every body, so sites
 //!   land under operands, inside every kind of construct and in dead code, and after each one
 //!   logs a seeded numeric local of the function (`$log64`, as its bits). Reading the local
 //!   keeps it live across the site, so a value the pass fails to carry through the fork shows
 //!   up in the log;
 //! - exports the first exported function as `_start`, and drops table exports and the start
-//!   section.
+//!   section;
+//! - names every generated function `f<index>` in a name section, so the oracle can tell which
+//!   function trapped.
 //!
-//! wasm-smith may still emit an empty import or memory section; the harness drops those. A
-//! module it can't use is counted as skipped, by reason.
+//! wasm-smith may still emit an empty import section; the harness drops it. A module it can't
+//! use is counted as skipped, by reason.
 //!
 //! Each prepared module goes through a [`Pass`]. A module the pass rejects is counted by rule.
 //! Otherwise the oracle runs the input as the reference and the pass's output on both resume
-//! paths, and a difference is recorded as a mismatch. Cases whose reference run runs out of fuel,
-//! overflows the stack or traps at instantiation, and cases that fork past the oracle's limit,
-//! are counted as incomparable. `WAFFLIFY_FUZZ_CASES` and `WAFFLIFY_FUZZ_SEED` widen a local run.
+//! paths, and a difference is recorded as a mismatch. A reference that runs out of fuel,
+//! overflows the stack or forks past the oracle's limit is compared by log prefix.
+//! `WAFFLIFY_FUZZ_CASES` and `WAFFLIFY_FUZZ_SEED` widen a local run.
 
 #![allow(dead_code)]
 
-use crate::oracle::{MEMORY_EXPORT, Mismatch, compare, reference};
+use crate::oracle::{Comparison, MEMORY_EXPORT, Mismatch, compare, reference};
 use arbitrary::Unstructured;
 use std::collections::BTreeMap;
 use wafflify::abi;
+use wafflify::runtime;
 use wasm_encoder::reencode::{Error, Reencode};
 use wasm_encoder::{
     CodeSection, ElementSection, EntityType, ExportKind, ExportSection, GlobalSection,
-    ImportSection, Instruction, MemorySection, MemoryType, Module, TableSection, TagSection,
-    TypeSection, ValType,
+    ImportSection, Instruction, MemArg, MemorySection, MemoryType, Module, NameMap, NameSection,
+    TableSection, TagSection, TypeSection, ValType,
 };
 use wasmparser::{CompositeInnerType, ExternalKind, Operator, Parser, Payload};
 
 const DEFAULT_SEED: u64 = 0x5eed_f00d;
 const CASE_BYTES: usize = 4096;
-/// The arena sits at address 0 of the injected memory.
+/// The arena sits at address 0 of the module's memory.
 pub const ARENA: i32 = 0;
 /// Arena sizes: the static arena, and one so small that every capture grows.
-const ARENA_LENGTHS: [i32; 2] = [64 * 1024, 64];
-const MEMORY_PAGES: u64 = 2;
+const ARENA_LENGTHS: [i32; 2] = [abi::STATIC_ARENA_BYTES as i32, 64];
+/// Generated loads and stores reach `[PROGRAM_BASE, 2 * PROGRAM_BASE + OFFSET_SPAN + 16)`,
+/// above the largest arena.
+const PROGRAM_BASE: i32 = abi::STATIC_ARENA_BYTES as i32;
+/// A local the harness stores after a site takes this many bytes.
+const STORED_BYTES: i32 = 8;
+/// Generated memory offsets are reduced below this.
+const OFFSET_SPAN: u64 = 0x8000;
+/// The arena and the program region, which ends below 3 pages.
+const MEMORY_PAGES: u64 = 3;
+/// What `memory.grow` returns when it refuses, as the harness's `memory.grow` always does.
+const GROW_REFUSED: i32 = -1;
 /// The harness's imports, before every generated function.
 pub const SUSPEND: u32 = 0;
 pub const LOG: u32 = 1;
@@ -94,7 +112,14 @@ fn env_u64(name: &str, default: u64) -> u64 {
 pub struct Tally {
     /// Prepared modules: generated, with a function to export as `_start`.
     pub prepared: u64,
+    /// Prepared modules whose generated code reads and writes memory, and the cases whose
+    /// reference run left bytes there for the oracle to compare.
+    pub with_memory: u64,
+    pub wrote_memory: u64,
+    /// Cases both runs finished and matched, with memory compared.
     pub compared: u64,
+    /// Cases whose reference couldn't finish, matched by log prefix.
+    pub prefix: u64,
     /// Locals the reference runs logged after a site.
     pub local_logs: u64,
     /// Compared cases with at least one capture, and the captures they took.
@@ -126,7 +151,10 @@ pub fn run(pass: &impl Pass, sweep: Sweep) -> Tally {
             .map_err(|_| Skip::Generator)
             .and_then(|generated| prepare(&generated.to_bytes(), &mut shift));
         let wasm = match prepared {
-            Ok(wasm) => wasm,
+            Ok(Prepared { wasm, with_memory }) => {
+                tally.with_memory += u64::from(with_memory);
+                wasm
+            }
             Err(skip) => {
                 tally.skipped += 1;
                 *tally.skips.entry(skip.name()).or_default() += 1;
@@ -150,17 +178,15 @@ pub fn run(pass: &impl Pass, sweep: Sweep) -> Tally {
         let expected = reference(&engine, &wasm);
         let local_logs = expected.logs.iter().filter(|log| log.starts_with("i64 "));
         tally.local_logs += local_logs.count() as u64;
-        if !expected.end.comparable() {
-            tally.incomparable += 1;
-            continue;
-        }
+        tally.wrote_memory += u64::from(expected.wrote_memory());
         match compare(&engine, &output, &expected) {
-            Ok(Some(forks)) => {
+            Ok(Comparison::Matched { forks }) => {
                 tally.compared += 1;
                 tally.forked += u64::from(forks > 0);
                 tally.forks += u64::from(forks);
             }
-            Ok(None) => tally.incomparable += 1,
+            Ok(Comparison::Prefix) => tally.prefix += 1,
+            Ok(Comparison::Incomparable) => tally.incomparable += 1,
             Err(mismatch) => tally.mismatches.push((case, mismatch)),
         }
     }
@@ -194,7 +220,8 @@ impl Random {
 fn config() -> wasm_smith::Config {
     wasm_smith::Config {
         max_imports: 0,
-        max_memories: 0,
+        max_memories: 1,
+        max_memory32_bytes: MEMORY_PAGES << runtime::PAGE_SHIFT,
         max_data_segments: 0,
         export_everything: true,
         min_types: 1,
@@ -227,9 +254,8 @@ pub enum Skip {
     NoTypes,
     /// The module exports no function.
     NoRoot,
-    /// A non-empty import or memory section.
+    /// A non-empty import section.
     Imports,
-    Memory,
     /// The harness could not re-encode a section or body.
     Reencode,
 }
@@ -241,7 +267,6 @@ impl Skip {
             Skip::NoTypes => "no-types",
             Skip::NoRoot => "no-root",
             Skip::Imports => "imports",
-            Skip::Memory => "memory",
             Skip::Reencode => "reencode",
         }
     }
@@ -258,6 +283,12 @@ impl Reencode for Shift {
 
     fn function_index(&mut self, function: u32) -> Result<u32, Error<Self::Error>> {
         Ok(function + IMPORTS)
+    }
+
+    fn mem_arg(&mut self, arg: wasmparser::MemArg) -> Result<MemArg, Error<Self::Error>> {
+        let mut arg = wasm_encoder::reencode::utils::mem_arg(self, arg)?;
+        arg.offset %= OFFSET_SPAN;
+        Ok(arg)
     }
 }
 
@@ -284,8 +315,85 @@ fn widen(local: u32, ty: wasmparser::ValType) -> Option<Vec<Instruction<'static>
     })
 }
 
+/// The scratch locals the harness appends to every function, one per type a store can hold.
+const SCRATCH: [ValType; 5] = [
+    ValType::I32,
+    ValType::I64,
+    ValType::F32,
+    ValType::F64,
+    ValType::V128,
+];
+
+/// Where a memory access takes its address: on top of the stack, or beneath a value of this
+/// type.
+enum Access {
+    OnTop,
+    Beneath(ValType),
+}
+
+fn access(op: &Operator<'_>) -> Option<Access> {
+    use Operator as O;
+    Some(match op {
+        O::I32Load { .. }
+        | O::I64Load { .. }
+        | O::F32Load { .. }
+        | O::F64Load { .. }
+        | O::I32Load8S { .. }
+        | O::I32Load8U { .. }
+        | O::I32Load16S { .. }
+        | O::I32Load16U { .. }
+        | O::I64Load8S { .. }
+        | O::I64Load8U { .. }
+        | O::I64Load16S { .. }
+        | O::I64Load16U { .. }
+        | O::I64Load32S { .. }
+        | O::I64Load32U { .. }
+        | O::V128Load { .. }
+        | O::V128Load8x8S { .. }
+        | O::V128Load8x8U { .. }
+        | O::V128Load16x4S { .. }
+        | O::V128Load16x4U { .. }
+        | O::V128Load32x2S { .. }
+        | O::V128Load32x2U { .. }
+        | O::V128Load8Splat { .. }
+        | O::V128Load16Splat { .. }
+        | O::V128Load32Splat { .. }
+        | O::V128Load64Splat { .. }
+        | O::V128Load32Zero { .. }
+        | O::V128Load64Zero { .. } => Access::OnTop,
+        O::I32Store { .. } | O::I32Store8 { .. } | O::I32Store16 { .. } => {
+            Access::Beneath(ValType::I32)
+        }
+        O::I64Store { .. } | O::I64Store8 { .. } | O::I64Store16 { .. } | O::I64Store32 { .. } => {
+            Access::Beneath(ValType::I64)
+        }
+        O::F32Store { .. } => Access::Beneath(ValType::F32),
+        O::F64Store { .. } => Access::Beneath(ValType::F64),
+        O::V128Store { .. }
+        | O::V128Load8Lane { .. }
+        | O::V128Load16Lane { .. }
+        | O::V128Load32Lane { .. }
+        | O::V128Load64Lane { .. }
+        | O::V128Store8Lane { .. }
+        | O::V128Store16Lane { .. }
+        | O::V128Store32Lane { .. }
+        | O::V128Store64Lane { .. } => Access::Beneath(ValType::V128),
+        _ => return None,
+    })
+}
+
+/// Moves the address on top of the stack into the program region.
+const CONFINE: [Instruction<'static>; 4] = [
+    Instruction::I32Const(PROGRAM_BASE - 1),
+    Instruction::I32And,
+    Instruction::I32Const(PROGRAM_BASE),
+    Instruction::I32Or,
+];
+
 impl Shift {
-    /// A site, then a log of one of `locals`, the numeric locals with their indices.
+    /// A site, then one of `locals`, the numeric locals with their indices, as its bits: logged
+    /// through `$log64`, or stored at a seeded address in the program region so that only the
+    /// oracle's memory comparison sees it.
     fn fork(
         &mut self,
         function: &mut wasm_encoder::Function,
@@ -299,10 +407,61 @@ impl Shift {
             return;
         }
         let (local, ty) = locals[(self.random.next() % locals.len() as u64) as usize];
-        for instruction in widen(local, ty).expect("numeric local") {
-            function.instruction(&instruction);
+        let bits = widen(local, ty).expect("numeric local");
+        if self.random.next().is_multiple_of(2) {
+            for instruction in &bits {
+                function.instruction(instruction);
+            }
+            function.instruction(&Instruction::Call(LOG64));
+            return;
         }
-        function.instruction(&Instruction::Call(LOG64));
+        let slots = (PROGRAM_BASE / STORED_BYTES) as u64;
+        let slot = (self.random.next() % slots) as i32;
+        function.instruction(&Instruction::I32Const(PROGRAM_BASE + slot * STORED_BYTES));
+        for instruction in &bits {
+            function.instruction(instruction);
+        }
+        function.instruction(&Instruction::I64Store(runtime::memarg(0)));
+    }
+
+    /// `op`, with its address confined to the program region and the memory's size fixed.
+    /// `scratch` is the first scratch local, which holds a stored value while its address is
+    /// confined.
+    fn confined(
+        &mut self,
+        function: &mut wasm_encoder::Function,
+        op: Operator<'_>,
+        scratch: u32,
+    ) -> Result<(), Skip> {
+        if let Operator::MemorySize { .. } = op {
+            function.instruction(&Instruction::I32Const(MEMORY_PAGES as i32));
+            return Ok(());
+        }
+        if let Operator::MemoryGrow { .. } = op {
+            function.instruction(&Instruction::Drop);
+            function.instruction(&Instruction::I32Const(GROW_REFUSED));
+            return Ok(());
+        }
+        let access = access(&op);
+        let held = match access {
+            Some(Access::Beneath(ty)) => SCRATCH.iter().position(|scratch| *scratch == ty),
+            _ => None,
+        };
+        let held = held.map(|index| scratch + index as u32);
+        if let Some(local) = held {
+            function.instruction(&Instruction::LocalSet(local));
+        }
+        if access.is_some() {
+            for instruction in &CONFINE {
+                function.instruction(instruction);
+            }
+        }
+        if let Some(local) = held {
+            function.instruction(&Instruction::LocalGet(local));
+        }
+        let instruction = self.instruction(op).map_err(|_| Skip::Reencode)?;
+        function.instruction(&instruction);
+        Ok(())
     }
 
     fn body(
@@ -310,14 +469,16 @@ impl Shift {
         body: wasmparser::FunctionBody<'_>,
         params: &[wasmparser::ValType],
     ) -> Result<wasm_encoder::Function, Skip> {
-        let mut function = self
-            .new_function_with_parsed_locals(&body)
-            .map_err(|_| Skip::Reencode)?;
         let mut types = params.to_vec();
+        let mut groups = Vec::new();
         for local in body.get_locals_reader().map_err(|_| Skip::Reencode)? {
             let (count, ty) = local.map_err(|_| Skip::Reencode)?;
             types.extend(core::iter::repeat_n(ty, count as usize));
+            groups.push((count, self.val_type(ty).map_err(|_| Skip::Reencode)?));
         }
+        let scratch = types.len() as u32;
+        groups.extend(SCRATCH.iter().map(|ty| (1, *ty)));
+        let mut function = wasm_encoder::Function::new(groups);
         let locals: Vec<(u32, wasmparser::ValType)> = (0u32..)
             .zip(types)
             .filter(|(_, ty)| !matches!(ty, wasmparser::ValType::Ref(_)))
@@ -328,8 +489,7 @@ impl Shift {
             if self.random.next().is_multiple_of(FORK_ONE_IN) && !matches!(op, Operator::End) {
                 self.fork(&mut function, &locals);
             }
-            let instruction = self.instruction(op).map_err(|_| Skip::Reencode)?;
-            function.instruction(&instruction);
+            self.confined(&mut function, op, scratch)?;
         }
         Ok(function)
     }
@@ -354,55 +514,69 @@ struct Survey {
     /// Each defined function's type index.
     functions: Vec<u32>,
     root: String,
+    /// Whether the module generated a memory, and so code that may use it.
+    with_memory: bool,
+}
+
+fn function_params(
+    reader: wasmparser::TypeSectionReader<'_>,
+) -> Result<Vec<Vec<wasmparser::ValType>>, Skip> {
+    let mut params = Vec::new();
+    for group in reader {
+        let group = group.map_err(|_| Skip::Reencode)?;
+        params.extend(
+            group
+                .into_types()
+                .map(|sub| match &sub.composite_type.inner {
+                    CompositeInnerType::Func(ty) => ty.params().to_vec(),
+                    _ => Vec::new(),
+                }),
+        );
+    }
+    Ok(params)
+}
+
+fn first_function_export(reader: wasmparser::ExportSectionReader<'_>) -> Option<String> {
+    let mut exports = reader.into_iter().filter_map(Result::ok);
+    exports
+        .find(|export| export.kind == ExternalKind::Func)
+        .map(|export| String::from(export.name))
 }
 
 fn survey(bytes: &[u8]) -> Result<Survey, Skip> {
-    let mut params = Vec::new();
+    let mut params = None;
     let mut functions = Vec::new();
     let mut root = None;
-    let mut typed = false;
+    let mut with_memory = false;
     for payload in Parser::new(0).parse_all(bytes) {
         match payload.map_err(|_| Skip::Reencode)? {
-            Payload::TypeSection(reader) => {
-                typed = true;
-                for group in reader {
-                    for sub in group.map_err(|_| Skip::Reencode)?.into_types() {
-                        params.push(match &sub.composite_type.inner {
-                            CompositeInnerType::Func(ty) => ty.params().to_vec(),
-                            _ => Vec::new(),
-                        });
-                    }
-                }
-            }
+            Payload::TypeSection(reader) => params = Some(function_params(reader)?),
             Payload::FunctionSection(reader) => {
-                for ty in reader {
-                    functions.push(ty.map_err(|_| Skip::Reencode)?);
-                }
+                let types: Result<Vec<u32>, _> = reader.into_iter().collect();
+                functions = types.map_err(|_| Skip::Reencode)?;
             }
             Payload::ImportSection(reader) if reader.count() > 0 => return Err(Skip::Imports),
-            Payload::MemorySection(reader) if reader.count() > 0 => return Err(Skip::Memory),
-            Payload::ExportSection(reader) => {
-                let mut exports = reader.into_iter().filter_map(Result::ok);
-                root = exports
-                    .find(|export| export.kind == ExternalKind::Func)
-                    .map(|export| String::from(export.name));
-            }
+            Payload::MemorySection(reader) => with_memory = reader.count() > 0,
+            Payload::ExportSection(reader) => root = first_function_export(reader),
             _ => {}
         }
     }
-    if !typed {
-        return Err(Skip::NoTypes);
-    }
-    let root = root.ok_or(Skip::NoRoot)?;
     Ok(Survey {
-        params,
+        params: params.ok_or(Skip::NoTypes)?,
         functions,
-        root,
+        root: root.ok_or(Skip::NoRoot)?,
+        with_memory,
     })
 }
 
+/// A module the harness prepared.
+pub struct Prepared {
+    pub wasm: Vec<u8>,
+    pub with_memory: bool,
+}
+
 /// The harness's rewrite of a wasm-smith module.
-fn prepare(bytes: &[u8], shift: &mut Shift) -> Result<Vec<u8>, Skip> {
+fn prepare(bytes: &[u8], shift: &mut Shift) -> Result<Prepared, Skip> {
     let survey = survey(bytes)?;
     let types = survey.params.len() as u32;
     let mut out = Module::new();
@@ -492,17 +666,33 @@ fn prepare(bytes: &[u8], shift: &mut Shift) -> Result<Vec<u8>, Skip> {
             }
             Payload::End(_) => {
                 out.section(&code);
+                out.section(&names(defined as u32));
             }
-            // A start section is rejected, and the harness calls `_start` itself. The survey
-            // refused non-empty import and memory sections.
+            // The harness's memory replaces a generated one. A start section is rejected, and
+            // the harness calls `_start` itself. The survey refused a non-empty import section.
             _ => {}
         }
     }
-    Ok(out.finish())
+    Ok(Prepared {
+        wasm: out.finish(),
+        with_memory: survey.with_memory,
+    })
+}
+
+/// Names each of `defined` generated functions `f<index>`, by its index before the shift.
+fn names(defined: u32) -> NameSection {
+    let mut map = NameMap::new();
+    for function in 0..defined {
+        map.append(function + IMPORTS, &format!("f{function}"));
+    }
+    let mut section = NameSection::new();
+    section.functions(&map);
+    section
 }
 
 /// The generated exports, `root` renamed to `_start`, tables dropped (an exported table is
-/// rejected), and the memory.
+/// rejected), and the memory. A generated export that would collide with `_start` or `memory`
+/// is dropped.
 fn exports(
     reader: wasmparser::ExportSectionReader<'_>,
     root: &str,
@@ -511,7 +701,8 @@ fn exports(
     let mut section = ExportSection::new();
     for export in reader {
         let export = export.ok()?;
-        if export.kind == ExternalKind::Table {
+        let reserved = [abi::ROOT_EXPORT, MEMORY_EXPORT].contains(&export.name);
+        if export.kind == ExternalKind::Table || (reserved && export.name != root) {
             continue;
         }
         let name = if export.name == root {

@@ -197,12 +197,14 @@ fn a_faithful_pass_matches_every_case() {
         "{:?}",
         tally.mismatches.first()
     );
-    // Every prepared case ran: none was rejected, and only a reference that couldn't finish
-    // kept one from being compared.
+    // Every prepared case ran: none was rejected, a reference that couldn't finish was compared
+    // by prefix, and no program grows memory past the arena's chunks.
     assert!(tally.compared > 0, "{tally:?}");
-    assert_eq!(tally.compared + tally.incomparable, tally.prepared);
+    assert!(tally.prefix > 0, "{tally:?}");
+    assert_eq!(tally.compared + tally.prefix, tally.prepared, "{tally:?}");
     assert_eq!(tally.forked, 0);
     assert!(tally.local_logs > 0, "{tally:?}");
+    assert!(tally.wrote_memory > 0, "{tally:?}");
 }
 
 /// The intrinsic's resume value is 1. A pass that makes it 0 changes what the programs log.
@@ -231,5 +233,5 @@ fn rejections_are_counted_by_rule() {
     assert!(tally.prepared * 10 >= sweep().cases * 9, "{tally:?}");
     assert_eq!(tally.rejected, tally.prepared);
     assert_eq!(tally.rules.get("unroutable"), Some(&tally.prepared));
-    assert_eq!(tally.compared + tally.incomparable, 0);
+    assert_eq!(tally.compared + tally.prefix + tally.incomparable, 0);
 }

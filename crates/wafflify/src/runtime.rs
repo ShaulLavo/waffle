@@ -7,8 +7,9 @@
 //!
 //! **Records.** A record is the payload in its function's layout, then the trailer
 //! `u32 site, u32 function ID`. Push and pop check bounds before they touch memory:
-//! - a push that does not fit takes the smallest spare chunk that fits or grows memory, and a
-//!   refused growth sets FAILED, after which no frame writes anything;
+//! - a push that does not fit takes a spare chunk or grows memory by one chunk, every chunk
+//!   sized for the module's largest record, and a refused growth sets FAILED, after which no
+//!   frame writes anything;
 //! - a pop checks that a whole record lies above the chunk's header and that its function ID
 //!   matches, and when it empties a chunk it moves to the previous one and lists the emptied chunk
 //!   as spare, so later forks reuse it.
@@ -214,6 +215,16 @@ impl TypeTable {
         })
     }
 
+    /// A table for a module with no types of its own to reuse.
+    pub fn empty(base: u32) -> TypeTable {
+        TypeTable {
+            existing: BTreeMap::new(),
+            base,
+            added: Vec::new(),
+            added_index: BTreeMap::new(),
+        }
+    }
+
     pub fn index(&mut self, params: &[ValType], results: &[ValType]) -> Result<u32, RuntimeError> {
         let key = signature_key(params, results)?;
         if let Some(index) = self.existing.get(&key) {
@@ -256,6 +267,15 @@ impl Shared {
             layouts: Vec::new(),
             layout_index: BTreeMap::new(),
         }
+    }
+
+    /// The largest record a push asks for: a layout's record or the globals image.
+    pub fn largest_record(&self, saved_globals: &[ValType]) -> Result<u32, RuntimeError> {
+        let mut largest = record_bytes(saved_globals)?;
+        for layout in &self.layouts {
+            largest = largest.max(record_bytes(layout)?);
+        }
+        Ok(largest)
     }
 
     /// The save and restore helpers of a layout, created on first use. A layout with a
@@ -867,83 +887,46 @@ pub fn getter(global: u32) -> Function {
     function(0, vec![Instruction::GlobalGet(global)])
 }
 
-/// `grow(need)`: makes the current chunk one with at least `need` record bytes.
+/// Pages in each grown chunk of a module whose largest record is `largest_record` bytes: room
+/// for the chunk header, the record and one header's slack, so a chunk that ends at the top of
+/// the address space can give up its last 16 bytes and keep `base + capacity` from wrapping.
+pub fn chunk_pages(largest_record: u32) -> u32 {
+    (largest_record + 2 * chunk::BYTES).div_ceil(PAGE_BYTES)
+}
+
+/// `grow(need)`: makes the current chunk a fresh one.
 ///
-/// It takes the smallest spare chunk that fits (best fit), so a chunk a deeper fork left behind
-/// serves whichever later record it suits and memory grows only when no spare fits. Without a
-/// fit it grows memory, and a refused growth sets FAILED.
-///
-/// The walk is a loop over the spare list, which holds only chunks earlier growths made. It runs
-/// only on a chunk miss. Its loop header takes an interrupt checkpoint during capture, which is
-/// safe for the reason the helper's entry checkpoint is: fork defers signal dispatch until the
-/// capture ends (S4 §4.8 item 3).
-pub fn grow(shared: &Shared) -> Function {
+/// Every chunk it makes has one size, [`chunk_pages`] of `largest_record`, the largest record
+/// any push in the module asks for. Any spare chunk therefore fits any record, so it takes the
+/// spare list's head and grows memory only when the list is empty: loop-free, and memory stays
+/// flat once the deepest fork's chunks exist. A refused growth sets FAILED. A `need` above
+/// `largest_record` breaks the pass's own sizing and traps.
+pub fn grow(shared: &Shared, largest_record: u32) -> Function {
     let g = &shared.globals;
-    let need = 0;
-    // `link` is the address of the field that points at `spare`: the arena's spare head, or the
-    // previous spare's next field. `best_link` is the one that points at the best fit so far.
-    let (base, capacity, link, best_link, spare, spare_capacity) = (1, 2, 3, 4, 5, 6);
+    let pages = chunk_pages(largest_record);
+    let (need, base, capacity) = (0, 1, 2);
     let mut code = vec![
-        Instruction::GlobalGet(g.arena),
-        Instruction::I32Const(header::SPARE_HEAD as i32),
-        Instruction::I32Add,
-        Instruction::LocalSet(link),
-        Instruction::Block(BlockType::Empty),
-        Instruction::Block(BlockType::Empty),
-        Instruction::Loop(BlockType::Empty),
-        Instruction::LocalGet(link),
-        Instruction::I32Load(memarg(0)),
-        Instruction::LocalTee(spare),
-        Instruction::I32Eqz,
-        Instruction::BrIf(1),
-        // It fits, and it is the first fit or smaller than the best so far.
-        Instruction::LocalGet(spare),
-        Instruction::I32Load(memarg(chunk::CAPACITY)),
-        Instruction::LocalTee(spare_capacity),
-        Instruction::I32Const(chunk::BYTES as i32),
-        Instruction::I32Sub,
         Instruction::LocalGet(need),
-        Instruction::I32GeU,
-        Instruction::LocalGet(base),
-        Instruction::I32Eqz,
-        Instruction::LocalGet(spare_capacity),
-        Instruction::LocalGet(capacity),
-        Instruction::I32LtU,
-        Instruction::I32Or,
-        Instruction::I32And,
+        Instruction::I32Const(largest_record as i32),
+        Instruction::I32GtU,
+    ];
+    trap_if(&mut code);
+    code.extend([
+        Instruction::Block(BlockType::Empty),
+        Instruction::GlobalGet(g.arena),
+        Instruction::I32Load(memarg(header::SPARE_HEAD)),
+        Instruction::LocalTee(base),
         Instruction::If(BlockType::Empty),
-        Instruction::LocalGet(spare),
-        Instruction::LocalSet(base),
-        Instruction::LocalGet(spare_capacity),
-        Instruction::LocalSet(capacity),
-        Instruction::LocalGet(link),
-        Instruction::LocalSet(best_link),
-        Instruction::End,
-        Instruction::LocalGet(spare),
-        Instruction::I32Const(chunk::NEXT_SPARE as i32),
-        Instruction::I32Add,
-        Instruction::LocalSet(link),
-        Instruction::Br(0),
-        Instruction::End,
-        Instruction::End,
-        // Unlink the best fit and use it.
-        Instruction::LocalGet(base),
-        Instruction::If(BlockType::Empty),
-        Instruction::LocalGet(best_link),
+        Instruction::GlobalGet(g.arena),
         Instruction::LocalGet(base),
         Instruction::I32Load(memarg(chunk::NEXT_SPARE)),
-        Instruction::I32Store(memarg(0)),
+        Instruction::I32Store(memarg(header::SPARE_HEAD)),
+        Instruction::LocalGet(base),
+        Instruction::I32Load(memarg(chunk::CAPACITY)),
+        Instruction::LocalSet(capacity),
         Instruction::Br(1),
         Instruction::End,
-        // Pages for the header, the record and one header's slack, so a chunk that ends at the
-        // top of the address space can give up its last 16 bytes and keep `base + capacity`
-        // from wrapping.
-        Instruction::LocalGet(need),
-        Instruction::I32Const((2 * chunk::BYTES + PAGE_BYTES - 1) as i32),
-        Instruction::I32Add,
-        Instruction::I32Const(PAGE_SHIFT as i32),
-        Instruction::I32ShrU,
-        Instruction::LocalTee(capacity),
+        Instruction::I32Const(pages as i32),
         Instruction::MemoryGrow(0),
         Instruction::LocalTee(base),
         Instruction::I32Const(MEMORY_GROW_FAILED),
@@ -956,13 +939,9 @@ pub fn grow(shared: &Shared) -> Function {
         Instruction::LocalGet(base),
         Instruction::I32Const(PAGE_SHIFT as i32),
         Instruction::I32Shl,
-        Instruction::LocalSet(base),
-        Instruction::LocalGet(capacity),
-        Instruction::I32Const(PAGE_SHIFT as i32),
-        Instruction::I32Shl,
-        Instruction::LocalSet(capacity),
-        Instruction::LocalGet(base),
-        Instruction::LocalGet(capacity),
+        Instruction::LocalTee(base),
+        Instruction::I32Const((pages << PAGE_SHIFT) as i32),
+        Instruction::LocalTee(capacity),
         Instruction::I32Add,
         Instruction::I32Eqz,
         Instruction::If(BlockType::Empty),
@@ -972,7 +951,7 @@ pub fn grow(shared: &Shared) -> Function {
         Instruction::LocalSet(capacity),
         Instruction::End,
         Instruction::End,
-    ];
+    ]);
     code.extend([
         Instruction::LocalGet(base),
         Instruction::GlobalGet(g.chunk),
@@ -997,7 +976,7 @@ pub fn grow(shared: &Shared) -> Function {
         Instruction::I32Add,
         Instruction::GlobalSet(g.top),
     ]);
-    function(6, code)
+    function(2, code)
 }
 
 /// `pop_chunk()`: called when a pop empties the current chunk. The first chunk stays current.
@@ -1222,6 +1201,16 @@ mod tests {
         assert_eq!(second, Ok((layouts + 2, layouts + 3)));
         assert_eq!(shared.layout_helpers(&[I32, I64]), first);
         assert_eq!(shared.layouts.len(), 2);
+    }
+
+    /// A chunk holds its header, the largest record and one header's slack.
+    #[test]
+    fn chunks_fit_the_largest_record() {
+        let slack = 2 * chunk::BYTES;
+        assert_eq!(chunk_pages(252), 1);
+        assert_eq!(chunk_pages(PAGE_BYTES - slack), 1);
+        assert_eq!(chunk_pages(PAGE_BYTES - slack + 1), 2);
+        assert_eq!(chunk_pages(MAX_RECORD_BYTES), 17);
     }
 
     /// The oracle tells a trap in generated code from a program trap by this prefix.
