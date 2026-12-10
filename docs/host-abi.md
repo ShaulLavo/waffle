@@ -345,7 +345,9 @@ flag finds the link, unless a trailing slash follows it, and fails as it does on
 [final link](#symbolic-links): `ENOTDIR` (54) with `O_DIRECTORY` and `ELOOP` (32) otherwise.
 `runtime_fs.path_open_cooperative` does the same when it confirms an alias. `O_TRUNC` empties a
 regular file and leaves a terminal, pipe or other stream alone, so a shell's
-`echo x > /dev/stderr` works. These are WASI-only virtual names: the filesystem does not
+`echo x > /dev/stderr` works. As on Linux, `O_TRUNC` asks for write permission on the file
+(`EACCES`, 2, otherwise) and empties it even in a read-only open, in `path_open` and spawn open
+actions alike. These are WASI-only virtual names: the filesystem does not
 install per-process entries or symlinks.
 
 A `wasi-libc` pathname open requests rights derived from the root preopen's inheriting mask,
