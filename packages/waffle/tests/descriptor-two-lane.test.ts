@@ -360,15 +360,12 @@ function countDescribes(lane: Lane): { readonly count: number } {
 function pendingAttach(lane: Lane): { readonly waits: number } {
   const client = lane.fs.client;
   const read = client.readSlotStatus;
-  const awaiting = client.awaitingAttach;
   const settle = client.settleAttachSync;
   const counter = { waits: 0 };
   client.readSlotStatus = () => undefined;
-  client.awaitingAttach = () => true;
   client.settleAttachSync = () => {
     counter.waits++;
     client.readSlotStatus = read;
-    client.awaitingAttach = awaiting;
     client.settleAttachSync = settle;
     return settle.call(client);
   };
@@ -414,7 +411,6 @@ test("a sibling lane's first adopt waits for a real attach the kernel has not ye
     const ctrl = b.fs.client.view.ctrl;
     expect(Atomics.load(ctrl, WORD_TARGET_GENERATION)).toBe(0);
     expect(Atomics.load(ctrl, WORD_ATTACH_GENERATION)).toBe(0);
-    expect(b.fs.client.awaitingAttach()).toBe(true);
     expect(b.wasi.descriptors.get(3)?.preopen).toBe("/");
     expect(Atomics.load(ctrl, WORD_ATTACH_GENERATION)).not.toBe(0);
   } finally {
@@ -426,32 +422,38 @@ test("a sibling lane's first adopt waits for a real attach the kernel has not ye
   }
 });
 
-test("a lane awaits its attach only while the owner is live and has not acknowledged it", () => {
+test("a slot read that misses just before the acknowledgement lands settles and reads again", () => {
+  withSiblingLanes((_a, b) => {
+    const client = b.fs.client;
+    expect(client.settleAttachSync()).toBe(true);
+    // B's read races the acknowledgement: it sees nothing, and the acknowledgement is already
+    // there when B looks again.
+    const read = client.readSlotStatus;
+    const misses = { count: 0 };
+    client.readSlotStatus = () => {
+      client.readSlotStatus = read;
+      misses.count++;
+      return undefined;
+    };
+    expect(b.wasi.descriptors.get(3)?.preopen).toBe("/");
+    expect(misses.count).toBe(1);
+  });
+});
+
+test("a lane settles its attach at once once acknowledged, and reports a lost owner", () => {
   withSiblingLanes((_a, b) => {
     const client = b.fs.client;
     const ctrl = client.view.ctrl;
-    const acknowledged = Atomics.load(ctrl, WORD_ATTACH_GENERATION);
+    expect(client.settleAttachSync()).toBe(true);
+    expect(Atomics.load(ctrl, WORD_ATTACH_GENERATION)).not.toBe(0);
+    expect(client.settleAttachSync()).toBe(true);
     const state = Atomics.load(ctrl, WORD_STATE);
-    const target = Atomics.load(ctrl, WORD_TARGET_GENERATION);
-    expect(acknowledged).not.toBe(0);
-    expect(client.awaitingAttach()).toBe(false);
     try {
-      Atomics.store(ctrl, WORD_ATTACH_GENERATION, 0);
-      expect(client.awaitingAttach()).toBe(true);
       Atomics.store(ctrl, WORD_STATE, LaneState.OWNER_LOST);
-      expect(client.awaitingAttach()).toBe(false);
-      Atomics.store(ctrl, WORD_STATE, state);
-      // A newer attach replaced this lane's own generation: it is not pending, and waiting
-      // reports the loss.
-      Atomics.store(ctrl, WORD_TARGET_GENERATION, acknowledged);
-      Atomics.store(ctrl, WORD_ATTACH_GENERATION, acknowledged + 1);
-      expect(client.awaitingAttach()).toBe(false);
+      expect(client.settleAttachSync()).toBe(false);
     } finally {
-      Atomics.store(ctrl, WORD_ATTACH_GENERATION, acknowledged);
-      Atomics.store(ctrl, WORD_TARGET_GENERATION, target);
       Atomics.store(ctrl, WORD_STATE, state);
     }
-    expect(client.awaitingAttach()).toBe(false);
   });
 });
 

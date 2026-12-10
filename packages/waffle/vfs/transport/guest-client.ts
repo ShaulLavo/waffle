@@ -289,24 +289,10 @@ export class VfsGuestClient {
   }
 
   /**
-   * The owner is live but has not yet acknowledged this lane's attach, so the lane's slot table
-   * reads nothing; a request it sends waits for the acknowledgement. False once the owner is lost
-   * or a newer attach replaced this one.
-   */
-  awaitingAttach(): boolean {
-    if (atomicsLoad(this.pinCtrl, WORD_OWNER_EPOCH) !== this.ownerEpoch) return false;
-    if (atomicsLoad(this.pinCtrl, WORD_STATE) === LaneState.OWNER_LOST) return false;
-    const attached = atomicsLoad(this.pinCtrl, WORD_ATTACH_GENERATION);
-    const own =
-      this.attachGeneration !== 0
-        ? this.attachGeneration
-        : atomicsLoad(this.pinCtrl, WORD_TARGET_GENERATION);
-    return attached === 0 || compareAttachGeneration(attached, own) < 0;
-  }
-
-  /**
-   * Wait until the owner acknowledges this lane's attach, as the lane's next request would. False
-   * when the owner was lost or a newer attach replaced this one instead.
+   * Wait until the owner acknowledges this lane's attach, as the lane's next request would; at once
+   * when it already has. False when the owner was lost or a newer attach replaced this one instead.
+   * A lane's lock-free slot reads see nothing until then, so a read that came back empty settles
+   * and reads again.
    */
   settleAttachSync(): boolean {
     try {
