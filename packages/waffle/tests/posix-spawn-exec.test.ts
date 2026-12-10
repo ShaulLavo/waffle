@@ -2740,6 +2740,63 @@ describe("S1c Round 2 review coverage (exact cwd, long reply rollback, preopen c
     }
   });
 
+  test("a staged O_RDONLY | O_TRUNC open empties the file once the caller may write it", async () => {
+    // As Linux's build_open_flags, O_TRUNC asks for write permission and do_open truncates
+    // whatever the access mode; path_open does the same.
+    const user: CallerContext = { contextKey: 100, uid: 1000, gid: 1000, umask: 0o022 };
+    const h = await createExactOwnerHarness({ caller: user });
+    try {
+      const rootKfd = await h.parentVfs.open("/", { access: "read", directory: true });
+      const fileKfd = await h.parentVfs.open("/file", { access: "readwrite", create: true });
+      const hello = new TextEncoder().encode("hello");
+      const refill = () => h.parentVfs.writev(fileKfd, [hello], 0n);
+      const size = async (path: string) => (await h.parentVfs.stat(path)).size;
+      const spawnOpen = (path: string) =>
+        h.submitSpawn(
+          exactRootSpawnRequest(rootKfd, {
+            bindings: [
+              {
+                fd: 3,
+                reference: 0,
+                rightsBase: RIGHTS_ALL,
+                rightsInheriting: RIGHTS_ALL,
+                preopen: "/",
+              },
+              { fd: 4, reference: 1, rightsBase: RIGHTS_ALL, rightsInheriting: 0n },
+            ],
+            resources: [
+              { kind: "vfs", resource: "directory", kernelFd: rootKfd },
+              { kind: "vfs", resource: "file", kernelFd: fileKfd },
+            ],
+            stageActions: [
+              {
+                kind: "open",
+                targetFd: 5,
+                path,
+                options: { access: "read", truncate: true },
+                cloexec: false,
+                nonBlock: false,
+              },
+            ],
+          }),
+        );
+      for (const path of ["/file", "/dev/fd/4", "/proc/self/fd/4"]) {
+        await refill();
+        expect(await size("/file")).toBe(5n);
+        expect([path, (await spawnOpen(path)) > 0]).toEqual([path, true]);
+        expect([path, await size("/file")]).toEqual([path, 0n]);
+      }
+      // Without write permission the open fails and the file keeps its bytes.
+      await refill();
+      await h.parentVfs.chmod("/file", 0o444);
+      expect(await spawnOpen("/file")).toBe(-EACCES);
+      expect(await spawnOpen("/dev/fd/4")).toBe(-EACCES);
+      expect(await size("/file")).toBe(5n);
+    } finally {
+      await h.dispose();
+    }
+  });
+
   test("staged opens of final links and descriptor names answer as Linux's open does", async () => {
     // A spawn open action is a plain open() in the child on Linux, so it answers as path_open
     // does; wasi-fifo-paths.test.ts holds path_open to the same native lines.
