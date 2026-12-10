@@ -223,7 +223,7 @@ function installPayload(
 ): { readonly ring?: PipeRingBinding; readonly cursor?: SharedCursorBinding } {
   if (kind === SlotKind.PIPE) {
     const [ring] = decodePipeRings(payload, 1);
-    return ring === undefined ? {} : { ring: { ring, installer: context } };
+    return { ring: ring && { ring, installer: context } };
   }
   if (kind !== SlotKind.DEVICE) return {};
   const id = decodeCursorId(payload);
