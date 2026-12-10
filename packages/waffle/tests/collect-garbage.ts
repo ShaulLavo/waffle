@@ -37,8 +37,11 @@ export async function collectGarbage(
   }
 }
 
-/** Loop iterations past the interpreter's baseline tier-up threshold (a few hundred). */
-const TIER_UP_ITERATIONS = 10_000;
+/**
+ * Loop iterations that reach the interpreter's tier-up check, which fires once a loop's counter
+ * hits 500, with headroom. Far more (10,000) would also queue an optimizing compile each pass.
+ */
+const TIER_UP_ITERATIONS = 1_024;
 let tierUpSources = 0;
 
 /**

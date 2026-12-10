@@ -5,7 +5,10 @@ declare module "bun:jsc" {
   function generateHeapSnapshotForDebugging(): GcDebuggingSnapshot;
 }
 
-/** Fields per entry in JSC's `GCDebugging` heap snapshot (format version 3). */
+/** The heap snapshot format the strides and offsets below describe. */
+const SNAPSHOT_VERSION = 3;
+const SNAPSHOT_TYPE = "GCDebugging";
+/** Fields per entry in that format. */
 const NODE_FIELDS = 7;
 const EDGE_FIELDS = 4;
 const ROOT_FIELDS = 3;
@@ -21,10 +24,17 @@ const ROOT_REASON = 1;
 /** Edge types whose data indexes `edgeNames`. */
 const NAMED_EDGE_TYPES: ReadonlySet<string> = new Set(["Property", "Variable"]);
 const INDEX_EDGE_TYPE = "Index";
-/** A `WeakRef` reports its target while a `deref()` keeps it for the current job: not a retainer. */
+const INTERNAL_EDGE_TYPE = "Internal";
+/**
+ * A `WeakRef` reports its target as its one internal edge to a cell other than its structure
+ * while a `deref()` in the snapshot's job keeps it. That edge is weak; its properties are not.
+ */
 const WEAK_REF_CLASS = "WeakRef";
+const STRUCTURE_CLASS = "Structure";
 
 interface GcDebuggingSnapshot {
+  readonly version: number;
+  readonly type: string;
   readonly nodes: readonly number[];
   readonly nodeClassNames: readonly string[];
   readonly edges: readonly number[];
@@ -47,8 +57,8 @@ interface Step {
  * precise roots: strong handles such as timers, wrappers with pending activity such as open
  * ports and `BroadcastChannel` listeners, `Atomics.waitAsync` waiters, compiler plans not yet
  * installed (`JITWorkList`), and protected values such as the global object. Stack words are not
- * among them. A live target with no path from a root is therefore held by the stack scan alone,
- * not by any reference the code keeps.
+ * among them. A live target with no path from a root in one snapshot points at the stack scan,
+ * but that is no proof: the snapshot shows one shortest path, not every holder.
  */
 export class RetentionProbe {
   /** A property key no other object carries: the snapshot edge it names finds the target. */
@@ -66,8 +76,9 @@ export class RetentionProbe {
   }
 
   /**
-   * A shortest path from a precise root to the target, as text, or `undefined` when there is
-   * none: the target was collected, or only the conservative stack scan holds it.
+   * A shortest path from a precise root to the target, as text, or `undefined` when this
+   * snapshot has none: the target was collected, or no precise root reaches it, as when only
+   * the conservative stack scan holds it. Throws on a snapshot format it cannot read.
    *
    * The snapshot runs in a later task, while the caller is suspended in this call. The pending
    * call sits on the global object meanwhile, so everything the caller still holds, its locals
@@ -80,7 +91,7 @@ export class RetentionProbe {
     holder[heldKey] = pending.resolve;
     setTimeout(() => {
       try {
-        pending.resolve(generateHeapSnapshotForDebugging());
+        pending.resolve(checkedSnapshot(generateHeapSnapshotForDebugging()));
       } catch (error) {
         pending.reject(error);
       } finally {
@@ -92,6 +103,23 @@ export class RetentionProbe {
     if (target === undefined) return undefined;
     return describePath(snapshot, nodeClasses(snapshot), target);
   }
+}
+
+/** `snapshot`, refused unless its format is the one this parser reads. */
+function checkedSnapshot(snapshot: GcDebuggingSnapshot): GcDebuggingSnapshot {
+  const shaped =
+    snapshot.nodes.length % NODE_FIELDS === 0 &&
+    snapshot.edges.length % EDGE_FIELDS === 0 &&
+    snapshot.roots.length % ROOT_FIELDS === 0;
+  if (snapshot.version === SNAPSHOT_VERSION && snapshot.type === SNAPSHOT_TYPE && shaped) {
+    return snapshot;
+  }
+  const shape = shaped ? "" : " with tables of another shape";
+  throw new Error(
+    `RetentionProbe reads ${SNAPSHOT_TYPE} heap snapshot version ${SNAPSHOT_VERSION}, but this ` +
+      `Bun produced ${snapshot.type} version ${snapshot.version}${shape}; update the format ` +
+      "constants in tests/precise-retainers.ts.",
+  );
 }
 
 /** The object holding the one property edge named `name`. */
@@ -123,15 +151,25 @@ function edgeName(snapshot: GcDebuggingSnapshot, index: number): string {
   return type === INDEX_EDGE_TYPE ? `[${data}]` : type;
 }
 
-/** Every retainer of each node, skipping weak references. */
+function isWeakTarget(
+  snapshot: GcDebuggingSnapshot,
+  classOf: ReadonlyMap<number, string>,
+  index: number,
+): boolean {
+  if (classOf.get(snapshot.edges[index + EDGE_FROM]!) !== WEAK_REF_CLASS) return false;
+  if (snapshot.edgeTypes[snapshot.edges[index + EDGE_TYPE]!] !== INTERNAL_EDGE_TYPE) return false;
+  return classOf.get(snapshot.edges[index + EDGE_TO]!) !== STRUCTURE_CLASS;
+}
+
+/** Every retainer of each node, except a `WeakRef`'s weak target edge. */
 function incomingEdges(
   snapshot: GcDebuggingSnapshot,
   classOf: ReadonlyMap<number, string>,
 ): Map<number, Step[]> {
   const incoming = new Map<number, Step[]>();
   for (let i = 0; i < snapshot.edges.length; i += EDGE_FIELDS) {
+    if (isWeakTarget(snapshot, classOf, i)) continue;
     const from = snapshot.edges[i + EDGE_FROM]!;
-    if (classOf.get(from) === WEAK_REF_CLASS) continue;
     const to = snapshot.edges[i + EDGE_TO]!;
     const steps = incoming.get(to) ?? [];
     steps.push({ from, name: edgeName(snapshot, i) });
