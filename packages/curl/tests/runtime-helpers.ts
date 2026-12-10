@@ -12,6 +12,7 @@ import {
 } from "../../waffle/proc/worker-client.ts";
 import type { HostCommandContext } from "../../waffle/proc/command.ts";
 import type { CurlPackageFiles } from "../src/index.ts";
+import { publishHostSpawn } from "../../waffle/proc/owner/host-spawn.ts";
 
 const cleanups: Array<() => void | Promise<void>> = [];
 const gates: Array<() => void> = [];
@@ -100,7 +101,7 @@ export async function shell(runtime: Runtime) {
         { parent: 2, child: 2 },
       ],
     ) {
-      const pid = await client.spawnAsync(transport.pid, {
+      const pid = await publishHostSpawn(client, transport.pid, {
         executable,
         argv: [executable].concat(args),
         cwd,

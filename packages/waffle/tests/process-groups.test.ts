@@ -47,6 +47,7 @@ import {
 } from "../proc/worker-client.js";
 import type { FakeKernel } from "./fixtures/authority-lane.js";
 import { createOwnerHarness, type OwnerHarness } from "./owner-harness.js";
+import { publishHostSpawn } from "../proc/owner/host-spawn.js";
 
 const SIGUSR1 = 10;
 const SIGTERM = 15;
@@ -162,7 +163,7 @@ function createProcessTree(options: TreeOptions = {}) {
     return found;
   };
   const spawn = async (parent: number, overrides: Partial<SpawnRequest> = {}) => {
-    const pid = await client(parent).spawnAsync(parent, spawnBody(overrides));
+    const pid = await publishHostSpawn(client(parent), parent, spawnBody(overrides));
     transport(pid);
     return pid;
   };
@@ -743,9 +744,11 @@ describe("Addendum C R1 #1 interleavings during SPAWN_FDS", () => {
     const slotsBefore = directorySlots(tree.root.directory).length;
 
     // Start spawning a child into `leader`'s group; it passes Turn P and parks in SPAWN_FDS.
-    const pendingSpawn = tree
-      .client(sibling)
-      .spawnAsync(sibling, spawnBody({ pgroup: leader, fds: [{ parent: fd, child: 3 }] }));
+    const pendingSpawn = publishHostSpawn(
+      tree.client(sibling),
+      sibling,
+      spawnBody({ pgroup: leader, fds: [{ parent: fd, child: 3 }] }),
+    );
     await parked.promise;
 
     // While Turn P is parked and `leader`'s group still exists, a non-session-leader can join it.
@@ -786,9 +789,11 @@ describe("Addendum C R1 #1 interleavings during SPAWN_FDS", () => {
     const fd = tree.openVfsFd(parent);
 
     // Parent starts an inherited spawn that parks in SPAWN_FDS.
-    const pendingSpawn = tree
-      .client(parent)
-      .spawnAsync(parent, spawnBody({ fds: [{ parent: fd, child: 3 }] }));
+    const pendingSpawn = publishHostSpawn(
+      tree.client(parent),
+      parent,
+      spawnBody({ fds: [{ parent: fd, child: 3 }] }),
+    );
     await parked.promise;
 
     // While parked, root moves `parent` into its own new process group.

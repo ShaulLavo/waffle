@@ -31,7 +31,6 @@ import {
   atomicsLoad,
   atomicsStore,
   atomicsWait,
-  atomicsWaitAsync,
   typedArrayBuffer,
   typedArrayByteLength,
   typedArrayByteOffset,
@@ -229,7 +228,7 @@ export function ownerAttachmentPort(owner: WorkerProcessOwner): OwnerAttachmentP
   return bindOwnerAttachmentPort(owner.attachments, () => turns.lane.announce());
 }
 /** A spawn read and described at call time, waiting for its turn on the owner lane. */
-interface DescribedSpawn {
+export interface DescribedSpawn {
   readonly owner: WorkerProcessOwner;
   readonly turns: OwnerLaneTurns;
   readonly description: WorkerSpawnDescription | undefined;
@@ -490,77 +489,6 @@ export class WorkerProcessClient {
       throw spawnError(error);
     }
   }
-  /**
-   * Spawn for a caller that must not block, such as a root client on the page. Spawns over one
-   * owner lane run one at a time, in call order.
-   */
-  spawnAsync(parentPid: number, request: SpawnRequest, signal?: AbortSignal): Promise<number> {
-    if (signal?.aborted) {
-      return Promise.reject(new ProcessError(ProcessErrno.CANCELED, "spawn cancelled"));
-    }
-    let spawn: DescribedSpawn;
-    try {
-      // The request and its descriptors are read now; a queued turn only publishes.
-      spawn = this.describeOwnerSpawn(parentPid, request);
-    } catch (error) {
-      return Promise.reject(spawnError(error));
-    }
-    return this.queueSpawnOnLane(spawn, signal);
-  }
-  private queueSpawnOnLane(spawn: DescribedSpawn, signal?: AbortSignal): Promise<number> {
-    const previous = spawn.turns.tail;
-    let started = false;
-    const settled = Promise.withResolvers<number>();
-    const onQueuedAbort = () => {
-      if (started) return;
-      settled.reject(new ProcessError(ProcessErrno.CANCELED, "spawn cancelled"));
-    };
-    signal?.addEventListener("abort", onQueuedAbort, { once: true });
-    const turn = previous.then(() => {
-      started = true;
-      signal?.removeEventListener("abort", onQueuedAbort);
-      return this.spawnOnLane(spawn, signal);
-    });
-    spawn.turns.tail = turn.catch(() => {});
-    void turn.then(settled.resolve, settled.reject);
-    return settled.promise;
-  }
-  private async spawnOnLane(spawn: DescribedSpawn, signal?: AbortSignal): Promise<number> {
-    if (signal?.aborted) throw new ProcessError(ProcessErrno.CANCELED, "spawn cancelled");
-    let ticket: OwnerSpawnTicket;
-    try {
-      ticket = this.publishSpawn(spawn);
-    } catch (error) {
-      throw spawnError(error);
-    }
-    return this.awaitSpawnAsync(ticket, signal);
-  }
-  private pollSpawnTicket(ticket: OwnerSpawnTicket, signal?: AbortSignal): number | undefined {
-    const result = ticket.poll();
-    if (result !== undefined) return result;
-    this.checkAlive();
-    if (signal?.aborted && ticket.cancel()) {
-      throw new ProcessError(ProcessErrno.CANCELED, "spawn cancelled");
-    }
-    return undefined;
-  }
-  private async awaitSpawnAsync(ticket: OwnerSpawnTicket, signal?: AbortSignal): Promise<number> {
-    const wakeOnAbort = () => wakeWorkerProcess(this.options.transport);
-    signal?.addEventListener("abort", wakeOnAbort, { once: true });
-    try {
-      for (;;) {
-        const sequence = atomicsLoad(this.wake, 0);
-        const result = this.pollSpawnTicket(ticket, signal);
-        if (result !== undefined) return result;
-        await atomicsWaitAsync(this.wake, 0, sequence).value;
-      }
-    } catch (error) {
-      ticket.cancel();
-      throw spawnError(error);
-    } finally {
-      signal?.removeEventListener("abort", wakeOnAbort);
-    }
-  }
   private awaitSpawn(ticket: OwnerSpawnTicket): number {
     const waitWord = this.park ?? this.wake;
     for (;;) {
@@ -576,9 +504,13 @@ export class WorkerProcessClient {
    * nothing new: the owner retains the child's pipe ends and clones its kernel fds.
    */
   requestSpawn(parentPid: number, request: SpawnRequest): OwnerSpawnTicket {
-    return this.publishSpawn(this.describeOwnerSpawn(parentPid, request));
+    return this.publishSpawn(this.prepareSpawn(parentPid, request));
   }
-  private describeOwnerSpawn(parentPid: number, request: SpawnRequest): DescribedSpawn {
+  /**
+   * Read and describe one spawn now, for a caller that publishes it later on its lane's turn:
+   * the request and its descriptors are read at call time, so a later close cannot change them.
+   */
+  prepareSpawn(parentPid: number, request: SpawnRequest): DescribedSpawn {
     const owner = this.options.processOwner;
     const turns = this.ownerTurns();
     if (!owner || !turns)
@@ -587,13 +519,8 @@ export class WorkerProcessClient {
     const plan = this.ownerRequest(parentPid, request, description);
     return { owner, turns, description, plan, body: encodeOwnerRequest(plan.request) };
   }
-  private publishSpawn({
-    owner,
-    turns,
-    description,
-    plan,
-    body,
-  }: DescribedSpawn): OwnerSpawnTicket {
+  /** Publish a prepared spawn on its owner lane; the ticket settles with the child's pid. */
+  publishSpawn({ owner, turns, description, plan, body }: DescribedSpawn): OwnerSpawnTicket {
     const ticket = publishOwnerSpawnTicket(
       owner,
       turns.lane,
