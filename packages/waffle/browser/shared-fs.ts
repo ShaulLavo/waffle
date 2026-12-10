@@ -1854,17 +1854,30 @@ export class SharedFilesystem {
   serveKernelEndpoints(server: KernelEndpointServer): Promise<void> {
     this.endpointServer = server;
     return this.host.serveKernelEndpoints({
-      map: (pipeId) => {
-        const handle = this.kernelStopped ? undefined : server.map(pipeId);
-        if (handle) this.kernelPipes.set(pipeId, handle);
-        return handle;
-      },
+      map: (pipeId, installer) => this.kernelMapped(server, pipeId, installer),
       unmap: (pipeId) => this.kernelUnmapped(pipeId),
       fault: (error) => server.fault(error),
       cursor: (cursorId, installer) =>
         this.kernelStopped ? Promise.resolve(undefined) : server.cursor(cursorId, installer),
       cursorReleased: (cursorId) => server.cursorReleased(cursorId),
     });
+  }
+
+  /** A map that waited past the kernel's stop lets the pipe go: the stop already unmapped the rest. */
+  private async kernelMapped(
+    server: KernelEndpointServer,
+    pipeId: string,
+    installer: number,
+  ): Promise<PipeSharedHandle | undefined> {
+    if (this.kernelStopped) return undefined;
+    const handle = await server.map(pipeId, installer);
+    if (!handle) return undefined;
+    if (this.kernelStopped) {
+      server.unmap(pipeId);
+      return undefined;
+    }
+    this.kernelPipes.set(pipeId, handle);
+    return handle;
   }
 
   private kernelUnmapped(pipeId: string): void {
