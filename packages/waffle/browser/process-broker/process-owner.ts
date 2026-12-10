@@ -512,6 +512,14 @@ export class ProcessOwnerHost {
     this.postQuietly({ type: OwnerControlType.TTY_RELEASE_TRANSFER, root, transferId });
   }
 
+  /**
+   * The fs kernel saw the process's last slot of terminal endpoint `endpointId` close in a lane
+   * that did not release it: release the hold the epoch of fs context `contextKey` keeps.
+   */
+  releaseTtyHold(contextKey: number, endpointId: number): void {
+    this.postQuietly({ type: OwnerControlType.TTY_RELEASE_HOLD, contextKey, endpointId });
+  }
+
   /** Notify the owner that a session leader exited (idempotent). */
   notifyTtySessionLeaderExit(root: number, sessionId: number): void {
     this.postQuietly({ type: OwnerControlType.TTY_SESSION_LEADER_EXIT, root, sessionId });

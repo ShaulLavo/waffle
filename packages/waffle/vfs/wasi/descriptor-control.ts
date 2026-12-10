@@ -112,12 +112,12 @@ export interface VfsDescriptorControlHost {
   /** Re-point `handle`'s record at kernel fd `fd`, which `description` describes. */
   moveOpenHandle(handle: FileHandle, fd: number, description: SlotDescription): void;
   /**
-   * The kernel holds the pipe-end ring of `handle`'s slot for this lane: a close of the handle that
-   * the kernel says releases it here runs `release`.
+   * The kernel holds the endpoint of `handle`'s slot (a pipe end's ring or a terminal's hold) for
+   * this lane: a close of the handle that the kernel says releases it here runs `release`.
    */
-  holdRing(handle: FileHandle, release: () => void): void;
-  /** The ring release `handle` holds, if any. */
-  ringHold(handle: FileHandle): (() => void) | undefined;
+  holdEndpoint(handle: FileHandle, release: () => void): void;
+  /** The endpoint release `handle` holds, if any. */
+  endpointHold(handle: FileHandle): (() => void) | undefined;
   /** Where this lane publishes synthetic files' shared cursors, if anything serves them. */
   cursorPublisher(): CursorPublisher | undefined;
 }
@@ -149,29 +149,32 @@ function installWithCursor(
 }
 
 /**
- * Tie `endpoint`'s ring to `binding`'s handle when the install handed it to the kernel: the
- * reply marks the slot `relay` once the kernel holds the ring.
+ * Tie `endpoint`'s reference to `binding`'s handle when the install handed it to the kernel: the
+ * reply marks the slot `relay` once the kernel holds a pipe end's ring or a terminal's hold.
  */
-function holdInstalledRing(
+function holdInstalledEndpoint(
   host: VfsDescriptorControlHost,
   endpoint: KernelEndpoint | undefined,
   description: SlotDescription,
   binding: KernelBinding,
 ): KernelBinding {
-  if (description.relay && endpoint?.ring !== undefined && endpoint.holdRing) {
-    host.holdRing(binding.handle, endpoint.holdRing());
-  }
+  if (description.relay && endpoint?.hold) host.holdEndpoint(binding.handle, endpoint.hold());
   return binding;
 }
 
-/** A copy of `source`'s handle names the same held ring. */
-function shareRingHold(
+/** A terminal endpoint that hands the kernel its hold as it installs. */
+function heldTerminal(endpoint: KernelEndpoint): boolean {
+  return endpoint.slotKind === SlotKind.TTY && endpoint.hold !== undefined;
+}
+
+/** A copy of `source`'s handle names the same held endpoint. */
+function shareEndpointHold(
   host: VfsDescriptorControlHost,
   source: FileHandle,
   binding: KernelBinding,
 ): KernelBinding {
-  const hold = host.ringHold(source);
-  if (hold) host.holdRing(binding.handle, hold);
+  const hold = host.endpointHold(source);
+  if (hold) host.holdEndpoint(binding.handle, hold);
   return binding;
 }
 
@@ -248,7 +251,7 @@ export function createVfsDescriptorControl(
           attenuateWasiBase: options?.attenuateWasiRights,
           minFd: options?.minFd,
         });
-        return shareRingHold(host, srcHandle, described(description, src.nodeKind));
+        return shareEndpointHold(host, srcHandle, described(description, src.nodeKind));
       });
     },
     placeHandle: (srcHandle, target, options) => {
@@ -256,7 +259,7 @@ export function createVfsDescriptorControl(
       if (!src) return -EBADF;
       return slotCall(() => {
         const replacedHold =
-          options.replaced === undefined ? undefined : host.ringHold(options.replaced);
+          options.replaced === undefined ? undefined : host.endpointHold(options.replaced);
         const { description, releaseReplaced } = dup2Slot(client, src.fd, target, {
           cloexec: options.cloexec,
           move: options.move,
@@ -267,7 +270,7 @@ export function createVfsDescriptorControl(
         // The replaced slot is gone: forget its record before a record names the new one.
         if (options.replaced !== undefined) host.discardOpenHandle(options.replaced);
         if (!options.move)
-          return shareRingHold(host, srcHandle, described(description, src.nodeKind));
+          return shareEndpointHold(host, srcHandle, described(description, src.nodeKind));
         host.moveOpenHandle(srcHandle, target, description);
         return bindingFor(srcHandle, target, undefined, description);
       });
@@ -283,11 +286,13 @@ export function createVfsDescriptorControl(
             grant,
             ...(targetFd === undefined ? {} : { targetFd }),
             ...(endpoint.ring === undefined ? {} : { ring: endpoint.ring }),
+            ...(heldTerminal(endpoint) ? { held: true } : {}),
+            ...(endpoint.viaCtty ? { viaCtty: true } : {}),
             ...(cursor === undefined ? {} : { cursor }),
           }),
         );
         const binding = described(description, ENDPOINT_NODE_KIND);
-        return holdInstalledRing(host, endpoint, description, binding);
+        return holdInstalledEndpoint(host, endpoint, description, binding);
       }),
     installPipe: (readBase, writeBase, cloexec, ends) =>
       slotCall(() => {
@@ -296,8 +301,8 @@ export function createVfsDescriptorControl(
         const rings = read && write ? ([read, write] as const) : undefined;
         const slots = installPipeSlots(client, readBase, writeBase, cloexec, rings);
         return [
-          holdInstalledRing(host, ends?.[0], slots[0], described(slots[0], ENDPOINT_NODE_KIND)),
-          holdInstalledRing(host, ends?.[1], slots[1], described(slots[1], ENDPOINT_NODE_KIND)),
+          holdInstalledEndpoint(host, ends?.[0], slots[0], described(slots[0], ENDPOINT_NODE_KIND)),
+          holdInstalledEndpoint(host, ends?.[1], slots[1], described(slots[1], ENDPOINT_NODE_KIND)),
         ] as const;
       }),
     slotOccupied: (fd) => {
@@ -328,6 +333,7 @@ export function createVfsDescriptorControl(
           append: description.append,
           relay: description.relay,
           directoryWake: description.directoryWake,
+          viaCtty: description.viaCtty,
         };
       }),
     closeSlot: (fd) => {

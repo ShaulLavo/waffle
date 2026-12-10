@@ -809,6 +809,23 @@ interface HostCursorReleasedNotification {
   readonly cursor: string;
 }
 
+/** The notifications the kernel sends the page about the terminal endpoints it holds. */
+export const TerminalEventType = objectFreeze({
+  RELEASED: "terminal-released",
+} as const);
+type TerminalEventType = (typeof TerminalEventType)[keyof typeof TerminalEventType];
+
+/**
+ * The process's last slot of terminal endpoint `endpointId` closed in a lane that did not release
+ * its hold: the page has the process owner release the hold it keeps for the epoch of fs context
+ * `installer`, whose lane installed the endpoint. Once that epoch ended, nothing is left to release.
+ */
+interface HostTerminalReleasedNotification {
+  readonly type: typeof TerminalEventType.RELEASED;
+  readonly endpointId: number;
+  readonly installer: number;
+}
+
 /** Watch notification for a lane parked on `directory.wake` with `WORD_WATCH_KICK_ARMED`. */
 interface HostWatchWakeNotification {
   readonly type: "watch-wake";
@@ -829,6 +846,7 @@ export type KernelWorkerNotification =
   | HostPipeRingFaultNotification
   | HostCursorRequestNotification
   | HostCursorReleasedNotification
+  | HostTerminalReleasedNotification
   | HostWatchWakeNotification;
 
 /** A notification about the pipe rings the kernel holds. */
@@ -847,6 +865,15 @@ const CURSOR_EVENT_TYPES: ReadonlySet<string> = new Set(Object.values(CursorEven
 
 export function isCursorEvent(data: KernelWorkerNotification): data is CursorEvent {
   return CURSOR_EVENT_TYPES.has(data.type);
+}
+
+/** A notification about the terminal endpoints the kernel holds. */
+export type TerminalEvent = Extract<KernelWorkerNotification, { readonly type: TerminalEventType }>;
+
+const TERMINAL_EVENT_TYPES: ReadonlySet<string> = new Set(Object.values(TerminalEventType));
+
+export function isTerminalEvent(data: KernelWorkerNotification): data is TerminalEvent {
+  return TERMINAL_EVENT_TYPES.has(data.type);
 }
 
 /** Posts one notification to the page, moving `transfer` with it. */

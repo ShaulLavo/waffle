@@ -1,11 +1,11 @@
-import type { PipeRingRelease } from "../kernel/pipe-ring-holds.js";
+import type { EndpointRelease } from "../kernel/endpoint-holds.js";
 import { ReplyFlagBit, WORD_REPLY_FLAGS } from "./lane-layout.js";
 
 /** Ring releases a reply handed a lane, with the reply flags that carried them. */
 interface HandedOver {
   /** The control words of the attachment the reply published on. */
   readonly ctrl: Int32Array;
-  readonly releases: readonly PipeRingRelease[];
+  readonly releases: readonly EndpointRelease[];
   readonly replyFlags: number;
 }
 
@@ -21,7 +21,7 @@ export class ReleaseHandover {
   handOver(
     laneId: number,
     ctrl: Int32Array,
-    releases: readonly PipeRingRelease[],
+    releases: readonly EndpointRelease[],
     replyFlags: number,
   ): void {
     if (releases.length > 0) this.lanes.set(laneId, { ctrl, releases, replyFlags });

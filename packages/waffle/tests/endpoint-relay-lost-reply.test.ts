@@ -1,18 +1,8 @@
 import { expect, test } from "bun:test";
-import type { SharedFilesystem } from "../browser/shared-fs.js";
 import { EAGAIN } from "../core/control/errno.js";
 import type { Stream } from "../core/descriptors.js";
 import { PipeDirection } from "../core/slot-kind.js";
-import type { VfsConnection, VfsIdentity } from "../vfs/runtime-bridge.js";
-import {
-  LaneState,
-  ReplyFlagBit,
-  VfsOpcode,
-  WORD_REPLY_FLAGS,
-  WORD_STATE,
-} from "../vfs/transport/lane-layout.js";
-import { createKernelLane, type KernelLane } from "./fixtures/kernel-lane.js";
-import { relayLanePreview1 } from "./fixtures/relay-lane-ops.js";
+import type { KernelLane } from "./fixtures/kernel-lane.js";
 import {
   eventually,
   PIPE_PID,
@@ -20,54 +10,12 @@ import {
   tryReadStream,
   withRelayLanes,
 } from "./fixtures/relay-lanes.js";
+import { siblingLane } from "./fixtures/sibling-lane.js";
 
 // A thread of the process holds a pipe end and closes its last slot. The kernel's reply tells the
 // thread to release the ring. Whichever of the thread and the kernel claims that reply releases
 // the ring, exactly once: the kernel when the thread goes before reading the reply, the thread
 // when it read the reply before it went.
-
-const LANE_CONTROL_WORDS = 64;
-
-class LaneGone extends Error {}
-
-/** A thread's lane that can go away right after it publishes its next close. */
-interface SiblingLane {
-  readonly lane: KernelLane;
-  readonly connection: VfsConnection;
-  /**
-   * Publish a close of `fd` and stop before reading its reply, which asks for a release. The
-   * caller then ends the lane's attachment.
-   */
-  closeUncollected(fd: number): Promise<void>;
-}
-
-function siblingLane(sharedFs: SharedFilesystem, identity: VfsIdentity): SiblingLane {
-  const connection = sharedFs.connectSibling(identity);
-  let leaving = false;
-  const lane = createKernelLane({ client: connection, dispose() {} }, relayLanePreview1(), {
-    sibling: true,
-    onRequest: (opcode) => {
-      if (leaving && opcode === VfsOpcode.CLOSE) throw new LaneGone();
-    },
-  });
-  return {
-    lane,
-    connection,
-    async closeUncollected(fd) {
-      leaving = true;
-      try {
-        lane.call("fd_close", fd);
-      } catch (error) {
-        if (!(error instanceof LaneGone)) throw error;
-      }
-      const ctrl = new Int32Array(connection.sab, 0, LANE_CONTROL_WORDS);
-      await eventually(() => Atomics.load(ctrl, WORD_STATE), LaneState.DONE);
-      expect(Atomics.load(ctrl, WORD_REPLY_FLAGS) & ReplyFlagBit.RELEASE_HERE).toBe(
-        ReplyFlagBit.RELEASE_HERE,
-      );
-    },
-  };
-}
 
 function streamOf(lane: KernelLane, fd: number): Stream {
   return lane.wasi.descriptors.get(fd)!.resource as Stream;

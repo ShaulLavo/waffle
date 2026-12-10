@@ -90,6 +90,7 @@ export function makeS2a2OwnerEnv(
   const contextKey = options.contextKey ?? 1;
   const image: OwnerImage = {
     key: 1,
+    holder: 1,
     root: {
       key: 1,
       directory: root.directory,

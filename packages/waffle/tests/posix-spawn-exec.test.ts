@@ -4304,6 +4304,7 @@ describe("S1c Round 4 & Round 5 review coverage (ordered alias export, deferred 
           grant: { base: WASI_GRANT_ALL, inheriting: WASI_GRANT_ALL },
           relay: false,
           directoryWake: false,
+          viaCtty: false,
           directory: true,
           append: false,
         },

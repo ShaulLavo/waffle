@@ -120,6 +120,7 @@ export { installWorkerBindings } from "./filesystem-codec.js";
 import {
   bindWorkerTtyTransport,
   openWorkerTtyDevice,
+  TtySignalClaim,
   type OwnerTtyClientTransport,
 } from "./tty/client.js";
 export { workerProcessTtyTable } from "./tty/client.js";
@@ -1435,6 +1436,9 @@ export class WorkerProcessClient {
       this.wake,
       () => this.options.signalView?.signals ?? this.signals,
       () => this.checkAlive(),
+      // A process client serves its process's main image; a thread image's terminal transport
+      // takes `TtySignalClaim.PROCESS_WIDE`.
+      TtySignalClaim.MAIN,
       this.options.allocateShared,
       this.options.parkIfStopped,
       this.signals,

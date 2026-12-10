@@ -101,10 +101,12 @@ export class KernelMappedPipes {
 /**
  * Serve the page's pipes to the fs kernel, which counts as a mapper of each pipe's root
  * directory in `ledger` until it lets the pipe go, and the synthetic-file cursors guests posted.
+ * A terminal hold the kernel retires goes to `releaseTerminal`, which hands it to the process owner.
  */
 export function kernelEndpointServer(
   { pipes, cursors }: Pick<ServedAttachments, "pipes" | "cursors">,
   ledger: KernelMappedPipes,
+  releaseTerminal: (endpointId: number, installer: number) => void,
   report: (error: unknown) => void,
 ): KernelEndpointServer {
   return {
@@ -124,5 +126,6 @@ export function kernelEndpointServer(
     fault: report,
     cursor: (cursorId, installer) => cursors.cursor(cursorId, installer),
     cursorReleased: (cursorId) => cursors.released(cursorId),
+    terminalReleased: releaseTerminal,
   };
 }
