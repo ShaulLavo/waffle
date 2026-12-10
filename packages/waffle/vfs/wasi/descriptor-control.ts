@@ -236,7 +236,9 @@ export function createVfsDescriptorControl(
       return status !== undefined && status !== SLOT_CLOSED;
     },
     listSlots: () => {
-      if (client.awaitingAttach()) client.settleAttachSync();
+      // As in `slotOccupied`: the slot table reads nothing until the attach is acknowledged, and
+      // settling returns at once when it already is.
+      client.settleAttachSync();
       return client.listSlots();
     },
     adoptSlot: (fd) =>
