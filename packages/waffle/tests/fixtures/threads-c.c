@@ -1,4 +1,5 @@
 #include <assert.h>
+#include <netdb.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdatomic.h>
@@ -24,6 +25,11 @@ static void *child(void *argument) {
   volatile uint32_t stack[4] = {id, id + 1, id + 2, id + 3};
   assert(atomic_load_explicit(&main_static, memory_order_seq_cst) == main_sentinel);
   tls_value = 100 + id;
+  // h_errno is per thread: this thread starts at 0 although the main thread set
+  // HOST_NOT_FOUND, and the stock resolver stub's NO_RECOVERY stays on this thread.
+  assert(h_errno == 0);
+  assert(gethostbyname("a.test") == NULL);
+  assert(h_errno == NO_RECOVERY);
   atomic_store_explicit(&stack_addresses[id - 1], (uintptr_t)&stack[0], memory_order_seq_cst);
   atomic_store_explicit(&tls_addresses[id - 1], (uintptr_t)&tls_value, memory_order_seq_cst);
   atomic_fetch_add_explicit(&progress, 1, memory_order_seq_cst);
@@ -33,6 +39,7 @@ static void *child(void *argument) {
          atomic_load_explicit(&expected_progress, memory_order_seq_cst));
   assert(stack[0] == id);
   assert(tls_value == 100 + id);
+  assert(h_errno == NO_RECOVERY);
   return (void *)(uintptr_t)(100 + id);
 }
 
@@ -68,6 +75,7 @@ static void pair(void) {
   assert((uintptr_t)second_result == 102);
   assert(atomic_load_explicit(&progress, memory_order_seq_cst) == 2);
   assert(tls_value == 901);
+  assert(h_errno == HOST_NOT_FOUND);
   assert(atomic_load_explicit(&main_static, memory_order_seq_cst) == main_sentinel);
 }
 
@@ -92,12 +100,14 @@ static void nested(void) {
   assert(pthread_join(outer, NULL) == 0);
   assert(atomic_load_explicit(&progress, memory_order_seq_cst) == 1);
   assert(tls_value == 901);
+  assert(h_errno == HOST_NOT_FOUND);
   assert(atomic_load_explicit(&main_static, memory_order_seq_cst) == main_sentinel);
 }
 
 static int run_mode(const char *mode) {
   atomic_store_explicit(&main_static, main_sentinel, memory_order_seq_cst);
   tls_value = 901;
+  h_errno = HOST_NOT_FOUND;
   if (mode[0] == 'p' && mode[1] == 'a' && mode[2] == 'i' && mode[3] == 'r' && mode[4] == '\0') {
     pair();
   } else if (mode[0] == 'r' && mode[1] == 'e' && mode[2] == 'p' && mode[3] == 'e' && mode[4] == 'a' && mode[5] == 't' && mode[6] == '\0') {
