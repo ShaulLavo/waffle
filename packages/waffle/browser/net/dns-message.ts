@@ -22,6 +22,7 @@ const CLASS_IN = 1;
 /** The record types a name lookup asks for (RFC 1035 §3.2.2, RFC 3596 §2.1). */
 export const DnsType = {
   A: 1,
+  CNAME: 5,
   AAAA: 28,
 } as const;
 export type DnsType = (typeof DnsType)[keyof typeof DnsType];
@@ -326,26 +327,55 @@ export function responseRcode(response: Uint8Array): number {
   return u16(response, Header.Flags) & RCODE_MASK;
 }
 
+/** One Answer-section record as musl's `__dns_parse` hands it to its callback. */
+export interface ParsedRecord {
+  /** The low byte of TYPE: musl passes `p[1]`. */
+  readonly type: number;
+  readonly data: Uint8Array;
+}
+
+/** Bytes a question needs after its name, and an answer record after its name, in musl's checks. */
+const PARSE_QUESTION_TAIL = 6;
+const PARSE_RECORD_TAIL = 12;
+/** Bytes after a name's last byte: the root label or the second byte of a pointer. */
+const PARSE_QUESTION_SKIP = 5;
+const LABEL_BYTE_MAX = 127;
+const TYPE_LOW = 1;
+const RDLENGTH_HIGH = 8;
+const RDLENGTH_LOW = 9;
+const BYTE_BITS = 8;
+
+/** musl's name skip: past every byte from 1 to 127, stopping at a root or pointer byte. */
+function skipParsedName(response: Uint8Array, from: number): number {
+  let at = from;
+  while (at < response.byteLength && (response[at]! - 1) >>> 0 < LABEL_BYTE_MAX) at++;
+  return at;
+}
+
 /**
- * The RDATA of each Answer-section record of `type` in `response`, in order, whatever its owner
- * name, as musl's `__dns_parse` hands records to `getaddrinfo`. Reading stops at the first record
- * that does not parse.
+ * Each Answer-section record of `response` in order, read exactly as musl 1.2.6's `__dns_parse`
+ * (src/network/dns_parse.c) reads them for `getaddrinfo`: owner names and classes are not checked,
+ * and reading stops where musl's would return -1. A reply with a nonzero RCODE has none.
  */
-export function answerData(response: Uint8Array, type: DnsType): Uint8Array[] {
-  const found: Uint8Array[] = [];
-  const read = readQuestion(response);
-  if (!read) return found;
-  let at = read.end;
-  for (let i = u16(response, Header.Answers); i > 0; i--) {
-    const name = readName(response, at);
-    if (!name || name.end + RECORD_FIXED > response.byteLength) return found;
-    const data = name.end + RECORD_FIXED;
-    const next = data + u16(response, name.end + RECORD_RDLENGTH);
-    if (next > response.byteLength) return found;
-    if (u16(response, name.end) === type) found.push(response.slice(data, next));
-    at = next;
+export function* parsedAnswers(response: Uint8Array): Generator<ParsedRecord, void, undefined> {
+  const length = response.byteLength;
+  if (length < DNS_HEADER_BYTES || responseRcode(response) !== DnsRcode.NoError) return;
+  let at = DNS_HEADER_BYTES;
+  for (let questions = u16(response, Header.Questions); questions > 0; questions--) {
+    at = skipParsedName(response, at);
+    if (at > length - PARSE_QUESTION_TAIL) return;
+    at += PARSE_QUESTION_SKIP + (response[at] === 0 ? 0 : 1);
   }
-  return found;
+  for (let answers = u16(response, Header.Answers); answers > 0; answers--) {
+    at = skipParsedName(response, at);
+    if (at > length - PARSE_RECORD_TAIL) return;
+    at += response[at] === 0 ? 1 : 2;
+    const rdlength = (response[at + RDLENGTH_HIGH]! << BYTE_BITS) | response[at + RDLENGTH_LOW]!;
+    if (rdlength + RECORD_FIXED > length - at) return;
+    const data = at + RECORD_FIXED;
+    yield { type: response[at + TYPE_LOW]!, data: response.subarray(data, data + rdlength) };
+    at = data + rdlength;
+  }
 }
 
 /** A copy of `message` carrying transaction ID `id`. */

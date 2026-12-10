@@ -17,7 +17,7 @@ test("native Bun embedders use lookup through prepared Node package exports", ()
     });
     const network = await runtime.network();
     try {
-      assert.deepEqual(await network.lookup("localhost", { family: 0, hints: 0 }), [{ address: "127.0.0.1", family: 4 }, { address: "::1", family: 6 }]);
+      assert.deepEqual(await network.lookup("localhost", { family: 0, hints: 0 }), [{ address: "::1", family: 6 }, { address: "127.0.0.1", family: 4 }]);
       assert.deepEqual(await network.lookup("::1"), [{ address: "::1", family: 6 }]);
       const resolve = async (query) => { const reply = query.slice(); reply[2] |= 0x80; reply[3] = 0x83; return reply; };
       await assert.rejects(network.lookup("example.com", { egress: { resolve } }), error => error instanceof RuntimeNetworkLookupError &&

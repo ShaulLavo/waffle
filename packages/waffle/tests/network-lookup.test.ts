@@ -9,8 +9,9 @@ import { NetHelper, NetNamespace } from "../browser/net/helper.js";
 import { NetHost } from "../browser/net/host.js";
 import { AGAIN, ERROR } from "../browser/net/protocol.js";
 import { createRing } from "../browser/net/ring.js";
-import { LookupHint } from "../browser/net/name-lookup.js";
-import { RrType } from "./dns-lab.js";
+import { lookupRequest } from "../browser/net/address.js";
+import { LookupHint, lookupName, type LookupSources } from "../browser/net/name-lookup.js";
+import { CAP, labAddresses, RrType } from "./dns-lab.js";
 import { DnsWorld, pageDnsTransport } from "./dns-world.js";
 
 // RuntimeNetwork.lookup and NetHost.lookupStart resolve as a guest's getaddrinfo does: an IP
@@ -95,9 +96,10 @@ test("the synthetic /etc/hosts answers localhost without DNS, I/O or processes",
   const lab = labEgress("hosts");
   try {
     expect(network.getListenerSnapshot()).toEqual([]);
+    // musl's destination order puts ::1 (precedence 50) before 127.0.0.1 (35).
     expect(await network.lookup("localhost", { egress: lab })).toEqual([
-      LOCALHOST_V4,
       LOCALHOST_V6,
+      LOCALHOST_V4,
     ]);
     expect(await network.lookup("localhost", { family: 4 })).toEqual([LOCALHOST_V4]);
     expect(await network.lookup("localhost", { family: 6 })).toEqual([LOCALHOST_V6]);
@@ -125,8 +127,8 @@ test("a physical /etc/hosts replaces the synthetic one as a whole", async () => 
     await runtime.filesystem.writeFile("/etc/hosts", hosts);
     const lab = labEgress("override");
     expect(await network.lookup("box", { egress: lab })).toEqual([
-      { address: "10.0.0.5", family: 4 },
       { address: "2001:db8::5", family: 6 },
+      { address: "10.0.0.5", family: 4 },
     ]);
     expect(await network.lookup("box.lan", { family: 4 })).toEqual([
       { address: "10.0.0.5", family: 4 },
@@ -141,7 +143,7 @@ test("a physical /etc/hosts replaces the synthetic one as a whole", async () => 
     expect((await failure(network.lookup("localhost"))).code).toBe("EAI_AGAIN");
     // A directory there hides the synthetic file too: musl reads no lines from it.
     await runtime.filesystem.remove("/etc/hosts");
-    expect(await network.lookup("localhost")).toEqual([LOCALHOST_V4, LOCALHOST_V6]);
+    expect(await network.lookup("localhost")).toEqual([LOCALHOST_V6, LOCALHOST_V4]);
     await runtime.filesystem.mkdirp("/etc/hosts");
     expect((await failure(network.lookup("localhost"))).code).toBe("EAI_AGAIN");
   });
@@ -151,8 +153,8 @@ test("DNS answers come through the egress for each family", async () => {
   await withNetwork(async (network) => {
     const lab = labEgress("dns");
     expect(await network.lookup("a.test", { egress: lab })).toEqual([
-      { address: "192.0.2.10", family: 4 },
       { address: "2001:db8::10", family: 6 },
+      { address: "192.0.2.10", family: 4 },
     ]);
     expect(await network.lookup("A.TEST.", { family: 4, egress: lab })).toEqual([
       { address: "192.0.2.10", family: 4 },
@@ -187,8 +189,8 @@ test("hints map IPv4 answers into IPv6 as musl does, and unknown hints are refus
     ]);
     const all = v4mapped | LookupHint.All;
     expect(await network.lookup("a.test", { family: 6, hints: all, egress: lab })).toEqual([
-      { address: "::ffff:192.0.2.10", family: 6 },
       { address: "2001:db8::10", family: 6 },
+      { address: "::ffff:192.0.2.10", family: 6 },
     ]);
     // Without family 6 the mapping flag does nothing.
     expect(await network.lookup("v4.test", { hints: v4mapped, egress: lab })).toEqual([
@@ -200,8 +202,14 @@ test("hints map IPv4 answers into IPv6 as musl does, and unknown hints are refus
     );
     expect(numeric.code).toBe("EAI_NONAME");
     expect(world.calls.length).toBe(calls);
-    const passive = 0x01;
-    expect((await failure(network.lookup("a.test", { hints: passive }))).code).toBe("EAI_BADFLAGS");
+    // getaddrinfo accepts its other flags; they change nothing a lookup by name returns.
+    // AI_PASSIVE, AI_CANONNAME and AI_NUMERICSERV in musl's netdb.h.
+    const inert = 0x01 | 0x02 | 0x400;
+    expect(await network.lookup("127.1", { hints: inert })).toEqual([LOCALHOST_V4]);
+    // Every other bit fails, including bits a 32-bit mask would drop.
+    for (const hints of [0x40, 2 ** 31, 2 ** 32, 2 ** 32 + LookupHint.V4Mapped, 2 ** 52]) {
+      expect((await failure(network.lookup("127.1", { hints }))).code).toBe("EAI_BADFLAGS");
+    }
   });
 });
 
@@ -224,6 +232,144 @@ test("IP literals resolve without hosts or DNS, as inet_aton and inet_pton read 
   });
 });
 
+test("DNS answers stop at musl's 48, AAAA read first, so the only IPv6 answer survives", async () => {
+  await withNetwork(async (network) => {
+    const lab = labEgress("cap");
+    const v4 = (address: string): RuntimeNetworkLookupResult => ({ address, family: 4 });
+    const mapped = (address: string): RuntimeNetworkLookupResult => ({
+      address: `::ffff:${address}`,
+      family: 6,
+    });
+    const native: RuntimeNetworkLookupResult[] = [{ address: "2001:db8::30", family: 6 }];
+    // 48 A records and one AAAA: the AAAA and the first 47 A records.
+    const kept = labAddresses(CAP - 1);
+    expect(await network.lookup("many.test", { egress: lab })).toEqual(native.concat(kept.map(v4)));
+    expect(await network.lookup("many.test", { family: 4, egress: lab })).toEqual(
+      labAddresses(CAP).map(v4),
+    );
+    const hints = LookupHint.V4Mapped;
+    expect(await network.lookup("many.test", { family: 6, hints, egress: lab })).toEqual(native);
+    const all = LookupHint.V4Mapped | LookupHint.All;
+    expect(await network.lookup("many.test", { family: 6, hints: all, egress: lab })).toEqual(
+      native.concat(kept.map(mapped)),
+    );
+    // 49 A records: the first 48.
+    expect(await network.lookup("wide.test", { egress: lab })).toEqual(labAddresses(CAP).map(v4));
+  });
+});
+
+test("/etc/hosts is read as musl's fgets and strstr read it, up to 48 lines and 1 MiB", async () => {
+  await withNetwork(async (network, runtime) => {
+    await runtime.filesystem.mkdirp("/etc");
+    const lines = [
+      "192.0.2.71 hash.test#comment",
+      `x${" ".repeat(510)}192.0.2.73 split.test`,
+      `192.0.2.74 ${"x".repeat(600)} long.test`,
+      "192.0.2.75 nul.test\0 after.test",
+      "fe80::7%3 scoped.test",
+      "fe80::8%lan scoped.test",
+      "fe80::8%lan badscope.test",
+    ].concat(labAddresses(CAP + 1).map((address) => `${address} cap.host`));
+    // The last name has no newline after it, so musl never matches it.
+    await runtime.filesystem.writeFile(
+      "/etc/hosts",
+      lines.concat("192.0.2.77 eof.test").join("\n"),
+    );
+    const lab = labEgress("hosts-lines");
+    const v4 = (address: string): RuntimeNetworkLookupResult => ({ address, family: 4 });
+    expect(await network.lookup("hash.test")).toEqual([v4("192.0.2.71")]);
+    expect(await network.lookup("split.test")).toEqual([v4("192.0.2.73")]);
+    expect(await network.lookup("scoped.test")).toEqual([
+      { address: "fe80::7", family: 6, scopeId: 3 },
+    ]);
+    expect((await failure(network.lookup("badscope.test"))).code).toBe("EAI_NODATA");
+    expect(await network.lookup("cap.host")).toEqual(labAddresses(CAP).map(v4));
+    for (const name of ["long.test", "nul.test", "after.test", "eof.test"]) {
+      expect((await failure(network.lookup(name, { egress: lab }))).code).toBe("EAI_NONAME");
+    }
+    expect(world.calls.map(({ name }) => name)).toEqual(
+      ["long.test", "nul.test", "after.test", "eof.test"].flatMap((name) => [name, name]),
+    );
+    // A file of 1 MiB is read whole; one byte more fails the lookup.
+    const MIB = 1 << 20;
+    const head = "192.0.2.90 big.host\n";
+    await runtime.filesystem.writeFile("/etc/hosts", head.padEnd(MIB, "#"));
+    expect(await network.lookup("big.host")).toEqual([v4("192.0.2.90")]);
+    await runtime.filesystem.writeFile("/etc/hosts", head.padEnd(MIB + 1, "#"));
+    expect((await failure(network.lookup("big.host"))).code).toBe("EAI_SYSTEM");
+  });
+});
+
+test("scoped IPv6 literals keep a numeric scope and refuse any other, without DNS", async () => {
+  await withNetwork(async (network) => {
+    const lab = labEgress("scope");
+    expect(await network.lookup("fe80::1%1", { egress: lab })).toEqual([
+      { address: "fe80::1", family: 6, scopeId: 1 },
+    ]);
+    expect(await network.lookup("FE80::1%004294967295")).toEqual([
+      { address: "fe80::1", family: 6, scopeId: 4294967295 },
+    ]);
+    expect(await network.lookup("2001:db8::1%7")).toEqual([
+      { address: "2001:db8::1", family: 6, scopeId: 7 },
+    ]);
+    expect(await network.lookup("fe80::1%0")).toEqual([{ address: "fe80::1", family: 6 }]);
+    for (const name of [
+      "fe80::1%eth0",
+      "fe80::1%",
+      "fe80::1%1x",
+      "fe80::1%+1",
+      "fe80::1%4294967296",
+    ])
+      expect((await failure(network.lookup(name, { egress: lab }))).code).toBe("EAI_NONAME");
+    expect((await failure(network.lookup("fe80::1%1", { family: 4 }))).code).toBe("EAI_NODATA");
+    expect(world.calls).toEqual([]);
+  });
+});
+
+test("answers follow musl's destination order, the kernel's routes deciding usability", async () => {
+  await withNetwork(async (network, runtime) => {
+    await runtime.filesystem.mkdirp("/etc");
+    await runtime.filesystem.writeFile(
+      "/etc/hosts",
+      "192.0.2.5 mix.test\nfe80::5 mix.test\n::1 mix.test\n",
+    );
+    const loopback: RuntimeNetworkLookupResult = { address: "::1", family: 6 };
+    const linkLocal: RuntimeNetworkLookupResult = { address: "fe80::5", family: 6 };
+    const global: RuntimeNetworkLookupResult = { address: "192.0.2.5", family: 4 };
+    // Without datagram egress only the loopback can be connected; the rest sort by policy.
+    expect(await network.lookup("mix.test")).toEqual([loopback, linkLocal, global]);
+    // With it, IPv4's wildcard source shares the destination's scope and label.
+    const datagram = { open: () => Promise.reject(new Error("never opened")) };
+    expect(await network.lookup("mix.test", { egress: { datagram } })).toEqual([
+      loopback,
+      global,
+      linkLocal,
+    ]);
+    // An IPv4 request keeps file order.
+    expect(await network.lookup("mix.test", { family: 4 })).toEqual([global]);
+  });
+});
+
+test("IP text is read and printed as musl's inet_aton, inet_pton and inet_ntop do", async () => {
+  await withNetwork(async (network) => {
+    const one = async (name: string) => (await network.lookup(name))[0]!.address;
+    // wasm32's strtoul saturates at 2^32 - 1, and a lone part fills all four bytes.
+    expect(await one("4294967296")).toBe("255.255.255.255");
+    expect(await one("0x7f.1")).toBe("127.0.0.1");
+    expect(await one("017.0.0.1")).toBe("15.0.0.1");
+    // The first longest zero run becomes "::"; a later run must be longer to win.
+    expect(await one("0:0:1:0:0:1:1:1")).toBe("::1:0:0:1:1:1");
+    expect(await one("1:0:0:1:0:0:1:1")).toBe("1::1:0:0:1:1");
+    expect(await one("1:2:3:4:5:6:1.2.3.4")).toBe("1:2:3:4:5:6:102:304");
+    expect(await one("::ffff:0:1")).toBe("::ffff:0.0.0.1");
+    for (const name of ["1.2.3.4.5", "08.1", "0x", "1::2::3", "::1.2.3.04"]) {
+      expect((await failure(network.lookup(name, { hints: LookupHint.NumericHost }))).code).toBe(
+        "EAI_NONAME",
+      );
+    }
+  });
+});
+
 test("failures carry getaddrinfo codes: NXDOMAIN, no egress and a failing resolve", async () => {
   await withNetwork(async (network) => {
     const lab = labEgress("errors");
@@ -240,6 +386,8 @@ test("failures carry getaddrinfo codes: NXDOMAIN, no egress and a failing resolv
       resolve: () => Promise.reject(new Error("upstream unreachable")),
     };
     expect((await failure(network.lookup("a.test", { egress: broken }))).code).toBe("EAI_AGAIN");
+    // musl's res_msend keeps only NOERROR and NXDOMAIN; a refused query times out.
+    expect((await failure(network.lookup("refused.test", { egress: lab }))).code).toBe("EAI_AGAIN");
     expect((await failure(network.lookup("a".repeat(255)))).code).toBe("EAI_NONAME");
     expect((await failure(network.lookup("a..test", { egress: lab }))).code).toBe("EAI_NONAME");
     await expect(network.lookup("")).rejects.toThrow(TypeError);
@@ -267,7 +415,28 @@ test("aborting a lookup rejects it with the reason and aborts its pending exchan
     await expect(network.lookup("a.test", { egress: lab, signal: aborted.signal })).rejects.toBe(
       reason,
     );
+    // Literals and hosts names too: the signal is checked before any answer, and before the
+    // request is judged, so bad flags or a long name still reject with the reason.
+    for (const name of ["127.0.0.1", "::1", "fe80::1%1", "localhost", "a".repeat(300)])
+      await expect(network.lookup(name, { signal: aborted.signal })).rejects.toBe(reason);
+    const badFlags = { hints: 0x40, signal: aborted.signal };
+    await expect(network.lookup("127.0.0.1", badFlags)).rejects.toBe(reason);
   });
+});
+
+test("an abort while the hosts file is read rejects, though the read itself finishes", async () => {
+  const controller = new AbortController();
+  const reason = new Error("caller gave up");
+  const sources: LookupSources = {
+    async hosts() {
+      controller.abort(reason);
+      return new TextEncoder().encode("192.0.2.1 late.test\n");
+    },
+    exchange: () => Promise.reject(new Error("no DNS here")),
+    source: () => undefined,
+  };
+  const request = lookupRequest("late.test", {});
+  await expect(lookupName(request, sources, controller.signal)).rejects.toBe(reason);
 });
 
 test("runtime disposal rejects a pending lookup and aborts its exchanges", async () => {

@@ -23,6 +23,8 @@ export interface RuntimeNetworkLookupOptions extends NetLookupOptions {
 export interface RuntimeNetworkLookupResult {
   address: string;
   family: 4 | 6;
+  /** The IPv6 zone index a scoped literal names (`fe80::1%2` gives 2); absent when 0. */
+  scopeId?: number;
 }
 
 /** The getaddrinfo(3) failures a lookup reports, by musl's `EAI_*` names. */

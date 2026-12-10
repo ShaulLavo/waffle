@@ -9,6 +9,8 @@ import {
 import type { DnsService } from "./namespace.js";
 import type { NameHints } from "./name-hints.js";
 import { KernelSocketTable } from "./endpoints.js";
+import { newSocketSource } from "./datagram.js";
+import { IpFamily, LookupFamily } from "./net-constants.js";
 import { KernelSocketRouter, type SocketKernelBridge } from "./socket-router.js";
 import { CAPACITY } from "./ring.js";
 import type { FileHandle } from "../../core/filesystem.js";
@@ -243,18 +245,18 @@ export interface RuntimeNetworkSocketHost {
    */
   loadDns?(hints: NameHints): Promise<DnsService>;
   /**
-   * The runtime root's `/etc/hosts` as a guest open reads it. Without this hook, lookups read
-   * the synthetic file.
+   * The bytes of the runtime root's `/etc/hosts` as a guest open reads them. Without this hook,
+   * lookups read the synthetic file.
    */
-  readHosts?(signal: AbortSignal): Promise<string>;
+  readHosts?(signal: AbortSignal): Promise<Uint8Array>;
 }
 
 const loadDnsForwarder = (hints: NameHints): Promise<DnsService> =>
   import("./dns-forwarder.js").then((dns) => new dns.DnsForwarder(hints));
 
-const syntheticHosts = (): Promise<string> =>
-  import("../../core/synthetic-files.js").then(
-    (files) => files.syntheticFileText(files.SyntheticFile.HOSTS, undefined) ?? "",
+const syntheticHosts = (): Promise<Uint8Array> =>
+  import("../../core/synthetic-files.js").then((files) =>
+    new TextEncoder().encode(files.syntheticFileText(files.SyntheticFile.HOSTS, undefined) ?? ""),
   );
 
 /** Read a lookup's caller values once: the request, a frozen egress record and the signal. */
@@ -313,6 +315,8 @@ export async function createRuntimeNetwork(
       if (!dns) throw new Error("Network is disposed");
       return dns.query(query, egress, signal);
     },
+    source: (family, address) =>
+      newSocketSource(family === LookupFamily.V4 ? IpFamily.V4 : IpFamily.V6, address, egress),
   });
   const lookup = async (
     request: LookupRequest,

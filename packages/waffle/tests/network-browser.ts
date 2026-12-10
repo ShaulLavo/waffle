@@ -509,8 +509,8 @@ export async function networkBrowserCases(
   check(
     JSON.stringify(localhost) ===
       JSON.stringify([
-        { address: "127.0.0.1", family: 4 },
         { address: "::1", family: 6 },
+        { address: "127.0.0.1", family: 4 },
       ]),
     "Runtime lookup must read localhost from the synthetic /etc/hosts before any helper exists",
   );

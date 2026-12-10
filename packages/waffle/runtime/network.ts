@@ -13,18 +13,20 @@ const HOSTS_PATH = `${SyntheticDirectory.PATH}/${SyntheticFile.HOSTS}`;
  * one musl cannot read (a directory, a dangling link, `/etc` not a directory, no permission) has
  * no lines. Otherwise the synthetic file.
  */
-async function rootHosts(filesystem: SharedFilesystem, signal: AbortSignal): Promise<string> {
+async function rootHosts(filesystem: SharedFilesystem, signal: AbortSignal): Promise<Uint8Array> {
   try {
-    const text = await filesystem.readText(HOSTS_PATH, { maxBytes: HOSTS_READ_LIMIT, signal });
-    if (text !== undefined) return text;
-    if (await filesystem.stat(HOSTS_PATH, { follow: false })) return "";
+    const file = await filesystem.readFile(HOSTS_PATH, { maxBytes: HOSTS_READ_LIMIT, signal });
+    if (file !== undefined) return file;
+    if (await filesystem.stat(HOSTS_PATH, { follow: false })) return new Uint8Array();
   } catch (error) {
     const unreadable =
       isVfsErrnoError(error) && (error.errno === Errno.ENOTDIR || error.errno === Errno.EACCES);
     if (!unreadable) throw error;
-    return "";
+    return new Uint8Array();
   }
-  return syntheticFileText(SyntheticFile.HOSTS, filesystem.machineId) ?? "";
+  return new TextEncoder().encode(
+    syntheticFileText(SyntheticFile.HOSTS, filesystem.machineId) ?? "",
+  );
 }
 
 type RuntimeNetworkOwner = Awaited<
