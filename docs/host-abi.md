@@ -765,8 +765,10 @@ reservation. Explicit BADF, SRCH and CHILD authority errors stay distinct.
 Filesystem capacity errors are normalized only at spawn, not other ABI calls.
 After the PID return, setup failures are collected as START_FAILED with the honest
 errno above; they cannot retroactively change the spawn call's return value.
-The process owner serves every spawn. A custom `ProcessService` without `requestSpawn` has no
-owner, and `spawn` returns `-ENOSYS` (`-52`) before it reads the request.
+The process owner serves every spawn. An embedder that builds a `ProcessABI` over its own
+service supplies the owner either as `ProcessService.requestSpawn` or as the `requestSpawn`
+option on `ProcessABIOptions`, which takes precedence. With neither, `spawn` returns `-ENOSYS`
+(`-52`) before it reads the request.
 
 The initial Worker request carries the authoritative outcome before any dynamic
 process import. The instantiate phase and executor ready hook run only after
