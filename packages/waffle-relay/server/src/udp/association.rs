@@ -504,17 +504,25 @@ struct Queued {
 
 impl ToClient {
     /// Builds and queues a frame of `charge` bytes, or refuses it whole, unbuilt, when either bound
-    /// would be passed.
+    /// would be passed. The frame is built outside the lock, already charged.
     fn push(&self, charge: usize, build: impl FnOnce() -> Bytes) -> bool {
+        if !self.charge(charge) {
+            return false;
+        }
+        let frame = build();
+        lock(&self.state).frames.push_back((frame, charge));
+        self.ready.notify_one();
+        true
+    }
+
+    /// Charges one frame of `charge` bytes, unless either bound would be passed.
+    fn charge(&self, charge: usize) -> bool {
         let mut state = lock(&self.state);
         if state.records >= TO_CLIENT_RECORDS || state.bytes + charge > TO_CLIENT_BYTES {
             return false;
         }
         state.records += 1;
         state.bytes += charge;
-        state.frames.push_back((build(), charge));
-        drop(state);
-        self.ready.notify_one();
         true
     }
 

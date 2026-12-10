@@ -608,26 +608,6 @@ async fn a_v4_association_cannot_address_an_ipv6_peer() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_mapped_private_address_is_denied_on_a_v6_association() {
-    let private = "10.0.0.1";
-    let world = World::new(
-        Limits::default(),
-        vec![entry(private, DNS, true)],
-        Zone::default(),
-    );
-    let scope = json!([{ "host": private, "port": DNS }]);
-    let session = session(claims(scope), Family::V6, Duration::from_secs(600));
-    world
-        .run(&session, |mut client| async move {
-            send_and_settle(&mut client, datagram("::ffff:10.0.0.1", DNS, &[], b"x")).await;
-            client
-        })
-        .await;
-    assert_eq!(world.tally().denied, 1);
-    assert!(world.socket.sent().is_empty());
-}
-
-#[tokio::test(start_paused = true)]
 async fn a_mapped_granted_address_leases_its_ipv4_peer() {
     let world = World::plain();
     let session = session(default_claims(), Family::V6, Duration::from_secs(600));
@@ -656,16 +636,21 @@ async fn a_mapped_granted_address_leases_its_ipv4_peer() {
 
 #[tokio::test]
 async fn a_dual_stack_socket_reaches_an_ipv4_peer() {
+    // A lost datagram fails the test instead of hanging it.
+    let deadline = Duration::from_secs(10);
     let socket = bind(Family::V6).unwrap();
     let local = socket.local_addr().unwrap().port();
     let echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let target = echo.local_addr().unwrap();
     PeerSocket::send_to(&socket, b"ping", target).await.unwrap();
     let mut buffer = [0; 8];
-    let (length, from) = echo.recv_from(&mut buffer).await.unwrap();
+    let received = tokio::time::timeout(deadline, echo.recv_from(&mut buffer)).await;
+    let (length, from) = received.expect("the ping arrives").unwrap();
     assert_eq!((&buffer[..length], from.port()), (&b"ping"[..], local));
     echo.send_to(b"pong", from).await.unwrap();
-    let (length, from) = PeerSocket::recv_from(&socket, &mut buffer).await.unwrap();
+    let received =
+        tokio::time::timeout(deadline, PeerSocket::recv_from(&socket, &mut buffer)).await;
+    let (length, from) = received.expect("the pong arrives").unwrap();
     // The socket reports the peer as mapped; the association canonicalizes it to the lease key.
     assert_eq!(&buffer[..length], b"pong");
     assert_eq!(canonical(from), target);

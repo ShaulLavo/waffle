@@ -1,5 +1,5 @@
 //! A UDP association whose client stops reading stays within what the startup budget charges it:
-//! [`ASSOCIATION_BYTES`] beside its WebSocket's write and inbound shares. A counting allocator
+//! [`ASSOCIATION_BYTES`] beside its WebSocket's write buffer and read buffer. A counting allocator
 //! measures the peak while a leased peer floods the association.
 
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -23,7 +23,7 @@ use waffle_relay_server::token::{self, TokenKey};
 use waffle_relay_server::udp::ASSOCIATION_BYTES;
 use waffle_relay_server::udp::association::{self, Context, PeerSocket, Session, Tallies, Tally};
 use waffle_relay_server::udp::wire::{DATAGRAM, FAMILY_V4, Family, MAX_PAYLOAD_BYTES};
-use waffle_relay_server::websocket::{self, Route};
+use waffle_relay_server::websocket::{self, READ_BUFFER_BYTES, Route};
 
 struct Counting;
 
@@ -174,10 +174,11 @@ async fn peak(flood: Flood) -> (usize, u64) {
 /// overlap.
 #[tokio::test(flavor = "current_thread")]
 async fn a_blocked_client_holds_the_association_within_its_budget() {
-    let charge = ASSOCIATION_BYTES
-        + Route::Udp.write_buffer_bytes()
-        + Route::Udp.inbound_bytes()
-        + 2 * CARRIER_BYTES;
+    // The client sends one small message, so its decoder holds only its read buffer: the decoder's
+    // full inbound share is measured in websocket_memory.rs, and counting it here would hide a
+    // frame held outside the queue's bound.
+    let charge =
+        ASSOCIATION_BYTES + Route::Udp.write_buffer_bytes() + READ_BUFFER_BYTES + 2 * CARRIER_BYTES;
     // Maximum datagrams fill the queue's bytes; single-byte ones fill its records.
     for (name, size, count) in [("maximum", MAX_PAYLOAD_BYTES, 64), ("small", 1, 1_024)] {
         let flood = Flood {
