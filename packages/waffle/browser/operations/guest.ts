@@ -88,7 +88,7 @@ export function observePipePoll(options: {
   return {
     wait(ms: number, word: Int32Array, expected: number): void {
       guard();
-      if (qualified) writer.begin(1);
+      if (qualified) writer.begin();
       controlWait(word, 0, expected, ms);
       guard();
     },
