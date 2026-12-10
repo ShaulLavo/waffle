@@ -35,6 +35,9 @@ export function readWaitRegistration(cells: Int32Array): WaitRegistration | null
   return { generation, address, width };
 }
 
+/** Index of the first supervised-wait registration word in the park lane. */
+const WAIT_WORD = 2;
+
 /**
  * Int32 layout of an image's private park lane. The page allocates it before the Worker is
  * constructed; the guest's Wasm memory never maps it.
@@ -45,10 +48,15 @@ export const ParkLaneWord = objectFreeze({
   /** Start permit (`PermitState`); written only in process-owner turns. */
   PERMIT: 1,
   /** First of the supervised-wait registration words (`interrupt/wait.ts`). */
-  WAIT: 2,
+  WAIT: WAIT_WORD,
+  /**
+   * The image's own job-stop acknowledgement: the stop token it parked on, the futex sentinel, or
+   * `0`. The process owner's stop quorum reads one per image.
+   */
+  STOP_ACK: WAIT_WORD + WAIT_REGISTRATION_WORDS,
 } as const);
 
-const PARK_LANE_WORDS = ParkLaneWord.WAIT + WAIT_REGISTRATION_WORDS;
+const PARK_LANE_WORDS = ParkLaneWord.STOP_ACK + 1;
 export const PARK_LANE_BYTES = PARK_LANE_WORDS * 4;
 
 /** An image's start permit: `PENDING` until an owner turn grants or revokes it. */
@@ -57,6 +65,11 @@ export const PermitState = objectFreeze({
   GRANTED: 1,
   REVOKED: 2,
 } as const);
+
+/** The image's job-stop acknowledgement cell in `lane`. */
+export function parkLaneStopAck(lane: SharedArrayBuffer): Int32Array {
+  return new Int32ArrayConstructor(lane, ParkLaneWord.STOP_ACK * 4, 1);
+}
 
 /** The lane's supervised-wait registration cells, sized for `createSupervisedWaitImports`. */
 export function parkLaneWaitCells(lane: SharedArrayBuffer): Int32Array {

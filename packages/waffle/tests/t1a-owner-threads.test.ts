@@ -128,6 +128,8 @@ function lane() {
     lane: buffer,
     permit: () => Atomics.load(words, ParkLaneWord.PERMIT),
     parks: () => Atomics.load(words, ParkLaneWord.PARK),
+    /** The image's own job-stop acknowledgement, as its Worker writes it. */
+    ack: (value: number) => Atomics.store(words, ParkLaneWord.STOP_ACK, value),
   };
 }
 
@@ -335,22 +337,23 @@ describe("T-I2: owner-granted start permits", () => {
     const { threads } = owner();
     const l = lane();
     const parked = l.parks();
-    const ack = p.row.signals.jobStopAck;
     const image = threads.registerMain({
       key: 10,
       handle: p.handle,
       generation: p.epoch,
       parkLane: l.lane,
-      ack,
     });
     expect(image.tid).toBe(MAIN_THREAD_ID);
     expect(l.permit()).toBe(PermitState.GRANTED);
     expect(l.parks()).not.toBe(parked);
     expect(threads.mainImage(p.handle.pid)?.key).toBe(10);
     expect(threads.quorumAcked(p.handle.pid, p.epoch, 5)).toBe(false);
-    ack.store(0, 5);
+    // The row's cell is not the image's acknowledgement.
+    p.row.signals.jobStopAck!.store(0, 5);
+    expect(threads.quorumAcked(p.handle.pid, p.epoch, 5)).toBe(false);
+    l.ack(5);
     expect(threads.quorumAcked(p.handle.pid, p.epoch, 5)).toBe(true);
-    ack.store(0, JOB_STOP_ACK_FUTEX);
+    l.ack(JOB_STOP_ACK_FUTEX);
     expect(threads.quorumAcked(p.handle.pid, p.epoch, 6)).toBe(true);
     expect(threads.quorumAcked(p.handle.pid, p.epoch + 1, 6)).toBeUndefined();
   });
@@ -365,7 +368,6 @@ describe("T-I2: owner-granted start permits", () => {
       handle: p.handle,
       generation: p.epoch,
       parkLane: l.lane,
-      ack: p.row.signals.jobStopAck,
     });
     expect(l.permit()).toBe(PermitState.PENDING);
     expect(state.threads.quorumAcked(p.handle.pid, p.epoch, 1)).toBe(true);
@@ -408,11 +410,9 @@ describe("T-I2: owner-granted start permits", () => {
     });
     state.stopped = true;
     const sibling = lane();
-    const ack = p.row.signals.jobStopAck;
     const thread = state.threads.admitThread(p.handle, p.epoch, {
       key: 14,
       parkLane: sibling.lane,
-      ack,
     });
     expect(thread.tid).toBe(MAIN_THREAD_ID + 1);
     state.threads.settlePermits(p.handle.pid);
@@ -422,7 +422,7 @@ describe("T-I2: owner-granted start permits", () => {
     state.threads.settlePermits(p.handle.pid);
     expect(sibling.permit()).toBe(PermitState.REVOKED);
     const refused = caught(() =>
-      state.threads.admitThread(p.handle, p.epoch, { key: 15, parkLane: lane().lane, ack }),
+      state.threads.admitThread(p.handle, p.epoch, { key: 15, parkLane: lane().lane }),
     );
     expect(refused).toBeInstanceOf(ProcessError);
     expect((refused as ProcessError).errno).toBe(ProcessErrno.AGAIN);
@@ -432,9 +432,8 @@ describe("T-I2: owner-granted start permits", () => {
     const p = process();
     const { threads } = owner();
     threads.registerMain({ key: 20, handle: p.handle, generation: p.epoch, parkLane: lane().lane });
-    const ack = p.row.signals.jobStopAck;
     const admit = (key: number) =>
-      threads.admitThread(p.handle, p.epoch, { key, parkLane: lane().lane, ack });
+      threads.admitThread(p.handle, p.epoch, { key, parkLane: lane().lane });
     expect(admit(21).tid).toBe(2);
     threads.imageStopped(21);
     expect([admit(22).tid, admit(23).tid, admit(24).tid, admit(25).tid]).toEqual([3, 4, 5, 6]);
@@ -448,8 +447,7 @@ describe("T-I2: owner-granted start permits", () => {
     const { threads } = owner();
     threads.registerMain({ key: 30, handle: p.handle, generation: p.epoch, parkLane: lane().lane });
     const sibling = lane();
-    const ack = p.row.signals.jobStopAck;
-    threads.admitThread(p.handle, p.epoch, { key: 31, parkLane: sibling.lane, ack });
+    threads.admitThread(p.handle, p.epoch, { key: 31, parkLane: sibling.lane });
     threads.settlePermits(p.handle.pid);
     expect(sibling.permit()).toBe(PermitState.GRANTED);
     expect(threads.ready(31, p.epoch - 1)).toBeUndefined();
@@ -470,18 +468,16 @@ describe("T-I2: owner-granted start permits", () => {
     state.stopped = true;
     const pending = lane();
     const granted = lane();
-    const ack = p.row.signals.jobStopAck;
     state.threads.registerMain({
       key: 32,
       handle: p.handle,
       generation: p.epoch,
       parkLane: granted.lane,
-      ack,
     });
     state.stopped = false;
     state.threads.settlePermits(p.handle.pid);
     state.stopped = true;
-    state.threads.admitThread(p.handle, p.epoch, { key: 33, parkLane: pending.lane, ack });
+    state.threads.admitThread(p.handle, p.epoch, { key: 33, parkLane: pending.lane });
     for (const key of [32, 33]) state.threads.retire(key);
     expect(pending.permit()).toBe(PermitState.REVOKED);
     for (const key of [32, 33]) {
@@ -489,10 +485,13 @@ describe("T-I2: owner-granted start permits", () => {
       expect(image.retired).toBe(true);
       expect(image.permit).toBeUndefined();
       expect(image.park).toBeUndefined();
+      expect(image.ack).toBeUndefined();
     }
-    // The granted image still owes its acknowledgement; the refused one never counted.
+    // The granted image owes its acknowledgement until its stop witness, since the owner no
+    // longer reads its word; the refused one never counted.
+    granted.ack(4);
     expect(state.threads.quorumAcked(p.handle.pid, p.epoch, 4)).toBe(false);
-    ack.store(0, 4);
+    state.threads.imageStopped(32);
     expect(state.threads.quorumAcked(p.handle.pid, p.epoch, 4)).toBe(true);
   });
 
@@ -611,6 +610,101 @@ function waitInput(width: 4 | 8): WaitWorkerInput {
     race: "before-native",
   };
 }
+
+describe("owner-first thread admission", () => {
+  test("a reservation takes a tid and counts against the cap before any image exists", () => {
+    const p = process();
+    const { threads } = owner();
+    threads.registerMain({ key: 50, handle: p.handle, generation: p.epoch, parkLane: lane().lane });
+    // The check alone reserves nothing.
+    threads.threadAdmission(p.handle, p.epoch);
+    const reservations = [2, 3, 4, 5].map(() => threads.reserveThread(p.handle, p.epoch));
+    expect(reservations.map((reservation) => reservation.tid)).toEqual([2, 3, 4, 5]);
+    for (const refuse of [
+      () => threads.threadAdmission(p.handle, p.epoch),
+      () => threads.reserveThread(p.handle, p.epoch),
+    ]) {
+      const refused = caught(refuse);
+      expect(refused).toBeInstanceOf(ProcessError);
+      expect((refused as ProcessError).errno).toBe(ProcessErrno.AGAIN);
+    }
+    // A dropped reservation frees its place but not its tid.
+    threads.dropReservation(reservations[0]!);
+    const bound = threads.bindThread(threads.reserveThread(p.handle, p.epoch), {
+      key: 51,
+      parkLane: lane().lane,
+    });
+    expect(bound.tid).toBe(6);
+    expect(
+      caught(() => threads.bindThread(reservations[0]!, { key: 52, parkLane: lane().lane })),
+    ).toBeInstanceOf(ProcessError);
+  });
+
+  test("an exec seal between reservation and binding refuses the binding", () => {
+    const p = process();
+    const state = owner();
+    state.threads.registerMain({
+      key: 53,
+      handle: p.handle,
+      generation: p.epoch,
+      parkLane: lane().lane,
+    });
+    const reservation = state.threads.reserveThread(p.handle, p.epoch);
+    sealExec(p);
+    // The seal is observed when the permits are next decided, which drops the reservation.
+    state.threads.settlePermits(p.handle.pid);
+    const refused = caught(() =>
+      state.threads.bindThread(reservation, { key: 54, parkLane: lane().lane }),
+    );
+    expect(refused).toBeInstanceOf(ProcessError);
+    expect((refused as ProcessError).errno).toBe(ProcessErrno.AGAIN);
+    expect(state.threads.image(54)).toBeUndefined();
+  });
+
+  test("grantPermit defers a bound image's grant through a job stop", () => {
+    const p = process();
+    const state = owner();
+    state.threads.registerMain({
+      key: 55,
+      handle: p.handle,
+      generation: p.epoch,
+      parkLane: lane().lane,
+    });
+    const sibling = lane();
+    state.stopped = true;
+    state.threads.bindThread(state.threads.reserveThread(p.handle, p.epoch), {
+      key: 56,
+      parkLane: sibling.lane,
+    });
+    state.threads.grantPermit(56);
+    expect(sibling.permit()).toBe(PermitState.PENDING);
+    state.stopped = false;
+    state.threads.grantPermit(56);
+    expect(sibling.permit()).toBe(PermitState.GRANTED);
+  });
+});
+
+describe("T-I3: per-image stop acknowledgement", () => {
+  test("every granted image acknowledges in its own word", () => {
+    const p = process();
+    const { threads } = owner();
+    const main = lane();
+    const sibling = lane();
+    threads.registerMain({ key: 60, handle: p.handle, generation: p.epoch, parkLane: main.lane });
+    threads.admitThread(p.handle, p.epoch, { key: 61, parkLane: sibling.lane });
+    threads.settlePermits(p.handle.pid);
+    expect(sibling.permit()).toBe(PermitState.GRANTED);
+    main.ack(7);
+    expect(threads.quorumAcked(p.handle.pid, p.epoch, 7)).toBe(false);
+    sibling.ack(7);
+    expect(threads.quorumAcked(p.handle.pid, p.epoch, 7)).toBe(true);
+    // One image leaving its stop park clears only its own word.
+    main.ack(0);
+    expect(threads.quorumAcked(p.handle.pid, p.epoch, 7)).toBe(false);
+    main.ack(JOB_STOP_ACK_FUTEX);
+    expect(threads.quorumAcked(p.handle.pid, p.epoch, 7)).toBe(true);
+  });
+});
 
 describe("T-I7: supervised wait wake", () => {
   for (const width of [4, 8] as const) {
@@ -1001,7 +1095,6 @@ describe("owner retirement at the service boundary", () => {
     threads.admitThread(handle, o.epoch, {
       key: 21,
       parkLane: new SharedArrayBuffer(PARK_LANE_BYTES),
-      ack: o.row.signals.jobStopAck,
     });
     threads.settlePermits(o.child.pid);
     expect(threads.image(21)?.phase).toBe(ThreadImagePhase.GRANTED);

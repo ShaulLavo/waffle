@@ -12,6 +12,7 @@ import {
   WorkerProcessClient,
   type WorkerProcessMessage,
 } from "../proc/worker-client.js";
+import { SignalClaim } from "../proc/signals.js";
 
 export async function commandShell(
   runtime: Runtime,
@@ -34,6 +35,7 @@ export async function commandShell(
   const notices: WorkerProcessMessage[] = [];
   const codec = createRuntimeTerminalCodec({ descriptors, fallback: createWorkerPipeCodec() });
   const client = new WorkerProcessClient({
+    signalClaim: SignalClaim.MAIN,
     transport,
     descriptors,
     codec,

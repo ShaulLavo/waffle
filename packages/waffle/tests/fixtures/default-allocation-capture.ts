@@ -8,6 +8,7 @@ import type { Runtime } from "../../runtime.js";
 import type { LinkPlanSource } from "../../link/index.js";
 import type { WorkerProcessMessage } from "../../proc/worker-client.js";
 import { pieCore } from "./memory-group-pie.js";
+import { SignalClaim } from "../../proc/signals.js";
 
 const root = process.argv[2]!;
 const fallback = process.argv[3] === "fallback";
@@ -196,6 +197,7 @@ try {
   const service = await active.processes();
   await service.adoptRuntimeRoot(rootTransport, { memory: [] });
   const client = new WorkerProcessClient({
+    signalClaim: SignalClaim.MAIN,
     transport: rootTransport,
     descriptors,
     codec: { export: unused, import: unused, discard: unused },

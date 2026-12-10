@@ -995,8 +995,11 @@ be ignored or handled.
 ### Logical process stop and continue
 
 Job-control stop and continue state is owned per logical process by the process owner
-(`proc/owner/stop.ts`) and coordinated with live execution rows via two per-row shared `Int32`
-control words (`jobStop` and `jobStopAck`) and a root-level doorbell word:
+(`proc/owner/stop.ts`) and coordinated with live execution rows via each row's shared `Int32`
+`jobStop` control word, a stop acknowledgement word for each image, and a root-level doorbell
+word. An image the owner launched acknowledges in its own park lane, so every thread of a process
+answers for itself; a page-held command or embedder channel, which has no park lane, acknowledges
+in the row's `jobStopAck`.
 
 - `SIGSTOP` (19) cannot be caught, ignored, or blocked; it always requests a logical stop.
 - `SIGTSTP` (20), `SIGTTIN` (21), and `SIGTTOU` (22) respect disposition and mask: ignored signals
@@ -1007,11 +1010,11 @@ control words (`jobStop` and `jobStopAck`) and a root-level doorbell word:
   `jobStop` for every live execution row of the logical process and wakes blocked workers (WASI
   `poll`/`sleep`, pipes, TTYs, shared-memory futex waits, and interrupt-rewritten Wasm loops,
   including pre-entry start sections and linked allocators). Each live member parks on `jobStop`
-  while holding no kernel/VFS/pipe/TTY locks, acknowledges the token in `jobStopAck`, and rings the
-  owner doorbell once. Only once every live member has parked (or physically stopped) does the
-  owner mark the logical stop complete, publish the unconsumed `STOPPED` event to the parent's
-  `waitid(..., WSTOPPED)` / `CHILD_STOPPED` poll, and emit `SIGCHLD` (`CLD_STOPPED`) unless the
-  parent set `SA_NOCLDSTOP`.
+  while holding no kernel/VFS/pipe/TTY locks, acknowledges the token in its acknowledgement word,
+  and rings the owner doorbell once. Only once every live member has parked (or physically
+  stopped) does the owner mark the logical stop complete, publish the unconsumed `STOPPED` event
+  to the parent's `waitid(..., WSTOPPED)` / `CHILD_STOPPED` poll, and emit `SIGCHLD`
+  (`CLD_STOPPED`) unless the parent set `SA_NOCLDSTOP`.
 - `SIGCONT` (18) cancels any pending stop signals (`19..22`) and any in-progress or completed
   logical stop, advances `jobStop` to the next even token, wakes all parked workers, and publishes
   an unconsumed `CONTINUED` event if the process had completed a stop (while also delivering

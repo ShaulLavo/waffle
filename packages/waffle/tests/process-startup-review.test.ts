@@ -36,6 +36,7 @@ import {
   swapGlobalWorker,
   useGlobalWorkerRestore,
 } from "./helpers/test-worker.js";
+import { SignalClaim } from "../proc/signals.js";
 
 useGlobalWorkerRestore(afterEach);
 
@@ -189,6 +190,7 @@ async function fixture(
   try {
     await broker.adoptRuntimeRoot(root, { memory: [] });
     const parent = new WorkerProcessClient({
+      signalClaim: SignalClaim.MAIN,
       transport: root,
       descriptors,
       codec,

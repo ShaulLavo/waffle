@@ -8,7 +8,7 @@ import {
   type WorkerProcessTransport,
 } from "../../proc/worker-client.js";
 import { controlLoad } from "../../proc/control.js";
-import { SIGNAL_PENDING } from "../../proc/signals.js";
+import { SIGNAL_PENDING, SignalClaim } from "../../proc/signals.js";
 
 // A shell-shaped runtime root: it handles TERM, opts one background job into
 // caller-fatal cleanup, leaves a sibling detached, then makes one CLEANUP wait.
@@ -21,6 +21,7 @@ const data: {
 } = workerData;
 const descriptors = new DescriptorTable();
 const client = new WorkerProcessClient({
+  signalClaim: SignalClaim.MAIN,
   transport: data.transport,
   descriptors,
   codec: {

@@ -89,7 +89,7 @@ import {
   type ProcessExit,
   ObservationSourceKind,
 } from "../proc/types.js";
-import { defaultSignalTerminates, stopsByDefault } from "../proc/signals.js";
+import { defaultSignalTerminates, SignalClaim, stopsByDefault } from "../proc/signals.js";
 import {
   VfsRuntimeClient as FilesystemClient,
   isVfsIdentityRevoked as isRevoked,
@@ -163,6 +163,7 @@ import {
 } from "../proc/intrinsics.ts";
 import type { GuestOperationBinding, ObservedPreview1Bootstrap } from "./operations/protocol.js";
 import { claimBootstrap } from "../core/control/bootstrap-claim.ts";
+import { parkLaneStopAck } from "../core/control/park-lane.ts";
 
 import { awaitWorkerLifetime, startWorkerLifetime } from "../core/worker-exit-lock.js";
 import { NodeKinds } from "../core/node-kinds.js";
@@ -394,6 +395,8 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
   let started = false;
   const recording = operations ? await captureOperations(operations) : undefined;
   const threadPark = req.parkLane ? new Int32ArrayConstructor(req.parkLane, 0, 1) : undefined;
+  // Every image this front-end starts is its process's main image, which claims catchable signals.
+  const signalClaim = SignalClaim.MAIN;
   const fs = new FilesystemClient(req.filesystem, threadPark);
   const { cancellation, notifications, startupCancelled, cancelStartup } = startupControl(
     req.notifications,
@@ -866,7 +869,10 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       requestedSignal = runtimeState.signals.requestedSignal;
       jobStop.bind(
         runtimeState.signals.jobStop,
-        runtimeState.signals.jobStopAck,
+        // An image the owner registered acknowledges in its own word, which its stop quorum reads.
+        req.parkLane && req.processOwner
+          ? parkLaneStopAck(req.parkLane)
+          : runtimeState.signals.jobStopAck,
         runtimeState.wake,
         threadPark,
       );
@@ -961,7 +967,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       checkFatal,
       parkIfJobStopped: parkWhileJobStopped,
     });
-    const workerInterrupted = workerSignalProbe(signalView, executor);
+    const workerInterrupted = workerSignalProbe(signalView, executor, signalClaim);
     hostOutput = hostOutputWriter(req.terminalOutput, {
       checkActive: checkIoActive,
       interrupted: workerInterrupted ?? (() => false),
@@ -1124,6 +1130,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       signalDispatcher,
     });
     wasi = createWorkerWasi({
+      signalClaim,
       req,
       env,
       fs,
@@ -1212,6 +1219,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
           ttyTransport: () => runtimeProcess!.ttyTransport(),
           importSocket: socketImporter(kernelSockets),
           processOwner: req.processOwner,
+          signalClaim,
           signalView,
         },
         {
