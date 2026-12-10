@@ -778,11 +778,14 @@ page's prefix as long as its overall bound permits; dropped counts remain explic
 The local transport owns actual writes and both inner and outer Target replies through `HostConsumers`. Missing or refused replies fail command settlement, including startup continuation and shutdown. Boundary-aligned EOF is accepted only during owned socket close; unexpected or truncated EOF remains loss. It reduces events before completing a later received reply. It does not use the old diagnostic controller, pause-on-start, Automation, Inspector application execution, cache mutation, or a second WebDriver session. Worker enable's startup wait is released only by the promptly owned `Worker.initialized` handshake. Native endpoint discovery requires an explicit receipt and existing read-only helper path. The adapter invokes that helper for fresh exact-device metadata, compares the live boot/process/socket binding with the receipt and checks the current socket node. It does not scan private profiles or bundle a helper binary. Exact installed event coverage and ordering against WebDriver completion remain unproved until real execution.
 
 The peer-close boundary in `host-drive.ts` and `browser-observation.ts` is an original adapter.
-It follows playwright-core 1.64.1, resolved by `bun.lock`: server `Page` close awaits page
+It follows playwright-core 1.65.2, resolved by `bun.lock`: server `Page` close awaits page
 closure in `packages/playwright-core/src/server/page.ts`; WebKit `WKPage.closePage` and
 `WKBrowser._onPageProxyDestroyed` calling `WKPage.didClose` in `server/webkit/wkPage.ts`
-and `wkBrowser.ts` involve no all-Worker termination join. The cached `lib/coreBundle.js`
-SHA-256 is `829521b67ed7be90c7d6d6098ff39f2241562d47e4ad7ccab13710924a56001d`.
+and `wkBrowser.ts` involve no all-Worker termination join. Since 1.65, page disconnect also
+calls `clearWorkers`, which closes each server `Worker` synchronously and emits its `close`
+event; that is bookkeeping, not a wait for the Worker's thread to end. The cached
+`lib/coreBundle.js` SHA-256 is
+`874451b4e7acf90cda4330be42db2259c9e5036c22150f18016f04768434234c`.
 These are behavior references. No implementation is copied, and they establish no Safari
 Worker termination or physical thread-death proof.
 
@@ -800,7 +803,7 @@ forwarding use WebKit revision `3d3257150c40a1aabdc5f8b48d5b33d0413674cb`,
 `Source/JavaScriptCore/inspector/protocol/Console.json`,
 `Source/JavaScriptCore/inspector/agents/InspectorConsoleAgent.cpp`, and
 `Source/WebCore/inspector/agents/InspectorWorkerAgent.cpp` as protocol references.
-Classification follows the original oracle's Playwright 1.64.1 behavior in
+Classification follows the original oracle's Playwright 1.65.2 behavior in
 `packages/playwright-core/src/server/webkit/wkPage.ts` and `wkWorkers.ts`.
 Page JavaScript errors preserve the pageerror classification. Other errors use the
 console type mapping, including direct-worker messages. Optional protocol fields
