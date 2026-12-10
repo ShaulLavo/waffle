@@ -656,6 +656,14 @@ jobs:
               - ".github/actions/playwright-browsers/**"
               - ".github/actions/ubuntu-main-archive/**"
               - "site/**"
+              # Repository files the site reads or links; ci-paths.test.ts derives this list
+              # from the site sources and fails if it drifts.
+              - "docs/README.md"
+              - "docs/architecture.md"
+              - "docs/getting-started.md"
+              - "docs/host-abi.md"
+              - "docs/status.md"
+              - "packages/waffle/scripts/owned-command.ts"
             browser:
               - ".github/workflows/ci.yml"
               - ".github/actions/playwright-browsers/**"

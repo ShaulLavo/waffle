@@ -12,7 +12,8 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { NODE_HOST_CASES } from "../tests/node-host/cases.ts";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -1198,8 +1199,56 @@ test("site runs independently before network preparation and blocks Complete CI 
   expect(Bun.spawnSync(command, { env: unselected }).exitCode).toBe(0);
 });
 
+const repoRoot = fileURLToPath(new URL("../../../", import.meta.url));
+
+/** Repository files outside site/ that the site imports, renders or links to on GitHub. */
+function siteRepoInputs(): string[] {
+  const sources = Array.from(
+    new Glob("site/{src,scripts}/**/*.{astro,ts}").scanSync({ cwd: repoRoot }),
+  );
+  const inputs = new Set<string>();
+  for (const source of sources) {
+    const text = readFileSync(join(repoRoot, source), "utf8");
+    for (const [, path] of text.matchAll(/\$\{DOCS\}\/([\w./-]+)/g)) inputs.add(`docs/${path}`);
+    for (const [, path] of text.matchAll(/blob\/main\/([\w/-]+(?:\.[\w-]+)+)/g)) inputs.add(path!);
+    for (const [, specifier] of text.matchAll(/(?:from\s+|import\()"(\.\.?\/[^"?]+)/g)) {
+      const path = relative(repoRoot, resolve(repoRoot, dirname(source), specifier!));
+      if (!path.startsWith("site/")) inputs.add(path);
+    }
+  }
+  return Array.from(inputs).toSorted();
+}
+
+test("the site filter lists exactly the repository files the site reads or links", () => {
+  const inputs = siteRepoInputs();
+  // Spot-check the scan itself so an empty or partial result cannot pass.
+  expect(inputs).toContain("docs/getting-started.md");
+  expect(inputs).toContain("docs/host-abi.md");
+  expect(inputs).toContain("packages/waffle/scripts/owned-command.ts");
+  const patterns = filters.site;
+  if (!Array.isArray(patterns)) throw new Error("expected site path patterns");
+  const listed = patterns.filter(
+    (pattern) => !String(pattern).startsWith(".github/") && pattern !== "site/**",
+  );
+  expect(listed.toSorted()).toEqual(inputs);
+});
+
+test("root and site lockfiles pin the same Playwright, so CI installs the browser the site drives", () => {
+  for (const name of ["playwright", "playwright-core"]) {
+    const pinned = (lock: string) =>
+      new RegExp(`"${name}": \\["${name}@([^"]+)"`).exec(
+        readFileSync(join(repoRoot, lock), "utf8"),
+      )?.[1];
+    const root = pinned("bun.lock");
+    expect(root, name).toBeDefined();
+    expect(pinned("site/bun.lock"), name).toBe(root);
+  }
+});
+
 test("site inputs select the Chromium smoke check against the build core already made", () => {
   for (const path of [
+    "docs/host-abi.md",
+    "docs/getting-started.md",
     "site/src/pages/404.astro",
     "site/src/home.ts",
     "site/scripts/smoke.ts",
@@ -1212,7 +1261,7 @@ test("site inputs select the Chromium smoke check against the build core already
     expect(selected("site", path), path).toBe(true);
   for (const path of [
     "README.md",
-    "docs/host-abi.md",
+    "docs/concepts.md",
     "packages/waffle/runtime.ts",
     "packages/waffle/browser/net/host.ts",
     "package.json",
