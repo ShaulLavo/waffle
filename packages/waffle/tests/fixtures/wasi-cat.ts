@@ -1,7 +1,7 @@
 // A real WASI preview1 `cat FILE`: reads argv, opens FILE under the root preopen (fd 3) with
 // path_open, following a final symbolic link as libc's open does, then copies it to fd 1 with
 // fd_read/fd_write. Exit 2 on usage, 1 on I/O errors.
-import { LOOKUP_SYMLINK_FOLLOW } from "../../core/wasi/constants.js";
+import { LOOKUP_SYMLINK_FOLLOW } from "../../core/wasi/preview1-flags.ts";
 
 function uleb(value: number): number[] {
   const bytes: number[] = [];

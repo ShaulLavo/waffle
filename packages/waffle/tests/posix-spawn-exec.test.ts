@@ -5,7 +5,7 @@ import {
 } from "./fixtures/vfs-executable-registry.js";
 import { ExecStaging } from "../browser/process-broker/exec-staging.js";
 import { createRuntimeTerminalCodec } from "../browser/runtime-terminals.js";
-import { EACCES, EIO, ENOTCAPABLE } from "../core/control/errno.js";
+import { EACCES, EIO, ELOOP, ENOTCAPABLE, ENOTDIR } from "../core/control/errno.js";
 import { DescriptorTable, OpenDescription, type Stream } from "../core/descriptors.js";
 import { FDFLAG_NONBLOCK } from "../core/fd-flags.js";
 import { RUNTIME_FD_BASE } from "../core/fd-numbering.js";
@@ -2678,6 +2678,41 @@ describe("S1c Round 2 review coverage (exact cwd, long reply rollback, preopen c
         fdflags: 0,
       });
       expect(await inherit("machine-id")).toBe(-28);
+    } finally {
+      await h.dispose();
+    }
+  });
+
+  test("a staged open with O_NOFOLLOW finds a final link as path_open does", async () => {
+    // On Linux a spawn open action is a plain open() in the child, so descriptor names and real
+    // links answer as they do for path_open: ENOTDIR with O_DIRECTORY, ELOOP otherwise, and a
+    // trailing slash follows the link.
+    const h = await createExactOwnerHarness({});
+    try {
+      const rootKfd = await h.parentVfs.open("/", { access: "read", directory: true });
+      await h.parentVfs.mkdir("/dir", 0o755);
+      await h.parentVfs.symlink("dir", "/dirlink");
+      const spawnOpen = (path: string, directory: boolean) =>
+        h.submitSpawn(
+          exactRootSpawnRequest(rootKfd, {
+            stageActions: [
+              {
+                kind: "open",
+                targetFd: 5,
+                path,
+                options: { access: "read", noFollow: true, ...(directory ? { directory } : {}) },
+                cloexec: false,
+                nonBlock: false,
+              },
+            ],
+          }),
+        );
+      for (const path of ["/dev/fd/3", "/proc/self/fd/3", "/dirlink"]) {
+        expect([path, await spawnOpen(path, false)]).toEqual([path, -ELOOP]);
+        expect([path, await spawnOpen(path, true)]).toEqual([path, -ENOTDIR]);
+        const followed = await spawnOpen(`${path}/`, true);
+        expect([path, followed > 0]).toEqual([path, true]);
+      }
     } finally {
       await h.dispose();
     }

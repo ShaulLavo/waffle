@@ -1,4 +1,6 @@
 import { ENXIO } from "../control/errno.js";
+import { wasiErrnoFromCode } from "../control/errno-names.js";
+import { unfollowedLinkErrno } from "../control/unfollowed-link.js";
 import { type Descriptor } from "../descriptors.js";
 import { createNullDevice, createSyntheticFile } from "../devices.js";
 import { descriptorFlagError, FDFLAG_NONBLOCK } from "../fd-flags.js";
@@ -37,7 +39,6 @@ import {
   EFAULT,
   EINVAL,
   EISDIR,
-  ELOOP,
   ENOBUFS,
   ENOENT,
   ENOSYS,
@@ -958,14 +959,12 @@ function refusesDirectory(oflags: number, write: boolean): boolean {
   return write || (oflags & O_CREAT) !== 0;
 }
 
-/** The error for opening what the lookup found (or did not find), if the open cannot proceed. */
-/**
- * The error an open that does not follow a final symbolic link reports for it. Linux's `do_open`
- * refuses `O_DIRECTORY` with ENOTDIR before `may_open` refuses everything else with ELOOP.
- */
+/** The WASI errno an open reports for a final symbolic link it does not follow. */
 function unfollowedLinkError(oflags: number): number {
-  return oflags & O_DIRECTORY ? ENOTDIR : ELOOP;
+  return wasiErrnoFromCode(unfollowedLinkErrno((oflags & O_DIRECTORY) !== 0));
 }
+
+/** The error for opening what the lookup found (or did not find), if the open cannot proceed. */
 
 function refusedOpen(
   path: ResolvedPath,
