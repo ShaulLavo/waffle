@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { RunState } from "../proc/directory/admission.js";
+import { NO_CONTEXT, RunState } from "../proc/directory/admission.js";
 import { encodeBytePath } from "../vfs/bytes.js";
 import { Errno } from "../vfs/errno.js";
 import { requestedImage } from "../vfs/kernel/image-record.js";
@@ -64,6 +64,13 @@ async function kernel() {
   return { host, table, call, rows, child, text, errno, open, listOpen, engine };
 }
 
+/** The names `/proc` lists. */
+async function procListing(k: Awaited<ReturnType<typeof kernel>>): Promise<string[]> {
+  const listed = await k.call({ type: "lookup", path: "/proc" });
+  if (!listed.ok) throw new Error(listed.message);
+  return Array.from((listed.result as { children: Map<string, unknown> }).children.keys());
+}
+
 /** `State:` from a `status` file. */
 const stateLine = (status: string) => /^State:\t(.*)$/m.exec(status)?.[1];
 
@@ -95,13 +102,40 @@ test("status reports the owner's run state, and a zombie keeps only status", asy
   expect(await k.errno({ type: "stat", path: `/proc/${CHILD}` })).toBeUndefined();
 });
 
+test("a fork child that exits without exec shows its parent's name and ids, as on Linux", async () => {
+  const k = await kernel();
+  const fork = CHILD + 2;
+  // The owner publishes the fork's zombie with no context: it ran inside its parent's image.
+  k.rows.forkExited(fork, 3);
+  const status = await k.text(`/proc/${fork}/status`);
+  expect(stateLine(status)).toBe("Z (zombie)");
+  expect(status).toContain("Name:\tsh\n");
+  expect(status).toContain(`Uid:\t${CALLER.uid}\t`);
+  expect(status).toContain(`Pid:\t${fork}\n`);
+  expect(status).toContain(`PPid:\t${ROOT}\n`);
+  expect(await procListing(k)).toContain(String(fork));
+});
+
+test("a root is not shown until the owner binds its context", async () => {
+  const k = await kernel();
+  const other = 2;
+  // The kernel can map a new root's directory before the owner writes its context word.
+  const rows = procRows(other, NO_CONTEXT);
+  expect(
+    (await k.call({ type: "setProcessDirectory", root: other, directory: rows.directory })).ok,
+  ).toBe(true);
+  expect(await procListing(k)).not.toContain(String(other));
+  expect(await k.errno({ type: "readFile", path: `/proc/${other}/status` })).toBe(Errno.ENOENT);
+  rows.bindContext(rows.root, SECOND);
+  expect(await procListing(k)).toContain(String(other));
+  expect(await k.text(`/proc/${other}/status`)).toContain("Name:\tsecond\n");
+});
+
 test("a thread's row is not a process: /proc lists only its process's pid", async () => {
   const k = await kernel();
   const tid = CHILD + 1;
   k.rows.thread(k.child, tid);
-  const listed = await k.call({ type: "lookup", path: "/proc" });
-  if (!listed.ok) throw new Error(listed.message);
-  const names = Array.from((listed.result as { children: Map<string, unknown> }).children.keys());
+  const names = await procListing(k);
   expect(names).toContain(String(CHILD));
   expect(names).not.toContain(String(tid));
   expect(await k.errno({ type: "stat", path: `/proc/${tid}` })).toBe(Errno.ENOENT);

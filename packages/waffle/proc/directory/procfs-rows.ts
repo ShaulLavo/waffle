@@ -106,28 +106,19 @@ function decode(slot: number, pid: number, words: readonly bigint[]): ProcRow | 
   };
 }
 
-/** The pids of every published process, zombies included, in slot order. */
-export function procRowPids(directory: SharedArrayBuffer): number[] {
-  const table = slotTable(directory, false);
-  const pids: number[] = [];
-  for (let slot = 0; slot < table.used; slot++) {
-    const pid = Number(slotToken(table, slot) >> 32n);
-    if (pid > 0 && isAnchor(table, slot, pid)) pids.push(pid);
-  }
-  return pids;
-}
+export { NO_CONTEXT } from "./admission.js";
 
-/** The filesystem contexts every published process's row names, zombies included. */
-export function procRowContexts(directory: SharedArrayBuffer): number[] {
+/** A capture of every published process's row, zombies included, in slot order; one table walk. */
+export function captureProcRows(directory: SharedArrayBuffer): ProcRow[] {
   const table = slotTable(directory, false);
-  const contexts: number[] = [];
+  const rows: ProcRow[] = [];
   for (let slot = 0; slot < table.used; slot++) {
     const pid = Number(slotToken(table, slot) >> 32n);
     if (pid <= 0 || !isAnchor(table, slot, pid)) continue;
     const row = decode(slot, pid, rowWords(table, slot));
-    if (row) contexts.push(row.context);
+    if (row) rows.push(row);
   }
-  return contexts;
+  return rows;
 }
 
 /** Capture `pid`'s anchor row, or undefined when no published process has that pid. */

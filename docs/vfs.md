@@ -252,7 +252,9 @@ the process's row. The state is one of:
 | `Z (zombie)` | The process has exited and its parent has not reaped it yet. |
 
 A process blocked in `read`, `poll` or another wait shows `R`, where Linux shows `S`: the owner
-publishes a state only when it changes the process, not on every blocking call. A zombie's
+publishes a state only when it changes the process, not on every blocking call. `/proc` lists
+processes, not threads: unlike Linux, which resolves `/proc/<tid>` for any thread, looking up a
+thread's id fails with `ENOENT`, since `/proc/<pid>/task/` does not exist. A zombie's
 directory holds only `status`, which keeps its name and ids until its parent reaps it. A
 `cmdline` opened before the exit reads empty from then on, as Linux's does once the image is gone.
 
@@ -267,8 +269,11 @@ process.
 A spawned child's row goes live when the process owner commits the spawn, a moment before the
 page attaches the child and records the program it asked for. In that window the child shows its
 parent's `Name:`, ids, `cmdline` and `exe` with an empty `fd/`, as a Linux child shows its parent's
-image between `clone` and `execve`. A child whose parent is reaped first is not listed until the
-attach. A read never waits for the attach. Once recorded, the program shows this way:
+image between `clone` and `execve`. A fork child that exits without exec shows its parent's name
+and ids the same way, as a zombie. A child whose parent has exited is not listed until the attach,
+and a file opened in the window answers `ESRCH` if the parent exits before the attach: the only
+case where a live pid does. A new root is not listed until the owner binds its context. A read
+never waits for the attach. Once recorded, the program shows this way:
 
 - `status` reports `Name:` as the requested executable's basename, cut at 15 bytes. Linux sets
   `comm` the same way, and a script keeps its own name. As on Linux, a newline in the name prints
