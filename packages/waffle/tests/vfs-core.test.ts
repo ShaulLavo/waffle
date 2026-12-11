@@ -110,8 +110,8 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
       comm,
       cmdline: new Uint8Array(0),
       started: 0,
-    memoryPages: 0,
-    terminal: undefined,
+      memoryPages: 0,
+      terminal: undefined,
       fds: [],
     }
     const procfs = new ProcfsDriver(
@@ -163,8 +163,8 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
           comm: enc.encode("app"),
           cmdline: enc.encode("app\0--flag\0"),
           started: 0,
-    memoryPages: 0,
-    terminal: undefined,
+          memoryPages: 0,
+          terminal: undefined,
           exePath: enc.encode("/app.wasm"),
           fds: [{ fd: 0, label: enc.encode("/dev/null") }],
         },
@@ -672,8 +672,8 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
                 cmdline: procCmd,
                 exePath: enc.encode("/bin.wasm"),
                 started: 0,
-    memoryPages: 0,
-    terminal: undefined,
+                memoryPages: 0,
+                terminal: undefined,
                 fds: [],
               }
             : undefined,
@@ -803,8 +803,8 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
                 cmdline: enc.encode(`p${pid}`),
                 exePath: enc.encode("/bin/p"),
                 started: 0,
-    memoryPages: 0,
-    terminal: undefined,
+                memoryPages: 0,
+                terminal: undefined,
                 fds: [],
               }
             : undefined,

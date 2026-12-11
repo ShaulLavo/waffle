@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from "bun:test"
 import { controlStore } from "../core/control/cells.js"
 import { captureProcRow, procRowCurrent } from "../proc/directory/procfs-rows.js"
-import { directoryState } from "../proc/directory/state.js"
+import { directoryState, returnDirectoryProcess } from "../proc/directory/state.js"
 import { encodeOwnerMemoryPages } from "../proc/owner/request-codec.js"
 import { serveExecCommit } from "../proc/owner/signals.js"
 import { ProcessErrno } from "../proc/types.js"
@@ -27,7 +27,12 @@ test("linear pages reach stat and statm without wrapping a 4 GiB memory", async 
   expect(procRowCurrent(rows.directory, before)).toBe(false)
   expect(await text("/proc/1/statm")).toBe("65536 65536 0 0 0 0 0\n")
   const stat = await text("/proc/1/stat")
-  expect(stat.slice(stat.lastIndexOf(")") + 2).split(" ").slice(20, 22)).toEqual(["4294967296", "65536"])
+  expect(
+    stat
+      .slice(stat.lastIndexOf(")") + 2)
+      .split(" ")
+      .slice(20, 22),
+  ).toEqual(["4294967296", "65536"])
   rows.exit(rows.root)
   expect(await text("/proc/1/statm")).toBe("0 0 0 0 0 0 0\n")
 })
@@ -40,6 +45,7 @@ test("late writes and captures from a reaped image cannot follow its reused slot
   const before = captureProcRow(rows.directory, 2)!
   rows.exit(child)
   rows.reap(child)
+  returnDirectoryProcess(child)
   const next = rows.add(3, 3)
   expect(next.slot).toBe(child.slot)
   expect(procRowCurrent(rows.directory, before)).toBe(false)
