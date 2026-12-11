@@ -1,9 +1,5 @@
 import { createRuntime, type Runtime } from "../../index.js"
-import {
-  defineProgramPackage,
-  installPrograms,
-  type PackageProgram,
-} from "../../programs/index.js"
+import { defineProgramPackage, installPrograms, type PackageProgram } from "../../programs/index.js"
 import { eventually } from "./relay-lanes.js"
 
 type RuntimeOptions = Parameters<typeof createRuntime>[0]

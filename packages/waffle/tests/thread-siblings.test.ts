@@ -272,7 +272,8 @@ test("a thread stats a synthetic /etc file main opened as main does: a regular f
   expect(word(THREAD_FILESTAT + FILESTAT_FILETYPE) & BYTE_MASK).toBe(FT_FILE)
   expect(word(THREAD_FILESTAT + FILESTAT_SIZE)).toBe(text.length)
   expect(word(THREAD_FDSTAT) & BYTE_MASK).toBe(FT_FILE)
-  const stat = (at: number) => Array.from({ length: FILESTAT_BYTES / 4 }, (_, i) => word(at + i * 4))
+  const stat = (at: number) =>
+    Array.from({ length: FILESTAT_BYTES / 4 }, (_, i) => word(at + i * 4))
   expect(stat(THREAD_FILESTAT)).toEqual(stat(MAIN_FILESTAT))
 })
 

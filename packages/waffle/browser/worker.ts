@@ -1,6 +1,7 @@
 import { WasmImportModule, WasmJsKind, WasmWaitImport } from "../memory/wasm-format.js"
 import { preview1Executor, resolvePreview1Executor } from "./worker/preview1.js"
 import { relayedPipeWait } from "./worker/relayed-pipe-wait.js"
+import { loadRelays } from "./worker/relays.js"
 import {
   imageSignalClaim,
   runThreadEntry,
@@ -456,13 +457,9 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
     loadRelay: loads.loadRelay,
     loadSyntheticRelay: loads.loadSyntheticRelay,
   })
-  // Every process may adopt a relayed slot (a FIFO end, another lane's pipe end), so the relay loads
-  // beside the rest of bootstrap and installs before the first adoption.
-  const relayedEndpoints = fs.relayedEndpoints()
-  relayedEndpoints.catch(() => {})
-  // Images of a threaded process also adopt each other's synthetic `/etc` files.
-  const relayedSyntheticFiles = req.sharedMemory ? fs.relayedSyntheticFiles() : undefined
-  relayedSyntheticFiles?.catch(() => {})
+  // The relays load beside the rest of bootstrap and install before the first adoption.
+  const relays = loadRelays(fs, req.sharedMemory !== undefined)
+  relays.catch(() => {})
   const { cancellation, notifications, startupCancelled, cancelStartup } = startupControl(
     req.notifications,
     fs,
@@ -1269,11 +1266,10 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       signalDispatcher,
       raiseSigpipe,
     })
-    ;(await relayedEndpoints)(
+    ;(await relays)(
       wasi.descriptors,
       relayedPipeWait(runtimeState, allocateShared, checkIoActive, workerInterrupted),
     )
-    if (relayedSyntheticFiles) (await relayedSyntheticFiles)(wasi.descriptors)
     // An image of a threaded process reaches the root's page destinations another image bound
     // through its own terminal output.
     if (req.sharedMemory) installRuntimeTerminals(wasi.descriptors, hostOutput, checkIoActive)
