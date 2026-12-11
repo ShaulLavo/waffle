@@ -17,8 +17,8 @@ export const KeyTag = {
 
 // Every key starts with its tag byte. The offsets below are from the start of the key.
 const TAG_BYTES = 1
-const ID_BYTES = BigUint64Array.BYTES_PER_ELEMENT
-const LENGTH_BYTES = Uint32Array.BYTES_PER_ELEMENT
+const ID_BYTES = 8
+const LENGTH_BYTES = 4
 const ID_OFFSET = TAG_BYTES
 const U64_KEY_BYTES = ID_OFFSET + ID_BYTES
 const DIR_NAME_LENGTH_OFFSET = U64_KEY_BYTES

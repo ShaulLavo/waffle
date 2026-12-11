@@ -26,10 +26,12 @@ export type SerializedGuestWatchEntry = { readonly id: number } & (
 )
 
 /** Length prefix of the first path in a two-path payload. */
-const PATH_LENGTH_BYTES = Uint32Array.BYTES_PER_ELEMENT
+const PATH_LENGTH_BYTES = 4
 /** One POLL record: an i32 fd, then i32 events in a request or revents in a reply. */
-export const POLL_RECORD_BYTES = 2 * Int32Array.BYTES_PER_ELEMENT
-export const POLL_EVENTS_OFFSET = Int32Array.BYTES_PER_ELEMENT
+export const POLL_RECORD_BYTES = 8
+export const POLL_EVENTS_OFFSET = 4
+/** An append reply's payload: the u64 offset after the write. */
+const APPEND_END_BYTES = 8
 
 const utf8Encoder = new TextEncoder()
 const utf8Decoder = new TextDecoder()
@@ -337,7 +339,7 @@ export function decodeAppendReply(reply: { readonly res: bigint; readonly payloa
   const end = new DataView(
     reply.payload.buffer,
     reply.payload.byteOffset,
-    BigUint64Array.BYTES_PER_ELEMENT,
+    APPEND_END_BYTES,
   ).getBigUint64(0, true)
   return { written: Number(reply.res), offset: Number(end) }
 }
