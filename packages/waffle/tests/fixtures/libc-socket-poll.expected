@@ -58,14 +58,22 @@ unix-listener-closed IN|OUT|ERR|HUP
 unix-listener-closed-read -1 ECONNRESET
 unix-listener-closed-read-again 0
 empty-connected 0 sigpipe=0
+empty-connected-write 0 sigpipe=0
+proc-empty-connected-write 0 sigpipe=0
 empty-shut-wr -1 EPIPE sigpipe=1
 empty-shut-wr-write -1 EPIPE sigpipe=1
+proc-empty-shut-wr-write -1 EPIPE sigpipe=1
 empty-closed-peer 0 sigpipe=0
 empty-reset -1 ECONNRESET sigpipe=0
 empty-reset-again -1 EPIPE sigpipe=1
 empty-reset-nosignal -1 EPIPE sigpipe=0
 empty-reset-write -1 EPIPE sigpipe=1
+proc-empty-reset-write -1 EPIPE sigpipe=1
 unix-empty-closed-peer -1 EPIPE sigpipe=1
 unix-empty-shut-wr -1 EPIPE sigpipe=1
+unix-empty-shut-wr-write -1 EPIPE sigpipe=1
+proc-unix-empty-shut-wr-write -1 EPIPE sigpipe=1
 unix-empty-reset -1 EPIPE sigpipe=1
 unix-empty-reset-read -1 ECONNRESET
+empty-pipe-no-reader 0 sigpipe=0
+proc-empty-pipe-no-reader 0 sigpipe=0

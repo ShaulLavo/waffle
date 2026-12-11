@@ -745,7 +745,7 @@ function runCommand(cmd: SocketWorkerCommand): unknown {
       view.setUint32(SCRATCH_OUT + 4, cmd.data.byteLength, true)
       const errno = e.wasiImports.sock_send!(cmd.fd, SCRATCH_OUT, 1, 0, SCRATCH_LEN)
       const written = errno === 0 ? view.getUint32(SCRATCH_LEN, true) : 0
-      return { errno, written }
+      return { errno, written, sigpipeCount: e.sigpipeCount.value }
     }
     case "wasiSockShutdown":
       return { errno: e.wasiImports.sock_shutdown!(cmd.fd, cmd.how) }

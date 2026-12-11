@@ -328,6 +328,7 @@ const nativeComparedFixtures = [
 const processComparedFixtures: ReadonlySet<string> = new Set([
   "libc-pipe-fstat",
   "libc-descriptor-io",
+  "libc-socket-poll",
 ])
 // The native-compared fixtures that open sockets, so their Waffle build links the sockets object.
 const socketComparedFixtures: ReadonlySet<string> = new Set(["libc-socket-poll"])

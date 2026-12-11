@@ -1008,44 +1008,55 @@ describe("Ported AF_UNIX stream invariants on live N1 socket engine", () => {
         flags: 0,
       })
       expect(failed).toMatchObject({ errno: EPIPE, sigpipeCount: live.sigpipeCount + 1 })
+      const suppressed = await worker.call({
+        op: "send",
+        fd: survivor,
+        data: new Uint8Array(0),
+        flags: NET_MSG_NOSIGNAL,
+      })
+      expect(suppressed).toMatchObject({ errno: EPIPE, sigpipeCount: failed.sigpipeCount })
     } finally {
       await h.dispose()
     }
   }, 30_000)
 
-  test("an empty fd_write on a socket whose sends are shut fails EPIPE and raises SIGPIPE", async () => {
-    const h = await createNetHarness()
-    try {
-      const worker = await h.spawnWorker()
-      const pair = await worker.call<{ errno: number; fds: number[] }>({
-        op: "socketpair",
-        domain: NET_DOMAIN_UNIX,
-        type: NET_TYPE_STREAM | NET_SOCK_CLOEXEC,
-        protocol: NET_PROTO_DEFAULT,
-      })
-      expect(pair.errno).toBe(SUCCESS)
-      const [writer] = pair.fds as [number, number]
-      const live = await worker.call<{ errno: number; written: number; sigpipeCount: number }>({
-        op: "wasiWrite",
-        fd: writer,
-        data: new Uint8Array(0),
-      })
-      expect(live).toMatchObject({ errno: SUCCESS, written: 0 })
-      const shut = await worker.call<{ errno: number }>({
-        op: "shutdown",
-        fd: writer,
-        how: NET_SHUT_WR,
-      })
-      expect(shut.errno).toBe(SUCCESS)
-      // A socket's write reaches sendmsg, which fails a shut socket before it looks at the size.
-      const failed = await worker.call<{ errno: number; sigpipeCount: number }>({
-        op: "wasiWrite",
-        fd: writer,
-        data: new Uint8Array(0),
-      })
-      expect(failed).toMatchObject({ errno: EPIPE, sigpipeCount: live.sigpipeCount + 1 })
-    } finally {
-      await h.dispose()
-    }
-  }, 30_000)
+  test.each(["wasiWrite", "wasiSockSend"] as const)(
+    "empty %s after SHUT_WR fails EPIPE and raises SIGPIPE once",
+    async (op) => {
+      const h = await createNetHarness()
+      try {
+        const worker = await h.spawnWorker()
+        const pair = await worker.call<{ errno: number; fds: number[] }>({
+          op: "socketpair",
+          domain: NET_DOMAIN_UNIX,
+          type: NET_TYPE_STREAM | NET_SOCK_CLOEXEC,
+          protocol: NET_PROTO_DEFAULT,
+        })
+        expect(pair.errno).toBe(SUCCESS)
+        const [writer] = pair.fds as [number, number]
+        const live = await worker.call<{ errno: number; written: number; sigpipeCount: number }>({
+          op,
+          fd: writer,
+          data: new Uint8Array(0),
+        })
+        expect(live).toMatchObject({ errno: SUCCESS, written: 0 })
+        const shut = await worker.call<{ errno: number }>({
+          op: "shutdown",
+          fd: writer,
+          how: NET_SHUT_WR,
+        })
+        expect(shut.errno).toBe(SUCCESS)
+        // A socket's write reaches sendmsg, which fails a shut socket before it looks at the size.
+        const failed = await worker.call<{ errno: number; sigpipeCount: number }>({
+          op,
+          fd: writer,
+          data: new Uint8Array(0),
+        })
+        expect(failed).toMatchObject({ errno: EPIPE, sigpipeCount: live.sigpipeCount + 1 })
+      } finally {
+        await h.dispose()
+      }
+    },
+    30_000,
+  )
 })

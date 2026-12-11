@@ -1,9 +1,7 @@
 // poll(2) on TCP loopback, Unix stream and UDP sockets through each shutdown, a full send
 // buffer, a peer's close or reset, a listener's close and a refusal, printing every revents bit
-// by name, with the reads and sends that follow a reset and the empty sends and writes once sends
-// are shut. Built natively and as
-// a Waffle command; both must print fixtures/libc-socket-poll.expected, Linux's tcp_poll,
-// unix_poll and datagram_poll.
+// by name. Also compare empty writes on sockets and a pipe with no reader. The native build
+// and the Waffle command must both print fixtures/libc-socket-poll.expected.
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
@@ -95,10 +93,30 @@ static void empty_send_line(const char *label, int fd, int flags) {
   ssize_t count = send(fd, "", 0, flags);
   empty_line(label, count, sigpipes - before);
 }
-static void empty_write_line(const char *label, int fd) {
+// Plain write uses fd_write. Exercise the separate runtime_proc import against the same
+// Linux write on descriptors whose write result stays the same across both calls.
+#ifdef __wasi__
+__attribute__((import_module("runtime_proc"), import_name("write")))
+extern int proc_write(int fd, const void *buf, size_t len);
+#endif
+
+static void empty_writes(const char *label, int fd) {
   int before = sigpipes;
   errno = 0;
   ssize_t count = write(fd, "", 0);
+  empty_line(label, count, sigpipes - before);
+
+  printf("proc-");
+  before = sigpipes;
+#ifdef __wasi__
+  count = proc_write(fd, "", 0);
+  if (count < 0) {
+    errno = -count;
+    count = -1;
+  }
+#else
+  count = write(fd, "", 0);
+#endif
   empty_line(label, count, sigpipes - before);
 }
 
@@ -433,9 +451,10 @@ static void empty_rows(void) {
   int client;
   int peer = connected_pair(&client);
   empty_send_line("empty-connected", client, 0);
+  empty_writes("empty-connected-write", client);
   if (shutdown(client, SHUT_WR) != 0) fail("SHUT_WR");
   empty_send_line("empty-shut-wr", client, 0);
-  empty_write_line("empty-shut-wr-write", client);
+  empty_writes("empty-shut-wr-write", client);
   close(client);
   close(peer);
 
@@ -453,7 +472,7 @@ static void empty_rows(void) {
   empty_send_line("empty-reset", client, 0);
   empty_send_line("empty-reset-again", client, 0);
   empty_send_line("empty-reset-nosignal", client, MSG_NOSIGNAL);
-  empty_write_line("empty-reset-write", client);
+  empty_writes("empty-reset-write", client);
   close(client);
 
   int pair[2];
@@ -465,6 +484,7 @@ static void empty_rows(void) {
   if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) != 0) fail("socketpair");
   if (shutdown(pair[0], SHUT_WR) != 0) fail("unix SHUT_WR");
   empty_send_line("unix-empty-shut-wr", pair[0], 0);
+  empty_writes("unix-empty-shut-wr-write", pair[0]);
   close(pair[0]);
   close(pair[1]);
 
@@ -474,6 +494,11 @@ static void empty_rows(void) {
   empty_send_line("unix-empty-reset", pair[0], 0);
   read_line("unix-empty-reset-read", pair[0]);
   close(pair[0]);
+
+  if (pipe(pair) != 0) fail("pipe");
+  close(pair[0]);
+  empty_writes("empty-pipe-no-reader", pair[1]);
+  close(pair[1]);
 }
 
 int main(void) {
