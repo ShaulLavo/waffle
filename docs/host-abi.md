@@ -2157,6 +2157,8 @@ runtime_fs.getcwd(buf_ptr: u32, capacity: u32, used_ptr: u32) -> errno
 
 `nprocessors` writes the kernel's CPU count as a little-endian u32. Both
 `sysconf(_SC_NPROCESSORS_ONLN)` and `sysconf(_SC_NPROCESSORS_CONF)` use this count.
+The [memory group's](#memory-group-imports) `runtime_shm.parallelism` is a separate
+scheduling hint. Changing it leaves the kernel's CPU count alone.
 `uname_release` writes the UTF-8 release followed by a NUL. It returns `ERANGE` if
 the buffer cannot hold both. Each call checks its entire output span first and returns
 `EFAULT` for a span outside guest memory. Errors leave the output untouched.

@@ -1259,8 +1259,9 @@ Adapted upstream files: `libc-bottom-half/sources/chdir.c` (`__wasilibc_find_rel
 At wasi-libc revision `2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13`, `libc-top-half/musl/src/conf/sysconf.c`
 reports one CPU and `libc-top-half/musl/src/misc/uname.c` sets the release to `0.0.0`. Both now
 call weak hooks so Waffle commands read the same values as [procfs](vfs.md#proc). The original
-adapter `libc-bottom-half/crt/waffle-system-info.c` defines those hooks over `runtime_fs.nprocessors`
-and `runtime_fs.uname_release`. The bottom-half build links it into `waffle-command-cwd.o`.
+command profile in `libc-bottom-half/crt/waffle-command-cwd.c` defines those hooks over
+`runtime_fs.nprocessors` and `runtime_fs.uname_release`. The profile and the two musl callers
+share the declarations in `libc-bottom-half/headers/private/wasi/waffle_posix.h`.
 A plain Preview 1 link keeps the upstream answers.
 
 ## Truncate and write intent in shared libc
