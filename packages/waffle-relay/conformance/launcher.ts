@@ -2,7 +2,7 @@
 import { refuseLate, Tracked, waitFor, type Owner } from "./support/ownership.ts"
 import { spawn, type ChildProcess } from "node:child_process"
 import { randomBytes } from "node:crypto"
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { createServer } from "node:net"
 import { createSocket } from "node:dgram"
 import { tmpdir } from "node:os"
@@ -123,7 +123,7 @@ export function cleanExit(signal: NodeJS.Signals): ExitStatus {
 }
 
 export function scratchRoot(): string {
-  return process.env.CONFORMANCE_SCRATCH_ROOT ?? (existsSync("/work/tmp") ? "/work/tmp" : tmpdir())
+  return process.env.CONFORMANCE_SCRATCH_ROOT ?? tmpdir()
 }
 
 const running = new Tracked<RunningServer>("server")
