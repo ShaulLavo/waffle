@@ -175,14 +175,15 @@ describe("process pipe endpoints", () => {
     expect(output(reader)).toBe("")
   })
 
-  test("last reader close immediately gives EPIPE and writable hangup", () => {
+  test("last reader close immediately gives EPIPE and a hangup, with room still writable", () => {
     const { controller, reader, writer } = pipe()
     const duplicate = controller.duplicate(reader)
     reader.close()
     expect(writer.tryWrite([encode.encode("ok")])).toBe(2)
     duplicate.close()
     expect(writer.tryWrite([encode.encode("x")])).toBe(-PipeErrno.PIPE)
-    expect(writer.readiness()).toMatchObject({ writable: false, hangup: true })
+    // Linux's pipe_poll: the buffer still has room, so the writer stays writable beside the error.
+    expect(writer.readiness()).toMatchObject({ writable: true, hangup: true })
   })
 
   test("revoking a writer drains committed output, keeps live writers, and disallows new refs", () => {

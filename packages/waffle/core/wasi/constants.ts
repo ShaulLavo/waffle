@@ -93,6 +93,7 @@ export function isSupportedClock(id: number): id is SupportedClock {
 export const SUBCLOCK_ABSTIME = 1
 export const EVENTTYPE_CLOCK = 0
 export const EVENTTYPE_FD_READ = 1
+export const EVENTTYPE_FD_WRITE = 2
 export const EVENTRWFLAGS_HANGUP = 1
 
 export function pollHangup(kind: Resource["kind"], type: number, state: Readiness): boolean {
