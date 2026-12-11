@@ -570,8 +570,8 @@ async function readFromOfd(
 }
 
 /**
- * Where a seek lands. A file the driver generates as it is read has no end to seek from, so
- * `SEEK_END` fails `EINVAL`, as Linux's `seq_lseek` refuses it.
+ * Where a seek lands. A sequence file has no end to seek from, so `SEEK_END` fails `EINVAL`, as
+ * Linux's `seq_lseek` refuses it.
  */
 async function seekTarget(
   shared: SharedOfdState,
@@ -581,8 +581,8 @@ async function seekTarget(
 ): Promise<bigint> {
   if (whence === SeekWhence.Current) return shared.offset + offset
   if (whence !== SeekWhence.End) return offset
-  if (shared.mount.driver.renderFile)
-    throw new VfsErrnoError(Errno.EINVAL, "A generated file has no end to seek from")
+  if (shared.mount.driver.isSequenceFile?.(shared.inode))
+    throw new VfsErrnoError(Errno.EINVAL, "A sequence file has no end to seek from")
   const { size } = await shared.mount.driver.getattr(caller, shared.inode)
   return size + offset
 }

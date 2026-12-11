@@ -56,25 +56,33 @@ export async function readWholeFile(
     if (st.kind === NodeKinds.DIRECTORY) {
       throw new VfsErrnoError(Errno.EISDIR, `Cannot read directory: ${path}`)
     }
+    // A generated file, such as one under `/proc`, reports size 0 until it is rendered.
+    if (engine.getDriverForMount(file.mountId)?.renderFile) return await readToEnd(file, maxBytes)
     if (Number(st.size) > maxBytes) {
       throw new VfsErrnoError(Errno.ERANGE, `File exceeds maxBytes (${maxBytes})`)
     }
-    return await readToEnd(file, Number(st.size), maxBytes)
+    const out = new Uint8Array(Number(st.size))
+    let off = 0
+    while (off < out.byteLength) {
+      const n = await file.read(out.subarray(off), { offset: BigInt(off) })
+      if (n <= 0) break
+      off += n
+    }
+    return off === out.byteLength ? out : out.subarray(0, off)
   } finally {
     await file.close()
   }
 }
 
-/** The buffer a read to end of file starts with when the file reports no size. */
+/** The first buffer of a read to end of file. */
 const READ_TO_END_CHUNK_BYTES = 4096
 
 /**
- * Every byte of `file`, read to end of file. A generated file, such as one under `/proc`, reports
- * size 0 until it is read, so `size` only sizes the first buffer, as on Linux, where readers of
- * `/proc` read until `read` returns 0.
+ * Every byte of a generated `file`, read until `read` returns 0, as Linux readers of `/proc` do.
+ * Fails `ERANGE` past `maxBytes`.
  */
-async function readToEnd(file: VfsOpenFile, size: number, maxBytes: number): Promise<Uint8Array> {
-  let out = new Uint8Array(size > 0 ? size : Math.min(READ_TO_END_CHUNK_BYTES, maxBytes))
+async function readToEnd(file: VfsOpenFile, maxBytes: number): Promise<Uint8Array> {
+  let out = new Uint8Array(Math.min(READ_TO_END_CHUNK_BYTES, maxBytes))
   let off = 0
   for (;;) {
     if (off === out.byteLength) {
@@ -84,7 +92,8 @@ async function readToEnd(file: VfsOpenFile, size: number, maxBytes: number): Pro
       out = grown(out, Math.min(Math.max(off * 2, READ_TO_END_CHUNK_BYTES), maxBytes))
     }
     const n = await file.read(out.subarray(off), { offset: BigInt(off) })
-    if (n <= 0) return out.subarray(0, off)
+    // The reply is copied whole, so a short read returns only its bytes.
+    if (n <= 0) return out.slice(0, off)
     off += n
   }
 }

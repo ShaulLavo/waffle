@@ -198,6 +198,14 @@ export class ProcfsDriver implements FilesystemDriver {
   }
 
   /** One whole render of a `/proc/<pid>` file; an open file description keeps it (`seq_file`). */
+  /**
+   * `status` is a Linux `seq_file`, whose `seq_lseek` refuses `SEEK_END`. `cmdline` and the
+   * directories use `generic_file_llseek`, which seeks from their size of 0.
+   */
+  isSequenceFile(inode: InodeId): boolean {
+    return decodeProcIno(inode)?.tag === "status"
+  }
+
   async renderFile(_context: CallerContext, inode: InodeId): Promise<Uint8Array> {
     const binding = this.requireBinding(inode)
     // An open file whose process was reaped reads ESRCH, as Linux's proc_single_show does.

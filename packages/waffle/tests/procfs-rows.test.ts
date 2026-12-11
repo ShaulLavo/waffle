@@ -443,14 +443,20 @@ test("listing a pid directory after its process is reaped fails ENOENT, as Linux
   await expect(k.listOpen(directory)).rejects.toMatchObject({ errno: Errno.ENOENT })
 })
 
-test("a /proc file reports size 0 and refuses SEEK_END, as Linux's seq_file does", async () => {
+test("a /proc file reports size 0, and SEEK_END follows Linux per file", async () => {
   const k = await kernel()
-  const file = await k.open(`/proc/${CHILD}/status`)
-  cleanup.push(() => file.close())
-  expect((await file.stat()).size).toBe(0n)
-  await expect(file.seek(0n, "end")).rejects.toMatchObject({ errno: Errno.EINVAL })
+  const status = await k.open(`/proc/${CHILD}/status`)
+  cleanup.push(() => status.close())
+  expect((await status.stat()).size).toBe(0n)
+  // `status` is a `seq_file` on Linux, whose `seq_lseek` refuses SEEK_END.
+  await expect(status.seek(0n, "end")).rejects.toMatchObject({ errno: Errno.EINVAL })
   // Reads still return the whole render: its size never bounds them.
-  expect(await readByteAtATime(file)).toBe(await k.text(`/proc/${CHILD}/status`))
+  expect(await readByteAtATime(status)).toBe(await k.text(`/proc/${CHILD}/status`))
+  // `cmdline` uses `generic_file_llseek`, which seeks from its size of 0.
+  const cmdline = await k.open(`/proc/${CHILD}/cmdline`)
+  cleanup.push(() => cmdline.close())
+  expect((await cmdline.stat()).size).toBe(0n)
+  expect(await cmdline.seek(3n, "end")).toBe(3n)
 })
 
 test("a whole-file read of a size-0 /proc file returns the render, bounded by its own length", async () => {
@@ -466,6 +472,8 @@ test("a whole-file read of a size-0 /proc file returns the render, bounded by it
   const proc = await k.engine.openRoot(`/proc/${CHILD}`, {}, ROOT_CALLER)
   cleanup.push(() => proc.close())
   expect(decoder.decode((await proc.readFile("status")).bytes)).toBe(whole)
+  const exact = await proc.readFile("status", { maxBytes: bytes })
+  expect(decoder.decode(exact.bytes)).toBe(whole)
   await expect(proc.readFile("status", { maxBytes: bytes - 1 })).rejects.toMatchObject({
     errno: Errno.ERANGE,
   })

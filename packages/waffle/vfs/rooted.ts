@@ -670,7 +670,8 @@ async function createVersionedFallbackSnapshot(
   caller: CallerContext,
   releaseMountOnce: () => Promise<void>,
 ): Promise<FusedReadStream> {
-  // Non-revision virtual fallback is capped to <= 64 KiB and verified against before/after metadata!
+  // Non-revision virtual fallback is capped to <= 64 KiB. A generated file's render is one atomic
+  // copy; any other file is verified against its before and after metadata.
   const cap = Math.min(maxBytes, 65_536)
   const rendered = await renderedFile(mount, caller, target.inode.ino, cap)
   if (rendered) {
