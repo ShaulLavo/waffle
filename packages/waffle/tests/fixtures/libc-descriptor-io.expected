@@ -1,0 +1,23 @@
+openat reads: 6 "nested"
+exclusive create of an existing file: -1 EEXIST
+directory open of a file: -1 ENOTDIR
+open of a missing file: -1 ENOENT
+open below a file: -1 ENOTDIR
+file reads: 5 "hello"
+append before F_SETFL: 0
+append after F_SETFL: 1
+nonblock after F_SETFL: 1
+access mode kept: 1
+append write lands at the end: size 6
+file after append: 6 "hello!"
+file, empty pipe, pipe writer: 2 [in 1 out 1 hup 0] [in 0 out 0 hup 0] [in 0 out 1 hup 0]
+empty pipe alone times out: 0 [in 0 out 0 hup 0]
+file and filled pipe: 2 [in 1 out 1 hup 0] [in 1 out 0 hup 0]
+pipe reads: 4 "ping"
+pipe after its writer closed: 1 [in 0 out 0 hup 1]
+pipe read at end: 0
+renumbered descriptor reads the moved file: 6 "hello!"
+old number after renumber: -1 EBADF
+close: 0
+close again: -1 EBADF
+read after close: -1 EBADF

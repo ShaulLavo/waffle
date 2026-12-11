@@ -77,12 +77,11 @@ imports the rewriter added.
 
 ## WASI clocks
 
-The browser WASI adapter supports REALTIME (0) and MONOTONIC (1). Both clock getters
+The WASI adapter supports REALTIME (0) and MONOTONIC (1). Both clock getters
 return `EINVAL` (28) for process/thread CPU clocks (2/3) and unknown clock IDs,
-without changing the output. Browsers expose no CPU-time clock. Invalid output
+without changing the output. Waffle keeps no per-guest CPU-time clock. Invalid output
 spans return `EFAULT` (21). Poll clock subscriptions use the same supported IDs;
-unsupported clocks produce events with `EINVAL`. Native Node WASI clock getters
-remain provided by Node and measure host process/thread time, not per-guest totals.
+unsupported clocks produce events with `EINVAL`.
 
 ## File times
 
@@ -352,12 +351,8 @@ are zero for this import. `fd_kind` on success reports the source's kind.
 For regular files, the new description retains the same inode, even after unlink, starts
 at offset zero, and owns its flags independently of the source description. `TRUNC` resizes
 the inode to zero, `APPEND` selects EOF for each write, and fdstat retains `NONBLOCK`.
-Browser `path_open`, `fd_fdstat_set_flags`, and `runtime_proc.fd_reopen` return `ENOTSUP`
-(58) for `DSYNC`, `RSYNC`, or `SYNC` before changing files or descriptors. The Node WASI
-adapter permits `DSYNC` and `SYNC` at open when Node exposes the corresponding host flags.
-It returns `ENOTSUP` for `RSYNC` and unavailable synchronous flags before opening the file,
-and for any change to synchronous flags via `fd_fdstat_set_flags`. It reports WASI flags
-for the shared open description.
+`path_open`, `fd_fdstat_set_flags`, and `runtime_proc.fd_reopen` return `ENOTSUP`
+(58) for `DSYNC`, `RSYNC`, or `SYNC` before changing files or descriptors.
 Explicit `fd_sync` and `fd_datasync` still invoke the backend barrier. `CREAT` or `EXCL` returns `EINVAL` (28),
 `DIRECTORY` returns `ENOTDIR` (54), and unknown flag bits return `EINVAL`.
 
@@ -2392,6 +2387,24 @@ and then the new one, both as type 2. A file watch follows its node wherever it 
 renames and unlinks, with a null name. An event identical to the newest unread one merges into it.
 More than 128 unread events on one watch become a single overflow record, which ends that watch.
 A registration that races its process's exit fails and leaves no subscription behind.
+
+## Positioned reads and writes
+
+`fd_pread` and `fd_pwrite` read and write at an offset without moving the descriptor's own. Their
+checks run in Linux `pread64(2)`'s and `pwrite64(2)`'s order:
+
+- A descriptor that is not open returns `EBADF` (`8`). A descriptor without `RIGHT_FD_READ` or
+  `RIGHT_FD_WRITE` together with `RIGHT_FD_SEEK` returns `ENOTCAPABLE` (`76`). This is a WASI
+  rights check with no Linux counterpart; a pipe never holds `RIGHT_FD_SEEK`.
+- A negative offset returns `EINVAL` (`28`). The offset is a `u64` passed as an `i64`, so one of
+  2^63 or more arrives negative and counts as negative.
+- Then the descriptor's kind: a directory returns `EISDIR` (`31`), a write to a synthetic `/etc`
+  file `EACCES` (`2`), and any other descriptor that is not a regular file `ESPIPE` (`70`). A
+  synthetic `/etc` file reads like a regular file.
+- Offsets above 2^53−1 (`Number.MAX_SAFE_INTEGER`), the largest file offset the runtime holds,
+  are past the end of any file. A read there returns 0 bytes, as Linux's read past `s_maxbytes`
+  does. A write returns `EFBIG` (`22`), as `fd_allocate` and `fd_filestat_set_size` do for a size
+  past the same bound.
 
 ## Advisory file locks
 

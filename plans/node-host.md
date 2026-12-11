@@ -1,0 +1,28 @@
+# Node host follow-ups
+
+Status: Approved (2026-12-11), scheduled next after the Node WASI overlay removal.
+
+Under Node, `createRuntime({ workers: nodeWorkers() })` runs the same filesystem kernel, process
+owner and guest Workers as the browser, on `worker_threads`. The removed Node WASI overlay
+(`proc/node-wasi.ts`) also let a guest reach real host directories through `node:wasi` preopens.
+Until this lands, `nodeWorkers()` has no equivalent: its filesystem is memory storage only.
+
+## Host directory mounts on Node
+
+A Node runtime can mount a host directory at a guest path, so a program run by a Node embedder
+reads and writes real files. bun-wasm's Node host needs it to give Bun's CLI the host's working
+tree.
+
+- **Shape.** A `node:fs` storage backend behind the VFS, owned by the kernel Worker beside memory,
+  IndexedDB and OPFS. Each request is served in the kernel Worker, so permissions, descriptors,
+  `/proc` and FIFOs stay one implementation. It is not a second descriptor path beside the
+  kernel, as the overlay was.
+- **Loading.** Node only and pay-for-use: the backend never enters a browser bundle and loads
+  only when a runtime mounts a host directory.
+- **Design first.** A design note covers containment inside the mount root (`..`, absolute
+  symlinks, symlink and rename races, resolving one component at a time under the root),
+  read-only mounts, non-goals, how descriptors, `stat` identity, locks and watches fit the
+  kernel, the `nodeWorkers()` and `createRuntime` API, PR slices, and conformance. The existing VFS
+  conformance suite runs against the new backend, plus escape tests.
+- **Prior art.** Node's `node:wasi` preopens, Wasmtime's and WASIX's directory mapping, and the
+  BrowserFS and ZenFS Node backends.
