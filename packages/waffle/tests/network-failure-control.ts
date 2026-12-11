@@ -6,9 +6,7 @@ import type { BufferExports } from "../browser/net/network.buffer.js"
 
 let entries = 0,
   factories = 0
-// The module is not loaded yet, so registering returns nothing to wait for; Bun runs the
-// factory on first import.
-void mock.module(
+await mock.module(
   fileURLToPath(new URL("../browser/net/network.buffer.js", import.meta.url)),
   () => ({
     instantiate(imports: Parameters<typeof original>[0]): BufferExports {
