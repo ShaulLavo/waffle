@@ -43,7 +43,7 @@ export class DataViewFilestatWriter implements FilestatWriter {
   }
 }
 
-/** An inode's Preview 1 filetype. Every reader of a stat asks here, the thread service included. */
+/** An inode's Preview 1 filetype. Every reader of a stat asks here. */
 export function filetype(node: FileStat): number {
   if (node.kind === NodeKinds.FIFO) return FT_UNKNOWN
   if (node.kind === NodeKinds.DIRECTORY) return FT_DIR
