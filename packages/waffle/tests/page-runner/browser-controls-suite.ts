@@ -15,7 +15,6 @@ import { hostControl, hostControlModes } from "./host-drive-controls.js"
 import { consumerControl, consumerControlModes } from "./consumer-controls.js"
 import { storagePolicy } from "../../testing/page-runner/storage-policy.js"
 import { commandControl, commandControlModes, storagePageLabelControl } from "./command-controls.js"
-import { tmpdir } from "node:os"
 import { mkdir, mkdtemp, realpath, rm, stat } from "node:fs/promises"
 import { join, resolve, isAbsolute } from "node:path"
 import { Collector } from "../../testing/page-runner/collector.js"
@@ -33,6 +32,7 @@ import { browserBundle, engines } from "../../testing/browser-runner-lifecycle.j
 import {
   BROWSER_TMPDIR_MAX_BYTES,
   defaultScratchRoot,
+  RUNNER_TMP_PREFIX,
   scratchRootMaxBytes,
 } from "../../testing/browser-tmpdir.js"
 import { captureWebKitDiagnostics } from "../capture-webkit-diagnostics.js"
@@ -79,7 +79,7 @@ async function reporterControl(
   const workerTimeout = mode === "worker-timeout"
   const result = await runStorage((scratch) => new PlaywrightDriver(engine, scratch), {
     resultPath: join(root, `${mode}.json`),
-    scratchRoot: process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(),
+    scratchRoot: defaultScratchRoot(RUNNER_TMP_PREFIX),
     filter: "IndexedDB diskfs commit survives",
     assets: {
       "/page.js": page,
@@ -147,7 +147,7 @@ async function storageControl(
     undefined,
     0,
   )
-  const scratch = await mkdtemp(join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "prb-"))
+  const scratch = await mkdtemp(join(defaultScratchRoot(RUNNER_TMP_PREFIX), "prb-"))
   const driver = new PlaywrightDriver(engine, scratch)
   await withStorageCleanup(
     async () => {
@@ -217,7 +217,7 @@ async function malformedAllocationControl(
     undefined,
     0,
   )
-  const scratch = await mkdtemp(join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "prb-"))
+  const scratch = await mkdtemp(join(defaultScratchRoot(RUNNER_TMP_PREFIX), "prb-"))
   const driver = new PlaywrightDriver(engine, scratch)
   const logical = `bun-wasm-opfs-test-${run}-foreign`
   const name = `foreign!!${btoa(JSON.stringify(logical)).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "")}`

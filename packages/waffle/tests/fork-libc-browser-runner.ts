@@ -1,3 +1,4 @@
+import { tmpdir } from "node:os"
 import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
 import type { Page } from "playwright"
@@ -190,7 +191,7 @@ const requestedEngines = process.argv.slice(2)
 
 await runIsolatedPages({
   label: "fork-libc-browser",
-  scratchRoot: resolve(process.env.WASI_LIBC_SCRATCH_ROOT ?? "/work/tmp"),
+  scratchRoot: resolve(process.env.WASI_LIBC_SCRATCH_ROOT ?? tmpdir()),
   scratchPrefix: "wlibc-fork-",
   port: 0,
   sources: {

@@ -1,3 +1,4 @@
+import { tmpdir } from "node:os"
 import { mkdtemp, rm } from "node:fs/promises"
 import { join } from "node:path"
 import {
@@ -118,7 +119,7 @@ async function control(engine: keyof typeof engines, root: string): Promise<void
   )
 }
 async function main(): Promise<void> {
-  const root = await mkdtemp("/work/tmp/wah-")
+  const root = await mkdtemp(join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "wah-"))
   let complete = false
   try {
     for (const engine of process.argv.slice(2)) {

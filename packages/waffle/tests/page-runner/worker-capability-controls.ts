@@ -3,7 +3,7 @@ import { PlaywrightDriver } from "@waffle-os/runtime/testing/page-runner/playwri
 import { browserBundle } from "../../testing/browser-runner-lifecycle.js"
 import { observeWebKitPage } from "../../testing/webkit-diagnostics.js"
 import { slowClose } from "./slow-close.js"
-import { tmpdir } from "node:os"
+import { defaultScratchRoot, RUNNER_TMP_PREFIX } from "../../testing/browser-tmpdir.js"
 import { join } from "node:path"
 import type { DriverCleanup } from "../../testing/page-runner/driver.js"
 import { record } from "../../testing/page-runner/protocol.js"
@@ -350,7 +350,7 @@ export async function workerCapabilityControl(
     a,
     (scratch) => (driver = new ControlDriver(engine, scratch, mode, startupOrigin)),
     {
-      scratchRoot: process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(),
+      scratchRoot: defaultScratchRoot(RUNNER_TMP_PREFIX),
       resultPath: join(root, `worker-${engine}-${mode}.json`),
       port: "ephemeral",
     },

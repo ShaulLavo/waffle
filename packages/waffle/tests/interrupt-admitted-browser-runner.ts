@@ -1,3 +1,4 @@
+import { tmpdir } from "node:os"
 import { navigateTestPage } from "../testing/browser-navigation.js"
 import { mkdtemp, rm, stat } from "node:fs/promises"
 import { join, resolve } from "node:path"
@@ -116,7 +117,7 @@ function check(condition: unknown, label: string): asserts condition {
 }
 
 try {
-  scratch = await mkdtemp("/work/tmp/wt5-")
+  scratch = await mkdtemp(join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "wt5-"))
   process.env.TMPDIR = scratch
   const build = await Bun.build({
     entrypoints: [

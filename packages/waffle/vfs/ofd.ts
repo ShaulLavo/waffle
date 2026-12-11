@@ -403,13 +403,7 @@ export function createOpenFileHandle(
     seek: (offset, whence) =>
       withInFlight(() =>
         runOnCursorQueue(shared, async () => {
-          let next = offset
-          if (whence === SeekWhence.Current) {
-            next = shared.offset + offset
-          } else if (whence === SeekWhence.End) {
-            const { size } = await shared.mount.driver.getattr(caller, shared.inode)
-            next = size + offset
-          }
+          const next = await seekTarget(shared, caller, offset, whence)
           if (next < 0n) throw new VfsErrnoError(Errno.EINVAL, "Seek before start of file")
           if (next > MAX_I64) throw new VfsErrnoError(Errno.EOVERFLOW, "Seek offset overflows")
           shared.offset = next
@@ -573,6 +567,24 @@ async function readFromOfd(
   const rendered = renderFor(shared, caller, offset)
   if (!rendered) return shared.mount.driver.readRange(caller, shared.inode, offset, into)
   return copyBytesFrom(await rendered, offset, into)
+}
+
+/**
+ * Where a seek lands. A sequence file has no end to seek from, so `SEEK_END` fails `EINVAL`, as
+ * Linux's `seq_lseek` refuses it.
+ */
+async function seekTarget(
+  shared: SharedOfdState,
+  caller: CallerContext,
+  offset: bigint,
+  whence: Parameters<VfsOpenFile["seek"]>[1],
+): Promise<bigint> {
+  if (whence === SeekWhence.Current) return shared.offset + offset
+  if (whence !== SeekWhence.End) return offset
+  if (shared.mount.driver.isSequenceFile?.(shared.inode))
+    throw new VfsErrnoError(Errno.EINVAL, "A sequence file has no end to seek from")
+  const { size } = await shared.mount.driver.getattr(caller, shared.inode)
+  return size + offset
 }
 
 /** The render a read at `offset` serves, or undefined when the driver generates no files. */

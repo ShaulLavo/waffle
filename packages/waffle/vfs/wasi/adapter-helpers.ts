@@ -33,7 +33,7 @@ import {
   VfsOpcode,
   WORD_OWNER_EPOCH,
   WORD_STATE,
-  WORD_WATCH_CELLS_BASE,
+  laneWatchCells,
   WORD_WATCH_KICK_ARMED,
 } from "../transport/lane-layout.js"
 import { KickFlag } from "../../proc/intrinsics/host.js"
@@ -365,7 +365,7 @@ export function createVfsWatchAdapter(
   client: VfsGuestClient,
   requireOpenFd: (handle: FileHandle) => number | null,
 ): WatchFileSystem {
-  const cells = new Int32Array(client.view.sab, WORD_WATCH_CELLS_BASE * 4, 4)
+  const cells = laneWatchCells(client.view.sab)
   const ctrl = client.view.ctrl
   const ownerEpoch = client.ownerEpoch
   const decoder = new TextDecoder()

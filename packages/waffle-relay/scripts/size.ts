@@ -1,13 +1,13 @@
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
-import { existsSync, mkdtempSync, rmSync } from "node:fs"
+import { mkdtempSync, rmSync } from "node:fs"
 import { join, resolve, basename } from "node:path"
 import { tmpdir } from "node:os"
 import { gzipSync } from "node:zlib"
 
 const root = resolve(import.meta.dir, "../../..")
 const temporary =
-  process.env.WAFFLE_RELAY_TMPDIR ?? (existsSync("/work/tmp") ? "/work/tmp" : tmpdir())
+  process.env.WAFFLE_RELAY_TMPDIR ?? tmpdir()
 const scratch = mkdtempSync(join(temporary, "waffle-relay-size-"))
 
 async function bundle(entry: string) {
