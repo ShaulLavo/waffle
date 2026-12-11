@@ -86,3 +86,24 @@ export function packageProgramTools(root: string): void {
     }) + "\n",
   )
 }
+
+/** A prepared archive has no Rust workspace and never launches a compiler. */
+export function verifyWafflify(root: string): void {
+  const digest = createHash("sha256")
+    .update(readFileSync(join(root, "interrupt/wafflify.wasm")))
+    .digest("hex")
+  assert.equal(
+    readFileSync(join(root, "interrupt/wafflify.sha256"), "utf8"),
+    digest,
+    "Wafflify artifact checksum mismatch",
+  )
+}
+
+export function prepareWafflify(root: string): void {
+  const repository = resolve(root, "../..")
+  if (resolve(root) === join(repository, "packages/waffle") && canonicalRepository(repository)) {
+    execFileSync(process.execPath, [join(root, "scripts/build-wafflify.ts")], { stdio: "inherit" })
+    return
+  }
+  verifyWafflify(root)
+}
