@@ -9,7 +9,9 @@
 import { Glob } from "bun"
 import { basename, join, normalize } from "node:path"
 import {
+  BinCmdOperator,
   parse,
+  type BinaryCmd,
   type CallExpr,
   type FuncDecl,
   type Word as ShellWord,
@@ -103,7 +105,16 @@ const Builtin = {
   popd: "popd",
   source: "source",
   dot: ".",
+  shift: "shift",
+  set: "set",
 } as const
+/** `set` options, and the cluster ending in `o` whose next word names an option. */
+const SET_OPTION = /^[-+]/
+const SET_NAMED = /^[-+][A-Za-z]*o$/
+/** The `env` wrapper, whose options and assignments have their own handling. */
+const ENV = "env"
+/** The option that ends a command's options, as in `trap -- action SIG`. */
+const END_OF_OPTIONS = "--"
 const LOOKUP_FLAGS = new Set(["-v", "-V"])
 /** Trap actions that run nothing: reset, ignore, or list. */
 const INERT_TRAP_ACTIONS = new Set([STDIN, "", "-l", "-p"])
@@ -113,12 +124,12 @@ const WRAPPERS: Readonly<
   Record<string, { readonly values: readonly string[]; readonly operands: number }>
 > = {
   [Builtin.command]: { values: [], operands: 0 },
-  env: { values: ["-u", "--unset"], operands: 0 },
+  [ENV]: { values: ["-u", "--unset"], operands: 0 },
   timeout: { values: ["-s", "--signal", "-k", "--kill-after"], operands: 1 },
   exec: { values: ["-a"], operands: 0 },
   nice: { values: ["-n", "--adjustment"], operands: 0 },
   nohup: { values: [], operands: 0 },
-  time: { values: [], operands: 0 },
+  time: { values: ["-o", "--output", "-f", "--format"], operands: 0 },
   setsid: { values: [], operands: 0 },
 }
 /** `env` options that change what or where the wrapped command runs, long or in a short cluster. */
@@ -191,8 +202,15 @@ const SEPARATE_VALUE_KINDS = new Set<FlagKind>([FlagKind.inline, FlagKind.preloa
 const SHELL_FILE = /\.(?:sh|bash)$/
 const TEST_FILE = /[._](test|spec)\.[cm]?[jt]sx?$/
 const WORKSPACE_PATH = /^\$\{?GITHUB_WORKSPACE\}?(?:\/|$)/
-/** A command name that runs the arguments of the enclosing script or function. */
-const POSITIONAL = /^\$(?:@|\*|\d)$/
+/** A word that is one positional parameter or all of them: `"$@"`, `$*`, `"$1"`. */
+const POSITIONAL = /^\$(?:[@*]|[1-9])$/
+const ALL_POSITIONAL = /^\$[@*]$/
+/** Operators whose sides run in their own subshells. */
+const PIPES = new Set<number>([BinCmdOperator.Pipe, BinCmdOperator.PipeAll])
+/** Syntax that runs in its own subshell. */
+const SUBSHELLS = new Set(["Subshell", "CmdSubst", "ProcSubst"])
+/** Compound commands whose body may run any number of times, or not at all. */
+const BRANCHES = new Set(["IfClause", "WhileClause", "ForClause", "CaseClause"])
 const EXPRESSION = /\$\{\{([^}]*)\}\}/g
 const MAX_DEPTH = 8
 const INSTALL_SCRIPTS = [
@@ -229,31 +247,28 @@ interface Word {
   readonly glob: boolean
 }
 
-/** What running a script or function does to its caller. */
-interface Effect {
-  /** It changes directory, so the caller's directory is unknown after a call in the same shell. */
-  moved: boolean
-  /** It runs its arguments as a command, through `"$@"` or `$1`. */
-  forwards: boolean
-}
-
 /** Where a script runs and what it may run: `cwd` is undefined after an unmodelled `cd`. */
 interface Scope {
   readonly workspace: Workspace
   readonly launch: Launch
   readonly depth: number
-  /** Functions the shell has defined, by name. */
-  readonly functions: Map<string, Effect>
-  /** Inside a script file or function, whose callers' arguments are checked. */
-  readonly positional: boolean
-  /** The effect of the script or function being scanned. */
-  readonly effect: Effect
+  /** Functions the shell has defined, by name; a body is scanned where it is called. */
+  readonly functions: Map<string, FuncDecl>
+  /** Functions being called, so a recursive call is refused rather than followed. */
+  readonly calling: ReadonlySet<string>
+  /** The script's or function's positional parameters, or undefined when they are not known. */
+  args: readonly Word[] | undefined
   /** Why every bun or node command here is unresolved, such as NODE_OPTIONS in the environment. */
   tainted: string | undefined
   cwd: string | undefined
 }
 
+/** Records a command the scan cannot follow, once however many paths reach it. */
 function unresolved(scope: Scope, command: string, reason: string, entry?: string): void {
+  const known = scope.launch.unresolved.some(
+    (other) => other.command === command && other.reason === reason && other.entry === entry,
+  )
+  if (known) return
   scope.launch.unresolved.push(
     entry === undefined ? { command, reason } : { command, reason, entry },
   )
@@ -352,8 +367,8 @@ export async function scriptLaunch(
     launch,
     depth: 0,
     functions: new Map(),
-    positional: false,
-    effect: { moved: false, forwards: false },
+    calling: new Set(),
+    args: undefined,
     tainted,
     cwd,
   })
@@ -375,14 +390,9 @@ async function scanScript(script: string, scope: Scope): Promise<void> {
   await visit(file.stmts, scope)
 }
 
-/** A scope for a script or function body, with its own effect. */
+/** A scope for a script or function body. */
 function nested(scope: Scope, overrides: Partial<Scope>): Scope {
-  return {
-    ...scope,
-    depth: scope.depth + 1,
-    effect: { moved: false, forwards: false },
-    ...overrides,
-  }
+  return { ...scope, depth: scope.depth + 1, ...overrides }
 }
 
 function isCall(node: unknown): node is CallExpr {
@@ -391,10 +401,14 @@ function isCall(node: unknown): node is CallExpr {
 function isFunction(node: unknown): node is FuncDecl {
   return isRecord(node) && node.type === "FuncDecl"
 }
+function isBinary(node: unknown): node is BinaryCmd {
+  return isRecord(node) && node.type === "BinaryCmd"
+}
 
 /**
- * Visits shell syntax in source order. Subshells and substitutions get their own working directory,
- * and a function body runs wherever it is later called, so its directory is unknown.
+ * Visits shell syntax in source order. Subshells and substitutions get their own working directory
+ * and arguments, code that may not run leaves them unknown, and a function body is scanned where
+ * it is called.
  */
 async function visit(node: unknown, scope: Scope): Promise<void> {
   if (Array.isArray(node)) {
@@ -403,9 +417,11 @@ async function visit(node: unknown, scope: Scope): Promise<void> {
   }
   if (isCall(node)) return visitCall(node, scope)
   if (isFunction(node)) return defineFunction(node, scope)
+  if (isBinary(node)) return visitBinary(node, scope)
   if (!isRecord(node)) return
-  const own = node.type === "Subshell" || node.type === "CmdSubst" || node.type === "ProcSubst"
-  await visitChildren(node, own ? { ...scope } : scope)
+  if (SUBSHELLS.has(String(node.type))) return visitChildren(node, { ...scope })
+  if (BRANCHES.has(String(node.type))) return branch(scope, (copy) => visitChildren(node, copy))
+  await visitChildren(node, scope)
 }
 
 async function visitChildren(node: Record<string, unknown>, scope: Scope): Promise<void> {
@@ -414,24 +430,48 @@ async function visitChildren(node: Record<string, unknown>, scope: Scope): Promi
   }
 }
 
-/** Scans a function body once, where it is defined, and records what calling it does. */
-async function defineFunction(node: FuncDecl, scope: Scope): Promise<void> {
-  const body = nested(scope, { positional: true, cwd: undefined })
-  await visit(node.body, body)
+/** Each side of a pipeline runs in a subshell; the right side of `&&` or `||` may not run. */
+async function visitBinary(node: BinaryCmd, scope: Scope): Promise<void> {
+  if (PIPES.has(node.op)) {
+    await visit(node.x, { ...scope })
+    return visit(node.y, { ...scope })
+  }
+  await visit(node.x, scope)
+  await branch(scope, (copy) => visit(node.y, copy))
+}
+
+/** Code that may run or not: a directory or argument change in it leaves that unknown after. */
+async function branch(scope: Scope, run: (copy: Scope) => Promise<void>): Promise<void> {
+  const copy = { ...scope }
+  await run(copy)
+  if (copy.cwd !== scope.cwd) scope.cwd = undefined
+  if (copy.args !== scope.args) scope.args = undefined
+  scope.tainted = copy.tainted
+}
+
+function defineFunction(node: FuncDecl, scope: Scope): void {
   const name = node.name?.value
-  if (name !== undefined) scope.functions.set(name, body.effect)
+  if (name !== undefined) scope.functions.set(name, node)
 }
 
 async function visitCall(call: CallExpr, scope: Scope): Promise<void> {
   for (const assign of call.assigns) await visit(assign.value, scope)
   for (const word of call.args) await visit(word, scope)
-  const words = call.args.map(shellWord)
+  const words = call.args.flatMap((word) => positionalWords(shellWord(word), scope.args))
   if (words.length > 0) await commandWords(words, words.map((word) => word.text).join(" "), scope)
+}
+
+/** The arguments a positional parameter such as `"$@"` or `"$1"` stands for, when they are known. */
+function positionalWords(word: Word, args: readonly Word[] | undefined): readonly Word[] {
+  if (args === undefined || !word.expands || !POSITIONAL.test(word.text)) return [word]
+  if (ALL_POSITIONAL.test(word.text)) return args
+  const position = Number(word.text.slice(1))
+  return args.slice(position - 1, position)
 }
 
 /** Why a wrapper's option is not modelled, if it is not. */
 function wrapperRefusal(wrapper: string, word: string): string | undefined {
-  if (wrapper !== "env") return undefined
+  if (wrapper !== ENV) return undefined
   if (ENV_REFUSED.has(word.split("=")[0]!) || ENV_REFUSED_CLUSTER.test(word)) {
     return `the wrapper option ${wrapper} ${word} is not modelled`
   }
@@ -447,7 +487,7 @@ function skipWrapper(words: readonly Word[], start: number): number | string {
     const word = words[index]!.text
     const refusal = wrapperRefusal(name, word)
     if (refusal !== undefined) return refusal
-    if (name === "env" && /^\w+=/.test(word)) continue
+    if (name === ENV && /^\w+=/.test(word)) continue
     if (wrapper.values.includes(word)) index++
     else if (!word.startsWith("-") && operands-- <= 0) return index
   }
@@ -487,6 +527,8 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
   [Builtin.popd]: changeDirectory,
   [Builtin.source]: sourceCommand,
   [Builtin.dot]: sourceCommand,
+  [Builtin.shift]: shiftArguments,
+  [Builtin.set]: setArguments,
   [Builtin.eval]: unresolvedBecause("eval runs computed code"),
   [Builtin.alias]: (words, command, scope) => {
     if (words.length > 1) unresolved(scope, command, "alias can rename a command")
@@ -501,10 +543,6 @@ async function commandWords(all: readonly Word[], command: string, scope: Scope)
   if (refused !== undefined) return unresolved(scope, command, refused)
   const name = words[0]
   if (name === undefined) return
-  if (scope.positional && POSITIONAL.test(name.text)) {
-    scope.effect.forwards = true
-    return
-  }
   if (name.expands || (name.glob && name.text !== "[")) {
     return unresolved(scope, command, "the command name is a shell expansion or pattern", name.text)
   }
@@ -515,25 +553,38 @@ async function commandWords(all: readonly Word[], command: string, scope: Scope)
   await handler(words, command, scope)
 }
 
-/** A command the resolver does not model; an argument that names a runner may run it. */
+/** A command the resolver does not model, which may run an argument naming a runner or script. */
 function otherCommand(words: readonly Word[], command: string, scope: Scope): void {
-  const runner = words.slice(1).find((word) => RUNNER_WORD.test(word.text))
-  if (runner) unresolved(scope, command, `its argument ${runner.text} names a runner`)
-}
-
-/** Checks the arguments of a script or function, which runs them when it forwards `"$@"`. */
-function callArguments(words: readonly Word[], command: string, scope: Scope, effect: Effect) {
-  otherCommand(words, command, scope)
-  if (effect.forwards && words.slice(1).some((word) => word.expands)) {
-    unresolved(scope, command, "it runs a shell value passed as its arguments")
+  for (const word of words.slice(1)) {
+    const runs = argumentRuns(word, scope)
+    if (runs !== undefined) return unresolved(scope, command, `its argument ${word.text} ${runs}`)
   }
 }
 
-function callFunction(effect: Effect, words: readonly Word[], command: string, scope: Scope) {
-  callArguments(words, command, scope, effect)
-  if (!effect.moved) return
-  scope.cwd = undefined
-  scope.effect.moved = true
+/** What an argument of an unmodelled command names that the command could run. */
+function argumentRuns(word: Word, scope: Scope): string | undefined {
+  const program = basename(word.text)
+  if (RUNNER_WORD.test(word.text) || RUNNERS.includes(program)) return "names a runner"
+  if (SHELLS.has(program)) return "names a shell"
+  const path = workspacePath(word, scope.cwd)
+  const script = path !== undefined && (SHELL_FILE.test(path) || SCRIPT_FILE.test(path))
+  return script && scope.workspace.files.has(path) ? "names a tracked script" : undefined
+}
+
+/** A function runs in the caller's shell with its own arguments; its directory and taint carry back. */
+async function callFunction(
+  node: FuncDecl,
+  words: readonly Word[],
+  command: string,
+  scope: Scope,
+): Promise<void> {
+  const name = words[0]!.text
+  if (scope.calling.has(name)) return unresolved(scope, command, "the function calls itself")
+  const calling = new Set(scope.calling).add(name)
+  const body = nested(scope, { args: words.slice(1), calling })
+  await visit(node.body, body)
+  scope.cwd = body.cwd
+  scope.tainted = body.tainted
 }
 
 /** A package runner; an executor's entry names the package it runs, as `bunx playwright`. */
@@ -547,17 +598,42 @@ function packageRunner(words: readonly Word[], command: string, scope: Scope): v
   unresolved(scope, command, `${program} runs packages the scan does not model`, entry)
 }
 
+/** The first operand of a builtin, after an optional `--`. */
+function firstOperand(words: readonly Word[]): Word | undefined {
+  return words[1]?.text === END_OF_OPTIONS ? words[2] : words[1]
+}
+
 function changeDirectory(words: readonly Word[], _command: string, scope: Scope): void {
-  const target = words[1]
+  const target = firstOperand(words)
   const absolute =
     words[0]!.text !== Builtin.popd && target !== undefined && WORKSPACE_PATH.test(target.text)
   scope.cwd = absolute ? workspacePath(target, ".") : undefined
-  scope.effect.moved = true
+}
+
+/** `shift [n]` drops leading positional parameters; a computed count leaves them unknown. */
+function shiftArguments(words: readonly Word[], _command: string, scope: Scope): void {
+  const count = words[1]?.text ?? "1"
+  if (scope.args === undefined) return
+  scope.args = /^\d+$/.test(count) ? scope.args.slice(Number(count)) : undefined
+}
+
+/** `set -- …` replaces the positional parameters; another operand leaves them unknown. */
+function setArguments(words: readonly Word[], _command: string, scope: Scope): void {
+  const end = words.findIndex((word) => word.text === END_OF_OPTIONS)
+  if (end > 0) {
+    scope.args = words.slice(end + 1)
+    return
+  }
+  const operand = words.some(
+    (word, index) =>
+      index > 0 && !SET_OPTION.test(word.text) && !SET_NAMED.test(words[index - 1]!.text),
+  )
+  if (operand) scope.args = undefined
 }
 
 /** A trap's action runs when a signal arrives, in whatever directory the shell is in then. */
 async function trapCommand(words: readonly Word[], command: string, scope: Scope): Promise<void> {
-  const action = words[1]
+  const action = firstOperand(words)
   if (action === undefined || INERT_TRAP_ACTIONS.has(action.text)) return
   if (action.expands) return unresolved(scope, command, "the trap action is a shell expansion")
   await scanScript(action.text, nested(scope, { cwd: undefined }))
@@ -584,9 +660,9 @@ async function sourceCommand(words: readonly Word[], command: string, scope: Sco
 }
 
 /**
- * The file `words[0]` names, run with the rest as arguments. A tracked shell script is scanned
- * from the current directory, and its arguments are checked since it may run them. A sourced
- * script runs in the caller's shell, so its directory, functions and taint carry back.
+ * The file `words[0]` names, run with the rest as its arguments. A tracked shell script is
+ * scanned from the current directory. A sourced script runs in the caller's shell, so its
+ * directory, functions, taint and, without arguments of its own, positional parameters carry back.
  */
 async function scriptFile(
   words: readonly Word[],
@@ -595,8 +671,7 @@ async function scriptFile(
   sourced: boolean,
 ): Promise<void> {
   const file = words[0]!
-  const start = scope.cwd
-  const path = workspacePath(file, start)
+  const path = workspacePath(file, scope.cwd)
   const dependency = path === undefined ? undefined : dependencyName(path)
   const scanned = path !== undefined && SHELL_FILE.test(path) && scope.workspace.files.has(path)
   if (dependency !== undefined || !scanned) {
@@ -611,14 +686,16 @@ async function scriptFile(
       file.text,
     )
   }
-  const functions = sourced ? scope.functions : new Map<string, Effect>()
-  const script = nested(scope, { positional: true, functions, cwd: start })
+  const args = words.slice(1)
+  if (!sourced) {
+    const script = nested(scope, { functions: new Map(), calling: new Set(), args })
+    return scanScript(scope.workspace.read(path), script)
+  }
+  const script = nested(scope, { args: args.length > 0 ? args : scope.args })
   await scanScript(scope.workspace.read(path), script)
-  callArguments(words, command, scope, script.effect)
-  if (!sourced) return
   scope.cwd = script.cwd
   scope.tainted = script.tainted
-  if (script.effect.moved) scope.effect.moved = true
+  if (args.length === 0) scope.args = script.args
 }
 
 /** The package a `node_modules` path belongs to, or its bin name under `.bin`. */
@@ -632,7 +709,7 @@ function dependencyName(path: string): string | undefined {
 }
 
 interface Arguments {
-  directory: string
+  directory: string | undefined
   inline: Word | undefined
   refused: string | undefined
   readonly operands: Word[]
@@ -668,22 +745,26 @@ function flagRefusal(
   return attached !== undefined && SEPARATE_VALUE_KINDS.has(kind)
 }
 
-function applyFlag(
-  parsed: Arguments,
-  name: string,
-  kind: FlagKind,
-  value: Word | undefined,
-  cwd: string,
-) {
+function applyFlag(parsed: Arguments, name: string, kind: FlagKind, value: Word | undefined) {
   parsed.flags.add(name)
   if (kind === FlagKind.none) return
-  if (value === undefined || (name === Flag.cwd && value.expands)) parsed.refused = name
-  else if (name === Flag.cwd) parsed.directory = join(cwd, value.text)
+  if (value === undefined) parsed.refused = name
+  else if (name === Flag.cwd) changeToolDirectory(parsed, value)
   else if (kind === FlagKind.inline) parsed.inline = value
   else if (kind === FlagKind.preload) parsed.preloads.push(value)
 }
 
-function parseArguments(tool: Tool, args: readonly Word[], cwd: string): Arguments {
+/**
+ * `--cwd` from the directory so far, or `$GITHUB_WORKSPACE`. A value that leaves the root or is
+ * another shell value is refused; one relative to an unknown directory leaves it unknown.
+ */
+function changeToolDirectory(parsed: Arguments, value: Word): void {
+  const directory = workspacePath(value, parsed.directory)
+  if (directory === undefined && parsed.directory !== undefined) parsed.refused = Flag.cwd
+  parsed.directory = directory
+}
+
+function parseArguments(tool: Tool, args: readonly Word[], cwd: string | undefined): Arguments {
   const parsed: Arguments = {
     directory: cwd,
     inline: undefined,
@@ -707,7 +788,7 @@ function parseArguments(tool: Tool, args: readonly Word[], cwd: string): Argumen
     }
     const separate = kind !== FlagKind.none && attached === undefined
     const value = separate ? args[++index] : { text: attached ?? "", expands: false, glob: false }
-    applyFlag(parsed, name, kind!, value, cwd)
+    applyFlag(parsed, name, kind!, value)
   }
   return parsed
 }
@@ -727,14 +808,15 @@ async function toolCommand(
   scope: Scope,
 ): Promise<void> {
   if (scope.tainted !== undefined) return unresolved(scope, command, scope.tainted)
-  const parsed = parseArguments(tool, args, scope.cwd ?? ".")
-  if (scope.cwd === undefined && !directoryIndependent(tool, parsed)) {
-    return unresolved(scope, command, "the working directory is unknown")
-  }
+  const parsed = parseArguments(tool, args, scope.cwd)
   if (parsed.refused !== undefined) {
     return unresolved(scope, command, `the flag ${parsed.refused} is not modelled`)
   }
-  const invocation = { tool, command, directory: parsed.directory, flags: parsed.flags, scope }
+  if (parsed.directory === undefined && !directoryIndependent(tool, parsed)) {
+    return unresolved(scope, command, "the working directory is unknown")
+  }
+  const directory = parsed.directory ?? "."
+  const invocation = { tool, command, directory, flags: parsed.flags, scope }
   for (const preload of parsed.preloads) await entryFiles(preload, invocation)
   if (parsed.inline !== undefined) return inlineFiles(parsed.inline, invocation)
   await operandFiles(parsed.operands, invocation)
@@ -747,7 +829,7 @@ async function toolCommand(
 function directoryIndependent(tool: Tool, parsed: Arguments): boolean {
   const entry = parsed.operands[0]
   if (entry === undefined || parsed.inline !== undefined || parsed.preloads.length > 0) return false
-  if (parsed.flags.has(Flag.cwd) || parsed.flags.has(Flag.test)) return false
+  if (parsed.flags.has(Flag.test)) return false
   if (tool === Tool.bun && (Object.values(BunCommand) as string[]).includes(entry.text)) {
     return false
   }
@@ -797,23 +879,26 @@ async function entryFiles(entry: Word, invocation: Invocation): Promise<void> {
 async function packageScript(script: string, directory: string, scope: Scope): Promise<void> {
   await scanScript(
     script,
-    nested(scope, { functions: new Map(), positional: false, cwd: directory }),
+    nested(scope, { functions: new Map(), calling: new Set(), args: undefined, cwd: directory }),
   )
 }
 
-/** Files a `bun test` path filter selects: a shell glob, an explicit path, or a substring of paths. */
-function testFilterMatches(
-  filter: Word,
-  directory: string,
-  candidates: readonly string[],
-): string[] {
+/**
+ * Files a `bun test` path filter selects: script files a shell glob or an explicit file path
+ * names, or test files whose path contains the filter, as a directory or substring.
+ */
+function testFilterMatches(filter: Word, directory: string, tracked: readonly string[]): string[] {
   const path = workspacePath(filter, directory)
   if (path === undefined) return []
-  if (filter.glob) return candidates.filter((file) => new Glob(path).match(file))
-  const explicit = /^\.{0,2}\//.test(filter.text) && SCRIPT_FILE.test(path)
-  return explicit
-    ? candidates.filter((file) => file === path)
-    : candidates.filter((file) => file.includes(path))
+  const scripts = tracked.filter((file) => SCRIPT_FILE.test(file))
+  if (filter.glob) {
+    const glob = new Glob(path)
+    return scripts.filter((file) => glob.match(file))
+  }
+  if (/^\.{0,2}\//.test(filter.text) && SCRIPT_FILE.test(path)) {
+    return scripts.filter((file) => file === path)
+  }
+  return tracked.filter((file) => TEST_FILE.test(file) && file.includes(path))
 }
 
 /** Test files `bun test` runs: every test file under its directory, or those its filters select. */
@@ -821,11 +906,10 @@ function bunTestFiles(filters: readonly Word[], invocation: Invocation): void {
   const { directory, scope, command } = invocation
   const under = directory === "." ? "" : `${directory}/`
   const tracked = Array.from(scope.workspace.files).filter((path) => path.startsWith(under))
-  const tests = tracked.filter((path) => TEST_FILE.test(path))
-  if (filters.length === 0) scope.launch.files.push(...tests)
+  if (filters.length === 0)
+    scope.launch.files.push(...tracked.filter((path) => TEST_FILE.test(path)))
   for (const filter of filters) {
-    const explicit = /^\.{0,2}\//.test(filter.text) || filter.glob
-    const matches = testFilterMatches(filter, directory, explicit ? tracked : tests)
+    const matches = testFilterMatches(filter, directory, tracked)
     if (matches.length === 0) {
       unresolved(scope, command, `the test filter ${filter.text} matches no tracked file`)
     }

@@ -106,7 +106,7 @@ const externalEntries: Readonly<Record<string, string>> = {
 
 /** Commands, keyed `job: "step": command`, that the scan cannot follow, with why none loads a family. */
 const opaqueCommands: Readonly<Record<string, string>> = {
-  'programs: "Build or verify only the pinned GNU date native oracle": setsid timeout --kill-after=5s 600s node $here/build-native-date-oracle.ts $@':
+  'programs: "Build or verify only the pinned GNU date native oracle": setsid timeout --kill-after=5s 600s node $here/build-native-date-oracle.ts':
     "provision-native-date.sh runs the oracle builder beside it, which the same step then runs by its workspace path",
 }
 
@@ -266,8 +266,10 @@ async function loads(script: string, workspace: Workspace = repository): Promise
   return Array.from(familiesLoaded(workspace, result.files)).toSorted()
 }
 
-async function reasons(script: string): Promise<string[]> {
-  return (await launch(script)).unresolved.map((entry) => entry.reason)
+/** The distinct reasons a script is unresolved; a script may reach one command from many places. */
+async function reasons(script: string, workspace: Workspace = repository): Promise<string[]> {
+  const found = (await launch(script, workspace)).unresolved.map((entry) => entry.reason)
+  return Array.from(new Set(found))
 }
 
 const programs = record(jobs.programs)
@@ -277,6 +279,8 @@ const tool = "bun tools/ci-bootstrap-tools.ts"
 const inCoreutils = "bun run --cwd ../coreutils test:echo:wasi"
 const unknownDirectory = "the working directory is unknown"
 const optionsReason = "the script sets NODE_OPTIONS or BUN_OPTIONS"
+const expansion = "the command name is a shell expansion or pattern"
+const grep = 'cd "$GITHUB_WORKSPACE/packages/grep"'
 
 function withSteps(steps: readonly Record<string, unknown>[]): Record<string, unknown> {
   return { ...programs, steps }
@@ -548,22 +552,94 @@ test("command strings, traps, aliases and runner arguments are unresolved", asyn
     "script -qc 'bun run test' /dev/null",
     "flock /tmp/lock -c 'bun run test'",
     "trap 'bun run test' EXIT",
+    "trap -- 'bun run test' EXIT",
     'trap "$ACTION" EXIT',
   ]) {
     expect(await reasons(command), command).toHaveLength(1)
   }
-  expect(await loads("trap 'rm -rf -- \"$scratch\"' EXIT\ntrap - EXIT")).toEqual([])
+  expect(await loads("trap 'rm -rf -- \"$scratch\"' EXIT\ntrap - EXIT\ntrap -- - EXIT")).toEqual([])
   expect(await loads("cleanup() { rm -f x; }\ntrap cleanup EXIT")).toEqual([])
   expect(await loads("sha256sum bun.lock node_modules/.bin/x")).toEqual([])
 })
 
 test("a shell value forwarded to a script or function as a command is unresolved", async () => {
   const forwarded = 'bash scripts/with-build-cache.sh "$BUN" test packages/coreutils/tests/echo'
-  expect(await reasons(forwarded)).toEqual(["it runs a shell value passed as its arguments"])
-  expect(await reasons('f() { "$@"; }\nf "$BUN" x')).toEqual([
-    "it runs a shell value passed as its arguments",
-  ])
+  expect(await reasons(forwarded)).toEqual([expansion])
+  expect(await reasons('f() { "$@"; }\nf "$BUN" x')).toEqual([expansion])
   expect(await loads('f() { echo "$@"; }\nf "$X"')).toEqual([])
+})
+
+test("a script run through an unmodelled command is unresolved, and through a forwarding wrapper is followed", async () => {
+  const fixture = overlayWorkspace(repository, { "scripts/rv-echo.sh": `${echo}\n` })
+  expect(await reasons("xvfb-run -a bash scripts/rv-echo.sh", fixture)).toEqual([
+    "its argument bash names a shell",
+  ])
+  expect(await reasons("sudo -E ./scripts/rv-echo.sh", fixture)).toEqual([
+    "its argument ./scripts/rv-echo.sh names a tracked script",
+  ])
+  expect(await reasons("sudo /usr/local/bin/bun x", fixture)).toEqual([
+    "its argument /usr/local/bin/bun names a runner",
+  ])
+  for (const command of [
+    "/usr/bin/time -o t.txt bash scripts/rv-echo.sh",
+    "bash scripts/with-build-cache.sh ./scripts/rv-echo.sh",
+    "bash scripts/with-build-cache.sh bash scripts/rv-echo.sh",
+    `bash scripts/with-build-cache.sh ${echo}`,
+    'f() { "$@"; }\nf ./scripts/rv-echo.sh',
+    'f() { shift; "$@"; }\nf label bash scripts/rv-echo.sh',
+    'set -euo pipefail -- bash scripts/rv-echo.sh\n"$@"',
+    `f() { bun test "$@"; }\nf packages/coreutils/tests/echo`,
+  ]) {
+    expect(await loads(command, fixture), command).toEqual(["coreutils"])
+  }
+  expect(await reasons('f() { "$1"; }\nf "$X" bun', fixture)).toEqual([expansion])
+})
+
+test("--cwd resolves from the current directory or the workspace, and is refused when it leaves", async () => {
+  expect(await loads("bun --cwd packages/coreutils/ test tests/echo")).toEqual(["coreutils"])
+  const absolute = 'bun --cwd "$GITHUB_WORKSPACE/packages/coreutils" test tests/echo'
+  expect(await loads(absolute)).toEqual(["coreutils"])
+  expect(await loads(`cd "$SOMEWHERE"\n${absolute}`)).toEqual(["coreutils"])
+  expect(await reasons('cd "$SOMEWHERE"\nbun --cwd packages/coreutils test')).toEqual([
+    unknownDirectory,
+  ])
+  expect(await reasons("bun --cwd ../.. run test")).toEqual(["the flag --cwd is not modelled"])
+  expect(await reasons('bun --cwd "$DIR" run test')).toEqual(["the flag --cwd is not modelled"])
+})
+
+test("a function's directory change is found where it is called, and a conditional one is unknown", async () => {
+  expect(await reasons("f() { g; }\ng() { cd packages/grep; }\nf\nbun run test")).toEqual([
+    unknownDirectory,
+  ])
+  expect(await loads(`f() { g; }\ng() { ${grep}; }\nf\nbun run test`)).toEqual(["grep"])
+  expect(await reasons("f() { f; }\nf")).toEqual(["the function calls itself"])
+  for (const conditional of [
+    `if true; then ${grep}; fi`,
+    `for d in a; do ${grep}; done`,
+    `while false; do ${grep}; done`,
+    `case x in x) ${grep} ;; esac`,
+    `true && ${grep}`,
+    `false || ${grep}`,
+  ]) {
+    expect(await reasons(`${conditional}\nbun run test`), conditional).toEqual([unknownDirectory])
+  }
+  expect(await loads(`${grep} || exit 1\nbun run test`)).toEqual(["grep"])
+  expect(await loads(`echo x | ${grep}\nbun run programs:gh`)).toEqual([])
+  expect(await loads(`(${grep})\nbun run programs:gh`)).toEqual([])
+})
+
+test("a bun test directory filter runs its test files, not every file under it", async () => {
+  expect(await loads("bun test ./packages/coreutils/tests")).toEqual(["coreutils"])
+  expect(await loads("bun test ./packages/coreutils/tests/echo-wasi.test.ts")).toEqual([
+    "coreutils",
+  ])
+})
+
+test("no tracked bunfig.toml preloads a module the scan does not see", () => {
+  const configs = Array.from(repository.files).filter((path) => /(?:^|\/)bunfig\.toml$/.test(path))
+  for (const config of configs) {
+    expect(repository.read(config), config).not.toMatch(/^\s*preload\s*=/m)
+  }
 })
 
 test("options exported by a package script or written by an action taint what follows", async () => {
