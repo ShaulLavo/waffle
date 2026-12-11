@@ -8,8 +8,13 @@ const TAG = "WAFFLE_BROWSER_PROCESS"
 const SWITCH = "--waffle-browser-process"
 /** How long `describeProcesses` waits for `ps` before abandoning it. */
 const DESCRIBE_MS = 2000
-/** `PF_EXITING` in a task's stat flags: the task is past `exit_signals()` in `do_exit`. */
-const PF_EXITING = 0x4
+/**
+ * Task flags (include/linux/sched.h) that mark a thread as inside `do_exit`: `PF_POSTCOREDUMP`
+ * (Linux 5.16+), set by `synchronize_group_exit()` on entry, before any wait for a core dump, and
+ * `PF_EXITING`, set later by `exit_signals()`.
+ */
+const TaskFlag = { Exiting: 0x4, PostCoreDump: 0x8 } as const
+const LEAVING = TaskFlag.Exiting | TaskFlag.PostCoreDump
 /** The `/proc/<pid>/status` line set while the process's memory is being dumped. */
 const CORE_DUMPING = /^CoreDumping:\s*1$/m
 
@@ -46,6 +51,8 @@ export interface BrowserProcessTree {
   kill(deadline?: number): Promise<Signalled>
   /** A process listing for a teardown diagnostic. */
   describe(pids: readonly number[]): Promise<string>
+  /** Those of `pids` already in exit (see `inExit`), which end without a signal. */
+  exiting(pids: readonly number[]): Promise<number[]>
   /** Watches the browser's groups for their last process to exit, without signalling any. */
   exitWatch(): GroupExit
 }
@@ -54,8 +61,6 @@ export interface BrowserProcessTree {
 export interface GroupExitRound {
   /** Members still running. */
   readonly running: readonly number[]
-  /** The running members already in exit (see `inExit`): they end without a signal. */
-  readonly exiting: readonly number[]
   /**
    * True only when this inventory and the one before it found no running member and no member
    * not already seen to exit, so nothing a member forked before exiting can be missing.
@@ -97,28 +102,24 @@ function parseStat(text: string | undefined): Stat | undefined {
 }
 
 /**
- * True when a process is already in exit, from its `status` and the `stat` of each of its threads:
- * it is writing a core dump, or every thread is past `exit_signals()`. A thread waiting for a core
- * dump sleeps in `do_exit` before it sets `PF_EXITING`, so the dump is read from `status`. A
- * process whose main thread exited while another thread runs is not in exit.
+ * True when a process is already in exit, from its `status` and the `stat` of each of its threads,
+ * where an unreadable one has exited: it is writing a core dump, or every thread left is inside
+ * `do_exit`. The thread writing a dump is not in `do_exit` yet, so the dump is read from `status`.
+ * A process whose main thread exited while another thread runs is not in exit.
  */
-export function inExit(
-  status: string | undefined,
-  threads: readonly (string | undefined)[],
-): boolean {
-  if (CORE_DUMPING.test(status ?? "")) return true
-  return (
-    threads.length > 0 &&
-    threads.every((text) => ((parseStat(text)?.flags ?? 0) & PF_EXITING) !== 0)
+export function inExit(status: string, threads: readonly (string | undefined)[]): boolean {
+  if (CORE_DUMPING.test(status)) return true
+  return threads.every(
+    (text) => text === undefined || ((parseStat(text)?.flags ?? 0) & LEAVING) !== 0,
   )
 }
 
-/** Reads whether `pid` is in exit. One reaped since its liveness check has left, so it is. */
+/** Reads whether `pid` is in exit. A process or thread gone before its read has exited. */
 async function exiting(pid: number): Promise<boolean> {
   const read = (path: string) => readFile(path, "latin1").catch(() => undefined)
   const status = await read(`/proc/${pid}/status`)
-  if (status === undefined) return true
-  const threads = await readdir(`/proc/${pid}/task`).catch(() => [])
+  const threads = await readdir(`/proc/${pid}/task`).catch(() => undefined)
+  if (status === undefined || threads === undefined) return true
   const stats = await Promise.all(threads.map((task) => read(`/proc/${pid}/task/${task}/stat`)))
   return inExit(status, stats)
 }
@@ -262,11 +263,10 @@ class GroupExitWatch implements GroupExit {
       this.#exited.set(pid, start)
       exitSeen = true
     }
-    const leaving = await Promise.all(running.map(exiting))
     const quiet = running.length === 0 && !exitSeen
     const settled = quiet && this.#quiet
     this.#quiet = quiet
-    return { running, exiting: running.filter((_, index) => leaving[index]), settled }
+    return { running, settled }
   }
 }
 
@@ -479,6 +479,10 @@ export class LaunchedBrowserProcesses implements BrowserProcessTree {
   }
   describe(pids: readonly number[]): Promise<string> {
     return describeProcesses(pids)
+  }
+  async exiting(pids: readonly number[]): Promise<number[]> {
+    const leaving = await Promise.all(pids.map(exiting))
+    return pids.filter((_, index) => leaving[index])
   }
   exitWatch(): GroupExit {
     return new GroupExitWatch(

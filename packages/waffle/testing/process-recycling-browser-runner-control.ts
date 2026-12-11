@@ -32,9 +32,8 @@ const KILL_CONFIRM_MS = 5000
 const ORPHAN_EXIT_MS = 15_000
 /**
  * How long, from the start of the wait, processes already in exit get to finish when the grace
- * ends. A WebKit helper writing a core dump has outlived the grace in CI. The 10 s closure bound
- * plus this cap stays inside the lifecycle's 60 s cleanup fence; a process that does not leave
- * exit by then still fails teardown.
+ * ends. A WebKit helper writing a core dump has outlived the grace in CI. A caller's `deadline`,
+ * such as the lifecycle's cleanup fence, caps it; a process still in exit then fails teardown.
  */
 const ORPHAN_EXITING_MS = 40_000
 /** How often the orphaned processes are read while teardown waits for them. */
@@ -223,6 +222,8 @@ export type OrphanWait = {
    * is already in exit; `ORPHAN_EXITING_MS` by default.
    */
   readonly exitingMs?: number
+  /** A `performance.now()` time no part of the wait passes, such as a cleanup fence. */
+  readonly deadline?: number
   /** Ends the wait early, as the caller's own deadline or an interruption does. */
   readonly signal?: AbortSignal
 }
@@ -256,84 +257,139 @@ async function beforeDeadline<T>(
 }
 
 /**
+ * One poll of `watch` at a time: a round abandoned at a deadline is still the next one returned,
+ * so the watch's rounds stay sequential across phases.
+ */
+function sequential(watch: GroupExit): () => Promise<GroupExitRound> {
+  let inFlight: Promise<GroupExitRound> | undefined
+  return () => {
+    inFlight ??= watch.poll().finally(() => {
+      inFlight = undefined
+    })
+    return inFlight
+  }
+}
+
+/**
+ * Inventories the group until a round settles or `deadline` (or `signal`) passes, which bounds
+ * every inventory and pause. Returns whether it settled and the processes the last round found.
+ */
+async function watchUntil(
+  next: () => Promise<GroupExitRound>,
+  deadline: number,
+  { signal, unsettled }: { signal: AbortSignal | undefined; unsettled: Error },
+  left: readonly number[],
+): Promise<{ settled: boolean; running: readonly number[] }> {
+  let running = left
+  for (;;) {
+    const round = await beforeDeadline(next, deadline, signal).catch((error: unknown) => {
+      throw new Error(`Process browser orphan inventory failed: ${String(error)}`, {
+        cause: unsettled,
+      })
+    })
+    if (!round) return { settled: false, running }
+    if (round.value.settled && performance.now() < deadline && !signal?.aborted)
+      return { settled: true, running }
+    running = round.value.running
+    if (!(await beforeDeadline(() => Bun.sleep(ORPHAN_POLL_MS), deadline, signal)))
+      return { settled: false, running }
+  }
+}
+
+/** True when every process `left` is already in exit, read before `deadline`. */
+async function allInExit(
+  processes: BrowserProcessTree,
+  left: readonly number[],
+  deadline: number,
+  signal: AbortSignal | undefined,
+): Promise<boolean> {
+  const read = Math.min(deadline, performance.now() + PROC_READ_MS)
+  const found = await beforeDeadline(() => processes.exiting(left), read, signal).catch(
+    () => undefined,
+  )
+  return found !== undefined && left.every((pid) => found.value.includes(pid))
+}
+
+/**
  * Waits for the processes left in an exited leader's group to exit on their own. Each round
  * inventories the whole group again, and only a settled round confirms it empty. The grace is
- * an absolute deadline that bounds every inventory and pause, as does `signal`. When the grace
- * ends with every process left already in exit, the deadline moves once to `exitingMs`, and a
- * round that finds one not in exit ends it. Past the deadline, teardown fails with what was
- * waited for: the processes and, unless `signal` cut teardown short, their state and wait
- * channel from a listing bounded by `PROC_READ_MS`.
+ * an absolute deadline; when it ends with every process left already in exit, the wait goes on
+ * to `exitingMs` from its start. `deadline` caps both, and `signal` ends either. Past them,
+ * teardown fails with what was waited for: the processes and, unless `signal` cut teardown short,
+ * their state and wait channel from a listing bounded by `PROC_READ_MS`.
  */
 async function awaitOrphans(
   processes: BrowserProcessTree,
   unproven: UnprovenGroupError,
   unsettled: Error,
-  { graceMs = ORPHAN_EXIT_MS, exitingMs = ORPHAN_EXITING_MS, signal }: OrphanWait,
+  {
+    graceMs = ORPHAN_EXIT_MS,
+    exitingMs = ORPHAN_EXITING_MS,
+    deadline = Infinity,
+    signal,
+  }: OrphanWait,
 ): Promise<void> {
   const started = performance.now()
-  const exitDeadline = started + Math.max(graceMs, exitingMs)
-  let deadline = started + graceMs
-  let extended = false
-  const watch = processes.exitWatch()
-  let left: GroupExitRound = { running: unproven.live, exiting: [], settled: false }
-  for (;;) {
-    const round = await inventory(watch, deadline, signal, unsettled)
-    if (round?.value.settled && performance.now() < deadline && !signal?.aborted) {
-      console.error(
-        `Process browser resource closure recovered: the leader had exited and its group emptied without a signal (${unproven.live.join(", ")} were left)`,
-      )
-      return
-    }
-    left = round?.value ?? left
-    if (extended && !allInExit(left)) break
-    if (round && (await beforeDeadline(() => Bun.sleep(ORPHAN_POLL_MS), deadline, signal))) continue
-    if (extended || signal?.aborted || exitDeadline <= deadline || !allInExit(left)) break
-    deadline = exitDeadline
-    extended = true
-    console.error(
-      `Process browser orphans ${left.running.join(", ")} are already exiting after the ${graceMs} ms grace; waiting up to ${exitingMs} ms in all`,
-    )
-  }
-  throw new Error(
-    `${orphanWaitEnd(graceMs, exitingMs, extended, signal)}: ${unproven.message}; still running: ${left.running.join(", ") || "none"}; in exit: ${left.exiting.join(", ") || "none"}\n${await processListing(processes, Array.from(left.running), signal)}`,
-    { cause: unsettled },
-  )
-}
-
-/** One inventory of the orphaned group before `deadline`; a failed one fails teardown. */
-function inventory(
-  watch: GroupExit,
-  deadline: number,
-  signal: AbortSignal | undefined,
-  unsettled: Error,
-): Promise<{ value: GroupExitRound } | undefined> {
-  return beforeDeadline(() => watch.poll(), deadline, signal).catch((error: unknown) => {
-    throw new Error(`Process browser orphan inventory failed: ${String(error)}`, {
-      cause: unsettled,
+  const next = sequential(processes.exitWatch())
+  const bounds = { signal, unsettled }
+  const failed = { processes, unproven, unsettled, signal }
+  const grace = await watchUntil(next, Math.min(started + graceMs, deadline), bounds, unproven.live)
+  if (grace.settled) return recovered(unproven)
+  const exitEnd = Math.min(started + exitingMs, deadline)
+  const extend =
+    !signal?.aborted &&
+    exitEnd > performance.now() &&
+    (await allInExit(processes, grace.running, exitEnd, signal))
+  if (!extend)
+    return orphansFailed(failed, grace.running, {
+      phase: `${graceMs} ms grace`,
+      timedOut: `Process browser orphans did not exit within ${graceMs} ms`,
     })
+  const exitMs = Math.round(exitEnd - started)
+  console.error(
+    `Process browser orphans ${grace.running.join(", ") || "none"} are already exiting after the ${graceMs} ms grace; waiting until ${exitMs} ms`,
+  )
+  const exit = await watchUntil(next, exitEnd, bounds, grace.running)
+  if (exit.settled) return recovered(unproven)
+  return orphansFailed(failed, exit.running, {
+    phase: `${exitMs} ms exit wait`,
+    timedOut: `Process browser orphans did not finish exiting within ${exitMs} ms`,
   })
 }
 
-/** True when the round found running processes and every one of them already in exit. */
-function allInExit(round: GroupExitRound): boolean {
-  return round.running.length > 0 && round.running.every((pid) => round.exiting.includes(pid))
+function recovered(unproven: UnprovenGroupError): void {
+  console.error(
+    `Process browser resource closure recovered: the leader had exited and its group emptied without a signal (${unproven.live.join(", ")} were left)`,
+  )
 }
 
 /**
- * Why the orphan wait ended. The last PIDs are known then; the listing adds state and wait
- * channel within its own bound, and a cancelled teardown does not wait for it.
+ * Fails teardown with the processes still running. Their listing adds state and wait channel
+ * within its own bound, and a cancelled teardown does not wait for it.
  */
-function orphanWaitEnd(
-  graceMs: number,
-  exitingMs: number,
-  extended: boolean,
-  signal: AbortSignal | undefined,
-): string {
-  const cancelled = "Process browser orphan wait was cancelled before its"
-  if (signal?.aborted && extended) return `${cancelled} ${exitingMs} ms exit wait ended`
-  if (signal?.aborted) return `${cancelled} ${graceMs} ms grace ended`
-  if (extended) return `Process browser orphans did not finish exiting within ${exitingMs} ms`
-  return `Process browser orphans did not exit within ${graceMs} ms`
+async function orphansFailed(
+  {
+    processes,
+    unproven,
+    unsettled,
+    signal,
+  }: {
+    processes: BrowserProcessTree
+    unproven: UnprovenGroupError
+    unsettled: Error
+    signal: AbortSignal | undefined
+  },
+  running: readonly number[],
+  { phase, timedOut }: { phase: string; timedOut: string },
+): Promise<never> {
+  const ended = signal?.aborted
+    ? `Process browser orphan wait was cancelled before its ${phase} ended`
+    : timedOut
+  const listing = await processListing(processes, Array.from(running), signal)
+  throw new Error(
+    `${ended}: ${unproven.message}; still running: ${running.join(", ") || "none"}\n${listing}`,
+    { cause: unsettled },
+  )
 }
 
 async function killUnsettledBrowser(

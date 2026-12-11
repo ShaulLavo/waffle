@@ -30,6 +30,13 @@ const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const
 /** The lifecycle (standalone) or its caller (embedded) owns signals, never Playwright. */
 const PLAYWRIGHT_SIGNALS_OFF = { handleSIGINT: false, handleSIGTERM: false, handleSIGHUP: false }
 const EMBEDDED_LAUNCH_TIMEOUT_MS = 20_000
+/** A standalone cleanup that has not settled by then exits the process. */
+const CLEANUP_FENCE_MS = 60_000
+/**
+ * The end of the fence an orphan wait leaves for the rest of cleanup: the failed wait's process
+ * listing, the server stop and the scratch removal.
+ */
+const CLEANUP_FENCE_RESERVE_MS = 5000
 function launchFailure(engine: keyof typeof engines, error: unknown): never {
   // Control reports can nest the launch error in JSON before printing it.
   if (engine === "webkit") boundWebKitError(error)
@@ -127,6 +134,8 @@ export class BrowserRunnerLifecycle {
       .finally(() => process.exit(1))
   }
   private deadline: ReturnType<typeof setTimeout> | undefined
+  /** The `performance.now()` time an orphan wait must end by, once a standalone cleanup starts. */
+  private fenceDeadline = Infinity
   scratch = ""
   get controllerInterrupted(): boolean {
     return this.controllerInterruption
@@ -420,13 +429,15 @@ export class BrowserRunnerLifecycle {
   private async cleanup(): Promise<void> {
     // Keep interruption armed until cleanup settles; the host queue remains
     // the outer kill fence if a native process cannot be confirmed stopped.
-    const hardStop =
-      this.interruption === "standalone"
-        ? setTimeout(() => {
-            console.error("Browser cleanup exceeded its 60-second fence")
-            process.exit(1)
-          }, 60000)
-        : undefined
+    const standalone = this.interruption === "standalone"
+    if (standalone)
+      this.fenceDeadline = performance.now() + CLEANUP_FENCE_MS - CLEANUP_FENCE_RESERVE_MS
+    const hardStop = standalone
+      ? setTimeout(() => {
+          console.error(`Browser cleanup exceeded its ${CLEANUP_FENCE_MS} ms fence`)
+          process.exit(1)
+        }, CLEANUP_FENCE_MS)
+      : undefined
     const failures: unknown[] = []
     try {
       await this.stopContexts(failures)
@@ -453,7 +464,7 @@ export class BrowserRunnerLifecycle {
     }
   }
   private get orphans(): OrphanWait {
-    return { signal: this.teardown.signal }
+    return { deadline: this.fenceDeadline, signal: this.teardown.signal }
   }
   /** Stops every owned resource. `signal` ends the wait for a browser's orphaned processes. */
   close(signal?: AbortSignal): Promise<void> {
