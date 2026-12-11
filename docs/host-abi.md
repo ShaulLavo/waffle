@@ -77,12 +77,11 @@ imports the rewriter added.
 
 ## WASI clocks
 
-The browser WASI adapter supports REALTIME (0) and MONOTONIC (1). Both clock getters
+The WASI adapter supports REALTIME (0) and MONOTONIC (1). Both clock getters
 return `EINVAL` (28) for process/thread CPU clocks (2/3) and unknown clock IDs,
-without changing the output. Browsers expose no CPU-time clock. Invalid output
+without changing the output. Waffle keeps no per-guest CPU-time clock. Invalid output
 spans return `EFAULT` (21). Poll clock subscriptions use the same supported IDs;
-unsupported clocks produce events with `EINVAL`. Native Node WASI clock getters
-remain provided by Node and measure host process/thread time, not per-guest totals.
+unsupported clocks produce events with `EINVAL`.
 
 ## File times
 
@@ -352,12 +351,8 @@ are zero for this import. `fd_kind` on success reports the source's kind.
 For regular files, the new description retains the same inode, even after unlink, starts
 at offset zero, and owns its flags independently of the source description. `TRUNC` resizes
 the inode to zero, `APPEND` selects EOF for each write, and fdstat retains `NONBLOCK`.
-Browser `path_open`, `fd_fdstat_set_flags`, and `runtime_proc.fd_reopen` return `ENOTSUP`
-(58) for `DSYNC`, `RSYNC`, or `SYNC` before changing files or descriptors. The Node WASI
-adapter permits `DSYNC` and `SYNC` at open when Node exposes the corresponding host flags.
-It returns `ENOTSUP` for `RSYNC` and unavailable synchronous flags before opening the file,
-and for any change to synchronous flags via `fd_fdstat_set_flags`. It reports WASI flags
-for the shared open description.
+`path_open`, `fd_fdstat_set_flags`, and `runtime_proc.fd_reopen` return `ENOTSUP`
+(58) for `DSYNC`, `RSYNC`, or `SYNC` before changing files or descriptors.
 Explicit `fd_sync` and `fd_datasync` still invoke the backend barrier. `CREAT` or `EXCL` returns `EINVAL` (28),
 `DIRECTORY` returns `ENOTDIR` (54), and unknown flag bits return `EINVAL`.
 
@@ -799,16 +794,16 @@ Host/browser `ProcessExit` keeps a named `error`, Linux-style `code`, and
 `status: null` for startup failures. The shared atomic startup tag remains 3;
 it is separate from guest WaitResult kind 2. These are the eight produced errors:
 
-| Error   | Host code | Guest WASI value | Cause                                                                                                                                                                                                                                                                                                                                                    |
-| ------- | --------: | ---------------: | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| ENOENT  |         2 |               44 | Missing executable or missing path component                                                                                                                                                                                                                                                                                                             |
-| EACCES  |        13 |                2 | Directory, non-regular node, non-executable regular file, file on a `noexec` mount, denied ancestor search, missing launchability, or command-root policy refusal (script, host command, host adapter, non-Wasm file, or disallowed cooperative module)                                                                                                  |
-| ENOTDIR |        20 |               54 | A file used as a directory, including a trailing slash on a file                                                                                                                                                                                                                                                                                         |
-| ELOOP   |        40 |               32 | Symlink loop, bounded interpreter-script recursion, or an interpreter cycle                                                                                                                                                                                                                                                                              |
+| Error   | Host code | Guest WASI value | Cause                                                                                                     |
+| ------- | --------: | ---------------: | --------------------------------------------------------------------------------------------------------- |
+| ENOENT  |         2 |               44 | Missing executable or missing path component                                                              |
+| EACCES  |        13 |                2 | Directory, non-regular node, non-executable regular file, file on a `noexec` mount, denied ancestor search, missing launchability, or command-root policy refusal (script, host command, host adapter, non-Wasm file, or disallowed cooperative module) |
+| ENOTDIR |        20 |               54 | A file used as a directory, including a trailing slash on a file                                          |
+| ELOOP   |        40 |               32 | Symlink loop, bounded interpreter-script recursion, or an interpreter cycle                               |
 | ENOEXEC |         8 |               45 | Executable regular file without a supported image/shebang on guest exec/spawn, invalid/unsupported Wasm at rewrite/compile, absent/noncallable `_start` or non-memory `memory` export, or a validated threaded image whose selected launcher has no thread route (the built-in Preview 1 launch, directly or as a hookless package script's interpreter) |
-| ENOMEM  |        12 |               48 | Allocation failure during loading or host/Worker setup                                                                                                                                                                                                                                                                                                   |
-| EAGAIN  |        11 |                6 | Process/setup resource capacity exhausted after reservation                                                                                                                                                                                                                                                                                              |
-| EIO     |         5 |               29 | Other loader or host setup failure                                                                                                                                                                                                                                                                                                                       |
+| ENOMEM  |        12 |               48 | Allocation failure during loading or host/Worker setup                                                    |
+| EAGAIN  |        11 |                6 | Process/setup resource capacity exhausted after reservation                                               |
+| EIO     |         5 |               29 | Other loader or host setup failure                                                                        |
 
 Executing a directory or non-regular file uses EACCES, not EISDIR. Symlink loops during executable
 lookup map to ELOOP. Loader, network, digest and arbitrary adapter exceptions are not evidence of an
@@ -1328,8 +1323,8 @@ stop cancel every active timer handle.
   wakes and `SIGSTOP`/`SIGCONT` stops. When interrupted by a signal, relative sleeps snapshot the
   remaining time strictly before dispatching user handlers and write it to `rem_ptr` (if non-null)
   before returning `-EINTR`; `TIMER_ABSTIME` ignores `rem_ptr`.
-  Its cells are initialized once, when it is published; adoption by the supervisor takes them
-  as they are, so a signal sent to the child after publication stays pending.
+Its cells are initialized once, when it is published; adoption by the supervisor takes them
+as they are, so a signal sent to the child after publication stays pending.
 
 Default actions terminate with a typed signal outcome except `SIGCHLD` (17),
 `SIGCONT` (18), `SIGURG` (23) and `SIGWINCH` (28), which leave a running process alive.
@@ -1855,14 +1850,14 @@ The exact cloneable connection payload is:
 
 ```ts
 interface Preview1NetworkConnection {
-  readonly ring: SharedArrayBuffer
-  readonly port: MessagePort
+  readonly ring: SharedArrayBuffer;
+  readonly port: MessagePort;
   readonly sockets: readonly {
-    readonly fd: number
+    readonly fd: number;
     readonly socket:
       | { readonly connect: { readonly host: string; readonly port: number } }
-      | { readonly listen: { readonly host: string; readonly port: number } }
-  }[]
+      | { readonly listen: { readonly host: string; readonly port: number } };
+  }[];
 }
 ```
 
@@ -2172,15 +2167,15 @@ a little-endian u64 512-byte block count and a little-endian u64 device number. 
 record and its padding are unchanged. `fd_filestat_ext` and `path_filestat_ext` require
 `buf_len == 96`; any other length returns `EINVAL` without writing any destination byte.
 
-| Offset | Field    | Meaning                                                                                                                                                              |
-| ------ | -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 0      | filestat | The Preview 1 record                                                                                                                                                 |
-| 64     | flags    | Bit 0: `mode` is set. Bit 1: `uid` and `gid` are set. Bit 2: `blocks` is set. Bit 3: a FIFO. Bit 4: `rdev` is set                                                    |
-| 68     | mode     | Permission, set-id and sticky bits (`07777`)                                                                                                                         |
-| 72     | uid      | The inode's owner                                                                                                                                                    |
-| 76     | gid      | The inode's group                                                                                                                                                    |
+| Offset | Field    | Meaning                                                                                  |
+| ------ | -------- | ---------------------------------------------------------------------------------------- |
+| 0      | filestat | The Preview 1 record                                                                     |
+| 64     | flags    | Bit 0: `mode` is set. Bit 1: `uid` and `gid` are set. Bit 2: `blocks` is set. Bit 3: a FIFO. Bit 4: `rdev` is set |
+| 68     | mode     | Permission, set-id and sticky bits (`07777`)                                             |
+| 72     | uid      | The inode's owner                                                                        |
+| 76     | gid      | The inode's group                                                                        |
 | 80     | blocks   | Logical-size 512-byte block estimate (`ceil(size / 4096) * 8` for non-empty regular files, else 0; not always physical storage allocation, e.g. inline diskfs files) |
-| 88     | rdev     | A character device's number in musl's `dev_t` layout, which `major()` and `minor()` decode                                                                           |
+| 88     | rdev     | A character device's number in musl's `dev_t` layout, which `major()` and `minor()` decode |
 
 Preview 1 has no FIFO filetype, so the Preview 1 record of a FIFO or a pipe descriptor reports
 filetype 0 (unknown), and the extended filestat sets bit 3 (`FILESTAT_EXT_FIFO`), so the libc
@@ -2195,10 +2190,10 @@ The Preview 1 record's `dev` names the filesystem that holds the inode, and `ino
 within it, so two names are the same file only when both match, as on Linux. Every device number
 is on major 0, as Linux numbers the filesystems it makes up itself:
 
-| `dev` | Filesystem                                                                                                                        |
-| ----- | --------------------------------------------------------------------------------------------------------------------------------- |
-| 0:1   | The files the runtime answers itself: the synthetic `/etc` files and `/dev/null` with no filesystem entry                         |
-| 0:2   | devfs, however often it is mounted, as Linux's devtmpfs is one filesystem                                                         |
+| `dev` | Filesystem                                                                                 |
+| ----- | ------------------------------------------------------------------------------------------ |
+| 0:1   | The files the runtime answers itself: the synthetic `/etc` files and `/dev/null` with no filesystem entry |
+| 0:2   | devfs, however often it is mounted, as Linux's devtmpfs is one filesystem                  |
 | 0:3 … | Each other filesystem instance in the order it is created: the root store, each tmpfs mount such as `/tmp` and `/run`, and procfs |
 
 Every filesystem numbers its inodes from its own root, so the mount roots share inode 1 and
@@ -2223,17 +2218,17 @@ Every character device sets bit 4 (`FILESTAT_EXT_RDEV`) with the number Linux gi
 `st_rdev` tells two devices apart. GNU `cmp` and `diff` treat two character devices with the same
 `st_rdev` as one file, and `cmp` stays quiet when its output is `/dev/null`.
 
-| Device                                         | Number (major:minor) |
-| ---------------------------------------------- | -------------------- |
+| Device                                        | Number (major:minor) |
+| --------------------------------------------- | -------------------- |
 | `/dev/null`, and the null device without devfs | 1:3                  |
-| `/dev/zero`                                    | 1:5                  |
-| `/dev/full`                                    | 1:7                  |
-| `/dev/random`                                  | 1:8                  |
-| `/dev/urandom`                                 | 1:9                  |
-| `/dev/tty`                                     | 5:0                  |
-| A terminal with no pseudo-terminal behind it   | 5:1 (the console)    |
-| `/dev/ptmx`                                    | 5:2                  |
-| `/dev/pts/N`                                   | 136:N                |
+| `/dev/zero`                                   | 1:5                  |
+| `/dev/full`                                   | 1:7                  |
+| `/dev/random`                                 | 1:8                  |
+| `/dev/urandom`                                | 1:9                  |
+| `/dev/tty`                                    | 5:0                  |
+| A terminal with no pseudo-terminal behind it  | 5:1 (the console)    |
+| `/dev/ptmx`                                   | 5:2                  |
+| `/dev/pts/N`                                  | 136:N                |
 
 The page's own stdio terminal has no pseudo-terminal behind it, so it reports the console's
 number, as a program writing to a Linux console sees.
@@ -2399,6 +2394,24 @@ and then the new one, both as type 2. A file watch follows its node wherever it 
 renames and unlinks, with a null name. An event identical to the newest unread one merges into it.
 More than 128 unread events on one watch become a single overflow record, which ends that watch.
 A registration that races its process's exit fails and leaves no subscription behind.
+
+## Positioned reads and writes
+
+`fd_pread` and `fd_pwrite` read and write at an offset without moving the descriptor's own. Their
+checks run in Linux `pread64(2)`'s and `pwrite64(2)`'s order:
+
+- A descriptor that is not open returns `EBADF` (`8`). A descriptor without `RIGHT_FD_READ` or
+  `RIGHT_FD_WRITE` together with `RIGHT_FD_SEEK` returns `ENOTCAPABLE` (`76`). This is a WASI
+  rights check with no Linux counterpart; a pipe never holds `RIGHT_FD_SEEK`.
+- A negative offset returns `EINVAL` (`28`). The offset is a `u64` passed as an `i64`, so one of
+  2^63 or more arrives negative and counts as negative.
+- Then the descriptor's kind: a directory returns `EISDIR` (`31`), a write to a synthetic `/etc`
+  file `EACCES` (`2`), and any other descriptor that is not a regular file `ESPIPE` (`70`). A
+  synthetic `/etc` file reads like a regular file.
+- Offsets above 2^53−1 (`Number.MAX_SAFE_INTEGER`), the largest file offset the runtime holds,
+  are past the end of any file. A read there returns 0 bytes, as Linux's read past `s_maxbytes`
+  does. A write returns `EFBIG` (`22`), as `fd_allocate` and `fd_filestat_set_size` do for a size
+  past the same bound.
 
 ## Advisory file locks
 
@@ -2728,7 +2741,6 @@ Phase 1 fork supports single-threaded, statically linked images with private lin
   - Child-mode terminal triggers (`fork_exit`, successful `exec`, or a child-local terminating signal via `signal` (including mode `9`, `ABORT`), `signal_mask`, or `default_signal`) return `+1` to signal a pending parent landing. Until `fork_restore()` runs, every other host import traps, except `runtime_proc.signal(0, 4)` (`CHECK_FATAL`, which returns `+1` so libc `EPIPE` write/send wrappers can jump to `fork_restore`) and up to 16 internal `runtime_proc.__waffle_fatal` checkpoints inserted by `rewriteInterrupts` on landing function prologues (each still polls the physical outcome so a physical kill unwinds immediately; the 17th checkpoint traps).
   - Refusals in child mode: `spawn`, `inherited_fd`, `access_*`, `setpgid`, `setsid`, `poll` kinds 3/5/7, `path_open_cooperative`, and `runtime_fs.watch_*` return `-ENOSYS` (`ENOSYS` for WASI/fs calls); `waitid`, `wait_job`, `start_status`, `release_start_status`, `probe_process`, `job_of`, `spawn_error(pid != 0)`, and `poll` kinds 2/4/6 return `-ECHILD`; non-self `kill`, `kill_job`, `kill_group`, `getpgid`, and `getsid` return `-EPERM`; POSIX `runtime_fs.fd_lock` returns `ENOLCK` (OFD locks remain allowed); `wasi_snapshot_preview1.proc_exit` traps.
 - `fork_restore()` restores the snapshotted linear memory (zeroing any grown extent and refreshing host views), drops the snapshot charge, exits the child descriptor layer and signal view, and returns the child PID (`> 0`). Calling `fork_restore()` with no pending landing traps.
-
 ## Internal network module
 
 The Rust socket module is not a guest import namespace. Its virtual loopback commands and address rules are unchanged by the outbound connector. Trusted embedders use the separate [Network module ABI](network-module.md). Browser instances do not provide OS socket authority.

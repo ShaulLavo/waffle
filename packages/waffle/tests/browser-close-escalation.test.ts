@@ -5,6 +5,7 @@ import { join } from "node:path"
 import { chromium, firefox, webkit } from "playwright"
 import {
   describeProcesses,
+  inExit,
   launchTracked,
   LaunchedBrowserProcesses,
   leaderAt,
@@ -19,8 +20,10 @@ import {
 } from "../testing/browser-processes.ts"
 import {
   closeBrowserResources,
+  fencedOrphanWait,
   stopBrowserResource,
   type BrowserResourceOwner,
+  type OrphanWait,
 } from "../testing/process-recycling-browser-runner-control.ts"
 import { navigateTestPage } from "../testing/browser-navigation.ts"
 import { BrowserRunnerLifecycle } from "../testing/browser-runner-lifecycle.ts"
@@ -41,6 +44,17 @@ function stat(pid: number): { state: string; parent: number } | undefined {
   }
 }
 const alive = (pid: number): boolean => (stat(pid)?.state ?? "Z") !== "Z"
+/** The `stat` of every thread of `pid`; a thread that exits before its read is undefined. */
+function threadStats(pid: number): (string | undefined)[] {
+  const read = (task: string): string | undefined => {
+    try {
+      return readFileSync(`/proc/${pid}/task/${task}/stat`, "latin1")
+    } catch {
+      return undefined
+    }
+  }
+  return readdirSync(`/proc/${pid}/task`).map(read)
+}
 
 async function eventually(
   condition: () => boolean | Promise<boolean>,
@@ -469,6 +483,12 @@ dlopen("libc.so.6", { pthread_exit: { args: [FFIType.ptr], returns: FFIType.void
           // The main thread is a zombie while Bun's other threads keep the process running.
           await eventually(mainThreadExited, "the main thread did not exit")
           expect(leader?.exited()).toBe(false)
+          // The exited main thread alone reads as in exit; the process, whose threads still run,
+          // does not, so an orphan wait never extends for it.
+          const pid = fake.leader.pid
+          const status = readFileSync(`/proc/${pid}/status`, "latin1")
+          const main = readFileSync(`/proc/${pid}/task/${pid}/stat`, "latin1")
+          expect([inExit(status, [main]), inExit(status, threadStats(pid))]).toEqual([true, false])
           const owner = hungOwner(fake.tree)
           expect(await closeBrowserResources(noContexts(), new Set([owner]), 200)).toEqual([])
           expect(owner.stopped).toBe(true)
@@ -541,6 +561,7 @@ dlopen("libc.so.6", { pthread_exit: { args: [FFIType.ptr], returns: FFIType.void
       },
       describe: async () => "",
       exitWatch: noExitWatch,
+      exiting: async () => [],
     })
     const failure = await stopBrowserResource(new Set([owner]), owner, 50).catch(
       (error: unknown) => error,
@@ -626,6 +647,7 @@ dlopen("libc.so.6", { pthread_exit: { args: [FFIType.ptr], returns: FFIType.void
       kill: async () => released([]),
       describe: async () => "",
       exitWatch: noExitWatch,
+      exiting: async () => [],
     })
     const failure = await stopBrowserResource(new Set([owner]), owner, 50).catch(
       (error: unknown) => error,
@@ -641,6 +663,7 @@ dlopen("libc.so.6", { pthread_exit: { args: [FFIType.ptr], returns: FFIType.void
       kill: async () => released([process.pid], [process.pid]),
       describe: async () => "survivor",
       exitWatch: noExitWatch,
+      exiting: async () => [],
     })
     const failure = await stopBrowserResource(new Set([owner]), owner, 50).catch(
       (error: unknown) => error,
@@ -652,14 +675,17 @@ dlopen("libc.so.6", { pthread_exit: { args: [FFIType.ptr], returns: FFIType.void
 
   /**
    * A process table whose leader is gone, leaving orphan 4242 in its group. Each exit-watch poll
-   * returns the next of `rounds`, repeating the last.
+   * returns the next of `rounds`, repeating the last; `inExit` lists the processes already in exit.
    */
   function orphanTree(
     rounds: readonly (() => Promise<GroupExitRound>)[],
-    listing?: () => Promise<string>,
+    { listing, inExit = [] }: { listing?: () => Promise<string>; inExit?: readonly number[] } = {},
   ) {
     let polls = 0
     let signals = 0
+    let exitReads = 0
+    let inFlight = 0
+    let overlapped = false
     const orphan = 4242
     const tree: BrowserProcessTree = {
       recorded: true,
@@ -673,39 +699,165 @@ dlopen("libc.so.6", { pthread_exit: { args: [FFIType.ptr], returns: FFIType.void
           ? listing()
           : `    PID    PPID    PGID STAT WCHAN    ELAPSED COMMAND\n  ${pids.join(",")}       1    4200 ILl  do_exit       12 WPEWebProcess`,
       exitWatch: () => ({
-        poll: () => {
+        poll: async () => {
           const round = rounds[Math.min(polls, rounds.length - 1)]
           polls++
           if (!round) throw new Error("orphanTree needs a round")
-          return round()
+          overlapped ||= inFlight > 0
+          inFlight++
+          try {
+            return await round()
+          } finally {
+            inFlight--
+          }
         },
       }),
+      exiting: async (pids) => {
+        exitReads++
+        return pids.filter((pid) => inExit.includes(pid))
+      },
     }
-    return { tree, signals: () => signals, polls: () => polls }
+    return {
+      tree,
+      signals: () => signals,
+      polls: () => polls,
+      exitReads: () => exitReads,
+      overlapped: () => overlapped,
+    }
   }
   const running = async (): Promise<GroupExitRound> => ({ running: [4242], settled: false })
+  /** The round after the last member left: empty, but only the next one settles. */
+  const emptied = async (): Promise<GroupExitRound> => ({ running: [], settled: false })
   const settled = async (): Promise<GroupExitRound> => ({ running: [], settled: true })
+  /** Repeats `round` until `ms` from now, then steps through `after`, repeating its last. */
+  const until = (
+    ms: number,
+    round: () => Promise<GroupExitRound>,
+    after: readonly (() => Promise<GroupExitRound>)[],
+  ) => {
+    const end = performance.now() + ms
+    let step = 0
+    return () => {
+      if (performance.now() < end) return round()
+      const next = after[Math.min(step++, after.length - 1)]
+      if (!next) throw new Error("until needs a round after")
+      return next()
+    }
+  }
+  const orphanFailure = (tree: BrowserProcessTree, wait: OrphanWait) => {
+    const owner = hungOwner(tree)
+    const failure = stopBrowserResource(new Set([owner]), owner, 50, wait).then(
+      () => new Error("teardown did not fail"),
+      (error: unknown) => error as Error,
+    )
+    return { owner, failure }
+  }
   test("an orphan group that empties within the grace confirms teardown unsignalled", async () => {
-    const { tree, signals } = orphanTree([running, running, settled])
+    const { tree, signals, exitReads } = orphanTree([running, running, emptied, settled])
     const owner = hungOwner(tree)
     await stopBrowserResource(new Set([owner]), owner, 50, { graceMs: 5000 })
     expect(owner.stopped).toBe(true)
-    expect(signals()).toBe(1)
+    expect([signals(), exitReads()]).toEqual([1, 0])
     expect(printed()).toContain("its group emptied without a signal (4242 were left)")
   })
   test("an orphan still running past the grace fails teardown with its listing", async () => {
-    const { tree, signals } = orphanTree([running])
-    const owner = hungOwner(tree)
-    const failure = await stopBrowserResource(new Set([owner]), owner, 50, {
-      graceMs: 300,
-    }).catch((error: unknown) => error)
-    expect(failure).toBeInstanceOf(Error)
-    const message = (failure as Error).message
+    const { tree, signals, exitReads } = orphanTree([running])
+    const { owner, failure } = orphanFailure(tree, { graceMs: 300, exitingMs: 60_000 })
+    const error = await failure
+    const message = error.message
+    expect(String(error.cause)).toContain("did not settle during teardown")
     expect(message).toContain("Process browser orphans did not exit within 300 ms")
     expect(message).toContain("Browser leader 4200 is gone, so processes 4242")
     expect(message).toContain("4242       1    4200 ILl  do_exit")
-    expect(String((failure as Error).cause)).toContain("did not settle during teardown")
-    expect([owner.stopped, signals()]).toEqual([false, 1])
+    expect([owner.stopped, signals(), exitReads()]).toEqual([false, 1, 1])
+  })
+  test("an orphan already in exit when the grace ends gets until the exit cap to finish", async () => {
+    // The last member leaves after the grace: one empty round, then the settled one.
+    const { tree, signals, polls, exitReads } = orphanTree(
+      [until(600, running, [emptied, settled])],
+      { inExit: [4242] },
+    )
+    const owner = hungOwner(tree)
+    await stopBrowserResource(new Set([owner]), owner, 50, { graceMs: 100, exitingMs: 10_000 })
+    expect([owner.stopped, signals(), exitReads()]).toEqual([true, 1, 1])
+    expect(polls()).toBeGreaterThan(2)
+    expect(printed()).toContain("4242 are already exiting after the 100 ms grace")
+    expect(printed()).toContain("its group emptied without a signal (4242 were left)")
+  })
+  test("an orphan that stays in exit past the exit cap still fails teardown", async () => {
+    const { tree } = orphanTree([running], { inExit: [4242] })
+    const { owner, failure } = orphanFailure(tree, { graceMs: 100, exitingMs: 400 })
+    const message = (await failure).message
+    expect(message).toContain("Process browser orphans did not finish exiting within 400 ms")
+    expect(message).toContain("still running: 4242")
+    expect(owner.stopped).toBe(false)
+  })
+  test("one orphan not in exit when the grace ends gets no extension", async () => {
+    const both = async (): Promise<GroupExitRound> => ({ running: [4242, 4343], settled: false })
+    const { tree, exitReads } = orphanTree([both], { inExit: [4242] })
+    const { owner, failure } = orphanFailure(tree, { graceMs: 100, exitingMs: 60_000 })
+    const message = (await failure).message
+    expect(message).toContain("Process browser orphans did not exit within 100 ms")
+    expect(message).toContain("still running: 4242, 4343")
+    expect([owner.stopped, exitReads()]).toEqual([false, 1])
+  })
+  test("the caller's deadline caps the exit wait", async () => {
+    const { tree } = orphanTree([running], { inExit: [4242] })
+    const deadline = performance.now() + 2000
+    const { owner, failure } = orphanFailure(tree, { graceMs: 100, exitingMs: 60_000, deadline })
+    const message = (await failure).message
+    const waited = Number(/did not finish exiting within (\d+) ms/.exec(message)?.[1])
+    expect(waited).toBeGreaterThan(100)
+    expect(waited).toBeLessThanOrEqual(2000)
+    expect(owner.stopped).toBe(false)
+  })
+  test("a fence set after the stop began still caps its exit wait", async () => {
+    // A cleanup that starts while an earlier stop is already waiting sets its fence later.
+    const { tree } = orphanTree([running], { inExit: [4242] })
+    let fence = Infinity
+    const wait = fencedOrphanWait(() => fence, { graceMs: 100, exitingMs: 60_000 })
+    const { owner, failure } = orphanFailure(tree, wait)
+    await Bun.sleep(150)
+    fence = performance.now() + 2000
+    const message = (await failure).message
+    const waited = Number(/did not finish exiting within (\d+) ms/.exec(message)?.[1])
+    expect(waited).toBeGreaterThan(100)
+    expect(waited).toBeLessThan(60_000)
+    expect(owner.stopped).toBe(false)
+  }, 15_000)
+  test("a poll still running when the grace ends is the exit wait's first round", async () => {
+    // The watch's quiet rounds prove the group empty only when its polls do not overlap.
+    const slow = async (): Promise<GroupExitRound> => {
+      await Bun.sleep(300)
+      return { running: [4242], settled: false }
+    }
+    const { tree, polls, overlapped } = orphanTree([slow, emptied, settled], { inExit: [4242] })
+    const owner = hungOwner(tree)
+    await stopBrowserResource(new Set([owner]), owner, 50, { graceMs: 100, exitingMs: 10_000 })
+    expect([owner.stopped, overlapped(), polls()]).toEqual([true, false, 3])
+  })
+  test("in exit means a core dump, or every thread inside do_exit or gone", () => {
+    const task = (state: string, flags: number) =>
+      `4242 (WPEWebProcess) ${state} 1 4200 4200 0 -1 ${flags} 0 0 0 0 0 0 0 0 20 0 3 0 12345`
+    const PF_EXITING = 0x4
+    const PF_POSTCOREDUMP = 0x8
+    const PF_FORKNOEXEC = 0x40
+    const dumping = "Name:\tWPEWebProcess\nCoreDumping:\t1\n"
+    const live = "Name:\tWPEWebProcess\nCoreDumping:\t0\n"
+    expect(inExit(dumping, [task("I", PF_FORKNOEXEC), task("D", PF_FORKNOEXEC)])).toBe(true)
+    // Threads waiting for a core dump sleep in do_exit with PF_POSTCOREDUMP, before PF_EXITING.
+    expect(inExit(live, [task("I", PF_POSTCOREDUMP), task("Z", PF_EXITING)])).toBe(true)
+    expect(inExit(live, [task("Z", PF_EXITING), task("I", PF_EXITING)])).toBe(true)
+    // A thread whose stat could not be read has exited.
+    expect(inExit(live, [undefined, task("I", PF_EXITING)])).toBe(true)
+    expect(inExit(live, [])).toBe(true)
+    expect(inExit(live, [task("Z", PF_EXITING), task("S", PF_FORKNOEXEC)])).toBe(false)
+    expect(inExit(live, [task("S", PF_FORKNOEXEC)])).toBe(false)
+  })
+  linuxTest("a running process is not in exit and a vanished one is", async () => {
+    // Above the largest pid_max, so no process has it.
+    const gone = 2 ** 22 + 1
+    expect(await new LaunchedBrowserProcesses().exiting([process.pid, gone])).toEqual([gone])
   })
   test("the grace is a deadline: a pause past it cannot reach a later settled round", async () => {
     // The first round still runs; the poll pause is longer than the grace, so the settled second
@@ -729,7 +881,7 @@ dlopen("libc.so.6", { pthread_exit: { args: [FFIType.ptr], returns: FFIType.void
   })
   test("the caller's signal ends the orphan wait long before its grace", async () => {
     // A listing that never finishes must not hold a cancelled teardown either.
-    const { tree } = orphanTree([running], never<string>)
+    const { tree } = orphanTree([running], { listing: never<string> })
     const owner = hungOwner(tree)
     const cancel = new AbortController()
     const stopping = stopBrowserResource(new Set([owner]), owner, 50, {
@@ -756,6 +908,7 @@ dlopen("libc.so.6", { pthread_exit: { args: [FFIType.ptr], returns: FFIType.void
       },
       describe: async () => "unsignalable",
       exitWatch: noExitWatch,
+      exiting: async () => [],
     })
     const failure = await stopBrowserResource(new Set([owner]), owner, 50).catch(
       (error: unknown) => error,
