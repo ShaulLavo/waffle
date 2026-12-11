@@ -220,7 +220,8 @@ static void udp_rows(void) {
   if (connect(fd, (struct sockaddr *)&address, sizeof address) != 0) fail("udp connect");
   poll_line("udp-connected", fd);
   if (send(fd, "x", 1, 0) != 1) fail("udp send");
-  struct pollfd entry = {.fd = fd, .events = 0};
+  // Waits on POLLIN, which the error does not set: poll reports ERR whatever was asked for.
+  struct pollfd entry = {.fd = fd, .events = POLLIN};
   if (poll(&entry, 1, ARRIVAL_WAIT_MS) != 1) fail("the udp refusal never arrived");
   poll_line("udp-refused", fd);
   int error = 0;
