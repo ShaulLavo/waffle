@@ -1,4 +1,4 @@
-import { omittedOr } from "../core/omitted.js"
+import { omittedOr } from "../core/control/omitted.js"
 import { objectFreeze } from "../proc/intrinsics/core.js"
 import { MessageChannelConstructor } from "../proc/intrinsics/host.js"
 import { allocateSharedControl } from "../memory/control.js"

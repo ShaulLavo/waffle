@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { omittedOr } from "../core/omitted.js"
+import { omittedOr } from "../core/control/omitted.js"
 import { checkedProcessCwd } from "../proc/types.js"
 import { checkedWorkspaceMetadata } from "../vfs/public/workspace-metadata.js"
 

@@ -1,4 +1,4 @@
-import { omittedOr } from "../../core/omitted.js"
+import { omittedOr } from "../../core/control/omitted.js"
 import { filesystemIdentity } from "./descriptor-transport.js"
 import type { VfsIdentity as FilesystemIdentity } from "../../vfs/runtime-bridge.js"
 import { allocateSharedControl, type SharedControlGrant } from "../../memory/control.js"

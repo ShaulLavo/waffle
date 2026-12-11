@@ -1,4 +1,4 @@
-import { omittedOr } from "../../core/omitted.js"
+import { omittedOr } from "../../core/control/omitted.js"
 import type { ArchiveMetadata } from "../archive/format.js"
 import { WorkspaceBusy } from "../diskfs/workspace-lock.js"
 import { Errno, VfsErrnoError } from "../errno.js"

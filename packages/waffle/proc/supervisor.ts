@@ -1,4 +1,4 @@
-import { omittedOr } from "../core/omitted.js"
+import { omittedOr } from "../core/control/omitted.js"
 import { admitProcessObservation } from "./observation.js"
 import { wakeDirectory, type DirectoryHandle } from "./directory.js"
 import {

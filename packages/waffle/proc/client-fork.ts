@@ -1,4 +1,4 @@
-import { omittedOr } from "../core/omitted.js"
+import { omittedOr } from "../core/control/omitted.js"
 import { initializeCommandExec } from "./command-transfer.js"
 import { refuseUnmappableEndpoint } from "../core/descriptor-adopt.js"
 import {
