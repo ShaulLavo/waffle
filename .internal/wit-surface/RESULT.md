@@ -1,6 +1,6 @@
 # WIT surface experiment
 
-**Decision for [#286](https://github.com/ShaulLavo/waffle/issues/286). Defer the Microsoft host adapter.**
+**Decision for [#286](https://github.com/waffle-computer/kernel/issues/286). Defer the Microsoft host adapter.**
 Stock Rust bindings worked in Waffle's ordinary Preview 1 worker. Microsoft's generated TypeScript
 removed manual Canonical ABI record layout and handle lookup. The pinned browser package needed an
 initialization patch and added about 21 KiB gzip for three imports. Revisit when a smaller
