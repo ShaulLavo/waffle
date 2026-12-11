@@ -101,7 +101,7 @@ async function sendLoop(
     if (lane.detached) return doneReply(ECANCELED)
     if (isOpCancelled(lane, control)) return restartReply(timed)
     if (timed && performance.now() >= deadline) return doneReply(EAGAIN)
-    const pendingErr = ep.takeSoError()
+    const pendingErr = ep.takeSendError()
     if (pendingErr !== 0) return doneReply(pendingErr)
     if (ep.state === SocketState.Connecting) {
       if (nonBlock) return doneReply(EAGAIN)
@@ -110,7 +110,8 @@ async function sendLoop(
       continue
     }
     if (ep.state !== SocketState.Connected) return doneReply(ENOTCONN)
-    if (payload.byteLength === 0) return doneReply(ep.shutWr ? EPIPE : 0, 0)
+    // An empty send still fails once sends are shut, as Linux checks before it looks at the size.
+    if (payload.byteLength === 0) return doneReply(ep.sendsShut() ? EPIPE : 0, 0)
     const res = ep.writeBytes(payload)
     if (res.kind === SocketCallResult.Sent) {
       return doneReply(0, res.count, nonBlock ? NET_SEND_FLAG_NONBLOCK : 0)

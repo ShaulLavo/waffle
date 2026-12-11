@@ -61,3 +61,8 @@ tree.
     namespace mutation, so the driver's host I/O there holds the mutation chain; the benchmark
     includes `O_CREAT` opens. A refused admission after the open created the entry leaves the
     entry in place, and tests cover what the driver does with it.
+  - **Unmount releases the driver inside the mutation queue.** `VfsEngine.unmount` awaits the
+    driver's `release()` while it holds the engine-wide mutation queue, and a host mount's
+    release waits for its running host calls, so one stuck NFS, CIFS or FUSE call would hang
+    every later write and mount in the engine. #1448 detaches the mount inside the queue and
+    releases the driver after it; it lands before a host directory can be mounted.

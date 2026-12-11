@@ -704,14 +704,13 @@ export class Wasi {
     chunks: readonly Uint8Array[],
     result: number,
   ): number {
-    if (
-      result === -EPIPE &&
-      !resource.suppressSigpipe &&
-      (resource.kind === NodeKinds.PIPE || resource.kind === NodeKinds.SOCKET) &&
-      hasNonEmptyChunks(chunks)
-    ) {
-      this.opts.raiseSigpipe?.()
-    }
+    if (result !== -EPIPE || resource.suppressSigpipe) return result
+    // Linux's write on a socket reaches sendmsg, which signals even for no bytes, where
+    // pipe_write returns 0 for none before it looks for a reader.
+    const signals =
+      resource.kind === NodeKinds.SOCKET ||
+      (resource.kind === NodeKinds.PIPE && hasNonEmptyChunks(chunks))
+    if (signals) this.opts.raiseSigpipe?.()
     return result
   }
 

@@ -24,9 +24,9 @@ function scratchBase(): string {
   return base
 }
 
-async function loadPackedRipgrep(archive: string, extractDir: string): Promise<ProgramPackage> {
+function loadPackedRipgrep(archive: string, extractDir: string): ProgramPackage {
   execFileSync("tar", ["-xzf", archive, "-C", extractDir], { stdio: "pipe" })
-  const rg = await readPackedProgram(extractDir, "rg")
+  const rg = readPackedProgram(extractDir, "rg")
   return {
     name: "ripgrep-packed",
     programs: [
@@ -110,7 +110,7 @@ test("packed ripgrep performs relative worker searches with absent and forged PW
       },
     })
     try {
-      const packed = await loadPackedRipgrep(archive, scratch)
+      const packed = loadPackedRipgrep(archive, scratch)
       await withProgramAcceptance({ runtime, workerUrl, packages: [packed] }, verifyPackedRgCases)
     } finally {
       await runtime.dispose()

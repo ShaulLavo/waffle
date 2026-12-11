@@ -106,7 +106,7 @@ export interface MountFlags {
   readonly nodev: boolean
 }
 
-export type MountType = "tmpfs" | "diskfs" | "procfs" | "devfs" | "bind"
+export type MountType = "tmpfs" | "diskfs" | "procfs" | "devfs" | "host" | "bind"
 
 /** The filesystem drivers a mount can name and a driver reports as its `kind`. */
 export const DriverKind = objectFreeze({
@@ -114,6 +114,7 @@ export const DriverKind = objectFreeze({
   DISKFS: "diskfs",
   PROCFS: "procfs",
   DEVFS: "devfs",
+  HOST: "host",
 } as const)
 
 /** Where the root filesystem keeps its data. */
@@ -500,7 +501,7 @@ export interface AppliedMutation {
  * so no driver method may call back into the VFS.
  */
 export interface FilesystemDriver {
-  readonly kind: "tmpfs" | "diskfs" | "procfs" | "devfs"
+  readonly kind: "tmpfs" | "diskfs" | "procfs" | "devfs" | "host"
   readonly volumeId: VolumeId
   readonly devId: bigint
   readonly rootInode: InodeId

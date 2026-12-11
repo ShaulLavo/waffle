@@ -1031,6 +1031,21 @@ test("release workflow qualifies and publishes the same main push commit", () =>
   }
 })
 
+test("release restores the network artifact under the producer's exact key and paths", () => {
+  const producer = artifactSteps.find((step) => step.id === "network-artifact")
+  const restores = Object.values(record(release.jobs)).flatMap((job) => {
+    const steps = record(job).steps
+    if (!Array.isArray(steps)) throw new Error("expected release steps")
+    return steps
+      .map(record)
+      .filter((step) => String(record(step.with ?? {}).path).includes("network.wasm"))
+  })
+  expect(restores).toHaveLength(1)
+  expect(restores[0]?.uses).toBe("actions/cache/restore@v4")
+  expect(record(restores[0]?.with).key).toBe(record(producer?.with).key)
+  expect(record(restores[0]?.with).path).toBe(record(producer?.with).path)
+})
+
 test("release waits for successful CI on its exact main push", () => {
   if (!Array.isArray(qualifyJob.steps)) throw new Error("expected qualification steps")
   const wait = qualifyJob.steps.map(record).find((step) => step.id === "ci")
