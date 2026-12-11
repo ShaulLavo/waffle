@@ -31,10 +31,11 @@ const publish = image.jobs.publish!
 const release = workflow("release.yml").jobs.release!
 
 test("only a dispatch on canonical main can run the image publisher", () => {
+  expect(image.env.IMAGE).toBe("ghcr.io/waffle-computer/waffle-relay")
   expect(Object.keys(image.on)).toEqual(["workflow_dispatch"])
   expect(Object.keys(image.jobs)).toEqual(["publish"])
   expect(publish.if).toBe(
-    "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'ShaulLavo/waffle'",
+    "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'waffle-computer/kernel'",
   )
   expect(publish.permissions).toEqual({
     contents: "read",
@@ -46,10 +47,10 @@ test("only a dispatch on canonical main can run the image publisher", () => {
   expect(guard?.name).toBe("Require the exact canonical ref and repository")
   expect(publish.steps[1]?.with?.ref).toBe("${{ github.sha }}")
   for (const [ref, repository, allowed] of [
-    ["refs/heads/main", "ShaulLavo/waffle", true],
-    ["refs/heads/Main", "ShaulLavo/waffle", false],
+    ["refs/heads/main", "waffle-computer/kernel", true],
+    ["refs/heads/Main", "waffle-computer/kernel", false],
     ["refs/heads/main", "fork/waffle", false],
-    ["refs/heads/main", "shaullavo/waffle", false],
+    ["refs/heads/main", "Waffle-Computer/Kernel", false],
   ] as const) {
     const result = Bun.spawnSync(["bash", "-e", "-c", String(guard?.run)], {
       env: { ...process.env, GITHUB_REF: ref, GITHUB_REPOSITORY: repository },
@@ -224,7 +225,7 @@ test("relay release retries replace incomplete assets and reject a mismatched co
       join(bin, "gh"),
       `#!/bin/sh
 set -eu
-if [ "$*" = "api --paginate --slurp repos/ShaulLavo/waffle/releases/123/assets" ]; then
+if [ "$*" = "api --paginate --slurp repos/waffle-computer/kernel/releases/123/assets" ]; then
   printf '%s' "$REMOTE_ASSETS"
   exit
 fi
@@ -243,7 +244,7 @@ printf '%s\\n' "$*" >> "$GH_WRITES"
           ...process.env,
           PATH: `${bin}:${process.env.PATH}`,
           RUNNER_TEMP: scratch,
-          GITHUB_REPOSITORY: "ShaulLavo/waffle",
+          GITHUB_REPOSITORY: "waffle-computer/kernel",
           RELEASE_ID: "123",
           RELAY_TAG: "@waffle-os/relay@1.2.3",
           GH_WRITES: uploadLog,
@@ -263,9 +264,9 @@ printf '%s\\n' "$*" >> "$GH_WRITES"
     const retry = run([starter, empty, completed])
     expect(retry.exitCode, retry.stderr.toString()).toBe(0)
     expect(readFileSync(uploadLog, "utf8").trim().split("\n")).toEqual([
-      "api --method DELETE repos/ShaulLavo/waffle/releases/assets/20",
-      "api --method DELETE repos/ShaulLavo/waffle/releases/assets/21",
-      `release upload @waffle-os/relay@1.2.3 ${inventory}.sha256 ${archive} ${archive}.sha256 --repo ShaulLavo/waffle`,
+      "api --method DELETE repos/waffle-computer/kernel/releases/assets/20",
+      "api --method DELETE repos/waffle-computer/kernel/releases/assets/21",
+      `release upload @waffle-os/relay@1.2.3 ${inventory}.sha256 ${archive} ${archive}.sha256 --repo waffle-computer/kernel`,
     ])
 
     const mismatch = run([

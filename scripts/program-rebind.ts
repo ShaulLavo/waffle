@@ -64,7 +64,7 @@ import {
   type CorrespondingSourceReceipt,
 } from "../tools/program-source-archive.ts"
 
-const defaultRepository = "ShaulLavo/waffle"
+const defaultRepository = "waffle-computer/kernel"
 const defaultCommandTimeoutMs = 600_000
 const localCommandTimeoutMs = 60_000
 const dependencyFields = ["dependencies", "peerDependencies", "optionalDependencies"] as const

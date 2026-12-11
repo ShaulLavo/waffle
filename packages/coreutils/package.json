@@ -6,7 +6,7 @@
   "license": "MIT AND X11-distribute-modifications-variant",
   "repository": {
     "type": "git",
-    "url": "https://github.com/ShaulLavo/waffle.git",
+    "url": "https://github.com/waffle-computer/kernel.git",
     "directory": "packages/coreutils"
   },
   "files": [

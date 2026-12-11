@@ -415,19 +415,19 @@ test("program release publishes source assets first and resumes safely across re
 
     const ghFixture = `
 gh() {
-  if [ "$1 $2 $3 $4" = 'api --paginate --slurp repos/ShaulLavo/waffle/releases?per_page=100' ]; then
+  if [ "$1 $2 $3 $4" = 'api --paginate --slurp repos/waffle-computer/kernel/releases?per_page=100' ]; then
     printf '%s\\n' '[[{"tag_name":"other-tag","id":6,"draft":false}],[{"tag_name":"programs-v0.0.24","id":24,"draft":false,"body":"<!-- waffle-npm-receipt-sha256=${npm.digest} -->","assets":[{"id":120,"name":"${sourceFile}","state":"uploaded","size":21},{"id":121,"name":"SOURCE-SHA256SUMS","state":"uploaded","size":80},{"id":125,"name":"${npm.receipt}","state":"uploaded","size":20}]}]]'
     return
   fi
-  if [ "$1 $2 $3 $4" = 'api -H Accept: application/octet-stream repos/ShaulLavo/waffle/releases/assets/120' ]; then
+  if [ "$1 $2 $3 $4" = 'api -H Accept: application/octet-stream repos/waffle-computer/kernel/releases/assets/120' ]; then
     cat "${join(assetsDir, sourceFile)}"
     return
   fi
-  if [ "$1 $2 $3 $4" = 'api -H Accept: application/octet-stream repos/ShaulLavo/waffle/releases/assets/121' ]; then
+  if [ "$1 $2 $3 $4" = 'api -H Accept: application/octet-stream repos/waffle-computer/kernel/releases/assets/121' ]; then
     cat "${join(assetsDir, "SOURCE-SHA256SUMS")}"
     return
   fi
-  if [ "$1 $2 $3 $4" = 'api -H Accept: application/octet-stream repos/ShaulLavo/waffle/releases/assets/125' ]; then
+  if [ "$1 $2 $3 $4" = 'api -H Accept: application/octet-stream repos/waffle-computer/kernel/releases/assets/125' ]; then
     cat "${npm.directory}/${npm.receipt}"
     return
   fi
@@ -449,7 +449,7 @@ gh() {
           SOURCE_COMMIT: "b".repeat(40),
           STAGED_NPM_SHA256: npm.digest,
           RELEASE_TAG: "programs-v0.0.24",
-          GITHUB_REPOSITORY: "ShaulLavo/waffle",
+          GITHUB_REPOSITORY: "waffle-computer/kernel",
           GITHUB_OUTPUT: join(cwd, "outputs"),
         },
       },
@@ -478,7 +478,7 @@ gh() {
           SOURCE_COMMIT: "b".repeat(40),
           STAGED_NPM_SHA256: npm.digest,
           RELEASE_TAG: "programs-v0.0.24",
-          GITHUB_REPOSITORY: "ShaulLavo/waffle",
+          GITHUB_REPOSITORY: "waffle-computer/kernel",
           GITHUB_OUTPUT: join(cwd, "outputs-tampered"),
         },
       },
@@ -526,7 +526,7 @@ test("source-first release handles starter cleanup, publishes draft, and keeps s
       SOURCE_COMMIT: "d".repeat(40),
       STAGED_NPM_SHA256: npm.digest,
       RELEASE_TAG: "programs-v0.0.24",
-      GITHUB_REPOSITORY: "ShaulLavo/waffle",
+      GITHUB_REPOSITORY: "waffle-computer/kernel",
       GITHUB_OUTPUT: output,
     }
     const starterReceipt = { id: 125, name: npm.receipt, state: "starter", size: 0 }
@@ -545,7 +545,7 @@ test("source-first release handles starter cleanup, publishes draft, and keeps s
         "-c",
         `gh() {
   printf '%s\\n' "$*" >&2
-  if [ "$1 $2 $3 $4" = 'api --paginate --slurp repos/ShaulLavo/waffle/releases?per_page=100' ]; then
+  if [ "$1 $2 $3 $4" = 'api --paginate --slurp repos/waffle-computer/kernel/releases?per_page=100' ]; then
     printf '%s\\n' "$RELEASES"
   fi
 }\n` + programReleaseStep("Publish corresponding-source assets first"),
@@ -554,13 +554,13 @@ test("source-first release handles starter cleanup, publishes draft, and keeps s
     )
     expect(resume.exitCode, resume.stderr).toBe(0)
     const calls = resume.stderr.split("\n").filter(Boolean)
-    expect(calls).toContain("api --method DELETE repos/ShaulLavo/waffle/releases/assets/120")
+    expect(calls).toContain("api --method DELETE repos/waffle-computer/kernel/releases/assets/120")
     expect(calls).toContain(
       `release upload programs-v0.0.24 .build/program-release/assets/${sourceFile} .build/program-release/assets/SOURCE-SHA256SUMS`,
     )
-    expect(calls).toContain("api --method PATCH repos/ShaulLavo/waffle/releases/24 -F draft=false")
+    expect(calls).toContain("api --method PATCH repos/waffle-computer/kernel/releases/24 -F draft=false")
     expect(readFileSync(output, "utf8")).toContain("release_id=24\n")
-    expect(calls).not.toContain("api --method DELETE repos/ShaulLavo/waffle/releases/assets/125")
+    expect(calls).not.toContain("api --method DELETE repos/waffle-computer/kernel/releases/assets/125")
 
     // Attaching the npm closure receipt removes only the verified starter receipt and keeps source assets intact.
     const sourceSumsSha = execFileSync("sha256sum", [join(assetsDir, "SOURCE-SHA256SUMS")], {
@@ -574,7 +574,7 @@ test("source-first release handles starter cleanup, publishes draft, and keeps s
         "-c",
         `gh() {
   printf '%s\\n' "$*" >&2
-  if [ "$*" = 'api repos/ShaulLavo/waffle/releases/24' ]; then
+  if [ "$*" = 'api repos/waffle-computer/kernel/releases/24' ]; then
     printf '%s\\n' "$CURRENT_RELEASE"
   fi
   if [ "$1 $2" = 'release download' ]; then
@@ -602,9 +602,9 @@ test("source-first release handles starter cleanup, publishes draft, and keeps s
     )
     expect(attach.exitCode, attach.stderr).toBe(0)
     const attachCalls = attach.stderr.split("\n").filter(Boolean)
-    expect(attachCalls).toContain("api --method DELETE repos/ShaulLavo/waffle/releases/assets/125")
+    expect(attachCalls).toContain("api --method DELETE repos/waffle-computer/kernel/releases/assets/125")
     expect(attachCalls).not.toContain(
-      "api --method DELETE repos/ShaulLavo/waffle/releases/assets/200",
+      "api --method DELETE repos/waffle-computer/kernel/releases/assets/200",
     )
     for (const file of [npm.archive, npm.receipt, "SHA256SUMS"])
       expect(attachCalls).toContain(`release upload ${env.RELEASE_TAG} ${npm.directory}/${file}`)

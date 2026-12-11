@@ -55,7 +55,7 @@ const strippedFields = ["devDependencies", "scripts", "workspaces"] as const
 const skippedCopies = new Set(["node_modules", ".build", "target", ".sources"])
 const sourceExtensions = new Set([".ts", ".tsx", ".js", ".mjs", ".cjs", ".mts"])
 const unreachableRegistry = "http://127.0.0.1:9/"
-const defaultRepository = "ShaulLavo/waffle"
+const defaultRepository = "waffle-computer/kernel"
 const defaultCommandTimeoutMs = 600_000
 const localCommandTimeoutMs = 60_000
 

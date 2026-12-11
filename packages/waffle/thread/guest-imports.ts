@@ -25,7 +25,8 @@ import {
   objectKeys,
   wasmModuleImports,
 } from "../proc/intrinsics.ts"
-import { FILESTAT_BYTES, writeFilestat } from "../core/wasi/filestat.ts"
+import { Filestat, writeFilestat } from "../core/wasi/filestat.ts"
+import { Fdstat, Iovec } from "../core/wasi/layout.ts"
 import { EFAULT, EINVAL, EIO } from "../core/control/errno.ts"
 import { guestProcExit, type GuestTerminal } from "./entry.ts"
 import type { ThreadLane } from "./lane.ts"
@@ -84,13 +85,13 @@ class GuestMemory {
   }
   iovecs(pointer: number, count: number): GuestSpan[] {
     const size = count >>> 0
-    this.span(pointer, size * 8)
+    this.span(pointer, size * Iovec.Bytes)
     const view = this.view()
     const spans: GuestSpan[] = []
     for (let i = 0; i < size; i++) {
-      const at = (pointer >>> 0) + i * 8
+      const at = (pointer >>> 0) + i * Iovec.Bytes
       const address = dataViewGetUint32(view, at, true)
-      const length = dataViewGetUint32(view, at + 4, true)
+      const length = dataViewGetUint32(view, at + Iovec.BufLen, true)
       this.span(address, length)
       arrayAppend(spans, { address, length })
     }
@@ -225,31 +226,31 @@ function seek(
   )
 }
 function stat(options: GuestImportOptions, memory: GuestMemory, fd: number, out: number): number {
-  memory.span(out, FILESTAT_BYTES)
+  memory.span(out, Filestat.Bytes)
   const result = options.lane.call({ kind: ThreadOp.Stat, fd: fd >>> 0 })
   options.lane.check()
   if (result.kind === ThreadResultKind.ERROR) return result.errno
   const value = result.value
   if (typeof value !== "object" || value === null || "filetype" in value) return EIO
-  memory.span(out, FILESTAT_BYTES)
+  memory.span(out, Filestat.Bytes)
   if ("stream" in value) writeFilestat(memory, out >>> 0, null, value.stream)
   else writeFilestat(memory, out >>> 0, value, value.inodeType)
   return 0
 }
 function fdstat(options: GuestImportOptions, memory: GuestMemory, fd: number, out: number): number {
-  memory.span(out, 24)
+  memory.span(out, Fdstat.Bytes)
   const result = options.lane.call({ kind: ThreadOp.FdStat, fd: fd >>> 0 })
   options.lane.check()
   if (result.kind === ThreadResultKind.ERROR) return result.errno
   if (typeof result.value !== "object" || result.value === null || !("filetype" in result.value))
     return EIO
-  const target = memory.span(out, 24)
+  const target = memory.span(out, Fdstat.Bytes)
   typedArrayFill(target, 0)
-  target[0] = result.value.filetype
-  target[2] = result.value.flags & 0xff
-  target[3] = result.value.flags >>> 8
-  memory.u64((out >>> 0) + 8, result.value.rightsBase)
-  memory.u64((out >>> 0) + 16, result.value.rightsInheriting)
+  target[Fdstat.Filetype] = result.value.filetype
+  target[Fdstat.Flags] = result.value.flags & 0xff
+  target[Fdstat.Flags + 1] = result.value.flags >>> 8
+  memory.u64((out >>> 0) + Fdstat.RightsBase, result.value.rightsBase)
+  memory.u64((out >>> 0) + Fdstat.RightsInheriting, result.value.rightsInheriting)
   return 0
 }
 function clock(memory: GuestMemory, id: number, pointer: number): number {

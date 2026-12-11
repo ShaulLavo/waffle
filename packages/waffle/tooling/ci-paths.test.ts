@@ -1013,7 +1013,7 @@ test("release workflow qualifies and publishes the same main push commit", () =>
   expect(release.on).toEqual({ push: { branches: ["main"] } })
   expect(release.permissions).toEqual({ contents: "read" })
   expect(qualifyJob.permissions).toEqual({ actions: "read", contents: "read" })
-  expect(qualifyJob.if).toBe("github.repository == 'ShaulLavo/waffle'")
+  expect(qualifyJob.if).toBe("github.repository == 'waffle-computer/kernel'")
   expect(releaseJob.permissions).toEqual({ contents: "write", "id-token": "write" })
   expect(releaseJob.needs).toBe("qualify")
   expect(releaseJob.if).toBe(
@@ -1048,7 +1048,7 @@ test("release waits for successful CI on its exact main push", () => {
     const result = Bun.spawnSync(["bash", "-eo", "pipefail", "-c", command], {
       env: {
         ...process.env,
-        GH_REPO: "ShaulLavo/waffle",
+        GH_REPO: "waffle-computer/kernel",
         GITHUB_SHA: "532667dad7657283f6bf6150b9fbbd707a70944c",
         CI_CONCLUSION: conclusion,
         CI_READY: "",
@@ -1058,7 +1058,9 @@ test("release waits for successful CI on its exact main push", () => {
     expect(result.exitCode, conclusion).toBe(conclusion === "success" ? 0 : 1)
     if (conclusion === "api-error") continue
     expect(result.stdout.toString()).toContain("Waiting for pending CI")
-    expect(result.stdout.toString()).toContain("https://github.com/ShaulLavo/waffle/actions/runs/1")
+    expect(result.stdout.toString()).toContain(
+      "https://github.com/waffle-computer/kernel/actions/runs/1",
+    )
   }
 })
 
