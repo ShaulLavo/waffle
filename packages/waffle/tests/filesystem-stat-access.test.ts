@@ -11,6 +11,8 @@ import {
 import { createNullDevice } from "../core/devices.js";
 import { Wasi } from "../core/wasi.js";
 import { installLibcProfile } from "../core/wasi/libc-profile.js";
+import { filetype } from "../core/wasi/filestat.js";
+import { FT_CHAR } from "../core/wasi/preview1-flags.js";
 import { allocateTtyTable } from "../proc/tty/table.js";
 import { VfsRuntimeClient } from "../vfs/runtime-bridge.js";
 import type { PathStat } from "../vfs/types.js";
@@ -230,10 +232,11 @@ describe.each(["tmpfs", "diskfs"] as const)("st_blocks parity on %s", (backend) 
 });
 
 test("pathStatToFileStat computes blocks 0n for device and fifo", () => {
-  const deviceStat = pathStatToFileStat(syntheticPathStat("device", 4096n));
+  const deviceStat = pathStatToFileStat({ ...syntheticPathStat("device", 4096n), rdev: 0x105n });
   const fifoStat = pathStatToFileStat(syntheticPathStat("fifo", 4096n));
   const fileStat = pathStatToFileStat(syntheticPathStat("file", 4096n));
-  expect(deviceStat).toMatchObject({ kind: "file", charDevice: true, blocks: 0n });
+  expect(deviceStat).toMatchObject({ kind: "file", rdev: 0x105n, blocks: 0n });
+  expect(filetype(deviceStat)).toBe(FT_CHAR);
   expect(fifoStat).toMatchObject({ kind: "fifo", blocks: 0n });
   expect(fileStat).toMatchObject({ kind: "file", blocks: 8n });
 
@@ -250,8 +253,13 @@ test("pathStatToFileStat computes blocks 0n for device and fifo", () => {
     },
   });
   const harness = createExtHarness(wrapped);
-  // A device is a character device, as on Linux.
-  expect(harness.pathExt("devnode").stat).toMatchObject({ filetype: 2, flags: 7, blocks: 0n });
+  // A device is a character device, as on Linux, and carries its number.
+  expect(harness.pathExt("devnode").stat).toMatchObject({
+    filetype: 2,
+    flags: 7 | FILESTAT_EXT_RDEV,
+    blocks: 0n,
+    rdev: 0x105n,
+  });
   // Preview 1 has no FIFO filetype: filetype 0 with FILESTAT_EXT_FIFO (bit 3) set.
   expect(harness.pathExt("fifonode").stat).toMatchObject({ filetype: 0, flags: 15, blocks: 0n });
 });
@@ -274,6 +282,31 @@ test("fd_filestat_ext reports a pipe descriptor as a FIFO, as Linux's fstat does
   expect(harness.fdExt(pipe).stat).toMatchObject({ filetype: 0, flags: 8, mode: 0, blocks: 0n });
   // A stream that is not a pipe, such as the stdout terminal here, is not a FIFO.
   expect(harness.fdExt(1).stat).toMatchObject({ flags: FILESTAT_EXT_RDEV });
+});
+
+test("every devfs device stats as a character device with its own number", () => {
+  const fs = new TestVfs({ ttyTable: allocateTtyTable() });
+  cleanup.push(() => fs.close());
+  const harness = createExtHarness(fs);
+  // devfs serves devices, the stdio and fd links and the pts directory, never a regular file, so
+  // every entry that is neither a link nor a directory is a device. One without a number would
+  // stat as a regular file here instead of quietly losing its type.
+  const entries = fs.readdir(fs.preopen("/dev"));
+  const devices = entries.filter((entry) => entry.kind !== "symlink" && entry.kind !== "directory");
+  expect(devices.length).toBeGreaterThanOrEqual(7);
+  const numbers = new Set<bigint>();
+  for (const { name } of devices) {
+    const stat = harness.pathExt(`dev/${name}`).stat;
+    expect([name, stat?.filetype, (stat?.flags ?? 0) & FILESTAT_EXT_RDEV]).toEqual([
+      name,
+      FT_CHAR,
+      FILESTAT_EXT_RDEV,
+    ]);
+    expect([name, stat!.rdev > 0n]).toEqual([name, true]);
+    numbers.add(stat!.rdev);
+  }
+  // No two devices share a number, so none can be taken for another.
+  expect(numbers.size).toBe(devices.length);
 });
 
 test("the extended filestat reports each character device's Linux number, so stdout is not /dev/null", () => {

@@ -184,7 +184,6 @@ export function pathStatToFileStat(stat: PathStat): FileStat & { readonly dev: n
     gid: stat.gid,
     ...(procSelf ? { procSelf: true as const } : {}),
     ...(ttyDevice ? { ttyDevice } : {}),
-    ...(stat.kind === NodeKinds.DEVICE ? { charDevice: true as const } : {}),
     ...(stat.rdev === undefined ? {} : { rdev: stat.rdev }),
   };
 }

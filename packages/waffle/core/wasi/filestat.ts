@@ -39,7 +39,7 @@ export function filetype(node: FileStat): number {
   if (node.kind === NodeKinds.DIRECTORY) return FT_DIR;
   if (node.kind === NodeKinds.SYMLINK) return FT_SYMLINK;
   if (node.kind === NodeKinds.SOCKET) return FT_SOCKET;
-  if (node.charDevice || node.ttyDevice !== undefined) return FT_CHAR;
+  if (node.rdev !== undefined) return FT_CHAR;
   return FT_FILE;
 }
 

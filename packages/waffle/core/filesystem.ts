@@ -132,11 +132,10 @@ export interface FileStat {
   /** Checked devfs TTY device identity (`ptmx`, `tty`, or generation-bound `pts`). */
   readonly ttyDevice?: TtyDeviceIdentity;
   /**
-   * A character device, such as devfs's `null`, `zero` and `urandom`. Its `kind` stays `"file"`,
-   * since it is read and written as one; only its reported type differs.
+   * A character device's number in musl's `dev_t` layout (`st_rdev`); absent for anything else.
+   * Its presence is what makes the stat a character device, such as devfs's `null`, `zero` and
+   * `urandom` or a TTY: the `kind` stays `"file"`, since a device is read and written as one.
    */
-  readonly charDevice?: true;
-  /** A character device's number in musl's `dev_t` layout (`st_rdev`); absent otherwise. */
   readonly rdev?: bigint;
 }
 export interface RetainIntent {
