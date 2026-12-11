@@ -46,6 +46,7 @@ try {
     "/case.js": await bundle("network-listener-browser.ts"),
     "/network-fs.js": await bundle("../browser/fs-worker.ts"),
     "/network-worker.js": await bundle("network-browser-worker.ts"),
+    "/process-owner-worker.js": await bundle("../browser/process-owner-worker.ts"),
   })
   const engines = process.argv.slice(2)
   for (const engine of networkTargets(engines.length ? engines : ["chromium"])) {

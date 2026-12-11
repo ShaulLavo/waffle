@@ -1,3 +1,4 @@
+import { tmpdir } from "node:os"
 import { fileURLToPath } from "node:url"
 import { navigateTestPage } from "../testing/browser-navigation.js"
 import { browserBundle } from "../testing/browser-runner-lifecycle.js"
@@ -48,7 +49,7 @@ export async function copyDrawNativeRoutes() {
 async function main() {
   const lifecycle = new GpuQualificationLifecycle(120_000)
   try {
-    await lifecycle.init(process.env.TMPDIR ?? "/work/tmp")
+    await lifecycle.init(tmpdir())
     const url = lifecycle.serve(await copyDrawNativeRoutes())
     console.log(JSON.stringify({ phase: "setup", scratch: lifecycle.scratch, url }))
     const browser = await lifecycle.launch("chromium")

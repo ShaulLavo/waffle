@@ -17,6 +17,7 @@ import {
 } from "./fixtures/relay-lane-ops.js"
 import {
   blockedWindow,
+  HANG_CAP_MS,
   readRemoteEventually,
   readText,
   TEST_CAP_MS,
@@ -179,9 +180,6 @@ test(
 // while lane A opens the newer writer, and the test holds that thread until the kernel served the
 // read.
 
-/** How long the page's thread waits for lane B's read to be served before the test fails. */
-const SERVE_CAP_MS = 10_000
-
 /**
  * Post a read of `fd` on lane B and block the page's thread, as if lane A were in a long call, so
  * no pump runs until the kernel served the read: B was answered, or B's transfer found nothing to
@@ -194,7 +192,7 @@ async function readWithoutPump(
 ): Promise<{ readonly reply: Promise<ReadResult> }> {
   const served = Atomics.load(control, RelayControl.SERVED)
   const { reply } = await b.post<ReadResult>(RelayLaneOp.READ, fd, { count: 16 })
-  expect(Atomics.wait(control, RelayControl.SERVED, served, SERVE_CAP_MS)).not.toBe("timed-out")
+  expect(Atomics.wait(control, RelayControl.SERVED, served, HANG_CAP_MS)).not.toBe("timed-out")
   return { reply }
 }
 

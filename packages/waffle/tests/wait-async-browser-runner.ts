@@ -1,10 +1,11 @@
+import { tmpdir } from "node:os"
 import { resolve } from "node:path"
 import { engines, runIsolatedPages } from "./isolated-page-runner.js"
 
 // Timed Atomics.waitAsync under racing notifies in Chromium, Firefox and WebKit.
 await runIsolatedPages({
   label: "wait-async-browser",
-  scratchRoot: resolve(process.env.STORAGE_SCRATCH_ROOT ?? "/work/tmp"),
+  scratchRoot: resolve(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir()),
   scratchPrefix: "wwait-",
   port: 0,
   sources: {

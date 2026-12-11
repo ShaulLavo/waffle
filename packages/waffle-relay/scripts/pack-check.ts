@@ -8,7 +8,7 @@ import manifest from "../package.json" with { type: "json" }
 
 const root = resolve(import.meta.dir, "..")
 const temporary =
-  process.env.WAFFLE_RELAY_TMPDIR ?? (existsSync("/work/tmp") ? "/work/tmp" : tmpdir())
+  process.env.WAFFLE_RELAY_TMPDIR ?? tmpdir()
 const scratch = mkdtempSync(join(temporary, "waffle-relay-pack-"))
 try {
   const retained = process.argv[2]

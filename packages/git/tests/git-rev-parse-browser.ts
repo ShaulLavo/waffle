@@ -1,3 +1,4 @@
+import { tmpdir } from "node:os"
 import assert from "node:assert/strict"
 import { createHash } from "node:crypto"
 import { mkdtemp, rm, writeFile } from "node:fs/promises"
@@ -8,7 +9,7 @@ import { BUN_WASM_ASSET } from "../node_modules/bun-wasm/src/guest-asset.generat
 
 const root = resolve(import.meta.dirname, "..")
 const scratch = await mkdtemp(
-  join(process.env.GIT_SCRATCH ?? "/work/tmp", "waffle-rev-parse-browser-"),
+  join(process.env.GIT_SCRATCH ?? tmpdir(), "waffle-rev-parse-browser-"),
 )
 let server: ReturnType<typeof Bun.serve> | undefined
 let browser: Browser | undefined

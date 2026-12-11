@@ -1,3 +1,4 @@
+import { tmpdir } from "node:os"
 import { resolve } from "node:path"
 import type { Page } from "playwright"
 import { navigateTestPage } from "../testing/browser-navigation.js"
@@ -115,7 +116,7 @@ function watchCrash(page: Page): void {
 
 await runIsolatedPages({
   label: "stop-order-browser",
-  scratchRoot: resolve(process.env.STORAGE_SCRATCH_ROOT ?? "/work/tmp"),
+  scratchRoot: resolve(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir()),
   scratchPrefix: "wstop-order-",
   port: 0,
   sources: {
