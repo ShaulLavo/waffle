@@ -9,12 +9,12 @@ import {
   ExecutableNotFound,
   ExecutableNotRunnable,
   ExecutableFormatError,
-  ProcessSupervisor,
   Signal,
   waitStatus,
   type ProcessContext,
   type SpawnRequest,
 } from "../proc"
+import { ownedSupervisor } from "./support/owned-supervisor.ts"
 
 const filesystems: TestVfs[] = []
 afterEach(() => {
@@ -51,7 +51,7 @@ test("final symlink traversal respects the filesystem 40-link limit", async () =
         `/bin/link-${index}`,
         index === 40 ? "test-guest" : `link-${index + 1}`,
       )
-    const pid = state.supervisor.reserveSpawn(state.root, request("/bin/link-0"))
+    const pid = await state.spawn(request("/bin/link-0"))
     await state.supervisor.start(pid)
     expect(await state.supervisor.waitForExit(state.root, pid)).toMatchObject({
       kind: "start-failed",
@@ -60,7 +60,7 @@ test("final symlink traversal respects the filesystem 40-link limit", async () =
     })
     expect(state.loads).toBe(0)
   } finally {
-    state.supervisor.dispose()
+    state.dispose()
   }
 })
 
@@ -77,7 +77,7 @@ test("symlink scripts resolve relative shebang interpreters against process cwd"
       await state.registry.resolve("/links/script", "/bin", undefined, ["/links/script", "arg"]),
     ).toMatchObject({ adapter: "test", argv: ["./test-guest", "/links/script", "arg"] })
   } finally {
-    state.supervisor.dispose()
+    state.dispose()
   }
 })
 
@@ -99,7 +99,7 @@ test("registered final link target can traverse a directory symlink", async () =
     state.register("/bin/test-guest", { module, adapter: "replacement" })
     expect(await state.registry.resolve("/bin/indirect")).toMatchObject({ adapter: "replacement" })
   } finally {
-    state.supervisor.dispose()
+    state.dispose()
   }
 })
 
@@ -118,7 +118,7 @@ test("link registration cannot override target ownership and replacement is live
     state.fs.mkdirp("/bin/test-guest")
     await expect(state.registry.resolve("/bin/link")).rejects.toMatchObject({ code: "EACCES" })
   } finally {
-    state.supervisor.dispose()
+    state.dispose()
   }
 })
 
@@ -137,7 +137,7 @@ test("multi-hop relative and absolute links retain caller argv and reject target
       code: "ENOENT",
     })
   } finally {
-    state.supervisor.dispose()
+    state.dispose()
   }
 })
 
@@ -165,7 +165,7 @@ function fixture() {
     },
     interruptible: true,
   })
-  const supervisor = new ProcessSupervisor({
+  const owned = ownedSupervisor({
     registry,
     startFailed(_pid, error) {
       failures.push(error)
@@ -176,14 +176,12 @@ function fixture() {
       return { terminate() {} }
     },
   })
-  const root = supervisor.createRoot()
   return {
+    ...owned,
     fs,
     registry,
     register: reg.register,
     unregister: reg.unregister,
-    supervisor,
-    root,
     lookups,
     contexts,
     failures,
@@ -205,8 +203,9 @@ for (const [executable, cwd] of [
     const state = fixture()
     try {
       const spec = request(executable, cwd)
-      const pid = state.supervisor.reserveSpawn(state.root, spec)
+      const spawned = state.spawn(spec)
       spec.cwd = "/changed-after-spawn"
+      const pid = await spawned
       await state.supervisor.start(pid)
       expect(await state.supervisor.waitForExit(state.root, pid)).toEqual({
         kind: "exited",
@@ -220,7 +219,7 @@ for (const [executable, cwd] of [
       expect(state.contexts[0]?.interruptible).toBe(true)
       expect(state.loads).toBe(1)
     } finally {
-      state.supervisor.dispose()
+      state.dispose()
     }
   })
 }
@@ -231,14 +230,10 @@ test("spawn follows a symlink to the canonical registered executable", async () 
     const link = state.fs.resolveAbsolute("/bin/test-link")
     if (typeof link === "number") throw new Error("missing symlink path")
     expect(state.fs.symlink(link, "test-guest")).toBe(0)
-    const descriptors = state.supervisor.get(state.root)?.image.descriptors
-    if (!descriptors) throw new Error("missing root descriptors")
-    const parent = descriptors.open({ kind: "directory", handle: 1 }, 0n, 0n)
-    const pid = state.supervisor.reserveSpawn(state.root, {
+    const pid = await state.spawn({
       ...request("./test-link", "/bin"),
       argv: ["./test-link", "argument"],
       env: { MARKER: "preserved" },
-      fds: [{ parent, child: 9 }],
     })
     await state.supervisor.start(pid)
     expect(await state.supervisor.waitForExit(state.root, pid)).toMatchObject({
@@ -254,12 +249,13 @@ test("spawn follows a symlink to the canonical registered executable", async () 
         argv: ["./test-link", "argument"],
         env: { MARKER: "preserved" },
         cwd: "/bin",
-        fds: [{ parent, child: 9 }],
+        // The broker reserves without bindings; admission installs them in the child's table.
+        fds: [],
       },
     })
     expect(state.loads).toBe(1)
   } finally {
-    state.supervisor.dispose()
+    state.dispose()
   }
 })
 
@@ -278,7 +274,7 @@ test("spawn retains dangling and looping symlink errors", async () => {
       ["/bin/loop-a", "ELOOP", 40],
       ["/bin/dangling", "ENOENT", 2],
     ] as const) {
-      const pid = state.supervisor.reserveSpawn(state.root, request(executable))
+      const pid = await state.spawn(request(executable))
       await state.supervisor.start(pid)
       expect(await state.supervisor.waitForExit(state.root, pid)).toMatchObject({
         kind: "start-failed",
@@ -288,7 +284,7 @@ test("spawn retains dangling and looping symlink errors", async () => {
     }
     expect(state.loads).toBe(0)
   } finally {
-    state.supervisor.dispose()
+    state.dispose()
   }
 })
 
@@ -306,7 +302,7 @@ for (const [stateChange, code, error, status, failureType] of [
       if (stateChange === "deleted" || stateChange === "directory") state.fs.remove(executable)
       if (stateChange === "directory") state.fs.mkdirp(executable)
       if (stateChange === "unregistered") state.unregister(executable)
-      const pid = state.supervisor.reserveSpawn(state.root, request(executable))
+      const pid = await state.spawn(request(executable))
       await state.supervisor.start(pid)
       const result = await state.supervisor.waitForExit(state.root, pid)
       expect(result).toEqual({
@@ -322,7 +318,7 @@ for (const [stateChange, code, error, status, failureType] of [
       expect(state.contexts).toEqual([])
       expect(state.loads).toBe(0)
     } finally {
-      state.supervisor.dispose()
+      state.dispose()
     }
   })
 }
@@ -330,21 +326,21 @@ for (const [stateChange, code, error, status, failureType] of [
 test("cached modules still require a live file for every spawn", async () => {
   const state = fixture()
   try {
-    const first = state.supervisor.reserveSpawn(state.root, request("/bin/test-guest"))
+    const first = await state.spawn(request("/bin/test-guest"))
     await state.supervisor.start(first)
     expect(waitStatus(await state.supervisor.waitForExit(state.root, first))).toBe(23)
     state.fs.remove("/bin/test-guest")
-    const second = state.supervisor.reserveSpawn(state.root, request("/bin/test-guest"))
+    const second = await state.spawn(request("/bin/test-guest"))
     await state.supervisor.start(second)
     expect(waitStatus(await state.supervisor.waitForExit(state.root, second))).toBe(127)
     state.fs.mkdirp("/bin/test-guest")
-    const third = state.supervisor.reserveSpawn(state.root, request("/bin/test-guest"))
+    const third = await state.spawn(request("/bin/test-guest"))
     await state.supervisor.start(third)
     expect(waitStatus(await state.supervisor.waitForExit(state.root, third))).toBe(126)
     expect(state.loads).toBe(1)
     expect(state.contexts).toHaveLength(1)
   } finally {
-    state.supervisor.dispose()
+    state.dispose()
   }
 })
 
@@ -358,7 +354,7 @@ test("shebang execution substitutes the registered interpreter and preserves scr
     })
     state.fs.writeFile("/bin/script", "#! /bin/interpreter -x y\nignored body", 0o755)
     await expect(state.registry.check("./script", "/bin")).resolves.toBeUndefined()
-    const pid = state.supervisor.reserveSpawn(state.root, {
+    const pid = await state.spawn({
       ...request("./script", "/bin"),
       argv: ["./script", "first", "second"],
     })
@@ -377,7 +373,7 @@ test("shebang execution substitutes the registered interpreter and preserves scr
       },
     })
   } finally {
-    state.supervisor.dispose()
+    state.dispose()
   }
 })
 
@@ -388,7 +384,7 @@ for (const suffix of ["   ", "\t\t", " \t \t"])
       state.fs.writeFile("/usr/bin/env", new Uint8Array(), 0o755)
       state.register("/usr/bin/env", { adapter: "env-fixture", module })
       state.fs.writeFile("/bin/script", `#!/usr/bin/env node${suffix}\n`, 0o755)
-      const pid = state.supervisor.reserveSpawn(state.root, {
+      const pid = await state.spawn({
         ...request("/bin/script"),
         argv: ["/bin/script", "argument"],
       })
@@ -404,7 +400,7 @@ for (const suffix of ["   ", "\t\t", " \t \t"])
         "argument",
       ])
     } finally {
-      state.supervisor.dispose()
+      state.dispose()
     }
   })
 
@@ -414,7 +410,7 @@ test("shebang lines with only trailing blanks have no optional argument", async 
     state.fs.writeFile("/bin/interpreter", new Uint8Array(), 0o755)
     state.register("/bin/interpreter", { adapter: "interpreter", module })
     state.fs.writeFile("/bin/script", "#!/bin/interpreter \t \t\n", 0o755)
-    const pid = state.supervisor.reserveSpawn(state.root, request("/bin/script"))
+    const pid = await state.spawn(request("/bin/script"))
     await state.supervisor.start(pid)
     expect(await state.supervisor.waitForExit(state.root, pid)).toMatchObject({
       kind: "exited",
@@ -422,7 +418,7 @@ test("shebang lines with only trailing blanks have no optional argument", async 
     })
     expect(state.contexts[0]?.request.argv).toEqual(["/bin/interpreter", "/bin/script"])
   } finally {
-    state.supervisor.dispose()
+    state.dispose()
   }
 })
 
@@ -436,7 +432,7 @@ test("shebang execution follows a package-bin symlink while retaining its caller
     const link = state.fs.resolveAbsolute("/project/node_modules/.bin/vite")
     if (typeof link === "number") throw new Error("missing symlink path")
     expect(state.fs.symlink(link, "../../vite.js")).toBe(0)
-    const pid = state.supervisor.reserveSpawn(state.root, {
+    const pid = await state.spawn({
       ...request("./node_modules/.bin/vite", "/project"),
       argv: ["./node_modules/.bin/vite", "--version"],
     })
@@ -451,7 +447,7 @@ test("shebang execution follows a package-bin symlink while retaining its caller
       "--version",
     ])
   } finally {
-    state.supervisor.dispose()
+    state.dispose()
   }
 })
 
@@ -460,7 +456,7 @@ test("missing shebang interpreters fail access and spawn with ENOENT", async () 
   try {
     state.fs.writeFile("/bin/script", "#!/bin/missing\n", 0o755)
     await expect(state.registry.check("/bin/script")).rejects.toMatchObject({ code: "ENOENT" })
-    const pid = state.supervisor.reserveSpawn(state.root, request("/bin/script"))
+    const pid = await state.spawn(request("/bin/script"))
     await state.supervisor.start(pid)
     expect(await state.supervisor.waitForExit(state.root, pid)).toMatchObject({
       kind: "start-failed",
@@ -468,7 +464,7 @@ test("missing shebang interpreters fail access and spawn with ENOENT", async () 
       code: 2,
     })
   } finally {
-    state.supervisor.dispose()
+    state.dispose()
   }
 })
 
@@ -478,7 +474,7 @@ test("shebang recursion is bounded and cycles report ELOOP", async () => {
     state.fs.writeFile("/bin/a", "#!/bin/b\n", 0o755)
     state.fs.writeFile("/bin/b", "#!/bin/a\n", 0o755)
     await expect(state.registry.check("/bin/a")).rejects.toMatchObject({ code: "ELOOP" })
-    const pid = state.supervisor.reserveSpawn(state.root, request("/bin/a"))
+    const pid = await state.spawn(request("/bin/a"))
     await state.supervisor.start(pid)
     expect(await state.supervisor.waitForExit(state.root, pid)).toMatchObject({
       kind: "start-failed",
@@ -486,7 +482,7 @@ test("shebang recursion is bounded and cycles report ELOOP", async () => {
       code: 40,
     })
   } finally {
-    state.supervisor.dispose()
+    state.dispose()
   }
 })
 
@@ -494,7 +490,7 @@ test("registered executables keep priority over file contents", async () => {
   const state = fixture()
   try {
     state.fs.writeFile("/bin/test-guest", "#!/bin/missing\n", 0o755)
-    const pid = state.supervisor.reserveSpawn(state.root, request("/bin/test-guest"))
+    const pid = await state.spawn(request("/bin/test-guest"))
     await state.supervisor.start(pid)
     expect(await state.supervisor.waitForExit(state.root, pid)).toMatchObject({
       kind: "exited",
@@ -502,7 +498,7 @@ test("registered executables keep priority over file contents", async () => {
     })
     expect(state.contexts[0]?.request.argv).toEqual(["/bin/test-guest"])
   } finally {
-    state.supervisor.dispose()
+    state.dispose()
   }
 })
 
@@ -510,7 +506,7 @@ test("malformed shebangs retain ENOEXEC instead of guessing a shell", async () =
   const state = fixture()
   try {
     state.fs.writeFile("/bin/malformed", "#!\nplain text", 0o755)
-    const pid = state.supervisor.reserveSpawn(state.root, request("/bin/malformed"))
+    const pid = await state.spawn(request("/bin/malformed"))
     await state.supervisor.start(pid)
     expect(await state.supervisor.waitForExit(state.root, pid)).toMatchObject({
       kind: "start-failed",
@@ -518,7 +514,7 @@ test("malformed shebangs retain ENOEXEC instead of guessing a shell", async () =
       code: 8,
     })
   } finally {
-    state.supervisor.dispose()
+    state.dispose()
   }
 })
 
@@ -571,13 +567,13 @@ test("asynchronous filesystem admission retains the exact leased file revision",
   })
 })
 
-test("cancellation during filesystem admission releases descriptors and never launches", async () => {
+// process-worker-ownership.test.ts checks that this kill releases the child's installed bindings.
+test("cancellation during filesystem admission never launches", async () => {
   let release!: (file: { kind: "file"; executable: true }) => void
   const lookup = new Promise<{ kind: "file"; executable: true }>((resolve) => {
     release = resolve
   })
   const reg = createMockVfsExecutableRegistry({ lookup: () => lookup })
-  const registry = reg.registry
   let loads = 0
   reg.register("/bin/test-guest", {
     module: () => {
@@ -586,43 +582,30 @@ test("cancellation during filesystem admission releases descriptors and never la
     },
     adapter: "test",
   })
-  let closed = 0,
-    launched = 0
-  const supervisor = new ProcessSupervisor({
-    registry,
+  let launched = 0
+  const { supervisor, root, spawn, dispose } = ownedSupervisor({
+    registry: reg.registry,
     launch() {
       launched++
       return { terminate() {} }
     },
   })
   try {
-    const root = supervisor.createRoot()
-    const fd = supervisor
-      .get(root)!
-      .image.descriptors.open({ kind: "directory", handle: 1 }, 0n, 0n, () => {
-        closed++
-      })
-    const pid = supervisor.reserveSpawn(root, {
-      ...request("/bin/test-guest"),
-      fds: [{ parent: fd, child: 4 }],
-    })
-    supervisor.get(root)!.image.descriptors.close(fd)
+    const pid = await spawn(request("/bin/test-guest"))
     const starting = supervisor.start(pid)
     supervisor.kill(pid, Signal.SIGKILL)
     expect(await supervisor.waitForExit(root, pid)).toEqual({
       kind: "signaled",
-      code: 9,
-      status: 137,
+      code: Signal.SIGKILL,
+      status: 128 + Signal.SIGKILL,
     })
-    expect(closed).toBe(1)
     release({ kind: "file", executable: true })
     await starting
     expect(launched).toBe(0)
     expect(loads).toBe(0)
-    expect(closed).toBe(1)
   } finally {
     release({ kind: "file", executable: true })
-    supervisor.dispose()
+    dispose()
   }
 })
 
@@ -649,7 +632,7 @@ test("executable checks share live admission rules without loading modules", asy
     await expect(state.registry.check("/bin/test-guest")).rejects.toMatchObject({ code: "ENOENT" })
     expect(state.loads).toBe(0)
   } finally {
-    state.supervisor.dispose()
+    state.dispose()
   }
 })
 
@@ -675,7 +658,7 @@ test("canceling a process does not cancel compilation shared with another proces
       return compilation
     },
   })
-  const supervisor = new ProcessSupervisor({
+  const { supervisor, root, spawn, dispose } = ownedSupervisor({
     registry,
     launch(context) {
       launches++
@@ -684,14 +667,14 @@ test("canceling a process does not cancel compilation shared with another proces
     },
   })
   try {
-    const root = supervisor.createRoot()
-    const first = supervisor.reserveSpawn(root, request("/bin/test-guest"))
-    const second = supervisor.reserveSpawn(root, request("/bin/test-guest"))
+    // The page starts each child as soon as it admits it.
+    const first = await spawn(request("/bin/test-guest"))
     const startingFirst = supervisor.start(first)
     await loading
+    const second = await spawn(request("/bin/test-guest"))
     const startingSecond = supervisor.start(second)
     supervisor.kill(first, Signal.SIGKILL)
-    expect(waitStatus(await supervisor.waitForExit(root, first))).toBe(137)
+    expect(waitStatus(await supervisor.waitForExit(root, first))).toBe(128 + Signal.SIGKILL)
     compile(module)
     await Promise.all([startingFirst, startingSecond])
     expect(waitStatus(await supervisor.waitForExit(root, second))).toBe(23)
@@ -699,7 +682,7 @@ test("canceling a process does not cancel compilation shared with another proces
     expect(launches).toBe(1)
   } finally {
     compile(module)
-    supervisor.dispose()
+    dispose()
   }
 })
 
@@ -714,6 +697,6 @@ test("absolute executable checks clamp parent-of-root without weakening WASI cap
     expect(state.loads).toBe(0)
     expect(state.contexts).toHaveLength(0)
   } finally {
-    state.supervisor.dispose()
+    state.dispose()
   }
 })
