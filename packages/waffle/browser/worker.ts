@@ -105,7 +105,7 @@ import {
   revokeVfsIdentity as revokeFilesystem,
 } from "../vfs/runtime-bridge.js"
 import { type Wasi, WasiExit, type Stream } from "../core/index.js"
-import { installRuntimeTerminals, type TerminalOutputWriter } from "./terminal-output.js"
+import type { TerminalOutputWriter } from "./terminal-output.js"
 import {
   closeDiscardedStdio,
   disposeProcessDescriptors,
@@ -1265,9 +1265,6 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       wasi.descriptors,
       relayedPipeWait(runtimeState, allocateShared, checkIoActive, workerInterrupted),
     )
-    // An image of a threaded process reaches the root's page destinations another image bound
-    // through its own terminal output.
-    if (req.sharedMemory) installRuntimeTerminals(wasi.descriptors, hostOutput, checkIoActive)
     kernelSockets = await prepareKernelSockets({
       socketLane: req.socketLane,
       netImports,
@@ -1298,8 +1295,9 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
         { createFilesystemDescriptorCodec },
         { WorkerPipeHost },
         { ProcessABI, ProcessSignalExit },
-        { createRuntimeTerminalCodec },
+        { createRuntimeTerminalCodec, installRuntimeTerminals },
       ] = await processModules!.host
+      if (req.sharedMemory) installRuntimeTerminals(wasi.descriptors, hostOutput, checkIoActive)
       startStep(memorySampler, "modules-loaded")
       processSignalExit = ProcessSignalExit
       const clientOptions = processBindingOptions(

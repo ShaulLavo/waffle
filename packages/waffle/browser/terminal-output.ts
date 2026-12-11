@@ -4,16 +4,14 @@ import { allocateSharedControl } from "../memory/control.js"
 // reports the exact prefix it accepted, and each root holds at most one budget of bytes. Every
 // record carries the next value of one word all of the root's images map, so the page delivers
 // a write that happened before another one first, whichever buffers they went to.
-import { markUnmappableEndpoint } from "../core/descriptor-adopt.js"
 import {
   DeviceEndpoint,
   deviceEndpoint,
-  type DescriptorTable,
   type Readiness,
   type Stream,
 } from "../core/descriptors.js"
 import { NodeKinds } from "../core/node-kinds.js"
-import { deviceUnitOf, runtimeTerminalOf, runtimeTerminalUnit } from "../core/slot-kind.js"
+import { runtimeTerminalUnit } from "../core/slot-kind.js"
 import {
   atomicsAdd,
   atomicsCompareExchange,
@@ -660,25 +658,4 @@ export function hostTerminalStream(
     },
     ...(output?.notification ? { notification: output.notification } : {}),
   }
-}
-
-/**
- * Install the host-stream materializer of a lane in its own realm (a thread's Worker): a runtime
- * terminal another lane of the process installed is the same page destination here, written
- * through this lane's own `output`, which the page delivers to the root's destination as it does
- * the installing lane's. Exec and spawn cannot carry it from here. A host stream with no
- * destination (an embedder's `WorkerExecutor.stdio`, or `Wasi`'s callback terminal) is a callback
- * in the realm that made it: it stays unmappable, and every transfer fails `ENOTSUP`.
- */
-export function installRuntimeTerminals(
-  table: DescriptorTable,
-  output: RuntimeTerminalOutput | undefined,
-  checkActive?: () => void,
-): void {
-  table.setDeviceMaterializer(DeviceEndpoint.HOST_STREAM, (slot) => {
-    const terminal = runtimeTerminalOf(deviceUnitOf(slot.endpointId))
-    if (!terminal) return undefined
-    const kind = terminal.pipe ? NodeKinds.PIPE : NodeKinds.TERMINAL
-    return markUnmappableEndpoint(hostTerminalStream(terminal.target, output, checkActive, kind))
-  })
 }
