@@ -1923,7 +1923,16 @@ const lifecycleSuites: Readonly<Record<string, readonly string[]>> = {
   ".": ["test:browser", "programs:browser"],
   "packages/waffle": ["test:browser"],
 }
-const LIFECYCLE_MODULE = "packages/waffle/testing/browser-runner-lifecycle.ts"
+/**
+ * Directly launched runners that take their scratch from a variable of their own. Every other
+ * runner needs STORAGE_SCRATCH_ROOT. An import closure cannot decide this: shared helpers such as
+ * tests/isolated-page-runner.ts import the lifecycle and pass it their own root, so nearly every
+ * runner's closure reaches it.
+ */
+const ownScratchRoots: Readonly<Record<string, string>> = {
+  "packages/waffle/tests/c-threads-runtime-browser-runner.ts": "PROCESS_SCRATCH_ROOT",
+}
+const RUNNER_ENTRY = /(?:-browser-runner|\/family-browser)\.ts$/
 
 /** One `bun` invocation in a step: the directory it runs in and the script or file it starts. */
 interface BunLaunch {
@@ -1954,36 +1963,46 @@ function bunLaunches(step: Readonly<Record<string, unknown>>): BunLaunch[] {
   )
 }
 
-/**
- * Whether a launch starts a BrowserRunnerLifecycle runner. The suites spawn their runners by
- * path, so no import graph reaches the lifecycle from a suite script: those are named in
- * `lifecycleSuites`. A file launched directly counts when its import closure reaches the
- * lifecycle; only browser entry points, which carry `browser` in their names, are traced.
- */
-function startsLifecycle(launch: BunLaunch): boolean {
-  if (launch.file !== undefined && launch.file.includes("browser"))
-    return importClosure([join(launch.cwd, launch.file)]).includes(LIFECYCLE_MODULE)
-  return launch.script !== undefined && (lifecycleSuites[launch.cwd] ?? []).includes(launch.script)
+/** The variable a launch's browser scratch comes from, or undefined when it starts no runner. */
+function scratchVariable(launch: BunLaunch): string | undefined {
+  if (launch.file !== undefined) {
+    const path = join(launch.cwd, launch.file)
+    if (!RUNNER_ENTRY.test(`/${path}`)) return undefined
+    return ownScratchRoots[path] ?? "STORAGE_SCRATCH_ROOT"
+  }
+  const suites = lifecycleSuites[launch.cwd] ?? []
+  return launch.script !== undefined && suites.includes(launch.script)
+    ? "STORAGE_SCRATCH_ROOT"
+    : undefined
+}
+
+/** The scratch variables a step's browser runners read. */
+function scratchVariables(step: Readonly<Record<string, unknown>>): string[] {
+  return bunLaunches(step).flatMap((launch) => scratchVariable(launch) ?? [])
 }
 
 test("browser suite steps keep their scratch under the runner's temp directory", () => {
+  // String-based: the suites spawn their runners by path, so no import graph names them.
   for (const [directory, scripts] of Object.entries(lifecycleSuites)) {
     const manifest = JSON.parse(readFileSync(join(repoRoot, directory, "package.json"), "utf8"))
     for (const script of scripts)
       expect(record(record(manifest).scripts)[script], `${directory} ${script}`).toBeDefined()
   }
-  const launches = (step: Readonly<Record<string, unknown>>) =>
-    bunLaunches(step).some(startsLifecycle)
+  for (const path of Object.keys(ownScratchRoots))
+    expect(existsSync(join(repoRoot, path)), path).toBe(true)
   const steps = Object.values(jobs).flatMap((job) => {
     const jobSteps = record(job).steps
     return Array.isArray(jobSteps) ? jobSteps.map(record) : []
   })
-  const runners = steps.filter(launches)
-  expect(runners.length).toBeGreaterThanOrEqual(3)
-  for (const step of runners)
-    expect(record(step.env).STORAGE_SCRATCH_ROOT, String(step.name)).toBe("${{ runner.temp }}")
-  const starts = (run: string, workingDirectory?: string) =>
-    launches({ run, "working-directory": workingDirectory })
+  const storage = steps.filter((step) => scratchVariables(step).includes("STORAGE_SCRATCH_ROOT"))
+  expect(storage.length).toBeGreaterThanOrEqual(3)
+  for (const step of steps)
+    for (const variable of scratchVariables(step))
+      expect(record(step.env)[variable], `${String(step.name)} ${variable}`).toBe(
+        "${{ runner.temp }}",
+      )
+  const reads = (run: string, workingDirectory?: string) =>
+    scratchVariables({ run, "working-directory": workingDirectory })
   for (const run of [
     "bun run test:browser 2>&1 | tee protocol.log",
     "bun run --cwd packages/waffle test:browser",
@@ -1992,16 +2011,20 @@ test("browser suite steps keep their scratch under the runner's temp directory",
     "bun run programs:browser",
     "bun tools/family-browser.ts",
     "bun packages/waffle/tests/notification-fairness-browser-runner.ts chromium",
-    // Reaches the lifecycle through its GPU qualification helper.
     "bun packages/waffle/tests/gpu-async-browser-runner.ts chromium",
   ])
-    expect(starts(run), run).toBe(true)
-  expect(starts("bun run test:browser", "packages/waffle")).toBe(true)
-  expect(starts("bun tests/notification-race-browser-runner.ts", "packages/waffle")).toBe(true)
-  // Python's browser gates run their own Playwright pages; the C threads runner takes its own root.
-  expect(starts("bun run --cwd packages/python test:browser -- chromium")).toBe(false)
-  expect(starts("bun run test:browser -- chromium", "packages/python")).toBe(false)
-  expect(starts("bun packages/waffle/tests/c-threads-runtime-browser-runner.ts")).toBe(false)
+    expect(reads(run), run).toEqual(["STORAGE_SCRATCH_ROOT"])
+  expect(reads("bun run test:browser", "packages/waffle")).toEqual(["STORAGE_SCRATCH_ROOT"])
+  expect(reads("bun tests/tty-browser-runner.ts", "packages/waffle")).toEqual([
+    "STORAGE_SCRATCH_ROOT",
+  ])
+  expect(reads("bun packages/waffle/tests/c-threads-runtime-browser-runner.ts")).toEqual([
+    "PROCESS_SCRATCH_ROOT",
+  ])
+  // Python's browser gates run their own Playwright pages.
+  expect(reads("bun run --cwd packages/python test:browser -- chromium")).toEqual([])
+  expect(reads("bun run test:browser -- chromium", "packages/python")).toEqual([])
+  expect(reads("bun install --frozen-lockfile && bun test tests/vfs.test.ts")).toEqual([])
 })
 
 test("family acceptance runs in Chromium once every base family is built", () => {
