@@ -148,10 +148,10 @@ export class ThreadImageWorkers {
     const tid = request.threadEntry?.tid
     if (tid === undefined) return
     this.tids.set(worker, tid)
+    this.#postedAt.set(worker, performance.now())
     const claim = request.filesystem?.bootstrapClaim
     if (claim) this.claims.set(tid, claim)
     this.onThreadBootstrap?.(tid)
-    this.#postedAt.set(worker, performance.now())
   }
 
   #received(worker: Worker, data: unknown): void {
