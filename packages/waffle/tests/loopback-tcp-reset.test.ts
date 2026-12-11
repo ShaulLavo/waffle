@@ -233,6 +233,17 @@ test("a reset on a TCP connection already shut both ways is ignored", async () =
   })
 })
 
+test("a TCP socket that shut only its own writes still takes the peer's reset", async () => {
+  await withTable((table) => {
+    const { client, peer } = connectedPair(table)
+    expect(send(client).kind).toBe(SocketCallResult.Sent)
+    expect(client.shutdown(NetShutdownHow.WR)).toBe(0)
+    table.onLastRef(peer.id)
+    expect(state(client)).toBe(RESET)
+    expect(drainedRead(client)).toBe(ECONNRESET)
+  })
+})
+
 /**
  * A kernel listener and a connection to it owned through the NetHelper ring, as a Preview 1
  * guest's host connection is, with the listener's accepted end.

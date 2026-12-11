@@ -21,10 +21,10 @@ function scratchBase(): string {
   return base
 }
 
-async function loadPackedFindutils(archive: string, extractDir: string): Promise<ProgramPackage> {
+function loadPackedFindutils(archive: string, extractDir: string): ProgramPackage {
   execFileSync("tar", ["-xzf", archive, "-C", extractDir], { stdio: "pipe" })
-  const find = await readPackedProgram(extractDir, "find")
-  const xargs = await readPackedProgram(extractDir, "xargs")
+  const find = readPackedProgram(extractDir, "find")
+  const xargs = readPackedProgram(extractDir, "xargs")
   return {
     name: "findutils-packed",
     programs: [
@@ -63,7 +63,7 @@ export async function withPackedFindutils(
       },
     })
     try {
-      const packages = [await loadPackedFindutils(archive, scratch)].concat(extra)
+      const packages = [loadPackedFindutils(archive, scratch)].concat(extra)
       await withProgramAcceptance({ runtime, workerUrl, packages }, verify)
     } finally {
       await runtime.dispose()
