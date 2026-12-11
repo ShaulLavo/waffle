@@ -1,3 +1,4 @@
+import { PROCFS_OPTIONS } from "./fixtures/ephemeral-mounts.js"
 import {
   activeScratchBytes,
   closeProcess,
@@ -68,11 +69,6 @@ import {
   loadI64,
   storeI64,
 } from "../vfs/transport/lane-layout.js"
-import { workerClock } from "../vfs/kernel/kernel-clock.js"
-import { kernelProcfsSystem } from "../vfs/worker/kernel-procfs-system.js"
-
-/** `/proc`'s machine-wide files, as the kernel Worker serves them. */
-const PROCFS_OPTIONS = { system: kernelProcfsSystem(workerClock) }
 
 const enc = new TextEncoder()
 const dec = new TextDecoder()

@@ -268,7 +268,9 @@ test("the kernel's /proc lists the machine-wide entries and counts time on the c
   expect(await text("/proc/cpuinfo")).toBe(cpus.map((cpu) => `processor\t: ${cpu}\n\n`).join(""))
   // Boot is the kernel clock's origin, and a process's start comes before the uptime read after it.
   const stat = await text("/proc/stat")
-  expect(stat.match(/^cpu[0-9]+/gm)).toEqual(cpus.map((cpu) => `cpu${cpu}`))
+  expect(Array.from(stat.matchAll(/^cpu[0-9]+/gm), (match) => match[0])).toEqual(
+    cpus.map((cpu) => `cpu${cpu}`),
+  )
   expect(stat).toContain(`\nbtime ${Math.floor(performance.timeOrigin / 1000)}\n`)
   const own = await text("/proc/1/stat")
   const startTicks = Number(own.slice(own.lastIndexOf(") ") + 2).split(" ")[19])
