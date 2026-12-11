@@ -34,7 +34,7 @@ const INVOCATION = /\b(bun|node)((?:[ \t]+[^\s|;&()]+)+)/g
 const MAX_SCRIPT_DEPTH = 8
 
 function isRecord(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === "object" && !Array.isArray(value)
+  return typeof value === "object" && value !== null && !Array.isArray(value)
 }
 function record(value: unknown): Record<string, unknown> {
   if (!isRecord(value)) throw new Error("Expected mapping")
