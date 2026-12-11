@@ -633,6 +633,30 @@ function unwindRowReservation(
   releaseUncommittedProcessRow(reserved.raw, pid)
 }
 
+/** Only leaders own catchable cells. Seal a member's unused range before publication.
+ * An ordinary child of a member inherits from the logical process's leader. */
+function initializeRowSignals(
+  raw: BigInt64Array,
+  pid: number,
+  kind: ProcessKind,
+  handle: DirectoryHandle,
+  parent: DirectoryCaller,
+  init?: SpawnSignalInit,
+): void {
+  if (kind === "thread") return sealDirectorySignals(raw, pid)
+  const source =
+    parent?.processKind === "thread"
+      ? findDirectoryProcess(handle, parent.processIdentity.pid)
+      : parent
+  const state = source?.signals.signalState
+  initializeSpawnSignals(
+    cells(raw, pid, ProcessRow.SIGNAL_STATE, SIGNAL_STATE_WORDS),
+    state ? signalMask(state) : 0n,
+    init,
+    state,
+  )
+}
+
 function reserveDirectoryProcessIntent(
   handle: DirectoryHandle,
   pid: number,
@@ -701,21 +725,7 @@ function reserveDirectoryProcessIntent(
       groupMembership,
     )
     atomicsStore(raw, ProcessRow.OUTCOME, BigInt(pid) << 3n)
-    // Only the leader owns catchable cells. Keep the fixed row's unused range sealed even
-    // during admission, before the first concurrent sender can see this member.
-    if (kind === "thread") sealDirectorySignals(raw, pid)
-    else {
-      const source =
-        liveParent?.processKind === "thread"
-          ? findDirectoryProcess(handle, liveParent.processIdentity.pid)
-          : liveParent
-      initializeSpawnSignals(
-        cells(raw, pid, ProcessRow.SIGNAL_STATE, SIGNAL_STATE_WORDS),
-        source ? signalMask(source.signals.signalState) : 0n,
-        options?.signalInit,
-        source?.signals.signalState,
-      )
-    }
+    initializeRowSignals(raw, pid, kind, handle, liveParent, options?.signalInit)
     // Last fallible step. Nothing after the count increment can throw, so it needs no undo.
     if (existing) joinDirectoryJob(handle.directory, existing, liveParent)
     storeRowContext(raw, pid, options?.contextKey)
