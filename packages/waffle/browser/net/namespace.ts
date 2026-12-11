@@ -292,15 +292,14 @@ export class LoopbackSocket {
   }
   /**
    * Closes this end. `reset` resets the peer in place of ending it, as when the owner holds
-   * received bytes it never read; bytes the module still holds for this end reset it too.
+   * received bytes it never read.
    */
   close(reset = false): void {
     if (this.closed) return
-    const resetting = this.holdsUndelivered() || reset
     this.closed = true
     this.release()
     if (!this.failed) this.guard(() => this.module.call("net_close", this.id), 0)
-    if (resetting && this.peer) this.peer.resetByPeer = true
+    if (reset && this.peer) this.peer.resetByPeer = true
     try {
       this.peer?.drain()
     } finally {
@@ -308,13 +307,7 @@ export class LoopbackSocket {
       this.wakeWriters()
       this.peer?.wakeWriters()
     }
-    this.peer?.closedByPeer(resetting)
-  }
-  /** Bytes the module still holds for this end, consumed here because the end is closing. */
-  private holdsUndelivered(): boolean {
-    if (this.failed) return false
-    const bytes = this.take()
-    return typeof bytes !== "number" && bytes.length > 0
+    this.peer?.closedByPeer(reset)
   }
   private closedByPeer(reset: boolean): void {
     if (this.closed || this.failed) return
