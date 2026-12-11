@@ -339,6 +339,9 @@ test("a reaped zombie's kept name goes with the next exit, so fork and exit cycl
   }
 })
 
+/** When the shell in `ownerForkExit` started, in kernel-clock milliseconds. */
+const SH_STARTED_MS = 4_000
+
 /**
  * A root running `sh` whose subshell forked and exited without exec through the owner's own
  * `FORK_RESERVE` and `FORK_EXIT` turns, with `/proc` read through a source that exposes the
@@ -348,13 +351,14 @@ async function ownerForkExit() {
   const k = await kernel()
   const sh = 40
   const sleep = 41
-  const context = (key: number, argv: readonly string[]) =>
+  const context = (key: number, argv: readonly string[], started?: number) =>
     k.table.createProcess({
       context: key,
       caller: { ...CALLER, contextKey: key },
       image: requestedImage(`/bin/${argv[0]}`, argv),
+      ...(started === undefined ? {} : { started }),
     })
-  context(sh, ["sh"])
+  context(sh, ["sh"], SH_STARTED_MS)
   context(sleep, ["sleep", "30"])
   const env = makeS2a2OwnerEnv({ contextKey: sh })
   // The owner binds a root's row to its image's context at registration.
@@ -384,6 +388,9 @@ async function ownerForkExit() {
   const name = (pid: number) => decoder.decode(source.getProcess(pid)?.comm)
   expect(source.getProcess(fork)?.state).toBe("Z")
   expect(name(fork)).toBe("sh")
+  // Its start time is the shell's too, where Linux shows when it forked: a gap recorded in
+  // `plans/procfs-linux-gaps.md`, pinned here until it is fixed.
+  expect(source.getProcess(fork)?.started).toBe(SH_STARTED_MS)
   /** A context that runs and exits, so `/proc` drops every kept identity no row names. */
   const exitAnother = async (key: number) => {
     context(key, ["true"])

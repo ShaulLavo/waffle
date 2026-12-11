@@ -17,6 +17,9 @@ import { kernelText, mapProcRows, procfsKernelHost } from "./helpers/procfs-kern
 const ROOT = 1
 const CHILD = 11
 const FIRST = 11
+/** The child's process group and session, distinct from each other and from its pid and ppid. */
+const PGRP = 21
+const SESSION = 31
 /** The child's start: 12.345 s after the kernel started, 1234 ticks at Linux's `USER_HZ`. */
 const STARTED_MS = 12_345
 const STARTED_TICKS = 1234
@@ -44,6 +47,7 @@ async function kernel(executable = "/bin/x y)z") {
   })
   const rows = await mapProcRows(call, ROOT)
   const child = rows.add(CHILD, FIRST)
+  rows.setMembership(child, PGRP, SESSION)
   const text = kernelText(call)
   const open = async (path: string) => {
     const file = await engine.openPath(encodeBytePath(path), { access: "read" }, ROOT_CALLER)
@@ -68,7 +72,21 @@ function statFields(line: string): { pid: string; comm: string; rest: string[] }
 }
 
 /** One-based `stat` field numbers from `proc(5)`, offset past pid and comm. */
-const FIELD = { state: 3, ppid: 4, tpgid: 8, priority: 18, nice: 19, threads: 20, starttime: 22 }
+const FIELD = {
+  state: 3,
+  ppid: 4,
+  pgrp: 5,
+  session: 6,
+  ttyNr: 7,
+  tpgid: 8,
+  priority: 18,
+  nice: 19,
+  threads: 20,
+  starttime: 22,
+  rsslim: 25,
+  wchan: 35,
+  exitSignal: 38,
+}
 const at = (rest: readonly string[], field: number) => rest[field - 3]
 
 test("stat has Linux's 52 fields, with the name between parentheses unescaped", async () => {
@@ -82,23 +100,42 @@ test("stat has Linux's 52 fields, with the name between parentheses unescaped", 
   expect(ours.pid).toBe(String(CHILD))
   // Every field after the name is a decimal integer, as in the sample.
   for (const field of ours.rest.slice(1)) expect(field).toMatch(/^-?\d+$/)
-  // The fields Waffle fills the way Linux does for any ordinary task match the sample.
-  for (const field of [FIELD.tpgid, FIELD.priority, FIELD.nice, FIELD.threads])
-    expect(at(ours.rest, field)).toBe(at(sample.rest, field))
-  // The resident-set limit and the exit signal, SIGCHLD, are fields 25 and 38.
-  for (const field of [25, 38]) expect(at(ours.rest, field)).toBe(at(sample.rest, field))
+  // The fields Waffle fills the way Linux does for any ordinary task without a terminal match
+  // the sample: no terminal, normal priority, one thread, no resident-set limit, SIGCHLD.
+  const ordinary = [
+    FIELD.ttyNr,
+    FIELD.tpgid,
+    FIELD.priority,
+    FIELD.nice,
+    FIELD.threads,
+    FIELD.rsslim,
+    FIELD.exitSignal,
+  ]
+  for (const field of ordinary) expect(at(ours.rest, field)).toBe(at(sample.rest, field))
   expect(at(ours.rest, FIELD.state)).toBe("R")
   expect(at(ours.rest, FIELD.ppid)).toBe(String(ROOT))
+  expect(at(ours.rest, FIELD.pgrp)).toBe(String(PGRP))
+  expect(at(ours.rest, FIELD.session)).toBe(String(SESSION))
   expect(at(ours.rest, FIELD.starttime)).toBe(String(STARTED_TICKS))
 })
 
 test("stat reports the owner's state, and a zombie keeps stat, statm and comm", async () => {
   const k = await kernel()
-  const state = async () => at(statFields(await k.text(`/proc/${CHILD}/stat`)).rest, FIELD.state)
+  const fields = async () => statFields(await k.text(`/proc/${CHILD}/stat`)).rest
+  const state = async () => at(await fields(), FIELD.state)
+  // `wchan` is 0 for a running task and 1 for any other, as in the sleeping sample.
+  const wchan = async () => at(await fields(), FIELD.wchan)
+  const sample = statFields(linux.stat).rest
+  expect(await wchan()).toBe("0")
+  k.rows.setRunState(k.child, RunState.SLEEPING)
+  expect(await state()).toBe(at(sample, FIELD.state))
+  expect(await wchan()).toBe(at(sample, FIELD.wchan))
   k.rows.setRunState(k.child, RunState.STOPPED)
   expect(await state()).toBe("T")
+  expect(await wchan()).toBe("1")
   k.rows.exit(k.child)
   expect(await state()).toBe("Z")
+  expect(await wchan()).toBe("1")
   expect(await k.text(`/proc/${CHILD}/statm`)).toBe("0 0 0 0 0 0 0\n")
   expect(await k.text(`/proc/${CHILD}/comm`)).toBe(linux.comm)
   // A zombie still starts when it started.
@@ -134,8 +171,19 @@ test("a process starts once: a fork child and a spawned task take the clock, an 
   const parent = table.createProcess({ context: 1, task: { taskPid: 1 } })
   expect(parent.started).toBe(100)
   now = 200
-  const forked = await table.forkProcess(1, 2, 2)
-  expect(forked.started).toBe(200)
+  // `fork()`'s own path: the child gets a context of its own, stamped now.
+  const fork = table.enterForkChild(1, parent.incarnation, 2, 2, 0)
+  expect(table.getProcess(fork.childContext)?.started).toBe(200)
+  now = 250
+  // The fork child execs: the successor is the same process, so it keeps the fork's reading.
+  await table.stageContext({
+    parentContextKey: fork.childContextKey,
+    childContext: 5,
+    sameTask: true,
+    includeCwd: false,
+    port: 0,
+  })
+  expect(table.getProcess(5)?.started).toBe(200)
   now = 300
   // Without a task, the staged record is the source's exec successor: the same process.
   table.spawnProcess(1, 3, [], 1)

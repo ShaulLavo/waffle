@@ -290,9 +290,11 @@ Linux's does once the image is gone.
 between parentheses unescaped, so a reader splits the line after the last `)`, as procps does.
 Its start time counts clock ticks (100 a second) since the filesystem kernel started, which
 `/proc` treats as boot. The kernel stamps it from its own clock when a process starts, by spawn
-or fork, and an `exec` keeps it. Waffle has no source yet for CPU times, page faults, memory
-sizes or a controlling terminal: `stat` reports those fields as 0 (`tty_nr` 0, `tpgid` -1),
-`statm` reports seven zeros, and each process counts as one thread. `comm` has Linux's mode 0644,
+or fork, and an `exec` keeps it. Nothing measures CPU times, page faults or memory sizes yet, so
+`stat` reports those fields as 0 and `statm` reports seven zeros. Each process counts as one
+thread. A process's controlling terminal and its foreground group live in the process layer's
+TTY controller, which `/proc` cannot read yet: `stat` reports `tty_nr` 0 and `tpgid` -1, so
+`ps -t` and `pgrep -t` find nothing. `comm` has Linux's mode 0644,
 but `/proc` is read-only, so writing it fails with `EROFS`.
 
 A pid is never reused, so each `/proc/<pid>` entry belongs to one process for its whole life,
