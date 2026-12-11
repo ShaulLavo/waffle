@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test"
 import type { PipeRing } from "../core/filesystem.js"
 import { RIGHT_FD_READ, RIGHT_FD_WRITE } from "../core/rights.js"
+import { ResourceKind } from "../proc/owner/resource-kind.js"
 import { VfsEngine } from "../vfs/engine.js"
 import {
   HeldEndpointKind,
@@ -8,23 +9,33 @@ import {
   type EndpointRetirement,
   type HeldPipeRing,
 } from "../vfs/kernel/endpoint-holds.js"
+import { ForkExitMode } from "../vfs/kernel/fork-exit-mode.js"
 import { FsContextTable, SharedSlotTableWriter, slotTableByteLength } from "../vfs/kernel/index.js"
+import type { StageContextResult } from "../vfs/kernel/process-table.js"
 import { TmpfsDriver } from "../vfs/tmpfs.js"
 import { ROOT_CALLER } from "../vfs/types.js"
 
 // A child's ring references come from the parent's holds as they stood at the clone. The parent
 // can close its last slot of a cloned end while the kernel reserves the child's references; the
 // child still holds every end it cloned, and the parent's reference goes only after the child's
-// is held. A record whose inheritance fails gives back the references it already took.
+// is held. A record whose inheritance fails gives back the references it already took. A Phase 1
+// fork child exits with its parent, so it borrows the parent's references and takes none; its exec
+// successor takes its own only for the ends it keeps by slot.
 
 const PARENT = 10
 const CHILD = 11
 const CHILD_PID = 77
+/** Fork child exec successors, which run for the fork child's task; a retired one is not reused. */
+const SUCCESSOR = 12
+const KEEPING_SUCCESSOR = 13
+/** The authority tag a fork child is entered under. */
+const FORK_TAG = 1
 const INSTALLER = PARENT
 const SLOT_CAPACITY = 16
 
 interface Reservation {
   readonly source: HeldPipeRing
+  readonly pid: number
   readonly holdId: bigint
   resolve(): void
   reject(error: Error): void
@@ -43,10 +54,11 @@ function recordingHooks(events: string[]) {
       void retirement.unpinned.then(() => events.push(`unpinned:${end}`))
     },
     ended: (holdId) => ended.push(holdId),
-    inherit: (source, _pid, holdId) => {
+    inherit: (source, pid, holdId) => {
       const { promise, resolve, reject } = Promise.withResolvers<Omit<PipeRing, "directoryWake">>()
       reservations.push({
         source,
+        pid,
         holdId,
         resolve: () => {
           events.push(`reserved:${source.direction}`)
@@ -135,4 +147,57 @@ test("a fork child whose inheritance fails gives back the references it took", a
   expect(retired.map((retirement) => retirement.holdId)).toEqual([read.holdId])
   expect(retired[0]!.kind).toBe(HeldEndpointKind.PIPE_RING)
   expect(ended).not.toContain(read.holdId)
+})
+
+/** The fds a staged table reports as endpoints: those it holds a ring reference of its own for. */
+function endpointFds(staged: StageContextResult): number[] {
+  return staged.vfsEntries
+    .filter((entry) => entry.resource === ResourceKind.ENDPOINT)
+    .map((entry) => entry.fd)
+}
+
+test("an ordinary fork borrows its parent's references: it reserves none, and releases none", async () => {
+  const { hooks, reservations, retired, ended } = recordingHooks([])
+  const { table, parent, write } = await parentWithPipe(hooks)
+  const writeOfd = parent.fds.require(write).ofd
+  const entered = table.enterForkChild(PARENT, parent.incarnation, CHILD, CHILD_PID, FORK_TAG)
+  const child = table.getProcess(CHILD)!
+  // The fork child reaches the end through the parent's ring, with no reservation of its own.
+  expect(child.fds.holdsRing(writeOfd)).toBe(true)
+  child.fds.close(write)
+  await table.exitForkChild(entered.childContextKey, ForkExitMode.EXIT)
+  await settle()
+  expect(reservations).toHaveLength(0)
+  expect(retired).toHaveLength(0)
+  expect(ended).toHaveLength(0)
+  expect(parent.fds.holdsRing(writeOfd)).toBe(true)
+})
+
+test("a fork child's exec reserves only the ends it keeps by slot", async () => {
+  const { hooks, reservations, retired } = recordingHooks([])
+  const { table, parent, write } = await parentWithPipe(hooks)
+  const entered = table.enterForkChild(PARENT, parent.incarnation, CHILD, CHILD_PID, FORK_TAG)
+  const stage = (childContext: number, endpoints?: readonly number[]) =>
+    table.stageContext({
+      parentContextKey: entered.childContextKey,
+      childContext,
+      sameTask: true,
+      ...(endpoints === undefined ? {} : { endpointFds: endpoints }),
+      port: 0,
+    })
+  // pipe; fork; dup2; exec: the successor's bindings carry both ends by ring transfer.
+  expect(endpointFds(await stage(SUCCESSOR))).toEqual([])
+  expect(reservations).toHaveLength(0)
+  await table.retireContext(SUCCESSOR)
+  await settle()
+  expect(retired).toHaveLength(0)
+  // An exec that keeps the write end by slot reserves it alone, for the fork child's task, from
+  // the parent's hold.
+  const keeping = stage(KEEPING_SUCCESSOR, [write])
+  await settle()
+  expect(
+    reservations.map((reservation) => [reservation.source.direction, reservation.pid]),
+  ).toEqual([["write", CHILD_PID]])
+  reservations[0]!.resolve()
+  expect(endpointFds(await keeping)).toEqual([write])
 })

@@ -571,6 +571,11 @@ export class ProcessFdTable {
   private reclaimFailures: unknown[] = []
   private readonly holdHooks: EndpointHoldHooks | undefined
   private readonly holds: EndpointHolds<CanonicalOfd> | undefined
+  /**
+   * The table whose ring references a Phase 1 fork child borrows, as it borrows that table's slot
+   * table: the parent's, which outlives the child.
+   */
+  private lender: ProcessFdTable | undefined
 
   constructor(locks: VfsLockManager | undefined, options: ProcessFdTableOptions) {
     this.lockOwnerPid = options.lockOwnerPid
@@ -963,8 +968,13 @@ export class ProcessFdTable {
   ): ({ readonly ofd: CanonicalOfd } & HeldPipeRing) | undefined {
     this.requireWasiRight(fd, incarnation, right)
     const ofd = this.require(fd).ofd
-    const binding = this.holds?.ring(ofd)
+    const binding = this.ringOf(ofd)
     return binding === undefined ? undefined : { ofd, ...binding }
+  }
+
+  /** The ring reference this table holds or borrows for pipe end `ofd`. */
+  private ringOf(ofd: CanonicalOfd): HeldPipeRing | undefined {
+    return this.holds?.ring(ofd) ?? this.lender?.ringOf(ofd)
   }
 
   /**
@@ -1275,8 +1285,8 @@ export class ProcessFdTable {
   describe(fd: number, expectedIncarnation?: number): SlotDescription {
     const entry = this.requireGrant(fd, undefined, expectedIncarnation)
     const meta = slotMetaForResource(entry.ofd.resource)
-    const ring = this.holds?.ring(entry.ofd)?.ring
-    const held = this.holds?.holds(entry.ofd) === true
+    const ring = this.ringOf(entry.ofd)?.ring
+    const held = this.holds?.holds(entry.ofd) === true || ring !== undefined
     return {
       fd,
       generation: this.slotGeneration(fd),
@@ -1359,6 +1369,11 @@ export class ProcessFdTable {
        * it opened, so the child keeps them at the same numbers and incarnations.
        */
       readonly keepRuntimeBand?: boolean
+      /**
+       * A Phase 1 fork child exits with its parent, so it borrows the parent's ring references
+       * rather than reserving its own (`lender`).
+       */
+      readonly borrowHolds?: boolean
     },
   ): ProcessFdTable {
     const child = this.retainInto(
@@ -1377,6 +1392,7 @@ export class ProcessFdTable {
     if (options.keepReservations) {
       for (const fd of this.lifetimeReserved) child.lifetimeReserved.add(fd)
     }
+    if (options.borrowHolds) child.lender = this
     return child
   }
 
@@ -1492,29 +1508,32 @@ export class ProcessFdTable {
     return slots
   }
 
-  /** Whether this table holds the ring of `ofd`, a pipe end its lanes reach through the relay. */
+  /**
+   * Whether this table holds or borrows the ring of `ofd`, a pipe end its lanes reach through the
+   * relay.
+   */
   holdsRing(ofd: CanonicalOfd): boolean {
-    return this.holds?.ring(ofd) !== undefined
+    return this.ringOf(ofd) !== undefined
   }
 
   /**
-   * The step after a spawn, exec or fork clone: `child`, the clone, holds a ring reference of its
-   * own, for process `pid`, on every pipe end it shares with this table whose ring this table
-   * holds. Its lanes then reach the end through the relay, and its own last close of the end
-   * releases that reference whoever else still holds the description, as each process's close
-   * does in Linux. The sources are taken before the first reservation, and each description stays
-   * pinned until its reservation is held, so a close of this table's last slot meanwhile retires
-   * this table's reference only after the child holds its own. One reservation per description, in
-   * clone order and one at a time, so two reservations for `pid` on one pipe never race in the
-   * kernel; none once `child` exited. A FIFO end keeps its ring reservation on the description,
-   * not here, so the child shares it and takes none. Rejects with `ENOTSUP` for a context that runs
-   * for no task, which has no pid to reserve for; the caller retires `child`, which releases what
-   * was inherited.
+   * The step after a spawn, exec or K7 fork clone: `child`, the clone, holds a ring reference of
+   * its own, for process `pid`, on every pipe end it shares with this table whose ring this table
+   * holds or borrows, or only on those at the fds `keep` names. Its lanes then reach the end
+   * through the relay, and its own last close of the end releases that reference whoever else
+   * still holds the description, as each process's close does in Linux. The sources are taken
+   * before the first reservation, and each description stays pinned until its reservation is held,
+   * so a close of this table's last slot meanwhile retires this table's reference only after the
+   * child holds its own. One reservation per description, in clone order and one at a time, so two
+   * reservations for `pid` on one pipe never race in the kernel; none once `child` exited. A FIFO
+   * end keeps its ring reservation on the description, not here, so the child shares it and takes
+   * none. Rejects with `ENOTSUP` for a context that runs for no task, which has no pid to reserve
+   * for; the caller retires `child`, which releases what was inherited.
    */
-  async inheritHolds(child: ProcessFdTable, pid: number): Promise<void> {
+  async inheritHolds(child: ProcessFdTable, pid: number, keep?: readonly number[]): Promise<void> {
     const hooks = this.holdHooks
     if (!hooks) return
-    const sources = this.inheritedSources(child)
+    const sources = this.inheritedSources(child, keep)
     if (sources.length === 0) return
     if (!Number.isInteger(pid) || pid <= 0) {
       throw new VfsErrnoError(Errno.ENOTSUP, "A context with no task cannot hold a pipe end")
@@ -1522,7 +1541,7 @@ export class ProcessFdTable {
     for (const { ofd } of sources) ofd.pinIo()
     let next = 0
     try {
-      for (; next < sources.length && !child.exited; next++) {
+      while (next < sources.length && !child.exited) {
         const { ofd, source } = sources[next]!
         const holdId = allocateDescriptionId()
         const ring = await hooks.inherit(source, pid, holdId)
@@ -1531,6 +1550,8 @@ export class ProcessFdTable {
           ring: { ...ring, directoryWake: source.ring.directoryWake },
           holdId,
         })
+        // Past this one before its unpin settles, so a rejected unpin never runs twice.
+        next++
         await ofd.unpinIo()
       }
     } finally {
@@ -1538,16 +1559,21 @@ export class ProcessFdTable {
     }
   }
 
-  /** Each description `child` shares with this table whose ring this table holds, once each. */
+  /**
+   * Each description `child` shares with this table, at an fd `keep` names when given, whose ring
+   * this table holds or borrows, once each.
+   */
   private inheritedSources(
     child: ProcessFdTable,
+    keep: readonly number[] | undefined,
   ): { readonly ofd: CanonicalOfd; readonly source: HeldPipeRing }[] {
     const sources: { readonly ofd: CanonicalOfd; readonly source: HeldPipeRing }[] = []
-    if (!this.holds) return sources
+    const kept = keep === undefined ? undefined : new Set(keep)
     const seen = new Set<CanonicalOfd>()
     for (const entry of child.entries.values()) {
+      if (kept !== undefined && !kept.has(entry.fd)) continue
       const ofd = entry.ofd
-      const source = seen.has(ofd) ? undefined : this.holds.ring(ofd)
+      const source = seen.has(ofd) ? undefined : this.ringOf(ofd)
       if (!source) continue
       seen.add(ofd)
       sources.push({ ofd, source })

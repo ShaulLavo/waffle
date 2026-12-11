@@ -34,8 +34,9 @@ import {
 
 // A pipe end a lane reaches only through the kernel's relay travels into a spawned child or an
 // exec successor as its kernel slot, and into a fork child with the rest of the table. The kernel
-// gives the new table a ring reference of its own, so the end stays open until every process that
-// holds it has closed it. A FIFO end keeps its reservation on the description instead.
+// gives a spawned child or exec successor a ring reference of its own, so the end stays open until
+// every process that holds it has closed it. A fork child exits with its parent, so it uses the
+// parent's. A FIFO end keeps its reservation on the description instead.
 
 const CHILD_PID = 7001
 /** The pid a fork of the spawned child runs as. */
@@ -48,7 +49,8 @@ const SUCCESSOR_FD = 4
 /**
  * How a slot reaches a new table: `EXACT` names the slots it keeps (`STAGE_CONTEXT` with
  * `sourceFds`, `cloneSelectedExact`), `LEGACY` clones by `SPAWN_FDS` for a spawn and the whole
- * table for an exec (`cloneForFork`).
+ * table for an exec (`cloneForFork`), naming the slots its bindings keep (`endpointFds`), as the
+ * process owner does.
  */
 const ClonePath = { EXACT: "exact", LEGACY: "legacy" } as const
 type ClonePath = (typeof ClonePath)[keyof typeof ClonePath]
@@ -195,7 +197,7 @@ async function execFromFork(
       childContext: successorContext,
       sameTask: true,
       // The child's import moved its slot to the guest fd it binds.
-      ...(path === ClonePath.EXACT ? { sourceFds: [CHILD_FD] } : {}),
+      ...(path === ClonePath.EXACT ? { sourceFds: [CHILD_FD] } : { endpointFds: [CHILD_FD] }),
     }),
   )
   const attached = await lanes.sharedFs.attachSpawned(child.identity, {
@@ -316,7 +318,7 @@ for (const path of Object.values(ClonePath)) {
           const c = await importingLane(lanes, child.identity, child.slot, CHILD_FD)
           expect(a.call("fd_close", write)).toBe(0)
           const forkKey = await forked(lanes, child, c)
-          // The fork child reaches the end through the relay, by a ring reference of its own.
+          // The fork child reaches the end through the relay, by its parent's ring reference.
           expect(await written(c, CHILD_FD, "fk")).toEqual({ errno: 0, written: 2 })
           await eventually(() => tryReadA(a, read), "fk")
           const successor = await execFromFork(lanes, child, forkKey, path)
@@ -369,7 +371,7 @@ test(
 )
 
 test(
-  "a process's exit takes its fork child along, and the fork child's reference with it",
+  "a process's exit takes its fork child along, which holds no reference of its own",
   async () => {
     await withRelayLanes(async (lanes) => {
       const { a } = lanes
@@ -380,8 +382,8 @@ test(
         await forked(lanes, child, c)
         expect(await written(c, CHILD_FD, "or")).toEqual({ errno: 0, written: 2 })
         await eventually(() => tryReadA(a, read), "or")
-        // The fork child runs in its parent's realm, so it exits with it, and gives its reference
-        // back; the parent's goes with the page's revocation of its pid.
+        // The fork child runs in its parent's realm and exits with it. It borrowed the parent's
+        // reference, which goes only with the page's revocation of the parent's pid.
         await child.kernel.exitProcess(child.identity.contextKey)
         await blockedWindow()
         expect(tryReadA(a, read)).toBe(-EAGAIN)

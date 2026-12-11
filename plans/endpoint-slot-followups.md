@@ -70,13 +70,17 @@ pipe, terminal or host stream fails `ENOTSUP`. What remains:
   the slot through the relay (`DescriptorTable.adoptEndpoint`). A rolled-back exec successor
   releases its references. What still fails `ENOTSUP` is every unmappable endpoint: a relayed FIFO
   end (`plans/fifo-ends-across-processes.md`), a relayed terminal, a synthetic file another lane
-  opened and a host stream. A Phase 1 fork child takes its own ring references the same way
-  before it borrows its parent's slot table (`FsContextTable.enterForkChild`), since a spawned child
-  that imported a relayed end runs one lane and may fork, and the fork child may outlive it. The
-  kernel takes the sources before the first reservation and pins each description until its
-  reservation is held, so a close of the parent's last slot meanwhile releases the parent's
-  reference only after the child holds its own. A FIFO end keeps its reservation on the
-  description, so a child, successor or fork child shares it and takes none. A page root's kernel
+  opened and a host stream. A spawned child that imported a relayed end runs one lane and may fork.
+  A Phase 1 fork child exits with its parent (`FsContextTable.release`), so it borrows the parent's
+  ring references with its slot table (`FsContextTable.enterForkChild`), reserves none, and its
+  close releases nothing; an ordinary fork with open pipes pays no relay trip. The fork child's
+  exec successor may outlive the forking process, so it reserves its own references, only for the
+  ends it keeps by slot: an exact exec's `sourceFds`, or a legacy exec's kernel slot resources
+  (`StageContextRequest.endpointFds`), never an end its bindings carry by ring transfer. The kernel
+  takes the sources before the first reservation and pins each description until its reservation
+  is held, so a close of the parent's last slot meanwhile releases the parent's reference only
+  after the child holds its own. A FIFO end keeps its reservation on the description, so a child,
+  successor or fork child shares it and takes none. A page root's kernel
   context runs for no task (only a spawned child is bound to one, in
   `browser/process-broker/spawn-receipts.ts`), so a root's exec successor has no pid to reserve
   for and a root exec that carries a relayed end fails `ENOTSUP`. No root holds one until the

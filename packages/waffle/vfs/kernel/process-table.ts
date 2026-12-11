@@ -165,6 +165,12 @@ export interface StageContextRequest {
   readonly sourceFds?: readonly number[]
   /** `sourceFds` are fds to keep: any kind, and one the parent does not hold is skipped. */
   readonly heldFds?: boolean
+  /**
+   * The parent fds the child keeps by slot: each held pipe end among them gets the child's own ring
+   * reference (`inheritHolds`). Absent, exact staging's `sourceFds`, and otherwise none: an end the
+   * child's bindings carry by ring transfer replaces its slot, so it needs no reference.
+   */
+  readonly endpointFds?: readonly number[]
   /** Initial staged guest-fd table for `/dev/fd/N` and `/dev/std*` open-action resolution. */
   readonly guestFds?: readonly StageGuestFdSpec[]
   /** The root has a machine ID, so it serves `/etc/machine-id` (core/synthetic-files.ts). */
@@ -417,13 +423,17 @@ export class FsContextTable {
 
   /**
    * Give new record `child` its own ring reference on each held pipe end it cloned from `source`,
-   * for its task's pid: a spawn or fork child's own, an exec successor's its source's. A refusal
-   * releases the references `child` already took, whatever its pid's fate, and retires `child`
-   * before it rejects.
+   * or on those at the fds `keep` names, for its task's pid: a spawn or fork child's own, an exec
+   * successor's its source's. A refusal releases the references `child` already took, whatever its
+   * pid's fate, and retires `child` before it rejects.
    */
-  private async inheritHolds(source: FsContext, child: FsContext): Promise<void> {
+  private async inheritHolds(
+    source: FsContext,
+    child: FsContext,
+    keep?: readonly number[],
+  ): Promise<void> {
     try {
-      await source.fds.inheritHolds(child.fds, child.taskPid)
+      await source.fds.inheritHolds(child.fds, child.taskPid, keep)
       if (!child.alive) {
         throw new VfsErrnoError(Errno.ESRCH, `Process ${child.context} retired during staging`)
       }
@@ -526,7 +536,7 @@ export class FsContextTable {
       void childFds.retireContext().catch(() => {})
       throw err
     }
-    await this.inheritHolds(parent, staged)
+    await this.inheritHolds(parent, staged, stagedEndpointFds(req))
     const runState: StageRunState = {
       guestFds: buildStageGuestMap(req.guestFds),
       virtualOfds: new Map(),
@@ -825,17 +835,17 @@ export class FsContextTable {
    * Enter Phase 1 fork child mode (I7/I13): snapshot `parent -> child` with a fresh `taskPid`,
    * temporarily detach `parent.fds`'s `slotTableSab` and attach it in place to `child.fds`
    * (zero extra SAB allocation), and tag `child` with `authorityTag` so owner-loss fences sweep it.
-   * The child is a process of its own that may outlive its parent, so it takes its own ring
-   * reference on each held pipe end (`inheritHolds`) before it borrows the slot table, as a spawn
-   * child does; a refused reference retires it and leaves the parent as it was.
+   * The child exits with its parent (`release`), so it borrows the parent's ring references on the
+   * held pipe ends it shares for the same lifetime as the slot table, and reserves none; only an
+   * exec successor, which may outlive the forking process, takes references of its own.
    */
-  async enterForkChild(
+  enterForkChild(
     parentContext: number,
     parentIncarnation: bigint,
     childContext: number,
     childTaskPid: number,
     authorityTag: number,
-  ): Promise<EnterForkChildResult> {
+  ): EnterForkChildResult {
     const parent = this.requireProcess(parentContext, parentIncarnation)
     this.assertUnusedContext(childContext)
     this.assertContextAvailable(childContext)
@@ -843,6 +853,7 @@ export class FsContextTable {
       lockOwnerPid: lockOwnerOf(childContext, childTaskPid),
       keepReservations: true,
       keepRuntimeBand: true,
+      borrowHolds: true,
     })
     const childCwd = parent.cwdRef ? this.engine.cloneRetainedDirectory(parent.cwdRef) : undefined
     let child: FsContext
@@ -863,12 +874,6 @@ export class FsContextTable {
       if (childCwd) void this.engine.releaseRetainedDirectory(childCwd).catch(() => {})
       void childFds.retireContext().catch(() => {})
       throw err
-    }
-    await this.inheritHolds(parent, child)
-    if (!parent.alive || parent.incarnation !== parentIncarnation) {
-      child.fds.retireHolds()
-      await this.retireContext(child.context).catch(() => {})
-      throw new VfsErrnoError(Errno.ESRCH, `No such context ${parentContext}`)
     }
     const { writer } = parent.fds.detachSlotTable()
     if (writer) {
@@ -1263,8 +1268,9 @@ export class FsContextTable {
 
   /**
    * K7 `fork()`: atomically reserve child identity, snapshot & retain shared OFDs and `cwdRef`
-   * synchronously before yielding (POSIX record locks are NOT inherited). The child then holds its
-   * own ring reference on each held pipe end (`inheritHolds`).
+   * synchronously before yielding (POSIX record locks are NOT inherited). Unlike a Phase 1 fork
+   * child, this child is a process of its own that outlives its parent, so it then takes its own
+   * ring reference on each held pipe end (`inheritHolds`).
    */
   async forkProcess(
     parentContext: number,
@@ -1542,6 +1548,13 @@ function taskOf(proc: FsContext): TaskBinding {
 /** The context a bigint context key names; a key no context can have names none. */
 function contextOfKey(key: bigint): number {
   return key > 0n && key <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(key) : 0
+}
+
+/** The fds whose held pipe ends a staged child keeps by slot (`StageContextRequest.endpointFds`). */
+function stagedEndpointFds(req: StageContextRequest): readonly number[] {
+  if (req.endpointFds !== undefined) return req.endpointFds
+  if (req.heldFds || req.sourceFds === undefined) return []
+  return req.sourceFds
 }
 
 /** The staged child's first descriptor table: the selected parent fds, or all of them for a fork. */

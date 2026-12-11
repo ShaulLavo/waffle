@@ -510,12 +510,25 @@ function stageKernelContext(
     preopens: prepared.stagePreopens,
     ...(sourceFds !== undefined ? { sourceFds } : {}),
     ...(heldFds !== undefined ? { heldFds } : {}),
+    ...legacyEndpointFds(prepared, sourceFds),
     ...(guestFds !== undefined ? { guestFds } : {}),
     ...(image.root.machineId !== undefined ? { hasMachineId: true } : {}),
     includeCwd,
     ...(expectedGrants.length > 0 ? { expectedGrants } : {}),
     image: requestedImage(prepared.request.executable, prepared.request.argv),
   })
+}
+
+/**
+ * The fds a legacy stage keeps by slot: the kernel slots its request names. Its pipe ends travel by
+ * ring transfer, and an exact stage keeps by slot just the fds it clones (`sourceFds`).
+ */
+function legacyEndpointFds(
+  prepared: PreparedSpawn,
+  sourceFds: readonly number[] | undefined,
+): { readonly endpointFds?: readonly number[] } {
+  if (sourceFds !== undefined || prepared.kernelFds.length === 0) return {}
+  return { endpointFds: prepared.kernelFds }
 }
 
 function cloneKernelFds(

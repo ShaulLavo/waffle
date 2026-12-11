@@ -27,7 +27,7 @@ import {
 } from "./fixtures/relay-lanes.js"
 
 // Lane B, a Worker lane of the process lane A runs, reaches A's pipe only through the kernel's
-// relay. B's exact spawn and exec still hand the pipe's ends on: the descriptor codec exports each
+// relay. B's spawn and exact exec still hand the pipe's ends on: the descriptor codec exports each
 // as its kernel slot, the process owner or the page's exec staging clones it, the kernel gives the
 // new table a ring reference of its own, and the new image's bindings adopt the clone.
 
@@ -35,6 +35,8 @@ import {
 const CONTEXT_KEY_START = 900
 /** The task of the process whose lane execs, which its successor keeps. */
 const SOURCE_PID = 7101
+/** The guest fd a legacy spawn names as its child's fd 1 (`nextImage` in the lane fixture). */
+const LEGACY_CHILD_FD = 1
 
 /** Lane A's pipe, with A's stdio closed: B cannot export host streams, so only the pipe travels. */
 async function pipeSeenByB(lanes: RelayLanes) {
@@ -75,61 +77,66 @@ async function writesThenEnds(lane: RemoteLane, fd: number, read: () => number |
   await eventually(read, 0)
 }
 
-test(
-  "B's exact spawn through the process owner gives its child A's pipe end",
-  async () => {
-    await withRelayLanes(async (lanes) => {
-      const { a, sharedFs, identity } = lanes
-      const { read, write } = await pipeSeenByB(lanes)
-      const harness = createTestOwnerHarness(
-        sharedFs,
-        identity,
-        a.wasi.descriptors,
-        createFilesystemDescriptorCodec(a.fs),
-        CONTEXT_KEY_START,
-      )
-      try {
-        const plan = await lanes.b.run<OwnerSpawnPlan>(RelayLaneOp.PLAN_SPAWN, 0, {
-          transport: harness.ownerRoot,
-        })
-        const pid = await harness.publishAndAwait(plan.request)
-        expect(pid).toBeGreaterThan(0)
-        const launch = harness.launches[0]!
-        const bindings = launch.transport.bindings.map((binding) => ({ ...binding }))
-        const resources = joinSpawnResources(
-          launch.transport.resources as CommittedResource[],
-          plan.attachment,
-          () => {
-            throw new Error("no pipe is shared")
-          },
-          bindings,
+for (const legacy of [false, true]) {
+  const shape = legacy ? "legacy spawn with a file action" : "exact spawn"
+  test(
+    `B's ${shape} through the process owner gives its child A's pipe end`,
+    async () => {
+      await withRelayLanes(async (lanes) => {
+        const { a, sharedFs, identity } = lanes
+        const { read, write } = await pipeSeenByB(lanes)
+        const harness = createTestOwnerHarness(
+          sharedFs,
+          identity,
+          a.wasi.descriptors,
+          createFilesystemDescriptorCodec(a.fs),
+          CONTEXT_KEY_START,
         )
-        // Both ends travel as endpoint slots of the child's own.
-        expect(resources.filter(isEndpointKernelFdToken)).toHaveLength(2)
-        const attached = await sharedFs.attachSpawned(identity, {
-          contextKey: launch.contextKey,
-          cloned: true,
-          parentContextKey: identity.contextKey,
-          parentCaller: identity.caller,
-          task: { taskPid: pid },
-        })
-        attached.publish()
-        const child = await launchedLane(
-          lanes,
-          attached.identity as VfsIdentity,
-          bindings,
-          resources,
-        )
-        // The process's own close leaves the child's reference: the child's close is the last.
-        expect(a.call("fd_close", write)).toBe(SUCCESS)
-        await writesThenEnds(child, write, () => tryReadA(a, read))
-      } finally {
-        await harness.close()
-      }
-    })
-  },
-  TEST_CAP_MS,
-)
+        try {
+          const plan = await lanes.b.run<OwnerSpawnPlan>(RelayLaneOp.PLAN_SPAWN, write, {
+            transport: harness.ownerRoot,
+            legacy,
+          })
+          const pid = await harness.publishAndAwait(plan.request)
+          expect(pid).toBeGreaterThan(0)
+          const launch = harness.launches[0]!
+          const bindings = launch.transport.bindings.map((binding) => ({ ...binding }))
+          const resources = joinSpawnResources(
+            launch.transport.resources as CommittedResource[],
+            plan.attachment,
+            () => {
+              throw new Error("no pipe is shared")
+            },
+            bindings,
+          )
+          // Each end the spawn names travels as an endpoint slot of the child's own: both ends of
+          // an exact spawn, the write end alone of the legacy one.
+          expect(resources.filter(isEndpointKernelFdToken)).toHaveLength(legacy ? 1 : 2)
+          const attached = await sharedFs.attachSpawned(identity, {
+            contextKey: launch.contextKey,
+            cloned: true,
+            parentContextKey: identity.contextKey,
+            parentCaller: identity.caller,
+            task: { taskPid: pid },
+          })
+          attached.publish()
+          const child = await launchedLane(
+            lanes,
+            attached.identity as VfsIdentity,
+            bindings,
+            resources,
+          )
+          // The process's own close leaves the child's reference: the child's close is the last.
+          expect(a.call("fd_close", write)).toBe(SUCCESS)
+          await writesThenEnds(child, legacy ? LEGACY_CHILD_FD : write, () => tryReadA(a, read))
+        } finally {
+          await harness.close()
+        }
+      })
+    },
+    TEST_CAP_MS,
+  )
+}
 
 test(
   "an exact exec from one lane of a process gives its successor the pipe end another lane bound",

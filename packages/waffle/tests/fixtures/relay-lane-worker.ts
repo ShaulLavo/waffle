@@ -36,6 +36,7 @@ import {
 } from "../../proc/worker-client.js"
 import type { VfsConnection } from "../../vfs/runtime-bridge.js"
 import { endpointRelayClient } from "../../vfs/wasi/endpoint-relay-client.js"
+import { StageActionKind } from "../../vfs/kernel/stage-action-kind.js"
 import { createKernelLane, type KernelLane } from "./kernel-lane.js"
 import { openLanePty } from "./lane-pty.js"
 import { ownerTtyTransport, type TtyLaneArea } from "./tty-lane-transport.js"
@@ -231,10 +232,19 @@ function describeExec(target: KernelLane): DescribedImage {
   return { bindings, resources }
 }
 
-/** The owner request an exact spawn of the process's descriptors publishes on `transport`'s lane. */
-function planSpawn(target: KernelLane, transport: WorkerProcessTransport): OwnerSpawnPlan {
+/**
+ * The owner request a spawn publishes on `transport`'s lane: an exact one of the process's
+ * descriptors, or with `legacy` one that names `fd` and stages a file action.
+ */
+function planSpawn(
+  target: KernelLane,
+  transport: WorkerProcessTransport,
+  fd: number,
+  legacy: boolean,
+): OwnerSpawnPlan {
   return processClient(target, [], transport).ownerRequest(transport.pid, {
-    ...nextImage(0, false),
+    ...nextImage(fd, legacy),
+    ...(legacy ? { fileActions: [{ kind: StageActionKind.CHDIR, path: "/" }] } : {}),
     job: -1,
   })
 }
@@ -409,7 +419,7 @@ function run(target: KernelLane, request: RelayLaneRequest): unknown {
     case RelayLaneOp.DESCRIBE_EXEC:
       return describeExec(target)
     case RelayLaneOp.PLAN_SPAWN:
-      return planSpawn(target, request.transport!)
+      return planSpawn(target, request.transport!, request.fd, request.legacy === true)
     case RelayLaneOp.INSTALL_BINDINGS:
       return installBindings(target, request)
     case RelayLaneOp.SEEK:

@@ -13,9 +13,10 @@ moves FIFO ends across exec, spawn and fork.
 Export by slot is on `main` for the relayed plain-pipe end. Exec and spawn export a kernel-backed
 endpoint by its `(fd, incarnation)` as a `ResourceKind.ENDPOINT` token, marked by
 `markSlotRelayedEndpoint` (`core/descriptor-adopt.ts`). The kernel clones such a slot only when the
-parent's table holds its ring, gives the clone's table (a spawn child's, an exec successor's or a
-fork child's) a ring reference of its own through the page map (`ProcessFdTable.inheritHolds`), keys each relay mapping by that reference's hold id, and
-retires the references a rolled-back exec successor took. A FIFO end stays unmappable
+parent's table holds its ring, gives the clone's table (a spawn child's or an exec successor's) a
+ring reference of its own through the page map (`ProcessFdTable.inheritHolds`), lends a Phase 1
+fork child its parent's, keys each relay mapping by that reference's hold id, and retires the
+references a rolled-back exec successor took. A FIFO end stays unmappable
 (`markUnmappableEndpoint` in `core/relay/pipe.ts`) until this plan moves it to the same marker.
 
 ## 1. A FIFO end crosses on the adopted slot path

@@ -143,6 +143,7 @@ export type AuthorityRequest =
       readonly preopens: readonly StagePreopenSpec[]
       readonly sourceFds?: readonly number[]
       readonly heldFds?: boolean
+      readonly endpointFds?: readonly number[]
       readonly guestFds?: readonly StageGuestFdSpec[]
       readonly hasMachineId?: boolean
       readonly includeCwd?: boolean
@@ -300,7 +301,10 @@ class BinaryCursor {
   }
 }
 
-/** Encode ordered `STAGE_CONTEXT` actions, preopens, exact fd lists, and expected grants into `out`. */
+/**
+ * Encode ordered `STAGE_CONTEXT` actions, preopens, exact fd lists, expected grants and endpoint
+ * fds into `out`.
+ */
 export function encodeStageContextPayload(
   actions: readonly StageFileAction[],
   preopens: readonly StagePreopenSpec[],
@@ -309,18 +313,21 @@ export function encodeStageContextPayload(
     readonly sourceFds?: readonly number[]
     readonly guestFds?: readonly StageGuestFdSpec[]
     readonly expectedGrants?: readonly StageExpectedGrant[]
+    readonly endpointFds?: readonly number[]
     readonly image?: ImageRecord
   },
 ): number {
   const sourceFds = extra?.sourceFds
   const guestFds = extra?.guestFds
   const expectedGrants = extra?.expectedGrants
+  const endpointFds = extra?.endpointFds
   if (
     actions.length > 0xffff ||
     preopens.length > MAX_SPAWN_FDS ||
     (sourceFds !== undefined && sourceFds.length > 0xffff) ||
     (guestFds !== undefined && guestFds.length > 0xffff) ||
-    (expectedGrants !== undefined && expectedGrants.length > 0xffff)
+    (expectedGrants !== undefined && expectedGrants.length > 0xffff) ||
+    (endpointFds !== undefined && endpointFds.length > 0xffff)
   ) {
     throw new VfsErrnoError(Errno.E2BIG, "Too many STAGE_CONTEXT actions, preopens, fds, or grants")
   }
@@ -338,12 +345,7 @@ export function encodeStageContextPayload(
     if (hasRights) cursor.writeU64(spec.rights)
     cursor.writeString(spec.path)
   }
-  if (sourceFds !== undefined) {
-    cursor.writeU16(sourceFds.length)
-    for (let i = 0; i < sourceFds.length; i++) {
-      cursor.writeI32(sourceFds[i]!)
-    }
-  }
+  if (sourceFds !== undefined) writeFdList(cursor, sourceFds)
   if (guestFds !== undefined) {
     cursor.writeU16(guestFds.length)
     for (let i = 0; i < guestFds.length; i++) {
@@ -363,8 +365,21 @@ export function encodeStageContextPayload(
       cursor.writeU32(grant.slotIncarnation)
     }
   }
+  if (endpointFds !== undefined) writeFdList(cursor, endpointFds)
   if (extra?.image !== undefined) cursor.offset = writeImageFrame(extra.image, out, cursor.offset)
   return cursor.offset
+}
+
+function writeFdList(cursor: BinaryCursor, fds: readonly number[]): void {
+  cursor.writeU16(fds.length)
+  for (let i = 0; i < fds.length; i++) cursor.writeI32(fds[i]!)
+}
+
+function readFdList(cursor: BinaryCursor): number[] {
+  const count = cursor.readU16()
+  const fds: number[] = []
+  for (let i = 0; i < count; i++) fds.push(cursor.readI32())
+  return fds
 }
 
 function writeOptionalI32(cursor: BinaryCursor, value: number | undefined): void {
@@ -518,25 +533,31 @@ function readStageAction(cursor: BinaryCursor): StageFileAction {
   }
 }
 
+/** The `STAGE_CONTEXT` flags that each add a section to the payload. */
+const STAGE_PAYLOAD_SECTIONS =
+  StageContextFlagBit.SELECTED_FDS |
+  StageContextFlagBit.HAS_GUEST_FDS |
+  StageContextFlagBit.WITH_EXPECTED_GRANTS |
+  StageContextFlagBit.WITH_ENDPOINT_FDS |
+  StageContextFlagBit.WITH_IMAGE
+
 function decodeStageContextPayload(
   payload: Uint8Array,
-  hasSelectedFds: boolean,
-  hasGuestFds: boolean,
-  withExpectedGrants: boolean,
-  withImage: boolean,
+  flags: number,
 ): {
   readonly actions: StageFileAction[]
   readonly preopens: StagePreopenSpec[]
   readonly sourceFds?: number[]
   readonly guestFds?: StageGuestFdSpec[]
   readonly expectedGrants?: StageExpectedGrant[]
+  readonly endpointFds?: number[]
   readonly image?: ImageRecord
 } {
   if (payload.byteLength === 0) {
-    if (hasSelectedFds || hasGuestFds || withExpectedGrants || withImage) {
+    if ((flags & STAGE_PAYLOAD_SECTIONS) !== 0) {
       throw new VfsErrnoError(
         Errno.EINVAL,
-        "Missing STAGE_CONTEXT exact fd, grants or image payload",
+        "Missing STAGE_CONTEXT exact fd, grants, endpoint fd or image payload",
       )
     }
     return { actions: [], preopens: [] }
@@ -572,16 +593,10 @@ function decodeStageContextPayload(
       ...(rights !== undefined ? { rights } : {}),
     })
   }
-  let sourceFds: number[] | undefined
-  if (hasSelectedFds) {
-    const count = cursor.readU16()
-    sourceFds = []
-    for (let i = 0; i < count; i++) {
-      sourceFds.push(cursor.readI32())
-    }
-  }
+  const sourceFds =
+    (flags & StageContextFlagBit.SELECTED_FDS) !== 0 ? readFdList(cursor) : undefined
   let guestFds: StageGuestFdSpec[] | undefined
-  if (hasGuestFds) {
+  if ((flags & StageContextFlagBit.HAS_GUEST_FDS) !== 0) {
     const count = cursor.readU16()
     guestFds = []
     for (let i = 0; i < count; i++) {
@@ -594,14 +609,19 @@ function decodeStageContextPayload(
     }
   }
   let expectedGrants: StageExpectedGrant[] | undefined
-  if (withExpectedGrants) {
+  if ((flags & StageContextFlagBit.WITH_EXPECTED_GRANTS) !== 0) {
     const grantCount = cursor.readU16()
     expectedGrants = []
     for (let i = 0; i < grantCount; i++) {
       expectedGrants.push({ fd: cursor.readI32(), slotIncarnation: cursor.readU32() })
     }
   }
-  const imageFrame = withImage ? readImageFrame(payload, cursor.offset) : undefined
+  const endpointFds =
+    (flags & StageContextFlagBit.WITH_ENDPOINT_FDS) !== 0 ? readFdList(cursor) : undefined
+  const imageFrame =
+    (flags & StageContextFlagBit.WITH_IMAGE) !== 0
+      ? readImageFrame(payload, cursor.offset)
+      : undefined
   if (imageFrame !== undefined) cursor.offset = imageFrame.offset
   if (cursor.offset !== payload.byteLength) {
     throw new VfsErrnoError(Errno.EINVAL, "Trailing bytes in STAGE_CONTEXT payload")
@@ -612,6 +632,7 @@ function decodeStageContextPayload(
     ...(sourceFds !== undefined ? { sourceFds } : {}),
     ...(guestFds !== undefined ? { guestFds } : {}),
     ...(expectedGrants !== undefined ? { expectedGrants } : {}),
+    ...(endpointFds !== undefined ? { endpointFds } : {}),
     ...(imageFrame === undefined ? {} : { image: imageFrame.image }),
   }
 }
@@ -836,21 +857,11 @@ export async function serveAuthorityFrame(
       const byContextKey = (frame.flags & StageContextFlagBit.BY_CONTEXT_KEY) !== 0
       const sameTask = (frame.flags & StageContextFlagBit.SAME_TASK) !== 0
       const dropCloexec = (frame.flags & StageContextFlagBit.DROP_CLOEXEC) !== 0
-      const withExpectedGrants = (frame.flags & StageContextFlagBit.WITH_EXPECTED_GRANTS) !== 0
-      const hasSelectedFds = (frame.flags & StageContextFlagBit.SELECTED_FDS) !== 0
       const hasMachineId = (frame.flags & StageContextFlagBit.HAS_MACHINE_ID) !== 0
-      const hasGuestFds = (frame.flags & StageContextFlagBit.HAS_GUEST_FDS) !== 0
       const includeCwd = (frame.flags & StageContextFlagBit.INCLUDE_CWD) !== 0
       const heldFds = (frame.flags & StageContextFlagBit.HELD_FDS) !== 0
-      const withImage = (frame.flags & StageContextFlagBit.WITH_IMAGE) !== 0
-      const { actions, preopens, sourceFds, guestFds, expectedGrants, image } =
-        decodeStageContextPayload(
-          frame.payload,
-          hasSelectedFds,
-          hasGuestFds,
-          withExpectedGrants,
-          withImage,
-        )
+      const { actions, preopens, sourceFds, guestFds, expectedGrants, endpointFds, image } =
+        decodeStageContextPayload(frame.payload, frame.flags)
       const task = unpackTaskBinding(frame.arg2)
       const staged = (await serve({
         type: "stageContext",
@@ -865,6 +876,7 @@ export async function serveAuthorityFrame(
         preopens,
         ...(sourceFds !== undefined ? { sourceFds } : {}),
         ...(heldFds ? { heldFds: true } : {}),
+        ...(endpointFds !== undefined ? { endpointFds } : {}),
         ...(guestFds !== undefined ? { guestFds } : {}),
         ...(hasMachineId ? { hasMachineId: true } : {}),
         includeCwd,

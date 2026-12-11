@@ -99,6 +99,7 @@ export class SpawnHost {
           preopens: req.preopens,
           ...(req.sourceFds !== undefined ? { sourceFds: req.sourceFds } : {}),
           ...(req.heldFds ? { heldFds: true } : {}),
+          ...(req.endpointFds !== undefined ? { endpointFds: req.endpointFds } : {}),
           ...(req.guestFds !== undefined ? { guestFds: req.guestFds } : {}),
           ...(req.hasMachineId ? { hasMachineId: true } : {}),
           ...(req.includeCwd !== undefined ? { includeCwd: req.includeCwd } : {}),
@@ -229,15 +230,15 @@ export class SpawnHost {
     else this.calls.lane++
   }
 
-  private async enterForkChild(
+  private enterForkChild(
     parentLaneId: number,
     childContext: number,
     childTaskPid: number,
     authorityTag: number,
-  ): Promise<bigint> {
+  ): bigint {
     const { dispatcher, processTable } = this.kernel
     const { parentContext, parentIncarnation } = dispatcher.prepareForkEnter(parentLaneId)
-    const child = await processTable.enterForkChild(
+    const child = processTable.enterForkChild(
       parentContext,
       parentIncarnation,
       childContext,

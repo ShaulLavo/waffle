@@ -154,11 +154,13 @@ local one, so a signal interrupts it with `EINTR` and a job stop parks it. A pip
 process's root notifies that word, so the wait sleeps until the pipe changes. A pipe from elsewhere
 notifies a word of its own, so the wait rechecks every 10 ms, as a local end of such a pipe does.
 Exec and spawn carry a relayed end by its kernel slot, and fork copies it with the rest of the
-table. The kernel clones the slot into the child, exec successor or fork child and reserves a ring
-reference of the end for that process through the page's map of the pipe, which the new table holds
-as its own: the end stays open until every process that holds
-it has closed it, and the parent's close never unmaps the child's end. The child's lanes reach the
-end through the relay. A successor whose exec rolls back releases its references. The child's
+table. The kernel clones the slot into the child or exec successor and reserves a ring reference
+of the end for that process through the page's map of the pipe, which the new table holds as its
+own: the end stays open until every process that holds it has closed it, and the parent's close
+never unmaps the child's end. A fork child exits with its parent, so it uses the parent's reference
+and its close releases nothing; its exec successor reserves its own for the ends it keeps by slot.
+The child's lanes reach the end through the relay. A successor whose exec rolls back releases its
+references. The child's
 reads and writes each take an `ENDPOINT_IO` round trip, which a ring-mapped end does not. Pipes a
 guest creates inside its own realm, which no page serves, hand the kernel no ring: their ends
 release themselves on close as before.

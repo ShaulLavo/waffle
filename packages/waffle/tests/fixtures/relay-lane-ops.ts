@@ -70,7 +70,9 @@ export const RelayLaneOp = {
   DESCRIBE_EXEC: "describe-exec",
   /**
    * Plan an exact spawn of the process's descriptors on the owner's root `transport`, as the image
-   * publishes it: the owner request and its attachment (`OwnerSpawnPlan`).
+   * publishes it: the owner request and its attachment (`OwnerSpawnPlan`). With `legacy`, the
+   * spawn names `fd` as the child's fd 1 and stages one file action, so the owner stages its
+   * context from the fds it names (`StageContextRequest.heldFds`).
    */
   PLAN_SPAWN: "plan-spawn",
   /**
@@ -149,7 +151,10 @@ export interface RelayLaneRequest {
   readonly pid?: number
   /** The guest fd an `IMPORT_ENDPOINT` binds the slot at. */
   readonly target?: number
-  /** A `SPAWN` names `fd` as the child's fd 1 (`SpawnRequest.fds`), not its exact descriptors. */
+  /**
+   * A `SPAWN` or `PLAN_SPAWN` names `fd` as the child's fd 1 (`SpawnRequest.fds`), not its exact
+   * descriptors.
+   */
   readonly legacy?: boolean
   /** A `PLAN_SPAWN`'s owner root transport. */
   readonly transport?: WorkerProcessTransport
