@@ -183,8 +183,9 @@ with it: the next open makes a fresh pipe. A reader sees end of file only once n
 as on Linux, and a reader that stays open while writers come and go keeps reading each new writer's
 bytes after that. The pipe stays charged to the root that made it: an end held in another root keeps
 the retired creator root's charge until it closes, as Linux keeps a pipe inode while any holder
-lives. Only the process that opened a FIFO end can use it for now: exec and spawn refuse a FIFO end
-with `ENOTSUP`, so `cat < fifo` fails its exec. Every other open
+lives. Exec, spawn and fork carry a FIFO end by its kernel slot. Every copy refers to the one open
+file description, which holds the end's place in the reader and writer counts, so the other side
+sees end of file or `EPIPE` only when the last copy in any process closes. Every other open
 path, such as `O_EMPTY_PATH`, a `posix_spawn` file action or the page's own file calls, refuses a
 FIFO with `ENOTSUP`, and so does a runtime whose page serves no pipes.
 
