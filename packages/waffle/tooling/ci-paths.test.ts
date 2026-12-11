@@ -1918,20 +1918,35 @@ test("leaf filters stay isolated from unrelated packages", () => {
     expect(selected("checksums", `packages/waffle/${path}`), path).toBe(true)
 })
 
-test("every browser runner step keeps its scratch under the runner's temp directory", () => {
-  // BrowserRunnerLifecycle puts its profiles and bundles under STORAGE_SCRATCH_ROOT; a hosted
-  // runner cannot create the local default.
-  const commands = ["bun run test:browser", "bun run programs:browser"]
+test("browser suite steps keep their scratch under the runner's temp directory", () => {
+  // String-based: the suites spawn their BrowserRunnerLifecycle runners by path, so no import
+  // graph reaches the lifecycle. Every spelling that starts such a runner counts.
+  const suites = [
+    /\bbun run (?:--cwd packages\/waffle )?test:browser\b/,
+    /\bbun run programs:browser\b/,
+    /\bbun tools\/family-browser\.ts\b/,
+  ]
+  // A runner launched directly counts when it drives the lifecycle itself.
+  const direct = /\bbun (\S+-browser-runner\.ts)\b/g
+  const launches = (run: string) =>
+    suites.some((suite) => suite.test(run)) ||
+    Array.from(run.matchAll(direct), (match) => match[1]!).some((path) =>
+      readFileSync(join(repoRoot, path), "utf8").includes("BrowserRunnerLifecycle"),
+    )
   const steps = Object.values(jobs).flatMap((job) => {
     const jobSteps = record(job).steps
     return Array.isArray(jobSteps) ? jobSteps.map(record) : []
   })
-  const runners = steps.filter((step) =>
-    commands.some((command) => String(step.run ?? "").includes(command)),
-  )
+  const runners = steps.filter((step) => launches(String(step.run ?? "")))
   expect(runners.length).toBeGreaterThanOrEqual(3)
   for (const step of runners)
     expect(record(step.env).STORAGE_SCRATCH_ROOT, String(step.name)).toBe("${{ runner.temp }}")
+  // Python's browser gates run their own Playwright pages, and this runner takes its own root.
+  expect(launches("bun run --cwd packages/python test:browser -- chromium")).toBe(false)
+  expect(launches("bun packages/waffle/tests/c-threads-runtime-browser-runner.ts")).toBe(false)
+  expect(
+    launches("bun packages/waffle/tests/notification-fairness-browser-runner.ts chromium"),
+  ).toBe(true)
 })
 
 test("family acceptance runs in Chromium once every base family is built", () => {
@@ -1971,10 +1986,13 @@ test("family acceptance runs in Chromium once every base family is built", () =>
   expect(programsSteps[keyIndex]?.if).toBe(allFamilies)
   expect(restoreIndex).toBeGreaterThan(keyIndex)
   // The browser jobs' cache key, so the Chromium download is shared.
-  for (const steps of [browserParallelSteps, browserWebkitSteps])
-    expect(programsSteps[keyIndex]?.run).toBe(
-      steps.find((step) => step.id === "playwright-cache")?.run,
-    )
+  // Every copy of the cache-key script matches, so each restore finds the browser jobs' cache.
+  const keyScripts = [
+    browserParallelSteps.find((step) => step.id === "playwright-cache"),
+    browserWebkitSteps.find((step) => step.id === "playwright-cache"),
+    coreSteps.find((step) => step.id === "site-playwright-cache"),
+  ]
+  for (const step of keyScripts) expect(programsSteps[keyIndex]?.run).toBe(step?.run)
   expect(record(programsSteps[restoreIndex]?.with).key).toBe(
     "${{ steps.family-playwright-cache.outputs.key }}",
   )

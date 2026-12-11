@@ -1,6 +1,6 @@
 import { lstat, mkdir, mkdtemp, realpath, rm, stat } from "node:fs/promises"
 import { resolve } from "node:path"
-import { homedir } from "node:os"
+import { tmpdir } from "node:os"
 import { chromium, firefox, webkit, type Browser, type BrowserContext } from "playwright"
 import { SerializableAggregateError } from "./error-serialization.js"
 import { boundWebKitError } from "./webkit-diagnostics.js"
@@ -88,6 +88,20 @@ async function closeMatchingResource<T extends Browser | BrowserContext>(
     if (allocated === resource) await stopBrowserResource(owners, owner, undefined, orphans)
   }
 }
+/** The longest real path a browser's TMPDIR may have: longer ones break its socket paths. */
+const BROWSER_TMPDIR_MAX_BYTES = 48
+
+/**
+ * Where a runner keeps its scratch when the caller names no root: `STORAGE_SCRATCH_ROOT`, else the
+ * system temporary directory, which honours `TMPDIR`.
+ */
+export function defaultScratchRoot(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  temporary: () => string = tmpdir,
+): string {
+  return env.STORAGE_SCRATCH_ROOT ?? temporary()
+}
+
 /** Register ownership before allocation. Unconfirmed shutdown stops admission;
  * bounded cleanup attempts every resource, retaining profiles for outer teardown. */
 export class BrowserRunnerLifecycle {
@@ -163,7 +177,10 @@ export class BrowserRunnerLifecycle {
     if (!process.env.TMPDIR) return false
     try {
       const resolved = await realpath(process.env.TMPDIR)
-      return Buffer.byteLength(resolved, "utf8") <= 48 && (await stat(resolved)).isDirectory()
+      return (
+        Buffer.byteLength(resolved, "utf8") <= BROWSER_TMPDIR_MAX_BYTES &&
+        (await stat(resolved)).isDirectory()
+      )
     } catch {
       return false
     }
@@ -174,11 +191,7 @@ export class BrowserRunnerLifecycle {
     else process.env.TMPDIR = this.previousTmp
     this.ownedTmp = false
   }
-  async init(
-    root = process.env.STORAGE_SCRATCH_ROOT ??
-      process.env.TMPDIR ??
-      (process.platform === "darwin" ? resolve(homedir(), "tmp") : "/work/tmp"),
-  ): Promise<void> {
+  async init(root = defaultScratchRoot()): Promise<void> {
     this.scratch = await this.directory(root, "w-")
     // The remote dispatcher or an embedding caller already owns a physically short
     // TMPDIR. Do not add another profile component or mutate process-global TMPDIR.
@@ -186,8 +199,12 @@ export class BrowserRunnerLifecycle {
       this.interruption === "caller" ||
       (Boolean(process.env.TMPDIR) && process.env.TMPDIR === process.env.SCRATCH)
     if (keepExistingTmp && (await this.hasShortTmpDir())) return
-    if (Buffer.byteLength(await realpath(this.scratch), "utf8") > 48)
-      throw new Error("Use a data-drive scratch root short enough for a <=48-byte browser TMPDIR")
+    const scratch = await realpath(this.scratch)
+    const bytes = Buffer.byteLength(scratch, "utf8")
+    if (bytes > BROWSER_TMPDIR_MAX_BYTES)
+      throw new Error(
+        `Browser scratch ${scratch} is ${bytes} bytes, over the ${BROWSER_TMPDIR_MAX_BYTES}-byte browser TMPDIR limit: set STORAGE_SCRATCH_ROOT to a shorter directory`,
+      )
     this.assertLive()
     this.previousTmp = process.env.TMPDIR
     this.ownedTmp = true

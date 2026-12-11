@@ -6,7 +6,11 @@ import { mkdir, mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { resolve } from "node:path"
 import { NO_SESSION_BUS } from "../testing/browser-session-bus.ts"
-import { engines, BrowserRunnerLifecycle } from "../testing/browser-runner-lifecycle.ts"
+import {
+  defaultScratchRoot,
+  engines,
+  BrowserRunnerLifecycle,
+} from "../testing/browser-runner-lifecycle.ts"
 import { browserLaunchTimeoutMs } from "../testing/browser-timeouts.ts"
 import type { BrowserResourceOwner } from "../testing/process-recycling-browser-runner-control.ts"
 import { CHILD_LIMIT_MS, SUBPROCESS_TEST_MS } from "./subprocess-caps.ts"
@@ -171,12 +175,14 @@ for (const engine of ["chromium", "firefox", "webkit"] as const) {
   for (const args of [undefined, swiftShaderArgs] as const) {
     test(`persistent ${engine} preserves profile and owned paths with ${args ? "explicit" : "default"} args`, async () => {
       const lifecycle = new BrowserRunnerLifecycle()
-      lifecycle.scratch = "/work/tmp/gpu-async-launch"
+      // Placeholders only: the launch is mocked, so neither path is created.
+      lifecycle.scratch = resolve(tmpdir(), "gpu-async-launch")
+      const exactProfile = resolve(tmpdir(), "exact-profile")
       const launch = spyOn(engines[engine], "launchPersistentContext").mockRejectedValue(
         new Error("launch boundary"),
       )
       try {
-        await expect(lifecycle.persistent(engine, "/work/tmp/exact-profile", args)).rejects.toThrow(
+        await expect(lifecycle.persistent(engine, exactProfile, args)).rejects.toThrow(
           "launch boundary",
         )
         const options = {
@@ -196,7 +202,7 @@ for (const engine of ["chromium", "firefox", "webkit"] as const) {
         const tagSwitch = engine === "chromium" ? [`--waffle-browser-process=${tag}`] : []
         const expectedArgs = Array.from(args ?? []).concat(tagSwitch)
         expect(launch.mock.calls[0]).toEqual([
-          "/work/tmp/exact-profile",
+          exactProfile,
           {
             ...options,
             env: {
@@ -256,6 +262,27 @@ async function fillProfile(profile: string): Promise<void> {
     for (let file = 0; file < 100; file++) await writeFile(resolve(cache, `f${file}`), "x")
   }
 }
+test("the default scratch root is STORAGE_SCRATCH_ROOT, else the system temporary directory", () => {
+  const temporary = () => "/system-temp"
+  expect(defaultScratchRoot({ STORAGE_SCRATCH_ROOT: "/chosen" }, temporary)).toBe("/chosen")
+  expect(defaultScratchRoot({}, temporary)).toBe("/system-temp")
+  expect(defaultScratchRoot({ TMPDIR: "/ignored-here" }, temporary)).toBe("/system-temp")
+})
+
+test("a scratch root too long for a browser TMPDIR names the variable to set", async () => {
+  const base = await mkdtemp(resolve(tmpdir(), "vfs-long-"))
+  const lifecycle = new BrowserRunnerLifecycle(60_000)
+  try {
+    const root = resolve(base, "x".repeat(48))
+    await expect(lifecycle.init(root)).rejects.toThrow(
+      /over the 48-byte browser TMPDIR limit: set STORAGE_SCRATCH_ROOT/,
+    )
+  } finally {
+    await lifecycle.close()
+    await rm(base, { recursive: true, force: true })
+  }
+})
+
 test("concurrent removal of a profile and its scratch directory removes both", async () => {
   const root = await mkdtemp(resolve(tmpdir(), "vfs-remove-"))
   try {
