@@ -1,3 +1,4 @@
+import type { OpenOptions } from "./types.js"
 import { concatBytes } from "./bytes.js"
 import type { ProcState } from "../proc/directory/procfs-rows.js"
 
@@ -11,7 +12,7 @@ export interface ProcfsProcessSnapshot {
   readonly pgid: number
   readonly sid: number
   readonly state: ProcState
-  /** Exited and not yet reaped: only `status` remains. */
+  /** Exited and not yet reaped: the descriptor table is empty. */
   readonly zombie: boolean
   readonly uid: number
   readonly gid: number
@@ -24,7 +25,11 @@ export interface ProcfsProcessSnapshot {
   readonly started: number
   /** Absent until the image resolves, or for a program with no file: then there is no `exe`. */
   readonly exePath?: Uint8Array
-  readonly fds: readonly { readonly fd: number; readonly label: Uint8Array }[]
+  readonly fds: readonly {
+    readonly fd: number
+    readonly access: OpenOptions["access"]
+    readonly label: Uint8Array
+  }[]
 }
 
 const utf8Encoder = new TextEncoder()
