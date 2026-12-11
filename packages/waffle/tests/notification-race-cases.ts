@@ -1,7 +1,11 @@
 import { VfsRuntimeClient, reapVfsIdentity, revokeVfsIdentity } from "../vfs/runtime-bridge.js"
 import { createTestVfsPair } from "./vfs-test-fs.js"
 import { NOTIFICATION_STATE_BYTES, notificationParker } from "./fixtures/notification-park.js"
-import { NotificationCell, NotificationRelayType } from "../browser/notification-layout.js"
+import {
+  NotificationCell,
+  NotificationFence,
+  NotificationRelayType,
+} from "../browser/notification-layout.js"
 import type { NotificationRelayNotice } from "../browser/notification-relay.js"
 
 /** How long a wait for an expected publication may hang before the case fails. */
@@ -26,7 +30,7 @@ async function forward(
   park: () => void,
   settle: boolean,
 ): Promise<number> {
-  const before = Atomics.load(state, 0)
+  const before = Atomics.load(state, NotificationCell.Sequence)
   park()
   // Odd handoffs give the relay time to block in its waiter first, so the notify below lands
   // on an idle relay; even ones race the park message.
@@ -36,7 +40,7 @@ async function forward(
   const notified = Atomics.notify(word, 0)
   // A finite native wait changes timer scheduling and can mask the lost dispatch
   // wake. Bound the test from JavaScript instead.
-  const waiting = Atomics.waitAsync(state, 0, before)
+  const waiting = Atomics.waitAsync(state, NotificationCell.Sequence, before)
   let timer: ReturnType<typeof setTimeout> | undefined
   const timeout = new Promise<never>((_, reject) => {
     timer = setTimeout(
@@ -105,7 +109,7 @@ export async function notificationRelayRaceCase(
     }
     return { iterations, topUp: iteration - iterations, blocked, unblocked }
   } finally {
-    Atomics.store(state, 1, 1)
+    Atomics.store(state, NotificationCell.Fence, NotificationFence.Closed)
     channel.port2.close()
     worker.terminate()
   }
@@ -129,17 +133,25 @@ async function relayConnection(
       notificationParker(state, (request) => channel.port2.postMessage(request), values),
     /** The guest disposes its connection. The relay handles requests in order and publishes
      * nothing once it reports the disposal, so the sequence is final when this resolves. */
-    dispose(): Promise<void> {
-      return new Promise((resolve, reject) => {
-        worker.onmessage = ({ data }: MessageEvent<NotificationRelayNotice>) => {
-          if (data.type === "disposed") resolve()
-          else reject(Error(`the relay reported ${data.type} instead of the disposal`))
-        }
-        channel.port2.postMessage({ type: NotificationRelayType.Dispose })
-      })
+    async dispose(): Promise<void> {
+      const reported = Promise.withResolvers<void>()
+      worker.onmessage = ({ data }: MessageEvent<NotificationRelayNotice>) => {
+        if (data.type === "disposed") reported.resolve()
+        else reported.reject(Error(`the relay reported ${data.type} instead of the disposal`))
+      }
+      const timer = setTimeout(
+        () => reported.reject(Error(`the relay did not report the disposal in ${HANG_CAP_MS} ms`)),
+        HANG_CAP_MS,
+      )
+      channel.port2.postMessage({ type: NotificationRelayType.Dispose })
+      try {
+        await reported.promise
+      } finally {
+        clearTimeout(timer)
+      }
     },
     close() {
-      Atomics.store(state, 1, 1)
+      Atomics.store(state, NotificationCell.Fence, NotificationFence.Closed)
       channel.port2.close()
       worker.terminate()
     },
@@ -194,7 +206,7 @@ export async function notificationRevokeParkCase(helperUrl: string) {
       // A reap follows a revoke; revoke first, so only the reap's own advance can wake here.
       if (name === "reap") revokeVfsIdentity(pair.client)
       const observed = Atomics.load(cells, 3)
-      const sequence = Atomics.load(relay.state, 0)
+      const sequence = Atomics.load(relay.state, NotificationCell.Sequence)
       revoke(pair.client)
       relay.parker(() => [observed]).park()
       if (!(await published(relay.state, sequence)))
