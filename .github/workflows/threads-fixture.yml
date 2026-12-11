@@ -21,12 +21,12 @@ env:
 jobs:
   producer:
     if: ${{ (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2604
     timeout-minutes: 10
     outputs:
       artifact-id: ${{ steps.fixture.outputs.artifact-id }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: useblacksmith/checkout@v1
       - uses: ./.github/actions/release-downloads
       - uses: ./.github/actions/setup-tools
         with:

@@ -55,7 +55,7 @@ env:
 jobs:
   release:
     name: Qualify and stage program families
-    runs-on: ubuntu-26.04
+    runs-on: blacksmith-4vcpu-ubuntu-2604
     outputs:
       source_commit: ${{ steps.source.outputs.commit }}
       staged_artifact: ${{ steps.staged.outputs.artifact-id }}
@@ -66,7 +66,7 @@ jobs:
       ALLOW_COPYLEFT: ${{ inputs.allow_copyleft }}
       WASI_SDK_PATH: ${{ github.workspace }}/.build/wasi-sdk-34.0-x86_64-linux
     steps:
-      - uses: actions/checkout@v4
+      - uses: useblacksmith/checkout@v1
         with:
           fetch-depth: 0
           ref: refs/tags/${{ inputs.tag }}
@@ -252,7 +252,7 @@ jobs:
     name: Publish the staged program families
     needs: release
     if: inputs.publish
-    runs-on: ubuntu-26.04
+    runs-on: blacksmith-4vcpu-ubuntu-2604
     permissions:
       actions: read
       contents: write
@@ -261,7 +261,7 @@ jobs:
       SOURCE_COMMIT: ${{ needs.release.outputs.source_commit }}
       STAGED_NPM_SHA256: ${{ needs.release.outputs.npm_receipt_sha256 }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: useblacksmith/checkout@v1
         with:
           fetch-depth: 0
           ref: ${{ needs.release.outputs.source_commit }}

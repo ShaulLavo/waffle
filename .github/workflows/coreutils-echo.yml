@@ -12,7 +12,7 @@ env:
 
 jobs:
   echo-process:
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2604
     timeout-minutes: 20
     env:
       BUN_VERSION: "1.4.4"
@@ -20,7 +20,7 @@ jobs:
       WASI_SDK_PATH: ${{ github.workspace }}/.build/wasi-sdk-34.0-x86_64-linux
       ECHO_XARGS_ARTIFACT: ${{ github.workspace }}/.build/xargs-process-input
     steps:
-      - uses: actions/checkout@v4
+      - uses: useblacksmith/checkout@v1
       - uses: ./.github/actions/release-downloads
       - uses: ./.github/actions/setup-tools
         with:

@@ -14,7 +14,7 @@ jobs:
   qualify:
     name: Require successful main CI for the version commit
     if: github.repository == 'waffle-computer/kernel'
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2604
     timeout-minutes: 95
     permissions:
       actions: read
@@ -22,7 +22,7 @@ jobs:
     outputs:
       version_changed: ${{ steps.version.outputs.changed }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: useblacksmith/checkout@v1
         with:
           ref: ${{ github.sha }}
           fetch-depth: 2
@@ -68,7 +68,7 @@ jobs:
     name: Publish Waffle packages and relay binaries
     needs: qualify
     if: needs.qualify.result == 'success' && needs.qualify.outputs.version_changed == 'true'
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2604
     timeout-minutes: 45
     permissions:
       contents: write
@@ -80,7 +80,7 @@ jobs:
       BUN_VERSION: "1.4.4"
       CARGO_TARGET_DIR: ${{ github.workspace }}/packages/waffle/target
     steps:
-      - uses: actions/checkout@v4
+      - uses: useblacksmith/checkout@v1
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0

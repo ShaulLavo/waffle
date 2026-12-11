@@ -27,7 +27,7 @@ env:
 jobs:
   artifacts:
     name: Shared CI artifacts
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 30
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     outputs:
@@ -69,7 +69,7 @@ jobs:
       need_rust_wasip1: ${{ steps.select.outputs.need_rust_wasip1 }}
       need_wasi_libc: ${{ steps.select.outputs.need_wasi_libc }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: useblacksmith/checkout@v1
       - uses: dorny/paths-filter@v3
         id: paths
         continue-on-error: true
@@ -1223,7 +1223,7 @@ jobs:
   core:
     name: Core
     needs: artifacts
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 30
     permissions:
       contents: read
@@ -1231,7 +1231,7 @@ jobs:
     outputs:
       report_artifact: ${{ steps.standards-report-upload.outcome == 'success' && steps.standards-report-upload.outputs.artifact-id != '' && format('standards-report-{0}', github.run_attempt) || '' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: useblacksmith/checkout@v1
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -1607,12 +1607,12 @@ jobs:
   programs:
     name: Programs
     needs: artifacts
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     # Hang cap, not a speed target: the full program suite takes up to ~25 minutes with warm caches.
     timeout-minutes: 45
     if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.artifacts.outputs.any_program == 'true'
     steps:
-      - uses: actions/checkout@v4
+      - uses: useblacksmith/checkout@v1
       - uses: ./.github/actions/release-downloads
       - uses: ./.github/actions/setup-tools
         with:
@@ -2647,11 +2647,11 @@ jobs:
     name: Browser (Chromium and Firefox)
     needs: artifacts
     # Playwright 1.65.2 browsers are proven on Ubuntu 24.04; move the pin deliberately with a green run.
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 45
     if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.artifacts.outputs.browser_or_git == 'true'
     steps:
-      - uses: actions/checkout@v4
+      - uses: useblacksmith/checkout@v1
       - uses: ./.github/actions/release-downloads
       - uses: ./.github/actions/setup-tools
         with:
@@ -2819,12 +2819,12 @@ jobs:
     name: Browser (WebKit, reporter and libc)
     needs: artifacts
     # Playwright 1.65.2 browsers are proven on Ubuntu 24.04; move the pin deliberately with a green run.
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     # Runner-pool cost guard; storage has case/phase hang guards.
     timeout-minutes: 45
     if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && (needs.artifacts.outputs.libc_or_browser == 'true' || needs.artifacts.outputs.python_browser == 'true')
     steps:
-      - uses: actions/checkout@v4
+      - uses: useblacksmith/checkout@v1
       - uses: ./.github/actions/release-downloads
       - uses: ./.github/actions/setup-tools
         with:
@@ -3132,11 +3132,11 @@ jobs:
   relay-server:
     name: Native relay server
     needs: artifacts
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 45
     if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.artifacts.outputs.relay_server == 'true'
     steps:
-      - uses: actions/checkout@v4
+      - uses: useblacksmith/checkout@v1
       - uses: ./.github/actions/relay-cargo-cache
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -3221,11 +3221,11 @@ jobs:
   wafflify:
     name: Wafflify
     needs: artifacts
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 20
     if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.artifacts.outputs.wafflify == 'true'
     steps:
-      - uses: actions/checkout@v4
+      - uses: useblacksmith/checkout@v1
       - name: Cache Rust toolchain, Cargo registry and wafflify builds
         uses: actions/cache@v4
         with:
@@ -3262,7 +3262,7 @@ jobs:
     name: Complete CI gate
     needs: [artifacts, core, programs, browser-parallel, browser-webkit, relay-server, wafflify]
     if: always()
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 5
     steps:
       - name: Require a ready PR
@@ -3401,7 +3401,7 @@ jobs:
     needs: [artifacts, core, programs, browser-parallel, browser-webkit, relay-server, wafflify, gate]
     if: always()
     continue-on-error: true
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 5
     permissions:
       pull-requests: write
