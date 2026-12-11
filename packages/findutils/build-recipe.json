@@ -15,14 +15,8 @@
   "wasiLibc": "2e6fb9d8ee0c",
   "maxMemoryBytes": 268435456,
   "toolRecipe": "scripts/build-findutils.ts",
-  "sourceVerification": [
-    "scripts/test-find-source.ts",
-    "scripts/test-xargs-source.ts"
-  ],
-  "generatedOutputs": [
-    "find.wasm",
-    "xargs.wasm"
-  ],
+  "sourceVerification": ["scripts/test-find-source.ts", "scripts/test-xargs-source.ts"],
+  "generatedOutputs": ["find.wasm", "xargs.wasm"],
   "note": "Active recipe uses the singular shared helper; no installer, public package or produced guest is claimed.",
   "upstream": "uutils/findutils",
   "revision": "505421d4e03586efeb7b9c55adf057599e192e0a",
@@ -30,7 +24,7 @@
   "patches": {
     "find": {
       "path": "vendor/uutils-find/wasi.patch",
-      "sha256": "49bbf7a6ab8b05685efc50ef892829cecb2091fe2830ea4ce859dcc2828000d7"
+      "sha256": "bd00f0dde81393020ec3e5c93c071ede168564da9e8d57fe0f6367a4c57dd4bf"
     },
     "xargs": {
       "path": "vendor/uutils-xargs/wasi.patch",
