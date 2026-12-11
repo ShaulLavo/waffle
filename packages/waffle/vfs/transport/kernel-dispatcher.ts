@@ -89,8 +89,8 @@ import {
   type LaneWordWait,
 } from "./lane-layout.js"
 import type { LaneSupervisor } from "./supervisor.js"
-import { NodeKinds } from "../../core/node-kinds.js"
-import { OfdResourceKind, type CanonicalOfdResource } from "../kernel/ofd.js"
+import { endpointStat, statedFile } from "../kernel/ofd-metadata.js"
+import { OfdResourceKind } from "../kernel/ofd.js"
 import type { EndpointRelease } from "../kernel/endpoint-holds.js"
 import { ReleaseHandover } from "./release-handover.js"
 
@@ -131,13 +131,6 @@ const AUTHORITY_CONTEXT = -1
 export const DOORBELL_RECHECK_MS = 250
 
 type FrameSendOutcome = "acked_continue" | "acked_stop" | "retracted"
-
-/** The inode a description stats as: its file, or a FIFO end's FIFO, which its node retains. */
-function statedFile(resource: CanonicalOfdResource): VfsOpenFile | undefined {
-  if (resource.kind === OfdResourceKind.VFS) return resource.file
-  if (resource.kind === OfdResourceKind.PIPE_END) return resource.fifo?.node.inode
-  return undefined
-}
 
 /**
  * Event-driven kernel-side syscall dispatcher (Spec Section 10).
@@ -989,25 +982,7 @@ export class VfsKernelDispatcher {
     const entry = this.requireFdEntry(state, Number(req.arg0), FD_RIGHT_STAT)
     const file = statedFile(entry.ofd.resource)
     if (file === undefined) {
-      const kind: PathStat["kind"] =
-        entry.ofd.resource.kind === OfdResourceKind.SOCKET_END ? NodeKinds.SOCKET : NodeKinds.FIFO
-      const mode = 0o600
-      const now = BigInt(Date.now()) * 1_000_000n
-      const synth: PathStat = {
-        ino: entry.ofd.id,
-        dev: 0n,
-        kind,
-        mode,
-        uid: req.caller.uid,
-        gid: req.caller.gid,
-        nlink: 1n,
-        size: 0n,
-        blocks: 0n,
-        atimeNs: now,
-        mtimeNs: now,
-        ctimeNs: now,
-        version: { file: entry.ofd.label, entry: "", content: "0", metadata: "0" },
-      }
+      const synth = endpointStat(entry.ofd, req.caller)
       this.finishOk(state, 0n, encodePathStat(synth, state.view.payload))
       return
     }

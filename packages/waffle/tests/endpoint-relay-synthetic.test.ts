@@ -275,18 +275,21 @@ for (const microseconds of [0, 150, 300, 600]) {
 }
 
 test(
-  "a close while B waits for A's post fails B's operation, and the late post is dropped",
+  "a read waiting for its cursor post survives last close and releases the cursor after the read",
   async () => {
-    await withRelayLanes(async ({ a, b, cursors, releasedCursors, holdNotices }) => {
+    await withRelayLanes(async (lanes) => {
+      const { a, b, cursors, cursorRequests, releasedCursors, holdNotices } = lanes
+      const text = syntheticFileText(SyntheticFile.HOSTS, a.fs.machineId)!
       const { deliver } = holdNotices()
       const fd = openPath(a, etc(SyntheticFile.HOSTS), SYNTHETIC_RIGHTS)
       const reply = b.run<ReadResult>(RelayLaneOp.READ, fd, { count: 4 })
-      await blockedWindow()
+      await eventually(() => cursorRequests.length, 1)
       expect(a.call("fd_close", fd)).toBe(0)
-      expect((await reply).errno).toBe(EBADF)
-      await eventually(() => releasedCursors.length, 1)
-      expect(cursors.releasedEarly).toBe(1)
+      expect(releasedCursors).toEqual([])
       deliver()
+      expect(await reply).toEqual({ errno: 0, text: text.slice(0, 4) })
+      await eventually(() => releasedCursors.length, 1)
+      expect(releasedCursors).toEqual(cursorRequests)
       expect(cursors.size).toBe(0)
       expect(cursors.releasedEarly).toBe(0)
     })

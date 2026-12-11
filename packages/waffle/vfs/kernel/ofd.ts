@@ -56,6 +56,7 @@ import {
   type PipeRingBinding,
 } from "./endpoint-holds.js"
 import type { FifoEnd } from "./fifo.js"
+import { statusFlags } from "./ofd-metadata.js"
 import { slotMetaForResource } from "./ofd-slot-meta.js"
 export {
   FD_RIGHT_IOCTL,
@@ -106,10 +107,6 @@ export function openRightsForAccess(
   if (access === OpenAccess.WRITE || access === OpenAccess.READWRITE) rights |= FD_RIGHT_WRITE
   return rights
 }
-
-const STATUS_FLAG_RDONLY = 0x0
-const STATUS_FLAG_WRONLY = 0x1
-const STATUS_FLAG_RDWR = 0x2
 
 export { OfdResourceKind }
 
@@ -503,20 +500,6 @@ export interface FdSlotReservation {
   readonly fd: number
   commit(ofd: CanonicalOfd, options?: SlotInstallOptions): number
   release(): void
-}
-
-function accessStatusBits(ofd: CanonicalOfd): number {
-  const res = ofd.resource
-  if (res.kind === OfdResourceKind.PIPE_END && res.fifo?.access === OpenAccess.READWRITE) {
-    return STATUS_FLAG_RDWR
-  }
-  if (res.kind === OfdResourceKind.PIPE_END) {
-    return res.direction === PipeDirection.READ ? STATUS_FLAG_RDONLY : STATUS_FLAG_WRONLY
-  }
-  if (res.kind !== OfdResourceKind.VFS) return STATUS_FLAG_RDWR
-  if (res.file.access === OpenAccess.READ) return STATUS_FLAG_RDONLY
-  if (res.file.access === OpenAccess.WRITE) return STATUS_FLAG_WRONLY
-  return STATUS_FLAG_RDWR
 }
 
 /** A duplicate is never itself a preopen: preopen discovery belongs to the announced slot. */
@@ -1322,14 +1305,7 @@ export class ProcessFdTable {
   }
 
   getStatusFlags(fd: number, call?: DescriptorBorrow): number {
-    const ofd = this.require(fd, undefined, call).ofd
-    let flags = accessStatusBits(ofd)
-    if (ofd.nonBlock) flags |= STATUS_FLAG_NONBLOCK
-    if (ofd.resource.kind === OfdResourceKind.VFS) {
-      if (ofd.resource.file.append) flags |= STATUS_FLAG_APPEND
-      if (ofd.resource.file.syncOnWrite) flags |= STATUS_FLAG_SYNC
-    }
-    return flags
+    return statusFlags(this.require(fd, undefined, call).ofd)
   }
 
   /**
