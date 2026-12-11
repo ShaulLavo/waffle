@@ -42,14 +42,13 @@ import {
   preparedReceiptOf,
   preparedReference,
   wafflifyCacheIdentity,
+  wafflifyExecutable,
   wafflifyPreparation,
   type WafflifyProcessOperation,
 } from "./program-wafflify.ts"
 
-/** The first staging run in a process builds the native CLI unless `WAFFLIFY_EXECUTABLE` names
- * one, and a cold checkout's release build outlasts Bun's five-second default. Any staging test
- * may run first, so each gets a hang cap that covers the build. */
-const staging = { timeout: 300_000 }
+// Build the native CLI before any test runs; see `wafflifyExecutable`.
+wafflifyExecutable()
 
 function scratch<T>(run: (directory: string) => T): T {
   const parent = resolve(import.meta.dirname, "../.build")
@@ -120,7 +119,8 @@ int main(void) {
   return staged(directory, source)
 }
 
-test("a prepared continuation fork returns -1 and sets errno to ENOSYS", staging, async () => {
+// A cold build downloads and verifies the pinned sysroot before linking the guest.
+test("a prepared continuation fork returns -1 with ENOSYS", { timeout: 300_000 }, async () => {
   const { bytes, step } = scratch(forkFixture)
   assert.equal(step.receipt.fork, FORK_PROFILE)
   const program = { path: "/bin/fork", source: async () => bytes, prepared: step.receipt }
@@ -136,7 +136,7 @@ test("a prepared continuation fork returns -1 and sets errno to ENOSYS", staging
   }
 })
 
-test("staging prepares the stripped program and publishes its receipt module", staging, () => {
+test("staging prepares the stripped program and publishes its receipt module", () => {
   scratch((directory) => {
     const { receipt, output, bytes, strip, step } = staged(directory, cappedWasiFixture)
     assert.equal(step.operation, wafflifyPreparation.kind)
@@ -168,7 +168,7 @@ test("staging prepares the stripped program and publishes its receipt module", s
   })
 })
 
-test("the step's validator refuses another tool, rewriter, receipt or profile", staging, () => {
+test("the step's validator refuses another tool, rewriter, receipt or profile", () => {
   scratch((directory) => {
     const { receipt, bytes, optimized, strip, step } = staged(directory, cappedWasiFixture)
     const zero = { bytes: 8, sha256: "0".repeat(64) }
@@ -229,7 +229,7 @@ test("the step's validator refuses another tool, rewriter, receipt or profile", 
   })
 })
 
-test("a prepared program's symbols bind through the receipt's function map", staging, () => {
+test("a prepared program's symbols bind through the receipt's function map", () => {
   scratch((directory) => {
     const names = ["_start", "outer", "inner_trap"]
     const { receipt, output, bytes } = staged(directory, namedWasiFixture(names), true)
@@ -258,7 +258,7 @@ test("a prepared program's symbols bind through the receipt's function map", sta
   })
 })
 
-test("release refuses a packed program prepared under another wafflify revision", staging, () => {
+test("release refuses a packed program prepared under another wafflify revision", () => {
   scratch((directory) => {
     const { receipt, optimized, strip, step } = staged(directory, cappedWasiFixture)
     const derivation = resolve(directory, "dist/program-program.json")
