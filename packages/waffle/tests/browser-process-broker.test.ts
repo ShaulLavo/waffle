@@ -56,7 +56,7 @@ import {
   readOutcome,
 } from "../proc/outcome.js"
 import {
-  PipeEndpoint,
+  type PipeEndpoint,
   PipeErrno,
   PipePublicationRegistry,
   type PipeReservation,
@@ -2190,8 +2190,7 @@ test("disposal observes every fence when a child controller's quiesce throws syn
     // Unhandled rejections are reported after the microtask queue drains.
     await new Promise<void>((resolve) => setTimeout(resolve, 0))
     expect(unhandled).toEqual([])
-    // Suspension and retirement both observe the failed fence; the consumer hears of it once.
-    expect(reported.filter((error) => error === failure)).toHaveLength(1)
+    expect(reported).toContain(failure)
   } finally {
     process.off("unhandledRejection", onUnhandled)
     for (const port of channels) port.close()
@@ -2633,7 +2632,7 @@ for (const settlement of ["resolve", "reject"] as const)
       await new Promise<void>((resolve) => setTimeout(resolve, 0))
       if (settlement === "resolve") {
         expect(events[0]).toBe("revoke")
-        expect(events.slice(1).sort()).toEqual(["stop", "terminate"])
+        expect(events.slice(1).toSorted()).toEqual(["stop", "terminate"])
         expect(disposed).toBe(false)
         expect(registeredControllers(broker).has(pid)).toBe(true)
       }

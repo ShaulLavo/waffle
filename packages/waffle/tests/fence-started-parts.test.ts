@@ -1,5 +1,9 @@
 import { afterEach, beforeEach, expect, test } from "bun:test"
-import { buildProcessFence } from "../browser/process-broker/broker-helpers.js"
+import {
+  buildProcessFence,
+  wrapExternalLaunchHandle,
+} from "../browser/process-broker/broker-helpers.js"
+import type { NativeStopHandle } from "../browser/process-broker/native-consumers.js"
 import { joinStarted } from "../proc/supervisor/join-started.js"
 
 // A fence that throws partway joins every part it began before the throw: the throw is the
@@ -105,4 +109,28 @@ test("a fence that begins nothing joins its command exec synchronously", () => {
   })
   expect(fence).toBeUndefined()
   expect(joined).toBe(1)
+})
+
+test("a launch handle whose controller stop throws observes the owned stop it began", async () => {
+  const thrown = new Error("controller stop threw")
+  const owned = new Error("owned stop failed")
+  let settled = 0
+  const handle = wrapExternalLaunchHandle({
+    pid: 2,
+    ownedHandle: { terminate: () => laterRejection(owned) } as unknown as NativeStopHandle,
+    controllerStop() {
+      throw thrown
+    },
+    onComplete() {},
+    onSettled: () => {
+      settled++
+    },
+    trackStopping() {},
+    deleteStopping() {},
+  })
+  expect(() => handle.terminate()).toThrow(thrown)
+  expect(settled).toBe(1)
+  await Bun.sleep(5)
+  await afterUnhandledCheck()
+  expect(unhandled).toEqual([])
 })

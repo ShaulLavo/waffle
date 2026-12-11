@@ -1235,7 +1235,6 @@ export class BrowserProcessBroker {
       (pid) => this.quiesceProcess(pid),
       this.fences,
       (error) => this.report(error),
-      (pid) => this.supervisor?.get(pid) !== undefined,
     )
     // Both run whatever the other throws; disposal reports every failure after its full teardown.
     const steps = [() => this.transport.dispose(), () => this.supervisor?.dispose()]

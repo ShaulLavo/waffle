@@ -3,9 +3,9 @@ export type StartedPart = void | Promise<void>
 
 /**
  * Join the work `start` begins. `start` pushes each part onto `pending` as it begins it. A
- * synchronous throw joins as one more rejection, so the parts begun before it are still awaited
- * and their own rejections observed instead of surfacing as unhandled. `undefined` when nothing
- * began and nothing threw.
+ * synchronous throw joins as one more rejection, so the joined promise fails as it would for an
+ * asynchronous failure, and every part begun before the throw stays joined: its own rejection is
+ * observed instead of surfacing as unhandled. `undefined` when nothing began and nothing threw.
  */
 export function joinStarted(start: (pending: StartedPart[]) => void): Promise<void> | undefined {
   const pending: StartedPart[] = []

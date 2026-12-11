@@ -458,14 +458,11 @@ export class ProcessRetirement {
       retainReplacementCleanup(record, cancelled)
       void cancelled.catch((error) => this.host.report(error))
     }
-    let owned: Promise<void> | undefined
     let fenceFailed = false
-    try {
-      owned = this.closeOwnedJobs(record, winner)
-    } catch (error) {
-      fenceFailed = true
-      this.failRetirementFence(record, error)
-    }
+    const owned = this.closeOwnedJobs(record, winner)
+    // The quiescence fence reports a failure; until it joins `owned`, a later synchronous throw
+    // here must not leave that rejection unhandled.
+    void owned?.catch(() => {})
     const hooks = Array.from(record.revocations)
     record.revocations.clear()
     for (const hook of hooks) this.runRevocation(record, hook)

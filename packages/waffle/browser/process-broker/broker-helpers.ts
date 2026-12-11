@@ -256,24 +256,20 @@ export function collectDisposalStopTasks(options: {
   return stops
 }
 
-/**
- * Begin every process's fence before suspension tears down. A process the supervisor retires
- * reports its own fence failure through that retirement, so its fence is only observed here;
- * any other process's failure is reported here.
- */
 export function runSuspendFences(
   pids: Iterable<number>,
   quiesce: (pid: number) => void | Promise<void>,
   fences: Map<number, Promise<void>>,
   report: (error: unknown) => void,
-  retiredBySupervisor: (pid: number) => boolean,
 ): void {
   for (const pid of pids) {
     try {
       const pending = quiesce(pid)
-      if (pending) void pending.catch(retiredBySupervisor(pid) ? () => {} : report)
+      if (pending) void pending.catch(report)
     } catch (error) {
-      fences.set(pid, Promise.reject(error))
+      const failed = Promise.reject(error)
+      fences.set(pid, failed)
+      void failed.catch(report)
     }
   }
 }
@@ -304,12 +300,16 @@ export function wrapExternalLaunchHandle(options: {
   return {
     terminate: () => {
       let pending: void | Promise<void>
+      let stopped: void | Promise<void> = undefined
       try {
-        const stopped = options.ownedHandle.terminate()
+        stopped = options.ownedHandle.terminate()
         const stopController = options.controllerStop()
         const stopCapturedController = () => stopController?.terminate()
         pending = stopped ? stopped.then(stopCapturedController) : stopCapturedController()
       } catch (error) {
+        // The synchronous failure is the termination's failure; an owned stop already under way
+        // still settles, and its own rejection is observed rather than left unhandled.
+        if (stopped) void stopped.catch(() => {})
         options.onSettled()
         throw error
       }
