@@ -10,7 +10,7 @@ use wafflify::interrupt::{InterruptOptions, Profile};
 use wafflify::{ProcessOptions, process};
 
 /// The revision and the digest its output has. Bump both together.
-const PINNED: (u32, u64) = (1, 0x20c2_36c8_3a84_eb4d);
+const PINNED: (u32, u64) = (2, 0x20c2_36c8_3a84_eb4d);
 
 fn modules() -> Vec<(Profile, String)> {
     let fork = format!(

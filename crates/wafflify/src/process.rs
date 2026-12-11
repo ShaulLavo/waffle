@@ -119,17 +119,18 @@ impl Processed {
 }
 
 /// The fork transform as [`process`] runs it on a module that imports the intrinsic: each
-/// function's compact capture limit leaves room for what instrumentation adds to its body, so the
-/// limit holds for the body the engine finally sees.
+/// function's split, outline and compact capture limits leave room for what instrumentation adds
+/// to its body, so they hold for the bodies the engine finally sees.
 pub fn fork_transform(bytes: &[u8], options: &ProcessOptions) -> Result<Transformed, ProcessError> {
     let growth = growth(bytes, &options.interrupt)?;
     transform::transform_before(bytes, &options.transform, &growth).map_err(ProcessError::Fork)
 }
 
 /// What instrumentation adds to each defined function's body, in input order: its checkpoints,
-/// and a byte for each call index whose shift crosses a LEB128 width. The fork transform decides
-/// the compact capture form on the body the engine finally sees. A normal body gains what its
-/// input body gains, to within those call bytes: the capture code adds no loop and no wait.
+/// and a byte for each call index whose shift crosses a LEB128 width. Each body the transform
+/// emits for a function walks its input body once and adds no loop and no wait, so
+/// instrumentation adds at most this to it, to within a byte for each call the transform adds
+/// whose index crosses a width: the default limits' margin under the cutoff covers those.
 fn growth(bytes: &[u8], options: &InterruptOptions) -> Result<Vec<u32>, ProcessError> {
     let instrumented =
         interrupt::instrument(bytes, options, &[]).map_err(ProcessError::Interrupt)?;
