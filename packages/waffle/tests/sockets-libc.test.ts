@@ -5,7 +5,7 @@ import { NetConnectError } from "../browser/net/outbound.js"
 import { createRuntime } from "../runtime.js"
 import { runLibcGuestFixture } from "./libc-guest-runner.js"
 
-// The patched libc's POSIX sockets surface (ShaulLavo/wasi-libc + waffle-sockets.o)
+// The patched libc's POSIX sockets surface (waffle-computer/wasi-libc + waffle-sockets.o)
 // through the real runtime, broker, and Workers. tooling/test-wasi-libc.ts builds the fixtures.
 const fixtures = process.env.WAFFLE_LIBC_FIXTURES
 
