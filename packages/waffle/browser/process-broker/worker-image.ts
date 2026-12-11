@@ -85,13 +85,14 @@ function ticketSettler(launched: LaunchedTicket | undefined): (proven: boolean) 
  * Tracks one non-group Worker's physical exit proof independently of the live `WorkerImage`,
  * so a pending proof never retains launch state, shared buffers, or process records.
  */
-class WorkerExitObserver {
+export class WorkerExitObserver {
   private outcome: boolean | undefined
   private waiters: ((proven: boolean) => void)[] = []
   private watch: GuestExitWatch | undefined
   private watchingClose = false
   private detachClose: (() => void) | undefined
-  private identified: (() => void) | undefined
+  /** Resolves when the Worker reports its lifetime; every concurrent `awaitIdentified` shares it. */
+  private identified: PromiseWithResolvers<void> | undefined
 
   /** Bun dispatches a trusted `close` event after its Worker realm is destroyed. */
   watchClose(worker: Worker): void {
@@ -114,7 +115,8 @@ class WorkerExitObserver {
   identify({ name, client }: WorkerLifetimeReply): void {
     const watch = this.watch
     if (!watch || watch.lifetime.arm.exit !== name || watch.ready) return
-    this.identified?.()
+    this.identified?.resolve()
+    this.identified = undefined
     if (!client) {
       this.releaseWatch()
       return
@@ -135,13 +137,11 @@ class WorkerExitObserver {
    */
   awaitIdentified(boundMs: number): Promise<void> | undefined {
     if (!this.watch || this.watch.ready) return undefined
-    const reported = Promise.withResolvers<void>()
-    const cap = setTimeout(reported.resolve, boundMs)
-    this.identified = reported.resolve
-    return reported.promise.finally(() => {
-      clearTimeout(cap)
-      this.identified = undefined
-    })
+    this.identified ??= Promise.withResolvers<void>()
+    const bounded = Promise.withResolvers<void>()
+    const cap = setTimeout(bounded.resolve, boundMs)
+    void this.identified.promise.then(bounded.resolve)
+    return bounded.promise.finally(() => clearTimeout(cap))
   }
 
   /** `stopped` is what the Worker's `terminate()` returned; see `LifetimeAnchors.expectExit`. */
@@ -185,6 +185,9 @@ class WorkerExitObserver {
   releaseWatch(): void {
     this.watch?.lifetime.release()
     this.watch = undefined
+    // No lifetime is left to report: nothing waits for one.
+    this.identified?.resolve()
+    this.identified = undefined
   }
 
   cancel(): void {
