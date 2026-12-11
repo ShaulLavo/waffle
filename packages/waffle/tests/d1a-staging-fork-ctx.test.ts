@@ -33,9 +33,9 @@ import {
   workerProcessState,
 } from "../proc/worker-client.js"
 import { Errno, VfsErrnoError } from "../vfs/errno.js"
+import { FD_FLAG_CLOEXEC } from "../vfs/fcntl-fd-flags.js"
 import {
   CanonicalOfd,
-  FD_FLAG_CLOEXEC,
   FD_RIGHT_READ,
   FD_RIGHT_STAT,
   STATUS_FLAG_APPEND,
