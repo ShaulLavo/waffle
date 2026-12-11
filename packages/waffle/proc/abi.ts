@@ -792,7 +792,8 @@ export class ProcessABI {
         unregister();
       }
     } catch (error) {
-      if (error instanceof ExecutionUnwind) throw error;
+      // A hostile throw must reach the exec diagnostic, so the check cannot trap.
+      if (errorInstance(error, ExecutionUnwind)) throw error;
       this.checkFatal();
       this.signalView.spawnDiagnostic = describeStartError(error);
       throw spawnError(error);
