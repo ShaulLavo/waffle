@@ -58,7 +58,7 @@ pub const SPLIT_COPIES_ABOVE: u32 = 96_000;
 /// [`OPTIMIZING_TIER_MAX_BODY_BYTES`] with the same margin as [`SPLIT_COPIES_ABOVE`].
 pub const OUTLINE_ABOVE: u32 = 96_000;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TransformOptions {
     pub levers: Levers,
     /// Split every rewind copy whose emitted body is over this many bytes into a restore

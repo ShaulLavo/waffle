@@ -97,15 +97,11 @@ fn parse_process(rest: &[String]) -> Result<Command, String> {
 /// Whether `process` runs with the production options under its profile: the only options a
 /// receipt records.
 fn production(transform: &TransformOptions, interrupt: &InterruptOptions) -> bool {
-    let defaults = TransformOptions::default();
     let production = InterruptOptions {
         profile: interrupt.profile,
         ..InterruptOptions::default()
     };
-    *interrupt == production
-        && transform.levers == defaults.levers
-        && transform.split_copies_above == defaults.split_copies_above
-        && transform.outline_above == defaults.outline_above
+    *transform == TransformOptions::default() && *interrupt == production
 }
 
 /// One of `process`'s interrupt flags, with the argument after it.

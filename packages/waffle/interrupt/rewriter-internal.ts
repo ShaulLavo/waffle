@@ -7,6 +7,7 @@ import {
   WASM_BLOCK_VOID,
   WASM_F32_BYTES,
   WASM_F64_BYTES,
+  WASM_FATAL_IMPORT,
   WASM_FUNC_TYPE,
   WASM_MEMORY_NAME,
   WASM_V128_BYTES,
@@ -101,7 +102,6 @@ const CONSTANT_EXPRESSION_OPCODES: ReadonlySet<number> = new Set([
   WasmOp.PrefixSimd,
 ]);
 const BLOCK_TYPES: ReadonlySet<number> = new Set(Object.values(WasmSignedType));
-const FATAL_IMPORT_NAME = "__waffle_fatal";
 
 type FunctionSignature = WasmFunctionSignature;
 
@@ -259,7 +259,7 @@ function validateImports(
       if (kind !== WasmImportKind.Function) fail(`runtime_proc.${name} must be a function import`);
       const typeIndex = reader.u32();
       const expected = RUNTIME_PROC_SIGNATURES.get(name);
-      if (name === FATAL_IMPORT_NAME || !expected) fail(`unsupported runtime_proc import ${name}`);
+      if (name === WASM_FATAL_IMPORT || !expected) fail(`unsupported runtime_proc import ${name}`);
       if (!wasmSignatureMatches(functionTypes[typeIndex], expected))
         fail(`invalid runtime_proc.${name} signature`);
       importedFunctions++;
@@ -777,7 +777,7 @@ function rewriteImportSection(
   const writer = new Writer();
   writer.u32(count + (supervised ? 3 : 1));
   writer.bytes(reader.bytes.subarray(start));
-  appendFunctionImport(writer, FATAL_IMPORT_NAME, functionTypes.length);
+  appendFunctionImport(writer, WASM_FATAL_IMPORT, functionTypes.length);
   if (supervised) {
     appendFunctionImport(writer, WasmWaitImport.Wait32, functionTypes.length + 1);
     appendFunctionImport(writer, WasmWaitImport.Wait64, functionTypes.length + 2);

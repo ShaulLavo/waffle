@@ -90,20 +90,20 @@ function functionRuns(value: unknown): readonly FunctionRun[] {
 export function parsePreparedReceipt(value: unknown): PreparedReceipt {
   if (!isRecord(value)) return refuse("it must be an object");
   exactKeys(value, RECEIPT_KEYS, "the receipt");
-  if (value.revision !== WAFFLIFY_REVISION) {
+  const { revision, source, output, profile: named, fork, functions } = value;
+  if (revision !== WAFFLIFY_REVISION) {
     throw new ExecutableFormatError(
-      `Prepared program is from wafflify revision ${String(value.revision)}; this runtime loads ` +
+      `Prepared program is from wafflify revision ${String(revision)}; this runtime loads ` +
         `revision ${WAFFLIFY_REVISION}. Rebuild the program package for this runtime.`,
     );
   }
-  if (value.fork !== null && value.fork !== FORK_PROFILE)
-    refuse(`unknown fork profile ${String(value.fork)}`);
+  if (fork !== null && fork !== FORK_PROFILE) refuse(`unknown fork profile ${String(fork)}`);
   return Object.freeze({
     revision: WAFFLIFY_REVISION,
-    source: identity(value.source, "source"),
-    output: identity(value.output, "output"),
-    profile: profile(value.profile),
-    fork: value.fork,
-    functions: functionRuns(value.functions),
+    source: identity(source, "source"),
+    output: identity(output, "output"),
+    profile: profile(named),
+    fork,
+    functions: functionRuns(functions),
   });
 }

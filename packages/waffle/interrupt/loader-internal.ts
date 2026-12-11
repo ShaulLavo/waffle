@@ -645,11 +645,17 @@ function checkPrepared(
     );
 }
 
+/** Starts every prepared module's cache kind, so it never equals a rewrite profile's. */
+const PREPARED_KIND_PREFIX = "prepared:";
+/** The fork part of the cache kind of a receipt that names no fork profile. */
+const PREPARED_NO_FORK = "none";
+
 /** Cache identity of a prepared module beyond its bytes: the receipt's claims checked only at
  * compile (the fork profile) or recorded on the module (the source, which with the revision fixes
  * the function map). */
 function preparedKind(receipt: PreparedReceipt): string {
-  return `prepared:${receipt.profile}:${receipt.fork ?? "none"}:${receipt.source.sha256}`;
+  const fork = receipt.fork ?? PREPARED_NO_FORK;
+  return `${PREPARED_KIND_PREFIX}${receipt.profile}:${fork}:${receipt.source.sha256}`;
 }
 
 /** Compiles bytes the build already processed, after `checkPrepared`. Only the rewrite and the

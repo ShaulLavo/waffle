@@ -32,7 +32,7 @@ requests a sync. Page operations use the VFS worker host client.
 
 ## Process admission
 
-`BrowserProcessBroker` reserves identities and descriptor bindings synchronously, then activates the lazy supervisor. Worker bootstrap receives a compiled module, argv, environment, filesystem connection and optional process transport. Source bytes must pass interruption admission; a precompiled module is accepted only with explicit cooperative execution.
+`BrowserProcessBroker` reserves identities and descriptor bindings synchronously, then activates the lazy supervisor. Worker bootstrap receives a compiled module, argv, environment, filesystem connection and optional process transport. Source bytes must pass interruption admission: the interrupt rewriter runs on them at load time, unless the page registers them as [prepared](#prepared-programs), already instrumented at build time. A precompiled module is accepted only with explicit cooperative execution.
 
 ### Prepared programs
 
@@ -62,6 +62,14 @@ store. It still checks and records everything the rewrite path does:
 
 Any mismatch, a malformed receipt, or a receipt from another tool revision is `ENOEXEC`.
 Prepared bytes can't be prepared again, so a receipt from another revision names the rebuild.
+
+A receipt pins the bytes, the way a subresource integrity hash does, but it does not prove they
+are the tool's output: that is the page's claim. The import check shows the instrumentation
+imports are there, not that the checkpoints are. A prepared module stays interruptible, so the
+threaded launcher accepts it where it refuses a cooperative module, and a program whose
+checkpoints are missing can't be stopped while it runs CPU-bound code. Only the page registers a
+prepared program, through a `ProgramDefinition` or a `PackageProgram`; no guest path can supply
+a receipt.
 
 A symbol sidecar binds to a module whose diagnostics carry its source hash, through the function
 map. That holds for both paths: a module rewritten at load time maps its definitions past the

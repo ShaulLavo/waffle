@@ -76,14 +76,19 @@ export function createProgramDefinitions({
   readonly adapters: ReadonlyMap<string, AdapterExecution>;
   readonly hasPath: (path: string) => boolean;
 }): (name: string, program: ProgramDefinition) => RegisteredExecutable | ScriptExecutable {
-  // One loader per source function, so a program registered at several paths compiles once.
-  const sourceModules = new WeakMap<object, Executable["module"]>();
+  // One loader per source function and receipt, so a program registered at several paths compiles
+  // once, and bytes registered with a receipt never stand in for the same source without one.
+  const sourceModules = new WeakMap<
+    object,
+    Map<PreparedReceipt | undefined, Executable["module"]>
+  >();
   const sourceModule = (
     source: Uint8Array | (() => Uint8Array | Promise<Uint8Array>),
     prepared: PreparedReceipt | undefined,
     onLoad: ProgramDefinition["onLoad"],
   ) => {
-    const shared = typeof source === "function" ? sourceModules.get(source) : undefined;
+    const loaders = typeof source === "function" ? sourceModules.get(source) : undefined;
+    const shared = loaders?.get(prepared);
     if (shared) return shared;
     let sourceOrModule:
       | Uint8Array<ArrayBuffer>
@@ -132,7 +137,10 @@ export function createProgramDefinitions({
         throw error;
       }
     };
-    if (typeof source === "function") sourceModules.set(source, module);
+    if (typeof source !== "function") return module;
+    const sharing = loaders ?? new Map<PreparedReceipt | undefined, Executable["module"]>();
+    sharing.set(prepared, module);
+    sourceModules.set(source, sharing);
     return module;
   };
   const buildProgramDefinition = (
@@ -323,7 +331,8 @@ function checkSource(program: ProgramDefinition, source: unknown): void {
     throw new TypeError("Source bytes use interrupt admission, not cooperative module trust");
   if (!(source instanceof Uint8Array) && typeof source !== "function")
     throw new TypeError("Program source must provide Wasm bytes");
-  if (program.prepared !== undefined && typeof program.prepared !== "object")
+  const { prepared } = program;
+  if (prepared !== undefined && (prepared === null || typeof prepared !== "object"))
     throw new TypeError("A prepared program's receipt must be an object");
 }
 

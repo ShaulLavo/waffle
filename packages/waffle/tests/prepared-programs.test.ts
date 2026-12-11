@@ -12,12 +12,19 @@ import {
   admittedModuleDiagnostics,
   compileInterruptibleOwned,
 } from "../interrupt/loader-internal.js";
-import { FORK_PROFILE, WAFFLIFY_REVISION, type PreparedReceipt } from "../interrupt/prepared.js";
+import {
+  FORK_ABI_EXPORT,
+  FORK_PROFILE,
+  WAFFLIFY_REVISION,
+  type PreparedReceipt,
+} from "../interrupt/prepared.js";
 import { rewriteInterrupts } from "../interrupt/rewriter.js";
 import { bindSymbolSidecar, type WasmSymbolSidecar } from "../interrupt/symbols.js";
 import { inspectThreadSource, moduleMemoryDeclarations } from "../memory/declarations.js";
+import { WasmImportKind, WasmSection } from "../memory/wasm-format.js";
 import { ExecutableFormatError } from "../proc/start-failure.js";
 import { defineProgramPackage, installPrograms } from "../programs/index.js";
+import { programLauncher } from "../programs/preview1.js";
 import { wasiCat } from "./fixtures/wasi-cat.js";
 import { guestModule, wait32 } from "./threads-guest-module.js";
 
@@ -153,6 +160,70 @@ test("a receipt that doesn't match its bytes, its profile or this runtime is ENO
   // Unprepared bytes given a receipt are refused too: the receipt names other bytes.
   const started = await installCat(source, { ...receipt });
   expect((await started.spawn("/bin/cat", ["/hello"]).result).exit).toEqual(refused);
+});
+
+/** A module whose one immutable `i32` global is exported as the fork ABI global, as a
+ * fork-transformed module's is. */
+function forkExporting(): Uint8Array<ArrayBuffer> {
+  const name = Array.from(new TextEncoder().encode(FORK_ABI_EXPORT));
+  // An export names its kind with the same codes an import does.
+  const exportEntry = [1, name.length].concat(name, [WasmImportKind.Global, 0]);
+  return new Uint8Array(
+    [0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0].concat(
+      [WasmSection.Global, 6, 1, 0x7f, 0, 0x41, 0, 0x0b],
+      [WasmSection.Export, exportEntry.length],
+      exportEntry,
+    ),
+  );
+}
+
+test("a receipt is no proof of instrumentation: uninstrumented bytes are ENOEXEC", async () => {
+  const source = wasiCat();
+  const { receipt } = await prepare(source);
+  // The receipt describes the plain bytes exactly; their missing interrupt imports refuse them.
+  const plain = { ...receipt, output: await identity(source) };
+  const compiling = compileInterruptibleOwned(source, resolveProfile(true), { prepared: plain });
+  await expect(compiling).rejects.toBeInstanceOf(ExecutableFormatError);
+  await expect(compiling).rejects.toThrow(/lacks the interrupt imports/);
+});
+
+test("a module exporting the fork ABI global needs a receipt naming the fork profile", async () => {
+  const { bytes, receipt } = await prepare(forkExporting());
+  const unforked = compileInterruptibleOwned(bytes, resolveProfile(true), { prepared: receipt });
+  await expect(unforked).rejects.toBeInstanceOf(ExecutableFormatError);
+  await expect(unforked).rejects.toThrow(/fork profile does not match/);
+  const forked = { ...receipt, fork: FORK_PROFILE };
+  const module = await compileInterruptibleOwned(bytes, resolveProfile(true), { prepared: forked });
+  expect(module).toBeInstanceOf(WebAssembly.Module);
+});
+
+test("one source loader registered with and without a receipt loads each way", async () => {
+  const { bytes, receipt } = await prepare(wasiCat());
+  // Package programs each get their own loader; a page registering one loader twice shares it.
+  const load = async () => bytes;
+  const definitions = {
+    "/bin/cat": { adapter: "cat", source: load, prepared: receipt },
+    "/bin/plain": { adapter: "cat", source: load },
+  };
+  for (const order of [
+    ["/bin/cat", "/bin/plain"],
+    ["/bin/plain", "/bin/cat"],
+  ] as const) {
+    runtime = createRuntime();
+    runtime.registerAdapter("cat", programLauncher(runtime));
+    await runtime.filesystem.writeFile("/hello", "prepared");
+    for (const path of order) {
+      runtime.registerProgram(path, definitions[path]);
+      await runtime.filesystem.writeFile(path, "registered", { mode: 0o755 });
+    }
+    const cat = await runtime.spawn("/bin/cat", ["/hello"]).result;
+    expect(cat.exit).toMatchObject({ kind: "exited", code: 0 });
+    // Without its receipt, the same loader's bytes go through the rewriter, which refuses
+    // instrumented bytes.
+    expect((await runtime.spawn("/bin/plain", ["/hello"]).result).exit).toEqual(refused);
+    await runtime.dispose();
+    runtime = undefined;
+  }
 });
 
 test("a receipt from another tool revision names the rebuild", async () => {
