@@ -360,6 +360,7 @@ export async function withRelayLanes(
       },
     );
     if (options.fifos) {
+      (await a.fs.relayedSyntheticFiles())(a.wasi.descriptors);
       (await a.fs.relayedEndpoints())(a.wasi.descriptors, {
         wake,
         checkActive() {},

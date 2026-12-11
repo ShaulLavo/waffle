@@ -275,6 +275,7 @@ async function start(data: Start): Promise<void> {
     tty = ownerTtyTransport(data.tty, { parkOnStop: true });
     installRelayedTerminals(lane.wasi.descriptors, tty);
   }
+  (await lane.fs.relayedSyntheticFiles())(lane.wasi.descriptors);
   (await lane.fs.relayedEndpoints())(lane.wasi.descriptors, {
     wake: new Int32Array(data.wake),
     // A stopped job parks here until it continues, as a guest's stop check does.

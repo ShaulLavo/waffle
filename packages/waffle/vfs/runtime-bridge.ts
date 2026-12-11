@@ -23,6 +23,7 @@ import {
 import { MAX_OPEN_FDS_PER_PROCESS, slotTableByteLength } from "./kernel/slot-table.js";
 import { VfsGuestClient, type GuestClientOptions } from "./transport/guest-client.js";
 import type { RelayedEndpointInstall } from "./wasi/relayed-endpoints.js";
+import type { RelayedSyntheticInstall } from "./wasi/relayed-synthetic-files.js";
 import {
   ATTACH_GENERATION_UNSET,
   DoorbellState,
@@ -540,10 +541,17 @@ export function getVfsDescriptor(
   });
 }
 
-/** Loads the chunk with the relay for endpoints a process adopts from another realm. */
+/** Loads the chunk with the relay for pipe ends a process adopts from another realm. */
 export type RelayedEndpointsLoader = () => Promise<typeof import("./wasi/relayed-endpoints.js")>;
 
+/** Loads the chunk with the relay for synthetic files a lane adopts from another realm. */
+export type RelayedSyntheticFilesLoader = () => Promise<
+  typeof import("./wasi/relayed-synthetic-files.js")
+>;
+
 const importRelayedEndpoints: RelayedEndpointsLoader = () => import("./wasi/relayed-endpoints.js");
+const importRelayedSyntheticFiles: RelayedSyntheticFilesLoader = () =>
+  import("./wasi/relayed-synthetic-files.js");
 
 /**
  * Guest-worker runtime client wrapping `VfsGuestClient` + `VfsWasiFileSystem`.
@@ -553,13 +561,16 @@ export class VfsRuntimeClient extends VfsWasiFileSystem {
   readonly connection: VfsConnection;
   private disposed = false;
   private readonly loadRelay: RelayedEndpointsLoader;
+  private readonly loadSyntheticRelay: RelayedSyntheticFilesLoader;
 
   constructor(
     connection: VfsConnection,
     park?: Int32Array,
     hooks: Pick<GuestClientOptions, "onRequest"> & {
-      /** Loads the endpoint relay's chunk; the production import by default. */
+      /** Loads the pipe-end relay's chunk; the production import by default. */
       readonly loadRelay?: RelayedEndpointsLoader | undefined;
+      /** Loads the synthetic-file relay's chunk; the production import by default. */
+      readonly loadSyntheticRelay?: RelayedSyntheticFilesLoader | undefined;
     } = {},
   ) {
     // A bootstrap's own connection opens nothing once the broker retired its Worker image.
@@ -579,6 +590,7 @@ export class VfsRuntimeClient extends VfsWasiFileSystem {
     super(guest, connection.machineId !== undefined ? { machineId: connection.machineId } : {});
     this.connection = connection;
     this.loadRelay = hooks.loadRelay ?? importRelayedEndpoints;
+    this.loadSyntheticRelay = hooks.loadSyntheticRelay ?? importRelayedSyntheticFiles;
   }
 
   get revoked(): boolean {
@@ -586,10 +598,10 @@ export class VfsRuntimeClient extends VfsWasiFileSystem {
   }
 
   /**
-   * Load the relay for the endpoints a table adopts from another realm through the kernel, over
-   * this lane (`ENDPOINT_IO`), and return its installer: pipe ends (FIFO ends among them), waiting
-   * under `wait`, and synthetic files. A process Worker starts the load first thing in its
-   * bootstrap and installs before it adopts any slot.
+   * Load the relay for the pipe ends a table adopts from another realm through the kernel, over
+   * this lane (`ENDPOINT_IO`), and return its installer: FIFO ends and other lanes' pipe ends,
+   * waiting under `wait`. A process Worker starts the load first thing in its bootstrap and
+   * installs before it adopts any slot.
    */
   async relayedEndpoints(): Promise<(...install: RelayedEndpointInstall) => void> {
     let loaded: typeof import("./wasi/relayed-endpoints.js");
@@ -599,8 +611,23 @@ export class VfsRuntimeClient extends VfsWasiFileSystem {
       throw new EndpointRelayLoadError(cause);
     }
     const { installRelayedEndpoints } = loaded;
+    return (...install) => installRelayedEndpoints(this.client, this.descriptorControl, ...install);
+  }
+
+  /**
+   * Load the relay for synthetic files a table adopts from another realm, such as another lane's
+   * `/etc/hosts`, and return its installer. No process Worker installs it by default: only a lane
+   * that serves those files asks for it.
+   */
+  async relayedSyntheticFiles(): Promise<(...install: RelayedSyntheticInstall) => void> {
+    const { installRelayedSyntheticEndpoints } = await this.loadSyntheticRelay();
     return (...install) =>
-      installRelayedEndpoints(this.client, this.descriptorControl, this.machineId, ...install);
+      installRelayedSyntheticEndpoints(
+        this.client,
+        this.descriptorControl,
+        this.machineId,
+        ...install,
+      );
   }
 
   dispose(): void {

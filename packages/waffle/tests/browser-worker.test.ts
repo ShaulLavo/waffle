@@ -634,6 +634,29 @@ test("a process whose endpoint relay fails to load reports why and runs no guest
   expect(result.order).toEqual(["descriptor release", "filesystem release", "acknowledgement"]);
 });
 
+test("a default process Worker installs the pipe relay and never loads the synthetic-file relay", async () => {
+  const loaded: string[] = [];
+  const result = await fixture(
+    { run: () => 0 },
+    {
+      loads: {
+        loadRelay: () => {
+          loaded.push("pipe");
+          return import("../vfs/wasi/relayed-endpoints.js");
+        },
+        loadSyntheticRelay: () => {
+          loaded.push("synthetic");
+          return import("../vfs/wasi/relayed-synthetic-files.js");
+        },
+      },
+    },
+  );
+  expect(loaded).toEqual(["pipe"]);
+  expect(
+    result.messages.filter((message) => message.type === "exit" || message.type === "error"),
+  ).toMatchObject([{ type: "exit", code: 0 }]);
+});
+
 test("revoked filesystem before original bootstrap preopen aborts instantiation and acknowledges cleanup once", async () => {
   const connection = createFilesystemConnection();
   const transport = standaloneRuntimeProcess(createWorkerProcessTransport());

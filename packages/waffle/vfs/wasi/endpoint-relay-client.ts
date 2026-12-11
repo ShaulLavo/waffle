@@ -49,8 +49,8 @@ function gather(chunks: readonly Uint8Array[]): Uint8Array {
 
 /**
  * The kernel's endpoint relay over `client`'s lane, one `ENDPOINT_IO` per operation, naming the
- * slots `control` holds handles for. Only a lane that installs relayed endpoints
- * (`installRelayedEndpoints`) loads it.
+ * slots `control` holds handles for. Only a lane that installs relayed pipe ends
+ * (`installRelayedEndpoints`) or synthetic files (`installRelayedSyntheticEndpoints`) loads it.
  */
 export function endpointRelayClient(
   client: VfsGuestClient,

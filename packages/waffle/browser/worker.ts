@@ -94,6 +94,7 @@ import { defaultSignalTerminates, SignalClaim, stopsByDefault } from "../proc/si
 import {
   VfsRuntimeClient as FilesystemClient,
   type RelayedEndpointsLoader,
+  type RelayedSyntheticFilesLoader,
   isVfsIdentityRevoked as isRevoked,
   revokeVfsIdentity as revokeFilesystem,
 } from "../vfs/runtime-bridge.js";
@@ -363,13 +364,15 @@ function closeOptionalPort(port: MessagePort | undefined): void {
   if (port) closePort(port);
 }
 
-/** Instantiate one process using explicit capabilities; never creates a page runtime. */
 /** What a bootstrap loads, replaceable where it runs in-process. */
 export interface WorkerBootstrapLoads {
-  /** The endpoint relay's chunk; the production import by default. */
+  /** The pipe-end relay's chunk; the production import by default. */
   readonly loadRelay?: RelayedEndpointsLoader;
+  /** The synthetic-file relay's chunk, which a process Worker never loads by default. */
+  readonly loadSyntheticRelay?: RelayedSyntheticFilesLoader;
 }
 
+/** Instantiate one process using explicit capabilities; never creates a page runtime. */
 export function bootstrap<R extends RuntimeWorkerRequest>(
   req: R,
   executor: WorkerExecutor<R> | HostProgramExecutor<R>,
@@ -445,7 +448,10 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
   const threadPark = req.parkLane ? new Int32ArrayConstructor(req.parkLane, 0, 1) : undefined;
   // Every image this front-end starts is its process's main image, which claims catchable signals.
   const signalClaim = SignalClaim.MAIN;
-  const fs = new FilesystemClient(req.filesystem, threadPark, { loadRelay: loads.loadRelay });
+  const fs = new FilesystemClient(req.filesystem, threadPark, {
+    loadRelay: loads.loadRelay,
+    loadSyntheticRelay: loads.loadSyntheticRelay,
+  });
   // Every process may adopt a relayed slot (a FIFO end, another lane's pipe end), so the relay loads
   // beside the rest of bootstrap and installs before the first adoption.
   const relayedEndpoints = fs.relayedEndpoints();
