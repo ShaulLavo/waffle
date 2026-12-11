@@ -210,6 +210,16 @@ function entriesAsNumbers(value: unknown) {
   requireProof(Array.isArray(value), "missing pixel bytes")
   return value.map(number)
 }
+function enteredOpenOnly(events: readonly Record<string, unknown>[], token: unknown) {
+  if (events.length !== 1) return false
+  const event = events[0]!
+  return (
+    event.token === token &&
+    event.name === "open" &&
+    event.phase === "enter" &&
+    event.connection === 0
+  )
+}
 function openingWaiter(value: unknown, pending: Record<string, unknown>) {
   requireProof(
     pending.pendingOpen !== null && typeof pending.pendingOpen === "object",
@@ -222,11 +232,7 @@ function openingWaiter(value: unknown, pending: Record<string, unknown>) {
     typeof openingGuest.token === "string" &&
       number(openingGuest.pid) > 0 &&
       number(openingGuest.surface) > 0 &&
-      events.length === 1 &&
-      events[0]!.token === openingGuest.token &&
-      events[0]!.name === "open" &&
-      events[0]!.phase === "enter" &&
-      events[0]!.connection === 0 &&
+      enteredOpenOnly(events, openingGuest.token) &&
       opening.surface === openingGuest.surface &&
       opening.connection === 1 &&
       number(opening.grant) > 0 &&
@@ -609,17 +615,19 @@ function terminalCall(events: readonly Record<string, unknown>[], token: unknown
   const last = events.at(-1)!,
     call = events.filter((event) => event.call === last.call),
     entered = call[0]!
+  const returnedTerminal = last.name === name && last.phase === "return" && last.result === -64
+  const correlatedWithoutThrow = events.every(
+    (event) => event.token === token && event.phase !== "throw",
+  )
+  const enteredThenWaited =
+    call.length >= 2 &&
+    call.length <= 3 &&
+    entered.phase === "enter" &&
+    call.every((event) => event.name === name) &&
+    call.slice(1, -1).every((event) => event.phase === "wait")
+  const sameConnection = last.connection === undefined || last.connection === entered.connection
   requireProof(
-    last.name === name &&
-      last.phase === "return" &&
-      last.result === -64 &&
-      events.every((event) => event.token === token && event.phase !== "throw") &&
-      call.length >= 2 &&
-      call.length <= 3 &&
-      entered.phase === "enter" &&
-      call.every((event) => event.name === name) &&
-      call.slice(1, -1).every((event) => event.phase === "wait") &&
-      (last.connection === undefined || last.connection === entered.connection),
+    returnedTerminal && correlatedWithoutThrow && enteredThenWaited && sameConnection,
     "uncorrelated terminal import outcome",
   )
 }
@@ -748,16 +756,20 @@ function recoveryRetirement(
   const before = record(recovery.before),
     service = record(recovery.service),
     terminalService = record(record(recovery.exit).service)
-  requireProof(
+  const sameSession =
     terminalService.realm === service.realm &&
-      terminalService.token === service.token &&
-      terminalService.mode === service.mode &&
+    terminalService.token === service.token &&
+    terminalService.mode === service.mode
+  const freshResponse =
+    typeof terminalService.responseId === "string" &&
+    terminalService.responseId.length > 0 &&
+    terminalService.responseId !== before.responseId &&
+    terminalService.responseId !== service.responseId
+  requireProof(
+    sameSession &&
       number(terminalService.serial) > number(service.serial) &&
       number(terminalService.at) >= number(service.at) &&
-      typeof terminalService.responseId === "string" &&
-      terminalService.responseId.length > 0 &&
-      terminalService.responseId !== before.responseId &&
-      terminalService.responseId !== service.responseId &&
+      freshResponse &&
       entries(terminalService.owners).length === 1 &&
       record(terminalService.fairness).overflow === false,
     "recovery terminal service identity changed",
