@@ -1,5 +1,9 @@
 import { createRuntime, type Runtime } from "../../index.js"
-import { defineProgramPackage, installPrograms } from "../../programs/index.js"
+import {
+  defineProgramPackage,
+  installPrograms,
+  type PackageProgram,
+} from "../../programs/index.js"
 import { eventually } from "./relay-lanes.js"
 
 type RuntimeOptions = Parameters<typeof createRuntime>[0]
@@ -7,7 +11,7 @@ export type ThreadedCommand = ReturnType<Runtime["spawn"]>
 
 /**
  * One threaded Preview 1 program on the default launcher: a fresh runtime with the guest
- * installed as `/bin/threaded`. Tests start it, then settle it once every image of its process
+ * installed as `/bin/threaded`, beside any programs it starts. Tests start it, then settle it once every image of its process
  * stopped and the process's shared backing passed its images fence.
  */
 export class ThreadedProgram {
@@ -18,13 +22,17 @@ export class ThreadedProgram {
     return this.#runtime
   }
 
-  async start(source: Uint8Array<ArrayBuffer>, options?: RuntimeOptions): Promise<ThreadedCommand> {
+  async start(
+    source: Uint8Array<ArrayBuffer>,
+    options?: RuntimeOptions,
+    programs: readonly PackageProgram[] = [],
+  ): Promise<ThreadedCommand> {
     const runtime = createRuntime(options)
     this.#runtime = runtime
     await installPrograms(runtime, [
       defineProgramPackage({
         name: "threaded",
-        programs: [{ path: "/bin/threaded", source: async () => source }],
+        programs: programs.concat({ path: "/bin/threaded", source: async () => source }),
       }),
     ])
     return runtime.spawn("/bin/threaded", [])

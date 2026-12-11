@@ -1,6 +1,7 @@
 import { O_CREAT } from "../../core/wasi/preview1-flags.js"
 import { ThreadImageWorkers } from "../threads-runtime-images.js"
 import { compileWat } from "./stop-runtime.js"
+import type { PackageProgram } from "../../programs/index.js"
 import { ThreadedProgram, type ThreadedCommand } from "./threaded-program.js"
 
 // Two images of one threaded process share one descriptor numbering, one grant per descriptor
@@ -105,6 +106,8 @@ export function threaded(main: string, thread: string): Promise<Uint8Array<Array
       (import "runtime_fs" "chdir" (func $chdir (param i32 i32) (result i32)))
       (import "runtime_fs" "getcwd" (func $getcwd (param i32 i32 i32) (result i32)))
       (import "runtime_proc" "pipe" (func $pipe (param i32) (result i32)))
+      (import "runtime_proc" "spawn" (func $spawn (param i32 i32) (result i32)))
+      (import "runtime_proc" "exec" (func $exec (param i32 i32) (result i32)))
       (import "runtime_proc" "signal" (func $signal (param i32 i32) (result i32)))
       (import "runtime_proc" "signal_mask" (func $signal_mask (param i32 i32 i32) (result i32)))
       (import "runtime_proc" "signal_pending" (func $signal_pending (param i32) (result i32)))
@@ -142,15 +145,21 @@ export class SiblingGuests {
     return this.#workers
   }
 
-  /** Start `source`, watching its image Workers so the test can read the process's memory. */
-  start = (source: Uint8Array<ArrayBuffer>): Promise<ThreadedCommand> => {
+  /**
+   * Start `source` beside the `programs` it starts, watching its image Workers so the test can
+   * read the process's memory.
+   */
+  start = (
+    source: Uint8Array<ArrayBuffer>,
+    programs: readonly PackageProgram[] = [],
+  ): Promise<ThreadedCommand> => {
     this.#workers = new ThreadImageWorkers()
     this.#restore = this.#workers.install()
-    return this.program.start(source, { filesystem: { storage: "memory" } })
+    return this.program.start(source, { filesystem: { storage: "memory" } }, programs)
   }
 
-  run = async (main: string, thread: string) =>
-    (await this.program.settled(await this.start(await threaded(main, thread)))).exit
+  run = async (main: string, thread: string, programs: readonly PackageProgram[] = []) =>
+    (await this.program.settled(await this.start(await threaded(main, thread), programs))).exit
 
   word = (address: number) => this.workers.word(address)
 

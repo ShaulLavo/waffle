@@ -1,0 +1,133 @@
+import { afterEach, expect, test } from "bun:test"
+import type { PackageProgram } from "../programs/index.js"
+import { ENOTSUP } from "../core/control/errno.js"
+import { RIGHT_FD_READ, RIGHT_FD_WRITE } from "../core/rights.js"
+import {
+  GO,
+  DONE,
+  PATHS,
+  READ_BUFFER,
+  MAIN_IOV,
+  MAIN_COUNT,
+  MAIN_FD,
+  PIPE,
+  keep,
+  bytes,
+  iovec,
+  set,
+  awaitWord,
+  spawnThread,
+  loaded,
+  openCreating,
+  SiblingGuests,
+} from "./fixtures/sibling-guests.js"
+import { compileWat } from "./fixtures/stop-runtime.js"
+import { useGlobalWorkerRestore } from "./helpers/test-worker.js"
+
+// A thread that spawns a process hands it a descriptor only main bound: the thread's own image
+// never used it, so the kernel resolves the parent descriptor from the process's one table, and
+// the page records the relayed pipe end the child's lane adopts.
+
+/** The spawn or exec request's JSON, written by main once it knows the descriptor. */
+const REQUEST = 3072
+const CHILD = "/bin/child"
+/** Stands for the parent descriptor's one decimal digit until main stores it. */
+const PLACEHOLDER = "#"
+const DIGIT_ZERO = "0".charCodeAt(0)
+const LARGEST_DIGIT = 9
+const MAIN_EXIT = 5
+const OUTPUT = "ok"
+/** The `runtime_proc` call that starts the child, by its import name. */
+const Start = { SPAWN: "spawn", EXEC: "exec" } as const
+type Start = (typeof Start)[keyof typeof Start]
+
+const guests = new SiblingGuests()
+afterEach(() => guests.dispose())
+useGlobalWorkerRestore(afterEach)
+const { run, word, textAt, answers } = guests
+
+/** Writes "ok" to its descriptor 1 and exits with that write's errno. */
+const child = (): Promise<PackageProgram> =>
+  compileWat(
+    "thread-spawn-child",
+    `(module
+      (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+      (import "wasi_snapshot_preview1" "proc_exit" (func $proc_exit (param i32)))
+      (memory (export "memory") 1)
+      (data (i32.const 16) "${OUTPUT}")
+      (func (export "_start")
+        (i32.store (i32.const 0) (i32.const 16))
+        (i32.store (i32.const 4) (i32.const ${OUTPUT.length}))
+        (call $proc_exit (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))))`,
+  ).then((source) => ({ path: CHILD, source: async () => source }))
+
+/** A request mapping the child's descriptor 1 to the parent descriptor main stores later. */
+function request(operation: Start): string {
+  return JSON.stringify({
+    executable: CHILD,
+    argv: [CHILD],
+    env: {},
+    cwd: "/",
+    ...(operation === Start.SPAWN ? { job: -1 } : {}),
+    fds: [{ child: 1, parent: PLACEHOLDER }],
+  }).replace(`"${PLACEHOLDER}"`, PLACEHOLDER)
+}
+
+/** Write `json` to REQUEST with the descriptor at `fd` in place of its placeholder. */
+const writeRequest = (json: string, fd: number) =>
+  [
+    bytes(REQUEST, json),
+    `(i32.store8 (i32.const ${REQUEST + json.indexOf(PLACEHOLDER)})
+      (i32.add (i32.const ${DIGIT_ZERO}) ${loaded(fd)}))`,
+  ].join("\n")
+
+const call = (operation: Start, json: string) =>
+  `(call $${operation} (i32.const ${REQUEST}) (i32.const ${json.length}))`
+
+test("a thread spawns a child with a pipe end only main bound, and main reads its output", async () => {
+  const json = request(Start.SPAWN)
+  const exit = await run(
+    [
+      // The thread starts before the pipe exists, so its image never sees the binding.
+      spawnThread(),
+      keep(0, `(call $pipe (i32.const ${PIPE}))`),
+      writeRequest(json, PIPE + 4),
+      set(GO),
+      awaitWord(DONE),
+      keep(2, `(call $fd_close ${loaded(PIPE + 4)})`),
+      iovec(MAIN_IOV, READ_BUFFER, OUTPUT.length),
+      keep(
+        3,
+        `(call $fd_read ${loaded(PIPE)} (i32.const ${MAIN_IOV}) (i32.const 1) (i32.const ${MAIN_COUNT}))`,
+      ),
+    ].join("\n"),
+    [awaitWord(GO), keep(1, `(i32.gt_s ${call(Start.SPAWN, json)} (i32.const 0))`)].join("\n"),
+    [await child()],
+  )
+  expect(word(PIPE + 4)).toBeLessThanOrEqual(LARGEST_DIGIT)
+  expect(exit).toMatchObject({ kind: "exited", code: 0 })
+  expect(answers(4)).toEqual([0, 1, 0, 0])
+  expect(word(MAIN_COUNT)).toBe(OUTPUT.length)
+  expect(textAt(READ_BUFFER, OUTPUT.length)).toBe(OUTPUT)
+})
+
+test("a thread's exec of its threaded process is refused, and the process runs on", async () => {
+  const json = request(Start.EXEC)
+  const exit = await run(
+    [
+      bytes(PATHS, "o"),
+      spawnThread(),
+      keep(0, openCreating(PATHS, 1, RIGHT_FD_READ | RIGHT_FD_WRITE, MAIN_FD)),
+      writeRequest(json, MAIN_FD),
+      set(GO),
+      awaitWord(DONE),
+      `(call $proc_exit (i32.const ${MAIN_EXIT}))`,
+    ].join("\n"),
+    [awaitWord(GO), keep(1, call(Start.EXEC, json))].join("\n"),
+    [await child()],
+  )
+  // Exec first ends the other threads, which a threaded process cannot do yet.
+  expect(exit).toMatchObject({ kind: "exited", code: MAIN_EXIT })
+  expect(answers(2)).toEqual([0, -ENOTSUP])
+  expect(await guests.program.runtime.filesystem.readText("/o")).toBe("")
+})
