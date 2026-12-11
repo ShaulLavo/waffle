@@ -256,16 +256,22 @@ export function collectDisposalStopTasks(options: {
   return stops
 }
 
+/**
+ * Begin every process's fence before suspension tears down. A process the supervisor retires
+ * reports its own fence failure through that retirement, so its fence is only observed here;
+ * any other process's failure is reported here.
+ */
 export function runSuspendFences(
   pids: Iterable<number>,
   quiesce: (pid: number) => void | Promise<void>,
   fences: Map<number, Promise<void>>,
   report: (error: unknown) => void,
+  retiredBySupervisor: (pid: number) => boolean,
 ): void {
   for (const pid of pids) {
     try {
       const pending = quiesce(pid)
-      if (pending) void pending.catch(report)
+      if (pending) void pending.catch(retiredBySupervisor(pid) ? () => {} : report)
     } catch (error) {
       fences.set(pid, Promise.reject(error))
     }

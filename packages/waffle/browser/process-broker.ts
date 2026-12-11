@@ -1235,6 +1235,7 @@ export class BrowserProcessBroker {
       (pid) => this.quiesceProcess(pid),
       this.fences,
       (error) => this.report(error),
+      (pid) => this.supervisor?.get(pid) !== undefined,
     )
     // Both run whatever the other throws; disposal reports every failure after its full teardown.
     const steps = [() => this.transport.dispose(), () => this.supervisor?.dispose()]
@@ -1329,13 +1330,7 @@ export class BrowserProcessBroker {
       report: (error) => this.report(error),
     })
   }
-  /** Several fences can observe one failure; the consumer hears of each failure once. */
-  private readonly reported = new WeakSet<object>()
   private report(error: unknown): void {
-    if (typeof error === "object" && error !== null) {
-      if (this.reported.has(error)) return
-      this.reported.add(error)
-    }
     reportBrokerError(this.options.onError, error)
   }
 }
