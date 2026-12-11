@@ -1,6 +1,7 @@
 // poll(2) on TCP loopback, Unix stream and UDP sockets through each shutdown, a full send
 // buffer, a peer's close or reset, a listener's close and a refusal, printing every revents bit
-// by name, with the reads and sends that follow a reset. Built natively and as
+// by name, with the reads and sends that follow a reset and the empty sends and writes once sends
+// are shut. Built natively and as
 // a Waffle command; both must print fixtures/libc-socket-poll.expected, Linux's tcp_poll,
 // unix_poll and datagram_poll.
 #define _GNU_SOURCE
@@ -9,6 +10,7 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <signal.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -71,6 +73,33 @@ static void send_line(const char *label, int fd) {
   ssize_t count = send(fd, "z", 1, MSG_NOSIGNAL);
   if (count >= 0) printf("%s %zd\n", label, count);
   else printf("%s -1 %s\n", label, errno_name(errno));
+}
+
+// SIGPIPEs raised so far, counted by a handler so a send or write that raises one survives it.
+static volatile sig_atomic_t sigpipes;
+static void count_sigpipe(int signal) {
+  (void)signal;
+  sigpipes++;
+}
+
+// An empty send or write's result, and how many SIGPIPEs it raised.
+static void empty_line(const char *label, ssize_t count, int raised) {
+  if (count < 0)
+    printf("%s -1 %s sigpipe=%d\n", label, errno_name(errno), raised);
+  else
+    printf("%s %zd sigpipe=%d\n", label, count, raised);
+}
+static void empty_send_line(const char *label, int fd, int flags) {
+  int before = sigpipes;
+  errno = 0;
+  ssize_t count = send(fd, "", 0, flags);
+  empty_line(label, count, sigpipes - before);
+}
+static void empty_write_line(const char *label, int fd) {
+  int before = sigpipes;
+  errno = 0;
+  ssize_t count = write(fd, "", 0);
+  empty_line(label, count, sigpipes - before);
 }
 
 static void so_error_line(const char *label, int fd) {
@@ -244,6 +273,17 @@ static void reset_rows(void) {
   read_line("reset-linger-read", client);
   close(client);
 
+  // A socket that shut only its own writes still takes the peer's reset.
+  peer = connected_pair(&client);
+  if (send(client, "x", 1, 0) != 1) fail("send");
+  wait_readable(peer, "the byte never arrived");
+  if (shutdown(client, SHUT_WR) != 0) fail("SHUT_WR");
+  close(peer);
+  wait_error(client, "the unread close never reset");
+  poll_line("reset-after-shut-wr", client);
+  read_line("reset-after-shut-wr-read", client);
+  close(client);
+
   // A connection already shut both ways is closed, and tcp_reset ignores the peer's reset.
   peer = connected_pair(&client);
   if (shutdown(peer, SHUT_WR) != 0) fail("SHUT_WR");
@@ -387,6 +427,49 @@ static void listener_rows(void) {
   close(client);
 }
 
+// An empty send or write fails once sends are shut, as Linux checks that before the size, and
+// raises SIGPIPE unless MSG_NOSIGNAL says not to.
+static void empty_rows(void) {
+  int client;
+  int peer = connected_pair(&client);
+  empty_send_line("empty-connected", client, 0);
+  if (shutdown(client, SHUT_WR) != 0) fail("SHUT_WR");
+  empty_send_line("empty-shut-wr", client, 0);
+  empty_write_line("empty-shut-wr-write", client);
+  close(client);
+  close(peer);
+
+  peer = connected_pair(&client);
+  close(peer);
+  wait_readable(client, "the FIN never arrived");
+  empty_send_line("empty-closed-peer", client, 0);
+  close(client);
+
+  peer = connected_pair(&client);
+  struct linger linger = {.l_onoff = 1, .l_linger = 0};
+  if (setsockopt(peer, SOL_SOCKET, SO_LINGER, &linger, sizeof linger) != 0) fail("SO_LINGER");
+  close(peer);
+  wait_error(client, "the lingering close never reset");
+  empty_send_line("empty-reset", client, 0);
+  empty_send_line("empty-reset-again", client, 0);
+  empty_send_line("empty-reset-nosignal", client, MSG_NOSIGNAL);
+  empty_write_line("empty-reset-write", client);
+  close(client);
+
+  int pair[2];
+  if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) != 0) fail("socketpair");
+  close(pair[1]);
+  empty_send_line("unix-empty-closed-peer", pair[0], 0);
+  close(pair[0]);
+
+  if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) != 0) fail("socketpair");
+  if (write(pair[0], "x", 1) != 1) fail("unix write");
+  close(pair[1]);
+  empty_send_line("unix-empty-reset", pair[0], 0);
+  read_line("unix-empty-reset-read", pair[0]);
+  close(pair[0]);
+}
+
 int main(void) {
   setvbuf(stdout, NULL, _IOLBF, 0);
   shutdown_rows();
@@ -395,5 +478,7 @@ int main(void) {
   unix_rows();
   udp_rows();
   listener_rows();
+  if (signal(SIGPIPE, count_sigpipe) == SIG_ERR) fail("signal");
+  empty_rows();
   return 0;
 }

@@ -978,4 +978,38 @@ describe("Ported AF_UNIX stream invariants on live N1 socket engine", () => {
       await h.dispose()
     }
   }, 30_000)
+  test("an empty send fails EPIPE and raises SIGPIPE once the peer closed", async () => {
+    const h = await createNetHarness()
+    try {
+      const worker = await h.spawnWorker()
+      const pair = await worker.call<{ errno: number; fds: number[] }>({
+        op: "socketpair",
+        domain: NET_DOMAIN_UNIX,
+        type: NET_TYPE_STREAM | NET_SOCK_CLOEXEC,
+        protocol: NET_PROTO_DEFAULT,
+      })
+      expect(pair.errno).toBe(SUCCESS)
+      const [survivor, closing] = pair.fds as [number, number]
+      const live = await worker.call<{ errno: number; written: number; sigpipeCount: number }>({
+        op: "send",
+        fd: survivor,
+        data: new Uint8Array(0),
+        flags: 0,
+      })
+      expect(live).toMatchObject({ errno: SUCCESS, written: 0 })
+      expect((await worker.call<{ errno: number }>({ op: "close", fd: closing })).errno).toBe(
+        SUCCESS,
+      )
+      // unix_stream_sendmsg checks SEND_SHUTDOWN before it looks at the size.
+      const failed = await worker.call<{ errno: number; sigpipeCount: number }>({
+        op: "send",
+        fd: survivor,
+        data: new Uint8Array(0),
+        flags: 0,
+      })
+      expect(failed).toMatchObject({ errno: EPIPE, sigpipeCount: live.sigpipeCount + 1 })
+    } finally {
+      await h.dispose()
+    }
+  }, 30_000)
 })
