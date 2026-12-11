@@ -25,6 +25,7 @@ import { WasmImportKind, WasmSection } from "../memory/wasm-format.js"
 import { ExecutableFormatError } from "../proc/start-failure.js"
 import { defineProgramPackage, installPrograms } from "../programs/index.js"
 import { programLauncher } from "../programs/preview1.js"
+import { eventually } from "./fixtures/relay-lanes.js"
 import { wasiCat } from "./fixtures/wasi-cat.js"
 import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts"
 import { guestModule } from "./threads-guest-module.js"
@@ -117,12 +118,22 @@ test("a prepared threaded program keeps its thread declaration and runs", async 
   // Instrumentation imports leave the thread declaration as the source declared it.
   expect(inspectThreadSource(bytes)).toEqual(inspectThreadSource(source)!)
   runtime = createRuntime()
+  const ledger = runtime.sharedMemory
+  const earlier = new Set(ledger.snapshot().sharedGuests.map(({ id }) => id))
   const program = { path: "/bin/threaded", source: async () => bytes, prepared: receipt }
   await runtime.programs.onDemand(defineProgramPackage({ name: "threaded", programs: [program] }))
   await runtime.programs.preload("/bin/threaded")
   expect(runtime.programs.get("/bin/threaded")?.state.kind).toBe("loaded")
   // The default Preview 1 launcher runs it as it runs the unprepared image.
   expect((await runtime.spawn("/bin/threaded", []).result).exit).toEqual(ok)
+  // The result can come before the backing's images fence finishes. Disposing the runtime then
+  // leaves the backing in debt in the page's ledger, which later tests in this realm would see.
+  const retired = () =>
+    ledger
+      .snapshot()
+      .sharedGuests.filter(({ id }) => !earlier.has(id))
+      .every((backing) => backing.phase === "awaiting-collection")
+  await eventually(retired, true)
 })
 
 /** Receipts for prepared bytes `receipt` describes, each wrong in one way, by what is wrong. */

@@ -12,6 +12,11 @@ export type ThreadedCommand = ReturnType<Runtime["spawn"]>
  */
 export class ThreadedProgram {
   #runtime: Runtime | undefined
+  /**
+   * The page's backings before this program started. The ledger is the page's, so it still
+   * lists earlier runtimes' backings, one in debt among them when its runtime was disposed first.
+   */
+  #earlier: ReadonlySet<symbol> = new Set()
 
   get runtime(): Runtime {
     if (!this.#runtime) throw new Error("no threaded program was started")
@@ -25,6 +30,7 @@ export class ThreadedProgram {
   ): Promise<ThreadedCommand> {
     const runtime = createRuntime(options)
     this.#runtime = runtime
+    this.#earlier = new Set(runtime.sharedMemory.snapshot().sharedGuests.map(({ id }) => id))
     await installPrograms(runtime, [
       defineProgramPackage({
         name: "threaded",
@@ -41,7 +47,8 @@ export class ThreadedProgram {
     const retired = () =>
       runtime.sharedMemory
         .snapshot()
-        .sharedGuests.every((backing) => backing.phase === "awaiting-collection")
+        .sharedGuests.filter(({ id }) => !this.#earlier.has(id))
+        .every((backing) => backing.phase === "awaiting-collection")
     await eventually(retired, true)
     return result
   }
