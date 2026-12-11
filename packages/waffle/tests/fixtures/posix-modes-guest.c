@@ -1,8 +1,8 @@
 // POSIX file modes, umask, identity and temporary files through the shared libc.
 // `posix-modes CASE DIR` works in the existing directory DIR and prints one line
 // per check. The chmod, umask, mkstemp, identity, access, cwd, fifo, fifo-open, fifo-peers,
-// poll-hangups, readdir-types, create-slash and open-slash cases print the same lines
-// natively on Linux under umask 022; stat-blocks, principal and spawn-umask are Waffle-only.
+// poll-hangups, pty-hangup, readdir-types, create-slash and open-slash cases print the same
+// lines natively on Linux under umask 022; stat-blocks, principal and spawn-umask are Waffle-only.
 // mkstemp-once makes one temporary file, for hosts that script random_get.
 // Built with POSIX_MODES_PLAIN, the program links no Waffle profile and runs the
 // `plain` case on stock Preview 1 hosts.
@@ -20,6 +20,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <termios.h>
 #include <unistd.h>
 #if defined(__wasi__) && !defined(POSIX_MODES_PLAIN)
 #include <wasi/libc-find-relpath.h>
@@ -85,6 +86,8 @@ static const char *error_name(int error) {
     return "EPERM";
   case EPIPE:
     return "EPIPE";
+  case ENOTTY:
+    return "ENOTTY";
   default:
     return strerror(error);
   }
@@ -685,6 +688,58 @@ static void fifo_peers_case(const char *dir) {
   close(third);
 }
 
+static int open_pty_pair(int *slave, int raw) {
+  int master = posix_openpt(O_RDWR | O_NOCTTY);
+  if (master < 0 || grantpt(master) != 0 || unlockpt(master) != 0) fail("posix_openpt");
+  *slave = open_or_fail(ptsname(master), O_RDWR | O_NOCTTY, "open slave");
+  if (!raw) return master;
+  struct termios settings;
+  if (tcgetattr(*slave, &settings) != 0) fail("tcgetattr");
+  cfmakeraw(&settings);
+  if (tcsetattr(*slave, TCSANOW, &settings) != 0) fail("tcsetattr");
+  return master;
+}
+
+static char label_buffer[64];
+
+static const char *labelled(const char *prefix, const char *name) {
+  snprintf(label_buffer, sizeof label_buffer, "%s-%s", prefix, name);
+  return label_buffer;
+}
+
+// Once its master closes, a pty slave is hung up, as Linux's tty_vhangup leaves
+// it: input still queued is discarded, every read ends with 0, blocking or not,
+// a write fails EIO, and so does every ioctl but TIOCSPGRP, which fails ENOTTY.
+static void pty_hangup_mode(const char *prefix, int raw) {
+  int slave;
+  int master = open_pty_pair(&slave, raw);
+  if (write(master, "ab\n", 3) != 3) fail("master write");
+  struct pollfd arrival = {.fd = slave, .events = POLLIN};
+  if (poll(&arrival, 1, 5000) != 1) fail("slave never became readable");
+  close(master);
+  read_line(labelled(prefix, "pending-read"), slave);
+  read_line(labelled(prefix, "read-again"), slave);
+  errno = 0;
+  ssize_t written = write(slave, "x", 1);
+  printf("%s %zd %s\n", labelled(prefix, "write"), written, error_name(errno));
+  struct termios settings;
+  refused_line(labelled(prefix, "tcgetattr"), tcgetattr(slave, &settings));
+  // Any group: the slave refuses TIOCSPGRP before it reads one.
+  refused_line(labelled(prefix, "tcsetpgrp"), tcsetpgrp(slave, 1));
+  close(slave);
+  master = open_pty_pair(&slave, raw);
+  close(master);
+  read_line(labelled(prefix, "empty-read"), slave);
+  if (fcntl(slave, F_SETFL, O_NONBLOCK) != 0) fail("slave O_NONBLOCK");
+  read_line(labelled(prefix, "nonblocking-read"), slave);
+  close(slave);
+}
+
+static void pty_hangup_case(void) {
+  pty_hangup_mode("canonical", 0);
+  pty_hangup_mode("raw", 1);
+}
+
 // Pseudoterminal hangups as Linux's poll reports them, asking for one direction at a
 // time as most programs do. A master is writable before its slave opens; once the slave
 // closed it is hung up, readable only while the slave's bytes remain, still writable,
@@ -1238,6 +1293,7 @@ int main(int argc, char **argv) {
   else if (strcmp(mode, "cwd") == 0) cwd_case(dir);
   else if (strcmp(mode, "fifo-peers") == 0) fifo_peers_case(dir);
   else if (strcmp(mode, "poll-hangups") == 0) poll_hangups_case();
+  else if (strcmp(mode, "pty-hangup") == 0) pty_hangup_case();
   else if (strcmp(mode, "readdir-types") == 0) readdir_types_case(dir);
 #endif
   else if (strcmp(mode, "report-umask") == 0 && argc == 4) report_umask(dir, argv[3]);
