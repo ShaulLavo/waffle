@@ -71,14 +71,20 @@ function eventFor(head: string): string {
   return path
 }
 
-function pullRequestEnv(repo: string, merge: string, head: string): NodeJS.ProcessEnv {
+/** What CI names of a pull request's checkout: the merge commit and the pull request's head. */
+interface Named {
+  readonly merge?: string
+  readonly head?: string
+}
+
+function pullRequestEnv(repo: string, { merge, head }: Named): NodeJS.ProcessEnv {
   return {
     PATH: process.env.PATH,
     GIT_DIR: join(repo, ".git"),
     GITHUB_ACTIONS: "true",
     GITHUB_BASE_REF: "main",
     GITHUB_SHA: merge,
-    GITHUB_EVENT_PATH: eventFor(head),
+    GITHUB_EVENT_PATH: head === undefined ? undefined : eventFor(head),
   }
 }
 
@@ -100,28 +106,32 @@ test("resolveBaseRef forwards the supplied Git environment", () => {
 
 // CI merges the pull request into the base, then the base moves before the check reads it, and
 // the new base commit removes an allowance the pull request never touched.
-test("a pull request's merge commit compares with the base it was merged into", async () => {
-  const { repo, owners } = repositoryWithMap()
-  const mergedInto = revParse(repo, "HEAD")
-  git(repo, ["checkout", "--quiet", "-b", "topic"])
-  const head = commitFile(repo, "change.txt", "change\n", "change")
-  git(repo, ["checkout", "--quiet", "--detach", mergedInto])
-  git(repo, ["merge", "--quiet", "--no-ff", "--no-edit", head])
-  const merge = revParse(repo, "HEAD")
-  git(repo, ["checkout", "--quiet", "main"])
-  const { map, removed } = shrunk(owners)
-  const tip = commitFile(repo, ownersRepositoryPath, map, "shrink")
-  git(repo, ["update-ref", "refs/remotes/origin/main", tip])
-  git(repo, ["checkout", "--quiet", "--detach", merge])
+test(
+  "a pull request's merge commit compares with the base it was merged into",
+  async () => {
+    const { repo, owners } = repositoryWithMap()
+    const mergedInto = revParse(repo, "HEAD")
+    git(repo, ["checkout", "--quiet", "-b", "topic"])
+    const head = commitFile(repo, "change.txt", "change\n", "change")
+    git(repo, ["checkout", "--quiet", "--detach", mergedInto])
+    git(repo, ["merge", "--quiet", "--no-ff", "--no-edit", head])
+    const merge = revParse(repo, "HEAD")
+    git(repo, ["checkout", "--quiet", "main"])
+    const { map, removed } = shrunk(owners)
+    const tip = commitFile(repo, ownersRepositoryPath, map, "shrink")
+    git(repo, ["update-ref", "refs/remotes/origin/main", tip])
+    git(repo, ["checkout", "--quiet", "--detach", merge])
 
-  const env = pullRequestEnv(repo, merge, head)
-  expect(resolveBaseRef(".", env)).toBe(mergedInto)
-  const session = createOwnersSession()
-  const checked = await checkOwners({ env, session })
-  expect(checked.failures).toEqual([])
-  const againstTip = await checkOwners({ env, session, baseRef: tip })
-  expect(againstTip.failures).toContain(`operation violations may only shrink; added: ${removed}`)
-}, CHECK_TIMEOUT_MS)
+    const env = pullRequestEnv(repo, { merge, head })
+    expect(resolveBaseRef(".", env)).toBe(mergedInto)
+    const session = createOwnersSession()
+    const checked = await checkOwners({ env, session })
+    expect(checked.failures).toEqual([])
+    const againstTip = await checkOwners({ env, session, baseRef: tip })
+    expect(againstTip.failures).toContain(`operation violations may only shrink; added: ${removed}`)
+  },
+  CHECK_TIMEOUT_MS,
+)
 
 // CI checked out the pull request's head, which itself merged the base into the topic branch,
 // and the base moved on after that: HEAD has two parents, but the second is the base, not the
@@ -141,10 +151,7 @@ test("a head that is not the pull request's merge compares with its merge base",
   git(repo, ["update-ref", "refs/remotes/origin/main", tip])
   git(repo, ["checkout", "--quiet", "--detach", head])
 
-  const env = pullRequestEnv(repo, tip, head)
-  const { GITHUB_SHA: _sha, ...headOnly } = env
-  const { GITHUB_EVENT_PATH: _event, ...shaOnly } = env
-  const { GITHUB_SHA: _neither, ...unnamed } = shaOnly
-  for (const named of [env, headOnly, shaOnly, unnamed])
-    expect(resolveBaseRef(".", named)).toBe(mergedBase)
+  const named: readonly Named[] = [{ merge: tip, head }, { head }, { merge: tip }, {}]
+  for (const names of named)
+    expect(resolveBaseRef(".", pullRequestEnv(repo, names))).toBe(mergedBase)
 })
