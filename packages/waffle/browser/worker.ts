@@ -1145,7 +1145,12 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
         if (!committed) checkFatal()
         started = true
         if (req.parkLane && req.processOwner)
-          stopClock = startWorkerClock(req.parkLane, req.processOwner.doorbell, req.processOwner.kick, perfNow)
+          stopClock = startWorkerClock(
+            req.parkLane,
+            req.processOwner.doorbell,
+            req.processOwner.kick,
+            perfNow,
+          )
       }
       parkWhileJobStopped()
       checkFatal()

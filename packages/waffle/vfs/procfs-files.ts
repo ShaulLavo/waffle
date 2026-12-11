@@ -1,4 +1,4 @@
-import { clockTicks } from "../core/clock-ticks.js"
+import { clockTicks } from "../core/control/clock-ticks.js"
 import { ptsDeviceNumber } from "../core/filesystem.js"
 import { PAGE_BYTES } from "../memory/wasm-pages.js"
 import { concatBytes } from "./bytes.js"

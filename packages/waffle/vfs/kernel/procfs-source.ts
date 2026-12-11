@@ -90,7 +90,8 @@ export class ProcfsSource implements ProcfsHooks {
       const cpu = slot % cpus
       ticks[cpu] = ticks[cpu]! + count
     }
-    for (const directory of this.directories.values()) this.rows?.addSlotTicks(directory, ticks, cpus)
+    for (const directory of this.directories.values())
+      this.rows?.addSlotTicks(directory, ticks, cpus)
     return ticks
   }
 

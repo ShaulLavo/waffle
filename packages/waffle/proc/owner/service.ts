@@ -5,12 +5,11 @@ import {
   type WorkerLifetimeReply,
 } from "../../core/worker-exit-lock.js"
 import type { CallerContext } from "../../vfs/types.js"
-import { imageUsage } from "./cpu.js"
+import { bindRootContext, imageUsage, publishControllingTty } from "./procfs.js"
 import { controlLoad, controlStore } from "../control.js"
 import {
   directoryState,
   isCollectedProcess,
-  peekDirectoryProcess,
   wakeDirectory,
 } from "../directory.js"
 import { ProcessIdentityAllocator } from "../identity.js"
@@ -440,35 +439,6 @@ export interface OwnerPage {
   postMessage(message: OwnerPageMessage): void
   /** Optional host error sink when a fault notice cannot be posted; defaults to uncaught microtask throw. */
   reportError?(error: unknown): void
-}
-
-function publishControllingTty(
-  directory: SharedArrayBuffer,
-  pid: number,
-  slot: number | undefined,
-): void {
-  const row = peekDirectoryProcess(directory, pid)
-  if (!row) return
-  try {
-    controlStore(row.controllingTty, 0, slot === undefined ? 0 : slot + 1)
-  } catch (error) {
-    if (!isCollectedProcess(error)) throw error
-  }
-}
-
-/** The root's row names the filesystem context its image runs in, as a spawn's row does. */
-function bindRootContext(
-  directory: SharedArrayBuffer,
-  slot: number,
-  pid: number,
-  contextKey: number,
-): void {
-  try {
-    controlStore(directoryState({ directory, slot, pid }).context, 0, contextKey)
-  } catch (error) {
-    // A root that is already gone has nothing to show.
-    if (!isCollectedProcess(error)) throw error
-  }
 }
 
 /**

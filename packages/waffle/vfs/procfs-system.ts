@@ -1,5 +1,5 @@
 import { bytesEqual } from "./bytes.js"
-import { clockTicks, MS_PER_SECOND, CLOCK_TICKS_PER_SECOND } from "../core/clock-ticks.js"
+import { clockTicks, MS_PER_SECOND, CLOCK_TICKS_PER_SECOND } from "../core/control/clock-ticks.js"
 import type { KernelClock } from "./kernel/kernel-clock.js"
 import type { InodeId } from "./types.js"
 import { NodeKinds } from "../core/node-kinds.js"

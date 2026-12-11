@@ -1,5 +1,5 @@
 import { parkLaneUserTicks } from "../../core/control/park-lane.js"
-import { clockTicks, MAX_USER_TICKS } from "../../core/clock-ticks.js"
+import { clockTicks, MAX_USER_TICKS } from "../../core/control/clock-ticks.js"
 import { observeWorkerParks } from "../../proc/intrinsics/core.js"
 import { WASM_MEMORY_NAME, WasmJsKind } from "../../memory/wasm-format.js"
 import type { GroupMember, GroupMemberHooks } from "../../group/member.js"
@@ -76,7 +76,12 @@ export function startWorkerClock(
     atomicsStore(ticks, 0, next)
     ringDoorbell(doorbell, kickPort)
   }
-  observeWorkerParks({ park, resume: () => { entered = now() } })
+  observeWorkerParks({
+    park,
+    resume: () => {
+      entered = now()
+    },
+  })
   return () => {
     observeWorkerParks(undefined)
     park()

@@ -1,4 +1,4 @@
-import { MAX_USER_TICKS } from "../core/clock-ticks.js"
+import { MAX_USER_TICKS } from "../core/control/clock-ticks.js"
 import {
   type TaggedCells,
   packedControl,

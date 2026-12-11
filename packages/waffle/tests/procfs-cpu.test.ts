@@ -3,12 +3,18 @@ import { startWorkerClock } from "../browser/worker/job-stop.js"
 import { controlStore, OWNER_DOORBELL_BYTES } from "../core/control/cells.js"
 import { PARK_LANE_BYTES, parkLaneUserTicks } from "../core/control/park-lane.js"
 import { waitIdDirectory } from "../proc/abi/waitid.js"
-import { confirmDirectoryProcess, confirmDirectoryProcessWithPolicy, directoryState, reserveDirectoryProcess, returnDirectoryProcess } from "../proc/directory.js"
+import {
+  confirmDirectoryProcess,
+  confirmDirectoryProcessWithPolicy,
+  directoryState,
+  reserveDirectoryProcess,
+  returnDirectoryProcess,
+} from "../proc/directory.js"
 import { captureProcRow, procRowCurrent } from "../proc/directory/procfs-rows.js"
 import { atomicsWait } from "../proc/intrinsics/core.js"
 import { allocateOwnerRequestArea } from "../proc/owner/lane.js"
 import { OwnerControlType } from "../proc/owner/message-types.js"
-import { imageUsage } from "../proc/owner/cpu.js"
+import { imageUsage } from "../proc/owner/procfs.js"
 import { serveExecCommit } from "../proc/owner/signals.js"
 import { WaitIdOptions, WaitIdType } from "../proc/types.js"
 import { ProcLoad } from "../vfs/kernel/proc-load.js"
@@ -69,6 +75,16 @@ test("owner retirement drains a thread before its last doorbell and drops the la
   expect(ticks()).toBe(18)
 })
 
+test("typed thread rows charge their logical process even with separate memories", () => {
+  const rows = procRows(1, 1)
+  const member = rows.thread(rows.root, 2)
+  image(rows.root)(5)
+  image(member)(7)
+  rows.exit(member)
+  rows.reap(member)
+  expect(captureProcRow(rows.directory, 1)?.userTicks).toBe(12)
+})
+
 test("one process retains each thread's final sample through exec without double counting", () => {
   const env = makeS2a2OwnerEnv()
   const { root } = env
@@ -93,7 +109,15 @@ test("only the winning consuming wait joins a zombie and its reaped descendants"
   const rows = procRows(1, 1)
   const child = rows.add(2, 2)
   const join = (flags: number) =>
-    waitIdDirectory(rows.directory, 1, WaitIdType.P_PID, 2, flags, () => 1, () => {})
+    waitIdDirectory(
+      rows.directory,
+      1,
+      WaitIdType.P_PID,
+      2,
+      flags,
+      () => 1,
+      () => {},
+    )
   const parent = () => captureProcRow(rows.directory, 1)!
   image(child)(31)
   controlStore(directoryState(child).childTicks, 0, 17)
