@@ -290,7 +290,6 @@ export class LoopbackSocket {
   /** Closes this end; `unread` says its owner holds received bytes it never read. */
   close(unread = false): void {
     if (this.closed) return
-    const leftUnread = unread || this.holdsUndelivered()
     this.closed = true
     this.release()
     if (!this.failed) this.guard(() => this.module.call("net_close", this.id), 0)
@@ -301,13 +300,7 @@ export class LoopbackSocket {
       this.wakeWriters()
       this.peer?.wakeWriters()
     }
-    this.peer?.closedByPeer(leftUnread)
-  }
-  /** Bytes the module still holds for this end, consumed here because the end is closing. */
-  private holdsUndelivered(): boolean {
-    if (this.failed) return false
-    const bytes = this.take()
-    return typeof bytes !== "number" && bytes.length > 0
+    this.peer?.closedByPeer(unread)
   }
   private closedByPeer(unread: boolean): void {
     if (this.closed || this.failed) return
