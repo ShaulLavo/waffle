@@ -1,10 +1,19 @@
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
-import { mkdirSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs"
+import {
+  closeSync,
+  mkdirSync,
+  openSync,
+  renameSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs"
 import { join } from "node:path"
 import { Errno, ROOT_CALLER, VfsErrnoError } from "../../vfs/index.js"
 import { HostDirectoryDriver } from "../../vfs/hostfs/driver.js"
 import { FsMagic } from "../../vfs/hostfs/fs-types.js"
+import type { PathHandle } from "../../vfs/hostfs/host-calls.js"
 import {
   HOST_MOUNT,
   guestList,
@@ -27,10 +36,12 @@ const SECRET = "SECRET"
 const SYSFS_MAGIC = 0x62656572n
 /** A handle on a directory as it is now, wherever it has moved. */
 const INODE_BOUND = { binding: "inode" } as const
-/** Directories, files in each and rounds of concurrent reads in the descriptor reuse check. */
-const REUSE_DIRS = 4
-const REUSE_FILES = 12
-const REUSE_ROUNDS = 3
+/** Outside opens a test makes to take a freed descriptor number. */
+const TAKE_ATTEMPTS = 64
+/** Event-loop turns an unmount gets to reach the driver's release. */
+const REFUSAL_TURNS = 1000
+/** `st_mode`'s file type field. */
+const S_IFMT = 0o170000
 /** Added to a real mount id, for an entry the test places on another host mount. */
 const FOREIGN_MOUNT_OFFSET = 1_000_000n
 
@@ -155,29 +166,42 @@ async function symlinkSwapMidWalk(): Promise<void> {
   })
 }
 
-/** A file swapped for a symlink between its lookup and its open is never opened through the link. */
-async function symlinkSwapBeforeOpen(): Promise<void> {
+/**
+ * A file a host process replaces, by a symlink to an outside file or by a FIFO, between its
+ * lookup and its data open. The open checks identity on an `O_PATH` handle first, so nothing but
+ * the file looked up is ever opened for data.
+ */
+async function swappedBeforeDataOpen(replace: (path: string, outside: string) => void) {
   await withTree(async ({ root, outside }) => {
     writeFileSync(join(root, "f.txt"), "inside")
-    let swapped = false
+    const opened: number[] = []
     const calls = hostCallsWith(({ base }) => ({
-      openRead: async (dir, name) => {
-        if (!swapped && dec.decode(name) === "f.txt") {
-          swapped = true
-          unlinkSync(join(root, "f.txt"))
-          symlinkSync(join(outside, "secret.txt"), join(root, "f.txt"))
-        }
-        return base.openRead(dir, name)
+      reopenRead: async (handle) => {
+        opened.push((await base.fstat(handle)).mode & S_IFMT)
+        return base.reopenRead(handle)
       },
     }))
-    const host = await mountHost(root, { calls })
+    const driver = await HostDirectoryDriver.open(root, { calls })
     try {
-      await host.engine.statPath(inHost("f.txt"))
-      await refused(guestRead(host.engine, inHost("f.txt")), [Errno.ENOENT, Errno.ELOOP])
-      assert.ok(swapped)
+      const file = await lookupIn(driver, driver.rootInode, "f.txt")
+      unlinkSync(join(root, "f.txt"))
+      replace(join(root, "f.txt"), outside)
+      await rejectsWith(driver.readRange(ROOT_CALLER, file, 0n, new Uint8Array(1)), Errno.ENOENT)
+      assert.deepEqual(opened, [])
     } finally {
-      await host.close()
+      await driver.release()
     }
+  })
+}
+
+function symlinkSwapBeforeOpen(): Promise<void> {
+  return swappedBeforeDataOpen((path, outside) => symlinkSync(join(outside, "secret.txt"), path))
+}
+
+function fifoSwapBeforeOpen(): Promise<void> {
+  return swappedBeforeDataOpen((path) => {
+    const made = spawnSync("mkfifo", [path])
+    assert.equal(made.status, 0, String(made.stderr))
   })
 }
 
@@ -244,33 +268,164 @@ async function evictedDirectorySwapped(): Promise<void> {
 }
 
 /**
- * Many driver calls at once on directories nothing retains, whose handles are evicted as soon as
- * they idle. A handle closed under a call in flight would let its descriptor number be reused by
- * another open, and the call would resolve its name in that other directory.
+ * A host call paused at a directory handle. A test holds the call there while it tries to free
+ * the handle's descriptor number and take it with an outside directory.
+ */
+class PausedCall {
+  /** The number of the directory handle the paused call resolves its name in. */
+  dirFd = -1
+  readonly reached: Promise<void>
+  private onReached: () => void = () => undefined
+  private onResume: () => void = () => undefined
+  private resumed = false
+
+  constructor() {
+    this.reached = new Promise((resolve) => {
+      this.onReached = resolve
+    })
+  }
+
+  async hold(dir: PathHandle): Promise<void> {
+    this.dirFd = dir.fd
+    const resume = new Promise<void>((resolve) => {
+      this.onResume = resolve
+    })
+    this.onReached()
+    if (!this.resumed) await resume
+  }
+
+  resume(): void {
+    this.resumed = true
+    this.onResume()
+  }
+}
+
+/** Host calls that pause the `openPath` of `name` at `pause`. */
+function pausingOpenOf(name: string, pause: PausedCall) {
+  return hostCallsWith(({ base }) => ({
+    openPath: async (dir, opened) => {
+      if (dec.decode(opened) === name) await pause.hold(dir)
+      return base.openPath(dir, opened)
+    },
+  }))
+}
+
+/**
+ * Open `outside` until the process hands out `fd`, the lowest free numbers first, as any other
+ * open in the process would take a freed number. Returns every descriptor opened.
+ */
+function takeNumber(fd: number, outside: string): number[] {
+  const opened: number[] = []
+  while (opened.length < TAKE_ATTEMPTS && !opened.includes(fd)) {
+    opened.push(openSync(outside, "r"))
+  }
+  return opened
+}
+
+function closeNumbers(opened: readonly number[]): void {
+  for (const fd of opened) closeSync(fd)
+}
+
+/**
+ * A call paused on a directory handle while another call on the directory comes and goes, with
+ * no handles kept idle. The handle stays open until the paused call finishes, so its number is
+ * never free for another open to take and the paused call's name never resolves outside.
  */
 async function descriptorReuseUnderEviction(): Promise<void> {
-  await withTree(async ({ root }) => {
-    const dirs = Array.from({ length: REUSE_DIRS }, (_, index) => `d${index}`)
-    const listings = dirs.map((dir) =>
-      Array.from({ length: REUSE_FILES }, (_, index) => `${dir}-f${index}`).sort(),
-    )
-    for (const [index, dir] of dirs.entries()) {
-      mkdirSync(join(root, dir))
-      for (const name of listings[index]!) writeFileSync(join(root, dir, name), name)
-    }
-    const driver = await HostDirectoryDriver.open(root, { maxUnpinnedDirHandles: 0 })
+  await withTree(async ({ root, outside }) => {
+    mkdirSync(join(root, "d"))
+    writeFileSync(join(root, "d", "y"), "y")
+    const pause = new PausedCall()
+    const driver = await HostDirectoryDriver.open(root, {
+      calls: pausingOpenOf("secret.txt", pause),
+      maxUnpinnedDirHandles: 0,
+    })
+    let opened: number[] = []
     try {
-      const inos = await Promise.all(dirs.map((dir) => lookupIn(driver, driver.rootInode, dir)))
-      for (let round = 0; round < REUSE_ROUNDS; round++) {
-        const found = await Promise.all(
-          inos.flatMap((ino, index) => listings[index]!.map((name) => lookupIn(driver, ino, name))),
-        )
-        assert.equal(found.length, REUSE_DIRS * REUSE_FILES)
-        const listed = await Promise.all(inos.map((ino) => listAll(driver, ino)))
-        assert.deepEqual(listed, listings)
-      }
+      const d = await lookupIn(driver, driver.rootInode, "d")
+      const paused = driver.lookup(ROOT_CALLER, d, enc.encode("secret.txt"))
+      await pause.reached
+      await lookupIn(driver, d, "y")
+      await driver.hostDescriptorCount()
+      opened = takeNumber(pause.dirFd, outside)
+      assert.ok(!opened.includes(pause.dirFd), "a directory handle in use was closed")
+      pause.resume()
+      assert.equal(await paused, undefined)
     } finally {
+      pause.resume()
+      closeNumbers(opened)
       await driver.release()
+    }
+  })
+}
+
+/**
+ * The driver released while a lookup is paused on its root handle. New calls are refused at
+ * once, and the root handle stays open until the paused lookup finishes inside the root.
+ */
+async function releaseUnderPausedLookup(): Promise<void> {
+  await withTree(async ({ root, outside }) => {
+    const pause = new PausedCall()
+    const driver = await HostDirectoryDriver.open(root, {
+      calls: pausingOpenOf("secret.txt", pause),
+    })
+    let opened: number[] = []
+    try {
+      const paused = driver.lookup(ROOT_CALLER, driver.rootInode, enc.encode("secret.txt"))
+      await pause.reached
+      const releasing = driver.release()
+      await rejectsWith(driver.getattr(ROOT_CALLER, driver.rootInode), Errno.EIO)
+      opened = takeNumber(pause.dirFd, outside)
+      assert.ok(!opened.includes(pause.dirFd), "the root handle closed under a lookup")
+      pause.resume()
+      assert.equal(await paused, undefined)
+      await releasing
+      assert.equal(await driver.hostDescriptorCount(), 0)
+    } finally {
+      pause.resume()
+      closeNumbers(opened)
+      await driver.release()
+    }
+  })
+}
+
+/** Yield to the event loop until the released driver refuses calls; false if it never does. */
+async function untilRefusing(driver: HostDirectoryDriver): Promise<boolean> {
+  for (let turn = 0; turn < REFUSAL_TURNS; turn++) {
+    const refusing = await driver.getattr(ROOT_CALLER, driver.rootInode).then(
+      () => false,
+      (error: unknown) => error instanceof VfsErrnoError && error.errno === Errno.EIO,
+    )
+    if (refusing) return true
+    await new Promise((resolve) => setImmediate(resolve))
+  }
+  return false
+}
+
+/**
+ * The mount unmounted while a guest `stat` is paused inside it. Path walks take no mount
+ * reference, so the engine releases the driver under the walk; the walk must still never read
+ * outside the root through the freed root handle's number.
+ */
+async function unmountUnderPausedStat(): Promise<void> {
+  await withTree(async ({ root, outside }) => {
+    const pause = new PausedCall()
+    const host = await mountHost(root, { calls: pausingOpenOf("secret.txt", pause) })
+    let opened: number[] = []
+    try {
+      const stat = host.engine.statPath(inHost("secret.txt"))
+      await pause.reached
+      const unmounting = host.engine.unmount(host.mountId)
+      assert.ok(await untilRefusing(host.driver), "the unmounted driver still serves calls")
+      opened = takeNumber(pause.dirFd, outside)
+      assert.ok(!opened.includes(pause.dirFd), "the root handle closed under a walk")
+      pause.resume()
+      await refused(stat, [Errno.ENOENT, Errno.EIO])
+      await unmounting
+    } finally {
+      pause.resume()
+      closeNumbers(opened)
+      await host.close()
     }
   })
 }
@@ -279,11 +434,6 @@ async function lookupIn(driver: HostDirectoryDriver, dir: bigint, name: string):
   const found = await driver.lookup(ROOT_CALLER, dir, enc.encode(name))
   assert.ok(found, `${name} not found`)
   return found.inode.ino
-}
-
-async function listAll(driver: HostDirectoryDriver, dir: bigint): Promise<string[]> {
-  const page = await driver.readDirectory(ROOT_CALLER, dir, {}, Number.MAX_SAFE_INTEGER)
-  return page.entries.map((entry) => dec.decode(entry.name)).sort()
 }
 
 function foreignCalls(foreignNames: ReadonlySet<string>, foreignType?: bigint) {
@@ -424,9 +574,12 @@ export const ESCAPE_SCENARIOS: readonly EscapeScenario[] = [
   { name: "host symlinks resolve in the guest namespace", run: symlinksResolveInGuest },
   { name: "a directory swapped for a symlink mid-walk", run: symlinkSwapMidWalk },
   { name: "a file swapped for a symlink before its open", run: symlinkSwapBeforeOpen },
+  { name: "a file swapped for a FIFO before its open", run: fifoSwapBeforeOpen },
   { name: "a held directory moved out of the root", run: heldDirectoryMovedOut },
   { name: "an evicted directory swapped for a symlink", run: evictedDirectorySwapped },
   { name: "descriptors are not reused under eviction", run: descriptorReuseUnderEviction },
+  { name: "release waits for a paused lookup", run: releaseUnderPausedLookup },
+  { name: "unmount under a paused guest stat", run: unmountUnderPausedStat },
   { name: "submounts are not crossed by default", run: submountsNotCrossed },
   { name: "crossMounts enters only allowed filesystem types", run: crossMountsCheckType },
   { name: "a /proc that is not procfs refuses the mount", run: procMustBeProcfs },

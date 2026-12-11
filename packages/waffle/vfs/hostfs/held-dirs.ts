@@ -1,5 +1,4 @@
 import { Errno, VfsErrnoError } from "../errno.js"
-import type { InodeId } from "../types.js"
 import { isHostError, toVfsError } from "./errors.js"
 import type { HostCalls, HostHandle, PathHandle } from "./host-calls.js"
 import type { HostRecord } from "./records.js"
@@ -32,8 +31,11 @@ function heldOf(record: HostRecord) {
  * open fails `ENFILE`; a host `EMFILE` closes idle handles and retries once.
  */
 export class HeldDirectories {
-  /** Directories with an open handle that nothing pins and no call uses, oldest use first. */
-  private readonly idle = new Map<InodeId, HostRecord>()
+  /**
+   * Directories with an open handle that nothing pins and no call uses, oldest use first. Keyed
+   * by record, not number: a dropped record and its replacement share a number.
+   */
+  private readonly idle = new Set<HostRecord>()
   /** Closes started and not yet finished; their descriptors still count. */
   private readonly closing = new Set<Promise<void>>()
   private openDescriptors = 0
@@ -81,7 +83,7 @@ export class HeldDirectories {
   pinChanged(record: HostRecord): void {
     if (!record.directory) return
     if (record.retains > 0) {
-      this.idle.delete(record.ino)
+      this.idle.delete(record)
       return
     }
     this.settle(record)
@@ -89,7 +91,7 @@ export class HeldDirectories {
 
   /** Close `record`'s handle as its record is dropped. Only an idle record is dropped. */
   drop(record: HostRecord): void {
-    this.idle.delete(record.ino)
+    this.idle.delete(record)
     const handle = record.directory?.handle
     if (!handle) return
     record.directory.handle = undefined
@@ -140,7 +142,7 @@ export class HeldDirectories {
     return closing
   }
 
-  /** Close every handle; the driver is released and no call is running. */
+  /** Close every handle, once the mount's lifetime has seen every call finish. */
   async closeAll(records: Iterable<HostRecord>): Promise<void> {
     const closing: Promise<void>[] = []
     for (const record of records) {
@@ -178,7 +180,7 @@ export class HeldDirectories {
   private async enter(record: HostRecord): Promise<PathHandle> {
     const held = heldOf(record)
     held.inFlight++
-    this.idle.delete(record.ino)
+    this.idle.delete(record)
     try {
       return held.handle ?? (await this.ensureOpen(record))
     } catch (error) {
@@ -194,7 +196,10 @@ export class HeldDirectories {
 
   private ensureOpen(record: HostRecord): Promise<PathHandle> {
     const held = heldOf(record)
-    held.opening ??= this.reopen(record)
+    if (held.opening) return held.opening
+    // The reopen starts after `opening` is set, so every caller meanwhile shares this one.
+    const opening = Promise.resolve()
+      .then(() => this.reopen(record))
       .then((handle) => {
         held.handle = handle
         return handle
@@ -202,15 +207,16 @@ export class HeldDirectories {
       .finally(() => {
         held.opening = undefined
       })
-    return held.opening
+    held.opening = opening
+    return opening
   }
 
   /** Put a directory nothing uses or pins at the back of the idle set, then trim the set. */
   private settle(record: HostRecord): void {
     const held = heldOf(record)
     if (!held.handle || held.inFlight > 0 || record.retains > 0) return
-    this.idle.delete(record.ino)
-    this.idle.set(record.ino, record)
+    this.idle.delete(record)
+    this.idle.add(record)
     if (this.idle.size > this.limits.maxUnpinnedHandles) {
       void this.evictIdle(this.idle.size - this.limits.maxUnpinnedHandles)
     }
@@ -218,9 +224,9 @@ export class HeldDirectories {
 
   private async evictIdle(count: number): Promise<void> {
     const closing: Promise<void>[] = []
-    for (const record of this.idle.values()) {
+    for (const record of this.idle) {
       if (closing.length >= count) break
-      this.idle.delete(record.ino)
+      this.idle.delete(record)
       const handle = record.directory!.handle!
       record.directory!.handle = undefined
       closing.push(this.close(handle))

@@ -26,6 +26,7 @@ import {
 import { hostCall, toVfsError } from "./errors.js"
 import { FsMagic, formatFsType, hasCleanCtime, isAllowedFsType } from "./fs-types.js"
 import { HeldDirectories } from "./held-dirs.js"
+import { MountLifetime } from "./lifetime.js"
 import {
   nodeHostCalls,
   type DataHandle,
@@ -36,7 +37,13 @@ import {
   type ProcPath,
 } from "./host-calls.js"
 import { InodeNumbers } from "./inode-numbers.js"
-import { snapshotListing } from "./listing.js"
+import {
+  HostCallLimit,
+  ListingBudget,
+  snapshotListing,
+  type ListedEntry,
+  type Snapshot,
+} from "./listing.js"
 import { toHostName, type HostName } from "./names.js"
 import { RecordTable } from "./record-table.js"
 import {
@@ -56,6 +63,10 @@ const MAX_UNPINNED_DIR_HANDLES = 256
 const MAX_UNPINNED_RECORDS = 4096
 /** Host descriptors one mount may hold at once. */
 const MAX_HOST_DESCRIPTORS = 512
+/** Entries one mount's listings may buffer at once, about 150 MB of names and numbers. */
+const MAX_LISTING_ENTRIES = 1_048_576
+/** The driver's concurrent listing calls: half of libuv's default pool of four threads. */
+const LISTING_CALL_CONCURRENCY = 2
 /** git's racy-entry window: a file changed this close to a capture may change again unseen. */
 const RACY_WINDOW_NS = 2_000_000_000n
 
@@ -70,6 +81,7 @@ export interface HostDirectoryOptions {
   readonly maxUnpinnedDirHandles?: number
   readonly maxUnpinnedRecords?: number
   readonly maxHostDescriptors?: number
+  readonly maxListingEntries?: number
   readonly volumeId?: VolumeId
   readonly devId?: bigint
   /** The host calls. Production uses `node:fs`; tests wrap it. */
@@ -82,6 +94,18 @@ interface MountedRoot {
   readonly mountId: bigint
   readonly fsType: bigint
 }
+
+/** What a child's descriptor shows: its stat, its host mount and the number the mount gives it. */
+interface Identity {
+  readonly stat: HostStat
+  readonly mountId: bigint
+  readonly fsType: bigint
+  readonly crossed: boolean
+  readonly foreign: boolean
+  readonly ino: InodeId
+}
+
+const NO_ENTRIES: Snapshot = { entries: [], charged: 0 }
 
 interface PinnedRevision {
   readonly record: HostRecord
@@ -173,6 +197,10 @@ export class HostDirectoryDriver implements FilesystemDriver {
   private readonly revisions = new Map<bigint, PinnedRevision>()
   private readonly owners: OwnerMap
   private readonly crossMounts: boolean
+  private readonly lifetime = new MountLifetime()
+  private readonly listingCalls = new HostCallLimit(LISTING_CALL_CONCURRENCY)
+  private readonly listingBudget: ListingBudget
+  private releasing: Promise<void> | undefined
   private nextRevisionToken = 1n
 
   private constructor(
@@ -183,6 +211,7 @@ export class HostDirectoryDriver implements FilesystemDriver {
     this.volumeId = options.volumeId ?? `host-${nextHostVolume++}`
     this.devId = options.devId ?? allocateDeviceId()
     this.crossMounts = options.crossMounts === true
+    this.listingBudget = new ListingBudget(options.maxListingEntries ?? MAX_LISTING_ENTRIES)
     this.owners = {
       owner: options.owner ?? { uid: DEFAULT_GUEST_UID, gid: DEFAULT_GUEST_GID },
       process: calls.processIds,
@@ -250,98 +279,109 @@ export class HostDirectoryDriver implements FilesystemDriver {
     return this.held.settledDescriptorCount()
   }
 
-  async lookup(
+  lookup(
     _context: CallerContext,
     directory: InodeId,
     name: Uint8Array,
   ): Promise<LookupResult | undefined> {
-    const dir = this.records.require(directory)
-    if (dir.kind !== NodeKinds.DIRECTORY) throw new VfsErrnoError(Errno.ENOTDIR, "Not a directory")
-    if (dir.foreign) return undefined
-    const hostName = toHostName(name)
-    const record = await this.held.use([dir], ([handle]) =>
-      this.lookupChild(dir, handle!, hostName),
-    )
-    if (!record) return undefined
-    return {
-      inode: this.view(record),
-      entryVersion: `${dir.dirRevision}:${record.ino}:${record.contentVersion}`,
-    }
-  }
-
-  async getattr(_context: CallerContext, inode: InodeId): Promise<InodeRecord> {
-    const record = this.records.require(inode)
-    this.clock.observe(record, await this.statRecord(record))
-    return this.view(record)
-  }
-
-  async readlink(_context: CallerContext, inode: InodeId): Promise<ReadlinkResult> {
-    const record = this.records.require(inode)
-    if (record.kind !== NodeKinds.SYMLINK) throw new VfsErrnoError(Errno.EINVAL, "Not a symlink")
-    const target = await this.byLink(record, async (dir, name) => {
-      const bytes = await hostCall(this.calls.readlink(dir, name))
-      // The name can change between the two calls; a host swap shows as a changed stat.
-      const after = await hostCall(this.calls.lstat(dir, name))
-      return sameHostInode(record, after) ? bytes : undefined
+    return this.lifetime.run(async () => {
+      const dir = this.records.require(directory)
+      if (dir.kind !== NodeKinds.DIRECTORY) {
+        throw new VfsErrnoError(Errno.ENOTDIR, "Not a directory")
+      }
+      if (dir.foreign) return undefined
+      const hostName = toHostName(name)
+      const record = await this.held.use([dir], ([handle]) =>
+        this.lookupChild(dir, handle!, hostName),
+      )
+      if (!record) return undefined
+      return {
+        inode: this.view(record),
+        entryVersion: `${dir.dirRevision}:${record.ino}:${record.contentVersion}`,
+      }
     })
-    return { target: new Uint8Array(target), magicLink: false }
   }
 
-  async readPages(
+  getattr(_context: CallerContext, inode: InodeId): Promise<InodeRecord> {
+    return this.lifetime.run(async () => {
+      const record = this.records.require(inode)
+      this.clock.observe(record, await this.statRecord(record))
+      return this.view(record)
+    })
+  }
+
+  readlink(_context: CallerContext, inode: InodeId): Promise<ReadlinkResult> {
+    return this.lifetime.run(async () => {
+      const record = this.records.require(inode)
+      if (record.kind !== NodeKinds.SYMLINK) {
+        throw new VfsErrnoError(Errno.EINVAL, "Not a symlink")
+      }
+      const target = await this.byLink(record, (dir, name) => this.readlinkAt(record, dir, name))
+      return { target: new Uint8Array(target), magicLink: false }
+    })
+  }
+
+  readPages(
     revision: ContentRoot,
     startPage: bigint,
     pageCount: number,
   ): Promise<readonly Uint8Array[]> {
-    const pinned = this.revisions.get(revision.revisionToken)
-    if (!pinned || pinned.record.ino !== revision.inode) {
-      throw new VfsErrnoError(Errno.ESTALE, "Revision lease is not active")
-    }
-    if (startPage < 0n || pageCount < 0) {
-      throw new VfsErrnoError(Errno.EINVAL, "Invalid page range")
-    }
-    await this.checkRevision(pinned)
-    const bytes = new Uint8Array(pageCount * BLOCK_SIZE)
-    await readFully(this.calls, pinned.handle, bytes, startPage * BLOCK_SIZE_BIG)
-    await this.checkRevision(pinned)
-    return Array.from({ length: pageCount }, (_, page) =>
-      bytes.subarray(page * BLOCK_SIZE, (page + 1) * BLOCK_SIZE),
-    )
+    return this.lifetime.run(async () => {
+      const pinned = this.revisions.get(revision.revisionToken)
+      if (!pinned || pinned.record.ino !== revision.inode) {
+        throw new VfsErrnoError(Errno.ESTALE, "Revision lease is not active")
+      }
+      if (startPage < 0n || pageCount < 0) {
+        throw new VfsErrnoError(Errno.EINVAL, "Invalid page range")
+      }
+      await this.checkRevision(pinned)
+      const bytes = new Uint8Array(pageCount * BLOCK_SIZE)
+      await readFully(this.calls, pinned.handle, bytes, startPage * BLOCK_SIZE_BIG)
+      await this.checkRevision(pinned)
+      return Array.from({ length: pageCount }, (_, page) =>
+        bytes.subarray(page * BLOCK_SIZE, (page + 1) * BLOCK_SIZE),
+      )
+    })
   }
 
-  async readRange(
+  readRange(
     _context: CallerContext,
     inode: InodeId,
     offset: bigint,
     into: Uint8Array,
   ): Promise<number> {
-    if (offset < 0n) throw new VfsErrnoError(Errno.EINVAL, "Negative offset")
-    const record = this.records.require(inode)
-    const handle = await this.acquireRead(record)
-    try {
-      return await readFully(this.calls, handle, into, offset)
-    } finally {
-      this.releaseRead(record)
-    }
+    return this.lifetime.run(async () => {
+      if (offset < 0n) throw new VfsErrnoError(Errno.EINVAL, "Negative offset")
+      const record = this.records.require(inode)
+      const handle = await this.acquireRead(record)
+      try {
+        return await readFully(this.calls, handle, into, offset)
+      } finally {
+        this.releaseRead(record)
+      }
+    })
   }
 
-  async readDirectory(
+  readDirectory(
     _context: CallerContext,
     inode: InodeId,
     cursor: DirectoryCursor,
     limit: number,
   ): Promise<DirectoryPage> {
-    const record = this.records.require(inode)
-    if (record.kind !== NodeKinds.DIRECTORY) {
-      throw new VfsErrnoError(Errno.ENOTDIR, "Not a directory")
-    }
-    if (cursor.handleId !== undefined) {
-      // A live cursor pages from its snapshot; the table refuses one it no longer has.
-      return this.cursors.readPage(inode, cursor, limit, () => {
-        throw new VfsErrnoError(Errno.EBADF, "Directory cursor is no longer active")
-      })
-    }
-    const entries = record.foreign ? [] : await this.listDirectory(record)
-    return this.cursors.readPage(inode, cursor, limit, () => ({ entries }))
+    return this.lifetime.run(async () => {
+      const record = this.records.require(inode)
+      if (record.kind !== NodeKinds.DIRECTORY) {
+        throw new VfsErrnoError(Errno.ENOTDIR, "Not a directory")
+      }
+      if (cursor.handleId !== undefined) {
+        // A live cursor pages from its snapshot; the table refuses one it no longer has.
+        return this.cursors.readPage(inode, cursor, limit, () => {
+          throw new VfsErrnoError(Errno.EBADF, "Directory cursor is no longer active")
+        })
+      }
+      const snapshot = record.foreign ? NO_ENTRIES : await this.listDirectory(record)
+      return this.pageSnapshot(inode, cursor, limit, snapshot)
+    })
   }
 
   closeDirectoryCursor(cursor: DirectoryCursor): void {
@@ -356,28 +396,17 @@ export class HostDirectoryDriver implements FilesystemDriver {
     return { kind: "volatile", throughMutation }
   }
 
-  async captureRevision(_context: CallerContext, inode: InodeId): Promise<ContentRoot> {
-    const record = this.records.require(inode)
-    const handle = await this.acquireRead(record)
-    try {
-      const stat = await hostCall(this.calls.fstat(handle))
-      if (!sameHostInode(record, stat)) throw changedOnHost()
-      this.clock.observe(record, stat)
-      const revisionToken = this.nextRevisionToken++
-      this.revisions.set(revisionToken, { record, handle, tuple: contentTuple(stat) })
-      return {
-        inode,
-        fileIdentity: this.fileIdentity(record),
-        contentVersion: record.contentVersion,
-        metadataVersion: record.metadataVersion,
-        size: stat.size,
-        revisionToken,
-        reusable: !this.isRacy(record, stat),
+  captureRevision(_context: CallerContext, inode: InodeId): Promise<ContentRoot> {
+    return this.lifetime.run(async () => {
+      const record = this.records.require(inode)
+      const handle = await this.acquireRead(record)
+      try {
+        return await this.pinRevision(record, handle)
+      } catch (error) {
+        this.releaseRead(record)
+        throw error
       }
-    } catch (error) {
-      this.releaseRead(record)
-      throw error
-    }
+    })
   }
 
   releaseRevision(revision: ContentRoot): void {
@@ -391,17 +420,19 @@ export class HostDirectoryDriver implements FilesystemDriver {
    * A read description shares the file's one read handle. Directories need nothing more than the
    * `retainOpen` every description takes, and a search-only open opens nothing.
    */
-  async openDescription(
+  openDescription(
     _context: CallerContext,
     inode: InodeId,
     access: DescriptionAccess,
   ): Promise<void> {
-    if (access.write || access.append) {
-      throw new VfsErrnoError(Errno.EROFS, "The host directory is mounted read-only")
-    }
-    const record = this.records.require(inode)
-    if (!access.read || record.kind === NodeKinds.DIRECTORY) return
-    await this.acquireRead(record)
+    return this.lifetime.run(async () => {
+      if (access.write || access.append) {
+        throw new VfsErrnoError(Errno.EROFS, "The host directory is mounted read-only")
+      }
+      const record = this.records.require(inode)
+      if (!access.read || record.kind === NodeKinds.DIRECTORY) return
+      await this.acquireRead(record)
+    })
   }
 
   closeDescription(inode: InodeId, access: DescriptionAccess): void {
@@ -448,7 +479,17 @@ export class HostDirectoryDriver implements FilesystemDriver {
     }
   }
 
-  async release(): Promise<void> {
+  /**
+   * Refuse new calls, wait for the running ones, then close every descriptor. A descriptor stays
+   * open while any call may still name it, so its number is never reused under a call.
+   */
+  release(): Promise<void> {
+    this.releasing ??= this.closeEverything()
+    return this.releasing
+  }
+
+  private async closeEverything(): Promise<void> {
+    await this.lifetime.release()
     this.cursors.clear()
     const reads: Promise<void>[] = []
     for (const record of this.records.values()) {
@@ -491,6 +532,34 @@ export class HostDirectoryDriver implements FilesystemDriver {
     return age < RACY_WINDOW_NS
   }
 
+  private async pinRevision(record: HostRecord, handle: DataHandle): Promise<ContentRoot> {
+    const stat = await hostCall(this.calls.fstat(handle))
+    if (!sameHostInode(record, stat)) throw changedOnHost()
+    this.clock.observe(record, stat)
+    const revisionToken = this.nextRevisionToken++
+    this.revisions.set(revisionToken, { record, handle, tuple: contentTuple(stat) })
+    return {
+      inode: record.ino,
+      fileIdentity: this.fileIdentity(record),
+      contentVersion: record.contentVersion,
+      metadataVersion: record.metadataVersion,
+      size: stat.size,
+      revisionToken,
+      reusable: !this.isRacy(record, stat),
+    }
+  }
+
+  private async readlinkAt(
+    record: HostRecord,
+    dir: PathHandle,
+    name: HostName,
+  ): Promise<Uint8Array | undefined> {
+    const bytes = await hostCall(this.calls.readlink(dir, name))
+    // The name can change between the two calls; a host swap shows as a changed stat.
+    const after = await hostCall(this.calls.lstat(dir, name))
+    return sameHostInode(record, after) ? bytes : undefined
+  }
+
   /**
    * Open `name` below `dir` without following it, and make or refresh its record. The handle
    * names exactly the object looked up, whatever a host process renames meanwhile; its kind and
@@ -514,46 +583,68 @@ export class HostDirectoryDriver implements FilesystemDriver {
       // Linked before it joins the table, so the table never drops it with its parent unpinned.
       this.records.link(record, dir, name)
       if (created) this.records.add(record)
-      kept = !record.foreign && record.directory !== undefined && this.held.adopt(record, handle)
+      kept = this.isHoldable(record) && this.held.adopt(record, handle)
       return record
     } finally {
       if (!kept) await this.held.close(handle)
     }
   }
 
-  /** The record of the object `handle` names, a child of `dir`, after the mount check. */
-  private async recordFor(
-    dir: HostRecord,
-    handle: PathHandle,
-  ): Promise<{ readonly record: HostRecord; readonly created: boolean }> {
+  /**
+   * Whether a lookup's handle may stay with `record`: a directory, not an uncrossed mount
+   * point. The record is always the table's, since `add` makes room before it inserts.
+   */
+  private isHoldable(record: HostRecord): boolean {
+    return !record.foreign && record.directory !== undefined
+  }
+
+  /** What `handle`, a child of `dir`, names: its stat, its host mount and its number. */
+  private async identify(dir: HostRecord, handle: HostHandle): Promise<Identity> {
     const stat = await hostCall(this.calls.fstat(handle))
     const mountId = await hostCall(this.calls.mountId(handle))
     const crossed = mountId !== dir.mountId
     const fsType = crossed ? await hostCall(this.calls.statfsType(handle)) : dir.fsType
     const foreign = crossed && !(this.crossMounts && isAllowedFsType(fsType))
-    if (foreign && hostKind(stat.mode) !== NodeKinds.DIRECTORY) {
-      // A file bound from another host mount is never opened or shown.
-      throw new VfsErrnoError(Errno.EACCES, "The entry is on another host mount")
-    }
     const ino = foreign
       ? this.numbers.foreign(mountId, stat.dev, stat.ino)
       : this.numbers.number(stat.dev, stat.ino)
-    if (ino === this.rootInode) {
-      // The root seen again through a host bind mount: it has no parent to give it.
-      throw new VfsErrnoError(Errno.EACCES, "The entry is the mount root on another host mount")
+    return { stat, mountId, fsType, crossed, foreign, ino }
+  }
+
+  /** The record of the object `handle` names, a child of `dir`, after the mount checks. */
+  private async recordFor(
+    dir: HostRecord,
+    handle: PathHandle,
+  ): Promise<{ readonly record: HostRecord; readonly created: boolean }> {
+    const found = await this.identify(dir, handle)
+    if (found.foreign && hostKind(found.stat.mode) !== NodeKinds.DIRECTORY) {
+      // A file bound from another host mount is never opened or shown.
+      throw new VfsErrnoError(Errno.EACCES, "The entry is on another host mount")
     }
-    const known = this.records.get(ino)
+    if (found.crossed && this.records.isAncestorOrSelf(found.ino, dir)) {
+      // The mount root or a directory above this one, seen again through a host bind mount.
+      throw new VfsErrnoError(Errno.EACCES, "The entry is an ancestor on another host mount")
+    }
+    const known = this.records.get(found.ino)
     if (known) {
-      this.clock.observe(known, stat)
+      this.clock.observe(known, found.stat)
       return { record: known, created: false }
     }
-    const record = createRecord({ ino, stat, mountId, fsType, foreign }, this.clock)
+    const record = createRecord(found, this.clock)
     return { record, created: true }
   }
 
   /** `record`'s current host stat, from its own handle when it has one. */
   private async statRecord(record: HostRecord): Promise<HostStat> {
-    if (record.read) return hostCall(this.calls.fstat(await record.read.opened))
+    if (record.read) {
+      // Held for the call, so the last description closing meanwhile cannot close it under us.
+      const handle = await this.acquireRead(record)
+      try {
+        return await hostCall(this.calls.fstat(handle))
+      } finally {
+        this.releaseRead(record)
+      }
+    }
     if (record.directory && !record.foreign) {
       return this.held.use([record], ([handle]) => hostCall(this.calls.fstat(handle!)))
     }
@@ -587,14 +678,22 @@ export class HostDirectoryDriver implements FilesystemDriver {
     throw changedOnHost()
   }
 
-  /** Open an evicted directory again from its parent; a changed identity or mount reads as gone. */
-  private async reopenDirectory(record: HostRecord): Promise<PathHandle> {
+  /**
+   * An `O_PATH` handle on `record`, opened by one of its names and checked to be the inode looked
+   * up, on its host mount. An `O_PATH` open opens nothing, whatever a host process swapped in.
+   */
+  private openChecked(record: HostRecord): Promise<PathHandle> {
     return this.byLink(record, async (dir, name) => {
       const handle = await this.held.open(() => this.calls.openPath(dir, name))
       if (await this.isSameObject(record, handle)) return handle
       await this.held.close(handle)
       return undefined
     })
+  }
+
+  /** Open an evicted directory again from its parent; a changed identity or mount reads as gone. */
+  private reopenDirectory(record: HostRecord): Promise<PathHandle> {
+    return this.openChecked(record)
   }
 
   private async isSameObject(record: HostRecord, handle: HostHandle): Promise<boolean> {
@@ -608,14 +707,68 @@ export class HostDirectoryDriver implements FilesystemDriver {
     }
   }
 
-  private async listDirectory(record: HostRecord) {
+  private listDirectory(record: HostRecord): Promise<Snapshot> {
     return this.held.use([record], ([dir]) =>
-      snapshotListing({
-        names: () => this.held.transient(() => this.calls.readdir(dir!)),
-        lstat: (name) => hostCall(this.calls.lstat(dir!, name)),
-        number: (stat) => this.numbers.number(stat.dev, stat.ino),
-      }),
+      snapshotListing(
+        {
+          names: () => this.held.transient(() => this.calls.readdir(dir!)),
+          describe: (name) => this.describeEntry(record, dir!, name),
+        },
+        this.listingBudget,
+      ),
     )
+  }
+
+  /**
+   * An entry's kind and number as `lookup` reports them. A directory may be a host mount point,
+   * which `lstat` cannot tell, so it is opened and numbered the way a lookup numbers it.
+   */
+  private async describeEntry(
+    dir: HostRecord,
+    dirHandle: PathHandle,
+    name: HostName,
+  ): Promise<ListedEntry> {
+    const stat = await this.listingCalls.run(() => hostCall(this.calls.lstat(dirHandle, name)))
+    const kind = hostKind(stat.mode)
+    if (kind !== NodeKinds.DIRECTORY) return { kind, ino: this.numbers.number(stat.dev, stat.ino) }
+    const ino = await this.listingCalls.run(() => this.directoryNumber(dir, dirHandle, name))
+    return { kind, ino }
+  }
+
+  private async directoryNumber(
+    dir: HostRecord,
+    dirHandle: PathHandle,
+    name: HostName,
+  ): Promise<InodeId> {
+    const handle = await this.held.open(() => this.calls.openPath(dirHandle, name))
+    try {
+      return (await this.identify(dir, handle)).ino
+    } finally {
+      await this.held.close(handle)
+    }
+  }
+
+  /** Page `snapshot`, whose budget charge is released when its cursor is, or at once. */
+  private pageSnapshot(
+    inode: InodeId,
+    cursor: DirectoryCursor,
+    limit: number,
+    snapshot: Snapshot,
+  ): DirectoryPage {
+    let charged = snapshot.charged
+    const release = () => {
+      this.listingBudget.release(charged)
+      charged = 0
+    }
+    try {
+      return this.cursors.readPage(inode, cursor, limit, () => ({
+        entries: snapshot.entries,
+        onRelease: release,
+      }))
+    } catch (error) {
+      release()
+      throw error
+    }
   }
 
   /** The file's shared read handle, opened on first use and closed at the last release. */
@@ -654,22 +807,16 @@ export class HostDirectoryDriver implements FilesystemDriver {
   }
 
   /**
-   * Open the file for reading by one of its names, never following a symlink and never blocking
-   * on a special file, and check that the descriptor is the inode looked up, on its host mount.
+   * Open the file for reading through a checked `O_PATH` handle's magic link, never by name: the
+   * identity check proves the object is the regular file looked up before anything opens it.
    */
   private async openRead(record: HostRecord): Promise<DataHandle> {
-    return this.byLink(record, async (dir, name) => {
-      const handle = await this.held
-        .open(() => this.calls.openRead(dir, name))
-        .catch((error: unknown) => {
-          // The name became a symlink: the inode looked up is no longer there.
-          if (isErrno(error, Errno.ELOOP)) throw changedOnHost()
-          throw error
-        })
-      if (await this.isSameObject(record, handle)) return handle
-      await this.held.close(handle)
-      return undefined
-    })
+    const path = await this.openChecked(record)
+    try {
+      return await this.held.open(() => this.calls.reopenRead(path))
+    } finally {
+      await this.held.close(path)
+    }
   }
 
   private async checkRevision(pinned: PinnedRevision): Promise<void> {

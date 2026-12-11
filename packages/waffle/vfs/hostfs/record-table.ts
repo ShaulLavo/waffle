@@ -1,6 +1,6 @@
 import { bytesEqual } from "../bytes.js"
 import { Errno, VfsErrnoError } from "../errno.js"
-import type { InodeId } from "../types.js"
+import type { InodeId, ParentLink } from "../types.js"
 import { isRecordIdle, type HostRecord } from "./records.js"
 
 /**
@@ -41,20 +41,43 @@ export class RecordTable {
     return record
   }
 
+  /**
+   * Add a new record. Room is made first, so the record a lookup is about to return is never the
+   * one dropped: past the cap with every older record pinned, the table grows instead.
+   */
   add(record: HostRecord): void {
+    this.trimTo(this.maxUnpinned - 1)
     this.records.set(record.ino, record)
-    this.trim()
+  }
+
+  /**
+   * Whether `ino` is `dir` or one of its recorded ancestors. The walk follows each directory's
+   * single parent link and takes at most one step per record, so it ends even on a broken chain.
+   */
+  isAncestorOrSelf(ino: InodeId, dir: HostRecord): boolean {
+    let current: HostRecord | undefined = dir
+    for (let steps = 0; current && steps <= this.records.size; steps++) {
+      if (current.ino === ino) return true
+      const link: ParentLink | undefined = current.links[0]
+      current = link && this.records.get(link.parent)
+    }
+    return false
   }
 
   /**
    * Record that `parent` names `record` as `name`. A file keeps every name it is found by; a
-   * directory has one parent, so a directory found under a new name moves there.
+   * directory has one parent, so a directory found under a new name moves there, unless the move
+   * would make it its own ancestor: a host process moved directories the table still links the
+   * old way, and a walk from the root finds them where they are now.
    */
   link(record: HostRecord, parent: HostRecord, name: Uint8Array): void {
     const known = record.links.some(
       (link) => link.parent === parent.ino && bytesEqual(link.name, name),
     )
     if (known) return
+    if (record.directory && this.isAncestorOrSelf(record.ino, parent)) {
+      throw new VfsErrnoError(Errno.ELOOP, "The host directory moved below itself")
+    }
     if (record.directory) this.unlinkAll(record)
     record.links.push({ parent: parent.ino, name: new Uint8Array(name) })
     parent.children++
@@ -62,7 +85,11 @@ export class RecordTable {
 
   /** Drop idle records, oldest first, until at most `maxUnpinned` remain or none is idle. */
   trim(): void {
-    let excess = this.records.size - this.maxUnpinned
+    this.trimTo(this.maxUnpinned)
+  }
+
+  private trimTo(limit: number): void {
+    let excess = this.records.size - limit
     if (excess <= 0) return
     for (const record of this.records.values()) {
       if (excess <= 0) return

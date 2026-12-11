@@ -1,64 +1,136 @@
 import { compareBytes } from "../bytes.js"
-import { isVfsErrnoError, Errno } from "../errno.js"
-import type { DirectoryEntry, NodeKind } from "../types.js"
-import type { HostStat } from "./host-calls.js"
+import { Errno, VfsErrnoError, isVfsErrnoError } from "../errno.js"
+import type { DirectoryEntry, InodeId, NodeKind } from "../types.js"
 import { toHostName, type HostName } from "./names.js"
-import { hostKind } from "./records.js"
+
+/** One listing's workers; the driver-wide `HostCallLimit` caps them all together. */
+const LISTING_WORKERS = 2
 
 /**
- * The driver's own concurrent `lstat`s: half of libuv's default pool of four, so a listing never
- * takes every thread other file I/O and DNS need.
+ * A cap on host calls of one kind across the whole driver. Each call holds a libuv thread, so a
+ * cap below libuv's pool of four leaves threads for other file I/O and DNS however many
+ * listings run at once.
  */
-const LISTING_STAT_CONCURRENCY = 2
+export class HostCallLimit {
+  private active = 0
+  private readonly waiting: (() => void)[] = []
+
+  constructor(private readonly max: number) {}
+
+  async run<T>(call: () => Promise<T>): Promise<T> {
+    while (this.active >= this.max) {
+      await new Promise<void>((resolve) => this.waiting.push(resolve))
+    }
+    this.active++
+    try {
+      return await call()
+    } finally {
+      this.active--
+      this.waiting.shift()?.()
+    }
+  }
+}
+
+/**
+ * The entries the mount's listings may buffer at once, in snapshots being read and in cursors
+ * held between pages. Past it a listing fails `ENOMEM`, so guests cannot grow the host process
+ * without bound by opening listings of large directories.
+ */
+export class ListingBudget {
+  private used = 0
+
+  constructor(private readonly maxEntries: number) {}
+
+  charge(count: number): void {
+    if (this.used + count > this.maxEntries) {
+      throw new VfsErrnoError(Errno.ENOMEM, "The host mount's listing budget is used up")
+    }
+    this.used += count
+  }
+
+  release(count: number): void {
+    this.used -= count
+  }
+}
+
+/** How a directory entry shows in a listing: the number and kind `lookup` reports for it. */
+export interface ListedEntry {
+  readonly ino: InodeId
+  readonly kind: NodeKind
+}
 
 export interface ListingSource {
   readonly names: () => Promise<readonly Uint8Array[]>
-  readonly lstat: (name: HostName) => Promise<HostStat>
-  readonly number: (stat: HostStat) => bigint
+  readonly describe: (name: HostName) => Promise<ListedEntry>
 }
 
-interface Listed {
-  readonly name: Uint8Array
-  readonly stat: HostStat
+/** A snapshot and the budget it holds until it is released. */
+export interface Snapshot {
+  readonly entries: DirectoryEntry[]
+  readonly charged: number
 }
 
-async function mapLimited<T, R>(
+/**
+ * Map `items` with at most `limit` calls at once. The first failure stops every worker, and the
+ * map settles only once none is running, so no call outlives the directory handle it was given.
+ */
+async function mapUntilFailure<T, R>(
   items: readonly T[],
   limit: number,
   fn: (item: T) => Promise<R>,
 ): Promise<R[]> {
   const out: R[] = Array.from({ length: items.length })
   let next = 0
+  let failed = false
   const worker = async (): Promise<void> => {
-    while (next < items.length) {
+    while (!failed && next < items.length) {
       const index = next++
-      out[index] = await fn(items[index]!)
+      try {
+        out[index] = await fn(items[index]!)
+      } catch (error) {
+        failed = true
+        throw error
+      }
     }
   }
-  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker))
+  const workers = Array.from({ length: Math.min(limit, items.length) }, worker)
+  const settled = await Promise.allSettled(workers)
+  const rejected = settled.find((result) => result.status === "rejected")
+  if (rejected) throw rejected.reason
   return out
 }
 
 /** An entry removed between the listing and its `lstat` is left out, as a live read would. */
-async function statEntry(source: ListingSource, name: Uint8Array): Promise<Listed | undefined> {
+async function describeEntry(
+  source: ListingSource,
+  name: Uint8Array,
+): Promise<DirectoryEntry | undefined> {
   try {
-    return { name, stat: await source.lstat(toHostName(name)) }
+    return { name, ...(await source.describe(toHostName(name))) }
   } catch (error) {
     if (isVfsErrnoError(error) && error.errno === Errno.ENOENT) return undefined
     throw error
   }
 }
 
-function toEntry(source: ListingSource, listed: Listed): DirectoryEntry {
-  const kind: NodeKind = hostKind(listed.stat.mode)
-  return { name: listed.name, ino: source.number(listed.stat), kind }
-}
-
-/** One whole listing of a host directory, sorted bytewise, with each entry's number and kind. */
-export async function snapshotListing(source: ListingSource): Promise<DirectoryEntry[]> {
+/**
+ * One whole listing of a host directory, sorted bytewise, charged to `budget` from the moment
+ * its names are read. The caller releases the charge when it drops the snapshot.
+ */
+export async function snapshotListing(
+  source: ListingSource,
+  budget: ListingBudget,
+): Promise<Snapshot> {
   const names = Array.from(await source.names()).sort(compareBytes)
-  const listed = await mapLimited(names, LISTING_STAT_CONCURRENCY, (name) =>
-    statEntry(source, name),
-  )
-  return listed.filter((item) => item !== undefined).map((item) => toEntry(source, item))
+  budget.charge(names.length)
+  try {
+    const listed = await mapUntilFailure(names, LISTING_WORKERS, (name) =>
+      describeEntry(source, name),
+    )
+    const entries = listed.filter((entry) => entry !== undefined)
+    return { entries, charged: names.length }
+  } catch (error) {
+    budget.release(names.length)
+    throw error
+  }
 }

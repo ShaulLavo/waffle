@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import { TmpfsDriver, VfsEngine, VfsErrnoError, type ErrnoCode } from "../../vfs/index.js"
 import { HostDirectoryDriver, type HostDirectoryOptions } from "../../vfs/hostfs/driver.js"
+import type { MountId } from "../../vfs/types.js"
 import { nodeHostCalls, type HostCalls, type HostHandle } from "../../vfs/hostfs/host-calls.js"
 
 const dec = new TextDecoder()
@@ -26,11 +27,6 @@ export function hostCallsWith(change: (tools: HostCallTools) => Partial<HostCall
       names.set(handle, dec.decode(name))
       return handle
     },
-    openRead: async (dir, name) => {
-      const handle = await nodeHostCalls.openRead(dir, name)
-      names.set(handle, dec.decode(name))
-      return handle
-    },
   }
   return { ...base, ...change({ base, nameOf: (handle) => names.get(handle) }) }
 }
@@ -38,6 +34,8 @@ export function hostCallsWith(change: (tools: HostCallTools) => Partial<HostCall
 export interface MountedHost {
   readonly engine: VfsEngine
   readonly driver: HostDirectoryDriver
+  /** The host mount's id in `engine`. */
+  readonly mountId: MountId
   close(): Promise<void>
 }
 
@@ -56,8 +54,9 @@ export async function mountHost(
   return {
     engine,
     driver,
+    mountId: mounted.id,
     close: async () => {
-      await engine.unmount(mounted.id, { detach: true })
+      await engine.unmount(mounted.id, { detach: true }).catch(() => undefined)
       await driver.release()
     },
   }

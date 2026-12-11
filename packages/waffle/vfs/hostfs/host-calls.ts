@@ -76,9 +76,12 @@ export interface HostCalls {
   fstat(handle: HostHandle): Promise<HostStat>
   mountId(handle: HostHandle): Promise<bigint>
   statfsType(handle: HostHandle): Promise<bigint>
-  openRead(dir: PathHandle, name: HostName): Promise<DataHandle>
-  /** Open `handle`'s object again for reading, through its magic link. */
-  reopenRead(handle: HostHandle): Promise<DataHandle>
+  /**
+   * Open the object an `O_PATH` handle names for reading, through its magic link. Data opens
+   * never go by name: the driver checks the object's identity and mount on the `O_PATH` handle
+   * first, so a FIFO or device a host process swaps in is never opened for data.
+   */
+  reopenRead(handle: PathHandle): Promise<DataHandle>
   read(handle: DataHandle, into: Uint8Array, position: bigint): Promise<number>
   close(handle: HostHandle): Promise<void>
 }
@@ -131,6 +134,10 @@ async function readdir(dir: PathHandle): Promise<Uint8Array[]> {
   return fsp.readdir(`${magicPath(dir)}/`, { encoding: "buffer" })
 }
 
+/**
+ * The host mount `handle` is on. The `fdinfo` read opens a descriptor of its own for the length
+ * of the call; the budget does not count it, since each one belongs to a counted handle's call.
+ */
 async function mountId(handle: HostHandle): Promise<bigint> {
   const info = await fsp.readFile(`${FDINFO_DIRECTORY}${handle.fd}`, "utf8")
   const match = MOUNT_ID_FIELD.exec(info)
@@ -160,8 +167,6 @@ export const nodeHostCalls: HostCalls = {
   fstat: async (handle) => toHostStat(await fileOf(handle).stat({ bigint: true })),
   mountId,
   statfsType: async (handle) => (await fsp.statfs(magicPath(handle), { bigint: true })).type,
-  openRead: async (dir, name) =>
-    wrap(await fsp.open(childPath(dir, name), DATA_READ | constants.O_NOFOLLOW), "data"),
   // A magic link fails `O_NOFOLLOW` with ELOOP, so this one open follows it, as gVisor's does.
   reopenRead: async (handle) => wrap(await fsp.open(magicPath(handle), DATA_READ), "data"),
   read,

@@ -249,8 +249,9 @@ hostTest("the descriptor budget evicts idle handles, then fails ENFILE", async (
     }
     // The root and one idle directory.
     expect(await host.driver.hostDescriptorCount()).toBe(2)
-    // Each open file holds a read handle; a walk briefly needs its directory and an O_PATH
-    // handle too. Four fit beside the root, and the fifth walk runs out.
+    // Each open file holds a read handle. A walk briefly needs its directory and an O_PATH
+    // handle, and the data open another O_PATH handle to check before it reopens. Four fit
+    // beside the root, and the fifth walk runs out.
     const open = []
     for (const dir of dirs.slice(0, 4)) {
       open.push(await host.engine.openPath(inHost(`${dir}/f.txt`), READ_OPEN))
@@ -259,7 +260,8 @@ hostTest("the descriptor budget evicts idle handles, then fails ENFILE", async (
     await open.shift()!.close()
     open.push(await host.engine.openPath(inHost("d4/f.txt"), READ_OPEN))
     for (const file of open) await file.close()
-    expect(await host.driver.hostDescriptorCount()).toBe(2)
+    // Making room for the last open closed the idle directory; only the root is left.
+    expect(await host.driver.hostDescriptorCount()).toBe(1)
   } finally {
     await host.close()
   }

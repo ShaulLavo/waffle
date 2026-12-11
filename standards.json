@@ -72,15 +72,54 @@
                 {
                   "group": ["fs", "fs/*", "node:fs", "node:fs/*"],
                   "message": "Only vfs/hostfs/host-calls.ts reaches the host filesystem, through typed calls that never take a free path."
+                },
+                {
+                  "group": [
+                    "child_process",
+                    "node:child_process",
+                    "module",
+                    "node:module",
+                    "worker_threads",
+                    "node:worker_threads"
+                  ],
+                  "message": "Host directory code reaches the host only through vfs/hostfs/host-calls.ts."
                 }
               ]
+            }
+          ],
+          "no-restricted-globals": [
+            "error",
+            {
+              "name": "name",
+              "message": "Use an explicit local name, not the browser worker/window global."
+            },
+            {
+              "name": "require",
+              "message": "Host directory code reaches the host only through vfs/hostfs/host-calls.ts."
+            },
+            {
+              "name": "Bun",
+              "message": "Host directory code reaches the host only through vfs/hostfs/host-calls.ts."
+            },
+            {
+              "name": "process",
+              "message": "Host directory code reaches the host only through vfs/hostfs/host-calls.ts."
             }
           ]
         }
       },
       {
         "files": ["packages/waffle/vfs/hostfs/host-calls.ts"],
-        "rules": { "no-restricted-imports": "off" }
+        "rules": {
+          "no-restricted-imports": "off",
+          "no-restricted-globals": [
+            "error",
+            {
+              "name": "name",
+              "message": "Use an explicit local name, not the browser worker/window global."
+            }
+          ]
+        }
       }
     ]
   },
@@ -137,7 +176,7 @@
     "tags": ["-@browserEntry", "-@compileFixture", "-@public"],
     // `standards` comes from @shaulavo/standards in the monorepo root package.json; the host
     // mount namespace test runs the system's `unshare` and skips where it cannot.
-    "ignoreBinaries": ["standards", "unshare"],
+    "ignoreBinaries": ["mount", "standards", "umount", "unshare"],
     "workspaces": {
       "packages/waffle": {
         "entry": [
