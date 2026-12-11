@@ -463,6 +463,12 @@ test("a whole-file read of a size-0 /proc file returns the render, bounded by it
     k.errno({ type: "readFile", path: `/proc/${CHILD}/status`, maxBytes })
   expect(await hostRead(bytes)).toBeUndefined()
   expect(await hostRead(bytes - 1)).toBe(Errno.ERANGE)
+  const proc = await k.engine.openRoot(`/proc/${CHILD}`, {}, ROOT_CALLER)
+  cleanup.push(() => proc.close())
+  expect(decoder.decode((await proc.readFile("status")).bytes)).toBe(whole)
+  await expect(proc.readFile("status", { maxBytes: bytes - 1 })).rejects.toMatchObject({
+    errno: Errno.ERANGE,
+  })
   const stream = await k.engine.openFusedReadStream(
     encodeBytePath(`/proc/${CHILD}/cmdline`),
     4096,
