@@ -1387,24 +1387,25 @@ export class ProcessImages {
     )
   }
   canExec(transport: WorkerProcessTransport): boolean {
-    const child = this.children.get(transport.pid)
-    return (
-      child?.workerImage?.acquired === true &&
-      this.options.table.get(transport.pid)?.processKind === "process" &&
-      this.currentChild(child) &&
-      // Exec from a threaded process would first end its other threads; it is refused.
-      !child.sharedGuest &&
-      !child.stopped &&
-      !child.stopping &&
-      !child.failed &&
-      !this.owners.rootDirectories.transportFor(transport.pid) &&
-      !this.owners.rootDirectories.reserved(transport.pid) &&
-      !this.owners.rootDirectories.hasAllocation(transport.pid) &&
-      this.options.table.get(transport.pid)?.image.phase === ImagePhase.CURRENT &&
-      child.generation === transport.generation &&
-      !this.options.table.get(transport.pid)?.image.request?.worker &&
-      workerProcessDirectoryId(child.transport) === workerProcessDirectoryId(transport)
+    const pid = transport.pid
+    const child = this.children.get(pid)
+    if (child?.workerImage?.acquired !== true) return false
+    const record = this.options.table.get(pid)
+    if (record?.processKind !== "process" || !this.currentChild(child)) return false
+    // Exec from a threaded process would first have to end its other threads.
+    if (child.sharedGuest || child.stopped || child.stopping || child.failed) return false
+    const directories = this.owners.rootDirectories
+    if (
+      directories.transportFor(pid) ||
+      directories.reserved(pid) ||
+      directories.hasAllocation(pid)
     )
+      return false
+    const image = record.image
+    if (image.phase !== ImagePhase.CURRENT || child.generation !== transport.generation)
+      return false
+    if (image.request?.worker) return false
+    return workerProcessDirectoryId(child.transport) === workerProcessDirectoryId(transport)
   }
   commitReplacement(
     pid: number,
