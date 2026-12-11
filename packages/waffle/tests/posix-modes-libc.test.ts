@@ -50,7 +50,7 @@ function runtimeProc(
 ): Record<string, (...args: number[]) => number> {
   const unsupported = (..._args: number[]) => -ENOSYS
   const names = WebAssembly.Module.imports(module).filter(
-    (entry) => entry.module === "runtime_proc",
+    (entry) => entry.module === WasmImportModule.RuntimeProc,
   )
   const imports: Record<string, (...args: number[]) => number> = Object.fromEntries(
     names.map((entry) => [entry.name, unsupported]),

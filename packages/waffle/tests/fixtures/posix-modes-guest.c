@@ -1094,16 +1094,6 @@ static void cwd_case(const char *dir) {
 }
 #endif
 
-// The glibc and musl dev_t layout, decoded here because wasi-libc installs no <sys/sysmacros.h>.
-static unsigned device_major(dev_t d) {
-  return (unsigned)(((d >> 32) & 0xfffff000u) | ((d >> 8) & 0xfffu));
-}
-static unsigned device_minor(dev_t d) {
-  return (unsigned)(((d >> 12) & 0xffffff00u) | (d & 0xffu));
-}
-
-// Each character device's number, as Linux's devices.txt assigns it. GNU cmp and diff treat two
-// character devices with equal st_rdev as one file, so every device needs its own number.
 #ifndef POSIX_MODES_PLAIN
 static const char *entry_type_name(int type) {
   switch (type) {
@@ -1141,6 +1131,16 @@ static void readdir_types_case(const char *dir) {
 }
 #endif
 
+// The glibc and musl dev_t layout, decoded here because wasi-libc installs no <sys/sysmacros.h>.
+static unsigned device_major(dev_t d) {
+  return (unsigned)(((d >> 32) & 0xfffff000u) | ((d >> 8) & 0xfffu));
+}
+static unsigned device_minor(dev_t d) {
+  return (unsigned)(((d >> 12) & 0xffffff00u) | (d & 0xffu));
+}
+
+// Each character device's number, as Linux's devices.txt assigns it. GNU cmp and diff treat two
+// character devices with equal st_rdev as one file, so every device needs its own number.
 static void device_numbers_case(void) {
   static const char *const names[] = {"null", "zero", "full", "random", "urandom", "tty", "ptmx"};
   for (size_t i = 0; i < sizeof names / sizeof *names; i++) {
