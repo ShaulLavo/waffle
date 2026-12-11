@@ -1,7 +1,9 @@
 import { expect, test } from "bun:test"
 import { VfsEngine } from "../vfs/engine.js"
+import { Errno } from "../vfs/errno.js"
 import { TmpfsDriver } from "../vfs/tmpfs.js"
 import { ROOT_CALLER } from "../vfs/types.js"
+import { expectErrno } from "./support/driver-conformance.js"
 
 const DIR_MODE = 0o755
 
@@ -38,6 +40,7 @@ test("a driver release that never finishes holds back no other mutation", async 
 
   expect(stuck.releaseStarted).toBe(true)
   expect(unmounted).toBe(false)
+  await expectErrno(engine.mount({ at: "/stuck", driver: stuck }), Errno.EBUSY)
   const ids = engine.listMounts().map((mount) => mount.id)
   expect(ids).toContain(other.id)
   expect(ids).not.toContain(mounted.id)
