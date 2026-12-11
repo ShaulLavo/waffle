@@ -1442,17 +1442,26 @@ export class ProcessImages {
   }
   private imageFence(child: RuntimeChild): Promise<void> {
     if (child.fence) return child.fence
-    const controller = child.controller
-    child.revokeController?.()
-    const pending: (void | Promise<void>)[] = [
-      child.controllerQuiet ? undefined : controller?.quiesce?.(),
-    ]
-    pending.push(this.filesystemRevoked(child))
-    if (controller?.filesystem && controller.filesystem.sections !== child.filesystem.sections)
-      pending.push(this.options.filesystem.quiesce(controller.filesystem))
+    const pending: (void | Promise<void>)[] = []
+    // A synchronous throw is the fence's rejection, as an asynchronous one is: every caller then
+    // observes one settled fence instead of re-running the revocation and quiescence. Parts
+    // started before the throw stay in `pending`, so their own rejections are observed too.
+    try {
+      this.startImageFence(child, pending)
+    } catch (error) {
+      pending.push(Promise.reject(error))
+    }
     return (child.fence = Promise.all(pending).then(() => {
       child.controllerQuiet = true
     }))
+  }
+  private startImageFence(child: RuntimeChild, pending: (void | Promise<void>)[]): void {
+    const controller = child.controller
+    child.revokeController?.()
+    pending.push(child.controllerQuiet ? undefined : controller?.quiesce?.())
+    pending.push(this.filesystemRevoked(child))
+    if (controller?.filesystem && controller.filesystem.sections !== child.filesystem.sections)
+      pending.push(this.options.filesystem.quiesce(controller.filesystem))
   }
   private stop(child: RuntimeChild): Promise<void> {
     this.cancelExecWait(child.context.pid)
