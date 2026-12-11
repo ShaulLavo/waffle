@@ -6,6 +6,7 @@ import { encodeBytePath } from "../vfs/bytes.js"
 import { VfsEngine } from "../vfs/engine.js"
 import { Errno } from "../vfs/errno.js"
 import { requestedImage } from "../vfs/kernel/image-record.js"
+import { ForkExitMode } from "../vfs/kernel/fork-exit-mode.js"
 import { ProcfsDriver } from "../vfs/procfs.js"
 import type { ProcfsProcessSnapshot } from "../vfs/procfs-files.js"
 import type { ProcfsSystem } from "../vfs/procfs-system.js"
@@ -340,4 +341,20 @@ test("reaping the highest pid leaves stat's processes and loadavg's last pid whe
   stage(TOP + 1)
   await table.exitProcess(TOP + 1)
   expect(await lastPid()).toEqual(["1/1", `${TOP + 1}`])
+
+  // So does a fork child, which borrows its parent's table, and the exec successor it stages.
+  const forkPid = TOP + 2
+  const { incarnation } = table.requireProcess(ROOT)
+  const fork = table.enterForkChild(ROOT, incarnation, forkPid, forkPid, 0)
+  await table.stageContext({
+    parentContextKey: fork.childContextKey,
+    childContext: forkPid + 1,
+    sameTask: true,
+    includeCwd: false,
+    port: 0,
+  })
+  await table.exitForkChild(fork.childContextKey, ForkExitMode.EXEC_COMMIT)
+  await table.exitProcess(forkPid + 1)
+  expect(await lastPid()).toEqual(["1/1", `${forkPid}`])
+  expect(await processes()).toBe(`${forkPid}`)
 })
