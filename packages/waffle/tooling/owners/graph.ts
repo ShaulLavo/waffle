@@ -337,6 +337,7 @@ function walkReachable(
   follows: EdgeFilter,
   workers?: Set<string>,
   contentCache?: ParsedContentCache,
+  importers?: Map<string, string>,
 ): Set<string> {
   const visited = new Set<string>()
   const pending = Array.from(roots)
@@ -350,6 +351,7 @@ function walkReachable(
       if (!follows(edge)) continue
       if (workers && edge.workerEntry && existsSync(join(root, edge.target)))
         workers.add(edge.target)
+      if (importers && !importers.has(edge.target)) importers.set(edge.target, path)
       pending.push(edge.target)
     }
   }
@@ -377,8 +379,16 @@ export function reachableFiles(
 /**
  * Files a module graph loads before any dynamic import runs: static value imports and re-exports
  * only, as the generated entry points load them unbundled. A bundler may inline a constant and
- * drop its module; this graph keeps it.
+ * drop its module; this graph keeps it. Each file maps to the file whose import first reached it,
+ * and a root to `undefined`. It over-approximates: an import with any specifier not marked `type`
+ * counts even when its names are used only as types, which the entry points elide; the fix is to
+ * write `import type`.
  */
-export function eagerFiles(roots: readonly string[], root = packageRoot): Set<string> {
-  return walkReachable(roots, root, new Map(), loadsEagerly)
+export function eagerFiles(
+  roots: readonly string[],
+  root = packageRoot,
+): Map<string, string | undefined> {
+  const importers = new Map<string, string>()
+  const files = walkReachable(roots, root, new Map(), loadsEagerly, undefined, undefined, importers)
+  return new Map(Array.from(files, (file) => [file, importers.get(file)]))
 }

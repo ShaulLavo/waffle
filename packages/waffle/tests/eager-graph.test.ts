@@ -69,21 +69,26 @@ for (const entry of ["index.ts", "runtime.ts", "browser/worker.ts"]) {
   })
 }
 
-// The kernel modules a process Worker may load: the shared slot table it reads its descriptors
-// from. A value import of anything else under `vfs/kernel/` loads the kernel's tables into every
-// process; move the value into a leaf module both sides import, or add it here with a reason.
-const processWorkerKernelModules = ["vfs/kernel/slot-table.ts"]
+// The kernel modules a process Worker may load, each with why. A value import of anything else
+// under `vfs/kernel/` loads the kernel's tables into every process: move the value into a leaf
+// module both sides import, or add the module here with its reason.
+const processWorkerKernelModules = new Map([
+  ["vfs/kernel/slot-table.ts", "the shared slot table a process reads its descriptors from"],
+])
 
 // The generated entry points load modules unbundled, so this walks source imports: a bundle
 // would inline a kernel constant and hide the module the entry points still load.
 test("a process Worker loads only the allowed kernel modules eagerly", () => {
   const eager = eagerFiles(["browser/worker.ts"], root)
   expect(eager.has("vfs/transport/guest-client.ts")).toBe(true)
-  const kernel = Array.from(eager)
+  const named = (path: string) =>
+    processWorkerKernelModules.has(path) ? path : `${path}, imported by ${eager.get(path)}`
+  const kernel = Array.from(eager.keys())
     .filter((path) => path.startsWith("vfs/kernel/"))
     .sort()
-  expect(kernel).toEqual(processWorkerKernelModules)
-  for (const path of filesystemWorkerOnly) expect(eager.has(path), path).toBe(false)
+    .map(named)
+  expect(kernel).toEqual(Array.from(processWorkerKernelModules.keys()).sort())
+  for (const path of filesystemWorkerOnly) expect(eager.has(path), named(path)).toBe(false)
 })
 
 test("the filesystem worker itself still loads every filesystem-worker module", async () => {
