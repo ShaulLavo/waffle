@@ -1,3 +1,4 @@
+import { ptsDeviceNumber } from "../core/filesystem.js"
 import { PAGE_BYTES } from "../memory/charges.js"
 import { concatBytes } from "./bytes.js"
 import type { ProcState } from "../proc/directory/procfs-rows.js"
@@ -25,6 +26,7 @@ export interface ProcfsProcessSnapshot {
   readonly started: number
   /** Linear memory in Wasm pages. Zero for a zombie or an image with no sample. */
   readonly memoryPages: number
+  readonly terminal: { readonly slot: number; readonly foreground: number } | undefined
   /** Absent until the image resolves, or for a program with no file: then there is no `exe`. */
   readonly exePath?: Uint8Array
   readonly fds: readonly { readonly fd: number; readonly label: Uint8Array }[]
@@ -101,8 +103,8 @@ export function renderStat(proc: ProcfsProcessSnapshot): Uint8Array {
     proc.ppid,
     proc.pgid,
     proc.sid,
-    NO_TTY,
-    NO_TTY_PROCESS_GROUP,
+    proc.terminal ? Number(ptsDeviceNumber(proc.terminal.slot)) : NO_TTY,
+    proc.terminal?.foreground ?? NO_TTY_PROCESS_GROUP,
   ].concat(
     // flags, minflt, cminflt, majflt, cmajflt, utime, stime, cutime, cstime
     Array<number>(9).fill(UNKNOWN),

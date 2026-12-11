@@ -82,6 +82,7 @@ import { inProcessOwner } from "./owner-page-helpers.js"
 import { LaneKernel } from "../proc/owner/kernel-lane.js"
 import { VfsKernelWorkerHost } from "../vfs/worker/kernel-worker.js"
 import { ProcessError, Signal } from "../proc/types.js"
+import { captureProcRow } from "../proc/directory/procfs-rows.js"
 import { ProcessOwnerService, type OwnerPageMessage } from "../proc/owner/service.js"
 import { PipePublicationRegistry } from "../proc/pipes.js"
 import { createWorkerProcessTransport, workerProcessState } from "../proc/worker-client.js"
@@ -393,7 +394,7 @@ describe("TtyController — table publication, slots, locks, and lifecycle", () 
 
 describe("TtyController — controlling terminals, sessions, background groups, and holds", () => {
   test("O_NOCTTY, TIOCSCTTY, foreign session refusal, non-leader vs leader TIOCNOTTY, and leader exit", () => {
-    const { controller, signals } = makeController()
+    const { controller, signals, table } = makeController()
     const leader = makeCaller({ imageKey: 1, pid: 100, logicalPid: 100, pgid: 100, sid: 100 })
     const member = makeCaller({ imageKey: 2, pid: 101, logicalPid: 101, pgid: 101, sid: 100 })
     const foreign = makeCaller({ imageKey: 3, pid: 200, logicalPid: 200, pgid: 200, sid: 200 })
@@ -413,6 +414,8 @@ describe("TtyController — controlling terminals, sessions, background groups, 
       result: 0,
     })
     expect(controller.controllingSlotOf(leader.logicalPid)).toBe(m.slot)
+
+    expect(table.foregroundGroup(m.slot, leader.sid)).toBe(leader.pgid)
 
     // Spawned member inherits processCtty
     controller.onSpawnProcess(leader.logicalPid, member.logicalPid, false)
@@ -442,6 +445,7 @@ describe("TtyController — controlling terminals, sessions, background groups, 
       kind: "done",
       result: 0,
     })
+    expect(table.foregroundGroup(m.slot, leader.sid)).toBe(member.pgid)
     const gp = controller.ioctl(leader, s.endpointId, TtyIoctl.TIOCGPGRP, 0, new Uint8Array(0))
     expect(gp.kind === "done" && u32(gp.payload)).toBe(101)
     const gs = controller.ioctl(leader, s.endpointId, TtyIoctl.TIOCGSID, 0, new Uint8Array(0))
@@ -462,6 +466,7 @@ describe("TtyController — controlling terminals, sessions, background groups, 
     // Session leader exit under live master detaches session & signals fg group SIGHUP+SIGCONT,
     // while master stays live and slave can be reopened cleanly!
     controller.onSessionLeaderExit(100)
+    expect(table.foregroundGroup(m.slot, leader.sid)).toBeUndefined()
     expect(controller.controllingSlotOf(leader.logicalPid)).toBeUndefined()
     expect(signals).toEqual([
       { kind: "group", sid: 100, pgid: 101, signal: Signal.SIGHUP },
@@ -471,6 +476,8 @@ describe("TtyController — controlling terminals, sessions, background groups, 
     const reopened = controller.openSlaveBySlot(foreign, m.slot, m.generation, 0)
     expect(controller.controllingSlotOf(foreign.logicalPid)).toBe(m.slot)
     expect(reopened.slot).toBe(m.slot)
+    expect(table.foregroundGroup(m.slot, leader.sid)).toBeUndefined()
+    expect(table.foregroundGroup(m.slot, foreign.sid)).toBe(foreign.pgid)
     controller.dispose()
   })
 
@@ -981,6 +988,8 @@ describe("ProcessABI TTY imports & OwnerRequestLane cancellation", () => {
         return { result: result!, payload: lane.reply(id) }
       }
 
+      const row = () => captureProcRow(root.directory, root.pid)!
+      expect(row().ttySlot).toBeUndefined()
       // No controlling terminal yet -> /dev/tty open returns -ENXIO
       expect((await call(encodeOwnerTtyOpenCtty(0))).result).toBe(-ENXIO)
 
@@ -1016,6 +1025,7 @@ describe("ProcessABI TTY imports & OwnerRequestLane cancellation", () => {
       // O_NOCTTY kept the session without a controlling terminal
       expect((await call(encodeOwnerTtyOpenCtty(0))).result).toBe(-ENXIO)
 
+      expect(row().ttySlot).toBeUndefined()
       // Open peer without O_NOCTTY -> acquires controlling terminal -> TTY_OPEN_CTTY succeeds
       const peerReply = await call(encodeOwnerTtyOpenPeer(master.endpointId, 0))
       expect(peerReply.result).toBe(0)
@@ -1027,6 +1037,7 @@ describe("ProcessABI TTY imports & OwnerRequestLane cancellation", () => {
       expect(ctty.role).toBe("slave")
       expect(ctty.viaCtty).toBe(true)
       expect(ctty.slot).toBe(master.slot)
+      expect(row().ttySlot).toBe(master.slot)
       expect(ctty.generation).toBe(master.generation)
 
       // Write from master -> read from slave + echo on master
@@ -1051,6 +1062,7 @@ describe("ProcessABI TTY imports & OwnerRequestLane cancellation", () => {
       expect((await call(encodeOwnerTtyClose(slaveBySlot.endpointId))).result).toBe(0)
       expect((await call(encodeOwnerTtyClose(slave.endpointId))).result).toBe(0)
       expect((await call(encodeOwnerTtyClose(master.endpointId))).result).toBe(0)
+      expect(row().ttySlot).toBeUndefined()
       expect(errors).toEqual([])
     } finally {
       service.handle({ type: "retire-image", key: 2 })

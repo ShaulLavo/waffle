@@ -4,7 +4,9 @@ import { isSharedArrayBuffer, sharedArrayBufferByteLength } from "../proc/intrin
 /** Hard cap on live PTYs per runtime root (<= 12.25 MiB worst-case owner queue memory). */
 export const MAX_PTYS = 64
 export const TTY_TABLE_SLOT_WORDS = 16
-export const TTY_TABLE_BYTES = MAX_PTYS * TTY_TABLE_SLOT_WORDS * 4
+/** Keep the readiness slots cache-line aligned. The session-tagged group array follows them. */
+export const TTY_GROUP_OFFSET = MAX_PTYS * TTY_TABLE_SLOT_WORDS * 4
+export const TTY_TABLE_BYTES = TTY_GROUP_OFFSET + MAX_PTYS * 8
 
 // Slot 0 words 12..14 hold the devfs mount boot timestamp (ns) under a seqlock.
 // Stamped once by the filesystem owner (`SharedFilesystem.setTtyTable`, `VfsKernelWorkerHost`,

@@ -134,7 +134,9 @@ export const PROCESS_CONTEXT = PROCESS_ID + 14
 export const NO_CONTEXT = 0
 /** Current linear memory in Wasm pages. Reset to zero before publishing an exec successor. */
 export const PROCESS_MEMORY_PAGES = PROCESS_ID + 15
-export const PROCESS_WORDS = PROCESS_MEMORY_PAGES + 1
+/** One plus the controlling PTY slot. The zero value on publication means no terminal. */
+export const PROCESS_CTTY = PROCESS_MEMORY_PAGES + 1
+export const PROCESS_WORDS = PROCESS_CTTY + 1
 
 /** Values of `PROCESS_RUN_STATE`. An exited process's state comes from its outcome instead. */
 export const RunState = objectFreeze({

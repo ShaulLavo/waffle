@@ -327,6 +327,7 @@ const nativeComparedFixtures = [
 // The native-compared fixtures that make pipes, spawn or wait, so their Waffle build links the
 // process object.
 const processComparedFixtures: ReadonlySet<string> = new Set([
+  "libc-proc",
   "libc-pipe-fstat",
   "libc-descriptor-io",
 ])
