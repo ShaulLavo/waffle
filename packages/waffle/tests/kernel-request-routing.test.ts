@@ -11,7 +11,10 @@ import { KernelRequestType, type KernelWorkerRequest } from "../vfs/worker/proto
 let host: VfsKernelWorkerHost
 let nextId = 1
 
-async function send(req: Omit<KernelWorkerRequest, "id">): Promise<HandledRequest["response"]> {
+/** A request without its `id`, member by member. */
+type RequestBody<R = KernelWorkerRequest> = R extends KernelWorkerRequest ? Omit<R, "id"> : never
+
+async function send(req: RequestBody): Promise<HandledRequest["response"]> {
   const { response } = await host.handleRequest({ ...req, id: nextId++ } as KernelWorkerRequest)
   return response
 }
