@@ -173,6 +173,8 @@ function bytePathText(path: BytePath): string {
 
 /** Strategies a kernel host resolves once, at construction. */
 export interface KernelWorkerHostOptions {
+  /** Node supplies os.availableParallelism() in its filesystem entry. */
+  readonly cpus?: number
   /**
    * Joins admitted host requests and guest-lane requests before a drain answers, a takeover
    * commits or disposal closes the disks. It receives the host's own join and settles with it;
@@ -287,6 +289,7 @@ export class VfsKernelWorkerHost {
     this.processTable = new FsContextTable(this.engine, {
       // `/proc` reads the same clock: start times, `uptime` and `btime` share one boot.
       clock: workerClock,
+      cpus: options.cpus,
       pinRegistry: this.pinRegistry,
       onLastFdClosed,
       onLastRef,
@@ -908,7 +911,11 @@ export class VfsKernelWorkerHost {
       const driver =
         spec.type === DriverKind.PROCFS
           ? new ProcfsDriver(this.procfs, {
-              system: kernelProcfsSystem(workerClock, config.memoryBytes),
+              system: kernelProcfsSystem(
+                workerClock,
+                this.processTable.systemInfo,
+                config.memoryBytes,
+              ),
             })
           : new DevfsDriver({
               bootTimeNs: this.devfsBootTimeNs,
@@ -1610,10 +1617,13 @@ export class VfsKernelWorkerHost {
 }
 
 /** Attach a `VfsKernelWorkerHost` to a Web Worker global scope or `MessagePort`. */
-export function installVfsKernelWorker(scope: WorkerMessageScope): VfsKernelWorkerHost {
+export function installVfsKernelWorker(
+  scope: WorkerMessageScope,
+  options?: KernelWorkerHostOptions,
+): VfsKernelWorkerHost {
   const host = new VfsKernelWorkerHost((event, transfer) => {
     scope.postMessage(event, transfer ?? [])
-  })
+  }, options)
   const post = (response: KernelWorkerResponse, transfer?: Transferable[]) => {
     scope.postMessage(response, transfer ?? [])
   }

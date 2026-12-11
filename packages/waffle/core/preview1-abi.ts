@@ -133,6 +133,8 @@ export const RUNTIME_FS_SIGNATURES: ReadonlyMap<string, WasmFunctionSignature> =
   ["path_create_directory_mode", fn([I32, I32, I32, I32])],
   ["path_mkfifo", fn([I32, I32, I32, I32])],
   ["path_truncate", fn([I32, I32, I32, I64])],
+  ["nprocessors", fn([I32])],
+  ["uname_release", fn([I32, I32])],
   ["umask", fn([I32, I32])],
   ["chdir", fn([I32, I32])],
   ["fchdir", fn([I32])],

@@ -941,6 +941,8 @@ export const waffleLibcProfileImports: ReadonlySet<string> = new Set([
   "umask",
   "path_open_mode",
   "path_create_directory_mode",
+  "nprocessors",
+  "uname_release",
   "path_mkfifo",
   "path_truncate",
   "fd_filestat_ext",

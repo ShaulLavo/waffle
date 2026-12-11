@@ -1,3 +1,4 @@
+import type { KernelSystemInfo } from "../../core/filesystem.js"
 import {
   openRequestedWasiRights,
   RIGHTS_ALL,
@@ -47,6 +48,7 @@ import { lockOwnerOf, NO_TASK, NO_TASK_BINDING, type TaskBinding } from "./task-
 import { checkImage, resolvedImage, type ImageRecord } from "./image-record.js"
 export { StageGuestFdFlag, type StageGuestFdSpec, type StageVfsEntry }
 
+const KERNEL_RELEASE = "6.12.0"
 const utf8Decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
 const ROOT_BYTES = new Uint8Array([0x2f])
 const DOT_BYTES = new Uint8Array([0x2e])
@@ -111,6 +113,8 @@ export interface FsContextTableOptions {
   readonly fifoPipes?: () => FifoPipes | undefined
   /** What stamps a new process's start time. Absent: the kernel Worker's own clock. */
   readonly clock?: KernelClock
+  /** CPU count from a host without a browser Worker navigator. */
+  readonly cpus?: number
 }
 
 /** Ordered `posix_spawn` file action applied to a staged successor context (I6). */
@@ -275,6 +279,8 @@ export class FsContextTable {
   private readonly endpointHolds: EndpointHoldHooks | undefined
   private readonly fifoPipes: (() => FifoPipes | undefined) | undefined
   private readonly clock: KernelClock
+  /** Boot facts shared by the libc requests and every procfs mount. */
+  readonly systemInfo: KernelSystemInfo
   /** The FIFOs open now, across every process: loaded on the first FIFO open. */
   private fifoTable: Promise<FifoTable> | undefined
   private nextIncarnation = 1n
@@ -293,6 +299,10 @@ export class FsContextTable {
     this.onContextInherited = options?.onContextInherited
     this.onContextRetired = options?.onContextRetired
     this.clock = options?.clock ?? workerClock
+    this.systemInfo = {
+      cpus: options?.cpus ?? navigator.hardwareConcurrency,
+      release: KERNEL_RELEASE,
+    }
   }
   /** The FIFOs open now, across every process. The table loads on the first FIFO open. */
   fifos(): Promise<FifoTable> {

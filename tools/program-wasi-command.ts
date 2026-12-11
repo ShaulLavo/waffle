@@ -63,6 +63,8 @@ const FD_BYTES = 4
  */
 export function stockRuntimeFs(preview1: () => StockPreview1, memory: () => WebAssembly.Memory) {
   return {
+    nprocessors: unsupported,
+    uname_release: unsupported,
     umask: unsupported,
     path_open_mode: (
       fd: number,

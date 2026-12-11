@@ -12,6 +12,7 @@ import {
   type FileStat,
   type LockWaitControl,
   type FileSystem,
+  type KernelSystemInfo,
   type FileTime,
   type ProbeKind,
   type ResolvedPath,
@@ -244,6 +245,14 @@ export class VfsWasiFileSystem implements FileSystem {
     this.dropIncarnationCaches(CWD_HANDLE)
     this.incarnations.set(CWD_HANDLE, this.nextIncarnation++)
     return 0
+  }
+
+  systemInfo(): KernelSystemInfo | number {
+    try {
+      return this.client.systemInfoSync()
+    } catch (err) {
+      return mapErrno(err)
+    }
   }
 
   getcwd(): string | number {

@@ -12,7 +12,7 @@ Every Waffle import a guest can call, by module. The sections below specify them
 `bun run check:owners` fails when this index and the host's import tables differ.
 
 - `runtime_proc`: `getpid`, `process_id`, `parent_process_id`, `cwd`, `exec_access`, `spawn`, `spawn_error`, `exec`, `fork_begin`, `fork_restore`, `fork_exit`, `job_of`, `pipe`, `pipe2`, `tty_openpt`, `tty_open_peer`, `tty_ioctl`, `dup`, `fd_dup`, `fd_cloexec`, `fd_kind`, `fd_reopen`, `read`, `write`, `waitid`, `wait_job`, `kill`, `kill_job`, `kill_group`, `setpgid`, `setsid`, `getpgid`, `getsid`, `probe_process`, `start_status`, `release_start_status`, `poll`, `interrupted`, `signal`, `signal_mask`, `signal_pending`, `claim_signal`, `sigsuspend`, `default_signal`, `itimer_get`, `itimer_set`, `timer_create`, `timer_settime`, `timer_gettime`, `timer_getoverrun`, `timer_delete`, `clock_nanosleep`, `inherited_fd`, `__waffle_fatal`
-- `runtime_fs`: `path_open_cooperative`, `fd_reopen_alias`, `path_permissions_get`, `path_filestat_set_mode`, `fd_filestat_set_mode`, `path_filestat_ext`, `fd_filestat_ext`, `path_access`, `path_open_mode`, `path_create_directory_mode`, `path_mkfifo`, `path_truncate`, `umask`, `chdir`, `fchdir`, `getcwd`, `path_realpath`, `path_probe`, `watch_open`, `watch_ready`, `watch_read`, `watch_next`, `watch_close`, `fd_flock`, `fd_lock`
+- `runtime_fs`: `path_open_cooperative`, `fd_reopen_alias`, `path_permissions_get`, `path_filestat_set_mode`, `fd_filestat_set_mode`, `path_filestat_ext`, `fd_filestat_ext`, `path_access`, `path_open_mode`, `path_create_directory_mode`, `path_mkfifo`, `path_truncate`, `nprocessors`, `uname_release`, `umask`, `chdir`, `fchdir`, `getcwd`, `path_realpath`, `path_probe`, `watch_open`, `watch_ready`, `watch_read`, `watch_next`, `watch_close`, `fd_flock`, `fd_lock`
 - `runtime_shm`: `group_grow`, `shm_create`, `shm_attach`, `shm_detach`, `shm_pin`, `shm_route`, `shm_route_group`, `shm_accept`, `shm_unpin`, `shm_publish`, `shm_publication_open`, `shm_withdraw`, `futex_wait32`, `futex_wait64`, `futex_wake`, `futex_watch`, `futex_unwatch`, `parallelism`
 - `runtime_net`: `socket`, `socketpair`, `bind`, `listen`, `connect`, `accept4`, `getsockname`, `getpeername`, `getsockopt`, `setsockopt`, `send`, `recv`, `sendto`, `recvfrom`, `shutdown`
 
@@ -2129,14 +2129,16 @@ mutation support returns `ENOTSUP`, errno 58.
 
 ## Libc profile imports
 
-Waffle's shared libc (see `docs/wasi-libc.md`) reaches creation modes, the process umask and
-inode ownership through these `runtime_fs` imports. Each returns zero or a positive WASI errno.
+Waffle's shared libc (see `docs/wasi-libc.md`) reaches system information, creation modes,
+the process umask and inode ownership through these `runtime_fs` imports. Each returns zero or a positive WASI errno.
 Only a command linked with `waffle-command-cwd.o` imports them; a stock link imports Preview 1
 alone, and the process Worker loads the code that serves the profile only for a program that
 imports it. Threaded programs cannot import them yet (see
 [Threaded program imports](#threaded-program-imports)).
 
 ```text
+runtime_fs.nprocessors(count_ptr: u32) -> errno
+runtime_fs.uname_release(buf_ptr: u32, capacity: u32) -> errno
 runtime_fs.umask(mask: u32, previous_ptr: u32) -> errno
 runtime_fs.path_open_mode(dirfd: u32, dirflags: u32, path_ptr: u32, path_len: u32, oflags: u32,
   rights_base: u64, rights_inheriting: u64, fdflags: u32, mode: u32, fd_ptr: u32) -> errno
@@ -2152,6 +2154,17 @@ runtime_fs.chdir(path_ptr: u32, path_len: u32) -> errno
 runtime_fs.fchdir(fd: u32) -> errno
 runtime_fs.getcwd(buf_ptr: u32, capacity: u32, used_ptr: u32) -> errno
 ```
+
+`nprocessors` writes the kernel's CPU count as a little-endian u32. Both
+`sysconf(_SC_NPROCESSORS_ONLN)` and `sysconf(_SC_NPROCESSORS_CONF)` use this count.
+`uname_release` writes the UTF-8 release followed by a NUL. It returns `ERANGE` if
+the buffer cannot hold both. Each call checks its entire output span first and returns
+`EFAULT` for a span outside guest memory. Errors leave the output untouched.
+
+Both imports use the filesystem kernel's `SYSTEM_INFO` request. It takes no arguments
+and returns the count in the result word and the release bytes without a terminator
+in the payload. These values also supply [procfs](vfs.md#proc). The requests need
+no directory preopen or mounted procfs.
 
 The filesystem kernel keeps one live umask per process. `umask` replaces it with `mask & 0777`
 and writes the previous mask as a u32 at `previous_ptr`. Every thread of the process shares the

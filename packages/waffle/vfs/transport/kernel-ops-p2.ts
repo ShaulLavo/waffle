@@ -36,7 +36,7 @@ import {
   encodeSlotDescription,
   packGenerationStep,
 } from "./slot-description.js"
-import { decodePathBytes } from "../../core/path-bytes.js"
+import { decodePathBytes, writePathBytes } from "../../core/path-bytes.js"
 import { OfdResourceKind } from "../kernel/ofd.js"
 import type { EndpointRelease, PipeRingBinding, TerminalBinding } from "../kernel/endpoint-holds.js"
 
@@ -115,6 +115,11 @@ export async function dispatchPhase2Op(
     case VfsOpcode.GETCWD:
       await handleGetcwd(host, context)
       return true
+    case VfsOpcode.SYSTEM_INFO: {
+      const { cpus, release } = host.processTable.systemInfo
+      host.finishOk(BigInt(cpus), writePathBytes(release, host.getPayloadView()))
+      return true
+    }
     case VfsOpcode.UMASK:
       host.finishOk(BigInt(host.processTable.exchangeUmask(context, Number(req.arg0 & 0o777n))), 0)
       return true

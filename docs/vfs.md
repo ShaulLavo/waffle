@@ -321,10 +321,12 @@ from the following sources.
   and available, and 0 for the fields Waffle does not count. A page that declares no budget
   reports 4 GiB: 65536 WebAssembly pages, the most one wasm32 process can map. That is a
   per-process limit, not the host's memory.
-- `cpuinfo` and `stat` list one CPU, the count Waffle's libc `sysconf` reports, and `cpuinfo`
-  says nothing about it beyond its `processor` number.
-- `pid_max` is one past the largest pid the kernel issues. `osrelease` is `0.0.0`, the release
-  Waffle's libc `uname` reports.
+- At startup the kernel reads `navigator.hardwareConcurrency` in a browser or
+  `os.availableParallelism()` in Node. Both `sysconf` processor queries return this count.
+  `stat` lists one `cpuN` row per processor after the aggregate row. Each `cpuinfo` block
+  contains only the `processor` number, starting at zero.
+- `pid_max` is one past the largest pid the kernel issues. The kernel supplies the same
+  release, `6.12.0`, to `osrelease` and `uname`.
 
 `pid_max` has Linux's mode 0644, but writing it fails with `EROFS`. The files Linux makes
 `seq_file`s fail `SEEK_END` with `EINVAL`; the two `sys/kernel` files seek from their size of 0.

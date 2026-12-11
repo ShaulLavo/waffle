@@ -313,6 +313,8 @@ export const VfsOpcode = {
    * permission bits `arg1`, under the caller's umask. `ROOTED` resolves it as `MKDIR_AT` does.
    */
   MKFIFO_AT: 80,
+  /** No arguments. The online CPU count in `res` and the UTF-8 kernel release in the payload. */
+  SYSTEM_INFO: 81,
 } as const
 
 // Frozen in place: the owner-operations check reads the opcode table as a plain object literal.

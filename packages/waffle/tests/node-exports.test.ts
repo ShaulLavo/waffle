@@ -19,14 +19,13 @@ test(
     const workerEntries = entries.filter(
       ([key, target]) => key.startsWith("./workers/") && typeof target.node === "string",
     )
-    expect(workerEntries.map(([key]) => key)).toEqual([
-      "./workers/fs",
-      "./workers/preview1",
-      "./workers/notification",
-      "./workers/process-owner",
+    expect(workerEntries.map(([key, target]) => [key, target.node])).toEqual([
+      ["./workers/fs", "./dist/adapter/node-fs-worker.js"],
+      ["./workers/preview1", "./dist/browser/preview1-worker.js"],
+      ["./workers/notification", "./dist/browser/notification-worker.js"],
+      ["./workers/process-owner", "./dist/browser/process-owner-worker.js"],
     ])
     for (const [, target] of workerEntries) {
-      expect(target.node).toMatch(/^\.\/dist\/browser\/[a-z0-9-]+-worker\.js$/)
       expect(existsSync(resolve(root, target.node!))).toBe(true)
     }
     const nodeEntries = entries.filter(

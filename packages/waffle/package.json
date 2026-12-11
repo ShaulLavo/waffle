@@ -57,6 +57,7 @@
   ],
   "type": "module",
   "sideEffects": [
+    "./adapter/node-fs-worker.ts",
     "./browser/fs-worker.ts",
     "./browser/preview1-worker.ts",
     "./browser/notification-worker.ts",
@@ -75,6 +76,7 @@
     "./tooling/program/wasi-libc-install.ts",
     "./build.ts",
     "./prepare.ts",
+    "./dist/adapter/node-fs-worker.js",
     "./dist/browser/fs-worker.js",
     "./dist/browser/preview1-worker.js",
     "./dist/browser/notification-worker.js",
@@ -167,7 +169,7 @@
     "./workers/fs": {
       "types": "./browser/fs-worker.ts",
       "bun": "./browser/fs-worker.ts",
-      "node": "./dist/browser/fs-worker.js",
+      "node": "./dist/adapter/node-fs-worker.js",
       "browser": "./browser/fs-worker.ts"
     },
     "./workers/preview1": {
