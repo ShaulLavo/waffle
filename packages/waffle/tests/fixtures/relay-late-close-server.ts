@@ -49,7 +49,7 @@ line({
 })
 if (mode === "post-dial-denied") {
   setTimeout(
-    () => line({ event: "denied", carrier: "websocket", reason: "header_timeout", destination }),
+    () => line({ event: "denied", carrier: "websocket", reason: "target-timeout", destination }),
     LINE_DELAY_MS,
   )
 } else {

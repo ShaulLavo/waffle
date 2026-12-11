@@ -202,12 +202,20 @@ interface TargetCounts {
   readonly accepted: { readonly echo: number; readonly ssl: number }
 }
 
+/** The one denial the relay logs after it has dialed the target: the reply deadline passed. */
+const POST_DIAL_DENIAL = "target-timeout"
+
 /**
  * Whether every logged open has its close, every target exchange that carried payload bytes has
  * both its open and a matching non-zero close logged, and every accepted target connection has a
- * terminal event: a `close`, or a `denied` naming its destination. Unaccepted dials log a
+ * terminal event: a `close` or a post-dial `denied` naming its destination. Unaccepted dials log a
  * zero-byte close (and no open), and post-dial refusals send zero bytes and log `denied` rather
  * than `close`.
+ *
+ * The terminal-event count is a lower bound. A target cannot see relay stream ids, so a zero-byte
+ * close from a dial the target never accepted can stand in for an accepted connection's event that
+ * has not arrived yet. Pre-dial denials are not counted. A test that mixes unaccepted dials with
+ * zero-byte accepted connections to one host waits for its own terminal line.
  */
 function logged(
   logs: readonly LogEvent[],
@@ -229,7 +237,9 @@ function logged(
     if (matched.length < exchanges[key] || bytes < received[key]) return false
     const ended = logs.filter(
       (entry) =>
-        (entry.event === "close" || entry.event === "denied") && entry.destination?.host === host,
+        (entry.event === "close" ||
+          (entry.event === "denied" && entry.reason === POST_DIAL_DENIAL)) &&
+        entry.destination?.host === host,
     )
     if (ended.length < accepted[key]) return false
   }
