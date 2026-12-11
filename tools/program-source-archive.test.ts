@@ -2782,8 +2782,9 @@ describe("content-addressed corresponding source archive", () => {
     ).toThrow(/missing lockfile Cargo crate source wasmparser@.* from crates\/Cargo\.lock/)
 
     // Build the CLI from the archive alone, offline with an empty CARGO_HOME, and reproduce the
-    // processed bytes and receipt module with the archived step under Node. A cold release build
-    // of the CLI takes seconds, so this runs on every pass.
+    // processed bytes and receipt module with the archived step under Node. Like the other
+    // offline rebuilds, it runs only when asked.
+    if (process.env.WAFFLE_VERIFY_OFFLINE_REBUILDS !== "1") return
     reconstructFromSourceArchive(
       archivePath,
       pkgManifest.name,

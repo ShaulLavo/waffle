@@ -3,6 +3,7 @@ import { readFileSync, realpathSync } from "node:fs"
 import { resolve } from "node:path"
 import { pathToFileURL } from "node:url"
 import { programLocaleImplementation } from "../../../tools/program-locales/prepare.ts"
+import { preparingStepFiles } from "../../../tools/program-staged-cache-key.ts"
 import { wafflifyCacheIdentity } from "../../../tools/program-wafflify.ts"
 import {
   effectiveBuildEnv,
@@ -67,7 +68,7 @@ const requiredProducerAnchors = [
   "staged-cache.ts populate",
 ] as const
 
-export const coreutilsStagedTrackedInputPaths = [
+export const coreutilsStagedTrackedInputPaths: readonly string[] = [
   ".cargo",
   "bun.lock",
   "Cargo.toml",
@@ -89,8 +90,6 @@ export const coreutilsStagedTrackedInputPaths = [
   "tools/program-optimize.ts",
   "tools/program-derivation.ts",
   "tools/program-symbols.ts",
-  "tools/program-wafflify.ts",
-  "tools/runtime-source.ts",
   "tools/program-package.ts",
   "tools/staged-cache-primitives.ts",
   "tools/staged-cache-snapshot.ts",
@@ -110,7 +109,9 @@ export const coreutilsStagedTrackedInputPaths = [
   "packages/coreutils/clear",
   "packages/coreutils/provenance",
   "packages/coreutils/scripts",
-] as const
+]
+  .concat(preparingStepFiles(workspaceRoot))
+  .filter((path, index, all) => all.indexOf(path) === index)
 
 /** Extracts the workflow-level and `programs` job producer configuration that affects Coreutils outputs. */
 export function extractCoreutilsProducerRecipe(workflowText: string) {

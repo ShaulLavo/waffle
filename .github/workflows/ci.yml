@@ -272,6 +272,12 @@ jobs:
               - "tools/waffle-family-metadata.ts"
               - "tools/program-locales/**"
               - "tools/family-acceptance.ts"
+              - "tools/program-family-manifest.test.ts"
+              - "tools/family-metadata.test.ts"
+              - "packages/base/**"
+              - "packages/grep/src/index.ts"
+              - "packages/ripgrep/src/index.ts"
+              - "packages/sed/src/index.ts"
               - "tools/tsconfig.programs.json"
               - "tools/tsconfig.prepared.json"
               - "tools/prepared-module.d.ts"
@@ -387,6 +393,13 @@ jobs:
               - "tools/program-wasi-locks.ts"
               - "tools/waffle-family-metadata.ts"
               - "tools/family-acceptance.ts"
+              - "tools/program-family-manifest.test.ts"
+              - "tools/family-metadata.test.ts"
+              - "packages/base/**"
+              - "packages/coreutils/src/index.ts"
+              - "packages/findutils/src/index.ts"
+              - "packages/grep/src/index.ts"
+              - "packages/ripgrep/src/index.ts"
               - "tools/tsconfig.programs.json"
               - "tools/tsconfig.prepared.json"
               - "tools/prepared-module.d.ts"
@@ -439,6 +452,13 @@ jobs:
               - "tools/waffle-family-metadata.ts"
               - "tools/program-locales/**"
               - "tools/family-acceptance.ts"
+              - "tools/program-family-manifest.test.ts"
+              - "tools/family-metadata.test.ts"
+              - "packages/base/**"
+              - "packages/coreutils/src/index.ts"
+              - "packages/grep/src/index.ts"
+              - "packages/ripgrep/src/index.ts"
+              - "packages/sed/src/index.ts"
               - "tools/tsconfig.programs.json"
               - "tools/tsconfig.prepared.json"
               - "tools/prepared-module.d.ts"
@@ -484,6 +504,12 @@ jobs:
               - "tools/program-wasi-locks.ts"
               - "tools/waffle-family-metadata.ts"
               - "tools/family-acceptance.ts"
+              - "tools/program-family-manifest.test.ts"
+              - "tools/family-metadata.test.ts"
+              - "packages/base/**"
+              - "packages/coreutils/src/index.ts"
+              - "packages/findutils/src/index.ts"
+              - "packages/sed/src/index.ts"
               - "tools/search-wasi.test.ts"
               - "tools/tsconfig.programs.json"
               - "tools/tsconfig.prepared.json"
@@ -918,6 +944,8 @@ jobs:
               # Helpers outside the package that the browser gates' scripts and pages import.
               - "tools/program-test-root.ts"
               - "tools/test-assert.ts"
+              - "tools/tsconfig.programs.json"
+              - "tools/tsconfig.prepared.json"
               - "packages/waffle/testing/browser-session-bus.ts"
               - "packages/waffle/tests/dns-lab.ts"
               - "packages/waffle/tests/dns-world.ts"
@@ -2645,7 +2673,7 @@ jobs:
       # Family indexes import their generated receipts, so these run once the families are staged
       # or restored. The early programs:check typechecks the indexes against a stub instead.
       - name: Check the generated prepared receipts against the runtime type
-        if: needs.artifacts.outputs.search == 'true' || needs.artifacts.outputs.sed == 'true' || needs.artifacts.outputs.awk == 'true' || needs.artifacts.outputs.diffutils == 'true' || needs.artifacts.outputs.jq == 'true' || needs.artifacts.outputs.tar == 'true' || needs.artifacts.outputs.git_wasi == 'true' || needs.artifacts.outputs.xargs_or_echo == 'true'
+        if: needs.artifacts.outputs.coreutils == 'true' || needs.artifacts.outputs.checksums == 'true' || needs.artifacts.outputs.findutils == 'true' || needs.artifacts.outputs.search == 'true' || needs.artifacts.outputs.sed == 'true' || needs.artifacts.outputs.awk == 'true' || needs.artifacts.outputs.diffutils == 'true' || needs.artifacts.outputs.jq == 'true' || needs.artifacts.outputs.tar == 'true' || needs.artifacts.outputs.git_wasi == 'true' || needs.artifacts.outputs.xargs_or_echo == 'true'
         run: bun run programs:check-prepared
       - name: Run the base family index tests against the staged families
         if: needs.artifacts.outputs.coreutils == 'true' && needs.artifacts.outputs.findutils == 'true' && needs.artifacts.outputs.search == 'true' && needs.artifacts.outputs.sed == 'true'
@@ -3191,6 +3219,7 @@ jobs:
       - name: Run Python's unit and metadata tests against its assets
         if: needs.artifacts.outputs.python_browser == 'true'
         run: |
+          bun run programs:check-prepared
           bun run --cwd packages/python test:unit
           bun test packages/python/test/metadata.test.ts
       # The kernel records memory faults and its own OOM kills; other process deaths leave nothing here.

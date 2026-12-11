@@ -2778,8 +2778,8 @@ function assertActiveCargoLocksVendored(
   depArchiveKeys: ReadonlySet<string>,
   packageName: string,
 ): void {
-  const preparing = archivedFamilyPrepares(entries, manifest)
   if (!manifest.cargoVendorConfig) return
+  const preparing = archivedFamilyPrepares(entries, manifest)
   const rootCargoText = entries.get("repo/Cargo.toml")?.toString("utf8")
   const rootInWorkspace = rootCargoText
     ? packageInRootCargoWorkspace(

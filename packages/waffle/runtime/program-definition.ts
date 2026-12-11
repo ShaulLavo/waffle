@@ -356,10 +356,13 @@ function frozenCopy(prepared: PreparedReceipt): PreparedReceipt {
   return deepFreeze(copy)
 }
 
+/** Freeze a cloned receipt. Each value is frozen before its children, and frozen values are
+ * skipped, so a receipt that refers back to itself ends instead of recursing forever. */
 function deepFreeze<T>(value: T): T {
-  if (value === null || typeof value !== "object") return value
+  if (value === null || typeof value !== "object" || Object.isFrozen(value)) return value
+  Object.freeze(value)
   for (const child of Object.values(value)) deepFreeze(child)
-  return Object.freeze(value)
+  return value
 }
 
 function checkedCommand(program: ProgramDefinition): RegisteredCommand {

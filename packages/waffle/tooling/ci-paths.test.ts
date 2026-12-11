@@ -1913,6 +1913,56 @@ test("leaf filters stay isolated from unrelated packages", () => {
     expect(selected("checksums", `packages/waffle/${path}`), path).toBe(true)
 })
 
+test("staged family indexes and prepared receipts are checked whenever their inputs change", () => {
+  // Both tests load @waffle-os/base, which imports the five families these four filters stage.
+  const families = ["coreutils", "findutils", "search", "sed"]
+  const indexTests = programsSteps.find(
+    (step) => step.name === "Run the base family index tests against the staged families",
+  )
+  expect(indexTests?.if).toBe(
+    families.map((name) => `needs.artifacts.outputs.${name} == 'true'`).join(" && "),
+  )
+  const inputs = [
+    "tools/program-family-manifest.test.ts",
+    "tools/family-metadata.test.ts",
+    "packages/base/package.json",
+  ].concat(
+    ["coreutils", "findutils", "grep", "ripgrep", "sed"].map(
+      (name) => `packages/${name}/src/index.ts`,
+    ),
+  )
+  for (const name of families)
+    for (const path of inputs) expect(selected(name, path), `${name}: ${path}`).toBe(true)
+
+  // Every filter that stages a family in this job checks that family's generated receipts.
+  const receipts = programsSteps.find(
+    (step) => step.name === "Check the generated prepared receipts against the runtime type",
+  )
+  const staging = [
+    "coreutils",
+    "checksums",
+    "findutils",
+    "search",
+    "sed",
+    "awk",
+    "diffutils",
+    "jq",
+    "tar",
+    "git_wasi",
+    "xargs_or_echo",
+  ]
+  expect(receipts?.if).toBe(
+    staging.map((name) => `needs.artifacts.outputs.${name} == 'true'`).join(" || "),
+  )
+  expect(String(receipts?.run)).toBe("bun run programs:check-prepared")
+  const python = browserWebkitSteps.find(
+    (step) => step.name === "Run Python's unit and metadata tests against its assets",
+  )
+  expect(String(python?.run)).toContain("bun run programs:check-prepared")
+  for (const path of ["tools/tsconfig.programs.json", "tools/tsconfig.prepared.json"])
+    expect(selected("python_browser", path), path).toBe(true)
+})
+
 test("grep, ripgrep, sed and findutils run real WASI and packed cwd checks in PR CI", () => {
   for (const path of [
     "packages/grep/src/index.ts",

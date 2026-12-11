@@ -22,7 +22,8 @@ import { installRuntimeSourceResolution } from "./runtime-source.ts"
 
 const require = createRequire(import.meta.url)
 
-interface RuntimeSource {
+export interface RuntimeSource {
+  readonly format: typeof import("../packages/waffle/memory/wasm-format.ts")
   readonly profiles: typeof import("../packages/waffle/core/interrupt-profile.ts")
   readonly prepared: typeof import("../packages/waffle/interrupt/prepared.ts")
   readonly rewriter: typeof import("../packages/waffle/interrupt/rewriter-internal.ts")
@@ -33,10 +34,11 @@ let loaded: RuntimeSource | undefined
 
 /** The runtime's own receipt parser, revisions and profile inference, loaded on first use: the
  * family builds run under Node, which loads runtime source only once the resolution is in place. */
-function runtime(): RuntimeSource {
+export function preparingRuntime(): RuntimeSource {
   if (loaded) return loaded
   installRuntimeSourceResolution()
   loaded = {
+    format: require("../packages/waffle/memory/wasm-format.ts"),
     profiles: require("../packages/waffle/core/interrupt-profile.ts"),
     prepared: require("../packages/waffle/interrupt/prepared.ts"),
     rewriter: require("../packages/waffle/interrupt/rewriter-internal.ts"),
@@ -82,7 +84,7 @@ export function wafflifyExecutable(): string {
 
 /** The interrupt profile the runtime's loader infers for the program's bytes. */
 export function programProfile(bytes: Uint8Array, prepared: boolean): InterruptRewriteProfile {
-  const { declarations, profiles } = runtime()
+  const { declarations, profiles } = preparingRuntime()
   return declarations.inspectThreadSource(bytes, { prepared })
     ? profiles.InterruptProfile.Supervised
     : profiles.InterruptProfile.Ordinary
@@ -106,7 +108,7 @@ function processProgram(stripped: Uint8Array): {
       { stdio: ["ignore", "ignore", "inherit"] },
     )
     const bytes = new Uint8Array(readFileSync(output))
-    const { prepared, rewriter } = runtime()
+    const { prepared, rewriter } = preparingRuntime()
     return {
       bytes,
       operation: {
@@ -130,7 +132,7 @@ function validateWafflifyProcess(
   operation: Record<string, unknown>,
   finalBytes: Uint8Array,
 ): ProgramFunctionLayout {
-  const { prepared, rewriter } = runtime()
+  const { prepared, rewriter } = preparingRuntime()
   assert.equal(
     operation.revision,
     prepared.WAFFLIFY_REVISION,
@@ -141,7 +143,9 @@ function validateWafflifyProcess(
     rewriter.INTERRUPT_REWRITER_REVISION,
     "Program was prepared under another interrupt rewriter revision",
   )
+  assert.notDeepEqual(operation.output, operation.input, "wafflify process left the program unchanged")
   const receipt = prepared.parsePreparedReceipt(operation.receipt)
+  assertInstrumentation(finalBytes, receipt.profile)
   assert.deepEqual(
     receipt.source,
     operation.input,
@@ -154,6 +158,30 @@ function validateWafflifyProcess(
     "Prepared receipt profile differs from the bytes",
   )
   return definitionLayout(receipt)
+}
+
+/** The interrupt imports the instrumentation adds: the fatal hook always, and the supervised
+ * wait pair exactly when the profile is supervised. */
+function assertInstrumentation(bytes: Uint8Array, profile: InterruptRewriteProfile): void {
+  const { format, profiles } = preparingRuntime()
+  const imported = new Set(
+    WebAssembly.Module.imports(new WebAssembly.Module(bytes))
+      .filter(
+        (entry) => entry.module === format.WasmImportModule.RuntimeProc && entry.kind === "function",
+      )
+      .map((entry) => entry.name),
+  )
+  assert.ok(
+    imported.has(format.WASM_FATAL_IMPORT),
+    "Prepared program lacks the interrupt instrumentation imports",
+  )
+  const supervised = profile === profiles.InterruptProfile.Supervised
+  for (const name of Object.values(format.WasmWaitImport))
+    assert.equal(
+      imported.has(name),
+      supervised,
+      `Prepared program's ${name} import does not match its ${profile} profile`,
+    )
 }
 
 /** The stripped program's imported function count and definitions, from the function map, which
@@ -185,7 +213,7 @@ export function wafflifyCacheIdentity(): {
   readonly revision: number
   readonly interruptRevision: number
 } {
-  const { prepared, rewriter } = runtime()
+  const { prepared, rewriter } = preparingRuntime()
   return {
     revision: prepared.WAFFLIFY_REVISION,
     interruptRevision: rewriter.INTERRUPT_REWRITER_REVISION,
@@ -215,14 +243,15 @@ export function preparedReceiptOf(derivation: unknown): PreparedReceipt {
   assert.ok(Array.isArray(operations), "Expected a program derivation")
   const step = record(operations.at(-1))
   assert.equal(step.operation, wafflifyProcessOperation, "Expected a prepared program derivation")
-  return runtime().prepared.parsePreparedReceipt(step.receipt)
+  return preparingRuntime().prepared.parsePreparedReceipt(step.receipt)
 }
 
 /**
  * Refuses a package whose programs were prepared under another wafflify revision than this tree's
- * runtime loads. The runtime's host interface fixes the wafflify revision
- * (scripts/host-interface.test.ts pins the pair), so a rebind to this tree's host interface
- * cannot carry programs that another revision prepared.
+ * runtime loads, so release and rebind never publish one. scripts/host-interface.test.ts pins a
+ * snapshot of the (host interface, wafflify revision) pair, so changing either one makes the other
+ * a deliberate decision; the binding refusal is still this check at release and rebind, and the
+ * loader's at install and exec.
  */
 export function assertPreparedRevisions(root: string, source: string): void {
   const derivations = readdirSync(root, { recursive: true, encoding: "utf8" }).filter(
@@ -230,7 +259,7 @@ export function assertPreparedRevisions(root: string, source: string): void {
       path.endsWith("-program.json") &&
       existsSync(resolve(root, path.replace(/-program\.json$/, ".wasm"))),
   )
-  const loads = runtime().prepared.WAFFLIFY_REVISION
+  const loads = preparingRuntime().prepared.WAFFLIFY_REVISION
   for (const path of derivations) {
     const operations = record(JSON.parse(readFileSync(resolve(root, path), "utf8"))).operations
     const step = Array.isArray(operations) ? record(operations.at(-1)) : {}

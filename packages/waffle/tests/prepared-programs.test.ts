@@ -247,6 +247,14 @@ test("a receipt that is not plain data is a TypeError at registration", async ()
   ).toThrow(TypeError)
 })
 
+test("a receipt that refers back to itself registers, and its program is refused at exec", async () => {
+  const { bytes, receipt } = await prepare(wasiCat())
+  const cyclic: Record<string, unknown> = { ...receipt }
+  cyclic.self = cyclic
+  const started = await installCat(bytes, cyclic)
+  expect((await started.spawn("/bin/cat", ["/hello"]).result).exit).toEqual(refused)
+})
+
 test("a receipt from another tool revision names the rebuild", async () => {
   const { bytes, receipt } = await prepare(wasiCat())
   const stale = { ...receipt, revision: WAFFLIFY_REVISION + 1 }

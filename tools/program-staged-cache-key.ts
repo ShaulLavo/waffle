@@ -1,8 +1,9 @@
 import assert from "node:assert/strict"
-import { readFileSync, realpathSync } from "node:fs"
+import { existsSync, readFileSync, realpathSync } from "node:fs"
 import { resolve } from "node:path"
 import { pathToFileURL } from "node:url"
 import { programLocaleImplementation } from "./program-locales/prepare.ts"
+import { preparingStepInputs } from "./program-source-archive.ts"
 import { wafflifyCacheIdentity } from "./program-wafflify.ts"
 import {
   isStagedProgramFamily,
@@ -70,6 +71,15 @@ export interface ProgramStagedKeyOptions {
 
 const workspaceRoot = resolve(import.meta.dirname, "..")
 
+/** The preparing step, the tools it imports and the runtime source it loads, derived from the
+ * step as its corresponding-source archive derives them. Staged outputs depend on all of them. */
+export function preparingStepFiles(root: string): readonly string[] {
+  return preparingStepInputs((path) => {
+    const file = resolve(root, path)
+    return existsSync(file) ? readFileSync(file) : undefined
+  }).files
+}
+
 const sharedBaseInputs: readonly string[] = [
   "bun.lock",
   "package.json",
@@ -90,8 +100,6 @@ const sharedBaseInputs: readonly string[] = [
   "tools/program-optimize.ts",
   "tools/program-derivation.ts",
   "tools/program-symbols.ts",
-  "tools/program-wafflify.ts",
-  "tools/runtime-source.ts",
   "tools/program-package.ts",
   "tools/program-notices.ts",
   "tools/licenses/wasi-libc",
@@ -101,6 +109,8 @@ const sharedBaseInputs: readonly string[] = [
   "tools/program-staged-cache.ts",
   "tools/wasi-command-startup-inventory.ts",
 ]
+  .concat(preparingStepFiles(workspaceRoot))
+  .filter((path, index, all) => all.indexOf(path) === index)
 
 const sharedRustInputs: readonly string[] = [
   ".cargo",

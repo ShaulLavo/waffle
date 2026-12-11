@@ -1,33 +1,46 @@
-// A `wafflify-process` operation for hand-built derivation fixtures, whose synthetic modules are
-// published as they are: the operation records bytes it left unchanged, which the derivation
-// accepts, since it checks the chain and the receipt rather than the instrumentation. Family
-// scripts run this under Node, so it reaches the runtime only through the step's lazy loader.
+// A `wafflify-process` operation for hand-built derivation fixtures. Their synthetic modules are
+// instrumented with the runtime's interrupt rewriter, whose output the CLI reproduces byte for
+// byte, so the fixtures need no native build. Family scripts run this under Node, so it reaches
+// the runtime only through the step's lazy loader.
 import { programBytesIdentity } from "./program-derivation.ts"
 import {
+  preparingRuntime,
   programProfile,
-  wafflifyCacheIdentity,
   wafflifyProcessOperation,
   type WafflifyProcessOperation,
 } from "./program-wafflify.ts"
 import { programFunctionLayout } from "./program-symbols.ts"
 
-export function unchangedProcessOperation(bytes: Uint8Array): WafflifyProcessOperation {
+/** Prepare stripped fixture bytes: the instrumented bytes and the operation that records them. */
+export function preparedFixture(stripped: Uint8Array): {
+  readonly bytes: Uint8Array
+  readonly operation: WafflifyProcessOperation
+} {
+  const { prepared, rewriter } = preparingRuntime()
+  const profile = programProfile(stripped, false)
+  const bytes = rewriter.rewriteInterruptsOwned(new Uint8Array(stripped), { profile })
+  const source = programFunctionLayout(stripped)
+  const output = programFunctionLayout(bytes)
+  const input = programBytesIdentity(stripped)
   const identity = programBytesIdentity(bytes)
-  const { importedFunctions, definitions } = programFunctionLayout(bytes)
-  const { revision, interruptRevision } = wafflifyCacheIdentity()
   return {
-    operation: wafflifyProcessOperation,
-    revision,
-    interruptRevision,
-    input: identity,
-    output: identity,
-    receipt: {
-      revision,
-      source: identity,
+    bytes,
+    operation: {
+      operation: wafflifyProcessOperation,
+      revision: prepared.WAFFLIFY_REVISION,
+      interruptRevision: rewriter.INTERRUPT_REWRITER_REVISION,
+      input,
       output: identity,
-      profile: programProfile(bytes, true),
-      fork: null,
-      functions: definitions ? [[importedFunctions, importedFunctions, definitions]] : [],
+      receipt: {
+        revision: prepared.WAFFLIFY_REVISION,
+        source: input,
+        output: identity,
+        profile,
+        fork: null,
+        functions: source.definitions
+          ? [[output.importedFunctions, source.importedFunctions, source.definitions]]
+          : [],
+      },
     },
   }
 }
