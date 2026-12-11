@@ -47,6 +47,7 @@ import { SpawnReceipts } from "../../dist/browser/process-broker/spawn-receipts.
 import type { SpawnReceiptsHost } from "../../browser/process-broker/spawn-receipts.js";
 import type { OwnerPageMessage } from "../../proc/owner/service.js";
 import { SignalClaim } from "../../dist/proc/signals.js";
+import { publishHostSpawn } from "../../dist/proc/owner/host-spawn.js";
 
 // All executable fixtures stay TypeScript; Node 24+ strips their types. Public
 // package imports select prepared dist modules, just as a Node consumer does.
@@ -461,7 +462,7 @@ async function broker(): Promise<void> {
     });
     processes = new WorkerProcessBroker({ supervisor: async () => supervisor, codec });
     processes.adoptRoot(transport);
-    const pid = await client.spawnAsync(state.pid, {
+    const pid = await publishHostSpawn(client, state.pid, {
       executable: "clone-fixture",
       argv: [],
       env: {},

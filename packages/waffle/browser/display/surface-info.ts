@@ -1,5 +1,6 @@
 import { atomicsLoad, dataViewSetUint32 } from "../../proc/intrinsics.js";
 import { SurfaceInfoCell } from "./protocol.js";
+import { EAGAIN } from "../../core/control/errno.js";
 
 export function readSurfaceInfo(info: Int32Array, output: DataView): number {
   for (let attempt = 0; attempt < 16; attempt++) {
@@ -16,5 +17,5 @@ export function readSurfaceInfo(info: Int32Array, output: DataView): number {
     dataViewSetUint32(output, 12, flags, true);
     return 0;
   }
-  return -6;
+  return -EAGAIN;
 }

@@ -19,8 +19,8 @@ import {
 } from "./address-order.js";
 import { DnsRcode, DnsType, nameQuery, parsedAnswers, responseRcode } from "../dns-message.js";
 import { sendQueries } from "./dns-send.js";
-import { inetAton, inetNtop, inetPton6, IPV4_BYTES, IPV6_BYTES, mappedIpv6 } from "./inet-text.js";
-import { LookupFamily } from "../net-constants.js";
+import { inetAton, inetNtop, inetPton6, mappedIpv6 } from "./inet-text.js";
+import { IPV4_BYTES, IPV6_BYTES, LookupFamily } from "../net-constants.js";
 
 /** The getaddrinfo(3) `ai_flags` bits, with musl's values. */
 export const LookupHint = {

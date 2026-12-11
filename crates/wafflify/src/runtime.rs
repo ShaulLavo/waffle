@@ -58,6 +58,9 @@ pub enum RuntimeError {
     /// An input operator `wasm-encoder` cannot re-encode, by its index in the function's
     /// operators. The input was validated, so this is a gap in the re-encoder.
     UnencodableOperator(u32),
+    /// The resume bodies would land at a different index than the one their prologues and
+    /// outlined functions call: a pass bug.
+    ResumeIndex { called: u32, placed: u32 },
 }
 
 pub fn encode_type(ty: ValType) -> Result<wasm_encoder::ValType, RuntimeError> {
@@ -141,6 +144,9 @@ pub struct PassFunctions {
     pub layouts: u32,
 }
 
+/// Each layout has a save helper and then a restore helper.
+pub const HELPERS_PER_LAYOUT: u32 = 2;
+
 /// Names of the functions every transformed module has, in index order from the leaf.
 pub const FUNCTION_NAMES: [&str; 7] = [
     "__wafflify_leaf",
@@ -163,6 +169,9 @@ pub const REWIND_COPY_SUFFIX: &str = "$rewind";
 /// A split copy's resume body is named its function's name and this suffix; its restore prologue
 /// keeps the copy's name.
 pub const RESUME_BODY_SUFFIX: &str = "$resume";
+/// A function outlined from one of a function's bodies (a region or a restore function) is
+/// named the function's name, this suffix and its number.
+pub const OUTLINED_SUFFIX: &str = "$outlined";
 /// Layout `i`'s save helper is named this prefix and `i`.
 pub const SAVE_HELPER_PREFIX: &str = "__wafflify_save_";
 /// Layout `i`'s restore helper is named this prefix and `i`.
@@ -187,6 +196,12 @@ impl PassFunctions {
             pop: functions + ALWAYS + 1,
             layouts: functions + ALWAYS + record,
         }
+    }
+
+    /// Layout `layout`'s save helper; its restore helper follows. With the layout count, the
+    /// first function after every layout helper, where the resume bodies start.
+    pub fn layout_helper(&self, layout: u32) -> u32 {
+        self.layouts + HELPERS_PER_LAYOUT * layout
     }
 
     /// The functions before the layout helpers with their names, in index order.
@@ -327,8 +342,14 @@ impl Shared {
                 index
             }
         };
-        let save = self.functions.layouts + 2 * index;
+        let save = self.functions.layout_helper(index);
         Ok((save, save + 1))
+    }
+
+    /// The first function after every layout helper so far: the first resume body, once every
+    /// layout exists.
+    pub fn after_layouts(&self) -> u32 {
+        self.functions.layout_helper(self.layouts.len() as u32)
     }
 }
 
@@ -1256,6 +1277,7 @@ mod tests {
         let second = shared.layout_helpers(&[I64]);
         assert_eq!(first, Ok((layouts, layouts + 1)));
         assert_eq!(second, Ok((layouts + 2, layouts + 3)));
+        assert_eq!(shared.after_layouts(), layouts + 4);
         assert_eq!(shared.layout_helpers(&[I32, I64]), first);
         assert_eq!(shared.layouts.len(), 2);
     }

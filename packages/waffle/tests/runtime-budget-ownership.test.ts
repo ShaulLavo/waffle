@@ -450,6 +450,7 @@ function inheritedBackingScript(program: string, body: string): string {
     import {allocateSharedControl} from ${url("../memory/control.ts")};
     import {bytes,declareSharedMemoryPlatform} from ${url("../memory/index.ts")};
     import {createWorkerProcessTransport,WorkerProcessClient} from ${url("../proc/worker-client.ts")};
+    import {publishHostSpawn} from ${url("../proc/owner/host-spawn.ts")};
     import {SignalClaim} from ${url("../proc/signals.ts")};
     import {createRuntime} from ${url("../runtime.ts")};
     import {collectGarbage} from ${url("./collect-garbage.ts")};
@@ -491,7 +492,7 @@ function inheritedBackingScript(program: string, body: string): string {
           codec:{export(){throw Error("Unexpected descriptor export")},import(){throw Error("Unexpected descriptor import")},discard(){}},
           postMessage:(message)=>{void broker.runtimeMessage(message,root.pid)},
         });
-        const pid=await client.spawnAsync(root.pid,{executable:"/bin/inherit",argv:["child"],env:{},cwd:"/",job:-1,fds:[]});
+        const pid=await publishHostSpawn(client,root.pid,{executable:"/bin/inherit",argv:["child"],env:{},cwd:"/",job:-1,fds:[]});
         return {id,pid};
       }
 
@@ -1916,6 +1917,7 @@ test("runtime.dispose settles without hanging while exec waits on an unproven wo
     const {ReadyWorkerPool}=await import(${url("../browser/process-broker/worker-pool.ts")});
     const {DescriptorTable}=await import(${url("../core/descriptors.ts")});
     const {WorkerProcessClient,ownerAttachmentPort}=await import(${url("../proc/worker-client.ts")});
+    const {publishHostSpawn}=await import(${url("../proc/owner/host-spawn.ts")});
     const {readExecCompletion}=await import(${url("../proc/exec.ts")});
     const {PipePublicationRegistry}=await import(${url("../proc/pipes.ts")});
     const {WorkerPipeHost}=await import(${url("../proc/worker-pipes.ts")});
@@ -1998,7 +2000,7 @@ test("runtime.dispose settles without hanging while exec waits on an unproven wo
       await broker.adoptRuntimeRoot(root,{memory:[]});
       const baselineControls=runtime.sharedMemory.snapshot().holders.filter((holder)=>holder.label==="guest-control").length;
       attachOwner(broker,parent);
-      const pid=await parent.spawnAsync(root.pid,{executable:"/usr/bin/source",argv:["/usr/bin/source"],env:{},cwd:"/",job:-1,fds:[]});
+      const pid=await publishHostSpawn(parent,root.pid,{executable:"/usr/bin/source",argv:["/usr/bin/source"],env:{},cwd:"/",job:-1,fds:[]});
       await flush(root.pid);
       await broker.admitted(pid);
       await supervisor.start(pid);

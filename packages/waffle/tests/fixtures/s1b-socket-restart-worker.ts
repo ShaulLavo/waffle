@@ -30,7 +30,6 @@ interface StartMessage {
 
 const baseService: ProcessService = {
   cwd: () => "/",
-  spawn: () => -52,
   wait: () => null,
   waitid: () => null,
   childExited: () => false,

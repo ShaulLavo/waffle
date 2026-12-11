@@ -1,5 +1,6 @@
 import { GPU_ERRNO, GrantRevocation, type GraphicsConnection } from "./protocol.js";
 import { readSurfaceInfo } from "./surface-info.js";
+import { EBADF } from "../../core/control/errno.js";
 import {
   atomicsLoad,
   DataViewConstructor,
@@ -50,7 +51,7 @@ export function createDisplayImports(
             dataViewSetUint32(output, index * 4, surfaces[index]!.id, true);
         return surfaces.length;
       } catch {
-        return -28;
+        return GPU_ERRNO.invalid;
       }
     },
     surface_info(id: number, ptr: number): number {
@@ -62,9 +63,9 @@ export function createDisplayImports(
           if (surfaces[index]!.id !== id) continue;
           return readSurfaceInfo(new Int32ArrayConstructor(surfaces[index]!.info), output);
         }
-        return -8;
+        return -EBADF;
       } catch {
-        return -28;
+        return GPU_ERRNO.invalid;
       }
     },
   };

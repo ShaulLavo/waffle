@@ -9,6 +9,7 @@ import {
 import { useGlobalWorkerRestore } from "./helpers/test-worker.js";
 import { Errno } from "../vfs/errno.js";
 import { VfsGuestClient } from "../vfs/transport/guest-client.js";
+import { publishHostSpawn } from "../proc/owner/host-spawn.js";
 
 // /proc, and `ps`, which reads it, must describe the same processes as the process owner's rows.
 // The filesystem kernel names a context by its context key, never a pid; `/proc` lists the owner
@@ -52,7 +53,7 @@ test("/proc and the process owner agree on a child after its parent exits", asyn
   fixtures.push(f);
   const parent = await f.source();
   const observer = await f.source();
-  const child = await f.image(await parent.client.spawnAsync(parent.pid, guestRequest({})));
+  const child = await f.image(await publishHostSpawn(parent.client, parent.pid, guestRequest({})));
   await f.retire(parent);
   const owner = ownerRows(f).find((row) => row.pid === child.client.processIdentity.pid);
   expect(owner).toBeDefined();
@@ -146,7 +147,7 @@ test("/proc/self names the caller's owner task, and an embedder identity has non
   const f = await ownerVfsFixture();
   fixtures.push(f);
   const parent = await f.source();
-  const child = await f.image(await parent.client.spawnAsync(parent.pid, guestRequest({})));
+  const child = await f.image(await publishHostSpawn(parent.client, parent.pid, guestRequest({})));
   expect(decoder.decode(await child.lane.readlink("/proc/self"))).toBe(String(child.pid));
   expect(decoder.decode(await parent.lane.readlink("/proc/self"))).toBe(String(parent.pid));
   // `filesystem.createIdentity()` makes a real context and lane that run for no owner task.

@@ -57,6 +57,8 @@ import {
 import { createOwnerHarness, type OwnerHarnessOptions } from "./owner-harness.js";
 import { spawnableFilesystem } from "./owner-page-helpers.js";
 import { noRootRecord } from "./fixtures/unused-process-filesystem.js";
+import { publishHostSpawn } from "../proc/owner/host-spawn.js";
+import { settledOwner } from "./support/spawn.ts";
 
 const cleanups: (() => void | Promise<void>)[] = [];
 afterEach(async () => {
@@ -287,19 +289,19 @@ async function sharedRetirementFixture() {
     fence.resolve();
     physical.resolve();
   });
-  child = await f.root.spawnAsync(f.root.pid, spec(true));
+  child = await publishHostSpawn(f.root, f.root.pid, spec(true));
   const transport = await f.admit();
   return { f, fence, physical, job: workerProcessState(transport).job };
 }
 test("shared fatal owner closes queued owned child and grandchild without blocking admission", async () => {
   const f = sharedFixture();
-  const ownerPid = await f.root.spawnAsync(f.root.pid, spec());
+  const ownerPid = await publishHostSpawn(f.root, f.root.pid, spec());
   const owner = f.client(await f.admit());
   // Both launch payloads stay in flight until the owner has died.
   f.owner.hold();
-  const childPid = await owner.spawnAsync(ownerPid, spec(true));
+  const childPid = await publishHostSpawn(owner, ownerPid, spec(true));
   const child = f.client(f.owner.transport(childPid));
-  const grandchild = await child.spawnAsync(childPid, spec(false, child.job));
+  const grandchild = await publishHostSpawn(child, childPid, spec(false, child.job));
   f.root.kill(ownerPid, 9);
   const signal = f.messages.shift()!;
   await f.broker.handle(signal, f.root.pid);
@@ -322,17 +324,17 @@ test("shared owned closure retires active nested jobs while independent jobs sur
       },
     }),
   });
-  const ownerPid = await f.root.spawnAsync(f.root.pid, spec());
+  const ownerPid = await publishHostSpawn(f.root, f.root.pid, spec());
   const owner = f.client(await f.admit());
-  const childPid = await owner.spawnAsync(ownerPid, spec(true));
+  const childPid = await publishHostSpawn(owner, ownerPid, spec(true));
   const child = f.client(await f.admit());
-  const grandchild = await child.spawnAsync(childPid, spec(false, child.job));
+  const grandchild = await publishHostSpawn(child, childPid, spec(false, child.job));
   await f.admit();
-  const nested = await child.spawnAsync(childPid, spec(true));
+  const nested = await publishHostSpawn(child, childPid, spec(true));
   await f.admit();
-  const detached = await owner.spawnAsync(ownerPid, spec());
+  const detached = await publishHostSpawn(owner, ownerPid, spec());
   await f.admit();
-  const background = await owner.spawnAsync(ownerPid, spec(false, -1));
+  const background = await publishHostSpawn(owner, ownerPid, spec(false, -1));
   await f.admit();
   f.root.kill(ownerPid, 9);
   await f.broker.handle(f.messages.shift()!, f.root.pid);
@@ -361,7 +363,7 @@ test("owner fatal selection during export rolls back the unpublished owned reser
   const f = sharedFixture({}, codec);
   const fd = f.root.options.descriptors.open({ kind: "directory", handle: 1 }, 0n, 0n);
   await expect(
-    f.root.spawnAsync(f.root.pid, { ...spec(true), fds: [{ parent: fd, child: 17 }] }),
+    publishHostSpawn(f.root, f.root.pid, { ...spec(true), fds: [{ parent: fd, child: 17 }] }),
   ).rejects.toThrow();
   // The request describes descriptors without references, so there is nothing to discard,
   // and the owner refuses an exiting source before it reserves anything.
@@ -387,7 +389,7 @@ test("reentrant export cannot rewrite the captured job selector or lifetime", as
   const f = sharedFixture({}, codec);
   const fd = f.root.options.descriptors.open({ kind: "directory", handle: 1 }, 0n, 0n);
   request.fds = [{ parent: fd, child: 17 }];
-  const pid = await f.root.spawnAsync(f.root.pid, request);
+  const pid = await publishHostSpawn(f.root, f.root.pid, request);
   const notice = f.owner.payloads.get(pid)!;
   expect(notice.request.job).toBe(0);
   expect(notice.request.jobLifetime).toBe("caller-fatal");
@@ -412,6 +414,8 @@ test("guest JSON cannot supply another process as lifetime owner", () => {
     descriptors: s.get(root)!.image.descriptors,
     fs: testFilesystem(),
     service: s,
+    requestSpawn: settledOwner(s).requestSpawn,
+    wake: new Int32Array(new SharedArrayBuffer(4)),
     pid: root,
     signals: s.get(root)!,
   });
@@ -583,7 +587,7 @@ test("shared CLEANUP reports physical-retirement error without collecting the jo
     launch: () => ({ terminate: () => Promise.reject(failure) }),
     onError() {},
   });
-  const pid = await f.root.spawnAsync(f.root.pid, spec());
+  const pid = await publishHostSpawn(f.root, f.root.pid, spec());
   const transport = await f.admit();
   const job = workerProcessState(transport).job;
   f.root.kill(pid, 9);
@@ -754,7 +758,7 @@ test("shared owned cleanup stops a child holding a real inherited file only afte
     0n,
     () => fs.client.release(fs.handle),
   );
-  child = await f.root.spawnAsync(f.root.pid, {
+  child = await publishHostSpawn(f.root, f.root.pid, {
     ...spec(true),
     fds: [{ parent: fd, child: 1000000 }],
   });
@@ -1064,7 +1068,7 @@ test("a shared legacy job collection keeps the late child handle in its fatal ow
     },
   });
   cleanups.push(() => handle.resolve({ terminate() {} }));
-  const child = await f.root.spawnAsync(f.root.pid, spec(true));
+  const child = await publishHostSpawn(f.root, f.root.pid, spec(true));
   await f.owner.admitted(child);
   const job = workerProcessState(f.owner.transport(child)).job;
   const starting = f.s.start(child);
@@ -1169,10 +1173,10 @@ async function closeOwnedJobWithCollection(
 ) {
   const errors: unknown[] = [];
   const f = sharedFixture({ onError: (error) => errors.push(error) });
-  const ownerPid = await f.root.spawnAsync(f.root.pid, spec());
+  const ownerPid = await publishHostSpawn(f.root, f.root.pid, spec());
   const owner = f.client(await f.admit());
   if (state === "queued") f.owner.hold();
-  const childPid = await owner.spawnAsync(ownerPid, spec(true));
+  const childPid = await publishHostSpawn(owner, ownerPid, spec(true));
   const notice = f.owner.payloads.get(childPid)!;
   const job = workerProcessState(notice.transport).job;
   if (state !== "queued") {
@@ -1231,9 +1235,9 @@ test("a failed owned closure does not block a later cleanup of the same job", as
       if (error === failure) reported.resolve();
     },
   });
-  const ownerPid = await f.root.spawnAsync(f.root.pid, spec());
+  const ownerPid = await publishHostSpawn(f.root, f.root.pid, spec());
   const owner = f.client(await f.admit());
-  await owner.spawnAsync(ownerPid, spec(true));
+  await publishHostSpawn(owner, ownerPid, spec(true));
   const child = f.client(await f.admit());
   const subscribe = spyOn(f.s, "onJobRetirement").mockImplementationOnce(() => {
     throw failure;
@@ -1323,10 +1327,10 @@ test("a page pump finishes a sealed job whose consuming claimant never returned"
 });
 test("a page pump mirrors a shared ordinary disarm into the host job record", async () => {
   const f = sharedFixture();
-  const ownerPid = await f.root.spawnAsync(f.root.pid, spec());
+  const ownerPid = await publishHostSpawn(f.root, f.root.pid, spec());
   const ownerTransport = await f.admit();
   const owner = f.client(ownerTransport);
-  await owner.spawnAsync(ownerPid, spec(true));
+  await publishHostSpawn(owner, ownerPid, spec(true));
   const child = await f.admit();
   const job = workerProcessState(child).job;
   expect(f.s.job(job)?.lifetimeState).toBe("attached");

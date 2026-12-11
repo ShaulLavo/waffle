@@ -10,6 +10,7 @@ import {
   type WorkerProcessMessage,
 } from "../../packages/waffle/proc/worker-client.js";
 import { createWorkerPipeCodec } from "../../packages/waffle/proc/worker-pipes.js";
+import { publishHostSpawn } from "../../packages/waffle/proc/owner/host-spawn.js";
 import { SignalClaim } from "../../packages/waffle/proc/signals.js";
 
 export async function open() {
@@ -92,7 +93,7 @@ export async function open() {
     const ownedGrant =
       name === "peer" ? undefined : display.grant({ surfaces: [surface], gpu: false });
     grant = ownedGrant;
-    const pid = await client.spawnAsync(rootPid, {
+    const pid = await publishHostSpawn(client, rootPid, {
       executable: `/bin/${name}`,
       argv: [name, String(surface.id), mode],
       env: {},

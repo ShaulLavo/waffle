@@ -24,6 +24,8 @@ import {
   useGlobalWorkerRestore,
 } from "./helpers/test-worker.js";
 import { SignalClaim } from "../proc/signals.js";
+import { publishHostSpawn } from "../proc/owner/host-spawn.js";
+import { startChild } from "./support/spawn.js";
 
 useGlobalWorkerRestore(afterEach);
 
@@ -200,7 +202,7 @@ for (const failure of [false, "shutdown-epipe", "post", "link", "host-call", "bu
         postMessage() {},
       });
       const service = await broker.ready();
-      const pid = await parent.spawnAsync(parent.pid, {
+      const pid = await publishHostSpawn(parent, parent.pid, {
         executable: "socket",
         argv: [],
         env: {},
@@ -281,7 +283,7 @@ test("socket inheritance is rejected before process admission or worker export",
     postMessage: unavailable,
   });
   try {
-    expect(() => supervisor.spawn(parentPid, request)).toThrow(
+    expect(() => startChild(supervisor, parentPid, request)).toThrow(
       expect.objectContaining({ errno: 58 }),
     );
     expect(() => client.spawn(1, request)).toThrow(expect.objectContaining({ errno: 58 }));

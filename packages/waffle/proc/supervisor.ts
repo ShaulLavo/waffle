@@ -685,14 +685,7 @@ export class ProcessSupervisor {
     if (this.table.job(job)?.lifetimeState === JobLifetimeState.CLOSING)
       throw new ProcessError(ProcessErrno.CHILD, "owned job is closing");
   }
-  spawn(parentPid: number, spec: SpawnRequest, reservation?: SpawnReservation): number {
-    const pid = this.reserveSpawn(parentPid, spec, reservation);
-    queueMicrotask(() => {
-      void this.start(pid);
-    });
-    return pid;
-  }
-  /** Idempotent: direct spawn and the asynchronous activation stub may both request start. */
+  /** Idempotent: a reservation's starter and the asynchronous activation stub may both request start. */
   start(pid: number): Promise<void> {
     const record = this.table.get(pid);
     if (!record || record.image.request === null) return Promise.resolve();

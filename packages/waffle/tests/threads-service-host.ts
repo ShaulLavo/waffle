@@ -1,4 +1,5 @@
 import { encodeBytePath } from "../vfs/bytes.js";
+import { DevfsDriver } from "../vfs/devfs.js";
 import { VfsEngine } from "../vfs/engine.js";
 import { FsContextTable } from "../vfs/kernel/process-table.js";
 import { TmpfsBudget, TmpfsDriver } from "../vfs/tmpfs.js";
@@ -96,6 +97,7 @@ async function start(message: HostStart) {
     gid: 1000,
   });
   await engine.mount({ at: "/", driver, type: "tmpfs" });
+  await engine.mount({ at: "/dev", driver: new DevfsDriver(), createMountPoint: true });
   const file = await engine.openPath(
     encodeBytePath("/file"),
     { access: "write", create: true, exclusive: true, mode: 0o600 },

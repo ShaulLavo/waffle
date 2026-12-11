@@ -18,6 +18,7 @@ import {
 } from "../proc/worker-client.js";
 import { noRootRecord } from "./fixtures/unused-process-filesystem.js";
 import { SignalClaim } from "../proc/signals.js";
+import { publishHostSpawn } from "../proc/owner/host-spawn.js";
 
 const cleanups: (() => void | Promise<void>)[] = [];
 afterEach(async () => {
@@ -149,7 +150,7 @@ test("shared worker root and spawned child retain their own cwd through broker a
   expect(client.cwd(client.pid)).toBe("/root/🧇");
   expect(() => client.cwd(f.pid)).toThrow(/querying process/);
   const spec = request("/worker/child");
-  const pending = client.spawnAsync(client.pid, spec);
+  const pending = publishHostSpawn(client, client.pid, spec);
   // The request is snapshotted before the first await.
   spec.cwd = "/mutated";
   const pid = await pending;
@@ -189,7 +190,7 @@ test("shared worker root and spawned child retain their own cwd through broker a
   f.supervisor.exit(pid, 0);
   await f.supervisor.waitForExit(client.pid, pid);
   f.supervisor.reap(client.pid, pid);
-  const next = await client.spawnAsync(client.pid, request("/replacement"));
+  const next = await publishHostSpawn(client, client.pid, request("/replacement"));
   await owner.admitted(next);
   const replacementNotice = owner.payloads.get(next)!;
   await f.supervisor.start(next);

@@ -6,6 +6,7 @@ import {
   type DescriptorBinding,
   type ProcessExit,
   type RuntimeSupervisor,
+  publishHostSpawn,
 } from "@waffle-os/runtime/adapter/host";
 import {
   DescriptorTable,
@@ -259,7 +260,7 @@ class Session implements FamilyAcceptanceSession {
   private readonly children = new Set<number>();
 
   async spawn(launched: LaunchRequest): Promise<RunningProgram> {
-    const child = await this.client.spawnAsync(this.pid, {
+    const child = await publishHostSpawn(this.client, this.pid, {
       executable: launched.executable,
       argv: launched.argv,
       env: launched.env,

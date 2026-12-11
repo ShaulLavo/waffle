@@ -912,7 +912,7 @@ export function assertNoRetiredRuntimeFsImports(path: string, module: WebAssembl
   for (const entry of WebAssembly.Module.imports(module)) {
     assert.ok(
       entry.module !== WasmImportModule.RuntimeFs || !retiredRuntimeFsImports.has(entry.name),
-      `${path}: guest imports retired runtime_fs.${entry.name}; rebuild against the 88-byte length-checked filestat ABI`,
+      `${path}: guest imports retired runtime_fs.${entry.name}; rebuild against the 96-byte length-checked filestat ABI`,
     );
   }
 }

@@ -4,6 +4,7 @@ import { defineProgramPackage } from "../programs/index.js";
 import { DescriptorTable } from "../core/descriptors.js";
 import { createProgramShell } from "./fixtures/program-shell.js";
 import { wasiCat } from "./fixtures/wasi-cat.js";
+import { supervisedHost, type ProcessHostFactory } from "./support/process-host.js";
 
 let runtime: Runtime | undefined;
 let tables: DescriptorTable[] = [];
@@ -27,6 +28,7 @@ afterEach(async () => {
 async function create(
   maxDownloadBytes?: number,
   url = new URL("https://program.invalid/cat.wasm"),
+  processHost?: ProcessHostFactory,
 ) {
   const pkg = defineProgramPackage({
     name: "download",
@@ -43,6 +45,7 @@ async function create(
     workers: { fs: new URL("../browser/fs-worker.ts", import.meta.url) },
     filesystem: { storage: "memory" },
     programs: { onDemand: [pkg] },
+    processHost,
   });
   await runtime.programs.ready;
   return runtime;
@@ -353,9 +356,10 @@ test("canceling one execution leaves a joined preload alive", async () => {
     signal = options?.signal;
     return new Response(fixture.body);
   });
-  const owner = await create();
+  const host = supervisedHost();
+  const owner = await create(undefined, undefined, host.processHost);
   const service = await owner.processes();
-  const supervisor = await service.ready();
+  const supervisor = await host.supervisor(owner);
   const root = supervisor.createRoot();
   const child = supervisor.reserveSpawn(root, {
     executable: "/bin/cat",

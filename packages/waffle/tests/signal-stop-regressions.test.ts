@@ -1840,7 +1840,6 @@ describe("P1 #3..#7, R2 P1 #2 & P2 #8: FORK_EXEC launch ordering, collection-saf
       pid: env.root.pid,
       service: {
         cwd: () => "/",
-        spawn: () => 0,
         wait: () => null,
         waitid: () => null,
         childExited: () => false,

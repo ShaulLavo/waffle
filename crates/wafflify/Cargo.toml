@@ -12,6 +12,7 @@ wasmparser = { workspace = true }
 wasm-encoder = { workspace = true, features = ["wasmparser"] }
 
 [dev-dependencies]
+serde_json = { workspace = true }
 wat = { workspace = true }
 wasm-smith = { version = "0.264.0", default-features = false, features = ["wasmparser"] }
 arbitrary = "1.4.2"

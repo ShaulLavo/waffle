@@ -1,10 +1,10 @@
 //! Hostile input: truncated and mutated bytes of a valid module yield a result or an error,
-//! never a panic.
+//! never a panic, and deeply nested constructs don't overflow the stack.
 
 mod common;
 
-use common::SUSPEND;
-use wafflify::{AnalyzeOptions, analyze};
+use common::{PASS_ROOT, SUSPEND};
+use wafflify::{AnalyzeOptions, TransformOptions, analyze, transform};
 
 /// One closure with every construct the walk reads: tables, indirect calls, block types,
 /// `try_table` catches, loops, `if`s and globals.
@@ -94,4 +94,21 @@ fn multiply_mutated_modules_do_not_panic() {
         }
         let _ = analyze(&mutated, &options());
     }
+}
+
+/// A site under 40,000 nested blocks: a 120 KB body, over the outline threshold, whose region
+/// search would descend once per block.
+#[test]
+fn deeply_nested_blocks_do_not_overflow() {
+    const DEPTH: usize = 40_000;
+    let wat = format!(
+        "(module {SUSPEND}
+           (func $fork (result i32) (call $suspend (i32.const 1024) (i32.const 65536)))
+           (func (export \"work\") {}(drop (call $fork)){})
+           {PASS_ROOT})",
+        "block ".repeat(DEPTH),
+        " end".repeat(DEPTH),
+    );
+    let output = transform(&common::module(&wat), &TransformOptions::default());
+    assert!(output.is_ok(), "{:?}", output.err());
 }

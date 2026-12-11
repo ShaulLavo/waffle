@@ -5,6 +5,7 @@ import type { VfsIdentity } from "../../vfs/runtime-bridge.js";
 import { VfsOwnerLostError } from "../../vfs/transport/lane-layout.js";
 import type { KernelWorkerRequest } from "../../vfs/worker/protocol.js";
 import { startApp } from "./app-launch.js";
+import { supervisedHost } from "../support/process-host.js";
 import { successorAfterRelease } from "./kept-page-startup.js";
 import { kernelWorkerClass } from "./runtime-kernel-worker.js";
 
@@ -231,15 +232,16 @@ async function launch(
   const kernel = silentKernel(silent, () => {
     heldAtStop ??= pageHeld();
   }, ["/app"]);
+  const host = supervisedHost(processHost());
   const runtime: Runtime = createRuntime({
     filesystem: { storage: "memory", shutdownTimeoutMs: SHUTDOWN_TIMEOUT_MS },
     workers: { fs: kernel.worker },
-    processHost: processHost(),
+    processHost: host.processHost,
   });
   await runtime.filesystem.ready();
   const launching = Promise.withResolvers<void>();
   let failure: unknown;
-  const { starting } = await startApp(runtime, async () => {
+  const { starting } = await startApp(runtime, host, async () => {
     launching.resolve();
     await request(runtime).catch((error: unknown) => {
       failure = error;
