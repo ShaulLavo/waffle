@@ -249,7 +249,13 @@ test("process snapshots are root-local copies without environment or control aut
   const context = f.contexts.get(local.pid)!
   const rows = context.processes.snapshot()
   expect(rows.map((row) => row.pid)).toEqual([local.pid])
-  expect(Object.keys(rows[0]!).sort()).toEqual(["argv", "executable", "parentPid", "pid", "state"])
+  expect(Object.keys(rows[0]!).toSorted()).toEqual([
+    "argv",
+    "executable",
+    "parentPid",
+    "pid",
+    "state",
+  ])
   Reflect.set(rows[0]!.argv, 0, "forged")
   const forged: { parentPid: number } = rows[0]!
   forged.parentPid = foreign.root

@@ -238,7 +238,7 @@ export async function closeDisks(
   const failures: unknown[] = []
   const fail = (error: unknown) => failures.push(error)
   // A failed release still closed its disk; closing the transport frees the workspace lock.
-  for (const disk of mounted.slice().reverse()) {
+  for (const disk of mounted.toReversed()) {
     await disk.driver.release().catch(fail)
     await disk.closeDisk().catch(fail)
     const index = mounted.indexOf(disk)

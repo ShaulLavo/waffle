@@ -44,7 +44,7 @@ function servedCursors(host: Partial<NoticeWaitsHost> = {}): ServedCursors {
 
 const cleanups: Array<() => void> = []
 afterEach(() => {
-  for (const cleanup of cleanups.splice(0).reverse()) cleanup()
+  for (const cleanup of cleanups.splice(0).toReversed()) cleanup()
 })
 
 test("a posted cell is served by its id, and the first post of an id wins", async () => {

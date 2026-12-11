@@ -110,11 +110,11 @@ function trackDispose<T extends { dispose(): Promise<void> }>(
 afterEach(async () => {
   const errors: unknown[] = []
   try {
-    for (const restore of resourceRestores.splice(0).reverse()) {
+    for (const restore of resourceRestores.splice(0).toReversed()) {
       await runTeardownStep(errors, restore)
     }
   } finally {
-    for (const restore of globalRestores.splice(0).reverse()) {
+    for (const restore of globalRestores.splice(0).toReversed()) {
       runSyncStep(errors, restore)
     }
   }

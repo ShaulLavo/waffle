@@ -13,7 +13,9 @@ const browser = {
   }),
 }
 
-mock.module(resolve(import.meta.dir, "../../testing/browser-runner-lifecycle.ts"), () => ({
+// The module is not loaded yet, so registering returns nothing to wait for; Bun runs the
+// factory on first import.
+void mock.module(resolve(import.meta.dir, "../../testing/browser-runner-lifecycle.ts"), () => ({
   engines: { chromium: {} },
   browserBundle: async () => "",
   BrowserRunnerLifecycle: class {
@@ -29,8 +31,13 @@ mock.module(resolve(import.meta.dir, "../../testing/browser-runner-lifecycle.ts"
     async close() {}
   },
 }))
-mock.module(resolve(import.meta.dir, "../../testing/storage-navigation-diagnostics.ts"), () => ({
-  NavigationDiagnostics: class {},
-  formatNavigationServerEvent: () => "",
-  runStoragePage: ({ run }: { run: () => Promise<unknown> }) => run(),
-}))
+// The module is not loaded yet, so registering returns nothing to wait for; Bun runs the
+// factory on first import.
+void mock.module(
+  resolve(import.meta.dir, "../../testing/storage-navigation-diagnostics.ts"),
+  () => ({
+    NavigationDiagnostics: class {},
+    formatNavigationServerEvent: () => "",
+    runStoragePage: ({ run }: { run: () => Promise<unknown> }) => run(),
+  }),
+)

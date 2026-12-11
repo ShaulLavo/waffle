@@ -254,7 +254,6 @@ async function runInterruptBrowserTests(
     await cleanInterruptWorkers()
   }
 }
-;(globalThis as any).interruptHarness = {
-  run: runInterruptBrowserTests,
-  clean: cleanInterruptWorkers,
-}
+Object.assign(globalThis, {
+  interruptHarness: { run: runInterruptBrowserTests, clean: cleanInterruptWorkers },
+})

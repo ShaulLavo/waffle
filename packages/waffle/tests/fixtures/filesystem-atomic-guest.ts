@@ -155,7 +155,8 @@ self.onmessage = (event: MessageEvent<GuestRequest | "write">) => {
       writeUntilFull(fs, sizes[0]!)
       fs.dispose()
       return
-    default:
+    case "append":
+    case undefined:
       appendOnRequest(fs, request.byte ?? 0, sizes)
   }
 }

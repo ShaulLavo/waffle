@@ -27,7 +27,7 @@ function offenders(files: ReadonlyMap<string, string>): string[] {
   return Array.from(files)
     .filter(([path, text]) => path !== owner && path !== guard && text.includes(name))
     .map(([path]) => path)
-    .sort()
+    .toSorted()
 }
 
 test("a plain occurrence fails, and only the helper may contain it", () => {
@@ -48,7 +48,7 @@ test("discovery finds source and fixture files of every scanned type", async () 
       await mkdir(dirname(join(root, file)), { recursive: true })
       await writeFile(join(root, file), "")
     }
-    expect(discovered(root).sort()).toEqual(files.concat("tests/d.tsx").sort())
+    expect(discovered(root).toSorted()).toEqual(files.concat("tests/d.tsx").toSorted())
   } finally {
     await rm(root, { recursive: true, force: true })
   }

@@ -307,7 +307,7 @@ describe("supervisor-owned multi-reader relay", () => {
       const value = output(endpoint)
       if (typeof value === "string") received += value
     }
-    expect(received.split("").sort().join("")).toBe("23456789")
+    expect(received.split("").toSorted().join("")).toBe("23456789")
     writer.close()
     controller.pumpRelay()
     expect(output(reader)).toBe("")

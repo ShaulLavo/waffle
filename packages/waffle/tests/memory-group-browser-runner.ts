@@ -56,7 +56,7 @@ async function cleanup(): Promise<void> {
   for (const owner of browsers)
     await stopBrowserResource(browsers, owner).catch((error: unknown) => errors.push(error))
   try {
-    server?.stop(true)
+    await server?.stop(true)
   } catch (error) {
     errors.push(error)
   }

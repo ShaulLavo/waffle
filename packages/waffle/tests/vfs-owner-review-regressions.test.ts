@@ -56,7 +56,7 @@ setDefaultTimeout(SUBPROCESS_TEST_MS)
 const encode = (text: string) => new TextEncoder().encode(text)
 const cleanup: (() => unknown)[] = []
 afterEach(async () => {
-  for (const stop of cleanup.splice(0).reverse())
+  for (const stop of cleanup.splice(0).toReversed())
     await Promise.resolve()
       .then(stop)
       .catch(() => {})
@@ -3967,7 +3967,8 @@ test("the kernel's half of an authority lane waits for its exit proof, not its t
   const stop = host.stopOwnedWorker.bind(host)
   const proof = Promise.withResolvers<void>()
   host.stopOwnedWorker = () => {
-    stop()
+    // The real stop runs now; the test decides the exit proof through `proof`.
+    void stop()
     return proof.promise
   }
   let retired = false
@@ -4050,7 +4051,8 @@ for (const request of ["admission", "fence"] as const)
     const stop = host.stopOwnedWorker.bind(host)
     const proof = Promise.withResolvers<void>()
     host.stopOwnedWorker = () => {
-      stop()
+      // The real stop runs now; the test decides the exit proof through `proof`.
+      void stop()
       return proof.promise
     }
     // A stop outside disposal, as a refused startup's: the facade is not sealed.

@@ -155,7 +155,7 @@ test("bounded real groups grant logical pages without growing and clear stray wr
   expect(groups.owner(first.group)?.request(first, GroupOp.GROW, 3)).toEqual([1])
   expect(new Uint8Array(buffer)[3 * PAGE_BYTES]).toBe(0)
   expect(buffer.byteLength).toBe(8 * PAGE_BYTES)
-  launched.transfer.forEach((port) => (port as MessagePort).close())
+  for (const port of launched.transfer) (port as MessagePort).close()
   first.stopped()
   expect(() => first.group.buffer()).toThrow(ProcessError)
 })
@@ -513,7 +513,7 @@ test("a simulated 6 GiB pool admits concurrent guests and active fixed groups", 
   expect(root.byteLength).toBe(64 * 1024 ** 2)
   first.stopped()
   second.stopped()
-  running.forEach((ticket) => ticket.stopped())
+  for (const ticket of running) ticket.stopped()
 })
 
 test("the filesystem's extra capacity is one promise with the charge the segment maxima had", () => {

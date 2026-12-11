@@ -43,7 +43,7 @@ const encoder = new TextEncoder()
 
 const cleanup: (() => void)[] = []
 afterEach(() => {
-  for (const stop of cleanup.splice(0).reverse()) stop()
+  for (const stop of cleanup.splice(0).toReversed()) stop()
 })
 
 function testVfs(): TestVfs {

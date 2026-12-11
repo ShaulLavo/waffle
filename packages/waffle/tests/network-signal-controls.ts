@@ -30,8 +30,8 @@ export async function signalControl(signal: "SIGINT" | "SIGTERM"): Promise<void>
     await until("callback-aborted")
     await Bun.sleep(200)
     assert.equal(child.exitCode, null, "Process returned before callback release")
-    child.stdin.write("release\n")
-    child.stdin.end()
+    await child.stdin.write("release\n")
+    await child.stdin.end()
     await until("result-saved")
     const code = await child.exited
     assert.notEqual(code, 0)

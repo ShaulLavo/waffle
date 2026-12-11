@@ -4,7 +4,7 @@ import { Errno } from "../vfs/errno.js"
 
 const cleanups: (() => unknown)[] = []
 afterEach(async () => {
-  for (const cleanup of cleanups.splice(0).reverse()) await cleanup()
+  for (const cleanup of cleanups.splice(0).toReversed()) await cleanup()
 })
 
 /** Every rejection nothing handled while the test runs. */

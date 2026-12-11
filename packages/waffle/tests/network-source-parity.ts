@@ -14,7 +14,7 @@ function clean(value: unknown): unknown {
   if (!object(value)) return value
   return Object.fromEntries(
     Object.keys(value)
-      .sort()
+      .toSorted()
       .filter((key) => !["start", "end", "raw", "comments"].includes(key))
       .map((key) => [key, clean(value[key])]),
   )
@@ -246,7 +246,7 @@ const hookKinds = new Map([
 ])
 function hookLocations(value: unknown, path: string, found: string[] = []): string[] {
   if (Array.isArray(value)) {
-    value.forEach((child, index) => hookLocations(child, `${path}[${index}]`, found))
+    for (const [index, child] of value.entries()) hookLocations(child, `${path}[${index}]`, found)
     return found
   }
   if (!object(value)) return found
