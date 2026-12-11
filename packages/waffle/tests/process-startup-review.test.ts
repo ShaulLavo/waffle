@@ -36,6 +36,8 @@ import {
   swapGlobalWorker,
   useGlobalWorkerRestore,
 } from "./helpers/test-worker.js";
+import { SignalClaim } from "../proc/signals.js";
+import { publishHostSpawn } from "../proc/owner/host-spawn.js";
 
 useGlobalWorkerRestore(afterEach);
 
@@ -189,13 +191,14 @@ async function fixture(
   try {
     await broker.adoptRuntimeRoot(root, { memory: [] });
     const parent = new WorkerProcessClient({
+      signalClaim: SignalClaim.MAIN,
       transport: root,
       descriptors,
       codec,
       postMessage() {},
       processOwner: broker.processOwner(root.pid),
     });
-    const pid = await parent.spawnAsync(parent.pid, {
+    const pid = await publishHostSpawn(parent, parent.pid, {
       executable: "fixture",
       argv: [],
       env: {},

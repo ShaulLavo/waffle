@@ -3,15 +3,18 @@ import { createRuntime } from "../../waffle/runtime.ts";
 import { ExecutableRegistry } from "../../waffle/proc/registry.ts";
 import { ProcessSupervisor } from "../../waffle/proc/supervisor.ts";
 import { checkedSignal } from "../../waffle/proc/types.ts";
+import { supervisedHost } from "../../waffle/tests/support/process-host.ts";
 import { processRows } from "../src/index.ts";
 
 // These controls distinguish incomplete Wasm definitions from the supported command contract.
 test("real Runtime rejects incomplete Wasm definitions but accepts unloaded host commands", async () => {
+  const host = supervisedHost();
   const runtime = createRuntime({
     workers: { fs: new URL("../../waffle/browser/fs-worker.ts", import.meta.url) },
     filesystem: {
       storage: "memory",
     },
+    processHost: host.processHost,
   });
   let launched = 0;
   let loaded = 0;
@@ -36,7 +39,7 @@ test("real Runtime rejects incomplete Wasm definitions but accepts unloaded host
         { adapter: "procps-gap-control", cooperative: true },
       ]),
     ).toThrow("Program module must provide a compiled WebAssembly.Module");
-    const supervisor = await (await runtime.processes()).ready();
+    const supervisor = await host.supervisor(runtime);
     const root = supervisor.createRoot();
     const child = supervisor.reserveSpawn(root, {
       executable: "/usr/bin/ps",

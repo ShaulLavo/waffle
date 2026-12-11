@@ -6,6 +6,7 @@ import {
   type TtyDeviceIdentity,
 } from "../../core/filesystem.js";
 import { encodePathBytes } from "../../core/path-bytes.js";
+import { FT_CHAR, FT_DIR, FT_FILE, FT_SOCKET, FT_SYMLINK } from "../../core/wasi/preview1-flags.js";
 import {
   E2BIG,
   EACCES,
@@ -183,28 +184,31 @@ export function pathStatToFileStat(stat: PathStat): FileStat & { readonly dev: n
     gid: stat.gid,
     ...(procSelf ? { procSelf: true as const } : {}),
     ...(ttyDevice ? { ttyDevice } : {}),
+    ...(stat.rdev === undefined ? {} : { rdev: stat.rdev }),
   };
 }
 
 /** A dirent's filetype byte. Preview 1 has no FIFO filetype: a FIFO's dirent carries
- * `SOCKET_STREAM` (6), which wasi-libc defines as `DT_FIFO`. */
-function wasiFileTypeByte(kind: FileStat["kind"]): number {
-  if (kind === NodeKinds.DIRECTORY) return 3;
-  if (kind === NodeKinds.SYMLINK) return 7;
-  if (kind === NodeKinds.SOCKET || kind === NodeKinds.FIFO) return 6;
-  return 4;
+ * `SOCKET_STREAM` (6), which wasi-libc defines as `DT_FIFO`. Every devfs device is a character
+ * device, as on Linux. */
+function wasiFileTypeByte(kind: NodeKind): number {
+  if (kind === NodeKinds.DEVICE) return FT_CHAR;
+  if (kind === NodeKinds.DIRECTORY) return FT_DIR;
+  if (kind === NodeKinds.SYMLINK) return FT_SYMLINK;
+  if (kind === NodeKinds.SOCKET || kind === NodeKinds.FIFO) return FT_SOCKET;
+  return FT_FILE;
 }
 
 /** One `fd_readdir` record: a 24-byte header, then the name bytes. */
 export interface WasiDirent {
   readonly cookie: bigint;
   readonly ino: bigint;
-  readonly kind: FileStat["kind"];
+  readonly kind: NodeKind;
   readonly nameBytes: Uint8Array;
 }
 
 export function toWasiDirent(cookie: bigint, entry: VfsDirectoryEntry): WasiDirent {
-  return { cookie, ino: entry.ino, kind: vfsKindToWasiKind(entry.kind), nameBytes: entry.name };
+  return { cookie, ino: entry.ino, kind: entry.kind, nameBytes: entry.name };
 }
 
 /** Encode records into at most `byteLength` bytes of WASI Preview1 `fd_readdir` output; the last

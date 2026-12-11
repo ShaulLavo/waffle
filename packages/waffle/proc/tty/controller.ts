@@ -43,12 +43,14 @@ import {
   type Termios,
   TtyRole,
 } from "./table.js";
+import { SignalClaim } from "../signals.js";
 import {
-  claimsCatchableSignals,
+  callerSignalClaim,
   HOST_TTY_CALLER,
   HOST_TTY_IMAGE_KEY,
   type TtyCaller,
 } from "./caller.js";
+import { TtyRoleWord } from "./endpoint.js";
 
 export interface TtyEndpointDescriptor {
   readonly slot: number;
@@ -114,6 +116,13 @@ export type TtyOpResult =
 
 const MAX_TTY_ENDPOINT_ID = 0xffff_ffff;
 
+/** Byte offsets of the little-endian u32 fields of an endpoint descriptor reply. */
+const TTY_DESCRIPTOR_SLOT_OFFSET = 0;
+const TTY_DESCRIPTOR_GENERATION_OFFSET = 4;
+export const TTY_DESCRIPTOR_ENDPOINT_ID_OFFSET = 8;
+const TTY_DESCRIPTOR_ROLE_OFFSET = 12;
+const TTY_DESCRIPTOR_BYTES = 16;
+
 interface TtyPair {
   readonly slot: number;
   readonly generation: number;
@@ -152,23 +161,24 @@ function fail(errno: number, message: string): ProcessError {
 }
 
 function encodeU32(value: number): Uint8Array {
-  const out = new Uint8Array(4);
+  const out = new Uint8Array(Uint32Array.BYTES_PER_ELEMENT);
   new DataView(out.buffer).setUint32(0, value >>> 0, true);
   return out;
 }
 
-function encodeEndpointRoleWord(info: TtyEndpointDescriptor): number {
-  if (info.role === TtyRole.MASTER) return 0;
-  return info.viaCtty ? 3 : 1;
+function endpointRoleWord(info: TtyEndpointDescriptor): number {
+  if (info.role === TtyRole.MASTER) return TtyRoleWord.MASTER;
+  return info.viaCtty ? TtyRoleWord.CONTROLLING : TtyRoleWord.SLAVE;
 }
 
-function encodeEndpointInfo(info: TtyEndpointDescriptor): Uint8Array {
-  const out = new Uint8Array(16);
+/** Encode a TTY endpoint descriptor reply payload. */
+export function encodeTtyDescriptorReply(info: TtyEndpointDescriptor): Uint8Array {
+  const out = new Uint8Array(TTY_DESCRIPTOR_BYTES);
   const view = new DataView(out.buffer);
-  view.setUint32(0, info.slot >>> 0, true);
-  view.setUint32(4, info.generation >>> 0, true);
-  view.setUint32(8, info.endpointId >>> 0, true);
-  view.setUint32(12, encodeEndpointRoleWord(info), true);
+  view.setUint32(TTY_DESCRIPTOR_SLOT_OFFSET, info.slot >>> 0, true);
+  view.setUint32(TTY_DESCRIPTOR_GENERATION_OFFSET, info.generation >>> 0, true);
+  view.setUint32(TTY_DESCRIPTOR_ENDPOINT_ID_OFFSET, info.endpointId >>> 0, true);
+  view.setUint32(TTY_DESCRIPTOR_ROLE_OFFSET, endpointRoleWord(info), true);
   return out;
 }
 
@@ -191,10 +201,6 @@ function checkSlaveAccess(
 }
 
 /**
- * Single owner of all PTY state, queues, controlling-terminal associations, image holds,
- * transfer holds, and parked waiters for one runtime root.
- */
-/**
  * A handled SIGCONT interrupts a parked terminal wait with EINTR only for the image that runs the
  * handler: a main image outside a fork child. A thread image's waiter is woken and waits again.
  */
@@ -202,10 +208,14 @@ function interruptsOnHandledContinue(
   caller: TtyCaller,
   interruptedImageKeys: ReadonlySet<number>,
 ): boolean {
-  if (caller.forkChild || !claimsCatchableSignals(caller)) return false;
+  if (caller.forkChild || callerSignalClaim(caller) !== SignalClaim.MAIN) return false;
   return interruptedImageKeys.has(caller.imageKey);
 }
 
+/**
+ * Single owner of all PTY state, queues, controlling-terminal associations, image holds,
+ * transfer holds, and parked waiters for one runtime root.
+ */
 export class TtyController {
   private readonly writer: TtyTableWriter;
   /** Logical pid -> imageKeys that parked/retried on job stop and await SIGCONT routing. */
@@ -916,7 +926,7 @@ export class TtyController {
       case TtyIoctl.TIOCGPTPEER: {
         if (entry.role !== TtyRole.MASTER) throw fail(ENOTTY, "TIOCGPTPEER requires a PTY master");
         const peer = this.openPeerByMaster(caller, endpointId, argInt);
-        return { kind: "done", result: 0, payload: encodeEndpointInfo(peer) };
+        return { kind: "done", result: 0, payload: encodeTtyDescriptorReply(peer) };
       }
       case TtyIoctl.FIONREAD: {
         const count =

@@ -440,6 +440,30 @@ static void case_pipe_eof(void) {
   close(pipe_fds[0]);
 }
 
+// One poll of a pipe's read end, without waiting: Linux's pipe_poll sets POLLIN only while bytes
+// are queued, and POLLHUP once no writer is left.
+static void poll_line(const char *label, int fd) {
+  struct pollfd entry = {.fd = fd, .events = POLLIN};
+  int ready = poll(&entry, 1, 0);
+  say("  %s: %d%s%s\n", label, ready, entry.revents & POLLIN ? " POLLIN" : "",
+      entry.revents & POLLHUP ? " POLLHUP" : "");
+}
+
+static void case_pipe_poll(void) {
+  say("poll of a pipe's read end\n");
+  int pipe_fds[2];
+  check(pipe(pipe_fds) == 0, "pipe");
+  poll_line("empty, writer open", pipe_fds[0]);
+  check(write(pipe_fds[1], "x", 1) == 1, "write");
+  poll_line("one byte, writer open", pipe_fds[0]);
+  close(pipe_fds[1]);
+  poll_line("one byte, no writer", pipe_fds[0]);
+  char byte;
+  check(read(pipe_fds[0], &byte, 1) == 1, "read");
+  poll_line("drained, no writer", pipe_fds[0]);
+  close(pipe_fds[0]);
+}
+
 static void case_epipe(void) {
   say("EPIPE once the only reader exits\n");
   int pipe_fds[2];
@@ -804,6 +828,7 @@ int main(int argc, char **argv) {
   if (argc > 1)
     return role_main(argc, argv);
   case_pipe_eof();
+  case_pipe_poll();
   case_epipe();
   case_dup2();
   case_cloexec_spawn();

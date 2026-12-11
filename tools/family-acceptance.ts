@@ -6,6 +6,7 @@ import {
   type DescriptorBinding,
   type ProcessExit,
   type RuntimeSupervisor,
+  publishHostSpawn,
 } from "@waffle-os/runtime/adapter/host";
 import {
   DescriptorTable,
@@ -16,6 +17,7 @@ import {
   ownerAttachmentPort,
   WorkerProcessClient,
   type WorkerProcessMessage,
+  SignalClaim,
 } from "@waffle-os/runtime/adapter/worker";
 import {
   installPrograms,
@@ -258,7 +260,7 @@ class Session implements FamilyAcceptanceSession {
   private readonly children = new Set<number>();
 
   async spawn(launched: LaunchRequest): Promise<RunningProgram> {
-    const child = await this.client.spawnAsync(this.pid, {
+    const child = await publishHostSpawn(this.client, this.pid, {
       executable: launched.executable,
       argv: launched.argv,
       env: launched.env,
@@ -444,6 +446,8 @@ async function createSession(
       descriptors,
       codec: terminalCodec,
       processOwner: service.processOwner(transport.pid),
+      // The root is the process's only image, so it claims its catchable signals.
+      signalClaim: SignalClaim.MAIN,
       ...(redirectFiles
         ? {
             describeSpawn: () => ({

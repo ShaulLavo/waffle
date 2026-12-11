@@ -15,6 +15,7 @@ import {
   wasiSysrootCommand,
 } from "../../../tools/program-build-tools.ts";
 import { optimizeProgram } from "../../../tools/program-optimize.ts";
+import { NODE_HOST_LIBC_OPTION } from "../tests/node-host/cases.ts";
 import {
   verifyLinkedInventoryArtifacts,
   verifyWasiCommandStartupInventory,
@@ -314,7 +315,9 @@ function assertCompleted(result: OwnedResult): void {
   assert.equal(result.exitCode, 0, result.stderr);
 }
 // C fixtures built natively and as Waffle commands; both must print fixtures/<name>.expected.
-const nativeComparedFixtures = ["libc-posix-wiring"] as const;
+const nativeComparedFixtures = ["libc-posix-wiring", "libc-pipe-fstat"] as const;
+// The native-compared fixtures that spawn and wait, so their Waffle build links the process object.
+const spawningComparedFixtures: ReadonlySet<string> = new Set(["libc-pipe-fstat"]);
 // Built by buildSplitLtoSjljFixtures from one -flto object, then verified on cold and warm runs.
 const sjljFixture = "libc-sjlj";
 const sjljLegacyArtifact = `${sjljFixture}-legacy.wasm`;
@@ -951,21 +954,24 @@ async function runProcessFixtures(): Promise<void> {
 }
 
 async function buildNativeComparedFixtures(sysroot: string, commandCwdObject: string) {
+  const processObject = join(sysroot, "lib/wasm32-wasip1/waffle-process.o");
   for (const name of nativeComparedFixtures) {
     const source = join(repo, `tests/fixtures/${name}.c`);
-    await run([
-      join(sdk, "bin/clang"),
-      "--target=wasm32-wasip1",
-      `--sysroot=${sysroot}`,
-      "-O2",
-      "-Wall",
-      "-Werror",
-      "-Wl,--max-memory=268435456",
-      source,
-      commandCwdObject,
-      "-o",
-      join(root, `${name}.wasm`),
-    ]);
+    const objects = spawningComparedFixtures.has(name)
+      ? [commandCwdObject, processObject]
+      : [commandCwdObject];
+    await run(
+      [
+        join(sdk, "bin/clang"),
+        "--target=wasm32-wasip1",
+        `--sysroot=${sysroot}`,
+        "-O2",
+        "-Wall",
+        "-Werror",
+        "-Wl,--max-memory=268435456",
+        source,
+      ].concat(objects, ["-o", join(root, `${name}.wasm`)]),
+    );
     await run([
       process.env.CC ?? "cc",
       "-O2",
@@ -1075,21 +1081,42 @@ async function runNativeComparedOracles(): Promise<void> {
   }
 }
 
+/** The fixtures every Waffle host runs against their native output: three engines and Node. */
+export function workerOracleFixtureArgs(): string[] {
+  return ["libc-process", "libc-posix-spawn-exec"]
+    .concat(nativeComparedFixtures, [
+      sjljFixture,
+      s1bSignalFixture,
+      s2aSignalFixture,
+      s2bSignalFixture,
+      s3TimersFixture,
+    ])
+    .flatMap((name) => ["--fixture", name]);
+}
+
 async function runLibcFixtureBrowserRunner(): Promise<void> {
-  const compared = (nativeComparedFixtures as readonly string[]).concat([
-    sjljFixture,
-    s1bSignalFixture,
-    s2aSignalFixture,
-    s2bSignalFixture,
-    s3TimersFixture,
-  ]);
   await run(
-    ["bun", join(repo, "tests/libc-fixture-browser-runner.ts")].concat(
-      ["--fixture", "libc-process", "--fixture", "libc-posix-spawn-exec"],
-      compared.flatMap((name) => ["--fixture", name]),
-      ["chromium", "firefox", "webkit"],
-    ),
+    ["bun", join(repo, "tests/libc-fixture-browser-runner.ts")].concat(workerOracleFixtureArgs(), [
+      "chromium",
+      "firefox",
+      "webkit",
+    ]),
     { ...process.env, WAFFLE_LIBC_FIXTURES: fixtures, WASI_LIBC_SCRATCH_ROOT: scratch },
+  );
+}
+
+/**
+ * The same fixtures under Node through `nodeWorkers()`, against the packed package. Packing
+ * rebuilds `dist/`, so this runs after every other check rather than beside them.
+ */
+async function runLibcFixtureNodeHost(): Promise<void> {
+  await run(
+    [
+      "bun",
+      join(repo, "tests/node-host/conformance.ts"),
+      `--${NODE_HOST_LIBC_OPTION}`,
+      fixtures,
+    ].concat(workerOracleFixtureArgs()),
   );
 }
 
@@ -1381,6 +1408,7 @@ async function runVerificationPhase(): Promise<void> {
     ],
     4,
   );
+  await runLibcFixtureNodeHost();
 }
 
 async function runSetupPhase(): Promise<void> {

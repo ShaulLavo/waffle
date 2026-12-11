@@ -27,6 +27,7 @@ import {
   controlExchange,
   controlNotify,
 } from "./control.ts";
+import { SIGNAL_STATE_WORDS } from "./directory/admission.ts";
 import {
   type OutcomeWord,
   claimOutcome,
@@ -130,12 +131,15 @@ export function createSignalState(source?: ControlCells | SharedArrayBuffer): Co
   const state =
     isInstance(source, TaggedCells) || isInt32Array(source)
       ? source
-      : new Int32ArrayConstructor(source ?? allocateSharedControl(65 * 4));
+      : new Int32ArrayConstructor(
+          source ??
+            allocateSharedControl(SIGNAL_STATE_WORDS * Int32ArrayConstructor.BYTES_PER_ELEMENT),
+        );
   if (
     !isSharedArrayBuffer(isInstance(state, TaggedCells) ? state.buffer : typedArrayBuffer(state)) ||
-    (isInstance(state, TaggedCells) ? state.length : typedArrayLength(state)) !== 65
+    (isInstance(state, TaggedCells) ? state.length : typedArrayLength(state)) !== SIGNAL_STATE_WORDS
   )
-    throw new TypeError("signal state must be 65 shared int32 cells");
+    throw new TypeError(`signal state must be ${SIGNAL_STATE_WORDS} shared int32 cells`);
   return state;
 }
 export function checkedSignalNumber(signal: number): number {
@@ -848,7 +852,7 @@ export function createLocalSignalTransport(): SignalTransport {
   const buffer = new ArrayBufferConstructor(LOCAL_SIGNAL_TRANSPORT_BYTES);
   return {
     outcome: new BigInt64ArrayConstructor(buffer, 0, 1),
-    signalState: new Int32ArrayConstructor(buffer, 8, 65),
+    signalState: new Int32ArrayConstructor(buffer, 8, SIGNAL_STATE_WORDS),
     interrupt: new Int32ArrayConstructor(buffer, 268, 1),
     requestedSignal: new Int32ArrayConstructor(buffer, 272, 1),
   };
@@ -1016,4 +1020,26 @@ export function signalPending(transport: SignalTransport): boolean {
   for (let signal = 1; signal <= 64; signal++)
     if (deliverable(transport.signalState, signal)) return true;
   return false;
+}
+
+/**
+ * Which pending signals an image observes, fixed when its front-end and transports are built.
+ * Only a process's main image claims catchable signals.
+ */
+export const SignalClaim = objectFreeze({
+  /** The process's main image: a pending catchable signal interrupts its waits with `EINTR`. */
+  MAIN: "main",
+  /**
+   * Another image of the process, which takes no catchable signal: only process-wide work (a
+   * kill, a stop and its continue, an exec's quiesce) ends or parks its waits, and a pending
+   * catchable signal stays for the main image.
+   */
+  PROCESS_WIDE: "process-wide",
+} as const);
+export type SignalClaim = (typeof SignalClaim)[keyof typeof SignalClaim];
+
+/** Whether `claim`'s image has pending work that interrupts a wait: `signalPending` for the main image. */
+export function claimedSignalPending(claim: SignalClaim, transport: SignalTransport): boolean {
+  if (claim === SignalClaim.MAIN) return signalPending(transport);
+  return processKillPending(transport);
 }

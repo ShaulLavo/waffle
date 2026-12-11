@@ -2,27 +2,41 @@
 // violations, all seeded at production paths.
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
-import { mustFail, ownersMustFail, ownersMustPass, ownersOptions, realMap } from "./harness.ts";
+import {
+  mustFail,
+  ownersCheck,
+  ownersMustFail,
+  ownersMustPass,
+  ownersOptions,
+  realMap,
+} from "./harness.ts";
 import { seededMap, type ProbeWorkspace } from "./workspace.ts";
 
 async function retiredImportProbes(workspace: ProbeWorkspace): Promise<void> {
   const { kernelSeed, nestedSeed } = workspace;
   const seed = `vfs/worker/${basename(kernelSeed)}`;
+  // Names no production module loads from these entries, retired only in this seeded map.
+  const retired = await seededMap(workspace, {
+    "Retired imports": [
+      "| `vfs/kernel/process-table.ts` | `CreateProcessOptions` | `procfs-from-owner` |",
+      "| `vfs/kernel/index.ts` | `SLOT_WORDS` | `procfs-from-owner` |",
+    ].join("\n"),
+  });
   // Each spelling resolves to vfs/kernel/process-table.ts.
   await writeFile(
     kernelSeed,
-    'import type { KernelProcessTable } from ".././/kernel/./process-table.js";\nexport type Probe = KernelProcessTable;\n',
+    'import type { CreateProcessOptions } from ".././/kernel/./process-table.js";\nexport type Probe = CreateProcessOptions;\n',
   );
   await mustFail(
     "retired name through another path spelling",
-    ["check:owners"],
-    `${seed}:1 loads KernelProcessTable from vfs/kernel/process-table.ts`,
+    ownersCheck(retired),
+    `${seed}:1 loads CreateProcessOptions from vfs/kernel/process-table.ts`,
   );
   await writeFile(kernelSeed, 'export const probe = () => import("../kernel/process-table.js");\n');
   await ownersMustFail(
     "retired module through a literal dynamic import",
-    {},
-    `${seed}:1 loads KernelProcessTable from vfs/kernel/process-table.ts`,
+    ownersOptions(retired),
+    `${seed}:1 loads CreateProcessOptions from vfs/kernel/process-table.ts`,
   );
   await writeFile(
     kernelSeed,
@@ -35,12 +49,12 @@ async function retiredImportProbes(workspace: ProbeWorkspace): Promise<void> {
   );
   await writeFile(
     kernelSeed,
-    'export type Probe = import("../kernel/index.js").KernelProcessTable;\n',
+    'export type Probe = typeof import("../kernel/index.js").SLOT_WORDS;\n',
   );
   await ownersMustFail(
     "retired name through an inline import type",
-    {},
-    `${seed}:1 loads KernelProcessTable from vfs/kernel/index.ts`,
+    ownersOptions(retired),
+    `${seed}:1 loads SLOT_WORDS from vfs/kernel/index.ts`,
   );
   await rm(kernelSeed);
   await mkdir(nestedSeed);
@@ -53,17 +67,18 @@ async function retiredImportProbes(workspace: ProbeWorkspace): Promise<void> {
   await rm(nestedSeed, { recursive: true });
   // An exemption covers one importer and the names it lists, and nothing else.
   const exempted = await seededMap(workspace, {
-    "Retired imports": "| `vfs/kernel/index.ts` | `slotTableByteLength` | `procfs-from-owner` |",
-    "Retired import exemptions": `| \`${seed}\` | \`vfs/kernel/index.ts\` | \`KernelProcessTable\` |`,
+    "Retired imports":
+      "| `vfs/kernel/index.ts` | `SLOT_WORDS`, `slotTableByteLength` | `procfs-from-owner` |",
+    "Retired import exemptions": `| \`${seed}\` | \`vfs/kernel/index.ts\` | \`SLOT_WORDS\` |`,
   });
   await writeFile(
     kernelSeed,
-    'import type { KernelProcessTable } from "../kernel/index.js";\nexport type Probe = KernelProcessTable;\n',
+    'import { SLOT_WORDS } from "../kernel/index.js";\nexport const words = SLOT_WORDS;\n',
   );
   await ownersMustPass("an existing exemption for one retired name", ownersOptions(exempted));
   await writeFile(
     kernelSeed,
-    'import { slotTableByteLength, type KernelProcessTable } from "../kernel/index.js";\nexport type Probe = KernelProcessTable;\nexport const probe = slotTableByteLength;\n',
+    'import { SLOT_WORDS, slotTableByteLength } from "../kernel/index.js";\nexport const words = SLOT_WORDS;\nexport const probe = slotTableByteLength;\n',
   );
   await ownersMustFail(
     "another retired name from the same importer",
@@ -72,12 +87,12 @@ async function retiredImportProbes(workspace: ProbeWorkspace): Promise<void> {
   );
   await writeFile(
     kernelSeed,
-    'import type { KernelProcessTable } from "../kernel/index.js";\nexport type Probe = KernelProcessTable;\n',
+    'import { SLOT_WORDS } from "../kernel/index.js";\nexport const words = SLOT_WORDS;\n',
   );
   await ownersMustFail(
     "an exemption added in the same change as its import",
     ownersOptions(exempted, realMap),
-    `retired import exemptions may only shrink; added: ${seed} imports KernelProcessTable from vfs/kernel/index.ts`,
+    `retired import exemptions may only shrink; added: ${seed} imports SLOT_WORDS from vfs/kernel/index.ts`,
   );
   await rm(kernelSeed);
   const stale = await seededMap(workspace, {

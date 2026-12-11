@@ -23,6 +23,7 @@ import type { ProcessContext, ProcessHandle } from "../proc/types.js";
 import { isolatedProcess } from "./fixtures/isolated-process.js";
 import { OutcomeCell } from "../proc/outcome.js";
 import { createOwnerCommits, createOwnerHarness } from "./owner-harness.js";
+import { SignalClaim } from "../proc/signals.js";
 
 const isolated = await isolatedProcess();
 const Atomics = isolated.atomics;
@@ -73,6 +74,8 @@ const {
   WorkerProcessClient,
   workerProcessState,
 } = isolated.load<typeof import("../proc/worker-client.js")>("worker-client");
+const { publishHostSpawn } =
+  isolated.load<typeof import("../proc/owner/host-spawn.js")>("owner/host-spawn");
 const { PipePublicationRegistry } = isolated.load<typeof import("../proc/pipes.js")>("pipes");
 const { WorkerPipeHost, createWorkerPipeCodec } =
   isolated.load<typeof import("../proc/worker-pipes.js")>("worker-pipes");
@@ -260,6 +263,7 @@ async function fixture(
     const descriptors = new DescriptorTable();
     cleanups.push(() => descriptors.dispose());
     return new WorkerProcessClient({
+      signalClaim: SignalClaim.MAIN,
       transport: value,
       descriptors,
       codec,
@@ -356,6 +360,7 @@ test("spawned pipe writers survive parent exit before the child worker starts", 
     writeFd = rootDescriptors.open(writer, 1n, 1n);
   const codec = createWorkerPipeCodec();
   const root = new WorkerProcessClient({
+    signalClaim: SignalClaim.MAIN,
     transport,
     descriptors: rootDescriptors,
     codec,
@@ -365,7 +370,8 @@ test("spawned pipe writers survive parent exit before the child worker starts", 
   try {
     // The root launches a leader, which is the parent whose worker will exit before its child
     // starts. The root reader remains alive as an observer of the leader's inherited writer.
-    const leaderPid = await root.spawnAsync(
+    const leaderPid = await publishHostSpawn(
+      root,
       1,
       request({ job: -1, fds: [{ child: 1, parent: writeFd }] }),
     );
@@ -373,6 +379,7 @@ test("spawned pipe writers survive parent exit before the child worker starts", 
     const leaderDescriptors = new DescriptorTable();
     try {
       const leader = new WorkerProcessClient({
+        signalClaim: SignalClaim.MAIN,
         transport: leaderTransport,
         descriptors: leaderDescriptors,
         codec,
@@ -381,7 +388,8 @@ test("spawned pipe writers survive parent exit before the child worker starts", 
       });
       leader.installBindings();
       rootDescriptors.close(writeFd);
-      const childPid = await leader.spawnAsync(
+      const childPid = await publishHostSpawn(
+        leader,
         leaderPid,
         request({ job: workerProcessState(leaderTransport).job, fds: [{ child: 1, parent: 1 }] }),
       );
@@ -706,6 +714,7 @@ test("broker import and staged release failures finish admission with typed outc
   broker.adoptRoot(transport);
   const owner = createOwnerHarness({ broker, root: transport });
   const client = new WorkerProcessClient({
+    signalClaim: SignalClaim.MAIN,
     transport,
     descriptors,
     codec: fakeCodec().codec,
@@ -714,7 +723,7 @@ test("broker import and staged release failures finish admission with typed outc
   });
   try {
     owner.hold();
-    const pid = await client.spawnAsync(state.pid, request());
+    const pid = await publishHostSpawn(client, state.pid, request());
     owner.deliver();
     await owner.admitted(pid);
     expect(launches).toBe(0);
@@ -914,7 +923,11 @@ test("replayed and forged owner requests cannot replace the first child", async 
   const f = await fixture();
   const { fd, counts } = f.source(f.root.options.descriptors);
   const channel = f.channel(f.transport);
-  const client = new WorkerProcessClient({ ...f.root.options, processOwner: channel });
+  const client = new WorkerProcessClient({
+    signalClaim: SignalClaim.MAIN,
+    ...f.root.options,
+    processOwner: channel,
+  });
   const pid = client.spawn(1, request({ fds: [{ child: 1, parent: fd }] }));
   f.root.options.descriptors.close(fd);
   await f.flush();
@@ -2004,8 +2017,8 @@ test("process and job authorization follow a retiring ancestor before its forwar
 
 test("collecting a captured completed member cannot interrupt signal delivery to live job members", async () => {
   const f = await fixture({ capacity: 3, thread: false });
-  const old = await f.root.spawnAsync(1, request({ job: f.root.job }));
-  const live = await f.root.spawnAsync(1, request({ job: f.root.job }));
+  const old = await publishHostSpawn(f.root, 1, request({ job: f.root.job }));
+  const live = await publishHostSpawn(f.root, 1, request({ job: f.root.job }));
   await f.flush();
   f.supervisor.exit(old, 4);
   const original = OutcomeCell.prototype.check;
@@ -2209,6 +2222,7 @@ test("a parent that dies while its spawn is described reserves nothing and keeps
   const failure = new Error("source revoked during export");
   let posted = 0;
   const client = new WorkerProcessClient({
+    signalClaim: SignalClaim.MAIN,
     transport,
     descriptors,
     codec: {
@@ -2576,6 +2590,7 @@ for (const [error, name, code] of [
     broker.adoptRoot(transport);
     const owner = createOwnerHarness({ broker, root: transport });
     const client = new WorkerProcessClient({
+      signalClaim: SignalClaim.MAIN,
       transport,
       descriptors,
       codec,
@@ -2583,7 +2598,7 @@ for (const [error, name, code] of [
       processOwner: owner.channel(transport),
     });
     try {
-      const pid = await client.spawnAsync(client.pid, request());
+      const pid = await publishHostSpawn(client, client.pid, request());
       const state = workerProcessState(owner.transport(pid)),
         job = state.job;
       const pending = owner.admitted(pid);
@@ -2643,6 +2658,7 @@ for (const phase of ["before disposal", "after disposal", "failed fence"] as con
     broker.adoptRoot(transport);
     const owner = createOwnerHarness({ broker, root: transport });
     const client = new WorkerProcessClient({
+      signalClaim: SignalClaim.MAIN,
       transport,
       descriptors,
       codec,
@@ -2650,7 +2666,8 @@ for (const phase of ["before disposal", "after disposal", "failed fence"] as con
       processOwner: owner.channel(transport),
     });
     try {
-      const pid = await client.spawnAsync(
+      const pid = await publishHostSpawn(
+        client,
         client.pid,
         request({ fds: [{ child: 3, parent: inherited.fd }] }),
       );

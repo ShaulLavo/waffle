@@ -1,6 +1,11 @@
 pipe EOF after the last writer
   read "peer" then EOF
   writer: exited 0
+poll of a pipe's read end
+  empty, writer open: 0
+  one byte, writer open: 1 POLLIN
+  one byte, no writer: 1 POLLIN POLLHUP
+  drained, no writer: 1 POLLHUP
 EPIPE once the only reader exits
   reader: exited 0
   write: -1, EPIPE

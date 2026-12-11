@@ -103,7 +103,7 @@ test("Gate 1: pre-import SharedArrayBuffer interceptor proves zero owner SABs ac
     const { createWorkerProcessTransport } = await import(${JSON.stringify(`${procDir}/worker-client.ts`)});
     const { VfsEngine } = await import(${JSON.stringify(`${vfsDir}/engine.ts`)});
     const { TmpfsDriver } = await import(${JSON.stringify(`${vfsDir}/tmpfs.ts`)});
-    const { KernelProcessTable, PinWordRegistry, slotTableByteLength } = await import(${JSON.stringify(`${vfsDir}/kernel/index.ts`)});
+    const { FsContextTable, PinWordRegistry, slotTableByteLength } = await import(${JSON.stringify(`${vfsDir}/kernel/index.ts`)});
     const { LaneSupervisor, VfsKernelDispatcher } = await import(${JSON.stringify(`${vfsDir}/transport/index.ts`)});
     const { SpawnHost } = await import(${JSON.stringify(`${vfsDir}/worker/spawn-host.ts`)});
     const { LANE_TOTAL_BYTES, WORD_OWNER_EPOCH } = await import(${JSON.stringify(`${vfsDir}/transport/lane-layout.ts`)});
@@ -122,7 +122,7 @@ test("Gate 1: pre-import SharedArrayBuffer interceptor proves zero owner SABs ac
     const engine = new VfsEngine();
     await engine.mount({ at: "/", driver: new TmpfsDriver({ rootMode: 0o777 }) });
     const pinRegistry = new PinWordRegistry();
-    const processTable = new KernelProcessTable(engine, { pinRegistry });
+    const processTable = new FsContextTable(engine, { pinRegistry });
     const supervisor = new LaneSupervisor({ ownerEpoch: 1 });
     const dispatcher = new VfsKernelDispatcher(engine, supervisor, { processTable, pinRegistry, useWaitAsyncDoorbell: true });
     const spawns = new SpawnHost({ supervisor, dispatcher, processTable });

@@ -33,6 +33,8 @@ import {
 import { WorkerPipeHost } from "../proc/worker-pipes.js";
 import { createOwnerHarness } from "./owner-harness.js";
 import { publishRaw } from "./owner-page-helpers.js";
+import { SignalClaim } from "../proc/signals.js";
+import { publishHostSpawn } from "../proc/owner/host-spawn.js";
 
 const module = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
 const WRITE = 1n << 6n;
@@ -159,6 +161,7 @@ function fixture(
   const descriptors = new DescriptorTable();
   const rootChannel = owner.channel(root);
   const client = new WorkerProcessClient({
+    signalClaim: SignalClaim.MAIN,
     transport: root,
     descriptors,
     codec: pipes.codec(),
@@ -191,12 +194,13 @@ function fixture(
     codec,
     /** A spawned child of the root, with its own image registration, to spawn from. */
     async source() {
-      const pid = await client.spawnAsync(root.pid, request);
+      const pid = await publishHostSpawn(client, root.pid, request);
       await owner.admitted(pid);
       const transport = owner.transport(pid);
       const sourceDescriptors = new DescriptorTable();
       cleanups.push(() => sourceDescriptors.dispose());
       const source = new WorkerProcessClient({
+        signalClaim: SignalClaim.MAIN,
         transport,
         descriptors: sourceDescriptors,
         codec,
@@ -318,7 +322,7 @@ test("a fatal signal after the commit leaves a published child that the page sti
       code: 9,
     });
   Object.assign(f.steps, { at: "committed", event: kill });
-  const pid = await source.client.spawnAsync(source.pid, request);
+  const pid = await publishHostSpawn(source.client, source.pid, request);
   await f.owner.admitted(pid);
   // The spawn linearized before the signal: the child is a member and the page launches it.
   expect(f.supervisor.get(pid)).toBeDefined();
@@ -369,7 +373,7 @@ test("the parent dying while its child's payload is in flight does not stop the 
   const source = await f.source();
   const slots = directorySlots(f.root.directory).length;
   f.owner.hold();
-  const pid = await source.client.spawnAsync(source.pid, request);
+  const pid = await publishHostSpawn(source.client, source.pid, request);
   claimOutcome(workerProcessState(source.transport).signals.outcome, { kind: "signaled", code: 9 });
   f.owner.deliver();
   await f.owner.admitted(pid);
@@ -383,6 +387,7 @@ test("concurrent page spawns over one owner lane, from two clients, queue instea
   const descriptors = new DescriptorTable();
   cleanups.push(() => descriptors.dispose());
   const second = new WorkerProcessClient({
+    signalClaim: SignalClaim.MAIN,
     transport: f.root,
     descriptors,
     codec: f.codec,
@@ -390,9 +395,9 @@ test("concurrent page spawns over one owner lane, from two clients, queue instea
     processOwner: f.rootChannel,
   });
   const pids = await Promise.all([
-    f.client.spawnAsync(f.root.pid, request),
-    second.spawnAsync(f.root.pid, request),
-    f.client.spawnAsync(f.root.pid, request),
+    publishHostSpawn(f.client, f.root.pid, request),
+    publishHostSpawn(second, f.root.pid, request),
+    publishHostSpawn(f.client, f.root.pid, request),
   ]);
   // Each spawn got its own child, in call order.
   expect([...pids]).toEqual(pids.toSorted((a, b) => a - b));
@@ -401,8 +406,8 @@ test("concurrent page spawns over one owner lane, from two clients, queue instea
   const launched = () => new Set(f.launched.map((context) => context.pid));
   await until(() => pids.every((pid) => launched().has(pid)), "the launches");
   // A refusal keeps the queue moving for the spawn behind it.
-  const refused = f.client.spawnAsync(f.root.pid, { ...request, job: 999 });
-  const after = second.spawnAsync(f.root.pid, request);
+  const refused = publishHostSpawn(f.client, f.root.pid, { ...request, job: 999 });
+  const after = publishHostSpawn(second, f.root.pid, request);
   await expect(refused).rejects.toThrow();
   expect(await after).toBeGreaterThan(pids[2]!);
 });
@@ -442,7 +447,7 @@ test("an own `__proto__` environment entry reaches the child's launch request", 
   const f = fixture();
   // The command API accepts any own string key; JSON.parse creates `__proto__` as one.
   const env = JSON.parse('{"__proto__":"kept","PATH":"/bin"}') as Record<string, string>;
-  const pid = await f.client.spawnAsync(f.root.pid, { ...request, env });
+  const pid = await publishHostSpawn(f.client, f.root.pid, { ...request, env });
   await f.owner.admitted(pid);
   const launched = f.owner.payloads.get(pid)!.request.env;
   expect(Object.hasOwn(launched, "__proto__")).toBe(true);
@@ -524,7 +529,7 @@ test("an image's attachment still in flight never holds another image's child ou
   port.postMessage = (message) => void inFlight.push(message);
   await f.spawn();
   // The root's own image spawns a child that needs no attachment.
-  const other = await f.client.spawnAsync(f.root.pid, request);
+  const other = await publishHostSpawn(f.client, f.root.pid, request);
   let admitted = false;
   void f.owner.admitted(other).then(() => (admitted = true));
   await until(() => admitted, "the unrelated child's admission");
@@ -559,7 +564,7 @@ test("a child's filesystem attach still pending never holds another image's chil
   const first = f.spawn();
   await until(() => held.attaching.length === 1, "the first child's attach");
   // The root's own image spawns a child while the first attach is held.
-  const other = await f.client.spawnAsync(f.root.pid, request);
+  const other = await publishHostSpawn(f.client, f.root.pid, request);
   let admitted = false;
   void f.owner.admitted(other).then(() => (admitted = true));
   await until(() => admitted, "the unrelated child's admission");
@@ -582,7 +587,7 @@ test("a refused child's attach rollback runs off the shared admission queue", as
   const first = await f.spawn();
   await until(() => held.attaching.length === 1, "the refused child's attach");
   // Its rollback is held; another image's child still admits.
-  const other = await f.client.spawnAsync(f.root.pid, request);
+  const other = await publishHostSpawn(f.client, f.root.pid, request);
   let admitted = false;
   void f.owner.admitted(other).then(() => (admitted = true));
   await until(() => admitted, "the unrelated child's admission");
@@ -614,7 +619,7 @@ async function parkFailedImport() {
 test("a failed descriptor import runs rollback off-queue and blocks confirmation until cleanup finishes", async () => {
   const { f, held, undo, firstTransport } = await parkFailedImport();
   // While rollback is held, an unrelated image's child must still admit immediately.
-  const other = await f.client.spawnAsync(f.root.pid, request);
+  const other = await publishHostSpawn(f.client, f.root.pid, request);
   let admitted = false;
   void f.owner.admitted(other).then(() => (admitted = true));
   await until(() => admitted, "the unrelated child's admission");
@@ -644,7 +649,7 @@ test("a throwing onAdmitted hook still retires and confirms the reserved child",
     },
   });
   held.release();
-  const failed = await f.client.spawnAsync(f.root.pid, request);
+  const failed = await publishHostSpawn(f.client, f.root.pid, request);
   await f.owner.admitted(failed);
   const failedTransport = f.owner.transport(failed);
   await until(() => held.rolledBack.length === 1, "the failed child's rollback");
@@ -661,7 +666,7 @@ test("a throwing onAdmitted hook still retires and confirms the reserved child",
   expect(record?.result?.kind).toBe("start-failed");
   expect(record?.retirement?.kind).toBe("complete");
   // An unrelated child afterwards still admits and launches normally.
-  const other = await f.client.spawnAsync(f.root.pid, request);
+  const other = await publishHostSpawn(f.client, f.root.pid, request);
   await f.owner.admitted(other);
   await until(() => f.launched.some((context) => context.pid === other), "the later launch");
 });

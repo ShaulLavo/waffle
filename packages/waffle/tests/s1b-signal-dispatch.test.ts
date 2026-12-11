@@ -27,6 +27,7 @@ import {
   RestartClass,
   RestartError,
   runInterruptibleImport,
+  SIGSET_BYTES,
 } from "../core/control/signal-restart.js";
 import { DescriptorTable, OpenDescription, type Stream } from "../core/descriptors.js";
 import { Wasi } from "../core/wasi.js";
@@ -67,7 +68,6 @@ import { TestVfs } from "./vfs-test-fs.js";
 const CHLD_FLAG_NOCLDSTOP = 0x100;
 const CHLD_FLAG_NOCLDWAIT = 0x200;
 const SIGMASK_NO_DISPATCH = 0x100;
-const SIGSET_BYTES = 8;
 const RAW_SIGINFO_BYTES = 24;
 const WAIT_JOB_CLEANUP = 2;
 
@@ -97,7 +97,6 @@ function makeSignalView(signals: SignalTransport): SignalView {
 function makeBaseService(overrides?: Partial<ProcessService>): ProcessService {
   return {
     cwd: () => "/",
-    spawn: () => -ENOSYS,
     wait: () => null,
     waitid: () => null,
     childExited: () => false,
@@ -479,7 +478,6 @@ describe("S1b ProcessABI signal imports (claim_signal, sigsuspend, SIGCHLD flags
     });
     const service = {
       cwd: () => "/",
-      spawn: () => -ENOSYS,
       wait: () => null,
       waitid: () => null,
       childExited: () => false,
@@ -539,7 +537,6 @@ describe("S1b ProcessABI signal imports (claim_signal, sigsuspend, SIGCHLD flags
       processIdentity: { pid: 3, parentPid: 1 },
       service: {
         cwd: () => "/",
-        spawn: () => -ENOSYS,
         wait: () => null,
         waitid: () => null,
         childExited: () => false,
@@ -673,7 +670,6 @@ describe("S1b ProcessABI signal imports (claim_signal, sigsuspend, SIGCHLD flags
       service: {
         wake: sharedWake,
         cwd: () => "/",
-        spawn: () => -ENOSYS,
         wait: () => null,
         waitid: () => null,
         childExited: () => false,
@@ -1272,6 +1268,17 @@ describe("S1b real Worker delivery proofs (Delivery Points #1–#4 & raw no-disp
     new Uint8Array(memory.buffer, 512, innerReq.length).set(innerReq);
 
     let mode: "outer-fail-inner-ok" | "outer-ok-inner-fail" = "outer-fail-inner-ok";
+    const spawnOutcome = (executable: string): number => {
+      if (executable === "/bin/outer") {
+        requestSignal(transport, Signal.SIGUSR1, true);
+        if (mode === "outer-fail-inner-ok") {
+          throw new ProcessError(ProcessErrno.PERM, "outer-missing");
+        }
+        return 55;
+      }
+      if (mode === "outer-fail-inner-ok") return 88;
+      throw new ProcessError(ProcessErrno.ACCES, "inner-denied");
+    };
     const abi = new ProcessABI({
       pid: 1,
       processIdentity: { pid: 1, parentPid: 0 },
@@ -1279,18 +1286,13 @@ describe("S1b real Worker delivery proofs (Delivery Points #1–#4 & raw no-disp
       descriptors: new DescriptorTable(),
       fs: new TestVfs(),
       service: makeBaseService({
-        spawn: (_pid, req) => {
-          if (req.executable === "/bin/outer") {
-            requestSignal(transport, Signal.SIGUSR1, true);
-            if (mode === "outer-fail-inner-ok") {
-              throw new ProcessError(ProcessErrno.PERM, "outer-missing");
-            }
-            return 55;
-          }
-          if (mode === "outer-fail-inner-ok") return 88;
-          throw new ProcessError(ProcessErrno.ACCES, "inner-denied");
+        // The owner answers at publish: the ticket is settled, or publishing fails.
+        requestSpawn: (_pid, req) => {
+          const pid = spawnOutcome(req.executable);
+          return { poll: () => pid, cancel: () => false };
         },
       }),
+      wake: new Int32Array(new SharedArrayBuffer(4)),
       signals: transport,
       signalView: view,
       signalDispatcher: dispatcher,

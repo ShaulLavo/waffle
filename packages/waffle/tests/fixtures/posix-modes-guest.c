@@ -970,6 +970,30 @@ static void cwd_case(const char *dir) {
 }
 #endif
 
+// The glibc and musl dev_t layout, decoded here because wasi-libc installs no <sys/sysmacros.h>.
+static unsigned device_major(dev_t d) {
+  return (unsigned)(((d >> 32) & 0xfffff000u) | ((d >> 8) & 0xfffu));
+}
+static unsigned device_minor(dev_t d) {
+  return (unsigned)(((d >> 12) & 0xffffff00u) | (d & 0xffu));
+}
+
+// Each character device's number, as Linux's devices.txt assigns it. GNU cmp and diff treat two
+// character devices with equal st_rdev as one file, so every device needs its own number.
+static void device_numbers_case(void) {
+  static const char *const names[] = {"null", "zero", "full", "random", "urandom", "tty", "ptmx"};
+  for (size_t i = 0; i < sizeof names / sizeof *names; i++) {
+    char path[32];
+    snprintf(path, sizeof path, "/dev/%s", names[i]);
+    struct stat st;
+    if (stat(path, &st) != 0) {
+      printf("dev-%s %s\n", names[i], error_name(errno));
+      continue;
+    }
+    printf("dev-%s %u:%u\n", names[i], device_major(st.st_rdev), device_minor(st.st_rdev));
+  }
+}
+
 int main(int argc, char **argv) {
   if (argc < 3) {
     fprintf(stderr, "usage: posix-modes CASE DIR [LABEL]\n");
@@ -990,6 +1014,7 @@ int main(int argc, char **argv) {
   else if (strcmp(mode, "create-slash") == 0) create_slash_case(dir);
   else if (strcmp(mode, "open-slash") == 0) open_slash_case(dir);
   else if (strcmp(mode, "open-devname") == 0) open_devname_case(dir);
+  else if (strcmp(mode, "device-numbers") == 0) device_numbers_case();
   else if (strcmp(mode, "plain") == 0) plain_case(dir);
 #ifndef POSIX_MODES_PLAIN
   else if (strcmp(mode, "cwd") == 0) cwd_case(dir);

@@ -182,6 +182,8 @@ try {
     url("proc/worker-client.ts")
   );
   const { DescriptorTable } = await import(url("core/descriptors.ts"));
+  const { SignalClaim } = await import(url("proc/signals.ts"));
+  const { publishHostSpawn } = await import(url("proc/owner/host-spawn.ts"));
   const rootTransport = createWorkerProcessTransport({
     pid: active.identities.pid(),
     job: active.identities.job(),
@@ -196,6 +198,7 @@ try {
   const service = await active.processes();
   await service.adoptRuntimeRoot(rootTransport, { memory: [] });
   const client = new WorkerProcessClient({
+    signalClaim: SignalClaim.MAIN,
     transport: rootTransport,
     descriptors,
     codec: { export: unused, import: unused, discard: unused },
@@ -206,7 +209,7 @@ try {
   const parent = rootTransport.pid;
   for (const purpose of ["guest", "group"]) {
     phase = purpose;
-    const pid = await client.spawnAsync(parent, {
+    const pid = await publishHostSpawn(client, parent, {
       executable: purpose === "group" ? "/group" : "/guest",
       argv: [purpose],
       env: {},

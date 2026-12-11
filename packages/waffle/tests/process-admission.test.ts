@@ -10,7 +10,7 @@ import type { ProcessAdmissionEvent } from "../proc/admission.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { PipeErrno } from "../proc/pipes.js";
 import { ExecutableRegistry } from "../proc/registry.js";
-import { requestSignal } from "../proc/signals.js";
+import { requestSignal, SignalClaim } from "../proc/signals.js";
 import { claimOutcome, readOutcome } from "../proc/outcome.js";
 import { ProcessTable } from "../proc/table.js";
 import {
@@ -24,6 +24,7 @@ import {
 } from "../proc/worker-client.js";
 import { WorkerPipeHost } from "../proc/worker-pipes.js";
 import { inProcessOwner, payloadPipeReleased, spawnableFilesystem } from "./owner-page-helpers.js";
+import { publishHostSpawn } from "../proc/owner/host-spawn.js";
 
 const cleanups: (() => void | Promise<void>)[] = [];
 afterEach(async () => {
@@ -125,6 +126,7 @@ async function fixture(
     reader.close();
   });
   const client = new WorkerProcessClient({
+    signalClaim: SignalClaim.MAIN,
     transport: root,
     descriptors,
     codec: host.codec(),
@@ -139,7 +141,7 @@ async function fixture(
    */
   async function spawn(hold = false) {
     if (hold) owner.hold();
-    const pid = await client.spawnAsync(client.pid, {
+    const pid = await publishHostSpawn(client, client.pid, {
       executable: "fixture",
       argv: ["private argument"],
       env: { SECRET: "private environment" },

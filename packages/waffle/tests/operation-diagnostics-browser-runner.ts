@@ -165,7 +165,9 @@ async function run(
         return new Response(pipeReader, {
           headers: { ...headers, "Content-Type": "application/wasm" },
         });
-      const name = path === "/browser/preview1-worker.ts" ? preview1Asset : basename(path);
+      // The page uses the runtime's default Preview 1 entry (browser/worker/source.ts), whose
+      // `new URL("../preview1-worker.ts", import.meta.url)` the split bundle leaves as written.
+      const name = path === "/preview1-worker.ts" ? preview1Asset : basename(path);
       const output = outputs.get(name);
       if (!output) return new Response("missing", { status: 404, headers });
       requested.add(name);

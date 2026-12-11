@@ -5,6 +5,7 @@ import {
   WorkerProcessClient,
   type WorkerProcessMessage,
 } from "../../proc/worker-client.js";
+import { SignalClaim } from "../../proc/signals.js";
 
 type RuntimeProcesses = Awaited<ReturnType<ReturnType<typeof createRuntime>["processes"]>>;
 
@@ -27,6 +28,7 @@ export function pageRootClient(runtime: ReturnType<typeof createRuntime>) {
   };
   const connect = (service: RuntimeProcesses) =>
     new WorkerProcessClient({
+      signalClaim: SignalClaim.MAIN,
       transport: root,
       descriptors,
       codec: { export: unused, import: unused, discard: unused },

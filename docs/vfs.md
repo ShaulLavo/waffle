@@ -31,6 +31,10 @@ Every runtime also mounts tmpfs at `/run`, procfs at `/proc` and devfs at `/dev`
 in one runtime, including a memory root, share a 512 MiB budget. A write past it fails with
 `ENOSPC`.
 
+Every devfs device, such as `/dev/null`, `/dev/zero`, `/dev/urandom` and the terminals, is a
+character device, as on Linux: `stat`, `fstat` and the directory entry report Preview 1 filetype 2
+(`CHARACTER_DEVICE`), which libc reports as `S_IFCHR` and `DT_CHR`.
+
 With `createMountPoint: true`, disk mounts check the path and workspace before creating missing
 directories. Once created, those directories remain if opening or attaching the disk fails, as
 they would after `mkdir -p` followed by a failed mount.
@@ -189,11 +193,14 @@ and window size behave as in the lane that opened it, and `fstat` of one opened 
 names that device. A blocked read ends when the process does. A thread other than the main one
 takes no catchable signal: its blocked read keeps waiting through one, which stays pending for the
 main thread, and only a fatal signal, a stop or a continue reaches its wait. A handled continue
-wakes it to wait again rather than failing it with `EINTR`. The process's last slot of the endpoint decides when the hold goes. The lane that closes
-that slot releases it when it installed it; otherwise, or when that lane goes before reading its
-close reply, the kernel tells the page, which hands the release to the owner. The epoch's end
-releases every hold it kept, so a release that arrives after it does nothing. An exec moves the
-holds of the endpoints it carries to its successor. Exec and spawn refuse a relayed synthetic file or terminal with `ENOTSUP`.
+wakes it to wait again rather than failing it with `EINTR`. In a background job it counts SIGTTIN
+and SIGTTOU as blocked, as a Linux thread that blocks them does: its read of the controlling
+terminal fails with `EIO` and its write goes through. The process's last slot of the endpoint
+decides when the hold goes. The lane that closes that slot releases it when it installed it;
+otherwise, or when that lane goes before reading its close reply, the kernel tells the page,
+which hands the release to the owner. The epoch's end releases every hold it kept, so a release
+that arrives after it does nothing. An exec moves the holds of the endpoints it carries to its
+successor. Exec and spawn refuse a relayed synthetic file or terminal with `ENOTSUP`.
 
 If the kernel cannot release a reference it holds, because the page no longer serves the pipe or
 the relay failed to load, the page reports it as a runtime error. A lost filesystem kernel ends

@@ -63,6 +63,46 @@ export function fileTimeNow(): FileTime {
 /** The `kind` of each devfs character device the unified TTY open boundary routes. */
 export const TtyDeviceKind = objectFreeze({ PTMX: "ptmx", TTY: "tty", PTS: "pts" });
 
+/** Linux's character device majors (Documentation/admin-guide/devices.txt). */
+const DeviceMajor = {
+  /** Memory devices: null, zero, full, random, urandom. */
+  MEM: 1,
+  /** Alternate TTY devices: tty, console, ptmx. */
+  TTY_ALT: 5,
+  /** Unix98 PTY slaves, `/dev/pts/N`. */
+  PTS: 136,
+} as const;
+
+/** A device number in musl's `dev_t` layout, which libc's `major()` and `minor()` decode. */
+function makedev(major: number, minor: number): bigint {
+  const high = BigInt(major);
+  const low = BigInt(minor);
+  return (
+    ((high & 0xfffff000n) << 32n) |
+    ((high & 0xfffn) << 8n) |
+    ((low & 0xffffff00n) << 12n) |
+    (low & 0xffn)
+  );
+}
+
+/** The number each Waffle character device reports in `st_rdev`, as Linux numbers it. */
+export const DeviceNumber = objectFreeze({
+  NULL: makedev(DeviceMajor.MEM, 3),
+  ZERO: makedev(DeviceMajor.MEM, 5),
+  FULL: makedev(DeviceMajor.MEM, 7),
+  RANDOM: makedev(DeviceMajor.MEM, 8),
+  URANDOM: makedev(DeviceMajor.MEM, 9),
+  TTY: makedev(DeviceMajor.TTY_ALT, 0),
+  /** A terminal with no pseudo-terminal behind it, such as the page's own stdio. */
+  CONSOLE: makedev(DeviceMajor.TTY_ALT, 1),
+  PTMX: makedev(DeviceMajor.TTY_ALT, 2),
+});
+
+/** `/dev/pts/N`'s device number. */
+export function ptsDeviceNumber(index: number): bigint {
+  return makedev(DeviceMajor.PTS, index);
+}
+
 /** Checked devfs character-device identity routed through the unified TTY open boundary. */
 export type TtyDeviceIdentity =
   | { readonly kind: typeof TtyDeviceKind.PTMX }
@@ -91,12 +131,28 @@ export interface FileStat {
   readonly procSelf?: true;
   /** Checked devfs TTY device identity (`ptmx`, `tty`, or generation-bound `pts`). */
   readonly ttyDevice?: TtyDeviceIdentity;
+  /**
+   * A character device's number in musl's `dev_t` layout (`st_rdev`); absent for anything else.
+   * Its presence is what makes the stat a character device, such as devfs's `null`, `zero` and
+   * `urandom` or a TTY: the `kind` stays `"file"`, since a device is read and written as one.
+   */
+  readonly rdev?: bigint;
 }
 export interface RetainIntent {
+  /**
+   * The access the new open description asks for. `Wasi` does not check it: the filesystem's open
+   * must refuse an access the caller lacks itself, with `EROFS` on a read-only mount and `EACCES`
+   * when the inode's mode refuses it, as Linux's `may_open` does.
+   */
   readonly access?: "read" | "write" | "readwrite";
   readonly append?: boolean;
   readonly sync?: boolean;
   readonly nonblock?: boolean;
+  /**
+   * `O_TRUNC`: the open empties the inode if it is a regular file, after checking write permission
+   * as Linux does, and leaves any other kind, such as a device or FIFO, untouched.
+   */
+  readonly truncate?: boolean;
   /** WASI `path_open` rights; a kernel-backed filesystem authorizes them against the authority
    * directory's grant and sets them as the new descriptor's grant. */
   readonly grant?: WasiGrantRequest;
@@ -114,7 +170,6 @@ export interface WasiGrantRequest {
  * `follow: false` refuses a symbolic link at the final component, as `O_NOFOLLOW` does.
  */
 export interface CreateIntent extends RetainIntent {
-  readonly truncate?: boolean;
   readonly follow?: boolean;
 }
 export interface DirectoryEntry {
@@ -199,10 +254,19 @@ export interface FileSystem {
   preopen(path: string, fd?: number): FileHandle;
   /** True iff `handle` opens the active filesystem root (`/`), without opening a new kernel fd. */
   isRootDirectory?(handle: FileHandle): boolean;
-  /** One retain/release pair per open description; duplicates share that lifetime. Returns the
-   * handle the new reference owns: `handle`, or a new one when the open needs its own description. */
+  /**
+   * One retain/release pair per open description; duplicates share that lifetime. Returns the
+   * handle the new reference owns: `handle`, or a new one when the open needs its own description.
+   * With an `intent`, this is an open: throw a `FilesystemError` for an access the caller lacks
+   * (`EROFS` on a read-only mount, `EACCES` from the inode's mode), because `Wasi` does not check
+   * it and `permissions` does not gate opens.
+   */
   retain(handle: FileHandle, intent?: RetainIntent): FileHandle;
-  /** Reopen an open file handle as a fresh independent OFD on the same inode (cursor at 0). */
+  /**
+   * Reopen an open file handle as a fresh independent OFD on the same inode (cursor at 0). It is a
+   * fresh open of the inode: refuse an access the caller lacks as `retain` does, whatever access
+   * the source description has.
+   */
   reopen?(handle: FileHandle, intent?: RetainIntent): FileHandle;
   release(handle: FileHandle): void;
   /** `rooted` resolves in the guest's root namespace, as Linux does: an absolute link target

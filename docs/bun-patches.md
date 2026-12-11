@@ -43,6 +43,7 @@ Licensing model: the Waffle runtime is MIT. Program packages carry their own lic
 | `ShaulLavo/wasi-libc` (`waffle` branch, `waffle-v0.4.8`: empty pathnames; pinned by `packages/waffle/scripts/wasi-libc.json`) | Adaptation | Adapts wasi-libc `libc-bottom-half/sources/{chdir.c,preopens.c}` at revision `2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13` (wasi-sdk 34.0) so an empty pathname fails `ENOENT`. See [Empty pathnames in shared libc](#empty-pathnames-in-shared-libc). |
 | `ShaulLavo/wasi-libc` (`waffle` branch, `waffle-v0.4.10`: `truncate` by path; pinned by `packages/waffle/scripts/wasi-libc.json`) | Adaptation | Adapts wasi-libc `libc-bottom-half/sources/{posix.c,truncate.c}` at revision `2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13` (wasi-sdk 34.0) and extends original Waffle `crt/waffle-command-cwd.c` and `headers/private/wasi/waffle_posix.h`. `truncate` sets the size over `runtime_fs.path_truncate` without opening the file. See [Truncate and write intent in shared libc](#truncate-and-write-intent-in-shared-libc). |
 | `ShaulLavo/wasi-libc` (`waffle` branch, `waffle-v0.4.10`: open write intent; pinned by `packages/waffle/scripts/wasi-libc.json`) | Adaptation | Adapts cloudlibc `libc-bottom-half/cloudlibc/src/libc/fcntl/openat.c` at revision `2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13` (wasi-sdk 34.0) and extends original Waffle `headers/private/wasi/waffle_posix.h`. An open for writing tells the host through `runtime_fs.path_open_mode`, which refuses a directory with `EISDIR`. See [Truncate and write intent in shared libc](#truncate-and-write-intent-in-shared-libc). |
+| `ShaulLavo/wasi-libc` (`waffle` branch, `waffle-v0.4.11`: device numbers and pipe poll; pinned by `packages/waffle/scripts/wasi-libc.json`) | Adaptation | Adapts cloudlibc `libc-bottom-half/cloudlibc/src/libc/sys/stat/stat_impl.h` and wasi-libc `libc-bottom-half/sources/ppoll.c` at revision `2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13` (wasi-sdk 34.0) and extends original Waffle `crt/waffle-command-cwd.c` and `headers/private/wasi/waffle_posix.h`. `stat` reports a character device's `st_rdev` from the 96-byte extended filestat, and `poll` reports a drained pipe with no writer as `POLLHUP` alone. See [Device numbers and pipe poll in shared libc](#device-numbers-and-pipe-poll-in-shared-libc). |
 | `tools/wasi-command-startup-inventory.ts`                                                                                                                | Original adapter      | Waffle build-route and linked-admission inventory and source/binary verifier for shared Preview 1 command-cwd startup. No upstream code copied. See [WASI Preview 1 command cwd startup](#wasi-preview-1-command-cwd-startup).                                                                                                                                                                                                                                                                                                                                                    |
 | `network/src/{lib,queue,native}.rs`, `network/tests/`                                                                                                    | Adaptation            | bun-wasm PR116 `crates/bunwasm-host/src/net/{tcp,mod}.rs` at `4a734933901f5ff4c403925d1589afc2a4ce2e71`; retain dual-stack bind, fallback, byte queue, graceful output drain, FIN completion and input discard; replace native threads with bounded progress turns and interruptible Unix wait-many.                                                                                                                                                                                                                                                                              |
 | `network/src/{abi,module,virtual_net}.rs`, `browser/net/module.ts`                                                                                       | Original adapter      | Waffle binary ABI, virtual-only namespace, explicit loader and per-runtime module ownership. No Bun API facade copied.                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
@@ -204,7 +205,7 @@ See [network.md](network.md) for the consumer launcher contract and browser test
 `browser/net/lookup/name-lookup.ts` gives `RuntimeNetwork.lookup` and `NetHost.lookupStart` the result a
 guest's `getaddrinfo` gets: the same addresses, scope IDs, order and error for the same name,
 flags, egress record and `/etc/hosts` bytes. It ports musl 1.2.6 as the pinned wasi-libc builds it
-(upstream `2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13`, fork tag `waffle-v0.4.10`):
+(upstream `2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13`, fork tag `waffle-v0.4.11`):
 
 - `src/network/lookup_name.c`: the backend order (literal, `/etc/hosts`, DNS); `name_from_hosts`
   with its `fgets` into a 512-byte line, the `#` cut, the `strstr` match that needs whitespace on
@@ -1008,7 +1009,7 @@ Original Waffle files:
 
 Adapted upstream files:
 
-- `libc-bottom-half/cloudlibc/src/libc/sys/stat/stat_impl.h`: adds `to_public_stat_ext`, which fills `st_mode` permission bits, `st_uid`/`st_gid`, and (when `__WAFFLE_FILESTAT_EXT_BLOCKS` is set) `st_blocks` and `st_blksize = 4096` from Waffle's 88-byte extended filestat. From tag `waffle-v0.4.9` (fork pull request 15) it reports `S_IFIFO` when `__WAFFLE_FILESTAT_EXT_FIFO` is set, because Preview 1 has no FIFO filetype; `headers/private/wasi/waffle_posix.h` defines the flag. The upstream conversion is unchanged.
+- `libc-bottom-half/cloudlibc/src/libc/sys/stat/stat_impl.h`: adds `to_public_stat_ext`, which fills `st_mode` permission bits, `st_uid`/`st_gid`, and (when `__WAFFLE_FILESTAT_EXT_BLOCKS` is set) `st_blocks` and `st_blksize = 4096` from Waffle's 96-byte extended filestat, and `st_rdev` when `__WAFFLE_FILESTAT_EXT_RDEV` is set. From tag `waffle-v0.4.9` (fork pull request 15) it reports `S_IFIFO` when `__WAFFLE_FILESTAT_EXT_FIFO` is set, because Preview 1 has no FIFO filetype; `headers/private/wasi/waffle_posix.h` defines the flag. The upstream conversion is unchanged.
 - `libc-bottom-half/cloudlibc/src/libc/sys/stat/{fstat.c,fstatat.c}`: call the extended-filestat hook first and fall back to Preview 1's `fd_filestat_get` and `path_filestat_get` when it is absent or returns `ENOSYS`.
 - `libc-bottom-half/cloudlibc/src/libc/unistd/faccessat.c`: keeps upstream `amode`/`flag` validation (`AT_EACCESS` accepted, unknown flags `EINVAL`), calls `__waffle_path_access_hook` on Preview 1 when present, and falls back to Preview 1 only when the hook is absent or returns `ENOSYS`.
 - `libc-bottom-half/cloudlibc/src/libc/fcntl/openat.c` and `libc-bottom-half/cloudlibc/src/libc/sys/stat/mkdirat.c`: add `__waffle_nocwd_openat_mode` and `__waffle_nocwd_mkdirat_mode`, which send the mode through the creation hooks. From tag `waffle-v0.4.10` (fork pull request 17) the open hook's answer is final, `ENOSYS` included, and libc calls Preview 1's `path_open` only when the hook is not linked or the open needs nothing from it. `mkdirat` still falls back to Preview 1's `path_create_directory` on `ENOSYS`.
@@ -1027,7 +1028,7 @@ Original Waffle code:
 - `libc-bottom-half/sources/waffle_modes.c`: `umask` through the umask hook; without it, `umask` returns `022` and changes nothing.
 - `libc-bottom-half/sources/waffle_chmod.c`: `fchmod` and the cwd-free `fchmodat` through the set-mode hooks; without them they fail with `ENOSYS`.
 - `libc-bottom-half/sources/waffle_identity.c`: `getuid` and friends, `getpwuid`, `getpwnam`, their `_r` variants and `getpwent` for the single virtual principal (uid and gid 1000, name `user`, home from `HOME`). The `_r` variants copy every string into the caller's buffer and return `ERANGE` when it is too small.
-- Additions to `crt/waffle-command-cwd.c`: the strong hook definitions over the `runtime_fs` [libc profile imports](host-abi.md#libc-profile-imports), including length-checked 88-byte `fd_filestat_ext`/`path_filestat_ext` and `path_access`.
+- Additions to `crt/waffle-command-cwd.c`: the strong hook definitions over the `runtime_fs` [libc profile imports](host-abi.md#libc-profile-imports), including length-checked 96-byte `fd_filestat_ext`/`path_filestat_ext` and `path_access`.
 
 `packages/waffle/tests/fixtures/posix-modes-guest.c`, its expected output and runners are original test code.
 
@@ -1235,6 +1236,21 @@ Original Waffle code:
 - `libc-bottom-half/crt/waffle-command-cwd.c` and `headers/private/wasi/waffle_posix.h`: the truncate hook over `runtime_fs.path_truncate`, the `__WAFFLE_OFLAGS_WRITE` bit, and the rule that the open and truncate hooks' answers are final.
 
 The host side is original Waffle code: `Wasi.truncatePath` in `packages/waffle/core/wasi.ts`, the write-intent refusal in `packages/waffle/core/wasi/paths.ts`, and `stockRuntimeFs` in `tools/program-wasi-command.ts`, which serves both through Node's Preview 1. The `fifo` and `open-slash` cases of `packages/waffle/tests/fixtures/posix-modes-guest.c` compare them with Linux.
+
+## Device numbers and pipe poll in shared libc
+
+`ShaulLavo/wasi-libc` tag `waffle-v0.4.11` (`waffle` branch, fork pull request 18, pinned by `packages/waffle/scripts/wasi-libc.json`) against [`WebAssembly/wasi-libc`](https://github.com/WebAssembly/wasi-libc/tree/2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13) at revision `2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13` (Apache-2.0 with LLVM Exception / MIT; cloudlibc BSD-2-Clause; musl MIT).
+
+Adapted upstream files:
+
+- `libc-bottom-half/cloudlibc/src/libc/sys/stat/stat_impl.h`: `to_public_stat_ext` copies the record's `rdev` into `st_rdev` when `__WAFFLE_FILESTAT_EXT_RDEV` (16) is set, and leaves it 0 otherwise. GNU diffutils compares `st_rdev` to tell two character devices apart, so `cmp` no longer takes a terminal for `/dev/null`.
+- `libc-bottom-half/sources/ppoll.c`: a read event with `HANGUP` and `nbytes` 0 on a descriptor whose Preview 1 filetype is unknown, which is how Waffle reports a pipe, sets `POLLHUP` without `POLLRDNORM`, as Linux's `pipe_poll` does. Other descriptors keep upstream's `POLLRDNORM | POLLHUP`.
+
+Original Waffle code:
+
+- `libc-bottom-half/headers/private/wasi/waffle_posix.h` and `libc-bottom-half/crt/waffle-command-cwd.c`: the 96-byte record with `rdev` at offset 88 and the `__WAFFLE_FILESTAT_EXT_RDEV` flag.
+
+The host side is original Waffle code: the device numbers in `packages/waffle/core/filesystem.ts`, which devfs, the pseudoterminal endpoints and terminal stdio report, and the encoder in `packages/waffle/core/wasi/libc-profile.ts`. The `device-numbers` case of `packages/waffle/tests/fixtures/posix-modes-guest.c` and the pipe poll case of `packages/waffle/tests/fixtures/libc-process.c` compare them with Linux.
 
 ## Native Git line endings and work-tree cleanup
 
