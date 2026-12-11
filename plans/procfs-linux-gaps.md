@@ -33,16 +33,6 @@ but `exit_files` has released its descriptor table. Waffle's `readDirectory` cal
 `requireProcess`, which refuses every zombie entry except the pid directory and `status`. Fix:
 list a zombie's open `fd` directory as empty, and keep `ENOENT` after the reap, as Linux does.
 
-## Memory counters are zeros
-
-`stat`'s `vsize` and `rss` and all seven `statm` fields are 0, so `ps` and `top` show no memory
-for any process. A guest's linear memory lives in its process Worker and the page's reservation
-ledger, which the filesystem kernel never sees. gVisor reports 0 for counters its sentry cannot
-know, in the same way (`pkg/sentry/fsimpl/proc/task_files.go`). Fix: the owner writes a process's
-memory size, in pages, into a word of its directory row whenever the memory grows, and `stat` and
-`statm` read it as `size` and `resident`. A growth is rare and already crosses the owner, so the
-write adds no hot-path work.
-
 ## Writing `comm` fails `EROFS`
 
 Linux's `comm_write` (`base.c`) renames a task only when the writer is in its thread group

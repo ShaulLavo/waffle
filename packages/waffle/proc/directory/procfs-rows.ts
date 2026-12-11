@@ -8,6 +8,7 @@ import {
   ProcessKindWord,
   ProcessRow,
   PROCESS_CONTEXT,
+  PROCESS_MEMORY_PAGES,
   PROCESS_ID,
   PROCESS_KIND,
   PROCESS_PARENT,
@@ -40,6 +41,7 @@ export interface ProcRow {
   readonly state: ProcState
   /** The filesystem context key of the image the row runs; `NO_CONTEXT` when it names none. */
   readonly context: number
+  readonly memoryPages: number
   /** Every word the capture read, compared whole by `procRowCurrent`. */
   readonly words: readonly bigint[]
 }
@@ -52,6 +54,7 @@ const CAPTURED_WORDS = [
   PROCESS_SID,
   PROCESS_RUN_STATE,
   PROCESS_CONTEXT,
+  PROCESS_MEMORY_PAGES,
 ] as const
 
 function rowWords(table: SlotTable, slot: number): bigint[] {
@@ -81,19 +84,15 @@ function stateOf(outcome: bigint, runState: number): ProcState {
 }
 
 function decode(slot: number, pid: number, words: readonly bigint[]): ProcRow | undefined {
-  const [token, outcome, parent, pgid, sid, runState, context] = words as [
-    bigint,
-    bigint,
-    bigint,
-    bigint,
-    bigint,
-    bigint,
-    bigint,
-  ]
-  if (token !== phaseToken(pid, RowPhase.LIVE)) return undefined
-  const fields = [parent, pgid, sid, runState, context].map((word) => tagged(word, pid))
-  if (fields.some((value) => value === undefined)) return undefined
-  const [ppid, group, session, run, key] = fields as number[]
+  const [token, outcome] = words
+  if (token !== phaseToken(pid, RowPhase.LIVE) || outcome === undefined) return undefined
+  const fields: number[] = []
+  for (let i = 2; i < words.length; i++) {
+    const value = tagged(words[i]!, pid)
+    if (value === undefined) return undefined
+    fields.push(value)
+  }
+  const [ppid, group, session, run, key, pages] = fields
   return {
     slot,
     pid,
@@ -102,6 +101,7 @@ function decode(slot: number, pid: number, words: readonly bigint[]): ProcRow | 
     sid: session!,
     state: stateOf(outcome, run!),
     context: key!,
+    memoryPages: pages!,
     words,
   }
 }

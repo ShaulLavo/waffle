@@ -132,7 +132,9 @@ export const PROCESS_RUN_STATE = PROCESS_ID + 13
 export const PROCESS_CONTEXT = PROCESS_ID + 14
 /** The `PROCESS_CONTEXT` value of a row that names no filesystem context. */
 export const NO_CONTEXT = 0
-export const PROCESS_WORDS = PROCESS_ID + 15
+/** Current linear memory in Wasm pages. Reset to zero before publishing an exec successor. */
+export const PROCESS_MEMORY_PAGES = PROCESS_ID + 15
+export const PROCESS_WORDS = PROCESS_MEMORY_PAGES + 1
 
 /** Values of `PROCESS_RUN_STATE`. An exited process's state comes from its outcome instead. */
 export const RunState = objectFreeze({

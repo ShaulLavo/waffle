@@ -300,8 +300,14 @@ Linux's does once the image is gone.
 between parentheses unescaped, so a reader splits the line after the last `)`, as procps does.
 Its start time counts clock ticks (100 a second) since the filesystem kernel started, which
 `/proc` treats as boot. The kernel stamps it from its own clock when a process starts, by spawn
-or fork, and an `exec` keeps it. Nothing measures CPU times, page faults or memory sizes yet, so
-`stat` reports those fields as 0 and `statm` reports seven zeros. Each process counts as one
+or fork, and an `exec` keeps it. The Preview 1 worker samples linear memory at startup
+and at host calls. `stat` gives its size in bytes as `vsize`. Waffle uses this size in 64 KiB pages
+as an estimate of `rss`, since browsers do not report physical residency. `statm` reports the same
+page count for size and resident. Its other five fields are zero, as in
+[gVisor](https://github.com/google/gvisor/blob/c872f43d235bd46711bfe60a11b57f7ba148cf51/pkg/sentry/fsimpl/proc/task_files.go#L930-L937).
+An image with no memory sample and a zombie report zero pages.
+
+`stat` reports CPU times and page faults as 0. Each process counts as one
 thread. A process's controlling terminal and its foreground group live in the process layer's
 TTY controller, which `/proc` cannot read yet: `stat` reports `tty_nr` 0 and `tpgid` -1, so
 `ps -t` and `pgrep -t` find nothing. `comm` has Linux's mode 0644,

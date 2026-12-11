@@ -127,6 +127,7 @@ export class ProcfsSource implements ProcfsHooks {
       pgid: row.pgid,
       sid: row.sid,
       state: row.state,
+      memoryPages: zombie ? 0 : row.memoryPages,
       zombie,
       uid: identity?.uid ?? 0,
       gid: identity?.gid ?? 0,

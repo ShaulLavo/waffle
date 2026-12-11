@@ -319,6 +319,7 @@ function assertCompleted(result: OwnedResult): void {
 // C fixtures built natively and as Waffle commands; both must print fixtures/<name>.expected.
 const nativeComparedFixtures = [
   "libc-posix-wiring",
+  "libc-proc",
   "libc-pipe-fstat",
   "libc-descriptor-io",
   "libc-socket-poll",

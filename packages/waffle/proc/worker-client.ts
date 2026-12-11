@@ -58,6 +58,7 @@ import {
   encodeOwnerRequest,
   encodeOwnerSetpgid,
   encodeOwnerSetsid,
+  encodeOwnerMemoryPages,
   encodeOwnerSignalDisposition,
   encodeOwnerSignalMask,
 } from "./owner/request-codec.js"
@@ -289,6 +290,9 @@ export class WorkerProcessClient {
         this.completion.pid,
       )
     })
+  }
+  reportMemoryPages(pages: number): void {
+    this.runOwnerBlocking(encodeOwnerMemoryPages(pages), "memory observation refused")
   }
   cwd(pid: number): string {
     this.admit()

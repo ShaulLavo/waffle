@@ -632,6 +632,7 @@ export function serveExecCommit(
   }
   clearParentStartReceipts(root, state.pid)
   controlStore(state.execCommitted, 0, 1)
+  controlStore(state.memoryPages, 0, 0)
   // From here `/proc` shows the successor: its context replaces the predecessor's.
   controlStore(state.context, 0, contextKey)
   if (state.signals.jobStopAck) controlStore(state.signals.jobStopAck, 0, 0)
