@@ -446,9 +446,9 @@ jobs:
               - "packages/waffle/**"
               - "packages/grep/**"
               - "packages/ripgrep/**"
-            # The base family integration and the packed family acceptance need every base family,
-            # so they run when any of their inputs, the base package or the steps' own import
-            # closure changes. ci-paths.test.ts locks the closure.
+            # The base family integration and the packed and Chromium family acceptance need every
+            # base family, so they run when any of their inputs, the base package or the steps' own
+            # import closure changes. ci-paths.test.ts locks the closure.
             family_acceptance:
               - *coreutils
               - *sed
@@ -457,6 +457,8 @@ jobs:
               - "packages/base/**"
               - "tools/family-integration.ts"
               - "tools/family-integration.test.ts"
+              - "tools/family-browser*.ts"
+              - ".github/actions/playwright-browsers/**"
               - "tools/family-packed.ts"
               - "tools/family-packed-app.ts"
               - "tools/search-packed-programs.ts"
@@ -2533,7 +2535,7 @@ jobs:
           CLEAR_PACKAGE_ARCHIVE="$archive" bun run --cwd packages/coreutils test:clear:wasi
           COREUTILS_PACKAGE_ARCHIVE="$archive" bun run --cwd packages/coreutils test:cwd:wasi
       # family_acceptance also selects every base family, so all four are built or restored for
-      # this step and the packed acceptance after it.
+      # this step and the packed and Chromium acceptance after it.
       - name: Run base family integration
         if: needs.artifacts.outputs.family_acceptance == 'true'
         run: bun test tools/family-integration.test.ts
@@ -2544,6 +2546,33 @@ jobs:
         run: |
           bun run programs:pack
           bun run programs:packed
+      # Family acceptance in Chromium needs every base family built above. It runs after the
+      # package tests, as the site smoke check does: the shared browser cache also restores WebKit
+      # and Firefox without their system packages.
+      - name: Resolve the Playwright browser cache key for family acceptance
+        id: family-playwright-cache
+        if: needs.artifacts.outputs.family_acceptance == 'true'
+        run: |
+          browsers=$(bun --no-install -e 'const { createRequire } = require("node:module"); const { dirname, join } = require("node:path"); const local = createRequire(require.resolve("playwright/package.json")); console.log(join(dirname(local.resolve("playwright-core/package.json")), "browsers.json"))')
+          test -s "$browsers"
+          . /etc/os-release
+          echo "key=${RUNNER_OS:?}-${RUNNER_ARCH:?}-${ID:?}${VERSION_ID:?}-playwright-v1-$(sha256sum "$browsers" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+      - name: Restore Playwright browsers for family acceptance
+        if: steps.family-playwright-cache.outcome == 'success'
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ steps.family-playwright-cache.outputs.key }}
+      - name: Install Chromium for family acceptance
+        if: steps.family-playwright-cache.outcome == 'success'
+        uses: ./.github/actions/playwright-browsers
+        with:
+          browsers: chromium
+      - name: Run family acceptance in Chromium
+        if: steps.family-playwright-cache.outcome == 'success'
+        run: bun run programs:browser
+        env:
+          STORAGE_SCRATCH_ROOT: ${{ runner.temp }}
       - name: Populate and verify staged coreutils snapshot
         if: needs.artifacts.outputs.coreutils == 'true' && steps.coreutils-staged.outputs.cache-hit != 'true'
         env:

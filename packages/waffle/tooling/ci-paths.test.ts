@@ -1930,18 +1930,78 @@ test("leaf filters stay isolated from unrelated packages", () => {
     expect(selected("checksums", `packages/waffle/${path}`), path).toBe(true)
 })
 
+test("every browser runner step keeps its scratch under the runner's temp directory", () => {
+  // BrowserRunnerLifecycle puts its profiles and bundles under STORAGE_SCRATCH_ROOT; a hosted
+  // runner cannot create the local default.
+  const commands = ["bun run test:browser", "bun run programs:browser"]
+  const steps = Object.values(jobs).flatMap((job) => {
+    const jobSteps = record(job).steps
+    return Array.isArray(jobSteps) ? jobSteps.map(record) : []
+  })
+  const runners = steps.filter((step) =>
+    commands.some((command) => String(step.run ?? "").includes(command)),
+  )
+  expect(runners.length).toBeGreaterThanOrEqual(3)
+  for (const step of runners)
+    expect(record(step.env).STORAGE_SCRATCH_ROOT, String(step.name)).toBe("${{ runner.temp }}")
+})
+
+test("family acceptance runs in Chromium after the packed run, with the browser jobs' Chromium", () => {
+  // The family acceptance check below locks its gate and its files' selection.
+  const resolved = "steps.family-playwright-cache.outcome == 'success'"
+  const packIndex = programsSteps.findIndex((step) => step.name === "Pack and qualify coreutils")
+  const keyIndex = programsSteps.findIndex((step) => step.id === "family-playwright-cache")
+  const restoreIndex = programsSteps.findIndex(
+    (step) =>
+      step.uses === "actions/cache/restore@v4" &&
+      record(step.with).path === "~/.cache/ms-playwright",
+  )
+  const installIndex = programsSteps.findIndex(
+    (step) => step.uses === "./.github/actions/playwright-browsers",
+  )
+  const runIndex = programsSteps.findIndex((step) => step.run === "bun run programs:browser")
+
+  // The restored browser cache lands after every package test in the job, the packed run included.
+  const packedIndex = programsSteps.findIndex(
+    (step) => step.name === "Run the family acceptance against the packed tarballs",
+  )
+  expect(keyIndex).toBeGreaterThan(packIndex)
+  expect(keyIndex).toBeGreaterThan(packedIndex)
+  expect(packIndex).toBeGreaterThan(0)
+  expect(programsSteps[keyIndex]?.if).toBe("needs.artifacts.outputs.family_acceptance == 'true'")
+  expect(restoreIndex).toBeGreaterThan(keyIndex)
+  // The browser jobs' cache key, so the Chromium download is shared.
+  for (const steps of [browserParallelSteps, browserWebkitSteps])
+    expect(programsSteps[keyIndex]?.run).toBe(
+      steps.find((step) => step.id === "playwright-cache")?.run,
+    )
+  expect(record(programsSteps[restoreIndex]?.with).key).toBe(
+    "${{ steps.family-playwright-cache.outputs.key }}",
+  )
+  expect(installIndex).toBeGreaterThan(restoreIndex)
+  expect(record(programsSteps[installIndex]?.with).browsers).toBe("chromium")
+  expect(runIndex).toBeGreaterThan(installIndex)
+  for (const index of [restoreIndex, installIndex, runIndex])
+    expect(programsSteps[index]?.if, String(programsSteps[index]?.name)).toBe(resolved)
+  // One job runs it; the browser jobs do not build the program families.
+  for (const steps of [coreSteps, browserParallelSteps, browserWebkitSteps])
+    expect(steps.some((step) => String(step.run ?? "").includes("programs:browser"))).toBe(false)
+})
+
 const baseFamilies = ["coreutils", "findutils", "search", "sed"] as const
 /**
  * Entry points of the CI steps gated on family_acceptance. The filter must select each one's
- * static import closure and every workspace package it reaches. The packed driver bundles
- * family-packed-app.ts; its browser mode loads the release tooling with `import()`, and CI does
- * not run that mode.
+ * static import closure and every workspace package it reaches. The packed and Chromium drivers
+ * bundle their app entries. The packed driver's browser mode loads the release tooling with
+ * `import()`, and CI does not run that mode.
  */
 const familyAcceptanceEntries = [
   "tools/family-integration.test.ts",
   "tools/family-packed.ts",
   "tools/family-packed-app.ts",
   "tools/search-packed-programs.ts",
+  "tools/family-browser.ts",
+  "tools/family-browser-app.ts",
 ]
 
 test("the family acceptance steps run whenever any base family or their own input changes", () => {
@@ -1958,6 +2018,8 @@ test("the family acceptance steps run whenever any base family or their own inpu
     "packages/findutils/provenance/bash/tests/helpers/find-cases.ts",
     "packages/base/src/index.ts",
     "tools/test-assert.ts",
+    // The Chromium step installs its browser with this action.
+    ".github/actions/playwright-browsers/action.yml",
   ])
     expect(selected("family_acceptance", path), path).toBe(true)
   expect(selected("family_acceptance", "packages/jq/src/index.ts")).toBe(false)
@@ -1966,6 +2028,7 @@ test("the family acceptance steps run whenever any base family or their own inpu
   const closure = importClosure(familyAcceptanceEntries, { dynamic: false })
   expect(closure).toContain("tools/test-assert.ts")
   expect(closure).not.toContain("scripts/program-release.ts")
+  expect(closure).toContain("tools/family-browser-runner.ts")
   expect(closure).toContain("packages/coreutils/fixtures/cut-tr.json")
   for (const path of closure) expect(selected("family_acceptance", path), path).toBe(true)
   const packages = workspacePackageClosure(closure)
@@ -1980,8 +2043,9 @@ test("the family acceptance steps run whenever any base family or their own inpu
   expect(coreutilsOnly.family_acceptance).toBe("false")
   expect(coreutilsOnly.sed).toBe("false")
 
-  // Both steps run on family_acceptance alone, after coreutils (the last family the job produces)
-  // and before any snapshot is saved, so a failure saves none.
+  // The integration and packed steps run on family_acceptance alone, after coreutils (the last
+  // family the job produces) and before any snapshot is saved, so a failure saves none. The
+  // Chromium steps' gate is locked above.
   const gate = "needs.artifacts.outputs.family_acceptance == 'true'"
   const coreutils = programsSteps.findIndex((item) => item.name === "Pack and qualify coreutils")
   const firstSave = programsSteps.findIndex((item) =>
