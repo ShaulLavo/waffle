@@ -237,7 +237,7 @@ function adjustCount(counts: Map<number, number>, key: number, delta: number): v
  * The filesystem kernel's contexts, by context key:
  * - multiple thread lanes share ONE `ProcessFdTable`, inode-bound `cwdRef`, and `caller`
  * - signal delivery cancels parked lanes (`EINTR`); `exitProcess` retires incarnation lanes, releases POSIX locks, `cwdRef`, and FDs
- * - `forkProcess` atomically snapshots shared OFDs and `cwdRef` synchronously; an exec stages a
+ * - `enterForkChild` snapshots shared OFDs and `cwdRef` synchronously; an exec stages a
  *   successor context without the `FD_CLOEXEC` descriptors and retires the predecessor
  */
 export class FsContextTable {
@@ -437,7 +437,7 @@ export class FsContextTable {
 
   /**
    * Give new record `child` its own ring reference on each held pipe end it cloned from `source`,
-   * or on those at the fds `keep` names, for its task's pid: a spawn or fork child's own, an exec
+   * or on those at the fds `keep` names, for its task's pid: a spawned child's own, an exec
    * successor's its source's. A refusal releases the references `child` already took, whatever its
    * pid's fate, and retires `child` before it rejects.
    */
@@ -1280,51 +1280,6 @@ export class FsContextTable {
     for (const set of Array.from(proc.threadCancels.values())) {
       for (const cancel of Array.from(set)) cancel()
     }
-  }
-
-  /**
-   * K7 `fork()`: atomically reserve child identity, snapshot & retain shared OFDs and `cwdRef`
-   * synchronously before yielding (POSIX record locks are NOT inherited). Unlike a Phase 1 fork
-   * child, this child is a process of its own that outlives its parent, so it then takes its own
-   * ring reference on each held pipe end (`inheritHolds`).
-   */
-  async forkProcess(
-    parentContext: number,
-    childContext: number,
-    childTaskPid: number = NO_TASK,
-  ): Promise<FsContext> {
-    const parent = this.requireProcess(parentContext)
-    this.assertContextAvailable(childContext)
-    const childCaller = cloneCaller(parent.caller, childContext)
-    const childCwd = parent.cwdRef ? this.engine.cloneRetainedDirectory(parent.cwdRef) : undefined
-    let forked: FsContext
-    try {
-      const childFds = parent.fds.cloneForFork({
-        lockOwnerPid: lockOwnerOf(childContext, childTaskPid),
-        keepReservations: true,
-      })
-      const child: FsContext = {
-        context: childContext,
-        contextKey: BigInt(childContext),
-        taskPid: childTaskPid,
-        incarnation: this.nextIncarnation++,
-        image: parent.image,
-        // A fork child is a new process: it starts now.
-        started: this.clock.sinceBoot(),
-        caller: childCaller,
-        cwdRef: childCwd,
-        cwdGeneration: 0,
-        fds: childFds,
-        threadCancels: new Map(),
-        alive: true,
-      }
-      forked = this.commitChild(child, parentContext)
-    } catch (err) {
-      if (childCwd) await this.engine.releaseRetainedDirectory(childCwd).catch(() => {})
-      throw err
-    }
-    await this.inheritHolds(parent, forked)
-    return forked
   }
 
   /**
