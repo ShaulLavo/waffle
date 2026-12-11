@@ -412,10 +412,13 @@ these names before the filesystem, a filesystem entry at one of them answers `st
 open. With no filesystem entry at `/dev/null`, `path_filestat_get` reports what
 `fd_filestat_get` reports for an opened `/dev/null`, with or without the follow flag: a character
 device (filetype 2) numbered 1:3 with mode `0666`, size 0 and one fixed inode on the device
-number of the runtime's own files, described with [file identity](#file-identity). With an entry
-there, such as devfs's node, an opened `/dev/null` is that node: `fd_filestat_get` of any null
-device descriptor, however it was opened, inherited or passed, reports what `path_filestat_get` of
-the name does, as Linux reports the device node's inode.
+number of the runtime's own files, described with [file identity](#file-identity). When the
+entry there is a character device numbered 1:3, such as devfs's node, every null device descriptor
+is that node: `fd_filestat_get` of one, however it was opened, inherited or passed, reports what
+`path_filestat_get` of the name does, as Linux reports the device node's inode. `fd_filestat_get`
+looks the name up when it runs, through the same lookup `path_filestat_get` uses. Any other entry
+there, such as a regular file, leaves the descriptor on the runtime's own null inode, while
+`path_filestat_get` reports the entry.
 `runtime_fs.path_open_cooperative` does the same when it confirms an alias. `O_TRUNC` empties a
 regular file and leaves a terminal, pipe, devfs device such as `/dev/zero` or `/dev/full`, or other
 stream alone, so a shell's `echo x > /dev/stderr` works and `O_WRONLY | O_TRUNC` opens
@@ -2201,8 +2204,9 @@ is on major 0, as Linux numbers the filesystems it makes up itself:
 Every filesystem numbers its inodes from its own root, so the mount roots share inode 1 and
 differ in `dev`. A device has no inode of its own: its devfs node is the inode both a stat of the
 name and an fstat of an open descriptor report, so `fd_filestat_get` of `/dev/null`, `/dev/ptmx`,
-`/dev/tty` or `/dev/pts/N` agrees with `path_filestat_get` of the name. Pipes and sockets report device 0, which no filesystem takes, so they never match a
-file. Linux instead gives them nonzero devices on its own pipe and socket filesystems.
+`/dev/tty` or `/dev/pts/N` agrees with `path_filestat_get` of the name. Pipes and sockets report
+device 0, which no filesystem takes, so they never match a file. Linux instead gives them nonzero
+devices on its own pipe and socket filesystems.
 
 Every devfs device, such as `/dev/null`, `/dev/zero`, `/dev/urandom` or a terminal, reports
 filetype 2 (`CHARACTER_DEVICE`) in `fd_filestat_get`, `path_filestat_get` and its directory entry,
