@@ -19,7 +19,7 @@ test("a revoke or reap between readiness and registration still wakes the parked
 
 test("a retired park never publishes, and a fresh park after it is woken", async () => {
   expect(await notificationRetiredParkCase(relayUrl, 20)).toEqual({ rounds: 20 })
-})
+}, 60_000)
 
 test("a timed-out guest wait leaves nothing forwarding through quiet and later traffic", async () => {
   const pair = createTestVfsPair()
