@@ -28,10 +28,12 @@ import { openLanePty } from "./lane-pty.js"
 import { ownerTtyTransport, type TtyLaneArea } from "./tty-lane-transport.js"
 import {
   fdstatLane,
+  fifoProfile,
   filestatLane,
   ioctlLane,
   PIPE_READ_RIGHTS,
   PIPE_WRITE_RIGHTS,
+  mkfifoLane,
   openLane,
   relayLanePreview1,
   ReleaseGate,
@@ -63,6 +65,10 @@ interface Start {
   readonly bootstrapClaim?: SharedArrayBuffer
   /** Where lane B stops between claiming a reply's releases and running them (`ReleaseGate`). */
   readonly releaseGate?: SharedArrayBuffer
+  /** Lane B is a process of its own, with its own `/` preopen, not a sibling of lane A. */
+  readonly own?: boolean
+  /** The lane makes FIFOs: it links the libc profile with `path_mkfifo`. */
+  readonly fifos?: boolean
 }
 
 /**
@@ -110,7 +116,8 @@ function read(target: KernelLane, fd: number, count: number) {
   const length = errno === 0 ? view.getUint32(NBYTES, true) : 0
   return {
     errno,
-    // A copy: WebKit's decoder refuses a view of Wasm memory, which it backs with a resizable buffer.
+    // A copy: WebKit's decoder refuses a view of Wasm memory, which WebKit backs with a resizable
+    // buffer.
     text: text.decode(new Uint8Array(target.memory.buffer).slice(DATA, DATA + length)),
   }
 }
@@ -279,6 +286,8 @@ function run(target: KernelLane, request: RelayLaneRequest): unknown {
       return openLanePty(target, tty!, request.pid!)
     case RelayLaneOp.OPEN:
       return openLane(target, request.text ?? "", request)
+    case RelayLaneOp.MKFIFO:
+      return { errno: mkfifoLane(target, request.text ?? "") }
   }
 }
 
@@ -287,7 +296,8 @@ async function start(data: Start): Promise<void> {
     ? { ...data.connection, bootstrapClaim: data.bootstrapClaim }
     : data.connection
   lane = createKernelLane({ client, dispose() {} }, relayLanePreview1(), {
-    sibling: true,
+    sibling: data.own !== true,
+    ...(data.fifos ? { profile: fifoProfile() } : {}),
     ...(data.releaseGate ? { onReleasesClaimed: parkAt(new Int32Array(data.releaseGate)) } : {}),
   })
   // The raw relay requests some tests make go straight through a client of their own.
@@ -305,7 +315,8 @@ async function start(data: Start): Promise<void> {
     tty = ownerTtyTransport(data.tty, { parkOnStop: true })
     installRelayedTerminals(lane.wasi.descriptors, tty)
   }
-  await lane.fs.installRelayedEndpoints(lane.wasi.descriptors, {
+  ;(await lane.fs.relayedSyntheticFiles())(lane.wasi.descriptors)
+  ;(await lane.fs.relayedEndpoints())(lane.wasi.descriptors, {
     wake: new Int32Array(data.wake),
     // A stopped job parks here until it continues, as a guest's stop check does.
     checkActive() {

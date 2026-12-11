@@ -268,6 +268,15 @@ export interface FileSystem {
    * the source description has.
    */
   reopen?(handle: FileHandle, intent?: RetainIntent): FileHandle
+  /**
+   * Open an end of the FIFO `handle` names, a lookup this call consumes, with exactly `intent`'s
+   * access: the kernel parks the open until a partner arrives when POSIX says so, and returns the
+   * kernel slot it installed, which the descriptor table adopts as a relayed pipe end. Only a
+   * filesystem whose kernel holds FIFO ends has it. `control` is the lane's blocking-wait hooks, as
+   * a lock wait takes them: a pending signal cancels a parked open (`EINTR`), and a job stop
+   * cancels it and runs it again once the process continues.
+   */
+  openFifo?(handle: FileHandle, intent: RetainIntent, control?: LockWaitControl): number
   release(handle: FileHandle): void
   /** `rooted` resolves in the guest's root namespace, as Linux does: an absolute link target
    * restarts at the filesystem root and `..` climbs above `directory`, stopping at the root.
@@ -502,6 +511,11 @@ export interface AdoptedSlot {
   readonly directoryWake: boolean
   /** A terminal description opened through `/dev/tty` (`KernelEndpoint.viaCtty`). */
   readonly viaCtty: boolean
+  /**
+   * Only the kernel serves the endpoint, to every lane (a FIFO end): its status flags
+   * (`O_NONBLOCK`) are the kernel description's.
+   */
+  readonly kernelStatus: boolean
 }
 
 /** Handle + kernel fd identity bound to one `DescriptorTable` entry. */

@@ -178,7 +178,10 @@ function writeWatch(
   return SUCCESS
 }
 
-/** How a blocking kernel wait of this image ends: its fatal, job-stop and signal hooks. */
+/**
+ * How a blocking kernel wait of this image ends: its fatal, job-stop and signal hooks. A lane's
+ * call that can park in the kernel takes it: a lock or a FIFO open.
+ */
 export function wasiWaitControl(opts: WasiOptions): LockWaitControl | undefined {
   if (
     !opts.checkActive &&
@@ -422,7 +425,7 @@ export function fdLock(
   )
 }
 
-function isInterruptPending(opts: WasiOptions): boolean {
+export function isInterruptPending(opts: WasiOptions): boolean {
   if (opts.interruptPending) return opts.interruptPending()
   return opts.interrupt !== undefined && controlLoad(opts.interrupt, 0) !== 0
 }

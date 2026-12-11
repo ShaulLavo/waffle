@@ -114,6 +114,8 @@ export interface Stream {
   close?(): void
   /** Present on kernel-backed streams (such as sockets) owned by the fs-kernel slot table. */
   readonly kernelHandle?: FileHandle
+  /** A FIFO end: its status flags and `fstat` are its kernel description's (`kernelHandle`). */
+  readonly fifo?: boolean
   /** Preview 1 launch sockets return documented `EPIPE` rather than raising `SIGPIPE`. */
   readonly suppressSigpipe?: boolean
   /** Return a per-binding view bound to `handle` while sharing the underlying stream transport. */

@@ -16,6 +16,7 @@ import {
 } from "../types.js"
 import {
   CanonicalOfd,
+  allocateDescriptionId,
   FD_RIGHT_STAT,
   MAX_OPEN_FDS_PER_PROCESS,
   ProcessFdTable,
@@ -23,6 +24,7 @@ import {
   type LastRefDrop,
   OfdResourceKind,
 } from "./ofd.js"
+import type { FifoPipes, FifoTable } from "./fifo.js"
 import type { EndpointHoldHooks } from "./endpoint-holds.js"
 import type { PinWordRegistry, SharedSlotTableWriter } from "./slot-table.js"
 import {
@@ -96,6 +98,8 @@ export interface FsContextTableOptions {
   readonly onContextRetired?: (context: number) => void
   /** Hold the endpoints lanes hand over (`EndpointHolds`). */
   readonly endpointHolds?: EndpointHoldHooks
+  /** Where FIFO pipes come from, once a page serves them. */
+  readonly fifoPipes?: () => FifoPipes | undefined
 }
 
 /** Ordered `posix_spawn` file action applied to a staged successor context (I6). */
@@ -252,6 +256,9 @@ export class FsContextTable {
     | undefined
   private readonly onContextRetired: ((context: number) => void) | undefined
   private readonly endpointHolds: EndpointHoldHooks | undefined
+  private readonly fifoPipes: (() => FifoPipes | undefined) | undefined
+  /** The FIFOs open now, across every process: loaded on the first FIFO open. */
+  private fifoTable: Promise<FifoTable> | undefined
   private nextIncarnation = 1n
 
   constructor(
@@ -262,8 +269,16 @@ export class FsContextTable {
     this.onLastFdClosed = options?.onLastFdClosed
     this.onLastRef = options?.onLastRef
     this.endpointHolds = options?.endpointHolds
+    this.fifoPipes = options?.fifoPipes
     this.onContextInherited = options?.onContextInherited
     this.onContextRetired = options?.onContextRetired
+  }
+  /** The FIFOs open now, across every process. The table loads on the first FIFO open. */
+  fifos(): Promise<FifoTable> {
+    this.fifoTable ??= import("./fifo.js").then(
+      ({ FifoTable }) => new FifoTable(() => this.fifoPipes?.(), allocateDescriptionId),
+    )
+    return this.fifoTable
   }
 
   onSignalDelivered(listener: (context: number, signal: number) => void): () => void {
