@@ -3,7 +3,7 @@ import { ENOSPC, SUCCESS } from "../core/control/errno.js"
 import { RIGHT_FD_READ, RIGHT_FD_SEEK, RIGHT_FD_WRITE } from "../core/rights.js"
 import { LOOKUP_SYMLINK_FOLLOW, O_CREAT, O_TRUNC } from "../core/wasi/preview1-flags.js"
 import type { Runtime } from "../runtime.js"
-import { compileWat, preview1Runtime } from "./fixtures/preview1-runtime.js"
+import { compileWat, createPreview1Runtime } from "./fixtures/preview1-runtime.js"
 
 // A guest's O_TRUNC opens of devfs byte devices and its preads of them, through the real runtime,
 // the preview1 guest Worker and the kernel Worker. Linux truncates only a regular file: an O_TRUNC
@@ -159,8 +159,8 @@ let runtime: Runtime | undefined
 let results: readonly number[] = []
 
 beforeAll(async () => {
-  runtime = preview1Runtime()
-  const source = await compileWat("devfs-truncate.wat", guestWat(), { bulk_memory: true })
+  runtime = createPreview1Runtime()
+  const source = await compileWat("devfs-truncate.wat", guestWat())
   runtime.registerProgram(PROGRAM, { adapter: "preview1", source })
   await runtime.filesystem.writeFile(PROGRAM, source, { mode: 0o755 })
   const run = await runtime.run(PROGRAM, [], { stdout: { limitBytes: 256 } })

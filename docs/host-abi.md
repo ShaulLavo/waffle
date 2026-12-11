@@ -2186,13 +2186,20 @@ reports as `DT_SOCK`, as it does filetype 5 (`SOCKET_DGRAM`).
 ### File identity
 
 The Preview 1 record's `dev` names the filesystem that holds the inode, and `ino` the inode
-within it, so two names are the same file only when both match, as on Linux. Each filesystem
-instance takes its own number when it is created: the root store, each tmpfs mount such as `/tmp`
-and `/run`, procfs and devfs. Every filesystem numbers its inodes from its own root, so the mount
-roots share inode 1 and differ in `dev`. The files the runtime answers itself, the synthetic
-`/etc` files and `/dev/null` with no filesystem entry, share one device number that no
-filesystem takes. Pipes and sockets report device 0, which no filesystem takes either, as
-Linux reports them on its own pipe and socket filesystems.
+within it, so two names are the same file only when both match, as on Linux. Every device number
+is on major 0, as Linux numbers the filesystems it makes up itself:
+
+| `dev` | Filesystem                                                                                 |
+| ----- | ------------------------------------------------------------------------------------------ |
+| 0:1   | The files the runtime answers itself: the synthetic `/etc` files and `/dev/null` with no filesystem entry |
+| 0:2   | devfs, however often it is mounted, as Linux's devtmpfs is one filesystem                  |
+| 0:3 … | Each other filesystem instance in the order it is created: the root store, each tmpfs mount such as `/tmp` and `/run`, and procfs |
+
+Every filesystem numbers its inodes from its own root, so the mount roots share inode 1 and
+differ in `dev`. A terminal's descriptor reports devfs's device and the inode of its devfs node,
+so `fd_filestat_get` of `/dev/ptmx`, `/dev/tty` or `/dev/pts/N` agrees with `path_filestat_get` of
+the name. Pipes and sockets report device 0, which no filesystem takes, so they never match a
+file. Linux instead gives them nonzero devices on its own pipe and socket filesystems.
 
 Every devfs device, such as `/dev/null`, `/dev/zero`, `/dev/urandom` or a terminal, reports
 filetype 2 (`CHARACTER_DEVICE`) in `fd_filestat_get`, `path_filestat_get` and its directory entry,

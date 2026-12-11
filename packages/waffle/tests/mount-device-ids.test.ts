@@ -3,7 +3,7 @@ import { SUCCESS } from "../core/control/errno.js"
 import { Filestat } from "../core/wasi/filestat.js"
 import { LOOKUP_SYMLINK_FOLLOW } from "../core/wasi/preview1-flags.js"
 import type { Runtime } from "../runtime.js"
-import { compileWat, preview1Runtime } from "./fixtures/preview1-runtime.js"
+import { compileWat, createPreview1Runtime } from "./fixtures/preview1-runtime.js"
 
 // A guest's stat of each mount in the default layout, through the real runtime, the preview1 guest
 // Worker and the kernel Worker. Every filesystem numbers its inodes from 1, so the mount roots
@@ -54,7 +54,7 @@ let runtime: Runtime | undefined
 const seen = new Map<(typeof PATHS)[number], { errno: number; dev: bigint; ino: bigint }>()
 
 beforeAll(async () => {
-  runtime = preview1Runtime()
+  runtime = createPreview1Runtime()
   const source = await compileWat("mount-device-ids.wat", guestWat())
   runtime.registerProgram(PROGRAM, { adapter: "preview1", source })
   await runtime.filesystem.writeFile(PROGRAM, source, { mode: 0o755 })

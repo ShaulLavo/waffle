@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import { SharedFilesystem } from "../browser/shared-fs.js"
-import { DeviceNumber, type FileStat, type FileSystem } from "../core/filesystem.js"
+import { DeviceNumber, ReservedDevice, type FileStat, type FileSystem } from "../core/filesystem.js"
 import {
   RIGHT_FD_READ,
   RIGHT_FD_READDIR,
@@ -9,7 +9,7 @@ import {
   RIGHTS_ALL,
 } from "../core/rights.js"
 import { createNullDevice } from "../core/devices.js"
-import { NULL_DEVICE_INODE, SYNTHETIC_DEVICE } from "../core/synthetic-files.js"
+import { NULL_DEVICE_INODE } from "../core/synthetic-files.js"
 import { Wasi } from "../core/wasi.js"
 import { installLibcProfile } from "../core/wasi/libc-profile.js"
 import { filetype } from "../core/wasi/filestat.js"
@@ -405,14 +405,16 @@ test("st_dev names each filesystem, so equal inode numbers on two filesystems ar
   expect(root.dev).not.toBe(0n)
   expect(file.dev).toBe(root.dev)
   expect(identity("dev/null").dev).toBe(devfs.dev)
+  // devfs keeps its reserved number, which a terminal's descriptor reports too.
+  expect(devfs.dev).toBe(BigInt(ReservedDevice.DEVFS))
   // Files the runtime makes up share one device that no filesystem takes.
-  expect(identity("etc/hosts").dev).toBe(BigInt(SYNTHETIC_DEVICE))
-  expect(identity("etc/machine-id").dev).toBe(BigInt(SYNTHETIC_DEVICE))
+  expect(identity("etc/hosts").dev).toBe(BigInt(ReservedDevice.RUNTIME))
+  expect(identity("etc/machine-id").dev).toBe(BigInt(ReservedDevice.RUNTIME))
   const bareNull = harness.wasi.descriptors.open(createNullDevice(), RIGHTS_ALL, 0n)
   expect(harness.fdExt(bareNull).errno).toBe(0)
   const view = new DataView(harness.memory.buffer)
   expect([view.getBigUint64(STAT, true), view.getBigUint64(STAT + 8, true)]).toEqual([
-    BigInt(SYNTHETIC_DEVICE),
+    BigInt(ReservedDevice.RUNTIME),
     BigInt(NULL_DEVICE_INODE),
   ])
   // A second filesystem takes a device of its own.

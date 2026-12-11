@@ -56,8 +56,14 @@ export function filetype(node: FileStat): number {
 /** The inode fields a Preview 1 `filestat` carries besides its filetype. */
 export type FilestatFields = Pick<
   FileStat,
-  "dev" | "ino" | "ino64" | "nlink" | "size" | "atime" | "mtime" | "ctime"
->
+  "ino" | "ino64" | "nlink" | "size" | "atime" | "mtime" | "ctime"
+> & {
+  /**
+   * Every `FileStat` has one. Optional only for the thread lane's reply (thread/protocol.ts),
+   * which carries no device number, so a thread's stat still reports 0.
+   */
+  readonly dev?: number
+}
 
 /**
  * Whether a record describes a FIFO: a FIFO inode, or a descriptor-only pipe, whose stream type is
