@@ -5,6 +5,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { controlExchange, controlLoad, controlStore } from "../proc/control.js"
 import { reserveDirectoryProcess } from "../proc/directory.js"
+import { KERNEL_FIFO_HOLDER_PID } from "../proc/identity.ts"
 import {
   claimOutcome,
   createSignalState,
@@ -451,10 +452,21 @@ test("job teardown tolerates exit observers reaping another target synchronously
 
 test("identity exhaustion never wraps to a reused or negative pid", () => {
   const allocator = new ProcessIdentityAllocator()
-  allocator.observePid(0x7ffffffe)
-  expect(allocator.pid()).toBe(0x7fffffff)
+  allocator.observePid(0x7ffffffd)
+  expect(allocator.pid()).toBe(0x7ffffffe)
   expect(() => allocator.pid()).toThrow("exhausted")
   expect(allocator.job()).toBe(1)
+})
+
+test("the kernel FIFO holder pid is never issued or observed", () => {
+  const allocator = new ProcessIdentityAllocator()
+  expect(KERNEL_FIFO_HOLDER_PID).toBe(0x7fffffff)
+  expect(() => allocator.observePid(KERNEL_FIFO_HOLDER_PID)).toThrow(RangeError)
+  allocator.observePid(0x7ffffffe)
+  expect(() => allocator.pid()).toThrow(expect.objectContaining({ errno: ProcessErrno.AGAIN }))
+  // Jobs are a namespace of their own and keep their last identity.
+  allocator.observeJob(0x7ffffffe)
+  expect(allocator.job()).toBe(0x7fffffff)
 })
 
 test("killJob records every member before any teardown callback can spawn more descendants", async () => {

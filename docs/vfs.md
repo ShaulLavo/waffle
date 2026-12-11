@@ -157,6 +157,28 @@ Exec and spawn refuse a relayed end with `ENOTSUP`, since only the kernel reache
 its ring. Pipes a guest creates inside its own realm, which no page serves, hand the kernel no ring:
 their ends release themselves on close as before.
 
+A FIFO's ends are pipe ends the kernel itself holds. The kernel opens them in `vfs/kernel/fifo.ts`:
+the first open of a FIFO with no ends asks the page for a new pipe, charged to the opener's root,
+and every end of every process reserves on that pipe under one holder pid,
+`KERNEL_FIFO_HOLDER_PID` (`0x7fffffff`), which the process table never issues. The pipe's
+references are the FIFO's reader and writer counts, and the node keeps how many readers and
+writers have ever arrived. A blocking `O_RDONLY` waits until a writer arrives and a blocking
+`O_WRONLY` until a reader does; a reader or writer already open counts, and so does one parked on
+the other side, so an opener that arrives and leaves again still releases it. A handled signal ends
+the wait with `EINTR`, or restarts it when every handler is `SA_RESTART`, unless the partner already
+arrived, and a job stop parks the waiting opener until it continues. `O_WRONLY | O_NONBLOCK` with no reader
+fails with `ENXIO` before any pipe is made, `O_RDONLY | O_NONBLOCK` opens alone and polls without a
+hangup until a writer arrives, and `O_RDWR` never waits. Every lane, the opener's included, reaches
+a FIFO end with `ENDPOINT_IO`. When the last end closes the pipe retires, and its unread bytes go
+with it: the next open makes a fresh pipe. A reader sees end of file only once no writer is open,
+as on Linux, and a reader that stays open while writers come and go keeps reading each new writer's
+bytes after that. The pipe stays charged to the root that made it: an end held in another root keeps
+the retired creator root's charge until it closes, as Linux keeps a pipe inode while any holder
+lives. Only the process that opened a FIFO end can use it for now: exec and spawn refuse a FIFO end
+with `ENOTSUP`, as they refuse any relayed end, so `cat < fifo` fails its exec. Every other open
+path, such as `O_EMPTY_PATH`, a `posix_spawn` file action or the page's own file calls, refuses a
+FIFO with `ENOTSUP`, and so does a runtime whose page serves no pipes.
+
 A synthetic `/etc` file has the same text in every Worker, so another lane builds it itself and
 shares only its open description's offset. The lane that opens the file posts the offset's 8-byte
 cell to the page on its image's attachment port, under a random id that the file's kernel slot
@@ -263,12 +285,25 @@ directory holds only `status`, which keeps its name and ids until its parent rea
 `cmdline` opened before the exit reads empty from then on, as Linux's does once the image is gone.
 
 A pid is never reused, so each `/proc/<pid>` entry belongs to one process for its whole life,
-across `exec`. A file opened before the process is reaped answers later reads with `ESRCH`, and
-looking up the path of a reaped pid, or listing a directory already open, fails with `ENOENT`.
-Across an `exec`, `/proc` keeps showing the old program until the new image binds its context.
-Each read captures the row, renders it and checks that the row did not change meanwhile; if it
-did, the read renders once more from a fresh capture, so one read never mixes two states of the
-process.
+across `exec`. A file opened before the process is reaped fails a new render with `ESRCH`; looking
+up the path of a reaped pid, or listing a directory already open, fails with `ENOENT`. Across an
+`exec`, `/proc` keeps showing the old program until the new image binds its context. A render
+captures the row, builds the file and checks that the row did not change meanwhile; if it did, it
+renders once more from a fresh capture, so a render never mixes two states of the process.
+
+An open `/proc` file keeps one render, like Linux's `seq_file`. A read at offset 0 renders the
+whole file, and every later read of that open file, ranged or not, serves the same bytes until the
+next read at offset 0. A shell reading `status` a byte at a time therefore sees one state of the
+process, even if the process stops or execs meanwhile. A duplicated or inherited descriptor shares
+the open file and its render. To see the process again, seek back to 0 or open the file again.
+Once the process is reaped, the open file still finishes the render it holds; a new render fails
+with `ESRCH`.
+
+Random access differs from Linux on purpose. Linux renders again when `lseek` or `pread` moves to
+an offset other than where the last read stopped; Waffle serves the kept render for every offset
+but 0. Sequential readers, including `pread` at increasing offsets, see the same bytes either way.
+The single rule keeps every non-zero offset of one open file consistent with the others and needs
+no read position beside the file offset.
 
 A spawned child's row goes live when the process owner commits the spawn, a moment before the
 page attaches the child and records the program it asked for. In that window the child shows its

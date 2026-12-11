@@ -35,8 +35,10 @@ export const RelayLaneOp = {
   FDSTAT: "fdstat",
   /** A terminal ioctl `request` with `payload` as its input: the result and any output bytes. */
   IOCTL: "ioctl",
-  /** `path_open` of `text` under `/` with `oflags`, `rights` and `fdflags`: the errno and the fd. */
+  /** `path_open` of `text` under `/` with `oflags`, `rights` and `fdflags`: its errno and fd. */
   OPEN: "open",
+  /** `path_mkfifo` of `text` under `/`, through the lane's libc profile: its errno. */
+  MKFIFO: "mkfifo",
 } as const
 export type RelayLaneOpName = (typeof RelayLaneOp)[keyof typeof RelayLaneOp]
 
@@ -144,11 +146,12 @@ export function relayLanePreview1(): WebAssembly.Module {
     { name: "fd_write", parameters: ["i32", "i32", "i32", "i32"] },
     { name: "fd_close", parameters: ["i32"] },
     { name: "fd_fdstat_set_rights", parameters: ["i32", "i64", "i64"] },
+    { name: "fd_fdstat_get", parameters: ["i32", "i32"] },
+    { name: "fd_fdstat_set_flags", parameters: ["i32", "i32"] },
     { name: "poll_oneoff", parameters: ["i32", "i32", "i32", "i32"] },
     { name: "fd_seek", parameters: ["i32", "i64", "i32", "i32"] },
     { name: "fd_tell", parameters: ["i32", "i32"] },
     { name: "fd_filestat_get", parameters: ["i32", "i32"] },
-    { name: "fd_fdstat_get", parameters: ["i32", "i32"] },
     {
       name: "path_open",
       parameters: ["i32", "i32", "i32", "i32", "i32", "i64", "i64", "i32", "i32"],
@@ -167,6 +170,7 @@ const OPEN_OUT = 1784
 const OPEN_PATH = 1792
 /** The `/` preopen every relay test lane opens names under. */
 const ROOT_FD = 3
+const MKFIFO_MODE = 0o644
 /** Where an ioctl's argument is staged, past the other scratch. */
 const IOCTL_ARG = 2048
 
@@ -174,6 +178,24 @@ const IOCTL_ARG = 2048
 interface CallingLane {
   readonly memory: WebAssembly.Memory
   call(name: string, ...args: (number | bigint)[]): number
+}
+
+/** The libc-profile module a lane that makes FIFOs links: `path_mkfifo` and `path_truncate`. */
+export function fifoProfile(): WebAssembly.Module {
+  return guestModule("runtime_fs", [
+    { name: "path_mkfifo", parameters: ["i32", "i32", "i32", "i32"] },
+    { name: "path_truncate", parameters: ["i32", "i32", "i32", "i64"] },
+  ])
+}
+
+/** `mkfifo` of `path` under `/` on `lane`, which links `fifoProfile()`. */
+export function mkfifoLane(
+  lane: { readonly memory: WebAssembly.Memory; profileCall: CallingLane["call"] },
+  path: string,
+): number {
+  const encoded = new TextEncoder().encode(path)
+  new Uint8Array(lane.memory.buffer).set(encoded, OPEN_PATH)
+  return lane.profileCall("path_mkfifo", ROOT_FD, OPEN_PATH, encoded.length, MKFIFO_MODE)
 }
 
 /** `fd_seek` on `lane`. */

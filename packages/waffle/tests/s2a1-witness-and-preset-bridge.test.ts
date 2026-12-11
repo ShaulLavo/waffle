@@ -17,7 +17,7 @@ import {
   reserveDirectoryTerminalCredit,
   stampDirectoryAdmission,
 } from "../proc/directory.js"
-import { ProcessIdentityAllocator } from "../proc/identity.js"
+import { KERNEL_FIFO_HOLDER_PID, ProcessIdentityAllocator } from "../proc/identity.js"
 import { captureProcessObserver, createPresetDirectoryObservation } from "../proc/observation.js"
 import { claimOutcome, readOutcome, startStatus } from "../proc/outcome.js"
 import { allocateOwnerRequestArea, OwnerLaneView } from "../proc/owner/lane.js"
@@ -123,8 +123,9 @@ test("Gate 4: ordinary spawn PID/job exhaustion refunds active exactly, and full
     cells: [],
   }
 
-  // 1. PID namespace exhaustion at 0x7fffffff refunds active exactly and publishes no row.
-  const pidEx = makeOwnerImage(4, 0x7fffffff)
+  // 1. PID namespace exhaustion at the last issued pid (the one after it is the kernel FIFO
+  // holder's) refunds active exactly and publishes no row.
+  const pidEx = makeOwnerImage(4, KERNEL_FIFO_HOLDER_PID - 1)
   const activeBeforePid = admissionActive(pidEx.root.directory)
   const slotsBeforePid = directorySlots(pidEx.root.directory).length
   const pidResult = await serveSpawn(

@@ -837,6 +837,12 @@ export class Wasi {
       streamRdev = DeviceNumber.CONSOLE
     } else if (resource.kind === NodeKinds.DEVICE && resource.device === SyntheticName.NULL) {
       streamRdev = DeviceNumber.NULL
+    } else if (
+      resource.kind === NodeKinds.PIPE &&
+      resource.fifo &&
+      resource.kernelHandle !== undefined
+    ) {
+      node = this.opts.fs.stat(resource.kernelHandle)
     }
     encode(this.filestatWriter(), ptr, node, streamType, streamRdev)
     return SUCCESS
@@ -1116,7 +1122,9 @@ export class Wasi {
             return SUCCESS
           }
           if (flags & ~FDFLAG_NONBLOCK) return ENOTSUP
-          if (resource.kind === NodeKinds.SOCKET && resource.kernelHandle !== undefined) {
+          // A kernel socket's and a FIFO end's flags are their kernel description's.
+          const kernelStatus = resource.kind === NodeKinds.SOCKET || resource.fifo === true
+          if (kernelStatus && resource.kernelHandle !== undefined) {
             const err = this.opts.fs.setFileFlags?.(resource.kernelHandle, flags)
             if (err) return err
             if (resource.fdflags !== undefined) resource.fdflags = flags
