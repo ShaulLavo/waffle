@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test"
 import { DescriptorTable } from "../core/descriptors.js"
 import { ProcessABI } from "../proc/abi.js"
+import { Signal } from "../proc/types.js"
 import { TestVfs } from "./vfs-test-fs.js"
 import { TaggedCells, controlLoad } from "../proc/control.js"
 import { outcomeWord, readOutcome } from "../proc/outcome.js"
@@ -348,7 +349,11 @@ test("a spawned child inherits the parent's mask with default dispositions", () 
   expect(controlLoad(child, 15)).toBe(DEFAULT)
 })
 
-function processABI(threadMember: boolean, signalClaim: SignalClaim = SignalClaim.MAIN) {
+function processABI(
+  threadMember: boolean,
+  signalClaim: SignalClaim = SignalClaim.MAIN,
+  kill?: (pid: number, signal: number) => void,
+) {
   const signals = transport()
   const memory = new WebAssembly.Memory({ initial: 1 })
   const descriptors = new DescriptorTable()
@@ -373,7 +378,7 @@ function processABI(threadMember: boolean, signalClaim: SignalClaim = SignalClai
       wait: unused,
       waitid: unused,
       childExited: unused,
-      kill: unused,
+      kill: kill ?? unused,
       killJob: unused,
       jobOf: unused,
       defaultSignal: unused,
@@ -465,5 +470,24 @@ test("a thread image raises, claims and waits for no catchable signal", () => {
   } finally {
     thread.descriptors.dispose()
     main.descriptors.dispose()
+  }
+})
+
+test("a thread image sends a raised job-control signal to its whole process", () => {
+  const sent: number[][] = []
+  const thread = processABI(false, SignalClaim.PROCESS_WIDE, (pid, signal) => {
+    sent.push([pid, signal])
+  })
+  try {
+    // A stop signal stops the whole process, as it stops a thread group; SIGCONT continues it.
+    const jobControl = [Signal.SIGTSTP, Signal.SIGTTIN, Signal.SIGTTOU, Signal.SIGCONT]
+    for (const signal of jobControl)
+      expect(thread.abi.imports.signal!(signal, RuntimeSignalMode.RAISE)).toBe(0)
+    expect(thread.abi.imports.signal!(SIGUSR1, RuntimeSignalMode.RAISE)).toBe(0)
+    expect(sent).toEqual(jobControl.map((signal) => [1, signal]))
+    for (const signal of jobControl.concat(SIGUSR1))
+      expect(controlLoad(thread.signals.signalState, signal) & SIGNAL_PENDING).toBe(0)
+  } finally {
+    thread.descriptors.dispose()
   }
 })

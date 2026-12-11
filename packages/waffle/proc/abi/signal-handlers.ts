@@ -393,6 +393,18 @@ export function createManagedSignalBackend(
     return claimed ? claimed.signal : 0
   }
 
+  /**
+   * A raised catchable signal is directed at this image, which takes none: it is discarded. A
+   * job-control signal acts on the whole process, as a stop signal stops a thread group, so it is
+   * sent to the process.
+   */
+  const raiseProcessWide = (sig: number): number => {
+    if (!isJobControlSignal(sig)) return 0
+    host.service.kill(host.pid, sig)
+    host.afterJobControlAction()
+    return 0
+  }
+
   const signal = (sig: number, mode: number): number =>
     host.runResult(() => {
       checkedSignalNumber(sig)
@@ -401,8 +413,8 @@ export function createManagedSignalBackend(
       if (parsed.baseMode === RuntimeSignalMode.QUERY) {
         return signalDisposition(host.signalView.signals.signalState, sig)
       }
-      // A raised catchable signal is directed at this image, which takes none: it is discarded.
-      if (processWide && parsed.baseMode === RuntimeSignalMode.RAISE && catchable(sig)) return 0
+      if (processWide && parsed.baseMode === RuntimeSignalMode.RAISE && catchable(sig))
+        return raiseProcessWide(sig)
       if (!host.inChildMode() && isJobControlSignal(sig)) {
         return jobControlSignal(sig, parsed.baseMode)
       }
