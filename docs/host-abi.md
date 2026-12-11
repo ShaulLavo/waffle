@@ -228,14 +228,45 @@ the browser's signal-only worker namespace also exposes it without activating th
 process service. The descriptor number itself (including stdio 0, 1 and 2) never
 determines its kind.
 
-### Pipe read readiness
+### Poll state
 
-A `Stream` with `kind: "pipe"` reports the bytes it holds in `Readiness.nbytes` whenever it is
-readable, and `poll_oneoff` copies that count into the FD_READ event. libc's `poll` reports a
-hung-up pipe whose event carries `nbytes` 0 as `POLLHUP` alone, as Linux's `pipe_poll` does, and
-one with bytes left as `POLLIN | POLLHUP`. A host-supplied pipe stream that leaves `nbytes` out
-reads as drained once its writers close, and loses `POLLIN` while bytes remain. Waffle's own
-pipes report it. Sockets and terminals keep `POLLIN` with `POLLHUP` whatever the count.
+`poll_oneoff` marks every fd event it writes with a poll state, in `eventrwflags` bits that
+Preview 1 leaves unused. Bit 0 keeps its Preview 1 meaning, `HANGUP`.
+
+| Bit      | Name      | Meaning                           |
+| -------- | --------- | --------------------------------- |
+| `0x8000` | `REVENTS` | The event carries the state below |
+| `0x0100` | `IN`      | `POLLIN`                          |
+| `0x0400` | `OUT`     | `POLLOUT`                         |
+| `0x0800` | `ERR`     | `POLLERR`                         |
+| `0x1000` | `HUP`     | `POLLHUP`                         |
+| `0x2000` | `NVAL`    | `POLLNVAL`                        |
+
+Each state bit is Linux's `poll` value shifted left by 8, and `0x0200`, Linux's `POLLPRI`, stays
+clear. A subscription fires when its state holds its own direction's bit, `ERR`, `HUP` or `NVAL`.
+libc's `poll` joins the events of one `pollfd` and masks them to the requested events as Linux
+does. A failed event is marked too: a closed descriptor is `NVAL` and one without the poll right is
+`ERR`.
+
+- A pipe or FIFO reports its whole state as Linux's `pipe_poll` computes it, for the ends its
+  rights open, whichever direction was subscribed. A reading end is `IN` while bytes are queued
+  and `HUP` once no writer is left. A writing end is `OUT` while the buffer has room and `ERR` once
+  no reader is left. A `Stream` with `kind: "pipe"` reports its queued bytes in `Readiness.nbytes`;
+  one that leaves it out reads as drained once its writers close.
+- A pseudoterminal end reports its whole state as `n_tty_poll` computes it. The master is `IN`
+  while the slave's output waits, `OUT` while its input has room, with or without a slave, and
+  `HUP` once the last slave closed. A slave whose master closed is `IN | OUT | ERR | HUP`, as
+  `hung_up_tty_poll` reports it. The terminal table sets this state in `Readiness.poll`.
+- Any other stream reports the subscribed direction only: `IN` when readable for a read
+  subscription, `OUT` when writable for a write subscription, and `HUP` on a hangup, which ends
+  `OUT`. A socket is hung up once both directions are shut, and its hangup reports only to a read
+  subscription. A socket differs from Linux's `tcp_poll` in three states: an error reports `ERR`
+  alone, where Linux adds `IN | OUT | HUP`; a socket that shut its own writes stops reporting `OUT`,
+  where Linux keeps it; and a hung-up socket reports no `OUT`.
+
+Waffle's libc reads the state from a marked event in `poll`, `ppoll`, `select` and `pselect` (see
+`docs/wasi-libc.md`). A stock Preview 1 host marks no event, and libc's `poll` keeps upstream's
+mapping for its events.
 
 ## Guest pseudoterminals (TTY)
 
@@ -406,7 +437,8 @@ does not reach the descriptor unless a trailing slash follows the name. Because 
 these names before the filesystem, a filesystem entry at one of them answers `stat` but not an
 open. With no filesystem entry at `/dev/null`, `path_filestat_get` reports what
 `fd_filestat_get` reports for an opened `/dev/null`, with or without the follow flag: a character
-device (filetype 2) numbered 1:3 with mode `0666`, size 0 and one fixed inode.
+device (filetype 2) numbered 1:3 with mode `0666`, size 0 and one fixed inode on the device
+number of the runtime's own files, described with [file identity](#file-identity).
 `runtime_fs.path_open_cooperative` does the same when it confirms an alias. `O_TRUNC` empties a
 regular file and leaves a terminal, pipe, devfs device such as `/dev/zero` or `/dev/full`, or other
 stream alone, so a shell's `echo x > /dev/stderr` works and `O_WRONLY | O_TRUNC` opens
@@ -2176,6 +2208,24 @@ profile's `fstat` of a pipe reports `S_IFIFO`, as Linux's does. A directory entr
 reports filetype 0 (unknown) too, so wasi-libc's `readdir` stats the entry and reports `DT_FIFO` from
 the extended filestat. A Unix socket's entry reports filetype 6 (`SOCKET_STREAM`), which `readdir`
 reports as `DT_SOCK`, as it does filetype 5 (`SOCKET_DGRAM`).
+
+### File identity
+
+The Preview 1 record's `dev` names the filesystem that holds the inode, and `ino` the inode
+within it, so two names are the same file only when both match, as on Linux. Every device number
+is on major 0, as Linux numbers the filesystems it makes up itself:
+
+| `dev` | Filesystem                                                                                 |
+| ----- | ------------------------------------------------------------------------------------------ |
+| 0:1   | The files the runtime answers itself: the synthetic `/etc` files and `/dev/null` with no filesystem entry |
+| 0:2   | devfs, however often it is mounted, as Linux's devtmpfs is one filesystem                  |
+| 0:3 … | Each other filesystem instance in the order it is created: the root store, each tmpfs mount such as `/tmp` and `/run`, and procfs |
+
+Every filesystem numbers its inodes from its own root, so the mount roots share inode 1 and
+differ in `dev`. A terminal's descriptor reports devfs's device and the inode of its devfs node,
+so `fd_filestat_get` of `/dev/ptmx`, `/dev/tty` or `/dev/pts/N` agrees with `path_filestat_get` of
+the name. Pipes and sockets report device 0, which no filesystem takes, so they never match a
+file. Linux instead gives them nonzero devices on its own pipe and socket filesystems.
 
 Every devfs device, such as `/dev/null`, `/dev/zero`, `/dev/urandom` or a terminal, reports
 filetype 2 (`CHARACTER_DEVICE`) in `fd_filestat_get`, `path_filestat_get` and its directory entry,

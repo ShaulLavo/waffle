@@ -427,7 +427,8 @@ export class NetHost {
     return {
       readable: nbytes > 0 || h.ended || !!h.readEnded || !!h.error,
       writable: !!h.error || !!h.writeEnded || (!h.connecting && this.socketWritable(handle, h)),
-      hangup: h.ended || !!h.readEnded || !!h.error,
+      // Linux's tcp_poll: hung up once both directions are shut, not at the peer's FIN alone.
+      hangup: ((h.ended || !!h.readEnded) && !!h.writeEnded) || !!h.error,
       nbytes,
       error: h.error?.code,
     }

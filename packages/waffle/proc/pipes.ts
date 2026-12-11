@@ -1139,11 +1139,14 @@ export class PipeEndpoint implements Stream {
   readiness(): Readiness {
     if (!this.live) return this.closedReadiness()
     if (this.mode === PipeDirection.WRITE) {
-      const writable = this.state.hasReaders() && this.ring.writable
+      // Linux's pipe_poll: a writer has room while the buffer is not full, readers or not, and is
+      // hung up once its last reader left.
+      const readers = this.state.hasReaders()
+      const hangup = !readers && this.state.readerHangup()
       return {
         readable: false,
-        writable,
-        hangup: !writable && this.state.readerHangup(),
+        writable: (readers || hangup) && this.ring.writable,
+        hangup,
         nbytes: 0,
       }
     }

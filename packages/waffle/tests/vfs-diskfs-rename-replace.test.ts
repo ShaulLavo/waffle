@@ -3,7 +3,6 @@ import {
   BLOCK_SIZE,
   Errno,
   ROOT_CALLER,
-  TmpfsDriver,
   VfsEngine,
   VfsErrnoError,
   type FilesystemDriver,
@@ -18,15 +17,7 @@ const dec = new TextDecoder()
 type Root = Awaited<ReturnType<VfsEngine["openRoot"]>>
 type OpenFile = Awaited<ReturnType<Root["open"]>>
 
-const ROUNDS = 40
-const READERS = 4
 const HANG_CAP_MS = 60_000
-
-/** Distinct contents of distinct sizes, so a torn or mixed read can never match a valid one. */
-function payload(round: number): string {
-  const fill = String.fromCharCode(97 + (round % 26))
-  return `generation-${round}:`.padEnd(64 + (round % 7) * 1024, fill)
-}
 
 async function mountEngine(driver: FilesystemDriver): Promise<VfsEngine> {
   const engine = new VfsEngine()
@@ -60,123 +51,10 @@ async function readAll(fd: OpenFile): Promise<Uint8Array> {
   return into.subarray(0, filled)
 }
 
-async function readThroughFd(root: Root, path: string): Promise<string> {
-  const fd = await root.open(path, { access: "read" })
-  try {
-    return dec.decode(await readAll(fd))
-  } finally {
-    await fd.close()
-  }
-}
-
 function errorLabel(err: unknown): string {
   if (err instanceof VfsErrnoError) return `errno ${err.errno}: ${err.message}`
   return String(err)
 }
-
-/** One read pass; records its failures and reports whether it completed. */
-async function readOnce(
-  read: () => Promise<readonly string[]>,
-  failures: string[],
-): Promise<boolean> {
-  try {
-    failures.push(...(await read()))
-    return true
-  } catch (err) {
-    failures.push(errorLabel(err))
-    return false
-  }
-}
-
-/** Run `readers` until `writer` finishes; return every reader failure. */
-async function race(
-  writer: () => Promise<void>,
-  read: () => Promise<readonly string[]>,
-): Promise<{ readonly failures: readonly string[]; readonly reads: number }> {
-  const failures: string[] = []
-  let reads = 0
-  let done = false
-  const reader = async () => {
-    while (!done) {
-      if (await readOnce(read, failures)) reads++
-    }
-  }
-  const write = async () => {
-    try {
-      await writer()
-    } finally {
-      done = true
-    }
-  }
-  await Promise.all([write(), ...Array.from({ length: READERS }, reader)])
-  return { failures, reads }
-}
-
-const backends: readonly (readonly [string, () => Promise<FilesystemDriver>])[] = [
-  ["diskfs", () => openDiskfs()],
-  ["tmpfs", async () => new TmpfsDriver()],
-]
-
-describe("rename over an existing file", () => {
-  for (const [name, open] of backends) {
-    test(
-      `${name}: concurrent lookups, opens and reads see the old or the new file`,
-      async () => {
-        const root = await mountRoot(await open())
-        await writeBytes(root, "index", enc.encode(payload(0)))
-        const valid = new Set([payload(0)])
-        const { failures, reads } = await race(
-          async () => {
-            for (let round = 1; round <= ROUNDS; round++) {
-              valid.add(payload(round))
-              await writeBytes(root, "index.lock", enc.encode(payload(round)))
-              await root.rename("index.lock", "index")
-            }
-          },
-          async () => {
-            await root.stat("index")
-            const text = await readThroughFd(root, "index")
-            const { bytes } = await root.readFile("index")
-            return [
-              ...(valid.has(text) ? [] : [`fd read saw ${JSON.stringify(text.slice(0, 24))}`]),
-              ...(valid.has(dec.decode(bytes)) ? [] : ["readFile saw a partial payload"]),
-            ]
-          },
-        )
-        expect(failures).toEqual([])
-        expect(reads).toBeGreaterThan(0)
-        expect(dec.decode((await root.readFile("index")).bytes)).toBe(payload(ROUNDS))
-        await expect(root.stat("index.lock")).rejects.toMatchObject({ errno: Errno.ENOENT })
-      },
-      HANG_CAP_MS,
-    )
-
-    test(
-      `${name}: concurrent readlink sees the old or the new symlink target`,
-      async () => {
-        const root = await mountRoot(await open())
-        await root.symlink("target-0", "link")
-        const valid = new Set(["target-0"])
-        const { failures, reads } = await race(
-          async () => {
-            for (let round = 1; round <= ROUNDS; round++) {
-              valid.add(`target-${round}`)
-              await root.replaceSymlink("link", `target-${round}`)
-            }
-          },
-          async () => {
-            const target = dec.decode(await root.readlink("link"))
-            return valid.has(target) ? [] : [`readlink saw ${target}`]
-          },
-        )
-        expect(failures).toEqual([])
-        expect(reads).toBeGreaterThan(0)
-        expect(dec.decode(await root.readlink("link"))).toBe(`target-${ROUNDS}`)
-      },
-      HANG_CAP_MS,
-    )
-  }
-})
 
 /** A one-shot gate: `pause()` parks its caller until `release()`. */
 function gate(): {

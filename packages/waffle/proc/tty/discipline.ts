@@ -249,7 +249,7 @@ export class TtyDiscipline {
     const slaveGone = this.hadSlave && this.slaveHolds === 0
     return {
       readable: this.outputQueue.size > 0 || !this.masterOpen || slaveGone,
-      writable: this.masterOpen && this.slaveHolds > 0 && this.masterIngress.space > 0,
+      writable: this.masterOpen && this.masterIngress.space > 0,
       hangup: !this.masterOpen || slaveGone,
       nbytes: this.outputQueue.size,
     }

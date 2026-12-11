@@ -217,8 +217,9 @@ export function ttyFailures(reports: TtyReports): string[] {
   expectEqual(found, "ctrlc", reports[TTY.ctrlc], [27, 2, 0, 111, 0])
   // grandchild: [inheritedFlags=4, badExec=-44(ENOENT), cloexecErr=8(EBADF), afterFlags=0, 'g'=103, '\r'=13, childExit=0, eioErr=29(EIO)]
   expectEqual(found, "grandchild", reports[TTY.grandchild], [4, -44, 8, 0, 103, 13, 0, 29])
-  // poll: [nevents=1, ud=20(pipe), nevents=1, ud=10(tty), nbytes=0, flags=0, fionread=4, zeroRead=0, eofRead=0, lineRead=4]
-  expectEqual(found, "poll", reports[TTY.poll], [1, 20, 1, 10, 0, 0, 4, 0, 0, 4])
+  // poll: [nevents=1, ud=20(pipe), nevents=1, ud=10(tty), nbytes=0, flags, fionread=4, zeroRead=0, eofRead=0, lineRead=4];
+  // the readable slave's flags are 0x8500: REVENTS | IN | OUT in the poll state bits of docs/host-abi.md.
+  expectEqual(found, "poll", reports[TTY.poll], [1, 20, 1, 10, 0, 0x8500, 4, 0, 0, 4])
   // hostInteractive: [interactiveExit=0, ctrlcSignal=2(SIGINT), eof=1]
   expectEqual(found, "hostInteractive", reports[TTY.hostInteractive], [0, 2, 1])
   // hostBackpressure: [stalled=1, totalRead=100000, floodExit=0, filledIngress=1, writableBlocked=1, afterResume=1, delayedExit=0, eof=1]
