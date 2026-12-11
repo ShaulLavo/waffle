@@ -131,22 +131,24 @@ test("a parent's close during inheritance leaves the child every end it cloned",
   expect(child.fds.relaysBySlot(child.fds.require(0).ofd)).toBe(true)
 })
 
-test("a fork child whose inheritance fails gives back the references it took", async () => {
+test("a spawned child whose inheritance fails gives back the references it took", async () => {
   const events: string[] = []
   const { hooks, reservations, retired, ended } = recordingHooks(events)
-  const { table } = await parentWithPipe(hooks)
-  const forked = table.forkProcess(PARENT, CHILD, CHILD_PID).catch((error: unknown) => error)
+  const { table, read, write } = await parentWithPipe(hooks)
+  const spawned = table
+    .spawnProcess(PARENT, CHILD, [read, write], 0, { taskPid: CHILD_PID })
+    .catch((error: unknown) => error)
   await settle()
   reservations[0]!.resolve()
   await settle()
   reservations[1]!.reject(new Error("the pipe is gone"))
-  expect(await forked).toBeInstanceOf(Error)
+  expect(await spawned).toBeInstanceOf(Error)
   await settle()
   // The read reservation the child took goes back to the pipe, not only out of the relay's map.
-  const read = reservations[0]!
-  expect(retired.map((retirement) => retirement.holdId)).toEqual([read.holdId])
+  const taken = reservations[0]!
+  expect(retired.map((retirement) => retirement.holdId)).toEqual([taken.holdId])
   expect(retired[0]!.kind).toBe(HeldEndpointKind.PIPE_RING)
-  expect(ended).not.toContain(read.holdId)
+  expect(ended).not.toContain(taken.holdId)
 })
 
 /** The fds a staged table reports as endpoints, which it relays by slot. */
