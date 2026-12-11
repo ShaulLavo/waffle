@@ -1408,7 +1408,9 @@ return t && t.id === ${JSON.stringify(transition.id)} && t.acknowledgedThrough =
         this.teardownDeadline(),
       )
       if (record(observed) && observed.phase === "terminal" && observed.failure)
-        throw new ObservationFailure(`Teardown reporting failed: ${String(observed.failure)}`)
+        throw new ObservationFailure(
+          `Teardown reporting failed: ${typeof observed.failure === "string" ? observed.failure : JSON.stringify(observed.failure)}`,
+        )
       await abortable(Bun.sleep(10), signal)
     }
   }

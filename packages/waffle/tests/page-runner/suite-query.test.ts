@@ -8,6 +8,7 @@ import {
   type SuiteCase,
 } from "../../testing/page-runner/suite-host.js"
 import { RUNNER_TMPDIR_LAYOUT, scratchTemplate } from "../../testing/browser-tmpdir.js"
+import { describeValue } from "../support/describe-value.js"
 
 async function queryFixture(query: unknown, inspect?: (url: URL) => Promise<void>, worker = false) {
   const root = await mkdtemp(scratchTemplate("wq-", { layout: RUNNER_TMPDIR_LAYOUT }))
@@ -112,7 +113,7 @@ const malformed = [
   { [Symbol("query")]: "value" },
 ]
 for (const value of malformed) {
-  test(`malformed or reserved query fails before case binding: ${String(value)}`, async () => {
+  test(`malformed or reserved query fails before case binding: ${describeValue(value)}`, async () => {
     const { result, urls } = await queryFixture(() => value)
     expect(result.exit).toBe(2)
     expect(result.documents.some((document) => document.group === "query")).toBe(false)

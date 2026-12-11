@@ -28,7 +28,7 @@ class FakeTree {
   attaches = 0
   scope(rootIno: number): AttachedSocketScope {
     this.attaches++
-    const calls: Record<string, (...args: any[]) => Promise<unknown>> = {
+    const calls: Record<string, (...args: never[]) => Promise<unknown>> = {
       bindSocketPath: async (_root: number, path: string, lease: number) => {
         this.onBind?.()
         await this.gate
@@ -64,7 +64,7 @@ class FakeTree {
       root: 0,
       rootIno,
       client: {
-        asyncCall: (operation, args) => calls[operation]!(...args),
+        asyncCall: (operation, args) => calls[operation]!(...(args as never[])),
         dispose: () => this.closed++,
       },
     }

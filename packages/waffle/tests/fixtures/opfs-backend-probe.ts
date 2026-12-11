@@ -750,6 +750,10 @@ switch (process.argv[2]) {
   case "detached":
     console.log(JSON.stringify(await probeDetachedClose()))
     process.exit(0)
+  case undefined:
+  default:
+    // The remaining probes are selected below.
+    break
 }
 
 if (process.argv[2] === "kernel-close-loss") {

@@ -413,7 +413,7 @@ async function killUnsettledBrowser(
 ): Promise<void> {
   if (processes?.recordError !== undefined)
     console.error(
-      `${unsettled.message}; recording its processes failed: ${String(processes.recordError)}`,
+      `${unsettled.message}; recording its processes failed: ${processes.recordError instanceof Error ? processes.recordError.message : typeof processes.recordError}`,
     )
   if (!processes?.recorded) throw unsettled
   const members = await readBounded(() => processes.members(), "process inventory", unsettled)

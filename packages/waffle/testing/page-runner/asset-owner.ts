@@ -144,10 +144,7 @@ export class AssetOwner {
       headers: {
         ...assetHeaders,
         ...(workerScope ? { "Service-Worker-Allowed": workerScope } : {}),
-        "Content-Type":
-          typeof asset === "string"
-            ? "application/javascript"
-            : asset?.type || "application/octet-stream",
+        "Content-Type": assetContentType(asset),
       },
     })
   }
@@ -248,4 +245,11 @@ export class AssetOwner {
       return false
     }
   }
+}
+
+function assetContentType(asset: Blob | string | undefined): string {
+  if (typeof asset === "string") return "application/javascript"
+  // A Blob without a declared type has an empty `type`.
+  if (asset === undefined || asset.type === "") return "application/octet-stream"
+  return asset.type
 }

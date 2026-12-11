@@ -26,6 +26,7 @@ import {
   startOwnershipPeer,
 } from "./gpu-regrant-browser.js"
 import { bracketProof, screenshotEnd } from "./gpu-admission-browser.js"
+import { describeValue } from "./support/describe-value.js"
 
 async function ownershipPhase(
   page: Page,
@@ -78,7 +79,7 @@ export async function startHeldOwnership(page: Page) {
   const armed = record(
     await invoke(page, "serviceCommand", ["ownership-arm", { token, surface, mode: "disposal" }]),
   )
-  if (armed.observerError) throw new Error(String(armed.observerError))
+  if (armed.observerError) throw new Error(describeValue(armed.observerError))
   const auditControl = await invoke(page, "activeDisposalAuditControl")
   await invoke(page, "feedTriangle", ["\n", 2])
   await until(

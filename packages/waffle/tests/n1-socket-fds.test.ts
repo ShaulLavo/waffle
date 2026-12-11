@@ -1101,9 +1101,8 @@ test("I7: fork rebinding atomically rejects different-OFD and same-OFD dup2 repl
       const forkKey = await kernelLane.forkEnterChild(parentIdentity.laneId, childPid, childPid)
       parentWasi.descriptors.enterForkChild()
       // No stale binding survives: each replaced number holds the child's own adoption.
-      ;[fdA, fdBRo, fdC, fdD].forEach((fd, index) =>
-        expectRebound(parentWasi.descriptors, fd, staleIncs[index]),
-      )
+      for (const [index, fd] of [fdA, fdBRo, fdC, fdD].entries())
+        expectRebound(parentWasi.descriptors, fd, staleIncs[index])
       expect(parentWasi.descriptors.get(fdKeep)).toBeDefined()
 
       // Inside fork child mode, a dup2 on fdKeep allocates a brand-new slotIncarnation.
@@ -1119,9 +1118,8 @@ test("I7: fork rebinding atomically rejects different-OFD and same-OFD dup2 repl
 
       // Restored parent table still has fdKeep intact, and stale replaced slots are re-adopted.
       expect(parentWasi.descriptors.get(fdKeep)).toBeDefined()
-      ;[fdA, fdBRo, fdC, fdD].forEach((fd, index) =>
-        expectRebound(parentWasi.descriptors, fd, staleIncs[index]),
-      )
+      for (const [index, fd] of [fdA, fdBRo, fdC, fdD].entries())
+        expectRebound(parentWasi.descriptors, fd, staleIncs[index])
 
       parentFs.client.closeFdSync(peerC)
       parentFs.client.closeFdSync(sA!.fd)
