@@ -31,13 +31,7 @@ import {
   splitWord,
   stopped,
 } from "./cursor-word.js"
-import {
-  CELL_EPOCH,
-  CELL_INDEX,
-  CELL_TAG_SHIFT,
-  CELL_WORDS,
-  type PipePublicationRegistry,
-} from "./registry.js"
+import { CELL_INDEX, CELL_TAG_SHIFT, CellWord, type PipePublicationRegistry } from "./registry.js"
 
 // Pipe control words (0-23), write sequence (24), source selection (32), relay handoff
 // generation (40, see PipeState.handoff) and the layout word (44).
@@ -59,22 +53,28 @@ const ABANDONED_RESERVATION = -1n
 // Ring storage is paged, as in Linux's pipe_buffer ring: a ring keeps its full virtual
 // capacity, but holds physical pages only for unread data. See docs/architecture.md.
 const PAGE_LIMIT = 4096
-/** An int32 word: a pool's used count, each word of its bitmap, and a reserved-page hint. */
-const WORD_BYTES = 4
-/** A page-table entry is one 64-bit word, also read as two int32 halves (`LOW`, `HIGH`). */
+/** A page-table entry is one 64-bit word, also read as two int32 halves (`LOW`, `HIGH`).
+ * The index math is in `enum`s so bundlers inline it into reads and writes. */
 const PAGE_ENTRY_BYTES = 8
-const PAGE_ENTRY_WORDS = 2
+enum PageEntry {
+  Words = 2,
+}
 /** A write record: its 64-bit ticket, then its 32-bit end position. */
 const RECORD_BYTES = 16
 /** One record, in elements of the ticket (int64) and end (uint32) views. */
-const RECORD_TICKETS = 2
-const RECORD_WORDS = 4
-const RECORD_END_WORD = 2
+enum RecordStride {
+  Tickets = 2,
+  Words = 4,
+}
+/** Word indexes within a record, in the end view. */
+enum RecordWord {
+  End = 2,
+}
 const RECORD_PAGE_LIMIT = 64
 /** Private pages per writer slot and kind: a stuck or greedy writer never starves another. */
 const RESERVED_PAGES = 2
 /** Bytes of one page map's reserved-page hints. A ring has two maps: payload and records. */
-const HINT_BYTES = RESERVED_PAGES * WORD_BYTES
+const HINT_BYTES = RESERVED_PAGES * Int32ArrayConstructor.BYTES_PER_ELEMENT
 const PAGE_MAPS = 2
 /** Shared pages writers leave free, so relay deliveries always make progress. */
 const DELIVERY_RESERVE = 2
@@ -127,7 +127,7 @@ export function pipeLayout(capacity: number, maxWriters: number, maxReaders: num
   let at = HEADER + (maxWriters + maxReaders) * ringBytes
   const pool = (shared: number): PoolLayout => {
     const control = at
-    at += WORD_BYTES * (1 + Math.ceil(shared / 32))
+    at += Int32ArrayConstructor.BYTES_PER_ELEMENT * (1 + Math.ceil(shared / 32))
     return { control, shared, ids: shared + RESERVED_PAGES * maxWriters, base: 0 }
   }
   const bytePool = pool(pages + DELIVERY_RESERVE),
@@ -217,7 +217,7 @@ class PagePool {
     this.used = new Int32ArrayConstructor(buffer, layout.control, 1)
     this.bits = new Int32ArrayConstructor(
       buffer,
-      layout.control + WORD_BYTES,
+      layout.control + Int32ArrayConstructor.BYTES_PER_ELEMENT,
       Math.ceil(layout.shared / 32),
     )
     const tail = layout.shared % 32
@@ -304,7 +304,7 @@ class PageMap {
     this.wrapMask = counterBits === 32 ? -1 : (1 << counterBits) - 1
   }
   private id(page: number): number {
-    return atomicsLoad(this.words, page * PAGE_ENTRY_WORDS + LOW)
+    return atomicsLoad(this.words, page * PageEntry.Words + LOW)
   }
   private page(position: number): number {
     return (position >>> this.unitShift) & this.pageMask
@@ -324,7 +324,7 @@ class PageMap {
       id = this.id(page)
     if (!id) return -1
     const lap = this.lap(position),
-      tag = atomicsLoad(this.words, page * PAGE_ENTRY_WORDS + HIGH)
+      tag = atomicsLoad(this.words, page * PageEntry.Words + HIGH)
     if (tag !== lap && tag !== ((lap + 1) & this.lapMask)) return -1
     return id - 1
   }
@@ -524,8 +524,12 @@ export function pipeSpace(
     bytePool: new PagePool(buffer, bytePool, scavenge),
     recordPool: new PagePool(buffer, recordPool, scavenge),
     payload: new Uint8ArrayConstructor(buffer, bytePool.base, bytePool.ids * pageBytes),
-    tickets: new BigInt64ArrayConstructor(buffer, recordPool.base, recordSlots * RECORD_TICKETS),
-    ends: new Uint32ArrayConstructor(buffer, recordPool.base, recordSlots * RECORD_WORDS),
+    tickets: new BigInt64ArrayConstructor(
+      buffer,
+      recordPool.base,
+      recordSlots * RecordStride.Tickets,
+    ),
+    ends: new Uint32ArrayConstructor(buffer, recordPool.base, recordSlots * RecordStride.Words),
   }
 }
 export function length(chunks: readonly Uint8Array[]): number {
@@ -608,7 +612,7 @@ export class Ring {
     let at = offset + RING_HEADER
     const table = (count: number): { entries: BigInt64Array; words: Int32Array } => {
       const entries = new BigInt64ArrayConstructor(buffer, at, count),
-        words = new Int32ArrayConstructor(buffer, at, count * PAGE_ENTRY_WORDS)
+        words = new Int32ArrayConstructor(buffer, at, count * PageEntry.Words)
       at += count * PAGE_ENTRY_BYTES
       return { entries, words }
     }
@@ -754,7 +758,7 @@ export class Ring {
       // The cell's epoch word still carries the reference's tag (registry.current, inlined).
       const ref = mapped - 1
       if (
-        atomicsLoad(this.cellWords!, (ref & CELL_INDEX) * CELL_WORDS + CELL_EPOCH) >>>
+        atomicsLoad(this.cellWords!, (ref & CELL_INDEX) * CellWord.Stride + CellWord.Epoch) >>>
           CELL_TAG_SHIFT ===
         ref >>> CELL_TAG_SHIFT
       )
@@ -888,12 +892,12 @@ export class Ring {
     if (index === recordCounter(this.load(0))) return undefined
     const slot = this.recordSlot(index)
     if (slot < 0) return undefined
-    const end = this.space.ends[slot * RECORD_WORDS + RECORD_END_WORD]!
+    const end = this.space.ends[slot * RecordStride.Words + RecordWord.End]!
     return {
       index,
       end,
       remaining: (end - position) >>> 0,
-      ticket: atomicsLoad(this.space.tickets, slot * RECORD_TICKETS),
+      ticket: atomicsLoad(this.space.tickets, slot * RecordStride.Tickets),
     }
   }
   private recordSlot(record: number): number {
@@ -954,8 +958,8 @@ export class Ring {
     pipePause("write.reserved")
     this.copyIn(chunks, position, count)
     const slot = this.recordSlot(record)
-    atomicsStore(this.space.tickets, slot * RECORD_TICKETS, ticket)
-    this.space.ends[slot * RECORD_WORDS + RECORD_END_WORD] = (position + count) >>> 0
+    atomicsStore(this.space.tickets, slot * RecordStride.Tickets, ticket)
+    this.space.ends[slot * RecordStride.Words + RecordWord.End] = (position + count) >>> 0
     pipePause("write.copied")
     // Payload AND record metadata become visible in one canonical CAS. Revocation captures
     // precisely this committed prefix; unused tickets never block readers behind a zombie.
@@ -1052,7 +1056,8 @@ export class Ring {
       return writtenFlags & 1 ? 0 : -PipeErrno.AGAIN
     const slot = this.recordSlot(record)
     if (slot < 0) return -PipeErrno.AGAIN
-    const remaining = (this.space.ends[slot * RECORD_WORDS + RECORD_END_WORD]! - position) >>> 0
+    const remaining =
+      (this.space.ends[slot * RecordStride.Words + RecordWord.End]! - position) >>> 0
     // A stale view can read a reused record; clamp so it never copies past committed bytes.
     const count = Math.min(length(chunks), remaining, (written - position) >>> 0)
     if (!count) return -PipeErrno.AGAIN

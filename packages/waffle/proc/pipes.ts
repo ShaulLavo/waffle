@@ -1243,7 +1243,9 @@ export class PipeController {
         options.registry?.wake ??
         options.wake ??
         (options.allocateShared
-          ? new Int32ArrayConstructor(options.allocateShared(ENDPOINT_CELL_BYTES))
+          ? new Int32ArrayConstructor(
+              options.allocateShared(Int32ArrayConstructor.BYTES_PER_ELEMENT),
+            )
           : defaultPipeWake())
       if (!isSharedArrayBuffer(typedArrayBuffer(wake)) || typedArrayLength(wake) !== 1)
         throw new TypeError("pipe wake must be one shared int32")

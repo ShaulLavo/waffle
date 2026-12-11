@@ -22,9 +22,8 @@ import {
  */
 
 export const LANE_CONTROL_BYTES = 4096
-const LANE_WORD_BYTES = 4
 /** The control header in int32 words; the payload starts at this word. */
-export const LANE_CONTROL_WORDS = LANE_CONTROL_BYTES / LANE_WORD_BYTES
+export const LANE_CONTROL_WORDS = LANE_CONTROL_BYTES / Int32Array.BYTES_PER_ELEMENT
 export const LANE_PAYLOAD_BYTES = 65_536
 export const LANE_TOTAL_BYTES = LANE_CONTROL_BYTES + LANE_PAYLOAD_BYTES // 69,632 B (68 KiB)
 export const MAX_ADMITTED_LANES = 30 // 30 * 68 KiB = 2,040 KiB <= 2 MiB RPC lane budget
@@ -648,7 +647,8 @@ export function createLaneView(laneId: number, sab: SharedArrayBuffer): LaneView
 
 /** A lane's watch-cell slice as its own view. */
 export function laneWatchCells(sab: SharedArrayBuffer): Int32Array {
-  return new Int32Array(sab, WORD_WATCH_CELLS_BASE * LANE_WORD_BYTES, WATCH_CELL_WORDS)
+  const offset = WORD_WATCH_CELLS_BASE * Int32Array.BYTES_PER_ELEMENT
+  return new Int32Array(sab, offset, WATCH_CELL_WORDS)
 }
 
 export function storeI64(ctrl: Int32Array, loWord: number, hiWord: number, value: bigint): void {
