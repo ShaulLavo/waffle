@@ -7,7 +7,13 @@ import {
 } from "../proc/directory.js"
 import { directoryState } from "../proc/directory/state.js"
 import { claimOutcome } from "../proc/outcome.js"
-import { serveForkExit, serveForkReserve, type OwnerForkHost } from "../proc/owner/fork.js"
+import {
+  retireForkReservation,
+  serveForkCancel,
+  serveForkExit,
+  serveForkReserve,
+  type OwnerForkHost,
+} from "../proc/owner/fork.js"
 import type { OwnerLaunchPayload } from "../proc/owner/spawn.js"
 import { ProcessExitKind } from "../proc/types.js"
 import { NO_CONTEXT, RunState } from "../proc/directory/admission.js"
@@ -117,7 +123,7 @@ test("status reports the owner's run state, and a zombie keeps only its name, st
   expect(await k.errno({ type: "stat", path: `/proc/${CHILD}` })).toBeUndefined()
 })
 
-test("a fork child that exits without exec keeps the name and ids of the image it forked from", async () => {
+test("a fork zombie keeps its own identity when its parent replaces the image", async () => {
   const k = await kernel()
   const fork = CHILD + 2
   const child = forkChild(k.table, ROOT, fork)
@@ -342,15 +348,11 @@ test("a reaped zombie's kept name goes with the next exit, so fork and exit cycl
   }
 })
 
-/** When the shell in `ownerForkExit` started, in kernel-clock milliseconds. */
+/** The shell started at boot. */
 const SH_STARTED_MS = 0
 
-/**
- * A root running `sh` whose subshell forked and exited without exec through the owner's own
- * `FORK_RESERVE` and `FORK_EXIT` turns, with `/proc` read through a source that exposes the
- * identities it keeps.
- */
-async function ownerForkExit() {
+/** Reserve a subshell through the owner and the kernel's authority lane. */
+async function ownerForkReserve() {
   const lanes = await createKernelEnv()
   cleanup.push(() => lanes.dispose())
   const table = lanes.processTable
@@ -392,12 +394,49 @@ async function ownerForkExit() {
       throw error
     },
   }
-  // `sh -c '(exit 3) & exec sleep 30'`: the subshell forks and exits without exec.
   const fork = await serveForkReserve(env.image, host)
   expect(fork).toBeGreaterThan(0)
   const child = Number(env.image.forkReservation!.childContextKey)
-  const record = table.requireProcess(child)
   expect(source.getProcess(fork)).toBeUndefined()
+  return { table, env, sh, sleep, left, source, fork, child, exitAnother, launched, host }
+}
+
+for (const end of ["cancel", "retire"] as const) {
+  test(`a fork reservation releases its kept identity after ${end}`, async () => {
+    const { table, env, left, source, fork, child, exitAnother, launched, host } =
+      await ownerForkReserve()
+    if (end === "cancel") {
+      expect(await serveForkCancel(env.image, fork, host)).toBe(0)
+    } else {
+      env.image.retired = true
+      expect(await retireForkReservation(env.image, host)).toBe(true)
+    }
+    expect(table.getProcess(child)).toBeUndefined()
+    expect(source.getProcess(fork)).toBeUndefined()
+    expect(launched).toHaveLength(0)
+    // Retirement ran while the row was still reserved. The next sweep sees it released.
+    expect(left.has(child)).toBe(true)
+    await exitAnother(45)
+    expect(left.has(child)).toBe(false)
+  })
+}
+
+test("a live thread row cannot retain a departed context's identity", async () => {
+  const k = await kernel()
+  const thread = k.rows.thread(k.child, CHILD + 2)
+  k.rows.bindContext(thread, SECOND)
+  const left = new Map<number, ProcIdentity>()
+  const source = new ProcfsSource(k.table, left)
+  await source.setDirectory(ROOT, k.rows.directory)
+  await k.table.exitProcess(SECOND)
+  expect(left.has(SECOND)).toBe(false)
+})
+
+/** The subshell in `sh -c '(exit 3) & exec sleep 30'` exits without exec. */
+async function ownerForkExit() {
+  const { table, env, sh, sleep, left, source, fork, child, exitAnother, launched, host } =
+    await ownerForkReserve()
+  const record = table.requireProcess(child)
   table.setCaller(child, { ...CALLER, uid: 123, gid: 456 })
   expect(record.started).toBeGreaterThan(SH_STARTED_MS)
   expect(await serveForkExit(env.image, fork, ProcessExitKind.EXITED, 3, host, { id: 1 })).toBe(

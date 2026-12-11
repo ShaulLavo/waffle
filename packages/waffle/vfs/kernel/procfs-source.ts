@@ -41,10 +41,8 @@ export class ProcfsSource implements ProcfsHooks {
   /** Loaded with the first root, so a page that runs no process never loads it. */
   private rows: ProcRows | undefined
   /**
-   * @param left The identities of contexts that left while a row still names them. A process
-   * frees its descriptors at exit but, as Linux keeps `comm` and credentials until reap, its
-   * zombie keeps its name. Each context exit drops the entries no row names any more, so the map
-   * never holds more than the rows plus the context that just left.
+   * @param left Identity only, without descriptors. A published leader names the context
+   * of its zombie. Before publication a fork reservation holds the child's pid instead.
    */
   constructor(
     private readonly contexts: FsContextTable,
@@ -182,9 +180,9 @@ export class ProcfsSource implements ProcfsHooks {
   }
 
   /**
-   * Keep a leaving context's identity, and drop every kept one no row names any more. The kernel
-   * does not see a reap, so a reaped zombie's entry goes here, at the next context exit, not at
-   * the reap itself; the map holds at most the rows plus the context that just left.
+   * Keep an identity while a published leader names its context or a reservation holds its
+   * pid. The kernel sees neither the reap nor the reservation release. The next context exit
+   * sweeps both, so the map stays bounded by the directory rows.
    */
   private keepLeaving(proc: Readonly<FsContext>): void {
     const rows = this.rows

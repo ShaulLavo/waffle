@@ -59,9 +59,14 @@ function rowWords(table: SlotTable, slot: number): bigint[] {
   return CAPTURED_WORDS.map((index) => atomicsLoad(table.words, base + index))
 }
 
-function isAnchor(table: SlotTable, slot: number, pid: number): boolean {
+function isAnchor(
+  table: SlotTable,
+  slot: number,
+  pid: number,
+  token = slotToken(table, slot),
+): boolean {
   return (
-    slotToken(table, slot) === phaseToken(pid, RowPhase.LIVE) &&
+    token === phaseToken(pid, RowPhase.LIVE) &&
     slotWord(table, slot, PROCESS_ID, pid) === pid &&
     slotWord(table, slot, PROCESS_KIND, pid) === ProcessKindWord.LEADER
   )
@@ -153,7 +158,8 @@ export function collectProcIdentities(
     const pid = Number(token >> 32n)
     if (pid <= 0) continue
     if (token === phaseToken(pid, RowPhase.RESERVED)) reserved.add(pid)
-    if (token !== phaseToken(pid, RowPhase.LIVE)) continue
+    // Only a published leader supplies a process identity. Thread rows cannot keep one.
+    if (!isAnchor(table, slot, pid, token)) continue
     const context = slotWord(table, slot, PROCESS_CONTEXT, pid)
     if (context !== undefined) contexts.add(context)
   }
