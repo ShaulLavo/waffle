@@ -2130,8 +2130,11 @@ for (const completion of [
   })
 }
 
-test("disposal observes every fence when a child controller's quiesce throws synchronously", async () => {
+// The child's retirement takes its failed fence and reports it; suspension, which begins the
+// same fence, leaves that report to retirement.
+test("disposal observes every fence when a child controller's quiesce throws synchronously, and reports its failure once", async () => {
   const failure = new Error("synchronous adapter fence failure")
+  const reported: unknown[] = []
   const unhandled: unknown[] = []
   const onUnhandled = (reason: unknown) => unhandled.push(reason)
   process.on("unhandledRejection", onUnhandled)
@@ -2155,7 +2158,7 @@ test("disposal observes every fence when a child controller's quiesce throws syn
     identities,
     table,
     registry,
-    onError() {},
+    onError: (error) => reported.push(error),
     filesystem: spawnableFilesystem({
       connect(identity) {
         const { client, server } = connectFilesystemIdentity(identity)
@@ -2189,12 +2192,47 @@ test("disposal observes every fence when a child controller's quiesce throws syn
     // Unhandled rejections are reported after the microtask queue drains.
     await new Promise<void>((resolve) => setTimeout(resolve, 0))
     expect(unhandled).toEqual([])
+    const failures = reported.flatMap((error) =>
+      error instanceof AggregateError ? error.errors : [error],
+    )
+    expect(failures.filter((error) => error === failure)).toHaveLength(1)
   } finally {
     process.off("unhandledRejection", onUnhandled)
     for (const port of channels) port.close()
     restoreWorker()
     disarm()
   }
+})
+
+// An external root reserved without activating the supervisor has no retirement to take its fence,
+// so suspension reports that fence's failure itself.
+test("suspension reports a failed fence that no retirement takes", async () => {
+  const identities = new ProcessIdentityAllocator(),
+    table = new ProcessTable(identities)
+  const failure = new Error("unsupervised fence failed")
+  const reported: unknown[] = []
+  const broker = new BrowserProcessBroker({
+    processOwnerWorker: inProcessOwner().source,
+    reservations: testReservations(),
+    identities,
+    table,
+    registry: new ExecutableRegistry(),
+    onError: (error) => reported.push(error),
+    filesystem: unusedFilesystem(),
+    launch() {
+      throw new Error("unused")
+    },
+  })
+  broker.reserveRoot({}, { quiesce: () => Promise.reject(failure) })
+  const disposed = await bounded(broker.dispose()).then(
+    () => undefined,
+    (error: unknown) => error,
+  )
+  expect(disposed).toBe(failure)
+  const failures = reported.flatMap((error) =>
+    error instanceof AggregateError ? error.errors : [error],
+  )
+  expect(failures.filter((error) => error === failure)).toHaveLength(1)
 })
 
 // Suspension revokes a generic guest's filesystem itself; this guest has no notification bridge.

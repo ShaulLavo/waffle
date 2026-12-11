@@ -182,6 +182,8 @@ export class BrowserProcessBroker {
   private readonly served: ServedAttachments
   private readonly images: ProcessImages
   private readonly fences = new Map<number, Promise<void>>()
+  /** Fences the supervisor took for a retirement, which reports their failure itself. */
+  private readonly retirementFences = new WeakSet<Promise<void>>()
   private readonly diagnostics: StartupDiagnostics
   private readonly admission: SenderAdmission
   private readonly descriptors: DescriptorTransport
@@ -525,7 +527,7 @@ export class BrowserProcessBroker {
                 true)
             )
           },
-          quiesce: (pid) => this.quiesceProcess(pid),
+          quiesce: (pid) => this.retirementFence(pid),
           retire: (pid) => this.retireProcess(pid),
           stopImage: (pid, generation, active) => this.stopImage(pid, generation, active),
           commitReplacement: (pid, generation, resolved) =>
@@ -1069,6 +1071,11 @@ export class BrowserProcessBroker {
     const identity = (transport.data as { filesystem?: FilesystemIdentity } | undefined)?.filesystem
     if (identity) this.options.filesystem.publishImage?.(identity, argv, exePath)
   }
+  private retirementFence(pid: number): void | Promise<void> {
+    const fence = this.quiesceProcess(pid)
+    if (fence) this.retirementFences.add(fence)
+    return fence
+  }
   private quiesceProcess(pid: number): void | Promise<void> {
     if (this.images.has(pid) && !this.rootDirectories.hasRoot(pid))
       return this.images.quiesceFinal(pid)
@@ -1234,7 +1241,9 @@ export class BrowserProcessBroker {
       pids,
       (pid) => this.quiesceProcess(pid),
       this.fences,
-      (error) => this.report(error),
+      (fence, error) => {
+        if (!this.retirementFences.has(fence)) this.report(error)
+      },
     )
     // Both run whatever the other throws; disposal reports every failure after its full teardown.
     const steps = [() => this.transport.dispose(), () => this.supervisor?.dispose()]
