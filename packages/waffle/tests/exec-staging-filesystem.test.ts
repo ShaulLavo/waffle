@@ -1088,7 +1088,9 @@ test("a source killed while its successor's attach is held finishes retiring onl
   // The physical stop still runs: the source's Worker terminates during the held attach.
   await until(() => !f.workers.includes(image.worker), "source worker stop")
   expect(f.supervisor.jobRetired(job)).toBe(false)
-  expect(f.processTable.requireProcess(successor).fds.listEntries()).toHaveLength(1)
+  const pending = f.processTable.requireProcess(successor)
+  expect(pending.staged).toBe(true)
+  expect(pending.fds.listEntries()).toHaveLength(0)
   held.resolve()
   await admitted
   await until(() => f.supervisor.jobRetired(job), "source retirement")
@@ -2133,9 +2135,11 @@ test("a refused threaded successor can retry the same generation before collecti
       return reservations.admit(plan)
     },
   })
-  const bytes = guestModule({ imports: [{ module: "wasi", name: "thread-spawn", params: [0x7f] }] })
-  const threaded = new WebAssembly.Module(bytes)
-  declareThreadModule(threaded, inspectThreadSource(bytes)!)
+  const threadSource = guestModule({
+    imports: [{ module: "wasi", name: "thread-spawn", params: [0x7f] }],
+  })
+  const threaded = new WebAssembly.Module(threadSource)
+  declareThreadModule(threaded, inspectThreadSource(threadSource)!)
   f.registry.register("threaded", {
     adapter: "fixture",
     module: threaded,

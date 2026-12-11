@@ -1,3 +1,4 @@
+import { selectForClone } from "./fd-selection.js"
 import { FDFLAG_APPEND, FDFLAG_NONBLOCK, FDFLAG_SYNC } from "../../core/fd-flags.js"
 import { FIRST_PREOPEN_FD, type SlotTargetBinding } from "../../core/fd-numbering.js"
 import { NodeKinds } from "../../core/node-kinds.js"
@@ -51,7 +52,7 @@ export class ExecReservation {
     readonly source: FsContext,
     selection: ExecSelection,
   ) {
-    const { entries, targets } = source.fds.selectForClone(selection.fds, selection)
+    const { entries, targets } = selectForClone(source.fds, selection.fds, selection)
     this.selected = entries
     this.targets = targets
     this.exact = selection.streams !== undefined

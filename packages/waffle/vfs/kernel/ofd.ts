@@ -1,3 +1,4 @@
+import { exportsBySlot, selectForClone } from "./fd-selection.js"
 import { OpenAccess } from "../../core/open-access.js"
 import { Errno, VfsErrnoError } from "../errno.js"
 import type { LockIdentity, VfsLockManager } from "../locks.js"
@@ -538,21 +539,6 @@ export interface ProcessFdTableOptions {
  * refcounted OFDs, enforces POSIX close-any record-lock release, and supports atomic `fork`.
  */
 const EMPTY_DIRTY_SLOTS: ReadonlySet<number> = new Set()
-
-/** Refuse spawn targets that are not one distinct non-negative fd per cloned entry. */
-function requireDistinctTargets(targets: readonly number[], count: number): void {
-  if (targets.length !== count) {
-    throw new VfsErrnoError(Errno.EINVAL, "Spawn targets do not match the cloned descriptors")
-  }
-  const seen = new Set<number>()
-  for (let index = 0; index < targets.length; index++) {
-    const target = targets[index]!
-    if (!Number.isInteger(target) || target < 0 || seen.has(target)) {
-      throw new VfsErrnoError(Errno.EINVAL, `Invalid spawn target descriptor ${target}`)
-    }
-    seen.add(target)
-  }
-}
 
 export class ProcessFdTable {
   readonly lockOwnerPid: number
@@ -1416,7 +1402,7 @@ export class ProcessFdTable {
     const limit = options.slotTable
       ? Math.min(MAX_OPEN_FDS_PER_PROCESS, options.slotTable.capacity)
       : MAX_OPEN_FDS_PER_PROCESS
-    const { entries, targets } = this.selectForClone(fds, options, limit)
+    const { entries, targets } = selectForClone(this, fds, options, limit)
     return this.retainInto(entries, targets, {
       lockOwnerPid: options.lockOwnerPid,
       slotTable: options.slotTable,
@@ -1425,35 +1411,6 @@ export class ProcessFdTable {
       onLastRef: options.onLastRef ?? this.onLastRef,
       endpointHolds: this.holdHooks,
     })
-  }
-
-  /** Validate a requested placement without taking references or allocating slots. */
-  selectForClone(
-    fds: readonly number[],
-    options: {
-      readonly expectedIncarnations?: readonly number[]
-      readonly targets?: readonly number[]
-    },
-    limit = MAX_OPEN_FDS_PER_PROCESS,
-  ): { entries: ProcessFdEntry[]; targets: readonly number[] } {
-    if (fds.length > limit) {
-      throw new VfsErrnoError(Errno.EMFILE, "Process file descriptor limit reached")
-    }
-    const expectedIncarnations = options.expectedIncarnations
-    const entries = fds.map((fd, index) => {
-      const entry = this.require(fd)
-      const expectedInc = expectedIncarnations?.[index]
-      if (expectedInc !== undefined && expectedInc !== 0 && entry.slotIncarnation !== expectedInc) {
-        throw new VfsErrnoError(Errno.EBADF, `Descriptor ${fd} slot incarnation mismatch`)
-      }
-      if (!this.exportsBySlot(entry)) {
-        throw new VfsErrnoError(Errno.EBADF, `Bad file descriptor ${fd}`)
-      }
-      return entry
-    })
-    const targets = options.targets ?? Array.from(fds, (_fd, index) => index)
-    requireDistinctTargets(targets, fds.length)
-    return { entries, targets }
   }
 
   /**
@@ -1488,7 +1445,7 @@ export class ProcessFdTable {
       if (seen.has(fd)) continue
       seen.add(fd)
       const entry = this.require(fd)
-      if (!this.exportsBySlot(entry)) {
+      if (!exportsBySlot(this, entry)) {
         throw new VfsErrnoError(Errno.EBADF, `Bad file descriptor ${fd}`)
       }
       entries.push(entry)
@@ -1501,16 +1458,6 @@ export class ProcessFdTable {
       onLastRef: options.onLastRef ?? this.onLastRef,
       endpointHolds: this.holdHooks,
     })
-  }
-
-  /**
-   * Whether a spawn or exec may clone `entry` by its slot: a VFS, socket, ring-held, or FIFO
-   * description. Any other endpoint reaches a child only through the lane that bound it.
-   */
-  private exportsBySlot(entry: ProcessFdEntry): boolean {
-    const kind = entry.ofd.resource.kind
-    if (kind === OfdResourceKind.VFS || kind === OfdResourceKind.SOCKET_END) return true
-    return this.relaysBySlot(entry.ofd)
   }
 
   /**
