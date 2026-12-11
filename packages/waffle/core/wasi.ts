@@ -1168,12 +1168,15 @@ export class Wasi {
           return typeof requestedTimes(atim, mtim, flags) === "number" ? EINVAL : SUCCESS
         },
       ),
+      // A positioned read or write checks its offset before the descriptor's kind: one outside
+      // 0..2^53-1, the file offsets the runtime holds, is EINVAL whatever the descriptor is, as
+      // Linux's `pread64` and `pwrite64` refuse a negative position on any descriptor.
       fd_pread: this.descriptorCall(
         RIGHT_FD_READ | RIGHT_FD_SEEK,
         (resource, iovs: number, count: number, offset: bigint, nreadPtr: number) => {
+          if (!isSupportedFileSize(offset)) return EINVAL
           if (resource.kind === NodeKinds.DIRECTORY) return EISDIR
           if (resource.kind === NodeKinds.DEVICE && resource.virtualFile) {
-            if (offset < 0n) return EINVAL
             return wasiWriteResult(
               this.state,
               readVirtualFileBytes(
@@ -1185,7 +1188,6 @@ export class Wasi {
             )
           }
           if (resource.kind !== NodeKinds.FILE) return ESPIPE
-          if (offset < 0n) return EINVAL
           return this.runInterruptibleIo(
             () => this.readIn(resource, this.iovecs(iovs, count), Number(offset)),
             nreadPtr,
@@ -1195,10 +1197,10 @@ export class Wasi {
       fd_pwrite: this.descriptorCall(
         RIGHT_FD_WRITE | RIGHT_FD_SEEK,
         (resource, iovs: number, count: number, offset: bigint, nwrittenPtr: number) => {
+          if (!isSupportedFileSize(offset)) return EINVAL
           if (resource.kind === NodeKinds.DIRECTORY) return EISDIR
           if (resource.kind === NodeKinds.DEVICE && resource.virtualFile) return EACCES
           if (resource.kind !== NodeKinds.FILE) return ESPIPE
-          if (offset < 0n) return EINVAL
           return this.runInterruptibleIo(
             () => this.writeOut(resource, iovs, count, Number(offset)),
             nwrittenPtr,

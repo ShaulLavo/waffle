@@ -90,14 +90,17 @@ for (const name of transfers) {
       directory.rightsBase = 0n
       expect(f.transfer(name, 3, -1n, -1, -1)).toBe(76)
       directory.rightsBase = allRights
-      expect(f.transfer(name, 3, -1n, -1, -1)).toBe(31)
-      expect(f.traces).toHaveLength(4)
+      // A positioned transfer checks its offset before the descriptor's kind.
+      const positioned = name === "fd_pread" || name === "fd_pwrite"
+      expect(f.transfer(name, 3, -1n, -1, -1)).toBe(positioned ? 28 : 31)
+      expect(f.transfer(name, 3, 0n, -1, -1)).toBe(31)
+      expect(f.traces).toHaveLength(5)
       expect(f.diagnostics).toEqual([])
     })
   })
 }
 
-test("positioned transfers require seek rights and reject streams before negative offsets", () => {
+test("positioned transfers require seek rights and check the offset before rejecting streams", () => {
   using((f) => {
     const descriptor = f.wasi.descriptors.get(f.fd)!
     descriptor.rightsBase = allRights & ~4n
@@ -106,7 +109,10 @@ test("positioned transfers require seek rights and reject streams before negativ
       expect(f.transfer(name, 0, -1n, -1, -1)).toBe(76)
     }
     f.wasi.descriptors.get(0)!.rightsBase = allRights
-    for (const name of ["fd_pread", "fd_pwrite"]) expect(f.transfer(name, 0, -1n, -1, -1)).toBe(70)
+    for (const name of ["fd_pread", "fd_pwrite"]) {
+      expect(f.transfer(name, 0, -1n, -1, -1)).toBe(28)
+      expect(f.transfer(name, 0, 0n, -1, -1)).toBe(70)
+    }
     descriptor.rightsBase = allRights
     expect(f.transfer("fd_pread", f.fd, -1n, -1, -1)).toBe(28)
     expect(f.transfer("fd_pwrite", f.fd, -1n, -1, -1)).toBe(28)
