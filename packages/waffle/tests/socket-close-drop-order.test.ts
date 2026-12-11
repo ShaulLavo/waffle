@@ -71,9 +71,11 @@ class HeldDrops {
 /** Resolves once `call` settled or the router holds it behind a published drop. */
 async function settledOrFenced<T>(h: NetTestHarness, call: Promise<T>): Promise<void> {
   let settled = false
-  void call.finally(() => {
+  const markSettled = () => {
     settled = true
-  })
+  }
+  // Only marks settlement: the caller awaits `call` itself, so its outcome surfaces there.
+  void call.then(markSettled, markSettled)
   const deadline = Date.now() + HANG_CAP_MS
   while (!settled && h.router.fencedCallCount === 0) {
     if (Date.now() > deadline) throw new Error("the call neither settled nor waited on a drop")
