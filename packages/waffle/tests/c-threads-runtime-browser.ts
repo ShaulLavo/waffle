@@ -15,7 +15,7 @@ export type CThreadsRuntimeMode = "pair" | "repeat" | "nested"
 export const cThreadArtifactSha256 =
   "192fab10c4bea25361414023dc578f8f8fb25bf664a9c61d5ebd931dfe0e9167"
 export const cThreadReceiptSha256 =
-  "f9f51b8e163ec52331624f498aede7c4e89f05807c40101f3b0f609839f89e6b"
+  "026270a30a36894417069c458ceceb4ee7a116c06fce1ca8623396e61b78edb4"
 export const threadGuestControlBytes =
   WAIT_REGISTRATION_WORDS * Int32Array.BYTES_PER_ELEMENT +
   THREAD_TERMINAL_SIGNAL_BYTES +
