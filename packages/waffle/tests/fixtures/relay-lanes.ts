@@ -13,7 +13,6 @@ import {
 } from "../../browser/terminal-output.js"
 import { EAGAIN } from "../../core/control/errno.js"
 import { describeResource, type Stream } from "../../core/descriptors.js"
-import { RIGHT_FD_READ, RIGHT_FD_WRITE, RIGHT_POLL_FD_READWRITE } from "../../core/rights.js"
 import { PipeController, PipePublicationRegistry } from "../../proc/pipes.js"
 import { WorkerPipeBroker } from "../../proc/worker-pipes.js"
 import type { VfsConnection, VfsIdentity } from "../../vfs/runtime-bridge.js"
