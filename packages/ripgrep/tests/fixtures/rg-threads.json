@@ -2,22 +2,13 @@
   "schema": 1,
   "identity": {
     "upstream": "6892bc2b7efe5909cbbeec8f757ed2c4c76b1d30",
-    "patchSha256": "7afdfcb21a08d984b9194445fa1e9656fe88f4f66bc8846354b6b48461bef436",
+    "patchSha256": "902fb2b4507002dd83fd873361fa17f82771978d6b55d1b101570d53a674506a",
     "toolchain": "1.98.1"
   },
   "cases": [
     {
       "name": "literal lines",
-      "args": [
-        "--threads",
-        "4",
-        "--no-heading",
-        "--color",
-        "never",
-        "-n",
-        "needle",
-        "."
-      ],
+      "args": ["-j4", "--no-heading", "--color", "never", "-n", "needle", "."],
       "status": 0,
       "sortedLines": [
         "./d00/f00.txt:18:token7 row17 needle",
@@ -149,13 +140,7 @@
     },
     {
       "name": "counts per file",
-      "args": [
-        "--threads",
-        "4",
-        "-c",
-        "token3",
-        "."
-      ],
+      "args": ["-j4", "-c", "token3", "."],
       "status": 0,
       "sortedLines": [
         "./d00/f00.txt:1",
@@ -253,12 +238,7 @@
     },
     {
       "name": "file list",
-      "args": [
-        "--threads",
-        "4",
-        "--files",
-        "."
-      ],
+      "args": ["-j3", "--files", "."],
       "status": 0,
       "sortedLines": [
         "./d00/f00.txt",
@@ -356,14 +336,7 @@
     },
     {
       "name": "files with case-insensitive matches",
-      "args": [
-        "--threads",
-        "4",
-        "-l",
-        "-i",
-        "needle",
-        "."
-      ],
+      "args": ["-j4", "-l", "-i", "needle", "."],
       "status": 0,
       "sortedLines": [
         "./d00/f00.txt",
@@ -461,18 +434,7 @@
     },
     {
       "name": "glob filter",
-      "args": [
-        "--threads",
-        "4",
-        "--no-heading",
-        "--color",
-        "never",
-        "-n",
-        "-g",
-        "*.rs",
-        "fn handler",
-        "."
-      ],
+      "args": ["-j4", "--no-heading", "--color", "never", "-n", "-g", "*.rs", "fn handler", "."],
       "status": 0,
       "sortedLines": [
         "./d00/f05.rs:5:token12 row4 fn handler()",
@@ -505,17 +467,7 @@
     },
     {
       "name": "hidden and ignored files",
-      "args": [
-        "--threads",
-        "4",
-        "--no-heading",
-        "--color",
-        "never",
-        "-n",
-        "-uu",
-        "needle",
-        "."
-      ],
+      "args": ["-j4", "--no-heading", "--color", "never", "-n", "-uu", "needle", "."],
       "status": 0,
       "sortedLines": [
         "./.hidden/notes.txt:1:needle hidden",
@@ -695,14 +647,7 @@
     },
     {
       "name": "multiline counts",
-      "args": [
-        "--threads",
-        "4",
-        "-c",
-        "-U",
-        "begin[^\\n]*\\n[^\\n]*end",
-        "."
-      ],
+      "args": ["-j4", "-c", "-U", "begin[^\\n]*\\n[^\\n]*end", "."],
       "status": 0,
       "sortedLines": [
         "./d00/f00.txt:3",
@@ -800,12 +745,7 @@
     },
     {
       "name": "no match",
-      "args": [
-        "--threads",
-        "4",
-        "absent-pattern",
-        "."
-      ],
+      "args": ["-j4", "absent-pattern", "."],
       "status": 1,
       "sortedLines": [],
       "stderr": ""

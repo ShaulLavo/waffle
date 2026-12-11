@@ -20,7 +20,7 @@ test("registry utilities select their own catalog, not neighboring cached utilit
 })
 
 test("upstream core utilities select their 0.13.0 English catalogs", () => {
-  for (const name of ["cat", "mkdir", "seq", "tail", "head"]) {
+  for (const name of ["cat", "mkdir", "seq", "tail", "head", "dd"]) {
     assert.deepEqual(selectCatalogs(name, "0.13.0"), [
       "uucore/en-US.ftl",
       "uucore-errors/en-US.ftl",

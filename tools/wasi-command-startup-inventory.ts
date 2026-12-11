@@ -528,7 +528,7 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
       "packages/coreutils/crates/utilities/src/stdio.rs",
       "packages/coreutils/crates/utilities/src/bin/dd.rs",
     ],
-    note: "Unmodified upstream uutils 0.13.0 dd reports progress from a worker thread, so it links the wasm32-wasip1-threads sysroot and waffle-command-cwd.o.",
+    note: "uutils 0.13.0 dd reports progress from a worker thread, so it links the wasm32-wasip1-threads sysroot and waffle-command-cwd.o.",
   },
   {
     id: "coreutils-file-ops-rust",
@@ -795,12 +795,26 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     buildRoute: "packages/ripgrep/scripts/build-rg.ts",
     status: "shared-crt",
     linkedAdmission: "waffle-command-cwd.o",
+    sourceFiles: [
+      "packages/ripgrep/patches/ripgrep-wasi.patch",
+      "packages/ripgrep/scripts/build-rg.ts",
+    ],
+    note: "Packaged single-threaded ripgrep uses shared waffle-command-cwd.o startup.",
+  },
+  {
+    id: "ripgrep-threads-rust",
+    packageName: "ripgrep",
+    producer: "rust-command",
+    commands: ["rg"],
+    buildRoute: "packages/ripgrep/scripts/build-rg.ts",
+    status: "shared-crt",
+    linkedAdmission: "waffle-command-cwd.o",
     target: WASI_THREADS_TARGET,
     sourceFiles: [
       "packages/ripgrep/patches/ripgrep-wasi.patch",
       "packages/ripgrep/scripts/build-rg.ts",
     ],
-    note: "Final-linked wasm32-wasip1-threads ripgrep command using shared waffle-command-cwd.o startup; per-program PWD chdir removed from ripgrep-wasi.patch.",
+    note: "The parallel-search gate builds rg with the wasi-threads feature and the threads sysroot. Its output stays outside the package.",
   },
   {
     id: "jq-upstream-c",

@@ -15,10 +15,10 @@ Copy and convert data between files, pipes and standard streams. The `coreutils`
 
 The guest builds for `wasm32-wasip1-threads`. Each run starts a progress thread, which prints progress and the final record counts, and dd joins it before exiting. A run that copies anything also starts an alarm thread that sleeps in one-second steps and is still sleeping when dd exits; the runtime ends it with the process.
 
-The guest's memory is shared and capped at 256 MiB. A 100 MiB copy peaks at 98 pages (about 6 MiB) with the default block size and at 162 pages (about 10 MiB) with `bs=4M`; the block buffer grows with `bs`.
+The guest uses shared memory with a 256 MiB maximum.
 
 ## Source and verification
 
-Built from [crates/utilities](../crates/utilities) via `bun run --cwd packages/coreutils build:utilities`. `crates/utilities/patches/wasi-utilities.patch` gives dd descriptor 1 directly for standard output, because Rust's standard library cannot duplicate a descriptor on WASI.
+Built from [crates/utilities](../crates/utilities) via `bun run --cwd packages/coreutils build`. `crates/utilities/patches/wasi-utilities.patch` gives dd descriptor 1 directly for standard output, because Rust's standard library cannot duplicate a descriptor on WASI.
 
 `bun run --cwd packages/coreutils test:dd:wasi` runs dd on the default launcher. It compares the output bytes, exit status and final record counts with `fixtures/dd.json`, a recording of native dd built from the same patched source, and checks each thread's start and exit in the runtime's operation diagnostics. Progress text depends on timers and is not compared. After changing the patch, `Cargo.lock`, the toolchain or `tests/helpers/dd-cases.ts`, re-record with `bun run --cwd packages/coreutils record:dd`.

@@ -10,14 +10,17 @@ import {
   stageProgram,
   verifyWasiGuest,
   wasiBuildEnvironment,
+  WASI_THREADS_TARGET,
+  wasiTarget,
+  type WasiTarget,
   type WasiBuildOptions,
   type WasiBuildRecipe,
 } from "../../../tools/program-build-tools.ts"
 import {
   familyRecipe,
   packageRoot,
-  releaseDirectory,
-  ripgrepWasiTarget,
+  targetRoot,
+  threadGateDirectory,
   targetDirectory,
 } from "./build-config.ts"
 import { ripgrepNotices } from "./rg-notices.ts"
@@ -29,8 +32,7 @@ const archiveSha256 = "bc5a3bc1c3d58a192a3c4731c6f2aa159e74b007ce6200d7f6ef05d8f
 const source = resolve(packageRoot, ".sources/ripgrep")
 const patch = resolve(packageRoot, "patches/ripgrep-wasi.patch")
 const receipt = resolve(source, ".bash-web-recipe")
-const guest = resolve(releaseDirectory, "rg.wasm")
-const verification = { commandCwd: "shared", target: ripgrepWasiTarget } as const
+const THREADS_FLAG = "--threads"
 
 export type Execute = (
   command: string,
@@ -44,6 +46,7 @@ export type BuildEnvironment = (
 ) => NodeJS.ProcessEnv
 
 export interface RipgrepBuildOptions {
+  readonly target?: WasiTarget
   readonly execute?: Execute
   readonly environment?: BuildEnvironment
   readonly verifier?: typeof verifyWasiGuest
@@ -90,6 +93,11 @@ export async function buildRipgrep(options: RipgrepBuildOptions = {}) {
   const execute = options.execute ?? execFileSync
   const environment = options.environment ?? wasiBuildEnvironment
   const verifier = options.verifier ?? verifyWasiGuest
+  const target = options.target ?? wasiTarget
+  const threaded = target === WASI_THREADS_TARGET
+  const recipe = { ...familyRecipe, target }
+  const guest = resolve(targetRoot, target, "release/rg.wasm")
+  const verification = { commandCwd: "shared", target } as const
   await prepare()
   execute(
     "cargo",
@@ -98,16 +106,16 @@ export async function buildRipgrep(options: RipgrepBuildOptions = {}) {
       "--locked",
       "--release",
       "--target",
-      ripgrepWasiTarget,
+      target,
       "--bin",
       "rg",
       "--no-default-features",
       "-j2",
-    ],
+    ].concat(threaded ? ["--features", "wasi-threads"] : []),
     {
       cwd: source,
       env: {
-        ...environment(familyRecipe, targetDirectory, { commandCwd: true }),
+        ...environment(recipe, targetDirectory, { commandCwd: true }),
         ...programReleaseEnvironment,
         GIT_CEILING_DIRECTORIES: resolve(packageRoot, ".sources"),
       },
@@ -115,6 +123,7 @@ export async function buildRipgrep(options: RipgrepBuildOptions = {}) {
     },
   )
   verifier(guest, verification)
+  return { guest, verification }
 }
 
 export async function writeRipgrepNotices() {
@@ -126,15 +135,16 @@ export async function writeRipgrepNotices() {
   }
 }
 
-export async function stageRipgrep() {
-  const destinations = ["dist", "public/programs"].map((directory) =>
-    resolve(packageRoot, directory, "rg.wasm"),
-  )
+async function stageRipgrep(target: WasiTarget) {
+  const { guest, verification } = await buildRipgrep({ target })
+  const directories =
+    target === WASI_THREADS_TARGET ? [threadGateDirectory] : ["dist", "public/programs"]
+  const destinations = directories.map((directory) => resolve(packageRoot, directory, "rg.wasm"))
   for (const path of destinations) mkdirSync(resolve(path, ".."), { recursive: true })
-  stageProgram(guest, destinations, { commandCwd: "shared" }, undefined, {
+  stageProgram(guest, destinations, verification, undefined, {
     prepare: wafflifyPreparation,
   })
-  await writeRipgrepNotices()
+  if (target === wasiTarget) await writeRipgrepNotices()
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
@@ -143,7 +153,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   } else if (process.argv.includes("--notices")) {
     await writeRipgrepNotices()
   } else {
-    await buildRipgrep()
-    await stageRipgrep()
+    await stageRipgrep(process.argv.includes(THREADS_FLAG) ? WASI_THREADS_TARGET : wasiTarget)
   }
 }

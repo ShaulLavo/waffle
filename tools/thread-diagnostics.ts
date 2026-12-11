@@ -1,75 +1,70 @@
 import assert from "node:assert/strict"
-import type { OperationDiagnostics, OperationImage, Runtime } from "@waffle-os/runtime"
+import { createRuntime, type OperationImage, type Runtime } from "@waffle-os/runtime"
 
-/**
- * Reads the thread images a runtime created with `observeOperations` records. A spawned thread's
- * image carries the `tid` that `wasi.thread-spawn` returned; the process's main image has none.
- */
-
+const MAIN_THREAD_ID = 1
 const RECORDING = "recording"
+const EMPTY = "empty"
 const WAIT_CAP_MS = 30_000
 const POLL_MS = 10
 
-export type ThreadImage = OperationImage & { readonly tid: number }
-
-export interface ProcessThreads {
-  readonly pid: number
-  readonly tids: readonly number[]
+export function programThreadRuntime() {
+  return createRuntime({
+    workers: {
+      fs: new URL("../packages/waffle/browser/fs-worker.ts", import.meta.url),
+      preview1: new URL("../packages/waffle/browser/preview1-worker.ts", import.meta.url),
+      notification: new URL("../packages/waffle/browser/notification-worker.ts", import.meta.url),
+    },
+    filesystem: { storage: "memory" },
+    observeOperations: true,
+  })
 }
 
-type Recording = Extract<OperationDiagnostics, { readonly status: typeof RECORDING }>
-
-function recording(snapshot: OperationDiagnostics): Recording {
+/** Capture ids increase across commands, even when the bounded departed history wraps. */
+function images(runtime: Runtime) {
+  const snapshot = runtime.operationDiagnostics()
+  if (snapshot.status === EMPTY) return { owned: [], departed: [] }
   assert.equal(snapshot.status, RECORDING, "operation diagnostics are not recording")
-  return snapshot as Recording
+  assert.equal(snapshot.skippedImages, 0, "incomplete thread history")
+  return snapshot
 }
 
-function threadImages(images: readonly OperationImage[]): ThreadImage[] {
-  return images.filter((image): image is ThreadImage => image.tid !== undefined)
+export function threadBaseline(runtime: Runtime): number {
+  const { owned, departed } = images(runtime)
+  assert.equal(owned.length, 0, "a previous command is still running")
+  return Math.max(0, ...departed.map((image) => image.captureId))
 }
 
-const imageKey = (image: ThreadImage) =>
-  `${image.pid}:${image.generation}:${image.captureId}:${image.tid}`
-
-/** The one process the given thread images belong to, with their tids in recorded order. */
-function oneProcess(images: readonly ThreadImage[]): ProcessThreads {
-  const pids = new Set(images.map((image) => image.pid))
-  assert.equal(pids.size, 1, `expected thread images from one process, saw ${[...pids]}`)
-  const [pid] = pids
-  assert.ok(pid !== undefined)
-  const tids = images.map((image) => image.tid)
+function siblings(records: readonly OperationImage[], baseline: number) {
+  const current = records.filter((image) => image.captureId > baseline)
+  const main = current.find((image) => image.tid === MAIN_THREAD_ID)
+  if (!main) {
+    assert.equal(current.length, 0, "missing main image")
+    return []
+  }
+  const tids = current.map((image) => {
+    assert.equal(image.pid, main.pid)
+    assert.equal(image.generation, main.generation)
+    return image.tid
+  })
   assert.equal(new Set(tids).size, tids.length, "a thread id was recorded twice")
-  return { pid, tids }
+  return tids.filter((tid) => tid !== MAIN_THREAD_ID).sort((a, b) => a - b)
 }
 
-/** A snapshot to compare later snapshots against. */
-export function threadBaseline(runtime: Runtime): ReadonlySet<string> {
-  const snapshot = recording(runtime.operationDiagnostics())
-  const images = threadImages(snapshot.owned.concat(snapshot.departed))
-  return new Set(images.map(imageKey))
+export function departedThreads(runtime: Runtime, baseline: number) {
+  const { owned, departed } = images(runtime)
+  assert.equal(owned.length, 0, "a thread outlived its process")
+  return siblings(departed, baseline)
 }
 
-/** Threads that departed since `baseline`, all from one process, none still owned. */
-export function departedThreads(runtime: Runtime, baseline: ReadonlySet<string>): ProcessThreads {
-  const snapshot = recording(runtime.operationDiagnostics())
-  const departed = threadImages(snapshot.departed).filter((image) => !baseline.has(imageKey(image)))
-  const lingering = threadImages(snapshot.owned).filter((image) => !baseline.has(imageKey(image)))
-  assert.deepEqual(lingering.map(imageKey), [], "a thread outlived its process")
-  return oneProcess(departed)
-}
-
-/** Waits until one process owns `count` threads started since `baseline`. */
-export async function ownedThreads(
-  runtime: Runtime,
-  baseline: ReadonlySet<string>,
-  count: number,
-): Promise<ProcessThreads> {
+/** The caller withholds stdin until both dd threads are live. */
+export async function ownedThreads(runtime: Runtime, baseline: number, count: number) {
   const deadline = Date.now() + WAIT_CAP_MS
   for (;;) {
-    const snapshot = recording(runtime.operationDiagnostics())
-    const owned = threadImages(snapshot.owned).filter((image) => !baseline.has(imageKey(image)))
-    if (owned.length >= count) return oneProcess(owned)
-    assert.ok(Date.now() < deadline, `saw ${owned.length} of ${count} threads start`)
+    const { owned, departed } = images(runtime)
+    const tids = siblings(owned, baseline)
+    if (tids.length >= count) return tids
+    assert.ok(!departed.some((image) => image.captureId > baseline), "dd exited before input")
+    assert.ok(Date.now() < deadline, `saw ${tids.length} of ${count} threads start`)
     await new Promise((settle) => setTimeout(settle, POLL_MS))
   }
 }

@@ -25,7 +25,7 @@ export const searchThreads = 4
 const DIRECTORIES = 12
 const FILES_PER_DIRECTORY = 10
 const LINES_PER_FILE = 24
-const parallel = ["--threads", String(searchThreads)]
+const parallel = [`-j${searchThreads}`]
 const lines = ["--no-heading", "--color", "never", "-n"]
 const extensions = ["txt", "rs", "md", "log"] as const
 
@@ -69,20 +69,14 @@ const search = (...args: string[]) => parallel.concat(args, ["."])
 export const rgThreadCases: readonly OracleCase[] = [
   { name: "literal lines", args: search(...lines, "needle") },
   { name: "counts per file", args: search("-c", "token3") },
-  { name: "file list", args: search("--files") },
+  // --files starts a dedicated printer in addition to its walkers. Leave one slot for it.
+  { name: "file list", args: [`-j${searchThreads - 1}`, "--files", "."] },
   { name: "files with case-insensitive matches", args: search("-l", "-i", "needle") },
   { name: "glob filter", args: search(...lines, "-g", "*.rs", "fn handler") },
   { name: "hidden and ignored files", args: search(...lines, "-uu", "needle") },
   { name: "multiline counts", args: search("-c", "-U", "begin[^\\n]*\\n[^\\n]*end") },
   { name: "no match", args: search("absent-pattern") },
 ]
-
-/**
- * Threads one case spawns: the parallel walker's `searchThreads`, plus the printer thread that
- * `--files` adds (`files_parallel` in `crates/core/main.rs`).
- */
-export const spawnedThreads = (args: readonly string[]) =>
-  searchThreads + (args.includes("--files") ? 1 : 0)
 
 export interface RgThreadObservation {
   readonly status: number

@@ -11,7 +11,12 @@ import type {
   WasiGuestVerification,
 } from "../../../tools/program-build-tools.ts"
 import { writeCoreutilsArtifacts, stageCoreutilsArtifacts } from "./artifacts.ts"
-import { familyRecipe, packageRoot, workspaceRoot } from "./build-config.ts"
+import {
+  familyRecipe,
+  packageRoot,
+  programReleaseDirectory,
+  workspaceRoot,
+} from "./build-config.ts"
 import { buildFamilyPrograms, cargoJobs } from "./build-family.ts"
 import { buildWc } from "./build-wc.ts"
 import type { prepareProgramLocales } from "../../../tools/program-locales/prepare.ts"
@@ -263,4 +268,27 @@ test("build:remaining builds missing checksums and fails if prerequisite leaves 
       }),
     /Missing prepared coreutils programs before pack: echo/,
   )
+})
+
+test("the remaining build looks for dd in its threads release directory", async () => {
+  const { isProgramPrepared } = await import("./build-remaining.ts")
+  const parent = resolve(packageRoot, ".build")
+  mkdirSync(parent, { recursive: true })
+  const scratch = mkdtempSync(resolve(parent, "dd-route-"))
+  try {
+    const root = resolve(scratch, "package")
+    const raw = resolve(scratch, ".build/coreutils/wasm32-wasip1-threads/release")
+    mkdirSync(raw, { recursive: true })
+    mkdirSync(resolve(root, "dist"), { recursive: true })
+    writeFileSync(resolve(raw, "dd.wasm"), "guest")
+    for (const suffix of [".wasm", ".wasm.br", ".wasm.gz", "-program.json", "-prepared.ts"])
+      writeFileSync(resolve(root, "dist/dd" + suffix), "staged")
+    assert.equal(
+      programReleaseDirectory("dd"),
+      resolve(workspaceRoot, ".build/coreutils/wasm32-wasip1-threads/release"),
+    )
+    assert.ok(isProgramPrepared("dd", root, scratch))
+  } finally {
+    rmSync(scratch, { recursive: true, force: true })
+  }
 })

@@ -13,19 +13,11 @@
       "piped": false,
       "destination": "file",
       "threads": 2,
-      "args": [
-        "if=binary.bin",
-        "of=out",
-        "bs=64K",
-        "status=progress"
-      ],
+      "args": ["if=binary.bin", "of=out", "bs=64K", "status=progress"],
       "status": 0,
       "outputBytes": 3145728,
       "outputSha256": "eacfe04bc21304a30f1841b28d57f3ff58dee143c5c40569fc8e05b078100339",
-      "summary": [
-        "48+0 records in",
-        "48+0 records out"
-      ]
+      "summary": ["48+0 records in", "48+0 records out"]
     },
     {
       "name": "records with conversions",
@@ -46,10 +38,7 @@
       "status": 0,
       "outputBytes": 500000,
       "outputSha256": "5b2f48ec4e1a3827948f22055f9bcba893523572b447e9bbe797cdc6702e7b7c",
-      "summary": [
-        "500+0 records in",
-        "122+1 records out"
-      ]
+      "summary": ["500+0 records in", "122+1 records out"]
     },
     {
       "name": "fixed records",
@@ -57,20 +46,11 @@
       "piped": false,
       "destination": "file",
       "threads": 2,
-      "args": [
-        "if=text.txt",
-        "of=out",
-        "cbs=80",
-        "conv=block"
-      ],
+      "args": ["if=text.txt", "of=out", "cbs=80", "conv=block"],
       "status": 0,
       "outputBytes": 960000,
       "outputSha256": "5050d030697205045d29e5e9a41187ed3664e4bc1cbd1ff49fca070c65bcf34d",
-      "summary": [
-        "1769+1 records in",
-        "1875+0 records out",
-        "5520 truncated records"
-      ]
+      "summary": ["1769+1 records in", "1875+0 records out", "5520 truncated records"]
     },
     {
       "name": "variable records",
@@ -78,19 +58,11 @@
       "piped": false,
       "destination": "file",
       "threads": 2,
-      "args": [
-        "if=text.txt",
-        "of=out",
-        "cbs=64",
-        "conv=unblock"
-      ],
+      "args": ["if=text.txt", "of=out", "cbs=64", "conv=unblock"],
       "status": 0,
       "outputBytes": 919660,
       "outputSha256": "3c9a3551829c10372b2ca283ce37701a721e6b05f55a7c154fdc6cf669d71281",
-      "summary": [
-        "1769+1 records in",
-        "1796+1 records out"
-      ]
+      "summary": ["1769+1 records in", "1796+1 records out"]
     },
     {
       "name": "seek into a new file",
@@ -98,20 +70,11 @@
       "piped": false,
       "destination": "file",
       "threads": 2,
-      "args": [
-        "if=binary.bin",
-        "of=out",
-        "bs=512",
-        "seek=7",
-        "count=100"
-      ],
+      "args": ["if=binary.bin", "of=out", "bs=512", "seek=7", "count=100"],
       "status": 0,
       "outputBytes": 54784,
       "outputSha256": "132a7d2af8bd28e631a6afc6fb741443cae44af34322a4f5cdffa9e10ba1a9ff",
-      "summary": [
-        "100+0 records in",
-        "100+0 records out"
-      ]
+      "summary": ["100+0 records in", "100+0 records out"]
     },
     {
       "name": "nothing copied",
@@ -119,18 +82,11 @@
       "piped": false,
       "destination": "file",
       "threads": 1,
-      "args": [
-        "if=binary.bin",
-        "of=out",
-        "count=0"
-      ],
+      "args": ["if=binary.bin", "of=out", "count=0"],
       "status": 0,
       "outputBytes": 0,
       "outputSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-      "summary": [
-        "0+0 records in",
-        "0+0 records out"
-      ]
+      "summary": ["0+0 records in", "0+0 records out"]
     },
     {
       "name": "standard output",
@@ -138,18 +94,11 @@
       "piped": false,
       "destination": "stdout",
       "threads": 2,
-      "args": [
-        "if=text.txt",
-        "bs=8K",
-        "conv=lcase"
-      ],
+      "args": ["if=text.txt", "bs=8K", "conv=lcase"],
       "status": 0,
       "outputBytes": 906000,
       "outputSha256": "31ef0df4de8075cfdaa71d8b2a33a33405ed103d341d38d53d8a37dd02c84c4f",
-      "summary": [
-        "110+1 records in",
-        "110+1 records out"
-      ]
+      "summary": ["110+1 records in", "110+1 records out"]
     },
     {
       "name": "piped input",
@@ -157,19 +106,11 @@
       "piped": true,
       "destination": "file",
       "threads": 2,
-      "args": [
-        "of=out",
-        "bs=4096",
-        "iflag=fullblock",
-        "status=progress"
-      ],
+      "args": ["of=out", "bs=4096", "iflag=fullblock", "status=progress"],
       "status": 0,
       "outputBytes": 906000,
       "outputSha256": "31ef0df4de8075cfdaa71d8b2a33a33405ed103d341d38d53d8a37dd02c84c4f",
-      "summary": [
-        "221+1 records in",
-        "221+1 records out"
-      ]
+      "summary": ["221+1 records in", "221+1 records out"]
     }
   ]
 }

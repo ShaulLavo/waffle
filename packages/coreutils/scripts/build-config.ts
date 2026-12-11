@@ -13,6 +13,6 @@ export const familyRecipe = {
 } satisfies WasiBuildRecipe
 
 /** The release directory of the triple `name` links; threaded programs build beside the rest. */
-export function programReleaseDirectory(name: string): string {
-  return resolve(workspaceRoot, targetDirectory, programTarget(name), "release")
+export function programReleaseDirectory(name: string, root = workspaceRoot): string {
+  return resolve(root, targetDirectory, programTarget(name), "release")
 }

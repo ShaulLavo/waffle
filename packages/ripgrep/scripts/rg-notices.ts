@@ -3,13 +3,12 @@ import { execFileSync } from "node:child_process"
 import { readFile, readdir } from "node:fs/promises"
 import { dirname, resolve } from "node:path"
 import { wasiLibcNotices } from "../../../tools/program-notices.ts"
-import { ripgrepWasiTarget } from "./build-config.ts"
 
 export async function ripgrepNotices(source: string, env: NodeJS.ProcessEnv): Promise<string> {
   const metadata: unknown = JSON.parse(
     execFileSync(
       "cargo",
-      ["metadata", "--locked", "--format-version", "1", "--filter-platform", ripgrepWasiTarget],
+      ["metadata", "--locked", "--format-version", "1", "--filter-platform", "wasm32-wasip1"],
       {
         cwd: source,
         env,

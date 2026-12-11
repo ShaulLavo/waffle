@@ -30,7 +30,12 @@ import {
   verifyLinkedInventoryArtifacts,
   type LinkedInventoryArtifact,
 } from "../../../tools/wasi-command-startup-inventory.ts"
-import { packageRoot, releaseDirectory, workspaceRoot } from "../scripts/build-config.ts"
+import {
+  packageRoot,
+  programReleaseDirectory,
+  releaseDirectory,
+  workspaceRoot,
+} from "../scripts/build-config.ts"
 import { coreutilsNames, symbolPrograms } from "../scripts/programs.ts"
 import { wafflifyPreparation } from "../../../tools/program-wafflify.ts"
 
@@ -65,7 +70,7 @@ function verifyReleaseArtifactsAgainstInventory(): void {
   for (const name of coreutilsNames) {
     const routeId = byCommand.get(name)
     assert.ok(routeId, `Missing shared-crt startup inventory route for ${name}`)
-    const wasmPath = resolve(releaseDirectory, `${name}.wasm`)
+    const wasmPath = resolve(programReleaseDirectory(name), `${name}.wasm`)
     assert.ok(existsSync(wasmPath), `Missing built release guest: ${wasmPath}`)
     artifacts.push({ routeId, wasmPath })
   }
@@ -352,6 +357,11 @@ async function qualifyTextAndLookup(
     `which relative operand (${mode})`,
   )
 
+  expectOk(
+    await execUtility(session, "dd", ["if=sample.txt", "status=none"], mode),
+    "real-work-payload\n",
+    `dd relative input (${mode})`,
+  )
   const expectedDigest = sha256("real-work-payload\n")
   expectOk(
     await execUtility(session, "sha256sum", ["sample.txt"], mode),
@@ -429,7 +439,7 @@ async function qualifyEnv(session: FamilyAcceptanceSession, mode: PwdMode): Prom
   assert.ok(chdirNoCmd.stderr.length > 0)
 }
 
-test("all 30 packed coreutils link shared waffle-command-cwd.o and honor launch cwd under absent and forged PWD", async () => {
+test("all packed coreutils link shared waffle-command-cwd.o and honor launch cwd under absent and forged PWD", async () => {
   if (!process.env.COREUTILS_PACKAGE_ARCHIVE || existsSync(releaseDirectory)) {
     verifyReleaseArtifactsAgainstInventory()
   }

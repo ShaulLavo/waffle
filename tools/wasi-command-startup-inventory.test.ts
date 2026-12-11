@@ -70,7 +70,14 @@ test("startup inventory covers every workspace package and matches live sources"
   assert.equal(byId.get("findutils-find-rust")?.status, "shared-crt")
   assert.equal(byId.get("findutils-xargs-rust")?.status, "shared-crt")
   assert.equal(byId.get("sed-uutils-rust")?.status, "shared-crt")
-  assert.equal(byId.get("ripgrep-rust")?.status, "shared-crt")
+  const packaged = byId.get("ripgrep-rust")
+  assert.equal(packaged?.status, "shared-crt")
+  assert.equal(packaged.target, undefined)
+  for (const id of ["ripgrep-threads-rust", "coreutils-dd-threads-rust"]) {
+    const route = byId.get(id)
+    assert.equal(route?.status, "shared-crt")
+    assert.equal(route.target, "wasm32-wasip1-threads")
+  }
 })
 
 test("inventory rejects a shared-crt route that retains a redundant per-program cwd adapter", () => {
