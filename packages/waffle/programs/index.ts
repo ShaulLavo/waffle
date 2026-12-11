@@ -7,10 +7,7 @@ import { fetchWasm } from "./download.js"
 import type { HostCommandDefinition } from "../proc/command.js"
 import type { RegisteredCommand } from "../proc/registry.js"
 import { ProgramLoadKind, type ProcessHandle } from "../proc/types.js"
-import {
-  runtimeInterpreterLaunchers,
-  trustedLaunchers,
-} from "../browser/command-owner.js"
+import { runtimeInterpreterLaunchers, trustedLaunchers } from "../browser/command-owner.js"
 import {
   getProgramFsOwner,
   type ProgramFileIdentity,

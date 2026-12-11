@@ -25,7 +25,6 @@ import {
   runThreadIds,
   until,
 } from "./threads-runtime-regression-controls.js"
-export type { RuntimeThreadCase } from "./threads-runtime-cases.js"
 
 const EXECUTABLE = "/bin/threads"
 /** Every threaded source here declares a 512-page maximum; the backing is charged for all of it. */

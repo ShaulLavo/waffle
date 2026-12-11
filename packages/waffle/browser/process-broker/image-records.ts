@@ -4,7 +4,10 @@ import type { Headroom, Ticket } from "../../memory/reservations.js"
 import type { ProcessContext, ProcessHandle } from "../../proc/types.js"
 import type { PipeEndpoint } from "../../proc/pipes.js"
 import type { WorkerProcessMessage, WorkerProcessTransport } from "../../proc/worker-client.js"
-import type { VfsIdentity as FilesystemIdentity } from "../../vfs/runtime-bridge.js"
+import type {
+  VfsConnection as FilesystemConnection,
+  VfsIdentity as FilesystemIdentity,
+} from "../../vfs/runtime-bridge.js"
 import type { NotificationBridge } from "../notification-relay.js"
 import type { Preview1Network } from "../preview1-network-types.js"
 import type { ProcessStartRecord } from "../process-start.js"
@@ -18,12 +21,14 @@ import type {
 import type { NativeReturnFollowers, NativeStopHandle } from "./native-consumers.js"
 import type { OwnerImageRegistration, ProcessOwnerChannel } from "./process-owner.js"
 import type { SocketLaneHold } from "./socket-lanes.js"
-import type { ThreadAttachmentEpoch } from "./threads/attachments.js"
+import type {
+  AttachedThread,
+  ThreadAttachmentEpoch,
+  ThreadAttachmentProvider,
+} from "./threads/attachments.js"
 import type { ThreadParkHold } from "./threads/park.js"
 import type { StopDrain, WorkerImage } from "./worker-image.js"
 import type { SharedGuestAlias, SharedGuestBacking } from "../../memory/shared-guest.js"
-import type { AttachedThread, ThreadAttachmentProvider } from "./threads/attachments.js"
-import type { VfsConnection as FilesystemConnection } from "../../vfs/runtime-bridge.js"
 
 /**
  * What `ProcessImages` keeps per process image, and what its broker host provides: the image

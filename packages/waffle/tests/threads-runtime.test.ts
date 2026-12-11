@@ -1,9 +1,10 @@
 import { fileURLToPath } from "node:url"
-import { expect, setDefaultTimeout, test } from "bun:test"
+import { afterEach, expect, setDefaultTimeout, test } from "bun:test"
 import { pages } from "../memory/reservations.js"
 import { inspectThreadSource } from "../memory/declarations.js"
 import { guestModule, wait32 } from "./threads-guest-module.js"
 import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts"
+import { useGlobalWorkerRestore } from "./helpers/test-worker.js"
 import { runThreadsRuntime } from "./threads-runtime-browser.js"
 import {
   runtimeThreadCases,
@@ -11,6 +12,8 @@ import {
   stockThreadCase,
   type BrowserRuntimeThreadCase,
 } from "./threads-runtime-cases.js"
+
+useGlobalWorkerRestore(afterEach)
 
 setDefaultTimeout(SUBPROCESS_TEST_MS)
 

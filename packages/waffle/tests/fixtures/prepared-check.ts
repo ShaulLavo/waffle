@@ -30,9 +30,7 @@ const source: { importedFunctions: number; names: (string | null)[] } = JSON.par
 const module = await compileInterruptibleOwned(
   bytes,
   (snapshot) =>
-    inspectThreadSource(snapshot)
-      ? InterruptProfile.Supervised
-      : InterruptProfile.Ordinary,
+    inspectThreadSource(snapshot) ? InterruptProfile.Supervised : InterruptProfile.Ordinary,
   { prepared: receipt, symbolDiagnostics: true },
 )
 const facts = admittedModuleDiagnostics(module)

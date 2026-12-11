@@ -11,13 +11,9 @@ import { RuntimeWorkerSignal } from "../browser/worker/contracts.js"
 import * as workerForkController from "../browser/worker/fork-controller.js"
 import * as jobStopHelpers from "../browser/worker/job-stop.js"
 import { fatalInterrupt } from "../interrupt/check.js"
-import {
-  defaultSignalTerminates,
-  SignalClaim,
-  signalPending,
-  stopsByDefault,
-} from "../proc/signals.js"
+import { defaultSignalTerminates, signalPending, stopsByDefault } from "../proc/signals.js"
 import { closeDiscardedStdio, ownedStreams } from "../browser/worker/stdio.js"
+import { imageSignalClaim } from "../browser/worker/thread-entry.js"
 import { claimBootstrap } from "../core/control/bootstrap-claim.ts"
 import { ProcessReplaced } from "../proc/exec.js"
 import { ExecutionUnwind } from "../core/unwind.js"
@@ -122,7 +118,7 @@ export async function failFirstWorkerImport(
     ExecutableFormatError,
     startFailure,
     ProcessExitKind,
-    SignalClaim,
+    imageSignalClaim,
     WorkerMessageType,
     describeStartError,
     startWorkerLifetime,

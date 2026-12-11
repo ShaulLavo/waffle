@@ -44,7 +44,7 @@ export function filetype(node: FileStat): number {
 }
 
 /** The inode fields a Preview 1 `filestat` carries besides its filetype. */
-export type FilestatFields = Pick<
+type FilestatFields = Pick<
   FileStat,
   "ino" | "ino64" | "nlink" | "size" | "atime" | "mtime" | "ctime"
 >
@@ -71,7 +71,7 @@ export function encodeFilestat(
 }
 
 /** Write a Preview 1 `filestat` of `type` for `node`, or for a stream with no inode. */
-export function writeFilestat(
+function writeFilestat(
   write: FilestatWriter,
   ptr: number,
   node: FilestatFields | null,

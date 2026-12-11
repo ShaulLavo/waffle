@@ -104,7 +104,10 @@ class TtyOwner {
   /** The next thread launch the owner asks the page for, as the page's thread images receive it. */
   nextThreadLaunch(): Promise<ThreadLaunchPayload> {
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error("the owner launched no thread")), OWNER_CAP_MS)
+      const timer = setTimeout(
+        () => reject(new Error("the owner launched no thread")),
+        OWNER_CAP_MS,
+      )
       this.#launches.push((payload) => {
         clearTimeout(timer)
         resolve(payload)

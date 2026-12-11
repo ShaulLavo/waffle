@@ -284,7 +284,7 @@ export function receivingGrowthModule() {
   })
 }
 
-export const descriptorLayout = {
+const descriptorLayout = {
   path: 128,
   fd: 136,
   join: 140,
@@ -393,4 +393,3 @@ export function killModule(block: KillBlock | "start") {
     secondary: signal(p.arrived).concat(blocked),
   })
 }
-

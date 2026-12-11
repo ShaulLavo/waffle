@@ -206,11 +206,20 @@ export async function runCThreadsRuntime(
       isolated: globalThis.crossOriginIsolated ?? false,
     }
   } finally {
-    try {
-      await bounded(runtime.dispose(), "C Runtime final disposal deadline")
-    } finally {
-      for (const worker of images.created) if (!images.stopped.has(worker)) worker.terminate()
-      restore()
-    }
+    await teardown(runtime, images, restore)
+  }
+}
+
+/** Dispose the runtime, then stop any Worker it left and restore the Worker constructor. */
+async function teardown(
+  runtime: ReturnType<typeof createThreadRuntime>,
+  images: ThreadImageWorkers,
+  restore: () => void,
+): Promise<void> {
+  try {
+    await bounded(runtime.dispose(), "C Runtime final disposal deadline")
+  } finally {
+    for (const worker of images.created) if (!images.stopped.has(worker)) worker.terminate()
+    restore()
   }
 }

@@ -1,5 +1,6 @@
 import type { RuntimeWorkerRequest } from "../browser/worker/contracts.js"
 import { WorkerMessageType } from "../browser/worker/message-types.js"
+import { swapGlobalWorker } from "./helpers/global-worker.js"
 
 /** What an image Worker posts once its guest can no longer run. */
 const GUEST_FINISHED: ReadonlySet<unknown> = new Set([
@@ -43,29 +44,28 @@ export class ThreadImageWorkers {
     const received = (worker: Worker, data: unknown) => this.#received(worker, data)
     const posted = (worker: Worker, message: unknown) => this.#posted(worker, message)
     const stopped = (worker: Worker) => this.stopped.add(worker)
-    globalThis.Worker = class extends NativeWorker {
-      constructor(url: string | URL, options?: WorkerOptions) {
-        super(url, options)
-        created(this)
-        this.addEventListener("message", ({ data }: MessageEvent) => received(this, data))
-      }
-      override postMessage(
-        message: unknown,
-        transfer?: Transferable[] | StructuredSerializeOptions,
-      ): void {
-        posted(this, message)
-        if (transfer === undefined) return super.postMessage(message)
-        if (Array.isArray(transfer)) return super.postMessage(message, transfer)
-        return super.postMessage(message, transfer)
-      }
-      override terminate(): void {
-        stopped(this)
-        super.terminate()
-      }
-    }
-    return () => {
-      globalThis.Worker = NativeWorker
-    }
+    return swapGlobalWorker(
+      class extends NativeWorker {
+        constructor(url: string | URL, options?: WorkerOptions) {
+          super(url, options)
+          created(this)
+          this.addEventListener("message", ({ data }: MessageEvent) => received(this, data))
+        }
+        override postMessage(
+          message: unknown,
+          transfer?: Transferable[] | StructuredSerializeOptions,
+        ): void {
+          posted(this, message)
+          if (transfer === undefined) return super.postMessage(message)
+          if (Array.isArray(transfer)) return super.postMessage(message, transfer)
+          return super.postMessage(message, transfer)
+        }
+        override terminate(): void {
+          stopped(this)
+          super.terminate()
+        }
+      },
+    )
   }
 
   /** The process's one shared memory, once an image Worker received it. */
@@ -101,7 +101,9 @@ export class ThreadImageWorkers {
   /** Whether the thread image with `tid` returned and its Worker was stopped. */
   retired(tid: number): boolean {
     if (!this.returned.has(tid)) return false
-    return Array.from(this.tids).some(([worker, owned]) => owned === tid && this.stopped.has(worker))
+    return Array.from(this.tids).some(
+      ([worker, owned]) => owned === tid && this.stopped.has(worker),
+    )
   }
 
   get threadImages(): number {

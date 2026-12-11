@@ -16,7 +16,7 @@ import {
 const HANG_CAP_MS = 15_000
 const POLL_MS = 5
 /** wasi-threads reports a refused spawn as a negated errno. */
-export const SPAWN_REFUSED = -6
+const SPAWN_REFUSED = -6
 const WAIT_OK = 0
 const WAIT_TIMED_OUT = 2
 

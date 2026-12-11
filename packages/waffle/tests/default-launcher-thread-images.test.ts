@@ -3,6 +3,7 @@ import { createRuntime, type Runtime } from "../index.js"
 import { defineProgramPackage, installPrograms } from "../programs/index.js"
 import { eventually } from "./fixtures/relay-lanes.js"
 import { call, guestModule, i32, i64, notify, store, wait32 } from "./threads-guest-module.js"
+import { useGlobalWorkerRestore } from "./helpers/test-worker.js"
 import { ThreadImageWorkers } from "./threads-runtime-images.js"
 
 // Threaded Preview 1 programs on the default launcher: every thread is an image of its process,
@@ -64,6 +65,7 @@ afterEach(async () => {
   await runtime?.dispose()
   runtime = undefined
 })
+useGlobalWorkerRestore(afterEach)
 
 type GuestInput = Parameters<typeof guestModule>[0]
 type RuntimeOptions = Parameters<typeof createRuntime>[0]

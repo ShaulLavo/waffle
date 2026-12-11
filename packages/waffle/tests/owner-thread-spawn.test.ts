@@ -3,18 +3,13 @@ import { controlLoad } from "../core/control/cells.ts"
 import { ENOSYS } from "../core/control/errno.ts"
 import { PARK_LANE_BYTES, ParkLaneWord, PermitState } from "../core/control/park-lane.ts"
 import { directoryState } from "../proc/directory.ts"
-import {
-  allocateOwnerRequestArea,
-  OWNER_DOORBELL_BYTES,
-  OwnerRequestLane,
-} from "../proc/owner/lane.ts"
+import { allocateOwnerRequestArea, OwnerRequestLane } from "../proc/owner/lane.ts"
 import { OwnerControlType, OwnerPageType } from "../proc/owner/message-types.ts"
 import {
   decodeOwnerRequestFrame,
   OwnerRequestKind,
   writeOwnerForkReserveFixed,
 } from "../proc/owner/request-codec.ts"
-import { ProcessOwnerService, type OwnerPageMessage } from "../proc/owner/service.ts"
 import { encodeOwnerThreadSpawn } from "../proc/owner/thread-codec.ts"
 import type { ThreadLaunchPayload } from "../proc/owner/thread-spawns.ts"
 import { PipePublicationRegistry } from "../proc/pipe/registry.ts"
@@ -24,6 +19,7 @@ import { eventually } from "./fixtures/relay-lanes.ts"
 import { reserveOwnerChild } from "./owner-harness.ts"
 import { InProcessOwnerWorker, ownerHostOver } from "./owner-page-helpers.ts"
 import { createTestVfsIdentity } from "./vfs-test-fs.ts"
+import { mountOwnerRoot } from "./fixtures/owner-root.ts"
 
 const ROOT_KEY = 1
 const LEADER_IMAGE = 1
@@ -45,25 +41,10 @@ const waitUntil = (predicate: () => boolean) => eventually(predicate, true)
 
 /** The owner with a session leader and two child processes, each with a launched main image. */
 function mountOwner() {
-  const doorbell = new SharedArrayBuffer(OWNER_DOORBELL_BYTES)
-  const leader = createWorkerProcessTransport({ capacity: 8 })
-  const pipes = new PipePublicationRegistry()
-  pipes.registerProcess(leader.pid)
-  const pages: OwnerPageMessage[] = []
-  const service = new ProcessOwnerService({ postMessage: (message) => pages.push(message) })
-  cleanup.push(() => service.stop())
-  service.handle({ type: OwnerControlType.DOORBELL, doorbell })
-  service.handle({
-    type: OwnerControlType.ROOT,
-    key: ROOT_KEY,
-    directory: leader.directory,
-    slot: leader.slot,
-    pid: leader.pid,
-    contextKey: CALLER.contextKey,
-    identity: leader.identity,
-    pipeRegistry: pipes.handle(),
-    vfsAllocator: new SharedArrayBuffer(8),
-  })
+  const { doorbell, leader, pages, service } = mountOwnerRoot(
+    { key: ROOT_KEY, contextKey: CALLER.contextKey },
+    cleanup,
+  )
   const register = (key: number, process: typeof leader) => {
     const area = allocateOwnerRequestArea()
     service.handle({

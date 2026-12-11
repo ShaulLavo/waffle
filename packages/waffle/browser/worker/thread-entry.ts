@@ -1,6 +1,7 @@
 import type { Wasi } from "../../core/index.js"
 import { awaitThreadEnter } from "../../core/control/park-lane.ts"
 import { WasiThreads } from "../../memory/wasm-format.ts"
+import { SignalClaim } from "../../proc/signals.js"
 import type { WorkerProcessClient } from "../../proc/worker-client.js"
 import type { ThreadEntry, WorkerResult } from "./contracts.js"
 
@@ -38,6 +39,11 @@ export function withThreadSpawn(
   if (namespaces && Object.hasOwn(namespaces, WasiThreads.Module))
     throw new TypeError("executor namespaces cannot serve wasi.thread-spawn")
   return { ...namespaces, ...thread }
+}
+
+/** A process's main image claims its catchable signals; a secondary thread image never does. */
+export function imageSignalClaim(request: { readonly threadEntry?: ThreadEntry }): SignalClaim {
+  return request.threadEntry ? SignalClaim.PROCESS_WIDE : SignalClaim.MAIN
 }
 
 export interface ThreadEntrySteps {

@@ -7,10 +7,7 @@ import { type RuntimeConsumer } from "../adapter/host.js"
 import { ProcessSupervisor } from "../proc/supervisor.js"
 import { supervisedHost } from "./support/process-host.ts"
 import { BrowserProcessBroker } from "../browser/process-broker.js"
-import {
-  moduleMemoryDeclarations,
-  parseModuleMemory,
-} from "../memory/declarations.js"
+import { moduleMemoryDeclarations, parseModuleMemory } from "../memory/declarations.js"
 import { FilesystemSection } from "../core/filesystem-section.js"
 import { VFS_LANE_BYTES } from "../vfs/runtime-bridge.js"
 import type { ProcessContext } from "../proc/types.js"

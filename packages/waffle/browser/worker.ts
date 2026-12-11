@@ -1,7 +1,12 @@
 import { WasmImportModule, WasmJsKind, WasmWaitImport } from "../memory/wasm-format.js"
 import { preview1Executor, resolvePreview1Executor } from "./worker/preview1.js"
 import { relayedPipeWait } from "./worker/relayed-pipe-wait.js"
-import { runThreadEntry, threadSpawnNamespace, withThreadSpawn } from "./worker/thread-entry.js"
+import {
+  imageSignalClaim,
+  runThreadEntry,
+  threadSpawnNamespace,
+  withThreadSpawn,
+} from "./worker/thread-entry.js"
 export { preview1Executor } from "./worker/preview1.js"
 
 import {
@@ -91,7 +96,7 @@ import {
   type ProcessExit,
   ObservationSourceKind,
 } from "../proc/types.js"
-import { defaultSignalTerminates, SignalClaim, stopsByDefault } from "../proc/signals.js"
+import { defaultSignalTerminates, stopsByDefault } from "../proc/signals.js"
 import {
   VfsRuntimeClient as FilesystemClient,
   type RelayedEndpointsLoader,
@@ -446,8 +451,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
   let started = false
   const recording = operations ? await captureOperations(operations) : undefined
   const threadPark = req.parkLane ? new Int32ArrayConstructor(req.parkLane, 0, 1) : undefined
-  // A process's main image claims its catchable signals; a secondary thread image never does.
-  const signalClaim = req.threadEntry ? SignalClaim.PROCESS_WIDE : SignalClaim.MAIN
+  const signalClaim = imageSignalClaim(req)
   const fs = new FilesystemClient(req.filesystem, threadPark, {
     loadRelay: loads.loadRelay,
     loadSyntheticRelay: loads.loadSyntheticRelay,
@@ -1251,7 +1255,10 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       signalView,
       executor,
       forkController,
-      namespaces: withThreadSpawn(namespaces, threadSpawnNamespace(req.module, () => runtimeProcess)),
+      namespaces: withThreadSpawn(
+        namespaces,
+        threadSpawnNamespace(req.module, () => runtimeProcess),
+      ),
       groupMember,
       graphics,
       netImports,
@@ -1406,7 +1413,37 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
     // The last step before guest code: bootstrap above overlaps the owner's permit decision.
     if (!startPermitted(req, runtimeState, checkFatal)) return
     // From its grant a thread image's failure is its process's outcome, as any image's is.
-    if (req.threadEntry) started = true
+    started = req.threadEntry !== undefined
+    /** Run the guest: a thread image enters `wasi_thread_start`, a main image its command. */
+    const runGuest = async (
+      guestWasi: Wasi,
+      instance: WebAssembly.Instance,
+      executionContext: ReturnType<typeof bindGuestInstance>,
+    ): Promise<void> => {
+      if (req.threadEntry) {
+        finish(
+          runThreadEntry({
+            wasi: guestWasi,
+            instance,
+            entry: req.threadEntry,
+            parkLane: req.parkLane!,
+            reportStarted: () => postToHost({ type: WorkerMessageType.THREAD_STARTED }),
+            checkFatal,
+            entering: () => {
+              started = true
+              parkWhileJobStopped()
+              checkFatal()
+            },
+          }),
+        )
+        return
+      }
+      const launched = launchGuest(executor, executionContext, instance, enter)
+      if (!launched) return
+      const { completion } = launched
+      // Synchronous commands claim their result before guest-scheduled microtasks can run.
+      finish({ code: typeof completion === "number" ? completion : await completion })
+    }
     const instantiating = perfNow()
     const instanceImports = prepareGuestImports(executor, bindingsContext, bindMemory)
     if (instanceImports === undefined) return
@@ -1425,29 +1462,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
     const executionContext = bindGuestInstance(instance, context, bindMemory, instantiating)
     await Promise.race([executor.instantiated?.(executionContext), startupCancelled])
     if (done) return
-    if (req.threadEntry) {
-      finish(
-        runThreadEntry({
-          wasi,
-          instance,
-          entry: req.threadEntry,
-          parkLane: req.parkLane!,
-          reportStarted: () => postToHost({ type: WorkerMessageType.THREAD_STARTED }),
-          checkFatal,
-          entering: () => {
-            started = true
-            parkWhileJobStopped()
-            checkFatal()
-          },
-        }),
-      )
-      return
-    }
-    const launched = launchGuest(executor, executionContext, instance, enter)
-    if (!launched) return
-    const { completion } = launched
-    // Synchronous commands claim their result before guest-scheduled microtasks can run.
-    finish({ code: typeof completion === "number" ? completion : await completion })
+    await runGuest(wasi, instance, executionContext)
   } catch (error) {
     finishError(error)
   } finally {

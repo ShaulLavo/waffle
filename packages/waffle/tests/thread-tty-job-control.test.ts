@@ -4,17 +4,11 @@ import { EINTR, EIO } from "../core/control/errno.ts"
 import { PARK_LANE_BYTES } from "../core/control/park-lane.ts"
 import { controlStore } from "../proc/control.ts"
 import { directoryState } from "../proc/directory.ts"
-import {
-  allocateOwnerRequestArea,
-  OWNER_DOORBELL_BYTES,
-  OwnerRequestLane,
-} from "../proc/owner/lane.ts"
+import { allocateOwnerRequestArea, OwnerRequestLane } from "../proc/owner/lane.ts"
 import { OwnerControlType, OwnerPageType } from "../proc/owner/message-types.ts"
 import { encodeOwnerSetpgid } from "../proc/owner/request-codec.ts"
-import { ProcessOwnerService, type OwnerPageMessage } from "../proc/owner/service.ts"
 import { encodeOwnerThreadSpawn } from "../proc/owner/thread-codec.ts"
 import type { OwnerRoot } from "../proc/owner/spawn.ts"
-import { PipePublicationRegistry } from "../proc/pipe/registry.ts"
 import { SignalDisposition, takeSignal } from "../proc/signals.ts"
 import {
   decodeTtyEndpointReply,
@@ -34,8 +28,8 @@ import {
   TtyOpenFlag,
 } from "../proc/tty/table.ts"
 import { Signal } from "../proc/types.ts"
-import { createWorkerProcessTransport } from "../proc/worker-client.ts"
 import { reserveOwnerChild } from "./owner-harness.ts"
+import { mountOwnerRoot } from "./fixtures/owner-root.ts"
 
 // A session leader whose terminal is its controlling terminal, with its own group in the
 // foreground, and a child in a process group of its own: a background job that is not orphaned,
@@ -80,25 +74,10 @@ async function send(lane: OwnerRequestLane, frame: Uint8Array) {
  * the reservation main's `thread-spawn` holds and reports its start, as a launched thread does.
  */
 async function mountOwner() {
-  const doorbell = new SharedArrayBuffer(OWNER_DOORBELL_BYTES)
-  const leader = createWorkerProcessTransport({ capacity: 8 })
-  const pipes = new PipePublicationRegistry()
-  pipes.registerProcess(leader.pid)
-  const pages: OwnerPageMessage[] = []
-  const service = new ProcessOwnerService({ postMessage: (message) => pages.push(message) })
-  cleanup.push(() => service.stop())
-  service.handle({ type: OwnerControlType.DOORBELL, doorbell })
-  service.handle({
-    type: OwnerControlType.ROOT,
-    key: ROOT_KEY,
-    directory: leader.directory,
-    slot: leader.slot,
-    pid: leader.pid,
-    contextKey: 0,
-    identity: leader.identity,
-    pipeRegistry: pipes.handle(),
-    vfsAllocator: new SharedArrayBuffer(8),
-  })
+  const { doorbell, leader, pages, service } = mountOwnerRoot(
+    { key: ROOT_KEY, contextKey: 0 },
+    cleanup,
+  )
   const register = (key: number, process: typeof leader, parkLane?: SharedArrayBuffer) => {
     const area = allocateOwnerRequestArea()
     service.handle({
@@ -124,7 +103,8 @@ async function mountOwner() {
   const spawn = main.publish(encodeOwnerThreadSpawn(0))
   await waitUntil(() => launch() !== undefined)
   const launched = launch()
-  if (launched?.type !== OwnerPageType.THREAD_LAUNCH) throw new Error("the owner launched no thread")
+  if (launched?.type !== OwnerPageType.THREAD_LAUNCH)
+    throw new Error("the owner launched no thread")
   const threadArea = allocateOwnerRequestArea()
   service.handle({
     type: OwnerControlType.ADMIT_THREAD,

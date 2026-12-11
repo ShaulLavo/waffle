@@ -26,8 +26,11 @@ import {
   type PostedAttachments,
   type ThreadAttachmentProvider,
 } from "./attachments.js"
-import { allocateThreadImageBuffers, registerOwnerWithThreadPark } from "./park.js"
-import type { ThreadParkManager } from "./park.js"
+import {
+  allocateThreadImageBuffers,
+  registerOwnerWithThreadPark,
+  type ThreadParkManager,
+} from "./park.js"
 import { WorkerImage } from "../worker-image.js"
 import type { ReadyWorkerPool } from "../worker-pool.js"
 import { ProcessThreadImages, type BuiltThreadImage } from "./images.js"
@@ -161,17 +164,17 @@ async function buildThreadImage(
       (error) => host.images.report(error),
     )
   } catch (error) {
-    abortThreadImage(host, main, record)
+    abortThreadImage(main, record)
     throw error
   }
   if (record.ownerImage === undefined) {
-    abortThreadImage(host, main, record)
+    abortThreadImage(main, record)
     throw new ProcessError(ProcessErrno.AGAIN, "the thread's process has no owner")
   }
   return {
     key: record.ownerImage,
     admit: () => publishThreadImage(host, main, record, posted, payload.startArg),
-    abort: () => abortThreadImage(host, main, record),
+    abort: () => abortThreadImage(main, record),
     started: record.started.promise,
     stopped: record.stopped.promise,
   }
@@ -214,7 +217,7 @@ function publishThreadImage(
       event.preventDefault()
       host.processFailed(main, event.error ?? new Error(event.message))
     },
-    publicationFailed: () => abortThreadImage(host, main, record),
+    publicationFailed: () => abortThreadImage(main, record),
   })
   record.posted = true
   host.socketLanes.publish(
@@ -266,7 +269,7 @@ function threadMessage(
 }
 
 /** A thread image whose start was never posted: release what it attached and its admission. */
-function abortThreadImage(host: ThreadLaunchHost, main: RuntimeChild, record: ThreadImageRecord) {
+function abortThreadImage(main: RuntimeChild, record: ThreadImageRecord) {
   if (record.posted) return
   const thread = { tid: record.tid }
   main.attachments?.detach(thread, DetachWitness.UNPOSTED)
@@ -363,11 +366,7 @@ function threadAttachment(
     case AttachmentName.PARK:
       return parkAttachment(record.threadPark, (view) => host.registerPark(pid, view))
     case AttachmentName.WAIT:
-      return waitAttachment(
-        record.threadPark.sab,
-        () => main.sharedGuest?.memory?.buffer,
-        report,
-      )
+      return waitAttachment(record.threadPark.sab, () => main.sharedGuest?.memory?.buffer, report)
     case AttachmentName.SOCKET:
       return socketAttachment(host.socketLanes, () => {
         record.socketLane = host.socketLanes.prepare(

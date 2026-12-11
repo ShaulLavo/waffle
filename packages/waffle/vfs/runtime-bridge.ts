@@ -56,7 +56,6 @@ export { UnsupportedFormatError }
 
 export const VFS_LANE_BYTES = LANE_TOTAL_BYTES
 export const VFS_SLOT_TABLE_BYTES = slotTableByteLength(MAX_OPEN_FDS_PER_PROCESS)
-export const VFS_PAGE_BYTES = 4096
 
 export type VfsErrorCode =
   | "INVALID_VFS_SETTINGS"
