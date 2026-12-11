@@ -115,7 +115,9 @@ export async function serviceFixture(
     const root = client.preopen("/")
     const resolved = client.resolve(root, "file")
     if (typeof resolved === "number" || resolved.node === undefined)
-      throw new Error(`thread fixture file is missing: ${String(resolved)}`)
+      throw new Error(
+        `thread fixture file is missing: ${typeof resolved === "number" ? `errno ${resolved}` : "no node"}`,
+      )
     const handle = resolved.node
     client.retain(handle)
     const resource = { kind: "file" as const, handle, append: false }

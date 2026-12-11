@@ -14,10 +14,10 @@ import {
   type ProcessWaitStateEvent,
 } from "./types.ts"
 import {
+  type TaggedCells,
   packedControl,
   type CellValidity,
   type ControlCells,
-  TaggedCells,
   controlLoad,
   controlStore,
   controlCas,

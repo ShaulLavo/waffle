@@ -44,12 +44,12 @@ test("real fixture compilation follows browser selection on the dedicated browse
   const webkitJob = record(jobs["browser-webkit"])
   if (!Array.isArray(webkitJob.steps)) throw new Error("expected browser-webkit steps")
   const webkitSteps = webkitJob.steps.map(record)
-  const buildIndex = webkitSteps.findIndex((step) => String(step.run ?? "").includes(compile))
+  const buildIndex = webkitSteps.findIndex((step) => runText(step.run).includes(compile))
   const verifyIndex = webkitSteps.findIndex(
     (step) => step.run === "bun packages/waffle/scripts/build-thread-fixture.ts --verify",
   )
   const browserIndex = webkitSteps.findIndex((step) =>
-    String(step.run ?? "").startsWith("bun run test:browser "),
+    runText(step.run).startsWith("bun run test:browser "),
   )
   const build = webkitSteps[buildIndex]
   const verify = webkitSteps[verifyIndex]
@@ -70,14 +70,14 @@ test("real fixture compilation follows browser selection on the dedicated browse
   if (!Array.isArray(parallelJob.steps)) throw new Error("expected browser-parallel steps")
   const parallelSteps = parallelJob.steps.map(record)
   const parallelBuildIndex = parallelSteps.findIndex((step) => {
-    const run = String(step.run ?? "")
+    const run = runText(step.run)
     return (
       run.includes("bun packages/waffle/scripts/build-thread-fixture.ts\n") &&
       run.includes("bun packages/waffle/scripts/build-thread-fixture.ts --verify")
     )
   })
   const parallelBrowserIndex = parallelSteps.findIndex((step) =>
-    String(step.run ?? "").startsWith("bun run test:browser "),
+    runText(step.run).startsWith("bun run test:browser "),
   )
   const parallelBuild = parallelSteps[parallelBuildIndex]
   const parallelBrowser = parallelSteps[parallelBrowserIndex]
@@ -143,3 +143,8 @@ test("artifact inspection validates shared memory without a Rust compiler", () =
   expect(inspected.start).toBeNull()
   expect(() => inspectThreadFixture(bytes.slice(0, -1))).toThrow(WebAssembly.CompileError)
 })
+
+/** A workflow step's `run` script; an absent or non-string field reads as empty. */
+function runText(run: unknown): string {
+  return typeof run === "string" ? run : ""
+}

@@ -16,6 +16,13 @@ import {
 import { isDict, type PlistDict } from "./inspector-plist.js"
 import { record } from "./protocol.js"
 
+/** Inspector target types that are pages; others are workers or service contexts. */
+const PAGE_TYPES: readonly string[] = ["WIRTypeWeb", "WIRTypeWebPage", "WIRTypePage"]
+
+function isPageType(type: unknown): boolean {
+  return typeof type === "string" && PAGE_TYPES.includes(type)
+}
+
 type Message =
   | { kind: "reply"; id: number; answer: Record<string, unknown> }
   | { kind: "event"; method: string; params: Record<string, unknown> }
@@ -276,11 +283,7 @@ export class SafariObserver {
   private listingCounts(matches: number, rows: number): string {
     const applications = Array.from(this.listings.values(), (listing, index) => {
       const values = Object.values(listing)
-      const pageRows = values.filter(
-        (row) =>
-          isDict(row) &&
-          ["WIRTypeWeb", "WIRTypeWebPage", "WIRTypePage"].includes(String(row.WIRTypeKey)),
-      ).length
+      const pageRows = values.filter((row) => isDict(row) && isPageType(row.WIRTypeKey)).length
       const owned = values.filter(
         (row) => isDict(row) && row.WIRURLKey === this.binding.bootstrapURL,
       ).length
@@ -297,8 +300,7 @@ export class SafariObserver {
   }
   private selectRow(application: string, row: unknown, matches: Selection[]): void {
     if (!isDict(row) || row.WIRURLKey !== this.binding.bootstrapURL) return
-    if (!["WIRTypeWeb", "WIRTypeWebPage", "WIRTypePage"].includes(String(row.WIRTypeKey)))
-      throw new Error("Owned Inspector match is not a page")
+    if (!isPageType(row.WIRTypeKey)) throw new Error("Owned Inspector match is not a page")
     if (
       typeof row.WIRPageIdentifierKey !== "number" ||
       !Number.isSafeInteger(row.WIRPageIdentifierKey)

@@ -17,7 +17,7 @@ import {
   SocketState,
   type BacklogWait,
 } from "./net-constants.js"
-import { NET_DOMAIN_UNIX, type WireSockAddr } from "./socket-lane-layout.js"
+import { type NET_DOMAIN_UNIX, type WireSockAddr } from "./socket-lane-layout.js"
 import {
   interruptOf,
   isOpCancelled,

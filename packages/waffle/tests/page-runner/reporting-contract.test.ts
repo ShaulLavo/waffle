@@ -2,9 +2,10 @@ import { expect, test } from "bun:test"
 import { OrderedReporter } from "../../testing/page-runner/ordered-reporter.js"
 import { reportEventByteLimit } from "../../testing/page-runner/report-chunks.js"
 import { record, resultByteLimit } from "../../testing/page-runner/protocol.js"
+import { bodyText } from "./request-body.js"
 
 function ack(init: RequestInit): Response {
-  const body: unknown = JSON.parse(String(init.body))
+  const body: unknown = JSON.parse(bodyText(init))
   if (!record(body)) throw new Error("Missing envelope")
   return Response.json({ ackedThrough: body.seq })
 }
@@ -147,7 +148,7 @@ test("retry uses one owned envelope, including mutating nested toJSON", async ()
   let reads = 0
   const bodies: string[] = []
   const reporter = new OrderedReporter<object>("run", async (_url, init) => {
-    bodies.push(String(init.body))
+    bodies.push(bodyText(init))
     if (bodies.length === 1) throw new Error("held ACK lost")
     return ack(init)
   })

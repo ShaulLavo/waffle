@@ -37,7 +37,7 @@ const decoder = new TextDecoder()
 const cleanup: (() => unknown)[] = []
 
 afterEach(async () => {
-  for (const step of cleanup.splice(0).reverse()) await step()
+  for (const step of cleanup.splice(0).toReversed()) await step()
 })
 
 function process(pid: number, state: ProcfsProcessSnapshot["state"]): ProcfsProcessSnapshot {

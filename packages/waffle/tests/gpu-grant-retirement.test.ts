@@ -17,6 +17,7 @@ import { gpuObjectKinds } from "../browser/gpu/generated/tables.js"
 import type { ServiceAccess } from "../browser/display/service-readers.js"
 import { serviceAccess, serviceReaderOwner } from "./fixtures/gpu/service-access.js"
 import { ringSnapshot } from "./fixtures/gpu/ring-snapshot.js"
+import { describeValue } from "./support/describe-value.js"
 
 const cleanups: (() => unknown)[] = []
 afterEach(async () => {
@@ -245,9 +246,8 @@ for (const { cleanupFails, clock } of mapFillCases)
       connection.commands.readInto(new Uint8Array(4096))
     }
     await settle()
-    ;[original.commands, original.replies, original.arena].forEach((backing, index) =>
-      expect(Array.from(new Uint8Array(backing))).toEqual(Array.from(frozen[index]!)),
-    )
+    for (const [index, backing] of [original.commands, original.replies, original.arena].entries())
+      expect(Array.from(new Uint8Array(backing))).toEqual(Array.from(frozen[index]!))
     expect(nativeHistory).toEqual(history)
     expect(destroyed).toBe(1)
   })
@@ -356,7 +356,7 @@ const cleanupReasons = [
 ]
 for (const mode of ["release", "retirement"] as const) {
   for (const reason of cleanupReasons) {
-    test(`failed native device ${mode} retains original cleanup reason ${String(reason)}`, async () => {
+    test(`failed native device ${mode} retains original cleanup reason ${describeValue(reason)}`, async () => {
       splitGpuSlices()
       let attempts = 0
       const device = {

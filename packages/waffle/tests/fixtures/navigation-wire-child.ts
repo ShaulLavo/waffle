@@ -198,6 +198,7 @@ function wrapped(
       return diagnostic.tracedCommand(collection, strace)
     case "strace-file":
       return diagnostic.tracedCommand(["-o", `${root}/../trace.txt`].concat(collection), strace)
+    case undefined:
     default:
       return collection
   }

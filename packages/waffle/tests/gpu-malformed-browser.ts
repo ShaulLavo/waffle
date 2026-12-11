@@ -19,6 +19,7 @@ import {
   progress,
   peerAdvanced,
 } from "./gpu-ownership-browser.js"
+import { describeValue } from "./support/describe-value.js"
 
 type Mode = "header" | "chunk" | "nesting"
 const names = ["live", "ready", "armed", "retired", "released"] as const
@@ -466,7 +467,7 @@ async function malformedCase(page: Page, mode: Mode) {
     const armed = record(
       await invoke(page, "serviceCommand", ["ownership-arm", { token, surface, mode }]),
     )
-    if (armed.observerError) throw new Error(String(armed.observerError))
+    if (armed.observerError) throw new Error(describeValue(armed.observerError))
     await invoke(page, "feedTriangle", ["\n", 2])
     await until(
       page,

@@ -1,5 +1,5 @@
 import {
-  DescriptorTable,
+  type DescriptorTable,
   type Descriptor,
   type Resource,
   type VirtualFileState,
@@ -17,7 +17,7 @@ import {
   RIGHT_FD_FILESTAT_GET,
 } from "../core/rights.ts"
 import {
-  VfsRuntimeClient as FilesystemClient,
+  type VfsRuntimeClient as FilesystemClient,
   VFS_PAGE_BYTES as PAGE,
   revokeVfsIdentity as revokeFilesystem,
   isVfsIdentityRevoked as isRevoked,

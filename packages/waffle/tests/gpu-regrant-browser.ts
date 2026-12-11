@@ -24,6 +24,7 @@ import {
   immutableRetired,
   screenshotEnd,
 } from "./gpu-admission-browser.js"
+import { describeValue } from "./support/describe-value.js"
 
 const names = ["live", "ready", "held", "replacement", "released", "retired"] as const
 function requireProof(ok: boolean, message: string): asserts ok {
@@ -785,7 +786,7 @@ async function regrantCase(page: Page) {
     const armed = record(
       await invoke(page, "serviceCommand", ["ownership-arm", { token, surface, mode: "regrant" }]),
     )
-    if (armed.observerError) throw new Error(String(armed.observerError))
+    if (armed.observerError) throw new Error(describeValue(armed.observerError))
     await invoke(page, "feedTriangle", ["\n", 2])
     await until(
       page,

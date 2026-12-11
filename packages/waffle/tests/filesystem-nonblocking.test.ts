@@ -14,7 +14,7 @@ import { atomicHost } from "./fixtures/wasi-atomic-host"
 
 const cleanups: (() => unknown)[] = []
 afterEach(async () => {
-  for (const stop of cleanups.splice(0).reverse()) await stop()
+  for (const stop of cleanups.splice(0).toReversed()) await stop()
 })
 const encode = (value: string) => new TextEncoder().encode(value)
 const decode = (value: Uint8Array) => new TextDecoder().decode(value)

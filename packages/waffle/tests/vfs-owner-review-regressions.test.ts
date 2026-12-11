@@ -56,7 +56,7 @@ setDefaultTimeout(SUBPROCESS_TEST_MS)
 const encode = (text: string) => new TextEncoder().encode(text)
 const cleanup: (() => unknown)[] = []
 afterEach(async () => {
-  for (const stop of cleanup.splice(0).reverse())
+  for (const stop of cleanup.splice(0).toReversed())
     await Promise.resolve()
       .then(stop)
       .catch(() => {})
