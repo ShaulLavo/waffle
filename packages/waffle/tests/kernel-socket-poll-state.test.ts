@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import {
   KernelSocketEndpoint,
-  KernelSocketTable,
+  type KernelSocketTable,
   NetDomain,
   NetShutdownHow,
   NetType,
