@@ -58,6 +58,11 @@ pub const SPLIT_COPIES_ABOVE: u32 = 96_000;
 /// [`OPTIMIZING_TIER_MAX_BODY_BYTES`] with the same margin as [`SPLIT_COPIES_ABOVE`].
 pub const OUTLINE_ABOVE: u32 = 96_000;
 
+/// The largest function body, in encoded bytes, that V8 inlines into an optimized caller
+/// (`--wasm-inlining-max-size`, checked by `SmallEnoughToInline` in `src/wasm/inlining-tree.h`).
+/// The default limit for the compact capture form ([`TransformOptions::compact_captures_up_to`]).
+pub const INLINING_MAX_BODY_BYTES: u32 = 500;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TransformOptions {
     pub levers: Levers,
@@ -69,6 +74,11 @@ pub struct TransformOptions {
     /// while it is over this many bytes, and split a restore prologue over it into restore
     /// functions. Zero outlines every run it can.
     pub outline_above: u32,
+    /// Give a closure function's normal body the compact capture form (one save epilogue for
+    /// every site, and a branch to it after each) when that body is strictly smaller than the
+    /// per-site form's and, with what a later pass adds to it, at most this many bytes. Zero
+    /// keeps the per-site form everywhere.
+    pub compact_captures_up_to: u32,
 }
 
 impl Default for TransformOptions {
@@ -77,6 +87,7 @@ impl Default for TransformOptions {
             levers: Levers::default(),
             split_copies_above: SPLIT_COPIES_ABOVE,
             outline_above: OUTLINE_ABOVE,
+            compact_captures_up_to: INLINING_MAX_BODY_BYTES,
         }
     }
 }
@@ -168,6 +179,8 @@ pub struct TransformStats {
     pub closure_functions: u32,
     /// Closure functions with a live site, which the pass rewrote.
     pub transformed_functions: u32,
+    /// Transformed functions whose normal body has the compact capture form.
+    pub compact_functions: u32,
     pub sites: u32,
     pub indirect_sites: u32,
     pub checks: u32,
@@ -476,7 +489,7 @@ fn emit_code(
     remap: &mut Remap,
     copies: &Copies,
     admission: &mut Admission,
-    thresholds: emit::Thresholds,
+    limits: Limits<'_>,
 ) -> Result<Code, TransformError> {
     let budget = &mut SolveBudget::default();
     let mut hints = Vec::new();
@@ -522,6 +535,7 @@ fn emit_code(
         allocations = returned;
         let emitted = if admission.is_admitted() {
             let ordinal = copies.ordinal[&function];
+            let thresholds = limits.of(position, input_bytes);
             emit::function(&ir, shared, remap, copies, ordinal, thresholds)
                 .map_err(|error| emit_error(module, function, error))?
         } else {
@@ -573,6 +587,7 @@ fn emit_code(
             admission.reject(Rule::RecordTooLarge, detail, Some(function), 0);
         }
         stats.transformed_functions += 1;
+        stats.compact_functions += u32::from(emitted.compact);
         stats.all_live_functions += u32::from(ir.all_live);
         stats.sites += emitted.sites;
         stats.indirect_sites += ir
@@ -900,8 +915,47 @@ fn generate(
     Ok(generated)
 }
 
+/// The size limits every function is emitted under.
+#[derive(Clone, Copy)]
+struct Limits<'g> {
+    split_copies_above: u32,
+    outline_above: u32,
+    compact_captures_up_to: u32,
+    /// Per defined function, in input order: bytes a later pass adds to its body.
+    growth: &'g [u32],
+}
+
+impl Limits<'_> {
+    /// The thresholds of the defined function at `position`. Its compact limit leaves room for
+    /// what the later pass adds, and is `None` when the input body is already over it: a normal
+    /// body is never smaller than its input body.
+    fn of(&self, position: usize, input_bytes: usize) -> emit::Thresholds {
+        let growth = self.growth.get(position).copied().unwrap_or(0);
+        let compact_up_to = self
+            .compact_captures_up_to
+            .checked_sub(growth)
+            .filter(|limit| input_bytes <= *limit as usize);
+        emit::Thresholds {
+            split_above: self.split_copies_above,
+            outline_above: self.outline_above,
+            compact_up_to,
+        }
+    }
+}
+
 /// Transforms one module.
 pub fn transform(bytes: &[u8], options: &TransformOptions) -> Result<Transformed, TransformError> {
+    transform_before(bytes, options, &[])
+}
+
+/// Transforms one module that a later pass will grow: `growth[i]` is what that pass adds to the
+/// body of the input's defined function `i`, so the compact form's limit holds for the body the
+/// engine finally sees. [`crate::fork_transform`] measures it with the interrupt pass.
+pub(crate) fn transform_before(
+    bytes: &[u8],
+    options: &TransformOptions,
+    growth: &[u32],
+) -> Result<Transformed, TransformError> {
     let mut module = module::scan(bytes, Side::Input)?;
     let suspend = module
         .imports
@@ -932,9 +986,11 @@ pub fn transform(bytes: &[u8], options: &TransformOptions) -> Result<Transformed
         &mut remap,
         &copies,
         &mut admission,
-        emit::Thresholds {
-            split_above: options.split_copies_above,
+        Limits {
+            split_copies_above: options.split_copies_above,
             outline_above: options.outline_above,
+            compact_captures_up_to: options.compact_captures_up_to,
+            growth,
         },
     )?;
     let globals_image: Vec<ValType> = facts.saved_globals.iter().map(|(_, ty)| *ty).collect();

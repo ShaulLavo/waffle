@@ -1296,27 +1296,29 @@ pub fn compare_with(
 
 /// Every combination of the encoding levers, each with the default thresholds (so small
 /// programs keep whole copies), with every copy split, and with every copy split and outlined
-/// wherever it can be.
-pub fn all_options() -> [wafflify::TransformOptions; 6] {
+/// wherever it can be; each of those with the default compact-capture limit, with the per-site
+/// form everywhere, and with the compact form wherever it is smaller.
+pub fn all_options() -> [wafflify::TransformOptions; 18] {
     let thresholds = [
         (wafflify::SPLIT_COPIES_ABOVE, wafflify::OUTLINE_ABOVE),
         (0, wafflify::OUTLINE_ABOVE),
         (0, 0),
     ];
-    [true, false]
-        .map(|record_helpers| wafflify::Levers { record_helpers })
-        .map(|levers| {
-            thresholds.map(
-                |(split_copies_above, outline_above)| wafflify::TransformOptions {
-                    levers,
+    let compact = [wafflify::INLINING_MAX_BODY_BYTES, 0, u32::MAX];
+    let mut all = Vec::new();
+    for record_helpers in [true, false] {
+        for (split_copies_above, outline_above) in thresholds {
+            for compact_captures_up_to in compact {
+                all.push(wafflify::TransformOptions {
+                    levers: wafflify::Levers { record_helpers },
                     split_copies_above,
                     outline_above,
-                },
-            )
-        })
-        .as_flattened()
-        .try_into()
-        .expect("six option sets")
+                    compact_captures_up_to,
+                });
+            }
+        }
+    }
+    all.try_into().expect("eighteen option sets")
 }
 
 /// The most times a faithful run under `options` may run again with more fuel. Outlining every

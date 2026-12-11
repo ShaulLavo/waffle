@@ -11,7 +11,7 @@ mod sweep;
 
 use sweep::{Applied, Pass, Sweep};
 use wafflify::interrupt::{self, InterruptOptions, Policy, Profile};
-use wafflify::{ProcessError, ProcessOptions, TransformError, TransformOptions, process};
+use wafflify::{ProcessError, ProcessOptions, TransformError, fork_transform, process};
 use wasmparser::{KnownCustom, Parser, Payload, TypeRef};
 
 const DEFAULT_CASES: u64 = 300;
@@ -42,9 +42,9 @@ impl Pass for Process {
                         processed.interrupt.branch_hints, fork.branch_hints
                     ));
                 }
-                let transformed = wafflify::transform(wasm, &options.transform)
-                    .map_err(|error| error.to_string())?;
-                check_sources(wasm, &options.transform, &processed)?;
+                let transformed =
+                    fork_transform(wasm, &options).map_err(|error| error.to_string())?;
+                check_sources(wasm, &options, &processed)?;
                 Ok(Applied::Output(with_names(
                     processed.bytes,
                     &transformed.bytes,
@@ -84,12 +84,12 @@ fn processed_programs_round_trip_under_constant_checkpoints() {
 /// pass adds one import, so the transform's definitions sit one lower.
 fn check_sources(
     source: &[u8],
-    options: &TransformOptions,
+    options: &ProcessOptions,
     processed: &wafflify::Processed,
 ) -> Result<(), String> {
     let definitions = defined_functions(source);
     let named = renamed(source, definitions.clone());
-    let transformed = wafflify::transform(&named, options).map_err(|error| error.to_string())?;
+    let transformed = fork_transform(&named, options).map_err(|error| error.to_string())?;
     let source_names = function_names(&named);
     let transformed_names = function_names(&transformed.bytes);
     let fork = processed.fork.as_ref().ok_or("no transform")?;

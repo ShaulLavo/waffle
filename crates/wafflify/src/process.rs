@@ -9,7 +9,9 @@
 use crate::abi;
 use crate::functions::FunctionMap;
 use crate::interrupt::{self, InterruptError, InterruptOptions, InterruptStats};
-use crate::transform::{self, TransformError, TransformOptions, TransformStats, over_cutoff};
+use crate::transform::{
+    self, TransformError, TransformOptions, TransformStats, Transformed, over_cutoff,
+};
 use alloc::vec::Vec;
 use wasmparser::{Parser, Payload};
 
@@ -71,8 +73,7 @@ pub fn process(bytes: &[u8], options: &ProcessOptions) -> Result<Processed, Proc
             instrumented.functions,
         ));
     }
-    let transformed =
-        transform::transform(bytes, &options.transform).map_err(ProcessError::Fork)?;
+    let transformed = fork_transform(bytes, options)?;
     let instrumented =
         interrupt::instrument(&transformed.bytes, &options.interrupt, &transformed.hints)
             .map_err(ProcessError::Interrupt)?;
@@ -115,6 +116,30 @@ impl Processed {
             cutoff_breaches: breaches + pushed_over,
         }
     }
+}
+
+/// The fork transform as [`process`] runs it on a module that imports the intrinsic: each
+/// function's compact capture limit leaves room for what instrumentation adds to its body, so the
+/// limit holds for the body the engine finally sees.
+pub fn fork_transform(bytes: &[u8], options: &ProcessOptions) -> Result<Transformed, ProcessError> {
+    let growth = growth(bytes, &options.interrupt)?;
+    transform::transform_before(bytes, &options.transform, &growth).map_err(ProcessError::Fork)
+}
+
+/// What instrumentation adds to each defined function's body, in input order: its checkpoints,
+/// and a byte for each call index whose shift crosses a LEB128 width. The fork transform decides
+/// the compact capture form on the body the engine finally sees. A normal body gains what its
+/// input body gains, to within those call bytes: the capture code adds no loop and no wait.
+fn growth(bytes: &[u8], options: &InterruptOptions) -> Result<Vec<u32>, ProcessError> {
+    let instrumented =
+        interrupt::instrument(bytes, options, &[]).map_err(ProcessError::Interrupt)?;
+    let before = body_sizes(bytes);
+    let after = body_sizes(&instrumented.bytes);
+    Ok(before
+        .iter()
+        .zip(&after)
+        .map(|(before, after)| after.saturating_sub(*before) as u32)
+        .collect())
 }
 
 /// Every defined function's encoded body size, in code section order, of a module that

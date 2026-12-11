@@ -6,6 +6,25 @@
 //! construct that holds one are copied to temporaries (they stay on the stack too), so the
 //! capture can save them.
 //!
+//! A small function's normal body may take the **compact** capture form instead: every site
+//! saves one layout, the union of the sites' saved sets, and its capture is
+//! `i32.const <site>; global.get $mode; br_if $capture; drop`, hinted not taken. One epilogue
+//! after the body saves the record and returns typed zeros:
+//!
+//! ```wat
+//! block $capture (result i32)
+//!   <body, with a compact capture after each site>
+//!   return
+//! end
+//! <local.get each local of the union>  i32.const <function ID>  call $save  <typed zeros>
+//! ```
+//!
+//! The rewind copy restores the same union layout. A local the union restores at a site where it
+//! is dead gets back the value the frame held, which nothing reads. The pass keeps the compact
+//! form when its normal body is smaller than the per-site form's and, with what instrumentation
+//! adds, at most [`crate::INLINING_MAX_BODY_BYTES`]: V8 inlines no callee larger than that, and
+//! the per-site captures push many small functions over it.
+//!
 //! The **rewind copy** runs only on a rewind, and from then on until its frame returns. It pops
 //! its frame's record, routes to the recorded site and calls the callee's copy there; its other
 //! calls go to normal bodies. Its body is
@@ -205,6 +224,35 @@ struct Plan {
     group_of: Vec<usize>,
 }
 
+/// How a normal body captures a frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Capture {
+    /// Each site saves its own set, inline after the site.
+    PerSite,
+    /// Every site saves the union of the sets through one epilogue.
+    Compact,
+}
+
+/// The most values the compact form's one layout may hold; a function whose union is larger
+/// keeps the per-site form.
+const COMPACT_LAYOUT_MAX_VALUES: usize = 64;
+
+impl Plan {
+    /// Every site saves the union of the sites' sets. False, with the plan unchanged, when the
+    /// union is over [`COMPACT_LAYOUT_MAX_VALUES`].
+    fn share(&mut self) -> bool {
+        let mut union: Vec<(u32, ValType)> = self.site_saved.iter().flatten().copied().collect();
+        union.sort_by_key(|(local, ty)| (type_rank(*ty), *local));
+        union.dedup();
+        if union.len() > COMPACT_LAYOUT_MAX_VALUES {
+            return false;
+        }
+        self.site_saved = vec![union; self.site_saved.len()];
+        (self.groups, self.group_of) = groups(&self.site_saved);
+        true
+    }
+}
+
 /// Where the rewind copies are.
 pub struct Copies {
     /// Function index of the first copy; a closure function's copy is at `base + ordinal`.
@@ -308,6 +356,8 @@ pub struct Emitted {
     /// The function has more values than an outlined function may take as parameters
     /// ([`outline::MAX_FUNCTION_VALUES`]), so none of its bodies is split or outlined.
     pub wide: bool,
+    /// The normal body has the compact capture form.
+    pub compact: bool,
 }
 
 /// Labels the emitter can branch to.
@@ -365,6 +415,10 @@ struct Emitter<'e, 'a> {
     exit_label: Vec<u32>,
     /// In a region function: the block whose end returns typed zeros after a capture.
     captured_label: u32,
+    capture: Capture,
+    /// The compact form's `$capture` block, which receives the site; `NONE` in the per-site
+    /// form.
+    capture_label: u32,
     /// Region calls whose index is written later, as (offset, region).
     calls: Vec<(usize, u32)>,
     /// The plain resume body records item and arm offsets for outlining.
@@ -646,6 +700,10 @@ pub struct Thresholds {
     pub split_above: u32,
     /// Outline a resume body over this many bytes until every body is at most this size.
     pub outline_above: u32,
+    /// The largest normal body the compact capture form may emit, or `None` when the function
+    /// can't get under it. The compact form is kept only when its normal body is also strictly
+    /// smaller than the per-site form's.
+    pub compact_up_to: Option<u32>,
 }
 
 /// Attempts at outlining, each with a smaller budget, while a body is still over it.
@@ -662,10 +720,50 @@ pub fn function(
     function_id: u32,
     thresholds: Thresholds,
 ) -> Result<Option<Emitted>, RuntimeError> {
+    let Some(limit) = thresholds.compact_up_to else {
+        return function_with(
+            ir,
+            shared,
+            remap,
+            copies,
+            (function_id, thresholds),
+            Capture::PerSite,
+        );
+    };
+    let args = (function_id, thresholds);
+    let mark = shared.mark();
+    let Some(compact) = function_with(ir, shared, remap, copies, args, Capture::Compact)? else {
+        return Ok(None);
+    };
+    let compact_bytes = compact.function.body.byte_len();
+    shared.rollback(mark);
+    let per_site = function_with(ir, shared, remap, copies, args, Capture::PerSite)?;
+    let Some(per_site) = per_site else {
+        return Ok(None);
+    };
+    if compact_bytes > limit as usize || compact_bytes >= per_site.function.body.byte_len() {
+        return Ok(Some(per_site));
+    }
+    shared.rollback(mark);
+    function_with(ir, shared, remap, copies, args, Capture::Compact)
+}
+
+fn function_with(
+    ir: &FunctionIr<'_>,
+    shared: &mut Shared,
+    remap: &mut Remap,
+    copies: &Copies,
+    (function_id, thresholds): (u32, Thresholds),
+    capture: Capture,
+) -> Result<Option<Emitted>, RuntimeError> {
     if ir.sites.is_empty() {
         return Ok(None);
     }
-    let plan = plan(ir);
+    let mut plan = plan(ir);
+    let capture = match capture {
+        Capture::Compact if plan.share() => Capture::Compact,
+        _ => Capture::PerSite,
+    };
     let mut values: Vec<ValType> = ir.locals.clone();
     values.push(ValType::I32);
     if plan.index_local.is_some() {
@@ -738,6 +836,8 @@ pub fn function(
             region_label: vec![NONE; outline.regions.len()],
             exit_label: Vec::new(),
             captured_label: NONE,
+            capture,
+            capture_label: NONE,
             calls: Vec::new(),
             measure: measure.then(|| Measure::new(ir)),
         };
@@ -787,7 +887,8 @@ pub fn function(
     };
     let rewind_outlined = outlined.len() as u32;
     let mut normal = emit(Body::Normal, &none, &[], false)?.body;
-    if outlinable && normal.body.byte_len() > budget {
+    let outline_normal = outlinable && normal.body.byte_len() > budget;
+    if outline_normal {
         normal = outline_body(
             &mut emit,
             Body::Normal,
@@ -805,6 +906,7 @@ pub fn function(
         sites: ir.sites.len() as u32,
         checks,
         wide: !outlinable,
+        compact: capture == Capture::Compact && !outline_normal,
     }))
 }
 
@@ -961,6 +1063,9 @@ impl Emitter<'_, '_> {
 
     fn body(&mut self) -> Result<(), RuntimeError> {
         let items = self.ir.nodes[0].arms[0].items.len();
+        if !self.copy && self.capture == Capture::Compact && self.outline.regions.is_empty() {
+            return self.compact_body(items);
+        }
         if !self.copy {
             self.walk((0, 0), 0, items, false)?;
             self.ins(Instruction::End);
@@ -975,6 +1080,28 @@ impl Emitter<'_, '_> {
         self.ins(Instruction::Return);
         self.close();
         self.ins(Instruction::Unreachable);
+        self.ins(Instruction::End);
+        Ok(())
+    }
+
+    /// The normal body in the compact form: the body inside `$capture`, then the one epilogue,
+    /// which receives the site and saves the frame through the union layout.
+    fn compact_body(&mut self, items: usize) -> Result<(), RuntimeError> {
+        self.capture_label = self.open(BlockType::Result(wasm_encoder::ValType::I32), Label::Check);
+        self.walk((0, 0), 0, items, false)?;
+        self.ins(Instruction::Return);
+        self.close();
+        self.capture_label = NONE;
+        let saved = self.plan.site_saved[0].clone();
+        let (save, _) = self.shared.layout_helpers(&types_of(&saved))?;
+        for (local, _) in &saved {
+            self.ins(Instruction::LocalGet(*local));
+        }
+        self.ins(Instruction::I32Const(self.function_id as i32));
+        self.ins(Instruction::Call(save));
+        for ty in self.ir.results.clone() {
+            self.ins(zero(ty)?);
+        }
         self.ins(Instruction::End);
         Ok(())
     }
@@ -1278,9 +1405,21 @@ impl Emitter<'_, '_> {
         self.ins(Instruction::BrTable(Cow::Owned(depths), default));
     }
 
-    /// The capture after a site: push the site's record through its layout's save helper and
-    /// return typed zeros, hinted not taken.
+    /// The capture after a site, hinted not taken. Per-site form: push the site's record through
+    /// its layout's save helper and return typed zeros. Compact form: branch to `$capture` with
+    /// the site.
     fn post_check(&mut self, site: u32) -> Result<(), RuntimeError> {
+        if self.capture_label != NONE {
+            self.ins(Instruction::I32Const(site as i32));
+            self.ins(self.mode());
+            self.hints.push(BranchHint {
+                branch_func_offset: self.out.byte_len() as u32,
+                branch_hint_value: NOT_TAKEN,
+            });
+            self.ins(Instruction::BrIf(self.depth(self.capture_label)));
+            self.ins(Instruction::Drop);
+            return Ok(());
+        }
         self.if_mode();
         self.labels.push(Label::Check);
         let saved = self.plan.site_saved[site as usize].clone();

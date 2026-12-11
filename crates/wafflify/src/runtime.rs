@@ -273,6 +273,21 @@ impl TypeTable {
         self.added_index.insert(key, index);
         Ok(index)
     }
+
+    /// Forgets the types added after the first `added` ones.
+    fn truncate(&mut self, added: usize) {
+        let end = self.base + added as u32;
+        self.added.truncate(added);
+        self.added_index.retain(|_, index| *index < end);
+    }
+}
+
+/// How many types and layouts [`Shared`] held at one point, so a body emitted after it and then
+/// discarded leaves nothing behind.
+#[derive(Clone, Copy)]
+pub struct SharedMark {
+    types: usize,
+    layouts: usize,
 }
 
 /// State shared by every function the pass emits.
@@ -344,6 +359,21 @@ impl Shared {
         };
         let save = self.functions.layout_helper(index);
         Ok((save, save + 1))
+    }
+
+    pub fn mark(&self) -> SharedMark {
+        SharedMark {
+            types: self.types.added.len(),
+            layouts: self.layouts.len(),
+        }
+    }
+
+    /// Forgets every type and layout added since `mark`.
+    pub fn rollback(&mut self, mark: SharedMark) {
+        self.types.truncate(mark.types);
+        self.layouts.truncate(mark.layouts);
+        let end = mark.layouts as u32;
+        self.layout_index.retain(|_, index| *index < end);
     }
 
     /// The first function after every layout helper so far: the first resume body, once every
