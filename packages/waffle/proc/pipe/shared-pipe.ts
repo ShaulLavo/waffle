@@ -1,5 +1,6 @@
 import { atomicsLoad, atomicsWaitAsyncFor } from "../intrinsics.ts"
 import { PipeDirection } from "../../core/slot-kind.js"
+import { ENDPOINT_CELL_BYTES } from "./control.js"
 import {
   PipeState,
   REOPEN_REFUSED,
@@ -79,7 +80,11 @@ export class SharedPipe {
    * ordinary memory; never close it.
    */
   view(reservation: PipeReservation): PipeEndpoint {
-    return this.state.bind(reservation, new ArrayBuffer(4), new ArrayBuffer(4))
+    return this.state.bind(
+      reservation,
+      new ArrayBuffer(ENDPOINT_CELL_BYTES),
+      new ArrayBuffer(ENDPOINT_CELL_BYTES),
+    )
   }
 }
 

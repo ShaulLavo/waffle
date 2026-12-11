@@ -9,6 +9,8 @@ import {
 import { ProcessError, ProcessErrno } from "./types.ts"
 /** Word indexes of the two counters. */
 const ProcessIdentityCounter = objectFreeze({ PID: 0, JOB: 1 } as const)
+/** One int32 per counter. */
+const IDENTITY_BYTES = 8
 /** The largest identity either namespace issues. */
 const LAST_IDENTITY = 0x7fffffff
 /**
@@ -24,8 +26,8 @@ const LAST_ISSUED = objectFreeze([KERNEL_FIFO_HOLDER_PID - 1, LAST_IDENTITY] as 
 export class ProcessIdentityAllocator {
   readonly buffer: SharedArrayBuffer
   private readonly counters: Int32Array
-  constructor(buffer = allocateSharedControl(8)) {
-    if (sharedArrayBufferByteLength(buffer) !== 8)
+  constructor(buffer = allocateSharedControl(IDENTITY_BYTES)) {
+    if (sharedArrayBufferByteLength(buffer) !== IDENTITY_BYTES)
       throw new RangeError("process identity buffer must contain two words")
     this.buffer = buffer
     this.counters = new Int32ArrayConstructor(buffer)
