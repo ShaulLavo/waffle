@@ -19,9 +19,30 @@ interface DriverUnderTest {
   readonly dispose?: () => Promise<void>
 }
 
+/** What a captured revision guarantees once its file changes. */
+export const RevisionModel = {
+  /** The revision keeps the bytes it captured. */
+  FROZEN: "frozen",
+  /** A read through the revision fails with `ESTALE`. */
+  VALIDATED: "validated",
+} as const
+export type RevisionModel = (typeof RevisionModel)[keyof typeof RevisionModel]
+
+/**
+ * Where a driver's behaviour legitimately differs from tmpfs. Each field changes what a case
+ * expects; no case is skipped.
+ */
+interface DriverCapabilities {
+  readonly revisions: RevisionModel
+}
+
+const DEFAULT_CAPABILITIES: DriverCapabilities = { revisions: RevisionModel.FROZEN }
+
 /** A storage driver under test. `open` builds a fresh driver for one engine. */
 export interface ConformanceDriver {
   readonly name: string
+  /** Defaults to tmpfs's behaviour, `DEFAULT_CAPABILITIES`. */
+  readonly capabilities?: Partial<DriverCapabilities>
   open(engine: VfsEngine): Promise<DriverUnderTest>
 }
 
@@ -78,6 +99,25 @@ export async function readAllBytes(file: {
     pos += chunk.byteLength
   }
   return merged
+}
+
+/** Check what a revision captured before a write reads now, under the driver's revision model. */
+async function expectRevisionKept(
+  rev: { read(into: Uint8Array, offset: bigint): Promise<number>; close(): Promise<void> },
+  captured: string,
+  model: RevisionModel,
+): Promise<void> {
+  const buf = new Uint8Array(captured.length + 1)
+  try {
+    if (model === RevisionModel.VALIDATED) {
+      await expectErrno(rev.read(buf, 0n), Errno.ESTALE)
+      return
+    }
+    const n = await rev.read(buf, 0n)
+    expect(dec.decode(buf.subarray(0, n))).toBe(captured)
+  } finally {
+    await rev.close()
+  }
 }
 
 async function writeBytes(root: Root, path: string, bytes: Uint8Array): Promise<void> {
@@ -147,6 +187,7 @@ async function readIndexOnce(root: Root, valid: ReadonlySet<string>): Promise<re
  * own engine and reaches it only through the engine's public calls.
  */
 export function describeDriverConformance(driver: ConformanceDriver): void {
+  const capabilities = { ...DEFAULT_CAPABILITIES, ...driver.capabilities }
   const teardowns: (() => Promise<void>)[] = []
 
   async function mountUnderTest(): Promise<VfsEngine> {
@@ -222,7 +263,7 @@ export function describeDriverConformance(driver: ConformanceDriver): void {
         await root.mkdir("dir")
         await expectErrno(root.link("dir", "dir-link"), Errno.EPERM)
 
-        // A revision captured before a write keeps the bytes it captured.
+        // A revision captured before a write keeps the bytes it captured, or refuses to read.
         const rev = await root.openRevision("a.txt")
         await f1.write(enc.encode(" world"))
 
@@ -235,10 +276,7 @@ export function describeDriverConformance(driver: ConformanceDriver): void {
         await f1.seek(0n, "start")
         expect(dec.decode(await readAllBytes(f1))).toBe("hello world")
 
-        const revBuf = new Uint8Array(16)
-        const revRead = await rev.read(revBuf, 0n)
-        expect(dec.decode(revBuf.subarray(0, revRead))).toBe("hello")
-        await rev.close()
+        await expectRevisionKept(rev, "hello", capabilities.revisions)
 
         // A write far past EOF leaves a hole that reads as zeroes.
         const sparse = await root.open("sparse.bin", {
