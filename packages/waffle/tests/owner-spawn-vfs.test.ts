@@ -343,6 +343,72 @@ test("a spawned host command writes its redirected stdout through its own connec
   expect(f.diagnostics).toEqual([])
 })
 
+test("a spawn with no inherited fds makes no kernel trip: the page's attach creates its record with its image", async () => {
+  const f = await fixture()
+  const parent = await f.source()
+  // Named apart from its parent, so a record that kept the parent's image would show.
+  const executable = "a-created-child"
+  f.registerGuest(executable, Promise.resolve())
+  const calls = f.spawnCalls()
+  const attaches = f.spawnAttaches()
+  const published: unknown[] = []
+  const atPublish: { comm: string; cmdline: string }[] = []
+  const text = (bytes: Uint8Array | undefined) => new TextDecoder().decode(bytes)
+  f.hooks.onRequest = (req) => {
+    if (req.type !== "publishImage") return
+    published.push({ argv: req.argv, exePath: req.exePath })
+    // The launch resolves the image only after the attach created the record.
+    const image = f.processTable.getProcess(req.context)?.image
+    atPublish.push({ comm: text(image?.comm), cmdline: text(image?.cmdline) })
+  }
+  const childPid = await publishHostSpawn(
+    parent.client,
+    parent.pid,
+    guestRequest({ executable, argv: [executable, "--flag"] }),
+  )
+  const child = await f.image(childPid)
+  await until(() => published.length > 0, "the resolved image")
+  f.hooks.onRequest = undefined
+  // The owner's lane served nothing: the spawn returned without waiting on the kernel.
+  expect(f.spawnCalls()).toEqual(calls)
+  expect(f.spawnAttaches()).toEqual({ adopted: attaches.adopted, created: attaches.created + 1 })
+  // The attach carried the requested image; the launch then published the resolved one once.
+  expect(atPublish).toEqual([{ comm: executable, cmdline: `${executable}\0--flag\0` }])
+  expect(published).toEqual([{ argv: [executable, "--flag"], exePath: undefined }])
+  // Running keeps the name the attach gave it.
+  const record = f.processTable.requireProcess(child.identity.contextKey)
+  expect(text(record.image?.comm)).toBe(executable)
+  expect(text(record.image?.cmdline)).toBe(`${executable}\0--flag\0`)
+  expect(record.taskPid).toBe(childPid)
+  await stopOrphan(f, child)
+  expect(f.diagnostics).toEqual([])
+})
+
+test("a program name or argument holding a NUL is refused as INVAL, with or without inherited fds", async () => {
+  const f = await fixture()
+  await f.fs.writeFile("/data", "abc")
+  const bare = await f.source()
+  const inheriting = await f.source()
+  await f.inherit(inheriting, 5, "/data")
+  const calls = f.spawnCalls()
+  const attaches = f.spawnAttaches()
+  const refusal = (parent: typeof bare, request: Parameters<typeof guestRequest>[0]) =>
+    publishHostSpawn(parent.client, parent.pid, guestRequest(request)).then(
+      () => 0,
+      (error: { errno?: number }) => error.errno,
+    )
+  // One answer whether the spawn would stage over the kernel lane or create on the page's attach.
+  for (const parent of [bare, inheriting]) {
+    expect(await refusal(parent, { executable: "bad\0name" })).toBe(ProcessErrno.INVAL)
+    expect(await refusal(parent, { argv: ["guest", "a\0b"] })).toBe(ProcessErrno.INVAL)
+  }
+  expect(f.spawnCalls()).toEqual(calls)
+  expect(f.spawnAttaches()).toEqual(attaches)
+  for (const parent of [bare, inheriting])
+    expect(await f.retire(parent)).toMatchObject({ kind: "signaled", code: 9 })
+  expect(f.diagnostics).toEqual([])
+})
+
 test("a live descendant still spawns after the directory's template root exited", async () => {
   const f = await fixture()
   // Independent, so the root's exit leaves it running and the directory stays adopted.

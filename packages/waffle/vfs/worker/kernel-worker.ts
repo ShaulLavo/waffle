@@ -474,6 +474,7 @@ export class VfsKernelWorkerHost {
       }
       case KernelRequestType.ATTACH_SPAWNED_LANE:
       case KernelRequestType.PUBLISH_PROCESS:
+      case KernelRequestType.PUBLISH_IMAGE:
       case KernelRequestType.FENCE_SPAWN_LANE:
         return ok(req.id, await this.spawns.handle(req, 0))
       case KernelRequestType.SET_TTY_TABLE:

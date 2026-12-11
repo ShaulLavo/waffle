@@ -17,6 +17,7 @@ export type RuntimeFilesystem = Omit<
   | "contextForLane"
   | "connectSibling"
   | "stageSuccessor"
+  | "publishImage"
   | "initProcessCwd"
   | "setTtyTable"
   | "stopped"

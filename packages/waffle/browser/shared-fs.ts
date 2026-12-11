@@ -84,6 +84,7 @@ import {
 } from "../vfs/types.js"
 import { consentToRelease, releaseTimeout, timeoutOption } from "../vfs/ownership/takeover.js"
 import { VfsOwnerLostError } from "../vfs/transport/lane-layout.js"
+import type { ImageRecord } from "../vfs/kernel/image-record.js"
 import { createPageOpfsIo, type PageOpfsIo } from "../vfs/worker/opfs-io-host.js"
 import { VfsWorkerHostClient, type KernelEndpointServer } from "../vfs/worker/host-client.js"
 import {
@@ -863,11 +864,12 @@ export class SharedFilesystem {
   initProcessCwd(
     identity: VfsIdentity,
     cwd: string,
+    image?: ImageRecord,
   ): Promise<{ readonly commit: () => Promise<void>; readonly rollback: () => Promise<void> }> {
     if (this.disposed || isVfsIdentityRevoked(identity)) {
       return Promise.reject(new FilesystemError(11, "Filesystem is revoked or disposed"))
     }
-    return initProcessCwdOnHost(this.host, identity, cwd, () => this.disposed)
+    return initProcessCwdOnHost(this.host, identity, cwd, () => this.disposed, image)
   }
 
   /**
@@ -882,6 +884,7 @@ export class SharedFilesystem {
     keptIncarnations?: readonly number[],
     park?: ParkKernelHold,
     targets?: readonly number[],
+    image?: ImageRecord,
   ): Promise<StagedSuccessor> {
     if (this.disposed || isVfsIdentityRevoked(source)) {
       park?.release()
@@ -928,6 +931,7 @@ export class SharedFilesystem {
             keptFds,
             keptIncarnations,
             targets,
+            image,
           )
         : []
       attaching = true
@@ -947,6 +951,7 @@ export class SharedFilesystem {
         undefined,
         cwd,
         parkSab,
+        image,
       )
       if (this.ownershipLost) wakeVfsLaneLost(identity, this.parks.viewFor(identity.laneId))
       const publish = () =>
@@ -1033,6 +1038,7 @@ export class SharedFilesystem {
         child.retiresChildContextKey,
         child.cwd,
         parkSab,
+        child.image,
         child.task,
       )
       if (this.ownershipLost) wakeVfsLaneLost(identity, this.parks.viewFor(identity.laneId))
@@ -1209,6 +1215,11 @@ export class SharedFilesystem {
 
   fork(): VfsConnection {
     return this.connect(this.createIdentity())
+  }
+
+  publishImage(identity: VfsIdentity, argv: readonly string[], exePath?: string): void {
+    if (this.disposed || isVfsIdentityRevoked(identity)) return
+    void this.track(this.host.publishImage(identity.contextKey, argv, exePath)).catch(() => {})
   }
 
   revoke(identity: VfsIdentity): void {

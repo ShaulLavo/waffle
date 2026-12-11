@@ -29,6 +29,7 @@ import { reserveOwnerChild } from "./owner-harness.js"
 import { spawnableFilesystem } from "./owner-page-helpers.js"
 import type { ProcessOwnerHost } from "../browser/process-broker/process-owner.js"
 import type { VfsIdentity } from "../vfs/runtime-bridge.js"
+import { noRootRecord } from "./fixtures/unused-process-filesystem.js"
 import { mainImageOwner } from "./fixtures/image-owner.js"
 import { publishHostSpawn } from "../proc/owner/host-spawn.js"
 
@@ -418,6 +419,7 @@ test("browser process broker kill(pid, 0) checks existence without waking or sig
   const table = new ProcessTable(identities)
   const filesystem: ProcessFilesystem = {
     serveKernelEndpoints: () => Promise.resolve(),
+    initProcessCwd: noRootRecord,
     connect() {
       throw new Error("unused")
     },
