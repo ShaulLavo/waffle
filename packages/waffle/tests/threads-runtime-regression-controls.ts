@@ -124,7 +124,11 @@ export async function runThreadIds(images: Images) {
   const first = [2, 3, 4, 5]
   await until(() => first.every((tid) => images.retired(tid)), "first four threads retired")
   images.signal(p.gate)
+  const second = p.entries.slice(first.length)
+  await until(() => second.every((address) => images.word(address) !== 0), "two more entered")
+  images.signal(p.release)
   await until(() => images.retired(6) && images.retired(7), "two more threads retired")
+  images.signal(p.finish)
   const results = p.results.map((address) => images.word(address))
   const entries = p.entries.map((address) => images.word(address))
   const expected = first.concat([6, 7])

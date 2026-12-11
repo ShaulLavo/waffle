@@ -220,24 +220,33 @@ export const tidLayout = {
   results: [0, 4, 8, 12, 16, 20],
   entries: [32, 36, 40, 44, 48, 52],
   gate: 64,
+  release: 68,
+  finish: 72,
 } as const
 const FIRST_WAVE = 4
 
 /**
  * Four threads that return at once, then two more after the page saw the first four retire.
- * Each records the tid its entry received; tids keep counting after places free up.
+ * Each records the tid its entry received; tids keep counting after places free up. The second
+ * two stay parked until the page releases them, and main waits for the page's finish: main's
+ * return ends the process and stops every thread image still running.
  */
 export function threadIdModule() {
   const p = tidLayout
   const spawnAt = (index: number) => store(p.results[index]!, spawn(index))
   const waves = p.results.map((_, index) => index)
+  const entered = (index: number) => store(p.entries[index]!, local(0))
+  const parked = (index: number) => entered(index).concat(wait32(p.release))
   return guestModule({
     imports: [spawnImport],
     initial: waves
       .slice(0, FIRST_WAVE)
       .flatMap(spawnAt)
-      .concat(wait32(p.gate), waves.slice(FIRST_WAVE).flatMap(spawnAt)),
-    secondary: waves.flatMap((index) => role(index, store(p.entries[index]!, local(0)))),
+      .concat(wait32(p.gate), waves.slice(FIRST_WAVE).flatMap(spawnAt), wait32(p.finish)),
+    secondary: waves
+      .slice(0, FIRST_WAVE)
+      .flatMap((index) => role(index, entered(index)))
+      .concat(waves.slice(FIRST_WAVE).flatMap((index) => role(index, parked(index)))),
   })
 }
 
