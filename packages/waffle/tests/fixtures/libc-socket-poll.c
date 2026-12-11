@@ -1,6 +1,7 @@
-// poll(2) on TCP loopback and Unix stream sockets through each shutdown, a peer's close and a
-// refused connect, printing every revents bit by name. Built natively and as a Waffle command;
-// both must print fixtures/libc-socket-poll.expected, Linux's tcp_poll and unix_poll.
+// poll(2) on TCP loopback, Unix stream and UDP sockets through each shutdown, a full send
+// buffer, a peer's close and a refusal, printing every revents bit by name. Built natively and as
+// a Waffle command; both must print fixtures/libc-socket-poll.expected, Linux's tcp_poll,
+// unix_poll and datagram_poll.
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
@@ -45,6 +46,22 @@ static void poll_line(const char *label, int fd) {
   if (rest != 0) printf("%s0x%x", separator, rest);
   if (entry.revents == 0) printf(" 0");
   printf("\n");
+}
+
+// A read's result: the byte count, or -1 and the errno's name.
+static void read_line(const char *label, int fd) {
+  char byte;
+  ssize_t count = read(fd, &byte, 1);
+  if (count >= 0) printf("%s %zd\n", label, count);
+  else printf("%s -1 %s\n", label, errno == ECONNRESET ? "ECONNRESET" : strerror(errno));
+}
+
+// Writes without blocking until the send buffer is full.
+static void fill(int fd) {
+  static char chunk[65536];
+  if (fcntl(fd, F_SETFL, O_NONBLOCK) != 0) fail("fill O_NONBLOCK");
+  while (write(fd, chunk, sizeof chunk) > 0) continue;
+  if (errno != EAGAIN) fail("fill");
 }
 
 static void wait_readable(int fd, const char *what) {
@@ -103,6 +120,15 @@ static void shutdown_rows(void) {
   close(client);
   close(peer);
 
+  // tcp_poll reports OUT once sends are shut, even with no room to send.
+  peer = connected_pair(&client);
+  fill(client);
+  poll_line("full", client);
+  if (shutdown(client, SHUT_WR) != 0) fail("SHUT_WR when full");
+  poll_line("full-shut-wr", client);
+  close(client);
+  close(peer);
+
   peer = connected_pair(&client);
   if (shutdown(client, SHUT_RD) != 0) fail("SHUT_RD");
   poll_line("shut-rd", client);
@@ -151,11 +177,58 @@ static void unix_rows(void) {
   close(pair[0]);
   close(pair[1]);
 
+  // unix_poll reports OUT only while the send buffer has room, shut or not.
+  if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) != 0) fail("socketpair");
+  fill(pair[0]);
+  poll_line("unix-full", pair[0]);
+  if (shutdown(pair[0], SHUT_WR) != 0) fail("unix SHUT_WR when full");
+  poll_line("unix-full-shut-wr", pair[0]);
+  close(pair[0]);
+  close(pair[1]);
+
   if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) != 0) fail("socketpair");
   close(pair[1]);
   wait_readable(pair[0], "the unix peer's close never arrived");
   poll_line("unix-peer-closed", pair[0]);
   close(pair[0]);
+
+  // A peer that closes with bytes it never read resets this end: the read fails ECONNRESET once.
+  if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) != 0) fail("socketpair");
+  if (write(pair[0], "x", 1) != 1) fail("unix write");
+  close(pair[1]);
+  wait_readable(pair[0], "the unread unix peer's close never arrived");
+  poll_line("unix-peer-closed-unread", pair[0]);
+  read_line("unix-reset-read", pair[0]);
+  poll_line("unix-after-reset", pair[0]);
+  read_line("unix-after-reset-read", pair[0]);
+  close(pair[0]);
+}
+
+// A connected UDP socket that sends to a closed port has the refusal pending: datagram_poll
+// reports ERR, not a readable socket, until SO_ERROR takes it.
+static void udp_rows(void) {
+  struct sockaddr_in address;
+  int closed = socket(AF_INET, SOCK_DGRAM, 0);
+  if (closed < 0) fail("udp socket");
+  address = loopback();
+  if (bind(closed, (struct sockaddr *)&address, sizeof address) != 0) fail("udp bind");
+  socklen_t length = sizeof address;
+  if (getsockname(closed, (struct sockaddr *)&address, &length) != 0) fail("udp getsockname");
+  close(closed);
+  int fd = socket(AF_INET, SOCK_DGRAM, 0);
+  if (fd < 0) fail("udp socket");
+  if (connect(fd, (struct sockaddr *)&address, sizeof address) != 0) fail("udp connect");
+  poll_line("udp-connected", fd);
+  if (send(fd, "x", 1, 0) != 1) fail("udp send");
+  struct pollfd entry = {.fd = fd, .events = 0};
+  if (poll(&entry, 1, ARRIVAL_WAIT_MS) != 1) fail("the udp refusal never arrived");
+  poll_line("udp-refused", fd);
+  int error = 0;
+  length = sizeof error;
+  if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length) != 0) fail("udp SO_ERROR");
+  printf("udp-so-error %s\n", error == ECONNREFUSED ? "ECONNREFUSED" : strerror(error));
+  poll_line("udp-after-error", fd);
+  close(fd);
 }
 
 int main(void) {
@@ -163,5 +236,6 @@ int main(void) {
   shutdown_rows();
   refused_rows();
   unix_rows();
+  udp_rows();
   return 0;
 }

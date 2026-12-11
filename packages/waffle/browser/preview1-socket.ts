@@ -74,7 +74,7 @@ class SocketStream implements Stream {
   private result(result: number): number {
     if (result >= 0) return result
     if (result === AGAIN) return -EAGAIN
-    if (result === BADF) return -8
+    if (result === BADF) return -EBADF
     return -errno(this.host.socketState(this.handle).error)
   }
   protected io(operation: () => number, blocking: boolean): number {
@@ -88,7 +88,7 @@ class SocketStream implements Stream {
     }
   }
   tryRead(chunks: readonly Uint8Array[]): number {
-    if (this.closed) return -8
+    if (this.closed) return -EBADF
     if (this.initialError) return -this.initialError
     let total = 0
     for (let i = 0; i < chunks.length; i++) {
@@ -164,7 +164,7 @@ class SocketStream implements Stream {
   }
   shutdown(how: number): number {
     this.checkActive()
-    if (this.closed) return -8
+    if (this.closed) return -EBADF
     if (this.initialError) return -this.initialError
     if (how & 1) this.host.shutdownRead(this.handle)
     if (how & 2) {
@@ -204,13 +204,13 @@ class ListenerStream extends SocketStream {
     return -(this.initialError || 53)
   }
   accept(flags: number): Stream | number {
-    if (this.closed) return -8
+    if (this.closed) return -EBADF
     if (this.initialError) return -this.initialError
     const handle = this.io(
       () => {
         const result = this.host.accept(this.handle)
         if (result === AGAIN) return -EAGAIN
-        return result === BADF ? -8 : result
+        return result === BADF ? -EBADF : result
       },
       !(this.fdflags & 4),
     )

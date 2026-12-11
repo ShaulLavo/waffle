@@ -2,6 +2,8 @@ connected OUT
 peer-fin IN|OUT
 peer-fin-shut-wr IN|OUT|HUP
 shut-wr OUT
+full 0
+full-shut-wr OUT
 shut-rd IN|OUT
 shut-rd-shut-wr IN|OUT|HUP
 fresh OUT|HUP
@@ -11,4 +13,14 @@ unix-fresh OUT|HUP
 unix-connected OUT
 unix-shut-wr OUT
 unix-peer-shut-wr IN|OUT
+unix-full 0
+unix-full-shut-wr 0
 unix-peer-closed IN|OUT|HUP
+unix-peer-closed-unread IN|OUT|ERR|HUP
+unix-reset-read -1 ECONNRESET
+unix-after-reset IN|OUT|HUP
+unix-after-reset-read 0
+udp-connected OUT
+udp-refused OUT|ERR
+udp-so-error ECONNREFUSED
+udp-after-error OUT

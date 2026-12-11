@@ -643,7 +643,9 @@ export class KernelSocketEndpoint {
     const recvShut = this.peerEnded || this.shutRd || bothShut
     const sendShut = this.shutWr || bothShut
     const readable = this.recvQueue.length > 0 || recvShut || this.soError !== 0
-    const writable = sendShut || this.transportWritableNow() || this.soError !== 0
+    // unix_writable looks only at send room, where tcp_poll also reports OUT once sends are shut.
+    const shutWritable = sendShut && this.domain !== NetDomain.UNIX
+    const writable = shutWritable || this.transportWritableNow() || this.soError !== 0
     const hangup = recvShut && sendShut
     return { readable, writable, hangup, error: this.soError !== 0 }
   }
@@ -691,11 +693,12 @@ export class KernelSocketEndpoint {
         this.setSoError(ECONNRESET)
         this.notifyChange()
       },
-      // Linux's unix_release_sock shuts both directions of the closed socket's peer; a TCP peer's
-      // close sends only its FIN.
-      peerClosed: () => {
+      // Linux's unix_release_sock shuts both directions of the closed socket's peer, and resets
+      // it when the closing socket left bytes unread; a TCP peer's close sends only its FIN.
+      peerClosed: (unread) => {
         if (this.domain !== NetDomain.UNIX) return
         this.peerClosed = true
+        if (unread) this.setSoError(ECONNRESET)
         this.notifyChange()
       },
     }
@@ -1004,7 +1007,8 @@ export class KernelSocketEndpoint {
     this.closeUnclaimedAccepts()
     const transport = this.transport
     this.transport = undefined
-    transport?.socket.close()
+    if (transport?.kind === "loopback") transport.socket.close(this.recvQueue.length > 0)
+    else transport?.socket.close()
     this.datagram?.close()
     this.notifyChange()
   }

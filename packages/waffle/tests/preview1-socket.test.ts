@@ -15,6 +15,7 @@ import {
   uint,
   type SocketGuest,
 } from "./preview1-socket-support.js"
+import { ENOTSUP } from "../core/control/errno.js"
 import { PollEvent } from "../core/wasi/poll-event.js"
 import { pollEventFlags } from "../core/wasi/poll-state.js"
 
@@ -203,6 +204,47 @@ test("a socket that shut only its writes stays writable and is not hung up, as t
     ])
     // No read subscription fires: nothing is queued and the peer has not sent its FIN.
     expect(await poll(guest, 1)).toEqual([{ type: 0, error: 0, nbytes: 0n, flags: 0 }])
+  } finally {
+    await guest.close()
+  }
+})
+
+test("a socket that shut its receives is readable and writable, and hangs up once sends shut too", async () => {
+  const stream = scriptedSocket()
+  const guest = await socketGuest({ connect: async () => stream.stream })
+  try {
+    await opened(guest)
+    expect(await guest.call("sock_shutdown", 3, 1)).toBe(0)
+    const readShut = PollEvent.POLLIN | PollEvent.POLLOUT
+    expect(await poll(guest, 1)).toEqual([
+      { type: 1, error: 0, nbytes: 0n, flags: pollEventFlags(false, readShut) },
+    ])
+    expect(await poll(guest, 2)).toEqual([
+      { type: 2, error: 0, nbytes: 0n, flags: pollEventFlags(false, readShut) },
+    ])
+    expect(await guest.call("sock_shutdown", 3, 2)).toBe(0)
+    const bothShut = readShut | PollEvent.POLLHUP
+    expect(await poll(guest, 1)).toEqual([
+      { type: 1, error: 0, nbytes: 0n, flags: pollEventFlags(true, bothShut) },
+    ])
+    expect(await poll(guest, 2)).toEqual([
+      { type: 2, error: 0, nbytes: 0n, flags: pollEventFlags(false, bothShut) },
+    ])
+  } finally {
+    await guest.close()
+  }
+})
+
+test("a socket whose connect failed as it opened is shut both ways with the error pending", async () => {
+  const guest = await socketGuest({})
+  try {
+    const failed = PollEvent.POLLIN | PollEvent.POLLOUT | PollEvent.POLLERR | PollEvent.POLLHUP
+    expect(await poll(guest, 1)).toEqual([
+      { type: 1, error: ENOTSUP, nbytes: 0n, flags: pollEventFlags(true, failed) },
+    ])
+    expect(await poll(guest, 2)).toEqual([
+      { type: 2, error: ENOTSUP, nbytes: 0n, flags: pollEventFlags(false, failed) },
+    ])
   } finally {
     await guest.close()
   }

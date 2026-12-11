@@ -259,12 +259,16 @@ does. A failed event is marked too: a closed descriptor is `NVAL` and one withou
   `hung_up_tty_poll` reports it. The terminal table sets this state in `Readiness.poll`.
 - A stream socket, kernel or Preview 1 host, reports its whole state as Linux's `tcp_poll` and
   `unix_poll` compute it. It is `IN` while bytes wait or once its receives are shut, by the peer's
-  FIN, a reset or `SHUT_RD`; `OUT` while it can send or once its sends are shut, by `SHUT_WR` or a
-  reset; `HUP` once both are shut; and `ERR` while an error waits for `SO_ERROR` or a read. A Unix
-  stream peer's close shuts both directions. A socket that is not connected is `OUT | HUP`, and
-  `IN | OUT | HUP` after a refused connect. A listening socket is `IN` while a connection waits to
-  be accepted. A datagram socket is `IN` while a datagram waits or once its receives are shut,
-  `OUT` while it can send, and `HUP` once both directions are shut, as `datagram_poll` reports.
+  FIN, a reset or `SHUT_RD`; `OUT` while it can send; `HUP` once both directions are shut; and
+  `ERR` while an error waits for `SO_ERROR` or a read. A TCP socket is also `OUT` once its sends
+  are shut, by `SHUT_WR` or a reset, where a Unix stream socket stays `OUT` only while its send
+  buffer has room. A Unix stream peer's close shuts both directions, and resets the survivor with
+  `ECONNRESET` when the closing end left bytes unread. A fresh or unconnected socket, neither
+  connecting nor listening, is `OUT | HUP`, and `IN | OUT | HUP` after a refused connect. A
+  connecting socket reports nothing, and a listening socket only `IN`, while a connection waits.
+  A datagram socket is `IN` while a datagram waits or once its receives are shut, `OUT` while it
+  can send, `HUP` once both directions are shut, and `ERR` while an error waits, which does not
+  make it `IN`, as `datagram_poll` reports.
 - Any other stream reports the subscribed direction only: `IN` when readable for a read
   subscription, `OUT` when writable for a write subscription, and `HUP` on a hangup, which ends
   `OUT`. A stream whose readiness failed reports its error alone: `NVAL` for `EBADF`, `HUP` for
