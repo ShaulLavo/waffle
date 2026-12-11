@@ -2,6 +2,11 @@
 
 A program package (`@waffle-os/base`, `@waffle-os/ripgrep`, `@waffle-os/sed`, `@waffle-os/python`, or your own WASI package) declares WASI programs and their canonical VFS paths. Installing a package writes tiny executable markers and registers metadata; nothing downloads, rewrites, or compiles until a command first runs.
 
+Install programs and their aliases on tmpfs or diskfs. A host process can change a file without
+changing the revision Waffle sees, so `installPrograms` refuses host directory targets with
+`ENOTSUP`. If a host directory later covers a registered path, executing that path fails with
+`EACCES` until the mount is removed. Unregistered Wasm files on the mount can still run.
+
 ## Describe a package
 
 Export a `ProgramPackage` created with `defineProgramPackage` from `@waffle-os/runtime/programs`. Write each `wasm` URL as `new URL("./name.wasm", import.meta.url)` so bundlers emit and rewrite the asset URL automatically:

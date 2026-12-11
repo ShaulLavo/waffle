@@ -52,11 +52,6 @@ tree.
     `fileIdentity\0contentVersion` only while the producer runs and never in the revision index,
     or wait for settlement instead of refusing. The exec-after-build benchmark gains a concurrent
     case.
-  - **Program bindings inside a host mount.** A binding keys on the embedder's host-write receipt
-    and runs the registered program, never the file's bytes. If the host rewrites a bound file
-    with the same size within the racy window, its identity and version do not change, so the
-    exec runs the registered program instead of the host's new bytes. Either refuse
-    `installPrograms` targets on host mounts or record this as an accepted residual.
   - **Opens that create.** An `O_CREAT` open awaits `openDescription` inside the engine's
     namespace mutation, so the driver's host I/O there holds the mutation chain; the benchmark
     includes `O_CREAT` opens. A refused admission after the open created the entry leaves the

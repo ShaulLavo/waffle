@@ -1,3 +1,4 @@
+import { EEXIST } from "../../core/control/errno.js"
 import { FilesystemError } from "../../core/filesystem.js"
 import { Errno, isVfsErrnoError } from "../errno.js"
 import {
@@ -11,6 +12,11 @@ import type { FileMatchResult, HostWriteFileResult } from "./protocol.js"
 import { absolutePath, parentDirOf } from "./shared-fs-helpers.js"
 
 const textEncoder = new TextEncoder()
+
+/** Supplied by the installer's private receipt queue, never parsed from page options. */
+interface ProgramMarkerWrite {
+  readonly programMarker: true
+}
 
 interface ParsedWriteFileOptions {
   readonly durable: boolean
@@ -70,10 +76,12 @@ async function writeParsedFileOnHost(
   path: string,
   content: Uint8Array | string,
   parsed: ParsedWriteFileOptions,
+  marker?: ProgramMarkerWrite,
 ): Promise<HostWriteFileResult> {
   const norm = absolutePath(path)
   const parent = parentDirOf(norm)
-  if (parsed.ifContent === undefined && parent !== "/") {
+  // The kernel creates a marker's parents itself so each mkdir checks the resolved mount.
+  if (!marker && parsed.ifContent === undefined && parent !== "/") {
     await host.mkdir(parent, { recursive: true, mode: 0o755 })
   }
   const bytes = typeof content === "string" ? textEncoder.encode(content) : content
@@ -81,12 +89,13 @@ async function writeParsedFileOnHost(
     return await host.writeFile(norm, bytes, {
       durable: parsed.durable,
       exclusive: parsed.exclusive,
+      ...marker,
       ...(parsed.mode !== undefined ? { mode: parsed.mode } : {}),
       ...(parsed.ifContent !== undefined ? { ifContent: parsed.ifContent } : {}),
     })
   } catch (err) {
     if (isVfsErrnoError(err) && err.errno === Errno.EEXIST) {
-      throw new FilesystemError(20, `File exists: ${norm}`)
+      throw new FilesystemError(EEXIST, `File exists: ${norm}`)
     }
     throw err
   }
@@ -191,10 +200,11 @@ export async function writeFileOnHost(
   path: string,
   content: Uint8Array | string,
   options?: WriteFileOptions,
+  marker?: ProgramMarkerWrite,
 ): Promise<HostWriteFileResult> {
   const parsed = parseWriteFileOptions(options)
   await readyPromise
-  return writeParsedFileOnHost(host, path, content, parsed)
+  return writeParsedFileOnHost(host, path, content, parsed, marker)
 }
 
 export async function writeFileDurableOnHost(
