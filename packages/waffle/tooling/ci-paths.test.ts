@@ -1933,11 +1933,18 @@ test("leaf filters stay isolated from unrelated packages", () => {
 const baseFamilies = ["coreutils", "findutils", "search", "sed"] as const
 /**
  * Entry points of the CI steps gated on family_acceptance. The filter must select each one's
- * import closure and every workspace package it reaches.
+ * static import closure and every workspace package it reaches. The packed driver bundles
+ * family-packed-app.ts; its browser mode loads the release tooling with `import()`, and CI does
+ * not run that mode.
  */
-const familyAcceptanceEntries = ["tools/family-integration.test.ts"]
+const familyAcceptanceEntries = [
+  "tools/family-integration.test.ts",
+  "tools/family-packed.ts",
+  "tools/family-packed-app.ts",
+  "tools/search-packed-programs.ts",
+]
 
-test("the base family integration runs whenever any base family or its own input changes", () => {
+test("the family acceptance steps run whenever any base family or their own input changes", () => {
   // The integration's filter covers every base family's inputs, so a change to one family alone
   // still runs it.
   const integration = filterPatterns("family_acceptance")
@@ -1955,9 +1962,10 @@ test("the base family integration runs whenever any base family or its own input
     expect(selected("family_acceptance", path), path).toBe(true)
   expect(selected("family_acceptance", "packages/jq/src/index.ts")).toBe(false)
 
-  // It selects every file the step imports, and every workspace package those files reach.
-  const closure = importClosure(familyAcceptanceEntries)
+  // It selects every file the steps import, and every workspace package those files reach.
+  const closure = importClosure(familyAcceptanceEntries, { dynamic: false })
   expect(closure).toContain("tools/test-assert.ts")
+  expect(closure).not.toContain("scripts/program-release.ts")
   expect(closure).toContain("packages/coreutils/fixtures/cut-tr.json")
   for (const path of closure) expect(selected("family_acceptance", path), path).toBe(true)
   const packages = workspacePackageClosure(closure)
@@ -1972,19 +1980,29 @@ test("the base family integration runs whenever any base family or its own input
   expect(coreutilsOnly.family_acceptance).toBe("false")
   expect(coreutilsOnly.sed).toBe("false")
 
-  const name = "Run base family integration"
-  const index = programsSteps.findIndex((step) => step.name === name)
-  const step = programsSteps[index]
-  expect(step?.if).toBe("needs.artifacts.outputs.family_acceptance == 'true'")
-  expect(step?.run).toBe("bun test tools/family-integration.test.ts")
-  // Coreutils is the last family the job produces; a failure must not save any snapshot.
-  const packed = programsSteps.findIndex((item) => item.name === "Pack and qualify coreutils")
+  // Both steps run on family_acceptance alone, after coreutils (the last family the job produces)
+  // and before any snapshot is saved, so a failure saves none.
+  const gate = "needs.artifacts.outputs.family_acceptance == 'true'"
+  const coreutils = programsSteps.findIndex((item) => item.name === "Pack and qualify coreutils")
   const firstSave = programsSteps.findIndex((item) =>
     String(item.name ?? "").startsWith("Save validated"),
   )
-  expect(packed).toBeGreaterThan(-1)
-  expect(index).toBeGreaterThan(packed)
-  expect(index).toBeLessThan(firstSave)
+  expect(coreutils).toBeGreaterThan(-1)
+  const steps = {
+    "Run base family integration": ["bun test tools/family-integration.test.ts"],
+    "Run the family acceptance against the packed tarballs": [
+      "bun run programs:pack",
+      "bun run programs:packed",
+    ],
+  }
+  for (const [name, commands] of Object.entries(steps)) {
+    const index = programsSteps.findIndex((step) => step.name === name)
+    const step = programsSteps[index]
+    expect(step?.if, name).toBe(gate)
+    for (const command of commands) expect(String(step?.run), name).toContain(command)
+    expect(index, name).toBeGreaterThan(coreutils)
+    expect(index, name).toBeLessThan(firstSave)
+  }
 })
 
 test("every path filter is read by the CI selection", () => {
@@ -3102,9 +3120,10 @@ const repositoryRoot = fileURLToPath(new URL("../../../", import.meta.url))
  * resolves each one and, as Node does, resolves its imports from the target's directory. An
  * import that resolves to nothing fails instead of being skipped. As loadStockLocks's resolve hook
  * (tools/program-wasi-locks.ts) does, a relative `.js` missing under Waffle's runtime source
- * resolves to its `.ts` sibling. A JSON or other non-TypeScript import is a leaf.
+ * resolves to its `.ts` sibling. With `dynamic: false` it follows only static imports, for a
+ * driver whose `import()` loads code only on a path CI does not run.
  */
-function importClosure(entries: readonly string[]): string[] {
+function importClosure(entries: readonly string[], { dynamic = true } = {}): string[] {
   const transpiler = new Bun.Transpiler({ loader: "ts" })
   const seen = new Set<string>()
   const pending = entries.map((entry) => join(repositoryRoot, entry))
@@ -3112,10 +3131,12 @@ function importClosure(entries: readonly string[]): string[] {
     const real = realpathSync(file)
     if (seen.has(real)) continue
     seen.add(real)
-    if (!real.endsWith(".ts")) continue
+    // Data files such as JSON fixtures are inputs, not modules with imports of their own.
+    if (!/\.[cm]?[jt]s$/.test(real)) continue
     const imports = transpiler
       .scanImports(readFileSync(real, "utf8"))
       .filter((entry) => entry.path.startsWith("."))
+      .filter((entry) => dynamic || entry.kind !== "dynamic-import")
     for (const { path } of imports) {
       const target = resolveImport(real, path)
       if (target === undefined)

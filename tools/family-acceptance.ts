@@ -189,7 +189,7 @@ function expectExit(exit: ProcessExit, code: number) {
   )
 }
 
-/** A process ended by a signal's default action; `status` is what a shell reports for it. */
+/** A signal's default action ended the process; its wait status is 128 plus the signal. */
 function expectSignaled(exit: ProcessExit, signal: number) {
   assert(
     exit.kind === "signaled" && exit.code === signal && exit.status === 128 + signal,
@@ -687,8 +687,7 @@ async function interruption(session: FamilyAcceptanceSession) {
     const running = await session.spawn(request(["cat"], "/", [{ child: 0, parent: stdin }]))
     await session.waitForOutput("first\n")
     await running.interrupt()
-    // cat has no SIGINT handler, so the default action ends it. Linux reports WIFSIGNALED with
-    // SIGINT; 130 is only the status a shell gives that.
+    // cat leaves SIGINT at its default action, so the signal ends it.
     expectSignaled(await running.exit, Signal.SIGINT)
   } finally {
     writer.close?.()

@@ -446,9 +446,9 @@ jobs:
               - "packages/waffle/**"
               - "packages/grep/**"
               - "packages/ripgrep/**"
-            # The base family integration needs every base family, so it runs when any of their
-            # inputs, the base package or its own import closure changes. ci-paths.test.ts locks
-            # the closure.
+            # The base family integration and the packed family acceptance need every base family,
+            # so they run when any of their inputs, the base package or the steps' own import
+            # closure changes. ci-paths.test.ts locks the closure.
             family_acceptance:
               - *coreutils
               - *sed
@@ -457,6 +457,9 @@ jobs:
               - "packages/base/**"
               - "tools/family-integration.ts"
               - "tools/family-integration.test.ts"
+              - "tools/family-packed.ts"
+              - "tools/family-packed-app.ts"
+              - "tools/search-packed-programs.ts"
               - "tools/test-assert.ts"
             programs:
               - ".github/actions/program-source-archive-fixtures/**"
@@ -2529,10 +2532,18 @@ jobs:
           bun run --cwd packages/coreutils test:nl:wasi
           CLEAR_PACKAGE_ARCHIVE="$archive" bun run --cwd packages/coreutils test:clear:wasi
           COREUTILS_PACKAGE_ARCHIVE="$archive" bun run --cwd packages/coreutils test:cwd:wasi
-      # family_acceptance also selects every base family, so all four are built or restored here.
+      # family_acceptance also selects every base family, so all four are built or restored for
+      # this step and the packed acceptance after it.
       - name: Run base family integration
         if: needs.artifacts.outputs.family_acceptance == 'true'
         run: bun test tools/family-integration.test.ts
+      - name: Run the family acceptance against the packed tarballs
+        if: needs.artifacts.outputs.family_acceptance == 'true'
+        env:
+          PROGRAM_CONSUMER_SCRATCH: ${{ runner.temp }}
+        run: |
+          bun run programs:pack
+          bun run programs:packed
       - name: Populate and verify staged coreutils snapshot
         if: needs.artifacts.outputs.coreutils == 'true' && steps.coreutils-staged.outputs.cache-hit != 'true'
         env:

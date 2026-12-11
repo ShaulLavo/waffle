@@ -16,6 +16,7 @@ import {
   workerProcessState,
   type WorkerProcessTransport,
 } from "../proc/worker-client.js"
+import { noRootRecord } from "./fixtures/unused-process-filesystem.js"
 import { SignalClaim } from "../proc/signals.js"
 import { publishHostSpawn } from "../proc/owner/host-spawn.js"
 
@@ -217,6 +218,7 @@ test("browser root adoption preserves explicit cwd across lazy activation", asyn
     registry: new ExecutableRegistry(),
     filesystem: {
       serveKernelEndpoints: () => Promise.resolve(),
+      initProcessCwd: noRootRecord,
       connect(): never {
         throw new Error("cwd must not connect to a filesystem")
       },

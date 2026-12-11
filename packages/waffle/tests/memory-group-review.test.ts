@@ -13,6 +13,7 @@ import { ProcessTable } from "../proc/table.js"
 import { ExecutableRegistry } from "../proc/registry.js"
 import { createWorkerProcessTransport } from "../proc/worker-client.js"
 import { createTestVfsIdentity as createFilesystemIdentity } from "./vfs-test-fs.js"
+import { noRootRecord } from "./fixtures/unused-process-filesystem.js"
 
 // Regressions for memory-group boundary cases: budget bypass, wake-one starvation, failed output
 // spans, and settled root leases.
@@ -255,6 +256,7 @@ test("a settled external root no longer retains its group lease", async () => {
     reap: quiet,
     quiesce: async () => {},
     serveKernelEndpoints: () => Promise.resolve(),
+    initProcessCwd: noRootRecord,
   }
   const table = new ProcessTable(identities)
   const registry = new ExecutableRegistry()

@@ -14,7 +14,6 @@ import { claimOutcome, readOutcome } from "../proc/outcome"
 import { requestSignal, setSignalDisposition, type SignalTransport } from "../proc/signals"
 import { ProcessABI } from "../proc/abi"
 import { ExecutableRegistry } from "../proc/registry"
-import { ProcessSupervisor } from "../proc/supervisor"
 import { ProcessTable } from "../proc/table"
 import { ProcessErrno, ProcessError, Signal, checkedSignal, type SpawnRequest } from "../proc/types"
 import {
@@ -29,8 +28,11 @@ import { reserveOwnerChild } from "./owner-harness.js"
 import { spawnableFilesystem } from "./owner-page-helpers.js"
 import type { ProcessOwnerHost } from "../browser/process-broker/process-owner.js"
 import type { VfsIdentity } from "../vfs/runtime-bridge.js"
+import { noRootRecord } from "./fixtures/unused-process-filesystem.js"
 import { mainImageOwner } from "./fixtures/image-owner.js"
 import { publishHostSpawn } from "../proc/owner/host-spawn.js"
+import { emptyWasm } from "./interrupt-admitted-fixture.ts"
+import { ownedSupervisor } from "./support/owned-supervisor.ts"
 
 const spawnRequest = (job = 0, overrides: Partial<SpawnRequest> = {}): SpawnRequest => ({
   executable: "fixture",
@@ -63,16 +65,14 @@ function signalSnapshot(signals: SignalTransport) {
   }
 }
 
+/** Children are admitted through the process owner and launch no guest. */
 function createSupervisorFixture() {
-  const supervisor = new ProcessSupervisor({
-    registry: new ExecutableRegistry(),
-    launch() {
-      throw new Error("not launched")
-    },
-  })
+  const registry = new ExecutableRegistry()
+  registry.register("fixture", { module: new WebAssembly.Module(emptyWasm()), adapter: "preview1" })
+  const owned = ownedSupervisor({ registry, launch: () => ({ terminate() {} }) })
+  const { supervisor } = owned
   const fs = testFilesystem()
   const memory = new WebAssembly.Memory({ initial: 1 })
-  const root = supervisor.createRoot()
   const abiFor = (pid: number) => {
     const record = supervisor.get(pid)!
     return new ProcessABI({
@@ -85,7 +85,7 @@ function createSupervisorFixture() {
       signals: record,
     })
   }
-  return { supervisor, root, abiFor }
+  return { ...owned, abiFor }
 }
 
 function createWorkerClient(
@@ -172,12 +172,12 @@ function expectProcessError(operation: () => unknown, errno: number) {
   }
 }
 
-test("supervisor and ABI signal 0 probes self, descendants, non-descendants, zombies, and collected processes with no side effects", () => {
+test("supervisor and ABI signal 0 probes self, descendants, non-descendants, zombies, and collected processes with no side effects", async () => {
   const f = createSupervisorFixture()
   try {
-    const parent = f.supervisor.reserveSpawn(f.root, spawnRequest())
-    const sibling = f.supervisor.reserveSpawn(f.root, spawnRequest())
-    const child = f.supervisor.reserveSpawn(parent, spawnRequest())
+    const parent = await f.spawn(spawnRequest())
+    const sibling = await f.spawn(spawnRequest())
+    const child = await f.spawn(spawnRequest(), parent)
     const rootAbi = f.abiFor(f.root)
     const parentAbi = f.abiFor(parent)
     const siblingAbi = f.abiFor(sibling)
@@ -234,7 +234,7 @@ test("supervisor and ABI signal 0 probes self, descendants, non-descendants, zom
     expectProcessError(() => f.supervisor.kill(child, 0), ProcessErrno.SRCH)
 
     // Parent liveness transition: live parent -> EPERM, zombie parent -> EPERM, collected parent -> ESRCH.
-    const liveChild = f.supervisor.reserveSpawn(parent, spawnRequest())
+    const liveChild = await f.spawn(spawnRequest(), parent)
     const liveChildAbi = f.abiFor(liveChild)
     expect(liveChildAbi.imports.kill!(parent, 0)).toBe(-63)
     f.supervisor.exit(parent, 0)
@@ -244,7 +244,7 @@ test("supervisor and ABI signal 0 probes self, descendants, non-descendants, zom
     expect(liveChildAbi.imports.kill!(parent, 0)).toBe(-ProcessErrno.SRCH)
     expect(rootAbi.imports.kill!(parent, 0)).toBe(-ProcessErrno.SRCH)
   } finally {
-    f.supervisor.dispose()
+    f.dispose()
   }
 })
 
@@ -351,11 +351,11 @@ test("worker client signal 0 probes shared directory without wake, messages, rev
   }
 })
 
-test("kill_job signal 0 probes job existence and ownership without side effects", () => {
+test("kill_job signal 0 probes job existence and ownership without side effects", async () => {
   const f = createSupervisorFixture()
   try {
-    const child = f.supervisor.reserveSpawn(f.root, spawnRequest())
-    const sibling = f.supervisor.reserveSpawn(f.root, spawnRequest())
+    const child = await f.spawn(spawnRequest())
+    const sibling = await f.spawn(spawnRequest())
     const childJob = f.supervisor.jobOf(child)
     const siblingJob = f.supervisor.jobOf(sibling)
     const rootAbi = f.abiFor(f.root)
@@ -371,15 +371,15 @@ test("kill_job signal 0 probes job existence and ownership without side effects"
     expect(rootAbi.imports.kill_job!(99999, 0)).toBe(-ProcessErrno.SRCH)
     expectProcessError(() => f.supervisor.killJob(99999, 0), ProcessErrno.SRCH)
   } finally {
-    f.supervisor.dispose()
+    f.dispose()
   }
 })
 
-test("signal validation runs before permission checks and non-kill paths still reject signal 0", () => {
+test("signal validation runs before permission checks and non-kill paths still reject signal 0", async () => {
   const f = createSupervisorFixture()
   try {
-    const child = f.supervisor.reserveSpawn(f.root, spawnRequest())
-    const sibling = f.supervisor.reserveSpawn(f.root, spawnRequest())
+    const child = await f.spawn(spawnRequest())
+    const sibling = await f.spawn(spawnRequest())
     const childAbi = f.abiFor(child)
 
     // Invalid and unsupported signal numbers fail before EPERM/ESRCH.
@@ -409,7 +409,7 @@ test("signal validation runs before permission checks and non-kill paths still r
     expect(childAbi.imports.kill!(sibling, Signal.SIGTERM)).toBe(-63)
     expect(childAbi.imports.kill!(f.root, Signal.SIGKILL)).toBe(-63)
   } finally {
-    f.supervisor.dispose()
+    f.dispose()
   }
 })
 
@@ -418,6 +418,7 @@ test("browser process broker kill(pid, 0) checks existence without waking or sig
   const table = new ProcessTable(identities)
   const filesystem: ProcessFilesystem = {
     serveKernelEndpoints: () => Promise.resolve(),
+    initProcessCwd: noRootRecord,
     connect() {
       throw new Error("unused")
     },
@@ -523,7 +524,7 @@ test("worker kill_job(job, 0) never assists sealed collection, never wakes, and 
   }
 })
 
-test("signal 0 probes racing with caller exit do not retire pending executable access requests", () => {
+test("signal 0 probes racing with caller exit do not retire pending executable access requests", async () => {
   const messages: WorkerProcessMessage[] = []
   const rootTransport = createWorkerProcessTransport()
   const root = createWorkerClient(rootTransport, messages, () => {})
@@ -555,8 +556,8 @@ test("signal 0 probes racing with caller exit do not retire pending executable a
   // while a live caller still observes same-root zombies as existing.
   const f = createSupervisorFixture()
   try {
-    const child = f.supervisor.reserveSpawn(f.root, spawnRequest())
-    const sibling = f.supervisor.reserveSpawn(f.root, spawnRequest())
+    const child = await f.spawn(spawnRequest())
+    const sibling = await f.spawn(spawnRequest())
     const rootAbi = f.abiFor(f.root)
     const childAbi = f.abiFor(child)
     const siblingAbi = f.abiFor(sibling)
@@ -581,7 +582,7 @@ test("signal 0 probes racing with caller exit do not retire pending executable a
     expect(rootRecord.revoked).toBe(false)
     expect(f.supervisor.execAccessSync(f.root, "/bin/fixture", "/")).toBe(-ProcessErrno.SRCH)
   } finally {
-    f.supervisor.dispose()
+    f.dispose()
   }
 })
 
@@ -741,16 +742,13 @@ test("broker signal 0 probes use authoritative directory state and never lazily 
   }
 })
 
-test("runtime_proc.probe_process resolves logical PIDs without exposing private thread execution handles", () => {
+test("runtime_proc.probe_process resolves logical PIDs without exposing private thread execution handles", async () => {
   const f = createSupervisorFixture()
   try {
-    const thread = f.supervisor.reserveSpawn(f.root, spawnRequest(-1, { processKind: "thread" }))
-    const child = f.supervisor.reserveSpawn(f.root, spawnRequest())
-    const childThread = f.supervisor.reserveSpawn(
-      child,
-      spawnRequest(-1, { processKind: "thread" }),
-    )
-    const sibling = f.supervisor.reserveSpawn(f.root, spawnRequest())
+    const thread = await f.spawn(spawnRequest(-1, { processKind: "thread" }))
+    const child = await f.spawn(spawnRequest())
+    const childThread = await f.spawn(spawnRequest(-1, { processKind: "thread" }), child)
+    const sibling = await f.spawn(spawnRequest())
     const rootAbi = f.abiFor(f.root)
     const threadAbi = f.abiFor(thread)
     const childAbi = f.abiFor(child)
@@ -781,7 +779,7 @@ test("runtime_proc.probe_process resolves logical PIDs without exposing private 
     expect(rootAbi.imports.probe_process!(child)).toBe(-ProcessErrno.SRCH)
     expect(siblingAbi.imports.probe_process!(child)).toBe(-ProcessErrno.SRCH)
   } finally {
-    f.supervisor.dispose()
+    f.dispose()
   }
 
   // Same logical-PID probe contract in shared worker directory.
@@ -813,17 +811,18 @@ test("runtime_proc.probe_process resolves logical PIDs without exposing private 
   }
 })
 
-test("supervisor signal 0 probes isolate foreign roots sharing one ProcessTable", () => {
+test("supervisor signal 0 probes isolate foreign roots sharing one ProcessTable", async () => {
   const f = createSupervisorFixture()
   try {
     const rootA = f.root
-    const rootB = f.supervisor.createRoot()
-    const foreignChild = f.supervisor.reserveSpawn(rootB, spawnRequest())
-    const foreignThread = f.supervisor.reserveSpawn(
-      foreignChild,
+    const other = f.addRoot()
+    const rootB = other.root
+    const foreignChild = await other.spawn(spawnRequest())
+    const foreignThread = await other.spawn(
       spawnRequest(-1, { processKind: "thread" }),
+      foreignChild,
     )
-    const foreignSibling = f.supervisor.reserveSpawn(rootB, spawnRequest())
+    const foreignSibling = await other.spawn(spawnRequest())
     const foreignJob = f.supervisor.jobOf(foreignChild)
     const rootBJob = f.supervisor.jobOf(rootB)
 
@@ -855,11 +854,11 @@ test("supervisor signal 0 probes isolate foreign roots sharing one ProcessTable"
     expect(abiForeignSibling.imports.probe_process!(foreignChild)).toBe(-ProcessErrno.PERM)
     expect(abiForeignSibling.imports.kill_job!(foreignJob, 0)).toBe(-ProcessErrno.PERM)
   } finally {
-    f.supervisor.dispose()
+    f.dispose()
   }
 })
 
-test("nonzero supervisor signals keep table authority for transferred jobs and standalone children under directory-backed roots", async () => {
+test("nonzero supervisor signals keep table authority for transferred jobs and direct children under directory-backed roots", async () => {
   const { identities, table, broker } = createBrokerFixture()
   const rootTransport = createWorkerProcessTransport({
     pid: identities.pid(),
@@ -911,17 +910,16 @@ test("nonzero supervisor signals keep table authority for transferred jobs and s
     expect(rootAbi.imports.kill_job!(grandJob, 0)).toBe(0)
     expect(rootAbi.imports.kill_job!(grandJob, Signal.SIGINT)).toBe(0)
 
-    // Case 2: standalone supervisor-created child under a directory-backed root.
-    const standalone = supervisor.reserveSpawn(rootTransport.pid, spawnRequest())
-    const standaloneJob = supervisor.jobOf(standalone)
-    expect(rootAbi.imports.kill!(standalone, 0)).toBe(0)
-    expect(rootAbi.imports.probe_process!(standalone)).toBe(0)
-    expect(rootAbi.imports.kill_job!(standaloneJob, 0)).toBe(0)
-    expect(rootAbi.imports.kill!(standalone, Signal.SIGINT)).toBe(0)
+    // Case 2: the root's own children, each in a new job.
+    const direct = (await admitWorkerChild(broker, rootClient.client)).pid
+    const directJob = supervisor.jobOf(direct)
+    expect(rootAbi.imports.kill!(direct, 0)).toBe(0)
+    expect(rootAbi.imports.probe_process!(direct)).toBe(0)
+    expect(rootAbi.imports.kill_job!(directJob, 0)).toBe(0)
+    expect(rootAbi.imports.kill!(direct, Signal.SIGINT)).toBe(0)
 
-    const standaloneForJob = supervisor.reserveSpawn(rootTransport.pid, spawnRequest())
-    const standaloneForJobId = supervisor.jobOf(standaloneForJob)
-    expect(rootAbi.imports.kill_job!(standaloneForJobId, Signal.SIGINT)).toBe(0)
+    const directForJob = (await admitWorkerChild(broker, rootClient.client)).pid
+    expect(rootAbi.imports.kill_job!(supervisor.jobOf(directForJob), Signal.SIGINT)).toBe(0)
   } finally {
     parentClient?.descriptors.dispose()
     rootClient?.descriptors.dispose()
