@@ -73,7 +73,7 @@ const WAIT_JOB_CLEANUP = 2
 
 const cleanup: (() => void | Promise<void>)[] = []
 afterEach(async () => {
-  for (const step of cleanup.splice(0).reverse()) await step()
+  for (const step of cleanup.splice(0).toReversed()) await step()
 })
 
 function makeTransport(): SignalTransport {

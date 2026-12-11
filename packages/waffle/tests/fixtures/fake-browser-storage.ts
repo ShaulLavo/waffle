@@ -90,7 +90,8 @@ class FakeStore {
     const entries = Array.from(this.data.values()).filter(
       (entry) => !range || range.includes(entry.key),
     )
-    return entries.sort((a, b) => compareKeys(a.key, b.key))
+    entries.sort((a, b) => compareKeys(a.key, b.key))
+    return entries
   }
 }
 

@@ -94,9 +94,13 @@ const PROC_TAG_CODE: Readonly<Record<ProcTag, bigint>> = {
   comm: 8n,
 }
 /** The tags by code, so an inode decodes back to its tag. */
-const PROC_TAGS: readonly ProcTag[] = Object.keys(PROC_TAG_CODE)
-  .filter(isProcTag)
-  .sort((a, b) => Number(PROC_TAG_CODE[a] - PROC_TAG_CODE[b]))
+const PROC_TAGS: readonly ProcTag[] = procTagsByCode()
+
+function procTagsByCode(): ProcTag[] {
+  const tags = Object.keys(PROC_TAG_CODE).filter(isProcTag)
+  tags.sort((a, b) => Number(PROC_TAG_CODE[a] - PROC_TAG_CODE[b]))
+  return tags
+}
 
 /**
  * What a `/proc/<pid>` inode names. It binds to the pid, which names one process for its whole
@@ -535,7 +539,8 @@ export class ProcfsDriver implements FilesystemDriver {
         kind: NodeKinds.DIRECTORY,
       })
     }
-    return items.sort((a, b) => compareBytes(a.name, b.name))
+    items.sort((a, b) => compareBytes(a.name, b.name))
+    return items
   }
 
   private snapshotPidEntries(proc: ProcfsProcessSnapshot): readonly DirectoryEntry[] {
@@ -557,7 +562,8 @@ export class ProcfsDriver implements FilesystemDriver {
         kind: NodeKinds.SYMLINK,
       })
     }
-    return items.sort((a, b) => compareBytes(a.name, b.name))
+    items.sort((a, b) => compareBytes(a.name, b.name))
+    return items
   }
 
   private materializeFile(proc: ProcfsProcessSnapshot, tag: ProcTag): Uint8Array {

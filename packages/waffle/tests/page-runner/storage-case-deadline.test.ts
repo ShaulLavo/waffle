@@ -123,7 +123,7 @@ realBrowserTest(
       expect(browser.isConnected()).toBe(false)
     } finally {
       await lifecycle.close()
-      server.stop(true)
+      await server.stop(true)
       await rm(root, { recursive: true, force: true })
     }
   },

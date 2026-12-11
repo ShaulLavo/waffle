@@ -364,7 +364,7 @@ export function reachableGraph(roots: readonly string[], root = packageRoot): Re
   const workerSet = new Set<string>()
   const files = walkReachable(roots, root, cache, loadsCode, workerSet)
   const allFiles = walkReachable(roots, root, cache, anyEdge)
-  return { files, allFiles, workers: Array.from(workerSet).sort() }
+  return { files, allFiles, workers: Array.from(workerSet).toSorted() }
 }
 
 /** Files that code loaded from `roots` can load, following every edge that loads code. */

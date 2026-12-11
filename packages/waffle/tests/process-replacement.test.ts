@@ -2056,7 +2056,8 @@ async function spawnThroughHostImage(
     await f.broker.admitted(child)
     return child
   } finally {
-    owner.retireImage(image.key)
+    // The owner's retirement acknowledgement only fulfills.
+    void owner.retireImage(image.key)
   }
 }
 

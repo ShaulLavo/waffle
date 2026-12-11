@@ -39,7 +39,8 @@ function total(values: Map<number, Totals>, id: number): Totals {
 }
 export function fairnessConnectionIds(snapshot: FairnessSnapshot): number[] {
   const ids = Array.from(new Set(snapshot.slices.map((slice) => slice.connection)))
-  return ids.sort((left, right) => left - right)
+  ids.sort((left, right) => left - right)
+  return ids
 }
 export function wireCount(snapshot: FairnessSnapshot, id: number, opcode: number): number {
   return (

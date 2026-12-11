@@ -54,7 +54,7 @@ class TestScope {
 
   close(): void {
     this.ended = true
-    const steps = Array.from(this.teardown).reverse()
+    const steps = Array.from(this.teardown).toReversed()
     this.teardown.clear()
     runAll(steps)
   }

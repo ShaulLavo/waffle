@@ -21,7 +21,7 @@ export function link(fs: MemFS, path: string, target: string): void {
 export function runtimeFsGuests(register: typeof afterEach) {
   const stops: (() => void)[] = []
   register(() => {
-    for (const stop of stops.splice(0).reverse()) stop()
+    for (const stop of stops.splice(0).toReversed()) stop()
   })
   return (fs: MemFS, name: string, parameters: number, rights?: bigint) =>
     runtimeFsGuest(stops, fs, name, parameters, rights)
