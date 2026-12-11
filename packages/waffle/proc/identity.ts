@@ -18,8 +18,12 @@ const LAST_IDENTITY = 0x7fffffff
  * Pipes take no larger pid, so the allocator stops below it and no root may claim it.
  */
 export const KERNEL_FIFO_HOLDER_PID = LAST_IDENTITY
-/** The largest identity each namespace issues: pids stop below the kernel FIFO holder. */
-const LAST_ISSUED = objectFreeze([KERNEL_FIFO_HOLDER_PID - 1, LAST_IDENTITY] as const)
+/** The largest pid the allocator issues: pids stop below the kernel FIFO holder. */
+const LAST_PID = KERNEL_FIFO_HOLDER_PID - 1
+/** One past the largest pid issued, as Linux's `pid_max` reports its limit. */
+export const PID_MAX = LAST_PID + 1
+/** The largest identity each namespace issues. */
+const LAST_ISSUED = objectFreeze([LAST_PID, LAST_IDENTITY] as const)
 /** Two independent, monotonic namespaces shared by synchronous guest spawn stubs.
  * This module has no supervisor/worker imports, so a guest can reserve before proc loads.
  */

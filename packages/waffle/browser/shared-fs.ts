@@ -229,6 +229,14 @@ export function isEmbedderKernel(source: WorkerSource | undefined): boolean {
   return typeof source === "string" || !runtimeKernels.has(source)
 }
 
+/** The page's declared shared-memory budget, which `/proc/meminfo` reports, if it has one. */
+function memoryBudget(reservations: RuntimeReservations | undefined): {
+  readonly memoryBytes?: number
+} {
+  const budget = reservations?.snapshot().budgetBytes
+  return budget === null || budget === undefined ? {} : { memoryBytes: budget }
+}
+
 /**
  * Start the OPFS I/O Worker that matches the filesystem Worker. The default is its own entry,
  * written as `new Worker(new URL(...))` so a bundler emits it as JavaScript; a bundler drops a
@@ -452,6 +460,7 @@ export class SharedFilesystem {
           ...(options.filesystemBudget?.tmpfsBytes !== undefined
             ? { tmpfsBytes: options.filesystemBudget.tmpfsBytes }
             : {}),
+          ...memoryBudget(this.reservations),
           ...(onBusy !== undefined ? { onBusy } : {}),
           ...(ownership?.reloadGraceMs !== undefined
             ? { reloadGraceMs: ownership.reloadGraceMs }
