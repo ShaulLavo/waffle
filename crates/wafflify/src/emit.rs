@@ -87,7 +87,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::Range;
 use wasm_encoder::reencode::{Reencode, RoundtripReencoder};
-use wasm_encoder::{BlockType, BranchHint, Function, Instruction};
+use wasm_encoder::{BlockType, BranchHint, Encode, Function, Instruction};
 use wasmparser::{Operator, ValType};
 
 mod region;
@@ -927,6 +927,8 @@ fn function_with(
         merged: &plan.merged,
         values: values.len(),
         returns: ir.results.len(),
+        zeros: zero_bytes(&values)?,
+        return_zeros: zero_bytes(&ir.results)?,
     };
     let outlinable = values.len() <= outline::MAX_FUNCTION_VALUES;
     let budget = Budget {
@@ -1097,6 +1099,15 @@ fn outline_body(
     }
     outlined.extend(regions);
     Ok(body)
+}
+
+/// The encoded bytes of a zero for each of `types`.
+fn zero_bytes(types: &[ValType]) -> Result<usize, RuntimeError> {
+    let mut sink = Vec::new();
+    for ty in types {
+        zero(*ty)?.encode(&mut sink);
+    }
+    Ok(sink.len())
 }
 
 fn types_of(saved: &[(u32, ValType)]) -> Vec<ValType> {

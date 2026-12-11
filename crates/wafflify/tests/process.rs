@@ -875,6 +875,95 @@ fn chain(
     depth
 }
 
+/// Each region function returns every frame value on its end and on each exit, and a zero for
+/// each on a capture; a region that can return also returns zeros for the function's results on
+/// every path but its return. With 990 values those paths are most of a region function, so a
+/// region whose items branch to four labels outside it, or to five, still meets its limit, as
+/// does one whose function returns wide results.
+#[test]
+fn a_region_is_sized_with_every_return_path_it_has() {
+    for (exits, vectors, limit) in EXIT_CASES {
+        let input = exiting_work(exits, vectors);
+        let options = ProcessOptions {
+            transform: wafflify::TransformOptions {
+                split_copies_above: limit,
+                outline_above: limit,
+                ..wafflify::TransformOptions::default()
+            },
+            ..ProcessOptions::default()
+        };
+        let (processed, targets) = processed_with(&input, &options);
+        let case = format!("{exits} exits, {vectors} vector results at {limit} bytes");
+        assert!(targets.missed.is_empty(), "{case}: {targets:?}");
+        assert_eq!(processed.functions_over_target, 0, "{case}");
+        assert_eq!(processed.cutoff_breaches, 0, "{case}");
+    }
+}
+
+/// Exits per region and outline limits where a region's return paths at WIDE_FRAME values are
+/// about two thirds of it: four exits, as many as a region is budgeted for before its exits are
+/// known, and five. At 30,000 bytes a function with five exits has no room for two 6 KB stubs,
+/// so its regions can't be grouped. The last case's function also returns WIDE_RESULTS vectors,
+/// whose zeros are 18 bytes each.
+const EXIT_CASES: [(usize, usize, u32); 4] = [
+    (4, 0, 30_000),
+    (4, 0, 32_000),
+    (5, 0, 32_000),
+    (4, WIDE_RESULTS, 32_000),
+];
+const WIDE_RESULTS: usize = 12;
+const EXIT_STATEMENTS: u32 = 6_000;
+const EXIT_EVERY: u32 = 50;
+
+/// A fork program whose `$work`, with WIDE_FRAME locals, runs EXIT_STATEMENTS statements in a
+/// block nested five deep. Every EXIT_EVERY statements it branches to the first `exits` of
+/// three outer blocks, the function (a `return`) and the block it is in, on conditions that never
+/// hold. It returns `$acc` and `vectors` copies of a `v128` local, which take the place of as many
+/// of the locals.
+fn exiting_work(exits: usize, vectors: usize) -> Vec<u8> {
+    let results = format!("(result i32{})", " v128".repeat(vectors));
+    let returned = format!("(local.get $acc){}", " (local.get $vector)".repeat(vectors));
+    let drops = "(drop) ".repeat(vectors);
+    let returning =
+        format!("(if (i32.eq (local.get $acc) (i32.const -2)) (then (return {returned})))");
+    let branches = [
+        "(br_if $a (i32.eq (local.get $acc) (i32.const -1)))",
+        returning.as_str(),
+        "(br_if $b (i32.eq (local.get $acc) (i32.const -3)))",
+        "(br_if $c (i32.eq (local.get $acc) (i32.const -4)))",
+        "(br_if $d (i32.eq (local.get $acc) (i32.const -5)))",
+    ];
+    let mut body = String::new();
+    for statement in 0..EXIT_STATEMENTS {
+        if statement % EXIT_EVERY == 0 {
+            for branch in &branches[..exits] {
+                body.push_str(branch);
+                body.push('\n');
+            }
+        }
+        if statement == EXIT_STATEMENTS / 2 {
+            body.push_str("(local.set $acc (i32.add (local.get $acc) (call $fork)))\n");
+        }
+        body.push_str(&format!(
+            "(local.set $acc (i32.add (local.get $acc) (i32.const {statement})))\n"
+        ));
+    }
+    // A region that returns takes the values and the results back, so they stay within the most
+    // values a function returns.
+    let declared = "(local i32) ".repeat(WIDE_FRAME as usize - vectors);
+    common::module(&format!(
+        r#"(module {}
+            (import "env" "log" (func $log (param i32)))
+            (memory (export "memory") 3)
+            (func $fork (result i32) (call $suspend (i32.const 1024) (i32.const 65536)))
+            (func $work {results} (local $acc i32) (local $vector v128) {declared}
+              (block $a (block $b (block $c (block $d (block $inner {body})))))
+              {returned})
+            (func (export "_start") (call $work) {drops} (call $log)))"#,
+        common::SUSPEND
+    ))
+}
+
 /// Locals in a frame near the most values a region function takes and returns.
 const WIDE_FRAME: u32 = 990;
 /// Plain statements in a flat `clustered_work` body that needs more regions than the outline
