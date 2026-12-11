@@ -45,7 +45,7 @@ function createFixtureClosure(root: string, files: string[], extraPackage = fals
   mkdirSync(assets, { recursive: true })
   const version = "0.0.24"
   const tag = `programs-v${version}`
-  const assetBase = `https://github.com/ShaulLavo/waffle/releases/download/${tag}`
+  const assetBase = `https://github.com/waffle-computer/kernel/releases/download/${tag}`
   const hostInterface = parseHostInterface(3, "fixture")
   const wasm = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0)
 

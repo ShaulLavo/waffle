@@ -77,6 +77,7 @@ import {
   type WasiState,
 } from "./constants.js"
 import { NodeKinds } from "../node-kinds.js"
+import { CooperativeOpenRecord, PathPermissionsRecord } from "./layout.js"
 import { OpenAccess } from "../open-access.js"
 import { SyntheticKind, SyntheticName } from "../synthetic-names.js"
 import {
@@ -457,7 +458,7 @@ export function pathPermissions(
   ptr >>>= 0
   len >>>= 0
   out >>>= 0
-  if (ptr + len > bytes.length || out + 16 > bytes.length) return 21
+  if (ptr + len > bytes.length || out + PathPermissionsRecord.Bytes > bytes.length) return 21
   const path = guestPathname(bytes, ptr, len)
   if (!path) return EINVAL
   const follow = followsFinal(lookupFlags(flags), path)
@@ -488,9 +489,9 @@ function permissionsIn(
   if (!result) return ENOTSUP
   const view = state.memory.view()
   view.setUint32(out, result.mode, true)
-  view.setUint32(out + 4, result.modeSupported, true)
-  view.setUint32(out + 8, result.access, true)
-  view.setUint32(out + 12, result.accessSupported, true)
+  view.setUint32(out + PathPermissionsRecord.ModeSupported, result.modeSupported, true)
+  view.setUint32(out + PathPermissionsRecord.Access, result.access, true)
+  view.setUint32(out + PathPermissionsRecord.AccessSupported, result.accessSupported, true)
   return SUCCESS
 }
 
@@ -608,7 +609,11 @@ export function pathOpen(
   const invalidFlags = descriptorFlagError(fdflags)
   if (invalidFlags) return invalidFlags
   fdOut >>>= 0
-  if (expectedAlias !== undefined && fdOut + 8 > state.memory.bytes().length) return EFAULT
+  if (
+    expectedAlias !== undefined &&
+    fdOut + CooperativeOpenRecord.Bytes > state.memory.bytes().length
+  )
+    return EFAULT
   const name = wasiReadPathname(state, ptr, len)
   const exclusive = (baseOflags & O_CREAT && baseOflags & O_EXCL) !== 0
   const follow = !exclusive && followsFinal(lookupFlags(dirflags), name)
@@ -705,7 +710,7 @@ function openCooperativePath(
       if (result.kind !== "alias" || result.logical !== expectedAlias) return ENOTCAPABLE
       // The descriptor name is a symbolic link on Linux; see openVirtualAlias.
       if (!follow) return unfollowedLinkError(oflags)
-      state.memory.view().setUint32(out + 4, result.logical, true)
+      state.memory.view().setUint32(out + CooperativeOpenRecord.Value, result.logical, true)
       state.memory.view().setUint32(out, 1, true)
       return SUCCESS
     }
@@ -727,7 +732,7 @@ function openCooperativePath(
       oflags,
       { base: rightsBase, inheriting: rightsInheriting, authority: handle },
       fdflags,
-      out + 4,
+      out + CooperativeOpenRecord.Value,
       resolved,
       undefined,
       noctty,

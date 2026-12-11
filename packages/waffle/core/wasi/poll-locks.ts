@@ -84,6 +84,12 @@ import {
   type WasiState,
 } from "./constants.js"
 import { NodeKinds } from "../node-kinds.js"
+import {
+  EventRecord,
+  SubscriptionRecord,
+  SubscriptionClock,
+  SubscriptionFdReadwrite,
+} from "./layout.js"
 
 export function watchTable(state: WasiState): GuestWatchTable | undefined {
   const source = state.opts.fs.watches
@@ -678,20 +684,24 @@ export function pollOneoff(
   const clocks: PollClock[] = []
   const subscriptions: PollSub[] = []
   for (let i = 0; i < nsubs; i++) {
-    const sub = inPtr + i * 48
+    const sub = inPtr + i * SubscriptionRecord.Bytes
     const userdata = view.getBigUint64(sub, true)
-    const type = view.getUint8(sub + 8)
+    const type = view.getUint8(sub + SubscriptionRecord.Type)
     if (type === EVENTTYPE_CLOCK) {
-      const clock = view.getUint32(sub + 16, true)
+      const clock = view.getUint32(sub + SubscriptionClock.Id, true)
       if (!isSupportedClock(clock)) {
         arrayAppend(ready, { userdata, type, error: EINVAL, nbytes: 0n, flags: 0 })
         continue
       }
-      const timeout = view.getBigUint64(sub + 24, true)
-      const abs = (view.getUint16(sub + 40, true) & SUBCLOCK_ABSTIME) !== 0
+      const timeout = view.getBigUint64(sub + SubscriptionClock.Timeout, true)
+      const abs = (view.getUint16(sub + SubscriptionClock.Flags, true) & SUBCLOCK_ABSTIME) !== 0
       arrayAppend(clocks, { userdata, clock, deadline: abs ? timeout : nowNs(clock) + timeout })
     } else if (type === EVENTTYPE_FD_READ || type === 2) {
-      arrayAppend(subscriptions, { userdata, type, fd: view.getUint32(sub + 16, true) })
+      arrayAppend(subscriptions, {
+        userdata,
+        type,
+        fd: view.getUint32(sub + SubscriptionFdReadwrite.Fd, true),
+      })
     } else arrayAppend(ready, { userdata, type, error: EINVAL, nbytes: 0n, flags: 0 })
   }
   const initialCount = ready.length
@@ -730,12 +740,12 @@ export function pollOneoff(
       // A service may have reentered or grown memory while waiting.
       const output = state.memory.view()
       attemptReady.forEach((ev, i) => {
-        const at = outPtr + i * 32
+        const at = outPtr + i * EventRecord.Bytes
         output.setBigUint64(at, ev.userdata, true)
-        output.setUint16(at + 8, ev.error, true)
-        output.setUint8(at + 10, ev.type)
-        output.setBigUint64(at + 16, ev.nbytes, true)
-        output.setUint16(at + 24, ev.flags, true)
+        output.setUint16(at + EventRecord.Error, ev.error, true)
+        output.setUint8(at + EventRecord.Type, ev.type)
+        output.setBigUint64(at + EventRecord.Nbytes, ev.nbytes, true)
+        output.setUint16(at + EventRecord.Flags, ev.flags, true)
       })
       output.setUint32(neventsPtr, attemptReady.length, true)
       return SUCCESS

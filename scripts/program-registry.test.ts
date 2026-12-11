@@ -216,7 +216,7 @@ describe("registry publication", () => {
   test("refuses a release packed for another origin or with changed bytes", () => {
     const github = join(scratch, "github")
     mkdirSync(github)
-    writeRelease(github, `https://github.com/ShaulLavo/waffle/releases/download/${tag}`)
+    writeRelease(github, `https://github.com/waffle-computer/kernel/releases/download/${tag}`)
     expect(() => planRelease(github)).toThrow(/was not packed for/)
 
     const changed = join(scratch, "changed")

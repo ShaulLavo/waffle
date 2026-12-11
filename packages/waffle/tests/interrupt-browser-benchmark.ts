@@ -1,12 +1,8 @@
 import { rewriteInterrupts } from "../interrupt/rewriter"
 import { interruptWorkloadFixture } from "./fixtures/interrupt-browser-workload"
-import { ownInterruptWorker, releaseInterruptWorker } from "./interrupt-browser-control"
+import { runWasiWorker } from "./interrupt-browser-control"
 import { SharedFilesystem } from "../browser/shared-fs"
-import type {
-  BunBuildRun,
-  BunBuildSample,
-  InterruptWorkerRequest,
-} from "./fixtures/interrupt-browser-worker"
+import type { BunBuildSample } from "./fixtures/interrupt-worker-protocol"
 
 interface Arm {
   name: string
@@ -50,47 +46,25 @@ async function bunBuild(
     storage: "memory",
     worker: new URL("/fs-worker.js", location.href),
   })
-  const owned = ownInterruptWorker()
   try {
     await filesystem.mkdirp("/tmp")
     await filesystem.writeFile("/work/main.ts", bunBuildSource)
-    const run = await new Promise<BunBuildRun>((resolve, reject) => {
-      const deadline = setTimeout(() => reject(new Error("real Bun build timed out")), 30_000)
-      owned.worker.onmessage = ({ data }) => {
-        clearTimeout(deadline)
-        owned.settled = true
-        if (data.kind !== "built") reject(new Error(data.error ?? "unexpected Bun build response"))
-        else resolve(data)
-      }
-      owned.worker.onerror = (event) => {
-        event.preventDefault()
-        clearTimeout(deadline)
-        owned.settled = true
-        reject(new Error(event.message))
-      }
-      try {
-        const lane = filesystem.fork()
-        owned.worker.postMessage(
-          {
-            kind: "bun-build",
-            module,
-            interrupt,
-            filesystem: lane,
-          } satisfies InterruptWorkerRequest,
-          [lane.port],
-        )
-      } catch (error) {
-        clearTimeout(deadline)
-        reject(error)
-      }
-    })
+    const run = await runWasiWorker(
+      filesystem,
+      {
+        module,
+        args: ["bun", "build", "/work/main.ts", "--outfile", "/work/out.js"],
+        env: { PWD: "/work", HOME: "/work", TMPDIR: "/tmp", NO_COLOR: "1" },
+        interrupt,
+      },
+      30_000,
+    )
     const output = await filesystem.readFile("/work/out.js")
     if (!output) throw new Error("Bun build produced no output")
     let checksum = 0
     for (const byte of output) checksum = (Math.imul(checksum, 31) + byte) | 0
     return { ...run, outputBytes: output.length, checksum }
   } finally {
-    await releaseInterruptWorker(owned)
     await filesystem.dispose()
   }
 }
