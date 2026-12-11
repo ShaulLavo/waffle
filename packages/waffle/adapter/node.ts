@@ -1,8 +1,3 @@
-export {
-  installNodeWasiDescriptors,
-  nodeWasiDescriptor,
-  type NodeWasiImports,
-} from "../proc/node-wasi.js"
 export { Wasi, type WasiOptions } from "../core/wasi.js"
 export { ProcessABI, ProcessSignalExit } from "../proc/abi.js"
 export {
@@ -49,7 +44,6 @@ export {
 export { waitStatus } from "../proc/outcome.js"
 export { captureProcessObserver, captureNativeReturn } from "../proc/observation.js"
 export { drainDiagnostic, DIAGNOSTIC_STALL_TIMEOUT_MS } from "../browser/diagnostic.js"
-export { DescriptorTable } from "../core/descriptors.js"
 export { FilesystemError } from "../core/filesystem.js"
 export {
   VfsRuntimeClient as FilesystemClient,
@@ -67,7 +61,6 @@ export {
   controlWait,
 } from "../proc/control.js"
 export type { ProcessExit } from "../proc/types.js"
-export type { NodeWasiGuard } from "../proc/node-wasi.js"
 export {
   TaggedCells,
   reviveTaggedCells,

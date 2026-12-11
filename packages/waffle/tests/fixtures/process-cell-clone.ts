@@ -2,7 +2,6 @@ import assert from "node:assert/strict"
 import { MessageChannel, MessagePort, Worker, isMainThread, workerData } from "node:worker_threads"
 import {
   captureNativeReturn,
-  DescriptorTable,
   ExecutableRegistry,
   ProcessSupervisor,
   WorkerProcessBroker,
@@ -30,6 +29,7 @@ import {
   type WorkerProcessMessage,
   type WorkerProcessTransport,
 } from "@waffle-os/runtime/adapter/node"
+import { DescriptorTable } from "@waffle-os/runtime/adapter/worker"
 import {
   collectDirectoryJob,
   collectDirectoryProcess,
