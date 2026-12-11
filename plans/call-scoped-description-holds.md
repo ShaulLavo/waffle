@@ -1,6 +1,6 @@
 # Call-scoped description holds
 
-Status: Approved. Owner: Stream T, scheduled after T1b.
+Status: Approved, scheduled after the threads launcher (#1390).
 
 A WASI call names a descriptor by number. When another thread of the process replaces or closes
 that number during the call, the call should act on the description the number held when it
