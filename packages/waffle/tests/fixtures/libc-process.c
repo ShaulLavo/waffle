@@ -441,28 +441,35 @@ static void case_pipe_eof(void) {
   close(pipe_fds[0]);
 }
 
-// One poll of a pipe's read end, without waiting: Linux's pipe_poll sets POLLIN only while bytes
-// are queued, and POLLHUP once no writer is left.
-static void poll_line(const char *label, int fd) {
-  struct pollfd entry = {.fd = fd, .events = POLLIN};
+// One poll of a pipe end for `events`, without waiting, printing each bit it reports: Linux's
+// pipe_poll sets POLLIN only while bytes are queued, POLLHUP once no writer is left, and
+// POLLERR on a write end once no reader is left.
+static void poll_line(const char *label, int fd, short events) {
+  struct pollfd entry = {.fd = fd, .events = events};
   int ready = poll(&entry, 1, 0);
-  say("  %s: %d%s%s\n", label, ready, entry.revents & POLLIN ? " POLLIN" : "",
-      entry.revents & POLLHUP ? " POLLHUP" : "");
+  say("  %s: %d%s%s%s%s%s\n", label, ready, entry.revents & POLLIN ? " POLLIN" : "",
+      entry.revents & POLLOUT ? " POLLOUT" : "", entry.revents & POLLERR ? " POLLERR" : "",
+      entry.revents & POLLHUP ? " POLLHUP" : "", entry.revents & POLLNVAL ? " POLLNVAL" : "");
 }
 
 static void case_pipe_poll(void) {
-  say("poll of a pipe's read end\n");
+  say("poll of a pipe's ends\n");
   int pipe_fds[2];
   check(pipe(pipe_fds) == 0, "pipe");
-  poll_line("empty, writer open", pipe_fds[0]);
+  poll_line("empty, writer open", pipe_fds[0], POLLIN);
   check(write(pipe_fds[1], "x", 1) == 1, "write");
-  poll_line("one byte, writer open", pipe_fds[0]);
+  poll_line("one byte, writer open", pipe_fds[0], POLLIN);
   close(pipe_fds[1]);
-  poll_line("one byte, no writer", pipe_fds[0]);
+  poll_line("one byte, no writer", pipe_fds[0], POLLIN);
   char byte;
   check(read(pipe_fds[0], &byte, 1) == 1, "read");
-  poll_line("drained, no writer", pipe_fds[0]);
+  poll_line("drained, no writer", pipe_fds[0], POLLIN);
   close(pipe_fds[0]);
+  check(pipe(pipe_fds) == 0, "pipe");
+  poll_line("write end, reader open", pipe_fds[1], POLLOUT);
+  close(pipe_fds[0]);
+  poll_line("write end, no reader", pipe_fds[1], POLLOUT);
+  close(pipe_fds[1]);
 }
 
 static void case_epipe(void) {
