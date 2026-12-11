@@ -157,8 +157,8 @@ test("page-owned producers match every desktop bundle and Worker IIFE", async ()
     "/process-recycling-wasi-worker.js": "fixtures/process-recycling-wasi-worker.ts",
     "/vfs-test-fs-worker.ts": "vfs-test-fs-worker.ts",
   }
-  expect(Object.keys(assets).sort()).toEqual(
-    Object.keys(originals).concat(["/process-client.js", "/process-page.js"]).sort(),
+  expect(Object.keys(assets).toSorted()).toEqual(
+    Object.keys(originals).concat(["/process-client.js", "/process-page.js"]).toSorted(),
   )
   expect(assets["/process-client.js"]).toBe(`(${installClientWorker.toString()})();`)
   for (const [route, source] of Object.entries(originals)) {

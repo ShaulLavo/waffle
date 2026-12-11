@@ -379,7 +379,9 @@ export class FaultingMemoryDisk implements ExtentDisk {
 
   /** List all durable extent IDs currently present on disk. */
   listDurableExtentIds(): number[] {
-    return Array.from(this.provisionedDurable).sort((a, b) => a - b)
+    const ids = Array.from(this.provisionedDurable)
+    ids.sort((a, b) => a - b)
+    return ids
   }
 
   /** Count durable 4 KiB blocks stored inside one extent. */

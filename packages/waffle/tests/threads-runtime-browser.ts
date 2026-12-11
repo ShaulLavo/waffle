@@ -14,6 +14,7 @@ import {
 } from "./threads-runtime-cases.js"
 import { ThreadImageWorkers } from "./threads-runtime-images.js"
 import { descriptorFile } from "./threads-runtime-regression-modules.js"
+import { describeValue } from "./support/describe-value.js"
 import {
   awaitKillPoint,
   check,
@@ -177,7 +178,7 @@ export async function runThreadsRuntime(
       () => backings()[0]?.phase === "awaiting-collection",
       "process backing retired",
     ).catch((error: unknown) => {
-      throw new Error(`${String(error)}: ${JSON.stringify(backings())}`)
+      throw new Error(`${describeValue(error)}: ${JSON.stringify(backings())}`)
     })
     const sharedGuests = backings()
     check(sharedGuests.length === 1, `expected one process backing, saw ${sharedGuests.length}`)

@@ -31,7 +31,7 @@ test("stored bodies have exactly identity encoding, size and admitted digest hea
   const bytes = rewriteInterrupts(emptyWasm())
   await store.put(hash, bytes)
   const entry = (await store.open(hash))!
-  expect(Array.from(entry.response.headers.keys()).sort()).toEqual([
+  expect(Array.from(entry.response.headers.keys()).toSorted()).toEqual([
     "content-length",
     "content-type",
     ADMITTED_DIGEST_HEADER,

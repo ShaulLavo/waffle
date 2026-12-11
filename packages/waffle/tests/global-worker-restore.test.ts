@@ -898,7 +898,7 @@ test("guard logic flags direct globalThis.Worker mutations, aliases and non-top-
 test("every test file and in-process fixture under tests/ swaps globalThis.Worker through the shared helper", () => {
   const testFiles = Array.from(new Bun.Glob("**/*.test.ts").scanSync({ cwd: testsRoot }))
     .map((rel) => resolve(testsRoot, rel))
-    .sort()
+    .toSorted()
 
   const parsedCache = new Map<string, SourceInspection>()
   const inspectFile = (absPath: string) => {
@@ -919,6 +919,6 @@ test("every test file and in-process fixture under tests/ swaps globalThis.Worke
     }
   }
 
-  expect(Array.from(directMutationOffenders).sort()).toEqual([])
-  expect(missingRestoreHook.sort()).toEqual([])
+  expect(Array.from(directMutationOffenders).toSorted()).toEqual([])
+  expect(missingRestoreHook.toSorted()).toEqual([])
 }, 60_000)

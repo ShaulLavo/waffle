@@ -230,11 +230,11 @@ async function exercisePipeline(gateway: "host" | "worker", collection: "before"
     expect(f.supervisor.get(f.shell.pid)?.result).toBeNull()
     expect(readOutcome(f.shell.signals.outcome)).toBeNull()
     expect(f.rootStops()).toBe(0)
-    expect(f.stops.sort()).toEqual(
+    expect(f.stops.toSorted()).toEqual(
       lives
         .map((child) => child.pid)
         .concat([f.emit.pid])
-        .sort(),
+        .toSorted(),
     )
     expect(f.diagnostics).toEqual([])
   } finally {

@@ -4,7 +4,7 @@ import type { InterruptRewriteOptions } from "@waffle-os/runtime/testing/interru
 
 test("the test interrupt entry exposes the defensive rewriter", () => {
   expect(rewriter).not.toHaveProperty("rewriteInterruptsOwned")
-  expect(Object.keys(rewriter).sort()).toEqual([
+  expect(Object.keys(rewriter).toSorted()).toEqual([
     "InterruptModuleCache",
     "compileInterruptible",
     "fatalInterrupt",

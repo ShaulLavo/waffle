@@ -62,7 +62,9 @@ function openInA(a: KernelLane, closeStdio: boolean): void {
   const root = a.fs.preopen("/")
   const resolved = a.fs.resolve(root, "file", true)
   if (typeof resolved === "number" || resolved.node === undefined)
-    throw new Error(`resolve failed: ${String(resolved)}`)
+    throw new Error(
+      `resolve failed: ${typeof resolved === "number" ? `errno ${resolved}` : "no node"}`,
+    )
   const handle = resolved.node
   a.fs.retain(handle, { access: "readwrite" })
   const opened = a.wasi.descriptors.open(

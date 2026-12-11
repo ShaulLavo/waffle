@@ -45,7 +45,7 @@ export function words(opcode: number, values: readonly number[], flags = 0): Uin
   view.setUint16(0, opcode, true)
   view.setUint16(2, flags, true)
   view.setUint32(4, bytes.byteLength, true)
-  values.forEach((value, index) => view.setUint32(8 + index * 4, value, true))
+  for (const [index, value] of values.entries()) view.setUint32(8 + index * 4, value, true)
   return bytes
 }
 export function encodeBlob(encoder: number, commands: Uint8Array): Uint8Array {

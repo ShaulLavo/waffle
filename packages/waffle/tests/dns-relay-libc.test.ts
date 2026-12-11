@@ -86,7 +86,7 @@ class Teardown {
 
   async run(): Promise<void> {
     const failures: unknown[] = []
-    for (const step of this.#steps.splice(0).reverse()) {
+    for (const step of this.#steps.splice(0).toReversed()) {
       try {
         await step()
       } catch (error) {

@@ -99,7 +99,8 @@ export class CommandLaunch {
             state: row.state,
           })
         }
-        return rows.sort((left, right) => left.pid - right.pid)
+        rows.sort((left, right) => left.pid - right.pid)
+        return rows
       },
     })
     const transport = this.host.transportFor(context.pid)

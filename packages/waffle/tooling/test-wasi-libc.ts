@@ -321,6 +321,7 @@ const nativeComparedFixtures = [
   "libc-posix-wiring",
   "libc-pipe-fstat",
   "libc-descriptor-io",
+  "libc-socket-poll",
 ] as const
 // The native-compared fixtures that make pipes, spawn or wait, so their Waffle build links the
 // process object.
@@ -328,6 +329,8 @@ const processComparedFixtures: ReadonlySet<string> = new Set([
   "libc-pipe-fstat",
   "libc-descriptor-io",
 ])
+// The native-compared fixtures that open sockets, so their Waffle build links the sockets object.
+const socketComparedFixtures: ReadonlySet<string> = new Set(["libc-socket-poll"])
 // Built by buildSplitLtoSjljFixtures from one -flto object, then verified on cold and warm runs.
 const sjljFixture = "libc-sjlj"
 const sjljLegacyArtifact = `${sjljFixture}-legacy.wasm`
@@ -964,11 +967,13 @@ async function runProcessFixtures(): Promise<void> {
 
 async function buildNativeComparedFixtures(sysroot: string, commandCwdObject: string) {
   const processObject = join(sysroot, "lib/wasm32-wasip1/waffle-process.o")
+  const socketsObject = join(sysroot, "lib/wasm32-wasip1/waffle-sockets.o")
   for (const name of nativeComparedFixtures) {
     const source = join(repo, `tests/fixtures/${name}.c`)
-    const objects = processComparedFixtures.has(name)
-      ? [commandCwdObject, processObject]
-      : [commandCwdObject]
+    const objects = [commandCwdObject].concat(
+      processComparedFixtures.has(name) ? [processObject] : [],
+      socketComparedFixtures.has(name) ? [socketsObject] : [],
+    )
     await run(
       [
         join(sdk, "bin/clang"),

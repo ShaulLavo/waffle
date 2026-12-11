@@ -77,6 +77,11 @@ function selected(name: string, path: string): boolean {
   return filterPatterns(name).some((pattern) => new Glob(pattern).match(path))
 }
 
+/** A workflow field's string value; an absent or non-string field reads as empty. */
+function stringField(value: unknown): string {
+  return typeof value === "string" ? value : ""
+}
+
 function artifactStep(steps: readonly Record<string, unknown>[], path: string) {
   const step = steps.find(
     (step) => step.uses === "actions/upload-artifact@v4" && record(step.with).path === path,
@@ -906,7 +911,7 @@ test("relay consumers download one executable fixture before their gates", () =>
     expect(job.needs).toBe("artifacts")
     const downloaded = steps.findIndex((step) => step.name === "Install native relay fixture")
     const executable = steps.findIndex((step) => step.name === "Make the relay fixture executable")
-    const gate = steps.findIndex((step) => String(step.run ?? "").startsWith(command))
+    const gate = steps.findIndex((step) => stringField(step.run).startsWith(command))
     expect(downloaded).toBeGreaterThanOrEqual(0)
     expect(record(steps[downloaded]?.with).name).toBe("waffle-relay-x86_64-linux-musl")
     expect(executable).toBeGreaterThan(downloaded)
@@ -1152,13 +1157,13 @@ test("both browser shards run the thread runner on one Rust sysroot bundle, cach
     expect(key, input).toContain(`'${input}'`)
   for (const steps of [browserWebkitSteps, browserParallelSteps]) {
     const runs = steps.filter((step) =>
-      String(step.run ?? "").includes("scripts/build-rust-sysroot-fixtures.ts"),
+      stringField(step.run).includes("scripts/build-rust-sysroot-fixtures.ts"),
     )
     expect(runs.map((step) => step.if)).toEqual([
       `${browser} && steps.rust-sysroot-fixtures.outputs.cache-hit != 'true'`,
       browser,
     ])
-    expect(String(runs[1]?.run)).toContain('"$RUNNER_TEMP/rust-sysroot-fixtures" --verify')
+    expect(stringField(runs[1]?.run)).toContain('"$RUNNER_TEMP/rust-sysroot-fixtures" --verify')
     const matrix = steps.find((step) => step.id === "browser-tests")
     expect(record(matrix?.env).THREAD_FIXTURE_DIR).toBe(bundle)
     expect(steps.indexOf(runs[1]!)).toBeLessThan(steps.indexOf(record(matrix)))
@@ -1398,7 +1403,7 @@ test("Bun cache, network verification, workspace install and package checks run 
 
   const networkCache = coreSteps.findIndex((step) => step.id === "network-artifact")
   const verify = coreSteps.findIndex((step) =>
-    String(step.run ?? "").includes(
+    stringField(step.run).includes(
       "bun run --cwd packages/waffle tooling/build-network.ts --verify",
     ),
   )
@@ -1435,7 +1440,7 @@ test("Bun cache, network verification, workspace install and package checks run 
   expect(String(coreSteps[tests]?.run)).toContain("&& bun run test:ci")
   expect(
     coreSteps.filter((step) =>
-      String(step.run ?? "").includes("bun run --cwd packages/waffle build:network"),
+      stringField(step.run).includes("bun run --cwd packages/waffle build:network"),
     ),
   ).toHaveLength(0)
   // Programs job restores the Bun cache read-only and bootstraps the workspace independently.
@@ -1452,7 +1457,7 @@ test("Bun cache, network verification, workspace install and package checks run 
   ).toHaveLength(0)
   const programsNetwork = programsSteps.findIndex((step) => step.id === "network-artifact")
   const programsVerify = programsSteps.findIndex((step) =>
-    String(step.run ?? "").includes(
+    stringField(step.run).includes(
       "bun run --cwd packages/waffle tooling/build-network.ts --verify",
     ),
   )
@@ -1530,7 +1535,7 @@ test("network producer shares its exact cache key with release, echo and xargs w
     expect(String(record(producer?.with).path)).toContain(artifact)
   expect(
     artifactSteps.filter((step) =>
-      String(step.run ?? "").includes("bun run --cwd packages/waffle build:network"),
+      stringField(step.run).includes("bun run --cwd packages/waffle build:network"),
     ),
   ).toHaveLength(1)
   const networkUpload = artifactSteps.find(
@@ -1556,7 +1561,7 @@ test("network producer shares its exact cache key with release, echo and xargs w
     })
     expect(
       steps.filter((step) =>
-        String(step.run ?? "").includes("bun run --cwd packages/waffle build:network"),
+        stringField(step.run).includes("bun run --cwd packages/waffle build:network"),
       ),
       label,
     ).toHaveLength(0)
@@ -1570,7 +1575,7 @@ test("network producer shares its exact cache key with release, echo and xargs w
     "cargo test --release -p waffle-tcp --features module-tests --locked",
   )
   expect(record(rustTest?.env).WAFFLE_TCP_MODULE).toContain("network.wasm")
-  expect(coreSteps.some((step) => String(step.run ?? "").includes("network-source-smoke.ts"))).toBe(
+  expect(coreSteps.some((step) => stringField(step.run).includes("network-source-smoke.ts"))).toBe(
     true,
   )
 
@@ -1629,11 +1634,11 @@ test("wafflify builds and tests its native and wasm32 forms in one path-filtered
   expect(record(toolchain?.with).targets).toBe("wasm32-unknown-unknown")
   const bun = wafflifySteps.find((step) => step.uses === "./.github/actions/setup-tools")
   expect(wafflifySteps.indexOf(record(bun))).toBeLessThan(
-    wafflifySteps.findIndex((step) => String(step.run ?? "").includes("cargo test")),
+    wafflifySteps.findIndex((step) => stringField(step.run).includes("cargo test")),
   )
-  const cargoStep = wafflifySteps.find((step) => String(step.run ?? "").includes("cargo test"))
+  const cargoStep = wafflifySteps.find((step) => stringField(step.run).includes("cargo test"))
   expect(cargoStep?.["working-directory"]).toBe("crates")
-  const commands = wafflifySteps.map((step) => String(step.run ?? "")).join("\n")
+  const commands = wafflifySteps.map((step) => stringField(step.run)).join("\n")
   for (const command of [
     "cargo fmt --all -- --check",
     "cargo clippy --locked -p wafflify -p wafflify-cli --all-targets -- -D warnings",
@@ -1649,7 +1654,7 @@ test("wafflify builds and tests its native and wasm32 forms in one path-filtered
     ["browser-webkit", browserWebkitSteps],
     ["relay-server", serverSteps],
   ] as const)
-    for (const step of steps) expect(String(step.run ?? ""), label).not.toContain("-p wafflify")
+    for (const step of steps) expect(stringField(step.run), label).not.toContain("-p wafflify")
 })
 
 test("programs, program leaves and oracles preserve path selection and ordering", async () => {
@@ -1715,7 +1720,7 @@ test("programs, program leaves and oracles preserve path selection and ordering"
     "bun run --cwd packages/coreutils build:checksums",
     "bun run --cwd packages/coreutils build:remaining",
   ]) {
-    const index = programsSteps.findIndex((step) => String(step.run ?? "").includes(command))
+    const index = programsSteps.findIndex((step) => stringField(step.run).includes(command))
     expect(index, command).toBeGreaterThan(optimizer)
   }
   for (const filter of [
@@ -2010,8 +2015,8 @@ function bunLaunch(args: readonly string[], workingDirectory: string): BunLaunch
  * started by a script the step calls, is not followed.
  */
 function bunLaunches(step: Readonly<Record<string, unknown>>): BunLaunch[] {
-  const workingDirectory = directoryUnder(".", String(step["working-directory"] ?? ""))
-  const run = String(step.run ?? "").replaceAll(/\\\n/g, " ")
+  const workingDirectory = directoryUnder(".", stringField(step["working-directory"]))
+  const run = stringField(step.run).replaceAll(/\\\n/g, " ")
   return Array.from(run.matchAll(/\bbun((?:[ \t]+[^\s|;&]+)+)/g), (match) =>
     bunLaunch(match[1]!.trim().split(/[ \t]+/), workingDirectory),
   )
@@ -2142,7 +2147,7 @@ test("family acceptance and the packed workload run in Chromium after the packed
   for (const steps of [coreSteps, browserParallelSteps, browserWebkitSteps])
     for (const script of ["programs:browser", "programs:packed"])
       expect(
-        steps.some((step) => String(step.run ?? "").includes(script)),
+        steps.some((step) => stringField(step.run).includes(script)),
         script,
       ).toBe(false)
 })
@@ -2210,7 +2215,7 @@ test("the family acceptance steps run whenever any base family or their own inpu
   const gate = "needs.artifacts.outputs.family_acceptance == 'true'"
   const coreutils = programsSteps.findIndex((item) => item.name === "Pack and qualify coreutils")
   const firstSave = programsSteps.findIndex((item) =>
-    String(item.name ?? "").startsWith("Save validated"),
+    stringField(item.name).startsWith("Save validated"),
   )
   expect(coreutils).toBeGreaterThan(-1)
   const steps = {
@@ -2352,10 +2357,10 @@ test("coreutils builds remaining guests once, packs once, and qualifies packed w
   const stagedKey = programsSteps.find((step) => step.id === "coreutils-staged-key")
   expect(stagedKey?.if).toBe("needs.artifacts.outputs.coreutils == 'true'")
   expect(record(stagedKey?.env).WASI_SDK_PATH).toBe("${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux")
-  expect(String(stagedKey?.run ?? "")).toContain(
+  expect(stringField(stagedKey?.run)).toContain(
     "bun packages/coreutils/scripts/staged-cache-key.ts",
   )
-  expect(String(stagedKey?.run ?? "")).not.toContain(
+  expect(stringField(stagedKey?.run)).not.toContain(
     "b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4",
   )
   expect(selected("coreutils", ".cargo/config.toml")).toBe(true)
@@ -2397,31 +2402,31 @@ test("coreutils builds remaining guests once, packs once, and qualifies packed w
   )
   expect(
     programsSteps.filter((step) =>
-      String(step.run ?? "").includes("packages/coreutils/scripts/prepare-checksum-source.ts"),
+      stringField(step.run).includes("packages/coreutils/scripts/prepare-checksum-source.ts"),
     ),
   ).toHaveLength(1)
 
   const restoreIndex = programsSteps.findIndex((step) =>
-    String(step.run ?? "").includes("packages/coreutils/scripts/staged-cache.ts restore"),
+    stringField(step.run).includes("packages/coreutils/scripts/staged-cache.ts restore"),
   )
   const echoIndex = programsSteps.findIndex((step) =>
-    String(step.run ?? "").includes("bun run --cwd packages/coreutils build:echo"),
+    stringField(step.run).includes("bun run --cwd packages/coreutils build:echo"),
   )
   const utilitiesIndex = programsSteps.findIndex((step) =>
-    String(step.run ?? "").includes("bun run --cwd packages/coreutils build:utilities"),
+    stringField(step.run).includes("bun run --cwd packages/coreutils build:utilities"),
   )
   const clearIndex = programsSteps.findIndex((step) =>
-    String(step.run ?? "").includes("bun run --cwd packages/coreutils build:clear"),
+    stringField(step.run).includes("bun run --cwd packages/coreutils build:clear"),
   )
   const checksumsIndex = programsSteps.findIndex((step) =>
-    String(step.run ?? "").includes("bun run --cwd packages/coreutils build:checksums"),
+    stringField(step.run).includes("bun run --cwd packages/coreutils build:checksums"),
   )
   const remainingIndex = programsSteps.findIndex((step) =>
-    String(step.run ?? "").includes("bun run --cwd packages/coreutils build:remaining"),
+    stringField(step.run).includes("bun run --cwd packages/coreutils build:remaining"),
   )
   const packIndex = programsSteps.findIndex((step) => step.name === "Pack and qualify coreutils")
   const populateIndex = programsSteps.findIndex((step) =>
-    String(step.run ?? "").includes("packages/coreutils/scripts/staged-cache.ts populate"),
+    stringField(step.run).includes("packages/coreutils/scripts/staged-cache.ts populate"),
   )
   const packStep = programsSteps[packIndex]
 
@@ -2458,12 +2463,12 @@ test("coreutils builds remaining guests once, packs once, and qualifies packed w
   ])
   expect(
     programsSteps.filter((step) =>
-      String(step.run ?? "").includes("bun run --cwd packages/coreutils notices"),
+      stringField(step.run).includes("bun run --cwd packages/coreutils notices"),
     ),
   ).toHaveLength(1)
   expect(
     programsSteps.filter((step) =>
-      String(step.run ?? "").includes("bun run --cwd packages/coreutils test:clear:wasi"),
+      stringField(step.run).includes("bun run --cwd packages/coreutils test:clear:wasi"),
     ),
   ).toHaveLength(1)
 })
@@ -2530,13 +2535,13 @@ test("all eight non-Coreutils WASI program families use exact-input staged cache
     const keyIndex = programsSteps.findIndex((step) => step.id === `${family}-staged-key`)
     const cacheIndex = programsSteps.findIndex((step) => step.id === `${family}-staged`)
     const restoreIndex = programsSteps.findIndex((step) =>
-      String(step.run ?? "").includes(`tools/program-staged-cache.ts restore ${family}`),
+      stringField(step.run).includes(`tools/program-staged-cache.ts restore ${family}`),
     )
     const populateIndex = programsSteps.findIndex((step) =>
-      String(step.run ?? "").includes(`tools/program-staged-cache.ts populate ${family}`),
+      stringField(step.run).includes(`tools/program-staged-cache.ts populate ${family}`),
     )
     const noticeIndex = programsSteps.findIndex((step) =>
-      String(step.run ?? "").includes(noticeNeedle),
+      stringField(step.run).includes(noticeNeedle),
     )
     const saveIndex = programsSteps.findIndex(
       (step) =>
@@ -2584,13 +2589,13 @@ test("all eight non-Coreutils WASI program families use exact-input staged cache
   ]) {
     const sourceCache = programsSteps.find((step) => step.id === `${family}-cache`)
     const restoreStep = programsSteps.find((step) =>
-      String(step.run ?? "").includes(`tools/program-staged-cache.ts restore ${family}`),
+      stringField(step.run).includes(`tools/program-staged-cache.ts restore ${family}`),
     )
     expect(sourceCache?.if, `${family}-cache`).toBe(`needs.artifacts.outputs.${gate} == 'true'`)
     expect(record(sourceCache?.with).path, `${family}-cache path`).toBe(
       `packages/${family}/.sources`,
     )
-    expect(String(restoreStep?.run ?? ""), `${family} warm prepare`).toContain(prepareCmd)
+    expect(stringField(restoreStep?.run), `${family} warm prepare`).toContain(prepareCmd)
   }
 })
 
@@ -2651,14 +2656,12 @@ test("relay-server checks, builds the candidate image once and runs the rows on 
   expect(checks?.["working-directory"]).toBe("packages/waffle-relay/server")
   expect(String(checks?.run)).toContain("cargo clippy --all-targets --locked -- -D warnings")
   const producer = serverSteps.find((step) =>
-    String(step.run ?? "").includes(
-      "bun test ./packages/waffle-relay/scripts/build-server.test.ts",
-    ),
+    stringField(step.run).includes("bun test ./packages/waffle-relay/scripts/build-server.test.ts"),
   )
   expect(producer?.if).toBeUndefined()
   const builds = serverSteps.filter((step) =>
     /cargo build|build-server\.ts|stage-server\.ts|ci-relay-oci\.ts build/.test(
-      String(step.run ?? ""),
+      stringField(step.run),
     ),
   )
   // relay-server never compiles the release binary; it images the one relay-binary staged.
@@ -2681,7 +2684,7 @@ test("relay-server checks, builds the candidate image once and runs the rows on 
     path: "packages/waffle/browser/net",
   })
   const verify = serverSteps.findIndex((step) =>
-    String(step.run ?? "").includes("tooling/build-network.ts --verify"),
+    stringField(step.run).includes("tooling/build-network.ts --verify"),
   )
   expect(verify).toBeGreaterThan(serverSteps.indexOf(restored!))
   expect(verify).toBeLessThan(serverSteps.indexOf(rows!))
@@ -2820,7 +2823,8 @@ test("a docs-only change skips the relay binary, programs, browser and relay-ser
     state: { relay: boolean; binaryHit: boolean; networkHit: boolean },
   ): boolean => {
     if (expr === undefined) return true
-    const text = String(expr).trim()
+    if (typeof expr !== "string") throw new Error(`unexpected artifacts condition: ${typeof expr}`)
+    const text = expr.trim()
     const vars: Record<string, boolean> = {
       "steps.select.outputs.relay == 'true'": state.relay,
       "steps.binary-cache.outputs.cache-hit != 'true'": !state.binaryHit,
@@ -3291,7 +3295,7 @@ test("the Core job runs the Node host conformance cases against its packed archi
   // One archive path, produced by the pack step outside dist/ (later packs rebuild dist/), and
   // read by both the upload and the conformance run. An unmatched glob fails the pack step.
   const pack = coreSteps.findIndex((step) => step.id === "pack")
-  const packRun = String(coreSteps[pack]?.run ?? "")
+  const packRun = stringField(coreSteps[pack]?.run)
   expect(pack).toBeGreaterThanOrEqual(0)
   expect(packRun).toContain("shopt -s failglob")
   expect(packRun).toContain('archives=("$PWD"/packages/waffle/.build/pack/*.tgz)')
@@ -3307,7 +3311,7 @@ test("the Core job runs the Node host conformance cases against its packed archi
   const node = coreSteps.findIndex((step) => step.uses === "./.github/actions/setup-tools")
   const packCheck = coreSteps.findIndex((step) => step.run === "bun run pack:check")
   const conformance = coreSteps.findIndex((step) =>
-    String(step.run ?? "").includes(
+    stringField(step.run).includes(
       'bun run --cwd packages/waffle test:node-host --archive "$RUNTIME_ARCHIVE"',
     ),
   )
@@ -3581,7 +3585,7 @@ test("Python's browser gates run in browser-webkit on every CPython build or net
     "bun run --cwd packages/python test:network:browser -- chromium firefox webkit",
   ])
   const runs = (steps: readonly Record<string, unknown>[]) =>
-    steps.map((step) => String(step.run ?? "")).join("\n")
+    steps.map((step) => stringField(step.run)).join("\n")
   for (const steps of [browserParallelSteps, programsSteps, coreSteps]) {
     expect(runs(steps)).not.toContain("build-test-assets.ts")
     expect(runs(steps)).not.toContain("test:network:browser")
@@ -3593,7 +3597,7 @@ test("the Python browser filter selects every file the gates' scripts and pages 
   // Each gate step runs a package script that is `bun <file>`; that file names the page it
   // bundles with runBrowserPage. The filter selects the import closure of all of them.
   const gate = browserWebkitSteps.find((step) =>
-    String(step.run ?? "").includes("--cwd packages/python test:browser"),
+    stringField(step.run).includes("--cwd packages/python test:browser"),
   )
   const packageScripts = record(
     record(JSON.parse(readFileSync(join(repositoryRoot, "packages/python/package.json"), "utf8")))
@@ -3674,6 +3678,7 @@ test("test:libc runs the pinned libc oracle fixtures under Node after the browse
     "libc-posix-wiring",
     "libc-pipe-fstat",
     "libc-descriptor-io",
+    "libc-socket-poll",
     "libc-sjlj",
     "s1b-signal-dispatch",
     "s2a-sigchld-waitid",

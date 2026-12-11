@@ -11,7 +11,7 @@ import {
   wasiRightsToKernelMask,
   type SlotGrant,
 } from "./grant.js"
-import { PollEvent } from "./readiness.js"
+import { PollEvent } from "../../core/wasi/poll-event.js"
 import {
   FD_RIGHT_IOCTL,
   FD_RIGHT_LOCK,
@@ -789,9 +789,9 @@ export class ProcessFdTable {
 
   /** Guest-visible entries in fd order; runtime-band slots stay out of every listing. */
   listEntries(): readonly ProcessFdEntry[] {
-    return Array.from(this.entries.values())
-      .filter((entry) => !isRuntimeFd(entry.fd))
-      .sort((a, b) => a.fd - b.fd)
+    const entries = Array.from(this.entries.values()).filter((entry) => !isRuntimeFd(entry.fd))
+    entries.sort((a, b) => a.fd - b.fd)
+    return entries
   }
 
   /** Reserve one free descriptor slot >= `minFd` synchronously before dequeueing/creating resources. */

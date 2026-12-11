@@ -137,7 +137,7 @@ for (const key of Object.keys(originalResult())) {
   })
 }
 test("reordered notification results fail and are not normalized before retention", async () => {
-  const actual = Object.fromEntries(Object.entries(originalResult()).reverse())
+  const actual = Object.fromEntries(Object.entries(originalResult()).toReversed())
   const result = await control(actual)
   expect(result.exit).toBe(1)
   expect(Object.keys(Object(result.results[id]))).toEqual(Object.keys(actual))

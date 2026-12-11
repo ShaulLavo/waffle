@@ -1,4 +1,5 @@
 import { EBADF, EINTR, EINVAL, EIO, EMSGSIZE, EPIPE } from "../../core/control/errno.js"
+import { socketPollState } from "../../core/wasi/poll-state.js"
 import { FT_SOCKET, FT_SOCKET_DGRAM } from "../../core/wasi/constants.js"
 import type { Readiness, Stream } from "../../core/descriptors.js"
 import { Riflags, type StreamReceive } from "../../core/sock-flags.js"
@@ -1102,11 +1103,18 @@ export class KernelSocketStream implements Stream {
       return { readable: false, writable: false, hangup: true, error: res.errno }
     }
     const mask = res.mask
-    return {
+    const state = {
       readable: (mask & NET_POLL_READABLE) !== 0,
       writable: (mask & NET_POLL_WRITABLE) !== 0,
       hangup: (mask & NET_POLL_HANGUP) !== 0,
-      ...((mask & NET_POLL_ERROR) !== 0 ? { error: res.soError || EIO } : {}),
+      error: (mask & NET_POLL_ERROR) !== 0,
+    }
+    return {
+      readable: state.readable,
+      writable: state.writable,
+      hangup: state.hangup,
+      poll: socketPollState(state),
+      ...(state.error ? { error: res.soError || EIO } : {}),
     }
   }
 

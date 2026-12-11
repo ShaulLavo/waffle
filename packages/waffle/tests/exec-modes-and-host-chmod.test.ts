@@ -86,7 +86,7 @@ function execExitCodeGuest(target: string): Uint8Array {
 
 const cleanups: Array<() => unknown> = []
 afterEach(async () => {
-  for (const cleanup of cleanups.splice(0).reverse()) await cleanup()
+  for (const cleanup of cleanups.splice(0).toReversed()) await cleanup()
 })
 
 async function caught(pending: Promise<unknown>): Promise<unknown> {

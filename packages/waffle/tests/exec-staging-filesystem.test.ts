@@ -84,7 +84,7 @@ const encoder = new TextEncoder()
 const ALL_RIGHTS = (1n << 29n) - 1n
 const cleanup: (() => unknown)[] = []
 afterEach(async () => {
-  for (const step of cleanup.splice(0).reverse()) await step()
+  for (const step of cleanup.splice(0).toReversed()) await step()
 })
 
 async function until(check: () => boolean, label: string): Promise<void> {

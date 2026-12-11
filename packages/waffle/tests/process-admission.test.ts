@@ -202,7 +202,13 @@ for (const observerFailure of [undefined, "throw", "reject"] as const)
         stage: event.stage,
         directory: workerProcessDirectoryId(child.transport),
       })
-      expect(Object.keys(event).sort()).toEqual(["directory", "job", "parentPid", "pid", "stage"])
+      expect(Object.keys(event).toSorted()).toEqual([
+        "directory",
+        "job",
+        "parentPid",
+        "pid",
+        "stage",
+      ])
     }
     expect(Number(child.released())).toBe(0)
     expect(f.reader.tryRead([new Uint8Array(1)])).toBe(-PipeErrno.AGAIN)

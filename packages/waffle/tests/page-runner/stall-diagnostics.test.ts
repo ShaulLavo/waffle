@@ -257,7 +257,7 @@ async function replyFailure(
     expect(result.diagnostics.entries).toEqual([])
     expect(result.diagnostics.state.unread).toBe(0)
     expect(evaluator.take("one")).toBeNull()
-    expect(Object.keys(result).sort()).toEqual(["answer", "diagnostics"])
+    expect(Object.keys(result).toSorted()).toEqual(["answer", "diagnostics"])
   } finally {
     failure.mockRestore()
     restore()

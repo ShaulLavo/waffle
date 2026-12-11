@@ -26,7 +26,7 @@ function capture(
   return JSON.parse(result.stdout)
 }
 function multiset(capture: { events: { rawURL?: string }[] }) {
-  return capture.events.map(({ rawURL: _rawURL, ...event }) => JSON.stringify(event)).sort()
+  return capture.events.map(({ rawURL: _rawURL, ...event }) => JSON.stringify(event)).toSorted()
 }
 function withoutIdleWorkers(expected: string[]) {
   for (const outcome of ["attempt", "success"]) {
@@ -52,7 +52,7 @@ function withPublisherFilesystemWorker(expected: string[]) {
         '"url":"filesystem-worker","options":{"type":"module","name":"waffle-fs"}',
       ),
     )
-    .sort()
+    .toSorted()
 }
 function withExecutionObservation(expected: string[]) {
   const oldDirectory = '"initial":720928,"maximum":720928,"growable":false'
@@ -78,7 +78,8 @@ function withExecutionObservation(expected: string[]) {
         }),
       )
   }
-  return events.sort()
+  events.sort()
+  return events
 }
 /**
  * The page root spawns through the process owner: the owner's fault word, the root image's
@@ -106,7 +107,7 @@ function withProcessOwner(expected: string[]) {
         options: { type: "module", name: "waffle-process-owner" },
       }),
     )
-    .sort()
+    .toSorted()
 }
 /**
  * Each image's owner request lane grows from 16 to 24 bytes: two Int32 words for the launch
@@ -126,7 +127,8 @@ function withOwnerLaneWatermarks(expected: string[]) {
       expect(index).toBeGreaterThanOrEqual(0)
       events[index] = events[index]!.replace(lane, '"initial":24,"maximum":24,"growable":false')
     }
-  return events.sort()
+  events.sort()
+  return events
 }
 /**
  * Each image's request area adds its body region, growable to the 128 KiB request limit, and
@@ -153,7 +155,7 @@ function withOwnerRequestAreas(expected: string[]) {
       made("group", { initial: PARK_LANE_BYTES, maximum: PARK_LANE_BYTES, growable: false }),
       made("guest", { initial: PARK_LANE_BYTES, maximum: PARK_LANE_BYTES, growable: false }),
     )
-    .sort()
+    .toSorted()
 }
 /** Each of the two Worker images adds its bootstrap claim word (core/control/bootstrap-claim.ts). */
 function withBootstrapClaims(expected: string[]) {
@@ -169,7 +171,8 @@ function withBootstrapClaims(expected: string[]) {
           outcome,
         }),
       )
-  return events.sort()
+  events.sort()
+  return events
 }
 /**
  * Each root's terminal output adds its 4-byte order word, which every Worker of the root maps
@@ -178,7 +181,8 @@ function withBootstrapClaims(expected: string[]) {
 function withTerminalOrderWords(expected: string[]) {
   const events = expected.slice()
   give(events, ["group", "guest"], { initial: 4, maximum: 4, growable: false })
-  return events.sort()
+  events.sort()
+  return events
 }
 /** Nine reply words, four private futex-record words and one startup-revocation word replace the original five replies. */
 function withGroupMemberCells(expected: string[]) {
@@ -186,7 +190,7 @@ function withGroupMemberCells(expected: string[]) {
   expect(expected.filter((event) => event.includes(oldReply))).toHaveLength(2)
   return expected
     .map((event) => event.replace(oldReply, '"initial":56,"maximum":56,"growable":false'))
-    .sort()
+    .toSorted()
 }
 /** Reused pipe registry cells: 65,536 cells replace 1,048,576 append-only ones. */
 function withReusableRegistryCells(expected: string[]) {
@@ -196,7 +200,7 @@ function withReusableRegistryCells(expected: string[]) {
     .map((event) =>
       event.replace(oldRegistry, '"initial":1056784,"maximum":1056784,"growable":true'),
     )
-    .sort()
+    .toSorted()
 }
 type Descriptor = { initial: number; maximum: number; growable: boolean }
 const outcomes = ["attempt", "success"] as const
@@ -226,7 +230,8 @@ function give(events: string[], purposes: readonly string[], descriptor: Descrip
 function withRootTtyTables(expected: string[]) {
   const events = expected.slice()
   give(events, ["connection"], fixed(4096))
-  return events.sort()
+  events.sort()
+  return events
 }
 /**
  * The VFS kernel Worker owns all filesystem state. Each page identity (the startup root, two
@@ -253,7 +258,8 @@ function withKernelLanes(expected: string[], fallback: boolean) {
   give(remaining, identities, fixed(69632))
   give(remaining, identities.slice(1), fixed(4))
   give(remaining, ["startup"], fixed(16384))
-  return remaining.sort()
+  remaining.sort()
+  return remaining
 }
 /**
  * Each filesystem context identity adds its fixed 80 KiB shared descriptor slot table
@@ -263,7 +269,8 @@ function withKernelSlotTables(expected: string[]) {
   const identities = ["startup", "connection", "connection", "fork", "group", "guest"]
   const events = expected.slice()
   give(events, identities, fixed(81920))
-  return events.sort()
+  events.sort()
+  return events
 }
 for (const [mode, agent] of [
   ["normal", "desktop"],

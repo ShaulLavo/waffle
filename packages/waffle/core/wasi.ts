@@ -567,7 +567,9 @@ export class Wasi {
 
   /** Names of the preview1 functions this shim implements. */
   static implemented(): string[] {
-    return Object.keys(Wasi.prototype.functions()).sort()
+    const names = Object.keys(Wasi.prototype.functions())
+    names.sort()
+    return names
   }
 
   private guardSuppliedImport(
