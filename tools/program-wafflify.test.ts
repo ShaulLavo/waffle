@@ -24,7 +24,7 @@ import {
 } from "../packages/waffle/memory/wasm-format.ts"
 import { guestModule } from "../packages/waffle/tests/threads-guest-module.ts"
 import { cappedWasiFixture } from "../packages/python/scripts/wasi-artifact-fixture.ts"
-import { stagedProgramFiles, stageProgram } from "./program-build-tools.ts"
+import { loadWafflifyPreparation, stagedProgramFiles, stageProgram } from "./program-build-tools.ts"
 import { validateProgramDerivation } from "./program-derivation.ts"
 import { exportedFunctions, namedWasiFixture } from "./program-symbols-fixture.ts"
 import {
@@ -186,6 +186,35 @@ test("a prepared program's symbols bind through the receipt's function map", () 
         parsed.names[sourceOf(index) - parsed.importedFunctions],
         names[Number(name.slice(1))],
         name,
+      )
+  })
+})
+
+test("Wasm and CLI staging publish interchangeable programs, symbols and receipts", async () => {
+  const prepare = await loadWafflifyPreparation()
+  const threaded = guestModule({
+    imports: [{ module: WasiThreads.Module, name: WasiThreads.Spawn, params: [WasmValType.I32] }],
+  })
+  const supervised = prepare.prepare(threaded)
+  assert.equal(supervised.operation.receipt.profile, InterruptProfile.Supervised)
+  assert.deepEqual(supervised, wafflifyPreparation.prepare(threaded))
+  scratch((directory) => {
+    const native = staged(directory, namedWasiFixture(["_start", "helper"]), true)
+    const target = resolve(directory, "wasm")
+    mkdirSync(target)
+    const path = resolve(target, "program.wasm")
+    const receipt = stageProgram(resolve(directory, "input.wasm"), path, {}, undefined, {
+      prepare,
+      emitSymbols: true,
+    })
+    const sidecar = readFileSync(resolve(target, "program-symbols.json"))
+    validateProgramDerivation(receipt, readFileSync(path), undefined, sidecar, wafflifyPreparation)
+    validateProgramDerivation(native.receipt, native.bytes, undefined, sidecar, prepare)
+    assert.deepEqual(receipt, native.receipt)
+    for (const file of stagedProgramFiles("program", { prepare, emitSymbols: true }))
+      assert.deepEqual(
+        readFileSync(resolve(target, file)),
+        readFileSync(resolve(dirname(native.output), file)),
       )
   })
 })

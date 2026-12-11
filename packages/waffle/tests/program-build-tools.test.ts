@@ -32,7 +32,8 @@ import { pathToFileURL } from "node:url";
 import {
   wasiTarget, wasiBuildConfiguration, wasiSysrootCommand,
   wasiCargoEnvironment, wasiBuildEnvironment, verifyWasiGuest, functionNames,
-  type WasiBuildRecipe, type WasiGuestVerification,
+  type WasiBuildRecipe, type WasiGuestVerification, loadWafflifyPreparation, validateProgramDerivation,
+  type ProgramPreparation, type WafflifyProcessOperation,
 } from "@waffle-os/runtime/tooling";
 const entry = import.meta.resolve("@waffle-os/runtime/tooling");
 assert.ok(entry.endsWith(process.env.EXPECTED_ENTRY_SUFFIX ?? "missing"), entry);
@@ -118,6 +119,20 @@ const receipt = {
     { operation: "strip-wasm-name-sections", input: identity, output: identity }],
 };
 derivation.validateProgramDerivation(receipt, bytes);
+const prepare: ProgramPreparation<WafflifyProcessOperation> = await loadWafflifyPreparation();
+const product = prepare.prepare(bytes);
+const result = product.operation;
+assert.deepEqual(result.receipt.source, identity);
+assert.equal(result.receipt.profile, "ordinary");
+assert.equal(result.receipt.output.sha256, createHash("sha256").update(product.bytes).digest("hex"));
+const prepared = { ...receipt, output: result.output, operations: [...receipt.operations, result] };
+validateProgramDerivation(prepared, product.bytes, undefined, undefined, prepare);
+const reference = prepare.companion!.render("guest", result);
+assert.ok(reference.includes(result.output.sha256));
+assert.equal(prepare.companion!.suffix, "-prepared.ts");
+assert.throws(() => validateProgramDerivation(prepared, product.bytes));
+assert.throws(() => prepare.validate({ ...result, revision: result.revision + 1 }, product.bytes), /Rebuild/);
+assert.throws(() => prepare.prepare(product.bytes), /__waffle_fatal/);
 assert.throws(() => derivation.validateProgramDerivation({ ...receipt,
   transformer: { ...provenance, optimizerSourceSha256: "0".repeat(64) } }, bytes), /Optimizer source changed/);
 assert.throws(() => derivation.validateProgramDerivation({ ...receipt,
