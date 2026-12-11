@@ -1210,17 +1210,18 @@ export class VfsWorkerHostClient {
     }) as Promise<PosixSocketKey>
   }
 
+  /** Map a router's pin table and drop sequence; resolves the number the sequence starts at. */
   registerPinTable(
     tableId: number,
     sab: SharedArrayBuffer,
     drops: SharedArrayBuffer,
-  ): Promise<void> {
+  ): Promise<number> {
     return this.call({
       type: KernelRequestType.REGISTER_PIN_TABLE,
       tableId,
       sab,
       drops,
-    }) as Promise<void>
+    }) as Promise<number>
   }
 
   unregisterPinTable(tableId: number): Promise<void> {

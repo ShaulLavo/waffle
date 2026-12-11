@@ -23,6 +23,7 @@ import {
   PAGE_PIN_TABLE_BYTES,
   doneReply,
   mapFsError,
+  restartReply,
   type AttachSocketLaneOptions,
   type AttachedSocketLaneHandle,
   type KernelSocketRouterOptions,
@@ -38,6 +39,7 @@ import {
 } from "./socket-drop-fence.js"
 import { readRequestAddress, type LaneReply } from "./socket-router-datagram.js"
 import {
+  isOpCancelled,
   writeReply,
   type ActiveOpControl,
   type ActiveProcessContext,
@@ -137,7 +139,7 @@ export class KernelSocketRouter {
     }
     const drops = applySocketDrops(options, dropSab)
     try {
-      await options.fs.registerPinTable(pinTableId, pinSab, dropSab)
+      drops.fence.startAt(await options.fs.registerPinTable(pinTableId, pinSab, dropSab))
     } catch (error) {
       drops.unsubscribe()
       // Only release the tickets if the fs kernel acknowledges unregister or physically stops.
@@ -350,7 +352,7 @@ export class KernelSocketRouter {
   dispose(): Promise<void> {
     if (this.disposePromise) return this.disposePromise
     this.disposed = true
-    this.drops.fence.releaseAll()
+    this.drops.fence.stop()
     const detachAll = Array.from(this.lanes.keys(), (id) => this.detachWorker(id))
     this.disposePromise = Promise.allSettled(detachAll).then(async () => {
       this.drops.unsubscribe()
@@ -429,7 +431,11 @@ export class KernelSocketRouter {
   private async dispatchOp(lane: AttachedLane, control: ActiveOpControl): Promise<LaneReply> {
     // A drop the kernel published before this call arrived changes what the call sees.
     const fence = this.drops.fence.wait()
-    if (fence) await fence
+    if (fence) {
+      await fence
+      const stopped = this.droppedCallReply(lane, control)
+      if (stopped) return stopped
+    }
     const services = this.services
     const op = Atomics.load(lane.words, NET_WORD_OP)
     const arg0 = Atomics.load(lane.words, NET_WORD_ARG0)
@@ -486,6 +492,17 @@ export class KernelSocketRouter {
       default:
         return doneReply(EINVAL)
     }
+  }
+
+  /**
+   * The reply for a call the drop fence held, when it must not run: the router disposed or the
+   * kernel stopped while it waited, or the guest cancelled it, which restarts the call since it
+   * committed nothing.
+   */
+  private droppedCallReply(lane: AttachedLane, control: ActiveOpControl): LaneReply | undefined {
+    if (this.disposed || this.drops.fence.stopped) return doneReply(ECANCELED)
+    if (isOpCancelled(lane, control)) return restartReply(false)
+    return undefined
   }
 
   private claimSocket(lane: AttachedLane, requiredAccess: number): ClaimAttempt {

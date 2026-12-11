@@ -232,18 +232,16 @@ export class VfsKernelWorkerHost {
     this.supervisor = new LaneSupervisor()
     this.pinRegistry = new PinWordRegistry()
     // Only the network layer reads drop events, and only for sockets: posting pipe, terminal and
-    // device drops would cost every close a message nobody reads. Each socket drop is numbered
-    // and published synchronously here, inside the close that caused it, so the page's router
-    // can hold a later call until it has applied the drop.
+    // device drops would cost every close a message nobody reads.
     const onLastFdClosed = (drop: LastRefDrop) => {
       if (this.disposed || drop.kind !== OfdResourceKind.SOCKET_END) return
-      this.emitEvent?.({ type: "last-fd-closed", drop, sequence: this.socketDrops.next() })
+      this.postSocketDrop("last-fd-closed", drop)
     }
     const onLastRef = (drop: LastRefDrop) => {
       if (this.disposed) return
       if (drop.cursor !== undefined) this.cursors.ended(drop.descriptionId, drop.cursor)
       if (drop.kind !== OfdResourceKind.SOCKET_END) return
-      this.emitEvent?.({ type: "last-ref-drop", drop, sequence: this.socketDrops.next() })
+      this.postSocketDrop("last-ref-drop", drop)
     }
     this.processTable = new FsContextTable(this.engine, {
       // `/proc` reads the same clock: start times, `uptime` and `btime` share one boot.
@@ -361,6 +359,17 @@ export class VfsKernelWorkerHost {
   private async joinAdmittedWork(): Promise<void> {
     while (this.hostOps.size > 0) await Promise.allSettled(Array.from(this.hostOps))
     await this.dispatcher.drain()
+  }
+
+  /**
+   * Post a socket drop event numbered in `socketDrops`, then publish the number, both inside the
+   * close that caused the drop, so the page's router holds a later call until it applied the
+   * drop. A post that throws publishes nothing, so no call waits on an event the page never gets.
+   */
+  private postSocketDrop(type: "last-fd-closed" | "last-ref-drop", drop: LastRefDrop): void {
+    const sequence = this.socketDrops.next()
+    this.emitEvent?.({ type, drop, sequence })
+    this.socketDrops.publish(sequence)
   }
 
   private async dispatchRequest(req: KernelWorkerRequest): Promise<HandledRequest> {

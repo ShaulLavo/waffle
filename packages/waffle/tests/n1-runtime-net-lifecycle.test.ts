@@ -694,7 +694,7 @@ test("I13 pagePinWords (4 KiB) reservation: exact delta, pre-construction refusa
       commitSocketPath: async () => {},
       rollbackSocketPath: async () => {},
       connectProcessSocketPath: async () => ({ rootIno: 1, mountKey: 1, ino: 1 }),
-      registerPinTable: async () => {},
+      registerPinTable: async () => 0,
       unregisterPinTable: async () => {},
       onKernelStopped: () => () => false,
       onSocketLastFdClosed: () => () => {},

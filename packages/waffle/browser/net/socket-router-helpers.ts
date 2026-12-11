@@ -105,9 +105,14 @@ export interface SocketKernelBridge {
   }): Promise<PosixSocketKey>
   /**
    * Map the router's pin table and its one-word drop sequence, which the kernel publishes each
-   * socket drop's number into before the drop's event posts.
+   * socket drop's number into once the drop's event is posted. Resolves the number the sequence
+   * starts at, the last drop before the router registered.
    */
-  registerPinTable(tableId: number, sab: SharedArrayBuffer, drops: SharedArrayBuffer): Promise<void>
+  registerPinTable(
+    tableId: number,
+    sab: SharedArrayBuffer,
+    drops: SharedArrayBuffer,
+  ): Promise<number>
   unregisterPinTable(tableId: number): Promise<void>
   onKernelStopped(listener: () => void): () => boolean
   /**
