@@ -12,7 +12,6 @@ import {
   type InodeId,
   type InodeRecord,
   type LookupResult,
-  type NodeKind,
   type ParentLink,
   type PreparedMutation,
   type ReadlinkResult,
@@ -45,17 +44,28 @@ const ByteDevice = {
   ZERO: "zero",
 } as const;
 
-interface StaticDevEntry {
+/**
+ * A devfs node's type. A device always carries its id and its number, so its stat (which goes by
+ * `rdev`) and its directory entry (which goes by `kind`) both call it a character device.
+ */
+type DevNode =
+  | { readonly kind: typeof NodeKinds.DIRECTORY }
+  | {
+      readonly kind: typeof NodeKinds.DEVICE;
+      readonly deviceId: string;
+      /** The device's Linux number. */
+      readonly rdev: bigint;
+    };
+
+const DIRECTORY_NODE: DevNode = { kind: NodeKinds.DIRECTORY };
+
+type StaticDevEntry = DevNode & {
   readonly nameBytes: Uint8Array;
   readonly ino: InodeId;
-  readonly kind: NodeKind;
   readonly mode: number;
   readonly nlink: bigint;
-  readonly deviceId: string | undefined;
-  /** The device's number, for a character device. */
-  readonly rdev?: bigint;
   readonly versionTag: string;
-}
+};
 
 const STATIC_ROOT_ENTRIES: readonly StaticDevEntry[] = [
   {
@@ -94,7 +104,6 @@ const STATIC_ROOT_ENTRIES: readonly StaticDevEntry[] = [
     kind: NodeKinds.DIRECTORY,
     mode: 0o755,
     nlink: 2n,
-    deviceId: undefined,
     versionTag: "dev:pts",
   },
   {
@@ -250,7 +259,7 @@ export class DevfsDriver implements FilesystemDriver {
   }
 
   async getattr(context: CallerContext, inode: InodeId): Promise<InodeRecord> {
-    if (inode === INO_ROOT) return this.makeRecord(INO_ROOT, "directory", 0o755, 0, 0, 3n, 1n);
+    if (inode === INO_ROOT) return this.makeRecord(INO_ROOT, DIRECTORY_NODE, 0o755, 0, 0, 3n, 1n);
     const def = STATIC_BY_INO.get(inode);
     if (def) return this.staticRecord(def);
     const pts = decodePtsIno(inode);
@@ -270,14 +279,16 @@ export class DevfsDriver implements FilesystemDriver {
     return {
       inode: this.makeRecord(
         ino,
-        "device",
+        {
+          kind: NodeKinds.DEVICE,
+          deviceId: `pts:${slot}:${info.generation}`,
+          rdev: ptsDeviceNumber(slot),
+        },
         info.mode,
         info.uid,
         info.gid,
         1n,
         gen,
-        `pts:${slot}:${info.generation}`,
-        ptsDeviceNumber(slot),
       ),
       entryVersion: `dev:pts:${slot}:${info.generation}`,
     };
@@ -292,14 +303,16 @@ export class DevfsDriver implements FilesystemDriver {
     }
     return this.makeRecord(
       inode,
-      "device",
+      {
+        kind: NodeKinds.DEVICE,
+        deviceId: `pts:${pts.ptsId}:${info.generation}`,
+        rdev: ptsDeviceNumber(pts.ptsId),
+      },
       info.mode,
       info.uid,
       info.gid,
       1n,
       pts.generation,
-      `pts:${pts.ptsId}:${info.generation}`,
-      ptsDeviceNumber(pts.ptsId),
     );
   }
 
@@ -403,34 +416,22 @@ export class DevfsDriver implements FilesystemDriver {
   }
 
   private staticRecord(def: StaticDevEntry): InodeRecord {
-    return this.makeRecord(
-      def.ino,
-      def.kind,
-      def.mode,
-      0,
-      0,
-      def.nlink,
-      1n,
-      def.deviceId,
-      def.rdev,
-    );
+    return this.makeRecord(def.ino, def, def.mode, 0, 0, def.nlink, 1n);
   }
 
   private makeRecord(
     ino: InodeId,
-    kind: NodeKind,
+    node: DevNode,
     mode: number,
     uid: number,
     gid: number,
     nlink: bigint,
     generation: bigint,
-    deviceId?: string,
-    rdev?: bigint,
   ): InodeRecord {
     return {
       ino,
       dev: this.devId,
-      kind,
+      kind: node.kind,
       mode,
       uid,
       gid,
@@ -446,8 +447,7 @@ export class DevfsDriver implements FilesystemDriver {
       dirRevision: 1n,
       inodeSealed: true,
       treeSealed: true,
-      ...(deviceId !== undefined ? { deviceId } : {}),
-      ...(rdev !== undefined ? { rdev } : {}),
+      ...(node.kind === NodeKinds.DEVICE ? { deviceId: node.deviceId, rdev: node.rdev } : {}),
     };
   }
 }

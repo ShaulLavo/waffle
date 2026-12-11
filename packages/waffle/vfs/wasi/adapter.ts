@@ -1026,6 +1026,8 @@ export class VfsWasiFileSystem implements FileSystem {
     return posixToWasiErrno(reply.errno);
   }
 
+  /** Lists a device as `"file"`, since `FileStat["kind"]` has no device kind; `readdirPage`,
+   * which guests read, reports it as `CHARACTER_DEVICE`. */
   readdir(handle: FileHandle): DirectoryEntry[] {
     const fd = this.requireOpenFd(handle);
     if (fd === null) throw new FilesystemError(8, "Invalid directory handle");

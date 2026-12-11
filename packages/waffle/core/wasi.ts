@@ -821,7 +821,7 @@ export class Wasi {
     const encode = record.encode;
     if (resource.kind === NodeKinds.DEVICE && resource.virtualFile) {
       const { file, data } = resource.virtualFile;
-      encode(this.filestatWriter(), ptr, this.syntheticFileStat(file, data.length), FT_CHAR);
+      encode(this.filestatWriter(), ptr, this.syntheticFileStat(file, data.length), FT_FILE);
       return SUCCESS;
     }
     let streamType = FT_CHAR;
@@ -888,7 +888,7 @@ export class Wasi {
   private syntheticFilestat(file: SyntheticFileName, buf: number, record: FilestatRecord): number {
     const text = syntheticFileText(file, wasiMachineId(this.state));
     if (text === undefined) return ENOENT;
-    record.encode(this.filestatWriter(), buf, this.syntheticFileStat(file, text.length), FT_CHAR);
+    record.encode(this.filestatWriter(), buf, this.syntheticFileStat(file, text.length), FT_FILE);
     return SUCCESS;
   }
 
