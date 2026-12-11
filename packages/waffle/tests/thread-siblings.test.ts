@@ -368,6 +368,28 @@ test("a catchable signal a thread raises is discarded", async () => {
   expect(answers(2)).toEqual([0, 0])
 })
 
+test("a job-control signal a thread raises acts on its process: main has it pending", async () => {
+  const stop = sigbit(Signal.SIGTSTP)
+  const exit = await run(
+    [
+      // Blocked, the stop stays pending in main whether or not its process group is orphaned.
+      `(i64.store (i32.const ${SIGSET}) (i64.const ${stop}))`,
+      keep(
+        0,
+        `(call $signal_mask (i32.const ${SignalMaskHow.BLOCK}) (i32.const ${SIGSET}) (i32.const 0))`,
+      ),
+      spawnThread(),
+      awaitWord(DONE),
+      keep(2, `(call $signal_pending (i32.const ${MAIN_PENDING}))`),
+      `(call $proc_exit (i32.const ${MAIN_EXIT}))`,
+    ].join("\n"),
+    keep(1, `(call $signal (i32.const ${Signal.SIGTSTP}) (i32.const ${RuntimeSignalMode.RAISE}))`),
+  )
+  expect(exit).toMatchObject({ kind: "exited", code: MAIN_EXIT })
+  expect(answers(3)).toEqual([0, 0, 0])
+  expect(BigInt(word(MAIN_PENDING) >>> 0) & stop).toBe(stop)
+})
+
 test.each([
   ["default", RuntimeSignalMode.DEFAULT],
   ["ignored", RuntimeSignalMode.IGNORE],

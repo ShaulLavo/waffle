@@ -1,6 +1,7 @@
 import { ProcessErrno, ProcessError } from "../../../proc/types.js"
 import { serializeOutcome } from "../../../proc/outcome.js"
 import { GroupPlan, type RuntimeReservations } from "../../../memory/reservations.js"
+import { AliasAdmission } from "../../../memory/shared-guest-phases.js"
 import type { ThreadLaunchPayload } from "../../../proc/owner/thread-spawns.ts"
 import type { GuestOperationBinding } from "../../operations/protocol.js"
 import type { WorkerProcessMessage } from "../../../proc/worker-client.js"
@@ -279,14 +280,16 @@ function abortThreadImage(host: ThreadLaunchHost, main: RuntimeChild, record: Th
     main.attachments?.detach(thread, DetachWitness.UNPOSTED)
     record.threadPark.abortUnposted()
     record.output?.retire()
-    // Acquiring the Worker launched the alias: it may hold the memory, so the alias settles on
-    // the Worker's exit proof. An alias never launched aborts with its admission.
-    if (!record.workerImage.acquired) {
+    const terminated = record.workerImage.acquired
+      ? record.workerImage.terminate(true, undefined, () => {})
+      : undefined
+    // An alias never launched aborts with its admission: no Worker was given its memory. A
+    // launched alias may be held by its Worker, so it settles on the Worker's exit proof.
+    if (record.ticket.admission === AliasAdmission.Admitted) {
       record.ticket.abort()
       record.alias.abortBeforeTransfer()
       return
     }
-    const terminated = record.workerImage.terminate(true, undefined, () => {})
     stopAbortedAlias(record, terminated).catch((error) => host.images.report(error))
   } finally {
     record.started.resolve(false)

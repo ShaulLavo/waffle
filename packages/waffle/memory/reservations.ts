@@ -146,6 +146,8 @@ export interface Ticket {
   retainControlsForGraphics(): GraphicsControlRetention
   readonly control: SharedControlGrant
   readonly group: Headroom | null
+  /** How far the admission got: `abort` acts while `Admitted`, a stop after `Launched`. */
+  readonly admission: Exclude<AliasAdmission, typeof AliasAdmission.Unclaimed>
   abort(): void
   launched(): LaunchedTicket
 }
@@ -733,6 +735,9 @@ export class SharedMemoryLedger {
       },
       control: control.grant,
       group,
+      get admission() {
+        return phase
+      },
       abort: () => {
         if (phase !== AliasAdmission.Admitted) return
         phase = AliasAdmission.Settled

@@ -5,6 +5,7 @@ import {
   CONTROL_GRANT_STATE_BYTES,
 } from "../memory/control.js"
 import { afterEach, expect, test } from "bun:test"
+import { AliasAdmission } from "../memory/shared-guest-phases.js"
 import { collectGarbage } from "./collect-garbage.ts"
 import {
   realGlobalWorker,
@@ -103,6 +104,21 @@ test("guest declaration charge creates no page Memory and credits only successfu
   failed.failed([new Error("terminate failed")])
   failed.stopped()
   expect(runtime.snapshot().debtBytes).toBe(3 * PAGE_BYTES)
+})
+
+test("a ticket reports how far its admission got: admitted, launched or settled", () => {
+  const runtime = new SharedMemoryLedger(bounded(), allocations).openRuntime(bounded())
+  const aborted = runtime.admit(plan())
+  expect(aborted.admission).toBe(AliasAdmission.Admitted)
+  aborted.abort()
+  expect(aborted.admission).toBe(AliasAdmission.Settled)
+  const started = runtime.admit(plan())
+  const launched = started.launched()
+  expect(started.admission).toBe(AliasAdmission.Launched)
+  started.abort()
+  expect(started.admission).toBe(AliasAdmission.Launched)
+  launched.stopped()
+  expect(started.admission).toBe(AliasAdmission.Settled)
 })
 
 test("a connected admission reserves only its guest, with no request-arena headroom", () => {

@@ -452,7 +452,9 @@ export class Wasi {
     const entry = instance.exports.wasi_thread_start
     if (typeof entry !== "function") throw new TypeError("guest has no wasi_thread_start entry")
     if (!this.boundMemory) throw new TypeError("thread entry has no bound memory")
-    // `bindMemory` took the namespace snapshot once the image's table adopted its process's slots.
+    // The process's layout as this thread starts: its table adopts the process's slots on demand,
+    // so the snapshot looks the root preopen up here rather than trusting an earlier one.
+    this.state.rootedSnapshot = wasiRootNamespace(this.state)
     return this.enter(() => entry(tid, startArg), undefined)
   }
 
