@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test"
 import { relative, resolve } from "node:path"
+import { eagerFiles } from "../tooling/owners/graph.ts"
 
 const root = resolve(import.meta.dir, "..")
 
@@ -47,6 +48,14 @@ const filesystemWorkerOnly = [
   "vfs/devfs.ts",
   "vfs/diskfs/engine.ts",
   "vfs/kernel/process-table.ts",
+  "vfs/kernel/ofd.ts",
+  "vfs/ofd.ts",
+  "vfs/kernel/grant.ts",
+  "vfs/kernel/endpoint-resource.ts",
+  "vfs/kernel/endpoint-holds.ts",
+  "vfs/kernel/endpoint-grant.ts",
+  "vfs/kernel/readiness.ts",
+  "vfs/permissions.ts",
   "vfs/transport/kernel-dispatcher.ts",
   "vfs/transport/kernel-ops-wasi.ts",
   "vfs/worker/kernel-worker.ts",
@@ -59,6 +68,23 @@ for (const entry of ["index.ts", "runtime.ts", "browser/worker.ts"]) {
     for (const path of filesystemWorkerOnly) expect(inputs.has(path), path).toBe(false)
   })
 }
+
+// The kernel modules a process Worker may load: the shared slot table it reads its descriptors
+// from. A value import of anything else under `vfs/kernel/` loads the kernel's tables into every
+// process; move the value into a leaf module both sides import, or add it here with a reason.
+const processWorkerKernelModules = ["vfs/kernel/slot-table.ts"]
+
+// The generated entry points load modules unbundled, so this walks source imports: a bundle
+// would inline a kernel constant and hide the module the entry points still load.
+test("a process Worker loads only the allowed kernel modules eagerly", () => {
+  const eager = eagerFiles(["browser/worker.ts"], root)
+  expect(eager.has("vfs/transport/guest-client.ts")).toBe(true)
+  const kernel = Array.from(eager)
+    .filter((path) => path.startsWith("vfs/kernel/"))
+    .sort()
+  expect(kernel).toEqual(processWorkerKernelModules)
+  for (const path of filesystemWorkerOnly) expect(eager.has(path), path).toBe(false)
+})
 
 test("the filesystem worker itself still loads every filesystem-worker module", async () => {
   const inputs = await eagerInputs("browser/fs-worker.ts")

@@ -2,9 +2,9 @@ import { describe, expect, test } from "bun:test"
 import { encodeBytePath } from "../vfs/bytes.js"
 import { VfsEngine } from "../vfs/engine.js"
 import { Errno, VfsErrnoError, type ErrnoCode } from "../vfs/errno.js"
+import { FD_FLAG_CLOEXEC } from "../vfs/fcntl-fd-flags.js"
 import {
   CanonicalOfd,
-  FD_FLAG_CLOEXEC,
   FD_RIGHT_READ,
   FD_RIGHT_SET_FLAGS,
   FD_RIGHT_STAT,

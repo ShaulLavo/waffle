@@ -49,9 +49,9 @@ import {
 } from "../proc/worker-client.js"
 import { WorkerPipeBroker } from "../proc/worker-pipes.js"
 import { Errno, VfsErrnoError, type ErrnoCode } from "../vfs/errno.js"
+import { FD_FLAG_CLOEXEC } from "../vfs/fcntl-fd-flags.js"
 import {
   CanonicalOfd,
-  FD_FLAG_CLOEXEC,
   FD_RIGHT_POLL,
   FD_RIGHT_READ,
   FD_RIGHT_SET_FLAGS,
