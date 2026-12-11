@@ -4,7 +4,7 @@ import { readFileSync, existsSync } from "node:fs"
 import { mkdir, mkdtemp, rm } from "node:fs/promises"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
-import { tmpdir } from "node:os"
+import { defaultScratchRoot, RUNNER_TMP_PREFIX } from "../browser-tmpdir.js"
 import { bounded, type CleanupStep, type DriverCleanup } from "./driver.js"
 import { SafariDriver } from "./safari-driver.js"
 import { HostConsumers } from "./owned-consumers.js"
@@ -679,7 +679,7 @@ export class PageFrameworkHost implements FrameworkHost {
     this.monitorTimer = setInterval(() => this.tick(), 25)
     try {
       this.check()
-      const root = process.env.STORAGE_SCRATCH_ROOT ?? tmpdir()
+      const root = defaultScratchRoot(RUNNER_TMP_PREFIX)
       await this.consumers.invoke(() => mkdir(root, { recursive: true }))
       this.check()
       await this.consumers.invoke(async () => {

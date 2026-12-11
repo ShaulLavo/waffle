@@ -1,4 +1,4 @@
-import { tmpdir } from "node:os"
+import { defaultScratchRoot, RUNNER_TMP_PREFIX } from "../../testing/browser-tmpdir.js"
 import { join } from "node:path"
 import {
   runPageSuite,
@@ -267,7 +267,7 @@ export async function hostControl(
     {
       resultPath: join(root, `host-${mode}.json`),
       signal: interrupted.signal,
-      scratchRoot: process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(),
+      scratchRoot: defaultScratchRoot(RUNNER_TMP_PREFIX),
       filter: "selected host",
       assets: { "/page.js": built.outputs[0] },
     },

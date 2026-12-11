@@ -15,7 +15,7 @@ import { HostDrive, type Every, type HostRun } from "./host-drive.js"
 import { HostConsumers } from "./owned-consumers.js"
 import { mkdir, mkdtemp, rm } from "node:fs/promises"
 import { join } from "node:path"
-import { tmpdir } from "node:os"
+import { defaultScratchRoot, RUNNER_TMP_PREFIX } from "../browser-tmpdir.js"
 import {
   Collector,
   ObservationClosed,
@@ -858,7 +858,7 @@ export async function runPageSuiteWith<R>(
   const stopInterrupts = onInterrupt(options.signal, interrupted)
   try {
     checkExecution()
-    const root = options.scratchRoot ?? process.env.STORAGE_SCRATCH_ROOT ?? tmpdir()
+    const root = options.scratchRoot ?? defaultScratchRoot(RUNNER_TMP_PREFIX)
     validateDeclarations(adapter, required, page)
     application = selectedFixture(adapter.fixture, selected, (detail, cause) => {
       if (!sealed) collector.fail("fixture", detail, undefined, cause)
