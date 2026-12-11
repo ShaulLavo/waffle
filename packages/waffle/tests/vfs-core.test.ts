@@ -22,6 +22,11 @@ import {
 } from "../vfs/index.js"
 import { ACCESS_EXEC, checkInodeAccess } from "../vfs/permissions.js"
 import { ROOT_CALLER } from "../vfs/types.js"
+import { workerClock } from "../vfs/kernel/kernel-clock.js"
+import { kernelProcfsSystem } from "../vfs/worker/kernel-procfs-system.js"
+
+/** `/proc`'s machine-wide files, as the kernel Worker serves them. */
+const PROCFS_OPTIONS = { system: kernelProcfsSystem(workerClock) }
 
 const enc = new TextEncoder()
 const NOT_UTF8 = Uint8Array.of(0xff)
@@ -474,11 +479,14 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
       started: 0,
       fds: [],
     }
-    const procfs = new ProcfsDriver({
-      listPids: () => [7],
-      selfPid: () => 7,
-      getProcess: (pid) => (pid === 7 ? proc : undefined),
-    })
+    const procfs = new ProcfsDriver(
+      {
+        listPids: () => [7],
+        selfPid: () => 7,
+        getProcess: (pid) => (pid === 7 ? proc : undefined),
+      },
+      PROCFS_OPTIONS,
+    )
     await vfs.mount({ at: "/proc", driver: procfs, createMountPoint: true })
     const fd = await vfs.openPath("/proc/7/status", { access: "read" })
     const expected = concatBytes([
@@ -524,11 +532,14 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
         },
       ],
     ])
-    const procfs = new ProcfsDriver({
-      listPids: () => Array.from(procs.keys()),
-      selfPid: (caller) => caller.contextKey,
-      getProcess: (pid) => (alive ? procs.get(pid) : undefined),
-    })
+    const procfs = new ProcfsDriver(
+      {
+        listPids: () => Array.from(procs.keys()),
+        selfPid: (caller) => caller.contextKey,
+        getProcess: (pid) => (alive ? procs.get(pid) : undefined),
+      },
+      PROCFS_OPTIONS,
+    )
 
     const devfs = new DevfsDriver()
 
@@ -1160,29 +1171,32 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     let procImage = 1n
     let procGone = false
     let procCmd = enc.encode("first-proc\0")
-    const procDriver = new ProcfsDriver({
-      listPids: () => [99],
-      selfPid: (caller) => caller.contextKey,
-      getProcess: (pid) =>
-        pid === 99 && !procGone
-          ? {
-              pid: 99,
-              ppid: 1,
-              uid: 0,
-              gid: 0,
-              pgid: 1,
-              sid: 1,
-              state: "R",
-              zombie: false,
-              image: procImage,
-              comm: enc.encode("p"),
-              cmdline: procCmd,
-              exePath: enc.encode("/bin.wasm"),
-              started: 0,
-              fds: [],
-            }
-          : undefined,
-    })
+    const procDriver = new ProcfsDriver(
+      {
+        listPids: () => [99],
+        selfPid: (caller) => caller.contextKey,
+        getProcess: (pid) =>
+          pid === 99 && !procGone
+            ? {
+                pid: 99,
+                ppid: 1,
+                uid: 0,
+                gid: 0,
+                pgid: 1,
+                sid: 1,
+                state: "R",
+                zombie: false,
+                image: procImage,
+                comm: enc.encode("p"),
+                cmdline: procCmd,
+                exePath: enc.encode("/bin.wasm"),
+                started: 0,
+                fds: [],
+              }
+            : undefined,
+      },
+      PROCFS_OPTIONS,
+    )
     const pm = await vfs.mount({ at: "/proc2", driver: procDriver, createMountPoint: true })
     const c99: CallerContext = { contextKey: 99, uid: 0, gid: 0, umask: 0o022 }
     await expectErrno(
@@ -1285,29 +1299,32 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     await vfs.unmount(raceMnt.id)
 
     // 260 live processes in /proc: listing returns exact inodes resolvable via immediate getattr!
-    const manyProc = new ProcfsDriver({
-      listPids: () => Array.from({ length: 260 }, (_, idx) => idx + 1),
-      selfPid: (caller) => caller.contextKey,
-      getProcess: (pid) =>
-        pid >= 1 && pid <= 260
-          ? {
-              pid,
-              ppid: 1,
-              uid: 0,
-              gid: 0,
-              pgid: 1,
-              sid: 1,
-              state: "R",
-              zombie: false,
-              image: BigInt(pid),
-              comm: enc.encode(`p${pid}`),
-              cmdline: enc.encode(`p${pid}`),
-              exePath: enc.encode("/bin/p"),
-              started: 0,
-              fds: [],
-            }
-          : undefined,
-    })
+    const manyProc = new ProcfsDriver(
+      {
+        listPids: () => Array.from({ length: 260 }, (_, idx) => idx + 1),
+        selfPid: (caller) => caller.contextKey,
+        getProcess: (pid) =>
+          pid >= 1 && pid <= 260
+            ? {
+                pid,
+                ppid: 1,
+                uid: 0,
+                gid: 0,
+                pgid: 1,
+                sid: 1,
+                state: "R",
+                zombie: false,
+                image: BigInt(pid),
+                comm: enc.encode(`p${pid}`),
+                cmdline: enc.encode(`p${pid}`),
+                exePath: enc.encode("/bin/p"),
+                started: 0,
+                fds: [],
+              }
+            : undefined,
+      },
+      PROCFS_OPTIONS,
+    )
     const mpMnt = await vfs.mount({ at: "/manyproc", driver: manyProc, createMountPoint: true })
     const mpRoot = await vfs.openRoot("/manyproc")
     let listedPid1Ino: bigint | undefined

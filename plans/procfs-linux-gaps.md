@@ -76,6 +76,10 @@ scheduler accounting (`task_cputime_adjusted` in `array.c`). Waffle's processes 
 Workers, and nothing measures their CPU use. Fix: the owner records each process's run time when
 it reports a wait or an exit, in a row word that `stat` reads. Run time across a Worker is wall
 time minus the time parked in a wait, which is an estimate; record which one it is in `docs/vfs.md`.
+The machine-wide files share the gap: `/proc/stat`'s CPU lines and `uptime`'s idle time count
+every CPU as idle since boot, and `loadavg` reports load averages of 0. Once processes have run
+times, `stat` sums them per CPU slot, and `loadavg` samples the running count on the kernel clock
+with Linux's exponential decay (`kernel/sched/loadavg.c`).
 
 ## Every process counts one thread
 
@@ -93,3 +97,40 @@ context, stamped when it forked, has already left. `/proc` therefore shows the p
 name and ids for the zombie's whole life, where Linux shows the time it forked. Fix: keep the fork
 child's context's identity when it leaves (`ProcfsSource.keepLeaving`), and name that context in
 the zombie's row. The test that pins today's value is in `tests/procfs-rows.test.ts`.
+
+## `meminfo` reports the budget, not what is charged
+
+`MemTotal` is the page's declared shared-memory budget, passed once when the kernel starts, and
+`MemFree` and `MemAvailable` equal it. Linux's `si_meminfo` (`meminfo.c`) reports what is in use,
+so `free` here always shows nothing used. The page's reservation ledger knows the charged total.
+Fix: the page posts that total to the kernel whenever a charge changes, on the request path it
+already uses for the kernel, and `meminfo` reports `MemFree` as the budget minus the charged total.
+A page that declares no budget keeps reporting 4 GiB.
+
+## `osrelease` and `uname` are fixed in libc
+
+`/proc/sys/kernel/osrelease` reports `0.0.0`, because Waffle's libc `uname` hard-codes that
+release and `/proc` must agree with it. Linux's `uname` comes from the kernel (`UTS_RELEASE`).
+Fix: make `uname` a kernel request that reads the release `/proc` names, so the two stay one
+value, and choose a release that procps treats as current.
+
+Risk to check: procps-ng reads the release to decide which kernel features it can expect, so
+`0.0.0` may make `ps` or `top` skip fields or fall back to older parsing. Running procps-ng
+against Waffle's `/proc` should show whether any output differs because of the release; if it
+does, that settles the release to report.
+
+## `loadavg`'s last pid and `stat`'s `processes` are the highest listed pid
+
+Linux's `loadavg` prints the last pid issued (`idr_get_cursor`) and `/proc/stat`'s `processes`
+counts forks since boot (`total_forks`). Waffle prints the highest pid still listed for both, so
+both drop when the newest process is reaped. The pid allocator's counter
+(`ProcessIdentityAllocator` in `proc/identity.ts`) holds the last pid issued, which is also the
+number of processes created. Fix: map that counter into the kernel Worker and read it.
+
+## `cpuinfo` lists only processor numbers
+
+Linux's x86 `show_cpuinfo` prints the vendor, model, flags and cache of each CPU. The browser
+reports only a CPU count (`navigator.hardwareConcurrency`), so each block holds only its
+`processor` line. Tools that parse `model name` or `flags` print nothing for them. No fix is planned
+until a program needs a field. The values would be invented, so a program that needs one names it
+when it does.

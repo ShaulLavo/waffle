@@ -234,6 +234,14 @@ export function isEmbedderKernel(source: WorkerSource | undefined): boolean {
  * written as `new Worker(new URL(...))` so a bundler emits it as JavaScript; a bundler drops a
  * URL hash, and copies a bare `new URL` verbatim, so neither can name the default.
  */
+/** The page's declared shared-memory budget, which `/proc/meminfo` reports, if it has one. */
+function memoryBudget(reservations: RuntimeReservations | undefined): {
+  readonly memoryBytes?: number
+} {
+  const budget = reservations?.snapshot().budgetBytes
+  return budget === null || budget === undefined ? {} : { memoryBytes: budget }
+}
+
 function startOpfsIoWorker(source: WorkerSource | undefined): Worker | undefined {
   if (source === undefined)
     return new Worker(new URL("./opfs-io-worker.ts", import.meta.url), {
@@ -452,6 +460,7 @@ export class SharedFilesystem {
           ...(options.filesystemBudget?.tmpfsBytes !== undefined
             ? { tmpfsBytes: options.filesystemBudget.tmpfsBytes }
             : {}),
+          ...memoryBudget(this.reservations),
           ...(onBusy !== undefined ? { onBusy } : {}),
           ...(ownership?.reloadGraceMs !== undefined
             ? { reloadGraceMs: ownership.reloadGraceMs }

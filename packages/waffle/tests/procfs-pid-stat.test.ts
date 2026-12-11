@@ -167,7 +167,7 @@ test("a process starts once: a fork child and a spawned task take the clock, an 
   const engine = new VfsEngine()
   await engine.mount({ at: "/", driver: new TmpfsDriver({ budget: engine.tmpfsBudget }) })
   let now = 100
-  const table = new FsContextTable(engine, { clock: { sinceBoot: () => now } })
+  const table = new FsContextTable(engine, { clock: { sinceBoot: () => now, bootEpochMs: 0 } })
   const parent = table.createProcess({ context: 1, task: { taskPid: 1 } })
   expect(parent.started).toBe(100)
   now = 200

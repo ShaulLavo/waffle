@@ -1,0 +1,290 @@
+import { afterEach, expect, test } from "bun:test"
+import linux from "./fixtures/linux-proc-system.json"
+import { SharedFilesystem } from "../browser/shared-fs.js"
+import { SharedMemoryLedger, bytes, declareSharedMemoryPlatform } from "../memory/reservations.js"
+import { encodeBytePath } from "../vfs/bytes.js"
+import { VfsEngine } from "../vfs/engine.js"
+import { Errno } from "../vfs/errno.js"
+import { requestedImage } from "../vfs/kernel/image-record.js"
+import { ProcfsDriver } from "../vfs/procfs.js"
+import type { ProcfsProcessSnapshot } from "../vfs/procfs-files.js"
+import type { ProcfsSystem } from "../vfs/procfs-system.js"
+import { TmpfsDriver } from "../vfs/tmpfs.js"
+import { ROOT_CALLER } from "../vfs/types.js"
+import { VfsKernelWorkerHost } from "../vfs/worker/kernel-worker.js"
+import { kernelText, mapProcRows, procfsKernelHost } from "./helpers/procfs-kernel.js"
+
+// `/proc`'s machine-wide files follow Linux's `fs/proc/{uptime,loadavg,stat,meminfo}.c`. The
+// sample in `fixtures/linux-proc-system.json` is a real Linux machine's files, with the capture
+// recorded beside them.
+
+const BOOT_EPOCH_MS = 1_796_560_666_250
+/** 12.3456 s since boot: `uptime` prints 12.34, and each CPU has idled 1234 ticks. */
+const UPTIME_MS = 12_345.6
+const CPUS = 2
+const MEMORY_BYTES = 3 * 2 ** 30
+const PID_MAX = 2 ** 31 - 1
+const SYSTEM: ProcfsSystem = {
+  clock: { sinceBoot: () => UPTIME_MS, bootEpochMs: BOOT_EPOCH_MS },
+  cpus: CPUS,
+  memoryBytes: MEMORY_BYTES,
+  pidMax: PID_MAX,
+  release: "0.0.0",
+}
+const decoder = new TextDecoder()
+const cleanup: (() => unknown)[] = []
+
+afterEach(async () => {
+  for (const step of cleanup.splice(0).reverse()) await step()
+})
+
+function process(pid: number, state: ProcfsProcessSnapshot["state"]): ProcfsProcessSnapshot {
+  return {
+    pid,
+    ppid: 1,
+    pgid: 1,
+    sid: 1,
+    state,
+    zombie: state === "Z",
+    uid: 0,
+    gid: 0,
+    image: 1n,
+    comm: new Uint8Array(0),
+    cmdline: new Uint8Array(0),
+    started: 0,
+    fds: [],
+  }
+}
+
+/** `/proc` over three processes, one running, one sleeping and one a zombie, on `SYSTEM`. */
+async function machine() {
+  const engine = new VfsEngine()
+  await engine.mount({ at: "/", driver: new TmpfsDriver({ budget: engine.tmpfsBudget }) })
+  const processes = [process(1, "R"), process(5, "S"), process(9, "Z")]
+  const driver = new ProcfsDriver(
+    {
+      listPids: () => processes.map((proc) => proc.pid),
+      selfPid: () => 1,
+      getProcess: (pid) => processes.find((proc) => proc.pid === pid),
+    },
+    { system: SYSTEM },
+  )
+  await engine.mount({ at: "/proc", driver, createMountPoint: true })
+  const open = async (path: string, access: "read" | "write" = "read") => {
+    const file = await engine.openPath(encodeBytePath(path), { access }, ROOT_CALLER)
+    cleanup.push(() => file.close())
+    return file
+  }
+  const text = async (path: string) => {
+    const file = await open(path)
+    const chunks: Uint8Array[] = []
+    for (;;) {
+      const buffer = new Uint8Array(4096)
+      const read = await file.read(buffer)
+      if (read === 0) break
+      chunks.push(buffer.subarray(0, read))
+    }
+    return chunks.map((chunk) => decoder.decode(chunk, { stream: true })).join("")
+  }
+  return { engine, driver, open, text }
+}
+
+const UPTIME = /^\d+\.\d{2} \d+\.\d{2}\n$/
+const LOADAVG = /^\d+\.\d{2} \d+\.\d{2} \d+\.\d{2} \d+\/\d+ \d+\n$/
+
+/** Each line's first word, with every `cpuN` past `cpu0` and the `intr` line left out. */
+function statLabels(stat: string): string[] {
+  return stat
+    .trimEnd()
+    .split("\n")
+    .map((line) => line.split(" ")[0]!)
+    .filter((label) => label !== "intr" && !/^cpu[1-9]/.test(label))
+}
+
+const words = (line: string) => line.trim().split(/\s+/)
+
+/** A `meminfo` line as Linux's `show_val_kb` prints it: a 16-wide label and an 8-wide value. */
+const meminfoLine = (label: string, bytes: number) =>
+  `${label}:`.padEnd(16) + String(bytes / 1024).padStart(8) + " kB"
+
+test("uptime, loadavg, stat and cpuinfo have Linux's layouts, from the kernel clock and the process list", async () => {
+  const m = await machine()
+  const uptime = await m.text("/proc/uptime")
+  expect(linux.uptime).toMatch(UPTIME)
+  expect(uptime).toMatch(UPTIME)
+  // Every CPU has been idle since boot: the idle time is the uptime times the CPU count.
+  expect(uptime).toBe("12.34 24.69\n")
+
+  const loadavg = await m.text("/proc/loadavg")
+  expect(linux.loadavg).toMatch(LOADAVG)
+  // One of three listed processes runs; the zombie counts as a task, as on Linux until reap.
+  expect(loadavg).toBe("0.00 0.00 0.00 1/3 9\n")
+
+  const stat = await m.text("/proc/stat")
+  expect(statLabels(stat)).toEqual(statLabels(linux.stat))
+  const [sampleCpu, sampleCpu0] = linux.stat.split("\n")
+  const lines = stat.split("\n")
+  for (const line of lines.slice(0, 1 + CPUS))
+    expect(words(line)).toHaveLength(words(sampleCpu!).length)
+  expect(words(lines[1]!)).toHaveLength(words(sampleCpu0!).length)
+  const softirq = (text: string) => text.split("\n").find((line) => line.startsWith("softirq "))!
+  expect(words(softirq(stat))).toHaveLength(words(softirq(linux.stat)).length)
+  expect(stat).toBe(
+    "cpu  0 0 0 2468 0 0 0 0 0 0\n" +
+      "cpu0 0 0 0 1234 0 0 0 0 0 0\n" +
+      "cpu1 0 0 0 1234 0 0 0 0 0 0\n" +
+      "intr 0\n" +
+      "ctxt 0\n" +
+      `btime ${Math.floor(BOOT_EPOCH_MS / 1000)}\n` +
+      "processes 9\n" +
+      "procs_running 1\n" +
+      "procs_blocked 0\n" +
+      "softirq 0 0 0 0 0 0 0 0 0 0 0\n",
+  )
+
+  const cpuinfo = await m.text("/proc/cpuinfo")
+  expect(cpuinfo.startsWith(linux.cpuinfo)).toBe(true)
+  expect(cpuinfo).toBe("processor\t: 0\n\nprocessor\t: 1\n\n")
+})
+
+test("meminfo reports the budget as total, free and available, in Linux's columns and order", async () => {
+  const m = await machine()
+  const meminfo = await m.text("/proc/meminfo")
+  const lines = meminfo.trimEnd().split("\n")
+  const sample = linux.meminfo.trimEnd().split("\n")
+  const label = (line: string) => line.slice(0, line.indexOf(":"))
+  // Each field Waffle prints is one of Linux's, in Linux's order, with its value in the same column.
+  const sampleLabels = sample.map(label)
+  const positions = lines.map((line) => sampleLabels.indexOf(label(line)))
+  expect(positions).not.toContain(-1)
+  expect(positions).toEqual(positions.toSorted((a, b) => a - b))
+  for (const line of lines) expect(line).toHaveLength(sample[0]!.length)
+  expect(lines.slice(0, 3)).toEqual(
+    ["MemTotal", "MemFree", "MemAvailable"].map((label) => meminfoLine(label, MEMORY_BYTES)),
+  )
+  for (const line of lines.slice(3)) expect(line).toEndWith(" 0 kB")
+})
+
+test("the machine-wide entries have Linux's modes, seeks and links, and /proc stays read-only", async () => {
+  const m = await machine()
+  const pidMax = await m.text("/proc/sys/kernel/pid_max")
+  expect(linux.pid_max).toMatch(/^\d+\n$/)
+  expect(pidMax).toBe(`${PID_MAX}\n`)
+  expect(await m.text("/proc/sys/kernel/osrelease")).toBe("0.0.0\n")
+  const modes: Record<string, number> = {
+    "/proc/uptime": 0o444,
+    "/proc/loadavg": 0o444,
+    "/proc/stat": 0o444,
+    "/proc/meminfo": 0o444,
+    "/proc/cpuinfo": 0o444,
+    "/proc/sys": 0o555,
+    "/proc/sys/kernel": 0o555,
+    "/proc/sys/kernel/osrelease": 0o444,
+    "/proc/sys/kernel/pid_max": 0o644,
+  }
+  for (const [path, mode] of Object.entries(modes)) {
+    const stat = await m.engine.statPath(encodeBytePath(path), { caller: ROOT_CALLER })
+    const { uid, size, mtimeNs } = stat
+    // Every `/proc` entry is timestamped with the boot on the kernel clock.
+    expect({ path, mode: stat.mode, uid, size, mtimeNs }).toEqual({
+      path,
+      mode,
+      uid: 0,
+      size: 0n,
+      mtimeNs: BigInt(BOOT_EPOCH_MS) * 1_000_000n,
+    })
+  }
+  // `proc_create_single` files are `seq_file`s; sysctl files seek from their size of 0.
+  for (const name of ["uptime", "loadavg", "stat", "meminfo", "cpuinfo"]) {
+    const file = await m.open(`/proc/${name}`)
+    await expect(file.seek(0n, "end")).rejects.toMatchObject({ errno: Errno.EINVAL })
+  }
+  for (const name of ["pid_max", "osrelease"]) {
+    expect(await (await m.open(`/proc/sys/kernel/${name}`)).seek(0n, "end")).toBe(0n)
+  }
+  // Linux lets root write `pid_max`; Waffle's `/proc` is read-only.
+  await expect(m.open("/proc/sys/kernel/pid_max", "write")).rejects.toMatchObject({
+    errno: Errno.EROFS,
+  })
+  await expect(
+    m.engine.readlinkPath(encodeBytePath("/proc/uptime"), ROOT_CALLER),
+  ).rejects.toMatchObject({ errno: Errno.EINVAL })
+  // `..` from `/proc/sys/kernel` is `/proc/sys`, and from there `/proc`.
+  const sys = await m.driver.lookup(ROOT_CALLER, m.driver.rootInode, encodeBytePath("sys"))
+  const kernel = await m.driver.lookup(ROOT_CALLER, sys!.inode.ino, encodeBytePath("kernel"))
+  expect(await m.driver.getDirectoryParent(kernel!.inode.ino)).toEqual({
+    parent: sys!.inode.ino,
+    name: encodeBytePath("kernel"),
+  })
+  expect(await m.driver.getDirectoryParent(sys!.inode.ino)).toEqual({
+    parent: m.driver.rootInode,
+    name: encodeBytePath("sys"),
+  })
+})
+
+/** The names a directory lists, through the kernel's `lookup` request. */
+async function listing(call: Awaited<ReturnType<typeof procfsKernelHost>>["call"], path: string) {
+  const listed = await call({ type: "lookup", path })
+  if (!listed.ok) throw new Error(listed.message)
+  return Array.from((listed.result as { children: Map<string, unknown> }).children.keys())
+}
+
+test("the kernel's /proc lists the machine-wide entries and counts time on the clock that stamps start times", async () => {
+  const memoryBytes = 6 * 2 ** 30
+  const { call, table } = await procfsKernelHost(cleanup, memoryBytes)
+  table.createProcess({
+    context: 1,
+    task: { taskPid: 1 },
+    caller: { ...ROOT_CALLER, contextKey: 1 },
+    image: requestedImage("/bin/sh", ["sh"]),
+  })
+  await mapProcRows(call, 1)
+  const text = kernelText(call)
+  expect(await listing(call, "/proc")).toEqual(
+    expect.arrayContaining(["1", "cpuinfo", "loadavg", "meminfo", "self", "stat", "sys", "uptime"]),
+  )
+  expect(await listing(call, "/proc/sys")).toEqual(["kernel"])
+  expect(await listing(call, "/proc/sys/kernel")).toEqual(["osrelease", "pid_max"])
+  expect((await text("/proc/meminfo")).split("\n")[0]).toBe(meminfoLine("MemTotal", memoryBytes))
+  // Boot is the kernel clock's origin, and a process's start comes before the uptime read after it.
+  const stat = await text("/proc/stat")
+  expect(stat).toContain(`\nbtime ${Math.floor(performance.timeOrigin / 1000)}\n`)
+  const own = await text("/proc/1/stat")
+  const startTicks = Number(own.slice(own.lastIndexOf(") ") + 2).split(" ")[19])
+  const uptimeTicks = Math.round(Number((await text("/proc/uptime")).split(" ")[0]) * 100)
+  expect(startTicks).toBeLessThanOrEqual(uptimeTicks)
+})
+
+test("without a page budget, MemTotal is a wasm32 address space, and a budget that is not a byte count is refused", async () => {
+  const { call } = await procfsKernelHost(cleanup)
+  expect((await kernelText(call)("/proc/meminfo")).split("\n")[0]).toBe(
+    meminfoLine("MemTotal", 2 ** 32),
+  )
+  const host = new VfsKernelWorkerHost()
+  cleanup.push(() => host.handleRequest({ id: 0, type: "dispose" }))
+  const { response } = await host.handleRequest({
+    id: 1,
+    type: "init",
+    config: { mounts: [{ at: "/", type: "tmpfs" }], memoryBytes: 0 },
+  })
+  expect(response).toMatchObject({ ok: false, errno: Errno.EINVAL })
+})
+
+test("the page passes its declared memory budget, and /proc/meminfo reports it", async () => {
+  const budgetBytes = 96 * 2 ** 20
+  const platform = declareSharedMemoryPlatform({
+    kind: "bounded",
+    budgetBytes: bytes(budgetBytes),
+    counts: { fixedBuffer: true, sharedMemory: true, privateMemory: true },
+  })
+  const reservations = new SharedMemoryLedger(platform).openRuntime(platform)
+  const fs = new SharedFilesystem(
+    { storage: "memory", worker: new URL("../browser/fs-worker.ts", import.meta.url) },
+    undefined,
+    reservations,
+  )
+  cleanup.push(() => reservations.dispose())
+  cleanup.push(() => fs.dispose())
+  const meminfo = decoder.decode(await fs.readFile("/proc/meminfo"))
+  expect(meminfo.split("\n")[0]).toBe(meminfoLine("MemTotal", budgetBytes))
+})

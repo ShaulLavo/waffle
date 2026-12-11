@@ -60,6 +60,8 @@ const FIRST_CPU = 0
  */
 const UNKNOWN = 0
 
+/** The state letter of a runnable task. */
+const RUNNING: ProcState = "R"
 /** Linux's words for each state letter in `status`. */
 const STATE_NAMES: Readonly<Record<ProcState, string>> = {
   R: "running",
@@ -88,7 +90,7 @@ export function renderStatus(proc: ProcfsProcessSnapshot): Uint8Array {
  */
 export function renderStat(proc: ProcfsProcessSnapshot): Uint8Array {
   // `wchan` is 1 for a task that is not running, as Linux reports it to the task's owner.
-  const waiting = proc.state === "R" ? 0 : 1
+  const waiting = isRunning(proc) ? 0 : 1
   const fields: readonly (number | bigint)[] = [
     proc.ppid,
     proc.pgid,
@@ -98,7 +100,7 @@ export function renderStat(proc: ProcfsProcessSnapshot): Uint8Array {
   ].concat(
     // flags, minflt, cminflt, majflt, cmajflt, utime, stime, cutime, cstime
     Array<number>(9).fill(UNKNOWN),
-    [NORMAL_PRIORITY, NORMAL_NICE, ONE_THREAD, UNKNOWN, startTicks(proc.started)],
+    [NORMAL_PRIORITY, NORMAL_NICE, ONE_THREAD, UNKNOWN, clockTicks(proc.started)],
     // vsize and rss: no memory source yet.
     [UNKNOWN, UNKNOWN],
   )
@@ -128,9 +130,14 @@ export function renderComm(proc: ProcfsProcessSnapshot): Uint8Array {
   return concatBytes([proc.comm, NEWLINE])
 }
 
-/** A start time in `stat`'s clock ticks since boot. */
-function startTicks(startedMs: number): number {
-  return Math.floor((startedMs * CLOCK_TICKS_PER_SECOND) / MS_PER_SECOND)
+/** Whether `proc` is runnable: Linux's `R`, which `loadavg` and `stat` count as running. */
+export function isRunning(proc: ProcfsProcessSnapshot): boolean {
+  return proc.state === RUNNING
+}
+
+/** Kernel-clock milliseconds in the clock ticks (`USER_HZ`) `/proc` counts times in. */
+export function clockTicks(ms: number): number {
+  return Math.floor((ms * CLOCK_TICKS_PER_SECOND) / MS_PER_SECOND)
 }
 
 /**
