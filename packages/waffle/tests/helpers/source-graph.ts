@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs"
+import { existsSync, readFileSync } from "node:fs"
 import { dirname, join, relative, resolve } from "node:path"
 import ts from "typescript-api"
 
@@ -76,4 +76,33 @@ export function sourceGraphViolations(entries: readonly string[], root = package
     }
   }
   return violations.sort()
+}
+
+/**
+ * Package paths of `entries` and every module they reach through relative runtime imports,
+ * sorted. The walk does not enter `stubs`, which a caller provides itself. A `.js` specifier
+ * reaches its `.ts` source.
+ */
+export function sourceClosure(
+  entries: readonly string[],
+  stubs: readonly string[] = [],
+  root = packageRoot,
+): string[] {
+  const reached = new Set(entries)
+  const pending = Array.from(entries)
+  while (pending.length > 0) {
+    const module = pending.pop()!
+    for (const specifier of runtimeImports(root, module)) {
+      const target = sourcePath(root, packagePath(root, module, specifier))
+      if (reached.has(target) || stubs.includes(target)) continue
+      reached.add(target)
+      pending.push(target)
+    }
+  }
+  return Array.from(reached).sort()
+}
+
+function sourcePath(root: string, path: string): string {
+  if (!path.endsWith(".js") || existsSync(join(root, path))) return path
+  return `${path.slice(0, -".js".length)}.ts`
 }

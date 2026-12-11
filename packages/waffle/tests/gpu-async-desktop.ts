@@ -69,7 +69,7 @@ export async function runCompiledAsync(
   const runner = new GpuQualificationLifecycle(remaining)
   try {
     const wasm = asyncFixture()
-    await runner.init(process.env.GPU_SCRATCH_ROOT ?? "/work/tmp")
+    await runner.init(process.env.GPU_SCRATCH_ROOT)
     const url = runner.serve(await asyncRoutes(wasm))
     for (const requested of engines) await runEngine(runner, requested, url, wasm.byteLength)
   } finally {
