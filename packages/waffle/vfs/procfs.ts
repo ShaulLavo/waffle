@@ -372,10 +372,9 @@ export class ProcfsDriver implements FilesystemDriver {
       const size = BigInt(proc.exePath?.byteLength ?? 0)
       return this.makeRecord(ino, "symlink", 0o777, proc.uid, proc.gid, size, 1n, version, true)
     }
-    if (binding.tag === "status" || binding.tag === "cmdline") {
-      const size = BigInt(this.materializeFile(proc, binding.tag).byteLength)
-      return this.makeRecord(ino, "file", 0o444, proc.uid, proc.gid, size, 1n, version)
-    }
+    // A generated file reports size 0, as on Linux; readers read it to end of file.
+    if (binding.tag === "status" || binding.tag === "cmdline")
+      return this.makeRecord(ino, "file", 0o444, proc.uid, proc.gid, 0n, 1n, version)
     const entry = proc.fds.find((item) => item.fd === binding.fd)
     if (!entry) throw new VfsErrnoError(Errno.ENOENT, "Descriptor does not exist")
     const size = BigInt(entry.label.byteLength)

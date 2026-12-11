@@ -305,6 +305,10 @@ but 0. Sequential readers, including `pread` at increasing offsets, see the same
 The single rule keeps every non-zero offset of one open file consistent with the others and needs
 no read position beside the file offset.
 
+As on Linux, a `/proc/<pid>` file reports size 0 and `lseek` with `SEEK_END` fails with `EINVAL`:
+the file has no length until it is rendered. Readers read to end of file, and a whole-file read
+returns the render, bounded by its own length rather than the reported size.
+
 A spawned child's row goes live when the process owner commits the spawn, a moment before the
 page attaches the child and records the program it asked for. In that window the child shows its
 parent's `Name:`, ids, `cmdline` and `exe` with an empty `fd/`, as a Linux child shows its parent's

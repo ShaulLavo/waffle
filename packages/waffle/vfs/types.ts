@@ -552,7 +552,9 @@ export interface FilesystemDriver {
    * every other read from that copy until its last close; a reader that seeks back to 0 sees a new
    * render. Unlike Linux's `seq_file`, a seek or `pread` to another offset does not render again,
    * so every non-zero offset of one open file reads the same render. One framed read serves all
-   * its chunks from one render. A driver without it serves each read from `readRange`.
+   * its chunks from one render. Such a file reports size 0 and refuses `SEEK_END`, as Linux's
+   * `/proc` does; whole-file reads take the render. A driver without it serves each read from
+   * `readRange`.
    */
   renderFile?(context: CallerContext, inode: InodeId): Promise<Uint8Array>
 

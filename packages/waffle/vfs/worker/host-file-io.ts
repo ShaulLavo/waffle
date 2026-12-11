@@ -3,6 +3,7 @@ import { OpenAccess } from "../../core/open-access.js"
 import { encodeBytePath } from "../bytes.js"
 import { DiskfsDriver } from "../diskfs/engine.js"
 import type { VfsEngine } from "../engine.js"
+import type { VfsOpenFile } from "../ofd.js"
 import { Errno, VfsErrnoError, isVfsErrnoError } from "../errno.js"
 import { TmpfsDriver } from "../tmpfs.js"
 import {
@@ -58,17 +59,45 @@ export async function readWholeFile(
     if (Number(st.size) > maxBytes) {
       throw new VfsErrnoError(Errno.ERANGE, `File exceeds maxBytes (${maxBytes})`)
     }
-    const out = new Uint8Array(Number(st.size))
-    let off = 0
-    while (off < out.byteLength) {
-      const n = await file.read(out.subarray(off), { offset: BigInt(off) })
-      if (n <= 0) break
-      off += n
-    }
-    return off === out.byteLength ? out : out.subarray(0, off)
+    return await readToEnd(file, Number(st.size), maxBytes)
   } finally {
     await file.close()
   }
+}
+
+/** The buffer a read to end of file starts with when the file reports no size. */
+const READ_TO_END_CHUNK_BYTES = 4096
+
+/**
+ * Every byte of `file`, read to end of file. A generated file, such as one under `/proc`, reports
+ * size 0 until it is read, so `size` only sizes the first buffer, as on Linux, where readers of
+ * `/proc` read until `read` returns 0.
+ */
+async function readToEnd(file: VfsOpenFile, size: number, maxBytes: number): Promise<Uint8Array> {
+  let out = new Uint8Array(size > 0 ? size : Math.min(READ_TO_END_CHUNK_BYTES, maxBytes))
+  let off = 0
+  for (;;) {
+    if (off === out.byteLength) {
+      if (!(await readsPast(file, off))) return out
+      if (off >= maxBytes)
+        throw new VfsErrnoError(Errno.ERANGE, `File exceeds maxBytes (${maxBytes})`)
+      out = grown(out, Math.min(Math.max(off * 2, READ_TO_END_CHUNK_BYTES), maxBytes))
+    }
+    const n = await file.read(out.subarray(off), { offset: BigInt(off) })
+    if (n <= 0) return out.subarray(0, off)
+    off += n
+  }
+}
+
+/** Whether `file` holds a byte at `offset`. */
+async function readsPast(file: VfsOpenFile, offset: number): Promise<boolean> {
+  return (await file.read(new Uint8Array(1), { offset: BigInt(offset) })) > 0
+}
+
+function grown(bytes: Uint8Array, length: number): Uint8Array {
+  const next = new Uint8Array(length)
+  next.set(bytes)
+  return next
 }
 
 /**
