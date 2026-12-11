@@ -404,37 +404,23 @@ test("disposing a ring host's helper with bytes unread resets the kernel peer", 
   })
 })
 
-test("disposing a ring host's helper after the guest read every byte ends the kernel peer", async () => {
-  await withTable(async (table, ns) => {
-    const { host, helper, peer, conn, close } = hostConnection(table, ns)
-    try {
-      expect(send(peer)).toEqual({ kind: SocketCallResult.Sent, count: 1 })
-      await until(() => host.socketState(conn).nbytes > 0)
-      expect(host.read(conn, 16)).toEqual(enc.encode("z"))
-      helper.dispose()
-      expect(state(peer)).toBe(POLLIN | POLLOUT)
-      expect(peer.takeSoError()).toBe(0)
-      expect(drainedRead(peer)).toBe(0)
-    } finally {
-      close()
-    }
-  })
-})
-
-test("disposing a ring host's helper after the guest read every byte ends the peer when the read's credit was lost", async () => {
-  await withTable(async (table, ns) => {
-    const { host, helper, peer, conn, close } = hostConnection(table, ns, true)
-    try {
-      expect(send(peer)).toEqual({ kind: SocketCallResult.Sent, count: 1 })
-      await until(() => host.socketState(conn).nbytes > 0)
-      expect(host.read(conn, 16)).toEqual(enc.encode("z"))
-      // The guest exits before its owner handles the read's tcp-read: the shared count decides.
-      helper.dispose()
-      expect(state(peer)).toBe(POLLIN | POLLOUT)
-      expect(peer.takeSoError()).toBe(0)
-      expect(drainedRead(peer)).toBe(0)
-    } finally {
-      close()
-    }
-  })
-})
+test.each([false, true])(
+  "disposing after a full read ends the peer even if credit was lost (lost: %s)",
+  async (losesReads) => {
+    await withTable(async (table, ns) => {
+      const { host, helper, peer, conn, close } = hostConnection(table, ns, losesReads)
+      try {
+        expect(send(peer)).toEqual({ kind: SocketCallResult.Sent, count: 1 })
+        await until(() => host.socketState(conn).nbytes > 0)
+        expect(host.read(conn, 16)).toEqual(enc.encode("z"))
+        // The guest can exit before its owner handles tcp-read. Only the shared count survives.
+        helper.dispose()
+        expect(state(peer)).toBe(POLLIN | POLLOUT)
+        expect(peer.takeSoError()).toBe(0)
+        expect(drainedRead(peer)).toBe(0)
+      } finally {
+        close()
+      }
+    })
+  },
+)
