@@ -12,6 +12,7 @@ import {
   directoryProcesses,
   directoryGroups,
   directoryState,
+  directoryWake,
   findDirectoryJob,
   isCollectedProcess,
   releaseDirectoryStampUnit,
@@ -1242,7 +1243,7 @@ export class WorkerProcessBroker {
     root: WorkerProcessTransport,
     group: NonNullable<ReturnType<typeof findDirectoryJob>>,
   ): Promise<boolean> {
-    const wake = new Int32Array(root.directory, 4, 1)
+    const wake = directoryWake(root.directory)
     for (;;) {
       const expected = Atomics.load(wake, 0)
       this.pump()

@@ -1,4 +1,5 @@
 import type { MemberLease } from "../../group/state.js"
+import { directoryDomain } from "../../proc/directory.js"
 import { captureNativeReturn, type ProcessObservationSource } from "../../proc/observation.js"
 import { ObservationSourceKind, type ProcessHandle } from "../../proc/types.js"
 
@@ -256,7 +257,7 @@ export function nativeStopHandle(
 export function observationKey(transfer: ProcessObservationSource): string {
   if (transfer.kind === ObservationSourceKind.STANDALONE)
     return `standalone:${transfer.domain}:${transfer.pid}`
-  const domain = Atomics.load(new BigInt64Array(transfer.directory, 8, 1), 0)
+  const domain = directoryDomain(transfer.directory)
   return `directory:${domain}:${transfer.slot}:${transfer.pid}`
 }
 
