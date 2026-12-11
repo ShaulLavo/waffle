@@ -590,6 +590,7 @@ async function buildProcessFixtures(sysroot: string, commandCwdObject: string): 
       "-D_GNU_SOURCE",
       join(repo, "tests/fixtures/process-groups-guest.c"),
       processObject,
+      commandCwdObject,
       "-o",
       join(root, "process-groups.wasm"),
     ]),

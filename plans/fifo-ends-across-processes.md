@@ -64,19 +64,17 @@ target, against the native oracle.
 
 ## 4. Tests deferred from FIFO open
 
-These follow FIFO open itself but did not land with it. Each belongs to this plan.
+The paths, rendezvous, abandoned `CREATE`, holder pid and cross-root tests landed in
+`tests/fifo-open-paths.test.ts`, `tests/fifo-cross-root.test.ts` and the process-groups libc guest.
+Two remain:
 
-- `close(dirfd)` while an open is parked still delivers the opened descriptor.
-- A FIFO renamed while open, then a new FIFO made at the old path.
-- After a `CREATE` the opener abandoned, the next open makes a fresh pipe and maps it once.
-- With the held reader closed between two writers, a fresh `CREATE` gives a new reader only the
-  second writer's bytes.
-- The holder pid: `kill` gives `ESRCH`, `waitpid` gives `ECHILD`, and no process-group or session
-  call can name it.
-- Cross-root: a cross-root poll wakes; foreign writes read back after the creator root retires, then
-  a fresh pipe under the foreign root's own row; the owner-fault variant; an abandoned `CREATE` with
-  the charge and the holder row back to baseline.
-- The toybox `mkfifo` program row.
+- The owner-fault variant of the cross-root test: an owner fault while a foreign root still holds a
+  retired creator root's FIFO pipe collects the holder row at most once, refunds the charge once and
+  reports no `PipeRingFault`. `tests/process-owner-fault.test.ts` reaches the broker's root
+  registries only by reflection, so the test first needs typed seams there: a fixture filesystem that
+  serves kernel endpoints, and the root's registry.
+- A `mkfifo` utility row. No program package ships a `mkfifo` utility yet, and the `posix-modes`
+  `fifo` case covers `mkfifo(3)`. The row lands with the package that adds the utility.
 
 ## 5. Poll at end of file
 

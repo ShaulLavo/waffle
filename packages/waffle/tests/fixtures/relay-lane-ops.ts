@@ -59,8 +59,10 @@ export const RelayControl = {
   INTERRUPT: 0,
   /** Non-zero: the job is stopped, so a transfer parks until it clears. */
   STOP: 1,
+  /** How many operations the lane has answered, so a test whose thread is blocked can wait for one. */
+  ANSWERED: 2,
 } as const
-export const RELAY_CONTROL_BYTES = 8
+export const RELAY_CONTROL_BYTES = 12
 
 export interface RelaySlotRef {
   readonly fd: number
@@ -80,6 +82,8 @@ export interface RelayLaneRequest {
   readonly oflags?: number
   readonly rights?: bigint
   readonly fdflags?: number
+  /** The directory an `OPEN` looks `text` up under: `/` by default. */
+  readonly dirfd?: number
   /** An `IOCTL`'s request number. */
   readonly request?: number
   /** An `IOCTL`'s input bytes. */
@@ -156,6 +160,7 @@ export function relayLanePreview1(): WebAssembly.Module {
       name: "path_open",
       parameters: ["i32", "i32", "i32", "i32", "i32", "i64", "i64", "i32", "i32"],
     },
+    { name: "path_rename", parameters: ["i32", "i32", "i32", "i32", "i32", "i32"] },
   ])
 }
 
@@ -168,6 +173,8 @@ const FILESTAT_SIZE = 32
 const FDSTAT_OUT = 1664
 const OPEN_OUT = 1784
 const OPEN_PATH = 1792
+/** Where `renameLane` stages its new name, after the old one at `OPEN_PATH`. */
+const RENAME_TO = 1920
 /** The `/` preopen every relay test lane opens names under. */
 const ROOT_FD = 3
 const MKFIFO_MODE = 0o644
@@ -268,7 +275,26 @@ export function ioctlLane(
   return { result, output: span(IOCTL_ARG, outLength).slice() }
 }
 
-/** `path_open` of `path` under `/` on `lane`. */
+/** `path_rename` of `from` to `to`, both under `/`, on `lane`: the errno. */
+export function renameLane(lane: CallingLane, from: string, to: string): number {
+  const encoder = new TextEncoder()
+  const source = encoder.encode(from)
+  const target = encoder.encode(to)
+  const memory = new Uint8Array(lane.memory.buffer)
+  memory.set(source, OPEN_PATH)
+  memory.set(target, RENAME_TO)
+  return lane.call(
+    "path_rename",
+    ROOT_FD,
+    OPEN_PATH,
+    source.length,
+    ROOT_FD,
+    RENAME_TO,
+    target.length,
+  )
+}
+
+/** `path_open` of `path` under `dirfd`, `/` by default, on `lane`. */
 export function openLane(
   lane: CallingLane,
   path: string,
@@ -276,13 +302,14 @@ export function openLane(
     readonly oflags?: number
     readonly rights?: bigint
     readonly fdflags?: number
+    readonly dirfd?: number
   } = {},
 ): OpenResult {
   const encoded = new TextEncoder().encode(path)
   new Uint8Array(lane.memory.buffer).set(encoded, OPEN_PATH)
   const errno = lane.call(
     "path_open",
-    ROOT_FD,
+    options.dirfd ?? ROOT_FD,
     LOOKUP_SYMLINK_FOLLOW,
     OPEN_PATH,
     encoded.length,

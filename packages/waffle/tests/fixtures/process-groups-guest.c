@@ -1,19 +1,28 @@
 // Process groups and sessions through the patched libc (docs/processes.md, "Process groups").
-// Built by tooling/test-wasi-libc.ts with -D_GNU_SOURCE and waffle-process.o, and run by
+// Built by tooling/test-wasi-libc.ts with -D_GNU_SOURCE, waffle-process.o and the shared
+// command-cwd startup (for `mkfifo`), and run by
 // tests/process-groups-libc.test.ts as a host launch. Spawning has no libc wrapper yet, so
 // children come from runtime_proc.spawn directly.
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #define IMPORT(name) __attribute__((import_module("runtime_proc"), import_name(name)))
 IMPORT("spawn") extern int32_t process_spawn(const char *request, uint32_t length);
 IMPORT("job_of") extern int32_t process_job_of(int32_t pid);
 IMPORT("wait_job") extern int32_t process_wait_job(int32_t job, int32_t flags, uint32_t *status);
+
+// The pid every FIFO pipe's ends are held under in its root's pipe registry
+// (`KERNEL_FIFO_HOLDER_PID`, proc/identity.ts). No process has it.
+#define FIFO_HOLDER 0x7fffffff
+#define HOLDER_FIFO "/process-groups.fifo"
 
 static int failures;
 static volatile sig_atomic_t usr1_count;
@@ -85,6 +94,20 @@ int main(int argc, char **argv) {
   CHECK(kill(INT_MIN, 0) == -1 && errno == ESRCH);
   CHECK(killpg(-1, 0) == -1 && errno == EINVAL);
 
+  // With a FIFO end open, the root's registry holds the FIFO holder's row, yet no process call can
+  // name it: it is no process, no group and no session.
+  CHECK(mkfifo(HOLDER_FIFO, 0600) == 0);
+  int fifo = open(HOLDER_FIFO, O_RDWR | O_CLOEXEC);
+  CHECK(fifo >= 0);
+  CHECK(kill(FIFO_HOLDER, 0) == -1 && errno == ESRCH);
+  CHECK(kill(-FIFO_HOLDER, 0) == -1 && errno == ESRCH);
+  CHECK(killpg(FIFO_HOLDER, 0) == -1 && errno == ESRCH);
+  CHECK(getpgid(FIFO_HOLDER) == -1 && errno == ESRCH);
+  CHECK(getsid(FIFO_HOLDER) == -1 && errno == ESRCH);
+  CHECK(setpgid(FIFO_HOLDER, FIFO_HOLDER) == -1 && errno == ESRCH);
+  int holder_status = 0;
+  CHECK(waitpid(FIFO_HOLDER, &holder_status, WNOHANG) == -1 && errno == ECHILD);
+
   // Handled self-group signals dispatch before kill / killpg returns.
   struct sigaction action, old;
   memset(&action, 0, sizeof action);
@@ -104,6 +127,8 @@ int main(int argc, char **argv) {
   CHECK(setpgid(child, child) == 0);
   CHECK(getpgid(child) == child);
   CHECK(getsid(child) == self);
+  CHECK(setpgid(child, FIFO_HOLDER) == -1 && errno == EPERM);
+  CHECK(getpgid(child) == child);
   CHECK(kill(-child, SIGTERM) == 0);
   uint32_t code = 0;
   CHECK(wait_status(child, &code) == 1 && code == SIGTERM);
@@ -117,6 +142,9 @@ int main(int argc, char **argv) {
   code = 0;
   CHECK(wait_status(second, &code) == 1 && code == SIGTERM);
   CHECK(killpg(second, 0) == -1 && errno == ESRCH);
+
+  CHECK(close(fifo) == 0);
+  CHECK(unlink(HOLDER_FIFO) == 0);
 
   if (failures) printf("process-groups: %d failures\n", failures);
   else printf("process-groups: ok\n");
