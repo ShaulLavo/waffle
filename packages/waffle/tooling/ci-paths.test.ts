@@ -1918,6 +1918,98 @@ test("leaf filters stay isolated from unrelated packages", () => {
     expect(selected("checksums", `packages/waffle/${path}`), path).toBe(true)
 })
 
+test("every browser runner step keeps its scratch under the runner's temp directory", () => {
+  // BrowserRunnerLifecycle puts its profiles and bundles under STORAGE_SCRATCH_ROOT; a hosted
+  // runner cannot create the local default.
+  const commands = ["bun run test:browser", "bun run programs:browser"]
+  const steps = Object.values(jobs).flatMap((job) => {
+    const jobSteps = record(job).steps
+    return Array.isArray(jobSteps) ? jobSteps.map(record) : []
+  })
+  const runners = steps.filter((step) =>
+    commands.some((command) => String(step.run ?? "").includes(command)),
+  )
+  expect(runners.length).toBeGreaterThanOrEqual(3)
+  for (const step of runners)
+    expect(record(step.env).STORAGE_SCRATCH_ROOT, String(step.name)).toBe("${{ runner.temp }}")
+})
+
+test("family acceptance runs in Chromium once every base family is built", () => {
+  const families = ["coreutils", "findutils", "search", "sed"]
+  for (const group of families)
+    for (const path of [
+      "tools/family-browser.ts",
+      "tools/family-browser-app.ts",
+      "tools/family-browser-routes.ts",
+      "tools/family-browser-runner.ts",
+    ])
+      expect(selected(group, path), `${group} ${path}`).toBe(true)
+
+  const allFamilies = families
+    .map((group) => `needs.artifacts.outputs.${group} == 'true'`)
+    .join(" && ")
+  const resolved = "steps.family-playwright-cache.outcome == 'success'"
+  const packIndex = programsSteps.findIndex((step) => step.name === "Pack and qualify coreutils")
+  const keyIndex = programsSteps.findIndex((step) => step.id === "family-playwright-cache")
+  const restoreIndex = programsSteps.findIndex(
+    (step) =>
+      step.uses === "actions/cache/restore@v4" &&
+      record(step.with).path === "~/.cache/ms-playwright",
+  )
+  const installIndex = programsSteps.findIndex(
+    (step) => step.uses === "./.github/actions/playwright-browsers",
+  )
+  const runIndex = programsSteps.findIndex((step) => step.run === "bun run programs:browser")
+
+  // The restored browser cache lands after every package test in the job, the packed run included.
+  const packedIndex = programsSteps.findIndex(
+    (step) => step.name === "Run the family acceptance against the packed tarballs",
+  )
+  expect(keyIndex).toBeGreaterThan(packIndex)
+  expect(keyIndex).toBeGreaterThan(packedIndex)
+  expect(packIndex).toBeGreaterThan(0)
+  expect(programsSteps[keyIndex]?.if).toBe(allFamilies)
+  expect(restoreIndex).toBeGreaterThan(keyIndex)
+  // The browser jobs' cache key, so the Chromium download is shared.
+  for (const steps of [browserParallelSteps, browserWebkitSteps])
+    expect(programsSteps[keyIndex]?.run).toBe(
+      steps.find((step) => step.id === "playwright-cache")?.run,
+    )
+  expect(record(programsSteps[restoreIndex]?.with).key).toBe(
+    "${{ steps.family-playwright-cache.outputs.key }}",
+  )
+  expect(installIndex).toBeGreaterThan(restoreIndex)
+  expect(record(programsSteps[installIndex]?.with).browsers).toBe("chromium")
+  expect(runIndex).toBeGreaterThan(installIndex)
+  for (const index of [restoreIndex, installIndex, runIndex])
+    expect(programsSteps[index]?.if, String(programsSteps[index]?.name)).toBe(resolved)
+  // One job runs it; the browser jobs do not build the program families.
+  for (const steps of [coreSteps, browserParallelSteps, browserWebkitSteps])
+    expect(steps.some((step) => String(step.run ?? "").includes("programs:browser"))).toBe(false)
+})
+
+test("the packed family acceptance runs whenever its driver, base or a packed family changes", () => {
+  const families = ["coreutils", "findutils", "search", "sed"]
+  const step = programsSteps.find(
+    (entry) => entry.name === "Run the family acceptance against the packed tarballs",
+  )
+  expect(step?.if).toBe(
+    families.map((name) => `needs.artifacts.outputs.${name} == 'true'`).join(" && "),
+  )
+  expect(String(step?.run ?? "")).toContain("bun run programs:pack")
+  expect(String(step?.run ?? "")).toContain("bun run programs:packed")
+  // The driver's browser workload loads the release tooling on demand; CI runs only the default
+  // path, whose static graph starts at these entries.
+  const driver = ["tools/family-packed.ts", "packages/base/package.json"].concat(
+    importClosure(["tools/family-packed-app.ts", "tools/search-packed-programs.ts"]),
+  )
+  for (const name of families) {
+    for (const path of driver.filter((entry) => !entry.startsWith("packages/waffle/"))) {
+      expect(selected(name, path), `${name}: ${path}`).toBe(true)
+    }
+  }
+})
+
 test("grep, ripgrep, sed and findutils run real WASI and packed cwd checks in PR CI", () => {
   for (const path of [
     "packages/grep/src/index.ts",
@@ -3027,6 +3119,8 @@ function importClosure(entries: readonly string[]): string[] {
     const real = realpathSync(file)
     if (seen.has(real)) continue
     seen.add(real)
+    // Data files such as JSON fixtures are inputs, not modules with imports of their own.
+    if (!/\.[cm]?[jt]s$/.test(real)) continue
     const imports = transpiler
       .scanImports(readFileSync(real, "utf8"))
       .filter((entry) => entry.path.startsWith("."))
