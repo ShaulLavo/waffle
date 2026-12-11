@@ -9,6 +9,7 @@ import {
   SOCKET_RECEIVE_WINDOW,
 } from "../browser/net/endpoints.js"
 import { NetHelper } from "../browser/net/helper.js"
+import { SOCKET_DROP_SEQUENCE_BYTES } from "../browser/net/socket-drop-fence.js"
 import { BACKLOG_FULL, NetNamespace, TCP_REFUSED } from "../browser/net/namespace.js"
 import type { NetConnect } from "../browser/net/outbound.js"
 import { Kind } from "../browser/net/protocol.js"
@@ -408,7 +409,11 @@ test("I1: SharedFilesystem lastFdClosed wakes listener immediately while pin def
     const slotCells = new Int32Array(identity.slotTable)
     const pagePinSab = new SharedArrayBuffer(4096)
     const pagePinCells = new Int32Array(pagePinSab)
-    await sharedFs.host.registerPinTable(1, pagePinSab)
+    await sharedFs.host.registerPinTable(
+      1,
+      pagePinSab,
+      new SharedArrayBuffer(SOCKET_DROP_SEQUENCE_BYTES),
+    )
 
     try {
       const listener = mustEndpoint(table.createSocket(NetDomain.INET4, NetType.STREAM, 0))
