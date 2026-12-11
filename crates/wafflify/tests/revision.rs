@@ -10,7 +10,7 @@ use wafflify::interrupt::{InterruptOptions, Profile};
 use wafflify::{ProcessOptions, TransformOptions, process};
 
 /// The revision and the digest its output has. Bump both together.
-const PINNED: (u32, u64) = (3, 0xcde9_bad2_1060_ef04);
+const PINNED: (u32, u64) = (4, 0x0efb_022e_f0e1_05c6);
 
 fn modules() -> Vec<(Profile, TransformOptions, String)> {
     let fork = format!(
@@ -59,6 +59,7 @@ fn modules() -> Vec<(Profile, TransformOptions, String)> {
         (Profile::Ordinary, whole, String::from(plain)),
         (Profile::Supervised, whole, String::from(supervised)),
         (Profile::Ordinary, wide_limits(), wide_frame()),
+        (Profile::Ordinary, whole, branching_frame()),
     ]
 }
 

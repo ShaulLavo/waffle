@@ -1057,12 +1057,21 @@ fn a_throw_to_a_handler_keeps_the_writes_before_it() {
     };
     let resume = TransformOptions {
         split_copies_above: 0,
-        outline_above: 20_000,
-        ..TransformOptions::default()
+        ..normal
     };
-    for options in [normal, resume] {
+    // The protected body alone exceeds this limit. Cutting around it would add
+    // bytes without bringing another body under the optimizing cutoff.
+    let fallback = TransformOptions {
+        outline_above: 20_000,
+        ..resume
+    };
+    for options in [normal, resume, fallback] {
         let output = transform(&input, &options).expect("transform");
-        assert!(output.stats.outlined_functions + output.stats.normal_outlined_functions > 0);
+        assert_eq!(
+            output.stats.normal_outlined_functions > 0,
+            options != fallback
+        );
+        assert_eq!(output.stats.outlined_functions > 0, options == resume);
         assert_bodies_fit(&input, &output);
         let comparison = oracle::compare(&engines, &input, &output.bytes, &expected)
             .unwrap_or_else(|mismatch| panic!("{options:?}: {mismatch:?}"));
