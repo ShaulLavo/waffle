@@ -6,7 +6,7 @@ type ProcessSignalExit = import("../proc/abi").ProcessSignalExit
 type ProcessError = import("../proc/types").ProcessError
 
 import { isolatedProcess } from "./fixtures/isolated-process.js"
-import { ownedSupervisor, type ProcessRealm } from "./support/owned-supervisor.js"
+import { isolatedRealm, ownedSupervisor } from "./support/owned-supervisor.js"
 
 const isolated = await isolatedProcess()
 // Directory signal cells belong to the isolated graph, so its control module reads them.
@@ -21,24 +21,9 @@ const { claimOutcome, readOutcome } = isolated.load<typeof import("../proc/outco
 const { createSignalState, requestSignal, setSignalDisposition, SIGNAL_PENDING, takeSignal } =
   isolated.load<typeof import("../proc/signals")>("signals")
 const { checkedSignal, ProcessError } = isolated.load<typeof import("../proc/types")>("types")
-const { createWorkerProcessTransport, WorkerProcessClient, workerProcessState } =
+const { createWorkerProcessTransport, WorkerProcessClient } =
   isolated.load<typeof import("../proc/worker-client")>("worker-client")
-const { ProcessTable } = isolated.load<typeof import("../proc/table")>("table")
-const { ProcessIdentityAllocator } = isolated.load<typeof import("../proc/identity")>("identity")
-const { WorkerProcessBroker } =
-  isolated.load<typeof import("../proc/worker-broker")>("worker-broker")
-const { publishHostSpawn } =
-  isolated.load<typeof import("../proc/owner/host-spawn")>("owner/host-spawn")
-const realm: ProcessRealm = {
-  ProcessSupervisor,
-  ProcessTable,
-  ProcessIdentityAllocator,
-  WorkerProcessBroker,
-  WorkerProcessClient,
-  createWorkerProcessTransport,
-  workerProcessState,
-  publishHostSpawn,
-}
+const realm = isolatedRealm(isolated)
 const emptyModule = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]))
 const childRequest = { executable: "fixture", argv: [], env: {}, cwd: "/", job: 0, fds: [] }
 

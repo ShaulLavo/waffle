@@ -155,9 +155,16 @@ or write waits on its process directory's wake word under the same stop and sign
 local one, so a signal interrupts it with `EINTR` and a job stop parks it. A pipe created under the
 process's root notifies that word, so the wait sleeps until the pipe changes. A pipe from elsewhere
 notifies a word of its own, so the wait rechecks every 10 ms, as a local end of such a pipe does.
-Exec and spawn refuse a relayed end with `ENOTSUP`, since only the kernel reaches
-its ring. Pipes a guest creates inside its own realm, which no page serves, hand the kernel no ring:
-their ends release themselves on close as before.
+Exec and spawn carry a relayed end by its kernel slot, and fork copies it with the rest of the
+table. The kernel clones the slot into the child or exec successor and reserves a ring reference
+of the end for that process through the page's map of the pipe, which the new table holds as its
+own: the end stays open until every process that holds it has closed it, and the parent's close
+never unmaps the child's end. A fork child exits with its parent, so it uses the parent's reference
+and its close releases nothing; its exec successor reserves its own for the ends it keeps by slot.
+The child's lanes reach the end through the relay. A successor whose exec rolls back releases its
+references. The child's reads and writes each take an `ENDPOINT_IO` round trip, which a ring-mapped
+end does not. Pipes a guest creates inside its own realm, which no page serves, hand the kernel no
+ring: their ends release themselves on close as before.
 
 A FIFO's ends are pipe ends the kernel itself holds. The kernel opens them in `vfs/kernel/fifo.ts`:
 the first open of a FIFO with no ends asks the page for a new pipe, charged to the opener's root,
@@ -177,7 +184,7 @@ as on Linux, and a reader that stays open while writers come and go keeps readin
 bytes after that. The pipe stays charged to the root that made it: an end held in another root keeps
 the retired creator root's charge until it closes, as Linux keeps a pipe inode while any holder
 lives. Only the process that opened a FIFO end can use it for now: exec and spawn refuse a FIFO end
-with `ENOTSUP`, as they refuse any relayed end, so `cat < fifo` fails its exec. Every other open
+with `ENOTSUP`, so `cat < fifo` fails its exec. Every other open
 path, such as `O_EMPTY_PATH`, a `posix_spawn` file action or the page's own file calls, refuses a
 FIFO with `ENOTSUP`, and so does a runtime whose page serves no pipes.
 

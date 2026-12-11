@@ -41,7 +41,7 @@ import {
 } from "../proc/worker-client.js"
 import { createOwnerHarness } from "./owner-harness.js"
 import { publishHostSpawn } from "../proc/owner/host-spawn.js"
-import { settledOwner } from "./support/spawn.ts"
+import { threadedOwnedSupervisor } from "./support/owned-supervisor.js"
 
 const module = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]))
 const cleanups: (() => void)[] = []
@@ -649,37 +649,42 @@ test("host thread publication rechecks its captured image after descriptor reent
   expect(Array.from(f.supervisor.table.values())).toHaveLength(1)
 })
 
-test("the actual ABI validates JSON kinds and exec rejects an identity selection", () => {
-  const f = fixture()
-  const memory = new WebAssembly.Memory({ initial: 1 })
-  const abi = new ProcessABI({
-    memory,
-    processIdentity: f.parent.processIdentity,
-    pid: f.root.pid,
-    fs: new MemFS(),
-    descriptors: f.supervisor.get(f.root.pid)!.image.descriptors,
-    service: f.supervisor,
-    requestSpawn: settledOwner(f.supervisor).requestSpawn,
-    wake: new Int32Array(new SharedArrayBuffer(4)),
-    signals: workerProcessState(f.root).signals,
-  })
-  const invoke = (operation: "spawn" | "exec", value: unknown) => {
-    const bytes = new TextEncoder().encode(JSON.stringify(value))
-    new Uint8Array(memory.buffer).set(bytes)
-    return abi.imports[operation]!(0, bytes.length)
+test("the actual ABI validates JSON kinds and exec rejects an identity selection", async () => {
+  const registry = new ExecutableRegistry()
+  registry.register("fixture", { module, adapter: "fixture" })
+  // The guest's spawn blocks on a process owner on its own thread, as a Worker guest's does.
+  const f = await threadedOwnedSupervisor({ registry, launch: () => ({ terminate() {} }) })
+  try {
+    const memory = new WebAssembly.Memory({ initial: 1 })
+    const abi = new ProcessABI({
+      memory,
+      processIdentity: f.client.processIdentity,
+      pid: f.root,
+      fs: new MemFS(),
+      descriptors: f.descriptors,
+      service: f.client,
+      wake: f.client.wake,
+      signals: f.client.signals,
+    })
+    const invoke = (operation: "spawn" | "exec", value: unknown) => {
+      const bytes = new TextEncoder().encode(JSON.stringify(value))
+      new Uint8Array(memory.buffer).set(bytes)
+      return abi.imports[operation]!(0, bytes.length)
+    }
+    const admitted = async (pid: number) => {
+      expect(pid).toBeGreaterThan(0)
+      await f.owner.admitted(pid)
+      return f.supervisor.get(pid)!
+    }
+    for (const processKind of [null, 1, "other", {}, []])
+      expect(invoke("spawn", { ...request(), processKind })).toBe(-ProcessErrno.INVAL)
+    const thread = await admitted(invoke("spawn", request({ processKind: "thread" })))
+    expect(thread.processIdentity).toEqual({ pid: f.root, parentPid: 0 })
+    const ordinary = await admitted(invoke("spawn", request({ worker: {} })))
+    expect(ordinary.processIdentity).toEqual({ pid: ordinary.pid, parentPid: f.root })
+    const exec = { executable: "fixture", argv: [], env: {}, cwd: "/", fds: [] }
+    expect(invoke("exec", { ...exec, processKind: "process" })).toBe(-ProcessErrno.INVAL)
+  } finally {
+    f.dispose()
   }
-  for (const processKind of [null, 1, "other", {}, []])
-    expect(invoke("spawn", { ...request(), processKind })).toBe(-ProcessErrno.INVAL)
-  const thread = invoke("spawn", request({ processKind: "thread" }))
-  expect(f.supervisor.get(thread)!.processIdentity).toEqual({
-    pid: f.root.pid,
-    parentPid: 0,
-  })
-  const ordinary = invoke("spawn", request({ worker: {} }))
-  expect(f.supervisor.get(ordinary)!.processIdentity).toEqual({
-    pid: ordinary,
-    parentPid: f.root.pid,
-  })
-  const exec = { executable: "fixture", argv: [], env: {}, cwd: "/", fds: [] }
-  expect(invoke("exec", { ...exec, processKind: "process" })).toBe(-ProcessErrno.INVAL)
 })

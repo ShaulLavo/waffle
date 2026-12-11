@@ -56,8 +56,10 @@ import { resolveSpawnMembership } from "./groups.js"
 import { KernelLaneLost, type LaneKernel } from "./kernel-lane.js"
 import type { OwnerLaneView } from "./lane.js"
 import {
+  isKernelSlotResource,
   requestNeedsAttachment,
   type CommittedResource,
+  type KernelSlotResource,
   type WirePipe,
   type WireResource,
 } from "./attachment.js"
@@ -508,12 +510,30 @@ function stageKernelContext(
     preopens: prepared.stagePreopens,
     ...(sourceFds !== undefined ? { sourceFds } : {}),
     ...(heldFds !== undefined ? { heldFds } : {}),
+    ...legacyEndpointFds(prepared, sourceFds),
     ...(guestFds !== undefined ? { guestFds } : {}),
     ...(image.root.machineId !== undefined ? { hasMachineId: true } : {}),
     includeCwd,
     ...(expectedGrants.length > 0 ? { expectedGrants } : {}),
     image: requestedImage(prepared.request.executable, prepared.request.argv),
   })
+}
+
+/**
+ * The fds a legacy stage keeps by slot: the kernel slots its request names, and each slot a `dup2`
+ * file action copies, which may land on one of them. Its pipe ends travel by ring transfer, and an
+ * exact stage keeps by slot just the fds it clones (`sourceFds`).
+ */
+function legacyEndpointFds(
+  prepared: PreparedSpawn,
+  sourceFds: readonly number[] | undefined,
+): { readonly endpointFds?: readonly number[] } {
+  if (sourceFds !== undefined) return {}
+  const kept = new Set(prepared.kernelFds)
+  for (const action of prepared.stageActions ?? []) {
+    if (action.kind === StageActionKind.DUP2) kept.add(action.oldFd)
+  }
+  return kept.size === 0 ? {} : { endpointFds: Array.from(kept) }
 }
 
 function cloneKernelFds(
@@ -796,7 +816,7 @@ function retainResource(
   into: Retained,
   request: OwnerSpawnRequest,
 ): void {
-  if (resource.kind === ResourceKind.VFS || resource.kind === NodeKinds.SOCKET) {
+  if (isKernelSlotResource(resource)) {
     // SPAWN_FDS carries int32 fds: a larger number would wrap into some other descriptor.
     if (resource.kernelFd > MAX_WIRE_FD)
       throw fail(ProcessErrno.BADF, "filesystem descriptor is out of range")
@@ -806,11 +826,7 @@ function retainResource(
     into.kernelFds.push(resource.kernelFd)
     into.kernelIncarnations.push(inc)
     into.kernelResources.push(index)
-    into.resources.push(
-      resource.kind === NodeKinds.SOCKET
-        ? { kind: NodeKinds.SOCKET, kernelFd: resource.kernelFd }
-        : { kind: ResourceKind.VFS, resource: resource.resource, kernelFd: resource.kernelFd },
-    )
+    into.resources.push(committedKernelSlot(resource))
     return
   }
   if (resource.kind === NodeKinds.PIPE) {
@@ -834,6 +850,17 @@ function retainResource(
     return
   }
   into.resources.push(resource)
+}
+
+/**
+ * A kernel slot resource as the owner commits it: the parent's fd, which the clone's replaces. A
+ * held endpoint's own reference is the kernel's to take as it clones the slot.
+ */
+function committedKernelSlot(resource: KernelSlotResource<WireResource>): CommittedResource {
+  if (resource.kind === ResourceKind.VFS) {
+    return { kind: ResourceKind.VFS, resource: resource.resource, kernelFd: resource.kernelFd }
+  }
+  return { kind: resource.kind, kernelFd: resource.kernelFd }
 }
 
 /** The child's description of an inherited synthetic `/etc` file, with the root's text for it. */
@@ -1088,7 +1115,7 @@ function seedStagedBindingTable(
   for (let index = 0; index < prepared.bindings.length; index++) {
     const binding = prepared.bindings[index]!
     const resource = originalResources[binding.reference]
-    if (resource?.kind === ResourceKind.VFS || resource?.kind === NodeKinds.SOCKET) {
+    if (isKernelSlotResource(resource)) {
       const prev = kernelVfsRights.get(resource.kernelFd)
       const rights: InheritedWasiRights = prev
         ? {
@@ -1126,7 +1153,8 @@ function finalizeBindingEntry(
     !live ||
     (live.resource !== NodeKinds.FILE &&
       live.resource !== NodeKinds.DIRECTORY &&
-      live.resource !== NodeKinds.SOCKET)
+      live.resource !== NodeKinds.SOCKET &&
+      live.resource !== ResourceKind.ENDPOINT)
   )
     return undefined
   const mask = kernelRightsToWasiMask(live.rights, live.resource)
@@ -1278,11 +1306,8 @@ export function materializeStagedBindings(
   if (cloned) {
     for (let index = 0; index < prepared.kernelResources.length; index++) {
       const at = prepared.kernelResources[index]!
-      const file = prepared.resources[at] as Extract<
-        CommittedResource,
-        { kind: typeof ResourceKind.VFS | typeof ResourceKind.SOCKET }
-      >
-      resources[at] = { ...file, kernelFd: cloned[index]! }
+      const slot = prepared.resources[at] as KernelSlotResource<CommittedResource>
+      resources[at] = { ...slot, kernelFd: cloned[index]! }
     }
   }
   return { bindings: prepared.bindings, resources }

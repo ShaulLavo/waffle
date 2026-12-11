@@ -12,9 +12,6 @@ class FakeDescription implements HeldDescription {
   bound = 1
   pinned = false
   constructor(readonly id: bigint) {}
-  boundIn(): number {
-    return this.bound
-  }
   whenUnpinned(): Promise<void> {
     return Promise.resolve()
   }
@@ -26,14 +23,15 @@ function recordingHooks() {
   const hooks: EndpointHoldHooks = {
     holdsEndpoints: () => true,
     retire: (retirement) => retired.push(retirement),
-    ended: (descriptionId) => ended.push(descriptionId),
+    ended: (holdId) => ended.push(holdId),
+    inherit: () => Promise.reject(new Error("not inherited here")),
   }
   return { hooks, retired, ended }
 }
 
 function holding(id: bigint) {
   const hooks = recordingHooks()
-  const holds = new EndpointHolds<FakeDescription>({}, hooks.hooks)
+  const holds = new EndpointHolds<FakeDescription>((held) => held.bound, hooks.hooks)
   const description = new FakeDescription(id)
   const ring = { pipeId: "pipe", pid: 7, slot: 1, incarnation: 1, directoryWake: true }
   holds.hold(description, {
@@ -41,6 +39,7 @@ function holding(id: bigint) {
     ring,
     installer: 1,
     direction: PipeDirection.READ,
+    holdId: id,
   })
   return { holds, hooks, description }
 }
@@ -48,9 +47,9 @@ function holding(id: bigint) {
 /** A terminal endpoint `endpointId` a lane of fs context `installer` installed and holds. */
 function holdingTerminal(id: bigint, endpointId: number, installer: number) {
   const hooks = recordingHooks()
-  const holds = new EndpointHolds<FakeDescription>({}, hooks.hooks)
+  const holds = new EndpointHolds<FakeDescription>((held) => held.bound, hooks.hooks)
   const description = new FakeDescription(id)
-  holds.hold(description, { kind: HeldEndpointKind.TERMINAL, endpointId, installer })
+  holds.hold(description, { kind: HeldEndpointKind.TERMINAL, endpointId, installer, holdId: id })
   return { holds, hooks, description }
 }
 
@@ -71,14 +70,14 @@ describe("pipe ring holds", () => {
   test("a lane that does not hold the ring leaves the release to the kernel", () => {
     const { holds, hooks, description } = holding(2n)
     expect(holds.releasing(false, () => close(holds, description))).toBeUndefined()
-    expect(hooks.retired.map((r) => r.descriptionId)).toEqual([2n])
+    expect(hooks.retired.map((r) => r.holdId)).toEqual([2n])
   })
 
   test("a pinned end is released by the kernel once unpinned", () => {
     const { holds, hooks, description } = holding(3n)
     description.pinned = true
     expect(holds.releasing(true, () => close(holds, description))).toBeUndefined()
-    expect(hooks.retired.map((r) => r.descriptionId)).toEqual([3n])
+    expect(hooks.retired.map((r) => r.holdId)).toEqual([3n])
   })
 
   test("a release decided by a request that then fails is released by the kernel", () => {
@@ -89,7 +88,7 @@ describe("pipe ring holds", () => {
       throw failure
     }
     expect(() => holds.releasing(true, closeThenFail)).toThrow(failure)
-    expect(hooks.retired.map((r) => r.descriptionId)).toEqual([4n])
+    expect(hooks.retired.map((r) => r.holdId)).toEqual([4n])
     const retired = hooks.retired[0]
     expect(retired?.kind === HeldEndpointKind.PIPE_RING && retired.ring.pipeId).toBe("pipe")
   })
@@ -99,7 +98,7 @@ describe("pipe ring holds", () => {
     const release = holds.releasing(true, () => close(holds, description))
     expect(release).toBeDefined()
     release!.reclaim()
-    expect(hooks.retired.map((r) => r.descriptionId)).toEqual([5n])
+    expect(hooks.retired.map((r) => r.holdId)).toEqual([5n])
   })
 
   test("a reclaim after the process exited leaves the ring to its revocation", () => {
@@ -149,13 +148,13 @@ describe("terminal endpoint holds", () => {
     expect(hooks.ended).toEqual([14n])
     expect(holds.holds(description)).toBe(false)
     // A pipe end's ring has no such owner: the kernel releases it.
-    expect(pipe.hooks.retired.map((r) => r.descriptionId)).toEqual([15n])
+    expect(pipe.hooks.retired.map((r) => r.holdId)).toEqual([15n])
   })
 
   test("a release the lane never collected is reclaimed once, by the kernel", () => {
     const { holds, hooks, description } = holdingTerminal(16n, 44, 1004)
     const release = holds.releasing(true, () => close(holds, description))
     release!.reclaim()
-    expect(hooks.retired.map((r) => r.descriptionId)).toEqual([16n])
+    expect(hooks.retired.map((r) => r.holdId)).toEqual([16n])
   })
 })
