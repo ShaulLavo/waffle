@@ -1803,7 +1803,7 @@ jobs:
             ~/.rustup/update-hashes
             ~/.cargo/registry
             ~/.cargo/git
-          key: ${{ runner.os }}-${{ runner.arch }}-shared-rust-1.98.1-p1-true-thr-false-v1-${{ hashFiles('Cargo.lock', 'packages/sed/Cargo.lock', 'packages/coreutils/crates/checksums/Cargo.lock', 'packages/coreutils/crates/utilities/Cargo.lock', 'packages/ripgrep/build-recipe.json', 'rust-toolchain.toml') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-shared-rust-1.98.1-p1-true-thr-false-v1-${{ hashFiles('Cargo.lock', 'crates/Cargo.lock', 'packages/sed/Cargo.lock', 'packages/coreutils/crates/checksums/Cargo.lock', 'packages/coreutils/crates/utilities/Cargo.lock', 'packages/ripgrep/build-recipe.json', 'rust-toolchain.toml') }}
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-shared-rust-1.98.1-p1-true-thr-false-v1-
             ${{ runner.os }}-${{ runner.arch }}-shared-rust-1.98.1-p1-true-thr-true-v1-
@@ -1829,7 +1829,9 @@ jobs:
         if: needs.artifacts.outputs.programs == 'true'
       - name: Fetch locked Cargo sources for release-gate program checks
         if: needs.artifacts.outputs.programs == 'true'
+        # Archives vendor the wafflify crates' whole lock, which the CLI build alone does not fetch.
         run: |
+          cargo fetch --locked --manifest-path crates/Cargo.toml
           cargo fetch --locked --manifest-path packages/sed/Cargo.toml
           node packages/ripgrep/scripts/build-rg.ts --prepare-only
           cargo fetch --locked --manifest-path packages/ripgrep/.sources/ripgrep/Cargo.toml

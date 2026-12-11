@@ -143,13 +143,14 @@ jobs:
             .build/sed
             .build/ripgrep
             packages/ripgrep/.sources
-          key: ${{ runner.os }}-${{ runner.arch }}-program-release-${{ hashFiles('bun.lock', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'tools/program-*.ts', 'tools/tar-gz.ts', 'tools/ci-release-download.ts', 'tools/wasi-libc-install.ts', 'tools/program-locales/**', 'packages/**/*.rs', 'packages/**/Cargo.toml', 'packages/**/Cargo.lock', 'packages/*/scripts/**', 'packages/*/patches/**') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-program-release-${{ hashFiles('bun.lock', 'Cargo.toml', 'Cargo.lock', 'crates/Cargo.lock', 'rust-toolchain.toml', 'tools/program-*.ts', 'tools/tar-gz.ts', 'tools/ci-release-download.ts', 'tools/wasi-libc-install.ts', 'tools/program-locales/**', 'packages/**/*.rs', 'packages/**/Cargo.toml', 'packages/**/Cargo.lock', 'packages/*/scripts/**', 'packages/*/patches/**') }}
       - uses: ./.github/actions/program-source-archive-fixtures
         with:
           cache-scope: release-python-${{ contains(env.FAMILIES, 'python') }}
       - name: Fetch locked Cargo sources for offline notices
         run: |
           cargo fetch --locked
+          cargo fetch --locked --manifest-path crates/Cargo.toml
           cargo fetch --locked --manifest-path packages/sed/Cargo.toml
           node packages/coreutils/scripts/prepare-checksum-source.ts
           cargo fetch --locked --manifest-path packages/coreutils/crates/checksums/Cargo.toml
