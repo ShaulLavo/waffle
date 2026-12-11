@@ -28,9 +28,9 @@ import {
   type WorkerProcessMessage,
 } from "../proc/worker-client.js"
 import { readOutcome } from "../proc/outcome.js"
-import { ParkLaneWord, PermitState } from "../core/control/park-lane.js"
+import { captureProcRow } from "../proc/directory/procfs-rows.js"
 import { failFirstWorkerImport } from "./first-worker-import.js"
-import { inProcessOwner, spawnableFilesystem } from "./owner-page-helpers.js"
+import { ownerWorker, spawnableFilesystem } from "./owner-page-helpers.js"
 import { onAbandonedTest, swapGlobalWorker, useGlobalWorkerRestore } from "./helpers/test-worker.js"
 import { SignalClaim } from "../proc/signals.js"
 import { publishHostSpawn } from "../proc/owner/host-spawn.js"
@@ -117,8 +117,8 @@ async function fixture(
     identities,
     table,
     registry,
-    // The owner stays out of the swapped Worker constructor.
-    processOwnerWorker: inProcessOwner().source,
+    // The guest bootstrap runs here. Its synchronous reports need an independent owner.
+    processOwnerWorker: ownerWorker(),
     filesystem: spawnableFilesystem({
       connect(identity) {
         if (failure?.at === "connect") throw failure.error
@@ -238,23 +238,8 @@ async function fixture(
   }
 }
 
-/**
- * This harness runs the Worker bootstrap on the owner's thread, where parking on the start
- * permit would block the turn that grants it: wait for the owner's decision first.
- */
-async function ownerDecided(request: RuntimeWorkerRequest): Promise<void> {
-  if (!request.parkLane || !request.processOwner) return
-  const permit = new Int32Array(request.parkLane, ParkLaneWord.PERMIT * 4, 1)
-  const deadline = performance.now() + 10_000
-  while (Atomics.load(permit, 0) === PermitState.PENDING) {
-    if (performance.now() > deadline) throw new Error("the owner never decided the start permit")
-    await Bun.sleep(1)
-  }
-}
-
 async function runWorker(request: RuntimeWorkerRequest, executor: Partial<WorkerExecutor> = {}) {
   const messages: RuntimeWorkerMessage[] = []
-  await ownerDecided(request)
   await bootstrap(
     request,
     {
@@ -392,6 +377,8 @@ test("a runnable guest still advertises readiness and completes with its ordinar
   try {
     const messages = await runWorker(f.worker.request, {
       instantiated() {
+        const row = captureProcRow(f.worker.request.runtimeProcess!.directory, f.pid)
+        expect(row?.memoryPages).toBe(1)
         ready++
       },
       run() {
