@@ -1,5 +1,3 @@
-import type { KernelSystemInfo } from "../../core/filesystem.js"
-import { decodePathBytes } from "../../core/path-bytes.js"
 import {
   atomicsAdd,
   atomicsCompareExchange,
@@ -1056,11 +1054,6 @@ export class VfsGuestClient {
 
   fchdirSync(fd: number): void {
     this.unwrapSimple(this.runSimpleSync(VfsOpcode.FCHDIR, 0, BigInt(fd), 0n, 0n, EMPTY))
-  }
-
-  systemInfoSync(): KernelSystemInfo {
-    const reply = this.unwrapSimple(this.runSimpleSync(VfsOpcode.SYSTEM_INFO, 0, 0n, 0n, 0n, EMPTY))
-    return { cpus: Number(reply.res), release: decodePathBytes(reply.payload) }
   }
 
   getcwdSync(): Uint8Array {

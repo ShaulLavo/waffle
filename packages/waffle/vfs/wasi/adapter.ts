@@ -249,7 +249,9 @@ export class VfsWasiFileSystem implements FileSystem {
 
   systemInfo(): KernelSystemInfo | number {
     try {
-      return this.client.systemInfoSync()
+      const reply = this.client.invokeSync(VfsOpcode.SYSTEM_INFO, 0, 0n, 0n, 0n)
+      if (reply.errno !== 0) return posixToWasiErrno(reply.errno)
+      return { cpus: Number(reply.res), release: decodePathBytes(reply.payload) }
     } catch (err) {
       return mapErrno(err)
     }
