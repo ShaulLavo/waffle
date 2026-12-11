@@ -26,7 +26,7 @@ import { FDFLAG_APPEND, FDFLAG_NONBLOCK } from "../../core/fd-flags.js"
 import { validateMachineId } from "../../core/synthetic-files.js"
 import { decodePathBytes, encodePathBytes } from "../../core/path-bytes.js"
 import { Errno, VfsErrnoError } from "../errno.js"
-import { EACCES, EBADF, EROFS } from "../../core/control/errno.js"
+import { EACCES, EBADF, EINVAL, EROFS } from "../../core/control/errno.js"
 import { STATUS_FLAG_APPEND, STATUS_FLAG_NONBLOCK } from "../kernel/slot-table.js"
 import { decodePathStat, encodeTwoPaths } from "../transport/codec.js"
 import type { VfsGuestClient } from "../transport/guest-client.js"
@@ -69,6 +69,7 @@ import {
   mapErrno,
   preopenPath,
   splitParentAndLeaf,
+  wasiErrors,
   type OpenedFd,
   type RelativeOpenOptions,
 } from "./adapter-helpers.js"
@@ -346,24 +347,33 @@ export class VfsWasiFileSystem implements FileSystem {
   }
 
   /**
-   * Open the absolute `path` (following a final link) as the caller's own descriptor, in the same
-   * band `retain` opens a resolved node in, without blocking: a page's main thread cannot wait.
+   * Open `path` (following a final link; a relative path resolves against the process's working
+   * directory) as the caller's own descriptor, in the same band `retain` opens a resolved node in,
+   * without blocking: a page's main thread cannot wait. The handle records the node's real kind.
    * One request at a time per lane, as every async call here; close it with `releaseAsync`.
    */
   async openAsync(
     path: string,
     options: { readonly access: GuestOpenOptions["access"]; readonly directory?: boolean },
   ): Promise<FileHandle> {
-    if (!canonical(path)) throw new FilesystemError(28, "Noncanonical pathname")
+    if (!canonical(path)) throw new FilesystemError(EINVAL, "Noncanonical pathname")
     const directory = options.directory === true
-    let fd: number
+    const fd = await wasiErrors(
+      this.client.open(encodePathBytes(path), { access: options.access, directory }),
+    )
+    const kind = directory ? NodeKinds.DIRECTORY : await this.openedKind(fd)
+    return this.registerOpen(this.adoptFd(fd), kind)
+  }
+
+  /** The kind of node the just-opened `fd` names. If that cannot be read, `fd` is closed. */
+  private async openedKind(fd: number): Promise<FileStat["kind"]> {
     try {
-      fd = await this.client.open(encodePathBytes(path), { access: options.access, directory })
+      return pathStatToFileStat(await wasiErrors(this.client.fstat(fd))).kind
     } catch (err) {
-      if (err instanceof VfsErrnoError) throw new FilesystemError(posixToWasiErrno(err.errno))
+      // The stat's failure is the one to report; the descriptor is closed either way it can be.
+      await this.client.closeFd(fd).catch(() => undefined)
       throw err
     }
-    return this.registerOpen(this.adoptFd(fd), directory ? NodeKinds.DIRECTORY : NodeKinds.FILE)
   }
 
   /**
@@ -443,9 +453,14 @@ export class VfsWasiFileSystem implements FileSystem {
   }
 
   close(): void {
-    for (const handle of this.preopens.values()) this.release(handle)
-    this.preopens.clear()
-    this.client.close()
+    // One request closes every cached directory, so a failure strands none of the others' records,
+    // and the client closes whether or not it succeeds.
+    try {
+      this.releaseMany(Array.from(this.preopens.values()))
+    } finally {
+      this.preopens.clear()
+      this.client.close()
+    }
   }
 
   /** `intent` is the access the new open description asked for; the kernel OFD always grants it. */

@@ -290,8 +290,11 @@ export class TestVfs extends VfsWasiFileSystem {
     this.disposed = true
     cleanupRegistry.unregister(this)
     this.nodeCache.clear()
-    super.close()
-    sharedWorker?.postMessage({ type: "dispose-instance", instanceId: this.instanceId })
+    try {
+      super.close()
+    } finally {
+      sharedWorker?.postMessage({ type: "dispose-instance", instanceId: this.instanceId })
+    }
   }
 }
 

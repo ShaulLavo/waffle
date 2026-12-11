@@ -25,7 +25,7 @@ import { ExecutionUnwind } from "../../core/unwind.js"
 import { EBADF } from "../../core/control/errno.js"
 import type { SlotDescription } from "../kernel/ofd.js"
 import type { VfsGuestClient } from "../transport/guest-client.js"
-import { VfsErrnoError } from "../errno.js"
+import { Errno, VfsErrnoError } from "../errno.js"
 import type { SerializedGuestWatchBatch, SerializedGuestWatchEntry } from "../transport/codec.js"
 import {
   LaneState,
@@ -47,12 +47,26 @@ import { WatchBatchKind, WatchDrainKind } from "../../core/watch-batch-kind.js"
 export { wasiErrnoFromError as mapErrno }
 
 /**
- * An error a best-effort close may drop: the kernel refused the close (the slot is already gone or
- * replaced) or the lane's owner is gone. Anything else, such as a page main thread refusing the
- * blocking wait, means the descriptor is still open and must surface.
+ * An error a best-effort close may drop: the kernel refused the close because the slot is already
+ * gone or replaced (`EBADF`), or the lane's owner is gone. The client's own errors (a busy lane, an
+ * interrupted attach, a transport mismatch) and anything else, such as a page main thread refusing
+ * the blocking wait, mean the close never ran and the descriptor is still open.
  */
 export function isLaneCloseError(error: unknown): boolean {
-  return error instanceof VfsErrnoError || error instanceof VfsOwnerLostError
+  return (
+    (error instanceof VfsErrnoError && error.errno === Errno.EBADF) ||
+    error instanceof VfsOwnerLostError
+  )
+}
+
+/** `operation`'s result, with a kernel errno it fails with as the matching WASI filesystem error. */
+export async function wasiErrors<T>(operation: Promise<T>): Promise<T> {
+  try {
+    return await operation
+  } catch (err) {
+    if (err instanceof VfsErrnoError) throw new FilesystemError(posixToWasiErrno(err.errno))
+    throw err
+  }
 }
 
 /**

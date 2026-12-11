@@ -381,7 +381,8 @@ class Session implements FamilyAcceptanceSession {
         : ({ kind: "file", handle, append: false } as const)
       return this.descriptors.open(resource, rights, 0n, () => this.releaseLater(handle))
     } catch (error) {
-      await this.onLane(() => files.releaseAsync(handle))
+      // Report the open's failure; a failed close of the handle shows up at `dispose`.
+      this.releaseLater(handle)
       throw error
     }
   }
@@ -418,6 +419,7 @@ class Session implements FamilyAcceptanceSession {
       await this.lane
       this.files.dispose()
     }
+    // Reached only when the children were killed: a failed kill is the error to report then.
     if (this.releaseFailures.length > 0) {
       throw new AggregateError(this.releaseFailures, "A redirected file failed to close")
     }
