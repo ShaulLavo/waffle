@@ -68,9 +68,17 @@ export interface WafflifyProcessOperation {
 const executableVariable = "WAFFLIFY_EXECUTABLE"
 const crates = fileURLToPath(new URL("../crates/", import.meta.url))
 let built: string | undefined
+/** A hang cap for the release build; a cold build takes minutes. */
+const buildHangCap = 30 * 60_000
 
-/** The native CLI: `WAFFLIFY_EXECUTABLE`, or a release build of `wafflify-cli`, built once per
- * process (Cargo makes a rebuild with no changes a no-op). */
+/**
+ * The native CLI: `WAFFLIFY_EXECUTABLE`, or a release build of `wafflify-cli`, built once per
+ * process (Cargo makes a rebuild with no changes a no-op).
+ *
+ * Test files that stage programs call this at module load, so no test's timeout covers a cold
+ * build. Bun runs `node:test` hooks with its five-second default whatever timeout they are given,
+ * so a `before` hook cannot hold the build; the build's own hang cap bounds it instead.
+ */
 export function wafflifyExecutable(): string {
   const configured = process.env[executableVariable]
   if (configured) return configured
@@ -78,6 +86,7 @@ export function wafflifyExecutable(): string {
   execFileSync("cargo", ["build", "--release", "--locked", "--quiet", "-p", "wafflify-cli"], {
     cwd: crates,
     stdio: ["ignore", "inherit", "inherit"],
+    timeout: buildHangCap,
   })
   built = resolve(crates, "target/release/wafflify")
   return built
