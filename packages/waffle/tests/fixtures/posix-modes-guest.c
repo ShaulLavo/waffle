@@ -1,7 +1,7 @@
 // POSIX file modes, umask, identity and temporary files through the shared libc.
 // `posix-modes CASE DIR` works in the existing directory DIR and prints one line
 // per check. The chmod, umask, mkstemp, identity, access, cwd, fifo, fifo-open, fifo-peers,
-// create-slash and open-slash cases print the same lines natively on Linux
+// readdir-types, create-slash and open-slash cases print the same lines natively on Linux
 // under umask 022; stat-blocks, principal and spawn-umask are Waffle-only.
 // mkstemp-once makes one temporary file, for hosts that script random_get.
 // Built with POSIX_MODES_PLAIN, the program links no Waffle profile and runs the
@@ -17,7 +17,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
 #if defined(__wasi__) && !defined(POSIX_MODES_PLAIN)
 #include <wasi/libc-find-relpath.h>
@@ -1111,6 +1113,43 @@ static unsigned device_minor(dev_t d) {
 
 // Each character device's number, as Linux's devices.txt assigns it. GNU cmp and diff treat two
 // character devices with equal st_rdev as one file, so every device needs its own number.
+#ifndef POSIX_MODES_PLAIN
+static const char *entry_type_name(int type) {
+  switch (type) {
+  case DT_REG:
+    return "reg";
+  case DT_FIFO:
+    return "fifo";
+  case DT_SOCK:
+    return "sock";
+  case DT_UNKNOWN:
+    return "unknown";
+  default:
+    return "other";
+  }
+}
+
+// How readdir and lstat name a regular file, a FIFO and a bound Unix socket side by side.
+static void readdir_types_case(const char *dir) {
+  int file = open(at(0, dir, "file"), O_CREAT | O_WRONLY, 0644);
+  if (file < 0) fail("create file");
+  close(file);
+  if (mkfifo(at(0, dir, "fifo"), 0644) != 0) fail("mkfifo");
+  struct sockaddr_un address = {.sun_family = AF_UNIX};
+  snprintf(address.sun_path, sizeof address.sun_path, "%s/sock", dir);
+  int sock = socket(AF_UNIX, SOCK_STREAM, 0);
+  if (sock < 0) fail("socket");
+  if (bind(sock, (struct sockaddr *)&address, sizeof address) != 0) fail("bind");
+  printf("readdir-types file=%s fifo=%s sock=%s\n", entry_type_name(entry_type(dir, "file")),
+         entry_type_name(entry_type(dir, "fifo")), entry_type_name(entry_type(dir, "sock")));
+  struct stat fifo_st, sock_st;
+  if (lstat(at(0, dir, "fifo"), &fifo_st) != 0) fail("lstat fifo");
+  if (lstat(address.sun_path, &sock_st) != 0) fail("lstat sock");
+  printf("readdir-types-lstat fifo=%d sock=%d\n", S_ISFIFO(fifo_st.st_mode), S_ISSOCK(sock_st.st_mode));
+  close(sock);
+}
+#endif
+
 static void device_numbers_case(void) {
   static const char *const names[] = {"null", "zero", "full", "random", "urandom", "tty", "ptmx"};
   for (size_t i = 0; i < sizeof names / sizeof *names; i++) {
@@ -1150,6 +1189,7 @@ int main(int argc, char **argv) {
 #ifndef POSIX_MODES_PLAIN
   else if (strcmp(mode, "cwd") == 0) cwd_case(dir);
   else if (strcmp(mode, "fifo-peers") == 0) fifo_peers_case(dir);
+  else if (strcmp(mode, "readdir-types") == 0) readdir_types_case(dir);
 #endif
   else if (strcmp(mode, "report-umask") == 0 && argc == 4) report_umask(dir, argv[3]);
 #if defined(__wasi__) && !defined(POSIX_MODES_PLAIN)

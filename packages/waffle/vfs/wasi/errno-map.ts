@@ -6,7 +6,14 @@ import {
   type TtyDeviceIdentity,
 } from "../../core/filesystem.js"
 import { encodePathBytes } from "../../core/path-bytes.js"
-import { FT_CHAR, FT_DIR, FT_FILE, FT_SOCKET, FT_SYMLINK } from "../../core/wasi/preview1-flags.js"
+import {
+  FT_CHAR,
+  FT_DIR,
+  FT_FILE,
+  FT_SOCKET,
+  FT_SYMLINK,
+  FT_UNKNOWN,
+} from "../../core/wasi/preview1-flags.js"
 import {
   E2BIG,
   EACCES,
@@ -185,14 +192,16 @@ export function pathStatToFileStat(stat: PathStat): FileStat & { readonly dev: n
   }
 }
 
-/** A dirent's filetype byte. Preview 1 has no FIFO filetype: a FIFO's dirent carries
- * `SOCKET_STREAM` (6), which wasi-libc defines as `DT_FIFO`. Every devfs device is a character
- * device, as on Linux. */
+/** A dirent's filetype byte. Preview 1 has no FIFO filetype, so a FIFO's dirent is `UNKNOWN`, as
+ * its filestat is: wasi-libc's readdir then stats the entry and reports `DT_FIFO` from the
+ * extended filestat. A socket's is `SOCKET_STREAM`, which libc reports as `DT_SOCK`. Every devfs
+ * device is a character device, as on Linux. */
 function wasiFileTypeByte(kind: NodeKind): number {
   if (kind === NodeKinds.DEVICE) return FT_CHAR
   if (kind === NodeKinds.DIRECTORY) return FT_DIR
   if (kind === NodeKinds.SYMLINK) return FT_SYMLINK
-  if (kind === NodeKinds.SOCKET || kind === NodeKinds.FIFO) return FT_SOCKET
+  if (kind === NodeKinds.SOCKET) return FT_SOCKET
+  if (kind === NodeKinds.FIFO) return FT_UNKNOWN
   return FT_FILE
 }
 

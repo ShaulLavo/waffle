@@ -475,6 +475,7 @@ async function buildFixtures(): Promise<void> {
         "-Wl,--max-memory=268435456",
         posixModes,
         commandCwdObject,
+        join(sysroot, "lib/wasm32-wasip1/waffle-sockets.o"),
         "-o",
         join(root, "posix-modes.wasm"),
       ]),

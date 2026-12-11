@@ -85,6 +85,10 @@ export const portablePosixModeCases = {
     "chdir-missing -1 ENOENT",
     "getcwd-tiny 1 ERANGE",
   ],
+  "readdir-types": [
+    "readdir-types file=reg fifo=fifo sock=sock",
+    "readdir-types-lstat fifo=1 sock=1",
+  ],
   fifo: [
     "mkfifo-0666-umask-022 0644 fifo=1",
     "mkfifo-lstat fifo=1 regular=0",
