@@ -143,9 +143,12 @@ function validateWafflifyProcess(
     rewriter.INTERRUPT_REWRITER_REVISION,
     "Program was prepared under another interrupt rewriter revision",
   )
-  assert.notDeepEqual(operation.output, operation.input, "wafflify process left the program unchanged")
+  assert.notDeepEqual(
+    operation.output,
+    operation.input,
+    "wafflify process left the program unchanged",
+  )
   const receipt = prepared.parsePreparedReceipt(operation.receipt)
-  assertInstrumentation(finalBytes, receipt.profile)
   assert.deepEqual(
     receipt.source,
     operation.input,
@@ -157,6 +160,7 @@ function validateWafflifyProcess(
     programProfile(finalBytes, true),
     "Prepared receipt profile differs from the bytes",
   )
+  assertInstrumentation(finalBytes, receipt.profile)
   return definitionLayout(receipt)
 }
 
@@ -167,7 +171,8 @@ function assertInstrumentation(bytes: Uint8Array, profile: InterruptRewriteProfi
   const imported = new Set(
     WebAssembly.Module.imports(new WebAssembly.Module(bytes))
       .filter(
-        (entry) => entry.module === format.WasmImportModule.RuntimeProc && entry.kind === "function",
+        (entry) =>
+          entry.module === format.WasmImportModule.RuntimeProc && entry.kind === "function",
       )
       .map((entry) => entry.name),
   )

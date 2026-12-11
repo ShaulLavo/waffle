@@ -102,6 +102,18 @@ test("the step's validator refuses another tool, rewriter, receipt or profile", 
         pattern,
         description,
       )
+    // The step must instrument: unchanged bytes, or bytes without the interrupt imports, are no
+    // preparation at all.
+    const unchanged = { ...step, output: step.input }
+    assert.throws(
+      () => wafflifyPreparation.validate(unchanged, bytes),
+      /left the program unchanged/,
+    )
+    const ordinary = new Uint8Array(cappedWasiFixture)
+    assert.throws(
+      () => wafflifyPreparation.validate({ ...step }, ordinary),
+      /lacks the interrupt instrumentation imports/,
+    )
   })
 })
 
