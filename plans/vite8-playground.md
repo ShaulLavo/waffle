@@ -294,7 +294,7 @@ Adding `tailwindcss@^4.1.0` and `@tailwindcss/vite@^4.1.0` installs cleanly (`ta
 and Tailwind's preflight CSS loads, **but zero utility classes are generated** across Chromium,
 Firefox, and WebKit.
 
-Root cause is strictly in `ShaulLavo/bun-wasm`, not Waffle:
+Root cause is strictly in `waffle-computer/bun-wasm`, not Waffle:
 
 - `@tailwindcss/oxide-wasm32-wasi` (Rust `std::fs::read_dir` / `wasi-libc` `opendir()`) calls
   WASI `path_open(dirfd=3, dirflags=1, path="home/user", oflags=O_DIRECTORY (2), ...,

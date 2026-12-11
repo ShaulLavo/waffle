@@ -34,7 +34,7 @@ Approved (2026-12-11): [`/proc` entries that still differ from Linux](procfs-lin
 
 Approved (2026-12-11): [Nested region groups in the outliner](outliner-region-groups.md), so a body whose frame has hundreds of values can still be cut under the outline limit.
 
-Idea: [Shared libc follow-ups](shared-libc-followups.md), renaming the shared startup object.
+[Shared libc follow-ups](shared-libc-followups.md): renaming the shared startup object (idea), and linking the process surface with the profile (approved 2026-12-11).
 
 Approved, scheduled after the threads launcher: [Call-scoped description holds](call-scoped-description-holds.md), so a call keeps the description its descriptor named when another thread replaces it mid-call.
 
