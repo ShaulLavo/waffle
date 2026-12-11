@@ -1,4 +1,4 @@
-import type { DescriptorControl } from "../../core/filesystem.js";
+import type { DescriptorControl } from "../../core/filesystem.js"
 
 /**
  * Mark `fs` as served by no fs kernel. Fixtures that stub filesystem calls over a lane nobody
@@ -6,5 +6,5 @@ import type { DescriptorControl } from "../../core/filesystem.js";
  * for descriptor slots.
  */
 export function detachKernelDescriptors(fs: { descriptorControl?: DescriptorControl }): void {
-  delete fs.descriptorControl;
+  delete fs.descriptorControl
 }

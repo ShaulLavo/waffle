@@ -1,4 +1,4 @@
-import { defineProgramPackage } from "@waffle-os/runtime/programs";
+import { defineProgramPackage } from "@waffle-os/runtime/programs"
 
 export const ripgrep = defineProgramPackage({
   name: "ripgrep",
@@ -9,4 +9,4 @@ export const ripgrep = defineProgramPackage({
       wasm: new URL("../dist/rg.wasm", import.meta.url),
     },
   ],
-});
+})

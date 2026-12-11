@@ -1,11 +1,11 @@
-import assert from "node:assert/strict";
-import { awkCases } from "../tests/awk-cases.ts";
-import { executeNative, readOracle, verifyNativeIdentity } from "../tests/record-awk-oracle.ts";
+import assert from "node:assert/strict"
+import { awkCases } from "../tests/awk-cases.ts"
+import { executeNative, readOracle, verifyNativeIdentity } from "../tests/record-awk-oracle.ts"
 
-verifyNativeIdentity();
-const oracle = readOracle();
+verifyNativeIdentity()
+const oracle = readOracle()
 for (const fixture of awkCases)
-  assert.deepEqual(executeNative(fixture), oracle[fixture.name], fixture.name);
+  assert.deepEqual(executeNative(fixture), oracle[fixture.name], fixture.name)
 assert.throws(
   () =>
     executeNative(
@@ -13,5 +13,5 @@ assert.throws(
       150,
     ),
   /timed out|ETIMEDOUT/,
-);
-console.log(`Pinned native onetrue-awk: ${awkCases.length} exact observations passed`);
+)
+console.log(`Pinned native onetrue-awk: ${awkCases.length} exact observations passed`)

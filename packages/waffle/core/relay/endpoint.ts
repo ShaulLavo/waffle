@@ -1,10 +1,10 @@
-import type { Readiness } from "../descriptors.js";
-import type { FileHandle } from "../filesystem.js";
+import type { Readiness } from "../descriptors.js"
+import type { FileHandle } from "../filesystem.js"
 
 /** The kernel slot a relayed transfer names: the kernel checks that slot's exact grant. */
 export interface RelaySlot {
-  readonly fd: number;
-  readonly incarnation: number;
+  readonly fd: number
+  readonly incarnation: number
 }
 
 /**
@@ -14,12 +14,12 @@ export interface RelaySlot {
  */
 export interface EndpointRelay {
   /** The slot a binding's handle holds now, or `undefined` once it holds none. */
-  slotOf(handle: FileHandle): RelaySlot | undefined;
-  tryRead(slot: RelaySlot, chunks: readonly Uint8Array[]): number;
-  tryWrite(slot: RelaySlot, chunks: readonly Uint8Array[]): number;
-  readiness(slot: RelaySlot): Readiness;
+  slotOf(handle: FileHandle): RelaySlot | undefined
+  tryRead(slot: RelaySlot, chunks: readonly Uint8Array[]): number
+  tryWrite(slot: RelaySlot, chunks: readonly Uint8Array[]): number
+  readiness(slot: RelaySlot): Readiness
   /** Advance a synthetic file's offset past up to `requested` bytes: the claimed span's start. */
-  claim(slot: RelaySlot, requested: number): number;
-  seek(slot: RelaySlot, delta: bigint, whence: number): bigint | number;
-  tell(slot: RelaySlot): bigint | number;
+  claim(slot: RelaySlot, requested: number): number
+  seek(slot: RelaySlot, delta: bigint, whence: number): bigint | number
+  tell(slot: RelaySlot): bigint | number
 }

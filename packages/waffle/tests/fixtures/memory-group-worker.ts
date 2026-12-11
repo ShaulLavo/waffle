@@ -1,9 +1,9 @@
-import { bootstrap } from "../../browser/worker.js";
-import { linkedWorkerHooks, type LinkedWorkerRequest } from "../../link/index.js";
+import { bootstrap } from "../../browser/worker.js"
+import { linkedWorkerHooks, type LinkedWorkerRequest } from "../../link/index.js"
 
 // Generic bootstrap and Waffle's link loader, plus test imports: a checkpoint and the
 // announcement of the member's command block.
-const post = globalThis.postMessage.bind(globalThis);
+const post = globalThis.postMessage.bind(globalThis)
 globalThis.onmessage = ({ data }: MessageEvent<LinkedWorkerRequest>) => {
   void bootstrap(data, {
     ...linkedWorkerHooks(),
@@ -14,5 +14,5 @@ globalThis.onmessage = ({ data }: MessageEvent<LinkedWorkerRequest>) => {
       },
     }),
     run: (_context, exited) => exited ?? 0,
-  });
-};
+  })
+}

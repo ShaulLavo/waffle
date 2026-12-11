@@ -1,76 +1,76 @@
-import { WasmImportModule } from "../../memory/wasm-format.js";
-import { bytes, type RuntimeReservations } from "../../memory/reservations.js";
-import { isSocketKernelFdToken } from "../../proc/filesystem-codec.js";
-import { MessageChannelConstructor } from "../../proc/intrinsics/host.js";
-import type { WorkerProcessTransport } from "../../proc/worker-client.js";
-import type { VfsIdentity as FilesystemIdentity } from "../../vfs/runtime-bridge.js";
-import type { NetworkEgress } from "../net/outbound.js";
+import { WasmImportModule } from "../../memory/wasm-format.js"
+import { bytes, type RuntimeReservations } from "../../memory/reservations.js"
+import { isSocketKernelFdToken } from "../../proc/filesystem-codec.js"
+import { MessageChannelConstructor } from "../../proc/intrinsics/host.js"
+import type { WorkerProcessTransport } from "../../proc/worker-client.js"
+import type { VfsIdentity as FilesystemIdentity } from "../../vfs/runtime-bridge.js"
+import type { NetworkEgress } from "../net/outbound.js"
 import {
   closeSocketLane,
   NET_LANE_BYTES,
   type SocketLaneCloseReason,
   type SocketLaneConnection,
-} from "../net/socket-lane-layout.js";
+} from "../net/socket-lane-layout.js"
 import type {
   AttachedSocketLaneHandle,
   KernelSocketRouter,
   SocketForkResumeTarget,
-} from "../net/socket-router.js";
-import type { WorkerLaunchOptions } from "./contracts.js";
-import { ThreadParkRecipient, type ThreadParkHold } from "./thread-park.js";
+} from "../net/socket-router.js"
+import type { WorkerLaunchOptions } from "./contracts.js"
+import { ThreadParkRecipient, type ThreadParkHold } from "./thread-park.js"
 
 /** Tracks a 68 KiB socket lane SAB and its guest + router I13 release witnesses. */
 export interface SocketLaneHold {
-  readonly lane: SharedArrayBuffer;
-  readonly pagePort: MessagePort;
-  readonly guestPort: MessagePort;
-  readonly connection: SocketLaneConnection;
-  threadPark?: ThreadParkHold;
-  postedToGuest: boolean;
-  guestSettled: boolean;
-  guestProven: boolean;
-  routerSettled: boolean;
-  detached: boolean;
-  released: boolean;
-  imageKey?: number;
-  router?: KernelSocketRouter;
-  attached?: Promise<AttachedSocketLaneHandle | undefined>;
-  detachPromise?: Promise<void>;
+  readonly lane: SharedArrayBuffer
+  readonly pagePort: MessagePort
+  readonly guestPort: MessagePort
+  readonly connection: SocketLaneConnection
+  threadPark?: ThreadParkHold
+  postedToGuest: boolean
+  guestSettled: boolean
+  guestProven: boolean
+  routerSettled: boolean
+  detached: boolean
+  released: boolean
+  imageKey?: number
+  router?: KernelSocketRouter
+  attached?: Promise<AttachedSocketLaneHandle | undefined>
+  detachPromise?: Promise<void>
 }
 
 export interface SocketLaneBrokerHost {
-  readonly reservations: RuntimeReservations;
-  readonly activateSocketRouter?: () => Promise<KernelSocketRouter | undefined>;
-  readonly currentSocketRouter?: () => KernelSocketRouter | undefined;
-  suspended(): boolean;
-  report(error: unknown): void;
+  readonly reservations: RuntimeReservations
+  readonly activateSocketRouter?: () => Promise<KernelSocketRouter | undefined>
+  readonly currentSocketRouter?: () => KernelSocketRouter | undefined
+  suspended(): boolean
+  report(error: unknown): void
 }
 
 function attachFailureReason(error: unknown): SocketLaneCloseReason {
   if (error instanceof Error && /pin table|reservation|budget|memory/i.test(error.message)) {
-    return "nobufs";
+    return "nobufs"
   }
-  return "io";
+  return "io"
 }
 
 function moduleImportsRuntimeNet(module: WebAssembly.Module): boolean {
   try {
-    const imports = WebAssembly.Module.imports(module);
+    const imports = WebAssembly.Module.imports(module)
     for (let i = 0; i < imports.length; i++) {
-      if (imports[i]!.module === WasmImportModule.RuntimeNet) return true;
+      if (imports[i]!.module === WasmImportModule.RuntimeNet) return true
     }
-    return false;
+    return false
   } catch {
-    return false;
+    return false
   }
 }
 
 function needsSocketLane(options: WorkerLaunchOptions, transport: WorkerProcessTransport): boolean {
-  if (moduleImportsRuntimeNet(options.request.module)) return true;
+  if (moduleImportsRuntimeNet(options.request.module)) return true
   for (let i = 0; i < transport.resources.length; i++) {
-    if (isSocketKernelFdToken(transport.resources[i])) return true;
+    if (isSocketKernelFdToken(transport.resources[i])) return true
   }
-  return false;
+  return false
 }
 
 function prepareSocketLane(
@@ -79,13 +79,13 @@ function prepareSocketLane(
   transport: WorkerProcessTransport,
   filesystem: FilesystemIdentity,
 ): SocketLaneHold | undefined {
-  if (!host.activateSocketRouter || !filesystem.slotTable) return undefined;
-  if (!needsSocketLane(options, transport)) return undefined;
+  if (!host.activateSocketRouter || !filesystem.slotTable) return undefined
+  if (!needsSocketLane(options, transport)) return undefined
   const lane = host.reservations.buffer("control", {
     kind: "fixed-buffer",
     length: bytes(NET_LANE_BYTES),
-  });
-  const channel = new MessageChannelConstructor();
+  })
+  const channel = new MessageChannelConstructor()
   return {
     lane,
     pagePort: channel.port1,
@@ -97,7 +97,7 @@ function prepareSocketLane(
     routerSettled: false,
     detached: false,
     released: false,
-  };
+  }
 }
 
 function attachSocketLane(
@@ -107,25 +107,25 @@ function attachSocketLane(
   imageKey: number | undefined,
   egress: NetworkEgress | undefined,
 ): void {
-  const activate = host.activateSocketRouter;
+  const activate = host.activateSocketRouter
   if (!activate || !filesystem.slotTable || hold.detached) {
-    closeSocketLane(hold.lane, "canceled");
-    hold.threadPark?.wake();
-    hold.pagePort.close();
-    hold.routerSettled = true;
-    hold.threadPark?.settle(ThreadParkRecipient.SOCKET);
-    tryReleaseSocketLane(host, hold);
-    return;
+    closeSocketLane(hold.lane, "canceled")
+    hold.threadPark?.wake()
+    hold.pagePort.close()
+    hold.routerSettled = true
+    hold.threadPark?.settle(ThreadParkRecipient.SOCKET)
+    tryReleaseSocketLane(host, hold)
+    return
   }
   hold.attached = activate()
     .then(async (router) => {
       if (!router || hold.detached) {
-        closeSocketLane(hold.lane, "canceled");
-        hold.threadPark?.wake();
-        hold.pagePort.close();
-        return undefined;
+        closeSocketLane(hold.lane, "canceled")
+        hold.threadPark?.wake()
+        hold.pagePort.close()
+        return undefined
       }
-      hold.router = router;
+      hold.router = router
       const attached = await router.attachWorker({
         context: filesystem.contextKey,
         slotTable: filesystem.slotTable!,
@@ -134,22 +134,22 @@ function attachSocketLane(
         ...(hold.threadPark ? { park: hold.threadPark.sab } : {}),
         ...(imageKey !== undefined ? { imageKey } : {}),
         ...(egress ? { egress } : {}),
-      });
+      })
       if (hold.detached) {
-        closeSocketLane(hold.lane, "canceled");
-        hold.threadPark?.wake();
-        await attached.detach();
-        return undefined;
+        closeSocketLane(hold.lane, "canceled")
+        hold.threadPark?.wake()
+        await attached.detach()
+        return undefined
       }
-      return attached;
+      return attached
     })
     .catch((error) => {
-      closeSocketLane(hold.lane, hold.detached ? "canceled" : attachFailureReason(error));
-      hold.threadPark?.wake();
-      hold.pagePort.close();
-      if (!hold.detached && !host.suspended()) host.report(error);
-      return undefined;
-    });
+      closeSocketLane(hold.lane, hold.detached ? "canceled" : attachFailureReason(error))
+      hold.threadPark?.wake()
+      hold.pagePort.close()
+      if (!hold.detached && !host.suspended()) host.report(error)
+      return undefined
+    })
 }
 
 function detachSocketLane(
@@ -157,38 +157,38 @@ function detachSocketLane(
   hold: SocketLaneHold | undefined,
   onSettled?: (hold: SocketLaneHold) => void,
 ): Promise<void> {
-  if (!hold) return Promise.resolve();
-  if (hold.detachPromise) return hold.detachPromise;
-  hold.detached = true;
-  closeSocketLane(hold.lane, "canceled");
-  hold.threadPark?.wake();
-  if (!hold.postedToGuest) hold.guestPort.close();
-  const pending = hold.attached;
+  if (!hold) return Promise.resolve()
+  if (hold.detachPromise) return hold.detachPromise
+  hold.detached = true
+  closeSocketLane(hold.lane, "canceled")
+  hold.threadPark?.wake()
+  if (!hold.postedToGuest) hold.guestPort.close()
+  const pending = hold.attached
   if (!pending) {
-    hold.pagePort.close();
-    hold.routerSettled = true;
-    hold.threadPark?.settle(ThreadParkRecipient.SOCKET);
-    onSettled?.(hold);
-    tryReleaseSocketLane(host, hold);
-    hold.detachPromise = Promise.resolve();
-    return hold.detachPromise;
+    hold.pagePort.close()
+    hold.routerSettled = true
+    hold.threadPark?.settle(ThreadParkRecipient.SOCKET)
+    onSettled?.(hold)
+    tryReleaseSocketLane(host, hold)
+    hold.detachPromise = Promise.resolve()
+    return hold.detachPromise
   }
   hold.detachPromise = pending
     .then((attached) => attached?.detach())
     .catch(() => {})
     .finally(() => {
-      hold.pagePort.close();
-      hold.routerSettled = true;
-      hold.threadPark?.settle(ThreadParkRecipient.SOCKET);
-      onSettled?.(hold);
-      tryReleaseSocketLane(host, hold);
-    });
-  return hold.detachPromise;
+      hold.pagePort.close()
+      hold.routerSettled = true
+      hold.threadPark?.settle(ThreadParkRecipient.SOCKET)
+      onSettled?.(hold)
+      tryReleaseSocketLane(host, hold)
+    })
+  return hold.detachPromise
 }
 
 /** Broker-side coordinator for per-worker 68 KiB socket lanes and their I13 witnesses. */
 export class SocketLaneManager {
-  private readonly holdsByImageKey = new Map<number, Set<SocketLaneHold>>();
+  private readonly holdsByImageKey = new Map<number, Set<SocketLaneHold>>()
 
   constructor(private readonly host: SocketLaneBrokerHost) {}
 
@@ -197,15 +197,15 @@ export class SocketLaneManager {
     transport: WorkerProcessTransport,
     filesystem: FilesystemIdentity,
   ): SocketLaneHold | undefined {
-    return prepareSocketLane(this.host, options, transport, filesystem);
+    return prepareSocketLane(this.host, options, transport, filesystem)
   }
 
   connectionOf(hold: SocketLaneHold | undefined): SocketLaneConnection | undefined {
-    return hold?.connection;
+    return hold?.connection
   }
 
   closeGuestPort(hold: SocketLaneHold | undefined): void {
-    hold?.guestPort.close();
+    hold?.guestPort.close()
   }
 
   publish(
@@ -217,23 +217,23 @@ export class SocketLaneManager {
     threadPark?: ThreadParkHold,
   ): void {
     if (hold && !failed && imageKey !== undefined) {
-      hold.imageKey = imageKey;
-      let set = this.holdsByImageKey.get(imageKey);
+      hold.imageKey = imageKey
+      let set = this.holdsByImageKey.get(imageKey)
       if (!set) {
-        set = new Set();
-        this.holdsByImageKey.set(imageKey, set);
+        set = new Set()
+        this.holdsByImageKey.set(imageKey, set)
       }
-      set.add(hold);
+      set.add(hold)
     }
-    publishSocketLane(this.host, hold, failed, filesystem, imageKey, egress, threadPark);
+    publishSocketLane(this.host, hold, failed, filesystem, imageKey, egress, threadPark)
   }
 
   detach(hold: SocketLaneHold | undefined): Promise<void> {
-    return detachSocketLane(this.host, hold, (settled) => this.untrackHold(settled));
+    return detachSocketLane(this.host, hold, (settled) => this.untrackHold(settled))
   }
 
   settleGuest(hold: SocketLaneHold | undefined, proven: boolean): void {
-    settleSocketLaneGuest(this.host, hold, proven);
+    settleSocketLaneGuest(this.host, hold, proven)
   }
 
   /**
@@ -241,39 +241,39 @@ export class SocketLaneManager {
    * Phase 1 fork transition can never overtake `router.attachWorker(...)` (I7).
    */
   async fenceForkContext(imageKey: number): Promise<void> {
-    const router = await this.awaitAttachedRouter(imageKey);
-    await router?.fenceForkContext(imageKey);
+    const router = await this.awaitAttachedRouter(imageKey)
+    await router?.fenceForkContext(imageKey)
   }
 
   /** Wait for any in-flight socket-lane attachment for `imageKey`, then resume in `target` context. */
   async resumeForkContext(imageKey: number, target: SocketForkResumeTarget): Promise<void> {
-    const router = await this.awaitAttachedRouter(imageKey);
-    await router?.resumeForkContext(imageKey, target);
+    const router = await this.awaitAttachedRouter(imageKey)
+    await router?.resumeForkContext(imageKey, target)
   }
 
   private async awaitAttachedRouter(imageKey: number): Promise<KernelSocketRouter | undefined> {
-    const holds = this.holdsByImageKey.get(imageKey);
-    let resolvedRouter = this.host.currentSocketRouter?.();
-    if (!holds || holds.size === 0) return resolvedRouter;
-    const pending: Promise<unknown>[] = [];
+    const holds = this.holdsByImageKey.get(imageKey)
+    let resolvedRouter = this.host.currentSocketRouter?.()
+    if (!holds || holds.size === 0) return resolvedRouter
+    const pending: Promise<unknown>[] = []
     for (const hold of Array.from(holds)) {
-      if (hold.attached) pending.push(hold.attached);
+      if (hold.attached) pending.push(hold.attached)
     }
-    if (pending.length > 0) await Promise.allSettled(pending);
-    resolvedRouter ??= this.host.currentSocketRouter?.();
-    if (resolvedRouter) return resolvedRouter;
+    if (pending.length > 0) await Promise.allSettled(pending)
+    resolvedRouter ??= this.host.currentSocketRouter?.()
+    if (resolvedRouter) return resolvedRouter
     for (const hold of Array.from(holds)) {
-      if (hold.router) return hold.router;
+      if (hold.router) return hold.router
     }
-    return undefined;
+    return undefined
   }
 
   private untrackHold(hold: SocketLaneHold): void {
-    if (hold.imageKey === undefined) return;
-    const set = this.holdsByImageKey.get(hold.imageKey);
-    if (!set) return;
-    set.delete(hold);
-    if (set.size === 0) this.holdsByImageKey.delete(hold.imageKey);
+    if (hold.imageKey === undefined) return
+    const set = this.holdsByImageKey.get(hold.imageKey)
+    if (!set) return
+    set.delete(hold)
+    if (set.size === 0) this.holdsByImageKey.delete(hold.imageKey)
   }
 }
 
@@ -286,13 +286,13 @@ function publishSocketLane(
   egress: NetworkEgress | undefined,
   threadPark?: ThreadParkHold,
 ): void {
-  if (!hold || failed) return;
-  hold.postedToGuest = true;
+  if (!hold || failed) return
+  hold.postedToGuest = true
   if (threadPark) {
-    hold.threadPark = threadPark;
-    threadPark.retain(ThreadParkRecipient.SOCKET);
+    hold.threadPark = threadPark
+    threadPark.retain(ThreadParkRecipient.SOCKET)
   }
-  attachSocketLane(host, hold, filesystem, imageKey, egress);
+  attachSocketLane(host, hold, filesystem, imageKey, egress)
 }
 
 function settleSocketLaneGuest(
@@ -300,16 +300,16 @@ function settleSocketLaneGuest(
   hold: SocketLaneHold | undefined,
   proven: boolean,
 ): void {
-  if (!hold) return;
-  hold.guestSettled = true;
-  hold.guestProven = proven;
-  tryReleaseSocketLane(host, hold);
+  if (!hold) return
+  hold.guestSettled = true
+  hold.guestProven = proven
+  tryReleaseSocketLane(host, hold)
 }
 
 function tryReleaseSocketLane(host: SocketLaneBrokerHost, hold: SocketLaneHold): void {
-  if (hold.released) return;
-  if (hold.postedToGuest && (!hold.guestSettled || !hold.guestProven)) return;
-  if (!hold.routerSettled) return;
-  hold.released = true;
-  host.reservations.release("control", hold.lane);
+  if (hold.released) return
+  if (hold.postedToGuest && (!hold.guestSettled || !hold.guestProven)) return
+  if (!hold.routerSettled) return
+  hold.released = true
+  host.reservations.release("control", hold.lane)
 }

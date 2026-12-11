@@ -1,5 +1,5 @@
-import type { SocketKernelBridge } from "../../browser/net/socket-router.js";
-import type { VfsWorkerHostClient } from "./host-client.js";
+import type { SocketKernelBridge } from "../../browser/net/socket-router.js"
+import type { VfsWorkerHostClient } from "./host-client.js"
 
 /** Wrap a `VfsWorkerHostClient` + readiness promise as the narrow `SocketKernelBridge`. */
 export function createSocketKernelBridge(
@@ -8,9 +8,9 @@ export function createSocketKernelBridge(
   onKernelStopped: (listener: () => void) => () => boolean,
 ): SocketKernelBridge {
   const afterReady = async <T>(run: () => Promise<T>): Promise<T> => {
-    await ready;
-    return run();
-  };
+    await ready
+    return run()
+  }
   return {
     getProcessContext: (context) => afterReady(() => host.getProcessContext(context)),
     installSocketFds: (params) => afterReady(() => host.installSocketFds(params)),
@@ -29,5 +29,5 @@ export function createSocketKernelBridge(
     // The kernel posts drop events for socket ends only.
     onSocketLastFdClosed: (listener) => host.onLastFdClosed((drop) => listener(drop.endpointId)),
     onSocketLastRefDrop: (listener) => host.onLastRefDrop((drop) => listener(drop.endpointId)),
-  };
+  }
 }

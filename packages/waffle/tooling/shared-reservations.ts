@@ -1,5 +1,5 @@
-import { readdirSync, readFileSync } from "node:fs";
-import { join, relative } from "node:path";
+import { readdirSync, readFileSync } from "node:fs"
+import { join, relative } from "node:path"
 
 /**
  * Files allowed to construct shared memory natively, each with why. Only a genuine fixed or
@@ -23,10 +23,10 @@ const boundaries: Readonly<Record<string, string>> = {
     "LaneSupervisor.admitLane's fixed 68 KiB lane, bounded by maxLanes; only transport tests call it.",
   "vfs/runtime-bridge.ts":
     "Standalone native fallback for identities minted without backings; the page runtime passes its ledger.",
-};
-const roots = ["memory", "core", "vfs", "proc", "browser", "group", "link", "interrupt", "runtime"];
+}
+const roots = ["memory", "core", "vfs", "proc", "browser", "group", "link", "interrupt", "runtime"]
 const nativeConstruction =
-  /\bnew\s+(?:SharedArrayBuffer|SharedArrayBufferConstructor|NativeSharedArrayBuffer|WebAssembly\.Memory)\s*\(|\bcreateGrowableSharedArrayBuffer\s*\(|\bReflect\.construct\s*\(\s*SharedArrayBuffer/;
+  /\bnew\s+(?:SharedArrayBuffer|SharedArrayBufferConstructor|NativeSharedArrayBuffer|WebAssembly\.Memory)\s*\(|\bcreateGrowableSharedArrayBuffer\s*\(|\bReflect\.construct\s*\(\s*SharedArrayBuffer/
 /** The guard's failure, naming what to do instead. Shared with the quality probes. */
 export function unaccountedSharedMessage(files: readonly string[]): string {
   return [
@@ -41,35 +41,35 @@ export function unaccountedSharedMessage(files: readonly string[]): string {
     "Do not pack new state into an existing buffer's layout to avoid allocating.",
     "Add the file to the approved list in tooling/shared-reservations.ts only for a genuine fixed",
     "or standalone native fallback, with a one-line reason.",
-  ].join("\n");
+  ].join("\n")
 }
 export function unaccountedSharedConstruction(path: string, source: string): boolean {
-  return !boundaries[path] && nativeConstruction.test(source);
+  return !boundaries[path] && nativeConstruction.test(source)
 }
 /** Approved files that no longer construct shared memory natively, so their entry can go. */
 export function staleSharedApprovals(root: string): string[] {
   return Object.keys(boundaries).filter(
     (path) => !nativeConstruction.test(readFileSync(join(root, path), "utf8")),
-  );
+  )
 }
 export function sharedReservationFindings(root: string): string[] {
-  const findings: string[] = [];
+  const findings: string[] = []
   function visit(directory: string): void {
     for (const entry of readdirSync(directory, { withFileTypes: true })) {
-      const path = join(directory, entry.name);
+      const path = join(directory, entry.name)
       if (entry.isDirectory()) {
-        visit(path);
-        continue;
+        visit(path)
+        continue
       }
-      if (!entry.name.endsWith(".ts")) continue;
-      const key = relative(root, path).replaceAll("\\", "/");
-      if (unaccountedSharedConstruction(key, readFileSync(path, "utf8"))) findings.push(key);
+      if (!entry.name.endsWith(".ts")) continue
+      const key = relative(root, path).replaceAll("\\", "/")
+      if (unaccountedSharedConstruction(key, readFileSync(path, "utf8"))) findings.push(key)
     }
   }
-  for (const directory of roots) visit(join(root, directory));
-  return findings;
+  for (const directory of roots) visit(join(root, directory))
+  return findings
 }
 if (import.meta.main) {
-  const findings = sharedReservationFindings(join(import.meta.dir, ".."));
-  if (findings.length) throw new Error(unaccountedSharedMessage(findings));
+  const findings = sharedReservationFindings(join(import.meta.dir, ".."))
+  if (findings.length) throw new Error(unaccountedSharedMessage(findings))
 }

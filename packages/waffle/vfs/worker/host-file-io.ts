@@ -1,17 +1,17 @@
-import { NodeKinds } from "../../core/node-kinds.js";
-import { OpenAccess } from "../../core/open-access.js";
-import { encodeBytePath } from "../bytes.js";
-import { DiskfsDriver } from "../diskfs/engine.js";
-import type { VfsEngine } from "../engine.js";
-import { Errno, VfsErrnoError, isVfsErrnoError } from "../errno.js";
-import { TmpfsDriver } from "../tmpfs.js";
+import { NodeKinds } from "../../core/node-kinds.js"
+import { OpenAccess } from "../../core/open-access.js"
+import { encodeBytePath } from "../bytes.js"
+import { DiskfsDriver } from "../diskfs/engine.js"
+import type { VfsEngine } from "../engine.js"
+import { Errno, VfsErrnoError, isVfsErrnoError } from "../errno.js"
+import { TmpfsDriver } from "../tmpfs.js"
 import {
   DEFAULT_GUEST_GID,
   DEFAULT_GUEST_UID,
   type CallerContext,
   type ContentVersion,
   type FileIdentity,
-} from "../types.js";
+} from "../types.js"
 import {
   emitHostPublish,
   HOST_PUBLISH,
@@ -22,9 +22,9 @@ import {
   runDiskfsStagedPublish,
   symlinkReferent,
   type HostPublish,
-} from "./conditional-write.js";
+} from "./conditional-write.js"
 
-const MAX_WRITE_SYMLINK_HOPS = 40;
+const MAX_WRITE_SYMLINK_HOPS = 40
 
 /** The caller a page host request creates files as. */
 export const HOST_CREATE_CALLER: CallerContext = {
@@ -33,10 +33,10 @@ export const HOST_CREATE_CALLER: CallerContext = {
   groups: [],
   contextKey: 1,
   umask: 0,
-};
+}
 
 function hasErrno(err: unknown, errno: number): boolean {
-  return isVfsErrnoError(err) && err.errno === errno;
+  return isVfsErrnoError(err) && err.errno === errno
 }
 
 /** Read a whole file for a page host request, refusing directories and files over `maxBytes`. */
@@ -49,25 +49,25 @@ export async function readWholeFile(
     encodeBytePath(path),
     { access: OpenAccess.READ },
     HOST_CREATE_CALLER,
-  );
+  )
   try {
-    const st = await file.stat();
+    const st = await file.stat()
     if (st.kind === NodeKinds.DIRECTORY) {
-      throw new VfsErrnoError(Errno.EISDIR, `Cannot read directory: ${path}`);
+      throw new VfsErrnoError(Errno.EISDIR, `Cannot read directory: ${path}`)
     }
     if (Number(st.size) > maxBytes) {
-      throw new VfsErrnoError(Errno.ERANGE, `File exceeds maxBytes (${maxBytes})`);
+      throw new VfsErrnoError(Errno.ERANGE, `File exceeds maxBytes (${maxBytes})`)
     }
-    const out = new Uint8Array(Number(st.size));
-    let off = 0;
+    const out = new Uint8Array(Number(st.size))
+    let off = 0
     while (off < out.byteLength) {
-      const n = await file.read(out.subarray(off), { offset: BigInt(off) });
-      if (n <= 0) break;
-      off += n;
+      const n = await file.read(out.subarray(off), { offset: BigInt(off) })
+      if (n <= 0) break
+      off += n
     }
-    return off === out.byteLength ? out : out.subarray(0, off);
+    return off === out.byteLength ? out : out.subarray(0, off)
   } finally {
-    await file.close();
+    await file.close()
   }
 }
 
@@ -83,34 +83,34 @@ export async function writeWholeFile(
   mode: number,
   exclusive = false,
 ): Promise<{
-  readonly durable: boolean;
-  readonly file?: FileIdentity;
-  readonly contentVersion?: ContentVersion;
+  readonly durable: boolean
+  readonly file?: FileIdentity
+  readonly contentVersion?: ContentVersion
 }> {
-  const target = await writeTarget(engine, path, exclusive);
+  const target = await writeTarget(engine, path, exclusive)
   if (isDirectoryLeaf(lastComponent(target))) {
-    await engine.statPath(target);
-    throw new VfsErrnoError(exclusive ? Errno.EEXIST : Errno.EISDIR, `Directory: ${path}`);
+    await engine.statPath(target)
+    throw new VfsErrnoError(exclusive ? Errno.EEXIST : Errno.EISDIR, `Directory: ${path}`)
   }
-  const parent = await engine.openParentRootForPath(target, HOST_CREATE_CALLER);
+  const parent = await engine.openParentRootForPath(target, HOST_CREATE_CALLER)
   try {
-    if (parent.trailingSlash) throw new VfsErrnoError(Errno.EISDIR, `Not a file path: ${path}`);
-    const driver = engine.getDriverForMount(parent.mountId);
+    if (parent.trailingSlash) throw new VfsErrnoError(Errno.EISDIR, `Not a file path: ${path}`)
+    const driver = engine.getDriverForMount(parent.mountId)
     if (durable && !(driver instanceof DiskfsDriver)) {
-      throw new VfsErrnoError(Errno.ENOTSUP, `A ${driver?.kind} mount cannot commit durably`);
+      throw new VfsErrnoError(Errno.ENOTSUP, `A ${driver?.kind} mount cannot commit durably`)
     }
     if (!(driver instanceof DiskfsDriver) && !(driver instanceof TmpfsDriver)) {
-      await writeInPlace(engine, target, bytes, mode, exclusive);
-      return { durable: false };
+      await writeInPlace(engine, target, bytes, mode, exclusive)
+      return { durable: false }
     }
-    const publish = { root: parent.parentRoot, leaf: parent.leaf, bytes, mode, exclusive };
+    const publish = { root: parent.parentRoot, leaf: parent.leaf, bytes, mode, exclusive }
     if (driver instanceof TmpfsDriver) {
-      const rev = await publishTmpfs(engine, driver, publish);
-      return { durable: false, file: rev.file, contentVersion: rev.contentVersion };
+      const rev = await publishTmpfs(engine, driver, publish)
+      return { durable: false, file: rev.file, contentVersion: rev.contentVersion }
     }
-    return await publishDiskfs(engine, driver, publish, durable);
+    return await publishDiskfs(engine, driver, publish, durable)
   } finally {
-    await parent.parentRoot.close();
+    await parent.parentRoot.close()
   }
 }
 
@@ -119,19 +119,19 @@ async function publishTmpfs(
   driver: TmpfsDriver,
   publish: HostPublish,
 ): Promise<{ readonly file: FileIdentity; readonly contentVersion: ContentVersion }> {
-  let file!: FileIdentity;
-  let contentVersion!: ContentVersion;
+  let file!: FileIdentity
+  let contentVersion!: ContentVersion
   await engine.runRootedPublish(publish.root, publish.leaf, HOST_PUBLISH, async (ctx) => {
-    if (ctx.driver !== driver) throw new VfsErrnoError(Errno.EXDEV, "Mount changed");
-    const replace = await replacesExisting(ctx, publish, HOST_CREATE_CALLER);
+    if (ctx.driver !== driver) throw new VfsErrnoError(Errno.EXDEV, "Mount changed")
+    const replace = await replacesExisting(ctx, publish, HOST_CREATE_CALLER)
     const published = replace
       ? driver.replaceFileContent(ctx.parent.ino, ctx.leaf, publish.bytes, {})
-      : driver.publishStagedFile(ctx.parent.ino, ctx.leaf, publish.bytes, newFile(publish));
-    file = published.entryVersion.file;
-    contentVersion = published.entryVersion.content;
-    await emitHostPublish(ctx, replace, published.inode.ino, published);
-  });
-  return { file, contentVersion };
+      : driver.publishStagedFile(ctx.parent.ino, ctx.leaf, publish.bytes, newFile(publish))
+    file = published.entryVersion.file
+    contentVersion = published.entryVersion.content
+    await emitHostPublish(ctx, replace, published.inode.ino, published)
+  })
+  return { file, contentVersion }
 }
 
 async function publishDiskfs(
@@ -140,9 +140,9 @@ async function publishDiskfs(
   publish: HostPublish,
   durable: boolean,
 ): Promise<{
-  readonly durable: boolean;
-  readonly file: FileIdentity;
-  readonly contentVersion: ContentVersion;
+  readonly durable: boolean
+  readonly file: FileIdentity
+  readonly contentVersion: ContentVersion
 }> {
   const { durable: committedDurable, value } = await runDiskfsStagedPublish(
     engine,
@@ -153,13 +153,13 @@ async function publishDiskfs(
     newFile(publish),
     durable,
     async (ctx, stage) => {
-      const replace = await replacesExisting(ctx, publish, HOST_CREATE_CALLER);
+      const replace = await replacesExisting(ctx, publish, HOST_CREATE_CALLER)
       const committed = replace
         ? await driver.replaceContentFromStage(stage, ctx.parent.ino, ctx.leaf, { durable })
         : await driver.commitFileStage(stage, ctx.parent.ino, ctx.leaf, {
             exclusive: true,
             durable,
-          });
+          })
       return {
         replace,
         committed,
@@ -167,10 +167,10 @@ async function publishDiskfs(
           file: committed.entryVersion.file,
           contentVersion: committed.entryVersion.content,
         },
-      };
+      }
     },
-  );
-  return { durable: committedDurable, file: value.file, contentVersion: value.contentVersion };
+  )
+  return { durable: committedDurable, file: value.file, contentVersion: value.contentVersion }
 }
 
 async function writeInPlace(
@@ -184,15 +184,15 @@ async function writeInPlace(
     target,
     { access: OpenAccess.WRITE, create: true, exclusive, truncate: !exclusive, mode },
     HOST_CREATE_CALLER,
-  );
+  )
   try {
     for (let off = 0; off < bytes.byteLength;) {
-      const n = await file.write(bytes.subarray(off), { offset: BigInt(off) });
-      if (n <= 0) throw new VfsErrnoError(Errno.EIO, "Short write");
-      off += n;
+      const n = await file.write(bytes.subarray(off), { offset: BigInt(off) })
+      if (n <= 0) throw new VfsErrnoError(Errno.EIO, "Short write")
+      off += n
     }
   } finally {
-    await file.close();
+    await file.close()
   }
 }
 
@@ -205,20 +205,20 @@ async function writeTarget(
   path: string,
   exclusive: boolean,
 ): Promise<Uint8Array> {
-  let target = encodeBytePath(path);
-  if (exclusive) return target;
+  let target = encodeBytePath(path)
+  if (exclusive) return target
   for (let hops = 0; hops < MAX_WRITE_SYMLINK_HOPS; hops++) {
-    if ((await entryKind(engine, target)) !== NodeKinds.SYMLINK) return target;
-    target = symlinkReferent(target, await engine.readlinkPath(target));
+    if ((await entryKind(engine, target)) !== NodeKinds.SYMLINK) return target
+    target = symlinkReferent(target, await engine.readlinkPath(target))
   }
-  throw new VfsErrnoError(Errno.ELOOP, `Too many symlinks writing ${path}`);
+  throw new VfsErrnoError(Errno.ELOOP, `Too many symlinks writing ${path}`)
 }
 
 async function entryKind(engine: VfsEngine, path: Uint8Array): Promise<string | undefined> {
   try {
-    return (await engine.statPath(path, { follow: false })).kind;
+    return (await engine.statPath(path, { follow: false })).kind
   } catch (err) {
-    if (hasErrno(err, Errno.ENOENT)) return undefined;
-    throw err;
+    if (hasErrno(err, Errno.ENOENT)) return undefined
+    throw err
   }
 }

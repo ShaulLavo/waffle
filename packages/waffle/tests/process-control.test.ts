@@ -1,19 +1,19 @@
-import { fileURLToPath } from "node:url";
-import { expect, setDefaultTimeout, test } from "bun:test";
-import { execFileSync } from "node:child_process";
-import { runInNewContext } from "node:vm";
+import { fileURLToPath } from "node:url"
+import { expect, setDefaultTimeout, test } from "bun:test"
+import { execFileSync } from "node:child_process"
+import { runInNewContext } from "node:vm"
 import {
   TaggedCells,
   packedControl,
   reviveTaggedCells,
   serializeTaggedCells,
-} from "../proc/control.ts";
-import { CHILD_LIMIT_MS, SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+} from "../proc/control.ts"
+import { CHILD_LIMIT_MS, SUBPROCESS_TEST_MS } from "./subprocess-caps.ts"
 
-setDefaultTimeout(SUBPROCESS_TEST_MS);
+setDefaultTimeout(SUBPROCESS_TEST_MS)
 
 test("tagged operands preserve signed values and full-width compare-exchange", () => {
-  const cells = new BigInt64Array(new SharedArrayBuffer(8));
+  const cells = new BigInt64Array(new SharedArrayBuffer(8))
   const values = [
     -0x80000000,
     -7,
@@ -25,58 +25,58 @@ test("tagged operands preserve signed values and full-width compare-exchange", (
     0xffffffff,
     Number.MIN_SAFE_INTEGER,
     Number.MAX_SAFE_INTEGER,
-  ];
+  ]
   for (const id of [1, 42, 0x7fffffff]) {
-    const view = new TaggedCells(cells, id);
+    const view = new TaggedCells(cells, id)
     for (const value of values) {
-      Atomics.store(cells, 0, packedControl(id, value));
-      expect(view.load()).toBe(value | 0);
-      expect(view.compareExchange(0, value + 1, 9)).toBe(value | 0);
-      expect(Atomics.load(cells, 0)).toBe(packedControl(id, value));
-      expect(view.compareExchange(0, value, -value)).toBe(value | 0);
-      expect(view.load()).toBe(-value | 0);
+      Atomics.store(cells, 0, packedControl(id, value))
+      expect(view.load()).toBe(value | 0)
+      expect(view.compareExchange(0, value + 1, 9)).toBe(value | 0)
+      expect(Atomics.load(cells, 0)).toBe(packedControl(id, value))
+      expect(view.compareExchange(0, value, -value)).toBe(value | 0)
+      expect(view.load()).toBe(-value | 0)
     }
   }
-});
+})
 
 for (const retired of [packedControl(7, 0), packedControl(7, 3), packedControl(8, 1)])
   test(`cached operands reject retired validity ${retired} before read or CAS`, () => {
-    const cells = new BigInt64Array(new SharedArrayBuffer(8));
-    const identity = new BigInt64Array(new SharedArrayBuffer(8));
-    Atomics.store(cells, 0, packedControl(42, -7));
-    Atomics.store(identity, 0, packedControl(7, 1));
-    const original = new TaggedCells(cells, 42, { buffer: identity.buffer, byteOffset: 0, id: 7 });
-    const revived = reviveTaggedCells(structuredClone(serializeTaggedCells(original)));
-    expect(original.load()).toBe(-7);
-    expect(revived.compareExchange(0, -7, 8)).toBe(-7);
-    Atomics.store(identity, 0, retired);
+    const cells = new BigInt64Array(new SharedArrayBuffer(8))
+    const identity = new BigInt64Array(new SharedArrayBuffer(8))
+    Atomics.store(cells, 0, packedControl(42, -7))
+    Atomics.store(identity, 0, packedControl(7, 1))
+    const original = new TaggedCells(cells, 42, { buffer: identity.buffer, byteOffset: 0, id: 7 })
+    const revived = reviveTaggedCells(structuredClone(serializeTaggedCells(original)))
+    expect(original.load()).toBe(-7)
+    expect(revived.compareExchange(0, -7, 8)).toBe(-7)
+    Atomics.store(identity, 0, retired)
     for (const view of [original, revived]) {
-      expect(() => view.load()).toThrow("incarnation was collected");
-      expect(() => view.compareExchange(0, 8, 9)).toThrow("incarnation was collected");
+      expect(() => view.load()).toThrow("incarnation was collected")
+      expect(() => view.compareExchange(0, 8, 9)).toThrow("incarnation was collected")
     }
-    expect(Atomics.load(cells, 0)).toBe(packedControl(42, 8));
-  });
+    expect(Atomics.load(cells, 0)).toBe(packedControl(42, 8))
+  })
 
 test("a replacement word cannot be read or overwritten by a captured incarnation", () => {
-  const cells = new BigInt64Array(new SharedArrayBuffer(8));
-  Atomics.store(cells, 0, packedControl(42, -7));
-  const old = new TaggedCells(cells, 42);
-  expect(old.load()).toBe(-7);
-  Atomics.store(cells, 0, packedControl(43, -7));
-  expect(() => old.load()).toThrow("incarnation was collected");
-  expect(() => old.compareExchange(0, -7, 9)).toThrow("incarnation was collected");
-  expect(Atomics.load(cells, 0)).toBe(packedControl(43, -7));
-  expect(new TaggedCells(cells, 43).load()).toBe(-7);
-});
+  const cells = new BigInt64Array(new SharedArrayBuffer(8))
+  Atomics.store(cells, 0, packedControl(42, -7))
+  const old = new TaggedCells(cells, 42)
+  expect(old.load()).toBe(-7)
+  Atomics.store(cells, 0, packedControl(43, -7))
+  expect(() => old.load()).toThrow("incarnation was collected")
+  expect(() => old.compareExchange(0, -7, 9)).toThrow("incarnation was collected")
+  expect(Atomics.load(cells, 0)).toBe(packedControl(43, -7))
+  expect(new TaggedCells(cells, 43).load()).toBe(-7)
+})
 
 test("validity fences surround the actual native load and compare-exchange", async () => {
   const built = await Bun.build({
     entrypoints: [fileURLToPath(new URL("../proc/control.ts", import.meta.url))],
     target: "browser",
     format: "cjs",
-  });
-  if (!built.success || !built.outputs[0]) throw Error("cannot bundle control cells");
-  const context = { module: { exports: {} }, performance };
+  })
+  if (!built.success || !built.outputs[0]) throw Error("cannot bundle control cells")
+  const context = { module: { exports: {} }, performance }
   const setup = `
     const nativeLoad = Atomics.load;
     const nativeCas = Atomics.compareExchange;
@@ -105,7 +105,7 @@ test("validity fences surround the actual native load and compare-exchange", asy
       after(view);
       return result;
     };
-  `;
+  `
   const result: unknown = runInNewContext(
     setup.concat(
       "\n(function(){\n",
@@ -141,13 +141,13 @@ test("validity fences surround the actual native load and compare-exchange", asy
   `,
     ),
     context,
-  );
-  expect(result).toBe(true);
-});
+  )
+  expect(result).toBe(true)
+})
 
 for (const timeout of [1, 25]) {
   test(`tagged wait keeps its ${timeout} ms deadline after an executor replaces the global clock`, () => {
-    const source = new URL("../proc/control.ts", import.meta.url).href;
+    const source = new URL("../proc/control.ts", import.meta.url).href
     const script = `
       import { controlWait, packedControl, TaggedCells } from ${JSON.stringify(source)};
       const raw = new BigInt64Array(new SharedArrayBuffer(8));
@@ -158,13 +158,13 @@ for (const timeout of [1, 25]) {
         value: { now: () => 0 },
       });
       console.log(controlWait(word, 0, 0, ${timeout}));
-    `;
+    `
     // A separate process makes an infinite wait fail without stranding the suite.
     const result = execFileSync(process.execPath, ["--eval", script], {
       encoding: "utf8",
       stdio: "pipe",
       timeout: CHILD_LIMIT_MS,
-    });
-    expect(result.trim()).toBe("timed-out");
-  });
+    })
+    expect(result.trim()).toBe("timed-out")
+  })
 }

@@ -1,33 +1,33 @@
-import { createRuntime } from "../runtime.js";
-import type { ProcessExit } from "../proc/types.js";
+import { createRuntime } from "../runtime.js"
+import type { ProcessExit } from "../proc/types.js"
 
 export interface LibcFixtureReport {
-  readonly stdout: string;
-  readonly stderr: string;
-  readonly exit: ProcessExit | null;
+  readonly stdout: string
+  readonly stderr: string
+  readonly exit: ProcessExit | null
 }
 
 export interface LibcFixturePhaseState {
-  readonly name: string;
-  readonly phase: string;
-  readonly updatedAt: number;
-  readonly startStates?: unknown;
-  readonly workerMemory?: unknown;
+  readonly name: string
+  readonly phase: string
+  readonly updatedAt: number
+  readonly startStates?: unknown
+  readonly workerMemory?: unknown
 }
 
-const decoder = new TextDecoder();
+const decoder = new TextDecoder()
 
 type PhaseHost = typeof globalThis & {
-  __waffleLibcPhase?: LibcFixturePhaseState;
-  __waffleLibcSnapshot?: () => Promise<LibcFixturePhaseState | null>;
-};
+  __waffleLibcPhase?: LibcFixturePhaseState
+  __waffleLibcSnapshot?: () => Promise<LibcFixturePhaseState | null>
+}
 
 function recordPhase(name: string, phase: string): void {
-  (globalThis as PhaseHost).__waffleLibcPhase = {
+  ;(globalThis as PhaseHost).__waffleLibcPhase = {
     name,
     phase,
     updatedAt: Date.now(),
-  };
+  }
 }
 
 /**
@@ -40,7 +40,7 @@ export async function runLibcFixture(
   args: readonly string[] = [],
   extraPrograms: Readonly<Record<string, Uint8Array>> = {},
 ): Promise<LibcFixtureReport> {
-  recordPhase(name, "create-runtime");
+  recordPhase(name, "create-runtime")
   const runtime = createRuntime({
     workers: {
       fs: "/fs-worker.js",
@@ -48,22 +48,22 @@ export async function runLibcFixture(
       processOwner: "/process-owner-worker.js",
     },
     filesystem: { storage: "memory" },
-  });
-  const host = globalThis as PhaseHost;
+  })
+  const host = globalThis as PhaseHost
   host.__waffleLibcSnapshot = async () => {
-    const base = host.__waffleLibcPhase;
-    if (!base) return null;
+    const base = host.__waffleLibcPhase
+    if (!base) return null
     try {
-      const processes = await runtime.processes();
+      const processes = await runtime.processes()
       return {
         ...base,
         startStates: processes.startStates(),
         workerMemory: processes.workerMemory(),
-      };
+      }
     } catch {
-      return base;
+      return base
     }
-  };
+  }
   try {
     runtime.registerAdapter("libc-fixture", (context, service) =>
       service.launchWorker(context, {
@@ -75,30 +75,30 @@ export async function runLibcFixture(
           interruptible: context.interruptible,
         },
       }),
-    );
-    const path = `/${name}`;
-    recordPhase(name, "write-file");
-    await runtime.filesystem.writeFile(path, source, { mode: 0o755 });
-    runtime.registerProgram(path, { adapter: "libc-fixture", source });
+    )
+    const path = `/${name}`
+    recordPhase(name, "write-file")
+    await runtime.filesystem.writeFile(path, source, { mode: 0o755 })
+    runtime.registerProgram(path, { adapter: "libc-fixture", source })
     for (const [extraPath, extraBytes] of Object.entries(extraPrograms)) {
-      await runtime.filesystem.writeFile(extraPath, extraBytes, { mode: 0o755 });
-      runtime.registerProgram(extraPath, { adapter: "libc-fixture", source: extraBytes });
+      await runtime.filesystem.writeFile(extraPath, extraBytes, { mode: 0o755 })
+      runtime.registerProgram(extraPath, { adapter: "libc-fixture", source: extraBytes })
     }
     // A hang cap only; each fixture finishes in well under a second.
-    recordPhase(name, "run");
-    const result = await runtime.run(path, Array.from(args), { deadlineMs: 60_000 });
+    recordPhase(name, "run")
+    const result = await runtime.run(path, Array.from(args), { deadlineMs: 60_000 })
     return {
       stdout: decoder.decode(result.stdout.bytes),
       stderr: decoder.decode(result.stderr.bytes),
       exit: result.exit,
-    };
+    }
   } finally {
-    recordPhase(name, "dispose");
+    recordPhase(name, "dispose")
     try {
-      await runtime.dispose();
-      recordPhase(name, "done");
+      await runtime.dispose()
+      recordPhase(name, "done")
     } finally {
-      host.__waffleLibcSnapshot = undefined;
+      host.__waffleLibcSnapshot = undefined
     }
   }
 }

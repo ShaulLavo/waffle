@@ -1,7 +1,7 @@
-import { FilesystemError, type FileHandle, type WatchBatch } from "../../core/filesystem.js";
-import { decodePathBytes } from "../../core/path-bytes.js";
-import { Errno, isVfsErrnoError } from "../errno.js";
-import type { MountSpec } from "../public/types.js";
+import { FilesystemError, type FileHandle, type WatchBatch } from "../../core/filesystem.js"
+import { decodePathBytes } from "../../core/path-bytes.js"
+import { Errno, isVfsErrnoError } from "../errno.js"
+import type { MountSpec } from "../public/types.js"
 import {
   FileSizeLimitError,
   UnsupportedFormatError,
@@ -12,15 +12,15 @@ import {
   type FilesystemWatchOptions,
   type ReadFileOptions,
   type VfsIdentity,
-} from "../runtime-bridge.js";
+} from "../runtime-bridge.js"
 import {
   type ExecutableCwdContext,
   type PathStat as VfsPathStat,
   DriverKind,
   StorageBackend,
-} from "../types.js";
-import type { VfsWorkerHostClient } from "./host-client.js";
-import type { PageOpfsIo } from "./opfs-io-host.js";
+} from "../types.js"
+import type { VfsWorkerHostClient } from "./host-client.js"
+import type { PageOpfsIo } from "./opfs-io-host.js"
 import type {
   Entry,
   HostAcquiredExecutableLease,
@@ -28,25 +28,25 @@ import type {
   HostFileIdentityRevision,
   HostWatchNotification,
   KernelWorkerMountConfig,
-} from "./protocol.js";
-import { NodeKinds } from "../../core/node-kinds.js";
-import { WatchBatchKind } from "../../core/watch-batch-kind.js";
+} from "./protocol.js"
+import { NodeKinds } from "../../core/node-kinds.js"
+import { WatchBatchKind } from "../../core/watch-batch-kind.js"
 
 export interface PathStat {
-  readonly kind: "file" | "dir" | "socket" | "fifo" | "symlink";
-  readonly ino: number;
-  readonly nlink: number;
-  readonly size: number;
-  readonly atime: number;
-  readonly mtime: number;
-  readonly ctime: number;
-  readonly mode: number;
+  readonly kind: "file" | "dir" | "socket" | "fifo" | "symlink"
+  readonly ino: number
+  readonly nlink: number
+  readonly size: number
+  readonly atime: number
+  readonly mtime: number
+  readonly ctime: number
+  readonly mode: number
   /** The link text when `kind` is `"symlink"`. */
-  readonly target?: string;
+  readonly target?: string
 }
 
 /** @public Storage engine selector for the runtime filesystem root. */
-export type StorageKind = "opfs" | "indexeddb" | "memory" | "auto";
+export type StorageKind = "opfs" | "indexeddb" | "memory" | "auto"
 
 /** Volatile, world-writable sticky `/tmp`: never persisted, even on a persistent root. */
 const TMP_MOUNT: KernelWorkerMountConfig = {
@@ -54,18 +54,18 @@ const TMP_MOUNT: KernelWorkerMountConfig = {
   type: DriverKind.TMPFS,
   rootMode: 0o1777,
   createMountPoint: true,
-};
+}
 
 const DEFAULT_SUPPORT_MOUNTS: readonly KernelWorkerMountConfig[] = [
   TMP_MOUNT,
   { at: "/run", type: DriverKind.TMPFS, rootMode: 0o755, createMountPoint: true },
   { at: "/proc", type: DriverKind.PROCFS, createMountPoint: true },
   { at: "/dev", type: DriverKind.DEVFS, createMountPoint: true },
-];
+]
 
 function kernelMount(spec: MountSpec): KernelWorkerMountConfig {
-  const at = typeof spec.at === "string" ? spec.at : decodePathBytes(spec.at);
-  return { ...spec, at, ...(spec.type === DriverKind.DISKFS ? { catalog: true } : {}) };
+  const at = typeof spec.at === "string" ? spec.at : decodePathBytes(spec.at)
+  return { ...spec, at, ...(spec.type === DriverKind.DISKFS ? { catalog: true } : {}) }
 }
 
 /**
@@ -78,12 +78,12 @@ export function kernelMounts(
   workspace: string,
   opfsIo: PageOpfsIo["mount"] | undefined,
 ): readonly KernelWorkerMountConfig[] {
-  if (mounts) return mounts.map(kernelMount);
+  if (mounts) return mounts.map(kernelMount)
   const root: KernelWorkerMountConfig =
     storage === StorageBackend.MEMORY
       ? { at: "/", type: DriverKind.TMPFS, rootMode: 0o755, maxBytes: 512 * 1024 * 1024 }
-      : { at: "/", type: DriverKind.DISKFS, workspace, backend: storage, ...opfsIo };
-  return [root].concat(DEFAULT_SUPPORT_MOUNTS);
+      : { at: "/", type: DriverKind.DISKFS, workspace, backend: storage, ...opfsIo }
+  return [root].concat(DEFAULT_SUPPORT_MOUNTS)
 }
 
 export function resolveStorageKind(
@@ -95,27 +95,27 @@ export function resolveStorageKind(
     requested === StorageBackend.INDEXEDDB ||
     requested === StorageBackend.MEMORY
   ) {
-    return requested;
+    return requested
   }
   // An explicit workspace mount is persistent: IndexedDB, as `workspaces` issues it.
   if (requested === undefined && mounts?.some((spec) => spec.type === DriverKind.DISKFS)) {
-    return StorageBackend.INDEXEDDB;
+    return StorageBackend.INDEXEDDB
   }
   if (requested === "auto") {
     if (typeof navigator !== "undefined" && typeof navigator.storage?.getDirectory === "function") {
-      return StorageBackend.OPFS;
+      return StorageBackend.OPFS
     }
-    if (typeof indexedDB !== "undefined") return StorageBackend.INDEXEDDB;
+    if (typeof indexedDB !== "undefined") return StorageBackend.INDEXEDDB
   }
-  return StorageBackend.MEMORY;
+  return StorageBackend.MEMORY
 }
 
 function mapKind(kind: VfsPathStat["kind"]): PathStat["kind"] {
-  if (kind === NodeKinds.DIRECTORY) return "dir";
-  if (kind === NodeKinds.SYMLINK) return "symlink";
-  if (kind === NodeKinds.SOCKET) return "socket";
-  if (kind === NodeKinds.FIFO) return "fifo";
-  return "file";
+  if (kind === NodeKinds.DIRECTORY) return "dir"
+  if (kind === NodeKinds.SYMLINK) return "symlink"
+  if (kind === NodeKinds.SOCKET) return "socket"
+  if (kind === NodeKinds.FIFO) return "fifo"
+  return "file"
 }
 
 function toPublicPathStat(st: VfsPathStat): PathStat {
@@ -128,18 +128,18 @@ function toPublicPathStat(st: VfsPathStat): PathStat {
     mtime: Number(st.mtimeNs / 1_000_000n),
     ctime: Number(st.ctimeNs / 1_000_000n),
     mode: st.mode,
-  };
+  }
 }
 
 export function normalizeError(err: unknown, storage: string): Error {
   if (err instanceof UnsupportedFormatError) {
-    return new VfsError("UNSUPPORTED_FORMAT", storage, err.message, { cause: err });
+    return new VfsError("UNSUPPORTED_FORMAT", storage, err.message, { cause: err })
   }
-  if (err instanceof VfsError) return err;
+  if (err instanceof VfsError) return err
   if (isVfsErrnoError(err) && err.errno === Errno.EBUSY) {
-    return new VfsError("WORKSPACE_BUSY", storage, err.message, { cause: err });
+    return new VfsError("WORKSPACE_BUSY", storage, err.message, { cause: err })
   }
-  return err instanceof Error ? err : new Error(String(err));
+  return err instanceof Error ? err : new Error(String(err))
 }
 
 /**
@@ -149,13 +149,13 @@ export function normalizeError(err: unknown, storage: string): Error {
 export function abandonedStartupError(reason: unknown): Error {
   return new Error("Filesystem startup was abandoned by its workspace ownership signal", {
     cause: reason,
-  });
+  })
 }
 
 /** Failure reporting runs observers; a throw from one never replaces the failure it reports. */
 export function reportFailure(report: () => void): void {
   try {
-    report();
+    report()
   } catch {
     // The observer's owner reports its own failure.
   }
@@ -166,14 +166,14 @@ export function reportFailure(report: () => void): void {
  * following symlinks, as POSIX does.
  */
 export function absolutePath(path: string): string {
-  return path.startsWith("/") ? path : `/${path}`;
+  return path.startsWith("/") ? path : `/${path}`
 }
 
 export function parentDirOf(path: string): string {
-  const trimmed = path.replace(/\/+$/u, "");
-  const idx = trimmed.lastIndexOf("/");
-  if (idx <= 0) return "/";
-  return trimmed.slice(0, idx);
+  const trimmed = path.replace(/\/+$/u, "")
+  const idx = trimmed.lastIndexOf("/")
+  if (idx <= 0) return "/"
+  return trimmed.slice(0, idx)
 }
 
 export function createWatchHandle(
@@ -183,85 +183,85 @@ export function createWatchHandle(
   path: string,
   options: FilesystemWatchOptions,
 ): FilesystemWatchHandle {
-  const norm = absolutePath(path);
-  const recursive = options.recursive ?? true;
-  let closed = false;
-  let closeRemote: (() => Promise<void>) | undefined;
-  let resolveClosed!: () => void;
+  const norm = absolutePath(path)
+  const recursive = options.recursive ?? true
+  let closed = false
+  let closeRemote: (() => Promise<void>) | undefined
+  let resolveClosed!: () => void
   const closedPromise = new Promise<void>((resolve) => {
-    resolveClosed = resolve;
-  });
+    resolveClosed = resolve
+  })
   const finish = () => {
-    if (closed) return;
-    closed = true;
-    activeWatches.delete(finish);
-    if (closeRemote) void closeRemote().catch(() => {});
-    options.onClose?.();
-    resolveClosed();
-  };
-  activeWatches.add(finish);
-  let seq = 1n;
+    if (closed) return
+    closed = true
+    activeWatches.delete(finish)
+    if (closeRemote) void closeRemote().catch(() => {})
+    options.onClose?.()
+    resolveClosed()
+  }
+  activeWatches.add(finish)
+  let seq = 1n
   const deliver = (msg: HostWatchNotification) => {
-    if (closed) return;
-    const batch = watchBatchFor(msg, () => seq++);
-    options.onBatch?.(batch);
-    options.onEvent?.(batch);
-    if (msg.kind === WatchBatchKind.closed) finish();
-  };
+    if (closed) return
+    const batch = watchBatchFor(msg, () => seq++)
+    options.onBatch?.(batch)
+    options.onEvent?.(batch)
+    if (msg.kind === WatchBatchKind.closed) finish()
+  }
   void readyPromise
     .then(async () => {
-      if (closed) return;
-      const handle = await host.watch(norm, recursive, deliver);
+      if (closed) return
+      const handle = await host.watch(norm, recursive, deliver)
       if (closed) {
-        await handle.close().catch(() => {});
-        return;
+        await handle.close().catch(() => {})
+        return
       }
-      closeRemote = handle.close;
+      closeRemote = handle.close
     })
     .catch((err: unknown) => {
-      if (closed) return;
-      options.onError?.(err instanceof Error ? err : new Error(String(err)));
-      finish();
-    });
-  return { closed: closedPromise, close: finish };
+      if (closed) return
+      options.onError?.(err instanceof Error ? err : new Error(String(err)))
+      finish()
+    })
+  return { closed: closedPromise, close: finish }
 }
 
 function watchBatchFor(msg: HostWatchNotification, nextSeq: () => bigint): WatchBatch {
-  if (msg.kind === WatchBatchKind.overflow) return { kind: WatchBatchKind.overflow, events: [] };
-  if (msg.kind === WatchBatchKind.closed) return { kind: WatchBatchKind.closed, events: [] };
+  if (msg.kind === WatchBatchKind.overflow) return { kind: WatchBatchKind.overflow, events: [] }
+  if (msg.kind === WatchBatchKind.closed) return { kind: WatchBatchKind.closed, events: [] }
   return {
     kind: WatchBatchKind.events,
     events: msg.events.map((e) => ({ type: e.type, id: nextSeq(), name: e.name })),
-  };
+  }
 }
 
 function createSocketScopeClient(host: VfsWorkerHostClient, scopeId: number) {
-  let disposed = false;
+  let disposed = false
   return {
     async asyncCall(operation: string, args: unknown[]): Promise<unknown> {
       if (operation === "bindSocketPath") {
-        return host.scopeBindSocket(scopeId, String(args[1] ?? ""));
+        return host.scopeBindSocket(scopeId, String(args[1] ?? ""))
       }
       if (operation === "connectSocket") {
-        return host.scopeConnectSocket(scopeId, String(args[1] ?? ""));
+        return host.scopeConnectSocket(scopeId, String(args[1] ?? ""))
       }
       if (operation === "unbindSocket") {
-        const binding = args[0];
+        const binding = args[0]
         const bindingId =
           typeof binding === "object" && binding !== null && "node" in binding
             ? Number((binding as { node: unknown }).node)
-            : 0;
-        const unlink = Boolean(args[3]);
-        return host.scopeUnbindSocket(scopeId, bindingId, unlink);
+            : 0
+        const unlink = Boolean(args[3])
+        return host.scopeUnbindSocket(scopeId, bindingId, unlink)
       }
-      return { error: 58 };
+      return { error: 58 }
     },
     dispose(): void {
-      if (disposed) return;
-      disposed = true;
-      void host.closeSocketScope(scopeId).catch(() => {});
+      if (disposed) return
+      disposed = true
+      void host.closeSocketScope(scopeId).catch(() => {})
     },
-  };
+  }
 }
 
 export async function attachSocketScopeOnHost(
@@ -272,27 +272,27 @@ export async function attachSocketScopeOnHost(
   directory: number,
   isDisposed: () => boolean,
 ): Promise<{
-  readonly client: { asyncCall(op: string, args: unknown[]): Promise<unknown>; dispose(): void };
-  readonly root: FileHandle;
-  readonly rootIno: number;
+  readonly client: { asyncCall(op: string, args: unknown[]): Promise<unknown>; dispose(): void }
+  readonly root: FileHandle
+  readonly rootIno: number
 }> {
-  await readyPromise;
-  if (isDisposed() || isVfsIdentityRevoked(guest)) throw new FilesystemError(11);
-  if (guest.allocator !== allocator) throw new FilesystemError(76);
-  let opened: { readonly scopeId: number; readonly rootIno: number };
+  await readyPromise
+  if (isDisposed() || isVfsIdentityRevoked(guest)) throw new FilesystemError(11)
+  if (guest.allocator !== allocator) throw new FilesystemError(76)
+  let opened: { readonly scopeId: number; readonly rootIno: number }
   try {
-    opened = await host.openSocketScope(guest.contextKey, directory, guest.caller);
+    opened = await host.openSocketScope(guest.contextKey, directory, guest.caller)
   } catch (err) {
-    if (isDisposed() || isVfsIdentityRevoked(guest)) throw new FilesystemError(11);
-    if (isVfsErrnoError(err) && err.errno === Errno.EPERM) throw new FilesystemError(76);
-    if (isVfsErrnoError(err) && err.errno === Errno.ENOENT) throw new FilesystemError(44);
-    throw err;
+    if (isDisposed() || isVfsIdentityRevoked(guest)) throw new FilesystemError(11)
+    if (isVfsErrnoError(err) && err.errno === Errno.EPERM) throw new FilesystemError(76)
+    if (isVfsErrnoError(err) && err.errno === Errno.ENOENT) throw new FilesystemError(44)
+    throw err
   }
   return {
     root: opened.scopeId,
     rootIno: opened.rootIno,
     client: createSocketScopeClient(host, opened.scopeId),
-  };
+  }
 }
 
 export async function statFileOnHost(
@@ -301,17 +301,17 @@ export async function statFileOnHost(
   path: string,
   follow = true,
 ): Promise<PathStat | undefined> {
-  await readyPromise;
-  const norm = absolutePath(path);
-  let stat: PathStat;
+  await readyPromise
+  const norm = absolutePath(path)
+  let stat: PathStat
   try {
-    stat = toPublicPathStat(await host.stat(norm, follow));
+    stat = toPublicPathStat(await host.stat(norm, follow))
   } catch (err) {
-    if (isVfsErrnoError(err) && err.errno === Errno.ENOENT) return undefined;
-    throw err;
+    if (isVfsErrnoError(err) && err.errno === Errno.ENOENT) return undefined
+    throw err
   }
-  if (stat.kind !== "symlink") return stat;
-  return { ...stat, target: await host.readlink(norm) };
+  if (stat.kind !== "symlink") return stat
+  return { ...stat, target: await host.readlink(norm) }
 }
 
 export async function readFileOnHost(
@@ -324,25 +324,25 @@ export async function readFileOnHost(
     options.maxBytes !== undefined &&
     (!Number.isInteger(options.maxBytes) || options.maxBytes < 0)
   ) {
-    throw new RangeError(`maxBytes must be a non-negative integer, got ${options.maxBytes}`);
+    throw new RangeError(`maxBytes must be a non-negative integer, got ${options.maxBytes}`)
   }
-  options.signal?.throwIfAborted();
-  await readyPromise;
-  options.signal?.throwIfAborted();
-  const norm = absolutePath(path);
+  options.signal?.throwIfAborted()
+  await readyPromise
+  options.signal?.throwIfAborted()
+  const norm = absolutePath(path)
   try {
-    const bytes = await host.readFile(norm, options.maxBytes);
-    options.signal?.throwIfAborted();
-    return bytes;
+    const bytes = await host.readFile(norm, options.maxBytes)
+    options.signal?.throwIfAborted()
+    return bytes
   } catch (err) {
     if (isVfsErrnoError(err) && (err.errno === Errno.ENOENT || err.errno === Errno.EISDIR)) {
-      return undefined;
+      return undefined
     }
     if (isVfsErrnoError(err) && err.errno === Errno.ERANGE && options.maxBytes !== undefined) {
-      const st = await statFileOnHost(host, readyPromise, norm, true);
-      throw new FileSizeLimitError(norm, st?.size ?? options.maxBytes + 1, options.maxBytes);
+      const st = await statFileOnHost(host, readyPromise, norm, true)
+      throw new FileSizeLimitError(norm, st?.size ?? options.maxBytes + 1, options.maxBytes)
     }
-    throw err;
+    throw err
   }
 }
 
@@ -357,24 +357,24 @@ export async function removePathOnHost(
     condition.ifContent !== undefined &&
     !(condition.ifContent instanceof Uint8Array)
   ) {
-    throw new TypeError("remove condition ifContent must be a Uint8Array");
+    throw new TypeError("remove condition ifContent must be a Uint8Array")
   }
   const expected =
-    condition?.ifContent !== undefined ? new Uint8Array(condition.ifContent) : undefined;
-  await readyPromise;
-  const norm = absolutePath(path);
+    condition?.ifContent !== undefined ? new Uint8Array(condition.ifContent) : undefined
+  await readyPromise
+  const norm = absolutePath(path)
   try {
     await host.remove(norm, {
       recursive: true,
       ...(expected !== undefined ? { ifContent: expected } : {}),
-    });
-    return true;
+    })
+    return true
   } catch (err) {
-    if (isVfsErrnoError(err) && err.errno === Errno.ENOENT) return false;
+    if (isVfsErrnoError(err) && err.errno === Errno.ENOENT) return false
     if (isVfsErrnoError(err) && condition?.ifContent !== undefined && err.errno === Errno.EAGAIN) {
-      return false;
+      return false
     }
-    throw err;
+    throw err
   }
 }
 
@@ -384,13 +384,13 @@ export async function movePathOnHost(
   from: string,
   to: string,
 ): Promise<void> {
-  await readyPromise;
-  const dst = absolutePath(to);
-  const parent = parentDirOf(dst);
+  await readyPromise
+  const dst = absolutePath(to)
+  const parent = parentDirOf(dst)
   if (parent !== "/") {
-    await host.mkdir(parent, { recursive: true, mode: 0o755 });
+    await host.mkdir(parent, { recursive: true, mode: 0o755 })
   }
-  await host.rename(absolutePath(from), dst);
+  await host.rename(absolutePath(from), dst)
 }
 
 export async function openDirectoryHandleOnHost(
@@ -398,29 +398,29 @@ export async function openDirectoryHandleOnHost(
   readyPromise: Promise<void>,
   path: string,
 ): Promise<{ readonly handle: FileHandle; release(): void }> {
-  await readyPromise;
-  const target = path.startsWith("/") ? path : `/${path}`;
-  let opened: { readonly handle: number; readonly ino: number };
+  await readyPromise
+  const target = path.startsWith("/") ? path : `/${path}`
+  let opened: { readonly handle: number; readonly ino: number }
   try {
-    opened = await host.openDirHandle(target);
+    opened = await host.openDirHandle(target)
   } catch (err) {
     if (isVfsErrnoError(err) && err.errno === Errno.ENOENT) {
-      throw new FilesystemError(44, `No such directory: ${path}`);
+      throw new FilesystemError(44, `No such directory: ${path}`)
     }
     if (isVfsErrnoError(err) && err.errno === Errno.ENOTDIR) {
-      throw new FilesystemError(54, `Not a directory: ${path}`);
+      throw new FilesystemError(54, `Not a directory: ${path}`)
     }
-    throw err;
+    throw err
   }
-  let released = false;
+  let released = false
   return {
     handle: opened.handle,
     release() {
-      if (released) return;
-      released = true;
-      void host.closeDirHandle(opened.handle).catch(() => {});
+      if (released) return
+      released = true
+      void host.closeDirHandle(opened.handle).catch(() => {})
     },
-  };
+  }
 }
 
 /**
@@ -431,7 +431,7 @@ export class FilesystemStartupStopError extends AggregateError {
   constructor(failure: unknown, stop: unknown) {
     super([failure, stop], "filesystem startup failed and its Workers could not be stopped", {
       cause: failure,
-    });
+    })
   }
 }
 
@@ -442,7 +442,7 @@ export class FilesystemStartupStopError extends AggregateError {
  */
 export function attemptStop(stop: () => void | Promise<void>): void {
   try {
-    void stop()?.catch(() => {});
+    void stop()?.catch(() => {})
   } catch {
     // Retried, and reported, by disposal.
   }
@@ -451,9 +451,9 @@ export function attemptStop(stop: () => void | Promise<void>): void {
 /** Stops what a failed startup started; a stop that throws replaces `failure` with proof of it. */
 export function stopAfterFailure(failure: unknown, stop: () => void | Promise<void>): void {
   try {
-    void stop()?.catch(() => {});
+    void stop()?.catch(() => {})
   } catch (error) {
-    throw new FilesystemStartupStopError(failure, error);
+    throw new FilesystemStartupStopError(failure, error)
   }
 }
 
@@ -462,8 +462,8 @@ export async function lookupPathOnHost(
   readyPromise: Promise<void>,
   path: string,
 ): Promise<Entry | undefined> {
-  await readyPromise;
-  return host.lookup(absolutePath(path));
+  await readyPromise
+  return host.lookup(absolutePath(path))
 }
 
 export async function resolvePathOnHost(
@@ -471,12 +471,12 @@ export async function resolvePathOnHost(
   readyPromise: Promise<void>,
   path: string,
 ) {
-  await readyPromise;
+  await readyPromise
   try {
-    return await host.resolvePath(path);
+    return await host.resolvePath(path)
   } catch (err) {
-    if (isVfsErrnoError(err)) throw new FilesystemError(fsErrno(err), err.message);
-    throw err;
+    if (isVfsErrnoError(err)) throw new FilesystemError(fsErrno(err), err.message)
+    throw err
   }
 }
 
@@ -486,12 +486,12 @@ export async function acquireExecutableLeaseOnHost(
   path: string,
   cwd?: ExecutableCwdContext,
 ): Promise<HostAcquiredExecutableLease | undefined> {
-  await readyPromise;
+  await readyPromise
   try {
-    return await host.acquireExecutableLease(path, cwd);
+    return await host.acquireExecutableLease(path, cwd)
   } catch (err) {
-    if (isVfsErrnoError(err)) throw new FilesystemError(fsErrno(err), err.message);
-    throw err;
+    if (isVfsErrnoError(err)) throw new FilesystemError(fsErrno(err), err.message)
+    throw err
   }
 }
 
@@ -501,12 +501,12 @@ export async function readExecutableLeaseOnHost(
   leaseId: number,
   maxBytes: number,
 ): Promise<Uint8Array<ArrayBuffer>> {
-  await readyPromise;
+  await readyPromise
   try {
-    return await host.readExecutableLease(leaseId, maxBytes);
+    return await host.readExecutableLease(leaseId, maxBytes)
   } catch (err) {
-    if (isVfsErrnoError(err)) throw new FilesystemError(fsErrno(err), err.message);
-    throw err;
+    if (isVfsErrnoError(err)) throw new FilesystemError(fsErrno(err), err.message)
+    throw err
   }
 }
 
@@ -515,12 +515,12 @@ export async function releaseExecutableLeaseOnHost(
   readyPromise: Promise<void>,
   leaseId: number,
 ): Promise<void> {
-  await readyPromise;
+  await readyPromise
   try {
-    await host.releaseExecutableLease(leaseId);
+    await host.releaseExecutableLease(leaseId)
   } catch (err) {
-    if (isVfsErrnoError(err)) throw new FilesystemError(fsErrno(err), err.message);
-    throw err;
+    if (isVfsErrnoError(err)) throw new FilesystemError(fsErrno(err), err.message)
+    throw err
   }
 }
 
@@ -530,12 +530,12 @@ export async function probeExecutableOnHost(
   path: string,
   cwd?: ExecutableCwdContext,
 ): Promise<HostExecutableProbe | undefined> {
-  await readyPromise;
+  await readyPromise
   try {
-    return await host.probeExecutable(path, cwd);
+    return await host.probeExecutable(path, cwd)
   } catch (err) {
-    if (isVfsErrnoError(err)) throw new FilesystemError(fsErrno(err), err.message);
-    throw err;
+    if (isVfsErrnoError(err)) throw new FilesystemError(fsErrno(err), err.message)
+    throw err
   }
 }
 
@@ -544,12 +544,12 @@ export async function statFileIdentityOnHost(
   readyPromise: Promise<void>,
   path: string,
 ): Promise<HostFileIdentityRevision | undefined> {
-  await readyPromise;
+  await readyPromise
   try {
-    return await host.statFileIdentity(absolutePath(path));
+    return await host.statFileIdentity(absolutePath(path))
   } catch (err) {
-    if (isVfsErrnoError(err)) throw new FilesystemError(fsErrno(err), err.message);
-    throw err;
+    if (isVfsErrnoError(err)) throw new FilesystemError(fsErrno(err), err.message)
+    throw err
   }
 }
 
@@ -558,12 +558,12 @@ export async function listFilesOnHost(
   readyPromise: Promise<void>,
   path: string,
 ): Promise<string[]> {
-  await readyPromise;
+  await readyPromise
   try {
-    return Array.from(await host.listFiles(absolutePath(path)));
+    return Array.from(await host.listFiles(absolutePath(path)))
   } catch (err) {
-    if (isVfsErrnoError(err) && err.errno === Errno.ENOENT) return [];
-    throw err;
+    if (isVfsErrnoError(err) && err.errno === Errno.ENOENT) return []
+    throw err
   }
 }
 
@@ -572,8 +572,8 @@ export async function mkdirpOnHost(
   readyPromise: Promise<void>,
   path: string,
 ): Promise<void> {
-  await readyPromise;
-  await host.mkdir(absolutePath(path), { recursive: true, mode: 0o755 });
+  await readyPromise
+  await host.mkdir(absolutePath(path), { recursive: true, mode: 0o755 })
 }
 
 export async function initProcessCwdOnHost(
@@ -582,26 +582,26 @@ export async function initProcessCwdOnHost(
   cwd: string,
   isDisposed: () => boolean,
 ): Promise<{ readonly commit: () => Promise<void>; readonly rollback: () => Promise<void> }> {
-  let txId: number;
+  let txId: number
   try {
-    txId = await host.initProcessCwd(identity.contextKey, cwd, identity.caller);
+    txId = await host.initProcessCwd(identity.contextKey, cwd, identity.caller)
   } catch (error) {
     if (isVfsErrnoError(error)) {
-      throw new FilesystemError(fsErrno(error), error.message);
+      throw new FilesystemError(fsErrno(error), error.message)
     }
-    throw error;
+    throw error
   }
-  let settled = false;
+  let settled = false
   return {
     commit: async () => {
-      if (settled || isDisposed()) return;
-      settled = true;
-      await host.commitProcessCwd(txId).catch(() => {});
+      if (settled || isDisposed()) return
+      settled = true
+      await host.commitProcessCwd(txId).catch(() => {})
     },
     rollback: async () => {
-      if (settled || isDisposed()) return;
-      settled = true;
-      await host.rollbackProcessCwd(txId).catch(() => {});
+      if (settled || isDisposed()) return
+      settled = true
+      await host.rollbackProcessCwd(txId).catch(() => {})
     },
-  };
+  }
 }

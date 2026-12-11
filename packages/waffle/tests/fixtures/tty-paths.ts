@@ -11,6 +11,6 @@ export const TTY = {
   hostCpuLoop: "/bin/tty-host-cpu-loop",
   hostOutputFlood: "/bin/tty-host-output-flood",
   hostDelayedReader: "/bin/tty-host-delayed-reader",
-} as const;
+} as const
 
-export const TTY_SCENARIOS: readonly string[] = [TTY.duplex, TTY.ctrlc, TTY.grandchild, TTY.poll];
+export const TTY_SCENARIOS: readonly string[] = [TTY.duplex, TTY.ctrlc, TTY.grandchild, TTY.poll]

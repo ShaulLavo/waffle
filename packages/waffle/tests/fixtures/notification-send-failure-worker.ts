@@ -1,50 +1,50 @@
-import type { NotificationConnection } from "../../browser/notification-relay.js";
-import { VfsRuntimeClient, type VfsConnection } from "../../vfs/runtime-bridge.js";
+import type { NotificationConnection } from "../../browser/notification-relay.js"
+import { VfsRuntimeClient, type VfsConnection } from "../../vfs/runtime-bridge.js"
 
-const post = MessagePort.prototype.postMessage;
-const close = MessagePort.prototype.close;
-let closes = 0;
+const post = MessagePort.prototype.postMessage
+const close = MessagePort.prototype.close
+let closes = 0
 MessagePort.prototype.postMessage = function (
   message: unknown,
   transfer: Transferable[] | StructuredSerializeOptions = [],
 ): void {
   if (message && typeof message === "object" && "type" in message && message.type === "dispose")
-    throw new Error("dispose send failed");
-  Reflect.apply(post, this, [message, transfer]);
-};
+    throw new Error("dispose send failed")
+  Reflect.apply(post, this, [message, transfer])
+}
 MessagePort.prototype.close = function (): void {
-  closes++;
-  Reflect.apply(close, this, []);
-};
+  closes++
+  Reflect.apply(close, this, [])
+}
 
 globalThis.onmessage = ({
   data,
 }: MessageEvent<{ filesystem: VfsConnection; notifications: NotificationConnection }>) => {
   void run(data).catch((error) =>
     globalThis.postMessage({ type: "send-failure", error: String(error) }),
-  );
-};
+  )
+}
 
 async function run(data: {
-  filesystem: VfsConnection;
-  notifications: NotificationConnection;
+  filesystem: VfsConnection
+  notifications: NotificationConnection
 }): Promise<void> {
-  const { NotificationWaitScope } = await import("../../browser/notification-wait.js");
-  const fs = new VfsRuntimeClient(data.filesystem);
-  const scope = new NotificationWaitScope(data.notifications, fs);
+  const { NotificationWaitScope } = await import("../../browser/notification-wait.js")
+  const fs = new VfsRuntimeClient(data.filesystem)
+  const scope = new NotificationWaitScope(data.notifications, fs)
   const arm = scope.arm().then(
     () => "armed",
     (error: unknown) => String(error),
-  );
+  )
   try {
-    let error: unknown;
+    let error: unknown
     try {
-      scope.dispose();
+      scope.dispose()
     } catch (failure) {
-      error = failure;
+      error = failure
     }
-    await scope.closed;
-    const rejection = await arm;
+    await scope.closed
+    const rejection = await arm
     globalThis.postMessage({
       type: "send-failure",
       failure: String(error),
@@ -52,8 +52,8 @@ async function run(data: {
       rejection,
       fenced: Atomics.load(data.notifications.state, 1),
       sequence: Atomics.load(data.notifications.state, 0),
-    });
+    })
   } finally {
-    fs.dispose();
+    fs.dispose()
   }
 }

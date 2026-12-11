@@ -1,7 +1,7 @@
-import { setDefaultTimeout, test } from "bun:test";
-import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { setDefaultTimeout, test } from "bun:test"
+import assert from "node:assert/strict"
+import { execFileSync } from "node:child_process"
+import { createHash } from "node:crypto"
 import {
   cpSync,
   existsSync,
@@ -10,18 +10,18 @@ import {
   readFileSync,
   rmSync,
   writeFileSync,
-} from "node:fs";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { createDeterministicTarGz } from "../../../tools/tar-gz.ts";
-import { hasSysrootOutputs, wasiSysrootOutputs } from "../../../tools/wasi-libc-install.ts";
-import { packageProgramTools, programToolSources } from "../tooling/program-tools-package";
-import { SUBPROCESS_TEST_MS, testCap } from "./subprocess-caps.ts";
+} from "node:fs"
+import { tmpdir } from "node:os"
+import { join, resolve } from "node:path"
+import { createDeterministicTarGz } from "../../../tools/tar-gz.ts"
+import { hasSysrootOutputs, wasiSysrootOutputs } from "../../../tools/wasi-libc-install.ts"
+import { packageProgramTools, programToolSources } from "../tooling/program-tools-package"
+import { SUBPROCESS_TEST_MS, testCap } from "./subprocess-caps.ts"
 
-setDefaultTimeout(SUBPROCESS_TEST_MS);
+setDefaultTimeout(SUBPROCESS_TEST_MS)
 
-const packageRoot = resolve(import.meta.dir, "..");
-const repository = resolve(packageRoot, "../..");
+const packageRoot = resolve(import.meta.dir, "..")
+const repository = resolve(packageRoot, "../..")
 
 const consumer = `
 import assert from "node:assert/strict";
@@ -132,93 +132,90 @@ const features = Array.from(new TextEncoder().encode("not-supported"));
 const featurePayload = [15].concat(Array.from(new TextEncoder().encode("target_features")), [1, 43, features.length], features);
 writeFileSync(guest, Uint8Array.from(header.concat([0, featurePayload.length], featurePayload)));
 assert.throws(() => optimizer.optimizeProgram({ source: guest, destination: resolve(root, "out.wasm"), verify() {} }), /Unsupported program target feature/);
-`;
+`
 
-const prepareRemedy = "run `bun run prepare:package` after the final commit";
+const prepareRemedy = "run `bun run prepare:package` after the final commit"
 
 /** The pack copies the gitignored tools `prepare` staged; fail with the remedy when they are stale. */
 function assertPreparedForHead(): string {
-  const staged = join(packageRoot, "tooling/program");
-  const receiptPath = join(staged, "program-transformer.json");
-  assert.ok(existsSync(receiptPath), `Missing ${receiptPath}; ${prepareRemedy}.`);
+  const staged = join(packageRoot, "tooling/program")
+  const receiptPath = join(staged, "program-transformer.json")
+  assert.ok(existsSync(receiptPath), `Missing ${receiptPath}; ${prepareRemedy}.`)
   const head = execFileSync("git", ["rev-parse", "HEAD"], {
     cwd: repository,
     encoding: "utf8",
-  }).trim();
-  const { commit } = JSON.parse(readFileSync(receiptPath, "utf8")) as { commit: string };
+  }).trim()
+  const { commit } = JSON.parse(readFileSync(receiptPath, "utf8")) as { commit: string }
   assert.equal(
     commit,
     head,
     `Packaged program tools were prepared from ${commit}, but HEAD is ${head}; ${prepareRemedy}.`,
-  );
+  )
   for (const file of programToolSources)
     assert.deepEqual(
       readFileSync(join(staged, file)),
       readFileSync(join(repository, "tools", file)),
       `Packaged tooling/program/${file} differs from tools/${file}; ${prepareRemedy}.`,
-    );
-  return head;
+    )
+  return head
 }
 
 function checkWorkspacePrepare(scratch: string, installed: string): void {
-  const workspace = join(scratch, "packages/waffle");
-  cpSync(installed, workspace, { recursive: true });
-  mkdirSync(join(scratch, "tools"));
+  const workspace = join(scratch, "packages/waffle")
+  cpSync(installed, workspace, { recursive: true })
+  mkdirSync(join(scratch, "tools"))
   for (const file of programToolSources)
-    writeFileSync(join(scratch, "tools", file), "// foreign consumer helper\n");
-  const receipt = readFileSync(join(installed, "tooling/program/program-transformer.json"));
+    writeFileSync(join(scratch, "tools", file), "// foreign consumer helper\n")
+  const receipt = readFileSync(join(installed, "tooling/program/program-transformer.json"))
   execFileSync(process.execPath, [join(workspace, "prepare.ts")], {
     cwd: workspace,
     env: { ...process.env, CARGO: "/bin/false", WAFFLE_NETWORK_PREBUILT: "1" },
     stdio: "pipe",
-  });
+  })
   for (const directory of ["tooling/program", "dist/tooling/program"]) {
-    assert.deepEqual(readFileSync(join(workspace, directory, "program-transformer.json")), receipt);
+    assert.deepEqual(readFileSync(join(workspace, directory, "program-transformer.json")), receipt)
     for (const file of programToolSources)
       assert.deepEqual(
         readFileSync(join(workspace, directory, file)),
         readFileSync(join(installed, "tooling/program", file)),
-      );
+      )
   }
 }
 
 test(
   "packed build tools work without the repository in Node, Bun and a typed consumer",
   () => {
-    const head = assertPreparedForHead();
-    const scratch = mkdtempSync(join(tmpdir(), "waffle-build-tools-"));
+    const head = assertPreparedForHead()
+    const scratch = mkdtempSync(join(tmpdir(), "waffle-build-tools-"))
     try {
-      const installed = join(scratch, "node_modules/@waffle-os/runtime");
-      mkdirSync(installed, { recursive: true });
-      const archive = join(scratch, "waffle.tgz");
+      const installed = join(scratch, "node_modules/@waffle-os/runtime")
+      mkdirSync(installed, { recursive: true })
+      const archive = join(scratch, "waffle.tgz")
       execFileSync("bun", ["pm", "pack", "--ignore-scripts", "--filename", archive], {
         cwd: packageRoot,
         stdio: "pipe",
-      });
-      execFileSync("tar", ["-xzf", archive, "--strip-components=1", "-C", installed]);
+      })
+      execFileSync("tar", ["-xzf", archive, "--strip-components=1", "-C", installed])
       for (const file of programToolSources) {
-        const original = readFileSync(join(repository, "tools", file));
-        assert.deepEqual(readFileSync(join(installed, "tooling/program", file)), original);
-        assert.deepEqual(readFileSync(join(installed, "dist/tooling/program", file)), original);
+        const original = readFileSync(join(repository, "tools", file))
+        assert.deepEqual(readFileSync(join(installed, "tooling/program", file)), original)
+        assert.deepEqual(readFileSync(join(installed, "dist/tooling/program", file)), original)
       }
       for (const file of ["scripts/build-wasi-libc.sh", "scripts/wasi-libc.json"])
-        assert.deepEqual(
-          readFileSync(join(installed, file)),
-          readFileSync(join(packageRoot, file)),
-        );
+        assert.deepEqual(readFileSync(join(installed, file)), readFileSync(join(packageRoot, file)))
       execFileSync(process.execPath, [join(installed, "prepare.ts")], {
         cwd: installed,
         env: { ...process.env, CARGO: "/bin/false", WAFFLE_NETWORK_PREBUILT: "1" },
         stdio: "pipe",
-      });
-      writeFileSync(join(scratch, "package.json"), '{"type":"module","private":true}\n');
-      writeFileSync(join(scratch, "consumer.ts"), consumer);
+      })
+      writeFileSync(join(scratch, "package.json"), '{"type":"module","private":true}\n')
+      writeFileSync(join(scratch, "consumer.ts"), consumer)
       const provenance = JSON.parse(
         readFileSync(join(installed, "tooling/program/program-transformer.json"), "utf8"),
-      );
-      assert.equal(provenance.commit, head);
+      )
+      assert.equal(provenance.commit, head)
       // A consumer repository must not become the transformer's provenance.
-      execFileSync("git", ["init", "--quiet"], { cwd: scratch });
+      execFileSync("git", ["init", "--quiet"], { cwd: scratch })
       execFileSync(
         "git",
         [
@@ -233,8 +230,8 @@ test(
           "consumer",
         ],
         { cwd: scratch },
-      );
-      checkWorkspacePrepare(scratch, installed);
+      )
+      checkWorkspacePrepare(scratch, installed)
       for (const runtime of ["node", "bun"]) {
         execFileSync(runtime, ["consumer.ts"], {
           cwd: scratch,
@@ -248,7 +245,7 @@ test(
                 : "/tooling/program/program-build-tools.ts",
           },
           stdio: "pipe",
-        });
+        })
       }
       writeFileSync(
         join(scratch, "tsconfig.json"),
@@ -266,25 +263,25 @@ test(
           },
           files: ["consumer.ts"],
         }),
-      );
+      )
       execFileSync(join(packageRoot, "node_modules/.bin/tsc"), ["-p", scratch], {
         stdio: "inherit",
-      });
+      })
 
       // Standalone npm consumer (no Waffle checkout) runs packaged build-wasi-libc.sh with
       // GITHUB_ACTIONS=true, GITHUB_TOKEN, and cold CI_RELEASE_CACHE over GitHub-shaped fetch.
-      const standalone = mkdtempSync(join(tmpdir(), "waffle-standalone-libc-"));
+      const standalone = mkdtempSync(join(tmpdir(), "waffle-standalone-libc-"))
       try {
-        const standalonePkg = join(standalone, "pkg");
-        const standaloneSdk = join(standalone, "sdk");
-        const releaseCache = join(standalone, "release-cache");
-        const output = join(standalone, "sysroot");
-        mkdirSync(standalonePkg, { recursive: true });
-        mkdirSync(join(standaloneSdk, "bin"), { recursive: true });
-        mkdirSync(releaseCache, { recursive: true });
-        execFileSync("tar", ["-xzf", archive, "--strip-components=1", "-C", standalonePkg]);
-        writeFileSync(join(standaloneSdk, "VERSION"), "34.0\nwasi-libc: 2e6fb9d8ee0c\n");
-        writeFileSync(join(standaloneSdk, "bin/clang"), "#!/bin/sh\n", { mode: 0o755 });
+        const standalonePkg = join(standalone, "pkg")
+        const standaloneSdk = join(standalone, "sdk")
+        const releaseCache = join(standalone, "release-cache")
+        const output = join(standalone, "sysroot")
+        mkdirSync(standalonePkg, { recursive: true })
+        mkdirSync(join(standaloneSdk, "bin"), { recursive: true })
+        mkdirSync(releaseCache, { recursive: true })
+        execFileSync("tar", ["-xzf", archive, "--strip-components=1", "-C", standalonePkg])
+        writeFileSync(join(standaloneSdk, "VERSION"), "34.0\nwasi-libc: 2e6fb9d8ee0c\n")
+        writeFileSync(join(standaloneSdk, "bin/clang"), "#!/bin/sh\n", { mode: 0o755 })
         const tarEntries = wasiSysrootOutputs()
           .map((rel) => ({
             path: `sysroot/${rel}`,
@@ -297,26 +294,26 @@ test(
               bytes: Buffer.from(`${wasiSysrootOutputs().join("\n")}\n`),
               mode: 0o644,
             },
-          ]);
-        const sysrootTarGz = createDeterministicTarGz(tarEntries);
-        const sysrootSha = createHash("sha256").update(sysrootTarGz).digest("hex");
-        const pinPath = join(standalonePkg, "scripts/wasi-libc.json");
+          ])
+        const sysrootTarGz = createDeterministicTarGz(tarEntries)
+        const sysrootSha = createHash("sha256").update(sysrootTarGz).digest("hex")
+        const pinPath = join(standalonePkg, "scripts/wasi-libc.json")
         const pin = JSON.parse(readFileSync(pinPath, "utf8")) as {
-          repository: string;
-          tag: string;
-          sysroots: Record<string, { asset: string; sha256: string }>;
-        };
-        const sysroot = { ...pin.sysroots["wasm32-wasip1"]!, sha256: sysrootSha };
-        const patchedPin = { ...pin, sysroots: { ...pin.sysroots, "wasm32-wasip1": sysroot } };
-        writeFileSync(pinPath, `${JSON.stringify(patchedPin, null, 2)}\n`);
-        const tarPath = join(standalone, "fixture-sysroot.tar.gz");
-        writeFileSync(tarPath, sysrootTarGz);
-        const fetchLog = join(standalone, "fetch-log.json");
-        const preloadPath = join(standalone, "fetch-preload.mjs");
-        const assetName = sysroot.asset;
-        const apiUrl = `https://api.github.com/repos/${patchedPin.repository}/releases/tags/${patchedPin.tag}`;
-        const assetApiUrl = `https://api.github.com/repos/${patchedPin.repository}/releases/assets/99`;
-        const signedUrl = "https://release-assets.githubusercontent.com/waffle-sysroot?sig=test";
+          repository: string
+          tag: string
+          sysroots: Record<string, { asset: string; sha256: string }>
+        }
+        const sysroot = { ...pin.sysroots["wasm32-wasip1"]!, sha256: sysrootSha }
+        const patchedPin = { ...pin, sysroots: { ...pin.sysroots, "wasm32-wasip1": sysroot } }
+        writeFileSync(pinPath, `${JSON.stringify(patchedPin, null, 2)}\n`)
+        const tarPath = join(standalone, "fixture-sysroot.tar.gz")
+        writeFileSync(tarPath, sysrootTarGz)
+        const fetchLog = join(standalone, "fetch-log.json")
+        const preloadPath = join(standalone, "fetch-preload.mjs")
+        const assetName = sysroot.asset
+        const apiUrl = `https://api.github.com/repos/${patchedPin.repository}/releases/tags/${patchedPin.tag}`
+        const assetApiUrl = `https://api.github.com/repos/${patchedPin.repository}/releases/assets/99`
+        const signedUrl = "https://release-assets.githubusercontent.com/waffle-sysroot?sig=test"
         writeFileSync(
           preloadPath,
           `import { readFileSync, writeFileSync } from "node:fs";
@@ -338,7 +335,7 @@ globalThis.fetch = async (input, init) => {
   return new Response("unexpected url: " + url, { status: 404 });
 };
 `,
-        );
+        )
         execFileSync("bash", [join(standalonePkg, "scripts/build-wasi-libc.sh"), output], {
           cwd: standalone,
           env: {
@@ -352,46 +349,46 @@ globalThis.fetch = async (input, init) => {
             NODE_OPTIONS: `--import=${preloadPath}`,
           },
           stdio: "pipe",
-        });
-        assert.equal(hasSysrootOutputs(output), true);
+        })
+        assert.equal(hasSysrootOutputs(output), true)
         assert.equal(
           readFileSync(join(output, "lib/wasm32-wasip1/libc.a"), "utf8"),
           "standalone:lib/wasm32-wasip1/libc.a\n",
-        );
+        )
         const requests = JSON.parse(readFileSync(fetchLog, "utf8")) as Array<{
-          url: string;
-          auth: string | null;
-        }>;
+          url: string
+          auth: string | null
+        }>
         assert.deepEqual(requests, [
           { url: apiUrl, auth: "Bearer fixture-token" },
           { url: assetApiUrl, auth: "Bearer fixture-token" },
           { url: signedUrl, auth: null },
-        ]);
-        assert.equal(existsSync(join(standalone, "tools")), false);
+        ])
+        assert.equal(existsSync(join(standalone, "tools")), false)
       } finally {
-        rmSync(standalone, { recursive: true, force: true });
+        rmSync(standalone, { recursive: true, force: true })
       }
     } finally {
-      rmSync(scratch, { recursive: true, force: true });
+      rmSync(scratch, { recursive: true, force: true })
     }
   },
   testCap(11),
-);
+)
 
 test.each(["consumer", "waffle-monorepo"])(
   "workspace-shaped consumers preserve packaged tools (%s)",
   (name) => {
-    const scratch = mkdtempSync(join(tmpdir(), "waffle-tool-workspace-"));
+    const scratch = mkdtempSync(join(tmpdir(), "waffle-tool-workspace-"))
     try {
-      const installed = join(scratch, "packages/waffle");
-      const staged = join(installed, "tooling/program");
-      mkdirSync(staged, { recursive: true });
-      mkdirSync(join(scratch, "tools"));
-      writeFileSync(join(scratch, "package.json"), JSON.stringify({ name, private: true }));
-      execFileSync("git", ["init", "--quiet"], { cwd: scratch });
+      const installed = join(scratch, "packages/waffle")
+      const staged = join(installed, "tooling/program")
+      mkdirSync(staged, { recursive: true })
+      mkdirSync(join(scratch, "tools"))
+      writeFileSync(join(scratch, "package.json"), JSON.stringify({ name, private: true }))
+      execFileSync("git", ["init", "--quiet"], { cwd: scratch })
       execFileSync("git", ["remote", "add", "origin", "https://github.com/example/consumer.git"], {
         cwd: scratch,
-      });
+      })
       execFileSync(
         "git",
         [
@@ -406,21 +403,21 @@ test.each(["consumer", "waffle-monorepo"])(
           "consumer",
         ],
         { cwd: scratch },
-      );
+      )
       for (const file of programToolSources) {
-        writeFileSync(join(staged, file), "packaged " + file);
-        writeFileSync(join(scratch, "tools", file), "consumer " + file);
+        writeFileSync(join(staged, file), "packaged " + file)
+        writeFileSync(join(scratch, "tools", file), "consumer " + file)
       }
-      const metadata = join(staged, "program-transformer.json");
-      const receipt = '{"commit":"' + "a".repeat(40) + '"}\n';
-      writeFileSync(metadata, receipt);
-      packageProgramTools(installed);
+      const metadata = join(staged, "program-transformer.json")
+      const receipt = '{"commit":"' + "a".repeat(40) + '"}\n'
+      writeFileSync(metadata, receipt)
+      packageProgramTools(installed)
       for (const file of programToolSources)
-        assert.equal(readFileSync(join(staged, file), "utf8"), "packaged " + file);
-      assert.equal(readFileSync(metadata, "utf8"), receipt);
+        assert.equal(readFileSync(join(staged, file), "utf8"), "packaged " + file)
+      assert.equal(readFileSync(metadata, "utf8"), receipt)
     } finally {
-      rmSync(scratch, { recursive: true, force: true });
+      rmSync(scratch, { recursive: true, force: true })
     }
   },
   testCap(3),
-);
+)

@@ -1,28 +1,28 @@
-import { bootstrapLookupScript } from "./bootstrap-lookup-script.ts";
-import { existsSync } from "node:fs";
-import { cp, mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { NETWORK_ASSETS } from "./build-network.js";
-import { assertWasiLibcBuildInputs, wasiLibcBuildInputs } from "./package-inputs.js";
-import { CommandCleanupError, confirmsRetirement, startOwned } from "../scripts/owned-command.ts";
+import { bootstrapLookupScript } from "./bootstrap-lookup-script.ts"
+import { existsSync } from "node:fs"
+import { cp, mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join, resolve } from "node:path"
+import { NETWORK_ASSETS } from "./build-network.js"
+import { assertWasiLibcBuildInputs, wasiLibcBuildInputs } from "./package-inputs.js"
+import { CommandCleanupError, confirmsRetirement, startOwned } from "../scripts/owned-command.ts"
 
-const packageRoot = resolve(import.meta.dir, "..");
+const packageRoot = resolve(import.meta.dir, "..")
 
 function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
+  return value !== null && typeof value === "object" && !Array.isArray(value)
 }
 
 function record(value: unknown): Record<string, unknown> {
-  if (!isRecord(value)) throw new Error("expected package mapping");
-  return value;
+  if (!isRecord(value)) throw new Error("expected package mapping")
+  return value
 }
 
 function verifyExportTargets(root: string, entry: Record<string, unknown>): void {
   for (const target of Object.values(entry)) {
     if (typeof target !== "string" || !target.startsWith("./"))
-      throw new Error("invalid export target");
-    if (!existsSync(join(root, target))) throw new Error(`archive is missing export ${target}`);
+      throw new Error("invalid export target")
+    if (!existsSync(join(root, target))) throw new Error(`archive is missing export ${target}`)
   }
 }
 
@@ -30,10 +30,10 @@ async function runCommand(
   command: string,
   args: readonly string[],
   options: {
-    cwd?: string;
-    env?: NodeJS.ProcessEnv;
-    signal: AbortSignal;
-    timeoutMs?: number;
+    cwd?: string
+    env?: NodeJS.ProcessEnv
+    signal: AbortSignal
+    timeoutMs?: number
   },
 ): Promise<string> {
   const result = await startOwned([command].concat(args), {
@@ -42,13 +42,13 @@ async function runCommand(
     output: "pipe",
     signal: options.signal,
     timeoutMs: options.timeoutMs ?? 600_000,
-  }).result;
-  if (result.exitCode === 0 && !result.stopped) return result.stdout;
-  const detail = [result.stderr.trim(), result.stdout.trim()].filter(Boolean).join("\n");
+  }).result
+  if (result.exitCode === 0 && !result.stopped) return result.stdout
+  const detail = [result.stderr.trim(), result.stdout.trim()].filter(Boolean).join("\n")
   const status = result.stopped
     ? `${result.exitCode}, interrupted or timed out`
-    : String(result.exitCode);
-  throw new Error(`${command} ${args.join(" ")} failed (${status})${detail ? `:\n${detail}` : ""}`);
+    : String(result.exitCode)
+  throw new Error(`${command} ${args.join(" ")} failed (${status})${detail ? `:\n${detail}` : ""}`)
 }
 
 async function runPhaseTask(
@@ -57,11 +57,11 @@ async function runPhaseTask(
   recordError: (error: unknown) => void,
 ): Promise<void> {
   try {
-    await task(controller.signal);
+    await task(controller.signal)
   } catch (error) {
-    recordError(error);
-    controller.abort(error);
-    throw error;
+    recordError(error)
+    controller.abort(error)
+    throw error
   }
 }
 
@@ -69,99 +69,99 @@ async function executeTarballPhase(
   phase: readonly ((signal: AbortSignal) => Promise<void>)[],
   controller: AbortController,
 ): Promise<{ readonly cleanupFailed: boolean }> {
-  controller.signal.throwIfAborted();
-  let firstError: unknown;
-  let hasError = false;
+  controller.signal.throwIfAborted()
+  let firstError: unknown
+  let hasError = false
   const recordError = (error: unknown) => {
-    if (hasError) return;
-    hasError = true;
-    firstError = error;
-  };
+    if (hasError) return
+    hasError = true
+    firstError = error
+  }
   const settled = await Promise.allSettled(
     phase.map((task) => runPhaseTask(task, controller, recordError)),
-  );
+  )
   const cleanupFailed = settled.some(
     (result) => result.status === "rejected" && result.reason instanceof CommandCleanupError,
-  );
+  )
   if (hasError) {
-    throw Object.assign(new Error("phase failed"), { cause: firstError, cleanupFailed });
+    throw Object.assign(new Error("phase failed"), { cause: firstError, cleanupFailed })
   }
-  controller.signal.throwIfAborted();
-  return { cleanupFailed };
+  controller.signal.throwIfAborted()
+  return { cleanupFailed }
 }
 
 async function finishTarballScratch(
   scratch: string,
   safeToRemove: boolean,
   options: {
-    removeScratch?: (path: string) => Promise<void>;
-    onRetained?: (path: string) => void;
+    removeScratch?: (path: string) => Promise<void>
+    onRetained?: (path: string) => void
   },
 ): Promise<void> {
   if (safeToRemove) {
-    const remove = options.removeScratch ?? ((path) => rm(path, { recursive: true, force: true }));
-    await remove(scratch);
-    return;
+    const remove = options.removeScratch ?? ((path) => rm(path, { recursive: true, force: true }))
+    await remove(scratch)
+    return
   }
   const report =
     options.onRetained ??
-    ((path) => console.error(`Cleanup did not finish; retained scratch: ${path}`));
-  report(scratch);
+    ((path) => console.error(`Cleanup did not finish; retained scratch: ${path}`))
+  report(scratch)
 }
 
 export async function runTarballPhases(
   scratch: string,
   phases: readonly (readonly ((signal: AbortSignal) => Promise<void>)[])[],
   options: {
-    signal?: AbortSignal;
-    retirementConfirmed?: () => boolean;
-    removeScratch?: (path: string) => Promise<void>;
-    onRetained?: (path: string) => void;
+    signal?: AbortSignal
+    retirementConfirmed?: () => boolean
+    removeScratch?: (path: string) => Promise<void>
+    onRetained?: (path: string) => void
   } = {},
 ): Promise<{ removed: boolean }> {
-  const controller = new AbortController();
-  const external = options.signal;
-  const onExternalAbort = () => controller.abort(external?.reason);
-  if (external?.aborted) controller.abort(external.reason);
-  else external?.addEventListener("abort", onExternalAbort, { once: true });
-  let safeToRemove = (options.retirementConfirmed ?? confirmsRetirement)();
-  let phaseError: unknown;
-  let hasPhaseError = false;
+  const controller = new AbortController()
+  const external = options.signal
+  const onExternalAbort = () => controller.abort(external?.reason)
+  if (external?.aborted) controller.abort(external.reason)
+  else external?.addEventListener("abort", onExternalAbort, { once: true })
+  let safeToRemove = (options.retirementConfirmed ?? confirmsRetirement)()
+  let phaseError: unknown
+  let hasPhaseError = false
   try {
     for (const phase of phases) {
-      const outcome = await executeTarballPhase(phase, controller);
-      if (outcome.cleanupFailed) safeToRemove = false;
+      const outcome = await executeTarballPhase(phase, controller)
+      if (outcome.cleanupFailed) safeToRemove = false
     }
-    controller.signal.throwIfAborted();
+    controller.signal.throwIfAborted()
   } catch (error) {
-    hasPhaseError = true;
+    hasPhaseError = true
     if (error instanceof Error && "cleanupFailed" in error) {
-      if ((error as { cleanupFailed?: boolean }).cleanupFailed) safeToRemove = false;
-      phaseError = error.cause;
+      if ((error as { cleanupFailed?: boolean }).cleanupFailed) safeToRemove = false
+      phaseError = error.cause
     } else {
-      phaseError = error;
+      phaseError = error
     }
   }
   try {
-    await finishTarballScratch(scratch, safeToRemove, options);
+    await finishTarballScratch(scratch, safeToRemove, options)
   } finally {
-    external?.removeEventListener("abort", onExternalAbort);
+    external?.removeEventListener("abort", onExternalAbort)
   }
-  if (hasPhaseError) throw phaseError;
-  controller.signal.throwIfAborted();
-  return { removed: safeToRemove };
+  if (hasPhaseError) throw phaseError
+  controller.signal.throwIfAborted()
+  return { removed: safeToRemove }
 }
 
 async function packRuntime(archiveDirectory: string, signal: AbortSignal): Promise<string> {
-  await mkdir(archiveDirectory);
+  await mkdir(archiveDirectory)
   await runCommand("bun", ["pm", "pack", "--destination", archiveDirectory], {
     cwd: packageRoot,
     signal,
-  });
-  const archives = (await readdir(archiveDirectory)).filter((entry) => entry.endsWith(".tgz"));
+  })
+  const archives = (await readdir(archiveDirectory)).filter((entry) => entry.endsWith(".tgz"))
   if (archives.length !== 1)
-    throw new Error(`expected one package archive, found ${archives.length}`);
-  return join(archiveDirectory, archives[0]!);
+    throw new Error(`expected one package archive, found ${archives.length}`)
+  return join(archiveDirectory, archives[0]!)
 }
 
 async function prepareArchive(
@@ -171,12 +171,12 @@ async function prepareArchive(
   retained: string | undefined,
   signal: AbortSignal,
 ): Promise<{ archive: string; packedRoot: string; nodeSpecifiers: string[] }> {
-  await Promise.all([mkdir(extractDirectory), mkdir(consumerDirectory)]);
-  const archive = retained ? resolve(retained) : await packRuntime(archiveDirectory, signal);
-  await runCommand("tar", ["-xzf", archive, "-C", extractDirectory], { signal });
-  const packedRoot = join(extractDirectory, "package");
+  await Promise.all([mkdir(extractDirectory), mkdir(consumerDirectory)])
+  const archive = retained ? resolve(retained) : await packRuntime(archiveDirectory, signal)
+  await runCommand("tar", ["-xzf", archive, "-C", extractDirectory], { signal })
+  const packedRoot = join(extractDirectory, "package")
   // Test files, the tests/ directory and GPU code-generation inputs are never loaded by a consumer.
-  const listing = (await runCommand("tar", ["-tzf", archive], { signal })).split("\n");
+  const listing = (await runCommand("tar", ["-tzf", archive], { signal })).split("\n")
   const unwanted = listing.filter(
     (entry) =>
       entry.endsWith(".test.ts") ||
@@ -185,8 +185,8 @@ async function prepareArchive(
       entry === "package/browser/gpu/upstream/webgpu.yml" ||
       entry === "package/browser/gpu/stream.json" ||
       entry === "package/browser/gpu/method-coverage.json",
-  );
-  if (unwanted.length > 0) throw new Error(`package includes ${unwanted.slice(0, 5).join(", ")}`);
+  )
+  if (unwanted.length > 0) throw new Error(`package includes ${unwanted.slice(0, 5).join(", ")}`)
   const required = [
     "package.json",
     "LICENSE",
@@ -216,39 +216,39 @@ async function prepareArchive(
       "tooling/network-translator/package.json",
       "tooling/network-translator/bun.lock",
     ],
-  );
+  )
   for (const path of required) {
-    if (!existsSync(join(packedRoot, path))) throw new Error(`archive is missing ${path}`);
+    if (!existsSync(join(packedRoot, path))) throw new Error(`archive is missing ${path}`)
   }
   if (!(await readFile(join(packedRoot, "LICENSE"), "utf8")).startsWith("MIT License"))
-    throw new Error("archive has the wrong MIT license");
+    throw new Error("archive has the wrong MIT license")
   if (
     !(await readFile(join(packedRoot, "LICENSES/Apache-2.0.txt"), "utf8")).includes(
       "Apache License",
     )
   )
-    throw new Error("archive has the wrong upstream license notice");
-  assertWasiLibcBuildInputs(packedRoot);
+    throw new Error("archive has the wrong upstream license notice")
+  assertWasiLibcBuildInputs(packedRoot)
   for (const input of wasiLibcBuildInputs) {
-    const sourceInput = await readFile(join(packageRoot, input));
-    const packedInput = await readFile(join(packedRoot, input));
-    if (!sourceInput.equals(packedInput)) throw new Error(`archive changed ${input} bytes`);
+    const sourceInput = await readFile(join(packageRoot, input))
+    const packedInput = await readFile(join(packedRoot, input))
+    if (!sourceInput.equals(packedInput)) throw new Error(`archive changed ${input} bytes`)
   }
-  const metadata = record(JSON.parse(await readFile(join(packedRoot, "package.json"), "utf8")));
-  const peers = record(metadata.peerDependencies);
-  const peerMeta = record(record(metadata.peerDependenciesMeta).playwright);
+  const metadata = record(JSON.parse(await readFile(join(packedRoot, "package.json"), "utf8")))
+  const peers = record(metadata.peerDependencies)
+  const peerMeta = record(record(metadata.peerDependenciesMeta).playwright)
   if (typeof peers.playwright !== "string" || peerMeta.optional !== true)
-    throw new Error("packed Playwright peer must be optional");
-  const exports = record(metadata.exports);
-  const nodeSpecifiers: string[] = [];
+    throw new Error("packed Playwright peer must be optional")
+  const exports = record(metadata.exports)
+  const nodeSpecifiers: string[] = []
   for (const [key, target] of Object.entries(exports)) {
-    const entry = record(target);
-    verifyExportTargets(packedRoot, entry);
+    const entry = record(target)
+    verifyExportTargets(packedRoot, entry)
     // A Worker entry runs in a Worker thread (adapter/node-workers.ts); importing it is no check.
     if (typeof entry.node === "string" && !key.startsWith("./workers/"))
-      nodeSpecifiers.push(key === "." ? "@waffle-os/runtime" : `@waffle-os/runtime${key.slice(1)}`);
+      nodeSpecifiers.push(key === "." ? "@waffle-os/runtime" : `@waffle-os/runtime${key.slice(1)}`)
   }
-  return { archive, packedRoot, nodeSpecifiers };
+  return { archive, packedRoot, nodeSpecifiers }
 }
 
 async function packedConsumerSuite(
@@ -266,15 +266,15 @@ async function packedConsumerSuite(
       type: "module",
       dependencies: { "@waffle-os/runtime": `file:${archive}`, vite: "8.3.4" },
     }) + "\n",
-  );
+  )
   await runCommand(
     "bun",
     ["install", "--no-progress", "--ignore-scripts", "--linker=hoisted", "--backend=copyfile"],
     { cwd: consumerDirectory, signal },
-  );
-  assertWasiLibcBuildInputs(join(consumerDirectory, "node_modules/@waffle-os/runtime"));
-  await pageRunnerConsumer(consumerDirectory, signal);
-  await frameworkConsumer(consumerDirectory, "packed", signal);
+  )
+  assertWasiLibcBuildInputs(join(consumerDirectory, "node_modules/@waffle-os/runtime"))
+  await pageRunnerConsumer(consumerDirectory, signal)
+  await frameworkConsumer(consumerDirectory, "packed", signal)
   const nodeScript = `
     for (const specifier of ${JSON.stringify(nodeSpecifiers)}) await import(specifier);
     const { createRuntime } = await import("@waffle-os/runtime");
@@ -301,11 +301,11 @@ async function packedConsumerSuite(
     const network = (await loadNetworkModule()).create();
     try { if (network.call("net_listen", 40, 23456) !== 23456) throw new Error("packed network failed"); }
     finally { network.dispose(); }
-  `;
+  `
   await runCommand("node", ["--input-type=module", "--eval", nodeScript], {
     cwd: consumerDirectory,
     signal,
-  });
+  })
   await runCommand(
     "bun",
     [
@@ -313,16 +313,16 @@ async function packedConsumerSuite(
       'await import("@waffle-os/runtime"); await import("@waffle-os/runtime/adapter/worker");',
     ],
     { cwd: consumerDirectory, signal },
-  );
-  await mkdir(join(consumerDirectory, "src"));
+  )
+  await mkdir(join(consumerDirectory, "src"))
   await writeFile(
     join(consumerDirectory, "vite.config.ts"),
     'import { waffle } from "@waffle-os/runtime/vite";\nexport default { plugins: [waffle()] };\n',
-  );
+  )
   await writeFile(
     join(consumerDirectory, "index.html"),
     '<script type="module" src="/src/main.ts"></script>\n',
-  );
+  )
   await writeFile(
     join(consumerDirectory, "src/main.ts"),
     [
@@ -332,11 +332,11 @@ async function packedConsumerSuite(
       "const runtime = createRuntime({ programs: { onDemand: [program] } });",
       'try { await runtime.filesystem.writeFile("/hello", "world"); } finally { await runtime.dispose(); }',
     ].join("\n"),
-  );
+  )
   await runCommand("bun", ["run", "vite", "build", "--outDir", join(scratch, "vite-dist")], {
     cwd: consumerDirectory,
     signal,
-  });
+  })
 }
 
 function consumerCommand(
@@ -354,7 +354,7 @@ function consumerCommand(
       PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1",
       WAFFLE_NETWORK_PREBUILT: "1",
     },
-  });
+  })
 }
 const pageRunnerScript = `
   import { nativeMain, ownedDatabase } from "@waffle-os/runtime/testing/page-runner";
@@ -390,7 +390,7 @@ const pageRunnerScript = `
     if (path.startsWith("node:") || /playwright|network-relay|native-peer|browser-runner-lifecycle|storage-browser|host-storage-control|\\/(core|fs|proc|browser|network)\\//.test(path)) throw new Error("installed page graph leak " + path);
     if (!resolve(path).startsWith(process.cwd() + "/")) throw new Error("checkout dependency leak " + path);
   }
-`;
+`
 const adapterTypes = `
 import { runPageSuite, nativeMain, ownedDatabase, type SuiteAdapter, type NativeOptions, type PreparationContext, type Driver, type DriverPressControl, type HostKey, type HostCase, type AssetHoldCallback, type HeldAssetRequest, type HostPeer, type SuiteCase, type HostVerdict, type HostWorker, type HostRequestCallback } from "@waffle-os/runtime/testing/page-runner";
 import { isHostedPage, startPage, cleanupStorage, type PageSuite, type HostPageRun } from "@waffle-os/runtime/testing/page-runner/page";
@@ -525,14 +525,14 @@ export async function run(factory: (scratch: string) => Driver) {
   await nativeMain(adapter, ["--result", "/absolute/result.json"], options);
   return runPageSuite(adapter, factory, { resultPath: "/absolute/result.json", ...options });
 }
-`;
+`
 async function isolatedPlaywrightConsumer(
   scratch: string,
   archive: string,
   signal: AbortSignal,
 ): Promise<void> {
-  const directory = join(scratch, "isolated-consumer");
-  await mkdir(directory);
+  const directory = join(scratch, "isolated-consumer")
+  await mkdir(directory)
   await writeFile(
     join(directory, "package.json"),
     JSON.stringify({
@@ -542,15 +542,15 @@ async function isolatedPlaywrightConsumer(
       dependencies: { "@waffle-os/runtime": `file:${archive}`, playwright: "1.65.2" },
       devDependencies: { typescript: "7.0.2", "@types/bun": "1.4.4" },
     }),
-  );
+  )
   await writeFile(
     join(directory, "bunfig.toml"),
     '[install]\nlinker = "isolated"\nglobalStore = true\n',
-  );
+  )
   await writeFile(
     join(directory, "driver.ts"),
     'import { PlaywrightDriver } from "@waffle-os/runtime/testing/page-runner/playwright";\nvoid PlaywrightDriver;\n',
-  );
+  )
   await writeFile(
     join(directory, "tsconfig.json"),
     JSON.stringify({
@@ -566,28 +566,28 @@ async function isolatedPlaywrightConsumer(
       },
       files: ["driver.ts"],
     }),
-  );
+  )
   await consumerCommand(
     directory,
     "bun",
     ["install", "--no-progress", "--ignore-scripts", "--linker=isolated"],
     signal,
-  );
+  )
   await consumerCommand(
     directory,
     "bun",
     ["node_modules/typescript/bin/tsc", "-p", "tsconfig.json"],
     signal,
-  );
-  await consumerCommand(directory, "bun", ["driver.ts"], signal);
+  )
+  await consumerCommand(directory, "bun", ["driver.ts"], signal)
 }
 async function pageRunnerConsumer(directory: string, signal: AbortSignal): Promise<void> {
   await writeFile(
     join(directory, "page.ts"),
     'export { isHostedPage, startPage, cleanupStorage } from "@waffle-os/runtime/testing/page-runner/page";',
-  );
-  await writeFile(join(directory, "page-runner.ts"), pageRunnerScript);
-  await consumerCommand(directory, "bun", ["page-runner.ts"], signal);
+  )
+  await writeFile(join(directory, "page-runner.ts"), pageRunnerScript)
+  await consumerCommand(directory, "bun", ["page-runner.ts"], signal)
   await consumerCommand(
     directory,
     "node",
@@ -602,17 +602,17 @@ async function pageRunnerConsumer(directory: string, signal: AbortSignal): Promi
   `,
     ],
     signal,
-  );
-  const manifestPath = join(directory, "package.json");
-  const manifest = record(JSON.parse(await readFile(manifestPath, "utf8")));
-  manifest.devDependencies = { playwright: "1.65.2", typescript: "7.0.2", "@types/bun": "1.4.4" };
-  await writeFile(manifestPath, JSON.stringify(manifest));
+  )
+  const manifestPath = join(directory, "package.json")
+  const manifest = record(JSON.parse(await readFile(manifestPath, "utf8")))
+  manifest.devDependencies = { playwright: "1.65.2", typescript: "7.0.2", "@types/bun": "1.4.4" }
+  await writeFile(manifestPath, JSON.stringify(manifest))
   await consumerCommand(
     directory,
     "bun",
     ["install", "--no-progress", "--ignore-scripts", "--linker=hoisted", "--backend=copyfile"],
     signal,
-  );
+  )
   await consumerCommand(
     directory,
     "bun",
@@ -626,16 +626,16 @@ async function pageRunnerConsumer(directory: string, signal: AbortSignal): Promi
   `,
     ],
     signal,
-  );
+  )
   // The tarball has no tests/ directory, so every exported helper must load on its own.
   const installedManifest = record(
     JSON.parse(
       await readFile(join(directory, "node_modules/@waffle-os/runtime/package.json"), "utf8"),
     ),
-  );
+  )
   const helperSpecifiers = Object.keys(record(installedManifest.exports))
     .filter((key) => key.startsWith("./testing/"))
-    .map((key) => `@waffle-os/runtime${key.slice(1)}`);
+    .map((key) => `@waffle-os/runtime${key.slice(1)}`)
   await consumerCommand(
     directory,
     "bun",
@@ -647,13 +647,13 @@ async function pageRunnerConsumer(directory: string, signal: AbortSignal): Promi
     `,
     ],
     signal,
-  );
+  )
   await writeFile(
     join(directory, "cleanup-errors.ts"),
     await readFile(join(import.meta.dir, "fixtures/page-runner-error-consumer.ts")),
-  );
-  await consumerCommand(directory, "bun", ["cleanup-errors.ts"], signal);
-  await writeFile(join(directory, "adapter.ts"), adapterTypes);
+  )
+  await consumerCommand(directory, "bun", ["cleanup-errors.ts"], signal)
+  await writeFile(join(directory, "adapter.ts"), adapterTypes)
   await writeFile(
     join(directory, "tsconfig.json"),
     JSON.stringify({
@@ -670,13 +670,13 @@ async function pageRunnerConsumer(directory: string, signal: AbortSignal): Promi
       },
       include: ["adapter.ts", "page.ts"],
     }),
-  );
+  )
   await consumerCommand(
     directory,
     "bun",
     ["node_modules/typescript/bin/tsc", "-p", "tsconfig.json"],
     signal,
-  );
+  )
 }
 
 async function frameworkConsumer(
@@ -699,15 +699,15 @@ async function frameworkConsumer(
   `,
     ],
     signal,
-  );
+  )
   // instrumentDocument walks up from the installed host file to the prepared bootstrap script.
-  await writeFile(join(directory, "bootstrap-lookup.mjs"), bootstrapLookupScript);
+  await writeFile(join(directory, "bootstrap-lookup.mjs"), bootstrapLookupScript)
   for (const runtime of ["node", "bun"])
-    await consumerCommand(directory, runtime, ["bootstrap-lookup.mjs"], signal);
+    await consumerCommand(directory, runtime, ["bootstrap-lookup.mjs"], signal)
   await writeFile(
     join(directory, "framework-page.ts"),
     'export { getFrameworkObservation } from "@waffle-os/runtime/testing/page-runner/framework-page";',
-  );
+  )
   await consumerCommand(
     directory,
     "bun",
@@ -723,9 +723,9 @@ async function frameworkConsumer(
   `,
     ],
     signal,
-  );
-  const manifestPath = join(directory, "package.json");
-  const manifest = record(JSON.parse(await readFile(manifestPath, "utf8")));
+  )
+  const manifestPath = join(directory, "package.json")
+  const manifest = record(JSON.parse(await readFile(manifestPath, "utf8")))
   manifest.devDependencies = {
     ...record(manifest.devDependencies),
     "@vitest/browser": "5.0.2",
@@ -733,18 +733,18 @@ async function frameworkConsumer(
     vitest: "5.0.2",
     webdriverio: "9.29.1",
     undici: "6.29.1",
-  };
-  await writeFile(manifestPath, JSON.stringify(manifest));
+  }
+  await writeFile(manifestPath, JSON.stringify(manifest))
   await consumerCommand(
     directory,
     "bun",
     ["install", "--ignore-scripts", "--linker=hoisted", "--backend=copyfile"],
     signal,
-  );
+  )
   await writeFile(
     join(directory, "framework-installed.ts"),
     await readFile(join(packageRoot, "tests/page-runner/framework-controls/installed.ts")),
-  );
+  )
   await writeFile(
     join(directory, "framework-tsconfig.json"),
     JSON.stringify({
@@ -762,21 +762,21 @@ async function frameworkConsumer(
       },
       include: ["framework-installed.ts", "framework-page.ts"],
     }),
-  );
+  )
   await consumerCommand(
     directory,
     "bun",
     ["node_modules/typescript/bin/tsc", "-p", "framework-tsconfig.json"],
     signal,
-  );
+  )
   for (const mode of ["unowned", "expired", "revoked", "malformed", "wrong-capabilities"]) {
     await runCommand("node", ["--experimental-strip-types", "framework-installed.ts"], {
       cwd: directory,
       signal,
       timeoutMs: 55_000,
       env: { ...process.env, NODE_PATH: "", W3_MODE: mode },
-    });
-    console.log(`waffle installed framework ${phase} ${mode}: checked finite abort`);
+    })
+    console.log(`waffle installed framework ${phase} ${mode}: checked finite abort`)
   }
 }
 async function sourceInstallParity(
@@ -785,13 +785,13 @@ async function sourceInstallParity(
   signal: AbortSignal,
 ): Promise<void> {
   const source = join(scratch, "source-package"),
-    consumer = join(scratch, "source-consumer");
+    consumer = join(scratch, "source-consumer")
   await cp(packedRoot, source, {
     recursive: true,
     filter: (path) => path !== join(packedRoot, "dist"),
-  });
-  await consumerCommand(source, "bun", ["prepare.ts"], signal);
-  await mkdir(consumer);
+  })
+  await consumerCommand(source, "bun", ["prepare.ts"], signal)
+  await mkdir(consumer)
   await writeFile(
     join(consumer, "package.json"),
     JSON.stringify({
@@ -801,26 +801,26 @@ async function sourceInstallParity(
       dependencies: { "@waffle-os/runtime": `file:${source}` },
       trustedDependencies: ["@waffle-os/runtime"],
     }),
-  );
+  )
   await consumerCommand(
     consumer,
     "bun",
     ["install", "--production", "--no-progress", "--linker=hoisted", "--backend=copyfile"],
     signal,
-  );
-  const installed = join(consumer, "node_modules/@waffle-os/runtime");
+  )
+  const installed = join(consumer, "node_modules/@waffle-os/runtime")
   if (!existsSync(join(installed, "dist/index.js")))
-    throw new Error("source preparation did not emit Node entries");
+    throw new Error("source preparation did not emit Node entries")
   if (!existsSync(join(installed, "dist/testing/page-runner/framework.js")))
-    throw new Error("source preparation did not emit the framework host");
-  const prepared = join(scratch, "source-prepared-node");
-  await rename(join(installed, "dist"), prepared);
+    throw new Error("source preparation did not emit the framework host")
+  const prepared = join(scratch, "source-prepared-node")
+  await rename(join(installed, "dist"), prepared)
   // Remove prepared output to prove all three testing entries use their source targets.
-  await pageRunnerConsumer(consumer, signal);
+  await pageRunnerConsumer(consumer, signal)
   // Installing explicit tooling can recopy prepared source files. W1 already ran without them.
-  await rm(join(installed, "dist"), { recursive: true, force: true });
-  await rename(prepared, join(installed, "dist"));
-  await frameworkConsumer(consumer, "source", signal);
+  await rm(join(installed, "dist"), { recursive: true, force: true })
+  await rename(prepared, join(installed, "dist"))
+  await frameworkConsumer(consumer, "source", signal)
 }
 
 async function networkInstallParity(
@@ -828,9 +828,9 @@ async function networkInstallParity(
   packedRoot: string,
   signal: AbortSignal,
 ): Promise<void> {
-  const noTools = join(scratch, "empty-tools");
-  const prepared = join(scratch, "prepared-offline");
-  await cp(packedRoot, prepared, { recursive: true });
+  const noTools = join(scratch, "empty-tools")
+  const prepared = join(scratch, "prepared-offline")
+  await cp(packedRoot, prepared, { recursive: true })
   await runCommand(process.execPath, ["prepare.ts"], {
     cwd: prepared,
     signal,
@@ -842,26 +842,26 @@ async function networkInstallParity(
       HTTP_PROXY: "http://127.0.0.1:1",
       HTTPS_PROXY: "http://127.0.0.1:1",
     },
-  });
-  if (existsSync(noTools)) throw Error("prepared archive provisioned compiler tools");
-  console.log("network install: prepared archive verified offline without compiler tools");
+  })
+  if (existsSync(noTools)) throw Error("prepared archive provisioned compiler tools")
+  console.log("network install: prepared archive verified offline without compiler tools")
 }
 
 async function main(): Promise<void> {
-  const scratch = await mkdtemp(join(tmpdir(), "waffle-tarball-"));
-  const archiveDirectory = join(scratch, "archive");
-  const extractDirectory = join(scratch, "extract");
-  const consumerDirectory = join(scratch, "consumer");
-  const controller = new AbortController();
-  let interruptedSignal: NodeJS.Signals | undefined;
+  const scratch = await mkdtemp(join(tmpdir(), "waffle-tarball-"))
+  const archiveDirectory = join(scratch, "archive")
+  const extractDirectory = join(scratch, "extract")
+  const consumerDirectory = join(scratch, "consumer")
+  const controller = new AbortController()
+  let interruptedSignal: NodeJS.Signals | undefined
   const onSignal = (signal: NodeJS.Signals) => {
-    interruptedSignal ??= signal;
-    controller.abort(new Error(`interrupted by ${signal}`));
-  };
-  process.on("SIGINT", onSignal);
-  process.on("SIGTERM", onSignal);
+    interruptedSignal ??= signal
+    controller.abort(new Error(`interrupted by ${signal}`))
+  }
+  process.on("SIGINT", onSignal)
+  process.on("SIGTERM", onSignal)
   try {
-    let prepared: { archive: string; packedRoot: string; nodeSpecifiers: string[] } | undefined;
+    let prepared: { archive: string; packedRoot: string; nodeSpecifiers: string[] } | undefined
     await runTarballPhases(
       scratch,
       [
@@ -873,7 +873,7 @@ async function main(): Promise<void> {
               consumerDirectory,
               process.argv[2],
               signal,
-            );
+            )
           },
         ],
         [
@@ -891,20 +891,20 @@ async function main(): Promise<void> {
         ],
       ],
       { signal: controller.signal },
-    );
-    console.log("waffle tarball smoke: pass");
+    )
+    console.log("waffle tarball smoke: pass")
   } catch (error) {
     if (interruptedSignal) {
-      process.exitCode = 128 + (interruptedSignal === "SIGINT" ? 2 : 15);
-      return;
+      process.exitCode = 128 + (interruptedSignal === "SIGINT" ? 2 : 15)
+      return
     }
-    throw error;
+    throw error
   } finally {
-    process.removeListener("SIGINT", onSignal);
-    process.removeListener("SIGTERM", onSignal);
+    process.removeListener("SIGINT", onSignal)
+    process.removeListener("SIGTERM", onSignal)
   }
 }
 
 if (import.meta.main) {
-  await main();
+  await main()
 }

@@ -1,8 +1,8 @@
 export type SlowCloseClock = {
-  now(): number;
-  sleep(ms: number): Promise<void>;
-};
-const hostClock: SlowCloseClock = { now: () => performance.now(), sleep: (ms) => Bun.sleep(ms) };
+  now(): number
+  sleep(ms: number): Promise<void>
+}
+const hostClock: SlowCloseClock = { now: () => performance.now(), sleep: (ms) => Bun.sleep(ms) }
 
 /**
  * Makes a real close take at least `minimumMs` in total. The real close runs first and only the
@@ -16,9 +16,9 @@ export function slowClose<T extends unknown[]>(
   clock: SlowCloseClock = hostClock,
 ): (...args: T) => Promise<void> {
   return async (...args: T) => {
-    const started = clock.now();
-    await close(...args);
-    const remaining = minimumMs - (clock.now() - started);
-    if (remaining > 0) await clock.sleep(remaining);
-  };
+    const started = clock.now()
+    await close(...args)
+    const remaining = minimumMs - (clock.now() - started)
+    if (remaining > 0) await clock.sleep(remaining)
+  }
 }

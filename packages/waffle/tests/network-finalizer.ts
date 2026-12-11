@@ -3,15 +3,15 @@ export async function finishNetworkCase(
   primary: { error: unknown } | undefined,
   disposers: readonly (() => unknown)[],
 ): Promise<void> {
-  const errors: unknown[] = [];
+  const errors: unknown[] = []
   for (const dispose of disposers) {
     try {
-      await dispose();
+      await dispose()
     } catch (error) {
-      errors.push(error);
+      errors.push(error)
     }
   }
-  if (!errors.length) return;
-  if (primary) errors.unshift(primary.error);
-  throw new AggregateError(errors, "Network case and fixture cleanup failed");
+  if (!errors.length) return
+  if (primary) errors.unshift(primary.error)
+  throw new AggregateError(errors, "Network case and fixture cleanup failed")
 }

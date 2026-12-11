@@ -3,19 +3,19 @@
 // hand the names to the record's `connect` or `datagram` with the numeric target. Hints are
 // candidates only: the relay resolves each name again and admits the address only if it is still
 // in the answer. docs/host-abi.md "Outbound egress" is the contract.
-import type { NetworkEgress } from "./outbound.js";
+import type { NetworkEgress } from "./outbound.js"
 
 /** Names one address keeps, the most recent first. The relay accepts at most this many. */
-export const HINT_NAMES_PER_ADDRESS = 2;
+export const HINT_NAMES_PER_ADDRESS = 2
 /** Addresses one egress record keeps; the least recently used goes first. */
-export const HINT_ADDRESSES = 4096;
-const MS_PER_SECOND = 1000;
-const MAPPED_V4_PREFIX = "::ffff:";
+export const HINT_ADDRESSES = 4096
+const MS_PER_SECOND = 1000
+const MAPPED_V4_PREFIX = "::ffff:"
 
 /** One A or AAAA answer for a name: the address and its TTL along the whole CNAME path. */
 export interface AddressAnswer {
-  readonly address: string;
-  readonly ttlSeconds: number;
+  readonly address: string
+  readonly ttlSeconds: number
 }
 
 /**
@@ -23,14 +23,14 @@ export interface AddressAnswer {
  * canonical form does, so a dual-stack socket's mapped connect finds the A answer's hint.
  */
 function hintKey(address: string): string {
-  const lower = address.toLowerCase();
-  const mapped = lower.startsWith(MAPPED_V4_PREFIX) ? lower.slice(MAPPED_V4_PREFIX.length) : "";
-  return mapped.includes(".") ? mapped : lower;
+  const lower = address.toLowerCase()
+  const mapped = lower.startsWith(MAPPED_V4_PREFIX) ? lower.slice(MAPPED_V4_PREFIX.length) : ""
+  return mapped.includes(".") ? mapped : lower
 }
 
 /** Drops `names`' expired entries. */
 function prune(names: Map<string, number>, now: number): void {
-  for (const [name, expires] of names) if (expires <= now) names.delete(name);
+  for (const [name, expires] of names) if (expires <= now) names.delete(name)
 }
 
 /**
@@ -38,47 +38,47 @@ function prune(names: Map<string, number>, now: number): void {
  * moves to the end when an answer names it, and an address when it is written or read.
  */
 class HintSet {
-  readonly #addresses = new Map<string, Map<string, number>>();
+  readonly #addresses = new Map<string, Map<string, number>>()
 
   learn(name: string, address: string, expires: number, now: number): void {
-    const key = hintKey(address);
-    const names = this.#addresses.get(key) ?? new Map<string, number>();
-    this.#addresses.delete(key);
-    this.#addresses.set(key, names);
-    names.delete(name);
-    names.set(name, expires);
-    prune(names, now);
+    const key = hintKey(address)
+    const names = this.#addresses.get(key) ?? new Map<string, number>()
+    this.#addresses.delete(key)
+    this.#addresses.set(key, names)
+    names.delete(name)
+    names.set(name, expires)
+    prune(names, now)
     for (const oldest of names.keys()) {
-      if (names.size <= HINT_NAMES_PER_ADDRESS) break;
-      names.delete(oldest);
+      if (names.size <= HINT_NAMES_PER_ADDRESS) break
+      names.delete(oldest)
     }
     for (const oldest of this.#addresses.keys()) {
-      if (this.#addresses.size <= HINT_ADDRESSES) break;
-      this.#addresses.delete(oldest);
+      if (this.#addresses.size <= HINT_ADDRESSES) break
+      this.#addresses.delete(oldest)
     }
   }
 
   /** Drops `name` from `address` without touching recency; a set left empty goes. */
   forget(name: string, address: string): void {
-    const key = hintKey(address);
-    const names = this.#addresses.get(key);
-    if (!names?.delete(name) || names.size > 0) return;
-    this.#addresses.delete(key);
+    const key = hintKey(address)
+    const names = this.#addresses.get(key)
+    if (!names?.delete(name) || names.size > 0) return
+    this.#addresses.delete(key)
   }
 
   names(address: string, now: number): readonly string[] | undefined {
-    const key = hintKey(address);
-    const names = this.#addresses.get(key);
-    if (!names) return undefined;
-    this.#addresses.delete(key);
-    prune(names, now);
-    if (names.size === 0) return undefined;
-    this.#addresses.set(key, names);
-    return Object.freeze(Array.from(names.keys()).reverse());
+    const key = hintKey(address)
+    const names = this.#addresses.get(key)
+    if (!names) return undefined
+    this.#addresses.delete(key)
+    prune(names, now)
+    if (names.size === 0) return undefined
+    this.#addresses.set(key, names)
+    return Object.freeze(Array.from(names.keys()).reverse())
   }
 
   get size(): number {
-    return this.#addresses.size;
+    return this.#addresses.size
   }
 }
 
@@ -87,7 +87,7 @@ class HintSet {
  * `now` is a monotonic millisecond clock.
  */
 export class NameHints {
-  readonly #records = new WeakMap<NetworkEgress, HintSet>();
+  readonly #records = new WeakMap<NetworkEgress, HintSet>()
 
   constructor(private readonly now: () => number = () => performance.now()) {}
 
@@ -97,25 +97,25 @@ export class NameHints {
    * TTL of zero expires the name at once: it removes an existing hint and adds nothing.
    */
   learn(egress: NetworkEgress, name: string, answers: readonly AddressAnswer[]): void {
-    const now = this.now();
-    const known = this.#records.get(egress);
-    for (const answer of answers) if (answer.ttlSeconds <= 0) known?.forget(name, answer.address);
-    const live = answers.filter((answer) => answer.ttlSeconds > 0);
-    if (live.length === 0) return;
-    const set = known ?? new HintSet();
-    this.#records.set(egress, set);
+    const now = this.now()
+    const known = this.#records.get(egress)
+    for (const answer of answers) if (answer.ttlSeconds <= 0) known?.forget(name, answer.address)
+    const live = answers.filter((answer) => answer.ttlSeconds > 0)
+    if (live.length === 0) return
+    const set = known ?? new HintSet()
+    this.#records.set(egress, set)
     for (const answer of live)
-      set.learn(name, answer.address, now + answer.ttlSeconds * MS_PER_SECOND, now);
+      set.learn(name, answer.address, now + answer.ttlSeconds * MS_PER_SECOND, now)
   }
 
   /** The live names `egress` has for `address`, the most recent first, or undefined. */
   names(egress: NetworkEgress | undefined, address: string): readonly string[] | undefined {
-    if (!egress) return undefined;
-    return this.#records.get(egress)?.names(address, this.now());
+    if (!egress) return undefined
+    return this.#records.get(egress)?.names(address, this.now())
   }
 
   /** Addresses `egress` holds hints for, expired or not, for bound checks. */
   addressCount(egress: NetworkEgress): number {
-    return this.#records.get(egress)?.size ?? 0;
+    return this.#records.get(egress)?.size ?? 0
   }
 }

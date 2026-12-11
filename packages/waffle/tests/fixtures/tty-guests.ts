@@ -1,41 +1,41 @@
-import wabt from "wabt";
-import { TtyIoctl, TtyOpenFlag } from "../../proc/tty/table.js";
-import type { TtyGuests } from "./tty-e2e.js";
-import { TTY } from "./tty-paths.js";
+import wabt from "wabt"
+import { TtyIoctl, TtyOpenFlag } from "../../proc/tty/table.js"
+import type { TtyGuests } from "./tty-e2e.js"
+import { TTY } from "./tty-paths.js"
 
-const SIGINT = 2;
-const SIGWINCH = 28;
-const OUT = 32768;
-const JSON_BASE = 1024;
-const SCRATCH = 16384;
+const SIGINT = 2
+const SIGWINCH = 28
+const OUT = 32768
+const JSON_BASE = 1024
+const SCRATCH = 16384
 
 function escapeBytes(value: string): string {
-  const bytes = new TextEncoder().encode(value);
-  let out = "";
+  const bytes = new TextEncoder().encode(value)
+  let out = ""
   for (let i = 0; i < bytes.byteLength; i++) {
-    out += "\\" + bytes[i]!.toString(16).padStart(2, "0");
+    out += "\\" + bytes[i]!.toString(16).padStart(2, "0")
   }
-  return out;
+  return out
 }
 
 class StringTable {
-  private cursor = JSON_BASE;
-  readonly segments: string[] = [];
-  private readonly spans = new Map<string, [number, number]>();
+  private cursor = JSON_BASE
+  readonly segments: string[] = []
+  private readonly spans = new Map<string, [number, number]>()
 
   add(name: string, value: string): this {
-    const byteLength = new TextEncoder().encode(value).byteLength;
-    this.spans.set(name, [this.cursor, byteLength]);
-    this.segments.push(`(data (i32.const ${this.cursor}) "${escapeBytes(value)}")`);
-    this.cursor += byteLength + 8;
-    if (this.cursor >= SCRATCH) throw new RangeError("TTY guest string table overflow");
-    return this;
+    const byteLength = new TextEncoder().encode(value).byteLength
+    this.spans.set(name, [this.cursor, byteLength])
+    this.segments.push(`(data (i32.const ${this.cursor}) "${escapeBytes(value)}")`)
+    this.cursor += byteLength + 8
+    if (this.cursor >= SCRATCH) throw new RangeError("TTY guest string table overflow")
+    return this
   }
 
   ref(name: string): string {
-    const span = this.spans.get(name);
-    if (!span) throw new Error(`missing TTY guest string: ${name}`);
-    return `(i32.const ${span[0]}) (i32.const ${span[1]})`;
+    const span = this.spans.get(name)
+    if (!span) throw new Error(`missing TTY guest string: ${name}`)
+    return `(i32.const ${span[0]}) (i32.const ${span[1]})`
   }
 }
 
@@ -50,7 +50,7 @@ function spawnJson(
     cwd: "/",
     job: -1,
     fds,
-  });
+  })
 }
 
 function execJson(
@@ -63,7 +63,7 @@ function execJson(
     env: {},
     cwd: "/",
     fds,
-  });
+  })
 }
 
 const imports = `
@@ -87,7 +87,7 @@ const imports = `
   (import "runtime_proc" "fd_kind" (func $fd_kind (param i32) (result i32)))
   (import "runtime_proc" "tty_openpt" (func $tty_openpt (param i32 i32) (result i32)))
   (import "runtime_proc" "tty_open_peer" (func $tty_open_peer (param i32 i32 i32) (result i32)))
-  (import "runtime_proc" "tty_ioctl" (func $tty_ioctl (param i32 i32 i32) (result i32)))`;
+  (import "runtime_proc" "tty_ioctl" (func $tty_ioctl (param i32 i32 i32) (result i32)))`
 
 const helpers = `
   (global $out (mut i32) (i32.const ${OUT}))
@@ -134,7 +134,7 @@ const helpers = `
     (i64.store (i32.const 536) (i64.mul (i64.extend_i32_u (local.get $ms)) (i64.const 1000000)))
     (i64.store (i32.const 544) (i64.const 0))
     (i32.store16 (i32.const 552) (i32.const 0))
-    (drop (call $poll_oneoff (i32.const 512) (i32.const 576) (i32.const 1) (i32.const 640))))`;
+    (drop (call $poll_oneoff (i32.const 512) (i32.const 576) (i32.const 1) (i32.const 640))))`
 
 function moduleWat(strings: StringTable, locals: string, body: string): string {
   return `(module
@@ -145,7 +145,7 @@ function moduleWat(strings: StringTable, locals: string, body: string): string {
   (func (export "_start")
     ${locals}
     ${body}
-    (call $exit (i32.const 0))))`;
+    (call $exit (i32.const 0))))`
 }
 
 /**
@@ -154,7 +154,7 @@ function moduleWat(strings: StringTable, locals: string, body: string): string {
  */
 function buildDuplex(): Record<string, string> {
   // Child receives: fd 4 = slave, fd 5 = report pipe write end
-  const childStrings = new StringTable().add("ok", "OK:");
+  const childStrings = new StringTable().add("ok", "OK:")
   const child = moduleWat(
     childStrings,
     "(local $n i32) (local $sig i32) (local $lflag i32)",
@@ -199,7 +199,7 @@ function buildDuplex(): Record<string, string> {
     (i32.store (i32.const 16708) (i32.load16_u (i32.const 16602)))
     (i32.store (i32.const 16712) (local.get $sig))
     (call $write_all (i32.const 5) (i32.const 16700) (i32.const 16))`,
-  );
+  )
 
   // Parent creates session + PTY + report pipe, spawns child
   // fd 0/1/2 = stdio, fd 3 = / preopen, pipe = 4,5, openpt = 6, open_peer = 7
@@ -213,7 +213,7 @@ function buildDuplex(): Record<string, string> {
     )
     .add("input", "hi\x7fo\n")
     .add("bang", "!")
-    .add("pts0", "dev/pts/0");
+    .add("pts0", "dev/pts/0")
   const parent = moduleWat(
     parentStrings,
     "(local $p0 i32) (local $p1 i32) (local $master i32) (local $slave i32) (local $pid i32) (local $got i32) (local $err i32) (local $hasOk i32) (local $i i32)",
@@ -292,9 +292,9 @@ function buildDuplex(): Record<string, string> {
     (call $rec (call $path_filestat_get (i32.const 3) (i32.const 0) ${parentStrings.ref("pts0")} (i32.const 18000)))
     (drop (call $fd_close (local.get $p0)))
     (call $emit)`,
-  );
+  )
 
-  return { [TTY.duplex]: parent, [TTY.duplexChild]: child };
+  return { [TTY.duplex]: parent, [TTY.duplexChild]: child }
 }
 
 /**
@@ -302,7 +302,7 @@ function buildDuplex(): Record<string, string> {
  * with EINTR, and child immediately reuses the same owner lane for ioctl + next read.
  */
 function buildCtrlC(): Record<string, string> {
-  const childStrings = new StringTable();
+  const childStrings = new StringTable()
   const child = moduleWat(
     childStrings,
     "(local $err i32) (local $sig i32)",
@@ -324,7 +324,7 @@ function buildCtrlC(): Record<string, string> {
     (call $read_exact (i32.const 4) (i32.const 16700) (i32.const 3))
     (i32.store (i32.const 16512) (i32.load8_u (i32.const 16700)))
     (call $write_all (i32.const 5) (i32.const 16500) (i32.const 16))`,
-  );
+  )
 
   const parentStrings = new StringTable()
     .add(
@@ -335,7 +335,7 @@ function buildCtrlC(): Record<string, string> {
       ]),
     )
     .add("ctrlc", "\x03")
-    .add("after", "ok\n");
+    .add("after", "ok\n")
   const parent = moduleWat(
     parentStrings,
     "(local $p0 i32) (local $p1 i32) (local $master i32) (local $slave i32) (local $pid i32)",
@@ -375,9 +375,9 @@ function buildCtrlC(): Record<string, string> {
     (drop (call $fd_close (local.get $master)))
     (drop (call $fd_close (local.get $p0)))
     (call $emit)`,
-  );
+  )
 
-  return { [TTY.ctrlc]: parent, [TTY.ctrlcChild]: child };
+  return { [TTY.ctrlc]: parent, [TTY.ctrlcChild]: child }
 }
 
 /**
@@ -386,7 +386,7 @@ function buildCtrlC(): Record<string, string> {
  */
 function buildGrandchild(): Record<string, string> {
   // Leaf (grandchild after exec): inherits fd 4 = slave, fd 5 = report pipe, fd 6 was CLOEXEC (dropped at spawn)
-  const leafStrings = new StringTable().add("gc", "gc\n");
+  const leafStrings = new StringTable().add("gc", "gc\n")
   const leaf = moduleWat(
     leafStrings,
     "(local $cloexecErr i32)",
@@ -401,16 +401,16 @@ function buildGrandchild(): Record<string, string> {
     (call $sleep_ms (i32.const 20))
     (call $write_all (i32.const 4) ${leafStrings.ref("gc")})
     (drop (call $fd_close (i32.const 4)))`,
-  );
+  )
 
   // Mid (child): checks inherited FDFLAG_NONBLOCK on fd 4, tests failed exec rollback, execs leaf!
   const midFds = [
     { parent: 4, child: 4 },
     { parent: 5, child: 5 },
-  ];
+  ]
   const midStrings = new StringTable()
     .add("missingExec", execJson("/bin/does-not-exist", midFds))
-    .add("leafExec", execJson(TTY.grandchildLeaf, midFds));
+    .add("leafExec", execJson(TTY.grandchildLeaf, midFds))
   const mid = moduleWat(
     midStrings,
     "(local $inheritedFlags i32) (local $badExec i32)",
@@ -426,7 +426,7 @@ function buildGrandchild(): Record<string, string> {
     ;; Real exec into leaf -> preserves fd 4 (slave) & fd 5 (pipe), closes fd 6 (CLOEXEC)!
     (drop (call $exec ${midStrings.ref("leafExec")}))
     unreachable`,
-  );
+  )
 
   // Parent: fd 3 = /, pipe(4,5), master(6), slave(7), cloexecSlave(8)
   const parentStrings = new StringTable().add(
@@ -436,7 +436,7 @@ function buildGrandchild(): Record<string, string> {
       { parent: 5, child: 5 },
       { parent: 8, child: 6 },
     ]),
-  );
+  )
   const parent = moduleWat(
     parentStrings,
     "(local $p0 i32) (local $p1 i32) (local $master i32) (local $slave i32) (local $cloexec i32) (local $pid i32) (local $afterFlags i32) (local $eioErr i32)",
@@ -487,13 +487,13 @@ function buildGrandchild(): Record<string, string> {
     (drop (call $fd_close (local.get $master)))
     (drop (call $fd_close (local.get $p0)))
     (call $emit)`,
-  );
+  )
 
   return {
     [TTY.grandchild]: parent,
     [TTY.grandchildMid]: mid,
     [TTY.grandchildLeaf]: leaf,
-  };
+  }
 }
 
 /**
@@ -501,7 +501,7 @@ function buildGrandchild(): Record<string, string> {
  * zero-length read non-consumption, and FIONREAD.
  */
 function buildPoll(): Record<string, string> {
-  const strings = new StringTable().add("p", "p").add("eof", "\x04").add("line", "abc\n");
+  const strings = new StringTable().add("p", "p").add("eof", "\x04").add("line", "abc\n")
   const guest = moduleWat(
     strings,
     "(local $p0 i32) (local $p1 i32) (local $master i32) (local $slave i32)",
@@ -559,8 +559,8 @@ function buildPoll(): Record<string, string> {
     (drop (call $fd_close (local.get $p0)))
     (drop (call $fd_close (local.get $p1)))
     (call $emit)`,
-  );
-  return { [TTY.poll]: guest };
+  )
+  return { [TTY.poll]: guest }
 }
 
 /**
@@ -573,7 +573,7 @@ function buildHostInteractive(): Record<string, string> {
     .add("ready", "READY\n")
     .add("echo", "ECHO:")
     .add("raw", "RAW\n")
-    .add("ok", "OK\n");
+    .add("ok", "OK\n")
   const interactive = moduleWat(
     strings,
     "(local $pid i32) (local $lflag i32) (local $n i32) (local $sig i32)",
@@ -634,20 +634,20 @@ function buildHostInteractive(): Record<string, string> {
     (if (i32.ne (i32.load16_u (i32.const 16600)) (i32.const 44)) (then unreachable))
     (if (i32.ne (i32.load16_u (i32.const 16602)) (i32.const 120)) (then unreachable))
     (call $write_all (i32.const 1) ${strings.ref("ok")})`,
-  );
+  )
 
   // Slice 4 Scenario B: tight CPU loop interrupted by host Ctrl+C (SIGINT)
-  const cpuStrings = new StringTable().add("spin", "SPIN\n");
+  const cpuStrings = new StringTable().add("spin", "SPIN\n")
   const cpuLoop = moduleWat(
     cpuStrings,
     "",
     `
     (call $write_all (i32.const 1) ${cpuStrings.ref("spin")})
     (loop $spin (br $spin))`,
-  );
+  )
 
   // Slice 4 Scenario C1: slave writer flooding 100,000 bytes (> 65,536 output cap)
-  const floodStrings = new StringTable();
+  const floodStrings = new StringTable()
   const outputFlood = moduleWat(
     floodStrings,
     "(local $i i32)",
@@ -664,13 +664,13 @@ function buildHostInteractive(): Record<string, string> {
       (call $write_all (i32.const 1) (i32.const 17000) (i32.const 1000))
       (local.set $i (i32.add (local.get $i) (i32.const 1)))
       (br $write_loop)))`,
-  );
+  )
 
   // Slice 4 Scenario C2: slave switches to raw no-echo mode, waits for VFS /go, then drains until '!' (33)
   const delayedStrings = new StringTable()
     .add("hold", "HOLD\n")
     .add("go", "go")
-    .add("done", "DONE\n");
+    .add("done", "DONE\n")
   const delayedReader = moduleWat(
     delayedStrings,
     "(local $lflag i32) (local $got i32) (local $i i32) (local $seenBang i32)",
@@ -706,34 +706,34 @@ function buildHostInteractive(): Record<string, string> {
       (br_if $drained (local.get $seenBang))
       (br $drain)))
     (call $write_all (i32.const 1) ${delayedStrings.ref("done")})`,
-  );
+  )
 
   return {
     [TTY.hostInteractive]: interactive,
     [TTY.hostCpuLoop]: cpuLoop,
     [TTY.hostOutputFlood]: outputFlood,
     [TTY.hostDelayedReader]: delayedReader,
-  };
+  }
 }
 
 export async function compileTtyGuests(): Promise<TtyGuests> {
-  const compiler = await wabt();
+  const compiler = await wabt()
   const sources: Record<string, string> = {
     ...buildDuplex(),
     ...buildCtrlC(),
     ...buildGrandchild(),
     ...buildPoll(),
     ...buildHostInteractive(),
-  };
-  const out: TtyGuests = {};
+  }
+  const out: TtyGuests = {}
   for (const [name, wat] of Object.entries(sources)) {
-    const parsed = compiler.parseWat(`${name}.wat`, wat);
+    const parsed = compiler.parseWat(`${name}.wat`, wat)
     try {
-      const { buffer } = parsed.toBinary({ log: false, write_debug_names: false });
-      out[name] = new Uint8Array(buffer.slice());
+      const { buffer } = parsed.toBinary({ log: false, write_debug_names: false })
+      out[name] = new Uint8Array(buffer.slice())
     } finally {
-      parsed.destroy();
+      parsed.destroy()
     }
   }
-  return out;
+  return out
 }

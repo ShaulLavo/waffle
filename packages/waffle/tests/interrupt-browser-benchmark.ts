@@ -1,45 +1,45 @@
-import { rewriteInterrupts } from "../interrupt/rewriter";
-import { interruptWorkloadFixture } from "./fixtures/interrupt-browser-workload";
-import { ownInterruptWorker, releaseInterruptWorker } from "./interrupt-browser-control";
-import { SharedFilesystem } from "../browser/shared-fs";
+import { rewriteInterrupts } from "../interrupt/rewriter"
+import { interruptWorkloadFixture } from "./fixtures/interrupt-browser-workload"
+import { ownInterruptWorker, releaseInterruptWorker } from "./interrupt-browser-control"
+import { SharedFilesystem } from "../browser/shared-fs"
 import type {
   BunBuildRun,
   BunBuildSample,
   InterruptWorkerRequest,
-} from "./fixtures/interrupt-browser-worker";
+} from "./fixtures/interrupt-browser-worker"
 
 interface Arm {
-  name: string;
-  rewrite(bytes: Uint8Array<ArrayBuffer>): Uint8Array<ArrayBuffer>;
+  name: string
+  rewrite(bytes: Uint8Array<ArrayBuffer>): Uint8Array<ArrayBuffer>
 }
 function* alternating<T>(items: readonly T[], repetition: number): Generator<T> {
   for (let offset = 0; offset < items.length; offset++)
-    yield items[repetition % 2 ? items.length - 1 - offset : offset]!;
+    yield items[repetition % 2 ? items.length - 1 - offset : offset]!
 }
 const median = (samples: number[]) => {
-  samples.sort((a, b) => a - b);
-  return samples[Math.floor(samples.length / 2)]!;
-};
+  samples.sort((a, b) => a - b)
+  return samples[Math.floor(samples.length / 2)]!
+}
 const sha256 = async (bytes: Uint8Array<ArrayBuffer>) =>
   Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)), (byte) =>
     byte.toString(16).padStart(2, "0"),
-  ).join("");
+  ).join("")
 async function artifact(name: string) {
-  const response = await fetch(`/${name}.wasm`);
+  const response = await fetch(`/${name}.wasm`)
   if (!response.ok)
     throw new Error(
       `${name}.wasm: HTTP ${response.status}; benchmark needs explicit existing artifact paths`,
-    );
-  return new Uint8Array(await response.arrayBuffer());
+    )
+  return new Uint8Array(await response.arrayBuffer())
 }
 function check(condition: unknown, message: string): asserts condition {
-  if (!condition) throw new Error(message);
+  if (!condition) throw new Error(message)
 }
 
 const bunBuildSource = Array.from(
   { length: 2500 },
   (_, index) => `export const value${index}: number = ${index};`,
-).join("\n");
+).join("\n")
 
 /** The harness host serves the kernel Worker bundle at /fs-worker.js beside the artifacts. */
 async function bunBuild(
@@ -49,27 +49,27 @@ async function bunBuild(
   const filesystem = new SharedFilesystem({
     storage: "memory",
     worker: new URL("/fs-worker.js", location.href),
-  });
-  const owned = ownInterruptWorker();
+  })
+  const owned = ownInterruptWorker()
   try {
-    await filesystem.mkdirp("/tmp");
-    await filesystem.writeFile("/work/main.ts", bunBuildSource);
+    await filesystem.mkdirp("/tmp")
+    await filesystem.writeFile("/work/main.ts", bunBuildSource)
     const run = await new Promise<BunBuildRun>((resolve, reject) => {
-      const deadline = setTimeout(() => reject(new Error("real Bun build timed out")), 30_000);
+      const deadline = setTimeout(() => reject(new Error("real Bun build timed out")), 30_000)
       owned.worker.onmessage = ({ data }) => {
-        clearTimeout(deadline);
-        owned.settled = true;
-        if (data.kind !== "built") reject(new Error(data.error ?? "unexpected Bun build response"));
-        else resolve(data);
-      };
+        clearTimeout(deadline)
+        owned.settled = true
+        if (data.kind !== "built") reject(new Error(data.error ?? "unexpected Bun build response"))
+        else resolve(data)
+      }
       owned.worker.onerror = (event) => {
-        event.preventDefault();
-        clearTimeout(deadline);
-        owned.settled = true;
-        reject(new Error(event.message));
-      };
+        event.preventDefault()
+        clearTimeout(deadline)
+        owned.settled = true
+        reject(new Error(event.message))
+      }
       try {
-        const lane = filesystem.fork();
+        const lane = filesystem.fork()
         owned.worker.postMessage(
           {
             kind: "bun-build",
@@ -78,33 +78,33 @@ async function bunBuild(
             filesystem: lane,
           } satisfies InterruptWorkerRequest,
           [lane.port],
-        );
+        )
       } catch (error) {
-        clearTimeout(deadline);
-        reject(error);
+        clearTimeout(deadline)
+        reject(error)
       }
-    });
-    const output = await filesystem.readFile("/work/out.js");
-    if (!output) throw new Error("Bun build produced no output");
-    let checksum = 0;
-    for (const byte of output) checksum = (Math.imul(checksum, 31) + byte) | 0;
-    return { ...run, outputBytes: output.length, checksum };
+    })
+    const output = await filesystem.readFile("/work/out.js")
+    if (!output) throw new Error("Bun build produced no output")
+    let checksum = 0
+    for (const byte of output) checksum = (Math.imul(checksum, 31) + byte) | 0
+    return { ...run, outputBytes: output.length, checksum }
   } finally {
-    await releaseInterruptWorker(owned);
-    await filesystem.dispose();
+    await releaseInterruptWorker(owned)
+    await filesystem.dispose()
   }
 }
 
 /** Existing artifact bytes only. No compiler/build/download is hidden in this browser gate. */
 export async function runInterruptBenchmarks() {
   // The retained spike prototype is an explicit runner input, NOT another production rewriter.
-  const prototypePath = new URL("/prototype.js", location.href).href;
+  const prototypePath = new URL("/prototype.js", location.href).href
   const prototype = (await import(prototypePath)) as {
     rewrite(
       bytes: Uint8Array<ArrayBuffer>,
       options: { mode: string },
-    ): { bytes: Uint8Array<ArrayBuffer> };
-  };
+    ): { bytes: Uint8Array<ArrayBuffer> }
+  }
   const arms: Arm[] = [
     { name: "original", rewrite: (bytes) => bytes },
     { name: "countdown-4096", rewrite: (bytes) => rewriteInterrupts(bytes) },
@@ -113,31 +113,31 @@ export async function runInterruptBenchmarks() {
       name: "prototype-entry-loop256",
       rewrite: (bytes) => prototype.rewrite(bytes, { mode: "sampled" }).bytes,
     },
-  ];
+  ]
   const flag = new Int32Array(new SharedArrayBuffer(4)),
-    interrupted = () => Atomics.load(flag, 0);
+    interrupted = () => Atomics.load(flag, 0)
   const rewriteRows = [],
-    artifactBytes = new Map<string, Uint8Array<ArrayBuffer>>();
+    artifactBytes = new Map<string, Uint8Array<ArrayBuffer>>()
   for (const name of ["bun", "brush"]) {
-    const bytes = await artifact(name);
-    artifactBytes.set(name, bytes);
-    check(WebAssembly.validate(bytes), `${name}: invalid original`);
-    const hash = await sha256(bytes);
+    const bytes = await artifact(name)
+    artifactBytes.set(name, bytes)
+    check(WebAssembly.validate(bytes), `${name}: invalid original`)
+    const hash = await sha256(bytes)
     for (const arm of arms.slice(1)) {
-      const samples = [];
-      let rewritten = bytes;
+      const samples = []
+      let rewritten = bytes
       for (let repetition = 0; repetition < 5; repetition++) {
-        const start = performance.now();
-        rewritten = arm.rewrite(bytes);
-        samples.push(performance.now() - start);
+        const start = performance.now()
+        rewritten = arm.rewrite(bytes)
+        samples.push(performance.now() - start)
       }
       const validationStart = performance.now(),
         valid = WebAssembly.validate(rewritten),
-        validateMs = performance.now() - validationStart;
-      check(valid, `${name}/${arm.name}: rewritten module did not validate`);
-      const compileStart = performance.now();
-      await WebAssembly.compile(rewritten);
-      const compileMs = performance.now() - compileStart;
+        validateMs = performance.now() - validationStart
+      check(valid, `${name}/${arm.name}: rewritten module did not validate`)
+      const compileStart = performance.now()
+      await WebAssembly.compile(rewritten)
+      const compileMs = performance.now() - compileStart
       rewriteRows.push({
         artifact: name,
         arm: arm.name,
@@ -149,78 +149,78 @@ export async function runInterruptBenchmarks() {
         valid,
         validateMs,
         compileMs,
-      });
+      })
     }
   }
-  const workload = interruptWorkloadFixture();
+  const workload = interruptWorkloadFixture()
   const instances = arms.map((arm) => ({
     name: arm.name,
     instance: new WebAssembly.Instance(new WebAssembly.Module(arm.rewrite(workload)), {
       runtime_proc: { __waffle_fatal: interrupted },
       __interrupt: { interrupted },
     }),
-  }));
+  }))
   const cpuRows: {
-    workload: string;
-    n: number;
-    repetition: number;
-    arm: string;
-    ms: number;
-    checksum: number;
-  }[] = [];
+    workload: string
+    n: number
+    repetition: number
+    arm: string
+    ms: number
+    checksum: number
+  }[] = []
   for (const [workloadName, n] of [
     ["tight", 20_000_000],
     ["sort", 262_144],
   ] as const) {
     const run = (arm: (typeof instances)[number]) =>
-      (arm.instance.exports[workloadName] as (n: number) => number)(n);
-    const expected = run(instances[0]!);
+      (arm.instance.exports[workloadName] as (n: number) => number)(n)
+    const expected = run(instances[0]!)
     for (const arm of instances)
       for (let warmup = 0; warmup < 3; warmup++)
-        check(run(arm) === expected, `${workloadName}/${arm.name} warmup checksum`);
+        check(run(arm) === expected, `${workloadName}/${arm.name} warmup checksum`)
     for (let repetition = 0; repetition < 7; repetition++)
       for (const arm of alternating(instances, repetition)) {
         const started = performance.now(),
           checksum = run(arm),
-          ms = performance.now() - started;
-        check(checksum === expected, `${workloadName}/${arm.name} checksum differs`);
-        cpuRows.push({ workload: workloadName, n, repetition, arm: arm.name, ms, checksum });
+          ms = performance.now() - started
+        check(checksum === expected, `${workloadName}/${arm.name} checksum differs`)
+        cpuRows.push({ workload: workloadName, n, repetition, arm: arm.name, ms, checksum })
       }
   }
-  const bun = artifactBytes.get("bun")!;
+  const bun = artifactBytes.get("bun")!
   const modules = await Promise.all(
     arms.map(async (arm) => ({
       name: arm.name,
       module: await WebAssembly.compile(arm.rewrite(bun)),
     })),
-  );
-  const bunRows: (BunBuildSample & { arm: string; repetition: number })[] = [];
-  let expected: BunBuildSample | undefined;
+  )
+  const bunRows: (BunBuildSample & { arm: string; repetition: number })[] = []
+  let expected: BunBuildSample | undefined
   for (let repetition = -1; repetition < 7; repetition++)
     for (const arm of alternating(modules, repetition)) {
-      const sample = await bunBuild(arm.module, flag);
+      const sample = await bunBuild(arm.module, flag)
       check(
         sample.code === 0 && sample.outputBytes > 0,
         `${arm.name}: Bun build failed ${JSON.stringify(sample)}`,
-      );
-      expected ??= sample;
+      )
+      expected ??= sample
       check(
         sample.outputBytes === expected.outputBytes && sample.checksum === expected.checksum,
         `${arm.name}: Bun build output differs`,
-      );
-      if (repetition >= 0) bunRows.push({ arm: arm.name, repetition, ...sample });
+      )
+      if (repetition >= 0) bunRows.push({ arm: arm.name, repetition, ...sample })
     }
   const summaries = ["tight", "sort", "bun-build"].flatMap((workloadName) => {
     const rows =
       workloadName === "bun-build"
         ? bunRows
-        : cpuRows.filter((row) => row.workload === workloadName);
-    const originalMs = median(rows.filter((row) => row.arm === "original").map((row) => row.ms));
+        : cpuRows.filter((row) => row.workload === workloadName)
+    const originalMs = median(rows.filter((row) => row.arm === "original").map((row) => row.ms))
     return arms.map((arm) => {
-      const ms = median(rows.filter((row) => row.arm === arm.name).map((row) => row.ms));
-      return { workload: workloadName, arm: arm.name, medianMs: ms, ratio: ms / originalMs };
-    });
-  });
+      const ms = median(rows.filter((row) => row.arm === arm.name).map((row) => row.ms))
+      return { workload: workloadName, arm: arm.name, medianMs: ms, ratio: ms / originalMs }
+    })
+  })
   return {
     rewriteRows,
     cpuRows,
@@ -232,5 +232,5 @@ export async function runInterruptBenchmarks() {
       "Prototype is the retained spike-5 external input: atomic call every entry, every 256 loop visits per activation. Countdown shares one module-global budget across entries and loops.",
       "Rewrite timings include the production rewriter's native original/output validation. Separate validation/compile samples are reported as well.",
     ],
-  };
+  }
 }

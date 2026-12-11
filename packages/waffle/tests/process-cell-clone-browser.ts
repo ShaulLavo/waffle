@@ -1,66 +1,66 @@
-import { captureNativeReturn } from "../proc/observation.js";
-import { testReservations } from "./fixtures/shared-memory-platform.js";
-import { BrowserProcessBroker } from "../browser/process-broker.js";
-import { SharedFilesystem } from "../browser/shared-fs.js";
-import { DescriptorTable } from "../core/descriptors.js";
-import { serializeTaggedCells, type TaggedCells } from "../proc/control.js";
+import { captureNativeReturn } from "../proc/observation.js"
+import { testReservations } from "./fixtures/shared-memory-platform.js"
+import { BrowserProcessBroker } from "../browser/process-broker.js"
+import { SharedFilesystem } from "../browser/shared-fs.js"
+import { DescriptorTable } from "../core/descriptors.js"
+import { serializeTaggedCells, type TaggedCells } from "../proc/control.js"
 import {
   collectDirectoryJob,
   collectDirectoryProcess,
   confirmDirectoryProcess,
   reserveDirectoryProcess,
-} from "../proc/directory.js";
-import { ProcessIdentityAllocator } from "../proc/identity.js";
+} from "../proc/directory.js"
+import { ProcessIdentityAllocator } from "../proc/identity.js"
 import {
   claimOutcome,
   readOutcome,
   serializeOutcome,
   markStarted,
   startStatus,
-} from "../proc/outcome.js";
-import { ExecutableRegistry } from "../proc/registry.js";
-import { ProcessTable } from "../proc/table.js";
-import { ProcessError, ProcessErrno } from "../proc/types.js";
+} from "../proc/outcome.js"
+import { ExecutableRegistry } from "../proc/registry.js"
+import { ProcessTable } from "../proc/table.js"
+import { ProcessError, ProcessErrno } from "../proc/types.js"
 import {
   createWorkerProcessTransport,
   WorkerProcessClient,
   workerProcessState,
   type WorkerProcessMessage,
-} from "../proc/worker-client.js";
-import { preview1CommandModule } from "./fixtures/preview1-command.js";
-import { attachOwner } from "./owner-page-helpers.js";
-import { publishHostSpawn } from "../proc/owner/host-spawn.js";
+} from "../proc/worker-client.js"
+import { preview1CommandModule } from "./fixtures/preview1-command.js"
+import { attachOwner } from "./owner-page-helpers.js"
+import { publishHostSpawn } from "../proc/owner/host-spawn.js"
 
 function assert(condition: unknown, message: string): asserts condition {
-  if (!condition) throw new Error(message);
+  if (!condition) throw new Error(message)
 }
 function equal(actual: unknown, expected: unknown, message: string): void {
   assert(
     JSON.stringify(actual) === JSON.stringify(expected),
     `${message}: ${JSON.stringify(actual)} != ${JSON.stringify(expected)}`,
-  );
+  )
 }
 function bounded<T>(pending: Promise<T>): Promise<T> {
-  let timer: ReturnType<typeof setTimeout>;
+  let timer: ReturnType<typeof setTimeout>
   return Promise.race([
     pending,
     new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error("cell clone test timed out")), 10_000);
+      timer = setTimeout(() => reject(new Error("cell clone test timed out")), 10_000)
     }),
-  ]).finally(() => clearTimeout(timer));
+  ]).finally(() => clearTimeout(timer))
 }
 
 /** Actual browser launchWorker postMessage, bootstrap, filesystem and consuming wait. */
 export async function browserBrokerCellClone(): Promise<void> {
-  const filesystem = new SharedFilesystem({ worker: "/cell-fs-worker.js", storage: "memory" });
+  const filesystem = new SharedFilesystem({ worker: "/cell-fs-worker.js", storage: "memory" })
   const identities = new ProcessIdentityAllocator(),
     table = new ProcessTable(identities),
-    registry = new ExecutableRegistry();
+    registry = new ExecutableRegistry()
   const descriptors = new DescriptorTable(),
     notices: WorkerProcessMessage[] = [],
-    diagnostics: unknown[] = [];
+    diagnostics: unknown[] = []
   // The tiny preview1 command is run by the injected executor.
-  registry.register("clone-fixture", { adapter: "fixture", module: preview1CommandModule });
+  registry.register("clone-fixture", { adapter: "fixture", module: preview1CommandModule })
   const broker = new BrowserProcessBroker({
     reservations: testReservations(),
     filesystem,
@@ -73,31 +73,31 @@ export async function browserBrokerCellClone(): Promise<void> {
         worker: "/cell-worker.js",
         request: { module: context.module, args: context.request.argv, env: context.request.env },
       }),
-  });
+  })
   const root = createWorkerProcessTransport({
     pid: identities.pid(),
     job: identities.job(),
     identity: identities.buffer,
     capacity: 2,
-  });
-  root.data = { filesystem: filesystem.createIdentity() };
+  })
+  root.data = { filesystem: filesystem.createIdentity() }
   const unused = (): never => {
-    throw new Error("fixture must not transfer descriptors");
-  };
+    throw new Error("fixture must not transfer descriptors")
+  }
   const client = new WorkerProcessClient({
     transport: root,
     descriptors,
     codec: { export: unused, import: unused, discard: unused },
     postMessage: (message) => notices.push(message),
-  });
+  })
   const flush = async () => {
-    while (notices.length) await broker.runtimeMessage(notices.shift()!, root.pid);
-  };
+    while (notices.length) await broker.runtimeMessage(notices.shift()!, root.pid)
+  }
   try {
-    await broker.adoptRuntimeRoot(root, { memory: [] });
-    attachOwner(broker, client);
-    const supervisor = await broker.ready();
-    let previousSlot: number | undefined;
+    await broker.adoptRuntimeRoot(root, { memory: [] })
+    attachOwner(broker, client)
+    const supervisor = await broker.ready()
+    let previousSlot: number | undefined
     for (let iteration = 0; iteration < 2; iteration++) {
       const pid = await publishHostSpawn(client, root.pid, {
         executable: "clone-fixture",
@@ -106,80 +106,80 @@ export async function browserBrokerCellClone(): Promise<void> {
         cwd: "/",
         job: -1,
         fds: [],
-      });
-      await flush();
-      await broker.admitted(pid);
-      const transport = broker.transportFor(pid)!;
-      assert(transport, "broker must admit the child");
-      const state = workerProcessState(transport);
+      })
+      await flush()
+      await broker.admitted(pid)
+      const transport = broker.transportFor(pid)!
+      assert(transport, "broker must admit the child")
+      const state = workerProcessState(transport)
       if (previousSlot !== undefined)
-        equal(transport.slot, previousSlot, "second real Worker must reuse the collected slot");
-      previousSlot = transport.slot;
-      await supervisor.start(pid);
+        equal(transport.slot, previousSlot, "second real Worker must reuse the collected slot")
+      previousSlot = transport.slot
+      await supervisor.start(pid)
       equal(
         await bounded(supervisor.waitForExit(root.pid, pid)),
         { kind: "exited", code: 23, status: 23 },
         "real Worker exit",
-      );
+      )
       equal(
         client.wait(root.pid, pid),
         { kind: "exited", code: 23, status: 23 },
         "consuming child wait",
-      );
-      await flush();
+      )
+      await flush()
       equal(
         client.waitJob(root.pid, state.job),
         { kind: "exited", code: 23, status: 23 },
         "consuming job wait",
-      );
-      await flush();
+      )
+      await flush()
     }
-    equal(diagnostics.map(String), [], "browser broker diagnostics");
+    equal(diagnostics.map(String), [], "browser broker diagnostics")
   } finally {
     try {
-      descriptors.dispose();
-      await broker.dispose();
+      descriptors.dispose()
+      await broker.dispose()
     } finally {
-      filesystem.dispose();
+      filesystem.dispose()
     }
   }
 }
 
 /** Keep a real Worker alive beyond collection and reuse of both process and job rows. */
 export async function browserStaleCellClone(job: boolean): Promise<void> {
-  const root = createWorkerProcessTransport({ pid: 11, job: 31, capacity: 2 });
+  const root = createWorkerProcessTransport({ pid: 11, job: 31, capacity: 2 })
   const child = reserveDirectoryProcess(root, 71, root.pid, 901, root.pid),
-    state = workerProcessState(child);
-  const returned = captureNativeReturn({ ...child, kind: "directory" });
-  const outcome = job ? state.jobOutcome : state.signals.outcome;
+    state = workerProcessState(child)
+  const returned = captureNativeReturn({ ...child, kind: "directory" })
+  const outcome = job ? state.jobOutcome : state.signals.outcome
   const controls = (
     job
       ? [state.jobPending, state.jobControlParent]
       : [state.signals.interrupt, state.signals.requestedSignal, state.signals.signalState]
-  ) as TaggedCells[];
-  let worker: Worker | undefined;
-  let pending: { resolve(value: unknown): void; reject(error: Error): void } | undefined;
+  ) as TaggedCells[]
+  let worker: Worker | undefined
+  let pending: { resolve(value: unknown): void; reject(error: Error): void } | undefined
   const request = (data: unknown) =>
     bounded(
       new Promise<unknown>((resolve, reject) => {
-        pending = { resolve, reject };
-        worker!.postMessage(data);
+        pending = { resolve, reject }
+        worker!.postMessage(data)
       }),
-    );
+    )
   try {
-    worker = new Worker("/cell-worker.js", { type: "module" });
+    worker = new Worker("/cell-worker.js", { type: "module" })
     worker.onmessage = ({ data }) => {
-      if (data.failure) pending?.reject(new Error(data.failure));
-      else pending?.resolve(data);
-      pending = undefined;
-    };
+      if (data.failure) pending?.reject(new Error(data.failure))
+      else pending?.resolve(data)
+      pending = undefined
+    }
     worker.onerror = (event) => {
-      event.preventDefault();
-      pending?.reject(new Error(event.message));
-    };
+      event.preventDefault()
+      pending?.reject(new Error(event.message))
+    }
     worker.onmessageerror = () =>
-      pending?.reject(new Error("cell Worker message could not be decoded"));
-    assert(markStarted(outcome), "commit entry before cloning the started-running cell");
+      pending?.reject(new Error("cell Worker message could not be decoded"))
+    assert(markStarted(outcome), "commit entry before cloning the started-running cell")
     equal(
       await request({
         operation: "capture",
@@ -188,50 +188,50 @@ export async function browserStaleCellClone(job: boolean): Promise<void> {
       }),
       { phase: "captured" },
       "capture live cells",
-    );
-    const exited = { kind: "exited", code: 23, status: 23 } as const;
-    equal(readOutcome(outcome), null, "cloned entry remains invisible to outcome readers");
-    equal(startStatus(outcome), 0, "cloned entry remains visible to startup readers");
-    equal(claimOutcome(outcome, exited), exited, "claim after entry");
-    equal(claimOutcome(outcome, { kind: "exited", code: 99 }), exited, "only one terminal winner");
+    )
+    const exited = { kind: "exited", code: 23, status: 23 } as const
+    equal(readOutcome(outcome), null, "cloned entry remains invisible to outcome readers")
+    equal(startStatus(outcome), 0, "cloned entry remains visible to startup readers")
+    equal(claimOutcome(outcome, exited), exited, "claim after entry")
+    equal(claimOutcome(outcome, { kind: "exited", code: 99 }), exited, "only one terminal winner")
     equal(
       await request({ operation: "terminal" }),
       { phase: "terminal" },
       "Worker retains startup after terminal claim",
-    );
-    claimOutcome(state.signals.outcome, exited);
-    confirmDirectoryProcess(child);
-    collectDirectoryProcess(child);
-    collectDirectoryJob(root.directory, state.jobSlot, state.job);
+    )
+    claimOutcome(state.signals.outcome, exited)
+    confirmDirectoryProcess(child)
+    collectDirectoryProcess(child)
+    collectDirectoryJob(root.directory, state.jobSlot, state.job)
     for (const phase of ["collected", "recycled"]) {
       if (phase === "recycled") {
-        returned();
-        const replacement = reserveDirectoryProcess(root, 72, root.pid, 902, root.pid);
-        equal(replacement.slot, child.slot, "same process slot");
-        equal(workerProcessState(replacement).jobSlot, state.jobSlot, "same job slot");
+        returned()
+        const replacement = reserveDirectoryProcess(root, 72, root.pid, 902, root.pid)
+        equal(replacement.slot, child.slot, "same process slot")
+        equal(workerProcessState(replacement).jobSlot, state.jobSlot, "same job slot")
       }
-      const before = Array.from(new BigInt64Array(root.directory), String);
+      const before = Array.from(new BigInt64Array(root.directory), String)
       equal(
         await request({ operation: "stale" }),
         { phase: "stale", rejected: 4 + controls.length * 2 },
         `${phase}: Worker rejects old cells`,
-      );
+      )
       try {
-        readOutcome(outcome);
-        throw new Error("parent read of stale outcome succeeded");
+        readOutcome(outcome)
+        throw new Error("parent read of stale outcome succeeded")
       } catch (error) {
         assert(
           error instanceof ProcessError && error.errno === ProcessErrno.SRCH,
           "parent stale read must reject SRCH",
-        );
+        )
       }
       equal(
         Array.from(new BigInt64Array(root.directory), String),
         before,
         "stale operations must not mutate replacement",
-      );
+      )
     }
   } finally {
-    worker?.terminate();
+    worker?.terminate()
   }
 }

@@ -59,4 +59,4 @@ export const cutTrCases = [
     "pipeline failure and recovery",
     "set -o pipefail; printf abc | cut -b0 | tr a-z A-Z; printf 'STATUS:%s\\n' \"$?\"; printf ok | tr a-z A-Z",
   ],
-] as const;
+] as const

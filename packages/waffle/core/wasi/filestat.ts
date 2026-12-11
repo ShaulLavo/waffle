@@ -1,60 +1,60 @@
-import type { FileStat } from "../filesystem.ts";
-import { NodeKinds } from "../node-kinds.js";
-import { FT_CHAR, FT_DIR, FT_FILE, FT_SOCKET, FT_SYMLINK, FT_UNKNOWN } from "./preview1-flags.js";
+import type { FileStat } from "../filesystem.ts"
+import { NodeKinds } from "../node-kinds.js"
+import { FT_CHAR, FT_DIR, FT_FILE, FT_SOCKET, FT_SYMLINK, FT_UNKNOWN } from "./preview1-flags.js"
 
 /** Preview 1 `filestat`: dev, ino, filetype, nlink, size and three times (docs/host-abi.md). */
-export const FILESTAT_BYTES = 64;
+export const FILESTAT_BYTES = 64
 /**
  * Little-endian stores into guest memory. The writer also converts numbers to u64, so the thread
  * guest worker can use its own captured intrinsics and this module calls no global at runtime.
  */
 export interface FilestatWriter {
-  u32(pointer: number, value: number): void;
-  u64(pointer: number, value: bigint): void;
+  u32(pointer: number, value: number): void
+  u64(pointer: number, value: bigint): void
   /** Store a non-negative safe integer as a u64. */
-  u64Number(pointer: number, value: number): void;
+  u64Number(pointer: number, value: number): void
 }
 
 /** A reusable {@link FilestatWriter}: {@link at} points it at the current memory per record. */
 export class DataViewFilestatWriter implements FilestatWriter {
   constructor(private view: DataView<ArrayBufferLike>) {}
   at(view: DataView<ArrayBufferLike>): this {
-    this.view = view;
-    return this;
+    this.view = view
+    return this
   }
   u32(pointer: number, value: number): void {
-    this.view.setUint32(pointer, value, true);
+    this.view.setUint32(pointer, value, true)
   }
   u64(pointer: number, value: bigint): void {
-    this.view.setBigUint64(pointer, value, true);
+    this.view.setBigUint64(pointer, value, true)
   }
   u64Number(pointer: number, value: number): void {
-    this.view.setBigUint64(pointer, BigInt(value), true);
+    this.view.setBigUint64(pointer, BigInt(value), true)
   }
 }
 
 /** An inode's Preview 1 filetype. Every reader of a stat asks here, the thread service included. */
 export function filetype(node: FileStat): number {
-  if (node.kind === NodeKinds.FIFO) return FT_UNKNOWN;
-  if (node.kind === NodeKinds.DIRECTORY) return FT_DIR;
-  if (node.kind === NodeKinds.SYMLINK) return FT_SYMLINK;
-  if (node.kind === NodeKinds.SOCKET) return FT_SOCKET;
-  if (node.rdev !== undefined) return FT_CHAR;
-  return FT_FILE;
+  if (node.kind === NodeKinds.FIFO) return FT_UNKNOWN
+  if (node.kind === NodeKinds.DIRECTORY) return FT_DIR
+  if (node.kind === NodeKinds.SYMLINK) return FT_SYMLINK
+  if (node.kind === NodeKinds.SOCKET) return FT_SOCKET
+  if (node.rdev !== undefined) return FT_CHAR
+  return FT_FILE
 }
 
 /** The inode fields a Preview 1 `filestat` carries besides its filetype. */
 export type FilestatFields = Pick<
   FileStat,
   "ino" | "ino64" | "nlink" | "size" | "atime" | "mtime" | "ctime"
->;
+>
 
 /**
  * Whether a record describes a FIFO: a FIFO inode, or a descriptor-only pipe, whose stream type is
  * the {@link FT_UNKNOWN} Preview 1 gives both.
  */
 export function describesFifo(node: FileStat | null, streamType: number): boolean {
-  return node ? node.kind === NodeKinds.FIFO : streamType === FT_UNKNOWN;
+  return node ? node.kind === NodeKinds.FIFO : streamType === FT_UNKNOWN
 }
 
 /**
@@ -67,7 +67,7 @@ export function encodeFilestat(
   node: FileStat | null,
   streamType: number,
 ): void {
-  writeFilestat(write, ptr, node, node ? filetype(node) : streamType);
+  writeFilestat(write, ptr, node, node ? filetype(node) : streamType)
 }
 
 /** Write a Preview 1 `filestat` of `type` for `node`, or for a stream with no inode. */
@@ -77,16 +77,16 @@ export function writeFilestat(
   node: FilestatFields | null,
   type: number,
 ): void {
-  write.u64(ptr, 0n); // dev
-  if (node?.ino64 !== undefined) write.u64(ptr + 8, node.ino64);
-  else write.u64Number(ptr + 8, node?.ino ?? 0);
+  write.u64(ptr, 0n) // dev
+  if (node?.ino64 !== undefined) write.u64(ptr + 8, node.ino64)
+  else write.u64Number(ptr + 8, node?.ino ?? 0)
   // filetype is one byte, followed by seven padding bytes.
-  write.u64Number(ptr + 16, type);
-  write.u64Number(ptr + 24, node?.nlink ?? 1);
-  write.u64Number(ptr + 32, node?.size ?? 0);
-  write.u64(ptr + 40, node?.atime ?? 0n);
-  write.u64(ptr + 48, node?.mtime ?? 0n);
-  write.u64(ptr + 56, node?.ctime ?? 0n);
+  write.u64Number(ptr + 16, type)
+  write.u64Number(ptr + 24, node?.nlink ?? 1)
+  write.u64Number(ptr + 32, node?.size ?? 0)
+  write.u64(ptr + 40, node?.atime ?? 0n)
+  write.u64(ptr + 48, node?.mtime ?? 0n)
+  write.u64(ptr + 56, node?.ctime ?? 0n)
 }
 
 /**
@@ -99,13 +99,13 @@ type FilestatEncoder = (
   node: FileStat | null,
   streamType: number,
   streamRdev?: bigint,
-) => void;
+) => void
 
 /** A filestat layout: its size in guest memory and the encoder that fills it. */
 export interface FilestatRecord {
-  readonly bytes: number;
-  readonly encode: FilestatEncoder;
+  readonly bytes: number
+  readonly encode: FilestatEncoder
 }
 
 /** The Preview 1 `filestat` record. */
-export const PREVIEW1_FILESTAT: FilestatRecord = { bytes: FILESTAT_BYTES, encode: encodeFilestat };
+export const PREVIEW1_FILESTAT: FilestatRecord = { bytes: FILESTAT_BYTES, encode: encodeFilestat }

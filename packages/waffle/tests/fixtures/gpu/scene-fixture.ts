@@ -1,5 +1,5 @@
 export function bufferDescriptor(size = 64, usage = 40) {
-  return { next_in_chain: [], label: "", usage, size, mapped_at_creation: false };
+  return { next_in_chain: [], label: "", usage, size, mapped_at_creation: false }
 }
 export function textureDescriptor(format = 22, usage = 6) {
   return {
@@ -12,7 +12,7 @@ export function textureDescriptor(format = 22, usage = 6) {
     mip_level_count: 1,
     sample_count: 1,
     view_formats: [],
-  };
+  }
 }
 export function samplerDescriptor() {
   return {
@@ -28,7 +28,7 @@ export function samplerDescriptor() {
     lod_max_clamp: 32,
     compare: 0,
     max_anisotropy: 1,
-  };
+  }
 }
 export function layoutEntry(binding = 0) {
   return {
@@ -40,7 +40,7 @@ export function layoutEntry(binding = 0) {
     sampler: { next_in_chain: [], type: 0 },
     texture: { next_in_chain: [], sample_type: 0, view_dimension: 0, multisampled: false },
     storage_texture: { next_in_chain: [], access: 0, format: 0, view_dimension: 0 },
-  };
+  }
 }
 export function depthStencil(view: { id: number; generation: number }) {
   return {
@@ -54,7 +54,7 @@ export function depthStencil(view: { id: number; generation: number }) {
     stencil_store_op: 0,
     stencil_clear_value: 0,
     stencil_read_only: false,
-  };
+  }
 }
 export function depthState(format = 46) {
   return {
@@ -69,5 +69,5 @@ export function depthState(format = 46) {
     depth_bias: 0,
     depth_bias_slope_scale: 0,
     depth_bias_clamp: 0,
-  };
+  }
 }

@@ -1,6 +1,6 @@
-import { BLOCK_SIZE, type CommitReceipt, StorageBackend } from "../types.js";
-import { crc32 } from "./crc32.js";
-import type { ExtentDisk, ExtentWriteBatchItem } from "./disk.js";
+import { BLOCK_SIZE, type CommitReceipt, StorageBackend } from "../types.js"
+import { crc32 } from "./crc32.js"
+import type { ExtentDisk, ExtentWriteBatchItem } from "./disk.js"
 import {
   EXTENT_SIZE,
   FORMAT_MAJOR_V1,
@@ -10,34 +10,34 @@ import {
   SUPPORTED_INCOMPAT_FEATURES,
   SUPPORTED_RO_COMPAT_FEATURES,
   encodeSuperblockSlot,
-} from "./format.js";
-import { cloneRoots, encodeRootRecord, type DiskfsRoots } from "./root-record.js";
+} from "./format.js"
+import { cloneRoots, encodeRootRecord, type DiskfsRoots } from "./root-record.js"
 
 /** IndexedDB carries at most this many pending blocks inside the root publication transaction. */
-const INDEXEDDB_ATOMIC_PUBLISH_LIMIT = 256;
+const INDEXEDDB_ATOMIC_PUBLISH_LIMIT = 256
 
 export interface DiskfsCommitRootInput {
-  readonly uuid: Uint8Array;
-  readonly rootPbn: bigint;
-  readonly rootIncarnation: bigint;
-  readonly activeSlot: 0 | 1;
-  readonly commitSequence: bigint;
-  readonly nextIno: bigint;
-  readonly nextIncarnation: bigint;
-  readonly mutationSeq: bigint;
-  readonly ownerEpoch: bigint;
-  readonly allocatedBlocks: bigint;
-  readonly highWaterMark: bigint;
-  readonly roots: DiskfsRoots;
+  readonly uuid: Uint8Array
+  readonly rootPbn: bigint
+  readonly rootIncarnation: bigint
+  readonly activeSlot: 0 | 1
+  readonly commitSequence: bigint
+  readonly nextIno: bigint
+  readonly nextIncarnation: bigint
+  readonly mutationSeq: bigint
+  readonly ownerEpoch: bigint
+  readonly allocatedBlocks: bigint
+  readonly highWaterMark: bigint
+  readonly roots: DiskfsRoots
 }
 
 export interface DiskfsCommitRoot {
   /** Encoded RootRecord page destined for `rootPbn`. */
-  readonly rootPage: Uint8Array;
+  readonly rootPage: Uint8Array
   /** Encoded superblock slot naming the new RootRecord. */
-  readonly slotBytes: Uint8Array;
-  readonly targetSlot: 0 | 1;
-  readonly nextSequence: bigint;
+  readonly slotBytes: Uint8Array
+  readonly targetSlot: 0 | 1
+  readonly nextSequence: bigint
 }
 
 /** Encode the next RootRecord and the superblock slot that publishes it into the inactive slot. */
@@ -54,8 +54,8 @@ export function encodeDiskfsCommitRoot(input: DiskfsCommitRootInput): DiskfsComm
       highWaterMark: input.highWaterMark,
       roots: cloneRoots(input.roots),
     }),
-  );
-  const nextSequence = input.commitSequence + 1n;
+  )
+  const nextSequence = input.commitSequence + 1n
   const slotBytes = encodeSuperblockSlot({
     majorVersion: FORMAT_MAJOR_V1,
     headerLength: SUPERBLOCK_HEADER_LENGTH,
@@ -73,13 +73,13 @@ export function encodeDiskfsCommitRoot(input: DiskfsCommitRootInput): DiskfsComm
     roCompatFeatures: SUPPORTED_RO_COMPAT_FEATURES,
     incompatFeatures: SUPPORTED_INCOMPAT_FEATURES,
     lifecycle: LifecycleState.ACTIVE,
-  });
+  })
   return {
     rootPage,
     slotBytes,
     targetSlot: input.activeSlot === 0 ? 1 : 0,
     nextSequence,
-  };
+  }
 }
 
 /**
@@ -97,10 +97,10 @@ export async function writeDiskfsCommitData(
     disk.backend === StorageBackend.INDEXEDDB &&
     pendingItems.length <= INDEXEDDB_ATOMIC_PUBLISH_LIMIT
   ) {
-    return pendingItems;
+    return pendingItems
   }
-  await writeItems(pendingItems);
-  return [];
+  await writeItems(pendingItems)
+  return []
 }
 
 /**
@@ -114,9 +114,9 @@ export function publishDiskfsCommitRootBarrier(
   carried: readonly ExtentWriteBatchItem[],
 ): Promise<void> {
   if (carried.length > 0) {
-    return disk.publishRoot(commitSequence, root.targetSlot, root.slotBytes, carried);
+    return disk.publishRoot(commitSequence, root.targetSlot, root.slotBytes, carried)
   }
-  return disk.publishRoot(commitSequence, root.targetSlot, root.slotBytes);
+  return disk.publishRoot(commitSequence, root.targetSlot, root.slotBytes)
 }
 
 /**
@@ -124,32 +124,32 @@ export function publishDiskfsCommitRootBarrier(
  * receipt of the root that contains it, or with an error when it rolls back or its barrier fails.
  */
 export interface Epoch {
-  readonly outcome: Promise<CommitReceipt>;
-  readonly resolve: (receipt: CommitReceipt) => void;
-  readonly reject: (error: unknown) => void;
+  readonly outcome: Promise<CommitReceipt>
+  readonly resolve: (receipt: CommitReceipt) => void
+  readonly reject: (error: unknown) => void
   /** Resolves when the epoch stops being the working epoch: frozen or discarded. */
-  readonly retired: Promise<void>;
-  readonly retire: () => void;
+  readonly retired: Promise<void>
+  readonly retire: () => void
 }
 
 export function openEpoch(): Epoch {
-  let resolve!: (receipt: CommitReceipt) => void;
-  let reject!: (error: unknown) => void;
-  let retire!: () => void;
+  let resolve!: (receipt: CommitReceipt) => void
+  let reject!: (error: unknown) => void
+  let retire!: () => void
   const outcome = new Promise<CommitReceipt>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
+    resolve = res
+    reject = rej
+  })
   const retired = new Promise<void>((res) => {
-    retire = res;
-  });
+    retire = res
+  })
   // A rolled-back epoch nobody synced is not an unhandled failure.
-  outcome.catch(() => undefined);
-  return { outcome, resolve, reject, retired, retire };
+  outcome.catch(() => undefined)
+  return { outcome, resolve, reject, retired, retire }
 }
 
 /** A frozen epoch whose root barrier is in flight. Mutations keep running while it waits. */
 export interface CommitBarrier {
-  readonly epoch: Epoch;
-  readonly receipt: CommitReceipt;
+  readonly epoch: Epoch
+  readonly receipt: CommitReceipt
 }

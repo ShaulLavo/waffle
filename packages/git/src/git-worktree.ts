@@ -1,7 +1,7 @@
-import * as git from "#isomorphic-git";
-import { absolute, GitFailure, type GitContext } from "./git-context";
+import * as git from "#isomorphic-git"
+import { absolute, GitFailure, type GitContext } from "./git-context"
 
-type CheckoutOptions = Omit<Parameters<typeof git.checkout>[0], "fs" | "dir" | "gitdir" | "cache">;
+type CheckoutOptions = Omit<Parameters<typeof git.checkout>[0], "fs" | "dir" | "gitdir" | "cache">
 
 /**
  * Upstream `checkout`, then remove the directories its deletions left empty, as native
@@ -10,14 +10,17 @@ type CheckoutOptions = Omit<Parameters<typeof git.checkout>[0], "fs" | "dir" | "
  * refuses one.
  */
 export async function checkoutWorktree(context: GitContext, options: CheckoutOptions) {
-  const before = await git.listFiles(context);
+  const before = await git.listFiles(context)
   await git.checkout({ ...context, ...options }).catch((error: unknown) => {
-    if (!(error instanceof git.Errors.CheckoutConflictError)) throw error;
-    throw new GitFailure(`local changes would be overwritten: ${error.data.filepaths.join(" ")}`, 1);
-  });
-  if (options.dryRun) return;
-  const after = new Set(await git.listFiles(context));
-  await removeEmptiedDirectories(context, before.filter((path) => !after.has(path)));
+    if (!(error instanceof git.Errors.CheckoutConflictError)) throw error
+    throw new GitFailure(`local changes would be overwritten: ${error.data.filepaths.join(" ")}`, 1)
+  })
+  if (options.dryRun) return
+  const after = new Set(await git.listFiles(context))
+  await removeEmptiedDirectories(
+    context,
+    before.filter((path) => !after.has(path)),
+  )
 }
 
 /**
@@ -27,16 +30,16 @@ export async function checkoutWorktree(context: GitContext, options: CheckoutOpt
  * the command's working directory is never removed.
  */
 export async function removeEmptiedDirectories(context: GitContext, paths: readonly string[]) {
-  const parents = new Set<string>();
+  const parents = new Set<string>()
   for (const path of paths)
     for (let end = path.lastIndexOf("/"); end > 0; end = path.lastIndexOf("/", end - 1))
-      parents.add(path.slice(0, end));
-  const cwd = context.invocation.cwd;
-  const deepestFirst = Array.from(parents).sort((left, right) => right.length - left.length);
+      parents.add(path.slice(0, end))
+  const cwd = context.invocation.cwd
+  const deepestFirst = Array.from(parents).sort((left, right) => right.length - left.length)
   for (const parent of deepestFirst) {
     // By name, so a work tree at the root (`/`) compares as the working directory spells it.
-    const directory = absolute(context.dir, parent);
-    if (directory === cwd) continue;
-    await context.fs.promises.rmdir(directory).catch(() => undefined);
+    const directory = absolute(context.dir, parent)
+    if (directory === cwd) continue
+    await context.fs.promises.rmdir(directory).catch(() => undefined)
   }
 }

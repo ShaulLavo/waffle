@@ -1,16 +1,16 @@
-import { bytes, type BufferCharge, type RuntimeReservations } from "../../memory/reservations.js";
-import { initializeDirectoryLifetime } from "../../proc/directory.js";
+import { bytes, type BufferCharge, type RuntimeReservations } from "../../memory/reservations.js"
+import { initializeDirectoryLifetime } from "../../proc/directory.js"
 
-const LIFETIME_BYTES = 16;
+const LIFETIME_BYTES = 16
 
 interface HeldLifetime {
-  readonly buffer: SharedArrayBuffer;
-  readonly pid: number;
-  readonly charge: BufferCharge;
-  exposed: boolean;
-  activeWorkers: number;
-  unproven: boolean;
-  transportLive: boolean;
+  readonly buffer: SharedArrayBuffer
+  readonly pid: number
+  readonly charge: BufferCharge
+  exposed: boolean
+  activeWorkers: number
+  unproven: boolean
+  transportLive: boolean
 }
 
 /**
@@ -20,8 +20,8 @@ interface HeldLifetime {
  * and no external alias can still reach it.
  */
 export class HeldLifetimes {
-  private readonly entries = new Map<SharedArrayBuffer, HeldLifetime>();
-  private readonly byPid = new Map<number, SharedArrayBuffer>();
+  private readonly entries = new Map<SharedArrayBuffer, HeldLifetime>()
+  private readonly byPid = new Map<number, SharedArrayBuffer>()
 
   constructor(
     private readonly reservations: RuntimeReservations,
@@ -32,17 +32,17 @@ export class HeldLifetimes {
     const buffer = this.reservations.buffer("control", {
       kind: "fixed-buffer",
       length: bytes(LIFETIME_BYTES),
-    });
+    })
     try {
-      initializeDirectoryLifetime(directory, pid, buffer);
+      initializeDirectoryLifetime(directory, pid, buffer)
     } catch (error) {
-      this.reservations.release("control", buffer);
-      throw error;
+      this.reservations.release("control", buffer)
+      throw error
     }
-    const charge = this.reservations.charge("control", buffer);
-    if (!charge) return buffer;
-    const exposed = !this.processesPrivate();
-    if (exposed) charge.expose();
+    const charge = this.reservations.charge("control", buffer)
+    if (!charge) return buffer
+    const exposed = !this.processesPrivate()
+    if (exposed) charge.expose()
     this.entries.set(buffer, {
       buffer,
       pid,
@@ -51,74 +51,74 @@ export class HeldLifetimes {
       activeWorkers: 0,
       unproven: false,
       transportLive: true,
-    });
-    this.byPid.set(pid, buffer);
-    return buffer;
+    })
+    this.byPid.set(pid, buffer)
+    return buffer
   }
 
   expose(buffer: SharedArrayBuffer): void {
-    const entry = this.entries.get(buffer);
-    if (!entry) return;
-    entry.exposed = true;
-    entry.charge.expose();
+    const entry = this.entries.get(buffer)
+    if (!entry) return
+    entry.exposed = true
+    entry.charge.expose()
   }
 
   exposeAll(): void {
     for (const entry of this.entries.values()) {
-      entry.exposed = true;
-      entry.charge.expose();
+      entry.exposed = true
+      entry.charge.expose()
     }
   }
 
   workerMapped(buffer: SharedArrayBuffer): void {
-    const entry = this.entries.get(buffer);
-    if (!entry || entry.unproven) return;
-    entry.activeWorkers++;
-    entry.charge.defer();
+    const entry = this.entries.get(buffer)
+    if (!entry || entry.unproven) return
+    entry.activeWorkers++
+    entry.charge.defer()
   }
 
   workerStopped(buffer: SharedArrayBuffer, unmapped: boolean): void {
-    const entry = this.entries.get(buffer);
-    if (!entry) return;
-    if (entry.activeWorkers > 0) entry.activeWorkers--;
+    const entry = this.entries.get(buffer)
+    if (!entry) return
+    if (entry.activeWorkers > 0) entry.activeWorkers--
     if (!unmapped) {
-      entry.unproven = true;
-      entry.charge.unproven();
-      this.forget(entry);
-      return;
+      entry.unproven = true
+      entry.charge.unproven()
+      this.forget(entry)
+      return
     }
     if (entry.activeWorkers === 0) {
-      entry.charge.undefer();
-      this.maybeRelease(entry);
+      entry.charge.undefer()
+      this.maybeRelease(entry)
     }
   }
 
   transportChanged(pid: number, currentLifetime: SharedArrayBuffer | undefined): void {
-    const buffer = this.byPid.get(pid);
-    if (!buffer || buffer === currentLifetime) return;
-    this.byPid.delete(pid);
-    const entry = this.entries.get(buffer);
-    if (!entry) return;
-    entry.transportLive = false;
-    this.maybeRelease(entry);
+    const buffer = this.byPid.get(pid)
+    if (!buffer || buffer === currentLifetime) return
+    this.byPid.delete(pid)
+    const entry = this.entries.get(buffer)
+    if (!entry) return
+    entry.transportLive = false
+    this.maybeRelease(entry)
   }
 
   releaseUnused(buffer: SharedArrayBuffer): void {
-    const entry = this.entries.get(buffer);
-    if (!entry) return;
-    entry.transportLive = false;
-    this.maybeRelease(entry);
+    const entry = this.entries.get(buffer)
+    if (!entry) return
+    entry.transportLive = false
+    this.maybeRelease(entry)
   }
 
   private maybeRelease(entry: HeldLifetime): void {
-    if (entry.activeWorkers > 0 || entry.transportLive || entry.unproven) return;
-    this.forget(entry);
-    if (!entry.exposed && this.processesPrivate()) entry.charge.release();
-    else entry.charge.undefer();
+    if (entry.activeWorkers > 0 || entry.transportLive || entry.unproven) return
+    this.forget(entry)
+    if (!entry.exposed && this.processesPrivate()) entry.charge.release()
+    else entry.charge.undefer()
   }
 
   private forget(entry: HeldLifetime): void {
-    this.entries.delete(entry.buffer);
-    if (this.byPid.get(entry.pid) === entry.buffer) this.byPid.delete(entry.pid);
+    this.entries.delete(entry.buffer)
+    if (this.byPid.get(entry.pid) === entry.buffer) this.byPid.delete(entry.pid)
   }
 }

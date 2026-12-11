@@ -1,22 +1,22 @@
-import { expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { expect, test } from "bun:test"
+import { readFileSync } from "node:fs"
+import { resolve } from "node:path"
 import {
   extractFamilyProducerRecipe,
   programStagedCacheKey,
   stagedProgramFamilies,
   type FamilyStagedKeyToolchains,
-} from "./program-staged-cache-key.ts";
+} from "./program-staged-cache-key.ts"
 
-const workspaceRoot = resolve(import.meta.dirname, "..");
-const realWorkflow = readFileSync(resolve(workspaceRoot, ".github/workflows/ci.yml"), "utf8");
+const workspaceRoot = resolve(import.meta.dirname, "..")
+const realWorkflow = readFileSync(resolve(workspaceRoot, ".github/workflows/ci.yml"), "utf8")
 
 const baseEnv: NodeJS.ProcessEnv = {
   RUNNER_OS: "Linux",
   RUNNER_ARCH: "X64",
   ImageOS: "ubuntu24",
   ImageVersion: "20261201.1.0",
-};
+}
 
 const syntheticToolchains: FamilyStagedKeyToolchains = {
   node: { version: "v26.12.1", zlib: "1.3.1", brotli: "1.1.0", binarySha256: "node-sha" },
@@ -50,26 +50,26 @@ const syntheticToolchains: FamilyStagedKeyToolchains = {
   cmake: { command: "cmake", version: "cmake 3.31", binarySha256: "cmake-sha" },
   ninja: { command: "ninja", version: "1.13", binarySha256: "ninja-sha" },
   locales: { impl: "v1" },
-};
+}
 
-const syntheticFiles = [{ path: "packages/example/src/main.c", sha256: "file-sha" }];
+const syntheticFiles = [{ path: "packages/example/src/main.c", sha256: "file-sha" }]
 
 test("every non-Coreutils staged family extracts its real workflow producer recipe cleanly", () => {
   for (const family of stagedProgramFamilies) {
-    const recipe = extractFamilyProducerRecipe(family, realWorkflow);
-    expect(recipe.steps.length, family).toBeGreaterThan(0);
+    const recipe = extractFamilyProducerRecipe(family, realWorkflow)
+    expect(recipe.steps.length, family).toBeGreaterThan(0)
     const key = programStagedCacheKey(family, {
       root: workspaceRoot,
       env: baseEnv,
       workflowText: realWorkflow,
       toolchains: syntheticToolchains,
       fileHashes: syntheticFiles,
-    });
+    })
     expect(key, family).toMatch(
       new RegExp(`^Linux-X64-ubuntu24-20261201\\.1\\.0-${family}-staged-v1-[0-9a-f]{64}$`),
-    );
+    )
   }
-});
+})
 
 test("family staged cache keys change when workflow recipe, toolchain, env, or tracked inputs change", () => {
   for (const family of stagedProgramFamilies) {
@@ -79,7 +79,7 @@ test("family staged cache keys change when workflow recipe, toolchain, env, or t
       workflowText: realWorkflow,
       toolchains: syntheticToolchains,
       fileHashes: syntheticFiles,
-    });
+    })
     const changedSdk = programStagedCacheKey(family, {
       root: workspaceRoot,
       env: baseEnv,
@@ -89,24 +89,24 @@ test("family staged cache keys change when workflow recipe, toolchain, env, or t
         wasiSdk: { ...syntheticToolchains.wasiSdk, treeSha256: "different-sdk-tree" },
       },
       fileHashes: syntheticFiles,
-    });
+    })
     const changedFile = programStagedCacheKey(family, {
       root: workspaceRoot,
       env: baseEnv,
       workflowText: realWorkflow,
       toolchains: syntheticToolchains,
       fileHashes: [{ path: "packages/example/src/main.c", sha256: "different-file-sha" }],
-    });
+    })
     const changedEnv = programStagedCacheKey(family, {
       root: workspaceRoot,
       env: { ...baseEnv, CFLAGS: "-O3" },
       workflowText: realWorkflow,
       toolchains: syntheticToolchains,
       fileHashes: syntheticFiles,
-    });
-    expect(changedSdk, `${family} sdk`).not.toBe(base);
-    expect(changedFile, `${family} file`).not.toBe(base);
-    expect(changedEnv, `${family} env`).not.toBe(base);
+    })
+    expect(changedSdk, `${family} sdk`).not.toBe(base)
+    expect(changedFile, `${family} file`).not.toBe(base)
+    expect(changedEnv, `${family} env`).not.toBe(base)
   }
 
   const awkBase = programStagedCacheKey("awk", {
@@ -115,7 +115,7 @@ test("family staged cache keys change when workflow recipe, toolchain, env, or t
     workflowText: realWorkflow,
     toolchains: syntheticToolchains,
     fileHashes: syntheticFiles,
-  });
+  })
   const awkChangedBison = programStagedCacheKey("awk", {
     root: workspaceRoot,
     env: baseEnv,
@@ -125,7 +125,7 @@ test("family staged cache keys change when workflow recipe, toolchain, env, or t
       bison: { command: "bison", version: "bison 3.9.0", binarySha256: "different-bison-sha" },
     },
     fileHashes: syntheticFiles,
-  });
+  })
   const awkChangedArchive = programStagedCacheKey("awk", {
     root: workspaceRoot,
     env: baseEnv,
@@ -135,16 +135,16 @@ test("family staged cache keys change when workflow recipe, toolchain, env, or t
     ),
     toolchains: syntheticToolchains,
     fileHashes: syntheticFiles,
-  });
-  expect(awkChangedBison).not.toBe(awkBase);
-  expect(awkChangedArchive).not.toBe(awkBase);
-});
+  })
+  expect(awkChangedBison).not.toBe(awkBase)
+  expect(awkChangedArchive).not.toBe(awkBase)
+})
 
 test("missing required workflow anchor or runner env fails closed", () => {
-  const brokenWorkflow = realWorkflow.replace("build-tar.ts --native", "echo noop");
+  const brokenWorkflow = realWorkflow.replace("build-tar.ts --native", "echo noop")
   expect(() => extractFamilyProducerRecipe("tar", brokenWorkflow)).toThrow(
     /missed required producer anchor: build-tar\.ts --native/,
-  );
+  )
   expect(() =>
     programStagedCacheKey("tar", {
       root: workspaceRoot,
@@ -153,5 +153,5 @@ test("missing required workflow anchor or runner env fails closed", () => {
       toolchains: syntheticToolchains,
       fileHashes: syntheticFiles,
     }),
-  ).toThrow(/Missing required environment variable: ImageOS/);
-});
+  ).toThrow(/Missing required environment variable: ImageOS/)
+})

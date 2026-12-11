@@ -1,4 +1,4 @@
-import { defineProgramPackage } from "@waffle-os/runtime/programs";
+import { defineProgramPackage } from "@waffle-os/runtime/programs"
 
 const names = [
   "env",
@@ -31,7 +31,7 @@ const names = [
   "sha384sum",
   "sha512sum",
   "sum",
-] as const;
+] as const
 
 export const coreutils = defineProgramPackage({
   name: "coreutils",
@@ -40,6 +40,6 @@ export const coreutils = defineProgramPackage({
     aliases: [`/bin/${name}`],
     wasm: new URL(`../dist/${name}.wasm`, import.meta.url),
   })),
-});
+})
 
-export const coreutilsPrograms = coreutils.programs;
+export const coreutilsPrograms = coreutils.programs

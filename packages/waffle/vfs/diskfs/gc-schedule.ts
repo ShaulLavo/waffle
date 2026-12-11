@@ -1,26 +1,26 @@
-import { Errno, VfsErrnoError } from "../errno.js";
-import { EXTENT_STATE_ACTIVE, type DiskInode, type ExtentStateRecord } from "./codec.js";
-import { GcPacer, type GcPacerOptions } from "./gc-pacer.js";
+import { Errno, VfsErrnoError } from "../errno.js"
+import { EXTENT_STATE_ACTIVE, type DiskInode, type ExtentStateRecord } from "./codec.js"
+import { GcPacer, type GcPacerOptions } from "./gc-pacer.js"
 
 /** What the schedule needs from a writable diskfs volume. */
 export interface DiskfsGcScheduleHost {
-  readonly maxBlocks: bigint;
-  usedBlocks(): bigint;
-  listExtents(): readonly ExtentStateRecord[];
+  readonly maxBlocks: bigint
+  usedBlocks(): bigint
+  listExtents(): readonly ExtentStateRecord[]
   /** Writes or stage appends a failed commit would roll back (rollback closes dirty stages). */
-  hasUncommittedWork(): boolean;
+  hasUncommittedWork(): boolean
   /** Open and not faulted, after syncing the disk's fault latch. */
-  isHealthy(): boolean;
+  isHealthy(): boolean
   /** Release has begun: no new collection may start ahead of its final sync. */
-  isClosing(): boolean;
-  barrierInFlight(): boolean;
+  isClosing(): boolean
+  barrierInFlight(): boolean
   /**
    * On the commit chain: settle the barrier, drain in-flight reads, rotate the fallback slot so
    * it stops pinning the latest commit's garbage, then trace and collect.
    */
-  collect(reclaimEmptyExtents: boolean): Promise<void>;
+  collect(reclaimEmptyExtents: boolean): Promise<void>
   /** Start an empty commit chain turn; its tail runs `collectIfDue()`. */
-  wake(): void;
+  wake(): void
 }
 
 /**
@@ -30,13 +30,13 @@ export interface DiskfsGcScheduleHost {
  * chain waiting on a barrier while storage flushes.
  */
 export class DiskfsGcSchedule {
-  private readonly host: DiskfsGcScheduleHost;
-  private readonly pacer: GcPacer;
+  private readonly host: DiskfsGcScheduleHost
+  private readonly pacer: GcPacer
   /** Data blocks deletes and truncations dropped from cached inodes: a pacing hint only. */
-  private droppedBlocks = 0n;
+  private droppedBlocks = 0n
 
   constructor(host: DiskfsGcScheduleHost, options: GcPacerOptions | undefined) {
-    this.host = host;
+    this.host = host
     this.pacer = new GcPacer(
       {
         usedBlocks: () => host.usedBlocks(),
@@ -47,21 +47,21 @@ export class DiskfsGcSchedule {
         wake: () => host.wake(),
       },
       options,
-    );
+    )
   }
 
   start(): void {
-    this.pacer.start();
+    this.pacer.start()
   }
 
   stop(): void {
-    this.pacer.stop();
+    this.pacer.stop()
   }
 
   /** Count blocks a file lost (`blocks` is in 512-byte units). Uncached inodes go uncounted. */
   noteDroppedBlocks(previous: DiskInode | undefined, nextBlocks: bigint): void {
-    if (!previous || previous.blocks <= nextBlocks) return;
-    this.droppedBlocks += (previous.blocks - nextBlocks) / 8n;
+    if (!previous || previous.blocks <= nextBlocks) return
+    this.droppedBlocks += (previous.blocks - nextBlocks) / 8n
   }
 
   /**
@@ -69,26 +69,26 @@ export class DiskfsGcSchedule {
    * due behind the barrier) gets a chain turn.
    */
   noteLandedCommit(): void {
-    this.pacer.noteCommit();
-    if (this.pacer.due) this.host.wake();
+    this.pacer.noteCommit()
+    if (this.pacer.due) this.host.wake()
   }
 
   /** At the tail of every commit chain turn. A busy collection stays due; a quiet one is owed. */
   async collectIfDue(): Promise<void> {
-    const mode = this.pacer.due;
-    if (!mode) return;
+    const mode = this.pacer.due
+    if (!mode) return
     if (this.host.hasUncommittedWork()) {
-      this.pacer.deferQuiet();
-      return;
+      this.pacer.deferQuiet()
+      return
     }
-    if (!this.host.isHealthy() || this.host.isClosing() || this.host.barrierInFlight()) return;
-    this.pacer.collectionStarted();
+    if (!this.host.isHealthy() || this.host.isClosing() || this.host.barrierInFlight()) return
+    this.pacer.collectionStarted()
     try {
-      await this.host.collect(mode === "quiet");
+      await this.host.collect(mode === "quiet")
     } catch {
       // A failed collection leaves the committed state as it was; the next goal retries.
     } finally {
-      this.pacer.collectionFinished(mode);
+      this.pacer.collectionFinished(mode)
     }
   }
 
@@ -101,22 +101,22 @@ export class DiskfsGcSchedule {
    * once it lands).
    */
   async collectBeforeRetry(error: unknown): Promise<boolean> {
-    if (!(error instanceof VfsErrnoError) || error.errno !== Errno.ENOSPC) return false;
-    if (!this.host.isHealthy() || this.host.hasUncommittedWork()) return false;
-    this.pacer.collectionStarted();
+    if (!(error instanceof VfsErrnoError) || error.errno !== Errno.ENOSPC) return false
+    if (!this.host.isHealthy() || this.host.hasUncommittedWork()) return false
+    this.pacer.collectionStarted()
     try {
-      await this.host.collect(true);
+      await this.host.collect(true)
     } finally {
-      this.pacer.collectionFinished("quiet");
+      this.pacer.collectionFinished("quiet")
     }
-    return true;
+    return true
   }
 
   /** Live blocks the last collection found, as persisted per extent. */
   private liveBlocksAtLastGc(): bigint {
-    let live = 0n;
-    for (const ext of this.host.listExtents()) live += BigInt(ext.liveBlocks);
-    return live;
+    let live = 0n
+    for (const ext of this.host.listExtents()) live += BigInt(ext.liveBlocks)
+    return live
   }
 
   private hasEmptyExtents(): boolean {
@@ -128,6 +128,6 @@ export class DiskfsGcSchedule {
           ext.state === EXTENT_STATE_ACTIVE &&
           ext.liveBlocks === 0 &&
           ext.allocatedBlocks > 0,
-      );
+      )
   }
 }
