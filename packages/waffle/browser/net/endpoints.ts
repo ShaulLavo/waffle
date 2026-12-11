@@ -5,6 +5,7 @@ import {
   EAGAIN,
   EALREADY,
   EBADF,
+  ECONNABORTED,
   ECONNREFUSED,
   ECONNRESET,
   EINVAL,
@@ -367,7 +368,10 @@ export class KernelSocketEndpoint {
   shutRd = false
   shutWr = false
   peerEnded = false
-  /** A TCP connect was refused or failed, which shuts both directions until the next connect. */
+  /**
+   * A TCP connect failed after returning, which shuts both directions until the next connect
+   * reports it, as Linux's connect leaves a socket whose SYN drew a reset.
+   */
   connectFailed = false
   peerReset = false
   /**
@@ -803,6 +807,29 @@ export class KernelSocketEndpoint {
       },
     }
     return { sink, attempt }
+  }
+
+  /**
+   * A loopback connect the namespace refused. Linux's connect sends a SYN and the reset comes back
+   * after it returns, so the attempt fails as an outbound one does: a nonblocking connect returns
+   * `EINPROGRESS` with the error in `SO_ERROR` and both directions shut, and a blocking one takes
+   * the error back through `disconnectFailedConnect`.
+   */
+  refuseConnect(errno: number): ConnectResult {
+    this.setSoError(errno)
+    this.connectFailed = true
+    this.notifyChange()
+    const attempt: ConnectAttempt = { outcome: { kind: ConnectOutcome.Failed, errno } }
+    return { kind: ConnectOutcome.Pending, attempt }
+  }
+
+  /**
+   * Linux's `tcp_disconnect` after a failed connect: take the pending error and reopen both
+   * directions, leaving a socket that was never connected.
+   */
+  disconnectFailedConnect(): number {
+    this.connectFailed = false
+    return this.takeSoError()
   }
 
   /** Abort and disarm an in-flight blocking outbound connect attempt (I10 cancel-before-effect). */
@@ -1321,6 +1348,14 @@ export class KernelSocketTable {
       return { kind: SocketCallResult.Error, errno: EALREADY }
     if (endpoint.state === SocketState.Listening)
       return { kind: SocketCallResult.Error, errno: EINVAL }
+    // Linux's __inet_stream_connect: a connect after a failed attempt reports that failure, or
+    // ECONNABORTED once SO_ERROR took it, and leaves the socket unconnected for the next connect.
+    if (endpoint.connectFailed) {
+      return {
+        kind: SocketCallResult.Error,
+        errno: endpoint.disconnectFailedConnect() || ECONNABORTED,
+      }
+    }
     if (!Number.isInteger(addr.port) || addr.port < 1 || addr.port > 65535) {
       return { kind: SocketCallResult.Error, errno: ECONNREFUSED }
     }
@@ -1351,10 +1386,9 @@ export class KernelSocketTable {
       )
       if (typeof connected === "number") {
         const errno = mapTcpConnectStatus(connected)
-        if (errno === ECONNREFUSED) endpoint.connectFailed = true
+        if (errno === ECONNREFUSED) return endpoint.refuseConnect(errno)
         return { kind: SocketCallResult.Error, errno }
       }
-      endpoint.connectFailed = false
       endpoint.setTransport({ kind: "loopback", socket: connected.socket })
       endpoint.localAddr = peerAddrToKernel(endpoint.domain, connected.local)
       endpoint.peerAddr = peerAddrToKernel(endpoint.domain, connected.peer)
@@ -1376,7 +1410,6 @@ export class KernelSocketTable {
       names,
     )
     endpoint.setTransport({ kind: "outbound", socket: outbound })
-    endpoint.connectFailed = false
     endpoint.state = SocketState.Connecting
     outbound.start(outboundConnect)
     return { kind: ConnectOutcome.Pending, attempt }

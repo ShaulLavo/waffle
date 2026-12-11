@@ -1,0 +1,107 @@
+import { expect, test } from "bun:test"
+import {
+  NET_DOMAIN_INET4,
+  NET_PROTO_TCP,
+  NET_SOCK_NONBLOCK,
+  NET_SOL_SOCKET,
+  NET_SO_ERROR,
+  NET_TYPE_STREAM,
+} from "../browser/net/socket-lane-layout.js"
+import {
+  ECONNABORTED,
+  ECONNREFUSED,
+  EINPROGRESS,
+  ENOTCONN,
+  SUCCESS,
+} from "../core/control/errno.js"
+import {
+  createNetHarness,
+  startLoopbackListener,
+  type SocketWorkerRig,
+} from "./fixtures/n1-socket-harness.js"
+
+// Linux's connect sends a SYN and returns; a closed loopback port's reset arrives after it. A
+// nonblocking connect returns EINPROGRESS and leaves ECONNREFUSED in SO_ERROR with both
+// directions shut, and a blocking connect takes the refusal back and leaves the socket as if it
+// never connected. tests/fixtures/libc-socket-refused-connect.expected holds Linux's rows.
+
+interface Reply {
+  readonly errno: number
+}
+
+async function closedPort(worker: SocketWorkerRig): Promise<Uint8Array> {
+  const listener = await startLoopbackListener(worker)
+  expect((await worker.call<Reply>({ op: "close", fd: listener.fd })).errno).toBe(SUCCESS)
+  return listener.addr
+}
+
+async function tcpSocket(worker: SocketWorkerRig, flags: number): Promise<number> {
+  const opened = await worker.call<{ errno: number; fd: number }>({
+    op: "socket",
+    domain: NET_DOMAIN_INET4,
+    type: NET_TYPE_STREAM | flags,
+    protocol: NET_PROTO_TCP,
+  })
+  expect(opened.errno).toBe(SUCCESS)
+  return opened.fd
+}
+
+async function connect(worker: SocketWorkerRig, fd: number, addr: Uint8Array): Promise<number> {
+  return (await worker.call<Reply>({ op: "connect", fd, addr })).errno
+}
+
+async function recv(worker: SocketWorkerRig, fd: number) {
+  return worker.call<{ errno: number; data: Uint8Array }>({ op: "recv", fd, len: 1, flags: 0 })
+}
+
+async function soError(worker: SocketWorkerRig, fd: number): Promise<number> {
+  const reply = await worker.call<{ errno: number; value: Uint8Array }>({
+    op: "getsockopt",
+    fd,
+    level: NET_SOL_SOCKET,
+    optname: NET_SO_ERROR,
+    bufLen: 4,
+  })
+  expect(reply.errno).toBe(SUCCESS)
+  return new DataView(reply.value.buffer, reply.value.byteOffset, 4).getInt32(0, true)
+}
+
+test("a nonblocking connect to a closed loopback port leaves the refusal pending", async () => {
+  const h = await createNetHarness()
+  try {
+    const worker = await h.spawnWorker()
+    const addr = await closedPort(worker)
+
+    const read = await tcpSocket(worker, NET_SOCK_NONBLOCK)
+    expect(await connect(worker, read, addr)).toBe(EINPROGRESS)
+    expect((await recv(worker, read)).errno).toBe(ECONNREFUSED)
+    // Both directions are shut: end of file.
+    expect(await recv(worker, read)).toMatchObject({ errno: SUCCESS, data: new Uint8Array() })
+
+    const taken = await tcpSocket(worker, NET_SOCK_NONBLOCK)
+    expect(await connect(worker, taken, addr)).toBe(EINPROGRESS)
+    expect(await soError(worker, taken)).toBe(ECONNREFUSED)
+    expect(await soError(worker, taken)).toBe(SUCCESS)
+    // The next connect reports the failure SO_ERROR took, then the one after starts afresh.
+    expect(await connect(worker, taken, addr)).toBe(ECONNABORTED)
+    expect(await connect(worker, taken, addr)).toBe(EINPROGRESS)
+    expect(await connect(worker, taken, addr)).toBe(ECONNREFUSED)
+  } finally {
+    await h.dispose()
+  }
+}, 30_000)
+
+test("a blocking connect to a closed loopback port takes the refusal back", async () => {
+  const h = await createNetHarness()
+  try {
+    const worker = await h.spawnWorker()
+    const addr = await closedPort(worker)
+    const fd = await tcpSocket(worker, 0)
+    expect(await connect(worker, fd, addr)).toBe(ECONNREFUSED)
+    expect(await soError(worker, fd)).toBe(SUCCESS)
+    expect((await recv(worker, fd)).errno).toBe(ENOTCONN)
+    expect(await connect(worker, fd, addr)).toBe(ECONNREFUSED)
+  } finally {
+    await h.dispose()
+  }
+}, 30_000)

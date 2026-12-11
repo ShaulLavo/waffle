@@ -184,7 +184,7 @@ async function recvLoop(
     if (lane.detached) return doneReply(ECANCELED)
     const pendingErr = ep.takeSoError()
     if (pendingErr !== 0) return doneReply(pendingErr)
-    if (ep.state !== SocketState.Connected) return doneReply(ENOTCONN)
+    if (ep.state !== SocketState.Connected && !ep.connectFailed) return doneReply(ENOTCONN)
     return doneReply(0, 0, NET_RECV_STOP)
   }
   while (ep.state === SocketState.Connecting) {
@@ -199,8 +199,12 @@ async function recvLoop(
   if (lane.detached) return doneReply(ECANCELED)
   if (isOpCancelled(lane, control)) return restartReply(timed)
   if (ep.state !== SocketState.Connected) {
+    // A failed connect shut both directions: its error, then end of file, as tcp_recvmsg reads a
+    // socket whose SYN drew a reset.
     const pendingErr = ep.takeSoError()
-    return doneReply(pendingErr !== 0 ? pendingErr : ENOTCONN)
+    if (pendingErr !== 0) return doneReply(pendingErr)
+    if (!ep.connectFailed) return doneReply(ENOTCONN)
+    return doneReply(0, 0, isPeek ? 0 : NET_RECV_STOP)
   }
   if (isPeek) {
     return recvPeek(lane, control, ep, requestedLen, nonBlock, waitAll, timed, deadline)

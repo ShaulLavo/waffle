@@ -279,7 +279,12 @@ does. A failed event is marked too: a closed descriptor is `NVAL` and one withou
   Unix stream write fails with `EPIPE` and leaves the error for the read. A TCP connection already
   shut both ways ignores a reset, as `tcp_reset` does. A TCP peer's clean close leaves the survivor
   open, as a FIN does: its next write succeeds and draws the reset. A fresh or unconnected socket,
-  neither connecting nor listening, is `OUT | HUP`, and `IN | OUT | HUP` after a refused connect.
+  neither connecting nor listening, is `OUT | HUP`. A refused TCP connect fails as Linux's does
+  once the reset to its SYN arrives: a nonblocking connect, loopback or not, returns `EINPROGRESS`
+  and leaves the socket `IN | OUT | HUP` with `ECONNREFUSED` pending, so the first send, read or
+  `SO_ERROR` read reports it and reads then end at end of file. The next connect reports the
+  failure, or `ECONNABORTED` once it was read, and leaves the socket unconnected again. A blocking
+  connect returns the error and leaves the socket unconnected at once.
   A connecting socket reports nothing, and a listening socket only `IN`, while a connection waits.
   A datagram socket is `IN` while a datagram waits or once its receives are shut, `OUT` while it
   can send, `HUP` once both directions are shut, and `ERR` while an error waits, which does not

@@ -119,7 +119,7 @@ async function waitConnectComplete(
     case SocketState.Connected:
       return doneReply(0)
     case ConnectOutcome.Failed:
-      endpoint.takeSoError()
+      endpoint.disconnectFailedConnect()
       return doneReply(attempt.outcome.errno)
     case ConnectOutcome.Retired:
       return doneReply(EBADF)
