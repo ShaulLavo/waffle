@@ -987,9 +987,13 @@ describe("End-to-end real Runtime + Workers stop/continue, WUNTRACED/WCONTINUED,
   }
 
   test("late defaultSignal/observeSignal/kill after shared row collection during async quiescent confirmation do not throw", async () => {
-    const { supervisor, rootPid, spawnChild } = createDirectorySupervisorFixture()
+    const { supervisor, rootPid, spawnChild, errors } = createDirectorySupervisorFixture()
     const collectedChild = await spawnChild()
     const uncollectedChild = await spawnChild()
+    const collectedExit = Promise.withResolvers<unknown>()
+    supervisor.onChildExit((event) => {
+      if (event.pid === collectedChild.pid) collectedExit.resolve(event.result)
+    })
     const releaseCollected = Promise.withResolvers<void>()
     const releaseUncollected = Promise.withResolvers<void>()
     const collectedReady = Promise.withResolvers<void>()
@@ -1044,11 +1048,11 @@ describe("End-to-end real Runtime + Workers stop/continue, WUNTRACED/WCONTINUED,
     }
     expect(collectedWait).toBeInstanceOf(ProcessError)
     expect((collectedWait as ProcessError).errno).toBe(ProcessErrno.CHILD)
-    expect(await supervisor.waitForExit(rootPid, uncollectedChild.pid)).toEqual({
-      kind: "signaled",
-      code: Signal.SIGKILL,
-      status: 137,
-    })
+    // The released confirmation still finishes the collected child's retirement and publishes its exit.
+    const killed = { kind: "signaled", code: Signal.SIGKILL, status: 137 }
+    expect(await collectedExit.promise).toEqual(killed)
+    expect(await supervisor.waitForExit(rootPid, uncollectedChild.pid)).toEqual(killed)
+    expect(errors).toEqual([])
   })
 
   test("dispose while a collected child is held open in async quiescent confirmation completes teardown for remaining records", async () => {

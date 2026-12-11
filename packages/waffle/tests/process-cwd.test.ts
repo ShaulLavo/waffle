@@ -5,7 +5,7 @@ import { TestVfs, createTestVfsIdentity as createFilesystemIdentity } from "./vf
 import { ProcessABI } from "../proc/abi.js"
 import { ExecutableRegistry } from "../proc/registry.js"
 import { ProcessSupervisor } from "../proc/supervisor.js"
-import { checkedProcessCwd, type SpawnRequest } from "../proc/types.js"
+import { checkedProcessCwd, ProcessErrno, type SpawnRequest } from "../proc/types.js"
 import { WorkerProcessBroker } from "../proc/worker-broker.js"
 import { BrowserProcessBroker } from "../browser/process-broker.js"
 import { createOwnerHarness } from "./owner-harness.js"
@@ -114,7 +114,7 @@ for (const cwd of ["", "relative", "/bad\0path", "/bad\ud800", "/bad\udc00", nul
     registry.register("fixture", { module, adapter: "fixture" })
     const owned = ownedSupervisor({ registry, launch: () => ({ terminate() {} }) })
     cleanups.push(() => owned.dispose())
-    await expect(owned.publish(request(cwd))).rejects.toThrow()
+    await expect(owned.publish(request(cwd))).rejects.toMatchObject({ errno: ProcessErrno.INVAL })
     expect(Array.from(owned.supervisor.table.values(), (record) => record.pid)).toEqual([
       owned.root,
     ])

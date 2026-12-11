@@ -1,5 +1,5 @@
 import { captureNativeReturn } from "../proc/observation.ts"
-import { expect, test } from "bun:test"
+import { afterEach, expect, test } from "bun:test"
 import { DescriptorTable } from "../core/descriptors.js"
 import { Wasi } from "../core/wasi.js"
 import { TestVfs as MemFS } from "./vfs-test-fs.js"
@@ -54,6 +54,11 @@ const realm: ProcessRealm = {
   workerProcessState,
   publishHostSpawn,
 }
+const cleanups: (() => void)[] = []
+afterEach(() => {
+  for (const cleanup of cleanups.splice(0)) cleanup()
+})
+
 /**
  * A child spawned through the process owner and admitted by the page broker, all in the isolated
  * graph so the tests' `Atomics` seam sees every outcome operation. The broker starts it.
@@ -82,6 +87,7 @@ async function fixture(
     64,
     realm,
   )
+  cleanups.push(() => owned.dispose())
   const { supervisor, root } = owned
   const pid = await owned.spawn(request)
   const memory = new WebAssembly.Memory({ initial: 1 }),

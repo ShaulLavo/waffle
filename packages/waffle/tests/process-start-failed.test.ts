@@ -201,19 +201,21 @@ test("typed startup failure becomes observable only after descriptor release and
     },
   })
   const { supervisor, root: shell } = owned
-  const pid = await owned.spawn({
-    executable: "missing",
-    argv: [],
-    env: {},
-    cwd: "/",
-    job: 0,
-    fds: [],
-  })
-  supervisor
-    .get(pid)!
-    .image.descriptors.open({ kind: "directory", handle: 1 }, 0n, 0n, () => events.push("release"))
-  loading.resolve()
   try {
+    const pid = await owned.spawn({
+      executable: "missing",
+      argv: [],
+      env: {},
+      cwd: "/",
+      job: 0,
+      fds: [],
+    })
+    supervisor
+      .get(pid)!
+      .image.descriptors.open({ kind: "directory", handle: 1 }, 0n, 0n, () =>
+        events.push("release"),
+      )
+    loading.resolve()
     await supervisor.start(pid)
     expect(readOutcome(supervisor.get(pid)!.outcome)).toMatchObject({
       kind: "start-failed",

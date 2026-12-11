@@ -196,10 +196,14 @@ export async function threadedOwnedSupervisor(
   const dispose = () => {
     if (disposed) return
     disposed = true
-    descriptors.dispose()
-    broker.dispose()
-    supervisor.dispose()
-    owner.dispose()
+    try {
+      descriptors.dispose()
+      broker.dispose()
+      supervisor.dispose()
+    } finally {
+      // Last, because it throws the watchdog record; it still terminates the owner Worker on failure.
+      owner.dispose()
+    }
   }
   try {
     const channel = await owner.ready()
