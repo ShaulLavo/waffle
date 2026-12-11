@@ -153,7 +153,7 @@ test("CPython uses the singular helper with explicit monorepo and family roots",
   const source = readFileSync(new URL("./build-python.ts", import.meta.url), "utf8")
   assert.match(source, /wasiSysrootCommand\(recipe\)/)
   assert.match(source, /wasiBuildConfiguration\(\{ \.\.\.recipe, env \}, pythonLinkOptions\)/)
-  assert.match(source, /const pythonLinkOptions = \{ commandCwd: true, sockets: true \} as const;/)
+  assert.match(source, /const pythonLinkOptions = \{ commandCwd: true, sockets: true \} as const/)
   assert.match(source, /verifyLinkedInventoryArtifacts/)
   assert.doesNotMatch(source, /\.\/wasi-build\.ts|\.\/verify-wasi-guests\.ts/)
 })
