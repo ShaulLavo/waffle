@@ -81,6 +81,7 @@ use crate::ir::{FunctionIr, Item, Kind, Node, Site};
 use crate::module::Callee;
 use crate::outline::{self, Exit, Frame, Measure, Outline};
 use crate::runtime::{self, RuntimeError, Shared, encode_type, zero};
+use crate::transform::over_cutoff;
 use alloc::borrow::Cow;
 use alloc::collections::BTreeMap;
 use alloc::vec;
@@ -1049,10 +1050,6 @@ fn renumber(body: &mut Patched, base: u32) {
 }
 
 /// A normal or resume body over `budget`, outlined: its regions are appended to `outlined`.
-/// When a body is still over the budget by the emitted sizes, outlining runs again with a
-/// smaller budget. When none of those meets it, the regions can't be cut small enough to hold
-/// their stubs, so outlining runs with larger budgets until one meets its own. The attempt with
-/// the smallest largest body wins, the body uncut among them.
 fn outline_body(
     emit: &mut Emit<'_>,
     plain: Body,
@@ -1062,50 +1059,25 @@ fn outline_body(
 ) -> Result<Patched, RuntimeError> {
     let none = Outline::default();
     let first = emit(plain, &none, &[], true)?;
-    let mut best = Attempt {
-        largest: first.body.sized(),
+    let largest = first.body.sized();
+    let Some(measure) = first.measure.filter(|_| largest > budget.limit) else {
+        return Ok(first.body);
+    };
+    debug_assert!(
+        measure.nests(function.0, largest),
+        "the measured arms don't nest in the emitted body"
+    );
+    let uncut = Attempt {
         body: first.body,
         regions: Vec::new(),
     };
-    let Some(measure) = first.measure.filter(|_| best.largest > budget.limit) else {
-        return Ok(best.body);
-    };
-    debug_assert!(
-        measure.nests(function.0, best.largest),
-        "the measured arms don't nest in the emitted body"
-    );
-    let mut target = budget.past_entry();
-    for _ in 0..OUTLINE_ATTEMPTS {
-        let Some(attempt) = outline_within(emit, plain, function, &measure, target)? else {
-            break;
-        };
-        best = best.smaller(attempt);
-        let smaller = target * 3 / 4;
-        if best.largest <= budget.limit || smaller == target {
-            break;
-        }
-        target = smaller;
-    }
-    let mut target = budget.past_entry();
-    for _ in 0..LARGER_ATTEMPTS {
-        if best.largest <= budget.limit {
-            break;
-        }
-        target += target.div_ceil(LARGER_STEP);
-        let Some(attempt) = outline_within(emit, plain, function, &measure, target)? else {
-            break;
-        };
-        let met = attempt.largest <= target + budget.entry;
-        best = best.smaller(attempt);
-        if met {
-            break;
-        }
-    }
+    let score = Score::of(budget, largest, &[]);
     let Attempt {
         mut body,
         mut regions,
-        ..
-    } = best;
+    } = search((score, uncut), budget, |target| {
+        outline_within(emit, plain, function, &measure, (budget, target))
+    })?;
     let base = outlined.len() as u32;
     renumber(&mut body, base);
     for region in &mut regions {
@@ -1115,20 +1087,80 @@ fn outline_body(
     Ok(body)
 }
 
-/// A body and the regions outlined from it, with the largest of their sizes.
-struct Attempt {
-    largest: usize,
-    body: Patched,
-    regions: Vec<Outlined>,
+/// Chooses among the uncut body and its outlined attempts: `outline(target)` outlines it so each
+/// body holds at most `target` bytes past its entry, or gives `None` when it cuts no region.
+/// While the best is still over the budget by the emitted sizes, outlining runs again with a
+/// smaller target. When none of those meets the budget, the regions can't be cut small enough to
+/// hold their stubs, or their return paths leave no room for items worth cutting, so outlining
+/// runs with larger targets until one meets its own. The attempt
+/// with the best [`Score`] wins, the earlier one on a tie.
+fn search<A>(
+    uncut: (Score, A),
+    budget: Budget,
+    mut outline: impl FnMut(usize) -> Result<Option<(Score, A)>, RuntimeError>,
+) -> Result<A, RuntimeError> {
+    let mut best = uncut;
+    let mut target = budget.past_entry();
+    for _ in 0..OUTLINE_ATTEMPTS {
+        let Some(attempt) = outline(target)? else {
+            break;
+        };
+        best = better(best, attempt);
+        let smaller = target * 3 / 4;
+        if best.0.largest <= budget.limit || smaller == target {
+            break;
+        }
+        target = smaller;
+    }
+    let mut target = budget.past_entry();
+    for _ in 0..LARGER_ATTEMPTS {
+        if best.0.largest <= budget.limit {
+            break;
+        }
+        target += target.div_ceil(LARGER_STEP);
+        let Some(attempt) = outline(target)? else {
+            continue;
+        };
+        let met = attempt.0.largest <= target + budget.entry;
+        best = better(best, attempt);
+        if met {
+            break;
+        }
+    }
+    Ok(best.1)
 }
 
-impl Attempt {
-    fn smaller(self, other: Self) -> Self {
-        if other.largest < self.largest {
-            return other;
-        }
-        self
+/// `attempt` when its score is better than `best`'s, else `best`.
+fn better<A>(best: (Score, A), attempt: (Score, A)) -> (Score, A) {
+    if attempt.0 < best.0 {
+        return attempt;
     }
+    best
+}
+
+/// What an outlining attempt is ranked by, lower first: how many of its bodies are over the
+/// optimizing tier's cutoff, then the size of its largest body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Score {
+    over: usize,
+    largest: usize,
+}
+
+impl Score {
+    /// The score of a body of `body` bytes past its entry and its `regions` of those bytes.
+    fn of(budget: Budget, body: usize, regions: &[usize]) -> Score {
+        let regions_over = regions.iter().filter(|&&size| over_cutoff(size)).count();
+        Score {
+            over: regions_over + usize::from(over_cutoff(body + budget.entry)),
+            largest: regions.iter().copied().fold(body, usize::max),
+        }
+    }
+}
+
+/// A body and the regions outlined from it.
+struct Attempt {
+    body: Patched,
+    regions: Vec<Outlined>,
 }
 
 /// `plain` outlined so each of its bodies holds at most `target` bytes past its entry, or `None`
@@ -1138,29 +1170,26 @@ fn outline_within(
     plain: Body,
     (ir, values, frame): (&FunctionIr<'_>, &[ValType], &Frame<'_>),
     measure: &Measure,
-    target: usize,
-) -> Result<Option<Attempt>, RuntimeError> {
+    (budget, target): (Budget, usize),
+) -> Result<Option<(Score, Attempt)>, RuntimeError> {
     let outline = outline::select(ir, frame, measure, target);
     if outline.regions.is_empty() {
         return Ok(None);
     }
     let body = emit(plain, &outline, &[], false)?.body;
-    let mut largest = body.sized();
-    let mut regions = Vec::new();
+    let mut sizes = Vec::with_capacity(outline.regions.len());
+    let mut regions = Vec::with_capacity(outline.regions.len());
     for (index, region) in outline.regions.iter().enumerate() {
         let region_body = emit(plain.region(index as u32), &outline, &[], false)?.body;
-        largest = largest.max(region_body.sized());
+        sizes.push(region_body.sized());
         regions.push(Outlined {
             params: Vec::from(values),
             results: region.results(values, &ir.results),
             body: region_body,
         });
     }
-    Ok(Some(Attempt {
-        largest,
-        body,
-        regions,
-    }))
+    let score = Score::of(budget, body.sized(), &sizes);
+    Ok(Some((score, Attempt { body, regions })))
 }
 
 /// The encoded bytes of a zero for each of `types`.
@@ -1986,7 +2015,86 @@ impl Emitter<'_, '_> {
 
 #[cfg(test)]
 mod tests {
-    use super::compact_wins;
+    use super::{Budget, LARGER_ATTEMPTS, OUTLINE_ATTEMPTS, Score, compact_wins, search};
+    use alloc::vec::Vec;
+
+    const BUDGET: Budget = Budget {
+        limit: 1000,
+        entry: 10,
+    };
+    /// Outlining's scripted targets: four smaller ones from the budget past the entry, 990, then
+    /// larger ones.
+    const SMALLER: [usize; 4] = [990, 742, 556, 417];
+    const LARGER: [usize; 3] = [1114, 1254, 1411];
+
+    fn score(over: usize, largest: usize) -> Score {
+        Score { over, largest }
+    }
+
+    /// [`search`] over scripted attempts: the uncut body scores `uncut` and the n-th attempt
+    /// `attempts[n]`, or cuts nothing when that is `None` or past the script. Gives the attempt
+    /// chosen (0 for the uncut body, n + 1 for the n-th) and the targets outlined at.
+    fn scripted(uncut: Score, attempts: &[Option<Score>]) -> (usize, Vec<usize>) {
+        let mut targets = Vec::new();
+        let chosen = search((uncut, 0), BUDGET, |target| {
+            let attempt = targets.len();
+            targets.push(target);
+            let scored = attempts.get(attempt).copied().flatten();
+            Ok(scored.map(|score| (score, attempt + 1)))
+        });
+        (chosen.expect("a scripted attempt doesn't fail"), targets)
+    }
+
+    /// No attempt within the budget meets it, so larger targets follow, past one that cuts
+    /// nothing, until one meets its own target with its entry: the second larger attempt's 1,264
+    /// bytes are within 1,254 + 10. The search stops there, though a later one would be smaller.
+    #[test]
+    fn larger_targets_run_until_one_meets_its_own() {
+        let over = Some(score(0, 2000));
+        let attempts = [
+            over,
+            over,
+            over,
+            over,
+            Some(score(0, 1500)),
+            Some(score(0, 1264)),
+            Some(score(0, 1100)),
+        ];
+        let (chosen, targets) = scripted(score(1, 5000), &attempts);
+        assert_eq!(chosen, 6);
+        assert_eq!(targets, [&SMALLER[..], &LARGER[..2]].concat());
+
+        let skipped = [over, over, over, over, None, Some(score(0, 1264))];
+        let (chosen, targets) = scripted(score(1, 5000), &skipped);
+        assert_eq!(chosen, 6, "a target that cuts nothing doesn't end the search");
+        assert_eq!(targets.len(), SMALLER.len() + 2);
+    }
+
+    /// Larger targets run out after LARGER_ATTEMPTS, and the best attempt wins: here the
+    /// first larger one, which met none.
+    #[test]
+    fn larger_targets_stop_after_their_attempts() {
+        let mut attempts = Vec::from([Some(score(0, 2000)); OUTLINE_ATTEMPTS as usize]);
+        attempts.push(Some(score(0, 1900)));
+        attempts.extend([Some(score(0, 50_000)); LARGER_ATTEMPTS as usize]);
+        let (chosen, targets) = scripted(score(1, 5000), &attempts);
+        assert_eq!(chosen, OUTLINE_ATTEMPTS as usize + 1);
+        assert_eq!(targets.len(), (OUTLINE_ATTEMPTS + LARGER_ATTEMPTS) as usize);
+    }
+
+    /// Fewer bodies over the optimizing tier's cutoff rank first: one uncut body over it beats
+    /// attempts whose bodies are all smaller but more of them over it. On a tie the earlier
+    /// attempt stays.
+    #[test]
+    fn attempts_rank_by_bodies_over_the_cutoff_then_size() {
+        let split = Some(score(3, 120_000));
+        let (chosen, _) = scripted(score(1, 600_000), &[split; 20]);
+        assert_eq!(chosen, 0);
+
+        let (chosen, targets) = scripted(score(1, 5000), &[Some(score(0, 2000)); 20]);
+        assert_eq!(chosen, 1, "a tie keeps the earlier attempt");
+        assert!(targets.len() > 1);
+    }
 
     /// The compact form must fit the limit, which it may reach, and be strictly smaller: a tie
     /// keeps the per-site form, whose captures need no branch.

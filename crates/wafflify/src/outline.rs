@@ -15,8 +15,9 @@
 //!
 //! Selection works on the item sizes measured in the plain resume body. Every region function
 //! gets the whole budget, less what it adds besides its items. An arm over the room it has first
-//! shrinks each construct too large for any region until it fits one, then packs its items
-//! greedily into regions. A shrunk construct may itself sit in a region, so regions nest, and
+//! shrinks each construct too large for a region with its own exits until it fits one, then packs
+//! its items greedily into regions. A region whose stub is no smaller than the items it would
+//! replace is never cut: it would grow the arm, not shrink it. A shrunk construct may itself sit in a region, so regions nest, and
 //! the number of regions grows with the body's size, not its depth.
 //!
 //! Each region leaves a call stub in its arm that passes and takes back every frame value, so
@@ -190,14 +191,22 @@ impl Measure {
 
 /// Items `start..end` of an arm that packing takes as one: an item, or the stub of a region cut
 /// from them.
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 struct Unit {
     start: usize,
     end: usize,
     size: usize,
     sites: u32,
-    /// The labels outside the arm its branches target, or `None` when no region may hold it.
-    exits: Option<Vec<Exit>>,
+    exits: Exits,
+}
+
+/// Where the labels outside an arm that a unit's branches target are in the arm's exit list, as
+/// `(start, end)`, or `None` when no region may hold the unit.
+type Exits = Option<(u32, u32)>;
+
+/// The exits `exits` names in `list`.
+fn listed(list: &[Exit], exits: Exits) -> Option<&[Exit]> {
+    exits.map(|(start, end)| &list[start as usize..end as usize])
 }
 
 /// What selection needs besides the IR.
@@ -245,6 +254,7 @@ pub fn select(ir: &FunctionIr<'_>, frame: &Frame<'_>, measure: &Measure, budget:
         measure,
         position,
         shielded,
+        escapes: escapes(ir),
         budget,
         outline: Outline::default(),
     };
@@ -262,16 +272,18 @@ struct Selector<'s, 'a> {
     position: Vec<u32>,
     /// Per node: it is a `try_table` or inside one, so no region is cut from its arms.
     shielded: Vec<bool>,
+    /// Per node: the labels outside it that branches inside it target.
+    escapes: Vec<Vec<Exit>>,
     /// The most bytes a region function holds besides its entry.
     budget: usize,
     outline: Outline,
 }
 
 impl Selector<'_, '_> {
-    /// The most bytes of items a region function with `exits` exits holds under the budget. Each
-    /// of its return paths (its end and each exit) returns every value, its capture path returns
-    /// a zero for each, and with a return exit every path but that one also returns zeros for the
-    /// function's results.
+    /// The most bytes of items a region function with `exits` exits holds under the budget, 0
+    /// when its return paths alone are over it. Each of its return paths (its end and each exit)
+    /// returns every value, its capture path returns a zero for each, and with a return exit
+    /// every path but that one also returns zeros for the function's results.
     fn room(&self, exits: usize, returns: bool) -> usize {
         let paths = exits + 1;
         let values = paths * self.frame.values * BYTES_PER_VALUE + self.frame.zeros;
@@ -281,7 +293,7 @@ impl Selector<'_, '_> {
             0
         };
         let overhead = REGION_BYTES + values + results;
-        self.budget.saturating_sub(overhead).max(1)
+        self.budget.saturating_sub(overhead)
     }
 
     /// The most bytes of items a region with `exits` holds; the most any region holds when no
@@ -304,18 +316,11 @@ impl Selector<'_, '_> {
         self.frame.values + code + results <= MAX_FUNCTION_VALUES
     }
 
-    /// An item's exits, or `None` when no region may hold it: a branch out of it carries
-    /// operands, or returning from it takes more values than a function may.
-    fn item_exits(&self, node: u32, arm: u32, item: usize) -> Option<Vec<Exit>> {
-        self.exits(node, arm, item, item + 1)
-            .filter(|exits| self.holds_values(exits))
-    }
-
-    /// The bytes a region's call and exit dispatch take in its caller.
-    fn stub_bytes(&self, region: &Region) -> usize {
+    /// The bytes a region's call and the dispatch of its `exits` exits take in its caller.
+    fn stub_bytes(&self, exits: usize) -> usize {
         let values = self.frame.values * 2 * BYTES_PER_VALUE;
         let returns = self.frame.returns * 2 * BYTES_PER_VALUE;
-        values + returns + CALL_BYTES + BYTES_PER_EXIT * region.exits.len()
+        values + returns + CALL_BYTES + BYTES_PER_EXIT * exits
     }
 
     fn node_size(&self, node: u32) -> usize {
@@ -359,16 +364,14 @@ impl Selector<'_, '_> {
             .map(|item| self.measure.item(n, a, item))
             .collect();
         let overhead = total.saturating_sub(sizes.iter().sum());
-        let exits: Vec<Option<Vec<Exit>>> = (0..items.len())
-            .map(|item| self.item_exits(node, arm, item))
-            .collect();
+        let (mut list, exits) = self.arm_exits(node, arm);
         let shrinks_children = depth < MAX_FIT_DEPTH;
         for (item, size) in sizes.iter_mut().enumerate() {
-            let room = self.exits_room(exits[item].as_deref());
-            if let Item::Node(child) = items[item]
-                && shrinks_children
-                && *size > room
-            {
+            let Item::Node(child) = items[item] else {
+                continue;
+            };
+            let room = self.exits_room(listed(&list, exits[item]));
+            if shrinks_children && *size > room {
                 *size = self.fit_node(child, room, depth + 1);
             }
         }
@@ -377,33 +380,33 @@ impl Selector<'_, '_> {
             return shrunk;
         }
         let room = budget.saturating_sub(overhead);
-        overhead + self.pack(node, arm, &sizes, exits, room)
+        overhead + self.pack(node, arm, (&sizes, &exits), &mut list, room)
     }
 
     /// Packs an arm's items into regions until they come to at most `room` bytes, then, while
     /// the regions' stubs keep it over, groups at least two stubs and items at a time into a
-    /// region that holds them. Returns the items' size afterwards.
+    /// region that holds them. Returns the items' size afterwards. A stub's exits are added to
+    /// the arm's exit `list`.
     fn pack(
         &mut self,
         node: u32,
         arm: u32,
-        sizes: &[usize],
-        exits: Vec<Option<Vec<Exit>>>,
+        (sizes, exits): (&[usize], &[Exits]),
+        list: &mut Vec<Exit>,
         room: usize,
     ) -> usize {
         let mut units: Vec<Unit> = (0..sizes.len())
-            .zip(exits)
-            .map(|(item, exits)| Unit {
+            .map(|item| Unit {
                 start: item,
                 end: item + 1,
                 size: sizes[item],
                 sites: self.item_sites(node, arm, item).1,
-                exits,
+                exits: exits[item],
             })
             .collect();
         let mut fewest = 1;
         loop {
-            let (packed, formed) = self.pack_units(node, arm, &units, room, fewest);
+            let (packed, formed) = self.pack_units(node, arm, &units, list, room, fewest);
             let total = packed.iter().map(|unit| unit.size).sum();
             if total <= room || formed == 0 {
                 return total;
@@ -421,6 +424,7 @@ impl Selector<'_, '_> {
         node: u32,
         arm: u32,
         units: &[Unit],
+        list: &mut Vec<Exit>,
         room: usize,
         fewest: usize,
     ) -> (Vec<Unit>, usize) {
@@ -432,21 +436,23 @@ impl Selector<'_, '_> {
         while index < units.len() && total + rest > room {
             let region = self
                 .can_start(node, arm, units[index].start)
-                .then(|| self.longest(node, arm, &units[index..], fewest))
+                .then(|| self.longest(node, arm, &units[index..], list, fewest))
                 .flatten();
             let Some((region, taken)) = region else {
                 total += units[index].size;
                 rest -= units[index].size;
-                packed.push(units[index].clone());
+                packed.push(units[index]);
                 index += 1;
                 continue;
             };
+            let start = list.len() as u32;
+            list.extend_from_slice(&region.exits);
             let stub = Unit {
                 start: region.start as usize,
                 end: region.end as usize,
-                size: self.stub_bytes(&region),
+                size: self.stub_bytes(region.exits.len()),
                 sites: region.sites,
-                exits: Some(region.exits.clone()),
+                exits: Some((start, list.len() as u32)),
             };
             total += stub.size;
             rest -= units[index..index + taken]
@@ -465,35 +471,50 @@ impl Selector<'_, '_> {
     /// The longest outlinable region of at least `fewest` of `units` from their start within the
     /// room its return paths leave, with how many units it takes. A region's exits are its units'
     /// exits, so a longer region has as many or more and no more room: the scan ends at the first
-    /// one over its room, or at a unit no region may hold. When even the shortest is over its
-    /// room, a region of one unit is that one, and a group is none.
+    /// one over its room, or at a unit no region may hold. When even the shortest that can end is
+    /// over its room, a region is that one, and a group is none. A region is cut only when its
+    /// stub is smaller than the units it replaces, and never when its return paths alone are over
+    /// the budget.
     fn longest(
         &self,
         node: u32,
         arm: u32,
         units: &[Unit],
+        list: &[Exit],
         fewest: usize,
     ) -> Option<(Region, usize)> {
         let cuts = &self.ir.nodes[node as usize].arms[arm as usize].cuts;
         let mut exits: Vec<Exit> = Vec::new();
+        // The units' bytes in the arm, and in a region function with their sites' routing.
+        let mut replaced = 0;
         let mut size = 0;
         let mut longest = None;
+        // A shorter region could end: a longer one over its room is not the shortest.
+        let mut ended = false;
+        let (mut room, mut stub) = (self.room(0, false), self.stub_bytes(0));
         for (taken, unit) in (1..).zip(units) {
-            let Some(unit_exits) = &unit.exits else {
+            let Some(unit_exits) = listed(list, unit.exits) else {
                 break;
             };
+            let held = exits.len();
             for exit in unit_exits {
                 if !exits.contains(exit) {
                     exits.push(*exit);
                 }
             }
+            if exits.len() > held {
+                (room, stub) = (self.exits_room(Some(&exits)), self.stub_bytes(exits.len()));
+            }
+            replaced += unit.size;
             size += unit.size + unit.sites as usize * BYTES_PER_SITE;
-            if size > self.exits_room(Some(&exits)) && (fewest > 1 || longest.is_some()) {
+            if room == 0 || (size > room && (fewest > 1 || ended)) {
                 break;
             }
-            if taken >= fewest && cuts[unit.end] != Cut::Held {
+            let ends = taken >= fewest && cuts[unit.end] != Cut::Held;
+            if ends && replaced > stub {
                 longest = Some((taken, exits.len()));
             }
+            ended |= ends;
         }
         let (taken, held) = longest?;
         exits.truncate(held);
@@ -547,65 +568,54 @@ impl Selector<'_, '_> {
         }
     }
 
-    /// The labels outside `start..end` its branches target, or `None` when one carries
-    /// operands (a construct with results, or a loop with parameters).
-    fn exits(&self, node: u32, arm: u32, start: usize, end: usize) -> Option<Vec<Exit>> {
-        let mut outside = Vec::new();
+    /// Each of an arm's items' exits, or `None` when no region may hold it: a branch out of it
+    /// carries operands (a construct with results, or a loop with parameters), or returning from
+    /// it takes more values than a function may.
+    fn arm_exits(&self, node: u32, arm: u32) -> (Vec<Exit>, Vec<Exits>) {
+        // The labels in scope in the arm, outermost first: its own construct's and its
+        // ancestors'. Every label an item branches to is one of them.
+        let mut labels = Vec::new();
         let mut ancestor = Some(node);
         while let Some(current) = ancestor {
-            outside.push(current);
+            labels.push(current);
             ancestor = self.ir.nodes[current as usize]
                 .parent
                 .map(|(parent, _)| parent);
         }
-        outside.reverse();
-        let mut exits = Vec::new();
-        let arm_items =
-            |node: u32, arm: u32| self.ir.nodes[node as usize].arms[arm as usize].items.len();
-        let mut stack: Vec<(u32, u32, usize, usize)> = vec![(node, arm, start, end)];
-        // The labels in scope, outermost first: the arm's own and those of the constructs the
-        // walk is inside.
-        let mut labels = outside.clone();
-        while let Some(&(current, current_arm, item, limit)) = stack.last() {
-            if item >= limit {
-                stack.pop();
-                if stack.is_empty() {
-                    continue;
+        labels.reverse();
+        let items = &self.ir.nodes[node as usize].arms[arm as usize].items;
+        let mut list = Vec::new();
+        let mut targets = Vec::new();
+        let exits = items
+            .iter()
+            .map(|item| {
+                targets.clear();
+                match *item {
+                    Item::Op(op) => op_targets(self.ir, op, &labels, &mut targets),
+                    Item::Site(_) => {}
+                    Item::Node(child) => targets.extend_from_slice(&self.escapes[child as usize]),
                 }
-                let next = current_arm + 1;
-                if next < self.ir.nodes[current as usize].arms.len() as u32 {
-                    stack.push((current, next, 0, arm_items(current, next)));
-                } else {
-                    labels.pop();
-                }
-                continue;
-            }
-            if let Some(top) = stack.last_mut() {
-                top.2 += 1;
-            }
-            match self.ir.nodes[current as usize].arms[current_arm as usize].items[item] {
-                Item::Op(op) => self.op_targets(op, &labels, &mut exits),
-                Item::Site(_) => {}
-                Item::Node(child) => {
-                    self.catch_targets(child, &labels, &mut exits);
-                    stack.push((child, 0, 0, arm_items(child, 0)));
-                    labels.push(child);
-                }
-            }
-        }
-        exits.sort();
-        exits.dedup();
-        let outer: Vec<Exit> = exits
-            .into_iter()
-            .filter(|exit| match exit {
-                Exit::Root => true,
-                Exit::Node(target) => outside.contains(target),
+                self.list(&mut targets, &mut list)
             })
             .collect();
-        outer
-            .iter()
-            .all(|exit| self.carries_nothing(*exit))
-            .then_some(outer)
+        (list, exits)
+    }
+
+    /// Adds an item's exit `targets`, sorted, to the arm's exit `list`, or gives `None` when no
+    /// region may hold the item.
+    fn list(&self, targets: &mut Vec<Exit>, list: &mut Vec<Exit>) -> Exits {
+        let start = list.len() as u32;
+        if targets.is_empty() {
+            return Some((start, start));
+        }
+        targets.sort();
+        targets.dedup();
+        let carried = targets.iter().any(|exit| !self.carries_nothing(*exit));
+        if carried || !self.holds_values(targets) {
+            return None;
+        }
+        list.extend_from_slice(targets);
+        Some((start, list.len() as u32))
     }
 
     fn carries_nothing(&self, exit: Exit) -> bool {
@@ -618,59 +628,119 @@ impl Selector<'_, '_> {
         }
         data.results.is_empty()
     }
+}
 
-    fn op_targets(&self, op: u32, labels: &[u32], exits: &mut Vec<Exit>) {
-        let target = |relative: u32| -> Exit {
-            let node = labels
-                .len()
-                .checked_sub(1 + relative as usize)
-                .map_or(0, |position| labels[position]);
-            if node == 0 {
-                Exit::Root
-            } else {
-                Exit::Node(node)
+/// Per node: the labels outside it that the branches inside it target, as exits. One walk over
+/// the function, each construct's set added to its parent's when the walk leaves it. Every label
+/// a branch targets is in scope, so a set holds no more than the construct's depth.
+fn escapes(ir: &FunctionIr<'_>) -> Vec<Vec<Exit>> {
+    let mut escapes = vec![Vec::new(); ir.nodes.len()];
+    let mut targets = Vec::new();
+    // The labels in scope, outermost first, and the walk's (node, arm, next item) positions.
+    let mut labels = vec![0];
+    let mut walk = vec![(0u32, 0usize, 0usize)];
+    while let Some(&(node, arm, item)) = walk.last() {
+        let arms = &ir.nodes[node as usize].arms;
+        let Some(&next) = arms[arm].items.get(item) else {
+            walk.pop();
+            if arm + 1 < arms.len() {
+                walk.push((node, arm + 1, 0));
+                continue;
+            }
+            labels.pop();
+            leave(ir, &mut escapes, node);
+            continue;
+        };
+        if let Some(top) = walk.last_mut() {
+            top.2 += 1;
+        }
+        targets.clear();
+        // A construct's catch labels are its own branches out.
+        let at = match next {
+            Item::Op(op) => {
+                op_targets(ir, op, &labels, &mut targets);
+                node
+            }
+            Item::Site(_) => node,
+            Item::Node(child) => {
+                catch_targets(ir, child, &labels, &mut targets);
+                labels.push(child);
+                walk.push((child, 0, 0));
+                child
             }
         };
-        match &self.ir.ops[op as usize] {
-            Operator::Br { relative_depth } | Operator::BrIf { relative_depth } => {
-                exits.push(target(*relative_depth));
-            }
-            Operator::BrTable { targets } => {
-                let depths = targets.targets().filter_map(Result::ok);
-                exits.extend(depths.chain([targets.default()]).map(target));
-            }
-            Operator::Return => exits.push(Exit::Root),
-            _ => {}
+        add(&mut escapes[at as usize], &targets);
+    }
+    escapes
+}
+
+/// Drops a construct's own label from its escaping labels once the walk leaves it, and adds the
+/// rest to its parent's.
+fn leave(ir: &FunctionIr<'_>, escapes: &mut [Vec<Exit>], node: u32) {
+    escapes[node as usize].retain(|exit| *exit != Exit::Node(node));
+    let Some((parent, _)) = ir.nodes[node as usize].parent else {
+        return;
+    };
+    let settled = core::mem::take(&mut escapes[node as usize]);
+    add(&mut escapes[parent as usize], &settled);
+    escapes[node as usize] = settled;
+}
+
+/// Adds `exits` to the set `escaping`.
+fn add(escaping: &mut Vec<Exit>, exits: &[Exit]) {
+    for exit in exits {
+        if !escaping.contains(exit) {
+            escaping.push(*exit);
         }
     }
+}
 
-    /// A `try_table`'s catch labels, which count from the construct's enclosing label.
-    fn catch_targets(&self, node: u32, labels: &[u32], exits: &mut Vec<Exit>) {
-        let data = &self.ir.nodes[node as usize];
-        let Some(open) = data.open else {
-            return;
-        };
-        let Operator::TryTable { try_table } = &self.ir.ops[open as usize] else {
-            return;
-        };
-        for catch in &try_table.catches {
-            let relative = crate::ir::catch_label(*catch) as usize;
-            let node = labels
-                .len()
-                .checked_sub(1 + relative)
-                .map_or(0, |position| labels[position]);
-            exits.push(if node == 0 {
-                Exit::Root
-            } else {
-                Exit::Node(node)
-            });
+/// The label `relative` labels out from the innermost of `labels`, as an exit.
+fn label(labels: &[u32], relative: usize) -> Exit {
+    let node = labels
+        .len()
+        .checked_sub(1 + relative)
+        .map_or(0, |position| labels[position]);
+    if node == 0 {
+        return Exit::Root;
+    }
+    Exit::Node(node)
+}
+
+/// The labels an operator branches to, with `labels` in scope.
+fn op_targets(ir: &FunctionIr<'_>, op: u32, labels: &[u32], exits: &mut Vec<Exit>) {
+    match &ir.ops[op as usize] {
+        Operator::Br { relative_depth } | Operator::BrIf { relative_depth } => {
+            exits.push(label(labels, *relative_depth as usize));
         }
+        Operator::BrTable { targets } => {
+            let depths = targets.targets().filter_map(Result::ok);
+            let depths = depths.chain([targets.default()]);
+            exits.extend(depths.map(|depth| label(labels, depth as usize)));
+        }
+        Operator::Return => exits.push(Exit::Root),
+        _ => {}
+    }
+}
+
+/// A `try_table`'s catch labels, which count from the construct's enclosing label.
+fn catch_targets(ir: &FunctionIr<'_>, node: u32, labels: &[u32], exits: &mut Vec<Exit>) {
+    let data = &ir.nodes[node as usize];
+    let Some(open) = data.open else {
+        return;
+    };
+    let Operator::TryTable { try_table } = &ir.ops[open as usize] else {
+        return;
+    };
+    for catch in &try_table.catches {
+        let relative = crate::ir::catch_label(*catch) as usize;
+        exits.push(label(labels, relative));
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Frame, Measure, Region, select};
+    use super::{Exit, Frame, Measure, Region, select};
     use crate::ir::{Arm, Cut, FunctionIr, Item, Kind, Node};
     use alloc::vec;
     use alloc::vec::Vec;
@@ -686,7 +756,12 @@ mod tests {
     const REGION_ITEMS: u32 = 1000;
     /// The root arm's bytes besides its items, so it has 1,106 bytes of room for them.
     const ARM_OVERHEAD: u32 = 200;
-    const PLAIN: usize = 10;
+    /// `flat_arm`'s `nop`s: their 92-byte stubs and the dead `nop` are over the root arm's room
+    /// together.
+    const PLAIN: usize = 13;
+    /// Stubs a group without exits holds: 10 * 92 = 920 bytes, and an eleventh is over
+    /// REGION_ITEMS.
+    const GROUPED: u32 = 10;
     /// `nested_block`'s block: its node, its bytes and those of each `nop` in it, and the bytes
     /// before its arm. With its `return` it has 1,306 - 256 - 2 * 10 * 3 - 10 * 2 = 970 bytes of
     /// room, less than its 990, though a region without exits holds REGION_ITEMS.
@@ -709,6 +784,15 @@ mod tests {
         zeros: VALUES * I32_ZERO_BYTES,
         return_zeros: 0,
     };
+    /// FRAME for a function returning an `i32`: a region that can return adds 2 * 2 more bytes
+    /// for its result's zero on its end and its capture path, so it has 1,306 - 256 - 2 * 10 * 3
+    /// - 10 * 2 - 2 * 2 = 966 bytes of room.
+    const RETURNING: Frame<'static> = Frame {
+        returns: 1,
+        return_zeros: I32_ZERO_BYTES,
+        ..FRAME
+    };
+    const RETURNING_ROOM: u32 = 966;
 
     /// A function whose root arm holds `items`, with the stack `cuts` between them, and the
     /// measured offsets the item `sizes` give after ARM_OVERHEAD bytes.
@@ -776,25 +860,24 @@ mod tests {
         function(Vec::new(), items, cuts, &vec![SITE_BYTES; sites as usize])
     }
 
-    /// A function whose root arm holds a block of NESTED_BLOCK bytes, whose arm is four `nop`s
-    /// and a `return`, then a `nop` of REGION_ITEMS bytes.
-    fn nested_block() -> (FunctionIr<'static>, Measure) {
-        let ops = vec![
-            Operator::Nop,
-            Operator::Nop,
-            Operator::Nop,
-            Operator::Nop,
-            Operator::Return,
-            Operator::Nop,
-        ];
+    /// A function whose root arm holds a block of `bytes` bytes whose arm is `block` with `sizes`,
+    /// then a `nop` of REGION_ITEMS bytes. The input is unreachable after the block's last item.
+    fn block_in_root(
+        block: Vec<Operator<'static>>,
+        sizes: &[u32],
+        bytes: u32,
+    ) -> (FunctionIr<'static>, Measure) {
+        let count = block.len() as u32;
+        let mut ops = block;
+        ops.push(Operator::Nop);
         let (mut ir, mut measure) = function(
             ops,
-            vec![Item::Node(BLOCK), Item::Op(5)],
+            vec![Item::Node(BLOCK), Item::Op(count)],
             vec![Cut::Empty; 3],
-            &[NESTED_BLOCK, REGION_ITEMS],
+            &[bytes, REGION_ITEMS],
         );
-        let block_items = (0..5).map(Item::Op).collect();
-        let mut block_cuts = vec![Cut::Empty; 5];
+        let block_items = (0..count).map(Item::Op).collect();
+        let mut block_cuts = vec![Cut::Empty; count as usize];
         block_cuts.push(Cut::Unreachable);
         ir.nodes.push(Node {
             kind: Kind::Block,
@@ -814,10 +897,9 @@ mod tests {
             first_site: 0,
             sites: 0,
         });
-        measure.items.push(vec![vec![0; 5]]);
+        measure.items.push(vec![vec![0; count as usize]]);
         measure.arms.push(vec![(0, 0)]);
         let mut at = ARM_OVERHEAD + BLOCK_HEADER;
-        let sizes = [BLOCK_NOP; 4].into_iter().chain([RETURN_BYTES]);
         for (start, size) in measure.items[1][0].iter_mut().zip(sizes) {
             *start = at;
             at += size;
@@ -826,14 +908,35 @@ mod tests {
         (ir, measure)
     }
 
+    /// A block of NESTED_BLOCK bytes whose arm is four `nop`s and a `return`.
+    fn nested_block() -> (FunctionIr<'static>, Measure) {
+        let mut ops = vec![Operator::Nop; 4];
+        ops.push(Operator::Return);
+        let mut sizes = vec![BLOCK_NOP; 4];
+        sizes.push(RETURN_BYTES);
+        block_in_root(ops, &sizes, NESTED_BLOCK)
+    }
+
+    /// A function whose root arm is `count` `nop`s of `size` bytes each.
+    fn nops(count: usize, size: u32) -> (FunctionIr<'static>, Measure) {
+        let ops = vec![Operator::Nop; count];
+        let items = (0..count as u32).map(Item::Op).collect();
+        function(ops, items, vec![Cut::Empty; count + 1], &vec![size; count])
+    }
+
+    fn regions_in(outline: &super::Outline, node: u32) -> Vec<(u32, u32)> {
+        let inside = outline.regions.iter().filter(|region| region.node == node);
+        inside.map(span).collect()
+    }
+
     fn span(region: &Region) -> (u32, u32) {
         (region.start, region.end)
     }
 
-    /// Packing cuts each `nop` and the `return` into a region, then groups their stubs. The
-    /// `return` region's stub and the dead `nop` after it are over the region budget together, so
-    /// no group starts there; the next pass groups it with the first group's stub instead, and
-    /// the arm fits with the dead `nop` left in it.
+    /// Packing cuts each `nop` into a region. The `return` alone is smaller than its stub, and
+    /// with the dead `nop` after it over a region's room, so it stays in the arm. The stubs keep
+    /// the arm over its room, so the next pass groups as many as a region holds, then the other
+    /// three with the `return`, and a third pass groups both groups. The dead `nop` stays.
     #[test]
     fn a_group_stays_within_the_region_budget() {
         let (ir, measure) = flat_arm();
@@ -841,14 +944,75 @@ mod tests {
         let spans: Vec<(u32, u32)> = outline.regions.iter().map(span).collect();
         let plain = PLAIN as u32;
         let mut expected: Vec<(u32, u32)> = (0..plain).map(|item| (item, item + 1)).collect();
-        expected.extend([(plain, plain + 1), (0, plain), (0, plain + 1)]);
+        expected.extend([(0, GROUPED), (GROUPED, plain + 1), (0, plain + 1)]);
         assert_eq!(spans, expected);
-        let outer = outline.at(0, 0, 0, None);
-        let first = (outline.regions.len() - 2) as u32;
-        assert_eq!(outer, Some(first + 1), "the body calls the outer group");
-        assert_eq!(outline.at(0, 0, 0, outer), Some(first));
-        assert_eq!(outline.at(0, 0, 0, Some(first)), Some(0));
+        let (outer, first) = (Some(plain + 2), Some(plain));
+        assert_eq!(outline.at(0, 0, 0, None), outer, "the body calls the outer group");
+        assert_eq!(outline.at(0, 0, 0, outer), first);
+        assert_eq!(outline.at(0, 0, 0, first), Some(0));
         assert_eq!(outline.at(0, 0, 0, Some(0)), None);
+    }
+
+    /// A region of `nop`s within the room a smaller budget leaves, 80 bytes, is smaller than its
+    /// 92-byte stub, so cutting it would grow the arm: none is cut.
+    #[test]
+    fn no_region_is_cut_where_its_stub_is_no_smaller_than_its_items() {
+        const ROOM: usize = 80;
+        const NOP: u32 = 40;
+        let (ir, measure) = nops(50, NOP);
+        let outline = select(&ir, &FRAME, &measure, BUDGET - REGION_ITEMS as usize + ROOM);
+        let spans: Vec<(u32, u32)> = outline.regions.iter().map(span).collect();
+        assert_eq!(spans, []);
+    }
+
+    /// Below 306 bytes a region function's return paths alone are over the budget, so no region
+    /// is cut, however large its items.
+    #[test]
+    fn no_region_is_cut_where_its_return_paths_leave_no_room() {
+        const OVERHEAD: usize = 306;
+        let (ir, measure) = nops(2, 5 * REGION_ITEMS);
+        let outline = select(&ir, &FRAME, &measure, OVERHEAD - 1);
+        assert!(outline.regions.is_empty());
+        let outline = select(&ir, &FRAME, &measure, OVERHEAD + 1);
+        assert_eq!(outline.regions.len(), 2);
+    }
+
+    /// A region that can return charges its result's zero on its end and on its capture path:
+    /// a `nop` and the `return` after it come to one byte more than its room, so the `nop` is cut
+    /// alone.
+    #[test]
+    fn a_returning_region_charges_its_results_on_every_path_but_the_return() {
+        let ops = vec![Operator::Nop, Operator::Return, Operator::Nop];
+        let items = (0..3).map(Item::Op).collect();
+        let cuts = vec![Cut::Empty, Cut::Empty, Cut::Unreachable, Cut::Unreachable];
+        let nop = RETURNING_ROOM + 1 - RETURN_BYTES;
+        let sizes = [nop, RETURN_BYTES, REGION_ITEMS];
+        let (ir, measure) = function(ops, items, cuts, &sizes);
+        let outline = select(&ir, &RETURNING, &measure, BUDGET);
+        assert_eq!(span(&outline.regions[0]), (0, 1));
+    }
+
+    /// A region's exits are sorted, whatever order its items branch in: the block's `br_if` to
+    /// its own label comes before its `return`.
+    #[test]
+    fn a_region_lists_its_exits_in_order() {
+        const BRANCHING_BLOCK: u32 = 1010;
+        let ops = vec![
+            Operator::BrIf { relative_depth: 0 },
+            Operator::Nop,
+            Operator::Nop,
+            Operator::Return,
+        ];
+        let sizes = [RETURN_BYTES, 400, 400, RETURN_BYTES];
+        let (ir, measure) = block_in_root(ops, &sizes, BRANCHING_BLOCK);
+        let outline = select(&ir, &FRAME, &measure, BUDGET);
+        let inside: Vec<&Region> = outline
+            .regions
+            .iter()
+            .filter(|region| region.node == BLOCK)
+            .collect();
+        assert_eq!(inside.len(), 1);
+        assert_eq!(inside[0].exits, [Exit::Root, Exit::Node(BLOCK)]);
     }
 
     /// A group routes each site it holds, so its stubs count their sites' routing bytes: eight
@@ -876,12 +1040,6 @@ mod tests {
     fn a_construct_is_shrunk_to_the_room_its_own_exits_leave() {
         let (ir, measure) = nested_block();
         let outline = select(&ir, &FRAME, &measure, BUDGET);
-        let inside: Vec<(u32, u32)> = outline
-            .regions
-            .iter()
-            .filter(|region| region.node == BLOCK)
-            .map(span)
-            .collect();
-        assert_eq!(inside, [(0, 4)]);
+        assert_eq!(regions_in(&outline, BLOCK), [(0, 4)]);
     }
 }

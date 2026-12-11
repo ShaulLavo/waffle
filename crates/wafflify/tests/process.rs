@@ -904,9 +904,8 @@ fn a_region_is_sized_with_every_return_path_it_has() {
 }
 
 /// Exits per region and outline limits where a region's return paths at WIDE_FRAME values are
-/// about two thirds of it: four exits, as many as a region is budgeted for before its exits are
-/// known, and five. At 30,000 bytes a function with five exits has no room for two 6 KB stubs,
-/// so its regions can't be grouped. The last case's function also returns WIDE_RESULTS vectors,
+/// about two thirds of it: four exits and five. At 30,000 bytes a function with five exits has no
+/// room for two 6 KB stubs, so its regions can't be grouped. The last case's function also returns WIDE_RESULTS vectors,
 /// whose zeros are 18 bytes each.
 const EXIT_CASES: [(usize, usize, u32); 4] = [
     (4, 0, 30_000),
@@ -924,37 +923,62 @@ const EXIT_EVERY: u32 = 50;
 /// function (a `return`), then each block inside the outermost. It returns `$acc` and `vectors`
 /// copies of the `v128` local.
 fn exiting_work(exits: usize, vectors: usize, locals: usize) -> Vec<u8> {
-    let results = format!("(result i32{})", " v128".repeat(vectors));
-    let returned = format!("(local.get $acc){}", " (local.get $vector)".repeat(vectors));
-    let drops = "(drop) ".repeat(vectors);
-    let branches: Vec<String> = (0..exits)
+    let returned = returned(vectors);
+    let branches: String = (0..exits)
         .map(|exit| {
             let never = format!("(i32.eq (local.get $acc) (i32.const -{}))", exit + 1);
             match exit {
-                0 => format!("(br_if $b0 {never})"),
-                1 => format!("(if {never} (then (return {returned})))"),
-                _ => format!("(br_if $b{} {never})", exit - 1),
+                0 => format!("(br_if $b0 {never})\n"),
+                1 => format!("(if {never} (then (return {returned})))\n"),
+                _ => format!("(br_if $b{} {never})\n", exit - 1),
             }
         })
         .collect();
+    let body = nested_statements(&branches, exits, EXIT_STATEMENTS);
+    work_program(&body, locals, vectors)
+}
+
+/// A fork program like `exiting_work`'s whose `$work` has `locals` locals and runs
+/// `statements` statements in `blocks` nested blocks. Every EXIT_EVERY statements a `br_table`
+/// on a condition that never holds branches to every block.
+fn switching_work(blocks: usize, locals: usize, statements: u32) -> Vec<u8> {
+    let labels: String = (0..blocks).map(|block| format!(" $b{block}")).collect();
+    let never = "(i32.lt_s (local.get $acc) (i32.const -1))";
+    let switch = format!("(if {never} (then (br_table{labels} (local.get $acc))))\n");
+    work_program(&nested_statements(&switch, blocks, statements), locals, 0)
+}
+
+/// `statements` statements adding to `$acc` in `blocks` nested blocks `$b0`, `$b1`, ..., with
+/// `branches` before every EXIT_EVERY-th and a fork halfway.
+fn nested_statements(branches: &str, blocks: usize, statements: u32) -> String {
     let mut body = String::new();
-    for statement in 0..EXIT_STATEMENTS {
+    for statement in 0..statements {
         if statement % EXIT_EVERY == 0 {
-            for branch in &branches {
-                body.push_str(branch);
-                body.push('\n');
-            }
+            body.push_str(branches);
         }
-        if statement == EXIT_STATEMENTS / 2 {
+        if statement == statements / 2 {
             body.push_str("(local.set $acc (i32.add (local.get $acc) (call $fork)))\n");
         }
         body.push_str(&format!(
             "(local.set $acc (i32.add (local.get $acc) (i32.const {statement})))\n"
         ));
     }
-    let nested = (0..exits)
+    (0..blocks)
         .rev()
-        .fold(body, |inner, block| format!("(block $b{block} {inner})"));
+        .fold(body, |inner, block| format!("(block $b{block} {inner})"))
+}
+
+/// What `$work` returns: `$acc` and `vectors` copies of its `v128` local.
+fn returned(vectors: usize) -> String {
+    format!("(local.get $acc){}", " (local.get $vector)".repeat(vectors))
+}
+
+/// A fork program whose `$work`, with `locals` locals besides `$acc` and a `v128` local, runs
+/// `body` and returns `$acc` and `vectors` copies of the `v128` local.
+fn work_program(body: &str, locals: usize, vectors: usize) -> Vec<u8> {
+    let results = format!("(result i32{})", " v128".repeat(vectors));
+    let returned = returned(vectors);
+    let drops = "(drop) ".repeat(vectors);
     let declared = "(local i32) ".repeat(locals);
     common::module(&format!(
         r#"(module {}
@@ -962,7 +986,7 @@ fn exiting_work(exits: usize, vectors: usize, locals: usize) -> Vec<u8> {
             (memory (export "memory") 3)
             (func $fork (result i32) (call $suspend (i32.const 1024) (i32.const 65536)))
             (func $work {results} (local $acc i32) (local $vector v128) {declared}
-              {nested}
+              {body}
               {returned})
             (func (export "_start") (call $work) {drops} (call $log)))"#,
         common::SUSPEND
@@ -1046,6 +1070,35 @@ fn a_body_whose_returns_no_region_may_hold_is_left_over_its_limit() {
 
 /// `exiting_work`'s first two exits: the outermost block and a `return`.
 const RETURNING_EXITS: usize = 2;
+
+/// With SWITCH_LOCALS values, a region holding a `br_table` to SWITCH_BLOCKS labels returns every
+/// value on 31 paths: over 90 KB, so with its stub it is over the optimizing tier's cutoff at any
+/// limit. Selection leaves the body whole rather than cut it into many such regions: one body
+/// over the cutoff, and an output a small multiple of the input. Processing such a body is
+/// checked here, not run: an engine takes about a minute to compile it unoptimized.
+#[test]
+fn a_body_whose_regions_would_all_be_over_the_cutoff_is_left_whole() {
+    let input = switching_work(SWITCH_BLOCKS, SWITCH_LOCALS, SWITCH_STATEMENTS);
+    let processed = processed_promptly(&input, wafflify::OUTLINE_ABOVE);
+    assert!(
+        processed.cutoff_breaches <= 1,
+        "{} bodies over the cutoff",
+        processed.cutoff_breaches
+    );
+    assert!(
+        processed.bytes.len() <= SWITCH_GROWTH * input.len(),
+        "{} bytes from {}",
+        processed.bytes.len(),
+        input.len()
+    );
+}
+
+const SWITCH_BLOCKS: usize = 30;
+const SWITCH_LOCALS: usize = 978;
+const SWITCH_STATEMENTS: u32 = 30_000;
+/// The most output bytes per input byte: the whole body processed is about twice the input,
+/// cut into regions over the cutoff it is over ten times.
+const SWITCH_GROWTH: usize = 4;
 
 /// Locals in a frame near the most values a region function takes and returns.
 const WIDE_FRAME: u32 = 990;
