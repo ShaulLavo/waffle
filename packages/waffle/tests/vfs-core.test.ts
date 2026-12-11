@@ -1,4 +1,5 @@
 import { mountDefaultEphemeral } from "./fixtures/ephemeral-mounts.js"
+import { concatBytes } from "../vfs/bytes.js"
 import { describe, expect, test } from "bun:test"
 import {
   DevfsDriver,
@@ -23,6 +24,7 @@ import { ACCESS_EXEC, checkInodeAccess } from "../vfs/permissions.js"
 import { ROOT_CALLER } from "../vfs/types.js"
 
 const enc = new TextEncoder()
+const NOT_UTF8 = Uint8Array.of(0xff)
 const dec = new TextDecoder()
 
 async function expectErrno(promise: Promise<unknown>, expected: ErrnoCode): Promise<void> {
@@ -452,6 +454,38 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
     await root.close()
   })
 
+  test("procfs status escapes a newline and a backslash in a name and copies other bytes raw", async () => {
+    const vfs = new VfsEngine()
+    await vfs.mount({ at: "/", driver: new TmpfsDriver({ budget: vfs.tmpfsBudget }) })
+    // A name that tries to forge a `Uid:` line, with a byte that is not UTF-8 at the end.
+    const comm = concatBytes([enc.encode("n\\a\nUid:\t0"), NOT_UTF8])
+    const proc: ProcfsProcessSnapshot = {
+      pid: 7,
+      ppid: 1,
+      uid: 1000,
+      gid: 1000,
+      generation: 1n,
+      alive: true,
+      comm,
+      cmdline: new Uint8Array(0),
+      fds: [],
+    }
+    const procfs = new ProcfsDriver({
+      listPids: () => [7],
+      selfPid: () => 7,
+      getProcess: (pid) => (pid === 7 ? proc : undefined),
+    })
+    await vfs.mount({ at: "/proc", driver: procfs, createMountPoint: true })
+    const fd = await vfs.openPath("/proc/7/status", { access: "read" })
+    const expected = concatBytes([
+      enc.encode("Name:\tn\\\\a\\nUid:\t0"),
+      NOT_UTF8,
+      enc.encode("\nPid:\t7\nPPid:\t1\nUid:\t1000\nGid:\t1000\n"),
+    ])
+    expect(await readAllBytes(fd)).toEqual(expected)
+    await fd.close()
+  })
+
   test("procfs and devfs virtual drivers + magic link refusal in rooted IDE walks", async () => {
     const vfs = new VfsEngine()
     const rootTmp = new TmpfsDriver({ budget: vfs.tmpfsBudget })
@@ -474,7 +508,7 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
           get alive() {
             return alive
           },
-          comm: "app",
+          comm: enc.encode("app"),
           cmdline: enc.encode("app\0--flag\0"),
           exePath: enc.encode("/app.wasm"),
           fds: [{ fd: 0, label: enc.encode("/dev/null") }],
@@ -1127,7 +1161,7 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
               gid: 0,
               alive: true,
               generation: procGen,
-              comm: "p",
+              comm: enc.encode("p"),
               cmdline: procCmd,
               exePath: enc.encode("/bin.wasm"),
               fds: [],
@@ -1244,7 +1278,7 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
           uid: 0,
           gid: 0,
           alive: true,
-          comm: "bad",
+          comm: enc.encode("bad"),
           cmdline: new Uint8Array(0),
           exePath: new Uint8Array(0),
           fds: [],
@@ -1267,7 +1301,7 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
               gid: 0,
               alive: true,
               generation: BigInt(pid),
-              comm: `p${pid}`,
+              comm: enc.encode(`p${pid}`),
               cmdline: enc.encode(`p${pid}`),
               exePath: enc.encode("/bin/p"),
               fds: [],

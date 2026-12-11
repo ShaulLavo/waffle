@@ -1,6 +1,7 @@
-// A real WASI preview1 `cat FILE`: reads argv, opens FILE under the root preopen (fd 3) with
-// path_open, following a final symbolic link as libc's open does, then copies it to fd 1 with
-// fd_read/fd_write. Exit 2 on usage, 1 on I/O errors.
+// A real WASI preview1 `cat FILE [ARG...]`: reads argv, opens FILE under the root preopen (fd 3)
+// with path_open, following a final symbolic link as libc's open does, then copies it to fd 1 with
+// fd_read/fd_write. Later arguments are ignored, so a `#!` line's argument can name FILE ahead of
+// the script path. Exit 2 on usage, 1 on I/O errors.
 import { LOOKUP_SYMLINK_FOLLOW } from "../../core/wasi/preview1-flags.ts"
 
 function uleb(value: number): number[] {
@@ -51,8 +52,11 @@ const op = {
   store: [0x36, 2, 0],
   i32: (value: number) => [0x41].concat(sleb(value)),
   i64: (value: number) => [0x42].concat(sleb(value)),
+  select: [0x1b],
   eqz: [0x45],
+  eq: [0x46],
   ne: [0x47],
+  ltU: [0x49],
   add: [0x6a],
   sub: [0x6b],
 }
@@ -75,13 +79,19 @@ const body = [
   op.drop,
   load(0),
   op.i32(2),
-  op.ne,
+  op.ltU,
   exitWith(2),
   load(20),
   op.set(path),
+  // FILE ends where argv[2] starts, or at the end of the strings when it is the last argument.
   op.i32(1024),
   load(4),
   op.add,
+  load(24),
+  load(0),
+  op.i32(2),
+  op.eq,
+  op.select,
   op.get(path),
   op.sub,
   op.i32(1),

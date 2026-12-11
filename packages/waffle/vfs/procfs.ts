@@ -1,4 +1,10 @@
-import { RetainedDirCursorTable, bytesEqual, compareBytes, parseDecimalUint } from "./bytes.js"
+import {
+  RetainedDirCursorTable,
+  bytesEqual,
+  compareBytes,
+  concatBytes,
+  parseDecimalUint,
+} from "./bytes.js"
 import { Errno, VfsErrnoError } from "./errno.js"
 import {
   type AppliedMutation,
@@ -27,6 +33,10 @@ const NAME_CMDLINE = utf8Encoder.encode("cmdline")
 const NAME_EXE = utf8Encoder.encode("exe")
 const NAME_FD = utf8Encoder.encode("fd")
 const NAME_STATUS = utf8Encoder.encode("status")
+const STATUS_NAME_FIELD = utf8Encoder.encode("Name:\t")
+const BYTE_NEWLINE = 0x0a
+const BYTE_BACKSLASH = 0x5c
+const BYTE_LETTER_N = 0x6e
 
 export interface ProcfsProcessSnapshot {
   readonly pid: number
@@ -35,9 +45,11 @@ export interface ProcfsProcessSnapshot {
   readonly gid: number
   readonly alive: boolean
   readonly generation: bigint
-  readonly comm: string
+  /** The name's bytes as the process set them; `status` escapes them as it prints. */
+  readonly comm: Uint8Array
   readonly cmdline: Uint8Array
-  readonly exePath: Uint8Array
+  /** Absent until the image resolves, or for a program with no file: then there is no `exe`. */
+  readonly exePath?: Uint8Array
   readonly fds: readonly { readonly fd: number; readonly label: Uint8Array }[]
 }
 
@@ -154,6 +166,7 @@ export class ProcfsDriver implements FilesystemDriver {
     const binding = this.requireBinding(inode)
     const proc = this.requireLiveProcess(binding.pid, binding.generation)
     if (binding.tag === "exe") {
+      if (!proc.exePath) throw new VfsErrnoError(Errno.ENOENT, "Process image has no executable")
       return { target: new Uint8Array(proc.exePath), magicLink: true }
     }
     if (binding.tag === "fd_entry") {
@@ -207,11 +220,15 @@ export class ProcfsDriver implements FilesystemDriver {
             ino: this.internIno(proc.pid, gen, "cmdline", 0),
             kind: NodeKinds.FILE,
           },
-          {
-            name: new Uint8Array(NAME_EXE),
-            ino: this.internIno(proc.pid, gen, "exe", 0),
-            kind: NodeKinds.SYMLINK,
-          },
+          ...(proc.exePath === undefined
+            ? []
+            : [
+                {
+                  name: new Uint8Array(NAME_EXE),
+                  ino: this.internIno(proc.pid, gen, "exe", 0),
+                  kind: NodeKinds.SYMLINK,
+                },
+              ]),
           {
             name: new Uint8Array(NAME_FD),
             ino: this.internIno(proc.pid, gen, "fd_dir", 0),
@@ -322,7 +339,8 @@ export class ProcfsDriver implements FilesystemDriver {
   private lookupPidDir(proc: ProcfsProcessSnapshot, name: Uint8Array): LookupResult | undefined {
     const gen = requireProcGeneration(proc)
     let tag: ProcTag | undefined
-    if (bytesEqual(name, NAME_EXE)) tag = "exe"
+    // A program that has not resolved, or runs from no file, has no `exe` to name.
+    if (bytesEqual(name, NAME_EXE)) tag = proc.exePath === undefined ? undefined : "exe"
     else if (bytesEqual(name, NAME_STATUS)) tag = "status"
     else if (bytesEqual(name, NAME_CMDLINE)) tag = "cmdline"
     else if (bytesEqual(name, NAME_FD)) tag = "fd_dir"
@@ -376,7 +394,7 @@ export class ProcfsDriver implements FilesystemDriver {
         0o777,
         proc.uid,
         proc.gid,
-        BigInt(proc.exePath.byteLength),
+        BigInt(proc.exePath?.byteLength ?? 0),
         1n,
         gen,
         true,
@@ -444,13 +462,12 @@ export class ProcfsDriver implements FilesystemDriver {
   private materializeFile(proc: ProcfsProcessSnapshot, tag: ProcTag): Uint8Array {
     if (tag === "cmdline") return proc.cmdline
     if (tag === "status") {
-      const text =
-        `Name:\t${proc.comm}\n` +
-        `Pid:\t${proc.pid}\n` +
+      const rest =
+        `\nPid:\t${proc.pid}\n` +
         `PPid:\t${proc.ppid}\n` +
         `Uid:\t${proc.uid}\n` +
         `Gid:\t${proc.gid}\n`
-      return utf8Encoder.encode(text)
+      return concatBytes([STATUS_NAME_FIELD, escapeComm(proc.comm), utf8Encoder.encode(rest)])
     }
     throw new VfsErrnoError(Errno.EINVAL, "Not a readable procfs file")
   }
@@ -496,4 +513,18 @@ export class ProcfsDriver implements FilesystemDriver {
       ...(magicLink ? { magicLink: true } : {}),
     }
   }
+}
+
+/**
+ * `comm` as Linux's `proc_task_name` prints it: a newline as `\n` and a backslash as `\\`, so
+ * a name can never start a line of its own, and every other byte raw.
+ */
+function escapeComm(comm: Uint8Array): Uint8Array {
+  const out: number[] = []
+  for (const byte of comm) {
+    if (byte === BYTE_NEWLINE) out.push(BYTE_BACKSLASH, BYTE_LETTER_N)
+    else if (byte === BYTE_BACKSLASH) out.push(BYTE_BACKSLASH, BYTE_BACKSLASH)
+    else out.push(byte)
+  }
+  return Uint8Array.from(out)
 }

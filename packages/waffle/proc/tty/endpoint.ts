@@ -39,6 +39,8 @@ const TTY_WRITE_HEADER_BYTES = 11
 export const TTY_WRITE_MAX_BYTES = TTY_FRAME_MAX_BYTES - TTY_WRITE_HEADER_BYTES
 const DEVFS_PTMX_INO = 5
 const DEVFS_TTY_INO = 7
+/** The fdflags buffer is a single Int32 cell. */
+const FDFLAGS_BYTES = Int32ArrayConstructor.BYTES_PER_ELEMENT
 
 /** Role word of an owner-lane TTY endpoint: `CONTROLLING` is a slave opened via `/dev/tty`. Only
  * the spawn codec carries `HOST_TERMINAL_SLAVE`; an endpoint reply never does. */
@@ -226,7 +228,7 @@ export interface TtyEndpointTransport {
 const EMPTY_UINT8 = new Uint8ArrayConstructor(0)
 
 function checkedFdflagsBuffer(buffer: SharedArrayBuffer): Int32Array {
-  if (!isSharedArrayBuffer(buffer) || sharedArrayBufferByteLength(buffer) !== 4)
+  if (!isSharedArrayBuffer(buffer) || sharedArrayBufferByteLength(buffer) !== FDFLAGS_BYTES)
     throw new TypeError("invalid tty fdflags buffer")
   return new Int32ArrayConstructor(buffer, 0, 1)
 }
@@ -235,7 +237,9 @@ export function allocateTtyFdflags(
   initial = 0,
   allocateShared?: (bytes: number) => SharedArrayBuffer,
 ): SharedArrayBuffer {
-  const buffer = allocateShared ? allocateShared(4) : allocateSharedControl(4)
+  const buffer = allocateShared
+    ? allocateShared(FDFLAGS_BYTES)
+    : allocateSharedControl(FDFLAGS_BYTES)
   atomicsStore(new Int32ArrayConstructor(buffer, 0, 1), 0, initial | 0)
   return buffer
 }
