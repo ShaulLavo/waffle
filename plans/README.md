@@ -38,6 +38,8 @@ Idea: [Shared libc follow-ups](shared-libc-followups.md), renaming the shared st
 
 Approved, scheduled after the threads launcher: [Call-scoped description holds](call-scoped-description-holds.md), so a call keeps the description its descriptor named when another thread replaces it mid-call.
 
+Approved, scheduled after the threads launcher: [Thread image Worker prewarm and kill latency](thread-worker-prewarm.md), measuring a thread create in browsers, keeping one loaded Worker ready for thread images, and profiling kill-to-exit of a threaded process.
+
 Approved, scheduled later: [Endpoint slot follow-ups](endpoint-slot-followups.md), a `DUP2` move
 flag, a cheaper lane round trip and broker-registered pipe ids.
 
