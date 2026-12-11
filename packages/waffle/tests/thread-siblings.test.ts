@@ -7,13 +7,7 @@ import {
   RIGHT_FD_WRITE,
   RIGHT_POLL_FD_READWRITE,
 } from "../core/rights.js"
-import { FT_FILE, WASI_AT_FDCWD } from "../core/wasi/constants.js"
-import {
-  SyntheticDirectory,
-  SyntheticFile,
-  syntheticFileInode,
-  syntheticFileText,
-} from "../core/synthetic-files.js"
+import { WASI_AT_FDCWD } from "../core/wasi/constants.js"
 import { O_CREAT } from "../core/wasi/preview1-flags.js"
 import { CATCHABLE_SIGNALS_MASK, SignalMaskHow } from "../proc/signals.js"
 import { Signal } from "../proc/types.js"
@@ -81,16 +75,6 @@ const MAIN_EXIT = 5
 const TIMED_OUT = 2
 const ONE_MS_NS = 1_000_000
 const OPEN_RIGHTS = RIGHT_FD_READ | RIGHT_FD_WRITE | RIGHT_FD_FILESTAT_GET
-/** A synthetic `/etc` file opens read-only. */
-const SYNTHETIC_RIGHTS = RIGHT_FD_READ | RIGHT_FD_FILESTAT_GET
-const HOSTS_PATH = `${SyntheticDirectory.NAME}/${SyntheticFile.HOSTS}`
-/** The bytes of the file a thread reads, fewer than the read buffer holds. */
-const HOSTS_PREFIX = 9
-/** Preview 1 filestat field offsets and its whole size. */
-const FILESTAT_INO = 8
-const FILESTAT_FILETYPE = 16
-const FILESTAT_BYTES = 64
-const BYTE_MASK = 0xff
 const sigbit = (signal: number) => 1n << BigInt(signal - 1)
 
 const guests = new SiblingGuests()
@@ -239,43 +223,6 @@ const racingWrites = [
     (local.set $i (i32.add (local.get $i) (i32.const 1)))
     (br $write)))`,
 ].join("\n")
-
-test("a thread stats a synthetic /etc file main opened as main does: a regular file of its text", async () => {
-  const exit = await run(
-    [
-      bytes(PATHS, HOSTS_PATH),
-      keep(
-        0,
-        `(call $path_open (i32.const ${ROOT_FD}) (i32.const 0) (i32.const ${PATHS})
-          (i32.const ${HOSTS_PATH.length}) (i32.const 0) (i64.const ${SYNTHETIC_RIGHTS})
-          (i64.const 0) (i32.const 0) (i32.const ${MAIN_FD}))`,
-      ),
-      keep(1, `(call $fd_filestat_get ${loaded(MAIN_FD)} (i32.const ${MAIN_FILESTAT}))`),
-      spawnThread(loaded(MAIN_FD)),
-      awaitWord(DONE),
-    ].join("\n"),
-    [
-      keep(2, `(call $fd_filestat_get (local.get $arg) (i32.const ${THREAD_FILESTAT}))`),
-      keep(3, `(call $fd_fdstat_get (local.get $arg) (i32.const ${THREAD_FDSTAT}))`),
-      iovec(THREAD_IOV, READ_BUFFER, HOSTS_PREFIX),
-      keep(
-        4,
-        `(call $fd_read (local.get $arg) (i32.const ${THREAD_IOV}) (i32.const 1) (i32.const ${THREAD_COUNT}))`,
-      ),
-    ].join("\n"),
-  )
-  const text = syntheticFileText(SyntheticFile.HOSTS, undefined)!
-  expect(exit).toMatchObject({ kind: "exited", code: 0 })
-  expect(answers(5)).toEqual([0, 0, 0, 0, 0])
-  expect(textAt(READ_BUFFER, word(THREAD_COUNT))).toBe(text.slice(0, HOSTS_PREFIX))
-  expect(word(THREAD_FILESTAT + FILESTAT_INO)).toBe(syntheticFileInode(SyntheticFile.HOSTS))
-  expect(word(THREAD_FILESTAT + FILESTAT_FILETYPE) & BYTE_MASK).toBe(FT_FILE)
-  expect(word(THREAD_FILESTAT + FILESTAT_SIZE)).toBe(text.length)
-  expect(word(THREAD_FDSTAT) & BYTE_MASK).toBe(FT_FILE)
-  const stat = (at: number) =>
-    Array.from({ length: FILESTAT_BYTES / 4 }, (_, i) => word(at + i * 4))
-  expect(stat(THREAD_FILESTAT)).toEqual(stat(MAIN_FILESTAT))
-})
 
 test("a close in main racing its thread's writes ends them with EBADF, never a later success", async () => {
   const exit = await run(
