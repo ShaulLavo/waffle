@@ -26,3 +26,11 @@ tree.
   conformance suite runs against the new backend, plus escape tests.
 - **Prior art.** Node's `node:wasi` preopens, Wasmtime's and WASIX's directory mapping, and the
   BrowserFS and ZenFS Node backends.
+- **Platforms.** Linux first. Node's `fs` has no `openat`, so the backend resolves each name
+  against a directory descriptor it holds, through `/proc/self/fd/<fd>/<name>` with
+  `O_NOFOLLOW`. On every other platform a host mount fails with `ENOTSUP`, and the message names
+  the platform.
+- **macOS (decision slice).** macOS needs a native `openat`-style helper, or it stays
+  unsupported. A fallback that checks each path component with `lstat` and then uses the joined
+  path is ruled out: a guest running two processes can replace a directory inside the mount with
+  a symlink to outside between one process's check and its use, and escape the mount.
