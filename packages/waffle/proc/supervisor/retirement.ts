@@ -564,10 +564,9 @@ export class ProcessRetirement {
       }
     }
     if (fenceFailed) {
-      // The retirement already failed closed. Its fence, or the owned closures when no fence
-      // began, can still fail for another reason, which is reported; the recorded failure is not.
-      const late = quiescence ?? owned
-      if (late) void late.catch((error) => this.reportLateFenceFailure(record, error))
+      // The retirement already failed closed. Its fence can still fail for another reason, which
+      // is reported; the recorded failure is not.
+      if (quiescence) void quiescence.catch((error) => this.reportLateFenceFailure(record, error))
       return
     }
     if (quiescence) void quiescence.then(safe, (error) => this.failRetirementFence(record, error))
