@@ -9,6 +9,7 @@ import { describeStartError } from "./start-diagnostic.ts"
 import {
   collectDirectoryProcess,
   collectDirectoryJob,
+  directoryJobIdentity,
   directoryProcesses,
   directoryGroups,
   directoryState,
@@ -947,15 +948,7 @@ export class WorkerProcessBroker {
           rootPid: state.rootPid,
           ...state.signals,
         },
-        new DescriptorTable(),
-        {
-          ownerPid: state.jobOwner,
-          controlParent: controlLoad(state.jobControlParent),
-          leaderPid: state.jobLeaderPid,
-          outcome: state.jobOutcome,
-          foreground: state.jobForeground,
-          jobLifetime: state.jobLifetime,
-        },
+        directoryJobIdentity(state),
         {
           finalizer,
           confirmDirect: () => {

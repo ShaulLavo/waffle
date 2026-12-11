@@ -278,6 +278,8 @@ export class FsContextTable {
   /** The FIFOs open now, across every process: loaded on the first FIFO open. */
   private fifoTable: Promise<FifoTable> | undefined
   private nextIncarnation = 1n
+  /** The highest task pid any context has run for; see `lastTaskPid`. */
+  private highestTaskPid = NO_TASK
 
   constructor(
     private readonly engine: VfsEngine,
@@ -356,6 +358,7 @@ export class FsContextTable {
       )
     }
     const caller = cloneCaller(options.caller ?? ROOT_CALLER, context)
+    this.highestTaskPid = Math.max(this.highestTaskPid, task.taskPid)
     const proc: FsContext = {
       context,
       contextKey: BigInt(context),
@@ -971,6 +974,15 @@ export class FsContextTable {
       if (record.parentContextKey === parentContextKey) keys.push(record.childContextKey)
     }
     return keys
+  }
+
+  /**
+   * The highest task pid any context has run for, never lower after a reap. Pids are issued in
+   * order and never reused, so it is the last pid issued among the processes that reached this
+   * kernel: `/proc` reports it as Linux's last pid and count of processes created.
+   */
+  lastTaskPid(): number {
+    return this.highestTaskPid
   }
 
   /** Make a live staged record visible. A record that already exited stays gone. */

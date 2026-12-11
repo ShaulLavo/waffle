@@ -48,6 +48,7 @@ import {
   checkedProcessKind,
   snapshotLogicalProcessIdentity,
   type ProcessKind,
+  type SharedJobIdentity,
   ProcessErrno,
   ProcessError,
 } from "../types.js"
@@ -355,6 +356,18 @@ export function directoryState(handle: DirectoryHandle, slot = handle.slot) {
   if (!valid(raw, pid))
     throw new ProcessError(ProcessErrno.SRCH, "process incarnation was collected")
   return state
+}
+
+/** The shared job identity a published row carries for its job. */
+export function directoryJobIdentity(state: ReturnType<typeof directoryState>): SharedJobIdentity {
+  return {
+    ownerPid: state.jobOwner,
+    controlParent: controlLoad(state.jobControlParent),
+    leaderPid: state.jobLeaderPid,
+    outcome: state.jobOutcome,
+    foreground: state.jobForeground,
+    jobLifetime: state.jobLifetime,
+  }
 }
 
 /** Collected incarnations retain their metadata until both cleanup and native return. */

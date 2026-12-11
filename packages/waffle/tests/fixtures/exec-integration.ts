@@ -274,7 +274,7 @@ export async function runExecIntegration(options: {
     readonly child: { readonly taskPid: number; readonly started: number }
   }[] = []
   const kernelProcessTable: FsContextTable = new FsContextTable(engine, {
-    clock: { sinceBoot: () => ++readings },
+    clock: { sinceBoot: () => ++readings, bootEpochMs: 0 },
     onContextInherited(source, child) {
       const of = (context: number) => {
         const proc = kernelProcessTable.getProcess(context)

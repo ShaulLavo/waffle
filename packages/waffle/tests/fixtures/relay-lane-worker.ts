@@ -361,9 +361,14 @@ function echoLoop(
 }
 
 /** Bind the endpoint slot `slot` at guest fd `fd` through the codec's endpoint import. */
-function importEndpoint(target: KernelLane, slot: number, fd: number): { readonly errno: number } {
+function importEndpoint(
+  target: KernelLane,
+  slot: number,
+  fd: number,
+  rightsBase: bigint,
+): { readonly errno: number } {
   const transport = createWorkerProcessTransport({ pid: PID, job: 1, cwd: "/" })
-  const bindings = [{ fd, reference: 0, rightsBase: PIPE_WRITE_RIGHTS, rightsInheriting: 0n }]
+  const bindings = [{ fd, reference: 0, rightsBase, rightsInheriting: 0n }]
   try {
     installWorkerBindings(
       { ...transport, bindings, resources: [{ kind: ResourceKind.ENDPOINT, kernelFd: slot }] },
@@ -449,6 +454,8 @@ function run(target: KernelLane, request: RelayLaneRequest): unknown {
       return filestatLane(target, request.fd)
     case RelayLaneOp.FDSTAT:
       return fdstatLane(target, request.fd)
+    case RelayLaneOp.CLOEXEC:
+      return { errno: target.wasi.descriptors.setCloexec(request.fd, true) }
     case RelayLaneOp.IOCTL:
       return ioctlLane(
         target,
@@ -466,7 +473,12 @@ function run(target: KernelLane, request: RelayLaneRequest): unknown {
     case RelayLaneOp.MKFIFO:
       return { errno: mkfifoLane(target, request.text ?? "") }
     case RelayLaneOp.IMPORT_ENDPOINT:
-      return importEndpoint(target, request.fd, request.target ?? 0)
+      return importEndpoint(
+        target,
+        request.fd,
+        request.target ?? 0,
+        request.rights ?? PIPE_WRITE_RIGHTS,
+      )
     case RelayLaneOp.FORK_ENTER:
       target.wasi.descriptors.enterForkChild()
       return { errno: 0 }

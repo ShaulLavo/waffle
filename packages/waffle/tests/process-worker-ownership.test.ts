@@ -24,6 +24,7 @@ import { isolatedProcess } from "./fixtures/isolated-process.js"
 import { OutcomeCell } from "../proc/outcome.js"
 import { createOwnerCommits, createOwnerHarness } from "./owner-harness.js"
 import { SignalClaim } from "../proc/signals.js"
+import { adoptDirectoryChild } from "./support/owned-supervisor.js"
 
 const isolated = await isolatedProcess()
 const Atomics = isolated.atomics
@@ -1830,21 +1831,12 @@ test("numeric admitted identities cannot reuse collected rows but captured out-o
   const oldJob = old.job
   expect(f.root.waitJob(1, oldJob)?.code).toBe(0)
   await f.flush()
-  expect(() =>
-    f.supervisor.reserveAdmittedSpawn(1, request({ job: f.root.job }), {
-      processIdentity: old.processIdentity,
-      pid: later,
-      job: f.root.job,
-    }),
-  ).toThrow()
-  expect(() =>
-    f.supervisor.reserveAdmittedSpawn(1, request({ job: f.root.job }), {
-      processIdentity: old.processIdentity,
-      pid: later,
-      job: f.root.job,
-      outcome: old.signals.outcome,
-    }),
-  ).toThrow()
+  // The collected row cannot be adopted again, and its pid stays retired for numeric roots.
+  expectErrno(
+    () => adoptDirectoryChild(f.supervisor, 1, request({ job: f.root.job }), oldTransport),
+    ProcessErrno.SRCH,
+  )
+  expectErrno(() => f.supervisor.createRoot({ pid: later }), ProcessErrno.INVAL)
   expect(() => f.supervisor.createRoot({ pid: later, outcome: old.signals.outcome })).toThrow()
   expect(() => f.supervisor.table.createJob(1, true, oldJob)).toThrow()
   f.owner.deliver()
