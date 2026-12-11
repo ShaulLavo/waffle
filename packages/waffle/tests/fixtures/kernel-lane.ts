@@ -29,6 +29,8 @@ export interface KernelLaneOptions {
   readonly onRequest?: (opcode: number) => void
   /** Runs once the lane claimed a reply's releases, before they run. */
   readonly onReleasesClaimed?: () => void
+  /** Whether a signal is pending for the lane: a FIFO open parked in the kernel then ends EINTR. */
+  readonly interruptPending?: () => boolean
 }
 
 /**
@@ -52,6 +54,7 @@ export function createKernelLane(
     preopens: options.sibling ? {} : { "/": "/" },
     ...(options.sibling ? { stdio: { 0: null, 1: null, 2: null } } : {}),
     ...(options.hostCallFd === undefined ? {} : { hostCallFd: options.hostCallFd }),
+    ...(options.interruptPending ? { interruptPending: options.interruptPending } : {}),
     namespaces: { env: { memory } },
     stdout() {},
     stderr() {},

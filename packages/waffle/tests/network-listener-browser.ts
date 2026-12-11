@@ -6,13 +6,17 @@ import type {
 import { createRing } from "../browser/net/ring.js"
 import { createRuntime, type RuntimeNetwork } from "../index.js"
 import { supervisedHost } from "./support/process-host.js"
+import { adoptPageRoot } from "./support/page-root.js"
 import type { NetworkCommand, NetworkWorkerMessage } from "./network-browser-worker.js"
 
 const firstPort = 32140
 const secondPort = 32141
 const manualPort = 32142
 const host = supervisedHost()
-const runtime = createRuntime({ workers: { fs: "/network-fs.js" }, processHost: host.processHost })
+const runtime = createRuntime({
+  workers: { fs: "/network-fs.js", processOwner: "/process-owner-worker.js" },
+  processHost: host.processHost,
+})
 const network = runtime.network()
 const guests = new Set<ReturnType<typeof networkGuest>>()
 const channel = new BroadcastChannel("listener-test")
@@ -145,16 +149,9 @@ async function jobLifecycle() {
     cooperative: true,
   })
   const supervisor = await host.supervisor(runtime)
-  const root = supervisor.createRoot()
+  const root = await adoptPageRoot(runtime)
   async function start() {
-    const pid = supervisor.reserveSpawn(root, {
-      executable: "/listener-test",
-      argv: [],
-      env: {},
-      cwd: "/",
-      job: 0,
-      fds: [],
-    })
+    const pid = await root.spawn({ executable: "/listener-test" })
     await supervisor.start(pid)
     const process = supervisor.get(pid)
     check(process && task, "Server process failed to start")
@@ -178,7 +175,7 @@ async function jobLifecycle() {
   try {
     supervisor.killJob(initial.job, 9)
     check(
-      (await supervisor.waitForExit(root, initial.pid)).kind === "signaled",
+      (await supervisor.waitForExit(root.pid, initial.pid)).kind === "signaled",
       "Job termination failed",
     )
     await releases.promise

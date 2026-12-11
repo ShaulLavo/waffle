@@ -2,7 +2,7 @@
 # Pass the resulting directory for the target architecture as the build context.
 FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
 ARG SOURCE_COMMIT=unknown
-LABEL org.opencontainers.image.source="https://github.com/ShaulLavo/waffle" \
+LABEL org.opencontainers.image.source="https://github.com/waffle-computer/kernel" \
       org.opencontainers.image.revision="$SOURCE_COMMIT" \
       org.opencontainers.image.title="waffle-relay" \
       org.opencontainers.image.licenses="MIT"

@@ -46,7 +46,7 @@ function canonicalRepository(repository: string): boolean {
       }).trim()
     if (realpathSync(git(["rev-parse", "--show-toplevel"])) !== realpathSync(repository))
       return false
-    return /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)ShaulLavo\/waffle(?:\.git)?$/i.test(
+    return /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)waffle-computer\/kernel(?:\.git)?$/i.test(
       git(["remote", "get-url", "origin"]),
     )
   } catch {
