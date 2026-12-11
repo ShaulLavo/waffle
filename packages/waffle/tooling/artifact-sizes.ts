@@ -1,5 +1,5 @@
-import { copyFile } from "node:fs/promises"
-import { resolve } from "node:path"
+import { appendFile, copyFile, mkdtemp, rm } from "node:fs/promises"
+import { join, resolve } from "node:path"
 import { NETWORK_ASSETS, networkInputHash } from "./build-network.js"
 import { gpuSize } from "./gpu-size.js"
 import { networkSize } from "./network-size.js"
@@ -97,6 +97,146 @@ async function reuseNetwork(source: string, target: string): Promise<void> {
   )
 }
 
+/**
+ * Core CI's size report (`ci`): this change's runtime artifact sizes against its merge base.
+ *
+ * Failing to build or measure the tree under review fails the step. The merge base is only there
+ * for the delta, and it can stop installing through no fault of the change (a dependency's tarball
+ * moves under its locked hash), so then the summary says why and lists the sizes alone.
+ */
+const ERROR_LINES = 20
+
+export interface SizeReportOptions {
+  /** The checkout under review, with its dependencies installed and its package prepared. */
+  readonly workspace: string
+  /** Holds the measurements and the disposable worktree. */
+  readonly temp: string
+  /** Merge base commit; on a push, the pushed commit itself. */
+  readonly base: string
+  /** Absent on a push. */
+  readonly prHead?: string
+}
+
+class CommandError extends Error {}
+
+async function run(command: string[], cwd: string, env = process.env): Promise<string> {
+  const child = Bun.spawn(command, { cwd, env, stdout: "pipe", stderr: "pipe" })
+  const [stdout, stderr, code] = await Promise.all([
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+    child.exited,
+  ])
+  process.stderr.write(stderr)
+  if (code === 0) return stdout
+  const tail = (stderr.trim() || stdout.trim()).split("\n").slice(-ERROR_LINES).join("\n")
+  throw new CommandError(`$ ${command.join(" ")} (exit ${code})\n${tail}`)
+}
+
+/** Writes `commit`'s sizes to `output`, which is left untouched if anything fails. */
+async function measureCommit(options: SizeReportOptions, commit: string, output: string) {
+  const { workspace, temp } = options
+  const current = currentPath(temp)
+  const present = Bun.spawnSync(["git", "cat-file", "-e", `${commit}^{commit}`], { cwd: workspace })
+  if (!present.success)
+    await run(["git", "fetch", "--no-tags", "--depth=1", "origin", commit], workspace)
+  const tree = await run(["git", "rev-parse", `${commit}^{tree}`], workspace)
+  if (tree === (await run(["git", "rev-parse", "HEAD^{tree}"], workspace))) {
+    await Bun.write(output, Bun.file(current))
+    return
+  }
+  const scratch = await mkdtemp(join(temp, "waffle-size."))
+  const checkout = join(scratch, "tree")
+  try {
+    await run(["git", "worktree", "add", "--detach", checkout, commit], workspace)
+    await Bun.write(output, await buildAndMeasure(workspace, checkout))
+  } finally {
+    if (await Bun.file(join(checkout, ".git")).exists())
+      await run(["git", "worktree", "remove", "--force", checkout], workspace)
+    await rm(scratch, { recursive: true, force: true })
+  }
+}
+
+async function buildAndMeasure(workspace: string, checkout: string): Promise<string> {
+  const reporter = join(workspace, "packages/waffle/tooling/artifact-sizes.ts")
+  const target = join(checkout, "packages/waffle")
+  await run(["bun", "install", "--frozen-lockfile", "--ignore-scripts"], checkout)
+  await run(
+    ["bun", reporter, "reuse-network", join(workspace, "packages/waffle"), target],
+    checkout,
+  )
+  const env = { ...process.env, WAFFLE_NETWORK_PREBUILT: undefined }
+  await run(["bun", "tooling/build-network.ts"], target, env)
+  // Use the shared measurement recipe for commits before the reporter was introduced.
+  const own = join(target, "tooling/artifact-sizes.ts")
+  const source = (await Bun.file(own).exists()) ? own : reporter
+  return run(["bun", source, "measure", target], workspace)
+}
+
+/** Why the merge base could not be measured, or undefined once its sizes are at `output`. */
+async function measureBaseline(options: SizeReportOptions, output: string) {
+  if (await Bun.file(output).exists()) return undefined
+  try {
+    await measureCommit(options, options.base, output)
+    return undefined
+  } catch (error) {
+    if (!(error instanceof CommandError)) throw error
+    return error.message
+  }
+}
+
+function currentPath(temp: string): string {
+  return join(temp, "waffle-artifact-size-current.json")
+}
+
+function unavailableNotice(base: string, reason: string): string {
+  return [
+    "> [!WARNING]",
+    `> Size baseline unavailable: merge base ${base} could not be installed or built, so no delta is shown.`,
+    "",
+    "````text",
+    reason,
+    "````",
+    "",
+    "",
+  ].join("\n")
+}
+
+/** The job summary's Markdown. */
+export async function artifactSizeReport(options: SizeReportOptions): Promise<string> {
+  const { workspace, temp, base, prHead } = options
+  const current = currentPath(temp)
+  const baseline = join(temp, "waffle-artifact-size-base.json")
+  const reporter = join(workspace, "packages/waffle/tooling/artifact-sizes.ts")
+  await Bun.write(
+    current,
+    await run(["bun", reporter, "measure", join(workspace, "packages/waffle")], workspace),
+  )
+  const unavailable = await measureBaseline(options, baseline)
+  const notice = unavailable ? unavailableNotice(base, unavailable) : ""
+  if (!prHead) return notice + sizeTable(await readSizes(current))
+  const head = join(temp, "waffle-artifact-size-head.json")
+  await measureCommit(options, prHead, head)
+  const sizes = await readSizes(head)
+  if (unavailable) return `${notice}PR head: ${prHead}.\n\n${sizeTable(sizes)}`
+  return `Merge base: ${base}. PR head: ${prHead}.\n\n${sizeTable(sizes, await readSizes(baseline))}`
+}
+
+function required(name: string): string {
+  const value = process.env[name]
+  if (!value) throw new Error(`${name} is required`)
+  return value
+}
+
+async function ci(): Promise<void> {
+  const report = await artifactSizeReport({
+    workspace: resolve(required("GITHUB_WORKSPACE")),
+    temp: resolve(required("RUNNER_TEMP")),
+    base: required("BASE"),
+    prHead: process.env.PR_HEAD || undefined,
+  })
+  await appendFile(required("GITHUB_STEP_SUMMARY"), `${report}\n`)
+}
+
 if (import.meta.main) {
   const [command, path, baseline] = process.argv.slice(2)
   if (command === "measure" && path) {
@@ -107,9 +247,11 @@ if (import.meta.main) {
     console.log(await report(path, baseline))
   } else if (command === "reuse-network" && path && baseline) {
     await reuseNetwork(path, baseline)
+  } else if (command === "ci") {
+    await ci()
   } else {
     throw new Error(
-      "Use artifact-sizes.ts measure PACKAGE_ROOT, report HEAD_JSON [BASE_JSON], or reuse-network SOURCE_PACKAGE TARGET_PACKAGE",
+      "Use artifact-sizes.ts measure PACKAGE_ROOT, report HEAD_JSON [BASE_JSON], reuse-network SOURCE_PACKAGE TARGET_PACKAGE, or ci",
     )
   }
 }
