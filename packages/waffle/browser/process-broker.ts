@@ -1093,7 +1093,15 @@ export class BrowserProcessBroker {
       this.fences.set(pid, pending)
       return pending
     }
-    complete()
+    // Completion can throw (a pipe cell at its hold limit); that is this process's fence failing,
+    // so quiescing never throws and a caller's loop reaches every process.
+    try {
+      complete()
+    } catch (error) {
+      const failed = Promise.reject(error)
+      this.fences.set(pid, failed)
+      return failed
+    }
   }
   private processFence(pid: number): void | Promise<void> {
     const controller = this.controllers.get(pid)
