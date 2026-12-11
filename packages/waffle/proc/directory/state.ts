@@ -307,7 +307,7 @@ export function directoryState(handle: DirectoryHandle, slot = handle.slot) {
     get runState() {
       return liveCells(raw, pid, PROCESS_RUN_STATE)
     },
-    /** The filesystem context key of the image on this row; 0 names none. */
+    /** The filesystem context key of the image on this row; `NO_CONTEXT` names none. */
     get context() {
       return liveCells(raw, pid, PROCESS_CONTEXT)
     },
