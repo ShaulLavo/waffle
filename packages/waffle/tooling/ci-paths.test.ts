@@ -2297,14 +2297,14 @@ test("grep, ripgrep, sed and findutils run real WASI and packed cwd checks in PR
   expect(String(sedBuild?.run)).toContain("bun run --cwd packages/sed build")
 
   const findutilsPackedStep = programsSteps.find(
-    (item) => item.name === "Stage, pack and test findutils packed worker cwd",
+    (item) => item.name === "Stage, pack and test packed findutils",
   )
   expect(findutilsPackedStep?.if).toBe("needs.artifacts.outputs.findutils == 'true'")
   expect(String(findutilsPackedStep?.run).trim().split("\n")).toEqual([
     "bun run --cwd packages/findutils notices",
     "pack_output=$(bun run --cwd packages/findutils pack)",
     "printf '%s\\n' \"$pack_output\"",
-    'FINDUTILS_PACKAGE_ARCHIVE=$(tail -n 1 <<< "$pack_output") bun test packages/findutils/tests/findutils-packed-cwd.test.ts',
+    'FINDUTILS_PACKAGE_ARCHIVE=$(tail -n 1 <<< "$pack_output") bun test packages/findutils/tests/findutils-packed-cwd.test.ts packages/findutils/tests/findutils-packed-file-types.test.ts',
   ])
   for (const [family, flag] of [
     ["ripgrep", "search"],
