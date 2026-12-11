@@ -3,6 +3,8 @@ import {
   MAX_WAIT_GENERATION,
   readWaitRegistration,
   WAIT_REGISTRATION_WORDS,
+  WAIT32_BYTES,
+  WAIT64_BYTES,
   waitGenerationAfter,
 } from "../core/control/park-lane.ts"
 import { SeekWhence } from "../core/seek-whence.ts"
@@ -523,7 +525,7 @@ function capturedWait(value: unknown): CapturedWaitRegistration | undefined {
   if (!value || typeof value !== "object") return
   if (!("generation" in value) || !waitGeneration(value.generation)) return
   if (!("address" in value) || !unsigned(value.address)) return
-  if (!("width" in value) || (value.width !== 4 && value.width !== 8)) return
+  if (!("width" in value) || (value.width !== WAIT32_BYTES && value.width !== WAIT64_BYTES)) return
   if (!("buffer" in value) || !isSharedArrayBuffer(value.buffer)) return
   if (
     value.address % value.width ||
@@ -538,6 +540,7 @@ function capturedWait(value: unknown): CapturedWaitRegistration | undefined {
   }
 }
 function notifyWait(buffer: ArrayBuffer | SharedArrayBuffer, address: number): void {
-  if (!isSharedArrayBuffer(buffer) || address > sharedArrayBufferByteLength(buffer) - 4) return
-  atomicsNotify(new Int32ArrayConstructor(buffer), address / 4)
+  if (!isSharedArrayBuffer(buffer) || address > sharedArrayBufferByteLength(buffer) - WAIT32_BYTES)
+    return
+  atomicsNotify(new Int32ArrayConstructor(buffer), address / WAIT32_BYTES)
 }
