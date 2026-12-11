@@ -1,7 +1,4 @@
 import { PARK_LANE_BYTES, parkLaneStopAck, ParkLaneWord } from "../../core/control/park-lane.js"
-import { describeResource } from "../../core/descriptors.js"
-import { RIGHTS_ALL } from "../../core/rights.js"
-import { runTtyOpenPeer, runTtyOpenpt, type TtyAbiHost } from "../../proc/abi/tty.js"
 import { allocateOwnerRequestArea, OWNER_DOORBELL_BYTES } from "../../proc/owner/lane.js"
 import { OwnerControlType, OwnerPageType } from "../../proc/owner/message-types.js"
 import type { OwnerControlMessage, OwnerPageMessage } from "../../proc/owner/service.js"
@@ -13,12 +10,12 @@ import {
   wakeParkWord,
 } from "../../proc/signals.js"
 import { workerProcessState } from "../../proc/owner/worker-transport.js"
-import type { OwnerTtyTransport, TtyEndpoint } from "../../proc/tty/endpoint.js"
-import { allocateTtyTable, TtyIoctl, TtyOpenFlag, TtyTableView } from "../../proc/tty/table.js"
+import type { OwnerTtyTransport } from "../../proc/tty/endpoint.js"
+import { allocateTtyTable, TtyTableView } from "../../proc/tty/table.js"
 import { createWorkerProcessTransport } from "../../proc/worker-client.js"
 import type { KernelLane } from "./kernel-lane.js"
-import { ioctlLane } from "./relay-lane-ops.js"
-import { withRelayLanes, type RelayLanes } from "./relay-lanes.js"
+import { openLaneCtty, openLanePty, openLaneSlave, ttyHost, type LanePty } from "./lane-pty.js"
+import { withRelayLanes, type RelayLaneOptions, type RelayLanes } from "./relay-lanes.js"
 import {
   ownerTtyTransport,
   TTY_OWNER_ECHO,
@@ -38,8 +35,6 @@ const THREAD_IMAGE = 3
 const SUCCESSOR_IMAGE = 4
 /** How far past the lanes' fs context the successor's is: any context no lane uses. */
 const SUCCESSOR_CONTEXT_OFFSET = 1000
-/** Where a lane's terminal opens write the new descriptor, past the relay lanes' scratch. */
-const OPEN_OUT = 2304
 /** How long the owner thread gets to handle what it was sent before the test fails. */
 const OWNER_CAP_MS = 10_000
 
@@ -121,15 +116,6 @@ interface RetainedTransfer {
   readonly errno?: number | undefined
 }
 
-/** A pty a lane opened: both descriptors in that lane's table, and the pair's table slot. */
-interface LanePty {
-  readonly master: number
-  readonly slave: number
-  readonly slot: number
-  readonly masterId: number
-  readonly slaveId: number
-}
-
 /** Terminal holds the kernel retired that the page has not handed the owner yet. */
 interface HeldReleases {
   deliver(): void
@@ -137,6 +123,8 @@ interface HeldReleases {
 
 export interface TtyLanes extends RelayLanes {
   readonly owner: TtyOwner
+  /** The process both lanes belong to. */
+  readonly pid: number
   /** Lane A's owner terminal transport. */
   readonly tty: OwnerTtyTransport
   /** The root's terminal table, which shows each pair's state. */
@@ -188,59 +176,6 @@ function laneArea(
     lane: area.lane,
     body: area.body,
     park: new SharedArrayBuffer(PARK_LANE_BYTES),
-  }
-}
-
-/** Open a pty through `tty` and install both ends in `lane`'s table, as the guest ABI does. */
-function ttyHost(lane: KernelLane, tty: OwnerTtyTransport, pid: number): TtyAbiHost {
-  return {
-    pid,
-    descriptors: lane.wasi.descriptors,
-    openpt: (flags) => tty.openpt(flags),
-    openPeer: (master, flags) => tty.openPeer(master.endpointId, flags),
-    span: (ptr, length) => new Uint8Array(lane.memory.buffer, ptr, length),
-    view: (ptr, length) => new DataView(lane.memory.buffer, ptr, length),
-  }
-}
-
-/** The descriptor a terminal open on `host` returned in `OPEN_OUT`. */
-function opened(host: TtyAbiHost, errno: number): number {
-  if (errno !== 0) throw new Error(`the terminal open failed with ${errno}`)
-  return host.view(OPEN_OUT, 4).getUint32(0, true)
-}
-
-/** Open the slave of the pty whose master is `master`: another description of the same endpoint. */
-function openLaneSlave(host: TtyAbiHost, master: number): number {
-  return opened(host, runTtyOpenPeer(host, master, TtyOpenFlag.NOCTTY, OPEN_OUT))
-}
-
-/** Open a pty on `lane` whose slave the process takes as its controlling terminal, then `/dev/tty`. */
-function openLaneCtty(lane: KernelLane, tty: OwnerTtyTransport, pid: number): number {
-  const host = ttyHost(lane, tty, pid)
-  const master = opened(host, runTtyOpenpt(host, TtyOpenFlag.NOCTTY, OPEN_OUT))
-  const unlock = ioctlLane(lane, host.descriptors, master, TtyIoctl.TIOCSPTLCK, new Uint8Array(4))
-  if (unlock.result !== 0) throw new Error(`the unlock failed with ${unlock.result}`)
-  opened(host, runTtyOpenPeer(host, master, 0, OPEN_OUT))
-  return lane.wasi.descriptors.add(describeResource(tty.openCtty(0)), {
-    // The kernel narrows the grant to what a terminal slot allows.
-    rightsBase: RIGHTS_ALL,
-    rightsInheriting: 0n,
-  })
-}
-
-function openLanePty(lane: KernelLane, tty: OwnerTtyTransport, pid: number): LanePty {
-  const host = ttyHost(lane, tty, pid)
-  const master = opened(host, runTtyOpenpt(host, TtyOpenFlag.NOCTTY, OPEN_OUT))
-  const unlock = ioctlLane(lane, host.descriptors, master, TtyIoctl.TIOCSPTLCK, new Uint8Array(4))
-  if (unlock.result !== 0) throw new Error(`the unlock failed with ${unlock.result}`)
-  const slave = openLaneSlave(host, master)
-  const endpoint = (fd: number) => lane.wasi.descriptors.get(fd)!.resource as TtyEndpoint
-  return {
-    master,
-    slave,
-    slot: endpoint(master).slot,
-    masterId: endpoint(master).endpointId,
-    slaveId: endpoint(slave).endpointId,
   }
 }
 
@@ -310,7 +245,13 @@ function terminalReleases(owner: TtyOwner) {
   }
 }
 
-export async function withTtyLanes(run: (lanes: TtyLanes) => Promise<void>): Promise<void> {
+/** What lane B's image carries besides its owner area (`RelayLaneOptions`). */
+export type TtyLaneOptions = Pick<RelayLaneOptions, "bootstrapClaim" | "releaseGate">
+
+export async function withTtyLanes(
+  run: (lanes: TtyLanes) => Promise<void>,
+  options: TtyLaneOptions = {},
+): Promise<void> {
   const owner = new TtyOwner()
   const process = createWorkerProcessTransport({ capacity: 4 })
   const shared = {
@@ -383,6 +324,7 @@ export async function withTtyLanes(run: (lanes: TtyLanes) => Promise<void>): Pro
         await run({
           ...lanes,
           owner,
+          pid: process.pid,
           tty,
           terminals: new TtyTableView(shared.table),
           stopAcks: { main: parkLaneStopAck(main.park), thread: parkLaneStopAck(thread.park) },
@@ -406,7 +348,7 @@ export async function withTtyLanes(run: (lanes: TtyLanes) => Promise<void>): Pro
           admitSuccessor,
         })
       },
-      { tty: thread, terminalReleased: releases.released },
+      { ...options, tty: thread, terminalReleased: releases.released },
     )
   } finally {
     owner.terminate()
