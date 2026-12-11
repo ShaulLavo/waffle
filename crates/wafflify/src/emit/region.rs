@@ -26,11 +26,9 @@ impl Emitter<'_, '_> {
         }
     }
 
-    /// The region that starts at this item, other than the one being emitted.
+    /// The region that starts at this item and is called from the body being emitted.
     pub(super) fn region_at(&self, node: u32, arm: u32, item: usize) -> Option<u32> {
-        self.outline
-            .at(node, arm, item)
-            .filter(|region| Some(*region) != self.region)
+        self.outline.at(node, arm, item, self.region)
     }
 
     /// A region's items in its caller: close its route block (in a rewind body), call it with

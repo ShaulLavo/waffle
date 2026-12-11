@@ -690,29 +690,38 @@ fn wide_frames_are_sized_with_their_clusters() {
     }
 }
 
-/// Known limit: regions don't nest at one level of an arm, so every region of a flat body
-/// leaves its call stub in that body, and each stub loads and stores every frame value. With
-/// 990 values a stub is about 5.9 KB, so about 16 of them fill the outline limit, and a flat body
-/// that needs more regions stays over it. The body is sized exactly, counted in
-/// `functions_over_target`, and reported as a breach.
+/// Every region of a flat body leaves a call stub in that body, and each stub loads and stores
+/// every frame value. With 990 values a stub is about 5.9 KB, so about 16 of them fill the outline
+/// limit, and this body needs more regions than that. They are grouped into regions that hold
+/// their stubs, every piece meets its limit, and forks rewind through the groups.
 #[test]
-fn a_flat_body_too_wide_for_its_region_stubs_is_counted() {
-    let input = clustered_work(&[], 990, 170_000);
-    let options = ProcessOptions::default();
-    let processed = process(&input, &options).unwrap();
-    let transformed = fork_transform(&input, &options).unwrap();
-    let targets = oracle::check_targets(&transformed, &processed.bytes)
-        .unwrap_or_else(|error| panic!("{error}"));
-    assert_eq!(targets.missed.len(), 1, "{targets:?}");
-    assert_eq!(processed.functions_over_target, 1);
-    assert!(processed.cutoff_breaches > 0);
+fn a_flat_body_too_wide_for_its_region_stubs_groups_them() {
+    let input = clustered_work(&[], WIDE_FRAME, FLAT_STATEMENTS);
+    let processed = assert_sized(&input, "flat body");
+    let engines = oracle::engine();
+    let expected = oracle::reference(&engines, &input);
+    let comparison = oracle::compare(&engines, &input, &processed.bytes, &expected)
+        .unwrap_or_else(|mismatch| panic!("{mismatch:?}"));
+    assert!(
+        matches!(comparison, oracle::Comparison::Matched { forks } if forks > 0),
+        "{comparison:?}"
+    );
 }
+
+/// Locals in a frame near the most values a region function takes and returns.
+const WIDE_FRAME: u32 = 990;
+/// Plain statements in a flat `clustered_work` body that needs more regions than the outline
+/// limit holds stubs for at WIDE_FRAME locals.
+const FLAT_STATEMENTS: u32 = 170_000;
 
 /// `input` processes with every sized body within its limit, no breach, and no body over the
 /// outline limit.
-fn assert_sized(input: &[u8], case: &str) {
+fn assert_sized(input: &[u8], case: &str) -> wafflify::Processed {
     let (processed, _) = processed_within_limits(input);
-    let fork = processed.fork.expect("the module imports the intrinsic");
+    let fork = processed
+        .fork
+        .as_ref()
+        .expect("the module imports the intrinsic");
     assert!(fork.normal_outlined_functions > 0, "{case}: {fork:?}");
     assert_eq!(processed.functions_over_target, 0, "{case}");
     assert_eq!(processed.cutoff_breaches, 0, "{case}");
@@ -721,6 +730,7 @@ fn assert_sized(input: &[u8], case: &str) {
         "{case}: largest body {} bytes",
         processed.largest_body_bytes
     );
+    processed
 }
 
 /// A fork program whose `$work` function has `locals` locals besides `$acc`, each written once,
