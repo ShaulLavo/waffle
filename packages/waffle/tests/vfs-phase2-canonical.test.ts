@@ -138,6 +138,9 @@ async function runCanonicalCorpus(
   await laneB.rmdir(prefix)
 }
 
+/** Where a fork child's own context goes, clear of every context the tests name. */
+const FORK_CONTEXT_OFFSET = 10_000
+
 /**
  * `fork()` then `exec`, as the kernel sees them: `parent` forks a child in fork-child mode, the
  * child stages its exec successor in context `successor` and the exec commits. The successor keeps
@@ -159,8 +162,6 @@ async function forkExec(table: FsContextTable, parent: number, successor: number
   await table.exitForkChild(fork.childContextKey, ForkExitMode.EXEC_COMMIT)
   table.publishProcess(successor)
 }
-/** Where a fork child's own context goes, clear of every context the tests name. */
-const FORK_CONTEXT_OFFSET = 10_000
 
 describe("VFS Phase 2 Canonical Semantics Integration (K5-K7)", () => {
   test("K5: single-thread vs multi-thread shared-process route parity", async () => {
@@ -306,8 +307,11 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K7)", () => {
         }),
       ).toBeUndefined()
 
-      // Exec, staged as a fork child's exec stages it: the successor context keeps fdKeep, drops
-      // fdCloexec.
+      // A second exec, by the exec successor 201: its own close-on-exec descriptor is dropped,
+      // and fdKeep survives.
+      const childCloexec = await child.open("/secret.txt", { access: "read", cloexec: true })
+      const held = h.processTable.requireProcess(201).fds.listEntries()
+      expect(held.map((entry) => entry.fd)).toContain(childCloexec)
       const predecessorKey = h.processTable.requireProcess(201).contextKey
       await h.processTable.stageContext({
         parentContext: 201,
@@ -319,12 +323,12 @@ describe("VFS Phase 2 Canonical Semantics Integration (K5-K7)", () => {
       const successor = h.spawnLane({ contextKey: 203, uid: 0, gid: 0, umask: 0o022 })
       h.processTable.publishProcess(203)
       await h.processTable.retireContextByKey(predecessorKey)
-      await expectErrno(successor.fstat(fdCloexec), Errno.EBADF)
+      await expectErrno(successor.fstat(childCloexec), Errno.EBADF)
       expect((await successor.fstat(fdKeep)).size).toBe(10n)
       const successorFds = h.processTable.requireProcess(203).fds.listEntries()
       const kept = successorFds.map((entry) => entry.fd)
       expect(kept).toContain(fdKeep)
-      expect(kept).not.toContain(fdCloexec)
+      expect(kept).not.toContain(childCloexec)
 
       await outsider.closeFd(outFd)
       await successor.closeFd(fdKeep)

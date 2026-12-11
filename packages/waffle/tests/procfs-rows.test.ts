@@ -16,7 +16,7 @@ import { Errno } from "../vfs/errno.js"
 import { requestedImage } from "../vfs/kernel/image-record.js"
 import { CanonicalOfd, OfdResourceKind } from "../vfs/kernel/ofd.js"
 import { ForkExitMode } from "../vfs/kernel/fork-exit-mode.js"
-import type { FsContext, FsContextTable } from "../vfs/kernel/process-table.js"
+import type { FsContextTable } from "../vfs/kernel/process-table.js"
 import { ProcfsSource, type ProcIdentity } from "../vfs/kernel/procfs-source.js"
 import type { VfsOpenFile } from "../vfs/ofd.js"
 import { ROOT_CALLER, type CallerContext } from "../vfs/types.js"
@@ -515,7 +515,7 @@ function forkChild(table: FsContextTable, parent: number, child: number) {
   const { incarnation } = table.getProcess(parent)!
   const fork = table.enterForkChild(parent, incarnation, child, child, 0)
   return {
-    context: table.getProcess(fork.childContext)! as FsContext,
+    context: table.getProcess(fork.childContext)!,
     exit: () => table.exitForkChild(fork.childContextKey, ForkExitMode.EXIT),
   }
 }
