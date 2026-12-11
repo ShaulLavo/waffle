@@ -51,6 +51,7 @@ jobs:
       sed: ${{ steps.select.outputs.sed }}
       findutils: ${{ steps.select.outputs.findutils }}
       search: ${{ steps.select.outputs.search }}
+      family_acceptance: ${{ steps.select.outputs.family_acceptance }}
       xargs_or_echo: ${{ steps.select.outputs.xargs_or_echo }}
       diffutils: ${{ steps.select.outputs.diffutils }}
       gh: ${{ steps.select.outputs.gh }}
@@ -222,7 +223,7 @@ jobs:
               - "packages/waffle/tests/git-install.test.ts"
               - "packages/waffle/tests/node-exports.test.ts"
               - "packages/waffle/tests/runtime-size.test.ts"
-            coreutils:
+            coreutils: &coreutils
               - ".github/workflows/ci.yml"
               - ".github/actions/wasi-libc-cache/**"
               - ".github/actions/release-downloads/**"
@@ -264,8 +265,6 @@ jobs:
               - "tools/waffle-family-metadata.ts"
               - "tools/program-locales/**"
               - "tools/family-acceptance.ts"
-              - "tools/family-integration.ts"
-              - "tools/family-integration.test.ts"
               - "tools/tsconfig.programs.json"
               - "packages/grep/tests/fixtures/grep-usage-cases.json"
               - "packages/ripgrep/tests/helpers/rg-fixtures.ts"
@@ -330,7 +329,7 @@ jobs:
               - "packages/coreutils/tests/helpers/checksum-regressions.ts"
               - "packages/coreutils/fixtures/checksums.json"
               - "packages/coreutils/provenance/checksums.source.json"
-            sed:
+            sed: &sed
               - "tools/program-locales/**"
               - ".github/workflows/ci.yml"
               - ".github/actions/wasi-libc-cache/**"
@@ -363,12 +362,10 @@ jobs:
               - "tools/program-wasi-locks.ts"
               - "tools/waffle-family-metadata.ts"
               - "tools/family-acceptance.ts"
-              - "tools/family-integration.ts"
-              - "tools/family-integration.test.ts"
               - "tools/tsconfig.programs.json"
               - "packages/waffle/**"
               - "packages/sed/**"
-            findutils:
+            findutils: &findutils
               - ".github/workflows/ci.yml"
               - ".github/actions/wasi-libc-cache/**"
               - ".github/actions/release-downloads/**"
@@ -408,13 +405,11 @@ jobs:
               - "tools/waffle-family-metadata.ts"
               - "tools/program-locales/**"
               - "tools/family-acceptance.ts"
-              - "tools/family-integration.ts"
-              - "tools/family-integration.test.ts"
               - "tools/tsconfig.programs.json"
               - "packages/coreutils/fixtures/cut-tr.json"
               - "packages/grep/tests/fixtures/grep-usage-cases.json"
               - "packages/ripgrep/tests/helpers/rg-fixtures.ts"
-            search:
+            search: &search
               - ".github/workflows/ci.yml"
               - ".github/actions/wasi-libc-cache/**"
               - ".github/actions/release-downloads/**"
@@ -446,21 +441,23 @@ jobs:
               - "tools/program-wasi-locks.ts"
               - "tools/waffle-family-metadata.ts"
               - "tools/family-acceptance.ts"
-              - "tools/family-integration.ts"
-              - "tools/family-integration.test.ts"
               - "tools/search-wasi.test.ts"
               - "tools/tsconfig.programs.json"
               - "packages/waffle/**"
               - "packages/grep/**"
               - "packages/ripgrep/**"
-            base:
-              - ".github/workflows/ci.yml"
-              - ".github/actions/release-downloads/**"
-              - ".github/actions/save-release-downloads/**"
-              - ".github/actions/setup-tools/**"
-              - "tools/ci-*.ts"
-              - "packages/waffle/**"
+            # The base family integration needs every base family, so it runs when any of their
+            # inputs, the base package or its own import closure changes. ci-paths.test.ts locks
+            # the closure.
+            family_acceptance:
+              - *coreutils
+              - *sed
+              - *findutils
+              - *search
               - "packages/base/**"
+              - "tools/family-integration.ts"
+              - "tools/family-integration.test.ts"
+              - "tools/test-assert.ts"
             programs:
               - ".github/actions/program-source-archive-fixtures/**"
               - ".github/actions/rust-build-cache/action.yml"
@@ -1026,6 +1023,7 @@ jobs:
           P_SED: ${{ steps.paths.outputs.sed }}
           P_FINDUTILS: ${{ steps.paths.outputs.findutils }}
           P_SEARCH: ${{ steps.paths.outputs.search }}
+          P_FAMILY_ACCEPTANCE: ${{ steps.paths.outputs.family_acceptance }}
           P_DIFFUTILS: ${{ steps.paths.outputs.diffutils }}
           P_GH: ${{ steps.paths.outputs.gh }}
           P_JQ: ${{ steps.paths.outputs.jq }}
@@ -1056,11 +1054,17 @@ jobs:
           browser_or_git=$(any "$browser" "$git_browser")
           need_browser_wasi_sdk=$libc_or_browser
           programs=$(pick "$P_PROGRAMS")
-          coreutils=$(pick "$P_COREUTILS")
+          # The base family integration runs against all four base families, so it selects each.
+          family_acceptance=$(pick "$P_FAMILY_ACCEPTANCE")
+          coreutils_paths=$(pick "$P_COREUTILS")
+          sed_paths=$(pick "$P_SED")
+          findutils_paths=$(pick "$P_FINDUTILS")
+          search_paths=$(pick "$P_SEARCH")
+          coreutils=$(any "$coreutils_paths" "$family_acceptance")
           checksums=$(pick "$P_CHECKSUMS")
-          sed=$(pick "$P_SED")
-          findutils=$(pick "$P_FINDUTILS")
-          search=$(pick "$P_SEARCH")
+          sed=$(any "$sed_paths" "$family_acceptance")
+          findutils=$(any "$findutils_paths" "$family_acceptance")
+          search=$(any "$search_paths" "$family_acceptance")
           diffutils=$(pick "$P_DIFFUTILS")
           gh=$(pick "$P_GH")
           jq=$(pick "$P_JQ")
@@ -1096,6 +1100,7 @@ jobs:
             echo "sed=$sed"
             echo "findutils=$findutils"
             echo "search=$search"
+            echo "family_acceptance=$family_acceptance"
             echo "xargs_or_echo=$xargs_or_echo"
             echo "diffutils=$diffutils"
             echo "gh=$gh"
@@ -2524,9 +2529,9 @@ jobs:
           bun run --cwd packages/coreutils test:nl:wasi
           CLEAR_PACKAGE_ARCHIVE="$archive" bun run --cwd packages/coreutils test:clear:wasi
           COREUTILS_PACKAGE_ARCHIVE="$archive" bun run --cwd packages/coreutils test:cwd:wasi
-      # Every base family is present only when all four of its filters selected this run.
+      # family_acceptance also selects every base family, so all four are built or restored here.
       - name: Run base family integration
-        if: needs.artifacts.outputs.coreutils == 'true' && needs.artifacts.outputs.findutils == 'true' && needs.artifacts.outputs.search == 'true' && needs.artifacts.outputs.sed == 'true'
+        if: needs.artifacts.outputs.family_acceptance == 'true'
         run: bun test tools/family-integration.test.ts
       - name: Populate and verify staged coreutils snapshot
         if: needs.artifacts.outputs.coreutils == 'true' && steps.coreutils-staged.outputs.cache-hit != 'true'
@@ -3249,6 +3254,7 @@ jobs:
           SED: ${{ needs.artifacts.outputs.sed }}
           FINDUTILS: ${{ needs.artifacts.outputs.findutils }}
           SEARCH: ${{ needs.artifacts.outputs.search }}
+          FAMILY_ACCEPTANCE: ${{ needs.artifacts.outputs.family_acceptance }}
           XARGS_OR_ECHO: ${{ needs.artifacts.outputs.xargs_or_echo }}
           DIFFUTILS: ${{ needs.artifacts.outputs.diffutils }}
           GH: ${{ needs.artifacts.outputs.gh }}
@@ -3299,7 +3305,7 @@ jobs:
           for flag in \
             NETWORK_BUILT RELAY RELAY_SERVER_SELECTED WAFFLIFY_SELECTED NETWORK BROWSER_SELECTED LIBC NODE_HOST GIT_BROWSER \
             LIBC_OR_BROWSER BROWSER_OR_GIT NEED_BROWSER_WASI_SDK PROGRAMS_SELECTED COREUTILS \
-            CHECKSUMS SED FINDUTILS SEARCH XARGS_OR_ECHO DIFFUTILS GH JQ CURL AWK TAR GIT_WASI PROCPS PYTHON_BROWSER \
+            CHECKSUMS SED FINDUTILS SEARCH FAMILY_ACCEPTANCE XARGS_OR_ECHO DIFFUTILS GH JQ CURL AWK TAR GIT_WASI PROCPS PYTHON_BROWSER \
             ANY_PROGRAM NEED_WASI_SDK NEED_OPTIMIZER NEED_RUST_WASIP1 NEED_WASI_LIBC SITE_SELECTED; do
             require_bool "$flag"
           done
@@ -3315,6 +3321,9 @@ jobs:
           require_derived browser_or_git "$BROWSER_OR_GIT" "$(any "$BROWSER_SELECTED" "$GIT_BROWSER")"
           require_derived need_browser_wasi_sdk "$NEED_BROWSER_WASI_SDK" "$LIBC_OR_BROWSER"
           require_derived xargs_or_echo "$XARGS_OR_ECHO" "$(any "$FINDUTILS" "$COREUTILS")"
+          for family in COREUTILS SED FINDUTILS SEARCH; do
+            require_derived "$family" "${!family}" "$(any "${!family}" "$FAMILY_ACCEPTANCE")"
+          done
           require_derived any_program "$ANY_PROGRAM" "$(any "$PROGRAMS_SELECTED" "$COREUTILS" "$CHECKSUMS" "$SED" "$FINDUTILS" "$SEARCH" "$DIFFUTILS" "$GH" "$JQ" "$CURL" "$AWK" "$TAR" "$GIT_WASI" "$PROCPS")"
           require_derived need_wasi_sdk "$NEED_WASI_SDK" "$(any "$PROGRAMS_SELECTED" "$AWK" "$SEARCH" "$SED" "$DIFFUTILS" "$JQ" "$TAR" "$GIT_WASI" "$XARGS_OR_ECHO" "$CHECKSUMS")"
           require_derived need_optimizer "$NEED_OPTIMIZER" "$(any "$PROGRAMS_SELECTED" "$AWK" "$SEARCH" "$SED" "$DIFFUTILS" "$JQ" "$TAR" "$GIT_WASI" "$XARGS_OR_ECHO" "$CHECKSUMS")"

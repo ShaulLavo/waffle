@@ -63,11 +63,18 @@ const paths = artifactSteps.find((step) => step.id === "paths")
 const select = artifactSteps.find((step) => step.id === "select")
 const filters = record(YAML.parse(String(record(paths?.with).filters)))
 
-function selected(name: string, path: string): boolean {
-  const patterns = filters[name]
-  if (!Array.isArray(patterns) || !patterns.every((pattern) => typeof pattern === "string"))
+/** A filter's patterns; paths-filter flattens the lists a filter includes by YAML alias. */
+function filterPatterns(name: string): string[] {
+  const patterns: unknown = filters[name]
+  if (!Array.isArray(patterns)) throw new Error(`expected ${name} path patterns`)
+  const flat: unknown[] = patterns.flat()
+  if (!flat.every((pattern) => typeof pattern === "string"))
     throw new Error(`expected ${name} path patterns`)
-  return patterns.some((pattern: string) => new Glob(pattern).match(path))
+  return flat as string[]
+}
+
+function selected(name: string, path: string): boolean {
+  return filterPatterns(name).some((pattern) => new Glob(pattern).match(path))
 }
 
 function artifactStep(steps: readonly Record<string, unknown>[], path: string) {
@@ -158,6 +165,7 @@ test("CI runs core, programs, browser shards, relay-server and wafflify in paral
     SED: "false",
     FINDUTILS: "false",
     SEARCH: "false",
+    FAMILY_ACCEPTANCE: "false",
     XARGS_OR_ECHO: "false",
     DIFFUTILS: "false",
     GH: "false",
@@ -279,6 +287,8 @@ test("CI runs core, programs, browser shards, relay-server and wafflify in paral
     runGate({ ...allSkippedJobs, PROGRAMS: "success", ANY_PROGRAM: "true" }, allFalseFlags),
   ).toBe(1)
   expect(runGate({ ...allSkippedJobs, GH: "true" }, allFalseFlags)).toBe(1)
+  // The base family integration selects every base family.
+  expect(runGate({ SED: "false", NEED_WASI_SDK: "true" })).toBe(1)
   // Conditional jobs must succeed when selected, skip when unselected, and reject invalid flags.
   for (const [resultField, flagField] of [
     ["PROGRAMS", "ANY_PROGRAM"],
@@ -464,6 +474,7 @@ function runCentralSelect(env: Record<string, string>): Record<string, string> {
         P_SED: "false",
         P_FINDUTILS: "false",
         P_SEARCH: "false",
+        P_FAMILY_ACCEPTANCE: "false",
         P_DIFFUTILS: "false",
         P_GH: "false",
         P_JQ: "false",
@@ -678,6 +689,7 @@ test("selection step resolves path filters, workflow dispatch and filter-failure
       "sed",
       "findutils",
       "search",
+      "family_acceptance",
       "xargs_or_echo",
       "diffutils",
       "gh",
@@ -909,7 +921,7 @@ const consumerFilters = [
   "sed",
   "findutils",
   "search",
-  "base",
+  "family_acceptance",
   "programs",
   "diffutils",
   "gh",
@@ -1918,18 +1930,47 @@ test("leaf filters stay isolated from unrelated packages", () => {
     expect(selected("checksums", `packages/waffle/${path}`), path).toBe(true)
 })
 
-test("the base family integration runs once every base family is present", () => {
-  const families = ["coreutils", "findutils", "search", "sed"]
-  for (const family of families)
-    for (const path of ["tools/family-integration.ts", "tools/family-integration.test.ts"])
-      expect(selected(family, path), `${family}: ${path}`).toBe(true)
+const baseFamilies = ["coreutils", "findutils", "search", "sed"] as const
+
+test("the base family integration runs whenever any base family or its own input changes", () => {
+  // The integration's filter covers every base family's inputs, so a change to one family alone
+  // still runs it.
+  const integration = filterPatterns("family_acceptance")
+  for (const family of baseFamilies)
+    for (const pattern of filterPatterns(family))
+      expect(integration, `${family}: ${pattern}`).toContain(pattern)
+  for (const path of [
+    "packages/coreutils/crates/utilities/Cargo.toml",
+    "packages/sed/src/main.rs",
+    "packages/grep/src/index.ts",
+    "packages/findutils/provenance/bash/tests/helpers/find-cases.ts",
+    "packages/base/src/index.ts",
+    "tools/test-assert.ts",
+  ])
+    expect(selected("family_acceptance", path), path).toBe(true)
+  expect(selected("family_acceptance", "packages/jq/src/index.ts")).toBe(false)
+
+  // It selects every file the step imports, and every workspace package those files reach.
+  const closure = importClosure(["tools/family-integration.test.ts"])
+  expect(closure).toContain("tools/test-assert.ts")
+  expect(closure).toContain("packages/coreutils/fixtures/cut-tr.json")
+  for (const path of closure) expect(selected("family_acceptance", path), path).toBe(true)
+  const packages = workspacePackageClosure(closure)
+  expect(packages).toContain("packages/base")
+  for (const directory of packages) expect(integration, directory).toContain(`${directory}/**`)
+
+  // Selecting it selects all four families, so each is built or restored for the step.
+  const integrationRun = runCentralSelect({ P_FAMILY_ACCEPTANCE: "true" })
+  expect(integrationRun.family_acceptance).toBe("true")
+  for (const family of baseFamilies) expect(integrationRun[family], family).toBe("true")
+  const coreutilsOnly = runCentralSelect({ P_COREUTILS: "true" })
+  expect(coreutilsOnly.family_acceptance).toBe("false")
+  expect(coreutilsOnly.sed).toBe("false")
 
   const name = "Run base family integration"
   const index = programsSteps.findIndex((step) => step.name === name)
   const step = programsSteps[index]
-  expect(step?.if).toBe(
-    families.map((family) => `needs.artifacts.outputs.${family} == 'true'`).join(" && "),
-  )
+  expect(step?.if).toBe("needs.artifacts.outputs.family_acceptance == 'true'")
   expect(step?.run).toBe("bun test tools/family-integration.test.ts")
   // Coreutils is the last family the job produces; a failure must not save any snapshot.
   const packed = programsSteps.findIndex((item) => item.name === "Pack and qualify coreutils")
@@ -1939,6 +1980,18 @@ test("the base family integration runs once every base family is present", () =>
   expect(packed).toBeGreaterThan(-1)
   expect(index).toBeGreaterThan(packed)
   expect(index).toBeLessThan(firstSave)
+})
+
+test("every path filter is read by the CI selection", () => {
+  const read = new Set(
+    Object.values(record(select?.env)).flatMap((value) =>
+      Array.from(
+        String(value).matchAll(/steps\.paths\.outputs\.([a-z0-9_]+)/g),
+        (match) => match[1]!,
+      ),
+    ),
+  )
+  expect(Object.keys(filters).filter((name) => !read.has(name))).toEqual([])
 })
 
 test("grep, ripgrep, sed and findutils run real WASI and packed cwd checks in PR CI", () => {
@@ -3050,6 +3103,8 @@ function importClosure(entries: readonly string[]): string[] {
     const real = realpathSync(file)
     if (seen.has(real)) continue
     seen.add(real)
+    // A JSON import is a leaf: it imports nothing.
+    if (real.endsWith(".json")) continue
     const imports = transpiler
       .scanImports(readFileSync(real, "utf8"))
       .filter((entry) => entry.path.startsWith("."))
@@ -3064,6 +3119,50 @@ function importClosure(entries: readonly string[]): string[] {
 }
 
 const runtimeSource = join(repositoryRoot, "packages/waffle/")
+
+/** Directories of the workspace packages under packages/, by package name. */
+function workspacePackages(): Map<string, string> {
+  const packages = new Map<string, string>()
+  for (const entry of readdirSync(join(repositoryRoot, "packages"))) {
+    const manifest = join(repositoryRoot, "packages", entry, "package.json")
+    if (!existsSync(manifest)) continue
+    const name: unknown = JSON.parse(readFileSync(manifest, "utf8")).name
+    if (typeof name === "string") packages.set(name, `packages/${entry}`)
+  }
+  return packages
+}
+
+/**
+ * Directories of the workspace packages `files` import by name, and of those packages' own
+ * runtime dependencies, transitively.
+ */
+function workspacePackageClosure(files: readonly string[]): string[] {
+  const packages = workspacePackages()
+  const transpiler = new Bun.Transpiler({ loader: "ts" })
+  const directoryOf = (specifier: string) =>
+    packages.get(
+      specifier
+        .split("/")
+        .slice(0, specifier.startsWith("@") ? 2 : 1)
+        .join("/"),
+    )
+  const pending = files
+    .filter((file) => !file.endsWith(".json"))
+    .flatMap((file) => transpiler.scanImports(readFileSync(join(repositoryRoot, file), "utf8")))
+    .map((entry) => directoryOf(entry.path))
+  const seen = new Set<string>()
+  while (pending.length > 0) {
+    const directory = pending.pop()
+    if (directory === undefined || seen.has(directory)) continue
+    seen.add(directory)
+    const manifest = JSON.parse(
+      readFileSync(join(repositoryRoot, directory, "package.json"), "utf8"),
+    )
+    for (const name of Object.keys({ ...manifest.dependencies, ...manifest.peerDependencies }))
+      pending.push(packages.get(name))
+  }
+  return Array.from(seen).toSorted()
+}
 
 function resolveImport(importer: string, path: string): string | undefined {
   const target = resolve(dirname(importer), path)
