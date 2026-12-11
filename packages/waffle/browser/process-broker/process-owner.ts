@@ -881,7 +881,7 @@ export class ProcessOwnerHost {
   /** Remove an unsent image registration (and any queued notices for it) and settle it locally. */
   private dropQueuedImage(key: number): boolean {
     const queued = this.queued.some(
-      ({ message }) => message.type === OwnerControlType.IMAGE && message.key === key,
+      ({ message }) => isImageRegistration(message) && message.key === key,
     )
     if (!queued) return false
     this.queued = this.queued.filter(({ message, transfer }) => {
@@ -1288,6 +1288,14 @@ export class ProcessOwnerHost {
         ...(inherited ? { inherited } : {}),
       })
     }
+    // A thread image is held under its process's root, as its main image is: its retirement
+    // reaches the owner, which answers or drops the spawn the image bound.
+    if (message.type === OwnerControlType.ADMIT_THREAD) {
+      const main = this.ownerBackings.get(message.mainImage)
+      if (!main || !("registration" in main))
+        throw new ProcessError(ProcessErrno.SRCH, "thread's main image is retired")
+      this.ownerBackings.set(message.key, { registration: message, root: main.root })
+    }
     if (this.worker && this.exitWatch?.ready !== false) this.send(this.worker, message, transfer)
     else this.queued.push({ message, transfer })
   }
@@ -1312,7 +1320,7 @@ export class ProcessOwnerHost {
       this.dropRootPipes(message.key)
       this.settleRelease(message.key, true)
     }
-    if (message.type === OwnerControlType.IMAGE) {
+    if (isImageRegistration(message)) {
       this.imageIdentities.delete(message.key)
       this.dropImageBacking(message.key)
     }
@@ -1738,7 +1746,7 @@ export class ProcessOwnerHost {
         registration.type === OwnerControlType.IMAGE
       )
         directories.add(registration.directory)
-      if (registration.type === OwnerControlType.IMAGE && registration.parkLane)
+      if (isImageRegistration(registration) && registration.parkLane)
         parks.add(registration.parkLane)
     }
     this.dropQueued()
@@ -1783,14 +1791,24 @@ function namesRoot(message: OwnerControlMessage, root: number): boolean {
   return false
 }
 
+/** An image registration: a process image's, or a thread image's under its main image. */
+function isImageRegistration(
+  message: OwnerControlMessage,
+): message is Extract<
+  OwnerControlMessage,
+  { readonly type: typeof OwnerControlType.IMAGE | typeof OwnerControlType.ADMIT_THREAD }
+> {
+  return message.type === OwnerControlType.IMAGE || message.type === OwnerControlType.ADMIT_THREAD
+}
+
 function namesImage(message: OwnerControlMessage, key: number): boolean {
-  if (message.type === OwnerControlType.IMAGE || message.type === OwnerControlType.RETIRE_IMAGE)
+  if (isImageRegistration(message) || message.type === OwnerControlType.RETIRE_IMAGE)
     return message.key === key
   return message.type === OwnerControlType.PIPE_NOTICE && message.image === key
 }
 
 function namesAnyImage(message: OwnerControlMessage, keys: ReadonlySet<number>): boolean {
-  if (message.type === OwnerControlType.IMAGE || message.type === OwnerControlType.RETIRE_IMAGE)
+  if (isImageRegistration(message) || message.type === OwnerControlType.RETIRE_IMAGE)
     return keys.has(message.key)
   return message.type === OwnerControlType.PIPE_NOTICE && keys.has(message.image)
 }

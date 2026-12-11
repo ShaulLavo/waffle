@@ -38,6 +38,8 @@ export class ThreadImageWorkers {
   readonly parkLanes = new Map<Worker, SharedArrayBuffer>()
   /** Each thread image's bootstrap claim word, by tid, as its filesystem lane carries it. */
   readonly claims = new Map<number, SharedArrayBuffer>()
+  /** Worker constructions to refuse once a process image's bootstrap was posted (a fault seam). */
+  refusedConstructions = 0
   /** Called when the page posts a thread image's bootstrap, before its guest runs. */
   onThreadBootstrap: ((tid: number) => void) | undefined
 
@@ -45,12 +47,18 @@ export class ThreadImageWorkers {
   install(): () => void {
     const NativeWorker = globalThis.Worker
     const created = (worker: Worker) => this.created.push(worker)
+    const refuse = () => {
+      if (this.images.size === 0 || this.refusedConstructions === 0) return
+      this.refusedConstructions--
+      throw new Error("Worker construction refused")
+    }
     const received = (worker: Worker, data: unknown) => this.#received(worker, data)
     const posted = (worker: Worker, message: unknown) => this.#posted(worker, message)
     const stopped = (worker: Worker) => this.stopped.add(worker)
     return swapGlobalWorker(
       class extends NativeWorker {
         constructor(url: string | URL, options?: WorkerOptions) {
+          refuse()
           super(url, options)
           created(this)
           this.addEventListener("message", ({ data }: MessageEvent) => received(this, data))

@@ -20,11 +20,16 @@ const NEVER = 68
 const MAIN_PARKING = 72
 /** Main's own never-written word, so no wake of the thread's wait reaches main's. */
 const MAIN_NEVER = 76
+/** Where main sums the answers of the spawns the page fails. */
+const SPAWN_ANSWERS = 80
 const SIGKILL = 9
 const SIGSTOP = 19
 const START_ARG = 7
 const MAIN_EXIT = 5
 const THREAD_EXIT = 9
+const EAGAIN = 6
+/** The owner's cap on one process's thread reservations. */
+const MAX_PROCESS_THREADS = 4
 const IMPORTS = [
   { module: "wasi", name: "thread-spawn", params: [0x7f] },
   { name: "proc_exit", params: [0x7f], result: false },
@@ -36,6 +41,7 @@ const POLL_ONEOFF = 2
 const LOCAL_GET = 0x20
 const START_ARG_LOCAL = 1
 const DROP = 0x1a
+const I32_ADD = 0x6a
 const UNREACHABLE = 0x00
 const I32_LOAD = [0x28, 2, 0]
 const I64_STORE = [0x37, 3, 0]
@@ -215,6 +221,35 @@ test("a kill throws every image of a stopped process out of its stop park", asyn
     // The claimed kill unwound each guest out of its park; none was ended while parked.
     expect(workers.finished.size).toBe(2)
   } finally {
+    restore()
+  }
+})
+
+test("a thread whose Worker cannot be constructed answers EAGAIN and drops its reservation", async () => {
+  const workers = new ThreadImageWorkers()
+  workers.refusedConstructions = MAX_PROCESS_THREADS
+  const restore = workers.install()
+  const errors = spyOn(console, "error").mockImplementation(() => {})
+  try {
+    // As many spawns as the process may hold reservations for, each failed by the page, then one
+    // more: a reservation kept by any failed spawn would refuse it.
+    const failed = Array.from({ length: MAX_PROCESS_THREADS }, () =>
+      i32(START_ARG).concat(call(THREAD_SPAWN), [I32_ADD]),
+    ).flat()
+    const { exit } = await spawn({
+      initial: store(SPAWN_ANSWERS, i32(0).concat(failed)).concat(
+        spawnThread,
+        wait32(FLAG),
+        i32(FLAG),
+        I32_LOAD,
+        call(PROC_EXIT),
+      ),
+      secondary: store(FLAG, [LOCAL_GET, START_ARG_LOCAL]).concat(notify(FLAG)),
+    })
+    expect(workers.word(SPAWN_ANSWERS)).toBe(-EAGAIN * MAX_PROCESS_THREADS)
+    expect(exit).toMatchObject({ kind: "exited", code: START_ARG })
+  } finally {
+    errors.mockRestore()
     restore()
   }
 })
