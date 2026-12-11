@@ -214,15 +214,23 @@ test("payload terminal observation joins real native settlement with the service
       expect(payloadTerminalReady(other)).toBe(false)
     }
   } finally {
+    // Disposal finishes on the service's own turns, which this harness runs by hand.
+    let disposed: Promise<void> | undefined
+    let settled = false
     try {
-      await service.dispose()
+      disposed = service.dispose()
+      disposed.then(
+        () => (settled = true),
+        () => (settled = true),
+      )
     } finally {
       restoreFill()
       disposeReader.mockRestore()
       lost.resolve({ reason: "destroyed" })
-      await settle()
+      await tasks.until(() => settled)
       tasks.clear()
     }
+    await disposed
   }
 })
 
