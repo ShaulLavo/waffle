@@ -4,7 +4,7 @@ import { TestVfs } from "./vfs-test-fs.js"
 import { FilesystemError } from "../core/filesystem.js"
 import { ProcessABI, ProcessSignalExit, type OwnerSpawnRequester } from "../proc/abi.ts"
 import { ExecutableRegistry } from "../proc/registry.ts"
-import { ProcessError } from "../proc/types.ts"
+import { ProcessError, ProcessExitKind } from "../proc/types.ts"
 import { spawnError } from "../proc/start-failure.ts"
 import { describeStartError, START_DIAGNOSTIC_BYTES } from "../proc/start-diagnostic.ts"
 import {
@@ -132,13 +132,16 @@ test("real guest preserves synchronous errno, original causes, overwrite, clear 
     expect(read(f.guest, f.memory, 0)).toContain("allocation refused")
     expect(read(f.guest, f.memory, 0)).not.toContain("construction failed")
     f.owner.refuse = undefined
-    expect(f.guest.spawn(128, bytes.length)).toBeGreaterThan(0)
+    const child = f.guest.spawn(128, bytes.length)
+    expect(child).toBeGreaterThan(0)
     expect(read(f.guest, f.memory, 0)).toBe("")
+    // The page admits the child before its supervisor goes away.
+    await f.admitted(child)
     f.supervisor.dispose()
     expect(f.guest.spawn_error(0, 0, 0)).toBe(-71)
   } finally {
-    f.supervisor.dispose()
-    other.supervisor.dispose()
+    f.dispose()
+    other.dispose()
   }
 })
 
@@ -153,7 +156,7 @@ test("normal source admission accepts the spawn diagnostic import and executes i
     expect(guest.spawn(128, bytes.length)).toBe(-29)
     expect(read(guest, f.memory, 0)).toContain("source admitted original cause")
   } finally {
-    f.supervisor.dispose()
+    f.dispose()
   }
 })
 
@@ -177,7 +180,7 @@ for (const [error, errno] of [
       expect(f.guest.spawn(128, bytes.length)).toBe(-errno)
       expect(read(f.guest, f.memory, 0).length).toBeGreaterThan(0)
     } finally {
-      f.supervisor.dispose()
+      f.dispose()
     }
   })
 
@@ -211,7 +214,7 @@ test("unknown throws, cycles and throwing accessors cannot mask EIO", async () =
     }
     expect(() => f.guest.spawn(128, bytes.length)).toThrow(unwind)
   } finally {
-    f.supervisor.dispose()
+    f.dispose()
   }
 })
 
@@ -238,7 +241,7 @@ test("diagnostic guest reads are bounded UTF-8, all-or-nothing and non-consuming
     expect(f.abi.imports.spawn_error!(0, NaN, 0)).toBe(-28)
     expect(f.guest.spawn_error(-1, 0, 0)).toBe(-28)
   } finally {
-    f.supervisor.dispose()
+    f.dispose()
   }
 })
 
@@ -261,14 +264,14 @@ test("host startup details obey child authority and disappear on consuming wait"
     expect(new DataView(f.memory.buffer).getInt32(72, true)).toBe(126)
     expect(f.guest.spawn_error(pid, 0, 0)).toBe(-12)
   } finally {
-    f.supervisor.dispose()
+    f.dispose()
   }
 })
 
 test("standalone outcome transfer copies only the winning startup diagnostic", () => {
   const source = outcomeWord(),
     remote = reviveOutcome(structuredClone(serializeOutcome(source)))
-  const result = { kind: "start-failed", code: 5 } as const
+  const result = { kind: ProcessExitKind.START_FAILED, code: 5 } as const
   claimOutcome(remote, result, undefined, "worker original cause")
   claimOutcome(source, result, undefined, "late host failure")
   expect(readStartDiagnostic(source)).toBe("worker original cause")
@@ -278,7 +281,7 @@ test("raw-buffer aliases and cloned transfers share standalone diagnostic public
   const word = outcomeWord()
   const alias = outcomeWord(word.buffer as SharedArrayBuffer)
   const remote = reviveOutcome(structuredClone(serializeOutcome(word)))
-  const failed = { kind: "start-failed", code: 5 } as const
+  const failed = { kind: ProcessExitKind.START_FAILED, code: 5 } as const
   claimOutcome(remote, failed, undefined, "original remote cause")
   // The host's later acknowledgement through an alias of the same buffer loses to the first claim.
   claimOutcome(alias, failed, undefined, "later host acknowledgement")
@@ -321,11 +324,19 @@ test("failed diagnostic allocation completes publication and does not prevent co
     attempts++
     throw new RangeError("allocation failed")
   }
-  // The child's own startup failure, then the host's acknowledgement, on the admitted child.
-  outcomes.claimOutcome(word, { kind: "start-failed", code: 5 }, undefined, "original cause")
-  supervisor.failStart(pid, new Error("host acknowledgement"))
-  // Only the publication fails to allocate; the guest's reads use the real encoder.
-  isolated.hooks.encodeUtf8Prefix = encode
+  try {
+    // The child's own startup failure, then the host's acknowledgement, on the admitted child.
+    outcomes.claimOutcome(
+      word,
+      { kind: ProcessExitKind.START_FAILED, code: 5 },
+      undefined,
+      "original cause",
+    )
+    supervisor.failStart(pid, new Error("host acknowledgement"))
+  } finally {
+    // Only the publication fails to allocate; the guest's reads use the real encoder.
+    isolated.hooks.encodeUtf8Prefix = encode
+  }
   expect(attempts).toBe(1)
   expect(outcomes.readStartDiagnostic(word)).toBe("")
   expect(abi.imports.start_status!(pid)).toBe(29)
@@ -351,7 +362,7 @@ test("a terminal publication racing diagnostic copy reports pending rather than 
     return previous
   }) as typeof compareExchange
   try {
-    claimOutcome(word, { kind: "start-failed", code: 5 }, undefined, "original cause")
+    claimOutcome(word, { kind: ProcessExitKind.START_FAILED, code: 5 }, undefined, "original cause")
     expect(observed).toBe(true)
     expect(readStartDiagnostic(word)).toBe("original cause")
   } finally {
@@ -387,7 +398,7 @@ test("diagnostic state belongs to each caller even when they share one superviso
     expect(read(f.guest, f.memory, 0)).toContain(`failure for ${f.root}`)
     expect(second.spawn_error(f.root, 0, 0)).toBe(-12)
   } finally {
-    f.supervisor.dispose()
+    f.dispose()
   }
 })
 
@@ -446,12 +457,20 @@ test("broker admission failures reach a blocked guest through shared storage wit
     expect(abi.imports.waitid!(1, pid, 5, 64)).toBe(0)
     expect(guest.spawn_error(pid, 0, 0)).toBe(-12)
     expect(() => readStartDiagnostic(capturedOutcome)).toThrow("collected")
-    expect(parent.waitJob(parent.pid, 2)).toMatchObject({ kind: "start-failed", error: "EIO" })
+    expect(parent.waitJob(parent.pid, 2)).toMatchObject({
+      kind: ProcessExitKind.START_FAILED,
+      error: "EIO",
+    })
     // The replacement reuses the collected slot; the page has not received it yet.
     owner.hold()
     const replacement = parent.spawn(parent.pid, request)
     expect(() =>
-      claimOutcome(capturedOutcome, { kind: "start-failed", code: 5 }, undefined, "stale secret"),
+      claimOutcome(
+        capturedOutcome,
+        { kind: ProcessExitKind.START_FAILED, code: 5 },
+        undefined,
+        "stale secret",
+      ),
     ).toThrow("collected")
     expect(read(guest, memory, replacement)).toBe("")
     owner.deliver()

@@ -15,7 +15,13 @@ import { ProcessSupervisor } from "../proc/supervisor.js"
 import { settledOwner } from "./support/spawn.ts"
 import { ownedSupervisor, threadedOwnedSupervisor } from "./support/owned-supervisor.js"
 import { ProcessTable, type ProcessRecord } from "../proc/table.js"
-import { ProcessExitKind, Signal, type SpawnRequest } from "../proc/types.js"
+import {
+  ProcessErrno,
+  ProcessError,
+  ProcessExitKind,
+  Signal,
+  type SpawnRequest,
+} from "../proc/types.js"
 import { claimOutcome, outcomeWord } from "../proc/outcome.js"
 import { SIGNAL_PENDING, signalPending } from "../proc/signals.js"
 
@@ -1879,6 +1885,36 @@ test("pipe2 and fd_dup set close-on-exec atomically; dup and dup2 clear it", () 
   expect(cloexec(plain)).toBe(0)
   expect(f.abi.imports.fd_cloexec!(plain, 3)).toBe(-28)
   expect(f.abi.imports.fd_cloexec!(999, 2)).toBe(-8)
+})
+
+test("spawn asks the owner only for bindings whose parent descriptor is not close-on-exec", () => {
+  // The filter runs in the guest's ABI before any owner is asked, so a recording requester sees
+  // exactly the request the owner would receive.
+  const requested: SpawnRequest[] = []
+  const refusal = new ProcessError(ProcessErrno.AGAIN, "recorded")
+  const f = fixture({
+    requestSpawn: (_parentPid, request) => {
+      requested.push(request)
+      throw refusal
+    },
+  })
+  expect(f.abi.imports.pipe2!(32, 1)).toBe(0)
+  const reader = f.view().getUint32(32, true)
+  const writer = f.view().getUint32(36, true)
+  const [plain] = f.pipe()
+  const flagged = f.abi.imports.fd_dup!(plain, 20, 1)
+  expect(
+    f.spawn([
+      { child: 3, parent: reader },
+      { child: 4, parent: writer },
+      { child: 5, parent: plain },
+      { child: 6, parent: flagged },
+    ]),
+  ).toBe(-ProcessErrno.AGAIN)
+  expect(requested.map((request) => request.fds)).toEqual([[{ child: 5, parent: plain }]])
+  // The parent keeps its own flagged descriptors.
+  expect(f.abi.imports.fd_cloexec!(reader, 2)).toBe(1)
+  expect(f.abi.imports.fd_cloexec!(flagged, 2)).toBe(1)
 })
 
 test("spawn drops bindings whose parent descriptor is close-on-exec", () => {
