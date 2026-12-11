@@ -141,6 +141,13 @@ const SYNTHETIC_FILES: Readonly<Record<SyntheticFileName, SyntheticFileEntry>> =
  */
 export const NULL_DEVICE_INODE = 0x7fff_fffa
 
+/**
+ * The `st_dev` of the nodes the runtime makes up itself: the synthetic files and the null device
+ * with no filesystem entry. No filesystem instance takes it (vfs/device-ids.ts counts up from 1),
+ * so none of their inodes can be taken for a file on a real filesystem.
+ */
+export const SYNTHETIC_DEVICE = 0x7fff_ffff
+
 const SYNTHETIC_FILE_NAMES: readonly SyntheticFileName[] = objectFreeze([
   SyntheticFile.MACHINE_ID,
   SyntheticFile.HOSTS,
@@ -201,6 +208,7 @@ export function syntheticFileInode(file: SyntheticFileName): number {
 export function syntheticFileStat(file: SyntheticFileName, size: number): FileStat {
   return {
     kind: NodeKinds.FILE,
+    dev: SYNTHETIC_DEVICE,
     ino: syntheticFileInode(file),
     nlink: 1,
     size,

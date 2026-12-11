@@ -39,13 +39,12 @@ import {
   DriverKind,
 } from "./types.js"
 import { NodeKinds } from "../core/node-kinds.js"
+import { allocateDeviceId } from "./device-ids.js"
 
 const BLOCK_SIZE_BIG = BigInt(BLOCK_SIZE)
 const INODE_OVERHEAD_BYTES = 128
 const ENTRY_OVERHEAD_BYTES = 64
 const DEFAULT_MAX_PARENT_LINKS = 1024
-
-let nextTmpfsDevId = 0x1000n
 
 export { TmpfsBudget }
 
@@ -140,7 +139,7 @@ export class TmpfsDriver implements FilesystemDriver {
 
   constructor(options: TmpfsDriverOptions = {}) {
     this.volumeId = options.volumeId ?? `tmpfs-${crypto.randomUUID()}`
-    this.devId = options.devId ?? nextTmpfsDevId++
+    this.devId = options.devId ?? allocateDeviceId()
     this.budget = options.budget ?? new TmpfsBudget()
     this.incarnationPrefix = crypto.randomUUID().replace(/-/g, "").slice(0, 16)
 

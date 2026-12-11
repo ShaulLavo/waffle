@@ -56,7 +56,7 @@ export function filetype(node: FileStat): number {
 /** The inode fields a Preview 1 `filestat` carries besides its filetype. */
 export type FilestatFields = Pick<
   FileStat,
-  "ino" | "ino64" | "nlink" | "size" | "atime" | "mtime" | "ctime"
+  "dev" | "ino" | "ino64" | "nlink" | "size" | "atime" | "mtime" | "ctime"
 >
 
 /**
@@ -80,14 +80,17 @@ export function encodeFilestat(
   writeFilestat(write, ptr, node, node ? filetype(node) : streamType)
 }
 
-/** Write a Preview 1 `filestat` of `type` for `node`, or for a stream with no inode. */
+/**
+ * Write a Preview 1 `filestat` of `type` for `node`, or for a stream with no inode. `dev` names
+ * the node's filesystem, so two files are the same file only when both `dev` and `ino` match.
+ */
 export function writeFilestat(
   write: FilestatWriter,
   ptr: number,
   node: FilestatFields | null,
   type: number,
 ): void {
-  write.u64(ptr + Filestat.Dev, 0n)
+  write.u64Number(ptr + Filestat.Dev, node?.dev ?? 0)
   if (node?.ino64 !== undefined) write.u64(ptr + Filestat.Ino, node.ino64)
   else write.u64Number(ptr + Filestat.Ino, node?.ino ?? 0)
   // filetype is one byte, followed by seven padding bytes.
