@@ -10,12 +10,6 @@ declare const THREAD_RUNTIME_PACKET_IDENTITY: RuntimePacketIdentity | undefined
 export const runtimeSafariSources = {
   "/runtime-page.js": fileURLToPath(new URL("./threads-runtime-browser.ts", import.meta.url)),
   ...runtimeHostRoutes,
-  "/preview1-worker.js": fileURLToPath(new URL("../browser/preview1-worker.ts", import.meta.url)),
-  "/thread-barrier.js": fileURLToPath(
-    new URL("./threads-runtime-service-barrier.ts", import.meta.url),
-  ),
-  "/thread-service.js": fileURLToPath(new URL("../thread/service-worker.ts", import.meta.url)),
-  "/thread-guest.js": fileURLToPath(new URL("../thread/guest-bootstrap.ts", import.meta.url)),
 } as const
 
 export const runtimeNativeSources = {

@@ -1112,7 +1112,7 @@ test("browser selects runners, shared controls and guest fixtures", () => {
     "tools/tar-gz.ts",
     "tools/ci-release-download.ts",
     "packages/waffle/scripts/threads-fixture-producer.test.ts",
-    "packages/waffle/thread/runtime-owner.ts",
+    "packages/waffle/browser/process-broker/threads/launch.ts",
     "packages/waffle/memory/reservations.ts",
     "packages/waffle/group/state.ts",
     "packages/waffle/link/code.ts",

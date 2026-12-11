@@ -71,10 +71,15 @@ export function initialStdio(
   }
 }
 
+/**
+ * The preopens an image places. A secondary thread image places none: its process's preopens are
+ * already in the kernel table, and placing another would bind a new descriptor per thread.
+ */
 export function initialPreopens(
   transport: WorkerProcessTransport | undefined,
+  threadImage = false,
 ): Record<string, string> {
-  return transport?.exactDescriptors === true ? {} : { "/": "/" }
+  return threadImage || transport?.exactDescriptors === true ? {} : { "/": "/" }
 }
 
 function tableOwnedStdio(

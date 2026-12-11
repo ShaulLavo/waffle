@@ -24,7 +24,6 @@ import type {
 import type { preview1Launch } from "../../programs/preview1.js"
 import type { WorkerSource } from "../worker/source.js"
 import type { SignalDelegation } from "../../programs/index.js"
-import type { ThreadLaunchOptions } from "../../thread/runtime-protocol.js"
 import type { GraphicsGrant } from "../display/protocol.js"
 import type { NetworkEgress } from "../net/outbound.js"
 import type { KernelSocketRouter } from "../net/socket-router.js"
@@ -290,8 +289,6 @@ export interface WorkerLaunchOptions<T extends RuntimeWorkerRequest = RuntimeWor
   worker: WorkerSource
   readonly [preview1Launch]?: true
   notificationWorker?: WorkerSource
-  /** Explicit internal proof profile. Source admission is still mandatory. */
-  threaded?: ThreadLaunchOptions
   /** Ownership moves to the broker, including all failed launch and termination paths. */
   network?: Preview1Network
   /**

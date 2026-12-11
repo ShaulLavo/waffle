@@ -10,7 +10,6 @@ import { WorkerStartError } from "../../proc/start-diagnostic.ts"
 import { requireGroupPlan } from "../../link/issuance.js"
 import { rememberOriginalGraphicsGrant, retainGraphicsControls } from "./graphics-launch.js"
 import type { GraphicsGrant } from "../display/protocol.js"
-import { allocateSharedControl } from "../../memory/control.js"
 import {
   bytes,
   GroupPlan,
@@ -129,7 +128,6 @@ import type {
   WorkerLaunchOptions,
   WorkerMemoryObservation,
 } from "./contracts.js"
-import { START_PROGRESS_INITIAL } from "../worker/memory.js"
 import { WorkerMessageType } from "../worker/message-types.js"
 import { ExecutionKind, type ResolvedExecutable } from "../../proc/registry.js"
 import { ImagePhase } from "../../proc/table.js"
@@ -488,12 +486,7 @@ export class ProcessImages {
     if (!child) return
     // A threaded process stays unacknowledged until its stop fences every image's lanes; its exit
     // is confirmed once the image that ended it reported.
-    return (
-      child.threads !== undefined ||
-      child.sharedGuest?.ended === true ||
-      child.acknowledged ||
-      child.failed
-    )
+    return child.sharedGuest?.ended === true || child.acknowledged || child.failed
   }
 
   generation(pid: number): number | undefined {
@@ -540,21 +533,6 @@ export class ProcessImages {
         this.host.collect(pid)
         child.finalQuiet = true
       }))
-  }
-
-  fenceThread(
-    pid: number,
-    controller: ProcessController | undefined,
-    pending: Promise<void>[],
-  ): Promise<void> | undefined {
-    const child = this.children.get(pid)
-    if (!child?.threads) return
-    const adapterFence = controller?.quiesce?.()
-    if (adapterFence) pending.push(adapterFence)
-    pending.push(child.threads.then((owner) => (owner ? owner.fence() : this.quiesceChild(child))))
-    if (controller?.filesystem && controller.filesystem.sections !== child.filesystem.sections)
-      pending.push(this.options.filesystem.quiesce(controller.filesystem))
-    return Promise.all(pending).then(() => {})
   }
 
   filesystemFence(pid: number): void | Promise<void> {
@@ -790,100 +768,6 @@ export class ProcessImages {
       throw error
     }
   }
-  private launchThreadWorker(
-    context: ProcessContext,
-    options: WorkerLaunchOptions,
-    declaration: NonNullable<ReturnType<typeof threadModuleDeclaration>>,
-    egress: NetworkEgress | undefined,
-  ): ProcessHandle {
-    const { threaded: urls, cleanup } = options
-    if (
-      !urls ||
-      options.memoryGroup ||
-      options.network ||
-      options.memories?.length ||
-      !options.request.interruptible
-    )
-      throw new Error("Threaded Preview 1 requires the explicit source-admitted thread launcher")
-    if (this.host.suspended()) throw new Error("Process broker is disposed")
-    const transport = this.owners.transport.get(context.pid)
-    if (!transport || transport.generation !== context.generation || this.children.has(context.pid))
-      throw new Error("process has no available worker transport")
-    const state = workerProcessState(transport)
-    const filesystem = filesystemIdentity(transport)
-    this.owners.rootDirectories.bindPipeRegistry(transport)
-    const memory = new BigInt64Array(allocateSharedControl(8))
-    Atomics.store(memory, 0, START_PROGRESS_INITIAL)
-    const launch = this.host.launchState(context)
-    const child: RuntimeChild = {
-      generation: context.generation,
-      transport,
-      launch,
-      start: launch.pending?.start ?? processStartRecord(context),
-      nativeReturned: this.host.nativeReturn(context.pid),
-      memory,
-      filesystem,
-      context,
-      cleanup,
-      identity: {
-        pid: state.pid,
-        parentPid: state.parentPid,
-        rootPid: state.rootPid,
-        job: state.job,
-        directory: workerProcessDirectoryId(transport),
-      },
-      directoryToken: {},
-      acknowledged: false,
-      failed: false,
-      stopped: false,
-    }
-    this.captureImageState(child)
-    this.children.set(context.pid, child)
-    this.egress.hold(context.pid, egress)
-    this.#workerLanes.add(filesystem.contextKey)
-    this.#directories.mapped(child.identity.directory, child.directoryToken)
-    this.#lifetimes.workerMapped(transport.lifetime)
-    context.registerRevocation(() => {
-      this.options.filesystem.revoke(filesystem)
-      void child.threads
-        ?.then((owner) => owner?.terminal())
-        .catch((error) => this.host.report(error))
-    })
-    child.threads = import("../../thread/runtime-owner.js").then(({ RuntimeThreadOwner }) =>
-      RuntimeThreadOwner.create({
-        context,
-        transport,
-        declaration,
-        urls,
-        reservations: this.options.reservations,
-        connect: () => this.options.filesystem.connect(filesystem),
-        connectSibling: this.options.filesystem.connectSibling
-          ? () => this.options.filesystem.connectSibling!(filesystem)
-          : undefined,
-        detachSibling: this.options.filesystem.detachSibling
-          ? (sibling) => this.options.filesystem.detachSibling!(sibling)
-          : undefined,
-        filesystemFence: () => this.options.filesystem.quiesce(filesystem),
-        nativeReturned: () => child.nativeReturned?.(),
-        cleanup: () => {
-          const dispose = child.cleanup
-          child.cleanup = undefined
-          dispose?.()
-        },
-        failed: (error) => {
-          this.host.report(error)
-          if (startStatus(context.outcome) === 0) context.fail(error)
-          else context.startFailed(error)
-        },
-      }),
-    )
-    void child.threads.catch((error) => {
-      child.failed = true
-      context.startFailed(error)
-    })
-    this.host.watch()
-    return { terminate: () => this.stop(child) }
-  }
   private launchOwnedWorker<T extends RuntimeWorkerRequest>(
     context: ProcessContext,
     options: WorkerLaunchOptions<T>,
@@ -1090,10 +974,7 @@ export class ProcessImages {
       },
     })
     try {
-      const alias = backing.alias({
-        kind: "image",
-        thread: { ...backing.owner, tid: MAIN_THREAD_ID },
-      })
+      const alias = backing.alias(MAIN_THREAD_ID)
       const shared: SharedGuestImages = {
         backing,
         alias,
@@ -1548,10 +1429,6 @@ export class ProcessImages {
     this.settlePorts(child)
     void child.notifications.dispose().catch((error) => this.host.report(error))
   }
-  private async stopUnstartedThread(child: RuntimeChild): Promise<void> {
-    await this.quiesceChild(child)
-    child.nativeReturned?.()
-  }
   private async stopNotifications(child: RuntimeChild, errors: unknown[]): Promise<boolean> {
     this.settlePorts(child)
     try {
@@ -1589,7 +1466,8 @@ export class ProcessImages {
       !!child?.workerImage?.acquired &&
       this.options.table.get(transport.pid)?.processKind === "process" &&
       this.currentChild(child) &&
-      !child.threads &&
+      // Exec from a threaded process would first end its other threads; it is refused.
+      !child.sharedGuest &&
       !child.stopped &&
       !child.stopping &&
       !child.failed &&
@@ -1658,11 +1536,7 @@ export class ProcessImages {
     const pending: (void | Promise<void>)[] = [
       child.controllerQuiet ? undefined : controller?.quiesce?.(),
     ]
-    pending.push(
-      child.threads
-        ? child.threads.then((owner) => (owner ? owner.fence() : this.quiesceChild(child)))
-        : this.filesystemRevoked(child),
-    )
+    pending.push(this.filesystemRevoked(child))
     if (controller?.filesystem && controller.filesystem.sections !== child.filesystem.sections)
       pending.push(this.options.filesystem.quiesce(controller.filesystem))
     return (child.fence = Promise.all(pending).then(() => {
@@ -1686,24 +1560,6 @@ export class ProcessImages {
       workerProcessDirectoryId(child.transport),
       child.generation,
     )
-    if (child.threads) {
-      child.stopping = child.threads
-        .then((owner) => (owner ? owner.stop() : this.stopUnstartedThread(child)))
-        .then(() => {
-          child.stopped = true
-          this.lanesStopped(child.context.pid, child.filesystem, true)
-          this.#directories.stopped(child.identity.directory, child.directoryToken, true)
-          this.#lifetimes.workerStopped(child.transport.lifetime, true)
-          if (child.ownerImage !== undefined)
-            this.host.processOwnerImageStopped(child.ownerImage, true)
-          this.socketLanes.settleGuest(child.socketLane, true)
-          if (this.children.get(child.context.pid) === child)
-            this.children.delete(child.context.pid)
-          this.host.retireController(child.context.pid, child.controller)
-        })
-      this.#imageStops.set(child.context.pid, child.stopping)
-      return child.stopping
-    }
     const stop = async () => {
       const errors: unknown[] = []
       if (child.replacing) await settleStop(() => this.stopAcceptedAdapter(child), errors)

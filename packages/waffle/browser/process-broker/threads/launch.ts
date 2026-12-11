@@ -101,7 +101,7 @@ async function buildThreadImage(
     throw new ProcessError(ProcessErrno.AGAIN, "the thread's process image is gone")
   shared.threadAttachment ??= (name, thread) => threadAttachment(host, main, name, thread)
   const { backing } = shared
-  const alias = backing.alias({ kind: "image", thread: { ...backing.owner, tid: payload.tid } })
+  const alias = backing.alias(payload.tid)
   let ticket: ReturnType<RuntimeReservations["admit"]>
   try {
     ticket = host.reservations.admit({

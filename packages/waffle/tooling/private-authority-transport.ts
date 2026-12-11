@@ -7,7 +7,6 @@ const reflectiveInvocationNames: ReadonlySet<string> = new Set(["call", "apply"]
 const portTypes = ["MessagePort", "Worker", "DedicatedWorkerGlobalScope"]
 const hostTypes = [
   ["browser/worker.ts", "RuntimeWorkerHost"],
-  ["thread/guest-worker.ts", "GuestWorkerHost"],
 ] as const
 
 function resolveReceiverTypes(

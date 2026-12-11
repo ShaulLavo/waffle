@@ -7,6 +7,9 @@ export const runtimeHostSources = {
   [runtimeHostEntries.processOwner]: fileURLToPath(
     new URL("../browser/process-owner-worker.ts", import.meta.url),
   ),
+  [runtimeHostEntries.preview1]: fileURLToPath(
+    new URL("../browser/preview1-worker.ts", import.meta.url),
+  ),
 } as const
 
 /** The same sources keyed by served path, for runners that route by absolute path. */

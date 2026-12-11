@@ -1,4 +1,3 @@
-import { fileURLToPath } from "node:url"
 import { navigateTestPage } from "../testing/browser-navigation.js"
 import { runIsolatedPages } from "./isolated-page-runner.js"
 import { runnerPort } from "./runner-port.js"
@@ -22,19 +21,6 @@ type RuntimeThreadCommand =
 
 const browserCases: readonly BrowserRuntimeThreadCase[] =
   Array.from<BrowserRuntimeThreadCase>(runtimeThreadCases).concat(runtimeThreadRegressions)
-
-const browserRuntimeSources = {
-  ...runtimeSafariSources,
-  "/thread-fd-filesystem.js": fileURLToPath(
-    new URL("./threads-runtime-fd-filesystem.ts", import.meta.url),
-  ),
-  "/thread-fd-service.js": fileURLToPath(
-    new URL("./threads-runtime-fd-service.ts", import.meta.url),
-  ),
-  "/thread-growth.js": fileURLToPath(
-    new URL("./threads-runtime-growth-worker.ts", import.meta.url),
-  ),
-}
 
 export function parseRuntimeThreadCommand(args: readonly string[]): RuntimeThreadCommand {
   if (args[0] === "ios-safari") return { kind: "native", args: args.slice(1) }
@@ -100,7 +86,7 @@ async function main(): Promise<void> {
     scratchPrefix: "run-",
     port: runnerPort("THREAD_RUNTIME_PORT"),
     names: command.engines,
-    sources: browserRuntimeSources,
+    sources: runtimeSafariSources,
     route: (path, headers) =>
       path === "/threads.wasm"
         ? new Response(fixture.wasm, {

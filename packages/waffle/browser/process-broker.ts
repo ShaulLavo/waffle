@@ -1116,7 +1116,6 @@ export class BrowserProcessBroker {
     const transport = this.transport.get(pid)
     return buildProcessFence({
       revokeController: () => this.controllers.revoke(pid),
-      threadFence: (pending) => this.images.fenceThread(pid, controller, pending),
       adapterQuiesce: () => controller?.quiesce?.(),
       controllerFilesystemFence: () =>
         controller?.filesystem && !controller.acknowledged?.()

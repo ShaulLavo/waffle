@@ -4,7 +4,6 @@ import type { Headroom, Ticket } from "../../memory/reservations.js"
 import type { ProcessContext, ProcessHandle } from "../../proc/types.js"
 import type { PipeEndpoint } from "../../proc/pipes.js"
 import type { WorkerProcessMessage, WorkerProcessTransport } from "../../proc/worker-client.js"
-import type { ThreadAggregate } from "../../thread/runtime-protocol.js"
 import type { VfsIdentity as FilesystemIdentity } from "../../vfs/runtime-bridge.js"
 import type { NotificationBridge } from "../notification-relay.js"
 import type { Preview1Network } from "../preview1-network-types.js"
@@ -50,7 +49,6 @@ export interface RuntimeChild {
   finalQuiet?: boolean
   revokeController?: () => void
   nativeReturned?: () => void
-  threads?: Promise<ThreadAggregate | undefined>
   memory: BigInt64Array
   identity: Omit<WorkerMemoryObservation, "bytes">
   /** Token for MappedDirectories so a pending exit proof never pins this child's transports. */

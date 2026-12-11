@@ -100,7 +100,7 @@ import {
   revokeVfsIdentity as revokeFilesystem,
 } from "../vfs/runtime-bridge.js"
 import { Wasi, WasiExit, type Stream } from "../core/index.js"
-import type { TerminalOutputWriter } from "./terminal-output.js"
+import { installRuntimeTerminals, type TerminalOutputWriter } from "./terminal-output.js"
 import {
   closeDiscardedStdio,
   disposeProcessDescriptors,
@@ -1263,6 +1263,9 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       wasi.descriptors,
       relayedPipeWait(runtimeState, allocateShared, checkIoActive, workerInterrupted),
     )
+    // An image of a threaded process reaches the root's page destinations another image bound
+    // through its own terminal output.
+    if (req.sharedMemory) installRuntimeTerminals(wasi.descriptors, hostOutput, checkIoActive)
     kernelSockets = await prepareKernelSockets({
       socketLane: req.socketLane,
       netImports,
@@ -1341,7 +1344,9 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       executor.beforeBindings?.(bindingsContext)
       if (done) return
       adoptStdio(wasi.descriptors, discardedStdio)
-      runtimeProcess.installBindings()
+      // The spawn bindings are the main image's: a thread image finds them in the kernel table,
+      // and installing them again would replace the descriptors its siblings hold.
+      if (!req.threadEntry) runtimeProcess.installBindings()
       startStep(memorySampler, "bindings-installed")
       const { observedPoll, wait } = processPollWait(recording, {
         entered: () => started,

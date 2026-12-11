@@ -554,7 +554,7 @@ export function createWorkerWasi<R extends RuntimeWorkerRequest>(options: {
     args: req.args,
     env: options.env,
     fs: options.fs,
-    preopens: initialPreopens(req.runtimeProcess),
+    preopens: initialPreopens(req.runtimeProcess, req.threadEntry !== undefined),
     reservedFds: options.reservedFds,
     stdio: options.stdio,
     stdout: (data) => {

@@ -1,0 +1,120 @@
+import type { RuntimeWorkerRequest } from "../browser/worker/contracts.js"
+import { WorkerMessageType } from "../browser/worker/message-types.js"
+
+/** The guest Worker bootstrap is the request, or the request with its operation ports. */
+function bootstrapRequest(message: unknown): Partial<RuntimeWorkerRequest> | undefined {
+  const request = Array.isArray(message) ? message[0] : message
+  if (!request || typeof request !== "object") return undefined
+  return request
+}
+
+/**
+ * Watches the Workers a page creates while a threaded program runs: which carry the process's
+ * shared memory, which are thread images and with what tid, which thread images started and
+ * returned, and which the runtime stopped. It reads only what crosses `postMessage`.
+ */
+export class ThreadImageWorkers {
+  readonly created: Worker[] = []
+  readonly stopped = new Set<Worker>()
+  readonly tids = new Map<Worker, number>()
+  readonly started = new Set<number>()
+  readonly returned = new Set<number>()
+  /** Every native memory an image Worker received; a process maps exactly one. */
+  readonly memories = new Set<WebAssembly.Memory>()
+  /** Called when the page posts a thread image's bootstrap, before its guest runs. */
+  onThreadBootstrap: ((tid: number) => void) | undefined
+
+  /** Replace `globalThis.Worker` with an observed one; the result restores it. */
+  install(): () => void {
+    const NativeWorker = globalThis.Worker
+    const created = (worker: Worker) => this.created.push(worker)
+    const received = (worker: Worker, data: unknown) => this.#received(worker, data)
+    const posted = (worker: Worker, message: unknown) => this.#posted(worker, message)
+    const stopped = (worker: Worker) => this.stopped.add(worker)
+    globalThis.Worker = class extends NativeWorker {
+      constructor(url: string | URL, options?: WorkerOptions) {
+        super(url, options)
+        created(this)
+        this.addEventListener("message", ({ data }: MessageEvent) => received(this, data))
+      }
+      override postMessage(
+        message: unknown,
+        transfer?: Transferable[] | StructuredSerializeOptions,
+      ): void {
+        posted(this, message)
+        if (transfer === undefined) return super.postMessage(message)
+        if (Array.isArray(transfer)) return super.postMessage(message, transfer)
+        return super.postMessage(message, transfer)
+      }
+      override terminate(): void {
+        stopped(this)
+        super.terminate()
+      }
+    }
+    return () => {
+      globalThis.Worker = NativeWorker
+    }
+  }
+
+  /** The process's one shared memory, once an image Worker received it. */
+  get memory(): WebAssembly.Memory {
+    const [memory] = this.memories
+    if (!memory || this.memories.size !== 1)
+      throw new Error(`expected one process memory, saw ${this.memories.size}`)
+    return memory
+  }
+
+  word(address: number): number {
+    return Atomics.load(this.#words(), address / Int32Array.BYTES_PER_ELEMENT)
+  }
+
+  /** Store `value` at `address` and wake every waiter on it. */
+  signal(address: number, value = 1): void {
+    const words = this.#words()
+    Atomics.store(words, address / Int32Array.BYTES_PER_ELEMENT, value)
+    Atomics.notify(words, address / Int32Array.BYTES_PER_ELEMENT)
+  }
+
+  /** Wake one waiter on a 32-bit word; the count says whether one was parked there. */
+  wake32(address: number): number {
+    return Atomics.notify(this.#words(), address / Int32Array.BYTES_PER_ELEMENT, 1)
+  }
+
+  /** Wake one waiter on a 64-bit word. */
+  wake64(address: number): number {
+    const words = new BigInt64Array(this.memory.buffer)
+    return Atomics.notify(words, address / BigInt64Array.BYTES_PER_ELEMENT, 1)
+  }
+
+  /** Whether the thread image with `tid` returned and its Worker was stopped. */
+  retired(tid: number): boolean {
+    if (!this.returned.has(tid)) return false
+    return Array.from(this.tids).some(([worker, owned]) => owned === tid && this.stopped.has(worker))
+  }
+
+  get threadImages(): number {
+    return this.tids.size
+  }
+
+  #words(): Int32Array {
+    return new Int32Array(this.memory.buffer)
+  }
+
+  #posted(worker: Worker, message: unknown): void {
+    const request = bootstrapRequest(message)
+    if (!(request?.sharedMemory instanceof WebAssembly.Memory)) return
+    this.memories.add(request.sharedMemory)
+    const tid = request.threadEntry?.tid
+    if (tid === undefined) return
+    this.tids.set(worker, tid)
+    this.onThreadBootstrap?.(tid)
+  }
+
+  #received(worker: Worker, data: unknown): void {
+    if (!data || typeof data !== "object" || !("type" in data)) return
+    const tid = this.tids.get(worker)
+    if (tid === undefined) return
+    if (data.type === WorkerMessageType.THREAD_STARTED) this.started.add(tid)
+    if (data.type === WorkerMessageType.THREAD_RETURNED) this.returned.add(tid)
+  }
+}

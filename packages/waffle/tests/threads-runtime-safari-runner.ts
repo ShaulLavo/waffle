@@ -1,6 +1,6 @@
 import { open, mkdir } from "node:fs/promises"
 import { resolve, join } from "node:path"
-import { assertRuntimeSafariPacket } from "./threads-runtime-safari-packet.js"
+import { assertRuntimeSafariPacket, runtimeSafariSources } from "./threads-runtime-safari-packet.js"
 import { runtimeThreadCases, type RuntimeThreadCase } from "./threads-runtime-cases.js"
 import { portArgument } from "./runner-port.js"
 
@@ -98,15 +98,9 @@ async function execute(
 }
 
 function servePacket(directory: string, port: number) {
-  const allowed = [
-    "runtime-page.js",
-    "fs-worker.js",
-    "preview1-worker.js",
-    "thread-barrier.js",
-    "thread-service.js",
-    "thread-guest.js",
-    "threads.wasm",
-  ]
+  const allowed = Object.keys(runtimeSafariSources)
+    .map((route) => route.slice(1))
+    .concat(["threads.wasm"])
   return Bun.serve({
     hostname: "127.0.0.1",
     port,

@@ -168,7 +168,6 @@ export function stopManagedController(options: {
 
 export function buildProcessFence(options: {
   readonly revokeController: () => void
-  readonly threadFence: (pending: Promise<void>[]) => void | Promise<void> | undefined
   readonly adapterQuiesce: () => void | Promise<void> | undefined
   readonly controllerFilesystemFence: () => void | Promise<void> | undefined
   readonly imageFilesystemFence: () => void | Promise<void> | undefined
@@ -176,8 +175,6 @@ export function buildProcessFence(options: {
 }): void | Promise<void> {
   const pending: Promise<void>[] = []
   options.revokeController()
-  const threadFence = options.threadFence(pending)
-  if (threadFence) return threadFence
   const adapter = options.adapterQuiesce()
   if (adapter) pending.push(adapter)
   const controllerFs = options.controllerFilesystemFence()
