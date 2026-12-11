@@ -104,7 +104,7 @@ const cwdCommand: FixtureSpec = {
   ],
 }
 
-/** The `std::thread` fixture on the Waffle threads sysroot, for the default launcher. */
+/** The `std::thread` fixture on the Waffle threads sysroot, for the front-end thread route. */
 const threadsFixture: FixtureSpec = {
   path: RUST_THREADS_WASM,
   source: "packages/waffle/tests/fixtures/threads.rs",

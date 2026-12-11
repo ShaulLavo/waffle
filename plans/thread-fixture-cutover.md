@@ -58,7 +58,12 @@ Delete the control:
 
 Then point `tests/c-threads-runtime-browser.ts` (with its pinned artifact and receipt digests),
 `c-threads-runtime-browser-runner.ts`, `c-threads-packet.ts`, `c-threads-safari-runner.ts` and
-the CI step "Verify C pthread control debt in Chromium" at the startup-linked artifact.
+the CI step "Run the C pthread fixture in Chromium" at the startup-linked artifact.
+
+The doc comments on `C_THREAD_CWD_PROBE_WASM` in `build-c-thread-fixture.ts` and on
+`threadsFixture` in `build-rust-sysroot-fixtures.ts` still describe the deleted thread route.
+Each builder's hash is part of the receipt its runners pin, so rewrite those comments in this
+cutover, together with the new receipt digests.
 
 ## Proofs the replacement route still owes
 
