@@ -46,5 +46,5 @@ pub use process::{
 pub use runtime::{Levers, MAX_RECORD_BYTES};
 pub use transform::{
     INLINING_MAX_BODY_BYTES, OPTIMIZING_TIER_MAX_BODY_BYTES, OUTLINE_ABOVE, SPLIT_COPIES_ABOVE,
-    TransformError, TransformOptions, TransformStats, Transformed, transform,
+    Target, TransformError, TransformOptions, TransformStats, Transformed, transform,
 };

@@ -8,10 +8,11 @@
 
 use crate::abi;
 use crate::functions::FunctionMap;
-use crate::interrupt::{self, InterruptError, InterruptOptions, InterruptStats};
+use crate::interrupt::{self, Instrumented, InterruptError, InterruptOptions, InterruptStats};
 use crate::transform::{
     self, TransformError, TransformOptions, TransformStats, Transformed, over_cutoff,
 };
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use wasmparser::{Parser, Payload};
 
@@ -58,7 +59,18 @@ pub struct Processed {
     /// too many values to outline is not carried: such a body that instrumentation pushes over
     /// the cutoff counts as a breach.
     pub cutoff_breaches: u32,
+    /// Fork transform passes it took for every body to meet its limit once instrumented
+    /// ([`Transformed::targets`]); zero without the transform.
+    pub sizing_passes: u32,
+    /// Functions with a body still over its limit after the last pass; zero unless sizing ran
+    /// out of passes.
+    pub functions_over_target: u32,
 }
+
+/// Fork transform passes at most. The first sizes each function by an estimate of what
+/// instrumentation adds; each later one gives the functions whose instrumented bodies still miss
+/// their limits that much more room.
+const MAX_SIZING_PASSES: u32 = 4;
 
 /// Processes one module.
 pub fn process(bytes: &[u8], options: &ProcessOptions) -> Result<Processed, ProcessError> {
@@ -73,19 +85,25 @@ pub fn process(bytes: &[u8], options: &ProcessOptions) -> Result<Processed, Proc
             instrumented.functions,
         ));
     }
-    let transformed = fork_transform(bytes, options)?;
-    let instrumented =
-        interrupt::instrument(&transformed.bytes, &options.interrupt, &transformed.hints)
-            .map_err(ProcessError::Interrupt)?;
+    let Sized {
+        transformed,
+        instrumented,
+        passes,
+        over_target,
+    } = sized(bytes, options)?;
     let mut interrupt = instrumented.stats;
     interrupt.input_bytes = bytes.len();
-    Ok(Processed::measured(
-        &transformed.bytes,
-        instrumented.bytes,
-        Some(transformed.stats),
-        interrupt,
-        instrumented.functions.after(&transformed.functions),
-    ))
+    Ok(Processed {
+        sizing_passes: passes,
+        functions_over_target: over_target,
+        ..Processed::measured(
+            &transformed.bytes,
+            instrumented.bytes,
+            Some(transformed.stats),
+            interrupt,
+            instrumented.functions.after(&transformed.functions),
+        )
+    })
 }
 
 impl Processed {
@@ -114,23 +132,83 @@ impl Processed {
             functions,
             largest_body_bytes: after.iter().copied().max().unwrap_or(0),
             cutoff_breaches: breaches + pushed_over,
+            sizing_passes: 0,
+            functions_over_target: 0,
         }
     }
 }
 
-/// The fork transform as [`process`] runs it on a module that imports the intrinsic: each
-/// function's split, outline and compact capture limits leave room for what instrumentation adds
-/// to its body, so they hold for the bodies the engine finally sees.
+/// The fork transform exactly as [`process`] runs it, for tests that compare against it.
+#[doc(hidden)]
 pub fn fork_transform(bytes: &[u8], options: &ProcessOptions) -> Result<Transformed, ProcessError> {
-    let growth = growth(bytes, &options.interrupt)?;
-    transform::transform_before(bytes, &options.transform, &growth).map_err(ProcessError::Fork)
+    Ok(sized(bytes, options)?.transformed)
 }
 
-/// What instrumentation adds to each defined function's body, in input order: its checkpoints,
-/// and a byte for each call index whose shift crosses a LEB128 width. Each body the transform
-/// emits for a function walks its input body once and adds no loop and no wait, so
-/// instrumentation adds at most this to it, to within a byte for each call the transform adds
-/// whose index crosses a width: the default limits' margin under the cutoff covers those.
+/// The fork transform's last pass and its instrumented module.
+struct Sized {
+    transformed: Transformed,
+    instrumented: Instrumented,
+    passes: u32,
+    over_target: u32,
+}
+
+/// Transforms and instruments until every body the transform sized meets its limit in the
+/// instrumented module. Each function's limits are lowered by its allowance: first what
+/// instrumentation adds to its input body. A function with a body over its limit once
+/// instrumented then gets what instrumentation measurably added to that body. The transform sized
+/// that body to its limit less the old allowance, so the measured growth exceeds it and the new
+/// limit falls below the body that missed. The estimate is usually exact; it misses when the
+/// transform's own globals, imports and calls change the width of an index instrumentation
+/// writes. A body that lands exactly on its limit meets it.
+fn sized(bytes: &[u8], options: &ProcessOptions) -> Result<Sized, ProcessError> {
+    let mut allowance = growth(bytes, &options.interrupt)?;
+    let mut passes = 0;
+    loop {
+        passes += 1;
+        let transformed = transform::transform_before(bytes, &options.transform, &allowance)
+            .map_err(ProcessError::Fork)?;
+        let instrumented =
+            interrupt::instrument(&transformed.bytes, &options.interrupt, &transformed.hints)
+                .map_err(ProcessError::Interrupt)?;
+        let over = overshoots(&transformed, &instrumented.bytes);
+        if over.is_empty() || passes == MAX_SIZING_PASSES {
+            let over_target = over.len() as u32;
+            return Ok(Sized {
+                transformed,
+                instrumented,
+                passes,
+                over_target,
+            });
+        }
+        for (position, growth) in over {
+            let room = &mut allowance[position as usize];
+            *room = (*room).max(growth);
+        }
+    }
+}
+
+/// Each input function with a body over its limit in the instrumented module, with the most
+/// instrumentation added to such a body. A body already over its limit before instrumentation is
+/// left out: the transform could not fit it, and more room would not help.
+fn overshoots(transformed: &Transformed, instrumented: &[u8]) -> Vec<(u32, u32)> {
+    let before = body_sizes(&transformed.bytes);
+    let after = body_sizes(instrumented);
+    let mut over = BTreeMap::<u32, u32>::new();
+    for target in &transformed.targets {
+        let limit = target.bytes as usize;
+        let body = target.body as usize;
+        if before[body] > limit || after[body] <= limit {
+            continue;
+        }
+        let growth = over.entry(target.position).or_default();
+        *growth = (*growth).max((after[body] - before[body]) as u32);
+    }
+    over.into_iter().collect()
+}
+
+/// The first estimate of each function's allowance, in input order: what instrumentation adds to
+/// its input body. Each body the transform emits for a function walks the input body once and
+/// adds no loop and no wait, so instrumentation adds about this much to any of them.
 fn growth(bytes: &[u8], options: &InterruptOptions) -> Result<Vec<u32>, ProcessError> {
     let instrumented =
         interrupt::instrument(bytes, options, &[]).map_err(ProcessError::Interrupt)?;

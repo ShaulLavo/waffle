@@ -234,7 +234,10 @@ pub enum Capture {
 }
 
 /// The most values the compact form's one layout may hold; a function whose union is larger
-/// keeps the per-site form.
+/// keeps the per-site form. Every site saves the whole union, so a large union makes each
+/// capture store values its own site doesn't need. 64 bounds that at 64 stores per capture and
+/// one union record at 1 KiB even when every value is a `v128`; a function with a wider union
+/// keeps the per-site form, which saves only what each site needs.
 const COMPACT_LAYOUT_MAX_VALUES: usize = 64;
 
 impl Plan {
@@ -741,11 +744,17 @@ pub fn function(
     let Some(per_site) = per_site else {
         return Ok(None);
     };
-    if compact_bytes > limit as usize || compact_bytes >= per_site.function.body.byte_len() {
+    if !compact_wins(compact_bytes, per_site.function.body.byte_len(), limit) {
         return Ok(Some(per_site));
     }
     shared.rollback(mark);
     function_with(ir, shared, remap, copies, args, Capture::Compact)
+}
+
+/// Whether a function keeps the compact form: its normal body is at most `limit` bytes and
+/// strictly smaller than the per-site form's.
+fn compact_wins(compact_bytes: usize, per_site_bytes: usize, limit: u32) -> bool {
+    compact_bytes <= limit as usize && compact_bytes < per_site_bytes
 }
 
 fn function_with(
@@ -1814,5 +1823,20 @@ impl Emitter<'_, '_> {
                 label: self.branch_depth(label, stack),
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compact_wins;
+
+    /// The compact form must fit the limit, which it may reach, and be strictly smaller: a tie
+    /// keeps the per-site form, whose captures need no branch.
+    #[test]
+    fn the_compact_form_wins_within_the_limit_and_strictly_smaller() {
+        assert!(compact_wins(499, 500, 500));
+        assert!(compact_wins(500, 501, 500));
+        assert!(!compact_wins(500, 500, 500));
+        assert!(!compact_wins(501, 600, 500));
     }
 }

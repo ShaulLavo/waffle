@@ -8,8 +8,10 @@ use common::{operators, program};
 use oracle::round_trip;
 use wafflify::interrupt::{self, InterruptOptions};
 use wafflify::{
-    INLINING_MAX_BODY_BYTES, ProcessOptions, TransformOptions, Transformed, process, transform,
+    INLINING_MAX_BODY_BYTES, ProcessOptions, TransformOptions, Transformed, fork_transform,
+    process, transform,
 };
+use wasmparser::{Parser, Payload};
 
 /// `_start` is defined function 6 in [`program`]'s input (after four imports, `$fork` and
 /// `$fork_small`) and 5 in the output, which drops the suspend import.
@@ -208,4 +210,110 @@ fn process_counts_what_instrumentation_adds() {
     assert_eq!(transformed(&input, &up_to(size)).stats.compact_functions, 1);
     assert_eq!(processed(size), 0, "{size} bytes before instrumentation");
     assert_eq!(processed(size + growth), 1);
+}
+
+/// Every body `process` sized meets its limit in the processed module, unless the transform
+/// could not fit it before instrumentation. Returns how many transform passes sizing took.
+fn limits_met(input: &[u8]) -> u32 {
+    let options = ProcessOptions::default();
+    let processed = process(input, &options).expect("process");
+    let transformed = fork_transform(input, &options).expect("transform");
+    let before = defined_body_sizes(&transformed.bytes);
+    let after = defined_body_sizes(&processed.bytes);
+    for target in &transformed.targets {
+        let (body, limit) = (target.body as usize, target.bytes as usize);
+        assert!(
+            after[body] <= limit || before[body] > limit,
+            "body {body} is {} bytes after instrumentation, over its {limit}",
+            after[body]
+        );
+    }
+    assert_eq!(processed.functions_over_target, 0);
+    processed.sizing_passes
+}
+
+/// Each defined function's encoded body size, in code section order.
+fn defined_body_sizes(wasm: &[u8]) -> Vec<usize> {
+    Parser::new(0)
+        .parse_all(wasm)
+        .filter_map(|payload| match payload {
+            Ok(Payload::CodeSectionEntry(body)) => {
+                let range = body.range();
+                Some((range.end - range.start) as usize)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// `_start` with a loop, two forks and `pad` `nop`s, in a module with `globals` mutable globals
+/// besides the ones the passes add.
+fn with_globals(globals: u32, pad: usize) -> Vec<u8> {
+    let declared = "(global (mut i32) (i32.const 0))\n".repeat(globals as usize);
+    let nops = "nop ".repeat(pad);
+    common::module(&format!(
+        r#"(module {}
+            (import "env" "log" (func $log (param i32)))
+            (memory (export "memory") 1)
+            {declared}
+            (func $fork (result i32) (call $suspend (i32.const 1024) (i32.const 65536)))
+            (func (export "_start") (local $i i32)
+              (loop $l
+                (br_if $l (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1)))
+                  (i32.const 3))))
+              (call $log (call $fork))
+              {nops}
+              (call $log (call $fork))))"#,
+        common::SUSPEND
+    ))
+}
+
+/// The transform's own globals move instrumentation's countdown global from a one-byte index to
+/// a two-byte one when the input has 121 to 127 globals, so each checkpoint in the output is
+/// wider than in the instrumented input. Bodies near the compact limit still meet it: `process`
+/// checks the instrumented output and gives a function that misses more room. Every pad is tried,
+/// so some body lands exactly on the limit, which meets it.
+#[test]
+fn compact_bodies_meet_the_limit_when_the_countdown_index_widens() {
+    let mut corrected = 0;
+    for globals in 121..=127 {
+        for pad in 380..=410 {
+            corrected += u32::from(limits_met(&with_globals(globals, pad)) > 1);
+        }
+    }
+    assert!(corrected > 0, "no fixture sat at the limit's edge");
+}
+
+/// `_start` calls `$target` `calls` times after a fork site and `pad` `nop`s. `$target` is
+/// function 128 in the input and 127 once the suspend import is gone, a one-byte index; the
+/// interrupt pass's import makes it 128 again, two bytes, so every call is a byte wider in the
+/// output than the estimate from the instrumented input says.
+fn crossing_call(calls: usize, pad: usize) -> Vec<u8> {
+    // Two imports, `$fork`, `_start` and 124 fillers put `$target` at index 128.
+    let fillers = "(func)\n".repeat(124);
+    let call_target = "(call $target)\n".repeat(calls);
+    let nops = "nop ".repeat(pad);
+    common::module(&format!(
+        r#"(module {}
+            (import "env" "log" (func $log (param i32)))
+            (memory (export "memory") 1)
+            (func $fork (result i32) (call $suspend (i32.const 1024) (i32.const 65536)))
+            (func (export "_start")
+              (call $log (call $fork))
+              {nops}
+              {call_target}
+              (call $log (call $fork)))
+            {fillers}
+            (func $target))"#,
+        common::SUSPEND
+    ))
+}
+
+#[test]
+fn compact_bodies_meet_the_limit_when_a_call_index_widens() {
+    let mut corrected = 0;
+    for pad in 300..=460 {
+        corrected += u32::from(limits_met(&crossing_call(24, pad)) > 1);
+    }
+    assert!(corrected > 0, "no fixture sat at the limit's edge");
 }

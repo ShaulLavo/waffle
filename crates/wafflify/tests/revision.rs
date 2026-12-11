@@ -10,7 +10,7 @@ use wafflify::interrupt::{InterruptOptions, Profile};
 use wafflify::{ProcessOptions, process};
 
 /// The revision and the digest its output has. Bump both together.
-const PINNED: (u32, u64) = (2, 0x20c2_36c8_3a84_eb4d);
+const PINNED: (u32, u64) = (2, 0x7231_a5ed_f526_ff55);
 
 fn modules() -> Vec<(Profile, String)> {
     let fork = format!(
@@ -29,7 +29,10 @@ fn modules() -> Vec<(Profile, String)> {
                 (else (i32.add (local.get 0) (i32.wrap_i64 (local.get 1))))))
             (func $other (result i32) (call_indirect (type $t) (i32.const 0)))
             (func $plain (result i32) (i32.const 9))
-            (func (export "_start") (drop (call $other)) (drop (call $plain))))"#,
+            (func $two (result i32) (local i32)
+              (local.set 0 (call $suspend (i32.const 1024) (i32.const 65536)))
+              (i32.add (local.get 0) (call $suspend (i32.const 1024) (i32.const 65536))))
+            (func (export "_start") (drop (call $other)) (drop (call $plain)) (drop (call $two))))"#,
         common::SUSPEND
     );
     let plain = r#"(module
@@ -78,6 +81,12 @@ fn the_revision_names_the_output() {
         };
         let processed = process(&common::module(&wat), &options).unwrap();
         assert_eq!(processed.fork.is_some(), wat.contains(common::SUSPEND));
+        if let Some(fork) = &processed.fork {
+            assert!(
+                fork.compact_functions > 0,
+                "the digest covers the compact form"
+            );
+        }
         assert_eq!(
             processed.interrupt.waits,
             u32::from(profile == Profile::Supervised)
