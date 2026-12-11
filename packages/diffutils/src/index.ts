@@ -1,4 +1,4 @@
-import { defineProgramPackage, type ProgramCatalog } from "@waffle-os/runtime/programs";
+import { defineProgramPackage, type ProgramCatalog } from "@waffle-os/runtime/programs"
 
 export const diffutils: ProgramCatalog = defineProgramPackage({
   name: "diffutils",
@@ -14,4 +14,4 @@ export const diffutils: ProgramCatalog = defineProgramPackage({
       wasm: new URL("../dist/cmp.wasm", import.meta.url),
     },
   ],
-});
+})

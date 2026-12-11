@@ -1,5 +1,5 @@
-import { prepareLinkPlan } from "../../link/index.js";
-import { pieCore } from "./memory-group-pie.js";
+import { prepareLinkPlan } from "../../link/index.js"
+import { pieCore } from "./memory-group-pie.js"
 
 export async function groupLinkProgram() {
   const plan = await prepareLinkPlan({
@@ -13,6 +13,6 @@ export async function groupLinkProgram() {
     },
     libraries: [],
     reserve: "reserve",
-  });
-  return { module: plan.entryModule, linkPlan: plan.shared };
+  })
+  return { module: plan.entryModule, linkPlan: plan.shared }
 }

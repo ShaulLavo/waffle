@@ -1,20 +1,20 @@
-import type { MemberLease } from "../../group/state.js";
-import { directoryProcesses } from "../../proc/directory.js";
-import type { SpawnFinalizer } from "../../proc/supervisor/spawn-finalizer.js";
-import { ProcessErrno, ProcessError } from "../../proc/types.js";
-import { attemptEach } from "../../proc/worker-broker.js";
-import { workerProcessDirectoryId, type WorkerProcessTransport } from "../../proc/worker-client.js";
-import type { VfsIdentity as FilesystemIdentity } from "../../vfs/runtime-bridge.js";
-import type { ProcessController, ProcessFilesystem, RuntimeLaunch } from "./contracts.js";
-import { filesystemIdentity } from "./descriptor-transport.js";
+import type { MemberLease } from "../../group/state.js"
+import { directoryProcesses } from "../../proc/directory.js"
+import type { SpawnFinalizer } from "../../proc/supervisor/spawn-finalizer.js"
+import { ProcessErrno, ProcessError } from "../../proc/types.js"
+import { attemptEach } from "../../proc/worker-broker.js"
+import { workerProcessDirectoryId, type WorkerProcessTransport } from "../../proc/worker-client.js"
+import type { VfsIdentity as FilesystemIdentity } from "../../vfs/runtime-bridge.js"
+import type { ProcessController, ProcessFilesystem, RuntimeLaunch } from "./contracts.js"
+import { filesystemIdentity } from "./descriptor-transport.js"
 import {
   nativeStopHandle,
   type NativeObservationOwner,
   type NativeStopHandle,
-} from "./native-consumers.js";
+} from "./native-consumers.js"
 
 export function processLifetimeKey(transport: WorkerProcessTransport): string {
-  return `${workerProcessDirectoryId(transport)}:${transport.slot}:${transport.pid}`;
+  return `${workerProcessDirectoryId(transport)}:${transport.slot}:${transport.pid}`
 }
 
 export function findRuntimeProcessLifetime(
@@ -22,35 +22,35 @@ export function findRuntimeProcessLifetime(
   pid: number,
 ): string | undefined {
   for (const root of roots) {
-    const state = Array.from(directoryProcesses(root.directory)).find((entry) => entry.pid === pid);
-    if (state) return `${workerProcessDirectoryId(root)}:${state.slot}:${pid}`;
+    const state = Array.from(directoryProcesses(root.directory)).find((entry) => entry.pid === pid)
+    if (state) return `${workerProcessDirectoryId(root)}:${state.slot}:${pid}`
   }
-  return undefined;
+  return undefined
 }
 
 export function getOrCreateLaunchState(
   states: WeakMap<object, RuntimeLaunch>,
   context: object,
 ): RuntimeLaunch {
-  let launch = states.get(context);
+  let launch = states.get(context)
   if (!launch) {
-    launch = { active: false };
-    states.set(context, launch);
+    launch = { active: false }
+    states.set(context, launch)
   }
-  return launch;
+  return launch
 }
 
 export function createControllerRevocation(
   filesystem: ProcessFilesystem,
   controller: ProcessController,
 ): () => void {
-  let revoked = false;
+  let revoked = false
   return () => {
-    if (revoked) return;
-    revoked = true;
-    if (controller.filesystem) filesystem.revoke(controller.filesystem);
-    controller.revoke?.();
-  };
+    if (revoked) return
+    revoked = true
+    if (controller.filesystem) filesystem.revoke(controller.filesystem)
+    controller.revoke?.()
+  }
 }
 
 export function retireDisposedControllersMap(
@@ -61,11 +61,11 @@ export function retireDisposedControllersMap(
   errors: unknown[],
 ): void {
   for (const [pid, controller] of controllers) {
-    if (failed.has(controller) || retainedRoots.has(pid) || skip(pid)) continue;
+    if (failed.has(controller) || retainedRoots.has(pid) || skip(pid)) continue
     try {
-      controller.retired?.();
+      controller.retired?.()
     } catch (error) {
-      errors.push(error);
+      errors.push(error)
     }
   }
 }
@@ -77,11 +77,11 @@ export function revokeRootProcess(
   onMatch: (rootPid: number) => void,
 ): void {
   for (const [rootPid, transport] of entries) {
-    if (directoryId !== undefined && workerProcessDirectoryId(transport) !== directoryId) continue;
+    if (directoryId !== undefined && workerProcessDirectoryId(transport) !== directoryId) continue
     for (const state of directoryProcesses(transport.directory)) {
       if (state.pid === pid) {
-        onMatch(rootPid);
-        return;
+        onMatch(rootPid)
+        return
       }
     }
   }
@@ -92,7 +92,7 @@ export function collectPendingFences(
   controllerPids: Iterable<number>,
   statePids: Iterable<number>,
 ): Set<number> {
-  return new Set(Array.from(tablePids).concat(Array.from(controllerPids), Array.from(statePids)));
+  return new Set(Array.from(tablePids).concat(Array.from(controllerPids), Array.from(statePids)))
 }
 
 async function stopObservationOwners(
@@ -100,8 +100,8 @@ async function stopObservationOwners(
   errors: unknown[],
 ): Promise<void> {
   for (const owner of Array.from(owners)) {
-    const failures = await owner.stopAll();
-    for (const failure of failures) if (!errors.includes(failure)) errors.push(failure);
+    const failures = await owner.stopAll()
+    for (const failure of failures) if (!errors.includes(failure)) errors.push(failure)
   }
 }
 
@@ -109,10 +109,10 @@ async function settleNoWorkerFinalizers(
   tracked: Set<SpawnFinalizer>,
   errors: unknown[],
 ): Promise<void> {
-  const finalizers = Array.from(tracked);
-  tracked.clear();
+  const finalizers = Array.from(tracked)
+  tracked.clear()
   for (const result of await Promise.allSettled(finalizers.map((finalizer) => finalizer.done))) {
-    if (result.status === "rejected" && !errors.includes(result.reason)) errors.push(result.reason);
+    if (result.status === "rejected" && !errors.includes(result.reason)) errors.push(result.reason)
   }
 }
 
@@ -120,100 +120,100 @@ export function clearBrokerRootMaps(
   pid: number,
   controller: ProcessController | undefined,
   maps: {
-    readonly controllers: Map<number, ProcessController>;
-    readonly capturedControllerStops: ReadonlyMap<number, () => void | Promise<void>>;
-    readonly retainedRootStops: Map<number, ProcessController>;
-    readonly capturedControllerRevocations: Map<number, () => void>;
-    readonly quiescedControllers: Set<number>;
-    readonly revokedControllers: Set<number>;
-    readonly fences: Map<number, Promise<void>>;
+    readonly controllers: Map<number, ProcessController>
+    readonly capturedControllerStops: ReadonlyMap<number, () => void | Promise<void>>
+    readonly retainedRootStops: Map<number, ProcessController>
+    readonly capturedControllerRevocations: Map<number, () => void>
+    readonly quiescedControllers: Set<number>
+    readonly revokedControllers: Set<number>
+    readonly fences: Map<number, Promise<void>>
   },
 ): void {
   if (controller && maps.capturedControllerStops.has(pid))
-    maps.retainedRootStops.set(pid, controller);
-  maps.controllers.delete(pid);
-  maps.capturedControllerRevocations.delete(pid);
-  maps.quiescedControllers.delete(pid);
-  maps.revokedControllers.delete(pid);
-  maps.fences.delete(pid);
+    maps.retainedRootStops.set(pid, controller)
+  maps.controllers.delete(pid)
+  maps.capturedControllerRevocations.delete(pid)
+  maps.quiescedControllers.delete(pid)
+  maps.revokedControllers.delete(pid)
+  maps.fences.delete(pid)
 }
 
 export function deletePidFromMaps(
   pid: number,
   maps: readonly { delete(key: number): unknown }[],
 ): void {
-  for (const map of maps) map.delete(pid);
+  for (const map of maps) map.delete(pid)
 }
 
 export function stopManagedController(options: {
-  readonly pid: number;
-  readonly controller: ProcessController;
-  readonly nativeStop: NativeStopHandle | undefined;
-  readonly capturedStop: (() => void | Promise<void>) | undefined;
-  readonly quiesce: () => void | Promise<void>;
-  readonly settleRoot: (group: MemberLease) => void;
-  readonly deleteStopping: () => void;
-  readonly retireChild: () => void;
+  readonly pid: number
+  readonly controller: ProcessController
+  readonly nativeStop: NativeStopHandle | undefined
+  readonly capturedStop: (() => void | Promise<void>) | undefined
+  readonly quiesce: () => void | Promise<void>
+  readonly settleRoot: (group: MemberLease) => void
+  readonly deleteStopping: () => void
+  readonly retireChild: () => void
 }): Promise<void> {
-  const stop = options.nativeStop?.terminate ?? options.capturedStop;
-  const group = options.nativeStop?.membership();
+  const stop = options.nativeStop?.terminate ?? options.capturedStop
+  const group = options.nativeStop?.membership()
   return Promise.resolve(options.quiesce())
     .then(() => stop?.())
     .then(() => {
-      if (group) options.settleRoot(group);
-      options.deleteStopping();
-      options.retireChild();
-    });
+      if (group) options.settleRoot(group)
+      options.deleteStopping()
+      options.retireChild()
+    })
 }
 
 export function buildProcessFence(options: {
-  readonly revokeController: () => void;
-  readonly threadFence: (pending: Promise<void>[]) => void | Promise<void> | undefined;
-  readonly adapterQuiesce: () => void | Promise<void> | undefined;
-  readonly controllerFilesystemFence: () => void | Promise<void> | undefined;
-  readonly imageFilesystemFence: () => void | Promise<void> | undefined;
-  readonly joinCommandExec: () => void | Promise<void> | undefined;
+  readonly revokeController: () => void
+  readonly threadFence: (pending: Promise<void>[]) => void | Promise<void> | undefined
+  readonly adapterQuiesce: () => void | Promise<void> | undefined
+  readonly controllerFilesystemFence: () => void | Promise<void> | undefined
+  readonly imageFilesystemFence: () => void | Promise<void> | undefined
+  readonly joinCommandExec: () => void | Promise<void> | undefined
 }): void | Promise<void> {
-  const pending: Promise<void>[] = [];
-  options.revokeController();
-  const threadFence = options.threadFence(pending);
-  if (threadFence) return threadFence;
-  const adapter = options.adapterQuiesce();
-  if (adapter) pending.push(adapter);
-  const controllerFs = options.controllerFilesystemFence();
-  if (controllerFs) pending.push(controllerFs);
-  const imageFs = options.imageFilesystemFence();
-  if (imageFs) pending.push(imageFs);
-  const join = options.joinCommandExec;
+  const pending: Promise<void>[] = []
+  options.revokeController()
+  const threadFence = options.threadFence(pending)
+  if (threadFence) return threadFence
+  const adapter = options.adapterQuiesce()
+  if (adapter) pending.push(adapter)
+  const controllerFs = options.controllerFilesystemFence()
+  if (controllerFs) pending.push(controllerFs)
+  const imageFs = options.imageFilesystemFence()
+  if (imageFs) pending.push(imageFs)
+  const join = options.joinCommandExec
   if (pending.length) {
-    return Promise.all(pending).then(() => join());
+    return Promise.all(pending).then(() => join())
   }
-  return join();
+  return join()
 }
 
 export function takeControllerBindings(
   pid: number,
   maps: {
-    readonly controllers: ReadonlyMap<number, ProcessController>;
-    readonly quiescedControllers: Set<number>;
-    readonly revokedControllers: Set<number>;
-    readonly capturedControllerRevocations: Map<number, () => void>;
-    readonly capturedControllerStops: ReadonlyMap<number, () => void | Promise<void>>;
-    readonly controllerNativeStops: ReadonlyMap<number, NativeStopHandle>;
+    readonly controllers: ReadonlyMap<number, ProcessController>
+    readonly quiescedControllers: Set<number>
+    readonly revokedControllers: Set<number>
+    readonly capturedControllerRevocations: Map<number, () => void>
+    readonly capturedControllerStops: ReadonlyMap<number, () => void | Promise<void>>
+    readonly controllerNativeStops: ReadonlyMap<number, NativeStopHandle>
     readonly controllerNativeReturns: ReadonlyMap<
       number,
       import("./native-consumers.js").NativeReturnFollowers
-    >;
-    readonly fences: ReadonlyMap<number, Promise<void>>;
-    readonly controllerStops: Map<number, { pending: Promise<void>; controllerStop: boolean }>;
+    >
+    readonly fences: ReadonlyMap<number, Promise<void>>
+    readonly controllerStops: Map<number, { pending: Promise<void>; controllerStop: boolean }>
   },
 ) {
-  const controller = maps.controllers.get(pid);
-  const controllerQuiet = maps.quiescedControllers.has(pid);
-  maps.quiescedControllers.delete(pid);
-  maps.revokedControllers.delete(pid);
-  const revokeController = maps.capturedControllerRevocations.get(pid);
-  maps.capturedControllerRevocations.delete(pid);
+  const controller = maps.controllers.get(pid)
+  const controllerQuiet = maps.quiescedControllers.has(pid)
+  maps.quiescedControllers.delete(pid)
+  maps.revokedControllers.delete(pid)
+  const revokeController = maps.capturedControllerRevocations.get(pid)
+  maps.capturedControllerRevocations.delete(pid)
   const bindings = {
     controller,
     controllerQuiet,
@@ -223,20 +223,20 @@ export function takeControllerBindings(
     controllerNativeReturn: maps.controllerNativeReturns.get(pid),
     fence: maps.fences.get(pid),
     controllerStopping: maps.controllerStops.get(pid),
-  };
-  maps.controllerStops.delete(pid);
-  return bindings;
+  }
+  maps.controllerStops.delete(pid)
+  return bindings
 }
 
 export function collectDisposalStopTasks(options: {
-  readonly imageStops: readonly Promise<void>[];
-  readonly controllers: ReadonlyMap<number, ProcessController>;
-  readonly retainedRootStops: ReadonlyMap<number, ProcessController>;
-  readonly controllerStops: ReadonlyMap<number, { readonly pending: Promise<void> }>;
-  readonly pendingLaunches: ReadonlyMap<number, { readonly settled: Promise<void> }>;
-  readonly imageLaunches: readonly { readonly pending?: { readonly settled: Promise<void> } }[];
-  readonly physicalHandles: Promise<void> | undefined;
-  readonly stopController: (pid: number, controller: ProcessController) => Promise<void>;
+  readonly imageStops: readonly Promise<void>[]
+  readonly controllers: ReadonlyMap<number, ProcessController>
+  readonly retainedRootStops: ReadonlyMap<number, ProcessController>
+  readonly controllerStops: ReadonlyMap<number, { readonly pending: Promise<void> }>
+  readonly pendingLaunches: ReadonlyMap<number, { readonly settled: Promise<void> }>
+  readonly imageLaunches: readonly { readonly pending?: { readonly settled: Promise<void> } }[]
+  readonly physicalHandles: Promise<void> | undefined
+  readonly stopController: (pid: number, controller: ProcessController) => Promise<void>
 }): Promise<void>[] {
   const stops = options.imageStops.concat(
     Array.from(options.controllers, ([pid, controller]) => options.stopController(pid, controller)),
@@ -247,9 +247,9 @@ export function collectDisposalStopTasks(options: {
     Array.from(options.pendingLaunches.values(), (launch) => launch.settled).concat(
       options.imageLaunches.map((launch) => launch.pending?.settled ?? Promise.resolve()),
     ),
-  );
-  if (options.physicalHandles) stops.push(options.physicalHandles);
-  return stops;
+  )
+  if (options.physicalHandles) stops.push(options.physicalHandles)
+  return stops
 }
 
 export function runSuspendFences(
@@ -260,10 +260,10 @@ export function runSuspendFences(
 ): void {
   for (const pid of pids) {
     try {
-      const pending = quiesce(pid);
-      if (pending) void pending.catch(report);
+      const pending = quiesce(pid)
+      if (pending) void pending.catch(report)
     } catch (error) {
-      fences.set(pid, Promise.reject(error));
+      fences.set(pid, Promise.reject(error))
     }
   }
 }
@@ -275,76 +275,76 @@ export function revokeAllControllers(
 ): void {
   for (const pid of pids) {
     try {
-      revoke(pid);
+      revoke(pid)
     } catch (error) {
-      report(error);
+      report(error)
     }
   }
 }
 
 export function wrapExternalLaunchHandle(options: {
-  readonly pid: number;
-  readonly ownedHandle: NativeStopHandle;
-  readonly controllerStop: () => NativeStopHandle | undefined;
-  readonly onComplete: () => void;
-  readonly onSettled: () => void;
-  readonly trackStopping: (stopping: Promise<void>) => void;
-  readonly deleteStopping: () => void;
+  readonly pid: number
+  readonly ownedHandle: NativeStopHandle
+  readonly controllerStop: () => NativeStopHandle | undefined
+  readonly onComplete: () => void
+  readonly onSettled: () => void
+  readonly trackStopping: (stopping: Promise<void>) => void
+  readonly deleteStopping: () => void
 }): import("../../proc/types.js").ProcessHandle {
   return {
     terminate: () => {
-      let pending: void | Promise<void>;
+      let pending: void | Promise<void>
       try {
-        const stopped = options.ownedHandle.terminate();
-        const stopController = options.controllerStop();
-        const stopCapturedController = () => stopController?.terminate();
-        pending = stopped ? stopped.then(stopCapturedController) : stopCapturedController();
+        const stopped = options.ownedHandle.terminate()
+        const stopController = options.controllerStop()
+        const stopCapturedController = () => stopController?.terminate()
+        pending = stopped ? stopped.then(stopCapturedController) : stopCapturedController()
       } catch (error) {
-        options.onSettled();
-        throw error;
+        options.onSettled()
+        throw error
       }
       if (pending) {
         const stopping = pending
           .then(() => {
-            options.deleteStopping();
-            options.onComplete();
+            options.deleteStopping()
+            options.onComplete()
           })
-          .finally(options.onSettled);
-        options.trackStopping(stopping);
-        return stopping;
+          .finally(options.onSettled)
+        options.trackStopping(stopping)
+        return stopping
       }
-      options.onComplete();
-      options.onSettled();
+      options.onComplete()
+      options.onSettled()
     },
-  };
+  }
 }
 
 export function retireBrokerChildController(
   pid: number,
   child: { readonly controller?: ProcessController } | undefined,
   maps: {
-    readonly controllers: Map<number, ProcessController>;
-    readonly capturedControllerRevocations: Map<number, () => void>;
-    readonly quiescedControllers: Set<number>;
-    readonly revokedControllers: Set<number>;
-    readonly fences: Map<number, Promise<void>>;
+    readonly controllers: Map<number, ProcessController>
+    readonly capturedControllerRevocations: Map<number, () => void>
+    readonly quiescedControllers: Set<number>
+    readonly revokedControllers: Set<number>
+    readonly fences: Map<number, Promise<void>>
   },
   releaseAcquired: () => void,
   report: (error: unknown) => void,
 ): void {
-  const controller = child?.controller ?? maps.controllers.get(pid);
+  const controller = child?.controller ?? maps.controllers.get(pid)
   if (!child) {
-    maps.controllers.delete(pid);
-    maps.capturedControllerRevocations.delete(pid);
-    maps.fences.delete(pid);
+    maps.controllers.delete(pid)
+    maps.capturedControllerRevocations.delete(pid)
+    maps.fences.delete(pid)
   }
-  maps.quiescedControllers.delete(pid);
-  maps.revokedControllers.delete(pid);
-  releaseAcquired();
+  maps.quiescedControllers.delete(pid)
+  maps.revokedControllers.delete(pid)
+  releaseAcquired()
   try {
-    controller?.retired?.();
+    controller?.retired?.()
   } catch (error) {
-    report(error);
+    report(error)
   }
 }
 
@@ -353,117 +353,117 @@ export function captureBrokerConsumerStop(
   stop: () => void | Promise<void>,
   onReturned?: () => void,
 ): NativeStopHandle {
-  if (!owner) throw new ProcessError(ProcessErrno.SRCH, "Root is not admitted");
-  const returned = owner.acquire();
+  if (!owner) throw new ProcessError(ProcessErrno.SRCH, "Root is not admitted")
+  const returned = owner.acquire()
   const handle = nativeStopHandle(
     { terminate: stop },
     () => {
-      owner.removeStop(handle);
-      onReturned?.();
-      returned();
+      owner.removeStop(handle)
+      onReturned?.()
+      returned()
     },
     () => owner.close(),
     (error) => owner.fail(error),
-  );
-  owner.addStop(handle);
-  return handle;
+  )
+  owner.addStop(handle)
+  return handle
 }
 
 export function clearDisposedBrokerState(
   maps: readonly { clear(): void }[],
   cleanup: {
-    readonly disposeForkPrecommit: () => void;
-    readonly closeWatches: () => void;
-    readonly observationOwners: Iterable<NativeObservationOwner>;
-    readonly stopTracking: () => void;
+    readonly disposeForkPrecommit: () => void
+    readonly closeWatches: () => void
+    readonly observationOwners: Iterable<NativeObservationOwner>
+    readonly stopTracking: () => void
   },
 ): void {
-  clearDisposedMaps(maps);
-  cleanup.disposeForkPrecommit();
-  cleanup.closeWatches();
-  closeDisposedObservationOwners(cleanup.observationOwners);
-  cleanup.stopTracking();
+  clearDisposedMaps(maps)
+  cleanup.disposeForkPrecommit()
+  cleanup.closeWatches()
+  closeDisposedObservationOwners(cleanup.observationOwners)
+  cleanup.stopTracking()
 }
 
 export async function finalizeStoppedBrokerProcess(
   pid: number,
   stopped: Promise<void> | undefined,
   hooks: {
-    readonly nativeLaunchReturns: Map<number, () => void>;
-    readonly observationOwners: ReadonlyMap<number, NativeObservationOwner>;
-    readonly collect: () => void;
-    readonly revoke: () => void;
-    readonly forgetStop: () => void;
-    readonly releaseAcquired: () => void;
+    readonly nativeLaunchReturns: Map<number, () => void>
+    readonly observationOwners: ReadonlyMap<number, NativeObservationOwner>
+    readonly collect: () => void
+    readonly revoke: () => void
+    readonly forgetStop: () => void
+    readonly releaseAcquired: () => void
   },
 ): Promise<void> {
-  if (!stopped) return;
-  await stopped;
-  const returned = hooks.nativeLaunchReturns.get(pid);
-  hooks.nativeLaunchReturns.delete(pid);
-  returned?.();
-  hooks.observationOwners.get(pid)?.close();
-  hooks.collect();
-  hooks.revoke();
-  hooks.forgetStop();
-  hooks.releaseAcquired();
+  if (!stopped) return
+  await stopped
+  const returned = hooks.nativeLaunchReturns.get(pid)
+  hooks.nativeLaunchReturns.delete(pid)
+  returned?.()
+  hooks.observationOwners.get(pid)?.close()
+  hooks.collect()
+  hooks.revoke()
+  hooks.forgetStop()
+  hooks.releaseAcquired()
 }
 
 export async function completeBrokerRootExit(
   pid: number,
   code: number,
   hooks: {
-    readonly revoke: () => void;
-    readonly activation: Promise<import("../../proc/supervisor.js").ProcessSupervisor> | undefined;
-    readonly supervisor: () => import("../../proc/supervisor.js").ProcessSupervisor | undefined;
+    readonly revoke: () => void
+    readonly activation: Promise<import("../../proc/supervisor.js").ProcessSupervisor> | undefined
+    readonly supervisor: () => import("../../proc/supervisor.js").ProcessSupervisor | undefined
     readonly reserved: () =>
       | { readonly outcome: import("../../proc/outcome.js").OutcomeWord }
-      | undefined;
-    readonly claim: (outcome: import("../../proc/outcome.js").OutcomeWord, code: number) => void;
-    readonly quiesce: () => void | Promise<void>;
-    readonly confirm: () => void;
-    readonly complete: () => void;
-    readonly closeObservation: () => void;
-    readonly retireRoots: () => void;
-    readonly report: (error: unknown) => void;
+      | undefined
+    readonly claim: (outcome: import("../../proc/outcome.js").OutcomeWord, code: number) => void
+    readonly quiesce: () => void | Promise<void>
+    readonly confirm: () => void
+    readonly complete: () => void
+    readonly closeObservation: () => void
+    readonly retireRoots: () => void
+    readonly report: (error: unknown) => void
   },
 ): Promise<void> {
-  hooks.revoke();
+  hooks.revoke()
   if (!hooks.activation) {
-    const root = hooks.reserved();
-    if (root) hooks.claim(root.outcome, code);
-    await hooks.quiesce();
-    hooks.confirm();
-    if (root) hooks.complete();
-    hooks.closeObservation();
-    hooks.retireRoots();
-    return;
+    const root = hooks.reserved()
+    if (root) hooks.claim(root.outcome, code)
+    await hooks.quiesce()
+    hooks.confirm()
+    if (root) hooks.complete()
+    hooks.closeObservation()
+    hooks.retireRoots()
+    return
   }
-  let supervisor: import("../../proc/supervisor.js").ProcessSupervisor | undefined;
+  let supervisor: import("../../proc/supervisor.js").ProcessSupervisor | undefined
   try {
-    supervisor = await hooks.activation;
+    supervisor = await hooks.activation
   } catch (error) {
-    hooks.report(error);
-    supervisor = hooks.supervisor();
+    hooks.report(error)
+    supervisor = hooks.supervisor()
   }
   if (supervisor?.get(pid)) {
-    supervisor.exit(pid, code);
-    await supervisor.waitForExit(0, pid);
-  } else await hooks.quiesce();
-  hooks.confirm();
-  if (hooks.reserved()) hooks.complete();
-  hooks.closeObservation();
-  hooks.retireRoots();
+    supervisor.exit(pid, code)
+    await supervisor.waitForExit(0, pid)
+  } else await hooks.quiesce()
+  hooks.confirm()
+  if (hooks.reserved()) hooks.complete()
+  hooks.closeObservation()
+  hooks.retireRoots()
 }
 
 function clearDisposedMaps(maps: readonly { clear(): void }[]): void {
-  for (const map of maps) map.clear();
+  for (const map of maps) map.clear()
 }
 
 function closeDisposedObservationOwners(owners: Iterable<NativeObservationOwner>): void {
   for (const owner of owners) {
-    if (owner.deferred) owner.abandon();
-    else owner.close();
+    if (owner.deferred) owner.abandon()
+    else owner.close()
   }
 }
 
@@ -472,7 +472,7 @@ async function collectSettledStopErrors(
   errors: unknown[],
 ): Promise<void> {
   for (const result of await Promise.allSettled(stops)) {
-    if (result.status === "rejected") errors.push(result.reason);
+    if (result.status === "rejected") errors.push(result.reason)
   }
 }
 
@@ -483,9 +483,9 @@ async function finalizeDisposedStops(
 ): Promise<void> {
   for (const pid of Array.from(pids)) {
     try {
-      await finalize(pid);
+      await finalize(pid)
     } catch (error) {
-      if (!errors.includes(error)) errors.push(error);
+      if (!errors.includes(error)) errors.push(error)
     }
   }
 }
@@ -497,139 +497,139 @@ export async function quiesceUnstartedTransport(
   quiesceProcess: (pid: number) => void | Promise<void>,
   collectProcess: (pid: number, directoryId: string) => void,
 ): Promise<void> {
-  let filesystem: FilesystemIdentity | undefined;
+  let filesystem: FilesystemIdentity | undefined
   try {
-    filesystem = filesystemIdentity(transport);
+    filesystem = filesystemIdentity(transport)
   } catch (error) {
     // Invalid metadata proves nothing about an acquired consumer, but foreign PID
     // aliases never inherit a local lifetime's physical cleanup obligations.
-    if (acquired) throw error;
+    if (acquired) throw error
   }
-  const pending: Promise<void>[] = [];
+  const pending: Promise<void>[] = []
   if (filesystem) {
-    filesystemOwner.revoke(filesystem);
-    pending.push(filesystemOwner.quiesce(filesystem));
+    filesystemOwner.revoke(filesystem)
+    pending.push(filesystemOwner.quiesce(filesystem))
   }
-  if (acquired) pending.push(Promise.resolve(quiesceProcess(transport.pid)));
-  await Promise.all(pending);
-  collectProcess(transport.pid, workerProcessDirectoryId(transport));
+  if (acquired) pending.push(Promise.resolve(quiesceProcess(transport.pid)))
+  await Promise.all(pending)
+  collectProcess(transport.pid, workerProcessDirectoryId(transport))
 }
 
 export function stopDisposalControllerRecord(options: {
-  readonly controller: ProcessController;
-  readonly failed: Set<ProcessController>;
-  readonly stopping?: { readonly pending: Promise<void>; readonly controllerStop: boolean };
-  readonly nativeStop?: NativeStopHandle;
-  readonly capturedStop?: () => void | Promise<void>;
-  readonly ownsConsumer: boolean;
-  readonly settleRoot: (group: MemberLease) => void;
-  readonly rootStopped: () => void;
-  readonly allocationFailed: (error: unknown) => void;
+  readonly controller: ProcessController
+  readonly failed: Set<ProcessController>
+  readonly stopping?: { readonly pending: Promise<void>; readonly controllerStop: boolean }
+  readonly nativeStop?: NativeStopHandle
+  readonly capturedStop?: () => void | Promise<void>
+  readonly ownsConsumer: boolean
+  readonly settleRoot: (group: MemberLease) => void
+  readonly rootStopped: () => void
+  readonly allocationFailed: (error: unknown) => void
 }): Promise<void> {
-  const { controller, failed, stopping, nativeStop, capturedStop, ownsConsumer } = options;
+  const { controller, failed, stopping, nativeStop, capturedStop, ownsConsumer } = options
   const pending = stopping?.controllerStop
     ? stopping.pending
-    : Promise.resolve().then(() => capturedStop?.());
-  const group = ownsConsumer ? nativeStop?.membership() : undefined;
+    : Promise.resolve().then(() => capturedStop?.())
+  const group = ownsConsumer ? nativeStop?.membership() : undefined
   return pending
     .then(() => {
-      if (group) options.settleRoot(group);
-      if (ownsConsumer) options.rootStopped();
+      if (group) options.settleRoot(group)
+      if (ownsConsumer) options.rootStopped()
     })
     .catch((error) => {
-      group?.failed();
-      if (ownsConsumer) options.allocationFailed(error);
-      failed.add(controller);
-      throw error;
-    });
+      group?.failed()
+      if (ownsConsumer) options.allocationFailed(error)
+      failed.add(controller)
+      throw error
+    })
 }
 
 export interface BrokerDisposalContext {
-  readonly suspend: () => void;
-  readonly activation?: Promise<unknown>;
-  readonly disposeSupervisor: () => void;
-  readonly drains: () => Iterable<Promise<void>>;
-  readonly fenceAndSweep: () => Promise<void>;
-  readonly fenceReceipts: () => Promise<void>;
-  readonly quiesce: () => Promise<void>;
-  readonly pendingLaunches: ReadonlyMap<number, { readonly acquired: Promise<unknown> }>;
+  readonly suspend: () => void
+  readonly activation?: Promise<unknown>
+  readonly disposeSupervisor: () => void
+  readonly drains: () => Iterable<Promise<void>>
+  readonly fenceAndSweep: () => Promise<void>
+  readonly fenceReceipts: () => Promise<void>
+  readonly quiesce: () => Promise<void>
+  readonly pendingLaunches: ReadonlyMap<number, { readonly acquired: Promise<unknown> }>
   readonly imageLaunches: () => readonly {
-    readonly pending?: { readonly acquired: Promise<unknown> };
-  }[];
-  readonly retireFencedProcesses: () => Promise<void> | undefined;
+    readonly pending?: { readonly acquired: Promise<unknown> }
+  }[]
+  readonly retireFencedProcesses: () => Promise<void> | undefined
   readonly collectStops: (
     physicalHandles: Promise<void> | undefined,
     failed: Set<ProcessController>,
-  ) => Promise<void>[];
-  readonly disposePipes: () => void;
-  readonly imageStops: () => Iterable<number>;
-  readonly finalizeProcess: (pid: number) => Promise<void>;
-  readonly observationOwners: () => Iterable<NativeObservationOwner>;
+  ) => Promise<void>[]
+  readonly disposePipes: () => void
+  readonly imageStops: () => Iterable<number>
+  readonly finalizeProcess: (pid: number) => Promise<void>
+  readonly observationOwners: () => Iterable<NativeObservationOwner>
   readonly retireDisposedControllers: (
     failed: ReadonlySet<ProcessController>,
     errors: unknown[],
-  ) => void;
-  readonly unsettledGroupMembers: () => number;
+  ) => void
+  readonly unsettledGroupMembers: () => number
   readonly retirementGate: {
-    readonly resolve: () => void;
-    readonly reject: (reason?: unknown) => void;
-  };
-  readonly noWorkerFinalizers: Set<SpawnFinalizer>;
-  readonly retryGroupSeals: () => void;
-  readonly clearState: () => void;
-  readonly report: (error: unknown) => void;
+    readonly resolve: () => void
+    readonly reject: (reason?: unknown) => void
+  }
+  readonly noWorkerFinalizers: Set<SpawnFinalizer>
+  readonly retryGroupSeals: () => void
+  readonly clearState: () => void
+  readonly report: (error: unknown) => void
 }
 
 export async function disposeBrokerProcesses(ctx: BrokerDisposalContext): Promise<void> {
-  const errors = attemptEach([() => ctx.suspend()]);
+  const errors = attemptEach([() => ctx.suspend()])
   if (ctx.activation) {
     try {
-      await ctx.activation;
+      await ctx.activation
     } catch (error) {
-      ctx.report(error);
+      ctx.report(error)
     }
-    ctx.disposeSupervisor();
+    ctx.disposeSupervisor()
   }
-  await Promise.allSettled(ctx.drains());
-  await ctx.fenceAndSweep();
+  await Promise.allSettled(ctx.drains())
+  await ctx.fenceAndSweep()
   try {
-    await ctx.fenceReceipts();
+    await ctx.fenceReceipts()
   } catch (error) {
-    errors.push(error);
+    errors.push(error)
   }
-  await ctx.quiesce();
+  await ctx.quiesce()
   // A controller stop may release a physical handle, but cannot consume authority
   // before a pending launcher acquires it. Then settle both stops before retirement.
   await Promise.all(
     Array.from(ctx.pendingLaunches.values(), (launch) => launch.acquired).concat(
       ctx.imageLaunches().map((launch) => launch.pending?.acquired ?? Promise.resolve()),
     ),
-  );
-  const physicalHandles = ctx.retireFencedProcesses();
+  )
+  const physicalHandles = ctx.retireFencedProcesses()
   // Suspension freezes every owned pipe cursor; the filesystem fence above is still
   // mandatory. Attempt and settle every physical stop even if another consumer fails.
-  const failedControllers = new Set<ProcessController>();
-  const stops = ctx.collectStops(physicalHandles, failedControllers);
-  await collectSettledStopErrors(stops, errors);
+  const failedControllers = new Set<ProcessController>()
+  const stops = ctx.collectStops(physicalHandles, failedControllers)
+  await collectSettledStopErrors(stops, errors)
   try {
-    ctx.disposePipes();
+    ctx.disposePipes()
   } catch (error) {
-    errors.push(error);
+    errors.push(error)
   }
-  await finalizeDisposedStops(ctx.imageStops(), ctx.finalizeProcess, errors);
-  await stopObservationOwners(ctx.observationOwners(), errors);
-  ctx.retireDisposedControllers(failedControllers, errors);
-  const unsettled = ctx.unsettledGroupMembers();
+  await finalizeDisposedStops(ctx.imageStops(), ctx.finalizeProcess, errors)
+  await stopObservationOwners(ctx.observationOwners(), errors)
+  ctx.retireDisposedControllers(failedControllers, errors)
+  const unsettled = ctx.unsettledGroupMembers()
   if (unsettled)
-    errors.push(new Error(`${unsettled} memory group members have no proven physical stop`));
+    errors.push(new Error(`${unsettled} memory group members have no proven physical stop`))
   if (errors.length) {
-    const failure = new AggregateError(errors, "Process broker cleanup failed");
-    ctx.retirementGate.reject(failure);
-    throw failure;
+    const failure = new AggregateError(errors, "Process broker cleanup failed")
+    ctx.retirementGate.reject(failure)
+    throw failure
   }
-  ctx.retirementGate.resolve();
-  await settleNoWorkerFinalizers(ctx.noWorkerFinalizers, errors);
-  ctx.retryGroupSeals();
-  if (errors.length) throw new AggregateError(errors, "Process broker cleanup failed");
-  ctx.clearState();
+  ctx.retirementGate.resolve()
+  await settleNoWorkerFinalizers(ctx.noWorkerFinalizers, errors)
+  ctx.retryGroupSeals()
+  if (errors.length) throw new AggregateError(errors, "Process broker cleanup failed")
+  ctx.clearState()
 }

@@ -7,7 +7,16 @@
     "**/.wrangler/**",
     {
       "paths": ["**/bun.lock", "packages/waffle/CHANGELOG.md", "packages/waffle/README.md"],
-      "tools": ["oxfmt"],
+      "tools": ["oxfmt"]
+    },
+    // Frozen family fixtures: tools/family-acceptance.test.ts pins their exact bytes.
+    {
+      "paths": [
+        "packages/findutils/provenance/bash/tests/helpers/find-cases.ts",
+        "packages/ripgrep/tests/helpers/rg-fixtures.ts",
+        "packages/sed/provenance/bash/tests/sed-installed-app.ts"
+      ],
+      "tools": ["oxfmt"]
     },
     // The complexity scorecard keeps tests and fixtures visible, but not build output, staged
     // sources or third-party code.
@@ -25,10 +34,10 @@
         "**/generated/**",
         "packages/*/assets/**",
         "packages/*/public/programs/**",
-        "packages/waffle/tooling/program/**",
+        "packages/waffle/tooling/program/**"
       ],
-      "tools": ["codequality"],
-    },
+      "tools": ["codequality"]
+    }
   ],
   "oxlint": {
     "optIn": ["string-keyed-reflection"],
@@ -40,9 +49,9 @@
         "error",
         {
           "name": "name",
-          "message": "Use an explicit local name, not the browser worker/window global.",
-        },
-      ],
+          "message": "Use an explicit local name, not the browser worker/window global."
+        }
+      ]
     },
     "overrides": [
       {
@@ -50,16 +59,15 @@
         "rules": {
           "max-depth": ["error", 3],
           "complexity": ["error", 15],
-          "typescript/no-explicit-any": "error",
-        },
-      },
-    ],
+          "typescript/no-explicit-any": "error"
+        }
+      }
+    ]
   },
   "oxfmt": {
-    "semi": true,
     "singleQuote": false,
     "jsxSingleQuote": false,
-    "astro": true,
+    "astro": true
   },
   "dupes": {
     "path": ["packages/waffle"],
@@ -67,7 +75,7 @@
     "minTokens": 100,
     "minLines": 10,
     "mode": "mild",
-    "similarity": 0.8,
+    "similarity": 0.8
   },
   "knip": {
     "includeEntryExports": true,
@@ -77,14 +85,21 @@
       "packages/waffle/programs/index.ts": ["exports", "types"],
       "packages/waffle/preview/{index,sw}.ts": ["exports", "types"],
       "packages/waffle/adapter/{host,worker,net,node}.ts": ["exports", "types"],
-      "packages/waffle/browser/{fs,preview1,notification,process-owner}-worker.ts": ["exports", "types"],
+      "packages/waffle/browser/{fs,preview1,notification,process-owner}-worker.ts": [
+        "exports",
+        "types"
+      ],
       "packages/waffle/browser/net/module.ts": ["exports", "types"],
       "packages/waffle/browser/gpu/service-worker.ts": ["exports", "types"],
       "packages/waffle/tooling/program/program-build-tools.ts": ["exports", "types"],
-      "packages/waffle/testing/page-runner/{consumer,consumer-page,playwright-driver,framework,framework-page}.ts":
-        ["exports", "types"],
-      "packages/waffle/testing/{interrupt,interrupt-browser-runner-control,storage-browser-runner,filesystem}.ts":
-        ["exports", "types"],
+      "packages/waffle/testing/page-runner/{consumer,consumer-page,playwright-driver,framework,framework-page}.ts": [
+        "exports",
+        "types"
+      ],
+      "packages/waffle/testing/{interrupt,interrupt-browser-runner-control,storage-browser-runner,filesystem}.ts": [
+        "exports",
+        "types"
+      ],
       // Generated factory declaration pairs with ignored JS; both tsc modes check its consumers.
       "packages/waffle/browser/net/network.buffer.d.ts": ["exports", "types"],
       // tooling/runtime-size.ts measures this aggregation as the core size entry.
@@ -92,8 +107,12 @@
       // Fixtures whose exports are reached by module name or served path: the routed service-worker
       // entry, the routed GPU native module, the split-build entry that keeps every lazy chunk, the
       // CLI runner's aggregate entry and the spawn-latency page.
-      "packages/waffle/tests/{network-browser-service-worker,gpu-async-browser-runner}.ts": ["exports"],
-      "packages/waffle/tests/fixtures/{spawn-latency,gpu/async-native,size-flows/entry}.ts": ["exports"],
+      "packages/waffle/tests/{network-browser-service-worker,gpu-async-browser-runner}.ts": [
+        "exports"
+      ],
+      "packages/waffle/tests/fixtures/{spawn-latency,gpu/async-native,size-flows/entry}.ts": [
+        "exports"
+      ]
     },
     "tags": ["-@browserEntry", "-@compileFixture", "-@public"],
     // Provided by @shaulavo/standards in the monorepo root package.json.
@@ -156,13 +175,13 @@
           "tests/page-runner/{aggregate-error,reporter-intrinsics}-fixture.ts",
           "tests/page-runner/command-fixtures.ts",
           "tests/page-runner/guest-watch-{command,control-phases,stalled-helper}.ts",
-          "tests/page-runner/framework-controls/installed.ts",
+          "tests/page-runner/framework-controls/installed.ts"
         ],
         "project": [
           "*.ts",
-          "{browser,core,vfs,group,thread,proc,interrupt,runtime,scripts,tooling,tests,testing}/**/*.{ts,js}",
-        ],
-      },
-    },
-  },
+          "{browser,core,vfs,group,thread,proc,interrupt,runtime,scripts,tooling,tests,testing}/**/*.{ts,js}"
+        ]
+      }
+    }
+  }
 }

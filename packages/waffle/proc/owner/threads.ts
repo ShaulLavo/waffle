@@ -1,11 +1,11 @@
-import { directoryState, isCollectedProcess, type DirectoryHandle } from "../directory.js";
-import { epochAdmits, MAIN_THREAD_ID, THREAD_ID_LIMIT } from "../directory/arbiter.js";
-import { atomicsLoad, atomicsStore, objectFreeze } from "../intrinsics.ts";
-import { ParkLaneWord, PermitState } from "../../core/control/park-lane.js";
-import { JOB_STOP_ACK_FUTEX, wakeParkWord } from "../signals.js";
-import { ProcessErrno, ProcessError } from "../types.js";
+import { directoryState, isCollectedProcess, type DirectoryHandle } from "../directory.js"
+import { epochAdmits, MAIN_THREAD_ID, THREAD_ID_LIMIT } from "../directory/arbiter.js"
+import { atomicsLoad, atomicsStore, objectFreeze } from "../intrinsics.ts"
+import { ParkLaneWord, PermitState } from "../../core/control/park-lane.js"
+import { JOB_STOP_ACK_FUTEX, wakeParkWord } from "../signals.js"
+import { ProcessErrno, ProcessError } from "../types.js"
 
-type DirectoryProcess = ReturnType<typeof directoryState>;
+type DirectoryProcess = ReturnType<typeof directoryState>
 
 export const ThreadImagePhase = objectFreeze({
   /** Permit `PENDING`: no guest instruction has run; teardown can still refuse it. */
@@ -14,25 +14,25 @@ export const ThreadImagePhase = objectFreeze({
   GRANTED: "granted",
   /** Permit `REVOKED`: the Worker returns without running guest code. */
   REVOKED: "revoked",
-} as const);
-export type ThreadImagePhase = (typeof ThreadImagePhase)[keyof typeof ThreadImagePhase];
+} as const)
+export type ThreadImagePhase = (typeof ThreadImagePhase)[keyof typeof ThreadImagePhase]
 
 /** Worker-count policy: secondary threads per process. */
-const MAX_PROCESS_THREADS = 4;
+const MAX_PROCESS_THREADS = 4
 
 export interface ThreadImage {
-  readonly tid: number;
-  readonly key: number;
+  readonly tid: number
+  readonly key: number
   /** The process incarnation's image generation the image belongs to. */
-  readonly epoch: number;
-  phase: ThreadImagePhase;
+  readonly epoch: number
+  phase: ThreadImagePhase
   /** The page retired the image: it reports no more readiness but stays in the stop quorum. */
-  retired: boolean;
+  retired: boolean
   /** Park-lane views, dropped on retirement: the owner stops mapping the lane before it acks. */
-  permit?: Int32Array;
-  park?: Int32Array;
+  permit?: Int32Array
+  park?: Int32Array
   /** The image's own job-stop acknowledgement word in its park lane (quorum data). */
-  ack?: Int32Array;
+  ack?: Int32Array
 }
 
 /**
@@ -41,89 +41,89 @@ export interface ThreadImage {
  * fields: an exec's successor reuses the same `(pid, tid)`.
  */
 export interface ThreadReservation {
-  readonly pid: number;
-  readonly tid: number;
-  readonly epoch: number;
+  readonly pid: number
+  readonly tid: number
+  readonly epoch: number
 }
 
 interface ProcessThreadSet {
-  readonly handle: DirectoryHandle;
-  readonly logicalPid: number;
-  readonly epoch: number;
-  mainImage?: number;
-  nextTid: number;
+  readonly handle: DirectoryHandle
+  readonly logicalPid: number
+  readonly epoch: number
+  mainImage?: number
+  nextTid: number
   /** Every registered image of the row, across an exec overlap, keyed by owner image key. */
-  readonly images: Map<number, ThreadImage>;
+  readonly images: Map<number, ThreadImage>
   /**
    * The current epoch's admitted reservations not yet bound to an image. A reservation is its own
    * identity: an exec's successor restarts thread ids, so a stale one never matches by id.
    */
-  readonly reserved: Set<ThreadReservation>;
+  readonly reserved: Set<ThreadReservation>
 }
 
 export interface ThreadImageRegistration {
-  readonly key: number;
-  readonly handle: DirectoryHandle;
-  readonly generation: number;
-  readonly parkLane: SharedArrayBuffer;
+  readonly key: number
+  readonly handle: DirectoryHandle
+  readonly generation: number
+  readonly parkLane: SharedArrayBuffer
   /** The row the registering turn already loaded, if any. */
-  readonly row?: DirectoryProcess;
+  readonly row?: DirectoryProcess
 }
 
 /** What the page binds to a reservation: the image's owner key and private park lane. */
 export interface ThreadAdmission {
-  readonly key: number;
-  readonly parkLane: SharedArrayBuffer;
+  readonly key: number
+  readonly parkLane: SharedArrayBuffer
 }
 
 /** What permit decisions read: the process's job-stop state, owned by `stop.ts`. */
 export interface ThreadGate {
-  jobStopped(logicalPid: number): boolean;
+  jobStopped(logicalPid: number): boolean
 }
 
 function laneWord(lane: SharedArrayBuffer | undefined, index: number): Int32Array | undefined {
-  if (!lane || lane.byteLength < (index + 1) * Int32Array.BYTES_PER_ELEMENT) return undefined;
-  return new Int32Array(lane, index * Int32Array.BYTES_PER_ELEMENT, 1);
+  if (!lane || lane.byteLength < (index + 1) * Int32Array.BYTES_PER_ELEMENT) return undefined
+  return new Int32Array(lane, index * Int32Array.BYTES_PER_ELEMENT, 1)
 }
 
 /** Refuse the start of an image the owner never joined (its root or registration is gone). */
 export function refuseStartPermit(parkLane: SharedArrayBuffer | undefined): void {
-  const permit = laneWord(parkLane, ParkLaneWord.PERMIT);
-  if (!permit) return;
-  atomicsStore(permit, 0, PermitState.REVOKED);
-  wakeParkWord(laneWord(parkLane, ParkLaneWord.PARK));
+  const permit = laneWord(parkLane, ParkLaneWord.PERMIT)
+  if (!permit) return
+  atomicsStore(permit, 0, PermitState.REVOKED)
+  wakeParkWord(laneWord(parkLane, ParkLaneWord.PARK))
 }
 
 function liveRow(handle: DirectoryHandle): DirectoryProcess | undefined {
   try {
-    return directoryState(handle);
+    return directoryState(handle)
   } catch (error) {
-    if (!isCollectedProcess(error)) throw error;
-    return undefined;
+    if (!isCollectedProcess(error)) throw error
+    return undefined
   }
 }
 
 /** Whether the row still admits images of `epoch`: unsealed, not exiting, not superseded. */
 function epochOpen(row: DirectoryProcess | undefined, epoch: number): boolean {
-  if (!row) return false;
+  if (!row) return false
   try {
-    return epochAdmits(row.signals.arbiter, row.imageAdmission, epoch);
+    return epochAdmits(row.signals.arbiter, row.imageAdmission, epoch)
   } catch (error) {
-    if (!isCollectedProcess(error)) throw error;
-    return false;
+    if (!isCollectedProcess(error)) throw error
+    return false
   }
 }
 
 function writePermit(image: ThreadImage, state: number, phase: ThreadImagePhase): void {
-  image.phase = phase;
-  if (image.permit) atomicsStore(image.permit, 0, state);
-  wakeParkWord(image.park);
+  image.phase = phase
+  if (image.permit) atomicsStore(image.permit, 0, state)
+  wakeParkWord(image.park)
 }
 
 function acked(ack: Int32Array | undefined, token: number): boolean {
-  if (!ack) return false;
-  const value = atomicsLoad(ack, 0);
-  return value === token || value === JOB_STOP_ACK_FUTEX;
+  if (!ack) return false
+  const value = atomicsLoad(ack, 0)
+  return value === token || value === JOB_STOP_ACK_FUTEX
 }
 
 /**
@@ -136,8 +136,8 @@ function acked(ack: Int32Array | undefined, token: number): boolean {
  * image's stop witness.
  */
 export class OwnerThreads {
-  readonly #processes = new Map<number, ProcessThreadSet>();
-  readonly #byKey = new Map<number, ProcessThreadSet>();
+  readonly #processes = new Map<number, ProcessThreadSet>()
+  readonly #byKey = new Map<number, ProcessThreadSet>()
 
   constructor(private readonly gate: ThreadGate) {}
 
@@ -147,12 +147,12 @@ export class OwnerThreads {
    * predecessor's images stay until their stop witnesses.
    */
   registerMain(registration: ThreadImageRegistration): ThreadImage {
-    const row = registration.row ?? liveRow(registration.handle);
-    const set = this.#set(registration.handle, registration.generation, row);
-    const image = this.#add(set, MAIN_THREAD_ID, registration.generation, registration);
-    if (registration.generation === set.epoch) set.mainImage = registration.key;
-    this.settlePermits(registration.handle.pid, row);
-    return image;
+    const row = registration.row ?? liveRow(registration.handle)
+    const set = this.#set(registration.handle, registration.generation, row)
+    const image = this.#add(set, MAIN_THREAD_ID, registration.generation, registration)
+    if (registration.generation === set.epoch) set.mainImage = registration.key
+    this.settlePermits(registration.handle.pid, row)
+    return image
   }
 
   /**
@@ -161,7 +161,7 @@ export class OwnerThreads {
    * nothing. An owner-turn function: the decision holds only for the turn that made it.
    */
   threadAdmission(handle: DirectoryHandle, epoch: number): void {
-    this.#admissible(handle, epoch);
+    this.#admissible(handle, epoch)
   }
 
   /**
@@ -170,10 +170,10 @@ export class OwnerThreads {
    * reservation is dropped. Refuses with `EAGAIN` as `threadAdmission` does.
    */
   reserveThread(handle: DirectoryHandle, epoch: number): ThreadReservation {
-    const set = this.#admissible(handle, epoch);
-    const reservation = { pid: handle.pid, tid: set.nextTid++, epoch };
-    set.reserved.add(reservation);
-    return reservation;
+    const set = this.#admissible(handle, epoch)
+    const reservation = { pid: handle.pid, tid: set.nextTid++, epoch }
+    set.reserved.add(reservation)
+    return reservation
   }
 
   /**
@@ -181,30 +181,30 @@ export class OwnerThreads {
    * by `grantPermit`. Refuses with `EAGAIN` once the reservation's epoch closed or it was dropped.
    */
   bindThread(reservation: ThreadReservation, admission: ThreadAdmission): ThreadImage {
-    const set = this.#processes.get(reservation.pid);
+    const set = this.#processes.get(reservation.pid)
     if (!set?.reserved.delete(reservation))
-      throw new ProcessError(ProcessErrno.AGAIN, "thread reservation was dropped");
+      throw new ProcessError(ProcessErrno.AGAIN, "thread reservation was dropped")
     if (!epochOpen(liveRow(set.handle), reservation.epoch))
-      throw new ProcessError(ProcessErrno.AGAIN, "process no longer admits threads");
-    return this.#add(set, reservation.tid, reservation.epoch, admission);
+      throw new ProcessError(ProcessErrno.AGAIN, "process no longer admits threads")
+    return this.#add(set, reservation.tid, reservation.epoch, admission)
   }
 
   /** Drop a reservation no image will bind; its thread id is not reused. */
   dropReservation(reservation: ThreadReservation): void {
-    this.#processes.get(reservation.pid)?.reserved.delete(reservation);
+    this.#processes.get(reservation.pid)?.reserved.delete(reservation)
   }
 
   /** Reserve and bind in one owner turn: the page built the image before asking. */
   admitThread(handle: DirectoryHandle, epoch: number, admission: ThreadAdmission): ThreadImage {
-    return this.bindThread(this.reserveThread(handle, epoch), admission);
+    return this.bindThread(this.reserveThread(handle, epoch), admission)
   }
 
   /** Decide every `PENDING` permit of row `pid` with `grantPermit`. */
   settlePermits(pid: number, loaded?: DirectoryProcess): void {
-    const set = this.#processes.get(pid);
-    if (!set) return;
-    const row = loaded ?? liveRow(set.handle);
-    for (const image of set.images.values()) this.#grantPermit(set, image, row);
+    const set = this.#processes.get(pid)
+    if (!set) return
+    const row = loaded ?? liveRow(set.handle)
+    for (const image of set.images.values()) this.#grantPermit(set, image, row)
   }
 
   /**
@@ -214,16 +214,16 @@ export class OwnerThreads {
    * function: the grant and the arbiter read it rests on happen in one turn.
    */
   grantPermit(key: number, loaded?: DirectoryProcess): void {
-    const set = this.#byKey.get(key);
-    const image = set?.images.get(key);
-    if (!set || !image) return;
-    this.#grantPermit(set, image, loaded ?? liveRow(set.handle));
+    const set = this.#byKey.get(key)
+    const image = set?.images.get(key)
+    if (!set || !image) return
+    this.#grantPermit(set, image, loaded ?? liveRow(set.handle))
   }
 
   /** Decide pending permits of every process of `logicalPid` (after continue or stop cancel). */
   settleLogical(logicalPid: number): void {
     for (const set of Array.from(this.#processes.values()))
-      if (set.logicalPid === logicalPid) this.settlePermits(set.handle.pid);
+      if (set.logicalPid === logicalPid) this.settlePermits(set.handle.pid)
   }
 
   /**
@@ -231,11 +231,11 @@ export class OwnerThreads {
    * of the current epoch; anything else is ignored and never reopens admission.
    */
   ready(key: number, epoch: number): ThreadImage | undefined {
-    const set = this.#byKey.get(key);
-    const image = set?.images.get(key);
+    const set = this.#byKey.get(key)
+    const image = set?.images.get(key)
     if (!set || !image || image.retired || image.epoch !== epoch || set.epoch !== epoch)
-      return undefined;
-    return image.phase === ThreadImagePhase.GRANTED ? image : undefined;
+      return undefined
+    return image.phase === ThreadImagePhase.GRANTED ? image : undefined
   }
 
   /**
@@ -244,50 +244,50 @@ export class OwnerThreads {
    * granted image keeps only its quorum entry until its stop witness.
    */
   retire(key: number): void {
-    const image = this.image(key);
-    if (!image) return;
+    const image = this.image(key)
+    if (!image) return
     if (image.phase === ThreadImagePhase.STARTING)
-      writePermit(image, PermitState.REVOKED, ThreadImagePhase.REVOKED);
-    image.retired = true;
-    image.permit = undefined;
-    image.park = undefined;
-    image.ack = undefined;
+      writePermit(image, PermitState.REVOKED, ThreadImagePhase.REVOKED)
+    image.retired = true
+    image.permit = undefined
+    image.park = undefined
+    image.ack = undefined
   }
 
   /** The image's physical stop witness: it leaves the stop quorum and the thread set. */
   imageStopped(key: number): void {
-    const set = this.#byKey.get(key);
-    if (!set) return;
-    this.#byKey.delete(key);
-    set.images.delete(key);
-    if (set.mainImage === key) set.mainImage = undefined;
-    if (set.images.size === 0) this.#processes.delete(set.handle.pid);
+    const set = this.#byKey.get(key)
+    if (!set) return
+    this.#byKey.delete(key)
+    set.images.delete(key)
+    if (set.mainImage === key) set.mainImage = undefined
+    if (set.images.size === 0) this.#processes.delete(set.handle.pid)
   }
 
   /** Whether an image of `(pid, epoch)` is registered and has no stop witness yet. */
   epochLive(pid: number, epoch: number): boolean {
-    const set = this.#processes.get(pid);
-    if (!set) return false;
-    for (const image of set.images.values()) if (image.epoch === epoch) return true;
-    return false;
+    const set = this.#processes.get(pid)
+    if (!set) return false
+    for (const image of set.images.values()) if (image.epoch === epoch) return true
+    return false
   }
 
   /** Every image of `(pid, epoch)` stopped or never launched (an unlaunched member's witness). */
   epochStopped(pid: number, epoch: number): void {
-    const set = this.#processes.get(pid);
-    if (!set) return;
+    const set = this.#processes.get(pid)
+    if (!set) return
     for (const image of Array.from(set.images.values()))
-      if (image.epoch === epoch) this.imageStopped(image.key);
+      if (image.epoch === epoch) this.imageStopped(image.key)
   }
 
   /** The image whose front-end owns the process's signal claims. */
   mainImage(pid: number): ThreadImage | undefined {
-    const set = this.#processes.get(pid);
-    return set?.mainImage === undefined ? undefined : set.images.get(set.mainImage);
+    const set = this.#processes.get(pid)
+    return set?.mainImage === undefined ? undefined : set.images.get(set.mainImage)
   }
 
   image(key: number): ThreadImage | undefined {
-    return this.#byKey.get(key)?.images.get(key);
+    return this.#byKey.get(key)?.images.get(key)
   }
 
   /**
@@ -297,15 +297,15 @@ export class OwnerThreads {
    * is registered yet, so the row's own acknowledgement decides.
    */
   quorumAcked(pid: number, generation: number, token: number): boolean | undefined {
-    const set = this.#processes.get(pid);
-    if (!set) return undefined;
-    let registered = false;
+    const set = this.#processes.get(pid)
+    if (!set) return undefined
+    let registered = false
     for (const image of set.images.values()) {
-      if (image.epoch !== generation) continue;
-      registered = true;
-      if (image.phase === ThreadImagePhase.GRANTED && !acked(image.ack, token)) return false;
+      if (image.epoch !== generation) continue
+      registered = true
+      if (image.phase === ThreadImagePhase.GRANTED && !acked(image.ack, token)) return false
     }
-    return registered ? true : undefined;
+    return registered ? true : undefined
   }
 
   #set(
@@ -313,9 +313,9 @@ export class OwnerThreads {
     generation: number,
     row: DirectoryProcess | undefined,
   ): ProcessThreadSet {
-    const existing = this.#processes.get(handle.pid);
+    const existing = this.#processes.get(handle.pid)
     if (existing && existing.handle.slot === handle.slot && existing.epoch >= generation) {
-      return existing;
+      return existing
     }
     const set: ProcessThreadSet = {
       handle,
@@ -324,10 +324,10 @@ export class OwnerThreads {
       nextTid: MAIN_THREAD_ID + 1,
       images: existing?.handle.slot === handle.slot ? existing.images : new Map(),
       reserved: new Set(),
-    };
-    this.#processes.set(handle.pid, set);
-    for (const key of set.images.keys()) this.#byKey.set(key, set);
-    return set;
+    }
+    this.#processes.set(handle.pid, set)
+    for (const key of set.images.keys()) this.#byKey.set(key, set)
+    return set
   }
 
   #add(
@@ -336,11 +336,11 @@ export class OwnerThreads {
     epoch: number,
     source: { readonly key: number; readonly parkLane: SharedArrayBuffer },
   ): ThreadImage {
-    const key = source.key;
-    if (this.#byKey.has(key)) throw new ProcessError(ProcessErrno.INVAL, "image already joined");
-    const permit = laneWord(source.parkLane, ParkLaneWord.PERMIT);
-    const park = laneWord(source.parkLane, ParkLaneWord.PARK);
-    const ack = laneWord(source.parkLane, ParkLaneWord.STOP_ACK);
+    const key = source.key
+    if (this.#byKey.has(key)) throw new ProcessError(ProcessErrno.INVAL, "image already joined")
+    const permit = laneWord(source.parkLane, ParkLaneWord.PERMIT)
+    const park = laneWord(source.parkLane, ParkLaneWord.PARK)
+    const ack = laneWord(source.parkLane, ParkLaneWord.STOP_ACK)
     const image: ThreadImage = {
       tid,
       key,
@@ -353,35 +353,35 @@ export class OwnerThreads {
       ...(permit ? { permit } : {}),
       ...(park ? { park } : {}),
       ...(ack ? { ack } : {}),
-    };
-    set.images.set(key, image);
-    this.#byKey.set(key, set);
-    return image;
+    }
+    set.images.set(key, image)
+    this.#byKey.set(key, set)
+    return image
   }
 
   #admissible(handle: DirectoryHandle, epoch: number): ProcessThreadSet {
-    const set = this.#processes.get(handle.pid);
+    const set = this.#processes.get(handle.pid)
     if (!set || set.epoch !== epoch || !epochOpen(liveRow(handle), epoch))
-      throw new ProcessError(ProcessErrno.AGAIN, "process no longer admits threads");
+      throw new ProcessError(ProcessErrno.AGAIN, "process no longer admits threads")
     if (this.#threadCount(set) >= MAX_PROCESS_THREADS || set.nextTid >= THREAD_ID_LIMIT)
-      throw new ProcessError(ProcessErrno.AGAIN, "process thread limit reached");
-    return set;
+      throw new ProcessError(ProcessErrno.AGAIN, "process thread limit reached")
+    return set
   }
 
   #grantPermit(set: ProcessThreadSet, image: ThreadImage, row: DirectoryProcess | undefined): void {
-    if (image.phase !== ThreadImagePhase.STARTING) return;
+    if (image.phase !== ThreadImagePhase.STARTING) return
     if (!epochOpen(row, image.epoch))
-      writePermit(image, PermitState.REVOKED, ThreadImagePhase.REVOKED);
+      writePermit(image, PermitState.REVOKED, ThreadImagePhase.REVOKED)
     else if (!this.gate.jobStopped(set.logicalPid))
-      writePermit(image, PermitState.GRANTED, ThreadImagePhase.GRANTED);
+      writePermit(image, PermitState.GRANTED, ThreadImagePhase.GRANTED)
   }
 
   /** Secondary threads of the current epoch, bound or reserved. */
   #threadCount(set: ProcessThreadSet): number {
-    let count = set.reserved.size;
+    let count = set.reserved.size
     for (const image of set.images.values()) {
-      if (image.epoch === set.epoch && image.tid !== MAIN_THREAD_ID) count++;
+      if (image.epoch === set.epoch && image.tid !== MAIN_THREAD_ID) count++
     }
-    return count;
+    return count
   }
 }

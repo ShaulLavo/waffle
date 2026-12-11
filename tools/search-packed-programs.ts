@@ -1,11 +1,11 @@
-import { execFileSync } from "node:child_process";
-import { writeFile } from "node:fs/promises";
-import { resolve } from "node:path";
+import { execFileSync } from "node:child_process"
+import { writeFile } from "node:fs/promises"
+import { resolve } from "node:path"
 
 /** The consumer's existing loader strips types; it never resolves missing .js files to .ts. */
 export async function verifyPackedSearchPrograms(consumer: string): Promise<void> {
-  const loader = resolve(consumer, "search-strip.mjs");
-  const entry = resolve(consumer, "search-programs.mjs");
+  const loader = resolve(consumer, "search-strip.mjs")
+  const entry = resolve(consumer, "search-programs.mjs")
   await writeFile(
     loader,
     `
@@ -20,7 +20,7 @@ registerHooks({
   },
 });
 `,
-  );
+  )
   await writeFile(
     entry,
     `
@@ -43,6 +43,6 @@ for (const { programs } of [grep, ripgrep]) {
 }
 console.log(JSON.stringify({ packedNodeSearchPrograms: [grep.name, ripgrep.name], physicalRuntime: runtime }));
 `,
-  );
-  execFileSync("node", ["--import", loader, entry], { cwd: consumer, stdio: "inherit" });
+  )
+  execFileSync("node", ["--import", loader, entry], { cwd: consumer, stdio: "inherit" })
 }

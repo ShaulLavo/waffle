@@ -58,12 +58,12 @@ then aborts and awaits active commands. The portable factory alone is not a Waff
 ## Install in an existing runtime
 
 ```ts
-import { createCurlPackage } from "waffle-curl";
+import { createCurlPackage } from "waffle-curl"
 
-const curl = createCurlPackage({ fetch: applicationFetch, timeoutMs: 30_000 });
-await runtime.programs.onDemand(curl);
+const curl = createCurlPackage({ fetch: applicationFetch, timeoutMs: 30_000 })
+await runtime.programs.onDemand(curl)
 // The shell can now execute /usr/bin/curl or /bin/curl.
-await runtime.programs.get("curl")?.remove();
+await runtime.programs.get("curl")?.remove()
 ```
 
 The application already owns `runtime`. The package neither creates nor disposes

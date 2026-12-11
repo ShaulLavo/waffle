@@ -1,4 +1,4 @@
-import { objectFreeze } from "../../proc/intrinsics/core.ts";
+import { objectFreeze } from "../../proc/intrinsics/core.ts"
 
 /** The `type` of each message a runtime Worker posts to its page. */
 export const WorkerMessageType = objectFreeze({
@@ -11,4 +11,4 @@ export const WorkerMessageType = objectFreeze({
   CLEANUP_ERROR: "cleanup-error",
   OBSERVATION_ERROR: "observation-error",
   DEFAULT_SIGNAL: "default-signal",
-});
+})

@@ -1,4 +1,4 @@
-export { Errno, VfsErrnoError, type ErrnoCode } from "./errno.js";
+export { Errno, VfsErrnoError, type ErrnoCode } from "./errno.js"
 export {
   BLOCK_SIZE,
   MAX_FILE_SIZE,
@@ -8,10 +8,10 @@ export {
   type CallerContext,
   type FilesystemDriver,
   type WatchBatch,
-} from "./types.js";
-export { VfsLockManager } from "./locks.js";
-export { TmpfsBudget, TmpfsDriver } from "./tmpfs.js";
-export { ProcfsDriver, type ProcfsProcessSnapshot } from "./procfs.js";
-export { DevfsDriver } from "./devfs.js";
-export { type VfsRootedFilesystem } from "./rooted.js";
-export { VfsEngine } from "./engine.js";
+} from "./types.js"
+export { VfsLockManager } from "./locks.js"
+export { TmpfsBudget, TmpfsDriver } from "./tmpfs.js"
+export { ProcfsDriver, type ProcfsProcessSnapshot } from "./procfs.js"
+export { DevfsDriver } from "./devfs.js"
+export { type VfsRootedFilesystem } from "./rooted.js"
+export { VfsEngine } from "./engine.js"

@@ -1,7 +1,7 @@
-import { createRuntime, type RuntimeSupervisor } from "../runtime.js";
-import { pageRootClient } from "./fixtures/page-root-client.js";
-import { stopOrderModule } from "./fixtures/stop-order-wasm.js";
-import { publishHostSpawn } from "../proc/owner/host-spawn.js";
+import { createRuntime, type RuntimeSupervisor } from "../runtime.js"
+import { pageRootClient } from "./fixtures/page-root-client.js"
+import { stopOrderModule } from "./fixtures/stop-order-wasm.js"
+import { publishHostSpawn } from "../proc/owner/host-spawn.js"
 
 // docs/host-abi.md, "Stop polling": the broker selects SIGKILL, waits a bounded time for the
 // guest to unwind, and only then calls terminate(). On WebKit, terminate() landing while a
@@ -9,71 +9,71 @@ import { publishHostSpawn } from "../proc/owner/host-spawn.js";
 // gap 1), so for a polling guest every terminate() must come after the worker reported exit.
 
 export interface StopOrderOptions {
-  readonly repetitions: number;
-  readonly pages: number;
-  readonly polling: boolean;
+  readonly repetitions: number
+  readonly pages: number
+  readonly polling: boolean
   /**
    * `kill`: supervisor.kill(pid, 9) selects the outcome first. `physical`: the launch handle's
    * terminate(), a physical stop like runtime disposal, where the broker selects SIGKILL itself.
    */
-  readonly stop: "kill" | "physical";
+  readonly stop: "kill" | "physical"
 }
 
 export interface StopOrderReport {
-  readonly runs: number;
+  readonly runs: number
   /** Stops whose exit status reported SIGKILL. */
-  readonly killed: number;
+  readonly killed: number
   /** Exit status count by code. */
-  readonly codes: Readonly<Record<string, number>>;
+  readonly codes: Readonly<Record<string, number>>
   /** Workers terminate() was called on. */
-  readonly terminated: number;
+  readonly terminated: number
   /** Of those, the ones whose worker had already posted its exit. */
-  readonly terminatedAfterExit: number;
+  readonly terminatedAfterExit: number
   /** Milliseconds from kill to terminate(), per run. */
-  readonly killToTerminateMs: readonly number[];
+  readonly killToTerminateMs: readonly number[]
 }
 
 function assert(value: unknown, message: string): asserts value {
-  if (!value) throw new Error(message);
+  if (!value) throw new Error(message)
 }
-const pause = (ms = 1) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+const pause = (ms = 1) => new Promise<void>((resolve) => setTimeout(resolve, ms))
 async function until(check: () => boolean, label: string): Promise<void> {
-  const limit = performance.now() + 10_000;
+  const limit = performance.now() + 10_000
   while (!check()) {
-    if (performance.now() > limit) throw new Error(`stop order observation timed out: ${label}`);
-    await pause();
+    if (performance.now() > limit) throw new Error(`stop order observation timed out: ${label}`)
+    await pause()
   }
 }
 
 interface Observed {
-  pid?: number;
-  exitAt?: number;
-  terminateAt?: number;
+  pid?: number
+  exitAt?: number
+  terminateAt?: number
 }
 
 /** Records, per process, when its worker posted exit and when the broker terminated it. */
 function observeWorkers(): { byPid: Map<number, Observed>; restore(): void } {
-  const NativeWorker = globalThis.Worker;
-  const byPid = new Map<number, Observed>();
+  const NativeWorker = globalThis.Worker
+  const byPid = new Map<number, Observed>()
   globalThis.Worker = class extends NativeWorker {
-    readonly observed: Observed = {};
+    readonly observed: Observed = {}
     constructor(url: string | URL, options?: WorkerOptions) {
-      super(url, options);
+      super(url, options)
       this.addEventListener("message", ({ data }) => {
-        if (data?.type === "exit") this.observed.exitAt ??= performance.now();
-      });
+        if (data?.type === "exit") this.observed.exitAt ??= performance.now()
+      })
     }
     override postMessage(message: unknown, transfer?: Transferable[] | StructuredSerializeOptions) {
-      const pid = (message as { runtimeProcess?: { pid?: number } })?.runtimeProcess?.pid;
-      if (pid !== undefined) byPid.set((this.observed.pid = pid), this.observed);
-      super.postMessage(message, transfer as Transferable[]);
+      const pid = (message as { runtimeProcess?: { pid?: number } })?.runtimeProcess?.pid
+      if (pid !== undefined) byPid.set((this.observed.pid = pid), this.observed)
+      super.postMessage(message, transfer as Transferable[])
     }
     override terminate() {
-      this.observed.terminateAt ??= performance.now();
-      super.terminate();
+      this.observed.terminateAt ??= performance.now()
+      super.terminate()
     }
-  };
-  return { byPid, restore: () => (globalThis.Worker = NativeWorker) };
+  }
+  return { byPid, restore: () => (globalThis.Worker = NativeWorker) }
 }
 
 /**
@@ -81,44 +81,43 @@ function observeWorkers(): { byPid: Map<number, Observed>; restore(): void } {
  * stop, whether terminate() came after the worker posted its exit.
  */
 export async function stopOrder(options: StopOrderOptions): Promise<StopOrderReport> {
-  const workers = observeWorkers();
+  const workers = observeWorkers()
   const runtime = createRuntime({
     workers: { fs: "/fs-worker.js", processOwner: "/process-owner-worker.js" },
     filesystem: { storage: "memory" },
-  });
-  const memories = new Map<number, WebAssembly.Memory>();
-  const handles = new Map<number, { terminate(): void | Promise<void> }>();
+  })
+  const memories = new Map<number, WebAssembly.Memory>()
+  const handles = new Map<number, { terminate(): void | Promise<void> }>()
   runtime.registerAdapter("stop-order", (context, service) => {
     const handle = service.launchWorker(context, {
       worker: "/worker.js",
       request: { module: context.module, args: context.request.argv, env: {} },
       onMessage(message) {
-        const data = message as { type?: string; memory?: WebAssembly.Memory };
-        if (data.type === "stop-order-memory" && data.memory)
-          memories.set(context.pid, data.memory);
+        const data = message as { type?: string; memory?: WebAssembly.Memory }
+        if (data.type === "stop-order-memory" && data.memory) memories.set(context.pid, data.memory)
       },
-    });
-    handles.set(context.pid, handle);
-    return handle;
-  });
-  const source = stopOrderModule(options.pages, options.polling);
+    })
+    handles.set(context.pid, handle)
+    return handle
+  })
+  const source = stopOrderModule(options.pages, options.polling)
   // A trusted cooperative module: source bytes would get interrupt checkpoints injected, and
   // the busy guest must make no host call at all.
-  const module = await WebAssembly.compile(source);
-  runtime.registerProgram("/spin", { adapter: "stop-order", module, cooperative: true });
-  const { root, connect, descriptors, notices } = pageRootClient(runtime);
-  const service = await runtime.processes();
+  const module = await WebAssembly.compile(source)
+  runtime.registerProgram("/spin", { adapter: "stop-order", module, cooperative: true })
+  const { root, connect, descriptors, notices } = pageRootClient(runtime)
+  const service = await runtime.processes()
   const flush = async () => {
-    while (notices.length) await service.runtimeMessage(notices.shift()!, root.pid);
-  };
-  let killed = 0;
-  const codes: Record<string, number> = {};
-  const killToTerminateMs: number[] = [];
+    while (notices.length) await service.runtimeMessage(notices.shift()!, root.pid)
+  }
+  let killed = 0
+  const codes: Record<string, number> = {}
+  const killToTerminateMs: number[] = []
   try {
-    await runtime.filesystem.writeFile("/spin", source, { mode: 0o755 });
-    await service.adoptRuntimeRoot(root, { memory: [] });
-    const client = connect(service);
-    const supervisor: RuntimeSupervisor = await service.ready();
+    await runtime.filesystem.writeFile("/spin", source, { mode: 0o755 })
+    await service.adoptRuntimeRoot(root, { memory: [] })
+    const client = connect(service)
+    const supervisor: RuntimeSupervisor = await service.ready()
     for (let run = 0; run < options.repetitions; run++) {
       const pid = await publishHostSpawn(client, root.pid, {
         executable: "/spin",
@@ -127,38 +126,38 @@ export async function stopOrder(options: StopOrderOptions): Promise<StopOrderRep
         cwd: "/",
         job: -1,
         fds: [],
-      });
-      await flush();
-      await service.admitted(pid);
-      await supervisor.start(pid);
+      })
+      await flush()
+      await service.admitted(pid)
+      await supervisor.start(pid)
       // The guest is in its loop once its heartbeat moved twice.
       await until(() => {
-        const memory = memories.get(pid);
-        return !!memory && Atomics.load(new Int32Array(memory.buffer), 0) > 2;
-      }, `heartbeat of ${pid}`);
-      const killAt = performance.now();
+        const memory = memories.get(pid)
+        return !!memory && Atomics.load(new Int32Array(memory.buffer), 0) > 2
+      }, `heartbeat of ${pid}`)
+      const killAt = performance.now()
       const stopped =
-        options.stop === "kill" ? supervisor.kill(pid, 9) : handles.get(pid)!.terminate();
-      const result = await supervisor.waitForExit(root.pid, pid);
-      await stopped;
-      if (result.code === 9) killed++;
-      codes[result.code] = (codes[result.code] ?? 0) + 1;
-      handles.delete(pid);
-      client.wait(root.pid, pid);
-      await flush();
-      const observed = workers.byPid.get(pid);
-      await until(() => observed?.terminateAt !== undefined, `terminate of ${pid}`);
-      killToTerminateMs.push(Math.round(observed!.terminateAt! - killAt));
-      memories.delete(pid);
+        options.stop === "kill" ? supervisor.kill(pid, 9) : handles.get(pid)!.terminate()
+      const result = await supervisor.waitForExit(root.pid, pid)
+      await stopped
+      if (result.code === 9) killed++
+      codes[result.code] = (codes[result.code] ?? 0) + 1
+      handles.delete(pid)
+      client.wait(root.pid, pid)
+      await flush()
+      const observed = workers.byPid.get(pid)
+      await until(() => observed?.terminateAt !== undefined, `terminate of ${pid}`)
+      killToTerminateMs.push(Math.round(observed!.terminateAt! - killAt))
+      memories.delete(pid)
     }
   } finally {
-    descriptors.dispose();
-    await runtime.dispose();
-    workers.restore();
+    descriptors.dispose()
+    await runtime.dispose()
+    workers.restore()
   }
-  const observed = Array.from(workers.byPid.values());
-  const terminated = observed.filter((entry) => entry.terminateAt !== undefined);
-  assert(observed.length === options.repetitions, "one worker per run");
+  const observed = Array.from(workers.byPid.values())
+  const terminated = observed.filter((entry) => entry.terminateAt !== undefined)
+  assert(observed.length === options.repetitions, "one worker per run")
   return {
     runs: options.repetitions,
     killed,
@@ -168,5 +167,5 @@ export async function stopOrder(options: StopOrderOptions): Promise<StopOrderRep
       (entry) => entry.exitAt !== undefined && entry.exitAt <= entry.terminateAt!,
     ).length,
     killToTerminateMs,
-  };
+  }
 }

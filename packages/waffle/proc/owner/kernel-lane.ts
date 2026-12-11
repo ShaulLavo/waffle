@@ -4,11 +4,11 @@ import type {
   StageFileAction,
   StageGuestFdSpec,
   StagePreopenSpec,
-} from "../../vfs/kernel/process-table.js";
+} from "../../vfs/kernel/process-table.js"
 import {
   decodeStageContextReply,
   encodeStageContextPayload,
-} from "../../vfs/transport/authority-lane.js";
+} from "../../vfs/transport/authority-lane.js"
 import {
   AUTHORITY_INCARNATION_MAX,
   AUX_LEN_NONE,
@@ -46,10 +46,10 @@ import {
   WORD_RES_LO,
   WORD_STATE,
   WORD_WAIT_SEQ,
-} from "../../vfs/transport/lane-layout.js";
-import { forkExitModeToWire, type ForkExitMode } from "../../vfs/kernel/fork-exit-mode.js";
-import { packTaskBinding, type TaskBinding } from "../../vfs/kernel/task-binding.js";
-import { posixToWasiErrno } from "../../vfs/wasi/errno-map.js";
+} from "../../vfs/transport/lane-layout.js"
+import { forkExitModeToWire, type ForkExitMode } from "../../vfs/kernel/fork-exit-mode.js"
+import { packTaskBinding, type TaskBinding } from "../../vfs/kernel/task-binding.js"
+import { posixToWasiErrno } from "../../vfs/wasi/errno-map.js"
 import {
   atomicsAdd,
   atomicsCompareExchange,
@@ -63,21 +63,21 @@ import {
   postPortMessage,
   PromiseConstructor,
   Uint8ArrayConstructor,
-} from "../intrinsics.js";
-import { ProcessError } from "../types.js";
-import { SequenceWait, WakeTick } from "./wake.js";
+} from "../intrinsics.js"
+import { ProcessError } from "../types.js"
+import { SequenceWait, WakeTick } from "./wake.js"
 
 /** Longest park on the reply sequence before a recheck: WebKit can lose a waitAsync wake. */
-const REPLY_RECHECK_MS = 250;
+const REPLY_RECHECK_MS = 250
 /** Int32 word where the lane's 64 KiB payload starts, after the 4 KiB control header. */
-const PAYLOAD_WORD = LANE_CONTROL_BYTES / Int32ArrayConstructor.BYTES_PER_ELEMENT;
+const PAYLOAD_WORD = LANE_CONTROL_BYTES / Int32ArrayConstructor.BYTES_PER_ELEMENT
 /** The fds of every reply other than a successful clone, which no caller reads. */
-const NO_FDS: number[] = [];
-const NO_BYTES = new Uint8Array(0);
+const NO_FDS: number[] = []
+const NO_BYTES = new Uint8Array(0)
 
 /** Advance the strictly serial authority-lane sequence counter in positive 31-bit ints (`1..0x7fffffff`). */
 export function nextAuthorityIncarnation(current: number): number {
-  return current >= AUTHORITY_INCARNATION_MAX || current < 0 ? 1 : current + 1;
+  return current >= AUTHORITY_INCARNATION_MAX || current < 0 ? 1 : current + 1
 }
 
 /**
@@ -85,7 +85,7 @@ export function nextAuthorityIncarnation(current: number): number {
  * publication CAS, `waiting` before each reply park, and `held` marks an exit that waits for the
  * kernel stop.
  */
-export type KernelLaneStep = "publishing" | "waiting" | "held";
+export type KernelLaneStep = "publishing" | "waiting" | "held"
 
 /**
  * The kernel was lost under a call. `published` says the kernel may have taken the request:
@@ -93,54 +93,54 @@ export type KernelLaneStep = "publishing" | "waiting" | "held";
  */
 export class KernelLaneLost extends ProcessError {
   constructor(readonly published: boolean) {
-    super(29, "filesystem kernel is lost");
+    super(29, "filesystem kernel is lost")
   }
 }
 
 export interface LaneStageContextOptions {
-  readonly parentContext?: number;
-  readonly parentContextKey?: bigint;
-  readonly childContext: number;
+  readonly parentContext?: number
+  readonly parentContextKey?: bigint
+  readonly childContext: number
   /** The task a spawned child runs for; a `sameTask` child keeps its parent's. */
-  readonly task?: TaskBinding;
-  readonly sameTask?: boolean;
-  readonly dropCloexec?: boolean;
-  readonly actions?: readonly StageFileAction[];
-  readonly preopens?: readonly StagePreopenSpec[];
-  readonly sourceFds?: readonly number[];
+  readonly task?: TaskBinding
+  readonly sameTask?: boolean
+  readonly dropCloexec?: boolean
+  readonly actions?: readonly StageFileAction[]
+  readonly preopens?: readonly StagePreopenSpec[]
+  readonly sourceFds?: readonly number[]
   /** Clone only these parent fds, each one the parent holds (`StageContextFlagBit.HELD_FDS`). */
-  readonly heldFds?: readonly number[];
-  readonly guestFds?: readonly StageGuestFdSpec[];
-  readonly hasMachineId?: boolean;
-  readonly includeCwd?: boolean;
-  readonly expectedGrants?: readonly StageExpectedGrant[];
+  readonly heldFds?: readonly number[]
+  readonly guestFds?: readonly StageGuestFdSpec[]
+  readonly hasMachineId?: boolean
+  readonly includeCwd?: boolean
+  readonly expectedGrants?: readonly StageExpectedGrant[]
 }
 
 /** How a lane call reads its reply: not at all, as integers, or as a byte frame. */
-const ReplyRead = objectFreeze({ NONE: "none", INTS: "ints", BYTES: "bytes" } as const);
-type ReplyReadMode = (typeof ReplyRead)[keyof typeof ReplyRead];
+const ReplyRead = objectFreeze({ NONE: "none", INTS: "ints", BYTES: "bytes" } as const)
+type ReplyReadMode = (typeof ReplyRead)[keyof typeof ReplyRead]
 
 interface CallOptions {
-  readonly flags: number;
-  readonly arg0: bigint;
-  readonly arg1: bigint;
-  readonly arg2: bigint;
-  readonly fds?: readonly number[];
-  readonly payload?: Uint8Array;
-  readonly readReply: ReplyReadMode;
+  readonly flags: number
+  readonly arg0: bigint
+  readonly arg1: bigint
+  readonly arg2: bigint
+  readonly fds?: readonly number[]
+  readonly payload?: Uint8Array
+  readonly readReply: ReplyReadMode
 }
 
-const ReplyKind = { done: "done", lost: "lost" } as const;
+const ReplyKind = { done: "done", lost: "lost" } as const
 
 type Reply =
   | {
-      readonly kind: typeof ReplyKind.done;
-      readonly errno: number;
-      readonly res: bigint;
-      readonly fds: number[];
-      readonly bytes: Uint8Array;
+      readonly kind: typeof ReplyKind.done
+      readonly errno: number
+      readonly res: bigint
+      readonly fds: number[]
+      readonly bytes: Uint8Array
     }
-  | { readonly kind: typeof ReplyKind.lost; readonly published: boolean };
+  | { readonly kind: typeof ReplyKind.lost; readonly published: boolean }
 
 /**
  * The process owner's authority lane on the filesystem kernel: the guest client's framing,
@@ -152,18 +152,18 @@ type Reply =
  */
 export class LaneKernel {
   /** The whole lane: control words, then the payload. Dropped once the kernel is stopped. */
-  private ctrl: Int32Array | undefined;
-  private payloadBytes: Uint8Array | undefined;
-  private tail: Promise<void> = PromiseConstructor.resolve();
-  private incarnation = 0;
-  private lost = false;
-  private resolveStop!: () => void;
+  private ctrl: Int32Array | undefined
+  private payloadBytes: Uint8Array | undefined
+  private tail: Promise<void> = PromiseConstructor.resolve()
+  private incarnation = 0
+  private lost = false
+  private resolveStop!: () => void
   private readonly stop = new PromiseConstructor<void>((resolve) => {
-    this.resolveStop = resolve;
-  });
+    this.resolveStop = resolve
+  })
   /** The reply sequence's untimed wait; dropped with the lane's view. */
-  private sequence: SequenceWait | undefined;
-  private wakeReply: (() => void) | undefined;
+  private sequence: SequenceWait | undefined
+  private wakeReply: (() => void) | undefined
 
   constructor(
     sab: SharedArrayBuffer,
@@ -173,13 +173,13 @@ export class LaneKernel {
     private readonly tick: WakeTick | null = new WakeTick(REPLY_RECHECK_MS),
     private readonly port?: MessagePort,
   ) {
-    this.ctrl = new Int32ArrayConstructor(sab);
-    this.payloadBytes = new Uint8ArrayConstructor(sab, LANE_CONTROL_BYTES, LANE_PAYLOAD_BYTES);
-    this.sequence = new SequenceWait(this.ctrl, WORD_WAIT_SEQ);
+    this.ctrl = new Int32ArrayConstructor(sab)
+    this.payloadBytes = new Uint8ArrayConstructor(sab, LANE_CONTROL_BYTES, LANE_PAYLOAD_BYTES)
+    this.sequence = new SequenceWait(this.ctrl, WORD_WAIT_SEQ)
     if (this.port) {
       this.port.onmessage = () => {
-        this.wakeReply?.();
-      };
+        this.wakeReply?.()
+      }
     }
   }
 
@@ -193,7 +193,7 @@ export class LaneKernel {
     targets?: readonly number[],
   ): Promise<number[]> {
     return this.turn(async () => {
-      const { flags, wireWords } = encodeSpawnFds(fds, expectedIncarnations, targets);
+      const { flags, wireWords } = encodeSpawnFds(fds, expectedIncarnations, targets)
       const reply = await this.call(AuthorityOpcode.SPAWN_FDS, {
         flags,
         arg0: BigInt(sourceContext),
@@ -201,35 +201,35 @@ export class LaneKernel {
         arg2: packTaskBinding(task),
         fds: wireWords,
         readReply: ReplyRead.INTS,
-      });
-      if (reply.kind === ReplyKind.lost) throw new KernelLaneLost(reply.published);
-      if (reply.errno !== 0) throw kernelError(reply.errno, "SPAWN_FDS failed");
-      return reply.fds;
-    });
+      })
+      if (reply.kind === ReplyKind.lost) throw new KernelLaneLost(reply.published)
+      if (reply.errno !== 0) throw kernelError(reply.errno, "SPAWN_FDS failed")
+      return reply.fds
+    })
   }
 
   /** Stage a full successor context with ordered `posix_spawn` file actions and implicit preopens (I6). */
   stageContext(options: LaneStageContextOptions): Promise<StageContextResult> {
     return this.turn(async () => {
-      const byContextKey = options.parentContextKey !== undefined;
-      const selectedFds = options.sourceFds ?? options.heldFds;
-      const hasSelectedFds = selectedFds !== undefined;
-      const hasGuestFds = options.guestFds !== undefined;
-      let flags = 0;
-      if (options.sameTask) flags |= StageContextFlagBit.SAME_TASK;
-      if (options.dropCloexec !== false) flags |= StageContextFlagBit.DROP_CLOEXEC;
-      if (byContextKey) flags |= StageContextFlagBit.BY_CONTEXT_KEY;
-      if (hasSelectedFds) flags |= StageContextFlagBit.SELECTED_FDS;
-      if (options.heldFds !== undefined) flags |= StageContextFlagBit.HELD_FDS;
-      if (options.hasMachineId) flags |= StageContextFlagBit.HAS_MACHINE_ID;
-      if (hasGuestFds) flags |= StageContextFlagBit.HAS_GUEST_FDS;
-      if (options.includeCwd !== false) flags |= StageContextFlagBit.INCLUDE_CWD;
-      const arg0 = byContextKey ? options.parentContextKey! : BigInt(options.parentContext ?? 0);
-      const actions = options.actions ?? [];
-      const preopens = options.preopens ?? [];
-      const expectedGrants = options.expectedGrants ?? [];
-      if (expectedGrants.length > 0) flags |= StageContextFlagBit.WITH_EXPECTED_GRANTS;
-      let payload: Uint8Array | undefined;
+      const byContextKey = options.parentContextKey !== undefined
+      const selectedFds = options.sourceFds ?? options.heldFds
+      const hasSelectedFds = selectedFds !== undefined
+      const hasGuestFds = options.guestFds !== undefined
+      let flags = 0
+      if (options.sameTask) flags |= StageContextFlagBit.SAME_TASK
+      if (options.dropCloexec !== false) flags |= StageContextFlagBit.DROP_CLOEXEC
+      if (byContextKey) flags |= StageContextFlagBit.BY_CONTEXT_KEY
+      if (hasSelectedFds) flags |= StageContextFlagBit.SELECTED_FDS
+      if (options.heldFds !== undefined) flags |= StageContextFlagBit.HELD_FDS
+      if (options.hasMachineId) flags |= StageContextFlagBit.HAS_MACHINE_ID
+      if (hasGuestFds) flags |= StageContextFlagBit.HAS_GUEST_FDS
+      if (options.includeCwd !== false) flags |= StageContextFlagBit.INCLUDE_CWD
+      const arg0 = byContextKey ? options.parentContextKey! : BigInt(options.parentContext ?? 0)
+      const actions = options.actions ?? []
+      const preopens = options.preopens ?? []
+      const expectedGrants = options.expectedGrants ?? []
+      if (expectedGrants.length > 0) flags |= StageContextFlagBit.WITH_EXPECTED_GRANTS
+      let payload: Uint8Array | undefined
       if (
         actions.length > 0 ||
         preopens.length > 0 ||
@@ -237,13 +237,13 @@ export class LaneKernel {
         hasGuestFds ||
         expectedGrants.length > 0
       ) {
-        const scratch = new Uint8ArrayConstructor(LANE_PAYLOAD_BYTES);
+        const scratch = new Uint8ArrayConstructor(LANE_PAYLOAD_BYTES)
         const written = encodeStageContextPayload(actions, preopens, scratch, {
           ...(hasSelectedFds ? { sourceFds: selectedFds } : {}),
           ...(hasGuestFds ? { guestFds: options.guestFds } : {}),
           ...(expectedGrants.length > 0 ? { expectedGrants } : {}),
-        });
-        payload = scratch.subarray(0, written);
+        })
+        payload = scratch.subarray(0, written)
       }
       const reply = await this.call(AuthorityOpcode.STAGE_CONTEXT, {
         flags,
@@ -252,17 +252,17 @@ export class LaneKernel {
         arg2: packTaskBinding(options.task),
         payload,
         readReply: ReplyRead.BYTES,
-      });
-      if (reply.kind === ReplyKind.lost) throw new KernelLaneLost(reply.published);
-      if (reply.errno !== 0) throw kernelError(reply.errno, "STAGE_CONTEXT failed");
-      const decoded = decodeStageContextReply(reply.bytes);
+      })
+      if (reply.kind === ReplyKind.lost) throw new KernelLaneLost(reply.published)
+      if (reply.errno !== 0) throw kernelError(reply.errno, "STAGE_CONTEXT failed")
+      const decoded = decodeStageContextReply(reply.bytes)
       return {
         childContextKey: reply.res,
         preopenFds: decoded.preopenFds,
         vfsEntries: decoded.vfsEntries,
         ...(decoded.stagedCwd === undefined ? {} : { stagedCwd: decoded.stagedCwd }),
-      };
-    });
+      }
+    })
   }
 
   /**
@@ -272,8 +272,8 @@ export class LaneKernel {
   async retireContext(
     target: { readonly context: number } | { readonly contextKey: bigint },
   ): Promise<void> {
-    const arg0 = "context" in target ? BigInt(target.context) : 0n;
-    const arg1 = "contextKey" in target ? target.contextKey : 0n;
+    const arg0 = "context" in target ? BigInt(target.context) : 0n
+    const arg1 = "contextKey" in target ? target.contextKey : 0n
     const reply = await this.turn(() =>
       this.call(AuthorityOpcode.RETIRE_CONTEXT, {
         flags: 0,
@@ -282,13 +282,13 @@ export class LaneKernel {
         arg2: 0n,
         readReply: ReplyRead.NONE,
       }),
-    );
+    )
     if (reply.kind !== ReplyKind.lost) {
-      if (reply.errno !== 0) throw kernelError(reply.errno, "RETIRE_CONTEXT failed");
-      return;
+      if (reply.errno !== 0) throw kernelError(reply.errno, "RETIRE_CONTEXT failed")
+      return
     }
-    void this.barrier?.("held");
-    return this.stop;
+    void this.barrier?.("held")
+    return this.stop
   }
 
   /** Atomically enter Phase 1 fork child mode on `parentLaneId`, borrowing its `slotTableSab` in place (I7). */
@@ -304,11 +304,11 @@ export class LaneKernel {
         arg1: BigInt(childContext),
         arg2: BigInt(childTaskPid),
         readReply: ReplyRead.NONE,
-      });
-      if (reply.kind === ReplyKind.lost) throw new KernelLaneLost(reply.published);
-      if (reply.errno !== 0) throw kernelError(reply.errno, "FORK_ENTER_CHILD failed");
-      return reply.res;
-    });
+      })
+      if (reply.kind === ReplyKind.lost) throw new KernelLaneLost(reply.published)
+      if (reply.errno !== 0) throw kernelError(reply.errno, "FORK_ENTER_CHILD failed")
+      return reply.res
+    })
   }
 
   /** Idempotently exit Phase 1 fork child mode by `childContextKey` and restore the parent context (I7). */
@@ -320,10 +320,10 @@ export class LaneKernel {
         arg1: childContextKey,
         arg2: BigInt(forkExitModeToWire(mode)),
         readReply: ReplyRead.NONE,
-      });
-      if (reply.kind === ReplyKind.lost) throw new KernelLaneLost(reply.published);
-      if (reply.errno !== 0) throw kernelError(reply.errno, "FORK_EXIT_CHILD failed");
-    });
+      })
+      if (reply.kind === ReplyKind.lost) throw new KernelLaneLost(reply.published)
+      if (reply.errno !== 0) throw kernelError(reply.errno, "FORK_EXIT_CHILD failed")
+    })
   }
 
   /** Resolves once the record is gone: on the kernel's reply, or after loss only on `stopped`. */
@@ -336,20 +336,20 @@ export class LaneKernel {
         arg2: 0n,
         readReply: ReplyRead.NONE,
       }),
-    );
+    )
     if (reply.kind !== ReplyKind.lost) {
-      if (reply.errno !== 0) throw kernelError(reply.errno, "EXIT_PROCESS failed");
-      return;
+      if (reply.errno !== 0) throw kernelError(reply.errno, "EXIT_PROCESS failed")
+      return
     }
-    void this.barrier?.("held");
-    return this.stop;
+    void this.barrier?.("held")
+    return this.stop
   }
 
   /** Page observed VFS owner loss; wake any parked authority reply without waiting for backstop. */
   notifyOwnerLost(): void {
-    this.lost = true;
-    this.sequence?.disarm();
-    this.wakeReply?.();
+    this.lost = true
+    this.sequence?.disarm()
+    this.wakeReply?.()
   }
 
   /**
@@ -357,54 +357,54 @@ export class LaneKernel {
    * every call has settled: each sees the loss at its next check and drops its view of the lane.
    */
   stopped(): Promise<void> {
-    this.lost = true;
+    this.lost = true
     // A call parked on the reply rechecks now, sees the loss and lets its view go.
-    this.sequence?.disarm();
-    this.wakeReply?.();
+    this.sequence?.disarm()
+    this.wakeReply?.()
     if (this.port) {
-      this.port.onmessage = null;
-      closePort(this.port);
+      this.port.onmessage = null
+      closePort(this.port)
     }
-    this.ctrl = undefined;
-    this.payloadBytes = undefined;
-    this.sequence = undefined;
-    this.resolveStop();
-    return this.tail;
+    this.ctrl = undefined
+    this.payloadBytes = undefined
+    this.sequence = undefined
+    this.resolveStop()
+    return this.tail
   }
 
   /** Lane use is serial; a call that sees loss frees its turn before waiting for the stop. */
   private turn<T>(work: () => Promise<T>): Promise<T> {
-    const run = this.tail.then(work);
+    const run = this.tail.then(work)
     this.tail = run.then(
       () => {},
       () => {},
-    );
-    return run;
+    )
+    return run
   }
 
   private isLost(): boolean {
-    const ctrl = this.ctrl;
-    if (!ctrl || atomicsLoad(ctrl, WORD_OWNER_EPOCH) !== this.epoch) this.lost = true;
-    return this.lost;
+    const ctrl = this.ctrl
+    if (!ctrl || atomicsLoad(ctrl, WORD_OWNER_EPOCH) !== this.epoch) this.lost = true
+    return this.lost
   }
 
   private async call(opcode: number, request: CallOptions): Promise<Reply> {
-    const ctrl = this.ctrl;
-    const payloadBytes = this.payloadBytes;
-    if (!ctrl || !payloadBytes || this.isLost()) return { kind: ReplyKind.lost, published: false };
-    const inc = (this.incarnation = nextAuthorityIncarnation(this.incarnation));
-    writeFrame(ctrl, payloadBytes, inc, opcode, request);
-    if (this.isLost()) return { kind: ReplyKind.lost, published: false };
-    const state = atomicsLoad(ctrl, WORD_STATE);
+    const ctrl = this.ctrl
+    const payloadBytes = this.payloadBytes
+    if (!ctrl || !payloadBytes || this.isLost()) return { kind: ReplyKind.lost, published: false }
+    const inc = (this.incarnation = nextAuthorityIncarnation(this.incarnation))
+    writeFrame(ctrl, payloadBytes, inc, opcode, request)
+    if (this.isLost()) return { kind: ReplyKind.lost, published: false }
+    const state = atomicsLoad(ctrl, WORD_STATE)
     if (state !== LaneState.IDLE && state !== LaneState.DONE)
-      return { kind: ReplyKind.lost, published: false };
-    await this.barrier?.("publishing");
+      return { kind: ReplyKind.lost, published: false }
+    await this.barrier?.("publishing")
     // Never a plain store: a loss after the read above already wrote OWNER_LOST, and the CAS
     // cannot undo it.
     if (atomicsCompareExchange(ctrl, WORD_STATE, state, LaneState.REQUEST_READY) !== state)
-      return { kind: ReplyKind.lost, published: false };
-    if (this.isLost()) return { kind: ReplyKind.lost, published: true };
-    atomicsAdd(ctrl, WORD_DOORBELL_SEQ, 1);
+      return { kind: ReplyKind.lost, published: false }
+    if (this.isLost()) return { kind: ReplyKind.lost, published: true }
+    atomicsAdd(ctrl, WORD_DOORBELL_SEQ, 1)
     if (
       atomicsCompareExchange(
         ctrl,
@@ -413,16 +413,16 @@ export class LaneKernel {
         DoorbellState.SCHEDULED,
       ) === DoorbellState.IDLE
     ) {
-      atomicsNotify(ctrl, WORD_DOORBELL_STATE, 1);
+      atomicsNotify(ctrl, WORD_DOORBELL_STATE, 1)
     }
     if (
       this.port &&
       atomicsCompareExchange(ctrl, WORD_KICK_ARMED, KickFlag.ARMED, KickFlag.DISARMED) ===
         KickFlag.ARMED
     ) {
-      postPortMessage(this.port, 0);
+      postPortMessage(this.port, 0)
     }
-    return this.reply(ctrl, payloadBytes, inc, request.readReply);
+    return this.reply(ctrl, payloadBytes, inc, request.readReply)
   }
 
   /** Sequence before state, then the epoch: a reply or a loss after the read changes the sequence. */
@@ -433,87 +433,87 @@ export class LaneKernel {
     readReply: ReplyReadMode,
   ): Promise<Reply> {
     while (true) {
-      const seq = atomicsLoad(ctrl, WORD_WAIT_SEQ);
-      const state = atomicsLoad(ctrl, WORD_STATE);
+      const seq = atomicsLoad(ctrl, WORD_WAIT_SEQ)
+      const state = atomicsLoad(ctrl, WORD_STATE)
       if (state === LaneState.DONE && atomicsLoad(ctrl, WORD_REPLY_INCARNATION) === inc) {
         // A reply read under a cleared epoch belongs to a lost kernel.
-        const errno = atomicsLoad(ctrl, WORD_ERRNO);
+        const errno = atomicsLoad(ctrl, WORD_ERRNO)
         if (this.isLost() || errno === ERRNO_OWNER_LOST)
-          return { kind: ReplyKind.lost, published: true };
+          return { kind: ReplyKind.lost, published: true }
         if (errno !== 0)
-          return { kind: ReplyKind.done, errno, res: 0n, fds: NO_FDS, bytes: NO_BYTES };
-        const res = readU64(ctrl, WORD_RES_LO, WORD_RES_HI);
+          return { kind: ReplyKind.done, errno, res: 0n, fds: NO_FDS, bytes: NO_BYTES }
+        const res = readU64(ctrl, WORD_RES_LO, WORD_RES_HI)
         if (readReply === ReplyRead.NONE) {
-          return { kind: ReplyKind.done, errno, res, fds: NO_FDS, bytes: NO_BYTES };
+          return { kind: ReplyKind.done, errno, res, fds: NO_FDS, bytes: NO_BYTES }
         }
-        const frameLen = atomicsLoad(ctrl, WORD_FRAME_LEN);
+        const frameLen = atomicsLoad(ctrl, WORD_FRAME_LEN)
         if (readReply === ReplyRead.BYTES) {
-          const len = frameLen > 0 && frameLen <= LANE_PAYLOAD_BYTES ? frameLen : 0;
+          const len = frameLen > 0 && frameLen <= LANE_PAYLOAD_BYTES ? frameLen : 0
           return {
             kind: ReplyKind.done,
             errno,
             res,
             fds: NO_FDS,
             bytes: len > 0 ? payloadBytes.slice(0, len) : NO_BYTES,
-          };
+          }
         }
-        const count = ((frameLen >>> 0) / Int32ArrayConstructor.BYTES_PER_ELEMENT) | 0;
+        const count = ((frameLen >>> 0) / Int32ArrayConstructor.BYTES_PER_ELEMENT) | 0
         return {
           kind: ReplyKind.done,
           errno,
           res,
           fds: count > 0 ? Array.from(ctrl.subarray(PAYLOAD_WORD, PAYLOAD_WORD + count)) : NO_FDS,
           bytes: NO_BYTES,
-        };
+        }
       }
       if (state === LaneState.OWNER_LOST || this.isLost())
-        return { kind: ReplyKind.lost, published: true };
-      await this.barrier?.("waiting");
-      const sequence = this.sequence;
-      if (!sequence) return { kind: ReplyKind.lost, published: true };
-      await this.waitReply(ctrl, sequence, seq);
+        return { kind: ReplyKind.lost, published: true }
+      await this.barrier?.("waiting")
+      const sequence = this.sequence
+      if (!sequence) return { kind: ReplyKind.lost, published: true }
+      await this.waitReply(ctrl, sequence, seq)
     }
   }
 
   private waitReply(ctrl: Int32Array, sequence: SequenceWait, seq: number): Promise<void> {
-    const waiter = PromiseConstructor.withResolvers<void>();
-    let settled = false;
-    const cleanups: (() => void)[] = [];
+    const waiter = PromiseConstructor.withResolvers<void>()
+    let settled = false
+    const cleanups: (() => void)[] = []
     const finish = () => {
-      if (settled) return;
-      settled = true;
-      if (this.wakeReply === finish) this.wakeReply = undefined;
-      atomicsStore(ctrl, WORD_REPLY_KICK_ARMED, KickFlag.DISARMED);
-      for (let i = 0; i < cleanups.length; i++) cleanups[i]!();
-      waiter.resolve();
-    };
-    this.wakeReply = finish;
-    atomicsStore(ctrl, WORD_REPLY_KICK_ARMED, KickFlag.ARMED);
+      if (settled) return
+      settled = true
+      if (this.wakeReply === finish) this.wakeReply = undefined
+      atomicsStore(ctrl, WORD_REPLY_KICK_ARMED, KickFlag.DISARMED)
+      for (let i = 0; i < cleanups.length; i++) cleanups[i]!()
+      waiter.resolve()
+    }
+    this.wakeReply = finish
+    atomicsStore(ctrl, WORD_REPLY_KICK_ARMED, KickFlag.ARMED)
     if (this.isLost() || atomicsLoad(ctrl, WORD_WAIT_SEQ) !== seq) {
-      finish();
-      return waiter.promise;
+      finish()
+      return waiter.promise
     }
-    const watchCancel = sequence.watch(seq, finish);
+    const watchCancel = sequence.watch(seq, finish)
     if (!watchCancel) {
-      finish();
-      return waiter.promise;
+      finish()
+      return waiter.promise
     }
-    cleanups.push(watchCancel);
-    const tickCancel = this.tick?.subscribe(finish);
-    if (tickCancel) cleanups.push(tickCancel);
-    return waiter.promise;
+    cleanups.push(watchCancel)
+    const tickCancel = this.tick?.subscribe(finish)
+    if (tickCancel) cleanups.push(tickCancel)
+    return waiter.promise
   }
 }
 
 function storeU64(ctrl: Int32Array, lo: number, hi: number, value: bigint): void {
-  atomicsStore(ctrl, lo, Number(value & 0xffff_ffffn) | 0);
-  atomicsStore(ctrl, hi, Number((value >> 32n) & 0xffff_ffffn) | 0);
+  atomicsStore(ctrl, lo, Number(value & 0xffff_ffffn) | 0)
+  atomicsStore(ctrl, hi, Number((value >> 32n) & 0xffff_ffffn) | 0)
 }
 
 function readU64(ctrl: Int32Array, lo: number, hi: number): bigint {
-  const loVal = BigInt(atomicsLoad(ctrl, lo) >>> 0);
-  const hiVal = BigInt(atomicsLoad(ctrl, hi) >>> 0);
-  return (hiVal << 32n) | loVal;
+  const loVal = BigInt(atomicsLoad(ctrl, lo) >>> 0)
+  const hiVal = BigInt(atomicsLoad(ctrl, hi) >>> 0)
+  return (hiVal << 32n) | loVal
 }
 
 function writeFrame(
@@ -523,29 +523,29 @@ function writeFrame(
   opcode: number,
   request: CallOptions,
 ): void {
-  let frameLen = 0;
+  let frameLen = 0
   if (request.fds !== undefined && request.fds.length > 0) {
-    ctrl.set(request.fds, PAYLOAD_WORD);
-    frameLen = request.fds.length * Int32ArrayConstructor.BYTES_PER_ELEMENT;
+    ctrl.set(request.fds, PAYLOAD_WORD)
+    frameLen = request.fds.length * Int32ArrayConstructor.BYTES_PER_ELEMENT
   } else if (request.payload !== undefined && request.payload.byteLength > 0) {
-    payloadBytes.set(request.payload, 0);
-    frameLen = request.payload.byteLength;
+    payloadBytes.set(request.payload, 0)
+    frameLen = request.payload.byteLength
   }
-  atomicsStore(ctrl, WORD_OPCODE, opcode);
-  atomicsStore(ctrl, WORD_FLAGS, request.flags);
-  storeU64(ctrl, WORD_ARG0_LO, WORD_ARG0_HI, request.arg0);
-  storeU64(ctrl, WORD_ARG1_LO, WORD_ARG1_HI, request.arg1);
-  storeU64(ctrl, WORD_ARG2_LO, WORD_ARG2_HI, request.arg2);
-  atomicsStore(ctrl, WORD_FRAME_LEN, frameLen);
-  atomicsStore(ctrl, WORD_AUX_LEN, AUX_LEN_NONE);
-  atomicsStore(ctrl, WORD_CANCEL, LaneCancel.NONE);
-  atomicsStore(ctrl, WORD_GUEST_FRAME_SEQ, GUEST_FRAME_SEQ_START);
-  atomicsStore(ctrl, WORD_REQUEST_INCARNATION, inc);
+  atomicsStore(ctrl, WORD_OPCODE, opcode)
+  atomicsStore(ctrl, WORD_FLAGS, request.flags)
+  storeU64(ctrl, WORD_ARG0_LO, WORD_ARG0_HI, request.arg0)
+  storeU64(ctrl, WORD_ARG1_LO, WORD_ARG1_HI, request.arg1)
+  storeU64(ctrl, WORD_ARG2_LO, WORD_ARG2_HI, request.arg2)
+  atomicsStore(ctrl, WORD_FRAME_LEN, frameLen)
+  atomicsStore(ctrl, WORD_AUX_LEN, AUX_LEN_NONE)
+  atomicsStore(ctrl, WORD_CANCEL, LaneCancel.NONE)
+  atomicsStore(ctrl, WORD_GUEST_FRAME_SEQ, GUEST_FRAME_SEQ_START)
+  atomicsStore(ctrl, WORD_REQUEST_INCARNATION, inc)
 }
 
 /** ESRCH maps to SRCH: a source record that is gone means the spawning process is gone. */
 function kernelError(errno: number, message: string): ProcessError {
-  return new ProcessError(posixToWasiErrno(errno), message);
+  return new ProcessError(posixToWasiErrno(errno), message)
 }
 
 /** `SPAWN_FDS` words: each fd, then its expected incarnation and child target when carried. */
@@ -555,16 +555,16 @@ function encodeSpawnFds(
   targets: readonly number[] | undefined,
 ): { readonly flags: number; readonly wireWords: readonly number[] } {
   const withIncarnations =
-    expectedIncarnations !== undefined && expectedIncarnations.some((inc) => inc !== 0);
-  if (!withIncarnations && targets === undefined) return { flags: 0, wireWords: fds };
-  let flags = 0;
-  if (withIncarnations) flags |= SpawnFdsFlagBit.WITH_INCARNATIONS;
-  if (targets !== undefined) flags |= SpawnFdsFlagBit.WITH_TARGETS;
+    expectedIncarnations !== undefined && expectedIncarnations.some((inc) => inc !== 0)
+  if (!withIncarnations && targets === undefined) return { flags: 0, wireWords: fds }
+  let flags = 0
+  if (withIncarnations) flags |= SpawnFdsFlagBit.WITH_INCARNATIONS
+  if (targets !== undefined) flags |= SpawnFdsFlagBit.WITH_TARGETS
   const wireWords = fds.flatMap((fd, index) => {
-    const words = [fd];
-    if (withIncarnations) words.push((expectedIncarnations[index] ?? 0) | 0);
-    if (targets !== undefined) words.push(targets[index]!);
-    return words;
-  });
-  return { flags, wireWords };
+    const words = [fd]
+    if (withIncarnations) words.push((expectedIncarnations[index] ?? 0) | 0)
+    if (targets !== undefined) words.push(targets[index]!)
+    return words
+  })
+  return { flags, wireWords }
 }

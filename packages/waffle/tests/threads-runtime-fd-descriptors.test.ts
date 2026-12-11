@@ -1,6 +1,6 @@
-import { fileURLToPath } from "node:url";
-import { expect, test } from "bun:test";
-import { testCap } from "./subprocess-caps.ts";
+import { fileURLToPath } from "node:url"
+import { expect, test } from "bun:test"
+import { testCap } from "./subprocess-caps.ts"
 
 for (const selected of ["read", "write"]) {
   test(
@@ -13,14 +13,14 @@ for (const selected of ["read", "write"]) {
           selected,
         ],
         { stdout: "pipe", stderr: "pipe" },
-      );
-      const timer = setTimeout(() => child.kill(), 25000);
+      )
+      const timer = setTimeout(() => child.kill(), 25000)
       try {
         const [stdout, stderr] = await Promise.all([
           new Response(child.stdout).text(),
           new Response(child.stderr).text(),
-        ]);
-        expect(await child.exited, stderr).toBe(0);
+        ])
+        expect(await child.exited, stderr).toBe(0)
         expect(JSON.parse(stdout.trim())).toMatchObject({
           selected: `fd-${selected}`,
           workers: 5,
@@ -39,13 +39,13 @@ for (const selected of ["read", "write"]) {
             originalBytes: selected === "read" ? "ABCDExyHIJ" : "UVCDExyHIJ",
             replacementBytes: "12Q4567890",
           },
-        });
+        })
       } finally {
-        clearTimeout(timer);
-        child.kill();
-        await child.exited;
+        clearTimeout(timer)
+        child.kill()
+        await child.exited
       }
     },
     testCap(1, 25_000),
-  );
+  )
 }

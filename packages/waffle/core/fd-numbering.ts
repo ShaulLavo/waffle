@@ -1,5 +1,5 @@
-import { EINVAL } from "./control/errno.js";
-import { FilesystemError } from "./filesystem.js";
+import { EINVAL } from "./control/errno.js"
+import { FilesystemError } from "./filesystem.js"
 
 /**
  * The runtime band: descriptors the in-realm runtime holds for itself (its cached root and preopen
@@ -8,21 +8,21 @@ import { FilesystemError } from "./filesystem.js";
  * for `OpenFlagBit.RUNTIME`; they have no shared slot-table cell, stay out of the kernel's entry
  * listings and fork copies, and are close-on-exec.
  */
-export const RUNTIME_FD_BASE = 4096;
+export const RUNTIME_FD_BASE = 4096
 /** The first number preopens take: libc discovers them upward from here, past stdio. */
-export const FIRST_PREOPEN_FD = 3;
+export const FIRST_PREOPEN_FD = 3
 /** How many runtime-band descriptors a process may hold. */
-export const RUNTIME_FD_COUNT = 1024;
+export const RUNTIME_FD_COUNT = 1024
 
 /** Whether `fd` is in the runtime band, which no guest descriptor table binds. */
 export function isRuntimeFd(fd: number): boolean {
-  return fd >= RUNTIME_FD_BASE;
+  return fd >= RUNTIME_FD_BASE
 }
 
 /** A descriptor binding's number and the index of the description it names. */
 export interface SlotTargetBinding {
-  readonly fd: number;
-  readonly reference: number;
+  readonly fd: number
+  readonly reference: number
 }
 
 /**
@@ -35,15 +35,15 @@ export function slotTargets(
   bindings: readonly SlotTargetBinding[],
   references: readonly number[],
 ): number[] {
-  const firstFd = new Map<number, number>();
+  const firstFd = new Map<number, number>()
   for (const binding of bindings) {
-    if (!firstFd.has(binding.reference)) firstFd.set(binding.reference, binding.fd);
+    if (!firstFd.has(binding.reference)) firstFd.set(binding.reference, binding.fd)
   }
   return references.map((reference) => {
-    const fd = firstFd.get(reference);
+    const fd = firstFd.get(reference)
     if (fd === undefined) {
-      throw new FilesystemError(EINVAL, `kernel description ${reference} has no binding`);
+      throw new FilesystemError(EINVAL, `kernel description ${reference} has no binding`)
     }
-    return fd;
-  });
+    return fd
+  })
 }

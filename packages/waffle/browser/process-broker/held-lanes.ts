@@ -1,10 +1,10 @@
-import type { VfsIdentity } from "../../vfs/runtime-bridge.js";
+import type { VfsIdentity } from "../../vfs/runtime-bridge.js"
 
-type LaneIdentity = Pick<VfsIdentity, "contextKey">;
+type LaneIdentity = Pick<VfsIdentity, "contextKey">
 
 interface HeldLane {
-  readonly identity: LaneIdentity;
-  readonly unmapped: boolean;
+  readonly identity: LaneIdentity
+  readonly unmapped: boolean
 }
 
 /**
@@ -14,7 +14,7 @@ interface HeldLane {
  * embedder. Its lanes go back only once the transport is gone or names another lane.
  */
 export class HeldLanes {
-  private readonly held = new Map<number, HeldLane[]>();
+  private readonly held = new Map<number, HeldLane[]>()
 
   constructor(
     /** The context of the lane `pid`'s admitted transport names, if any. */
@@ -24,30 +24,30 @@ export class HeldLanes {
 
   /** True while `pid`'s admitted transport names `identity`'s lane. */
   serves(pid: number, identity: LaneIdentity): boolean {
-    return this.named(pid) === identity.contextKey;
+    return this.named(pid) === identity.contextKey
   }
 
   /** Every Worker that held the lanes stopped: return them now, or once the transport goes. */
   stopped(pid: number, identity: LaneIdentity, unmapped: boolean): void {
     if (!this.serves(pid, identity)) {
-      this.release(identity, unmapped);
-      return;
+      this.release(identity, unmapped)
+      return
     }
-    const held = this.held.get(pid) ?? [];
-    held.push({ identity, unmapped });
-    this.held.set(pid, held);
+    const held = this.held.get(pid) ?? []
+    held.push({ identity, unmapped })
+    this.held.set(pid, held)
   }
 
   /** `pid`'s transport was replaced or dropped: return every held lane it no longer names. */
   transportChanged(pid: number): void {
-    const held = this.held.get(pid);
-    if (!held) return;
-    const named = this.named(pid);
-    const kept = held.filter((lane) => lane.identity.contextKey === named);
-    if (kept.length) this.held.set(pid, kept);
-    else this.held.delete(pid);
+    const held = this.held.get(pid)
+    if (!held) return
+    const named = this.named(pid)
+    const kept = held.filter((lane) => lane.identity.contextKey === named)
+    if (kept.length) this.held.set(pid, kept)
+    else this.held.delete(pid)
     for (const lane of held) {
-      if (lane.identity.contextKey !== named) this.release(lane.identity, lane.unmapped);
+      if (lane.identity.contextKey !== named) this.release(lane.identity, lane.unmapped)
     }
   }
 }

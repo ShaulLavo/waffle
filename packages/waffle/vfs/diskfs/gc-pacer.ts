@@ -21,154 +21,154 @@
  * so a remount still sees garbage left by an earlier session and collects it once quiet.
  */
 
-const BLOCK_BYTES = 4096n;
-const MIB_BLOCKS = (1024n * 1024n) / BLOCK_BYTES;
-const QUIET_MIN_GROWTH_BLOCKS = MIB_BLOCKS;
-const BUSY_MIN_GROWTH_BLOCKS = 8n * MIB_BLOCKS;
+const BLOCK_BYTES = 4096n
+const MIB_BLOCKS = (1024n * 1024n) / BLOCK_BYTES
+const QUIET_MIN_GROWTH_BLOCKS = MIB_BLOCKS
+const BUSY_MIN_GROWTH_BLOCKS = 8n * MIB_BLOCKS
 /** Floor for the capacity-limited busy goal, so a nearly full volume does not collect per commit. */
-const BUSY_FLOOR_BLOCKS = 64n;
-const DEFAULT_IDLE_MS = 1_000;
+const BUSY_FLOOR_BLOCKS = 64n
+const DEFAULT_IDLE_MS = 1_000
 
-export type GcMode = "busy" | "quiet";
+export type GcMode = "busy" | "quiet"
 
 export interface GcPacerHost {
   /** Blocks neither free nor reserved: live data plus garbage not yet collected. */
-  readonly usedBlocks: () => bigint;
+  readonly usedBlocks: () => bigint
   /** The volume's allocation ceiling in blocks. */
-  readonly capacityBlocks: () => bigint;
+  readonly capacityBlocks: () => bigint
   /**
    * Running total of data blocks that deletes and truncations dropped from files. Overwrites
    * also count here and as growth, so the pacer takes the larger of the two, never the sum.
    */
-  readonly droppedBlocks: () => bigint;
+  readonly droppedBlocks: () => bigint
   /** Live blocks found by the last completed collection (persisted across remounts). */
-  readonly liveBlocksAtLastGc: () => bigint;
+  readonly liveBlocksAtLastGc: () => bigint
   /**
    * Whether a persisted extent may hold no live blocks: a busy collection before the last
    * unmount left it for a quiet one. Extents written since the last collection also qualify;
    * the only cost is one quiet collection after the mount goes idle.
    */
-  readonly hasEmptyExtents: () => boolean;
+  readonly hasEmptyExtents: () => boolean
   /** A quiet collection came due with no commit chain turn to run it: start an empty turn. */
-  readonly wake: () => void;
+  readonly wake: () => void
 }
 
 export interface GcPacerOptions {
   /** Quiet period after the last commit before a quiet collection. */
-  readonly idleMs?: number;
+  readonly idleMs?: number
 }
 
 export function gcGrowthGoals(
   liveBlocks: bigint,
   headroomBlocks: bigint,
 ): { readonly quiet: bigint; readonly busy: bigint } {
-  const quarter = liveBlocks / 4n;
-  const quiet = quarter > QUIET_MIN_GROWTH_BLOCKS ? quarter : QUIET_MIN_GROWTH_BLOCKS;
-  const goal = liveBlocks > BUSY_MIN_GROWTH_BLOCKS ? liveBlocks : BUSY_MIN_GROWTH_BLOCKS;
-  const halfHeadroom = headroomBlocks > 0n ? headroomBlocks / 2n : 0n;
-  const limited = goal < halfHeadroom ? goal : halfHeadroom;
-  return { quiet, busy: limited > BUSY_FLOOR_BLOCKS ? limited : BUSY_FLOOR_BLOCKS };
+  const quarter = liveBlocks / 4n
+  const quiet = quarter > QUIET_MIN_GROWTH_BLOCKS ? quarter : QUIET_MIN_GROWTH_BLOCKS
+  const goal = liveBlocks > BUSY_MIN_GROWTH_BLOCKS ? liveBlocks : BUSY_MIN_GROWTH_BLOCKS
+  const halfHeadroom = headroomBlocks > 0n ? headroomBlocks / 2n : 0n
+  const limited = goal < halfHeadroom ? goal : halfHeadroom
+  return { quiet, busy: limited > BUSY_FLOOR_BLOCKS ? limited : BUSY_FLOOR_BLOCKS }
 }
 
 export class GcPacer {
-  private readonly host: GcPacerHost;
-  private readonly idleMs: number;
-  private running = false;
-  private collecting = false;
-  private idleTimer: ReturnType<typeof setTimeout> | undefined;
+  private readonly host: GcPacerHost
+  private readonly idleMs: number
+  private running = false
+  private collecting = false
+  private idleTimer: ReturnType<typeof setTimeout> | undefined
   /** In-use blocks right after the last collection; growth is measured from here. */
-  private baseline = 0n;
-  private droppedBaseline = 0n;
-  private liveBlocks = 0n;
+  private baseline = 0n
+  private droppedBaseline = 0n
+  private liveBlocks = 0n
   /** A quiet collection is owed whatever the growth: a busy one left empty extents, or one was deferred. */
-  private quietOwed = false;
+  private quietOwed = false
   /** A collection the volume should run at its next clean commit chain turn. */
-  due: GcMode | undefined;
+  due: GcMode | undefined
 
   constructor(host: GcPacerHost, options: GcPacerOptions = {}) {
-    this.host = host;
-    this.idleMs = options.idleMs ?? DEFAULT_IDLE_MS;
+    this.host = host
+    this.idleMs = options.idleMs ?? DEFAULT_IDLE_MS
   }
 
   /** Begin pacing a mounted writable volume. Garbage left by earlier sessions counts as growth. */
   start(): void {
-    this.running = true;
-    this.liveBlocks = this.host.liveBlocksAtLastGc();
-    this.baseline = this.liveBlocks;
-    this.droppedBaseline = this.host.droppedBlocks();
-    this.quietOwed = this.host.hasEmptyExtents();
-    this.evaluate(false);
+    this.running = true
+    this.liveBlocks = this.host.liveBlocksAtLastGc()
+    this.baseline = this.liveBlocks
+    this.droppedBaseline = this.host.droppedBlocks()
+    this.quietOwed = this.host.hasEmptyExtents()
+    this.evaluate(false)
   }
 
   /** Stop pacing (volume release). A collection already running finishes on the commit chain. */
   stop(): void {
-    this.running = false;
-    this.due = undefined;
-    this.clearIdleTimer();
+    this.running = false
+    this.due = undefined
+    this.clearIdleTimer()
   }
 
   /** A root was published. Cheap: a few subtractions and comparisons. */
   noteCommit(): void {
-    if (!this.running || this.collecting) return;
-    this.evaluate(true);
+    if (!this.running || this.collecting) return
+    this.evaluate(true)
   }
 
   /** The working epoch was dirty when a quiet collection came due; the next commit re-arms it. */
   deferQuiet(): void {
-    if (this.due !== "quiet") return;
-    this.due = undefined;
-    this.quietOwed = true;
+    if (this.due !== "quiet") return
+    this.due = undefined
+    this.quietOwed = true
   }
 
   collectionStarted(): void {
-    this.collecting = true;
-    this.due = undefined;
-    this.clearIdleTimer();
+    this.collecting = true
+    this.due = undefined
+    this.clearIdleTimer()
   }
 
   /** Measure the next growth from here, whether the collection succeeded or not. */
   collectionFinished(mode: GcMode): void {
-    this.collecting = false;
-    this.liveBlocks = this.host.liveBlocksAtLastGc();
-    this.baseline = this.host.usedBlocks();
-    this.droppedBaseline = this.host.droppedBlocks();
-    this.quietOwed = mode === "busy";
-    if (this.running && this.quietOwed) this.armIdleTimer();
+    this.collecting = false
+    this.liveBlocks = this.host.liveBlocksAtLastGc()
+    this.baseline = this.host.usedBlocks()
+    this.droppedBaseline = this.host.droppedBlocks()
+    this.quietOwed = mode === "busy"
+    if (this.running && this.quietOwed) this.armIdleTimer()
   }
 
   private evaluate(allowBusy: boolean): void {
-    const used = this.host.usedBlocks();
-    const growth = used > this.baseline ? used - this.baseline : 0n;
-    const dropped = this.host.droppedBlocks() - this.droppedBaseline;
-    const capacity = this.host.capacityBlocks();
-    const headroom = capacity > this.baseline ? capacity - this.baseline : 0n;
-    const goals = gcGrowthGoals(this.liveBlocks, headroom);
+    const used = this.host.usedBlocks()
+    const growth = used > this.baseline ? used - this.baseline : 0n
+    const dropped = this.host.droppedBlocks() - this.droppedBaseline
+    const capacity = this.host.capacityBlocks()
+    const headroom = capacity > this.baseline ? capacity - this.baseline : 0n
+    const goals = gcGrowthGoals(this.liveBlocks, headroom)
     if (allowBusy && growth >= goals.busy) {
-      this.clearIdleTimer();
-      this.due = "busy";
-      return;
+      this.clearIdleTimer()
+      this.due = "busy"
+      return
     }
     // Deleting files makes garbage without growing the volume; let it start a quiet collection.
-    if (this.quietOwed || (growth > dropped ? growth : dropped) >= goals.quiet) this.armIdleTimer();
+    if (this.quietOwed || (growth > dropped ? growth : dropped) >= goals.quiet) this.armIdleTimer()
   }
 
   private armIdleTimer(): void {
-    this.clearIdleTimer();
+    this.clearIdleTimer()
     const timer = setTimeout(() => {
-      this.idleTimer = undefined;
-      if (!this.running || this.collecting || this.due) return;
-      this.due = "quiet";
-      this.host.wake();
-    }, this.idleMs);
+      this.idleTimer = undefined
+      if (!this.running || this.collecting || this.due) return
+      this.due = "quiet"
+      this.host.wake()
+    }, this.idleMs)
     // Never keep a host process alive just to collect garbage.
-    (timer as { unref?: () => void }).unref?.();
-    this.idleTimer = timer;
+    ;(timer as { unref?: () => void }).unref?.()
+    this.idleTimer = timer
   }
 
   private clearIdleTimer(): void {
-    if (this.idleTimer === undefined) return;
-    clearTimeout(this.idleTimer);
-    this.idleTimer = undefined;
+    if (this.idleTimer === undefined) return
+    clearTimeout(this.idleTimer)
+    this.idleTimer = undefined
   }
 }
 
@@ -178,29 +178,29 @@ export class GcPacer {
  * Two buckets, so a steady stream of new reads never starves the drain.
  */
 export class ReadEpochs {
-  private epoch = 0;
-  private readonly active = [0, 0];
-  private drained: (() => void) | undefined;
-  private held: Promise<void> | undefined;
-  private admit: (() => void) | undefined;
+  private epoch = 0
+  private readonly active = [0, 0]
+  private drained: (() => void) | undefined
+  private held: Promise<void> | undefined
+  private admit: (() => void) | undefined
 
   enter(): number {
-    const bucket = this.epoch & 1;
-    this.active[bucket]!++;
-    return bucket;
+    const bucket = this.epoch & 1
+    this.active[bucket]!++
+    return bucket
   }
 
   /** True while any read is in flight, whichever epoch it entered. */
   get busy(): boolean {
-    return this.active[0]! + this.active[1]! > 0;
+    return this.active[0]! + this.active[1]! > 0
   }
 
   exit(bucket: number): void {
-    this.active[bucket]!--;
-    if (this.active[bucket] !== 0 || bucket === (this.epoch & 1)) return;
-    const resolve = this.drained;
-    this.drained = undefined;
-    resolve?.();
+    this.active[bucket]!--
+    if (this.active[bucket] !== 0 || bucket === (this.epoch & 1)) return
+    const resolve = this.drained
+    this.drained = undefined
+    resolve?.()
   }
 
   /**
@@ -210,15 +210,15 @@ export class ReadEpochs {
    */
   holdNewReads(): void {
     this.held ??= new Promise((resolve) => {
-      this.admit = resolve;
-    });
+      this.admit = resolve
+    })
   }
 
   admitReads(): void {
-    const admit = this.admit;
-    this.held = undefined;
-    this.admit = undefined;
-    admit?.();
+    const admit = this.admit
+    this.held = undefined
+    this.admit = undefined
+    admit?.()
   }
 
   /**
@@ -226,22 +226,22 @@ export class ReadEpochs {
    * writer rewrites no further page in place once the read is queued.
    */
   async run<T>(read: () => Promise<T>): Promise<T> {
-    const bucket = this.enter();
+    const bucket = this.enter()
     try {
-      if (this.held) await this.held;
-      return await read();
+      if (this.held) await this.held
+      return await read()
     } finally {
-      this.exit(bucket);
+      this.exit(bucket)
     }
   }
 
   /** Resolves once every read that entered before this call has exited. Callers serialize. */
   drain(): Promise<void> {
-    const previous = this.epoch & 1;
-    this.epoch++;
-    if (this.active[previous] === 0) return Promise.resolve();
+    const previous = this.epoch & 1
+    this.epoch++
+    if (this.active[previous] === 0) return Promise.resolve()
     return new Promise((resolve) => {
-      this.drained = resolve;
-    });
+      this.drained = resolve
+    })
   }
 }

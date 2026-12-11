@@ -1,11 +1,11 @@
-import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
-import { relative, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
-import { verifyWasiGuest } from "./program-build-tools.ts";
-import { programBytesIdentity } from "./program-derivation.ts";
-import { programLocaleImplementation, readProgramLocaleProof } from "./program-locales/prepare.ts";
-import { admitProgramPackage } from "./program-package.ts";
+import assert from "node:assert/strict"
+import { chmodSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs"
+import { relative, resolve } from "node:path"
+import { pathToFileURL } from "node:url"
+import { verifyWasiGuest } from "./program-build-tools.ts"
+import { programBytesIdentity } from "./program-derivation.ts"
+import { programLocaleImplementation, readProgramLocaleProof } from "./program-locales/prepare.ts"
+import { admitProgramPackage } from "./program-package.ts"
 import {
   assertExactRegularFiles,
   assertRealDirectory,
@@ -16,47 +16,47 @@ import {
   sha256,
   stagedProgramFamilies,
   type StagedProgramFamily,
-} from "./staged-cache-snapshot.ts";
+} from "./staged-cache-snapshot.ts"
 
 export interface RawProgramSpec {
   /** Logical program name matching `dist/<name>-program.json`. */
-  readonly name: string;
+  readonly name: string
   /** Filename inside the family's raw build output directory. */
-  readonly rawFile: string;
+  readonly rawFile: string
 }
 
 export interface NativeOutputSpec {
   /** Workspace-relative directory containing native oracle files. */
-  readonly directory: string;
+  readonly directory: string
   /** Executable filename inside `directory` (restored with mode 0o755). */
-  readonly executable: string;
+  readonly executable: string
   /** Optional JSON receipt filename whose `executableSha256` binds `executable`. */
-  readonly receipt?: string;
+  readonly receipt?: string
 }
 
 export interface FamilySnapshotSpec {
-  readonly family: StagedProgramFamily;
-  readonly packageDir: string;
-  readonly rawDir: string;
-  readonly rawPrograms: readonly RawProgramSpec[];
-  readonly usesLocales: boolean;
+  readonly family: StagedProgramFamily
+  readonly packageDir: string
+  readonly rawDir: string
+  readonly rawPrograms: readonly RawProgramSpec[]
+  readonly usesLocales: boolean
   /** Generated recipe files excluded from the snapshot and regenerated fresh before pack. */
-  readonly excludedDistFiles: readonly string[];
-  readonly recreatePublic: boolean;
-  readonly forkProfile?: "required";
-  readonly native?: NativeOutputSpec;
+  readonly excludedDistFiles: readonly string[]
+  readonly recreatePublic: boolean
+  readonly forkProfile?: "required"
+  readonly native?: NativeOutputSpec
 }
 
 export interface ProgramSnapshotOptions {
-  readonly root?: string;
-  readonly pkgRoot?: string;
-  readonly rawDir?: string;
-  readonly nativeDir?: string;
-  readonly verifier?: typeof verifyWasiGuest;
-  readonly localeProof?: (rawPath: string, name: string) => unknown;
+  readonly root?: string
+  readonly pkgRoot?: string
+  readonly rawDir?: string
+  readonly nativeDir?: string
+  readonly verifier?: typeof verifyWasiGuest
+  readonly localeProof?: (rawPath: string, name: string) => unknown
 }
 
-const workspaceRoot = resolve(import.meta.dirname, "..");
+const workspaceRoot = resolve(import.meta.dirname, "..")
 
 export const familySnapshotSpecs: Readonly<Record<StagedProgramFamily, FamilySnapshotSpec>> = {
   tar: {
@@ -153,22 +153,22 @@ export const familySnapshotSpecs: Readonly<Record<StagedProgramFamily, FamilySna
     excludedDistFiles: ["dist/THIRD_PARTY_NOTICES.txt"],
     recreatePublic: true,
   },
-};
+}
 
 function resolvedPaths(spec: FamilySnapshotSpec, options: ProgramSnapshotOptions) {
-  const root = resolve(options.root ?? workspaceRoot);
-  const pkgRoot = resolve(options.pkgRoot ?? resolve(root, spec.packageDir));
-  const rawDir = resolve(options.rawDir ?? resolve(root, spec.rawDir));
+  const root = resolve(options.root ?? workspaceRoot)
+  const pkgRoot = resolve(options.pkgRoot ?? resolve(root, spec.packageDir))
+  const rawDir = resolve(options.rawDir ?? resolve(root, spec.rawDir))
   const nativeDir = spec.native
     ? resolve(options.nativeDir ?? resolve(root, spec.native.directory))
-    : undefined;
+    : undefined
   return {
     pkgRoot,
     rawDir,
     distDir: resolve(pkgRoot, "dist"),
     publicDir: resolve(pkgRoot, "public/programs"),
     nativeDir,
-  };
+  }
 }
 
 function assertSnapshotDisjoint(
@@ -176,50 +176,50 @@ function assertSnapshotDisjoint(
   spec: FamilySnapshotSpec,
   options: ProgramSnapshotOptions,
 ): void {
-  const { pkgRoot, rawDir, distDir, publicDir, nativeDir } = resolvedPaths(spec, options);
-  const paths = [pkgRoot, rawDir, distDir, publicDir].concat(nativeDir ? [nativeDir] : []);
+  const { pkgRoot, rawDir, distDir, publicDir, nativeDir } = resolvedPaths(spec, options)
+  const paths = [pkgRoot, rawDir, distDir, publicDir].concat(nativeDir ? [nativeDir] : [])
   for (const workspacePath of paths) {
     assert.ok(
       isDisjointPath(snapshotDir, workspacePath),
       `${spec.family} staged snapshot ${snapshotDir} must be disjoint from ${workspacePath}`,
-    );
+    )
   }
 }
 
-export function familyStagedRecipeFiles(
-  family: StagedProgramFamily,
-  pkgRoot: string,
-): string[] {
-  const spec = familySnapshotSpecs[family];
+export function familyStagedRecipeFiles(family: StagedProgramFamily, pkgRoot: string): string[] {
+  const spec = familySnapshotSpecs[family]
   const recipe = JSON.parse(readFileSync(resolve(pkgRoot, "package-artifacts.json"), "utf8")) as {
-    files: unknown;
-  };
+    files: unknown
+  }
   assert.ok(
     Array.isArray(recipe.files) && recipe.files.every((entry) => typeof entry === "string"),
     `${family} package-artifacts.json files must be a string list`,
-  );
-  const excluded = new Set(spec.excludedDistFiles);
-  return recipe.files.filter((entry) => !excluded.has(entry));
+  )
+  const excluded = new Set(spec.excludedDistFiles)
+  return recipe.files.filter((entry) => !excluded.has(entry))
 }
 
 function expectedDistFileNames(spec: FamilySnapshotSpec, recipeFiles: readonly string[]): string[] {
-  const excluded = new Set(spec.excludedDistFiles);
-  const names = new Set<string>();
+  const excluded = new Set(spec.excludedDistFiles)
+  const names = new Set<string>()
   for (const entry of recipeFiles) {
-    assert.ok(entry.startsWith("dist/"), `Unexpected non-dist ${spec.family} recipe entry: ${entry}`);
+    assert.ok(
+      entry.startsWith("dist/"),
+      `Unexpected non-dist ${spec.family} recipe entry: ${entry}`,
+    )
     assert.ok(
       !excluded.has(entry),
       `${spec.family} snapshot must not cache regenerated file: ${entry}`,
-    );
-    const rel = entry.slice("dist/".length);
-    assert.ok(rel.length > 0 && !rel.includes("/"), `Unexpected nested dist entry: ${entry}`);
-    names.add(rel);
+    )
+    const rel = entry.slice("dist/".length)
+    assert.ok(rel.length > 0 && !rel.includes("/"), `Unexpected nested dist entry: ${entry}`)
+    names.add(rel)
     if (rel.endsWith(".wasm")) {
-      names.add(`${rel}.gz`);
-      names.add(`${rel}.br`);
+      names.add(`${rel}.gz`)
+      names.add(`${rel}.br`)
     }
   }
-  return Array.from(names).toSorted();
+  return Array.from(names).toSorted()
 }
 
 function expectedRawFileNames(spec: FamilySnapshotSpec): string[] {
@@ -227,39 +227,39 @@ function expectedRawFileNames(spec: FamilySnapshotSpec): string[] {
     .flatMap((program) =>
       spec.usesLocales ? [program.rawFile, `${program.rawFile}.locales.json`] : [program.rawFile],
     )
-    .toSorted();
+    .toSorted()
 }
 
 function expectedNativeFileNames(spec: FamilySnapshotSpec): string[] {
-  if (!spec.native) return [];
+  if (!spec.native) return []
   return spec.native.receipt
     ? [spec.native.executable, spec.native.receipt].toSorted()
-    : [spec.native.executable];
+    : [spec.native.executable]
 }
 
 function verifyLocaleProof(rawPath: string, name: string, family: StagedProgramFamily): void {
-  const proof = readProgramLocaleProof(rawPath, name);
+  const proof = readProgramLocaleProof(rawPath, name)
   assert.ok(
     proof &&
       typeof proof === "object" &&
       "selection" in proof &&
       typeof proof.selection === "string",
     `${family} locale proof missing selection string: ${name}`,
-  );
-  const selection: unknown = JSON.parse(proof.selection);
+  )
+  const selection: unknown = JSON.parse(proof.selection)
   assert.ok(
     selection &&
       typeof selection === "object" &&
       "implementation" in selection &&
       "ownedSource" in selection,
     `${family} locale selection missing required fields: ${name}`,
-  );
+  )
   assert.deepEqual(
     selection.implementation,
     programLocaleImplementation(),
     `${family} locale implementation changed: ${name}`,
-  );
-  assert.equal(selection.ownedSource, null, `Unexpected owned locale source for ${family}/${name}`);
+  )
+  assert.equal(selection.ownedSource, null, `Unexpected owned locale source for ${family}/${name}`)
 }
 
 function verifyRawProgram(
@@ -268,57 +268,61 @@ function verifyRawProgram(
   program: RawProgramSpec,
   options: ProgramSnapshotOptions,
 ): void {
-  const verifier = options.verifier ?? verifyWasiGuest;
-  const rawPath = resolve(snapshotDir, "raw", program.rawFile);
-  const rawBytes = assertRegularFile(rawPath, `Raw ${spec.family} guest ${program.name}`);
+  const verifier = options.verifier ?? verifyWasiGuest
+  const rawPath = resolve(snapshotDir, "raw", program.rawFile)
+  const rawBytes = assertRegularFile(rawPath, `Raw ${spec.family} guest ${program.name}`)
   verifier(rawPath, {
     commandCwd: "shared",
     ...(spec.forkProfile ? { forkProfile: spec.forkProfile } : {}),
-  });
+  })
   if (spec.usesLocales) {
-    assertRegularFile(`${rawPath}.locales.json`, `${spec.family} locale proof ${program.name}`);
-    if (options.localeProof) options.localeProof(rawPath, program.name);
-    else verifyLocaleProof(rawPath, program.name, spec.family);
+    assertRegularFile(`${rawPath}.locales.json`, `${spec.family} locale proof ${program.name}`)
+    if (options.localeProof) options.localeProof(rawPath, program.name)
+    else verifyLocaleProof(rawPath, program.name, spec.family)
   }
-  const receiptPath = resolve(snapshotDir, "dist", `${program.name}-program.json`);
+  const receiptPath = resolve(snapshotDir, "dist", `${program.name}-program.json`)
   const receipt: unknown = JSON.parse(
     assertRegularFile(receiptPath, `${spec.family} receipt ${program.name}`).toString(),
-  );
+  )
   assert.ok(
     receipt && typeof receipt === "object" && "input" in receipt,
     `${spec.family} receipt missing input identity: ${program.name}`,
-  );
+  )
   assert.deepEqual(
     receipt.input,
     programBytesIdentity(rawBytes),
     `${spec.family} raw guest does not match staged receipt input: ${program.name}`,
-  );
+  )
 }
 
 function verifyNativeOutputs(snapshotDir: string, spec: FamilySnapshotSpec): void {
-  if (!spec.native) return;
-  const nativeRoot = resolve(snapshotDir, "native");
-  assertExactRegularFiles(nativeRoot, expectedNativeFileNames(spec), `${spec.family} staged native/`);
+  if (!spec.native) return
+  const nativeRoot = resolve(snapshotDir, "native")
+  assertExactRegularFiles(
+    nativeRoot,
+    expectedNativeFileNames(spec),
+    `${spec.family} staged native/`,
+  )
   const exeBytes = assertRegularFile(
     resolve(nativeRoot, spec.native.executable),
     `${spec.family} native executable ${spec.native.executable}`,
-  );
-  if (!spec.native.receipt) return;
+  )
+  if (!spec.native.receipt) return
   const receipt: unknown = JSON.parse(
     assertRegularFile(
       resolve(nativeRoot, spec.native.receipt),
       `${spec.family} native receipt ${spec.native.receipt}`,
     ).toString(),
-  );
+  )
   assert.ok(
     receipt && typeof receipt === "object" && "executableSha256" in receipt,
     `${spec.family} native receipt missing executableSha256`,
-  );
+  )
   assert.equal(
     receipt.executableSha256,
     sha256(exeBytes),
     `${spec.family} native executable hash does not match receipt`,
-  );
+  )
 }
 
 /** Verifies a disjoint staged family snapshot in-place before modifying workspace paths. */
@@ -327,45 +331,41 @@ export function verifyProgramSnapshot(
   snapshotDirectory: string,
   options: ProgramSnapshotOptions = {},
 ): string[] {
-  const spec = familySnapshotSpecs[family];
-  const snapshotDir = resolve(snapshotDirectory);
-  assertSnapshotDisjoint(snapshotDir, spec, options);
-  assertRealDirectory(snapshotDir, `${family} staged snapshot`);
+  const spec = familySnapshotSpecs[family]
+  const snapshotDir = resolve(snapshotDirectory)
+  assertSnapshotDisjoint(snapshotDir, spec, options)
+  assertRealDirectory(snapshotDir, `${family} staged snapshot`)
 
-  const expectedRoots = spec.native ? ["dist", "native", "raw"] : ["dist", "raw"];
+  const expectedRoots = spec.native ? ["dist", "native", "raw"] : ["dist", "raw"]
   assert.deepEqual(
     readdirSync(snapshotDir).toSorted(),
     expectedRoots,
     `${family} staged snapshot root entries mismatch`,
-  );
+  )
 
-  const { pkgRoot } = resolvedPaths(spec, options);
-  const recipeFiles = familyStagedRecipeFiles(family, pkgRoot);
-  const expectedDistNames = expectedDistFileNames(spec, recipeFiles);
+  const { pkgRoot } = resolvedPaths(spec, options)
+  const recipeFiles = familyStagedRecipeFiles(family, pkgRoot)
+  const expectedDistNames = expectedDistFileNames(spec, recipeFiles)
   assertExactRegularFiles(
     resolve(snapshotDir, "raw"),
     expectedRawFileNames(spec),
     `${family} staged raw/`,
-  );
-  assertExactRegularFiles(
-    resolve(snapshotDir, "dist"),
-    expectedDistNames,
-    `${family} staged dist/`,
-  );
+  )
+  assertExactRegularFiles(resolve(snapshotDir, "dist"), expectedDistNames, `${family} staged dist/`)
 
   const admitted = admitProgramPackage(snapshotDir, {
     requireCompanions: true,
     files: recipeFiles,
-  });
-  const expectedDistPaths = expectedDistNames.map((entry) => `dist/${entry}`).toSorted();
+  })
+  const expectedDistPaths = expectedDistNames.map((entry) => `dist/${entry}`).toSorted()
   assert.deepEqual(
     admitted.toSorted(),
     expectedDistPaths,
     `${family} admitted dist/ inventory differs from expected recipe closure`,
-  );
-  for (const program of spec.rawPrograms) verifyRawProgram(snapshotDir, spec, program, options);
-  verifyNativeOutputs(snapshotDir, spec);
-  return admitted;
+  )
+  for (const program of spec.rawPrograms) verifyRawProgram(snapshotDir, spec, program, options)
+  verifyNativeOutputs(snapshotDir, spec)
+  return admitted
 }
 
 function recreatePublicPrograms(
@@ -373,19 +373,19 @@ function recreatePublicPrograms(
   publicDir: string,
   admitted: readonly string[],
 ): void {
-  rmSync(publicDir, { recursive: true, force: true });
-  mkdirSync(publicDir, { recursive: true });
+  rmSync(publicDir, { recursive: true, force: true })
+  mkdirSync(publicDir, { recursive: true })
   for (const entry of admitted) {
-    assert.ok(entry.startsWith("dist/"), `Unexpected non-dist asset: ${entry}`);
-    const rel = relative("dist", entry);
-    const source = resolve(distDir, rel);
-    const destination = resolve(publicDir, rel);
-    copyTreeFile(source, destination);
+    assert.ok(entry.startsWith("dist/"), `Unexpected non-dist asset: ${entry}`)
+    const rel = relative("dist", entry)
+    const source = resolve(distDir, rel)
+    const destination = resolve(publicDir, rel)
+    copyTreeFile(source, destination)
     assert.deepEqual(
       readFileSync(destination),
       readFileSync(source),
       `Recreated public/programs asset differs from verified dist/: ${rel}`,
-    );
+    )
   }
 }
 
@@ -395,35 +395,35 @@ export function restoreProgramSnapshot(
   snapshotDirectory: string,
   options: ProgramSnapshotOptions = {},
 ): string[] {
-  const spec = familySnapshotSpecs[family];
-  const snapshotDir = resolve(snapshotDirectory);
-  const admitted = verifyProgramSnapshot(family, snapshotDir, options);
-  const { rawDir, distDir, publicDir, nativeDir } = resolvedPaths(spec, options);
+  const spec = familySnapshotSpecs[family]
+  const snapshotDir = resolve(snapshotDirectory)
+  const admitted = verifyProgramSnapshot(family, snapshotDir, options)
+  const { rawDir, distDir, publicDir, nativeDir } = resolvedPaths(spec, options)
 
-  rmSync(rawDir, { recursive: true, force: true });
-  rmSync(distDir, { recursive: true, force: true });
-  mkdirSync(rawDir, { recursive: true });
-  mkdirSync(distDir, { recursive: true });
+  rmSync(rawDir, { recursive: true, force: true })
+  rmSync(distDir, { recursive: true, force: true })
+  mkdirSync(rawDir, { recursive: true })
+  mkdirSync(distDir, { recursive: true })
 
   for (const rawFile of expectedRawFileNames(spec)) {
-    copyTreeFile(resolve(snapshotDir, "raw", rawFile), resolve(rawDir, rawFile));
+    copyTreeFile(resolve(snapshotDir, "raw", rawFile), resolve(rawDir, rawFile))
   }
   for (const entry of admitted) {
-    const rel = relative("dist", entry);
-    copyTreeFile(resolve(snapshotDir, "dist", rel), resolve(distDir, rel));
+    const rel = relative("dist", entry)
+    copyTreeFile(resolve(snapshotDir, "dist", rel), resolve(distDir, rel))
   }
-  if (spec.recreatePublic) recreatePublicPrograms(distDir, publicDir, admitted);
+  if (spec.recreatePublic) recreatePublicPrograms(distDir, publicDir, admitted)
 
   if (spec.native && nativeDir) {
-    rmSync(nativeDir, { recursive: true, force: true });
-    mkdirSync(nativeDir, { recursive: true });
+    rmSync(nativeDir, { recursive: true, force: true })
+    mkdirSync(nativeDir, { recursive: true })
     for (const file of expectedNativeFileNames(spec)) {
-      const target = resolve(nativeDir, file);
-      copyTreeFile(resolve(snapshotDir, "native", file), target);
-      if (file === spec.native.executable) chmodSync(target, 0o755);
+      const target = resolve(nativeDir, file)
+      copyTreeFile(resolve(snapshotDir, "native", file), target)
+      if (file === spec.native.executable) chmodSync(target, 0o755)
     }
   }
-  return admitted;
+  return admitted
 }
 
 /** Populates a disjoint snapshot from fresh workspace outputs and verifies it before caching. */
@@ -432,55 +432,55 @@ export function populateProgramSnapshot(
   snapshotDirectory: string,
   options: ProgramSnapshotOptions = {},
 ): string[] {
-  const spec = familySnapshotSpecs[family];
-  const snapshotDir = resolve(snapshotDirectory);
-  assertSnapshotDisjoint(snapshotDir, spec, options);
-  const { pkgRoot, rawDir, distDir, nativeDir } = resolvedPaths(spec, options);
-  const recipeFiles = familyStagedRecipeFiles(family, pkgRoot);
-  const distNames = expectedDistFileNames(spec, recipeFiles);
+  const spec = familySnapshotSpecs[family]
+  const snapshotDir = resolve(snapshotDirectory)
+  assertSnapshotDisjoint(snapshotDir, spec, options)
+  const { pkgRoot, rawDir, distDir, nativeDir } = resolvedPaths(spec, options)
+  const recipeFiles = familyStagedRecipeFiles(family, pkgRoot)
+  const distNames = expectedDistFileNames(spec, recipeFiles)
 
-  rmSync(snapshotDir, { recursive: true, force: true });
-  mkdirSync(resolve(snapshotDir, "raw"), { recursive: true });
-  mkdirSync(resolve(snapshotDir, "dist"), { recursive: true });
+  rmSync(snapshotDir, { recursive: true, force: true })
+  mkdirSync(resolve(snapshotDir, "raw"), { recursive: true })
+  mkdirSync(resolve(snapshotDir, "dist"), { recursive: true })
 
   for (const rawFile of expectedRawFileNames(spec)) {
-    const source = resolve(rawDir, rawFile);
-    assertRegularFile(source, `Workspace ${family} raw output ${rawFile}`);
-    copyTreeFile(source, resolve(snapshotDir, "raw", rawFile));
+    const source = resolve(rawDir, rawFile)
+    assertRegularFile(source, `Workspace ${family} raw output ${rawFile}`)
+    copyTreeFile(source, resolve(snapshotDir, "raw", rawFile))
   }
   for (const distName of distNames) {
-    const source = resolve(distDir, distName);
-    assertRegularFile(source, `Workspace ${family} dist output ${distName}`);
-    copyTreeFile(source, resolve(snapshotDir, "dist", distName));
+    const source = resolve(distDir, distName)
+    assertRegularFile(source, `Workspace ${family} dist output ${distName}`)
+    copyTreeFile(source, resolve(snapshotDir, "dist", distName))
   }
   if (spec.native && nativeDir) {
-    mkdirSync(resolve(snapshotDir, "native"), { recursive: true });
+    mkdirSync(resolve(snapshotDir, "native"), { recursive: true })
     for (const file of expectedNativeFileNames(spec)) {
-      const source = resolve(nativeDir, file);
-      assertRegularFile(source, `Workspace ${family} native output ${file}`);
-      copyTreeFile(source, resolve(snapshotDir, "native", file));
+      const source = resolve(nativeDir, file)
+      assertRegularFile(source, `Workspace ${family} native output ${file}`)
+      copyTreeFile(source, resolve(snapshotDir, "native", file))
     }
   }
 
-  return verifyProgramSnapshot(family, snapshotDir, options);
+  return verifyProgramSnapshot(family, snapshotDir, options)
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  const [command, family, snapshotDir] = process.argv.slice(2);
+  const [command, family, snapshotDir] = process.argv.slice(2)
   assert.ok(
     command && family && snapshotDir && isStagedProgramFamily(family),
     `Usage: node tools/program-staged-cache.ts <verify|restore|populate> <${stagedProgramFamilies.join("|")}> <snapshot-dir>`,
-  );
+  )
   if (command === "verify") {
-    const admitted = verifyProgramSnapshot(family, snapshotDir);
-    console.log(`Verified ${family} staged snapshot (${admitted.length} dist files)`);
+    const admitted = verifyProgramSnapshot(family, snapshotDir)
+    console.log(`Verified ${family} staged snapshot (${admitted.length} dist files)`)
   } else if (command === "restore") {
-    const admitted = restoreProgramSnapshot(family, snapshotDir);
-    console.log(`Restored ${family} staged snapshot (${admitted.length} dist files)`);
+    const admitted = restoreProgramSnapshot(family, snapshotDir)
+    console.log(`Restored ${family} staged snapshot (${admitted.length} dist files)`)
   } else if (command === "populate") {
-    const admitted = populateProgramSnapshot(family, snapshotDir);
-    console.log(`Populated ${family} staged snapshot (${admitted.length} dist files)`);
+    const admitted = populateProgramSnapshot(family, snapshotDir)
+    console.log(`Populated ${family} staged snapshot (${admitted.length} dist files)`)
   } else {
-    throw new Error(`Unknown command: ${command}`);
+    throw new Error(`Unknown command: ${command}`)
   }
 }

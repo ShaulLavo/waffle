@@ -1,6 +1,6 @@
-import { startStatus, type OutcomeWord } from "../proc/outcome.js";
-import { readStartProgress, type StartProgressStep } from "./worker/memory.js";
-import type { ProcessLifecycle } from "../proc/types.js";
+import { startStatus, type OutcomeWord } from "../proc/outcome.js"
+import { readStartProgress, type StartProgressStep } from "./worker/memory.js"
+import type { ProcessLifecycle } from "../proc/types.js"
 
 /**
  * Steps of one process start, in order. See docs/process-observation.md, "Start states".
@@ -16,7 +16,7 @@ export type ProcessStartStep =
   | StartProgressStep
   | "memory-bound"
   | "instantiated"
-  | "running";
+  | "running"
 
 const steps: readonly ProcessStartStep[] = [
   "launching",
@@ -32,29 +32,29 @@ const steps: readonly ProcessStartStep[] = [
   "memory-bound",
   "instantiated",
   "running",
-];
+]
 
 /** An authority-free snapshot of one live process start. */
 export interface ProcessStartState {
-  readonly pid: number;
-  readonly parentPid: number;
-  readonly job: number;
-  readonly generation: number;
-  readonly executable: string;
+  readonly pid: number
+  readonly parentPid: number
+  readonly job: number
+  readonly generation: number
+  readonly executable: string
   /** The latest step reached, in start order. */
-  readonly step: ProcessStartStep;
+  readonly step: ProcessStartStep
   /** `performance.now()` milliseconds for each step the page saw. */
-  readonly at: Readonly<Partial<Record<ProcessStartStep, number>>>;
+  readonly at: Readonly<Partial<Record<ProcessStartStep, number>>>
 }
 
 /** One small record per launch. The broker stamps it at points it already passes. */
 export interface ProcessStartRecord {
-  readonly pid: number;
-  readonly parentPid: number;
-  readonly job: number;
-  readonly generation: number;
-  readonly executable: string;
-  readonly at: Partial<Record<ProcessStartStep, number>>;
+  readonly pid: number
+  readonly parentPid: number
+  readonly job: number
+  readonly generation: number
+  readonly executable: string
+  readonly at: Partial<Record<ProcessStartStep, number>>
 }
 
 export function processStartRecord(context: ProcessLifecycle): ProcessStartRecord {
@@ -65,19 +65,19 @@ export function processStartRecord(context: ProcessLifecycle): ProcessStartRecor
     generation: context.generation,
     executable: context.request.executable,
     at: { launching: performance.now() },
-  };
+  }
 }
 
 export function markStart(record: ProcessStartRecord, step: ProcessStartStep): void {
-  record.at[step] ??= performance.now();
+  record.at[step] ??= performance.now()
 }
 
 function entered(outcome: OutcomeWord): boolean {
   try {
-    return startStatus(outcome) === 0;
+    return startStatus(outcome) === 0
   } catch {
     // A collected row has no start left to observe.
-    return false;
+    return false
   }
 }
 
@@ -91,16 +91,16 @@ export function observeStart(
   outcome: OutcomeWord,
   instantiated = false,
 ): void {
-  if (record.at.running !== undefined) return;
+  if (record.at.running !== undefined) return
   if (record.at["memory-bound"] === undefined) {
-    const sample = Atomics.load(memory, 0);
-    const progress = readStartProgress(sample);
-    if (progress) record.at[progress.step] ??= progress.at;
-    if (sample >= 0n) markStart(record, "memory-bound");
+    const sample = Atomics.load(memory, 0)
+    const progress = readStartProgress(sample)
+    if (progress) record.at[progress.step] ??= progress.at
+    if (sample >= 0n) markStart(record, "memory-bound")
   }
   // Stamp in start order, so one message that shows several steps keeps their times ordered.
-  if (instantiated) markStart(record, "instantiated");
-  if (entered(outcome)) markStart(record, "running");
+  if (instantiated) markStart(record, "instantiated")
+  if (entered(outcome)) markStart(record, "running")
 }
 
 /**
@@ -113,14 +113,14 @@ export function startMessage(
   memory: BigInt64Array,
   outcome: OutcomeWord,
 ): void {
-  if (record.at.running !== undefined) return;
-  markStart(record, "worker-started");
-  observeStart(record, memory, outcome, data?.type === "phase" && data.name === "instantiate");
+  if (record.at.running !== undefined) return
+  markStart(record, "worker-started")
+  observeStart(record, memory, outcome, data?.type === "phase" && data.name === "instantiate")
 }
 
 export function startSnapshot(record: ProcessStartRecord): ProcessStartState {
-  let step: ProcessStartStep = "launching";
-  for (const candidate of steps) if (record.at[candidate] !== undefined) step = candidate;
+  let step: ProcessStartStep = "launching"
+  for (const candidate of steps) if (record.at[candidate] !== undefined) step = candidate
   return {
     pid: record.pid,
     parentPid: record.parentPid,
@@ -129,5 +129,5 @@ export function startSnapshot(record: ProcessStartRecord): ProcessStartState {
     executable: record.executable,
     step,
     at: { ...record.at },
-  };
+  }
 }

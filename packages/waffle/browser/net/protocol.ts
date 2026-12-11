@@ -8,21 +8,21 @@
 // while it runs: everything flowing towards it goes through the ring (see ring.ts), and `poll` sleeps
 // on the ring with Atomics.wait. Sending works fine from a blocked thread, so requests use postMessage.
 
-import { objectFreeze } from "../../proc/intrinsics/core.js";
-import type { NetLookupOptions } from "./address.js";
-import type { IpFamily } from "./net-constants.js";
+import { objectFreeze } from "../../proc/intrinsics/core.js"
+import type { NetLookupOptions } from "./address.js"
+import type { IpFamily } from "./net-constants.js"
 
 /** Results of the bun_wasm host functions (docs/host-abi.md). */
-export const OK = 0;
+export const OK = 0
 /** The helper accepted an outbound connect and will publish Open or Error later. */
-export const TCP_PENDING = 1;
-export const ERROR = -1;
-export const AGAIN = -2;
-export const BADF = -3;
-export const UNSUPPORTED = -4;
+export const TCP_PENDING = 1
+export const ERROR = -1
+export const AGAIN = -2
+export const BADF = -3
+export const UNSUPPORTED = -4
 
 /** Request type of a fetch, also the kind of its host-side handle. */
-export const FETCH = "fetch";
+export const FETCH = "fetch"
 
 /** The `type` of every request the bun worker posts to the helper (fetch is `FETCH`). */
 export const NetRequestType = objectFreeze({
@@ -41,7 +41,7 @@ export const NetRequestType = objectFreeze({
   UNIX_LISTEN: "unix-listen",
   UNIX_CONNECT: "unix-connect",
   UNIX_CLOSE: "unix-close",
-} as const);
+} as const)
 
 /** Event kinds in the ring. */
 export const Kind = {
@@ -67,47 +67,47 @@ export const Kind = {
   LookupHead: 11,
   /** Outbound connector stream opened (JSON { local, peer }). */
   Open: 12,
-} as const;
-export type Kind = (typeof Kind)[keyof typeof Kind];
+} as const
+export type Kind = (typeof Kind)[keyof typeof Kind]
 
 /** Fetch Data records are already content-decoded; Content-Encoding describes the wire body.
  * Consumers must not decode again from the header. No bodyEncoding marker is emitted. */
 export interface FetchHead {
-  status: number;
-  statusText: string;
-  url: string;
-  redirected: boolean;
-  headers: [string, string][];
+  status: number
+  statusText: string
+  url: string
+  redirected: boolean
+  headers: [string, string][]
 }
 
 export interface NetError {
-  name: string;
-  message: string;
-  code?: string;
-  syscall?: string;
-  hostname?: string;
-  address?: string;
-  port?: number;
+  name: string
+  message: string
+  code?: string
+  syscall?: string
+  hostname?: string
+  address?: string
+  port?: number
 }
 
 export interface PeerAddr {
-  address: string;
-  port: number;
-  family: IpFamily;
+  address: string
+  port: number
+  family: IpFamily
 }
 
 /** Pathname socket address. `null` is an unnamed endpoint (the client side of a connection). */
 interface UnixAddr {
-  family: "Unix";
-  path: string | null;
+  family: "Unix"
+  path: string | null
 }
 
-export type SocketAddr = PeerAddr | UnixAddr;
+export type SocketAddr = PeerAddr | UnixAddr
 
 export interface NewConn {
-  conn: number;
-  peer: SocketAddr;
-  local: SocketAddr;
+  conn: number
+  peer: SocketAddr
+  local: SocketAddr
 }
 
 /** unix-* replies use status OK or ERROR; on ERROR the value is a WASI errno. */
@@ -120,29 +120,29 @@ export type TcpCommand =
   | { type: typeof NetRequestType.UNIX_LISTEN; id: number; path: string; unlinkOnClose: boolean }
   | { type: typeof NetRequestType.UNIX_CONNECT; id: number; path: string }
   /** Acknowledged path-listener close: replies after the requested unlink settles. */
-  | { type: typeof NetRequestType.UNIX_CLOSE; id: number };
+  | { type: typeof NetRequestType.UNIX_CLOSE; id: number }
 
-export type TcpRequest = TcpCommand & { reply: SharedArrayBuffer };
+export type TcpRequest = TcpCommand & { reply: SharedArrayBuffer }
 
 export type NetRequest =
   | TcpRequest
   | {
-      type: typeof NetRequestType.LOOKUP;
-      id: number;
-      hostname: string;
-      options: NetLookupOptions;
+      type: typeof NetRequestType.LOOKUP
+      id: number
+      hostname: string
+      options: NetLookupOptions
     }
   | { type: typeof NetRequestType.TCP_READ; id: number; bytes: number }
   | { type: typeof NetRequestType.TCP_ACCEPT; id: number; listener: number }
   | { type: typeof NetRequestType.SHUTDOWN; id: number }
   | {
-      type: typeof FETCH;
-      id: number;
-      method: string;
-      url: string;
-      headers: [string, string][];
-      body: Uint8Array | null;
-      redirect: RequestRedirect;
+      type: typeof FETCH
+      id: number
+      method: string
+      url: string
+      headers: [string, string][]
+      body: Uint8Array | null
+      redirect: RequestRedirect
     }
   /** The guest consumed `bytes` of a fetch body: the helper may send that much more. */
   | { type: typeof NetRequestType.ACK; id: number; bytes: number }
@@ -150,16 +150,16 @@ export type NetRequest =
   | { type: typeof NetRequestType.CLOSE; id: number }
   | { type: typeof NetRequestType.LISTEN; id: number; port: number; host: string }
   /** Response bytes the guest wrote on a virtual connection. */
-  | { type: typeof NetRequestType.WRITE; id: number; data: Uint8Array };
+  | { type: typeof NetRequestType.WRITE; id: number; data: Uint8Array }
 
 /**
  * Handles are unique per process. The guest side allocates fetch and listener handles from 1 up;
  * the helper allocates connection handles from CONN_BASE up, so neither has to ask the other.
  */
-export const CONN_BASE = 0x4000_0000;
+export const CONN_BASE = 0x4000_0000
 
 /** Most body bytes the helper sends ahead of what the guest has read, per fetch. */
-export const FETCH_WINDOW = 512 * 1024;
+export const FETCH_WINDOW = 512 * 1024
 
 /** Largest payload of one ring record; bigger chunks are split. */
-export const MAX_RECORD = 64 * 1024;
+export const MAX_RECORD = 64 * 1024

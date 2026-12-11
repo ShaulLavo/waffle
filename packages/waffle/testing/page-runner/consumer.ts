@@ -1,6 +1,6 @@
-export { runPageSuite, writeResult } from "./suite-host.js";
-export { nativeMain } from "./native.js";
-export { ownedDatabase } from "./storage-policy.js";
+export { runPageSuite, writeResult } from "./suite-host.js"
+export { nativeMain } from "./native.js"
+export { ownedDatabase } from "./storage-policy.js"
 export type {
   SuiteAdapter,
   SuiteCase,
@@ -8,9 +8,9 @@ export type {
   SuiteResult,
   PreparationContext,
   HostedPage,
-} from "./suite-host.js";
-export type { NativeOptions } from "./native.js";
-export type { CollectorPolicy } from "./collector.js";
+} from "./suite-host.js"
+export type { NativeOptions } from "./native.js"
+export type { CollectorPolicy } from "./collector.js"
 export type {
   AssetHoldCallback,
   HeldAssetRequest,
@@ -23,17 +23,17 @@ export type {
   HostKey,
   HostPeer,
   HostVerdict,
-} from "./protocol.js";
-export type { Driver, DriverCleanup, DriverPressControl } from "./driver.js";
-export type { StorageEntry } from "../storage-allocation.js";
+} from "./protocol.js"
+export type { Driver, DriverCleanup, DriverPressControl } from "./driver.js"
+export type { StorageEntry } from "../storage-allocation.js"
 
-export type { WorkerDeclaration } from "./service-worker-page.js";
+export type { WorkerDeclaration } from "./service-worker-page.js"
 export type {
   FixtureContext,
   FixtureRequest,
   FixtureRoute,
   SuiteFixture,
   FixtureDeclaration,
-} from "./fixture-owner.js";
+} from "./fixture-owner.js"
 
-export type { ConsoleFailure, ConsoleSummary } from "./console-observation.js";
+export type { ConsoleFailure, ConsoleSummary } from "./console-observation.js"

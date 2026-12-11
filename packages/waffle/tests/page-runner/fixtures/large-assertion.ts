@@ -4,8 +4,8 @@ export function largeAssertion() {
   const mismatches = Array.from(
     { length: 37 },
     (_, index) => `fixture ${index}: ${"U+2800 expected coverage, observed mismatch; ".repeat(90)}`,
-  );
-  const actual = `[\n${mismatches.map((row) => `  ${JSON.stringify(row)},`).join("\n")}\n]`;
+  )
+  const actual = `[\n${mismatches.map((row) => `  ${JSON.stringify(row)},`).join("\n")}\n]`
   return {
     name: "AssertionError",
     message: "expected mismatches to deeply equal []",
@@ -17,5 +17,5 @@ export function largeAssertion() {
     ok: false,
     stack: "AssertionError: expected mismatches to deeply equal []\n at original.test.ts:251:1",
     stacks: [{ file: "original.test.ts", line: 251, column: 1 }],
-  };
+  }
 }

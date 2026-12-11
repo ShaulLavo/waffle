@@ -1,5 +1,5 @@
-import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import assert from "node:assert/strict"
+import { spawnSync } from "node:child_process"
 import {
   chmodSync,
   copyFileSync,
@@ -12,94 +12,94 @@ import {
   rmSync,
   unlinkSync,
   writeFileSync,
-} from "node:fs";
-import { tmpdir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
-import { createRuntime, type Runtime } from "@waffle-os/runtime";
-import { defineProgramPackage } from "@waffle-os/runtime/programs";
-import { gitWasi } from "../src/index.ts";
-import { nativeGitBinary } from "../scripts/build-git-wasi.ts";
-import { FixtureName, type BuiltFixtures } from "./fixtures.ts";
+} from "node:fs"
+import { tmpdir } from "node:os"
+import { basename, dirname, join, resolve } from "node:path"
+import { createRuntime, type Runtime } from "@waffle-os/runtime"
+import { defineProgramPackage } from "@waffle-os/runtime/programs"
+import { gitWasi } from "../src/index.ts"
+import { nativeGitBinary } from "../scripts/build-git-wasi.ts"
+import { FixtureName, type BuiltFixtures } from "./fixtures.ts"
 import type {
   GitScenario,
   NativePathField,
   RequiredTrace2Child,
   ScenarioStep,
-} from "./scenarios.ts";
+} from "./scenarios.ts"
 
 export const MaintenanceMode = {
   FOREGROUND: "foreground",
   DISABLED: "disabled",
-} as const;
+} as const
 
-export type MaintenanceModeValue = (typeof MaintenanceMode)[keyof typeof MaintenanceMode];
+export type MaintenanceModeValue = (typeof MaintenanceMode)[keyof typeof MaintenanceMode]
 
 export interface Trace2ChildProcess {
-  readonly sid: string;
-  readonly startArgv: readonly string[];
-  readonly cmdName: string | undefined;
-  readonly exitCode: number | undefined;
+  readonly sid: string
+  readonly startArgv: readonly string[]
+  readonly cmdName: string | undefined
+  readonly exitCode: number | undefined
 }
 
 export interface Trace2ChildLaunch {
-  readonly parentSid: string;
-  readonly childId: number;
-  readonly childPid: number | undefined;
-  readonly useShell: boolean;
-  readonly argv: readonly string[];
-  readonly childExitCode: number | undefined;
-  readonly childProcess: Trace2ChildProcess | undefined;
+  readonly parentSid: string
+  readonly childId: number
+  readonly childPid: number | undefined
+  readonly useShell: boolean
+  readonly argv: readonly string[]
+  readonly childExitCode: number | undefined
+  readonly childProcess: Trace2ChildProcess | undefined
 }
 
 export interface PackFiles {
-  readonly pack: Buffer;
-  readonly idx: Buffer;
+  readonly pack: Buffer
+  readonly idx: Buffer
 }
 
 export interface StepOutcome {
-  readonly args: readonly string[];
-  readonly exit: number;
-  readonly stdout: Buffer;
-  readonly stderr: Buffer;
-  readonly markerBytes?: Buffer;
-  readonly packFiles?: PackFiles;
-  readonly expectedCountObjectsSizeKiB?: number;
-  readonly trace2Launches: readonly Trace2ChildLaunch[];
+  readonly args: readonly string[]
+  readonly exit: number
+  readonly stdout: Buffer
+  readonly stderr: Buffer
+  readonly markerBytes?: Buffer
+  readonly packFiles?: PackFiles
+  readonly expectedCountObjectsSizeKiB?: number
+  readonly trace2Launches: readonly Trace2ChildLaunch[]
 }
 
 interface RawStepOutput {
-  readonly exit: number;
-  readonly stdout: Buffer;
-  readonly stderr: Buffer;
+  readonly exit: number
+  readonly stdout: Buffer
+  readonly stderr: Buffer
 }
 
-type GitStep = Extract<ScenarioStep, { kind: "git" }>;
-type NonGitStep = Exclude<ScenarioStep, GitStep>;
+type GitStep = Extract<ScenarioStep, { kind: "git" }>
+type NonGitStep = Exclude<ScenarioStep, GitStep>
 
-const STEP_TIMEOUT_MS = 60_000;
-const STDIO_LIMIT_BYTES = 8 << 20;
-const PTY_COLS = 80;
-const PTY_ROWS = 24;
-const SIGNAL_EXIT_BASE = 128;
-const UNKNOWN_EXIT_CODE = -1;
-const SECTOR_SIZE_BYTES = 512;
-const KIB_BYTES = 1024;
-const PAGE_SIZE_BYTES = 4096;
-const SECTORS_PER_PAGE = PAGE_SIZE_BYTES / SECTOR_SIZE_BYTES;
-const FILE_MODE = 0o644;
-const EXEC_MODE = 0o755;
-const NEWLINE_BYTE = 0x0a;
-const PAGER_ACTIVE_HEADER = Buffer.from("PAGER-ACTIVE\n");
-const PACK_HEADER_V2 = Buffer.from("PACK\x00\x00\x00\x02", "latin1");
-const PACK_IDX_HEADER_V2 = Buffer.from([0xff, 0x74, 0x4f, 0x63, 0x00, 0x00, 0x00, 0x02]);
-const COUNT_OBJECTS_SIZE_PREFIX = Buffer.from("size: ");
-const OUTER_PTY_TIMEOUT_SLACK_MS = 10_000;
-const HEX_RADIX = 16;
+const STEP_TIMEOUT_MS = 60_000
+const STDIO_LIMIT_BYTES = 8 << 20
+const PTY_COLS = 80
+const PTY_ROWS = 24
+const SIGNAL_EXIT_BASE = 128
+const UNKNOWN_EXIT_CODE = -1
+const SECTOR_SIZE_BYTES = 512
+const KIB_BYTES = 1024
+const PAGE_SIZE_BYTES = 4096
+const SECTORS_PER_PAGE = PAGE_SIZE_BYTES / SECTOR_SIZE_BYTES
+const FILE_MODE = 0o644
+const EXEC_MODE = 0o755
+const NEWLINE_BYTE = 0x0a
+const PAGER_ACTIVE_HEADER = Buffer.from("PAGER-ACTIVE\n")
+const PACK_HEADER_V2 = Buffer.from("PACK\x00\x00\x00\x02", "latin1")
+const PACK_IDX_HEADER_V2 = Buffer.from([0xff, 0x74, 0x4f, 0x63, 0x00, 0x00, 0x00, 0x02])
+const COUNT_OBJECTS_SIZE_PREFIX = Buffer.from("size: ")
+const OUTER_PTY_TIMEOUT_SLACK_MS = 10_000
+const HEX_RADIX = 16
 
 const ExitKind = {
   EXITED: "exited",
   SIGNALED: "signaled",
-} as const;
+} as const
 
 const Trace2EventKind = {
   START: "start",
@@ -107,12 +107,12 @@ const Trace2EventKind = {
   EXIT: "exit",
   CHILD_START: "child_start",
   CHILD_EXIT: "child_exit",
-} as const;
+} as const
 
 const NativePathBase = {
   ROOT: "root",
   NATIVE_BIN: "nativeBin",
-} as const;
+} as const
 
 function exitCodeOf(
   exit:
@@ -122,10 +122,10 @@ function exitCodeOf(
     | null
     | undefined,
 ): number {
-  if (!exit) return UNKNOWN_EXIT_CODE;
-  if (exit.kind === ExitKind.EXITED && "code" in exit) return exit.code;
-  if (exit.kind === ExitKind.SIGNALED && "signal" in exit) return SIGNAL_EXIT_BASE + exit.signal;
-  return UNKNOWN_EXIT_CODE;
+  if (!exit) return UNKNOWN_EXIT_CODE
+  if (exit.kind === ExitKind.EXITED && "code" in exit) return exit.code
+  if (exit.kind === ExitKind.SIGNALED && "signal" in exit) return SIGNAL_EXIT_BASE + exit.signal
+  return UNKNOWN_EXIT_CODE
 }
 
 function baseGitEnv(
@@ -147,7 +147,7 @@ function baseGitEnv(
           GIT_CONFIG_COUNT: "1",
           GIT_CONFIG_KEY_0: "maintenance.auto",
           GIT_CONFIG_VALUE_0: "false",
-        };
+        }
   const env: Record<string, string> = {
     HOME: `${rootPrefix}/home`,
     PATH: "/usr/bin:/bin",
@@ -166,76 +166,76 @@ function baseGitEnv(
     GIT_MERGE_AUTOEDIT: "no",
     ...maintenance,
     ...extra,
-  };
-  for (const key of clearEnv) delete env[key];
-  return env;
+  }
+  for (const key of clearEnv) delete env[key]
+  return env
 }
 
 interface RawTrace2Event {
-  readonly event?: unknown;
-  readonly sid?: unknown;
-  readonly child_id?: unknown;
-  readonly pid?: unknown;
-  readonly use_shell?: unknown;
-  readonly argv?: unknown;
-  readonly name?: unknown;
-  readonly code?: unknown;
+  readonly event?: unknown
+  readonly sid?: unknown
+  readonly child_id?: unknown
+  readonly pid?: unknown
+  readonly use_shell?: unknown
+  readonly argv?: unknown
+  readonly name?: unknown
+  readonly code?: unknown
 }
 
 interface RawChildExit {
-  readonly code: number;
-  readonly pid: number;
+  readonly code: number
+  readonly pid: number
 }
 
 interface MutableProcessTrace {
-  readonly sid: string;
-  startArgv: string[];
-  cmdName: string | undefined;
-  exitCode: number | undefined;
+  readonly sid: string
+  startArgv: string[]
+  cmdName: string | undefined
+  exitCode: number | undefined
 }
 
 interface RawChildStart {
-  readonly parentSid: string;
-  readonly childId: number;
-  readonly useShell: boolean;
-  readonly argv: readonly string[];
+  readonly parentSid: string
+  readonly childId: number
+  readonly useShell: boolean
+  readonly argv: readonly string[]
 }
 
 function stringArraysEqual(left: readonly string[], right: readonly string[]): boolean {
-  if (left.length !== right.length) return false;
+  if (left.length !== right.length) return false
   for (let i = 0; i < left.length; i++) {
-    if (left[i] !== right[i]) return false;
+    if (left[i] !== right[i]) return false
   }
-  return true;
+  return true
 }
 
 function isDirectChildSid(parentSid: string, candidateSid: string): boolean {
-  const prefix = `${parentSid}/`;
-  if (!candidateSid.startsWith(prefix)) return false;
-  return !candidateSid.slice(prefix.length).includes("/");
+  const prefix = `${parentSid}/`
+  if (!candidateSid.startsWith(prefix)) return false
+  return !candidateSid.slice(prefix.length).includes("/")
 }
 
 function parseSidPid(sid: string): number | undefined {
-  const leaf = sid.slice(sid.lastIndexOf("/") + 1);
-  const match = /-P([0-9a-fA-F]+)$/.exec(leaf);
-  if (!match) return undefined;
-  return Number.parseInt(match[1]!, HEX_RADIX);
+  const leaf = sid.slice(sid.lastIndexOf("/") + 1)
+  const match = /-P([0-9a-fA-F]+)$/.exec(leaf)
+  if (!match) return undefined
+  return Number.parseInt(match[1]!, HEX_RADIX)
 }
 
 function getOrCreateProcessTrace(
   map: Map<string, MutableProcessTrace>,
   sid: string,
 ): MutableProcessTrace {
-  const existing = map.get(sid);
-  if (existing) return existing;
+  const existing = map.get(sid)
+  if (existing) return existing
   const created: MutableProcessTrace = {
     sid,
     startArgv: [],
     cmdName: undefined,
     exitCode: undefined,
-  };
-  map.set(sid, created);
-  return created;
+  }
+  map.set(sid, created)
+  return created
 }
 
 function recordTrace2Event(
@@ -244,18 +244,18 @@ function recordTrace2Event(
   starts: RawChildStart[],
   exits: Map<string, RawChildExit>,
 ): void {
-  if (typeof event.sid !== "string") return;
+  if (typeof event.sid !== "string") return
   if (event.event === Trace2EventKind.START && Array.isArray(event.argv)) {
-    getOrCreateProcessTrace(processes, event.sid).startArgv = event.argv.map(String);
-    return;
+    getOrCreateProcessTrace(processes, event.sid).startArgv = event.argv.map(String)
+    return
   }
   if (event.event === Trace2EventKind.CMD_NAME && typeof event.name === "string") {
-    getOrCreateProcessTrace(processes, event.sid).cmdName = event.name;
-    return;
+    getOrCreateProcessTrace(processes, event.sid).cmdName = event.name
+    return
   }
   if (event.event === Trace2EventKind.EXIT && typeof event.code === "number") {
-    getOrCreateProcessTrace(processes, event.sid).exitCode = event.code;
-    return;
+    getOrCreateProcessTrace(processes, event.sid).exitCode = event.code
+    return
   }
   if (
     event.event === Trace2EventKind.CHILD_START &&
@@ -267,8 +267,8 @@ function recordTrace2Event(
       childId: event.child_id,
       useShell: Boolean(event.use_shell),
       argv: event.argv.map(String),
-    });
-    return;
+    })
+    return
   }
   if (
     event.event === Trace2EventKind.CHILD_EXIT &&
@@ -276,7 +276,7 @@ function recordTrace2Event(
     typeof event.code === "number" &&
     typeof event.pid === "number"
   ) {
-    exits.set(`${event.sid}:${event.child_id}`, { code: event.code, pid: event.pid });
+    exits.set(`${event.sid}:${event.child_id}`, { code: event.code, pid: event.pid })
   }
 }
 
@@ -287,34 +287,34 @@ function matchDirectChildProcess(
   consumedSids: Set<string>,
 ): Trace2ChildProcess | undefined {
   // Only git child processes emit GIT_TRACE2_EVENT entries; non-git hooks/helpers must not claim them.
-  const firstArg = start.argv[0];
-  if (!firstArg || (firstArg !== "git" && basename(firstArg) !== "git")) return undefined;
-  if (!exit || exit.pid <= 0) return undefined;
+  const firstArg = start.argv[0]
+  if (!firstArg || (firstArg !== "git" && basename(firstArg) !== "git")) return undefined
+  if (!exit || exit.pid <= 0) return undefined
   for (const candidate of processes) {
-    if (consumedSids.has(candidate.sid)) continue;
-    if (!isDirectChildSid(start.parentSid, candidate.sid)) continue;
-    if (parseSidPid(candidate.sid) !== exit.pid) continue;
-    consumedSids.add(candidate.sid);
-    return candidate;
+    if (consumedSids.has(candidate.sid)) continue
+    if (!isDirectChildSid(start.parentSid, candidate.sid)) continue
+    if (parseSidPid(candidate.sid) !== exit.pid) continue
+    consumedSids.add(candidate.sid)
+    return candidate
   }
-  return undefined;
+  return undefined
 }
 
 export function parseTrace2Launches(jsonl: string): Trace2ChildLaunch[] {
-  const processes = new Map<string, MutableProcessTrace>();
-  const starts: RawChildStart[] = [];
-  const exits = new Map<string, RawChildExit>();
+  const processes = new Map<string, MutableProcessTrace>()
+  const starts: RawChildStart[] = []
+  const exits = new Map<string, RawChildExit>()
 
   for (const line of jsonl.split("\n")) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    recordTrace2Event(JSON.parse(trimmed) as RawTrace2Event, processes, starts, exits);
+    const trimmed = line.trim()
+    if (!trimmed) continue
+    recordTrace2Event(JSON.parse(trimmed) as RawTrace2Event, processes, starts, exits)
   }
 
-  const processList = Array.from(processes.values());
-  const consumedSids = new Set<string>();
+  const processList = Array.from(processes.values())
+  const consumedSids = new Set<string>()
   return starts.map((start) => {
-    const exit = exits.get(`${start.parentSid}:${start.childId}`);
+    const exit = exits.get(`${start.parentSid}:${start.childId}`)
     return {
       parentSid: start.parentSid,
       childId: start.childId,
@@ -323,8 +323,8 @@ export function parseTrace2Launches(jsonl: string): Trace2ChildLaunch[] {
       argv: start.argv,
       childExitCode: exit?.code,
       childProcess: matchDirectChildProcess(start, exit, processList, consumedSids),
-    };
-  });
+    }
+  })
 }
 
 function isForegroundMaintenanceArgv(argv: readonly string[]): boolean {
@@ -336,7 +336,7 @@ function isForegroundMaintenanceArgv(argv: readonly string[]): boolean {
     argv[3] === "--auto" &&
     (argv[4] === "--quiet" || argv[4] === "--no-quiet") &&
     argv[5] === "--no-detach"
-  );
+  )
 }
 
 function countVerifiedMaintenanceLaunches(
@@ -344,45 +344,41 @@ function countVerifiedMaintenanceLaunches(
   side: string,
   launches: readonly Trace2ChildLaunch[],
 ): number {
-  let count = 0;
+  let count = 0
   for (const launch of launches) {
-    const mentionsMaintenance = launch.argv.includes("maintenance");
-    if (!mentionsMaintenance) continue;
+    const mentionsMaintenance = launch.argv.includes("maintenance")
+    if (!mentionsMaintenance) continue
     assert.ok(
       isForegroundMaintenanceArgv(launch.argv),
       `${label} [${side}]: unexpected maintenance child argv ${JSON.stringify(launch.argv)}`,
-    );
-    assert.equal(
-      launch.useShell,
-      false,
-      `${label} [${side}]: maintenance child must not use shell`,
-    );
+    )
+    assert.equal(launch.useShell, false, `${label} [${side}]: maintenance child must not use shell`)
     assert.equal(
       launch.childExitCode,
       0,
       `${label} [${side}]: maintenance child_exit failed (code=${String(launch.childExitCode)})`,
-    );
+    )
     assert.ok(
       launch.childProcess !== undefined,
       `${label} [${side}]: maintenance child_start had no PID-correlated child process trace2 events (pid=${String(launch.childPid)})`,
-    );
+    )
     assert.ok(
       stringArraysEqual(launch.childProcess.startArgv.slice(1), launch.argv.slice(1)),
       `${label} [${side}]: maintenance child start argv mismatch (${JSON.stringify(launch.childProcess.startArgv)} vs ${JSON.stringify(launch.argv)})`,
-    );
+    )
     assert.equal(
       launch.childProcess.cmdName,
       "maintenance",
       `${label} [${side}]: maintenance child cmd_name mismatch`,
-    );
+    )
     assert.equal(
       launch.childProcess.exitCode,
       0,
       `${label} [${side}]: maintenance child process exited with ${String(launch.childProcess.exitCode)}`,
-    );
-    count++;
+    )
+    count++
   }
-  return count;
+  return count
 }
 
 function assertRequiredTrace2Child(
@@ -391,7 +387,7 @@ function assertRequiredTrace2Child(
   launches: readonly Trace2ChildLaunch[],
   spec: RequiredTrace2Child,
 ): void {
-  const requireNoShell = spec.requireNoShell ?? true;
+  const requireNoShell = spec.requireNoShell ?? true
   const matched = launches.find(
     (launch) =>
       stringArraysEqual(launch.argv, spec.argv) &&
@@ -401,48 +397,48 @@ function assertRequiredTrace2Child(
       stringArraysEqual(launch.childProcess.startArgv.slice(1), launch.argv.slice(1)) &&
       launch.childProcess.cmdName === spec.cmdName &&
       launch.childProcess.exitCode === 0,
-  );
+  )
   assert.ok(
     matched !== undefined,
     `${label} [${side}]: trace2 did not verify child ${JSON.stringify(spec.argv)} (cmd_name=${spec.cmdName}) completing with exit 0; observed=${JSON.stringify(launches)}`,
-  );
+  )
 }
 
 function isCountObjectsStep(args: readonly string[]): boolean {
-  return args.includes("count-objects");
+  return args.includes("count-objects")
 }
 
 function computeNativeLooseSizeKiB(repoDir: string): number {
-  const objectsDir = join(repoDir, ".git/objects");
-  if (!existsSync(objectsDir)) return 0;
-  let totalBytes = 0;
+  const objectsDir = join(repoDir, ".git/objects")
+  if (!existsSync(objectsDir)) return 0
+  let totalBytes = 0
   for (const fanout of readdirSync(objectsDir)) {
-    if (!/^[0-9a-f]{2}$/.test(fanout)) continue;
-    const sub = join(objectsDir, fanout);
+    if (!/^[0-9a-f]{2}$/.test(fanout)) continue
+    const sub = join(objectsDir, fanout)
     for (const entry of readdirSync(sub)) {
-      const st = lstatSync(join(sub, entry));
-      if (st.isFile()) totalBytes += st.blocks * SECTOR_SIZE_BYTES;
+      const st = lstatSync(join(sub, entry))
+      if (st.isFile()) totalBytes += st.blocks * SECTOR_SIZE_BYTES
     }
   }
-  return Math.floor(totalBytes / KIB_BYTES);
+  return Math.floor(totalBytes / KIB_BYTES)
 }
 
 async function computeWaffleLooseSizeKiB(runtime: Runtime): Promise<number> {
-  const objectsDir = "/repo/.git/objects";
-  const top = await runtime.filesystem.lookup(objectsDir);
-  if (!top || top.kind !== "dir") return 0;
-  let totalBlocks = 0;
-  const files = await runtime.filesystem.listFiles(objectsDir);
+  const objectsDir = "/repo/.git/objects"
+  const top = await runtime.filesystem.lookup(objectsDir)
+  if (!top || top.kind !== "dir") return 0
+  let totalBlocks = 0
+  const files = await runtime.filesystem.listFiles(objectsDir)
   for (const rel of files) {
-    const normalized = rel.startsWith("/") ? rel : `${objectsDir}/${rel}`;
-    if (!/^\/repo\/\.git\/objects\/[0-9a-f]{2}\/[0-9a-f]{38}$/.test(normalized)) continue;
-    const stat = await runtime.filesystem.stat(normalized);
-    if (!stat || stat.kind !== "file") continue;
+    const normalized = rel.startsWith("/") ? rel : `${objectsDir}/${rel}`
+    if (!/^\/repo\/\.git\/objects\/[0-9a-f]{2}\/[0-9a-f]{38}$/.test(normalized)) continue
+    const stat = await runtime.filesystem.stat(normalized)
+    if (!stat || stat.kind !== "file") continue
     // Waffle's tmpfs/diskfs reports 8 x 512-byte sectors per 4 KiB page (0 for empty files).
-    const blocks = stat.size === 0 ? 0 : Math.ceil(stat.size / PAGE_SIZE_BYTES) * SECTORS_PER_PAGE;
-    totalBlocks += blocks;
+    const blocks = stat.size === 0 ? 0 : Math.ceil(stat.size / PAGE_SIZE_BYTES) * SECTORS_PER_PAGE
+    totalBlocks += blocks
   }
-  return Math.floor((totalBlocks * SECTOR_SIZE_BYTES) / KIB_BYTES);
+  return Math.floor((totalBlocks * SECTOR_SIZE_BYTES) / KIB_BYTES)
 }
 
 function makeFixturePackage(fixtures: BuiltFixtures) {
@@ -459,30 +455,30 @@ function makeFixturePackage(fixtures: BuiltFixtures) {
       },
       { path: `/usr/bin/${FixtureName.NOEXEC}`, wasm: fixtures.wasmUrls[FixtureName.NOEXEC] },
     ],
-  });
+  })
 }
 
 async function readTerminalToEnd(reader: ReadableStreamDefaultReader<Uint8Array>): Promise<Buffer> {
-  const chunks: Uint8Array[] = [];
-  let total = 0;
+  const chunks: Uint8Array[] = []
+  let total = 0
   for (;;) {
-    const next = await reader.read();
-    if (next.done) break;
-    total += next.value.byteLength;
-    assert.ok(total <= STDIO_LIMIT_BYTES, `Waffle PTY output exceeded ${STDIO_LIMIT_BYTES} bytes`);
-    chunks.push(next.value);
+    const next = await reader.read()
+    if (next.done) break
+    total += next.value.byteLength
+    assert.ok(total <= STDIO_LIMIT_BYTES, `Waffle PTY output exceeded ${STDIO_LIMIT_BYTES} bytes`)
+    chunks.push(next.value)
   }
-  return Buffer.concat(chunks);
+  return Buffer.concat(chunks)
 }
 
 async function readOptionalWaffleBytes(
   runtime: Runtime,
   path: string,
 ): Promise<Buffer | undefined> {
-  const lookup = await runtime.filesystem.lookup(path);
-  if (lookup?.kind !== "file") return undefined;
-  const bytes = await runtime.filesystem.readFile(path);
-  return bytes ? Buffer.from(bytes) : undefined;
+  const lookup = await runtime.filesystem.lookup(path)
+  if (lookup?.kind !== "file") return undefined
+  const bytes = await runtime.filesystem.readFile(path)
+  return bytes ? Buffer.from(bytes) : undefined
 }
 
 async function runWafflePtyStep(
@@ -491,51 +487,51 @@ async function runWafflePtyStep(
   cwd: string,
   env: Record<string, string>,
 ): Promise<RawStepOutput> {
-  const terminal = runtime.openTerminal({ cols: PTY_COLS, rows: PTY_ROWS });
-  const reader = terminal.output.getReader();
-  const outputPromise = readTerminalToEnd(reader);
-  void outputPromise.catch(() => undefined);
+  const terminal = runtime.openTerminal({ cols: PTY_COLS, rows: PTY_ROWS })
+  const reader = terminal.output.getReader()
+  const outputPromise = readTerminalToEnd(reader)
+  void outputPromise.catch(() => undefined)
   const outputFailure = outputPromise.then(
     () => new Promise<never>(() => {}),
     (error: unknown) => {
-      throw error;
+      throw error
     },
-  );
-  void outputFailure.catch(() => undefined);
-  let proc: ReturnType<Runtime["spawn"]> | undefined;
-  let settled = false;
-  let timer: ReturnType<typeof setTimeout> | undefined;
+  )
+  void outputFailure.catch(() => undefined)
+  let proc: ReturnType<Runtime["spawn"]> | undefined
+  let settled = false
+  let timer: ReturnType<typeof setTimeout> | undefined
   try {
     proc = runtime.spawn("/usr/bin/git", Array.from(args), {
       cwd,
       env,
       terminal,
       deadlineMs: STEP_TIMEOUT_MS,
-    });
+    })
     const timeoutError = new Promise<never>((_resolve, reject) => {
       timer = setTimeout(() => {
         reject(
           new Error(`Waffle PTY step timed out after ${STEP_TIMEOUT_MS}ms: git ${args.join(" ")}`),
-        );
-      }, STEP_TIMEOUT_MS + 5_000);
-    });
-    const run = await Promise.race([proc.result, timeoutError, outputFailure]);
-    settled = true;
-    clearTimeout(timer);
+        )
+      }, STEP_TIMEOUT_MS + 5_000)
+    })
+    const run = await Promise.race([proc.result, timeoutError, outputFailure])
+    settled = true
+    clearTimeout(timer)
     if (run.stopRequested) {
-      throw new Error(`Waffle PTY step stopped (${run.stopRequested}): git ${args.join(" ")}`);
+      throw new Error(`Waffle PTY step stopped (${run.stopRequested}): git ${args.join(" ")}`)
     }
-    terminal.close();
-    const rawOutput = await outputPromise;
-    return { exit: exitCodeOf(run.exit), stdout: rawOutput, stderr: Buffer.alloc(0) };
+    terminal.close()
+    const rawOutput = await outputPromise
+    return { exit: exitCodeOf(run.exit), stdout: rawOutput, stderr: Buffer.alloc(0) }
   } finally {
-    clearTimeout(timer);
+    clearTimeout(timer)
     if (proc && !settled) {
-      await proc.kill().catch(() => undefined);
+      await proc.kill().catch(() => undefined)
     }
-    terminal.close();
-    await reader.cancel().catch(() => undefined);
-    await outputPromise.catch(() => undefined);
+    terminal.close()
+    await reader.cancel().catch(() => undefined)
+    await outputPromise.catch(() => undefined)
   }
 }
 
@@ -546,34 +542,34 @@ async function applyWaffleFsStep(
   hookIndex: number,
 ): Promise<void> {
   if (step.kind === "write") {
-    const target = `/repo/${step.path}`;
-    await runtime.filesystem.mkdirp(dirname(target));
-    await runtime.filesystem.writeFile(target, step.text, { mode: FILE_MODE });
-    return;
+    const target = `/repo/${step.path}`
+    await runtime.filesystem.mkdirp(dirname(target))
+    await runtime.filesystem.writeFile(target, step.text, { mode: FILE_MODE })
+    return
   }
   if (step.kind === "remove") {
-    await runtime.filesystem.remove(`/repo/${step.path}`);
-    return;
+    await runtime.filesystem.remove(`/repo/${step.path}`)
+    return
   }
   if (step.kind === "mkdir") {
-    await runtime.filesystem.mkdirp(`/repo/${step.path}`);
-    return;
+    await runtime.filesystem.mkdirp(`/repo/${step.path}`)
+    return
   }
   const hookPkg = defineProgramPackage({
     name: `hook-${hookIndex}`,
     programs: [{ path: `/repo/${step.path}`, wasm: fixtures.wasmUrls[step.fixture] }],
-  });
-  await runtime.programs.onDemand(hookPkg);
+  })
+  await runtime.programs.onDemand(hookPkg)
 }
 
 function parsePackHash(stdout: Buffer, label: string): string {
-  const hash = stdout.toString("utf8").trim();
+  const hash = stdout.toString("utf8").trim()
   assert.match(
     hash,
     /^[0-9a-f]{40}$/,
     `${label}: expected 40-hex pack hash, got ${JSON.stringify(hash)}`,
-  );
-  return hash;
+  )
+  return hash
 }
 
 async function readWafflePackFiles(
@@ -582,14 +578,14 @@ async function readWafflePackFiles(
   stdout: Buffer,
   label: string,
 ): Promise<PackFiles> {
-  const hash = parsePackHash(stdout, label);
-  const packPath = `${prefix}-${hash}.pack`;
-  const idxPath = `${prefix}-${hash}.idx`;
-  const pack = await readOptionalWaffleBytes(runtime, packPath);
-  const idx = await readOptionalWaffleBytes(runtime, idxPath);
-  assert.ok(pack !== undefined, `${label}: waffle packfile missing at ${packPath}`);
-  assert.ok(idx !== undefined, `${label}: waffle pack index missing at ${idxPath}`);
-  return { pack, idx };
+  const hash = parsePackHash(stdout, label)
+  const packPath = `${prefix}-${hash}.pack`
+  const idxPath = `${prefix}-${hash}.idx`
+  const pack = await readOptionalWaffleBytes(runtime, packPath)
+  const idx = await readOptionalWaffleBytes(runtime, idxPath)
+  assert.ok(pack !== undefined, `${label}: waffle packfile missing at ${packPath}`)
+  assert.ok(idx !== undefined, `${label}: waffle pack index missing at ${idxPath}`)
+  return { pack, idx }
 }
 
 function readNativePackFiles(
@@ -598,12 +594,12 @@ function readNativePackFiles(
   stdout: Buffer,
   label: string,
 ): PackFiles {
-  const hash = parsePackHash(stdout, label);
-  const packPath = `${root}${prefix}-${hash}.pack`;
-  const idxPath = `${root}${prefix}-${hash}.idx`;
-  assert.ok(existsSync(packPath), `${label}: native packfile missing at ${packPath}`);
-  assert.ok(existsSync(idxPath), `${label}: native pack index missing at ${idxPath}`);
-  return { pack: readFileSync(packPath), idx: readFileSync(idxPath) };
+  const hash = parsePackHash(stdout, label)
+  const packPath = `${root}${prefix}-${hash}.pack`
+  const idxPath = `${root}${prefix}-${hash}.idx`
+  assert.ok(existsSync(packPath), `${label}: native packfile missing at ${packPath}`)
+  assert.ok(existsSync(idxPath), `${label}: native pack index missing at ${idxPath}`)
+  return { pack: readFileSync(packPath), idx: readFileSync(idxPath) }
 }
 
 async function runWaffleGitStep(
@@ -612,19 +608,19 @@ async function runWaffleGitStep(
   mode: MaintenanceModeValue,
   traceIndex: number,
 ): Promise<StepOutcome> {
-  const tracePath = `/tmp/trace2-${traceIndex}.jsonl`;
-  const captureTrace2 = mode === MaintenanceMode.FOREGROUND || Boolean(step.requireTrace2Child);
+  const tracePath = `/tmp/trace2-${traceIndex}.jsonl`
+  const captureTrace2 = mode === MaintenanceMode.FOREGROUND || Boolean(step.requireTrace2Child)
   const extraEnv: Record<string, string> = {
     GIT_EXEC_PATH: "/usr/bin",
     ...(captureTrace2 ? { GIT_TRACE2_EVENT: tracePath } : {}),
     ...(step.markerFile ? { PAGER_MARKER_PATH: step.markerFile } : {}),
-  };
-  const env = baseGitEnv("", mode, step.clearEnv, extraEnv);
-  const cwd = step.cwd ?? "/repo";
+  }
+  const env = baseGitEnv("", mode, step.clearEnv, extraEnv)
+  const cwd = step.cwd ?? "/repo"
 
-  let output: RawStepOutput;
+  let output: RawStepOutput
   if (step.pty) {
-    output = await runWafflePtyStep(runtime, step.args, cwd, env);
+    output = await runWafflePtyStep(runtime, step.args, cwd, env)
   } else {
     const run = await runtime.run("/usr/bin/git", Array.from(step.args), {
       cwd,
@@ -632,32 +628,32 @@ async function runWaffleGitStep(
       deadlineMs: STEP_TIMEOUT_MS,
       stdout: { limitBytes: STDIO_LIMIT_BYTES },
       stderr: { limitBytes: STDIO_LIMIT_BYTES },
-    });
+    })
     if (run.stopRequested) {
-      throw new Error(`Waffle git step stopped (${run.stopRequested}): git ${step.args.join(" ")}`);
+      throw new Error(`Waffle git step stopped (${run.stopRequested}): git ${step.args.join(" ")}`)
     }
     assert.equal(
       run.stdout.truncated,
       false,
       `Waffle stdout truncated at ${STDIO_LIMIT_BYTES} bytes: git ${step.args.join(" ")}`,
-    );
+    )
     assert.equal(
       run.stderr.truncated,
       false,
       `Waffle stderr truncated at ${STDIO_LIMIT_BYTES} bytes: git ${step.args.join(" ")}`,
-    );
+    )
     output = {
       exit: exitCodeOf(run.exit),
       stdout: Buffer.from(run.stdout.bytes),
       stderr: Buffer.from(run.stderr.bytes),
-    };
+    }
   }
 
-  const traceBytes = captureTrace2 ? await readOptionalWaffleBytes(runtime, tracePath) : undefined;
-  const trace2Launches = traceBytes ? parseTrace2Launches(traceBytes.toString("utf8")) : [];
+  const traceBytes = captureTrace2 ? await readOptionalWaffleBytes(runtime, tracePath) : undefined
+  const trace2Launches = traceBytes ? parseTrace2Launches(traceBytes.toString("utf8")) : []
   const markerBytes = step.markerFile
     ? await readOptionalWaffleBytes(runtime, step.markerFile)
-    : undefined;
+    : undefined
   const packFiles = step.verifyPackPrefix
     ? await readWafflePackFiles(
         runtime,
@@ -665,10 +661,10 @@ async function runWaffleGitStep(
         output.stdout,
         `waffle git ${step.args.join(" ")}`,
       )
-    : undefined;
+    : undefined
   const expectedCountObjectsSizeKiB = isCountObjectsStep(step.args)
     ? await computeWaffleLooseSizeKiB(runtime)
-    : undefined;
+    : undefined
 
   return {
     args: step.args,
@@ -679,7 +675,7 @@ async function runWaffleGitStep(
     packFiles,
     expectedCountObjectsSizeKiB,
     trace2Launches,
-  };
+  }
 }
 
 async function runWaffleScenario(
@@ -687,28 +683,28 @@ async function runWaffleScenario(
   fixtures: BuiltFixtures,
   mode: MaintenanceModeValue,
 ): Promise<StepOutcome[]> {
-  const runtime = createRuntime();
-  const outcomes: StepOutcome[] = [];
-  let traceIndex = 0;
+  const runtime = createRuntime()
+  const outcomes: StepOutcome[] = []
+  let traceIndex = 0
   try {
-    await runtime.programs.onDemand(gitWasi, makeFixturePackage(fixtures));
-    await runtime.filesystem.mkdirp("/repo");
-    await runtime.filesystem.mkdirp("/home");
-    await runtime.filesystem.mkdirp("/tmp");
+    await runtime.programs.onDemand(gitWasi, makeFixturePackage(fixtures))
+    await runtime.filesystem.mkdirp("/repo")
+    await runtime.filesystem.mkdirp("/home")
+    await runtime.filesystem.mkdirp("/tmp")
     // Ensure non-executable fixture binding is 0o644 so exec fails with EACCES.
-    await runtime.filesystem.chmod(`/usr/bin/${FixtureName.NOEXEC}`, FILE_MODE);
+    await runtime.filesystem.chmod(`/usr/bin/${FixtureName.NOEXEC}`, FILE_MODE)
 
     for (const step of scenario.steps) {
       if (step.kind !== "git") {
-        await applyWaffleFsStep(runtime, step, fixtures, traceIndex);
-        continue;
+        await applyWaffleFsStep(runtime, step, fixtures, traceIndex)
+        continue
       }
-      outcomes.push(await runWaffleGitStep(runtime, step, mode, traceIndex++));
+      outcomes.push(await runWaffleGitStep(runtime, step, mode, traceIndex++))
     }
   } finally {
-    await runtime.dispose();
+    await runtime.dispose()
   }
-  return outcomes;
+  return outcomes
 }
 
 const NATIVE_PTY_PYTHON = `
@@ -844,7 +840,7 @@ if rc < 0:
 
 sys.stdout.buffer.write(b"".join(chunks))
 sys.exit(rc)
-`;
+`
 
 function assertNativeSpawnSucceeded(
   run: ReturnType<typeof spawnSync>,
@@ -853,15 +849,15 @@ function assertNativeSpawnSucceeded(
   if (run.error) {
     throw new Error(`Native oracle runner failed (${description}): ${run.error.message}`, {
       cause: run.error,
-    });
+    })
   }
   if (run.signal !== null) {
-    throw new Error(`Native oracle killed by signal ${run.signal} (${description})`);
+    throw new Error(`Native oracle killed by signal ${run.signal} (${description})`)
   }
   if (run.status === null) {
-    throw new Error(`Native oracle exited without a status code (${description})`);
+    throw new Error(`Native oracle exited without a status code (${description})`)
   }
-  return run.status;
+  return run.status
 }
 
 export function runNativePtyCommand(
@@ -888,17 +884,17 @@ export function runNativePtyCommand(
       maxBuffer: STDIO_LIMIT_BYTES,
       timeout: timeoutMs + OUTER_PTY_TIMEOUT_SLACK_MS,
     },
-  );
-  const exit = assertNativeSpawnSucceeded(run, `pty ${cmd.join(" ")}`);
-  const helperStderr = Buffer.isBuffer(run.stderr) ? run.stderr : Buffer.alloc(0);
+  )
+  const exit = assertNativeSpawnSucceeded(run, `pty ${cmd.join(" ")}`)
+  const helperStderr = Buffer.isBuffer(run.stderr) ? run.stderr : Buffer.alloc(0)
   if (helperStderr.length > 0) {
-    throw new Error(`Native PTY helper failed: ${helperStderr.toString("utf8").trim()}`);
+    throw new Error(`Native PTY helper failed: ${helperStderr.toString("utf8").trim()}`)
   }
   return {
     exit,
     stdout: Buffer.isBuffer(run.stdout) ? run.stdout : Buffer.alloc(0),
     stderr: Buffer.alloc(0),
-  };
+  }
 }
 
 function runNativePtyStep(
@@ -906,18 +902,18 @@ function runNativePtyStep(
   cwd: string,
   env: Record<string, string>,
 ): RawStepOutput {
-  return runNativePtyCommand([nativeGitBinary].concat(args), cwd, env);
+  return runNativePtyCommand([nativeGitBinary].concat(args), cwd, env)
 }
 
 function mapNativeArg(arg: string, root: string, nativeBinDir: string): string {
-  const noexecMarker = `/usr/bin/${FixtureName.NOEXEC}`;
+  const noexecMarker = `/usr/bin/${FixtureName.NOEXEC}`
   if (arg.includes(noexecMarker)) {
-    return arg.replaceAll(noexecMarker, join(nativeBinDir, FixtureName.NOEXEC));
+    return arg.replaceAll(noexecMarker, join(nativeBinDir, FixtureName.NOEXEC))
   }
   if (arg.startsWith("/") && !arg.startsWith("/usr") && !arg.startsWith("/no/")) {
-    return root + arg;
+    return root + arg
   }
-  return arg;
+  return arg
 }
 
 function applyNativePathFields(
@@ -928,55 +924,55 @@ function applyNativePathFields(
   nativeBinDir: string,
   label: string,
 ): Buffer {
-  if (!fields || fields.length === 0) return bytes;
-  let result = bytes;
+  if (!fields || fields.length === 0) return bytes
+  let result = bytes
   for (const field of fields) {
-    if (field.stream !== stream) continue;
+    if (field.stream !== stream) continue
     const nativePath =
       field.base === NativePathBase.NATIVE_BIN
         ? join(nativeBinDir, basename(field.virtualPath))
-        : root + field.virtualPath;
-    const needle = Buffer.from(field.before + nativePath + field.after);
-    const replacement = Buffer.from(field.before + field.virtualPath + field.after);
-    const index = result.indexOf(needle);
+        : root + field.virtualPath
+    const needle = Buffer.from(field.before + nativePath + field.after)
+    const replacement = Buffer.from(field.before + field.virtualPath + field.after)
+    const index = result.indexOf(needle)
     assert.notEqual(
       index,
       -1,
       `${label}: expected pinned native path field ${JSON.stringify(field.virtualPath)} in ${stream}`,
-    );
+    )
     assert.equal(
       result.indexOf(needle, index + needle.length),
       -1,
       `${label}: pinned native path field ${JSON.stringify(field.virtualPath)} matched multiple times in ${stream}`,
-    );
+    )
     result = Buffer.concat([
       result.subarray(0, index),
       replacement,
       result.subarray(index + needle.length),
-    ]);
+    ])
   }
-  return result;
+  return result
 }
 
 function applyNativeFsStep(root: string, step: NonGitStep, fixtures: BuiltFixtures): void {
   if (step.kind === "write") {
-    const target = join(root, "repo", step.path);
-    mkdirSync(dirname(target), { recursive: true });
-    writeFileSync(target, step.text, { mode: FILE_MODE });
-    return;
+    const target = join(root, "repo", step.path)
+    mkdirSync(dirname(target), { recursive: true })
+    writeFileSync(target, step.text, { mode: FILE_MODE })
+    return
   }
   if (step.kind === "remove") {
-    unlinkSync(join(root, "repo", step.path));
-    return;
+    unlinkSync(join(root, "repo", step.path))
+    return
   }
   if (step.kind === "mkdir") {
-    mkdirSync(join(root, "repo", step.path), { recursive: true });
-    return;
+    mkdirSync(join(root, "repo", step.path), { recursive: true })
+    return
   }
-  const hookPath = join(root, "repo", step.path);
-  mkdirSync(dirname(hookPath), { recursive: true });
-  copyFileSync(fixtures.nativePaths[step.fixture], hookPath);
-  chmodSync(hookPath, EXEC_MODE);
+  const hookPath = join(root, "repo", step.path)
+  mkdirSync(dirname(hookPath), { recursive: true })
+  copyFileSync(fixtures.nativePaths[step.fixture], hookPath)
+  chmodSync(hookPath, EXEC_MODE)
 }
 
 function runNativeGitStep(
@@ -987,22 +983,22 @@ function runNativeGitStep(
   traceIndex: number,
   stepLabel: string,
 ): StepOutcome {
-  const tracePath = join(root, "tmp", `trace2-${traceIndex}.jsonl`);
-  const captureTrace2 = mode === MaintenanceMode.FOREGROUND || Boolean(step.requireTrace2Child);
-  const markerPath = step.markerFile ? root + step.markerFile : undefined;
+  const tracePath = join(root, "tmp", `trace2-${traceIndex}.jsonl`)
+  const captureTrace2 = mode === MaintenanceMode.FOREGROUND || Boolean(step.requireTrace2Child)
+  const markerPath = step.markerFile ? root + step.markerFile : undefined
   const extraEnv: Record<string, string> = {
     PATH: `${fixtures.nativeBinDir}:${dirname(nativeGitBinary)}:/usr/bin:/bin`,
     GIT_EXEC_PATH: dirname(nativeGitBinary),
     ...(captureTrace2 ? { GIT_TRACE2_EVENT: tracePath } : {}),
     ...(markerPath ? { PAGER_MARKER_PATH: markerPath } : {}),
-  };
-  const env = baseGitEnv(root, mode, step.clearEnv, extraEnv);
-  const argv = step.args.map((arg) => mapNativeArg(arg, root, fixtures.nativeBinDir));
-  const cwd = step.cwd ? root + step.cwd : join(root, "repo");
+  }
+  const env = baseGitEnv(root, mode, step.clearEnv, extraEnv)
+  const argv = step.args.map((arg) => mapNativeArg(arg, root, fixtures.nativeBinDir))
+  const cwd = step.cwd ? root + step.cwd : join(root, "repo")
 
-  let output: RawStepOutput;
+  let output: RawStepOutput
   if (step.pty) {
-    output = runNativePtyStep(argv, cwd, env);
+    output = runNativePtyStep(argv, cwd, env)
   } else {
     const run = spawnSync(nativeGitBinary, argv, {
       cwd,
@@ -1010,13 +1006,13 @@ function runNativeGitStep(
       stdio: ["ignore", "pipe", "pipe"],
       maxBuffer: STDIO_LIMIT_BYTES,
       timeout: STEP_TIMEOUT_MS,
-    });
-    const exit = assertNativeSpawnSucceeded(run, `git ${step.args.join(" ")}`);
+    })
+    const exit = assertNativeSpawnSucceeded(run, `git ${step.args.join(" ")}`)
     output = {
       exit,
       stdout: Buffer.isBuffer(run.stdout) ? run.stdout : Buffer.alloc(0),
       stderr: Buffer.isBuffer(run.stderr) ? run.stderr : Buffer.alloc(0),
-    };
+    }
   }
 
   const mappedStdout = applyNativePathFields(
@@ -1026,7 +1022,7 @@ function runNativeGitStep(
     root,
     fixtures.nativeBinDir,
     stepLabel,
-  );
+  )
   const mappedStderr = applyNativePathFields(
     "stderr",
     output.stderr,
@@ -1034,18 +1030,18 @@ function runNativeGitStep(
     root,
     fixtures.nativeBinDir,
     stepLabel,
-  );
+  )
   const trace2Launches =
     captureTrace2 && existsSync(tracePath)
       ? parseTrace2Launches(readFileSync(tracePath, "utf8"))
-      : [];
-  const markerBytes = markerPath && existsSync(markerPath) ? readFileSync(markerPath) : undefined;
+      : []
+  const markerBytes = markerPath && existsSync(markerPath) ? readFileSync(markerPath) : undefined
   const packFiles = step.verifyPackPrefix
     ? readNativePackFiles(root, step.verifyPackPrefix, mappedStdout, stepLabel)
-    : undefined;
+    : undefined
   const expectedCountObjectsSizeKiB = isCountObjectsStep(step.args)
     ? computeNativeLooseSizeKiB(join(root, "repo"))
-    : undefined;
+    : undefined
 
   return {
     args: step.args,
@@ -1056,7 +1052,7 @@ function runNativeGitStep(
     packFiles,
     expectedCountObjectsSizeKiB,
     trace2Launches,
-  };
+  }
 }
 
 function runNativeScenario(
@@ -1065,50 +1061,50 @@ function runNativeScenario(
   mode: MaintenanceModeValue,
 ): StepOutcome[] {
   const scratchParent =
-    process.env.GIT_WASI_SCRATCH_ROOT ?? process.env.RUNNER_TEMP ?? process.env.TMPDIR ?? tmpdir();
-  mkdirSync(scratchParent, { recursive: true });
-  const root = mkdtempSync(resolve(scratchParent, "waffle-git-native-run-"));
-  const outcomes: StepOutcome[] = [];
-  let traceIndex = 0;
+    process.env.GIT_WASI_SCRATCH_ROOT ?? process.env.RUNNER_TEMP ?? process.env.TMPDIR ?? tmpdir()
+  mkdirSync(scratchParent, { recursive: true })
+  const root = mkdtempSync(resolve(scratchParent, "waffle-git-native-run-"))
+  const outcomes: StepOutcome[] = []
+  let traceIndex = 0
   try {
-    for (const dir of ["repo", "home", "tmp"]) mkdirSync(join(root, dir));
+    for (const dir of ["repo", "home", "tmp"]) mkdirSync(join(root, dir))
     for (const step of scenario.steps) {
       if (step.kind !== "git") {
-        applyNativeFsStep(root, step, fixtures);
-        continue;
+        applyNativeFsStep(root, step, fixtures)
+        continue
       }
-      const stepLabel = `${scenario.name} [${mode}] step ${traceIndex} (git ${step.args.join(" ")})`;
-      outcomes.push(runNativeGitStep(root, step, fixtures, mode, traceIndex++, stepLabel));
+      const stepLabel = `${scenario.name} [${mode}] step ${traceIndex} (git ${step.args.join(" ")})`
+      outcomes.push(runNativeGitStep(root, step, fixtures, mode, traceIndex++, stepLabel))
     }
   } finally {
-    rmSync(root, { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true })
   }
-  return outcomes;
+  return outcomes
 }
 
 function formatByteMismatch(label: string, stream: string, waffle: Buffer, native: Buffer): string {
-  const maxPreview = 256;
-  const minLen = Math.min(waffle.length, native.length);
-  let diffAt = minLen;
+  const maxPreview = 256
+  const minLen = Math.min(waffle.length, native.length)
+  let diffAt = minLen
   for (let i = 0; i < minLen; i++) {
     if (waffle[i] !== native[i]) {
-      diffAt = i;
-      break;
+      diffAt = i
+      break
     }
   }
-  const start = Math.max(0, diffAt - 32);
+  const start = Math.max(0, diffAt - 32)
   return [
     `${label}: ${stream} byte mismatch at offset ${diffAt} (waffle=${waffle.length}B, native=${native.length}B)`,
     `  waffle hex: ${waffle.subarray(start, start + maxPreview).toString("hex")}`,
     `  native hex: ${native.subarray(start, start + maxPreview).toString("hex")}`,
     `  waffle latin1: ${JSON.stringify(waffle.subarray(start, start + maxPreview).toString("latin1"))}`,
     `  native latin1: ${JSON.stringify(native.subarray(start, start + maxPreview).toString("latin1"))}`,
-  ].join("\n");
+  ].join("\n")
 }
 
 function assertExactBytes(label: string, stream: string, waffle: Buffer, native: Buffer): void {
-  if (Buffer.compare(waffle, native) === 0) return;
-  assert.fail(formatByteMismatch(label, stream, waffle, native));
+  if (Buffer.compare(waffle, native) === 0) return
+  assert.fail(formatByteMismatch(label, stream, waffle, native))
 }
 
 function splitCountObjectsSizeLine(
@@ -1116,22 +1112,22 @@ function splitCountObjectsSizeLine(
   label: string,
   side: string,
 ): { readonly before: Buffer; readonly line: Buffer; readonly after: Buffer } {
-  let lineStart = -1;
+  let lineStart = -1
   if (buf.subarray(0, COUNT_OBJECTS_SIZE_PREFIX.length).equals(COUNT_OBJECTS_SIZE_PREFIX)) {
-    lineStart = 0;
+    lineStart = 0
   } else {
-    const marker = Buffer.concat([Buffer.from([NEWLINE_BYTE]), COUNT_OBJECTS_SIZE_PREFIX]);
-    const idx = buf.indexOf(marker);
-    if (idx !== -1) lineStart = idx + 1;
+    const marker = Buffer.concat([Buffer.from([NEWLINE_BYTE]), COUNT_OBJECTS_SIZE_PREFIX])
+    const idx = buf.indexOf(marker)
+    if (idx !== -1) lineStart = idx + 1
   }
-  assert.notEqual(lineStart, -1, `${label} [${side}]: count-objects output missing 'size: ' line`);
-  const nlIdx = buf.indexOf(NEWLINE_BYTE, lineStart);
-  const lineEnd = nlIdx === -1 ? buf.length : nlIdx;
+  assert.notEqual(lineStart, -1, `${label} [${side}]: count-objects output missing 'size: ' line`)
+  const nlIdx = buf.indexOf(NEWLINE_BYTE, lineStart)
+  const lineEnd = nlIdx === -1 ? buf.length : nlIdx
   return {
     before: buf.subarray(0, lineStart),
     line: buf.subarray(lineStart, lineEnd),
     after: buf.subarray(lineEnd),
-  };
+  }
 }
 
 function checkCountObjectsStdoutBytes(
@@ -1141,45 +1137,45 @@ function checkCountObjectsStdoutBytes(
   expectedNativeSize: number,
   expectedWaffleSize: number,
 ): void {
-  const nativeParts = splitCountObjectsSizeLine(nativeOut, label, "native");
-  const waffleParts = splitCountObjectsSizeLine(waffleOut, label, "waffle");
+  const nativeParts = splitCountObjectsSizeLine(nativeOut, label, "native")
+  const waffleParts = splitCountObjectsSizeLine(waffleOut, label, "waffle")
   assertExactBytes(
     label,
     "count-objects stdout (before size:)",
     waffleParts.before,
     nativeParts.before,
-  );
+  )
   assertExactBytes(
     label,
     "count-objects native size: line",
     nativeParts.line,
     Buffer.from(`size: ${expectedNativeSize}`),
-  );
+  )
   assertExactBytes(
     label,
     "count-objects waffle size: line",
     waffleParts.line,
     Buffer.from(`size: ${expectedWaffleSize}`),
-  );
+  )
   assertExactBytes(
     label,
     "count-objects stdout (after size:)",
     waffleParts.after,
     nativeParts.after,
-  );
+  )
 }
 
 function assertStepExpectations(label: string, spec: GitStep, waffleOutcome: StepOutcome): void {
   if (spec.expectExit !== undefined) {
-    assert.equal(waffleOutcome.exit, spec.expectExit, `${label}: unexpected exit code`);
+    assert.equal(waffleOutcome.exit, spec.expectExit, `${label}: unexpected exit code`)
   }
   if (spec.expectStdoutPrefix !== undefined) {
-    const prefix = Buffer.from(spec.expectStdoutPrefix, "latin1");
+    const prefix = Buffer.from(spec.expectStdoutPrefix, "latin1")
     assert.ok(
       waffleOutcome.stdout.length >= prefix.length &&
         waffleOutcome.stdout.subarray(0, prefix.length).equals(prefix),
       `${label}: stdout did not start with expected prefix (${prefix.toString("hex")})`,
-    );
+    )
   }
   if (spec.expectStderrExact !== undefined) {
     assertExactBytes(
@@ -1187,7 +1183,7 @@ function assertStepExpectations(label: string, spec: GitStep, waffleOutcome: Ste
       "expected stderr",
       waffleOutcome.stderr,
       Buffer.from(spec.expectStderrExact, "latin1"),
-    );
+    )
   }
 }
 
@@ -1202,7 +1198,7 @@ function assertStepOutcome(
     waffleOutcome.exit,
     nativeOutcome.exit,
     `${label}: exit code mismatch (waffle stderr=${JSON.stringify(waffleOutcome.stderr.toString("latin1"))})`,
-  );
+  )
   if (isCountObjectsStep(nativeOutcome.args)) {
     checkCountObjectsStdoutBytes(
       label,
@@ -1210,46 +1206,46 @@ function assertStepOutcome(
       waffleOutcome.stdout,
       nativeOutcome.expectedCountObjectsSizeKiB!,
       waffleOutcome.expectedCountObjectsSizeKiB!,
-    );
+    )
   } else {
-    assertExactBytes(label, "stdout", waffleOutcome.stdout, nativeOutcome.stdout);
+    assertExactBytes(label, "stdout", waffleOutcome.stdout, nativeOutcome.stdout)
   }
-  assertExactBytes(label, "stderr", waffleOutcome.stderr, nativeOutcome.stderr);
-  assertStepExpectations(label, spec, waffleOutcome);
+  assertExactBytes(label, "stderr", waffleOutcome.stderr, nativeOutcome.stderr)
+  assertStepExpectations(label, spec, waffleOutcome)
 
   if (spec.markerFile) {
-    assert.ok(nativeOutcome.markerBytes !== undefined, `${label}: native pager marker missing`);
-    assert.ok(waffleOutcome.markerBytes !== undefined, `${label}: waffle pager marker missing`);
+    assert.ok(nativeOutcome.markerBytes !== undefined, `${label}: native pager marker missing`)
+    assert.ok(waffleOutcome.markerBytes !== undefined, `${label}: waffle pager marker missing`)
     assert.ok(
       waffleOutcome.markerBytes.subarray(0, PAGER_ACTIVE_HEADER.length).equals(PAGER_ACTIVE_HEADER),
       `${label}: missing PAGER-ACTIVE header`,
-    );
-    assertExactBytes(label, "pager marker", waffleOutcome.markerBytes, nativeOutcome.markerBytes);
+    )
+    assertExactBytes(label, "pager marker", waffleOutcome.markerBytes, nativeOutcome.markerBytes)
   }
 
   if (spec.verifyPackPrefix) {
-    assert.ok(nativeOutcome.packFiles !== undefined, `${label}: native pack files missing`);
-    assert.ok(waffleOutcome.packFiles !== undefined, `${label}: waffle pack files missing`);
+    assert.ok(nativeOutcome.packFiles !== undefined, `${label}: native pack files missing`)
+    assert.ok(waffleOutcome.packFiles !== undefined, `${label}: waffle pack files missing`)
     assert.ok(
       waffleOutcome.packFiles.pack.subarray(0, PACK_HEADER_V2.length).equals(PACK_HEADER_V2),
       `${label}: waffle packfile missing PACK v2 header`,
-    );
+    )
     assert.ok(
       waffleOutcome.packFiles.idx.subarray(0, PACK_IDX_HEADER_V2.length).equals(PACK_IDX_HEADER_V2),
       `${label}: waffle pack index missing v2 header`,
-    );
+    )
     assertExactBytes(
       label,
       "packfile (.pack)",
       waffleOutcome.packFiles.pack,
       nativeOutcome.packFiles.pack,
-    );
+    )
     assertExactBytes(
       label,
       "pack index (.idx)",
       waffleOutcome.packFiles.idx,
       nativeOutcome.packFiles.idx,
-    );
+    )
   }
 
   if (spec.requireTrace2Child) {
@@ -1258,32 +1254,32 @@ function assertStepOutcome(
       "native",
       nativeOutcome.trace2Launches,
       spec.requireTrace2Child,
-    );
+    )
     assertRequiredTrace2Child(
       label,
       "waffle",
       waffleOutcome.trace2Launches,
       spec.requireTrace2Child,
-    );
+    )
   }
 
-  if (mode !== MaintenanceMode.FOREGROUND) return 0;
+  if (mode !== MaintenanceMode.FOREGROUND) return 0
   const nativeMaintCount = countVerifiedMaintenanceLaunches(
     label,
     "native",
     nativeOutcome.trace2Launches,
-  );
+  )
   const waffleMaintCount = countVerifiedMaintenanceLaunches(
     label,
     "waffle",
     waffleOutcome.trace2Launches,
-  );
+  )
   assert.equal(
     waffleMaintCount,
     nativeMaintCount,
     `${label}: foreground auto-maintenance launch count mismatch (native=${nativeMaintCount}, waffle=${waffleMaintCount})`,
-  );
-  return waffleMaintCount;
+  )
+  return waffleMaintCount
 }
 
 export async function verifyScenarioAgainstOracle(
@@ -1291,17 +1287,17 @@ export async function verifyScenarioAgainstOracle(
   fixtures: BuiltFixtures,
   mode: MaintenanceModeValue,
 ): Promise<{ readonly steps: number; readonly maintenanceLaunches: number }> {
-  const native = runNativeScenario(scenario, fixtures, mode);
-  const waffle = await runWaffleScenario(scenario, fixtures, mode);
-  assert.equal(waffle.length, native.length, `${scenario.name}: step count mismatch`);
+  const native = runNativeScenario(scenario, fixtures, mode)
+  const waffle = await runWaffleScenario(scenario, fixtures, mode)
+  assert.equal(waffle.length, native.length, `${scenario.name}: step count mismatch`)
 
-  const gitSteps = scenario.steps.filter((step): step is GitStep => step.kind === "git");
-  let maintenanceLaunches = 0;
+  const gitSteps = scenario.steps.filter((step): step is GitStep => step.kind === "git")
+  let maintenanceLaunches = 0
 
   for (let i = 0; i < native.length; i++) {
-    const label = `${scenario.name} [${mode}] step ${i} (git ${native[i]!.args.join(" ")})`;
-    maintenanceLaunches += assertStepOutcome(label, gitSteps[i]!, native[i]!, waffle[i]!, mode);
+    const label = `${scenario.name} [${mode}] step ${i} (git ${native[i]!.args.join(" ")})`
+    maintenanceLaunches += assertStepOutcome(label, gitSteps[i]!, native[i]!, waffle[i]!, mode)
   }
 
-  return { steps: native.length, maintenanceLaunches };
+  return { steps: native.length, maintenanceLaunches }
 }

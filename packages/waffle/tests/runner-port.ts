@@ -3,7 +3,7 @@
  * otherwise 0, so the system picks a free one and concurrent runs never collide.
  */
 export function runnerPort(variable: string): number {
-  return portArgument(process.env[variable] ?? "0", variable);
+  return portArgument(process.env[variable] ?? "0", variable)
 }
 
 /**
@@ -12,6 +12,6 @@ export function runnerPort(variable: string): number {
  */
 export function portArgument(value: string | undefined, name: string): number {
   if (value === undefined || !/^\d+$/.test(value) || Number(value) > 65_535)
-    throw new Error(`${name} must be a port number from 0 to 65535`);
-  return Number(value);
+    throw new Error(`${name} must be a port number from 0 to 65535`)
+  return Number(value)
 }

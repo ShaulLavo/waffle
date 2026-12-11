@@ -1,15 +1,15 @@
-import { MAX_TREE_HEIGHT } from "./btree.js";
+import { MAX_TREE_HEIGHT } from "./btree.js"
 
-const SMALL_VOLUME_TREE_DEPTH = 8n;
-const SMALL_VOLUME_BLOCK_THRESHOLD = 4096n;
+const SMALL_VOLUME_TREE_DEPTH = 8n
+const SMALL_VOLUME_BLOCK_THRESHOLD = 4096n
 
 export interface DiskfsBlockBudgetInput {
-  readonly maxBlocks: bigint;
-  readonly inRecovery: boolean;
-  readonly inCommit: boolean;
-  readonly freeBlockCount: bigint;
+  readonly maxBlocks: bigint
+  readonly inRecovery: boolean
+  readonly inCommit: boolean
+  readonly freeBlockCount: bigint
   /** Persisted FileStages plus open orphans that crash recovery may need to clean up. */
-  readonly recoveryItems: number;
+  readonly recoveryItems: number
 }
 
 /**
@@ -19,13 +19,13 @@ export interface DiskfsBlockBudgetInput {
 function treeOpDepth(maxBlocks: bigint): bigint {
   return maxBlocks > SMALL_VOLUME_BLOCK_THRESHOLD
     ? BigInt(MAX_TREE_HEIGHT)
-    : SMALL_VOLUME_TREE_DEPTH;
+    : SMALL_VOLUME_TREE_DEPTH
 }
 
 /** Blocks reserved for commitInternal() (RootRecord + allocator tree metadata updates). */
 function commitMetadataReserveBlocks(input: DiskfsBlockBudgetInput): bigint {
-  if (input.inRecovery || input.inCommit) return 0n;
-  return input.freeBlockCount > 0n ? 4n : 2n;
+  if (input.inRecovery || input.inCommit) return 0n
+  return input.freeBlockCount > 0n ? 4n : 2n
 }
 
 /**
@@ -36,9 +36,9 @@ function commitMetadataReserveBlocks(input: DiskfsBlockBudgetInput): bigint {
  * Plus commitMetadataReserveBlocks() during ordinary mutations so sync() is never starved!
  */
 export function diskfsEffectiveBlockLimit(input: DiskfsBlockBudgetInput): bigint {
-  if (input.inRecovery) return input.maxBlocks;
-  const depth = treeOpDepth(input.maxBlocks);
-  const recoveryReserve = 3n * depth + BigInt(input.recoveryItems) * 4n * depth;
-  const totalReserve = recoveryReserve + commitMetadataReserveBlocks(input);
-  return input.maxBlocks > totalReserve ? input.maxBlocks - totalReserve : 0n;
+  if (input.inRecovery) return input.maxBlocks
+  const depth = treeOpDepth(input.maxBlocks)
+  const recoveryReserve = 3n * depth + BigInt(input.recoveryItems) * 4n * depth
+  const totalReserve = recoveryReserve + commitMetadataReserveBlocks(input)
+  return input.maxBlocks > totalReserve ? input.maxBlocks - totalReserve : 0n
 }

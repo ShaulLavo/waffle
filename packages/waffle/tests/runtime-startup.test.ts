@@ -1,62 +1,62 @@
-import { expect, test } from "bun:test";
-import { SharedFilesystem, type SharedFilesystemState } from "../browser/shared-fs.js";
-import { createRuntime } from "../runtime.js";
-import { type RuntimeStartupStage } from "../vfs/runtime-bridge.js";
+import { expect, test } from "bun:test"
+import { SharedFilesystem, type SharedFilesystemState } from "../browser/shared-fs.js"
+import { createRuntime } from "../runtime.js"
+import { type RuntimeStartupStage } from "../vfs/runtime-bridge.js"
 
 // Phase 5 removed timestamped per-backend startup milestones and the old IndexedDB epoch API.
 // The public contract now reports lifecycle stages and filesystem states instead.
 test("runtime reports opening and ready after its filesystem is usable", async () => {
-  const stages: RuntimeStartupStage[] = [];
-  const runtime = createRuntime({ onStartupStage: (stage) => stages.push(stage) });
+  const stages: RuntimeStartupStage[] = []
+  const runtime = createRuntime({ onStartupStage: (stage) => stages.push(stage) })
   try {
-    expect(stages).toEqual(["opening"]);
-    expect(await runtime.filesystem.listFiles()).toContain("/dev/null");
-    expect(stages).toEqual(["opening", "ready"]);
+    expect(stages).toEqual(["opening"])
+    expect(await runtime.filesystem.listFiles()).toContain("/dev/null")
+    expect(stages).toEqual(["opening", "ready"])
   } finally {
-    await runtime.dispose();
+    await runtime.dispose()
   }
-});
+})
 
 test("filesystem state transitions through ready and disposed", async () => {
-  const states: SharedFilesystemState[] = [];
+  const states: SharedFilesystemState[] = []
   const fs = new SharedFilesystem({
     onStateChange: (state) => {
-      states.push(state);
+      states.push(state)
     },
-  });
+  })
   try {
-    expect(fs.state.status).toBe("opening");
-    await fs.ready();
-    expect(fs.state.status).toBe("ready");
-    expect(Object.isFrozen(fs.state)).toBe(true);
+    expect(fs.state.status).toBe("opening")
+    await fs.ready()
+    expect(fs.state.status).toBe("ready")
+    expect(Object.isFrozen(fs.state)).toBe(true)
   } finally {
-    await fs.dispose();
+    await fs.dispose()
   }
-  expect(states.map((state) => state.status)).toEqual(["ready", "disposed"]);
-});
+  expect(states.map((state) => state.status)).toEqual(["ready", "disposed"])
+})
 
 test("worker startup failure reports its error and failed state", async () => {
   class FailedWorker {
-    onmessage: ((event: MessageEvent) => void) | null = null;
-    onerror: ((event: ErrorEvent) => void) | null = null;
+    onmessage: ((event: MessageEvent) => void) | null = null
+    onerror: ((event: ErrorEvent) => void) | null = null
     postMessage() {}
     terminate() {}
     crash() {
-      this.onerror?.({ message: "startup failure" } as ErrorEvent);
+      this.onerror?.({ message: "startup failure" } as ErrorEvent)
     }
   }
-  const worker = new FailedWorker();
-  const stages: RuntimeStartupStage[] = [];
+  const worker = new FailedWorker()
+  const stages: RuntimeStartupStage[] = []
   const fs = new SharedFilesystem({ worker: () => worker as unknown as Worker }, (stage) =>
     stages.push(stage),
-  );
+  )
   try {
-    worker.crash();
-    await expect(fs.ready()).rejects.toThrow("startup failure");
-    expect(fs.state.status).toBe("failed");
-    expect(fs.state.error?.message).toBe("startup failure");
-    expect(stages).toEqual(["opening", "failed"]);
+    worker.crash()
+    await expect(fs.ready()).rejects.toThrow("startup failure")
+    expect(fs.state.status).toBe("failed")
+    expect(fs.state.error?.message).toBe("startup failure")
+    expect(stages).toEqual(["opening", "failed"])
   } finally {
-    await fs.dispose();
+    await fs.dispose()
   }
-});
+})

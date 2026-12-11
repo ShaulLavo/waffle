@@ -1,20 +1,20 @@
-import { LifetimeAnchors, lifetimeLocks, type LifetimeArm } from "../../core/lifetime.js";
+import { LifetimeAnchors, lifetimeLocks, type LifetimeArm } from "../../core/lifetime.js"
 import {
   bunWorkers,
   WorkerLifetimeType,
   type WorkerLifetimeReply,
-} from "../../core/worker-exit-lock.js";
-import type { MemberLease } from "../../group/state.js";
-import type { LaunchedTicket } from "../../memory/reservations.js";
-import { atomicsWaitAsyncFor } from "../../proc/intrinsics/host.ts";
-import { readOutcome, startStatus, type OutcomeWord } from "../../proc/outcome.js";
-import { ProcessErrno, ProcessError } from "../../proc/types.js";
-import { graphicsLaunchRetention, retainAllocationReceipts } from "../display/launch-retention.js";
-import type { GraphicsGrant } from "../display/protocol.js";
-import type { GuestOperationBinding, ObservedPreview1Bootstrap } from "../operations/protocol.js";
-import { markStart, startMessage, type ProcessStartRecord } from "../process-start.js";
-import type { RuntimeWorkerMessage, RuntimeWorkerRequest } from "../worker.js";
-import type { ReadyWorkerPool } from "./worker-pool.js";
+} from "../../core/worker-exit-lock.js"
+import type { MemberLease } from "../../group/state.js"
+import type { LaunchedTicket } from "../../memory/reservations.js"
+import { atomicsWaitAsyncFor } from "../../proc/intrinsics/host.ts"
+import { readOutcome, startStatus, type OutcomeWord } from "../../proc/outcome.js"
+import { ProcessErrno, ProcessError } from "../../proc/types.js"
+import { graphicsLaunchRetention, retainAllocationReceipts } from "../display/launch-retention.js"
+import type { GraphicsGrant } from "../display/protocol.js"
+import type { GuestOperationBinding, ObservedPreview1Bootstrap } from "../operations/protocol.js"
+import { markStart, startMessage, type ProcessStartRecord } from "../process-start.js"
+import type { RuntimeWorkerMessage, RuntimeWorkerRequest } from "../worker.js"
+import type { ReadyWorkerPool } from "./worker-pool.js"
 import {
   clearPipeReservation,
   closeStopAdmission,
@@ -22,43 +22,43 @@ import {
   releasesClaimed,
   retireBootstrap,
   stopSectionsLeft,
-} from "../../core/control/bootstrap-claim.ts";
-import type { WorkerPipeBroker } from "../../proc/worker-pipes.js";
-import type { WorkerSource } from "../worker/source.js";
-import { WorkerMessageType } from "../worker/message-types.js";
+} from "../../core/control/bootstrap-claim.ts"
+import type { WorkerPipeBroker } from "../../proc/worker-pipes.js"
+import type { WorkerSource } from "../worker/source.js"
+import { WorkerMessageType } from "../worker/message-types.js"
 
 /**
  * Caps the grace periods for guest unwind, and for the Worker to leave its pipe reservation and
  * its claimed releases.
  */
-const DEFAULT_STOP_UNWIND_MS = 1000;
+const DEFAULT_STOP_UNWIND_MS = 1000
 
 export interface WorkerImageOptions {
   /** The grace-period cap; `DEFAULT_STOP_UNWIND_MS` unless a test shortens it. */
-  readonly stopUnwindMs?: number;
+  readonly stopUnwindMs?: number
   /**
    * The stop ended the Worker inside its claimed releases: they never ran here. A re-attach
    * cannot reclaim them, because they were claimed; their ring references wait for the process's
    * endpoint revocation at exit, and a terminal hold ends with the replaced image's owner epoch.
    */
-  readonly releasesLost?: () => void;
+  readonly releasesLost?: () => void
 }
 
 interface ImageMessages {
-  message(data: RuntimeWorkerMessage): void;
-  error(event: ErrorEvent): void;
-  publicationFailed(): void;
+  message(data: RuntimeWorkerMessage): void
+  error(event: ErrorEvent): void
+  publicationFailed(): void
 }
 
 interface GuestExitWatch {
-  readonly lifetime: LifetimeAnchors;
-  ready: boolean;
+  readonly lifetime: LifetimeAnchors
+  ready: boolean
 }
 
 /** Lightweight exit observer and ticket settlement callback detached from a stopped `WorkerImage`. */
 export interface DetachedWorkerExit {
-  readonly observer: Pick<WorkerExitObserver, "whenExited">;
-  readonly settleTicket: (proven: boolean) => void;
+  readonly observer: Pick<WorkerExitObserver, "whenExited">
+  readonly settleTicket: (proven: boolean) => void
 }
 
 function createCloseHandlers(
@@ -66,19 +66,19 @@ function createCloseHandlers(
   onTrustedClose: () => void,
 ): { readonly onClose: (event: Event) => void; readonly detach: () => void } {
   const onClose = (event: Event) => {
-    if (!event.isTrusted) return;
-    onTrustedClose();
-  };
+    if (!event.isTrusted) return
+    onTrustedClose()
+  }
   return {
     onClose,
     detach: () => {
-      ref.deref()?.removeEventListener?.("close", onClose);
+      ref.deref()?.removeEventListener?.("close", onClose)
     },
-  };
+  }
 }
 
 function ticketSettler(launched: LaunchedTicket | undefined): (proven: boolean) => void {
-  return (proven: boolean) => launched?.stopped(proven);
+  return (proven: boolean) => launched?.stopped(proven)
 }
 
 /**
@@ -86,70 +86,70 @@ function ticketSettler(launched: LaunchedTicket | undefined): (proven: boolean) 
  * so a pending proof never retains launch state, shared buffers, or process records.
  */
 class WorkerExitObserver {
-  private outcome: boolean | undefined;
-  private waiters: ((proven: boolean) => void)[] = [];
-  private watch: GuestExitWatch | undefined;
-  private watchingClose = false;
-  private detachClose: (() => void) | undefined;
+  private outcome: boolean | undefined
+  private waiters: ((proven: boolean) => void)[] = []
+  private watch: GuestExitWatch | undefined
+  private watchingClose = false
+  private detachClose: (() => void) | undefined
 
   /** Bun dispatches a trusted `close` event after its Worker realm is destroyed. */
   watchClose(worker: Worker): void {
-    if (!bunWorkers || typeof worker.addEventListener !== "function") return;
-    this.watchingClose = true;
+    if (!bunWorkers || typeof worker.addEventListener !== "function") return
+    this.watchingClose = true
     const { onClose, detach } = createCloseHandlers(new WeakRef(worker), () => {
-      this.clearClose();
-      this.settle(true);
-    });
-    this.detachClose = detach;
-    worker.addEventListener("close", onClose);
+      this.clearClose()
+      this.settle(true)
+    })
+    this.detachClose = detach
+    worker.addEventListener("close", onClose)
   }
 
   armLifetime(locks: LockManager): LifetimeArm {
-    const lifetime = new LifetimeAnchors(locks, "waffle-guest");
-    this.watch = { lifetime, ready: false };
-    return lifetime.arm;
+    const lifetime = new LifetimeAnchors(locks, "waffle-guest")
+    this.watch = { lifetime, ready: false }
+    return lifetime.arm
   }
 
   identify({ name, client }: WorkerLifetimeReply): void {
-    const watch = this.watch;
-    if (!watch || watch.lifetime.arm.exit !== name || watch.ready) return;
+    const watch = this.watch
+    if (!watch || watch.lifetime.arm.exit !== name || watch.ready) return
     if (!client) {
-      this.releaseWatch();
-      return;
+      this.releaseWatch()
+      return
     }
-    watch.ready = true;
-    watch.lifetime.identify(client);
+    watch.ready = true
+    watch.lifetime.identify(client)
     watch.lifetime.awaitExit(
       () => this.settle(true),
       () => this.settle(false),
       false,
-    );
+    )
   }
 
   /** `stopped` is what the Worker's `terminate()` returned; see `LifetimeAnchors.expectExit`. */
   expectExit(posted: boolean, grouped: boolean, stopped?: unknown): void {
-    if (this.outcome !== undefined) return;
+    if (this.outcome !== undefined) return
     if (!posted) {
-      this.releaseWatch();
-      this.settle(true);
-      return;
+      this.releaseWatch()
+      this.settle(true)
+      return
     }
     if (grouped) {
-      this.releaseWatch();
-      this.settle(false);
-      return;
+      this.releaseWatch()
+      this.settle(false)
+      return
     }
     if (bunWorkers) {
-      if (!this.watchingClose) this.settle(false);
-      return;
+      if (!this.watchingClose) this.settle(false)
+      return
     }
-    const watch = this.watch;
+    const watch = this.watch
     if (watch?.ready) {
-      watch.lifetime.expectExit(stopped);
-      return;
+      watch.lifetime.expectExit(stopped)
+      return
     }
-    this.releaseWatch();
-    this.settle(false);
+    this.releaseWatch()
+    this.settle(false)
   }
 
   /**
@@ -158,37 +158,37 @@ class WorkerExitObserver {
    */
   whenExited(callback: (proven: boolean) => void): void {
     if (this.outcome !== undefined) {
-      callback(this.outcome);
-      return;
+      callback(this.outcome)
+      return
     }
-    this.waiters.push(callback);
+    this.waiters.push(callback)
   }
 
   releaseWatch(): void {
-    this.watch?.lifetime.release();
-    this.watch = undefined;
+    this.watch?.lifetime.release()
+    this.watch = undefined
   }
 
   cancel(): void {
-    this.releaseWatch();
-    this.clearClose();
-    this.waiters = [];
+    this.releaseWatch()
+    this.clearClose()
+    this.waiters = []
   }
 
   private clearClose(): void {
-    const detach = this.detachClose;
-    this.detachClose = undefined;
-    detach?.();
+    const detach = this.detachClose
+    this.detachClose = undefined
+    detach?.()
   }
 
   private settle(proven: boolean): void {
-    if (this.outcome !== undefined) return;
-    this.outcome = proven;
-    this.releaseWatch();
-    this.clearClose();
-    const waiters = this.waiters;
-    this.waiters = [];
-    for (const waiter of waiters) waiter(proven);
+    if (this.outcome !== undefined) return
+    this.outcome = proven
+    this.releaseWatch()
+    this.clearClose()
+    const waiters = this.waiters
+    this.waiters = []
+    for (const waiter of waiters) waiter(proven)
   }
 }
 
@@ -201,38 +201,38 @@ async function leaveStopSections(
   inSection: number,
   boundMs: number,
 ): Promise<void> {
-  let state = inSection;
-  const deadline = performance.now() + boundMs;
+  let state = inSection
+  const deadline = performance.now() + boundMs
   while (!stopSectionsLeft(state)) {
-    const remaining = deadline - performance.now();
-    if (remaining <= 0) return;
-    await atomicsWaitAsyncFor(claim, 0, state, remaining).value;
-    state = Atomics.load(claim, 0);
+    const remaining = deadline - performance.now()
+    if (remaining <= 0) return
+    await atomicsWaitAsyncFor(claim, 0, state, remaining).value
+    state = Atomics.load(claim, 0)
   }
 }
 
 /** Owns one native Worker and the allocation receipt for that image. */
 export class WorkerImage {
-  #start?: ProcessStartRecord;
-  #memory?: BigInt64Array;
-  #claim?: Int32Array<SharedArrayBuffer>;
-  #outcome?: OutcomeWord;
-  #pipes?: Pick<WorkerPipeBroker, "recoverReservations">;
-  #worker?: Worker;
-  #launched?: LaunchedTicket;
-  #guestEnded = false;
-  #posted = false;
-  #retiredUnstarted = false;
-  #grouped = false;
-  readonly #exit = new WorkerExitObserver();
-  readonly #reservationOwner: number;
+  #start?: ProcessStartRecord
+  #memory?: BigInt64Array
+  #claim?: Int32Array<SharedArrayBuffer>
+  #outcome?: OutcomeWord
+  #pipes?: Pick<WorkerPipeBroker, "recoverReservations">
+  #worker?: Worker
+  #launched?: LaunchedTicket
+  #guestEnded = false
+  #posted = false
+  #retiredUnstarted = false
+  #grouped = false
+  readonly #exit = new WorkerExitObserver()
+  readonly #reservationOwner: number
   /** The one native terminate() of this Worker, started early or by the stop path. */
-  #ended?: Promise<void>;
+  #ended?: Promise<void>
   /** What that terminate() returned: a host such as Node reports the thread's end with it. */
-  #stopped?: unknown;
-  #endGuest?: () => void;
-  readonly #stopUnwindMs: number;
-  readonly #releasesLost: (() => void) | undefined;
+  #stopped?: unknown
+  #endGuest?: () => void
+  readonly #stopUnwindMs: number
+  readonly #releasesLost: (() => void) | undefined
 
   constructor(
     start: ProcessStartRecord,
@@ -242,14 +242,14 @@ export class WorkerImage {
     pipes: Pick<WorkerPipeBroker, "recoverReservations">,
     options: WorkerImageOptions = {},
   ) {
-    this.#stopUnwindMs = options.stopUnwindMs ?? DEFAULT_STOP_UNWIND_MS;
-    this.#releasesLost = options.releasesLost;
-    this.#start = start;
-    this.#memory = memory;
-    this.#claim = claim;
-    this.#outcome = outcome;
-    this.#pipes = pipes;
-    this.#reservationOwner = pipeReservationOwner(claim);
+    this.#stopUnwindMs = options.stopUnwindMs ?? DEFAULT_STOP_UNWIND_MS
+    this.#releasesLost = options.releasesLost
+    this.#start = start
+    this.#memory = memory
+    this.#claim = claim
+    this.#outcome = outcome
+    this.#pipes = pipes
+    this.#reservationOwner = pipeReservationOwner(claim)
   }
 
   construct(
@@ -259,12 +259,12 @@ export class WorkerImage {
     graphics: GraphicsGrant | undefined,
     report: (error: unknown) => void,
   ): void {
-    const worker = (this.#worker = pool.take(source));
-    this.#exit.watchClose(worker);
-    if (this.#start) markStart(this.#start, "worker-constructed");
-    const launched = (this.#launched = commit());
+    const worker = (this.#worker = pool.take(source))
+    this.#exit.watchClose(worker)
+    if (this.#start) markStart(this.#start, "worker-constructed")
+    const launched = (this.#launched = commit())
     if (graphics)
-      retainAllocationReceipts(worker, launched, graphicsLaunchRetention(graphics), report);
+      retainAllocationReceipts(worker, launched, graphicsLaunchRetention(graphics), report)
   }
 
   publish(
@@ -273,62 +273,62 @@ export class WorkerImage {
     operations: GuestOperationBinding | undefined,
     events: ImageMessages,
   ): void {
-    const worker = this.#worker;
-    if (!worker) throw new Error("Worker image has no acquired worker");
-    const start = this.#start;
-    const memory = this.#memory;
-    const outcome = this.#outcome;
-    if (!start || !memory || !outcome) throw new Error("Worker image live state was cleared");
-    this.#grouped = group !== undefined;
-    const published = this.armLifetime(request, group);
+    const worker = this.#worker
+    if (!worker) throw new Error("Worker image has no acquired worker")
+    const start = this.#start
+    const memory = this.#memory
+    const outcome = this.#outcome
+    if (!start || !memory || !outcome) throw new Error("Worker image live state was cleared")
+    this.#grouped = group !== undefined
+    const published = this.armLifetime(request, group)
     worker.onmessage = ({ data }: MessageEvent<RuntimeWorkerMessage>) => {
       if (isWorkerLifetimeReply(data)) {
-        this.#exit.identify(data);
-        return;
+        this.#exit.identify(data)
+        return
       }
-      startMessage(start, data, memory, outcome);
-      if (guestFinished(data?.type)) this.endGuest();
-      events.message(data);
-    };
+      startMessage(start, data, memory, outcome)
+      if (guestFinished(data?.type)) this.endGuest()
+      events.message(data)
+    }
     worker.onerror = (event) => {
-      this.endGuest();
-      events.error(event);
-    };
+      this.endGuest()
+      events.error(event)
+    }
     try {
       if (readOutcome(outcome))
-        throw new ProcessError(ProcessErrno.SRCH, "process exited before worker publication");
-      const ports: Transferable[] = [published.filesystem.port];
-      if (published.notifications) ports.push(published.notifications.port);
-      if (published.network) ports.push(published.network.port);
-      if (published.socketLane) ports.push(published.socketLane.port);
-      if (published.graphics) ports.push(published.graphics.port);
+        throw new ProcessError(ProcessErrno.SRCH, "process exited before worker publication")
+      const ports: Transferable[] = [published.filesystem.port]
+      if (published.notifications) ports.push(published.notifications.port)
+      if (published.network) ports.push(published.network.port)
+      if (published.socketLane) ports.push(published.socketLane.port)
+      if (published.graphics) ports.push(published.graphics.port)
       if (published.processOwner) {
-        ports.push(published.processOwner.attachments);
-        if (published.processOwner.kick) ports.push(published.processOwner.kick);
+        ports.push(published.processOwner.attachments)
+        if (published.processOwner.kick) ports.push(published.processOwner.kick)
       }
       const bootstrap: RuntimeWorkerRequest | ObservedPreview1Bootstrap = operations
         ? [published, operations]
-        : published;
-      worker.postMessage(bootstrap, group ? ports.concat(group.transfer) : ports);
-      this.#posted = true;
-      markStart(start, "start-posted");
+        : published
+      worker.postMessage(bootstrap, group ? ports.concat(group.transfer) : ports)
+      this.#posted = true
+      markStart(start, "start-posted")
     } catch (error) {
-      this.#exit.releaseWatch();
-      events.publicationFailed();
-      throw error;
+      this.#exit.releaseWatch()
+      events.publicationFailed()
+      throw error
     }
   }
 
   get acquired(): boolean {
-    return this.#worker !== undefined;
+    return this.#worker !== undefined
   }
 
   get guestEnded(): boolean {
-    return this.#guestEnded;
+    return this.#guestEnded
   }
 
   controlAllocated(buffer: SharedArrayBuffer): void {
-    this.#launched?.controlAllocated(buffer);
+    this.#launched?.controlAllocated(buffer)
   }
 
   /**
@@ -336,21 +336,21 @@ export class WorkerImage {
    * only lightweight accounting data, never this live image or its shared buffers.
    */
   detachExitObserver(): DetachedWorkerExit {
-    const launched = this.#launched;
-    this.#launched = undefined;
+    const launched = this.#launched
+    this.#launched = undefined
     return {
       observer: this.#exit,
       settleTicket: ticketSettler(launched),
-    };
+    }
   }
 
   stopFailed(errors: readonly unknown[]): void {
-    this.#exit.cancel();
-    const launched = this.#launched;
-    this.#launched = undefined;
-    this.#worker = undefined;
-    this.clearLiveState();
-    launched?.failed(errors);
+    this.#exit.cancel()
+    const launched = this.#launched
+    this.#launched = undefined
+    this.#worker = undefined
+    this.clearLiveState()
+    launched?.failed(errors)
   }
 
   /**
@@ -362,14 +362,14 @@ export class WorkerImage {
    * and may be inside a section, so it keeps the fenced stop.
    */
   retireUnstarted(): boolean {
-    if (this.#retiredUnstarted) return true;
-    const worker = this.#worker;
-    const claim = this.#claim;
-    if (!worker || !claim || !this.#posted || !retireBootstrap(claim)) return false;
-    this.#retiredUnstarted = true;
+    if (this.#retiredUnstarted) return true
+    const worker = this.#worker
+    const claim = this.#claim
+    if (!worker || !claim || !this.#posted || !retireBootstrap(claim)) return false
+    this.#retiredUnstarted = true
     // terminate() awaits this same termination and keeps its failure accounting.
-    void this.endWorker(worker).catch(() => {});
-    return true;
+    void this.endWorker(worker).catch(() => {})
+    return true
   }
 
   async terminate(
@@ -378,102 +378,102 @@ export class WorkerImage {
     signalStop: () => void,
     attachments?: StopDrain,
   ): Promise<void> {
-    const worker = this.#worker;
+    const worker = this.#worker
     if (!worker) {
-      if (!this.#posted) this.#exit.expectExit(false, this.#grouped);
-      this.clearLiveState();
-      return;
+      if (!this.#posted) this.#exit.expectExit(false, this.#grouped)
+      this.clearLiveState()
+      return
     }
-    const claim = this.#claim!;
-    const pipes = this.#pipes!;
-    let ended: Promise<void> | undefined;
+    const claim = this.#claim!
+    const pipes = this.#pipes!
+    let ended: Promise<void> | undefined
     // A busy Wasm thread cannot reliably be terminated on iOS Safari. Select SIGKILL
     // and allow bounded unwind first. Exec replacement stops the image without ending
     // the process. See "Stop polling" in docs/host-abi.md.
     if (!replacing) {
-      signalStop();
-      const unwinding = this.guestUnwound(group);
-      if (unwinding) await unwinding;
+      signalStop()
+      const unwinding = this.guestUnwound(group)
+      if (unwinding) await unwinding
     }
     try {
       // A Worker inside neither section is ended in this same turn.
-      const inSection = closeStopAdmission(claim);
-      if (inSection !== undefined) await leaveStopSections(claim, inSection, this.#stopUnwindMs);
-      const draining = attachments?.drain();
-      if (draining) await draining;
-      ended = this.endWorker(worker);
+      const inSection = closeStopAdmission(claim)
+      if (inSection !== undefined) await leaveStopSections(claim, inSection, this.#stopUnwindMs)
+      const draining = attachments?.drain()
+      if (draining) await draining
+      ended = this.endWorker(worker)
     } finally {
-      group?.stopRequested(this.#stopped);
+      group?.stopRequested(this.#stopped)
     }
-    await ended;
-    attachments?.terminated();
-    if (clearPipeReservation(claim)) pipes.recoverReservations(this.#reservationOwner);
-    worker.onmessage = null;
-    worker.onerror = null;
-    this.#worker = undefined;
+    await ended
+    attachments?.terminated()
+    if (clearPipeReservation(claim)) pipes.recoverReservations(this.#reservationOwner)
+    worker.onmessage = null
+    worker.onerror = null
+    this.#worker = undefined
     // A lost release is reported on its own; the Worker's exit proof still frees its memory.
-    if (releasesClaimed(claim)) this.#releasesLost?.();
-    this.#exit.expectExit(this.#posted, this.#grouped, this.#stopped);
-    this.clearLiveState();
+    if (releasesClaimed(claim)) this.#releasesLost?.()
+    this.#exit.expectExit(this.#posted, this.#grouped, this.#stopped)
+    this.clearLiveState()
   }
 
   private armLifetime(
     request: RuntimeWorkerRequest,
     group: ReturnType<MemberLease["launch"]> | undefined,
   ): RuntimeWorkerRequest {
-    if (group || bunWorkers) return request;
-    const locks = lifetimeLocks();
-    if (!locks) return request;
-    return { ...request, lifetime: this.#exit.armLifetime(locks) };
+    if (group || bunWorkers) return request
+    const locks = lifetimeLocks()
+    if (!locks) return request
+    return { ...request, lifetime: this.#exit.armLifetime(locks) }
   }
 
   private clearLiveState(): void {
-    this.#start = undefined;
-    this.#memory = undefined;
-    this.#claim = undefined;
-    this.#outcome = undefined;
-    this.#pipes = undefined;
-    this.#ended = undefined;
-    this.#stopped = undefined;
-    this.#endGuest = undefined;
+    this.#start = undefined
+    this.#memory = undefined
+    this.#claim = undefined
+    this.#outcome = undefined
+    this.#pipes = undefined
+    this.#ended = undefined
+    this.#stopped = undefined
+    this.#endGuest = undefined
   }
 
   /** Calls the Worker's terminate() once; every caller awaits that one result. */
   private endWorker(worker: Worker): Promise<void> {
     return (this.#ended ??= new Promise<void>((resolve) => {
-      const stopped = worker.terminate();
-      this.#stopped = stopped;
-      resolve(stopped);
-    }));
+      const stopped = worker.terminate()
+      this.#stopped = stopped
+      resolve(stopped)
+    }))
   }
 
   private endGuest(): void {
-    this.#guestEnded = true;
-    this.#endGuest?.();
+    this.#guestEnded = true
+    this.#endGuest?.()
   }
 
   private guestEntered(): boolean {
-    const outcome = this.#outcome;
-    if (!outcome) return false;
+    const outcome = this.#outcome
+    if (!outcome) return false
     try {
-      return startStatus(outcome) === 0;
+      return startStatus(outcome) === 0
     } catch {
-      return false;
+      return false
     }
   }
 
   private guestUnwound(group: MemberLease | undefined): Promise<void> | undefined {
-    if (this.#guestEnded || this.#retiredUnstarted || !this.guestEntered()) return;
+    if (this.#guestEnded || this.#retiredUnstarted || !this.guestEntered()) return
     // SIGKILL does not wake a group futex. Close its wait record so a timed or sibling
     // wake before terminate() throws instead of resuming guest code.
-    if (group?.closeParked()) return;
-    const unwound = Promise.withResolvers<void>();
-    const cap = setTimeout(unwound.resolve, this.#stopUnwindMs);
-    this.#endGuest = unwound.resolve;
+    if (group?.closeParked()) return
+    const unwound = Promise.withResolvers<void>()
+    const cap = setTimeout(unwound.resolve, this.#stopUnwindMs)
+    this.#endGuest = unwound.resolve
     return unwound.promise.finally(() => {
-      clearTimeout(cap);
-      this.#endGuest = undefined;
-    });
+      clearTimeout(cap)
+      this.#endGuest = undefined
+    })
   }
 }
 
@@ -483,14 +483,14 @@ export class WorkerImage {
  * returns undefined when nothing is missing; `terminated` refuses what never arrived.
  */
 export interface StopDrain {
-  drain(): Promise<void> | undefined;
-  terminated(): void;
+  drain(): Promise<void> | undefined
+  terminated(): void
 }
 
 function isWorkerLifetimeReply(
   data: RuntimeWorkerMessage | undefined,
 ): data is WorkerLifetimeReply {
-  return typeof data === "object" && data !== null && data.type === WorkerLifetimeType.REPORT;
+  return typeof data === "object" && data !== null && data.type === WorkerLifetimeType.REPORT
 }
 
 /** Messages posted once the guest can no longer run. */
@@ -500,5 +500,5 @@ function guestFinished(type: RuntimeWorkerMessage["type"] | undefined): boolean 
     type === WorkerMessageType.ERROR ||
     type === WorkerMessageType.CLEANUP_ERROR ||
     type === WorkerMessageType.OBSERVATION_ERROR
-  );
+  )
 }

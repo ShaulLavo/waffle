@@ -1,7 +1,7 @@
-import { bootstrapGuestWorker, type GuestWorkerRequest } from "../thread/guest-worker.js";
+import { bootstrapGuestWorker, type GuestWorkerRequest } from "../thread/guest-worker.js"
 
 self.onmessage = ({ data }: MessageEvent<GuestWorkerRequest>) => {
-  self.onmessage = null;
+  self.onmessage = null
   void bootstrapGuestWorker(data, {
     postMessage: (event) =>
       self.postMessage({
@@ -10,5 +10,5 @@ self.onmessage = ({ data }: MessageEvent<GuestWorkerRequest>) => {
       }),
     addEventListener: (type, listener) => self.addEventListener(type, listener),
     removeEventListener: (type, listener) => self.removeEventListener(type, listener),
-  });
-};
+  })
+}

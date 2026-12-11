@@ -1,28 +1,28 @@
-import { expect, test } from "bun:test";
-import { fileURLToPath } from "node:url";
-import { build, type Plugin } from "vite";
+import { expect, test } from "bun:test"
+import { fileURLToPath } from "node:url"
+import { build, type Plugin } from "vite"
 
-type WorkerGraph = { entry: string; dependents: string[] };
+type WorkerGraph = { entry: string; dependents: string[] }
 
 function captureWorkerGraph(graphs: WorkerGraph[]): Plugin {
   return {
     name: "capture-worker-entry-imports",
     generateBundle(_options, bundle) {
-      const chunks = Object.values(bundle).filter((chunk) => chunk.type === "chunk");
-      const entry = chunks.find((chunk) => chunk.isEntry);
-      if (!entry) throw new Error("Expected a Worker entry");
-      const graph: WorkerGraph = { entry: entry.fileName, dependents: [] };
-      graphs.push(graph);
+      const chunks = Object.values(bundle).filter((chunk) => chunk.type === "chunk")
+      const entry = chunks.find((chunk) => chunk.isEntry)
+      if (!entry) throw new Error("Expected a Worker entry")
+      const graph: WorkerGraph = { entry: entry.fileName, dependents: [] }
+      graphs.push(graph)
       for (const chunk of chunks) {
-        if (!chunk.imports.concat(chunk.dynamicImports).includes(entry.fileName)) continue;
-        graph.dependents.push(chunk.fileName);
+        if (!chunk.imports.concat(chunk.dynamicImports).includes(entry.fileName)) continue
+        graph.dependents.push(chunk.fileName)
       }
     },
-  };
+  }
 }
 
 test("Preview 1 shared chunks never import the executable Worker entry", async () => {
-  const graphs: WorkerGraph[] = [];
+  const graphs: WorkerGraph[] = []
   await build({
     configFile: false,
     root: fileURLToPath(new URL("..", import.meta.url)),
@@ -35,8 +35,8 @@ test("Preview 1 shared chunks never import the executable Worker entry", async (
         input: fileURLToPath(new URL("./fixtures/preview1-entry.ts", import.meta.url)),
       },
     },
-  });
+  })
   // A Worker URL fragment must not create another copy of shared process classes.
-  expect(graphs).toHaveLength(1);
-  expect(graphs[0]!.dependents).toEqual([]);
-}, 30_000);
+  expect(graphs).toHaveLength(1)
+  expect(graphs[0]!.dependents).toEqual([])
+}, 30_000)

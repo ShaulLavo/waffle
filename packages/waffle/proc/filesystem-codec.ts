@@ -7,13 +7,13 @@ import {
   type Descriptor,
   type Resource,
   type Stream,
-} from "../core/descriptors.js";
-import { requireBootstrapClaim } from "../core/control/bootstrap-claim.ts";
-import { FDFLAG_APPEND, FDFLAG_NONBLOCK } from "../core/fd-flags.js";
-import { FIRST_PREOPEN_FD } from "../core/fd-numbering.js";
-import { shareDirectoryOfd } from "../core/open-file.js";
-import { VfsRuntimeClient, type VfsIdentity } from "../vfs/runtime-bridge.js";
-import { directoryState } from "./directory.js";
+} from "../core/descriptors.js"
+import { requireBootstrapClaim } from "../core/control/bootstrap-claim.ts"
+import { FDFLAG_APPEND, FDFLAG_NONBLOCK } from "../core/fd-flags.js"
+import { FIRST_PREOPEN_FD } from "../core/fd-numbering.js"
+import { shareDirectoryOfd } from "../core/open-file.js"
+import { VfsRuntimeClient, type VfsIdentity } from "../vfs/runtime-bridge.js"
+import { directoryState } from "./directory.js"
 import {
   arrayAppend,
   isInstance,
@@ -25,34 +25,34 @@ import {
   SetConstructor,
   setAdd,
   setHas,
-} from "./intrinsics.ts";
-import { ProcessErrno, ProcessError } from "./types.js";
-import type { WorkerDescriptorCodec, WorkerProcessTransport } from "./worker-client.js";
-import { NodeKinds } from "../core/node-kinds.js";
-import { resolveSocketDatagram } from "../core/filesystem.js";
-import { FT_SOCKET, FT_SOCKET_DGRAM } from "../core/wasi/constants.js";
+} from "./intrinsics.ts"
+import { ProcessErrno, ProcessError } from "./types.js"
+import type { WorkerDescriptorCodec, WorkerProcessTransport } from "./worker-client.js"
+import { NodeKinds } from "../core/node-kinds.js"
+import { resolveSocketDatagram } from "../core/filesystem.js"
+import { FT_SOCKET, FT_SOCKET_DGRAM } from "../core/wasi/constants.js"
 
 /**
  * A source's own kernel fd. Spawn's owner and exec's page clone it into the child's table and
  * rewrite `kernelFd` to the clone before the child sees it; nothing travels as a token.
  */
 export interface FilesystemKernelFdToken {
-  readonly kind: "filesystem";
-  readonly resource: "file" | "directory";
-  readonly kernelFd: number;
-  readonly slotIncarnation?: number;
-  readonly fdflags?: number;
-  readonly ofd?: SharedArrayBuffer;
+  readonly kind: "filesystem"
+  readonly resource: "file" | "directory"
+  readonly kernelFd: number
+  readonly slotIncarnation?: number
+  readonly fdflags?: number
+  readonly ofd?: SharedArrayBuffer
 }
 
 function isOptionalSlotIncarnation(token: object): boolean {
-  if (!("slotIncarnation" in token) || token.slotIncarnation === undefined) return true;
+  if (!("slotIncarnation" in token) || token.slotIncarnation === undefined) return true
   return (
     typeof token.slotIncarnation === "number" &&
     Number.isInteger(token.slotIncarnation) &&
     token.slotIncarnation >= 0 &&
     token.slotIncarnation <= 0xffff_ffff
-  );
+  )
 }
 
 export function isFilesystemKernelFdToken(token: unknown): token is FilesystemKernelFdToken {
@@ -67,13 +67,13 @@ export function isFilesystemKernelFdToken(token: unknown): token is FilesystemKe
     Number.isSafeInteger(token.kernelFd) &&
     (token.kernelFd as number) >= 0 &&
     isOptionalSlotIncarnation(token)
-  );
+  )
 }
 
 export interface SocketKernelFdToken {
-  readonly kind: "socket";
-  readonly kernelFd: number;
-  readonly slotIncarnation?: number;
+  readonly kind: "socket"
+  readonly kernelFd: number
+  readonly slotIncarnation?: number
 }
 
 export function isSocketKernelFdToken(token: unknown): token is SocketKernelFdToken {
@@ -86,11 +86,11 @@ export function isSocketKernelFdToken(token: unknown): token is SocketKernelFdTo
     Number.isSafeInteger(token.kernelFd) &&
     (token.kernelFd as number) >= 0 &&
     isOptionalSlotIncarnation(token)
-  );
+  )
 }
 
 export interface FilesystemDescriptorCodecOptions {
-  readonly importSocket?: (kernelFd: number, handle: number) => Stream;
+  readonly importSocket?: (kernelFd: number, handle: number) => Stream
 }
 
 /**
@@ -106,10 +106,10 @@ function passiveKernelSocketStream(handle: number, datagram?: boolean): Stream {
     write: () => -58,
     readiness: () => ({ readable: false, writable: false, hangup: false }),
     withHandle: (nextHandle) => passiveKernelSocketStream(nextHandle, datagram),
-  };
-  if (datagram === undefined) return stream;
-  const filetype = datagram ? FT_SOCKET_DGRAM : FT_SOCKET;
-  return { ...stream, filetype: () => filetype };
+  }
+  if (datagram === undefined) return stream
+  const filetype = datagram ? FT_SOCKET_DGRAM : FT_SOCKET
+  return { ...stream, filetype: () => filetype }
 }
 
 /**
@@ -122,40 +122,40 @@ export function createFilesystemDescriptorCodec(
   filesystem: VfsRuntimeClient | VfsIdentity | undefined,
   options?: FilesystemDescriptorCodecOptions,
 ): WorkerDescriptorCodec {
-  const client = isInstance(filesystem, VfsRuntimeClient) ? filesystem : undefined;
-  const identity = client?.connection ?? (filesystem as VfsIdentity | undefined);
+  const client = isInstance(filesystem, VfsRuntimeClient) ? filesystem : undefined
+  const identity = client?.connection ?? (filesystem as VfsIdentity | undefined)
   return {
     export(descriptor: Descriptor): FilesystemKernelFdToken | SocketKernelFdToken {
-      const resource = descriptor.resource;
+      const resource = descriptor.resource
       if (resource.kind === NodeKinds.SOCKET && resource.kernelHandle !== undefined) {
-        if (!client) throw new TypeError("socket export requires a client");
-        const kernelFd = descriptorKernelFd(descriptor) ?? client.kernelFd(resource.kernelHandle);
-        const slotIncarnation = descriptorSlotIncarnation(descriptor);
+        if (!client) throw new TypeError("socket export requires a client")
+        const kernelFd = descriptorKernelFd(descriptor) ?? client.kernelFd(resource.kernelHandle)
+        const slotIncarnation = descriptorSlotIncarnation(descriptor)
         return {
           kind: NodeKinds.SOCKET,
           kernelFd,
           ...(slotIncarnation !== undefined && slotIncarnation > 0 ? { slotIncarnation } : {}),
-        };
+        }
       }
       if (resource.kind !== NodeKinds.FILE && resource.kind !== NodeKinds.DIRECTORY) {
-        throw new TypeError("not a filesystem descriptor");
+        throw new TypeError("not a filesystem descriptor")
       }
-      if (!client) throw new TypeError("filesystem export requires a client");
-      let fdflags: number | undefined;
+      if (!client) throw new TypeError("filesystem export requires a client")
+      let fdflags: number | undefined
       if (resource.kind === NodeKinds.FILE) {
-        const live = client.getFileFlags(resource.handle);
-        const base = resource.fdflags ?? 0;
+        const live = client.getFileFlags(resource.handle)
+        const base = resource.fdflags ?? 0
         fdflags =
           live !== undefined
             ? (base & ~(FDFLAG_APPEND | FDFLAG_NONBLOCK)) | live
-            : (base & ~FDFLAG_APPEND) | (resource.append ? FDFLAG_APPEND : 0);
+            : (base & ~FDFLAG_APPEND) | (resource.append ? FDFLAG_APPEND : 0)
       }
       const dirOfd =
         resource.kind === NodeKinds.DIRECTORY
           ? shareDirectoryOfd(resource, client.connection)
-          : undefined;
-      const kernelFd = descriptorKernelFd(descriptor) ?? client.kernelFd(resource.handle);
-      const slotIncarnation = descriptorSlotIncarnation(descriptor);
+          : undefined
+      const kernelFd = descriptorKernelFd(descriptor) ?? client.kernelFd(resource.handle)
+      const slotIncarnation = descriptorSlotIncarnation(descriptor)
       return {
         kind: "filesystem",
         resource: resource.kind,
@@ -163,46 +163,43 @@ export function createFilesystemDescriptorCodec(
         ...(slotIncarnation !== undefined && slotIncarnation > 0 ? { slotIncarnation } : {}),
         ...(fdflags !== undefined ? { fdflags } : {}),
         ...(dirOfd ? { ofd: dirOfd } : {}),
-      };
+      }
     },
     import(token: unknown): OpenDescription {
-      if (!client) requireBootstrapClaim(identity);
+      if (!client) requireBootstrapClaim(identity)
       if (isSocketKernelFdToken(token)) {
-        if (!identity) throw new TypeError("socket import requires a process identity");
+        if (!identity) throw new TypeError("socket import requires a process identity")
         if (!client) {
           const stream =
             options?.importSocket?.(token.kernelFd, token.kernelFd) ??
-            passiveKernelSocketStream(token.kernelFd);
-          return new OpenDescription(stream);
+            passiveKernelSocketStream(token.kernelFd)
+          return new OpenDescription(stream)
         }
-        const handle = client.adoptKernelFd(token.kernelFd, "socket");
+        const handle = client.adoptKernelFd(token.kernelFd, "socket")
         const stream =
           options?.importSocket?.(token.kernelFd, handle) ??
-          passiveKernelSocketStream(
-            handle,
-            resolveSocketDatagram(client.descriptorControl, handle),
-          );
+          passiveKernelSocketStream(handle, resolveSocketDatagram(client.descriptorControl, handle))
         return new OpenDescription(stream, () => {
-          client.release(handle);
-        });
+          client.release(handle)
+        })
       }
       if (!isFilesystemKernelFdToken(token)) {
-        throw new TypeError("not a filesystem descriptor token");
+        throw new TypeError("not a filesystem descriptor token")
       }
-      if (!identity) throw new TypeError("filesystem import requires a process identity");
+      if (!identity) throw new TypeError("filesystem import requires a process identity")
       // The page keeps the cloned fd itself; a guest adopts it into its client.
-      if (!client) return new OpenDescription(importedResource(token, identity, token.kernelFd));
-      const handle = client.adoptKernelFd(token.kernelFd, token.resource);
+      if (!client) return new OpenDescription(importedResource(token, identity, token.kernelFd))
+      const handle = client.adoptKernelFd(token.kernelFd, token.resource)
       return new OpenDescription(importedResource(token, identity, handle), () => {
-        client.release(handle);
-      });
+        client.release(handle)
+      })
     },
     // The clone is reaped with the child's kernel record.
     discard(token: unknown) {
       if (!isFilesystemKernelFdToken(token) && !isSocketKernelFdToken(token))
-        throw new TypeError("not a filesystem descriptor token");
+        throw new TypeError("not a filesystem descriptor token")
     },
-  };
+  }
 }
 
 /** Rebuild an imported descriptor's resource around `handle`, sharing its kernel OFD state. */
@@ -212,44 +209,44 @@ function importedResource(
   handle: number,
 ): Resource {
   if (token.resource === NodeKinds.FILE) {
-    const fdflags = token.fdflags ?? 0;
-    return { kind: NodeKinds.FILE, handle, append: (fdflags & 1) !== 0, fdflags };
+    const fdflags = token.fdflags ?? 0
+    return { kind: NodeKinds.FILE, handle, append: (fdflags & 1) !== 0, fdflags }
   }
   if (token.resource !== NodeKinds.DIRECTORY)
-    throw new TypeError("filesystem resource kind is unknown");
-  const resource: Resource = { kind: NodeKinds.DIRECTORY, handle };
-  if (isSharedArrayBuffer(token.ofd)) shareDirectoryOfd(resource, identity, token.ofd);
-  return resource;
+    throw new TypeError("filesystem resource kind is unknown")
+  const resource: Resource = { kind: NodeKinds.DIRECTORY, handle }
+  if (isSharedArrayBuffer(token.ofd)) shareDirectoryOfd(resource, identity, token.ofd)
+  return resource
 }
 
 /** Validate every child binding before importing or replacing a descriptor. */
 function validateWorkerBindings(transport: WorkerProcessTransport, highest: number): void {
-  requireBootstrapClaim(transport);
-  const targets = new SetConstructor<number>();
+  requireBootstrapClaim(transport)
+  const targets = new SetConstructor<number>()
   for (let index = 0; index < transport.bindings.length; index++) {
-    const binding = transport.bindings[index]!;
+    const binding = transport.bindings[index]!
     if (
       !Number.isInteger(binding.fd) ||
       binding.fd < 0 ||
       binding.fd > MAX_DESCRIPTOR ||
       setHas(targets, binding.fd)
     ) {
-      throw new ProcessError(ProcessErrno.INVAL, "invalid descriptor binding");
+      throw new ProcessError(ProcessErrno.INVAL, "invalid descriptor binding")
     }
     if (binding.fd > highest)
       throw new ProcessError(
         ProcessErrno.BADF,
         `descriptor binding ${binding.fd} is above the per-process limit`,
-      );
-    setAdd(targets, binding.fd);
+      )
+    setAdd(targets, binding.fd)
     if (binding.preopen !== undefined && typeof binding.preopen !== "string")
-      throw new ProcessError(ProcessErrno.INVAL, "invalid transferred preopen name");
+      throw new ProcessError(ProcessErrno.INVAL, "invalid transferred preopen name")
     if (
       !Number.isInteger(binding.reference) ||
       binding.reference < 0 ||
       binding.reference >= transport.resources.length
     ) {
-      throw new TypeError("invalid transferred descriptor reference");
+      throw new TypeError("invalid transferred descriptor reference")
     }
   }
 }
@@ -260,87 +257,87 @@ export function installWorkerBindings(
   descriptors: DescriptorTable,
   codec: WorkerDescriptorCodec,
 ): void {
-  validateWorkerBindings(transport, descriptors.highestDescriptor);
+  validateWorkerBindings(transport, descriptors.highestDescriptor)
   const imported = new MapConstructor<
     number,
     { description: OpenDescription; resource: Resource }
-  >();
-  const staged = new DescriptorTable();
-  const previous = new MapConstructor<number, Descriptor | undefined>();
-  const held: (() => void)[] = [];
-  const installed: number[] = [];
-  let failed = false;
-  let failure: unknown;
-  const cleanupErrors: unknown[] = [];
+  >()
+  const staged = new DescriptorTable()
+  const previous = new MapConstructor<number, Descriptor | undefined>()
+  const held: (() => void)[] = []
+  const installed: number[] = []
+  let failed = false
+  let failure: unknown
+  const cleanupErrors: unknown[] = []
   const cleanup = (action: () => void) => {
     try {
-      action();
+      action()
     } catch (error) {
-      arrayAppend(cleanupErrors, error);
+      arrayAppend(cleanupErrors, error)
     }
-  };
+  }
 
   // Import every token before changing the descriptor table. A malformed later token must not
   // leave an earlier inherited descriptor live while the worker reports its typed startup error.
   try {
     for (let index = 0; index < transport.bindings.length; index++) {
-      const binding = transport.bindings[index]!;
-      let source = mapGet(imported, binding.reference);
+      const binding = transport.bindings[index]!
+      let source = mapGet(imported, binding.reference)
       if (!source) {
         const description = codec.import(
           transport.resources[binding.reference],
           directoryState(transport).pid,
-        );
+        )
         staged.add(description, {
           rightsBase: binding.rightsBase,
           rightsInheriting: binding.rightsInheriting,
-        });
-        source = { description, resource: description.resource };
-        mapSet(imported, binding.reference, source);
+        })
+        source = { description, resource: description.resource }
+        mapSet(imported, binding.reference, source)
       }
       // Checked before any descriptor changes: a kernel placement replaces the slot it lands on.
       if (binding.preopen !== undefined && source.resource.kind !== NodeKinds.DIRECTORY)
-        throw new ProcessError(ProcessErrno.INVAL, "preopen binding requires a directory");
+        throw new ProcessError(ProcessErrno.INVAL, "preopen binding requires a directory")
     }
 
-    vacateTargetedSources(transport, imported, descriptors);
+    vacateTargetedSources(transport, imported, descriptors)
     // Hold replaced bindings (descriptions and kernel handles) until the transaction commits.
     // This keeps rollback safe even when an inherited fd replaces an owned duplicate or preopen.
     for (let index = 0; index < transport.bindings.length; index++) {
-      const binding = transport.bindings[index]!;
+      const binding = transport.bindings[index]!
       // A peek, not a lookup: the kernel slot a spawn staged at `binding.fd` is the one installed.
-      const entry = descriptors.peek(binding.fd);
-      mapSet(previous, binding.fd, entry);
-      if (entry) arrayAppend(held, descriptors.holdBinding(entry));
+      const entry = descriptors.peek(binding.fd)
+      mapSet(previous, binding.fd, entry)
+      if (entry) arrayAppend(held, descriptors.holdBinding(entry))
     }
     for (let index = 0; index < transport.bindings.length; index++) {
-      const binding = transport.bindings[index]!;
-      const source = mapGet(imported, binding.reference)!;
+      const binding = transport.bindings[index]!
+      const source = mapGet(imported, binding.reference)!
       const target: Descriptor = {
         ...source,
         rightsBase: binding.rightsBase,
         rightsInheriting: binding.rightsInheriting,
-      };
-      if (binding.preopen === undefined) descriptors.inherit(binding.fd, target);
-      else descriptors.restore(binding.fd, { ...target, preopen: binding.preopen });
-      arrayAppend(installed, binding.fd);
+      }
+      if (binding.preopen === undefined) descriptors.inherit(binding.fd, target)
+      else descriptors.restore(binding.fd, { ...target, preopen: binding.preopen })
+      arrayAppend(installed, binding.fd)
     }
   } catch (error) {
-    failed = true;
-    failure = error;
-    rollbackInstalledBindings(descriptors, installed, previous, cleanup);
+    failed = true
+    failure = error
+    rollbackInstalledBindings(descriptors, installed, previous, cleanup)
   }
 
-  cleanup(() => staged.dispose());
-  for (let index = 0; index < held.length; index++) cleanup(() => held[index]!());
+  cleanup(() => staged.dispose())
+  for (let index = 0; index < held.length; index++) cleanup(() => held[index]!())
   // Preserve the exact import error for startup classification, including non-Error throws.
   // Teardown must still refuse a safe completion when any abandoned resource failed release.
   for (let index = 0; index < cleanupErrors.length; index++)
-    descriptors.recordCleanupFailure(cleanupErrors[index]!);
-  if (failed) throw failure;
+    descriptors.recordCleanupFailure(cleanupErrors[index]!)
+  if (failed) throw failure
   if (cleanupErrors.length)
-    throw new AggregateError(cleanupErrors, "inherited descriptor cleanup failed");
-  settlePlacedPreopens(descriptors, installed);
+    throw new AggregateError(cleanupErrors, "inherited descriptor cleanup failed")
+  settlePlacedPreopens(descriptors, installed)
 }
 
 /**
@@ -351,19 +348,19 @@ export function installWorkerBindings(
  * move is a broken invariant, never a guest error.
  */
 function settlePlacedPreopens(descriptors: DescriptorTable, installed: readonly number[]): void {
-  const bound = new SetConstructor<number>(installed);
-  const placed: number[] = [];
+  const bound = new SetConstructor<number>(installed)
+  const placed: number[] = []
   descriptors.forEach((entry, fd) => {
-    if (entry.preopen !== undefined && !setHas(bound, fd)) arrayAppend(placed, fd);
-  });
-  placed.sort((a, b) => a - b);
-  let free = FIRST_PREOPEN_FD;
+    if (entry.preopen !== undefined && !setHas(bound, fd)) arrayAppend(placed, fd)
+  })
+  placed.sort((a, b) => a - b)
+  let free = FIRST_PREOPEN_FD
   for (let index = 0; index < placed.length; index++) {
-    const fd = placed[index]!;
-    while (free < fd && descriptors.occupied(free)) free++;
+    const fd = placed[index]!
+    while (free < fd && descriptors.occupied(free)) free++
     if (free < fd && !descriptors.moveTo(fd, free))
-      throw new Error(`preopen ${fd} could not move to free descriptor ${free}`);
-    free++;
+      throw new Error(`preopen ${fd} could not move to free descriptor ${free}`)
+    free++
   }
 }
 
@@ -374,9 +371,9 @@ function rollbackInstalledBindings(
   cleanup: (step: () => void) => void,
 ): void {
   for (let index = installed.length - 1; index >= 0; index--) {
-    const fd = installed[index]!;
-    const entry = mapGet(previous, fd);
-    cleanup(entry ? () => descriptors.restore(fd, entry) : () => void descriptors.close(fd));
+    const fd = installed[index]!
+    const entry = mapGet(previous, fd)
+    cleanup(entry ? () => descriptors.restore(fd, entry) : () => void descriptors.close(fd))
   }
 }
 
@@ -389,20 +386,20 @@ function vacateTargetedSources(
   imported: ReadonlyMap<number, { description: OpenDescription; resource: Resource }>,
   descriptors: DescriptorTable,
 ): void {
-  const taken = new SetConstructor<number>();
-  const own = new MapConstructor<number, Set<number>>();
+  const taken = new SetConstructor<number>()
+  const own = new MapConstructor<number, Set<number>>()
   for (let index = 0; index < transport.bindings.length; index++) {
-    const binding = transport.bindings[index]!;
-    setAdd(taken, binding.fd);
-    let fds = mapGet(own, binding.reference);
-    if (!fds) mapSet(own, binding.reference, (fds = new SetConstructor<number>()));
-    setAdd(fds, binding.fd);
+    const binding = transport.bindings[index]!
+    setAdd(taken, binding.fd)
+    let fds = mapGet(own, binding.reference)
+    if (!fds) mapSet(own, binding.reference, (fds = new SetConstructor<number>()))
+    setAdd(fds, binding.fd)
   }
   mapForEach(imported, (source, reference) => {
-    const ownFds = mapGet(own, reference)!;
+    const ownFds = mapGet(own, reference)!
     descriptors.vacateSlot(
       { ...source, rightsBase: 0n, rightsInheriting: 0n },
       (kernelFd) => setHas(taken, kernelFd) && !setHas(ownFds, kernelFd),
-    );
-  });
+    )
+  })
 }

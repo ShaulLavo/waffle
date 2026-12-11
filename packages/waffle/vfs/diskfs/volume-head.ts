@@ -1,6 +1,6 @@
-import { BLOCK_SIZE } from "../types.js";
-import type { ExtentDisk, SelectVolumeRoot, VolumeHead } from "./disk.js";
-import { CorruptDiskError } from "./format.js";
+import { BLOCK_SIZE } from "../types.js"
+import type { ExtentDisk, SelectVolumeRoot, VolumeHead } from "./disk.js"
+import { CorruptDiskError } from "./format.js"
 
 /**
  * `readVolumeHead` for a backend whose open excludes every other writer: no commit can land
@@ -11,18 +11,18 @@ export async function readVolumeHeadInOrder(
   disk: Pick<ExtentDisk, "read" | "readMeta">,
   selectRoot: SelectVolumeRoot,
 ): Promise<VolumeHead> {
-  const slot0 = new Uint8Array(BLOCK_SIZE);
-  const slot1 = new Uint8Array(BLOCK_SIZE);
-  await disk.readMeta(0, slot0);
-  await disk.readMeta(1, slot1);
-  const address = selectRoot(slot0, slot1, undefined);
-  if (!address) return { slot0, slot1 };
-  const root = new Uint8Array(BLOCK_SIZE);
+  const slot0 = new Uint8Array(BLOCK_SIZE)
+  const slot1 = new Uint8Array(BLOCK_SIZE)
+  await disk.readMeta(0, slot0)
+  await disk.readMeta(1, slot1)
+  const address = selectRoot(slot0, slot1, undefined)
+  if (!address) return { slot0, slot1 }
+  const root = new Uint8Array(BLOCK_SIZE)
   try {
-    await disk.read(address, root);
+    await disk.read(address, root)
   } catch (err) {
-    if (err instanceof CorruptDiskError) throw err;
-    throw new CorruptDiskError("CORRUPT_DISK", `Missing root record block: ${String(err)}`);
+    if (err instanceof CorruptDiskError) throw err
+    throw new CorruptDiskError("CORRUPT_DISK", `Missing root record block: ${String(err)}`)
   }
-  return { slot0, slot1, root };
+  return { slot0, slot1, root }
 }

@@ -1,15 +1,15 @@
-import { readOutcome } from "../outcome.js";
-import type { TtyCaller } from "../tty/caller.js";
+import { readOutcome } from "../outcome.js"
+import type { TtyCaller } from "../tty/caller.js"
 import {
   encodeTtyDescriptorReply,
   TTY_DESCRIPTOR_ENDPOINT_ID_OFFSET,
   type TtyParkContext,
-} from "../tty/controller.js";
-import { TtyIoctl, TtyOpenFlag } from "../tty/table.js";
-import { ProcessErrno, ProcessError } from "../types.js";
-import { readOwnerCallerMembership } from "./groups.js";
-import { OwnerRequestKind, type DecodedOwnerRequest } from "./request-codec.js";
-import type { OwnerImage } from "./spawn.js";
+} from "../tty/controller.js"
+import { TtyIoctl, TtyOpenFlag } from "../tty/table.js"
+import { ProcessErrno, ProcessError } from "../types.js"
+import { readOwnerCallerMembership } from "./groups.js"
+import { OwnerRequestKind, type DecodedOwnerRequest } from "./request-codec.js"
+import type { OwnerImage } from "./spawn.js"
 
 export type DecodedTtyOwnerRequest = Extract<
   DecodedOwnerRequest,
@@ -23,25 +23,25 @@ export type DecodedTtyOwnerRequest = Extract<
       | typeof OwnerRequestKind.TTY_WRITE
       | typeof OwnerRequestKind.TTY_IOCTL
       | typeof OwnerRequestKind.TTY_CLOSE
-      | typeof OwnerRequestKind.TTY_DESCRIBE;
+      | typeof OwnerRequestKind.TTY_DESCRIBE
   }
->;
+>
 
 export type GuestTtyDispatchResult =
   | { readonly parked: true }
-  | { readonly parked: false; readonly result: number; readonly replyPayload?: Uint8Array };
+  | { readonly parked: false; readonly result: number; readonly replyPayload?: Uint8Array }
 
 interface ChildTtySignalFlags {
-  readonly sigttinSuppressed?: boolean;
-  readonly sigttinHandled?: boolean;
-  readonly sigttouSuppressed?: boolean;
-  readonly sigttouHandled?: boolean;
+  readonly sigttinSuppressed?: boolean
+  readonly sigttinHandled?: boolean
+  readonly sigttouSuppressed?: boolean
+  readonly sigttouHandled?: boolean
 }
 
 function trackChildTtyOpen(image: OwnerImage, endpointId: number): void {
-  const holds = image.forkReservation?.childTtyHolds;
-  if (!holds) return;
-  holds.set(endpointId, (holds.get(endpointId) ?? 0) + 1);
+  const holds = image.forkReservation?.childTtyHolds
+  if (!holds) return
+  holds.set(endpointId, (holds.get(endpointId) ?? 0) + 1)
 }
 
 function trackChildPeerIoctl(
@@ -50,19 +50,18 @@ function trackChildPeerIoctl(
   result: number,
   payload: Uint8Array | undefined,
 ): void {
-  if (request !== TtyIoctl.TIOCGPTPEER || result !== 0 || !payload) return;
-  if (payload.byteLength < TTY_DESCRIPTOR_ENDPOINT_ID_OFFSET + Uint32Array.BYTES_PER_ELEMENT)
-    return;
-  const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
-  trackChildTtyOpen(image, view.getUint32(TTY_DESCRIPTOR_ENDPOINT_ID_OFFSET, true));
+  if (request !== TtyIoctl.TIOCGPTPEER || result !== 0 || !payload) return
+  if (payload.byteLength < TTY_DESCRIPTOR_ENDPOINT_ID_OFFSET + Uint32Array.BYTES_PER_ELEMENT) return
+  const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength)
+  trackChildTtyOpen(image, view.getUint32(TTY_DESCRIPTOR_ENDPOINT_ID_OFFSET, true))
 }
 
 function trackChildTtyClose(image: OwnerImage, endpointId: number): void {
-  const holds = image.forkReservation?.childTtyHolds;
-  const count = holds?.get(endpointId);
-  if (!holds || !count) return;
-  if (count > 1) holds.set(endpointId, count - 1);
-  else holds.delete(endpointId);
+  const holds = image.forkReservation?.childTtyHolds
+  const count = holds?.get(endpointId)
+  if (!holds || !count) return
+  if (count > 1) holds.set(endpointId, count - 1)
+  else holds.delete(endpointId)
 }
 
 export function buildOwnerTtyCaller(
@@ -70,12 +69,12 @@ export function buildOwnerTtyCaller(
   isCurrent: boolean,
   childSignals?: ChildTtySignalFlags,
 ): TtyCaller {
-  if (!isCurrent) throw new ProcessError(ProcessErrno.SRCH, "image is no longer current");
-  const member = readOwnerCallerMembership(image.handle);
+  if (!isCurrent) throw new ProcessError(ProcessErrno.SRCH, "image is no longer current")
+  const member = readOwnerCallerMembership(image.handle)
   if (readOutcome(member.row.signals.outcome)) {
-    throw new ProcessError(ProcessErrno.SRCH, "process has exited");
+    throw new ProcessError(ProcessErrno.SRCH, "process has exited")
   }
-  const forkChild = image.forkReservation !== undefined || image.activeChildContext !== undefined;
+  const forkChild = image.forkReservation !== undefined || image.activeChildContext !== undefined
   return {
     imageKey: image.key,
     holder: image.holder,
@@ -95,7 +94,7 @@ export function buildOwnerTtyCaller(
           forkChildSigttouHandled: childSignals?.sigttouHandled === true,
         }
       : {}),
-  };
+  }
 }
 
 /** Dispatch one owner-serialized guest TTY request for `image`. */
@@ -107,38 +106,38 @@ export function serveGuestTtyRequest(
 ): GuestTtyDispatchResult {
   switch (frame.kind) {
     case OwnerRequestKind.TTY_OPENPT: {
-      const desc = image.root.ttys.openPtmx(buildOwnerTtyCaller(image, isCurrent), frame.flags);
-      trackChildTtyOpen(image, desc.endpointId);
-      return { parked: false, result: 0, replyPayload: encodeTtyDescriptorReply(desc) };
+      const desc = image.root.ttys.openPtmx(buildOwnerTtyCaller(image, isCurrent), frame.flags)
+      trackChildTtyOpen(image, desc.endpointId)
+      return { parked: false, result: 0, replyPayload: encodeTtyDescriptorReply(desc) }
     }
     case OwnerRequestKind.TTY_OPEN_PEER: {
-      const flags = image.forkReservation ? frame.flags | TtyOpenFlag.NOCTTY : frame.flags;
+      const flags = image.forkReservation ? frame.flags | TtyOpenFlag.NOCTTY : frame.flags
       const desc = image.root.ttys.openPeerByMaster(
         buildOwnerTtyCaller(image, isCurrent),
         frame.masterEndpointId,
         flags,
-      );
-      trackChildTtyOpen(image, desc.endpointId);
-      return { parked: false, result: 0, replyPayload: encodeTtyDescriptorReply(desc) };
+      )
+      trackChildTtyOpen(image, desc.endpointId)
+      return { parked: false, result: 0, replyPayload: encodeTtyDescriptorReply(desc) }
     }
     case OwnerRequestKind.TTY_OPEN_SLAVE: {
-      const flags = image.forkReservation ? frame.flags | TtyOpenFlag.NOCTTY : frame.flags;
+      const flags = image.forkReservation ? frame.flags | TtyOpenFlag.NOCTTY : frame.flags
       const desc = image.root.ttys.openSlaveBySlot(
         buildOwnerTtyCaller(image, isCurrent),
         frame.slot,
         frame.generation,
         flags,
-      );
-      trackChildTtyOpen(image, desc.endpointId);
-      return { parked: false, result: 0, replyPayload: encodeTtyDescriptorReply(desc) };
+      )
+      trackChildTtyOpen(image, desc.endpointId)
+      return { parked: false, result: 0, replyPayload: encodeTtyDescriptorReply(desc) }
     }
     case OwnerRequestKind.TTY_OPEN_CTTY: {
       const desc = image.root.ttys.openControllingTty(
         buildOwnerTtyCaller(image, isCurrent),
         frame.flags,
-      );
-      trackChildTtyOpen(image, desc.endpointId);
-      return { parked: false, result: 0, replyPayload: encodeTtyDescriptorReply(desc) };
+      )
+      trackChildTtyOpen(image, desc.endpointId)
+      return { parked: false, result: 0, replyPayload: encodeTtyDescriptorReply(desc) }
     }
     case OwnerRequestKind.TTY_READ: {
       const op = image.root.ttys.read(
@@ -150,9 +149,9 @@ export function serveGuestTtyRequest(
         frame.maxBytes,
         frame.nonBlock,
         parkContext(),
-      );
-      if (op.kind === "parked") return { parked: true };
-      return { parked: false, result: op.result, replyPayload: op.payload };
+      )
+      if (op.kind === "parked") return { parked: true }
+      return { parked: false, result: op.result, replyPayload: op.payload }
     }
     case OwnerRequestKind.TTY_WRITE: {
       const op = image.root.ttys.write(
@@ -164,9 +163,9 @@ export function serveGuestTtyRequest(
         frame.bytes,
         frame.nonBlock,
         parkContext(),
-      );
-      if (op.kind === "parked") return { parked: true };
-      return { parked: false, result: op.result };
+      )
+      if (op.kind === "parked") return { parked: true }
+      return { parked: false, result: op.result }
     }
     case OwnerRequestKind.TTY_IOCTL: {
       const op = image.root.ttys.ioctl(
@@ -179,22 +178,22 @@ export function serveGuestTtyRequest(
         frame.argInt,
         frame.payload,
         parkContext(),
-      );
-      if (op.kind === "parked") return { parked: true };
-      trackChildPeerIoctl(image, frame.request, op.result, op.payload);
-      return { parked: false, result: op.result, replyPayload: op.payload };
+      )
+      if (op.kind === "parked") return { parked: true }
+      trackChildPeerIoctl(image, frame.request, op.result, op.payload)
+      return { parked: false, result: op.result, replyPayload: op.payload }
     }
     case OwnerRequestKind.TTY_DESCRIBE: {
       const desc = image.root.ttys.describeHeld(
         buildOwnerTtyCaller(image, isCurrent),
         frame.endpointId,
-      );
-      return { parked: false, result: 0, replyPayload: encodeTtyDescriptorReply(desc) };
+      )
+      return { parked: false, result: 0, replyPayload: encodeTtyDescriptorReply(desc) }
     }
     case OwnerRequestKind.TTY_CLOSE:
-      buildOwnerTtyCaller(image, isCurrent);
-      image.root.ttys.closeHold(image.holder, frame.endpointId);
-      trackChildTtyClose(image, frame.endpointId);
-      return { parked: false, result: 0 };
+      buildOwnerTtyCaller(image, isCurrent)
+      image.root.ttys.closeHold(image.holder, frame.endpointId)
+      trackChildTtyClose(image, frame.endpointId)
+      return { parked: false, result: 0 }
   }
 }

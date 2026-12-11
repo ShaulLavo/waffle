@@ -3,24 +3,24 @@ import {
   OPEN_CONTROL_BYTES,
   RECORD_RING_HEADER_BYTES,
   type GraphicsOpen,
-} from "./protocol.js";
+} from "./protocol.js"
 import {
   sharedArrayBufferByteLength,
   SharedArrayBufferConstructor,
   reflectApply,
-} from "../../proc/intrinsics.js";
-import { descriptor } from "../../proc/intrinsics/core.js";
-import { gpuPayloadLayout } from "./generated/graphics-layout.js";
+} from "../../proc/intrinsics.js"
+import { descriptor } from "../../proc/intrinsics/core.js"
+import { gpuPayloadLayout } from "./generated/graphics-layout.js"
 const growableGetter = SharedArrayBufferConstructor
   ? descriptor(SharedArrayBufferConstructor.prototype, "growable")?.get
-  : undefined;
+  : undefined
 function fixedBuffer(value: unknown, bytes: number): value is SharedArrayBuffer {
   if (!SharedArrayBufferConstructor || !(value instanceof SharedArrayBufferConstructor))
-    return false;
+    return false
   return (
     sharedArrayBufferByteLength(value) === bytes &&
     (!growableGetter || reflectApply(growableGetter, value, []) !== true)
-  );
+  )
 }
 export function validGraphicsOpen(
   data: unknown,
@@ -28,7 +28,7 @@ export function validGraphicsOpen(
   completionBytes: number,
 ): data is GraphicsOpen {
   if (!data || typeof data !== "object" || !("type" in data) || data.type !== GraphicsMessage.OPEN)
-    return false;
+    return false
   return (
     "id" in data &&
     Number.isSafeInteger(data.id) &&
@@ -47,5 +47,5 @@ export function validGraphicsOpen(
     data.arena !== data.control &&
     data.arena !== data.commands &&
     data.arena !== data.replies
-  );
+  )
 }

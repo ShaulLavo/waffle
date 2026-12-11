@@ -2,32 +2,32 @@
 // The document shell for the landing page and the 404 page: head, self-hosted fonts and the one
 // stylesheet. Bricolage Grotesque is split by weight into a text face and a display face, so the
 // browser picks the file from `font-weight` alone; see the fonts row in docs/bun-patches.md.
-import displayUrl from "../assets/bricolage-grotesque-display.woff2?url";
-import textUrl from "../assets/bricolage-grotesque-text.woff2?url";
+import displayUrl from "../assets/bricolage-grotesque-display.woff2?url"
+import textUrl from "../assets/bricolage-grotesque-text.woff2?url"
 // The wordmark face holds only a to z (3.8 KB), so it is inlined into the page's font rules as a
 // data URL: the logo renders without a request and needs no preload.
-import wordmarkUrl from "../assets/fredoka-wordmark.woff2?url&inline";
-import monoUrl from "../assets/martian-mono.woff2?url";
-import "../styles/main.css";
+import wordmarkUrl from "../assets/fredoka-wordmark.woff2?url&inline"
+import monoUrl from "../assets/martian-mono.woff2?url"
+import "../styles/main.css"
 
-type Font = "text" | "display" | "mono";
+type Font = "text" | "display" | "mono"
 
 interface Props {
-  title: string;
-  description: string;
+  title: string
+  description: string
   /** Absolute URL of the canonical page; omitted for pages that are not indexed. */
-  canonical?: string;
-  noindex?: boolean;
+  canonical?: string
+  noindex?: boolean
   /** Fonts the first screen needs, preloaded so they do not swap in late. */
-  preload: readonly Font[];
+  preload: readonly Font[]
 }
 
-const { title, description, canonical, noindex = false, preload } = Astro.props;
+const { title, description, canonical, noindex = false, preload } = Astro.props
 const urls: Record<Font, string> = {
   text: textUrl,
   display: displayUrl,
   mono: monoUrl,
-};
+}
 const fontFaces = `
 @font-face {
   font-family: 'Bricolage Grotesque';
@@ -57,7 +57,7 @@ const fontFaces = `
   font-display: swap;
   src: url("${monoUrl}") format('woff2');
 }
-`;
+`
 ---
 
 <!doctype html>
