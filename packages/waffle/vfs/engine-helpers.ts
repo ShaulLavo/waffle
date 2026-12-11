@@ -146,7 +146,7 @@ export interface WasiEngineHost {
     options: OpenOptions,
     caller: CallerContext,
   ): VfsOpenFile
-  emitMutation(event: MutationWatchEvent): void
+  emitMutation(event: MutationWatchEvent): Promise<void>
   runMutation<T>(fn: () => Promise<T>): Promise<T>
   /** Empty the file an `O_TRUNC` open reached; a failure closes `file` and throws. */
   truncateOpened(file: VfsOpenFile, target: OpenTruncation): Promise<VfsOpenFile>
