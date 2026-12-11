@@ -1,7 +1,6 @@
 import { expect, test } from "bun:test"
 import { existsSync, readFileSync } from "node:fs"
-import { mkdir, mkdtemp, rm } from "node:fs/promises"
-import { tmpdir } from "node:os"
+import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises"
 import { join } from "node:path"
 import type { Browser, BrowserContext, Page } from "playwright"
 import {
@@ -10,6 +9,13 @@ import {
   type IsolatedPageLifecycle,
 } from "./isolated-page-runner.ts"
 import { runBoundedCases } from "./running-member-reuse-browser-runner.ts"
+import {
+  BROWSER_TMPDIR_MAX_BYTES,
+  RUNNER_TMP_PREFIX,
+  scratchRootMaxBytes,
+  SHORT_TEMPORARY_DIRECTORY,
+} from "../testing/browser-tmpdir.ts"
+import { SCRATCH_ROOT_MAX_BYTES } from "../testing/browser-runner-lifecycle.ts"
 
 interface FakeBrowserRecord {
   readonly engine: Engine
@@ -193,7 +199,7 @@ function createFakeLifecycle(options: FakeLifecycleOptions = {}): {
 }
 
 test("external abort during pending launch stops admission and retires pending browser", async () => {
-  const scratchRoot = await mkdtemp(join(tmpdir(), "waffle-isolated-abort-"))
+  const scratchRoot = await mkdtemp(join(SHORT_TEMPORARY_DIRECTORY, "wi-"))
   const holdChromium = Promise.withResolvers<void>()
   const controller = new AbortController()
   const { lifecycle, records, createdScratch, admissionStopped } = createFakeLifecycle({
@@ -204,7 +210,6 @@ test("external abort during pending launch stops admission and retires pending b
     const running = runIsolatedPages({
       label: "isolated-abort-unit",
       scratchRoot,
-      scratchPrefix: "wiso-",
       port: 0,
       sources: {},
       names: ["chromium"],
@@ -238,7 +243,7 @@ test("external abort during pending launch stops admission and retires pending b
 })
 
 test("first concurrent engine finishing closes itself while sibling stays open until released", async () => {
-  const scratchRoot = await mkdtemp(join(tmpdir(), "waffle-isolated-sibling-"))
+  const scratchRoot = await mkdtemp(join(SHORT_TEMPORARY_DIRECTORY, "wi-"))
   const firefoxEntered = Promise.withResolvers<void>()
   const releaseFirefox = Promise.withResolvers<void>()
   const { lifecycle, records, createdScratch } = createFakeLifecycle()
@@ -248,7 +253,6 @@ test("first concurrent engine finishing closes itself while sibling stays open u
     const running = runIsolatedPages({
       label: "isolated-sibling-alive",
       scratchRoot,
-      scratchPrefix: "wiso-",
       port: 0,
       sources: {},
       names: ["chromium", "firefox"],
@@ -286,7 +290,7 @@ test("first concurrent engine finishing closes itself while sibling stays open u
 })
 
 test("sibling failure stops admission before awaiting failing engine teardown so a pending launch opens zero contexts", async () => {
-  const scratchRoot = await mkdtemp(join(tmpdir(), "waffle-isolated-pending-"))
+  const scratchRoot = await mkdtemp(join(SHORT_TEMPORARY_DIRECTORY, "wi-"))
   const holdFirefox = Promise.withResolvers<void>()
   const holdChromiumClose = Promise.withResolvers<void>()
   const chromiumCloseStarted = Promise.withResolvers<void>()
@@ -302,7 +306,6 @@ test("sibling failure stops admission before awaiting failing engine teardown so
     const running = runIsolatedPages({
       label: "isolated-pending-failure",
       scratchRoot,
-      scratchPrefix: "wiso-",
       port: 0,
       sources: {},
       names: ["chromium", "firefox"],
@@ -343,7 +346,7 @@ test("sibling failure stops admission before awaiting failing engine teardown so
 })
 
 test("sibling failure starts shared cleanup before local close finishes even when another engine is stuck in evaluation", async () => {
-  const scratchRoot = await mkdtemp(join(tmpdir(), "waffle-isolated-active-sibling-"))
+  const scratchRoot = await mkdtemp(join(SHORT_TEMPORARY_DIRECTORY, "wi-"))
   const firefoxEntered = Promise.withResolvers<void>()
   const holdChromiumClose = Promise.withResolvers<void>()
   const chromiumCloseStarted = Promise.withResolvers<void>()
@@ -359,7 +362,6 @@ test("sibling failure starts shared cleanup before local close finishes even whe
     const running = runIsolatedPages({
       label: "isolated-active-sibling-failure",
       scratchRoot,
-      scratchPrefix: "wiso-",
       port: 0,
       sources: {},
       names: ["chromium", "firefox"],
@@ -396,7 +398,7 @@ test("sibling failure starts shared cleanup before local close finishes even whe
 })
 
 test("page setup failure stops admission and starts shared cleanup before awaiting local teardown", async () => {
-  const scratchRoot = await mkdtemp(join(tmpdir(), "waffle-isolated-setup-fail-"))
+  const scratchRoot = await mkdtemp(join(SHORT_TEMPORARY_DIRECTORY, "wi-"))
   const holdFirefox = Promise.withResolvers<void>()
   const holdChromiumClose = Promise.withResolvers<void>()
   const chromiumCloseStarted = Promise.withResolvers<void>()
@@ -415,7 +417,6 @@ test("page setup failure stops admission and starts shared cleanup before awaiti
     const running = runIsolatedPages({
       label: "isolated-setup-failure",
       scratchRoot,
-      scratchPrefix: "wiso-",
       port: 0,
       sources: {},
       names: ["chromium", "firefox"],
@@ -475,7 +476,7 @@ function createNestedFailureCases(
 }
 
 test("inFreshBrowser callback failure starts shared cleanup before local close and survives a late abort", async () => {
-  const scratchRoot = await mkdtemp(join(tmpdir(), "waffle-isolated-bounded-cases-"))
+  const scratchRoot = await mkdtemp(join(SHORT_TEMPORARY_DIRECTORY, "wi-"))
   const stalledEntered = Promise.withResolvers<void>()
   const holdNestedClose = Promise.withResolvers<void>()
   const nestedCloseStarted = Promise.withResolvers<void>()
@@ -489,7 +490,6 @@ test("inFreshBrowser callback failure starts shared cleanup before local close a
   const runPromise = runIsolatedPages({
     label: "isolated-bounded-cases",
     scratchRoot,
-    scratchPrefix: "wiso-",
     port: 0,
     sources: {},
     names: ["chromium"],
@@ -527,7 +527,7 @@ test("inFreshBrowser callback failure starts shared cleanup before local close a
 })
 
 test("external abort settles a blocked host evaluation promptly, and abort during dispose still rejects", async () => {
-  const scratchRoot = await mkdtemp(join(tmpdir(), "waffle-isolated-final-abort-"))
+  const scratchRoot = await mkdtemp(join(SHORT_TEMPORARY_DIRECTORY, "wi-"))
   const logged: string[] = []
   const originalLog = console.log
   console.log = (...args: unknown[]) => {
@@ -543,7 +543,6 @@ test("external abort settles a blocked host evaluation promptly, and abort durin
     const blockedRun = runIsolatedPages({
       label: "isolated-blocked-abort",
       scratchRoot,
-      scratchPrefix: "wiso-",
       port: 0,
       sources: {},
       names: ["chromium"],
@@ -575,7 +574,6 @@ test("external abort settles a blocked host evaluation promptly, and abort durin
       await runIsolatedPages({
         label: "isolated-dispose-abort",
         scratchRoot,
-        scratchPrefix: "wiso-",
         port: 0,
         sources: {},
         names: ["chromium"],
@@ -601,7 +599,7 @@ test("external abort settles a blocked host evaluation promptly, and abort durin
 })
 
 test("primary evaluation error and abort reason are preserved when cleanup also rejects", async () => {
-  const scratchRoot = await mkdtemp(join(tmpdir(), "waffle-isolated-primary-and-cleanup-"))
+  const scratchRoot = await mkdtemp(join(SHORT_TEMPORARY_DIRECTORY, "wi-"))
   try {
     const evalError = new Error("primary eval failure")
     const disposeError = new Error("dispose exploded")
@@ -611,7 +609,6 @@ test("primary evaluation error and abort reason are preserved when cleanup also 
       await runIsolatedPages({
         label: "isolated-primary-plus-dispose",
         scratchRoot,
-        scratchPrefix: "wiso-",
         port: 0,
         sources: {},
         names: ["chromium"],
@@ -640,7 +637,6 @@ test("primary evaluation error and abort reason are preserved when cleanup also 
       await runIsolatedPages({
         label: "isolated-abort-plus-stuck-close",
         scratchRoot,
-        scratchPrefix: "wiso-",
         port: 0,
         sources: {},
         names: ["chromium"],
@@ -673,7 +669,6 @@ test("primary evaluation error and abort reason are preserved when cleanup also 
     const lateRun = runIsolatedPages({
       label: "isolated-late-abort-keeps-primary",
       scratchRoot,
-      scratchPrefix: "wiso-",
       port: 0,
       sources: {},
       names: ["chromium"],
@@ -707,7 +702,7 @@ test("primary evaluation error and abort reason are preserved when cleanup also 
 })
 
 test("unconfirmed browser retirement retains scratch directory", async () => {
-  const scratchRoot = await mkdtemp(join(tmpdir(), "waffle-isolated-retain-"))
+  const scratchRoot = await mkdtemp(join(SHORT_TEMPORARY_DIRECTORY, "wi-"))
   const { lifecycle, createdScratch } = createFakeLifecycle({
     failClose: { chromium: new Error("stuck browser close") },
   })
@@ -718,7 +713,6 @@ test("unconfirmed browser retirement retains scratch directory", async () => {
       await runIsolatedPages({
         label: "isolated-retain-scratch",
         scratchRoot,
-        scratchPrefix: "wiso-",
         port: 0,
         sources: {},
         names: ["chromium"],
@@ -758,7 +752,7 @@ async function waitForOutputLine(
 }
 
 async function verifySighupCleanup(phase: "evaluate" | "dispose"): Promise<void> {
-  const scratchRoot = await mkdtemp(join(tmpdir(), `waffle-isolated-sighup-${phase}-`))
+  const scratchRoot = await mkdtemp(join(SHORT_TEMPORARY_DIRECTORY, "wi-"))
   const markerPath = join(scratchRoot, "cleanup.marker")
   const disposeMarkerPath = join(scratchRoot, "dispose.marker")
   const scratchPathFile = join(scratchRoot, "scratch.path")
@@ -811,7 +805,6 @@ async function verifySighupCleanup(phase: "evaluate" | "dispose"): Promise<void>
     "await runIsolatedPages({",
     `  label: ${JSON.stringify(`isolated-sighup-${phase}`)},`,
     "  scratchRoot,",
-    '  scratchPrefix: "wiso-",',
     "  port: 0,",
     "  sources: {},",
     '  names: ["chromium"],',
@@ -855,3 +848,97 @@ test("SIGHUP triggers and completes isolated-page runner cleanup during evaluati
   await verifySighupCleanup("evaluate")
   await verifySighupCleanup("dispose")
 }, 30_000)
+
+test("a scratch root too long for the browser TMPDIR fails before any browser starts", async () => {
+  const base = await mkdtemp(join(SHORT_TEMPORARY_DIRECTORY, "wi-"))
+  const scratchRoot = join(base, "x".repeat(40))
+  const { lifecycle, records, createdScratch } = createFakeLifecycle()
+  try {
+    await expect(
+      runIsolatedPages({
+        label: "isolated-long-root",
+        scratchRoot,
+        port: 0,
+        sources: {},
+        names: ["chromium"],
+        lifecycle,
+        async evaluate() {
+          return "unreachable"
+        },
+      }),
+    ).rejects.toThrow(
+      `the scratch root ${scratchRoot} is too long; its real path may have at most ${SCRATCH_ROOT_MAX_BYTES} bytes`,
+    )
+    expect(records).toEqual([])
+    expect(existsSync(createdScratch()!)).toBe(false)
+  } finally {
+    await rm(base, { recursive: true, force: true })
+  }
+})
+
+test("a run without a scratch root takes the shared default", async () => {
+  const base = await mkdtemp(join(SHORT_TEMPORARY_DIRECTORY, "wi-"))
+  const previous = process.env.STORAGE_SCRATCH_ROOT
+  process.env.STORAGE_SCRATCH_ROOT = base
+  const { lifecycle, createdScratch } = createFakeLifecycle()
+  try {
+    await runIsolatedPages({
+      label: "isolated-default-root",
+      port: 0,
+      sources: {},
+      names: ["chromium"],
+      lifecycle,
+      async evaluate() {
+        return "done"
+      },
+    })
+    expect(createdScratch()?.startsWith(`${base}/${RUNNER_TMP_PREFIX}`)).toBe(true)
+  } finally {
+    if (previous === undefined) delete process.env.STORAGE_SCRATCH_ROOT
+    else process.env.STORAGE_SCRATCH_ROOT = previous
+    await rm(base, { recursive: true, force: true })
+  }
+})
+
+/** Runs an isolated page under `scratchRoot` and returns the real path of its browser TMPDIR. */
+async function runUnder(scratchRoot: string): Promise<string> {
+  const { lifecycle, createdScratch } = createFakeLifecycle()
+  let tmpdir = ""
+  await runIsolatedPages({
+    label: "isolated-root-budget",
+    scratchRoot,
+    port: 0,
+    sources: {},
+    names: ["chromium"],
+    lifecycle,
+    async evaluate() {
+      tmpdir = await realpath(createdScratch()!)
+      return "done"
+    },
+  })
+  return tmpdir
+}
+
+/** A new directory under `base` whose real path has exactly `bytes` bytes. */
+async function rootOfBytes(base: string, bytes: number): Promise<string> {
+  const real = await realpath(base)
+  const root = join(real, "r".repeat(bytes - Buffer.byteLength(real, "utf8") - 1))
+  await mkdir(root)
+  return root
+}
+
+test("every isolated run's browser TMPDIR has the runner budget's fixed-length name", async () => {
+  expect(scratchRootMaxBytes(RUNNER_TMP_PREFIX)).toBe(SCRATCH_ROOT_MAX_BYTES)
+  const base = await mkdtemp(join(SHORT_TEMPORARY_DIRECTORY, "wi-"))
+  try {
+    // A root at exactly the budget leaves its TMPDIR at exactly the browser limit.
+    const tmpdir = await runUnder(await rootOfBytes(base, SCRATCH_ROOT_MAX_BYTES))
+    expect(Buffer.byteLength(tmpdir, "utf8")).toBe(BROWSER_TMPDIR_MAX_BYTES)
+    // CI's root is `$RUNNER_TEMP/wb-XXXXXX`, as in `/home/runner/work/_temp/wb-eeVp7X`.
+    const ci = Buffer.byteLength("/home/runner/work/_temp/wb-eeVp7X", "utf8")
+    const ciTmpdir = await runUnder(await rootOfBytes(base, ci))
+    expect(Buffer.byteLength(ciTmpdir, "utf8")).toBeLessThanOrEqual(BROWSER_TMPDIR_MAX_BYTES)
+  } finally {
+    await rm(base, { recursive: true, force: true })
+  }
+})

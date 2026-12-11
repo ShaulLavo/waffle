@@ -1,6 +1,5 @@
 import { expect, test } from "bun:test"
 import { mkdtemp, rm } from "node:fs/promises"
-import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { BrowserObservation } from "../../testing/page-runner/browser-observation.js"
 import { loadBootstrap } from "./bootstrap-control.js"
@@ -11,6 +10,7 @@ import {
   type SuiteAdapter,
   type SuiteCase,
 } from "../../testing/page-runner/suite-host.js"
+import { RUNNER_TMPDIR_LAYOUT, scratchTemplate } from "../../testing/browser-tmpdir.js"
 
 type Mode =
   | "pass"
@@ -82,7 +82,7 @@ for (const mode of [
   "assertion-detach",
 ] as const) {
   test(`ordinary console observation owns cleanup through ${mode}`, async () => {
-    const root = await mkdtemp(join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "wcc-cpu-"))
+    const root = await mkdtemp(scratchTemplate("wcc-cpu-", { layout: RUNNER_TMPDIR_LAYOUT }))
     const controller = new AbortController()
     const driver = new ConsoleDriver(mode, controller)
     const adapter: SuiteAdapter<Record<string, never>> = {

@@ -1,7 +1,6 @@
 import { relayServerBinary } from "../../waffle-relay/scripts/build-server.ts"
 import { mkdir, realpath, readFile } from "node:fs/promises"
 import { isAbsolute, join, resolve } from "node:path"
-import { tmpdir } from "node:os"
 import {
   nativeMain,
   runPageSuite,
@@ -10,6 +9,11 @@ import {
   type SuiteAdapter,
 } from "@waffle-os/runtime/testing/page-runner"
 import { networkAdapter, relayAdapter } from "./network-page-suite.js"
+import {
+  defaultScratchRoot,
+  RUNNER_TMP_PREFIX,
+  scratchRootMaxBytes,
+} from "../testing/browser-tmpdir.js"
 import { networkInputs } from "./network-page-inputs.js"
 import type { NetworkTarget } from "./network-page-contract.js"
 
@@ -37,13 +41,16 @@ export function networkTargets(names: readonly string[]): NetworkTarget[] {
     throw new Error(`Unknown network target: ${name}`)
   })
 }
+/** The network command's scratch root, where each phase's runner makes its browser TMPDIR. */
 export async function networkScratch(): Promise<string> {
-  const root = resolve(
-    process.env.NETWORK_SCRATCH_ROOT ?? process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(),
-  )
+  const root = resolve(process.env.NETWORK_SCRATCH_ROOT ?? defaultScratchRoot(RUNNER_TMP_PREFIX))
   await mkdir(root, { recursive: true })
-  if (Buffer.byteLength(await realpath(root)) > 36)
-    throw new Error("NETWORK_SCRATCH_ROOT must be physically short for browser Unix sockets")
+  const bytes = Buffer.byteLength(await realpath(root), "utf8")
+  const budget = scratchRootMaxBytes(RUNNER_TMP_PREFIX)
+  if (bytes > budget)
+    throw new Error(
+      `The network scratch root ${root} is ${bytes} bytes: set NETWORK_SCRATCH_ROOT to a directory whose real path has at most ${budget} bytes, so each browser TMPDIR fits`,
+    )
   return root
 }
 export async function completeNetworkCommand(

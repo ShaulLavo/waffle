@@ -1,4 +1,3 @@
-import { tmpdir } from "node:os"
 import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
 import { engines, runIsolatedPages } from "./isolated-page-runner.js"
@@ -28,8 +27,7 @@ let started: Promise<UdpRelayWorld> | undefined
 
 await runIsolatedPages({
   label: "udp-relay-browser",
-  scratchRoot: resolve(process.env.WASI_LIBC_SCRATCH_ROOT ?? tmpdir()),
-  scratchPrefix: "wudp-relay-",
+  scratchRoot: process.env.WASI_LIBC_SCRATCH_ROOT,
   port: 0,
   sources: {
     "/tests.js": "udp-relay-browser.ts",
