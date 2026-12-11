@@ -48,6 +48,7 @@ const runners = [
   "tests/attachment-delivery-browser-runner.ts",
   "tests/vfs-silent-exit-browser-runner.ts",
   "tests/interrupt-symbols-browser-runner.ts",
+  "tests/interrupt-admitted-browser-runner.ts",
   "tests/process-groups-browser-runner.ts",
   "tests/tty-browser-runner.ts",
   operationDiagnosticsRunner,

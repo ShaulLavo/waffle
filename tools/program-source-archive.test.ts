@@ -232,7 +232,7 @@ describe("content-addressed corresponding source archive", () => {
       packedRoot: packed,
       spdx,
       artifacts,
-      assetBase: "https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99",
+      assetBase: "https://github.com/waffle-computer/kernel/releases/download/programs-v0.0.99",
       upstreamPayloads: await readCache(),
     }
 
@@ -312,7 +312,7 @@ describe("content-addressed corresponding source archive", () => {
     const manifestOnlyReceipt: CorrespondingSourceReceipt = {
       ...receiptA,
       filename: sourceArchiveFilename("@waffle-os/demo", manifestOnlySha),
-      url: `https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99/${sourceArchiveFilename("@waffle-os/demo", manifestOnlySha)}`,
+      url: `https://github.com/waffle-computer/kernel/releases/download/programs-v0.0.99/${sourceArchiveFilename("@waffle-os/demo", manifestOnlySha)}`,
       bytes: manifestOnlyTar.length,
       sha256: manifestOnlySha,
       manifestSha256: sha256(strippedManifestBytes),
@@ -377,7 +377,7 @@ describe("content-addressed corresponding source archive", () => {
       spdx,
       artifacts,
       destinationDir: outDir,
-      assetBase: "https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99",
+      assetBase: "https://github.com/waffle-computer/kernel/releases/download/programs-v0.0.99",
     })
     const archivePath = resolve(outDir, receipt.filename)
     const verified = verifyCorrespondingSourceArchive(
@@ -453,7 +453,7 @@ describe("content-addressed corresponding source archive", () => {
     const forgedReceipt: CorrespondingSourceReceipt = {
       ...receipt,
       filename: sourceArchiveFilename("@waffle-os/git", forgedSha),
-      url: `https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99/${sourceArchiveFilename("@waffle-os/git", forgedSha)}`,
+      url: `https://github.com/waffle-computer/kernel/releases/download/programs-v0.0.99/${sourceArchiveFilename("@waffle-os/git", forgedSha)}`,
       bytes: forgedOuter.length,
       sha256: forgedSha,
       manifestSha256: sha256(forgedManifestBytes),
@@ -646,7 +646,7 @@ describe("content-addressed corresponding source archive", () => {
       spdx,
       artifacts,
       destinationDir: outDir,
-      assetBase: "https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99",
+      assetBase: "https://github.com/waffle-computer/kernel/releases/download/programs-v0.0.99",
       upstreamPayloads: sedUpstreamPayloads,
     })
 
@@ -699,7 +699,7 @@ describe("content-addressed corresponding source archive", () => {
     const forgedReceipt: CorrespondingSourceReceipt = {
       ...receipt,
       filename: sourceArchiveFilename("@waffle-os/sed", forgedSha),
-      url: `https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99/${sourceArchiveFilename("@waffle-os/sed", forgedSha)}`,
+      url: `https://github.com/waffle-computer/kernel/releases/download/programs-v0.0.99/${sourceArchiveFilename("@waffle-os/sed", forgedSha)}`,
       bytes: forgedOuter.length,
       sha256: forgedSha,
       manifestSha256: sha256(forgedManifestBytes),
@@ -833,7 +833,7 @@ describe("content-addressed corresponding source archive", () => {
       spdx,
       artifacts,
       destinationDir: outDir,
-      assetBase: "https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99",
+      assetBase: "https://github.com/waffle-computer/kernel/releases/download/programs-v0.0.99",
       upstreamPayloads,
     })
 
@@ -907,7 +907,7 @@ describe("content-addressed corresponding source archive", () => {
     const forgedReceipt: CorrespondingSourceReceipt = {
       ...receipt,
       filename: sourceArchiveFilename("@waffle-os/coreutils", forgedSha),
-      url: `https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99/${sourceArchiveFilename("@waffle-os/coreutils", forgedSha)}`,
+      url: `https://github.com/waffle-computer/kernel/releases/download/programs-v0.0.99/${sourceArchiveFilename("@waffle-os/coreutils", forgedSha)}`,
       bytes: forgedOuter.length,
       sha256: forgedSha,
       manifestSha256: sha256(strippedBytes),
@@ -943,7 +943,7 @@ describe("content-addressed corresponding source archive", () => {
     const tamperedSdkReceipt: CorrespondingSourceReceipt = {
       ...receipt,
       filename: sourceArchiveFilename("@waffle-os/coreutils", tamperedSdkSha),
-      url: `https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99/${sourceArchiveFilename("@waffle-os/coreutils", tamperedSdkSha)}`,
+      url: `https://github.com/waffle-computer/kernel/releases/download/programs-v0.0.99/${sourceArchiveFilename("@waffle-os/coreutils", tamperedSdkSha)}`,
       bytes: tamperedSdkOuter.length,
       sha256: tamperedSdkSha,
       manifestSha256: sha256(tamperedSdkBytes),
@@ -1049,7 +1049,7 @@ describe("content-addressed corresponding source archive", () => {
       spdx,
       artifacts,
       destinationDir: outDir,
-      assetBase: "https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99",
+      assetBase: "https://github.com/waffle-computer/kernel/releases/download/programs-v0.0.99",
       upstreamPayloads,
     })
 
@@ -1095,7 +1095,7 @@ describe("content-addressed corresponding source archive", () => {
     const forgedReceipt: CorrespondingSourceReceipt = {
       ...receipt,
       filename: sourceArchiveFilename("@waffle-os/diffutils", forgedSha),
-      url: `https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99/${sourceArchiveFilename("@waffle-os/diffutils", forgedSha)}`,
+      url: `https://github.com/waffle-computer/kernel/releases/download/programs-v0.0.99/${sourceArchiveFilename("@waffle-os/diffutils", forgedSha)}`,
       bytes: forgedOuter.length,
       sha256: forgedSha,
       manifestSha256: sha256(strippedBytes),
@@ -1237,7 +1237,7 @@ describe("content-addressed corresponding source archive", () => {
       spdx,
       artifacts,
       destinationDir: outDir,
-      assetBase: "https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99",
+      assetBase: "https://github.com/waffle-computer/kernel/releases/download/programs-v0.0.99",
       upstreamPayloads,
     })
 
@@ -1277,7 +1277,7 @@ describe("content-addressed corresponding source archive", () => {
     const forgedReceipt: CorrespondingSourceReceipt = {
       ...receipt,
       filename: sourceArchiveFilename("@waffle-os/coreutils", forgedSha),
-      url: `https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99/${sourceArchiveFilename("@waffle-os/coreutils", forgedSha)}`,
+      url: `https://github.com/waffle-computer/kernel/releases/download/programs-v0.0.99/${sourceArchiveFilename("@waffle-os/coreutils", forgedSha)}`,
       bytes: forgedOuter.length,
       sha256: forgedSha,
       manifestSha256: sha256(strippedBytes),
@@ -1338,7 +1338,7 @@ describe("content-addressed corresponding source archive", () => {
     const unsealedReceipt: CorrespondingSourceReceipt = {
       ...receipt,
       filename: sourceArchiveFilename("@waffle-os/coreutils", unsealedSha),
-      url: `https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99/${sourceArchiveFilename("@waffle-os/coreutils", unsealedSha)}`,
+      url: `https://github.com/waffle-computer/kernel/releases/download/programs-v0.0.99/${sourceArchiveFilename("@waffle-os/coreutils", unsealedSha)}`,
       bytes: unsealedOuter.length,
       sha256: unsealedSha,
       manifestSha256: sha256(unsealedManifestBytes),
@@ -1396,7 +1396,7 @@ describe("content-addressed corresponding source archive", () => {
     const noInputsReceipt: CorrespondingSourceReceipt = {
       ...receipt,
       filename: sourceArchiveFilename("@waffle-os/coreutils", noInputsSha),
-      url: `https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99/${sourceArchiveFilename("@waffle-os/coreutils", noInputsSha)}`,
+      url: `https://github.com/waffle-computer/kernel/releases/download/programs-v0.0.99/${sourceArchiveFilename("@waffle-os/coreutils", noInputsSha)}`,
       bytes: noInputsOuter.length,
       sha256: noInputsSha,
       manifestSha256: sha256(noInputsManifestBytes),
@@ -1574,7 +1574,7 @@ describe("content-addressed corresponding source archive", () => {
       spdx,
       artifacts,
       destinationDir: outDir,
-      assetBase: "https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99",
+      assetBase: "https://github.com/waffle-computer/kernel/releases/download/programs-v0.0.99",
       upstreamPayloads,
     })
 
@@ -1630,7 +1630,7 @@ describe("content-addressed corresponding source archive", () => {
     const forgedReceipt: CorrespondingSourceReceipt = {
       ...receipt,
       filename: sourceArchiveFilename("@waffle-os/ripgrep", forgedSha),
-      url: `https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99/${sourceArchiveFilename("@waffle-os/ripgrep", forgedSha)}`,
+      url: `https://github.com/waffle-computer/kernel/releases/download/programs-v0.0.99/${sourceArchiveFilename("@waffle-os/ripgrep", forgedSha)}`,
       bytes: forgedOuter.length,
       sha256: forgedSha,
       manifestSha256: sha256(tamperedManifestBytes),
@@ -1667,7 +1667,7 @@ describe("content-addressed corresponding source archive", () => {
     const missingCrateReceipt: CorrespondingSourceReceipt = {
       ...receipt,
       filename: sourceArchiveFilename("@waffle-os/ripgrep", missingCrateSha),
-      url: `https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99/${sourceArchiveFilename("@waffle-os/ripgrep", missingCrateSha)}`,
+      url: `https://github.com/waffle-computer/kernel/releases/download/programs-v0.0.99/${sourceArchiveFilename("@waffle-os/ripgrep", missingCrateSha)}`,
       bytes: missingCrateOuter.length,
       sha256: missingCrateSha,
       manifestSha256: sha256(missingCrateManifestBytes),
@@ -1833,7 +1833,7 @@ describe("content-addressed corresponding source archive", () => {
       spdx,
       artifacts: [],
       destinationDir: outDir,
-      assetBase: "https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99",
+      assetBase: "https://github.com/waffle-computer/kernel/releases/download/programs-v0.0.99",
     })
     const archive = resolve(outDir, receipt.filename)
     verifyCorrespondingSourceArchive(archive, "@waffle-os/sample", receipt, [], spdx, {
@@ -1907,7 +1907,7 @@ describe("content-addressed corresponding source archive", () => {
       spdx,
       artifacts: [],
       destinationDir: outDir,
-      assetBase: "https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99",
+      assetBase: "https://github.com/waffle-computer/kernel/releases/download/programs-v0.0.99",
     })
     const verified = verifyCorrespondingSourceArchive(
       resolve(outDir, receipt.filename),
@@ -2020,7 +2020,7 @@ describe("content-addressed corresponding source archive", () => {
       spdx: sedSpdx,
       artifacts: sedArtifacts,
       destinationDir: sedOutDir,
-      assetBase: "https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99",
+      assetBase: "https://github.com/waffle-computer/kernel/releases/download/programs-v0.0.99",
       upstreamPayloads: sedUpstreamPayloads,
     })
     const sedArchive = resolve(sedOutDir, sedReceipt.filename)
@@ -2183,7 +2183,7 @@ describe("content-addressed corresponding source archive", () => {
       spdx: gitSpdx,
       artifacts: [],
       destinationDir: gitOutDir,
-      assetBase: "https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99",
+      assetBase: "https://github.com/waffle-computer/kernel/releases/download/programs-v0.0.99",
     })
     const gitArchive = resolve(gitOutDir, gitReceipt.filename)
     const npmDep = gitSpdx.components.find((item) => item.role === "npm-dependency")!
@@ -2258,7 +2258,7 @@ describe("content-addressed corresponding source archive", () => {
       spdx: sedSpdx,
       artifacts: sedArtifacts,
       destinationDir: sedOutDir,
-      assetBase: "https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99",
+      assetBase: "https://github.com/waffle-computer/kernel/releases/download/programs-v0.0.99",
       upstreamPayloads: sedUpstreamPayloads,
     })
     const sedArchive = resolve(sedOutDir, sedReceipt.filename)
@@ -2497,7 +2497,7 @@ describe("content-addressed corresponding source archive", () => {
       spdx,
       artifacts,
       destinationDir: outDir,
-      assetBase: "https://github.com/ShaulLavo/waffle/releases/download/programs-v0.0.99",
+      assetBase: "https://github.com/waffle-computer/kernel/releases/download/programs-v0.0.99",
       upstreamPayloads: payloads,
     })
     const archivePath = resolve(outDir, receipt.filename)
