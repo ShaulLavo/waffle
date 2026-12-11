@@ -31,7 +31,7 @@ These rules are binding. Reviewers may not ask for machinery against the non-goa
 
 ## External group: bun-wasm guests
 
-The guest rows (`g5.guest.*`: PostgreSQL over TLS, HTTP and HTTPS over guest sockets, on each forced carrier) run a real bun-wasm guest, so they live in [ShaulLavo/bun-wasm](https://github.com/ShaulLavo/bun-wasm), not here. They are required for S3 acceptance and the cutover. The driver is ShaulLavo/bun-wasm#1121:
+The guest rows (`g5.guest.*`: PostgreSQL over TLS, HTTP and HTTPS over guest sockets, on each forced carrier) run a real bun-wasm guest, so they live in [waffle-computer/bun-wasm](https://github.com/waffle-computer/bun-wasm), not here. They are required for S3 acceptance and the cutover. The driver is waffle-computer/bun-wasm#1121:
 
 ```sh
 cd <bun-wasm checkout> && bun web/tests/relay-matrix/run.ts --wasm <bun-browser.wasm> \

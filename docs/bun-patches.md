@@ -163,7 +163,7 @@ The repository was extracted with its rewritten commit history, including predec
 
 The original adapters in `proc/{types,outcome,wait-status,supervisor,abi,worker-client,worker-broker}.ts`
 and `browser/{process-broker,worker}.ts` port the generic part of
-[bun-wasm pull request 65](https://github.com/ShaulLavo/bun-wasm/pull/65) at
+[bun-wasm pull request 65](https://github.com/waffle-computer/bun-wasm/pull/65) at
 `bed7084763154adc8bd33ee6d06eb48873eab559`, to the extracted runtime. Waffle retains
 its diagnostic hooks, quiescence fences and lazy adapters. The port adds a typed
 startup outcome and shell-facing wait translation without copying Bun or Node code.
