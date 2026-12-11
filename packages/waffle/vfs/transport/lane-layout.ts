@@ -311,8 +311,12 @@ export const VfsOpcode = {
    */
   MKFIFO_AT: 80,
 } as const
+
 // Frozen in place: the owner-operations check reads the opcode table as a plain object literal.
 objectFreeze(VfsOpcode)
+
+/** Set in a `READDIR_FD` reply's `res` when the directory holds entries past the reply's last. */
+export const READDIR_HAS_MORE_BIT = 1n << 32n
 
 /**
  * Authority-lane opcodes (disjoint from guest `VfsOpcode`, reserved at 0x100+ so new guest

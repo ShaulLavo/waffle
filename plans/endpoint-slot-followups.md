@@ -70,15 +70,19 @@ pipe, terminal or host stream fails `ENOTSUP`. What remains:
   child or successor the ring it installs.
 - Streams an embedder passes as a Worker's stdio (`WorkerExecutor.stdio`) and the `Wasi` callback
   terminal stay `ENOTSUP` for good; the default launcher uses neither.
-- No launcher calls `installRelayedEndpoints`, `installRuntimeTerminals` or
-  `installRelayedTerminals` yet, since every process still runs one lane. The thread launch admits
-  each thread image with the owner's `ADMIT_THREAD` and calls all three on its lane's descriptor
-  table: the first with the process directory's wake word, the guest's own stop check and a
-  signal probe that sees only process-wide work (a fatal signal, a stop, a continue, an exec's
-  quiesce), since a thread other than the main one takes no catchable signal, the second with the
-  lane's own terminal output buffer, and the third with the thread image's owner terminal
-  transport. A `WorkerProcessClient` with an owner channel names its `SignalClaim`, and every
-  non-main image's names `SignalClaim.PROCESS_WIDE`; the owner treats every image admitted by
+- Every process Worker's bootstrap installs the pipe-end relay (`fs.relayedEndpoints()`) before
+  guest code runs, so a FIFO open can adopt its end. No launcher installs the synthetic-file relay
+  (`fs.relayedSyntheticFiles()`), `installRuntimeTerminals` or `installRelayedTerminals` yet,
+  since every process still runs one lane. The thread launch admits each thread image with the
+  owner's `ADMIT_THREAD` and installs all four on its lane's descriptor table: the pipe-end relay
+  with the process directory's wake word, the guest's own stop check and a signal probe that sees
+  only process-wide work (a fatal signal, a stop, a continue, an exec's quiesce), since a thread
+  other than the main one takes no catchable signal; the synthetic-file relay, without which a
+  thread's read of an `/etc/hosts` or `/etc/resolv.conf` descriptor its main thread opened finds no
+  materializer and fails; the runtime terminals with the lane's own terminal output buffer; and
+  the relayed terminals with the thread image's owner terminal transport. A `WorkerProcessClient`
+  with an owner channel names its `SignalClaim`, and every non-main image's names
+  `SignalClaim.PROCESS_WIDE`; the owner treats every image admitted by
   `ADMIT_THREAD` the same way, so a catchable signal stays pending for the main thread. A relayed end of a pipe from another root rechecks every 10 ms, since its
   ring notifies a word the lane cannot map.
 - A lane releases a held endpoint itself after it claims the `RELEASE_HERE` reply of its close: a
