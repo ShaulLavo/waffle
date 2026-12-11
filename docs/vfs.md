@@ -263,7 +263,8 @@ to choose the value, or to serve it from a persistent root. The rules are in
 
 `/proc/<pid>` lists each process in the page's process directories by its pid: every adopted root
 and every process a spawn or fork started. `/proc/self` names the caller's own. Each process
-directory holds `cmdline`, `status`, `fd/` and, once the program is known, `exe`. `/proc` reads
+directory holds `cmdline`, `comm`, `stat`, `statm`, `status`, `fd/` and, once the program is
+known, `exe`. `/proc` reads
 the process owner's rows directly, so a process appears as soon as its row is live and leaves when
 its parent reaps it.
 
@@ -281,8 +282,18 @@ A process blocked in `read`, `poll` or another wait shows `R`, where Linux shows
 publishes a state only when it changes the process, not on every blocking call. `/proc` lists
 processes, not threads: unlike Linux, which resolves `/proc/<tid>` for any thread, looking up a
 thread's id fails with `ENOENT`, since `/proc/<pid>/task/` does not exist. A zombie's
-directory holds only `status`, which keeps its name and ids until its parent reaps it. A
-`cmdline` opened before the exit reads empty from then on, as Linux's does once the image is gone.
+directory holds only `comm`, `stat`, `statm` and `status`, which keep its name, ids and start
+time until its parent reaps it. A `cmdline` opened before the exit reads empty from then on, as
+Linux's does once the image is gone.
+
+`stat`, `statm` and `comm` have Linux's layouts (`fs/proc/array.c`). `stat` puts the name
+between parentheses unescaped, so a reader splits the line after the last `)`, as procps does.
+Its start time counts clock ticks (100 a second) since the filesystem kernel started, which
+`/proc` treats as boot. The kernel stamps it from its own clock when a process starts, by spawn
+or fork, and an `exec` keeps it. Waffle has no source yet for CPU times, page faults, memory
+sizes or a controlling terminal: `stat` reports those fields as 0 (`tty_nr` 0, `tpgid` -1),
+`statm` reports seven zeros, and each process counts as one thread. `comm` has Linux's mode 0644,
+but `/proc` is read-only, so writing it fails with `EROFS`.
 
 A pid is never reused, so each `/proc/<pid>` entry belongs to one process for its whole life,
 across `exec`. A file opened before the process is reaped fails a new render with `ESRCH`; looking

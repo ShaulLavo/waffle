@@ -471,6 +471,7 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
       image: 1n,
       comm,
       cmdline: new Uint8Array(0),
+      started: 0,
       fds: [],
     }
     const procfs = new ProcfsDriver({
@@ -517,6 +518,7 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
           image: 7n,
           comm: enc.encode("app"),
           cmdline: enc.encode("app\0--flag\0"),
+          started: 0,
           exePath: enc.encode("/app.wasm"),
           fds: [{ fd: 0, label: enc.encode("/dev/null") }],
         },

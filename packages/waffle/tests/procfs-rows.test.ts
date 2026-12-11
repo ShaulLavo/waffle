@@ -88,7 +88,7 @@ async function procListing(k: Awaited<ReturnType<typeof kernel>>): Promise<strin
 /** `State:` from a `status` file. */
 const stateLine = (status: string) => /^State:\t(.*)$/m.exec(status)?.[1]
 
-test("status reports the owner's run state, and a zombie keeps only status", async () => {
+test("status reports the owner's run state, and a zombie keeps only its name, state and counters", async () => {
   const k = await kernel()
   const status = () => k.text(`/proc/${CHILD}/status`)
   expect(stateLine(await status())).toBe("R (running)")
@@ -108,7 +108,7 @@ test("status reports the owner's run state, and a zombie keeps only status", asy
   const listed = await k.call({ type: "lookup", path: `/proc/${CHILD}` })
   if (!listed.ok) throw new Error(listed.message)
   expect(Array.from((listed.result as { children: Map<string, unknown> }).children.keys())).toEqual(
-    ["status"],
+    ["comm", "stat", "statm", "status"],
   )
   for (const name of ["cmdline", "exe", "fd"])
     expect(await k.errno({ type: "stat", path: `/proc/${CHILD}/${name}` })).toBe(Errno.ENOENT)
