@@ -1,6 +1,7 @@
 import { afterEach, expect, test } from "bun:test"
 import { createRuntime, type Runtime } from "../index.js"
 import { defineProgramPackage, installPrograms } from "../programs/index.js"
+import { eventually } from "./fixtures/relay-lanes.js"
 import { call, guestModule, i32, i64, notify, store, wait32 } from "./threads-guest-module.js"
 
 // Threaded Preview 1 programs on the default launcher: every thread is an image of its process,
@@ -67,7 +68,15 @@ async function spawn(input: Parameters<typeof guestModule>[0]) {
       programs: [{ path: "/bin/threaded", source: async () => source }],
     }),
   ])
-  return runtime.spawn("/bin/threaded", []).result
+  const result = await runtime.spawn("/bin/threaded", []).result
+  // Every image stopped and passed the images fence before the backing retires.
+  const owner = runtime
+  const retired = () =>
+    owner.sharedMemory
+      .snapshot()
+      .sharedGuests.every((backing) => backing.phase === "awaiting-collection")
+  await eventually(retired, true)
+  return result
 }
 const run = async (input: Parameters<typeof guestModule>[0]) => (await spawn(input)).exit
 

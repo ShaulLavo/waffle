@@ -113,12 +113,18 @@ export function closeDiscardedStdio(
 export const PosixTeardownKind = objectFreeze({
   PROCESS_EXIT: "process-exit",
   THREAD_MEMBER: "thread-member",
+  /**
+   * An image of a threaded process: its sibling threads share the descriptors and locks until they
+   * stop, and the kernel releases both when the process exits, so the image only forgets them.
+   */
+  THREADED_PROCESS: "threaded-process",
   EXEC: "exec",
 } as const)
 
 export type PosixTeardownMode =
   | { readonly kind: typeof PosixTeardownKind.PROCESS_EXIT }
   | { readonly kind: typeof PosixTeardownKind.THREAD_MEMBER }
+  | { readonly kind: typeof PosixTeardownKind.THREADED_PROCESS }
   | { readonly kind: typeof PosixTeardownKind.EXEC; readonly keptFds: ReadonlySet<number> }
 
 export function disposeProcessDescriptors(
@@ -129,16 +135,18 @@ export function disposeProcessDescriptors(
   const tableOwned = tableOwnedStdio(wasi.descriptors, discarded)
   const errors: unknown[] = []
   wasi.dropWatches()
+  const threaded = posixMode.kind === PosixTeardownKind.THREADED_PROCESS
   try {
     if (posixMode.kind === PosixTeardownKind.EXEC)
       wasi.releaseUninheritedPosixLocks(posixMode.keptFds)
     else if (posixMode.kind === PosixTeardownKind.THREAD_MEMBER) wasi.suppressPosixClose()
-    else wasi.releasePosixLocks()
+    else if (!threaded) wasi.releasePosixLocks()
   } catch (error) {
     errors.push(error)
   }
   try {
-    wasi.descriptors.dispose()
+    if (threaded) wasi.descriptors.forget()
+    else wasi.descriptors.dispose()
   } catch (error) {
     errors.push(error)
   }

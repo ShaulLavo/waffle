@@ -410,6 +410,7 @@ describe("S2b: unified SIGPIPE across Wasi.fd_write, sock_send, ProcessABI.write
 
     // 1. Non-main thread member discards SIGPIPE completely.
     const threadRaise = createRaiseSigpipe({
+      signalClaim: SignalClaim.MAIN,
       isThreadMember: true,
       signalView,
       defaultSignal: () => {
@@ -429,6 +430,7 @@ describe("S2b: unified SIGPIPE across Wasi.fd_write, sock_send, ProcessABI.write
     // 2. Host diagnostic write suppresses SIGPIPE completely.
     diagnostic = true
     const mainRaise = createRaiseSigpipe({
+      signalClaim: SignalClaim.MAIN,
       isThreadMember: false,
       isDiagnosticWrite: () => diagnostic,
       signalView,
@@ -448,6 +450,7 @@ describe("S2b: unified SIGPIPE across Wasi.fd_write, sock_send, ProcessABI.write
     // 3. Standalone mode (!signalView) invokes defaultSignal(SIGPIPE).
     const standaloneSignals: number[] = []
     const standaloneRaise = createRaiseSigpipe({
+      signalClaim: SignalClaim.MAIN,
       isThreadMember: false,
       signalView: undefined,
       defaultSignal: (sig) => standaloneSignals.push(sig),
@@ -484,6 +487,7 @@ describe("S2b: unified SIGPIPE across Wasi.fd_write, sock_send, ProcessABI.write
     const landed: number[] = []
     childView.onTerminalSignal = (sig) => landed.push(sig)
     const childRaise = createRaiseSigpipe({
+      signalClaim: SignalClaim.MAIN,
       isThreadMember: false,
       signalView: childView,
       defaultSignal: () => {
@@ -682,6 +686,7 @@ describe("S2b: unified SIGPIPE across Wasi.fd_write, sock_send, ProcessABI.write
       },
     })
     const raiseSigpipe = createRaiseSigpipe({
+      signalClaim: SignalClaim.MAIN,
       isThreadMember: false,
       signalView,
       defaultSignal: () => {

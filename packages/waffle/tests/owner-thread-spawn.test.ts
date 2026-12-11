@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import { controlLoad } from "../core/control/cells.ts"
+import { ENOSYS } from "../core/control/errno.ts"
 import { PARK_LANE_BYTES, ParkLaneWord, PermitState } from "../core/control/park-lane.ts"
 import { directoryState } from "../proc/directory.ts"
 import {
@@ -8,7 +9,11 @@ import {
   OwnerRequestLane,
 } from "../proc/owner/lane.ts"
 import { OwnerControlType, OwnerPageType } from "../proc/owner/message-types.ts"
-import { decodeOwnerRequestFrame, OwnerRequestKind } from "../proc/owner/request-codec.ts"
+import {
+  decodeOwnerRequestFrame,
+  OwnerRequestKind,
+  writeOwnerForkReserveFixed,
+} from "../proc/owner/request-codec.ts"
 import { ProcessOwnerService, type OwnerPageMessage } from "../proc/owner/service.ts"
 import { encodeOwnerThreadSpawn } from "../proc/owner/thread-codec.ts"
 import type { ThreadLaunchPayload } from "../proc/owner/thread-spawns.ts"
@@ -188,6 +193,19 @@ describe("owner thread-spawn", () => {
     }
     const { payload } = await owner.spawn(owner.main)
     expect(payload).toBeDefined()
+  })
+
+  test("a process with a live thread forks from none of its images", async () => {
+    const owner = mountOwner()
+    const { id: spawned, payload } = await owner.spawn(owner.main)
+    const image = owner.admit(payload!, THREAD_IMAGE)
+    owner.service.handle({ type: OwnerControlType.THREAD_READY, key: THREAD_IMAGE })
+    expect(await owner.result(owner.main, spawned)).toBe(payload!.tid)
+    const thread = new OwnerRequestLane(image.area, owner.doorbell)
+    for (const lane of [owner.main, thread]) {
+      const id = lane.publishFixed(writeOwnerForkReserveFixed(lane.scratch), false)
+      expect(await owner.result(lane, id)).toBe(-ENOSYS)
+    }
   })
 
   test("a ticket binds only into the process that reserved it", async () => {

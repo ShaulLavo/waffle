@@ -274,6 +274,20 @@ export class OwnerThreads {
     if (set.images.size === 0) this.#processes.delete(set.handle.pid)
   }
 
+  /**
+   * Whether image `key` shares its epoch with another image without a stop witness or with a
+   * reserved thread: a process with live sibling threads does not fork.
+   */
+  hasSiblings(key: number): boolean {
+    const set = this.#byKey.get(key)
+    const image = set?.images.get(key)
+    if (!set || !image) return false
+    if (set.reserved.size) return true
+    for (const other of set.images.values())
+      if (other.key !== key && other.epoch === image.epoch) return true
+    return false
+  }
+
   /** Whether an image of `(pid, epoch)` is registered and has no stop witness yet. */
   epochLive(pid: number, epoch: number): boolean {
     const set = this.#processes.get(pid)

@@ -4,7 +4,10 @@ import { ProcessABI } from "../proc/abi.js"
 import { TestVfs } from "./vfs-test-fs.js"
 import { TaggedCells, controlLoad } from "../proc/control.js"
 import { outcomeWord, readOutcome } from "../proc/outcome.js"
+import { RuntimeSignalMode } from "../proc/abi/signal-handlers.js"
 import {
+  CATCHABLE_SIGNALS_MASK,
+  SignalClaim,
   SIGNAL_BLOCKED,
   SIGNAL_PENDING,
   SignalDisposition,
@@ -345,7 +348,7 @@ test("a spawned child inherits the parent's mask with default dispositions", () 
   expect(controlLoad(child, 15)).toBe(DEFAULT)
 })
 
-function processABI(threadMember: boolean) {
+function processABI(threadMember: boolean, signalClaim: SignalClaim = SignalClaim.MAIN) {
   const signals = transport()
   const memory = new WebAssembly.Memory({ initial: 1 })
   const descriptors = new DescriptorTable()
@@ -360,6 +363,7 @@ function processABI(threadMember: boolean) {
     pid: 1,
     signals,
     threadMember,
+    signalClaim,
     service: {
       cwd: unused,
       startStatus: unused,
@@ -411,5 +415,55 @@ test("signal_mask answers ENOSYS on a typed-thread member's row and leaves the m
   } finally {
     member.descriptors.dispose()
     leader.descriptors.dispose()
+  }
+})
+
+// A thread other than its process's main image takes no catchable signal (SignalClaim.PROCESS_WIDE).
+const SIGUSR1 = 10
+const SIGKILL = 9
+const EINVAL = -28
+const MASK_IN = 8
+const MASK_OUT = 16
+const SIGINFO_OUT = 64
+
+test("a thread image's mask blocks every catchable signal and cannot unblock one", () => {
+  const thread = processABI(false, SignalClaim.PROCESS_WIDE)
+  try {
+    const mask = (how: number, value?: bigint) => {
+      if (value !== undefined) thread.words[MASK_IN / 8] = value
+      return thread.abi.imports.signal_mask!(how, value === undefined ? 0 : MASK_IN, MASK_OUT)
+    }
+    expect(mask(BLOCK)).toBe(0)
+    expect(thread.words[MASK_OUT / 8]).toBe(CATCHABLE_SIGNALS_MASK)
+    expect(mask(BLOCK, set(SIGUSR1))).toBe(0)
+    expect(mask(SETMASK, CATCHABLE_SIGNALS_MASK)).toBe(0)
+    expect(mask(UNBLOCK, set(SIGKILL))).toBe(0)
+    expect(mask(UNBLOCK, set(SIGUSR1))).toBe(EINVAL)
+    expect(mask(SETMASK, set(SIGUSR1))).toBe(EINVAL)
+    // The process's own mask, which its main image owns, never changes.
+    expect(signalMask(thread.signals.signalState)).toBe(0n)
+  } finally {
+    thread.descriptors.dispose()
+  }
+})
+
+test("a thread image raises, claims and waits for no catchable signal", () => {
+  const thread = processABI(false, SignalClaim.PROCESS_WIDE)
+  const main = processABI(false)
+  try {
+    for (const f of [thread, main])
+      setSignalDisposition(f.signals.signalState, SIGUSR1, HANDLE, f.signals.interrupt)
+    expect(thread.abi.imports.signal!(SIGUSR1, RuntimeSignalMode.RAISE)).toBe(0)
+    expect(controlLoad(thread.signals.signalState, SIGUSR1) & SIGNAL_PENDING).toBe(0)
+    // A signal sent to the process stays pending for its main image.
+    for (const f of [thread, main]) requestSignal(f.signals, SIGUSR1)
+    expect(thread.abi.imports.interrupted!()).toBe(0)
+    expect(thread.abi.imports.claim_signal!(SIGINFO_OUT)).toBe(EINVAL)
+    expect(thread.abi.imports.sigsuspend!(0, 0)).toBe(EINVAL)
+    expect(signalPending(thread.signals)).toBe(true)
+    expect(main.abi.imports.interrupted!()).toBe(SIGUSR1)
+  } finally {
+    thread.descriptors.dispose()
+    main.descriptors.dispose()
   }
 })

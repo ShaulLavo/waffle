@@ -667,6 +667,11 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       replacementFailure,
     }
   }
+  const processTeardown = (): PosixTeardownMode => {
+    if (req.sharedMemory) return { kind: PosixTeardownKind.THREADED_PROCESS }
+    if (isThreadMember || hasSpawnedThread) return { kind: PosixTeardownKind.THREAD_MEMBER }
+    return { kind: PosixTeardownKind.PROCESS_EXIT }
+  }
   const releaseWorkerResources = (
     replacing: boolean,
     settled: ProcessExit | null,
@@ -687,11 +692,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
         })
         return
       }
-      const posixMode: PosixTeardownMode =
-        isThreadMember || hasSpawnedThread
-          ? { kind: PosixTeardownKind.THREAD_MEMBER }
-          : { kind: PosixTeardownKind.PROCESS_EXIT }
-      disposeProcessDescriptors(wasi, discardedStdio, posixMode)
+      disposeProcessDescriptors(wasi, discardedStdio, processTeardown())
     })
     attempt(() => socketNetwork?.dispose())
     attempt(() => disposeKernelSockets(kernelSockets, releaseSocketLanePort))
@@ -1056,6 +1057,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       hasPendingLanding: () => forkController?.hasPendingLanding === true,
       checkFatal,
       parkIfJobStopped: parkWhileJobStopped,
+      signalClaim,
     })
     const workerInterrupted = workerSignalProbe(signalView, executor, signalClaim)
     hostOutput = hostOutputWriter(req.terminalOutput, {
@@ -1219,6 +1221,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
     const netImports: Record<string, (...args: number[]) => number> = {}
     const raiseSigpipe = createRaiseSigpipe({
       isThreadMember,
+      signalClaim,
       isDiagnosticWrite: () => diagnosticWrite,
       signalView,
       defaultSignal,
@@ -1366,6 +1369,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
         isJobStopped,
         parkIfStopped: parkWhileJobStopped,
         threadMember: isThreadMember,
+        signalClaim,
         signalDispatcher,
         raiseSigpipe,
         checkActive,

@@ -289,6 +289,8 @@ export function installProcessImports(
 }
 export interface RaiseSigpipeOptions {
   readonly isThreadMember: boolean
+  /** An image that takes no catchable signal discards its `SIGPIPE`; its write still fails. */
+  readonly signalClaim: SignalClaim
   readonly isDiagnosticWrite?: () => boolean
   readonly signalView: SignalView | undefined
   readonly defaultSignal: (signal: number) => void
@@ -305,6 +307,7 @@ export interface RaiseSigpipeOptions {
 export function createRaiseSigpipe(options: RaiseSigpipeOptions): () => void {
   return () => {
     if (options.isThreadMember || options.isDiagnosticWrite?.()) return
+    if (options.signalClaim === SignalClaim.PROCESS_WIDE) return
     const view = options.signalView
     if (!view) {
       options.defaultSignal(Signal.SIGPIPE)
@@ -565,6 +568,7 @@ export function createWorkerWasi<R extends RuntimeWorkerRequest>(options: {
     },
     sleep: (ms) => parkWorkerSleep(ms, options.sleepCell, options.perfNow, checkActive),
     ...(options.runtimeState ? { exiting: selectRowExit(options.runtimeState) } : {}),
+    threaded: req.sharedMemory !== undefined,
     checkActive,
     checkFatal: options.checkFatal,
     isJobStopped: options.isJobStopped,

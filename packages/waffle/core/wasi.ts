@@ -1512,6 +1512,10 @@ export class Wasi {
         const status = code & 0xff
         this.opts.exiting?.(status)
         this.dropWatches()
+        if (this.opts.threaded) {
+          this.descriptors.forget()
+          throw new WasiExit(status)
+        }
         this.releasePosixLocks()
         this.descriptors.dispose()
         throw new WasiExit(status)

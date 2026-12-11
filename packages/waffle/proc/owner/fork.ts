@@ -227,6 +227,7 @@ export async function serveForkReserve(image: OwnerImage, host: OwnerForkHost): 
   }
   if (
     parent.processKind === "thread" ||
+    image.root.threads?.hasSiblings(image.key) ||
     directoryHasProcessSibling(image.handle, parent.processIdentity.pid)
   ) {
     return -ENOSYS
