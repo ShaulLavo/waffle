@@ -69,6 +69,9 @@ export function readVirtualFileBytes(
   return total
 }
 
+/** The name that opens the null device, whether or not a filesystem has an entry there. */
+export const NULL_DEVICE_PATH = "/dev/null"
+
 /**
  * The null device with no filesystem entry behind it stats as devfs's `/dev/null` does: a
  * character device numbered 1:3 that everyone may read and write.

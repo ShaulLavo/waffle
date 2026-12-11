@@ -412,7 +412,10 @@ these names before the filesystem, a filesystem entry at one of them answers `st
 open. With no filesystem entry at `/dev/null`, `path_filestat_get` reports what
 `fd_filestat_get` reports for an opened `/dev/null`, with or without the follow flag: a character
 device (filetype 2) numbered 1:3 with mode `0666`, size 0 and one fixed inode on the device
-number of the runtime's own files, described with [file identity](#file-identity).
+number of the runtime's own files, described with [file identity](#file-identity). With an entry
+there, such as devfs's node, an opened `/dev/null` is that node: `fd_filestat_get` of any null
+device descriptor, however it was opened, inherited or passed, reports what `path_filestat_get` of
+the name does, as Linux reports the device node's inode.
 `runtime_fs.path_open_cooperative` does the same when it confirms an alias. `O_TRUNC` empties a
 regular file and leaves a terminal, pipe, devfs device such as `/dev/zero` or `/dev/full`, or other
 stream alone, so a shell's `echo x > /dev/stderr` works and `O_WRONLY | O_TRUNC` opens
@@ -2206,9 +2209,10 @@ The Preview 1 record's `dev` names the filesystem that holds the inode, and `ino
 within it, so two names are the same file only when both match, as on Linux. Each filesystem
 instance takes its own number when it is created: the root store, each tmpfs mount such as `/tmp`
 and `/run`, procfs and devfs. Every filesystem numbers its inodes from its own root, so the mount
-roots share inode 1 and differ in `dev`. The files the runtime answers itself, the synthetic
-`/etc` files and `/dev/null` with no filesystem entry, share one device number that no
-filesystem takes. Pipes and sockets report device 0, which no filesystem takes either, as
+roots share inode 1 and differ in `dev`. A device has no inode of its own: its node, such as
+devfs's `/dev/null`, is the inode both a stat of the name and an fstat of an open descriptor
+report. The files the runtime answers itself, the synthetic `/etc` files and `/dev/null` with no
+filesystem entry, share one device number that no filesystem takes. Pipes and sockets report device 0, which no filesystem takes either, as
 Linux reports them on its own pipe and socket filesystems.
 
 Every devfs device, such as `/dev/null`, `/dev/zero`, `/dev/urandom` or a terminal, reports

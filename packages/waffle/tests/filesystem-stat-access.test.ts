@@ -408,18 +408,37 @@ test("st_dev names each filesystem, so equal inode numbers on two filesystems ar
   // Files the runtime makes up share one device that no filesystem takes.
   expect(identity("etc/hosts").dev).toBe(BigInt(SYNTHETIC_DEVICE))
   expect(identity("etc/machine-id").dev).toBe(BigInt(SYNTHETIC_DEVICE))
-  const bareNull = harness.wasi.descriptors.open(createNullDevice(), RIGHTS_ALL, 0n)
-  expect(harness.fdExt(bareNull).errno).toBe(0)
-  const view = new DataView(harness.memory.buffer)
-  expect([view.getBigUint64(STAT, true), view.getBigUint64(STAT + 8, true)]).toEqual([
-    BigInt(SYNTHETIC_DEVICE),
-    BigInt(NULL_DEVICE_INODE),
-  ])
   // A second filesystem takes a device of its own.
   const other = new TestVfs()
   cleanup.push(() => other.close())
   other.writeFile("/file", "x")
   expect(other.stat(other.lookupHandle("/file", false)!).dev).not.toBe(Number(file.dev))
+})
+
+test("an opened /dev/null and its devfs name are one inode, as on Linux", () => {
+  const fs = new TestVfs({ ttyTable: allocateTtyTable() })
+  cleanup.push(() => fs.close())
+  const harness = createExtHarness(fs)
+  const withIdentity = ({ errno, stat }: ReturnType<typeof harness.fdExt>) => {
+    const view = new DataView(harness.memory.buffer)
+    return {
+      errno,
+      ...stat,
+      dev: view.getBigUint64(STAT, true),
+      ino: view.getBigUint64(STAT + 8, true),
+    }
+  }
+  const named = withIdentity(harness.pathExt("dev/null"))
+  expect(named).toMatchObject({ errno: 0, filetype: FT_CHAR, rdev: DeviceNumber.NULL })
+  expect(named.dev).toBe(withIdentity(harness.pathExt("dev")).dev)
+  // A path_open of /dev/null opens this process-local device; a duplicate shares it.
+  const opened = harness.wasi.descriptors.open(createNullDevice(), RIGHTS_ALL, RIGHTS_ALL)
+  const duplicate = harness.wasi.descriptors.dup(opened)
+  for (const fd of [opened, duplicate]) {
+    expect([fd, withIdentity(harness.fdExt(fd))]).toEqual([fd, named])
+  }
+  // Following a descriptor name reaches the open file, the same inode again.
+  expect(withIdentity(harness.pathExt(`dev/fd/${opened}`))).toEqual(named)
 })
 
 test("an opened /dev/zero reports 1:5 through its descriptor", () => {
