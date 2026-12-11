@@ -8,6 +8,12 @@
 //!   fork continuation transform and prints what it did. It fails, writing nothing, when a body
 //!   breaks the optimizing tier's cutoff rules (`cutoffBreaches`), unless `--allow-over-cutoff`
 //!   asks for the module anyway, as when measuring thresholds.
+//! - `wafflify process <in.wasm> -o <out.wasm> --json [--profile <name>] [--interval <n>]
+//!   [--policy <name>]` and the transform's flags runs the whole pipeline a guest goes through:
+//!   the fork transform when the module imports `wafflify.suspend`, then interrupt
+//!   instrumentation. It applies the transform's cutoff rules to the instrumented module: it
+//!   fails when the transform breaks them or when instrumentation pushes a body over the cutoff,
+//!   and allows a body that was already over it before instrumentation.
 //! - `wafflify abi --json` prints the fork continuation ABI constants.
 
 // `stats_json` is one `json!` literal with more fields than the default limit expands.
@@ -16,9 +22,10 @@
 use serde_json::{Value, json};
 use std::process::ExitCode;
 use wafflify::abi::{self, Mode};
+use wafflify::interrupt::{self, InterruptOptions, InterruptStats, Policy, Profile};
 use wafflify::{
     Analysis, AnalyzeOptions, ClosureRow, MAX_INPUT_BYTES, OPTIMIZING_TIER_MAX_BODY_BYTES,
-    TransformOptions, TransformStats,
+    ProcessOptions, TransformOptions, TransformStats,
 };
 
 const USAGE: &str = "usage:
@@ -26,6 +33,9 @@ const USAGE: &str = "usage:
   wafflify transform <in.wasm> -o <out.wasm> --json [--no-record-helpers]
                      [--split-copies-above <bytes>] [--outline-above <bytes>]
                      [--allow-over-cutoff]
+  wafflify process <in.wasm> -o <out.wasm> --json [--profile ordinary|supervised-thread]
+    [--interval <n>] [--policy countdown|entry] [--no-record-helpers]
+    [--split-copies-above <bytes>] [--outline-above <bytes>] [--allow-over-cutoff]
   wafflify abi --json";
 
 struct ReportArgs {
@@ -33,6 +43,8 @@ struct ReportArgs {
     options: AnalyzeOptions,
 }
 
+/// What `transform` and `process` share: the module in and out, the transform's options and
+/// the cutoff gate.
 struct TransformArgs {
     input: String,
     output: String,
@@ -41,13 +53,78 @@ struct TransformArgs {
     allow_over_cutoff: bool,
 }
 
+struct ProcessArgs {
+    module: TransformArgs,
+    interrupt: InterruptOptions,
+}
+
 enum Command {
     Report(ReportArgs),
     Transform(TransformArgs),
+    Process(ProcessArgs),
     Abi,
 }
 
+fn parse_process(rest: &[String]) -> Result<Command, String> {
+    let mut interrupt = InterruptOptions::default();
+    let module = parse_module("process", rest, &mut |flag, value| {
+        interrupt_flag(&mut interrupt, flag, value)
+    })?;
+    Ok(Command::Process(ProcessArgs { module, interrupt }))
+}
+
+/// One of `process`'s interrupt flags, with the argument after it.
+fn interrupt_flag(
+    options: &mut InterruptOptions,
+    flag: &str,
+    value: Option<&String>,
+) -> Result<(), String> {
+    let value = || value.ok_or(format!("{flag} needs a value"));
+    match flag {
+        "--profile" => {
+            let name = value()?;
+            options.profile = Profile::from_name(name).ok_or(format!("unknown profile {name}"))?;
+        }
+        "--policy" => {
+            let name = value()?;
+            options.policy = Policy::from_name(name).ok_or(format!("unknown policy {name}"))?;
+        }
+        "--interval" => {
+            let interval = value()?;
+            options.interval = interval
+                .parse()
+                .map_err(|_| format!("--interval {interval} is not a number"))?;
+        }
+        _ => return Err(format!("unknown flag {flag}")),
+    }
+    Ok(())
+}
+
+/// A byte-count flag's value.
+fn byte_count(flag: &str, value: Option<&String>) -> Result<u32, String> {
+    let bytes = value.ok_or(format!("{flag} needs a byte count"))?;
+    bytes
+        .parse()
+        .map_err(|_| format!("{flag}: {bytes} is not a byte count"))
+}
+
 fn parse_transform(rest: &[String]) -> Result<Command, String> {
+    let module = parse_module("transform", rest, &mut |flag, _| {
+        Err(format!("unknown flag {flag}"))
+    })?;
+    Ok(Command::Transform(module))
+}
+
+/// Takes a flag `transform` doesn't know, with the argument after it.
+type OtherFlag<'a> = dyn FnMut(&str, Option<&String>) -> Result<(), String> + 'a;
+
+/// The arguments `transform` and `process` share. `other` takes any other flag, with the
+/// argument after it.
+fn parse_module(
+    command: &str,
+    rest: &[String],
+    other: &mut OtherFlag,
+) -> Result<TransformArgs, String> {
     let mut json = false;
     let mut input = None;
     let mut output = None;
@@ -61,20 +138,12 @@ fn parse_transform(rest: &[String]) -> Result<Command, String> {
             "--no-record-helpers" => options.levers.record_helpers = false,
             "--allow-over-cutoff" => allow_over_cutoff = true,
             "--split-copies-above" => {
-                let bytes = rest
-                    .next()
-                    .ok_or("--split-copies-above needs a byte count")?;
-                options.split_copies_above = bytes
-                    .parse()
-                    .map_err(|_| format!("--split-copies-above: {bytes} is not a byte count"))?;
+                options.split_copies_above = byte_count("--split-copies-above", rest.next())?;
             }
             "--outline-above" => {
-                let bytes = rest.next().ok_or("--outline-above needs a byte count")?;
-                options.outline_above = bytes
-                    .parse()
-                    .map_err(|_| format!("--outline-above: {bytes} is not a byte count"))?;
+                options.outline_above = byte_count("--outline-above", rest.next())?;
             }
-            flag if flag.starts_with('-') => return Err(format!("unknown flag {flag}")),
+            flag if flag.starts_with('-') => other(flag, rest.next())?,
             path if input.is_none() => input = Some(path.to_owned()),
             extra => return Err(format!("unexpected argument {extra}")),
         }
@@ -82,18 +151,21 @@ fn parse_transform(rest: &[String]) -> Result<Command, String> {
     if !json {
         return Err("only --json output is supported".into());
     }
-    Ok(Command::Transform(TransformArgs {
-        input: input.ok_or("transform needs an input module")?,
-        output: output.ok_or("transform needs -o <out.wasm>")?,
+    Ok(TransformArgs {
+        input: input.ok_or(format!("{command} needs an input module"))?,
+        output: output.ok_or(format!("{command} needs -o <out.wasm>"))?,
         options,
         allow_over_cutoff,
-    }))
+    })
 }
 
 fn parse(args: &[String]) -> Result<Command, String> {
     let (command, rest) = args.split_first().ok_or("missing command")?;
     if command == "transform" {
         return parse_transform(rest);
+    }
+    if command == "process" {
+        return parse_process(rest);
     }
     let mut json = false;
     let mut input = None;
@@ -136,6 +208,7 @@ fn main() -> ExitCode {
         Command::Abi => Ok(abi_json()),
         Command::Report(args) => report(&args),
         Command::Transform(args) => transform(&args),
+        Command::Process(args) => process(&args),
     };
     match output {
         Ok(value) => {
@@ -188,25 +261,68 @@ fn transform(args: &TransformArgs) -> Result<Value, String> {
     let bytes = read_input(&args.input)?;
     let transformed = wafflify::transform(&bytes, &args.options)
         .map_err(|error| format!("{}: {error}", args.input))?;
-    cutoff_gate(&args.input, &transformed.stats, args.allow_over_cutoff)?;
+    let stats = &transformed.stats;
+    let largest = format!(
+        "largest rewind body {} bytes, largest normal body {} bytes",
+        stats.largest_rewind_body_bytes, stats.largest_normal_body_bytes
+    );
+    cutoff_gate(args, stats.cutoff_breaches, &largest)?;
     std::fs::write(&args.output, &transformed.bytes)
         .map_err(|error| format!("{}: {error}", args.output))?;
-    let mut value = stats_json(&transformed.stats, &args.options);
+    let mut value = stats_json(stats, &args.options);
     value["input"] = json!(args.input);
     value["output"] = json!(args.output);
     Ok(value)
 }
 
-/// Refuses a module with a body that breaks the optimizing tier's cutoff rules, unless `allow`.
-fn cutoff_gate(input: &str, stats: &TransformStats, allow: bool) -> Result<(), String> {
-    if stats.cutoff_breaches == 0 || allow {
+fn process(args: &ProcessArgs) -> Result<Value, String> {
+    let module = &args.module;
+    let bytes = read_input(&module.input)?;
+    let options = ProcessOptions {
+        transform: module.options,
+        interrupt: args.interrupt,
+    };
+    let processed = wafflify::process(&bytes, &options)
+        .map_err(|error| format!("{}: {error}", module.input))?;
+    let largest = format!("largest body {} bytes", processed.largest_body_bytes);
+    cutoff_gate(module, processed.cutoff_breaches, &largest)?;
+    std::fs::write(&module.output, &processed.bytes)
+        .map_err(|error| format!("{}: {error}", module.output))?;
+    Ok(json!({
+        "input": module.input,
+        "output": module.output,
+        "inputBytes": bytes.len(),
+        "outputBytes": processed.bytes.len(),
+        "largestBodyBytes": processed.largest_body_bytes,
+        "cutoffBreaches": processed.cutoff_breaches,
+        "fork": processed.fork.as_ref().map(|stats| stats_json(stats, &module.options)),
+        "interrupt": interrupt_json(&processed.interrupt, &args.interrupt),
+    }))
+}
+
+fn interrupt_json(stats: &InterruptStats, options: &InterruptOptions) -> Value {
+    json!({
+        "rewriterRevision": interrupt::REWRITER_REVISION,
+        "profile": options.profile.name(),
+        "interval": options.interval,
+        "policy": options.policy.name(),
+        "functions": stats.functions,
+        "loops": stats.loops,
+        "waits": stats.waits,
+        "branchHints": stats.branch_hints,
+    })
+}
+
+/// Refuses a module with `breaches` bodies that break the optimizing tier's cutoff rules, unless
+/// the arguments allow it. `largest` names the largest bodies.
+fn cutoff_gate(args: &TransformArgs, breaches: u32, largest: &str) -> Result<(), String> {
+    if breaches == 0 || args.allow_over_cutoff {
         return Ok(());
     }
     Err(format!(
-        "{input}: {} bodies over the {OPTIMIZING_TIER_MAX_BODY_BYTES}-byte optimizing-tier cutoff \
-         break its rules (largest rewind body {} bytes, largest normal body {} bytes); \
-         --allow-over-cutoff writes the module anyway",
-        stats.cutoff_breaches, stats.largest_rewind_body_bytes, stats.largest_normal_body_bytes,
+        "{}: {breaches} bodies over the {OPTIMIZING_TIER_MAX_BODY_BYTES}-byte optimizing-tier \
+         cutoff break its rules ({largest}); --allow-over-cutoff writes the module anyway",
+        args.input,
     ))
 }
 

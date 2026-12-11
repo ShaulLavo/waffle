@@ -1574,6 +1574,11 @@ test("wafflify builds and tests its native and wasm32 forms in one path-filtered
     "rust-toolchain.toml",
   ])
     expect(selected("wafflify", path), path).toBe(true);
+  // The differential test runs the TypeScript rewriter the interrupt pass ports: the oracle and
+  // every module it imports, directly or not.
+  const oracle = importClosure(["packages/waffle/tests/fixtures/interrupt-oracle.ts"]);
+  expect(oracle).toContain("packages/waffle/interrupt/rewriter-internal.ts");
+  for (const path of oracle) expect(selected("wafflify", path), path).toBe(true);
   // The tool is its own Cargo workspace, so the program workspace's manifests don't select it.
   for (const path of [
     "docs/concepts.md",
@@ -1584,6 +1589,10 @@ test("wafflify builds and tests its native and wasm32 forms in one path-filtered
     expect(selected("wafflify", path), path).toBe(false);
   const toolchain = wafflifySteps.find((step) => step.uses === "dtolnay/rust-toolchain@stable");
   expect(record(toolchain?.with).targets).toBe("wasm32-unknown-unknown");
+  const bun = wafflifySteps.find((step) => step.uses === "./.github/actions/setup-tools");
+  expect(wafflifySteps.indexOf(record(bun))).toBeLessThan(
+    wafflifySteps.findIndex((step) => String(step.run ?? "").includes("cargo test")),
+  );
   const cargoStep = wafflifySteps.find((step) => String(step.run ?? "").includes("cargo test"));
   expect(cargoStep?.["working-directory"]).toBe("crates");
   const commands = wafflifySteps.map((step) => String(step.run ?? "")).join("\n");

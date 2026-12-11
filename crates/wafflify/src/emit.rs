@@ -56,6 +56,7 @@
 //!
 //! The walk keeps its own stack, so deeply nested input can't exhaust the native stack.
 
+use crate::hints::NOT_TAKEN;
 use crate::ir::{FunctionIr, Item, Kind, Node, Site};
 use crate::module::Callee;
 use crate::outline::{self, Exit, Frame, Measure, Outline};
@@ -375,8 +376,6 @@ const NONE: u32 = u32::MAX;
 const TRAP: u32 = 0;
 /// A record's function ID is its last word.
 const FUNCTION_ID_FROM_TOP: i32 = 4;
-/// The branch-hint value for a branch that is not taken.
-const NOT_TAKEN: u32 = 0;
 
 fn is_target(ir: &FunctionIr<'_>, merged: &[bool], item: Item) -> bool {
     match item {
