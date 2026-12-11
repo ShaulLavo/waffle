@@ -1,9 +1,9 @@
 import { afterAll, beforeAll, expect, test } from "bun:test"
-import wabt from "wabt"
 import { ENOSPC, SUCCESS } from "../core/control/errno.js"
 import { RIGHT_FD_READ, RIGHT_FD_SEEK, RIGHT_FD_WRITE } from "../core/rights.js"
 import { LOOKUP_SYMLINK_FOLLOW, O_CREAT, O_TRUNC } from "../core/wasi/preview1-flags.js"
-import { createRuntime, type Runtime } from "../runtime.js"
+import type { Runtime } from "../runtime.js"
+import { compileWat, createPreview1Runtime } from "./fixtures/preview1-runtime.js"
 
 // A guest's O_TRUNC opens of devfs byte devices and its preads of them, through the real runtime,
 // the preview1 guest Worker and the kernel Worker. Linux truncates only a regular file: an O_TRUNC
@@ -150,16 +150,6 @@ function guestWat(): string {
     (drop (call $fd_write (i32.const 1) (i32.const ${IOV_AT}) (i32.const 1) (i32.const ${COUNT_AT})))))`
 }
 
-async function compile(wat: string): Promise<Uint8Array<ArrayBuffer>> {
-  const compiler = await wabt()
-  const module = compiler.parseWat("devfs-truncate.wat", wat, { bulk_memory: true })
-  try {
-    return new Uint8Array(module.toBinary({}).buffer)
-  } finally {
-    module.destroy()
-  }
-}
-
 /** The errno a write through an open of `path` reports, as on Linux. */
 function writeErrno(path: string): number {
   return path === "dev/full" ? ENOSPC : SUCCESS
@@ -169,25 +159,8 @@ let runtime: Runtime | undefined
 let results: readonly number[] = []
 
 beforeAll(async () => {
-  runtime = createRuntime({
-    workers: {
-      fs: new URL("../browser/fs-worker.ts", import.meta.url),
-      processOwner: new URL("../browser/process-owner-worker.ts", import.meta.url),
-    },
-    filesystem: { storage: "memory" },
-  })
-  runtime.registerAdapter("preview1", (context, service) =>
-    service.launchWorker(context, {
-      worker: new URL("../browser/preview1-worker.ts", import.meta.url).href,
-      request: {
-        module: context.module,
-        args: context.request.argv,
-        env: context.request.env,
-        interruptible: context.interruptible,
-      },
-    }),
-  )
-  const source = await compile(guestWat())
+  runtime = createPreview1Runtime()
+  const source = await compileWat("devfs-truncate.wat", guestWat())
   runtime.registerProgram(PROGRAM, { adapter: "preview1", source })
   await runtime.filesystem.writeFile(PROGRAM, source, { mode: 0o755 })
   const run = await runtime.run(PROGRAM, [], { stdout: { limitBytes: 256 } })

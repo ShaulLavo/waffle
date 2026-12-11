@@ -132,14 +132,13 @@ import {
   type StageCommitOptions,
 } from "./stages.js"
 import { NodeKinds } from "../../core/node-kinds.js"
+import { allocateDeviceId } from "../device-ids.js"
 
 export type { FileStageHandle } from "./stages.js"
 
 const DEFAULT_MAX_BLOCKS = BigInt(256 * BLOCKS_PER_EXTENT) // 2 GiB cap in Storage 1A
 const DEFAULT_NODE_CACHE_LIMIT = 2048
 const DEFAULT_DATA_CACHE_LIMIT = 4096
-
-let nextDiskfsDevId = 0x2000n
 
 export interface DiskfsOpenOptions {
   readonly volumeId?: VolumeId
@@ -272,7 +271,7 @@ export class DiskfsDriver implements FilesystemDriver {
     const uuidHex = bytesToUuid(uuid)
     this.volumeId = options.volumeId ?? uuidHex
     this.versionPrefix = `${this.volumeId}:${uuidHex}`
-    this.devId = options.devId ?? nextDiskfsDevId++
+    this.devId = options.devId ?? allocateDeviceId()
     this.readOnlyDriver = readOnly
     this.maxBlocks = options.maxBlocks ?? DEFAULT_MAX_BLOCKS
     this.dataCacheLimit = options.dataCacheLimit ?? DEFAULT_DATA_CACHE_LIMIT

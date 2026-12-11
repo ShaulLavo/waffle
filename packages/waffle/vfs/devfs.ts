@@ -21,7 +21,7 @@ import {
 } from "./types.js"
 import { NodeKinds } from "../core/node-kinds.js"
 import { SyntheticName } from "../core/synthetic-names.js"
-import { DeviceNumber, ptsDeviceNumber, TtyDeviceKind } from "../core/filesystem.js"
+import { DeviceNumber, ptsDeviceNumber, ReservedDevice, TtyDeviceKind } from "../core/filesystem.js"
 
 const utf8Encoder = new TextEncoder()
 const MAX_CRYPTO_CHUNK = 65_536
@@ -228,7 +228,7 @@ export class DevfsDriver implements FilesystemDriver {
   ) {
     const seq = nextDevfsId++
     this.volumeId = options.volumeId ?? `devfs-${seq}`
-    this.devId = options.devId ?? 0x4000n + BigInt(seq)
+    this.devId = options.devId ?? BigInt(ReservedDevice.DEVFS)
     this.bootTimeNs = options.bootTimeNs ?? BigInt(Date.now()) * 1_000_000n
     if (this.bootTimeNs <= 0n) throw new RangeError("devfs boot timestamp must be positive")
     if (typeof options.ttyTable === "function") {
