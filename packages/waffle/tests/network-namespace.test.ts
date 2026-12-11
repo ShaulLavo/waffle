@@ -143,7 +143,7 @@ test("namespace bind conflicts, ephemeral ports and isolated runtimes", async ()
   }
 })
 
-test("listener close rejects queued accepts but preserves accepted sockets and other owners", async () => {
+test("listener close resets queued accepts but preserves accepted sockets and other owners", async () => {
   const f = await fixture()
   try {
     const a = f.add(),
@@ -157,10 +157,12 @@ test("listener close rejects queued accepts but preserves accepted sockets and o
     )
     const queued = c.host.connect("localhost", 32124)
     a.host.close(listener)
+    // As in Linux, a connection the listener never accepted is reset, not ended.
     await until(
       () => c.host.read(queued, 1),
-      (v) => v === 0,
+      (v) => v === ERROR,
     )
+    expect(JSON.parse(String(c.host.error(queued))).code).toBe("ECONNRESET")
     expect(c.host.write(queued, bytes("late"))).toBe(ERROR)
     expect(a.host.write(accepted, bytes("alive"))).toBe(5)
     expect(

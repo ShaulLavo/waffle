@@ -2,6 +2,7 @@ import { afterEach, expect, test } from "bun:test"
 import { createRuntimeNetwork } from "../browser/net/runtime.js"
 import { createPreview1Network } from "../browser/preview1-network.js"
 import { networkPeers } from "./network-worker-peer.js"
+import { ERROR } from "../browser/net/protocol.js"
 import {
   socketGuest,
   socketModule,
@@ -220,14 +221,18 @@ test("listener and accepted descriptor duplication preserve final-close, EOF and
   }
 })
 
-test("last listener close ends unaccepted peers but accepted descriptors survive", async () => {
+test("last listener close resets unaccepted peers but accepted descriptors survive", async () => {
   const f = await fixture()
   try {
     const first = await f.connect()
     const fd = await accepted(f.guest)
     const queued = await f.connect()
     expect(await f.guest.call("fd_close", 3)).toBe(0)
-    expect(await readPeer(f.peer, queued)).toBe(0)
+    // As in Linux, a connection the listener never accepted is reset, not ended.
+    expect(await readPeer(f.peer, queued)).toBe(ERROR)
+    expect(JSON.parse(String(await f.peer.call({ op: "error", handle: queued }))).code).toBe(
+      "ECONNRESET",
+    )
     await io(f.guest, "survives", 8)
     expect(await f.guest.call("fd_write", fd, 0, 1, 32)).toBe(0)
     expect(await readPeer(f.peer, first)).toEqual(bytes("survives"))

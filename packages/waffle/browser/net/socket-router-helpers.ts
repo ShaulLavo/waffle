@@ -1,4 +1,4 @@
-import { EBADF, ECONNRESET } from "../../core/control/errno.js"
+import { EBADF } from "../../core/control/errno.js"
 import { isVfsErrnoError } from "../../vfs/errno.js"
 import {
   FD_RIGHT_POLL,
@@ -199,11 +199,13 @@ export function isEndpointTerminal(ep: KernelSocketEndpoint): boolean {
   return ep.peerEnded || ep.shutRd || ep.peerReset || ep.peekSoError() !== 0
 }
 
+/**
+ * A drained stream's read: a pending error once, then end of file. Linux's tcp_recvmsg reports a
+ * received FIN before the error, which stays pending; a Unix stream read reports the error first.
+ */
 export function recvTerminalReply(ep: KernelSocketEndpoint, eofStopAfter: number): ReplySpec {
-  if (ep.peerReset || ep.peekSoError() !== 0) {
-    const err = ep.takeSoError()
-    return doneReply(err || ECONNRESET)
-  }
+  const finFirst = ep.peerEnded && ep.domain !== NetDomain.UNIX
+  if (!finFirst && ep.peekSoError() !== 0) return doneReply(ep.takeSoError())
   return doneReply(0, 0, eofStopAfter)
 }
 

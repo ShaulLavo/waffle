@@ -18,6 +18,7 @@ import {
   EADDRINUSE,
   EAGAIN,
   EBADF,
+  ECONNRESET,
   EINVAL,
   EMFILE,
   ENOENT,
@@ -924,6 +925,55 @@ describe("Ported AF_UNIX stream invariants on live N1 socket engine", () => {
       await peerClient.call({ op: "close", fd: cFull.fd })
       await p1.call({ op: "close", fd: srv.fd })
       await p1.call({ op: "closeFds", fds: fillerFds })
+    } finally {
+      await h.dispose()
+    }
+  }, 30_000)
+  test("a send after the peer's reset fails EPIPE through the router and leaves ECONNRESET for the read", async () => {
+    const h = await createNetHarness()
+    try {
+      const worker = await h.spawnWorker()
+      const pair = await worker.call<{ errno: number; fds: number[] }>({
+        op: "socketpair",
+        domain: NET_DOMAIN_UNIX,
+        type: NET_TYPE_STREAM | NET_SOCK_CLOEXEC,
+        protocol: NET_PROTO_DEFAULT,
+      })
+      expect(pair.errno).toBe(SUCCESS)
+      const [survivor, closing] = pair.fds as [number, number]
+      const sent = await worker.call<{ errno: number }>({
+        op: "send",
+        fd: survivor,
+        data: enc.encode("x"),
+        flags: 0,
+      })
+      expect(sent.errno).toBe(SUCCESS)
+      // Closing with that byte unread resets the survivor, as unix_release_sock does.
+      expect((await worker.call<{ errno: number }>({ op: "close", fd: closing })).errno).toBe(
+        SUCCESS,
+      )
+      // unix_stream_sendmsg never takes the pending error: the send fails EPIPE.
+      const failed = await worker.call<{ errno: number; sigpipeCount: number }>({
+        op: "send",
+        fd: survivor,
+        data: enc.encode("y"),
+        flags: NET_MSG_NOSIGNAL,
+      })
+      expect(failed).toMatchObject({ errno: EPIPE, sigpipeCount: 0 })
+      const reset = await worker.call<{ errno: number }>({
+        op: "recv",
+        fd: survivor,
+        len: 8,
+        flags: 0,
+      })
+      expect(reset.errno).toBe(ECONNRESET)
+      const end = await worker.call<{ errno: number; read: number }>({
+        op: "recv",
+        fd: survivor,
+        len: 8,
+        flags: 0,
+      })
+      expect(end).toMatchObject({ errno: SUCCESS, read: 0 })
     } finally {
       await h.dispose()
     }

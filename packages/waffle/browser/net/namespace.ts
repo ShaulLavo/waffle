@@ -45,11 +45,12 @@ export interface SocketSink {
   /** The network module failed: bytes not yet delivered are lost. Called at most once. */
   reset?(): void
   /**
-   * The peer closed its socket, after the bytes it sent and `end()` were delivered. Unlike the
-   * `end()` a write half-close also gives, nothing written back can be read any more. `unread`
-   * says the peer closed with received bytes it never read.
+   * The peer closed its socket, after the bytes it sent were delivered. Unlike the `end()` a
+   * write half-close also gives, nothing written back can be read any more. A peer that `reset`
+   * its end, by closing with received bytes unread or lingering zero seconds, delivers no `end()`:
+   * as with Linux's RST, the reset takes the FIN's place.
    */
-  peerClosed?(unread: boolean): void
+  peerClosed?(reset: boolean): void
 }
 /** Runs a module operation; a terminal failure retires the namespace and yields `failed`. */
 type Guard = <T>(operation: () => T, failed: T) => T
@@ -203,6 +204,8 @@ export class LoopbackSocket {
   private sink: SocketSink | null = null
   private closed = false
   private ended = false
+  /** The peer closed with a reset, which takes the place of this end's `end()`. */
+  private resetByPeer = false
   /** Set once by a terminal module failure. The socket then never calls the module. */
   private failed = false
   private writers = new Set<() => void>()
@@ -232,7 +235,7 @@ export class LoopbackSocket {
       this.sink.data(bytes)
       if (this.closed || !this.sink) return
     }
-    if (this.failed || this.ended) return
+    if (this.failed || this.ended || this.resetByPeer) return
     if (!this.guard(() => this.module.call("net_ended", this.id), 0)) return
     this.ended = true
     this.sink.end()
@@ -287,12 +290,16 @@ export class LoopbackSocket {
     this.guard(() => this.module.call("net_shutdown", this.id), 0)
     this.peer?.drain()
   }
-  /** Closes this end; `unread` says its owner holds received bytes it never read. */
-  close(unread = false): void {
+  /**
+   * Closes this end. `reset` resets the peer in place of ending it, as when the owner holds
+   * received bytes it never read.
+   */
+  close(reset = false): void {
     if (this.closed) return
     this.closed = true
     this.release()
     if (!this.failed) this.guard(() => this.module.call("net_close", this.id), 0)
+    if (reset && this.peer) this.peer.resetByPeer = true
     try {
       this.peer?.drain()
     } finally {
@@ -300,11 +307,11 @@ export class LoopbackSocket {
       this.wakeWriters()
       this.peer?.wakeWriters()
     }
-    this.peer?.closedByPeer(unread)
+    this.peer?.closedByPeer(reset)
   }
-  private closedByPeer(unread: boolean): void {
+  private closedByPeer(reset: boolean): void {
     if (this.closed || this.failed) return
-    this.sink?.peerClosed?.(unread)
+    this.sink?.peerClosed?.(reset)
   }
 }
 export interface NetNamespaceOptions {
