@@ -613,7 +613,7 @@ Preview 1 has no FIFO filetype and Rust's stable `std` names only files, directo
 links on WASI, so upstream's non-Unix branches print `-` and placeholder permission bits for every
 entry and never classify a FIFO or socket. Local changes are recorded in
 `packages/coreutils/vendor/uutils-ls/wasi.patch` (SHA-256
-`1d9a04f7f0cdc5a705148a293ef1bb95c6d1670cde401fe235f764aaf8333beb`):
+`643a34f8676c32f1920344beba213f392e39e754bc0ea2caa9829360fce7dad1`):
 
 - `src/display.rs`: on WASI, the long format takes its type and permission string from
   `wasi_mode::permissions`, and `classify_file` adds `|` to a FIFO and `=` to a socket.

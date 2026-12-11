@@ -33,6 +33,8 @@ use term_grid::{DEFAULT_SEPARATOR_SIZE, Direction, Filling, Grid, GridOptions};
 
 #[cfg(unix)]
 use uucore::entries;
+#[cfg(not(target_os = "wasi"))]
+use uucore::fs::display_permissions;
 #[cfg(any(
     target_os = "freebsd",
     target_os = "hurd",
@@ -43,8 +45,6 @@ use uucore::entries;
 use uucore::fsxattr::has_acl;
 #[cfg(unix)]
 use uucore::libc::{dev_t, major, minor};
-#[cfg(not(target_os = "wasi"))]
-use uucore::fs::display_permissions;
 use uucore::{
     error::UResult,
     format::human::human_readable,

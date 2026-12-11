@@ -22,10 +22,10 @@
     "src/colors.rs": "40f7a0f693e5d6d152e7efe9e8566657a938f3ea392a379918090e61d3b48e97",
     "src/config.rs": "77d5a0905623aa067fa35496b951b148093cccb173ff3c9dc8b701486fe8a54c",
     "src/dired.rs": "72936eb4c533cd1b9a7683c9b1c87e71c0619fc676dd00aba8e11a69fad07cf5",
-    "src/display.rs": "fa8f6be044836a31b1cec6fb5f24cdac312bb0df8193820f5d5019b3992c6102",
+    "src/display.rs": "d85dd48d92ef63474c9141502e5cd570b1d7f6cbbca542cdfd83e8837977ce7d",
     "src/ls.rs": "b69a01f32f5799c6bb3ff2c98d4d5d74e18a4584aabf3480170fc26ddc68812b",
     "src/output.rs": "7790da4edbc620b54ab68eeb629ada8359b41079dee90830c973ac2e9f841bdd",
     "src/wasi_mode.rs": "b6a8621237834ecccb58b813ab07513eb7cebb3d87804b3a22ce16ddd5ba38ae",
-    "wasi.patch": "1d9a04f7f0cdc5a705148a293ef1bb95c6d1670cde401fe235f764aaf8333beb"
+    "wasi.patch": "643a34f8676c32f1920344beba213f392e39e754bc0ea2caa9829360fce7dad1"
   }
 }
