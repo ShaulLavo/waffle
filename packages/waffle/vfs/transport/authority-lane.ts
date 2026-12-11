@@ -27,6 +27,7 @@ import {
   StageContextFlagBit,
 } from "./lane-layout.js"
 import { NodeKinds } from "../../core/node-kinds.js"
+import { ENDPOINT_RESOURCE } from "../../core/slot-kind.js"
 import { SyntheticKind } from "../../core/synthetic-names.js"
 import { syntheticFileCode, syntheticFileFromCode } from "../../core/synthetic-files.js"
 import { StageActionKind } from "../kernel/stage-action-kind.js"
@@ -53,6 +54,8 @@ const StageReplyResourceTag = {
   NULL_DEVICE: 3,
   SYNTHETIC_FILE: 4,
   REOPEN_NON_VFS: 5,
+  /** A pipe end whose ring the child holds a reference of its own to. */
+  ENDPOINT: 6,
 } as const
 
 /**
@@ -655,6 +658,11 @@ function writeStageVfsEntry(cursor: BinaryCursor, entry: StageVfsEntry): void {
       cursor.writeU64(entry.rights)
       writeOptionalWasiRights(cursor, entry.wasiRightsBase, entry.wasiRightsInheriting)
       return
+    case ENDPOINT_RESOURCE:
+      cursor.writeU8(StageReplyResourceTag.ENDPOINT)
+      cursor.writeU64(entry.rights)
+      writeOptionalWasiRights(cursor, entry.wasiRightsBase, entry.wasiRightsInheriting)
+      return
     case SyntheticKind.NULL_DEVICE:
       cursor.writeU8(StageReplyResourceTag.NULL_DEVICE)
       cursor.writeU64(entry.rights)
@@ -691,6 +699,8 @@ function readStageVfsEntry(cursor: BinaryCursor): StageVfsEntry {
       return { fd, resource: NodeKinds.DIRECTORY, rights, ...readOptionalWasiRights(cursor) }
     case StageReplyResourceTag.SOCKET:
       return { fd, resource: NodeKinds.SOCKET, rights, ...readOptionalWasiRights(cursor) }
+    case StageReplyResourceTag.ENDPOINT:
+      return { fd, resource: ENDPOINT_RESOURCE, rights, ...readOptionalWasiRights(cursor) }
     case StageReplyResourceTag.NULL_DEVICE: {
       const fdflags = cursor.readU32()
       const virtualGroup = cursor.readU32()

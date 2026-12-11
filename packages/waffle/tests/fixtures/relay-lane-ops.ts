@@ -45,6 +45,16 @@ export const RelayLaneOp = {
   OPEN: "open",
   /** `path_mkfifo` of `text` under `/`, through the lane's libc profile: its errno. */
   MKFIFO: "mkfifo",
+  /**
+   * Bind the endpoint slot `fd` a spawn or exec staged for the lane's process as a write end at
+   * guest fd `target`, through the process codec's endpoint import, as a starting image does.
+   */
+  IMPORT_ENDPOINT: "import-endpoint",
+  /**
+   * `count` rounds of writing `text` to `fd` and reading it back from `target`, for the endpoint
+   * relay benchmark: the errno and the elapsed milliseconds.
+   */
+  ECHO_LOOP: "echo-loop",
 } as const
 export type RelayLaneOpName = (typeof RelayLaneOp)[keyof typeof RelayLaneOp]
 
@@ -110,6 +120,8 @@ export interface RelayLaneRequest {
   readonly pipe?: { readonly read: PipeEndpointHandle; readonly write: PipeEndpointHandle }
   /** An `OPEN_PTY`'s process. */
   readonly pid?: number
+  /** The guest fd an `IMPORT_ENDPOINT` binds the slot at. */
+  readonly target?: number
 }
 
 /** What a `PIPE` installed: the descriptors of its two ends. */
@@ -169,6 +181,8 @@ export interface PollResult {
 export interface ProcessAttempt {
   readonly errno: number
   readonly posted: number
+  /** The kinds of the descriptor tokens a planned spawn or exec carries, in reference order. */
+  readonly resources?: readonly unknown[]
 }
 
 /** The Preview 1 calls both relay test lanes make. */

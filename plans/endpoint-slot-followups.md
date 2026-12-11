@@ -62,12 +62,21 @@ The thread launch waits for this item. A thread on its own lane adopts the main 
 until the rest lands, every exact spawn or exec from a non-main thread that carries a sibling's
 pipe, terminal or host stream fails `ENOTSUP`. What remains:
 
-- Exec and spawn: a lane exports every slot of its process, and the descriptor codec has no token
-  for a stream the lane does not own, so an exec or spawn that carries an unmappable endpoint or a
-  relayed pipe end fails `ENOTSUP` until the relay exports it by slot. An exec successor's and a
-  fork child's cloned pipe slots hold no ring either: the successor and the child install no
-  endpoint, so the kernel cannot relay those ends to their other lanes. Exporting by slot gives the
-  child or successor the ring it installs.
+- Exec and spawn carry a relayed pipe end by its kernel slot (`ResourceKind.ENDPOINT`). The kernel
+  clones the slot only when the parent's table holds the end's ring, and gives the child's or
+  successor's table a ring reference of its own through the page map
+  (`ProcessFdTable.inheritHolds`, `PipeRingRelay.reserve`); the relay keys each mapping by that
+  reference's hold id, so the parent's close never unmaps the child's end. The child's lane adopts
+  the slot through the relay (`DescriptorTable.adoptEndpoint`). A rolled-back exec successor
+  releases its references. What still fails `ENOTSUP` is every unmappable endpoint: a relayed FIFO
+  end (`plans/fifo-ends-across-processes.md`), a relayed terminal, a synthetic file another lane
+  opened and a host stream. A Phase 1 fork child takes no ring reference: fork is refused while
+  the process runs another lane, so it never carries a relayed end.
+- A child's relayed end pays an `ENDPOINT_IO` round trip per read or write. On Bun, a 1-byte or
+  64-byte write followed by a read takes 24 to 25 µs relayed against 2.2 to 2.9 µs on a ring the
+  lane maps itself (`tests/endpoint-relay-benchmark.ts`, 7 runs of 5000 rounds). That bounds a
+  pipeline spawned from a non-main thread by the number of calls, not the bytes. A child that maps
+  the ring itself, through the page, would remove it; measure the browsers first.
 - Streams an embedder passes as a Worker's stdio (`WorkerExecutor.stdio`) and the `Wasi` callback
   terminal stay `ENOTSUP` for good; the default launcher uses neither.
 - Every process Worker's bootstrap installs the pipe-end relay (`fs.relayedEndpoints()`) before
@@ -103,7 +112,7 @@ pipe, terminal or host stream fails `ENOTSUP`. What remains:
 
 Done when a lane in one Worker can read and write a pipe end, terminal or host stream whose stream
 another Worker holds, and exec or spawn from that lane carries it, with a test that drives I/O both
-ways.
+ways. Pipe ends meet this (`tests/endpoint-relay-waits.test.ts`, `tests/endpoint-export.test.ts`).
 
 ## 4. An interruptible attach wait
 

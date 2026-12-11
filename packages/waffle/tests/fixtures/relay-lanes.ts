@@ -184,6 +184,11 @@ export interface RelayLanes {
   readonly directories: MappedDirectories
   /** Each root's pipe registry, which holds the root's kernel FIFO holder row. */
   readonly registries: ReadonlyMap<number, PipePublicationRegistry>
+  /**
+   * Start another lane on `connection` in a Worker of its own, such as a spawned child's or an
+   * exec successor's, with the relay installed. It stops with the lanes.
+   */
+  startLane(connection: VfsConnection): Promise<RemoteLane>
   /** Lane B's root retires, as its last process exited (`foreignRoot`). */
   retireB(): void
 }
@@ -303,6 +308,7 @@ export async function withRelayLanes(
   const releasedTerminals: [number, number][] = []
   let a: KernelLane | undefined
   let worker: Worker | undefined
+  const workers: Worker[] = []
   const createdFifos: number[] = []
   // The page's pipe broker and the root's registry, which make the kernel's FIFO pipes.
   const fifoBroker = new WorkerPipeBroker()
@@ -483,12 +489,20 @@ export async function withRelayLanes(
       },
       directories,
       registries,
+      startLane: (connection) => {
+        const lane = new Worker(new URL("./relay-lane-worker.ts", import.meta.url).href, {
+          type: "module",
+        })
+        workers.push(lane)
+        return startRemoteLane(lane, connection, wake, control, terminal.open().connection, {})
+      },
       retireB: () => {
         retired.add(B_ROOT)
         ledger.rootRetired(B_ROOT)
       },
     })
   } finally {
+    for (const lane of workers) lane.terminate()
     worker?.terminate()
     a?.dispose()
     fifoBroker.dispose()

@@ -11,7 +11,11 @@ import {
   type TerminalOutputConnection,
 } from "../../browser/terminal-output.js"
 import { hostOutputWriter } from "../../browser/worker/stdio.js"
-import { createFilesystemDescriptorCodec } from "../../proc/filesystem-codec.js"
+import {
+  createFilesystemDescriptorCodec,
+  installWorkerBindings,
+} from "../../proc/filesystem-codec.js"
+import { ResourceKind } from "../../proc/owner/resource-kind.js"
 import { attachPipeEndpoint } from "../../proc/pipes.js"
 import type { OwnerTtyTransport } from "../../proc/tty/endpoint.js"
 import { installRelayedTerminals } from "../../proc/tty/relayed.js"
@@ -203,15 +207,62 @@ function attempt(target: KernelLane, exec: boolean): ProcessAttempt {
     fds: [],
     exactDescriptors: true,
   }
+  let resources: readonly unknown[]
   try {
     const client = processClient(target, posted)
-    if (exec) client.exec(PID, request)
-    else client.ownerRequest(PID, { ...request, job: -1 })
+    if (exec) {
+      client.exec(PID, request)
+      resources = (posted[0] as { transport: { resources: readonly unknown[] } }).transport
+        .resources
+    } else {
+      resources = client.ownerRequest(PID, { ...request, job: -1 }).request.resources
+    }
   } catch (error) {
     if (!(error instanceof ProcessError)) throw error
     return { errno: error.errno, posted: posted.length }
   }
-  return { errno: 0, posted: posted.length }
+  return {
+    errno: 0,
+    posted: posted.length,
+    resources: resources.map((token) => (token as { kind?: unknown } | null)?.kind),
+  }
+}
+
+/** `count` rounds of writing `value` to `writeFd` and reading it back from `readFd`. */
+function echoLoop(
+  target: KernelLane,
+  writeFd: number,
+  readFd: number,
+  value: string,
+  count: number,
+): { readonly errno: number; readonly ms: number } {
+  const start = performance.now()
+  for (let round = 0; round < count; round++) {
+    const wrote = write(target, writeFd, value)
+    if (wrote.errno !== 0) return { errno: wrote.errno, ms: 0 }
+    const got = read(target, readFd, value.length)
+    if (got.errno !== 0) return { errno: got.errno, ms: 0 }
+  }
+  return { errno: 0, ms: performance.now() - start }
+}
+
+/** Bind the endpoint slot `slot` at guest fd `fd` through the codec's endpoint import. */
+function importEndpoint(target: KernelLane, slot: number, fd: number): { readonly errno: number } {
+  const transport = createWorkerProcessTransport({ pid: PID, job: 1, cwd: "/" })
+  const bindings = [{ fd, reference: 0, rightsBase: PIPE_WRITE_RIGHTS, rightsInheriting: 0n }]
+  try {
+    installWorkerBindings(
+      { ...transport, bindings, resources: [{ kind: ResourceKind.ENDPOINT, kernelFd: slot }] },
+      target.wasi.descriptors,
+      createFilesystemDescriptorCodec(target.fs, {
+        importEndpoint: (kernelFd) => target.wasi.descriptors.adoptEndpoint(kernelFd),
+      }),
+    )
+  } catch (error) {
+    if (!(error instanceof ProcessError)) throw error
+    return { errno: error.errno }
+  }
+  return { errno: 0 }
 }
 
 /** Install both ends of `request`'s pipe in `target`'s own table. */
@@ -288,6 +339,16 @@ function run(target: KernelLane, request: RelayLaneRequest): unknown {
       return openLane(target, request.text ?? "", request)
     case RelayLaneOp.MKFIFO:
       return { errno: mkfifoLane(target, request.text ?? "") }
+    case RelayLaneOp.IMPORT_ENDPOINT:
+      return importEndpoint(target, request.fd, request.target ?? 0)
+    case RelayLaneOp.ECHO_LOOP:
+      return echoLoop(
+        target,
+        request.fd,
+        request.target ?? 0,
+        request.text ?? "",
+        request.count ?? 0,
+      )
   }
 }
 

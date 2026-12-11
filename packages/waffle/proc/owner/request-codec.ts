@@ -338,6 +338,7 @@ const RESOURCE_PLAIN = 5
 const RESOURCE_PLAIN_ATTACHED = 6
 const RESOURCE_SOCKET = 7
 const RESOURCE_UNTRANSFERABLE = 8
+const RESOURCE_ENDPOINT = 9
 
 const VALUE_UNDEFINED = 0
 const VALUE_NULL = 1
@@ -461,8 +462,8 @@ function writeResource(writer: Writer, resource: WireResource): void {
     writeIndex(writer, resource.kernelFd)
     return writeOptionalIncarnation(writer, resource.slotIncarnation)
   }
-  if (resource.kind === NodeKinds.SOCKET) {
-    writer.u8(RESOURCE_SOCKET)
+  if (resource.kind === NodeKinds.SOCKET || resource.kind === ResourceKind.ENDPOINT) {
+    writer.u8(resource.kind === NodeKinds.SOCKET ? RESOURCE_SOCKET : RESOURCE_ENDPOINT)
     writeIndex(writer, resource.kernelFd)
     return writeOptionalIncarnation(writer, resource.slotIncarnation)
   }
@@ -518,11 +519,11 @@ function readResource(reader: Reader): WireResource {
       ...(slotIncarnation !== 0 ? { slotIncarnation } : {}),
     }
   }
-  if (kind === RESOURCE_SOCKET) {
+  if (kind === RESOURCE_SOCKET || kind === RESOURCE_ENDPOINT) {
     const kernelFd = readIndex(reader)
     const slotIncarnation = reader.u32()
     return {
-      kind: NodeKinds.SOCKET,
+      kind: kind === RESOURCE_SOCKET ? NodeKinds.SOCKET : ResourceKind.ENDPOINT,
       kernelFd,
       ...(slotIncarnation !== 0 ? { slotIncarnation } : {}),
     }

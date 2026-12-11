@@ -1,29 +1,22 @@
 # FIFO ends across processes
 
-Status: Approved. Next after FIFO open lands. Depends on export by slot (below).
+Status: Approved. Next after FIFO open lands. Builds on export by slot (below).
 
 FIFO open serves every FIFO end through the fs kernel, but only the process that opened an end can
-use it. Exec and spawn refuse a FIFO end with `ENOTSUP`, as they refuse every relayed end, so in a
+use it. Exec and spawn refuse a FIFO end with `ENOTSUP`, as they refuse every unmappable end, so in a
 shell `cat < fifo` and `exec 3<fifo; child` open the FIFO and then fail the exec. Before FIFO open
 the same commands failed earlier, at the open, also with `ENOTSUP`, so nothing regressed. This plan
 moves FIFO ends across exec, spawn and fork.
 
 ## Dependency: export by slot
 
-The export-by-slot slice that follows this PR gives every kernel-backed endpoint one way across
-exec and spawn. Exec and spawn export such an end by its `(fd, incarnation)`, and kernel staging
-gives the child or the exec successor its own ring reference through the page map. That slice also:
-
-- makes the kernel's descriptor-table clone refuse a pipe slot, so a child never inherits one by
-  copying the parent's table;
-- gives a cloned table no endpoint holds of its own: the child takes its references through
-  staging;
-- keys the endpoint relay by a description id the parent and the child share, not by the process
-  that installed the end;
-- makes an exec that rolls back forget the holds staging took for the successor.
-
-Its first user is the relayed plain-pipe end. FIFO ends use the same mechanism and add no export
-path of their own. This plan starts once that slice is on `main`.
+Export by slot is on `main` for the relayed plain-pipe end. Exec and spawn export a kernel-backed
+endpoint by its `(fd, incarnation)` as a `ResourceKind.ENDPOINT` token, marked by
+`markSlotRelayedEndpoint` (`core/descriptor-adopt.ts`). The kernel clones such a slot only when the
+parent's table holds its ring, gives the clone's table a ring reference of its own through the page
+map (`ProcessFdTable.inheritHolds`), keys each relay mapping by that reference's hold id, and
+retires the references a rolled-back exec successor took. A FIFO end stays unmappable
+(`markUnmappableEndpoint` in `core/relay/pipe.ts`) until this plan moves it to the same marker.
 
 ## 1. A FIFO end crosses on the adopted slot path
 

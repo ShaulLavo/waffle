@@ -103,7 +103,7 @@ export function localProcessFilesystem(kernel: LocalKernel, ports: MessagePort[]
       const identity = createProcessVfsIdentity(source)
       const table = kernel.processTable
       const kernelFds = keptFds.length
-        ? table.spawnProcess(
+        ? await table.spawnProcess(
             source.contextKey,
             identity.contextKey,
             keptFds,
