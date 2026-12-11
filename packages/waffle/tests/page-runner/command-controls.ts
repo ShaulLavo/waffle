@@ -186,31 +186,31 @@ function notificationFailure(mode: NotificationControl) {
   if (mode === "mixed")
     return {
       path: "fixtures/notification-mixed-worker.ts",
-      old: 'check(set.covered, "common pipe must be covered");',
-      replacement: 'check(false, "common pipe must be covered");',
+      old: 'check(set.covered, "common pipe must be covered")',
+      replacement: 'check(false, "common pipe must be covered")',
       message: "common pipe must be covered",
     }
   const cleanupCondition = cleanupConditions[mode]
   if (cleanupCondition !== undefined)
     return {
       path: "notification-lifetime-cases.ts",
-      old: 'check(hostCleanups === 1, "host cleanup did not run exactly once after physical stop");',
-      replacement: `check(hostCleanups === (${cleanupCondition} ? 2 : 1), "host cleanup did not run exactly once after physical stop");`,
+      old: 'check(hostCleanups === 1, "host cleanup did not run exactly once after physical stop")',
+      replacement: `check(hostCleanups === (${cleanupCondition} ? 2 : 1), "host cleanup did not run exactly once after physical stop")`,
       message: "host cleanup did not run exactly once after physical stop",
     }
   const startupMode = startupModes[mode]
   if (startupMode !== undefined)
     return {
       path: "notification-lifetime-cases.ts",
-      old: 'check(Atomics.load(marker, 0) === 0, "cancelled/rejected startup entered guest");',
-      replacement: `check(Atomics.load(marker, 0) === (mode === "${startupMode}" ? 1 : 0), "cancelled/rejected startup entered guest");`,
+      old: 'check(Atomics.load(marker, 0) === 0, "cancelled/rejected startup entered guest")',
+      replacement: `check(Atomics.load(marker, 0) === (mode === "${startupMode}" ? 1 : 0), "cancelled/rejected startup entered guest")`,
       message: "cancelled/rejected startup entered guest",
     }
   if (mode === "releaseFailure" || mode === "sendFailure")
     return {
       path: "notification-lifetime-cases.ts",
-      old: 'check(network.releases === 1, "scope release was repeated");',
-      replacement: `check(network.releases === (${mode === "sendFailure" ? "detachPort" : "!detachPort"} ? 2 : 1), "scope release was repeated");`,
+      old: 'check(network.releases === 1, "scope release was repeated")',
+      replacement: `check(network.releases === (${mode === "sendFailure" ? "detachPort" : "!detachPort"} ? 2 : 1), "scope release was repeated")`,
       message: "scope release was repeated",
     }
   return null
