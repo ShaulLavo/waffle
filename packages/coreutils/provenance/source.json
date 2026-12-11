@@ -38,6 +38,7 @@
     "file-operations.source.json",
     "ls-upstream.json",
     "../vendor/uutils-env/provenance.json",
+    "../vendor/uutils-ls/provenance.json",
     "../crates/wc/vendor/bytecount"
   ],
   "historicalPathPolicy": "Receipt paths and hashes remain historical source identities; do not rewrite frozen observations or upstream revisions."

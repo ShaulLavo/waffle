@@ -20,8 +20,8 @@ const ANSI_RESET: &str = "\x1b[0m";
 const ANSI_CLEAR_EOL: &str = "\x1b[K";
 const EMPTY_STYLE: &str = "\x1b[m";
 
-#[cfg(unix)]
-mod mode {
+#[cfg(any(unix, target_os = "wasi"))]
+pub(crate) mod mode {
     // Unix file mode bits
     pub const SETUID: u32 = 0o4000;
     pub const SETGID: u32 = 0o2000;
@@ -246,6 +246,12 @@ impl<'a> StyleManager<'a> {
         name: OsString,
         wrap: bool,
     ) -> OsString {
+        #[cfg(target_os = "wasi")]
+        if let Some(style) = self.wasi_mode_style(md_option.map(Metadata::file_type), || {
+            crate::wasi_mode::mode(path)
+        }) {
+            return self.apply_style(style, Some(path), name, wrap);
+        }
         let style = self
             .colors
             .style_for_path_with_metadata(&path.p_buf, md_option);
@@ -258,6 +264,12 @@ impl<'a> StyleManager<'a> {
         name: OsString,
         wrap: bool,
     ) -> OsString {
+        #[cfg(target_os = "wasi")]
+        if let Some(style) =
+            self.wasi_mode_style(path.file_type().copied(), || crate::wasi_mode::mode(path))
+        {
+            return self.apply_style(style, Some(path), name, wrap);
+        }
         let style = self.colors.style_for(path);
         self.apply_style(style, Some(path), name, wrap)
     }
@@ -345,6 +357,12 @@ impl<'a> StyleManager<'a> {
 
         match fs::metadata(&target) {
             Ok(metadata) => {
+                #[cfg(target_os = "wasi")]
+                if let Some(style) = self.wasi_mode_style(Some(metadata.file_type()), || {
+                    crate::wasi_mode::stat_mode(&target, true)
+                }) {
+                    return Some(self.apply_style(style, None, name, wrap));
+                }
                 let style = self
                     .colors
                     .style_for_path_with_metadata(&target, Some(&metadata));
@@ -445,7 +463,16 @@ impl<'a> StyleManager<'a> {
         }
     }
 
-    #[cfg(not(unix))]
+    #[cfg(target_os = "wasi")]
+    fn indicator_for_file(&self, path: &PathData) -> Option<Indicator> {
+        self.wasi_mode_indicator(path, self.needs_file_metadata())
+            .or_else(|| {
+                self.has_indicator_style(Indicator::RegularFile)
+                    .then_some(Indicator::RegularFile)
+            })
+    }
+
+    #[cfg(all(not(unix), not(target_os = "wasi")))]
     fn indicator_for_file(&self, _path: &PathData) -> Option<Indicator> {
         if self.has_indicator_style(Indicator::RegularFile) {
             Some(Indicator::RegularFile)
@@ -482,7 +509,16 @@ impl<'a> StyleManager<'a> {
         }
     }
 
-    #[cfg(not(unix))]
+    #[cfg(target_os = "wasi")]
+    fn indicator_for_directory(&self, path: &PathData) -> Option<Indicator> {
+        self.wasi_mode_indicator(path, self.needs_dir_metadata())
+            .or_else(|| {
+                self.has_indicator_style(Indicator::Directory)
+                    .then_some(Indicator::Directory)
+            })
+    }
+
+    #[cfg(all(not(unix), not(target_os = "wasi")))]
     fn indicator_for_directory(&self, _path: &PathData) -> Option<Indicator> {
         if self.has_indicator_style(Indicator::Directory) {
             Some(Indicator::Directory)
@@ -515,18 +551,45 @@ impl<'a> StyleManager<'a> {
 
     #[cfg(target_os = "wasi")]
     fn indicator_for_wasi_special_file(&self, path: &PathData) -> Option<Indicator> {
-        use uucore::fs::mode::{S_IFBLK, S_IFCHR, S_IFIFO, S_IFSOCK};
-        let indicator = match crate::wasi_mode::special_type(path)? {
-            S_IFIFO => Indicator::FIFO,
-            S_IFSOCK => Indicator::Socket,
-            S_IFBLK => Indicator::BlockDevice,
-            S_IFCHR => Indicator::CharacterDevice,
-            _ => return None,
-        };
-        self.has_indicator_style(indicator).then_some(indicator)
+        self.wasi_mode_indicator(path, true)
     }
 
-    #[cfg(unix)]
+    /// The indicator for the entry's mode when `needed`, which lscolors cannot see on WASI.
+    #[cfg(target_os = "wasi")]
+    fn wasi_mode_indicator(&self, path: &PathData, needed: bool) -> Option<Indicator> {
+        if !needed {
+            return None;
+        }
+        let styled = |indicator| self.has_indicator_style(indicator);
+        crate::wasi_mode::indicator(crate::wasi_mode::mode(path)?, styled).filter(|&i| styled(i))
+    }
+
+    /// The style GNU ls gives a FIFO, a socket, a device or a mode-styled file or directory of
+    /// `file_type`. lscolors classifies these by mode, which it has only on unix. `None` leaves
+    /// the entry to lscolors; `mode` runs only when the type can need it.
+    #[cfg(target_os = "wasi")]
+    fn wasi_mode_style(
+        &self,
+        file_type: Option<fs::FileType>,
+        mode: impl FnOnce() -> Option<u32>,
+    ) -> Option<Option<&'a Style>> {
+        let file_type = file_type?;
+        let needed = if file_type.is_file() {
+            self.needs_file_metadata()
+        } else if file_type.is_dir() {
+            self.needs_dir_metadata()
+        } else {
+            !file_type.is_symlink()
+        };
+        if !needed {
+            return None;
+        }
+        let indicator =
+            crate::wasi_mode::indicator(mode()?, |indicator| self.has_indicator_style(indicator))?;
+        Some(self.colors.style_for_indicator(indicator))
+    }
+
+    #[cfg(any(unix, target_os = "wasi"))]
     fn needs_file_metadata(&self) -> bool {
         self.has_indicator_style(Indicator::Setuid)
             || self.has_indicator_style(Indicator::Setgid)
@@ -534,7 +597,7 @@ impl<'a> StyleManager<'a> {
             || self.has_indicator_style(Indicator::MultipleHardLinks)
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, target_os = "wasi"))]
     fn needs_dir_metadata(&self) -> bool {
         self.has_indicator_style(Indicator::StickyAndOtherWritable)
             || self.has_indicator_style(Indicator::OtherWritable)

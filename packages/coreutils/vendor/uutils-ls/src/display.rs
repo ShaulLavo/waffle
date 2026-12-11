@@ -1220,15 +1220,7 @@ fn classify_file(path: &PathData) -> Option<char> {
         }
         #[cfg(target_os = "wasi")]
         {
-            use uucore::fs::mode::{S_IFIFO, S_IFSOCK};
-            if file_type.is_file() {
-                return None;
-            }
-            match crate::wasi_mode::special_type(path) {
-                Some(S_IFSOCK) => Some('='),
-                Some(S_IFIFO) => Some('|'),
-                _ => None,
-            }
+            crate::wasi_mode::mode(path).and_then(crate::wasi_mode::classify)
         }
         #[cfg(all(not(unix), not(target_os = "wasi")))]
         None

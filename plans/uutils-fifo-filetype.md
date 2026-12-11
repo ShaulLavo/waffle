@@ -44,15 +44,17 @@ with the `S_IFIFO`, `S_IFSOCK`, `S_IFCHR` and `S_IFBLK` constants of the `libc` 
 `uucore::fs::mode` (ls), which match wasi-libc's. uucore already uses `rustix::fs::Stat` for
 `FileInformation` on wasi.
 
-Programs stat again only when std's `FileType` is not a file, directory or symlink, so ordinary
-listings cost no extra call. The one exception is `ls -l`, which needs every entry's mode for its
-permission string and stats each listed entry once.
+find stats again only when std's `FileType` is not a file, directory or symlink, so ordinary
+searches cost no extra call. ls caches each entry's mode and stats it at most once, only when `-l`,
+`-F` or a color needs it. With colors on, GNU's built-in executable and sticky-directory colors
+need the mode of every file and directory, which Unix ls already reads from its one `lstat`.
 
 1. **uu_ls** (`src/uu/ls/src/display.rs`, `colors.rs`, a new `wasi_mode.rs`): on wasi, the long
    format builds its string from `st_mode` through uucore's public `display_permissions_unix`, so
    `ls -l` prints `p`, `s`, `c` and `b` and the real permission bits; `classify_file` and the color
-   indicators stat an entry that is not a file or directory, so `ls -F` adds `|` and `=` and
-   `LS_COLORS` FIFO and socket colors apply. Done in the ls patch.
+   indicators read the entry's cached mode, so `ls -F` adds `|`, `=` and `*`, and FIFO, socket,
+   executable and sticky-directory colors apply with or without `LS_COLORS`, including through
+   `ln=target`. Done in the ls patch.
 2. **uucore**: no change is needed for our build, because `display_permissions_unix` and the
    `uucore::fs::mode` constants are public on every target. The upstream report still proposes a
    wasi `display_permissions` in uucore, which would let `uu_ls` keep its single call.

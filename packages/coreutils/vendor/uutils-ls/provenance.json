@@ -19,13 +19,13 @@
     "LICENSE": "29953405eaa3dcc41c37d1621d55b6a47eee93e05613e439e73295029740b10c",
     "locales/en-US.ftl": "a426d133b0fb26e04a97be2413b552a8f639afde5cb30e4ce56eda9ca995e832",
     "locales/fr-FR.ftl": "0c62667c0f92d805ce9fd48b834e70678de4a9506617f0edc4c8cb1b02333e03",
-    "src/colors.rs": "40f7a0f693e5d6d152e7efe9e8566657a938f3ea392a379918090e61d3b48e97",
+    "src/colors.rs": "93fac171fd030ce68ffb8b534541648b42c02ce8876973e41fcacfd0f636ca9f",
     "src/config.rs": "77d5a0905623aa067fa35496b951b148093cccb173ff3c9dc8b701486fe8a54c",
     "src/dired.rs": "72936eb4c533cd1b9a7683c9b1c87e71c0619fc676dd00aba8e11a69fad07cf5",
-    "src/display.rs": "d85dd48d92ef63474c9141502e5cd570b1d7f6cbbca542cdfd83e8837977ce7d",
-    "src/ls.rs": "b69a01f32f5799c6bb3ff2c98d4d5d74e18a4584aabf3480170fc26ddc68812b",
+    "src/display.rs": "d76f61a9d9fa97848b908720a7b625a03f94b93305afe9c2df7156abcd8993c5",
+    "src/ls.rs": "017090809a4772d67ac3412823972316e101a45425eadfc8d20eacea45fbac9e",
     "src/output.rs": "7790da4edbc620b54ab68eeb629ada8359b41079dee90830c973ac2e9f841bdd",
-    "src/wasi_mode.rs": "b6a8621237834ecccb58b813ab07513eb7cebb3d87804b3a22ce16ddd5ba38ae",
-    "wasi.patch": "643a34f8676c32f1920344beba213f392e39e754bc0ea2caa9829360fce7dad1"
+    "src/wasi_mode.rs": "7acfd4bdfc5dfb66176b0d4008d32d0913e705ca068b0f1cda83683420f5fed1",
+    "wasi.patch": "480b3285e40cc9a80e7e5b43717be0b5613e3ce70886f449d1784b86eb02a5dd"
   }
 }

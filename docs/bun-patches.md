@@ -70,7 +70,7 @@ Licensing model: the Waffle runtime is MIT. Program packages carry their own lic
 | `packages/coreutils/crates/checksums/`                                                                                                                   | Original adapter      | Calls uutils/coreutils checksum packages, `checksum_common` and `uucore` at `07763857f6b9a547742a994b58aef0ccd036198b` through an owned, receipt-sealed dependency patch for selected WASI I/O and escaped checksum records. Isolated workspace, pinned lockfile, and shared `waffle-command-cwd.o` startup; no hashing algorithm copied. See [Checksum entries](#checksum-entries).                                                                                                                                                                                              |
 | `packages/coreutils/crates/utilities/`                                                                                                                   | Adaptation            | Builds `cat`, `head`, `mkdir`, `seq`, and `tail` from uutils/coreutils 0.13.0 at `07763857f6b9a547742a994b58aef0ccd036198b`, MIT. `patches/wasi-utilities.patch` adapts `uu_cat`, `uu_head`, `uu_mkdir`, and `uu_tail` for WASI descriptors, seekable stdin, and pre-checked directory modes while keeping `uu_seq` and `uucore` unchanged. Thin entries, `stdio.rs`, build scripts, and tests are original Waffle adapters using shared `waffle-command-cwd.o`. See [Upstream coreutils utilities](#upstream-coreutils-utilities).                                               |
 | `packages/coreutils/vendor/uutils-env/{Cargo.toml,wasi.patch,src/env.rs,src/wasi_support.rs}`                                                            | Adaptation            | uutils/coreutils 0.13.0 `src/uu/env` at `07763857f6b9a547742a994b58aef0ccd036198b`, MIT. Keeps upstream parser, `-S` splitting, environment edits, and `-C` chdir; `wasi.patch` rejects unsupported signal options with status `125`, enables `-a`/`--argv0`, and delegates child execution to `src/wasi_support.rs` (`waffle_process_consumer`) using `std::env::current_dir()` initialized by shared `waffle-command-cwd.o`. See [Upstream uutils env](#upstream-uutils-env).                                                                                                   |
-| `packages/coreutils/vendor/uutils-ls/{Cargo.toml,wasi.patch,src/colors.rs,src/display.rs,src/ls.rs,src/wasi_mode.rs}` | Adaptation            | uutils/coreutils 0.13.0 `src/uu/ls` at `07763857f6b9a547742a994b58aef0ccd036198b`, MIT. On WASI, `ls -l` builds its type and permission string from libc `st_mode`, and `ls -F` and the color indicators name FIFOs and sockets; `src/wasi_mode.rs` is the original stat helper. See [Upstream uutils ls](#upstream-uutils-ls). |
+| `packages/coreutils/vendor/uutils-ls/{Cargo.toml,wasi.patch,src/colors.rs,src/display.rs,src/ls.rs,src/wasi_mode.rs}` | Adaptation            | uutils/coreutils 0.13.0 `src/uu/ls` at `07763857f6b9a547742a994b58aef0ccd036198b`, MIT. On WASI, `ls -l` builds its type and permission string from libc `st_mode`, and `ls -F` and colors mark FIFOs, sockets, executables and sticky or other-writable directories from it; `src/wasi_mode.rs` is the original stat helper. See [Upstream uutils ls](#upstream-uutils-ls). |
 | `packages/coreutils/clear/{compat/termios.h,patches/clear-wasi.patch,LICENSE.ncurses}`                                                                   | Adaptation            | ncurses 6.6 (`20251230`, `X11-distribute-modifications-variant`), archive SHA-256 `355b4cbbed880b0381a04c46617b7656e362585d52e9cf84a67e2009b749ff11`. Compiles unmodified `libtinfo` and `progs/tty_settings.c` with a WASI non-tty `<termios.h>` shim, adds the `xterm-ghostty` alias in `misc/terminfo.src`, flushes stdout in `progs/clear.c` before evaluating `clear_cmd` return status, and links Waffle's shared `waffle-command-cwd.o` startup object. See [Upstream ncurses clear](#upstream-ncurses-clear).                                                                                   |
 | `packages/jq/scripts/`                                                                                                                                   | Original adapter      | Upstream jqlang/jq 1.8.2 (`34f7186b86743a083a589741b6cea95293524108`) with bundled Oniguruma 6.9.10; zero upstream C patches. Links Waffle's shared `waffle-command-cwd.o` startup, deterministic `src/config_opts.inc`, bounded 512 depth macros, `-D_WASI_EMULATED_SIGNAL`, packaging, notices, native jq oracle, upstream `--run-tests` and runtime tests. See [jq WASI packaging](#jq-wasi-packaging).                                                                                                                                                                        |
 | `tools/program-build-tools.ts`                                                                                                                           | Original adapter      | WASI build/verifier helper extracted from bash-web `9ef027d7` scripts `wasi-build.ts` and `verify-wasi-guests.ts`. Waffle adds verified optimization and bounded final-program name stripping with original optimizer/derivation adapters; no external Wasm parser is copied.                                                                                                                                                                                                                                                                                                     |
@@ -613,24 +613,29 @@ Preview 1 has no FIFO filetype and Rust's stable `std` names only files, directo
 links on WASI, so upstream's non-Unix branches print `-` and placeholder permission bits for every
 entry and never classify a FIFO or socket. Local changes are recorded in
 `packages/coreutils/vendor/uutils-ls/wasi.patch` (SHA-256
-`643a34f8676c32f1920344beba213f392e39e754bc0ea2caa9829360fce7dad1`):
+`480b3285e40cc9a80e7e5b43717be0b5613e3ce70886f449d1784b86eb02a5dd`):
 
 - `src/display.rs`: on WASI, the long format takes its type and permission string from
-  `wasi_mode::permissions`, and `classify_file` adds `|` to a FIFO and `=` to a socket.
-- `src/colors.rs`: on WASI, the indicator for an entry that is not a file or directory comes from
-  `wasi_mode::special_type`, so `LS_COLORS` FIFO, socket and device colors apply.
-- `src/ls.rs`: declares the WASI-only `wasi_mode` module.
+  `wasi_mode::permissions`, and `classify_file` adds `|` to a FIFO, `=` to a socket and `*` to an
+  executable regular file.
+- `src/colors.rs`: on WASI, the FIFO, socket, device, setuid, setgid, executable, sticky and
+  other-writable indicators come from `wasi_mode::indicator`, both for `LS_COLORS` codes and for the
+  lscolors styles, so GNU's built-in colors apply without `LS_COLORS` and `ln=target` colors a link
+  by its target's mode. lscolors classifies these by mode only on Unix. The `mode` bit constants
+  are shared with the WASI helper.
+- `src/ls.rs`: declares the WASI-only `wasi_mode` module and gives `PathData` a WASI-only cache for
+  the entry's `st_mode`.
 - `Cargo.toml` (SHA-256 `8562fb4be890a8dbb68bc166a5666b3e249b9d52ffed05582b914efb8e3fc4d9`): resolves workspace dependencies to
   explicit versions, `uucore` from the pinned Git source, adds `rustix` with `fs` for
   `target_os = "wasi"`, and drops upstream's SELinux and SMACK features, whose gated code stays inert.
 
 The original Waffle helper is `packages/coreutils/vendor/uutils-ls/src/wasi_mode.rs` (SHA-256
-`b6a8621237834ecccb58b813ab07513eb7cebb3d87804b3a22ce16ddd5ba38ae`). It calls libc's `stat` or `lstat` through
+`7acfd4bdfc5dfb66176b0d4008d32d0913e705ca068b0f1cda83683420f5fed1`). It calls libc's `stat` or `lstat` through
 rustix, following a final link only when ls dereferences the entry, and classifies `st_mode` with
 uucore's portable `uucore::fs::mode` constants, because rustix has no FIFO or socket `FileType` on
 WASI. The long format formats the mode with upstream `uucore::fs::display_permissions_unix`, and
-falls back to upstream `display_permissions` when the entry cannot be stat'd. Classification and
-colors stat only entries that `std` reports as neither a file nor a directory.
+falls back to upstream `display_permissions` when the entry cannot be stat'd. Each entry is stat'd
+at most once, and only when the long format, `-F` or a color needs its mode.
 
 ## Pipe slot lifetimes
 

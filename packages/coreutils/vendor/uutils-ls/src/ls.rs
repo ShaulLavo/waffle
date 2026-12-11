@@ -813,6 +813,9 @@ pub struct PathData<'a> {
     // https://www.gnu.org/software/libc/manual/html_node/Directory-Entries.html
     de: RefCell<Option<DirEntry>>,
     security_context: OnceCell<Box<str>>,
+    // st_mode from libc's stat, which std on WASI does not expose
+    #[cfg(target_os = "wasi")]
+    wasi_mode: OnceCell<Option<u32>>,
     // Name of the file - will be empty for . or ..
     display_name: PathDataDisplayName<'a>,
     // PathBuf that all above data corresponds to
@@ -897,6 +900,8 @@ impl<'a> PathData<'a> {
             ft,
             de,
             security_context,
+            #[cfg(target_os = "wasi")]
+            wasi_mode: OnceCell::new(),
             display_name,
             p_buf,
             must_dereference,
