@@ -1,5 +1,6 @@
 import { expect, spyOn, test } from "bun:test"
 import { DescriptorTable, type Resource, type Stream } from "../core/descriptors.js"
+import { EINVAL, EISDIR, ESPIPE } from "../core/control/errno.js"
 import { FilesystemError } from "../core/filesystem.js"
 import { Wasi } from "../core/wasi.js"
 import { TestVfs as MemFS } from "./vfs-test-fs.js"
@@ -90,14 +91,17 @@ for (const name of transfers) {
       directory.rightsBase = 0n
       expect(f.transfer(name, 3, -1n, -1, -1)).toBe(76)
       directory.rightsBase = allRights
-      expect(f.transfer(name, 3, -1n, -1, -1)).toBe(31)
-      expect(f.traces).toHaveLength(4)
+      // A positioned transfer checks for a negative offset before the descriptor's kind.
+      const positioned = name === "fd_pread" || name === "fd_pwrite"
+      expect(f.transfer(name, 3, -1n, -1, -1)).toBe(positioned ? EINVAL : EISDIR)
+      expect(f.transfer(name, 3, 0n, -1, -1)).toBe(EISDIR)
+      expect(f.traces).toHaveLength(5)
       expect(f.diagnostics).toEqual([])
     })
   })
 }
 
-test("positioned transfers require seek rights and reject streams before negative offsets", () => {
+test("positioned transfers require seek rights and check a negative offset before rejecting streams", () => {
   using((f) => {
     const descriptor = f.wasi.descriptors.get(f.fd)!
     descriptor.rightsBase = allRights & ~4n
@@ -106,7 +110,10 @@ test("positioned transfers require seek rights and reject streams before negativ
       expect(f.transfer(name, 0, -1n, -1, -1)).toBe(76)
     }
     f.wasi.descriptors.get(0)!.rightsBase = allRights
-    for (const name of ["fd_pread", "fd_pwrite"]) expect(f.transfer(name, 0, -1n, -1, -1)).toBe(70)
+    for (const name of ["fd_pread", "fd_pwrite"]) {
+      expect(f.transfer(name, 0, -1n, -1, -1)).toBe(EINVAL)
+      expect(f.transfer(name, 0, 0n, -1, -1)).toBe(ESPIPE)
+    }
     descriptor.rightsBase = allRights
     expect(f.transfer("fd_pread", f.fd, -1n, -1, -1)).toBe(28)
     expect(f.transfer("fd_pwrite", f.fd, -1n, -1, -1)).toBe(28)

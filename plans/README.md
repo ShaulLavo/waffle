@@ -40,6 +40,8 @@ Approved, scheduled after the threads launcher: [Call-scoped description holds](
 
 Approved, scheduled after the threads launcher: [Thread image Worker prewarm and kill latency](thread-worker-prewarm.md), measuring a thread create in browsers, keeping one loaded Worker ready for thread images, and profiling kill-to-exit of a threaded process.
 
+Approved (2026-12-11): [Node host follow-ups](node-host.md), mounting a host directory into a Node runtime's filesystem as a kernel storage backend.
+
 Approved, scheduled later: [Endpoint slot follow-ups](endpoint-slot-followups.md), a `DUP2` move
 flag, a cheaper lane round trip and broker-registered pipe ids.
 

@@ -109,8 +109,7 @@ with captured atomics before dropping its transfer fence. A tagged cell for the 
 staged exec generation until the broker confirms transfer or discard.
 
 The page-only supervisor, table, registry, broker and lazy facade are named in
-`trustedModules`. The Node WASI descriptor adapter is also trusted because it is an explicit
-Node embedding leaf and is not imported by the guest bootstrap. `WorkerPipeBroker` alone is
+`trustedModules`. `WorkerPipeBroker` alone is
 page-owned; the codec and endpoint adapters in the same file remain checked. The intrinsic module is a manually
 reviewed capture-time trust root; its native-conversion arguments are also checked.
 The VFS kernel Worker, its engine, lane dispatcher and storage drivers are not
