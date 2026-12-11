@@ -13,6 +13,12 @@ export const SlotKind = objectFreeze({
 
 export type SlotKindValue = (typeof SlotKind)[keyof typeof SlotKind]
 
+/**
+ * The resource kind of a kernel-backed endpoint a spawn or exec carries by its kernel slot, such
+ * as a pipe end another lane holds the ring of: as staging reports the slot and as its token names it.
+ */
+export const ENDPOINT_RESOURCE = "endpoint"
+
 /** Device kinds of `SlotKind.DEVICE` endpoint slots; the kernel refuses any other. */
 export const DeviceEndpoint = objectFreeze({
   NULL: 1,

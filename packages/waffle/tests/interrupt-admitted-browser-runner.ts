@@ -14,7 +14,11 @@ import {
   cleanupInterruptResources,
   openUnlessTornDown,
 } from "../testing/interrupt-browser-runner-control.js"
-import { defaultScratchRoot } from "../testing/browser-tmpdir.js"
+import {
+  checkBrowserTmpdir,
+  RUNNER_TMP_PREFIX,
+  scratchTemplate,
+} from "../testing/browser-tmpdir.js"
 import {
   ADMITTED_PROGRAM_PATH,
   ADMITTED_PROGRAM_TEXT,
@@ -25,7 +29,6 @@ import {
 // INTERRUPT_CACHE_REPORT, when set, receives the full JSON report with stage timings.
 const engines = { chromium, firefox, webkit }
 type Engine = keyof typeof engines
-const SCRATCH_PREFIX = "wtia-"
 const RUN_LIMIT_MS = 300_000
 const names = process.argv.length > 2 ? process.argv.slice(2) : Object.keys(engines)
 for (const name of names) if (!Object.hasOwn(engines, name)) throw Error(`Unknown browser ${name}`)
@@ -254,8 +257,9 @@ async function runEngine(name: Engine, url: string) {
 }
 
 try {
-  const root = defaultScratchRoot(SCRATCH_PREFIX)
-  scratch = await mkdtemp(join(root, SCRATCH_PREFIX))
+  // The scratch is the browser TMPDIR, made and checked like every runner's.
+  scratch = await mkdtemp(scratchTemplate(RUNNER_TMP_PREFIX))
+  await checkBrowserTmpdir(scratch, undefined, RUNNER_TMP_PREFIX)
   process.env.TMPDIR = scratch
   const build = await Bun.build({
     entrypoints: [
