@@ -11,6 +11,7 @@ import clearSource from "../provenance/clear.source.json" with { type: "json" }
 import utilitiesSource from "../provenance/utilities.source.json" with { type: "json" }
 import envSource from "../provenance/env.source.json" with { type: "json" }
 import envProvenance from "../vendor/uutils-env/provenance.json" with { type: "json" }
+import lsProvenance from "../vendor/uutils-ls/provenance.json" with { type: "json" }
 
 interface CargoPackage {
   id: string
@@ -71,20 +72,33 @@ for (const [name, pkg] of Object.entries(envSource.packages)) {
   assert.equal(resolved.version, pkg.version)
   assert.equal(dirname(resolved.manifest_path), envDirectory)
 }
-assert.equal(envProvenance.repository, envSource.repository)
-assert.equal(envProvenance.revision, envSource.revision)
-for (const [path, digest] of Object.entries(envProvenance.files)) {
-  const source = await readFile(resolve(envDirectory, path), "utf8")
-  assert.equal(
-    createHash("sha256").update(source).digest("hex"),
-    digest,
-    `Patched env source digest: ${path}`,
-  )
+/** Each vendored uutils crate is the local package Cargo resolves, at the pinned revision. */
+async function verifyVendored(
+  name: string,
+  directory: string,
+  receipt: { repository: string; revision: string; files: Record<string, string> },
+) {
+  const resolved = metadata.packages.find((entry) => entry.name === name && entry.source === null)
+  assert.ok(resolved, `Vendored ${name} is missing from Cargo metadata`)
+  assert.equal(dirname(resolved.manifest_path), directory)
+  assert.equal(receipt.repository, fileOperations.repository)
+  assert.equal(receipt.revision, fileOperations.revision)
+  for (const [path, digest] of Object.entries(receipt.files)) {
+    const source = await readFile(resolve(directory, path))
+    assert.equal(
+      createHash("sha256").update(source).digest("hex"),
+      digest,
+      `Vendored ${name} source digest: ${path}`,
+    )
+  }
 }
+await verifyVendored("uu_env", envDirectory, envProvenance)
+await verifyVendored("uu_ls", resolve(root, "vendor/uutils-ls"), lsProvenance)
 assert.equal(utilitiesSource.repository, fileOperations.repository)
 assert.equal(utilitiesSource.revision, fileOperations.revision)
 assert.equal(utilitiesSource.license.sha256, fileOperations.license.sha256)
 output += `## uutils env source\n\n${envSource.repository} at ${envSource.revision}. Local WASI changes are recorded in vendor/uutils-env/wasi.patch.\n\n`
+output += `## uutils ls source\n\n${lsProvenance.repository} at ${lsProvenance.revision}. Local WASI changes are recorded in vendor/uutils-ls/wasi.patch.\n\n`
 const clearLicense = await readFile(resolve(root, clearSource.license.localPath))
 assert.equal(
   createHash("sha256").update(clearLicense).digest("hex"),
