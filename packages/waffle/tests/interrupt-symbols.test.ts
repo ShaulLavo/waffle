@@ -255,9 +255,8 @@ test("opt-in diagnostics append a 36-byte CSPRNG nonce, record facts, and keep C
   expect(factsMiss).toBeDefined();
   expect(factsMiss!.sourceSha256).toBe(sourceSha);
   expect(factsMiss!.profile).toBe("ordinary");
-  expect(factsMiss!.originalImports).toBe(2);
-  expect(factsMiss!.originalDefinitions).toBe(3);
-  expect(factsMiss!.addedImports).toBe(1);
+  // Two imports, then three definitions moved past the one added import.
+  expect(factsMiss!.functions).toEqual([[3, 2, 3]]);
   expect(factsMiss!.nonce).toMatch(/^w_[0-9a-f]{24}$/);
   expect(Object.isFrozen(factsMiss)).toBe(true);
   expect(readSubsection0ModuleName(modMiss)).toBe(factsMiss!.nonce);
@@ -283,9 +282,7 @@ test("opt-in diagnostics append a 36-byte CSPRNG nonce, record facts, and keep C
   expect(factsHit).toBeDefined();
   expect(factsHit!.sourceSha256).toBe(sourceSha);
   expect(factsHit!.admittedSha256).toBe(storedEntry.digest);
-  expect(factsHit!.originalImports).toBe(2);
-  expect(factsHit!.originalDefinitions).toBe(3);
-  expect(factsHit!.addedImports).toBe(1);
+  expect(factsHit!.functions).toEqual([[3, 2, 3]]);
   expect(factsHit!.nonce).toMatch(/^w_[0-9a-f]{24}$/);
   expect(factsHit!.nonce).not.toBe(factsMiss!.nonce);
   expect(readSubsection0ModuleName(modHit)).toBe(factsHit!.nonce);
@@ -309,7 +306,7 @@ test("in-memory cache separates diagnostic and non-diagnostic modules and handle
   expect(admittedModuleDiagnostics(diag)).toBeDefined();
   expect(await sharedCache.compile(source, "ordinary", { symbolDiagnostics: true })).toBe(diag);
 
-  // Supervised-thread (+3 import shift, 2 trailing wait wrappers excluded from originalDefinitions).
+  // Supervised-thread (+3 import shift, 2 trailing wait wrappers left out of the function map).
   const supSource = supervisedGuestFixture();
   const store = new MemoryAdmittedStore();
   const supMod = await new InterruptModuleCache(16, store, {}, { symbolDiagnostics: true }).compile(
@@ -319,9 +316,7 @@ test("in-memory cache separates diagnostic and non-diagnostic modules and handle
   await store.stored;
   const supFacts = admittedModuleDiagnostics(supMod)!;
   expect(supFacts.profile).toBe("supervised-thread");
-  expect(supFacts.originalImports).toBe(1);
-  expect(supFacts.originalDefinitions).toBe(2);
-  expect(supFacts.addedImports).toBe(3);
+  expect(supFacts.functions).toEqual([[4, 1, 2]]);
 
   const supSidecar = await encodeSidecar(supSource, 1, ["_start", "inner_trap"]);
   const table = bindSymbolSidecar(supFacts, supSidecar.payload)!;
@@ -342,9 +337,7 @@ test("in-memory cache separates diagnostic and non-diagnostic modules and handle
   );
   expect(admittedModuleDiagnostics(supHit)).toMatchObject({
     profile: "supervised-thread",
-    originalImports: 1,
-    originalDefinitions: 2,
-    addedImports: 3,
+    functions: [[4, 1, 2]],
   });
 });
 
@@ -359,8 +352,7 @@ test("corrupted CacheStorage entry in diagnostic mode is evicted and re-admitted
   await store.stored;
   expect(store.evictions).toBe(1);
   const facts = admittedModuleDiagnostics(mod)!;
-  expect(facts.originalImports).toBe(0);
-  expect(facts.originalDefinitions).toBe(0);
+  expect(facts.functions).toEqual([]);
   expect(readSubsection0ModuleName(mod)).toBe(facts.nonce);
 });
 

@@ -835,6 +835,7 @@ name = "wafflify"
 version = "0.0.0"
 dependencies = [
  "arbitrary",
+ "serde_json",
  "wasm-encoder 0.264.0",
  "wasm-smith",
  "wasmparser 0.264.0",
@@ -847,7 +848,10 @@ name = "wafflify-cli"
 version = "0.0.0"
 dependencies = [
  "serde_json",
+ "sha2",
  "wafflify",
+ "wasmparser 0.264.0",
+ "wat",
 ]
 
 [[package]]

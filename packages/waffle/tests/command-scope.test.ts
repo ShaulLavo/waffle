@@ -35,6 +35,7 @@ import {
   spawnableFilesystem,
   type SpawnableHooks,
 } from "./owner-page-helpers.js";
+import { publishHostSpawn } from "../proc/owner/host-spawn.js";
 
 const ready = () => {};
 
@@ -166,7 +167,7 @@ async function fixture(options: FixtureOptions = {}) {
     const channel = guestChannel(ownerWorker(), source, filesystemOf(source), broker);
     const guest = client(source, { processOwner: channel, signalClaim: SignalClaim.MAIN });
     owner.hold();
-    const pid = await guest.spawnAsync(guest.pid, input);
+    const pid = await publishHostSpawn(guest, guest.pid, input);
     const payload = ownerWorker().payloads.get(pid)!;
     await owner.deliver();
     await broker.admitted(pid);

@@ -64,6 +64,8 @@ const trustedModules: Readonly<Record<string, string>> = {
   "proc/owner/pipe-directory.ts": "Process-owner Worker only: its pipe registrations by id.",
   "proc/owner/pipe-fence.ts": "Process-owner Worker only: its named-pipe registration fence.",
   "proc/owner/spawn.ts": "Process-owner Worker spawn turns; guests import only its request type.",
+  "proc/owner/host-spawn.ts":
+    "Page-side spawn producer for command roots, not imported by the guest bootstrap.",
   "proc/owner/spawn-validate.ts":
     "Process-owner Worker spawn request validation helpers; guests never import it.",
   "proc/owner/host-tty.ts":

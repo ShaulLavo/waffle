@@ -1,7 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { openInode } from "../core/fd-reopen.js";
-import { DescriptorTable } from "../core/descriptors.js";
-import { type FileStat, type FileSystem } from "../core/filesystem.js";
+import { type FileSystem } from "../core/filesystem.js";
 import { RIGHT_FD_READ, RIGHT_FD_WRITE } from "../core/rights.js";
 import { Wasi } from "../core/wasi.js";
 import { TestVfs as MemFS } from "./vfs-test-fs.js";
@@ -30,7 +28,7 @@ function makeHost(
   return host;
 }
 
-test("root path_open uses one stat and one permissions call; non-root drops duplicate stats", () => {
+test("path_open uses one stat and leaves access to the filesystem's open", () => {
   const mem = new MemFS();
   mem.writeFile("/work/sub/hello.txt", "hello");
   mem.mkdirp("/work/sub/nested");
@@ -43,7 +41,7 @@ test("root path_open uses one stat and one permissions call; non-root drops dupl
   wrapped.reset();
   const fromRoot = host.openRaw(3, "work/sub/hello.txt");
   expect(fromRoot.errno).toBe(0);
-  expect(wrapped.counts).toEqual({ stat: 1, preopen: 0, permissions: 1, resolve: 1, create: 0 });
+  expect(wrapped.counts).toEqual({ stat: 1, preopen: 0, permissions: 0, resolve: 1, create: 0 });
   expect(host.readAll(fromRoot.fd)).toBe("hello");
   expect(host.close(fromRoot.fd)).toBe(0);
 
@@ -51,19 +49,18 @@ test("root path_open uses one stat and one permissions call; non-root drops dupl
   wrapped.reset();
   const fromSub = host.openRaw(subDir.fd, "hello.txt");
   expect(fromSub.errno).toBe(0);
-  expect(wrapped.counts).toEqual({ stat: 1, preopen: 0, permissions: 1, resolve: 1, create: 0 });
+  expect(wrapped.counts).toEqual({ stat: 1, preopen: 0, permissions: 0, resolve: 1, create: 0 });
   expect(host.readAll(fromSub.fd)).toBe("hello");
   expect(host.close(fromSub.fd)).toBe(0);
 
   wrapped.reset();
   const nestedDir = host.openRaw(3, "work/sub/nested", { oflags: O_DIRECTORY });
   expect(nestedDir.errno).toBe(0);
-  expect(wrapped.counts).toEqual({ stat: 1, preopen: 0, permissions: 1, resolve: 1, create: 0 });
+  expect(wrapped.counts).toEqual({ stat: 1, preopen: 0, permissions: 0, resolve: 1, create: 0 });
   expect(host.close(nestedDir.fd)).toBe(0);
 
   wrapped.reset();
   const created = host.openRaw(3, "work/sub/created.txt", { oflags: O_CREAT | O_EXCL });
-  // The creating open skips the permission query: it gets its access whatever the new mode.
   expect(created.errno).toBe(0);
   expect(wrapped.counts).toEqual({ stat: 1, preopen: 0, permissions: 0, resolve: 1, create: 1 });
   expect(host.close(created.fd)).toBe(0);
@@ -72,7 +69,7 @@ test("root path_open uses one stat and one permissions call; non-root drops dupl
   expect(fileForReopen.errno).toBe(0);
   wrapped.reset();
   expect(host.wasi.fdReopen(fileForReopen.fd, 0, 0, RIGHT_FD_READ, 128)).toBe(0);
-  expect(wrapped.counts).toEqual({ stat: 1, preopen: 0, permissions: 1, resolve: 0, create: 0 });
+  expect(wrapped.counts).toEqual({ stat: 1, preopen: 0, permissions: 0, resolve: 0, create: 0 });
 });
 
 test("path_open preserves WASI error codes, permission denials, and high-bit fdOut bounds checks", () => {
@@ -108,7 +105,7 @@ test("path_open preserves WASI error codes, permission denials, and high-bit fdO
 
   wrapped.reset();
   expect(host.openRaw(3, "work/sub/file.txt", { oflags: O_DIRECTORY }).errno).toBe(54);
-  expect(wrapped.counts).toEqual({ stat: 1, preopen: 0, permissions: 1, resolve: 1, create: 0 });
+  expect(wrapped.counts).toEqual({ stat: 1, preopen: 0, permissions: 0, resolve: 1, create: 0 });
 
   wrapped.reset();
   // As Linux's may_open, O_TRUNC of a directory is EISDIR before its permissions are read.
@@ -127,79 +124,19 @@ test("path_open preserves WASI error codes, permission denials, and high-bit fdO
   expect(mem.setMode(fileHandle, 0o400)).toBe(0);
   wrapped.reset();
   expect(host.openRaw(3, "work/sub/file.txt", { base: RIGHT_FD_WRITE }).errno).toBe(2);
-  expect(wrapped.counts).toEqual({ stat: 1, preopen: 0, permissions: 1, resolve: 1, create: 0 });
+  expect(wrapped.counts).toEqual({ stat: 1, preopen: 0, permissions: 0, resolve: 1, create: 0 });
 
   wrapped.reset();
   const readOnly = host.openRaw(3, "work/sub/file.txt", { base: RIGHT_FD_READ });
   expect(readOnly.errno).toBe(0);
-  expect(wrapped.counts).toEqual({ stat: 1, preopen: 0, permissions: 1, resolve: 1, create: 0 });
+  expect(wrapped.counts).toEqual({ stat: 1, preopen: 0, permissions: 0, resolve: 1, create: 0 });
   expect(host.close(readOnly.fd)).toBe(0);
-});
-
-test("openInode respects adapter effective permissions even when stat.mode differs or is absent", () => {
-  const mem = new MemFS();
-  mem.writeFile("/file", "hello");
-  const fileHandle = mem.handleForNode(mem.lookup("/file")!);
-  const fileIno = mem.stat(fileHandle).ino;
-  let statMode: number | undefined = 0o600;
-  const effectiveAccess = 4;
-  const fs = Object.create(mem) as FileSystem;
-  fs.stat = (h): FileStat => {
-    const st = mem.stat(h);
-    return st.ino === fileIno ? { ...st, mode: statMode } : st;
-  };
-  fs.permissions = (h) =>
-    mem.stat(h).ino === fileIno
-      ? { mode: statMode ?? 0, modeSupported: 0o600, access: effectiveAccess, accessSupported: 6 }
-      : mem.permissions(h);
-
-  const host = makeHost(fs);
-  expect(host.openRaw(3, "file", { base: RIGHT_FD_WRITE }).errno).toBe(2);
-  const readable = host.openRaw(3, "file", { base: RIGHT_FD_READ });
-  expect(readable.errno).toBe(0);
-  expect(host.wasi.fdReopen(readable.fd, 0, 0, RIGHT_FD_WRITE, 128)).toBe(2);
-
-  statMode = 0o044;
-  const opened = host.openRaw(3, "file", { base: RIGHT_FD_READ });
-  expect(opened.errno).toBe(0);
-  expect(host.wasi.fdReopen(readable.fd, 0, 0, RIGHT_FD_READ, 128)).toBe(0);
-  expect(host.close(opened.fd)).toBe(0);
-  expect(host.close(readable.fd)).toBe(0);
-
-  statMode = undefined;
-  const table = new DescriptorTable();
-  const root = host.wasi.descriptors.get(3)!.resource;
-  const authority = root.kind === "directory" ? root.handle : undefined;
-  try {
-    expect(
-      openInode(table, fs, fileHandle, "file", 0, 0, {
-        base: RIGHT_FD_WRITE,
-        inheriting: 0n,
-        authority,
-      }),
-    ).toBe(-2);
-    expect(
-      openInode(table, fs, fileHandle, "file", 0, 0, {
-        base: RIGHT_FD_READ,
-        inheriting: 0n,
-        authority,
-      }),
-    ).toBeGreaterThanOrEqual(0);
-  } finally {
-    table.dispose();
-  }
 });
 
 test("O_TRUNC of a directory the caller may not read is EISDIR, as Linux's may_open answers", () => {
   const mem = new MemFS();
-  mem.mkdirp("/locked");
-  const lockedIno = mem.stat(mem.handleForNode(mem.lookup("/locked")!)).ino;
-  const fs = Object.create(mem) as FileSystem;
-  fs.permissions = (h) =>
-    mem.stat(h).ino === lockedIno
-      ? { mode: 0, modeSupported: 0o777, access: 0, accessSupported: 7 }
-      : mem.permissions(h);
-  const host = makeHost(fs);
+  mem.mkdirp("/locked", 0o000);
+  const host = makeHost(mem);
 
   // EISDIR comes before the permission check that refuses the plain open.
   expect(host.openRaw(3, "locked", { base: RIGHT_FD_READ }).errno).toBe(2);

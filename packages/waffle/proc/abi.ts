@@ -83,7 +83,7 @@ const UNREGISTERED_JOB_WAIT_MS = 10;
 /** The `flags` argument of the job wait import: block, return EAGAIN when empty, or clean up. */
 const JobWait = objectFreeze({ BLOCK: 0, POLL: 1, CLEANUP: 2 } as const);
 import { spawnError, startFailureErrno } from "./start-failure.js";
-import { describeStartError, diagnosticBytes } from "./start-diagnostic.ts";
+import { describeStartError, diagnosticBytes, errorInstance } from "./start-diagnostic.ts";
 import {
   createManagedSignalBackend,
   createSignalHandlers,
@@ -142,10 +142,10 @@ export interface ProcessService extends TimerService {
   /** Directory services notify signals and cleanup-confirmed child/job readiness here. */
   readonly wake?: Int32Array;
   cwd(pid: number): string;
-  spawn(parentPid: number, request: SpawnRequest): number;
   /**
-   * A spawn served by the process owner: publish the request and return its ticket. The
-   * caller waits on its process wake, so a fatal signal stops the wait at once.
+   * A spawn served by the process owner, the only spawn path: publish the request and return its
+   * ticket. The caller waits on its process wake, so a fatal signal stops the wait at once.
+   * `ProcessABIOptions.requestSpawn` overrides it. With neither, the guest's spawn returns ENOSYS.
    */
   requestSpawn?(parentPid: number, request: SpawnRequest): OwnerSpawnTicket;
   exec?(pid: number, request: ExecRequest): SharedArrayBuffer;
@@ -221,6 +221,13 @@ interface NonblockingStream extends Stream {
   registerWake?(wake: Int32Array): (() => void) | void;
 }
 type FileResource = Extract<Descriptor["resource"], { kind: "file" }>;
+/** Publishes one spawn on the caller's process owner and returns its ticket. */
+export type OwnerSpawnRequester = (parentPid: number, request: SpawnRequest) => OwnerSpawnTicket;
+/** The service's own process owner, or none when the service has no `requestSpawn`. */
+function serviceSpawnRequester(service: ProcessService): OwnerSpawnRequester | undefined {
+  if (!service.requestSpawn) return undefined;
+  return (parentPid, request) => service.requestSpawn!(parentPid, request);
+}
 
 export interface ProcessChildMode {
   readonly childPid: number;
@@ -235,6 +242,12 @@ export interface ProcessABIOptions {
   fs: FileSystem;
   pid: number;
   service: ProcessService;
+  /**
+   * Serves this guest's spawns. Defaults to the service's process owner (`service.requestSpawn`),
+   * resolved once at the first spawn; a test may pass an owner of its own. With neither, spawn
+   * returns ENOSYS.
+   */
+  requestSpawn?: OwnerSpawnRequester;
   signals: SignalTransport;
   /** Optional mutable per-image signal view; defaults to wrapping `signals`. */
   signalView?: SignalView;
@@ -310,6 +323,8 @@ export class ProcessABI {
   readonly signalView: SignalView;
   readonly signalBackend: SignalHandlerBackend;
   private readonly now: () => number;
+  /** Lazy because the service must not be touched until the first spawn; null means no owner. */
+  private spawnOwner: OwnerSpawnRequester | null | undefined;
   private readonly processIdentity: LogicalProcessIdentity;
   private pollWatch: PollWatch | undefined;
   private childMode: ProcessChildMode | undefined;
@@ -777,19 +792,27 @@ export class ProcessABI {
         unregister();
       }
     } catch (error) {
-      if (error instanceof ExecutionUnwind) throw error;
+      // A hostile throw must reach the exec diagnostic, so the check cannot trap.
+      if (errorInstance(error, ExecutionUnwind)) throw error;
       this.checkFatal();
       this.signalView.spawnDiagnostic = describeStartError(error);
       throw spawnError(error);
     }
   }
+  private resolveSpawnOwner(): OwnerSpawnRequester | null {
+    if (this.spawnOwner !== undefined) return this.spawnOwner;
+    this.spawnOwner =
+      this.options.requestSpawn ?? serviceSpawnRequester(this.options.service) ?? null;
+    return this.spawnOwner;
+  }
   private spawn(ptr: number, length: number): number {
     this.signalView.spawnDiagnostic = "";
     try {
+      // A missing facility is reported before the request is read, as Linux reports ENOSYS.
+      const owner = this.resolveSpawnOwner();
+      if (!owner) throw new ProcessError(NOSYS, "spawn requires a process owner");
       const request = this.spawnRequest(ptr, length);
-      const result = !this.options.service.requestSpawn
-        ? this.options.service.spawn(this.options.pid, request)
-        : this.ownerSpawn(request);
+      const result = this.ownerSpawn(owner, request);
       this.options.signalDispatcher?.dispatchAfterEffect();
       this.signalView.spawnDiagnostic = "";
       return result;
@@ -805,7 +828,7 @@ export class ProcessABI {
   /** The guest has nothing to unwind: a fatal signal withdraws or abandons the request.
    * On job stop or deliverable handled signal, cancel only if unclaimed; if the owner already
    * claimed the lane, finish waiting for the committed result and handle signals/stop after (I10). */
-  private ownerSpawn(request: SpawnRequest): number {
+  private ownerSpawn(owner: OwnerSpawnRequester, request: SpawnRequest): number {
     const service = this.options.service;
     const waitWord = this.options.park ?? this.options.wake;
     if (!waitWord)
@@ -817,7 +840,7 @@ export class ProcessABI {
     let allowSignalCancel = true;
     try {
       for (;;) {
-        const outcome = this.runOwnerSpawnStep(request, waitWord, allowSignalCancel);
+        const outcome = this.runOwnerSpawnStep(owner, request, waitWord, allowSignalCancel);
         if (outcome === "retry") continue;
         if (outcome === "retry-no-signal") {
           allowSignalCancel = false;
@@ -840,19 +863,22 @@ export class ProcessABI {
     );
   }
   private runOwnerSpawnStep(
+    owner: OwnerSpawnRequester,
     request: SpawnRequest,
     waitWord: Int32Array,
     allowSignalCancel: boolean,
   ): number | "retry" | "retry-no-signal" {
     try {
-      return this.runOwnerSpawnAttempt(request, waitWord, allowSignalCancel);
+      return this.runOwnerSpawnAttempt(owner, request, waitWord, allowSignalCancel);
     } catch (error) {
-      if (error instanceof ExecutionUnwind || isGuestWasmThrow(error)) throw error;
+      // A hostile throw must reach the spawn diagnostic, so the check cannot trap.
+      if (errorInstance(error, ExecutionUnwind) || isGuestWasmThrow(error)) throw error;
       this.afterJobControlAction();
       throw error;
     }
   }
   private runOwnerSpawnAttempt(
+    owner: OwnerSpawnRequester,
     request: SpawnRequest,
     waitWord: Int32Array,
     allowSignalCancel: boolean,
@@ -863,11 +889,11 @@ export class ProcessABI {
       const outcome = this.options.signalDispatcher!.dispatchPendingSignals();
       if (outcome.kind !== SignalDispatchKind.dispatched) return "retry-no-signal";
     }
-    const ticket = this.options.service.requestSpawn!(this.options.pid, request);
+    const ticket = owner(this.options.pid, request);
     try {
       return this.waitSpawn(ticket, waitWord, allowSignalCancel);
     } catch (error) {
-      if (error instanceof ExecutionUnwind) ticket.cancel();
+      if (errorInstance(error, ExecutionUnwind)) ticket.cancel();
       throw error;
     }
   }

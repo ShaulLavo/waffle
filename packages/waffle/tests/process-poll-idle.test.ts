@@ -18,6 +18,7 @@ import {
 } from "../proc/worker-client.js";
 import { createOwnerCommits, createOwnerHarness, type OwnerHarness } from "./owner-harness.js";
 import { SignalClaim } from "../proc/signals.js";
+import { publishHostSpawn } from "../proc/owner/host-spawn.js";
 
 const ALL = (1n << 29n) - 1n;
 const INPUT = 256;
@@ -86,7 +87,7 @@ function fixture(ownerFor: OwnerFor = (transport) => createOwnerCommits(transpor
   };
   const poll = (count: number, timeout: number) => abi.imports.poll!(INPUT, count, timeout, OUTPUT);
   const spawn = async () => {
-    const child = await service.spawnAsync(service.pid, {
+    const child = await publishHostSpawn(service, service.pid, {
       executable: "idle",
       argv: [],
       env: {},

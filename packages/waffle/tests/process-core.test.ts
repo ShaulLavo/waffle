@@ -8,6 +8,7 @@ type ProcessSupervisor = import("../proc/index.js").ProcessSupervisor;
 import { isolatedProcess } from "./fixtures/isolated-process.js";
 import { sourceGraphViolations } from "./helpers/source-graph.ts";
 import { CHILD_LIMIT_MS, SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+import { startChild } from "./support/spawn.js";
 
 setDefaultTimeout(SUBPROCESS_TEST_MS);
 
@@ -165,8 +166,8 @@ test("missing and unrunnable executables retain distinct typed start failures", 
   });
   const events: number[] = [];
   const unsubscribe = supervisor.onChildExit((event) => events.push(event.pid));
-  const missing = supervisor.spawn(root, request({ executable: "missing" }));
-  const bad = supervisor.spawn(root, request({ executable: "bad" }));
+  const missing = startChild(supervisor, root, request({ executable: "missing" }));
+  const bad = startChild(supervisor, root, request({ executable: "bad" }));
   expect(await supervisor.waitForExit(root, missing)).toEqual({
     kind: "start-failed",
     code: 2,
@@ -218,7 +219,8 @@ test("spawn snapshots request data and atomically rejects bad descriptor binding
   const fd = descriptors.open({ kind: "directory", handle: 1 }, 7n, 3n);
   const description = descriptors.get(fd)!.description;
   expect(() =>
-    supervisor.spawn(
+    startChild(
+      supervisor,
       root,
       request({
         fds: [
@@ -230,7 +232,8 @@ test("spawn snapshots request data and atomically rejects bad descriptor binding
   ).toThrow();
   expect(description.references).toBe(1);
   expect(() =>
-    supervisor.spawn(
+    startChild(
+      supervisor,
       root,
       request({
         fds: [
@@ -242,7 +245,7 @@ test("spawn snapshots request data and atomically rejects bad descriptor binding
   ).toThrow();
   expect(description.references).toBe(1);
   const spec = request({ argv: ["original"], env: { A: "original" } });
-  const pid = supervisor.spawn(root, spec);
+  const pid = startChild(supervisor, root, spec);
   spec.argv[0] = "changed";
   spec.env.A = "changed";
   await supervisor.start(pid);
@@ -297,7 +300,7 @@ test("supervisor validates both fd bindings within the signed WASM success range
 
 test("kill records signal, interrupts, revokes and publishes logical exit before teardown", async () => {
   const { supervisor, root, contexts, terminated } = fixture();
-  const pid = supervisor.spawn(root, request());
+  const pid = startChild(supervisor, root, request());
   await supervisor.start(pid);
   const context = contexts.get(pid)!;
   const order: string[] = [];
@@ -326,13 +329,13 @@ test("kill records signal, interrupts, revokes and publishes logical exit before
 
 test("killJob includes same-job descendants but preserves explicit background jobs", async () => {
   const { supervisor, root, contexts } = fixture();
-  const foreground = supervisor.spawn(root, request());
-  const background = supervisor.spawn(root, request({ job: -1 }));
+  const foreground = startChild(supervisor, root, request());
+  const background = startChild(supervisor, root, request({ job: -1 }));
   await supervisor.start(foreground);
   await supervisor.start(background);
-  const child = supervisor.spawn(foreground, request({ job: supervisor.jobOf(foreground) }));
+  const child = startChild(supervisor, foreground, request({ job: supervisor.jobOf(foreground) }));
   await supervisor.start(child);
-  const descendant = supervisor.spawn(child, request({ job: -1 }));
+  const descendant = startChild(supervisor, child, request({ job: -1 }));
   await supervisor.start(descendant);
   expect(supervisor.jobOf(child)).toBe(supervisor.jobOf(foreground));
   expect(supervisor.jobOf(descendant)).not.toBe(supervisor.jobOf(foreground));
@@ -359,7 +362,7 @@ test("pending processes killed before module activation never launch", async () 
   const { registry, supervisor, root, contexts } = fixture();
   const activation = deferred<WebAssembly.Module>();
   registry.register("slow", { module: () => activation.promise, adapter: "preview1" });
-  const pid = supervisor.spawn(root, request({ executable: "slow" }));
+  const pid = startChild(supervisor, root, request({ executable: "slow" }));
   const starting = supervisor.start(pid);
   supervisor.kill(pid, Signal.SIGKILL);
   activation.resolve(module);
@@ -387,7 +390,7 @@ test("late asynchronous launch handles are terminated and late revocation hooks 
     },
   });
   const root = supervisor.createRoot();
-  const pid = supervisor.spawn(root, request());
+  const pid = startChild(supervisor, root, request());
   await new Promise<void>((resolve) => setTimeout(resolve, 0));
   supervisor.kill(pid, Signal.SIGPIPE);
   context.defaultSignal(Signal.SIGPIPE);
@@ -429,8 +432,8 @@ test("adopted guest pid, job and signal buffers remain the authoritative identit
 
 test("revocation exceptions do not strand descriptors, waiters or other job members", async () => {
   const { supervisor, root, contexts, terminated } = fixture();
-  const a = supervisor.spawn(root, request());
-  const b = supervisor.spawn(root, request({ job: supervisor.jobOf(a) }));
+  const a = startChild(supervisor, root, request());
+  const b = startChild(supervisor, root, request({ job: supervisor.jobOf(a) }));
   await supervisor.start(a);
   await supervisor.start(b);
   contexts.get(a)!.registerRevocation(() => {
@@ -457,8 +460,8 @@ test("revocation exceptions do not strand descriptors, waiters or other job memb
 
 test("handled SIGINT may exit zero and pending requested signal never reclassifies a later trap", async () => {
   const { supervisor, root, contexts, terminated } = fixture();
-  const handled = supervisor.spawn(root, request());
-  const crashed = supervisor.spawn(root, request());
+  const handled = startChild(supervisor, root, request());
+  const crashed = startChild(supervisor, root, request());
   await supervisor.start(handled);
   await supervisor.start(crashed);
   setSignalDisposition(contexts.get(handled)!.signalState, Signal.SIGINT, SignalDisposition.HANDLE);
@@ -477,7 +480,7 @@ test("handled SIGINT may exit zero and pending requested signal never reclassifi
 
 test("SIGKILL during a handler overrides later handled exits and default actions", async () => {
   const { supervisor, root, contexts } = fixture();
-  const pid = supervisor.spawn(root, request());
+  const pid = startChild(supervisor, root, request());
   await supervisor.start(pid);
   setSignalDisposition(contexts.get(pid)!.signalState, Signal.SIGINT, SignalDisposition.HANDLE);
   supervisor.kill(pid, Signal.SIGINT);
@@ -490,8 +493,8 @@ test("SIGKILL during a handler overrides later handled exits and default actions
 
 test("handled EPIPE keeps its exit code but the explicit default SIGPIPE action reports141", async () => {
   const { supervisor, root, contexts } = fixture();
-  const handled = supervisor.spawn(root, request()),
-    unhandled = supervisor.spawn(root, request());
+  const handled = startChild(supervisor, root, request()),
+    unhandled = startChild(supervisor, root, request());
   await supervisor.start(handled);
   await supervisor.start(unhandled);
   contexts.get(handled)!.exit(23);
@@ -502,9 +505,9 @@ test("handled EPIPE keeps its exit code but the explicit default SIGPIPE action 
 
 test("reaping an ancestor preserves descendant job discovery and released pids cannot be reused", async () => {
   const { supervisor, root, contexts } = fixture();
-  const a = supervisor.spawn(root, request());
+  const a = startChild(supervisor, root, request());
   await supervisor.start(a);
-  const descendant = supervisor.spawn(a, request({ job: supervisor.jobOf(a) }));
+  const descendant = startChild(supervisor, a, request({ job: supervisor.jobOf(a) }));
   await supervisor.start(descendant);
   const job = supervisor.jobOf(a);
   contexts.get(a)!.exit(0);
@@ -542,14 +545,14 @@ test("descriptor cleanup exceptions still drain all references and dispose cance
   supervisor.dispose();
   expect((await waiting).status).toBe(137);
   expect(releases).toBe(2);
-  expect(() => supervisor.spawn(root, request())).toThrow();
+  expect(() => startChild(supervisor, root, request())).toThrow();
   supervisor.dispose();
 });
 
 test("job teardown tolerates exit observers reaping another target synchronously", async () => {
   const { supervisor, root } = fixture();
-  const a = supervisor.spawn(root, request());
-  const b = supervisor.spawn(root, request({ job: supervisor.jobOf(a) }));
+  const a = startChild(supervisor, root, request());
+  const b = startChild(supervisor, root, request({ job: supervisor.jobOf(a) }));
   await supervisor.start(a);
   await supervisor.start(b);
   supervisor.onChildExit((event) => {
@@ -571,15 +574,15 @@ test("identity exhaustion never wraps to a reused or negative pid", () => {
 
 test("killJob records every member before any teardown callback can spawn more descendants", async () => {
   const { supervisor, root, contexts } = fixture();
-  const a = supervisor.spawn(root, request());
-  const b = supervisor.spawn(root, request({ job: supervisor.jobOf(a) }));
+  const a = startChild(supervisor, root, request());
+  const b = startChild(supervisor, root, request({ job: supervisor.jobOf(a) }));
   await supervisor.start(a);
   await supervisor.start(b);
   let rejected = false;
   contexts.get(a)!.registerRevocation(() => {
     expect(controlLoad(contexts.get(b)!.requestedSignal, 0)).toBe(Signal.SIGKILL);
     try {
-      supervisor.spawn(b, request());
+      startChild(supervisor, b, request());
     } catch {
       rejected = true;
     }
@@ -590,10 +593,10 @@ test("killJob records every member before any teardown callback can spawn more d
 
 test("job wait releases retained final-member metadata without affecting background descendants", async () => {
   const { supervisor, root, contexts } = fixture();
-  const a = supervisor.spawn(root, request());
+  const a = startChild(supervisor, root, request());
   await supervisor.start(a);
   const job = supervisor.jobOf(a);
-  const b = supervisor.spawn(a, request({ job: -1 }));
+  const b = startChild(supervisor, a, request({ job: -1 }));
   await supervisor.start(b);
   const descendantJob = supervisor.jobOf(b);
   contexts.get(a)!.exit(0);
@@ -611,8 +614,8 @@ test("job wait releases retained final-member metadata without affecting backgro
 
 test("an already recorded job SIGKILL cannot be replaced by a reentrant handled exit", async () => {
   const { supervisor, root, contexts } = fixture();
-  const a = supervisor.spawn(root, request());
-  const b = supervisor.spawn(root, request({ job: supervisor.jobOf(a) }));
+  const a = startChild(supervisor, root, request());
+  const b = startChild(supervisor, root, request({ job: supervisor.jobOf(a) }));
   await supervisor.start(a);
   await supervisor.start(b);
   contexts.get(a)!.registerRevocation(() => {
@@ -626,7 +629,7 @@ test("an already recorded job SIGKILL cannot be replaced by a reentrant handled 
 
 test("explicit adopted job ids cannot be reused after their final member is reaped", async () => {
   const { supervisor, root, contexts } = fixture();
-  const pid = supervisor.spawn(root, request());
+  const pid = startChild(supervisor, root, request());
   const job = supervisor.jobOf(pid);
   await supervisor.start(pid);
   contexts.get(pid)!.exit(0);
@@ -636,7 +639,7 @@ test("explicit adopted job ids cannot be reused after their final member is reap
 
 test("a guest-side SIGKILL recorded before a delayed broker notification wins an exit ACK", async () => {
   const { supervisor, root, contexts } = fixture();
-  const pid = supervisor.spawn(root, request());
+  const pid = startChild(supervisor, root, request());
   await supervisor.start(pid);
   const context = contexts.get(pid)!;
   controlStore(context.requestedSignal, 0, Signal.SIGKILL);
@@ -647,7 +650,7 @@ test("a guest-side SIGKILL recorded before a delayed broker notification wins an
 
 test("observing an already delivered signal records it without publishing a second interrupt", async () => {
   const { supervisor, root, contexts } = fixture();
-  const pid = supervisor.spawn(root, request());
+  const pid = startChild(supervisor, root, request());
   await supervisor.start(pid);
   const context = contexts.get(pid)!;
   setSignalDisposition(context.signalState, Signal.SIGINT, SignalDisposition.HANDLE);
@@ -665,7 +668,7 @@ test("observing an already delivered signal records it without publishing a seco
 
 test("observing an already published SIGKILL still revokes and completes the process", async () => {
   const { supervisor, root, contexts } = fixture();
-  const pid = supervisor.spawn(root, request());
+  const pid = startChild(supervisor, root, request());
   await supervisor.start(pid);
   controlStore(contexts.get(pid)!.requestedSignal, 0, Signal.SIGKILL);
   supervisor.observeSignal(pid, Signal.SIGKILL);
@@ -675,7 +678,7 @@ test("observing an already published SIGKILL still revokes and completes the pro
 for (const delivery of ["kill", "killJob", "defaultSignal", "observeSignal"] as const) {
   test(`${delivery} cannot downgrade a guest SIGKILL published before host observation`, async () => {
     const { supervisor, root, contexts } = fixture();
-    const pid = supervisor.spawn(root, request());
+    const pid = startChild(supervisor, root, request());
     await supervisor.start(pid);
     const context = contexts.get(pid)!;
     controlStore(context.requestedSignal, 0, Signal.SIGKILL);
@@ -693,7 +696,7 @@ for (const delivery of ["kill", "killJob", "defaultSignal", "observeSignal"] as 
 for (const word of ["requestedSignal", "interrupt"] as const) {
   test(`SIGKILL winning a ${word} compare-exchange race cannot be overwritten`, async () => {
     const { supervisor, root, contexts } = fixture();
-    const pid = supervisor.spawn(root, request());
+    const pid = startChild(supervisor, root, request());
     await supervisor.start(pid);
     const context = contexts.get(pid)!;
     setSignalDisposition(context.signalState, Signal.SIGINT, SignalDisposition.HANDLE);
@@ -726,7 +729,7 @@ for (const word of ["requestedSignal", "interrupt"] as const) {
 
 test("persistent SIGKILL wins when its pending interrupt was consumed before a stale publication", async () => {
   const { supervisor, root, contexts } = fixture();
-  const pid = supervisor.spawn(root, request());
+  const pid = startChild(supervisor, root, request());
   await supervisor.start(pid);
   const context = contexts.get(pid)!;
   const original = Atomics.compareExchange;
@@ -759,7 +762,7 @@ test("persistent SIGKILL wins when its pending interrupt was consumed before a s
 
 test("a terminal exit cannot be replaced by a later SIGKILL request", async () => {
   const { supervisor, root, contexts } = fixture();
-  const pid = supervisor.spawn(root, request());
+  const pid = startChild(supervisor, root, request());
   await supervisor.start(pid);
   const context = contexts.get(pid)!;
   context.exit(23);
@@ -770,7 +773,7 @@ test("a terminal exit cannot be replaced by a later SIGKILL request", async () =
 
 test("default action adopts a shared terminal winner even before its signal words are published", async () => {
   const { supervisor, root, contexts } = fixture();
-  const pid = supervisor.spawn(root, request());
+  const pid = startChild(supervisor, root, request());
   await supervisor.start(pid);
   const context = contexts.get(pid)!;
   claimOutcome(context.outcome, { kind: "signaled", code: 9 });
@@ -852,7 +855,7 @@ test("dequeue clears pending before a once handler restores default", () => {
 for (const sig of [Signal.SIGINT, Signal.SIGTERM, Signal.SIGPIPE]) {
   test(`default signal ${sig} immediately revokes, terminates and preserves its typed outcome`, async () => {
     const { supervisor, root, contexts, terminated } = fixture();
-    const pid = supervisor.spawn(root, request());
+    const pid = startChild(supervisor, root, request());
     await supervisor.start(pid);
     let revoked = 0;
     contexts.get(pid)!.registerRevocation(() => revoked++);
@@ -865,7 +868,7 @@ for (const sig of [Signal.SIGINT, Signal.SIGTERM, Signal.SIGPIPE]) {
   });
   test(`registered signal ${sig} leaves the guest's own exit authoritative`, async () => {
     const { supervisor, root, contexts, terminated } = fixture();
-    const pid = supervisor.spawn(root, request());
+    const pid = startChild(supervisor, root, request());
     await supervisor.start(pid);
     const context = contexts.get(pid)!;
     setSignalDisposition(context.signalState, sig, SignalDisposition.HANDLE);
@@ -884,7 +887,7 @@ for (const sig of [Signal.SIGINT, Signal.SIGTERM, Signal.SIGPIPE]) {
 
 test("ignored PIPE does not interrupt and preserves the EPIPE handler's exit", async () => {
   const { supervisor, root, contexts } = fixture();
-  const pid = supervisor.spawn(root, request());
+  const pid = startChild(supervisor, root, request());
   await supervisor.start(pid);
   const context = contexts.get(pid)!;
   setSignalDisposition(context.signalState, 13, SignalDisposition.IGNORE);
@@ -898,11 +901,11 @@ test("ignored PIPE does not interrupt and preserves the EPIPE handler's exit", a
 
 test("mixed jobs preclaim every default fatal outcome before reentrant teardown", async () => {
   const { supervisor, root, contexts, terminated } = fixture();
-  const a = supervisor.spawn(root, request());
+  const a = startChild(supervisor, root, request());
   const job = supervisor.jobOf(a);
-  const b = supervisor.spawn(root, request({ job }));
-  const handled = supervisor.spawn(root, request({ job }));
-  const ignored = supervisor.spawn(root, request({ job }));
+  const b = startChild(supervisor, root, request({ job }));
+  const handled = startChild(supervisor, root, request({ job }));
+  const ignored = startChild(supervisor, root, request({ job }));
   for (const pid of [a, b, handled, ignored]) await supervisor.start(pid);
   setSignalDisposition(contexts.get(handled)!.signalState, 15, SignalDisposition.HANDLE);
   setSignalDisposition(contexts.get(ignored)!.signalState, 15, SignalDisposition.IGNORE);
@@ -910,7 +913,7 @@ test("mixed jobs preclaim every default fatal outcome before reentrant teardown"
   contexts.get(a)!.registerRevocation(() => {
     contexts.get(b)!.exit(0);
     try {
-      supervisor.spawn(b, request());
+      startChild(supervisor, b, request());
     } catch {
       rejected = true;
     }
@@ -964,7 +967,7 @@ test("ordinary reservation rejects supplied signal state with pending deliveries
 
 test("shared request preclaims default before delayed host observation", async () => {
   const { supervisor, root, contexts } = fixture();
-  const pid = supervisor.spawn(root, request());
+  const pid = startChild(supervisor, root, request());
   await supervisor.start(pid);
   const context = contexts.get(pid)!;
   const result = requestSignal(context, 15);
@@ -1109,7 +1112,7 @@ for (const sig of [2, 13, 15]) {
 
 test("changing pending handled signal to default selects immediate guest default action", async () => {
   const { supervisor, root, contexts, terminated } = fixture();
-  const pid = supervisor.spawn(root, request());
+  const pid = startChild(supervisor, root, request());
   await supervisor.start(pid);
   const context = contexts.get(pid)!;
   setSignalDisposition(context.signalState, 2, SignalDisposition.HANDLE);
@@ -1124,7 +1127,7 @@ test("changing pending handled signal to default selects immediate guest default
 for (const sig of [1, 10, 64]) {
   test(`self-raised signal ${sig} adopts its typed outcome`, async () => {
     const { supervisor, root, contexts } = fixture();
-    const pid = supervisor.spawn(root, request());
+    const pid = startChild(supervisor, root, request());
     await supervisor.start(pid);
     const context = contexts.get(pid)!;
     expect(requestSignal(context, sig)).toEqual({
@@ -1136,7 +1139,7 @@ for (const sig of [1, 10, 64]) {
   });
   test(`self-raised signal ${sig} handler removal can select explicit default action`, async () => {
     const { supervisor, root, contexts } = fixture();
-    const pid = supervisor.spawn(root, request());
+    const pid = startChild(supervisor, root, request());
     await supervisor.start(pid);
     const context = contexts.get(pid)!;
     setSignalDisposition(context.signalState, sig, SignalDisposition.HANDLE);
@@ -1151,7 +1154,7 @@ for (const sig of [1, 10, 64]) {
 
 test("generic self-raise rejects out-of-range signals and KILL bypasses raw ignore", async () => {
   const { supervisor, root, contexts } = fixture();
-  const pid = supervisor.spawn(root, request());
+  const pid = startChild(supervisor, root, request());
   await supervisor.start(pid);
   const context = contexts.get(pid)!;
   for (const sig of [0, -1, 65, 1.5]) {
@@ -1278,7 +1281,7 @@ for (const finalizeParent of [false, true]) {
     let rejected = false;
     contexts.get(background)!.registerRevocation(() => {
       try {
-        supervisor.spawn(root, request());
+        startChild(supervisor, root, request());
       } catch {
         rejected = true;
       }

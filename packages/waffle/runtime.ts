@@ -146,7 +146,11 @@ import {
   createProgramDefinitions,
   type ProgramDefinition,
 } from "./runtime/program-definition.js";
-export type { ProgramDefinition, ProgramLoadState } from "./runtime/program-definition.js";
+export type {
+  PreparedReceipt,
+  ProgramDefinition,
+  ProgramLoadState,
+} from "./runtime/program-definition.js";
 export type { ProcessAdmissionEvent, ProcessAdmissionObserver };
 
 /** Adapter-only ownership of a synchronously accepted consumer before lazy process admission. */

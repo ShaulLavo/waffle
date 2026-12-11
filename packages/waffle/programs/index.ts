@@ -1,7 +1,7 @@
 // Install program packages (coreutils, sed, python, ...) on a page Runtime. Installing writes one
 // small marker file per path and registers it; nothing is fetched, prepared or compiled until
 // the first exec.
-import type { GuestLauncher, Runtime, ProgramLoadState } from "../runtime.js";
+import type { GuestLauncher, PreparedReceipt, Runtime, ProgramLoadState } from "../runtime.js";
 import { packageIdentity } from "./catalog.js";
 import { fetchWasm } from "./download.js";
 import type { HostCommandDefinition } from "../proc/command.js";
@@ -47,7 +47,7 @@ export type ProgramLaunch = (
 ) => ReturnType<GuestLauncher>;
 
 export { defineProgramPackage, type ProgramCatalog } from "./catalog.js";
-export type { GuestLauncher, ProgramDefinition } from "../runtime.js";
+export type { GuestLauncher, PreparedReceipt, ProgramDefinition } from "../runtime.js";
 export type {
   ProgramHandle,
   ProgramMode,
@@ -72,6 +72,8 @@ export type PackageProgram = {
       readonly wasm: URL;
       /** Maximum downloaded response bytes. Defaults to 256 MiB, checked before compilation. */
       readonly maxDownloadBytes?: number;
+      /** The receipt of a module the build already prepared with `wafflify process`. */
+      readonly prepared?: PreparedReceipt;
       readonly source?: never;
       readonly script?: never;
     }
@@ -81,6 +83,8 @@ export type PackageProgram = {
       readonly launch?: ProgramLaunch;
       readonly command?: never;
       readonly source: () => Promise<Uint8Array>;
+      /** The receipt of a module the build already prepared with `wafflify process`. */
+      readonly prepared?: PreparedReceipt;
       readonly wasm?: never;
       readonly maxDownloadBytes?: never;
       readonly script?: never;
@@ -92,12 +96,14 @@ export type PackageProgram = {
       readonly wasm?: never;
       readonly maxDownloadBytes?: never;
       readonly source?: never;
+      readonly prepared?: never;
     }
   | {
       readonly command: HostCommandDefinition;
       readonly wasm?: never;
       readonly maxDownloadBytes?: never;
       readonly source?: never;
+      readonly prepared?: never;
       readonly script?: never;
       readonly launch?: never;
     }
@@ -307,7 +313,9 @@ function buildInstallDefinition(
       onLoad,
     };
   }
-  return { adapter, source: entry.source!, onLoad };
+  const prepared = entry.program.prepared;
+  if (prepared === undefined) return { adapter, source: entry.source!, onLoad };
+  return { adapter, source: entry.source!, prepared, onLoad };
 }
 
 function bindInstalledRevisions(entries: readonly Entry[]): void {

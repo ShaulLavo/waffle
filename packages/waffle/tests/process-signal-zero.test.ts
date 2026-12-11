@@ -37,6 +37,7 @@ import type { ProcessOwnerHost } from "../browser/process-broker/process-owner.j
 import type { VfsIdentity } from "../vfs/runtime-bridge.js";
 import { noRootRecord } from "./fixtures/unused-process-filesystem.js";
 import { mainImageOwner } from "./fixtures/image-owner.js";
+import { publishHostSpawn } from "../proc/owner/host-spawn.js";
 
 const spawnRequest = (job = 0, overrides: Partial<SpawnRequest> = {}): SpawnRequest => ({
   executable: "fixture",
@@ -161,7 +162,7 @@ async function admitWorkerChild(
   broker: BrowserProcessBroker,
   parent: WorkerProcessClient,
 ): Promise<WorkerProcessTransport> {
-  const pid = await parent.spawnAsync(parent.pid, spawnRequest(0));
+  const pid = await publishHostSpawn(parent, parent.pid, spawnRequest(0));
   await broker.admitted(pid);
   const transport = broker.transportFor(pid);
   if (!transport) throw new Error("missing admitted child transport");

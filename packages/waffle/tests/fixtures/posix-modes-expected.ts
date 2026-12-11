@@ -257,6 +257,15 @@ export const portablePosixModeCases = {
     "creat-directory-missing EINVAL",
     "creat-directory-missing-exists 0",
   ],
+  "device-numbers": [
+    "dev-null 1:3",
+    "dev-zero 1:5",
+    "dev-full 1:7",
+    "dev-random 1:8",
+    "dev-urandom 1:9",
+    "dev-tty 5:0",
+    "dev-ptmx 5:2",
+  ],
 } as const;
 
 const waffleOnlyPosixModeCases = {

@@ -7,6 +7,9 @@
 /// header. The runner refuses a module whose revision differs, with `ENOEXEC`.
 pub const ABI_REVISION: u32 = 1;
 
+/// The fork profile a prepared program's receipt names when the pass transformed it.
+pub const FORK_PROFILE: &str = "continuation";
+
 /// Import module of the build-time intrinsic.
 pub const INTRINSIC_MODULE: &str = "wafflify";
 /// `wafflify.suspend(i32 arena, i32 len) -> i32`: called by libc, replaced by the pass.

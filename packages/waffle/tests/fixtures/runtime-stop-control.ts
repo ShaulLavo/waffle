@@ -1,6 +1,7 @@
 import { createRuntime, type Runtime, type RuntimeOptions } from "../../runtime.js";
 import { ProcessSupervisor } from "../../proc/supervisor.js";
 import { startApp } from "./app-launch.js";
+import { supervisedHost, type SupervisedHost } from "../support/process-host.js";
 import { kernelWorkerClass } from "./runtime-kernel-worker.js";
 
 export const runtimeStopControlPath = import.meta.filename;
@@ -55,10 +56,15 @@ function hostFactory(
   };
 }
 
-async function launchAdapter(runtime: Runtime, stop: () => Promise<void>, late: boolean) {
+async function launchAdapter(
+  runtime: Runtime,
+  host: SupervisedHost,
+  stop: () => Promise<void>,
+  late: boolean,
+) {
   const admitted = Promise.withResolvers<void>();
   const launchGate = Promise.withResolvers<void>();
-  const { starting } = await startApp(runtime, async () => {
+  const { starting } = await startApp(runtime, host, async () => {
     admitted.resolve();
     if (late) await launchGate.promise;
     return { terminate: stop };
@@ -93,10 +99,13 @@ async function exercise(mode: string, failure: unknown, events: string[]) {
   const siblingStarted = Promise.withResolvers<void>();
   const siblingFailure = new Error("sibling stop failed");
   const hostJoin = mode === "host" ? originalStop.promise : Promise.resolve();
+  const host = supervisedHost(
+    hostFactory(events, hostJoin, mode === "host" ? stopStarted.resolve : () => {}),
+  );
   const runtime = createRuntime({
     workers: { fs: "https://example.test/fs.js" },
     filesystem: { storage: "memory" },
-    processHost: hostFactory(events, hostJoin, mode === "host" ? stopStarted.resolve : () => {}),
+    processHost: host.processHost,
   });
   const token = Reflect.get(globalThis, Symbol.for("waffle.runtime.owner"));
   const originalConsumer = {
@@ -136,6 +145,7 @@ async function exercise(mode: string, failure: unknown, events: string[]) {
     mode === "adapter" || mode === "late"
       ? await launchAdapter(
           runtime,
+          host,
           () => {
             events.push("adapter:stop");
             stopStarted.resolve();

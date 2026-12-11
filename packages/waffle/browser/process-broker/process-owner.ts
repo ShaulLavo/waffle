@@ -34,7 +34,12 @@ import { ProcessErrno, ProcessError } from "../../proc/types.js";
 import { workerProcessState, type WorkerProcessTransport } from "../../proc/worker-client.js";
 import { isWorkerTtyDescriptorToken } from "../../proc/worker-pipes.js";
 import type { VfsIdentity } from "../../vfs/runtime-bridge.js";
-import { createModuleWorker, type WorkerSource } from "../worker/source.js";
+import {
+  createModuleWorker,
+  RuntimeService,
+  serviceWorkerSource,
+  type WorkerSource,
+} from "../worker/source.js";
 import { postSendsOrThrows } from "../../core/worker-post.js";
 import type { SpawnLane } from "./contracts.js";
 import type { StopDrain } from "./worker-image.js";
@@ -125,12 +130,6 @@ export interface ProcessOwnerHostOptions {
   /** Runs once, after every internal request promise has already been rejected. */
   fault(error: unknown, fence: Promise<boolean>): void;
 }
-
-const defaultOwnerWorker = (): Worker =>
-  new Worker(new URL("../process-owner-worker.ts", import.meta.url), {
-    type: "module",
-    name: "waffle-process-owner",
-  });
 
 const nativePortPost = globalThis.MessagePort?.prototype.postMessage;
 const WASI_EIO = 29;
@@ -1330,7 +1329,9 @@ export class ProcessOwnerHost {
     if (this.worker || this.faulted || this.disposed) return;
     let worker: Worker;
     try {
-      worker = createModuleWorker(this.options.worker ?? defaultOwnerWorker);
+      worker = createModuleWorker(
+        serviceWorkerSource(RuntimeService.ProcessOwner, this.options.worker),
+      );
     } catch (error) {
       this.failStartup(error);
     }

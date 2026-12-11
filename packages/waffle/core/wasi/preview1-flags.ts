@@ -20,3 +20,5 @@ export const FT_FILE = 4;
 export const FT_SOCKET_DGRAM = 5;
 /** `SOCKET_STREAM`: a stream socket, and the type of every socket that does not say otherwise. */
 export const FT_SOCKET = 6;
+/** `SYMBOLIC_LINK`. */
+export const FT_SYMLINK = 7;

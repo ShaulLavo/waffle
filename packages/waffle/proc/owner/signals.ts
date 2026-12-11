@@ -1,4 +1,5 @@
 import { commandTransferFailed } from "../command-transfer.js";
+import { SIGSET_BYTES } from "../../core/control/signal-restart.js";
 import { controlLoad, controlStore } from "../control.js";
 import { NO_SIGCHLD_INFO, SigchldCode, SigchldFlags } from "../directory/admission.js";
 import {
@@ -44,7 +45,7 @@ type DirectoryProcess = ReturnType<typeof directoryState>;
 
 /** Encode a 64-bit signal mask reply payload in little-endian wire order. */
 export function encodeSignalMaskReply(mask: bigint): Uint8Array {
-  const out = new Uint8Array(8);
+  const out = new Uint8Array(SIGSET_BYTES);
   new DataView(out.buffer).setBigUint64(0, mask, true);
   return out;
 }

@@ -36,10 +36,11 @@
 //!   its last log entry and its last `suspend` call the same way. The oracle stops the run there.
 //!
 //! A transformed run whose own stack overflow is the mismatch, whether or not the reference
-//! overflowed, runs again with [`STACK_FACTOR`] times the stack, up to [`OVERFLOW_ROUNDS`] times.
-//! Frames the pass grew let a faithful run get further each time, until it reaches the
-//! reference's end; an overflow the pass caused stops where it did. A run that gets no further,
-//! or is still short after the last round, is a mismatch.
+//! overflowed, runs again with [`STACK_FACTOR`] times the stack; one that ran out of fuel short
+//! of the reference runs again with [`FUEL_FACTOR`] times the fuel. It runs again up to
+//! [`SHORT_ROUNDS`] times. Frames and calls the pass added let a faithful run get further each
+//! time, until it reaches the reference's end; an overflow or a loop the pass caused stops where
+//! it did. A run that gets no further, or is still short after the last round, is a mismatch.
 //!
 //! Whether or not the reference finished, a transformed run is a mismatch when it traps or overflows inside a function the
 //! pass generated (named with [`runtime::GENERATED_PREFIX`]), or ends in the program while the
@@ -57,6 +58,7 @@
 use core::ops::Range;
 use std::collections::BTreeSet;
 use wafflify::abi::{self, Mode, chunk, header};
+use wafflify::interrupt;
 use wafflify::runtime::{self, PAGE_BYTES, PAGE_SHIFT};
 use wasmtime::{
     Caller, Config, Engine, Extern, Instance, Linker, Module, Store, Trap, Val, ValType,
@@ -80,9 +82,16 @@ pub const MAX_LOGS: usize = 4096;
 pub const MEMORY_EXPORT: &str = "memory";
 /// How many times a prefix comparison may move its stop to where the mirrored reference ends.
 const MIRROR_ROUNDS: usize = 3;
-/// How many times a run that overflowed short of an overflowing reference runs again, each time
-/// with [`STACK_FACTOR`] times the stack.
-const OVERFLOW_ROUNDS: u32 = 3;
+/// How many times a run that overflowed or ran out of fuel short of the reference runs again,
+/// each time with [`STACK_FACTOR`] times the stack or [`FUEL_FACTOR`] times the fuel.
+const SHORT_ROUNDS: u32 = 3;
+/// A transformed run that ran out of fuel runs again with this many times the fuel. Outlining
+/// every run of a body passes the frame's values in and out of each one, so a hot loop can take
+/// many times the reference's instructions.
+pub const FUEL_FACTOR: u64 = 4;
+/// The most times a faithful run may run again with more fuel, unless every run of its bodies
+/// is outlined (see [`fuel_retries_allowed`]).
+pub const FUEL_RETRIES_ALLOWED: u32 = 1;
 
 /// FNV-1a's 64-bit offset basis and prime.
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
@@ -135,13 +144,18 @@ fn generated(function: Option<&str>) -> bool {
     function.is_some_and(|name| name.starts_with(runtime::GENERATED_PREFIX))
 }
 
-/// The innermost Wasm frame's function, by its name-section name. A rewind copy and a split
-/// copy's resume body run their function's code, so they go by that function's name.
+/// The innermost Wasm frame's function, by its name-section name. A rewind copy, a split copy's
+/// resume body and a function outlined from it run their function's code, so they go by that
+/// function's name.
 fn innermost(error: &wasmtime::Error) -> Option<String> {
     let name = error
         .downcast_ref::<WasmBacktrace>()
         .and_then(|trace| trace.frames().first())
         .and_then(|frame| frame.func_name())?;
+    let name = name
+        .rsplit_once(runtime::OUTLINED_SUFFIX)
+        .filter(|(_, region)| region.bytes().all(|byte| byte.is_ascii_digit()))
+        .map_or(name, |(function, _)| function);
     let name = [runtime::REWIND_COPY_SUFFIX, runtime::RESUME_BODY_SUFFIX]
         .iter()
         .find_map(|suffix| name.strip_suffix(suffix))
@@ -423,6 +437,8 @@ pub enum Comparison {
 pub struct Compared {
     pub comparison: Comparison,
     pub mirrored: bool,
+    /// The most times a resume path's run ran again with more fuel before it matched.
+    pub fuel_retries: u32,
 }
 
 /// What the reference couldn't finish, and so what the transformed run is held to.
@@ -561,9 +577,9 @@ fn suspend(mut caller: Caller<'_, Host>, arena: i32, len: i32) -> wasmtime::Resu
     Ok(abi::suspend::RESUMED as i32)
 }
 
-/// The host imports: `env.log`, `env.log64` and `env.logf64` record their argument, and
+/// The host imports: `env.log`, `env.log64` and `env.logf64` record their argument,
 /// `wafflify.suspend` counts its calls, records its arena and returns
-/// [`abi::suspend::RESUMED`].
+/// [`abi::suspend::RESUMED`], and `runtime_proc.__waffle_fatal` answers every checkpoint with 0.
 pub fn linker(engine: &Engine) -> Linker<Host> {
     let mut linker = Linker::new(engine);
     linker
@@ -600,6 +616,10 @@ pub fn linker(engine: &Engine) -> Linker<Host> {
     linker
         .func_wrap(abi::INTRINSIC_MODULE, abi::SUSPEND_IMPORT, suspend)
         .expect("suspend");
+    // Interrupt checkpoints, for a processed module: the host never asks for a stop.
+    linker
+        .func_wrap(interrupt::HOST_MODULE, interrupt::FATAL_IMPORT, || 0i32)
+        .expect("fatal check");
     linker
 }
 
@@ -836,16 +856,22 @@ fn run_reference(engines: &Engines, module: &Module, plan: Plan) -> Outcome {
 /// Runs the transformed module, resuming every capture.
 pub fn transformed(engines: &Engines, wasm: &[u8], resume: Resume) -> Outcome {
     let module = Module::new(&engines.transformed, wasm).expect("transformed module");
-    run_transformed(engines, &module, resume, Plan::default())
+    run_transformed(engines, &module, resume, Plan::default(), TRANSFORMED_FUEL)
 }
 
-fn run_transformed(engines: &Engines, module: &Module, resume: Resume, plan: Plan) -> Outcome {
+fn run_transformed(
+    engines: &Engines,
+    module: &Module,
+    resume: Resume,
+    plan: Plan,
+    fuel: u64,
+) -> Outcome {
     let engine = &engines.transformed;
     let host = Host {
         plan,
         ..Host::default()
     };
-    let mut run = match Run::new(engine, module, host, TRANSFORMED_FUEL) {
+    let mut run = match Run::new(engine, module, host, fuel) {
         Ok(run) => run,
         Err(error) => return Outcome::failed(&error),
     };
@@ -1081,10 +1107,10 @@ fn mirrored_runs(
     plain: &Module,
     output: &Module,
     resume: Resume,
-    mut plan: Plan,
+    (mut plan, fuel): (Plan, u64),
 ) -> Runs {
     let grew = |outcome: &Outcome| outcome.chunk_growth.iter().any(|pages| *pages > 0);
-    let mut actual = run_transformed(engines, output, resume, plan.clone());
+    let mut actual = run_transformed(engines, output, resume, plan.clone(), fuel);
     let mut regrown = grew(&actual).then(|| mirrored_reference(engines, plain, &actual));
     for _ in 1..MIRROR_ROUNDS {
         let ends = regrown.as_ref().map(Outcome::stop);
@@ -1092,7 +1118,7 @@ fn mirrored_runs(
             break;
         };
         plan.stop = Some(end);
-        actual = run_transformed(engines, output, resume, plan.clone());
+        actual = run_transformed(engines, output, resume, plan.clone(), fuel);
         regrown = grew(&actual).then(|| mirrored_reference(engines, plain, &actual));
     }
     Runs { actual, regrown }
@@ -1124,40 +1150,82 @@ impl Comparer<'_> {
         })
     }
 
-    /// The runs with `stack` bytes of WebAssembly stack for the transformed module.
-    fn deeper(&self, resume: Resume, stack: usize) -> Runs {
+    /// The runs with `budget`'s WebAssembly stack and fuel for the transformed module.
+    fn retried(&self, resume: Resume, budget: Budget) -> Runs {
         let engines = Engines {
             reference: self.engines.reference.clone(),
-            transformed: configured(stack),
+            transformed: configured(budget.stack),
         };
         let output = Module::new(&engines.transformed, self.output).expect("transformed module");
-        mirrored_runs(&engines, &self.plain, &output, resume, self.plan.clone())
+        let plan = (self.plan.clone(), budget.fuel);
+        mirrored_runs(&engines, &self.plain, &output, resume, plan)
     }
 
     /// Runs the module, and judges the runs. When the run overflowed into a mismatch, whether
-    /// or not the reference overflowed too, it runs again with [`STACK_FACTOR`] times the stack,
-    /// up to [`OVERFLOW_ROUNDS`] times. Frames the pass grew let a faithful run get further each
-    /// time, until it reaches the reference's end. A recursion the pass added overflows where it
-    /// did before, and that overflow stands as the mismatch.
-    fn judged(&self, output: &Module, resume: Resume) -> (Runs, Option<Reason>) {
-        let mut runs = mirrored_runs(self.engines, &self.plain, output, resume, self.plan.clone());
+    /// or not the reference overflowed too, it runs again with [`STACK_FACTOR`] times the stack;
+    /// when it ran out of fuel into one, with [`FUEL_FACTOR`] times the fuel; up to
+    /// [`SHORT_ROUNDS`] times. Frames and calls the pass added let a faithful run get further
+    /// each time, until it reaches the reference's end. A recursion or a loop the pass added
+    /// stops where it did before, and that end stands as the mismatch.
+    fn judged(&self, output: &Module, resume: Resume) -> Judged {
+        let plan = (self.plan.clone(), TRANSFORMED_FUEL);
+        let mut runs = mirrored_runs(self.engines, &self.plain, output, resume, plan);
         let mut reason = self.reason(&runs);
-        let mut stack = TRANSFORMED_STACK;
-        for _ in 0..OVERFLOW_ROUNDS {
-            let Some(short) = overflowed_short(&runs, reason.as_ref()) else {
+        let mut budget = Budget {
+            stack: TRANSFORMED_STACK,
+            fuel: TRANSFORMED_FUEL,
+        };
+        for _ in 0..SHORT_ROUNDS {
+            let Some((short, grown)) = budget.grown(&runs, reason.as_ref()) else {
                 break;
             };
-            stack *= STACK_FACTOR;
-            let deeper = on_stack(stack, || self.deeper(resume, stack));
-            let deeper_reason = self.reason(&deeper);
-            let stuck = overflowed_short(&deeper, deeper_reason.as_ref())
-                .is_some_and(|actual| !further(actual, short));
+            let retried = on_stack(grown.stack, || self.retried(resume, grown));
+            let retried_reason = self.reason(&retried);
+            let stuck = grown
+                .grown(&retried, retried_reason.as_ref())
+                .is_some_and(|(actual, _)| !further(actual, short));
             if stuck {
                 break;
             }
-            (runs, reason) = (deeper, deeper_reason);
+            (runs, reason, budget) = (retried, retried_reason, grown);
         }
-        (runs, reason)
+        let fuel_retries = (budget.fuel / TRANSFORMED_FUEL).ilog(FUEL_FACTOR);
+        Judged {
+            runs,
+            reason,
+            fuel_retries,
+        }
+    }
+}
+
+/// The runs a comparison judged, the mismatch if any, and how many times the run ran again with
+/// more fuel.
+struct Judged {
+    runs: Runs,
+    reason: Option<Reason>,
+    fuel_retries: u32,
+}
+
+/// The WebAssembly stack and fuel a transformed run gets.
+#[derive(Clone, Copy)]
+struct Budget {
+    stack: usize,
+    fuel: u64,
+}
+
+impl Budget {
+    /// Where a run stopped when its own stack overflow or its running out of fuel is the
+    /// mismatch, and the larger budget that may take a faithful run further.
+    fn grown(self, runs: &Runs, reason: Option<&Reason>) -> Option<(Stop, Budget)> {
+        if let Some(short) = overflowed_short(runs, reason) {
+            let stack = self.stack * STACK_FACTOR;
+            return Some((short, Budget { stack, ..self }));
+        }
+        if reason.is_none() || runs.actual.end != End::OutOfFuel {
+            return None;
+        }
+        let fuel = self.fuel * FUEL_FACTOR;
+        Some((runs.actual.stop(), Budget { fuel, ..self }))
     }
 }
 
@@ -1199,10 +1267,16 @@ pub fn compare_with(
     let mut compared = Compared {
         comparison: Comparison::Prefix,
         mirrored: false,
+        fuel_retries: 0,
     };
     for resume in [Resume::SameInstance, Resume::FreshInstance] {
-        let (runs, reason) = comparer.judged(&module, resume);
+        let Judged {
+            runs,
+            reason,
+            fuel_retries,
+        } = comparer.judged(&module, resume);
         compared.mirrored |= runs.regrown.is_some();
+        compared.fuel_retries = compared.fuel_retries.max(fuel_retries);
         if let Some(reason) = reason {
             return Err(Mismatch {
                 resume,
@@ -1220,25 +1294,47 @@ pub fn compare_with(
     Ok(compared)
 }
 
-/// Every combination of the encoding levers, each with copies split only above the default
-/// threshold (so small programs keep whole copies) and with every copy split.
-pub fn all_options() -> [wafflify::TransformOptions; 4] {
-    let split = [wafflify::SPLIT_COPIES_ABOVE, 0];
+/// Every combination of the encoding levers, each with the default thresholds (so small
+/// programs keep whole copies), with every copy split, and with every copy split and outlined
+/// wherever it can be.
+pub fn all_options() -> [wafflify::TransformOptions; 6] {
+    let thresholds = [
+        (wafflify::SPLIT_COPIES_ABOVE, wafflify::OUTLINE_ABOVE),
+        (0, wafflify::OUTLINE_ABOVE),
+        (0, 0),
+    ];
     [true, false]
         .map(|record_helpers| wafflify::Levers { record_helpers })
         .map(|levers| {
-            split.map(|split_copies_above| wafflify::TransformOptions {
-                levers,
-                split_copies_above,
-            })
+            thresholds.map(
+                |(split_copies_above, outline_above)| wafflify::TransformOptions {
+                    levers,
+                    split_copies_above,
+                    outline_above,
+                },
+            )
         })
         .as_flattened()
         .try_into()
-        .expect("four option sets")
+        .expect("six option sets")
+}
+
+/// The most times a faithful run under `options` may run again with more fuel. Outlining every
+/// run of a body (`outline_above` zero) makes each item a region whose call passes the frame's
+/// values in and out, so a hot loop can take tens of times the reference's instructions and use
+/// every round. Any other option set outlines only bodies over a threshold, in large regions, so
+/// a run that needs more than [`FUEL_RETRIES_ALLOWED`] retries there is a slowdown the tests
+/// should show.
+pub fn fuel_retries_allowed(options: &wafflify::TransformOptions) -> u32 {
+    if options.outline_above == 0 {
+        return SHORT_ROUNDS;
+    }
+    FUEL_RETRIES_ALLOWED
 }
 
 /// Transforms `wasm` under every option set and checks both resume paths against the reference
-/// run. Returns the reference outcome and the fork count.
+/// run, and that no run needed more fuel retries than its option set allows. Returns the
+/// reference outcome and the fork count.
 pub fn round_trip(wasm: &[u8]) -> (Outcome, u32) {
     let engine = engine();
     let expected = reference(&engine, wasm);
@@ -1246,10 +1342,15 @@ pub fn round_trip(wasm: &[u8]) -> (Outcome, u32) {
     for options in all_options() {
         let output = wafflify::transform(wasm, &options)
             .unwrap_or_else(|error| panic!("transform failed under {options:?}: {error}"));
-        assert_rewind_bodies_fit(&output);
-        let comparison = compare(&engine, wasm, &output.bytes, &expected)
+        assert_bodies_fit(wasm, &output);
+        let compared = compare_with(&engine, wasm, &output.bytes, &expected, Suspends::Captured)
             .unwrap_or_else(|mismatch| panic!("{options:?}: {mismatch:?}"));
-        let Comparison::Matched { forks: matched } = comparison else {
+        assert!(
+            compared.fuel_retries <= fuel_retries_allowed(&options),
+            "{options:?}: {} fuel retries",
+            compared.fuel_retries
+        );
+        let Comparison::Matched { forks: matched } = compared.comparison else {
             panic!("the reference didn't finish: {expected:?}");
         };
         forks = matched;
@@ -1257,15 +1358,11 @@ pub fn round_trip(wasm: &[u8]) -> (Outcome, u32) {
     (expected, forks)
 }
 
-/// The encoded size of every body on the rewind path (copies, restore prologues and resume
-/// bodies), by function index, read from the output's code section.
-pub fn rewind_body_sizes(output: &wafflify::Transformed) -> Vec<(u32, usize)> {
-    let stats = &output.stats;
-    let copies = stats.copy_base..stats.copy_base + stats.copy_count;
-    let resumes = stats.resume_base..stats.resume_base + stats.split_copies;
+/// Every defined function's encoded body size, by function index.
+pub fn body_sizes(wasm: &[u8]) -> Vec<(u32, usize)> {
     let mut imported = 0;
     let mut sizes = Vec::new();
-    for payload in wasmparser::Parser::new(0).parse_all(&output.bytes) {
+    for payload in wasmparser::Parser::new(0).parse_all(wasm) {
         match payload.expect("parse") {
             wasmparser::Payload::ImportSection(reader) => {
                 let imports = reader
@@ -1283,26 +1380,80 @@ pub fn rewind_body_sizes(output: &wafflify::Transformed) -> Vec<(u32, usize)> {
             _ => {}
         }
     }
+    sizes
+}
+
+/// The output's function ranges: rewind copies, resume bodies with the functions outlined from
+/// them and their prologues, and the functions outlined from normal bodies.
+fn ranges(stats: &wafflify::TransformStats) -> [core::ops::Range<u32>; 3] {
+    let copies = stats.copy_base..stats.copy_base + stats.copy_count;
+    let resumed = stats.resume_base + stats.split_copies + stats.outlined_functions;
+    let normal = resumed..resumed + stats.normal_outlined_functions;
+    [copies, stats.resume_base..resumed, normal]
+}
+
+/// The encoded size of every body on the rewind path (copies, restore prologues, resume bodies
+/// and the functions outlined from them), by function index.
+pub fn rewind_body_sizes(output: &wafflify::Transformed) -> Vec<(u32, usize)> {
+    let [copies, resumes, _] = ranges(&output.stats);
+    let mut sizes = body_sizes(&output.bytes);
     sizes.retain(|(index, _)| copies.contains(index) || resumes.contains(index));
     sizes
 }
 
-/// Fails when a body on the rewind path is over JavaScriptCore's optimizing-tier cutoff, or the
-/// stats disagree with the code section.
-pub fn assert_rewind_bodies_fit(output: &wafflify::Transformed) {
+fn over_cutoff(bytes: usize) -> bool {
+    bytes > wafflify::OPTIMIZING_TIER_MAX_BODY_BYTES as usize
+}
+
+/// Fails when a body on the rewind path, or a function outlined from a normal body, is over
+/// JavaScriptCore's optimizing-tier cutoff, when a normal body is over it though its input body
+/// was not, or when the stats disagree with the code section.
+pub fn assert_bodies_fit(input: &[u8], output: &wafflify::Transformed) {
     let sizes = rewind_body_sizes(output);
     let stats = &output.stats;
     assert_eq!(
         sizes.len() as u32,
-        stats.copy_count + stats.split_copies,
+        stats.copy_count + stats.split_copies + stats.outlined_functions,
         "rewind bodies in the code section"
     );
     let largest = sizes.iter().map(|(_, bytes)| *bytes).max().unwrap_or(0);
     assert_eq!(largest, stats.largest_rewind_body_bytes);
     let over: Vec<&(u32, usize)> = sizes
         .iter()
-        .filter(|(_, bytes)| *bytes > wafflify::OPTIMIZING_TIER_MAX_BODY_BYTES as usize)
+        .filter(|(_, bytes)| over_cutoff(*bytes))
         .collect();
     assert!(over.is_empty(), "rewind bodies over the cutoff: {over:?}");
     assert_eq!(stats.rewind_bodies_over_cutoff, 0);
+    assert_eq!(stats.cutoff_breaches, 0);
+    let inputs = body_sizes(input);
+    let outputs = body_sizes(&output.bytes);
+    let [_, _, outlined] = ranges(stats);
+    // Defined functions keep their order, so each input body pairs with the output body at
+    // its position.
+    let mut normal: Vec<(u32, usize, usize)> = inputs
+        .iter()
+        .zip(&outputs)
+        .map(|((_, input), (index, bytes))| (*index, *input, *bytes))
+        .collect();
+    normal.extend(
+        outputs
+            .iter()
+            .filter(|(index, _)| outlined.contains(index))
+            .map(|(index, bytes)| (*index, 0, *bytes)),
+    );
+    let largest = normal.iter().map(|(_, _, bytes)| *bytes).max().unwrap_or(0);
+    assert_eq!(largest, stats.largest_normal_body_bytes);
+    let over = normal
+        .iter()
+        .filter(|(_, _, bytes)| over_cutoff(*bytes))
+        .count() as u32;
+    assert_eq!(over, stats.normal_bodies_over_cutoff);
+    let crossed: Vec<&(u32, usize, usize)> = normal
+        .iter()
+        .filter(|(_, input, bytes)| over_cutoff(*bytes) && !over_cutoff(*input))
+        .collect();
+    assert!(
+        crossed.is_empty(),
+        "normal bodies over the cutoff: {crossed:?}"
+    );
 }

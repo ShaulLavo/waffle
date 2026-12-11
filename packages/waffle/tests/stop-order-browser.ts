@@ -1,6 +1,7 @@
 import { createRuntime, type RuntimeSupervisor } from "../runtime.js";
 import { pageRootClient } from "./fixtures/page-root-client.js";
 import { stopOrderModule } from "./fixtures/stop-order-wasm.js";
+import { publishHostSpawn } from "../proc/owner/host-spawn.js";
 
 // docs/host-abi.md, "Stop polling": the broker selects SIGKILL, waits a bounded time for the
 // guest to unwind, and only then calls terminate(). On WebKit, terminate() landing while a
@@ -119,7 +120,7 @@ export async function stopOrder(options: StopOrderOptions): Promise<StopOrderRep
     const client = connect(service);
     const supervisor: RuntimeSupervisor = await service.ready();
     for (let run = 0; run < options.repetitions; run++) {
-      const pid = await client.spawnAsync(root.pid, {
+      const pid = await publishHostSpawn(client, root.pid, {
         executable: "/spin",
         argv: ["spin"],
         env: {},
