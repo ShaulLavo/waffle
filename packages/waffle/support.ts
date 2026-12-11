@@ -55,7 +55,7 @@ async function probeWorker(): Promise<Pick<RuntimeSupport, "worker" | "sharedArr
 
 function postWorkerProbe(worker: Worker): Int32Array | undefined {
   try {
-    const cells = new Int32Array(new SharedArrayBuffer(4))
+    const cells = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT))
     Atomics.store(cells, PROBE_CELL, PROBE_SEED)
     worker.postMessage(cells)
     return cells

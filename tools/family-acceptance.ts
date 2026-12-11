@@ -7,6 +7,7 @@ import {
   type ProcessExit,
   type RuntimeSupervisor,
   publishHostSpawn,
+  Signal,
 } from "@waffle-os/runtime/adapter/host"
 import {
   DescriptorTable,
@@ -184,6 +185,14 @@ function expectBytes(actual: Uint8Array, expected: string | Uint8Array, label: s
 function expectExit(exit: ProcessExit, code: number) {
   assert(
     exit.kind === "exited" && exit.code === code,
+    `Unexpected process exit: ${JSON.stringify(exit)}`,
+  )
+}
+
+/** A signal's default action ended the process; its wait status is 128 plus the signal. */
+function expectSignaled(exit: ProcessExit, signal: number) {
+  assert(
+    exit.kind === "signaled" && exit.code === signal && exit.status === 128 + signal,
     `Unexpected process exit: ${JSON.stringify(exit)}`,
   )
 }
@@ -722,7 +731,8 @@ async function interruption(session: FamilyAcceptanceSession) {
     const running = await session.spawn(request(["cat"], "/", [{ child: 0, parent: stdin }]))
     await session.waitForOutput("first\n")
     await running.interrupt()
-    expectExit(await running.exit, 130)
+    // cat leaves SIGINT at its default action, so the signal ends it.
+    expectSignaled(await running.exit, Signal.SIGINT)
   } finally {
     writer.close?.()
   }

@@ -373,12 +373,16 @@ export const StageContextFlagBit = objectFreeze({
    * kind, and one the parent does not hold is skipped (a spawn's file actions may name any fd).
    */
   HELD_FDS: 1 << 8,
+  /** The payload ends with the child's image frame (`vfs/kernel/image-record.ts`). */
+  WITH_IMAGE: 1 << 9,
 } as const)
 
 export const SpawnFdsFlagBit = objectFreeze({
   WITH_INCARNATIONS: 1 << 0,
   /** Each entry also names the child fd the clone lands at (`(fd, incarnation, target)` words). */
   WITH_TARGETS: 1 << 1,
+  /** The frame opens with the child's image frame, padded to a word, before the fd words. */
+  WITH_IMAGE: 1 << 2,
 } as const)
 
 /** Positive signed 31-bit ceiling for serial authority-lane request incarnations (`1..0x7fffffff`). */

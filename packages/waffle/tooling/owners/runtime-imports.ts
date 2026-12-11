@@ -13,7 +13,7 @@ import {
 import type { DescriptorControl, FileSystem } from "../../core/filesystem.ts"
 import { Wasi } from "../../core/wasi.ts"
 import { installLibcProfile } from "../../core/wasi/libc-profile.ts"
-import { MEMBER_CELL_WORDS } from "../../group/protocol.ts"
+import { MEMBER_CELL_BYTES } from "../../group/protocol.ts"
 import { NET_LANE_BYTES } from "../../browser/net/socket-lane-layout.ts"
 import { PipePublicationRegistry } from "../../proc/pipes.ts"
 import { createWorkerProcessTransport, workerProcessState } from "../../proc/worker-client.ts"
@@ -275,7 +275,7 @@ async function runtimeShmSites(documented: readonly string[]): Promise<RuntimeIm
         memoryGroup: {
           memory: new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true }),
           port: groupChannel.port1,
-          reply: new SharedArrayBuffer(MEMBER_CELL_WORDS * 4),
+          reply: new SharedArrayBuffer(MEMBER_CELL_BYTES),
           control: new SharedArrayBuffer(64),
           index: 0,
           watches: 0,

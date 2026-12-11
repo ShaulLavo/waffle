@@ -10,6 +10,7 @@ import { createWorkerProcessTransport } from "../../proc/worker-client.ts"
 import { captureNativeReturn, captureProcessObserver } from "../../proc/observation.ts"
 import { createTestIdentity as createFilesystemIdentity } from "./vfs-test-identity.ts"
 import { testReservations } from "./shared-memory-platform.ts"
+import { noRootRecord } from "./unused-process-filesystem.js"
 
 function fixture() {
   const identities = new ProcessIdentityAllocator()
@@ -21,6 +22,7 @@ function fixture() {
     registry: new ExecutableRegistry(),
     filesystem: {
       serveKernelEndpoints: () => Promise.resolve(),
+      initProcessCwd: noRootRecord,
       connect() {
         throw new Error("No filesystem connection is needed")
       },

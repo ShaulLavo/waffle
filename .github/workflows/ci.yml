@@ -265,6 +265,12 @@ jobs:
               - "tools/program-locales/**"
               - "tools/family-acceptance.ts"
               - "tools/family-browser*.ts"
+              - "tools/family-packed.ts"
+              - "tools/family-packed-app.ts"
+              - "tools/search-packed-programs.ts"
+              - "tools/family-integration.ts"
+              - "tools/test-assert.ts"
+              - "packages/base/**"
               - "tools/tsconfig.programs.json"
               - "packages/grep/tests/fixtures/grep-usage-cases.json"
               - "packages/ripgrep/tests/helpers/rg-fixtures.ts"
@@ -363,6 +369,16 @@ jobs:
               - "tools/waffle-family-metadata.ts"
               - "tools/family-acceptance.ts"
               - "tools/family-browser*.ts"
+              - "tools/family-packed.ts"
+              - "tools/family-packed-app.ts"
+              - "tools/search-packed-programs.ts"
+              - "tools/family-integration.ts"
+              - "tools/test-assert.ts"
+              - "packages/base/**"
+              - "packages/findutils/provenance/bash/tests/helpers/find-cases.ts"
+              - "packages/coreutils/fixtures/cut-tr.json"
+              - "packages/grep/tests/fixtures/grep-usage-cases.json"
+              - "packages/ripgrep/tests/helpers/rg-fixtures.ts"
               - "tools/tsconfig.programs.json"
               - "packages/waffle/**"
               - "packages/sed/**"
@@ -407,6 +423,12 @@ jobs:
               - "tools/program-locales/**"
               - "tools/family-acceptance.ts"
               - "tools/family-browser*.ts"
+              - "tools/family-packed.ts"
+              - "tools/family-packed-app.ts"
+              - "tools/search-packed-programs.ts"
+              - "tools/family-integration.ts"
+              - "tools/test-assert.ts"
+              - "packages/base/**"
               - "tools/tsconfig.programs.json"
               - "packages/coreutils/fixtures/cut-tr.json"
               - "packages/grep/tests/fixtures/grep-usage-cases.json"
@@ -444,6 +466,14 @@ jobs:
               - "tools/waffle-family-metadata.ts"
               - "tools/family-acceptance.ts"
               - "tools/family-browser*.ts"
+              - "tools/family-packed.ts"
+              - "tools/family-packed-app.ts"
+              - "tools/search-packed-programs.ts"
+              - "tools/family-integration.ts"
+              - "tools/test-assert.ts"
+              - "packages/base/**"
+              - "packages/findutils/provenance/bash/tests/helpers/find-cases.ts"
+              - "packages/coreutils/fixtures/cut-tr.json"
               - "tools/search-wasi.test.ts"
               - "tools/tsconfig.programs.json"
               - "packages/waffle/**"
@@ -2520,6 +2550,13 @@ jobs:
           bun run --cwd packages/coreutils test:nl:wasi
           CLEAR_PACKAGE_ARCHIVE="$archive" bun run --cwd packages/coreutils test:clear:wasi
           COREUTILS_PACKAGE_ARCHIVE="$archive" bun run --cwd packages/coreutils test:cwd:wasi
+      - name: Run the family acceptance against the packed tarballs
+        if: needs.artifacts.outputs.coreutils == 'true' && needs.artifacts.outputs.findutils == 'true' && needs.artifacts.outputs.search == 'true' && needs.artifacts.outputs.sed == 'true'
+        env:
+          PROGRAM_CONSUMER_SCRATCH: ${{ runner.temp }}
+        run: |
+          bun run programs:pack
+          bun run programs:packed
       # Family acceptance in Chromium needs every base family built above. It runs after the
       # package tests, as the site smoke check does: the shared browser cache also restores WebKit
       # and Firefox without their system packages.
