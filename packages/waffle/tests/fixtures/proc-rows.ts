@@ -54,16 +54,23 @@ export function procRows(rootPid: number, rootContext: number, capacity = 8) {
     },
     /**
      * A fork child of the root that exits without exec, published as the owner's `FORK_EXIT`
-     * publishes it: a zombie whose row names no context.
+     * publishes it: a zombie whose row names the root image's context, which the child ran a
+     * copy of.
      */
     forkExited(pid: number, code: number): Handle {
       reserveDirectoryTerminalCredit(root.directory)
       const { slot } = reserveDirectoryForkRow(root.directory, pid)
       activateDirectoryTerminalCredit(root.directory)
-      const published = publishReservedDirectoryRow(root, slot, pid, {
-        kind: RowPublishKind.PRESET_OUTCOME,
-        outcome: { kind: ProcessExitKind.EXITED, code },
-      })
+      const published = publishReservedDirectoryRow(
+        root,
+        slot,
+        pid,
+        {
+          kind: RowPublishKind.PRESET_OUTCOME,
+          outcome: { kind: ProcessExitKind.EXITED, code },
+        },
+        { contextKey: rootContext },
+      )
       return { ...root, ...published }
     },
     /** The owner's exec commit: the row now names the successor's context. */

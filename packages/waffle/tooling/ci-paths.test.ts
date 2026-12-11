@@ -1930,20 +1930,142 @@ test("leaf filters stay isolated from unrelated packages", () => {
     expect(selected("checksums", `packages/waffle/${path}`), path).toBe(true)
 })
 
-test("every browser runner step keeps its scratch under the runner's temp directory", () => {
-  // BrowserRunnerLifecycle puts its profiles and bundles under STORAGE_SCRATCH_ROOT; a hosted
-  // runner cannot create the local default.
-  const commands = ["bun run test:browser", "bun run programs:browser"]
+/** Package scripts that start BrowserRunnerLifecycle runners, keyed by package directory. */
+const lifecycleSuites: Readonly<Record<string, readonly string[]>> = {
+  ".": ["test:browser", "programs:browser"],
+  "packages/waffle": ["test:browser"],
+}
+/**
+ * Directly launched runners that take their scratch from a variable of their own. Every other
+ * runner needs STORAGE_SCRATCH_ROOT. An import closure cannot decide this: shared helpers such as
+ * tests/isolated-page-runner.ts import the lifecycle and pass it their own root, so nearly every
+ * runner's closure reaches it.
+ */
+const ownScratchRoots: Readonly<Record<string, string>> = {
+  "packages/waffle/tests/c-threads-runtime-browser-runner.ts": "PROCESS_SCRATCH_ROOT",
+  "packages/waffle/tests/dns-browser-runner.ts": "WASI_LIBC_SCRATCH_ROOT",
+  "packages/waffle/tests/fork-libc-browser-runner.ts": "WASI_LIBC_SCRATCH_ROOT",
+  "packages/waffle/tests/libc-fixture-browser-runner.ts": "WASI_LIBC_SCRATCH_ROOT",
+  "packages/waffle/tests/signal-libc-browser-runner.ts": "WASI_LIBC_SCRATCH_ROOT",
+  "packages/waffle/tests/udp-egress-browser-runner.ts": "WASI_LIBC_SCRATCH_ROOT",
+  "packages/waffle/tests/udp-relay-browser-runner.ts": "WASI_LIBC_SCRATCH_ROOT",
+}
+const RUNNER_ENTRY = /(?:-browser-runner|\/family-browser)\.ts$/
+
+/** One `bun` invocation in a step: the directory it runs in and the script or file it starts. */
+interface BunLaunch {
+  readonly cwd: string
+  readonly script?: string
+  readonly file?: string
+}
+
+/** A directory relative to the repository root, without a trailing separator. */
+function directoryUnder(base: string, path: string): string {
+  return join(base, path).replace(/(?<=.)\/+$/, "")
+}
+
+/**
+ * The first operand after any `--cwd` and `run` is the file or package script `bun` starts.
+ * Bun's own subcommands (`install`, `test`, `x`) read as scripts no suite is named after.
+ */
+function bunLaunch(args: readonly string[], workingDirectory: string): BunLaunch {
+  let cwd = workingDirectory
+  let run = false
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index]!
+    if (arg === "--cwd") cwd = directoryUnder(workingDirectory, args[++index] ?? "")
+    else if (arg.startsWith("--cwd="))
+      cwd = directoryUnder(workingDirectory, arg.slice("--cwd=".length))
+    else if (arg === "run" && !run) run = true
+    else if (!arg.startsWith("-") && arg.endsWith(".ts")) return { cwd, file: arg }
+    else if (!arg.startsWith("-")) return { cwd, script: arg }
+  }
+  return { cwd }
+}
+
+/**
+ * Every `bun` invocation in a step's script, one per command, with its working directory.
+ * Backslash line continuations are joined first. A command held in a shell variable, or
+ * started by a script the step calls, is not followed.
+ */
+function bunLaunches(step: Readonly<Record<string, unknown>>): BunLaunch[] {
+  const workingDirectory = directoryUnder(".", String(step["working-directory"] ?? ""))
+  const run = String(step.run ?? "").replaceAll(/\\\n/g, " ")
+  return Array.from(run.matchAll(/\bbun((?:[ \t]+[^\s|;&]+)+)/g), (match) =>
+    bunLaunch(match[1]!.trim().split(/[ \t]+/), workingDirectory),
+  )
+}
+
+/** The variable a launch's browser scratch comes from, or undefined when it starts no runner. */
+function scratchVariable(launch: BunLaunch): string | undefined {
+  if (launch.file !== undefined) {
+    const path = join(launch.cwd, launch.file)
+    if (!RUNNER_ENTRY.test(`/${path}`)) return undefined
+    return ownScratchRoots[path] ?? "STORAGE_SCRATCH_ROOT"
+  }
+  const suites = lifecycleSuites[launch.cwd] ?? []
+  return launch.script !== undefined && suites.includes(launch.script)
+    ? "STORAGE_SCRATCH_ROOT"
+    : undefined
+}
+
+/** The scratch variables a step's browser runners read. */
+function scratchVariables(step: Readonly<Record<string, unknown>>): string[] {
+  return bunLaunches(step).flatMap((launch) => scratchVariable(launch) ?? [])
+}
+
+test("browser suite steps keep their scratch under the runner's temp directory", () => {
+  // String-based: the suites spawn their runners by path, so no import graph names them.
+  for (const [directory, scripts] of Object.entries(lifecycleSuites)) {
+    const manifest = JSON.parse(readFileSync(join(repoRoot, directory, "package.json"), "utf8"))
+    for (const script of scripts)
+      expect(record(record(manifest).scripts)[script], `${directory} ${script}`).toBeDefined()
+  }
+  for (const path of Object.keys(ownScratchRoots))
+    expect(existsSync(join(repoRoot, path)), path).toBe(true)
   const steps = Object.values(jobs).flatMap((job) => {
     const jobSteps = record(job).steps
     return Array.isArray(jobSteps) ? jobSteps.map(record) : []
   })
-  const runners = steps.filter((step) =>
-    commands.some((command) => String(step.run ?? "").includes(command)),
-  )
-  expect(runners.length).toBeGreaterThanOrEqual(3)
-  for (const step of runners)
-    expect(record(step.env).STORAGE_SCRATCH_ROOT, String(step.name)).toBe("${{ runner.temp }}")
+  const storage = steps.filter((step) => scratchVariables(step).includes("STORAGE_SCRATCH_ROOT"))
+  expect(storage.length).toBeGreaterThanOrEqual(3)
+  for (const step of steps)
+    for (const variable of scratchVariables(step))
+      expect(record(step.env)[variable], `${String(step.name)} ${variable}`).toBe(
+        "${{ runner.temp }}",
+      )
+  const reads = (run: string, workingDirectory?: string) =>
+    scratchVariables({ run, "working-directory": workingDirectory })
+  for (const run of [
+    "bun run test:browser 2>&1 | tee protocol.log",
+    "bun run --cwd packages/waffle test:browser",
+    "bun run --cwd=packages/waffle test:browser",
+    "bun --cwd packages/waffle run test:browser",
+    "bun run programs:browser",
+    "bun tools/family-browser.ts",
+    "bun packages/waffle/tests/notification-fairness-browser-runner.ts chromium",
+    "bun packages/waffle/tests/gpu-async-browser-runner.ts chromium",
+  ])
+    expect(reads(run), run).toEqual(["STORAGE_SCRATCH_ROOT"])
+  expect(reads("bun run test:browser", "packages/waffle")).toEqual(["STORAGE_SCRATCH_ROOT"])
+  expect(reads("bun tests/tty-browser-runner.ts", "packages/waffle")).toEqual([
+    "STORAGE_SCRATCH_ROOT",
+  ])
+  expect(reads("bun packages/waffle/tests/c-threads-runtime-browser-runner.ts")).toEqual([
+    "PROCESS_SCRATCH_ROOT",
+  ])
+  expect(reads("bun packages/waffle/tests/dns-browser-runner.ts chromium")).toEqual([
+    "WASI_LIBC_SCRATCH_ROOT",
+  ])
+  // Trailing separators, line continuations and Bun's script shorthand.
+  expect(reads("bun run --cwd packages/waffle/ test:browser")).toEqual(["STORAGE_SCRATCH_ROOT"])
+  expect(reads("bun run test:browser", "packages/waffle/")).toEqual(["STORAGE_SCRATCH_ROOT"])
+  expect(reads("bun run \\\n  test:browser")).toEqual(["STORAGE_SCRATCH_ROOT"])
+  expect(reads("bun test:browser")).toEqual(["STORAGE_SCRATCH_ROOT"])
+  // Python's browser gates run their own Playwright pages.
+  expect(reads("bun run --cwd packages/python test:browser -- chromium")).toEqual([])
+  expect(reads("bun run test:browser -- chromium", "packages/python")).toEqual([])
+  expect(reads("bun install --frozen-lockfile && bun test tests/vfs.test.ts")).toEqual([])
 })
 
 test("family acceptance runs in Chromium after the packed run, with the browser jobs' Chromium", () => {
@@ -1971,10 +2093,13 @@ test("family acceptance runs in Chromium after the packed run, with the browser 
   expect(programsSteps[keyIndex]?.if).toBe("needs.artifacts.outputs.family_acceptance == 'true'")
   expect(restoreIndex).toBeGreaterThan(keyIndex)
   // The browser jobs' cache key, so the Chromium download is shared.
-  for (const steps of [browserParallelSteps, browserWebkitSteps])
-    expect(programsSteps[keyIndex]?.run).toBe(
-      steps.find((step) => step.id === "playwright-cache")?.run,
-    )
+  // Every copy of the cache-key script matches, so each restore finds the browser jobs' cache.
+  const keyScripts = [
+    browserParallelSteps.find((step) => step.id === "playwright-cache"),
+    browserWebkitSteps.find((step) => step.id === "playwright-cache"),
+    coreSteps.find((step) => step.id === "site-playwright-cache"),
+  ]
+  for (const step of keyScripts) expect(programsSteps[keyIndex]?.run).toBe(step?.run)
   expect(record(programsSteps[restoreIndex]?.with).key).toBe(
     "${{ steps.family-playwright-cache.outputs.key }}",
   )
