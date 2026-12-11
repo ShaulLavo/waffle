@@ -1,6 +1,6 @@
 /** Diagnostic text for a thrown or reported value whose type the test does not know. */
 export function describeValue(value: unknown): string {
-  if (value instanceof Error) return `${value.name}: ${value.message}`
+  if (value instanceof Error) return String(value)
   switch (typeof value) {
     case "string":
       return value
@@ -19,7 +19,9 @@ export function describeValue(value: unknown): string {
 
 function objectText(value: object): string {
   try {
-    return JSON.stringify(value)
+    // `undefined` when `toJSON` returns no JSON value.
+    const text: string | undefined = JSON.stringify(value)
+    return text ?? Object.prototype.toString.call(value)
   } catch {
     return Object.prototype.toString.call(value)
   }

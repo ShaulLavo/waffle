@@ -4,7 +4,6 @@ import { createRing } from "../browser/net/ring.js"
 import { AGAIN, ERROR, OK, UNSUPPORTED } from "../browser/net/protocol.js"
 import { NetHost } from "../browser/net/host.js"
 import type { AttachedSocketScope } from "../browser/net/unix-paths.js"
-import type { SocketBinding } from "../core/filesystem.js"
 import type { VfsIdentity } from "../vfs/runtime-bridge.js"
 import { disposeLive, Guest, live, readEnd } from "./network-unix-support.js"
 
@@ -12,6 +11,37 @@ const noFetch = async () => {
   throw Error("External fetch forbidden")
 }
 const EIO = 29
+
+function stringArg(args: readonly unknown[], index: number): string {
+  const value = args[index]
+  if (typeof value !== "string")
+    throw new TypeError(`Socket scope argument ${index} is not a string`)
+  return value
+}
+
+function numberArg(args: readonly unknown[], index: number): number {
+  const value = args[index]
+  if (typeof value !== "number")
+    throw new TypeError(`Socket scope argument ${index} is not a number`)
+  return value
+}
+
+function booleanArg(args: readonly unknown[], index: number): boolean {
+  const value = args[index]
+  if (typeof value !== "boolean") {
+    throw new TypeError(`Socket scope argument ${index} is not a boolean`)
+  }
+  return value
+}
+
+/** The `ino` of the `SocketBinding` argument at `index`. */
+function bindingInoArg(args: readonly unknown[], index: number): number {
+  const value = args[index]
+  if (typeof value !== "object" || value === null || !("ino" in value)) {
+    throw new TypeError(`Socket scope argument ${index} is not a socket binding`)
+  }
+  return numberArg([value.ino], 0)
+}
 
 /** A fake socket-only FS session: names and leases only. The real walk, permissions and
  * exact-edge cleanup are covered against the real filesystem in network-unix-fs.test.ts. */
@@ -28,8 +58,10 @@ class FakeTree {
   attaches = 0
   scope(rootIno: number): AttachedSocketScope {
     this.attaches++
-    const calls: Record<string, (...args: never[]) => Promise<unknown>> = {
-      bindSocketPath: async (_root: number, path: string, lease: number) => {
+    const calls: Record<string, (args: readonly unknown[]) => Promise<unknown>> = {
+      bindSocketPath: async (args) => {
+        const path = stringArg(args, 1)
+        const lease = numberArg(args, 2)
         this.onBind?.()
         await this.gate
         // The kernel's bind answers an occupied name with EADDRINUSE (3), as Linux does.
@@ -38,24 +70,23 @@ class FakeTree {
         this.nodes.set(path, { kind: "socket", ino, lease })
         return { binding: { node: ino, parent: 0, ino, parentIno: rootIno }, name: path }
       },
-      connectSocket: async (_root: number, path: string) => {
-        const node = this.nodes.get(path)
+      connectSocket: async (args) => {
+        const node = this.nodes.get(stringArg(args, 1))
         if (!node) return { error: 44 }
         return node.kind === "socket" ? { ino: node.ino } : { error: 14 }
       },
-      unbindSocket: async (
-        binding: SocketBinding,
-        name: string,
-        lease: number,
-        unlink: boolean,
-      ) => {
+      unbindSocket: async (args) => {
+        const bindingIno = bindingInoArg(args, 0)
+        const name = stringArg(args, 1)
+        const lease = numberArg(args, 2)
+        const unlink = booleanArg(args, 3)
         this.unbinds.push({ path: name, unlink })
         if (this.failUnbinds > 0) {
           this.failUnbinds--
           return EIO
         }
         const node = this.nodes.get(name)
-        if (node?.ino !== binding.ino || node.lease !== lease) return 44
+        if (node?.ino !== bindingIno || node.lease !== lease) return 44
         if (unlink) this.nodes.delete(name)
         return 0
       },
@@ -64,7 +95,11 @@ class FakeTree {
       root: 0,
       rootIno,
       client: {
-        asyncCall: (operation, args) => calls[operation]!(...(args as never[])),
+        asyncCall: (operation, args) => {
+          const call = calls[operation]
+          if (!call) throw new Error(`Unexpected socket scope call ${operation}`)
+          return call(args)
+        },
         dispose: () => this.closed++,
       },
     }
