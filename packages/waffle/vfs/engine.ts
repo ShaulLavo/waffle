@@ -42,6 +42,7 @@ import {
   type WasiEngineHost,
 } from "./engine-helpers.js"
 export type { RetainedDirRef, WasiEngineHost } from "./engine-helpers.js"
+import { fenceUnmount, type UnmountOptions } from "./engine-unmount.js"
 import { Errno, VfsErrnoError, isVfsErrnoError } from "./errno.js"
 import { VfsLockManager } from "./locks.js"
 import {
@@ -122,39 +123,6 @@ export interface MountDriverOptions {
   readonly noexec?: boolean
   readonly nodev?: boolean
   readonly createMountPoint?: boolean
-}
-
-// Allow the same time for a final storage sync as the default filesystem shutdown wait.
-const UNMOUNT_COMMIT_TIMEOUT_MS = 10_000
-
-/** Options for {@link VfsEngine.unmount}. */
-interface UnmountOptions {
-  /** Detach a referenced mount instead of failing with EBUSY. */
-  readonly detach?: boolean
-  /** Runs inside the mutation, after new references are fenced, when nothing references the mount. */
-  readonly beforeDriverRelease?: () => Promise<void>
-  /** Limit the time the final commit can hold the mutation queue. */
-  readonly commitTimeoutMs?: number
-}
-
-/**
- * Diskfs keeps any outstanding I/O. A late completion cannot detach the mount, and
- * the next unmount syncs again to cover writes admitted since the timeout.
- */
-async function commitBeforeDetach(
-  commit: Promise<void>,
-  timeoutMs = UNMOUNT_COMMIT_TIMEOUT_MS,
-): Promise<void> {
-  const expired = Promise.withResolvers<never>()
-  const timer = setTimeout(
-    () => expired.reject(new VfsErrnoError(Errno.EIO, "Unmount commit timed out. Mount retained")),
-    timeoutMs,
-  )
-  try {
-    await Promise.race([commit, expired.promise])
-  } finally {
-    clearTimeout(timer)
-  }
 }
 
 export interface VfsEngineOptions {
@@ -389,22 +357,8 @@ export class VfsEngine {
     return this.runSerializedMutation(async () => {
       const node = this.mounts.get(id)
       if (!node) throw new VfsErrnoError(Errno.ENOENT, "Unknown mount id")
-      if (node.children.size > 0) {
-        throw new VfsErrnoError(Errno.EBUSY, "Mount has active child mounts")
-      }
-      if (node.refCount > 0 && !options?.detach) {
-        throw new VfsErrnoError(Errno.EBUSY, "Mount is busy (active open files or capabilities)")
-      }
-      // Fence new references until the store commits or we reopen the mount for retry.
-      node.unmounting = true
-      if (node.refCount === 0 && options?.beforeDriverRelease) {
-        try {
-          await commitBeforeDetach(options.beforeDriverRelease(), options.commitTimeoutMs)
-        } catch (err) {
-          node.unmounting = false
-          throw err
-        }
-      }
+      const commit = fenceUnmount(node, options)
+      if (commit) await commit
       if (node.refCount > 0 && !options?.detach) {
         node.unmounting = false
         throw new VfsErrnoError(Errno.EBUSY, "Mount became busy during unmount")
