@@ -113,7 +113,8 @@ async function sendLoop(
     // which signals; unix_stream_sendmsg reports ENOTCONN.
     if (ep.state !== SocketState.Connected)
       return doneReply(ep.domain === NET_DOMAIN_UNIX ? ENOTCONN : EPIPE)
-    if (payload.byteLength === 0) return doneReply(ep.shutWr ? EPIPE : 0, 0)
+    // An empty send still fails once sends are shut, as Linux checks before it looks at the size.
+    if (payload.byteLength === 0) return doneReply(ep.sendsShut() ? EPIPE : 0, 0)
     const res = ep.writeBytes(payload)
     if (res.kind === SocketCallResult.Sent) {
       return doneReply(0, res.count, nonBlock ? NET_SEND_FLAG_NONBLOCK : 0)
