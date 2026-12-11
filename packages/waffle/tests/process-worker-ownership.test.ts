@@ -1172,6 +1172,7 @@ test("accepted separate-job spawns keep their descriptors after the parent job i
   f.owner.deliver()
   await f.owner.admitted(childPid)
   await f.supervisor.start(childPid)
+  expect(f.supervisor.get(childPid)!.parentPid).toBe(ownerPid)
   expect(f.contexts.get(childPid)!.descriptors.get(19)!.resource.kind).toBe("directory")
   expect(counts[0]).toBe(1)
   const child = f.client(f.broker.get(childPid)!)

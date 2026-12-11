@@ -1,7 +1,7 @@
 // Supervisor-side reservation features that only `reserveSpawn` reaches: caller-chosen pids, jobs
-// and signal cells, and descriptor bindings the supervisor inherits itself. Production admits
-// every child through the process owner (see process-core.test.ts), so these go with
-// `reserveSpawn`.
+// and signal cells, descriptor bindings the supervisor inherits itself, and owned-job lifetimes
+// the supervisor keeps itself rather than in a shared directory row. Production admits every child
+// through the process owner (see process-core.test.ts), so these go with `reserveSpawn`.
 import { expect, test } from "bun:test"
 import { controlLoad } from "../proc/control.js"
 import {
@@ -22,6 +22,7 @@ import {
   SignalMaskHow,
 } from "../proc/signals.js"
 import { startChild } from "./support/spawn.js"
+import { readOutcome } from "../proc/outcome.js"
 
 const module = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]))
 const request = (overrides: Partial<SpawnRequest> = {}): SpawnRequest => ({
@@ -323,4 +324,20 @@ test("failed endpoint inheritance removes only the reservation's new empty job",
   expect(released).toBe(2)
   expect(supervisor.job(job)!.members.has(child)).toBe(true)
   supervisor.dispose()
+})
+
+// On the owner path the job is shared, and the broker's pump mirrors the disarm: see "a page pump
+// mirrors a shared ordinary disarm into the host job record" in owned-job-cleanup.test.ts.
+test("ordinary owner exit disarms a supervisor-kept lifetime without killing its child", async () => {
+  const { supervisor, root } = fixture()
+  try {
+    const owner = supervisor.reserveSpawn(root, request())
+    const child = supervisor.reserveSpawn(owner, request({ jobLifetime: "caller-fatal" }))
+    supervisor.exit(owner, 128 + Signal.SIGKILL)
+    await supervisor.waitForExit(root, owner)
+    expect(supervisor.job(supervisor.jobOf(child))?.lifetimeState).toBe("disarmed")
+    expect(readOutcome(supervisor.get(child)!.outcome)).toBeNull()
+  } finally {
+    supervisor.dispose()
+  }
 })
