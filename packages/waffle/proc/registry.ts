@@ -22,6 +22,8 @@ export type ExecutionKind = (typeof ExecutionKind)[keyof typeof ExecutionKind]
 /** Page-owned registration, captured with the program, never decoded from guest metadata. */
 export interface AdapterExecution {
   readonly kind: ExecutionKind
+  /** The built-in launcher needs only the resolved module to reserve a replacement image. */
+  readonly preview1?: true
   readonly launch: (context: ProcessContext) => ProcessHandle | Promise<ProcessHandle>
 }
 

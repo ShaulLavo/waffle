@@ -1,4 +1,5 @@
-import type { StagedSuccessor } from "../../browser/process-broker/contracts.js"
+import type { ExecSelection } from "../../vfs/kernel/exec-successor.js"
+import type { ReservedSuccessor } from "../../browser/process-broker/contracts.js"
 import type { FsContextTable } from "../../vfs/kernel/process-table.js"
 import type { VfsKernelDispatcher } from "../../vfs/transport/kernel-dispatcher.js"
 import type { LaneSupervisor } from "../../vfs/transport/supervisor.js"
@@ -92,34 +93,34 @@ export function localProcessFilesystem(kernel: LocalKernel, ports: MessagePort[]
       const stagedPark = parks.get(identity.laneId)
       return { ...identity, port: attach(identity, identity.caller, park ?? stagedPark) }
     },
-    async stageSuccessor(
+    async reserveSuccessor(
       source: VfsIdentity,
-      keptFds: readonly number[],
-      _cwd?: string,
-      keptIncarnations?: readonly number[],
+      selection: ExecSelection,
+      cwd?: string,
       park?: { readonly sab: SharedArrayBuffer; release(): void },
-      targets?: readonly number[],
-    ): Promise<StagedSuccessor> {
+    ): Promise<ReservedSuccessor> {
       const identity = createProcessVfsIdentity(source)
       const table = kernel.processTable
-      const kernelFds = keptFds.length
-        ? await table.spawnProcess(
-            source.contextKey,
-            identity.contextKey,
-            keptFds,
-            0,
-            undefined,
-            keptIncarnations,
-            targets,
-          )
-        : []
-      const mode = keptFds.length ? "adopt" : "create"
-      const proc = table.claimSpawned(identity.contextKey, mode, source.contextKey, source.caller)
+      const kernelFds = await table.reserveExec(
+        source.contextKey,
+        identity.contextKey,
+        selection,
+        0,
+      )
+      const proc = table.claimSpawned(
+        identity.contextKey,
+        "adopt",
+        source.contextKey,
+        source.caller,
+      )
+      if (cwd === "/") await table.resetCwdToRoot(identity.contextKey)
+      else if (cwd !== undefined) await table.chdir(identity.contextKey, cwd)
       staged.set(identity.laneId, attach(identity, proc.caller, park))
       proc.pendingPort = undefined
       return {
         identity,
         kernelFds,
+        populate: () => table.populateExec(identity.contextKey),
         publish: () => table.publishProcess(identity.contextKey),
         rollback: async () => {
           revokeVfsIdentity(identity)

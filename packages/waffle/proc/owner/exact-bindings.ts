@@ -11,7 +11,6 @@ import {
   MapConstructor,
   SetConstructor,
   arrayAppend,
-  arraySort,
   mapDelete,
   mapForEach,
   mapGet,
@@ -322,15 +321,13 @@ export function exportExactSpawnBindings(
 }
 
 /**
- * Snapshot live descriptors for an exact-table `execve`: drop `FD_CLOEXEC`, reject surviving
- * sockets and endpoints no exec can carry, and compact surviving implicit preopens into holes >= 3
- * in ascending fd order.
+ * Describe transferable resources for admission. The kernel chooses the final set and
+ * compacts preopens from its own table when the successor is populated.
  */
 export function prepareExactExec(descriptors: DescriptorTable): ExactExecPlan {
   const snapshot = descriptors.snapshotAll()
-  const table = new MapConstructor<number, Descriptor>()
+  const entries: ExactExecEntry[] = []
   const keptFds: number[] = []
-  const preopenFds: number[] = []
   for (let index = 0; index < snapshot.length; index++) {
     const entry = snapshot[index]!
     if (entry.cloexec) continue
@@ -338,33 +335,13 @@ export function prepareExactExec(descriptors: DescriptorTable): ExactExecPlan {
       throw new ProcessError(ProcessErrno.NOTSUP, "socket inheritance is unsupported")
     }
     refuseUnmappable(entry.descriptor)
-    mapSet(table, entry.fd, entry.descriptor)
+    arrayAppend(entries, { fd: entry.fd, descriptor: entry.descriptor })
     arrayAppend(keptFds, entry.fd)
-    if (entry.descriptor.preopen !== undefined) arrayAppend(preopenFds, entry.fd)
-  }
-  for (let index = 0; index < preopenFds.length; index++) {
-    const current = preopenFds[index]!
-    let target = 3
-    while (target < current && mapHas(table, target)) target++
-    if (target >= current) continue
-    const descriptor = mapGet(table, current)!
-    mapDelete(table, current)
-    mapSet(table, target, descriptor)
-  }
-  const fds: number[] = []
-  mapForEach(table, (_descriptor, fd) => {
-    arrayAppend(fds, fd)
-  })
-  arraySort(fds, (a, b) => a - b)
-  const entries: ExactExecEntry[] = []
-  for (let index = 0; index < fds.length; index++) {
-    const fd = fds[index]!
-    arrayAppend(entries, { fd, descriptor: mapGet(table, fd)! })
   }
   return { entries, keptFds }
 }
 
-/** Export compacted `execve` descriptor entries into the successor transport. */
+/** Export proposed `execve` descriptor entries into the successor transport. */
 export function exportExactExecBindings(
   entries: readonly ExactExecEntry[],
   codec: WorkerDescriptorCodec,

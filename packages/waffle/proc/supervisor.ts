@@ -704,6 +704,7 @@ export class ProcessSupervisor {
     pid: number,
     staged: {
       request: ExecRequest
+      populate(): Promise<string | null | undefined>
       descriptors: DescriptorTable
       complete(result: number, error?: unknown): void
       install(): void
@@ -722,6 +723,7 @@ export class ProcessSupervisor {
     record.staging = undefined
     const image = record.image
     let discarded: Promise<void> | undefined
+    let population: Promise<string | null | undefined> | undefined
     let transferred = false
     const abort = new AbortController()
     let replacementLease: ExecutableLeaseHandle | undefined
@@ -735,6 +737,7 @@ export class ProcessSupervisor {
       image,
       request: snapshot({ ...staged.request, job: record.job }, { job: record.job }),
       descriptors: staged.descriptors,
+      populate: () => (population ??= staged.populate()),
       state: { phase: "resolving" },
       complete: staged.complete,
       install: (successor) => {
@@ -748,11 +751,15 @@ export class ProcessSupervisor {
       },
       discard: () => {
         if (transferred) return Promise.resolve()
-        return (discarded ??= Promise.resolve().then(() => staged.discard(staged.descriptors)))
+        return (discarded ??= Promise.resolve(population)
+          .catch(() => {})
+          .then(() => replacement.releaseImage?.())
+          .finally(() => staged.discard(staged.descriptors)))
       },
       releaseLease: releaseReplacementLease,
       cancel: async (error = new ProcessError(ProcessErrno.SRCH, "replacement cancelled")) => {
         if (replacement.state.phase === "done") return
+        if (replacement.state.phase === "cancelled") return replacement.discard()
         releaseReplacementLease()
         if (replacement.state.phase === "resolving") replacement.admission?.rollback()
         replacement.state = { phase: "cancelled" }
@@ -818,6 +825,20 @@ export class ProcessSupervisor {
       active()
       if (record.processKind === "thread")
         throw new ProcessError(ProcessErrno.NOTSUP, "exec requires a sole process leader")
+      replacement.releaseImage = this.options.reserveReplacement?.(
+        record.pid,
+        replacement.request.executable,
+        resolved,
+      )
+      const cwd = await replacement.populate()
+      active()
+      if (cwd !== undefined) {
+        replacement.request = {
+          ...replacement.request,
+          cwd: cwd ?? replacement.request.cwd,
+          unresolvedCwd: cwd === null,
+        }
+      }
       replacement.admission = this.options.commitReplacement?.(
         record.pid,
         replacement.image.generation,
@@ -890,7 +911,7 @@ export class ProcessSupervisor {
       replacement.state = { phase: "done" }
       record.replacement = undefined
       successor.starting = this.launchResolved(record, successor, resolved)
-      await successor.starting
+      await successor.starting.finally(() => replacement.releaseImage?.())
     } catch (error) {
       await replacement.cancel(error)
       this.options.replacementFailed?.(pid, error)

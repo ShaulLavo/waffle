@@ -26,36 +26,40 @@ export interface SharedMemoryHost {
  */
 export function createSharedGuest(
   host: SharedMemoryHost,
-  context: ProcessContext,
   transport: WorkerProcessTransport,
   declaration: ThreadModuleDeclaration,
-  launch: WorkerLaunchOptions,
 ): SharedGuestImages {
   const backing = host.reservations.sharedGuests.create({
     ...declaration,
     owner: {
       directory: workerProcessDirectoryId(transport),
-      pid: context.pid,
-      generation: context.generation,
+      pid: transport.pid,
+      generation: transport.generation,
     },
   })
   try {
     const alias = backing.alias(MAIN_THREAD_ID)
-    const shared: SharedGuestImages = {
+    return {
       backing,
       alias,
-      launch,
       threads: new Map(),
       sealed: false,
       ended: false,
     }
-    // The outcome is readable until the incarnation is collected, which can precede the fence.
-    context.registerRevocation(() => sealSharedGuest(context, shared))
-    return shared
   } catch (error) {
     void backing.fence({ kind: "no-agent" }).finally(() => backing.retire())
     throw error
   }
+}
+
+/** A reserved backing belongs to the successor only when that image starts. */
+export function bindSharedGuest(
+  context: ProcessContext,
+  shared: SharedGuestImages,
+  launch: WorkerLaunchOptions,
+): void {
+  shared.launch = launch
+  context.registerRevocation(() => sealSharedGuest(context, shared))
 }
 
 /** A selected outcome closes the backing to new images; an exec replacement selects none. */

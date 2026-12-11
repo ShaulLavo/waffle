@@ -190,7 +190,7 @@ function createFixture(options: FixtureOptions = {}) {
     supervisor: () => Promise.resolve(supervisor),
     codec,
     canExec: () => true,
-    stageExec: async () => ({ resources: [] }),
+    reserveExec: async () => ({ populate: async () => undefined }),
     ...(options.filesystemContextKey === undefined
       ? {}
       : { filesystemContextKey: () => options.filesystemContextKey }),

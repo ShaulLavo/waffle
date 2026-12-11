@@ -1763,7 +1763,6 @@ test("Gate 4: live launch keeps its SpawnReceipts entry tracked until closed-roo
     open: () => true,
     attachSpawned: async () => ({
       identity: {},
-      kernelFds: [],
       publish() {},
       rollback: async () => {},
     }),

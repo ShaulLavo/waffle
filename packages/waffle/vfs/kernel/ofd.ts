@@ -1416,6 +1416,26 @@ export class ProcessFdTable {
     const limit = options.slotTable
       ? Math.min(MAX_OPEN_FDS_PER_PROCESS, options.slotTable.capacity)
       : MAX_OPEN_FDS_PER_PROCESS
+    const { entries, targets } = this.selectForClone(fds, options, limit)
+    return this.retainInto(entries, targets, {
+      lockOwnerPid: options.lockOwnerPid,
+      slotTable: options.slotTable,
+      pinRegistry: options.pinRegistry ?? this.pinRegistry,
+      onLastFdClosed: options.onLastFdClosed ?? this.onLastFdClosed,
+      onLastRef: options.onLastRef ?? this.onLastRef,
+      endpointHolds: this.holdHooks,
+    })
+  }
+
+  /** Validate a requested placement without taking references or allocating slots. */
+  selectForClone(
+    fds: readonly number[],
+    options: {
+      readonly expectedIncarnations?: readonly number[]
+      readonly targets?: readonly number[]
+    },
+    limit = MAX_OPEN_FDS_PER_PROCESS,
+  ): { entries: ProcessFdEntry[]; targets: readonly number[] } {
     if (fds.length > limit) {
       throw new VfsErrnoError(Errno.EMFILE, "Process file descriptor limit reached")
     }
@@ -1433,14 +1453,7 @@ export class ProcessFdTable {
     })
     const targets = options.targets ?? Array.from(fds, (_fd, index) => index)
     requireDistinctTargets(targets, fds.length)
-    return this.retainInto(entries, targets, {
-      lockOwnerPid: options.lockOwnerPid,
-      slotTable: options.slotTable,
-      pinRegistry: options.pinRegistry ?? this.pinRegistry,
-      onLastFdClosed: options.onLastFdClosed ?? this.onLastFdClosed,
-      onLastRef: options.onLastRef ?? this.onLastRef,
-      endpointHolds: this.holdHooks,
-    })
+    return { entries, targets }
   }
 
   /**
@@ -1531,13 +1544,20 @@ export class ProcessFdTable {
    * child holds its own. One reservation per description, in clone order and one at a time, so two
    * reservations for `pid` on one pipe never race in the kernel; none once `child` exited. A FIFO
    * end keeps its ring reservation on the description, not here, so the child shares it and takes
-   * none. Rejects with `ENOTSUP` for a context that runs for no task, which has no pid to reserve
+   * none. An exec can reserve from `reserved` before the child has slots. Its final snapshot
+   * retires unused reservations and inherits only newly needed references. Rejects with
+   * `ENOTSUP` for a context that runs for no task, which has no pid to reserve
    * for; the caller retires `child`, which releases what was inherited.
    */
-  async inheritHolds(child: ProcessFdTable, pid: number, keep?: readonly number[]): Promise<void> {
+  async inheritHolds(
+    child: ProcessFdTable,
+    pid: number,
+    keep?: readonly number[],
+    reserved?: readonly ProcessFdEntry[],
+  ): Promise<void> {
     const hooks = this.holdHooks
     if (!hooks) return
-    const sources = this.inheritedSources(child, keep)
+    const sources = this.inheritedSources(child, keep, reserved)
     if (sources.length === 0) return
     if (!Number.isInteger(pid) || pid <= 0) {
       throw new VfsErrnoError(Errno.ENOTSUP, "A context with no task cannot hold a pipe end")
@@ -1549,11 +1569,15 @@ export class ProcessFdTable {
         const { ofd, source } = sources[next]!
         const holdId = allocateDescriptionId()
         const ring = await hooks.inherit(source, pid, holdId)
-        child.holdInherited(ofd, {
-          ...source,
-          ring: { ...ring, directoryWake: source.ring.directoryWake },
-          holdId,
-        })
+        child.holdInherited(
+          ofd,
+          {
+            ...source,
+            ring: { ...ring, directoryWake: source.ring.directoryWake },
+            holdId,
+          },
+          reserved !== undefined,
+        )
         // Past this one before its unpin settles, so a rejected unpin never runs twice.
         next++
         await ofd.unpinIo()
@@ -1570,14 +1594,15 @@ export class ProcessFdTable {
   private inheritedSources(
     child: ProcessFdTable,
     keep: readonly number[] | undefined,
+    reserved: readonly ProcessFdEntry[] | undefined,
   ): { readonly ofd: CanonicalOfd; readonly source: HeldPipeRing }[] {
     const sources: { readonly ofd: CanonicalOfd; readonly source: HeldPipeRing }[] = []
     const kept = keep === undefined ? undefined : new Set(keep)
     const seen = new Set<CanonicalOfd>()
-    for (const entry of child.entries.values()) {
+    for (const entry of reserved ?? child.entries.values()) {
       if (kept !== undefined && !kept.has(entry.fd)) continue
       const ofd = entry.ofd
-      const source = seen.has(ofd) ? undefined : this.ringOf(ofd)
+      const source = seen.has(ofd) || child.holds?.holds(ofd) ? undefined : this.ringOf(ofd)
       if (!source) continue
       seen.add(ofd)
       sources.push({ ofd, source })
@@ -1597,12 +1622,17 @@ export class ProcessFdTable {
    * Hold an inherited ring reference for `ofd`. A table that exited or dropped every slot of `ofd`
    * while the reference was being reserved retires it at once, so it never leaks.
    */
-  private holdInherited(ofd: CanonicalOfd, held: HeldPipeRing): void {
-    if (!this.exited && this.holds && this.slotsOf(ofd) > 0) {
+  private holdInherited(ofd: CanonicalOfd, held: HeldPipeRing, reserved: boolean): void {
+    if (!this.exited && this.holds && (reserved || this.slotsOf(ofd) > 0)) {
       this.holds.hold(ofd, held)
       return
     }
     this.holdHooks?.retire({ ...held, unpinned: ofd.whenUnpinned() })
+  }
+
+  /** A sibling may have closed or replaced a pipe end after exec reserved its ring. */
+  finishExecHolds(): void {
+    this.holds?.releaseUnused()
   }
 
   /**

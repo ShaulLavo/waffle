@@ -300,7 +300,7 @@ function importedResource(
 }
 
 /** Validate every child binding before importing or replacing a descriptor. */
-function validateWorkerBindings(transport: WorkerProcessTransport, highest: number): void {
+export function validateWorkerBindings(transport: WorkerProcessTransport, highest: number): void {
   requireBootstrapClaim(transport)
   const targets = new SetConstructor<number>()
   for (let index = 0; index < transport.bindings.length; index++) {

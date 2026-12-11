@@ -162,7 +162,6 @@ export async function admissionControl(capacity = 16) {
         sections.set(entry.filesystem.sections, entry)
         return {
           identity: entry.filesystem,
-          kernelFds: [],
           publish() {},
           rollback: async () => {},
         }

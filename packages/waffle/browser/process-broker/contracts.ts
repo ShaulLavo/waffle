@@ -1,3 +1,4 @@
+import type { ExecSelection, ExecSnapshot } from "../../vfs/kernel/exec-successor.js"
 import type {
   VfsConnection as FilesystemConnection,
   VfsIdentity as FilesystemIdentity,
@@ -27,13 +28,9 @@ import type { RuntimeHostIdentity } from "../process-context.js"
 import type { ProcessStartRecord } from "../process-start.js"
 import type { RuntimeWorkerRequest } from "../worker.js"
 
-/** An exec successor's filesystem, staged during exec admission before the commit. */
+/** An attached filesystem with a single publish or rollback owner. */
 export interface StagedSuccessor {
   readonly identity: FilesystemIdentity
-  /** The successor's kernel fd for each kept source kernel fd, in request order. */
-  readonly kernelFds: readonly number[]
-  /** Live retained cwd when staged by reference (`string` = canonical path, `null` = unlinked). */
-  readonly stagedCwd?: string | null
   /** Exec committed: the successor's record becomes visible. */
   publish(): void
   /**
@@ -41,6 +38,14 @@ export interface StagedSuccessor {
    * Worker claimed joins the spare pool unless `spare` is false.
    */
   rollback(spare?: boolean): Promise<void>
+}
+/** The successor has a private lane and a reserved context. Populate once before publish. */
+export interface ReservedSuccessor extends StagedSuccessor {
+  /** The successor's kernel fd for each kept source kernel fd, in request order. */
+  readonly kernelFds: readonly number[]
+  /** Live retained cwd when staged by reference (`string` = canonical path, `null` = unlinked). */
+  readonly stagedCwd?: string | null
+  populate(): Promise<ExecSnapshot | undefined>
 }
 /** What the page knows of a spawned child's filesystem when the process owner hands it over. */
 export interface SpawnedFilesystem {
@@ -86,22 +91,14 @@ export interface ProcessFilesystem {
    * `exePath`, the file it leased, as its `exe`. Fire-and-forget, after the image is staged.
    */
   publishImage?(identity: FilesystemIdentity, argv: readonly string[], exePath?: string): void
-  /**
-   * Mint an exec successor's identity, clone the kept kernel fds into its staged record and
-   * attach its lane. A rejection has already undone every step, or rejects with
-   * `RollbackError` when that undo failed.
-   */
-  stageSuccessor?(
+  /** Reserve a context and attach its empty lane. A refusal joins all acquired holds. */
+  reserveSuccessor?(
     source: FilesystemIdentity,
-    keptFds: readonly number[],
+    selection: ExecSelection,
     cwd?: string,
-    keptIncarnations?: readonly number[],
     park?: ParkKernelHold,
-    /** The successor fd each kept fd lands at (`0..n-1` when absent). */
-    targets?: readonly number[],
-    /** The program the successor runs; absent, it keeps the source's. */
     image?: ImageRecord,
-  ): Promise<StagedSuccessor>
+  ): Promise<ReservedSuccessor>
   /**
    * Initialize an adopted root process's kernel working directory before its guest runs.
    * Returns transactional commit/rollback callbacks so failed adoption restores the exact retained

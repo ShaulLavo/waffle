@@ -13,7 +13,7 @@ import { rememberOriginalGraphicsGrant, retainGraphicsControls } from "./graphic
 import type { GraphicsGrant } from "../display/protocol.js"
 import { bytes, type RuntimeReservations } from "../../memory/reservations.js"
 import type { GroupMemoryShape } from "../../memory/charges.js"
-import { workerPlan } from "./worker-plan.js"
+import { workerPlan, type WorkerPlanOptions } from "./worker-plan.js"
 import type { NetworkEgress } from "../net/outbound.js"
 import { ProcessEgress } from "./network-egress.js"
 import { SocketLaneManager } from "./socket-lanes.js"
@@ -34,6 +34,7 @@ import type { ThreadLaunchHost, ThreadProcessEnd } from "./threads/launch.js"
 import {
   abandonSharedGuest,
   createSharedGuest,
+  bindSharedGuest,
   retireSharedGuest,
   transferSharedGuest,
   type SharedMemoryHost,
@@ -158,6 +159,10 @@ const EXEC_EXIT_PROOF_WAIT_MS = RECHECK_MS
 /** Owns each incarnation from local acquisition through its exact physical stop. */
 export class ProcessImages {
   private readonly children = new Map<number, RuntimeChild>()
+  private readonly reservedImages = new WeakMap<
+    WorkerProcessTransport,
+    ReturnType<ProcessImages["admitImage"]>
+  >()
   readonly unproven = new UnprovenWorkers()
   readonly #imageStops = new Map<number, Promise<void>>()
   readonly #execUnmappingWaits = new ExecUnmappingWaiters()
@@ -745,26 +750,53 @@ export class ProcessImages {
       throw error
     }
   }
+  /** The default launcher has a complete plan at resolution. The successor transport
+   * claims this admission once, or the replacement releases it on every aborted path. */
+  reserveReplacement(pid: number, executable: string, resolved: ResolvedExecutable) {
+    if (resolved.kind !== "module" || !resolved.execution?.preview1) return
+    const transport = this.owners.transport.execSuccessor(pid)
+    if (!transport) throw new ProcessError(ProcessErrno.SRCH, "exec successor is gone")
+    const admission = this.admitImage(
+      executable,
+      transport,
+      filesystemIdentity(transport),
+      { request: { module: resolved.module } },
+      threadModuleDeclaration(resolved.module),
+    )
+    this.reservedImages.set(transport, admission)
+    return () => {
+      if (!this.reservedImages.delete(transport)) return
+      admission.ticket.abort()
+      if (admission.sharedGuest) {
+        abandonSharedGuest(this.sharedGuestHost, admission.sharedGuest)
+        return admission.sharedGuest.retiring
+      }
+    }
+  }
+
   /**
    * Charge the image's plan and allocate its control buffers. A threaded process's main image
    * also creates the process's shared memory; any failure undoes what came before it.
    */
   private admitImage(
-    context: ProcessContext,
+    executable: string,
     transport: WorkerProcessTransport,
     filesystem: FilesystemIdentity,
-    options: WorkerLaunchOptions,
+    options: WorkerPlanOptions,
     threaded: ThreadModuleDeclaration | undefined,
   ) {
-    const sharedGuest =
-      threaded && createSharedGuest(this.sharedGuestHost, context, transport, threaded, options)
+    const sharedGuest = threaded && createSharedGuest(this.sharedGuestHost, transport, threaded)
     let ticket: ReturnType<RuntimeReservations["admit"]> | undefined
     try {
       ticket = this.options.reservations.admit(
-        workerPlan(context, options, () => this.groupShape(), sharedGuest),
+        workerPlan(transport.pid, executable, options, () => this.groupShape(), sharedGuest),
       )
       if (options.graphics) retainGraphicsControls(ticket, options.graphics)
-      const buffers = allocateImageControlBuffers(this.threadParks, filesystem.laneId, context.pid)
+      const buffers = allocateImageControlBuffers(
+        this.threadParks,
+        filesystem.laneId,
+        transport.pid,
+      )
       return { ticket, sharedGuest, buffers }
     } catch (error) {
       ticket?.abort()
@@ -796,13 +828,10 @@ export class ProcessImages {
     }
     const state = workerProcessState(transport)
     const filesystem = filesystemIdentity(transport)
-    const { ticket, sharedGuest, buffers } = this.admitImage(
-      context,
-      transport,
-      filesystem,
-      options,
-      threaded,
-    )
+    const reserved = this.reservedImages.get(transport)
+    const { ticket, sharedGuest, buffers } =
+      reserved ??
+      this.admitImage(context.request.executable, transport, filesystem, options, threaded)
     const { memory, claim, threadPark, preAttachedVfs } = buffers
     // Record cleanup ownership before either connection or Worker construction can throw.
     const launch = this.host.launchState(context)
@@ -849,6 +878,7 @@ export class ProcessImages {
     }
     this.captureImageState(child)
     this.children.set(context.pid, child)
+    if (reserved) this.reservedImages.delete(transport)
     this.egress.hold(context.pid, egress)
     this.#directories.mapped(child.identity.directory, child.directoryToken)
     this.#lifetimes.workerMapped(transport.lifetime)
@@ -858,6 +888,7 @@ export class ProcessImages {
     let posted: PostedAttachments
     let output: TerminalOutputReader
     try {
+      if (sharedGuest) bindSharedGuest(context, sharedGuest, options)
       this.owners.rootDirectories.bindPipeRegistry(transport)
       output = child.output = this.owners.terminalOutputs.open(state.rootPid)
       context.registerRevocation(() => output.close())
