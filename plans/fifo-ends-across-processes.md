@@ -13,8 +13,8 @@ moves FIFO ends across exec, spawn and fork.
 Export by slot is on `main` for the relayed plain-pipe end. Exec and spawn export a kernel-backed
 endpoint by its `(fd, incarnation)` as a `ResourceKind.ENDPOINT` token, marked by
 `markSlotRelayedEndpoint` (`core/descriptor-adopt.ts`). The kernel clones such a slot only when the
-parent's table holds its ring, gives the clone's table a ring reference of its own through the page
-map (`ProcessFdTable.inheritHolds`), keys each relay mapping by that reference's hold id, and
+parent's table holds its ring, gives the clone's table (a spawn child's, an exec successor's or a
+fork child's) a ring reference of its own through the page map (`ProcessFdTable.inheritHolds`), keys each relay mapping by that reference's hold id, and
 retires the references a rolled-back exec successor took. A FIFO end stays unmappable
 (`markUnmappableEndpoint` in `core/relay/pipe.ts`) until this plan moves it to the same marker.
 
@@ -57,27 +57,17 @@ target, against the native oracle.
 
 ## 4. Tests deferred from FIFO open
 
-These follow FIFO open itself but did not land with it. Each belongs to this plan.
+The paths, rendezvous, abandoned `CREATE`, holder pid and cross-root tests landed in
+`tests/fifo-open-paths.test.ts`, `tests/fifo-cross-root.test.ts` and the process-groups libc guest.
+Two remain:
 
-- `close(dirfd)` while an open is parked still delivers the opened descriptor.
-- A FIFO renamed while open, then a new FIFO made at the old path.
-- After a `CREATE` the opener abandoned, the next open makes a fresh pipe and maps it once.
-- With the held reader closed between two writers, a fresh `CREATE` gives a new reader only the
-  second writer's bytes.
-- The holder pid: `kill` gives `ESRCH`, `waitpid` gives `ECHILD`, and no process-group or session
-  call can name it.
-- Cross-root: a cross-root poll wakes; foreign writes read back after the creator root retires, then
-  a fresh pipe under the foreign root's own row; the owner-fault variant; an abandoned `CREATE` with
-  the charge and the holder row back to baseline.
-- The toybox `mkfifo` program row.
-
-## 5. Poll at end of file
-
-The kernel reports a drained FIFO end with no writer as a hangup with nothing readable, as Linux's
-`pipe_poll` does. A guest still sees `POLLIN | POLLHUP`: WASI's `poll_oneoff` reports a hangup as a
-read event, and wasi-libc's `ppoll` sets `POLLRDNORM` for every read event. The fix belongs in our
-wasi-libc's `ppoll` (no `POLLRDNORM` for a hangup with no bytes), with a pin update, and it covers
-plain pipes too. `posix-modes`' `fifo-peers` then checks `POLLIN` at `poll-drained` again.
+- The owner-fault variant of the cross-root test: an owner fault while a foreign root still holds a
+  retired creator root's FIFO pipe collects the holder row at most once, refunds the charge once and
+  reports no `PipeRingFault`. `tests/process-owner-fault.test.ts` reaches the broker's root
+  registries only by reflection, so the test first needs typed seams there: a fixture filesystem that
+  serves kernel endpoints, and the root's registry.
+- A `mkfifo` utility row. No program package ships a `mkfifo` utility yet, and the `posix-modes`
+  `fifo` case covers `mkfifo(3)`. The row lands with the package that adds the utility.
 
 Done when the spawn and exec paths export a FIFO end, every test above passes on Bun and in
 Chromium, Firefox and WebKit Workers, and `docs/vfs.md` no longer limits a FIFO end to the process

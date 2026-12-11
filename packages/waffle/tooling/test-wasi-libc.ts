@@ -23,6 +23,7 @@ import {
 } from "../../../tools/wasi-command-startup-inventory.ts"
 import { rewriteInterrupts } from "../interrupt/rewriter.ts"
 import { createRuntime } from "../runtime.ts"
+import { KERNEL_FIFO_HOLDER_PID } from "../proc/identity.ts"
 import { TestVfs as MemFS } from "../tests/vfs-test-fs.ts"
 import { addStartSection } from "../tests/fixtures/wasm-start-section.ts"
 import { GuestIO, guestFixture } from "./vfs-guest.ts"
@@ -589,8 +590,10 @@ async function buildProcessFixtures(sysroot: string, commandCwdObject: string): 
   await run(
     wasm.concat([
       "-D_GNU_SOURCE",
+      `-DFIFO_HOLDER=${KERNEL_FIFO_HOLDER_PID}`,
       join(repo, "tests/fixtures/process-groups-guest.c"),
       processObject,
+      commandCwdObject,
       "-o",
       join(root, "process-groups.wasm"),
     ]),

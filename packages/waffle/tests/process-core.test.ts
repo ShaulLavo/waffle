@@ -96,6 +96,22 @@ function fixture(
   return { ...owned, registry, contexts, terminated }
 }
 
+test("an exited parent hands its running child's control ancestry to its own control parent", async () => {
+  const { supervisor, root, spawn } = fixture()
+  const parent = await spawn(request())
+  await supervisor.start(parent)
+  const child = await spawn(request({ job: -1 }), parent)
+  await supervisor.start(child)
+  const job = supervisor.jobOf(child)
+  expect(supervisor.table.parentOf(child)).toBe(parent)
+  expect(supervisor.table.job(job)?.controlParent).toBe(parent)
+  supervisor.exit(parent, 0)
+  expect(await supervisor.waitForExit(root, parent)).toMatchObject({ kind: "exited", code: 0 })
+  expect(supervisor.get(child)?.result).toBeNull()
+  expect(supervisor.table.parentOf(child)).toBe(root)
+  expect(supervisor.table.job(job)?.controlParent).toBe(root)
+})
+
 for (const recovery of ["retry", "dispose"] as const)
   test(`throwing completion gate stays pending and permits ${recovery} cleanup`, async () => {
     let throwGate = true,
