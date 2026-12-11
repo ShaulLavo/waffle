@@ -10,9 +10,9 @@ use crate::abi;
 use crate::functions::FunctionMap;
 use crate::interrupt::{self, Instrumented, InterruptError, InterruptOptions, InterruptStats};
 use crate::transform::{
-    self, TransformError, TransformOptions, TransformStats, Transformed, over_cutoff,
+    self, Fit, TransformError, TransformOptions, TransformStats, Transformed, over_cutoff,
 };
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 use wasmparser::{Parser, Payload};
 
@@ -62,14 +62,15 @@ pub struct Processed {
     /// Fork transform passes it took for every body to meet its limit once instrumented
     /// ([`Transformed::targets`]); zero without the transform.
     pub sizing_passes: u32,
-    /// Functions with a body still over its limit after the last pass; zero unless sizing ran
-    /// out of passes.
+    /// Input functions with a body the transform sized still over its limit in the output: one
+    /// the transform could not fit even before instrumentation, or one that sizing ran out of
+    /// passes or room for.
     pub functions_over_target: u32,
 }
 
 /// Fork transform passes at most. The first sizes each function by an estimate of what
 /// instrumentation adds; each later one gives the functions whose instrumented bodies still miss
-/// their limits that much more room.
+/// their limits the room they measurably need.
 const MAX_SIZING_PASSES: u32 = 4;
 
 /// Processes one module.
@@ -153,68 +154,113 @@ struct Sized {
 }
 
 /// Transforms and instruments until every body the transform sized meets its limit in the
-/// instrumented module. Each function's limits are lowered by its allowance: first what
-/// instrumentation adds to its input body. A function with a body over its limit once
-/// instrumented then gets what instrumentation measurably added to that body. The transform sized
-/// that body to its limit less the old allowance, so the measured growth exceeds it and the new
-/// limit falls below the body that missed. The estimate is usually exact; it misses when the
-/// transform's own globals, imports and calls change the width of an index instrumentation
-/// writes. A body that lands exactly on its limit meets it.
+/// instrumented module, or no function's room can grow. Each function's limits are lowered by
+/// its room ([`transform::Fit`]): first what instrumentation adds to its input body. A function
+/// with a body that met its limit before instrumentation and misses it after then gets the room
+/// that body measurably needs ([`room_for`]), which lowers the limit below that body. The
+/// estimate is usually exact; it misses when the transform's own globals, imports and calls
+/// change the width of an index instrumentation writes, or when a piece of a body holds more of
+/// its loops than its share. A body that lands exactly on its limit meets it.
 fn sized(bytes: &[u8], options: &ProcessOptions) -> Result<Sized, ProcessError> {
-    let mut allowance = growth(bytes, &options.interrupt)?;
+    let inputs = body_sizes(bytes);
+    let mut room = growth(bytes, &inputs, &options.interrupt)?;
     let mut passes = 0;
     loop {
         passes += 1;
-        let transformed = transform::transform_before(bytes, &options.transform, &allowance)
+        let transformed = transform::transform_before(bytes, &options.transform, &room)
             .map_err(ProcessError::Fork)?;
         let instrumented =
             interrupt::instrument(&transformed.bytes, &options.interrupt, &transformed.hints)
                 .map_err(ProcessError::Interrupt)?;
-        let over = overshoots(&transformed, &instrumented.bytes);
-        if over.is_empty() || passes == MAX_SIZING_PASSES {
-            let over_target = over.len() as u32;
+        let misses = Misses::of(&transformed, &instrumented.bytes, &inputs);
+        if passes == MAX_SIZING_PASSES || !misses.widen(&mut room) {
             return Ok(Sized {
                 transformed,
                 instrumented,
                 passes,
-                over_target,
+                over_target: misses.functions,
             });
         }
-        for (position, growth) in over {
-            let room = &mut allowance[position as usize];
-            *room = (*room).max(growth);
-        }
     }
 }
 
-/// Each input function with a body over its limit in the instrumented module, with the most
-/// instrumentation added to such a body. A body already over its limit before instrumentation is
-/// left out: the transform could not fit it, and more room would not help.
-fn overshoots(transformed: &Transformed, instrumented: &[u8]) -> Vec<(u32, u32)> {
-    let before = body_sizes(&transformed.bytes);
-    let after = body_sizes(instrumented);
-    let mut over = BTreeMap::<u32, u32>::new();
-    for target in &transformed.targets {
-        let limit = target.bytes as usize;
-        let body = target.body as usize;
-        if before[body] > limit || after[body] <= limit {
-            continue;
-        }
-        let growth = over.entry(target.position).or_default();
-        *growth = (*growth).max((after[body] - before[body]) as u32);
-    }
-    over.into_iter().collect()
+/// The bodies the transform sized that miss their limits in the instrumented module.
+struct Misses {
+    /// Input functions with such a body, including one already over its limit before
+    /// instrumentation.
+    functions: u32,
+    /// Per input function with a body that met its limit before instrumentation and misses it
+    /// after, the room that lowers its limit below that body.
+    room: BTreeMap<u32, u32>,
 }
 
-/// The first estimate of each function's allowance, in input order: what instrumentation adds to
+impl Misses {
+    /// `inputs` holds the input's body sizes in code section order.
+    fn of(transformed: &Transformed, instrumented: &[u8], inputs: &[usize]) -> Misses {
+        let before = body_sizes(&transformed.bytes);
+        let after = body_sizes(instrumented);
+        let mut functions = BTreeSet::new();
+        let mut room = BTreeMap::<u32, u32>::new();
+        for target in &transformed.targets {
+            let (body, limit) = (target.body as usize, target.bytes as usize);
+            if after[body] <= limit {
+                continue;
+            }
+            functions.insert(target.position);
+            if before[body] > limit {
+                continue;
+            }
+            let input = inputs[target.position as usize];
+            let needed = room_for(target.fit, (before[body], after[body]), input);
+            let most = room.entry(target.position).or_default();
+            *most = (*most).max(needed);
+        }
+        Misses {
+            functions: functions.len() as u32,
+            room,
+        }
+    }
+
+    /// Raises each function's room to what its misses need, and says whether any rose. A pass
+    /// that raises none would transform the module the same way again.
+    fn widen(&self, room: &mut [u32]) -> bool {
+        let mut rose = false;
+        for (&position, &needed) in &self.room {
+            let current = &mut room[position as usize];
+            if needed > *current {
+                *current = needed;
+                rose = true;
+            }
+        }
+        rose
+    }
+}
+
+/// The room that lowers a function's limit below one of its bodies that instrumentation grew from
+/// `before` to `after` bytes, past the limit. For [`Fit::Whole`] that is the growth itself. For
+/// [`Fit::Share`] it is the growth the function's `input`-byte body would see at that body's
+/// density: the scaled limit `limit * input / (input + room)` is then at most
+/// `limit * before / after`, under `before`.
+fn room_for(fit: Fit, (before, after): (usize, usize), input: usize) -> u32 {
+    let growth = after - before;
+    match fit {
+        Fit::Whole => growth as u32,
+        Fit::Share => (input * growth).div_ceil(before) as u32,
+    }
+}
+
+/// The first estimate of each function's room, in input order: what instrumentation adds to
 /// its input body. Each body the transform emits for a function walks the input body once and
 /// adds no loop and no wait, so instrumentation adds about this much to any of them.
-fn growth(bytes: &[u8], options: &InterruptOptions) -> Result<Vec<u32>, ProcessError> {
+fn growth(
+    bytes: &[u8],
+    inputs: &[usize],
+    options: &InterruptOptions,
+) -> Result<Vec<u32>, ProcessError> {
     let instrumented =
         interrupt::instrument(bytes, options, &[]).map_err(ProcessError::Interrupt)?;
-    let before = body_sizes(bytes);
     let after = body_sizes(&instrumented.bytes);
-    Ok(before
+    Ok(inputs
         .iter()
         .zip(&after)
         .map(|(before, after)| after.saturating_sub(*before) as u32)

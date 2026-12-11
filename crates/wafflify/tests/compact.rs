@@ -229,6 +229,13 @@ fn limits_met(input: &[u8]) -> u32 {
         );
     }
     assert_eq!(processed.functions_over_target, 0);
+    // One pass to measure what the estimate missed, one to fit it; a third would transform the
+    // module the same way again.
+    assert!(
+        processed.sizing_passes <= 2,
+        "{} passes",
+        processed.sizing_passes
+    );
     processed.sizing_passes
 }
 

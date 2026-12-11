@@ -45,6 +45,7 @@ impl Pass for Process {
                 let transformed =
                     fork_transform(wasm, &options).map_err(|error| error.to_string())?;
                 check_sources(wasm, &options, &processed)?;
+                check_limits(&transformed, &processed)?;
                 Ok(Applied::Output(with_names(
                     processed.bytes,
                     &transformed.bytes,
@@ -82,6 +83,40 @@ fn processed_programs_round_trip_under_constant_checkpoints() {
 /// name section, with the suffix of what it is. The source is renamed first, every definition
 /// after its index, so no name is missing; names don't change the transform's code. The interrupt
 /// pass adds one import, so the transform's definitions sit one lower.
+/// Every body the transform sized meets its limit in the processed module, unless it was over
+/// the limit before instrumentation, and `functions_over_target` counts exactly the functions
+/// with a body that misses.
+fn check_limits(
+    transformed: &wafflify::Transformed,
+    processed: &wafflify::Processed,
+) -> Result<(), String> {
+    let before = oracle::body_sizes(&transformed.bytes);
+    let after = oracle::body_sizes(&processed.bytes);
+    let mut over = std::collections::BTreeSet::new();
+    for target in &transformed.targets {
+        let (body, limit) = (target.body as usize, target.bytes as usize);
+        let (before, after) = (before[body].1, after[body].1);
+        if after <= limit {
+            continue;
+        }
+        over.insert(target.position);
+        if before <= limit {
+            return Err(format!(
+                "body {body} grew from {before} to {after} bytes, over its {limit} ({:?})",
+                target.fit
+            ));
+        }
+    }
+    if over.len() as u32 != processed.functions_over_target {
+        return Err(format!(
+            "{} functions over target, {} counted",
+            over.len(),
+            processed.functions_over_target
+        ));
+    }
+    Ok(())
+}
+
 fn check_sources(
     source: &[u8],
     options: &ProcessOptions,
@@ -489,6 +524,62 @@ fn edge_work() -> Vec<u8> {
 
 const EDGE_STATEMENTS: u32 = 11_000;
 const EDGE_LOOP_EVERY: u32 = 25;
+
+/// A body whose checkpoints add about as much as the outline limit: room taken whole from every
+/// piece would leave the outliner none, and it would emit the body in one piece. Scaled by each
+/// piece's share, the room keeps every piece and its checkpoints under the limit.
+#[test]
+fn room_for_checkpoints_scales_with_each_piece() {
+    let input = dense_work(CLIFF_STATEMENTS);
+    let processed = process(&input, &ProcessOptions::default()).unwrap();
+    let fork = processed.fork.expect("the module imports the intrinsic");
+    // As few pieces as the limit allows, give or take: not one body, and not thousands of
+    // slivers cut to a limit the whole function's room has nearly used up.
+    let fewest = fork.original_body_bytes / wafflify::OUTLINE_ABOVE as usize;
+    let pieces = fork.normal_outlined_functions as usize;
+    assert!(
+        (fewest..=2 * fewest).contains(&pieces),
+        "{pieces} pieces: {fork:?}"
+    );
+    assert_eq!(processed.cutoff_breaches, 0);
+    assert_eq!(processed.functions_over_target, 0);
+    assert!(
+        processed.largest_body_bytes <= wafflify::OUTLINE_ABOVE as usize,
+        "largest body {} bytes",
+        processed.largest_body_bytes
+    );
+}
+
+/// A fork program whose `$work` body has `statements` statements, every DENSE_LOOP_EVERY-th in a
+/// `loop`, and a fork every DENSE_FORK_EVERY.
+fn dense_work(statements: u32) -> Vec<u8> {
+    let mut body = String::new();
+    for statement in 0..statements {
+        let add = format!("(local.set $acc (i32.add (local.get $acc) (i32.const {statement})))");
+        if statement % DENSE_FORK_EVERY == DENSE_FORK_EVERY / 2 {
+            body.push_str("(drop (call $fork))\n");
+        } else if statement % DENSE_LOOP_EVERY == 0 {
+            body.push_str(&format!("(loop {add})\n"));
+        } else {
+            body.push_str(&add);
+            body.push('\n');
+        }
+    }
+    common::module(&format!(
+        r#"(module {}
+            (import "env" "log" (func $log (param i32)))
+            (memory (export "memory") 3)
+            (func $fork (result i32) (call $suspend (i32.const 1024) (i32.const 65536)))
+            (func $work (result i32) (local $acc i32) {body} (local.get $acc))
+            (func (export "_start") (call $log (call $work))))"#,
+        common::SUSPEND
+    ))
+}
+
+/// Statements in `dense_work` at which the checkpoints add about the outline limit.
+const CLIFF_STATEMENTS: u32 = 260_000;
+const DENSE_LOOP_EVERY: u32 = 60;
+const DENSE_FORK_EVERY: u32 = 20_000;
 
 /// A fork program whose `$work` body, about 110 KB of statements with a fork every 1,500, is
 /// over the outline threshold.

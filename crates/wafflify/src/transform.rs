@@ -271,6 +271,19 @@ pub struct Target {
     /// [`TransformOptions::split_copies_above`] for a whole rewind copy, and
     /// [`TransformOptions::outline_above`] for any other normal or rewind-path body.
     pub bytes: u32,
+    /// How the function's room for the later pass's growth lowered that limit.
+    pub fit: Fit,
+}
+
+/// How the room a function leaves for a later pass's growth lowers one of its limits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fit {
+    /// The limit drops by the whole room: a compact normal body carries all of its function's
+    /// checkpoints.
+    Whole,
+    /// The limit scales by the input body's share of the grown body: a split copy, an outlined
+    /// run or any other piece carries about its share of the function's checkpoints.
+    Share,
 }
 
 /// How the pass sized one input function's bodies.
@@ -282,6 +295,19 @@ enum Sizing {
     Wide,
     /// Its bodies were held to the limits.
     Held { compact: bool, split: bool },
+}
+
+impl Sizing {
+    /// How the limits held the bodies emitted for one function.
+    fn of(emitted: &emit::Emitted) -> Sizing {
+        if emitted.wide {
+            return Sizing::Wide;
+        }
+        Sizing::Held {
+            compact: emitted.compact,
+            split: matches!(emitted.rewind, Rewind::Split(_)),
+        }
+    }
 }
 
 /// What the pass reads from the input besides [`Module`].
@@ -589,14 +615,7 @@ fn emit_code(
             sizing.push(Sizing::Untouched);
             continue;
         };
-        sizing.push(if emitted.wide {
-            Sizing::Wide
-        } else {
-            Sizing::Held {
-                compact: emitted.compact,
-                split: matches!(emitted.rewind, Rewind::Split(_)),
-            }
-        });
+        sizing.push(Sizing::of(&emitted));
         let mut outlined = Vec::new();
         for function in core::mem::take(&mut emitted.outlined) {
             let ty = shared.types.index(&function.params, &function.results)?;
@@ -967,17 +986,18 @@ struct Limits<'g> {
     split_copies_above: u32,
     outline_above: u32,
     compact_captures_up_to: u32,
-    /// Per defined function, in input order: bytes a later pass adds to its body.
+    /// Per defined function, in input order: the room it leaves for what a later pass adds to
+    /// its body.
     growth: &'g [u32],
 }
 
 impl Limits<'_> {
-    /// The thresholds of the defined function at `position`, each lowered by what the later
-    /// pass adds to the function's input body. Every body emitted for the function (its normal
-    /// body, rewind copy, resume body and outlined runs) walks the input once, so the pass adds
-    /// at most that much to any of them, and each limit holds for the final body. The compact
-    /// limit is `None` when the input body is already over it: a normal body is never smaller
-    /// than its input body.
+    /// The thresholds of the defined function at `position`, lowered by the room it leaves for
+    /// the later pass. A compact normal body carries every checkpoint of its function, so the
+    /// compact limit drops by the whole room ([`Fit::Whole`]); it is `None` when the input body
+    /// is already over it, since a normal body is never smaller than its input body. A split
+    /// copy or an outlined run carries about its share of them, so those limits scale by the
+    /// input body's share of the grown body ([`Fit::Share`]).
     fn of(&self, position: usize, input_bytes: usize) -> emit::Thresholds {
         let growth = self.growth.get(position).copied().unwrap_or(0);
         let compact_up_to = self
@@ -985,11 +1005,24 @@ impl Limits<'_> {
             .checked_sub(growth)
             .filter(|limit| input_bytes <= *limit as usize);
         emit::Thresholds {
-            split_above: self.split_copies_above.saturating_sub(growth),
-            outline_above: self.outline_above.saturating_sub(growth),
+            split_above: share_of(self.split_copies_above, input_bytes, growth),
+            outline_above: share_of(self.outline_above, input_bytes, growth),
             compact_up_to,
         }
     }
+}
+
+/// `limit` scaled by the share of a body of `input` bytes left after a later pass adds `growth`
+/// to it: `limit * input / (input + growth)`. A piece cut to this size from a body whose growth
+/// is spread like the whole body's meets `limit` once grown. It only nears zero as the growth
+/// per input byte grows without bound, so a body dense with checkpoints is cut into more pieces,
+/// never left whole; a floor would let such pieces cross the limit.
+fn share_of(limit: u32, input: usize, growth: u32) -> u32 {
+    if growth == 0 {
+        return limit;
+    }
+    let input = input as u64;
+    (u64::from(limit) * input / (input + u64::from(growth))) as u32
 }
 
 /// Transforms one module.
@@ -1135,33 +1168,35 @@ fn targets(
             let Sizing::Held { compact, split } = sizing[position as usize] else {
                 continue;
             };
+            let (bytes, fit) = target_bytes(output, (compact, split), stats, options);
             targets.push(Target {
                 body: output - (imported - 1),
                 position,
-                bytes: target_bytes(output, (compact, split), stats, options),
+                bytes,
+                fit,
             });
         }
     }
     targets
 }
 
-/// The limit of output function `output`: a normal body keeps its slot before the copies, a
-/// rewind copy (or a split copy's restore prologue) is in the copies' slots, and resume bodies
-/// and outlined functions follow them.
+/// The limit of output function `output` and how room lowered it: a normal body keeps its slot
+/// before the copies, a rewind copy (or a split copy's restore prologue) is in the copies'
+/// slots, and resume bodies and outlined functions follow them.
 fn target_bytes(
     output: u32,
     (compact, split): (bool, bool),
     stats: &TransformStats,
     options: &TransformOptions,
-) -> u32 {
+) -> (u32, Fit) {
     let copies = stats.copy_base..stats.copy_base + stats.copy_count;
     if output < copies.start && compact {
-        return options.compact_captures_up_to;
+        return (options.compact_captures_up_to, Fit::Whole);
     }
     if copies.contains(&output) && !split {
-        return options.split_copies_above;
+        return (options.split_copies_above, Fit::Share);
     }
-    options.outline_above
+    (options.outline_above, Fit::Share)
 }
 
 /// Each defined function at its new index, then each rewind copy, each resume body and each
