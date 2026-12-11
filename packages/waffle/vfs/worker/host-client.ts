@@ -83,6 +83,9 @@ type MountMutation = DistributiveOmit<
   "id"
 >
 
+/** A socket drop event with its number in the kernel's drop sequence (`SocketDropSequence`). */
+export type SocketDropListener = (drop: LastRefDrop, sequence: number) => void
+
 interface PendingRequest {
   readonly resolve: (value: unknown) => void
   readonly reject: (err: Error) => void
@@ -129,8 +132,8 @@ export class VfsWorkerHostClient {
   private readonly releaseAnswers = new Set<AbortController>()
   private parkedWaitsEnded = false
   private readonly watchListeners = new Map<number, (event: HostWatchNotification) => void>()
-  private readonly lastFdClosedListeners = new Set<(drop: LastRefDrop) => void>()
-  private readonly lastRefDropListeners = new Set<(drop: LastRefDrop) => void>()
+  private readonly lastFdClosedListeners = new Set<SocketDropListener>()
+  private readonly lastRefDropListeners = new Set<SocketDropListener>()
   private endpointServer: KernelEndpointServer | undefined
   /** Each pipe's last event still being served (`inPipeOrder`). */
   private readonly pipeEvents = new Map<string, Promise<void>>()
@@ -301,13 +304,13 @@ export class VfsWorkerHostClient {
     }
     if (data.type === "last-fd-closed") {
       for (const listener of Array.from(this.lastFdClosedListeners)) {
-        isolate(() => listener(data.drop))
+        isolate(() => listener(data.drop, data.sequence))
       }
       return
     }
     if (data.type === "last-ref-drop") {
       for (const listener of Array.from(this.lastRefDropListeners)) {
-        isolate(() => listener(data.drop))
+        isolate(() => listener(data.drop, data.sequence))
       }
       return
     }
@@ -1093,14 +1096,14 @@ export class VfsWorkerHostClient {
     return this.call({ type: KernelRequestType.CLOSE_SOCKET_SCOPE, scopeId }) as Promise<void>
   }
 
-  onLastFdClosed(listener: (drop: LastRefDrop) => void): () => void {
+  onLastFdClosed(listener: SocketDropListener): () => void {
     this.lastFdClosedListeners.add(listener)
     return () => {
       this.lastFdClosedListeners.delete(listener)
     }
   }
 
-  onLastRefDrop(listener: (drop: LastRefDrop) => void): () => void {
+  onLastRefDrop(listener: SocketDropListener): () => void {
     this.lastRefDropListeners.add(listener)
     return () => {
       this.lastRefDropListeners.delete(listener)
@@ -1205,8 +1208,17 @@ export class VfsWorkerHostClient {
     }) as Promise<PosixSocketKey>
   }
 
-  registerPinTable(tableId: number, sab: SharedArrayBuffer): Promise<void> {
-    return this.call({ type: KernelRequestType.REGISTER_PIN_TABLE, tableId, sab }) as Promise<void>
+  registerPinTable(
+    tableId: number,
+    sab: SharedArrayBuffer,
+    drops: SharedArrayBuffer,
+  ): Promise<void> {
+    return this.call({
+      type: KernelRequestType.REGISTER_PIN_TABLE,
+      tableId,
+      sab,
+      drops,
+    }) as Promise<void>
   }
 
   unregisterPinTable(tableId: number): Promise<void> {

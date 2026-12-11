@@ -93,6 +93,7 @@ import {
   type RemoteValue,
 } from "./protocol.js"
 import { RemoteObjectTable } from "./remote-objects.js"
+import { SocketDropSequence } from "./socket-drop-sequence.js"
 import { SocketReservationTracker } from "./socket-reservations.js"
 import { SocketScopeRegistry, unlinkSocketEntry } from "./socket-scopes.js"
 import {
@@ -155,6 +156,8 @@ export class VfsKernelWorkerHost {
   private readonly procfs: ProcfsSource
   private devfsBootTimeNs = BigInt(Date.now()) * 1_000_000n
   private readonly socketReservations: SocketReservationTracker
+  /** The numbers of the socket drop events, published to the page's routers. */
+  private readonly socketDrops = new SocketDropSequence()
   private tmpfsBudget = new TmpfsBudget(DEFAULT_TMPFS_BUDGET_BYTES)
   private readonly mountedDisks: MountedDiskHandle[] = []
   /** Unmounted volumes a detached reference still holds, each with the retirement closing it. */
@@ -229,16 +232,18 @@ export class VfsKernelWorkerHost {
     this.supervisor = new LaneSupervisor()
     this.pinRegistry = new PinWordRegistry()
     // Only the network layer reads drop events, and only for sockets: posting pipe, terminal and
-    // device drops would cost every close a message nobody reads.
+    // device drops would cost every close a message nobody reads. Each socket drop is numbered
+    // and published synchronously here, inside the close that caused it, so the page's router
+    // can hold a later call until it has applied the drop.
     const onLastFdClosed = (drop: LastRefDrop) => {
       if (this.disposed || drop.kind !== OfdResourceKind.SOCKET_END) return
-      this.emitEvent?.({ type: "last-fd-closed", drop })
+      this.emitEvent?.({ type: "last-fd-closed", drop, sequence: this.socketDrops.next() })
     }
     const onLastRef = (drop: LastRefDrop) => {
       if (this.disposed) return
       if (drop.cursor !== undefined) this.cursors.ended(drop.descriptionId, drop.cursor)
       if (drop.kind !== OfdResourceKind.SOCKET_END) return
-      this.emitEvent?.({ type: "last-ref-drop", drop })
+      this.emitEvent?.({ type: "last-ref-drop", drop, sequence: this.socketDrops.next() })
     }
     this.processTable = new FsContextTable(this.engine, {
       // `/proc` reads the same clock: start times, `uptime` and `btime` share one boot.
@@ -267,6 +272,7 @@ export class VfsKernelWorkerHost {
     this.socketReservations = new SocketReservationTracker({
       processTable: this.processTable,
       pinRegistry: this.pinRegistry,
+      drops: this.socketDrops,
       onLastFdClosed,
       onLastRef,
     })

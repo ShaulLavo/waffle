@@ -9,6 +9,7 @@ import {
 } from "../kernel/ofd.js"
 import type { PinWordRegistry } from "../kernel/slot-table.js"
 import type { HandledRequest } from "./page-replies.js"
+import type { SocketDropSequence } from "./socket-drop-sequence.js"
 import {
   KernelRequestType,
   type InstalledSocketFd,
@@ -42,6 +43,7 @@ interface PendingSocketReservation {
 export interface SocketReservationTrackerOptions {
   readonly processTable: SocketProcessLookup
   readonly pinRegistry: PinWordRegistry
+  readonly drops: SocketDropSequence
   readonly onLastFdClosed: (drop: LastRefDrop) => void
   readonly onLastRef: (drop: LastRefDrop) => void
 }
@@ -71,6 +73,7 @@ function removeFromIndex<K>(index: Map<K, Set<number>>, key: K, id: number): voi
 export class SocketReservationTracker {
   private readonly processTable: SocketProcessLookup
   private readonly pinRegistry: PinWordRegistry
+  private readonly drops: SocketDropSequence
   private readonly onLastFdClosed: (drop: LastRefDrop) => void
   private readonly onLastRef: (drop: LastRefDrop) => void
   private readonly byId = new Map<number, PendingSocketReservation>()
@@ -83,6 +86,7 @@ export class SocketReservationTracker {
   constructor(options: SocketReservationTrackerOptions) {
     this.processTable = options.processTable
     this.pinRegistry = options.pinRegistry
+    this.drops = options.drops
     this.onLastFdClosed = options.onLastFdClosed
     this.onLastRef = options.onLastRef
     this.unsubscribeContextRelease = this.processTable.onContextRelease((contextKey) => {
@@ -197,7 +201,7 @@ export class SocketReservationTracker {
     }
   }
 
-  registerPinTable(tableId: number, sab: SharedArrayBuffer): void {
+  registerPinTable(tableId: number, sab: SharedArrayBuffer, drops: SharedArrayBuffer): void {
     if (!(sab instanceof SharedArrayBuffer) || sab.byteLength === 0 || (sab.byteLength & 3) !== 0) {
       throw new VfsErrnoError(
         Errno.EINVAL,
@@ -205,9 +209,16 @@ export class SocketReservationTracker {
       )
     }
     this.pinRegistry.registerTable(tableId, new Int32Array(sab))
+    try {
+      this.drops.register(tableId, drops)
+    } catch (error) {
+      this.pinRegistry.unregisterTable(tableId)
+      throw error
+    }
   }
 
   unregisterPinTable(tableId: number): void {
+    this.drops.unregister(tableId)
     this.pinRegistry.unregisterTable(tableId)
   }
 
@@ -263,7 +274,7 @@ export class SocketReservationTracker {
         this.cancelWorkerSocketReservations(req.ownerToken)
         return { response: { id: req.id, ok: true } }
       case KernelRequestType.REGISTER_PIN_TABLE:
-        this.registerPinTable(req.tableId, req.sab)
+        this.registerPinTable(req.tableId, req.sab, req.drops)
         return {
           response: { id: req.id, ok: true },
           settle: (delivered) => {
@@ -283,6 +294,7 @@ export class SocketReservationTracker {
     for (const id of Array.from(this.byId.keys())) {
       this.cancelSocketSlot(id)
     }
+    this.drops.clear()
     this.pinRegistry.unregisterAllTables()
   }
 

@@ -668,6 +668,8 @@ export type KernelWorkerRequest =
       readonly type: typeof KernelRequestType.REGISTER_PIN_TABLE
       readonly tableId: number
       readonly sab: SharedArrayBuffer
+      /** The router's one-word drop sequence the kernel publishes into (`SocketDropSequence`). */
+      readonly drops: SharedArrayBuffer
     }
   | {
       readonly id: number
@@ -790,11 +792,15 @@ interface HostReleaseRequestNotification {
 interface HostLastFdClosedNotification {
   readonly type: "last-fd-closed"
   readonly drop: LastRefDrop
+  /** The drop's number in `SocketDropSequence`, published before this event posts. */
+  readonly sequence: number
 }
 
 interface HostLastRefDropNotification {
   readonly type: "last-ref-drop"
   readonly drop: LastRefDrop
+  /** The drop's number in `SocketDropSequence`, published before this event posts. */
+  readonly sequence: number
 }
 
 /** The notifications the kernel sends the page about the pipe rings it holds. */

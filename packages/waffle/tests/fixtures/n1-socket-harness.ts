@@ -167,15 +167,9 @@ export async function createNetHarness(opts?: {
   const router = await KernelSocketRouter.create({
     sockets,
     fs: bridge,
-    allocatePinTable: (len) => new SharedArrayBuffer(len),
-    releasePinTable: () => {},
+    allocateControl: (len) => new SharedArrayBuffer(len),
+    releaseControl: () => {},
   })
-  const unsubClosed = fs
-    .socketKernelBridge()
-    .onSocketLastFdClosed((endpointId) => sockets.onLastFdClosed(endpointId))
-  const unsubRef = fs
-    .socketKernelBridge()
-    .onSocketLastRefDrop((endpointId) => sockets.onLastRef(endpointId))
   const workers: SocketWorkerRig[] = []
 
   const spawnWorker: NetTestHarness["spawnWorker"] = async (wOpts) => {
@@ -250,8 +244,6 @@ export async function createNetHarness(opts?: {
     async dispose() {
       // Dispose in reverse spawn order so sibling lanes detach before their owning identity is reaped.
       for (const w of workers.splice(0).reverse()) await w.dispose()
-      unsubClosed()
-      unsubRef()
       await router.dispose()
       sockets.dispose()
       ns.dispose()

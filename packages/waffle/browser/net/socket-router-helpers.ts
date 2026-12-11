@@ -103,25 +103,32 @@ export interface SocketKernelBridge {
     readonly contextIncarnation: bigint
     readonly path: string
   }): Promise<PosixSocketKey>
-  registerPinTable(tableId: number, sab: SharedArrayBuffer): Promise<void>
+  /**
+   * Map the router's pin table and its one-word drop sequence, which the kernel publishes each
+   * socket drop's number into before the drop's event posts.
+   */
+  registerPinTable(tableId: number, sab: SharedArrayBuffer, drops: SharedArrayBuffer): Promise<void>
   unregisterPinTable(tableId: number): Promise<void>
   onKernelStopped(listener: () => void): () => boolean
   /**
-   * Immediate `refs: 1 -> 0` close notifications for socket descriptors. Pipe, terminal and
-   * device slots drop too, but their endpoint ids are not socket ids.
+   * Immediate `refs: 1 -> 0` close notifications for socket descriptors, each with its number
+   * in the kernel's drop sequence.
    */
-  onSocketLastFdClosed(listener: (endpointId: number) => void): () => void
+  onSocketLastFdClosed(listener: SocketDropListener): () => void
   /** Post-unpin `onLastRef` teardown notifications for socket descriptors. */
-  onSocketLastRefDrop(listener: (endpointId: number) => void): () => void
+  onSocketLastRefDrop(listener: SocketDropListener): () => void
 }
+
+/** A socket drop for `endpointId`, numbered `sequence` in the kernel's drop sequence. */
+export type SocketDropListener = (endpointId: number, sequence: number) => void
 
 export interface KernelSocketRouterOptions {
   readonly sockets: KernelSocketTable
   readonly fs: SocketKernelBridge
-  /** Ticketed 4 KiB control buffer allocation (I13). */
-  allocatePinTable(length: number): SharedArrayBuffer
-  /** Release 4 KiB control buffer charge once both Page and fs kernel have dropped it. */
-  releasePinTable(buffer: SharedArrayBuffer): void
+  /** Ticketed control buffer allocation: the 4 KiB pin table (I13) and the drop sequence. */
+  allocateControl(length: number): SharedArrayBuffer
+  /** Release a control buffer's charge once both Page and fs kernel have dropped it. */
+  releaseControl(buffer: SharedArrayBuffer): void
 }
 
 export interface AttachSocketLaneOptions {
