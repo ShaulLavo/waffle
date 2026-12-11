@@ -122,3 +122,26 @@ test("concurrent compiles of a non-reusable revision share one read and one load
   expect(reads).toBe(1)
   expect(cache.revisionIndexSize).toBe(0)
 })
+
+test("a non-reusable capture is never served from a key a reusable compile indexed", async () => {
+  const cache = new InterruptModuleCache(2, null)
+  const size = programBytes(0).byteLength
+  const indexed = await cache.compileRevision(
+    "key:1",
+    size,
+    async () => programBytes(7),
+    () => {
+      return "ordinary"
+    },
+  )
+  expect(cache.revisionIndexSize).toBe(1)
+  let reads = 0
+  const changed = async () => {
+    reads++
+    return programBytes(8)
+  }
+  const racy = { reusable: false }
+  const fresh = await cache.compileRevision("key:1", size, changed, () => "ordinary", racy)
+  expect(reads).toBe(1)
+  expect(fresh).not.toBe(indexed)
+})

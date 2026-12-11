@@ -1,6 +1,7 @@
 import { type AuthorityServer, serveAuthorityFrame } from "./authority-lane.js"
 import { KickFlag, atomicsWaitAsync } from "../../proc/intrinsics/host.js"
 import { Errno, VfsErrnoError, isVfsErrnoError } from "../errno.js"
+import { openFusedFirstChunk, readFusedChunkOrEnd, type FusedOpening } from "./fused-read-file.js"
 import type { VfsEngine } from "../engine.js"
 
 import {
@@ -20,7 +21,7 @@ import { SharedSlotTableWriter, type PinWordRegistry } from "../kernel/slot-tabl
 import type { VfsOpenFile } from "../ofd.js"
 import { LockStyle } from "../locks.js"
 import { ROOT_CALLER, type CallerContext, type PathStat } from "../types.js"
-import { encodeEntryVersion, encodePathStat } from "./codec.js"
+import { encodePathStat } from "./codec.js"
 import {
   ScratchByteBudget,
   callersEqual,
@@ -1399,13 +1400,15 @@ export class VfsKernelDispatcher {
     const scratchCharge = 2 * Math.min(maxBytes, LANE_PAYLOAD_BYTES)
     this.scratchBudget.reserve(scratchCharge)
     try {
-      const stream = await this.processTable.withCwdRef(state.context, (cwd) =>
-        this.engine.openFusedReadStream(req.payload, maxBytes, req.caller, cwd),
-      )
+      const open = () =>
+        this.processTable.withCwdRef(state.context, (cwd) =>
+          this.engine.openFusedReadStream(req.payload, maxBytes, req.caller, cwd),
+        )
+      const opening = await openFusedFirstChunk(open)
       try {
-        await this.streamFusedReply(state, stream, signal)
+        await this.streamFusedReply(state, opening, signal)
       } finally {
-        await stream.close()
+        await opening.stream.close()
       }
     } finally {
       this.scratchBudget.release(scratchCharge)
@@ -1414,23 +1417,15 @@ export class VfsKernelDispatcher {
 
   private async streamFusedReply(
     state: AttachedLaneState,
-    stream: Awaited<ReturnType<VfsEngine["openFusedReadStream"]>>,
+    { stream, header, first }: FusedOpening,
     signal: AbortSignal,
   ): Promise<void> {
-    const headerBuf = new Uint8Array(1024)
-    const headerLen = encodeEntryVersion(stream.version, headerBuf, 0)
+    const headerLen = header.byteLength
     const fileTotal = Number(stream.size)
-    const firstTake = Math.min(LANE_PAYLOAD_BYTES - headerLen, fileTotal)
     if (!this.canAdmit(state)) return
-    state.view.payload.set(headerBuf.subarray(0, headerLen), 0)
-    let fileOff = 0
-    if (firstTake > 0) {
-      const chunkBuf = new Uint8Array(firstTake)
-      const n = await stream.readChunk(chunkBuf, 0n)
-      if (!this.canAdmit(state)) return
-      state.view.payload.set(chunkBuf.subarray(0, n), headerLen)
-      fileOff += n
-    }
+    state.view.payload.set(header, 0)
+    state.view.payload.set(first, headerLen)
+    let fileOff = first.byteLength
     if (fileOff >= fileTotal) {
       this.finishOk(state, BigInt(fileOff), headerLen + fileOff)
       return
@@ -1451,7 +1446,7 @@ export class VfsKernelDispatcher {
     while (fileOff < fileTotal) {
       if (signal.aborted) throw new VfsErrnoError(Errno.EINTR, "readFile interrupted")
       const want = Math.min(scratch.byteLength, fileTotal - fileOff)
-      const n = await stream.readChunk(scratch.subarray(0, want), BigInt(fileOff))
+      const n = await readFusedChunkOrEnd(stream, scratch.subarray(0, want), fileOff)
       if (n === 0 || !this.canAdmit(state)) break
       state.view.payload.set(scratch.subarray(0, n), 0)
       fileOff += n

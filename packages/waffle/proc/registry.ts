@@ -495,9 +495,10 @@ export class ExecutableRegistry {
   }
 
   /**
-   * Admit and load `name`, looking it up and capturing it once more if its revision went stale
-   * (`ESTALE`) while it was read, as a host directory mount reports when the file changes under a
-   * read. A second stale read fails the spawn with `ESTALE`.
+   * Admit and load `name`, looking it up and capturing it once more if the attempt fails
+   * `ESTALE`: a revision that changed while it was read, as a host directory mount reports, or a
+   * walk whose inode kept vanishing. A second `ESTALE` fails the spawn, and an aborted spawn is
+   * not retried.
    */
   private async admitAndLoad(
     name: string,

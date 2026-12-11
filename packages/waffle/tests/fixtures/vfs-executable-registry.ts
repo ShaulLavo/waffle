@@ -11,8 +11,8 @@ import {
 } from "../../proc/registry.js"
 import type { VfsEngine } from "../../vfs/engine.js"
 import { DEFAULT_EXEC_CALLER } from "../../vfs/engine-host-ops.js"
-import { ESTALE as WASI_ESTALE } from "../../core/control/errno.js"
-import { Errno, isVfsErrnoError } from "../../vfs/errno.js"
+import { isVfsErrnoError } from "../../vfs/errno.js"
+import { wasiErrnoFromError } from "../../vfs/wasi/errno-map.js"
 import type { FsContextTable } from "../../vfs/kernel/process-table.js"
 import {
   EXEC_LEASE_PREFIX_BYTES,
@@ -24,17 +24,9 @@ import type { HostExecutableProbe } from "../../vfs/worker/protocol.js"
 import type { TestVfs } from "../vfs-test-fs.js"
 import { lookupProcessPath } from "./process-path-lookup.js"
 
-const POSIX_TO_WASI: Readonly<Record<number, number>> = {
-  [Errno.EACCES]: 2,
-  [Errno.ELOOP]: 32,
-  [Errno.ENOENT]: 44,
-  [Errno.ENOTDIR]: 54,
-  [Errno.ESTALE]: WASI_ESTALE,
-}
-
 function normalizeVfsError(err: unknown): never {
   if (isVfsErrnoError(err)) {
-    throw Object.assign(new Error(err.message), { errno: POSIX_TO_WASI[err.errno] ?? 29 })
+    throw Object.assign(new Error(err.message), { errno: wasiErrnoFromError(err) })
   }
   throw err
 }

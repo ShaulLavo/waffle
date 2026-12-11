@@ -40,6 +40,10 @@ export interface RevisionCompileOptions extends InterruptCompileOptions {
    * `false` when the revision key does not prove the bytes (`ContentRoot.reusable`). Such a
    * compile still joins one already in flight for the same key, but its result is never indexed
    * under the key, so a later capture reads its bytes again. Absent means `true`.
+   *
+   * Joining is an accepted exposure: a same-size rewrite within one timestamp tick keeps the
+   * key, so a capture made while the first compile still reads shares that read and runs the
+   * bytes it read. Native exec has the same race against an in-place rebuild.
    */
   readonly reusable?: boolean
 }
