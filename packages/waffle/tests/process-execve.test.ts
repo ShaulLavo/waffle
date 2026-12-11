@@ -249,6 +249,8 @@ test("spawn follows a symlink to the canonical registered executable", async () 
         argv: ["./test-link", "argument"],
         env: { MARKER: "preserved" },
         cwd: "/bin",
+        // The broker reserves without bindings; admission installs them in the child's table.
+        fds: [],
       },
     })
     expect(state.loads).toBe(1)
@@ -565,6 +567,7 @@ test("asynchronous filesystem admission retains the exact leased file revision",
   })
 })
 
+// process-worker-ownership.test.ts checks that this kill releases the child's installed bindings.
 test("cancellation during filesystem admission never launches", async () => {
   let release!: (file: { kind: "file"; executable: true }) => void
   const lookup = new Promise<{ kind: "file"; executable: true }>((resolve) => {
@@ -671,7 +674,7 @@ test("canceling a process does not cancel compilation shared with another proces
     const second = await spawn(request("/bin/test-guest"))
     const startingSecond = supervisor.start(second)
     supervisor.kill(first, Signal.SIGKILL)
-    expect(waitStatus(await supervisor.waitForExit(root, first))).toBe(137)
+    expect(waitStatus(await supervisor.waitForExit(root, first))).toBe(128 + Signal.SIGKILL)
     compile(module)
     await Promise.all([startingFirst, startingSecond])
     expect(waitStatus(await supervisor.waitForExit(root, second))).toBe(23)

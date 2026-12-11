@@ -909,6 +909,8 @@ test("zero lease leaks across caller abort during paused loader, abandoned acqui
       return { terminate() {} }
     },
   })
+  // dispose is idempotent: the cleanup also covers a failed assertion before the end.
+  cleanups.push(() => killOwner.dispose())
   const { supervisor, root } = killOwner
   const child = await killOwner.spawn({
     executable: "/bin/kill-me",
