@@ -13,7 +13,7 @@ import {
   type LaunchRequest,
 } from "../../../tools/family-acceptance.ts"
 import { grep } from "../src/index.ts"
-import { commandSignalImports } from "../../../tools/program-wasi-command.ts"
+import { commandProcessImports } from "../../../tools/program-wasi-command.ts"
 
 const decoder = new TextDecoder()
 const encoder = new TextEncoder()
@@ -1107,18 +1107,10 @@ function runDirectGrepWithFaultyStdin(
     preopens: { "/": "/" },
     stdio: { 0: createFaultyReadPipe(payload, errno) },
     namespaces: {
-      runtime_proc: {
-        ...commandSignalImports(() => {
-          if (!memory) throw new Error("grep memory is required before runtime_proc")
-          return memory
-        }),
-        cwd: (ptr: number, cap: number) => {
-          if (cap === 0) return 1
-          if (!memory || cap < 1) return -68
-          new Uint8Array(memory.buffer)[ptr >>> 0] = 0x2f
-          return 1
-        },
-      },
+      runtime_proc: commandProcessImports(() => {
+        if (!memory) throw new Error("grep memory is required before runtime_proc")
+        return memory
+      }, "/"),
     },
     stdout: (chunk) => stdoutChunks.push(chunk.slice()),
     stderr: (chunk) => stderrChunks.push(chunk.slice()),

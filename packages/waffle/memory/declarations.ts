@@ -6,7 +6,7 @@ import {
   WasmValType,
 } from "./wasm-format.ts"
 import { decodeWasmLimits, type WasmLimits } from "./limits.ts"
-import { pages, type WasmPages } from "./reservations.js"
+import { pages, type WasmPages } from "./platform.js"
 import { SharedMemoryAdmissionError, SharedMemoryRefusalKind } from "./shared-memory-refusal.js"
 
 export { decodeWasmLimits, type WasmLimits }
@@ -22,9 +22,14 @@ export type MemoryDeclaration =
       readonly maximumPages: WasmPages
       readonly origin: "defined" | "imported"
     }
+// Explicit fields, not parameter properties: repository tools load this module under Node's
+// type stripping (tools/runtime-source.ts).
 class Reader {
   position = 0
-  constructor(readonly data: Uint8Array) {}
+  readonly data: Uint8Array
+  constructor(data: Uint8Array) {
+    this.data = data
+  }
   byte(): number {
     const value = this.data[this.position++]
     if (value === undefined) throw new WebAssembly.CompileError("Truncated memory declaration")

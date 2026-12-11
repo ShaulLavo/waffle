@@ -1,8 +1,10 @@
 import assert from "node:assert/strict"
-import { readFileSync, realpathSync } from "node:fs"
+import { existsSync, readFileSync, realpathSync } from "node:fs"
 import { resolve } from "node:path"
 import { pathToFileURL } from "node:url"
 import { programLocaleImplementation } from "./program-locales/prepare.ts"
+import { preparingStepInputs } from "./program-source-archive.ts"
+import { wafflifyCacheIdentity } from "./program-wafflify.ts"
 import {
   isStagedProgramFamily,
   sha256,
@@ -69,12 +71,22 @@ export interface ProgramStagedKeyOptions {
 
 const workspaceRoot = resolve(import.meta.dirname, "..")
 
+/** The preparing step, the tools it imports and the runtime source it loads, derived from the
+ * step as its corresponding-source archive derives them. Staged outputs depend on all of them. */
+export function preparingStepFiles(root: string): readonly string[] {
+  return preparingStepInputs((path) => {
+    const file = resolve(root, path)
+    return existsSync(file) ? readFileSync(file) : undefined
+  }).files
+}
+
 const sharedBaseInputs: readonly string[] = [
   "bun.lock",
   "package.json",
   ".github/actions/program-optimizer",
   ".github/actions/setup-tools",
   ".github/actions/wasi-libc-cache",
+  ".github/actions/wafflify-cli",
   "packages/waffle/scripts/build-wasi-libc.sh",
   "packages/waffle/scripts/wasi-libc.json",
   "tools/tar-gz.ts",
@@ -97,6 +109,8 @@ const sharedBaseInputs: readonly string[] = [
   "tools/program-staged-cache.ts",
   "tools/wasi-command-startup-inventory.ts",
 ]
+  .concat(preparingStepFiles(workspaceRoot))
+  .filter((path, index, all) => all.indexOf(path) === index)
 
 const sharedRustInputs: readonly string[] = [
   ".cargo",
@@ -111,7 +125,7 @@ const sharedRustInputs: readonly string[] = [
 const sharedLocaleInputs: readonly string[] = ["tools/program-locales"]
 
 const sharedStepBase =
-  "staged-cache|program-optimizer|wasi-sdk|wasi-libc|setup-tools|GITHUB_ENV|GITHUB_PATH"
+  "staged-cache|program-optimizer|wafflify-cli|wasi-sdk|wasi-libc|setup-tools|GITHUB_ENV|GITHUB_PATH"
 
 export const familyKeySpecs: Readonly<Record<StagedProgramFamily, FamilyKeySpec>> = {
   tar: {
@@ -364,6 +378,7 @@ export function programStagedCacheKey(
     },
     workflowProducer: extractFamilyProducerRecipe(family, workflowText),
     toolchains: options.toolchains ?? measureFamilyToolchains(spec, root, env),
+    wafflify: wafflifyCacheIdentity(),
     effectiveEnv: effectiveBuildEnv(env),
     files: options.fileHashes ?? hashTrackedInputs(root, spec.trackedInputPaths, family),
   }

@@ -2,6 +2,7 @@
   "files": [
     "dist/jq.wasm",
     "dist/jq-program.json",
+    "dist/jq-prepared.ts",
     "dist/jq.wasm.br",
     "dist/jq.sizes.json",
     "dist/THIRD_PARTY_NOTICES.txt"

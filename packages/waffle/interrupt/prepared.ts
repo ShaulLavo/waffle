@@ -2,7 +2,7 @@
 // receipt the tool wrote beside them. The loader compiles them without rewriting, after checking
 // the bytes and the profile against the receipt. See docs/host-abi.md#prepared-programs.
 import { InterruptProfile, type InterruptRewriteProfile } from "../core/interrupt-profile.js"
-import { ExecutableFormatError } from "../proc/start-failure.js"
+import { ExecutableFormatError } from "../proc/start-errno.js"
 import type { FunctionRun } from "./functions.js"
 
 /** Revision of the tool's output this runtime loads (`wafflify::REVISION`). */

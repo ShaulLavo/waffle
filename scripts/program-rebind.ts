@@ -51,6 +51,7 @@ import {
   readHostInterface,
   type HostInterface,
 } from "../packages/waffle/tooling/host-interface.ts"
+import { assertPreparedRevisions } from "../tools/program-wafflify.ts"
 import {
   verifyPackedSpdxClosure,
   type PackageSpdxClosure,
@@ -1140,6 +1141,7 @@ async function stageReboundPackage(
   )
   const rewrittenHostInterface = assertWaffleFamilyManifest(rewritten, item.name)
   assertExactHostInterface(rewrittenHostInterface, runtimeHostInterface, item.name)
+  assertPreparedRevisions(original, item.name)
   const rewrittenText = `${JSON.stringify(rewritten, null, 2)}\n`
   const changes = manifestChanges(sourceManifest, rewritten)
   assert.ok(changes.length > 0, `${item.name} has no metadata edge to rebind`)

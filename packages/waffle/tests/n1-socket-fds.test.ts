@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test"
+import { SOCKET_DROP_SEQUENCE_BYTES } from "../browser/net/socket-drop-fence.js"
 import { ExecStaging } from "../browser/process-broker/exec-staging.js"
 import { SharedFilesystem } from "../browser/shared-fs.js"
 import {
@@ -273,20 +274,28 @@ test("I1: lastFdClosed fires immediately while pagePinWords holds pin; onLastRef
   await withSharedFs(async (sharedFs) => {
     const closedEvents: LastRefDrop[] = []
     const dropEvents: LastRefDrop[] = []
-    const unsubClosed = sharedFs.host.onLastFdClosed((drop) => closedEvents.push(drop))
-    const unsubDrop = sharedFs.host.onLastRefDrop((drop) => dropEvents.push(drop))
+    const sequences: number[] = []
+    const unsubClosed = sharedFs.host.onLastFdClosed((drop, sequence) => {
+      closedEvents.push(drop)
+      sequences.push(sequence)
+    })
+    const unsubDrop = sharedFs.host.onLastRefDrop((drop, sequence) => {
+      dropEvents.push(drop)
+      sequences.push(sequence)
+    })
 
     const identity = sharedFs.createIdentity()
     const conn = sharedFs.connect(identity)
     const client = new VfsRuntimeClient(conn)
     const pinTableSab = new SharedArrayBuffer(4096)
     const pinWords = new Int32Array(pinTableSab)
+    const dropSab = new SharedArrayBuffer(SOCKET_DROP_SEQUENCE_BYTES)
     const tableId = 1
 
     try {
       // Ensure the kernel process exists and register the Page-private 4 KiB pin table.
       client.getcwd()
-      await sharedFs.host.registerPinTable(tableId, pinTableSab)
+      await sharedFs.host.registerPinTable(tableId, pinTableSab, dropSab)
       const ctx = await sharedFs.host.getProcessContext(identity.contextKey)
 
       const installed = await sharedFs.host.installSocketFds({
@@ -337,6 +346,9 @@ test("I1: lastFdClosed fires immediately while pagePinWords holds pin; onLastRef
       await closePromise
       const dropped = await waitFor(() => findDrop(dropEvents, 501))
       expect(dropped.endpointId).toBe(501)
+      // Each socket drop is numbered and published to the router's word before its event posts.
+      expect(sequences).toEqual([1, 2])
+      expect(Atomics.load(new Int32Array(dropSab), 0)).toBe(2)
 
       // Second socket: verify unregisterPinTable clears residual words and wakes waiters (I13 witness).
       const [sock2] = await sharedFs.host.installSocketFds({

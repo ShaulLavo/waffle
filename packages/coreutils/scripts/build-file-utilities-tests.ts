@@ -4,6 +4,7 @@ import { build } from "esbuild"
 import { resolve } from "node:path"
 import { copyFile, writeFile } from "node:fs/promises"
 import { fileUtilityNames } from "../tests/helpers/file-utility-cases.ts"
+import { wafflifyPreparation } from "../../../tools/program-wafflify.ts"
 
 await build({
   entryPoints: ["tests/helpers/file-utilities-browser.ts"],
@@ -20,7 +21,13 @@ const release = resolve(
   "wasm32-wasip1/release",
 )
 for (const name of fileUtilityNames)
-  stageProgram(resolve(release, `${name}.wasm`), `dist/${name}.wasm`, verificationOptions(name))
+  stageProgram(
+    resolve(release, `${name}.wasm`),
+    `dist/${name}.wasm`,
+    verificationOptions(name),
+    undefined,
+    { prepare: wafflifyPreparation },
+  )
 await copyFile(resolve(release, "shell-runtime.wasm"), "dist/shell-runtime.wasm")
 await copyFile("scripts/serve.mjs", "dist/serve.mjs")
 await writeFile(
