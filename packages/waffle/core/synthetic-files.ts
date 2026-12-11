@@ -2,6 +2,8 @@
 // /etc files"). Every lookup path (ordinary WASI opens, cooperative opens, staged spawn opens,
 // probes, stat and access) consults this one table; a physical file at the same path always wins.
 import { objectFreeze, reflectApply } from "../proc/intrinsics/core.ts"
+import type { FileStat } from "./filesystem.js"
+import { NodeKinds } from "./node-kinds.js"
 
 const stringCharCodeAt = String.prototype.charCodeAt
 
@@ -187,6 +189,20 @@ export function isSyntheticFileText(file: SyntheticFileName, text: string): bool
 
 export function syntheticFileInode(file: SyntheticFileName): number {
   return SYNTHETIC_FILES[file].ino
+}
+
+/** A synthetic file stats as a read-only regular file of `size` bytes, its text's length. */
+export function syntheticFileStat(file: SyntheticFileName, size: number): FileStat {
+  return {
+    kind: NodeKinds.FILE,
+    ino: syntheticFileInode(file),
+    nlink: 1,
+    size,
+    atime: 0n,
+    mtime: 0n,
+    ctime: 0n,
+    mode: 0o444,
+  }
 }
 
 export function syntheticFileCode(file: SyntheticFileName): number {
