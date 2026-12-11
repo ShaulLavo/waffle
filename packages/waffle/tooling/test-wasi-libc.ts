@@ -317,9 +317,17 @@ function assertCompleted(result: OwnedResult): void {
   assert.equal(result.exitCode, 0, result.stderr)
 }
 // C fixtures built natively and as Waffle commands; both must print fixtures/<name>.expected.
-const nativeComparedFixtures = ["libc-posix-wiring", "libc-pipe-fstat"] as const
-// The native-compared fixtures that spawn and wait, so their Waffle build links the process object.
-const spawningComparedFixtures: ReadonlySet<string> = new Set(["libc-pipe-fstat"])
+const nativeComparedFixtures = [
+  "libc-posix-wiring",
+  "libc-pipe-fstat",
+  "libc-descriptor-io",
+] as const
+// The native-compared fixtures that make pipes, spawn or wait, so their Waffle build links the
+// process object.
+const processComparedFixtures: ReadonlySet<string> = new Set([
+  "libc-pipe-fstat",
+  "libc-descriptor-io",
+])
 // Built by buildSplitLtoSjljFixtures from one -flto object, then verified on cold and warm runs.
 const sjljFixture = "libc-sjlj"
 const sjljLegacyArtifact = `${sjljFixture}-legacy.wasm`
@@ -958,7 +966,7 @@ async function buildNativeComparedFixtures(sysroot: string, commandCwdObject: st
   const processObject = join(sysroot, "lib/wasm32-wasip1/waffle-process.o")
   for (const name of nativeComparedFixtures) {
     const source = join(repo, `tests/fixtures/${name}.c`)
-    const objects = spawningComparedFixtures.has(name)
+    const objects = processComparedFixtures.has(name)
       ? [commandCwdObject, processObject]
       : [commandCwdObject]
     await run(

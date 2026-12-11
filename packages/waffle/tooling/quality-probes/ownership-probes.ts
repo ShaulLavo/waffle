@@ -15,11 +15,12 @@ import { seededMap, type ProbeWorkspace } from "./workspace.ts"
 async function retiredImportProbes(workspace: ProbeWorkspace): Promise<void> {
   const { kernelSeed, nestedSeed } = workspace
   const seed = `vfs/worker/${basename(kernelSeed)}`
-  // Names no production module loads from these entries, retired only in this seeded map.
+  // Names and a module no production module loads, retired only in this seeded map.
   const retired = await seededMap(workspace, {
     "Retired imports": [
       "| `vfs/kernel/process-table.ts` | `CreateProcessOptions` | `fd-reopen-from-kernel` |",
       "| `vfs/kernel/index.ts` | `SLOT_WORDS` | `fd-reopen-from-kernel` |",
+      "| `adapter/net.ts` | | `single-network-module` |",
     ].join("\n"),
   })
   // Each spelling resolves to vfs/kernel/process-table.ts.
@@ -38,14 +39,11 @@ async function retiredImportProbes(workspace: ProbeWorkspace): Promise<void> {
     ownersOptions(retired),
     `${seed}:1 loads CreateProcessOptions from vfs/kernel/process-table.ts`,
   )
-  await writeFile(
-    kernelSeed,
-    'export const probe = () => import("../../pr\\u006fc/node-wasi.js");\n',
-  )
+  await writeFile(kernelSeed, 'export const probe = () => import("../../adapter/n\\u0065t.js");\n')
   await ownersMustFail(
     "retired module through an escaped dynamic import literal",
-    {},
-    `${seed}:1 loads proc/node-wasi.ts`,
+    ownersOptions(retired),
+    `${seed}:1 loads adapter/net.ts`,
   )
   await writeFile(
     kernelSeed,
@@ -58,11 +56,11 @@ async function retiredImportProbes(workspace: ProbeWorkspace): Promise<void> {
   )
   await rm(kernelSeed)
   await mkdir(nestedSeed)
-  await writeFile(join(nestedSeed, "runtime.ts"), 'export * from "../../proc/node-wasi.js";\n')
+  await writeFile(join(nestedSeed, "runtime.ts"), 'export * from "../../adapter/net.js";\n')
   await ownersMustFail(
     "retired module re-exported from a nested runtime.ts",
-    {},
-    `browser/${basename(nestedSeed)}/runtime.ts:1 loads proc/node-wasi.ts`,
+    ownersOptions(retired),
+    `browser/${basename(nestedSeed)}/runtime.ts:1 loads adapter/net.ts`,
   )
   await rm(nestedSeed, { recursive: true })
   // An exemption covers one importer and the names it lists, and nothing else.
@@ -96,12 +94,12 @@ async function retiredImportProbes(workspace: ProbeWorkspace): Promise<void> {
   )
   await rm(kernelSeed)
   const stale = await seededMap(workspace, {
-    "Retired import exemptions": "| `proc/abi.ts` | `proc/node-wasi.ts` | |",
+    "Retired import exemptions": "| `proc/abi.ts` | `adapter/net.ts` | |",
   })
   await ownersMustFail(
     "stale retired-import exemption",
     ownersOptions(stale),
-    "exemption matches no retired load; remove it: proc/abi.ts imports proc/node-wasi.ts",
+    "exemption matches no retired load; remove it: proc/abi.ts imports adapter/net.ts",
   )
 }
 
