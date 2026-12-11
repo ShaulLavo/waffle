@@ -1,12 +1,11 @@
 import { expect, test } from "bun:test"
 import { mkdtemp, rm } from "node:fs/promises"
-import { join } from "node:path"
-import { tmpdir } from "node:os"
 import { Collector } from "../../testing/page-runner/collector.js"
 import { bounded, type DriverObservation } from "../../testing/page-runner/driver.js"
 import { HostConsumers } from "../../testing/page-runner/owned-consumers.js"
 import { PlaywrightDriver } from "../../testing/page-runner/playwright-driver.js"
 import { serveCollector } from "../../testing/page-runner/suite-host.js"
+import { scratchTemplate } from "../../testing/browser-tmpdir.js"
 
 class ArrivalControlDriver extends PlaywrightDriver {
   readonly joining = Promise.withResolvers<void>()
@@ -22,7 +21,7 @@ class ArrivalControlDriver extends PlaywrightDriver {
 
 type Control = "healthy" | "missing" | "transport"
 async function arrivalControl(control: Control): Promise<void> {
-  const root = await mkdtemp(join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "bac-"))
+  const root = await mkdtemp(scratchTemplate("bac-"))
   const driver = new ArrivalControlDriver("webkit", root)
   const collector = new Collector("run", ["case"], ["case"], {
     listIds: () => ["case"],

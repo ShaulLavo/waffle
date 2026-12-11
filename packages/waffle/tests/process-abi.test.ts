@@ -13,8 +13,16 @@ import { ProcessABI, ProcessSignalExit, type ProcessABIOptions } from "../proc/a
 import { ExecutableRegistry } from "../proc/registry.js"
 import { ProcessSupervisor } from "../proc/supervisor.js"
 import { settledOwner } from "./support/spawn.ts"
+import { ownedSupervisor, threadedOwnedSupervisor } from "./support/owned-supervisor.js"
 import { ProcessTable, type ProcessRecord } from "../proc/table.js"
-import { Signal } from "../proc/types.js"
+import {
+  ProcessErrno,
+  ProcessError,
+  ProcessExitKind,
+  Signal,
+  type SpawnRequest,
+} from "../proc/types.js"
+import { claimOutcome, outcomeWord } from "../proc/outcome.js"
 import { SIGNAL_PENDING, signalPending } from "../proc/signals.js"
 
 type WakeRegisteringStream = Stream & {
@@ -42,6 +50,104 @@ function fixture(overrides: Partial<ProcessABIOptions> = {}, table?: ProcessTabl
     },
   })
   const pid = supervisor.createRoot({ descriptors })
+  cleanups.push(() => {
+    fs.close()
+    supervisor.dispose()
+  })
+  // Only the fd-binding spawn tests still use this owner; their subject is the supervisor-side
+  // descriptor inheritance that only a non-admitted reservation reaches.
+  return guestFixture(supervisor, pid, descriptors, fs, {
+    requestSpawn: settledOwner(supervisor).requestSpawn,
+    ...overrides,
+  })
+}
+
+const childModule = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]))
+function childRegistry(): ExecutableRegistry {
+  const registry = new ExecutableRegistry()
+  registry.register("fixture", { module: childModule, adapter: "fixture" })
+  return registry
+}
+function childRequest(job = 0): SpawnRequest {
+  return {
+    executable: "fixture",
+    argv: ["fixture", "a b"],
+    env: { A: "b" },
+    cwd: "/",
+    job,
+    fds: [],
+  }
+}
+
+/**
+ * A root guest whose children come from the process owner and are admitted by the page broker.
+ * The guest's ABI is served by the page's supervisor; children start and keep running until a
+ * test ends them.
+ */
+function ownedFixture(overrides: Partial<ProcessABIOptions> = {}) {
+  const owned = ownedSupervisor({ registry: childRegistry(), launch: () => ({ terminate() {} }) })
+  const fs = new TestVfs()
+  cleanups.push(() => {
+    fs.close()
+    owned.dispose()
+  })
+  const { supervisor, root } = owned
+  const guest = guestFixture(
+    supervisor,
+    root,
+    supervisor.get(root)!.image.descriptors,
+    fs,
+    overrides,
+  )
+  return {
+    ...guest,
+    /** An admitted child of `parentPid` (the root by default) in job `job`. */
+    child: (job = 0, parentPid?: number) => owned.spawn(childRequest(job), parentPid),
+    /** Waits until the child's exit is published; it publishes after the physical stop. */
+    exited: (pid: number, parentPid = root) => supervisor.waitForExit(parentPid, pid),
+  }
+}
+
+/**
+ * A root guest served the way a Worker guest is: the ABI's service is the root's worker client,
+ * whose blocking `spawn` waits on a process owner on its own thread.
+ */
+async function threadedFixture(overrides: Partial<ProcessABIOptions> = {}) {
+  const threaded = await threadedOwnedSupervisor({
+    registry: childRegistry(),
+    launch: () => ({ terminate() {} }),
+  })
+  const fs = new TestVfs()
+  cleanups.push(() => {
+    fs.close()
+    threaded.dispose()
+  })
+  const { client } = threaded
+  const guest = guestFixture(threaded.supervisor, threaded.root, threaded.descriptors, fs, {
+    processIdentity: client.processIdentity,
+    service: client,
+    wake: client.wake,
+    signals: client.signals,
+    // The guest's spawn blocks on the owner thread, so it parks on the ABI's real wait.
+    wait: undefined,
+    ...overrides,
+  })
+  /** The page's admission of a child the guest's spawn committed. */
+  const admitted = async (pid: number) => {
+    expect(pid).toBeGreaterThan(0)
+    await threaded.owner.admitted(pid)
+    return threaded.supervisor.get(pid)!
+  }
+  return { ...guest, admitted }
+}
+
+function guestFixture(
+  supervisor: ProcessSupervisor,
+  pid: number,
+  descriptors: DescriptorTable,
+  fs: TestVfs,
+  overrides: Partial<ProcessABIOptions>,
+) {
   const signals = supervisor.get(pid)!
   const memory = new WebAssembly.Memory({ initial: 1, maximum: 2 })
   let waits = 0
@@ -51,9 +157,7 @@ function fixture(overrides: Partial<ProcessABIOptions> = {}, table?: ProcessTabl
     descriptors,
     fs,
     pid,
-    // Guest spawns are served by an owner whose tickets settle at publish.
     service: supervisor,
-    requestSpawn: settledOwner(supervisor).requestSpawn,
     wake: new Int32Array(new SharedArrayBuffer(4)),
     signals,
     wait() {
@@ -61,10 +165,6 @@ function fixture(overrides: Partial<ProcessABIOptions> = {}, table?: ProcessTabl
       throw new Error("nonblocking call slept")
     },
     ...overrides,
-  })
-  cleanups.push(() => {
-    fs.close()
-    supervisor.dispose()
   })
   const bytes = () => new Uint8Array(memory.buffer),
     view = () => new DataView(memory.buffer)
@@ -140,9 +240,9 @@ test("fd_kind is local, needs no rights and preserves every resource's state", (
   expect(abi.imports.fd_kind!(duplicate)).toBe(1)
 })
 
-test("getpid returns each caller's own runtime identity, not its parent or job", () => {
-  const f = fixture()
-  const child = f.spawn()
+test("getpid returns each caller's own runtime identity, not its parent or job", async () => {
+  const f = ownedFixture()
+  const child = await f.child()
   const record = f.supervisor.get(child)!
   const childABI = new ProcessABI({
     processIdentity: record.processIdentity,
@@ -207,8 +307,8 @@ test("spawn snapshots JSON and retains arbitrary fd bindings before returning", 
   expect(f.waits()).toBe(0)
 })
 
-test("spawn decodes resizable guest memory through a fixed WebIDL buffer", () => {
-  const f = fixture()
+test("spawn decodes resizable guest memory through a fixed WebIDL buffer", async () => {
+  const f = await threadedFixture()
   const memory = f.memory as WebAssembly.Memory & { toResizableBuffer(): ArrayBuffer }
   const buffer = memory.toResizableBuffer()
   expect(buffer.resizable).toBe(true)
@@ -237,10 +337,9 @@ test("spawn decodes resizable guest memory through a fixed WebIDL buffer", () =>
       job: 0,
       fds: [],
     }
-    const child = f.abi.imports.spawn!(2048, f.put(JSON.stringify(request)))
-    expect(child).toBeGreaterThan(0)
-    expect(f.supervisor.get(child)!.image.request!.argv).toEqual(request.argv)
-    expect(f.supervisor.get(child)!.image.request!.env).toEqual(request.env)
+    const child = await f.admitted(f.abi.imports.spawn!(2048, f.put(JSON.stringify(request))))
+    expect(child.image.request!.argv).toEqual(request.argv)
+    expect(child.image.request!.env).toEqual(request.env)
     f.memory.grow(1)
     expect(f.spawn()).toBeGreaterThan(0)
     expect(f.abi.imports.spawn!(2048, f.put("not json"))).toBe(-28)
@@ -251,8 +350,8 @@ test("spawn decodes resizable guest memory through a fixed WebIDL buffer", () =>
   }
 })
 
-test("spawn rejects malformed descriptions, invalid bindings and out-of-bounds memory", () => {
-  const f = fixture()
+test("spawn rejects malformed descriptions, invalid bindings and out-of-bounds memory", async () => {
+  const f = await threadedFixture()
   for (const value of [
     "not json",
     "null",
@@ -398,11 +497,12 @@ test("file errors and capability checks do not advance offsets or write guest bu
   expect(f.abi.imports.write!(read, 2048, 1)).toBe(-76)
 })
 
-test("wait emits little-endian exit/signal records and consumes each child once", () => {
-  const f = fixture()
-  const normal = f.spawn(),
-    signaled = f.spawn()
+test("wait emits little-endian exit/signal records and consumes each child once", async () => {
+  const f = ownedFixture()
+  const normal = await f.child(),
+    signaled = await f.child()
   f.supervisor.exit(normal, 23)
+  await f.exited(normal)
   expect(f.abi.imports.waitid!(1, normal, 5, 64)).toBe(0)
   expect([
     f.view().getInt32(64, true),
@@ -413,6 +513,7 @@ test("wait emits little-endian exit/signal records and consumes each child once"
   ]).toEqual([normal, 1, 23, 0, 17])
   expect(f.abi.imports.waitid!(1, normal, 5, 64)).toBe(-12)
   expect(f.abi.imports.kill!(signaled, Signal.SIGTERM)).toBe(0)
+  await f.exited(signaled)
   expect(f.abi.imports.waitid!(1, signaled, 5, 64)).toBe(0)
   expect([
     f.view().getInt32(64, true),
@@ -427,14 +528,15 @@ test("wait emits little-endian exit/signal records and consumes each child once"
   expect(f.abi.imports.job_of!(99999)).toBe(-71)
 })
 
-test("kill_job terminates joined descendants while preserving independent background jobs", () => {
-  const f = fixture()
-  const child = f.spawn(),
+test("kill_job terminates joined descendants while preserving independent background jobs", async () => {
+  const f = ownedFixture()
+  const child = await f.child(),
     job = f.abi.imports.job_of!(child)
-  const sibling = f.spawn([], job),
-    background = f.spawn([], -1)
+  const sibling = await f.child(job),
+    background = await f.child(-1)
   expect(f.abi.imports.kill_job!(job, Signal.SIGKILL)).toBe(0)
   for (const pid of [child, sibling]) {
+    await f.exited(pid)
     expect(f.abi.imports.waitid!(1, pid, 5, 64)).toBe(0)
     expect(f.view().getInt32(68, true)).toBe(2)
     expect(f.view().getInt32(72, true)).toBe(9)
@@ -444,13 +546,14 @@ test("kill_job terminates joined descendants while preserving independent backgr
   expect(f.abi.imports.kill_job!(99999, 2)).toBe(-71)
 })
 
-test("poll uses exact 16-byte subscription/event layouts with opaque u64 userdata", () => {
-  const f = fixture()
+test("poll uses exact 16-byte subscription/event layouts with opaque u64 userdata", async () => {
+  const f = ownedFixture()
   const [read, write] = f.pipe()
   f.put("x")
   f.abi.imports.write!(write, 2048, 1)
-  const child = f.spawn()
+  const child = await f.child()
   f.supervisor.exit(child, 0)
+  await f.exited(child)
   const tag = 0xfedcba9876543210n
   f.sub(0, 0, read, tag)
   f.sub(1, 1, write, 0x1020304050607080n)
@@ -547,10 +650,10 @@ test("zero-time poll never waits and pending signals leave ready data untouched"
   expect(f.waits()).toBe(0)
 })
 
-test("poll waits for readiness, hangup, child exit or interrupt, not read/write/wait", () => {
+test("poll waits for readiness, hangup, child exit or interrupt, not read/write/wait", async () => {
   let tick = 0,
     action: () => void = () => {}
-  const f = fixture({
+  const f = ownedFixture({
     now: () => tick,
     wait(ms) {
       tick += ms
@@ -571,7 +674,7 @@ test("poll waits for readiness, hangup, child exit or interrupt, not read/write/
   action = () => f.descriptors.close(write)
   expect(f.abi.imports.poll!(256, 1, -1, 512)).toBe(1)
   expect(f.view().getUint32(524, true)).toBe(1)
-  const child = f.spawn()
+  const child = await f.child()
   f.sub(0, 2, child)
   action = () => f.supervisor.exit(child, 0)
   expect(f.abi.imports.poll!(256, 1, -1, 512)).toBe(1)
@@ -685,10 +788,10 @@ test("guest memory growth does not leave stale IO or poll output views", () => {
   expect(f.bytes()[65536]).toBe(120)
 })
 
-test("guest kill authority rejects siblings and foreign jobs while allowing descendants", () => {
-  const f = fixture()
-  const first = f.spawn(),
-    sibling = f.spawn()
+test("guest kill authority rejects siblings and foreign jobs while allowing descendants", async () => {
+  const f = ownedFixture()
+  const first = await f.child(),
+    sibling = await f.child()
   const record = f.supervisor.get(first)!
   const child = new ProcessABI({
     processIdentity: record.processIdentity,
@@ -702,9 +805,9 @@ test("guest kill authority rejects siblings and foreign jobs while allowing desc
   expect(child.imports.kill!(sibling, 9)).toBe(-63)
   expect(child.imports.kill!(f.pid, 9)).toBe(-63)
   expect(child.imports.kill_job!(f.supervisor.jobOf(sibling), 9)).toBe(-63)
-  const request = { executable: "fixture", argv: [], env: {}, cwd: "/", job: 0, fds: [] }
-  const descendant = f.supervisor.reserveSpawn(first, request)
+  const descendant = await f.child(0, first)
   expect(child.imports.kill!(descendant, 15)).toBe(0)
+  await f.exited(descendant, first)
   expect(f.supervisor.wait(first, descendant)!.status).toBe(143)
   expect(f.supervisor.wait(f.pid, sibling)).toBeNull()
 })
@@ -1006,14 +1109,14 @@ test("custom terminal immediate I/O keeps its explicit async readiness contract"
   expect(f.bytes()[4096]).toBe(120)
 })
 
-test("spawn rejects unrepresentable fd bindings and high valid fd allocation stays positive and resolvable", () => {
+test("spawn rejects unrepresentable fd bindings and high valid fd allocation stays positive and resolvable", async () => {
   const endpoint = (): Stream => ({
     kind: "pipe",
     read: () => 0,
     write: () => 0,
     readiness: () => ({ readable: true, writable: true, hangup: false }),
   })
-  const f = fixture({ createPipe: () => [endpoint(), endpoint()] })
+  const f = await threadedFixture({ createPipe: () => [endpoint(), endpoint()] })
   const fd = f.descriptors.open({ kind: "directory", handle: 42 }, ALL, ALL)
   expect(f.spawn([{ child: 0xffffffff, parent: fd }])).toBe(-28)
   f.descriptors.inherit(0x7fffffff, f.descriptors.get(fd)!)
@@ -1110,14 +1213,10 @@ for (const mode of ["signal", "signal-before-hint", "child"] as const) {
     const f = fixture({}, table),
       wake = new Int32Array(new SharedArrayBuffer(4))
     f.abi.imports.signal!(2, 2)
-    const child = f.supervisor.reserveSpawn(f.pid, {
-      executable: "fixture",
-      argv: [],
-      env: {},
-      cwd: "/",
-      job: 0,
-      fds: [],
-    })
+    // The worker's service reads only the child's outcome word. The test publishes it as the
+    // supervisor's exit claims a child's word: without notifying the guest's wake.
+    const child = f.pid + 1,
+      childOutcome = outcomeWord()
     const captured =
       mode === "signal-before-hint" ? new Int32Array(new SharedArrayBuffer(4)) : undefined
     const worker = new Worker(new URL("./fixtures/process-abi-poll-guest.ts", import.meta.url), {
@@ -1126,7 +1225,7 @@ for (const mode of ["signal", "signal-before-hint", "child"] as const) {
         captured,
         pid: f.pid,
         child,
-        childOutcome: f.supervisor.get(child)!.outcome,
+        childOutcome,
         wake,
         signals: {
           signalState: f.signals.signalState,
@@ -1158,7 +1257,7 @@ for (const mode of ["signal", "signal-before-hint", "child"] as const) {
             if (published) return
             published = true
             if (mode !== "child") f.supervisor.kill(f.pid, 2)
-            else f.supervisor.exit(child, 23)
+            else claimOutcome(childOutcome, { kind: ProcessExitKind.EXITED, code: 23 })
           } else resolve(message)
         })
       })
@@ -1287,12 +1386,13 @@ test("a worker-hosted WASM guest returns EAGAIN before poll blocks and wakes on 
   }
 })
 
-test("repeated child readiness polling does not collect the later consuming wait", () => {
-  const f = fixture(),
-    pid = f.spawn()
+test("repeated child readiness polling does not collect the later consuming wait", async () => {
+  const f = ownedFixture(),
+    pid = await f.child()
   f.sub(0, 2, pid)
   expect(f.abi.imports.poll!(256, 1, 0, 512)).toBe(0)
   f.supervisor.exit(pid, 37)
+  await f.exited(pid)
   for (let repeat = 0; repeat < 3; repeat++) {
     expect(f.abi.imports.poll!(256, 1, 0, 512)).toBe(1)
     expect(f.supervisor.get(pid)).toBeDefined()
@@ -1785,6 +1885,36 @@ test("pipe2 and fd_dup set close-on-exec atomically; dup and dup2 clear it", () 
   expect(cloexec(plain)).toBe(0)
   expect(f.abi.imports.fd_cloexec!(plain, 3)).toBe(-28)
   expect(f.abi.imports.fd_cloexec!(999, 2)).toBe(-8)
+})
+
+test("spawn asks the owner only for bindings whose parent descriptor is not close-on-exec", () => {
+  // The filter runs in the guest's ABI before any owner is asked, so a recording requester sees
+  // exactly the request the owner would receive.
+  const requested: SpawnRequest[] = []
+  const refusal = new ProcessError(ProcessErrno.AGAIN, "recorded")
+  const f = fixture({
+    requestSpawn: (_parentPid, request) => {
+      requested.push(request)
+      throw refusal
+    },
+  })
+  expect(f.abi.imports.pipe2!(32, 1)).toBe(0)
+  const reader = f.view().getUint32(32, true)
+  const writer = f.view().getUint32(36, true)
+  const [plain] = f.pipe()
+  const flagged = f.abi.imports.fd_dup!(plain, 20, 1)
+  expect(
+    f.spawn([
+      { child: 3, parent: reader },
+      { child: 4, parent: writer },
+      { child: 5, parent: plain },
+      { child: 6, parent: flagged },
+    ]),
+  ).toBe(-ProcessErrno.AGAIN)
+  expect(requested.map((request) => request.fds)).toEqual([[{ child: 5, parent: plain }]])
+  // The parent keeps its own flagged descriptors.
+  expect(f.abi.imports.fd_cloexec!(reader, 2)).toBe(1)
+  expect(f.abi.imports.fd_cloexec!(flagged, 2)).toBe(1)
 })
 
 test("spawn drops bindings whose parent descriptor is close-on-exec", () => {

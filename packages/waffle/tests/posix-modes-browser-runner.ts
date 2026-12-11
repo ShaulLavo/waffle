@@ -1,5 +1,4 @@
-import { tmpdir } from "node:os"
-import { join, resolve } from "node:path"
+import { join } from "node:path"
 import { engines, runIsolatedPages } from "./isolated-page-runner.js"
 import type { PosixModeRun } from "./posix-modes-runtime.js"
 
@@ -12,8 +11,6 @@ const wasm = join(fixtures, "posix-modes.wasm")
 
 await runIsolatedPages({
   label: "posix-modes-browser",
-  scratchRoot: resolve(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir()),
-  scratchPrefix: "wposix-modes-",
   port: 0,
   sources: {
     "/tests.js": "posix-modes-runtime.ts",

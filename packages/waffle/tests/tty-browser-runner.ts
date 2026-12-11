@@ -1,5 +1,3 @@
-import { tmpdir } from "node:os"
-import { resolve } from "node:path"
 import { compileTtyGuests } from "./fixtures/tty-guests.js"
 import { ttyFailures, type TtyReports } from "./fixtures/tty-e2e.js"
 import { engines, runIsolatedPages } from "./isolated-page-runner.js"
@@ -9,8 +7,6 @@ const targetEngines = process.argv.length > 2 ? process.argv.slice(2) : Object.k
 
 await runIsolatedPages({
   label: "tty-browser",
-  scratchRoot: resolve(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir()),
-  scratchPrefix: "wtty-",
   port: 0,
   sources: {
     "/tty-e2e.js": "fixtures/tty-e2e.ts",

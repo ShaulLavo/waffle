@@ -69,11 +69,11 @@
     }
   },
   "waffle": {
-    "repository": "https://github.com/ShaulLavo/waffle",
+    "repository": "https://github.com/waffle-computer/kernel",
     "revision": "c312af63a554602906b462a2b49c7d5e14a97c5b",
     "package": "waffle",
     "version": "0.0.90",
-    "specifier": "git+https://github.com/ShaulLavo/waffle.git#c312af63a554602906b462a2b49c7d5e14a97c5b",
+    "specifier": "git+https://github.com/waffle-computer/kernel.git#c312af63a554602906b462a2b49c7d5e14a97c5b",
     "license": "MIT",
     "descriptorAdapter": "Original local Rust logical-to-physical fd translation and WASI path_open flags/rights adapter, from docs/host-abi.md at the selected revision. No copied runtime implementation. Native MemoryFs uses its own same-node/new-description operation; unexported buffers retain their explicit boundary. See docs/descriptor-reopening.md and plan 004.",
     "permissionAdapter": "Original local Rust adapter from runtime_fs.path_permissions_get documentation at the selected revision. No copied upstream implementation. Preserve the four-word supported-mode/access contract; query metadata without opening payloads. Test-only storage conformance imports fs/vfs-internal.ts from the same pinned source module as SharedFilesystem; product composition stays default FAST and the frozen runner stays public memory.",
@@ -1783,7 +1783,7 @@
   "shellPathSearch": {
     "classification": "Original shell PATH-search, asynchronous runtime-access, and shared command-query adapters; GNU Bash 5.3.15 is a behavior oracle, not copied implementation.",
     "runtime": {
-      "repository": "https://github.com/ShaulLavo/waffle",
+      "repository": "https://github.com/waffle-computer/kernel",
       "revision": "ba968a6f86468d03394792a3e9c447dfc713c279",
       "version": "0.0.27",
       "boundary": "runtime_proc.access_start/take/cancel with process-poll kind 5; canonical registration and live-file X_OK admission remain runtime-owned."

@@ -2070,7 +2070,7 @@ test("browser suite steps keep their scratch under the runner's temp directory",
   expect(reads("bun install --frozen-lockfile && bun test tests/vfs.test.ts")).toEqual([])
 })
 
-test("family acceptance runs in Chromium after the packed run, with the browser jobs' Chromium", () => {
+test("family acceptance and the packed workload run in Chromium after the packed run", () => {
   // The family acceptance check below locks its gate and its files' selection.
   const resolved = "steps.family-playwright-cache.outcome == 'success'"
   const packIndex = programsSteps.findIndex((step) => step.name === "Pack and qualify coreutils")
@@ -2108,19 +2108,32 @@ test("family acceptance runs in Chromium after the packed run, with the browser 
   expect(installIndex).toBeGreaterThan(restoreIndex)
   expect(record(programsSteps[installIndex]?.with).browsers).toBe("chromium")
   expect(runIndex).toBeGreaterThan(installIndex)
-  for (const index of [restoreIndex, installIndex, runIndex])
+  // The packed workload runs the installed tarballs on a page, in the same Chromium.
+  const workloadIndex = programsSteps.findIndex(
+    (step) => step.run === "bun run programs:packed --workload chromium",
+  )
+  expect(workloadIndex).toBeGreaterThan(installIndex)
+  expect(record(programsSteps[workloadIndex]?.env)).toEqual({
+    STORAGE_SCRATCH_ROOT: "${{ runner.temp }}",
+    PROGRAM_CONSUMER_SCRATCH: "${{ runner.temp }}",
+  })
+  for (const index of [restoreIndex, installIndex, runIndex, workloadIndex])
     expect(programsSteps[index]?.if, String(programsSteps[index]?.name)).toBe(resolved)
-  // One job runs it; the browser jobs do not build the program families.
+  // One job runs them; the browser jobs do not build the program families.
   for (const steps of [coreSteps, browserParallelSteps, browserWebkitSteps])
-    expect(steps.some((step) => String(step.run ?? "").includes("programs:browser"))).toBe(false)
+    for (const script of ["programs:browser", "programs:packed"])
+      expect(
+        steps.some((step) => String(step.run ?? "").includes(script)),
+        script,
+      ).toBe(false)
 })
 
 const baseFamilies = ["coreutils", "findutils", "search", "sed"] as const
 /**
  * Entry points of the CI steps gated on family_acceptance. The filter must select each one's
- * static import closure and every workspace package it reaches. The packed and Chromium drivers
- * bundle their app entries. The packed driver's browser mode loads the release tooling with
- * `import()`, and CI does not run that mode.
+ * import closure, including the release tooling the packed driver's browser mode loads with
+ * `import()`, and every workspace package it reaches. The packed and Chromium drivers bundle their
+ * app entries, and the packed browser mode starts its workload runner by path.
  */
 const familyAcceptanceEntries = [
   "tools/family-integration.test.ts",
@@ -2129,6 +2142,8 @@ const familyAcceptanceEntries = [
   "tools/search-packed-programs.ts",
   "tools/family-browser.ts",
   "tools/family-browser-app.ts",
+  "tools/family-workload.ts",
+  "tools/family-workload-browser.ts",
 ]
 
 test("the family acceptance steps run whenever any base family or their own input changes", () => {
@@ -2152,9 +2167,9 @@ test("the family acceptance steps run whenever any base family or their own inpu
   expect(selected("family_acceptance", "packages/jq/src/index.ts")).toBe(false)
 
   // It selects every file the steps import, and every workspace package those files reach.
-  const closure = importClosure(familyAcceptanceEntries, { dynamic: false })
+  const closure = importClosure(familyAcceptanceEntries)
   expect(closure).toContain("tools/test-assert.ts")
-  expect(closure).not.toContain("scripts/program-release.ts")
+  expect(closure).toContain("scripts/program-release.ts")
   expect(closure).toContain("tools/family-browser-runner.ts")
   expect(closure).toContain("packages/coreutils/fixtures/cut-tr.json")
   for (const path of closure) expect(selected("family_acceptance", path), path).toBe(true)

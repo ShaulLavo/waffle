@@ -50,26 +50,91 @@ export interface OwnedSupervisor extends OwnedRoot {
   dispose(): void
 }
 
+/**
+ * The process modules the supervisor, broker and clients come from. A test on an isolated
+ * process graph passes that graph's modules, so every outcome operation goes through its seams.
+ */
+export interface ProcessRealm {
+  readonly ProcessSupervisor: typeof ProcessSupervisor
+  readonly ProcessTable: typeof ProcessTable
+  readonly ProcessIdentityAllocator: typeof ProcessIdentityAllocator
+  readonly WorkerProcessBroker: typeof WorkerProcessBroker
+  readonly WorkerProcessClient: typeof WorkerProcessClient
+  readonly createWorkerProcessTransport: typeof createWorkerProcessTransport
+  readonly workerProcessState: typeof workerProcessState
+  readonly publishHostSpawn: typeof publishHostSpawn
+}
+const mainRealm: ProcessRealm = {
+  ProcessSupervisor,
+  ProcessTable,
+  ProcessIdentityAllocator,
+  WorkerProcessBroker,
+  WorkerProcessClient,
+  createWorkerProcessTransport,
+  workerProcessState,
+  publishHostSpawn,
+}
+
+/** A directory root in the supervisor's table, adopted by the page broker. */
+function adoptRoot(
+  realm: ProcessRealm,
+  supervisor: ProcessSupervisor,
+  broker: WorkerProcessBroker,
+  identities: ProcessIdentityAllocator,
+  capacity: number,
+): WorkerProcessTransport {
+  const transport = realm.createWorkerProcessTransport({ identity: identities.buffer, capacity })
+  const state = realm.workerProcessState(transport)
+  supervisor.createRoot({
+    pid: transport.pid,
+    job: state.job,
+    observation: transport,
+    ...state.signals,
+  })
+  broker.adoptRoot(transport)
+  return transport
+}
+
+/** The process modules of an isolated process graph (`tests/fixtures/isolated-process.ts`). */
+export function isolatedRealm(isolated: { load<T>(name: string): T }): ProcessRealm {
+  const clients = isolated.load<typeof import("../../proc/worker-client.js")>("worker-client")
+  return {
+    ProcessSupervisor:
+      isolated.load<typeof import("../../proc/supervisor.js")>("supervisor").ProcessSupervisor,
+    ProcessTable: isolated.load<typeof import("../../proc/table.js")>("table").ProcessTable,
+    ProcessIdentityAllocator:
+      isolated.load<typeof import("../../proc/identity.js")>("identity").ProcessIdentityAllocator,
+    WorkerProcessBroker:
+      isolated.load<typeof import("../../proc/worker-broker.js")>("worker-broker")
+        .WorkerProcessBroker,
+    WorkerProcessClient: clients.WorkerProcessClient,
+    createWorkerProcessTransport: clients.createWorkerProcessTransport,
+    workerProcessState: clients.workerProcessState,
+    publishHostSpawn:
+      isolated.load<typeof import("../../proc/owner/host-spawn.js")>("owner/host-spawn")
+        .publishHostSpawn,
+  }
+}
+
 /** `options.table` is replaced: the owners and the table share one identity space. */
 export function ownedSupervisor(
   options: Omit<SupervisorOptions, "table">,
   capacity = 64,
+  realm: ProcessRealm = mainRealm,
 ): OwnedSupervisor {
-  const identities = new ProcessIdentityAllocator()
-  const supervisor = new ProcessSupervisor({ ...options, table: new ProcessTable(identities) })
-  const broker = new WorkerProcessBroker({ supervisor: async () => supervisor, codec: unusedCodec })
+  const identities = new realm.ProcessIdentityAllocator()
+  const supervisor = new realm.ProcessSupervisor({
+    ...options,
+    table: new realm.ProcessTable(identities),
+  })
+  const broker = new realm.WorkerProcessBroker({
+    supervisor: async () => supervisor,
+    codec: unusedCodec,
+  })
   const disposers: (() => void)[] = []
   let disposed = false
   function addRoot(): OwnedRoot {
-    const rootTransport = createWorkerProcessTransport({ identity: identities.buffer, capacity })
-    const rootState = workerProcessState(rootTransport)
-    supervisor.createRoot({
-      pid: rootTransport.pid,
-      job: rootState.job,
-      observation: rootTransport,
-      ...rootState.signals,
-    })
-    broker.adoptRoot(rootTransport)
+    const rootTransport = adoptRoot(realm, supervisor, broker, identities, capacity)
     const owner = createOwnerHarness({ broker, root: rootTransport })
     const clients = new Map<number, WorkerProcessClient>()
     const descriptors: DescriptorTable[] = []
@@ -84,7 +149,7 @@ export function ownedSupervisor(
       if (existing) return existing
       const table = new DescriptorTable()
       descriptors.push(table)
-      const created = new WorkerProcessClient({
+      const created = new realm.WorkerProcessClient({
         signalClaim: SignalClaim.MAIN,
         transport: transport(pid),
         descriptors: table,
@@ -100,9 +165,9 @@ export function ownedSupervisor(
       owner,
       transport,
       publish: (spec, parentPid = rootTransport.pid) =>
-        publishHostSpawn(client(parentPid), parentPid, spec),
+        realm.publishHostSpawn(client(parentPid), parentPid, spec),
       async spawn(spec, parentPid = rootTransport.pid) {
-        const pid = await publishHostSpawn(client(parentPid), parentPid, spec)
+        const pid = await realm.publishHostSpawn(client(parentPid), parentPid, spec)
         await owner.admitted(pid)
         return pid
       },
@@ -119,5 +184,61 @@ export function ownedSupervisor(
       broker.dispose()
       supervisor.dispose()
     },
+  }
+}
+
+/**
+ * A root guest served the way a Worker guest is: its client is the ABI's service, and its
+ * blocking `spawn` waits on a process owner that runs on its own Worker thread. A spawn returns
+ * once the owner committed the child; `owner.admitted(pid)` waits for the page.
+ */
+export interface ThreadedRoot {
+  readonly supervisor: ProcessSupervisor
+  readonly root: number
+  readonly owner: OwnerHarness
+  readonly client: WorkerProcessClient
+  readonly descriptors: DescriptorTable
+  /** Idempotent; throws the owner watchdog's record when a spawn hung. */
+  dispose(): void
+}
+
+/** `options.table` is replaced, as in `ownedSupervisor`. */
+export async function threadedOwnedSupervisor(
+  options: Omit<SupervisorOptions, "table">,
+  capacity = 64,
+): Promise<ThreadedRoot> {
+  const identities = new ProcessIdentityAllocator()
+  const supervisor = new ProcessSupervisor({ ...options, table: new ProcessTable(identities) })
+  const broker = new WorkerProcessBroker({ supervisor: async () => supervisor, codec: unusedCodec })
+  const transport = adoptRoot(mainRealm, supervisor, broker, identities, capacity)
+  const owner = createOwnerHarness({ broker, root: transport, thread: true })
+  const descriptors = new DescriptorTable()
+  let disposed = false
+  const dispose = () => {
+    if (disposed) return
+    disposed = true
+    try {
+      descriptors.dispose()
+      broker.dispose()
+      supervisor.dispose()
+    } finally {
+      // Last, because it throws the watchdog record; it still terminates the owner Worker on failure.
+      owner.dispose()
+    }
+  }
+  try {
+    const channel = await owner.ready()
+    const client = new WorkerProcessClient({
+      signalClaim: SignalClaim.MAIN,
+      transport,
+      descriptors,
+      codec: unusedCodec,
+      postMessage: () => {},
+      processOwner: channel(transport),
+    })
+    return { supervisor, root: transport.pid, owner, client, descriptors, dispose }
+  } catch (error) {
+    dispose()
+    throw error
   }
 }

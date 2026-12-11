@@ -8,7 +8,7 @@ Rust crates live outside this repository
 ([where the code lives](guest-graphics.md#where-the-code-lives)).
 
 Prepared: 2026-10-31. Inspected Waffle baseline
-[`9b66e3aa2462771f65ca263745a23c80e2c8fea3`](https://github.com/ShaulLavo/waffle/commit/9b66e3aa2462771f65ca263745a23c80e2c8fea3),
+[`9b66e3aa2462771f65ca263745a23c80e2c8fea3`](https://github.com/waffle-computer/kernel/commit/9b66e3aa2462771f65ca263745a23c80e2c8fea3),
 winit `0.30.13` from crates.io, and Horizon
 [`4e833c2fe6cfec9698cff687ded95208e8871061`](https://github.com/horizon-rust/horizon/commit/4e833c2fe6cfec9698cff687ded95208e8871061)
 as the first consumer. Estimates are engineering judgments; nothing has been measured.
@@ -37,7 +37,7 @@ multiple browser windows (`window.open`), native menus, system tray, drag-out, a
 | --------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Page capability | `await runtime.display()`, lazy like `runtime.network()`. `display.createSurface(canvas, options)` returns a page-owned `Surface`.                                                                                     | Pages without guests that draw pay nothing. One owner per canvas.                                                                                             |
 | Grant           | A spawn option carries surface grants. The broker binds them in `spawnData()` as a runtime-reserved key, like `filesystem` and `pipeRegistry`.                                                                         | Grants travel the existing admission path and are revoked with the process outcome. Children do not inherit unless the parent passes them on.                 |
-| Guest ABI       | `runtime_window`, defined in WIT if [#286](https://github.com/ShaulLavo/waffle/issues/286) adopts it (this plan is its candidate), otherwise the handwritten imports below. Blocking event read, nonblocking commands. | The handwritten form follows `runtime_shm` conventions. The interface links whenever the page created a display; a process without grants sees zero surfaces. |
+| Guest ABI       | `runtime_window`, defined in WIT if [#286](https://github.com/waffle-computer/kernel/issues/286) adopts it (this plan is its candidate), otherwise the handwritten imports below. Blocking event read, nonblocking commands. | The handwritten form follows `runtime_shm` conventions. The interface links whenever the page created a display; a process without grants sees zero surfaces. |
 | Input transport | One shared-memory ring per surface, single producer (the page's main thread), single consumer (the guest's event-loop thread).                                                                                         | The main thread never blocks. The guest blocks in `Atomics.wait` on the ring's wake word, which keeps Preview 1 semantics.                                    |
 | Overflow        | Coalesce pointer motion, wheel and resize. Never drop key, button or focus records; on backlog overflow publish one `input-reset` record instead.                                                                      | A dropped key-up sticks a key forever. A reset lets the guest release every held key and button.                                                              |
 | winit           | Fork winit 0.30.13 with `platform_impl/waffle`, based on the orbital backend. Consumers apply it through `[patch.crates-io]`.                                                                                          | Orbital's `run` is a blocking loop (1,593 lines in total), which matches a guest that blocks. The web backend (6,556 lines) depends on JS callbacks.          |
@@ -70,7 +70,7 @@ surface.dispose(); // revokes any grant, removes listeners, releases the ring
 
 ## Guest ABI: `runtime_window`
 
-This plan is the candidate for the [#286](https://github.com/ShaulLavo/waffle/issues/286) WIT
+This plan is the candidate for the [#286](https://github.com/waffle-computer/kernel/issues/286) WIT
 experiment ([interface definition](guest-graphics.md#interface-definition-wit-now-standards-later)).
 The WIT version has the same semantics as the handwritten imports below; they are the fallback if
 #286 rejects WIT and the reference either way. Compare it with `wasi-gfx:surface` before choosing

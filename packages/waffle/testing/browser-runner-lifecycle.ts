@@ -3,6 +3,7 @@ import { resolve } from "node:path"
 import { chromium, firefox, webkit, type Browser, type BrowserContext } from "playwright"
 import {
   BROWSER_TMPDIR_MAX_BYTES,
+  checkBrowserTmpdir,
   defaultScratchRoot,
   RUNNER_TMP_PREFIX,
   scratchRootMaxBytes,
@@ -95,16 +96,6 @@ async function closeMatchingResource<T extends Browser | BrowserContext>(
 }
 /** The longest real path a scratch root may have and still leave a short enough browser TMPDIR. */
 export const SCRATCH_ROOT_MAX_BYTES = scratchRootMaxBytes(RUNNER_TMP_PREFIX)
-
-/** Names the remedy: the variable when the root was the default, else the caller's own root. */
-function scratchTooLong(scratch: string, bytes: number, root: string | undefined): string {
-  const limit = `${bytes} bytes, over the ${BROWSER_TMPDIR_MAX_BYTES}-byte browser TMPDIR limit`
-  const remedy =
-    root === undefined
-      ? `set STORAGE_SCRATCH_ROOT to a directory whose real path has at most ${SCRATCH_ROOT_MAX_BYTES} bytes`
-      : `the scratch root ${root} is too long; its real path may have at most ${SCRATCH_ROOT_MAX_BYTES} bytes`
-  return `Browser scratch ${scratch} is ${limit}: ${remedy}`
-}
 
 /** Register ownership before allocation. Unconfirmed shutdown stops admission;
  * bounded cleanup attempts every resource, retaining profiles for outer teardown. */
@@ -206,9 +197,7 @@ export class BrowserRunnerLifecycle {
       this.interruption === "caller" ||
       (Boolean(process.env.TMPDIR) && process.env.TMPDIR === process.env.SCRATCH)
     if (keepExistingTmp && (await this.hasShortTmpDir())) return
-    const scratch = await realpath(this.scratch)
-    const bytes = Buffer.byteLength(scratch, "utf8")
-    if (bytes > BROWSER_TMPDIR_MAX_BYTES) throw new Error(scratchTooLong(scratch, bytes, root))
+    await checkBrowserTmpdir(this.scratch, root, RUNNER_TMP_PREFIX)
     this.assertLive()
     this.previousTmp = process.env.TMPDIR
     this.ownedTmp = true

@@ -35,6 +35,11 @@ for (const mode of modes)
       })
       console.log(JSON.stringify({ execIntegration: report }))
       expect(report.result).toMatchObject({ kind: "exited", code: expectedCode(mode) })
+      // Each image is the same process: every exec successor keeps the start time it began with.
+      if (mode === "replace" || mode === "twice") {
+        expect(report.execs).toHaveLength(report.images - 1)
+        for (const step of report.execs) expect(step.child.started).toBe(step.source.started)
+      }
     } finally {
       restore()
     }

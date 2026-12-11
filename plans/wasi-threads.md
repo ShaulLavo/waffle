@@ -2,7 +2,7 @@
 
 ## Current M1 addendum, November 14, 2026
 
-Status: Done for M1. [PR #512](https://github.com/ShaulLavo/waffle/pull/512) wired the stock Rust
+Status: Done for M1. [PR #512](https://github.com/waffle-computer/kernel/pull/512) wired the stock Rust
 `wasm32-wasip1-threads` fixture into normal browser CI, added the iOS and Safari runners, and documented
 the [experimental suite](../docs/threads-runtime-runner.md). All nine Runtime cases passed in Chromium,
 Firefox, Linux WebKit, desktop Safari 26.4, and C4D2 iPhone Simulator Safari 26.5. The original M1
@@ -10,13 +10,13 @@ addendum and full implementation plan remain below as history.
 
 ### What is already implemented
 
-[PR 275](https://github.com/ShaulLavo/waffle/pull/275) merged the original design.
+[PR 275](https://github.com/waffle-computer/kernel/pull/275) merged the original design.
 Its description records independent documentation/source review, including descriptor reuse
 and signed spawn replies. The November 1 independent design review then found three concrete
 blockers: a blocking canonical syscall Worker, destructive secondary `proc_exit`, and missing
 aggregate backing leases. The correction records specify asynchronous service calls,
 non-destructive terminal imports, and one process backing with counted aliases/continuations.
-[PR 340](https://github.com/ShaulLavo/waffle/pull/340), merged at `dde305ff`, integrated those
+[PR 340](https://github.com/waffle-computer/kernel/pull/340), merged at `dde305ff`, integrated those
 contracts as an experimental source-admitted Runtime path. It records independent correction
 approval and passing source gates, explicitly excluding general-launch and phone acceptance.
 
@@ -139,7 +139,7 @@ remain outside this M1 support claim.
 Status: **Approved implementation plan. This change delivers no runtime thread support.**
 
 Prepared: 2026-10-31. Inspected Waffle baseline:
-[`5ffb379b14e129e6505b499d91aa743cd80b3d38`](https://github.com/ShaulLavo/waffle/commit/5ffb379b14e129e6505b499d91aa743cd80b3d38).
+[`5ffb379b14e129e6505b499d91aa743cd80b3d38`](https://github.com/waffle-computer/kernel/commit/5ffb379b14e129e6505b499d91aa743cd80b3d38).
 Implementation owner: runtime/process lane, to be assigned with an independent reviewer before
 source work. Coordinate exact source ownership with other active lanes. Estimates are engineering
 judgments; browser performance and memory profiles have not been measured by this plan.

@@ -16,7 +16,7 @@ import {
   type VfsConnection,
   type VfsIdentity,
 } from "../vfs/runtime-bridge.js"
-import { VfsGuestClient } from "../vfs/transport/guest-client.js"
+import { VfsGuestClient, type GuestClientOptions } from "../vfs/transport/guest-client.js"
 import { LANE_TOTAL_BYTES, WORD_OWNER_EPOCH } from "../vfs/transport/lane-layout.js"
 import { VfsWasiFileSystem, type VfsWasiFileSystemOptions } from "../vfs/wasi/adapter.js"
 import type { StagedSuccessor } from "../browser/process-broker/contracts.js"
@@ -141,6 +141,8 @@ export class TestVfs extends VfsWasiFileSystem {
       readonly readOnlyBindAt?: string
       /** The caller's uid and gid; 1000, the root directory's owner, by default. */
       readonly uid?: number
+      /** The lane's client class; `VfsGuestClient` by default. */
+      readonly guestClient?: new (options: GuestClientOptions) => VfsGuestClient
     } = {},
   ) {
     const instanceId = nextInstanceId++
@@ -168,7 +170,7 @@ export class TestVfs extends VfsWasiFileSystem {
       },
       [channel.port1],
     )
-    const client = new VfsGuestClient({
+    const client = new (options.guestClient ?? VfsGuestClient)({
       laneId,
       sab,
       slotTable,
@@ -288,8 +290,11 @@ export class TestVfs extends VfsWasiFileSystem {
     this.disposed = true
     cleanupRegistry.unregister(this)
     this.nodeCache.clear()
-    super.close()
-    sharedWorker?.postMessage({ type: "dispose-instance", instanceId: this.instanceId })
+    try {
+      super.close()
+    } finally {
+      sharedWorker?.postMessage({ type: "dispose-instance", instanceId: this.instanceId })
+    }
   }
 }
 

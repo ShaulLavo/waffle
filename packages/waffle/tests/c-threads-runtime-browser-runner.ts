@@ -74,7 +74,6 @@ if (args[0] === "--embedding") {
   await runIsolatedPages({
     label: "c-threads-runtime",
     scratchRoot,
-    scratchPrefix: "cthread-",
     port,
     names: args.length ? args : ["chromium"],
     sources: packet
