@@ -315,7 +315,8 @@ export function compilationMessages(
     number,
     { bytes: number; line: number; lineStart: number; lineUnits: number }
   >()
-  const sorted = Array.from(boundaries).sort((a, b) => a - b)
+  const sorted = Array.from(boundaries)
+  sorted.sort((a, b) => a - b)
   let next = 0,
     bytes = 0,
     line = 1,

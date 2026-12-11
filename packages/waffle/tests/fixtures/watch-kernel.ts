@@ -151,7 +151,7 @@ export function createWatchTestScope() {
       cleanup.push(stop)
     },
     async dispose(): Promise<void> {
-      for (const stop of cleanup.splice(0).reverse()) await stop()
+      for (const stop of cleanup.splice(0).toReversed()) await stop()
     },
     vfs(): TestVfs {
       const fs = new TestVfs()

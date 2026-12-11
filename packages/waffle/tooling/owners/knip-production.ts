@@ -105,7 +105,7 @@ export function buildProductionKnipConfig(manifestPath = join(packageRoot, "pack
   const exportRoots = packageRoots(manifestPath).filter(isProduction)
   const { workers } = reachableGraph(exportRoots, root)
   const entries = Array.from(new Set(exportRoots.concat(workers)))
-    .sort()
+    .toSorted()
     .map((path) => `${path}!`)
   const project = productionGlobs.map((glob) => `${glob}!`).concat(["!**/*.test.ts!"])
   return {

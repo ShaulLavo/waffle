@@ -580,7 +580,7 @@ async function remountAfterFailedClose(
     await first.writeFileDurable("/handoff.txt", "kept")
     const [root, ...support] = first.mounts.list()
     check(root && held, "Expected a named OPFS root and its page-owned Worker")
-    for (const mount of support.reverse()) await first.mounts.unmount(mount.id)
+    for (const mount of support.toReversed()) await first.mounts.unmount(mount.id)
     const unmounting = first.mounts.unmount(root.id).catch((reason: unknown) => reason)
     await terminateRequested.promise
 
@@ -902,7 +902,8 @@ async function entryNames(dir: FileSystemDirectoryHandle): Promise<string[]> {
   for await (const [name, handle] of dir as unknown as AsyncIterable<[string, FileSystemHandle]>) {
     names.push(handle.kind === "directory" ? `${name}/` : name)
   }
-  return names.sort()
+  names.sort()
+  return names
 }
 
 type VolumeDamage = (volume: FileSystemDirectoryHandle) => Promise<unknown>

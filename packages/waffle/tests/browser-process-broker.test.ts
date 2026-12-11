@@ -2563,7 +2563,7 @@ for (const settlement of ["resolve", "reject"] as const)
       await new Promise<void>((resolve) => setTimeout(resolve, 0))
       if (settlement === "resolve") {
         expect(events[0]).toBe("revoke")
-        expect(events.slice(1).sort()).toEqual(["stop", "terminate"])
+        expect(events.slice(1).toSorted()).toEqual(["stop", "terminate"])
         expect(disposed).toBe(false)
         expect(registeredControllers(broker).has(pid)).toBe(true)
       }

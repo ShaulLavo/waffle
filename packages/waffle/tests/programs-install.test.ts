@@ -238,7 +238,7 @@ test("dispose never deletes a marker replaced while it runs", async () => {
   })
   const installation = await installPrograms(gated, [textutils], options)
   await installation.dispose()
-  expect(Array.from(replaced).sort()).toEqual(["/bin/cat", "/usr/bin/cat"])
+  expect(Array.from(replaced).toSorted()).toEqual(["/bin/cat", "/usr/bin/cat"])
   for (const path of replaced)
     expect(decode(await runtime.filesystem.readFile(path))).toBe(`replacement ${path}\n`)
 })

@@ -665,7 +665,7 @@ test("eagerFiles follows exactly the imports a module loads before any dynamic i
     files[`${name}.ts`] = leaf(name.replace(/-(\w)/g, (_, letter: string) => letter.toUpperCase()))
   await withTempFixture(files, (root) => {
     const eager = eagerFiles(["entry.ts"], root)
-    expect(Array.from(eager.keys()).sort()).toEqual([
+    expect(Array.from(eager.keys()).toSorted()).toEqual([
       "entry.ts",
       "mixed.ts",
       "named.ts",

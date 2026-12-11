@@ -194,7 +194,7 @@ function createWasiHarness(existing?: {
     }
   }
   const dispose = () => {
-    for (const close of extraClosers.splice(0).reverse()) close()
+    for (const close of extraClosers.splice(0).toReversed()) close()
     try {
       wasi.descriptors.dispose()
     } finally {

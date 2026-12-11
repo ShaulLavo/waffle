@@ -317,7 +317,7 @@ export class LateConsoleControl implements SuiteFixture {
       return await execute()
     } finally {
       this.stopped.abort("late control teardown")
-      for (const undo of restore.reverse()) undo()
+      for (const undo of restore.toReversed()) undo()
     }
   }
   evidence() {

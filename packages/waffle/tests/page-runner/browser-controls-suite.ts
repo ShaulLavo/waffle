@@ -321,7 +321,7 @@ function scheduleControls(tasks: readonly ControlTask[]): ControlTask[] {
       index,
       priority: slowControlPriority.get(task.control) ?? slowControlPriority.size,
     }))
-    .sort((left, right) => left.priority - right.priority || left.index - right.index)
+    .toSorted((left, right) => left.priority - right.priority || left.index - right.index)
     .map((entry) => entry.task)
 }
 

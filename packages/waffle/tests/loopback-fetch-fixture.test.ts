@@ -28,7 +28,7 @@ function drainCleanups(steps: readonly (() => void)[]): void {
 
 const cleanups: (() => void)[] = []
 afterEach(() => {
-  drainCleanups(cleanups.splice(0).reverse())
+  drainCleanups(cleanups.splice(0).toReversed())
 })
 
 function registerCleanup(cleanup: () => void): void {

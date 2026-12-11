@@ -417,7 +417,7 @@ describe("D1a-1: shared slot table, pin-word last-close scan, task lock owner, f
 
     // Closing child's remaining references emits each remaining endpoint exactly once.
     await child.closeAll()
-    expect(drops.map((d) => `${d.kind}:${d.endpointId}`).sort()).toEqual([
+    expect(drops.map((d) => `${d.kind}:${d.endpointId}`).toSorted()).toEqual([
       "device:9",
       "socket-end:505",
       "tty:12",

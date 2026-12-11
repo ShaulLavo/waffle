@@ -10,7 +10,7 @@ import type { KernelWorkerRequest, KernelWorkerResponse } from "../vfs/worker/pr
 const restores: (() => void)[] = []
 
 afterEach(() => {
-  for (const restore of restores.splice(0).reverse()) restore()
+  for (const restore of restores.splice(0).toReversed()) restore()
 })
 
 function installNavigator(value: object): void {
