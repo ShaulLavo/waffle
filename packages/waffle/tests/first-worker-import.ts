@@ -7,6 +7,7 @@ import {
 } from "../browser/worker/memory.js"
 import * as workerProcessBindings from "../browser/worker/process-bindings.js"
 import * as workerCompletion from "../browser/worker/completion.js"
+import { loadRelays } from "../browser/worker/relays.js"
 import { RuntimeWorkerSignal } from "../browser/worker/contracts.js"
 import * as workerForkController from "../browser/worker/fork-controller.js"
 import * as jobStopHelpers from "../browser/worker/job-stop.js"
@@ -76,6 +77,7 @@ export async function failFirstWorkerImport(
     ...processIntrinsics,
     ...workerProcessBindings,
     ...workerCompletion,
+    loadRelays,
     RuntimeWorkerSignal,
     ...workerForkController,
     ...jobStopHelpers,
