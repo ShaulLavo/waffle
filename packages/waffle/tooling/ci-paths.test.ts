@@ -1988,13 +1988,17 @@ test("the base family integration runs whenever any base family or its own input
 })
 
 test("every path filter is read by the CI selection", () => {
+  // A filter is read when an env var carries its output and the script uses that var.
+  const script = String(select?.run)
   const read = new Set(
-    Object.values(record(select?.env)).flatMap((value) =>
-      Array.from(
-        String(value).matchAll(/steps\.paths\.outputs\.([a-z0-9_]+)/g),
-        (match) => match[1]!,
+    Object.entries(record(select?.env))
+      .filter(([name]) => new RegExp(`\\$${name}\\b`).test(script))
+      .flatMap(([, value]) =>
+        Array.from(
+          String(value).matchAll(/steps\.paths\.outputs\.([a-z0-9_]+)/g),
+          (match) => match[1]!,
+        ),
       ),
-    ),
   )
   expect(Object.keys(filters).filter((name) => !read.has(name))).toEqual([])
 })
