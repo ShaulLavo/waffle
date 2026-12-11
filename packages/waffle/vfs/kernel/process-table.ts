@@ -836,8 +836,10 @@ export class FsContextTable {
    * temporarily detach `parent.fds`'s `slotTableSab` and attach it in place to `child.fds`
    * (zero extra SAB allocation), and tag `child` with `authorityTag` so owner-loss fences sweep it.
    * The child exits with its parent (`release`), so it borrows the parent's ring references on the
-   * held pipe ends it shares for the same lifetime as the slot table, and reserves none; only an
-   * exec successor, which may outlive the forking process, takes references of its own.
+   * held pipe ends it shares and reserves none; only an exec successor, which may outlive the
+   * forking process, takes references of its own. The borrow ends when the parent's release
+   * starts: that release drops the parent's references before it exits the fork child, so the
+   * dying fork child's relayed I/O fails in between.
    */
   enterForkChild(
     parentContext: number,

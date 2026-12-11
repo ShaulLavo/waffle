@@ -35,8 +35,6 @@ import {
 const CONTEXT_KEY_START = 900
 /** The task of the process whose lane execs, which its successor keeps. */
 const SOURCE_PID = 7101
-/** The guest fd a legacy spawn names as its child's fd 1 (`nextImage` in the lane fixture). */
-const LEGACY_CHILD_FD = 1
 
 /** Lane A's pipe, with A's stdio closed: B cannot export host streams, so only the pipe travels. */
 async function pipeSeenByB(lanes: RelayLanes) {
@@ -77,10 +75,24 @@ async function writesThenEnds(lane: RemoteLane, fd: number, read: () => number |
   await eventually(read, 0)
 }
 
-for (const legacy of [false, true]) {
-  const shape = legacy ? "legacy spawn with a file action" : "exact spawn"
+/**
+ * How B's spawn hands on the pipe: an exact spawn of both ends, a legacy one naming the write end
+ * with a file action beside it, or a legacy one naming the read end whose `dup2` file action moves
+ * the write end, which the spawn does not name, onto it.
+ */
+const SPAWN_SHAPES = [
+  { name: "exact spawn", legacy: false, dup2: false },
+  { name: "legacy spawn with a file action", legacy: true, dup2: false },
+  {
+    name: "legacy spawn whose dup2 moves an unnamed end onto a named one",
+    legacy: true,
+    dup2: true,
+  },
+] as const
+
+for (const { name, legacy, dup2 } of SPAWN_SHAPES) {
   test(
-    `B's ${shape} through the process owner gives its child A's pipe end`,
+    `B's ${name} through the process owner gives its child A's pipe end`,
     async () => {
       await withRelayLanes(async (lanes) => {
         const { a, sharedFs, identity } = lanes
@@ -93,9 +105,12 @@ for (const legacy of [false, true]) {
           CONTEXT_KEY_START,
         )
         try {
-          const plan = await lanes.b.run<OwnerSpawnPlan>(RelayLaneOp.PLAN_SPAWN, write, {
+          // The child holds the write end at the fd the spawn names.
+          const childFd = dup2 ? read : write
+          const plan = await lanes.b.run<OwnerSpawnPlan>(RelayLaneOp.PLAN_SPAWN, childFd, {
             transport: harness.ownerRoot,
             legacy,
+            ...(dup2 ? { target: write } : {}),
           })
           const pid = await harness.publishAndAwait(plan.request)
           expect(pid).toBeGreaterThan(0)
@@ -109,9 +124,12 @@ for (const legacy of [false, true]) {
             },
             bindings,
           )
-          // Each end the spawn names travels as an endpoint slot of the child's own: both ends of
-          // an exact spawn, the write end alone of the legacy one.
-          expect(resources.filter(isEndpointKernelFdToken)).toHaveLength(legacy ? 1 : 2)
+          // Each end the child binds is an endpoint slot of its own: both ends of an exact spawn,
+          // the write end alone of a legacy one.
+          const endpoints = bindings.filter((binding) =>
+            isEndpointKernelFdToken(resources[binding.reference]),
+          )
+          expect(endpoints).toHaveLength(legacy ? 1 : 2)
           const attached = await sharedFs.attachSpawned(identity, {
             contextKey: launch.contextKey,
             cloned: true,
@@ -128,7 +146,16 @@ for (const legacy of [false, true]) {
           )
           // The process's own close leaves the child's reference: the child's close is the last.
           expect(a.call("fd_close", write)).toBe(SUCCESS)
-          await writesThenEnds(child, legacy ? LEGACY_CHILD_FD : write, () => tryReadA(a, read))
+          if (!dup2) {
+            await writesThenEnds(child, childFd, () => tryReadA(a, read))
+            return
+          }
+          // The staged table also keeps the dup2 source, so EOF waits for the child's exit.
+          expect(await child.run<WriteResult>(RelayLaneOp.WRITE, childFd, { text: "hi" })).toEqual({
+            errno: SUCCESS,
+            written: 2,
+          })
+          await eventually(() => tryReadA(a, read), "hi")
         } finally {
           await harness.close()
         }

@@ -573,7 +573,8 @@ export class ProcessFdTable {
   private readonly holds: EndpointHolds<CanonicalOfd> | undefined
   /**
    * The table whose ring references a Phase 1 fork child borrows, as it borrows that table's slot
-   * table: the parent's, which outlives the child.
+   * table: the parent's, which the kernel exits the child with. Once the parent's exit detaches its
+   * table, the child resolves no borrowed ring.
    */
   private lender: ProcessFdTable | undefined
 

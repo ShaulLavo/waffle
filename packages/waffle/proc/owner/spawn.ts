@@ -520,15 +520,20 @@ function stageKernelContext(
 }
 
 /**
- * The fds a legacy stage keeps by slot: the kernel slots its request names. Its pipe ends travel by
- * ring transfer, and an exact stage keeps by slot just the fds it clones (`sourceFds`).
+ * The fds a legacy stage keeps by slot: the kernel slots its request names, and each slot a `dup2`
+ * file action copies, which may land on one of them. Its pipe ends travel by ring transfer, and an
+ * exact stage keeps by slot just the fds it clones (`sourceFds`).
  */
 function legacyEndpointFds(
   prepared: PreparedSpawn,
   sourceFds: readonly number[] | undefined,
 ): { readonly endpointFds?: readonly number[] } {
-  if (sourceFds !== undefined || prepared.kernelFds.length === 0) return {}
-  return { endpointFds: prepared.kernelFds }
+  if (sourceFds !== undefined) return {}
+  const kept = new Set(prepared.kernelFds)
+  for (const action of prepared.stageActions ?? []) {
+    if (action.kind === StageActionKind.DUP2) kept.add(action.oldFd)
+  }
+  return kept.size === 0 ? {} : { endpointFds: Array.from(kept) }
 }
 
 function cloneKernelFds(

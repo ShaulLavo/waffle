@@ -71,8 +71,9 @@ export const RelayLaneOp = {
   /**
    * Plan an exact spawn of the process's descriptors on the owner's root `transport`, as the image
    * publishes it: the owner request and its attachment (`OwnerSpawnPlan`). With `legacy`, the
-   * spawn names `fd` as the child's fd 1 and stages one file action, so the owner stages its
-   * context from the fds it names (`StageContextRequest.heldFds`).
+   * spawn names `fd` (`SpawnRequest.fds`) and stages one file action, `dup2(target, fd)` with
+   * `target`, so the owner stages the child's table from the fds it names
+   * (`StageContextRequest.heldFds`), at their own numbers.
    */
   PLAN_SPAWN: "plan-spawn",
   /**
@@ -149,7 +150,7 @@ export interface RelayLaneRequest {
   readonly pipe?: { readonly read: PipeEndpointHandle; readonly write: PipeEndpointHandle }
   /** An `OPEN_PTY`'s process. */
   readonly pid?: number
-  /** The guest fd an `IMPORT_ENDPOINT` binds the slot at. */
+  /** The guest fd an `IMPORT_ENDPOINT` binds the slot at, or a legacy `PLAN_SPAWN` dup2s from. */
   readonly target?: number
   /**
    * A `SPAWN` or `PLAN_SPAWN` names `fd` as the child's fd 1 (`SpawnRequest.fds`), not its exact
