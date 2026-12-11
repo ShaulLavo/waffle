@@ -27,8 +27,8 @@ async function bundle(entry: string) {
                 if (relative === "tests/group-futex-browser.ts")
                   return {
                     contents: readFileSync(path, "utf8")
-                      .replaceAll("a.stopRequested();", "")
-                      .replaceAll("b.stopRequested();", ""),
+                      .replaceAll("a.stopRequested()", "")
+                      .replaceAll("b.stopRequested()", ""),
                     loader: "ts",
                   }
                 if (!replaced.has(relative)) return
