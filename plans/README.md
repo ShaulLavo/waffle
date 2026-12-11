@@ -33,8 +33,6 @@ Approved (2026-12-10): [Device mark on open descriptors](device-mark.md), so `fd
 
 Approved (2026-12-11): [`/proc` entries that still differ from Linux](procfs-linux-gaps.md): `readlink` after the reap, `fd/N` mode and size, `exe` size, a zombie's `fd` listing, memory counters, writing `comm`, the controlling terminal, CPU times, thread counts, a fork child's start time, and the machine-wide files' memory, release, CPU count and CPU details.
 
-Approved (2026-12-11): [Packed workload in the browser](packed-workload-browser.md), serving the process-owner Worker and opening redirected files without blocking the page.
-
 Idea: [Shared libc follow-ups](shared-libc-followups.md), renaming the shared startup object.
 
 Approved, scheduled later: [Endpoint slot follow-ups](endpoint-slot-followups.md), a `DUP2` move
