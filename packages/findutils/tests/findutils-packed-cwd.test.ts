@@ -1,50 +1,9 @@
-import { tmpdir } from "node:os"
 import assert from "node:assert/strict"
-import { execFileSync } from "node:child_process"
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs"
-import { resolve } from "node:path"
 import { test } from "bun:test"
-import { createRuntime } from "@waffle-os/runtime"
-import type { ProgramPackage } from "@waffle-os/runtime/programs"
-import {
-  withProgramAcceptance,
-  type FamilyAcceptanceSession,
-} from "../../../tools/family-acceptance.ts"
-import { packProgramPackage, readPackedProgram } from "../../../tools/program-package.ts"
+import type { FamilyAcceptanceSession } from "../../../tools/family-acceptance.ts"
+import { withPackedFindutils } from "./packed-findutils.ts"
 
-const root = resolve(import.meta.dirname, "../../..")
-const packageRoot = resolve(root, "packages/findutils")
-const workerUrl = new URL("../../waffle/browser/preview1-worker.ts", import.meta.url)
 const decoder = new TextDecoder()
-
-function scratchBase(): string {
-  const base = resolve(process.env.PROGRAM_CONSUMER_SCRATCH ?? tmpdir())
-  mkdirSync(base, { recursive: true })
-  return base
-}
-
-async function loadPackedFindutils(archive: string, extractDir: string): Promise<ProgramPackage> {
-  execFileSync("tar", ["-xzf", archive, "-C", extractDir], { stdio: "pipe" })
-  const find = await readPackedProgram(extractDir, "find")
-  const xargs = await readPackedProgram(extractDir, "xargs")
-  return {
-    name: "findutils-packed",
-    programs: [
-      {
-        path: "/usr/bin/find",
-        aliases: ["/bin/find"],
-        prepared: find.prepared,
-        source: async () => find.bytes,
-      },
-      {
-        path: "/usr/bin/xargs",
-        aliases: ["/bin/xargs"],
-        prepared: xargs.prepared,
-        source: async () => xargs.bytes,
-      },
-    ],
-  }
-}
 
 async function execInCwd(
   session: FamilyAcceptanceSession,
@@ -136,26 +95,5 @@ async function verifyPackedFindutilsCases(session: FamilyAcceptanceSession) {
 }
 
 test("packed find and xargs perform relative worker operations with absent and forged PWD", async () => {
-  const archive = process.env.FINDUTILS_PACKAGE_ARCHIVE ?? packProgramPackage(packageRoot)
-  const scratch = mkdtempSync(resolve(scratchBase(), "waffle-findutils-packed-cwd-"))
-  try {
-    const runtime = createRuntime({
-      workers: { fs: new URL("../../waffle/browser/fs-worker.ts", import.meta.url) },
-      filesystem: {
-        storage: "memory",
-      },
-    })
-    try {
-      const packed = await loadPackedFindutils(archive, scratch)
-      await withProgramAcceptance(
-        { runtime, workerUrl, packages: [packed] },
-        verifyPackedFindutilsCases,
-      )
-    } finally {
-      await runtime.dispose()
-    }
-    assert.equal(runtime.disposed, true)
-  } finally {
-    rmSync(scratch, { recursive: true, force: true })
-  }
+  await withPackedFindutils("packed-cwd", verifyPackedFindutilsCases)
 }, 90_000)

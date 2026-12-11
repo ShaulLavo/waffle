@@ -84,12 +84,11 @@ imports the rewriter added.
 
 ## WASI clocks
 
-The browser WASI adapter supports REALTIME (0) and MONOTONIC (1). Both clock getters
+The WASI adapter supports REALTIME (0) and MONOTONIC (1). Both clock getters
 return `EINVAL` (28) for process/thread CPU clocks (2/3) and unknown clock IDs,
-without changing the output. Browsers expose no CPU-time clock. Invalid output
+without changing the output. Waffle keeps no per-guest CPU-time clock. Invalid output
 spans return `EFAULT` (21). Poll clock subscriptions use the same supported IDs;
-unsupported clocks produce events with `EINVAL`. Native Node WASI clock getters
-remain provided by Node and measure host process/thread time, not per-guest totals.
+unsupported clocks produce events with `EINVAL`.
 
 ## File times
 
@@ -359,12 +358,8 @@ are zero for this import. `fd_kind` on success reports the source's kind.
 For regular files, the new description retains the same inode, even after unlink, starts
 at offset zero, and owns its flags independently of the source description. `TRUNC` resizes
 the inode to zero, `APPEND` selects EOF for each write, and fdstat retains `NONBLOCK`.
-Browser `path_open`, `fd_fdstat_set_flags`, and `runtime_proc.fd_reopen` return `ENOTSUP`
-(58) for `DSYNC`, `RSYNC`, or `SYNC` before changing files or descriptors. The Node WASI
-adapter permits `DSYNC` and `SYNC` at open when Node exposes the corresponding host flags.
-It returns `ENOTSUP` for `RSYNC` and unavailable synchronous flags before opening the file,
-and for any change to synchronous flags via `fd_fdstat_set_flags`. It reports WASI flags
-for the shared open description.
+`path_open`, `fd_fdstat_set_flags`, and `runtime_proc.fd_reopen` return `ENOTSUP`
+(58) for `DSYNC`, `RSYNC`, or `SYNC` before changing files or descriptors.
 Explicit `fd_sync` and `fd_datasync` still invoke the backend barrier. `CREAT` or `EXCL` returns `EINVAL` (28),
 `DIRECTORY` returns `ENOTDIR` (54), and unknown flag bits return `EINVAL`.
 
@@ -416,7 +411,9 @@ names, a stat with the follow flag reports what `fd_filestat_get` reports for th
 following Linux's `/proc/self/fd` links reaches the open file. A stat without the follow flag
 does not reach the descriptor unless a trailing slash follows the name. Because `path_open` checks
 these names before the filesystem, a filesystem entry at one of them answers `stat` but not an
-open.
+open. With no filesystem entry at `/dev/null`, `path_filestat_get` reports what
+`fd_filestat_get` reports for an opened `/dev/null`, with or without the follow flag: a character
+device (filetype 2) numbered 1:3 with mode `0666`, size 0 and one fixed inode.
 `runtime_fs.path_open_cooperative` does the same when it confirms an alias. `O_TRUNC` empties a
 regular file and leaves a terminal, pipe, devfs device such as `/dev/zero` or `/dev/full`, or other
 stream alone, so a shell's `echo x > /dev/stderr` works and `O_WRONLY | O_TRUNC` opens
@@ -2140,8 +2137,8 @@ FIFO as POSIX does, after the `EEXIST` of `O_CREAT | O_EXCL` and the `ENOTDIR` o
 read-only and write-only opens wait for the other side, `O_WRONLY | O_NONBLOCK` with no reader
 fails with `ENXIO`, and `O_RDWR` never waits (see [the filesystem kernel](vfs.md)). A handled
 signal ends a waiting open with `EINTR`, or restarts it when every handler is `SA_RESTART`, and a
-job stop stops the process while its open waits. Only the opening process can use the end: exec and
-spawn refuse it with `ENOTSUP`. The descriptor is a pipe end: `fd_filestat_get` reports the
+job stop stops the process while its open waits. Exec, spawn and fork carry the end by its kernel
+slot, as one open file description. The descriptor is a pipe end: `fd_filestat_get` reports the
 FIFO's inode, and seeking fails with `ESPIPE`. Its `O_NONBLOCK` belongs to the open file
 description, as on Linux: `fd_fdstat_set_flags` on one descriptor changes it for every duplicate. A runtime without a page that makes pipes, and any
 open path other than `path_open`, refuses a FIFO with `ENOTSUP`. As on Linux, `O_TRUNC` does not
@@ -2196,8 +2193,9 @@ from the main thread and from a thread alike.
 Every VFS inode sets bit 2 (`FILESTAT_EXT_BLOCKS`) with its 512-byte block count (0 for empty
 regular files and non-regular VFS inodes). A descriptor with no inode, such as a pipe, terminal
 stream or socket, reports zero words, and flags zero apart from a pipe's bit 3 and a character
-device's bit 4. The rights, lookup flags and errors are those of `fd_filestat_get` and
-`path_filestat_get`.
+device's bit 4. The null device without devfs also sets bit 0 (`FILESTAT_EXT_MODE`) with mode
+`0666`, as devfs's `/dev/null` does. The rights, lookup flags and errors are those of
+`fd_filestat_get` and `path_filestat_get`.
 
 Every character device sets bit 4 (`FILESTAT_EXT_RDEV`) with the number Linux gives it, so libc's
 `st_rdev` tells two devices apart. GNU `cmp` and `diff` treat two character devices with the same
@@ -2379,6 +2377,24 @@ and then the new one, both as type 2. A file watch follows its node wherever it 
 renames and unlinks, with a null name. An event identical to the newest unread one merges into it.
 More than 128 unread events on one watch become a single overflow record, which ends that watch.
 A registration that races its process's exit fails and leaves no subscription behind.
+
+## Positioned reads and writes
+
+`fd_pread` and `fd_pwrite` read and write at an offset without moving the descriptor's own. Their
+checks run in Linux `pread64(2)`'s and `pwrite64(2)`'s order:
+
+- A descriptor that is not open returns `EBADF` (`8`). A descriptor without `RIGHT_FD_READ` or
+  `RIGHT_FD_WRITE` together with `RIGHT_FD_SEEK` returns `ENOTCAPABLE` (`76`). This is a WASI
+  rights check with no Linux counterpart; a pipe never holds `RIGHT_FD_SEEK`.
+- A negative offset returns `EINVAL` (`28`). The offset is a `u64` passed as an `i64`, so one of
+  2^63 or more arrives negative and counts as negative.
+- Then the descriptor's kind: a directory returns `EISDIR` (`31`), a write to a synthetic `/etc`
+  file `EACCES` (`2`), and any other descriptor that is not a regular file `ESPIPE` (`70`). A
+  synthetic `/etc` file reads like a regular file.
+- Offsets above 2^53−1 (`Number.MAX_SAFE_INTEGER`), the largest file offset the runtime holds,
+  are past the end of any file. A read there returns 0 bytes, as Linux's read past `s_maxbytes`
+  does. A write returns `EFBIG` (`22`), as `fd_allocate` and `fd_filestat_set_size` do for a size
+  past the same bound.
 
 ## Advisory file locks
 

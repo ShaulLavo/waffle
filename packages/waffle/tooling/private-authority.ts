@@ -111,7 +111,6 @@ const trustedModules: Readonly<Record<string, string>> = {
   "proc/supervisor/worker-broker-helpers.ts":
     "Page-owned worker-broker helpers, not imported by the guest bootstrap.",
   "proc/worker-broker.ts": "Page-owned message broker, not imported by the guest bootstrap.",
-  "proc/node-wasi.ts": "Trusted Node embedding adapter, not imported by the guest bootstrap.",
   "vfs/worker/kernel-worker.ts":
     "VFS kernel runs in its dedicated trusted Worker, not the guest realm.",
   "vfs/engine.ts": "VFS engine owned by the dedicated kernel Worker.",

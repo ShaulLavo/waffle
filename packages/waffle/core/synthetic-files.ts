@@ -135,6 +135,12 @@ const SYNTHETIC_FILES: Readonly<Record<SyntheticFileName, SyntheticFileEntry>> =
   },
 })
 
+/**
+ * The inode the null device reports when no filesystem entry stands behind it: next below the
+ * synthetic files' inodes, outside the range any physical backend assigns.
+ */
+export const NULL_DEVICE_INODE = 0x7fff_fffa
+
 const SYNTHETIC_FILE_NAMES: readonly SyntheticFileName[] = objectFreeze([
   SyntheticFile.MACHINE_ID,
   SyntheticFile.HOSTS,

@@ -2,7 +2,7 @@
 // For a module without the fork intrinsic the tool's output equals the TypeScript rewriter's byte
 // for byte (crates/wafflify/tests/interrupt_differential.rs), so these fixtures prepare with the
 // rewriter. The fork-profile receipt is tested against the tool itself, in the crate's job.
-import { afterEach, expect, test } from "bun:test"
+import { afterEach, expect, setDefaultTimeout, test } from "bun:test"
 import { defaultLauncherAbiSummary } from "../core/wasi/preview1-abi-summary.js"
 import { InterruptProfile, type InterruptRewriteProfile } from "../core/interrupt-profile.js"
 import { createRuntime, type Runtime } from "../index.js"
@@ -26,7 +26,12 @@ import { ExecutableFormatError } from "../proc/start-failure.js"
 import { defineProgramPackage, installPrograms } from "../programs/index.js"
 import { programLauncher } from "../programs/preview1.js"
 import { wasiCat } from "./fixtures/wasi-cat.js"
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts"
 import { guestModule, wait32 } from "./threads-guest-module.js"
+
+// A runtime's first spawn starts a process Worker that loads Waffle's source, which can wait seconds
+// for a core on a loaded runner; each test starts at most one such runtime at a time.
+setDefaultTimeout(SUBPROCESS_TEST_MS)
 
 const refused = { kind: "start-failed", code: 8, error: "ENOEXEC", status: null } as const
 const threaded = () =>
@@ -126,38 +131,51 @@ test("a prepared threaded program keeps its thread declaration and its launcher'
   expect((await runtime.spawn("/bin/threaded", []).result).exit).toEqual(refused)
 })
 
-test("a receipt that doesn't match its bytes, its profile or this runtime is ENOEXEC", async () => {
-  const source = wasiCat()
-  const { bytes, receipt } = await prepare(source)
-  // The in-page cache already holds these bytes, prepared: no other receipt may reach that module.
-  await compileInterruptibleOwned(bytes, resolveProfile(true), { prepared: receipt })
-  const otherSha = { ...receipt.output, sha256: "0".repeat(64) }
-  const mismatches: unknown[] = [
-    { ...receipt, output: otherSha },
-    { ...receipt, output: { ...receipt.output, bytes: receipt.output.bytes + 1 } },
-    { ...receipt, revision: WAFFLIFY_REVISION + 1 },
-    { ...receipt, profile: InterruptProfile.Supervised },
-    { ...receipt, fork: FORK_PROFILE },
-    { ...receipt, fork: "asyncify" },
-    { ...receipt, functions: [[3, 1, 0]] },
-    {
-      ...receipt,
+/** Receipts for prepared bytes `receipt` describes, each wrong in one way, by what is wrong. */
+const mismatches: readonly (readonly [string, (receipt: PreparedReceipt) => unknown])[] = [
+  [
+    "a receipt with another output sha256",
+    (r) => ({ ...r, output: { ...r.output, sha256: "0".repeat(64) } }),
+  ],
+  [
+    "a receipt with another output size",
+    (r) => ({ ...r, output: { ...r.output, bytes: r.output.bytes + 1 } }),
+  ],
+  ["a receipt with another tool revision", (r) => ({ ...r, revision: WAFFLIFY_REVISION + 1 })],
+  ["a receipt with another profile", (r) => ({ ...r, profile: InterruptProfile.Supervised })],
+  ["a receipt with a fork profile the bytes lack", (r) => ({ ...r, fork: FORK_PROFILE })],
+  ["a receipt with an unknown fork profile", (r) => ({ ...r, fork: "asyncify" })],
+  ["a receipt with an empty function run", (r) => ({ ...r, functions: [[3, 1, 0]] })],
+  [
+    "a receipt with function runs out of order",
+    (r) => ({
+      ...r,
       functions: [
         [9, 1, 2],
         [4, 1, 2],
       ],
-    },
-    { ...receipt, extra: true },
-    { ...receipt, source: { sha256: receipt.source.sha256 } },
-    [],
-  ]
-  for (const prepared of mismatches) {
-    const started = await installCat(bytes, prepared)
+    }),
+  ],
+  ["a receipt with an unknown key", (r) => ({ ...r, extra: true })],
+  [
+    "a receipt with a source without its size",
+    (r) => ({ ...r, source: { sha256: r.source.sha256 } }),
+  ],
+  ["an array as the receipt", () => []],
+]
+
+for (const [wrong, mismatch] of mismatches)
+  test(`${wrong} is ENOEXEC`, async () => {
+    const { bytes, receipt } = await prepare(wasiCat())
+    // The in-page cache already holds these bytes, prepared: no other receipt may reach that module.
+    await compileInterruptibleOwned(bytes, resolveProfile(true), { prepared: receipt })
+    const started = await installCat(bytes, mismatch(receipt))
     expect((await started.spawn("/bin/cat", ["/hello"]).result).exit).toEqual(refused)
-    await started.dispose()
-    runtime = undefined
-  }
-  // Unprepared bytes given a receipt are refused too: the receipt names other bytes.
+  })
+
+test("unprepared bytes given a receipt are ENOEXEC: the receipt names other bytes", async () => {
+  const source = wasiCat()
+  const { receipt } = await prepare(source)
   const started = await installCat(source, { ...receipt })
   expect((await started.spawn("/bin/cat", ["/hello"]).result).exit).toEqual(refused)
 })
@@ -197,18 +215,18 @@ test("a module exporting the fork ABI global needs a receipt naming the fork pro
   expect(module).toBeInstanceOf(WebAssembly.Module)
 })
 
-test("one source loader registered with and without a receipt loads each way", async () => {
-  const { bytes, receipt } = await prepare(wasiCat())
-  // Package programs each get their own loader; a page registering one loader twice shares it.
-  const load = async () => bytes
-  const definitions = {
-    "/bin/cat": { adapter: "cat", source: load, prepared: receipt },
-    "/bin/plain": { adapter: "cat", source: load },
-  }
-  for (const order of [
-    ["/bin/cat", "/bin/plain"],
-    ["/bin/plain", "/bin/cat"],
-  ] as const) {
+for (const order of [
+  ["/bin/cat", "/bin/plain"],
+  ["/bin/plain", "/bin/cat"],
+] as const)
+  test(`one source loader registered with and without a receipt loads each way, ${order[0]} first`, async () => {
+    const { bytes, receipt } = await prepare(wasiCat())
+    // Package programs each get their own loader; a page registering one loader twice shares it.
+    const load = async () => bytes
+    const definitions = {
+      "/bin/cat": { adapter: "cat", source: load, prepared: receipt },
+      "/bin/plain": { adapter: "cat", source: load },
+    }
     runtime = createRuntime()
     runtime.registerAdapter("cat", programLauncher(runtime))
     await runtime.filesystem.writeFile("/hello", "prepared")
@@ -221,10 +239,7 @@ test("one source loader registered with and without a receipt loads each way", a
     // Without its receipt, the same loader's bytes go through the rewriter, which refuses
     // instrumented bytes.
     expect((await runtime.spawn("/bin/plain", ["/hello"]).result).exit).toEqual(refused)
-    await runtime.dispose()
-    runtime = undefined
-  }
-})
+  })
 
 test("registration checks a frozen copy of the receipt, not the page's object", async () => {
   const { bytes, receipt } = await prepare(wasiCat())
