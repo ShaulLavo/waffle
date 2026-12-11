@@ -1,4 +1,5 @@
-import { EAGAIN, EHOSTUNREACH, EIO, ENOTSUP, EPIPE } from "../core/control/errno.js"
+import { EAGAIN, EBADF, EHOSTUNREACH, EIO, ENOTSUP, EPIPE } from "../core/control/errno.js"
+import { socketPollState } from "../core/wasi/poll-state.js"
 import { wasiErrnoFromCode } from "../core/control/errno-names.js"
 import { guardedStream } from "./guarded-stream.js"
 import {
@@ -52,16 +53,23 @@ class SocketStream implements Stream {
   }
   readiness(): Readiness {
     this.checkActive()
-    if (this.closed || this.initialError)
+    if (this.closed)
+      return { readable: true, writable: true, hangup: true, nbytes: 0, error: EBADF }
+    // A connect that failed when the socket opened shut both directions, with its error pending.
+    if (this.initialError)
       return {
         readable: true,
         writable: true,
         hangup: true,
         nbytes: 0,
-        error: this.initialError || 8,
+        poll: socketPollState({ readable: true, writable: true, hangup: true, error: true }),
+        error: this.initialError,
       }
     const state = this.host.socketState(this.handle)
-    return { ...state, error: state.error ? errno(state.error) : undefined }
+    const error = state.error ? errno(state.error) : undefined
+    // A handle the host no longer knows is a closed descriptor, not a socket error.
+    if (error === EBADF) return { ...state, error }
+    return { ...state, poll: socketPollState({ ...state, error: error !== undefined }), error }
   }
   private result(result: number): number {
     if (result >= 0) return result

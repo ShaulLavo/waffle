@@ -1,0 +1,14 @@
+connected OUT
+peer-fin IN|OUT
+peer-fin-shut-wr IN|OUT|HUP
+shut-wr OUT
+shut-rd IN|OUT
+shut-rd-shut-wr IN|OUT|HUP
+fresh OUT|HUP
+connect ECONNREFUSED
+refused IN|OUT|HUP
+unix-fresh OUT|HUP
+unix-connected OUT
+unix-shut-wr OUT
+unix-peer-shut-wr IN|OUT
+unix-peer-closed IN|OUT|HUP
