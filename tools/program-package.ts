@@ -319,17 +319,24 @@ export function verifyProgramTarball(root: string, archive: string): void {
   }
 }
 
-/** One program from an extracted package archive: its guest bytes and the receipt the package
- * ships beside them, loaded from the same generated module the package index imports. */
-export async function readPackedProgram(
+/**
+ * One program from an extracted package archive, for the packed-package tests: its guest bytes and
+ * the validated receipt its shipped derivation records. Packing admits a package only when the
+ * generated module its index imports renders exactly that receipt.
+ */
+export function readPackedProgram(
   extractDir: string,
   name: string,
-): Promise<{ readonly bytes: Uint8Array; readonly prepared: PreparedReceipt }> {
+): { readonly bytes: Uint8Array; readonly prepared: PreparedReceipt } {
+  assert.equal(basename(name), name, `Expected a program name, not a path: ${name}`)
   const dist = resolve(extractDir, "package/dist")
-  const reference: { readonly prepared: PreparedReceipt } = await import(
-    pathToFileURL(resolve(dist, `${name}${preparedModuleSuffix}`)).href
+  const derivation: unknown = JSON.parse(
+    readFileSync(resolve(dist, `${name}-program.json`), "utf8"),
   )
-  return { bytes: readFileSync(resolve(dist, `${name}.wasm`)), prepared: reference.prepared }
+  return {
+    bytes: readFileSync(resolve(dist, `${name}.wasm`)),
+    prepared: preparedReceiptOf(derivation),
+  }
 }
 
 export function packProgramPackage(root: string): string {

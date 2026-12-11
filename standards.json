@@ -63,6 +63,83 @@
           "complexity": ["error", 15],
           "typescript/no-explicit-any": "error"
         }
+      },
+      {
+        "files": ["packages/waffle/vfs/hostfs/**/*.ts"],
+        "rules": {
+          "no-restricted-imports": [
+            "error",
+            {
+              "patterns": [
+                {
+                  "group": ["fs", "fs/*", "node:fs", "node:fs/*"],
+                  "message": "Only vfs/hostfs/host-calls.ts reaches the host filesystem, through typed calls that never take a free path."
+                },
+                {
+                  "group": [
+                    "child_process",
+                    "node:child_process",
+                    "module",
+                    "node:module",
+                    "worker_threads",
+                    "node:worker_threads"
+                  ],
+                  "message": "Host directory code reaches the host only through vfs/hostfs/host-calls.ts."
+                }
+              ]
+            }
+          ],
+          "no-restricted-globals": [
+            "error",
+            {
+              "name": "name",
+              "message": "Use an explicit local name, not the browser worker/window global."
+            },
+            {
+              "name": "require",
+              "message": "Host directory code reaches the host only through vfs/hostfs/host-calls.ts."
+            },
+            {
+              "name": "Bun",
+              "message": "Host directory code reaches the host only through vfs/hostfs/host-calls.ts."
+            },
+            {
+              "name": "process",
+              "message": "Host directory code reaches the host only through vfs/hostfs/host-calls.ts."
+            }
+          ],
+          "no-restricted-properties": [
+            "error",
+            {
+              "object": "globalThis",
+              "property": "Bun",
+              "message": "Host directory code reaches the host only through vfs/hostfs/host-calls.ts."
+            },
+            {
+              "object": "globalThis",
+              "property": "process",
+              "message": "Host directory code reaches the host only through vfs/hostfs/host-calls.ts."
+            },
+            {
+              "object": "globalThis",
+              "property": "require",
+              "message": "Host directory code reaches the host only through vfs/hostfs/host-calls.ts."
+            }
+          ]
+        }
+      },
+      {
+        "files": ["packages/waffle/vfs/hostfs/host-calls.ts"],
+        "rules": {
+          "no-restricted-imports": "off",
+          "no-restricted-globals": [
+            "error",
+            {
+              "name": "name",
+              "message": "Use an explicit local name, not the browser worker/window global."
+            }
+          ]
+        }
       }
     ]
   },
@@ -117,8 +194,9 @@
       ]
     },
     "tags": ["-@browserEntry", "-@compileFixture", "-@public"],
-    // Provided by @shaulavo/standards in the monorepo root package.json.
-    "ignoreBinaries": ["standards"],
+    // `standards` comes from @shaulavo/standards in the monorepo root package.json; the host
+    // mount namespace test runs the system's `unshare` and skips where it cannot.
+    "ignoreBinaries": ["mount", "standards", "umount", "unshare"],
     "workspaces": {
       "packages/waffle": {
         "entry": [
@@ -160,6 +238,7 @@
           "tests/fixtures/{exec,kernel-dispose,kernel-exit}-node-control.ts",
           "tests/fixtures/{lifetime-live,group-member}-node-control.ts",
           "tests/fixtures/lifetime-node-worker.ts",
+          "tests/fixtures/hostfs-{escapes-node,namespace-child}.ts",
           // The interrupt pass's differential test (crates/wafflify) runs the rewriter through it,
           // and the CLI's prepared test (crates/wafflify-cli) the prepared load path.
           "tests/fixtures/{interrupt-oracle,prepared-check}.ts",
