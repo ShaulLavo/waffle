@@ -18,8 +18,8 @@ async function retiredImportProbes(workspace: ProbeWorkspace): Promise<void> {
   // Names no production module loads from these entries, retired only in this seeded map.
   const retired = await seededMap(workspace, {
     "Retired imports": [
-      "| `vfs/kernel/process-table.ts` | `CreateProcessOptions` | `procfs-from-owner` |",
-      "| `vfs/kernel/index.ts` | `SLOT_WORDS` | `procfs-from-owner` |",
+      "| `vfs/kernel/process-table.ts` | `CreateProcessOptions` | `fd-reopen-from-kernel` |",
+      "| `vfs/kernel/index.ts` | `SLOT_WORDS` | `fd-reopen-from-kernel` |",
     ].join("\n"),
   })
   // Each spelling resolves to vfs/kernel/process-table.ts.
@@ -68,7 +68,7 @@ async function retiredImportProbes(workspace: ProbeWorkspace): Promise<void> {
   // An exemption covers one importer and the names it lists, and nothing else.
   const exempted = await seededMap(workspace, {
     "Retired imports":
-      "| `vfs/kernel/index.ts` | `SLOT_WORDS`, `slotTableByteLength` | `procfs-from-owner` |",
+      "| `vfs/kernel/index.ts` | `SLOT_WORDS`, `slotTableByteLength` | `fd-reopen-from-kernel` |",
     "Retired import exemptions": `| \`${seed}\` | \`vfs/kernel/index.ts\` | \`SLOT_WORDS\` |`,
   })
   await writeFile(
@@ -116,7 +116,7 @@ export async function ownershipProbes(workspace: ProbeWorkspace): Promise<void> 
     `${seed}:1 imports proc/table.ts`,
   )
   const recorded = await seededMap(workspace, {
-    "Known violations": `| \`${seed} imports proc/table.ts\` | \`procfs-from-owner\` |`,
+    "Known violations": `| \`${seed} imports proc/table.ts\` | \`fd-reopen-from-kernel\` |`,
   })
   await ownersMustPass("a violation the comparison base already records", ownersOptions(recorded))
   await ownersMustFail(
