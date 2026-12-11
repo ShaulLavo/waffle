@@ -3,6 +3,7 @@ import {
   PARK_LANE_BYTES,
   ParkLaneWord,
   parkLaneStopAck,
+  parkLaneUserTicks,
   parkLaneWaitCells,
   readWaitRegistration,
   WAIT_REGISTRATION_WORDS,
@@ -18,6 +19,7 @@ const FIELD_WORDS: Record<keyof typeof ParkLaneWord, number> = {
   PERMIT: 1,
   WAIT: WAIT_REGISTRATION_WORDS,
   STOP_ACK: 1,
+  USER_TICKS: 1,
 }
 
 test("every park-lane field has words of its own, inside the lane", () => {
@@ -44,6 +46,8 @@ test("a wait registration and a stop ack in one lane read back unchanged", () =>
   Atomics.store(cells, WaitCell.Width, width)
   Atomics.store(cells, WaitCell.Generation, generation)
   Atomics.store(parkLaneStopAck(lane), 0, token)
+  Atomics.store(parkLaneUserTicks(lane), 0, 17)
+  expect(Atomics.load(parkLaneUserTicks(lane), 0)).toBe(17)
   expect(readWaitRegistration(cells)).toEqual({ generation, address, width })
   expect(Atomics.load(parkLaneStopAck(lane), 0)).toBe(token)
 })

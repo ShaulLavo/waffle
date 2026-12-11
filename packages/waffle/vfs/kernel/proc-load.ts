@@ -25,6 +25,8 @@ export class ProcLoad {
     if (this.timer !== undefined) return
     this.advance()
     this.timer = setInterval(() => this.advance(), PERIOD_MS)
+    // Failed physical stops can keep a directory mapped. Sampling alone must not hold a host open.
+    ;(this.timer as { unref?: () => void }).unref?.()
   }
 
   stop(): void {

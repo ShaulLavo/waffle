@@ -1,6 +1,5 @@
 import { parkLaneUserTicks } from "../../core/control/park-lane.js"
 import { clockTicks, MAX_USER_TICKS } from "../../core/control/clock-ticks.js"
-import { observeWorkerParks } from "../../proc/intrinsics/core.js"
 import { WASM_MEMORY_NAME, WasmJsKind } from "../../memory/wasm-format.js"
 import type { GroupMember, GroupMemberHooks } from "../../group/member.js"
 import {
@@ -17,6 +16,7 @@ import {
   atomicsLoad,
   atomicsNotify,
   atomicsWait,
+  observeWorkerParks,
   Int32ArrayConstructor,
   postCoalescedPortKick,
 } from "../../proc/intrinsics.ts"
