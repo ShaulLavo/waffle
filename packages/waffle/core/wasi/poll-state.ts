@@ -1,0 +1,77 @@
+import type { Readiness, Resource } from "../descriptors.js"
+import { NodeKinds } from "../node-kinds.js"
+import { PollEvent } from "./poll-event.js"
+import { RIGHT_FD_READ, RIGHT_FD_WRITE } from "../rights.js"
+import { EBADF, EPIPE, EVENTRWFLAGS_HANGUP, EVENTTYPE_FD_READ, pollHangup } from "./constants.js"
+
+/**
+ * Waffle's `eventrwflags` bit that marks an fd event carrying the descriptor's poll state, in the
+ * bits below it. Preview 1 defines only bit 0, `HANGUP`. See docs/host-abi.md#poll-state.
+ */
+export const EVENTRWFLAGS_REVENTS = 0x8000
+/** The state bits are Linux's `PollEvent` values shifted left by this much. */
+export const POLL_STATE_SHIFT = 8
+
+const { POLLIN, POLLOUT, POLLERR, POLLHUP, POLLNVAL } = PollEvent
+const POLL_STATE_BITS = POLLIN | POLLOUT | POLLERR | POLLHUP | POLLNVAL
+const READ_REPORTS = POLLIN | POLLERR | POLLHUP | POLLNVAL
+const WRITE_REPORTS = POLLOUT | POLLERR | POLLHUP | POLLNVAL
+
+/** An fd event's `eventrwflags`: Preview 1's `HANGUP`, then the marked poll state. */
+export function pollEventFlags(hangup: boolean, state: number): number {
+  const marked = EVENTRWFLAGS_REVENTS | ((state & POLL_STATE_BITS) << POLL_STATE_SHIFT)
+  return hangup ? marked | EVENTRWFLAGS_HANGUP : marked
+}
+
+/** Whether a subscription of `type` reports `state`: its own direction, or an error or hangup. */
+export function pollStateReports(type: number, state: number): boolean {
+  return (state & (type === EVENTTYPE_FD_READ ? READ_REPORTS : WRITE_REPORTS)) !== 0
+}
+
+/** A failed event's state: a closed descriptor is `POLLNVAL`, a broken pipe `POLLHUP`. */
+export function pollErrorState(error: number): number {
+  if (error === EBADF) return POLLNVAL
+  return error === EPIPE ? POLLHUP : POLLERR
+}
+
+/**
+ * A descriptor's state for a subscription of `type`, as Linux's poll computes it. A stream that
+ * knows its state sets `Readiness.poll`; a pipe follows Linux's `pipe_poll` by the ends its rights
+ * open; any other stream is readable or writable as its readiness says, with a hangup that ends
+ * writability.
+ */
+export function pollState(
+  kind: Resource["kind"],
+  rightsBase: bigint,
+  type: number,
+  readiness: Readiness,
+): number {
+  if (readiness.error) return pollErrorState(readiness.error)
+  if (readiness.poll !== undefined) return readiness.poll
+  if (kind === NodeKinds.PIPE) return pipePollState(rightsBase, readiness)
+  const hangup = pollHangup(kind, type, readiness)
+  if (type === EVENTTYPE_FD_READ) {
+    const readable = readiness.readable || hangup ? POLLIN : 0
+    return hangup ? readable | POLLHUP : readable
+  }
+  if (hangup) return POLLHUP
+  return readiness.writable ? POLLOUT : 0
+}
+
+/**
+ * Linux's `pipe_poll`: a reading end is readable while bytes are queued and hung up once no
+ * writer is left, and a writing end is writable, and in error once no reader is left.
+ */
+function pipePollState(rightsBase: bigint, readiness: Readiness): number {
+  const reading = (rightsBase & RIGHT_FD_READ) !== 0n
+  let state = 0
+  if (reading) {
+    const queued = (readiness.nbytes ?? 0) > 0 || (readiness.readable && !readiness.hangup)
+    if (queued) state |= POLLIN
+    if (readiness.hangup) state |= POLLHUP
+  }
+  if ((rightsBase & RIGHT_FD_WRITE) === 0n) return state
+  if (readiness.writable) state |= POLLOUT
+  if (!reading && readiness.hangup) state |= POLLOUT | POLLERR
+  return state
+}

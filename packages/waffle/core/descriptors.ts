@@ -65,12 +65,18 @@ export interface Readiness {
   writable: boolean
   hangup: boolean
   /**
-   * Bytes a read would return now. A pipe stream must set it while readable: libc's `poll`
+   * Bytes a read would return now. A pipe stream must set it while readable: `poll_oneoff`
    * reports a hung-up pipe with `nbytes` 0 as drained (`POLLHUP` without `POLLIN`).
-   * See docs/host-abi.md#pipe-read-readiness.
+   * See docs/host-abi.md#poll-state.
    */
   nbytes?: number
   error?: number
+  /**
+   * The state as Linux's poll(2) reports it, in `PollEvent` bits, for a stream whose state the
+   * other fields cannot say, such as a pseudoterminal end. Without it `poll_oneoff` derives the
+   * state from them (core/wasi/poll-state.ts).
+   */
+  poll?: number
 }
 export interface VirtualFileState {
   readonly ino: number

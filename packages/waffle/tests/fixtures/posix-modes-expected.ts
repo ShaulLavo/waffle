@@ -166,6 +166,18 @@ export const portablePosixModeCases = {
     "read-old 1 d",
     "write-no-reader -1 EPIPE",
   ],
+  "poll-hangups": [
+    "master-alone-in 0",
+    "master-alone-out OUT",
+    "slave-write 2",
+    "master-hangup-in IN|HUP",
+    "master-hangup-out OUT|HUP",
+    "master-read 2 ab",
+    "master-drained-in HUP",
+    "master-read-drained -1 EIO",
+    "slave-hangup-in IN|ERR|HUP",
+    "slave-hangup-out OUT|ERR|HUP",
+  ],
   "create-slash": [
     "mkdir-file-slash -1 EEXIST",
     "mkdir-fifo-slash -1 EEXIST",

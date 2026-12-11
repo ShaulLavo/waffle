@@ -20,6 +20,21 @@ import { OpenAccess } from "../core/open-access.js"
 import { NodeKinds } from "../core/node-kinds.js"
 import { Filestat } from "../core/wasi/filestat.js"
 import {
+  EBADF,
+  ENOTCAPABLE,
+  EVENTRWFLAGS_HANGUP,
+  EVENTTYPE_CLOCK,
+  EVENTTYPE_FD_READ,
+  pollHangup,
+} from "../core/wasi/constants.js"
+import {
+  pollErrorState,
+  pollEventFlags,
+  pollState,
+  pollStateReports,
+} from "../core/wasi/poll-state.js"
+import { PollEvent as LinuxPollEvent } from "../core/wasi/poll-event.js"
+import {
   EventRecord,
   Fdstat,
   Iovec,
@@ -310,7 +325,7 @@ function installPoll(
     error: number
     ready: boolean
     nbytes: bigint
-    hangup: boolean
+    flags: number
     remaining: number
     nativeError: number
   }
@@ -340,9 +355,43 @@ function installPoll(
         )
     }
     try {
-      return nativePoll!(input, output, count, result)
+      const error = nativePoll!(input, output, count, result)
+      if (error === 0) markNativeEvents(items, views, output, result)
+      return error
     } finally {
       restorePollSubscriptions(items, views)
+    }
+  }
+  /** The marked flags for a native event on `item`'s descriptor (docs/host-abi.md#poll-state). */
+  function nativeEventFlags(item: Subscription, error: number, hangup: boolean, nbytes: bigint) {
+    const entry = descriptors.get(item.fd)
+    if (!entry) return pollEventFlags(hangup, pollErrorState(error || EBADF))
+    const readiness = {
+      readable: item.type === EVENTTYPE_FD_READ,
+      writable: item.type !== EVENTTYPE_FD_READ,
+      hangup,
+      nbytes: Number(nbytes),
+      ...(error ? { error } : {}),
+    }
+    return pollEventFlags(
+      hangup,
+      pollState(entry.resource.kind, entry.rightsBase, item.type, readiness),
+    )
+  }
+  /** Marks each fd event a native poll wrote with its descriptor's poll state. */
+  function markNativeEvents(items: Subscription[], views: Views, output: number, result: number) {
+    const view = views.view()
+    const emitted = view.getUint32(result, true)
+    for (let index = 0; index < emitted; index++) {
+      const at = output + index * EventRecord.Bytes
+      const type = view.getUint8(at + EventRecord.Type)
+      const userdata = view.getBigUint64(at, true)
+      const item = items.find((entry) => entry.type === type && entry.userdata === userdata)
+      if (!item || type === EVENTTYPE_CLOCK) continue
+      const error = view.getUint16(at + EventRecord.Error, true)
+      const hangup = (view.getUint16(at + EventRecord.Flags, true) & EVENTRWFLAGS_HANGUP) !== 0
+      const nbytes = view.getBigUint64(at + EventRecord.Nbytes, true)
+      view.setUint16(at + EventRecord.Flags, nativeEventFlags(item, error, hangup, nbytes), true)
     }
   }
   function pollSubscription(
@@ -355,7 +404,7 @@ function installPoll(
       error: 0,
       ready: true,
       nbytes: 0n,
-      hangup: false,
+      flags: 0,
       remaining: Infinity,
       nativeError: 0,
     }
@@ -365,8 +414,10 @@ function installPoll(
       return { ...event, ready: remaining <= 0, remaining }
     }
     const entry = descriptors.get(item.fd)
-    if (!entry) return { ...event, error: 8 }
-    if ((entry.rightsBase & POLL) === 0n) return { ...event, error: 76 }
+    if (!entry)
+      return { ...event, error: EBADF, flags: pollEventFlags(false, LinuxPollEvent.POLLNVAL) }
+    if ((entry.rightsBase & POLL) === 0n)
+      return { ...event, error: ENOTCAPABLE, flags: pollEventFlags(false, LinuxPollEvent.POLLERR) }
     const nativeFd = nodeWasiDescriptor(entry)
     if (nativeFd !== undefined) {
       views.view().setUint32(item.ptr + SubscriptionFdReadwrite.Fd, nativeFd, true)
@@ -381,17 +432,21 @@ function installPoll(
       const view = views.view()
       event.error = view.getUint16(at + EventRecord.Error, true)
       event.nbytes = view.getBigUint64(at + EventRecord.Nbytes, true)
-      event.hangup = (view.getUint16(at + EventRecord.Flags, true) & 1) !== 0
+      const hangup = (view.getUint16(at + EventRecord.Flags, true) & EVENTRWFLAGS_HANGUP) !== 0
+      event.flags = nativeEventFlags(item, event.error, hangup, event.nbytes)
       return event
     }
     if (entry.resource.kind !== NodeKinds.PIPE && entry.resource.kind !== NodeKinds.TERMINAL)
-      return { ...event, error: 8 }
+      return { ...event, error: EBADF, flags: pollEventFlags(false, LinuxPollEvent.POLLNVAL) }
     const state = entry.resource.readiness()
+    const polled = pollState(entry.resource.kind, entry.rightsBase, item.type, state)
+    const hangup = pollHangup(entry.resource.kind, item.type, state)
     return {
       ...event,
-      ready: item.type === 1 ? state.readable || state.hangup : state.writable || state.hangup,
-      hangup: state.hangup,
-      nbytes: item.type === 1 ? BigInt(state.nbytes ?? 0) : 0n,
+      ready: pollStateReports(item.type, polled),
+      error: state.error ?? 0,
+      flags: pollEventFlags(hangup, polled),
+      nbytes: item.type === EVENTTYPE_FD_READ ? BigInt(state.nbytes ?? 0) : 0n,
     }
   }
   function emitPollEvent(item: Subscription, event: PollEvent, views: Views, ptr: number): void {
@@ -401,7 +456,7 @@ function installPoll(
     view.setUint16(ptr + EventRecord.Error, event.error, true)
     view.setUint8(ptr + EventRecord.Type, item.type)
     view.setBigUint64(ptr + EventRecord.Nbytes, BigInt(event.nbytes), true)
-    view.setUint16(ptr + EventRecord.Flags, event.hangup ? 1 : 0, true)
+    view.setUint16(ptr + EventRecord.Flags, event.flags, true)
   }
   function emitPollSubscription(
     item: Subscription,

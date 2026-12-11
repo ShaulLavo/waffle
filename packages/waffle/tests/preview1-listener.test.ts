@@ -10,6 +10,8 @@ import {
   uint,
   type SocketGuest,
 } from "./preview1-socket-support.js"
+import { PollEvent } from "../core/wasi/poll-event.js"
+import { pollEventFlags } from "../core/wasi/poll-state.js"
 
 const networkPeer = networkPeers(afterEach)
 
@@ -91,7 +93,12 @@ test("listener pending readiness is non-consuming, nonblocking accept does not c
     expect(await poll(guest)).toEqual([])
     expect(await poll(guest, 3, 2)).toEqual([])
     expect(await f.connect()).toBeGreaterThan(0)
-    expect((await poll(guest))[0]).toEqual({ type: 1, error: 0, bytes: 0n, flags: 0 })
+    expect((await poll(guest))[0]).toEqual({
+      type: 1,
+      error: 0,
+      bytes: 0n,
+      flags: pollEventFlags(false, PollEvent.POLLIN),
+    })
     expect((await poll(guest))[0]?.type).toBe(1)
     const fd = await accepted(guest)
     expect(fd).toBe(5)

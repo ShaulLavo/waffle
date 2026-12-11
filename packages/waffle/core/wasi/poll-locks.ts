@@ -60,6 +60,7 @@ import {
   RIGHT_FD_WRITE,
   RIGHT_POLL_FD_READWRITE,
 } from "../rights.js"
+import { pollErrorState, pollEventFlags, pollState, pollStateReports } from "./poll-state.js"
 import {
   EBADF,
   EFAULT,
@@ -70,7 +71,6 @@ import {
   ENOSYS,
   ENOTCAPABLE,
   ENOTSUP,
-  EVENTRWFLAGS_HANGUP,
   EVENTTYPE_CLOCK,
   EVENTTYPE_FD_READ,
   isSupportedClock,
@@ -449,9 +449,8 @@ function pollFdEvent(
   watchedMap: Map<Stream, true>,
 ) {
   const entry = state.descriptors.get(sub.fd)
-  if (!entry) return { ...sub, error: EBADF, nbytes: 0n, flags: 0 }
-  if (!(entry.rightsBase & RIGHT_POLL_FD_READWRITE))
-    return { ...sub, error: ENOTCAPABLE, nbytes: 0n, flags: 0 }
+  if (!entry) return failedPollEvent(sub, EBADF)
+  if (!(entry.rightsBase & RIGHT_POLL_FD_READWRITE)) return failedPollEvent(sub, ENOTCAPABLE)
   const resource = entry.resource
   let readiness: Readiness
   if (resource.kind === NodeKinds.FILE || resource.kind === NodeKinds.DIRECTORY) {
@@ -471,15 +470,18 @@ function pollFdEvent(
     }
     readiness = resource.readiness()
   }
-  const hangup = pollHangup(resource.kind, sub.type, readiness)
-  const readyDir = sub.type === EVENTTYPE_FD_READ ? readiness.readable : readiness.writable
-  if (!readyDir && !hangup && !readiness.error) return
+  const polled = pollState(resource.kind, entry.rightsBase, sub.type, readiness)
+  if (!pollStateReports(sub.type, polled)) return
   return {
     ...sub,
     error: readiness.error ?? SUCCESS,
     nbytes: BigInt(sub.type === EVENTTYPE_FD_READ ? (readiness.nbytes ?? 0) : 0),
-    flags: hangup ? EVENTRWFLAGS_HANGUP : 0,
+    flags: pollEventFlags(pollHangup(resource.kind, sub.type, readiness), polled),
   }
+}
+
+function failedPollEvent(sub: { userdata: bigint; type: number; fd: number }, error: number) {
+  return { ...sub, error, nbytes: 0n, flags: pollEventFlags(false, pollErrorState(error)) }
 }
 
 function isSharedSingleInt32(word?: ControlCells): word is Int32Array {

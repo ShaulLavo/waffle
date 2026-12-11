@@ -15,6 +15,8 @@ import {
   uint,
   type SocketGuest,
 } from "./preview1-socket-support.js"
+import { PollEvent } from "../core/wasi/poll-event.js"
+import { pollEventFlags } from "../core/wasi/poll-state.js"
 
 async function iovec(guest: SocketGuest, data: Uint8Array, capacity = data.length) {
   await guest.write(0, words(128, capacity))
@@ -158,7 +160,11 @@ test("socket nonblocking WAITALL returns partial bytes, EOF permits writes, and 
     expect(await guest.call("sock_recv", 3, 0, 1, 2, 32, 36)).toBe(0)
     expect(uint(await guest.read(32, 4))).toBe(3)
     stream.end()
-    expect((await poll(guest, 1, 1_000_000_000n))[0]).toMatchObject({ type: 1, flags: 1 })
+    // A peer hangup: readable at end of file, hung up, and Preview 1's hangup bit.
+    expect((await poll(guest, 1, 1_000_000_000n))[0]).toMatchObject({
+      type: 1,
+      flags: pollEventFlags(true, PollEvent.POLLIN | PollEvent.POLLHUP),
+    })
     expect(await guest.call("sock_recv", 3, 0, 1, 0, 32, 36)).toBe(0)
     expect(uint(await guest.read(32, 4))).toBe(0)
     await iovec(guest, bytes("after FIN"))
