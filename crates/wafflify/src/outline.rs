@@ -39,8 +39,8 @@ const END_TRIES: usize = 16;
 const BYTES_PER_VALUE: usize = 3;
 /// Encoded bytes a region function adds besides its items and its values.
 const REGION_BYTES: usize = 256;
-/// Exits a region is budgeted for before its exits are known. A region with more is held to the
-/// room its own return paths leave.
+/// Exits a construct is budgeted for when it is shrunk to fit a region, before the regions it
+/// holds are known.
 const BUDGETED_EXITS: usize = 4;
 /// Encoded bytes a region's call takes in its caller besides the values it passes and takes
 /// back, and per exit it dispatches.
@@ -434,8 +434,8 @@ impl Selector<'_, '_> {
     }
 
     /// The longest outlinable region of at least `fewest` of `units` from their start within the
-    /// room its return paths leave, with how many units it takes. When even the shortest is over
-    /// that, a region of one unit is that one, and a group is none.
+    /// room its own return paths leave, with how many units it takes. When even the shortest is
+    /// over that, a region of one unit is that one, and a group is none.
     fn longest(
         &self,
         node: u32,
@@ -443,10 +443,11 @@ impl Selector<'_, '_> {
         units: &[Unit],
         fewest: usize,
     ) -> Option<(Region, usize)> {
-        let mut cap = self.region_items;
+        let mut cap = self.room(0, false);
         loop {
             let (region, taken, size) = self.longest_within(node, arm, units, fewest, cap)?;
-            // A region with more exits than budgeted has less room; a shorter one has no more.
+            // Each exit takes room from a region; a shorter one has no more exits, so look again
+            // within the room this one's exits leave.
             let room = self.region_room(&region);
             if size <= room || room >= cap {
                 return Some((region, taken));
@@ -668,15 +669,16 @@ mod tests {
     use alloc::vec::Vec;
     use wasmparser::Operator;
 
-    /// Frame values, all `i32`, so each region function adds 256 + 5 * 10 * 3 + 10 * 2 = 426 bytes
-    /// besides its items and each stub takes 10 * 2 * 3 + 32 = 92 bytes, 96 with a return exit.
+    /// Frame values, all `i32`, so a region function adds 256 + 10 * 3 + 10 * 2 = 306 bytes besides
+    /// its items, 30 more per exit, and each stub takes 10 * 2 * 3 + 32 = 92 bytes, 96 with a
+    /// return exit.
     const VALUES: usize = 10;
     const I32_ZERO_BYTES: usize = 2;
-    /// The budget that leaves a region function REGION_ITEMS bytes of items.
-    const BUDGET: usize = 1426;
+    /// The budget that leaves a region function without exits REGION_ITEMS bytes of items.
+    const BUDGET: usize = 1306;
     const REGION_ITEMS: u32 = 1000;
     /// The root arm's bytes besides its items, so it has 1,106 bytes of room for them.
-    const ARM_OVERHEAD: u32 = 320;
+    const ARM_OVERHEAD: u32 = 200;
     const PLAIN: usize = 10;
     const RETURN_BYTES: u32 = 4;
     /// Sites in each region of `sited_arm`, and the bytes of each, so five fill a region with
