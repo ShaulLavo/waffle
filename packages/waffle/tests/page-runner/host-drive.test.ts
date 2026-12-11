@@ -30,6 +30,7 @@ import {
   type HostCase,
   type HostVerdict,
 } from "../../testing/page-runner/protocol.js"
+import { RUNNER_TMPDIR_LAYOUT, scratchTemplate } from "../../testing/browser-tmpdir.js"
 
 class HostDriver extends FakeDriver {
   readonly verdicts: HostVerdict[] = []
@@ -169,7 +170,7 @@ function adapter(
   }
 }
 async function fixture(run: (root: string) => Promise<void>): Promise<void> {
-  const root = await mkdtemp(join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "hdu-"))
+  const root = await mkdtemp(scratchTemplate("hdu-", { layout: RUNNER_TMPDIR_LAYOUT }))
   const before = { SIGINT: process.listeners("SIGINT"), SIGTERM: process.listeners("SIGTERM") }
   try {
     await run(root)
