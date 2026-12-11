@@ -94,7 +94,7 @@ async function readsPast(file: VfsOpenFile, offset: number): Promise<boolean> {
   return (await file.read(new Uint8Array(1), { offset: BigInt(offset) })) > 0
 }
 
-function grown(bytes: Uint8Array, length: number): Uint8Array {
+function grown(bytes: Uint8Array, length: number): Uint8Array<ArrayBuffer> {
   const next = new Uint8Array(length)
   next.set(bytes)
   return next
