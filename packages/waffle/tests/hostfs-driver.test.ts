@@ -357,3 +357,39 @@ hostTest("a listing pages from one snapshot of the host directory", async (path)
 })
 
 const READ_OPEN = { access: "read" } as const
+
+/** Names that are not UTF-8: 0xff 0xfe, the invalid pair C3 28, and both between ASCII bytes. */
+const NON_UTF8_NAMES = [
+  new Uint8Array([0xff, 0xfe]),
+  new Uint8Array([0xc3, 0x28]),
+  new Uint8Array([0x6e, 0xff, 0xfe, 0xc3, 0x28, 0x78]),
+]
+
+const hex = (bytes: Uint8Array) => Buffer.from(bytes).toString("hex")
+
+hostTest("names that are not UTF-8 list and look up as their exact bytes", async (path) => {
+  for (const [index, name] of NON_UTF8_NAMES.entries()) {
+    writeFileSync(Buffer.concat([Buffer.from(`${path}/`), name]), `${index}`)
+  }
+  const driver = await HostDirectoryDriver.open(path)
+  try {
+    const page = await driver.readDirectory(
+      ROOT_CALLER,
+      driver.rootInode,
+      {},
+      Number.MAX_SAFE_INTEGER,
+    )
+    expect(page.entries.map((entry) => hex(entry.name)).toSorted()).toEqual(
+      NON_UTF8_NAMES.map(hex).toSorted(),
+    )
+    for (const [index, name] of NON_UTF8_NAMES.entries()) {
+      const found = await driver.lookup(ROOT_CALLER, driver.rootInode, name)
+      expect(found?.inode.kind).toBe("file")
+      const into = new Uint8Array(1)
+      expect(await driver.readRange(ROOT_CALLER, found!.inode.ino, 0n, into)).toBe(1)
+      expect(dec.decode(into)).toBe(`${index}`)
+    }
+  } finally {
+    await driver.release()
+  }
+})
