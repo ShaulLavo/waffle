@@ -1,9 +1,9 @@
 import { MessageChannelConstructor } from "../proc/intrinsics/host.js"
 import { allocateSharedControl } from "../memory/control.js"
 import {
+  type NotificationRelayType,
   NotificationCell,
   NotificationFence,
-  NotificationRelayType,
 } from "./notification-layout.js"
 import {
   createModuleWorker,

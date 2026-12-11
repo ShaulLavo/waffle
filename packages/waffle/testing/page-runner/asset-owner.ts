@@ -1,7 +1,7 @@
 import { ObservationClosed, type Collector, type DocumentState } from "./collector.js"
 import { bounded } from "./driver.js"
 import { localPath, reservedPath } from "./fixture-owner.js"
-import { HostConsumers } from "./owned-consumers.js"
+import type { HostConsumers } from "./owned-consumers.js"
 import { formatHostError, type AssetHoldCallback, type HeldAssetRequest } from "./protocol.js"
 
 export const assetHeaders = {

@@ -2,7 +2,7 @@ import { workspaceDatabaseName } from "../../vfs/diskfs/workspace-database.js"
 import { bindDiagnostics, type Facts, type Purpose } from "./stall-diagnostics.js"
 import type { AssetOwner } from "./asset-owner.js"
 import { bounded, type Driver, type DriverPressControl, type DriverObservation } from "./driver.js"
-import { HostConsumers } from "./owned-consumers.js"
+import type { HostConsumers } from "./owned-consumers.js"
 import {
   record,
   formatHostError,
