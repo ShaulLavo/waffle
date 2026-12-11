@@ -16,7 +16,7 @@ import {
 import { readOutcome } from "./outcome.js"
 import { executableAccessResult } from "./supervisor/access.js"
 import type { ExecutableRegistry } from "./registry.js"
-import { CommandPrograms, ProcessErrno, ProcessError } from "./types.js"
+import { type CommandPrograms, ProcessErrno, ProcessError } from "./types.js"
 import {
   wakeWorkerProcess,
   workerProcessDirectoryId,
@@ -24,7 +24,7 @@ import {
   type WorkerProcessMessage,
   type WorkerProcessTransport,
 } from "./worker-client.js"
-import { ProcOperation } from "./owner/proc-operation.js"
+import type { ProcOperation } from "./owner/proc-operation.js"
 
 /** Maximum total in-flight VFS `exec-access` queries per process (including settling cancellations). */
 export const MAX_ACTIVE_EXEC_ACCESS = 8

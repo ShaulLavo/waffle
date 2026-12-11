@@ -1,7 +1,7 @@
 import { controlLoad, type ControlCells } from "../control.js"
 import {
+  type findDirectoryJob,
   collectDirectoryJob,
-  findDirectoryJob,
   isCollectedProcess,
   type DirectoryHandle,
 } from "../directory.js"

@@ -54,7 +54,7 @@ import type { VfsIdentity as FilesystemIdentity } from "../vfs/runtime-bridge.js
 
 import type { ProcessSupervisor, RootProcessOptions } from "../proc/supervisor.js"
 import {
-  CommandPrograms,
+  type CommandPrograms,
   ProcessExitKind,
   type ProcessContext,
   type ProcessHandle,
@@ -72,7 +72,7 @@ import {
   type WorkerProcessMessage,
   type WorkerProcessTransport,
 } from "../proc/worker-client.js"
-import { WorkerPipeBroker, WorkerPipeHost } from "../proc/worker-pipes.js"
+import { type WorkerPipeHost, WorkerPipeBroker } from "../proc/worker-pipes.js"
 import type { RuntimeWorkerRequest } from "./worker.js"
 import type { RuntimeNetworkPathScope } from "./net/runtime.js"
 import type { FileHandle } from "../core/filesystem.js"
