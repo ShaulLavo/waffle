@@ -17,7 +17,7 @@ extern crate alloc;
 /// Revision of [`process`]'s output: its bytes and its index map. Any change that changes the
 /// output for some input bumps it. A prepared program's receipt records it, and a program
 /// prepared by another revision is prepared again from its source (S4 §8.4).
-pub const REVISION: u32 = 1;
+pub const REVISION: u32 = 2;
 
 pub mod abi;
 pub mod admit;
@@ -40,9 +40,11 @@ pub use functions::FunctionMap;
 pub use hints::FunctionHints;
 pub use interrupt::{InterruptError, InterruptOptions, InterruptStats, instrument};
 pub use module::MAX_INPUT_BYTES;
-pub use process::{ProcessError, ProcessOptions, Processed, imports_suspend, process};
+pub use process::{
+    ProcessError, ProcessOptions, Processed, fork_transform, imports_suspend, process,
+};
 pub use runtime::{Levers, MAX_RECORD_BYTES};
 pub use transform::{
-    OPTIMIZING_TIER_MAX_BODY_BYTES, OUTLINE_ABOVE, SPLIT_COPIES_ABOVE, TransformError,
-    TransformOptions, TransformStats, Transformed, transform,
+    INLINING_MAX_BODY_BYTES, OPTIMIZING_TIER_MAX_BODY_BYTES, OUTLINE_ABOVE, SPLIT_COPIES_ABOVE,
+    Target, TransformError, TransformOptions, TransformStats, Transformed, transform,
 };

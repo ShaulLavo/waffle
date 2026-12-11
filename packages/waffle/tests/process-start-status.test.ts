@@ -7,7 +7,7 @@ import type { ProcessService } from "../proc/abi.js"
 
 import type { ProcessContext } from "../proc/types.js"
 import { createOwnerCommits } from "./owner-harness.js"
-import { ownedSupervisor, type ProcessRealm } from "./support/owned-supervisor.js"
+import { adoptDirectoryChild, isolatedRealm, ownedSupervisor } from "./support/owned-supervisor.js"
 import { isolatedProcess } from "./fixtures/isolated-process.js"
 import { SignalClaim } from "../proc/signals.js"
 
@@ -29,9 +29,6 @@ const {
 } = isolated.load<typeof import("../proc/worker-client.js")>("worker-client")
 const { publishHostSpawn } =
   isolated.load<typeof import("../proc/owner/host-spawn.js")>("owner/host-spawn")
-const { WorkerProcessBroker } =
-  isolated.load<typeof import("../proc/worker-broker.js")>("worker-broker")
-const { ProcessIdentityAllocator } = isolated.load<typeof import("../proc/identity.js")>("identity")
 
 const module = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]))
 const request = { executable: "fixture", argv: [], env: {}, cwd: "/", job: 0, fds: [] }
@@ -44,16 +41,7 @@ const codec = {
   },
   discard() {},
 }
-const realm: ProcessRealm = {
-  ProcessSupervisor,
-  ProcessTable,
-  ProcessIdentityAllocator,
-  WorkerProcessBroker,
-  WorkerProcessClient,
-  createWorkerProcessTransport,
-  workerProcessState,
-  publishHostSpawn,
-}
+const realm = isolatedRealm(isolated)
 const cleanups: (() => void)[] = []
 afterEach(() => {
   for (const cleanup of cleanups.splice(0)) cleanup()
@@ -487,12 +475,7 @@ for (const adapter of ["worker", "supervisor"] as const)
           },
         })
       supervisor.createRoot({ pid: parent.pid })
-      supervisor.reserveAdmittedSpawn(parent.pid, request, {
-        processIdentity: state.processIdentity,
-        pid,
-        outcome: state.signals.outcome,
-        observation: childTransport,
-      })
+      adoptDirectoryChild(supervisor, parent.pid, request, childTransport, {}, realm)
       claimOutcome(state.signals.outcome, { kind: "exited", code: 0 })
       controlStore(state.confirmed, 0, 1)
       confirmWorkerProcessJob(childTransport)

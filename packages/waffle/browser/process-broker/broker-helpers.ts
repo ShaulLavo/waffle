@@ -548,7 +548,6 @@ export interface BrokerDisposalContext {
   readonly suspend: () => void
   readonly activation?: Promise<unknown>
   readonly disposeSupervisor: () => void
-  readonly drains: () => Iterable<Promise<void>>
   readonly fenceAndSweep: () => Promise<void>
   readonly fenceReceipts: () => Promise<void>
   readonly quiesce: () => Promise<void>
@@ -590,7 +589,6 @@ export async function disposeBrokerProcesses(ctx: BrokerDisposalContext): Promis
     }
     ctx.disposeSupervisor()
   }
-  await Promise.allSettled(ctx.drains())
   await ctx.fenceAndSweep()
   try {
     await ctx.fenceReceipts()

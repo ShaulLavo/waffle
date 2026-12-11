@@ -1,4 +1,5 @@
 import { initializeCommandExec } from "./command-transfer.js"
+import { refuseUnmappableEndpoint } from "../core/descriptor-adopt.js"
 import {
   DescriptorTable,
   MAX_DESCRIPTOR,
@@ -343,6 +344,7 @@ export function resolveSpawnSources(
     if (!source) throw new ProcessError(ProcessErrno.BADF, "missing inherited descriptor")
     if (source.resource.kind === NodeKinds.SOCKET && !isKernelSocket(source))
       throw new ProcessError(ProcessErrno.NOTSUP, "socket inheritance is unsupported")
+    refuseUnmappableEndpoint(source.resource)
     arrayAppend(sources, source)
   }
   return sources

@@ -6,7 +6,7 @@ import { ExecutableFormatError } from "../proc/start-errno.js"
 import type { FunctionRun } from "./functions.js"
 
 /** Revision of the tool's output this runtime loads (`wafflify::REVISION`). */
-export const WAFFLIFY_REVISION = 1
+export const WAFFLIFY_REVISION = 2
 
 /** The fork profile a receipt names when the fork transform ran (`wafflify::abi::FORK_PROFILE`). */
 export const FORK_PROFILE = "continuation"

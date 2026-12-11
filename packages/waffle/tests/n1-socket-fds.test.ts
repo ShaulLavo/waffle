@@ -30,24 +30,17 @@ import {
 } from "../proc/owner/attachment.js"
 import { exportExactExecBindings, prepareExactExec } from "../proc/owner/exact-bindings.js"
 import { LaneKernel } from "../proc/owner/kernel-lane.js"
-import {
-  OWNER_DOORBELL_BYTES,
-  OwnerRequestLane,
-  allocateOwnerRequestArea,
-} from "../proc/owner/lane.js"
 import { decodeOwnerRequest, encodeOwnerRequest } from "../proc/owner/request-codec.js"
-import { ProcessOwnerService, type OwnerPageMessage } from "../proc/owner/service.js"
-import type { OwnerSpawnLaunchPayload, OwnerSpawnRequest } from "../proc/owner/spawn.js"
-import { PipePublicationRegistry } from "../proc/pipe/registry.js"
-import { checkInheritedDescriptor } from "../proc/supervisor/helpers.js"
+import type { OwnerSpawnRequest } from "../proc/owner/spawn.js"
+import { resolveSpawnSources } from "../proc/client-fork.js"
 import { ProcessErrno, ProcessError } from "../proc/types.js"
 import {
   WorkerProcessClient,
   createWorkerProcessTransport,
   installWorkerBindings,
-  workerProcessState,
 } from "../proc/worker-client.js"
 import { WorkerPipeBroker } from "../proc/worker-pipes.js"
+import { createTestOwnerHarness } from "./fixtures/owner-spawn-harness.js"
 import { Errno, VfsErrnoError, type ErrnoCode } from "../vfs/errno.js"
 import { FD_FLAG_CLOEXEC } from "../vfs/fcntl-fd-flags.js"
 import {
@@ -76,7 +69,7 @@ import {
   type LastRefDrop,
 } from "../vfs/kernel/index.js"
 import { wasiBaseWithin } from "../vfs/kernel/grant.js"
-import { VfsRuntimeClient, type VfsIdentity } from "../vfs/runtime-bridge.js"
+import { VfsRuntimeClient } from "../vfs/runtime-bridge.js"
 import { FcntlFdCmd } from "../vfs/transport/lane-layout.js"
 import { guestFunction, guestModule } from "./fixtures/publication-wasm.js"
 
@@ -759,15 +752,22 @@ test("real-lane spawn, action-bearing posix_spawn (STAGE_CONTEXT tag=socket), Ex
       { kind: "socket", kernelFd: 7 },
     ])
 
-    // 2. Spawn admission: kernel-backed socket allowed; legacy non-kernel socket still ENOTSUP.
+    // 2. The client's spawn admission: kernel-backed socket allowed; legacy non-kernel socket
+    // still ENOTSUP.
+    const inherit = (descriptors: DescriptorTable, fd: number) =>
+      resolveSpawnSources(descriptors, {
+        executable: "/bin/child",
+        argv: ["/bin/child"],
+        env: {},
+        cwd: "/",
+        job: -1,
+        fds: [{ child: 3, parent: fd }],
+      })
     const legacyTable = new DescriptorTable()
     const legacyFd = legacyTable.open(makeLegacySocketStream(), RIGHT_FD_READ, 0n)
-    expect(() => checkInheritedDescriptor(legacyTable, legacyFd)).toThrow(ProcessError)
-    try {
-      checkInheritedDescriptor(legacyTable, legacyFd)
-    } catch (err) {
-      expect((err as ProcessError).errno).toBe(ProcessErrno.NOTSUP)
-    }
+    expect(() => inherit(legacyTable, legacyFd)).toThrow(
+      expect.objectContaining({ errno: ProcessErrno.NOTSUP }),
+    )
 
     // 3. Full live kernel: spawnFds, STAGE_CONTEXT (posix_spawn with socket dup2 + CLOEXEC), ExecStaging, and Phase 1 fork!
     const parentIdentity = sharedFs.createIdentity()
@@ -811,7 +811,7 @@ test("real-lane spawn, action-bearing posix_spawn (STAGE_CONTEXT tag=socket), Ex
         0n,
         () => parentFs.release(keepHandle),
       )
-      expect(() => checkInheritedDescriptor(parentWasi.descriptors, keepFd)).not.toThrow()
+      expect(inherit(parentWasi.descriptors, keepFd)).toHaveLength(1)
 
       // WorkerProcessClient.ownerRequest exports kernel-backed socket cleanly.
       const rootTransport = createWorkerProcessTransport({
@@ -1327,76 +1327,6 @@ function expectRebound(
   expect(descriptorSlotIncarnation(entry!)).not.toBe(staleIncarnation)
 }
 
-function createTestOwnerHarness(
-  sharedFs: SharedFilesystem,
-  parentIdentity: VfsIdentity,
-  descriptors: DescriptorTable,
-  codec: ReturnType<typeof createFilesystemDescriptorCodec>,
-  contextKeyStart: number,
-) {
-  const launches: OwnerSpawnLaunchPayload[] = []
-  const owner = new ProcessOwnerService({
-    postMessage(msg: OwnerPageMessage) {
-      if (msg.type === "launch" && msg.payload.kind === "spawn") launches.push(msg.payload)
-    },
-  })
-  const ownerLane = sharedFs.openSpawnLane(() => {})
-  const doorbell = new SharedArrayBuffer(OWNER_DOORBELL_BYTES)
-  const ownerIds = new ProcessIdentityAllocator()
-  const ownerRoot = createWorkerProcessTransport({ identity: ownerIds.buffer, capacity: 8 })
-  const pipeRegistry = new PipePublicationRegistry({ processCapacity: 8 })
-  pipeRegistry.registerProcess(ownerRoot.pid)
-  const vfsAllocator = new SharedArrayBuffer(8)
-  Atomics.store(new Int32Array(vfsAllocator), 1, contextKeyStart)
-  const area = allocateOwnerRequestArea()
-  const imageLane = new OwnerRequestLane(area, doorbell)
-  const ownerClient = new WorkerProcessClient({
-    transport: ownerRoot,
-    descriptors,
-    codec,
-    postMessage() {},
-  })
-  owner.handle({ type: "doorbell", doorbell })
-  owner.handle({ type: "kernel", lane: ownerLane.sab, epoch: ownerLane.ownerEpoch })
-  owner.handle({
-    type: "root",
-    key: 1,
-    directory: ownerRoot.directory,
-    slot: ownerRoot.slot,
-    pid: ownerRoot.pid,
-    contextKey: 0,
-    identity: ownerIds.buffer,
-    pipeRegistry: pipeRegistry.handle(),
-    vfsAllocator,
-  })
-  owner.handle({
-    type: "image",
-    key: 10,
-    root: 1,
-    directory: ownerRoot.directory,
-    slot: workerProcessState(ownerRoot).slot,
-    pid: ownerRoot.pid,
-    generation: ownerRoot.generation,
-    contextKey: parentIdentity.contextKey,
-    caller: parentIdentity.caller,
-    lane: area.lane,
-    body: area.body,
-  })
-  return {
-    launches,
-    ownerRoot,
-    ownerClient,
-    publishAndAwait: (req: OwnerSpawnRequest) => awaitOwnerReply(imageLane, req),
-    async close(): Promise<void> {
-      owner.handle({ type: "retire-image", key: 10 })
-      owner.handle({ type: "release-root", key: 1 })
-      owner.handle({ type: "kernel-stopped" })
-      await sharedFs.fenceSpawnLane(ownerLane.laneId)
-      sharedFs.releaseSpawnLane(ownerLane.laneId)
-    },
-  }
-}
-
 test("I2/I3: spawnFds and ExecStaging atomically refuse sockets substituted after descriptor capture", async () => {
   await withSharedFs(async (sharedFs) => {
     const parentIdentity = sharedFs.createIdentity()
@@ -1568,17 +1498,6 @@ test("I2/I3: spawnFds and ExecStaging atomically refuse sockets substituted afte
     }
   })
 })
-
-async function awaitOwnerReply(lane: OwnerRequestLane, req: OwnerSpawnRequest): Promise<number> {
-  const id = lane.publish(encodeOwnerRequest(req), () => {})
-  const deadline = Date.now() + 5_000
-  let reply: number | undefined
-  while ((reply = lane.result(id)) === undefined) {
-    if (Date.now() > deadline) throw new Error("owner spawn reply timed out")
-    await new Promise((resolve) => setTimeout(resolve, 1))
-  }
-  return reply
-}
 
 test("exact posix_spawn and exact exec preserve canonical socket inheritance, dup2, cloexec, and atomic slotIncarnation verification", async () => {
   await withSharedFs(async (sharedFs) => {
