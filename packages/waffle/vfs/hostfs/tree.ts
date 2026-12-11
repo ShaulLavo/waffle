@@ -75,13 +75,17 @@ export interface MountedRoot {
   readonly fsType: bigint
 }
 
-/** What a child's descriptor shows: its stat, its host mount and the number the mount gives it. */
+/** What a child's descriptor shows: its stat and its host mount. */
 interface Identity {
   readonly stat: HostStat
   readonly mountId: bigint
   readonly fsType: bigint
   readonly crossed: boolean
   readonly foreign: boolean
+}
+
+/** An identity with the guest number the mount gives it when it is placed. */
+interface NumberedIdentity extends Identity {
   readonly ino: InodeId
 }
 
@@ -201,7 +205,7 @@ export class HostTree {
    * names exactly the object looked up, whatever a host process renames meanwhile; its kind and
    * host mount come from the handle, never from a second look at the name.
    */
-  async lookupChild(
+  private async lookupChild(
     dir: HostRecord,
     dirHandle: PathHandle,
     name: HostName,
@@ -217,21 +221,49 @@ export class HostTree {
   }
 
   /**
+   * Run `commit`, which makes the entry `name` in `dir`, and adopt what it made. The handle that
+   * observes the entry is budgeted before `commit` runs; none is opened when it makes nothing.
+   */
+  async adoptAfter(
+    dir: HostRecord,
+    dirHandle: PathHandle,
+    name: HostName,
+    commit: () => Promise<boolean>,
+  ): Promise<HostRecord | undefined> {
+    const handle = await this.held.openAfter(commit, () => this.calls.openPath(dirHandle, name))
+    return handle && this.adoptChild(dir, name, handle)
+  }
+
+  /**
    * Make or refresh the record of the object `handle` names, the entry `name` in `dir`. A
    * directory keeps the handle; anything else closes it.
    */
-  async adoptChild(dir: HostRecord, name: HostName, handle: PathHandle): Promise<HostRecord> {
+  private async adoptChild(
+    dir: HostRecord,
+    name: HostName,
+    handle: PathHandle,
+  ): Promise<HostRecord> {
     let kept = false
     try {
-      const { record, created } = await this.recordFor(dir, handle)
-      // Linked before it joins the table, so the table never drops it with its parent unpinned.
-      this.records.link(record, dir, name)
-      if (created) this.records.add(record)
+      const record = this.place(dir, name, await this.identify(dir, handle))
       kept = this.isHoldable(record) && this.held.adopt(record, handle)
       return record
     } finally {
       if (!kept) await this.held.close(handle)
     }
+  }
+
+  /**
+   * The record of the object `found` describes, the entry `name` in `dir`: numbered, chosen and
+   * published without yielding, so lookups racing a host replacement all get one record and one
+   * number for the new object.
+   */
+  place(dir: HostRecord, name: HostName, found: Identity): HostRecord {
+    const { record, created } = this.recordFor(dir, found)
+    // Linked before it joins the table, so the table never drops it with its parent unpinned.
+    this.records.link(record, dir, name)
+    if (created) this.records.add(record)
+    return record
   }
 
   /**
@@ -242,25 +274,29 @@ export class HostTree {
     return !record.foreign && record.directory !== undefined
   }
 
-  /** What `handle`, a child of `dir`, names: its stat, its host mount and its number. */
-  private async identify(dir: HostRecord, handle: HostHandle): Promise<Identity> {
+  /** What `handle`, a child of `dir`, names: its stat and its host mount. */
+  async identify(dir: HostRecord, handle: HostHandle): Promise<Identity> {
     const stat = await hostCall(this.calls.fstat(handle))
     const mountId = await hostCall(this.calls.mountId(handle))
     const crossed = mountId !== dir.mountId
     const fsType = crossed ? await hostCall(this.calls.statfsType(handle)) : dir.fsType
     const foreign = crossed && !(this.crossMounts && isAllowedFsType(fsType))
-    const ino = foreign
-      ? this.numbers.foreign(mountId, stat.dev, stat.ino)
-      : this.numbers.number(stat.dev, stat.ino)
-    return { stat, mountId, fsType, crossed, foreign, ino }
+    return { stat, mountId, fsType, crossed, foreign }
   }
 
-  /** The record of the object `handle` names, a child of `dir`, after the mount checks. */
-  async recordFor(
+  /** The guest number of the object `found` describes, as of now. */
+  private numberOf(found: Identity): InodeId {
+    const { stat } = found
+    if (found.foreign) return this.numbers.foreign(found.mountId, stat.dev, stat.ino)
+    return this.numbers.number(stat.dev, stat.ino)
+  }
+
+  /** The record of the object `found` describes, a child of `dir`, after the mount checks. */
+  private recordFor(
     dir: HostRecord,
-    handle: HostHandle,
-  ): Promise<{ readonly record: HostRecord; readonly created: boolean }> {
-    const found = await this.identify(dir, handle)
+    identity: Identity,
+  ): { readonly record: HostRecord; readonly created: boolean } {
+    const found = { ...identity, ino: this.numberOf(identity) }
     if (found.foreign && hostKind(found.stat.mode) !== NodeKinds.DIRECTORY) {
       // A file bound from another host mount is never opened or shown.
       throw new VfsErrnoError(Errno.EACCES, "The entry is on another host mount")
@@ -285,7 +321,7 @@ export class HostTree {
    * record goes. One a guest still holds is retired, as gVisor's gofer keeps a still-referenced
    * inode when the host recycles its number, and the new object takes a number of its own.
    */
-  private replacement(known: HostRecord, found: Identity): HostRecord {
+  private replacement(known: HostRecord, found: NumberedIdentity): HostRecord {
     if (isRecordIdle(known)) {
       this.records.forget(known)
       return createRecord(found, this.clock)
@@ -431,7 +467,7 @@ export class HostTree {
   ): Promise<InodeId> {
     const handle = await this.held.open(() => this.calls.openPath(dirHandle, name))
     try {
-      return (await this.identify(dir, handle)).ino
+      return this.numberOf(await this.identify(dir, handle))
     } finally {
       await this.held.close(handle)
     }

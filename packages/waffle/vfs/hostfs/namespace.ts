@@ -4,7 +4,13 @@ import type { AppliedMutation, EntryVersion, InodeId, PreparedMutation } from ".
 import { changedOnHost, hostCall, isErrno } from "./errors.js"
 import { DataMode, type DataHandle, type HostStat, type PathHandle } from "./host-calls.js"
 import { toHostName, type HostName } from "./names.js"
-import { hostDirectoryMode, hostFileMode, type AppliedChange, type HostRecord } from "./records.js"
+import {
+  hostDirectoryMode,
+  hostFileMode,
+  sameHostInode,
+  type AppliedChange,
+  type HostRecord,
+} from "./records.js"
 import type { HostTree } from "./tree.js"
 
 /** What a mutation reports, before the mount numbers it. */
@@ -56,8 +62,9 @@ function assertEntryVersion(
 }
 
 /**
- * `record`'s stat after a host call changed it, or `fallback` when no handle and no known name
- * reaches it any more: the host call completed, so a failed stat never fails the guest's call.
+ * `record`'s stat after a host call changed it, or `fallback` when it cannot be read: no handle
+ * or known name reaches it any more, or no descriptor is left to reach it. The host call
+ * completed, so reading back its result never fails the guest's call.
  */
 async function statAfter(
   tree: HostTree,
@@ -67,7 +74,7 @@ async function statAfter(
   try {
     return await tree.statRecord(record)
   } catch (error) {
-    if (!isErrno(error, Errno.ENOENT)) throw error
+    if (!(error instanceof VfsErrnoError)) throw error
     return fallback
   }
 }
@@ -121,17 +128,20 @@ async function openNew(
 }
 
 /**
- * An append handle on the file `handle` just created, opened while its mode still lets the
- * owner write, when the exact mode will not: an append is its own open, and a file created
- * `O_APPEND` with mode 000 is still appended to through its creating open.
+ * An append handle on the file `handle` just created, when the exact mode will not let the owner
+ * write: an append is its own open, and a file created `O_APPEND` with mode 000 is still
+ * appended to through its creating open. The host umask may have kept owner write off the new
+ * file, so the creating handle grants it first, before the exact mode takes it away.
  */
-function openCreatedAppend(
+async function openCreatedAppend(
   tree: HostTree,
   handle: DataHandle,
   exact: number,
 ): Promise<DataHandle | undefined> {
-  if ((exact & OWNER_WRITE) !== 0) return Promise.resolve(undefined)
-  return tree.held.open(() => tree.calls.reopenData(handle, DataMode.APPEND))
+  if ((exact & OWNER_WRITE) !== 0) return undefined
+  await hostCall(tree.calls.chmod(handle, OWNER_READ_WRITE))
+  // Only an append description needs it, so a create never fails for want of it.
+  return tree.held.open(() => tree.calls.reopenData(handle, DataMode.APPEND)).catch(() => undefined)
 }
 
 /**
@@ -152,11 +162,9 @@ function createFile(
       const exact = hostFileMode(mode)
       append = await openCreatedAppend(tree, handle, exact)
       await hostCall(tree.calls.chmod(handle, exact))
-      const found = await tree.recordFor(parent, handle)
-      tree.records.link(found.record, parent, name)
-      if (found.created) tree.records.add(found.record)
-      tree.data.adoptCreated(found.record, handle, append)
-      return found.record
+      const record = tree.place(parent, name, await tree.identify(parent, handle))
+      tree.data.adoptCreated(record, handle, append)
+      return record
     } catch (error) {
       await tree.held.close(handle)
       if (append) await tree.held.close(append)
@@ -173,17 +181,18 @@ async function makeDirectory(
   mode: number,
 ): Promise<HostRecord | undefined> {
   const exact = hostDirectoryMode(mode)
-  const handle = await tree.held.use([parent], async ([dir]) => {
-    try {
-      await hostCall(tree.calls.mkdir(dir!, name, exact | OWNER_ALL))
-    } catch (error) {
-      if (isErrno(error, Errno.EEXIST)) return undefined
-      throw error
-    }
-    return tree.held.open(() => tree.calls.openPath(dir!, name))
-  })
-  if (!handle) return undefined
-  const record = await tree.adoptChild(parent, name, handle)
+  const record = await tree.held.use([parent], ([dir]) =>
+    tree.adoptAfter(parent, dir!, name, async () => {
+      try {
+        await hostCall(tree.calls.mkdir(dir!, name, exact | OWNER_ALL))
+        return true
+      } catch (error) {
+        if (isErrno(error, Errno.EEXIST)) return false
+        throw error
+      }
+    }),
+  )
+  if (!record) return undefined
   if (record.kind !== NodeKinds.DIRECTORY || record.foreign) {
     throw new VfsErrnoError(Errno.EIO, "The new directory changed on the host")
   }
@@ -228,10 +237,12 @@ export async function symlinkEntry(
   const parent = writableDirectory(tree, tx.parent)
   assertParentRevision(parent, tx.expectParentRevision)
   const name = toHostName(tx.name)
-  const record = await tree.held.use([parent], async ([dir]) => {
-    await hostCall(tree.calls.symlink(dir!, name, tx.target))
-    return tree.lookupChild(parent, dir!, name)
-  })
+  const record = await tree.held.use([parent], ([dir]) =>
+    tree.adoptAfter(parent, dir!, name, async () => {
+      await hostCall(tree.calls.symlink(dir!, name, tx.target))
+      return true
+    }),
+  )
   if (record?.kind !== NodeKinds.SYMLINK) {
     throw new VfsErrnoError(Errno.EIO, "The new symbolic link changed on the host")
   }
@@ -240,10 +251,10 @@ export async function symlinkEntry(
 }
 
 /**
- * Link by one of the target's names, as `link(2)` does by path, and report what the new name
- * reaches. That is the target, unless a host process put another file at the source name first,
- * or the host is an overlayfs without an index, where each name of a copied-up file reports its
- * own inode number. Either way the host completed the link, so the guest's call succeeds.
+ * Link by one of the target's names that still names it, as `link(2)` does by path, and report
+ * the target. A host process can still swap the name between that check and the link; and on an
+ * overlayfs without an index the new name reports an inode number of its own. Once the host
+ * linked, nothing is opened, so the guest's call succeeds.
  */
 export async function linkEntry(tree: HostTree, tx: Mutation<"link">): Promise<MutationOutcome> {
   const parent = writableDirectory(tree, tx.parent)
@@ -253,16 +264,20 @@ export async function linkEntry(tree: HostTree, tx: Mutation<"link">): Promise<M
     throw new VfsErrnoError(Errno.EPERM, "Directory hardlinks are forbidden")
   }
   const name = toHostName(tx.name)
-  await tree.byLink(target, (fromDir, fromName) =>
-    tree.held.use([parent], async ([toDir]) => {
+  await tree.byLink(target, async (fromDir, fromName) => {
+    // A name a host process has since given to another file is skipped, never linked.
+    if (!sameHostInode(target, await hostCall(tree.calls.lstat(fromDir, fromName)))) {
+      return undefined
+    }
+    return tree.held.use([parent], async ([toDir]) => {
       await hostCall(tree.calls.link(fromDir, fromName, toDir!, name))
       return true
-    }),
-  )
+    })
+  })
+  tree.records.link(target, parent, name)
   await applied(tree, target, { metadata: true })
-  const linked = (await tree.lookup(parent, name)) ?? target
   await touchedDirectory(tree, parent)
-  return created(tree, parent, linked, name)
+  return created(tree, parent, target, name)
 }
 
 interface Removal {
@@ -346,18 +361,22 @@ async function placeSymlink(
   replacing: boolean,
 ): Promise<HostRecord | undefined> {
   if (!replacing) {
-    await hostCall(tree.calls.symlink(dir, name, target))
-    return tree.lookupChild(parent, dir, name)
+    return tree.adoptAfter(parent, dir, name, async () => {
+      await hostCall(tree.calls.symlink(dir, name, target))
+      return true
+    })
   }
-  const fresh = temporaryName()
-  await hostCall(tree.calls.symlink(dir, fresh, target))
-  try {
-    await hostCall(tree.calls.rename(dir, fresh, dir, name))
-  } catch (error) {
-    await tree.calls.unlink(dir, fresh).catch(() => undefined)
-    throw error
-  }
-  return tree.lookupChild(parent, dir, name)
+  return tree.adoptAfter(parent, dir, name, async () => {
+    const fresh = temporaryName()
+    await hostCall(tree.calls.symlink(dir, fresh, target))
+    try {
+      await hostCall(tree.calls.rename(dir, fresh, dir, name))
+    } catch (error) {
+      await tree.calls.unlink(dir, fresh).catch(() => undefined)
+      throw error
+    }
+    return true
+  })
 }
 
 export async function replaceSymlink(

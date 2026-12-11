@@ -18,8 +18,9 @@ import type { HostTree } from "./tree.js"
 type RenameMutation = Extract<PreparedMutation, { kind: "rename" }>
 
 /**
- * `link` failures that leave a no-replace rename of a file to the directory row: hard links the
- * host refuses (`fs.protected_hardlinks`), a filesystem without them, and the link limit.
+ * `link` failures that leave a no-replace rename of a file with no atomic way to happen: hard
+ * links the host refuses (`fs.protected_hardlinks`), a filesystem without them, and the link
+ * limit.
  */
 const LINK_REFUSALS = [Errno.EPERM, Errno.EMLINK, Errno.ENOTSUP]
 
@@ -45,14 +46,24 @@ async function undoLink(source: HostRecord, move: Move, tree: HostTree): Promise
 }
 
 /**
- * Link the source at the destination, which fails `EEXIST` atomically if anything is there, then
- * unlink the source. Returns false when the host refuses the link and the move must rename.
+ * A no-replace rename where the host has no atomic way to claim the destination. Node has no
+ * `renameat2`, and checking that the destination is absent before a `rename` would overwrite
+ * what a host process creates in between, so it fails as `renameat2` does on a filesystem
+ * without `RENAME_NOREPLACE`, with nothing changed.
  */
-async function linkThenUnlink(tree: HostTree, source: HostRecord, move: Move): Promise<boolean> {
+function noAtomicNoReplace(): VfsErrnoError {
+  return new VfsErrnoError(Errno.EINVAL, "The host filesystem cannot rename without replacing")
+}
+
+/**
+ * Link the source at the destination, which fails `EEXIST` atomically if anything is there, then
+ * unlink the source.
+ */
+async function linkThenUnlink(tree: HostTree, source: HostRecord, move: Move): Promise<void> {
   try {
     await hostCall(tree.calls.link(move.fromDir, move.fromName, move.toDir, move.toName))
   } catch (error) {
-    if (LINK_REFUSALS.some((errno) => isErrno(error, errno))) return false
+    if (LINK_REFUSALS.some((errno) => isErrno(error, errno))) throw noAtomicNoReplace()
     throw error
   }
   try {
@@ -61,13 +72,11 @@ async function linkThenUnlink(tree: HostTree, source: HostRecord, move: Move): P
     await undoLink(source, move, tree)
     throw error
   }
-  return true
 }
 
 /**
- * Move the entry on the host. Node has no `renameat2`, so a no-replace move of a file is a link
- * and an unlink where the moved file keeps its inode number; anything else renames, after the
- * caller found the destination absent.
+ * Only a hard link can claim an absent destination atomically through Node. Directories cannot
+ * be linked, and on overlayfs a link may give the file a different inode number.
  */
 async function move(
   tree: HostTree,
@@ -75,9 +84,11 @@ async function move(
   names: Move,
   noReplace: boolean,
 ): Promise<void> {
-  const linkFirst =
-    noReplace && source.kind !== NodeKinds.DIRECTORY && linksKeepInodeNumber(source.fsType)
-  if (linkFirst && (await linkThenUnlink(tree, source, names))) return
+  if (noReplace) {
+    if (source.kind === NodeKinds.DIRECTORY) throw noAtomicNoReplace()
+    if (!linksKeepInodeNumber(source.fsType)) throw noAtomicNoReplace()
+    return linkThenUnlink(tree, source, names)
+  }
   await hostCall(tree.calls.rename(names.fromDir, names.fromName, names.toDir, names.toName))
 }
 

@@ -1,8 +1,18 @@
 import { expect, test } from "bun:test"
-import { mkdirSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs"
+import {
+  linkSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  statSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs"
 import { join } from "node:path"
 import { Errno, ROOT_CALLER } from "../vfs/index.js"
-import type { InodeId } from "../vfs/types.js"
+import { MutationKind, type InodeId } from "../vfs/types.js"
 import { HostDirectoryDriver } from "../vfs/hostfs/driver.js"
 import { HandleKind } from "../vfs/hostfs/host-calls.js"
 import { hostCallsWith, rejectsWith, reportingInode } from "./support/hostfs-harness.js"
@@ -25,6 +35,10 @@ const CONCURRENT_LISTINGS = 3
 const SMALL_BUDGET = 10
 /** The mount root's handle and two files' read handles. */
 const HELD_WITH_TWO_READS = 3
+/** Lookups that race one host replacement. */
+const RACING_LOOKUPS = 2
+/** The root, two pinned directories and one read handle: every descriptor in use. */
+const FULL_BUDGET = 4
 /** The file that takes a removed file's inode number. */
 const NEW_NAME = new Set(["new"])
 
@@ -457,3 +471,111 @@ hostTest(
     }
   },
 )
+
+hostTest("lookups racing a host replacement give the new object one inode number", async (path) => {
+  writeFileSync(join(path, "old"), "old")
+  const original = statSync(join(path, "old"), { bigint: true })
+  let arrived = 0
+  let release: () => void = () => undefined
+  const together = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  // Each lookup of the new object waits at its mount check until both have reached it.
+  const calls = hostCallsWith((tools) => ({
+    ...reportingInode(tools, NEW_NAME, original.ino),
+    mountId: async (handle) => {
+      const id = await tools.base.mountId(handle)
+      if (tools.nameOf(handle) !== "new") return id
+      if (++arrived === RACING_LOOKUPS) release()
+      await together
+      return id
+    },
+  }))
+  const driver = await HostDirectoryDriver.open(path, { calls })
+  try {
+    const before = await driver.hostDescriptorCount()
+    const oldIno = await lookupIno(driver, driver.rootInode, "old")
+    driver.retainOpen(oldIno)
+    unlinkSync(join(path, "old"))
+    mkdirSync(join(path, "new"))
+    const [first, second] = await Promise.all([
+      lookupIno(driver, driver.rootInode, "new"),
+      lookupIno(driver, driver.rootInode, "new"),
+    ])
+    expect(first).not.toBe(oldIno)
+    expect(second).toBe(first)
+    expect(await lookupIno(driver, driver.rootInode, "new")).toBe(first)
+    // The root's handle and the new directory's one held handle.
+    expect(await driver.hostDescriptorCount()).toBe(before + 1)
+    driver.releaseOpen(oldIno)
+  } finally {
+    await driver.release()
+  }
+})
+
+hostTest("a link the host made succeeds with every descriptor in use", async (path) => {
+  mkdirSync(join(path, "a"))
+  mkdirSync(join(path, "b"))
+  writeFileSync(join(path, "a/f"), "f")
+  const driver = await HostDirectoryDriver.open(path, { maxHostDescriptors: FULL_BUDGET })
+  try {
+    const a = await lookupIno(driver, driver.rootInode, "a")
+    driver.retainOpen(a)
+    const f = await lookupIno(driver, a, "f")
+    driver.retainOpen(f)
+    await driver.openDescription(ROOT_CALLER, f, READ)
+    const b = await lookupIno(driver, driver.rootInode, "b")
+    driver.retainOpen(b)
+    expect(await driver.hostDescriptorCount()).toBe(FULL_BUDGET)
+    const revision = (await driver.getattr(ROOT_CALLER, b)).dirRevision
+    const linked = await driver.apply(ROOT_CALLER, {
+      kind: MutationKind.LINK,
+      parent: b,
+      name: enc.encode("g"),
+      targetIno: f,
+    })
+    expect(linked.inode?.ino).toBe(f)
+    expect(linked.mutationSeq).toBe(1n)
+    expect(readFileSync(join(path, "b/g"), "utf8")).toBe("f")
+    expect((await driver.getattr(ROOT_CALLER, b)).dirRevision).not.toBe(revision)
+    // A symlink needs a descriptor to read back what it made, so it fails before it makes it.
+    const symlink = driver.apply(ROOT_CALLER, {
+      kind: MutationKind.SYMLINK,
+      parent: b,
+      name: enc.encode("s"),
+      target: enc.encode("g"),
+      uid: ROOT_CALLER.uid,
+      gid: ROOT_CALLER.gid,
+    })
+    await rejectsWith(symlink, Errno.ENFILE)
+    expect(readdirSync(join(path, "b"))).toEqual(["g"])
+    driver.closeDescription(f, READ)
+    driver.releaseOpen(f)
+    driver.releaseOpen(b)
+    driver.releaseOpen(a)
+  } finally {
+    await driver.release()
+  }
+})
+
+hostTest("a link never goes through a name the host has given to another object", async (path) => {
+  writeFileSync(join(path, "f"), "original")
+  linkSync(join(path, "f"), join(path, "f2"))
+  const driver = await HostDirectoryDriver.open(path)
+  try {
+    const f = await lookupIno(driver, driver.rootInode, "f")
+    expect(await lookupIno(driver, driver.rootInode, "f2")).toBe(f)
+    // The first name the record knows now names a symlink, another object on every filesystem.
+    unlinkSync(join(path, "f"))
+    symlinkSync("elsewhere", join(path, "f"))
+    await driver.apply(ROOT_CALLER, {
+      kind: MutationKind.LINK,
+      parent: driver.rootInode,
+      name: enc.encode("g"),
+      targetIno: f,
+    })
+    expect(readFileSync(join(path, "g"), "utf8")).toBe("original")
+  } finally {
+    await driver.release()
+  }
+})

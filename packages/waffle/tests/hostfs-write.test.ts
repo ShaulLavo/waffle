@@ -36,6 +36,8 @@ const dec = new TextDecoder()
 const LINUX = process.platform === "linux"
 const PERMISSION_BITS = 0o7777
 const OWNER_READ = 0o400
+/** A host process umask that keeps every permission bit off new files. */
+const HOST_UMASK_ALL = 0o777
 /** Node sets times as seconds in a double: about 0.24 µs today, so compare within a microsecond. */
 const SET_TIME_PRECISION_NS = 1000n
 /** 2001-09-09T01:46:40.123456789Z, with nanoseconds a double cannot all keep. */
@@ -144,6 +146,26 @@ hostTest(
 )
 
 hostTest(
+  "an append create with mode 000 appends under a host umask that drops owner write",
+  async (path) => {
+    const previous = process.umask(HOST_UMASK_ALL)
+    try {
+      await withGuest(path, async (root) => {
+        const options = { access: "write", create: true, append: true, mode: 0o000 } as const
+        const appended = await root.open("log", options)
+        expect(await appended.write(enc.encode("one"))).toBe(3)
+        await appended.close()
+      })
+    } finally {
+      process.umask(previous)
+    }
+    expect(hostMode(join(path, "log"))).toBe(0)
+    chmodSync(join(path, "log"), OWNER_READ)
+    expect(readFileSync(join(path, "log"), "utf8")).toBe("one")
+  },
+)
+
+hostTest(
   "an append create with mode 000 appends through its create, as Linux does",
   async (path) => {
     await withGuest(path, async (root, host) => {
@@ -239,6 +261,25 @@ hostTest(
 )
 
 hostTest(
+  "a no-replace directory rename refuses an absent destination without a host mutation",
+  async (path) => {
+    mkdirSync(join(path, "source"))
+    mkdirSync(join(path, "taken"))
+    const counts = new Map<string, number>()
+    await withGuest(
+      path,
+      async (root) => {
+        await rejectsWith(root.rename("source", "taken", { noReplace: true }), Errno.EEXIST)
+        await rejectsWith(root.rename("source", "missing", { noReplace: true }), Errno.EINVAL)
+      },
+      countingCalls(counts),
+    )
+    expect(counts.size).toBe(0)
+    expect(readdirSync(path).sort()).toEqual(["source", "taken"])
+  },
+)
+
+hostTest(
   "a no-replace rename of a file links and unlinks, and never replaces",
   async (path) => {
     writeFileSync(join(path, "a"), "A")
@@ -265,7 +306,7 @@ hostTest(
 )
 
 hostTest(
-  "a no-replace rename renames when the host refuses the hard link",
+  "a no-replace rename the host refuses to link fails EINVAL and never renames over",
   async (path) => {
     writeFileSync(join(path, "a"), "A")
     const counts = new Map<string, number>()
@@ -274,11 +315,11 @@ hostTest(
     }
     await withGuest(
       path,
-      (root) => root.rename("a", "b", { noReplace: true }),
+      (root) => rejectsWith(root.rename("a", "b", { noReplace: true }), Errno.EINVAL),
       countingCalls(counts, { link: refuse }),
     )
-    expect(readdirSync(path)).toEqual(["b"])
-    expect([counts.get("link"), counts.get("rename")]).toEqual([1, 1])
+    expect(readdirSync(path)).toEqual(["a"])
+    expect([counts.get("link"), counts.get("rename")]).toEqual([1, undefined])
   },
   LINKS_FIRST,
 )
@@ -321,6 +362,24 @@ hostTest(
   },
   LINKS_FIRST,
 )
+
+hostTest("a failed stat after a hard link leaves the guest and host in agreement", async (path) => {
+  writeFileSync(join(path, "src"), "original")
+  let linked = false
+  const calls = hostCallsWith(({ base }) => ({
+    link: async (fromDir, fromName, toDir, toName) => {
+      await base.link(fromDir, fromName, toDir, toName)
+      linked = true
+    },
+    lstat: async (dir, name) => {
+      if (linked) throw hostError("EIO")
+      return base.lstat(dir, name)
+    },
+  }))
+  await withGuest(path, (root) => root.link("src", "copy"), calls)
+  expect(statSync(join(path, "src")).nlink).toBe(2)
+  expect(readFileSync(join(path, "copy"), "utf8")).toBe("original")
+})
 
 hostTest(
   "a link whose source a host process replaced links what the name holds, as link(2) does",

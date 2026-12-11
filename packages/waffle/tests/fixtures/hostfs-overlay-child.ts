@@ -1,5 +1,13 @@
 import assert from "node:assert/strict"
-import { existsSync, readFileSync, readdirSync, statSync, statfsSync, symlinkSync } from "node:fs"
+import {
+  existsSync,
+  readFileSync,
+  readdirSync,
+  statSync,
+  statfsSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs"
 import { join } from "node:path"
 import { Errno, ROOT_CALLER } from "../../vfs/index.js"
 import { FsMagic } from "../../vfs/hostfs/fs-types.js"
@@ -40,14 +48,13 @@ try {
     host.driver.releaseOpen(renamed)
     assert.ok(!existsSync(join(root, "renamed")))
 
-    // A no-replace rename of a file renames on an overlay, where a link would show another number.
-    const moved = (await guest.stat("moved")).ino
-    await guest.rename("moved", "moved2", { noReplace: true })
-    assert.equal(await read("moved2"), "moved")
-    assert.equal((await guest.stat("moved2")).ino, moved)
+    // An overlay has no atomic no-replace rename for a file reachable from Node: a link would give
+    // it another number, and a check before a rename could overwrite a host's file. It fails as
+    // renameat2 does on a filesystem without the flag, with nothing changed.
+    await rejectsWith(guest.rename("moved", "moved2", { noReplace: true }), Errno.EINVAL)
     assert.deepEqual(
       readdirSync(root).filter((name) => name.startsWith("moved")),
-      ["moved2"],
+      ["moved"],
     )
 
     // A link copies the file up; the new name reports its own number, and both names stay.
@@ -91,21 +98,34 @@ try {
 }
 
 // A host process plants a symlink at the name a create is about to make: the create fails
-// instead of following it out of the overlay.
+// instead of following it out of the overlay. Another puts a file where a no-replace rename is
+// about to move one: the rename never overwrites it.
 const planting = await mountHost(root, {
   calls: hostCallsWith(({ base: calls }) => ({
     create: async (dir, name, mode) => {
       symlinkSync(secretPath, join(root, dec.decode(name)))
       return calls.create(dir, name, mode)
     },
+    rename: async (fromDir, fromName, toDir, toName) => {
+      writeFileSync(join(root, dec.decode(toName)), "host")
+      return calls.rename(fromDir, fromName, toDir, toName)
+    },
   })),
 })
 try {
   const options = { access: "write", create: true, exclusive: true, mode: CREATE_MODE } as const
   await rejectsWith(planting.engine.openPath(`${HOST_MOUNT}/planted`, options), Errno.EEXIST)
+  const guest = await planting.engine.openRoot(HOST_MOUNT)
+  try {
+    await rejectsWith(guest.rename("moved", "raced", { noReplace: true }), Errno.EINVAL)
+  } finally {
+    await guest.close()
+  }
 } finally {
   await planting.close()
 }
 assert.equal(readFileSync(secretPath, "utf8"), "SECRET")
+assert.ok(!existsSync(join(root, "raced")))
+assert.equal(readFileSync(join(root, "moved"), "utf8"), "moved")
 
 console.log("ok")
