@@ -1,3 +1,4 @@
+import { tmpdir } from "node:os"
 import { resolve } from "node:path"
 import { compileProcessGroupGuests } from "./fixtures/process-groups-guests.js"
 import { processGroupFailures, type ProcessGroupReports } from "./fixtures/process-groups-e2e.js"
@@ -9,7 +10,7 @@ const guests = await compileProcessGroupGuests()
 
 await runIsolatedPages({
   label: "process-groups-browser",
-  scratchRoot: resolve(process.env.STORAGE_SCRATCH_ROOT ?? "/work/tmp"),
+  scratchRoot: resolve(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir()),
   scratchPrefix: "wprocess-groups-",
   port: 0,
   sources: {

@@ -46,7 +46,7 @@ const fileSha256 = (path: string) => sha256(readFileSync(path))
 
 function scratchRoot(): string {
   return (
-    process.env.CLEAR_SCRATCH_ROOT ?? process.env.RUNNER_TEMP ?? process.env.TMPDIR ?? "/work/tmp"
+    process.env.CLEAR_SCRATCH_ROOT ?? process.env.RUNNER_TEMP ?? tmpdir()
   )
 }
 

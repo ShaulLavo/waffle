@@ -1,7 +1,6 @@
 import { expect, test } from "bun:test"
 import { mkdtemp, rm } from "node:fs/promises"
 import { join } from "node:path"
-import { existsSync } from "node:fs"
 import { tmpdir } from "node:os"
 import {
   cleanupInterruptResources,
@@ -19,7 +18,7 @@ test("a never-resolving page evaluation has bounded grace, then real resources c
     port = 0
   // Teardown exists before setup and repeats safely if the regression itself fails.
   try {
-    const scratchRoot = existsSync("/work/tmp") ? "/work/tmp" : tmpdir()
+    const scratchRoot = tmpdir()
     scratch = await mkdtemp(join(scratchRoot, "bun-wasm-interrupt-cleanup-"))
     reportScratch = await mkdtemp(join(scratchRoot, "bun-wasm-interrupt-report-"))
     await Bun.write(join(scratch, "fixture"), "task-owned")
