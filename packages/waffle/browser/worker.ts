@@ -284,10 +284,11 @@ function startupControl(connection: NotificationConnection | undefined, fs: File
  * fetch round trip each. Each group is still awaited where it is first used, so a failure keeps
  * its original place in startup, and never surfaces as an unhandled rejection in the meantime.
  */
-function loadProcessModules(runtimeProcess: unknown) {
-  if (!runtimeProcess) return null
+function loadProcessModules(req: RuntimeWorkerRequest) {
+  if (!req.runtimeProcess) return null
   const client = import("../proc/worker-client.js")
   const host = Promise.all([
+    req.sharedMemory ? import("../proc/tty/relayed.js") : undefined,
     import("../proc/filesystem-codec.js"),
     import("../proc/worker-pipes.js"),
     import("../proc/abi.js"),
@@ -1046,7 +1047,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
   try {
     initializeObservation()
     graphics = await prepareGraphics(req.graphics, () => boundMemory, checkActive)
-    const processModules = loadProcessModules(req.runtimeProcess)
+    const processModules = loadProcessModules(req)
     const supervisedWaits = loadSupervisedWaits(req)
     const runtime = processModules ? await processModules.client : null
     startStep(memorySampler, "runtime-loaded")
@@ -1291,7 +1292,9 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
     }
     const bindingsContext: WorkerBindingsContext<R> = { ...context, wasi }
     if (req.runtimeProcess) {
+      const ttyTransport = () => runtimeProcess!.ttyTransport()
       const [
+        ttyRelay,
         { createFilesystemDescriptorCodec },
         { WorkerPipeHost },
         { ProcessABI, ProcessSignalExit },
@@ -1322,7 +1325,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
           onThreadSpawn: () => {
             hasSpawnedThread = true
           },
-          ttyTransport: () => runtimeProcess!.ttyTransport(),
+          ttyTransport,
           importSocket: socketImporter(kernelSockets),
           processOwner: req.processOwner,
           signalClaim,
@@ -1339,6 +1342,8 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
       )
       const descriptors = clientOptions.descriptors
       runtimeProcess = acquire(() => new runtime!.WorkerProcessClient(clientOptions))
+      // Main and sibling images reach each other's PTYs through their own owner request lane.
+      ttyRelay?.installRelayedTerminals(descriptors, ttyTransport)
       // Record original default-terminal destinations before the hook moves/closes any fd.
       startStep(memorySampler, "installing-bindings")
       executor.beforeBindings?.(bindingsContext)
