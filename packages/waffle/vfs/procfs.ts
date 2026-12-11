@@ -5,6 +5,7 @@ import {
   copyBytesFrom,
   parseDecimalUint,
 } from "./bytes.js"
+import { allocateDeviceId } from "./device-ids.js"
 import { Errno, VfsErrnoError, type ErrnoCode } from "./errno.js"
 import {
   type AppliedMutation,
@@ -197,7 +198,7 @@ export class ProcfsDriver implements FilesystemDriver {
     this.system = options.system
     this.bootTimeNs = BigInt(Math.floor(this.system.clock.bootEpochMs)) * NS_PER_MS
     this.volumeId = options.volumeId ?? `procfs-${seq}`
-    this.devId = options.devId ?? 0x3000n + BigInt(seq)
+    this.devId = options.devId ?? allocateDeviceId()
   }
 
   async lookup(

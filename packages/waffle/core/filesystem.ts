@@ -85,6 +85,23 @@ function makedev(major: number, minor: number): bigint {
   )
 }
 
+/**
+ * The `st_dev` numbers set aside before vfs/device-ids.ts numbers the filesystem instances. Both
+ * are major 0, as Linux numbers the filesystems it makes up itself, so `major()` reads 0 and
+ * `minor()` the value.
+ */
+export const ReservedDevice = objectFreeze({
+  /** The files the runtime answers itself: the synthetic `/etc` files and a bare `/dev/null`. */
+  RUNTIME: 1,
+  /**
+   * devfs. Like Linux's devtmpfs it is one filesystem however often it is mounted, so a terminal's
+   * descriptor reports it without asking the kernel.
+   */
+  DEVFS: 2,
+})
+/** The first device number vfs/device-ids.ts gives a filesystem instance. */
+export const FIRST_FILESYSTEM_DEVICE = 3
+
 /** The number each Waffle character device reports in `st_rdev`, as Linux numbers it. */
 export const DeviceNumber = objectFreeze({
   NULL: makedev(DeviceMajor.MEM, 3),
@@ -111,7 +128,8 @@ export type TtyDeviceIdentity =
 
 export interface FileStat {
   kind: "file" | "directory" | "socket" | "symlink" | "fifo"
-  dev?: number
+  /** The filesystem holding the inode (`st_dev`); see docs/host-abi.md, "File identity". */
+  dev: number
   ino: number
   /** Exact 64-bit unsigned inode number when `ino` may exceed `Number.MAX_SAFE_INTEGER`. */
   readonly ino64?: bigint

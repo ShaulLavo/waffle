@@ -96,7 +96,7 @@ import { SharedFilesystem } from "../browser/shared-fs.js"
 import { NetConnectError, type NetOutboundStream } from "../browser/net/outbound.js"
 import { groupLinkProgram } from "./fixtures/group-link-program.js"
 import { createNetHarness } from "./fixtures/n1-socket-harness.js"
-import { compileWat } from "./fixtures/stop-runtime.js"
+import { compileWat } from "./fixtures/preview1-runtime.js"
 import { guestModule } from "./fixtures/publication-wasm.js"
 
 const cleanups: (() => void | Promise<void>)[] = []

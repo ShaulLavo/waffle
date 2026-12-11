@@ -65,7 +65,7 @@ import { createWorkerSignalView } from "../browser/worker/fork-controller.ts"
 import { createManagedSignalBackend, createSignalHandlers } from "../proc/abi/signal-handlers.ts"
 import { interruptWaitFixture } from "./fixtures/interrupt-wait-wasm.ts"
 import type { WaitWorkerInput } from "./fixtures/interrupt-wait-worker.ts"
-import { compileWat } from "./fixtures/stop-runtime.ts"
+import { compileWat } from "./fixtures/preview1-runtime.ts"
 import { TestVfs } from "./vfs-test-fs.ts"
 
 const cleanup: (() => void | Promise<unknown>)[] = []

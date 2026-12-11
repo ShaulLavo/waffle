@@ -2,7 +2,7 @@
 // /etc files"). Every lookup path (ordinary WASI opens, cooperative opens, staged spawn opens,
 // probes, stat and access) consults this one table; a physical file at the same path always wins.
 import { objectFreeze, reflectApply } from "../proc/intrinsics/core.ts"
-import type { FileStat } from "./filesystem.js"
+import { ReservedDevice, type FileStat } from "./filesystem.js"
 import { NodeKinds } from "./node-kinds.js"
 
 const stringCharCodeAt = String.prototype.charCodeAt
@@ -201,6 +201,7 @@ export function syntheticFileInode(file: SyntheticFileName): number {
 export function syntheticFileStat(file: SyntheticFileName, size: number): FileStat {
   return {
     kind: NodeKinds.FILE,
+    dev: ReservedDevice.RUNTIME,
     ino: syntheticFileInode(file),
     nlink: 1,
     size,

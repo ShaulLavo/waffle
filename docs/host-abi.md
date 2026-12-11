@@ -406,7 +406,8 @@ does not reach the descriptor unless a trailing slash follows the name. Because 
 these names before the filesystem, a filesystem entry at one of them answers `stat` but not an
 open. With no filesystem entry at `/dev/null`, `path_filestat_get` reports what
 `fd_filestat_get` reports for an opened `/dev/null`, with or without the follow flag: a character
-device (filetype 2) numbered 1:3 with mode `0666`, size 0 and one fixed inode.
+device (filetype 2) numbered 1:3 with mode `0666`, size 0 and one fixed inode on the device
+number of the runtime's own files, described with [file identity](#file-identity).
 `runtime_fs.path_open_cooperative` does the same when it confirms an alias. `O_TRUNC` empties a
 regular file and leaves a terminal, pipe, devfs device such as `/dev/zero` or `/dev/full`, or other
 stream alone, so a shell's `echo x > /dev/stderr` works and `O_WRONLY | O_TRUNC` opens
@@ -2175,6 +2176,24 @@ profile's `fstat` of a pipe reports `S_IFIFO`, as Linux's does. A directory entr
 reports filetype 0 (unknown) too, so wasi-libc's `readdir` stats the entry and reports `DT_FIFO` from
 the extended filestat. A Unix socket's entry reports filetype 6 (`SOCKET_STREAM`), which `readdir`
 reports as `DT_SOCK`, as it does filetype 5 (`SOCKET_DGRAM`).
+
+### File identity
+
+The Preview 1 record's `dev` names the filesystem that holds the inode, and `ino` the inode
+within it, so two names are the same file only when both match, as on Linux. Every device number
+is on major 0, as Linux numbers the filesystems it makes up itself:
+
+| `dev` | Filesystem                                                                                 |
+| ----- | ------------------------------------------------------------------------------------------ |
+| 0:1   | The files the runtime answers itself: the synthetic `/etc` files and `/dev/null` with no filesystem entry |
+| 0:2   | devfs, however often it is mounted, as Linux's devtmpfs is one filesystem                  |
+| 0:3 … | Each other filesystem instance in the order it is created: the root store, each tmpfs mount such as `/tmp` and `/run`, and procfs |
+
+Every filesystem numbers its inodes from its own root, so the mount roots share inode 1 and
+differ in `dev`. A terminal's descriptor reports devfs's device and the inode of its devfs node,
+so `fd_filestat_get` of `/dev/ptmx`, `/dev/tty` or `/dev/pts/N` agrees with `path_filestat_get` of
+the name. Pipes and sockets report device 0, which no filesystem takes, so they never match a
+file. Linux instead gives them nonzero devices on its own pipe and socket filesystems.
 
 Every devfs device, such as `/dev/null`, `/dev/zero`, `/dev/urandom` or a terminal, reports
 filetype 2 (`CHARACTER_DEVICE`) in `fd_filestat_get`, `path_filestat_get` and its directory entry,
