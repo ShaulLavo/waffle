@@ -3,10 +3,15 @@ import { mkdtemp, rm, stat } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { bounded } from "../../testing/page-runner/driver.js"
+import { heartbeatBudgetMs } from "../../testing/page-runner/protocol.js"
 import { PeerDriverFixture } from "./peer-driver-fixture.js"
 import { runPageSuite, type SuiteAdapter } from "../../testing/page-runner/suite-host.js"
 
 const marker = "HELD_PROBE_PREDECESSOR"
+/** Once the case stops its reporter, the host loses its heartbeat this soon. */
+const lostHeartbeatMs = 40
+/** A host pause well past the lost-heartbeat budget, as a loaded runner or a full collection causes. */
+const hostPauseMs = 5 * lostHeartbeatMs
 type Hold = "probe" | "predecessor"
 
 class ProbeDriver extends PeerDriverFixture {
@@ -55,7 +60,7 @@ class ProbeDriver extends PeerDriverFixture {
   }
 }
 
-async function heldProbe(hold: Hold): Promise<void> {
+async function heldProbe(hold: Hold, pauseMs: number): Promise<void> {
   const root = await mkdtemp(join(tmpdir(), "peer-probe-"))
   const driver = new ProbeDriver(hold)
   const adapter: SuiteAdapter<null> = {
@@ -66,6 +71,9 @@ async function heldProbe(hold: Hold): Promise<void> {
         label: "peer",
         request: () => null,
         async drive(host) {
+          // Blocks the whole process before the case arms its hold, heartbeats included.
+          const resumeAt = performance.now() + pauseMs
+          while (performance.now() < resumeAt);
           await host.openPeer()
           const document = driver.windows.get(driver.selected)
           if (!document) throw new Error("Coordinator document missing")
@@ -83,7 +91,12 @@ async function heldProbe(hold: Hold): Promise<void> {
     policy: { listIds: () => ["peer"], check() {} },
     budgets: () => ({
       hello: 500,
-      heartbeat: 40,
+      // The runner reads this at each deadline check. Until the case stops its own reporter, a
+      // host pause must not lose a heartbeat: that would run the single liveness probe unarmed and
+      // abort the body before it arms the hold.
+      get heartbeat() {
+        return driver.armed ? lostHeartbeatMs : heartbeatBudgetMs
+      },
       case: 10_000,
       operation: 150,
       group: 10_000,
@@ -128,5 +141,8 @@ async function heldProbe(hold: Hold): Promise<void> {
   expect(driver.dispatches).toBe(completedDispatches)
 }
 for (const hold of ["probe", "predecessor"] as const)
-  test(`probe timeout reaches teardown while ${hold} transport remains owned`, () =>
-    heldProbe(hold))
+  for (const pauseMs of [0, hostPauseMs]) {
+    const paused = pauseMs ? ` after a ${pauseMs} ms host pause` : ""
+    test(`probe timeout reaches teardown while ${hold} transport remains owned${paused}`, () =>
+      heldProbe(hold, pauseMs))
+  }
