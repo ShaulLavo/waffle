@@ -1,4 +1,5 @@
 import { afterEach, expect, spyOn, test } from "bun:test"
+import { ProcessErrno } from "../../waffle/proc/types.ts"
 import { createCurlPackage, type CurlPackageOptions } from "../src/index.ts"
 import { cleanupFixtures, fixture } from "./helpers.ts"
 import {
@@ -205,11 +206,15 @@ test("ungranted and invalid output paths stay denied and diagnostics use real st
     ).collect(),
   ).toMatchObject({ kind: "exited", code: 26 })
   const requests = server.requests.length
-  for (const flags of [["-o", ""], ["--output="], ["-o", "bad\0name"]]) {
+  for (const flags of [["-o", ""], ["--output="]]) {
     expect(
       await (await root.spawn("/bin/curl", flags.concat(`${server.url}/ok`))).collect(),
     ).toMatchObject({ kind: "exited", code: 2 })
   }
+  // A C argv cannot hold a NUL, so the spawn itself is refused before curl runs.
+  await expect(
+    root.spawn("/bin/curl", ["-o", "bad\0name", `${server.url}/ok`]),
+  ).rejects.toMatchObject({ errno: ProcessErrno.INVAL })
   expect(server.requests).toHaveLength(requests)
 })
 

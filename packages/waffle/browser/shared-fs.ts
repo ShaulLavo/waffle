@@ -1,3 +1,4 @@
+import { KernelEndpointLedger } from "../vfs/worker/kernel-endpoint-ledger.js"
 import { MessageChannelConstructor } from "../proc/intrinsics/host.js"
 import {
   type DirectoryHandleLease,
@@ -84,6 +85,7 @@ import {
 } from "../vfs/types.js"
 import { consentToRelease, releaseTimeout, timeoutOption } from "../vfs/ownership/takeover.js"
 import { VfsOwnerLostError } from "../vfs/transport/lane-layout.js"
+import type { ImageRecord } from "../vfs/kernel/image-record.js"
 import { createPageOpfsIo, type PageOpfsIo } from "../vfs/worker/opfs-io-host.js"
 import { VfsWorkerHostClient, type KernelEndpointServer } from "../vfs/worker/host-client.js"
 import {
@@ -140,7 +142,6 @@ import {
 export { FilesystemStartupStopError }
 import { chmodOnHost } from "../vfs/worker/write-file-options.js"
 import { rootMachineId } from "../core/synthetic-files.js"
-import type { PipeSharedHandle } from "../proc/pipes.js"
 
 export type { PathStat, StorageKind } from "../vfs/worker/shared-fs-helpers.js"
 
@@ -308,8 +309,7 @@ export class SharedFilesystem {
    * buffers reachable, so their charges stay, until the kernel unmaps the pipe or its stop is
    * proven; an unproven stop keeps this whole filesystem, and so them, reachable.
    */
-  private readonly kernelPipes = new Map<string, PipeSharedHandle>()
-  private endpointServer: KernelEndpointServer | undefined
+  private kernelEndpoints: KernelEndpointLedger | undefined
   /**
    * Reserves each 68 KiB lane against the runtime's shared-memory ledger before it exists. The
    * reservation is held for as long as the page can reach the lane, so a retired lane that this
@@ -368,6 +368,8 @@ export class SharedFilesystem {
   private shuttingDown = false
   private readonly devfsBootTimeNs = BigInt(Date.now()) * 1_000_000n
   private readonly stampedTtyTables = new WeakSet<SharedArrayBuffer>()
+  /** Process directories the kernel maps for `/proc`, by root. */
+  private readonly processDirectories = new Map<number, SharedArrayBuffer>()
 
   constructor(
     options: SharedFilesystemOptions = {},
@@ -851,6 +853,28 @@ export class SharedFilesystem {
     return { ...identity, port: channel.port2, attachGeneration }
   }
 
+  /**
+   * Map or drop a process root's directory for `/proc`. A drop resolves once the kernel no longer
+   * maps the buffer: it acknowledged the drop, or its exit is proven. Until then the buffer stays
+   * referenced here. An embedder `workers.fs` Worker reaches it, so it is exposed as it is posted.
+   */
+  setProcessDirectory(root: number, directory: SharedArrayBuffer | null): Promise<void> {
+    const exited = this.kernelRetirement.promise
+    if (this.disposed) return directory ? Promise.resolve() : exited
+    if (directory) {
+      this.processDirectories.set(root, directory)
+      if (this.embedderKernel) this.reservations?.expose(directory)
+    }
+    const dropped = directory ? undefined : this.processDirectories.get(root)
+    // A stopped or lost kernel rejects the call, yet may still map the buffer until its exit is
+    // proven, so only a failed call waits for that proof.
+    const answered = this.host.setProcessDirectory(root, directory).catch(() => exited)
+    return answered.then(() => {
+      if (dropped && this.processDirectories.get(root) === dropped)
+        this.processDirectories.delete(root)
+    })
+  }
+
   setTtyTable(context: number, buffer: SharedArrayBuffer | null): void {
     if (this.disposed) return
     if (buffer && !this.stampedTtyTables.has(buffer)) {
@@ -863,11 +887,12 @@ export class SharedFilesystem {
   initProcessCwd(
     identity: VfsIdentity,
     cwd: string,
+    image?: ImageRecord,
   ): Promise<{ readonly commit: () => Promise<void>; readonly rollback: () => Promise<void> }> {
     if (this.disposed || isVfsIdentityRevoked(identity)) {
       return Promise.reject(new FilesystemError(11, "Filesystem is revoked or disposed"))
     }
-    return initProcessCwdOnHost(this.host, identity, cwd, () => this.disposed)
+    return initProcessCwdOnHost(this.host, identity, cwd, () => this.disposed, image)
   }
 
   /**
@@ -882,6 +907,7 @@ export class SharedFilesystem {
     keptIncarnations?: readonly number[],
     park?: ParkKernelHold,
     targets?: readonly number[],
+    image?: ImageRecord,
   ): Promise<StagedSuccessor> {
     if (this.disposed || isVfsIdentityRevoked(source)) {
       park?.release()
@@ -928,6 +954,7 @@ export class SharedFilesystem {
             keptFds,
             keptIncarnations,
             targets,
+            image,
           )
         : []
       attaching = true
@@ -947,6 +974,7 @@ export class SharedFilesystem {
         undefined,
         cwd,
         parkSab,
+        image,
       )
       if (this.ownershipLost) wakeVfsLaneLost(identity, this.parks.viewFor(identity.laneId))
       const publish = () =>
@@ -1033,6 +1061,7 @@ export class SharedFilesystem {
         child.retiresChildContextKey,
         child.cwd,
         parkSab,
+        child.image,
         child.task,
       )
       if (this.ownershipLost) wakeVfsLaneLost(identity, this.parks.viewFor(identity.laneId))
@@ -1209,6 +1238,11 @@ export class SharedFilesystem {
 
   fork(): VfsConnection {
     return this.connect(this.createIdentity())
+  }
+
+  publishImage(identity: VfsIdentity, argv: readonly string[], exePath?: string): void {
+    if (this.disposed || isVfsIdentityRevoked(identity)) return
+    void this.track(this.host.publishImage(identity.contextKey, argv, exePath)).catch(() => {})
   }
 
   revoke(identity: VfsIdentity): void {
@@ -1525,7 +1559,7 @@ export class SharedFilesystem {
     this.charges.kernelStopped(this.rootIdentity.contextKey)
     this.parks.releaseAll()
     // The stopped kernel maps nothing: each pipe it still mapped returns to its server.
-    for (const pipeId of Array.from(this.kernelPipes.keys())) this.kernelUnmapped(pipeId)
+    this.kernelEndpoints?.stop()
     unprovenKernelStops.delete(this)
     this.kernelExited()
     this.exitDeadline.settled()
@@ -1854,42 +1888,15 @@ export class SharedFilesystem {
    * synthetic-file cursors lanes posted through `server` too.
    */
   serveKernelEndpoints(server: KernelEndpointServer): Promise<void> {
-    this.endpointServer = server
-    return this.host.serveKernelEndpoints({
-      map: (pipeId, installer) => this.kernelMapped(server, pipeId, installer),
-      unmap: (pipeId) => this.kernelUnmapped(pipeId),
-      fault: (error) => server.fault(error),
-      cursor: (cursorId, installer) =>
-        this.kernelStopped ? Promise.resolve(undefined) : server.cursor(cursorId, installer),
-      cursorReleased: (cursorId) => server.cursorReleased(cursorId),
-      terminalReleased: (endpointId, installer) => server.terminalReleased(endpointId, installer),
-    })
-  }
-
-  /** A map that waited past the kernel's stop lets the pipe go: the stop already unmapped the rest. */
-  private async kernelMapped(
-    server: KernelEndpointServer,
-    pipeId: string,
-    installer: number,
-  ): Promise<PipeSharedHandle | undefined> {
-    if (this.kernelStopped) return undefined
-    const handle = await server.map(pipeId, installer)
-    if (!handle) return undefined
-    if (this.kernelStopped) {
-      server.unmap(pipeId)
-      return undefined
-    }
-    this.kernelPipes.set(pipeId, handle)
-    return handle
-  }
-
-  private kernelUnmapped(pipeId: string): void {
-    if (this.kernelPipes.delete(pipeId)) this.endpointServer?.unmap(pipeId)
+    const ledger = new KernelEndpointLedger(server)
+    if (this.kernelStopped) ledger.stop()
+    this.kernelEndpoints = ledger
+    return this.host.serveKernelEndpoints(ledger.serving())
   }
 
   /** Pipes the kernel maps now. */
   get kernelPipeCount(): number {
-    return this.kernelPipes.size
+    return this.kernelEndpoints?.size ?? 0
   }
 
   /** Trusted fs-kernel RPC surface for the Page-owned `KernelSocketRouter`. */

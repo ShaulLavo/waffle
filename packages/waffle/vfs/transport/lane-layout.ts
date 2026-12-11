@@ -311,8 +311,12 @@ export const VfsOpcode = {
    */
   MKFIFO_AT: 80,
 } as const
+
 // Frozen in place: the owner-operations check reads the opcode table as a plain object literal.
 objectFreeze(VfsOpcode)
+
+/** Set in a `READDIR_FD` reply's `res` when the directory holds entries past the reply's last. */
+export const READDIR_HAS_MORE_BIT = 1n << 32n
 
 /**
  * Authority-lane opcodes (disjoint from guest `VfsOpcode`, reserved at 0x100+ so new guest
@@ -321,9 +325,8 @@ objectFreeze(VfsOpcode)
 export const AuthorityOpcode = {
   /**
    * Authority lanes only. Clone the fds of live context `arg0` that the payload lists as int32
-   * values into new context `arg1`, staged under the lane's id. `arg2` packs the child's task
-   * binding `taskPid | (parentTaskPid << 32)`; 0 keeps the source's task and lock owner (an exec
-   * successor). The reply payload holds the child's fds in the same order.
+   * values into new context `arg1`, staged under the lane's id. `arg2` is the child's task pid;
+   * 0 keeps the source's task and lock owner (an exec successor). The reply payload holds the child's fds in the same order.
    */
   SPAWN_FDS: 0x100,
   /** Authority lanes only: exit context `arg0` and release its descriptions. */
@@ -373,12 +376,16 @@ export const StageContextFlagBit = objectFreeze({
    * kind, and one the parent does not hold is skipped (a spawn's file actions may name any fd).
    */
   HELD_FDS: 1 << 8,
+  /** The payload ends with the child's image frame (`vfs/kernel/image-record.ts`). */
+  WITH_IMAGE: 1 << 9,
 } as const)
 
 export const SpawnFdsFlagBit = objectFreeze({
   WITH_INCARNATIONS: 1 << 0,
   /** Each entry also names the child fd the clone lands at (`(fd, incarnation, target)` words). */
   WITH_TARGETS: 1 << 1,
+  /** The frame opens with the child's image frame, padded to a word, before the fd words. */
+  WITH_IMAGE: 1 << 2,
 } as const)
 
 /** Positive signed 31-bit ceiling for serial authority-lane request incarnations (`1..0x7fffffff`). */

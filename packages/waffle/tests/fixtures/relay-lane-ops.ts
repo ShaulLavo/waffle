@@ -1,7 +1,9 @@
 import { ProcessError } from "../../core/control/errors.js"
 import type { DescriptorTable } from "../../core/descriptors.js"
+import { RIGHT_FD_READ, RIGHT_FD_WRITE, RIGHT_POLL_FD_READWRITE } from "../../core/rights.js"
 import { LOOKUP_SYMLINK_FOLLOW } from "../../core/wasi/preview1-flags.js"
 import { runTtyIoctl } from "../../proc/abi/tty.js"
+import type { PipeEndpointHandle } from "../../proc/pipes.js"
 import { ttyIoctlOutputLength } from "../../proc/tty/table.js"
 import { guestModule } from "./publication-wasm.js"
 
@@ -35,8 +37,14 @@ export const RelayLaneOp = {
   FDSTAT: "fdstat",
   /** A terminal ioctl `request` with `payload` as its input: the result and any output bytes. */
   IOCTL: "ioctl",
-  /** `path_open` of `text` under `/` with `oflags`, `rights` and `fdflags`: the errno and the fd. */
+  /** Install `pipe`'s two ends in the lane's own table, which then holds both rings. */
+  PIPE: "pipe",
+  /** Open a pty for process `pid` through the lane's own owner transport (`LanePty`). */
+  OPEN_PTY: "open-pty",
+  /** `path_open` of `text` under `/` with `oflags`, `rights` and `fdflags`: its errno and fd. */
   OPEN: "open",
+  /** `path_mkfifo` of `text` under `/`, through the lane's libc profile: its errno. */
+  MKFIFO: "mkfifo",
 } as const
 export type RelayLaneOpName = (typeof RelayLaneOp)[keyof typeof RelayLaneOp]
 
@@ -60,6 +68,22 @@ export const RelayControl = {
 } as const
 export const RELAY_CONTROL_BYTES = 8
 
+/** The base rights of a relay test pipe's read and write ends. */
+export const PIPE_READ_RIGHTS = RIGHT_FD_READ | RIGHT_POLL_FD_READWRITE
+export const PIPE_WRITE_RIGHTS = RIGHT_FD_WRITE | RIGHT_POLL_FD_READWRITE
+
+/**
+ * Where lane B stops once it claimed a reply's releases, before it runs them: one Int32 each in
+ * the gate buffer the test shares with it.
+ */
+export const ReleaseGate = {
+  /** Set by the lane once it is stopped there. */
+  PARKED: 0,
+  /** Set by the test to let the lane run its releases. */
+  OPEN: 1,
+} as const
+export const RELEASE_GATE_BYTES = 8
+
 export interface RelaySlotRef {
   readonly fd: number
   readonly incarnation: number
@@ -82,6 +106,16 @@ export interface RelayLaneRequest {
   readonly request?: number
   /** An `IOCTL`'s input bytes. */
   readonly payload?: Uint8Array
+  /** A `PIPE`'s two end handles. */
+  readonly pipe?: { readonly read: PipeEndpointHandle; readonly write: PipeEndpointHandle }
+  /** An `OPEN_PTY`'s process. */
+  readonly pid?: number
+}
+
+/** What a `PIPE` installed: the descriptors of its two ends. */
+export interface PipeFds {
+  readonly read: number
+  readonly write: number
 }
 
 /** What an `IOCTL` returned: the result, and the request's output bytes when it has any. */
@@ -144,11 +178,12 @@ export function relayLanePreview1(): WebAssembly.Module {
     { name: "fd_write", parameters: ["i32", "i32", "i32", "i32"] },
     { name: "fd_close", parameters: ["i32"] },
     { name: "fd_fdstat_set_rights", parameters: ["i32", "i64", "i64"] },
+    { name: "fd_fdstat_get", parameters: ["i32", "i32"] },
+    { name: "fd_fdstat_set_flags", parameters: ["i32", "i32"] },
     { name: "poll_oneoff", parameters: ["i32", "i32", "i32", "i32"] },
     { name: "fd_seek", parameters: ["i32", "i64", "i32", "i32"] },
     { name: "fd_tell", parameters: ["i32", "i32"] },
     { name: "fd_filestat_get", parameters: ["i32", "i32"] },
-    { name: "fd_fdstat_get", parameters: ["i32", "i32"] },
     {
       name: "path_open",
       parameters: ["i32", "i32", "i32", "i32", "i32", "i64", "i64", "i32", "i32"],
@@ -167,6 +202,7 @@ const OPEN_OUT = 1784
 const OPEN_PATH = 1792
 /** The `/` preopen every relay test lane opens names under. */
 const ROOT_FD = 3
+const MKFIFO_MODE = 0o644
 /** Where an ioctl's argument is staged, past the other scratch. */
 const IOCTL_ARG = 2048
 
@@ -174,6 +210,24 @@ const IOCTL_ARG = 2048
 interface CallingLane {
   readonly memory: WebAssembly.Memory
   call(name: string, ...args: (number | bigint)[]): number
+}
+
+/** The libc-profile module a lane that makes FIFOs links: `path_mkfifo` and `path_truncate`. */
+export function fifoProfile(): WebAssembly.Module {
+  return guestModule("runtime_fs", [
+    { name: "path_mkfifo", parameters: ["i32", "i32", "i32", "i32"] },
+    { name: "path_truncate", parameters: ["i32", "i32", "i32", "i64"] },
+  ])
+}
+
+/** `mkfifo` of `path` under `/` on `lane`, which links `fifoProfile()`. */
+export function mkfifoLane(
+  lane: { readonly memory: WebAssembly.Memory; profileCall: CallingLane["call"] },
+  path: string,
+): number {
+  const encoded = new TextEncoder().encode(path)
+  new Uint8Array(lane.memory.buffer).set(encoded, OPEN_PATH)
+  return lane.profileCall("path_mkfifo", ROOT_FD, OPEN_PATH, encoded.length, MKFIFO_MODE)
 }
 
 /** `fd_seek` on `lane`. */

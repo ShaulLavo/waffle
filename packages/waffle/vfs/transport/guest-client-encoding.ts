@@ -1,4 +1,9 @@
-import { atomicsLoad, atomicsWait, Int32ArrayConstructor } from "../../proc/intrinsics/core.js"
+import {
+  atomicsLoad,
+  atomicsWait,
+  Int32ArrayConstructor,
+  objectFreeze,
+} from "../../proc/intrinsics/core.js"
 import { Errno, VfsErrnoError, type ErrnoCode } from "../errno.js"
 import { SLOT_BYTES, sharedArrayBufferByteLength } from "../kernel/slot-table.js"
 import { LockStyle } from "../locks.js"
@@ -31,6 +36,20 @@ export interface SyncWaitControl {
   /** True while a signal is pending: the kernel call is cancelled and fails with `EINTR`. */
   interruptPending?(): boolean
 }
+
+/** What ends a lane wait besides the condition it waits for. */
+export const LaneWaitEnd = objectFreeze({
+  /** As a blocking call: a fatal signal unwinds it, a job stop parks it, and a pending signal
+   * fails it with `EINTR`. */
+  INTERRUPTIBLE: 0,
+  /**
+   * A kernel-internal wait, killable only (Linux `TASK_KILLABLE`): a fatal signal unwinds it and a
+   * job stop parks it until continue. Any other signal stays pending for the guest's next
+   * interruption point.
+   */
+  KILLABLE: 1,
+} as const)
+export type LaneWaitEnd = (typeof LaneWaitEnd)[keyof typeof LaneWaitEnd]
 
 export const FLOCK_MODE_CODE: Readonly<Record<"unlock" | "shared" | "exclusive", number>> = {
   unlock: 0,
@@ -215,6 +234,16 @@ export interface GuestClientOptions {
   readonly beforeWriteFrame?: ((frameSeq: number) => void) | undefined
   /** Runs after each request publishes, before the client waits for the kernel's reply. */
   readonly onRequest?: ((opcode: number) => void) | undefined
+  /**
+   * The image's bootstrap claim word (`core/control/bootstrap-claim`), which marks the lane's
+   * release section so a stop of the image waits it out.
+   */
+  readonly bootstrapClaim?: SharedArrayBuffer | undefined
+  /**
+   * Runs once the lane claimed a reply's releases, before they run: a test seam that holds the
+   * lane inside its release section.
+   */
+  readonly onReleasesClaimed?: (() => void) | undefined
 }
 
 export interface AppendResult {

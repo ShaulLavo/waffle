@@ -1,5 +1,6 @@
 import { ProcessError } from "../../core/control/errors.js"
 import {
+  describeResource,
   descriptorKernelFd,
   descriptorSlotIncarnation,
   type Stream,
@@ -11,6 +12,7 @@ import {
 } from "../../browser/terminal-output.js"
 import { hostOutputWriter } from "../../browser/worker/stdio.js"
 import { createFilesystemDescriptorCodec } from "../../proc/filesystem-codec.js"
+import { attachPipeEndpoint } from "../../proc/pipes.js"
 import type { OwnerTtyTransport } from "../../proc/tty/endpoint.js"
 import { installRelayedTerminals } from "../../proc/tty/relayed.js"
 import { createWorkerPipeCodec } from "../../proc/worker-pipes.js"
@@ -22,18 +24,25 @@ import {
 import type { VfsConnection } from "../../vfs/runtime-bridge.js"
 import { endpointRelayClient } from "../../vfs/wasi/endpoint-relay-client.js"
 import { createKernelLane, type KernelLane } from "./kernel-lane.js"
+import { openLanePty } from "./lane-pty.js"
 import { ownerTtyTransport, type TtyLaneArea } from "./tty-lane-transport.js"
 import {
   fdstatLane,
+  fifoProfile,
   filestatLane,
   ioctlLane,
+  PIPE_READ_RIGHTS,
+  PIPE_WRITE_RIGHTS,
+  mkfifoLane,
   openLane,
   relayLanePreview1,
+  ReleaseGate,
   seekLane,
   tellLane,
   RelayControl,
   RelayIo,
   RelayLaneOp,
+  type PipeFds,
   type PollResult,
   type ProcessAttempt,
   type RelayIoResult,
@@ -52,6 +61,14 @@ interface Start {
    * through it, by the process's hold.
    */
   readonly tty?: TtyLaneArea
+  /** Lane B's image's bootstrap claim word, which marks its release section. */
+  readonly bootstrapClaim?: SharedArrayBuffer
+  /** Where lane B stops between claiming a reply's releases and running them (`ReleaseGate`). */
+  readonly releaseGate?: SharedArrayBuffer
+  /** Lane B is a process of its own, with its own `/` preopen, not a sibling of lane A. */
+  readonly own?: boolean
+  /** The lane makes FIFOs: it links the libc profile with `path_mkfifo`. */
+  readonly fifos?: boolean
 }
 
 /**
@@ -99,7 +116,8 @@ function read(target: KernelLane, fd: number, count: number) {
   const length = errno === 0 ? view.getUint32(NBYTES, true) : 0
   return {
     errno,
-    // A copy: WebKit's decoder refuses a view of Wasm memory, which it backs with a resizable buffer.
+    // A copy: WebKit's decoder refuses a view of Wasm memory, which WebKit backs with a resizable
+    // buffer.
     text: text.decode(new Uint8Array(target.memory.buffer).slice(DATA, DATA + length)),
   }
 }
@@ -196,6 +214,27 @@ function attempt(target: KernelLane, exec: boolean): ProcessAttempt {
   return { errno: 0, posted: posted.length }
 }
 
+/** Install both ends of `request`'s pipe in `target`'s own table. */
+function installPipe(target: KernelLane, request: RelayLaneRequest): PipeFds {
+  const ends = request.pipe!
+  const end = (handle: typeof ends.read) =>
+    describeResource(attachPipeEndpoint(handle, { sharedDirectoryWake: true }))
+  const [read, write] = target.wasi.descriptors.addPipe(end(ends.read), end(ends.write), {
+    readBase: PIPE_READ_RIGHTS,
+    writeBase: PIPE_WRITE_RIGHTS,
+  })
+  return { read, write }
+}
+
+/** Stop at `gate` until the test opens it, once the lane claimed a reply's releases. */
+function parkAt(gate: Int32Array): () => void {
+  return () => {
+    Atomics.store(gate, ReleaseGate.PARKED, 1)
+    Atomics.notify(gate, ReleaseGate.PARKED)
+    while (Atomics.load(gate, ReleaseGate.OPEN) === 0) Atomics.wait(gate, ReleaseGate.OPEN, 0)
+  }
+}
+
 function run(target: KernelLane, request: RelayLaneRequest): unknown {
   switch (request.op) {
     case RelayLaneOp.READ:
@@ -241,14 +280,25 @@ function run(target: KernelLane, request: RelayLaneRequest): unknown {
         request.request ?? 0,
         request.payload,
       )
+    case RelayLaneOp.PIPE:
+      return installPipe(target, request)
+    case RelayLaneOp.OPEN_PTY:
+      return openLanePty(target, tty!, request.pid!)
     case RelayLaneOp.OPEN:
       return openLane(target, request.text ?? "", request)
+    case RelayLaneOp.MKFIFO:
+      return { errno: mkfifoLane(target, request.text ?? "") }
   }
 }
 
 async function start(data: Start): Promise<void> {
-  lane = createKernelLane({ client: data.connection, dispose() {} }, relayLanePreview1(), {
-    sibling: true,
+  const client = data.bootstrapClaim
+    ? { ...data.connection, bootstrapClaim: data.bootstrapClaim }
+    : data.connection
+  lane = createKernelLane({ client, dispose() {} }, relayLanePreview1(), {
+    sibling: data.own !== true,
+    ...(data.fifos ? { profile: fifoProfile() } : {}),
+    ...(data.releaseGate ? { onReleasesClaimed: parkAt(new Int32Array(data.releaseGate)) } : {}),
   })
   // The raw relay requests some tests make go straight through a client of their own.
   relay = endpointRelayClient(lane.fs.client, lane.fs.descriptorControl)
@@ -265,7 +315,8 @@ async function start(data: Start): Promise<void> {
     tty = ownerTtyTransport(data.tty, { parkOnStop: true })
     installRelayedTerminals(lane.wasi.descriptors, tty)
   }
-  await lane.fs.installRelayedEndpoints(lane.wasi.descriptors, {
+  ;(await lane.fs.relayedSyntheticFiles())(lane.wasi.descriptors)
+  ;(await lane.fs.relayedEndpoints())(lane.wasi.descriptors, {
     wake: new Int32Array(data.wake),
     // A stopped job parks here until it continues, as a guest's stop check does.
     checkActive() {

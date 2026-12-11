@@ -3,10 +3,12 @@ import type { DescriptorControl } from "../../core/filesystem.js"
 import type { EndpointRelay, RelaySlot } from "../../core/relay/endpoint.js"
 import type { VfsGuestClient } from "../transport/guest-client.js"
 import { Errno } from "../errno.js"
+import { STATUS_FLAG_NONBLOCK } from "../kernel/slot-table.js"
 import {
   ENDPOINT_POLL_NBYTES_SHIFT,
   EndpointIoOp,
   EndpointReadiness,
+  FcntlFdCmd,
   LANE_PAYLOAD_BYTES,
   VfsOpcode,
 } from "../transport/lane-layout.js"
@@ -47,8 +49,8 @@ function gather(chunks: readonly Uint8Array[]): Uint8Array {
 
 /**
  * The kernel's endpoint relay over `client`'s lane, one `ENDPOINT_IO` per operation, naming the
- * slots `control` holds handles for. Only a lane that installs relayed endpoints
- * (`installRelayedEndpoints`) loads it.
+ * slots `control` holds handles for. Only a lane that installs relayed pipe ends
+ * (`installRelayedEndpoints`) or synthetic files (`installRelayedSyntheticEndpoints`) loads it.
  */
 export function endpointRelayClient(
   client: VfsGuestClient,
@@ -102,6 +104,18 @@ export function endpointRelayClient(
         writable: (bits & EndpointReadiness.WRITABLE) !== 0,
         hangup: (bits & EndpointReadiness.HANGUP) !== 0,
         nbytes: Number(reply.res >> ENDPOINT_POLL_NBYTES_SHIFT),
+      }
+    },
+    nonBlocking(slot) {
+      // The shared slot table publishes the description's flags; a lane without one asks.
+      const live = client.readSlot(slot.fd)
+      if (live) return live.slotIncarnation === slot.incarnation && live.nonBlock
+      try {
+        const flags = client.fcntlFdSync(slot.fd, FcntlFdCmd.F_GETFL, 0n, slot.incarnation)
+        return (Number(flags) & STATUS_FLAG_NONBLOCK) !== 0
+      } catch {
+        // The transfer names the slot too, and fails as the slot does.
+        return false
       }
     },
     claim(slot, requested) {

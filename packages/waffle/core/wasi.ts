@@ -53,6 +53,7 @@ import {
   FilesystemError,
   type FileHandle,
   type FileStat,
+  type LockWaitControl,
   type ResolvedPath,
 } from "./filesystem.js"
 import { resolvePath } from "./embedder-paths.js"
@@ -135,6 +136,7 @@ import {
   watchOpen,
   watchRead,
   watchTable,
+  wasiWaitControl,
 } from "./wasi/poll-locks.js"
 import {
   createTarget,
@@ -193,6 +195,8 @@ export class Wasi {
   readonly descriptors = new DescriptorTable()
   readonly state: WasiState
   private readonly filesystem: Readonly<FilesystemImports>
+  /** How the guest's kernel waits end; the descriptor table takes it once the guest starts. */
+  private readonly guestWait: LockWaitControl | undefined
   private importedMemory?: WebAssembly.Memory
   private boundMemory?: WebAssembly.Memory
   private hostWrite?: FdWrite
@@ -253,6 +257,7 @@ export class Wasi {
       reserved.add(fd)
     }
     this.descriptors.attachKernelControl(opts.fs.descriptorControl)
+    this.guestWait = wasiWaitControl(opts)
     // A `/dev/null` slot another lane opened is the same device here.
     this.descriptors.setDeviceMaterializer(DeviceEndpoint.NULL, () => createNullDevice())
     // The kernel never allocates the host-call number, so no descriptor can collide with it.
@@ -435,12 +440,17 @@ export class Wasi {
     this.state.rootedSnapshot = wasiRootNamespace(this.state)
     // Hosts commit entry after all fallible setup, with no user hook before the call.
     beforeStart?.()
+    // While the guest runs, a descriptor lookup's kernel wait unwinds on a fatal signal and parks
+    // for a job stop; the host's own lookups before and after wait without the guest's control.
+    this.descriptors.superviseKernelWaits(this.guestWait)
     try {
       start()
       return null
     } catch (err) {
       if (err instanceof WasiExit) return err.code
       throw err
+    } finally {
+      this.descriptors.superviseKernelWaits(undefined)
     }
   }
 
@@ -837,6 +847,12 @@ export class Wasi {
       streamRdev = DeviceNumber.CONSOLE
     } else if (resource.kind === NodeKinds.DEVICE && resource.device === SyntheticName.NULL) {
       streamRdev = DeviceNumber.NULL
+    } else if (
+      resource.kind === NodeKinds.PIPE &&
+      resource.fifo &&
+      resource.kernelHandle !== undefined
+    ) {
+      node = this.opts.fs.stat(resource.kernelHandle)
     }
     encode(this.filestatWriter(), ptr, node, streamType, streamRdev)
     return SUCCESS
@@ -1116,7 +1132,9 @@ export class Wasi {
             return SUCCESS
           }
           if (flags & ~FDFLAG_NONBLOCK) return ENOTSUP
-          if (resource.kind === NodeKinds.SOCKET && resource.kernelHandle !== undefined) {
+          // A kernel socket's and a FIFO end's flags are their kernel description's.
+          const kernelStatus = resource.kind === NodeKinds.SOCKET || resource.fifo === true
+          if (kernelStatus && resource.kernelHandle !== undefined) {
             const err = this.opts.fs.setFileFlags?.(resource.kernelHandle, flags)
             if (err) return err
             if (resource.fdflags !== undefined) resource.fdflags = flags

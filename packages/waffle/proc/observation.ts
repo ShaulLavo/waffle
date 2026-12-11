@@ -5,7 +5,12 @@ import {
   type DirectoryHandle,
 } from "./directory.js"
 import { packedControl } from "./control.js"
-import { ObservationState, ObservationWord, RowPhase } from "./directory/admission.js"
+import {
+  OUTCOME_TAG_MASK,
+  ObservationState,
+  ObservationWord,
+  RowPhase,
+} from "./directory/admission.js"
 import {
   decodeOutcome,
   OutcomeCell,
@@ -197,7 +202,7 @@ function readDirectorySource(
     return invalid()
   if (phase !== RowPhase.LIVE && phase !== RowPhase.RETIRING && phase !== RowPhase.COLLECTED)
     return invalid()
-  const tag = encoded & 3n
+  const tag = encoded & OUTCOME_TAG_MASK
   if (tag === 0n) {
     if ((encoded & ~OUTCOME_LIVE_FLAGS_MASK) !== BigIntConstructor(pid) << 3n) return invalid()
     return { kind: "pending" }

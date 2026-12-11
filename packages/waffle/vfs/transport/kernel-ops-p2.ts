@@ -25,6 +25,7 @@ import {
   VfsOpcode,
   type LaneView,
 } from "./lane-layout.js"
+import { POLL_EVENTS_OFFSET, POLL_RECORD_BYTES } from "./codec.js"
 import { decodeCursorId, decodePipeRings } from "./pipe-ring-wire.js"
 import type { PipeRing } from "../../core/filesystem.js"
 import { SlotKind } from "../../core/slot-kind.js"
@@ -465,16 +466,20 @@ async function handlePoll(
   const proc = host.processTable.requireProcess(context)
   const count = Number(req.arg0)
   const timeoutMs = Number(req.arg1)
-  if (!Number.isInteger(count) || count < 0 || count * 8 > req.payload.byteLength) {
+  if (!Number.isInteger(count) || count < 0 || count * POLL_RECORD_BYTES > req.payload.byteLength) {
     throw new VfsErrnoError(Errno.EINVAL, "Invalid poll descriptor array")
   }
-  const srcView = new DataView(req.payload.buffer, req.payload.byteOffset, count * 8)
+  const srcView = new DataView(
+    req.payload.buffer,
+    req.payload.byteOffset,
+    count * POLL_RECORD_BYTES,
+  )
   const retained: CanonicalOfd[] = []
   const targets: PollTarget[] = []
   try {
     for (let i = 0; i < count; i++) {
-      const fd = srcView.getInt32(i * 8, true)
-      const events = srcView.getInt32(i * 8 + 4, true)
+      const fd = srcView.getInt32(i * POLL_RECORD_BYTES, true)
+      const events = srcView.getInt32(i * POLL_RECORD_BYTES + POLL_EVENTS_OFFSET, true)
       if (fd < 0) continue
       const entry = proc.fds.get(fd)
       if (!entry || entry.ofd.isClosed || (entry.rights & FD_RIGHT_POLL) === 0n) {
@@ -501,12 +506,13 @@ async function handlePoll(
       signal,
     })
     const dst = host.getPayloadView()
-    const outView = new DataView(dst.buffer, dst.byteOffset, results.length * 8)
+    const replyBytes = results.length * POLL_RECORD_BYTES
+    const outView = new DataView(dst.buffer, dst.byteOffset, replyBytes)
     for (let i = 0; i < results.length; i++) {
-      outView.setInt32(i * 8, results[i]!.fd, true)
-      outView.setInt32(i * 8 + 4, results[i]!.revents, true)
+      outView.setInt32(i * POLL_RECORD_BYTES, results[i]!.fd, true)
+      outView.setInt32(i * POLL_RECORD_BYTES + POLL_EVENTS_OFFSET, results[i]!.revents, true)
     }
-    host.finishOk(BigInt(results.length), results.length * 8)
+    host.finishOk(BigInt(results.length), replyBytes)
   } finally {
     for (const ofd of retained) {
       await ofd.unpinIo()

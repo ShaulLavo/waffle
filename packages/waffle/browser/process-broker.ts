@@ -281,6 +281,8 @@ export class BrowserProcessBroker {
       signalNotice: (directoryId, pids, fatalPids, signal) =>
         this.signals.handleOwnerNotice(directoryId, pids, fatalPids, signal),
       transportFor: (pid) => this.transport.get(pid),
+      execSuccessorFor: (pid) => this.transport.execSuccessor(pid),
+      kernelMapsDirectory: (transport) => this.images.kernelMapsDirectory(transport),
       revokeFatal: (pid, directoryId) => this.signals.revokeAndWake(pid, directoryId),
       socketLanes: () => this.images.socketLanes,
       report: (error) => this.report(error),
@@ -439,6 +441,8 @@ export class BrowserProcessBroker {
         kernelEndpointServer(
           this.served,
           this.images.kernelPipes,
+          this.pipes,
+          (context) => this.images.rootPidForContextKey(context),
           (endpointId, installer) => this.owners.host.releaseTtyHold(installer, endpointId),
           (error) => this.report(error),
         ),
@@ -534,6 +538,8 @@ export class BrowserProcessBroker {
           commitReplacement: (pid, generation, resolved) =>
             this.images.commitReplacement(pid, generation, resolved),
           commitExec: (pid, generation) => this.owners.commitExec(pid, generation),
+          imageResolved: (pid, generation, argv, exePath) =>
+            this.publishImage(pid, generation, argv, exePath),
           deliverSignal: (pid, signal) => this.signals.deliverManaged(pid, signal),
           deliverJobSignal: (jobId, signal) => this.signals.deliverManagedJob(jobId, signal),
           replacementFailed: (pid, error) => this.diagnostics.replacementFailed(pid, error),
@@ -616,6 +622,8 @@ export class BrowserProcessBroker {
       this.rootDirectories.forgetTransport(pid)
       this.terminalOutputs.retire(pid)
       this.served.cursors.rootRetired(pid)
+      // Before the registry lookup ends: the holder row keeps the registry it was enrolled in.
+      this.images.kernelPipes.rootRetired(pid)
       this.rootDirectories.forgetRegistry(pid)
       this.releaseAcquiredProcess(pid)
       try {
@@ -1061,6 +1069,18 @@ export class BrowserProcessBroker {
       this.rootDirectories.registryFor(rootPid)?.collectProcess(pid)
       this.owners.notifyProcessExit(rootPid, pid, transport, this.images.has(pid))
     }
+  }
+  /** `/proc` shows a launching image's resolved argv and executable from its own context. */
+  private publishImage(
+    pid: number,
+    generation: number,
+    argv: readonly string[],
+    exePath: string | undefined,
+  ): void {
+    const transport = this.transport.get(pid)
+    if (transport?.generation !== generation) return
+    const identity = (transport.data as { filesystem?: FilesystemIdentity } | undefined)?.filesystem
+    if (identity) this.options.filesystem.publishImage?.(identity, argv, exePath)
   }
   private quiesceProcess(pid: number): void | Promise<void> {
     if (this.images.has(pid) && !this.rootDirectories.hasRoot(pid))

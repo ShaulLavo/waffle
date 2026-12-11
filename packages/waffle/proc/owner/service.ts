@@ -5,7 +5,7 @@ import {
   type WorkerLifetimeReply,
 } from "../../core/worker-exit-lock.js"
 import type { CallerContext } from "../../vfs/types.js"
-import { controlLoad } from "../control.js"
+import { controlLoad, controlStore } from "../control.js"
 import { directoryState, isCollectedProcess, wakeDirectory } from "../directory.js"
 import { ProcessIdentityAllocator } from "../identity.js"
 import { readOutcome } from "../outcome.js"
@@ -157,6 +157,10 @@ export type OwnerControlMessage =
       readonly type: typeof OwnerControlType.ROOT
       readonly key: number
       readonly directory: SharedArrayBuffer
+      /** The root's own row and the filesystem context its image runs in. */
+      readonly slot: number
+      readonly pid: number
+      readonly contextKey: number
       readonly identity: SharedArrayBuffer
       readonly pipeRegistry: PipePublicationRegistryHandle
       readonly vfsAllocator: SharedArrayBuffer
@@ -173,6 +177,8 @@ export type OwnerControlMessage =
       readonly slot: number
       readonly pid: number
       readonly generation: number
+      /** The successor's filesystem context key, bound to the row as the exec commits. */
+      readonly contextKey: number
     }
   | {
       readonly type: typeof OwnerControlType.SIGNAL_PID
@@ -444,6 +450,21 @@ export interface OwnerPage {
  * A launch that cannot be posted to the page is a fault: the owner reports it and serves
  * nothing more, and the page terminates it.
  */
+/** The root's row names the filesystem context its image runs in, as a spawn's row does. */
+function bindRootContext(
+  directory: SharedArrayBuffer,
+  slot: number,
+  pid: number,
+  contextKey: number,
+): void {
+  try {
+    controlStore(directoryState({ directory, slot, pid }).context, 0, contextKey)
+  } catch (error) {
+    // A root that is already gone has nothing to show.
+    if (!isCollectedProcess(error)) throw error
+  }
+}
+
 export class ProcessOwnerService {
   private readonly roots = new Map<number, OwnerRoot>()
   private readonly images = new Map<number, OwnerImage>()
@@ -607,6 +628,7 @@ export class ProcessOwnerService {
           ...(message.fenceForkContexts ? { fenceForkContexts: true } : {}),
         }
         this.roots.set(message.key, root)
+        bindRootContext(message.directory, message.slot, message.pid, message.contextKey)
         return
       }
       case OwnerControlType.RELEASE_ROOT:
@@ -1043,7 +1065,13 @@ export class ProcessOwnerService {
     }
     let reply: Extract<OwnerPageMessage, { type: typeof OwnerPageType.EXEC_COMMITTED }>
     try {
-      const outcome = serveExecCommit(root, message.slot, message.pid, message.generation)
+      const outcome = serveExecCommit(
+        root,
+        message.slot,
+        message.pid,
+        message.generation,
+        message.contextKey,
+      )
       if (outcome.fatal !== 0) this.reconcileRootLifecycles(root)
       reply = {
         type: OwnerPageType.EXEC_COMMITTED,

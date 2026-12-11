@@ -178,7 +178,11 @@ function writeWatch(
   return SUCCESS
 }
 
-function lockWaitControl(opts: WasiOptions): LockWaitControl | undefined {
+/**
+ * How a blocking kernel wait of this image ends: its fatal, job-stop and signal hooks. A lane's
+ * call that can park in the kernel takes it: a lock or a FIFO open.
+ */
+export function wasiWaitControl(opts: WasiOptions): LockWaitControl | undefined {
   if (
     !opts.checkActive &&
     !opts.checkFatal &&
@@ -248,7 +252,7 @@ export function fdFlock(state: WasiState, fd: number, operation: number): number
     if (err === SUCCESS && base !== LOCK_UN) markResourceOfdLocked(resource, owner)
     return err
   }
-  const control = lockWaitControl(state.opts)
+  const control = wasiWaitControl(state.opts)
   return runInterruptibleImport(
     state.opts.signalDispatcher,
     () => {
@@ -405,7 +409,7 @@ export function fdLock(
       granted(() => locks.setRangeLock(resource.handle, ofdId, pid, range, false, undefined)),
     )
   }
-  const control = lockWaitControl(state.opts)
+  const control = wasiWaitControl(state.opts)
   return runInterruptibleImport(
     state.opts.signalDispatcher,
     () => {
@@ -421,7 +425,7 @@ export function fdLock(
   )
 }
 
-function isInterruptPending(opts: WasiOptions): boolean {
+export function isInterruptPending(opts: WasiOptions): boolean {
   if (opts.interruptPending) return opts.interruptPending()
   return opts.interrupt !== undefined && controlLoad(opts.interrupt, 0) !== 0
 }

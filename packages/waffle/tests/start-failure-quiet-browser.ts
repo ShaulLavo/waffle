@@ -16,6 +16,7 @@ import { createWorkerPipeCodec } from "../proc/worker-pipes.js"
 import { fixtureSpawnRequest } from "./fixtures/spawn-request.js"
 import type { QuietFailureRequest } from "./fixtures/start-failure-quiet-worker.js"
 import { announcePipe, attachOwner, portedFilesystem } from "./owner-page-helpers.js"
+import { noRootRecord } from "./fixtures/unused-process-filesystem.js"
 import { publishHostSpawn } from "../proc/owner/host-spawn.js"
 import { startChild } from "./support/spawn.js"
 
@@ -297,6 +298,7 @@ export async function hostRootStartFailure(): Promise<void> {
       connect() {
         throw new Error("unused")
       },
+      initProcessCwd: noRootRecord,
       revoke() {},
       reap() {},
       async quiesce() {},

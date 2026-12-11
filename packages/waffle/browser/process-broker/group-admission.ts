@@ -1,6 +1,7 @@
 import {
   commitDirectoryAdmission,
   directoryAdmissionVersion,
+  directoryWake,
   isCollectedProcess,
   isDirectoryAdmissionExhausted,
 } from "../../proc/directory.js"
@@ -27,7 +28,7 @@ export class GroupAdmission {
       this.cancelGroupAdmissionWatch(directory)
       return true
     }
-    const wake = new Int32Array(directory, 4, 1)
+    const wake = directoryWake(directory)
     const seen = Atomics.load(wake, 0)
     try {
       const version = directoryAdmissionVersion(directory)

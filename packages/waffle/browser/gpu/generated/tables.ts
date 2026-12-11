@@ -6669,7 +6669,7 @@ export const gpuStreamSources = {
   "browser/gpu/upstream/webgpu.h":
     "0314dc40d4641dfe9638ae82071926c0a4136a4bf525c54098b58be345e9b4ed",
   "browser/gpu/stream.json": "39ac0a803dfd25a09ce33506f9b80336f81e9ea83b5418a054bb15b946950795",
-  "tooling/gpu-stream.ts": "a56546f585a66a539c9f2bc584a5b06460ad85d1e5b6832e4169316fcfe6bf01",
+  "tooling/gpu-stream.ts": "f2949198eed61ab80b023369d1d50c5340834a0b44bed14e7ae0a2825ab4534f",
   "tooling/gpu-stream-model.ts": "f9d62ad532bb49901b8014bdaadb813fe0c15890857e6eb1a281ac4b81ffab23",
   "tooling/gpu-stream-layout.ts":
     "415e992ee5b1f0e234b69ef7880fa540fc7fbb3008aab9e2a293ef63eeaaebb2",

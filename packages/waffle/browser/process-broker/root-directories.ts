@@ -40,8 +40,10 @@ import type { CommandScopes } from "./command-scopes.js"
 import type {
   BrowserProcessBrokerOptions,
   ProcessController,
+  ProgramRequest,
   RuntimeRootOptions,
 } from "./contracts.js"
+import { requestedImage, type ImageRecord } from "../../vfs/kernel/image-record.js"
 import { rootOutput, type TerminalOutputs } from "./terminal-outputs.js"
 
 type ReservedRoot = RootProcessOptions &
@@ -313,8 +315,12 @@ export class RootDirectories {
     return pid
   }
 
-  validateAdopt(transport: WorkerProcessTransport): {
+  validateAdopt(
+    transport: WorkerProcessTransport,
+    program: RuntimeRootOptions["program"],
+  ): {
     readonly cwd: string
+    readonly image: ImageRecord | undefined
     readonly identity: FilesystemIdentity
     readonly state: ReturnType<typeof workerProcessState>
     readonly data: {
@@ -326,6 +332,7 @@ export class RootDirectories {
     if (this.host.suspended()) throw new Error("Process broker is disposed")
     this.options.assertProgramsCoherent?.()
     const cwd = checkedProcessCwd(transport.cwd)
+    const image = checkedProgramImage(program)
     const state = workerProcessState(transport)
     if (this.host.controllerFor(state.pid))
       throw new Error(`Process ${state.pid} already has a controller`)
@@ -354,7 +361,7 @@ export class RootDirectories {
       throw new TypeError("Root bootstrap requires a ledger-charged registry")
     if (data.ttyTable && !this.options.reservations.ownsBuffer("control", data.ttyTable.buffer))
       throw new TypeError("Root bootstrap requires a ledger-charged TTY table")
-    return { cwd, identity, state, data }
+    return { cwd, image, identity, state, data }
   }
 
   async adoptRuntime(
@@ -366,7 +373,7 @@ export class RootDirectories {
     },
     activation: Promise<ProcessSupervisor> | undefined,
   ): Promise<void> {
-    const validated = this.validateAdopt(transport)
+    const validated = this.validateAdopt(transport, options.program)
     await owners.reserveArea(validated.state.pid, () => this.adopt(transport, options, validated))
     owners.registerRoot(transport)
     if (activation) {
@@ -381,7 +388,7 @@ export class RootDirectories {
     options: RuntimeRootOptions,
     validated: ReturnType<RootDirectories["validateAdopt"]>,
   ): Promise<void> {
-    const { cwd, identity, state, data } = validated
+    const { cwd, image, identity, state, data } = validated
     const guestControls = this.owners.commands.rootFor(state.pid) !== transport
     const ticket = this.options.reservations.admit({
       pid: state.pid,
@@ -419,9 +426,8 @@ export class RootDirectories {
           kind: "fixed-buffer",
           length: bytes(TTY_TABLE_BYTES),
         })
-      if (cwd !== "/" && this.options.filesystem.initProcessCwd) {
-        cwdTx = await this.options.filesystem.initProcessCwd(identity, cwd)
-      }
+      // The root's filesystem record exists before it can spawn: a spawn stages its child from it.
+      cwdTx = await this.options.filesystem.initProcessCwd(identity, cwd, image)
       if (this.host.suspended()) throw new Error("Process broker is disposed")
       const bootstrap = {
         ...data,
@@ -530,5 +536,33 @@ export class RootDirectories {
 function rootControlWord(value?: ControlCells | SharedArrayBuffer): ControlCells {
   if (value instanceof TaggedCells) return value
   if (isInt32Array(value)) return value
-  return new Int32Array(value ?? allocateSharedControl(4))
+  return new Int32Array(value ?? allocateSharedControl(Int32Array.BYTES_PER_ELEMENT))
+}
+
+/**
+ * The image of the program an embedder names for its root, checked and copied before anything is
+ * admitted: an executable string and an array of argument strings, none holding a NUL, which a C
+ * argv or a process name cannot hold. The kernel cuts it as it cuts a spawn's.
+ */
+function checkedProgramImage(value: unknown): ImageRecord | undefined {
+  if (value === undefined) return undefined
+  if (!value || typeof value !== "object") throw invalidProgram()
+  const { executable, argv } = value as Partial<Record<keyof ProgramRequest, unknown>>
+  if (!isArgument(executable) || !Array.isArray(argv)) throw invalidProgram()
+  const copied: string[] = []
+  // Index by index: a cloned array can shadow `map` or `every`.
+  for (let index = 0; index < argv.length; index++) {
+    const argument: unknown = argv[index]
+    if (!isArgument(argument)) throw invalidProgram()
+    copied.push(argument)
+  }
+  return requestedImage(executable, copied)
+}
+
+function isArgument(value: unknown): value is string {
+  return typeof value === "string" && !value.includes("\0")
+}
+
+function invalidProgram(): ProcessError {
+  return new ProcessError(ProcessErrno.INVAL, "invalid root program")
 }

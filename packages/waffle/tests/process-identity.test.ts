@@ -543,9 +543,9 @@ test("thread publication rejects retiring and stale image generations", async ()
 
 test("identity exhaustion burns execution gaps and never wraps", async () => {
   const f = fixture(2)
-  f.identities.observePid(0x7ffffffe)
+  f.identities.observePid(0x7ffffffd)
   const { pid, payload } = await f.commit(f.parent, request({ processKind: "thread" }))
-  expect(pid).toBe(0x7fffffff)
+  expect(pid).toBe(0x7ffffffe)
   expect(workerProcessState(payload.transport).processIdentity.pid).toBe(f.root.pid)
   await refused(publishHostSpawn(f.parent, f.root.pid, request()), ProcessErrno.AGAIN)
 })

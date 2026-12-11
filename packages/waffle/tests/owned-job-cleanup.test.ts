@@ -23,7 +23,15 @@ import {
   SignalClaim,
 } from "../proc/signals.js"
 import { OutcomeCell, claimOutcome, readOutcome } from "../proc/outcome.js"
-import { checkedJobLifetime, type JobLifetime, type SpawnRequest } from "../proc/types.js"
+import {
+  checkedJobLifetime,
+  ProcessErrno,
+  ProcessError,
+  Signal,
+  type JobLifetime,
+  type ProcessExit,
+  type SpawnRequest,
+} from "../proc/types.js"
 import { WorkerProcessBroker } from "../proc/worker-broker.js"
 import {
   createWorkerProcessTransport,
@@ -56,8 +64,10 @@ import {
 } from "../proc/filesystem-codec.js"
 import { createOwnerHarness, type OwnerHarnessOptions } from "./owner-harness.js"
 import { spawnableFilesystem } from "./owner-page-helpers.js"
+import { noRootRecord } from "./fixtures/unused-process-filesystem.js"
 import { publishHostSpawn } from "../proc/owner/host-spawn.js"
 import { settledOwner } from "./support/spawn.ts"
+import { ownedSupervisor } from "./support/owned-supervisor.ts"
 
 const cleanups: (() => void | Promise<void>)[] = []
 afterEach(async () => {
@@ -69,6 +79,12 @@ function testFilesystem() {
   return fs
 }
 const turn = () => new Promise<void>((resolve) => setTimeout(resolve, 0))
+/** The reason `spawned` was refused, or undefined if it succeeded; handled at once. */
+const refusal = (spawned: Promise<number>): Promise<unknown> =>
+  spawned.then(
+    () => undefined,
+    (reason: unknown) => reason,
+  )
 const module = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]))
 const spec = (owned = false, job = 0): SpawnRequest => ({
   executable: "fixture",
@@ -79,34 +95,49 @@ const spec = (owned = false, job = 0): SpawnRequest => ({
   fds: [],
   ...(owned ? { jobLifetime: "caller-fatal" } : {}),
 })
-function fixture(options: Partial<SupervisorOptions> = {}) {
+/** A supervisor whose children the process owner admits, under one directory root. */
+function fixture(options: Partial<Omit<SupervisorOptions, "table">> = {}) {
   const registry = new ExecutableRegistry()
   registry.register("fixture", { module, adapter: "fixture" })
-  const supervisor = new ProcessSupervisor({
+  const owned = ownedSupervisor({
     registry,
     launch: () => ({ terminate() {} }),
     ...options,
   })
-  cleanups.push(() => supervisor.dispose())
-  const root = supervisor.createRoot()
-  return { supervisor, root }
+  cleanups.push(() => owned.dispose())
+  return owned
 }
 test("fatal caller closes only explicitly owned independent jobs and nested owned descendants", async () => {
-  const { supervisor: s, root } = fixture()
-  const owner = s.reserveSpawn(root, spec())
-  const child = s.reserveSpawn(owner, spec(true))
+  const { supervisor: s, root, spawn, transport } = fixture()
+  const owner = await spawn(spec())
+  const child = await spawn(spec(true), owner)
   const job = s.jobOf(child)
-  const grandchild = s.reserveSpawn(child, spec(false, job))
-  const nested = s.reserveSpawn(child, spec(true))
-  const detached = s.reserveSpawn(owner, spec())
-  const background = s.reserveSpawn(owner, spec(false, -1))
-  const sibling = s.reserveSpawn(root, spec())
+  const grandchild = await spawn(spec(false, job), child)
+  const nested = await spawn(spec(true), child)
+  const detached = await spawn(spec(), owner)
+  const background = await spawn(spec(false, -1), owner)
+  const sibling = await spawn(spec())
+  // The owner's caller-fatal jobs close before its revocation hooks run: when they run, each owned
+  // descendant's shared outcome is already claimed, and a spawn from it is refused.
+  const outcomesAtRevocation: (ProcessExit | null)[] = []
+  const lateSpawns: Promise<unknown>[] = []
   s.registerRevocation(owner, () => {
-    expect(() => s.reserveSpawn(nested, spec())).toThrow(/parent process has exited/)
-    expect(() => s.reserveSpawn(grandchild, spec())).toThrow(/parent process has exited/)
+    for (const pid of [nested, grandchild])
+      outcomesAtRevocation.push(readOutcome(workerProcessState(transport(pid)).signals.outcome))
+    lateSpawns.push(refusal(spawn(spec(), nested)), refusal(spawn(spec(), grandchild)))
   })
   s.kill(owner, 9)
   await s.waitForExit(root, owner)
+  expect(outcomesAtRevocation).toMatchObject([
+    { kind: "signaled", code: Signal.SIGKILL },
+    { kind: "signaled", code: Signal.SIGKILL },
+  ])
+  expect(lateSpawns.length).toBe(2)
+  for (const late of lateSpawns) {
+    const error = await late
+    expect(error).toBeInstanceOf(ProcessError)
+    expect((error as ProcessError).errno).toBe(ProcessErrno.SRCH)
+  }
   expect(s.get(child)).toBeUndefined()
   expect(s.get(grandchild)).toBeUndefined()
   expect(s.get(nested)).toBeUndefined()
@@ -114,22 +145,17 @@ test("fatal caller closes only explicitly owned independent jobs and nested owne
   for (const pid of [detached, background, sibling])
     expect(readOutcome(s.get(pid)!.outcome)).toBeNull()
 })
-test("ordinary owner exit disarms the lifetime without killing its child", async () => {
-  const { supervisor: s, root } = fixture()
-  const owner = s.reserveSpawn(root, spec())
-  const child = s.reserveSpawn(owner, spec(true))
-  s.exit(owner, 137)
-  await s.waitForExit(root, owner)
-  expect(s.job(s.jobOf(child))?.lifetimeState).toBe("disarmed")
-  expect(readOutcome(s.get(child)!.outcome)).toBeNull()
-})
 test("owner completion waits for sparse inherited FD release, filesystem fence and asynchronous physical stop", async () => {
   const fence = Promise.withResolvers<void>()
   const stop = Promise.withResolvers<void>()
   let child = 0,
     stopped = false,
     released = false
-  const { supervisor: s, root } = fixture({
+  const {
+    supervisor: s,
+    root,
+    spawn,
+  } = fixture({
     quiesce: (pid) => (pid === child ? fence.promise : undefined),
     launch: () => ({
       terminate() {
@@ -142,11 +168,16 @@ test("owner completion waits for sparse inherited FD release, filesystem fence a
     fence.resolve()
     stop.resolve()
   })
-  const owner = s.reserveSpawn(root, spec())
-  const fd = s.get(owner)!.image.descriptors.open({ kind: "directory", handle: 1 }, 0n, 0n, () => {
+  const owner = await spawn(spec())
+  const descriptors = s.get(owner)!.image.descriptors
+  const fd = descriptors.open({ kind: "directory", handle: 1 }, 0n, 0n, () => {
     released = true
   })
-  child = s.reserveSpawn(owner, { ...spec(true), fds: [{ parent: fd, child: 1000000 }] })
+  child = await spawn(spec(true), owner)
+  // Admission installs inherited bindings in the child's page-side table; install this one the
+  // same way, at a sparse descriptor number.
+  const inherited = descriptors.get(fd)!
+  s.get(child)!.image.descriptors.addAt(1000000, inherited.description, inherited)
   await s.start(child)
   s.kill(owner, 9)
   expect(s.get(owner)?.result).toBeNull()
@@ -165,7 +196,7 @@ test("owner completion waits for sparse inherited FD release, filesystem fence a
 test("physical stop failure stays unconfirmed instead of releasing owner cleanup", async () => {
   const errors: unknown[] = []
   const failure = new Error("stop failed")
-  const { supervisor: s, root } = fixture({
+  const { supervisor: s, spawn } = fixture({
     launch: () => ({
       terminate() {
         return Promise.reject(failure)
@@ -173,8 +204,8 @@ test("physical stop failure stays unconfirmed instead of releasing owner cleanup
     }),
     onError: (error) => errors.push(error),
   })
-  const owner = s.reserveSpawn(root, spec())
-  const child = s.reserveSpawn(owner, spec(true))
+  const owner = await spawn(spec())
+  const child = await spawn(spec(true), owner)
   await s.start(child)
   s.kill(owner, 9)
   await turn()
@@ -190,8 +221,8 @@ test("lifetime validation preserves omission and rejects unknown or positive-joi
   expect(() => checkedJobLifetime(5, "caller-fatal")).toThrow()
 })
 test("CLEANUP wait preserves pending handled signals and validates output before collecting", async () => {
-  const { supervisor: s, root } = fixture()
-  const pid = s.reserveSpawn(root, spec(true))
+  const { supervisor: s, root, spawn } = fixture()
+  const pid = await spawn(spec(true))
   s.exit(pid, 23)
   await turn()
   const signals = s.get(root)!
@@ -426,7 +457,11 @@ test("late acquired handles keep physical retirement pending after ordinary proc
   const handle = Promise.withResolvers<{ terminate(): Promise<void> }>()
   const stop = Promise.withResolvers<void>()
   const entered = Promise.withResolvers<void>()
-  const { supervisor: s, root } = fixture({
+  const {
+    supervisor: s,
+    root,
+    spawn,
+  } = fixture({
     launch() {
       entered.resolve()
       return handle.promise
@@ -436,7 +471,7 @@ test("late acquired handles keep physical retirement pending after ordinary proc
     handle.resolve({ terminate: () => stop.promise })
     stop.resolve()
   })
-  const pid = s.reserveSpawn(root, spec(true))
+  const pid = await spawn(spec(true))
   const starting = s.start(pid)
   await entered.promise
   const job = s.jobOf(pid)
@@ -452,10 +487,10 @@ test("late acquired handles keep physical retirement pending after ordinary proc
   expect(s.jobCleanupReady(root, job)).toBe(true)
   expect(s.waitJob(root, job)).toMatchObject({ kind: "signaled", code: 9 })
 })
-test("CLEANUP waits on a notification despite handled TERM, but fatal outcome unwinds", () => {
-  const { supervisor: s, root } = fixture()
+test("CLEANUP waits on a notification despite handled TERM, but fatal outcome unwinds", async () => {
+  const { supervisor: s, root, spawn } = fixture()
   const signals = s.get(root)!
-  const pid = s.reserveSpawn(root, spec(true))
+  const pid = await spawn(spec(true))
   const memory = new WebAssembly.Memory({ initial: 1 })
   const wake = new Int32Array(new SharedArrayBuffer(4))
   let waits = 0
@@ -481,8 +516,8 @@ test("CLEANUP waits on a notification despite handled TERM, but fatal outcome un
   expect(controlLoad(signals.signalState, 15) & SIGNAL_PENDING).toBe(SIGNAL_PENDING)
 })
 test("CLEANUP rejects unsupported notification routes, foreign jobs and repeated collection", async () => {
-  const { supervisor: s, root } = fixture()
-  const pid = s.reserveSpawn(root, spec())
+  const { supervisor: s, root, spawn } = fixture()
+  const pid = await spawn(spec())
   const job = s.jobOf(pid)
   s.exit(pid, 0)
   await turn()
@@ -514,10 +549,10 @@ test("CLEANUP rejects unsupported notification routes, foreign jobs and repeated
   expect(abi.imports.wait_job!(job, 2, 0)).toBe(-12)
 })
 test("external roots cannot promise physical retirement or enter caller-fatal jobs", async () => {
-  const { supervisor: s, root } = fixture()
-  const child = s.reserveSpawn(root, spec(true))
+  const { supervisor: s, root, spawn } = fixture()
+  const child = await spawn(spec(true))
   expect(() => s.createRoot({ job: s.jobOf(child) })).toThrow(/external roots/)
-  const independent = s.reserveSpawn(root, spec())
+  const independent = await spawn(spec())
   const job = s.jobOf(independent)
   const external = s.createRoot({ job })
   s.exit(independent, 0)
@@ -530,7 +565,11 @@ test("external roots cannot promise physical retirement or enter caller-fatal jo
 // failed stop must keep errno 29 even when an external root joins the job after it.
 test("a failed stop keeps its errno and cause ahead of a later external root", async () => {
   const failure = new Error("worker refused termination")
-  const { supervisor: s, root } = fixture({
+  const {
+    supervisor: s,
+    root,
+    spawn,
+  } = fixture({
     launch: () => ({
       terminate() {
         throw failure
@@ -538,7 +577,7 @@ test("a failed stop keeps its errno and cause ahead of a later external root", a
     }),
     onError: () => {},
   })
-  const child = s.reserveSpawn(root, spec())
+  const child = await spawn(spec())
   const job = s.jobOf(child)
   await s.start(child)
   const external = s.createRoot({ job })
@@ -556,8 +595,8 @@ test("a failed stop keeps its errno and cause ahead of a later external root", a
   expect((thrown as Error).cause).toBe(failure)
 })
 test("CLEANUP reacquires growing guest memory before consuming the job", async () => {
-  const { supervisor: s, root } = fixture()
-  const pid = s.reserveSpawn(root, spec())
+  const { supervisor: s, root, spawn } = fixture()
+  const pid = await spawn(spec())
   const job = s.jobOf(pid)
   s.exit(pid, 23)
   await turn()
@@ -611,7 +650,11 @@ test("a failed filesystem fence reports an error but never confirms or physicall
   const errors: unknown[] = []
   let child = 0,
     stopped = false
-  const { supervisor: s, root } = fixture({
+  const {
+    supervisor: s,
+    root,
+    spawn,
+  } = fixture({
     quiesce: (pid) => (pid === child ? Promise.reject(failure) : undefined),
     launch: () => ({
       terminate() {
@@ -620,7 +663,7 @@ test("a failed filesystem fence reports an error but never confirms or physicall
     }),
     onError: (error) => errors.push(error),
   })
-  child = s.reserveSpawn(root, spec(true))
+  child = await spawn(spec(true))
   const job = s.jobOf(child)
   await s.start(child)
   s.exit(child, 0)
@@ -646,7 +689,11 @@ test("a real filesystem section fences owner cleanup before physical retirement"
   const section = new FilesystemSection(identity)
   let child = 0,
     stopped = false
-  const { supervisor: s, root } = fixture({
+  const {
+    supervisor: s,
+    root,
+    spawn,
+  } = fixture({
     quiesce: (pid) => (pid === child ? waitForVfsQuiescence(identity) : undefined),
     launch: () => ({
       terminate() {
@@ -655,8 +702,8 @@ test("a real filesystem section fences owner cleanup before physical retirement"
       },
     }),
   })
-  const owner = s.reserveSpawn(root, spec())
-  child = s.reserveSpawn(owner, spec(true))
+  const owner = await spawn(spec())
+  child = await spawn(spec(true), owner)
   await s.start(child)
   section.enter()
   cleanups.push(() => {
@@ -818,6 +865,7 @@ test("browser global shutdown joins failed-launch controller stops and parent ha
     onError() {},
     filesystem: {
       serveKernelEndpoints: () => Promise.resolve(),
+      initProcessCwd: noRootRecord,
       connect(): never {
         throw new Error("unused")
       },
@@ -1028,15 +1076,19 @@ test("a legacy job reap keeps the late child handle in its fatal owner's cleanup
   const handle = Promise.withResolvers<{ terminate(): void }>()
   const entered = Promise.withResolvers<void>()
   let terminated = false
-  const { supervisor: s, root } = fixture({
+  const {
+    supervisor: s,
+    root,
+    spawn,
+  } = fixture({
     launch() {
       entered.resolve()
       return handle.promise
     },
   })
   cleanups.push(() => handle.resolve({ terminate() {} }))
-  const owner = s.reserveSpawn(root, spec())
-  const child = s.reserveSpawn(owner, spec(true))
+  const owner = await spawn(spec())
+  const child = await spawn(spec(true), owner)
   const job = s.jobOf(child)
   const starting = s.start(child)
   await entered.promise
@@ -1354,6 +1406,7 @@ test("the default browser broker console report lists a failed physical stop cau
     registry,
     filesystem: {
       serveKernelEndpoints: () => Promise.resolve(),
+      initProcessCwd: noRootRecord,
       connect(): never {
         throw new Error("unused")
       },

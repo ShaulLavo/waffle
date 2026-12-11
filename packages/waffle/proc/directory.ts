@@ -21,6 +21,8 @@ import {
   PROCESS_SID,
   STAMP_WITNESS,
   PROCESS_SIGCHLD_INFO,
+  NO_CONTEXT,
+  PROCESS_CONTEXT,
   ProcessRow,
   JobRow,
   RowPhase,
@@ -35,6 +37,9 @@ import {
   directoryCapacity,
   directoryRow as row,
   wakeDirectory,
+  directoryWake,
+  directoryDomain,
+  directoryDomainId,
   isDirectoryAdmissionExhausted,
   stampDirectoryAdmission,
   releaseUnarmedDirectoryActive,
@@ -48,6 +53,8 @@ import {
   idleDirectoryAdmission,
   commitDirectoryAdmission,
   type DirectoryStampUnit,
+  ProcessKindWord,
+  OUTCOME_TAG_MASK,
 } from "./directory/admission.js"
 import {
   type DirectoryHandle,
@@ -96,6 +103,9 @@ export {
   DIRECTORY_MAX_INTENT,
   directoryCapacity,
   wakeDirectory,
+  directoryWake,
+  directoryDomain,
+  directoryDomainId,
   isDirectoryAdmissionExhausted,
   stampDirectoryAdmission,
   releaseUnarmedDirectoryActive,
@@ -416,6 +426,8 @@ function joinDirectoryJob(
   })
 }
 export interface DirectorySpawnOptions {
+  /** The filesystem context the new image runs in; published with the row. */
+  readonly contextKey?: number
   readonly armWitness?: boolean
   readonly onArmed?: (rollback: { readonly stamp: DirectoryStampUnit; releaseRow(): void }) => void
   readonly checkParent?: (parent: ReturnType<typeof directoryState>) => void
@@ -444,6 +456,8 @@ export type ReservedRowPublishMode =
     }
 
 export interface PublishReservedRowOptions {
+  /** The filesystem context the new image runs in; published with the row. */
+  readonly contextKey?: number
   readonly armWitness?: boolean
   readonly checkParent?: (parent: ReturnType<typeof directoryState>) => void
   readonly beforePublish?: () => void
@@ -565,10 +579,19 @@ function populateProcessRow(
   atomicsStore(raw, ProcessRow.JOB_SLOT, packedControl(pid, jobSlot))
   atomicsStore(raw, PROCESS_ID, packedControl(pid, processIdentity.pid))
   atomicsStore(raw, PROCESS_PARENT, packedControl(pid, processIdentity.parentPid))
-  atomicsStore(raw, PROCESS_KIND, packedControl(pid, kind === "thread" ? 1 : 0))
+  atomicsStore(
+    raw,
+    PROCESS_KIND,
+    packedControl(pid, kind === "thread" ? ProcessKindWord.THREAD : ProcessKindWord.LEADER),
+  )
   atomicsStore(raw, IMAGE_ADMISSION, packedControl(pid, 1))
   atomicsStore(raw, PROCESS_PGID, packedControl(pid, membership.pgid))
   atomicsStore(raw, PROCESS_SID, packedControl(pid, membership.sid))
+}
+
+/** Bind the row's image to its filesystem context, or to none, before the row turns live. */
+function storeRowContext(raw: BigInt64Array, pid: number, contextKey: number | undefined): void {
+  atomicsStore(raw, PROCESS_CONTEXT, packedControl(pid, contextKey ?? NO_CONTEXT))
 }
 
 function clearRowWords(raw: BigInt64Array, pid: number, preserveWitness: boolean): void {
@@ -686,6 +709,7 @@ function reserveDirectoryProcessIntent(
     )
     // Last fallible step. Nothing after the count increment can throw, so it needs no undo.
     if (existing) joinDirectoryJob(handle.directory, existing, liveParent)
+    storeRowContext(raw, pid, options?.contextKey)
     options?.beforePublish?.()
     // A new job stays private until its leader owns an initialized process row.
     // No fallible allocation remains once other workers can join the published job.
@@ -783,6 +807,7 @@ export function publishReservedDirectoryRow(
       )
     }
     joinDirectoryJob(parent.directory, existing, parentState)
+    storeRowContext(raw, pid, options?.contextKey)
     options?.beforePublish?.()
     atomicsStore(raw, 0, phaseToken(pid, RowPhase.LIVE))
     if (mode.kind === RowPublishKind.EXEC)
@@ -924,7 +949,9 @@ function readTaggedProcessOutcome(
     const encoded = atomicsLoad(ownerRaw, ProcessRow.OUTCOME)
     const after = atomicsLoad(ownerRaw, 0)
     if (after !== live && after !== retiring) continue
-    if ((encoded & 3n) !== 0n) return { found: true, outcome: decodeOutcome(encoded) }
+    if ((encoded & OUTCOME_TAG_MASK) !== 0n) {
+      return { found: true, outcome: decodeOutcome(encoded) }
+    }
     if ((encoded & ~OUTCOME_LIVE_FLAGS_MASK) !== BigInt(pid) << 3n) continue
     return { found: true, outcome: null }
   }

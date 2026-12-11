@@ -63,11 +63,18 @@ const paths = artifactSteps.find((step) => step.id === "paths")
 const select = artifactSteps.find((step) => step.id === "select")
 const filters = record(YAML.parse(String(record(paths?.with).filters)))
 
-function selected(name: string, path: string): boolean {
-  const patterns = filters[name]
-  if (!Array.isArray(patterns) || !patterns.every((pattern) => typeof pattern === "string"))
+/** A filter's patterns; paths-filter flattens the lists a filter includes by YAML alias. */
+function filterPatterns(name: string): string[] {
+  const patterns: unknown = filters[name]
+  if (!Array.isArray(patterns)) throw new Error(`expected ${name} path patterns`)
+  const flat: unknown[] = patterns.flat()
+  if (!flat.every((pattern) => typeof pattern === "string"))
     throw new Error(`expected ${name} path patterns`)
-  return patterns.some((pattern: string) => new Glob(pattern).match(path))
+  return flat as string[]
+}
+
+function selected(name: string, path: string): boolean {
+  return filterPatterns(name).some((pattern) => new Glob(pattern).match(path))
 }
 
 function artifactStep(steps: readonly Record<string, unknown>[], path: string) {
@@ -158,6 +165,7 @@ test("CI runs core, programs, browser shards, relay-server and wafflify in paral
     SED: "false",
     FINDUTILS: "false",
     SEARCH: "false",
+    FAMILY_ACCEPTANCE: "false",
     XARGS_OR_ECHO: "false",
     DIFFUTILS: "false",
     GH: "false",
@@ -279,6 +287,8 @@ test("CI runs core, programs, browser shards, relay-server and wafflify in paral
     runGate({ ...allSkippedJobs, PROGRAMS: "success", ANY_PROGRAM: "true" }, allFalseFlags),
   ).toBe(1)
   expect(runGate({ ...allSkippedJobs, GH: "true" }, allFalseFlags)).toBe(1)
+  // The base family integration selects every base family.
+  expect(runGate({ SED: "false", NEED_WASI_SDK: "true" })).toBe(1)
   // Conditional jobs must succeed when selected, skip when unselected, and reject invalid flags.
   for (const [resultField, flagField] of [
     ["PROGRAMS", "ANY_PROGRAM"],
@@ -464,6 +474,7 @@ function runCentralSelect(env: Record<string, string>): Record<string, string> {
         P_SED: "false",
         P_FINDUTILS: "false",
         P_SEARCH: "false",
+        P_FAMILY_ACCEPTANCE: "false",
         P_DIFFUTILS: "false",
         P_GH: "false",
         P_JQ: "false",
@@ -678,6 +689,7 @@ test("selection step resolves path filters, workflow dispatch and filter-failure
       "sed",
       "findutils",
       "search",
+      "family_acceptance",
       "xargs_or_echo",
       "diffutils",
       "gh",
@@ -909,7 +921,7 @@ const consumerFilters = [
   "sed",
   "findutils",
   "search",
-  "base",
+  "family_acceptance",
   "programs",
   "diffutils",
   "gh",
@@ -1916,6 +1928,286 @@ test("leaf filters stay isolated from unrelated packages", () => {
     "browser/worker/process-bindings.ts",
   ])
     expect(selected("checksums", `packages/waffle/${path}`), path).toBe(true)
+})
+
+/** Package scripts that start BrowserRunnerLifecycle runners, keyed by package directory. */
+const lifecycleSuites: Readonly<Record<string, readonly string[]>> = {
+  ".": ["test:browser", "programs:browser"],
+  "packages/waffle": ["test:browser"],
+}
+/**
+ * Directly launched runners that take their scratch from a variable of their own. Every other
+ * runner needs STORAGE_SCRATCH_ROOT. An import closure cannot decide this: shared helpers such as
+ * tests/isolated-page-runner.ts import the lifecycle and pass it their own root, so nearly every
+ * runner's closure reaches it.
+ */
+const ownScratchRoots: Readonly<Record<string, string>> = {
+  "packages/waffle/tests/c-threads-runtime-browser-runner.ts": "PROCESS_SCRATCH_ROOT",
+  "packages/waffle/tests/dns-browser-runner.ts": "WASI_LIBC_SCRATCH_ROOT",
+  "packages/waffle/tests/fork-libc-browser-runner.ts": "WASI_LIBC_SCRATCH_ROOT",
+  "packages/waffle/tests/libc-fixture-browser-runner.ts": "WASI_LIBC_SCRATCH_ROOT",
+  "packages/waffle/tests/signal-libc-browser-runner.ts": "WASI_LIBC_SCRATCH_ROOT",
+  "packages/waffle/tests/udp-egress-browser-runner.ts": "WASI_LIBC_SCRATCH_ROOT",
+  "packages/waffle/tests/udp-relay-browser-runner.ts": "WASI_LIBC_SCRATCH_ROOT",
+}
+const RUNNER_ENTRY = /(?:-browser-runner|\/family-browser)\.ts$/
+
+/** One `bun` invocation in a step: the directory it runs in and the script or file it starts. */
+interface BunLaunch {
+  readonly cwd: string
+  readonly script?: string
+  readonly file?: string
+}
+
+/** A directory relative to the repository root, without a trailing separator. */
+function directoryUnder(base: string, path: string): string {
+  return join(base, path).replace(/(?<=.)\/+$/, "")
+}
+
+/**
+ * The first operand after any `--cwd` and `run` is the file or package script `bun` starts.
+ * Bun's own subcommands (`install`, `test`, `x`) read as scripts no suite is named after.
+ */
+function bunLaunch(args: readonly string[], workingDirectory: string): BunLaunch {
+  let cwd = workingDirectory
+  let run = false
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index]!
+    if (arg === "--cwd") cwd = directoryUnder(workingDirectory, args[++index] ?? "")
+    else if (arg.startsWith("--cwd="))
+      cwd = directoryUnder(workingDirectory, arg.slice("--cwd=".length))
+    else if (arg === "run" && !run) run = true
+    else if (!arg.startsWith("-") && arg.endsWith(".ts")) return { cwd, file: arg }
+    else if (!arg.startsWith("-")) return { cwd, script: arg }
+  }
+  return { cwd }
+}
+
+/**
+ * Every `bun` invocation in a step's script, one per command, with its working directory.
+ * Backslash line continuations are joined first. A command held in a shell variable, or
+ * started by a script the step calls, is not followed.
+ */
+function bunLaunches(step: Readonly<Record<string, unknown>>): BunLaunch[] {
+  const workingDirectory = directoryUnder(".", String(step["working-directory"] ?? ""))
+  const run = String(step.run ?? "").replaceAll(/\\\n/g, " ")
+  return Array.from(run.matchAll(/\bbun((?:[ \t]+[^\s|;&]+)+)/g), (match) =>
+    bunLaunch(match[1]!.trim().split(/[ \t]+/), workingDirectory),
+  )
+}
+
+/** The variable a launch's browser scratch comes from, or undefined when it starts no runner. */
+function scratchVariable(launch: BunLaunch): string | undefined {
+  if (launch.file !== undefined) {
+    const path = join(launch.cwd, launch.file)
+    if (!RUNNER_ENTRY.test(`/${path}`)) return undefined
+    return ownScratchRoots[path] ?? "STORAGE_SCRATCH_ROOT"
+  }
+  const suites = lifecycleSuites[launch.cwd] ?? []
+  return launch.script !== undefined && suites.includes(launch.script)
+    ? "STORAGE_SCRATCH_ROOT"
+    : undefined
+}
+
+/** The scratch variables a step's browser runners read. */
+function scratchVariables(step: Readonly<Record<string, unknown>>): string[] {
+  return bunLaunches(step).flatMap((launch) => scratchVariable(launch) ?? [])
+}
+
+test("browser suite steps keep their scratch under the runner's temp directory", () => {
+  // String-based: the suites spawn their runners by path, so no import graph names them.
+  for (const [directory, scripts] of Object.entries(lifecycleSuites)) {
+    const manifest = JSON.parse(readFileSync(join(repoRoot, directory, "package.json"), "utf8"))
+    for (const script of scripts)
+      expect(record(record(manifest).scripts)[script], `${directory} ${script}`).toBeDefined()
+  }
+  for (const path of Object.keys(ownScratchRoots))
+    expect(existsSync(join(repoRoot, path)), path).toBe(true)
+  const steps = Object.values(jobs).flatMap((job) => {
+    const jobSteps = record(job).steps
+    return Array.isArray(jobSteps) ? jobSteps.map(record) : []
+  })
+  const storage = steps.filter((step) => scratchVariables(step).includes("STORAGE_SCRATCH_ROOT"))
+  expect(storage.length).toBeGreaterThanOrEqual(3)
+  for (const step of steps)
+    for (const variable of scratchVariables(step))
+      expect(record(step.env)[variable], `${String(step.name)} ${variable}`).toBe(
+        "${{ runner.temp }}",
+      )
+  const reads = (run: string, workingDirectory?: string) =>
+    scratchVariables({ run, "working-directory": workingDirectory })
+  for (const run of [
+    "bun run test:browser 2>&1 | tee protocol.log",
+    "bun run --cwd packages/waffle test:browser",
+    "bun run --cwd=packages/waffle test:browser",
+    "bun --cwd packages/waffle run test:browser",
+    "bun run programs:browser",
+    "bun tools/family-browser.ts",
+    "bun packages/waffle/tests/notification-fairness-browser-runner.ts chromium",
+    "bun packages/waffle/tests/gpu-async-browser-runner.ts chromium",
+  ])
+    expect(reads(run), run).toEqual(["STORAGE_SCRATCH_ROOT"])
+  expect(reads("bun run test:browser", "packages/waffle")).toEqual(["STORAGE_SCRATCH_ROOT"])
+  expect(reads("bun tests/tty-browser-runner.ts", "packages/waffle")).toEqual([
+    "STORAGE_SCRATCH_ROOT",
+  ])
+  expect(reads("bun packages/waffle/tests/c-threads-runtime-browser-runner.ts")).toEqual([
+    "PROCESS_SCRATCH_ROOT",
+  ])
+  expect(reads("bun packages/waffle/tests/dns-browser-runner.ts chromium")).toEqual([
+    "WASI_LIBC_SCRATCH_ROOT",
+  ])
+  // Trailing separators, line continuations and Bun's script shorthand.
+  expect(reads("bun run --cwd packages/waffle/ test:browser")).toEqual(["STORAGE_SCRATCH_ROOT"])
+  expect(reads("bun run test:browser", "packages/waffle/")).toEqual(["STORAGE_SCRATCH_ROOT"])
+  expect(reads("bun run \\\n  test:browser")).toEqual(["STORAGE_SCRATCH_ROOT"])
+  expect(reads("bun test:browser")).toEqual(["STORAGE_SCRATCH_ROOT"])
+  // Python's browser gates run their own Playwright pages.
+  expect(reads("bun run --cwd packages/python test:browser -- chromium")).toEqual([])
+  expect(reads("bun run test:browser -- chromium", "packages/python")).toEqual([])
+  expect(reads("bun install --frozen-lockfile && bun test tests/vfs.test.ts")).toEqual([])
+})
+
+test("family acceptance runs in Chromium after the packed run, with the browser jobs' Chromium", () => {
+  // The family acceptance check below locks its gate and its files' selection.
+  const resolved = "steps.family-playwright-cache.outcome == 'success'"
+  const packIndex = programsSteps.findIndex((step) => step.name === "Pack and qualify coreutils")
+  const keyIndex = programsSteps.findIndex((step) => step.id === "family-playwright-cache")
+  const restoreIndex = programsSteps.findIndex(
+    (step) =>
+      step.uses === "actions/cache/restore@v4" &&
+      record(step.with).path === "~/.cache/ms-playwright",
+  )
+  const installIndex = programsSteps.findIndex(
+    (step) => step.uses === "./.github/actions/playwright-browsers",
+  )
+  const runIndex = programsSteps.findIndex((step) => step.run === "bun run programs:browser")
+
+  // The restored browser cache lands after every package test in the job, the packed run included.
+  const packedIndex = programsSteps.findIndex(
+    (step) => step.name === "Run the family acceptance against the packed tarballs",
+  )
+  expect(keyIndex).toBeGreaterThan(packIndex)
+  expect(keyIndex).toBeGreaterThan(packedIndex)
+  expect(packIndex).toBeGreaterThan(0)
+  expect(programsSteps[keyIndex]?.if).toBe("needs.artifacts.outputs.family_acceptance == 'true'")
+  expect(restoreIndex).toBeGreaterThan(keyIndex)
+  // The browser jobs' cache key, so the Chromium download is shared.
+  // Every copy of the cache-key script matches, so each restore finds the browser jobs' cache.
+  const keyScripts = [
+    browserParallelSteps.find((step) => step.id === "playwright-cache"),
+    browserWebkitSteps.find((step) => step.id === "playwright-cache"),
+    coreSteps.find((step) => step.id === "site-playwright-cache"),
+  ]
+  for (const step of keyScripts) expect(programsSteps[keyIndex]?.run).toBe(step?.run)
+  expect(record(programsSteps[restoreIndex]?.with).key).toBe(
+    "${{ steps.family-playwright-cache.outputs.key }}",
+  )
+  expect(installIndex).toBeGreaterThan(restoreIndex)
+  expect(record(programsSteps[installIndex]?.with).browsers).toBe("chromium")
+  expect(runIndex).toBeGreaterThan(installIndex)
+  for (const index of [restoreIndex, installIndex, runIndex])
+    expect(programsSteps[index]?.if, String(programsSteps[index]?.name)).toBe(resolved)
+  // One job runs it; the browser jobs do not build the program families.
+  for (const steps of [coreSteps, browserParallelSteps, browserWebkitSteps])
+    expect(steps.some((step) => String(step.run ?? "").includes("programs:browser"))).toBe(false)
+})
+
+const baseFamilies = ["coreutils", "findutils", "search", "sed"] as const
+/**
+ * Entry points of the CI steps gated on family_acceptance. The filter must select each one's
+ * static import closure and every workspace package it reaches. The packed and Chromium drivers
+ * bundle their app entries. The packed driver's browser mode loads the release tooling with
+ * `import()`, and CI does not run that mode.
+ */
+const familyAcceptanceEntries = [
+  "tools/family-integration.test.ts",
+  "tools/family-packed.ts",
+  "tools/family-packed-app.ts",
+  "tools/search-packed-programs.ts",
+  "tools/family-browser.ts",
+  "tools/family-browser-app.ts",
+]
+
+test("the family acceptance steps run whenever any base family or their own input changes", () => {
+  // The integration's filter covers every base family's inputs, so a change to one family alone
+  // still runs it.
+  const integration = filterPatterns("family_acceptance")
+  for (const family of baseFamilies)
+    for (const pattern of filterPatterns(family))
+      expect(integration, `${family}: ${pattern}`).toContain(pattern)
+  for (const path of [
+    "packages/coreutils/crates/utilities/Cargo.toml",
+    "packages/sed/src/main.rs",
+    "packages/grep/src/index.ts",
+    "packages/findutils/provenance/bash/tests/helpers/find-cases.ts",
+    "packages/base/src/index.ts",
+    "tools/test-assert.ts",
+    // The Chromium step installs its browser with this action.
+    ".github/actions/playwright-browsers/action.yml",
+  ])
+    expect(selected("family_acceptance", path), path).toBe(true)
+  expect(selected("family_acceptance", "packages/jq/src/index.ts")).toBe(false)
+
+  // It selects every file the steps import, and every workspace package those files reach.
+  const closure = importClosure(familyAcceptanceEntries, { dynamic: false })
+  expect(closure).toContain("tools/test-assert.ts")
+  expect(closure).not.toContain("scripts/program-release.ts")
+  expect(closure).toContain("tools/family-browser-runner.ts")
+  expect(closure).toContain("packages/coreutils/fixtures/cut-tr.json")
+  for (const path of closure) expect(selected("family_acceptance", path), path).toBe(true)
+  const packages = workspacePackageClosure(closure)
+  expect(packages).toContain("packages/base")
+  for (const directory of packages) expect(integration, directory).toContain(`${directory}/**`)
+
+  // Selecting it selects all four families, so each is built or restored for the step.
+  const integrationRun = runCentralSelect({ P_FAMILY_ACCEPTANCE: "true" })
+  expect(integrationRun.family_acceptance).toBe("true")
+  for (const family of baseFamilies) expect(integrationRun[family], family).toBe("true")
+  const coreutilsOnly = runCentralSelect({ P_COREUTILS: "true" })
+  expect(coreutilsOnly.family_acceptance).toBe("false")
+  expect(coreutilsOnly.sed).toBe("false")
+
+  // The integration and packed steps run on family_acceptance alone, after coreutils (the last
+  // family the job produces) and before any snapshot is saved, so a failure saves none. The
+  // Chromium steps' gate is locked above.
+  const gate = "needs.artifacts.outputs.family_acceptance == 'true'"
+  const coreutils = programsSteps.findIndex((item) => item.name === "Pack and qualify coreutils")
+  const firstSave = programsSteps.findIndex((item) =>
+    String(item.name ?? "").startsWith("Save validated"),
+  )
+  expect(coreutils).toBeGreaterThan(-1)
+  const steps = {
+    "Run base family integration": ["bun test tools/family-integration.test.ts"],
+    "Run the family acceptance against the packed tarballs": [
+      "bun run programs:pack",
+      "bun run programs:packed",
+    ],
+  }
+  for (const [name, commands] of Object.entries(steps)) {
+    const index = programsSteps.findIndex((step) => step.name === name)
+    const step = programsSteps[index]
+    expect(step?.if, name).toBe(gate)
+    for (const command of commands) expect(String(step?.run), name).toContain(command)
+    expect(index, name).toBeGreaterThan(coreutils)
+    expect(index, name).toBeLessThan(firstSave)
+  }
+})
+
+test("every path filter is read by the CI selection", () => {
+  // A filter is read when an env var carries its output and the script uses that var.
+  const script = String(select?.run)
+  const read = new Set(
+    Object.entries(record(select?.env))
+      .filter(([name]) => new RegExp(`\\$${name}\\b`).test(script))
+      .flatMap(([, value]) =>
+        Array.from(
+          String(value).matchAll(/steps\.paths\.outputs\.([a-z0-9_]+)/g),
+          (match) => match[1]!,
+        ),
+      ),
+  )
+  expect(Object.keys(filters).filter((name) => !read.has(name))).toEqual([])
 })
 
 test("grep, ripgrep, sed and findutils run real WASI and packed cwd checks in PR CI", () => {
@@ -3017,9 +3309,10 @@ const repositoryRoot = fileURLToPath(new URL("../../../", import.meta.url))
  * resolves each one and, as Node does, resolves its imports from the target's directory. An
  * import that resolves to nothing fails instead of being skipped. As loadStockLocks's resolve hook
  * (tools/program-wasi-locks.ts) does, a relative `.js` missing under Waffle's runtime source
- * resolves to its `.ts` sibling.
+ * resolves to its `.ts` sibling. With `dynamic: false` it follows only static imports, for a
+ * driver whose `import()` loads code only on a path CI does not run.
  */
-function importClosure(entries: readonly string[]): string[] {
+function importClosure(entries: readonly string[], { dynamic = true } = {}): string[] {
   const transpiler = new Bun.Transpiler({ loader: "ts" })
   const seen = new Set<string>()
   const pending = entries.map((entry) => join(repositoryRoot, entry))
@@ -3027,9 +3320,12 @@ function importClosure(entries: readonly string[]): string[] {
     const real = realpathSync(file)
     if (seen.has(real)) continue
     seen.add(real)
+    // Data files such as JSON fixtures are inputs, not modules with imports of their own.
+    if (!/\.[cm]?[jt]s$/.test(real)) continue
     const imports = transpiler
       .scanImports(readFileSync(real, "utf8"))
       .filter((entry) => entry.path.startsWith("."))
+      .filter((entry) => dynamic || entry.kind !== "dynamic-import")
     for (const { path } of imports) {
       const target = resolveImport(real, path)
       if (target === undefined)
@@ -3041,6 +3337,50 @@ function importClosure(entries: readonly string[]): string[] {
 }
 
 const runtimeSource = join(repositoryRoot, "packages/waffle/")
+
+/** Directories of the workspace packages under packages/, by package name. */
+function workspacePackages(): Map<string, string> {
+  const packages = new Map<string, string>()
+  for (const entry of readdirSync(join(repositoryRoot, "packages"))) {
+    const manifest = join(repositoryRoot, "packages", entry, "package.json")
+    if (!existsSync(manifest)) continue
+    const name: unknown = JSON.parse(readFileSync(manifest, "utf8")).name
+    if (typeof name === "string") packages.set(name, `packages/${entry}`)
+  }
+  return packages
+}
+
+/**
+ * Directories of the workspace packages `files` import by name, and of those packages' own
+ * runtime dependencies, transitively.
+ */
+function workspacePackageClosure(files: readonly string[]): string[] {
+  const packages = workspacePackages()
+  const transpiler = new Bun.Transpiler({ loader: "ts" })
+  const directoryOf = (specifier: string) =>
+    packages.get(
+      specifier
+        .split("/")
+        .slice(0, specifier.startsWith("@") ? 2 : 1)
+        .join("/"),
+    )
+  const pending = files
+    .filter((file) => file.endsWith(".ts"))
+    .flatMap((file) => transpiler.scanImports(readFileSync(join(repositoryRoot, file), "utf8")))
+    .map((entry) => directoryOf(entry.path))
+  const seen = new Set<string>()
+  while (pending.length > 0) {
+    const directory = pending.pop()
+    if (directory === undefined || seen.has(directory)) continue
+    seen.add(directory)
+    const manifest = JSON.parse(
+      readFileSync(join(repositoryRoot, directory, "package.json"), "utf8"),
+    )
+    for (const name of Object.keys({ ...manifest.dependencies, ...manifest.peerDependencies }))
+      pending.push(packages.get(name))
+  }
+  return Array.from(seen).toSorted()
+}
 
 function resolveImport(importer: string, path: string): string | undefined {
   const target = resolve(dirname(importer), path)
