@@ -481,7 +481,7 @@ export class ProcessImages {
   groupAcquisition(pid: number, key: string): boolean | undefined {
     const child = this.children.get(pid)
     if (!child || observationKey(child.transport) !== key || !this.currentChild(child)) return
-    return !!child.launch.pending?.acquiring
+    return Boolean(child.launch.pending?.acquiring)
   }
 
   groupIntent(pid: number): GroupIntent | undefined {
@@ -1369,7 +1369,7 @@ export class ProcessImages {
   canExec(transport: WorkerProcessTransport): boolean {
     const child = this.children.get(transport.pid)
     return (
-      !!child?.workerImage?.acquired &&
+      child?.workerImage?.acquired === true &&
       this.options.table.get(transport.pid)?.processKind === "process" &&
       this.currentChild(child) &&
       !child.threads &&
@@ -1603,7 +1603,7 @@ export class ProcessImages {
     await settleStop(
       () =>
         child.workerImage?.terminate(
-          !!child.replacing,
+          Boolean(child.replacing),
           child.group,
           () => this.host.signalStop(child.context.pid),
           this.attachmentDrain(child),

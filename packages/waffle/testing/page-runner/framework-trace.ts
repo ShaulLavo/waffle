@@ -73,7 +73,7 @@ export class FrameworkTraceOwner {
     private readonly onFailure: (reason: TraceFailure) => void = () => {},
   ) {}
   get pending(): boolean {
-    return !this.destructionAllowed && !!this.pair
+    return !this.destructionAllowed && Boolean(this.pair)
   }
   admit(orchestrator: FrameworkDocument, tester: FrameworkDocument): string {
     if (this.pair || !orchestrator.admitted || !tester.admitted || !orchestrator.doc || !tester.doc)
@@ -142,7 +142,7 @@ export class FrameworkTraceOwner {
     }
     // Bootstrap and later ordinary retirement stay bounded without admitting fixture callbacks.
     const evidenceLive = this.live && !this.failure && !this.sealed
-    const fixtureDecision = !!this.pair && evidenceLive
+    const fixtureDecision = Boolean(this.pair) && evidenceLive
     const group = evidenceLive ? this.liveConsumers : this.collectorConsumers
     this.decisions++
     return (work) => {
@@ -234,7 +234,7 @@ export class FrameworkTraceOwner {
   private identity(url: URL, role: Role): boolean {
     const source = this.pair?.[role]
     return (
-      !!source &&
+      source !== undefined &&
       source.doc !== null &&
       url.searchParams.get("doc") === source.doc &&
       url.searchParams.get("token") === source.token &&

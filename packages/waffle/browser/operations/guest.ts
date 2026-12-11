@@ -33,7 +33,7 @@ function qualifyingPipe(
     if (dataViewGetUint32(subscription, 0, true) !== 0) return false
     const descriptor = descriptors.get(dataViewGetUint32(subscription, 4, true))
     return (
-      !!descriptor &&
+      descriptor !== undefined &&
       (descriptor.rightsBase & PIPE_READ_RIGHTS) === PIPE_READ_RIGHTS &&
       isInstance(descriptor.resource, PipeEndpoint) &&
       descriptor.resource.mode === PipeDirection.READ

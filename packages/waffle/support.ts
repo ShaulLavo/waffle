@@ -43,7 +43,8 @@ async function probeWorker(): Promise<Pick<RuntimeSupport, "worker" | "sharedArr
     const alive = await reply.promise
     return {
       worker: alive,
-      sharedArrayBuffer: alive && !!cells && Atomics.load(cells, PROBE_CELL) === PROBE_ANSWER,
+      sharedArrayBuffer:
+        alive && cells !== undefined && Atomics.load(cells, PROBE_CELL) === PROBE_ANSWER,
     }
   } catch {
     return noWorker
