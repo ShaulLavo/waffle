@@ -1,10 +1,10 @@
-import { tmpdir } from "node:os"
 import { expect, setDefaultTimeout, test } from "bun:test"
 import { mkdtemp, rm } from "node:fs/promises"
 import { join } from "node:path"
 import { nativeEntry, nativeMain } from "../../testing/page-runner/native.js"
 import { storageAdapter } from "../../testing/page-runner/storage-host.js"
 import { SUBPROCESS_TEST_MS, testCap } from "../subprocess-caps.ts"
+import { RUNNER_TMPDIR_LAYOUT, scratchTemplate } from "../../testing/browser-tmpdir.js"
 
 setDefaultTimeout(SUBPROCESS_TEST_MS)
 
@@ -13,7 +13,7 @@ test("native CLI rejects relative result paths before allocating anything", asyn
   expect(await nativeMain(storageAdapter, ["chromium"])).toBe(3)
 })
 test("native precondition and result write failures have distinct exits without native operations", async () => {
-  const root = await mkdtemp(join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "pr-native-cli-"))
+  const root = await mkdtemp(scratchTemplate("pr-native-cli-", { layout: RUNNER_TMPDIR_LAYOUT }))
   const noSimulator = { platform: process.platform, udid: undefined }
   const run = (resultPath: string) =>
     nativeEntry(storageAdapter, ["--result", resultPath], {}, noSimulator)
@@ -61,7 +61,7 @@ for (const { runner, suite } of entrypoints) {
   test(
     `${runner} CLI branches before desktop allocation and reports ${suite}`,
     async () => {
-      const root = await mkdtemp(join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "pr-cli-"))
+      const root = await mkdtemp(scratchTemplate("pr-cli-", { layout: RUNNER_TMPDIR_LAYOUT }))
       try {
         const resultPath = join(root, "result.json")
         expect(await invoke(runner, resultPath, root)).toBe(3)

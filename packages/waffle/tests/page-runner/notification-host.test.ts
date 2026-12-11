@@ -1,7 +1,6 @@
 import { expect, test } from "bun:test"
 import { mkdtemp, rm } from "node:fs/promises"
 import { join } from "node:path"
-import { tmpdir } from "node:os"
 import { checkNotificationResult, notificationSources } from "../notification-command.js"
 import { mixedNotificationCases } from "../notification-mixed-cases.js"
 import { commandControlModes } from "./command-controls.js"
@@ -9,6 +8,7 @@ import { commandAdapter } from "./command-suites.js"
 import { FakeDriver } from "./fake-driver.js"
 import { nativeMain } from "../../testing/page-runner/native.js"
 import { runPageSuite } from "../../testing/page-runner/suite-host.js"
+import { RUNNER_TMPDIR_LAYOUT, scratchTemplate } from "../../testing/browser-tmpdir.js"
 
 function originalResult() {
   const terminationOrder = [
@@ -82,7 +82,7 @@ test("host accepts the actual isolated idle and source notification Worker resul
 const adapter = commandAdapter("notification")
 const id = "notification: notificationCommand"
 async function control(actual: unknown) {
-  const root = await mkdtemp(join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "n-host-"))
+  const root = await mkdtemp(scratchTemplate("n-host-", { layout: RUNNER_TMPDIR_LAYOUT }))
   const driver = new FakeDriver("pass", { list: { ids: [id] }, result: actual })
   try {
     const result = await runPageSuite(adapter, () => driver, {
@@ -202,7 +202,7 @@ for (const mutate of [
 }
 test("native notification entry rejects this non-Darwin host without resources", async () => {
   if (process.platform === "darwin") return
-  const root = await mkdtemp(join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "n-native-"))
+  const root = await mkdtemp(scratchTemplate("n-native-", { layout: RUNNER_TMPDIR_LAYOUT }))
   try {
     const path = join(root, "result.json")
     expect(await nativeMain(adapter, ["--result", path])).toBe(3)

@@ -100,8 +100,14 @@ const text = new TextDecoder()
 
 let lane: KernelLane | undefined
 let relay: EndpointRelay | undefined
-/** The control cells whose `ANSWERED` count this lane bumps after each operation it answers. */
-let answered: Int32Array | undefined
+/** The control cells whose `SERVED` count this lane bumps; an opener lane has none. */
+let served: Int32Array | undefined
+
+/** The lane's current operation was answered, or found nothing to move and waits. */
+function bumpServed(control: Int32Array): void {
+  Atomics.add(control, RelayControl.SERVED, 1)
+  Atomics.notify(control, RelayControl.SERVED)
+}
 /** Lane B's owner terminal transport, when the process holds terminals. */
 let tty: OwnerTtyTransport | undefined
 
@@ -295,7 +301,7 @@ function run(target: KernelLane, request: RelayLaneRequest): unknown {
 
 async function start(data: Start): Promise<void> {
   const control = new Int32Array(data.control)
-  answered = control
+  served = control
   const interrupted = () => Atomics.load(control, RelayControl.INTERRUPT) !== 0
   const client = data.bootstrapClaim
     ? { ...data.connection, bootstrapClaim: data.bootstrapClaim }
@@ -329,7 +335,12 @@ async function start(data: Start): Promise<void> {
         Atomics.wait(control, RelayControl.STOP, 1)
       }
     },
-    interrupted,
+    // Its only caller is `RelayedPipe.block` (core/relay/pipe.ts), which asks after a transfer
+    // found nothing to move, just before the lane waits.
+    interrupted: () => {
+      bumpServed(control)
+      return interrupted()
+    },
   })
 }
 
@@ -349,23 +360,27 @@ function startOpener(data: StartOpener): void {
 // the test's thread, creates, and runs each operation the test posts. Started as the opener, it is
 // lane A instead, for a browser page, whose own thread cannot make a lane's blocking calls.
 self.onmessage = async ({ data }: MessageEvent<Start | StartOpener | RelayLaneRequest>) => {
+  const reply = await answer(data)
+  // Served before the reply is posted, so a test blocked on `SERVED` never misses the answer.
+  if (data.type === "op" && served) bumpServed(served)
+  postMessage(reply)
+}
+
+async function answer(
+  data: Start | StartOpener | RelayLaneRequest,
+): Promise<{ readonly result: unknown } | { readonly error: string }> {
   try {
     if (data.type === "start-opener") {
       startOpener(data)
-      postMessage({ result: true })
-      return
+      return { result: true }
     }
     if (data.type === "start") {
       await start(data)
-      postMessage({ result: true })
-      return
+      return { result: true }
     }
     if (!lane) throw new Error("relay lane is not started")
-    postMessage({ result: run(lane, data) })
+    return { result: run(lane, data) }
   } catch (error) {
-    postMessage({ error: error instanceof Error ? `${error}\n${error.stack}` : String(error) })
+    return { error: error instanceof Error ? `${error}\n${error.stack}` : String(error) }
   }
-  if (data.type !== "op" || !answered) return
-  Atomics.add(answered, RelayControl.ANSWERED, 1)
-  Atomics.notify(answered, RelayControl.ANSWERED)
 }

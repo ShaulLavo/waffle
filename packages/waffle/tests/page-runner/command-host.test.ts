@@ -1,6 +1,5 @@
 import { expect, setDefaultTimeout, test } from "bun:test"
 import { mkdtemp, rm } from "node:fs/promises"
-import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { commandAdapter, type CommandRequest } from "./command-suites.js"
 import { checkedGuestWatchControl } from "./guest-watch-controls-runner.js"
@@ -10,6 +9,7 @@ import {
   type RunOptions,
   type SuiteAdapter,
 } from "../../testing/page-runner/suite-host.js"
+import { RUNNER_TMPDIR_LAYOUT, scratchTemplate } from "../../testing/browser-tmpdir.js"
 
 // Above the generous budgets below, so a budget, not the runner, decides a slow run.
 setDefaultTimeout(30_000)
@@ -48,7 +48,7 @@ async function control(
   options: Partial<RunOptions> = {},
   pauseMs = 0,
 ) {
-  const root = await mkdtemp(join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "cmd-host-"))
+  const root = await mkdtemp(scratchTemplate("cmd-host-", { layout: RUNNER_TMPDIR_LAYOUT }))
   const ids = adapter.inventory().map((item) => item.id)
   const driver = new PausingDriver(mode, { list: { ids }, ...command }, pauseMs)
   try {

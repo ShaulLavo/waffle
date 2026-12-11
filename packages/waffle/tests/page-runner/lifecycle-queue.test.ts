@@ -1,6 +1,5 @@
 import { expect, test } from "bun:test"
 import { mkdtemp, rm } from "node:fs/promises"
-import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { BrowserObservation } from "../../testing/page-runner/browser-observation.js"
 import { loadBootstrap } from "./bootstrap-control.js"
@@ -9,6 +8,7 @@ import { PeerDriverFixture } from "./peer-driver-fixture.js"
 import { runPageSuite, type SuiteAdapter } from "../../testing/page-runner/suite-host.js"
 
 import type { HostCase, HostWorkerCallback } from "../../testing/page-runner/protocol.js"
+import { RUNNER_TMPDIR_LAYOUT, scratchTemplate } from "../../testing/browser-tmpdir.js"
 
 class ObservedPeerFixture extends PeerDriverFixture {
   private bootstrap: string | undefined
@@ -73,9 +73,7 @@ async function reloadCallbackControl(
   action: "reload" | "close" = "reload",
   mode: ObservedPeerFixture["closeMode"] = "complete",
 ): Promise<void> {
-  const root = await mkdtemp(
-    join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "waffle-lifecycle-"),
-  )
+  const root = await mkdtemp(scratchTemplate("waffle-lifecycle-", { layout: RUNNER_TMPDIR_LAYOUT }))
   const driver = new ObservedPeerFixture()
   driver.closeMode = mode
   let waiting: Promise<void> | undefined

@@ -1,5 +1,3 @@
-import { tmpdir } from "node:os"
-import { resolve } from "node:path"
 import { engines, runIsolatedPages } from "./isolated-page-runner.js"
 import type { DeliveryMode } from "./attachment-delivery-browser.js"
 
@@ -12,8 +10,6 @@ const modes: readonly DeliveryMode[] = ["blocked", "spinning", "delivered", "mis
 
 await runIsolatedPages({
   label: "attachment-delivery-browser",
-  scratchRoot: resolve(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir()),
-  scratchPrefix: "wattach-",
   port: 0,
   sources: {
     "/tests.js": "attachment-delivery-browser.ts",

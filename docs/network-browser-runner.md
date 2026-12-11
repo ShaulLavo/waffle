@@ -11,7 +11,7 @@ NETWORK_SCRATCH_ROOT=/absolute/scratch/root \
   bun packages/waffle/tests/network-browser-runner.ts chromium firefox webkit
 ```
 
-Every phase serves its page from a port the kernel assigns at bind time, independently of storage test settings. There is no port setting. The scratch root's resolved path must fit in 36 UTF-8 bytes. Without an explicit scratch setting, the command uses the system temporary directory.
+Every phase serves its page from a port the kernel assigns at bind time, independently of storage test settings. There is no port setting. The scratch root's resolved path must fit in 39 UTF-8 bytes, so each runner's browser TMPDIR fits. Without an explicit scratch setting, the command uses `STORAGE_SCRATCH_ROOT`, else the system temporary directory when it fits, else `/tmp`.
 
 The relay phase starts the native release binary on the controller host. Set
 `WAFFLE_RELAY_SERVER_BIN` to use a prepared binary. Local runs use the same `server:build` producer
