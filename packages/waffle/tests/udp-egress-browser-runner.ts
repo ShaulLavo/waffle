@@ -40,7 +40,6 @@ function check(engine: string | undefined, report: UdpCaseReport): void {
 await runIsolatedPages({
   label: "udp-egress-browser",
   scratchRoot: process.env.WASI_LIBC_SCRATCH_ROOT,
-  scratchPrefix: "wudp-egress-",
   port: 0,
   sources: {
     "/tests.js": "udp-egress-browser.ts",

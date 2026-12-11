@@ -10,7 +10,6 @@ const modes: readonly DeliveryMode[] = ["blocked", "spinning", "delivered", "mis
 
 await runIsolatedPages({
   label: "attachment-delivery-browser",
-  scratchPrefix: "wattach-",
   port: 0,
   sources: {
     "/tests.js": "attachment-delivery-browser.ts",

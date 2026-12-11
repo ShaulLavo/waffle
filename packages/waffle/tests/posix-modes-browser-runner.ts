@@ -11,7 +11,6 @@ const wasm = join(fixtures, "posix-modes.wasm")
 
 await runIsolatedPages({
   label: "posix-modes-browser",
-  scratchPrefix: "wposix-modes-",
   port: 0,
   sources: {
     "/tests.js": "posix-modes-runtime.ts",

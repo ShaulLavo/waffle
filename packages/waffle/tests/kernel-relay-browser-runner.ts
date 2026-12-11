@@ -6,7 +6,6 @@ import { engines, runIsolatedPages } from "./isolated-page-runner.js"
 
 await runIsolatedPages({
   label: "kernel-relay-browser",
-  scratchPrefix: "wkernel-relay-",
   port: 0,
   sources: {
     "/tests.js": "kernel-relay-browser.ts",

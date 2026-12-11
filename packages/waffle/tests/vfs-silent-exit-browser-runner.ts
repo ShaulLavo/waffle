@@ -145,7 +145,6 @@ async function checkBusyWorkerExits(page: Page): Promise<void> {
 
 await runIsolatedPages({
   label: "vfs-silent-exit-browser",
-  scratchPrefix: "wsilent-exit-",
   port: 0,
   sources: {
     "/tests.js": "vfs-silent-exit-browser.ts",

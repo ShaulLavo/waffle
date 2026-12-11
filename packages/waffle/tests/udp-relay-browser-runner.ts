@@ -28,7 +28,6 @@ let started: Promise<UdpRelayWorld> | undefined
 await runIsolatedPages({
   label: "udp-relay-browser",
   scratchRoot: process.env.WASI_LIBC_SCRATCH_ROOT,
-  scratchPrefix: "wudp-relay-",
   port: 0,
   sources: {
     "/tests.js": "udp-relay-browser.ts",

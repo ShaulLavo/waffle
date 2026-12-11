@@ -135,7 +135,6 @@ function closeStalledStreams(): void {
 
 await runIsolatedPages({
   label: "interrupt-symbols-browser",
-  scratchPrefix: "wsym-",
   port: 0,
   sources: {
     "/tests.js": "interrupt-symbols-browser.ts",

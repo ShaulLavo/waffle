@@ -97,7 +97,6 @@ async function main(): Promise<void> {
   await runIsolatedPages({
     label: "threads-runtime",
     scratchRoot: process.env.PROCESS_SCRATCH_ROOT,
-    scratchPrefix: "run-",
     port: runnerPort("THREAD_RUNTIME_PORT"),
     names: command.engines,
     sources: browserRuntimeSources,

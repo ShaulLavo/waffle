@@ -2,7 +2,6 @@ import { engines, runIsolatedPages } from "./isolated-page-runner.js"
 
 await runIsolatedPages({
   label: "n1-runtime-net-browser",
-  scratchPrefix: "wn1-net-",
   port: 0,
   sources: {
     "/tests.js": "n1-runtime-net-browser.ts",

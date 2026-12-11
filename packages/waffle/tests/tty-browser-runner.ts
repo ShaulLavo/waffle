@@ -7,7 +7,6 @@ const targetEngines = process.argv.length > 2 ? process.argv.slice(2) : Object.k
 
 await runIsolatedPages({
   label: "tty-browser",
-  scratchPrefix: "wtty-",
   port: 0,
   sources: {
     "/tty-e2e.js": "fixtures/tty-e2e.ts",

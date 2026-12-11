@@ -54,7 +54,6 @@ function failures(report: ProcessStartReport): string[] {
 
 await runIsolatedPages({
   label: "process-start-browser",
-  scratchPrefix: "wprocess-start-",
   port: 0,
   sources: {
     "/tests.js": "process-start-browser.ts",

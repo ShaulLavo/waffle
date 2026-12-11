@@ -2,7 +2,11 @@ import { navigateTestPage } from "../testing/browser-navigation.js"
 import { resolve } from "node:path"
 import { chromium, firefox, webkit, type Browser, type BrowserContext, type Page } from "playwright"
 import { BrowserRunnerLifecycle } from "../testing/browser-runner-lifecycle.js"
-import { checkBrowserTmpdir, defaultScratchRoot } from "../testing/browser-tmpdir.js"
+import {
+  checkBrowserTmpdir,
+  defaultScratchRoot,
+  RUNNER_TMP_PREFIX,
+} from "../testing/browser-tmpdir.js"
 
 export const engines = { chromium, firefox, webkit }
 
@@ -51,11 +55,11 @@ export interface IsolatedPageRun {
   /** Logged with the owned resources: the page entry points the bundles expose. */
   readonly entries?: readonly string[]
   /**
-   * Parent of the disposable mkdtemp browser TMPDIR. When unset, `defaultScratchRoot` picks one
-   * short enough for `scratchPrefix`.
+   * Parent of the disposable browser TMPDIR, which is `<scratchRoot>/w-XXXXXX` like every
+   * runner's, so any root within `SCRATCH_ROOT_MAX_BYTES` fits. When unset, `defaultScratchRoot`
+   * picks one. The run's label goes in its resource log, not in the path.
    */
   readonly scratchRoot?: string | undefined
-  readonly scratchPrefix: string
   /** 0 lets the system pick a free port; the run logs the one it got. */
   readonly port: number
   /** Served path to source module, bundled for the browser relative to the tests directory. */
@@ -204,13 +208,13 @@ export async function runIsolatedPages(run: IsolatedPageRun): Promise<void> {
   try {
     controller.signal.throwIfAborted()
     const scratch = await lifecycle.directory(
-      run.scratchRoot ?? defaultScratchRoot(run.scratchPrefix),
-      run.scratchPrefix,
+      run.scratchRoot ?? defaultScratchRoot(RUNNER_TMP_PREFIX),
+      RUNNER_TMP_PREFIX,
     )
     scratchCreated = true
     lifecycle.scratch = scratch
     // Each browser below gets this directory as its TMPDIR.
-    await checkBrowserTmpdir(scratch, run.scratchRoot, run.scratchPrefix)
+    await checkBrowserTmpdir(scratch, run.scratchRoot, RUNNER_TMP_PREFIX)
     console.log(
       JSON.stringify({
         resources: run.label,

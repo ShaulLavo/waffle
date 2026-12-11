@@ -191,7 +191,6 @@ const requestedEngines = process.argv.slice(2)
 await runIsolatedPages({
   label: "fork-libc-browser",
   scratchRoot: process.env.WASI_LIBC_SCRATCH_ROOT,
-  scratchPrefix: "wlibc-fork-",
   port: 0,
   sources: {
     "/tests.js": "libc-fixture-browser.ts",

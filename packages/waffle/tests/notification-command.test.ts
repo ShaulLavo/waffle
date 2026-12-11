@@ -108,7 +108,7 @@ test("stock and hosted commands use the shared complete function and original se
 
 test("stock notification setup uses portable scratch and decoded filesystem paths", async () => {
   const source = await Bun.file(new URL("./notification-browser-runner.ts", import.meta.url)).text()
-  expect(source).toContain("mkdtemp(scratchTemplate(NOTIFY_TMP_PREFIX))")
+  expect(source).toContain("mkdtemp(scratchTemplate(RUNNER_TMP_PREFIX))")
   expect(source).toContain("await checkBrowserTmpdir(scratch,")
   expect(source).toContain("entrypoints: [fileURLToPath(new URL(entry, import.meta.url))]")
   expect(source).not.toContain('mkdtemp("/work/tmp/')

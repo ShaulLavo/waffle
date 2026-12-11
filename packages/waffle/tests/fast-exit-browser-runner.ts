@@ -31,7 +31,6 @@ async function liveAfterRetirement(page: Page): Promise<number> {
 
 await runIsolatedPages({
   label: "fast-exit-browser",
-  scratchPrefix: "wfast-exit-",
   port: 0,
   sources: {
     "/tests.js": "fast-exit-browser.ts",

@@ -202,7 +202,6 @@ if (browsers.length) {
   const { runIsolatedPages } = await import("./isolated-page-runner.js")
   await runIsolatedPages({
     label: "spawn-latency-benchmark",
-    scratchPrefix: "wspawn-latency-",
     port: 0,
     sources: pageSources,
     route: routeGuest,

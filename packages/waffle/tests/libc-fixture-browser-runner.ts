@@ -23,7 +23,6 @@ const fixtures = values.fixture.map((name) => ({
 await runIsolatedPages({
   label: "libc-fixture-browser",
   scratchRoot: process.env.WASI_LIBC_SCRATCH_ROOT,
-  scratchPrefix: "wlibc-fixture-",
   port: 0,
   sources: {
     "/tests.js": "libc-fixture-browser.ts",

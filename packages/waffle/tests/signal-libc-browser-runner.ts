@@ -19,7 +19,6 @@ const guests = new Map(
 await runIsolatedPages({
   label: "signal-libc-browser",
   scratchRoot: process.env.WASI_LIBC_SCRATCH_ROOT,
-  scratchPrefix: "wsignal-libc-",
   port: 0,
   sources: {
     "/signal-page.js": "signal-libc-runtime.ts",

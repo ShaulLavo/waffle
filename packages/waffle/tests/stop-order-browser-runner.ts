@@ -114,7 +114,6 @@ function watchCrash(page: Page): void {
 
 await runIsolatedPages({
   label: "stop-order-browser",
-  scratchPrefix: "wstop-order-",
   port: 0,
   sources: {
     "/tests.js": "stop-order-browser.ts",

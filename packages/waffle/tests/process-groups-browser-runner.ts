@@ -8,7 +8,6 @@ const guests = await compileProcessGroupGuests()
 
 await runIsolatedPages({
   label: "process-groups-browser",
-  scratchPrefix: "wprocess-groups-",
   port: 0,
   sources: {
     "/tests.js": "fixtures/process-groups-e2e.ts",

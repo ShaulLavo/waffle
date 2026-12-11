@@ -186,7 +186,6 @@ const attacks: readonly Attack[] = [
 if (import.meta.main) {
   await runIsolatedPages({
     label: "running-member-reuse-browser",
-    scratchPrefix: "wrunning-member-",
     port: 0,
     sources: {
       "/tests.js": "running-member-reuse-browser.ts",
