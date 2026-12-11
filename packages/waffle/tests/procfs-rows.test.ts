@@ -6,6 +6,7 @@ import {
   releaseDirectoryStampUnit,
 } from "../proc/directory.js"
 import { directoryState } from "../proc/directory/state.js"
+import { claimOutcome } from "../proc/outcome.js"
 import { serveForkExit, serveForkReserve, type OwnerForkHost } from "../proc/owner/fork.js"
 import type { OwnerLaunchPayload } from "../proc/owner/spawn.js"
 import { ProcessExitKind } from "../proc/types.js"
@@ -271,20 +272,23 @@ test("a reaped zombie's kept name goes with the next exit, so fork and exit cycl
   }
 })
 
-test("the owner's FORK_EXIT zombie keeps its image's name past the parent's exec, and drops it once reaped", async () => {
+/**
+ * A root running `sh` whose subshell forked and exited without exec through the owner's own
+ * `FORK_RESERVE` and `FORK_EXIT` turns, with `/proc` read through a source that exposes the
+ * identities it keeps.
+ */
+async function ownerForkExit() {
   const k = await kernel()
   const sh = 40
   const sleep = 41
-  for (const [context, argv] of [
-    [sh, ["sh"]],
-    [sleep, ["sleep", "30"]],
-  ] as const) {
+  const context = (key: number, argv: readonly string[]) =>
     k.table.createProcess({
-      context,
-      caller: { ...CALLER, contextKey: context },
-      image: requestedImage(`/bin/${argv[0]}`, [...argv]),
+      context: key,
+      caller: { ...CALLER, contextKey: key },
+      image: requestedImage(`/bin/${argv[0]}`, argv),
     })
-  }
+  context(sh, ["sh"])
+  context(sleep, ["sleep", "30"])
   const env = makeS2a2OwnerEnv({ contextKey: sh })
   // The owner binds a root's row to its image's context at registration.
   controlStore(directoryState(env.image.handle).context, 0, sh)
@@ -313,6 +317,16 @@ test("the owner's FORK_EXIT zombie keeps its image's name past the parent's exec
   const name = (pid: number) => decoder.decode(source.getProcess(pid)?.comm)
   expect(source.getProcess(fork)?.state).toBe("Z")
   expect(name(fork)).toBe("sh")
+  /** A context that runs and exits, so `/proc` drops every kept identity no row names. */
+  const exitAnother = async (key: number) => {
+    context(key, ["true"])
+    await k.table.exitProcess(key)
+  }
+  return { k, env, sh, sleep, left, source, fork, zombie: exited.handle, name, exitAnother }
+}
+
+test("the owner's FORK_EXIT zombie keeps its image's name past the parent's exec, and drops it once reaped", async () => {
+  const { k, env, sh, sleep, left, source, fork, zombie, name } = await ownerForkExit()
   // The shell execs `sleep`, which never waits: its old context leaves while the zombie names it.
   controlStore(directoryState(env.image.handle).context, 0, sleep)
   await k.table.exitProcess(sh)
@@ -321,11 +335,34 @@ test("the owner's FORK_EXIT zombie keeps its image's name past the parent's exec
   expect(source.getProcess(fork)?.uid).toBe(CALLER.uid)
   expect(left.has(sh)).toBe(true)
   // Once the zombie is reaped, the next context exit drops the name only it kept.
-  confirmDirectoryProcess(exited.handle)
-  collectDirectoryProcess(exited.handle)
+  confirmDirectoryProcess(zombie)
+  collectDirectoryProcess(zombie)
   expect(source.getProcess(fork)).toBeUndefined()
   await k.table.exitProcess(sleep)
   expect(Array.from(left.keys())).toEqual([sleep])
+})
+
+test("a FORK_EXIT zombie whose parent exits stays listed with its name until the orphan sweep collects it", async () => {
+  const { k, env, sh, left, source, fork, zombie, name, exitAnother } = await ownerForkExit()
+  // The page confirms the zombie's preset exit; the shell exits without waiting for it.
+  confirmDirectoryProcess(zombie)
+  claimOutcome(directoryState(env.image.handle).signals.outcome, {
+    kind: ProcessExitKind.EXITED,
+    code: 0,
+  })
+  await k.table.exitProcess(sh)
+  expect(name(fork)).toBe("sh")
+  expect(source.getProcess(fork)?.ppid).toBe(env.root.pid)
+  // Confirming the parent's exit retires its confirmed orphans, the zombie with them.
+  confirmDirectoryProcess(env.image.handle)
+  expect(source.getProcess(fork)).toBeUndefined()
+  expect(source.listPids()).not.toContain(fork)
+  // The shell's own exited row still names its context until the page collects it.
+  await exitAnother(42)
+  expect(left.has(sh)).toBe(true)
+  collectDirectoryProcess(env.image.handle)
+  await exitAnother(43)
+  expect(left.has(sh)).toBe(false)
 })
 
 // Each open `/proc` file keeps one render, like Linux's `seq_file`: the read at offset 0 renders,

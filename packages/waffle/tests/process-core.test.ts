@@ -878,11 +878,22 @@ test("the source-graph walk counts the imports Node's type stripping keeps", () 
     "value-as-type.ts": 'import { Thing } from "./thing.js"\nexport type Named = Thing\n',
     "inline-type.ts": 'import { type Thing } from "./thing.js"\nexport type Named = Thing\n',
     "inline-type-export.ts": 'export { type Thing } from "./thing.js"\n',
+    "inline-type-after-comment.ts":
+      'import {\n  // the class\n  type Thing,\n} from "./thing.js"\nexport type Named = Thing\n',
+    "brace-in-comment.ts":
+      'import { /* } */ type Thing } from "./thing.js"\nexport type Named = Thing\n',
+    // A value import of an export named `type`, not a modifier.
+    "named-type.ts": 'import { type } from "./thing.js"\nexport const value = type\n',
+    "named-type-renamed.ts":
+      'import { type as kind } from "./thing.js"\nexport const value = kind\n',
+    "dynamic.ts": 'export const load = () => import("./thing.js")\n',
   }
   // Node erases these whole, so they load nothing.
   const erased = {
     "type-only.ts": 'import type { Thing } from "./thing.js"\nexport type Named = Thing\n',
     "type-only-export.ts": 'export type { Thing } from "./thing.js"\n',
+    "type-only-after-comment.ts":
+      'import type /* { */ { Thing } from "./thing.js"\nexport type Named = Thing\n',
   }
   try {
     writeFileSync(join(root, "thing.ts"), "export class Thing {}\n")

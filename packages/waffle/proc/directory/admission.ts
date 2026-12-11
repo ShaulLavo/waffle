@@ -113,8 +113,9 @@ export const PROCESS_RUN_STATE = PROCESS_ID + 13
 /**
  * The filesystem context key the image on this row runs in, written by the owner turn that binds
  * it: spawn and fork commit, exec commit, root registration, and a fork child that exits without
- * exec, which names the context of the image it forked from. `NO_CONTEXT` until then. A change of
- * this word marks a new image for `/proc` readers. Reset to `NO_CONTEXT` on row reuse.
+ * exec, which names the context of the image it forked from. Every publication writes it, as
+ * `NO_CONTEXT` for a row that names none. A change of this word marks a new image for `/proc`
+ * readers.
  */
 export const PROCESS_CONTEXT = PROCESS_ID + 14
 /** The `PROCESS_CONTEXT` value of a row that names no filesystem context. */

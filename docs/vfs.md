@@ -290,7 +290,7 @@ image between `clone` and `execve`. A fork child that exits without exec ran in 
 parent's image, so its zombie names that image's context: `status` shows the name and ids the parent
 had at the fork, also after the parent execs or exits, until the zombie is reaped. Unlike Linux,
 where the child keeps its own copy, a parent that changes its ids without exec changes the zombie's
-too. A spawned child whose parent has exited is not listed until the attach,
+too, and the zombie shows the forking image's ids, not ids the child set before it exited. A spawned child whose parent has exited is not listed until the attach,
 and a file opened in the window answers `ESRCH` if the parent exits before the attach: the only
 case where a live pid does. A new root is not listed until the owner binds its context. A read
 never waits for the attach. Once recorded, the program shows this way:

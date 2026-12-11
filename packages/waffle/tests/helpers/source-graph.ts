@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs"
 import { dirname, join, relative, resolve } from "node:path"
+import ts from "typescript-api"
 
 // Node's strip-only TypeScript runs the shared guest-realm and host modules from source, without a
 // build. Every module it reaches from such an entry must name its runtime imports by `.ts`: Node
@@ -7,35 +8,48 @@ import { dirname, join, relative, resolve } from "node:path"
 // ERR_MODULE_NOT_FOUND. Bundled code resolves either spelling, so the walk starts at Node's entries.
 
 const packageRoot = resolve(import.meta.dir, "../..")
-const transpiler = new Bun.Transpiler({ loader: "ts" })
-/** A brace list of an `import` or `export ... from` declaration; specifier lists hold no braces. */
-const SPECIFIER_LIST = /\b(import|export)(\s*\{)([^{}]*)(\}\s*from\b)/g
-/** An inline `type` modifier at the start of one specifier in such a list. */
-const INLINE_TYPE = /(^|,)(\s*)type\s+(?=[\w$])/g
 
 /**
- * Node's type stripping erases `import type` and `export type` declarations, and blanks inline
- * `type` specifiers in place: `import { type X } from "./x.js"` becomes `import {} from "./x.js"`,
- * which still loads `./x.js`. It keeps a value import used only as a type. The transpiler's scan
- * keeps that value import but drops a declaration whose specifiers are all inline types, so the
- * inline modifiers are removed first and every such declaration counts as the load Node makes.
+ * The relative specifiers `path` loads at runtime, as Node's type stripping leaves them. Node
+ * erases `import type` and `export type` declarations whole, and blanks inline `type` specifiers in
+ * place: `import { type X } from "./x.js"` becomes `import {} from "./x.js"`, which still loads
+ * `./x.js`. It keeps a value import used only as a type. The TypeScript parser reads each
+ * declaration as written, comments and all, where Bun's import scan would drop an import whose
+ * specifiers are all inline types.
  */
-function asNodeLoads(code: string): string {
-  return code.replace(
-    SPECIFIER_LIST,
-    (_whole, keyword: string, open: string, list: string, close: string) =>
-      keyword + open + list.replace(INLINE_TYPE, "$1$2") + close,
+function runtimeImports(root: string, path: string): string[] {
+  const source = ts.createSourceFile(
+    path,
+    readFileSync(join(root, path), "utf8"),
+    ts.ScriptTarget.Latest,
+    false,
+    ts.ScriptKind.TS,
   )
+  const specifiers: string[] = []
+  const visit = (node: ts.Node): void => {
+    const specifier = runtimeSpecifier(node)
+    if (specifier?.startsWith(".")) specifiers.push(specifier)
+    ts.forEachChild(node, visit)
+  }
+  visit(source)
+  return specifiers
 }
 
-/** The relative specifiers `path` imports at runtime, as Node's type stripping leaves them. */
-function runtimeImports(root: string, path: string): string[] {
-  const code = asNodeLoads(readFileSync(join(root, path), "utf8"))
-  return transpiler
-    .scanImports(code)
-    .map((entry) => entry.path)
-    .filter((specifier) => specifier.startsWith("."))
+/** The module `node` loads when Node runs it: a static import or re-export, or `import("…")`. */
+function runtimeSpecifier(node: ts.Node): string | undefined {
+  if (ts.isImportDeclaration(node)) {
+    const erased = node.importClause?.phaseModifier === ts.SyntaxKind.TypeKeyword
+    return erased ? undefined : literalText(node.moduleSpecifier)
+  }
+  if (ts.isExportDeclaration(node))
+    return node.isTypeOnly ? undefined : literalText(node.moduleSpecifier)
+  if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword)
+    return literalText(node.arguments[0])
+  return undefined
 }
+
+const literalText = (node: ts.Node | undefined) =>
+  node && ts.isStringLiteralLike(node) ? node.text : undefined
 
 const packagePath = (root: string, from: string, specifier: string) =>
   relative(root, resolve(dirname(join(root, from)), specifier))
