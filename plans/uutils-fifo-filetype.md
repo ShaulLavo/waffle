@@ -54,8 +54,7 @@ listings cost no extra call.
    entry that is not a file, directory or symlink, so `-type p`, `-type s`, `-type c` and `-type b`
    match.
 
-Each patch is written against the pinned revision and kept ready to file in
-`/work/reports/upstream-bugs/README.md`. Nothing is posted upstream.
+Each patch is written against the pinned revision, so it can go upstream unchanged.
 
 Until upstream takes them, our program builds carry the patches the way they carry other uutils
 adaptations, each with a row and section in `docs/bun-patches.md`:
