@@ -1,5 +1,8 @@
 import { expect, test } from "bun:test"
-import { resolve } from "node:path"
+import { mkdtemp, rm, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join, resolve } from "node:path"
+import { createReadOnlyProgram } from "../tooling/private-authority-program.ts"
 import { scanAuthorityProject } from "../tooling/private-authority.ts"
 import { AUTHORITY_SCAN_HANG_CAP_MS } from "./helpers/authority-scan-cap.ts"
 import { liveTransportConstructorLines } from "../tooling/typescript-source.ts"
@@ -204,4 +207,24 @@ test("qualified MessageChannel construction uses the ambient constructor", () =>
       "packages/waffle/browser/shared-fs.ts",
     ),
   ).toEqual([])
+})
+
+test("programs share a parsed file only under the same compiler options", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "waffle-authority-parse-"))
+  try {
+    // A script with no imports or exports binds differently in strict and sloppy mode.
+    const script = join(directory, "script.ts")
+    await writeFile(script, "{ function postMessage() {} }\npostMessage()\n")
+    const strict = { noLib: true, strict: true }
+    const sloppy = { noLib: true, strict: false }
+    const first = createReadOnlyProgram([script], strict).getSourceFile(script)
+    expect(first).toBeDefined()
+    expect(createReadOnlyProgram([script], { ...strict }).getSourceFile(script)).toBe(first)
+    expect(createReadOnlyProgram([script], sloppy).getSourceFile(script)).not.toBe(first)
+    // A change to the file's text parses it again under the same options.
+    await writeFile(script, "postMessage()\n")
+    expect(createReadOnlyProgram([script], strict).getSourceFile(script)).not.toBe(first)
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
 })

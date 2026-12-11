@@ -31,10 +31,12 @@ export function createAuthorityProgram(
 }
 
 /**
- * Parsed files kept across programs, by parse target and path. A file is parsed again only when
- * its text changes, so repeated scans of one tree, as the authority tests run, parse the
- * declaration libraries and unchanged runtime modules once. The language service shares parsed
- * files between programs the same way.
+ * Parsed files kept across programs, by compiler options, parse target and path, so repeated
+ * scans of one tree, as the authority tests run, parse the declaration libraries and unchanged
+ * runtime modules once. A file is bound once, under the options of the first program that uses
+ * it, so the key includes the options, as the language service's document registry keys its
+ * buckets by compilation settings. Only the text check keeps an entry current: a file whose text
+ * changed, such as a test overlay, is parsed again and replaces the old entry.
  */
 const parsedFiles = new Map<string, ts.SourceFile>()
 
@@ -46,12 +48,13 @@ export function createReadOnlyProgram(
   const host = ts.createCompilerHost(options)
   const read = host.readFile
   host.readFile = (file) => readFile?.(file) ?? read(file)
-  host.getSourceFile = (fileName, target, _onError, fresh) => {
+  const settings = JSON.stringify(options)
+  host.getSourceFile = (fileName, target) => {
     const text = host.readFile(fileName)
     if (text === undefined) return undefined
-    const key = `${JSON.stringify(target)}\0${fileName}`
+    const key = `${settings}\0${JSON.stringify(target)}\0${fileName}`
     const parsed = parsedFiles.get(key)
-    if (!fresh && parsed?.text === text) return parsed
+    if (parsed?.text === text) return parsed
     const file = ts.createSourceFile(fileName, text, target)
     parsedFiles.set(key, file)
     return file
