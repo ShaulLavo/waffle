@@ -1,6 +1,8 @@
 import { join, resolve } from "node:path"
 import { nativeMain } from "@waffle-os/runtime/testing/page-runner"
+import { RUST_THREADS_WASM } from "../../scripts/build-rust-sysroot-fixtures.js"
 import { assertRuntimeSafariPacket } from "../threads-runtime-safari-packet.js"
+import { THREADS_FIXTURE_ROUTE } from "../threads-runtime-cases.js"
 import { threadsRuntimeAdapter } from "./threads-runtime-suite.js"
 
 export function threadsRuntimeNative(args: string[], startedAt: number): Promise<number> {
@@ -18,7 +20,7 @@ if (import.meta.main) {
   const manifest = await assertRuntimeSafariPacket(packet)
   const assets: Record<string, Blob | string> = {}
   for (const asset of manifest.assets) assets[`/${asset.path}`] = Bun.file(join(packet, asset.path))
-  assets["/threads.wasm"] = Bun.file(join(packet, "threads.wasm"))
+  assets[THREADS_FIXTURE_ROUTE] = Bun.file(join(packet, RUST_THREADS_WASM))
   process.exitCode = await nativeMain(
     threadsRuntimeAdapter("", { fixtureSha256: manifest.fixtureSha256, assets }),
     args,

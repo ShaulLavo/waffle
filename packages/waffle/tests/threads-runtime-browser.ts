@@ -9,6 +9,7 @@ import {
   expectedRuntimeOutput,
   isRuntimeThreadRegression,
   stockThreadCase,
+  THREADS_FIXTURE_ROUTE,
   type BrowserRuntimeThreadCase,
 } from "./threads-runtime-cases.js"
 import { ThreadImageWorkers } from "./threads-runtime-images.js"
@@ -78,7 +79,7 @@ async function sha256(bytes: Uint8Array<ArrayBuffer>): Promise<string> {
 
 async function programSource(selected: BrowserRuntimeThreadCase) {
   if (!stockThreadCase(selected)) return generatedRuntimeThreadModule(selected)
-  return new Uint8Array(await (await fetch("/threads.wasm")).arrayBuffer())
+  return new Uint8Array(await (await fetch(THREADS_FIXTURE_ROUTE)).arrayBuffer())
 }
 
 /** The page's part of a case while the program runs; its result joins the report. */

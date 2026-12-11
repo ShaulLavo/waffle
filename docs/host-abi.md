@@ -2256,6 +2256,12 @@ that imports `wasi.thread-spawn` more than once or with another signature, decla
 memory, or exports `_start` or `wasi_thread_start(i32, i32)` with another signature fails with
 `ENOEXEC`.
 
+A spawned thread takes no catchable signal, so the process's signals reach its main thread. Its
+`signal_mask` always reports every catchable signal blocked, and unblocking one returns `-28`
+(`EINVAL`), as do its `claim_signal` and `sigsuspend`. Its raise of a catchable signal is
+discarded, except that `SIGTSTP`, `SIGTTIN`, `SIGTTOU` and `SIGCONT` act on the whole process.
+A write to a pipe with no reader returns `EPIPE` without raising `SIGPIPE`.
+
 ## Canonical path query
 
 `runtime_fs.path_realpath(dirfd: u32, path_ptr: u32, path_len: u32, buf_ptr: u32, buf_len: u32, used_ptr: u32) -> i32`

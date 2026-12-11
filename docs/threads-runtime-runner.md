@@ -1,22 +1,26 @@
 # Run the Runtime thread fixture
 
 Each case installs one threaded program in the page's single `createRuntime()` instance and
-runs it with `runtime.spawn`, the default launcher every program uses. The Rust cases run the
-verified producer's fixture. The other cases are generated Wasm modules.
+runs it with `runtime.spawn`, the default launcher every program uses. The Rust cases run
+`threads-waffle.wasm`, a `std::thread` program linked against the pinned Waffle threads
+sysroot's startup objects, so its threads resolve paths through their process's working
+directory. The other cases are generated Wasm modules.
 
-Prepare the package normally, then build one external fixture for all browser consumers:
+Prepare the package normally, then build the Rust sysroot fixture bundle once, outside Git, for
+all browser consumers:
 
 ```sh
 bun install --frozen-lockfile
 bun run prepare:package
-RUSTUP_HOME=/absolute/path/rustup THREAD_FIXTURE_DIR=/absolute/fixture \
-  bun packages/waffle/scripts/build-thread-fixture.ts
+WASI_SDK_PATH=/absolute/wasi-sdk-34.0 \
+  bun packages/waffle/scripts/build-rust-sysroot-fixtures.ts /absolute/fixture
 THREAD_FIXTURE_DIR=/absolute/fixture PROCESS_SCRATCH_ROOT=/absolute/scratch \
   bun packages/waffle/tests/threads-runtime-browser-runner.ts chromium firefox webkit
 ```
 
-The producer requires its pinned Rust toolchain and `wasm32-wasip1-threads` target. Consumers
-verify the existing receipt and artifact without invoking a compiler. Engine arguments alone
+The producer requires its pinned Rust toolchain with the `wasm32-wasip1` and
+`wasm32-wasip1-threads` targets, and wasi-sdk 34 to install the pinned sysroots. Consumers
+verify the bundle's receipt and artifacts without invoking a compiler. Engine arguments alone
 run the full Playwright corpus. Repeat `--case NAME` to select specific cases. Each case gets a
 fresh document with COOP and COEP for shared memory and real Workers.
 

@@ -1,7 +1,12 @@
 import { open, mkdir } from "node:fs/promises"
 import { resolve, join } from "node:path"
 import { assertRuntimeSafariPacket, runtimeSafariSources } from "./threads-runtime-safari-packet.js"
-import { runtimeThreadCases, type RuntimeThreadCase } from "./threads-runtime-cases.js"
+import { RUST_THREADS_WASM } from "../scripts/build-rust-sysroot-fixtures.js"
+import {
+  runtimeThreadCases,
+  THREADS_FIXTURE_ROUTE,
+  type RuntimeThreadCase,
+} from "./threads-runtime-cases.js"
 import { portArgument } from "./runner-port.js"
 
 export const runtimeSafariCases = runtimeThreadCases
@@ -98,17 +103,17 @@ async function execute(
 }
 
 function servePacket(directory: string, port: number) {
-  const allowed = Object.keys(runtimeSafariSources)
-    .map((route) => route.slice(1))
-    .concat(["threads.wasm"])
+  const files = new Map(Object.keys(runtimeSafariSources).map((route) => [route, route.slice(1)]))
+  files.set(THREADS_FIXTURE_ROUTE, RUST_THREADS_WASM)
   return Bun.serve({
     hostname: "127.0.0.1",
     port,
     fetch(request) {
-      const path = new URL(request.url).pathname.slice(1)
+      const path = new URL(request.url).pathname
+      const file = files.get(path)
       let body: string | Bun.BunFile | undefined
-      if (path === "") body = "<!doctype html><title>Waffle Runtime Safari proof</title>"
-      else if (allowed.includes(path)) body = Bun.file(resolve(directory, path))
+      if (path === "/") body = "<!doctype html><title>Waffle Runtime Safari proof</title>"
+      else if (file !== undefined) body = Bun.file(resolve(directory, file))
       const contentType = path.endsWith(".wasm") ? "application/wasm" : "text/html"
       return new Response(body ?? "Not found", {
         status: body === undefined ? 404 : 200,

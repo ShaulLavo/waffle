@@ -12,6 +12,7 @@ import {
   isRuntimeThreadRegression,
   runtimeThreadCases,
   runtimeThreadRegressions,
+  THREADS_FIXTURE_ROUTE,
   type BrowserRuntimeThreadCase,
 } from "./threads-runtime-cases.js"
 
@@ -74,8 +75,7 @@ async function main(): Promise<void> {
     return
   }
   const directory = process.env.THREAD_FIXTURE_DIR
-  if (!directory)
-    throw new Error("set THREAD_FIXTURE_DIR to an existing reviewed producer artifact")
+  if (!directory) throw new Error("set THREAD_FIXTURE_DIR to a built Rust sysroot fixture bundle")
   if (command.kind === "prepare") {
     console.log(JSON.stringify(await prepareThreadsRuntimeSafari(command.directory, directory)))
     return
@@ -89,7 +89,7 @@ async function main(): Promise<void> {
     names: command.engines,
     sources: runtimeSafariSources,
     route: (path, headers) =>
-      path === "/threads.wasm"
+      path === THREADS_FIXTURE_ROUTE
         ? new Response(fixture.wasm, {
             headers: { ...headers, "content-type": "application/wasm" },
           })

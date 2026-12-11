@@ -6,6 +6,7 @@ import {
   expectedRuntimeOutput,
   runtimeThreadCases,
   stockThreadCase,
+  THREADS_FIXTURE_ROUTE,
   type RuntimeThreadCase,
 } from "../threads-runtime-cases.js"
 import { record, strings } from "../../testing/page-runner/protocol.js"
@@ -117,7 +118,9 @@ export function threadsRuntimeAdapter(
       if (prepared) return prepared.assets
       const fixture = await runtimeFixture(directory)
       fixtureSha256 = fixture.fixtureSha256
-      const assets: Record<string, Blob | string> = { "/threads.wasm": new Blob([fixture.wasm]) }
+      const assets: Record<string, Blob | string> = {
+        [THREADS_FIXTURE_ROUTE]: new Blob([fixture.wasm]),
+      }
       for (const [route, source] of Object.entries(runtimeNativeSources)) {
         signal.throwIfAborted()
         const built = await Bun.build({ entrypoints: [resolve(source)], target: "browser" })

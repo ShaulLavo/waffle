@@ -1,3 +1,6 @@
+/** Where a page fetches the stock thread fixture; each runner serves its verified bytes there. */
+export const THREADS_FIXTURE_ROUTE = "/threads.wasm"
+
 export const runtimeThreadCases = [
   "pair",
   "repeat",
