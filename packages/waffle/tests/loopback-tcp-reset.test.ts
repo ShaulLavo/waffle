@@ -147,7 +147,7 @@ test("a Unix send after the peer's reset fails EPIPE and leaves ECONNRESET for t
   })
 })
 
-test("a closing listener resets the connections it never accepted", async () => {
+test("a closing listener resets the TCP connections it never accepted", async () => {
   await withTable((table) => {
     const server = stream(table)
     expect(table.bindTcp(server, v4(LOOPBACK, 0))).toBe(0)
@@ -155,6 +155,21 @@ test("a closing listener resets the connections it never accepted", async () => 
     const port = server.localAddr?.domain === NetDomain.INET4 ? server.localAddr.port : 0
     const client = stream(table)
     expect(table.connectTcp(client, v4(LOOPBACK, port))).toEqual({ kind: SocketState.Connected })
+    table.onLastRef(server.id)
+    expect(state(client)).toBe(RESET)
+    expect(drainedRead(client)).toBe(ECONNRESET)
+    expect(drainedRead(client)).toBe(0)
+  })
+})
+
+test("a closing Unix listener resets a client that never sent a byte", async () => {
+  await withTable((table) => {
+    const name = "\0loopback-reset-listener"
+    const server = stream(table, NetDomain.UNIX)
+    expect(table.bindUnixAbstract(server, name)).toBe(0)
+    expect(table.listen(server, 4)).toBe(0)
+    const client = stream(table, NetDomain.UNIX)
+    expect(table.connectUnixAbstract(client, name)).toEqual({ kind: SocketState.Connected })
     table.onLastRef(server.id)
     expect(state(client)).toBe(RESET)
     expect(drainedRead(client)).toBe(ECONNRESET)
