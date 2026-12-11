@@ -551,13 +551,17 @@ export interface FilesystemDriver {
   releaseRevision(revision: ContentRoot): void
 
   /**
-   * A new open file description of `inode`, a file or a directory, awaited before the VFS builds
-   * it; a rejection fails the open. `access` is the description's access as of the open.
+   * A new open file description of `inode`, of any kind, awaited before the VFS builds it; a
+   * rejection fails the open. `access` is the description's access as of the open. An `O_CREAT`
+   * open awaits it inside the engine's namespace mutation, so it must not call back into the VFS.
    * Descriptions shared by `dup`, fork, spawn or descriptor passing call neither hook, and reads or
    * writes made outside a description (rooted `readFile`, archive maps) never pass through it.
    */
   openDescription?(context: CallerContext, inode: InodeId, access: DescriptionAccess): Promise<void>
-  /** The final close of a description `openDescription` admitted, with the same `access`. */
+  /**
+   * The final close of a description `openDescription` admitted, with the same `access`. It must
+   * not throw; if it does, the VFS still releases the description and the close reports the error.
+   */
   closeDescription?(inode: InodeId, access: DescriptionAccess): void
 
   /** Retain/release open references so unlinked open files stay alive as orphans. */

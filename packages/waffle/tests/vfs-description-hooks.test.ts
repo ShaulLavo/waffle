@@ -111,6 +111,7 @@ test("reopening a descriptor admits a new description with the reopen's access",
 test("a refused admission fails the open and releases what the open held", async () => {
   const { engine, driver, root, mountId } = await mountRecording()
   const held = await root.open("f", { access: "read", create: true })
+  const ino = (await held.stat()).ino
   driver.take()
   driver.refusal = Errno.EACCES
   await expectErrno(root.open("f", { access: "read" }), Errno.EACCES)
@@ -118,8 +119,96 @@ test("a refused admission fails the open and releases what the open held", async
   // Each refused open was asked once and, never admitted, is never closed.
   expect(driver.take().map((call) => call.hook)).toEqual(["open", "open"])
   driver.refusal = undefined
+  // With every name gone, closing the one admitted description reclaims the inode only if
+  // neither refused open kept an open reference on it.
+  await root.unlink("f")
   await held.close()
+  await expectErrno(driver.getattr(ROOT_CALLER, ino), Errno.ENOENT)
   await root.close()
   // A leaked mount reference would make this unmount fail with EBUSY.
   await expect(engine.unmount(mountId)).resolves.toBeUndefined()
+})
+
+class ThrowingCloseTmpfs extends TmpfsDriver {
+  async openDescription(): Promise<void> {}
+
+  closeDescription(): void {
+    throw new Error("close hook failed")
+  }
+}
+
+test("a throwing close hook still releases the description's references", async () => {
+  const engine = new VfsEngine()
+  await engine.mount({ at: "/", driver: new TmpfsDriver({ rootMode: 0o755 }), type: "tmpfs" })
+  const admin = await engine.openRoot("/", {}, ROOT_CALLER)
+  await admin.mkdir("m")
+  await admin.close()
+  const driver = new ThrowingCloseTmpfs({ rootMode: 0o755 })
+  const mounted = await engine.mount({ at: "/m", driver, type: "tmpfs" })
+  const root = await engine.openRoot("/m", {}, ROOT_CALLER)
+  const file = await root.open("f", { access: "write", create: true })
+  const ino = (await file.stat()).ino
+  await root.unlink("f")
+  await expect(file.close()).rejects.toThrow("close hook failed")
+  // The orphan is reclaimed and the mount is idle once the root description closes too.
+  await expectErrno(driver.getattr(ROOT_CALLER, ino), Errno.ENOENT)
+  await root.close().catch(() => {})
+  await expect(engine.unmount(mounted.id)).resolves.toBeUndefined()
+})
+
+/** A driver whose `openDescription` returns an already-settled promise: one await to admit. */
+class SettledHookTmpfs extends TmpfsDriver {
+  openDescription(): Promise<void> {
+    return Promise.resolve()
+  }
+}
+
+/** Bounds a hang in `ticksToSettle`; an open settles in a few dozen turns. */
+const MAX_TICKS = 10_000
+
+/** Microtask turns until `work` settles. */
+async function ticksToSettle(work: () => Promise<unknown>): Promise<number> {
+  let settled = false
+  const run = work().finally(() => {
+    settled = true
+  })
+  let ticks = 0
+  while (!settled && ticks < MAX_TICKS) {
+    await Promise.resolve()
+    ticks++
+  }
+  await run
+  return ticks
+}
+
+/** Turns for an open by name and for a reopen of a held descriptor, each with its close. */
+async function openAndReopenTicks(driver: TmpfsDriver) {
+  const engine = new VfsEngine()
+  await engine.mount({ at: "/", driver, type: "tmpfs" })
+  const root = await engine.openRoot("/", {}, ROOT_CALLER)
+  const held = await root.open("f", { access: "read", create: true })
+  const open = await ticksToSettle(async () => {
+    const file = await root.open("f", { access: "read" })
+    await file.close()
+  })
+  const reopen = await ticksToSettle(async () => {
+    const file = await reopenOpenFile(engine, held, { access: "read" }, ROOT_CALLER)
+    await file.close()
+  })
+  await held.close()
+  await root.close()
+  return { open, reopen }
+}
+
+// Awaiting a settled hook costs one turn at an open by name and two at a reopen, whose refusal
+// cleanup runs in an async helper. A driver without the hook skips both, so any extra await on
+// the hookless path shrinks the difference.
+const OPEN_HOOK_TICKS = 1
+const REOPEN_HOOK_TICKS = 2
+
+test("a driver without hooks pays no await for them at an open or a reopen", async () => {
+  const hookless = await openAndReopenTicks(new TmpfsDriver({ rootMode: 0o755 }))
+  const hooked = await openAndReopenTicks(new SettledHookTmpfs({ rootMode: 0o755 }))
+  expect(hooked.open - hookless.open).toBe(OPEN_HOOK_TICKS)
+  expect(hooked.reopen - hookless.reopen).toBe(REOPEN_HOOK_TICKS)
 })

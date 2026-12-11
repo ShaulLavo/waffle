@@ -20,13 +20,13 @@ interface DriverUnderTest {
 }
 
 /** What a captured revision guarantees once its file changes. */
-const RevisionModel = {
+export const RevisionModel = {
   /** The revision keeps the bytes it captured. */
   FROZEN: "frozen",
   /** A read through the revision fails with `ESTALE`. */
   VALIDATED: "validated",
 } as const
-type RevisionModel = (typeof RevisionModel)[keyof typeof RevisionModel]
+export type RevisionModel = (typeof RevisionModel)[keyof typeof RevisionModel]
 
 /**
  * Where a driver's behaviour legitimately differs from tmpfs. Each field changes what a case
