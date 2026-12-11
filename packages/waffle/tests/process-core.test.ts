@@ -22,6 +22,7 @@ import {
   setSignalDisposition,
   takeSignal,
   workerProcessState,
+  type AdmittedSpawnReservation,
   type ProcessContext,
   type SpawnRequest,
   type SupervisorOptions,
@@ -29,7 +30,11 @@ import {
 import { publishSignal, requestSignal } from "../proc/signals.js"
 import { sourceGraphViolations } from "./helpers/source-graph.ts"
 import { CHILD_LIMIT_MS, SUBPROCESS_TEST_MS } from "./subprocess-caps.ts"
-import { ownedSupervisor, type OwnedSupervisor } from "./support/owned-supervisor.ts"
+import {
+  adoptDirectoryChild,
+  ownedSupervisor,
+  type OwnedSupervisor,
+} from "./support/owned-supervisor.ts"
 
 setDefaultTimeout(SUBPROCESS_TEST_MS)
 
@@ -995,20 +1000,21 @@ for (const finalizeParent of [false, true]) {
     if (finalizeParent) supervisor.observeSignal(root, 2)
     await expectRefused(spawn(request()), ProcessErrno.SRCH)
     setSignalDisposition(state, 15, SignalDisposition.HANDLE)
-    const foreground = supervisor.reserveAdmittedSpawn(root, request({ job: parent.job }), {
-      pid: foregroundPid,
-      processIdentity: foregroundState.processIdentity,
-      observation: foregroundTransport,
-      job: parent.job,
-      ...foregroundState.signals,
-    })
-    const background = supervisor.reserveAdmittedSpawn(root, request({ job: -1 }), {
-      pid: backgroundPid,
-      processIdentity: backgroundState.processIdentity,
-      observation: backgroundTransport,
-      job: backgroundJob,
-      ...backgroundState.signals,
-    })
+    const foreground = adoptDirectoryChild(
+      supervisor,
+      root,
+      request({ job: parent.job }),
+      foregroundTransport,
+      foregroundState.signals,
+    )
+    const background = adoptDirectoryChild(
+      supervisor,
+      root,
+      request({ job: -1 }),
+      backgroundTransport,
+      backgroundState.signals,
+    )
+    expect(backgroundState.job).toBe(backgroundJob)
     expect(supervisor.get(foreground)!.signalState).toBe(state)
     expect(signalDisposition(state, 15)).toBe(SignalDisposition.HANDLE)
     expect(supervisor.get(foreground)!.outcome).toBe(foregroundOutcome)
@@ -1047,36 +1053,81 @@ for (const finalizeParent of [false, true]) {
   })
 }
 
-test("admitted registration still validates identities, descriptors and supervisor lifetime", () => {
-  const { supervisor, root } = fixture()
-  claimOutcome(supervisor.get(root)!.outcome, { kind: "signaled", code: 2 })
-  expect(() =>
-    supervisor.reserveAdmittedSpawn(root, request(), {
-      pid: root,
-      processIdentity: { pid: root, parentPid: 0 },
-    }),
-  ).toThrow()
-  expect(() =>
-    supervisor.reserveAdmittedSpawn(root, request({ fds: [{ child: 0, parent: 99 }] }), {
-      processIdentity: { pid: root + 1, parentPid: root },
-    }),
-  ).toThrow()
-  expect(() =>
-    supervisor.reserveAdmittedSpawn(root, request({ job: -2 }), {
-      processIdentity: { pid: root + 1, parentPid: root },
-    }),
-  ).toThrow()
-  expect(() =>
-    supervisor.reserveAdmittedSpawn(999999, request(), {
-      processIdentity: { pid: root + 1, parentPid: root },
-    }),
-  ).toThrow()
+test("admitted registration validates its published row, job selection and supervisor lifetime", () => {
+  const { supervisor, root, transport } = fixture()
+  const rootTransport = transport(root)
+  const pid = supervisor.table.identities.pid()
+  const row = reserveDirectoryProcess(
+    rootTransport,
+    pid,
+    root,
+    supervisor.get(root)!.job,
+    root,
+    workerProcessState(rootTransport).jobSlot,
+  )
+  const refusal = (
+    parentPid: number,
+    spec: SpawnRequest,
+    reservation: Partial<AdmittedSpawnReservation> = {},
+  ) => {
+    try {
+      adoptDirectoryChild(supervisor, parentPid, spec, row, reservation)
+    } catch (error) {
+      return (error as ProcessError).errno
+    }
+  }
+  expect(refusal(root, request(), { pid: root })).toBe(ProcessErrno.INVAL)
+  expect(refusal(root, request(), { processIdentity: { pid: root, parentPid: 0 } })).toBe(
+    ProcessErrno.INVAL,
+  )
+  expect(refusal(root, request({ processKind: "thread" }))).toBe(ProcessErrno.INVAL)
+  expect(refusal(999999, request())).toBe(ProcessErrno.INVAL)
+  expect(refusal(root, request({ job: -2 }))).toBe(ProcessErrno.INVAL)
+  expect(supervisor.get(pid)).toBeUndefined()
   supervisor.dispose()
-  expect(() =>
-    supervisor.reserveAdmittedSpawn(root, request(), {
-      processIdentity: { pid: root + 1, parentPid: root },
-    }),
-  ).toThrow()
+  expect(refusal(root, request())).toBe(ProcessErrno.SRCH)
+})
+
+test("a refused adoption removes only the job it created for the child", () => {
+  const refusal = new ProcessError(ProcessErrno.AGAIN, "command programs refused")
+  let refuse = false
+  const { supervisor, root, transport } = fixture({
+    commandPrograms() {
+      if (refuse) throw refusal
+      return undefined
+    },
+  })
+  const rootTransport = transport(root)
+  const parentJob = supervisor.get(root)!.job
+  const pid = supervisor.table.identities.pid()
+  const job = supervisor.table.identities.job()
+  const row = reserveDirectoryProcess(rootTransport, pid, root, job, root)
+  refuse = true
+  expect(() => adoptDirectoryChild(supervisor, root, request({ job: -1 }), row)).toThrow(refusal)
+  expect(supervisor.job(job)).toBeUndefined()
+  expect(supervisor.job(parentJob)?.members.has(root)).toBe(true)
+  expect(supervisor.get(pid)).toBeUndefined()
+})
+
+test("supervisor disposal drains every descriptor even when a release throws", () => {
+  const failure = new Error("close failed")
+  const errors: unknown[] = []
+  const { supervisor, root } = fixture({ onError: (error) => errors.push(error) })
+  const descriptors = supervisor.get(root)!.image.descriptors
+  const released: number[] = []
+  descriptors.open({ kind: "directory", handle: 1 }, 1n, 1n, () => {
+    released.push(1)
+    throw failure
+  })
+  descriptors.open({ kind: "directory", handle: 2 }, 1n, 1n, () => {
+    released.push(2)
+  })
+  supervisor.dispose()
+  expect(released.toSorted()).toEqual([1, 2])
+  // The table drains every entry, then reports its release failures once.
+  expect(errors).toHaveLength(1)
+  expect(errors[0]).toBeInstanceOf(AggregateError)
+  expect((errors[0] as AggregateError).errors).toEqual([failure])
 })
 
 test("guest signalling authority stays with self, ancestors and the job owner", async () => {

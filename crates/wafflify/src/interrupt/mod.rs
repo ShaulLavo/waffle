@@ -15,9 +15,12 @@
 //! shared library is never turned into an executable module.
 
 mod code;
+mod growth;
 mod sections;
 pub mod signatures;
 mod types;
+
+pub(crate) use growth::Growth;
 
 use crate::MAX_INPUT_BYTES;
 use crate::functions::FunctionMap;

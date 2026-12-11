@@ -37,3 +37,48 @@ pub fn rules(wat: &str) -> Vec<&'static str> {
         .map(|rejection| rejection.rule.name())
         .collect()
 }
+
+/// A program: the suspend import, three log imports, an exported memory, `$fork` over a 64 KiB
+/// arena at 1024, and `$fork_small` over a 256-byte arena that has to grow.
+pub fn program(body: &str) -> Vec<u8> {
+    module(&format!(
+        r#"(module
+            {SUSPEND}
+            (import "env" "log" (func $log (param i32)))
+            (import "env" "log64" (func $log64 (param i64)))
+            (import "env" "logf64" (func $logf64 (param f64)))
+            (memory (export "memory") 3)
+            (func $fork (result i32) (call $suspend (i32.const 1024) (i32.const 65536)))
+            (func $fork_small (result i32) (call $suspend (i32.const 1024) (i32.const 256)))
+            {body})"#
+    ))
+}
+
+/// The operators of defined function `index` (counting imports), each as its `Debug` text.
+pub fn operators(wasm: &[u8], index: u32) -> Vec<String> {
+    use wasmparser::{Payload, TypeRef};
+    let mut imported = 0;
+    let mut defined = 0;
+    for payload in wasmparser::Parser::new(0).parse_all(wasm) {
+        match payload.expect("parse") {
+            Payload::ImportSection(reader) => {
+                let functions = reader.into_imports().filter(|import| {
+                    matches!(import.as_ref().expect("import").ty, TypeRef::Func(_))
+                });
+                imported += functions.count() as u32;
+            }
+            Payload::CodeSectionEntry(body) => {
+                if imported + defined == index {
+                    let reader = body.get_operators_reader().expect("operators");
+                    return reader
+                        .into_iter()
+                        .map(|operator| format!("{:?}", operator.expect("operator")))
+                        .collect();
+                }
+                defined += 1;
+            }
+            _ => {}
+        }
+    }
+    panic!("no function {index}");
+}

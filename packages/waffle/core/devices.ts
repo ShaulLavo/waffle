@@ -6,12 +6,11 @@ import {
   type Stream,
   type VirtualFileState,
 } from "./descriptors.js"
-import { DeviceNumber, type FileStat, type KernelEndpoint } from "./filesystem.js"
+import { DeviceNumber, ReservedDevice, type FileStat, type KernelEndpoint } from "./filesystem.js"
 import { NodeKinds } from "./node-kinds.js"
 import { SyntheticKind, SyntheticName } from "./synthetic-names.js"
 import {
   NULL_DEVICE_INODE,
-  SYNTHETIC_DEVICE,
   syntheticFileCode,
   syntheticFileInode,
   type SyntheticFileName,
@@ -79,7 +78,7 @@ export const NULL_DEVICE_PATH = "/dev/null"
 export function nullDeviceStat(): FileStat {
   return {
     kind: NodeKinds.FILE,
-    dev: SYNTHETIC_DEVICE,
+    dev: ReservedDevice.RUNTIME,
     ino: NULL_DEVICE_INODE,
     nlink: 1,
     size: 0,

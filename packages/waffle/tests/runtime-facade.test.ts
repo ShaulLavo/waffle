@@ -484,7 +484,6 @@ test.each(["filesystem", "process", "supervisor"] as const)(
           "dispose",
           // Embedders spawn only through the process owner.
           "spawn",
-          "reserveSpawn",
           "reserveAdmittedSpawn",
         ],
       },

@@ -12,8 +12,11 @@ export type KernelRequestBody = KernelWorkerRequest extends infer R
     : never
   : never
 
-/** A filesystem kernel host with tmpfs at `/` and procfs at `/proc`, disposed by `cleanup`. */
-export async function procfsKernelHost(cleanup: (() => unknown)[]) {
+/**
+ * A filesystem kernel host with tmpfs at `/` and procfs at `/proc`, disposed by `cleanup`.
+ * `memoryBytes` is the page's memory budget, as the page passes it at start.
+ */
+export async function procfsKernelHost(cleanup: (() => unknown)[], memoryBytes?: number) {
   const host = new VfsKernelWorkerHost()
   let next = 1
   const call = async (body: KernelRequestBody): Promise<KernelWorkerResponse> =>
@@ -25,6 +28,7 @@ export async function procfsKernelHost(cleanup: (() => unknown)[]) {
         { at: "/", type: "tmpfs", rootMode: 0o755 },
         { at: "/proc", type: "procfs", createMountPoint: true },
       ],
+      ...(memoryBytes === undefined ? {} : { memoryBytes }),
     },
   })
   expect(init.ok).toBe(true)

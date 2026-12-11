@@ -69,7 +69,7 @@ import { checkedWaitFlags, ProcessErrno, ProcessError, Signal } from "../proc/ty
 import type { RuntimeWorkerMessage } from "../browser/worker.ts"
 import type { SignalStopWorkerRequest } from "./fixtures/signal-stop-worker.ts"
 import { standaloneRuntimeProcess } from "./fixtures/standalone-runtime-process.ts"
-import { compileWat, createStopRuntime } from "./fixtures/stop-runtime.ts"
+import { compileWat, createPreview1Runtime } from "./fixtures/preview1-runtime.ts"
 import { makeS2a2OwnerEnv, mountS2a2OwnerService } from "./fixtures/s2a2-harness.ts"
 import { TestVfs } from "./vfs-test-fs.ts"
 
@@ -596,7 +596,7 @@ describe("P1 #1: real same-PID exec with pending caught SIGTSTP at commit bounda
       compileWat("s5-r3-execer.wat", execerWat),
       compileWat("s5-r3-parent.wat", parentWat),
     ])
-    const runtime = createStopRuntime()
+    const runtime = createPreview1Runtime()
     cleanup.push(() => runtime.dispose())
     await runtime.filesystem.writeFile("/bin/succ", succBytes, { mode: 0o755 })
     await runtime.filesystem.writeFile("/bin/execer", execerBytes, { mode: 0o755 })

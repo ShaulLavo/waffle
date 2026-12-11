@@ -15,6 +15,8 @@ import { PinWordRegistry } from "../kernel/slot-table.js"
 import { RuntimeViewHost } from "../ownership/runtime-view.js"
 import { ProcfsDriver } from "../procfs.js"
 import { ProcfsSource } from "../kernel/procfs-source.js"
+import { workerClock } from "../kernel/kernel-clock.js"
+import { kernelProcfsSystem } from "./kernel-procfs-system.js"
 import {
   PublicRootedHandle,
   getOwnedRootedInternals,
@@ -239,6 +241,8 @@ export class VfsKernelWorkerHost {
       this.emitEvent?.({ type: "last-ref-drop", drop })
     }
     this.processTable = new FsContextTable(this.engine, {
+      // `/proc` reads the same clock: start times, `uptime` and `btime` share one boot.
+      clock: workerClock,
       pinRegistry: this.pinRegistry,
       onLastFdClosed,
       onLastRef,
@@ -801,6 +805,10 @@ export class VfsKernelWorkerHost {
       this.devfsBootTimeNs = config.devfsBootTimeNs
     }
     if (config.tmpfsBytes !== undefined) this.tmpfsBudget = new TmpfsBudget(config.tmpfsBytes)
+    const memory = config.memoryBytes
+    if (memory !== undefined && (!Number.isSafeInteger(memory) || memory <= 0)) {
+      throw new VfsErrnoError(Errno.EINVAL, "The memory budget must be a positive byte count")
+    }
     const mounts = config.mounts
     for (const spec of mounts) {
       if (spec.type === DriverKind.DISKFS) diskWorkspaceId(spec)
@@ -846,7 +854,9 @@ export class VfsKernelWorkerHost {
     if (spec.type === DriverKind.PROCFS || spec.type === DriverKind.DEVFS) {
       const driver =
         spec.type === DriverKind.PROCFS
-          ? new ProcfsDriver(this.procfs)
+          ? new ProcfsDriver(this.procfs, {
+              system: kernelProcfsSystem(workerClock, config.memoryBytes),
+            })
           : new DevfsDriver({
               bootTimeNs: this.devfsBootTimeNs,
               ttyTable: (caller) => this.ttyTables.get(caller.contextKey),

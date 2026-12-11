@@ -36,10 +36,12 @@ for one method. That is not worth it.
 
 ## Fix
 
-The uutils programs read the type from `rustix`, which they already depend on. On
+The uutils programs stat through `rustix`, which they already depend on. On
 `target_os = "wasi"`, `rustix::fs::lstat` (or `stat` when following links) returns libc's
-`st_mode`, and `rustix::fs::FileType::from_raw_mode` gives `Fifo`, `Socket`, `CharacterDevice` or
-`BlockDevice`. uucore already uses `rustix::fs::Stat` for `FileInformation` on wasi.
+`st_mode`. rustix 1.1 has no `FileType::Fifo` or `FileType::Socket` on WASI (its libc backend
+leaves them out, with a TODO to use WASI's `S_IFIFO`), so the programs classify `st_mode & S_IFMT`
+with the `libc` crate's `S_IFIFO`, `S_IFSOCK`, `S_IFCHR` and `S_IFBLK`, which match wasi-libc's.
+uucore already uses `rustix::fs::Stat` for `FileInformation` on wasi.
 
 Programs stat again only when std's `FileType` is not a file, directory or symlink, so ordinary
 listings cost no extra call.
@@ -50,17 +52,19 @@ listings cost no extra call.
    permission bits.
 2. **uu_ls** (`src/uu/ls/src/display.rs`, `colors.rs`): `classify_file` and the color indicators ask
    uucore's wasi branch for FIFOs and sockets, so `ls -F` adds `|` and `=`.
-3. **uutils-find** (`src/find/matchers/entry.rs`): `FileType::from` on wasi asks the same for an
-   entry that is not a file, directory or symlink, so `-type p`, `-type s`, `-type c` and `-type b`
-   match.
+3. **uutils-find** (`src/find/matchers/entry.rs`, `type_matcher.rs`, `printf.rs`): on wasi, one
+   `FileType::of` conversion stats an entry whose type std reports as unknown, and the walk,
+   `-xtype` and `-printf %Y` all use it, so `-type`, `-xtype` and `%y`/`%Y` name `p`, `s`, `c` and
+   `b`. Done in the find patch.
 
 Each patch is written against the pinned revision, so it can go upstream unchanged.
 
 Until upstream takes them, our program builds carry the patches the way they carry other uutils
 adaptations, each with a row and section in `docs/bun-patches.md`:
 
-- `find`: the vendored `packages/findutils/vendor/uutils-find` gains the `entry.rs` change, in its
-  existing `wasi.patch` and patch row.
+- `find`: the vendored `packages/findutils/vendor/uutils-find` carries the `entry.rs`,
+  `printf.rs` and `type_matcher.rs` changes and a wasi-only `libc` dependency, in its existing `wasi.patch` and
+  patch row. Done.
 - `ls`: `uu_ls` is an unchanged git dependency today. It moves to a vendored copy with a `wasi.patch`,
   as `uutils-env` is, or to an owned dependency patch, as the checksum entries are. `uucore`'s change
   goes the same way. The row records the upstream revision and the change.

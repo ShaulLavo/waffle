@@ -143,6 +143,7 @@ test("WASI duplicates really share the seek cursor, append flags, and lifetime",
 test("core uses only the filesystem contract and accepts a zero-valued opaque handle", () => {
   const record = {
     kind: "file",
+    dev: 1,
     ino: 89,
     nlink: 1,
     size: 4,

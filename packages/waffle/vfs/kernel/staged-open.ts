@@ -1015,7 +1015,7 @@ export async function collectStagedVfsEntries(
       })
       continue
     }
-    if (fds.holdsRing(entry.ofd)) {
+    if (fds.relaysBySlot(entry.ofd)) {
       vfsEntries.push({
         fd: entry.fd,
         resource: ENDPOINT_RESOURCE,

@@ -1,17 +1,25 @@
 import wabt from "wabt"
 import { createRuntime, type Runtime } from "../../runtime.js"
 
-/** The wabt feature flags `parseWat` takes; wabt does not export their type. */
-type WatFeatures = Parameters<Awaited<ReturnType<typeof wabt>>["parseWat"]>[2]
+/** Compile a WAT guest, which may use shared memory and the bulk memory instructions. */
+export async function compileWat(name: string, wat: string): Promise<Uint8Array<ArrayBuffer>> {
+  const compiler = await wabt()
+  const parsed = compiler.parseWat(name, wat, { threads: true, bulk_memory: true })
+  try {
+    return new Uint8Array(parsed.toBinary({ log: false }).buffer.slice(0))
+  } finally {
+    parsed.destroy()
+  }
+}
 
 /** A memory-backed runtime whose `preview1` adapter runs each program in the preview1 guest Worker. */
-export function preview1Runtime(): Runtime {
+export function createPreview1Runtime(): Runtime {
   const runtime = createRuntime({
+    filesystem: { storage: "memory" },
     workers: {
       fs: new URL("../../browser/fs-worker.ts", import.meta.url),
       processOwner: new URL("../../browser/process-owner-worker.ts", import.meta.url),
     },
-    filesystem: { storage: "memory" },
   })
   runtime.registerAdapter("preview1", (context, service) =>
     service.launchWorker(context, {
@@ -25,19 +33,4 @@ export function preview1Runtime(): Runtime {
     }),
   )
   return runtime
-}
-
-/** Compile a WAT guest to a module binary. */
-export async function compileWat(
-  name: string,
-  wat: string,
-  features: WatFeatures = {},
-): Promise<Uint8Array<ArrayBuffer>> {
-  const compiler = await wabt()
-  const module = compiler.parseWat(name, wat, features)
-  try {
-    return new Uint8Array(module.toBinary({}).buffer)
-  } finally {
-    module.destroy()
-  }
 }

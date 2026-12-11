@@ -13,7 +13,6 @@ import {
   setAdd,
   unlistenAbort,
 } from "../../proc/intrinsics.ts"
-import type { PipeEndpointHandle } from "../../proc/pipes.js"
 import { controlWait, type ControlCells } from "../../proc/control.js"
 import { selectOutcome } from "../../proc/outcome.js"
 import { isCollectedProcess } from "../../proc/directory.js"
@@ -411,12 +410,6 @@ export function captureNetworkPort(
     closed = true
     closePort(port)
   }
-}
-
-export async function attachStartupStderr(handle: PipeEndpointHandle): Promise<() => void> {
-  const { attachPipeEndpoint } = await import("../../proc/pipes.js")
-  const endpoint = attachPipeEndpoint(handle)
-  return () => endpoint.close()
 }
 
 export async function attachWorkerSockets(
