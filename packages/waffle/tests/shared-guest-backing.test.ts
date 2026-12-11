@@ -184,6 +184,16 @@ test("L3 kill before transfer cancels reserved admission, never a launched possi
   expect(runtime.snapshot().reservedBytes).toBe(heapBytes)
 })
 
+test("a no-agent rollback of a launch no outcome sealed seals admission and retires", async () => {
+  const { runtime, backing } = setup()
+  // The main image's admission was refused after its backing was created: nothing launched.
+  backing.alias(1).abortBeforeTransfer()
+  await backing.fence({ kind: "no-agent" })
+  expect(() => backing.alias(2)).toThrow("sealed")
+  expect(backing.retire()).toEqual({ kind: "awaiting-collection" })
+  expect(runtime.snapshot()).toMatchObject({ awaitingReleaseBytes: heapBytes, debtBytes: 0 })
+})
+
 test("L3 uncertain transfer cannot abort, repeated failure retains only one heap holder", async () => {
   const { runtime, backing } = setup()
   const initial = backing.alias(1)
