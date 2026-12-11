@@ -1,7 +1,6 @@
 import assert from "node:assert/strict"
 import { test } from "bun:test"
 import { createRuntime } from "@waffle-os/runtime"
-import { basePackages } from "../../base/src/index.ts"
 import {
   runFamilyAcceptance,
   type FamilyAcceptanceSession,
@@ -167,8 +166,14 @@ async function proveCommandCwd(session: FamilyAcceptanceSession) {
   }
 }
 
+test("picking by name or alias selects the canonical program paths", () => {
+  assert.deepEqual(
+    diffutils.pick("diff", "/bin/cmp").programs.map((program) => program.path),
+    ["/usr/bin/diff", "/usr/bin/cmp"],
+  )
+})
+
 test("optional GNU diffutils catalog loads lazily and runs through Waffle", async () => {
-  assert.ok(basePackages.every((pkg) => pkg.name !== diffutils.name))
   const runtime = createRuntime({
     workers: { fs: new URL("../../waffle/browser/fs-worker.ts", import.meta.url) },
     filesystem: {

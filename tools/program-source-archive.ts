@@ -128,6 +128,103 @@ export function wasmBuildToolsAt(repoRoot: string): string[] {
   return REQUIRED_WASM_BUILD_TOOLS.concat(importedToolPaths(REQUIRED_WASM_BUILD_TOOLS, read))
 }
 
+/**
+ * The first-party preparing step. A family whose build imports it runs the native wafflify CLI on
+ * every staged program, so its archive carries the step, the runtime source the step loads, and the
+ * CLI's Cargo workspace with vendored dependencies. A family archived before the step never
+ * imported it, so its archive stays valid without them.
+ */
+export const PREPARING_STEP = "tools/program-wafflify.ts"
+const PREPARING_CRATES_MANIFEST = "crates/Cargo.toml"
+export const PREPARING_CRATES_LOCK = "crates/Cargo.lock"
+const PREPARING_STEP_IMPORT = /["'](?:\.\.\/)+tools\/program-wafflify\.ts["']/
+/** `require("../packages/waffle/x.ts")`: the step loads runtime source lazily, by literal path. */
+const LITERAL_REQUIRE = /\brequire\s*\(\s*["']([^"']+)["']\s*\)/g
+const NON_LITERAL_REQUIRE = /\brequire\s*\(\s*(?!["'])/
+/** Relative static, re-export and literal dynamic imports, type-only ones included. */
+const RELATIVE_IMPORT = /\b(?:from|import)\s*\(?\s*["'](\.{1,2}\/[^"']+)["']/g
+
+type ReadSource = (path: string) => Uint8Array | undefined
+
+function sourceText(read: ReadSource, path: string): string | undefined {
+  const bytes = read(path)
+  return bytes ? Buffer.from(bytes).toString("utf8") : undefined
+}
+
+/** Whether the family's build runs the preparing step: one of its TypeScript files imports it. */
+export function familyRunsPreparingStep(
+  paths: Iterable<string>,
+  sourceDirectory: string,
+  read: ReadSource,
+): boolean {
+  for (const path of paths) {
+    if (!path.startsWith(`${sourceDirectory}/`) || !path.endsWith(".ts")) continue
+    if (PREPARING_STEP_IMPORT.test(sourceText(read, path) ?? "")) return true
+  }
+  return false
+}
+
+/** A relative specifier's repository path, or the `.ts` source a runtime `.js` specifier names. A
+ * missing file is still returned, so the completeness check names it. */
+function resolveSourceImport(from: string, specifier: string, read: ReadSource): string {
+  const target = posix.normalize(posix.join(posix.dirname(from), specifier))
+  if (read(target) || !target.endsWith(".js")) return target
+  return `${target.slice(0, -".js".length)}.ts`
+}
+
+/** The runtime modules the step's tools require by literal path, and their relative imports. */
+function requiredRuntimeSources(tools: readonly string[], read: ReadSource): string[] {
+  const pending: string[] = []
+  for (const tool of tools) {
+    const source = sourceText(read, tool) ?? ""
+    assert.ok(
+      !NON_LITERAL_REQUIRE.test(source),
+      `${tool}: non-literal require; the archive's runtime sources cannot be derived`,
+    )
+    for (const match of source.matchAll(LITERAL_REQUIRE))
+      pending.push(resolveSourceImport(tool, match[1]!, read))
+  }
+  const seen = new Set<string>()
+  for (let path = pending.pop(); path !== undefined; path = pending.pop()) {
+    if (seen.has(path)) continue
+    seen.add(path)
+    for (const match of (sourceText(read, path) ?? "").matchAll(RELATIVE_IMPORT))
+      pending.push(resolveSourceImport(path, match[1]!, read))
+  }
+  return Array.from(seen).sort(lexCompare)
+}
+
+/** What the preparing step needs, derived from the archived step itself rather than listed. */
+export interface PreparingStepInputs {
+  /** The step, the tools it imports, and the runtime source it loads. */
+  readonly files: readonly string[]
+  /** The CLI workspace's manifest and lock. */
+  readonly workspace: readonly string[]
+  /** The CLI workspace's member directories, as its manifest names them. */
+  readonly members: readonly string[]
+}
+
+export function preparingStepInputs(read: ReadSource): PreparingStepInputs {
+  assert.ok(read(PREPARING_STEP), `${PREPARING_STEP} is missing`)
+  const tools = [PREPARING_STEP].concat(importedToolPaths([PREPARING_STEP], read))
+  const workspace = sourceText(read, PREPARING_CRATES_MANIFEST)
+  assert.ok(workspace, `${PREPARING_CRATES_MANIFEST} is missing`)
+  const members = parseCargoWorkspacePaths(workspace).members.map(
+    (member) => `${posix.dirname(PREPARING_CRATES_MANIFEST)}/${member}`,
+  )
+  return {
+    files: tools.concat(requiredRuntimeSources(tools, read)),
+    workspace: [PREPARING_CRATES_MANIFEST, PREPARING_CRATES_LOCK],
+    members,
+  }
+}
+
+/** The repository paths a preparing family's archive carries: files and whole member directories. */
+function preparingStepPaths(inputs: PreparingStepInputs | undefined): string[] {
+  if (!inputs) return []
+  return inputs.files.concat(inputs.workspace, inputs.members)
+}
+
 export interface FileDigestRecord {
   readonly path: string
   readonly bytes: number
@@ -436,6 +533,19 @@ function rootCargoWorkspaceSharedPaths(
   const parsed = parseCargoWorkspacePaths(rootCargoBytes.toString("utf8"))
   if (!packageInRootCargoWorkspace(sourceDirectory, parsed.members)) return []
   return Array.from(new Set(parsed.members.concat(parsed.patchPaths))).sort(lexCompare)
+}
+
+/** The preparing step's inputs at `commit`, when the family's tracked files import the step. */
+function preparingInputsAt(
+  repoRoot: string,
+  commit: string,
+  sourceDirectory: string,
+  pkgFiles: readonly { readonly path: string }[],
+): PreparingStepInputs | undefined {
+  const read = (path: string) => gitShowBytesIfExists(repoRoot, commit, path)
+  const paths = pkgFiles.map((item) => item.path)
+  if (!familyRunsPreparingStep(paths, sourceDirectory, read)) return undefined
+  return preparingStepInputs(read)
 }
 
 export function sharedBuildPaths(hasCargo: boolean): string[] {
@@ -1225,7 +1335,15 @@ function mergeVendoredRecords(
   }
 }
 
-function collectCargoDependencyArchives(options: BuildCorrespondingSourceOptions): {
+/**
+ * Vendors the family's Cargo graphs and, for a preparing family, the wafflify CLI's workspace. The
+ * CLI is a build tool: its crates build the transform, never the program, so they stay out of the
+ * family's Cargo graphs and license closure and only their sources ship.
+ */
+function collectCargoDependencyArchives(
+  options: BuildCorrespondingSourceOptions,
+  preparing: boolean,
+): {
   readonly manifests: ResolvedCargoManifest[]
   readonly records: DependencyArchiveRecord[]
   readonly entries: TarEntry[]
@@ -1238,13 +1356,20 @@ function collectCargoDependencyArchives(options: BuildCorrespondingSourceOptions
     options.cargoMetadataCache,
     options.artifacts,
   )
-  if (manifests.length === 0) return { manifests: [], records: [], entries: [], vendorConfig: null }
+  const vendoredLocks = manifests.map(({ manifestPath, lockPath }) => ({ manifestPath, lockPath }))
+  if (preparing)
+    vendoredLocks.push({
+      manifestPath: resolve(options.repoRoot, PREPARING_CRATES_MANIFEST),
+      lockPath: resolve(options.repoRoot, PREPARING_CRATES_LOCK),
+    })
+  if (vendoredLocks.length === 0)
+    return { manifests: [], records: [], entries: [], vendorConfig: null }
 
   const recordsByPath = new Map<string, DependencyArchiveRecord>()
   const entriesByPath = new Map<string, TarEntry>()
   const gitStanzas: string[] = []
 
-  for (const manifest of manifests) {
+  for (const manifest of vendoredLocks) {
     const vendored = vendorCargoManifest(options.repoRoot, manifest.manifestPath, manifest.lockPath)
     mergeVendoredRecords(recordsByPath, vendored.records)
     for (const entry of vendored.entries) entriesByPath.set(entry.path, entry)
@@ -1589,7 +1714,16 @@ export function buildCorrespondingSourceArchive(
     options.sourceCommit,
     options.sourceDirectory,
   )
-  const sharedPaths = sharedBuildPaths(hasPkgCargo).concat(workspaceMemberPaths)
+  const preparing = preparingInputsAt(
+    options.repoRoot,
+    options.sourceCommit,
+    options.sourceDirectory,
+    pkgFiles,
+  )
+  const sharedPaths = sharedBuildPaths(hasPkgCargo).concat(
+    workspaceMemberPaths,
+    preparingStepPaths(preparing),
+  )
   const sharedFiles = listTrackedFiles(options.repoRoot, options.sourceCommit, sharedPaths)
   const allTracked = new Map<string, number>()
   for (const item of pkgFiles.concat(sharedFiles)) allTracked.set(item.path, item.mode)
@@ -1639,7 +1773,7 @@ export function buildCorrespondingSourceArchive(
   const sourceLicenses = sourceLicenseTexts(options.packageName, options.sourceDirectory, fileBytes)
   tarEntries.push(...sourceLicenses.entries)
 
-  const cargoDeps = collectCargoDependencyArchives(options)
+  const cargoDeps = collectCargoDependencyArchives(options, preparing !== undefined)
   const prepared = collectPreparedProducerSources(options, cargoDeps.manifests, allTracked)
   const npmDeps = collectNpmDependencyArchives(options)
   const dependencyArchives = cargoDeps.records
@@ -1772,6 +1906,45 @@ function packageReferencesProgramLocales(
     if (text.includes("tools/program-locales/")) return true
   }
   return false
+}
+
+/** Whether the archived family's build imports the preparing step. */
+function archivedFamilyPrepares(
+  entries: ReadonlyMap<string, Buffer>,
+  manifest: CorrespondingSourceManifest,
+): boolean {
+  const read = (path: string) => entries.get(`repo/${path}`)
+  const paths = manifest.buildInputs.map((item) => item.path)
+  return familyRunsPreparingStep(paths, manifest.sourceDirectory, read)
+}
+
+/** A family that prepares its programs ships the step, the runtime source it loads, and the CLI's
+ * workspace, every member and the vendored crates its lock names. */
+function assertPreparingStepCompleteness(
+  entries: ReadonlyMap<string, Buffer>,
+  inputPaths: ReadonlySet<string>,
+  manifest: CorrespondingSourceManifest,
+  packageName: string,
+): void {
+  if (!archivedFamilyPrepares(entries, manifest)) return
+  assert.ok(
+    inputPaths.has(PREPARING_STEP),
+    `${packageName}: corresponding source missing the preparing step ${PREPARING_STEP}`,
+  )
+  const inputs = preparingStepInputs((path) => entries.get(`repo/${path}`))
+  const required = inputs.files.concat(
+    inputs.workspace,
+    inputs.members.map((member) => `${member}/Cargo.toml`),
+  )
+  for (const path of required)
+    assert.ok(
+      inputPaths.has(path),
+      `${packageName}: corresponding source missing preparing-step input ${path}`,
+    )
+  assert.ok(
+    manifest.cargoVendorConfig,
+    `${packageName}: corresponding source missing deps/cargo/config.toml for the wafflify CLI`,
+  )
 }
 
 function assertCargoWorkspaceCompleteness(
@@ -2266,6 +2439,7 @@ function assertBuildInputCompleteness(
       )
     }
   }
+  if (hasWasm) assertPreparingStepCompleteness(entries, inputPaths, manifest, packageName)
   assertToolchainIdentityMatchesArchive(entries, manifest, packageName, hasWasm)
   if (packageReferencesProgramLocales(entries, manifest)) {
     for (const required of REQUIRED_LOCALE_FILES) {
@@ -2582,8 +2756,10 @@ function isActiveCargoLockForArchive(
   builtWasms: ReadonlySet<string>,
   repoPaths: readonly string[],
   rootInWorkspace: boolean,
+  preparing: boolean,
 ): boolean {
   if (lockPath.startsWith("prepared/")) return true
+  if (lockPath === PREPARING_CRATES_LOCK) return preparing
   if (lockPath === "Cargo.lock") return rootInWorkspace
   const prefix = `${manifest.sourceDirectory}/`
   if (!lockPath.startsWith(prefix)) return false
@@ -2603,6 +2779,7 @@ function assertActiveCargoLocksVendored(
   packageName: string,
 ): void {
   if (!manifest.cargoVendorConfig) return
+  const preparing = archivedFamilyPrepares(entries, manifest)
   const rootCargoText = entries.get("repo/Cargo.toml")?.toString("utf8")
   const rootInWorkspace = rootCargoText
     ? packageInRootCargoWorkspace(
@@ -2624,6 +2801,7 @@ function assertActiveCargoLocksVendored(
       builtWasms,
       repoPaths,
       rootInWorkspace,
+      preparing,
     )
     if (!active) continue
     const lockEntryPath = lock.path.startsWith("prepared/") ? lock.path : `repo/${lock.path}`
@@ -2764,10 +2942,11 @@ function assertGitTreeCompleteness(
     receipt.sourceCommit,
     sourceDirectory,
   )
+  const preparing = preparingInputsAt(repoRoot, receipt.sourceCommit, sourceDirectory, pkgFiles)
   const expectedShared = listTrackedFiles(
     repoRoot,
     receipt.sourceCommit,
-    sharedBuildPaths(hasPkgCargo).concat(workspacePaths),
+    sharedBuildPaths(hasPkgCargo).concat(workspacePaths, preparingStepPaths(preparing)),
   )
   const byPath = new Map(manifest.buildInputs.map((item) => [item.path, item]))
   for (const tracked of pkgFiles.concat(expectedShared)) {

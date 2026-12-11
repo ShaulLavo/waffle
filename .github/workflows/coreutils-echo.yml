@@ -30,6 +30,7 @@ jobs:
         with:
           toolchain: 1.98.1
           targets: wasm32-wasip1
+      - uses: ./.github/actions/wafflify-cli
       - name: Restore exact shared runtime network asset
         uses: actions/cache/restore@v4
         id: network

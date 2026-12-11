@@ -24,6 +24,11 @@ start with [Getting started](getting-started.md).
 | `@waffle-os/runtime/workers/*`      | Non-Vite bundlers         | Explicit worker entries (`./workers/fs`, `./workers/preview1`, `./workers/notification`, `./workers/gpu`)                                                                                                                                |
 | `@waffle-os/runtime/tooling`        | Build scripts             | `wasiBuildConfiguration`, `stageProgram`, `verifyWasiGuest`, `stripWasmNames`                                                                                                                                                            |
 
+`stageProgram` optimizes and strips a program, and takes an optional `prepare` step that runs on
+the stripped bytes. Waffle's own families pass a step that prepares each program at build time.
+A family built without one ships stripped bytes, which the runtime instruments with its interrupt
+rewriter when the program first loads.
+
 Isolated test harnesses live under `@waffle-os/runtime/testing/*`. For program preload, on-demand installation, picks, and removal, see [Configure program loading](guides/configure-program-loading.md). See [Networking](network.md) for loopback TCP and relays.
 
 ## WASI adapter and filesystem contract

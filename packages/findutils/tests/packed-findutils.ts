@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process"
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { resolve } from "node:path"
 import assert from "node:assert/strict"
@@ -9,7 +9,7 @@ import {
   withProgramAcceptance,
   type FamilyAcceptanceSession,
 } from "../../../tools/family-acceptance.ts"
-import { packProgramPackage } from "../../../tools/program-package.ts"
+import { packProgramPackage, readPackedProgram } from "../../../tools/program-package.ts"
 
 const root = resolve(import.meta.dirname, "../../..")
 const packageRoot = resolve(root, "packages/findutils")
@@ -21,15 +21,25 @@ function scratchBase(): string {
   return base
 }
 
-function loadPackedFindutils(archive: string, extractDir: string): ProgramPackage {
+async function loadPackedFindutils(archive: string, extractDir: string): Promise<ProgramPackage> {
   execFileSync("tar", ["-xzf", archive, "-C", extractDir], { stdio: "pipe" })
-  const findBytes = readFileSync(resolve(extractDir, "package/dist/find.wasm"))
-  const xargsBytes = readFileSync(resolve(extractDir, "package/dist/xargs.wasm"))
+  const find = await readPackedProgram(extractDir, "find")
+  const xargs = await readPackedProgram(extractDir, "xargs")
   return {
     name: "findutils-packed",
     programs: [
-      { path: "/usr/bin/find", aliases: ["/bin/find"], source: async () => findBytes },
-      { path: "/usr/bin/xargs", aliases: ["/bin/xargs"], source: async () => xargsBytes },
+      {
+        path: "/usr/bin/find",
+        aliases: ["/bin/find"],
+        prepared: find.prepared,
+        source: async () => find.bytes,
+      },
+      {
+        path: "/usr/bin/xargs",
+        aliases: ["/bin/xargs"],
+        prepared: xargs.prepared,
+        source: async () => xargs.bytes,
+      },
     ],
   }
 }
@@ -53,7 +63,7 @@ export async function withPackedFindutils(
       },
     })
     try {
-      const packages = [loadPackedFindutils(archive, scratch)].concat(extra)
+      const packages = [await loadPackedFindutils(archive, scratch)].concat(extra)
       await withProgramAcceptance({ runtime, workerUrl, packages }, verify)
     } finally {
       await runtime.dispose()

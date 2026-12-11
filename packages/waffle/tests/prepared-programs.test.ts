@@ -241,6 +241,35 @@ for (const order of [
     expect((await runtime.spawn("/bin/plain", ["/hello"]).result).exit).toEqual(refused)
   })
 
+test("registration checks a frozen copy of the receipt, not the page's object", async () => {
+  const { bytes, receipt } = await prepare(wasiCat())
+  const page = structuredClone(receipt) as { -readonly [K in keyof PreparedReceipt]: unknown }
+  const started = await installCat(bytes, page)
+  // Changed after registration and before the first exec, which is when the loader reads it.
+  page.output = { bytes: 1, sha256: "0".repeat(64) }
+  page.revision = WAFFLIFY_REVISION + 1
+  const result = await started.spawn("/bin/cat", ["/hello"]).result
+  expect(result.exit).toMatchObject({ kind: "exited", code: 0 })
+})
+
+test("a receipt that is not plain data is a TypeError at registration", async () => {
+  const { bytes, receipt } = await prepare(wasiCat())
+  runtime = createRuntime()
+  runtime.registerAdapter("cat", programLauncher(runtime))
+  const prepared = { ...receipt, profile: () => InterruptProfile.Ordinary } as never
+  expect(() =>
+    runtime!.registerProgram("/bin/cat", { adapter: "cat", source: async () => bytes, prepared }),
+  ).toThrow(TypeError)
+})
+
+test("a receipt that refers back to itself registers, and its program is refused at exec", async () => {
+  const { bytes, receipt } = await prepare(wasiCat())
+  const cyclic: Record<string, unknown> = { ...receipt }
+  cyclic.self = cyclic
+  const started = await installCat(bytes, cyclic)
+  expect((await started.spawn("/bin/cat", ["/hello"]).result).exit).toEqual(refused)
+})
+
 test("a receipt from another tool revision names the rebuild", async () => {
   const { bytes, receipt } = await prepare(wasiCat())
   const stale = { ...receipt, revision: WAFFLIFY_REVISION + 1 }

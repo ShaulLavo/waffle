@@ -31,6 +31,7 @@ import {
   workspaceRoot,
 } from "./build-config.ts"
 import { generateDiffutilsNotices } from "./notices.ts"
+import { wafflifyPreparation } from "../../../tools/program-wafflify.ts"
 
 export { packageRoot, source, workspaceRoot } from "./build-config.ts"
 const patch = resolve(packageRoot, "patches/gnu-wasi.patch")
@@ -170,7 +171,9 @@ interface ProgramSize {
 function stageGuest(program: "diff" | "cmp", sdk: string): ProgramSize {
   const guest = resolve(releaseDirectory, program)
   const destination = resolve(packageRoot, `dist/${program}.wasm`)
-  const derivation = stageProgram(guest, destination, { sdk, commandCwd: "shared" })
+  const derivation = stageProgram(guest, destination, { sdk, commandCwd: "shared" }, undefined, {
+    prepare: wafflifyPreparation,
+  })
   return {
     rawBytes: derivation.input.bytes,
     strippedBytes: derivation.output.bytes,

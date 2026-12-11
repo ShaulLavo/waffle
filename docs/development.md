@@ -55,6 +55,20 @@ The archive tests verify the cached files against the package pins and rebuild
 from the extracted archives offline. Set `WAFFLE_UPSTREAM_CACHE` to reuse an
 existing SHA-256-addressed source cache.
 
+A program family's index needs its built programs. Each `src/index.ts` imports the receipt its
+build writes beside every program through the package-private specifier `#prepared/<name>`.
+The family's `package.json` `imports` field resolves it to `dist/<name>-prepared.ts`
+(`assets/python-prepared.ts` for Python), so until the family is built the index fails to load.
+Build the family with `bun run --cwd packages/<family> prepare:package`. The build prepares each
+program with the `wafflify` CLI, built with Cargo from `crates/`, or the binary
+`WAFFLIFY_EXECUTABLE` names.
+
+`bun run programs:check` typechecks the family sources before any family is built: there,
+`tools/tsconfig.programs.json` maps `#prepared/*` to the type stub `tools/prepared-module.d.ts`,
+which declares the runtime's `PreparedReceipt`. That stub exists only for the typecheck. After a
+family is built, `bun run programs:check-prepared` checks the generated modules themselves against
+`PreparedReceipt`, without the stub.
+
 ## Run the browser suites
 
 Serve Safari and iOS performance runs over HTTPS or a loopback HTTP origin. Plaintext HTTP
