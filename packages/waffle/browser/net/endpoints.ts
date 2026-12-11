@@ -663,15 +663,24 @@ export class KernelSocketEndpoint {
     }
     // Linux's tcp_poll and unix_poll: readable once receives are shut, writable once sends are
     // shut, and hung up when both are, a reset or a Unix stream peer's close shutting both.
-    const bothShut = this.peerReset || (this.peerClosed && this.domain === NetDomain.UNIX)
-    const recvShut = this.peerEnded || this.shutRd || bothShut
-    const sendShut = this.shutWr || bothShut
+    const recvShut = this.peerEnded || this.shutRd || this.bothShut()
+    const sendShut = this.sendsShut()
     const readable = this.recvQueue.length > 0 || recvShut || this.soError !== 0
     // unix_writable looks only at send room, where tcp_poll also reports OUT once sends are shut.
     const shutWritable = sendShut && this.domain !== NetDomain.UNIX
     const writable = shutWritable || this.transportWritableNow() || this.soError !== 0
     const hangup = recvShut && sendShut
     return { readable, writable, hangup, error: this.soError !== 0 }
+  }
+
+  /** A reset, or a Unix stream peer's close, shuts both directions, as Linux's SHUTDOWN_MASK. */
+  private bothShut(): boolean {
+    return this.peerReset || (this.peerClosed && this.domain === NetDomain.UNIX)
+  }
+
+  /** Sends are shut, by `SHUT_WR` or by both directions shutting: Linux's SEND_SHUTDOWN. */
+  sendsShut(): boolean {
+    return this.shutWr || this.bothShut()
   }
 
   private transportWritableNow(): boolean {
@@ -1010,8 +1019,8 @@ export class KernelSocketEndpoint {
       return { kind: SocketCallResult.Error, errno: EBADF }
     if (this.state !== SocketState.Connected || !this.transport)
       return { kind: SocketCallResult.Error, errno: ENOTCONN }
-    // A pending error went first, through takeSendError; a shut or reset socket then fails EPIPE.
-    if (this.shutWr || this.peerReset) return { kind: SocketCallResult.Error, errno: EPIPE }
+    // A pending error went first, through takeSendError; a socket whose sends are shut fails EPIPE.
+    if (this.sendsShut()) return { kind: SocketCallResult.Error, errno: EPIPE }
     // A TCP peer that closed takes the bytes and answers with a reset, as Linux's peer does.
     if (this.peerClosed && this.domain !== NetDomain.UNIX) {
       this.resetByPeer()

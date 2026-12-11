@@ -157,7 +157,7 @@ export interface WasiOptions {
   wait?(word: ControlCells, expected: number, milliseconds: number): void
   /** Per-image signal dispatcher for interruptible blocking WASI / `runtime_fs` imports. */
   signalDispatcher?: SignalDispatcherHandle
-  /** Canonical `SIGPIPE` publisher invoked on non-empty broken pipe/socket writes returning `EPIPE`. */
+  /** Canonical `SIGPIPE` publisher for a socket write, or a non-empty pipe write, returning `EPIPE`. */
   raiseSigpipe?(): void
   /** Optional devfs TTY device opener backing `/dev/ptmx`, `/dev/tty`, and `/dev/pts/N`. */
   openTtyDevice?: TtyDeviceOpener
