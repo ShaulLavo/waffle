@@ -68,7 +68,7 @@ import { allocateTtyTable, TtyIoctl, TtyTableView } from "../proc/tty/table.js"
 import { PipePublicationRegistry } from "../proc/pipe/registry.js"
 import { PipeController } from "../proc/pipes.js"
 import { pipeSharedHandle } from "../proc/pipe/shared-pipe.js"
-import { ExecutableNotRunnable, ExecutableRegistry } from "../proc/registry.js"
+import { ExecutableNotRunnable } from "../proc/registry.js"
 import {
   SignalDisposition,
   SignalMaskHow,

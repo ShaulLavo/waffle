@@ -319,7 +319,7 @@ for (const collectParent of [false, true]) {
     const creator = await f.spawn(f.parent)
     const creatorCells = workerProcessState(creator.transport).signals.signalState
     changeSignalMask(creatorCells, SignalMaskHow.BLOCK, 2n)
-    const { pid, payload: notice } = await f.commit(creator.client)
+    const { payload: notice } = await f.commit(creator.client)
     const transport = withLifetime(notice.transport)
     const state = workerProcessState(transport)
     // Publication gave the child the creator's mask: SIGINT is blocked.

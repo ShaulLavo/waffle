@@ -3,7 +3,7 @@
 // it with `reserveAdmittedSpawn`.
 import { DescriptorTable } from "../../core/descriptors.js"
 import { controlLoad } from "../../proc/control.js"
-import { directoryJobIdentity } from "../../proc/directory.js"
+import { directoryJobIdentity, type DirectoryHandle } from "../../proc/directory.js"
 import { ProcessIdentityAllocator } from "../../proc/identity.js"
 import { publishHostSpawn } from "../../proc/owner/host-spawn.js"
 import { SignalClaim } from "../../proc/signals.js"
@@ -263,7 +263,7 @@ export function adoptDirectoryChild(
   supervisor: ProcessSupervisor,
   parentPid: number,
   request: SpawnRequest,
-  transport: WorkerProcessTransport,
+  transport: DirectoryHandle & AdmittedSpawnReservation["observation"],
   reservation: Partial<AdmittedSpawnReservation> = {},
   realm: ProcessRealm = mainRealm,
 ): number {
