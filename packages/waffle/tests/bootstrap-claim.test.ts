@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 import {
   claimBootstrap,
   clearPipeReservation,
-  closePipeReservationAdmission,
+  closeStopAdmission,
   enterPipeReservation,
   initializeBootstrapClaim,
   pipeReservationOwner,
@@ -63,7 +63,7 @@ test("a late Worker release preserves the owner tag after the broker clears the 
   const owner = pipeReservationOwner(claim)
   expect(claimBootstrap(claimed(claim))).toBe(true)
   enterPipeReservation(claim)
-  expect(closePipeReservationAdmission(claim)).toBeDefined()
+  expect(closeStopAdmission(claim)).toBeDefined()
   expect(clearPipeReservation(claim)).toBe(true)
   const stopped = Atomics.load(claim, 0)
   expect(clearPipeReservation(claim)).toBe(false)
@@ -130,10 +130,6 @@ test("each bootstrap capability claims its image, and refuses once the image is 
     ],
     ["inherited tty token", (claim) => codec.import({ ...tty(), ...claim }, pid)],
     ["filesystem client", (claim) => new VfsRuntimeClient({ ...connection, ...claim })],
-    [
-      "sibling filesystem section",
-      (claim) => new FilesystemSection(createSiblingVfsIdentity({ ...connection, ...claim })),
-    ],
     ["filesystem section", (claim) => new FilesystemSection({ ...connection, ...claim })],
     ["entry commit", (claim) => markStarted(reviveOutcome({ ...outcome, ...claim }))],
   ]
@@ -151,6 +147,17 @@ test("each bootstrap capability claims its image, and refuses once the image is 
   }
   connection.port.close()
   for (const pipe of pipes) pipe.dispose()
+})
+
+// A claim word fences one image's own lane: two lanes sharing it would share one release bit,
+// and the first to leave would let a stop end the other mid-release.
+test("a sibling lane carries no claim word from the image that made it", () => {
+  const claim = allocateBootstrapClaim()
+  const parent = { ...createTestVfsIdentity(), ...claimed(claim) }
+  const sibling = createSiblingVfsIdentity(parent)
+  expect(sibling.bootstrapClaim).toBeUndefined()
+  new FilesystemSection(sibling)
+  expect(retireBootstrap(claim)).toBe(true)
 })
 
 test("the real bootstrap of a retired Worker posts nothing and never runs its guest", async () => {

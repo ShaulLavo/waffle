@@ -19,6 +19,7 @@ import {
   setPortMessageHandler,
 } from "../../proc/intrinsics/host.js"
 import { concatBytes, encodeBytePath } from "../bytes.js"
+import { LaneReleaseSection } from "./release-section.js"
 import { dupSlot } from "./slot-description.js"
 import {
   NO_GRANT_REQUIREMENTS,
@@ -40,6 +41,7 @@ import type { BytePath, CallerContext, DirectoryEntry, EntryVersion, PathStat } 
 import {
   FLOCK_MODE_CODE,
   GuestStatCache,
+  LaneWaitEnd,
   SEEK_WHENCE_CODE,
   createSlotTableCells,
   decodeFcntlGetLockReply,
@@ -115,7 +117,6 @@ import {
   WORD_REPLY_FLAGS,
   WORD_REPLY_INCARNATION,
   WORD_REPLY_KICK_ARMED,
-  ReplyFlagBit,
   WORD_REQUEST_INCARNATION,
   WORD_RES_HI,
   WORD_RES_LO,
@@ -149,20 +150,6 @@ const ignoreEvent = (): void => {}
  * sequences on continuations/terminal replies, binds guest-local stat cache fills to both
  * `namespaceEpoch` and `callerGeneration`, and never supplies untrusted identity over SAB.
  */
-/**
- * Take the ring releases a reply hands this lane (`ReplyFlagBit.RELEASE_HERE`). A kernel retiring
- * the lane before it collects the reply clears the bit itself and releases them instead; one
- * compare-and-swap on the word decides which side does.
- */
-function claimReleases(ctrl: Int32Array, replyFlags: number): number {
-  if ((replyFlags & ReplyFlagBit.RELEASE_HERE) === 0) return replyFlags
-  const unclaimed = replyFlags & ~ReplyFlagBit.RELEASE_HERE
-  if (atomicsCompareExchange(ctrl, WORD_REPLY_FLAGS, replyFlags, unclaimed) === replyFlags) {
-    return replyFlags
-  }
-  return unclaimed
-}
-
 export class VfsGuestClient {
   readonly view: LaneView
   readonly ownerEpoch: number
@@ -177,6 +164,8 @@ export class VfsGuestClient {
   private readonly onAttachReady: () => void
   private readonly beforeWriteFrame: (frameSeq: number) => void
   private readonly onRequest: (opcode: number) => void
+  /** The lane's release section, marked on its image's bootstrap claim word. */
+  private readonly releases: LaneReleaseSection
   private readonly attachGeneration: number
   private attachReady: boolean
   private cancelAttachWait: (() => void) | undefined
@@ -208,6 +197,7 @@ export class VfsGuestClient {
     this.onAttachReady = options.onAttachReady ?? ignoreEvent
     this.beforeWriteFrame = options.beforeWriteFrame ?? ignoreEvent
     this.onRequest = options.onRequest ?? ignoreEvent
+    this.releases = new LaneReleaseSection(options.bootstrapClaim, options.onReleasesClaimed)
     this.ownerEpoch = options.ownerEpoch
     this.attachGeneration =
       (options.attachGeneration ?? atomicsLoad(this.view.ctrl, WORD_TARGET_GENERATION)) | 0
@@ -320,15 +310,16 @@ export class VfsGuestClient {
    * Wait until the owner acknowledges this lane's attach, as the lane's next request would; at once
    * when it already has. False when the owner was lost or a newer attach replaced this one instead.
    * A lane's lock-free slot reads see nothing until then, so a read that came back empty settles
-   * and reads again.
+   * and reads again. The wait is kernel-internal and killable only (`LaneWaitEnd.KILLABLE`):
+   * `control`'s fatal signal unwinds it and its job stop parks it; any other signal stays pending.
    */
-  settleAttachSync(): boolean {
+  settleAttachSync(control?: SyncWaitControl): boolean {
     try {
       // A lane attached without a target generation sends requests at once, which the kernel
       // serves once attached; its slot reads still see nothing until the kernel acknowledges.
       if (this.attachGeneration === ATTACH_GENERATION_UNSET)
-        this.waitUntilSync(() => this.acknowledgedAny())
-      else this.waitForAttachSync()
+        this.waitUntilSync(() => this.acknowledgedAny(), control, LaneWaitEnd.KILLABLE)
+      else this.waitForAttachSync(control, LaneWaitEnd.KILLABLE)
       return true
     } catch (error) {
       if (error instanceof VfsOwnerLostError) return false
@@ -358,7 +349,16 @@ export class VfsGuestClient {
     this.replyWake?.()
   }
 
+  /**
+   * The releases the last reply handed this lane have run (or never will): leave the image's
+   * release section, so a stop waiting on it ends the Worker.
+   */
+  releasesRan(): void {
+    this.releases.end()
+  }
+
   close(): void {
+    this.releasesRan()
     this.unpinSlot()
     this.statCache.clear()
     this.ownerLost = true
@@ -1068,6 +1068,8 @@ export class VfsGuestClient {
   // ---- Exclusive Lane Lock & Protocol Helpers ----
 
   private acquireLane(): number {
+    // Releases a caller left unrun are gone by the next request; never hold a stop on them.
+    this.releasesRan()
     this.assertOwnerLive()
     if (this.inFlight) {
       throw new VfsErrnoError(Errno.EBUSY, "VFS lane already has an active request")
@@ -1103,13 +1105,20 @@ export class VfsGuestClient {
     }
   }
 
-  private waitForAttachSync(control?: SyncWaitControl): void {
+  private waitForAttachSync(
+    control?: SyncWaitControl,
+    ends: LaneWaitEnd = LaneWaitEnd.INTERRUPTIBLE,
+  ): void {
     if (this.attachReady) return
-    this.waitUntilSync(() => this.checkAttachReady(), control)
+    this.waitUntilSync(() => this.checkAttachReady(), control, ends)
   }
 
   /** Park on this lane's wake word until `ready` holds; the kernel wakes it on every attach. */
-  private waitUntilSync(ready: () => boolean, control?: SyncWaitControl): void {
+  private waitUntilSync(
+    ready: () => boolean,
+    control: SyncWaitControl | undefined,
+    ends: LaneWaitEnd = LaneWaitEnd.INTERRUPTIBLE,
+  ): void {
     const ctrl = this.view.ctrl
     const park = this.park
     while (true) {
@@ -1122,7 +1131,7 @@ export class VfsGuestClient {
           control.parkIfJobStopped?.()
           continue
         }
-        if (control.interruptPending?.() === true) {
+        if (ends === LaneWaitEnd.INTERRUPTIBLE && control.interruptPending?.() === true) {
           throw new VfsErrnoError(Errno.EINTR, "VFS call interrupted while awaiting lane attach")
         }
       }
@@ -1451,7 +1460,7 @@ export class VfsGuestClient {
     const res = loadI64(ctrl, WORD_RES_LO, WORD_RES_HI)
     const len = Math.max(0, Math.min(LANE_PAYLOAD_BYTES, atomicsLoad(ctrl, WORD_FRAME_LEN)))
     const payload = this.view.payload.slice(0, len)
-    const replyFlags = claimReleases(ctrl, atomicsLoad(ctrl, WORD_REPLY_FLAGS))
+    const replyFlags = this.releases.claim(ctrl, atomicsLoad(ctrl, WORD_REPLY_FLAGS))
     const replyEpoch = atomicsLoad(ctrl, WORD_REPLY_EPOCH)
     atomicsStore(ctrl, WORD_STATE, LaneState.IDLE)
     return { errno, res, payload, replyFlags, replyEpoch }
