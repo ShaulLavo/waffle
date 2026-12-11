@@ -501,12 +501,8 @@ fn process_sizes_bodies_for_their_checkpoints() {
     let sized_alone = wafflify::transform(&input, &options.transform).unwrap();
     assert_eq!(sized_alone.stats.split_copies, 0);
     assert_eq!(sized_alone.stats.normal_outlined_functions, 0);
-    let instrumented = interrupt::instrument(
-        &sized_alone.bytes,
-        &options.interrupt,
-        &sized_alone.hints,
-    )
-    .unwrap();
+    let instrumented =
+        interrupt::instrument(&sized_alone.bytes, &options.interrupt, &sized_alone.hints).unwrap();
     let crossing = oracle::body_sizes(&instrumented.bytes)
         .into_iter()
         .filter(|(_, bytes)| *bytes > cutoff)
