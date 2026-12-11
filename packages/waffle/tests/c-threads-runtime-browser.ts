@@ -97,12 +97,21 @@ function sourceAdmission(source: Uint8Array) {
   }
 }
 
-/** Debt left after disposal is only the guest-control buffers of Workers whose exit is unproven. */
-function controlDebt(snapshot: Pick<SharedMemorySnapshot, "debtBytes" | "holders">) {
-  const controlDebts = snapshot.holders.filter((holder) => holder.state === "debt")
+type DebtView = Pick<SharedMemorySnapshot, "debtBytes" | "holders">
+
+const debts = (snapshot: DebtView) => snapshot.holders.filter((holder) => holder.state === "debt")
+
+/**
+ * Debt this run left after disposal is only the guest-control buffers of Workers whose exit is
+ * unproven. The ledger is the page's, so debt from earlier runs in this realm is set aside: debt
+ * never retires and holders keep their order, so that debt leads the list.
+ */
+function controlDebt(before: DebtView, after: DebtView) {
+  const controlDebts = debts(after).slice(debts(before).length)
   const passed =
     controlDebts.every((holder) => holder.label === "guest-control") &&
-    controlDebts.reduce((sum, holder) => sum + holder.declaredBytes, 0) === snapshot.debtBytes
+    controlDebts.reduce((sum, holder) => sum + holder.declaredBytes, 0) ===
+      after.debtBytes - before.debtBytes
   return { passed, controlDebts: controlDebts.map((holder) => holder.declaredBytes) }
 }
 
@@ -122,6 +131,11 @@ export async function runCThreadsRuntime(
   const restore = images.install()
   const errors: string[] = []
   const runtime = createThreadRuntime(local, errors)
+  // The ledger is the page's: in one realm, earlier runs' backings and debt may still show.
+  const before = runtime.sharedMemory.snapshot()
+  const earlier = new Set(before.sharedGuests.map((backing) => backing.id))
+  const backings = () =>
+    runtime.sharedMemory.snapshot().sharedGuests.filter((backing) => !earlier.has(backing.id))
   try {
     await installPrograms(runtime, [
       defineProgramPackage({
@@ -136,14 +150,14 @@ export async function runCThreadsRuntime(
     const output = new TextDecoder().decode(result.stdout.bytes)
     const stderr = new TextDecoder().decode(result.stderr.bytes)
     await eventually(
-      () => runtime.sharedMemory.snapshot().sharedGuests[0]?.phase === "awaiting-collection",
+      () => backings()[0]?.phase === "awaiting-collection",
       "C Runtime backing retirement deadline",
     )
-    const sharedGuests = runtime.sharedMemory.snapshot().sharedGuests
+    const sharedGuests = backings()
     await bounded(runtime.dispose(), "C Runtime disposal deadline")
     const snapshot = runtime.sharedMemory.snapshot()
     const expectedChildren = selected === "repeat" ? 16 : 2
-    const debt = controlDebt(snapshot)
+    const debt = controlDebt(before, snapshot)
     const workers = {
       workers: images.created.length,
       stopped: images.created.filter((worker) => images.stopped.has(worker)).length,
