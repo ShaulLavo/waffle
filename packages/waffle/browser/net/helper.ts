@@ -578,7 +578,12 @@ export class NetHelper {
     const id = this.nextConn++
     socket = connected.socket
     this.sockets.set(id, socket)
-    this.connections.set(id, sink)
+    // The guest reaches a namespace connection through its socket, never as ring data.
+    this.connections.set(id, {
+      data: () => {},
+      end: () => sink.end(),
+      error: (message) => sink.error(message),
+    })
     const ownedSocket = socket
     let live = true
     let sending = Promise.resolve()
