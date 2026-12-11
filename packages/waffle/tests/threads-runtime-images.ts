@@ -34,6 +34,10 @@ export class ThreadImageWorkers {
   readonly returned = new Set<number>()
   /** Every native memory an image Worker received; a process maps exactly one. */
   readonly memories = new Set<WebAssembly.Memory>()
+  /** Each image's park lane, which holds its job-stop acknowledgement. */
+  readonly parkLanes = new Map<Worker, SharedArrayBuffer>()
+  /** Each thread image's bootstrap claim word, by tid, as its filesystem lane carries it. */
+  readonly claims = new Map<number, SharedArrayBuffer>()
   /** Called when the page posts a thread image's bootstrap, before its guest runs. */
   onThreadBootstrap: ((tid: number) => void) | undefined
 
@@ -119,9 +123,12 @@ export class ThreadImageWorkers {
     if (!(request?.sharedMemory instanceof WebAssembly.Memory)) return
     this.memories.add(request.sharedMemory)
     this.images.add(worker)
+    if (request.parkLane) this.parkLanes.set(worker, request.parkLane)
     const tid = request.threadEntry?.tid
     if (tid === undefined) return
     this.tids.set(worker, tid)
+    const claim = request.filesystem?.bootstrapClaim
+    if (claim) this.claims.set(tid, claim)
     this.onThreadBootstrap?.(tid)
   }
 

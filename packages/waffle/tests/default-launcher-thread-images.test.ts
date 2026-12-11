@@ -1,4 +1,7 @@
-import { afterEach, expect, test } from "bun:test"
+import { afterEach, expect, spyOn, test } from "bun:test"
+import { enterClaimedReleases } from "../core/control/bootstrap-claim.js"
+import { parkLaneStopAck } from "../core/control/park-lane.js"
+import { JOB_STOP_ACK_FUTEX } from "../proc/signals.js"
 import { createRuntime, type Runtime } from "../index.js"
 import { defineProgramPackage, installPrograms } from "../programs/index.js"
 import { eventually } from "./fixtures/relay-lanes.js"
@@ -18,6 +21,7 @@ const MAIN_PARKING = 72
 /** Main's own never-written word, so no wake of the thread's wait reaches main's. */
 const MAIN_NEVER = 76
 const SIGKILL = 9
+const SIGSTOP = 19
 const START_ARG = 7
 const MAIN_EXIT = 5
 const THREAD_EXIT = 9
@@ -161,6 +165,54 @@ test("a kill wakes every image parked in a memory wait, so each unwinds", async 
     await settled(command)
     // Each image's guest left its wait and reported its end; none had to be stopped mid-wait.
     expect(workers.images.size).toBe(2)
+    expect(workers.finished.size).toBe(2)
+  } finally {
+    restore()
+  }
+})
+
+test("a thread stopped inside its lane's releases is reported, and its exit proof frees the backing", async () => {
+  const workers = new ThreadImageWorkers()
+  const restore = workers.install()
+  const errors = spyOn(console, "error").mockImplementation(() => {})
+  try {
+    const command = await start({
+      initial: spawnThread.concat(wait32(NEVER)),
+      secondary: arrived.concat(wait32(NEVER)),
+    })
+    await eventually(() => workers.memories.size === 1 && workers.word(FLAG), 1)
+    // The thread's lane claimed a reply's releases and never ran them.
+    const [claim] = workers.claims.values()
+    expect(enterClaimedReleases(new Int32Array(claim!))).toBe(true)
+    expect((await command.kill()).exit).toMatchObject({ kind: "signaled", code: SIGKILL })
+    // The backing retires on the thread Worker's exit proof, lost releases or not.
+    await settled(command)
+    expect(errors.mock.calls.flat().join("\n")).toContain("stopped inside its lane's releases")
+  } finally {
+    errors.mockRestore()
+    restore()
+  }
+})
+
+test("a kill throws every image of a stopped process out of its stop park", async () => {
+  const workers = new ThreadImageWorkers()
+  const restore = workers.install()
+  try {
+    const command = await start({
+      initial: spawnThread.concat(wait32(FLAG), store(MAIN_PARKING, i32(1)), wait32(MAIN_NEVER)),
+      secondary: arrived.concat(wait32(NEVER)),
+    })
+    await eventually(() => workers.memories.size === 1 && workers.word(MAIN_PARKING), 1)
+    await command.signal(SIGSTOP)
+    const acks = () => Array.from(workers.parkLanes.values(), (lane) => parkLaneStopAck(lane)[0])
+    // Each sleeping waiter acknowledges the stop where it sleeps.
+    await eventually(() => acks().join(), [JOB_STOP_ACK_FUTEX, JOB_STOP_ACK_FUTEX].join())
+    // Woken while stopped, each wait parks on the job stop and acknowledges its token.
+    expect(workers.wake32(MAIN_NEVER) + workers.wake32(NEVER)).toBe(2)
+    await eventually(() => acks().filter((ack) => ack > 0).length, 2)
+    expect((await command.kill()).exit).toMatchObject({ kind: "signaled", code: SIGKILL })
+    await settled(command)
+    // The claimed kill unwound each guest out of its park; none was ended while parked.
     expect(workers.finished.size).toBe(2)
   } finally {
     restore()
