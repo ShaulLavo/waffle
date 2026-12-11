@@ -1,7 +1,7 @@
 import type { afterEach } from "bun:test"
 import {
+  type NetNamespace,
   NetHelper,
-  NetNamespace,
   type NetConnect,
   type NetHelperHooks,
 } from "../browser/net/helper.js"

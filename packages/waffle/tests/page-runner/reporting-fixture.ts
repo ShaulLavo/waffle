@@ -6,6 +6,7 @@ import {
   type FrameworkObservation,
 } from "../../testing/page-runner/framework-page.js"
 import { record } from "../../testing/page-runner/protocol.js"
+import { bodyText } from "./request-body.js"
 
 // Execute the actual bootstrap/accessor in an isolated CPU realm. This is not a browser or Vitest runner.
 export async function reportingPage(
@@ -131,7 +132,7 @@ export async function waitUntil(check: () => boolean): Promise<void> {
   throw new Error("CPU fixture did not reach its asserted boundary")
 }
 export function reportBody(init: RequestInit): Record<string, unknown> {
-  const body: unknown = JSON.parse(String(init.body))
+  const body: unknown = JSON.parse(bodyText(init))
   if (!record(body)) throw new Error("Missing report body")
   return body
 }

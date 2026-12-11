@@ -25,7 +25,7 @@ const decoder = new TextDecoder()
 const cleanups: (() => unknown)[] = []
 useGlobalWorkerRestore(afterEach)
 afterEach(async () => {
-  for (const step of cleanups.splice(0).reverse()) await step()
+  for (const step of cleanups.splice(0).toReversed()) await step()
 })
 
 const caller = (context: number): CallerContext => ({

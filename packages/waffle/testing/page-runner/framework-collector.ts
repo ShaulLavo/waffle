@@ -36,7 +36,7 @@ function task(value: unknown): value is FrameworkTask {
   return (
     record(value) &&
     typeof value.id === "string" &&
-    !!value.id &&
+    Boolean(value.id) &&
     (value.parentId === null || typeof value.parentId === "string") &&
     typeof value.type === "string" &&
     ["test", "suite", "file"].includes(value.type) &&

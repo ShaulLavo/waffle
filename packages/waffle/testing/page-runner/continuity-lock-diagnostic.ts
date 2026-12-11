@@ -124,7 +124,7 @@ export function observeContinuityLocks(
     // Two nonthrowing reactions keep the original Promise and caller settlement intact.
     // They add microtasks and mark the original rejection handled; they are not timing-neutral.
     bestEffort(() => {
-      apply(then, value, [
+      void apply(then, value, [
         () => bestEffort(fulfilled),
         (error: unknown) => bestEffort(() => rejected(error)),
       ])

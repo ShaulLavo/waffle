@@ -2,9 +2,10 @@ import { expect, test } from "bun:test"
 import { OrderedReporter } from "../../testing/page-runner/ordered-reporter.js"
 import { reportEventByteLimit } from "../../testing/page-runner/report-chunks.js"
 import { record, resultByteLimit } from "../../testing/page-runner/protocol.js"
+import { bodyText } from "./request-body.js"
 
 function ack(init: RequestInit): Response {
-  const body: unknown = JSON.parse(String(init.body))
+  const body: unknown = JSON.parse(bodyText(init))
   if (!record(body)) throw new Error("Missing envelope")
   return Response.json({ ackedThrough: body.seq })
 }
@@ -34,7 +35,8 @@ test("reservation includes the last slot before conversion and rejects reentry w
   } finally {
     gate.resolve()
     await Promise.all(prefix)
-    reporter.stop()
+    // Stopping only fulfills: the heartbeat catches its own failures and the control drain only resolves.
+    void reporter.stop()
   }
   expect(reporter.observation.ackedThrough).toBe(62)
 })
@@ -75,7 +77,8 @@ test("capacity refusal preserves the healthy prefix and refuses further conversi
   } finally {
     gate.resolve()
     await Promise.all(prefix)
-    reporter.stop()
+    // Stopping only fulfills: the heartbeat catches its own failures and the control drain only resolves.
+    void reporter.stop()
   }
   expect(reporter.observation.ackedThrough).toBe(63)
   expect(reporter.observation.failure).toContain("capacity")
@@ -113,7 +116,8 @@ for (const phase of ["fetch", "parse"] as const) {
     } finally {
       gate.resolve()
       await observed
-      reporter.stop()
+      // Stopping only fulfills: the heartbeat catches its own failures and the control drain only resolves.
+      void reporter.stop()
     }
     await expect(sending).rejects.toThrow("host cancellation")
     expect(reporter.observation.pending).toBe(0)
@@ -147,7 +151,7 @@ test("retry uses one owned envelope, including mutating nested toJSON", async ()
   let reads = 0
   const bodies: string[] = []
   const reporter = new OrderedReporter<object>("run", async (_url, init) => {
-    bodies.push(String(init.body))
+    bodies.push(bodyText(init))
     if (bodies.length === 1) throw new Error("held ACK lost")
     return ack(init)
   })

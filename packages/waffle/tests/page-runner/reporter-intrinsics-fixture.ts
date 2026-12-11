@@ -5,6 +5,7 @@
  */
 import { Reporter } from "../../testing/page-runner/reporter.js"
 import { record } from "../../testing/page-runner/protocol.js"
+import { bodyText } from "./request-body.js"
 
 Object.defineProperty(globalThis, "window", { configurable: true, value: {} })
 let attempts = 0
@@ -18,7 +19,7 @@ const reporter = new Reporter(
       return Response.json({ kind: "live", retire: true })
     }
     if (++attempts === 1) throw new Error("Lost ACK")
-    const body: unknown = JSON.parse(String(init.body))
+    const body: unknown = JSON.parse(bodyText(init))
     if (!record(body)) throw new Error("Missing report")
     return Response.json({ ackedThrough: body.seq })
   },

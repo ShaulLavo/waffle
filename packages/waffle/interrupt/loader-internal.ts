@@ -180,10 +180,11 @@ export class InterruptModuleCache {
   /**
    * O(1) warm revision lookup + deduplicated pre-read-budgeted cold compilation for VFS executables.
    * Shares the single `activeEntries`/`activeBytes` ceiling and LRU eviction lifecycle with
-   * registered source compilation.
+   * registered source compilation. An undefined `revisionKey` names a revision whose key does not
+   * prove its bytes: it is read every time and reaches only the content-hash cache.
    */
   async compileRevision(
-    revisionKey: string,
+    revisionKey: string | undefined,
     sourceBytes: number,
     readOwned: () => Promise<Uint8Array<ArrayBuffer>>,
     resolveProfile: (
@@ -192,9 +193,14 @@ export class InterruptModuleCache {
     options?: InterruptCompileOptions,
   ): Promise<WebAssembly.Module> {
     const diagnostics = options?.symbolDiagnostics ?? this.symbolDiagnostics
-    const fullRevKey = diagnostics ? `diag:${revisionKey}` : revisionKey
     const start = programTime()
     this.trim(programTime())
+    if (revisionKey === undefined) {
+      const reservation = this.reserveActive(sourceBytes, start)
+      const result = this.readAndCompile(readOwned, resolveProfile, diagnostics, reservation, start)
+      return (await result.finally(() => reservation.release())).module
+    }
+    const fullRevKey = diagnostics ? `diag:${revisionKey}` : revisionKey
     const hit = this.lookupRevisionHit(fullRevKey)
     if (hit) {
       this.observe("hit", start)
@@ -208,12 +214,9 @@ export class InterruptModuleCache {
     const reservation = this.reserveActive(sourceBytes, start)
     const producer = Promise.resolve().then(async () => {
       try {
-        const bytes = await readOwned()
-        reservation.adjust(bytes.byteLength)
-        const profile = await resolveProfile(bytes)
-        const result = await this.compileWithReservation(
-          bytes,
-          profile,
+        const result = await this.readAndCompile(
+          readOwned,
+          resolveProfile,
           diagnostics,
           reservation,
           start,
@@ -229,6 +232,22 @@ export class InterruptModuleCache {
     })
     this.activeByRevision.set(fullRevKey, producer)
     return producer
+  }
+
+  /** Read a revision's bytes under `reservation` and compile them through the content-hash cache. */
+  private async readAndCompile(
+    readOwned: () => Promise<Uint8Array<ArrayBuffer>>,
+    resolveProfile: (
+      bytes: Uint8Array<ArrayBuffer>,
+    ) => InterruptRewriteProfile | Promise<InterruptRewriteProfile>,
+    diagnostics: boolean,
+    reservation: ActiveReservation,
+    start: number | undefined,
+  ): Promise<{ readonly module: WebAssembly.Module; readonly hashKey: string }> {
+    const bytes = await readOwned()
+    reservation.adjust(bytes.byteLength)
+    const profile = await resolveProfile(bytes)
+    return this.compileWithReservation(bytes, profile, diagnostics, reservation, start)
   }
 
   private lookupRevisionHit(fullRevKey: string): WebAssembly.Module | undefined {
@@ -826,9 +845,12 @@ export function compileInterruptibleOwned(
   return modules[compileOwned](bytes, profileOrResolver, options)
 }
 
-/** Internal runtime path for a VFS executable revision with O(1) warm lookup and pre-read budget. */
+/**
+ * Internal runtime path for a VFS executable revision with O(1) warm lookup and pre-read budget.
+ * `revisionKey` is undefined for a revision whose identity and version do not prove its bytes.
+ */
 export function compileInterruptibleRevision(
-  revisionKey: string,
+  revisionKey: string | undefined,
   sourceBytes: number,
   readOwned: () => Promise<Uint8Array<ArrayBuffer>>,
   resolveProfile: (

@@ -37,7 +37,8 @@ function setup(launched = true) {
   const lanes = Reflect.get(host, "lanes") as Map<number, unknown>
   /** Retire the image as a process stop does: image-settled reaches the page first. */
   async function retire() {
-    host.retireImage(image.key)
+    // The owner's retirement acknowledgement only fulfills.
+    void host.retireImage(image.key)
     await until(() => settled.includes(image.key))
     // Let the owner's last deliveries reach the page.
     await Bun.sleep(5)

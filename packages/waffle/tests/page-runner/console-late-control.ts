@@ -160,7 +160,7 @@ export class LateConsoleControl implements SuiteFixture {
     const summary = this.observation?.console?.()
     const candidate = ledger.console()
     return (
-      !!summary &&
+      summary !== undefined &&
       (summary === candidate || (candidate.first !== null && candidate.first === summary.first))
     )
   }
@@ -317,7 +317,7 @@ export class LateConsoleControl implements SuiteFixture {
       return await execute()
     } finally {
       this.stopped.abort("late control teardown")
-      for (const undo of restore.reverse()) undo()
+      for (const undo of restore.toReversed()) undo()
     }
   }
   evidence() {

@@ -24,7 +24,7 @@ const decoder = new TextDecoder()
 const cleanup: (() => Promise<void> | void)[] = []
 
 afterEach(async () => {
-  for (const stop of cleanup.splice(0).reverse()) await stop()
+  for (const stop of cleanup.splice(0).toReversed()) await stop()
 })
 
 function track<T>(value: T, dispose: (item: T) => Promise<void> | void): T {
@@ -44,7 +44,9 @@ async function openSharedFilePair(path: string, content: string, append = false)
   const root = parentFs.preopen("/")
   const resolved = parentFs.resolve(root, path.slice(1), true)
   if (typeof resolved === "number" || resolved.node === undefined) {
-    throw new Error(`resolve failed: ${String(resolved)}`)
+    throw new Error(
+      `resolve failed: ${typeof resolved === "number" ? `errno ${resolved}` : "no node"}`,
+    )
   }
   const parentHandle = resolved.node
   parentFs.retain(parentHandle, { access: "readwrite", append })

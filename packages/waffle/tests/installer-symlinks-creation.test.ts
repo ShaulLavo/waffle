@@ -10,7 +10,7 @@ import { guestFunction, guestModule } from "./fixtures/publication-wasm.js"
 const cleanup: (() => void | Promise<void>)[] = []
 const encoder = new TextEncoder()
 afterEach(async () => {
-  for (const stop of cleanup.splice(0).reverse()) await stop()
+  for (const stop of cleanup.splice(0).toReversed()) await stop()
 })
 function resolved(fs: TestVfs, path: string) {
   const value = fs.resolveAbsolute(path)

@@ -669,8 +669,7 @@ test("pre-open output cancel, immediate close, and early cmd.kill settle cleanly
     ttyEarlyKill.resize(100, 30)
     ttyEarlyKill.resize(80, 24)
     const cmd = runtime.spawn(TTY.hostCpuLoop, [], { terminal: ttyEarlyKill })
-    cmd.kill()
-    const result = await cmd.result
+    const result = await cmd.kill()
     expect(result.exit).toBeNull()
     ttyEarlyKill.close()
   } finally {

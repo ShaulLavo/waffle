@@ -23,15 +23,23 @@ import {
   PAGE_PIN_TABLE_BYTES,
   doneReply,
   mapFsError,
+  restartReply,
   type AttachSocketLaneOptions,
   type AttachedSocketLaneHandle,
   type KernelSocketRouterOptions,
+  type SocketDropListener,
   type SocketForkResumeTarget,
   type SocketKernelBridge,
 } from "./socket-router-helpers.js"
 import { claimLaneSocket, type ClaimAttempt } from "./socket-claim.js"
+import {
+  applySocketDrops,
+  SOCKET_DROP_SEQUENCE_BYTES,
+  type RouterDrops,
+} from "./socket-drop-fence.js"
 import { readRequestAddress, type LaneReply } from "./socket-router-datagram.js"
 import {
+  isOpCancelled,
   writeReply,
   type ActiveOpControl,
   type ActiveProcessContext,
@@ -57,6 +65,7 @@ export {
   type AttachSocketLaneOptions,
   type AttachedSocketLaneHandle,
   type KernelSocketRouterOptions,
+  type SocketDropListener,
   type SocketForkResumeTarget,
   type SocketKernelBridge,
 }
@@ -71,11 +80,12 @@ let nextPinTableId = 1
 export class KernelSocketRouter {
   /** The endpoint table, fs kernel and claim lent to every lane op; built once, never per op. */
   private readonly services: SocketOpServices
-  private readonly releasePinTable: (buffer: SharedArrayBuffer) => void
+  private readonly releaseControl: (buffer: SharedArrayBuffer) => void
   private readonly pinTableId: number
   private pinSab: SharedArrayBuffer | undefined
   private pagePinWords: Int32Array | undefined
   private pinReleased = false
+  private readonly drops: RouterDrops
   private readonly freePinIndices: number[] = []
   private readonly lanes = new Map<number, AttachedLane>()
   private readonly lanesByImageKey = new Map<number, Set<AttachedLane>>()
@@ -88,13 +98,15 @@ export class KernelSocketRouter {
     options: KernelSocketRouterOptions,
     pinTableId: number,
     pinSab: SharedArrayBuffer,
+    drops: RouterDrops,
   ) {
     this.services = {
       sockets: options.sockets,
       fs: options.fs,
       claim: (lane, requiredAccess) => this.claimSocket(lane, requiredAccess),
     }
-    this.releasePinTable = options.releasePinTable
+    this.releaseControl = options.releaseControl
+    this.drops = drops
     this.pinTableId = pinTableId
     this.pinSab = pinSab
     this.pagePinWords = new Int32Array(pinSab)
@@ -103,26 +115,40 @@ export class KernelSocketRouter {
     }
   }
 
-  /** Allocate and register the 4 KiB Page-private `pagePinWords` SAB before serving any lane. */
+  /**
+   * Allocate and register the 4 KiB Page-private `pagePinWords` SAB and the drop sequence before
+   * serving any lane. The router applies the kernel's socket drops itself, so it knows which
+   * published drops a lane call must wait for.
+   */
   static async create(options: KernelSocketRouterOptions): Promise<KernelSocketRouter> {
     const pinTableId = nextPinTableId++
-    const pinSab = options.allocatePinTable(PAGE_PIN_TABLE_BYTES)
+    const pinSab = options.allocateControl(PAGE_PIN_TABLE_BYTES)
+    let dropSab: SharedArrayBuffer
+    try {
+      dropSab = options.allocateControl(SOCKET_DROP_SEQUENCE_BYTES)
+    } catch (error) {
+      options.releaseControl(pinSab)
+      throw error
+    }
     let released = false
     const releaseOnce = () => {
       if (released) return
       released = true
-      options.releasePinTable(pinSab)
+      options.releaseControl(pinSab)
+      options.releaseControl(dropSab)
     }
+    const drops = applySocketDrops(options, dropSab)
     try {
-      await options.fs.registerPinTable(pinTableId, pinSab)
+      drops.fence.startAt(await options.fs.registerPinTable(pinTableId, pinSab, dropSab))
     } catch (error) {
-      // Only release the 4 KiB ticket if the fs kernel acknowledges unregister or physically stops.
+      drops.unsubscribe()
+      // Only release the tickets if the fs kernel acknowledges unregister or physically stops.
       options.fs.unregisterPinTable(pinTableId).then(releaseOnce, () => {
         options.fs.onKernelStopped(releaseOnce)
       })
       throw error
     }
-    return new KernelSocketRouter(options, pinTableId, pinSab)
+    return new KernelSocketRouter(options, pinTableId, pinSab, drops)
   }
 
   get activeLaneCount(): number {
@@ -131,6 +157,11 @@ export class KernelSocketRouter {
 
   get freePinSlotCount(): number {
     return this.freePinIndices.length
+  }
+
+  /** Lane calls waiting for the router to apply socket drops the kernel already published. */
+  get fencedCallCount(): number {
+    return this.drops.fence.waitingCount
   }
 
   /** Total active `poll_oneoff` endpoint watches retained across all attached worker lanes. */
@@ -321,8 +352,10 @@ export class KernelSocketRouter {
   dispose(): Promise<void> {
     if (this.disposePromise) return this.disposePromise
     this.disposed = true
+    this.drops.fence.stop()
     const detachAll = Array.from(this.lanes.keys(), (id) => this.detachWorker(id))
     this.disposePromise = Promise.allSettled(detachAll).then(async () => {
+      this.drops.unsubscribe()
       const sab = this.pinSab
       this.pagePinWords = undefined
       if (!sab) return
@@ -330,7 +363,8 @@ export class KernelSocketRouter {
         if (this.pinReleased) return
         this.pinReleased = true
         this.pinSab = undefined
-        this.releasePinTable(sab)
+        this.releaseControl(sab)
+        this.releaseControl(this.drops.sab)
       }
       try {
         await this.services.fs.unregisterPinTable(this.pinTableId)
@@ -395,6 +429,13 @@ export class KernelSocketRouter {
   }
 
   private async dispatchOp(lane: AttachedLane, control: ActiveOpControl): Promise<LaneReply> {
+    // A drop the kernel published before this call arrived changes what the call sees.
+    const fence = this.drops.fence.wait()
+    if (fence) {
+      await fence
+      const stopped = this.droppedCallReply(lane, control)
+      if (stopped) return stopped
+    }
     const services = this.services
     const op = Atomics.load(lane.words, NET_WORD_OP)
     const arg0 = Atomics.load(lane.words, NET_WORD_ARG0)
@@ -451,6 +492,17 @@ export class KernelSocketRouter {
       default:
         return doneReply(EINVAL)
     }
+  }
+
+  /**
+   * The reply for a call the drop fence held, when it must not run: the router disposed or the
+   * kernel stopped while it waited, or the guest cancelled it, which restarts the call since it
+   * committed nothing.
+   */
+  private droppedCallReply(lane: AttachedLane, control: ActiveOpControl): LaneReply | undefined {
+    if (this.disposed || this.drops.fence.stopped) return doneReply(ECANCELED)
+    if (isOpCancelled(lane, control)) return restartReply(false)
+    return undefined
   }
 
   private claimSocket(lane: AttachedLane, requiredAccess: number): ClaimAttempt {

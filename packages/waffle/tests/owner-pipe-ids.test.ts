@@ -33,7 +33,7 @@ async function until(condition: () => boolean, what: string): Promise<void> {
 
 const cleanups: Array<() => void> = []
 afterEach(() => {
-  for (const cleanup of cleanups.splice(0).reverse()) cleanup()
+  for (const cleanup of cleanups.splice(0).toReversed()) cleanup()
 })
 
 const attachment = (tag: string): SpawnAttachment => ({ entries: [], data: { tag } })

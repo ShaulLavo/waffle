@@ -199,7 +199,7 @@ class Writer {
     for (;;) {
       const byte = value & 127
       value >>= 7
-      const done = (value === 0 && !(byte & 64)) || (value === -1 && !!(byte & 64))
+      const done = (value === 0 && !(byte & 64)) || (value === -1 && Boolean(byte & 64))
       this.byte(byte | (done ? 0 : 128))
       if (done) return
     }

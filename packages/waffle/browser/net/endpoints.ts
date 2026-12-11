@@ -45,10 +45,10 @@ import {
   NET_TYPE_STREAM,
 } from "./socket-lane-layout.js"
 import {
+  type LoopbackSocket,
+  type NetNamespace,
   BACKLOG_FULL,
   BacklogWaitQueue,
-  LoopbackSocket,
-  NetNamespace,
   TCP_INVALID,
   TCP_IN_USE,
   TCP_PIPE,
@@ -367,7 +367,11 @@ export class KernelSocketEndpoint {
   shutRd = false
   shutWr = false
   peerEnded = false
+  /** A TCP connect was refused or failed, which shuts both directions until the next connect. */
+  connectFailed = false
   peerReset = false
+  /** A Unix stream peer closed its socket, which shuts both directions here, as in Linux. */
+  peerClosed = false
   fdsClosed = false
   destroyed = false
 
@@ -623,24 +627,27 @@ export class KernelSocketEndpoint {
       return { readable: false, writable: false, hangup: false, error: this.soError !== 0 }
     }
     if (this.state !== SocketState.Connected) {
+      // Linux's tcp_poll and unix_poll for a closed stream socket: writable and hung up, and
+      // readable too once a TCP connect failed, which shut both directions, or an error waits.
       const hasError = this.soError !== 0
       return {
-        readable: hasError,
-        writable: hasError,
-        hangup: hasError,
+        readable: hasError || this.connectFailed,
+        writable: true,
+        hangup: true,
         error: hasError,
       }
     }
-    const readable =
-      this.recvQueue.length > 0 ||
-      this.peerEnded ||
-      this.peerReset ||
-      this.shutRd ||
-      this.soError !== 0
-    const writable =
-      (!this.shutWr && !this.peerReset && this.transportWritableNow()) || this.soError !== 0
-    const hangup = this.peerReset || (this.peerEnded && this.shutWr)
-    return { readable, writable, hangup, error: this.soError !== 0 || this.peerReset }
+    // Linux's tcp_poll and unix_poll: readable once receives are shut, writable once sends are
+    // shut, and hung up when both are, a reset or a Unix stream peer's close shutting both.
+    const bothShut = this.peerReset || this.peerClosed
+    const recvShut = this.peerEnded || this.shutRd || bothShut
+    const sendShut = this.shutWr || bothShut
+    const readable = this.recvQueue.length > 0 || recvShut || this.soError !== 0
+    // unix_writable looks only at send room, where tcp_poll also reports OUT once sends are shut.
+    const shutWritable = sendShut && this.domain !== NetDomain.UNIX
+    const writable = shutWritable || this.transportWritableNow() || this.soError !== 0
+    const hangup = recvShut && sendShut
+    return { readable, writable, hangup, error: this.soError !== 0 }
   }
 
   private transportWritableNow(): boolean {
@@ -684,6 +691,14 @@ export class KernelSocketEndpoint {
       reset: () => {
         this.peerReset = true
         this.setSoError(ECONNRESET)
+        this.notifyChange()
+      },
+      // Linux's unix_release_sock shuts both directions of the closed socket's peer, and resets
+      // it when the closing socket left bytes unread; a TCP peer's close sends only its FIN.
+      peerClosed: (unread) => {
+        if (this.domain !== NetDomain.UNIX) return
+        this.peerClosed = true
+        if (unread) this.setSoError(ECONNRESET)
         this.notifyChange()
       },
     }
@@ -752,6 +767,7 @@ export class KernelSocketEndpoint {
         this.setSoError(errno)
         if (this.state === SocketState.Connecting) {
           this.state = this.registration ? SocketState.Bound : SocketState.Unbound
+          this.connectFailed = true
           this.transport = undefined
           if (attempt.outcome.kind === ConnectOutcome.Pending) {
             attempt.outcome = { kind: ConnectOutcome.Failed, errno }
@@ -991,7 +1007,8 @@ export class KernelSocketEndpoint {
     this.closeUnclaimedAccepts()
     const transport = this.transport
     this.transport = undefined
-    transport?.socket.close()
+    if (transport?.kind === "loopback") transport.socket.close(this.recvQueue.length > 0)
+    else transport?.socket.close()
     this.datagram?.close()
     this.notifyChange()
   }
@@ -1285,8 +1302,11 @@ export class KernelSocketTable {
         egress,
       )
       if (typeof connected === "number") {
-        return { kind: SocketCallResult.Error, errno: mapTcpConnectStatus(connected) }
+        const errno = mapTcpConnectStatus(connected)
+        if (errno === ECONNREFUSED) endpoint.connectFailed = true
+        return { kind: SocketCallResult.Error, errno }
       }
+      endpoint.connectFailed = false
       endpoint.setTransport({ kind: "loopback", socket: connected.socket })
       endpoint.localAddr = peerAddrToKernel(endpoint.domain, connected.local)
       endpoint.peerAddr = peerAddrToKernel(endpoint.domain, connected.peer)
@@ -1308,6 +1328,7 @@ export class KernelSocketTable {
       names,
     )
     endpoint.setTransport({ kind: "outbound", socket: outbound })
+    endpoint.connectFailed = false
     endpoint.state = SocketState.Connecting
     outbound.start(outboundConnect)
     return { kind: ConnectOutcome.Pending, attempt }

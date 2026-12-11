@@ -85,9 +85,9 @@ test("a process Worker loads only the allowed kernel modules eagerly", () => {
     processWorkerKernelModules.has(path) ? path : `${path}, imported by ${eager.get(path)}`
   const kernel = Array.from(eager.keys())
     .filter((path) => path.startsWith("vfs/kernel/"))
-    .sort()
+    .toSorted()
     .map(named)
-  expect(kernel).toEqual(Array.from(processWorkerKernelModules.keys()).sort())
+  expect(kernel).toEqual(Array.from(processWorkerKernelModules.keys()).toSorted())
   for (const path of filesystemWorkerOnly) expect(eager.has(path), named(path)).toBe(false)
 })
 

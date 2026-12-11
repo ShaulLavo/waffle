@@ -82,7 +82,7 @@ test("actual lifecycle accepts the runner's physical scratch", async () => {
         })
         if (dispatcher) expect(observed).toMatchObject({ tmp: root, scratch: root })
         expect(await readFile(join(root, "owner-data"), "utf8")).toBe("retained")
-        expect((await readdir(root)).sort()).toEqual([
+        expect((await readdir(root)).toSorted()).toEqual([
           "observed.json",
           "owner-data",
           "scripts",

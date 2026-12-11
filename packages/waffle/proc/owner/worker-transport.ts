@@ -22,9 +22,9 @@ import {
 import type { OwnerSpawnRequest } from "./spawn.js"
 import type { PipePublicationRegistryHandle } from "../pipes.js"
 import type { SignalClaim, SignalView } from "../signals.js"
-import { ProcOperation } from "./proc-operation.js"
+import type { ProcOperation } from "./proc-operation.js"
 import {
-  CommandPrograms,
+  type CommandPrograms,
   type ExecRequest,
   type ProcessCompletionKind,
   type ProcessKind,

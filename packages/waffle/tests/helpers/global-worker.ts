@@ -162,7 +162,7 @@ export async function drainGlobalWorkerRestores(
   try {
     resetGlobalWorker()
     if (abandonedCleanups.size === 0) return
-    const pending = Array.from(abandonedCleanups).reverse()
+    const pending = Array.from(abandonedCleanups).toReversed()
     abandonedCleanups.clear()
     const deadline = nativeDateNow() + totalTimeoutMs
     for (let index = 0; index < pending.length; index++) {

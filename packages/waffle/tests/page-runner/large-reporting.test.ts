@@ -14,6 +14,7 @@ import type {
   FrameworkUpdate,
 } from "../../testing/page-runner/framework-types.js"
 import { largeAssertion } from "./fixtures/large-assertion.js"
+import { bodyText } from "./request-body.js"
 
 // Above the fixture's 10 s report budget, so the budget, not the runner, decides a failure.
 setDefaultTimeout(15_000)
@@ -65,7 +66,7 @@ async function fixture(
     reporter = new OrderedReporter<Body>(
       collector.run,
       async (url, init) => {
-        bodies.push(String(init.body))
+        bodies.push(bodyText(init))
         return delivery(await fetch(`http://127.0.0.1:${address.port}${url}`, init), init)
       },
       retryMs,
@@ -162,7 +163,7 @@ test("Unicode snapshot is frozen at call and lost chunk ACKs never reapply", asy
       ).toBe(true)
     },
     async (response, init) => {
-      const text = String(init.body)
+      const text = bodyText(init)
       const body = JSON.parse(text)
       attempts.push(text)
       if (body.kind !== "report-chunk" || lost.has(body.offset)) return response
@@ -191,7 +192,7 @@ test("malformed intermediate ACKs fail closed and reject queued later real event
       expect(chunks).toBeGreaterThan(0)
     },
     async (response, init) => {
-      const body = JSON.parse(String(init.body))
+      const body = JSON.parse(bodyText(init))
       if (body.kind !== "report-chunk") return response
       chunks++
       // Refuse every ACK for this partial transfer, including replay, after real acceptance.
@@ -234,7 +235,7 @@ test("retirement waits for the complete large event ACK and rejects requests aft
         expect(document.messages).toHaveLength(5)
       },
       async (response, init) => {
-        const body = JSON.parse(String(init.body))
+        const body = JSON.parse(bodyText(init))
         if (body.kind === "report-chunk" && body.offset + body.data.length === body.length) {
           entered.resolve()
           await release.promise
@@ -351,7 +352,7 @@ test("chunk cancellation joins the actual held response before releasing queued 
       expect(collector.cases[1]?.started).toBe(false)
     },
     async (response, init) => {
-      if (JSON.parse(String(init.body)).kind === "report-chunk") {
+      if (JSON.parse(bodyText(init)).kind === "report-chunk") {
         entered.resolve()
         await release.promise
       }

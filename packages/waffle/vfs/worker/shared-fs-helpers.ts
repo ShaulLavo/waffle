@@ -247,12 +247,9 @@ function createSocketScopeClient(host: VfsWorkerHostClient, scopeId: number) {
   let disposed = false
   return {
     async asyncCall(operation: string, args: unknown[]): Promise<unknown> {
-      if (operation === "bindSocketPath") {
-        return host.scopeBindSocket(scopeId, String(args[1] ?? ""))
-      }
-      if (operation === "connectSocket") {
-        return host.scopeConnectSocket(scopeId, String(args[1] ?? ""))
-      }
+      const path = typeof args[1] === "string" ? args[1] : ""
+      if (operation === "bindSocketPath") return host.scopeBindSocket(scopeId, path)
+      if (operation === "connectSocket") return host.scopeConnectSocket(scopeId, path)
       if (operation === "unbindSocket") {
         const binding = args[0]
         const bindingId =
