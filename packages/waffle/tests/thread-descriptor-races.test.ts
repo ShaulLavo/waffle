@@ -262,13 +262,11 @@ function creatingRace(create: string): Promise<unknown> {
   )
 }
 
-test("a mkdir racing renumbers of its directory runs once: none fails EBADF or EEXIST", async () => {
-  const exit = await creatingRace(
-    `(local.set $r (call $path_create_directory (local.get $arg) (i32.const ${THREAD_NAME}) (i32.const 2)))`,
-  )
+/** Every name is new, so EEXIST would mean an operation ran twice. Both calls
+ * must succeed for every name and leave the same number of open descriptors. */
+function expectEveryCreate(exit: unknown): void {
   expect(exit).toMatchObject({ kind: "exited", code: 0 })
   const [mainFailed, succeeded, badDescriptor, other, opened] = guests.answers(5)
-  // Every name is new, so an EEXIST could only come from running a mkdir that already happened.
   expect({ mainFailed, succeeded, badDescriptor, other, opened }).toEqual({
     mainFailed: 0,
     succeeded: CREATES,
@@ -277,6 +275,13 @@ test("a mkdir racing renumbers of its directory runs once: none fails EBADF or E
     opened: 0,
   })
   expect(guests.word(answer(OPEN_AFTER))).toBe(guests.word(answer(OPEN_BEFORE)))
+}
+
+test("a mkdir racing renumbers of its directory runs once: none fails EBADF or EEXIST", async () => {
+  const exit = await creatingRace(
+    `(local.set $r (call $path_create_directory (local.get $arg) (i32.const ${THREAD_NAME}) (i32.const 2)))`,
+  )
+  expectEveryCreate(exit)
 })
 
 test("an exclusive create racing renumbers of its directory never runs again once it created", async () => {
@@ -285,14 +290,5 @@ test("an exclusive create racing renumbers of its directory never runs again onc
       (i32.const ${O_CREAT | O_EXCL}) (i64.const 0) (i64.const 0) (i32.const 0) (i32.const ${THREAD_FD})))
     (if (i32.eqz (local.get $r)) (then (drop (call $fd_close ${loaded(THREAD_FD)}))))`,
   )
-  expect(exit).toMatchObject({ kind: "exited", code: 0 })
-  const [mainFailed, succeeded, badDescriptor, other, opened] = guests.answers(5)
-  expect({ mainFailed, succeeded, badDescriptor, other, opened }).toEqual({
-    mainFailed: 0,
-    succeeded: CREATES,
-    badDescriptor: 0,
-    other: 0,
-    opened: 0,
-  })
-  expect(guests.word(answer(OPEN_AFTER))).toBe(guests.word(answer(OPEN_BEFORE)))
+  expectEveryCreate(exit)
 })
