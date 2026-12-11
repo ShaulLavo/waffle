@@ -1,7 +1,6 @@
 import { afterEach, expect, test } from "bun:test"
 import { RIGHT_FD_FILESTAT_GET, RIGHT_FD_READ, RIGHT_FD_WRITE } from "../core/rights.js"
 import { ReservedDevice } from "../core/filesystem.js"
-import { NULL_DEVICE_INODE } from "../core/synthetic-files.js"
 import { FT_CHAR } from "../core/wasi/constants.js"
 import {
   DONE,
@@ -21,10 +20,10 @@ import {
 } from "./fixtures/sibling-guests.js"
 import { useGlobalWorkerRestore } from "./helpers/test-worker.js"
 
-// An open `/dev/null` is the process-local null device, which stats with its own fixed inode; a
-// stat of the bare path finds devfs's node, which a runtime's root always mounts. A thread reaches
-// a `/dev/null` descriptor main opened through the kernel's relay and resolves the path through
-// the process's one root, and must report both as main does.
+// A runtime's root always mounts devfs, so an open `/dev/null` and a stat of the bare path both
+// report devfs's node, as Linux reports the devtmpfs inode for either. A thread reaches a
+// `/dev/null` descriptor main opened through the kernel's relay and resolves the path through the
+// process's one root, and must report both as main does.
 
 const NULL_PATH = "dev/null"
 const NULL_RIGHTS = RIGHT_FD_READ | RIGHT_FD_WRITE | RIGHT_FD_FILESTAT_GET
@@ -69,14 +68,9 @@ test("a thread stats a /dev/null main opened, and the bare path, as main does", 
   )
   expect(exit).toMatchObject({ kind: "exited", code: 0 })
   expect(answers(5)).toEqual([0, 0, 0, 0, 0])
-  // An open `/dev/null` is always the process-local device: the runtime's own file, with its
-  // fixed inode.
-  expect(word(MAIN_FILESTAT + FILESTAT_DEV)).toBe(ReservedDevice.RUNTIME)
-  expect(word(MAIN_FILESTAT + FILESTAT_INO)).toBe(NULL_DEVICE_INODE)
-  // A runtime's root mounts devfs, so the bare path finds devfs's own node.
-  expect(word(MAIN_PATH_FILESTAT + FILESTAT_DEV)).toBe(ReservedDevice.DEVFS)
-  expect(word(MAIN_PATH_FILESTAT + FILESTAT_INO)).toBe(DEVFS_NULL_INODE)
   for (const at of [MAIN_FILESTAT, MAIN_PATH_FILESTAT]) {
+    expect(word(at + FILESTAT_DEV)).toBe(ReservedDevice.DEVFS)
+    expect(word(at + FILESTAT_INO)).toBe(DEVFS_NULL_INODE)
     expect(word(at + FILESTAT_FILETYPE) & BYTE_MASK).toBe(FT_CHAR)
     expect(word(at + FILESTAT_SIZE)).toBe(0)
   }
