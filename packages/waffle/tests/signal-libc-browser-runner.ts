@@ -1,3 +1,4 @@
+import { tmpdir } from "node:os"
 import { readFileSync } from "node:fs"
 import { join, resolve } from "node:path"
 import { engines, runIsolatedPages } from "./isolated-page-runner.js"
@@ -18,7 +19,7 @@ const guests = new Map(
 
 await runIsolatedPages({
   label: "signal-libc-browser",
-  scratchRoot: resolve(process.env.WASI_LIBC_SCRATCH_ROOT ?? "/work/tmp"),
+  scratchRoot: resolve(process.env.WASI_LIBC_SCRATCH_ROOT ?? tmpdir()),
   scratchPrefix: "wsignal-libc-",
   port: 0,
   sources: {

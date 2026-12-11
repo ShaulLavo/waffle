@@ -1,3 +1,4 @@
+import { tmpdir } from "node:os"
 import { verifyPackedSearchPrograms } from "./search-packed-programs.ts"
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
@@ -12,7 +13,7 @@ assert.ok(
   flag === undefined || (flag === "--workload" && browser && !extra),
   "Usage: bun run programs:packed [--workload chromium|firefox|webkit]",
 )
-const temporary = resolve(process.env.PROGRAM_CONSUMER_SCRATCH ?? "/work/tmp")
+const temporary = resolve(process.env.PROGRAM_CONSUMER_SCRATCH ?? tmpdir())
 await mkdir(temporary, { recursive: true })
 const consumer = await mkdtemp(resolve(temporary, "waffle-programs-packed-"))
 const controller = new AbortController()

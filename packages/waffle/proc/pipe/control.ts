@@ -36,6 +36,8 @@ export const RING_UNOWNED = 0
 /** A reader's demand word while it wants no bytes, and the relay's staged-byte word when empty. */
 export const NO_DEMAND = 0
 export const NO_STAGED = 0
+/** Bytes of one endpoint cell: its int32 lifetime word, or its descriptor flags word. */
+export const ENDPOINT_CELL_BYTES = 4
 
 let defaultWake: Int32Array | undefined
 export function defaultPipeWake(): Int32Array {

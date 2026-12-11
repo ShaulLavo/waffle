@@ -18,8 +18,8 @@ Shared Cargo, locale, package, and provenance-ledger integration rows must be ap
 
 ```sh
 node packages/coreutils/scripts/build-tee.ts
-TEE_SCRATCH_ROOT=/work/tmp node --test packages/coreutils/scripts/tee-source.test.ts
-TEE_SCRATCH_ROOT=/work/tmp bun test packages/coreutils/tests/tee-wasi.test.ts
+TEE_SCRATCH_ROOT=/absolute/scratch/root node --test packages/coreutils/scripts/tee-source.test.ts
+TEE_SCRATCH_ROOT=/absolute/scratch/root bun test packages/coreutils/tests/tee-wasi.test.ts
 ```
 
 The build uses the existing checked wasi-sdk 34.0 and patched libc route, a 256 MiB memory cap, the pinned optimizer, English-only catalogs, name stripping, and compressed-byte readback. The native oracle verifies the exact GNU tee 9.12 version and SHA-256 before each comparison. Every native subprocess has a deadline, and each owned fixture directory is removed in `finally`.

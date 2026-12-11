@@ -31,7 +31,7 @@ test("browser temporary roots are siblings of host scratch under a CI supervisor
 
 for (const args of [undefined, swiftShaderArgs] as const) {
   test(`local driver forwards readonly launch args ${args ? "when supplied" : "only when supplied"}`, async () => {
-    const root = "/work/tmp/gpu-async-driver"
+    const root = join(tmpdir(), "gpu-async-driver")
     const init = spyOn(BrowserRunnerLifecycle.prototype, "init").mockImplementation(async function (
       this: BrowserRunnerLifecycle,
     ) {
