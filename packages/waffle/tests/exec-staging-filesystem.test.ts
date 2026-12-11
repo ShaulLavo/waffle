@@ -157,12 +157,15 @@ async function fixture(
   const table = new ProcessTable(identities)
   const registry = new ExecutableRegistry()
   // A command root admits guest programs only through their own launch; it still takes a Worker.
-  registry.register("source", {
-    adapter: "fixture",
-    module,
-    interruptible: true,
-    execution: { kind: "guest", launch: (context) => launchImage(context) },
-  })
+  // `next` is the same guest under another name, so an exec into it changes what /proc shows.
+  for (const name of ["source", "next"]) {
+    registry.register(name, {
+      adapter: "fixture",
+      module,
+      interruptible: true,
+      execution: { kind: "guest", launch: (context) => launchImage(context) },
+    })
+  }
   registry.register("cmd", { command: { load: async () => run } })
   const diagnostics: unknown[] = []
   const broker: BrowserProcessBroker = new BrowserProcessBroker({
@@ -188,6 +191,7 @@ async function fixture(
       stageSuccessor: (source, keptFds, cwd, keptIncarnations, park, targets, image) =>
         fs.stageSuccessor(source, keptFds, cwd, keptIncarnations, park, targets, image),
       initProcessCwd: (identity, cwd) => fs.initProcessCwd(identity, cwd),
+      setProcessDirectory: (rootPid, directory) => fs.setProcessDirectory(rootPid, directory),
       publishImage: (identity, argv, exePath) => fs.publishImage(identity, argv, exePath),
       attachSpawned: (template, child, park) => fs.attachSpawned(template, child, park),
       exitSpawned: (context) => fs.exitSpawned(context),
@@ -548,6 +552,26 @@ test("an exec successor's launch publishes its resolved image on the successor's
   } finally {
     f.hooks.onRequest = undefined
   }
+})
+
+test("after an exec, /proc shows the successor once the predecessor's context is gone", async () => {
+  const f = await fixture()
+  const image = await f.source()
+  const argv = ["next", "--after-exec"]
+  const { completion, admitted } = f.exec(image, new DescriptorTable(), {
+    ...request("next"),
+    argv,
+  })
+  await admitted
+  await until(() => readExecCompletion(completion) !== null, "exec completion")
+  expect(readExecCompletion(completion)!.result).toBe(0)
+  image.worker.emit({ type: "replaced" })
+  // The predecessor's filesystem context exits once its successor runs; the row must name the
+  // successor's, or /proc would keep the predecessor's name with no argv or descriptors.
+  await until(() => !f.alive(image.identity.contextKey), "predecessor context exit")
+  await f.fs.drain()
+  expect(await f.readFile(`/proc/${image.pid}/cmdline`)).toBe("next\0--after-exec\0")
+  expect(await f.readFile(`/proc/${image.pid}/status`)).toStartWith("Name:\tnext\n")
 })
 
 /** A bounded ledger whose finalization callbacks never run, as ECMAScript allows. */

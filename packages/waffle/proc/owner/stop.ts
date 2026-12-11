@@ -7,7 +7,7 @@ import {
   controlNotify,
   controlStore,
 } from "../control.js"
-import { NO_SIGCHLD_INFO, SigchldCode, SigchldFlags } from "../directory/admission.js"
+import { NO_SIGCHLD_INFO, RunState, SigchldCode, SigchldFlags } from "../directory/admission.js"
 import {
   directoryGroupMembers,
   directoryLogicalMembers,
@@ -270,6 +270,29 @@ function safeUpdateAnchorOutcome(
   }
 }
 
+/** The run state the owner's stop record gives `logicalPid`. */
+function runStateOf(root: OwnerRoot, logicalPid: number): RunState {
+  const record = root.jobControl.logicalStops.get(logicalPid)
+  if (!record) return RunState.RUNNING
+  // Linux reports a stop that waits on member quiescence as sleeping, and only a completed one
+  // as stopped.
+  return record.state === "stopped" ? RunState.STOPPED : RunState.SLEEPING
+}
+
+/**
+ * The only writer of the anchor row's run-state word, which `/proc` reads. Every owner turn that
+ * changes the run state of `logicalPid` calls it once that change is recorded.
+ */
+function publishRunState(root: OwnerRoot, logicalPid: number): void {
+  const anchor = findRetainedAnchor(root.directory, logicalPid)
+  if (!anchor) return
+  try {
+    controlStore(anchor.runState, 0, runStateOf(root, logicalPid))
+  } catch (error) {
+    if (!isCollectedProcess(error)) throw error
+  }
+}
+
 function safeImageGeneration(row: DirectoryProcess): number {
   try {
     return Math.abs(controlLoad(row.imageAdmission, 0))
@@ -375,6 +398,7 @@ export function removeLogicalMember(
     store.logicalMembers.delete(logicalPid)
     store.logicalStops.delete(logicalPid)
     store.pendingStops.delete(logicalPid)
+    publishRunState(root, logicalPid)
     root.threads?.settleLogical(logicalPid)
     return
   }
@@ -434,6 +458,7 @@ function tryCompleteOneLogicalStop(root: OwnerRoot, logicalPid: number): boolean
   }
   record.state = "stopped"
   store.pendingStops.delete(logicalPid)
+  publishRunState(root, logicalPid)
   const anchor = findRetainedAnchor(root.directory, logicalPid)
   safeUpdateAnchorOutcome(anchor, (outcome) => publishWaitStopEvent(outcome, record.signal))
   notifyParentChildState(root, anchor, SigchldCode.CLD_STOPPED, record.signal)
@@ -496,6 +521,7 @@ export function requestLogicalStop(
   }
   store.logicalStops.set(logicalPid, record)
   store.pendingStops.add(logicalPid)
+  publishRunState(root, logicalPid)
   const word = encodeJobStop(signal, record.stopToken)
   for (let i = 0; i < allRows.length; i++) safeWriteJobStop(root, allRows[i]!, word)
   wakeDirectory(root.directory)
@@ -513,6 +539,7 @@ export function reconcileDeadLogicalProcesses(
     if (liveLogicalPids.has(logicalPid)) continue
     store.logicalStops.delete(logicalPid)
     store.pendingStops.delete(logicalPid)
+    publishRunState(root, logicalPid)
     root.threads?.settleLogical(logicalPid)
   }
   for (const logicalPid of Array.from(store.logicalMembers.keys())) {
@@ -528,6 +555,7 @@ export function cancelIncompleteCatchableStop(root: OwnerRoot, logicalPid: numbe
   if (!record || record.state !== "stopping" || record.uncatchable) return
   store.logicalStops.delete(logicalPid)
   store.pendingStops.delete(logicalPid)
+  publishRunState(root, logicalPid)
   const rows = directoryLogicalMembers(root.directory, logicalPid)
   for (let i = 0; i < rows.length; i++) safeWriteJobStop(root, rows[i]!, 0)
   const anchor = findRetainedAnchor(root.directory, logicalPid)
@@ -588,6 +616,7 @@ export function resumeLogicalStop(
     const wasCompleted = existing.state === "stopped"
     store.logicalStops.delete(logicalPid)
     store.pendingStops.delete(logicalPid)
+    publishRunState(root, logicalPid)
     for (let i = 0; i < liveRows.length; i++) safeWriteJobStop(root, liveRows[i]!, 0)
     const anchor = findRetainedAnchor(root.directory, logicalPid)
     safeUpdateAnchorOutcome(anchor, (outcome) => {
