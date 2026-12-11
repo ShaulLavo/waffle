@@ -563,10 +563,11 @@ export interface FilesystemDriver {
   /**
    * The final close of a description `openDescription` admitted, with the same `access`. As
    * Linux's `->release()`, its outcome is ignored: an error it throws is dropped, neither `close`
-   * nor an operation still in flight fails, and the release always completes. The VFS has no
-   * channel for driver errors, so a driver that must report close-time failures does so itself.
+   * nor an operation still in flight fails, and the release always completes. It may be async;
+   * the VFS does not await it and drops its rejection too. The VFS has no channel for driver
+   * errors, so a driver that must report close-time failures does so itself.
    */
-  closeDescription?(inode: InodeId, access: DescriptionAccess): void
+  closeDescription?(inode: InodeId, access: DescriptionAccess): void | Promise<void>
 
   /** Retain/release open references so unlinked open files stay alive as orphans. */
   retainOpen(inode: InodeId): void

@@ -252,20 +252,22 @@ async function finishFinalOfdRelease(host: OfdHost, shared: SharedOfdState): Pro
 }
 
 /**
- * Run the driver's `closeDescription`, dropping any error it throws. As Linux's `__fput` ignores
- * `->release()`, the close and any operation still in flight keep their own results, and the VFS
- * has no channel that reports driver errors.
+ * Start the driver's `closeDescription` without awaiting it, dropping any error it throws or
+ * rejects with. As Linux's `__fput` ignores `->release()`, the close and any operation still in
+ * flight keep their own results, and the VFS has no channel that reports driver errors.
  */
 function closeDriverDescription(
   driver: FilesystemDriver,
   inode: InodeId,
   access: DescriptionAccess,
 ): void {
+  let closing: void | Promise<void>
   try {
-    driver.closeDescription?.(inode, access)
+    closing = driver.closeDescription?.(inode, access)
   } catch {
-    // Dropped: see above.
+    return
   }
+  if (closing instanceof Promise) closing.catch(() => undefined)
 }
 
 export function createOpenFileHandle(

@@ -194,6 +194,38 @@ test("a throwing close hook fails nothing and still releases the description", a
   await expect(engine.unmount(mountId)).resolves.toBeUndefined()
 })
 
+/** A close hook that is async and rejects. */
+class RejectingCloseTmpfs extends TmpfsDriver {
+  async openDescription(): Promise<void> {}
+
+  async closeDescription(): Promise<void> {
+    throw new Error("async close hook failed")
+  }
+}
+
+test("a rejecting async close hook fails nothing and leaves no unhandled rejection", async () => {
+  const unhandled: unknown[] = []
+  const onUnhandled = (reason: unknown) => unhandled.push(reason)
+  process.on("unhandledRejection", onUnhandled)
+  try {
+    const { engine, driver, root, mountId } = await mountAtM(
+      new RejectingCloseTmpfs({ rootMode: 0o755 }),
+    )
+    const file = await root.open("f", { access: "write", create: true })
+    const ino = (await file.stat()).ino
+    await root.unlink("f")
+    await file.close()
+    await expectErrno(driver.getattr(ROOT_CALLER, ino), Errno.ENOENT)
+    await root.close()
+    await expect(engine.unmount(mountId)).resolves.toBeUndefined()
+    // A macrotask turn: an unhandled rejection from the hook would have been reported by now.
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(unhandled).toEqual([])
+  } finally {
+    process.off("unhandledRejection", onUnhandled)
+  }
+})
+
 test("an operation in flight at the last close keeps its result when the close hook throws", async () => {
   const { engine, driver, root, mountId } = await mountAtM(
     new ThrowingCloseTmpfs({ rootMode: 0o755 }),
