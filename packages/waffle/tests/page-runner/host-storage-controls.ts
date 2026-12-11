@@ -1,3 +1,4 @@
+import { tmpdir } from "node:os"
 import { join } from "node:path"
 import {
   runPageSuite,
@@ -283,7 +284,7 @@ export async function hostStorageControl(
     (scratch) => (driver = new StorageDriver(engine, scratch)),
     {
       resultPath: join(root, `host-storage-${mode}.json`),
-      scratchRoot: process.env.STORAGE_SCRATCH_ROOT ?? "/work/tmp",
+      scratchRoot: process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(),
     },
   )
   checkStorageResult(result, driver, mode, infra)

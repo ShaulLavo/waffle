@@ -246,7 +246,7 @@ For releases built by `.github/workflows/program-release.yml`, those staged GitH
 bun scripts/program-rebind.ts \
   --from-tag programs-v0.0.13 \
   --from-manifest-sha256 <source-manifest-sha256> \
-  --from-assets /work/tmp/programs-v0.0.13 \
+  --from-assets /absolute/path/programs-v0.0.13 \
   --tag "$NEW_PROGRAM_TAG" --out "$OUTPUT" \
   --runtime-url "https://registry.npmjs.org/@waffle-os/runtime/-/runtime-${RUNTIME_VERSION}.tgz" \
   --runtime-sha256 "$RUNTIME_SHA256" \

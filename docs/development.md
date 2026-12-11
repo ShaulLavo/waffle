@@ -109,7 +109,7 @@ It verifies receipt freshness and artifact bytes against this checkout before co
 It never builds or repairs a fixture. Desktop Chromium retains the designated SwiftShader flags.
 
 ```sh
-GPU_FIXTURE_DIR=/absolute/path/to/fixture GPU_SCRATCH_ROOT=/work/tmp \
+GPU_FIXTURE_DIR=/absolute/path/to/fixture GPU_SCRATCH_ROOT=/absolute/scratch/root \
   bun packages/waffle/tests/gpu-async-browser-runner.ts chromium
 GPU_FIXTURE_DIR=/absolute/path/to/fixture STORAGE_SCRATCH_ROOT=/absolute/scratch/root \
   IOS_UDID=<exact-simulator-uuid> \
@@ -133,7 +133,7 @@ Playwright's Chromium and Firefox. Its page server takes a free loopback port; s
 `THREAD_BROWSER_PORT` to pin one:
 
 ```sh
-THREAD_FIXTURE_DIR=/absolute/path/to/fixture PROCESS_SCRATCH_ROOT=/work/tmp \
+THREAD_FIXTURE_DIR=/absolute/path/to/fixture PROCESS_SCRATCH_ROOT=/absolute/scratch/root \
   bun packages/waffle/tests/threads-browser-runner.ts chromium firefox
 ```
 
@@ -149,7 +149,7 @@ Prepare the same proof for actual desktop Safari without copying a checkout or i
 
 ```sh
 THREAD_FIXTURE_DIR=/absolute/path/to/fixture \
-  bun packages/waffle/tests/threads-browser-runner.ts --prepare /work/tmp/threads-safari
+  bun packages/waffle/tests/threads-browser-runner.ts --prepare /absolute/scratch/root/threads-safari
 # Transfer that directory to a reserved Mac and start a task-owned safaridriver on port 19438.
 bun /path/to/threads-safari/runner.mjs /path/to/threads-safari http://127.0.0.1:19438 0
 ```
@@ -171,7 +171,7 @@ It checks a worker's Bun-shaped `NetHost` calls and the shipped Preview 1 worker
 `createPreview1Network` bindings. The SSLRequest exchange is transport coverage, not a Postgres query.
 
 ```sh
-NETWORK_SCRATCH_ROOT=/work/tmp bun packages/waffle/tests/network-browser-runner.ts chromium firefox webkit
+NETWORK_SCRATCH_ROOT=/absolute/scratch/root bun packages/waffle/tests/network-browser-runner.ts chromium firefox webkit
 ```
 
 [Run the complete network command](network-browser-runner.md) describes owned phase evidence, interruption, the native entry, and its explicit per-target carrier policy.

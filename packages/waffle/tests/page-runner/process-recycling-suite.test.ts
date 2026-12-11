@@ -181,7 +181,7 @@ test("the desktop body and options stay pinned after lazy imports", async () => 
   // Pin the desktop route inventory and options, including the exec fixture.
   const body = source.slice(source.indexOf("// Run from the repository"))
   expect(createHash("sha256").update(body).digest("hex")).toBe(
-    "9db766999f0292d4a26a86ad6814b218a2ccb4d81edd63eae804f722c15b94f8",
+    "8e4e79fea92f09fa18098d8ffd244c82260a757ea4a0e0860223b1d3171fa5ec",
   )
 })
 

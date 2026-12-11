@@ -179,7 +179,7 @@ for (const mode of ["success", "failure", "interrupted"] as const)
   linuxTest(
     `browser supervisor preserves dispatcher short TMPDIR after ${mode}`,
     async () => {
-      const base = realpathSync(existsSync("/work/tmp") ? "/work/tmp" : "/tmp")
+      const base = realpathSync("/tmp")
       const prefix = join(base, "wc-short-")
       const root = mkdtempSync(prefix + "x".repeat(47 - prefix.length - 6))
       const suite = join(root, "suite.ts")
@@ -254,7 +254,7 @@ try {
 linuxTest(
   "browser supervisor falls back for a 47-character, 91-byte dispatcher TMPDIR",
   async () => {
-    const base = realpathSync(existsSync("/work/tmp") ? "/work/tmp" : "/tmp")
+    const base = realpathSync("/tmp")
     const root = mkdtempSync(join(base, "wc-byte-"))
     const dispatcher = join(root, "x".repeat(47 - root.length - 1 - 22) + "界".repeat(22))
     try {

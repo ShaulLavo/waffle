@@ -45,8 +45,7 @@ function scratchBase(): string {
     process.env.COREUTILS_SCRATCH_ROOT ??
     process.env.PROGRAM_CONSUMER_SCRATCH ??
     process.env.RUNNER_TEMP ??
-    process.env.TMPDIR ??
-    "/work/tmp"
+    tmpdir()
   return existsSync(configured) ? configured : tmpdir()
 }
 

@@ -1,3 +1,4 @@
+import { tmpdir } from "node:os"
 import { fileURLToPath } from "node:url"
 import { afterAll, beforeAll, expect, test } from "bun:test"
 import { existsSync, mkdtempSync } from "node:fs"
@@ -25,9 +26,7 @@ beforeAll(async () => {
   if (!available) return
   let fixture = cached
   if (!fixture) {
-    scratch = mkdtempSync(
-      join(process.env.WASI_LIBC_SCRATCH_ROOT ?? "/work/tmp", "waffle-n4-libc-"),
-    )
+    scratch = mkdtempSync(join(process.env.WASI_LIBC_SCRATCH_ROOT ?? tmpdir(), "waffle-n4-libc-"))
     fixture = join(scratch, "socket.wasm")
     const compiled = await budget
       .child("socket fixture", 100_000)

@@ -1,3 +1,4 @@
+import { tmpdir } from "node:os"
 import { fileURLToPath } from "node:url"
 import { gpuPayloadLayout } from "../browser/display/generated/graphics-layout.js"
 import { navigateTestPage } from "../testing/browser-navigation.js"
@@ -422,7 +423,7 @@ function logStagePass(engine: string, stage: string, result: unknown, available?
 async function main() {
   const runner = new GpuQualificationLifecycle()
   try {
-    await runner.init(process.env.GPU_SCRATCH_ROOT ?? "/work/tmp")
+    await runner.init(process.env.GPU_SCRATCH_ROOT ?? tmpdir())
     const lazy = await gpuLazyRoutes()
     const routes = { ...(await qualificationRoutes()), ...lazy.routes }
     routes["/integration-page.js"] = await browserBundle(

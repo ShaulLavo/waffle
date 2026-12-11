@@ -15,7 +15,7 @@ import { HostDrive, type Every, type HostRun } from "./host-drive.js"
 import { HostConsumers } from "./owned-consumers.js"
 import { mkdir, mkdtemp, rm } from "node:fs/promises"
 import { join } from "node:path"
-import { homedir } from "node:os"
+import { tmpdir } from "node:os"
 import {
   Collector,
   ObservationClosed,
@@ -858,10 +858,7 @@ export async function runPageSuiteWith<R>(
   const stopInterrupts = onInterrupt(options.signal, interrupted)
   try {
     checkExecution()
-    const root =
-      options.scratchRoot ??
-      process.env.STORAGE_SCRATCH_ROOT ??
-      (process.platform === "darwin" ? join(homedir(), "tmp") : "/work/tmp")
+    const root = options.scratchRoot ?? process.env.STORAGE_SCRATCH_ROOT ?? tmpdir()
     validateDeclarations(adapter, required, page)
     application = selectedFixture(adapter.fixture, selected, (detail, cause) => {
       if (!sealed) collector.fail("fixture", detail, undefined, cause)

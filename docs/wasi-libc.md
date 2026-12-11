@@ -62,7 +62,7 @@ Pin Waffle to an exact merged Git commit in each consumer, keep `waffle` in Bun'
 
 `scripts/build-wasi-libc.sh` needs wasi-sdk **34.0**, Node.js, Python 3, Linux `setsid`, and GNU `timeout` (no CMake, Ninja, `patch`, or `curl`). It verifies that `WASI_SDK_PATH` matches the pin's SDK revision, downloads the immutable `ShaulLavo/wasi-libc` release tarball through Waffle's shared `ci-release-download` transport (or reads `WAFFLE_WASI_LIBC_ARCHIVE` for offline builds), checks its SHA-256 digest and `share/<target>/sysroot-outputs.txt` against Waffle's required output list for that target, stages in an exclusively created sibling directory owned by the script, and publishes into the target directory via `renameat2(RENAME_NOREPLACE)` with no fallback. In GitHub Actions (`GITHUB_ACTIONS=true`), `GITHUB_TOKEN` is required on a cold `CI_RELEASE_CACHE`.
 
-Each command runs in its own process group with a 600-second timeout (override `WASI_LIBC_COMMAND_TIMEOUT_SECONDS`). Scratch defaults to `/work/tmp` when writable and `${TMPDIR:-/tmp}` otherwise (override `WASI_LIBC_SCRATCH_ROOT`), confines `TMPDIR`/`TMP`/`TEMP` inside the owned scratch directory, and removes scratch after descendants stop. The output path must not already exist; the script never deletes an existing output directory.
+Each command runs in its own process group with a 600-second timeout (override `WASI_LIBC_COMMAND_TIMEOUT_SECONDS`). Scratch defaults to `${TMPDIR:-/tmp}` (override `WASI_LIBC_SCRATCH_ROOT`), confines `TMPDIR`/`TMP`/`TEMP` inside the owned scratch directory, and removes scratch after descendants stop. The output path must not already exist; the script never deletes an existing output directory.
 
 Set `WASI_SDK_PATH` to the wasi-sdk 34.0 directory and run:
 

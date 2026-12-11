@@ -1,3 +1,4 @@
+import { tmpdir } from "node:os"
 import { join } from "node:path"
 import {
   runPageSuite,
@@ -266,7 +267,7 @@ export async function hostControl(
     {
       resultPath: join(root, `host-${mode}.json`),
       signal: interrupted.signal,
-      scratchRoot: process.env.STORAGE_SCRATCH_ROOT ?? "/work/tmp",
+      scratchRoot: process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(),
       filter: "selected host",
       assets: { "/page.js": built.outputs[0] },
     },

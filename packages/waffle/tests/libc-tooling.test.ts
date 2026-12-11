@@ -60,10 +60,7 @@ async function ready(path: string): Promise<void> {
 }
 function fixture() {
   const root = mkdtempSync(
-    join(
-      process.env.WASI_LIBC_SCRATCH_ROOT ?? (existsSync("/work/tmp") ? "/work/tmp" : tmpdir()),
-      "waffle-libc-tools-",
-    ),
+    join(process.env.WASI_LIBC_SCRATCH_ROOT ?? tmpdir(), "waffle-libc-tools-"),
   )
   const bin = join(root, "bin"),
     sdk = join(root, "sdk"),

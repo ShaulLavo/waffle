@@ -1,3 +1,4 @@
+import { tmpdir } from "node:os"
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
@@ -437,7 +438,7 @@ function recordStep(
   return { action, expected: null, state: inspectState(cwd, labels), oracle: null }
 }
 
-export function recordGitLocal(scratchRoot = "/work/tmp") {
+export function recordGitLocal(scratchRoot = tmpdir()) {
   assert.ok(isAbsolute(scratchRoot), "Scratch root must be absolute")
   const scratch = mkdtempSync(join(scratchRoot, "bash-web-git-oracle-"))
   const cleanup = () => rmSync(scratch, { recursive: true, force: true })
