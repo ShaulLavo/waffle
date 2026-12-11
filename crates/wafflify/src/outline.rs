@@ -947,7 +947,11 @@ mod tests {
         expected.extend([(0, GROUPED), (GROUPED, plain + 1), (0, plain + 1)]);
         assert_eq!(spans, expected);
         let (outer, first) = (Some(plain + 2), Some(plain));
-        assert_eq!(outline.at(0, 0, 0, None), outer, "the body calls the outer group");
+        assert_eq!(
+            outline.at(0, 0, 0, None),
+            outer,
+            "the body calls the outer group"
+        );
         assert_eq!(outline.at(0, 0, 0, outer), first);
         assert_eq!(outline.at(0, 0, 0, first), Some(0));
         assert_eq!(outline.at(0, 0, 0, Some(0)), None);

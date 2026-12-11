@@ -2066,7 +2066,10 @@ mod tests {
 
         let skipped = [over, over, over, over, None, Some(score(0, 1264))];
         let (chosen, targets) = scripted(score(1, 5000), &skipped);
-        assert_eq!(chosen, 6, "a target that cuts nothing doesn't end the search");
+        assert_eq!(
+            chosen, 6,
+            "a target that cuts nothing doesn't end the search"
+        );
         assert_eq!(targets.len(), SMALLER.len() + 2);
     }
 
