@@ -1147,6 +1147,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
         if (req.parkLane && req.processOwner)
           stopClock = startWorkerClock(
             req.parkLane,
+            req.filesystem.laneId,
             req.processOwner.doorbell,
             req.processOwner.kick,
             perfNow,

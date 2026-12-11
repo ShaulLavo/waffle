@@ -311,7 +311,8 @@ An image with no memory sample and a zombie report zero pages.
 parked in synchronous waits, in 100 ticks per second. The process adds its threads' reports and
 keeps them across `exec`. A new report arrives when the image parks or exits, so a busy loop
 can run ahead of the displayed value. The browser can also pause execution outside a wait, which
-counts toward the estimate. `cutime` includes children the process reaped by waiting, along with
+counts toward the estimate. An asynchronous JavaScript adapter awaiting a promise after
+entry counts as active too. `cutime` includes children the process reaped by waiting, along with
 their reaped descendants. A peek or an automatic reap adds nothing. Browsers expose no separate
 kernel CPU time, so `stime` and `cstime` are always zero. Page fault counts are zero too.
 Each process counts as one
@@ -328,9 +329,12 @@ from the following sources.
   so `ps` computes the same start from `btime` and a process's start ticks. Each process slot contributes
   its active ticks to one virtual CPU, even after reap. The idle estimate subtracts those ticks
   from that CPU's uptime. The total CPU line sums the per-CPU ticks.
-- `loadavg` samples rows in state `R` every five seconds and reports the one-, five- and
+- `loadavg` samples runnable guest tasks every five seconds and reports the one-, five- and
   fifteen-minute averages with Linux's exponential decay. A delayed sample uses the current
-  count for the elapsed intervals. The running and listed counts come from the current rows. Its last pid, which `stat` also reports as `processes`, is the highest pid the kernel
+  count for the elapsed intervals. The current numerator and `stat`'s `procs_running` count
+  each executing thread once. A synchronous wait, including a blocked network call, stops
+  that thread contributing to load. Each process with no active guest still counts once in
+  the denominator. A host command without a guest park lane contributes no runnable task. Its last pid, which `stat` also reports as `processes`, is the highest pid the kernel
   has run a process for; pids are issued in order and never reused, so it never goes down.
 - `meminfo` reports the page's declared shared-memory budget as `MemTotal`, with all of it free
   and available, and 0 for the fields Waffle does not count. A page that declares no budget

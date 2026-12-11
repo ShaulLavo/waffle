@@ -24,7 +24,7 @@ export interface ProcfsSystem {
 
 /** The processes `/proc` lists now, as the machine-wide files count them. */
 export interface ProcfsTally {
-  /** Listed processes, zombies included; each counts as one thread. */
+  /** Execution tasks, including parked threads and one entry per zombie. */
   readonly processes: number
   readonly running: number
   /**

@@ -5,6 +5,7 @@ import {
   atomicsAdd,
   atomicsLoad,
   atomicsNotify,
+  atomicsWait,
   atomicsWaitAsync,
   scheduleTimeout,
   SetConstructor,
@@ -767,7 +768,7 @@ export class NetHost {
     const cells = new Int32Array(reply)
     this.send({ ...request, reply }, transfer)
     while (Atomics.load(cells, TcpReplyCell.Done) === TcpReplyDone.Pending)
-      Atomics.wait(cells, TcpReplyCell.Done, TcpReplyDone.Pending)
+      atomicsWait(cells, TcpReplyCell.Done, TcpReplyDone.Pending)
     return [Atomics.load(cells, TcpReplyCell.Status), Atomics.load(cells, TcpReplyCell.Value)]
   }
 

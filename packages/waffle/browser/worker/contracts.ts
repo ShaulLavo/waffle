@@ -42,7 +42,7 @@ export interface RuntimeWorkerRequest {
   network?: Preview1NetworkConnection
   /** Kernel POSIX socket lane (68 KiB SAB + MessagePort); present only when sockets are used. */
   socketLane?: SocketLaneConnection
-  /** Per-thread 4-byte park word woken by signals, sockets, VFS, TTY, and owner loss. */
+  /** The full image park lane, including wake, start, wait and activity words. */
   parkLane?: SharedArrayBuffer
   graphics?: GraphicsConnection
   /** Supplied by the owning page or broker, never read from guest env. */

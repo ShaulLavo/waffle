@@ -84,9 +84,12 @@ export const ParkLaneWord = objectFreeze({
   STOP_ACK: WAIT_WORD + WAIT_REGISTRATION_WORDS,
   /** Cumulative active ticks for this image, sampled before a park and at exit. */
   USER_TICKS: WAIT_WORD + WAIT_REGISTRATION_WORDS + 1,
+  /** The executing filesystem lane ID, negated during a park. An inactive image stores zero. */
+  ACTIVITY: WAIT_WORD + WAIT_REGISTRATION_WORDS + 2,
 } as const)
 
-const PARK_LANE_WORDS = ParkLaneWord.USER_TICKS + 1
+export const IMAGE_INACTIVE = 0
+const PARK_LANE_WORDS = ParkLaneWord.ACTIVITY + 1
 export const PARK_LANE_BYTES = PARK_LANE_WORDS * Int32ArrayConstructor.BYTES_PER_ELEMENT
 
 /** An image's start permit: `PENDING` until an owner turn grants or revokes it. */

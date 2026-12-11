@@ -41,7 +41,7 @@ test("a worker carries fractions across waits and excludes parked wall time", ()
   const lane = new SharedArrayBuffer(PARK_LANE_BYTES)
   const doorbell = new SharedArrayBuffer(OWNER_DOORBELL_BYTES)
   const times = [0, 17, 5017, 5024]
-  const finish = startWorkerClock(lane, doorbell, undefined, () => times.shift()!)
+  const finish = startWorkerClock(lane, 1, doorbell, undefined, () => times.shift()!)
   try {
     const wait = new Int32Array(new SharedArrayBuffer(4))
     expect(atomicsWait(wait, 0, 0, 0)).toBe("timed-out")

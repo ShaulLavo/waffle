@@ -27,7 +27,6 @@ import {
 } from "./types.js"
 import { NodeKinds } from "../core/node-kinds.js"
 import {
-  isRunning,
   renderComm,
   renderStat,
   renderStatm,
@@ -60,6 +59,7 @@ const NAME_STATUS = utf8Encoder.encode("status")
 export interface ProcfsHooks {
   cpuTicks(cpus: number): number[]
   loadAverages(): string
+  taskCounts(): { running: number; tasks: number }
   listPids(): readonly number[]
   /** The pid `/proc/self` names for `caller`'s context, or none when it runs for no process. */
   selfPid(caller: CallerContext): number | undefined
@@ -467,14 +467,11 @@ export class ProcfsDriver implements FilesystemDriver {
   /** The listed processes as the machine-wide files count them; read only by those that need it. */
   private tally(): ProcfsTally {
     const pids = this.hooks.listPids()
-    const running = pids.filter((pid) => {
-      const proc = this.hooks.getProcess(pid)
-      return proc !== undefined && isRunning(proc)
-    })
+    const { running, tasks } = this.hooks.taskCounts()
     // A listed process whose context the kernel has not seen yet still counts as issued.
     const lastPid = pids.reduce((last, pid) => Math.max(last, pid), this.hooks.lastPid())
     this.lastPidReported = Math.max(this.lastPidReported, lastPid)
-    return { processes: pids.length, running: running.length, lastPid: this.lastPidReported }
+    return { processes: tasks, running, lastPid: this.lastPidReported }
   }
 
   /** `/proc/self`: a plain symlink to the caller's pid, owned by root. */

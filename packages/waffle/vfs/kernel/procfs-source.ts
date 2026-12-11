@@ -1,6 +1,7 @@
 import { ProcLoad } from "./proc-load.js"
 import { workerClock, type KernelClock } from "./kernel-clock.js"
 import type { TtyTableView } from "../../proc/tty/table.js"
+import type { ExecutionCounts } from "../transport/dispatcher-state.js"
 import type { ProcfsHooks } from "../procfs.js"
 import type { ProcfsProcessSnapshot } from "../procfs-files.js"
 import type { CallerContext } from "../types.js"
@@ -56,8 +57,9 @@ export class ProcfsSource implements ProcfsHooks {
     private readonly left = new Map<number, ProcIdentity>(),
     private readonly ttyTables?: ReadonlyMap<number, TtyTableView>,
     clock: KernelClock = workerClock,
+    private readonly activity: () => ReadonlyMap<number, ExecutionCounts> = () => new Map(),
   ) {
-    this.load = new ProcLoad(clock, () => this.countRunning())
+    this.load = new ProcLoad(clock, () => this.taskCounts().running)
     contexts.onContextLeaving((proc) => this.keepLeaving(proc))
   }
 
@@ -99,15 +101,18 @@ export class ProcfsSource implements ProcfsHooks {
     return this.load.read()
   }
 
-  private countRunning(): number {
-    if (!this.rows) return 0
-    let running = 0
+  taskCounts(): ExecutionCounts {
+    const totals = { running: 0, tasks: 0 }
+    if (!this.rows) return totals
+    const active = this.activity()
     for (const directory of this.directories.values()) {
-      for (const row of this.rows.captureProcRows(directory)) {
-        if (row.state === this.rows.ProcState.RUNNING) running++
+      for (const row of this.rows.captureProcRows(directory, true)) {
+        const images = row.state === this.rows.ProcState.ZOMBIE ? undefined : active.get(row.context)
+        totals.tasks += images?.tasks ?? 1
+        if (row.state === this.rows.ProcState.RUNNING) totals.running += images?.running ?? 0
       }
     }
-    return running
+    return totals
   }
 
   listPids(): readonly number[] {

@@ -141,8 +141,8 @@ export function renderComm(proc: ProcfsProcessSnapshot): Uint8Array {
   return concatBytes([proc.comm, NEWLINE])
 }
 
-/** Whether `proc` is runnable: Linux's `R`, which `loadavg` and `stat` count as running. */
-export function isRunning(proc: ProcfsProcessSnapshot): boolean {
+/** The state letter used by `wchan`. Load counts executing lanes separately. */
+function isRunning(proc: ProcfsProcessSnapshot): boolean {
   return proc.state === RUNNING
 }
 

@@ -122,12 +122,12 @@ function decode(slot: number, pid: number, words: readonly bigint[]): ProcRow | 
 export { NO_CONTEXT } from "./admission.js"
 
 /** A capture of every published process's row, zombies included, in slot order; one table walk. */
-export function captureProcRows(directory: SharedArrayBuffer): ProcRow[] {
+export function captureProcRows(directory: SharedArrayBuffer, includeThreads = false): ProcRow[] {
   const table = slotTable(directory, false)
   const rows: ProcRow[] = []
   for (let slot = 0; slot < table.used; slot++) {
     const pid = Number(slotToken(table, slot) >> 32n)
-    if (pid <= 0 || !isAnchor(table, slot, pid)) continue
+    if (pid <= 0 || (!includeThreads && !isAnchor(table, slot, pid))) continue
     const row = decode(slot, pid, rowWords(table, slot))
     if (row) rows.push(row)
   }

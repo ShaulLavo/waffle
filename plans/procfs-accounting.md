@@ -64,3 +64,24 @@ directories are mapped. The decay periods follow
 [Linux loadavg.c](https://github.com/torvalds/linux/blob/007722b8211f7b34fdf21b1e6a9c32497633ea29/kernel/sched/loadavg.c).
 Exercise missing and duplicate samples, exec, thread exit, reaping, orphan cleanup, slot reuse
 and delayed clock turns. No CPU clock is read on ordinary host calls that do not wait.
+
+## Runnable tasks
+
+At each sample the filesystem kernel already has the full park lanes of attached guests.
+Extend each lane by one charged 32-bit word. The guest records its filesystem lane ID while
+running, its negative while parked and zero before entry and at exit. The sign distinguishes
+the two states without another message to the process owner. Count a lane only when its ID
+matches, its current attachment is live and its base context still has the same incarnation.
+This excludes aliases of a lane, retired attachments, short wake words and inactive images.
+
+The dispatcher supplies task counts by context. Intersect them with the process directory at
+sample time. Distinct execution lanes for a shared address space each contribute one task,
+including the sibling lanes in #1390. Blocked tasks stay in the denominator. A process with no
+measured image counts once and contributes no runnable task. A stopped or exited row never
+contributes a runnable task. Use this one count for load, the current running fraction and
+`procs_running`, following [Linux loadavg.c](https://github.com/torvalds/linux/blob/007722b8211f7b34fdf21b1e6a9c32497633ea29/fs/proc/loadavg.c).
+
+Hold a real network reply, release it into a busy loop and hold a ring wait. Check the three
+load outputs on a controlled clock and verify stale and duplicate mappings cannot increase
+them. Measure the existing doorbell scan cost on a paired pipe workload before changing any
+wake policy. The earlier state-letter gap for blocked tasks remains separate.

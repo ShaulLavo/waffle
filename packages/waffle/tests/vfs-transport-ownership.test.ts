@@ -561,6 +561,7 @@ describe("VFS Phase 1 Transport & Ownership", () => {
         lastPid: () => 0,
         cpuTicks: (cpus) => Array<number>(cpus).fill(0),
         loadAverages: () => "0.00 0.00 0.00",
+        taskCounts: () => ({ running: 0, tasks: 0 }),
         selfPid: (caller) => caller.contextKey,
         getProcess: (pid) =>
           pid === 42

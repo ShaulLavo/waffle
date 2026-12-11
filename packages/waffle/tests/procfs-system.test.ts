@@ -78,6 +78,7 @@ async function machine(ticks = Array<number>(CPUS).fill(0)) {
       lastPid: () => 0,
       cpuTicks: () => ticks,
       loadAverages: () => "0.00 0.00 0.00",
+      taskCounts: () => ({ running: processes.filter((task) => task.state === "R").length, tasks: processes.length }),
     },
     { system: SYSTEM },
   )
@@ -347,20 +348,20 @@ test("reaping the highest pid leaves stat's processes and loadavg's last pid whe
   const text = kernelText(call)
   const lastPid = async () => (await text("/proc/loadavg")).trimEnd().split(" ").slice(3)
   const processes = async () => /\nprocesses (\d+)\n/.exec(await text("/proc/stat"))?.[1]
-  expect(await lastPid()).toEqual(["2/2", `${TOP}`])
+  expect(await lastPid()).toEqual(["0/2", `${TOP}`])
   expect(await processes()).toBe(`${TOP}`)
 
   rows.exit(top)
   rows.reap(top)
   await table.exitProcess(TOP)
   // Linux's `last_pid` and `total_forks` only count up; a reap lowers neither.
-  expect(await lastPid()).toEqual(["1/1", `${TOP}`])
+  expect(await lastPid()).toEqual(["0/1", `${TOP}`])
   expect(await processes()).toBe(`${TOP}`)
 
   // A process that starts and exits between two reads still counts: the kernel staged its context.
   stage(TOP + 1)
   await table.exitProcess(TOP + 1)
-  expect(await lastPid()).toEqual(["1/1", `${TOP + 1}`])
+  expect(await lastPid()).toEqual(["0/1", `${TOP + 1}`])
 
   // So does a fork child, which borrows its parent's table, and the exec successor it stages.
   const forkPid = TOP + 2
@@ -375,6 +376,6 @@ test("reaping the highest pid leaves stat's processes and loadavg's last pid whe
   })
   await table.exitForkChild(fork.childContextKey, ForkExitMode.EXEC_COMMIT)
   await table.exitProcess(forkPid + 1)
-  expect(await lastPid()).toEqual(["1/1", `${forkPid}`])
+  expect(await lastPid()).toEqual(["0/1", `${forkPid}`])
   expect(await processes()).toBe(`${forkPid}`)
 })
