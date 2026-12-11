@@ -462,6 +462,10 @@ export class VfsWorkerHostClient {
       )
       return
     }
+    if (data.type === PipeRingEventType.CREATE) {
+      void this.answerPage(data.request, () => this.endpointServer?.create(data.opener))
+      return
+    }
     const server = this.endpointServer
     if (!server) return
     if (data.type === PipeRingEventType.RELEASED) {
@@ -1612,6 +1616,11 @@ export interface KernelEndpointServer {
    * it, attached it; held for the kernel until `unmap`. `undefined` once nothing will serve it.
    */
   map(pipeId: string, installer: number): Promise<PipeSharedHandle | undefined>
+  /**
+   * A new FIFO pipe for an opener in fs context `opener`, held for the kernel until `unmap`, under
+   * the kernel FIFO holder row of that context's root; `undefined` when the root is not adopted.
+   */
+  create(opener: number): PipeSharedHandle | undefined
   /** The kernel no longer maps pipe `pipeId`. */
   unmap(pipeId: string): void
   /** The kernel could not release a ring reference it held, so the reference leaked. */

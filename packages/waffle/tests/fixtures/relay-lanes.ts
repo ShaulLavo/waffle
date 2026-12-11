@@ -11,13 +11,20 @@ import {
   type TerminalOutputConnection,
   type TerminalOutputReader,
 } from "../../browser/terminal-output.js"
+import { EAGAIN } from "../../core/control/errno.js"
 import { describeResource, type Stream } from "../../core/descriptors.js"
 import { RIGHT_FD_READ, RIGHT_FD_WRITE, RIGHT_POLL_FD_READWRITE } from "../../core/rights.js"
-import { PipeController } from "../../proc/pipes.js"
+import { PipeController, PipePublicationRegistry } from "../../proc/pipes.js"
+import { WorkerPipeBroker } from "../../proc/worker-pipes.js"
 import type { VfsConnection, VfsIdentity } from "../../vfs/runtime-bridge.js"
 import { createKernelLane, type KernelLane } from "./kernel-lane.js"
 import type { TtyLaneArea } from "./tty-lane-transport.js"
 import {
+  fifoProfile,
+  mkfifoLane,
+  openLane,
+  RelayControl,
+  RelayLaneOp,
   RELAY_CONTROL_BYTES,
   relayLanePreview1,
   type RelayLaneOpName,
@@ -33,6 +40,9 @@ export const PIPE_PID = 4242
 export const LANES_ROOT = 1
 /** The root's process directory, which the kernel's pipe mappings are charged to. */
 const ROOT_DIRECTORY = "root"
+/** Lane B's own root, under `foreignRoot`, and its process directory. */
+export const B_ROOT = 2
+export const B_ROOT_DIRECTORY = "b-root"
 const IOVEC = 64
 const NBYTES = 96
 const DATA = 512
@@ -92,6 +102,12 @@ class RootTerminal {
 /** Lane B on its own thread. */
 export interface RemoteLane {
   run<T>(op: RelayLaneOpName, fd: number, extra?: Partial<RelayLaneRequest>): Promise<T>
+  /** Like `run`, but settles once the request is posted to the Worker, with its reply inside. */
+  post<T>(
+    op: RelayLaneOpName,
+    fd: number,
+    extra?: Partial<RelayLaneRequest>,
+  ): Promise<{ readonly reply: Promise<T> }>
 }
 
 /** A pipe a lane installed: its read and write ends at their slot numbers. */
@@ -152,7 +168,24 @@ export interface RelayLanes {
   readonly terminal: RootTerminal
   /** A pipe `lane` (A by default) installs. */
   pipe(options?: PipeOptions, lane?: KernelLane): RelayPipe
+  /** The fs context of each FIFO pipe the kernel asked the page to make, in order. */
+  readonly createdFifos: number[]
+  /** Make a FIFO named `name` under `/` on lane A: the errno. */
+  mkfifo(name: string): number
+  /** Truncate `name` under `/` by name on lane A (`runtime_fs.path_truncate`): the errno. */
+  truncate(name: string, size: bigint): number
+  /** The process directories the kernel's pipe mappings are charged to. */
+  readonly directories: MappedDirectories
+  /** Each root's pipe registry, which holds the root's kernel FIFO holder row. */
+  readonly registries: ReadonlyMap<number, PipePublicationRegistry>
+  /** Lane B's root retires, as its last process exited (`foreignRoot`). */
+  retireB(): void
 }
+
+/** Where `truncate` stages its path in lane A's memory. */
+const TRUNCATE_PATH = 1792
+/** The `/` preopen lane A starts with. */
+const ROOT_FD = 3
 
 interface HeldNotices {
   deliver(): void
@@ -165,6 +198,16 @@ export interface RelayLaneOptions {
   readonly tty?: TtyLaneArea
   /** The page's handling of a terminal hold the kernel retired, after it is recorded. */
   readonly terminalReleased?: (endpointId: number, installer: number) => void
+  /**
+   * The page makes FIFO pipes for the kernel, under one holder row, and lane A adopts relayed
+   * slots (a FIFO end it opens) as lane B does.
+   */
+  readonly fifos?: boolean
+  /**
+   * Lane B is another process, in root `B_ROOT` under an identity of its own, so a FIFO pipe it
+   * makes is charged to its root, and lane A, in `LANES_ROOT`, opens it across roots.
+   */
+  readonly foreignRoot?: boolean
 }
 
 /** Start lane B in `worker` on `connection`, and run each operation in order. */
@@ -174,7 +217,7 @@ async function startRemoteLane(
   wake: Int32Array,
   control: Int32Array,
   terminal: TerminalOutputConnection,
-  tty: TtyLaneArea | undefined,
+  start: { readonly tty?: TtyLaneArea; readonly own?: boolean },
 ): Promise<RemoteLane> {
   let queue: Promise<unknown> = Promise.resolve()
   const answer = () =>
@@ -188,20 +231,23 @@ async function startRemoteLane(
     })
   const ready = answer()
   worker.postMessage(
-    { type: "start", connection, wake: wake.buffer, control: control.buffer, terminal, tty },
+    { type: "start", connection, wake: wake.buffer, control: control.buffer, terminal, ...start },
     [connection.port],
   )
   await ready
+  const post = <T>(op: RelayLaneOpName, fd: number, extra: Partial<RelayLaneRequest> = {}) => {
+    const posted = queue.then(() => {
+      const reply = answer() as Promise<T>
+      worker.postMessage({ type: "op", op, fd, ...extra } satisfies RelayLaneRequest)
+      return { reply }
+    })
+    queue = posted.then(({ reply }) => reply).catch(() => undefined)
+    return posted
+  }
   return {
-    run<T>(op: RelayLaneOpName, fd: number, extra: Partial<RelayLaneRequest> = {}) {
-      const reply = queue.then(() => {
-        const answered = answer()
-        worker.postMessage({ type: "op", op, fd, ...extra } satisfies RelayLaneRequest)
-        return answered as Promise<T>
-      })
-      queue = reply.catch(() => undefined)
-      return reply
-    },
+    post,
+    run: <T>(op: RelayLaneOpName, fd: number, extra?: Partial<RelayLaneRequest>) =>
+      post<T>(op, fd, extra).then(({ reply }) => reply),
   }
 }
 
@@ -241,14 +287,38 @@ export async function withRelayLanes(
   const releasedTerminals: [number, number][] = []
   let a: KernelLane | undefined
   let worker: Worker | undefined
+  const createdFifos: number[] = []
+  // The page's pipe broker and the root's registry, which make the kernel's FIFO pipes.
+  const fifoBroker = new WorkerPipeBroker()
+  const registries = new Map([
+    [LANES_ROOT, new PipePublicationRegistry()],
+    [B_ROOT, new PipePublicationRegistry()],
+  ])
+  const directoryIds = new Map([
+    [LANES_ROOT, ROOT_DIRECTORY],
+    [B_ROOT, B_ROOT_DIRECTORY],
+  ])
+  const retired = new Set<number>()
+  const adopted = (root: number) => (options.fifos && !retired.has(root) ? root : undefined)
+  const directories = new MappedDirectories()
   try {
     await sharedFs.ready()
+    const identity = sharedFs.createIdentity()
+    const bIdentity = options.foreignRoot ? sharedFs.createIdentity() : identity
+    const rootOf = (context: number) =>
+      adopted(context === bIdentity.contextKey && options.foreignRoot ? B_ROOT : LANES_ROOT)
     // The page serves the pipes whose notices arrived, and the cursors lanes posted, to the kernel,
     // through the process broker's server.
-    const ledger = new KernelMappedPipes(new MappedDirectories(), () => ROOT_DIRECTORY)
+    const ledger = new KernelMappedPipes(
+      directories,
+      (root) => (retired.has(root) ? undefined : directoryIds.get(root)),
+      (root) => (adopted(root) === undefined ? undefined : registries.get(root)),
+    )
     const server = kernelEndpointServer(
       { pipes, cursors },
       ledger,
+      fifoBroker,
+      rootOf,
       (endpointId, installer) => {
         releasedTerminals.push([endpointId, installer])
         options.terminalReleased?.(endpointId, installer)
@@ -260,6 +330,10 @@ export async function withRelayLanes(
         mapped.push(id)
         pipeInstallers.push(installer)
         return server.map(id, installer)
+      },
+      create: (opener) => {
+        createdFifos.push(opener)
+        return server.create(opener)
       },
       unmap: (id) => {
         unmapped.push(id)
@@ -277,14 +351,22 @@ export async function withRelayLanes(
       },
       terminalReleased: (endpointId, installer) => server.terminalReleased(endpointId, installer),
     })
-    const identity = sharedFs.createIdentity()
     a = createKernelLane(
       { client: sharedFs.connect(identity), dispose() {} },
       relayLanePreview1(),
       {
         onRequest: (opcode) => aRequests.push(opcode),
+        ...(options.fifos ? { profile: fifoProfile() } : {}),
       },
     )
+    if (options.fifos) {
+      ;(await a.fs.relayedSyntheticFiles())(a.wasi.descriptors)
+      ;(await a.fs.relayedEndpoints())(a.wasi.descriptors, {
+        wake,
+        checkActive() {},
+        interrupted: () => Atomics.load(control, RelayControl.INTERRUPT) !== 0,
+      })
+    }
     // A notice reaches the page at once, unless the test holds the image's notices back.
     const noticed = (notice: () => void) => {
       if (heldNotices) heldNotices.push(notice)
@@ -316,11 +398,11 @@ export async function withRelayLanes(
     })
     const b = await startRemoteLane(
       worker,
-      sharedFs.connectSibling(identity),
+      options.foreignRoot ? sharedFs.connect(bIdentity) : sharedFs.connectSibling(identity),
       wake,
       control,
       terminal.open().connection,
-      options.tty,
+      { ...(options.tty ? { tty: options.tty } : {}), own: options.foreignRoot === true },
     )
     const first = a
     const pipe = (options: PipeOptions = {}, lane = first): RelayPipe => {
@@ -365,10 +447,24 @@ export async function withRelayLanes(
       holdNotices,
       terminal,
       pipe,
+      createdFifos,
+      mkfifo: (name) => mkfifoLane(first, name),
+      truncate: (name, size) => {
+        const bytes = utf8.encode(name)
+        new Uint8Array(first.memory.buffer).set(bytes, TRUNCATE_PATH)
+        return first.profileCall("path_truncate", ROOT_FD, TRUNCATE_PATH, bytes.length, size)
+      },
+      directories,
+      registries,
+      retireB: () => {
+        retired.add(B_ROOT)
+        ledger.rootRetired(B_ROOT)
+      },
     })
   } finally {
     worker?.terminate()
     a?.dispose()
+    fifoBroker.dispose()
     await sharedFs.dispose()
   }
 }
@@ -395,6 +491,26 @@ export function writeText(lane: KernelLane, fd: number, value: string): number {
   new Uint8Array(lane.memory.buffer, DATA, bytes.byteLength).set(bytes)
   setIovec(lane, bytes.byteLength)
   return lane.call("fd_write", fd, IOVEC, 1, NBYTES)
+}
+
+/** A nonblocking read that lets the page pump between attempts until it no longer would block. */
+export async function readEventually(lane: KernelLane, fd: number): Promise<ReadResult> {
+  const deadline = Date.now() + TEST_CAP_MS / 2
+  for (;;) {
+    const result = readText(lane, fd, 16)
+    if (result.errno !== EAGAIN || Date.now() >= deadline) return result
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  }
+}
+
+/** `readEventually` for a nonblocking end on lane B. */
+export async function readRemoteEventually(lane: RemoteLane, fd: number): Promise<ReadResult> {
+  const deadline = Date.now() + TEST_CAP_MS / 2
+  for (;;) {
+    const result = await lane.run<ReadResult>(RelayLaneOp.READ, fd, { count: 16 })
+    if (result.errno !== EAGAIN || Date.now() >= deadline) return result
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  }
 }
 
 /** A pipe end's stream, read without waiting: its bytes, `0` at EOF, or a negative errno. */
@@ -424,27 +540,9 @@ export function blockedWindow(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, BLOCKED_WINDOW_MS))
 }
 
-/** The preopened `/` lane A starts with. */
-const ROOT_FD = 3
-const PATH = 1792
-const OPENED_FD = 1784
-
 /** Open `path` on lane A through `path_open` from `/`, with `rights` for the new descriptor. */
 export function openPath(lane: KernelLane, path: string, rights: bigint): number {
-  const bytes = utf8.encode(path.replace(/^\//, ""))
-  new Uint8Array(lane.memory.buffer, PATH, bytes.byteLength).set(bytes)
-  const errno = lane.call(
-    "path_open",
-    ROOT_FD,
-    0,
-    PATH,
-    bytes.byteLength,
-    0,
-    rights,
-    0n,
-    0,
-    OPENED_FD,
-  )
+  const { errno, fd } = openLane(lane, path.replace(/^\//, ""), { rights })
   if (errno !== 0) throw new Error(`path_open ${path} failed with ${errno}`)
-  return new DataView(lane.memory.buffer).getUint32(OPENED_FD, true)
+  return fd
 }

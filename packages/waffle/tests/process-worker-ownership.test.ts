@@ -78,7 +78,8 @@ const { publishHostSpawn } =
 const { PipePublicationRegistry } = isolated.load<typeof import("../proc/pipes.js")>("pipes")
 const { WorkerPipeHost, createWorkerPipeCodec } =
   isolated.load<typeof import("../proc/worker-pipes.js")>("worker-pipes")
-const { ProcessErrno, ProcessError } = isolated.load<typeof import("../proc/types.js")>("types")
+const { ProcessErrno, ProcessError, Signal } =
+  isolated.load<typeof import("../proc/types.js")>("types")
 
 const cleanups: (() => void)[] = []
 afterEach(() => {
@@ -198,11 +199,13 @@ async function fixture(
     onError?(error: unknown): void
     rejectedQuiesce?(pid: number): void | Promise<void>
     thread?: boolean
+    /** The supervisor's registry; the fixture registers its guest in it. */
+    registry?: InstanceType<typeof ExecutableRegistry>
   } = {},
 ) {
   const transport = createWorkerProcessTransport({ capacity: options.capacity })
   const state = workerProcessState(transport)
-  const registry = new ExecutableRegistry()
+  const registry = options.registry ?? new ExecutableRegistry()
   registry.register("fixture", { module: emptyModule, adapter: "preview1" })
   const contexts = new Map<number, ProcessContext>()
   // The owner enrolls each child in the root's pipe registry; the host fence collects it.
@@ -795,6 +798,48 @@ test("a kill before lazy activation prevents launch and releases all inherited e
   await f.supervisor.start(pid)
   expect(f.contexts.has(pid)).toBe(false)
   expect(f.root.wait(1, pid)?.status).toBe(137)
+  expect(counts[0]).toBe(0)
+})
+
+/** A registry whose lookups wait until `open()` is called. */
+class GatedRegistry extends ExecutableRegistry {
+  private readonly gate = Promise.withResolvers<void>()
+  readonly lookups: Promise<void>
+  private looked!: () => void
+  constructor() {
+    super()
+    this.lookups = new Promise((resolve) => (this.looked = resolve))
+  }
+  open() {
+    this.gate.resolve()
+  }
+  override async resolve(...args: Parameters<InstanceType<typeof ExecutableRegistry>["resolve"]>) {
+    this.looked()
+    await this.gate.promise
+    return super.resolve(...args)
+  }
+}
+
+test("a kill during executable lookup releases the installed bindings before the lookup settles", async () => {
+  const registry = new GatedRegistry()
+  cleanups.push(() => registry.open())
+  const f = await fixture({ registry })
+  const { fd, counts } = f.source(f.root.options.descriptors)
+  const pid = f.root.spawn(1, request({ fds: [{ child: 8, parent: fd }] }))
+  f.root.options.descriptors.close(fd)
+  // Admission installs the binding in the child's table; the broker then starts the child,
+  // which waits on the executable lookup.
+  await f.flush()
+  await registry.lookups
+  expect(counts[0]).toBe(1)
+  f.root.kill(pid, Signal.SIGKILL)
+  await f.flush()
+  expect(counts[0]).toBe(0)
+  registry.open()
+  await f.supervisor.start(pid)
+  await f.flush()
+  expect(f.contexts.has(pid)).toBe(false)
+  expect(f.root.wait(1, pid)?.status).toBe(128 + Signal.SIGKILL)
   expect(counts[0]).toBe(0)
 })
 

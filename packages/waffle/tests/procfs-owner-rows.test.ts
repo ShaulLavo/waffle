@@ -244,9 +244,9 @@ function holdChildAttach(f: OwnerVfsFixture) {
 }
 
 /** All of an open `/proc` file, read from offset 0 on `fd`. */
-async function preadText(lane: VfsGuestClient, fd: number): Promise<string> {
-  const buffer = new Uint8Array(4096)
-  const count = await lane.readv(fd, [buffer], 0n)
+async function preadText(lane: VfsGuestClient, fd: number, offset = 0n, size = 4096) {
+  const buffer = new Uint8Array(size)
+  const count = await lane.readv(fd, [buffer], offset)
   return decoder.decode(buffer.subarray(0, count))
 }
 
@@ -308,6 +308,46 @@ test("a spawned child shows its parent's name and credentials until the page att
   await observer.lane.closeFd(fd)
   expect(await procText(observer.lane, `/proc/${pid}/cmdline`)).toBe(`${executable}\0--y\0`)
   expect(await procText(child.lane, "/proc/self/cmdline")).toBe(`${executable}\0--y\0`)
+})
+
+test("an open status keeps its parent-view render across the attach until a read at 0", async () => {
+  const f = await ownerVfsFixture()
+  fixtures.push(f)
+  const parent = await f.source()
+  const observer = await f.source()
+  const executable = "a-kept-child"
+  f.registerGuest(executable, Promise.resolve())
+  const parentName = statusIdentity(
+    await procText(observer.lane, `/proc/${parent.pid}/status`),
+  ).name
+  const held = holdChildAttach(f)
+  const pid = await publishHostSpawn(
+    parent.client,
+    parent.pid,
+    guestRequest({ executable, argv: [executable] }),
+  )
+  await held.reached
+  const fd = await observer.lane.open(`/proc/${pid}/status`, { access: "read" })
+  const version = async () => (await observer.lane.fstat(fd)).version.content
+  // The first read renders the parent's view, which the open file keeps.
+  const head = await preadText(observer.lane, fd, 0n, 6)
+  expect(head).toBe("Name:\t")
+  const borrowed = await version()
+  held.release()
+  await f.image(pid)
+  await statusWhen(observer.lane, pid, (status) => status.includes(`Name:\t${executable}\n`))
+  // The version follows the process, not the kept copy: it already names the child's record.
+  const attached = await version()
+  expect(attached).not.toBe(borrowed)
+  // A read at a later offset still serves the parent-view render the head came from.
+  const kept = head + (await preadText(observer.lane, fd, BigInt(head.length)))
+  expect(statusIdentity(kept).name).toBe(parentName)
+  expect(kept).toContain(`Pid:\t${pid}\n`)
+  expect(await version()).toBe(attached)
+  // A read at 0 renders again and shows the child's own record, under the same version.
+  expect(statusIdentity(await preadText(observer.lane, fd)).name).toBe(executable)
+  expect(await version()).toBe(attached)
+  await observer.lane.closeFd(fd)
 })
 
 test("a spawned child whose parent is reaped before the page attaches it is not listed yet", async () => {

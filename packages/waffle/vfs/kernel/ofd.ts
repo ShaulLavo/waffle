@@ -28,15 +28,13 @@ import {
   STATUS_FLAG_APPEND,
   STATUS_FLAG_NONBLOCK,
   STATUS_FLAG_SYNC,
-  SlotAccess,
-  SlotKind,
   rightsToSlotAccess,
   sameSlotTableBacking,
   type PinWordRegistry,
   type SharedSlotTableWriter,
   type SlotKindValue,
 } from "./slot-table.js"
-import { DeviceEndpoint, deviceEndpointId, PipeDirection } from "../../core/slot-kind.js"
+import { PipeDirection } from "../../core/slot-kind.js"
 import {
   allocatePipeId,
   endpointResource,
@@ -56,6 +54,8 @@ import {
   type EndpointRelease,
   type PipeRingBinding,
 } from "./endpoint-holds.js"
+import type { FifoEnd } from "./fifo.js"
+import { slotMetaForResource } from "./ofd-slot-meta.js"
 export {
   FD_RIGHT_IOCTL,
   FD_RIGHT_LOCK,
@@ -118,6 +118,11 @@ export type CanonicalOfdResource =
       readonly kind: "pipe-end"
       readonly endpointId: number
       readonly direction: PipeDirection
+      /**
+       * A FIFO end the kernel holds: every lane reaches it through the relay, and `direction` names
+       * its endpoint id (read for any end that can read), not everything it can do.
+       */
+      readonly fifo?: FifoEnd
     }
   | { readonly kind: "socket-end"; readonly endpointId: number; readonly datagram: boolean }
   | {
@@ -159,21 +164,15 @@ export interface CanonicalOfdOptions {
 }
 
 const MAX_SLOT_DESC_ID = 0x7fffffff
-const SLOT_ACCESS_ALL =
-  SlotAccess.READ |
-  SlotAccess.WRITE |
-  SlotAccess.SEEK |
-  SlotAccess.STAT |
-  SlotAccess.DUP |
-  SlotAccess.IOCTL |
-  SlotAccess.CONNECT |
-  SlotAccess.SYNC |
-  SlotAccess.POLL |
-  SlotAccess.LOCK |
-  SlotAccess.SHUTDOWN |
-  SlotAccess.SET_FLAGS
-
 let nextCanonicalOfdId = 1n
+
+/**
+ * A new id from the description id space, for a kernel user of a pipe mapping that is not a
+ * description, such as a FIFO's node: no description ever has it.
+ */
+export function allocateDescriptionId(): bigint {
+  return nextCanonicalOfdId++
+}
 let nextSlotDescId = 1
 
 function allocateSlotDescId(): number {
@@ -210,76 +209,6 @@ function buildLastRefDrop(ofd: CanonicalOfd): LastRefDrop | undefined {
     descriptionId: ofd.id,
     slotDescId: ofd.slotDescId,
     ...(res.cursor === undefined ? {} : { cursor: res.cursor.id }),
-  }
-}
-
-function accessMaskForDirection(direction: PipeDirection): number {
-  if (direction === PipeDirection.READ) return SLOT_ACCESS_ALL & ~SlotAccess.WRITE
-  return SLOT_ACCESS_ALL & ~SlotAccess.READ
-}
-
-function accessMaskForVfs(access: VfsOpenFile["access"]): number {
-  if (access === OpenAccess.READ) return SLOT_ACCESS_ALL & ~SlotAccess.WRITE
-  if (access === OpenAccess.WRITE) return SLOT_ACCESS_ALL & ~SlotAccess.READ
-  return SLOT_ACCESS_ALL
-}
-
-function slotMetaForResource(resource: CanonicalOfdResource): {
-  readonly kind: SlotKindValue
-  readonly endpointId: number
-  readonly append: boolean
-  readonly datagram: boolean
-  readonly accessMask: number
-  readonly relay: boolean
-} {
-  switch (resource.kind) {
-    case OfdResourceKind.VFS:
-      return {
-        kind: SlotKind.VFS,
-        endpointId: 0,
-        append: resource.file.append,
-        datagram: false,
-        accessMask: accessMaskForVfs(resource.file.access),
-        relay: false,
-      }
-    case OfdResourceKind.PIPE_END:
-      return {
-        kind: SlotKind.PIPE,
-        endpointId: resource.endpointId,
-        append: false,
-        datagram: false,
-        accessMask: accessMaskForDirection(resource.direction),
-        relay: false,
-      }
-    case OfdResourceKind.SOCKET_END:
-      return {
-        kind: SlotKind.SOCKET,
-        endpointId: resource.endpointId,
-        append: false,
-        datagram: resource.datagram,
-        accessMask: SLOT_ACCESS_ALL,
-        relay: false,
-      }
-    case OfdResourceKind.TTY:
-      return {
-        kind: SlotKind.TTY,
-        endpointId: resource.endpointId,
-        append: false,
-        datagram: false,
-        accessMask: SLOT_ACCESS_ALL,
-        relay: false,
-      }
-    case OfdResourceKind.DEVICE:
-      return {
-        kind: SlotKind.DEVICE,
-        endpointId: deviceEndpointId(resource.deviceKind, resource.unit),
-        append: false,
-        datagram: false,
-        accessMask: SLOT_ACCESS_ALL,
-        // A host stream's callbacks live in the realm that made it, and a synthetic file's shared
-        // cursor in the realm that opened it: another lane reaches them only some other way.
-        relay: resource.deviceKind === DeviceEndpoint.HOST_STREAM || resource.cursor !== undefined,
-      }
   }
 }
 
@@ -509,6 +438,11 @@ export interface SlotDescription {
   readonly directoryWake: boolean
   /** A terminal description opened through `/dev/tty`. */
   readonly viaCtty: boolean
+  /**
+   * Only the kernel serves the endpoint, to every lane (a FIFO end): its status flags
+   * (`O_NONBLOCK`) are the kernel description's, which every lane reads and sets.
+   */
+  readonly kernelStatus: boolean
   /** A filesystem slot naming a directory. */
   readonly directory: boolean
   /** A filesystem slot whose description appends. */
@@ -542,7 +476,7 @@ function grantTargetOf(ofd: CanonicalOfd): GrantTargetValue {
 }
 
 /** The install options of endpoint `resource`: its grant bounded by its kind, and their rights. */
-function endpointInstallOptions(
+export function endpointInstallOptions(
   resource: CanonicalOfdResource,
   requested: SlotGrant,
   cloexec: boolean,
@@ -563,6 +497,9 @@ export interface FdSlotReservation {
 
 function accessStatusBits(ofd: CanonicalOfd): number {
   const res = ofd.resource
+  if (res.kind === OfdResourceKind.PIPE_END && res.fifo?.access === OpenAccess.READWRITE) {
+    return STATUS_FLAG_RDWR
+  }
   if (res.kind === OfdResourceKind.PIPE_END) {
     return res.direction === PipeDirection.READ ? STATUS_FLAG_RDONLY : STATUS_FLAG_WRONLY
   }
@@ -1027,6 +964,22 @@ export class ProcessFdTable {
   }
 
   /**
+   * The FIFO end the caller's slot `fd` binds at `incarnation`, and its OFD, once the slot's exact
+   * grant holds WASI `right`; `undefined` for any other endpoint.
+   */
+  heldFifo(
+    fd: number,
+    incarnation: number,
+    right: bigint,
+  ): { readonly ofd: CanonicalOfd; readonly fifo: FifoEnd } | undefined {
+    this.requireWasiRight(fd, incarnation, right)
+    const ofd = this.require(fd).ofd
+    const resource = ofd.resource
+    if (resource.kind !== OfdResourceKind.PIPE_END || resource.fifo === undefined) return undefined
+    return { ofd, fifo: resource.fifo }
+  }
+
+  /**
    * The synthetic file whose shared cursor the caller's slot `fd` binds at `incarnation`, once its
    * exact grant holds `right` (any bit of it with `anyOf`); `undefined` for any other endpoint.
    */
@@ -1335,6 +1288,9 @@ export class ProcessFdTable {
       directoryWake: ring?.directoryWake === true,
       viaCtty:
         entry.ofd.resource.kind === OfdResourceKind.TTY && entry.ofd.resource.viaCtty === true,
+      kernelStatus:
+        entry.ofd.resource.kind === OfdResourceKind.PIPE_END &&
+        entry.ofd.resource.fifo !== undefined,
       directory:
         entry.ofd.resource.kind === OfdResourceKind.VFS && entry.ofd.resource.file.directory,
       append: meta.append,
