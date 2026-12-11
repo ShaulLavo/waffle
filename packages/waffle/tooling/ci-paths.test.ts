@@ -1931,6 +1931,11 @@ test("leaf filters stay isolated from unrelated packages", () => {
 })
 
 const baseFamilies = ["coreutils", "findutils", "search", "sed"] as const
+/**
+ * Entry points of the CI steps gated on family_acceptance. The filter must select each one's
+ * import closure and every workspace package it reaches.
+ */
+const familyAcceptanceEntries = ["tools/family-integration.test.ts"]
 
 test("the base family integration runs whenever any base family or its own input changes", () => {
   // The integration's filter covers every base family's inputs, so a change to one family alone
@@ -1951,7 +1956,7 @@ test("the base family integration runs whenever any base family or its own input
   expect(selected("family_acceptance", "packages/jq/src/index.ts")).toBe(false)
 
   // It selects every file the step imports, and every workspace package those files reach.
-  const closure = importClosure(["tools/family-integration.test.ts"])
+  const closure = importClosure(familyAcceptanceEntries)
   expect(closure).toContain("tools/test-assert.ts")
   expect(closure).toContain("packages/coreutils/fixtures/cut-tr.json")
   for (const path of closure) expect(selected("family_acceptance", path), path).toBe(true)
@@ -3093,7 +3098,7 @@ const repositoryRoot = fileURLToPath(new URL("../../../", import.meta.url))
  * resolves each one and, as Node does, resolves its imports from the target's directory. An
  * import that resolves to nothing fails instead of being skipped. As loadStockLocks's resolve hook
  * (tools/program-wasi-locks.ts) does, a relative `.js` missing under Waffle's runtime source
- * resolves to its `.ts` sibling.
+ * resolves to its `.ts` sibling. A JSON or other non-TypeScript import is a leaf.
  */
 function importClosure(entries: readonly string[]): string[] {
   const transpiler = new Bun.Transpiler({ loader: "ts" })
@@ -3103,8 +3108,7 @@ function importClosure(entries: readonly string[]): string[] {
     const real = realpathSync(file)
     if (seen.has(real)) continue
     seen.add(real)
-    // A JSON import is a leaf: it imports nothing.
-    if (real.endsWith(".json")) continue
+    if (!real.endsWith(".ts")) continue
     const imports = transpiler
       .scanImports(readFileSync(real, "utf8"))
       .filter((entry) => entry.path.startsWith("."))
@@ -3147,7 +3151,7 @@ function workspacePackageClosure(files: readonly string[]): string[] {
         .join("/"),
     )
   const pending = files
-    .filter((file) => !file.endsWith(".json"))
+    .filter((file) => file.endsWith(".ts"))
     .flatMap((file) => transpiler.scanImports(readFileSync(join(repositoryRoot, file), "utf8")))
     .map((entry) => directoryOf(entry.path))
   const seen = new Set<string>()
