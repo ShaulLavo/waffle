@@ -36,7 +36,7 @@ export type ClonePath = (typeof ClonePath)[keyof typeof ClonePath]
 
 export interface Spawned {
   readonly identity: VfsIdentity
-  /** The child's kernel slot for the parent's write end. */
+  /** The child's kernel slot for the parent's end. */
   readonly slot: number
   /** The page's authority lane the child was staged on, which forks it. */
   readonly kernel: LaneKernel
@@ -61,7 +61,8 @@ export async function spawnKeeping(
   const kernel = new LaneKernel(spawnLane.sab, spawnLane.ownerEpoch)
   const childContext = sharedFs.createIdentity().contextKey
   const task = { taskPid: CHILD_PID }
-  // The clone reports as an endpoint: the child holds the ring of its own reference.
+  // The clone reports as an endpoint: the child holds a ring reference of its own to a pipe end,
+  // and shares a FIFO end's description.
   const childSlot =
     path === ClonePath.LEGACY
       ? (await kernel.spawnFds(parent.contextKey, childContext, [slot], task))[0]!

@@ -2,6 +2,8 @@ import { expect, test } from "bun:test"
 import { EAGAIN, EPIPE, SUCCESS } from "../core/control/errno.js"
 import { FDFLAG_NONBLOCK } from "../core/fd-flags.js"
 import { descriptorKernelFd, type Readiness } from "../core/descriptors.js"
+import { RIGHT_FD_FDSTAT_SET_FLAGS } from "../core/rights.js"
+import { ResourceKind } from "../proc/owner/resource-kind.js"
 import { LaneKernel } from "../proc/owner/kernel-lane.js"
 import { ForkExitMode } from "../vfs/kernel/fork-exit-mode.js"
 import {
@@ -23,6 +25,7 @@ import {
   PIPE_READ_RIGHTS,
   PIPE_WRITE_RIGHTS,
   RelayLaneOp,
+  type FdstatResult,
   type OpenResult,
 } from "./fixtures/relay-lane-ops.js"
 import {
@@ -63,7 +66,14 @@ interface CrossingEnd {
   stillOpen(): Promise<void>
   /** Lane B sees the end's last close: end of file for a writer, EPIPE for a reader. */
   lastClosed(): Promise<void>
+  /** Lane B closes its own end across the FIFO. */
+  closeFar(): Promise<void>
+  /** `lane`'s copy at `fd` sees lane B's close: EPIPE for a writer, end of file for a reader. */
+  farClosed(lane: RemoteLane, fd: number): Promise<void>
 }
+
+/** Lane A's end may also set the description's status flags, which every copy shares. */
+const SET_FLAGS = RIGHT_FD_FDSTAT_SET_FLAGS
 
 /** Make FIFO `p` with lane B on the far side and lane A holding the end `crossing` names. */
 async function crossingEnd(lanes: RelayLanes, crossing: Crossing): Promise<CrossingEnd> {
@@ -77,11 +87,11 @@ async function crossingEnd(lanes: RelayLanes, crossing: Crossing): Promise<Cross
   })
   expect(far.errno).toBe(SUCCESS)
   if (crossing === Crossing.WRITER) {
-    const writer = openLane(a, "p", { rights: PIPE_WRITE_RIGHTS, fdflags: NONBLOCK })
+    const writer = openLane(a, "p", { rights: PIPE_WRITE_RIGHTS | SET_FLAGS, fdflags: NONBLOCK })
     expect(writer.errno).toBe(SUCCESS)
     return writerCrossing(b, far.fd, writer.fd)
   }
-  const reader = openLane(a, "p", { rights: PIPE_READ_RIGHTS, fdflags: NONBLOCK })
+  const reader = openLane(a, "p", { rights: PIPE_READ_RIGHTS | SET_FLAGS, fdflags: NONBLOCK })
   expect(reader.errno).toBe(SUCCESS)
   const farWriter = await b.run<OpenResult>(RelayLaneOp.OPEN, 0, {
     text: "p",
@@ -110,6 +120,12 @@ function writerCrossing(b: RemoteLane, farReader: number, fd: number): CrossingE
     async lastClosed() {
       expect(await readRemoteEventually(b, farReader)).toEqual({ errno: SUCCESS, text: "" })
     },
+    async closeFar() {
+      expect(await closed(b, farReader)).toEqual({ errno: SUCCESS })
+    },
+    async farClosed(lane, fd) {
+      expect(await writeUntilRefused(lane, fd)).toBe(EPIPE)
+    },
   }
 }
 
@@ -128,6 +144,12 @@ function readerCrossing(b: RemoteLane, farWriter: number, fd: number): CrossingE
     },
     async lastClosed() {
       expect(await writeUntilRefused(b, farWriter)).toBe(EPIPE)
+    },
+    async closeFar() {
+      expect(await closed(b, farWriter)).toEqual({ errno: SUCCESS })
+    },
+    async farClosed(lane, fd) {
+      expect(await readRemoteEventually(lane, fd)).toEqual({ errno: SUCCESS, text: "" })
     },
   }
 }
@@ -203,6 +225,76 @@ for (const crossing of Object.values(Crossing)) {
     TEST_CAP_MS,
   )
 
+  test(
+    `a FIFO ${crossing} in a spawned child sees the far side close first`,
+    async () => {
+      await withRelayLanes(async (lanes) => {
+        const { end, child } = await parentAndChild(lanes, crossing)
+        try {
+          const c = await importingLane(lanes, child.identity, child.slot, CHILD_FD, end.rights)
+          expect(lanes.a.call("fd_close", end.fd)).toBe(SUCCESS)
+          await end.transfers(c, CHILD_FD, "hi")
+          await end.closeFar()
+          await end.farClosed(c, CHILD_FD)
+        } finally {
+          await child.release()
+        }
+      }, FIFO)
+    },
+    TEST_CAP_MS,
+  )
+
+  test(
+    `a discarded exec successor gives back its copy of a FIFO ${crossing}`,
+    async () => {
+      await withRelayLanes(async (lanes) => {
+        const { end, child } = await parentAndChild(lanes, crossing)
+        try {
+          const c = await importingLane(lanes, child.identity, child.slot, CHILD_FD, end.rights)
+          expect(lanes.a.call("fd_close", end.fd)).toBe(SUCCESS)
+          const exec = await stageExec(lanes.sharedFs, child.identity, end.rights)
+          await exec.staging.discard(exec.successor)
+          // Only the source's copy is left: its close is the last one.
+          await end.stillOpen()
+          expect(await closed(c, CHILD_FD)).toEqual({ errno: SUCCESS })
+          await end.lastClosed()
+        } finally {
+          await child.release()
+        }
+      }, FIFO)
+    },
+    TEST_CAP_MS,
+  )
+
+  test(
+    `an exec drops a close-on-exec FIFO ${crossing}, so its source's close is the last`,
+    async () => {
+      await withRelayLanes(async (lanes) => {
+        const { end, child } = await parentAndChild(lanes, crossing)
+        try {
+          const c = await importingLane(lanes, child.identity, child.slot, CHILD_FD, end.rights)
+          expect(lanes.a.call("fd_close", end.fd)).toBe(SUCCESS)
+          expect(await c.run(RelayLaneOp.CLOEXEC, CHILD_FD)).toEqual({ errno: SUCCESS })
+          // The exec clones the whole table, as a legacy exec does, and drops close-on-exec slots.
+          const staged = await child.kernel.stageContext({
+            parentContext: child.identity.contextKey,
+            childContext: lanes.sharedFs.createIdentity().contextKey,
+            sameTask: true,
+          })
+          const endpoints = staged.vfsEntries.filter(
+            (entry) => entry.resource === ResourceKind.ENDPOINT,
+          )
+          expect(endpoints).toEqual([])
+          expect(await closed(c, CHILD_FD)).toEqual({ errno: SUCCESS })
+          await end.lastClosed()
+        } finally {
+          await child.release()
+        }
+      }, FIFO)
+    },
+    TEST_CAP_MS,
+  )
+
   for (const path of Object.values(ClonePath)) {
     test(
       `a fork child of a child that imported a FIFO ${crossing} uses it and passes it to its exec (${path})`,
@@ -238,6 +330,29 @@ for (const crossing of Object.values(Crossing)) {
     )
   }
 }
+
+test(
+  "a FIFO end's status flags are its description's, so a child sees its parent's O_NONBLOCK",
+  async () => {
+    await withRelayLanes(async (lanes) => {
+      const { end, child } = await parentAndChild(lanes, Crossing.WRITER)
+      try {
+        const c = await importingLane(lanes, child.identity, child.slot, CHILD_FD, end.rights)
+        const flags = async () =>
+          (await c.run<FdstatResult>(RelayLaneOp.FDSTAT, CHILD_FD)).fdflags & NONBLOCK
+        // Lane A opened the end nonblocking, and the child's copy reads the same description.
+        expect(await flags()).toBe(NONBLOCK)
+        expect(lanes.a.call("fd_fdstat_set_flags", end.fd, 0)).toBe(SUCCESS)
+        expect(await flags()).toBe(0)
+        expect(lanes.a.call("fd_fdstat_set_flags", end.fd, NONBLOCK)).toBe(SUCCESS)
+        expect(await flags()).toBe(NONBLOCK)
+      } finally {
+        await child.release()
+      }
+    }, FIFO)
+  },
+  TEST_CAP_MS,
+)
 
 test(
   "a fork child shares a FIFO end without a ring reference, so its close leaves the FIFO's",

@@ -37,6 +37,10 @@ target, against the native oracle.
 
 ## 3. Tests through real programs
 
+- On the default launcher, a guest spawns a child with a FIFO reader as its stdin, and the child
+  reads the writer's bytes and then end of file. The page's descriptor codec, which registers a
+  guest's spawn, refuses an endpoint token today ("endpoint import requires a relaying lane"), so
+  this lands once that codec records the token for the child's lane to adopt.
 - `cat < fifo` in bash reads a writer's bytes, and `exec 3<fifo; child` reads through fd 3.
 - A spawn file action that opens a FIFO (`posix_spawn_file_actions_addopen`) parks until a writer
   arrives, as Linux's does in the child.

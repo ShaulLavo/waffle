@@ -34,8 +34,13 @@ export const RelayLaneOp = {
   TELL: "tell",
   /** `fd_filestat_get`: the errno, the file type and the size. */
   FILESTAT: "filestat",
-  /** `fd_fdstat_get`: the errno and the file type, which tells a terminal (`isatty`). */
+  /**
+   * `fd_fdstat_get`: the errno, the file type, which tells a terminal (`isatty`), and the status
+   * flags (`F_GETFL`).
+   */
   FDSTAT: "fdstat",
+  /** Set close-on-exec on `fd`, as `fcntl(F_SETFD, FD_CLOEXEC)` does: the errno. */
+  CLOEXEC: "cloexec",
   /** A terminal ioctl `request` with `payload` as its input: the result and any output bytes. */
   IOCTL: "ioctl",
   /** Install `pipe`'s two ends in the lane's own table, which then holds both rings. */
@@ -191,6 +196,7 @@ export interface IoctlResult {
 export interface FdstatResult {
   readonly errno: number
   readonly filetype: number
+  readonly fdflags: number
 }
 
 /** What an `OPEN` returned. */
@@ -332,8 +338,14 @@ export function filestatLane(lane: CallingLane, fd: number): FilestatResult {
 /** `fd_fdstat_get` on `lane`. */
 export function fdstatLane(lane: CallingLane, fd: number): FdstatResult {
   const errno = lane.call("fd_fdstat_get", fd, FDSTAT_OUT)
-  const filetype = errno === 0 ? new DataView(lane.memory.buffer).getUint8(FDSTAT_OUT) : 0
-  return { errno, filetype }
+  if (errno !== 0) return { errno, filetype: 0, fdflags: 0 }
+  const view = new DataView(lane.memory.buffer)
+  // A Preview 1 fdstat: the file type byte, then the 16-bit flags at offset 2.
+  return {
+    errno,
+    filetype: view.getUint8(FDSTAT_OUT),
+    fdflags: view.getUint16(FDSTAT_OUT + 2, true),
+  }
 }
 
 /** A terminal ioctl on `lane`'s descriptor `fd`, through the guest ABI's own dispatch. */

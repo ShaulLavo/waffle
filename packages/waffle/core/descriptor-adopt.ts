@@ -74,8 +74,9 @@ export function refuseUnmappableEndpoint(resource: object): void {
 
 /**
  * Record `stream` as a kernel-backed endpoint this realm reaches only through the kernel's relay,
- * by its slot: a spawn or exec carries it as its kernel slot, and the child's or successor's
- * table takes a reference of its own to the endpoint.
+ * by its slot: a spawn or exec carries it as its kernel slot. The child's or successor's table
+ * takes a ring reference of its own to a pipe end, and shares a FIFO end's open file description,
+ * which holds the end's reservation.
  */
 export function markSlotRelayedEndpoint<T extends Stream>(stream: T): T {
   reflectApply(weakMapSet, slotRelayedStreams, [stream, true])
