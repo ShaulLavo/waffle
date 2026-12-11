@@ -30,6 +30,14 @@ export function createAuthorityProgram(
   )
 }
 
+/**
+ * Parsed files kept across programs, by parse target and path. A file is parsed again only when
+ * its text changes, so repeated scans of one tree, as the authority tests run, parse the
+ * declaration libraries and unchanged runtime modules once. The language service shares parsed
+ * files between programs the same way.
+ */
+const parsedFiles = new Map<string, ts.SourceFile>()
+
 export function createReadOnlyProgram(
   files: readonly string[],
   options: ts.CompilerOptions,
@@ -38,5 +46,15 @@ export function createReadOnlyProgram(
   const host = ts.createCompilerHost(options)
   const read = host.readFile
   host.readFile = (file) => readFile?.(file) ?? read(file)
+  host.getSourceFile = (fileName, target, _onError, fresh) => {
+    const text = host.readFile(fileName)
+    if (text === undefined) return undefined
+    const key = `${JSON.stringify(target)}\0${fileName}`
+    const parsed = parsedFiles.get(key)
+    if (!fresh && parsed?.text === text) return parsed
+    const file = ts.createSourceFile(fileName, text, target)
+    parsedFiles.set(key, file)
+    return file
+  }
   return ts.createProgram({ rootNames: files, options, host })
 }
