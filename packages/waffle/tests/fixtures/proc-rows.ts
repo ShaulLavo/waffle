@@ -10,7 +10,7 @@ import {
   RowPublishKind,
 } from "../../proc/directory.js"
 import type { RunState } from "../../proc/directory/admission.js"
-import { JobLifetime } from "../../proc/types.js"
+import { JobLifetime, ProcessExitKind } from "../../proc/types.js"
 import { directoryState } from "../../proc/directory/state.js"
 import { claimOutcome } from "../../proc/outcome.js"
 import { createWorkerProcessTransport, workerProcessState } from "../../proc/worker-client.js"
@@ -62,7 +62,7 @@ export function procRows(rootPid: number, rootContext: number, capacity = 8) {
       activateDirectoryTerminalCredit(root.directory)
       const published = publishReservedDirectoryRow(root, slot, pid, {
         kind: RowPublishKind.PRESET_OUTCOME,
-        outcome: { kind: "exited", code, status: code },
+        outcome: { kind: ProcessExitKind.EXITED, code },
       })
       return { ...root, ...published }
     },

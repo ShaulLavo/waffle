@@ -8,11 +8,8 @@ import { dirname, join, relative, resolve } from "node:path"
 
 const packageRoot = resolve(import.meta.dir, "../..")
 // Node's type stripping erases only `import type` and inline `type` specifiers; it keeps a value
-// import used only as a type. Verbatim module syntax makes the scan keep what Node keeps.
-const transpiler = new Bun.Transpiler({
-  loader: "ts",
-  tsconfig: { compilerOptions: { verbatimModuleSyntax: true } },
-})
+// import used only as a type. The transpiler's import scan keeps the same imports.
+const transpiler = new Bun.Transpiler({ loader: "ts" })
 
 /** The relative specifiers `path` imports at runtime, as Node's type stripping leaves them. */
 function runtimeImports(root: string, path: string): string[] {
