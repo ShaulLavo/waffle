@@ -883,7 +883,9 @@ fn chain(
 #[test]
 fn a_region_is_sized_with_every_return_path_it_has() {
     for (exits, vectors, limit) in EXIT_CASES {
-        let input = exiting_work(exits, vectors);
+        // A region that returns takes the values and the results back, so they stay within the
+        // most values a function returns.
+        let input = exiting_work(exits, vectors, WIDE_FRAME as usize - vectors);
         let options = ProcessOptions {
             transform: wafflify::TransformOptions {
                 split_copies_above: limit,
@@ -915,28 +917,29 @@ const WIDE_RESULTS: usize = 12;
 const EXIT_STATEMENTS: u32 = 6_000;
 const EXIT_EVERY: u32 = 50;
 
-/// A fork program whose `$work`, with WIDE_FRAME locals, runs EXIT_STATEMENTS statements in a
-/// block nested five deep. Every EXIT_EVERY statements it branches to the first `exits` of
-/// three outer blocks, the function (a `return`) and the block it is in, on conditions that never
-/// hold. It returns `$acc` and `vectors` copies of a `v128` local, which take the place of as many
-/// of the locals.
-fn exiting_work(exits: usize, vectors: usize) -> Vec<u8> {
+/// A fork program whose `$work`, with `locals` locals besides `$acc` and a `v128` local, runs
+/// EXIT_STATEMENTS statements in `exits` nested blocks. Every EXIT_EVERY statements it branches
+/// to `exits` labels outside them on conditions that never hold: the outermost block, the
+/// function (a `return`), then each block inside the outermost. It returns `$acc` and `vectors`
+/// copies of the `v128` local.
+fn exiting_work(exits: usize, vectors: usize, locals: usize) -> Vec<u8> {
     let results = format!("(result i32{})", " v128".repeat(vectors));
     let returned = format!("(local.get $acc){}", " (local.get $vector)".repeat(vectors));
     let drops = "(drop) ".repeat(vectors);
-    let returning =
-        format!("(if (i32.eq (local.get $acc) (i32.const -2)) (then (return {returned})))");
-    let branches = [
-        "(br_if $a (i32.eq (local.get $acc) (i32.const -1)))",
-        returning.as_str(),
-        "(br_if $b (i32.eq (local.get $acc) (i32.const -3)))",
-        "(br_if $c (i32.eq (local.get $acc) (i32.const -4)))",
-        "(br_if $d (i32.eq (local.get $acc) (i32.const -5)))",
-    ];
+    let branches: Vec<String> = (0..exits)
+        .map(|exit| {
+            let never = format!("(i32.eq (local.get $acc) (i32.const -{}))", exit + 1);
+            match exit {
+                0 => format!("(br_if $b0 {never})"),
+                1 => format!("(if {never} (then (return {returned})))"),
+                _ => format!("(br_if $b{} {never})", exit - 1),
+            }
+        })
+        .collect();
     let mut body = String::new();
     for statement in 0..EXIT_STATEMENTS {
         if statement % EXIT_EVERY == 0 {
-            for branch in &branches[..exits] {
+            for branch in &branches {
                 body.push_str(branch);
                 body.push('\n');
             }
@@ -948,21 +951,96 @@ fn exiting_work(exits: usize, vectors: usize) -> Vec<u8> {
             "(local.set $acc (i32.add (local.get $acc) (i32.const {statement})))\n"
         ));
     }
-    // A region that returns takes the values and the results back, so they stay within the most
-    // values a function returns.
-    let declared = "(local i32) ".repeat(WIDE_FRAME as usize - vectors);
+    let nested = (0..exits)
+        .rev()
+        .fold(body, |inner, block| format!("(block $b{block} {inner})"));
+    let declared = "(local i32) ".repeat(locals);
     common::module(&format!(
         r#"(module {}
             (import "env" "log" (func $log (param i32)))
             (memory (export "memory") 3)
             (func $fork (result i32) (call $suspend (i32.const 1024) (i32.const 65536)))
             (func $work {results} (local $acc i32) (local $vector v128) {declared}
-              (block $a (block $b (block $c (block $d (block $inner {body})))))
+              {nested}
               {returned})
             (func (export "_start") (call $work) {drops} (call $log)))"#,
         common::SUSPEND
     ))
 }
+
+/// `input` processed with split and outline limits of `limit` bytes, in a thread so a selection
+/// that doesn't end fails the test at HANG_CAP.
+fn processed_promptly(input: &[u8], limit: u32) -> wafflify::Processed {
+    let options = ProcessOptions {
+        transform: wafflify::TransformOptions {
+            split_copies_above: limit,
+            outline_above: limit,
+            ..wafflify::TransformOptions::default()
+        },
+        ..ProcessOptions::default()
+    };
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let source = input.to_vec();
+    std::thread::spawn(move || sender.send(process(&source, &options)));
+    receiver
+        .recv_timeout(HANG_CAP)
+        .unwrap_or_else(|_| panic!("process did not finish within {HANG_CAP:?}"))
+        .unwrap()
+}
+
+/// Far longer than processing these fixtures takes, even unoptimized.
+const HANG_CAP: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// `processed` runs as `input` does and forks.
+fn runs_as_source(input: &[u8], processed: &wafflify::Processed) {
+    let engines = oracle::engine();
+    let expected = oracle::reference(&engines, input);
+    let comparison = oracle::compare(&engines, input, &processed.bytes, &expected)
+        .unwrap_or_else(|mismatch| panic!("{mismatch:?}"));
+    assert!(
+        matches!(comparison, oracle::Comparison::Matched { forks } if forks > 0),
+        "{comparison:?}"
+    );
+}
+
+/// With WIDE_FRAME values, a region function's return paths for MANY_EXITS exits leave it less
+/// room than two of its 6 KB stubs take, so no group holds them at the limit and the body can't
+/// meet it. Outlining then takes the first larger budget whose regions hold their stubs: every
+/// body comes to at most an eighth over the limit, under the optimizing tier's cutoff, instead of
+/// the body left whole.
+#[test]
+fn stubs_no_group_holds_at_the_limit_take_a_larger_budget() {
+    let input = exiting_work(MANY_EXITS, 0, WIDE_FRAME as usize);
+    let processed = processed_promptly(&input, MANY_EXITS_LIMIT);
+    assert_eq!(processed.cutoff_breaches, 0);
+    let first_larger = MANY_EXITS_LIMIT + MANY_EXITS_LIMIT / 8;
+    assert!(
+        processed.largest_body_bytes <= first_larger as usize,
+        "largest body {}",
+        processed.largest_body_bytes
+    );
+    runs_as_source(&input, &processed);
+}
+
+const MANY_EXITS: usize = 6;
+const MANY_EXITS_LIMIT: u32 = 32_000;
+
+/// A region that returns takes the frame's values and the function's results back. With
+/// WIDE_FRAME locals and WIDE_RESULTS vector results that is over the most values a function
+/// returns, so no region may hold a `return`: selection ends each region before one and doesn't
+/// try longer ones, so the body is left over its limit at once, and it still runs as the source
+/// does.
+#[test]
+fn a_body_whose_returns_no_region_may_hold_is_left_over_its_limit() {
+    let input = exiting_work(RETURNING_EXITS, WIDE_RESULTS, WIDE_FRAME as usize);
+    let processed = processed_promptly(&input, MANY_EXITS_LIMIT);
+    assert_eq!(processed.functions_over_target, 1);
+    assert_eq!(processed.cutoff_breaches, 0);
+    runs_as_source(&input, &processed);
+}
+
+/// `exiting_work`'s first two exits: the outermost block and a `return`.
+const RETURNING_EXITS: usize = 2;
 
 /// Locals in a frame near the most values a region function takes and returns.
 const WIDE_FRAME: u32 = 990;

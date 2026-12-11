@@ -763,6 +763,10 @@ pub struct Thresholds {
 
 /// Attempts at outlining, each with a smaller budget, while a body is still over it.
 const OUTLINE_ATTEMPTS: u32 = 4;
+/// Attempts at outlining with a larger budget, each a LARGER_STEP-th larger, when none within
+/// the budget meets it: up to 1.125^16, about 6.6 times the budget.
+const LARGER_ATTEMPTS: u32 = 16;
+const LARGER_STEP: usize = 8;
 
 /// Emits one closure function, splitting its copy when the copy's encoded body is over the
 /// split threshold and outlining the resume body when that is over the outline threshold.
@@ -1046,52 +1050,62 @@ fn renumber(body: &mut Patched, base: u32) {
 
 /// A normal or resume body over `budget`, outlined: its regions are appended to `outlined`.
 /// When a body is still over the budget by the emitted sizes, outlining runs again with a
-/// smaller budget, and the attempt with the smallest largest body wins.
+/// smaller budget. When none of those meets it, the regions can't be cut small enough to hold
+/// their stubs, so outlining runs with larger budgets until one meets its own. The attempt with
+/// the smallest largest body wins, the body uncut among them.
 fn outline_body(
     emit: &mut Emit<'_>,
     plain: Body,
-    (ir, values, frame): (&FunctionIr<'_>, &[ValType], &Frame<'_>),
+    function: (&FunctionIr<'_>, &[ValType], &Frame<'_>),
     budget: Budget,
     outlined: &mut Vec<Outlined>,
 ) -> Result<Patched, RuntimeError> {
     let none = Outline::default();
     let first = emit(plain, &none, &[], true)?;
-    let mut best = (first.body.sized(), first.body, Vec::new());
-    let Some(measure) = first.measure.filter(|_| best.0 > budget.limit) else {
-        return Ok(best.1);
+    let mut best = Attempt {
+        largest: first.body.sized(),
+        body: first.body,
+        regions: Vec::new(),
+    };
+    let Some(measure) = first.measure.filter(|_| best.largest > budget.limit) else {
+        return Ok(best.body);
     };
     debug_assert!(
-        measure.nests(ir, best.0),
+        measure.nests(function.0, best.largest),
         "the measured arms don't nest in the emitted body"
     );
     let mut target = budget.past_entry();
     for _ in 0..OUTLINE_ATTEMPTS {
-        let outline = outline::select(ir, frame, &measure, target);
-        if outline.regions.is_empty() {
+        let Some(attempt) = outline_within(emit, plain, function, &measure, target)? else {
             break;
-        }
-        let body = emit(plain, &outline, &[], false)?.body;
-        let mut largest = body.sized();
-        let mut regions = Vec::new();
-        for (index, region) in outline.regions.iter().enumerate() {
-            let region_body = emit(plain.region(index as u32), &outline, &[], false)?.body;
-            largest = largest.max(region_body.sized());
-            regions.push(Outlined {
-                params: Vec::from(values),
-                results: region.results(values, &ir.results),
-                body: region_body,
-            });
-        }
-        if largest < best.0 {
-            best = (largest, body, regions);
-        }
+        };
+        best = best.smaller(attempt);
         let smaller = target * 3 / 4;
-        if best.0 <= budget.limit || smaller == target {
+        if best.largest <= budget.limit || smaller == target {
             break;
         }
         target = smaller;
     }
-    let (_, mut body, mut regions) = best;
+    let mut target = budget.past_entry();
+    for _ in 0..LARGER_ATTEMPTS {
+        if best.largest <= budget.limit {
+            break;
+        }
+        target += target.div_ceil(LARGER_STEP);
+        let Some(attempt) = outline_within(emit, plain, function, &measure, target)? else {
+            break;
+        };
+        let met = attempt.largest <= target + budget.entry;
+        best = best.smaller(attempt);
+        if met {
+            break;
+        }
+    }
+    let Attempt {
+        mut body,
+        mut regions,
+        ..
+    } = best;
     let base = outlined.len() as u32;
     renumber(&mut body, base);
     for region in &mut regions {
@@ -1099,6 +1113,54 @@ fn outline_body(
     }
     outlined.extend(regions);
     Ok(body)
+}
+
+/// A body and the regions outlined from it, with the largest of their sizes.
+struct Attempt {
+    largest: usize,
+    body: Patched,
+    regions: Vec<Outlined>,
+}
+
+impl Attempt {
+    fn smaller(self, other: Self) -> Self {
+        if other.largest < self.largest {
+            return other;
+        }
+        self
+    }
+}
+
+/// `plain` outlined so each of its bodies holds at most `target` bytes past its entry, or `None`
+/// when no region is cut.
+fn outline_within(
+    emit: &mut Emit<'_>,
+    plain: Body,
+    (ir, values, frame): (&FunctionIr<'_>, &[ValType], &Frame<'_>),
+    measure: &Measure,
+    target: usize,
+) -> Result<Option<Attempt>, RuntimeError> {
+    let outline = outline::select(ir, frame, measure, target);
+    if outline.regions.is_empty() {
+        return Ok(None);
+    }
+    let body = emit(plain, &outline, &[], false)?.body;
+    let mut largest = body.sized();
+    let mut regions = Vec::new();
+    for (index, region) in outline.regions.iter().enumerate() {
+        let region_body = emit(plain.region(index as u32), &outline, &[], false)?.body;
+        largest = largest.max(region_body.sized());
+        regions.push(Outlined {
+            params: Vec::from(values),
+            results: region.results(values, &ir.results),
+            body: region_body,
+        });
+    }
+    Ok(Some(Attempt {
+        largest,
+        body,
+        regions,
+    }))
 }
 
 /// The encoded bytes of a zero for each of `types`.

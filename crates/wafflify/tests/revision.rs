@@ -10,7 +10,7 @@ use wafflify::interrupt::{InterruptOptions, Profile};
 use wafflify::{ProcessOptions, TransformOptions, process};
 
 /// The revision and the digest its output has. Bump both together.
-const PINNED: (u32, u64) = (4, 0xb173_3262_ad6c_a345);
+const PINNED: (u32, u64) = (4, 0xd73d_8683_fe29_d25e);
 
 fn modules() -> Vec<(Profile, TransformOptions, String)> {
     let fork = format!(
@@ -59,6 +59,7 @@ fn modules() -> Vec<(Profile, TransformOptions, String)> {
         (Profile::Ordinary, whole, String::from(plain)),
         (Profile::Supervised, whole, String::from(supervised)),
         (Profile::Ordinary, wide_limits(), wide_frame()),
+        (Profile::Ordinary, wide_limits(), exiting_frame()),
     ]
 }
 
@@ -89,6 +90,37 @@ fn wide_frame() -> String {
         common::SUSPEND
     )
 }
+
+/// A fork program like `wide_frame` whose statements sit in three nested blocks and, every
+/// EXIT_EVERY of them, branch out of each block and return, so its regions have exits.
+fn exiting_frame() -> String {
+    let declared = "(local i32) ".repeat(100);
+    let exits = "(br_if $a (i32.eq (local.get 1) (i32.const -1)))
+        (br_if $b (i32.eq (local.get 1) (i32.const -2)))
+        (br_if $c (i32.eq (local.get 1) (i32.const -3)))
+        (if (i32.eq (local.get 1) (i32.const -4)) (then (return (i32.const 0))))\n";
+    let statements: String = (0..12_000)
+        .map(|n| {
+            let statement = format!("(local.set 1 (i32.add (local.get 1) (i32.const {n})))\n");
+            if n % EXIT_EVERY == 0 {
+                return format!("{exits}{statement}");
+            }
+            statement
+        })
+        .collect();
+    format!(
+        r#"(module {}
+            (memory (export "memory") 1)
+            (func $fork (result i32) (call $suspend (i32.const 1024) (i32.const 65536)))
+            (func $work (result i32) {declared} (drop (call $fork))
+              (block $a (block $b (block $c {statements})))
+              (local.get 1))
+            (func (export "_start") (drop (call $work))))"#,
+        common::SUSPEND
+    )
+}
+
+const EXIT_EVERY: u32 = 100;
 
 /// FNV-1a, 64 bits: a stable digest, not a security check.
 fn fnv(digest: &mut u64, bytes: &[u8]) {

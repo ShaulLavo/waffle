@@ -33,15 +33,10 @@ use wasmparser::{Operator, ValType};
 
 /// The most parameters or results an engine accepts on a function type (the JS API's limit).
 pub const MAX_FUNCTION_VALUES: usize = 1000;
-/// How many smaller ends a packing step tries when a region is not outlinable.
-const END_TRIES: usize = 16;
 /// Encoded bytes a region function adds besides its items, per value returned on each path.
 const BYTES_PER_VALUE: usize = 3;
 /// Encoded bytes a region function adds besides its items and its values.
 const REGION_BYTES: usize = 256;
-/// Exits a construct is budgeted for when it is shrunk to fit a region, before the regions it
-/// holds are known.
-const BUDGETED_EXITS: usize = 4;
 /// Encoded bytes a region's call takes in its caller besides the values it passes and takes
 /// back, and per exit it dispatches.
 const CALL_BYTES: usize = 32;
@@ -195,12 +190,14 @@ impl Measure {
 
 /// Items `start..end` of an arm that packing takes as one: an item, or the stub of a region cut
 /// from them.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Unit {
     start: usize,
     end: usize,
     size: usize,
     sites: u32,
+    /// The labels outside the arm its branches target, or `None` when no region may hold it.
+    exits: Option<Vec<Exit>>,
 }
 
 /// What selection needs besides the IR.
@@ -249,10 +246,8 @@ pub fn select(ir: &FunctionIr<'_>, frame: &Frame<'_>, measure: &Measure, budget:
         position,
         shielded,
         budget,
-        region_items: 0,
         outline: Outline::default(),
     };
-    selector.region_items = selector.room(BUDGETED_EXITS, true);
     if frame.values <= MAX_FUNCTION_VALUES {
         selector.fit_arm(0, 0, budget, 0);
     }
@@ -269,8 +264,6 @@ struct Selector<'s, 'a> {
     shielded: Vec<bool>,
     /// The most bytes a region function holds besides its entry.
     budget: usize,
-    /// The most bytes of items a region function with up to BUDGETED_EXITS exits holds.
-    region_items: usize,
     outline: Outline,
 }
 
@@ -291,8 +284,31 @@ impl Selector<'_, '_> {
         self.budget.saturating_sub(overhead).max(1)
     }
 
-    fn region_room(&self, region: &Region) -> usize {
-        self.room(region.exits.len(), region.exits.contains(&Exit::Root))
+    /// The most bytes of items a region with `exits` holds; the most any region holds when no
+    /// region may hold them.
+    fn exits_room(&self, exits: Option<&[Exit]>) -> usize {
+        exits.map_or(self.room(0, false), |exits| {
+            self.room(exits.len(), exits.contains(&Exit::Root))
+        })
+    }
+
+    /// Whether a region with `exits` takes and returns no more values than a function may: the
+    /// frame's, an exit code, and the function's results when it can return.
+    fn holds_values(&self, exits: &[Exit]) -> bool {
+        let code = usize::from(!exits.is_empty());
+        let results = if exits.contains(&Exit::Root) {
+            self.frame.returns
+        } else {
+            0
+        };
+        self.frame.values + code + results <= MAX_FUNCTION_VALUES
+    }
+
+    /// An item's exits, or `None` when no region may hold it: a branch out of it carries
+    /// operands, or returning from it takes more values than a function may.
+    fn item_exits(&self, node: u32, arm: u32, item: usize) -> Option<Vec<Exit>> {
+        self.exits(node, arm, item, item + 1)
+            .filter(|exits| self.holds_values(exits))
     }
 
     /// The bytes a region's call and exit dispatch take in its caller.
@@ -330,8 +346,8 @@ impl Selector<'_, '_> {
         fitted
     }
 
-    /// Shrinks an arm to about `budget` bytes: first each construct too large for a region
-    /// (`depth` constructs deep at most), then by packing its items into regions.
+    /// Shrinks an arm to about `budget` bytes: first each construct too large for a region with
+    /// its exits (`depth` constructs deep at most), then by packing its items into regions.
     fn fit_arm(&mut self, node: u32, arm: u32, budget: usize, depth: u32) -> usize {
         let (n, a) = (node as usize, arm as usize);
         let total = self.measure.arm(n, a);
@@ -343,14 +359,17 @@ impl Selector<'_, '_> {
             .map(|item| self.measure.item(n, a, item))
             .collect();
         let overhead = total.saturating_sub(sizes.iter().sum());
-        let region_items = self.region_items;
+        let exits: Vec<Option<Vec<Exit>>> = (0..items.len())
+            .map(|item| self.item_exits(node, arm, item))
+            .collect();
         let shrinks_children = depth < MAX_FIT_DEPTH;
         for (item, size) in sizes.iter_mut().enumerate() {
+            let room = self.exits_room(exits[item].as_deref());
             if let Item::Node(child) = items[item]
                 && shrinks_children
-                && *size > region_items
+                && *size > room
             {
-                *size = self.fit_node(child, region_items, depth + 1);
+                *size = self.fit_node(child, room, depth + 1);
             }
         }
         let shrunk = overhead + sizes.iter().sum::<usize>();
@@ -358,19 +377,28 @@ impl Selector<'_, '_> {
             return shrunk;
         }
         let room = budget.saturating_sub(overhead);
-        overhead + self.pack(node, arm, &sizes, room)
+        overhead + self.pack(node, arm, &sizes, exits, room)
     }
 
     /// Packs an arm's items into regions until they come to at most `room` bytes, then, while
     /// the regions' stubs keep it over, groups at least two stubs and items at a time into a
     /// region that holds them. Returns the items' size afterwards.
-    fn pack(&mut self, node: u32, arm: u32, sizes: &[usize], room: usize) -> usize {
+    fn pack(
+        &mut self,
+        node: u32,
+        arm: u32,
+        sizes: &[usize],
+        exits: Vec<Option<Vec<Exit>>>,
+        room: usize,
+    ) -> usize {
         let mut units: Vec<Unit> = (0..sizes.len())
-            .map(|item| Unit {
+            .zip(exits)
+            .map(|(item, exits)| Unit {
                 start: item,
                 end: item + 1,
                 size: sizes[item],
                 sites: self.item_sites(node, arm, item).1,
+                exits,
             })
             .collect();
         let mut fewest = 1;
@@ -409,7 +437,7 @@ impl Selector<'_, '_> {
             let Some((region, taken)) = region else {
                 total += units[index].size;
                 rest -= units[index].size;
-                packed.push(units[index]);
+                packed.push(units[index].clone());
                 index += 1;
                 continue;
             };
@@ -418,6 +446,7 @@ impl Selector<'_, '_> {
                 end: region.end as usize,
                 size: self.stub_bytes(&region),
                 sites: region.sites,
+                exits: Some(region.exits.clone()),
             };
             total += stub.size;
             rest -= units[index..index + taken]
@@ -434,8 +463,10 @@ impl Selector<'_, '_> {
     }
 
     /// The longest outlinable region of at least `fewest` of `units` from their start within the
-    /// room its own return paths leave, with how many units it takes. When even the shortest is
-    /// over that, a region of one unit is that one, and a group is none.
+    /// room its return paths leave, with how many units it takes. A region's exits are its units'
+    /// exits, so a longer region has as many or more and no more room: the scan ends at the first
+    /// one over its room, or at a unit no region may hold. When even the shortest is over its
+    /// room, a region of one unit is that one, and a group is none.
     fn longest(
         &self,
         node: u32,
@@ -443,49 +474,33 @@ impl Selector<'_, '_> {
         units: &[Unit],
         fewest: usize,
     ) -> Option<(Region, usize)> {
-        let mut cap = self.room(0, false);
-        loop {
-            let (region, taken, size) = self.longest_within(node, arm, units, fewest, cap)?;
-            // Each exit takes room from a region; a shorter one has no more exits, so look again
-            // within the room this one's exits leave.
-            let room = self.region_room(&region);
-            if size <= room || room >= cap {
-                return Some((region, taken));
-            }
-            cap = room;
-        }
-    }
-
-    /// The longest outlinable region of at least `fewest` of `units` whose items come to at most
-    /// `cap` bytes, with how many units it takes and their bytes.
-    fn longest_within(
-        &self,
-        node: u32,
-        arm: u32,
-        units: &[Unit],
-        fewest: usize,
-        cap: usize,
-    ) -> Option<(Region, usize, usize)> {
         let cuts = &self.ir.nodes[node as usize].arms[arm as usize].cuts;
-        let mut ends = Vec::new();
+        let mut exits: Vec<Exit> = Vec::new();
         let mut size = 0;
+        let mut longest = None;
         for (taken, unit) in (1..).zip(units) {
+            let Some(unit_exits) = &unit.exits else {
+                break;
+            };
+            for exit in unit_exits {
+                if !exits.contains(exit) {
+                    exits.push(*exit);
+                }
+            }
             size += unit.size + unit.sites as usize * BYTES_PER_SITE;
-            if size > cap && (fewest > 1 || !ends.is_empty()) {
+            if size > self.exits_room(Some(&exits)) && (fewest > 1 || longest.is_some()) {
                 break;
             }
             if taken >= fewest && cuts[unit.end] != Cut::Held {
-                ends.push((taken, size));
+                longest = Some((taken, exits.len()));
             }
         }
-        let start = units.first()?.start;
-        ends.iter()
-            .rev()
-            .take(END_TRIES)
-            .find_map(|&(taken, size)| {
-                let region = self.region(node, arm, start, units[taken - 1].end)?;
-                Some((region, taken, size))
-            })
+        let (taken, held) = longest?;
+        let mut exits = exits;
+        exits.truncate(held);
+        exits.sort();
+        let region = self.region(node, arm, units[0].start, units[taken - 1].end, exits);
+        Some((region, taken))
     }
 
     /// A region may start at an empty, reachable cut, but not before a block whose routing
@@ -498,10 +513,8 @@ impl Selector<'_, '_> {
         !matches!(data.items[start], Item::Node(child) if self.frame.merged[child as usize])
     }
 
-    /// The region `start..end`, when its exits carry no operands besides a return's results
-    /// and its function type is within the engine's limits.
-    fn region(&self, node: u32, arm: u32, start: usize, end: usize) -> Option<Region> {
-        let exits = self.exits(node, arm, start, end)?;
+    /// The region `start..end` with its items' `exits`, sorted.
+    fn region(&self, node: u32, arm: u32, start: usize, end: usize, exits: Vec<Exit>) -> Region {
         let items = &self.ir.nodes[node as usize].arms[arm as usize];
         let (mut first_site, mut sites) = (u32::MAX, 0);
         for item in start..end {
@@ -511,7 +524,7 @@ impl Selector<'_, '_> {
                 sites += count;
             }
         }
-        let region = Region {
+        Region {
             node,
             arm,
             start: start as u32,
@@ -520,15 +533,7 @@ impl Selector<'_, '_> {
             sites,
             exits,
             ends_unreachable: items.cuts[end] == Cut::Unreachable,
-        };
-        let results = self.frame.values
-            + usize::from(!region.exits.is_empty())
-            + if region.exits.contains(&Exit::Root) {
-                self.frame.returns
-            } else {
-                0
-            };
-        (results <= MAX_FUNCTION_VALUES).then_some(region)
+        }
     }
 
     /// The live sites inside an item, as (first ID, count).
@@ -559,30 +564,33 @@ impl Selector<'_, '_> {
         let arm_items =
             |node: u32, arm: u32| self.ir.nodes[node as usize].arms[arm as usize].items.len();
         let mut stack: Vec<(u32, u32, usize, usize)> = vec![(node, arm, start, end)];
+        // The labels in scope, outermost first: the arm's own and those of the constructs the
+        // walk is inside.
+        let mut labels = outside.clone();
         while let Some(&(current, current_arm, item, limit)) = stack.last() {
             if item >= limit {
                 stack.pop();
-                let arms = self.ir.nodes[current as usize].arms.len() as u32;
-                if !stack.is_empty() && current_arm + 1 < arms {
-                    let next = current_arm + 1;
+                if stack.is_empty() {
+                    continue;
+                }
+                let next = current_arm + 1;
+                if next < self.ir.nodes[current as usize].arms.len() as u32 {
                     stack.push((current, next, 0, arm_items(current, next)));
+                } else {
+                    labels.pop();
                 }
                 continue;
             }
             if let Some(top) = stack.last_mut() {
                 top.2 += 1;
             }
-            let labels: Vec<u32> = outside
-                .iter()
-                .copied()
-                .chain(stack[1..].iter().map(|frame| frame.0))
-                .collect();
             match self.ir.nodes[current as usize].arms[current_arm as usize].items[item] {
                 Item::Op(op) => self.op_targets(op, &labels, &mut exits),
                 Item::Site(_) => {}
                 Item::Node(child) => {
                     self.catch_targets(child, &labels, &mut exits);
                     stack.push((child, 0, 0, arm_items(child, 0)));
+                    labels.push(child);
                 }
             }
         }
@@ -680,6 +688,13 @@ mod tests {
     /// The root arm's bytes besides its items, so it has 1,106 bytes of room for them.
     const ARM_OVERHEAD: u32 = 200;
     const PLAIN: usize = 10;
+    /// `nested_block`'s block: its node, its bytes and those of each `nop` in it, and the bytes
+    /// before its arm. With its `return` it has 1,306 - 256 - 2 * 10 * 3 - 10 * 2 = 970 bytes of
+    /// room, less than its 990, though a region without exits holds REGION_ITEMS.
+    const BLOCK: u32 = 1;
+    const NESTED_BLOCK: u32 = 990;
+    const BLOCK_NOP: u32 = 245;
+    const BLOCK_HEADER: u32 = 2;
     const RETURN_BYTES: u32 = 4;
     /// Sites in each region of `sited_arm`, and the bytes of each, so five fill a region with
     /// their routing: 5 * (196 + 4) = 1,000.
@@ -689,7 +704,7 @@ mod tests {
     const SITED_REGIONS: u32 = 20;
 
     const FRAME: Frame<'static> = Frame {
-        merged: &[false],
+        merged: &[false, false],
         values: VALUES,
         returns: 0,
         zeros: VALUES * I32_ZERO_BYTES,
@@ -762,6 +777,56 @@ mod tests {
         function(Vec::new(), items, cuts, &vec![SITE_BYTES; sites as usize])
     }
 
+    /// A function whose root arm holds a block of NESTED_BLOCK bytes, whose arm is four `nop`s
+    /// and a `return`, then a `nop` of REGION_ITEMS bytes.
+    fn nested_block() -> (FunctionIr<'static>, Measure) {
+        let ops = vec![
+            Operator::Nop,
+            Operator::Nop,
+            Operator::Nop,
+            Operator::Nop,
+            Operator::Return,
+            Operator::Nop,
+        ];
+        let (mut ir, mut measure) = function(
+            ops,
+            vec![Item::Node(BLOCK), Item::Op(5)],
+            vec![Cut::Empty; 3],
+            &[NESTED_BLOCK, REGION_ITEMS],
+        );
+        let block_items = (0..5).map(Item::Op).collect();
+        let mut block_cuts = vec![Cut::Empty; 5];
+        block_cuts.push(Cut::Unreachable);
+        ir.nodes.push(Node {
+            kind: Kind::Block,
+            open: None,
+            offset: 0,
+            arms: vec![Arm {
+                items: block_items,
+                cuts: block_cuts,
+            }],
+            parent: Some((0, 0)),
+            dead: false,
+            has_site: false,
+            params: Vec::new(),
+            results: Vec::new(),
+            outer: Vec::new(),
+            catch_target: false,
+            first_site: 0,
+            sites: 0,
+        });
+        measure.items.push(vec![vec![0; 5]]);
+        measure.arms.push(vec![(0, 0)]);
+        let mut at = ARM_OVERHEAD + BLOCK_HEADER;
+        let sizes = [BLOCK_NOP; 4].into_iter().chain([RETURN_BYTES]);
+        for (start, size) in measure.items[1][0].iter_mut().zip(sizes) {
+            *start = at;
+            at += size;
+        }
+        measure.arms[1][0] = (ARM_OVERHEAD + BLOCK_HEADER, at);
+        (ir, measure)
+    }
+
     fn span(region: &Region) -> (u32, u32) {
         (region.start, region.end)
     }
@@ -803,5 +868,21 @@ mod tests {
         let groups: Vec<(u32, u32)> = outline.regions[regions..].iter().map(span).collect();
         let per_group = 8 * SITES_PER_REGION;
         assert_eq!(groups, [(0, per_group), (per_group, 2 * per_group)]);
+    }
+
+    /// A construct is shrunk to the room a region holding it would have with its exits. The
+    /// block's `return` leaves 970 bytes of room, so its 990 bytes are cut inside it, though a
+    /// region without exits would hold them.
+    #[test]
+    fn a_construct_is_shrunk_to_the_room_its_own_exits_leave() {
+        let (ir, measure) = nested_block();
+        let outline = select(&ir, &FRAME, &measure, BUDGET);
+        let inside: Vec<(u32, u32)> = outline
+            .regions
+            .iter()
+            .filter(|region| region.node == BLOCK)
+            .map(span)
+            .collect();
+        assert_eq!(inside, [(0, 4)]);
     }
 }
