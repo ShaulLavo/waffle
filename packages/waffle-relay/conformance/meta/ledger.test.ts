@@ -160,7 +160,7 @@ test("external groups name an owner, a command, their inputs and the gates they 
   expect(ledger.external.length).toBeGreaterThan(0)
   for (const group of ledger.external) {
     expect(group.owner, group.group).toMatch(/^[\w-]+\/[\w-]+$/)
-    expect(group.owner, `${group.group} runs outside Waffle`).not.toBe("ShaulLavo/waffle")
+    expect(group.owner, `${group.group} runs outside Waffle`).not.toBe("waffle-computer/kernel")
     // The driver runs the server under test from the command after `--`.
     expect(Object.keys(group.inputs), group.group).toContain("--")
     for (const [flag, input] of Object.entries(group.inputs)) {
