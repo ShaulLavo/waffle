@@ -22,7 +22,6 @@ const upstreamJqGeneralTestCount = 532
 
 function scratchRoot(): string {
   if (process.env.JQ_SCRATCH_ROOT) return process.env.JQ_SCRATCH_ROOT
-  if (existsSync("/work/tmp")) return "/work/tmp"
   return tmpdir()
 }
 

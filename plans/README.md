@@ -31,12 +31,17 @@ Approved (2026-12-10): [FIFO ends across processes](fifo-ends-across-processes.m
 
 Approved (2026-12-10): [Device mark on open descriptors](device-mark.md), so `fd_fdstat_get` reports devices as character devices from every thread and process, plus the `/dev/full` empty write and device `lseek`.
 
+Approved (2026-12-11): [`/proc` entries that still differ from Linux](procfs-linux-gaps.md): `readlink` after the reap, `fd/N` mode and size, `exe` size, and a zombie's `fd` listing.
+
 Approved (2026-12-11): [Packed workload in the browser](packed-workload-browser.md), serving the process-owner Worker and opening redirected files without blocking the page.
 
 Idea: [Shared libc follow-ups](shared-libc-followups.md), renaming the shared startup object.
 
 Approved, scheduled later: [Endpoint slot follow-ups](endpoint-slot-followups.md), a `DUP2` move
 flag, a cheaper lane round trip and broker-registered pipe ids.
+
+Approved, scheduled later (2026-12-11): [Toolchain path defaults](toolchain-path-defaults.md), replacing
+the fixed wasi-sdk, wasmtime, wasm-opt and sccache paths with resolvers that name their variable.
 
 Approved: [Thread fixture cutover](thread-fixture-cutover.md), deleting the legacy thread route's
 bundled-libc Rust fixture and C control when the thread route runs Waffle-sysroot threads.

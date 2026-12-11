@@ -4,6 +4,9 @@ import { tmpdir } from "node:os"
 /** The longest real path a browser's TMPDIR may have: longer ones break its socket paths. */
 export const BROWSER_TMPDIR_MAX_BYTES = 48
 
+/** The prefix `BrowserRunnerLifecycle` gives the browser TMPDIR it makes under its root. */
+export const RUNNER_TMP_PREFIX = "w-"
+
 /** The short POSIX temporary directory. On macOS it is a link to `/private/tmp`. */
 export const SHORT_TEMPORARY_DIRECTORY = "/tmp"
 

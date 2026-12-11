@@ -1,6 +1,6 @@
 import { NOTIFICATION_STATE_BYTES, notificationParker } from "./fixtures/notification-park.js"
 import { SharedFilesystem } from "../browser/shared-fs.js"
-import { WORD_WATCH_CELLS_BASE } from "../vfs/transport/lane-layout.js"
+import { laneWatchCells } from "../vfs/transport/lane-layout.js"
 import { PipeController } from "../proc/pipes.js"
 import { createRing, RingReader, RingWriter } from "../browser/net/ring.js"
 import { Kind } from "../browser/net/protocol.js"
@@ -86,7 +86,7 @@ async function withTraffic<T>(
   await fs.ready()
   const connect = () => fs.fork()
   const watcherConnection = connect()
-  const cells = new Int32Array(watcherConnection.sab, WORD_WATCH_CELLS_BASE * 4, 4)
+  const cells = laneWatchCells(watcherConnection.sab)
   const watcher = new Worker(urls.watch, { type: "module" })
   const watcherNotices = new Notices(watcher)
   const wake = new Int32Array(new SharedArrayBuffer(4))

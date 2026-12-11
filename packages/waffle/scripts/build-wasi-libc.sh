@@ -8,8 +8,6 @@ readonly sdk=${WASI_SDK_PATH:-/work/cache/wasi-sdk-34.0-x86_64-linux}
 
 if [[ -n "${WASI_LIBC_SCRATCH_ROOT:-}" ]]; then
   readonly scratch=$WASI_LIBC_SCRATCH_ROOT
-elif [[ -d /work/tmp && -w /work/tmp ]]; then
-  readonly scratch=/work/tmp
 else
   readonly scratch=${TMPDIR:-/tmp}
 fi

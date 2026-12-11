@@ -1,3 +1,4 @@
+import { tmpdir } from "node:os"
 import { resolve } from "node:path"
 import type { ProcessStartStep } from "../browser/process-start.js"
 import { engines, runIsolatedPages } from "./isolated-page-runner.js"
@@ -55,7 +56,7 @@ function failures(report: ProcessStartReport): string[] {
 
 await runIsolatedPages({
   label: "process-start-browser",
-  scratchRoot: resolve(process.env.STORAGE_SCRATCH_ROOT ?? "/work/tmp"),
+  scratchRoot: resolve(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir()),
   scratchPrefix: "wprocess-start-",
   port: 0,
   sources: {

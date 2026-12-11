@@ -1,3 +1,4 @@
+import { tmpdir } from "node:os"
 import { resolve } from "node:path"
 import type { Page } from "playwright"
 import { engines, runIsolatedPages } from "./isolated-page-runner.js"
@@ -32,7 +33,7 @@ async function liveAfterRetirement(page: Page): Promise<number> {
 
 await runIsolatedPages({
   label: "fast-exit-browser",
-  scratchRoot: resolve(process.env.STORAGE_SCRATCH_ROOT ?? "/work/tmp"),
+  scratchRoot: resolve(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir()),
   scratchPrefix: "wfast-exit-",
   port: 0,
   sources: {

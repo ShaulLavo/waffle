@@ -1,3 +1,4 @@
+import { tmpdir } from "node:os"
 import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
 import { parseArgs } from "node:util"
@@ -22,7 +23,7 @@ const fixtures = values.fixture.map((name) => ({
 
 await runIsolatedPages({
   label: "libc-fixture-browser",
-  scratchRoot: resolve(process.env.WASI_LIBC_SCRATCH_ROOT ?? "/work/tmp"),
+  scratchRoot: resolve(process.env.WASI_LIBC_SCRATCH_ROOT ?? tmpdir()),
   scratchPrefix: "wlibc-fixture-",
   port: 0,
   sources: {

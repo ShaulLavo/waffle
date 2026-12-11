@@ -33,7 +33,7 @@ export interface ReceiptedWasiRecipeOptions {
  * the real `wasiBuildConfiguration` and `wasiBuildEnvironment` without building wasi-libc.
  */
 export function createReceiptedWasiRecipe(options: ReceiptedWasiRecipeOptions = {}) {
-  const configured = process.env.RUNNER_TEMP ?? process.env.TMPDIR ?? "/work/tmp"
+  const configured = process.env.RUNNER_TEMP ?? tmpdir()
   const scratchParent = existsSync(configured) ? configured : tmpdir()
   mkdirSync(scratchParent, { recursive: true })
   const root = mkdtempSync(resolve(scratchParent, "waffle-wasi-recipe-"))
