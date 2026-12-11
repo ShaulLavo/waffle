@@ -156,6 +156,7 @@ function controlTermination(helperUrl: string, fail: boolean) {
         }
         super.postMessage(message, transfer)
       }
+      // oxlint-disable-next-line typescript/no-misused-promises -- Worker.terminate fakes model Node's promise-returning terminate, which the runtime awaits when present.
       terminate(): Promise<void> {
         this.observed.terminations++
         let worker: (typeof order)[number]["worker"] = "unused"

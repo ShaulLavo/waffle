@@ -30,6 +30,7 @@ const forkVerifiedArtifacts: readonly string[] = [
   "libc-fork-s2q-O2-opt.wasm",
   "libc-fork-s2q-Oz-lto-opt.wasm",
   "libc-fork-start-command.wasm",
+  "libc-fork-proc.wasm",
   "libc-fork-single-opt.wasm",
   "s1b-fork-sendmsg.wasm",
   "s2b-sigpipe.wasm",
@@ -150,18 +151,20 @@ export async function buildForkFixtures(
   await buildS2qVariant("O2", ["-O2"])
   await buildS2qVariant("Oz-lto", ["-Oz", "-flto"])
 
-  await ctx.run(
-    [clang].concat(
-      target,
-      strictFork,
-      wasiSjljCompileFlags,
-      ["-O2", join(ctx.repo, "tests/fixtures/libc-fork-start-command.c")],
-      [commandCwdObject, processObject, locksObject, forkObject],
-      wasiSjljLinkFlags,
-      linkMem,
-      ["-o", join(ctx.root, "libc-fork-start-command.wasm")],
-    ),
-  )
+  for (const fixture of ["libc-fork-start-command", "libc-fork-proc"]) {
+    await ctx.run(
+      [clang].concat(
+        target,
+        strictFork,
+        wasiSjljCompileFlags,
+        ["-O2", join(ctx.repo, `tests/fixtures/${fixture}.c`)],
+        [commandCwdObject, processObject, locksObject, forkObject],
+        wasiSjljLinkFlags,
+        linkMem,
+        ["-o", join(ctx.root, `${fixture}.wasm`)],
+      ),
+    )
+  }
 
   // Strict ISO C11 single-site fork probe: proves -std=c11 -Wpedantic -Werror cleanliness
   // and exercises Layer 3 verification when wasm-opt inlines __waffle_fork into a single caller.
@@ -534,6 +537,14 @@ async function verifyForkCompileAndLinkGuards(
 
 /** Layer 3 verification on both cold builds and warm fixture cache hits. */
 export async function verifyForkFixtures(ctx: ForkToolRunner): Promise<void> {
+  const native = join(ctx.root, "libc-fork-proc-native")
+  const fixture = join(ctx.repo, "tests/fixtures/libc-fork-proc")
+  await ctx.run([process.env.CC ?? "cc", "-O2", "-Wall", "-Werror", `${fixture}.c`, "-o", native])
+  const result = await ctx.capture([native])
+  assert.equal(result.stopped, false, result.stderr)
+  assert.equal(result.exitCode, 0, result.stderr)
+  assert.equal(result.stderr, "")
+  assert.equal(result.stdout, readFileSync(`${fixture}.expected`, "utf8"))
   await ctx.verifyForkArtifacts()
   for (const file of forkVerifiedArtifacts) {
     rewriteInterrupts(readFileSync(join(ctx.fixtures, file)))
