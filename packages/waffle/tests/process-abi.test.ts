@@ -682,14 +682,21 @@ test("pipe diagnostics distinguish a poll failure from SIGINT after the wait gua
     memory: () => f.memory,
     descriptors: f.descriptors,
     checkActive() {},
-    stopped: () => false,
   })
   f.sub(0, PollKind.FD_READ, f.pipe()[0])
   const poll = observer.wrap(f.abi.imports.poll!)
   const read = () => poll(256, 1, -1, 512)
   expect(read).toThrow(failure)
   expect(owner.snapshot()).toMatchObject({
-    owned: [{ pipeReadWait: { failed: 1, cancelled: 0, latest: { phase: "failed" } } }],
+    owned: [
+      {
+        pipeReadWait: {
+          failed: 1,
+          cancelled: 0,
+          latest: { phase: "failed", reason: "poll-error" },
+        },
+      },
+    ],
   })
 
   interrupt = true
