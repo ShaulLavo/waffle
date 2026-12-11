@@ -30,20 +30,39 @@ export type RevisionModel = (typeof RevisionModel)[keyof typeof RevisionModel]
 
 /**
  * Where a driver's behaviour legitimately differs from tmpfs. Each field changes what a case
- * expects; no case is skipped.
+ * expects; only `writable: false` skips cases, the write cases, and the runner shows them skipped.
  */
 interface DriverCapabilities {
   readonly revisions: RevisionModel
+  /**
+   * `false` for a driver that refuses every mutation. The write cases are skipped, the read
+   * cases find their tree already in the driver's backing store, and a case checks that every
+   * mutation fails `EROFS`.
+   */
+  readonly writable: boolean
 }
 
-const DEFAULT_CAPABILITIES: DriverCapabilities = { revisions: RevisionModel.FROZEN }
+const DEFAULT_CAPABILITIES: DriverCapabilities = {
+  revisions: RevisionModel.FROZEN,
+  writable: true,
+}
+
+/** One entry of a read case's tree. Paths are relative, and a parent comes before its children. */
+export type SeedEntry =
+  | { readonly kind: "directory"; readonly path: Uint8Array }
+  | { readonly kind: "file"; readonly path: Uint8Array; readonly bytes: Uint8Array }
+  | { readonly kind: "symlink"; readonly path: Uint8Array; readonly target: Uint8Array }
 
 /** A storage driver under test. `open` builds a fresh driver for one engine. */
 export interface ConformanceDriver {
   readonly name: string
   /** Defaults to tmpfs's behaviour, `DEFAULT_CAPABILITIES`. */
   readonly capabilities?: Partial<DriverCapabilities>
-  open(engine: VfsEngine): Promise<DriverUnderTest>
+  /**
+   * A driver that is not writable builds `tree` in its backing store before it opens; the suite
+   * creates the tree of a writable one through the VFS once it is mounted.
+   */
+  open(engine: VfsEngine, tree: readonly SeedEntry[]): Promise<DriverUnderTest>
 }
 
 type Root = Awaited<ReturnType<VfsEngine["openRoot"]>>
@@ -120,7 +139,7 @@ async function expectRevisionKept(
   }
 }
 
-async function writeBytes(root: Root, path: string, bytes: Uint8Array): Promise<void> {
+async function writeBytes(root: Root, path: string | Uint8Array, bytes: Uint8Array): Promise<void> {
   const fd = await root.open(path, { access: "write", create: true, truncate: true })
   await fd.write(bytes)
   await fd.close()
@@ -192,13 +211,72 @@ async function readIndexOnce(root: Root, valid: ReadonlySet<string>): Promise<re
  * Register the driver contract cases for `driver`. Each case mounts a fresh driver at `/` of its
  * own engine and reaches it only through the engine's public calls.
  */
+const RAW_NAME = new Uint8Array([0xff, 0xfe, 0x80, 0x61])
+/** Three pages and a tail, each byte set from its offset, so a misplaced read cannot match. */
+const BIG_BYTES = Uint8Array.from(
+  { length: 3 * Number(PAGE_BYTES) + 17 },
+  (_, index) => (index * 7 + (index >> 12)) & 0xff,
+)
+const READ_TREE: readonly SeedEntry[] = [
+  { kind: "directory", path: enc.encode("docs") },
+  { kind: "file", path: enc.encode("docs/readme.txt"), bytes: enc.encode("hello") },
+  { kind: "symlink", path: enc.encode("docs/link"), target: enc.encode("readme.txt") },
+  { kind: "directory", path: enc.encode("docs/empty") },
+  { kind: "file", path: RAW_NAME, bytes: enc.encode("raw") },
+  { kind: "file", path: enc.encode("big.bin"), bytes: BIG_BYTES },
+]
+const LISTING_NAMES = ["b", "a", "c", "B", "aa", "a.b", "z", "_", "0", "long-name-entry"]
+const LISTING_FILES = LISTING_NAMES.map((name): SeedEntry => ({
+  kind: "file",
+  path: enc.encode(`many/${name}`),
+  bytes: enc.encode(name),
+}))
+const LISTING_TREE: readonly SeedEntry[] = [
+  { kind: "directory", path: enc.encode("many") } as SeedEntry,
+].concat(LISTING_FILES, [
+  { kind: "directory", path: enc.encode("one") },
+  { kind: "file", path: enc.encode("one/only"), bytes: new Uint8Array(0) },
+])
+
+function bytesMatch(a: Uint8Array, b: Uint8Array): boolean {
+  return a.byteLength === b.byteLength && a.every((byte, index) => byte === b[index])
+}
+
+async function collectEntries(
+  iterable: AsyncIterable<readonly { readonly name: Uint8Array; readonly ino: bigint }[]>,
+): Promise<{ readonly name: Uint8Array; readonly ino: bigint }[]> {
+  const out: { readonly name: Uint8Array; readonly ino: bigint }[] = []
+  for await (const page of iterable) out.push(...page)
+  return out
+}
+
+/** Concurrent first reads of a one-entry listing, `one`, return distinct pages. */
+async function expectSerializedFirstReads(root: Root): Promise<void> {
+  const pages = root.readdir("one", { pageEntries: 1 })[Symbol.asyncIterator]()
+  const [first, second] = await Promise.all([pages.next(), pages.next()])
+  expect(!first.done && first.value.map((entry) => dec.decode(entry.name))).toEqual(["only"])
+  expect(second.done).toBe(true)
+}
+
+/** Create `tree` in a writable driver through the VFS. */
+async function seedThroughVfs(engine: VfsEngine, tree: readonly SeedEntry[]): Promise<void> {
+  if (tree.length === 0) return
+  const root = await engine.openRoot("/")
+  for (const entry of tree) {
+    if (entry.kind === "directory") await root.mkdir(entry.path)
+    if (entry.kind === "file") await writeBytes(root, entry.path, entry.bytes)
+    if (entry.kind === "symlink") await root.symlink(entry.target, entry.path)
+  }
+  await root.close()
+}
+
 export function describeDriverConformance(driver: ConformanceDriver): void {
   const capabilities = { ...DEFAULT_CAPABILITIES, ...driver.capabilities }
   const teardowns: (() => Promise<void>)[] = []
 
-  async function mountUnderTest(): Promise<VfsEngine> {
+  async function mountUnderTest(tree: readonly SeedEntry[] = []): Promise<VfsEngine> {
     const engine = new VfsEngine()
-    const underTest = await driver.open(engine)
+    const underTest = await driver.open(engine, tree)
     const mounted = await engine.mount({ at: "/", driver: underTest.driver })
     teardowns.push(async () => {
       try {
@@ -208,12 +286,18 @@ export function describeDriverConformance(driver: ConformanceDriver): void {
         await underTest.dispose?.()
       }
     })
+    if (capabilities.writable) await seedThroughVfs(engine, tree)
     return engine
   }
 
   /** A case whose mounts are torn down when it ends, passed or failed. */
-  function driverTest(title: string, body: () => Promise<void>, timeoutMs?: number): void {
-    test(
+  function caseTest(
+    run: typeof test,
+    title: string,
+    body: () => Promise<void>,
+    timeoutMs?: number,
+  ): void {
+    run(
       title,
       async () => {
         try {
@@ -226,11 +310,104 @@ export function describeDriverConformance(driver: ConformanceDriver): void {
     )
   }
 
-  async function openUnderTest(): Promise<Root> {
-    return (await mountUnderTest()).openRoot("/")
+  /** A case that mutates the tree; skipped, visibly, for a driver that is not writable. */
+  function driverTest(title: string, body: () => Promise<void>, timeoutMs?: number): void {
+    caseTest(test.skipIf(!capabilities.writable), title, body, timeoutMs)
+  }
+
+  /** A case that only reads a tree the driver starts with, run for every driver. */
+  function readTest(title: string, body: () => Promise<void>): void {
+    caseTest(test, title, body)
+  }
+
+  async function openUnderTest(tree?: readonly SeedEntry[]): Promise<Root> {
+    return (await mountUnderTest(tree)).openRoot("/")
   }
 
   describe(`driver conformance: ${driver.name}`, () => {
+    readTest("a tree reads back through stat, readFile, readlink and raw byte names", async () => {
+      const root = await openUnderTest(READ_TREE)
+      expect((await root.stat("docs")).kind).toBe("directory")
+      expect(dec.decode((await root.readFile("docs/readme.txt")).bytes)).toBe("hello")
+      expect(dec.decode((await root.readFile("docs/link")).bytes)).toBe("hello")
+      expect(dec.decode(await root.readlink("docs/link"))).toBe("readme.txt")
+      expect((await root.stat("docs/link", { follow: false })).kind).toBe("symlink")
+      await expectErrno(root.readlink("docs/readme.txt"), Errno.EINVAL)
+      expect((await root.stat(RAW_NAME)).size).toBe(3n)
+      await expectErrno(root.stat("docs/missing"), Errno.ENOENT)
+      await expectErrno(root.stat("docs/readme.txt/below"), Errno.ENOTDIR)
+
+      // A whole read, a positioned read across a page boundary and a read past the end.
+      expect(await root.readFile("big.bin")).toMatchObject({ bytes: BIG_BYTES })
+      const big = await root.open("big.bin", { access: "read" })
+      const span = new Uint8Array(32)
+      expect(await big.read(span, { offset: PAGE_BYTES - 7n })).toBe(32)
+      expect(span).toEqual(BIG_BYTES.subarray(Number(PAGE_BYTES) - 7, Number(PAGE_BYTES) + 25))
+      expect(await big.read(span, { offset: BigInt(BIG_BYTES.byteLength) })).toBe(0)
+      expect((await big.stat()).size).toBe(BigInt(BIG_BYTES.byteLength))
+      await big.close()
+
+      // A listing names each entry once, with the number stat reports.
+      const listed = await collectEntries(root.readdir("docs"))
+      expect(listed.map((entry) => dec.decode(entry.name)).sort()).toEqual([
+        "empty",
+        "link",
+        "readme.txt",
+      ])
+      const readme = listed.find((entry) => dec.decode(entry.name) === "readme.txt")
+      expect(readme?.ino).toBe((await root.stat("docs/readme.txt")).ino)
+      expect(await collectReaddir(root.readdir("docs/empty"))).toEqual([])
+      const names = await collectReaddir(root.readdir("/"))
+      expect(names.some((name) => bytesMatch(name, RAW_NAME))).toBe(true)
+      await root.close()
+    })
+
+    readTest(
+      "listings page in one order, every entry once, and serialize first reads",
+      async () => {
+        const root = await openUnderTest(LISTING_TREE)
+        const whole = await collectReaddir(root.readdir("many"))
+        expect(whole.map((name) => dec.decode(name)).sort()).toEqual(LISTING_NAMES.toSorted())
+        const paged = await collectReaddir(root.readdir("many", { pageEntries: 3 }))
+        expect(paged.map((name) => dec.decode(name))).toEqual(whole.map((name) => dec.decode(name)))
+
+        await expectSerializedFirstReads(root)
+        await root.close()
+      },
+    )
+
+    readTest("a revision reads the bytes it captured", async () => {
+      const root = await openUnderTest(READ_TREE)
+      const rev = await root.openRevision("big.bin")
+      const tail = new Uint8Array(64)
+      const offset = BigInt(BIG_BYTES.byteLength - 40)
+      expect(await rev.read(tail, offset)).toBe(40)
+      expect(tail.subarray(0, 40)).toEqual(BIG_BYTES.subarray(BIG_BYTES.byteLength - 40))
+      await rev.close()
+      await root.close()
+    })
+
+    caseTest(
+      test.skipIf(capabilities.writable),
+      "a driver that is not writable refuses every mutation with EROFS",
+      async () => {
+        const root = await openUnderTest(READ_TREE)
+        await expectErrno(root.mkdir("new-dir"), Errno.EROFS)
+        await expectErrno(root.open("new.txt", { access: "write", create: true }), Errno.EROFS)
+        await expectErrno(root.open("docs/readme.txt", { access: "readwrite" }), Errno.EROFS)
+        await expectErrno(root.unlink("docs/readme.txt"), Errno.EROFS)
+        await expectErrno(root.rmdir("docs/empty"), Errno.EROFS)
+        await expectErrno(root.rename("docs/readme.txt", "moved.txt"), Errno.EROFS)
+        await expectErrno(root.link("docs/readme.txt", "hard.txt"), Errno.EROFS)
+        await expectErrno(root.symlink("readme.txt", "docs/new-link"), Errno.EROFS)
+        await expectErrno(root.replaceSymlink("docs/link", "elsewhere"), Errno.EROFS)
+        await expectErrno(root.chmod("docs/readme.txt", 0o600), Errno.EROFS)
+        await expectErrno(root.setTimes("docs/readme.txt", { mtimeNs: 0n }), Errno.EROFS)
+        expect(dec.decode((await root.readFile("docs/readme.txt")).bytes)).toBe("hello")
+        await root.close()
+      },
+    )
+
     driverTest("raw byte names round-trip; bad names and over-long paths are refused", async () => {
       const root = await openUnderTest()
       const rawName = new Uint8Array([0xff, 0xfe, 0x80, 0x61])
@@ -693,13 +870,9 @@ export function describeDriverConformance(driver: ConformanceDriver): void {
         expect(!p2.done && p2.value.map((e) => dec.decode(e.name))).toEqual(["c"])
         expect((await dirIter.next()).done).toBe(true)
 
-        // Concurrent first reads of one listing return distinct pages.
         await root.mkdir("one")
         await touch(root, "one/only")
-        const concIter = root.readdir("one", { pageEntries: 1 })[Symbol.asyncIterator]()
-        const [c1, c2] = await Promise.all([concIter.next(), concIter.next()])
-        expect(!c1.done && c1.value.map((e) => dec.decode(e.name))).toEqual(["only"])
-        expect(c2.done).toBe(true)
+        await expectSerializedFirstReads(root)
         await root.close()
       },
     )

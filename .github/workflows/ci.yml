@@ -1501,49 +1501,7 @@ jobs:
         env:
           BASE: ${{ steps.artifact-size-base.outputs.sha }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
-        run: |
-          reporter="$GITHUB_WORKSPACE/packages/waffle/tooling/artifact-sizes.ts"
-          current="$RUNNER_TEMP/waffle-artifact-size-current.json"
-          baseline="$RUNNER_TEMP/waffle-artifact-size-base.json"
-          head="$RUNNER_TEMP/waffle-artifact-size-head.json"
-          scratch=$(mktemp -d "$RUNNER_TEMP/waffle-size.XXXXXX")
-          cleanup() {
-            if [[ -d "$scratch/tree" ]]; then git worktree remove --force "$scratch/tree"; fi
-            rmdir "$scratch"
-          }
-          trap cleanup EXIT
-          measure() {
-            local commit="$1" output="$2"
-            if ! git cat-file -e "$commit^{commit}"; then
-              git fetch --no-tags --depth=1 origin "$commit"
-            fi
-            if [[ "$(git rev-parse "$commit^{tree}")" == "$(git rev-parse 'HEAD^{tree}')" ]]; then
-              cp "$current" "$output"
-              return
-            fi
-            git worktree add --detach "$scratch/tree" "$commit"
-            (
-              cd "$scratch/tree"
-              bun install --frozen-lockfile --ignore-scripts
-              bun "$reporter" reuse-network "$GITHUB_WORKSPACE/packages/waffle" "$PWD/packages/waffle"
-              (cd packages/waffle && env -u WAFFLE_NETWORK_PREBUILT bun tooling/build-network.ts)
-            )
-            local package="$scratch/tree/packages/waffle"
-            local source_reporter="$package/tooling/artifact-sizes.ts"
-            # Use the shared measurement recipe for commits before the reporter was introduced.
-            if [[ ! -f "$source_reporter" ]]; then source_reporter="$reporter"; fi
-            bun "$source_reporter" measure "$package" > "$output"
-            git worktree remove --force "$scratch/tree"
-          }
-          bun "$reporter" measure "$GITHUB_WORKSPACE/packages/waffle" > "$current"
-          if [[ ! -f "$baseline" ]]; then measure "$BASE" "$baseline"; fi
-          if [[ -z "$PR_HEAD" ]]; then
-            bun "$reporter" report "$current" >> "$GITHUB_STEP_SUMMARY"
-          else
-            measure "$PR_HEAD" "$head"
-            printf 'Merge base: %s. PR head: %s.\n\n' "$BASE" "$PR_HEAD" >> "$GITHUB_STEP_SUMMARY"
-            bun "$reporter" report "$head" "$baseline" >> "$GITHUB_STEP_SUMMARY"
-          fi
+        run: bun packages/waffle/tooling/artifact-sizes.ts ci
       - name: Fetch PR base ref for baseline checks
         if: github.event_name == 'pull_request'
         run: git fetch --no-tags origin "${{ github.base_ref }}"

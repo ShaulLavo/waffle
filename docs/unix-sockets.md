@@ -92,7 +92,7 @@ every other name follows the pathname rules above, so a NUL anywhere else is `EI
 - The listener owns the name. Closing it, disposing its helper or ending the runtime frees the name
   at once, so a new bind succeeds immediately. `close` never waits, and `unlinkOnClose` is accepted
   and ignored.
-- Accepted streams survive listener close, and unaccepted peers read EOF, as with pathnames.
+- Accepted streams survive listener close, and unaccepted peers are reset, as with pathnames.
 
 ## Streams and limits
 
@@ -101,9 +101,10 @@ every other name follows the pathname rules above, so a NUL anywhere else is `EI
   most 64 KiB.
 - `shutdown` ends one direction after the bytes already written; the other direction still flows.
 - After a full close the peer reads the bytes already delivered, then EOF. Its next write fails
-  with `EPIPE`.
-- Closing a listener keeps accepted streams. Peers it had not accepted read EOF. Linux reports
-  `ECONNRESET` to those peers.
+  with `EPIPE`. When the closing end left received bytes unread, the peer reads `ECONNRESET` once
+  before EOF, as in Linux.
+- Closing a listener keeps accepted streams. Peers it had not accepted are reset: they read
+  `ECONNRESET`, as in Linux.
 - One runtime allows 128 Unix listeners and 128 Unix connections, pathname and abstract together.
   A listener holds at most 64 connections it has not accepted; the next connect fails with
   `ECONNREFUSED`. Exhaustion fails with `ENOBUFS` and creates nothing. A connection counts until
