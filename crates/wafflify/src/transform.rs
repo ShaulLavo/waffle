@@ -999,7 +999,8 @@ pub fn transform(bytes: &[u8], options: &TransformOptions) -> Result<Transformed
 
 /// Transforms one module that a later pass will grow: `growth[i]` is what that pass adds to the
 /// body of the input's defined function `i`, so the split, outline and compact limits hold for
-/// the bodies the engine finally sees. [`crate::fork_transform`] measures it with the interrupt pass.
+/// the bodies the engine finally sees. [`crate::process`] sizes it against the instrumented
+/// output.
 pub(crate) fn transform_before(
     bytes: &[u8],
     options: &TransformOptions,
