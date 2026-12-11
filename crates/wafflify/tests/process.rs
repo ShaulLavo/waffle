@@ -769,7 +769,9 @@ fn nested_exits_work() -> Vec<u8> {
         (from..to)
             .map(|statement| {
                 if statement == NESTED_FORK_AT {
-                    return String::from("(local.set $acc (i32.add (local.get $acc) (call $fork)))\n");
+                    return String::from(
+                        "(local.set $acc (i32.add (local.get $acc) (call $fork)))\n",
+                    );
                 }
                 format!("(local.set $acc (i32.add (local.get $acc) (i32.const {statement})))\n")
             })

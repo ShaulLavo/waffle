@@ -744,9 +744,11 @@ mod tests {
         let (ir, measure) = sited_arm();
         let outline = select(&ir, &FRAME, &measure, BUDGET);
         let regions = SITED_REGIONS as usize;
-        assert!(outline.regions[..regions]
-            .iter()
-            .all(|region| region.sites == SITES_PER_REGION));
+        assert!(
+            outline.regions[..regions]
+                .iter()
+                .all(|region| region.sites == SITES_PER_REGION)
+        );
         let groups: Vec<(u32, u32)> = outline.regions[regions..].iter().map(span).collect();
         let per_group = 8 * SITES_PER_REGION;
         assert_eq!(groups, [(0, per_group), (per_group, 2 * per_group)]);
