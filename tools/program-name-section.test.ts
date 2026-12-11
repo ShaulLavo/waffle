@@ -17,7 +17,10 @@ import { pathToFileURL } from "node:url"
 import { programToolSources } from "../packages/waffle/tooling/program-tools-package.ts"
 import { programBytesIdentity, validateProgramDerivation } from "./program-derivation.ts"
 import { stageProgram, stripWasmNames } from "./program-build-tools.ts"
-import { wafflifyPreparation } from "./program-wafflify.ts"
+import { wafflifyExecutable, wafflifyPreparation } from "./program-wafflify.ts"
+
+// Build the native CLI before any test runs; see `wafflifyExecutable`.
+wafflifyExecutable()
 
 const header = [0, 97, 115, 109, 1, 0, 0, 0]
 const named = Uint8Array.from(header.concat([5, 5, 1, 1, 1, 128, 32], [0, 5, 4, 110, 97, 109, 101]))
