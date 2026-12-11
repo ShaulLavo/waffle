@@ -2,7 +2,11 @@ import { afterEach, expect, test } from "bun:test"
 import { controlStore, packedControl } from "../core/control/cells.js"
 import { captureProcRow, procRowCurrent } from "../proc/directory/procfs-rows.js"
 import { directoryState, returnDirectoryProcess } from "../proc/directory/state.js"
-import { commitMemoryImage, memoryPublisher, readMemoryPages } from "../proc/directory/memory-pages.js"
+import {
+  commitMemoryImage,
+  memoryPublisher,
+  readMemoryPages,
+} from "../proc/directory/memory-pages.js"
 import { directoryRow, PROCESS_MEMORY_PAGES } from "../proc/directory/admission.js"
 import {
   activateDirectoryTerminalCredit,
@@ -119,14 +123,22 @@ test("a fork-exec row starts at generation one and a typed thread never publishe
   const rows = procRows(1, 1)
   const thread = rows.thread(rows.root, 2)
   expect(memoryPublisher({ ...thread, generation: 1 })).toBeUndefined()
-  expect(Atomics.load(directoryRow(rows.directory, thread.slot), PROCESS_MEMORY_PAGES)).toBe(packedControl(2, 0))
+  expect(Atomics.load(directoryRow(rows.directory, thread.slot), PROCESS_MEMORY_PAGES)).toBe(
+    packedControl(2, 0),
+  )
   reserveDirectoryTerminalCredit(rows.directory)
   const { slot } = reserveDirectoryForkRow(rows.directory, 3)
   activateDirectoryTerminalCredit(rows.directory)
-  publishReservedDirectoryRow(rows.root, slot, 3, {
-    kind: RowPublishKind.EXEC,
-    initializeSignals: () => ({ fatal: 0, stop: 0 }),
-  }, { contextKey: 11, armWitness: false })
+  publishReservedDirectoryRow(
+    rows.root,
+    slot,
+    3,
+    {
+      kind: RowPublishKind.EXEC,
+      initializeSignals: () => ({ fatal: 0, stop: 0 }),
+    },
+    { contextKey: 11, armWitness: false },
+  )
   memoryPublisher({ directory: rows.directory, slot, pid: 3, generation: 1 })!(6)
   expect(captureProcRow(rows.directory, 3)).toMatchObject({ context: 11, memoryPages: 6 })
 })

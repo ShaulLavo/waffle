@@ -384,7 +384,11 @@ for (const kind of ["thread", "process"] as const)
       const samples: [number, bigint, number | undefined][] = []
       const { directory } = f.worker.request.runtimeProcess!
       const sample = () =>
-        samples.push([lane.published(), Atomics.load(observed, 0), captureProcRow(directory, f.pid)?.memoryPages])
+        samples.push([
+          lane.published(),
+          Atomics.load(observed, 0),
+          captureProcRow(directory, f.pid)?.memoryPages,
+        ])
       const request = lane.published()
       let memory: WebAssembly.Memory
       const ping = () => {

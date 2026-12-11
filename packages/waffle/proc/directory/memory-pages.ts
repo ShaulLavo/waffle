@@ -8,12 +8,7 @@ import {
   numberIsInteger,
 } from "../intrinsics.ts"
 import { FIRST_IMAGE_GENERATION } from "../types.js"
-import {
-  directoryRow,
-  PROCESS_KIND,
-  PROCESS_MEMORY_PAGES,
-  ProcessKindWord,
-} from "./admission.js"
+import { directoryRow, PROCESS_KIND, PROCESS_MEMORY_PAGES, ProcessKindWord } from "./admission.js"
 import type { DirectoryHandle } from "./state.js"
 
 // The ordinary PID tag occupies the high half. The first image has field zero, as written
@@ -59,10 +54,15 @@ export function memoryPublisher(
   handle: DirectoryHandle & { readonly generation: number },
 ): ((pages: number) => void) | undefined {
   const { pid, generation } = handle
-  if (!numberIsInteger(generation) || generation < FIRST_IMAGE_GENERATION ||
-    generation - FIRST_IMAGE_GENERATION >= CLOSED) return undefined
+  if (
+    !numberIsInteger(generation) ||
+    generation < FIRST_IMAGE_GENERATION ||
+    generation - FIRST_IMAGE_GENERATION >= CLOSED
+  )
+    return undefined
   const raw = directoryRow(handle.directory, handle.slot)
-  if (atomicsLoad(raw, PROCESS_KIND) !== packedControl(pid, ProcessKindWord.LEADER)) return undefined
+  if (atomicsLoad(raw, PROCESS_KIND) !== packedControl(pid, ProcessKindWord.LEADER))
+    return undefined
   const tag = imageTag(pid, generation)
   let stale = false
   return (pages) => {

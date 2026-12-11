@@ -91,9 +91,10 @@ function decode(slot: number, pid: number, words: readonly bigint[]): ProcRow | 
   if (token !== phaseToken(pid, RowPhase.LIVE) || outcome === undefined) return undefined
   const fields: number[] = []
   for (let i = CAPTURE_HEADER_WORDS; i < words.length; i++) {
-    const value = CAPTURED_WORDS[i] === PROCESS_MEMORY_PAGES
-      ? readMemoryPages(words[i]!, pid)
-      : tagged(words[i]!, pid)
+    const value =
+      CAPTURED_WORDS[i] === PROCESS_MEMORY_PAGES
+        ? readMemoryPages(words[i]!, pid)
+        : tagged(words[i]!, pid)
     if (value === undefined) return undefined
     fields.push(value)
   }
