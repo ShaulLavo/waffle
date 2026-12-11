@@ -562,7 +562,7 @@ describe("VFS Phase 1 Transport & Ownership", () => {
               gid: 0,
               alive: true,
               generation: 1n,
-              comm: "sh",
+              comm: enc.encode("sh"),
               cmdline: enc.encode("sh"),
               exePath: enc.encode("/bin/sh"),
               fds: [],

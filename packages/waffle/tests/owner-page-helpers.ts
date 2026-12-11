@@ -49,6 +49,7 @@ import {
 import { createSpawnedVfsIdentity, type VfsIdentity } from "../vfs/runtime-bridge.js"
 import type { CallerContext } from "../vfs/types.js"
 import { connectTestIdentity } from "./fixtures/vfs-test-identity.js"
+import { noRootRecord } from "./fixtures/unused-process-filesystem.js"
 import { publishHostSpawn } from "../proc/owner/host-spawn.js"
 
 /** The smallest valid module: an empty image the owner can stage without running anything. */
@@ -90,6 +91,10 @@ export function portedFilesystem(ports: MessagePort[]) {
   })
 }
 
+/** What a fixture hands `spawnableFilesystem`; a fixture without a kernel needs no root record. */
+type FixtureFilesystem = Omit<ProcessFilesystem, "serveKernelEndpoints" | "initProcessCwd"> &
+  Partial<Pick<ProcessFilesystem, "initProcessCwd">>
+
 export interface SpawnableHooks {
   /** Runs at page receipt before the child's identity is minted; a throw refuses the attach. */
   attach?(child: SpawnedFilesystem): void | Promise<void>
@@ -105,7 +110,7 @@ export interface SpawnableHooks {
  * A test filesystem with the page-receipt half of owner spawn: `attachSpawned` mints the
  * child's identity from the root template, and `exitSpawned` records the pid.
  */
-export function spawnableFilesystem<T extends Omit<ProcessFilesystem, "serveKernelEndpoints">>(
+export function spawnableFilesystem<T extends FixtureFilesystem>(
   filesystem: T,
   hooks: SpawnableHooks = {},
 ): T & ProcessFilesystem {
@@ -123,6 +128,7 @@ export function spawnableFilesystem<T extends Omit<ProcessFilesystem, "serveKern
   return Object.assign(filesystem, {
     // A fake page serves no pipes, so the kernel holds no lane's rings.
     serveKernelEndpoints: () => Promise.resolve(),
+    initProcessCwd: filesystem.initProcessCwd?.bind(filesystem) ?? noRootRecord,
     connect(identity: VfsIdentity, park?: { readonly sab: SharedArrayBuffer; release(): void }) {
       const staged = stagedParks.get(identity.laneId)
       const effective = park ?? staged

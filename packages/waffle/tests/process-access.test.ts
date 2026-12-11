@@ -27,6 +27,7 @@ import {
   type WorkerProcessMessage,
 } from "../proc/worker-client.js"
 import type { ExecAccessWorkerCallResult } from "./fixtures/exec-access-worker.js"
+import { noRootRecord } from "./fixtures/unused-process-filesystem.js"
 
 const filesystems: TestVfs[] = []
 const activeWorkers: Worker[] = []
@@ -143,6 +144,7 @@ async function createAsyncVfsFixture(options?: {
     },
     filesystem: {
       serveKernelEndpoints: () => Promise.resolve(),
+      initProcessCwd: noRootRecord,
       connect() {
         throw new Error("query must not allocate connections")
       },

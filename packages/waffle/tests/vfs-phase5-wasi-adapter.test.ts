@@ -2,6 +2,11 @@ import { describe, expect, test } from "bun:test"
 import { VfsKernelWorkerHost } from "../vfs/worker/kernel-worker.js"
 import type { AdmittedGuestLane } from "../vfs/worker/protocol.js"
 import { makeLaneSab } from "./helpers/authority-kernel-env.js"
+import { LaneKernel } from "../proc/owner/kernel-lane.js"
+import { LANE_TOTAL_BYTES, WORD_OWNER_EPOCH } from "../vfs/transport/lane-layout.js"
+
+/** A lane id clear of the guest lanes this test admits. */
+const AUTHORITY_LANE = 9_000
 
 describe("VFS Phase 5 WASI adapter & kernel worker host", () => {
   test("drives full WASI Preview1 + runtime_fs operations over a real Worker SAB lane", async () => {
@@ -26,16 +31,21 @@ describe("VFS Phase 5 WASI adapter & kernel worker host", () => {
       expect(admit.response.ok).toBe(true)
       if (!admit.response.ok) throw new Error(admit.response.message)
       const source = admit.response.result as AdmittedGuestLane
-      // The guest runs as task 43, spawned by 42, so `/proc/self` names it.
-      const spawned = await host.handleRequest({
-        id: 7,
-        type: "spawnFds",
-        sourceContext: source.context,
-        childContext: 43,
-        task: { taskPid: 43, parentTaskPid: 42 },
-        fds: [],
+      // The guest runs as task 43, spawned by 42, so `/proc/self` names it. A spawn names its
+      // child's task over the process owner's authority lane.
+      const authoritySab = new SharedArrayBuffer(LANE_TOTAL_BYTES)
+      Atomics.store(new Int32Array(authoritySab), WORD_OWNER_EPOCH, 1)
+      const authority = await host.handleRequest({
+        id: 6,
+        type: "attachAuthorityLane",
+        laneId: AUTHORITY_LANE,
+        sab: authoritySab,
       })
-      expect(spawned.response.ok).toBe(true)
+      expect(authority.response.ok).toBe(true)
+      await new LaneKernel(authoritySab, 1).spawnFds(source.context, 43, [], {
+        taskPid: 43,
+        parentTaskPid: 42,
+      })
       const sab = makeLaneSab(source.ownerEpoch)
       const channel = new MessageChannel()
       const attached = await host.handleRequest({

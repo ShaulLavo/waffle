@@ -105,8 +105,8 @@ function receiveCheckpoint(state: Checkpoint, message: unknown): void {
 function writeObserver(scratch: string, breakPreflightSink = false): string {
   const observer = join(scratch, "observer.ts")
   const replacement = `${JSON.stringify(process.execPath)}, ${JSON.stringify(fixture)}, "--capture",`
-  const readChunk = "this.append(decoder.decode(chunk.value, { stream: true }), stream);"
-  const checkpoint = `${readChunk} process.send?.({ kind: "chunk-consumed", stream, bytes: chunk.value.length });`
+  const readChunk = "this.append(decoder.decode(chunk.value, { stream: true }), stream)"
+  const checkpoint = `${readChunk}; process.send?.({ kind: "chunk-consumed", stream, bytes: chunk.value.length });`
   const text = readFileSync(source, "utf8")
   expect(text.split(readChunk)).toHaveLength(2)
   expect(text.split('"/usr/bin/tcpdump",')).toHaveLength(2)
@@ -116,10 +116,10 @@ function writeObserver(scratch: string, breakPreflightSink = false): string {
       .replace('"/usr/bin/tcpdump",', replacement)
       .replace(readChunk, checkpoint)
       .replace(
-        'this.persist("capture-spawned");',
+        'this.persist("capture-spawned")',
         breakPreflightSink
           ? 'this.persist("capture-spawned"); require("node:fs").mkdirSync(join(this.evidence!.directory, "snapshot.pending"));'
-          : 'this.persist("capture-spawned");',
+          : 'this.persist("capture-spawned")',
       ),
   )
   return observer

@@ -9,6 +9,12 @@ import type {
 } from "../kernel/process-table.js"
 import { forkExitModeFromWire, type ForkExitMode } from "../kernel/fork-exit-mode.js"
 import { unpackTaskBinding, type TaskBinding } from "../kernel/task-binding.js"
+import {
+  readImageFrame,
+  wordAligned,
+  writeImageFrame,
+  type ImageRecord,
+} from "../kernel/image-record.js"
 import type { OpenOptions } from "../types.js"
 import { decodeOpenOptions } from "./dispatcher-state.js"
 import {
@@ -49,21 +55,31 @@ const StageReplyResourceTag = {
   REOPEN_NON_VFS: 5,
 } as const
 
-/** A `SPAWN_FDS` frame's fds, with their expected incarnations and child targets when carried. */
+/**
+ * A `SPAWN_FDS` frame's fds, with their expected incarnations and child targets when carried, and
+ * the child's image when the frame opens with one.
+ */
 function decodeSpawnFds(frame: AuthorityFrame): {
   readonly fds: number[]
   readonly expectedIncarnations?: number[]
   readonly targets?: number[]
+  readonly image?: ImageRecord
 } {
   const withIncarnations = (frame.flags & SpawnFdsFlagBit.WITH_INCARNATIONS) !== 0
   const withTargets = (frame.flags & SpawnFdsFlagBit.WITH_TARGETS) !== 0
   const stride = 1 + (withIncarnations ? 1 : 0) + (withTargets ? 1 : 0)
-  const count = frame.frameLen / (stride * 4)
-  if (!Number.isInteger(count)) throw new VfsErrnoError(Errno.EINVAL, "Malformed SPAWN_FDS")
+  const framed = frame.payload.subarray(0, frame.frameLen)
+  const imageFrame =
+    (frame.flags & SpawnFdsFlagBit.WITH_IMAGE) !== 0 ? readImageFrame(framed, 0) : undefined
+  const wordsAt = imageFrame === undefined ? 0 : wordAligned(imageFrame.offset)
+  const count = (frame.frameLen - wordsAt) / (stride * 4)
+  if (!Number.isInteger(count) || count < 0) {
+    throw new VfsErrnoError(Errno.EINVAL, "Malformed SPAWN_FDS")
+  }
   // Checked before anything changes: the reply must fit the payload too.
   if (count > MAX_SPAWN_FDS) throw new VfsErrnoError(Errno.E2BIG, "Too many SPAWN_FDS fds")
   const { payload } = frame
-  const words = new Int32Array(payload.buffer, payload.byteOffset, count * stride)
+  const words = new Int32Array(payload.buffer, payload.byteOffset + wordsAt, count * stride)
   const column = (offset: number) =>
     Array.from({ length: count }, (_, index) => words[index * stride + offset]!)
   const targetColumn = withIncarnations ? 2 : 1
@@ -73,7 +89,24 @@ function decodeSpawnFds(frame: AuthorityFrame): {
       ? { expectedIncarnations: column(1).map((incarnation) => incarnation >>> 0) }
       : {}),
     ...(withTargets ? { targets: column(targetColumn) } : {}),
+    ...(imageFrame === undefined ? {} : { image: imageFrame.image }),
   }
+}
+
+/** A `SPAWN_FDS` frame: the child's image frame, padded to a word, then the fd words. */
+export function encodeSpawnFdsFrame(
+  image: ImageRecord,
+  words: readonly number[],
+  out: Uint8Array,
+): number {
+  const imageEnd = writeImageFrame(image, out, 0)
+  const wordsAt = wordAligned(imageEnd)
+  const end = wordsAt + words.length * 4
+  if (end > out.byteLength) throw new VfsErrnoError(Errno.E2BIG, "SPAWN_FDS frame exceeds payload")
+  out.fill(0, imageEnd, wordsAt)
+  const view = new DataView(out.buffer, out.byteOffset, end)
+  for (let i = 0; i < words.length; i++) view.setInt32(wordsAt + i * 4, words[i]!, true)
+  return end
 }
 
 /** Requests an authority lane may make, as the kernel's spawn host serves them. */
@@ -87,6 +120,8 @@ export type AuthorityRequest =
       readonly fds: readonly number[]
       readonly expectedIncarnations?: readonly number[]
       readonly targets?: readonly number[]
+      /** The program the child runs; absent, it keeps the source's. */
+      readonly image?: ImageRecord
     }
   | {
       readonly type: "exitProcess"
@@ -109,6 +144,8 @@ export type AuthorityRequest =
       readonly hasMachineId?: boolean
       readonly includeCwd?: boolean
       readonly expectedGrants?: readonly StageExpectedGrant[]
+      /** The program the child runs; absent, it keeps its parent's. */
+      readonly image?: ImageRecord
     }
   | {
       readonly type: "retireContext"
@@ -269,6 +306,7 @@ export function encodeStageContextPayload(
     readonly sourceFds?: readonly number[]
     readonly guestFds?: readonly StageGuestFdSpec[]
     readonly expectedGrants?: readonly StageExpectedGrant[]
+    readonly image?: ImageRecord
   },
 ): number {
   const sourceFds = extra?.sourceFds
@@ -322,6 +360,7 @@ export function encodeStageContextPayload(
       cursor.writeU32(grant.slotIncarnation)
     }
   }
+  if (extra?.image !== undefined) cursor.offset = writeImageFrame(extra.image, out, cursor.offset)
   return cursor.offset
 }
 
@@ -481,16 +520,21 @@ function decodeStageContextPayload(
   hasSelectedFds: boolean,
   hasGuestFds: boolean,
   withExpectedGrants: boolean,
+  withImage: boolean,
 ): {
   readonly actions: StageFileAction[]
   readonly preopens: StagePreopenSpec[]
   readonly sourceFds?: number[]
   readonly guestFds?: StageGuestFdSpec[]
   readonly expectedGrants?: StageExpectedGrant[]
+  readonly image?: ImageRecord
 } {
   if (payload.byteLength === 0) {
-    if (hasSelectedFds || hasGuestFds || withExpectedGrants) {
-      throw new VfsErrnoError(Errno.EINVAL, "Missing STAGE_CONTEXT exact fd or grants payload")
+    if (hasSelectedFds || hasGuestFds || withExpectedGrants || withImage) {
+      throw new VfsErrnoError(
+        Errno.EINVAL,
+        "Missing STAGE_CONTEXT exact fd, grants or image payload",
+      )
     }
     return { actions: [], preopens: [] }
   }
@@ -554,6 +598,8 @@ function decodeStageContextPayload(
       expectedGrants.push({ fd: cursor.readI32(), slotIncarnation: cursor.readU32() })
     }
   }
+  const imageFrame = withImage ? readImageFrame(payload, cursor.offset) : undefined
+  if (imageFrame !== undefined) cursor.offset = imageFrame.offset
   if (cursor.offset !== payload.byteLength) {
     throw new VfsErrnoError(Errno.EINVAL, "Trailing bytes in STAGE_CONTEXT payload")
   }
@@ -563,6 +609,7 @@ function decodeStageContextPayload(
     ...(sourceFds !== undefined ? { sourceFds } : {}),
     ...(guestFds !== undefined ? { guestFds } : {}),
     ...(expectedGrants !== undefined ? { expectedGrants } : {}),
+    ...(imageFrame === undefined ? {} : { image: imageFrame.image }),
   }
 }
 
@@ -785,12 +832,15 @@ export async function serveAuthorityFrame(
       const hasGuestFds = (frame.flags & StageContextFlagBit.HAS_GUEST_FDS) !== 0
       const includeCwd = (frame.flags & StageContextFlagBit.INCLUDE_CWD) !== 0
       const heldFds = (frame.flags & StageContextFlagBit.HELD_FDS) !== 0
-      const { actions, preopens, sourceFds, guestFds, expectedGrants } = decodeStageContextPayload(
-        frame.payload,
-        hasSelectedFds,
-        hasGuestFds,
-        withExpectedGrants,
-      )
+      const withImage = (frame.flags & StageContextFlagBit.WITH_IMAGE) !== 0
+      const { actions, preopens, sourceFds, guestFds, expectedGrants, image } =
+        decodeStageContextPayload(
+          frame.payload,
+          hasSelectedFds,
+          hasGuestFds,
+          withExpectedGrants,
+          withImage,
+        )
       const task = unpackTaskBinding(frame.arg2)
       const staged = (await serve({
         type: "stageContext",
@@ -809,6 +859,7 @@ export async function serveAuthorityFrame(
         ...(hasMachineId ? { hasMachineId: true } : {}),
         includeCwd,
         ...(expectedGrants !== undefined ? { expectedGrants } : {}),
+        ...(image === undefined ? {} : { image }),
       })) as StageContextResult
       try {
         const replyBytes = encodeStageContextReply(

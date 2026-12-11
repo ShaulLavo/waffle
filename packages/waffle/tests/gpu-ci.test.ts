@@ -82,8 +82,8 @@ test("browser steps consume the verified producer fixture without recompiling", 
 
 test("GPU cache inputs match the fixture receipt and all generator freshness inputs and outputs", () => {
   const generator = readFileSync(new URL("../tooling/gpu-stream.ts", import.meta.url), "utf8")
-  const fixed = generator.match(/const fixedInputs = \[([\s\S]*?)\n\];/)?.[1]
-  const outputs = generator.match(/const outputs:[\s\S]*?= \[([\s\S]*?)\n\];/)?.[1]
+  const fixed = generator.match(/const fixedInputs = \[([\s\S]*?)\n\]/)?.[1]
+  const outputs = generator.match(/const outputs:[\s\S]*?= \[([\s\S]*?)\n\]/)?.[1]
   if (!fixed || !outputs) throw new Error("GPU fixture or generator inventory missing")
   const expected = Array.from(
     new Set(
