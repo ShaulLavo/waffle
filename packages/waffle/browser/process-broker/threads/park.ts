@@ -1,12 +1,12 @@
-import { initializeBootstrapClaim } from "../../core/control/bootstrap-claim.js"
-import { reportWithCauses } from "../../core/control/error-causes.js"
-import { allocateSharedControl } from "../../memory/control.js"
-import { bytes, type BufferCharge, type RuntimeReservations } from "../../memory/reservations.js"
-import { PARK_LANE_BYTES, ParkLaneWord } from "../../core/control/park-lane.js"
-import { wakeWorkerProcess, type WorkerProcessTransport } from "../../proc/worker-client.js"
-import type { ParkKernelHold, ProcessFilesystem } from "./contracts.js"
-import { START_PROGRESS_INITIAL } from "../worker/memory.js"
-import { objectFreeze } from "../../proc/intrinsics/core.js"
+import { initializeBootstrapClaim } from "../../../core/control/bootstrap-claim.js"
+import { reportWithCauses } from "../../../core/control/error-causes.js"
+import { allocateSharedControl } from "../../../memory/control.js"
+import { bytes, type BufferCharge, type RuntimeReservations } from "../../../memory/reservations.js"
+import { PARK_LANE_BYTES, ParkLaneWord } from "../../../core/control/park-lane.js"
+import { wakeWorkerProcess, type WorkerProcessTransport } from "../../../proc/worker-client.js"
+import type { ParkKernelHold, ProcessFilesystem } from "../contracts.js"
+import { START_PROGRESS_INITIAL } from "../../worker/memory.js"
+import { objectFreeze } from "../../../proc/intrinsics/core.js"
 
 export const ThreadParkRecipient = objectFreeze({
   GUEST: "guest",

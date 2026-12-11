@@ -2,6 +2,7 @@ import { ProcessErrno, ProcessError } from "../../../proc/types.js"
 import { serializeOutcome } from "../../../proc/outcome.js"
 import { GroupPlan, type RuntimeReservations } from "../../../memory/reservations.js"
 import type { ThreadLaunchPayload } from "../../../proc/owner/thread-spawns.ts"
+import type { GuestOperationBinding } from "../../operations/protocol.js"
 import type { WorkerProcessMessage } from "../../../proc/worker-client.js"
 import type { WorkerPipeBroker } from "../../../proc/worker-pipes.js"
 import type { RuntimeHostIdentity } from "../../process-context.js"
@@ -24,9 +25,9 @@ import {
   type AttachedThread,
   type PostedAttachments,
   type ThreadAttachmentProvider,
-} from "../thread-attachments.js"
-import { allocateThreadImageBuffers, registerOwnerWithThreadPark } from "../thread-park.js"
-import type { ThreadParkManager } from "../thread-park.js"
+} from "./attachments.js"
+import { allocateThreadImageBuffers, registerOwnerWithThreadPark } from "./park.js"
+import type { ThreadParkManager } from "./park.js"
 import { WorkerImage } from "../worker-image.js"
 import type { ReadyWorkerPool } from "../worker-pool.js"
 import { ProcessThreadImages, type BuiltThreadImage } from "./images.js"
@@ -50,6 +51,8 @@ export interface ThreadLaunchHost {
   registerPark(pid: number, park: Int32Array): () => void
   /** The live main image of process `pid` the owner registered as `key`. */
   mainImage(pid: number, key: number): RuntimeChild | undefined
+  /** The thread image `tid`'s operation diagnostics binding, when its process records one. */
+  enrollOperations(main: RuntimeChild, tid: number): GuestOperationBinding | undefined
   /** A runtime-proc message one of `main`'s thread images sent for its process. */
   processMessage(main: RuntimeChild, data: WorkerProcessMessage): void
   /** A thread image claimed its process's exit or failure (`EXIT`, `ERROR`, `CLEANUP_ERROR`). */
@@ -203,7 +206,9 @@ function publishThreadImage(
     sharedMemory: record.alias.transfer().memory,
     threadEntry: { tid: record.tid, startArg },
   } as RuntimeWorkerRequest
-  record.workerImage.publish(request, undefined, undefined, {
+  const operations = host.enrollOperations(main, record.tid)
+  if (operations) record.operationCapture = operations.captureId
+  record.workerImage.publish(request, undefined, operations, {
     message: (data) => threadMessage(host, main, record, data),
     error: (event) => {
       event.preventDefault()

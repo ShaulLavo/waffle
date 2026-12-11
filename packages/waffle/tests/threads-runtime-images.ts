@@ -1,6 +1,14 @@
 import type { RuntimeWorkerRequest } from "../browser/worker/contracts.js"
 import { WorkerMessageType } from "../browser/worker/message-types.js"
 
+/** What an image Worker posts once its guest can no longer run. */
+const GUEST_FINISHED: ReadonlySet<unknown> = new Set([
+  WorkerMessageType.EXIT,
+  WorkerMessageType.ERROR,
+  WorkerMessageType.CLEANUP_ERROR,
+  WorkerMessageType.THREAD_RETURNED,
+])
+
 /** The guest Worker bootstrap is the request, or the request with its operation ports. */
 function bootstrapRequest(message: unknown): Partial<RuntimeWorkerRequest> | undefined {
   const request = Array.isArray(message) ? message[0] : message
@@ -16,6 +24,10 @@ function bootstrapRequest(message: unknown): Partial<RuntimeWorkerRequest> | und
 export class ThreadImageWorkers {
   readonly created: Worker[] = []
   readonly stopped = new Set<Worker>()
+  /** Every Worker that carries the process's shared memory: its main and thread images. */
+  readonly images = new Set<Worker>()
+  /** Image Workers whose guest reported its end instead of being stopped mid-run. */
+  readonly finished = new Set<Worker>()
   readonly tids = new Map<Worker, number>()
   readonly started = new Set<number>()
   readonly returned = new Set<number>()
@@ -104,6 +116,7 @@ export class ThreadImageWorkers {
     const request = bootstrapRequest(message)
     if (!(request?.sharedMemory instanceof WebAssembly.Memory)) return
     this.memories.add(request.sharedMemory)
+    this.images.add(worker)
     const tid = request.threadEntry?.tid
     if (tid === undefined) return
     this.tids.set(worker, tid)
@@ -112,6 +125,7 @@ export class ThreadImageWorkers {
 
   #received(worker: Worker, data: unknown): void {
     if (!data || typeof data !== "object" || !("type" in data)) return
+    if (this.images.has(worker) && GUEST_FINISHED.has(data.type)) this.finished.add(worker)
     const tid = this.tids.get(worker)
     if (tid === undefined) return
     if (data.type === WorkerMessageType.THREAD_STARTED) this.started.add(tid)

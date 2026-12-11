@@ -4,12 +4,12 @@ import {
   WAIT32_BYTES,
   WAIT64_BYTES,
   type WaitWidth,
-} from "../../core/control/park-lane.js"
-import { ProcessErrno, ProcessError } from "../../proc/types.js"
-import type { VfsConnection as FilesystemConnection } from "../../vfs/runtime-bridge.js"
-import type { ProcessOwnerChannel } from "./process-owner.js"
-import type { SocketLaneHold, SocketLaneManager } from "./socket-lanes.js"
-import type { ThreadParkHold } from "./thread-park.js"
+} from "../../../core/control/park-lane.js"
+import { ProcessErrno, ProcessError } from "../../../proc/types.js"
+import type { VfsConnection as FilesystemConnection } from "../../../vfs/runtime-bridge.js"
+import type { ProcessOwnerChannel } from "../process-owner.js"
+import type { SocketLaneHold, SocketLaneManager } from "../socket-lanes.js"
+import type { ThreadParkHold } from "./park.js"
 
 /**
  * Per-thread attachments of one process epoch: the park word, the supervised-wait registration,

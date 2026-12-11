@@ -170,7 +170,10 @@ not start the process service. The accessor reports `disabled` by default,
 `empty` before a capture exists, or `unavailable` if optional setup fails.
 
 The built-in Preview 1 launcher captures commands with one declared private
-Wasm memory. Each row has a PID, image generation, and runtime-local capture ID.
+Wasm memory, and every thread of a threaded command, each as its own row. Each
+row has a PID, image generation, thread ID (1 for the main thread), and
+runtime-local capture ID. A thread's row departs when its Worker stops, after
+the thread returns or when its process ends.
 A recording holds up to 16 owned rows and the last 16 departed rows. The runtime
 charges a single fixed 1,024-byte shared buffer. `skippedImages` counts eligible
 images that arrive while the table is full. A row can omit a summary if its

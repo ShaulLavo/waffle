@@ -84,7 +84,7 @@ import {
   lazyThreadParkStagingHooks,
   reportBrokerError,
   subscribeVfsRuntimeHooks,
-} from "./process-broker/thread-park.js"
+} from "./process-broker/threads/park.js"
 
 import { NativeObservationOwner, type NativeStopHandle } from "./process-broker/native-consumers.js"
 import { ProcessControllers } from "./process-broker/process-controllers.js"

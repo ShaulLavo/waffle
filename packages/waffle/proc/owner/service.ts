@@ -253,7 +253,7 @@ export type OwnerControlMessage =
       readonly key: number
       readonly mainImage: number
       /** The `thread-spawn` whose reservation the image binds (`ThreadLaunchPayload.ticket`). */
-      readonly ticket?: number
+      readonly ticket: number
       readonly lane: SharedArrayBuffer
       readonly body: SharedArrayBuffer
       readonly parkLane: SharedArrayBuffer
@@ -859,8 +859,7 @@ export class ProcessOwnerService {
     }
     const admission = { key: message.key, parkLane: message.parkLane }
     try {
-      if (message.ticket === undefined) threads.admitThread(main.handle, main.generation, admission)
-      else this.threadSpawns.bind(message.ticket, main.handle.pid, admission)
+      this.threadSpawns.bind(message.ticket, main.handle.pid, admission)
     } catch (error) {
       if (!(error instanceof ProcessError)) throw error
       refuseImage(message)

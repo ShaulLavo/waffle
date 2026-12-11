@@ -3,6 +3,7 @@ import { createRuntime, type Runtime } from "../index.js"
 import { defineProgramPackage, installPrograms } from "../programs/index.js"
 import { eventually } from "./fixtures/relay-lanes.js"
 import { call, guestModule, i32, i64, notify, store, wait32 } from "./threads-guest-module.js"
+import { ThreadImageWorkers } from "./threads-runtime-images.js"
 
 // Threaded Preview 1 programs on the default launcher: every thread is an image of its process,
 // launched through the same Worker entry as the main image and mapping the same shared memory.
@@ -11,6 +12,11 @@ import { call, guestModule, i32, i64, notify, store, wait32 } from "./threads-gu
 const FLAG = 64
 /** A word nothing writes: a wait on it parks until the process ends. */
 const NEVER = 68
+/** Main sets it right before its own wait on `MAIN_NEVER`. */
+const MAIN_PARKING = 72
+/** Main's own never-written word, so no wake of the thread's wait reaches main's. */
+const MAIN_NEVER = 76
+const SIGKILL = 9
 const START_ARG = 7
 const MAIN_EXIT = 5
 const THREAD_EXIT = 9
@@ -59,24 +65,43 @@ afterEach(async () => {
   runtime = undefined
 })
 
-async function spawn(input: Parameters<typeof guestModule>[0]) {
+type GuestInput = Parameters<typeof guestModule>[0]
+type RuntimeOptions = Parameters<typeof createRuntime>[0]
+
+/** Install the guest as `/bin/threaded` in a fresh runtime and start it. */
+async function start(input: GuestInput, options?: RuntimeOptions) {
   const source = guestModule({ imports: IMPORTS, ...input })
-  runtime = createRuntime()
+  runtime = createRuntime(options)
   await installPrograms(runtime, [
     defineProgramPackage({
       name: "threaded",
       programs: [{ path: "/bin/threaded", source: async () => source }],
     }),
   ])
-  const result = await runtime.spawn("/bin/threaded", []).result
-  // Every image stopped and passed the images fence before the backing retires.
-  const owner = runtime
+  return runtime.spawn("/bin/threaded", [])
+}
+
+/** The command's result once every image stopped and passed the images fence. */
+async function settled(command: Awaited<ReturnType<typeof start>>) {
+  const result = await command.result
+  const owner = runtime!
   const retired = () =>
     owner.sharedMemory
       .snapshot()
       .sharedGuests.every((backing) => backing.phase === "awaiting-collection")
   await eventually(retired, true)
   return result
+}
+
+async function spawn(input: GuestInput, options?: RuntimeOptions) {
+  return settled(await start(input, options))
+}
+
+/** The thread ids of the operation diagnostics rows `rows` names, in order. */
+function diagnosticTids(rows: "owned" | "departed"): string {
+  const diagnostics = runtime!.operationDiagnostics()
+  if (diagnostics.status !== "recording") return diagnostics.status
+  return diagnostics[rows].map(({ tid }) => tid).join()
 }
 const run = async (input: Parameters<typeof guestModule>[0]) => (await spawn(input)).exit
 
@@ -92,6 +117,52 @@ test("a thread the main image spawns runs in the process's shared memory", async
 test("a thread blocked in poll_oneoff ends with its process", async () => {
   const exit = await run({ initial: exitAfterArrival, secondary: arrived.concat(pollAnHour) })
   expect(exit).toMatchObject({ kind: "exited", code: MAIN_EXIT })
+})
+
+test("operation diagnostics record a thread blocked at exit as departed with its tid", async () => {
+  // A detached thread still asleep in poll_oneoff when main exits, as dd's alarm thread is.
+  const { exit } = await spawn(
+    { initial: exitAfterArrival, secondary: arrived.concat(pollAnHour) },
+    { observeOperations: true },
+  )
+  expect(exit).toMatchObject({ kind: "exited", code: MAIN_EXIT })
+  const diagnostics = runtime!.operationDiagnostics()
+  if (diagnostics.status !== "recording") throw new Error(`diagnostics ${diagnostics.status}`)
+  expect(diagnostics.owned).toEqual([])
+  // Both images of the one process: main, then the thread that departed with it.
+  expect(diagnostics.departed.map(({ tid }) => tid)).toEqual([1, 2])
+  expect(new Set(diagnostics.departed.map(({ pid }) => pid)).size).toBe(1)
+})
+
+test("operation diagnostics keep a running thread's row owned until its Worker stops", async () => {
+  const command = await start(
+    { initial: spawnThread.concat(wait32(NEVER)), secondary: arrived.concat(wait32(NEVER)) },
+    { observeOperations: true },
+  )
+  await eventually(() => diagnosticTids("owned"), "1,2")
+  expect((await command.kill()).exit).toMatchObject({ kind: "signaled", code: SIGKILL })
+  await settled(command)
+  expect(diagnosticTids("owned")).toBe("")
+  expect(diagnosticTids("departed")).toBe("1,2")
+})
+
+test("a kill wakes every image parked in a memory wait, so each unwinds", async () => {
+  const workers = new ThreadImageWorkers()
+  const restore = workers.install()
+  try {
+    const command = await start({
+      initial: spawnThread.concat(wait32(FLAG), store(MAIN_PARKING, i32(1)), wait32(MAIN_NEVER)),
+      secondary: arrived.concat(wait32(NEVER)),
+    })
+    await eventually(() => workers.memories.size === 1 && workers.word(MAIN_PARKING), 1)
+    expect((await command.kill()).exit).toMatchObject({ kind: "signaled", code: SIGKILL })
+    await settled(command)
+    // Each image's guest left its wait and reported its end; none had to be stopped mid-wait.
+    expect(workers.images.size).toBe(2)
+    expect(workers.finished.size).toBe(2)
+  } finally {
+    restore()
+  }
 })
 
 test("a thread blocked in a memory wait ends with its process", async () => {

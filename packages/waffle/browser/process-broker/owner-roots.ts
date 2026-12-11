@@ -36,7 +36,7 @@ import {
 import type { OwnerRequestArea } from "../../proc/owner/lane.js"
 import type { VfsIdentity as FilesystemIdentity } from "../../vfs/runtime-bridge.js"
 import type { BrowserProcessBrokerOptions, StagedSuccessor } from "./contracts.js"
-import type { ThreadParkHold } from "./thread-park.js"
+import type { ThreadParkHold } from "./threads/park.js"
 import { filesystemIdentity } from "./descriptor-transport.js"
 import {
   ImageHolder,

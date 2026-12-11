@@ -194,11 +194,6 @@ export class OwnerThreads {
     this.#processes.get(reservation.pid)?.reserved.delete(reservation)
   }
 
-  /** Reserve and bind in one owner turn: the page built the image before asking. */
-  admitThread(handle: DirectoryHandle, epoch: number, admission: ThreadAdmission): ThreadImage {
-    return this.bindThread(this.reserveThread(handle, epoch), admission)
-  }
-
   /** Decide every `PENDING` permit of row `pid` with `grantPermit`. */
   settlePermits(pid: number, loaded?: DirectoryProcess): void {
     const set = this.#processes.get(pid)

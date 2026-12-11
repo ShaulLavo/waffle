@@ -18,11 +18,11 @@ import type {
 import type { NativeReturnFollowers, NativeStopHandle } from "./native-consumers.js"
 import type { OwnerImageRegistration, ProcessOwnerChannel } from "./process-owner.js"
 import type { SocketLaneHold } from "./socket-lanes.js"
-import type { ThreadAttachmentEpoch } from "./thread-attachments.js"
-import type { ThreadParkHold } from "./thread-park.js"
+import type { ThreadAttachmentEpoch } from "./threads/attachments.js"
+import type { ThreadParkHold } from "./threads/park.js"
 import type { StopDrain, WorkerImage } from "./worker-image.js"
 import type { SharedGuestAlias, SharedGuestBacking } from "../../memory/shared-guest.js"
-import type { AttachedThread, ThreadAttachmentProvider } from "./thread-attachments.js"
+import type { AttachedThread, ThreadAttachmentProvider } from "./threads/attachments.js"
 import type { VfsConnection as FilesystemConnection } from "../../vfs/runtime-bridge.js"
 
 /**
@@ -139,6 +139,8 @@ export interface ThreadImageRecord {
   ownerImage?: number
   output?: TerminalOutputReader
   posted: boolean
+  /** The image's operation diagnostics row, while it has one. */
+  operationCapture?: number
   revocation?: Promise<void>
   stopping?: Promise<void>
   /** Settles true once the image reported its start section ran, false when it stops first. */

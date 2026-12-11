@@ -25,7 +25,7 @@ import {
   ExecUnmappingWaiters,
   registerOwnerWithThreadPark,
   ThreadParkManager,
-} from "./thread-park.js"
+} from "./threads/park.js"
 import {
   threadModuleDeclaration,
   moduleMemoryDeclarations,
@@ -76,7 +76,7 @@ import {
   type OwnerRegistration,
   type PostedAttachments,
   type ThreadAttachmentProvider,
-} from "./thread-attachments.js"
+} from "./threads/attachments.js"
 import type {
   ImageHost,
   ImageLaunch,
@@ -499,9 +499,11 @@ export class ProcessImages {
     return (child.adapter = ownedAdapterHandle(handle))
   }
 
-  ownsOperation(pid: number, generation: number, captureId: number): boolean {
+  ownsOperation(pid: number, generation: number, tid: number, captureId: number): boolean {
     const child = this.children.get(pid)
-    return child?.generation === generation && child.operationCapture === captureId
+    if (child?.generation !== generation) return false
+    if (tid === MAIN_THREAD_ID) return child.operationCapture === captureId
+    return child.sharedGuest?.threads.get(tid)?.operationCapture === captureId
   }
 
   observedStart(record: ProcessStartRecord): boolean {
@@ -614,9 +616,10 @@ export class ProcessImages {
   ): GuestOperationBinding | undefined {
     if (!operations || options.memoryGroup || options.memories?.length) return
     const memories = moduleMemoryDeclarations(options.request.module)
-    if (memories?.length !== 1 || memories[0]?.kind !== "private") return
+    // A threaded process's images map its one shared memory, and each gets its own row.
+    if (!child.sharedGuest && (memories?.length !== 1 || memories[0]?.kind !== "private")) return
     try {
-      const binding = operations.enroll(child.identity.pid, child.generation)
+      const binding = operations.enroll(child.identity.pid, child.generation, MAIN_THREAD_ID)
       if (binding) child.operationCapture = binding.captureId
       return binding
     } catch {
@@ -673,7 +676,8 @@ export class ProcessImages {
             kind: "fixed-buffer",
             length: bytes(length),
           }),
-        ({ pid, generation, captureId }) => this.ownsOperation(pid, generation, captureId),
+        ({ pid, generation, tid, captureId }) =>
+          this.ownsOperation(pid, generation, tid, captureId),
       )
     } catch {
       this.#operationsUnavailable = true
@@ -1124,6 +1128,7 @@ export class ProcessImages {
         const child = this.children.get(pid)
         return child?.ownerImage === key && this.currentChild(child) ? child : undefined
       },
+      enrollOperations: (main, tid) => this.enrollThreadOperations(main, tid),
       processMessage: (main, data) => this.threadProcessMessage(main, data),
       processEnded: (main, data) => this.threadEndedProcess(main, data),
       processFailed: (main, error) => {
@@ -1134,6 +1139,18 @@ export class ProcessImages {
     })
   }
   #threadHost?: ThreadLaunchHost
+  /** A thread image of `main`'s process gets a diagnostics row when its main image has one. */
+  private enrollThreadOperations(
+    main: RuntimeChild,
+    tid: number,
+  ): GuestOperationBinding | undefined {
+    if (main.operationCapture === undefined) return
+    try {
+      return this.#operations?.enroll(main.identity.pid, main.generation, tid)
+    } catch {
+      return
+    }
+  }
   /** A runtime-proc message from a thread image of `main`'s process. */
   private threadProcessMessage(main: RuntimeChild, data: WorkerProcessMessage): void {
     if (!this.currentChild(main)) return
