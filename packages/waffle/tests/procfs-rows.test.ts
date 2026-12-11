@@ -15,6 +15,8 @@ import { encodeBytePath } from "../vfs/bytes.js"
 import { Errno } from "../vfs/errno.js"
 import { requestedImage } from "../vfs/kernel/image-record.js"
 import { CanonicalOfd, OfdResourceKind } from "../vfs/kernel/ofd.js"
+import { ForkExitMode } from "../vfs/kernel/fork-exit-mode.js"
+import type { FsContext, FsContextTable } from "../vfs/kernel/process-table.js"
 import { ProcfsSource, type ProcIdentity } from "../vfs/kernel/procfs-source.js"
 import type { VfsOpenFile } from "../vfs/ofd.js"
 import { ROOT_CALLER, type CallerContext } from "../vfs/types.js"
@@ -505,17 +507,30 @@ test("a pread at 0 during a framed read renders again without splicing the frame
   expect(reread).toContain("Name:\tsecond\n")
 })
 
+/**
+ * `fork()`'s kernel step: `parent` forks a child whose context and task are both `child`, and
+ * `exit` ends it as a fork child that exits without exec.
+ */
+function forkChild(table: FsContextTable, parent: number, child: number) {
+  const { incarnation } = table.getProcess(parent)!
+  const fork = table.enterForkChild(parent, incarnation, child, child, 0)
+  return {
+    context: table.getProcess(fork.childContext)! as FsContext,
+    exit: () => table.exitForkChild(fork.childContextKey, ForkExitMode.EXIT),
+  }
+}
+
 test("a duplicated and a forked descriptor continue the same render", async () => {
   const k = await kernel()
   const before = await k.text(`/proc/${CHILD}/status`)
   const file = await k.open(`/proc/${CHILD}/status`)
   const ofd = new CanonicalOfd({ kind: OfdResourceKind.VFS, file })
   const fd = k.table.getProcess(ROOT)!.fds.install(ofd)
-  const forked = await k.table.forkProcess(ROOT, 50, 50)
+  const forked = forkChild(k.table, ROOT, 50)
   const dup = await file.duplicate()
   cleanup.push(async () => {
     await dup.close()
-    await k.table.exitProcess(50)
+    await forked.exit()
   })
   const head = new Uint8Array(4)
   expect(await file.read(head)).toBe(4)
@@ -523,7 +538,7 @@ test("a duplicated and a forked descriptor continue the same render", async () =
   k.rows.setRunState(k.child, RunState.STOPPED)
   const middle = new Uint8Array(6)
   expect(await dup.read(middle)).toBe(6)
-  const child = forked.fds.get(fd)!.ofd.resource
+  const child = forked.context.fds.get(fd)!.ofd.resource
   if (child.kind !== OfdResourceKind.VFS) throw new Error("expected a file description")
   const rest = await readByteAtATime(child.file)
   expect(decoder.decode(head) + decoder.decode(middle) + rest).toBe(before)
@@ -549,12 +564,12 @@ test("the render outlives a forked child that exits: the parent finishes it", as
   const file = await k.open(`/proc/${CHILD}/status`)
   const ofd = new CanonicalOfd({ kind: OfdResourceKind.VFS, file })
   const fd = k.table.getProcess(ROOT)!.fds.install(ofd)
-  const forked = await k.table.forkProcess(ROOT, 50, 50)
-  const child = forked.fds.get(fd)!.ofd.resource
+  const forked = forkChild(k.table, ROOT, 50)
+  const child = forked.context.fds.get(fd)!.ofd.resource
   if (child.kind !== OfdResourceKind.VFS) throw new Error("expected a file description")
   const head = new Uint8Array(4)
   expect(await child.file.read(head)).toBe(4)
-  await k.table.exitProcess(50)
+  await forked.exit()
   k.rows.bindContext(k.child, SECOND)
   k.rows.setRunState(k.child, RunState.STOPPED)
   expect(decoder.decode(head) + (await readByteAtATime(file))).toBe(before)

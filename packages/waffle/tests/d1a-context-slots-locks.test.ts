@@ -35,6 +35,7 @@ import {
   type SharedSlotSnapshot,
 } from "../vfs/kernel/index.js"
 import { WASI_GRANT_ALL, wasiBaseWithin } from "../vfs/kernel/grant.js"
+import { ForkExitMode } from "../vfs/kernel/fork-exit-mode.js"
 import { TmpfsDriver } from "../vfs/tmpfs.js"
 import { LaneSupervisor, VfsGuestClient, VfsKernelDispatcher } from "../vfs/transport/index.js"
 import { ROOT_CALLER, type CallerContext } from "../vfs/types.js"
@@ -914,7 +915,7 @@ describe("D1a-1: shared slot table, pin-word last-close scan, task lock owner, f
       env.processTable.claimSpawned(52, "create", 50, child52Caller, { taskPid: 502 })
       expect(dec.decode(await env.processTable.getcwd(52))).toBe("/workspace/nested")
 
-      // Live F_GETLK on spawnProcess, claimSpawned("create"), and forkProcess reports explicit taskPid
+      // Live F_GETLK on spawnProcess, claimSpawned("create"), and enterForkChild reports explicit taskPid
       // (501 / 502 / 504), not VFS context PID (51 / 52 / 54), and clears on close/exit.
       const child51Client = env.attachClient({ contextKey: 51, uid: 0, gid: 0, umask: 0o022 })
       const child52Client = env.attachClient(child52Caller)
@@ -975,8 +976,9 @@ describe("D1a-1: shared slot table, pin-word last-close scan, task lock owner, f
       ).toBeUndefined()
 
       // Forked child (pid=54, taskPid=504) acquires a lock -> parent observes 504, exit clears it.
-      const forked = await env.processTable.forkProcess(50, 54, 504)
-      expect(forked.taskPid).toBe(504)
+      const forkParent = env.processTable.getProcess(50)!
+      const fork = env.processTable.enterForkChild(50, forkParent.incarnation, 54, 504, 0)
+      expect(env.processTable.getProcess(54)?.taskPid).toBe(504)
       const child54Client = env.attachClient({ contextKey: 54, uid: 0, gid: 0, umask: 0o022 })
       await child54Client.fcntlLock(regFd, {
         style: "posix",
@@ -994,7 +996,7 @@ describe("D1a-1: shared slot table, pin-word last-close scan, task lock owner, f
           })
         )?.pid,
       ).toBe(504)
-      await env.processTable.exitProcess(54)
+      await env.processTable.exitForkChild(fork.childContextKey, ForkExitMode.EXIT)
       expect(
         await parentClient.fcntlGetLock(regFd, {
           style: "posix",

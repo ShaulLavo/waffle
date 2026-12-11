@@ -231,7 +231,7 @@ function adjustCount(counts: Map<number, number>, key: number, delta: number): v
  * The filesystem kernel's contexts, by context key:
  * - multiple thread lanes share ONE `ProcessFdTable`, inode-bound `cwdRef`, and `caller`
  * - signal delivery cancels parked lanes (`EINTR`); `exitProcess` retires incarnation lanes, releases POSIX locks, `cwdRef`, and FDs
- * - `forkProcess` atomically snapshots shared OFDs and `cwdRef` synchronously; an exec stages a
+ * - `enterForkChild` snapshots shared OFDs and `cwdRef` synchronously; an exec stages a
  *   successor context without the `FD_CLOEXEC` descriptors and retires the predecessor
  */
 export class FsContextTable {
@@ -1240,46 +1240,6 @@ export class FsContextTable {
     for (const listener of this.signalListeners) listener(context, signal)
     for (const set of Array.from(proc.threadCancels.values())) {
       for (const cancel of Array.from(set)) cancel()
-    }
-  }
-
-  /**
-   * K7 `fork()`: atomically reserve child identity, snapshot & retain shared OFDs and `cwdRef`
-   * synchronously before yielding (POSIX record locks are NOT inherited).
-   */
-  async forkProcess(
-    parentContext: number,
-    childContext: number,
-    childTaskPid: number = NO_TASK,
-  ): Promise<FsContext> {
-    const parent = this.requireProcess(parentContext)
-    this.assertContextAvailable(childContext)
-    const childCaller = cloneCaller(parent.caller, childContext)
-    const childCwd = parent.cwdRef ? this.engine.cloneRetainedDirectory(parent.cwdRef) : undefined
-    try {
-      const childFds = parent.fds.cloneForFork({
-        lockOwnerPid: lockOwnerOf(childContext, childTaskPid),
-        keepReservations: true,
-      })
-      const child: FsContext = {
-        context: childContext,
-        contextKey: BigInt(childContext),
-        taskPid: childTaskPid,
-        incarnation: this.nextIncarnation++,
-        image: parent.image,
-        // A fork child is a new process: it starts now.
-        started: this.clock.sinceBoot(),
-        caller: childCaller,
-        cwdRef: childCwd,
-        cwdGeneration: 0,
-        fds: childFds,
-        threadCancels: new Map(),
-        alive: true,
-      }
-      return this.commitChild(child, parentContext)
-    } catch (err) {
-      if (childCwd) await this.engine.releaseRetainedDirectory(childCwd).catch(() => {})
-      throw err
     }
   }
 
