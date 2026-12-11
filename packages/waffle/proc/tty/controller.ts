@@ -584,7 +584,10 @@ export class TtyController {
 
   /** Propagate controlling terminal inheritance across spawn when staying in the same session. */
   onSpawnProcess(parentLogicalPid: number, childLogicalPid: number, newSession: boolean): void {
-    this.setControllingTty(childLogicalPid, newSession ? undefined : this.processCtty.get(parentLogicalPid))
+    this.setControllingTty(
+      childLogicalPid,
+      newSession ? undefined : this.processCtty.get(parentLogicalPid),
+    )
   }
 
   /** `setsid()` detaches the caller from any prior controlling terminal. */

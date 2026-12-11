@@ -6,7 +6,12 @@ import {
 } from "../../core/worker-exit-lock.js"
 import type { CallerContext } from "../../vfs/types.js"
 import { controlLoad, controlStore } from "../control.js"
-import { directoryState, isCollectedProcess, peekDirectoryProcess, wakeDirectory } from "../directory.js"
+import {
+  directoryState,
+  isCollectedProcess,
+  peekDirectoryProcess,
+  wakeDirectory,
+} from "../directory.js"
 import { ProcessIdentityAllocator } from "../identity.js"
 import { readOutcome } from "../outcome.js"
 import {
@@ -436,7 +441,11 @@ export interface OwnerPage {
   reportError?(error: unknown): void
 }
 
-function publishControllingTty(directory: SharedArrayBuffer, pid: number, slot: number | undefined): void {
+function publishControllingTty(
+  directory: SharedArrayBuffer,
+  pid: number,
+  slot: number | undefined,
+): void {
   const row = peekDirectoryProcess(directory, pid)
   if (!row) return
   try {

@@ -18,14 +18,22 @@ test("stat reads the target's terminal, including slot zero, and rejects a recyc
   const child = 11
   const context = 41
   table.createProcess({ context: leader, task: { taskPid: leader } })
-  table.createProcess({ context, task: { taskPid: child }, image: requestedImage("/bin/sh", ["sh"]) })
+  table.createProcess({
+    context,
+    task: { taskPid: child },
+    image: requestedImage("/bin/sh", ["sh"]),
+  })
   const rows = await mapProcRows(call, leader)
   const handle = rows.add(child, context)
   rows.setMembership(handle, child, leader)
   const text = kernelText(call)
   const terminal = async () => {
     const stat = await text(`/proc/${child}/stat`)
-    return stat.slice(stat.lastIndexOf(")") + 2).split(" ").slice(4, 6).map(Number)
+    return stat
+      .slice(stat.lastIndexOf(")") + 2)
+      .split(" ")
+      .slice(4, 6)
+      .map(Number)
   }
   const buffer = allocateTtyTable()
   const writer = new TtyTableWriter(buffer)
