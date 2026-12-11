@@ -1,4 +1,3 @@
-import { tmpdir } from "node:os"
 import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
 import { DnsFlow, type DnsCaseReport } from "./dns-browser.js"
@@ -37,7 +36,7 @@ function check(engine: string | undefined, report: DnsCaseReport): void {
 
 await runIsolatedPages({
   label: "dns-browser",
-  scratchRoot: resolve(process.env.WASI_LIBC_SCRATCH_ROOT ?? tmpdir()),
+  scratchRoot: process.env.WASI_LIBC_SCRATCH_ROOT,
   scratchPrefix: "wdns-",
   port: 0,
   sources: {

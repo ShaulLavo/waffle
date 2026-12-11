@@ -1,4 +1,5 @@
 import { realpathSync } from "node:fs"
+import { realpath } from "node:fs/promises"
 import { tmpdir } from "node:os"
 
 /** The longest real path a browser's TMPDIR may have: longer ones break its socket paths. */
@@ -47,4 +48,26 @@ function fitsUnder(root: string, prefix: string, realpath: (path: string) => str
   } catch {
     return false
   }
+}
+
+/**
+ * Rejects when `scratch`, a browser TMPDIR made under `root` with `prefix`, is over the limit. The
+ * message names `STORAGE_SCRATCH_ROOT` when the caller passed no root, else the caller's root.
+ */
+export async function checkBrowserTmpdir(
+  scratch: string,
+  root: string | undefined,
+  prefix: string,
+): Promise<void> {
+  const real = await realpath(scratch)
+  const bytes = Buffer.byteLength(real, "utf8")
+  if (bytes <= BROWSER_TMPDIR_MAX_BYTES) return
+  const budget = scratchRootMaxBytes(prefix)
+  const remedy =
+    root === undefined
+      ? `set STORAGE_SCRATCH_ROOT to a directory whose real path has at most ${budget} bytes`
+      : `the scratch root ${root} is too long; its real path may have at most ${budget} bytes`
+  throw new Error(
+    `Browser scratch ${real} is ${bytes} bytes, over the ${BROWSER_TMPDIR_MAX_BYTES}-byte browser TMPDIR limit: ${remedy}`,
+  )
 }

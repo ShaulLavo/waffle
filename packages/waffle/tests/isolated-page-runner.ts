@@ -2,6 +2,7 @@ import { navigateTestPage } from "../testing/browser-navigation.js"
 import { resolve } from "node:path"
 import { chromium, firefox, webkit, type Browser, type BrowserContext, type Page } from "playwright"
 import { BrowserRunnerLifecycle } from "../testing/browser-runner-lifecycle.js"
+import { checkBrowserTmpdir, defaultScratchRoot } from "../testing/browser-tmpdir.js"
 
 export const engines = { chromium, firefox, webkit }
 
@@ -49,8 +50,11 @@ export interface IsolatedPageRun {
   readonly label: string
   /** Logged with the owned resources: the page entry points the bundles expose. */
   readonly entries?: readonly string[]
-  /** Parent of the disposable mkdtemp browser TMPDIR. */
-  readonly scratchRoot: string
+  /**
+   * Parent of the disposable mkdtemp browser TMPDIR. When unset, `defaultScratchRoot` picks one
+   * short enough for `scratchPrefix`.
+   */
+  readonly scratchRoot?: string | undefined
   readonly scratchPrefix: string
   /** 0 lets the system pick a free port; the run logs the one it got. */
   readonly port: number
@@ -199,9 +203,14 @@ export async function runIsolatedPages(run: IsolatedPageRun): Promise<void> {
   const deadline = setTimeout(stop, 600_000)
   try {
     controller.signal.throwIfAborted()
-    const scratch = await lifecycle.directory(run.scratchRoot, run.scratchPrefix)
+    const scratch = await lifecycle.directory(
+      run.scratchRoot ?? defaultScratchRoot(run.scratchPrefix),
+      run.scratchPrefix,
+    )
     scratchCreated = true
     lifecycle.scratch = scratch
+    // Each browser below gets this directory as its TMPDIR.
+    await checkBrowserTmpdir(scratch, run.scratchRoot, run.scratchPrefix)
     console.log(
       JSON.stringify({
         resources: run.label,

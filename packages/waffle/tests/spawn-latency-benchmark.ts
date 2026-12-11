@@ -1,7 +1,5 @@
-import { tmpdir } from "node:os"
 import { existsSync } from "node:fs"
 import { fileURLToPath } from "node:url"
-import { resolve } from "node:path"
 import {
   compileSpawnLatencyGuests,
   SPAWN_LATENCY_WORKLOADS,
@@ -204,7 +202,6 @@ if (browsers.length) {
   const { runIsolatedPages } = await import("./isolated-page-runner.js")
   await runIsolatedPages({
     label: "spawn-latency-benchmark",
-    scratchRoot: resolve(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir()),
     scratchPrefix: "wspawn-latency-",
     port: 0,
     sources: pageSources,

@@ -1,4 +1,3 @@
-import { tmpdir } from "node:os"
 import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
 import { engines, runIsolatedPages } from "./isolated-page-runner.js"
@@ -40,7 +39,7 @@ function check(engine: string | undefined, report: UdpCaseReport): void {
 
 await runIsolatedPages({
   label: "udp-egress-browser",
-  scratchRoot: resolve(process.env.WASI_LIBC_SCRATCH_ROOT ?? tmpdir()),
+  scratchRoot: process.env.WASI_LIBC_SCRATCH_ROOT,
   scratchPrefix: "wudp-egress-",
   port: 0,
   sources: {
