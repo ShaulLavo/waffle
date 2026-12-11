@@ -187,9 +187,9 @@ async function swappedBeforeDataOpen(replace: (path: string, outside: string) =>
         const stat = await base.fstat(handle)
         return nameOf(handle) === FILE_NAME ? { ...stat, ino: removed.ino } : stat
       },
-      reopenRead: async (handle) => {
+      reopenData: async (handle, mode) => {
         opened.push((await base.fstat(handle)).mode & S_IFMT)
-        return base.reopenRead(handle)
+        return base.reopenData(handle, mode)
       },
     }))
     const driver = await HostDirectoryDriver.open(root, { calls })

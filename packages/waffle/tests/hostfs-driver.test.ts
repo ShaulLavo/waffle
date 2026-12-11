@@ -3,6 +3,7 @@ import {
   chmodSync,
   linkSync,
   mkdirSync,
+  readFileSync,
   renameSync,
   statSync,
   unlinkSync,
@@ -11,7 +12,7 @@ import {
 } from "node:fs"
 import { join } from "node:path"
 import { Errno, ROOT_CALLER } from "../vfs/index.js"
-import type { InodeId, PreparedMutation } from "../vfs/types.js"
+import { MutationKind, type InodeId, type PreparedMutation } from "../vfs/types.js"
 import { HostDirectoryDriver } from "../vfs/hostfs/driver.js"
 import { FsMagic } from "../vfs/hostfs/fs-types.js"
 import { MAPPED_INODE_BASE } from "../vfs/hostfs/inode-numbers.js"
@@ -27,7 +28,6 @@ import { makeHostScratch } from "./support/host-tree.js"
 const enc = new TextEncoder()
 const dec = new TextDecoder()
 const LINUX = process.platform === "linux"
-const READ = { read: true, write: false, append: false } as const
 const WRITE = { read: false, write: true, append: false } as const
 /** Past git's racy window, so a capture of an untouched file proves its bytes. */
 const LATER_NS = 10_000_000_000n
@@ -213,18 +213,20 @@ hostTest("an inode replaced on the host is never read in its place", async (path
   }
 })
 
-hostTest("the driver itself refuses every mutation and write open with EROFS", async (path) => {
+hostTest("a read-only driver refuses every mutation and write open itself", async (path) => {
   writeFileSync(join(path, "f.txt"), "x")
-  const driver = await HostDirectoryDriver.open(path)
+  const driver = await HostDirectoryDriver.open(path, { readOnly: true })
   try {
+    expect(driver.readOnlyDriver).toBe(true)
     const ino = await lookupIno(driver, "f.txt")
-    const unlink = { kind: "unlink", parent: driver.rootInode, name: enc.encode("f.txt") }
-    await rejectsWith(driver.apply(ROOT_CALLER, unlink as unknown as PreparedMutation), Errno.EROFS)
+    const unlink: PreparedMutation = {
+      kind: MutationKind.UNLINK,
+      parent: driver.rootInode,
+      name: enc.encode("f.txt"),
+    }
+    await rejectsWith(driver.apply(ROOT_CALLER, unlink), Errno.EROFS)
     await rejectsWith(driver.openDescription(ROOT_CALLER, ino, WRITE), Errno.EROFS)
-    await rejectsWith(
-      driver.openDescription(ROOT_CALLER, ino, { ...READ, append: true }),
-      Errno.EROFS,
-    )
+    expect(readFileSync(join(path, "f.txt"), "utf8")).toBe("x")
     await rejectsWith(
       driver.lookup(ROOT_CALLER, driver.rootInode, enc.encode("a".repeat(256))),
       Errno.ENAMETOOLONG,

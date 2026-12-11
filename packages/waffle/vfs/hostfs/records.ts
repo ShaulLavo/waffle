@@ -1,6 +1,6 @@
 import { NodeKinds } from "../../core/node-kinds.js"
 import type { InodeId, InodeRecord, NodeKind, ParentLink } from "../types.js"
-import type { DataHandle, HostStat, PathHandle } from "./host-calls.js"
+import type { DataHandle, DataMode, HostStat, PathHandle } from "./host-calls.js"
 
 /** `st_mode`'s file type field and its values. */
 const S_IFMT = 0o170000
@@ -52,8 +52,8 @@ function mapId(id: number, processId: number, ownerId: number): number {
   return OVERFLOW_ID
 }
 
-/** A refcounted read handle on a file, shared by every description and revision that reads it. */
-interface SharedReadHandle {
+/** A refcounted data handle on a file, shared by everything that uses its mode. */
+export interface SharedDataHandle {
   readonly opened: Promise<DataHandle>
   refs: number
 }
@@ -93,7 +93,8 @@ export interface HostRecord {
   /** Records that name this one as a parent; a parent outlives its children. */
   children: number
   readonly directory: HeldDirectory | undefined
-  read: SharedReadHandle | undefined
+  /** Open data handles by mode; one handle may serve more than one mode. */
+  readonly data: Map<DataMode, SharedDataHandle>
 }
 
 export function contentTuple(stat: HostStat): string {
@@ -108,6 +109,13 @@ function dirTuple(stat: HostStat): string {
   return `${stat.mtimeNs}:${stat.ctimeNs}`
 }
 
+/** Which of a record's versions a change the driver applied moves. */
+export interface AppliedChange {
+  readonly content?: boolean
+  readonly metadata?: boolean
+  readonly directory?: boolean
+}
+
 /**
  * Versions for one mount. Every version comes from one counter, so none is handed out twice, even
  * to a record evicted and made again; a record takes a new one only when what it covers changes.
@@ -117,6 +125,17 @@ export class VersionClock {
 
   take(): bigint {
     return this.next++
+  }
+
+  /**
+   * Record `stat` after the driver changed `record` itself: the versions `changed` names move even
+   * when a change landed within the host's timestamp granularity and left the tuple as it was.
+   */
+  applied(record: HostRecord, stat: HostStat, changed: AppliedChange): void {
+    this.observe(record, stat)
+    if (changed.content) record.contentVersion = String(this.take())
+    if (changed.metadata) record.metadataVersion = String(this.take())
+    if (changed.directory) record.dirRevision = this.take()
   }
 
   /** Record `stat` on `record`, moving each version whose observed host tuple changed. */
@@ -172,17 +191,29 @@ export function createRecord(fields: NewRecord, clock: VersionClock): HostRecord
       kind === NodeKinds.DIRECTORY
         ? { handle: undefined, opening: undefined, inFlight: 0 }
         : undefined,
-    read: undefined,
+    data: new Map(),
   }
+}
+
+/** The mode a guest's `chmod` or create sets on a host file: never setuid or setgid. */
+export function hostFileMode(mode: number): number {
+  return mode & PERMISSION_BITS & ~SETID_BITS
+}
+
+/** The mode a guest's `chmod` or `mkdir` sets on a host directory. */
+export function hostDirectoryMode(mode: number): number {
+  return mode & PERMISSION_BITS
 }
 
 /**
  * Whether `stat` names the same host inode as `record`. ext4 and others hand a freed inode number
- * to the next object created, so a symlink or FIFO put where a removed file was can carry its
- * number; an object's type never changes, so a different type is a different object.
+ * to the next object created, so a file put where a removed one was can carry its number. An
+ * object's type and birth time never change, so either differing is a different object; a
+ * filesystem without birth times reports 0 for both, and there only the type tells them apart.
  */
 export function sameHostInode(record: HostRecord, stat: HostStat): boolean {
   if (stat.dev !== record.hostDev || stat.ino !== record.hostIno) return false
+  if (stat.birthtimeNs !== record.stat.birthtimeNs) return false
   return (stat.mode & S_IFMT) === (record.stat.mode & S_IFMT)
 }
 
@@ -224,6 +255,6 @@ export function toInodeRecord(record: HostRecord, view: RecordView): InodeRecord
 /** Whether nothing but the record cache holds `record`, so it may be evicted. */
 export function isRecordIdle(record: HostRecord): boolean {
   if (record.retains > 0 || record.children > 0) return false
-  if (record.read) return false
+  if (record.data.size > 0) return false
   return (record.directory?.inFlight ?? 0) === 0 && record.directory?.opening === undefined
 }

@@ -40,11 +40,17 @@ interface DriverCapabilities {
    * mutation fails `EROFS`.
    */
   readonly writable: boolean
+  /**
+   * `false` for a driver that cannot swap two entries atomically: `RENAME_EXCHANGE` fails
+   * `EINVAL` and leaves both entries as they were.
+   */
+  readonly renameExchange: boolean
 }
 
 const DEFAULT_CAPABILITIES: DriverCapabilities = {
   revisions: RevisionModel.FROZEN,
   writable: true,
+  renameExchange: true,
 }
 
 /** One entry of a read case's tree. Paths are relative, and a parent comes before its children. */
@@ -256,6 +262,15 @@ async function expectSerializedFirstReads(root: Root): Promise<void> {
   const [first, second] = await Promise.all([pages.next(), pages.next()])
   expect(!first.done && first.value.map((entry) => dec.decode(entry.name))).toEqual(["only"])
   expect(second.done).toBe(true)
+}
+
+/** Exchange `a` and `b`, holding "A" and "B", or see a driver without exchange refuse it. */
+async function expectExchange(root: Root, supported: boolean): Promise<void> {
+  if (supported) await root.rename("a", "b", { exchange: true })
+  else await expectErrno(root.rename("a", "b", { exchange: true }), Errno.EINVAL)
+  const [inA, inB] = supported ? ["B", "A"] : ["A", "B"]
+  expect(dec.decode((await root.readFile("a")).bytes)).toBe(inA)
+  expect(dec.decode((await root.readFile("b")).bytes)).toBe(inB)
 }
 
 /** Create `tree` in a writable driver through the VFS. */
@@ -531,9 +546,7 @@ export function describeDriverConformance(driver: ConformanceDriver): void {
       await writeBytes(root, "b", enc.encode("B"))
 
       await expectErrno(root.rename("a", "b", { noReplace: true }), Errno.EEXIST)
-      await root.rename("a", "b", { exchange: true })
-      expect(dec.decode((await root.readFile("a")).bytes)).toBe("B")
-      expect(dec.decode((await root.readFile("b")).bytes)).toBe("A")
+      await expectExchange(root, capabilities.renameExchange)
 
       await root.mkdir("p/c", { recursive: true })
       await expectErrno(root.rename("p", "p/c/p"), Errno.EINVAL)
@@ -572,10 +585,12 @@ export function describeDriverConformance(driver: ConformanceDriver): void {
       await expectErrno(bobRoot.open("sticky/owned.txt", { access: "read" }), Errno.EACCES)
       expect(await aliceRoot.unlink("sticky/owned.txt")).toBe(true)
 
-      // A setgid directory passes its group, and the setgid bit, to a new subdirectory.
+      // A setgid directory passes its group, and the setgid bit, to a new subdirectory. A
+      // driver that maps owners shows its own group for both, so compare with the directory's.
+      const setgidGid = (await adminRoot.stat("setgid")).gid
       await aliceRoot.mkdir("setgid/sub", { mode: 0o777 })
       const subStat = await adminRoot.stat("setgid/sub")
-      expect(subStat.gid).toBe(0)
+      expect(subStat.gid).toBe(setgidGid)
       expect(subStat.mode & 0o2000).toBe(0o2000)
 
       // Creating a file with mode 000 succeeds; reopening it checks the mode.
@@ -592,7 +607,7 @@ export function describeDriverConformance(driver: ConformanceDriver): void {
 
       // A symlink in a setgid directory takes its group; a non-root chmod drops setuid.
       await aliceRoot.symlink("sub", "setgid/sym")
-      expect((await adminRoot.stat("setgid/sym", { follow: false })).gid).toBe(0)
+      expect((await adminRoot.stat("setgid/sym", { follow: false })).gid).toBe(setgidGid)
       await touch(aliceRoot, "sticky/suid.txt")
       await aliceRoot.chmod("sticky/suid.txt", 0o6755)
       expect((await adminRoot.stat("sticky/suid.txt")).mode & 0o4000).toBe(0)
