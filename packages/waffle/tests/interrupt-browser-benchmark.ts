@@ -2,7 +2,7 @@ import { rewriteInterrupts } from "../interrupt/rewriter"
 import { interruptWorkloadFixture } from "./fixtures/interrupt-browser-workload"
 import { runWasiWorker } from "./interrupt-browser-control"
 import { SharedFilesystem } from "../browser/shared-fs"
-import type { BunBuildSample } from "./fixtures/interrupt-browser-worker"
+import type { BunBuildSample } from "./fixtures/interrupt-worker-protocol"
 
 interface Arm {
   name: string

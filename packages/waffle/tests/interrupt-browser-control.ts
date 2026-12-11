@@ -1,5 +1,10 @@
 import { InterruptWord } from "./fixtures/interrupt-browser-loops"
-import type { InterruptWorkerRequest, WasiRun } from "./fixtures/interrupt-browser-worker"
+import {
+  InterruptWorkerReply,
+  type InterruptWorkerRequest,
+  type InterruptWorkerResponse,
+  type WasiRun,
+} from "./fixtures/interrupt-worker-protocol"
 import type { SharedFilesystem } from "../browser/shared-fs"
 
 export const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
@@ -75,11 +80,11 @@ export async function runWasiWorker(
   try {
     return await new Promise<WasiRun>((resolve, reject) => {
       const deadline = setTimeout(() => reject(new Error(`${request.args[0]} timed out`)), timeout)
-      owned.worker.onmessage = ({ data }) => {
+      owned.worker.onmessage = ({ data }: MessageEvent<InterruptWorkerResponse>) => {
         clearTimeout(deadline)
         owned.settled = true
-        if (data.kind !== "exited") reject(new Error(data.error ?? "unexpected WASI response"))
-        else resolve(data)
+        if (data.kind === InterruptWorkerReply.exited) resolve(data)
+        else reject(new Error("error" in data ? data.error : `unexpected WASI reply ${data.kind}`))
       }
       owned.worker.onerror = (event) => {
         event.preventDefault()

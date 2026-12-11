@@ -10,7 +10,11 @@ import {
   InterruptWord,
   type InterruptShape,
 } from "./fixtures/interrupt-browser-loops"
-import type { InterruptWorkerRequest } from "./fixtures/interrupt-browser-worker"
+import {
+  InterruptWorkerReply,
+  type InterruptWorkerRequest,
+  type InterruptWorkerResponse,
+} from "./fixtures/interrupt-worker-protocol"
 import { runInterruptBenchmarks } from "./interrupt-browser-benchmark"
 
 import {
@@ -32,12 +36,12 @@ async function rescueOriginal(module: WebAssembly.Module, shape: InterruptShape)
     owned = ownInterruptWorker(words)
   let returned = false,
     error = ""
-  owned.worker.onmessage = ({ data }) => {
-    if (data.kind === "returned") {
+  owned.worker.onmessage = ({ data }: MessageEvent<InterruptWorkerResponse>) => {
+    if (data.kind === InterruptWorkerReply.returned) {
       returned = true
       owned.settled = true
-    } else if (data.kind !== "running") {
-      error = data.error ?? data.kind
+    } else if (data.kind !== InterruptWorkerReply.running) {
+      error = "error" in data ? data.error : data.kind
       owned.settled = true
     }
   }
@@ -94,19 +98,19 @@ export async function cancellation(
   const supervisor = new ProcessSupervisor({
     registry,
     launch(context) {
-      owned.worker.onmessage = ({ data }) => {
-        if (data.kind === "running") running = true
-        else if (data.kind === "trapped") {
+      owned.worker.onmessage = ({ data }: MessageEvent<InterruptWorkerResponse>) => {
+        if (data.kind === InterruptWorkerReply.running) running = true
+        else if (data.kind === InterruptWorkerReply.trapped) {
           trapped = true
           messageRescue = data.rescue
           owned.settled = true
           context.fail(new Error(data.error))
-        } else if (data.kind === "returned") {
+        } else if (data.kind === InterruptWorkerReply.returned) {
           owned.settled = true
           context.exit(0)
         } else {
           owned.settled = true
-          workerError = data.error
+          workerError = "error" in data ? data.error : `unexpected reply ${data.kind}`
           context.fail(new Error(workerError))
         }
       }

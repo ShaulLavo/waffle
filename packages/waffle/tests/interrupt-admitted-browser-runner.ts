@@ -1,4 +1,5 @@
 import { navigateTestPage } from "../testing/browser-navigation.js"
+import { existsSync } from "node:fs"
 import { mkdtemp, rm } from "node:fs/promises"
 import { join, resolve } from "node:path"
 import {
@@ -9,7 +10,10 @@ import {
   type CDPSession,
   type Page,
 } from "playwright"
-import { cleanupInterruptResources } from "../testing/interrupt-browser-runner-control.js"
+import {
+  cleanupInterruptResources,
+  openUnlessTornDown,
+} from "../testing/interrupt-browser-runner-control.js"
 import { defaultScratchRoot } from "../testing/browser-tmpdir.js"
 import {
   ADMITTED_PROGRAM_PATH,
@@ -67,7 +71,10 @@ function cleanup() {
     {
       name: "scratchRemoved",
       run: async () => {
-        if (scratch && !context) await rm(scratch, { recursive: true, force: true })
+        if (!scratch) return
+        if (context) throw new Error("browser context still open; scratch kept")
+        await rm(scratch, { recursive: true, force: true })
+        if (existsSync(scratch)) throw new Error(`${scratch} still exists`)
       },
     },
   ]))
@@ -95,12 +102,12 @@ type StreamObservation = { url: string; contentType: string | null }
 
 async function launch(name: Engine, observedStreams: StreamObservation[]): Promise<Page> {
   if (!scratch) throw new Error("scratch missing")
-  contextCreation = engines[name].launchPersistentContext(join(scratch, `profile-${name}`), {
-    headless: true,
-    timeout: 10000,
-  })
+  const profile = join(scratch, `profile-${name}`)
+  contextCreation = openUnlessTornDown(
+    () => cleaned !== undefined,
+    () => engines[name].launchPersistentContext(profile, { headless: true, timeout: 10000 }),
+  )
   context = await contextCreation
-  if (cleaned) throw new Error("Browser launch completed during teardown")
   const page = context.pages()[0] ?? (await context.newPage())
   page.setDefaultTimeout(15000)
   page.on("console", (message) => {

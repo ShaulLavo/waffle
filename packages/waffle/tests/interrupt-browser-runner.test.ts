@@ -6,6 +6,7 @@ import { tmpdir } from "node:os"
 import {
   cleanupInterruptResources,
   finishInterruptCleanup,
+  openUnlessTornDown,
   type InterruptCleanupResult,
 } from "../testing/interrupt-browser-runner-control"
 
@@ -121,4 +122,42 @@ test("one rejected physical cleanup does not skip later cleanup or durable failu
     ),
   ).rejects.toThrow("cleanup failed")
   expect(persisted).toBe(true)
+})
+
+test("a browser launch never starts once teardown began, and one that finishes during teardown is closed", async () => {
+  const events: string[] = []
+  let tornDown = true
+  const resource = () => ({
+    close: async () => {
+      events.push("close")
+    },
+  })
+  const opener = async () => {
+    events.push("open")
+    return resource()
+  }
+  await expect(openUnlessTornDown(() => tornDown, opener)).rejects.toThrow(
+    "requested during teardown",
+  )
+  expect(events).toEqual([])
+
+  tornDown = false
+  let finishOpen!: () => void
+  const opening = openUnlessTornDown(
+    () => tornDown,
+    () =>
+      new Promise<ReturnType<typeof resource>>((resolve) => {
+        events.push("open")
+        finishOpen = () => resolve(resource())
+      }),
+  )
+  tornDown = true
+  finishOpen()
+  await expect(opening).rejects.toThrow("completed during teardown")
+  expect(events).toEqual(["open", "close"])
+
+  tornDown = false
+  const opened = await openUnlessTornDown(() => tornDown, opener)
+  expect(events).toEqual(["open", "close", "open"])
+  await opened.close()
 })
