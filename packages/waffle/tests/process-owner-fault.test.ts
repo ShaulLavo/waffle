@@ -66,11 +66,12 @@ import {
 import { createTestVfsIdentity } from "./vfs-test-fs.js";
 import { kernelWorkerClass, type KernelWorkerFake } from "./fixtures/runtime-kernel-worker.js";
 import type { KernelWorkerRequest } from "../vfs/worker/protocol.js";
+import { publishHostSpawn } from "../proc/owner/host-spawn.js";
 
 /** A command image's host spawn: the page publishes on the image's own lane. */
 function hostClientSpawn(client: WorkerProcessClient, channel: WorkerProcessOwner) {
   client.options.processOwner = channel;
-  return client.spawnAsync(client.pid, request);
+  return publishHostSpawn(client, client.pid, request);
 }
 
 /** A host spawn whose one binding is a kernel fd, so the owner waits on `SPAWN_FDS`. */

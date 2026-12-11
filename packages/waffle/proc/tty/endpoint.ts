@@ -1,5 +1,11 @@
 import type { Readiness, Stream } from "../../core/descriptors.js";
-import { TtyDeviceKind, type FileStat, type KernelEndpoint } from "../../core/filesystem.js";
+import {
+  DeviceNumber,
+  ptsDeviceNumber,
+  TtyDeviceKind,
+  type FileStat,
+  type KernelEndpoint,
+} from "../../core/filesystem.js";
 import { SlotKind } from "../../core/slot-kind.js";
 import { FDFLAG_NONBLOCK } from "../../core/fd-flags.js";
 import { E2BIG, EBADF, EINVAL, EIO } from "../../core/control/errno.ts";
@@ -352,6 +358,7 @@ export class TtyEndpoint implements Stream {
         uid: 0,
         gid: 0,
         ttyDevice: { kind: TtyDeviceKind.PTMX },
+        rdev: DeviceNumber.PTMX,
       };
     }
     if (this.viaCtty) {
@@ -368,6 +375,7 @@ export class TtyEndpoint implements Stream {
         uid: 0,
         gid: 0,
         ttyDevice: { kind: TtyDeviceKind.TTY },
+        rdev: DeviceNumber.TTY,
       };
     }
     const snap = this.transport.table.readSlot(this.slot);
@@ -386,6 +394,7 @@ export class TtyEndpoint implements Stream {
       uid: matched ? snap.uid : 0,
       gid: matched ? snap.gid : 0,
       ttyDevice: { kind: TtyDeviceKind.PTS, slot: this.slot, generation: this.generation },
+      rdev: ptsDeviceNumber(this.slot),
     };
   }
 

@@ -820,6 +820,52 @@ fn a_prefix_needs_the_reference_logs() {
     assert_eq!(mismatch.reason, Reason::Prefix);
 }
 
+/// A transformed run that runs out of fuel short of a finished reference, because it takes
+/// more instructions for the same work, runs again once with more fuel and matches when it
+/// finishes there. A run that spins gets no further with more fuel and keeps its mismatch.
+#[test]
+fn a_slower_run_that_runs_out_of_fuel_runs_again() {
+    let engine = engine();
+    let logged = "i32.const 7 call $log";
+    // About five instructions an iteration: over the first run's fuel, under four times it.
+    let iterations = oracle::TRANSFORMED_FUEL / 4;
+    let busy = format!(
+        "i32.const {iterations} local.set $t
+         loop $busy local.get $t i32.const 1 i32.sub local.tee $t br_if $busy end {logged}"
+    );
+    let slower = build(
+        &da(1, "", logged, &busy, abi::STATIC_ARENA_BYTES),
+        Levers::default(),
+    );
+    let expected = reference(&engine, &slower.plain);
+    returned(&expected);
+    let first = transformed(&engine, &slower.instrumented, Resume::SameInstance);
+    assert_eq!(
+        first.end,
+        End::OutOfFuel,
+        "the slower form must run out of fuel first"
+    );
+    let compared = compare_with(
+        &engine,
+        &slower.plain,
+        &slower.instrumented,
+        &expected,
+        Suspends::Captured,
+    )
+    .unwrap_or_else(|mismatch| panic!("{mismatch:?}"));
+    assert_eq!(compared.comparison, Comparison::Matched { forks: 1 });
+    assert_eq!(compared.fuel_retries, 1);
+
+    let spins = format!("{SPIN} {logged}");
+    let stuck = build(
+        &da(1, "", logged, &spins, abi::STATIC_ARENA_BYTES),
+        Levers::default(),
+    );
+    let mismatch = compare(&engine, &stuck.plain, &stuck.instrumented, &expected)
+        .expect_err("a run that spins before the reference's log must not match");
+    assert_eq!(mismatch.actual.end, End::OutOfFuel);
+}
+
 /// A reference that calls `suspend` past the fork limit needs a transformed run that captures
 /// up to the limit. One that never captures is flagged.
 #[test]

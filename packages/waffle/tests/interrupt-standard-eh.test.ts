@@ -260,19 +260,23 @@ test("multi-byte tag indices and catch lists do not enter the shifted function s
   expect(invoke(instantiate(rewriteInterrupts(bytes)))).toBe(42);
 });
 
-test("exnref globals, locals, typed select and padded null heap types decode exactly", () => {
+test("exnref globals, locals, typed select and null heap types decode exactly", () => {
   const body = [
     1, 1, 0x69, 0x23, 0, 0xd0, 0x69, 0x41, 1, 0x1c, 1, 0x69, 0x21, 0, 0x20, 0, 0x24, 0, 0x0b,
   ];
-  const bytes = moduleBytes(
-    signatures(signature([], [])),
-    functions(0),
-    segment(6, [1, 0x69, 1, 0xd0, 0xe9, 0x7f, 0x0b]),
-    exportedItems(exported("run", 0, 0)),
-    segment(10, vector([leb(body.length).concat(body)])),
-  );
+  const withGlobal = (heapType: number[]) =>
+    moduleBytes(
+      signatures(signature([], [])),
+      functions(0),
+      segment(6, [1, 0x69, 1, 0xd0].concat(heapType, [0x0b])),
+      exportedItems(exported("run", 0, 0)),
+      segment(10, vector([leb(body.length).concat(body)])),
+    );
+  const bytes = withGlobal([0x69]);
   expect(invoke(instantiate(bytes))).toBeUndefined();
   expect(invoke(instantiate(rewriteInterrupts(bytes)))).toBeUndefined();
+  // exn (-23) padded to two bytes in the global's initializer: an abstract heap type is one byte.
+  expect(() => rewriteInterrupts(withGlobal([0xe9, 0x7f]))).toThrow(/GC heap type/);
 });
 
 test("normal module-cache admission instruments EH and shares equal source bytes", async () => {

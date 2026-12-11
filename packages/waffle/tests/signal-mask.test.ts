@@ -362,7 +362,6 @@ function processABI(threadMember: boolean) {
     threadMember,
     service: {
       cwd: unused,
-      spawn: unused,
       startStatus: unused,
       waitJob: unused,
       jobEmpty: unused,

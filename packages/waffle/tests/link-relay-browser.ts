@@ -11,6 +11,7 @@ import {
   WorkerProcessClient,
   type WorkerProcessMessage,
 } from "../proc/worker-client.js";
+import { publishHostSpawn } from "../proc/owner/host-spawn.js";
 
 export async function linkedRelayBrowser() {
   linkStep("relay prepare");
@@ -73,7 +74,7 @@ export async function linkedRelayBrowser() {
     linkStep("relay supervisor ready");
     const supervisor = await service.ready();
     linkStep("relay spawn");
-    const pid = await client.spawnAsync(root.pid, {
+    const pid = await publishHostSpawn(client, root.pid, {
       executable: "/relay",
       argv: [],
       env: {},

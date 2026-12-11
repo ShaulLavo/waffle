@@ -1474,6 +1474,7 @@ function buildExternalPathStat(
     atimeNs: live.atimeNs,
     mtimeNs: live.mtimeNs,
     ctimeNs: live.ctimeNs,
+    ...(live.rdev === undefined ? {} : { rdev: live.rdev }),
     inodeSealed: live.inodeSealed,
     treeSealed: live.treeSealed,
     version: {

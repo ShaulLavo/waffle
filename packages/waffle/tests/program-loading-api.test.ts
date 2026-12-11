@@ -15,6 +15,8 @@ import { waitStatus } from "../proc/outcome.js";
 import { wasiCat } from "./fixtures/wasi-cat.js";
 import { SharedFilesystem } from "../browser/shared-fs.js";
 import { CHILD_LIMIT_MS, SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+import { supervisedHost } from "./support/process-host.ts";
+import { startChild } from "./support/spawn.ts";
 
 setDefaultTimeout(SUBPROCESS_TEST_MS);
 
@@ -537,7 +539,9 @@ test("S8: direct handle removal failure latches dirty state, blocks new spawns, 
   });
   const live = fixture();
   let liveContext: Parameters<GuestLauncher>[0] | undefined;
+  const host = supervisedHost();
   const owner = create({
+    processHost: host.processHost,
     programs: {
       onDemand: [broken, live.pkg],
       launcher: (guest) => {
@@ -549,9 +553,9 @@ test("S8: direct handle removal failure latches dirty state, blocks new spawns, 
   });
   await owner.programs.ready;
   const service = await owner.processes();
-  const supervisor = await service.ready();
+  const supervisor = await host.supervisor(owner);
   const rootPid = supervisor.createRoot();
-  const livePid = supervisor.spawn(rootPid, {
+  const livePid = startChild(supervisor, rootPid, {
     executable: "/bin/cat",
     argv: ["cat"],
     env: {},
@@ -571,19 +575,9 @@ test("S8: direct handle removal failure latches dirty state, blocks new spawns, 
   });
   // Direct ProgramHandle.remove() outside add() fails in package dispose().
   expect(await rejects(owner.programs.get("broken")!.remove())).toBe(disposeFailure);
-  // New spawns and roots through the already-borrowed supervisor/service reject synchronously.
+  // New spawns through the supervisor and roots through the borrowed service reject synchronously.
   expect(() =>
     supervisor.reserveSpawn(rootPid, {
-      executable: "/bin/cat",
-      argv: ["cat"],
-      env: {},
-      cwd: "/",
-      job: 0,
-      fds: [],
-    }),
-  ).toThrow(ProgramRollbackError);
-  expect(() =>
-    supervisor.spawn(rootPid, {
       executable: "/bin/cat",
       argv: ["cat"],
       env: {},
@@ -616,10 +610,10 @@ test("S8: multi-member add rollback failure throws ProgramRollbackError and fenc
     name: "second-member",
     programs: [{ path: "/usr/bin/second-member", source: async () => wasiCat() }],
   });
-  const owner = create();
+  const host = supervisedHost();
+  const owner = create({ processHost: host.processHost });
   await owner.filesystem.writeFile("/usr/bin/second-member", "foreign");
-  const service = await owner.processes();
-  const supervisor = await service.ready();
+  const supervisor = await host.supervisor(owner);
   const rootPid = supervisor.createRoot();
   const reservedPid = supervisor.reserveSpawn(rootPid, {
     executable: "/usr/bin/first-member",
@@ -632,7 +626,7 @@ test("S8: multi-member add rollback failure throws ProgramRollbackError and fenc
   const failure = await rejects(owner.programs.onDemand(pkg1, pkg2));
   expect(failure).toBeInstanceOf(ProgramRollbackError);
   expect(() =>
-    supervisor.spawn(rootPid, {
+    supervisor.reserveSpawn(rootPid, {
       executable: "/usr/bin/first-member",
       argv: ["first-member"],
       env: {},

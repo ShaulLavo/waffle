@@ -16,6 +16,8 @@ import { createWorkerPipeCodec } from "../proc/worker-pipes.js";
 import { fixtureSpawnRequest } from "./fixtures/spawn-request.js";
 import type { QuietFailureRequest } from "./fixtures/start-failure-quiet-worker.js";
 import { announcePipe, attachOwner, portedFilesystem } from "./owner-page-helpers.js";
+import { publishHostSpawn } from "../proc/owner/host-spawn.js";
+import { startChild } from "./support/spawn.js";
 
 export type QuietFailureStage =
   | "lazy-loader"
@@ -205,7 +207,8 @@ export async function browserQuietStartFailure(
     });
     attachOwner(broker, parent);
     announcePipe(broker, root.pid, reader);
-    const pid = await parent.spawnAsync(
+    const pid = await publishHostSpawn(
+      parent,
       parent.pid,
       fixtureSpawnRequest({
         executable: stage,
@@ -322,7 +325,11 @@ export async function hostRootStartFailure(): Promise<void> {
   try {
     const root = await broker.adoptRoot({ memory: [], descriptors }),
       supervisor = await broker.ready();
-    const pid = supervisor.spawn(root, fixtureSpawnRequest({ fds: [{ parent: 2, child: 2 }] }));
+    const pid = startChild(
+      supervisor,
+      root,
+      fixtureSpawnRequest({ fds: [{ parent: 2, child: 2 }] }),
+    );
     const result = await supervisor.waitForExit(root, pid);
     assert(
       table.get(pid)!.parentPid !== 0 && broker.transportFor(pid) === undefined,

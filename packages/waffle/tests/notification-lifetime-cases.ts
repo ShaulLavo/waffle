@@ -30,6 +30,7 @@ import type { NotificationRuntimeRequest } from "./fixtures/notification-runtime
 import { processContextGuest } from "./fixtures/process-context-guest.js";
 import { attachOwner, ownerWorker, spawnableFilesystem } from "./owner-page-helpers.js";
 import { onAbandonedTest, realGlobalWorker, swapGlobalWorker } from "./helpers/global-worker.js";
+import { publishHostSpawn } from "../proc/owner/host-spawn.js";
 
 function check(value: unknown, message: string): asserts value {
   if (!value) throw new Error(message);
@@ -282,7 +283,7 @@ export async function brokerNotificationCase(
   try {
     await broker.adoptRuntimeRoot(transport, { memory: [] });
     attachOwner(broker, client);
-    const pid = await client.spawnAsync(client.pid, {
+    const pid = await publishHostSpawn(client, client.pid, {
       executable: "notification",
       argv: [],
       env: {},

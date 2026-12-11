@@ -26,6 +26,7 @@ import { spawnDiagnosticGuest, spawnDiagnosticSource } from "./fixtures/spawn-di
 import { InterruptModuleCache } from "../interrupt/loader.ts";
 import { isolatedProcess } from "./fixtures/isolated-process.ts";
 import { SignalClaim } from "../proc/signals.js";
+import { settledOwner } from "./support/spawn.ts";
 
 const request = { executable: "fixture", argv: [], env: {}, cwd: "/", job: -1, fds: [] };
 const bytes = new TextEncoder().encode(JSON.stringify(request));
@@ -36,17 +37,20 @@ function fixture() {
   const supervisor = new ProcessSupervisor({ registry, launch: () => ({ terminate() {} }) });
   const root = supervisor.createRoot();
   const memory = new WebAssembly.Memory({ initial: 1 });
+  const owner = settledOwner(supervisor);
   const abi = new ProcessABI({
     processIdentity: supervisor.get(root)!.processIdentity,
     memory,
     pid: root,
     service: supervisor,
+    requestSpawn: owner.requestSpawn,
+    wake: new Int32Array(new SharedArrayBuffer(4)),
     descriptors: supervisor.get(root)!.image.descriptors,
     signals: supervisor.get(root)!,
     fs: testFilesystem(),
   });
   new Uint8Array(memory.buffer).set(bytes, 128);
-  return { supervisor, root, memory, abi, guest: spawnDiagnosticGuest(abi, memory) };
+  return { supervisor, owner, root, memory, abi, guest: spawnDiagnosticGuest(abi, memory) };
 }
 function read(
   guest: ReturnType<typeof spawnDiagnosticGuest>,
@@ -67,8 +71,8 @@ test("real guest preserves synchronous errno, original causes, overwrite, clear 
   const original = new Error("worker construction failed", {
     cause: new TypeError("message clone rejected", { cause: "original payload" }),
   });
-  const spawn = f.supervisor.spawn.bind(f.supervisor);
-  f.supervisor.spawn = () => {
+  const reserve = f.owner.reserve;
+  f.owner.reserve = () => {
     throw original;
   };
   try {
@@ -80,13 +84,13 @@ test("real guest preserves synchronous errno, original causes, overwrite, clear 
     expect(read(other.guest, other.memory, 0)).toBe("");
     expect(spawnError(original).cause).toBe(original);
     expect(spawnError(original).message).toBe(original.message);
-    f.supervisor.spawn = () => {
+    f.owner.reserve = () => {
       throw new RangeError("allocation refused");
     };
     expect(f.guest.spawn(128, bytes.length)).toBe(-48);
     expect(read(f.guest, f.memory, 0)).toContain("allocation refused");
     expect(read(f.guest, f.memory, 0)).not.toContain("construction failed");
-    f.supervisor.spawn = spawn;
+    f.owner.reserve = reserve;
     expect(f.guest.spawn(128, bytes.length)).toBeGreaterThan(0);
     expect(read(f.guest, f.memory, 0)).toBe("");
     f.supervisor.dispose();
@@ -101,7 +105,7 @@ test("normal source admission accepts the spawn diagnostic import and executes i
   const compiled = await new InterruptModuleCache().compile(spawnDiagnosticSource);
   const f = fixture();
   const guest = spawnDiagnosticGuest(f.abi, f.memory, compiled);
-  f.supervisor.spawn = () => {
+  f.owner.reserve = () => {
     throw new Error("source admitted original cause");
   };
   try {
@@ -125,7 +129,7 @@ for (const [error, errno] of [
 ] as const)
   test(`spawn diagnostics preserve errno ${errno} for ${String(error)}`, () => {
     const f = fixture();
-    f.supervisor.spawn = () => {
+    f.owner.reserve = () => {
       throw error;
     };
     try {
@@ -153,7 +157,7 @@ test("unknown throws, cycles and throwing accessors cannot mask EIO", () => {
   const f = fixture();
   try {
     for (const thrown of [hostile, revoked.proxy]) {
-      f.supervisor.spawn = () => {
+      f.owner.reserve = () => {
         throw thrown;
       };
       expect(f.guest.spawn(128, bytes.length)).toBe(-29);
@@ -161,7 +165,7 @@ test("unknown throws, cycles and throwing accessors cannot mask EIO", () => {
     }
     expect(describeStartError(hostile)).toContain("[circular cause]");
     const unwind = new ProcessSignalExit(9);
-    f.supervisor.spawn = () => {
+    f.owner.reserve = () => {
       throw unwind;
     };
     expect(() => f.guest.spawn(128, bytes.length)).toThrow(unwind);
@@ -174,7 +178,7 @@ test("diagnostic guest reads are bounded UTF-8, all-or-nothing and non-consuming
   const f = fixture();
   let error = new Error("底🙂".repeat(300));
   for (let i = 0; i < 12; i++) error = new Error("底🙂".repeat(300), { cause: error });
-  f.supervisor.spawn = () => {
+  f.owner.reserve = () => {
     throw error;
   };
   try {
@@ -304,13 +308,15 @@ test("diagnostic state belongs to each caller even when they share one superviso
     memory,
     pid: root,
     service: f.supervisor,
+    requestSpawn: f.owner.requestSpawn,
+    wake: new Int32Array(new SharedArrayBuffer(4)),
     descriptors: f.supervisor.get(root)!.image.descriptors,
     signals: f.supervisor.get(root)!,
     fs: testFilesystem(),
   });
   const second = spawnDiagnosticGuest(abi, memory);
   new Uint8Array(memory.buffer).set(bytes, 128);
-  f.supervisor.spawn = (pid) => {
+  f.owner.reserve = (pid) => {
     throw new Error(`failure for ${pid}`);
   };
   try {

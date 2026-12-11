@@ -1,4 +1,7 @@
 import { InterruptProfile } from "../core/interrupt-profile.js";
+import type { PreparedReceipt } from "../interrupt/prepared.js";
+
+export type { PreparedReceipt };
 import type { HostCommand } from "../proc/command.js";
 import type {
   AdapterExecution,
@@ -25,6 +28,9 @@ export type ProgramDefinition = {
       readonly adapter: string;
       readonly command?: never;
       readonly source: Uint8Array | (() => Uint8Array | Promise<Uint8Array>);
+      /** The receipt `wafflify process --receipt` wrote when the build prepared these bytes. The
+       * loader checks the bytes against it and compiles them without the interrupt rewrite. */
+      readonly prepared?: PreparedReceipt;
       readonly module?: never;
       readonly cooperative?: never;
       readonly script?: never;
@@ -37,6 +43,7 @@ export type ProgramDefinition = {
         | (() => WebAssembly.Module | Promise<WebAssembly.Module>);
       readonly cooperative: true;
       readonly source?: never;
+      readonly prepared?: never;
       readonly script?: never;
     }
   | {
@@ -44,6 +51,7 @@ export type ProgramDefinition = {
       readonly command?: never;
       readonly script: { readonly interpreter: string; readonly prepare: () => Promise<void> };
       readonly source?: never;
+      readonly prepared?: never;
       readonly module?: never;
       readonly cooperative?: never;
     }
@@ -51,6 +59,7 @@ export type ProgramDefinition = {
       readonly command: RegisteredCommand;
       readonly adapter?: never;
       readonly source?: never;
+      readonly prepared?: never;
       readonly module?: never;
       readonly cooperative?: never;
       readonly script?: never;
@@ -67,13 +76,19 @@ export function createProgramDefinitions({
   readonly adapters: ReadonlyMap<string, AdapterExecution>;
   readonly hasPath: (path: string) => boolean;
 }): (name: string, program: ProgramDefinition) => RegisteredExecutable | ScriptExecutable {
-  // One loader per source function, so a program registered at several paths compiles once.
-  const sourceModules = new WeakMap<object, Executable["module"]>();
+  // One loader per source function and receipt, so a program registered at several paths compiles
+  // once, and bytes registered with a receipt never stand in for the same source without one.
+  const sourceModules = new WeakMap<
+    object,
+    Map<PreparedReceipt | undefined, Executable["module"]>
+  >();
   const sourceModule = (
     source: Uint8Array | (() => Uint8Array | Promise<Uint8Array>),
+    prepared: PreparedReceipt | undefined,
     onLoad: ProgramDefinition["onLoad"],
   ) => {
-    const shared = typeof source === "function" ? sourceModules.get(source) : undefined;
+    const loaders = typeof source === "function" ? sourceModules.get(source) : undefined;
+    const shared = loaders?.get(prepared);
     if (shared) return shared;
     let sourceOrModule:
       | Uint8Array<ArrayBuffer>
@@ -107,10 +122,10 @@ export function createProgramDefinitions({
         const compiled = await compileInterruptibleOwned(
           bytes,
           (snapshot) => {
-            threaded = inspectThreadSource(snapshot);
+            threaded = inspectThreadSource(snapshot, { prepared: prepared !== undefined });
             return threaded ? InterruptProfile.Supervised : InterruptProfile.Ordinary;
           },
-          { alreadyOwned: typeof ownedSource !== "function" },
+          { alreadyOwned: typeof ownedSource !== "function", prepared },
         );
         if (threaded) declareThreadModule(compiled, threaded);
         assertLive();
@@ -122,7 +137,10 @@ export function createProgramDefinitions({
         throw error;
       }
     };
-    if (typeof source === "function") sourceModules.set(source, module);
+    if (typeof source !== "function") return module;
+    const sharing = loaders ?? new Map<PreparedReceipt | undefined, Executable["module"]>();
+    sharing.set(prepared, module);
+    sourceModules.set(source, sharing);
     return module;
   };
   const buildProgramDefinition = (
@@ -150,8 +168,7 @@ export function createProgramDefinitions({
     const execution = program.adapter ? adapters.get(program.adapter) : undefined;
     const source = program.source;
     const module = program.module;
-    if (source !== undefined && module !== undefined)
-      throw new TypeError("A program must choose either source bytes or a cooperative module");
+    checkLoadInputs(program);
     if (program.command) {
       const command = checkedCommand(program);
       return Object.freeze({
@@ -183,15 +200,12 @@ export function createProgramDefinitions({
       });
     }
     if (source !== undefined) {
-      if (program.cooperative !== undefined)
-        throw new TypeError("Source bytes use interrupt admission, not cooperative module trust");
-      if (!(source instanceof Uint8Array) && typeof source !== "function")
-        throw new TypeError("Program source must provide Wasm bytes");
+      checkSource(program, source);
       return Object.freeze({
         adapter: program.adapter,
         execution,
         interruptible: true,
-        module: sourceModule(source, program.onLoad),
+        module: sourceModule(source, program.prepared, program.onLoad),
       });
     }
     // Untyped runtime input: only the literal `true` grants cooperative trust.
@@ -300,6 +314,26 @@ function sharedPreparation(
     });
     return attempt;
   };
+}
+
+/** A program loads from source bytes or from a cooperative module, and only source bytes can come
+ * with a prepared receipt. */
+function checkLoadInputs(program: ProgramDefinition): void {
+  if (program.source !== undefined && program.module !== undefined)
+    throw new TypeError("A program must choose either source bytes or a cooperative module");
+  if (program.prepared !== undefined && program.source === undefined)
+    throw new TypeError("Only a program given as source bytes can be prepared");
+}
+
+/** Source bytes, or their loader, take interrupt admission, with an optional receipt object. */
+function checkSource(program: ProgramDefinition, source: unknown): void {
+  if (program.cooperative !== undefined)
+    throw new TypeError("Source bytes use interrupt admission, not cooperative module trust");
+  if (!(source instanceof Uint8Array) && typeof source !== "function")
+    throw new TypeError("Program source must provide Wasm bytes");
+  const { prepared } = program;
+  if (prepared !== undefined && (prepared === null || typeof prepared !== "object"))
+    throw new TypeError("A prepared program's receipt must be an object");
 }
 
 function checkedCommand(program: ProgramDefinition): RegisteredCommand {

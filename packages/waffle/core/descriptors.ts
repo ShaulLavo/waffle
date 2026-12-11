@@ -60,6 +60,11 @@ export interface Readiness {
   readable: boolean;
   writable: boolean;
   hangup: boolean;
+  /**
+   * Bytes a read would return now. A pipe stream must set it while readable: libc's `poll`
+   * reports a hung-up pipe with `nbytes` 0 as drained (`POLLHUP` without `POLLIN`).
+   * See docs/host-abi.md#pipe-read-readiness.
+   */
   nbytes?: number;
   error?: number;
 }

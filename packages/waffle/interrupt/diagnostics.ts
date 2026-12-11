@@ -1,13 +1,14 @@
 import type { InterruptRewriteProfile } from "./rewriter-internal.js";
+import type { FunctionRun } from "./functions.js";
 
 /** Admission facts recorded only when opt-in symbol diagnostics are enabled. */
 export interface AdmittedModuleDiagnostics {
+  /** The bytes before processing: what a symbol sidecar was made from. */
   readonly sourceSha256: string;
   readonly admittedSha256: string;
   readonly profile: InterruptRewriteProfile;
-  readonly originalImports: number;
-  readonly originalDefinitions: number;
-  readonly addedImports: number;
+  /** Where each admitted function came from, as source function indices. */
+  readonly functions: readonly FunctionRun[];
   readonly nonce: string;
 }
 

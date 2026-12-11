@@ -10,6 +10,29 @@ import { allocateOwnerRequestArea, OWNER_DOORBELL_BYTES } from "../proc/owner/la
 import type { WorkerProcessOwner } from "../proc/worker-client.js";
 
 const request = { executable: "fixture", argv: [], env: {}, cwd: "/", job: 0, fds: [] };
+
+/** A main-thread ABI over `service`, with the wake an owner spawn waits on. */
+function spawningAbi(
+  memory: WebAssembly.Memory,
+  descriptors: DescriptorTable,
+  service: ProcessService,
+): ProcessABI {
+  return new ProcessABI({
+    processIdentity: { pid: 1, parentPid: 0 },
+    memory,
+    descriptors,
+    fs: testFilesystem(),
+    pid: 1,
+    service,
+    wake: new Int32Array(new SharedArrayBuffer(4)),
+    signals: {
+      interrupt: new Int32Array(new SharedArrayBuffer(4)),
+      signalState: createSignalState(),
+      requestedSignal: new Int32Array(new SharedArrayBuffer(4)),
+      outcome: outcomeWord(),
+    },
+  });
+}
 for (const [name, error, errno] of [
   ["filesystem identity capacity", new FilesystemError(33), 6],
   ["filesystem capability capacity", new FilesystemError(51), 6],
@@ -24,24 +47,11 @@ for (const [name, error, errno] of [
     const memory = new WebAssembly.Memory({ initial: 1 });
     const descriptors = new DescriptorTable();
     const service = {
-      spawn() {
+      requestSpawn() {
         throw error;
       },
     } as unknown as ProcessService;
-    const abi = new ProcessABI({
-      processIdentity: { pid: 1, parentPid: 0 },
-      memory,
-      descriptors,
-      fs: testFilesystem(),
-      pid: 1,
-      service,
-      signals: {
-        interrupt: new Int32Array(new SharedArrayBuffer(4)),
-        signalState: createSignalState(),
-        requestedSignal: new Int32Array(new SharedArrayBuffer(4)),
-        outcome: outcomeWord(),
-      },
-    });
+    const abi = spawningAbi(memory, descriptors, service);
     const bytes = new TextEncoder().encode(JSON.stringify(request));
     new Uint8Array(memory.buffer).set(bytes, 64);
     try {
@@ -50,6 +60,27 @@ for (const [name, error, errno] of [
       descriptors.dispose();
     }
   });
+
+test("a service without a process owner refuses spawn with ENOSYS before reading the request", () => {
+  const memory = new WebAssembly.Memory({ initial: 1 });
+  const descriptors = new DescriptorTable();
+  // Only the liveness probe `spawn_error` makes; no `requestSpawn`.
+  const abi = spawningAbi(memory, descriptors, { cwd: () => "/" } as unknown as ProcessService);
+  const bytes = new TextEncoder().encode(JSON.stringify(request));
+  new Uint8Array(memory.buffer).set(bytes, 64);
+  try {
+    expect(abi.imports.spawn!(64, bytes.length)).toBe(-52);
+    const length = abi.imports.spawn_error!(0, 0, 0);
+    expect(abi.imports.spawn_error!(0, 1024, length)).toBe(length);
+    expect(new TextDecoder().decode(new Uint8Array(memory.buffer, 1024, length))).toContain(
+      "spawn requires a process owner",
+    );
+    // A missing facility is reported before the request is validated.
+    expect(abi.imports.spawn!(memory.buffer.byteLength - 4, 64)).toBe(-52);
+  } finally {
+    descriptors.dispose();
+  }
+});
 
 test("other ABI calls preserve filesystem errno rather than remapping spawn capacity", () => {
   const descriptors = new DescriptorTable();
@@ -136,6 +167,49 @@ for (const [name, error, errno] of [
       descriptors.dispose();
     }
   });
+
+test("exec reports a revoked proxy thrown by the service as EIO instead of trapping", () => {
+  const revoked = Proxy.revocable({}, {});
+  revoked.revoke();
+  const memory = new WebAssembly.Memory({ initial: 1 });
+  const descriptors = new DescriptorTable();
+  const service = {
+    cwd: () => "/",
+    registerRevocation: () => () => {},
+    exec() {
+      throw revoked.proxy;
+    },
+  } as unknown as ProcessService;
+  const abi = new ProcessABI({
+    processIdentity: { pid: 1, parentPid: 0 },
+    memory,
+    descriptors,
+    fs: testFilesystem(),
+    pid: 1,
+    service,
+    wake: new Int32Array(new SharedArrayBuffer(4)),
+    signals: {
+      interrupt: new Int32Array(new SharedArrayBuffer(4)),
+      signalState: createSignalState(),
+      requestedSignal: new Int32Array(new SharedArrayBuffer(4)),
+      outcome: outcomeWord(),
+    },
+  });
+  const exec = { executable: "fixture", argv: [], env: {}, cwd: "/", fds: [] };
+  const bytes = new TextEncoder().encode(JSON.stringify(exec));
+  new Uint8Array(memory.buffer).set(bytes, 64);
+  try {
+    expect(abi.imports.exec!(64, bytes.length)).toBe(-29);
+    const length = abi.imports.spawn_error!(0, 0, 0);
+    expect(length).toBeGreaterThan(0);
+    expect(abi.imports.spawn_error!(0, 1024, length)).toBe(length);
+    expect(new TextDecoder().decode(new Uint8Array(memory.buffer, 1024, length))).toContain(
+      "[object]",
+    );
+  } finally {
+    descriptors.dispose();
+  }
+});
 
 test("exhausted monotonic process identities are capacity rather than allocation", async () => {
   const { ProcessIdentityAllocator } = await import("../proc/identity.js");

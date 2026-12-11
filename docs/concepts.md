@@ -37,7 +37,7 @@ This rule guarantees one filesystem tree, one PID table, one signal space, and o
 
 **Loopback network and previews.** `await runtime.network()` lazily loads a compact Rust `wasm32-unknown-unknown` TCP/IP module. Processes bind and connect on `127.0.0.1` inside the tab, and `@waffle-os/runtime/preview` routes browser HTTP requests straight to guest dev servers. Outbound internet access happens only when the host explicitly injects a connector such as `@waffle-os/relay`. See [Networking](network.md).
 
-**Cooperative interruption.** WebAssembly has no host preemption for tight loops. When a program loads from Wasm source bytes, Waffle's binary rewriter inserts signal checkpoints (including across Wasm SIMD instructions) so `SIGINT` and `SIGKILL` stop CPU-bound code cleanly. Precompiled modules skip rewriting and must declare `cooperative: true`.
+**Cooperative interruption.** WebAssembly has no host preemption for tight loops. When a program loads from Wasm source bytes, Waffle's binary rewriter inserts signal checkpoints (including across Wasm SIMD instructions) so `SIGINT` and `SIGKILL` stop CPU-bound code cleanly. Bytes the page registers as prepared were instrumented at build time, so the rewriter doesn't run on them; their receipt pins the bytes, and that they carry the checkpoints is the page's claim. Precompiled modules skip rewriting and must declare `cooperative: true`.
 
 **Display and GPU bridge.** `await runtime.display()` lazily opens display surface ownership and a WebGPU command stream bridge for graphical guests.
 

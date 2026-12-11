@@ -20,7 +20,6 @@ const unused = (): never => {
 };
 const service: ProcessService = {
   cwd: unused,
-  spawn: unused,
   startStatus: unused,
   waitJob: unused,
   jobEmpty: unused,
