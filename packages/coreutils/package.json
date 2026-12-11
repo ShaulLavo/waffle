@@ -31,6 +31,9 @@
     ".": "./src/index.ts",
     "./symbols/echo": "./dist/echo-symbols.ts"
   },
+  "imports": {
+    "#prepared/*": "./dist/*-prepared.ts"
+  },
   "scripts": {
     "build": "node scripts/build-coreutils.ts",
     "build:remaining": "node scripts/build-remaining.ts",
@@ -70,5 +73,5 @@
   "peerDependencies": {
     "@waffle-os/runtime": "*"
   },
-  "waffleHostInterface": 7
+  "waffleHostInterface": 8
 }

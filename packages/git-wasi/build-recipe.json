@@ -17,6 +17,7 @@
   "generatedOutputs": [
     "git.wasm",
     "git-program.json",
+    "git-prepared.ts",
     "git.wasm.gz",
     "git.wasm.br",
     "git.sizes.json",
@@ -39,6 +40,6 @@
   },
   "patches": [],
   "nativeOracle": "The native executable is compiled from the same pinned Git 2.56.0 and zlib 1.4 source trees with matching local build knobs.",
-  "finalization": "Shared stageProgram runs pinned Binaryen optimization, validates the named guest with commandCwd=shared and forkProfile=required, strips names, and stages derivation and compression receipts.",
+  "finalization": "Shared stageProgram runs pinned Binaryen optimization, validates the named guest with commandCwd=shared and forkProfile=required, strips names, prepares the program with the native wafflify CLI, and stages derivation, prepared-receipt and compression outputs.",
   "optimizationPolicy": "waffle-program-size-v2"
 }

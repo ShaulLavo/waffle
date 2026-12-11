@@ -224,7 +224,7 @@ for (const width of [4, 8] as const) {
     try {
       f.start()
       await f.next("ready")
-      expect(await notifyWaiter(() => member.imports.futex_wake!(64, 1))).toBe(1)
+      expect(await notifyWaiter(() => member.imports.futex_wake(64, 1))).toBe(1)
       expect((await f.next("result")).result).toBe("ok")
     } finally {
       member.dispose()
@@ -345,21 +345,21 @@ async function nativeWakeBudgets(
   const raw32 = Atomics.waitAsync(words, 16, 0)
   const raw64 = Atomics.waitAsync(new BigInt64Array(buffer), 8, 0n)
   expect([raw32.async, raw64.async]).toEqual([true, true])
-  expect(member.imports.futex_watch!(64, 0, 0)).toBe(0)
-  expect(member.imports.futex_watch!(64, 0, 4)).toBe(0)
-  expect(member.imports.futex_wake!(64, 0)).toBe(0)
+  expect(member.imports.futex_watch(64, 0, 0)).toBe(0)
+  expect(member.imports.futex_watch(64, 0, 4)).toBe(0)
+  expect(member.imports.futex_wake(64, 0)).toBe(0)
   expect([member.watchReady(1), member.watchReady(2)]).toEqual([false, false])
-  expect(member.imports.futex_wake!(64, 2)).toBe(2)
+  expect(member.imports.futex_wake(64, 2)).toBe(2)
   expect(await Promise.all([raw32.value, raw64.value])).toEqual(["ok", "ok"])
   expect([member.watchReady(1), member.watchReady(2)]).toEqual([false, false])
-  expect(member.imports.futex_wake!(64, 1)).toBe(1)
+  expect(member.imports.futex_wake(64, 1)).toBe(1)
   expect([member.watchReady(1), member.watchReady(2)]).toEqual([true, false])
   const lastRaw = Atomics.waitAsync(words, 16, 0)
   expect(lastRaw.async).toBe(true)
-  expect(member.imports.futex_wake!(64, -1)).toBe(2)
+  expect(member.imports.futex_wake(64, -1)).toBe(2)
   expect(await lastRaw.value).toBe("ok")
   expect(member.watchReady(2)).toBe(true)
-  expect(member.imports.futex_wake!(64, -1)).toBe(0)
+  expect(member.imports.futex_wake(64, -1)).toBe(0)
 }
 
 for (const width of [4, 8] as const) {
@@ -378,7 +378,7 @@ for (const width of [4, 8] as const) {
         await f.next("native-entry")
         if (forced) await beforeParkWake(f, member, pause)
         // With no competing raw waiters or watches, this one consumed wake proves provider parking.
-        expect(await notifyWaiter(() => member.imports.futex_wake!(64, 1))).toBe(1)
+        expect(await notifyWaiter(() => member.imports.futex_wake(64, 1))).toBe(1)
         expect((await f.next("result")).result).toBe(0)
         expect(Atomics.load(f.cells, WAIT_EPOCH)).toBe(2)
         await nativeWakeBudgets(member, lease.group.buffer())
@@ -402,14 +402,14 @@ async function beforeParkWake(
   const cells = trackWait(f.request.memory.buffer)
   const raw = Atomics.waitAsync(cells, 16, 0)
   expect(raw.async).toBe(true)
-  expect(member.imports.futex_watch!(64, 0, 0)).toBe(0)
-  expect(member.imports.futex_watch!(64, 0, 4)).toBe(0)
-  expect(member.imports.futex_wake!(64, 2)).toBe(2)
+  expect(member.imports.futex_watch(64, 0, 0)).toBe(0)
+  expect(member.imports.futex_watch(64, 0, 4)).toBe(0)
+  expect(member.imports.futex_wake(64, 2)).toBe(2)
   expect(await raw.value).toBe("ok")
   // The provider is positively gated outside the queue: the second wake belongs to watch 1.
   expect([member.watchReady(1), member.watchReady(2)]).toEqual([true, false])
-  expect(member.imports.futex_unwatch!(1)).toBe(0)
-  expect(member.imports.futex_unwatch!(2)).toBe(0)
+  expect(member.imports.futex_unwatch(1)).toBe(0)
+  expect(member.imports.futex_unwatch(2)).toBe(0)
   pause.release()
 }
 
@@ -445,7 +445,7 @@ for (const width of [4, 8] as const) {
         expect(observed.calls).toEqual([])
         expect(Atomics.load(g.cells, WAIT_CLOSED)).toBe(0)
         // The entry receipt selected a stop phase, not parking. This positive count consumes B's wake.
-        expect(await notifyWaiter(() => waker.imports.futex_wake!(64, 1))).toBe(1)
+        expect(await notifyWaiter(() => waker.imports.futex_wake(64, 1))).toBe(1)
         expect((await g.next("result")).result).toBe(0)
       } finally {
         observed.restore()
@@ -484,7 +484,7 @@ for (const width of [4, 8] as const) {
     const waker = createGroupMember(launch(c, { width }).request, { checkActive() {} })
     try {
       // A positive count proves the stale thread was parked on the cell.
-      expect(await notifyWaiter(() => waker.imports.futex_wake!(stale.addr, 1))).toBe(1)
+      expect(await notifyWaiter(() => waker.imports.futex_wake(stale.addr, 1))).toBe(1)
       await stoppedOutcome(stale)
       expect(Atomics.load(stale.cells, WAIT_EPOCH)).toBe(2)
     } finally {

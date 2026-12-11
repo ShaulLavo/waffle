@@ -229,10 +229,7 @@ export class LaneKernel {
   /** Stage a full successor context with ordered `posix_spawn` file actions and implicit preopens (I6). */
   stageContext(options: LaneStageContextOptions): Promise<StageContextResult> {
     return this.turn(async () => {
-      const arg0 =
-        options.parentContextKey !== undefined
-          ? options.parentContextKey
-          : BigInt(options.parentContext ?? 0)
+      const arg0 = options.parentContextKey ?? BigInt(options.parentContext ?? 0)
       const flags = stageContextFlags(options)
       const payload = stageContextFrame(() => this.payloadScratch(), options)
       const reply = await this.call(AuthorityOpcode.STAGE_CONTEXT, {

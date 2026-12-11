@@ -3,6 +3,8 @@ import { readFileSync, realpathSync } from "node:fs"
 import { resolve } from "node:path"
 import { pathToFileURL } from "node:url"
 import { programLocaleImplementation } from "../../../tools/program-locales/prepare.ts"
+import { preparingStepFiles } from "../../../tools/program-staged-cache-key.ts"
+import { wafflifyCacheIdentity } from "../../../tools/program-wafflify.ts"
 import {
   effectiveBuildEnv,
   extractProgramsProducerRecipe,
@@ -51,7 +53,7 @@ export interface CoreutilsStagedKeyOptions {
 }
 
 const producerStepPattern =
-  /coreutils|checksum|staged-cache|rust-build-cache|program-optimizer|wasi-sdk|wasi-libc|rust-toolchain|setup-tools|GITHUB_ENV|GITHUB_PATH/i
+  /coreutils|checksum|staged-cache|rust-build-cache|program-optimizer|wafflify-cli|wasi-sdk|wasi-libc|rust-toolchain|setup-tools|GITHUB_ENV|GITHUB_PATH/i
 
 const requiredProducerAnchors = [
   "setup-tools",
@@ -66,7 +68,7 @@ const requiredProducerAnchors = [
   "staged-cache.ts populate",
 ] as const
 
-export const coreutilsStagedTrackedInputPaths = [
+export const coreutilsStagedTrackedInputPaths: readonly string[] = [
   ".cargo",
   "bun.lock",
   "Cargo.toml",
@@ -76,6 +78,7 @@ export const coreutilsStagedTrackedInputPaths = [
   ".github/actions/setup-tools",
   ".github/actions/rust-build-cache",
   ".github/actions/wasi-libc-cache",
+  ".github/actions/wafflify-cli",
   "packages/waffle/scripts/build-wasi-libc.sh",
   "packages/waffle/scripts/wasi-libc.json",
   "tools/tar-gz.ts",
@@ -106,7 +109,9 @@ export const coreutilsStagedTrackedInputPaths = [
   "packages/coreutils/clear",
   "packages/coreutils/provenance",
   "packages/coreutils/scripts",
-] as const
+]
+  .concat(preparingStepFiles(workspaceRoot))
+  .filter((path, index, all) => all.indexOf(path) === index)
 
 /** Extracts the workflow-level and `programs` job producer configuration that affects Coreutils outputs. */
 export function extractCoreutilsProducerRecipe(workflowText: string) {
@@ -160,6 +165,7 @@ export function coreutilsStagedCacheKey(options: CoreutilsStagedKeyOptions = {})
     },
     workflowProducer: extractCoreutilsProducerRecipe(workflowText),
     toolchains: options.toolchains ?? measureLiveToolchains(root, env),
+    wafflify: wafflifyCacheIdentity(),
     effectiveEnv: effectiveBuildEnv(env),
     files:
       options.fileHashes ?? hashTrackedInputs(root, coreutilsStagedTrackedInputPaths, "Coreutils"),

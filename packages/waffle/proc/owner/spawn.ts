@@ -474,7 +474,11 @@ function stageActionFds(action: StageFileAction): readonly number[] {
     case StageActionKind.OPEN:
     case StageActionKind.CHDIR:
       return action.rootFd === undefined ? [] : [action.rootFd]
-    default:
+    case StageActionKind.CLOSEFROM:
+    case StageActionKind.GUEST_CLOSE:
+    case StageActionKind.GUEST_DUP2:
+    case StageActionKind.GUEST_CLOSE_FROM:
+      // A range close names no single fd, and guest actions name guest-table fds.
       return []
   }
 }
@@ -936,9 +940,7 @@ function retainTtyResource(
     ) {
       throw fail(ProcessErrno.INVAL, "host terminal slave does not match hostTerminalMaster")
     }
-    if (!into.hostTerminalCtty) {
-      into.hostTerminalCtty = image.root.ttys.reserveHostSessionAttach(resource.endpointId)
-    }
+    into.hostTerminalCtty ??= image.root.ttys.reserveHostSessionAttach(resource.endpointId)
     const transfer = image.root.ttys.retainHostSlaveTransfer(resource.endpointId)
     into.ttyTransfers.push(transfer.transferId)
     into.resources.push({ kind: ResourceKind.TTY, ...transfer })

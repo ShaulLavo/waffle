@@ -242,7 +242,7 @@ function runTx<T>(
       else resolve(result)
     }
     const abortWith = (err: Error): void => {
-      if (!customError) customError = err
+      customError ??= err
       try {
         tx.abort()
       } catch {}

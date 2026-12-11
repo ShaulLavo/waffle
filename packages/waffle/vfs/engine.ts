@@ -213,7 +213,7 @@ export class VfsEngine {
       const rawPath = encodeBytePath(options.at)
       const parsed = prepared ?? parseMountPath(rawPath)
       const flags: MountFlags = {
-        readOnly: Boolean(options.readOnly || options.driver.readOnlyDriver),
+        readOnly: Boolean(options.readOnly) || Boolean(options.driver.readOnlyDriver),
         noexec: Boolean(options.noexec),
         nodev: Boolean(options.nodev),
       }

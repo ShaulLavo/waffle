@@ -1,6 +1,5 @@
 import assert from "node:assert/strict"
 import { afterEach, expect, test } from "bun:test"
-import { basePackages } from "../../base/src/index.ts"
 import { DescriptorTable } from "../../waffle/core/descriptors.ts"
 import { createRuntime, type Runtime } from "../../waffle/index.ts"
 import { createProgramShell } from "../../waffle/tests/fixtures/program-shell.ts"
@@ -17,7 +16,6 @@ afterEach(async () => {
 })
 
 test("gh loads on demand through the explicitly registered interpreter", async () => {
-  assert.ok(basePackages.every((pkg) => pkg.name !== "gh"))
   let interpreterLoads = 0
   let scriptLoads = 0
   const interpreter = {

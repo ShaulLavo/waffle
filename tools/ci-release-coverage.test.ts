@@ -137,6 +137,12 @@ test("program qualification fetches the full locked Cargo graph and prepares JS 
   )
   expect(fetchScript).toContain("cargo fetch --locked")
   expect(fetchScript).toContain("cargo fetch --locked --manifest-path packages/sed/Cargo.toml")
+  // Archives of prepared families vendor the wafflify crates' whole lock, dev and target-specific
+  // packages included, which the CLI build alone never downloads.
+  const cratesFetch = "cargo fetch --locked --manifest-path crates/Cargo.toml"
+  expect(fetchScript).toContain(cratesFetch)
+  const releaseCache = build.find((step) => step.name === "Cache program builds")
+  expect(String(record(releaseCache?.with).key)).toContain("'crates/Cargo.lock'")
   expect(preTestPrepareChecksums).toBeGreaterThanOrEqual(0)
   expect(preTestFetchChecksums).toBeGreaterThan(preTestPrepareChecksums)
   expect(preTestPrepareUtilities).toBeGreaterThan(preTestFetchChecksums)
@@ -210,6 +216,11 @@ test("program qualification fetches the full locked Cargo graph and prepares JS 
   expect(String(programSteps[ciReleaseGateFetchIndex]?.run)).toContain(
     "cargo fetch --locked --manifest-path packages/sed/Cargo.toml",
   )
+  expect(String(programSteps[ciReleaseGateFetchIndex]?.run)).toContain(cratesFetch)
+  const sharedRustCache = programSteps.findIndex((step) => step.id === "shared-rust-cache")
+  expect(sharedRustCache).toBeGreaterThanOrEqual(0)
+  expect(ciReleaseGateFetchIndex).toBeGreaterThan(sharedRustCache)
+  expect(String(record(programSteps[sharedRustCache]?.with).key)).toContain("'crates/Cargo.lock'")
   expect(String(programSteps[ciReleaseGateFetchIndex]?.run)).toContain(
     "node packages/ripgrep/scripts/build-rg.ts --prepare-only",
   )

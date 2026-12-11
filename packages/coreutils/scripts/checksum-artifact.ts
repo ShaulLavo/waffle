@@ -16,6 +16,7 @@ import { packageRoot, releaseDirectory, workspaceRoot } from "./build-config.ts"
 import { checksumRevision, checksumSource } from "./prepare-checksum-source.ts"
 import { verifyWasiGuest } from "../../../tools/program-build-tools.ts"
 import { checksumNames, verificationOptions, type ChecksumName } from "./programs.ts"
+import { wafflifyPreparation } from "../../../tools/program-wafflify.ts"
 
 /** Verifies a checksum raw guest's locale proof, implementation digest, and owned-source receipt. */
 export function verifyChecksumLocaleSelection(
@@ -74,7 +75,7 @@ export function readStrippedChecksumProgram({
     "Checksum guest memory must not be imported",
   )
   const derivation: unknown = JSON.parse(derivationBytes.toString("utf8"))
-  validateProgramDerivation(derivation, final)
+  validateProgramDerivation(derivation, final, undefined, undefined, wafflifyPreparation)
   assert.ok(derivation && typeof derivation === "object" && "input" in derivation)
   assert.deepEqual(derivation.input, programBytesIdentity(raw), "Checksum compiler input changed")
   return final

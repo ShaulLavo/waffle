@@ -9,10 +9,43 @@ import {
   programOptimizer,
 } from "./program-optimize.ts"
 import {
+  programFunctionLayout,
   programSymbolsExtractorSha256,
   programSymbolsOperation,
   validateProgramSymbols,
+  type ProgramFunctionLayout,
+  type ProgramIdentity,
 } from "./program-symbols.ts"
+
+export type { ProgramIdentity }
+
+/** The record of a step the build adds after name stripping. */
+export interface ProgramStepOperation {
+  readonly operation: string
+  readonly input: ProgramIdentity
+  readonly output: ProgramIdentity
+}
+
+/**
+ * A build step after name stripping, supplied by the caller: `stageProgram` runs it on the
+ * stripped bytes and records its operation last, and `validateProgramDerivation` requires exactly
+ * that operation and checks it with `validate`. A derivation without the step ends at the strip.
+ */
+export interface ProgramPreparation<Operation extends ProgramStepOperation = ProgramStepOperation> {
+  /** The operation name the step records and the validator requires. */
+  readonly kind: Operation["operation"]
+  prepare(stripped: Uint8Array): { readonly bytes: Uint8Array; readonly operation: Operation }
+  /** Checks a recorded operation against the final bytes, after its input and output identities
+   * are linked to the strip and the final bytes, and returns the stripped program's function
+   * layout, which symbol sidecars name. */
+  validate(operation: Record<string, unknown>, finalBytes: Uint8Array): ProgramFunctionLayout
+  /** A generated text file published beside each program, such as a module that imports the
+   * step's record. */
+  readonly companion?: {
+    readonly suffix: string
+    render(base: string, operation: Operation): string
+  }
+}
 
 export const programBytesIdentity = (bytes: Uint8Array) => ({
   bytes: bytes.byteLength,
@@ -89,7 +122,8 @@ export function validateProgramDerivation(
   finalBytes: Uint8Array,
   producerBytes?: Uint8Array,
   symbolBytes?: Uint8Array,
-) {
+  preparation?: ProgramPreparation,
+): void {
   const receipt = record(input)
   assert.equal(
     receipt.operation,
@@ -115,11 +149,16 @@ export function validateProgramDerivation(
     sources.optimizerSourceSha256,
     "Optimizer source changed",
   )
-  assert.ok(
-    Array.isArray(receipt.operations) && receipt.operations.length === 2,
-    "Expected optimize then strip chain",
+  assert.ok(Array.isArray(receipt.operations), "Expected a derivation operation chain")
+  const operations: unknown[] = receipt.operations
+  assert.equal(
+    operations.length,
+    preparation ? 3 : 2,
+    preparation
+      ? `Expected optimize, strip, then ${preparation.kind} chain`
+      : "Expected optimize then strip chain",
   )
-  const optimized = record(receipt.operations[0])
+  const optimized = record(operations[0])
   assert.equal(optimized.format, 1)
   assert.equal(optimized.stage, "wasm-opt-before-name-strip")
   assert.deepEqual(identity(optimized.input), original, "Optimizer input differs from original")
@@ -135,23 +174,60 @@ export function validateProgramDerivation(
     },
     "Unpinned optimizer policy",
   )
-  const stripped = record(receipt.operations[1])
+  const stripped = record(operations[1])
   assert.equal(stripped.operation, "strip-wasm-name-sections")
   assert.deepEqual(
     identity(optimized.output),
     identity(stripped.input),
     "Optimizer/strip chain differs",
   )
-  assert.deepEqual(identity(stripped.output), final, "Strip/final chain differs")
+  const layout = preparation
+    ? validateStep(preparation, record(operations[2]), identity(stripped.output), finalBytes)
+    : strippedLayout(identity(stripped.output), final, finalBytes)
   validateProducer(receipt, optimized, original, producerBytes)
-  validateSymbols(receipt.symbols, identity(optimized.output), finalBytes, symbolBytes)
+  validateSymbols(
+    receipt.symbols,
+    identity(optimized.output),
+    identity(stripped.output),
+    layout,
+    symbolBytes,
+  )
 }
 
-/** An opted-in receipt binds the sidecar read from the optimizer's named output. */
+/** Without a step, the stripped bytes are the final bytes. */
+function strippedLayout(
+  stripped: ProgramIdentity,
+  final: ProgramIdentity,
+  finalBytes: Uint8Array,
+): ProgramFunctionLayout {
+  assert.deepEqual(stripped, final, "Strip/final chain differs")
+  return programFunctionLayout(finalBytes)
+}
+
+/** The step's input is the strip's output and its output is the final bytes. */
+function validateStep(
+  preparation: ProgramPreparation,
+  step: Record<string, unknown>,
+  stripped: ProgramIdentity,
+  finalBytes: Uint8Array,
+): ProgramFunctionLayout {
+  assert.equal(step.operation, preparation.kind, `Expected a ${preparation.kind} operation`)
+  assert.deepEqual(identity(step.input), stripped, `Strip/${preparation.kind} chain differs`)
+  assert.deepEqual(
+    identity(step.output),
+    programBytesIdentity(finalBytes),
+    `${preparation.kind}/final chain differs`,
+  )
+  return preparation.validate(step, finalBytes)
+}
+
+/** An opted-in receipt binds the sidecar read from the optimizer's named output to the stripped
+ * bytes and their function layout. */
 function validateSymbols(
   input: unknown,
-  named: ReturnType<typeof identity>,
-  finalBytes: Uint8Array,
+  named: ProgramIdentity,
+  stripped: ProgramIdentity,
+  layout: ProgramFunctionLayout,
   symbolBytes?: Uint8Array,
 ) {
   if (input === undefined) {
@@ -177,7 +253,7 @@ function validateSymbols(
     programBytesIdentity(symbolBytes),
     "Program symbols identity",
   )
-  validateProgramSymbols(symbolBytes, finalBytes, named)
+  validateProgramSymbols(symbolBytes, stripped, layout, named)
 }
 
 function validateProducer(

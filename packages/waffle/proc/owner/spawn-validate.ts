@@ -296,6 +296,11 @@ function checkedStageAction(value: unknown): StageFileAction {
       return { kind: StageActionKind.FCHDIR, fd: checkedStageFd(action.fd) }
     case StageActionKind.CLOSEFROM:
       return { kind: StageActionKind.CLOSEFROM, lowFd: checkedStageFd(action.lowFd) }
+    case StageActionKind.GUEST_CLOSE:
+    case StageActionKind.GUEST_DUP2:
+    case StageActionKind.GUEST_CLOSE_FROM:
+      // Guest-table actions are planned by the owner from guest file actions, never requested.
+      throw malformed()
     default:
       throw malformed()
   }
