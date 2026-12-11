@@ -95,6 +95,27 @@ function adoptRoot(
   return transport
 }
 
+/** The process modules of an isolated process graph (`tests/fixtures/isolated-process.ts`). */
+export function isolatedRealm(isolated: { load<T>(name: string): T }): ProcessRealm {
+  const clients = isolated.load<typeof import("../../proc/worker-client.js")>("worker-client")
+  return {
+    ProcessSupervisor:
+      isolated.load<typeof import("../../proc/supervisor.js")>("supervisor").ProcessSupervisor,
+    ProcessTable: isolated.load<typeof import("../../proc/table.js")>("table").ProcessTable,
+    ProcessIdentityAllocator:
+      isolated.load<typeof import("../../proc/identity.js")>("identity").ProcessIdentityAllocator,
+    WorkerProcessBroker:
+      isolated.load<typeof import("../../proc/worker-broker.js")>("worker-broker")
+        .WorkerProcessBroker,
+    WorkerProcessClient: clients.WorkerProcessClient,
+    createWorkerProcessTransport: clients.createWorkerProcessTransport,
+    workerProcessState: clients.workerProcessState,
+    publishHostSpawn:
+      isolated.load<typeof import("../../proc/owner/host-spawn.js")>("owner/host-spawn")
+        .publishHostSpawn,
+  }
+}
+
 /** `options.table` is replaced: the owners and the table share one identity space. */
 export function ownedSupervisor(
   options: Omit<SupervisorOptions, "table">,

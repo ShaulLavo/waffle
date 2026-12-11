@@ -57,7 +57,12 @@ import type { OpenOptions } from "../../vfs/types.js"
 import { PipeDirection } from "../../core/slot-kind.js"
 import { ProcessErrno, ProcessError } from "../types.js"
 import type { WorkerDescriptorBinding } from "../worker-client.js"
-import { UntransferableReason, type CommittedResource, type WirePipe } from "./attachment.js"
+import {
+  isKernelSlotResource,
+  UntransferableReason,
+  type CommittedResource,
+  type WirePipe,
+} from "./attachment.js"
 import type { OwnerWireBinding } from "./request-codec.js"
 import { NodeKinds } from "../../core/node-kinds.js"
 import { OpenAccess } from "../../core/open-access.js"
@@ -123,7 +128,7 @@ export function kernelRightsToWasiMask(
 
 interface ExactVfsSlot {
   readonly kind: typeof ResourceKind.VFS
-  readonly resource?: "file" | "directory" | "socket"
+  readonly resource?: "file" | "directory" | "socket" | typeof ResourceKind.ENDPOINT
   readonly kernelFd: number
   readonly originalIndex?: number
   readonly originalKernelFd?: number
@@ -198,10 +203,10 @@ function seedExactState(
     const binding = bindings[index]!
     const resource = resources[binding.reference]
     const hasPreopen = binding.preopen !== undefined
-    if (resource?.kind === ResourceKind.VFS || resource?.kind === NodeKinds.SOCKET) {
+    if (isKernelSlotResource(resource)) {
       table.set(binding.fd, {
         kind: ResourceKind.VFS,
-        resource: resource.kind === NodeKinds.SOCKET ? "socket" : resource.resource,
+        resource: resource.kind === ResourceKind.VFS ? resource.resource : resource.kind,
         kernelFd: resource.kernelFd,
         originalIndex: binding.reference,
         originalKernelFd: resource.kernelFd,
@@ -383,7 +388,7 @@ function buildInitialGuestFds(
     let rightsBase = binding.rightsBase
     const rightsInheriting = binding.rightsInheriting
     let flags = 0
-    if (resource?.kind === ResourceKind.VFS || resource?.kind === NodeKinds.SOCKET) {
+    if (isKernelSlotResource(resource)) {
       specs.push({
         guestFd: binding.fd,
         flags: StageGuestFdFlag.IS_VFS,
@@ -577,7 +582,8 @@ function applyExactFchdir(fd: number, state: ExactPlanState): ProcessError | und
   if (
     slot.kind !== ResourceKind.VFS ||
     slot.resource === NodeKinds.FILE ||
-    slot.resource === NodeKinds.SOCKET
+    slot.resource === NodeKinds.SOCKET ||
+    slot.resource === ResourceKind.ENDPOINT
   ) {
     return new ProcessError(ENOTDIR, "not a directory")
   }
@@ -957,7 +963,8 @@ export function finalizeExactStage(
     if (
       (live.resource === NodeKinds.FILE ||
         live.resource === NodeKinds.DIRECTORY ||
-        live.resource === NodeKinds.SOCKET) &&
+        live.resource === NodeKinds.SOCKET ||
+        live.resource === ResourceKind.ENDPOINT) &&
       slot.originalIndex !== undefined &&
       slot.kernelFd === slot.originalKernelFd
     ) {

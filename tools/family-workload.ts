@@ -8,9 +8,10 @@ import {
 import type { ProcessExit } from "@waffle-os/runtime/adapter/host"
 import { FilesystemClient } from "@waffle-os/runtime/adapter/worker"
 import { withProgramAcceptance, type FamilyAcceptanceSession } from "./family-acceptance.ts"
+import { FamilyBrowserRoute } from "./family-browser-routes.ts"
 import assert, { ok } from "./test-assert.ts"
 
-const workerUrl = new URL("/preview1-worker.js", location.href)
+const workerUrl = new URL(FamilyBrowserRoute.PREVIEW1_WORKER, location.href)
 const filesystem = {
   storage: "indexeddb",
   name: "binary-workload",
@@ -298,8 +299,9 @@ async function cancelPartial(
     const cancelled = await time(async () => {
       await cat.interrupt()
       const exit = await cat.exit
-      assert.equal(exit.code, 130)
+      // SIGINT ends cat (`code` is the signal) or cat exits with it; either way the status is 130.
       ok(exit.kind === "exited" || exit.kind === "signaled")
+      assert.equal(exit.status, 130)
       await until(() => service.workerMemory().length === 0, "cancelled worker retirement")
       return exit
     })
@@ -319,7 +321,10 @@ async function cancelPartial(
 async function round(digest: Uint8Array, reopened: boolean) {
   const startup: { stage: string; at: number }[] = []
   const runtime = createRuntime({
-    workers: { fs: new URL("/fs-worker.js", location.href) },
+    workers: {
+      fs: new URL(FamilyBrowserRoute.FS_WORKER, location.href),
+      processOwner: new URL(FamilyBrowserRoute.PROCESS_OWNER_WORKER, location.href),
+    },
     filesystem,
     onStartupStage: (stage) => {
       startup.push({ stage, at: performance.now() })
