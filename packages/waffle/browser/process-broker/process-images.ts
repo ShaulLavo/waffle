@@ -1375,8 +1375,8 @@ export class ProcessImages {
     const pid = transport.pid
     const child = this.children.get(pid)
     if (child?.workerImage?.acquired !== true) return false
-    const process = this.options.table.get(pid)
-    if (process?.processKind !== "process" || !this.currentChild(child)) return false
+    const record = this.options.table.get(pid)
+    if (record?.processKind !== "process" || !this.currentChild(child)) return false
     if (child.threads || child.stopped || child.stopping || child.failed) return false
     const directories = this.owners.rootDirectories
     if (
@@ -1385,7 +1385,7 @@ export class ProcessImages {
       directories.hasAllocation(pid)
     )
       return false
-    const image = process.image
+    const image = record.image
     if (image.phase !== ImagePhase.CURRENT || child.generation !== transport.generation)
       return false
     if (image.request?.worker) return false
