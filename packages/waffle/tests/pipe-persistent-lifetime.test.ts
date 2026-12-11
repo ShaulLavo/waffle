@@ -1,7 +1,7 @@
 import { expect, setDefaultTimeout, test } from "bun:test"
 import {
+  type PipeEndpoint,
   PipeController,
-  PipeEndpoint,
   PipeErrno,
   PipePublicationRegistry,
   attachPipeEndpoint,

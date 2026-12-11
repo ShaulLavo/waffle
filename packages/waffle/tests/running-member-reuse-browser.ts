@@ -503,7 +503,7 @@ export async function runningMemberReuse(options: RunningMemberOptions) {
   )
   return {
     pages: options.pages,
-    polling: !!options.polling,
+    polling: Boolean(options.polling),
     runs: results.length,
     reusedBeforeProof: count(results, (result) => result.reusedBeforeProof),
     notQuarantined: count(results, (result) => !result.quarantined),

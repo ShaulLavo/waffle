@@ -1,7 +1,7 @@
 import type { VfsEngine } from "../engine.js"
 import { Errno, VfsErrnoError } from "../errno.js"
 import {
-  CanonicalOfd,
+  type CanonicalOfd,
   FD_RIGHT_LOCK,
   FD_RIGHT_POLL,
   PollEvent,

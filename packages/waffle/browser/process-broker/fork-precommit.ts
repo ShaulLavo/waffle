@@ -10,7 +10,12 @@ import {
   type ResolvedExecutable,
 } from "../../proc/registry.js"
 import { ExecutableFormatError, startFailure, startFailureErrno } from "../../proc/start-failure.js"
-import { CommandPrograms, ProcessErrno, ProcessError, type ProcessExit } from "../../proc/types.js"
+import {
+  type CommandPrograms,
+  ProcessErrno,
+  ProcessError,
+  type ProcessExit,
+} from "../../proc/types.js"
 import {
   wakeWorkerProcess,
   workerProcessDirectoryId,
@@ -21,7 +26,7 @@ import {
 import { isVfsIdentityRevoked as isRevoked } from "../../vfs/runtime-bridge.js"
 import type { ExecutableCwdContext } from "../../vfs/types.js"
 import { filesystemIdentity } from "./descriptor-transport.js"
-import { ProcOperation } from "../../proc/owner/proc-operation.js"
+import type { ProcOperation } from "../../proc/owner/proc-operation.js"
 
 export type ForkExecResolveMessage = Extract<
   WorkerProcessMessage,

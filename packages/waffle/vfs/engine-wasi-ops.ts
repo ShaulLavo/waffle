@@ -331,7 +331,7 @@ export async function fchmodOpenFile(
       inode: file.inode,
       mode: normalized,
     })
-    host.emitMutation({
+    await host.emitMutation({
       mountId: mount.id,
       driver: mount.driver,
       mutation: applied.mutationSeq,
@@ -362,7 +362,7 @@ export async function fsetTimesOpenFile(
       ...(times.atimeNs !== undefined ? { atimeNs: times.atimeNs } : {}),
       ...(times.mtimeNs !== undefined ? { mtimeNs: times.mtimeNs } : {}),
     })
-    host.emitMutation({
+    await host.emitMutation({
       mountId: mount.id,
       driver: mount.driver,
       mutation: applied.mutationSeq,
@@ -392,7 +392,7 @@ async function mutateDirAt(
     assertWritableMount(target.mount.flags)
     assertOwnerOrRoot(caller, target.inode)
     const applied = await apply(target)
-    host.emitMutation({
+    await host.emitMutation({
       mountId: target.mount.id,
       driver: target.mount.driver,
       mutation: applied.mutationSeq,

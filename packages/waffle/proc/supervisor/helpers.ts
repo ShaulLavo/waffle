@@ -25,8 +25,8 @@ import {
 } from "../signals.js"
 import { createProcessImage, type ProcessRecord, type ProcessTable } from "../table.js"
 import {
+  type CommandPrograms,
   FIRST_IMAGE_GENERATION,
-  CommandPrograms,
   ProcessExitKind,
   ProcessErrno,
   ProcessError,

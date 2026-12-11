@@ -97,7 +97,7 @@ import {
   isVfsIdentityRevoked as isRevoked,
   revokeVfsIdentity as revokeFilesystem,
 } from "../vfs/runtime-bridge.js"
-import { Wasi, WasiExit, type Stream } from "../core/index.js"
+import { type Wasi, WasiExit, type Stream } from "../core/index.js"
 import type { TerminalOutputWriter } from "./terminal-output.js"
 import {
   closeDiscardedStdio,
@@ -563,7 +563,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
   }
   const outcomeSettled = (): boolean => {
     try {
-      return !!(outcome ? readOutcome(outcome) : localOutcome)
+      return (outcome ? readOutcome(outcome) : localOutcome) !== null
     } catch {
       return true
     }
@@ -764,9 +764,9 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
     if (!executor.complete) attempt(() => runtimeProcess?.completeSelectedOutcome(completed))
     postToHost(
       workerCompletionMessage(result, completed, {
-        legacy: !!executor.complete,
-        settled: !!settled,
-        runtime: !!req.runtimeProcess,
+        legacy: executor.complete !== undefined,
+        settled: settled !== null,
+        runtime: req.runtimeProcess !== undefined,
         startupFailure,
         replacementFailure,
         startupDiagnostic,

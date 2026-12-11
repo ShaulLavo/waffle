@@ -10,11 +10,11 @@ import {
 } from "../../proc/intrinsics.js"
 import { RingResultKind, type RecordRing, type RingWriter, type RingReadResult } from "./ring.js"
 import {
+  type ServiceCredit,
   GPU_LIMITS,
   GPU_TERMINAL,
   GpuProtocolError,
   GpuResourceError,
-  ServiceCredit,
 } from "./protocol.js"
 import {
   GPU_CHUNK_FINAL,
