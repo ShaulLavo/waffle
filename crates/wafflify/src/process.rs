@@ -10,7 +10,7 @@ use crate::abi;
 use crate::functions::FunctionMap;
 use crate::interrupt::{self, Instrumented, InterruptError, InterruptOptions, InterruptStats};
 use crate::transform::{
-    self, Fit, TransformError, TransformOptions, TransformStats, Transformed, over_cutoff,
+    self, Fit, Growth, TransformError, TransformOptions, TransformStats, Transformed, over_cutoff,
 };
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
@@ -155,12 +155,12 @@ struct Sized {
 
 /// Transforms and instruments until every body the transform sized meets its limit in the
 /// instrumented module, or no function's room can grow. Each function's limits are lowered by
-/// its room ([`transform::Fit`]): first what instrumentation adds to its input body. A function
-/// with a body that met its limit before instrumentation and misses it after then gets the room
-/// that body measurably needs ([`room_for`]), which lowers the limit below that body. The
-/// estimate is usually exact; it misses when the transform's own globals, imports and calls
-/// change the width of an index instrumentation writes, or when a piece of a body holds more of
-/// its loops than its share. A body that lands exactly on its limit meets it.
+/// its room ([`transform::Fit`]): first what instrumentation adds to its input body, as growth
+/// spread over it. A function with a body that met its limit before instrumentation and misses
+/// it after then gets the room that body measurably needs ([`room_for`]), which lowers the limit
+/// below that body. The estimate misses when the transform's own globals, imports and calls
+/// change the width of an index instrumentation writes, or when a piece holds more than its
+/// share of the function's loops. A body that lands exactly on its limit meets it.
 fn sized(bytes: &[u8], options: &ProcessOptions) -> Result<Sized, ProcessError> {
     let inputs = body_sizes(bytes);
     let mut room = growth(bytes, &inputs, &options.interrupt)?;
@@ -190,8 +190,8 @@ struct Misses {
     /// instrumentation.
     functions: u32,
     /// Per input function with a body that met its limit before instrumentation and misses it
-    /// after, the room that lowers its limit below that body.
-    room: BTreeMap<u32, u32>,
+    /// after, the room that lowers its limits below every such body.
+    room: BTreeMap<u32, Growth>,
 }
 
 impl Misses {
@@ -200,7 +200,7 @@ impl Misses {
         let before = body_sizes(&transformed.bytes);
         let after = body_sizes(instrumented);
         let mut functions = BTreeSet::new();
-        let mut room = BTreeMap::<u32, u32>::new();
+        let mut room = BTreeMap::<u32, Growth>::new();
         for target in &transformed.targets {
             let (body, limit) = (target.body as usize, target.bytes as usize);
             if after[body] <= limit {
@@ -213,7 +213,8 @@ impl Misses {
             let input = inputs[target.position as usize];
             let needed = room_for(target.fit, (before[body], after[body]), input);
             let most = room.entry(target.position).or_default();
-            *most = (*most).max(needed);
+            most.spread = most.spread.max(needed.spread);
+            most.fixed = most.fixed.max(needed.fixed);
         }
         Misses {
             functions: functions.len() as u32,
@@ -223,52 +224,70 @@ impl Misses {
 
     /// Raises each function's room to what its misses need, and says whether any rose. A pass
     /// that raises none would transform the module the same way again.
-    fn widen(&self, room: &mut [u32]) -> bool {
+    fn widen(&self, room: &mut [Growth]) -> bool {
         let mut rose = false;
-        for (&position, &needed) in &self.room {
+        for (&position, needed) in &self.room {
             let current = &mut room[position as usize];
-            if needed > *current {
-                *current = needed;
-                rose = true;
-            }
+            let raised = Growth {
+                spread: current.spread.max(needed.spread),
+                fixed: current.fixed.max(needed.fixed),
+            };
+            rose |= raised != *current;
+            *current = raised;
         }
         rose
     }
 }
 
 /// The room that lowers a function's limit below one of its bodies that instrumentation grew from
-/// `before` to `after` bytes, past the limit. For [`Fit::Whole`] that is the growth itself. For
-/// [`Fit::Share`] it is the growth the function's `input`-byte body would see at that body's
-/// density: the scaled limit `limit * input / (input + room)` is then at most
-/// `limit * before / after`, under `before`.
-fn room_for(fit: Fit, (before, after): (usize, usize), input: usize) -> u32 {
-    let growth = after - before;
+/// `before` to `after` bytes, past the limit.
+///
+/// For [`Fit::Whole`] that is the growth, spread. For [`Fit::Share`] the growth may be spread
+/// like the code or held in one place, and the body alone can't tell which, so the room covers
+/// both: as spread, the growth the function's `input`-byte body would see at that body's
+/// density, which scales the limit to at most `limit * before / after`; as fixed, the body's
+/// growth itself, which caps the limit at `limit - (after - before)`. Both are under `before`.
+/// On a body whose growth is spread, the cap is within `growth * (after - limit) / after`
+/// bytes of the scaled limit; on one whose growth is a cluster of loops, every smaller piece
+/// still holds the cluster, so only the cap fits it in the next pass.
+fn room_for(fit: Fit, (before, after): (usize, usize), input: usize) -> Growth {
+    let growth = (after - before) as u64;
+    let clamp = |bytes: u64| u32::try_from(bytes).unwrap_or(u32::MAX);
     match fit {
-        Fit::Whole => growth as u32,
-        Fit::Share => (input * growth).div_ceil(before) as u32,
+        Fit::Whole => Growth {
+            spread: clamp(growth),
+            fixed: 0,
+        },
+        Fit::Share => Growth {
+            spread: clamp((input as u64 * growth).div_ceil(before as u64)),
+            fixed: clamp(growth),
+        },
     }
 }
 
-/// The first estimate of each function's room, in input order: what instrumentation adds to
-/// its input body. Each body the transform emits for a function walks the input body once and
-/// adds no loop and no wait, so instrumentation adds about this much to any of them.
+/// The first estimate of each function's room, in input order: what instrumentation adds to its
+/// input body, as growth spread over it. Each body the transform emits for a function walks the
+/// input body once and adds no loop and no wait, so instrumentation adds about this much to any
+/// of them, in proportion to its share.
 fn growth(
     bytes: &[u8],
     inputs: &[usize],
     options: &InterruptOptions,
-) -> Result<Vec<u32>, ProcessError> {
-    let instrumented =
-        interrupt::instrument(bytes, options, &[]).map_err(ProcessError::Interrupt)?;
-    let after = body_sizes(&instrumented.bytes);
+) -> Result<Vec<Growth>, ProcessError> {
+    let estimate = interrupt::unvalidated(bytes, options).map_err(ProcessError::Interrupt)?;
+    let after = body_sizes(&estimate);
     Ok(inputs
         .iter()
         .zip(&after)
-        .map(|(before, after)| after.saturating_sub(*before) as u32)
+        .map(|(before, after)| Growth {
+            spread: after.saturating_sub(*before) as u32,
+            fixed: 0,
+        })
         .collect())
 }
 
 /// Every defined function's encoded body size, in code section order, of a module that
-/// validated.
+/// validated or that the passes wrote.
 fn body_sizes(bytes: &[u8]) -> Vec<usize> {
     Parser::new(0)
         .parse_all(bytes)
@@ -297,4 +316,35 @@ pub fn imports_suspend(bytes: &[u8]) -> bool {
         });
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Fit, Growth, room_for};
+
+    /// The room is computed in 64 bits and clamped: a 1 MB function whose 50 KB piece grew by
+    /// 5 KB multiplies past 2^32, which a 32-bit `usize` would overflow.
+    #[test]
+    fn room_for_a_large_function_does_not_overflow() {
+        let (before, after, input) = (50_000, 55_000, 1 << 20);
+        assert!((input as u64) * 5_000 > u64::from(u32::MAX));
+        let room = room_for(Fit::Share, (before, after), input);
+        assert_eq!(
+            room,
+            Growth {
+                spread: 104_858,
+                fixed: 5_000
+            }
+        );
+        let huge = room_for(Fit::Share, (1, 1 << 20), 1 << 20);
+        assert_eq!(huge.spread, u32::MAX);
+        let whole = room_for(Fit::Whole, (before, after), input);
+        assert_eq!(
+            whole,
+            Growth {
+                spread: 5_000,
+                fixed: 0
+            }
+        );
+    }
 }

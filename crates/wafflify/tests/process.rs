@@ -11,7 +11,7 @@ mod sweep;
 
 use sweep::{Applied, Pass, Sweep};
 use wafflify::interrupt::{self, InterruptOptions, Policy, Profile};
-use wafflify::{ProcessError, ProcessOptions, TransformError, fork_transform, process};
+use wafflify::{Fit, ProcessError, ProcessOptions, TransformError, fork_transform, process};
 use wasmparser::{KnownCustom, Parser, Payload, TypeRef};
 
 const DEFAULT_CASES: u64 = 300;
@@ -78,14 +78,11 @@ fn processed_programs_round_trip_under_constant_checkpoints() {
     assert!(tally.forked > 0, "no case forked: {tally:?}");
 }
 
-/// The index map names each source definition once, each rewind copy, each resume body and each
-/// outlined function, and every function it names carries its source's name in the transform's
-/// name section, with the suffix of what it is. The source is renamed first, every definition
-/// after its index, so no name is missing; names don't change the transform's code. The interrupt
-/// pass adds one import, so the transform's definitions sit one lower.
-/// Every body the transform sized meets its limit in the processed module, unless it was over
-/// the limit before instrumentation, and `functions_over_target` counts exactly the functions
-/// with a body that misses.
+/// Every compact body the transform sized meets its limit in the processed module: the
+/// transform keeps the compact form only for a body that fits. Any other sized body meets its
+/// limit or is counted in `functions_over_target`, which counts exactly the functions with a
+/// body that misses: a body the transform could not fit under its lowered limit, such as one the
+/// outliner finds no cut in, stays over.
 fn check_limits(
     transformed: &wafflify::Transformed,
     processed: &wafflify::Processed,
@@ -100,10 +97,9 @@ fn check_limits(
             continue;
         }
         over.insert(target.position);
-        if before <= limit {
+        if target.fit == Fit::Whole {
             return Err(format!(
-                "body {body} grew from {before} to {after} bytes, over its {limit} ({:?})",
-                target.fit
+                "compact body {body} grew from {before} to {after} bytes, over its {limit}"
             ));
         }
     }
@@ -117,6 +113,11 @@ fn check_limits(
     Ok(())
 }
 
+/// The index map names each source definition once, each rewind copy, each resume body and each
+/// outlined function, and every function it names carries its source's name in the transform's
+/// name section, with the suffix of what it is. The source is renamed first, every definition
+/// after its index, so no name is missing; names don't change the transform's code. The interrupt
+/// pass adds one import, so the transform's definitions sit one lower.
 fn check_sources(
     source: &[u8],
     options: &ProcessOptions,
@@ -522,6 +523,43 @@ fn edge_work() -> Vec<u8> {
     ))
 }
 
+/// No region is cut from a `try_table` body, so a body that is one large `try_table` stays
+/// whole. More room can't fit it: sizing measures it once, gives its function room, finds the
+/// transform still can't cut it, and stops after that second pass with the function counted.
+#[test]
+fn sizing_stops_when_more_room_changes_nothing() {
+    let processed = process(&shielded_work(), &ProcessOptions::default()).unwrap();
+    assert_eq!(processed.sizing_passes, 2);
+    assert_eq!(processed.functions_over_target, 1);
+}
+
+/// `edge_work`'s statements inside one `try_table`, with a fork before and after it.
+fn shielded_work() -> Vec<u8> {
+    let mut body = String::new();
+    for statement in 0..EDGE_STATEMENTS {
+        let add = format!("(local.set $acc (i32.add (local.get $acc) (i32.const {statement})))");
+        if statement % EDGE_LOOP_EVERY == 0 {
+            body.push_str(&format!("(loop {add})\n"));
+        } else {
+            body.push_str(&add);
+            body.push('\n');
+        }
+    }
+    common::module(&format!(
+        r#"(module {}
+            (import "env" "log" (func $log (param i32)))
+            (memory (export "memory") 3)
+            (func $fork (result i32) (call $suspend (i32.const 1024) (i32.const 65536)))
+            (func $work (result i32) (local $acc i32)
+              (drop (call $fork))
+              (block $caught (try_table (catch_all $caught) {body}))
+              (drop (call $fork))
+              (local.get $acc))
+            (func (export "_start") (call $log (call $work))))"#,
+        common::SUSPEND
+    ))
+}
+
 const EDGE_STATEMENTS: u32 = 11_000;
 const EDGE_LOOP_EVERY: u32 = 25;
 
@@ -575,6 +613,152 @@ fn dense_work(statements: u32) -> Vec<u8> {
         common::SUSPEND
     ))
 }
+
+/// A body of plain statements with one cluster of loops in the middle: every piece that holds
+/// the cluster carries all of its checkpoints, however small the piece. Sizing converges, with
+/// nothing over its limit and no breach, for clusters that grow by a third of the limit, about
+/// two thirds of it, and one mixed with statements.
+#[test]
+fn clustered_checkpoints_converge() {
+    for (loops, percent) in [(1_500, 100), (2_700, 100), (3_500, 60)] {
+        let input = clustered_work(loops, percent);
+        let processed = process(&input, &ProcessOptions::default()).unwrap();
+        let passes = processed.sizing_passes;
+        assert_eq!(
+            processed.functions_over_target, 0,
+            "{loops} at {percent}%, {passes} passes"
+        );
+        assert_eq!(processed.cutoff_breaches, 0, "{loops} at {percent}%");
+        assert!(passes <= 2, "{loops} at {percent}%: {passes} passes");
+        assert!(
+            processed.largest_body_bytes <= wafflify::OUTLINE_ABOVE as usize,
+            "{loops} at {percent}%: largest body {} bytes",
+            processed.largest_body_bytes
+        );
+    }
+}
+
+/// A fork program whose `$work` body is CLUSTER_STATEMENTS plain statements with a fork every
+/// DENSE_FORK_EVERY, and, in the middle, `items` items of which `percent` in a hundred are empty
+/// loops and the rest statements.
+fn clustered_work(items: u32, percent: u32) -> Vec<u8> {
+    let add = |n: u32| format!("(local.set $acc (i32.add (local.get $acc) (i32.const {n})))\n");
+    let mut body = String::new();
+    for statement in 0..CLUSTER_STATEMENTS {
+        if statement == CLUSTER_STATEMENTS / 2 {
+            for item in 0..items {
+                // `percent` in each hundred items, spread evenly.
+                if (item + 1) * percent / 100 > item * percent / 100 {
+                    body.push_str("(loop)\n");
+                } else {
+                    body.push_str(&add(item));
+                }
+            }
+        }
+        if statement % DENSE_FORK_EVERY == DENSE_FORK_EVERY / 2 {
+            body.push_str("(drop (call $fork))\n");
+            continue;
+        }
+        body.push_str(&add(statement));
+    }
+    common::module(&format!(
+        r#"(module {}
+            (import "env" "log" (func $log (param i32)))
+            (memory (export "memory") 3)
+            (func $fork (result i32) (call $suspend (i32.const 1024) (i32.const 65536)))
+            (func $work (result i32) (local $acc i32) {body} (local.get $acc))
+            (func (export "_start") (call $log (call $work))))"#,
+        common::SUSPEND
+    ))
+}
+
+/// A frame of WIDE_LOCALS values makes each region function's loads and stores of them, which
+/// hold no loop, a large fixed overhead. Only the items a region holds grow, so only they leave
+/// room for the checkpoints of a body that is mostly empty loops. Scaling the overhead too would
+/// leave each region a handful of items, and the body would stay whole and far over the cutoff.
+#[test]
+fn a_wide_frame_keeps_room_for_its_regions_items() {
+    let processed = process(&wide_work(), &ProcessOptions::default()).unwrap();
+    let fork = processed.fork.expect("the module imports the intrinsic");
+    assert!(fork.normal_outlined_functions > 0, "{fork:?}");
+    assert_eq!(processed.cutoff_breaches, 0);
+    assert_eq!(processed.functions_over_target, 0);
+    assert!(
+        processed.largest_body_bytes <= wafflify::OUTLINE_ABOVE as usize,
+        "largest body {} bytes",
+        processed.largest_body_bytes
+    );
+}
+
+/// A fork program whose `$work` function has WIDE_LOCALS locals, each written once, and then
+/// WIDE_ITEMS items, nine in ten of them empty loops.
+fn wide_work() -> Vec<u8> {
+    let mut body = String::new();
+    for local in 0..WIDE_LOCALS {
+        body.push_str(&format!("(local.set {local} (i32.const {local}))\n"));
+    }
+    for item in 0..WIDE_ITEMS {
+        if item % DENSE_FORK_EVERY == DENSE_FORK_EVERY / 2 {
+            body.push_str("(drop (call $fork))\n");
+        } else if item % 10 == 0 {
+            body.push_str(&format!(
+                "(local.set 0 (i32.add (local.get {}) (local.get 0)))\n",
+                item % WIDE_LOCALS
+            ));
+        } else {
+            body.push_str("(loop)\n");
+        }
+    }
+    let locals = "(local i32) ".repeat(WIDE_LOCALS as usize);
+    common::module(&format!(
+        r#"(module {}
+            (import "env" "log" (func $log (param i32)))
+            (memory (export "memory") 3)
+            (func $fork (result i32) (call $suspend (i32.const 1024) (i32.const 65536)))
+            (func $work (result i32) {locals} {body} (local.get 0))
+            (func (export "_start") (call $log (call $work))))"#,
+        common::SUSPEND
+    ))
+}
+
+/// Instrumenting the input alone grows this body past the engines' function size limit. The
+/// estimate of that growth is never shipped, so it is no error: the transform cuts the body into
+/// pieces that each meet the limits once instrumented.
+#[test]
+fn an_estimate_past_the_function_size_limit_still_sizes() {
+    let input = looped_work(HUGE_LOOPS);
+    let estimate = interrupt::instrument(&input, &InterruptOptions::default(), &[]);
+    assert!(
+        estimate.is_err(),
+        "the instrumented input is too large to validate"
+    );
+    let processed = process(&input, &ProcessOptions::default()).unwrap();
+    assert_eq!(processed.cutoff_breaches, 0);
+    assert_eq!(processed.functions_over_target, 0);
+}
+
+/// A fork program whose `$work` body is `loops` empty loops with a fork in the middle.
+fn looped_work(loops: u32) -> Vec<u8> {
+    let half = "(loop)\n".repeat(loops as usize / 2);
+    common::module(&format!(
+        r#"(module {}
+            (import "env" "log" (func $log (param i32)))
+            (memory (export "memory") 3)
+            (func $fork (result i32) (call $suspend (i32.const 1024) (i32.const 65536)))
+            (func $work (result i32) {half} (drop (call $fork)) {half} (i32.const 0))
+            (func (export "_start") (call $log (call $work))))"#,
+        common::SUSPEND
+    ))
+}
+
+/// Empty loops in `looped_work` whose checkpoints take its body past 7,654,321 bytes.
+const HUGE_LOOPS: u32 = 700_000;
+
+const WIDE_LOCALS: u32 = 900;
+const WIDE_ITEMS: u32 = 25_000;
+
+/// Plain statements in `clustered_work`, about 960 KB of code.
+const CLUSTER_STATEMENTS: u32 = 110_000;
 
 /// Statements in `dense_work` at which the checkpoints add about the outline limit.
 const CLIFF_STATEMENTS: u32 = 260_000;

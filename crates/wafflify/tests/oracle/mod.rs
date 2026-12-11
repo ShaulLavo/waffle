@@ -1295,14 +1295,16 @@ pub fn compare_with(
 }
 
 /// Every combination of the encoding levers, each with the default thresholds (so small
-/// programs keep whole copies), with every copy split, and with every copy split and outlined
-/// wherever it can be; each of those with the default compact-capture limit, with the per-site
-/// form everywhere, and with the compact form wherever it is smaller.
-pub fn all_options() -> [wafflify::TransformOptions; 18] {
+/// programs keep whole copies), with every copy split, with every copy split and outlined
+/// wherever it can be, and with split and outline limits of [`MID_LIMIT`] bytes, which some
+/// generated bodies cross only once instrumented; each of those with the default compact-capture
+/// limit, with the per-site form everywhere, and with the compact form wherever it is smaller.
+pub fn all_options() -> [wafflify::TransformOptions; 24] {
     let thresholds = [
         (wafflify::SPLIT_COPIES_ABOVE, wafflify::OUTLINE_ABOVE),
         (0, wafflify::OUTLINE_ABOVE),
         (0, 0),
+        (MID_LIMIT, MID_LIMIT),
     ];
     let compact = [wafflify::INLINING_MAX_BODY_BYTES, 0, u32::MAX];
     let mut all = Vec::new();
@@ -1318,8 +1320,12 @@ pub fn all_options() -> [wafflify::TransformOptions; 18] {
             }
         }
     }
-    all.try_into().expect("eighteen option sets")
+    all.try_into().expect("twenty-four option sets")
 }
+
+/// A split and outline limit that generated bodies reach, so `process` sizes some of their pieces
+/// by their share of the checkpoints.
+pub const MID_LIMIT: u32 = 1_500;
 
 /// The most times a faithful run under `options` may run again with more fuel. Outlining every
 /// run of a body (`outline_above` zero) makes each item a region whose call passes the frame's

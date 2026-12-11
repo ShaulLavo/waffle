@@ -187,13 +187,19 @@ pub struct Instrumented {
     pub functions: FunctionMap,
 }
 
-/// Instruments one module. `hints` are branch hints on the input's defined functions, by input
-/// function index, sorted by function and then offset; each must name an `if` or `br_if`.
-pub fn instrument(
+/// The module [`instrument`] would write, without validating it, for measuring what the pass
+/// adds to each body. It is never shipped, so a body it grows past the engines' function size
+/// limit is no error here: the fork transform cuts such a body before the real pass runs.
+pub(crate) fn unvalidated(
     bytes: &[u8],
     options: &InterruptOptions,
-    hints: &[FunctionHints],
-) -> Result<Instrumented, InterruptError> {
+) -> Result<Vec<u8>, InterruptError> {
+    check_input(bytes, options)?;
+    Ok(sections::rewrite(bytes, options, &[])?.0)
+}
+
+/// Refuses options and input [`instrument`] can't take.
+fn check_input(bytes: &[u8], options: &InterruptOptions) -> Result<(), InterruptError> {
     if options.interval == 0 || options.interval > MAX_INTERVAL {
         return Err(InterruptError::new("interval must be a positive i32"));
     }
@@ -207,7 +213,17 @@ pub fn instrument(
         InterruptError::new(alloc::format!(
             "original module is not valid WebAssembly: {reason}"
         ))
-    })?;
+    })
+}
+
+/// Instruments one module. `hints` are branch hints on the input's defined functions, by input
+/// function index, sorted by function and then offset; each must name an `if` or `br_if`.
+pub fn instrument(
+    bytes: &[u8],
+    options: &InterruptOptions,
+    hints: &[FunctionHints],
+) -> Result<Instrumented, InterruptError> {
+    check_input(bytes, options)?;
     let (output, mut stats, functions) = sections::rewrite(bytes, options, hints)?;
     validate(&output).map_err(|reason| {
         InterruptError::new(alloc::format!(

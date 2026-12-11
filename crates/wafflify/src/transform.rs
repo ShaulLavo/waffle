@@ -281,8 +281,9 @@ pub enum Fit {
     /// The limit drops by the whole room: a compact normal body carries all of its function's
     /// checkpoints.
     Whole,
-    /// The limit scales by the input body's share of the grown body: a split copy, an outlined
-    /// run or any other piece carries about its share of the function's checkpoints.
+    /// The limit scales by the input body's share of the grown body and drops by growth one
+    /// place holds: a split copy, an outlined run or any other piece carries about its share of
+    /// the function's checkpoints, and all of any cluster of them it holds.
     Share,
 }
 
@@ -987,42 +988,43 @@ struct Limits<'g> {
     outline_above: u32,
     compact_captures_up_to: u32,
     /// Per defined function, in input order: the room it leaves for what a later pass adds to
-    /// its body.
-    growth: &'g [u32],
+    /// its bodies.
+    growth: &'g [Growth],
+}
+
+/// What a later pass adds to one function's bodies, as room its limits leave.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Growth {
+    /// Growth spread over the input body like its code.
+    pub spread: u32,
+    /// Growth one place in the input body holds.
+    pub fixed: u32,
 }
 
 impl Limits<'_> {
-    /// The thresholds of the defined function at `position`, lowered by the room it leaves for
-    /// the later pass. A compact normal body carries every checkpoint of its function, so the
-    /// compact limit drops by the whole room ([`Fit::Whole`]); it is `None` when the input body
-    /// is already over it, since a normal body is never smaller than its input body. A split
-    /// copy or an outlined run carries about its share of them, so those limits scale by the
-    /// input body's share of the grown body ([`Fit::Share`]).
+    /// The thresholds of the defined function at `position`. A compact normal body carries every
+    /// checkpoint of its function, so the compact limit drops by the whole spread growth
+    /// ([`Fit::Whole`]); it is `None` when the input body is already over it, since a normal
+    /// body is never smaller than its input body. A split copy or an outlined run carries about
+    /// its share of the spread growth and any fixed growth whole ([`Fit::Share`],
+    /// [`emit::Room::fit`]).
     fn of(&self, position: usize, input_bytes: usize) -> emit::Thresholds {
-        let growth = self.growth.get(position).copied().unwrap_or(0);
+        let growth = self.growth.get(position).copied().unwrap_or_default();
         let compact_up_to = self
             .compact_captures_up_to
-            .checked_sub(growth)
+            .checked_sub(growth.spread)
             .filter(|limit| input_bytes <= *limit as usize);
         emit::Thresholds {
-            split_above: share_of(self.split_copies_above, input_bytes, growth),
-            outline_above: share_of(self.outline_above, input_bytes, growth),
+            split_above: self.split_copies_above,
+            outline_above: self.outline_above,
+            room: emit::Room {
+                input: input_bytes,
+                spread: growth.spread,
+                fixed: growth.fixed,
+            },
             compact_up_to,
         }
     }
-}
-
-/// `limit` scaled by the share of a body of `input` bytes left after a later pass adds `growth`
-/// to it: `limit * input / (input + growth)`. A piece cut to this size from a body whose growth
-/// is spread like the whole body's meets `limit` once grown. It only nears zero as the growth
-/// per input byte grows without bound, so a body dense with checkpoints is cut into more pieces,
-/// never left whole; a floor would let such pieces cross the limit.
-fn share_of(limit: u32, input: usize, growth: u32) -> u32 {
-    if growth == 0 {
-        return limit;
-    }
-    let input = input as u64;
-    (u64::from(limit) * input / (input + u64::from(growth))) as u32
 }
 
 /// Transforms one module.
@@ -1030,14 +1032,14 @@ pub fn transform(bytes: &[u8], options: &TransformOptions) -> Result<Transformed
     transform_before(bytes, options, &[])
 }
 
-/// Transforms one module that a later pass will grow: `growth[i]` is what that pass adds to the
-/// body of the input's defined function `i`, so the split, outline and compact limits hold for
-/// the bodies the engine finally sees. [`crate::process`] sizes it against the instrumented
+/// Transforms one module that a later pass will grow: `growth[i]` is the room the input's defined
+/// function `i` leaves for what that pass adds to its bodies, so the split, outline and compact
+/// limits hold for the bodies the engine finally sees. [`crate::process`] sizes it against the instrumented
 /// output.
 pub(crate) fn transform_before(
     bytes: &[u8],
     options: &TransformOptions,
-    growth: &[u32],
+    growth: &[Growth],
 ) -> Result<Transformed, TransformError> {
     let mut module = module::scan(bytes, Side::Input)?;
     let suspend = module
