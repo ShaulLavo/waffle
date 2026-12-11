@@ -1,0 +1,4 @@
+pipe-read fifo=1 regular=0 socket=0 char=0
+pipe-write fifo=1 regular=0 socket=0 char=0
+child-stdin fifo=1 regular=0 socket=0 char=0
+child exited=1 code=0

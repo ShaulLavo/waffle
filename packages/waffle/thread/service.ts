@@ -1,5 +1,5 @@
 import { DescriptorTable, type Descriptor, type Resource } from "../core/descriptors.ts";
-import { FilesystemError } from "../core/filesystem.ts";
+import { FilesystemError, type FileStat } from "../core/filesystem.ts";
 import {
   RIGHT_FD_READ,
   RIGHT_FD_WRITE,
@@ -27,14 +27,16 @@ import {
   ThreadResultKind,
 } from "./protocol.ts";
 import { NodeKinds } from "../core/node-kinds.js";
+import { filetype } from "../core/wasi/filestat.ts";
+import { FT_CHAR, FT_DIR, FT_FILE, FT_SOCKET, FT_UNKNOWN } from "../core/wasi/preview1-flags.ts";
 
 const filetypes: Readonly<Record<Resource["kind"], number>> = {
-  file: 4,
-  directory: 3,
-  pipe: 0,
-  terminal: 2,
-  device: 2,
-  socket: 6,
+  file: FT_FILE,
+  directory: FT_DIR,
+  pipe: FT_UNKNOWN,
+  terminal: FT_CHAR,
+  device: FT_CHAR,
+  socket: FT_SOCKET,
 };
 /** A stream's Preview 1 filetype; a socket reports its own, so datagram sockets read as `SOCKET_DGRAM`. */
 function resourceFiletype(resource: Resource): number {
@@ -444,9 +446,13 @@ export class ThreadService {
     const resource = operation.pin.resource;
     if (resource.kind !== NodeKinds.FILE && resource.kind !== NodeKinds.DIRECTORY)
       return { kind: ThreadResultKind.OK, value: { stream: resourceFiletype(resource) } };
-    const value = await this.request(operation, FsCall.STAT, [resource.handle]);
+    const stat: FileStat = await this.request(operation, FsCall.STAT, [resource.handle]);
     this.live();
-    return { kind: ThreadResultKind.OK, value };
+    const { ino, nlink, size, atime, mtime, ctime } = stat;
+    return {
+      kind: ThreadResultKind.OK,
+      value: { inodeType: filetype(stat), ino, nlink, size, atime, mtime, ctime },
+    };
   }
 
   private async stream(operation: Operation): Promise<ThreadResult> {

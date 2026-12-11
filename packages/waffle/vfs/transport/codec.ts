@@ -94,6 +94,8 @@ export function encodePathStat(stat: PathStat, dst: Uint8Array): number {
   off += 8;
   view.setBigUint64(off, stat.ctimeNs, true);
   off += 8;
+  view.setBigUint64(off, stat.rdev ?? 0n, true);
+  off += 8;
   off = writeString(dst, view, off, stat.version.file);
   off = writeString(dst, view, off, stat.version.entry);
   off = writeString(dst, view, off, stat.version.content);
@@ -128,6 +130,9 @@ export function decodePathStat(src: Uint8Array): PathStat {
   off += 8;
   const ctimeNs = view.getBigUint64(off, true);
   off += 8;
+  // Only a character device has a number; zero is none, as Linux reports for other files.
+  const rdev = view.getBigUint64(off, true);
+  off += 8;
   const file = readString(src, view, off);
   const entry = readString(src, view, file.next);
   const content = readString(src, view, entry.next);
@@ -145,6 +150,7 @@ export function decodePathStat(src: Uint8Array): PathStat {
     atimeNs,
     mtimeNs,
     ctimeNs,
+    ...(rdev === 0n ? {} : { rdev }),
     version: {
       file: file.value,
       entry: entry.value,

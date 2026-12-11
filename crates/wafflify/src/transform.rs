@@ -19,6 +19,8 @@ use crate::abi;
 use crate::admit::{Admission, Rejection, Rule, Side};
 use crate::closure::{Closure, Refinement};
 use crate::emit::{self, Copies, Remap, Rewind};
+use crate::functions::FunctionMap;
+use crate::hints::{self, BRANCH_HINT_SECTION, FunctionHints};
 use crate::ir;
 use crate::liveness::SolveBudget;
 use crate::module::{self, Module, ScanError};
@@ -27,10 +29,9 @@ use alloc::borrow::Cow;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use wasm_encoder::Encode;
 use wasm_encoder::reencode::Reencode;
 use wasm_encoder::{
-    BranchHint, BranchHints, CodeSection, ConstExpr, CustomSection, DataCountSection, DataSection,
+    BranchHint, CodeSection, ConstExpr, CustomSection, DataCountSection, DataSection,
     ElementSection, EntityType, ExportKind, ExportSection, Function, FunctionSection,
     GlobalSection, GlobalType, ImportSection, IndirectNameMap, MemorySection, NameMap, NameSection,
     TableSection, TagSection, TypeSection,
@@ -39,9 +40,6 @@ use wasmparser::{
     CompositeInnerType, ExternalKind, FuncValidatorAllocations, Name, Parser, Payload, TypeRef,
     ValType, Validator, WasmFeatures,
 };
-
-/// The custom section that carries branch hints; the pass replaces any the input has.
-const BRANCH_HINT_SECTION: &str = "metadata.code.branch_hint";
 
 /// The largest function body, in encoded bytes, that JavaScriptCore compiles with its optimizing
 /// tier (`maximumOMGCandidateCost`). A larger body runs unoptimized in Safari for the life of the
@@ -60,7 +58,7 @@ pub const SPLIT_COPIES_ABOVE: u32 = 96_000;
 /// [`OPTIMIZING_TIER_MAX_BODY_BYTES`] with the same margin as [`SPLIT_COPIES_ABOVE`].
 pub const OUTLINE_ABOVE: u32 = 96_000;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TransformOptions {
     pub levers: Levers,
     /// Split every rewind copy whose emitted body is over this many bytes into a restore
@@ -232,7 +230,12 @@ pub struct TransformStats {
 }
 
 pub struct Transformed {
+    /// The module, with its branch-hint section.
     pub bytes: Vec<u8>,
+    /// The same hints as a list, for a pass that moves code after this one.
+    pub hints: Vec<FunctionHints>,
+    /// Where each defined function and rewind copy came from.
+    pub functions: FunctionMap,
     pub stats: TransformStats,
 }
 
@@ -371,7 +374,7 @@ struct Code {
     /// Rewind copies, encoded, with their type indices, by ordinal.
     copies: Vec<Typed<Vec<u8>>>,
     placed: Placed,
-    hints: BranchHints,
+    hints: Vec<FunctionHints>,
     stats: TransformStats,
 }
 
@@ -476,7 +479,7 @@ fn emit_code(
     thresholds: emit::Thresholds,
 ) -> Result<Code, TransformError> {
     let budget = &mut SolveBudget::default();
-    let mut hints = BranchHints::new();
+    let mut hints = Vec::new();
     let mut copy_bodies: Vec<Typed<Vec<u8>>> = Vec::new();
     let mut copy_hints: Vec<(u32, Vec<BranchHint>)> = Vec::new();
     let mut pending = Pending::default();
@@ -582,7 +585,7 @@ fn emit_code(
         stats.original_body_bytes += input_bytes;
         let normal_hints = core::mem::take(&mut emitted.function.hints);
         stats.branch_hints += normal_hints.len() as u32;
-        hints.function_hints(remap.function(function), normal_hints);
+        push_hints(&mut hints, remap.function(function), normal_hints);
         let allowance = Allowance::normal(input_bytes, emitted.wide);
         pending
             .normal
@@ -600,7 +603,7 @@ fn emit_code(
     );
     copy_hints.sort_by_key(|(index, _)| *index);
     for (index, function_hints) in copy_hints {
-        hints.function_hints(index, function_hints);
+        push_hints(&mut hints, index, function_hints);
     }
     Ok(Code {
         section,
@@ -609,6 +612,11 @@ fn emit_code(
         hints,
         stats,
     })
+}
+
+/// Records one function's hints: functions come in increasing index order.
+fn push_hints(list: &mut Vec<FunctionHints>, function: u32, hints: Vec<BranchHint>) {
+    list.push(FunctionHints { function, hints });
 }
 
 impl Pending {
@@ -732,7 +740,7 @@ fn finish(
     body.finish(first)
 }
 
-fn over_cutoff(bytes: usize) -> bool {
+pub(crate) fn over_cutoff(bytes: usize) -> bool {
     bytes > OPTIMIZING_TIER_MAX_BODY_BYTES as usize
 }
 
@@ -958,6 +966,12 @@ pub fn transform(bytes: &[u8], options: &TransformOptions) -> Result<Transformed
     for body in &generated.bodies {
         code.section.raw(body);
     }
+    let resumed = (
+        code.stats.resume_base,
+        &code.placed.resumed[..],
+        &code.placed.outlined[..],
+    );
+    let sources = function_map(&module, &remap, &copies, resumed);
     let writer = Writer {
         module: &module,
         facts: &facts,
@@ -965,11 +979,7 @@ pub fn transform(bytes: &[u8], options: &TransformOptions) -> Result<Transformed
         remap,
         generated: &generated,
         copies: &copies,
-        resumed: (
-            code.stats.resume_base,
-            &code.placed.resumed,
-            &code.placed.outlined,
-        ),
+        resumed,
         copies_table: code.stats.indirect_sites > 0,
         root: functions.root,
         out: wasm_encoder::Module::new(),
@@ -981,25 +991,48 @@ pub fn transform(bytes: &[u8], options: &TransformOptions) -> Result<Transformed
     let output = writer.write(bytes, code.section, &code.hints)?;
     verify(&output)?;
     let mut stats = code.stats;
-    stats.branch_hint_bytes = encoded_len(&code.hints);
+    stats.branch_hint_bytes = hints::encoded_len(&code.hints);
     stats.input_bytes = bytes.len();
     stats.output_bytes = output.len();
     stats.input_code_bytes = module.code_section.end as usize - module.code_section.start as usize;
     stats.output_code_bytes = code_section_bytes(&output);
     Ok(Transformed {
         bytes: output,
+        hints: code.hints,
+        functions: sources,
         stats,
     })
 }
 
-/// The encoded size of the branch-hint section, or zero when the pass writes none.
-fn encoded_len(hints: &BranchHints) -> usize {
-    if hints.is_empty() {
-        return 0;
+/// Each defined function at its new index, then each rewind copy, each resume body and each
+/// outlined function, mapped to its source.
+fn function_map(
+    module: &Module<'_>,
+    remap: &Remap,
+    copies: &Copies,
+    (resume_base, resumed, outlined): (u32, &[u32], &[(u32, u32)]),
+) -> FunctionMap {
+    let mut map = FunctionMap::default();
+    for function in module.imported_functions()..module.function_count() {
+        map.push(remap.function(function), function);
     }
-    let mut sink = Vec::new();
-    hints.encode(&mut sink);
-    sink.len()
+    let mut copied: Vec<(u32, u32)> = copies
+        .ordinal
+        .iter()
+        .map(|(function, ordinal)| (copies.base + ordinal, *function))
+        .collect();
+    copied.sort_unstable();
+    for (copy, function) in copied {
+        map.push(copy, function);
+    }
+    for (resume, function) in (resume_base..).zip(resumed) {
+        map.push(resume, *function);
+    }
+    let outlined_base = resume_base + resumed.len() as u32;
+    for (index, (function, _)) in (outlined_base..).zip(outlined) {
+        map.push(index, *function);
+    }
+    map
 }
 
 fn code_section_bytes(bytes: &[u8]) -> usize {
@@ -1075,7 +1108,7 @@ impl Writer<'_, '_> {
         mut self,
         bytes: &[u8],
         code: CodeSection,
-        hints: &BranchHints,
+        hints: &[FunctionHints],
     ) -> Result<Vec<u8>, TransformError> {
         let mut code = Some(code);
         for payload in Parser::new(0).parse_all(bytes) {
@@ -1140,7 +1173,7 @@ impl Writer<'_, '_> {
                     self.before(Order::Code)?;
                     if let Some(code) = code.take() {
                         if !hints.is_empty() {
-                            self.out.section(hints);
+                            self.out.section(&hints::section(hints));
                         }
                         self.out.section(&code);
                     }

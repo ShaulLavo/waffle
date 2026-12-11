@@ -81,7 +81,7 @@ import { kernelWorkerClass } from "./fixtures/runtime-kernel-worker.js";
 import { inProcessOwner } from "./owner-page-helpers.js";
 import { LaneKernel } from "../proc/owner/kernel-lane.js";
 import { VfsKernelWorkerHost } from "../vfs/worker/kernel-worker.js";
-import { ProcessErrno, ProcessError, Signal } from "../proc/types.js";
+import { ProcessError, Signal } from "../proc/types.js";
 import { ProcessOwnerService, type OwnerPageMessage } from "../proc/owner/service.js";
 import { PipePublicationRegistry } from "../proc/pipes.js";
 import { createWorkerProcessTransport, workerProcessState } from "../proc/worker-client.js";
@@ -277,7 +277,6 @@ function createDirectAbi(
     pid: caller.pid,
     service: {
       cwd: () => "/",
-      spawn: () => -ProcessErrno.NOTSUP,
       wait: () => null,
       waitid: () => null,
       childExited: () => false,
@@ -1394,6 +1393,7 @@ describe("ProcessABI TTY imports & OwnerRequestLane cancellation", () => {
     expect(st1.gid).toBe(1000);
     expect(st1.mode).toBe(0o620);
     expect(st1.deviceId).toBe("pts:0:1");
+    expect(st1.rdev).toBe(136n << 8n);
 
     // Close master -> !openable -> lookup returns undefined and getattr on hit1 throws ENOENT
     controller.closeHold(c.imageKey, m1.endpointId);
@@ -2586,7 +2586,7 @@ describe("ProcessABI TTY imports & OwnerRequestLane cancellation", () => {
           statPath(
             path: Uint8Array,
             opts: { caller: { contextKey: number; uid: number; gid: number; umask: number } },
-          ): Promise<{ atimeNs: bigint; mtimeNs: bigint; ctimeNs: bigint }>;
+          ): Promise<{ atimeNs: bigint; mtimeNs: bigint; ctimeNs: bigint; rdev?: bigint }>;
         };
       };
       const caller = { contextKey: rootIdentity.contextKey, uid: 1000, gid: 1000, umask: 0o022 };
@@ -2655,6 +2655,14 @@ describe("ProcessABI TTY imports & OwnerRequestLane cancellation", () => {
       expect(masterEp.stat().mtime).toBe(ptsStat.mtimeNs);
       expect(slaveEp.stat().mtime).toBe(ptsStat.mtimeNs);
       expect(inheritedCttyEp.stat().mtime).toBe(ptsStat.mtimeNs);
+      // Each endpoint reports the device number its devfs node reports, Linux's numbering:
+      // ptmx 5:2, /dev/tty 5:0 and /dev/pts/N 136:N, in the dev_t layout libc decodes.
+      expect(ptmxStat.rdev).toBe((5n << 8n) | 2n);
+      expect(ttyStat.rdev).toBe(5n << 8n);
+      expect(ptsStat.rdev).toBe((136n << 8n) | BigInt(master.slot));
+      expect(masterEp.stat().rdev).toBe(ptmxStat.rdev);
+      expect(slaveEp.stat().rdev).toBe(ptsStat.rdev);
+      expect(inheritedCttyEp.stat().rdev).toBe(ttyStat.rdev);
 
       // Direct SharedFilesystem.setTtyTable stamps synchronously once per buffer even across child PIDs.
       const directFs = new SharedFilesystem({

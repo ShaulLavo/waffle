@@ -5,6 +5,7 @@ import { interruptLoopFixture } from "./fixtures/interrupt-browser-loops.js";
 import { ExecutableRegistry } from "../proc/registry.js";
 import { ProcessSupervisor } from "../proc/supervisor.js";
 import { Signal, type SpawnRequest } from "../proc/types.js";
+import { startChild } from "./support/spawn.js";
 
 // A test abandoned at its timeout never reaches its `finally`; restore every spy here so a
 // held `WebAssembly.compile` stub cannot leak into the next test.
@@ -188,8 +189,8 @@ test("cancellation and cache eviction preserve peers and preloaded registration 
   const loads: Promise<unknown>[] = [preload];
   try {
     await entered.promise;
-    const cancelled = supervisor.spawn(root, request);
-    const peer = supervisor.spawn(root, { ...request, executable: "alias" });
+    const cancelled = startChild(supervisor, root, request);
+    const peer = startChild(supervisor, root, { ...request, executable: "alias" });
     loads.push(supervisor.start(cancelled), supervisor.start(peer));
     supervisor.kill(cancelled, Signal.SIGKILL);
     await cache.compile(source(1));

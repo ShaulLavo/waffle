@@ -5,6 +5,7 @@ import { posix } from "node:path";
 import { createRuntime, type Runtime, type RuntimeOptions } from "../index.js";
 import { type RuntimeConsumer } from "../adapter/host.js";
 import { ProcessSupervisor } from "../proc/supervisor.js";
+import { supervisedHost } from "./support/process-host.ts";
 import { ExecutableFormatError } from "../proc/start-errno.js";
 import {
   moduleMemoryDeclarations,
@@ -464,6 +465,10 @@ test.each(["filesystem", "process", "supervisor"] as const)(
           "finish",
           "terminate",
           "dispose",
+          // Embedders spawn only through the process owner.
+          "spawn",
+          "reserveSpawn",
+          "reserveAdmittedSpawn",
         ],
       },
     };
@@ -533,7 +538,8 @@ test("positive projections keep bound public methods, stable identity, and dispo
 test("program registration stays lazy and accepts new programs after activation", async () => {
   let loads = 0;
   const contexts: ProcessContext[] = [];
-  const runtime = create({ processHost: processHost() });
+  const host = supervisedHost(processHost());
+  const runtime = create({ processHost: host.processHost });
   runtime.registerAdapter("test", (context) => {
     contexts.push(context);
     return { terminate() {} };
@@ -546,9 +552,9 @@ test("program registration stays lazy and accepts new programs after activation"
     },
   });
   expect(loads).toBe(0);
-  const service = await runtime.processes();
+  await runtime.processes();
   runtime.registerProgram("/later", { adapter: "test", module: emptyModule, cooperative: true });
-  const supervisor = await service.ready();
+  const supervisor = await host.supervisor(runtime);
   const root = supervisor.createRoot();
   const child = supervisor.reserveSpawn(root, {
     executable: "/later",
@@ -577,7 +583,8 @@ test.each(["source", "cooperative"] as const)(
   "program admission preserves %s interruption metadata in adapter context",
   async (admission) => {
     const contexts: ProcessContext[] = [];
-    const runtime = create({ processHost: processHost() });
+    const host = supervisedHost(processHost());
+    const runtime = create({ processHost: host.processHost });
     runtime.registerAdapter("test", (context) => {
       contexts.push(context);
       return { terminate() {} };
@@ -589,7 +596,7 @@ test.each(["source", "cooperative"] as const)(
         ? { adapter: "test", source: bytes }
         : { adapter: "test", module: emptyModule, cooperative: true },
     );
-    const supervisor = await (await runtime.processes()).ready();
+    const supervisor = await host.supervisor(runtime);
     const root = supervisor.createRoot();
     const child = supervisor.reserveSpawn(root, {
       executable: "/app",
@@ -1027,7 +1034,8 @@ test("disposal owns late adapter launch completion and asynchronous handle termi
     releaseStop = resolve;
   });
   let stops = 0;
-  const runtime = create({ processHost: processHost() });
+  const host = supervisedHost(processHost());
+  const runtime = create({ processHost: host.processHost });
   runtime.registerAdapter("delayed", async () => {
     entered();
     await launchGate;
@@ -1040,8 +1048,8 @@ test("disposal owns late adapter launch completion and asynchronous handle termi
     };
   });
   runtime.registerProgram("/app", { adapter: "delayed", module: emptyModule, cooperative: true });
-  const service = await runtime.processes();
-  const supervisor = await service.ready();
+  await runtime.processes();
+  const supervisor = await host.supervisor(runtime);
   const root = supervisor.createRoot();
   const child = supervisor.reserveSpawn(root, {
     executable: "/app",
@@ -1077,9 +1085,10 @@ test("disposal owns late adapter launch completion and asynchronous handle termi
 });
 
 test.each(["running", "late"] as const)(
-  "disposal fences default-host filesystem sections before stopping a %s custom adapter",
+  "disposal fences browser-broker filesystem sections before stopping a %s custom adapter",
   async (timing) => {
-    const runtime = create();
+    const host = supervisedHost();
+    const runtime = create({ processHost: host.processHost });
     const identity = runtime.filesystem.createIdentity();
     let entered!: () => void;
     let releaseLaunch!: () => void;
@@ -1104,7 +1113,7 @@ test.each(["running", "late"] as const)(
       };
     });
     runtime.registerProgram("/app", { adapter: "test", module: emptyModule, cooperative: true });
-    const supervisor = await (await runtime.processes()).ready();
+    const supervisor = await host.supervisor(runtime);
     const root = supervisor.createRoot();
     const child = supervisor.reserveSpawn(root, {
       executable: "/app",
@@ -1143,14 +1152,15 @@ test.each(["running", "late"] as const)(
 
 test("a custom adapter can stop normally before page disposal without a disposal fence", async () => {
   let stops = 0;
-  const runtime = create({ processHost: processHost() });
+  const host = supervisedHost(processHost());
+  const runtime = create({ processHost: host.processHost });
   runtime.registerAdapter("test", () => ({
     terminate() {
       stops++;
     },
   }));
   runtime.registerProgram("/app", { adapter: "test", module: emptyModule, cooperative: true });
-  const supervisor = await (await runtime.processes()).ready();
+  const supervisor = await host.supervisor(runtime);
   const root = supervisor.createRoot();
   const child = supervisor.reserveSpawn(root, {
     executable: "/app",
@@ -1196,8 +1206,9 @@ test("a rejected disposal fence retains consumers, relays, filesystem ownership,
     import { kernelWorkerClass } from ${JSON.stringify(new URL("./fixtures/runtime-kernel-worker.ts", import.meta.url).href)};
     let filesystemStops = 0, consumerStops = 0, relayStops = 0, networkStops = 0;
     globalThis.Worker = kernelWorkerClass({ seed: ["/app"], onStop: () => filesystemStops++ });
+    let supervisor;
     const runtime = createRuntime({ workers: { fs: "https://example.test/fs.js" }, processHost: options => {
-      const supervisor = new ProcessSupervisor({ registry: options.registry, table: options.table, launch: options.launch });
+      supervisor = new ProcessSupervisor({ registry: options.registry, table: options.table, launch: options.launch });
       return { ready: async () => supervisor, suspend: () => supervisor.dispose(),
         quiesce: async () => { throw new Error("fence failed"); }, dispose: async () => { relayStops++; } };
     } });
@@ -1206,7 +1217,7 @@ test("a rejected disposal fence retains consumers, relays, filesystem ownership,
     helper.handle({ type: "tcp-listen", id: 1, port: 32146, host: "localhost", reply: new SharedArrayBuffer(12) });
     runtime.registerAdapter("test", () => ({ terminate() { consumerStops++; } }));
     runtime.registerProgram("/app", { adapter: "test", module: new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0])), cooperative: true });
-    const supervisor = await (await runtime.processes()).ready();
+    await runtime.processes();
     const root = supervisor.createRoot();
     const child = supervisor.reserveSpawn(root, { executable: "/app", argv: [], env: {}, cwd: "/", job: 0, fds: [] });
     await supervisor.start(child);
@@ -1671,17 +1682,17 @@ for (const reuseDefinition of [false, true])
       return { terminate() {} };
     };
     let registry: Parameters<NonNullable<RuntimeOptions["processHost"]>>[0]["registry"] | undefined;
-    const factory = processHost();
+    const host = supervisedHost(processHost());
     const runtime = create({
       processHost: (options) => {
         registry = options.registry;
-        return factory(options);
+        return host.processHost(options);
       },
     });
     const removeAdapter = runtime.registerAdapter("test", launcher);
     const definition = { adapter: "test", module: emptyModule, cooperative: true } as const;
     const removeProgram = runtime.registerProgram("/app", definition);
-    const service = await runtime.processes();
+    await runtime.processes();
     removeProgram();
     removeAdapter();
     expect(registry!.has("/app")).toBe(false);
@@ -1694,7 +1705,7 @@ for (const reuseDefinition of [false, true])
     removeAdapter();
     removeProgram();
     expect((await registry!.resolve("/app")).module).toBe(replacement);
-    const supervisor = await service.ready();
+    const supervisor = await host.supervisor(runtime);
     const root = supervisor.createRoot();
     const child = supervisor.reserveSpawn(root, {
       executable: "/app",
@@ -1728,7 +1739,8 @@ test("unregistering programs and adapters leaves running and accepted launch han
   });
   const contexts: ProcessContext[] = [];
   const stops: string[] = [];
-  const runtime = create({ processHost: processHost() });
+  const host = supervisedHost(processHost());
+  const runtime = create({ processHost: host.processHost });
   const removeAdapter = runtime.registerAdapter("test", async (context) => {
     contexts.push(context);
     entered();
@@ -1744,7 +1756,7 @@ test("unregistering programs and adapters leaves running and accepted launch han
     module: emptyModule,
     cooperative: true,
   });
-  const supervisor = await (await runtime.processes()).ready();
+  const supervisor = await host.supervisor(runtime);
   const root = supervisor.createRoot();
   const request = { executable: "/app", argv: [], env: {}, cwd: "/", job: 0, fds: [] };
   const original = supervisor.reserveSpawn(root, request);
@@ -1820,7 +1832,8 @@ test.each(["bun", "bin/bun", "/", "/bin/../bun", "/bin/./bun", "/bin//bun", "/bi
 );
 
 test("runtime spawn and PATH metadata agree on live canonical executable files", async () => {
-  const runtime = create();
+  const host = supervisedHost();
+  const runtime = create({ processHost: host.processHost });
   let launches = 0,
     loads = 0;
   runtime.registerAdapter("test", (context) => {
@@ -1837,7 +1850,7 @@ test("runtime spawn and PATH metadata agree on live canonical executable files",
     },
     cooperative: true,
   });
-  const supervisor = await (await runtime.processes()).ready();
+  const supervisor = await host.supervisor(runtime);
   const root = supervisor.createRoot();
   async function spawn(executable: string, cwd = "/") {
     const child = supervisor.reserveSpawn(root, {
@@ -1892,7 +1905,8 @@ test("runtime spawn and PATH metadata agree on live canonical executable files",
 });
 
 test("runtime launch executes a shebang file through its registered interpreter", async () => {
-  const runtime = create({ processHost: processHost() });
+  const host = supervisedHost(processHost());
+  const runtime = create({ processHost: host.processHost });
   let argv: string[] | undefined;
   runtime.registerAdapter("interpreter", (context) => {
     argv = context.request.argv;
@@ -1910,7 +1924,7 @@ test("runtime launch executes a shebang file through its registered interpreter"
     module: emptyModule,
     cooperative: true,
   });
-  const supervisor = await (await runtime.processes()).ready();
+  const supervisor = await host.supervisor(runtime);
   const root = supervisor.createRoot();
   const pid = supervisor.reserveSpawn(root, {
     executable: "./script",
@@ -1935,7 +1949,8 @@ for (const [executable, error, code] of [
   ["/bin/test-guest/../test-guest", "ENOTDIR", 20],
 ] as const)
   test(`runtime preserves real filesystem traversal constraints for ${executable}`, async () => {
-    const runtime = create();
+    const host = supervisedHost();
+    const runtime = create({ processHost: host.processHost });
     let loads = 0,
       launches = 0;
     runtime.registerAdapter("test", (context) => {
@@ -1952,7 +1967,7 @@ for (const [executable, error, code] of [
       },
       cooperative: true,
     });
-    const supervisor = await (await runtime.processes()).ready();
+    const supervisor = await host.supervisor(runtime);
     const root = supervisor.createRoot();
     const pid = supervisor.reserveSpawn(root, {
       executable,
@@ -1974,7 +1989,8 @@ for (const [executable, error, code] of [
   });
 
 test("an unrelated failed mutation cannot reject a later valid executable admission", async () => {
-  const runtime = create({ processHost: processHost() });
+  const host = supervisedHost(processHost());
+  const runtime = create({ processHost: host.processHost });
   let loads = 0;
   runtime.registerAdapter("test", (context) => {
     context.exit(23);
@@ -1997,7 +2013,7 @@ test("an unrelated failed mutation cannot reject a later valid executable admiss
     failure = error;
   }
   expect(failure).toBeDefined();
-  const supervisor = await (await runtime.processes()).ready();
+  const supervisor = await host.supervisor(runtime);
   const root = supervisor.createRoot();
   const pid = supervisor.reserveSpawn(root, {
     executable: "/bin/test-guest",
@@ -2017,7 +2033,8 @@ test("an unrelated failed mutation cannot reject a later valid executable admiss
 test("source registrations compile once across concurrent spawns and replace by lease", async () => {
   const modules: WebAssembly.Module[] = [];
   let loads = 0;
-  const runtime = create({ processHost: processHost() });
+  const host = supervisedHost(processHost());
+  const runtime = create({ processHost: host.processHost });
   runtime.registerAdapter("test", (context) => {
     modules.push(context.module);
     new WebAssembly.Instance(context.module, { runtime_proc: { __waffle_fatal: () => 0 } });
@@ -2034,7 +2051,7 @@ test("source registrations compile once across concurrent spawns and replace by 
       },
     });
   const remove = register(bytes);
-  const supervisor = await (await runtime.processes()).ready();
+  const supervisor = await host.supervisor(runtime);
   const root = supervisor.createRoot();
   const spawn = async () => {
     const pid = supervisor.reserveSpawn(root, {

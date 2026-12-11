@@ -57,6 +57,8 @@ export interface InodeStat {
   readonly atimeNs: bigint;
   readonly mtimeNs: bigint;
   readonly ctimeNs: bigint;
+  /** A character device's number in musl's `dev_t` layout; absent for every other inode. */
+  readonly rdev?: bigint;
   readonly inodeSealed?: boolean;
   readonly treeSealed?: boolean;
   readonly version: InodeVersion;
@@ -341,6 +343,8 @@ export interface InodeRecord {
   readonly treeSealed: boolean;
   readonly magicLink?: boolean;
   readonly deviceId?: string;
+  /** A character device's number in musl's `dev_t` layout; absent for every other inode. */
+  readonly rdev?: bigint;
 }
 
 export interface LookupResult {
