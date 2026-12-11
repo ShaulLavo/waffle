@@ -721,7 +721,25 @@ export function admitDriverDescription(
 ): DescriptionAdmission | undefined {
   if (!driver.openDescription) return undefined
   const access = descriptionAccessOf(options)
-  return { access, admitted: driver.openDescription(caller, inode, access) }
+  return {
+    access,
+    admitted: callOpenDescription(driver.openDescription, driver, caller, inode, access),
+  }
+}
+
+/** Call `hook`, turning a synchronous throw into a rejection so every caller cleans up one way. */
+function callOpenDescription(
+  hook: NonNullable<FilesystemDriver["openDescription"]>,
+  driver: FilesystemDriver,
+  caller: CallerContext,
+  inode: InodeId,
+  access: DescriptionAccess,
+): Promise<void> {
+  try {
+    return hook.call(driver, caller, inode, access)
+  } catch (err) {
+    return Promise.reject(err)
+  }
 }
 
 /** What a kernel open asks of the file it reaches, for the shared open rules. */

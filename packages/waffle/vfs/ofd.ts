@@ -245,11 +245,26 @@ async function finishFinalOfdRelease(host: OfdHost, shared: SharedOfdState): Pro
   if (!shared.closingFinal || shared.inFlightOps > 0 || shared.finalReleaseDone) return
   shared.finalReleaseDone = true
   shared.rendered = undefined
+  if (shared.description)
+    closeDriverDescription(shared.mount.driver, shared.inode, shared.description)
+  shared.mount.driver.releaseOpen(shared.inode)
+  await host.releaseMountRef(shared.mount.id)
+}
+
+/**
+ * Run the driver's `closeDescription`, dropping any error it throws. As Linux's `__fput` ignores
+ * `->release()`, the close and any operation still in flight keep their own results, and the VFS
+ * has no channel that reports driver errors.
+ */
+function closeDriverDescription(
+  driver: FilesystemDriver,
+  inode: InodeId,
+  access: DescriptionAccess,
+): void {
   try {
-    if (shared.description) shared.mount.driver.closeDescription?.(shared.inode, shared.description)
-  } finally {
-    shared.mount.driver.releaseOpen(shared.inode)
-    await host.releaseMountRef(shared.mount.id)
+    driver.closeDescription?.(inode, access)
+  } catch {
+    // Dropped: see above.
   }
 }
 

@@ -496,6 +496,8 @@ export interface AppliedMutation {
  * Canonical driver boundary (Spec Section 3.2).
  * VFS owns traversal, credentials, mounts, OFDs, locks and watch routing;
  * drivers own inode/directory storage and backing I/O.
+ * Drivers are leaves: the engine calls them inside its own serialized mutations and open paths,
+ * so no driver method may call back into the VFS.
  */
 export interface FilesystemDriver {
   readonly kind: "tmpfs" | "diskfs" | "procfs" | "devfs"
@@ -552,15 +554,17 @@ export interface FilesystemDriver {
 
   /**
    * A new open file description of `inode`, of any kind, awaited before the VFS builds it; a
-   * rejection fails the open. `access` is the description's access as of the open. An `O_CREAT`
-   * open awaits it inside the engine's namespace mutation, so it must not call back into the VFS.
+   * rejection or a synchronous throw fails the open. `access` is the description's access as of
+   * the open. An `O_CREAT` open awaits it inside the engine's namespace mutation.
    * Descriptions shared by `dup`, fork, spawn or descriptor passing call neither hook, and reads or
    * writes made outside a description (rooted `readFile`, archive maps) never pass through it.
    */
   openDescription?(context: CallerContext, inode: InodeId, access: DescriptionAccess): Promise<void>
   /**
-   * The final close of a description `openDescription` admitted, with the same `access`. It must
-   * not throw; if it does, the VFS still releases the description and the close reports the error.
+   * The final close of a description `openDescription` admitted, with the same `access`. As
+   * Linux's `->release()`, its outcome is ignored: an error it throws is dropped, neither `close`
+   * nor an operation still in flight fails, and the release always completes. The VFS has no
+   * channel for driver errors, so a driver that must report close-time failures does so itself.
    */
   closeDescription?(inode: InodeId, access: DescriptionAccess): void
 
