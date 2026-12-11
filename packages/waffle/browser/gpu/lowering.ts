@@ -9,7 +9,7 @@ import {
   type WireObject,
   type WireValue,
 } from "./codec.js"
-import { HandleTable, objectKind } from "./handles.js"
+import { type HandleTable, objectKind } from "./handles.js"
 import { GpuCallError, GpuProtocolError } from "./protocol.js"
 import { GpuStructName, GpuWireType } from "./wire-names.js"
 

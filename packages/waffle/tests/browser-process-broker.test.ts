@@ -56,7 +56,7 @@ import {
   readOutcome,
 } from "../proc/outcome.js"
 import {
-  PipeEndpoint,
+  type PipeEndpoint,
   PipeErrno,
   PipePublicationRegistry,
   type PipeReservation,

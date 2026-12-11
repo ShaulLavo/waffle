@@ -130,7 +130,7 @@ export class ThreadRegressionObservations {
   }
   retired(tid: number): boolean {
     const guest = this.guests.get(tid)
-    return !!guest && this.stopped.has(guest.worker)
+    return guest !== undefined && this.stopped.has(guest.worker)
   }
   entries(tid: number): number | undefined {
     return this.guests.get(tid)?.enters
