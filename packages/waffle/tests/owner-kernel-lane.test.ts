@@ -31,7 +31,7 @@ const LANE = 7
 const cleanup: (() => unknown)[] = []
 
 afterEach(async () => {
-  for (const step of cleanup.splice(0).reverse()) await step()
+  for (const step of cleanup.splice(0).toReversed()) await step()
 })
 
 /** A deferred reply the test releases. */
@@ -241,7 +241,7 @@ test("an exit after loss stays pending until the kernel stop, and a clone fails 
   expect((error as KernelLaneLost).published).toBe(false)
   await until(() => steps.includes("held"))
   expect(exited).toBe(false)
-  owner.stopped()
+  await owner.stopped()
   await exiting
   expect(exited).toBe(true)
   expect(lane.served).toEqual([])

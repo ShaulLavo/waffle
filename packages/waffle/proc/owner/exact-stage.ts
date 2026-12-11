@@ -657,7 +657,8 @@ export function planExactStage(
   actions: readonly StageFileAction[] | undefined,
 ): ExactStagePlan {
   const state = seedExactState(bindings, resources)
-  const sourceKernelFds = Array.from(state.usedKernelFds).sort((a, b) => a - b)
+  const sourceKernelFds = Array.from(state.usedKernelFds)
+  sourceKernelFds.sort((a, b) => a - b)
   const list = actions ?? []
   const lastOpen = lastOpenActionIndex(list)
   const initialGuestFds = lastOpen >= 0 ? buildInitialGuestFds(bindings, resources) : undefined

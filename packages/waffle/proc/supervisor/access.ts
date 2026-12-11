@@ -7,7 +7,8 @@ import { type CommandPrograms, ProcessErrno, ProcessError } from "../types.js"
 
 /** Both process adapters expose the same signed WASI result for admission errors. */
 export function executableAccessResult(error: unknown): number {
-  const code = (error as { code?: string } | null)?.code
+  const code =
+    typeof error === "object" && error !== null && "code" in error ? error.code : undefined
   switch (code) {
     case ErrnoName.ENOENT:
       return -44

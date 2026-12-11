@@ -195,7 +195,7 @@ async function run(
     await workersRetired(closes)
     assert.equal(workers.closed, workers.created, "native Worker close events")
     await page.close()
-    return { result, ...workers, requested: Array.from(requested).sort() }
+    return { result, ...workers, requested: Array.from(requested).toSorted() }
   } finally {
     try {
       await context?.close()

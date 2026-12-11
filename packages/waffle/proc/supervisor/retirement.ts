@@ -565,10 +565,13 @@ export class ProcessRetirement {
         this.failRetirementFence(record, error)
       }
     }
-    if (!fenceFailed) {
-      if (quiescence) void quiescence.then(safe, (error) => this.failRetirementFence(record, error))
-      else safe()
+    if (fenceFailed) {
+      // The retirement already failed closed; a later rejection of its fence adds nothing to report.
+      if (quiescence) void quiescence.catch(() => {})
+      return
     }
+    if (quiescence) void quiescence.then(safe, (error) => this.failRetirementFence(record, error))
+    else safe()
   }
   private finalizePublishedRecord(
     record: ProcessRecord,
@@ -673,7 +676,11 @@ export class ProcessRetirement {
     const processQuiesce = this.processQuiescence.get(record.pid)
     this.processQuiescence.delete(record.pid)
     const pending: Promise<void>[] = []
-    this.collectHostQuiescence(record.pid, Boolean(processQuiesce || owned), pending)
+    this.collectHostQuiescence(
+      record.pid,
+      processQuiesce !== undefined || owned !== undefined,
+      pending,
+    )
     if (processQuiesce) pending.push(processQuiesce)
     if (owned) pending.push(owned)
     if (pending.length === 0) return undefined

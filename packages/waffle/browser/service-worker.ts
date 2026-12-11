@@ -139,6 +139,10 @@ export function createPreviewServiceWorker(options: PreviewServiceWorkerOptions)
               )
             else body.error(new TypeError(msg.message))
             return
+          case PreviewFrame.Ping:
+          case PreviewFrame.Pong:
+            // Liveness frames travel on the page channel, never on a request port.
+            return
         }
       }
       try {

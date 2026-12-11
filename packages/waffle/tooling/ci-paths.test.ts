@@ -1144,7 +1144,7 @@ test("reusable threads-fixture workflow keeps its standalone producer contract",
   if (!Array.isArray(threadsProducer.steps)) throw new Error("expected threads producer steps")
   const threadsSteps = threadsProducer.steps.map(record)
   const triggers = record(threadsWorkflow.on)
-  expect(Object.keys(triggers).sort()).toEqual(["workflow_call", "workflow_dispatch"])
+  expect(Object.keys(triggers).toSorted()).toEqual(["workflow_call", "workflow_dispatch"])
   expect(String(record(threadsWorkflow.concurrency).group)).not.toBe(
     String(record(workflow.concurrency).group),
   )

@@ -84,6 +84,8 @@ import {
 } from "./page-replies.js"
 import {
   KernelRequestType,
+  kernelRequestGuard,
+  type KernelRequestOf,
   type KernelWorkerInitConfig,
   type KernelWorkerInitResult,
   type KernelEventSink,
@@ -93,8 +95,18 @@ import {
   type RemoteValue,
 } from "./protocol.js"
 import { RemoteObjectTable } from "./remote-objects.js"
-import { SocketReservationTracker } from "./socket-reservations.js"
-import { SocketScopeRegistry, unlinkSocketEntry } from "./socket-scopes.js"
+import { SocketDropSequence } from "./socket-drop-sequence.js"
+import {
+  SocketReservationTracker,
+  isSocketReservationRequest,
+  type SocketReservationRequest,
+} from "./socket-reservations.js"
+import {
+  SocketScopeRegistry,
+  isSocketScopeRequest,
+  unlinkSocketEntry,
+  type SocketScopeRequest,
+} from "./socket-scopes.js"
 import {
   WorkspaceTakeover,
   askPageRelease,
@@ -124,6 +136,36 @@ const UNJOINED_REQUESTS: ReadonlySet<KernelWorkerRequest["type"]> = new Set([
   KernelRequestType.DISPOSE,
   KernelRequestType.END_PARKED_WAITS,
 ])
+
+/** The requests `dispatchSpecRequest` answers. */
+const SPEC_REQUESTS = [
+  KernelRequestType.ROOT_OPEN,
+  KernelRequestType.OBJECT_CALL,
+  KernelRequestType.OBJECT_RELEASE,
+  KernelRequestType.RECONCILE,
+  KernelRequestType.MOUNT_ADD,
+  KernelRequestType.MOUNT_BIND,
+  KernelRequestType.MOUNT_REMOVE,
+  KernelRequestType.VIEW_PORT,
+] as const
+type SpecRequest = KernelRequestOf<(typeof SPEC_REQUESTS)[number]>
+const isSpecRequest = kernelRequestGuard(SPEC_REQUESTS)
+
+/** Requests `dispatchRequest` answers itself before it routes to an owner. */
+type PreflightRequest = KernelRequestOf<
+  | typeof KernelRequestType.INIT
+  | typeof KernelRequestType.DISPOSE
+  | typeof KernelRequestType.END_PARKED_WAITS
+  | typeof KernelRequestType.ANSWER_PAGE_REQUEST
+  | typeof KernelRequestType.MOUNT_LIST
+  | typeof KernelRequestType.DRAIN
+>
+
+/** Lanes, processes, files, executables, watches and socket paths: the host's own requests. */
+type HostRequest = Exclude<
+  KernelWorkerRequest,
+  PreflightRequest | SpecRequest | SocketReservationRequest | SocketScopeRequest
+>
 
 function bytePathText(path: BytePath): string {
   return typeof path === "string" ? path : decodePathBytes(path)
@@ -155,6 +197,8 @@ export class VfsKernelWorkerHost {
   private readonly procfs: ProcfsSource
   private devfsBootTimeNs = BigInt(Date.now()) * 1_000_000n
   private readonly socketReservations: SocketReservationTracker
+  /** The numbers of the socket drop events, published to the page's routers. */
+  private readonly socketDrops = new SocketDropSequence()
   private tmpfsBudget = new TmpfsBudget(DEFAULT_TMPFS_BUDGET_BYTES)
   private readonly mountedDisks: MountedDiskHandle[] = []
   /** Unmounted volumes a detached reference still holds, each with the retirement closing it. */
@@ -232,13 +276,13 @@ export class VfsKernelWorkerHost {
     // device drops would cost every close a message nobody reads.
     const onLastFdClosed = (drop: LastRefDrop) => {
       if (this.disposed || drop.kind !== OfdResourceKind.SOCKET_END) return
-      this.emitEvent?.({ type: "last-fd-closed", drop })
+      this.postSocketDrop("last-fd-closed", drop)
     }
     const onLastRef = (drop: LastRefDrop) => {
       if (this.disposed) return
       if (drop.cursor !== undefined) this.cursors.ended(drop.descriptionId, drop.cursor)
       if (drop.kind !== OfdResourceKind.SOCKET_END) return
-      this.emitEvent?.({ type: "last-ref-drop", drop })
+      this.postSocketDrop("last-ref-drop", drop)
     }
     this.processTable = new FsContextTable(this.engine, {
       // `/proc` reads the same clock: start times, `uptime` and `btime` share one boot.
@@ -267,6 +311,7 @@ export class VfsKernelWorkerHost {
     this.socketReservations = new SocketReservationTracker({
       processTable: this.processTable,
       pinRegistry: this.pinRegistry,
+      drops: this.socketDrops,
       onLastFdClosed,
       onLastRef,
     })
@@ -357,6 +402,17 @@ export class VfsKernelWorkerHost {
     await this.dispatcher.drain()
   }
 
+  /**
+   * Post a socket drop event numbered in `socketDrops`, then publish the number, both inside the
+   * close that caused the drop, so the page's router holds a later call until it applied the
+   * drop. A post that throws publishes nothing, so no call waits on an event the page never gets.
+   */
+  private postSocketDrop(type: "last-fd-closed" | "last-ref-drop", drop: LastRefDrop): void {
+    const sequence = this.socketDrops.next()
+    this.emitEvent?.({ type, drop, sequence })
+    this.socketDrops.publish(sequence)
+  }
+
   private async dispatchRequest(req: KernelWorkerRequest): Promise<HandledRequest> {
     if (req.type === KernelRequestType.INIT) {
       this.initPromise = this.init(req.config)
@@ -393,13 +449,14 @@ export class VfsKernelWorkerHost {
       await this.joinAdmitted()
       return { response: { id: req.id, ok: true } }
     }
-    const result = (await this.dispatchSpecRequest(req)) ?? this.socketReservations.dispatch(req)
-    if (result) return result
+    if (isSpecRequest(req)) return this.dispatchSpecRequest(req)
+    if (isSocketReservationRequest(req)) return this.socketReservations.dispatch(req)
+    if (isSocketScopeRequest(req)) return this.socketScopes.dispatch(req)
     return this.dispatchHostRequest(req)
   }
 
   /** Spec §12 runtime surface: roots and their objects, mounts, reconcile, view ports. */
-  private async dispatchSpecRequest(req: KernelWorkerRequest): Promise<HandledRequest | undefined> {
+  private async dispatchSpecRequest(req: SpecRequest): Promise<HandledRequest> {
     switch (req.type) {
       case KernelRequestType.ROOT_OPEN:
         return this.remoteReply(
@@ -422,8 +479,6 @@ export class VfsKernelWorkerHost {
       case KernelRequestType.VIEW_PORT:
         await this.openViewPort(req)
         return ok(req.id)
-      default:
-        return undefined
     }
   }
 
@@ -432,15 +487,12 @@ export class VfsKernelWorkerHost {
     return ok(id, value, () => this.remote.discardUndelivered(value))
   }
 
-  private async dispatchHostRequest(req: KernelWorkerRequest): Promise<HandledRequest> {
+  private async dispatchHostRequest(req: HostRequest): Promise<HandledRequest> {
     switch (req.type) {
       case KernelRequestType.ADMIT_LANE:
         return this.admitLane(req.id, req.context, req.caller)
       case KernelRequestType.SERVE_KERNEL_ENDPOINTS:
         this.endpointHolds.serve()
-        return ok(req.id)
-      case KernelRequestType.ANSWER_PAGE_REQUEST:
-        this.page.answered(req.request, req.value)
         return ok(req.id)
       case KernelRequestType.ATTACH_LANE: {
         let registered = false
@@ -608,9 +660,10 @@ export class VfsKernelWorkerHost {
       case KernelRequestType.SYNC:
         return ok(req.id, await this.engine.syncAll())
     }
-    const scopeHandled = await this.socketScopes.dispatch(req)
-    if (scopeHandled) return scopeHandled
-    throw new VfsErrnoError(Errno.ENOTSUP, `Unknown kernel request ${req.type}`)
+    // Every known request has returned by now; a page speaking another protocol is refused.
+    const exhaustive: never = req
+    const unknown: { readonly type: string } = exhaustive
+    throw new VfsErrnoError(Errno.ENOTSUP, `Unknown kernel request ${unknown.type}`)
   }
 
   private async openPublicRoot(path: BytePath, options?: RootOptions): Promise<RootedFilesystem> {

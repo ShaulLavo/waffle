@@ -6,7 +6,7 @@ const allRights = (1n << 29n) - 1n
 const encoder = new TextEncoder()
 const cleanup: (() => void)[] = []
 afterEach(() => {
-  for (const stop of cleanup.splice(0).reverse()) stop()
+  for (const stop of cleanup.splice(0).toReversed()) stop()
 })
 
 function host(preopens: Record<string, string> = { "/": "/" }) {

@@ -668,6 +668,8 @@ export type KernelWorkerRequest =
       readonly type: typeof KernelRequestType.REGISTER_PIN_TABLE
       readonly tableId: number
       readonly sab: SharedArrayBuffer
+      /** The router's one-word drop sequence the kernel publishes into (`SocketDropSequence`). */
+      readonly drops: SharedArrayBuffer
     }
   | {
       readonly id: number
@@ -735,6 +737,23 @@ export type KernelWorkerRequest =
   | { readonly id: number; readonly type: typeof KernelRequestType.END_PARKED_WAITS }
   | { readonly id: number; readonly type: typeof KernelRequestType.DISPOSE }
 
+/** The kernel requests whose `type` is one of `T`. */
+export type KernelRequestOf<T extends KernelWorkerRequest["type"]> = Extract<
+  KernelWorkerRequest,
+  { readonly type: T }
+>
+
+/**
+ * A guard for one owner's subset of kernel requests, so each owner's dispatch switch covers
+ * exactly its own requests and the dispatcher narrows what remains by exclusion.
+ */
+export function kernelRequestGuard<T extends KernelWorkerRequest["type"]>(
+  types: readonly T[],
+): (req: KernelWorkerRequest) => req is KernelRequestOf<T> {
+  const members: ReadonlySet<string> = new Set(types)
+  return (req): req is KernelRequestOf<T> => members.has(req.type)
+}
+
 /**
  * `init`'s answer. `rootBackend`: where the diskfs root at `/` is stored, which the catalog may
  * choose over the requested storage; absent without a diskfs root. Unless it is `"opfs"`, the
@@ -790,11 +809,15 @@ interface HostReleaseRequestNotification {
 interface HostLastFdClosedNotification {
   readonly type: "last-fd-closed"
   readonly drop: LastRefDrop
+  /** The drop's number in `SocketDropSequence`, published before this event posts. */
+  readonly sequence: number
 }
 
 interface HostLastRefDropNotification {
   readonly type: "last-ref-drop"
   readonly drop: LastRefDrop
+  /** The drop's number in `SocketDropSequence`, published before this event posts. */
+  readonly sequence: number
 }
 
 /** The notifications the kernel sends the page about the pipe rings it holds. */

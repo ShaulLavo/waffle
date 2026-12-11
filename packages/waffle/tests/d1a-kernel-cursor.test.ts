@@ -24,7 +24,7 @@ const decoder = new TextDecoder()
 const cleanup: (() => Promise<void> | void)[] = []
 
 afterEach(async () => {
-  for (const stop of cleanup.splice(0).reverse()) await stop()
+  for (const stop of cleanup.splice(0).toReversed()) await stop()
 })
 
 function track<T>(value: T, dispose: (item: T) => Promise<void> | void): T {

@@ -519,7 +519,8 @@ export class OpfsIoWorkerEngine {
   }
 
   private flushTouchedExtents(): void {
-    const touched = Array.from(this.touchedExtents).sort((a, b) => a - b)
+    const touched = Array.from(this.touchedExtents)
+    touched.sort((a, b) => a - b)
     for (const extId of touched) {
       const existing = this.extentHandles.get(extId)
       if (!existing || !existing.dirty) continue

@@ -14,7 +14,7 @@ function clean(value: unknown): unknown {
   if (!object(value)) return value
   return Object.fromEntries(
     Object.keys(value)
-      .sort()
+      .toSorted()
       .filter((key) => !["start", "end", "raw", "comments"].includes(key))
       .map((key) => [key, clean(value[key])]),
   )

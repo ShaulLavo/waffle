@@ -19,7 +19,7 @@ import { atomicHost } from "./fixtures/wasi-atomic-host"
 
 const cleanups: (() => unknown)[] = []
 afterEach(async () => {
-  for (const cleanup of cleanups.splice(0).reverse()) await cleanup()
+  for (const cleanup of cleanups.splice(0).toReversed()) await cleanup()
 })
 const encode = (value: string) => new TextEncoder().encode(value)
 const decode = (value: Uint8Array | undefined) => new TextDecoder().decode(value)
@@ -316,7 +316,7 @@ test("serialized append requests choose EOF with their writes and return each wr
   ])
   const ordered = results
     .map((result, index) => ({ ...result, text: ["first", "second"][index]! }))
-    .sort((x, y) => x.offset - y.offset)
+    .toSorted((x, y) => x.offset - y.offset)
   expect(ordered[0]!.offset).toBe(4 + ordered[0]!.written)
   expect(ordered[1]!.offset).toBe(4 + ordered[0]!.written + ordered[1]!.written)
   const check = await first.open("/shared", { access: "read" })
