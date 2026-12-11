@@ -112,10 +112,13 @@ export const PROCESS_ARBITER = PROCESS_ID + 12;
 export const PROCESS_RUN_STATE = PROCESS_ID + 13;
 /**
  * The filesystem context key the image on this row runs in, written by the owner turn that binds
- * it: spawn and fork commit, exec commit, root registration. 0 names no context. A change of
- * this word marks a new image for `/proc` readers. Zeroed on row reuse.
+ * it: spawn and fork commit, exec commit, root registration. `NO_CONTEXT` until then, and for a
+ * fork child that exits without exec. A change of this word marks a new image for `/proc`
+ * readers. Zeroed on row reuse.
  */
 export const PROCESS_CONTEXT = PROCESS_ID + 14;
+/** The `PROCESS_CONTEXT` value of a row that names no filesystem context. */
+export const NO_CONTEXT = 0;
 export const PROCESS_WORDS = PROCESS_ID + 15;
 
 /** Values of `PROCESS_RUN_STATE`. An exited process's state comes from its outcome instead. */

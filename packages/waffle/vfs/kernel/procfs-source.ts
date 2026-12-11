@@ -69,12 +69,14 @@ export class ProcfsSource implements ProcfsHooks {
   listPids(): readonly number[] {
     const rows = this.rows;
     if (!rows) return [];
-    return Array.from(this.directories.values()).flatMap((directory) =>
-      rows.procRowPids(directory).filter((pid) => {
-        const row = rows.captureProcRow(directory, pid);
-        return row !== undefined && this.viewOf(rows, directory, row) !== undefined;
-      }),
-    );
+    return Array.from(this.directories.values()).flatMap((directory) => {
+      // One walk of the table per listing; a borrowed view finds its parent in the same capture.
+      const captured = rows.captureProcRows(directory);
+      const byPid = new Map(captured.map((row) => [row.pid, row]));
+      return captured
+        .filter((row) => this.viewOf(rows, row, (pid) => byPid.get(pid)) !== undefined)
+        .map((row) => row.pid);
+    });
   }
 
   selfPid(caller: CallerContext): number | undefined {
@@ -107,7 +109,7 @@ export class ProcfsSource implements ProcfsHooks {
     directory: SharedArrayBuffer,
     row: ProcRow,
   ): ProcfsProcessSnapshot | undefined {
-    const view = this.viewOf(rows, directory, row);
+    const view = this.viewOf(rows, row, (pid) => rows.captureProcRow(directory, pid));
     if (!view) return undefined;
     const zombie = row.state === rows.ProcState.ZOMBIE;
     const { context, identity } = view;
@@ -137,23 +139,25 @@ export class ProcfsSource implements ProcfsHooks {
   }
 
   /**
-   * What `row` shows. Its own context, live or kept past its exit; a row that names none shows no
-   * image. A spawned child's context has no record until the page attaches its lane, after the
-   * owner already published the row. Until then it shows its parent's, as a Linux child shows
-   * its parent's image between `clone` and `execve`. The parent word is written once, at
-   * publication, so it names the spawner. With the spawner gone too, the row is not shown yet.
+   * What `row` shows: its own context, live or kept past its exit. A row with no record of its
+   * own yet shows its parent's, as a Linux child shows its parent's image between `clone` and
+   * `execve`: a spawned child before the page attaches its lane, a fork child that exits without
+   * exec. The parent word is written once, at publication, so it names the spawner. With no live
+   * parent, such as a root before the owner binds its context, the row is not shown yet.
    */
-  private viewOf(rows: ProcRows, directory: SharedArrayBuffer, row: ProcRow): RowView | undefined {
-    const own = this.contextOf(row.context);
+  private viewOf(
+    rows: ProcRows,
+    row: ProcRow,
+    rowOf: (pid: number) => ProcRow | undefined,
+  ): RowView | undefined {
+    const own = this.contextOf(rows, row.context);
     if (own)
       return { context: own, identity: identityOf(own), version: row.context, borrowed: false };
     // A context that already left still names its zombie; its descriptors are gone.
     const kept = this.left.get(row.context);
-    if (kept || row.context === 0) {
-      return { ...(kept ? { identity: kept } : {}), version: row.context, borrowed: false };
-    }
-    const parentRow = rows.captureProcRow(directory, row.ppid);
-    const parent = parentRow ? this.contextOf(parentRow.context) : undefined;
+    if (kept) return { identity: kept, version: row.context, borrowed: false };
+    const parentRow = rowOf(row.ppid);
+    const parent = parentRow ? this.contextOf(rows, parentRow.context) : undefined;
     if (!parentRow || !parent) return undefined;
     return {
       context: parent,
@@ -163,8 +167,8 @@ export class ProcfsSource implements ProcfsHooks {
     };
   }
 
-  private contextOf(context: number): FsContext | undefined {
-    return context === 0 ? undefined : this.contexts.getProcess(context);
+  private contextOf(rows: ProcRows, context: number): FsContext | undefined {
+    return context === rows.NO_CONTEXT ? undefined : this.contexts.getProcess(context);
   }
 
   /**
@@ -177,7 +181,9 @@ export class ProcfsSource implements ProcfsHooks {
     if (!rows) return;
     this.left.set(proc.context, identityOf(proc));
     const named = new Set(
-      Array.from(this.directories.values()).flatMap((directory) => rows.procRowContexts(directory)),
+      Array.from(this.directories.values()).flatMap((directory) =>
+        rows.captureProcRows(directory).map((row) => row.context),
+      ),
     );
     for (const context of this.left.keys()) {
       if (!named.has(context)) this.left.delete(context);

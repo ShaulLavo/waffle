@@ -1,8 +1,13 @@
 import { controlStore } from "../../core/control/cells.js";
 import {
+  activateDirectoryTerminalCredit,
   collectDirectoryProcess,
   confirmDirectoryProcess,
+  publishReservedDirectoryRow,
+  reserveDirectoryForkRow,
   reserveDirectoryProcess,
+  reserveDirectoryTerminalCredit,
+  RowPublishKind,
 } from "../../proc/directory.js";
 import type { RunState } from "../../proc/directory/admission.js";
 import { JobLifetime } from "../../proc/types.js";
@@ -23,6 +28,8 @@ export function procRows(rootPid: number, rootContext: number, capacity = 8) {
   const state = workerProcessState(root);
   return {
     directory: root.directory,
+    /** The root's own row, which the owner binds to its context at registration. */
+    root: root as Handle,
     /** Publish a live row for `pid`, a child of the root, running in `context`. */
     add(pid: number, context: number): Handle {
       const child = reserveDirectoryProcess(root, pid, rootPid, state.job, rootPid, state.jobSlot);
@@ -44,6 +51,20 @@ export function procRows(rootPid: number, rootContext: number, capacity = 8) {
         "thread",
       );
       return { ...process, ...row };
+    },
+    /**
+     * A fork child of the root that exits without exec, published as the owner's `FORK_EXIT`
+     * publishes it: a zombie whose row names no context.
+     */
+    forkExited(pid: number, code: number): Handle {
+      reserveDirectoryTerminalCredit(root.directory);
+      const { slot } = reserveDirectoryForkRow(root.directory, pid);
+      activateDirectoryTerminalCredit(root.directory);
+      const published = publishReservedDirectoryRow(root, slot, pid, {
+        kind: RowPublishKind.PRESET_OUTCOME,
+        outcome: { kind: "exited", code, status: code },
+      });
+      return { ...root, ...published };
     },
     /** The owner's exec commit: the row now names the successor's context. */
     bindContext,

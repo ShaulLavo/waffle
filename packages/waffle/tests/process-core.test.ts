@@ -1,5 +1,8 @@
 import { expect, setDefaultTimeout, test } from "bun:test";
 import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { ProcessContext, SpawnRequest } from "../proc/index.js";
 type ProcessSupervisor = import("../proc/index.js").ProcessSupervisor;
 import { isolatedProcess } from "./fixtures/isolated-process.js";
@@ -1160,6 +1163,21 @@ test("generic self-raise rejects out-of-range signals and KILL bypasses raw igno
   expect(requestSignal(context, 9).outcome).toEqual({ kind: "signaled", code: 9, status: 137 });
   supervisor.observeSignal(pid, 9);
   expect(supervisor.wait(root, pid)!.status).toBe(137);
+});
+
+test("the source-graph walk keeps a value import used only as a type, as Node does", () => {
+  const root = mkdtempSync(join(tmpdir(), "source-graph-"));
+  try {
+    writeFileSync(join(root, "thing.ts"), "export class Thing {}\n");
+    // tsc accepts this, but Node keeps the import and cannot resolve `./thing.js` from source.
+    writeFileSync(
+      join(root, "entry.ts"),
+      'import { Thing } from "./thing.js";\nexport type Named = Thing;\n',
+    );
+    expect(sourceGraphViolations(["entry.ts"], root)).toEqual(["entry.ts imports ./thing.js"]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("shared signal helper imports directly under Node strip-only TypeScript", () => {
