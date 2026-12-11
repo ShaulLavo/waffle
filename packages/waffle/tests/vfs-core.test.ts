@@ -1178,6 +1178,7 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
               comm: enc.encode("p"),
               cmdline: procCmd,
               exePath: enc.encode("/bin.wasm"),
+              started: 0,
               fds: [],
             }
           : undefined,
@@ -1302,6 +1303,7 @@ describe("VFS core: mounts, paths, permissions, OFDs, locks, virtual drivers, wa
               comm: enc.encode(`p${pid}`),
               cmdline: enc.encode(`p${pid}`),
               exePath: enc.encode("/bin/p"),
+              started: 0,
               fds: [],
             }
           : undefined,

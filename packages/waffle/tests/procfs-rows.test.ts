@@ -20,7 +20,12 @@ import type { VfsOpenFile } from "../vfs/ofd.js"
 import { ROOT_CALLER, type CallerContext } from "../vfs/types.js"
 import { procRows } from "./fixtures/proc-rows.js"
 import { makeS2a2OwnerEnv } from "./fixtures/s2a2-harness.ts"
-import { procfsKernelHost, type KernelRequestBody } from "./helpers/procfs-kernel.js"
+import {
+  kernelText,
+  mapProcRows,
+  procfsKernelHost,
+  type KernelRequestBody,
+} from "./helpers/procfs-kernel.js"
 
 // `/proc` renders from the process owner's rows: a row says which process a pid is, what state
 // it is in and which filesystem context runs its image. These tests write the rows the way the
@@ -53,16 +58,9 @@ async function kernel() {
       image: requestedImage(`/bin/${name}`, [name, "--flag"]),
     })
   }
-  const rows = procRows(ROOT, ROOT)
-  expect(
-    (await call({ type: "setProcessDirectory", root: ROOT, directory: rows.directory })).ok,
-  ).toBe(true)
+  const rows = await mapProcRows(call, ROOT)
   const child = rows.add(CHILD, FIRST)
-  const text = async (path: string) => {
-    const response = await call({ type: "readFile", path })
-    if (!response.ok) throw new Error(response.message)
-    return decoder.decode(response.result as Uint8Array)
-  }
+  const text = kernelText(call)
   const errno = async (body: KernelRequestBody) => {
     const response = await call(body)
     return response.ok ? undefined : response.errno

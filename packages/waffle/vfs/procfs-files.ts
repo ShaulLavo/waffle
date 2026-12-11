@@ -1,6 +1,5 @@
 import { concatBytes } from "./bytes.js"
 import type { ProcState } from "../proc/directory/procfs-rows.js"
-import { Signal } from "../proc/types.js"
 
 /**
  * What a `/proc/<pid>` file renders from: one consistent snapshot of the process. The byte
@@ -36,7 +35,7 @@ const BYTE_LETTER_N = 0x6e
 const NEWLINE = Uint8Array.of(BYTE_NEWLINE)
 
 /** Linux's `USER_HZ`: `stat` counts times in hundredths of a second. */
-export const CLOCK_TICKS_PER_SECOND = 100
+const CLOCK_TICKS_PER_SECOND = 100
 const MS_PER_SECOND = 1000
 /** A normal task's `task_prio` and `task_nice`, as `stat` prints them. */
 const NORMAL_PRIORITY = 20
@@ -48,6 +47,11 @@ const RLIM_INFINITY = 18446744073709551615n
 /** No controlling terminal: `stat` prints `tty_nr` 0 and `tpgid` -1. */
 const NO_TTY = 0
 const NO_TTY_PROCESS_GROUP = -1
+/**
+ * Linux's `SIGCHLD`, the signal a process's exit sends its parent: `stat`'s `exit_signal`. The
+ * process layer names it too, but `/proc` sits below that layer.
+ */
+const EXIT_SIGNAL_SIGCHLD = 17
 /** Without CPU accounting, a task runs on the first CPU. */
 const FIRST_CPU = 0
 /**
@@ -101,7 +105,7 @@ export function renderStat(proc: ProcfsProcessSnapshot): Uint8Array {
   const tail: readonly (number | bigint)[] = [RLIM_INFINITY].concat(
     // startcode, endcode, startstack, kstkesp, kstkeip, signal, blocked, sigignore, sigcatch
     Array<bigint>(9).fill(0n),
-    [BigInt(waiting), 0n, 0n, BigInt(Signal.SIGCHLD), BigInt(FIRST_CPU)],
+    [BigInt(waiting), 0n, 0n, BigInt(EXIT_SIGNAL_SIGCHLD), BigInt(FIRST_CPU)],
     // rt_priority, policy, delayacct_blkio_ticks, guest_time, cguest_time, seven mm addresses,
     // exit_code.
     Array<bigint>(13).fill(0n),

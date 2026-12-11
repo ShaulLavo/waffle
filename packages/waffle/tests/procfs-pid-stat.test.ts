@@ -8,8 +8,7 @@ import { requestedImage } from "../vfs/kernel/image-record.js"
 import { FsContextTable } from "../vfs/kernel/process-table.js"
 import { TmpfsDriver } from "../vfs/tmpfs.js"
 import { ROOT_CALLER, type CallerContext } from "../vfs/types.js"
-import { procRows } from "./fixtures/proc-rows.js"
-import { procfsKernelHost } from "./helpers/procfs-kernel.js"
+import { kernelText, mapProcRows, procfsKernelHost } from "./helpers/procfs-kernel.js"
 
 // `/proc/<pid>/stat`, `statm` and `comm` follow Linux's `fs/proc/array.c` byte for byte. The
 // sample in `fixtures/linux-proc-pid-stat.json` is a real Linux process's files, with the
@@ -22,7 +21,6 @@ const FIRST = 11
 const STARTED_MS = 12_345
 const STARTED_TICKS = 1234
 const CALLER: CallerContext = { uid: 1000, gid: 1000, groups: [], contextKey: ROOT, umask: 0o022 }
-const decoder = new TextDecoder()
 const cleanup: (() => unknown)[] = []
 
 afterEach(async () => {
@@ -44,16 +42,9 @@ async function kernel(executable = "/bin/x y)z") {
     image: requestedImage(executable, ["prog", "30"]),
     started: STARTED_MS,
   })
-  const rows = procRows(ROOT, ROOT)
-  expect(
-    (await call({ type: "setProcessDirectory", root: ROOT, directory: rows.directory })).ok,
-  ).toBe(true)
+  const rows = await mapProcRows(call, ROOT)
   const child = rows.add(CHILD, FIRST)
-  const text = async (path: string) => {
-    const response = await call({ type: "readFile", path })
-    if (!response.ok) throw new Error(response.message)
-    return decoder.decode(response.result as Uint8Array)
-  }
+  const text = kernelText(call)
   const open = async (path: string) => {
     const file = await engine.openPath(encodeBytePath(path), { access: "read" }, ROOT_CALLER)
     cleanup.push(() => file.close())
