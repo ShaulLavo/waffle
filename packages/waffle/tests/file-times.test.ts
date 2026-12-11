@@ -10,7 +10,6 @@ import {
   fileTimeScenarios,
   fileTimesGuest,
   type FileTimeScenario,
-  type Times,
   type Window,
 } from "./fixtures/file-times-guest.js"
 
@@ -27,7 +26,15 @@ function seeded(backend: "tmpfs" | "diskfs" = "tmpfs"): TestVfs {
   return fs
 }
 
-async function inWorker(scenario: FileTimeScenario): Promise<any> {
+/** What a scenario returns; the worker runs the same scenario and posts its result back. */
+type ScenarioResult<S extends FileTimeScenario> = ReturnType<(typeof fileTimeScenarios)[S]>
+type ScenarioRunner = <S extends FileTimeScenario>(scenario: S) => Promise<ScenarioResult<S>>
+/** The scenarios keyed so that indexing with a generic name keeps that scenario's result type. */
+const scenarios: {
+  [S in FileTimeScenario]: (fs: Parameters<(typeof fileTimeScenarios)[S]>[0]) => ScenarioResult<S>
+} = fileTimeScenarios
+
+async function inWorker<S extends FileTimeScenario>(scenario: S): Promise<ScenarioResult<S>> {
   const page = new SharedFilesystem({
     storage: "memory",
     worker: new URL("../browser/fs-worker.ts", import.meta.url),
@@ -45,12 +52,12 @@ async function inWorker(scenario: FileTimeScenario): Promise<any> {
   worker.postMessage({ connection, scenario }, [connection.port])
   const { value, error } = await reply
   if (error) throw new Error(error)
-  return value
+  return value as ScenarioResult<S>
 }
 
-const runners: [string, (scenario: FileTimeScenario) => Promise<any>][] = [
-  ["tmpfs", async (scenario) => fileTimeScenarios[scenario](seeded())],
-  ["diskfs", async (scenario) => fileTimeScenarios[scenario](seeded("diskfs"))],
+const runners: [string, ScenarioRunner][] = [
+  ["tmpfs", async (scenario) => scenarios[scenario](seeded())],
+  ["diskfs", async (scenario) => scenarios[scenario](seeded("diskfs"))],
   ["shared worker", inWorker],
 ]
 
@@ -61,8 +68,7 @@ function within(time: bigint, window: Window): void {
 
 for (const [name, run] of runners) {
   test(`${name}: setting both times keeps every nanosecond and moves ctime`, async () => {
-    const seen: { before: Times; set: Window & { result: number }; after: Times }[] =
-      await run("both")
+    const seen = await run("both")
     for (const { before, set, after } of seen) {
       expect(set.result).toBe(0)
       expect(after.atime).toBe(ATIME)

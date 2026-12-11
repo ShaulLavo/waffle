@@ -340,7 +340,7 @@ export class FakeLocks {
   }
   private notifyIfFree(name: string): void {
     if (this.queues.has(name) || this.shared.has(name)) return
-    this.onFree.get(name)?.forEach((notify) => notify())
+    for (const notify of this.onFree.get(name) ?? []) notify()
     this.onFree.delete(name)
   }
 }

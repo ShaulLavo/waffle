@@ -34,6 +34,7 @@ import {
   sha256,
 } from "./process-root-navigation-diagnostic.ts"
 import { holdAtCheckpoint, whenStopped } from "./fixtures/navigation-wire-child.ts"
+import { describeValue } from "./support/describe-value.js"
 
 const receipt = { navigationId: "page-1-target", clientPort: 34567, serverPort: 43037 }
 const request = `GET / HTTP/1.1\r\nx-waffle-navigation-id: ${receipt.navigationId}\r\n\r\n`
@@ -888,7 +889,7 @@ test("failed journal cannot abort later owned cleanup releases", async () => {
 })
 
 for (const reason of [null, undefined, false, 0, "", Object.freeze({ exact: "identity" })]) {
-  test(`exact first rejection survives cleanup: ${String(reason)}`, async () => {
+  test(`exact first rejection survives cleanup: ${describeValue(reason)}`, async () => {
     const state = sampleState()
     const context = {
       close: async () => {
@@ -924,7 +925,7 @@ test("signal failure still attempts both owned child signals", async () => {
 })
 
 for (const reason of [null, undefined, false, 0, "", Object.freeze({ exact: "collector" })]) {
-  test(`falsy supplied collector primary cannot clear failure: ${String(reason)}`, () => {
+  test(`falsy supplied collector primary cannot clear failure: ${describeValue(reason)}`, () => {
     const root = mkdtempSync(
       join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "waffle-r66-falsy-"),
     )
@@ -1026,7 +1027,7 @@ for (const reason of [
   "",
   Object.freeze({ retained: "object identity" }),
 ]) {
-  test(`rejection presence, exit and rethrow retain ${String(reason)}`, async () => {
+  test(`rejection presence, exit and rethrow retain ${describeValue(reason)}`, async () => {
     const failures = new Failures()
     expect(diagnosticExitStatus(failures.primary)).toBe(0)
     failures.fail(reason)
@@ -1305,7 +1306,7 @@ test("fulfilled capture stop with unconfirmed shutdown is unresolved and nonzero
 })
 
 for (const reason of [null, undefined, false, 0, "", Object.freeze({ exact: "capture-primary" })]) {
-  test(`capture cleanup preserves earlier primary ${String(reason)}`, async () => {
+  test(`capture cleanup preserves earlier primary ${describeValue(reason)}`, async () => {
     await unconfirmedCaptureCleanup({ kind: "rejected", reason })
   })
 }

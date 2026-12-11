@@ -222,7 +222,7 @@ export const bytes = (text: string) => new TextEncoder().encode(text)
 export function words(...values: number[]): Uint8Array {
   const out = new Uint8Array(values.length * 4)
   const view = new DataView(out.buffer)
-  values.forEach((value, i) => view.setUint32(i * 4, value, true))
+  for (const [i, value] of values.entries()) view.setUint32(i * 4, value, true)
   return out
 }
 export const uint = (data: Uint8Array) =>
