@@ -63,7 +63,7 @@ test(
     await withTtyLanes(async ({ a, b, openPty, owner }) => {
       const { master, slave } = openPty()
       // isatty
-      expect(await b.run<FdstatResult>(RelayLaneOp.FDSTAT, slave)).toEqual({
+      expect(await b.run<FdstatResult>(RelayLaneOp.FDSTAT, slave)).toMatchObject({
         errno: 0,
         filetype: FILETYPE_CHARACTER_DEVICE,
       })

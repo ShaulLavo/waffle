@@ -15,6 +15,7 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/utsname.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -794,6 +795,36 @@ static void case_self_kill(void) {
 }
 
 #ifdef __wasi__
+/** Reads up to `size - 1` bytes of `path` into `text` and ends it with a NUL. */
+static ssize_t read_text(const char *path, char *text, size_t size) {
+  int fd = open(path, O_RDONLY);
+  if (fd < 0)
+    return -1;
+  size_t used = 0;
+  ssize_t got;
+  while (used < size - 1 && (got = read(fd, text + used, size - 1 - used)) > 0)
+    used += (size_t)got;
+  close(fd);
+  text[used] = '\0';
+  return (ssize_t)used;
+}
+
+/** `/proc` reports the release and CPU count libc reports, so `uname -r` and `nproc` agree with it. */
+static void check_proc_agrees_with_libc(void) {
+  struct utsname name;
+  check(uname(&name) == 0, "uname");
+  char release[sizeof name.release + 2];
+  check(read_text("/proc/sys/kernel/osrelease", release, sizeof release) > 0, "read osrelease");
+  release[strcspn(release, "\n")] = '\0';
+  check(strcmp(release, name.release) == 0, "osrelease is uname's release");
+  char cpuinfo[4096];
+  check(read_text("/proc/cpuinfo", cpuinfo, sizeof cpuinfo) > 0, "read cpuinfo");
+  long processors = 0;
+  for (const char *line = cpuinfo; (line = strstr(line, "processor\t:")) != NULL; line++)
+    processors++;
+  check(processors == sysconf(_SC_NPROCESSORS_ONLN), "cpuinfo lists sysconf's CPU count");
+}
+
 // Waffle's documented limits. Linux accepts these calls, so they print nothing and are not
 // compared with native output; a mismatch fails the run through check().
 static void check_waffle_limits(void) {
@@ -815,6 +846,7 @@ static void check_waffle_limits(void) {
   check(kill(-1, 0) == -1 && errno == ENOSYS, "kill(-1, 0) is ENOSYS");
   errno = 0;
   check(kill(-1, SIGUSR1) == -1 && errno == ENOSYS, "kill(-1, SIGUSR1) is ENOSYS");
+  check_proc_agrees_with_libc();
 }
 #endif
 

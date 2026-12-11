@@ -459,6 +459,11 @@ function isSocketResource(ofd: CanonicalOfd): boolean {
   return ofd.resource.kind === OfdResourceKind.SOCKET_END
 }
 
+/** Whether `ofd` is a FIFO end, whose status flags and ring reservation are the description's. */
+function isFifoDescription(ofd: CanonicalOfd): boolean {
+  return ofd.resource.kind === OfdResourceKind.PIPE_END && ofd.resource.fifo !== undefined
+}
+
 /** The grant a new slot holds: the requested one (or unrestricted), within its kernel rights. */
 function installGrant(ofd: CanonicalOfd, rights: bigint, requested?: SlotGrant): SlotGrant {
   return grantWithinKernelRights(requested ?? UNRESTRICTED_GRANT, rights, grantTargetOf(ofd))
@@ -1303,9 +1308,7 @@ export class ProcessFdTable {
       directoryWake: ring?.directoryWake === true,
       viaCtty:
         entry.ofd.resource.kind === OfdResourceKind.TTY && entry.ofd.resource.viaCtty === true,
-      kernelStatus:
-        entry.ofd.resource.kind === OfdResourceKind.PIPE_END &&
-        entry.ofd.resource.fifo !== undefined,
+      kernelStatus: isFifoDescription(entry.ofd),
       directory:
         entry.ofd.resource.kind === OfdResourceKind.VFS && entry.ofd.resource.file.directory,
       append: meta.append,
@@ -1398,10 +1401,10 @@ export class ProcessFdTable {
   }
 
   /**
-   * Spawn: a fresh table holding the listed file, directory, canonical socket and held endpoint
-   * descriptors (`exportsBySlot`) at the child fds `targets` names (fds 0..n-1 without it), keeping
-   * each entry's own rights. Every entry is checked before any OFD is retained; the endpoints'
-   * references come after (`inheritHolds`).
+   * Spawn: a fresh table holding the listed file, directory, canonical socket, held pipe end and
+   * FIFO end descriptors (`exportsBySlot`) at the child fds `targets` names (fds 0..n-1 without
+   * it), keeping each entry's own rights. Every entry is checked before any OFD is retained; the
+   * pipe ends' references come after (`inheritHolds`).
    */
   cloneSelected(
     fds: readonly number[],
@@ -1459,10 +1462,10 @@ export class ProcessFdTable {
   }
 
   /**
-   * Exact staging: a fresh table holding ONLY the listed VFS, canonical socket and held endpoint
-   * descriptors (`exportsBySlot`) at their original kernel fd numbers, keeping each entry's own
-   * cloexec flag and rights. Every entry is checked before any OFD is retained; the endpoints'
-   * references come after (`inheritHolds`).
+   * Exact staging: a fresh table holding ONLY the listed VFS, canonical socket, held pipe end and
+   * FIFO end descriptors (`exportsBySlot`) at their original kernel fd numbers, keeping each
+   * entry's own cloexec flag and rights. Every entry is checked before any OFD is retained; the
+   * pipe ends' references come after (`inheritHolds`).
    */
   cloneSelectedExact(fds: readonly number[], options: ProcessFdTableOptions): ProcessFdTable {
     const seen = new Set<number>()
@@ -1488,15 +1491,13 @@ export class ProcessFdTable {
   }
 
   /**
-   * Whether a spawn or exec may clone `entry` by its slot: a file, directory or socket, or an
-   * endpoint whose ring this table holds for its lanes, which the clone then holds a reference of
-   * its own to (`inheritHolds`). Any other endpoint reaches a child only through the lane that
-   * bound it.
+   * Whether a spawn or exec may clone `entry` by its slot: a VFS, socket, ring-held, or FIFO
+   * description. Any other endpoint reaches a child only through the lane that bound it.
    */
   private exportsBySlot(entry: ProcessFdEntry): boolean {
     const kind = entry.ofd.resource.kind
     if (kind === OfdResourceKind.VFS || kind === OfdResourceKind.SOCKET_END) return true
-    return this.holdsRing(entry.ofd)
+    return this.relaysBySlot(entry.ofd)
   }
 
   /**
@@ -1510,11 +1511,13 @@ export class ProcessFdTable {
   }
 
   /**
-   * Whether this table holds or borrows the ring of `ofd`, a pipe end its lanes reach through the
-   * relay.
+   * Whether `ofd` is an endpoint this table's lanes reach through the kernel's relay, which a clone
+   * carries by its slot: a pipe end whose ring this table holds or borrows, whose clone then holds
+   * a reference of its own (`inheritHolds`), or a FIFO end, whose reservation is the description's
+   * and which the clone shares.
    */
-  holdsRing(ofd: CanonicalOfd): boolean {
-    return this.ringOf(ofd) !== undefined
+  relaysBySlot(ofd: CanonicalOfd): boolean {
+    return this.ringOf(ofd) !== undefined || isFifoDescription(ofd)
   }
 
   /**

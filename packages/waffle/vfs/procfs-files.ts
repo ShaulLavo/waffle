@@ -36,7 +36,7 @@ const NEWLINE = Uint8Array.of(BYTE_NEWLINE)
 
 /** Linux's `USER_HZ`: `stat` counts times in hundredths of a second. */
 const CLOCK_TICKS_PER_SECOND = 100
-const MS_PER_SECOND = 1000
+export const MS_PER_SECOND = 1000
 /** A normal task's `task_prio` and `task_nice`, as `stat` prints them. */
 const NORMAL_PRIORITY = 20
 const NORMAL_NICE = 0
@@ -60,6 +60,11 @@ const FIRST_CPU = 0
  */
 const UNKNOWN = 0
 
+/**
+ * `ProcState.RUNNING`. The value is restated, typed against it, because importing it would load
+ * the process rows module with the kernel instead of when `/proc` first reads a row.
+ */
+const RUNNING: ProcState = "R"
 /** Linux's words for each state letter in `status`. */
 const STATE_NAMES: Readonly<Record<ProcState, string>> = {
   R: "running",
@@ -88,7 +93,7 @@ export function renderStatus(proc: ProcfsProcessSnapshot): Uint8Array {
  */
 export function renderStat(proc: ProcfsProcessSnapshot): Uint8Array {
   // `wchan` is 1 for a task that is not running, as Linux reports it to the task's owner.
-  const waiting = proc.state === "R" ? 0 : 1
+  const waiting = isRunning(proc) ? 0 : 1
   const fields: readonly (number | bigint)[] = [
     proc.ppid,
     proc.pgid,
@@ -98,7 +103,7 @@ export function renderStat(proc: ProcfsProcessSnapshot): Uint8Array {
   ].concat(
     // flags, minflt, cminflt, majflt, cmajflt, utime, stime, cutime, cstime
     Array<number>(9).fill(UNKNOWN),
-    [NORMAL_PRIORITY, NORMAL_NICE, ONE_THREAD, UNKNOWN, startTicks(proc.started)],
+    [NORMAL_PRIORITY, NORMAL_NICE, ONE_THREAD, UNKNOWN, clockTicks(proc.started)],
     // vsize and rss: no memory source yet.
     [UNKNOWN, UNKNOWN],
   )
@@ -128,9 +133,14 @@ export function renderComm(proc: ProcfsProcessSnapshot): Uint8Array {
   return concatBytes([proc.comm, NEWLINE])
 }
 
-/** A start time in `stat`'s clock ticks since boot. */
-function startTicks(startedMs: number): number {
-  return Math.floor((startedMs * CLOCK_TICKS_PER_SECOND) / MS_PER_SECOND)
+/** Whether `proc` is runnable: Linux's `R`, which `loadavg` and `stat` count as running. */
+export function isRunning(proc: ProcfsProcessSnapshot): boolean {
+  return proc.state === RUNNING
+}
+
+/** Kernel-clock milliseconds in the clock ticks (`USER_HZ`) `/proc` counts times in. */
+export function clockTicks(ms: number): number {
+  return Math.floor((ms * CLOCK_TICKS_PER_SECOND) / MS_PER_SECOND)
 }
 
 /**

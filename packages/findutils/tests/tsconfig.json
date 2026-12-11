@@ -4,6 +4,8 @@
     "find-wasi.test.ts",
     "xargs-wasi.test.ts",
     "findutils-packed-cwd.test.ts",
+    "findutils-packed-file-types.test.ts",
+    "packed-findutils.ts",
     "../scripts/**/*.ts"
   ]
 }
