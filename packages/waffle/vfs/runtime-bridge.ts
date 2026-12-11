@@ -91,6 +91,15 @@ class EndpointRelayLoadError extends Error {
   }
 }
 
+/** A relay chunk from `load`; a failed load is an `EndpointRelayLoadError`. */
+async function loadRelayChunk<T>(load: () => Promise<T>): Promise<T> {
+  try {
+    return await load()
+  } catch (cause) {
+    throw new EndpointRelayLoadError(cause)
+  }
+}
+
 export class FileSizeLimitError extends Error {
   override readonly name = "FileSizeLimitError"
   readonly code = "FILE_SIZE_LIMIT_EXCEEDED" as const
@@ -600,13 +609,7 @@ export class VfsRuntimeClient extends VfsWasiFileSystem {
    * installs before it adopts any slot.
    */
   async relayedEndpoints(): Promise<(...install: RelayedEndpointInstall) => void> {
-    let loaded: typeof import("./wasi/relayed-endpoints.js")
-    try {
-      loaded = await this.loadRelay()
-    } catch (cause) {
-      throw new EndpointRelayLoadError(cause)
-    }
-    const { installRelayedEndpoints } = loaded
+    const { installRelayedEndpoints } = await loadRelayChunk(this.loadRelay)
     return (...install) => installRelayedEndpoints(this.client, this.descriptorControl, ...install)
   }
 
@@ -616,13 +619,7 @@ export class VfsRuntimeClient extends VfsWasiFileSystem {
    * that serves those files asks for it.
    */
   async relayedSyntheticFiles(): Promise<(...install: RelayedSyntheticInstall) => void> {
-    let loaded: typeof import("./wasi/relayed-synthetic-files.js")
-    try {
-      loaded = await this.loadSyntheticRelay()
-    } catch (cause) {
-      throw new EndpointRelayLoadError(cause)
-    }
-    const { installRelayedSyntheticEndpoints } = loaded
+    const { installRelayedSyntheticEndpoints } = await loadRelayChunk(this.loadSyntheticRelay)
     return (...install) =>
       installRelayedSyntheticEndpoints(
         this.client,

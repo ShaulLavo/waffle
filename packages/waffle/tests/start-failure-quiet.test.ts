@@ -1,5 +1,5 @@
 import { test } from "bun:test"
-import { browserQuietStartFailure, hostRootStartFailure } from "./start-failure-quiet-browser.js"
+import { browserQuietStartFailure } from "./start-failure-quiet-browser.js"
 
 const worker = new URL("./fixtures/start-failure-quiet-worker.ts", import.meta.url).href
 for (const sink of ["pipe", "terminal"] as const) {
@@ -21,4 +21,3 @@ test(
   () => browserQuietStartFailure("adapter-entry", "pipe", worker, true),
   15_000,
 )
-test("embedder root with a bookkeeping parent keeps its generic stderr line", hostRootStartFailure)

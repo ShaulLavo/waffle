@@ -100,6 +100,8 @@ const text = new TextDecoder()
 
 let lane: KernelLane | undefined
 let relay: EndpointRelay | undefined
+/** The control cells whose `ANSWERED` count this lane bumps after each operation it answers. */
+let answered: Int32Array | undefined
 /** Lane B's owner terminal transport, when the process holds terminals. */
 let tty: OwnerTtyTransport | undefined
 
@@ -292,6 +294,9 @@ function run(target: KernelLane, request: RelayLaneRequest): unknown {
 }
 
 async function start(data: Start): Promise<void> {
+  const control = new Int32Array(data.control)
+  answered = control
+  const interrupted = () => Atomics.load(control, RelayControl.INTERRUPT) !== 0
   const client = data.bootstrapClaim
     ? { ...data.connection, bootstrapClaim: data.bootstrapClaim }
     : data.connection
@@ -299,11 +304,11 @@ async function start(data: Start): Promise<void> {
     sibling: data.own !== true,
     ...(data.fifos ? { profile: fifoProfile() } : {}),
     ...(data.releaseGate ? { onReleasesClaimed: parkAt(new Int32Array(data.releaseGate)) } : {}),
+    // A pending signal also ends a FIFO open parked in the kernel, as a guest's does.
+    interruptPending: interrupted,
   })
   // The raw relay requests some tests make go straight through a client of their own.
   relay = endpointRelayClient(lane.fs.client, lane.fs.descriptorControl)
-  const control = new Int32Array(data.control)
-  const interrupted = () => Atomics.load(control, RelayControl.INTERRUPT) !== 0
   const output = hostOutputWriter(data.terminal, {
     checkActive() {},
     interrupted,
@@ -360,4 +365,7 @@ self.onmessage = async ({ data }: MessageEvent<Start | StartOpener | RelayLaneRe
   } catch (error) {
     postMessage({ error: error instanceof Error ? `${error}\n${error.stack}` : String(error) })
   }
+  if (data.type !== "op" || !answered) return
+  Atomics.add(answered, RelayControl.ANSWERED, 1)
+  Atomics.notify(answered, RelayControl.ANSWERED)
 }

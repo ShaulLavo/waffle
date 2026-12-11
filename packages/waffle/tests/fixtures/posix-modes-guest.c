@@ -599,16 +599,6 @@ static void poll_line(const char *label, int fd) {
          (entry.revents & POLLHUP) != 0);
 }
 
-/*
- * Only the hangup bit: at end of file Linux polls POLLHUP alone, but WASI reports a hangup as a
- * read event, which wasi-libc's poll turns into POLLIN as well.
- */
-static void poll_hup_line(const char *label, int fd) {
-  struct pollfd entry = {.fd = fd, .events = POLLIN};
-  if (poll(&entry, 1, 0) < 0) fail("poll");
-  printf("%s hup=%d\n", label, (entry.revents & POLLHUP) != 0);
-}
-
 static void read_line(const char *label, int fd) {
   char buffer[16];
   errno = 0;
@@ -627,10 +617,11 @@ static int open_or_fail(const char *path, int flags, const char *what) {
 }
 
 // A FIFO's peers within one process. A reader polls no hangup before any writer
-// came, a hangup once the last writer left, and none while a later writer is
-// open, when a read would block rather than end. An unlinked FIFO keeps serving
-// its open ends, and a new FIFO at the path is a separate pipe. With SIGPIPE
-// ignored, a write with no reader left fails EPIPE.
+// came, a hangup once the last writer left, alone once the bytes are read, as
+// Linux's pipe_poll reports it, and none while a later writer is open, when a
+// read would block rather than end. An unlinked FIFO keeps serving its open
+// ends, and a new FIFO at the path is a separate pipe. With SIGPIPE ignored, a
+// write with no reader left fails EPIPE.
 static void fifo_peers_case(const char *dir) {
   const char *fifo = at(0, dir, "fifo");
   if (mkfifo(fifo, 0644) != 0) fail("mkfifo");
@@ -641,7 +632,7 @@ static void fifo_peers_case(const char *dir) {
   close(first);
   poll_line("poll-after-writer", reader);
   read_line("read-first", reader);
-  poll_hup_line("poll-drained", reader);
+  poll_line("poll-drained", reader);
   read_line("read-no-writer", reader);
   int second = open_or_fail(fifo, O_WRONLY | O_NONBLOCK, "open second writer");
   poll_line("poll-second-writer", reader);
