@@ -1,3 +1,4 @@
+import { omittedOr } from "../core/control/omitted.js"
 import { objectFreeze } from "../proc/intrinsics/core.js"
 import { MessageChannelConstructor } from "../proc/intrinsics/host.js"
 import { allocateSharedControl } from "../memory/control.js"
@@ -81,7 +82,7 @@ function memoryGroupPolicy(options: MemoryGroupPolicyOptions = {}): MemoryGroupP
   const configured = { ...defaultMemoryGroupPolicy, ...options }
   const policy = {
     ...configured,
-    memberPages: options.memberPages === undefined ? configured.maximumPages : options.memberPages,
+    memberPages: omittedOr(options.memberPages, configured.maximumPages),
   }
   for (const [name, value] of Object.entries(policy)) {
     if (!Number.isSafeInteger(value) || value < 1)
