@@ -87,26 +87,15 @@ export function readSourceLock(): GrepSourceLock {
   assert.ok(raw && typeof raw === "object" && "upstream" in raw)
   const upstream = raw.upstream
   assert.ok(upstream && typeof upstream === "object")
-  assert.ok(
-    "name" in upstream &&
-      typeof upstream.name === "string" &&
-      "version" in upstream &&
-      typeof upstream.version === "string" &&
-      "repository" in upstream &&
-      typeof upstream.repository === "string" &&
-      "revision" in upstream &&
-      typeof upstream.revision === "string" &&
-      /^[a-f0-9]{40}$/.test(upstream.revision) &&
-      "baseUrl" in upstream &&
-      typeof upstream.baseUrl === "string" &&
-      "licensePath" in upstream &&
-      typeof upstream.licensePath === "string" &&
-      "licenseSha256" in upstream &&
-      typeof upstream.licenseSha256 === "string" &&
-      "files" in upstream &&
-      upstream.files &&
-      typeof upstream.files === "object",
-  )
+  assert.ok("name" in upstream && typeof upstream.name === "string")
+  assert.ok("version" in upstream && typeof upstream.version === "string")
+  assert.ok("repository" in upstream && typeof upstream.repository === "string")
+  assert.ok("revision" in upstream && typeof upstream.revision === "string")
+  assert.match(upstream.revision, /^[a-f0-9]{40}$/)
+  assert.ok("baseUrl" in upstream && typeof upstream.baseUrl === "string")
+  assert.ok("licensePath" in upstream && typeof upstream.licensePath === "string")
+  assert.ok("licenseSha256" in upstream && typeof upstream.licenseSha256 === "string")
+  assert.ok("files" in upstream && upstream.files && typeof upstream.files === "object")
   assert.equal(
     upstream.baseUrl,
     `https://raw.githubusercontent.com/freebsd/freebsd-src/${upstream.revision}/usr.bin/grep`,
