@@ -5,21 +5,21 @@ import {
   frameData,
   parseFrame,
   type TcpFrame,
-} from "./tcp-protocol.js";
-import type { FrameTransport, TcpFlow, CleanupBudget } from "./tcp-flow.js";
-import type { ClientWebSocket } from "./tcp-websocket.js";
-import type { ResetCode } from "./tcp-byte-channel.js";
+} from "./tcp-protocol.js"
+import type { FrameTransport, TcpFlow, CleanupBudget } from "./tcp-flow.js"
+import type { ClientWebSocket } from "./tcp-websocket.js"
+import type { ResetCode } from "./tcp-byte-channel.js"
 
 export class MessageTransport implements FrameTransport {
-  readonly kind = "websocket";
-  readonly closed = Promise.withResolvers<void>();
-  private flow: TcpFlow | undefined;
-  private first = true;
-  private fault: (error: unknown) => void = () => {};
-  private detach = () => {};
-  private ended = false;
-  private closeRequested = false;
-  private timer: ReturnType<typeof setTimeout> | undefined;
+  readonly kind = "websocket"
+  readonly closed = Promise.withResolvers<void>()
+  private flow: TcpFlow | undefined
+  private first = true
+  private fault: (error: unknown) => void = () => {}
+  private detach = () => {}
+  private ended = false
+  private closeRequested = false
+  private timer: ReturnType<typeof setTimeout> | undefined
   constructor(
     private ws: ClientWebSocket,
     private onHeader: (text: string) => void,
@@ -30,13 +30,13 @@ export class MessageTransport implements FrameTransport {
       message: (data) => this.message(data),
       error: () => this.fault(new Error("carrier loss")),
       close: (code) => this.end(code),
-    });
+    })
   }
   setFault(callback: (error: unknown) => void): void {
-    this.fault = callback;
+    this.fault = callback
   }
   attach(flow: TcpFlow): void {
-    this.flow = flow;
+    this.flow = flow
   }
   async write(frame: TcpFrame, handoff: () => void): Promise<void> {
     const bytes =
@@ -44,64 +44,64 @@ export class MessageTransport implements FrameTransport {
         ? frameData(frame.bytes)
         : frame.kind === "credit"
           ? frameCredit(frame.bytes)
-          : Uint8Array.of(1);
-    handoff();
-    await this.ws.send(bytes);
+          : Uint8Array.of(1)
+    handoff()
+    await this.ws.send(bytes)
   }
   finish(): Promise<void> {
-    if (!this.ended) this.closeOnce(1000);
-    return this.closed.promise;
+    if (!this.ended) this.closeOnce(1000)
+    return this.closed.promise
   }
   reset(code: ResetCode, budget?: CleanupBudget): Promise<void> {
-    if (this.ended) return this.closed.promise;
-    this.closeOnce(4000 + code);
-    let remaining = 5000;
+    if (this.ended) return this.closed.promise
+    this.closeOnce(4000 + code)
+    let remaining = 5000
     try {
-      remaining = budget?.remaining() ?? 5000;
+      remaining = budget?.remaining() ?? 5000
     } catch {
-      remaining = 0;
+      remaining = 0
     }
-    if (this.ws.terminate) this.timer ??= setTimeout(() => this.ws.terminate!(), remaining);
-    return this.closed.promise;
+    if (this.ws.terminate) this.timer ??= setTimeout(() => this.ws.terminate!(), remaining)
+    return this.closed.promise
   }
   private closeOnce(code: number): void {
-    if (this.closeRequested || this.ended) return;
-    this.closeRequested = true;
-    this.ws.close(code);
+    if (this.closeRequested || this.ended) return
+    this.closeRequested = true
+    this.ws.close(code)
   }
   private message(value: unknown): void {
     try {
       if (this.first) {
         if (typeof value !== "string" || new TextEncoder().encode(value).length > MAX_OPEN_BYTES)
-          throw new TcpFailure("protocol");
-        this.first = false;
-        this.onHeader(value);
-        return;
+          throw new TcpFailure("protocol")
+        this.first = false
+        this.onHeader(value)
+        return
       }
-      if (!this.flow) throw new TcpFailure("protocol");
+      if (!this.flow) throw new TcpFailure("protocol")
       if (!(value instanceof Uint8Array) && !(value instanceof ArrayBuffer))
-        throw new TcpFailure("protocol");
-      this.flow.receive(parseFrame(value instanceof Uint8Array ? value : new Uint8Array(value)));
+        throw new TcpFailure("protocol")
+      this.flow.receive(parseFrame(value instanceof Uint8Array ? value : new Uint8Array(value)))
     } catch (error) {
-      this.closeOnce(1008);
-      this.fault(error);
+      this.closeOnce(1008)
+      this.fault(error)
     }
   }
   private end(code: number): void {
-    if (this.ended) return;
-    this.ended = true;
-    clearTimeout(this.timer);
-    this.detach();
+    if (this.ended) return
+    this.ended = true
+    clearTimeout(this.timer)
+    this.detach()
     if (code !== 1000 || !this.flow) {
-      const error = new Error("TCP carrier ended");
-      this.fault(error);
+      const error = new Error("TCP carrier ended")
+      this.fault(error)
     } else {
       try {
-        this.flow.eof();
+        this.flow.eof()
       } catch (error) {
-        this.fault(error);
+        this.fault(error)
       }
     }
-    this.closed.resolve();
+    this.closed.resolve()
   }
 }

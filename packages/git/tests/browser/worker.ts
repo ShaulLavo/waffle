@@ -1,1 +1,1 @@
-import "bun-wasm/worker";
+import "bun-wasm/worker"

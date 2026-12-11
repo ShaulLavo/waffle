@@ -1,24 +1,24 @@
-import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { resolve } from "node:path";
-import { spyOn, test } from "bun:test";
-import { createRuntime } from "@waffle-os/runtime";
-import { basePackages } from "../../base/src/index.ts";
+import assert from "node:assert/strict"
+import { execFileSync } from "node:child_process"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { resolve } from "node:path"
+import { spyOn, test } from "bun:test"
+import { createRuntime } from "@waffle-os/runtime"
+import { basePackages } from "../../base/src/index.ts"
 import {
   runFamilyAcceptance,
   type FamilyAcceptanceSession,
   type LaunchRequest,
-} from "../../../tools/family-acceptance.ts";
-import { packProgramPackage } from "../../../tools/program-package.ts";
-import { jq } from "../src/index.ts";
-import { jqWasiDepthLimit, packageRoot, workspaceRoot } from "../scripts/build-config.ts";
-import { jqCases } from "./jq-cases.ts";
-import { readOracle } from "./record-jq-oracle.ts";
+} from "../../../tools/family-acceptance.ts"
+import { packProgramPackage } from "../../../tools/program-package.ts"
+import { jq } from "../src/index.ts"
+import { jqWasiDepthLimit, packageRoot, workspaceRoot } from "../scripts/build-config.ts"
+import { jqCases } from "./jq-cases.ts"
+import { readOracle } from "./record-jq-oracle.ts"
 
-const decoder = new TextDecoder();
-const empty = (name: string) => ({ name, programs: [] });
+const decoder = new TextDecoder()
+const empty = (name: string) => ({ name, programs: [] })
 const selectedNames = new Set([
   "version flag",
   "raw top-level string",
@@ -35,15 +35,15 @@ const selectedNames = new Set([
   "invalid JSON argument",
   "runtime type error",
   "invalid JSON input",
-]);
-const selected = jqCases.filter((fixture) => selectedNames.has(fixture.name));
+])
+const selected = jqCases.filter((fixture) => selectedNames.has(fixture.name))
 
 interface JqRunOptions {
-  readonly executable?: string;
-  readonly cwd?: string;
-  readonly stdin?: string;
-  readonly env?: Readonly<Record<string, string>>;
-  readonly omitPwd?: boolean;
+  readonly executable?: string
+  readonly cwd?: string
+  readonly stdin?: string
+  readonly env?: Readonly<Record<string, string>>
+  readonly omitPwd?: boolean
 }
 
 function makeRequest(
@@ -53,7 +53,7 @@ function makeRequest(
 ): LaunchRequest {
   const baseEnv: Record<string, string> = options.omitPwd
     ? { PATH: "/usr/bin:/bin", NO_COLOR: "1" }
-    : { PATH: "/usr/bin:/bin", PWD: options.cwd ?? "/", NO_COLOR: "1" };
+    : { PATH: "/usr/bin:/bin", PWD: options.cwd ?? "/", NO_COLOR: "1" }
   return {
     executable: options.executable ?? "/usr/bin/jq",
     argv: ["jq"].concat(args),
@@ -64,7 +64,7 @@ function makeRequest(
       { child: 1, parent: 1 },
       { child: 2, parent: 2 },
     ],
-  };
+  }
 }
 
 async function runJq(
@@ -72,70 +72,70 @@ async function runJq(
   args: readonly string[],
   options: JqRunOptions = {},
 ) {
-  const launched = makeRequest(session, args, options);
+  const launched = makeRequest(session, args, options)
   try {
-    return await session.exec(launched);
+    return await session.exec(launched)
   } finally {
-    session.descriptors.close(launched.fds[0]!.parent);
+    session.descriptors.close(launched.fds[0]!.parent)
   }
 }
 
 async function proveOracleParity(session: FamilyAcceptanceSession) {
-  const oracle = readOracle();
+  const oracle = readOracle()
   for (const fixture of selected) {
-    const expected = oracle.cases[fixture.name];
-    assert.ok(expected, fixture.name);
+    const expected = oracle.cases[fixture.name]
+    assert.ok(expected, fixture.name)
     const result = await runJq(session, fixture.args, {
       stdin: fixture.stdin,
       env: fixture.env,
-    });
-    const stdout = decoder.decode(result.stdout);
-    const stderr = decoder.decode(result.stderr);
-    assert.equal(result.exit.kind, "exited", `${fixture.name}: ${JSON.stringify(result.exit)}`);
-    assert.equal(result.exit.code, expected.exit, `${fixture.name}: ${stderr}`);
-    assert.equal(stdout, expected.stdout, fixture.name);
-    assert.equal(stderr, expected.stderr, fixture.name);
+    })
+    const stdout = decoder.decode(result.stdout)
+    const stderr = decoder.decode(result.stderr)
+    assert.equal(result.exit.kind, "exited", `${fixture.name}: ${JSON.stringify(result.exit)}`)
+    assert.equal(result.exit.code, expected.exit, `${fixture.name}: ${stderr}`)
+    assert.equal(stdout, expected.stdout, fixture.name)
+    assert.equal(stderr, expected.stderr, fixture.name)
   }
 }
 
 async function seedCwdFixtures(session: FamilyAcceptanceSession) {
-  await session.filesystem.mkdirp("/mods");
-  await session.filesystem.writeFile("/a.json", '{"id":1,"name":"alpha"}\n');
-  await session.filesystem.writeFile("/b.json", '{"id":2,"name":"beta"}\n');
-  await session.filesystem.writeFile("/filter.jq", 'sub("(?<tag>[a-z]+)"; "<\\(.tag)>")');
-  await session.filesystem.writeFile("/raw.txt", "hello from rawfile");
-  await session.filesystem.writeFile("/mods/helper.jq", "def twice: . * 2;\n");
+  await session.filesystem.mkdirp("/mods")
+  await session.filesystem.writeFile("/a.json", '{"id":1,"name":"alpha"}\n')
+  await session.filesystem.writeFile("/b.json", '{"id":2,"name":"beta"}\n')
+  await session.filesystem.writeFile("/filter.jq", 'sub("(?<tag>[a-z]+)"; "<\\(.tag)>")')
+  await session.filesystem.writeFile("/raw.txt", "hello from rawfile")
+  await session.filesystem.writeFile("/mods/helper.jq", "def twice: . * 2;\n")
 
-  await session.filesystem.mkdirp("/work/sub/mods");
-  await session.filesystem.writeFile("/work/sub/a.json", '{"id":10,"name":"sub-alpha"}\n');
-  await session.filesystem.writeFile("/work/sub/b.json", '{"id":32,"name":"sub-beta"}\n');
-  await session.filesystem.writeFile("/work/sub/filter.jq", 'sub("(?<tag>[a-z]+)"; "[\\(.tag)]")');
-  await session.filesystem.writeFile("/work/sub/raw.txt", "sub-rawfile");
-  await session.filesystem.writeFile("/work/sub/mods/helper.jq", "def twice: . * 2;\n");
+  await session.filesystem.mkdirp("/work/sub/mods")
+  await session.filesystem.writeFile("/work/sub/a.json", '{"id":10,"name":"sub-alpha"}\n')
+  await session.filesystem.writeFile("/work/sub/b.json", '{"id":32,"name":"sub-beta"}\n')
+  await session.filesystem.writeFile("/work/sub/filter.jq", 'sub("(?<tag>[a-z]+)"; "[\\(.tag)]")')
+  await session.filesystem.writeFile("/work/sub/raw.txt", "sub-rawfile")
+  await session.filesystem.writeFile("/work/sub/mods/helper.jq", "def twice: . * 2;\n")
 
-  await session.filesystem.mkdirp("/wrong/mods");
-  await session.filesystem.writeFile("/wrong/a.json", '{"id":999,"name":"wrong-decoy"}\n');
-  await session.filesystem.writeFile("/wrong/b.json", '{"id":998,"name":"wrong-decoy"}\n');
-  await session.filesystem.writeFile("/wrong/filter.jq", '"WRONG"');
-  await session.filesystem.writeFile("/wrong/raw.txt", "wrong-rawfile");
-  await session.filesystem.writeFile("/wrong/mods/helper.jq", "def twice: 0;\n");
+  await session.filesystem.mkdirp("/wrong/mods")
+  await session.filesystem.writeFile("/wrong/a.json", '{"id":999,"name":"wrong-decoy"}\n')
+  await session.filesystem.writeFile("/wrong/b.json", '{"id":998,"name":"wrong-decoy"}\n')
+  await session.filesystem.writeFile("/wrong/filter.jq", '"WRONG"')
+  await session.filesystem.writeFile("/wrong/raw.txt", "wrong-rawfile")
+  await session.filesystem.writeFile("/wrong/mods/helper.jq", "def twice: 0;\n")
 }
 
 async function proveFilesystemAndCwdOperations(session: FamilyAcceptanceSession) {
-  await seedCwdFixtures(session);
+  await seedCwdFixtures(session)
 
   // Root cwd operations, including multi-file -s combined array (upstream jq behavior).
   const rootSlurp = await runJq(session, ["-s", "-c", "map(.id)", "a.json", "b.json"], {
     executable: "/bin/jq",
-  });
-  assert.equal(rootSlurp.exit.kind === "exited" && rootSlurp.exit.code, 0);
-  assert.equal(decoder.decode(rootSlurp.stdout), "[1,2]\n");
+  })
+  assert.equal(rootSlurp.exit.kind === "exited" && rootSlurp.exit.code, 0)
+  assert.equal(decoder.decode(rootSlurp.stdout), "[1,2]\n")
 
   // Non-root cwd (/work/sub) via shared K2 startup with PWD absent and forged (/wrong).
   const cwdVariants: readonly {
-    readonly label: string;
-    readonly options: JqRunOptions;
-    readonly expectedPwd: string;
+    readonly label: string
+    readonly options: JqRunOptions
+    readonly expectedPwd: string
   }[] = [
     {
       label: "absent PWD",
@@ -147,30 +147,30 @@ async function proveFilesystemAndCwdOperations(session: FamilyAcceptanceSession)
       options: { cwd: "/work/sub", env: { PWD: "/wrong" } },
       expectedPwd: '"/wrong"\n',
     },
-  ];
+  ]
 
   for (const variant of cwdVariants) {
     const multiSlurp = await runJq(session, ["-s", "-c", "map(.id)", "a.json", "b.json"], {
       ...variant.options,
       executable: "/bin/jq",
-    });
-    assert.equal(multiSlurp.exit.kind === "exited" && multiSlurp.exit.code, 0, variant.label);
-    assert.equal(decoder.decode(multiSlurp.stdout), "[10,32]\n", variant.label);
+    })
+    assert.equal(multiSlurp.exit.kind === "exited" && multiSlurp.exit.code, 0, variant.label)
+    assert.equal(decoder.decode(multiSlurp.stdout), "[10,32]\n", variant.label)
 
     const filterFile = await runJq(session, ["-r", "-f", "filter.jq"], {
       ...variant.options,
       stdin: '"world"',
-    });
-    assert.equal(filterFile.exit.kind === "exited" && filterFile.exit.code, 0, variant.label);
-    assert.equal(decoder.decode(filterFile.stdout), "[world]\n", variant.label);
+    })
+    assert.equal(filterFile.exit.kind === "exited" && filterFile.exit.code, 0, variant.label)
+    assert.equal(decoder.decode(filterFile.stdout), "[world]\n", variant.label)
 
     const moduleImport = await runJq(
       session,
       ["-n", "-L", "mods", 'include "helper"; 21 | twice'],
       variant.options,
-    );
-    assert.equal(moduleImport.exit.kind === "exited" && moduleImport.exit.code, 0, variant.label);
-    assert.equal(decoder.decode(moduleImport.stdout), "42\n", variant.label);
+    )
+    assert.equal(moduleImport.exit.kind === "exited" && moduleImport.exit.code, 0, variant.label)
+    assert.equal(decoder.decode(moduleImport.stdout), "42\n", variant.label)
 
     const fileArgs = await runJq(
       session,
@@ -186,110 +186,110 @@ async function proveFilesystemAndCwdOperations(session: FamilyAcceptanceSession)
         "{txt: $txt, first: $items[0].name}",
       ],
       variant.options,
-    );
-    assert.equal(fileArgs.exit.kind === "exited" && fileArgs.exit.code, 0, variant.label);
+    )
+    assert.equal(fileArgs.exit.kind === "exited" && fileArgs.exit.code, 0, variant.label)
     assert.equal(
       decoder.decode(fileArgs.stdout),
       '{"txt":"sub-rawfile","first":"sub-alpha"}\n',
       variant.label,
-    );
+    )
 
-    const pwdPreserved = await runJq(session, ["-n", "-c", "env.PWD"], variant.options);
-    assert.equal(pwdPreserved.exit.kind === "exited" && pwdPreserved.exit.code, 0, variant.label);
-    assert.equal(decoder.decode(pwdPreserved.stdout), variant.expectedPwd, variant.label);
+    const pwdPreserved = await runJq(session, ["-n", "-c", "env.PWD"], variant.options)
+    assert.equal(pwdPreserved.exit.kind === "exited" && pwdPreserved.exit.code, 0, variant.label)
+    assert.equal(decoder.decode(pwdPreserved.stdout), variant.expectedPwd, variant.label)
   }
 }
 
 async function proveBoundedDepthInWorker(session: FamilyAcceptanceSession) {
-  const limit = jqWasiDepthLimit;
+  const limit = jqWasiDepthLimit
   const within = await runJq(session, [
     "-n",
     "-c",
     `reduce range(${limit - 1}) as $_ ([]; [.]) | tojson | fromjson | flatten`,
-  ]);
-  assert.equal(within.exit.kind === "exited" && within.exit.code, 0);
-  assert.equal(decoder.decode(within.stdout), "[]\n");
+  ])
+  assert.equal(within.exit.kind === "exited" && within.exit.code, 0)
+  assert.equal(decoder.decode(within.stdout), "[]\n")
 
   for (const depth of [limit + 1, 10_001]) {
     const deepInput = await runJq(session, ["."], {
       stdin: `${"[".repeat(depth)}${"]".repeat(depth)}`,
-    });
-    assert.equal(deepInput.exit.kind, "exited", `depth ${depth} should not trap`);
-    assert.equal(deepInput.exit.code, 5, `depth ${depth} exit`);
-    assert.match(decoder.decode(deepInput.stderr), /Exceeds depth limit for parsing/);
+    })
+    assert.equal(deepInput.exit.kind, "exited", `depth ${depth} should not trap`)
+    assert.equal(deepInput.exit.code, 5, `depth ${depth} exit`)
+    assert.match(decoder.decode(deepInput.stderr), /Exceeds depth limit for parsing/)
   }
 
   const deepPath = await runJq(session, [
     "-n",
     "-r",
     `try setpath([range(${limit + 1}) | 0]; 0) catch .`,
-  ]);
-  assert.equal(deepPath.exit.kind === "exited" && deepPath.exit.code, 0);
-  assert.equal(decoder.decode(deepPath.stdout), "Path too deep\n");
+  ])
+  assert.equal(deepPath.exit.kind === "exited" && deepPath.exit.code, 0)
+  assert.equal(decoder.decode(deepPath.stdout), "Path too deep\n")
 
   const deepMerge = await runJq(session, [
     "-n",
     "-r",
     `try (reduce range(${limit + 1}) as $_ ({}; {a: .}) as $x | $x * $x) catch .`,
-  ]);
-  assert.equal(deepMerge.exit.kind === "exited" && deepMerge.exit.code, 0);
-  assert.equal(decoder.decode(deepMerge.stdout), "Object merge too deep\n");
+  ])
+  assert.equal(deepMerge.exit.kind === "exited" && deepMerge.exit.code, 0)
+  assert.equal(decoder.decode(deepMerge.stdout), "Object merge too deep\n")
 }
 
 async function proveInterruption(session: FamilyAcceptanceSession) {
-  session.resetOutput();
+  session.resetOutput()
   const launched = makeRequest(session, [
     "-n",
     "-r",
     "--unbuffered",
     '"jq-interrupt-ready", (while(true; . + 1) | empty)',
-  ]);
+  ])
   try {
-    const running = await session.spawn(launched);
-    await session.waitForOutput("jq-interrupt-ready\n");
-    await running.interrupt();
-    assert.deepEqual(await running.exit, { kind: "signaled", code: 2, status: 130 });
+    const running = await session.spawn(launched)
+    await session.waitForOutput("jq-interrupt-ready\n")
+    await running.interrupt()
+    assert.deepEqual(await running.exit, { kind: "signaled", code: 2, status: 130 })
   } finally {
-    session.descriptors.close(launched.fds[0]!.parent);
+    session.descriptors.close(launched.fds[0]!.parent)
   }
 }
 
 async function proveJq(session: FamilyAcceptanceSession) {
-  await proveOracleParity(session);
-  await proveFilesystemAndCwdOperations(session);
-  await proveBoundedDepthInWorker(session);
-  await proveInterruption(session);
+  await proveOracleParity(session)
+  await proveFilesystemAndCwdOperations(session)
+  await proveBoundedDepthInWorker(session)
+  await proveInterruption(session)
 }
 
 test("optional jq catalog loads lazily and runs through the prepared runtime", async () => {
-  assert.ok(basePackages.every((pkg) => pkg.name !== jq.name));
-  assert.equal(jq.pick("jq").programs.length, 1);
-  assert.throws(() => jq.pick("not-jq"), /Unknown program/);
-  const definition = jq.programs[0];
-  assert.ok(definition?.wasm);
-  const originalFetch = globalThis.fetch;
-  let downloads = 0;
+  assert.ok(basePackages.every((pkg) => pkg.name !== jq.name))
+  assert.equal(jq.pick("jq").programs.length, 1)
+  assert.throws(() => jq.pick("not-jq"), /Unknown program/)
+  const definition = jq.programs[0]
+  assert.ok(definition?.wasm)
+  const originalFetch = globalThis.fetch
+  let downloads = 0
   const trackedFetch = Object.assign(
     (...args: Parameters<typeof fetch>) => {
-      const input = args[0];
-      const url = input instanceof Request ? input.url : String(input);
-      if (url === definition.wasm?.href) downloads++;
-      return originalFetch(...args);
+      const input = args[0]
+      const url = input instanceof Request ? input.url : String(input)
+      if (url === definition.wasm?.href) downloads++
+      return originalFetch(...args)
     },
     { preconnect: originalFetch.preconnect },
-  );
-  const fetchSpy = spyOn(globalThis, "fetch").mockImplementation(trackedFetch);
+  )
+  const fetchSpy = spyOn(globalThis, "fetch").mockImplementation(trackedFetch)
   const runtime = createRuntime({
     workers: { fs: new URL("../../waffle/browser/fs-worker.ts", import.meta.url) },
     filesystem: {
       storage: "memory",
     },
     programs: { onDemand: [jq.pick("jq")] },
-  });
+  })
   try {
-    await runtime.programs.ready;
-    assert.equal(downloads, 0);
-    assert.equal(runtime.programs.get("jq")?.state.kind, "registered");
+    await runtime.programs.ready
+    assert.equal(downloads, 0)
+    assert.equal(runtime.programs.get("jq")?.state.kind, "registered")
     await runFamilyAcceptance({
       runtime,
       workerUrl: new URL("../../waffle/browser/preview1-worker.ts", import.meta.url),
@@ -301,36 +301,36 @@ test("optional jq catalog loads lazily and runs through the prepared runtime", a
         ripgrep: empty("ripgrep"),
       },
       cases: [{ name: "real jq 1.8.2 through onDemand", family: "coreutils", run: proveJq }],
-    });
-    assert.equal(downloads, 1);
-    assert.equal(runtime.programs.get("jq")?.state.kind, "loaded");
+    })
+    assert.equal(downloads, 1)
+    assert.equal(runtime.programs.get("jq")?.state.kind, "loaded")
   } finally {
     try {
-      await runtime.dispose();
+      await runtime.dispose()
     } finally {
-      fetchSpy.mockRestore();
+      fetchSpy.mockRestore()
     }
   }
-}, 90_000);
+}, 90_000)
 
 function scratchRoot(): string {
-  if (process.env.JQ_SCRATCH_ROOT) return process.env.JQ_SCRATCH_ROOT;
-  if (existsSync("/work/tmp")) return "/work/tmp";
-  return tmpdir();
+  if (process.env.JQ_SCRATCH_ROOT) return process.env.JQ_SCRATCH_ROOT
+  if (existsSync("/work/tmp")) return "/work/tmp"
+  return tmpdir()
 }
 
 test("packed @waffle-os/jq tarball installs and executes in a clean Waffle consumer", () => {
-  const root = scratchRoot();
-  mkdirSync(root, { recursive: true });
-  const consumer = mkdtempSync(resolve(root, "waffle-jq-packed-"));
-  let jqArchive: string | undefined;
+  const root = scratchRoot()
+  mkdirSync(root, { recursive: true })
+  const consumer = mkdtempSync(resolve(root, "waffle-jq-packed-"))
+  let jqArchive: string | undefined
   try {
-    jqArchive = packProgramPackage(packageRoot);
-    const runtimeArchive = resolve(consumer, "waffle-runtime-local.tgz");
+    jqArchive = packProgramPackage(packageRoot)
+    const runtimeArchive = resolve(consumer, "waffle-runtime-local.tgz")
     execFileSync("bun", ["pm", "pack", "--ignore-scripts", "--filename", runtimeArchive], {
       cwd: resolve(workspaceRoot, "packages/waffle"),
       stdio: "pipe",
-    });
+    })
     writeFileSync(
       resolve(consumer, "package.json"),
       JSON.stringify(
@@ -348,40 +348,40 @@ test("packed @waffle-os/jq tarball installs and executes in a clean Waffle consu
         null,
         2,
       ),
-    );
-    execFileSync("bun", ["install", "--ignore-scripts"], { cwd: consumer, stdio: "pipe" });
+    )
+    execFileSync("bun", ["install", "--ignore-scripts"], { cwd: consumer, stdio: "pipe" })
 
-    const installedJq = resolve(consumer, "node_modules/@waffle-os/jq");
-    const notices = readFileSync(resolve(installedJq, "dist/THIRD_PARTY_NOTICES.txt"), "utf8");
-    assert.ok(notices.includes("## jq 1.8.2"));
-    assert.ok(notices.includes("## oniguruma 6.9.10"));
-    assert.ok(notices.includes("Copyright (c) 2016-2024  K.Kosako"));
-    assert.ok(notices.includes("Copyright (c) 2017-2024  K.Kosako"));
-    assert.ok(notices.includes("## wasi-libc / LICENSE"));
-    assert.ok(notices.includes("## wasi-libc / libc-top-half/musl/COPYRIGHT"));
-    assert.ok(existsSync(resolve(installedJq, "LICENSE.jq")));
-    assert.ok(existsSync(resolve(installedJq, "licenses/oniguruma-COPYING.txt")));
+    const installedJq = resolve(consumer, "node_modules/@waffle-os/jq")
+    const notices = readFileSync(resolve(installedJq, "dist/THIRD_PARTY_NOTICES.txt"), "utf8")
+    assert.ok(notices.includes("## jq 1.8.2"))
+    assert.ok(notices.includes("## oniguruma 6.9.10"))
+    assert.ok(notices.includes("Copyright (c) 2016-2024  K.Kosako"))
+    assert.ok(notices.includes("Copyright (c) 2017-2024  K.Kosako"))
+    assert.ok(notices.includes("## wasi-libc / LICENSE"))
+    assert.ok(notices.includes("## wasi-libc / libc-top-half/musl/COPYRIGHT"))
+    assert.ok(existsSync(resolve(installedJq, "LICENSE.jq")))
+    assert.ok(existsSync(resolve(installedJq, "licenses/oniguruma-COPYING.txt")))
 
     const receipt = JSON.parse(
       readFileSync(resolve(installedJq, "dist/jq.sizes.json"), "utf8"),
     ) as {
-      startupRouteId: string;
-      commandCwd: string;
-      libcRecipeIdentity: string;
-      commandCwdObjectSha256: string;
-    };
-    assert.equal(receipt.startupRouteId, "jq-upstream-c");
-    assert.equal(receipt.commandCwd, "shared");
-    assert.match(receipt.libcRecipeIdentity, /^[0-9a-f]{64}$/);
-    assert.match(receipt.commandCwdObjectSha256, /^[0-9a-f]{64}$/);
+      startupRouteId: string
+      commandCwd: string
+      libcRecipeIdentity: string
+      commandCwdObjectSha256: string
+    }
+    assert.equal(receipt.startupRouteId, "jq-upstream-c")
+    assert.equal(receipt.commandCwd, "shared")
+    assert.match(receipt.libcRecipeIdentity, /^[0-9a-f]{64}$/)
+    assert.match(receipt.commandCwdObjectSha256, /^[0-9a-f]{64}$/)
 
-    const packedModule = new WebAssembly.Module(readFileSync(resolve(installedJq, "dist/jq.wasm")));
+    const packedModule = new WebAssembly.Module(readFileSync(resolve(installedJq, "dist/jq.wasm")))
     assert.ok(
       WebAssembly.Module.imports(packedModule).some(
         (entry) => entry.module === "runtime_proc" && entry.name === "cwd",
       ),
       "packed dist/jq.wasm must import runtime_proc.cwd",
-    );
+    )
 
     const script = [
       'import assert from "node:assert/strict";',
@@ -450,15 +450,15 @@ test("packed @waffle-os/jq tarball installs and executes in a clean Waffle consu
       "  await runtime.dispose();",
       "}",
       "",
-    ].join("\n");
-    writeFileSync(resolve(consumer, "check.ts"), script);
+    ].join("\n")
+    writeFileSync(resolve(consumer, "check.ts"), script)
     execFileSync("bun", [resolve(consumer, "check.ts")], {
       cwd: consumer,
       stdio: "inherit",
       timeout: 90_000,
-    });
+    })
   } finally {
-    rmSync(consumer, { recursive: true, force: true });
-    if (jqArchive) rmSync(jqArchive, { force: true });
+    rmSync(consumer, { recursive: true, force: true })
+    if (jqArchive) rmSync(jqArchive, { force: true })
   }
-}, 120_000);
+}, 120_000)

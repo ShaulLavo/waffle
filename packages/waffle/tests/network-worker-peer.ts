@@ -1,15 +1,15 @@
-import type { afterEach } from "bun:test";
+import type { afterEach } from "bun:test"
 import {
   NetHelper,
   NetNamespace,
   type NetConnect,
   type NetHelperHooks,
-} from "../browser/net/helper.js";
-import type { RuntimeNetwork } from "../browser/net/runtime.js";
-import { createRing } from "../browser/net/ring.js";
-import type { NetworkCommand, NetworkWorkerMessage } from "./network-browser-worker.js";
+} from "../browser/net/helper.js"
+import type { RuntimeNetwork } from "../browser/net/runtime.js"
+import { createRing } from "../browser/net/ring.js"
+import type { NetworkCommand, NetworkWorkerMessage } from "./network-browser-worker.js"
 
-type PeerNamespace = NetNamespace | Pick<RuntimeNetwork, "createHelper">;
+type PeerNamespace = NetNamespace | Pick<RuntimeNetwork, "createHelper">
 
 /**
  * Network Worker peers for one test file. Call once at the top of the file: every peer's Worker
@@ -17,12 +17,12 @@ type PeerNamespace = NetNamespace | Pick<RuntimeNetwork, "createHelper">;
  * as it loads would run only in the first test file that imports it.
  */
 export function networkPeers(register: typeof afterEach) {
-  const teardown = new Set<() => void>();
+  const teardown = new Set<() => void>()
   register(() => {
-    for (const close of teardown) close();
-  });
+    for (const close of teardown) close()
+  })
   return (namespace: PeerNamespace, hooks?: NetHelperHooks, connect?: NetConnect) =>
-    networkPeer(teardown, namespace, hooks, connect);
+    networkPeer(teardown, namespace, hooks, connect)
 }
 
 function networkPeer(
@@ -31,7 +31,7 @@ function networkPeer(
   hooks: NetHelperHooks = {},
   connect?: NetConnect,
 ) {
-  const ring = createRing();
+  const ring = createRing()
   const helper =
     "createHelper" in namespace
       ? namespace.createHelper({
@@ -39,13 +39,13 @@ function networkPeer(
           hooks,
           egress: { connect },
           fetch: async () => {
-            throw Error("No outbound fetch");
+            throw Error("No outbound fetch")
           },
         })
       : new NetHelper(
           ring,
           async () => {
-            throw Error("No outbound fetch");
+            throw Error("No outbound fetch")
           },
           hooks,
           namespace,
@@ -53,48 +53,48 @@ function networkPeer(
           undefined,
           undefined,
           connect,
-        );
+        )
   const worker = new Worker(new URL("./network-browser-worker.ts", import.meta.url), {
     type: "module",
-  });
-  const ready = Promise.withResolvers<void>();
-  const pending = new Map<number, ReturnType<typeof Promise.withResolvers<unknown>>>();
-  const failures: string[] = [];
-  let next = 0;
+  })
+  const ready = Promise.withResolvers<void>()
+  const pending = new Map<number, ReturnType<typeof Promise.withResolvers<unknown>>>()
+  const failures: string[] = []
+  let next = 0
   worker.onmessage = ({ data }: MessageEvent<NetworkWorkerMessage>) => {
-    if (data.kind === "ready") return ready.resolve();
+    if (data.kind === "ready") return ready.resolve()
     if (data.kind === "net") {
       try {
-        helper.handle(data.request);
+        helper.handle(data.request)
       } catch (error) {
-        failures.push(String(error));
+        failures.push(String(error))
       }
-      return;
+      return
     }
-    const call = pending.get(data.id);
-    pending.delete(data.id);
-    if (data.kind === "error") call?.reject(Error(data.message));
-    else call?.resolve(data.value);
-  };
-  worker.onerror = (event) => ready.reject(Error(event.message));
+    const call = pending.get(data.id)
+    pending.delete(data.id)
+    if (data.kind === "error") call?.reject(Error(data.message))
+    else call?.resolve(data.value)
+  }
+  worker.onerror = (event) => ready.reject(Error(event.message))
   const close = () => {
-    teardown.delete(close);
-    worker.terminate();
-    helper.dispose();
-  };
-  teardown.add(close);
-  worker.postMessage({ kind: "init", ring });
+    teardown.delete(close)
+    worker.terminate()
+    helper.dispose()
+  }
+  teardown.add(close)
+  worker.postMessage({ kind: "init", ring })
   return {
     ready: ready.promise,
     failures,
     helper,
     call(command: NetworkCommand) {
-      const call = Promise.withResolvers<unknown>();
-      const id = ++next;
-      pending.set(id, call);
-      worker.postMessage({ kind: "command", id, command });
-      return call.promise;
+      const call = Promise.withResolvers<unknown>()
+      const id = ++next
+      pending.set(id, call)
+      worker.postMessage({ kind: "command", id, command })
+      return call.promise
     },
     close,
-  };
+  }
 }

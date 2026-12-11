@@ -4,34 +4,34 @@ import {
   SharedPipe,
   type PipeEndpointHandle,
   type PipeReservation,
-} from "../proc/pipes.js";
-import type { BrowserProcessBroker } from "../browser/process-broker.js";
-import { RollbackError } from "../browser/rollback-error.js";
+} from "../proc/pipes.js"
+import type { BrowserProcessBroker } from "../browser/process-broker.js"
+import { RollbackError } from "../browser/rollback-error.js"
 import type {
   ProcessFilesystem,
   SpawnedFilesystem,
   StagedSuccessor,
-} from "../browser/process-broker/contracts.js";
+} from "../browser/process-broker/contracts.js"
 import {
   ProcessOwnerService,
   type OwnerControlMessage,
   type OwnerPageMessage,
-} from "../proc/owner/service.js";
-import type { KernelLaneStep } from "../proc/owner/kernel-lane.js";
+} from "../proc/owner/service.js"
+import type { KernelLaneStep } from "../proc/owner/kernel-lane.js"
 import type {
   OwnerLaunchPayload,
   OwnerSpawnLaunchPayload,
   OwnerSpawnStep,
-} from "../proc/owner/spawn.js";
-import { ProcessError, type SpawnRequest } from "../proc/types.js";
+} from "../proc/owner/spawn.js"
+import { ProcessError, type SpawnRequest } from "../proc/types.js"
 import {
   allocateOwnerRequestArea,
   OWNER_DOORBELL_BYTES,
   OwnerRequestLane,
-} from "../proc/owner/lane.js";
-import { encodeOwnerRequest } from "../proc/owner/request-codec.js";
-import type { SpawnAttachment } from "../proc/owner/attachment.js";
-import { atomicsWaitAsyncFor, createGrowableSharedArrayBuffer } from "../proc/intrinsics/host.js";
+} from "../proc/owner/lane.js"
+import { encodeOwnerRequest } from "../proc/owner/request-codec.js"
+import type { SpawnAttachment } from "../proc/owner/attachment.js"
+import { atomicsWaitAsyncFor, createGrowableSharedArrayBuffer } from "../proc/intrinsics/host.js"
 import {
   ownerAttachmentPort,
   type OwnerSpawnPlan,
@@ -40,19 +40,19 @@ import {
   type WorkerProcessClient,
   type WorkerProcessOwner,
   type WorkerProcessTransport,
-} from "../proc/worker-client.js";
-import type { OwnerRoots } from "../browser/process-broker/owner-roots.js";
+} from "../proc/worker-client.js"
+import type { OwnerRoots } from "../browser/process-broker/owner-roots.js"
 import {
   ProcessOwnerHost,
   type ProcessOwnerHostOptions,
-} from "../browser/process-broker/process-owner.js";
-import { createSpawnedVfsIdentity, type VfsIdentity } from "../vfs/runtime-bridge.js";
-import type { CallerContext } from "../vfs/types.js";
-import { connectTestIdentity } from "./fixtures/vfs-test-identity.js";
-import { publishHostSpawn } from "../proc/owner/host-spawn.js";
+} from "../browser/process-broker/process-owner.js"
+import { createSpawnedVfsIdentity, type VfsIdentity } from "../vfs/runtime-bridge.js"
+import type { CallerContext } from "../vfs/types.js"
+import { connectTestIdentity } from "./fixtures/vfs-test-identity.js"
+import { publishHostSpawn } from "../proc/owner/host-spawn.js"
 
 /** The smallest valid module: an empty image the owner can stage without running anything. */
-export const emptyModule = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
+export const emptyModule = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]))
 /** A no-fd guest spawn of `/guest`. */
 export const guestRequest: SpawnRequest = {
   executable: "/guest",
@@ -61,17 +61,17 @@ export const guestRequest: SpawnRequest = {
   env: {},
   job: -1,
   fds: [],
-};
+}
 /** A descriptor codec for spawns that must never cross a descriptor. */
 export const noDescriptors: WorkerDescriptorCodec = {
   export() {
-    throw Error("unexpected descriptor export");
+    throw Error("unexpected descriptor export")
   },
   import() {
-    throw Error("unexpected descriptor import");
+    throw Error("unexpected descriptor import")
   },
   discard() {},
-};
+}
 
 /**
  * A spawnable test filesystem that connects each identity over a fresh channel and keeps both
@@ -80,25 +80,25 @@ export const noDescriptors: WorkerDescriptorCodec = {
 export function portedFilesystem(ports: MessagePort[]) {
   return spawnableFilesystem({
     connect(identity: VfsIdentity) {
-      const pair = connectTestIdentity(identity);
-      ports.push(pair.client.port, pair.server.port);
-      return pair.client;
+      const pair = connectTestIdentity(identity)
+      ports.push(pair.client.port, pair.server.port)
+      return pair.client
     },
     revoke() {},
     reap() {},
     async quiesce() {},
-  });
+  })
 }
 
 export interface SpawnableHooks {
   /** Runs at page receipt before the child's identity is minted; a throw refuses the attach. */
-  attach?(child: SpawnedFilesystem): void | Promise<void>;
+  attach?(child: SpawnedFilesystem): void | Promise<void>
   /** Every spawned context key the page exited without attaching, or rolled back. */
-  readonly exited?: number[];
+  readonly exited?: number[]
   /** Runs as an attached child's rollback finishes; a throw is the rollback's failure. */
-  rollback?(child: SpawnedFilesystem): void | Promise<void>;
+  rollback?(child: SpawnedFilesystem): void | Promise<void>
   /** Runs as a refused attach exits its pid; a throw is that exit's failure. */
-  exit?(child: SpawnedFilesystem): void | Promise<void>;
+  exit?(child: SpawnedFilesystem): void | Promise<void>
 }
 
 /**
@@ -109,34 +109,34 @@ export function spawnableFilesystem<T extends Omit<ProcessFilesystem, "serveKern
   filesystem: T,
   hooks: SpawnableHooks = {},
 ): T & ProcessFilesystem {
-  const exited = hooks.exited;
-  const origConnect = filesystem.connect.bind(filesystem);
-  const origReap = filesystem.reap.bind(filesystem);
-  const origQuiesce = filesystem.quiesce.bind(filesystem);
-  const stagedParks = new Map<number, { readonly sab: SharedArrayBuffer; release(): void }>();
+  const exited = hooks.exited
+  const origConnect = filesystem.connect.bind(filesystem)
+  const origReap = filesystem.reap.bind(filesystem)
+  const origQuiesce = filesystem.quiesce.bind(filesystem)
+  const stagedParks = new Map<number, { readonly sab: SharedArrayBuffer; release(): void }>()
   const releasePark = (laneId: number) => {
-    const hold = stagedParks.get(laneId);
-    if (!hold) return;
-    stagedParks.delete(laneId);
-    hold.release();
-  };
+    const hold = stagedParks.get(laneId)
+    if (!hold) return
+    stagedParks.delete(laneId)
+    hold.release()
+  }
   return Object.assign(filesystem, {
     // A fake page serves no pipes, so the kernel holds no lane's rings.
     serveKernelEndpoints: () => Promise.resolve(),
     connect(identity: VfsIdentity, park?: { readonly sab: SharedArrayBuffer; release(): void }) {
-      const staged = stagedParks.get(identity.laneId);
-      const effective = park ?? staged;
-      if (park && staged && park !== staged) releasePark(identity.laneId);
-      return origConnect(identity, effective as never);
+      const staged = stagedParks.get(identity.laneId)
+      const effective = park ?? staged
+      if (park && staged && park !== staged) releasePark(identity.laneId)
+      return origConnect(identity, effective as never)
     },
     reap(identity: VfsIdentity) {
-      releasePark(identity.laneId);
-      return origReap(identity);
+      releasePark(identity.laneId)
+      return origReap(identity)
     },
     // As the shared filesystem's quiesce, the lane's kernel release unpins its park.
     async quiesce(identity: VfsIdentity) {
-      await origQuiesce(identity);
-      releasePark(identity.laneId);
+      await origQuiesce(identity)
+      releasePark(identity.laneId)
     },
     async attachSpawned(
       template: VfsIdentity,
@@ -144,35 +144,35 @@ export function spawnableFilesystem<T extends Omit<ProcessFilesystem, "serveKern
       park?: { readonly sab: SharedArrayBuffer; release(): void },
     ): Promise<StagedSuccessor> {
       try {
-        await hooks.attach?.(child);
+        await hooks.attach?.(child)
       } catch (error) {
-        park?.release();
-        exited?.push(child.contextKey);
+        park?.release()
+        exited?.push(child.contextKey)
         // The real filesystem's contract: a failed exit keeps the refusal and the cleanup apart.
         try {
-          await hooks.exit?.(child);
+          await hooks.exit?.(child)
         } catch (cleanup) {
-          throw new RollbackError(error, cleanup);
+          throw new RollbackError(error, cleanup)
         }
-        throw error;
+        throw error
       }
-      const identity = createSpawnedVfsIdentity(template, child.contextKey, child.parentCaller);
-      if (park) stagedParks.set(identity.laneId, park);
+      const identity = createSpawnedVfsIdentity(template, child.contextKey, child.parentCaller)
+      if (park) stagedParks.set(identity.laneId, park)
       return {
         identity,
         kernelFds: [],
         publish() {},
         rollback: async () => {
-          releasePark(identity.laneId);
-          exited?.push(child.contextKey);
-          await hooks.rollback?.(child);
+          releasePark(identity.laneId)
+          exited?.push(child.contextKey)
+          await hooks.rollback?.(child)
         },
-      };
+      }
     },
     async exitSpawned(pid: number) {
-      exited?.push(pid);
+      exited?.push(pid)
     },
-  });
+  })
 }
 
 const defaults: SpawnRequest = {
@@ -182,7 +182,7 @@ const defaults: SpawnRequest = {
   cwd: "/",
   job: -1,
   fds: [],
-};
+}
 
 /** A page root's spawn through the process owner, awaited until the page settled the child. */
 export async function spawnFromRoot(
@@ -190,9 +190,9 @@ export async function spawnFromRoot(
   client: WorkerProcessClient,
   request: Partial<SpawnRequest> = {},
 ): Promise<number> {
-  const pid = await publishHostSpawn(client, client.pid, { ...defaults, ...request });
-  await broker.admitted(pid);
-  return pid;
+  const pid = await publishHostSpawn(client, client.pid, { ...defaults, ...request })
+  await broker.admitted(pid)
+  return pid
 }
 
 /**
@@ -207,13 +207,13 @@ export function commandSpawn(
   shape?: (plan: OwnerSpawnPlan) => OwnerSpawnPlan,
 ): Promise<number> {
   return broker.commandSpawn(root, (owner) => {
-    client.options.processOwner = owner;
-    if (!shape) return publishHostSpawn(client, client.pid, request);
-    return publishPlan(client, shape(client.ownerRequest(client.pid, request)));
-  });
+    client.options.processOwner = owner
+    if (!shape) return publishHostSpawn(client, client.pid, request)
+    return publishPlan(client, shape(client.ownerRequest(client.pid, request)))
+  })
 }
 
-const testLanes = new WeakMap<SharedArrayBuffer, OwnerRequestLane>();
+const testLanes = new WeakMap<SharedArrayBuffer, OwnerRequestLane>()
 
 /**
  * Publish raw request bytes on `channel`'s lane, as an untrusted producer could: `attachment`
@@ -225,17 +225,17 @@ export function publishRaw(
   bytes: Uint8Array,
   attachment?: SpawnAttachment,
 ): { readonly lane: OwnerRequestLane; readonly id: number } {
-  let lane = testLanes.get(channel.lane);
+  let lane = testLanes.get(channel.lane)
   if (!lane) {
-    lane = new OwnerRequestLane({ lane: channel.lane, body: channel.body }, channel.doorbell);
-    testLanes.set(channel.lane, lane);
+    lane = new OwnerRequestLane({ lane: channel.lane, body: channel.body }, channel.doorbell)
+    testLanes.set(channel.lane, lane)
   }
-  const port = ownerAttachmentPort(channel);
+  const port = ownerAttachmentPort(channel)
   const id = lane.publish(
     bytes,
     attachment ? (next) => port.postAttach(next, attachment) : undefined,
-  );
-  return { lane, id };
+  )
+  return { lane, id }
 }
 
 /** Publish an already described (possibly forged) plan for `client` and wait for its result. */
@@ -244,37 +244,37 @@ async function publishPlan(client: WorkerProcessClient, plan: OwnerSpawnPlan): P
     client.options.processOwner!,
     encodeOwnerRequest(plan.request),
     plan.attachment,
-  );
+  )
   for (;;) {
-    const sequence = Atomics.load(client.wake, 0);
-    const result = lane.result(id);
+    const sequence = Atomics.load(client.wake, 0)
+    const result = lane.result(id)
     if (result !== undefined) {
-      if (result < 0) throw new ProcessError(-result, "spawn refused");
-      return result;
+      if (result < 0) throw new ProcessError(-result, "spawn refused")
+      return result
     }
-    const wait = atomicsWaitAsyncFor(client.wake, 0, sequence, 60_000);
-    if (wait.async && (await wait.value) === "timed-out") throw new Error("owner spawn hung");
+    const wait = atomicsWaitAsyncFor(client.wake, 0, sequence, 60_000)
+    if (wait.async && (await wait.value) === "timed-out") throw new Error("owner spawn hung")
   }
 }
 
 /** Give an adopted page root's client its process-owner channel. */
 export function attachOwner(broker: BrowserProcessBroker, client: WorkerProcessClient): void {
-  client.options.processOwner ??= broker.processOwner(client.pid);
+  client.options.processOwner ??= broker.processOwner(client.pid)
 }
 
 /** The fixture's launched images have retired when only its adopted root lane remains. */
 export function onlyAdoptedRootLane(broker: BrowserProcessBroker, pid: number): boolean {
-  const rootLane = broker.processOwner(pid).lane;
-  const owner = Reflect.get(Reflect.get(broker, "owners") as object, "host") as object;
-  const lanes = Reflect.get(owner, "guestLanes") as Map<number, unknown>;
+  const rootLane = broker.processOwner(pid).lane
+  const owner = Reflect.get(Reflect.get(broker, "owners") as object, "host") as object
+  const lanes = Reflect.get(owner, "guestLanes") as Map<number, unknown>
   const backing = Reflect.get(owner, "ownerBackings") as Map<
     number,
     { registration?: OwnerControlMessage }
-  >;
+  >
   const images = Array.from(backing.values(), (hold) => hold.registration).filter(
     (registration) => registration?.type === "image",
-  );
-  return lanes.size === 0 && images.length === 1 && images[0]?.lane === rootLane;
+  )
+  return lanes.size === 0 && images.length === 1 && images[0]?.lane === rootLane
 }
 
 /**
@@ -290,13 +290,13 @@ export function ownerWorker(
     new WorkerCtor(url ?? new URL("../browser/process-owner-worker.ts", import.meta.url), {
       type: "module",
       name: "waffle-process-owner",
-    });
+    })
 }
 
 export interface InProcessOwnerOptions {
-  readonly barrier?: (step: OwnerSpawnStep) => Promise<void> | void;
-  readonly kernelBarrier?: (step: KernelLaneStep) => Promise<void> | void;
-  readonly beforePost?: (message: OwnerPageMessage) => void;
+  readonly barrier?: (step: OwnerSpawnStep) => Promise<void> | void
+  readonly kernelBarrier?: (step: KernelLaneStep) => Promise<void> | void
+  readonly beforePost?: (message: OwnerPageMessage) => void
 }
 
 /**
@@ -305,89 +305,89 @@ export interface InProcessOwnerOptions {
  * between the owner and the page until `deliver`.
  */
 export class InProcessOwnerWorker {
-  onmessage: ((event: MessageEvent) => void) | null = null;
-  onerror: ((event: ErrorEvent) => void) | null = null;
-  terminated = false;
+  onmessage: ((event: MessageEvent) => void) | null = null
+  onerror: ((event: ErrorEvent) => void) | null = null
+  terminated = false
   /** The fault word guest channels registered with `guestChannel` share. */
-  readonly fault = new SharedArrayBuffer(4);
-  readonly service: ProcessOwnerService;
+  readonly fault = new SharedArrayBuffer(4)
+  readonly service: ProcessOwnerService
   /** Every launch payload the owner posted, by child pid. */
-  readonly payloads = new Map<number, OwnerSpawnLaunchPayload>();
+  readonly payloads = new Map<number, OwnerSpawnLaunchPayload>()
   /** Launch payloads, and the messages ordered after them, held back while `holding`. */
-  private readonly held: OwnerPageMessage[] = [];
-  private holding = false;
+  private readonly held: OwnerPageMessage[] = []
+  private holding = false
   /** The doorbell the page sent; a test without a page gets its own on first use. */
-  private ownDoorbell?: SharedArrayBuffer;
-  private onclose?: (event: Pick<Event, "isTrusted">) => void;
+  private ownDoorbell?: SharedArrayBuffer
+  private onclose?: (event: Pick<Event, "isTrusted">) => void
 
-  private readonly beforePost?: (message: OwnerPageMessage) => void;
+  private readonly beforePost?: (message: OwnerPageMessage) => void
 
   constructor(options: InProcessOwnerOptions = {}) {
-    this.beforePost = options.beforePost;
+    this.beforePost = options.beforePost
     this.service = new ProcessOwnerService(
       {
         postMessage: (message) => this.toPage(message),
         reportError: (error) => {
           queueMicrotask(() => {
-            if (!this.terminated) this.fail(String(error));
-          });
+            if (!this.terminated) this.fail(String(error))
+          })
         },
       },
       options.barrier,
       options.kernelBarrier,
-    );
+    )
   }
 
   postMessage(message: OwnerControlMessage): void {
-    setTimeout(() => this.handle(message));
+    setTimeout(() => this.handle(message))
   }
 
   /** Hand `message` to the service now, as the owner Worker's message handler does. */
   handle(message: OwnerControlMessage): void {
-    if (this.terminated) return;
-    if (message.type === "doorbell") this.ownDoorbell ??= message.doorbell;
-    this.service.handle(message);
+    if (this.terminated) return
+    if (message.type === "doorbell") this.ownDoorbell ??= message.doorbell
+    this.service.handle(message)
   }
 
   /** The owner's doorbell, announced to the service if the page has not sent one yet. */
   get doorbell(): SharedArrayBuffer {
-    if (this.ownDoorbell) return this.ownDoorbell;
-    this.handle({ type: "doorbell", doorbell: new SharedArrayBuffer(OWNER_DOORBELL_BYTES) });
-    return this.ownDoorbell!;
+    if (this.ownDoorbell) return this.ownDoorbell
+    this.handle({ type: "doorbell", doorbell: new SharedArrayBuffer(OWNER_DOORBELL_BYTES) })
+    return this.ownDoorbell!
   }
 
   terminate(): void {
-    if (this.terminated) return;
-    this.terminated = true;
-    this.service.stop();
-    this.onclose?.({ isTrusted: true });
+    if (this.terminated) return
+    this.terminated = true
+    this.service.stop()
+    this.onclose?.({ isTrusted: true })
   }
 
   addEventListener(type: string, listener: (event: Pick<Event, "isTrusted">) => void): void {
-    if (type === "close") this.onclose = listener;
+    if (type === "close") this.onclose = listener
   }
 
   removeEventListener(): void {}
 
   hold(): void {
-    this.holding = true;
+    this.holding = true
   }
 
   /** Whether a held message of `type` waits for `deliver`. */
   holds(type: OwnerPageMessage["type"]): boolean {
-    return this.held.some((message) => message.type === type);
+    return this.held.some((message) => message.type === type)
   }
 
   /** Resolves once the page has received every held payload. */
   deliver(): Promise<void> {
-    this.holding = false;
-    for (const message of this.held.splice(0)) this.toPage(message);
-    return new Promise((resolve) => setTimeout(resolve));
+    this.holding = false
+    for (const message of this.held.splice(0)) this.toPage(message)
+    return new Promise((resolve) => setTimeout(resolve))
   }
 
   /** An `error` event, as an uncaught exception inside the owner Worker raises. */
   fail(message = "process owner crashed"): void {
-    this.onerror?.({ message, preventDefault() {} } as ErrorEvent);
+    this.onerror?.({ message, preventDefault() {} } as ErrorEvent)
   }
 
   /**
@@ -395,24 +395,24 @@ export class InProcessOwnerWorker {
    * a launch payload from that image still held in flight.
    */
   private ordersAfterHeld(message: OwnerPageMessage): boolean {
-    if (message.type !== "refused" && message.type !== "image-settled") return false;
+    if (message.type !== "refused" && message.type !== "image-settled") return false
     return this.held.some(
       (held) => held.type === "launch" && held.payload.sourceImage === message.key,
-    );
+    )
   }
 
   private toPage(message: OwnerPageMessage): void {
-    this.beforePost?.(message);
+    this.beforePost?.(message)
     if (message.type === "launch" && message.payload.kind === "spawn") {
-      this.payloads.set(message.payload.transport.pid, message.payload);
+      this.payloads.set(message.payload.transport.pid, message.payload)
     }
     if (this.holding && (message.type === "launch" || this.ordersAfterHeld(message))) {
-      this.held.push(message);
-      return;
+      this.held.push(message)
+      return
     }
     setTimeout(() => {
-      if (!this.terminated) this.onmessage?.({ data: message } as MessageEvent);
-    });
+      if (!this.terminated) this.onmessage?.({ data: message } as MessageEvent)
+    })
   }
 }
 
@@ -421,31 +421,31 @@ export class InProcessOwnerWorker {
  * `deliver` apply to the running owner, or to the next one the broker starts.
  */
 export function inProcessOwner(options: InProcessOwnerOptions = {}) {
-  const workers: InProcessOwnerWorker[] = [];
-  let holding = false;
+  const workers: InProcessOwnerWorker[] = []
+  let holding = false
   return {
     workers,
     source: (): Worker => {
-      const worker = new InProcessOwnerWorker(options);
-      if (holding) worker.hold();
-      workers.push(worker);
-      return worker as unknown as Worker;
+      const worker = new InProcessOwnerWorker(options)
+      if (holding) worker.hold()
+      workers.push(worker)
+      return worker as unknown as Worker
     },
     hold() {
-      holding = true;
-      workers.at(-1)?.hold();
+      holding = true
+      workers.at(-1)?.hold()
     },
     holds(type: OwnerPageMessage["type"]): boolean {
-      return workers.at(-1)?.holds(type) ?? false;
+      return workers.at(-1)?.holds(type) ?? false
     },
     deliver(): Promise<void> {
-      holding = false;
-      return workers.at(-1)?.deliver() ?? Promise.resolve();
+      holding = false
+      return workers.at(-1)?.deliver() ?? Promise.resolve()
     },
-  };
+  }
 }
 
-let nextGuestImage = 1_000_000;
+let nextGuestImage = 1_000_000
 
 /**
  * Register `transport` as a guest image on an in-process owner, as `launchOwnedWorker` does for
@@ -458,16 +458,16 @@ export function guestChannel(
   filesystem: { readonly contextKey: number; readonly caller: CallerContext },
   broker: BrowserProcessBroker,
 ): WorkerProcessOwner {
-  const area = allocateOwnerRequestArea();
-  const doorbell = owner.doorbell;
-  const attachments = new MessageChannel();
+  const area = allocateOwnerRequestArea()
+  const doorbell = owner.doorbell
+  const attachments = new MessageChannel()
   // The page's join serves the image's attachment port, as `registerImage` opens it.
-  const owners: OwnerRoots = Reflect.get(broker, "owners");
-  const rootPid = workerProcessState(transport).rootPid;
-  const root = owners.rootKey(rootPid);
-  if (root === undefined) throw new Error(`root ${rootPid} is not served by the owner`);
-  const key = nextGuestImage++;
-  owners.host.joins.open(key, rootPid, attachments.port1);
+  const owners: OwnerRoots = Reflect.get(broker, "owners")
+  const rootPid = workerProcessState(transport).rootPid
+  const root = owners.rootKey(rootPid)
+  if (root === undefined) throw new Error(`root ${rootPid} is not served by the owner`)
+  const key = nextGuestImage++
+  owners.host.joins.open(key, rootPid, attachments.port1)
   owner.handle({
     type: "image",
     key,
@@ -482,14 +482,14 @@ export function guestChannel(
     ...(transport.commandTransfer ? { commandTransfer: transport.commandTransfer } : {}),
     lane: area.lane,
     body: area.body,
-  });
+  })
   return {
     lane: area.lane,
     body: area.body,
     doorbell,
     fault: owner.fault,
     attachments: attachments.port2,
-  };
+  }
 }
 
 /**
@@ -502,12 +502,12 @@ export function payloadPipeReleased(
   pipe: PipeEndpoint | PipeEndpointHandle,
   index = 0,
 ): () => boolean {
-  if (payload.kind !== "spawn") throw new Error("preset-outcome payload carries no pipe resources");
-  const { reservation } = payload.transport.resources[index] as { reservation: PipeReservation };
-  const handle = pipe instanceof PipeEndpoint ? pipe.handle() : pipe;
-  const shared = new SharedPipe(pipeSharedHandle(handle));
+  if (payload.kind !== "spawn") throw new Error("preset-outcome payload carries no pipe resources")
+  const { reservation } = payload.transport.resources[index] as { reservation: PipeReservation }
+  const handle = pipe instanceof PipeEndpoint ? pipe.handle() : pipe
+  const shared = new SharedPipe(pipeSharedHandle(handle))
   return () =>
-    !shared.holds(reservation.pid, reservation.mode, reservation.slot, reservation.incarnation);
+    !shared.holds(reservation.pid, reservation.mode, reservation.slot, reservation.incarnation)
 }
 
 /**
@@ -519,7 +519,7 @@ export function announcePipe(
   rootPid: number,
   endpoint: PipeEndpoint,
 ): void {
-  ownerAttachmentPort(broker.processOwner(rootPid)).postPipe(endpoint.handle());
+  ownerAttachmentPort(broker.processOwner(rootPid)).postPipe(endpoint.handle())
 }
 
 /** The pipe-notice options of a process owner host whose test serves no pipe notices. */
@@ -527,9 +527,9 @@ export const pipeFreeOwnerHost = {
   attachPipe: () => "rejected" as const,
   rootLive: () => false,
   report(error: unknown): void {
-    throw error;
+    throw error
   },
-};
+}
 
 /**
  * A process owner host over `worker` that serves no pipe notices, allocates plain shared memory,
@@ -547,5 +547,5 @@ export function ownerHostOver(
     launch() {},
     fault() {},
     ...overrides,
-  });
+  })
 }

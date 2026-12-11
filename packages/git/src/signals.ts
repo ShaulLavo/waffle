@@ -1,5 +1,5 @@
-import { unlinkSync } from "node:fs";
-import { heldFiles } from "./git-index";
+import { unlinkSync } from "node:fs"
+import { heldFiles } from "./git-index"
 
 /**
  * As native `tempfile.c` does, remove the lock and temporary files a signal would strand, then
@@ -8,15 +8,15 @@ import { heldFiles } from "./git-index";
  * never writes keeps the default signal disposition.
  */
 export function removeHeldFilesOnSignal() {
-  heldFiles.firstHold = installHandlers;
+  heldFiles.firstHold = installHandlers
 }
 
 function installHandlers() {
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const)
     process.once(signal, () => {
-      removeHeldFiles();
-      process.kill(process.pid, signal);
-    });
+      removeHeldFiles()
+      process.kill(process.pid, signal)
+    })
 }
 
 /**
@@ -25,12 +25,12 @@ function installHandlers() {
  * file under that name.
  */
 export function removeHeldFiles(remove: (path: string) => void = removeQuietly) {
-  for (const path of Array.from(heldFiles).reverse()) remove(path);
+  for (const path of Array.from(heldFiles).reverse()) remove(path)
 }
 
 function removeQuietly(path: string) {
   try {
-    unlinkSync(path);
+    unlinkSync(path)
   } catch {
     // Already gone, or not ours to remove any more: the signal still ends the process.
   }

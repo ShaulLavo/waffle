@@ -1,78 +1,78 @@
-import { afterEach, describe, expect, test } from "bun:test";
-import type { RuntimeWorkerMessage } from "../browser/worker.js";
-import { createJobStopController, parkWorkerSleep } from "../browser/worker/job-stop.js";
-import { createGroupMember } from "../group/member.js";
-import { MemoryGroups, type MemberLease } from "../group/state.js";
-import { WAIT_EPOCH } from "../group/protocol.js";
-import { rewriteInterruptsOwned } from "../interrupt/rewriter-internal.js";
-import { prepareLinkPlan } from "../link/index.js";
-import { ProcessABI } from "../proc/abi.js";
-import { controlLoad, controlStore, type ControlCells } from "../proc/control.js";
+import { afterEach, describe, expect, test } from "bun:test"
+import type { RuntimeWorkerMessage } from "../browser/worker.js"
+import { createJobStopController, parkWorkerSleep } from "../browser/worker/job-stop.js"
+import { createGroupMember } from "../group/member.js"
+import { MemoryGroups, type MemberLease } from "../group/state.js"
+import { WAIT_EPOCH } from "../group/protocol.js"
+import { rewriteInterruptsOwned } from "../interrupt/rewriter-internal.js"
+import { prepareLinkPlan } from "../link/index.js"
+import { ProcessABI } from "../proc/abi.js"
+import { controlLoad, controlStore, type ControlCells } from "../proc/control.js"
 import {
   confirmDirectoryProcess,
   directoryState,
   findDirectoryJob,
   reserveDirectorySpawn,
-} from "../proc/directory.js";
-import { claimOutcome, outcomeWord, readOutcome, startStatus } from "../proc/outcome.js";
-import { attachPipeEndpoint, PipeController } from "../proc/pipes.js";
-import { ExecutableRegistry } from "../proc/registry.js";
-import { encodeJobStop, JOB_STOP_ACK_FUTEX } from "../proc/signals.js";
-import { ProcessSupervisor } from "../proc/supervisor.js";
-import { Signal } from "../proc/types.js";
-import { createWorkerProcessTransport, workerProcessState } from "../proc/worker-client.js";
-import type { WorkerPipeDescriptorToken } from "../proc/worker-pipes.js";
-import type { SignalStopWorkerRequest } from "./fixtures/signal-stop-worker.ts";
-import { standaloneRuntimeProcess } from "./fixtures/standalone-runtime-process.js";
-import { compileWat, createStopRuntime } from "./fixtures/stop-runtime.js";
-import { TestVfs } from "./vfs-test-fs.js";
+} from "../proc/directory.js"
+import { claimOutcome, outcomeWord, readOutcome, startStatus } from "../proc/outcome.js"
+import { attachPipeEndpoint, PipeController } from "../proc/pipes.js"
+import { ExecutableRegistry } from "../proc/registry.js"
+import { encodeJobStop, JOB_STOP_ACK_FUTEX } from "../proc/signals.js"
+import { ProcessSupervisor } from "../proc/supervisor.js"
+import { Signal } from "../proc/types.js"
+import { createWorkerProcessTransport, workerProcessState } from "../proc/worker-client.js"
+import type { WorkerPipeDescriptorToken } from "../proc/worker-pipes.js"
+import type { SignalStopWorkerRequest } from "./fixtures/signal-stop-worker.ts"
+import { standaloneRuntimeProcess } from "./fixtures/standalone-runtime-process.js"
+import { compileWat, createStopRuntime } from "./fixtures/stop-runtime.js"
+import { TestVfs } from "./vfs-test-fs.js"
 
-const cleanup: (() => void | Promise<void>)[] = [];
+const cleanup: (() => void | Promise<void>)[] = []
 afterEach(async () => {
-  for (const step of cleanup.splice(0).reverse()) await step();
-});
+  for (const step of cleanup.splice(0).reverse()) await step()
+})
 
 function makeControlCell(): ControlCells {
-  return new Int32Array(new SharedArrayBuffer(4));
+  return new Int32Array(new SharedArrayBuffer(4))
 }
 
 async function waitUntil(predicate: () => boolean, timeoutMs = 5000): Promise<void> {
-  const deadline = performance.now() + timeoutMs;
+  const deadline = performance.now() + timeoutMs
   while (!predicate()) {
-    if (performance.now() >= deadline) throw new Error("timed out waiting for condition");
-    await Bun.sleep(2);
+    if (performance.now() >= deadline) throw new Error("timed out waiting for condition")
+    await Bun.sleep(2)
   }
 }
 
 function wakeDirectoryCell(wake: Int32Array): void {
-  Atomics.add(wake, 0, 1);
-  Atomics.notify(wake, 0);
+  Atomics.add(wake, 0, 1)
+  Atomics.notify(wake, 0)
 }
 
 function hasEvent(events: readonly { readonly event: string }[], name: string): boolean {
-  return events.some((e) => e.event === name);
+  return events.some((e) => e.event === name)
 }
 
 function appendDylink0(wasm: Uint8Array<ArrayBuffer>): Uint8Array<ArrayBuffer> {
-  const name = new TextEncoder().encode("dylink.0");
+  const name = new TextEncoder().encode("dylink.0")
   // dylink.0 mem_info: memorySize=16, memoryAlign=4 (16B), tableSize=1, tableAlign=0.
-  const payload = new Uint8Array([name.length, ...name, 1, 4, 16, 4, 1, 0]);
-  const out = new Uint8Array(wasm.length + 2 + payload.length);
-  out.set(wasm, 0);
-  out[wasm.length] = 0; // custom section id
-  out[wasm.length + 1] = payload.length;
-  out.set(payload, wasm.length + 2);
-  return out;
+  const payload = new Uint8Array([name.length, ...name, 1, 4, 16, 4, 1, 0])
+  const out = new Uint8Array(wasm.length + 2 + payload.length)
+  out.set(wasm, 0)
+  out[wasm.length] = 0 // custom section id
+  out[wasm.length + 1] = payload.length
+  out.set(payload, wasm.length + 2)
+  return out
 }
 
 async function buildLinkedPlanFixture(options: {
-  readonly withCoreInit?: boolean;
-  readonly allocReturn?: number;
+  readonly withCoreInit?: boolean
+  readonly allocReturn?: number
 }) {
   const allocExpr =
     options.allocReturn !== undefined
       ? `(call $mark (i32.const 88)) (i32.const ${options.allocReturn})`
-      : `(call $mark (i32.const 88)) (i32.const 1024)`;
+      : `(call $mark (i32.const 88)) (i32.const 1024)`
   const coreWat = `
     (module
       (import "env" "check" (func $check))
@@ -96,7 +96,7 @@ async function buildLinkedPlanFixture(options: {
         (call $check)
       )
     )
-  `;
+  `
   const sideWat = `
     (module
       (import "env" "check" (func $check))
@@ -110,12 +110,12 @@ async function buildLinkedPlanFixture(options: {
         (call $check)
       )
     )
-  `;
+  `
   const [coreBytes, sideRaw] = await Promise.all([
     compileWat("s5-link-core.wat", coreWat),
     compileWat("s5-link-side.wat", sideWat),
-  ]);
-  const sideBytes = appendDylink0(sideRaw);
+  ])
+  const sideBytes = appendDylink0(sideRaw)
   return prepareLinkPlan({
     core: {
       id: "core",
@@ -136,25 +136,25 @@ async function buildLinkedPlanFixture(options: {
       },
     ],
     reserve: "alloc",
-  });
+  })
 }
 
 function launchBootstrapWorker(req: Extract<SignalStopWorkerRequest, { mode: "bootstrap-entry" }>) {
-  const worker = new Worker(new URL("./fixtures/signal-stop-worker.ts", import.meta.url).href);
+  const worker = new Worker(new URL("./fixtures/signal-stop-worker.ts", import.meta.url).href)
   cleanup.push(() => {
-    worker.terminate();
-  });
+    worker.terminate()
+  })
   const done = new Promise<RuntimeWorkerMessage[]>((resolve, reject) => {
     worker.onmessage = ({
       data,
     }: MessageEvent<{ event: string; messages?: RuntimeWorkerMessage[]; message?: string }>) => {
-      if (data.event === "error") reject(new Error(data.message ?? "bootstrap worker error"));
-      else resolve(data.messages ?? []);
-    };
-    worker.onerror = (event) => reject(event.error ?? new Error(event.message));
-  });
-  worker.postMessage(req);
-  return { worker, done };
+      if (data.event === "error") reject(new Error(data.message ?? "bootstrap worker error"))
+      else resolve(data.messages ?? [])
+    }
+    worker.onerror = (event) => reject(event.error ?? new Error(event.message))
+  })
+  worker.postMessage(req)
+  return { worker, done }
 }
 
 function handleImportedPipeMessage(
@@ -163,70 +163,70 @@ function handleImportedPipeMessage(
   reject: (reason: Error) => void,
 ): void {
   if (data.event === "error") {
-    reject(new Error(data.message ?? "pipe worker error"));
-    return;
+    reject(new Error(data.message ?? "pipe worker error"))
+    return
   }
-  resolve({ text: data.text ?? "", checks: data.checks ?? 0 });
+  resolve({ text: data.text ?? "", checks: data.checks ?? 0 })
 }
 
 function launchImportedPipeWorker(
   req: Extract<SignalStopWorkerRequest, { mode: "imported-private-pipe-read" }>,
 ) {
-  const worker = new Worker(new URL("./fixtures/signal-stop-worker.ts", import.meta.url).href);
+  const worker = new Worker(new URL("./fixtures/signal-stop-worker.ts", import.meta.url).href)
   cleanup.push(() => {
-    worker.terminate();
-  });
+    worker.terminate()
+  })
   const done = new Promise<{ readonly text: string; readonly checks: number }>(
     (resolve, reject) => {
       worker.onmessage = ({
         data,
       }: MessageEvent<{ event: string; text?: string; checks?: number; message?: string }>) =>
-        handleImportedPipeMessage(data, resolve, reject);
-      worker.onerror = (event) => reject(event.error ?? new Error(event.message));
+        handleImportedPipeMessage(data, resolve, reject)
+      worker.onerror = (event) => reject(event.error ?? new Error(event.message))
     },
-  );
-  worker.postMessage(req);
-  return { worker, done };
+  )
+  worker.postMessage(req)
+  return { worker, done }
 }
 
 function tryInterruptBlockedWait(
   state: ReturnType<typeof workerProcessState>,
   token: number,
 ): boolean {
-  controlStore(state.signals.jobStop!, 0, encodeJobStop(Signal.SIGSTOP, token));
-  if (controlLoad(state.signals.jobStopAck!, 0) !== 0) return false;
-  Atomics.add(state.wake, 0, 1);
-  const woken = Atomics.notify(state.wake, 0);
+  controlStore(state.signals.jobStop!, 0, encodeJobStop(Signal.SIGSTOP, token))
+  if (controlLoad(state.signals.jobStopAck!, 0) !== 0) return false
+  Atomics.add(state.wake, 0, 1)
+  const woken = Atomics.notify(state.wake, 0)
   // stepStopPark writes jobStopAck = token before waiting on state.wake and holds it until jobStop
   // clears. Observing woken >= 1 while jobStopAck is still 0 (with the stop token still armed)
   // proves Atomics.notify woke processPollWait's controlWait(state.wake), not stepStopPark.
-  return woken >= 1 && controlLoad(state.signals.jobStopAck!, 0) === 0;
+  return woken >= 1 && controlLoad(state.signals.jobStopAck!, 0) === 0
 }
 
 async function interruptCleanupWaitWithSigstop(
   state: ReturnType<typeof workerProcessState>,
   markerView: Int32Array,
 ): Promise<boolean> {
-  let token = 9;
+  let token = 9
   for (let attempt = 0; attempt < 20; attempt++) {
-    const checksBeforeStop = Atomics.load(markerView, 0);
-    await Bun.sleep(5);
+    const checksBeforeStop = Atomics.load(markerView, 0)
+    await Bun.sleep(5)
     if (tryInterruptBlockedWait(state, token)) {
-      await waitUntil(() => controlLoad(state.signals.jobStopAck!, 0) === token);
-      return true;
+      await waitUntil(() => controlLoad(state.signals.jobStopAck!, 0) === token)
+      return true
     }
-    controlStore(state.signals.jobStop!, 0, 0);
-    wakeDirectoryCell(state.wake);
-    await waitUntil(() => Atomics.load(markerView, 0) > checksBeforeStop);
-    token++;
+    controlStore(state.signals.jobStop!, 0, 0)
+    wakeDirectoryCell(state.wake)
+    await waitUntil(() => Atomics.load(markerView, 0) > checksBeforeStop)
+    token++
   }
-  return false;
+  return false
 }
 
 describe("Real worker bootstrap STARTED/park latch: defined start, imported start, linked stages, empty-stage allocator, and format classification", () => {
   test("defined Wasm start section commits STARTED and parks on pre-entry SIGSTOP before instruction 0", async () => {
-    const sharedMemory = new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true });
-    const view = new Int32Array(sharedMemory.buffer);
+    const sharedMemory = new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true })
+    const view = new Int32Array(sharedMemory.buffer)
     const wat = `
       (module
         (import "env" "memory" (memory 1 1 shared))
@@ -237,12 +237,12 @@ describe("Real worker bootstrap STARTED/park latch: defined start, imported star
         (start $init)
         (func (export "_start"))
       )
-    `;
-    const rewritten = rewriteInterruptsOwned(await compileWat("real-defined-start.wat", wat));
-    const module = new WebAssembly.Module(rewritten);
-    const transport = standaloneRuntimeProcess(createWorkerProcessTransport());
-    const state = workerProcessState(transport);
-    controlStore(state.signals.jobStop!, 0, encodeJobStop(Signal.SIGSTOP, 3));
+    `
+    const rewritten = rewriteInterruptsOwned(await compileWat("real-defined-start.wat", wat))
+    const module = new WebAssembly.Module(rewritten)
+    const transport = standaloneRuntimeProcess(createWorkerProcessTransport())
+    const state = workerProcessState(transport)
+    controlStore(state.signals.jobStop!, 0, encodeJobStop(Signal.SIGSTOP, 3))
 
     const { done } = launchBootstrapWorker({
       mode: "bootstrap-entry",
@@ -254,22 +254,22 @@ describe("Real worker bootstrap STARTED/park latch: defined start, imported star
         interruptible: true,
       },
       sharedMemory,
-    });
+    })
 
-    await waitUntil(() => controlLoad(state.signals.jobStopAck!, 0) === 3);
-    expect(startStatus(state.signals.outcome)).toBe(0);
-    expect(Atomics.load(view, 0)).toBe(0);
+    await waitUntil(() => controlLoad(state.signals.jobStopAck!, 0) === 3)
+    expect(startStatus(state.signals.outcome)).toBe(0)
+    expect(Atomics.load(view, 0)).toBe(0)
 
-    controlStore(state.signals.jobStop!, 0, 0);
-    wakeDirectoryCell(state.wake);
-    const messages = await done;
-    expect(Atomics.load(view, 0)).toBe(42);
-    expect(messages.some((m) => m.type === "exit" && m.code === 0)).toBe(true);
-  }, 15_000);
+    controlStore(state.signals.jobStop!, 0, 0)
+    wakeDirectoryCell(state.wake)
+    const messages = await done
+    expect(Atomics.load(view, 0)).toBe(42)
+    expect(messages.some((m) => m.type === "exit" && m.code === 0)).toBe(true)
+  }, 15_000)
 
   test("imported [] -> [] start section commits STARTED and parks on pre-entry SIGSTOP before calling the import", async () => {
-    const importedStartCell = new SharedArrayBuffer(4);
-    const startView = new Int32Array(importedStartCell);
+    const importedStartCell = new SharedArrayBuffer(4)
+    const startView = new Int32Array(importedStartCell)
     const wat = `
       (module
         (import "env" "init" (func $imported_init))
@@ -277,12 +277,12 @@ describe("Real worker bootstrap STARTED/park latch: defined start, imported star
         (start $imported_init)
         (func (export "_start"))
       )
-    `;
-    const rewritten = rewriteInterruptsOwned(await compileWat("real-imported-start.wat", wat));
-    const module = new WebAssembly.Module(rewritten);
-    const transport = standaloneRuntimeProcess(createWorkerProcessTransport());
-    const state = workerProcessState(transport);
-    controlStore(state.signals.jobStop!, 0, encodeJobStop(Signal.SIGSTOP, 4));
+    `
+    const rewritten = rewriteInterruptsOwned(await compileWat("real-imported-start.wat", wat))
+    const module = new WebAssembly.Module(rewritten)
+    const transport = standaloneRuntimeProcess(createWorkerProcessTransport())
+    const state = workerProcessState(transport)
+    controlStore(state.signals.jobStop!, 0, encodeJobStop(Signal.SIGSTOP, 4))
 
     const { done } = launchBootstrapWorker({
       mode: "bootstrap-entry",
@@ -294,27 +294,27 @@ describe("Real worker bootstrap STARTED/park latch: defined start, imported star
         interruptible: true,
       },
       importedStartCell,
-    });
+    })
 
-    await waitUntil(() => controlLoad(state.signals.jobStopAck!, 0) === 4);
-    expect(startStatus(state.signals.outcome)).toBe(0);
-    expect(Atomics.load(startView, 0)).toBe(0);
+    await waitUntil(() => controlLoad(state.signals.jobStopAck!, 0) === 4)
+    expect(startStatus(state.signals.outcome)).toBe(0)
+    expect(Atomics.load(startView, 0)).toBe(0)
 
-    controlStore(state.signals.jobStop!, 0, 0);
-    wakeDirectoryCell(state.wake);
-    const messages = await done;
-    expect(Atomics.load(startView, 0)).toBe(1);
-    expect(messages.some((m) => m.type === "exit" && m.code === 0)).toBe(true);
-  }, 15_000);
+    controlStore(state.signals.jobStop!, 0, 0)
+    wakeDirectoryCell(state.wake)
+    const messages = await done
+    expect(Atomics.load(startView, 0)).toBe(1)
+    expect(messages.some((m) => m.type === "exit" && m.code === 0)).toBe(true)
+  }, 15_000)
 
   test("linked plan with core initialize stage and empty-stage allocator both commit STARTED and park on pre-entry SIGSTOP", async () => {
     // 1. Linked plan with core initialize stage ("init" -> mark(77)).
-    const initPlan = await buildLinkedPlanFixture({ withCoreInit: true });
-    const marker1 = new SharedArrayBuffer(4);
-    const marker1View = new Int32Array(marker1);
-    const t1 = standaloneRuntimeProcess(createWorkerProcessTransport());
-    const s1 = workerProcessState(t1);
-    controlStore(s1.signals.jobStop!, 0, encodeJobStop(Signal.SIGSTOP, 5));
+    const initPlan = await buildLinkedPlanFixture({ withCoreInit: true })
+    const marker1 = new SharedArrayBuffer(4)
+    const marker1View = new Int32Array(marker1)
+    const t1 = standaloneRuntimeProcess(createWorkerProcessTransport())
+    const s1 = workerProcessState(t1)
+    controlStore(s1.signals.jobStop!, 0, encodeJobStop(Signal.SIGSTOP, 5))
 
     const run1 = launchBootstrapWorker({
       mode: "bootstrap-entry",
@@ -326,23 +326,23 @@ describe("Real worker bootstrap STARTED/park latch: defined start, imported star
         runtimeProcess: t1,
       },
       hostMarkerCell: marker1,
-    });
-    await waitUntil(() => controlLoad(s1.signals.jobStopAck!, 0) === 5);
-    expect(startStatus(s1.signals.outcome)).toBe(0);
-    expect(Atomics.load(marker1View, 0)).toBe(0);
-    controlStore(s1.signals.jobStop!, 0, 0);
-    wakeDirectoryCell(s1.wake);
-    const msgs1 = await run1.done;
-    expect(Atomics.load(marker1View, 0)).toBe(88);
-    expect(msgs1.some((m) => m.type === "exit" && m.code === 0)).toBe(true);
+    })
+    await waitUntil(() => controlLoad(s1.signals.jobStopAck!, 0) === 5)
+    expect(startStatus(s1.signals.outcome)).toBe(0)
+    expect(Atomics.load(marker1View, 0)).toBe(0)
+    controlStore(s1.signals.jobStop!, 0, 0)
+    wakeDirectoryCell(s1.wake)
+    const msgs1 = await run1.done
+    expect(Atomics.load(marker1View, 0)).toBe(88)
+    expect(msgs1.some((m) => m.type === "exit" && m.code === 0)).toBe(true)
 
     // 2. Linked plan with EMPTY core memoryStages & initialize: reserveMemory's Wasm allocator gates entry!
-    const emptyPlan = await buildLinkedPlanFixture({ withCoreInit: false });
-    const marker2 = new SharedArrayBuffer(4);
-    const marker2View = new Int32Array(marker2);
-    const t2 = standaloneRuntimeProcess(createWorkerProcessTransport());
-    const s2 = workerProcessState(t2);
-    controlStore(s2.signals.jobStop!, 0, encodeJobStop(Signal.SIGSTOP, 6));
+    const emptyPlan = await buildLinkedPlanFixture({ withCoreInit: false })
+    const marker2 = new SharedArrayBuffer(4)
+    const marker2View = new Int32Array(marker2)
+    const t2 = standaloneRuntimeProcess(createWorkerProcessTransport())
+    const s2 = workerProcessState(t2)
+    controlStore(s2.signals.jobStop!, 0, encodeJobStop(Signal.SIGSTOP, 6))
 
     const run2 = launchBootstrapWorker({
       mode: "bootstrap-entry",
@@ -354,22 +354,22 @@ describe("Real worker bootstrap STARTED/park latch: defined start, imported star
         runtimeProcess: t2,
       },
       hostMarkerCell: marker2,
-    });
-    await waitUntil(() => controlLoad(s2.signals.jobStopAck!, 0) === 6);
-    expect(startStatus(s2.signals.outcome)).toBe(0);
-    expect(Atomics.load(marker2View, 0)).toBe(0);
-    controlStore(s2.signals.jobStop!, 0, 0);
-    wakeDirectoryCell(s2.wake);
-    const msgs2 = await run2.done;
-    expect(Atomics.load(marker2View, 0)).toBe(88);
-    expect(msgs2.some((m) => m.type === "exit" && m.code === 0)).toBe(true);
-  }, 20_000);
+    })
+    await waitUntil(() => controlLoad(s2.signals.jobStopAck!, 0) === 6)
+    expect(startStatus(s2.signals.outcome)).toBe(0)
+    expect(Atomics.load(marker2View, 0)).toBe(0)
+    controlStore(s2.signals.jobStop!, 0, 0)
+    wakeDirectoryCell(s2.wake)
+    const msgs2 = await run2.done
+    expect(Atomics.load(marker2View, 0)).toBe(88)
+    expect(msgs2.some((m) => m.type === "exit" && m.code === 0)).toBe(true)
+  }, 20_000)
 
   test("valid linked plan with invalid allocator result classifies as post-entry exit 1 while pre-entry format error stays start-failed", async () => {
     // 1. Valid linked plan whose Wasm allocator returns unaligned 1025: STARTED committed before allocator -> exit code 1!
-    const badAllocPlan = await buildLinkedPlanFixture({ withCoreInit: false, allocReturn: 1025 });
-    const t1 = standaloneRuntimeProcess(createWorkerProcessTransport());
-    const s1 = workerProcessState(t1);
+    const badAllocPlan = await buildLinkedPlanFixture({ withCoreInit: false, allocReturn: 1025 })
+    const t1 = standaloneRuntimeProcess(createWorkerProcessTransport())
+    const s1 = workerProcessState(t1)
     const run1 = launchBootstrapWorker({
       mode: "bootstrap-entry",
       request: {
@@ -379,16 +379,16 @@ describe("Real worker bootstrap STARTED/park latch: defined start, imported star
         env: {},
         runtimeProcess: t1,
       },
-    });
-    await run1.done;
-    expect(startStatus(s1.signals.outcome)).toBe(0);
-    expect(readOutcome(s1.signals.outcome)).toMatchObject({ kind: "exited", code: 1 });
+    })
+    await run1.done
+    expect(startStatus(s1.signals.outcome)).toBe(0)
+    expect(readOutcome(s1.signals.outcome)).toMatchObject({ kind: "exited", code: 1 })
 
     // 2. Pre-entry format errors (missing _start export, AND direct import-only memory with no export
     //    even with a rewritten start section): never commit STARTED or run start -> start-failed!
-    const noStartBytes = await compileWat("no-start.wat", `(module (memory (export "memory") 1))`);
-    const t2 = standaloneRuntimeProcess(createWorkerProcessTransport());
-    const s2 = workerProcessState(t2);
+    const noStartBytes = await compileWat("no-start.wat", `(module (memory (export "memory") 1))`)
+    const t2 = standaloneRuntimeProcess(createWorkerProcessTransport())
+    const s2 = workerProcessState(t2)
     const run2 = launchBootstrapWorker({
       mode: "bootstrap-entry",
       request: {
@@ -397,13 +397,13 @@ describe("Real worker bootstrap STARTED/park latch: defined start, imported star
         env: {},
         runtimeProcess: t2,
       },
-    });
-    await run2.done;
-    expect(startStatus(s2.signals.outcome)).toBeGreaterThan(0);
-    expect(readOutcome(s2.signals.outcome)).toMatchObject({ kind: "start-failed" });
+    })
+    await run2.done
+    expect(startStatus(s2.signals.outcome)).toBeGreaterThan(0)
+    expect(readOutcome(s2.signals.outcome)).toMatchObject({ kind: "start-failed" })
 
-    const importOnlyMem = new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true });
-    const importOnlyView = new Int32Array(importOnlyMem.buffer);
+    const importOnlyMem = new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true })
+    const importOnlyView = new Int32Array(importOnlyMem.buffer)
     const importOnlyWat = `
       (module
         (import "env" "memory" (memory 1 1 shared))
@@ -411,12 +411,12 @@ describe("Real worker bootstrap STARTED/park latch: defined start, imported star
         (start $init)
         (func (export "_start"))
       )
-    `;
+    `
     const importOnlyMod = new WebAssembly.Module(
       rewriteInterruptsOwned(await compileWat("import-only-mem.wat", importOnlyWat)),
-    );
-    const t3 = standaloneRuntimeProcess(createWorkerProcessTransport());
-    const s3 = workerProcessState(t3);
+    )
+    const t3 = standaloneRuntimeProcess(createWorkerProcessTransport())
+    const s3 = workerProcessState(t3)
     const run3 = launchBootstrapWorker({
       mode: "bootstrap-entry",
       request: {
@@ -427,13 +427,13 @@ describe("Real worker bootstrap STARTED/park latch: defined start, imported star
         interruptible: true,
       },
       sharedMemory: importOnlyMem,
-    });
-    await run3.done;
-    expect(startStatus(s3.signals.outcome)).toBeGreaterThan(0);
-    expect(readOutcome(s3.signals.outcome)).toMatchObject({ kind: "start-failed" });
-    expect(Atomics.load(importOnlyView, 0)).toBe(0);
-  }, 20_000);
-});
+    })
+    await run3.done
+    expect(startStatus(s3.signals.outcome)).toBeGreaterThan(0)
+    expect(readOutcome(s3.signals.outcome)).toMatchObject({ kind: "start-failed" })
+    expect(Atomics.load(importOnlyView, 0)).toBe(0)
+  }, 20_000)
+})
 
 describe("Real createGroupMember: in-flight RPC checkActive, stop racing futex registration, and real native one-shot wake", () => {
   function launchGroupWorker(
@@ -441,35 +441,35 @@ describe("Real createGroupMember: in-flight RPC checkActive, stop racing futex r
     step: "grow-rpc" | "futex-race" | "futex-oneshot",
     stopWord?: number,
   ) {
-    const launched = lease.launch();
-    const jobStop = new SharedArrayBuffer(4);
-    const jobStopAck = new SharedArrayBuffer(4);
-    const directoryWake = new SharedArrayBuffer(4);
-    const doorbell = new SharedArrayBuffer(4);
-    const worker = new Worker(new URL("./fixtures/signal-stop-worker.ts", import.meta.url).href);
+    const launched = lease.launch()
+    const jobStop = new SharedArrayBuffer(4)
+    const jobStopAck = new SharedArrayBuffer(4)
+    const directoryWake = new SharedArrayBuffer(4)
+    const doorbell = new SharedArrayBuffer(4)
+    const worker = new Worker(new URL("./fixtures/signal-stop-worker.ts", import.meta.url).href)
     const events: {
-      event: string;
-      result?: number;
-      fatalChecks?: number;
-      activeChecks?: number;
-      ack?: number;
-      ackAfter?: number;
-      message?: string;
-    }[] = [];
+      event: string
+      result?: number
+      fatalChecks?: number
+      activeChecks?: number
+      ack?: number
+      ackAfter?: number
+      message?: string
+    }[] = []
     const done = new Promise<(typeof events)[number]>((resolve, reject) => {
       worker.onmessage = ({ data }: MessageEvent<(typeof events)[number]>) => {
-        events.push(data);
-        if (data.event === "done" || data.event === "error") resolve(data);
-      };
-      worker.onerror = (event) => reject(event.error ?? new Error(event.message));
-    });
+        events.push(data)
+        if (data.event === "done" || data.event === "error") resolve(data)
+      }
+      worker.onerror = (event) => reject(event.error ?? new Error(event.message))
+    })
     cleanup.push(() => {
-      worker.terminate();
-      launched.request.port.close();
-      lease.stopRequested();
-      lease.abort();
-      lease.stopped();
-    });
+      worker.terminate()
+      launched.request.port.close()
+      lease.stopRequested()
+      lease.abort()
+      lease.stopped()
+    })
     worker.postMessage(
       {
         mode: "group-rpc-and-futex",
@@ -483,7 +483,7 @@ describe("Real createGroupMember: in-flight RPC checkActive, stop racing futex r
         ...(stopWord === undefined ? {} : { stopWord }),
       } satisfies SignalStopWorkerRequest,
       [launched.request.port],
-    );
+    )
     return {
       launched,
       worker,
@@ -492,220 +492,220 @@ describe("Real createGroupMember: in-flight RPC checkActive, stop racing futex r
       jobStop: new Int32Array(jobStop),
       jobStopAck: new Int32Array(jobStopAck),
       directoryWake: new Int32Array(directoryWake),
-    };
+    }
   }
 
   test("in-flight memory_grow RPC uses checkFatal while active and parks in checkActive right after reply settles", async () => {
-    const groups = new MemoryGroups({ maximumPages: 8, members: 4 });
-    const lease = groups.admit(1, "grow-rpc", "new", null);
+    const groups = new MemoryGroups({ maximumPages: 8, members: 4 })
+    const lease = groups.admit(1, "grow-rpc", "new", null)
     // Worker arms jobStop token 11 inside checkFatal while grow RPC is in flight -> never parks
     // while waiting for reply, then parks in hooks.checkActive() right after reply settles!
-    const run = launchGroupWorker(lease, "grow-rpc", encodeJobStop(Signal.SIGSTOP, 11));
-    await waitUntil(() => controlLoad(run.jobStopAck, 0) === 11);
+    const run = launchGroupWorker(lease, "grow-rpc", encodeJobStop(Signal.SIGSTOP, 11))
+    await waitUntil(() => controlLoad(run.jobStopAck, 0) === 11)
     // Shared memory has ALREADY grown (RPC completed without parking during active wait!),
     // while worker is now parked in hooks.checkActive() right after reply settled!
-    expect(run.launched.request.memory.buffer.byteLength).toBeGreaterThanOrEqual(2 * 65536);
+    expect(run.launched.request.memory.buffer.byteLength).toBeGreaterThanOrEqual(2 * 65536)
     // Resume via SIGCONT -> member returns settled grow result with zero lingering ack!
-    controlStore(run.jobStop, 0, 0);
-    wakeDirectoryCell(run.directoryWake);
-    const res = await run.done;
-    expect(res.event).toBe("done");
-    expect(res.result).toBeGreaterThanOrEqual(1);
-    expect(res.activeChecks).toBeGreaterThanOrEqual(2);
-    expect(res.ackAfter).toBe(0);
-  }, 15_000);
+    controlStore(run.jobStop, 0, 0)
+    wakeDirectoryCell(run.directoryWake)
+    const res = await run.done
+    expect(res.event).toBe("done")
+    expect(res.result).toBeGreaterThanOrEqual(1)
+    expect(res.activeChecks).toBeGreaterThanOrEqual(2)
+    expect(res.ackAfter).toBe(0)
+  }, 15_000)
 
   test("stop racing futex registration withdraws WAIT_EPOCH & jobStopAck, parks in checkActive, then completes native wait", async () => {
-    const groups = new MemoryGroups({ maximumPages: 4, members: 4 });
-    const lease = groups.admit(2, "futex-race", "new", null);
-    const run = launchGroupWorker(lease, "futex-race", encodeJobStop(Signal.SIGSTOP, 12));
+    const groups = new MemoryGroups({ maximumPages: 4, members: 4 })
+    const lease = groups.admit(2, "futex-race", "new", null)
+    const run = launchGroupWorker(lease, "futex-race", encodeJobStop(Signal.SIGSTOP, 12))
     // Worker's onWaitEnter armed stop token 12 -> onFutexWaitEnter returned false -> withdrew epoch/ack -> parked in checkActive!
-    await waitUntil(() => controlLoad(run.jobStopAck, 0) === 12);
-    const replyCells = new Int32Array(run.launched.request.reply);
-    expect(Atomics.load(replyCells, WAIT_EPOCH) & 1).toBe(0);
+    await waitUntil(() => controlLoad(run.jobStopAck, 0) === 12)
+    const replyCells = new Int32Array(run.launched.request.reply)
+    expect(Atomics.load(replyCells, WAIT_EPOCH) & 1).toBe(0)
 
     // Clear SIGSTOP -> worker enters real native Atomics.wait -> wake with one-shot notify without value change!
-    controlStore(run.jobStop, 0, 0);
-    wakeDirectoryCell(run.directoryWake);
-    await waitUntil(() => controlLoad(run.jobStopAck, 0) === JOB_STOP_ACK_FUTEX);
-    const mem = new Int32Array(run.launched.request.memory.buffer);
-    Atomics.store(mem, 64 / 4, 1);
-    Atomics.notify(mem, 64 / 4, 1);
-    const res = await run.done;
-    expect(res.event).toBe("done");
-    expect([0, 1]).toContain(res.result ?? -1);
-    expect(res.ackAfter).toBe(0);
-  }, 15_000);
+    controlStore(run.jobStop, 0, 0)
+    wakeDirectoryCell(run.directoryWake)
+    await waitUntil(() => controlLoad(run.jobStopAck, 0) === JOB_STOP_ACK_FUTEX)
+    const mem = new Int32Array(run.launched.request.memory.buffer)
+    Atomics.store(mem, 64 / 4, 1)
+    Atomics.notify(mem, 64 / 4, 1)
+    const res = await run.done
+    expect(res.event).toBe("done")
+    expect([0, 1]).toContain(res.result ?? -1)
+    expect(res.ackAfter).toBe(0)
+  }, 15_000)
 
   test("real native futex waiter holds JOB_STOP_ACK_FUTEX (-1) across SIGSTOP/SIGCONT and wakes on positive second-member futex_wake(1) with no value change", async () => {
-    const groups = new MemoryGroups({ maximumPages: 4, members: 4 });
-    const lease = groups.admit(3, "futex-oneshot", "new", null);
-    const wakerLease = groups.admit(4, "futex-oneshot", lease.group, null);
-    const wakerLaunch = wakerLease.launch();
-    const waker = createGroupMember(wakerLaunch.request, { checkActive() {} });
+    const groups = new MemoryGroups({ maximumPages: 4, members: 4 })
+    const lease = groups.admit(3, "futex-oneshot", "new", null)
+    const wakerLease = groups.admit(4, "futex-oneshot", lease.group, null)
+    const wakerLaunch = wakerLease.launch()
+    const waker = createGroupMember(wakerLaunch.request, { checkActive() {} })
     cleanup.push(() => {
-      waker.dispose();
-      wakerLaunch.request.port.close();
-      wakerLease.stopRequested();
-      wakerLease.abort();
-      wakerLease.stopped();
-    });
-    const run = launchGroupWorker(lease, "futex-oneshot");
-    await waitUntil(() => hasEvent(run.events, "futex-entered"));
-    expect(controlLoad(run.jobStopAck, 0)).toBe(JOB_STOP_ACK_FUTEX);
+      waker.dispose()
+      wakerLaunch.request.port.close()
+      wakerLease.stopRequested()
+      wakerLease.abort()
+      wakerLease.stopped()
+    })
+    const run = launchGroupWorker(lease, "futex-oneshot")
+    await waitUntil(() => hasEvent(run.events, "futex-entered"))
+    expect(controlLoad(run.jobStopAck, 0)).toBe(JOB_STOP_ACK_FUTEX)
 
     // Simulate SIGSTOP + SIGCONT while parked in native wait (no value change, no spurious timeout wake).
-    controlStore(run.jobStop, 0, encodeJobStop(Signal.SIGSTOP, 13));
-    await Bun.sleep(25);
-    expect(controlLoad(run.jobStopAck, 0)).toBe(JOB_STOP_ACK_FUTEX);
-    controlStore(run.jobStop, 0, 0);
-    wakeDirectoryCell(run.directoryWake);
+    controlStore(run.jobStop, 0, encodeJobStop(Signal.SIGSTOP, 13))
+    await Bun.sleep(25)
+    expect(controlLoad(run.jobStopAck, 0)).toBe(JOB_STOP_ACK_FUTEX)
+    controlStore(run.jobStop, 0, 0)
+    wakeDirectoryCell(run.directoryWake)
 
     // Positive witness via a second group member's real futex_wake(64, 1) with memory value UNCHANGED (0):
     // retry only if the worker has not yet entered native Atomics.wait (0 woken), and assert exact 1 woken!
-    const mem = new Int32Array(run.launched.request.memory.buffer);
-    let woken = 0;
+    const mem = new Int32Array(run.launched.request.memory.buffer)
+    let woken = 0
     await waitUntil(() => {
-      woken = waker.imports.futex_wake!(64, 1);
-      return woken > 0;
-    });
-    expect(woken).toBe(1);
-    expect(Atomics.load(mem, 64 / 4)).toBe(0);
-    const res = await run.done;
-    expect(res.event).toBe("done");
-    expect(res.result).toBe(0);
-    expect(res.ackAfter).toBe(0);
-  }, 15_000);
-});
+      woken = waker.imports.futex_wake!(64, 1)
+      return woken > 0
+    })
+    expect(woken).toBe(1)
+    expect(Atomics.load(mem, 64 / 4)).toBe(0)
+    const res = await run.done
+    expect(res.event).toBe("done")
+    expect(res.result).toBe(0)
+    expect(res.ackAfter).toBe(0)
+  }, 15_000)
+})
 
 describe("JobStopController, parkWorkerSleep, PipeEndpoint, ProcessABI.poll, and wait_job(2) wake inventory", () => {
   test("JobStopController rings doorbell once per token, clears ack on resume, and handles futex enter/exit", () => {
-    const doorbellBuf = new SharedArrayBuffer(8);
-    const doorbell = new Int32Array(doorbellBuf);
-    const jobStop = makeControlCell();
-    const jobStopAck = makeControlCell();
-    const dirWake = new Int32Array(new SharedArrayBuffer(4));
-    let fatalCalls = 0;
+    const doorbellBuf = new SharedArrayBuffer(8)
+    const doorbell = new Int32Array(doorbellBuf)
+    const jobStop = makeControlCell()
+    const jobStopAck = makeControlCell()
+    const dirWake = new Int32Array(new SharedArrayBuffer(4))
+    let fatalCalls = 0
 
     const controller = createJobStopController(
       doorbellBuf,
       () => true,
       () => {
-        fatalCalls++;
+        fatalCalls++
         if (controlLoad(jobStop, 0) !== 0) {
-          expect(controlLoad(jobStopAck, 0)).toBe(7);
-          expect(Atomics.load(doorbell, 0)).toBe(1);
-          controlStore(jobStop, 0, 0);
+          expect(controlLoad(jobStopAck, 0)).toBe(7)
+          expect(Atomics.load(doorbell, 0)).toBe(1)
+          controlStore(jobStop, 0, 0)
         }
       },
-    );
-    controller.bind(jobStop, jobStopAck, dirWake);
+    )
+    controller.bind(jobStop, jobStopAck, dirWake)
 
-    controlStore(jobStop, 0, encodeJobStop(Signal.SIGSTOP, 7));
-    controller.parkWhileStopped();
-    expect(controlLoad(jobStopAck, 0)).toBe(0);
-    expect(Atomics.load(doorbell, 0)).toBe(1);
-    expect(fatalCalls).toBeGreaterThanOrEqual(1);
+    controlStore(jobStop, 0, encodeJobStop(Signal.SIGSTOP, 7))
+    controller.parkWhileStopped()
+    expect(controlLoad(jobStopAck, 0)).toBe(0)
+    expect(Atomics.load(doorbell, 0)).toBe(1)
+    expect(fatalCalls).toBeGreaterThanOrEqual(1)
 
-    expect(controller.onFutexWaitEnter()).toBe(true);
-    expect(controlLoad(jobStopAck, 0)).toBe(JOB_STOP_ACK_FUTEX);
-    controller.onFutexWaitExit();
-    expect(controlLoad(jobStopAck, 0)).toBe(0);
+    expect(controller.onFutexWaitEnter()).toBe(true)
+    expect(controlLoad(jobStopAck, 0)).toBe(JOB_STOP_ACK_FUTEX)
+    controller.onFutexWaitExit()
+    expect(controlLoad(jobStopAck, 0)).toBe(0)
 
-    controlStore(jobStop, 0, encodeJobStop(Signal.SIGSTOP, 8));
-    expect(controller.onFutexWaitEnter()).toBe(false);
-    expect(controlLoad(jobStopAck, 0)).toBe(0);
-  });
+    controlStore(jobStop, 0, encodeJobStop(Signal.SIGSTOP, 8))
+    expect(controller.onFutexWaitEnter()).toBe(false)
+    expect(controlLoad(jobStopAck, 0)).toBe(0)
+  })
 
   test("parkWorkerSleep parks once until deadline without 10ms slicing and wakes immediately when notified", () => {
-    const parkCell = new Int32Array(new SharedArrayBuffer(4));
-    let activeChecks = 0;
-    const t0 = performance.now();
+    const parkCell = new Int32Array(new SharedArrayBuffer(4))
+    let activeChecks = 0
+    const t0 = performance.now()
     parkWorkerSleep(
       25,
       parkCell,
       () => performance.now(),
       () => {
-        activeChecks++;
+        activeChecks++
       },
-    );
-    expect(performance.now() - t0).toBeGreaterThanOrEqual(20);
+    )
+    expect(performance.now() - t0).toBeGreaterThanOrEqual(20)
     // Entry check + pre-wait check + post-wait check + final loop recheck = <= 4 (no 10ms slicing).
-    expect(activeChecks).toBeLessThanOrEqual(4);
-  });
+    expect(activeChecks).toBeLessThanOrEqual(4)
+  })
 
   test("PipeEndpoint.read invokes checkActive during private-wake blocking fallback (<=10ms cap)", () => {
-    const pipe = new PipeController({ relay: "manual" });
-    let checks = 0;
+    const pipe = new PipeController({ relay: "manual" })
+    let checks = 0
     const reader = attachPipeEndpoint(pipe.retain(1, "read").handle(), {
       checkActive: () => {
-        checks++;
-        if (checks === 2) writer.write([new TextEncoder().encode("hi")]);
+        checks++
+        if (checks === 2) writer.write([new TextEncoder().encode("hi")])
       },
-    });
-    const writer = pipe.retain(2, "write");
+    })
+    const writer = pipe.retain(2, "write")
     cleanup.push(() => {
-      reader.close();
-      writer.close();
-    });
-    const out = new Uint8Array(8);
-    const n = reader.read([out]);
-    expect(checks).toBeGreaterThanOrEqual(2);
-    expect(new TextDecoder().decode(out.subarray(0, n))).toBe("hi");
-  });
+      reader.close()
+      writer.close()
+    })
+    const out = new Uint8Array(8)
+    const n = reader.read([out])
+    expect(checks).toBeGreaterThanOrEqual(2)
+    expect(new TextDecoder().decode(out.subarray(0, n))).toBe("hi")
+  })
 
   test("WorkerPipeHost.codec keeps bounded <=10ms waits for imported private-wake pipes even when its own registry shares state.wake", async () => {
-    const transport = standaloneRuntimeProcess(createWorkerProcessTransport());
-    const state = workerProcessState(transport);
+    const transport = standaloneRuntimeProcess(createWorkerProcessTransport())
+    const state = workerProcessState(transport)
     // Inherited pipe created with its own private wake word (distinct from state.wake).
-    const privateWake = new Int32Array(new SharedArrayBuffer(4));
-    expect(privateWake.buffer).not.toBe(state.wake.buffer);
-    const foreignPipe = new PipeController({ relay: "manual", wake: privateWake });
-    const rawReader = foreignPipe.retain(state.pid, "read");
-    const writer = foreignPipe.retain(state.pid + 1, "write");
+    const privateWake = new Int32Array(new SharedArrayBuffer(4))
+    expect(privateWake.buffer).not.toBe(state.wake.buffer)
+    const foreignPipe = new PipeController({ relay: "manual", wake: privateWake })
+    const rawReader = foreignPipe.retain(state.pid, "read")
+    const writer = foreignPipe.retain(state.pid + 1, "write")
     const token: WorkerPipeDescriptorToken = {
       kind: "pipe",
       endpoint: { ...rawReader.handle(), bootstrapClaim: transport.bootstrapClaim },
-    };
-    const checksCell = new SharedArrayBuffer(4);
-    const checksView = new Int32Array(checksCell);
+    }
+    const checksCell = new SharedArrayBuffer(4)
+    const checksView = new Int32Array(checksCell)
     // Drive the synchronous blocking read on a separate stoppable Worker so a regression cannot
     // hang the test runner: if sharedDirectoryWake were wrongly true, checksView[0] would stall at
     // 1 on privateWake and waitUntil would fail cleanly while cleanup terminates the Worker.
     cleanup.push(() => {
-      writer.close();
-    });
+      writer.close()
+    })
     const { done } = launchImportedPipeWorker({
       mode: "imported-private-pipe-read",
       transport,
       token,
       checksCell,
-    });
-    await waitUntil(() => Atomics.load(checksView, 0) >= 2, 2000);
-    writer.write([new TextEncoder().encode("ok")]);
-    const result = await done;
-    expect(result.checks).toBeGreaterThanOrEqual(2);
-    expect(result.text).toBe("ok");
-  }, 15_000);
+    })
+    await waitUntil(() => Atomics.load(checksView, 0) >= 2, 2000)
+    writer.write([new TextEncoder().encode("ok")])
+    const result = await done
+    expect(result.checks).toBeGreaterThanOrEqual(2)
+    expect(result.text).toBe("ok")
+  }, 15_000)
 
   test("ProcessABI.poll caps wait at <=10ms and wait_job(2) runs parkIfStopped and unregisters on unwind", () => {
     const supervisor = new ProcessSupervisor({
       registry: new ExecutableRegistry(),
       launch() {
-        throw new Error("not launched");
+        throw new Error("not launched")
       },
-    });
-    cleanup.push(() => supervisor.dispose());
-    const root = supervisor.createRoot();
-    const record = supervisor.get(root)!;
-    const fs = new TestVfs();
-    const fsWake = new Int32Array(new SharedArrayBuffer(4));
-    Object.assign(fs, { signal: fsWake });
-    const memory = new WebAssembly.Memory({ initial: 1 });
-    const observedWaits: number[] = [];
-    let parkCalls = 0;
-    let throwOnCleanupWait = false;
-    const cleanupWake = new Int32Array(new SharedArrayBuffer(4));
+    })
+    cleanup.push(() => supervisor.dispose())
+    const root = supervisor.createRoot()
+    const record = supervisor.get(root)!
+    const fs = new TestVfs()
+    const fsWake = new Int32Array(new SharedArrayBuffer(4))
+    Object.assign(fs, { signal: fsWake })
+    const memory = new WebAssembly.Memory({ initial: 1 })
+    const observedWaits: number[] = []
+    let parkCalls = 0
+    let throwOnCleanupWait = false
+    const cleanupWake = new Int32Array(new SharedArrayBuffer(4))
     const abi = new ProcessABI({
       processIdentity: record.processIdentity,
       memory,
@@ -716,52 +716,52 @@ describe("JobStopController, parkWorkerSleep, PipeEndpoint, ProcessABI.poll, and
       signals: record,
       wake: cleanupWake,
       parkIfStopped: () => {
-        parkCalls++;
-        if (throwOnCleanupWait) throw new Error("fatal-during-wait-job");
+        parkCalls++
+        if (throwOnCleanupWait) throw new Error("fatal-during-wait-job")
       },
       wait(ms) {
-        observedWaits.push(ms);
-        supervisor.kill(root, Signal.SIGINT);
+        observedWaits.push(ms)
+        supervisor.kill(root, Signal.SIGINT)
       },
-    });
-    abi.imports.signal!(Signal.SIGINT, 2);
-    const pipeFds = new Int32Array(memory.buffer, 100, 2);
-    expect(abi.imports.pipe!(100)).toBe(0);
-    const subView = new DataView(memory.buffer, 200, 16);
-    subView.setUint32(0, 0, true);
-    subView.setUint32(4, pipeFds[0]!, true);
-    subView.setBigUint64(8, 1n, true);
-    expect(abi.imports.poll!(200, 1, -1, 300)).toBe(0);
-    expect(parkCalls).toBeGreaterThanOrEqual(1);
-    expect(observedWaits.length).toBe(1);
-    expect(observedWaits[0]!).toBeLessThanOrEqual(10);
+    })
+    abi.imports.signal!(Signal.SIGINT, 2)
+    const pipeFds = new Int32Array(memory.buffer, 100, 2)
+    expect(abi.imports.pipe!(100)).toBe(0)
+    const subView = new DataView(memory.buffer, 200, 16)
+    subView.setUint32(0, 0, true)
+    subView.setUint32(4, pipeFds[0]!, true)
+    subView.setBigUint64(8, 1n, true)
+    expect(abi.imports.poll!(200, 1, -1, 300)).toBe(0)
+    expect(parkCalls).toBeGreaterThanOrEqual(1)
+    expect(observedWaits.length).toBe(1)
+    expect(observedWaits[0]!).toBeLessThanOrEqual(10)
 
     // wait_job(childJob, 2) under job stop: invokes parkIfStopped and unwinds cleanly without leaking registrations!
-    const parksBefore = parkCalls;
-    let releasedJob = false;
-    let releasedRevocation = false;
-    const childJob = supervisor.jobOf(root) + 1;
+    const parksBefore = parkCalls
+    let releasedJob = false
+    let releasedRevocation = false
+    const childJob = supervisor.jobOf(root) + 1
     supervisor.registerJobCleanupWake = () => () => {
-      releasedJob = true;
-    };
+      releasedJob = true
+    }
     supervisor.registerRevocation = () => () => {
-      releasedRevocation = true;
-    };
-    supervisor.jobCleanupReady = () => false;
-    throwOnCleanupWait = true;
-    expect(() => abi.imports.wait_job!(childJob, 2, 300)).toThrow("fatal-during-wait-job");
-    expect(parkCalls).toBeGreaterThan(parksBefore);
-    expect(releasedJob).toBe(true);
-    expect(releasedRevocation).toBe(true);
-    expect(outcomeWord()).toBeDefined();
-  });
-});
+      releasedRevocation = true
+    }
+    supervisor.jobCleanupReady = () => false
+    throwOnCleanupWait = true
+    expect(() => abi.imports.wait_job!(childJob, 2, 300)).toThrow("fatal-during-wait-job")
+    expect(parkCalls).toBeGreaterThan(parksBefore)
+    expect(releasedJob).toBe(true)
+    expect(releasedRevocation).toBe(true)
+    expect(outcomeWord()).toBeDefined()
+  })
+})
 
 describe("Real Worker pure shared-memory CPU loop stop/continue and runtime.dispose() of a stopped worker", () => {
   test("pure shared-memory Wasm loop with zero syscalls stops on acknowledged WUNTRACED with zero atomic increments, resumes on WCONTINUED, and disposes cleanly from a second stop", async () => {
     // Pure CPU-bound Wasm loop with ZERO syscalls inside the loop: only rewritten back-edge checkpoint!
-    const sharedMemory = new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true });
-    const counter = new Int32Array(sharedMemory.buffer);
+    const sharedMemory = new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true })
+    const counter = new Int32Array(sharedMemory.buffer)
     const loopWat = `
       (module
         (import "env" "memory" (memory 1 1 shared))
@@ -773,7 +773,7 @@ describe("Real Worker pure shared-memory CPU loop stop/continue and runtime.disp
           )
         )
       )
-    `;
+    `
     const spawnJson = JSON.stringify({
       executable: "/bin/pure-loop",
       argv: ["/bin/pure-loop"],
@@ -782,11 +782,11 @@ describe("Real Worker pure shared-memory CPU loop stop/continue and runtime.disp
       job: -1,
       pgroup: 0,
       fds: [],
-    });
+    })
     const escapedJson = Array.from(
       new TextEncoder().encode(spawnJson),
       (b) => "\\" + b.toString(16).padStart(2, "0"),
-    ).join("");
+    ).join("")
     // Parent spawns pure-loop, then obeys 1-byte commands on stdin ("1"=SIGSTOP+WUNTRACED,
     // "2"=SIGCONT+WCONTINUED, "3"=SIGSTOP+WUNTRACED) and emits "A"/"B"/"C" on stdout.
     const parentWat = `
@@ -855,13 +855,13 @@ describe("Real Worker pure shared-memory CPU loop stop/continue and runtime.disp
           (call $proc_exit (i32.const 0))
         )
       )
-    `;
+    `
     const [loopBytes, parentBytes] = await Promise.all([
       compileWat("pure-shared-cpu-loop.wat", loopWat),
       compileWat("pure-shared-cpu-parent.wat", parentWat),
-    ]);
-    const runtime = createStopRuntime();
-    cleanup.push(() => runtime.dispose());
+    ])
+    const runtime = createStopRuntime()
+    cleanup.push(() => runtime.dispose())
 
     runtime.registerAdapter("shared-cpu", (context, service) =>
       service.launchWorker(context, {
@@ -874,61 +874,61 @@ describe("Real Worker pure shared-memory CPU loop stop/continue and runtime.disp
           sharedMemory,
         } as never,
       }),
-    );
+    )
 
-    await runtime.filesystem.writeFile("/bin/pure-loop", loopBytes, { mode: 0o755 });
-    await runtime.filesystem.writeFile("/bin/parent", parentBytes, { mode: 0o755 });
-    runtime.registerProgram("/bin/pure-loop", { adapter: "shared-cpu", source: loopBytes });
-    runtime.registerProgram("/bin/parent", { adapter: "preview1", source: parentBytes });
+    await runtime.filesystem.writeFile("/bin/pure-loop", loopBytes, { mode: 0o755 })
+    await runtime.filesystem.writeFile("/bin/parent", parentBytes, { mode: 0o755 })
+    runtime.registerProgram("/bin/pure-loop", { adapter: "shared-cpu", source: loopBytes })
+    runtime.registerProgram("/bin/parent", { adapter: "preview1", source: parentBytes })
 
-    let received = "";
-    let stdinController!: ReadableStreamDefaultController<Uint8Array>;
+    let received = ""
+    let stdinController!: ReadableStreamDefaultController<Uint8Array>
     const stdin = new ReadableStream<Uint8Array>({
       start(controller) {
-        stdinController = controller;
+        stdinController = controller
       },
-    });
+    })
     const handle = await runtime.spawn("/bin/parent", [], {
       stdin,
       stdout: {
         onChunk: (chunk) => {
-          received += new TextDecoder().decode(chunk);
+          received += new TextDecoder().decode(chunk)
         },
       },
-    });
+    })
     const earlyExit = handle.result.then((r) => {
-      throw new Error(`parent exited early: ${JSON.stringify(r)}`);
-    });
-    earlyExit.catch(() => {});
+      throw new Error(`parent exited early: ${JSON.stringify(r)}`)
+    })
+    earlyExit.catch(() => {})
 
     // Wait until pure shared-memory CPU loop is actively incrementing!
-    await Promise.race([waitUntil(() => Atomics.load(counter, 0) > 100), earlyExit]);
+    await Promise.race([waitUntil(() => Atomics.load(counter, 0) > 100), earlyExit])
 
     // 1. Stop #1 -> wait for acknowledged WUNTRACED ("A") -> ZERO atomic increments while stopped!
-    stdinController.enqueue(new TextEncoder().encode("1"));
-    await Promise.race([waitUntil(() => received.includes("A")), earlyExit]);
-    const frozen1 = Atomics.load(counter, 0);
-    await Bun.sleep(40);
-    expect(Atomics.load(counter, 0)).toBe(frozen1);
+    stdinController.enqueue(new TextEncoder().encode("1"))
+    await Promise.race([waitUntil(() => received.includes("A")), earlyExit])
+    const frozen1 = Atomics.load(counter, 0)
+    await Bun.sleep(40)
+    expect(Atomics.load(counter, 0)).toBe(frozen1)
 
     // 2. Continue -> wait for WCONTINUED ("B") -> pure shared-memory loop resumes incrementing!
-    stdinController.enqueue(new TextEncoder().encode("2"));
-    await Promise.race([waitUntil(() => received.includes("B")), earlyExit]);
-    await Promise.race([waitUntil(() => Atomics.load(counter, 0) > frozen1 + 100), earlyExit]);
+    stdinController.enqueue(new TextEncoder().encode("2"))
+    await Promise.race([waitUntil(() => received.includes("B")), earlyExit])
+    await Promise.race([waitUntil(() => Atomics.load(counter, 0) > frozen1 + 100), earlyExit])
 
     // 3. Stop #2 -> wait for acknowledged WUNTRACED ("C") -> ZERO increments -> runtime.dispose() cleans up!
-    stdinController.enqueue(new TextEncoder().encode("3"));
-    await Promise.race([waitUntil(() => received.includes("C")), earlyExit]);
-    const frozen2 = Atomics.load(counter, 0);
-    await Bun.sleep(30);
-    expect(Atomics.load(counter, 0)).toBe(frozen2);
+    stdinController.enqueue(new TextEncoder().encode("3"))
+    await Promise.race([waitUntil(() => received.includes("C")), earlyExit])
+    const frozen2 = Atomics.load(counter, 0)
+    await Bun.sleep(30)
+    expect(Atomics.load(counter, 0)).toBe(frozen2)
 
-    stdinController.close();
+    stdinController.close()
 
-    const doneOutcome = handle.result.catch((error: unknown) => error);
-    await runtime.dispose();
-    expect(await doneOutcome).toBeDefined();
-  }, 30_000);
+    const doneOutcome = handle.result.catch((error: unknown) => error)
+    await runtime.dispose()
+    expect(await doneOutcome).toBeDefined()
+  }, 30_000)
 
   test("real bootstrap Worker positively witnessed inside wait_job(2) runCleanupWait parks on SIGSTOP, resumes on SIGCONT, and completes after child job retirement", async () => {
     const waiterWat = `
@@ -946,17 +946,17 @@ describe("Real Worker pure shared-memory CPU loop stop/continue and runtime.disp
           (call $proc_exit (i32.const 0))
         )
       )
-    `;
+    `
     const module = new WebAssembly.Module(
       rewriteInterruptsOwned(await compileWat("real-wait-job-witness.wat", waiterWat)),
-    );
-    const transport = standaloneRuntimeProcess(createWorkerProcessTransport());
-    const state = workerProcessState(transport);
+    )
+    const transport = standaloneRuntimeProcess(createWorkerProcessTransport())
+    const state = workerProcessState(transport)
     const rootHandle = {
       directory: transport.directory,
       slot: transport.slot,
       pid: transport.pid,
-    };
+    }
     const childHandle = reserveDirectorySpawn(
       rootHandle,
       2,
@@ -966,11 +966,11 @@ describe("Real Worker pure shared-memory CPU loop stop/continue and runtime.disp
       false,
       "independent",
       "process",
-    );
-    const childGroup = findDirectoryJob(transport.directory, 2)!;
-    expect(childGroup).toBeDefined();
-    const markerCell = new SharedArrayBuffer(4);
-    const markerView = new Int32Array(markerCell);
+    )
+    const childGroup = findDirectoryJob(transport.directory, 2)!
+    expect(childGroup).toBeDefined()
+    const markerCell = new SharedArrayBuffer(4)
+    const markerView = new Int32Array(markerCell)
 
     const { done } = launchBootstrapWorker({
       mode: "bootstrap-entry",
@@ -983,50 +983,50 @@ describe("Real Worker pure shared-memory CPU loop stop/continue and runtime.disp
       },
       hostMarkerCell: markerCell,
       watchJobCleanup: true,
-    });
+    })
 
     // Positive witness #1 (jobStop === 0, so stepStopPark cannot run): prove the Worker entered
     // Atomics.wait(state.wake, 0, ..., Infinity) inside ProcessABI.runCleanupWait / processPollWait.
     // If cleanupWait were wired to any other word, Atomics.notify(state.wake, 0) would always
     // return 0 and fail regardless of scheduling.
-    await waitUntil(() => Atomics.load(markerView, 0) >= 1);
-    const checksBeforeDirectWake = Atomics.load(markerView, 0);
-    await waitUntil(() => Atomics.notify(state.wake, 0) >= 1);
-    await waitUntil(() => Atomics.load(markerView, 0) > checksBeforeDirectWake);
+    await waitUntil(() => Atomics.load(markerView, 0) >= 1)
+    const checksBeforeDirectWake = Atomics.load(markerView, 0)
+    await waitUntil(() => Atomics.notify(state.wake, 0) >= 1)
+    await waitUntil(() => Atomics.load(markerView, 0) > checksBeforeDirectWake)
 
     // Positive witness #2: interrupt the live blocking Atomics.wait(state.wake, ...) with SIGSTOP.
     // Retries with a fresh token if SIGSTOP raced pre-wait checkActive() or if jobStopAck became
     // non-zero before the post-notify verification read.
-    expect(await interruptCleanupWaitWithSigstop(state, markerView)).toBe(true);
+    expect(await interruptCleanupWaitWithSigstop(state, markerView)).toBe(true)
 
     // While parked, spurious directory wakes must NOT advance jobCleanupReady checks.
-    const checksWhileStopped = Atomics.load(markerView, 0);
-    wakeDirectoryCell(state.wake);
-    await Bun.sleep(25);
-    expect(Atomics.load(markerView, 0)).toBe(checksWhileStopped);
+    const checksWhileStopped = Atomics.load(markerView, 0)
+    wakeDirectoryCell(state.wake)
+    await Bun.sleep(25)
+    expect(Atomics.load(markerView, 0)).toBe(checksWhileStopped)
 
     // Clear jobStop + wake -> runCleanupWait resumes and re-checks jobCleanupReady while child job is still live!
-    controlStore(state.signals.jobStop!, 0, 0);
-    wakeDirectoryCell(state.wake);
-    await waitUntil(() => Atomics.load(markerView, 0) > checksWhileStopped);
+    controlStore(state.signals.jobStop!, 0, 0)
+    wakeDirectoryCell(state.wake)
+    await waitUntil(() => Atomics.load(markerView, 0) > checksWhileStopped)
 
     // Retire the child job -> wait_job(2) completes with exit 0!
-    const childRow = directoryState(childHandle);
-    claimOutcome(childRow.signals.outcome, { kind: "exited", code: 0 });
-    confirmDirectoryProcess(childHandle);
-    controlStore(childGroup.retirement, 0, 1);
-    wakeDirectoryCell(state.wake);
+    const childRow = directoryState(childHandle)
+    claimOutcome(childRow.signals.outcome, { kind: "exited", code: 0 })
+    confirmDirectoryProcess(childHandle)
+    controlStore(childGroup.retirement, 0, 1)
+    wakeDirectoryCell(state.wake)
 
-    const messages = await done;
-    expect(messages.some((m) => m.type === "exit" && m.code === 0)).toBe(true);
-  }, 15_000);
+    const messages = await done
+    expect(messages.some((m) => m.type === "exit" && m.code === 0)).toBe(true)
+  }, 15_000)
 
   test("real Worker held in wait_job(2) on a live child job acknowledges SIGSTOP through WUNTRACED, resumes on SIGCONT, and completes after child exits", async () => {
     const encodeWat = (text: string) =>
       Array.from(
         new TextEncoder().encode(text),
         (b) => "\\" + b.toString(16).padStart(2, "0"),
-      ).join("");
+      ).join("")
     // Grandchild blocks on fd 0 until grandparent releases it.
     const grandchildWat = `
       (module
@@ -1040,7 +1040,7 @@ describe("Real Worker pure shared-memory CPU loop stop/continue and runtime.disp
           (call $proc_exit (i32.const 0))
         )
       )
-    `;
+    `
     const gcSpawnJson = JSON.stringify({
       executable: "/bin/gc",
       argv: ["/bin/gc"],
@@ -1048,7 +1048,7 @@ describe("Real Worker pure shared-memory CPU loop stop/continue and runtime.disp
       cwd: "/",
       job: -1,
       fds: [{ parent: 0, child: 0 }],
-    });
+    })
     // Waiter spawns grandchild in a new job, reads its job id via job_of, writes "R" on fd 1 right before entering wait_job(job, 2, 300)!
     const waiterWat = `
       (module
@@ -1075,7 +1075,7 @@ describe("Real Worker pure shared-memory CPU loop stop/continue and runtime.disp
           (call $proc_exit (i32.const 0))
         )
       )
-    `;
+    `
     const waiterSpawnJson = JSON.stringify({
       executable: "/bin/waiter",
       argv: ["/bin/waiter"],
@@ -1087,7 +1087,7 @@ describe("Real Worker pure shared-memory CPU loop stop/continue and runtime.disp
         { parent: 10, child: 0 },
         { parent: 13, child: 1 },
       ],
-    });
+    })
     // Grandparent waits for grandchild "R", stops waiter while blocked in wait_job(2) -> WUNTRACED ->
     // continues waiter -> WCONTINUED -> releases grandchild via pipe -> reaps waiter exit 0!
     const gpWat = `
@@ -1154,22 +1154,22 @@ describe("Real Worker pure shared-memory CPU loop stop/continue and runtime.disp
           (call $proc_exit (i32.const 0))
         )
       )
-    `;
+    `
     const [gcBytes, waiterBytes, gpBytes] = await Promise.all([
       compileWat("wait-job-gc.wat", grandchildWat),
       compileWat("wait-job-waiter.wat", waiterWat),
       compileWat("wait-job-gp.wat", gpWat),
-    ]);
-    const runtime = createStopRuntime();
-    cleanup.push(() => runtime.dispose());
-    await runtime.filesystem.writeFile("/bin/gc", gcBytes, { mode: 0o755 });
-    await runtime.filesystem.writeFile("/bin/waiter", waiterBytes, { mode: 0o755 });
-    await runtime.filesystem.writeFile("/bin/gp", gpBytes, { mode: 0o755 });
-    runtime.registerProgram("/bin/gc", { adapter: "preview1", source: gcBytes });
-    runtime.registerProgram("/bin/waiter", { adapter: "preview1", source: waiterBytes });
-    runtime.registerProgram("/bin/gp", { adapter: "preview1", source: gpBytes });
+    ])
+    const runtime = createStopRuntime()
+    cleanup.push(() => runtime.dispose())
+    await runtime.filesystem.writeFile("/bin/gc", gcBytes, { mode: 0o755 })
+    await runtime.filesystem.writeFile("/bin/waiter", waiterBytes, { mode: 0o755 })
+    await runtime.filesystem.writeFile("/bin/gp", gpBytes, { mode: 0o755 })
+    runtime.registerProgram("/bin/gc", { adapter: "preview1", source: gcBytes })
+    runtime.registerProgram("/bin/waiter", { adapter: "preview1", source: waiterBytes })
+    runtime.registerProgram("/bin/gp", { adapter: "preview1", source: gpBytes })
 
-    const res = await runtime.run("/bin/gp", [], { deadlineMs: 30_000 });
-    expect(res.exit).toEqual({ kind: "exited", code: 0, status: 0 });
-  }, 30_000);
-});
+    const res = await runtime.run("/bin/gp", [], { deadlineMs: 30_000 })
+    expect(res.exit).toEqual({ kind: "exited", code: 0, status: 0 })
+  }, 30_000)
+})

@@ -64,8 +64,8 @@ import {
   ETIMEDOUT,
   ETXTBSY,
   EXDEV,
-} from "./errno.js";
-import { ErrnoName } from "./errno-name.js";
+} from "./errno.js"
+import { ErrnoName } from "./errno-name.js"
 
 const WASI_CODE_ENTRIES: readonly (readonly [string, number])[] = [
   ["E2BIG", E2BIG],
@@ -128,22 +128,22 @@ const WASI_CODE_ENTRIES: readonly (readonly [string, number])[] = [
   ["ETXTBSY", ETXTBSY],
   ["EXDEV", EXDEV],
   ["ENOTCAPABLE", ENOTCAPABLE],
-];
+]
 
-const WASI_CODE_TO_ERRNO: Record<string, number | undefined> = Object.create(null);
-const WASI_ERRNO_TO_CODE: Record<number, string | undefined> = Object.create(null);
+const WASI_CODE_TO_ERRNO: Record<string, number | undefined> = Object.create(null)
+const WASI_ERRNO_TO_CODE: Record<number, string | undefined> = Object.create(null)
 for (const [code, value] of WASI_CODE_ENTRIES) {
-  WASI_CODE_TO_ERRNO[code] = value;
-  WASI_ERRNO_TO_CODE[value] = code;
+  WASI_CODE_TO_ERRNO[code] = value
+  WASI_ERRNO_TO_CODE[value] = code
 }
 
 /** Standard POSIX/WASI errno name for a WASI Preview1 number, or `undefined` when unmapped. */
 export function wasiErrnoName(errno: number): string | undefined {
-  return WASI_ERRNO_TO_CODE[errno];
+  return WASI_ERRNO_TO_CODE[errno]
 }
 
 /** Look up a WASI Preview1 errno number by its standard `E*` name, defaulting to `fallback`. */
 export function wasiErrnoFromCode(code: string | undefined, fallback = EIO): number {
-  if (!code) return fallback;
-  return WASI_CODE_TO_ERRNO[code] ?? fallback;
+  if (!code) return fallback
+  return WASI_CODE_TO_ERRNO[code] ?? fallback
 }

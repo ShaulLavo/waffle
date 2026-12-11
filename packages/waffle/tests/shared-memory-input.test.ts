@@ -1,10 +1,10 @@
-import { expect, setDefaultTimeout, test } from "bun:test";
-import { spawnSync } from "node:child_process";
-import type { RuntimeOptions } from "../runtime.js";
-import type { SharedMemoryDeclaration, SharedMemorySnapshot } from "../memory/index.js";
-import { CHILD_LIMIT_MS, SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+import { expect, setDefaultTimeout, test } from "bun:test"
+import { spawnSync } from "node:child_process"
+import type { RuntimeOptions } from "../runtime.js"
+import type { SharedMemoryDeclaration, SharedMemorySnapshot } from "../memory/index.js"
+import { CHILD_LIMIT_MS, SUBPROCESS_TEST_MS } from "./subprocess-caps.ts"
 
-setDefaultTimeout(SUBPROCESS_TEST_MS);
+setDefaultTimeout(SUBPROCESS_TEST_MS)
 
 test("explicit input types accept issued application declarations only", () => {
   // Type control, checked by tsc: default provenance is never an explicit declaration.
@@ -21,12 +21,12 @@ test("explicit input types accept issued application declarations only", () => {
     { sharedMemory: declared },
     { sharedMemory: undefined },
     {},
-  ];
-  expect(inputs).toBeFunction();
-});
+  ]
+  expect(inputs).toBeFunction()
+})
 
 test("only omission selects the default; recovered, null and foreign inputs are refused", () => {
-  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href)
   const source = `
     import assert from "node:assert/strict";
     import {createRuntime} from ${url("../runtime.ts")};
@@ -76,12 +76,12 @@ test("only omission selects the default; recovered, null and foreign inputs are 
     const again=createRuntime({sharedMemory:undefined,workers});
     assert.equal(again.sharedMemory.snapshot().platform,recovered);
     await again.dispose();
-  `;
+  `
   const result = spawnSync(process.execPath, ["--eval", source], {
     encoding: "utf8",
     timeout: CHILD_LIMIT_MS,
-  });
-  expect(result.error).toBeUndefined();
-  expect(result.stderr).toBe("");
-  expect(result.status).toBe(0);
-});
+  })
+  expect(result.error).toBeUndefined()
+  expect(result.stderr).toBe("")
+  expect(result.status).toBe(0)
+})

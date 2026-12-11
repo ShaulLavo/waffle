@@ -1,18 +1,18 @@
-import type { Source } from "./install.js";
+import type { Source } from "./install.js"
 
 export function installIndexedDB(file: Source): void {
   file.replace(
     "import {\n  STAGED_FORMAT,",
     'import { CheckpointMap, ExperimentUnconfirmed, FORMAT as EXPERIMENT_FORMAT, WORKSPACE as EXPERIMENT_WORKSPACE, isReceipt, sameReceipt, type ExperimentReceipt, type PreparedMap } from "./checkpoint-map.js";\nimport {\n  STAGED_FORMAT,',
-  );
+  )
   file.replace(
     "    format !== INDEXEDDB_FORMAT &&",
     "    format !== INDEXEDDB_FORMAT &&\n    format !== EXPERIMENT_FORMAT &&",
-  );
+  )
   file.replace(
     "  if (keys.some((key) => !allowed.includes(key)))",
     '  if (keys.some((key) => !allowed.includes(key) && !(typeof key === "string" && key.startsWith("experiment-"))))',
-  );
+  )
   file.replace(
     "  private readOnlyLegacy = false;",
     `  private readOnlyLegacy = false;
@@ -28,15 +28,15 @@ export function installIndexedDB(file: Source): void {
     return this.recoveredExperimentHead;
   }
 `,
-  );
+  )
   file.replace(
     '        request(metadata.get("active")),',
     '        request(metadata.get("active")),\n        request(metadata.get("experiment-head")),',
-  );
+  )
   file.replace(
     "      active,\n    ] = await this.indexRecords(signal);",
     "      active,\n      experimentHead,\n    ] = await this.indexRecords(signal);",
-  );
+  )
   file.replace(
     "    const stagedEmpty = validateDatabaseLayout(",
     `    if (this.experimentAvailable && format !== undefined && format !== EXPERIMENT_FORMAT)
@@ -44,18 +44,18 @@ export function installIndexedDB(file: Source): void {
     if (!this.experimentAvailable && format === EXPERIMENT_FORMAT)
       throw new Error("Checkpoint experiment database name mismatch");
     const stagedEmpty = validateDatabaseLayout(`,
-  );
+  )
   file.replace(
     '      else if (Array.isArray(key) && typeof key[0] === "string") payloadKeys.add(key[0]);',
     '      else if (!this.experimentAvailable && Array.isArray(key) && typeof key[0] === "string") payloadKeys.add(key[0]);',
-  );
+  )
   file.replace(
     "      format === INDEXEDDB_FORMAT || format === STAGED_FORMAT",
     `      this.experimentAvailable
         ? new Map(Array.from(await this.experimentMap.recover(dataKeys, (key) => this.readRecord(key, signal)),
             ([key, size]) => [key, { version: 2 as const, size, chunkSize: CHUNK_SIZE, count: Math.ceil(size / CHUNK_SIZE) }]))
         : format === INDEXEDDB_FORMAT || format === STAGED_FORMAT`,
-  );
+  )
   file.replace(
     "    this.readOnlyLegacy = this.readOnly && format !== INDEXEDDB_FORMAT;",
     `    if (this.experimentAvailable) {
@@ -69,11 +69,11 @@ export function installIndexedDB(file: Source): void {
       }, signal);
     }
     this.readOnlyLegacy = this.readOnly && format !== INDEXEDDB_FORMAT && !this.experimentAvailable;`,
-  );
+  )
   file.replace(
     "    if (!this.readOnly && !this.committedMode && format !== INDEXEDDB_FORMAT)",
     "    if (!this.experimentAvailable && !this.readOnly && !this.committedMode && format !== INDEXEDDB_FORMAT)",
-  );
+  )
   file.replace(
     "    const value = await this.readRecord(key, signal);\n    if (value === undefined) throw",
     `    if (this.experimentAvailable) {
@@ -83,18 +83,18 @@ export function installIndexedDB(file: Source): void {
     }
     const value = await this.readRecord(key, signal);
     if (value === undefined) throw`,
-  );
+  )
   file.replace(
     "    if (this.payloadSize(key) !== expectedSize)",
     `    if ((this.experimentAvailable ? this.experimentMap.manifests.get(key)?.size : this.payloadSize(key)) !== expectedSize)`,
-  );
+  )
   file.replace(
     "    const length = Math.max(0, Math.min(range.length, manifest.size - range.offset));",
     `    if (this.experimentAvailable)
       return this.experimentMap.read(key, range.offset, range.length, (key, signal) => this.readRecord(key, signal), range.signal);
     const length = Math.max(0, Math.min(range.length, manifest.size - range.offset));`,
-  );
-  file.replace("  private async commit(batch:", `${storageMethods}\n  private async commit(batch:`);
+  )
+  file.replace("  private async commit(batch:", `${storageMethods}\n  private async commit(batch:`)
   file.replace(
     "    const prepared = await preparePayloads(batch.data);",
     `    const payloadReads = this.experimentMap.payloadReads;
@@ -103,7 +103,7 @@ export function installIndexedDB(file: Source): void {
       : undefined;
     const experimentMaps = experiment ? await this.prepareExperimentMaps(batch, experiment) : undefined;
     const prepared = experiment ? new Map() : await preparePayloads(batch.data);`,
-  );
+  )
   file.replace(
     "    const encodedSnapshot = snapshot && (await encodeSelection(snapshot));",
     `    const encodedSnapshot = snapshot && (await encodeSelection(snapshot));
@@ -116,20 +116,20 @@ export function installIndexedDB(file: Source): void {
       journal: encodedJournal?.checksum,
       base: encodedSnapshot?.checksum,
     };`,
-  );
+  )
   file.replace(
     "    const deletedReaders: string[] = [];",
     `    const fault = experimentReceipt && this.experimentBeforeTransaction
       ? await this.experimentBeforeTransaction(experimentReceipt) : "commit";
     if (fault === "stop") throw new Error("Stopped before checkpoint transaction");
     const deletedReaders: string[] = [];`,
-  );
+  )
   file.replace(
     '    const data = tx.objectStore("data");\n    await new Promise<void>',
     `    const data = tx.objectStore("data");
     const transactionStart = performance.now();
     await new Promise<void>`,
-  );
+  )
   file.replace(
     '          tx.objectStore("metadata").put(batch.generation, "active");',
     `          tx.objectStore("metadata").put(batch.generation, "active");
@@ -138,11 +138,11 @@ export function installIndexedDB(file: Source): void {
             metadata.add(experimentReceipt, "experiment-receipt:" + experimentReceipt.id);
             metadata.put(experimentReceipt.id, "experiment-head");
           }`,
-  );
+  )
   file.replace(
     "              if (!retained.has(key) && !this.readers.has(key)) {",
     "              if (!experiment && !retained.has(key) && !this.readers.has(key)) {",
-  );
+  )
   file.replace(
     "        } catch (error) {\n          abort(error);\n        }\n      };\n      let remaining = checking.size",
     `          if (fault === "abort") throw new Error("Injected checkpoint transaction abort");
@@ -151,15 +151,15 @@ export function installIndexedDB(file: Source): void {
         }
       };
       let remaining = checking.size`,
-  );
+  )
   file.replace(
     "      let remaining = checking.size + pinChecks.size + (committed ? 2 : 0);",
     "      let remaining = checking.size + pinChecks.size + (committed ? 2 : 0) + (experiment ? 2 : 0);",
-  );
+  )
   file.replace(
     "        if (committed) checked();",
     "        if (committed || experiment) checked();",
-  );
+  )
   file.replace(
     "      if (committed) checkCommitHead",
     `      if (experiment) {
@@ -170,7 +170,7 @@ export function installIndexedDB(file: Source): void {
         };
       }
       if (committed) checkCommitHead`,
-  );
+  )
   file.replace(
     "              checkPayload(\n",
     `              if (experimentMaps) {
@@ -187,7 +187,7 @@ export function installIndexedDB(file: Source): void {
               }
               checkPayload(
 `,
-  );
+  )
   file.replace(
     "    const state: State = old ?? {",
     `    const transactionMs = performance.now() - transactionStart;
@@ -201,15 +201,15 @@ export function installIndexedDB(file: Source): void {
       for (const [key, map] of experimentMaps) this.experimentMap.install(key, map);
     }
     const state: State = old ?? {`,
-  );
+  )
   file.replace(
     "        state.payloadKeys.delete(key);",
     "        state.payloadKeys.delete(key);\n        this.experimentMap.manifests.delete(key);",
-  );
+  )
   file.replace(
     "    this.recordRecovery(state, retained);",
     "    this.recordRecovery(state, retained);\n    if (this.experimentAvailable) this.experimentRetained = retained;",
-  );
+  )
   file.replace(
     "      committed,\n    );\n  }\n  private installCommit",
     `      committed,
@@ -236,7 +236,7 @@ export function installIndexedDB(file: Source): void {
     }
   }
   private installCommit`,
-  );
+  )
 }
 
 const storageMethods = `
@@ -416,4 +416,4 @@ const storageMethods = `
     }
     return maps;
   }
-`;
+`

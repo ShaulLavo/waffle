@@ -1,5 +1,5 @@
-import { expect, test } from "bun:test";
-import { runNodeControl } from "./helpers/node-control.js";
+import { expect, test } from "bun:test"
+import { runNodeControl } from "./helpers/node-control.js"
 
 // Node's `query()` lists only the calling thread's locks, so the page cannot see a live Worker's
 // anchor requests there. Before the thread-ended report gated the proof, the first re-check
@@ -9,8 +9,8 @@ test("a running Worker is never reported exited under Node", async () => {
     whileRunning: "pending",
     running: true,
     afterStop: "exited",
-  });
-}, 60_000);
+  })
+}, 60_000)
 
 // A group member's stop passes what `terminate()` returned to its lease, so its pages return as
 // soon as the thread ended. Without that report Node's thread-scoped `query()` can never prove the
@@ -25,6 +25,6 @@ for (const stopPath of ["lease", "native-stop"]) {
       quarantinedBytes: 0,
       returnedPages: 2,
       grewPage: true,
-    });
-  }, 60_000);
+    })
+  }, 60_000)
 }

@@ -24,4 +24,4 @@ export const sortUniqCases = [
   ["uniq missing file", "uniq missing"],
   ["uniq invalid option", "uniq --not-an-option"],
   ["sort uniq pipeline", "printf 'b\\na\\nb\\na\\nb' | sort | uniq -c"],
-] as const;
+] as const

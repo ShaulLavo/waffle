@@ -3,10 +3,10 @@ export {
   type RemovalLifecycleState,
   type RemovalSlotStates,
   type TombstoneRemovalBackend,
-} from "./removal.js";
-export { RuntimeViewClient, RuntimeViewHost } from "./runtime-view.js";
+} from "./removal.js"
+export { RuntimeViewClient, RuntimeViewHost } from "./runtime-view.js"
 export {
   TakeoverCoordinator,
   type CoordinationChannel,
   type CoordinationMessage,
-} from "./takeover.js";
+} from "./takeover.js"

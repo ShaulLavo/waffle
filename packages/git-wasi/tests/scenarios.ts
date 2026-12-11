@@ -1,51 +1,51 @@
 // Frozen S3 local Git scenario list (Wafflify-v6-regrounded.md §6 S3):
 // 46 unchanged local scenarios + 4 replaced scenarios with controlled Wasm/native twins = 50,
 // plus the 4 added S3 scenarios.
-import { FixtureName, type FixtureId } from "./fixtures.ts";
+import { FixtureName, type FixtureId } from "./fixtures.ts"
 
 export interface NativePathField {
-  readonly stream: "stdout" | "stderr";
-  readonly before: string;
-  readonly virtualPath: string;
-  readonly after: string;
-  readonly base?: "root" | "nativeBin";
+  readonly stream: "stdout" | "stderr"
+  readonly before: string
+  readonly virtualPath: string
+  readonly after: string
+  readonly base?: "root" | "nativeBin"
 }
 
 export interface RequiredTrace2Child {
-  readonly argv: readonly string[];
-  readonly cmdName: string;
-  readonly requireNoShell?: boolean;
+  readonly argv: readonly string[]
+  readonly cmdName: string
+  readonly requireNoShell?: boolean
 }
 
 export type ScenarioStep =
   | {
-      readonly kind: "git";
-      readonly args: readonly string[];
-      readonly cwd?: string;
-      readonly clearEnv?: readonly string[];
-      readonly pty?: boolean;
-      readonly markerFile?: string;
-      readonly requireTrace2Child?: RequiredTrace2Child;
-      readonly nativePathFields?: readonly NativePathField[];
-      readonly expectExit?: number;
-      readonly expectStdoutPrefix?: string;
-      readonly expectStderrExact?: string;
-      readonly verifyPackPrefix?: string;
+      readonly kind: "git"
+      readonly args: readonly string[]
+      readonly cwd?: string
+      readonly clearEnv?: readonly string[]
+      readonly pty?: boolean
+      readonly markerFile?: string
+      readonly requireTrace2Child?: RequiredTrace2Child
+      readonly nativePathFields?: readonly NativePathField[]
+      readonly expectExit?: number
+      readonly expectStdoutPrefix?: string
+      readonly expectStderrExact?: string
+      readonly verifyPackPrefix?: string
     }
   | { readonly kind: "write"; readonly path: string; readonly text: string }
   | { readonly kind: "remove"; readonly path: string }
   | { readonly kind: "mkdir"; readonly path: string }
-  | { readonly kind: "install-hook"; readonly path: string; readonly fixture: FixtureId };
+  | { readonly kind: "install-hook"; readonly path: string; readonly fixture: FixtureId }
 
 export interface GitScenario {
-  readonly name: string;
-  readonly area: string;
-  readonly steps: readonly ScenarioStep[];
+  readonly name: string
+  readonly area: string
+  readonly steps: readonly ScenarioStep[]
 }
 
-const g = (...args: string[]): ScenarioStep => ({ kind: "git", args });
-const w = (path: string, text: string): ScenarioStep => ({ kind: "write", path, text });
-const rm = (path: string): ScenarioStep => ({ kind: "remove", path });
+const g = (...args: string[]): ScenarioStep => ({ kind: "git", args })
+const w = (path: string, text: string): ScenarioStep => ({ kind: "write", path, text })
+const rm = (path: string): ScenarioStep => ({ kind: "remove", path })
 
 const base: readonly ScenarioStep[] = [
   g("init", "-q", "-b", "main"),
@@ -53,7 +53,7 @@ const base: readonly ScenarioStep[] = [
   w("dir/b.txt", "bee\n"),
   g("add", "."),
   g("commit", "-q", "-m", "initial"),
-];
+]
 
 const withBranch: readonly ScenarioStep[] = base.concat([
   g("switch", "-q", "-c", "topic"),
@@ -62,7 +62,7 @@ const withBranch: readonly ScenarioStep[] = base.concat([
   g("switch", "-q", "main"),
   w("dir/b.txt", "bee\nbuzz\n"),
   g("commit", "-q", "-am", "main edit"),
-]);
+])
 
 const conflict: readonly ScenarioStep[] = base.concat([
   g("switch", "-q", "-c", "topic"),
@@ -71,7 +71,7 @@ const conflict: readonly ScenarioStep[] = base.concat([
   g("switch", "-q", "main"),
   w("a.txt", "one\nMAIN\nthree\n"),
   g("commit", "-q", "-am", "main"),
-]);
+])
 
 export const LOCAL_SCENARIOS: readonly GitScenario[] = [
   {
@@ -621,7 +621,7 @@ export const LOCAL_SCENARIOS: readonly GitScenario[] = [
       },
     ]),
   },
-];
+]
 
 export const ADDED_SCENARIOS: readonly GitScenario[] = [
   {
@@ -685,4 +685,4 @@ export const ADDED_SCENARIOS: readonly GitScenario[] = [
       },
     ]),
   },
-];
+]

@@ -1,27 +1,27 @@
-import { afterEach, describe, expect, test } from "bun:test";
-import { RIGHT_PATH_FILESTAT_GET } from "../core/rights.js";
-import { TestVfs as MemFS } from "./vfs-test-fs.js";
-import { link, runtimeFsGuests } from "./fixtures/runtime-fs-guest.js";
+import { afterEach, describe, expect, test } from "bun:test"
+import { RIGHT_PATH_FILESTAT_GET } from "../core/rights.js"
+import { TestVfs as MemFS } from "./vfs-test-fs.js"
+import { link, runtimeFsGuests } from "./fixtures/runtime-fs-guest.js"
 
-const runtimeFsGuest = runtimeFsGuests(afterEach);
+const runtimeFsGuest = runtimeFsGuests(afterEach)
 
-const VFS_BACKEND_KINDS = ["tmpfs", "diskfs"] as const;
+const VFS_BACKEND_KINDS = ["tmpfs", "diskfs"] as const
 
-const encoder = new TextEncoder();
-const decoder = new TextDecoder();
+const encoder = new TextEncoder()
+const decoder = new TextDecoder()
 
 /** /real/dir/file.txt, /real/dir/sub/, and links that reach them relatively and absolutely. */
 function tree(): { fs: MemFS; root: number } {
-  const fs = new MemFS();
-  fs.mkdirp("/real/dir/sub");
-  fs.writeFile("/real/dir/file.txt", "x");
-  fs.mkdirp("/home/user/node_modules");
-  link(fs, "/home/user/node_modules/pkg", "../../../real/dir");
-  link(fs, "/home/user/abs", "/real/dir");
-  link(fs, "/home/user/chain", "abs/file.txt");
-  link(fs, "/home/user/loop", "loop");
-  link(fs, "/home/user/dangling", "missing/file");
-  return { fs, root: fs.preopen("/") };
+  const fs = new MemFS()
+  fs.mkdirp("/real/dir/sub")
+  fs.writeFile("/real/dir/file.txt", "x")
+  fs.mkdirp("/home/user/node_modules")
+  link(fs, "/home/user/node_modules/pkg", "../../../real/dir")
+  link(fs, "/home/user/abs", "/real/dir")
+  link(fs, "/home/user/chain", "abs/file.txt")
+  link(fs, "/home/user/loop", "loop")
+  link(fs, "/home/user/dangling", "missing/file")
+  return { fs, root: fs.preopen("/") }
 }
 
 describe("MemFS.realpath", () => {
@@ -37,9 +37,9 @@ describe("MemFS.realpath", () => {
     ["..", "/"],
     ["real//dir/", "/real/dir"],
   ])("rooted %s is %s", (path, expected) => {
-    const { fs, root } = tree();
-    expect(fs.realpath(root, path, true)).toBe(expected);
-  });
+    const { fs, root } = tree()
+    expect(fs.realpath(root, path, true)).toBe(expected)
+  })
 
   test.each([
     ["home/user/missing", 44],
@@ -51,159 +51,159 @@ describe("MemFS.realpath", () => {
     ["/real/dir", 63],
     ["", 44],
   ])("rooted %s fails with errno %d", (path, errno) => {
-    const { fs, root } = tree();
-    expect(fs.realpath(root, path, true)).toBe(errno);
-  });
+    const { fs, root } = tree()
+    expect(fs.realpath(root, path, true)).toBe(errno)
+  })
 
   test("a directory without search permission is EACCES", () => {
-    const { fs, root } = tree();
-    const dir = fs.resolveAbsolute("/real/dir");
-    if (typeof dir === "number" || dir.node === undefined) throw new Error("fixture");
-    fs.setMode(dir.node, 0o600);
-    expect(fs.realpath(root, "real/dir/file.txt", true)).toBe(2);
-  });
+    const { fs, root } = tree()
+    const dir = fs.resolveAbsolute("/real/dir")
+    if (typeof dir === "number" || dir.node === undefined) throw new Error("fixture")
+    fs.setMode(dir.node, 0o600)
+    expect(fs.realpath(root, "real/dir/file.txt", true)).toBe(2)
+  })
 
   test("a rooted lookup from a nested directory answers from the root", () => {
-    const { fs } = tree();
-    const user = fs.preopen("/home/user");
-    expect(fs.realpath(user, "node_modules/pkg/file.txt", true)).toBe("/real/dir/file.txt");
-    expect(fs.realpath(user, "node_modules", true)).toBe("/home/user/node_modules");
-    expect(fs.realpath(user, ".", true)).toBe("/home/user");
+    const { fs } = tree()
+    const user = fs.preopen("/home/user")
+    expect(fs.realpath(user, "node_modules/pkg/file.txt", true)).toBe("/real/dir/file.txt")
+    expect(fs.realpath(user, "node_modules", true)).toBe("/home/user/node_modules")
+    expect(fs.realpath(user, ".", true)).toBe("/home/user")
     // `..` above the start directory, then down again.
-    expect(fs.realpath(user, "../user/node_modules/../abs", true)).toBe("/real/dir");
-    expect(fs.realpath(user, "../../real/dir/file.txt", true)).toBe("/real/dir/file.txt");
-    expect(fs.realpath(user, "../..", true)).toBe("/");
-  });
+    expect(fs.realpath(user, "../user/node_modules/../abs", true)).toBe("/real/dir")
+    expect(fs.realpath(user, "../../real/dir/file.txt", true)).toBe("/real/dir/file.txt")
+    expect(fs.realpath(user, "../..", true)).toBe("/")
+  })
 
   test("an unrooted lookup answers relative to its directory and cannot leave it", () => {
-    const { fs } = tree();
-    const real = fs.preopen("/real");
-    expect(fs.realpath(real, "dir/sub/../file.txt")).toBe("dir/file.txt");
-    expect(fs.realpath(real, ".")).toBe(".");
-    expect(fs.realpath(real, "..")).toBe(63);
-    const user = fs.preopen("/home/user");
-    expect(fs.realpath(user, "abs")).toBe(63);
-  });
-});
+    const { fs } = tree()
+    const real = fs.preopen("/real")
+    expect(fs.realpath(real, "dir/sub/../file.txt")).toBe("dir/file.txt")
+    expect(fs.realpath(real, ".")).toBe(".")
+    expect(fs.realpath(real, "..")).toBe(63)
+    const user = fs.preopen("/home/user")
+    expect(fs.realpath(user, "abs")).toBe(63)
+  })
+})
 
 describe.each(VFS_BACKEND_KINDS)("realpath through VfsWasiFileSystem (%s)", (kind) => {
   test("answers in one request with the backend's tree", () => {
-    const fs = new MemFS({ backend: kind });
+    const fs = new MemFS({ backend: kind })
     try {
-      fs.mkdirp("/real/dir");
-      fs.writeFile("/real/dir/file.txt", "x");
-      fs.mkdirp("/home/user/node_modules");
-      const root = fs.preopen("/");
-      const at = fs.resolve(root, "home/user/node_modules/pkg", false);
-      if (typeof at === "number") throw new Error(`resolve failed: ${at}`);
-      expect(fs.symlink(at, "../../../real/dir")).toBe(0);
+      fs.mkdirp("/real/dir")
+      fs.writeFile("/real/dir/file.txt", "x")
+      fs.mkdirp("/home/user/node_modules")
+      const root = fs.preopen("/")
+      const at = fs.resolve(root, "home/user/node_modules/pkg", false)
+      if (typeof at === "number") throw new Error(`resolve failed: ${at}`)
+      expect(fs.symlink(at, "../../../real/dir")).toBe(0)
       expect(fs.realpath(root, "home/user/node_modules/pkg/file.txt", true)).toBe(
         "/real/dir/file.txt",
-      );
-      expect(fs.realpath(root, "home/user/node_modules/pkg/missing", true)).toBe(44);
-      expect(fs.realpath(root, "real/dir/file.txt/x", true)).toBe(54);
+      )
+      expect(fs.realpath(root, "home/user/node_modules/pkg/missing", true)).toBe(44)
+      expect(fs.realpath(root, "real/dir/file.txt/x", true)).toBe(54)
     } finally {
-      fs.close();
+      fs.close()
     }
-  });
-});
+  })
+})
 
 describe("runtime_fs.path_realpath", () => {
   class CountingFS extends MemFS {
-    realpaths = 0;
-    readlinks = 0;
+    realpaths = 0
+    readlinks = 0
     override realpath(directory: number, path: string, rooted?: boolean): string | number {
-      this.realpaths++;
-      return super.realpath(directory, path, rooted);
+      this.realpaths++
+      return super.realpath(directory, path, rooted)
     }
     override readlink(handle: number): string {
-      this.readlinks++;
-      return super.readlink(handle);
+      this.readlinks++
+      return super.readlink(handle)
     }
   }
 
   function guest(rights?: bigint) {
-    const fs = new CountingFS();
-    fs.mkdirp("/real/dir");
-    fs.writeFile("/real/dir/file.txt", "x");
-    fs.mkdirp("/home/user/node_modules");
-    link(fs, "/home/user/node_modules/pkg", "/real/dir");
-    const { memory, call } = runtimeFsGuest(fs, "path_realpath", 6, rights);
+    const fs = new CountingFS()
+    fs.mkdirp("/real/dir")
+    fs.writeFile("/real/dir/file.txt", "x")
+    fs.mkdirp("/home/user/node_modules")
+    link(fs, "/home/user/node_modules/pkg", "/real/dir")
+    const { memory, call } = runtimeFsGuest(fs, "path_realpath", 6, rights)
     const realpath = (path: string, fd = 3, capacity = 256) => {
-      const input = encoder.encode(path);
-      new Uint8Array(memory.buffer).set(input, 64);
-      const errno = call(fd, 64, input.length, 1024, capacity, 32);
-      const used = new DataView(memory.buffer).getUint32(32, true);
-      const text = decoder.decode(new Uint8Array(memory.buffer, 1024, Math.min(used, capacity)));
-      return { errno, used, text };
-    };
-    return { fs, memory, call, realpath };
+      const input = encoder.encode(path)
+      new Uint8Array(memory.buffer).set(input, 64)
+      const errno = call(fd, 64, input.length, 1024, capacity, 32)
+      const used = new DataView(memory.buffer).getUint32(32, true)
+      const text = decoder.decode(new Uint8Array(memory.buffer, 1024, Math.min(used, capacity)))
+      return { errno, used, text }
+    }
+    return { fs, memory, call, realpath }
   }
 
   test("writes the canonical path with one filesystem request", () => {
-    const g = guest();
+    const g = guest()
     expect(g.realpath("home/user/node_modules/pkg/file.txt")).toEqual({
       errno: 0,
       used: 18,
       text: "/real/dir/file.txt",
-    });
-    expect(g.fs.realpaths).toBe(1);
-    expect(g.fs.readlinks).toBe(0);
-  });
+    })
+    expect(g.fs.realpaths).toBe(1)
+    expect(g.fs.readlinks).toBe(0)
+  })
 
   test("a short buffer is ENOBUFS with the needed length and an untouched buffer", () => {
-    const g = guest();
-    new Uint8Array(g.memory.buffer).fill(7, 1024, 1040);
-    const result = g.realpath("home/user/node_modules/pkg/file.txt", 3, 8);
-    expect(result.errno).toBe(42);
-    expect(result.used).toBe(18);
-    expect(Array.from(new Uint8Array(g.memory.buffer, 1024, 8))).toEqual(Array(8).fill(7));
-  });
+    const g = guest()
+    new Uint8Array(g.memory.buffer).fill(7, 1024, 1040)
+    const result = g.realpath("home/user/node_modules/pkg/file.txt", 3, 8)
+    expect(result.errno).toBe(42)
+    expect(result.used).toBe(18)
+    expect(Array.from(new Uint8Array(g.memory.buffer, 1024, 8))).toEqual(Array(8).fill(7))
+  })
 
   test("lookup errors, descriptor errors and bad pointers", () => {
-    const g = guest();
-    expect(g.realpath("home/user/missing").errno).toBe(44);
-    expect(g.realpath("real/dir/file.txt/").errno).toBe(54);
-    expect(g.realpath("real", 99).errno).toBe(8);
-    expect(g.call(3, g.memory.buffer.byteLength - 2, 4, 1024, 16, 32)).toBe(21);
-    expect(g.call(3, 64, 4, 1024, 16, g.memory.buffer.byteLength - 2)).toBe(21);
-    expect(guest(0n).realpath("real").errno).toBe(76);
-    expect(guest(RIGHT_PATH_FILESTAT_GET).realpath("real").errno).toBe(0);
-  });
+    const g = guest()
+    expect(g.realpath("home/user/missing").errno).toBe(44)
+    expect(g.realpath("real/dir/file.txt/").errno).toBe(54)
+    expect(g.realpath("real", 99).errno).toBe(8)
+    expect(g.call(3, g.memory.buffer.byteLength - 2, 4, 1024, 16, 32)).toBe(21)
+    expect(g.call(3, 64, 4, 1024, 16, g.memory.buffer.byteLength - 2)).toBe(21)
+    expect(guest(0n).realpath("real").errno).toBe(76)
+    expect(guest(RIGHT_PATH_FILESTAT_GET).realpath("real").errno).toBe(0)
+  })
 
   test("pathname bytes keep BOM and distinguish an absent raw byte from U+FFFD", () => {
-    const g = guest();
-    g.fs.writeFile("/plain", "");
-    g.fs.writeFile("/﻿plain", "");
-    g.fs.writeFile("/�", "");
-    const bom = g.realpath("﻿plain");
-    expect(bom.errno).toBe(0);
+    const g = guest()
+    g.fs.writeFile("/plain", "")
+    g.fs.writeFile("/﻿plain", "")
+    g.fs.writeFile("/�", "")
+    const bom = g.realpath("﻿plain")
+    expect(bom.errno).toBe(0)
     expect(Array.from(new Uint8Array(g.memory.buffer, 1024, bom.used))).toEqual(
       Array.from(encoder.encode("/﻿plain")),
-    );
-    new Uint8Array(g.memory.buffer).set([0xff], 64);
-    expect(g.call(3, 64, 1, 1024, 256, 32)).toBe(44);
-    new Uint8Array(g.memory.buffer).set([0x61, 0x00], 64);
-    expect(g.call(3, 64, 2, 1024, 256, 32)).toBe(28);
-    expect(g.fs.realpaths).toBe(2);
-  });
+    )
+    new Uint8Array(g.memory.buffer).set([0xff], 64)
+    expect(g.call(3, 64, 1, 1024, 256, 32)).toBe(44)
+    new Uint8Array(g.memory.buffer).set([0x61, 0x00], 64)
+    expect(g.call(3, 64, 2, 1024, 256, 32)).toBe(28)
+    expect(g.fs.realpaths).toBe(2)
+  })
 
   test.each([2, 32])(
     "overlapping output spans are EINVAL before any write (capacity %d)",
     (capacity) => {
-      const g = guest();
-      g.fs.writeFile("/plain", "");
-      const memory = new Uint8Array(g.memory.buffer);
-      memory.set(encoder.encode("plain"), 64);
-      memory.fill(7, 1024, 1024 + 40);
-      const before = memory.slice(1024, 1024 + 40);
-      expect(g.call(3, 64, 5, 1024, capacity, 1024)).toBe(28);
-      expect(g.call(3, 64, 5, 1024, capacity, 1024 + capacity - 1)).toBe(28);
-      expect(g.call(3, 64, 5, 1026, capacity, 1024)).toBe(28);
-      expect(new Uint8Array(g.memory.buffer).slice(1024, 1024 + 40)).toEqual(before);
-      expect(g.fs.realpaths).toBe(0);
+      const g = guest()
+      g.fs.writeFile("/plain", "")
+      const memory = new Uint8Array(g.memory.buffer)
+      memory.set(encoder.encode("plain"), 64)
+      memory.fill(7, 1024, 1024 + 40)
+      const before = memory.slice(1024, 1024 + 40)
+      expect(g.call(3, 64, 5, 1024, capacity, 1024)).toBe(28)
+      expect(g.call(3, 64, 5, 1024, capacity, 1024 + capacity - 1)).toBe(28)
+      expect(g.call(3, 64, 5, 1026, capacity, 1024)).toBe(28)
+      expect(new Uint8Array(g.memory.buffer).slice(1024, 1024 + 40)).toEqual(before)
+      expect(g.fs.realpaths).toBe(0)
       // Adjacent spans are fine.
-      expect(g.call(3, 64, 5, 1028, capacity, 1024)).toBe(capacity < 6 ? 42 : 0);
+      expect(g.call(3, 64, 5, 1028, capacity, 1024)).toBe(capacity < 6 ? 42 : 0)
     },
-  );
-});
+  )
+})

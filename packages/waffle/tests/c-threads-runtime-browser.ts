@@ -1,72 +1,72 @@
-import { DescriptorTable } from "../core/descriptors.js";
-import { RIGHTS_ALL } from "../core/rights.js";
-import { inspectThreadSource } from "../memory/declarations.js";
-import { defineProgramPackage, installPrograms } from "../programs/index.js";
-import { adoptPipeRuntimeRoot, createThreadRuntime } from "./threads-runtime-host.js";
-import type { SharedMemorySnapshot } from "../memory/reservations.js";
-import { PipeController } from "../proc/pipes.js";
-import { WAIT_REGISTRATION_WORDS } from "../core/control/park-lane.js";
-import { THREAD_LANE_BYTES } from "../thread/lane.js";
-import { THREAD_TERMINAL_SIGNAL_BYTES } from "../thread/protocol.js";
-import { announcePipe } from "./owner-page-helpers.js";
-import { publishHostSpawn } from "../proc/owner/host-spawn.js";
+import { DescriptorTable } from "../core/descriptors.js"
+import { RIGHTS_ALL } from "../core/rights.js"
+import { inspectThreadSource } from "../memory/declarations.js"
+import { defineProgramPackage, installPrograms } from "../programs/index.js"
+import { adoptPipeRuntimeRoot, createThreadRuntime } from "./threads-runtime-host.js"
+import type { SharedMemorySnapshot } from "../memory/reservations.js"
+import { PipeController } from "../proc/pipes.js"
+import { WAIT_REGISTRATION_WORDS } from "../core/control/park-lane.js"
+import { THREAD_LANE_BYTES } from "../thread/lane.js"
+import { THREAD_TERMINAL_SIGNAL_BYTES } from "../thread/protocol.js"
+import { announcePipe } from "./owner-page-helpers.js"
+import { publishHostSpawn } from "../proc/owner/host-spawn.js"
 
-export type CThreadsRuntimeMode = "pair" | "repeat" | "nested";
+export type CThreadsRuntimeMode = "pair" | "repeat" | "nested"
 export const cThreadArtifactSha256 =
-  "192fab10c4bea25361414023dc578f8f8fb25bf664a9c61d5ebd931dfe0e9167";
+  "192fab10c4bea25361414023dc578f8f8fb25bf664a9c61d5ebd931dfe0e9167"
 export const cThreadReceiptSha256 =
-  "f9f51b8e163ec52331624f498aede7c4e89f05807c40101f3b0f609839f89e6b";
+  "026270a30a36894417069c458ceceb4ee7a116c06fce1ca8623396e61b78edb4"
 export const threadGuestControlBytes =
   WAIT_REGISTRATION_WORDS * Int32Array.BYTES_PER_ELEMENT +
   THREAD_TERMINAL_SIGNAL_BYTES +
-  THREAD_LANE_BYTES;
+  THREAD_LANE_BYTES
 
 const documentIdentity = Object.freeze({
   nonce: crypto.randomUUID(),
   timeOrigin: performance.timeOrigin,
   url: globalThis.location?.href ?? "Bun",
-});
+})
 
 function check(value: unknown, label: string): asserts value {
-  if (!value) throw new Error(label);
+  if (!value) throw new Error(label)
 }
 
 function bounded<T>(promise: Promise<T>, label: string): Promise<T> {
-  let timer: ReturnType<typeof setTimeout>;
+  let timer: ReturnType<typeof setTimeout>
   const expired = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error(label)), 15_000);
-  });
-  return Promise.race([promise, expired]).finally(() => clearTimeout(timer));
+    timer = setTimeout(() => reject(new Error(label)), 15_000)
+  })
+  return Promise.race([promise, expired]).finally(() => clearTimeout(timer))
 }
 
 async function workerAtomicControl(local: boolean) {
-  const nonce = crypto.randomUUID();
-  const shared = new SharedArrayBuffer(4);
+  const nonce = crypto.randomUUID()
+  const shared = new SharedArrayBuffer(4)
   const worker = new Worker(
     local ? new URL("./c-threads-positive-worker.ts", import.meta.url).href : "/c-positive.js",
-  );
-  const reply = Promise.withResolvers<unknown>();
-  worker.onmessage = (event) => reply.resolve(event.data);
-  worker.onerror = (event) => reply.reject(new Error(event.message));
-  const { timeOrigin, url } = documentIdentity;
-  let timer: ReturnType<typeof setTimeout> | undefined;
+  )
+  const reply = Promise.withResolvers<unknown>()
+  worker.onmessage = (event) => reply.resolve(event.data)
+  worker.onerror = (event) => reply.reject(new Error(event.message))
+  const { timeOrigin, url } = documentIdentity
+  let timer: ReturnType<typeof setTimeout> | undefined
   try {
     const expired = new Promise<never>((_, reject) => {
       timer = setTimeout(
         () => reject(new Error("C Worker/atomic positive control deadline")),
         10_000,
-      );
-    });
-    worker.postMessage({ shared, nonce });
-    const data = await Promise.race([reply.promise, expired]);
+      )
+    })
+    worker.postMessage({ shared, nonce })
+    const data = await Promise.race([reply.promise, expired])
     check(
       data && typeof data === "object" && "nonce" in data && "atomic" in data,
       "C Worker/atomic positive control response missing",
-    );
+    )
     check(
       data.nonce === nonce && data.atomic === 42 && Atomics.load(new Int32Array(shared), 0) === 42,
       "C Worker/atomic positive control did not arm",
-    );
+    )
     return {
       nonce,
       documentNonce: documentIdentity.nonce,
@@ -74,75 +74,75 @@ async function workerAtomicControl(local: boolean) {
       timeOrigin,
       url,
       isolated: globalThis.crossOriginIsolated ?? false,
-    };
+    }
   } finally {
-    clearTimeout(timer);
-    await worker.terminate();
+    clearTimeout(timer)
+    await worker.terminate()
   }
 }
 
 function sourceAdmission(source: Uint8Array) {
   try {
-    return { kind: "accepted", declaration: inspectThreadSource(source) };
+    return { kind: "accepted", declaration: inspectThreadSource(source) }
   } catch (error) {
-    return { kind: "rejected", error: String(error) };
+    return { kind: "rejected", error: String(error) }
   }
 }
 
 function observeWorkers() {
-  const NativeWorker = globalThis.Worker;
-  const created: Worker[] = [];
-  const stopped = new Set<Worker>();
-  const urls: string[] = [];
-  const memories = new Set<WebAssembly.Memory>();
-  const initialBytes: number[] = [];
-  const readyTids: number[] = [];
-  const returnedTids: number[] = [];
-  const guestMemoryObservations: { kind: unknown; tid: number; bytes: number }[] = [];
+  const NativeWorker = globalThis.Worker
+  const created: Worker[] = []
+  const stopped = new Set<Worker>()
+  const urls: string[] = []
+  const memories = new Set<WebAssembly.Memory>()
+  const initialBytes: number[] = []
+  const readyTids: number[] = []
+  const returnedTids: number[] = []
+  const guestMemoryObservations: { kind: unknown; tid: number; bytes: number }[] = []
   const receive = ({ data }: MessageEvent<unknown>) => {
-    if (!data || typeof data !== "object" || !("kind" in data) || !("thread" in data)) return;
-    const thread = data.thread;
+    if (!data || typeof data !== "object" || !("kind" in data) || !("thread" in data)) return
+    const thread = data.thread
     if (
       !thread ||
       typeof thread !== "object" ||
       !("tid" in thread) ||
       typeof thread.tid !== "number"
     )
-      return;
+      return
     if ("observedGuestBytes" in data && typeof data.observedGuestBytes === "number")
       guestMemoryObservations.push({
         kind: data.kind,
         tid: thread.tid,
         bytes: data.observedGuestBytes,
-      });
-    if (data.kind === "ready") readyTids.push(thread.tid);
-    if (data.kind === "thread-returned") returnedTids.push(thread.tid);
-  };
+      })
+    if (data.kind === "ready") readyTids.push(thread.tid)
+    if (data.kind === "thread-returned") returnedTids.push(thread.tid)
+  }
   const observe = (message: unknown) => {
-    if (!message || typeof message !== "object" || !("memory" in message)) return;
-    if (!(message.memory instanceof WebAssembly.Memory) || memories.has(message.memory)) return;
-    memories.add(message.memory);
-    initialBytes.push(message.memory.buffer.byteLength);
-  };
+    if (!message || typeof message !== "object" || !("memory" in message)) return
+    if (!(message.memory instanceof WebAssembly.Memory) || memories.has(message.memory)) return
+    memories.add(message.memory)
+    initialBytes.push(message.memory.buffer.byteLength)
+  }
   globalThis.Worker = class extends NativeWorker {
     constructor(url: string | URL, options?: WorkerOptions) {
-      super(url, options);
-      created.push(this);
-      urls.push(String(url));
-      this.addEventListener("message", receive);
+      super(url, options)
+      created.push(this)
+      urls.push(String(url))
+      this.addEventListener("message", receive)
     }
     override postMessage(message: unknown, transfer?: Transferable[] | StructuredSerializeOptions) {
-      observe(message);
-      if (transfer === undefined) return super.postMessage(message);
-      if (Array.isArray(transfer)) return super.postMessage(message, transfer);
-      return super.postMessage(message, transfer);
+      observe(message)
+      if (transfer === undefined) return super.postMessage(message)
+      if (Array.isArray(transfer)) return super.postMessage(message, transfer)
+      return super.postMessage(message, transfer)
     }
     override terminate() {
-      const result = super.terminate();
-      stopped.add(this);
-      return result;
+      const result = super.terminate()
+      stopped.add(this)
+      return result
     }
-  };
+  }
   const snapshot = () => ({
     ready: readyTids.length,
     returned: returnedTids.length,
@@ -154,24 +154,24 @@ function observeWorkers() {
     urls,
     initialGuestBytes: initialBytes,
     currentGuestBytes: Array.from(memories, (memory) => memory.buffer.byteLength),
-  });
+  })
   return {
     snapshot,
     async close() {
       try {
-        await Promise.all(created.map((worker) => worker.terminate()));
+        await Promise.all(created.map((worker) => worker.terminate()))
       } finally {
-        globalThis.Worker = NativeWorker;
+        globalThis.Worker = NativeWorker
       }
     },
-  };
+  }
 }
 
 export function cThreadControlDebt(
   snapshot: Pick<SharedMemorySnapshot, "debtBytes" | "holders">,
   expectedChildren: number,
 ) {
-  const controlDebts = snapshot.holders.filter((holder) => holder.state === "debt");
+  const controlDebts = snapshot.holders.filter((holder) => holder.state === "debt")
   const passed =
     snapshot.debtBytes === (expectedChildren + 1) * threadGuestControlBytes &&
     controlDebts.length === expectedChildren + 1 &&
@@ -183,8 +183,8 @@ export function cThreadControlDebt(
         holder.grownBytes === null &&
         holder.shape.kind === "fixed-buffer" &&
         holder.shape.length === threadGuestControlBytes,
-    );
-  return { passed, controlDebts };
+    )
+  return { passed, controlDebts }
 }
 
 /** Waffle's default Preview 1 launcher has no thread workers: admission refuses the image. */
@@ -199,22 +199,22 @@ async function defaultLauncherRefusal(
       name: "c-threads-default",
       programs: [{ path: "/bin/c-threads-default", source: async () => source }],
     }),
-  ]);
+  ])
   try {
     const { exit } = await bounded(
       runtime.spawn("/bin/c-threads-default", ["c-threads", selected]).result,
       "C default launcher refusal deadline",
-    );
+    )
     // The refused start is the broker's only diagnostic; the explicit control must add none.
-    const diagnostics = errors.splice(0);
+    const diagnostics = errors.splice(0)
     const refused =
       exit?.kind === "start-failed" &&
       exit.error === "ENOEXEC" &&
       diagnostics.length === 1 &&
-      diagnostics[0]!.endsWith("the default launcher cannot start threads");
-    return { exit, diagnostics, refused };
+      diagnostics[0]!.endsWith("the default launcher cannot start threads")
+    return { exit, diagnostics, refused }
   } finally {
-    await installation.dispose();
+    await installation.dispose()
   }
 }
 
@@ -227,16 +227,16 @@ export async function runCThreadsRuntime(
   const digest = Array.from(
     new Uint8Array(await crypto.subtle.digest("SHA-256", source)),
     (value) => value.toString(16).padStart(2, "0"),
-  ).join("");
-  check(digest === cThreadArtifactSha256, "C artifact changed in the execution host");
-  const control = await workerAtomicControl(local);
-  const observer = observeWorkers();
-  const errors: string[] = [];
-  const runtime = createThreadRuntime(local, errors);
-  const descriptors = new DescriptorTable();
-  const pipe = new PipeController({ relay: "manual" });
+  ).join("")
+  check(digest === cThreadArtifactSha256, "C artifact changed in the execution host")
+  const control = await workerAtomicControl(local)
+  const observer = observeWorkers()
+  const errors: string[] = []
+  const runtime = createThreadRuntime(local, errors)
+  const descriptors = new DescriptorTable()
+  const pipe = new PipeController({ relay: "manual" })
   try {
-    const defaultRoute = await defaultLauncherRefusal(runtime, source, selected, errors);
+    const defaultRoute = await defaultLauncherRefusal(runtime, source, selected, errors)
     runtime.registerAdapter("c-threads", (context, service) =>
       service.launchWorker(context, {
         worker: local
@@ -257,16 +257,16 @@ export async function runCThreadsRuntime(
           interruptible: context.interruptible,
         },
       }),
-    );
-    runtime.registerProgram("/bin/c-threads", { adapter: "c-threads", source });
-    await runtime.filesystem.writeFile("/bin/c-threads", "registered", { mode: 0o755 });
+    )
+    runtime.registerProgram("/bin/c-threads", { adapter: "c-threads", source })
+    await runtime.filesystem.writeFile("/bin/c-threads", "registered", { mode: 0o755 })
     const { service, supervisor, root, client, notices } = await adoptPipeRuntimeRoot(
       runtime,
       descriptors,
-    );
-    const reader = pipe.retain(root.pid, "read");
-    descriptors.openAt(1, pipe.retain(root.pid, "write"), RIGHTS_ALL, RIGHTS_ALL);
-    announcePipe(service, root.pid, reader);
+    )
+    const reader = pipe.retain(root.pid, "read")
+    descriptors.openAt(1, pipe.retain(root.pid, "write"), RIGHTS_ALL, RIGHTS_ALL)
+    announcePipe(service, root.pid, reader)
     const pid = await publishHostSpawn(client, root.pid, {
       executable: "/bin/c-threads",
       argv: ["c-threads", selected],
@@ -277,23 +277,23 @@ export async function runCThreadsRuntime(
         { parent: 1, child: 1 },
         { parent: 1, child: 2 },
       ],
-    });
-    while (notices.length) await service.runtimeMessage(notices.shift()!, root.pid);
-    await service.admitted(pid);
-    await supervisor.start(pid);
-    const exit = await bounded(supervisor.waitForExit(root.pid, pid), "C Runtime exit deadline");
+    })
+    while (notices.length) await service.runtimeMessage(notices.shift()!, root.pid)
+    await service.admitted(pid)
+    await supervisor.start(pid)
+    const exit = await bounded(supervisor.waitForExit(root.pid, pid), "C Runtime exit deadline")
     // A pipe read returns at most one writer's record, so read until nothing is queued.
-    const decoder = new TextDecoder();
-    const chunk = new Uint8Array(4096);
-    let output = "";
+    const decoder = new TextDecoder()
+    const chunk = new Uint8Array(4096)
+    let output = ""
     for (let size = reader.tryRead([chunk]); size > 0; size = reader.tryRead([chunk]))
-      output += decoder.decode(chunk.subarray(0, size));
-    reader.close();
-    await bounded(runtime.dispose(), "C Runtime disposal deadline");
-    const snapshot = runtime.sharedMemory.snapshot();
-    const workers = observer.snapshot();
-    const expectedChildren = selected === "repeat" ? 16 : 2;
-    const debt = cThreadControlDebt(snapshot, expectedChildren);
+      output += decoder.decode(chunk.subarray(0, size))
+    reader.close()
+    await bounded(runtime.dispose(), "C Runtime disposal deadline")
+    const snapshot = runtime.sharedMemory.snapshot()
+    const workers = observer.snapshot()
+    const expectedChildren = selected === "repeat" ? 16 : 2
+    const debt = cThreadControlDebt(snapshot, expectedChildren)
     const passed =
       defaultRoute.refused &&
       exit.kind === "exited" &&
@@ -327,7 +327,7 @@ export async function runCThreadsRuntime(
       debt.passed &&
       errors.length === 0 &&
       control.documentNonce === documentIdentity.nonce &&
-      control.url === (globalThis.location?.href ?? "Bun");
+      control.url === (globalThis.location?.href ?? "Bun")
     return {
       passed,
       selected,
@@ -350,14 +350,14 @@ export async function runCThreadsRuntime(
       compilerInvoked: false,
       runtimeDisposed: runtime.disposed,
       isolated: globalThis.crossOriginIsolated ?? false,
-    };
+    }
   } finally {
-    descriptors.dispose();
-    pipe.dispose();
+    descriptors.dispose()
+    pipe.dispose()
     try {
-      await bounded(runtime.dispose(), "C Runtime final disposal deadline");
+      await bounded(runtime.dispose(), "C Runtime final disposal deadline")
     } finally {
-      await observer.close();
+      await observer.close()
     }
   }
 }

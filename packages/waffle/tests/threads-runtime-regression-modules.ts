@@ -7,38 +7,38 @@ import {
   wait32,
   wait32Result,
   wait64Result,
-} from "./threads-guest-module.js";
+} from "./threads-guest-module.js"
 
-export const spawnImport = { module: "wasi", name: "thread-spawn", params: [0x7f] };
-const readImport = { name: "fd_read", params: [0x7f, 0x7f, 0x7f, 0x7f] };
-const writeImport = { ...readImport, name: "fd_write" };
-const exitImport = { name: "proc_exit", params: [0x7f], result: false };
-const drop = [0x1a];
-const local = (index: number) => [0x20, index];
-const load = (address: number) => i32(address).concat([0x28, 2, 0]);
-const loadFlag = (address: number) => i32(address).concat([0xfe, 0x10, 2, 0]);
+export const spawnImport = { module: "wasi", name: "thread-spawn", params: [0x7f] }
+const readImport = { name: "fd_read", params: [0x7f, 0x7f, 0x7f, 0x7f] }
+const writeImport = { ...readImport, name: "fd_write" }
+const exitImport = { name: "proc_exit", params: [0x7f], result: false }
+const drop = [0x1a]
+const local = (index: number) => [0x20, index]
+const load = (address: number) => i32(address).concat([0x28, 2, 0])
+const loadFlag = (address: number) => i32(address).concat([0xfe, 0x10, 2, 0])
 function signal(address: number) {
-  return i32(address).concat(i32(1), [0xfe, 0x17, 2, 0], notify(address));
+  return i32(address).concat(i32(1), [0xfe, 0x17, 2, 0], notify(address))
 }
 function when(condition: number[], body: number[]) {
-  return condition.concat([0x04, 0x40], body, [0x0b]);
+  return condition.concat([0x04, 0x40], body, [0x0b])
 }
 function role(argument: number, body: number[]) {
-  return when(local(1).concat(i32(argument), [0x46]), body.concat([0x0f]));
+  return when(local(1).concat(i32(argument), [0x46]), body.concat([0x0f]))
 }
 function requireEqual(value: number[], expected: number) {
-  return when(value.concat(i32(expected), [0x47]), [0x00]);
+  return when(value.concat(i32(expected), [0x47]), [0x00])
 }
 function spawn(argument: number) {
-  return i32(argument).concat(call(0));
+  return i32(argument).concat(call(0))
 }
 function setupIo(iov: number, data: number, length: number) {
-  return store(iov, i32(data)).concat(store(iov + 4, i32(length)));
+  return store(iov, i32(data)).concat(store(iov + 4, i32(length)))
 }
 function io(index: number, fd: number, iov: number, count: number) {
-  return i32(fd).concat(i32(iov), i32(1), i32(count), call(index));
+  return i32(fd).concat(i32(iov), i32(1), i32(count), call(index))
 }
-const waitHangCapNs = 60_000_000_000n;
+const waitHangCapNs = 60_000_000_000n
 
 export const fatalLayout = {
   main: 0,
@@ -48,11 +48,11 @@ export const fatalLayout = {
   iov: 64,
   bytes: 72,
   count: 76,
-} as const;
-export const fatalReadSentinels = { payload: 0x11223344, count: 0x55667788 } as const;
+} as const
+export const fatalReadSentinels = { payload: 0x11223344, count: 0x55667788 } as const
 
 export function fatalThreadModule() {
-  const p = fatalLayout;
+  const p = fatalLayout
   return guestModule({
     imports: [spawnImport, readImport, exitImport],
     initial: requireEqual(spawn(1), 2).concat(
@@ -77,7 +77,7 @@ export function fatalThreadModule() {
       call(2),
       store(p.sentinels + 12, i32(1)),
     ),
-  });
+  })
 }
 
 export const overlapLayout = {
@@ -87,10 +87,10 @@ export const overlapLayout = {
   launchSecond: 24,
   results: [64, 72],
   canaryCount: 88,
-} as const;
+} as const
 
 export function overlappingWaitModule() {
-  const p = overlapLayout;
+  const p = overlapLayout
   return guestModule({
     imports: [spawnImport, writeImport],
     initial: requireEqual(spawn(1), 2).concat(
@@ -111,7 +111,7 @@ export function overlappingWaitModule() {
       store(p.results[1], wait64Result(p.waits[1], waitHangCapNs)),
       store(p.results[1] + 4, wait64Result(p.waits[1], 1_000_000n)),
     ),
-  });
+  })
 }
 
 export const admissionLayout = {
@@ -130,10 +130,10 @@ export const admissionLayout = {
   replacementEntry: 48,
   canary: 52,
   canaryCount: 56,
-} as const;
+} as const
 
 export function admissionThreadModule() {
-  const p = admissionLayout;
+  const p = admissionLayout
   return guestModule({
     imports: [spawnImport, writeImport],
     start: when(loadFlag(p.holdStart), wait32(p.startGate)),
@@ -167,29 +167,29 @@ export function admissionThreadModule() {
       role(4, store(p.replacementEntry, local(0)).concat(wait32(p.finish))),
       [0x00],
     ),
-  });
+  })
 }
 
-export const maxThreadId = 0x1fffffff;
+export const maxThreadId = 0x1fffffff
 export const tidLayout = {
   gates: [0, 4, 8, 12],
   results: [16, 20, 24, 28],
   entries: [32, 36, 40, 44],
   finish: 48,
-} as const;
+} as const
 
 export function threadIdModule() {
-  const p = tidLayout;
+  const p = tidLayout
   return guestModule({
     imports: [spawnImport],
     initial: p.gates
       .flatMap((gate, index) => wait32(gate).concat(store(p.results[index]!, spawn(index))))
       .concat(wait32(p.finish)),
     secondary: p.entries.flatMap((address, index) => role(index, store(address, local(0)))),
-  });
+  })
 }
 
-const page = 65536;
+const page = 65536
 export const growthLayout = {
   launch: 0,
   holdStart: 4,
@@ -200,9 +200,9 @@ export const growthLayout = {
   finished: 24,
   first: 2 * page + 64,
   second: 3 * page + 64,
-} as const;
+} as const
 function grow(previous: number) {
-  return requireEqual(i32(1).concat([0x40, 0]), previous);
+  return requireEqual(i32(1).concat([0x40, 0]), previous)
 }
 function growthIo(address: number, pages: number, byte: number) {
   return requireEqual([0x3f, 0], pages).concat(
@@ -210,10 +210,10 @@ function growthIo(address: number, pages: number, byte: number) {
     setupIo(address + 8, address, 1),
     requireEqual(io(1, 1, address + 8, address + 16), 0),
     requireEqual(load(address + 16), 1),
-  );
+  )
 }
 export function receivingGrowthModule() {
-  const p = growthLayout;
+  const p = growthLayout
   return guestModule({
     imports: [spawnImport, writeImport],
     start: when(
@@ -238,5 +238,5 @@ export function receivingGrowthModule() {
       wait32(p.entryGate),
       growthIo(p.second, 4, 66),
     ),
-  });
+  })
 }

@@ -1,4 +1,4 @@
-import type { KernelEventSink, KernelWorkerNotification } from "./protocol.js";
+import type { KernelEventSink, KernelWorkerNotification } from "./protocol.js"
 
 /**
  * The kernel's requests the page answers by id (`ANSWER_PAGE_REQUEST`), on the channel the page
@@ -7,9 +7,9 @@ import type { KernelEventSink, KernelWorkerNotification } from "./protocol.js";
  * same task, and that channel stays open.
  */
 export class PageRequests {
-  private next = 0;
-  private stopped = false;
-  private readonly waiting = new Map<number, (value: unknown) => void>();
+  private next = 0
+  private stopped = false
+  private readonly waiting = new Map<number, (value: unknown) => void>()
 
   constructor(private readonly emit: () => KernelEventSink | undefined) {}
 
@@ -18,29 +18,29 @@ export class PageRequests {
    * Resolves `undefined` at once when no page listens or the kernel stopped.
    */
   ask<T>(message: (request: number) => KernelWorkerNotification): Promise<T | undefined> {
-    const emit = this.emit();
-    if (!emit || this.stopped) return Promise.resolve(undefined);
-    const request = ++this.next;
+    const emit = this.emit()
+    if (!emit || this.stopped) return Promise.resolve(undefined)
+    const request = ++this.next
     return new Promise((resolve) => {
       // The page answers whatever the request names; this is the one place that trusts it.
-      this.waiting.set(request, (value) => resolve(value as T | undefined));
-      emit(message(request));
-    });
+      this.waiting.set(request, (value) => resolve(value as T | undefined))
+      emit(message(request))
+    })
   }
 
   /** The page answered `request`; an answer nothing waits for is dropped. */
   answered(request: number, value: unknown): void {
-    const resolve = this.waiting.get(request);
-    if (!resolve) return;
-    this.waiting.delete(request);
-    resolve(value);
+    const resolve = this.waiting.get(request)
+    if (!resolve) return
+    this.waiting.delete(request)
+    resolve(value)
   }
 
   /** The kernel is stopping: every pending request resolves `undefined`, as later ones do. */
   stop(): void {
-    this.stopped = true;
-    const pending = Array.from(this.waiting.values());
-    this.waiting.clear();
-    for (const resolve of pending) resolve(undefined);
+    this.stopped = true
+    const pending = Array.from(this.waiting.values())
+    this.waiting.clear()
+    for (const resolve of pending) resolve(undefined)
   }
 }

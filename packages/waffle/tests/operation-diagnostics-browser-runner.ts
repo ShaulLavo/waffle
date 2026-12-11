@@ -1,14 +1,14 @@
-import assert from "node:assert/strict";
-import { basename, join, resolve } from "node:path";
-import { parseArgs } from "node:util";
-import { gzipSync } from "node:zlib";
-import wabt from "wabt";
-import type { Browser, BrowserContext, Page } from "playwright";
-import { navigateTestPage } from "../testing/browser-navigation.js";
-import { BrowserRunnerLifecycle } from "../testing/browser-runner-lifecycle.js";
+import assert from "node:assert/strict"
+import { basename, join, resolve } from "node:path"
+import { parseArgs } from "node:util"
+import { gzipSync } from "node:zlib"
+import wabt from "wabt"
+import type { Browser, BrowserContext, Page } from "playwright"
+import { navigateTestPage } from "../testing/browser-navigation.js"
+import { BrowserRunnerLifecycle } from "../testing/browser-runner-lifecycle.js"
 
 /** Generous cap for the Workers `runtime.dispose()` retired to report their native close. */
-const retireCapMs = 15_000;
+const retireCapMs = 15_000
 
 const {
   positionals: [engine],
@@ -21,9 +21,9 @@ const {
     controls: { type: "boolean", default: true, allowNegative: true },
     audit: { type: "boolean", default: true, allowNegative: true },
   },
-});
+})
 if (engine !== "chromium" && engine !== "firefox" && engine !== "webkit")
-  throw new Error("Expected chromium, firefox, or webkit");
+  throw new Error("Expected chromium, firefox, or webkit")
 // Copies stdin to stdout, parking in runtime_proc.poll before each read: the wait the
 // pipe observer records. Default dispositions end it on SIGINT and SIGKILL.
 const pipeReaderWat = `(module
@@ -51,25 +51,25 @@ const pipeReaderWat = `(module
         (local.set $left (i32.sub (local.get $left) (i32.load (i32.const 88))))
         (i32.store (i32.const 80) (i32.add (i32.load (i32.const 80)) (i32.load (i32.const 88))))
         (br_if $drain (local.get $left)))
-      (br $copy))))`;
+      (br $copy))))`
 async function compile(wat: string) {
-  const module = (await wabt()).parseWat("pipe-reader.wat", wat);
+  const module = (await wabt()).parseWat("pipe-reader.wat", wat)
   try {
-    return new Uint8Array(module.toBinary({}).buffer);
+    return new Uint8Array(module.toBinary({}).buffer)
   } finally {
-    module.destroy();
+    module.destroy()
   }
 }
-const pipeReader = await compile(pipeReaderWat);
-const samples = Number(values.samples);
-assert.ok(Number.isSafeInteger(samples) && samples >= 0, "Expected a nonnegative --samples count");
-const source = resolve(import.meta.dir, "..");
+const pipeReader = await compile(pipeReaderWat)
+const samples = Number(values.samples)
+assert.ok(Number.isSafeInteger(samples) && samples >= 0, "Expected a nonnegative --samples count")
+const source = resolve(import.meta.dir, "..")
 const headers = {
   "Cross-Origin-Opener-Policy": "same-origin",
   "Cross-Origin-Embedder-Policy": "require-corp",
   "Cross-Origin-Resource-Policy": "same-origin",
   "Cache-Control": "no-store",
-};
+}
 
 async function bundle(root: string, audit = false) {
   const result = await Bun.build({
@@ -84,59 +84,59 @@ async function bundle(root: string, audit = false) {
     target: "browser",
     splitting: true,
     naming: { entry: "[name].js", chunk: "[name]-[hash].js" },
-  });
-  assert.equal(result.success, true, String(result.logs));
-  return new Map(result.outputs.map((output) => [basename(output.path), output]));
+  })
+  assert.equal(result.success, true, String(result.logs))
+  return new Map(result.outputs.map((output) => [basename(output.path), output]))
 }
 
 async function inventory(outputs: Awaited<ReturnType<typeof bundle>>) {
   const assets = await Promise.all(
     Array.from(outputs, async ([name, output]) => {
-      const text = await output.text();
+      const text = await output.text()
       return {
         name,
         raw: output.size,
         gzip: gzipSync(text, { level: 9 }).length,
         diagnostic:
           /Operation capture was retired|class OperationOwner|function observePipePoll/.test(text),
-      };
+      }
     }),
-  );
-  return assets;
+  )
+  return assets
 }
 
 async function trackWorkers(page: Page) {
-  const counts = { created: 0, closed: 0 };
-  const closes: Promise<void>[] = [];
-  const preview1Closed: Promise<void>[] = [];
+  const counts = { created: 0, closed: 0 }
+  const closes: Promise<void>[] = []
+  const preview1Closed: Promise<void>[] = []
   page.on("worker", (worker) => {
-    counts.created++;
-    const ended = Promise.withResolvers<void>();
-    closes.push(ended.promise);
-    if (worker.url().includes("preview1-worker")) preview1Closed.push(ended.promise);
+    counts.created++
+    const ended = Promise.withResolvers<void>()
+    closes.push(ended.promise)
+    if (worker.url().includes("preview1-worker")) preview1Closed.push(ended.promise)
     worker.on("close", () => {
-      counts.closed++;
-      ended.resolve();
-    });
-  });
+      counts.closed++
+      ended.resolve()
+    })
+  })
   await page.exposeFunction("waitForOperationWorkerClose", (number: number) => {
-    const ended = preview1Closed[number - 1];
-    assert.ok(ended, "preview1 Worker close observer must be armed");
-    return ended;
-  });
-  return { counts, closes };
+    const ended = preview1Closed[number - 1]
+    assert.ok(ended, "preview1 Worker close observer must be armed")
+    return ended
+  })
+  return { counts, closes }
 }
 
 /** Waits for every Worker the page created to report its native close. */
 async function workersRetired(closes: readonly Promise<void>[]): Promise<void> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined
   const cap = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error("Workers outlived runtime.dispose()")), retireCapMs);
-  });
+    timer = setTimeout(() => reject(new Error("Workers outlived runtime.dispose()")), retireCapMs)
+  })
   try {
-    await Promise.race([Promise.all(closes), cap]);
+    await Promise.race([Promise.all(closes), cap])
   } finally {
-    clearTimeout(timer);
+    clearTimeout(timer)
   }
 }
 
@@ -147,77 +147,77 @@ async function run(
   controls = false,
   audit = false,
 ) {
-  const requested = new Set<string>();
-  const preview1Asset = audit ? "operation-observer-worker.js" : "preview1-worker.js";
+  const requested = new Set<string>()
+  const preview1Asset = audit ? "operation-observer-worker.js" : "preview1-worker.js"
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
     fetch(request) {
-      const path = new URL(request.url).pathname;
+      const path = new URL(request.url).pathname
       if (path === "/")
         return new Response(
           '<!doctype html><body><script type="module" src="/operation-page.js"></script>',
           {
             headers: { ...headers, "Content-Type": "text/html" },
           },
-        );
+        )
       if (path === "/pipe-reader.wasm")
         return new Response(pipeReader, {
           headers: { ...headers, "Content-Type": "application/wasm" },
-        });
+        })
       // The page uses the runtime's default Preview 1 entry (browser/worker/source.ts), whose
       // `new URL("../preview1-worker.ts", import.meta.url)` the split bundle leaves as written.
-      const name = path === "/preview1-worker.ts" ? preview1Asset : basename(path);
-      const output = outputs.get(name);
-      if (!output) return new Response("missing", { status: 404, headers });
-      requested.add(name);
-      return new Response(output, { headers: { ...headers, "Content-Type": "text/javascript" } });
+      const name = path === "/preview1-worker.ts" ? preview1Asset : basename(path)
+      const output = outputs.get(name)
+      if (!output) return new Response("missing", { status: 404, headers })
+      requested.add(name)
+      return new Response(output, { headers: { ...headers, "Content-Type": "text/javascript" } })
     },
-  });
-  let context: BrowserContext | undefined;
+  })
+  let context: BrowserContext | undefined
   try {
-    context = await browser.newContext();
-    const page = await context.newPage();
-    const errors: string[] = [];
-    page.on("pageerror", (error) => errors.push(String(error)));
-    const { counts: workers, closes } = await trackWorkers(page);
-    const url = new URL(server.url.href);
-    url.searchParams.set("mode", mode);
-    url.searchParams.set("samples", String(samples));
-    if (controls) url.searchParams.set("controls", "");
-    if (audit) url.searchParams.set("audit", "");
-    await navigateTestPage(page, url.href, { timeout: 30_000 });
-    await page.waitForSelector('body[data-done="true"]', { timeout: 90_000 });
-    const result = JSON.parse(await page.locator("body").innerText());
-    assert.equal(result.ok, true, JSON.stringify({ result, errors }));
-    assert.equal(await page.locator("body").getAttribute("data-disposed"), "true");
-    assert.deepEqual(errors, []);
-    await workersRetired(closes);
-    assert.equal(workers.closed, workers.created, "native Worker close events");
-    await page.close();
-    return { result, ...workers, requested: Array.from(requested).sort() };
+    context = await browser.newContext()
+    const page = await context.newPage()
+    const errors: string[] = []
+    page.on("pageerror", (error) => errors.push(String(error)))
+    const { counts: workers, closes } = await trackWorkers(page)
+    const url = new URL(server.url.href)
+    url.searchParams.set("mode", mode)
+    url.searchParams.set("samples", String(samples))
+    if (controls) url.searchParams.set("controls", "")
+    if (audit) url.searchParams.set("audit", "")
+    await navigateTestPage(page, url.href, { timeout: 30_000 })
+    await page.waitForSelector('body[data-done="true"]', { timeout: 90_000 })
+    const result = JSON.parse(await page.locator("body").innerText())
+    assert.equal(result.ok, true, JSON.stringify({ result, errors }))
+    assert.equal(await page.locator("body").getAttribute("data-disposed"), "true")
+    assert.deepEqual(errors, [])
+    await workersRetired(closes)
+    assert.equal(workers.closed, workers.created, "native Worker close events")
+    await page.close()
+    return { result, ...workers, requested: Array.from(requested).sort() }
   } finally {
     try {
-      await context?.close();
+      await context?.close()
     } finally {
-      await server.stop(true);
+      await server.stop(true)
     }
   }
 }
 
-const outputs = await bundle(source);
-const candidate = await inventory(outputs);
-const lifecycle = new BrowserRunnerLifecycle();
+const outputs = await bundle(source)
+const candidate = await inventory(outputs)
+const lifecycle = new BrowserRunnerLifecycle()
 try {
-  const browser = await lifecycle.launch(engine);
-  const on = await run(browser, outputs, "on", values.controls);
-  const off = await run(browser, outputs, "off");
-  const diagnostics = candidate.filter((asset) => asset.diagnostic).map(({ name }) => name);
-  assert.ok(diagnostics.length >= 2, "expected independently loaded diagnostic code");
-  assert.ok(diagnostics.every((name) => on.requested.includes(name)));
-  assert.ok(diagnostics.every((name) => !off.requested.includes(name)));
-  const auditOutputs = values.audit ? await bundle(source, true) : undefined;
-  const audit = auditOutputs ? await run(browser, auditOutputs, "on", true, true) : undefined;
+  const browser = await lifecycle.launch(engine)
+  const on = await run(browser, outputs, "on", values.controls)
+  const off = await run(browser, outputs, "off")
+  const diagnostics = candidate.filter((asset) => asset.diagnostic).map(({ name }) => name)
+  assert.ok(diagnostics.length >= 2, "expected independently loaded diagnostic code")
+  assert.ok(diagnostics.every((name) => on.requested.includes(name)))
+  assert.ok(diagnostics.every((name) => !off.requested.includes(name)))
+  const auditOutputs = values.audit ? await bundle(source, true) : undefined
+  const audit = auditOutputs ? await run(browser, auditOutputs, "on", true, true) : undefined
   console.log(
     JSON.stringify({
       engine,
@@ -227,7 +227,7 @@ try {
       candidate,
       audit,
     }),
-  );
+  )
 } finally {
-  await lifecycle.close();
+  await lifecycle.close()
 }

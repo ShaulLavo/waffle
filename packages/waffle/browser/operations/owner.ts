@@ -7,49 +7,49 @@ import {
   OperationCells,
   operationClock,
   Result,
-} from "./cells.js";
-import type { GuestOperationBinding } from "./protocol.js";
+} from "./cells.js"
+import type { GuestOperationBinding } from "./protocol.js"
 import type {
   OperationDiagnostics,
   OperationImage,
   OperationResult,
   OperationSummary,
-} from "./types.js";
+} from "./types.js"
 
-type Image = Pick<OperationImage, "pid" | "generation" | "captureId">;
+type Image = Pick<OperationImage, "pid" | "generation" | "captureId">
 interface Capture {
-  readonly image: Image;
-  readonly cells: OperationCells;
-  readonly origin: number;
-  pipeReadWait?: OperationSummary;
+  readonly image: Image
+  readonly cells: OperationCells
+  readonly origin: number
+  pipeReadWait?: OperationSummary
 }
 
 function result(code: number): OperationResult | undefined {
   switch (code) {
     case Result.completed:
-      return { phase: "completed" };
+      return { phase: "completed" }
     case Result.signalPending:
-      return { phase: "cancelled", reason: "signal-pending" };
+      return { phase: "cancelled", reason: "signal-pending" }
     case Result.processStop:
-      return { phase: "cancelled", reason: "process-stop" };
+      return { phase: "cancelled", reason: "process-stop" }
     case Result.pollError:
-      return { phase: "failed", reason: "poll-error" };
+      return { phase: "failed", reason: "poll-error" }
   }
 }
 
 function readSummary(capture: Capture, now: number): OperationSummary | undefined {
-  const { cells, origin } = capture;
+  const { cells, origin } = capture
   for (let attempt = 0; attempt < 2; attempt++) {
-    const first = cells.read(Field.sequence);
-    if (first === undefined || first % 2 !== 0) continue;
-    const active = cells.read(Field.active);
-    const started = cells.read(Field.started);
-    const code = cells.read(Field.result);
-    const duration = cells.read(Field.duration);
-    const completed = cells.read(Field.completed);
-    const cancelled = cells.read(Field.cancelled);
-    const failed = cells.read(Field.failed);
-    if (cells.read(Field.sequence) !== first) continue;
+    const first = cells.read(Field.sequence)
+    if (first === undefined || first % 2 !== 0) continue
+    const active = cells.read(Field.active)
+    const started = cells.read(Field.started)
+    const code = cells.read(Field.result)
+    const duration = cells.read(Field.duration)
+    const completed = cells.read(Field.completed)
+    const cancelled = cells.read(Field.cancelled)
+    const failed = cells.read(Field.failed)
+    if (cells.read(Field.sequence) !== first) continue
     if (
       active === undefined ||
       started === undefined ||
@@ -59,8 +59,8 @@ function readSummary(capture: Capture, now: number): OperationSummary | undefine
       cancelled === undefined ||
       failed === undefined
     )
-      continue;
-    const latest = result(code);
+      continue
+    const latest = result(code)
     return {
       ...(active
         ? {
@@ -74,21 +74,21 @@ function readSummary(capture: Capture, now: number): OperationSummary | undefine
       completed,
       cancelled,
       failed,
-    };
+    }
   }
 }
 
 function retire(summary: OperationSummary | undefined): OperationSummary | undefined {
-  if (!summary?.active) return summary;
-  const { active, ...confirmed } = summary;
+  if (!summary?.active) return summary
+  const { active, ...confirmed } = summary
   return {
     ...confirmed,
     retirement: { phase: "retired-unconfirmed", elapsedMs: active.elapsedMs },
-  };
+  }
 }
 
 function copy(summary: OperationSummary | undefined): OperationSummary | undefined {
-  if (!summary) return;
+  if (!summary) return
   return {
     completed: summary.completed,
     cancelled: summary.cancelled,
@@ -96,7 +96,7 @@ function copy(summary: OperationSummary | undefined): OperationSummary | undefin
     ...(summary.active ? { active: { ...summary.active } } : {}),
     ...(summary.latest ? { latest: { ...summary.latest } } : {}),
     ...(summary.retirement ? { retirement: { ...summary.retirement } } : {}),
-  };
+  }
 }
 
 /**
@@ -105,98 +105,98 @@ function copy(summary: OperationSummary | undefined): OperationSummary | undefin
  */
 export interface OperationOwnerStart {
   /** The capture tag the latest enrollment took; the next enrollment takes the one after it. */
-  readonly captureId?: number;
+  readonly captureId?: number
   /** Images already refused for want of a slot. */
-  readonly skippedImages?: number;
+  readonly skippedImages?: number
 }
 
 function counterStart(name: keyof OperationOwnerStart, value: number | undefined): number {
-  if (value === undefined) return 0;
+  if (value === undefined) return 0
   if (!Number.isSafeInteger(value) || value < 0 || value > MAX_VALUE)
-    throw new RangeError(`Operation ${name} must start at an integer from 0 to ${MAX_VALUE}`);
-  return value;
+    throw new RangeError(`Operation ${name} must start at an integer from 0 to ${MAX_VALUE}`)
+  return value
 }
 
 export class OperationOwner {
-  private buffer?: SharedArrayBuffer;
-  private unavailable = false;
-  private readonly slots = Array.from<Capture | undefined>({ length: OPERATION_SLOTS });
-  private readonly history: OperationImage[] = [];
-  private nextHistory = 0;
-  private captureId: number;
-  private skippedImages: number;
+  private buffer?: SharedArrayBuffer
+  private unavailable = false
+  private readonly slots = Array.from<Capture | undefined>({ length: OPERATION_SLOTS })
+  private readonly history: OperationImage[] = []
+  private nextHistory = 0
+  private captureId: number
+  private skippedImages: number
   constructor(
     private readonly allocate: (length: number) => SharedArrayBuffer,
     private readonly owned: (image: Image) => boolean,
     start: OperationOwnerStart = {},
   ) {
-    this.captureId = counterStart("captureId", start.captureId);
-    this.skippedImages = counterStart("skippedImages", start.skippedImages);
+    this.captureId = counterStart("captureId", start.captureId)
+    this.skippedImages = counterStart("skippedImages", start.skippedImages)
   }
 
   enroll(pid: number, generation: number): GuestOperationBinding | undefined {
-    if (this.unavailable || this.captureId === MAX_VALUE) return;
+    if (this.unavailable || this.captureId === MAX_VALUE) return
     if (!this.buffer) {
       try {
-        this.buffer = this.allocate(OPERATION_BYTES);
+        this.buffer = this.allocate(OPERATION_BYTES)
       } catch {
-        this.unavailable = true;
-        return;
+        this.unavailable = true
+        return
       }
     }
-    this.reconcile();
-    const slot = this.slots.indexOf(undefined);
+    this.reconcile()
+    const slot = this.slots.indexOf(undefined)
     if (slot < 0) {
-      this.skippedImages = Math.min(MAX_VALUE, this.skippedImages + 1);
-      return;
+      this.skippedImages = Math.min(MAX_VALUE, this.skippedImages + 1)
+      return
     }
-    const captureId = ++this.captureId;
-    const origin = operationClock();
-    const binding = { buffer: this.buffer, slot, captureId, origin };
-    const cells = new OperationCells(binding);
-    cells.assign();
-    this.slots[slot] = { image: { pid, generation, captureId }, cells, origin };
-    return binding;
+    const captureId = ++this.captureId
+    const origin = operationClock()
+    const binding = { buffer: this.buffer, slot, captureId, origin }
+    const cells = new OperationCells(binding)
+    cells.assign()
+    this.slots[slot] = { image: { pid, generation, captureId }, cells, origin }
+    return binding
   }
 
   snapshot(): OperationDiagnostics {
-    if (this.unavailable) return { status: "unavailable" };
-    if (!this.buffer) return { status: "empty" };
-    const owned = this.reconcile();
+    if (this.unavailable) return { status: "unavailable" }
+    if (!this.buffer) return { status: "empty" }
+    const owned = this.reconcile()
     const history = this.history
       .slice(this.nextHistory)
-      .concat(this.history.slice(0, this.nextHistory));
+      .concat(this.history.slice(0, this.nextHistory))
     const departed = history.map(({ pipeReadWait, ...image }) => ({
       ...image,
       pipeReadWait: copy(pipeReadWait),
-    }));
-    return { status: "recording", owned, departed, skippedImages: this.skippedImages };
+    }))
+    return { status: "recording", owned, departed, skippedImages: this.skippedImages }
   }
 
   private reconcile(): OperationImage[] {
-    const now = operationClock();
-    const rows: OperationImage[] = [];
+    const now = operationClock()
+    const rows: OperationImage[] = []
     for (let slot = 0; slot < OPERATION_SLOTS; slot++) {
-      const capture = this.slots[slot];
-      if (!capture) continue;
-      const pipeReadWait = readSummary(capture, now);
-      if (pipeReadWait) capture.pipeReadWait = pipeReadWait;
+      const capture = this.slots[slot]
+      if (!capture) continue
+      const pipeReadWait = readSummary(capture, now)
+      if (pipeReadWait) capture.pipeReadWait = pipeReadWait
       if (!this.owned(capture.image)) {
-        this.archive(slot, capture);
-        continue;
+        this.archive(slot, capture)
+        continue
       }
-      rows.push({ ...capture.image, pipeReadWait: copy(pipeReadWait) });
+      rows.push({ ...capture.image, pipeReadWait: copy(pipeReadWait) })
     }
-    return rows;
+    return rows
   }
 
   private archive(slot: number, capture: Capture): void {
-    new OperationCells({ buffer: this.buffer!, slot, captureId: 0 }).assign();
-    this.slots[slot] = undefined;
+    new OperationCells({ buffer: this.buffer!, slot, captureId: 0 }).assign()
+    this.slots[slot] = undefined
     this.history[this.nextHistory] = {
       ...capture.image,
       pipeReadWait: retire(capture.pipeReadWait),
-    };
-    this.nextHistory = (this.nextHistory + 1) % OPERATION_SLOTS;
+    }
+    this.nextHistory = (this.nextHistory + 1) % OPERATION_SLOTS
   }
 }

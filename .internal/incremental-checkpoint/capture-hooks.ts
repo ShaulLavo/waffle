@@ -51,7 +51,7 @@ export const captureMethod = `
     }
     return bytes;
   }
-`;
+`
 
 export const captureExperimentFile = `
   private captureExperimentFile(
@@ -89,4 +89,4 @@ export const captureExperimentFile = `
     deltas.set(key, delta);
     data.set(key, new Uint8Array());
   }
-`;
+`

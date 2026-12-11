@@ -20,9 +20,9 @@ export {
   slotIncarnationOf,
   type LastRefDrop,
   type ProcessFdEntry,
-} from "./ofd.js";
-export { FsContextTable, type EnterForkChildResult } from "./process-table.js";
-export { PollEvent, pollDescriptors, type PollTarget } from "./readiness.js";
+} from "./ofd.js"
+export { FsContextTable, type EnterForkChildResult } from "./process-table.js"
+export { PollEvent, pollDescriptors, type PollTarget } from "./readiness.js"
 export {
   PinWordRegistry,
   SLOT_BYTES,
@@ -44,4 +44,4 @@ export {
   slotTableByteLength,
   unpinSharedSlot,
   type SharedSlotSnapshot,
-} from "./slot-table.js";
+} from "./slot-table.js"

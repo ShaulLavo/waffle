@@ -5,7 +5,7 @@ import {
   cancelInterval,
   PromiseConstructor,
   scheduleInterval,
-} from "../intrinsics.ts";
+} from "../intrinsics.ts"
 
 /**
  * The process owner's backstop for a lost WebKit wake: one host interval shared by every wait
@@ -15,58 +15,58 @@ import {
  * for since the last one cancels it.
  */
 export class WakeTick {
-  private readonly listeners = new Set<() => void>();
-  private interval: ReturnType<typeof scheduleInterval> | undefined;
-  private wanted = false;
+  private readonly listeners = new Set<() => void>()
+  private interval: ReturnType<typeof scheduleInterval> | undefined
+  private wanted = false
 
   constructor(private readonly ms: number) {}
 
   /** Subscribe to the next tick, or to `stop`; returns an unsubscribe handle. */
   subscribe(listener: () => void): () => void {
-    this.wanted = true;
-    this.listeners.add(listener);
-    this.interval ??= scheduleInterval(() => this.fire(), this.ms);
+    this.wanted = true
+    this.listeners.add(listener)
+    this.interval ??= scheduleInterval(() => this.fire(), this.ms)
     return () => {
-      this.listeners.delete(listener);
-    };
+      this.listeners.delete(listener)
+    }
   }
 
   /** Resolves "tick" at the next tick, or at `stop`. */
   next(): Promise<"tick"> {
-    const waiter = PromiseConstructor.withResolvers<"tick">();
-    this.subscribe(() => waiter.resolve("tick"));
-    return waiter.promise;
+    const waiter = PromiseConstructor.withResolvers<"tick">()
+    this.subscribe(() => waiter.resolve("tick"))
+    return waiter.promise
   }
 
   stop(): void {
-    this.wanted = false;
-    this.cancel();
-    this.release();
+    this.wanted = false
+    this.cancel()
+    this.release()
   }
 
   private fire(): void {
-    const active = this.wanted || this.listeners.size > 0;
-    this.wanted = false;
-    this.release();
-    if (!active) this.cancel();
+    const active = this.wanted || this.listeners.size > 0
+    this.wanted = false
+    this.release()
+    if (!active) this.cancel()
   }
 
   private release(): void {
-    if (this.listeners.size === 0) return;
-    const listeners = Array.from(this.listeners);
-    this.listeners.clear();
-    for (const listener of listeners) listener();
+    if (this.listeners.size === 0) return
+    const listeners = Array.from(this.listeners)
+    this.listeners.clear()
+    for (const listener of listeners) listener()
   }
 
   private cancel(): void {
-    if (this.interval !== undefined) cancelInterval(this.interval);
-    this.interval = undefined;
+    if (this.interval !== undefined) cancelInterval(this.interval)
+    this.interval = undefined
   }
 }
 
 interface ArmedWait {
-  readonly observed: number;
-  listener: (() => void) | undefined;
+  readonly observed: number
+  listener: (() => void) | undefined
 }
 
 /**
@@ -75,7 +75,7 @@ interface ArmedWait {
  * a single listener slot, so an idle loop never piles up native waiters or promise reactions.
  */
 export class SequenceWait {
-  private armed: ArmedWait | undefined;
+  private armed: ArmedWait | undefined
 
   constructor(
     private readonly array: Int32Array,
@@ -88,25 +88,25 @@ export class SequenceWait {
    */
   watch(observed: number, onWake: () => void): (() => void) | undefined {
     if (this.armed?.observed === observed) {
-      const armed = this.armed;
-      armed.listener = onWake;
+      const armed = this.armed
+      armed.listener = onWake
       return () => {
-        if (armed.listener === onWake) armed.listener = undefined;
-      };
+        if (armed.listener === onWake) armed.listener = undefined
+      }
     }
-    this.disarm();
-    const wait = atomicsWaitAsync(this.array, this.index, observed);
-    if (!wait.async) return undefined;
-    const armed: ArmedWait = { observed, listener: onWake };
-    this.armed = armed;
+    this.disarm()
+    const wait = atomicsWaitAsync(this.array, this.index, observed)
+    if (!wait.async) return undefined
+    const armed: ArmedWait = { observed, listener: onWake }
+    this.armed = armed
     afterNativePromise(
       wait.value,
       () => this.settled(armed),
       () => this.settled(armed),
-    );
+    )
     return () => {
-      if (armed.listener === onWake) armed.listener = undefined;
-    };
+      if (armed.listener === onWake) armed.listener = undefined
+    }
   }
 
   /**
@@ -114,17 +114,17 @@ export class SequenceWait {
    * changing its value. Safe with concurrent publishers, which only increment and notify.
    */
   disarm(): void {
-    const armed = this.armed;
-    if (!armed) return;
-    armed.listener = undefined;
-    this.armed = undefined;
-    atomicsNotify(this.array, this.index);
+    const armed = this.armed
+    if (!armed) return
+    armed.listener = undefined
+    this.armed = undefined
+    atomicsNotify(this.array, this.index)
   }
 
   private settled(armed: ArmedWait): void {
-    if (this.armed === armed) this.armed = undefined;
-    const listener = armed.listener;
-    armed.listener = undefined;
-    listener?.();
+    if (this.armed === armed) this.armed = undefined
+    const listener = armed.listener
+    armed.listener = undefined
+    listener?.()
   }
 }

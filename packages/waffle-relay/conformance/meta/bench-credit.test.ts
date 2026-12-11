@@ -5,21 +5,21 @@
 // a whole frame of credit then never sends again. This stub relay credits like that: each DATA
 // message reaches its "target" in 20,000-byte writes, and credit is sent only once a quarter
 // window is pending, so 5,536 bytes of every 64 KiB frame stay uncredited until more data arrives.
-import { expect, test } from "bun:test";
-import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
-import { join } from "node:path";
-import { createInterface } from "node:readline";
-import { benchDigest } from "../bench/stream.ts";
+import { expect, test } from "bun:test"
+import { spawn } from "node:child_process"
+import { createHash } from "node:crypto"
+import { join } from "node:path"
+import { createInterface } from "node:readline"
+import { benchDigest } from "../bench/stream.ts"
 
-const WINDOW = 65536;
-const WRITE = 20_000;
-const LENGTH = 4 * 2 ** 20;
-const SEED = 7;
+const WINDOW = 65536
+const WRITE = 20_000
+const LENGTH = 4 * 2 ** 20
+const SEED = 7
 
 test("an upload completes when credit arrives in pieces smaller than a frame", async () => {
-  const hash = createHash("sha256");
-  let received = 0;
+  const hash = createHash("sha256")
+  let received = 0
   const server = Bun.serve<{ pending: number }>({
     port: 0,
     hostname: "127.0.0.1",
@@ -30,29 +30,29 @@ test("an upload completes when credit arrives in pieces smaller than a frame", a
     websocket: {
       message(ws, message) {
         if (typeof message === "string") {
-          ws.send(JSON.stringify({ ok: true, window: WINDOW }));
-          return;
+          ws.send(JSON.stringify({ ok: true, window: WINDOW }))
+          return
         }
-        const bytes = new Uint8Array(message);
-        const data = ws.data;
+        const bytes = new Uint8Array(message)
+        const data = ws.data
         if (bytes[0] === 1) {
-          if (data.pending) ws.send(credit(data.pending));
-          data.pending = 0;
-          ws.send(Uint8Array.of(1));
-          ws.close(1000);
-          return;
+          if (data.pending) ws.send(credit(data.pending))
+          data.pending = 0
+          ws.send(Uint8Array.of(1))
+          ws.close(1000)
+          return
         }
-        hash.update(bytes.subarray(1));
-        received += bytes.length - 1;
+        hash.update(bytes.subarray(1))
+        received += bytes.length - 1
         for (let written = 1; written < bytes.length; written += WRITE) {
-          data.pending += Math.min(WRITE, bytes.length - written);
-          if (data.pending < WINDOW / 4) continue;
-          ws.send(credit(data.pending));
-          data.pending = 0;
+          data.pending += Math.min(WRITE, bytes.length - written)
+          if (data.pending < WINDOW / 4) continue
+          ws.send(credit(data.pending))
+          data.pending = 0
         }
       },
     },
-  });
+  })
   const client = spawn(
     "bun",
     [join(import.meta.dir, "../bench/endpoint.ts"), "client", "up", String(SEED), String(LENGTH)],
@@ -68,36 +68,36 @@ test("an upload completes when credit arrives in pieces smaller than a frame", a
       },
       stdio: ["pipe", "pipe", "inherit"],
     },
-  );
+  )
   try {
-    const events: Record<string, unknown>[] = [];
+    const events: Record<string, unknown>[] = []
     const done = new Promise<Record<string, unknown>>((resolve, reject) => {
       createInterface({ input: client.stdout! }).on("line", (line) => {
-        const event = JSON.parse(line) as Record<string, unknown>;
-        events.push(event);
-        if (event.event === "ready") client.stdin!.write(`go ${process.pid}\n`);
-        if (event.event === "done") resolve(event);
-        if (event.event === "error") reject(new Error(String(event.error)));
-      });
+        const event = JSON.parse(line) as Record<string, unknown>
+        events.push(event)
+        if (event.event === "ready") client.stdin!.write(`go ${process.pid}\n`)
+        if (event.event === "done") resolve(event)
+        if (event.event === "error") reject(new Error(String(event.error)))
+      })
       client.once("exit", (code) =>
         reject(
           new Error(`client exited ${code} after ${JSON.stringify(events.map((e) => e.event))}`),
         ),
-      );
-    });
-    const result = await done;
-    expect(result.closeCode).toBe(1000);
-    expect(received).toBe(LENGTH);
-    expect(hash.digest("hex")).toBe(benchDigest(SEED, LENGTH));
+      )
+    })
+    const result = await done
+    expect(result.closeCode).toBe(1000)
+    expect(received).toBe(LENGTH)
+    expect(hash.digest("hex")).toBe(benchDigest(SEED, LENGTH))
   } finally {
-    client.kill("SIGKILL");
-    await server.stop(true);
+    client.kill("SIGKILL")
+    await server.stop(true)
   }
-}, 30_000);
+}, 30_000)
 
 function credit(bytes: number): Uint8Array {
-  const frame = new Uint8Array(5);
-  frame[0] = 2;
-  new DataView(frame.buffer).setUint32(1, bytes);
-  return frame;
+  const frame = new Uint8Array(5)
+  frame[0] = 2
+  new DataView(frame.buffer).setUint32(1, bytes)
+  return frame
 }

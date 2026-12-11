@@ -13,32 +13,32 @@
  * lockfile resolutions, that shows the install fetched program archives only from the release
  * prefix, with no redirect to another host.
  */
-import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { extname, join, resolve } from "node:path";
+import assert from "node:assert/strict"
+import { execFileSync } from "node:child_process"
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { extname, join, resolve } from "node:path"
 
-import type { ReleaseManifest } from "./program-release.ts";
-import { assertLockfile, runtimePackageName } from "./program-release.ts";
+import type { ReleaseManifest } from "./program-release.ts"
+import { assertLockfile, runtimePackageName } from "./program-release.ts"
 
-const installTimeoutMs = 600_000;
-const supportWorker = "browser/worker/support.ts";
-const githubReleaseAsset = "/releases/download/";
+const installTimeoutMs = 600_000
+const supportWorker = "browser/worker/support.ts"
+const githubReleaseAsset = "/releases/download/"
 
-export const browserEngines = ["chromium", "firefox", "webkit"] as const;
-export type BrowserEngine = (typeof browserEngines)[number];
+export const browserEngines = ["chromium", "firefox", "webkit"] as const
+export type BrowserEngine = (typeof browserEngines)[number]
 
 /**
  * Every program family and the runtime resolve to their exact catalog URLs (the producer's own
  * lockfile gate), and nothing in the installed closure names a GitHub release asset.
  */
 export function assertResolvedClosure(project: string, manifest: ReleaseManifest): void {
-  const urls = new Map(manifest.packages.map((pkg) => [pkg.name, pkg.url]));
-  urls.set(runtimePackageName, manifest.runtime.url);
-  assertLockfile(project, urls);
-  const lock = readFileSync(join(project, "bun.lock"), "utf8");
-  assert.ok(!lock.includes(githubReleaseAsset), "Install resolved a GitHub release asset");
+  const urls = new Map(manifest.packages.map((pkg) => [pkg.name, pkg.url]))
+  urls.set(runtimePackageName, manifest.runtime.url)
+  assertLockfile(project, urls)
+  const lock = readFileSync(join(project, "bun.lock"), "utf8")
+  assert.ok(!lock.includes(githubReleaseAsset), "Install resolved a GitHub release asset")
 }
 
 function install(project: string, manifest: ReleaseManifest): void {
@@ -46,17 +46,17 @@ function install(project: string, manifest: ReleaseManifest): void {
     manifest.packages
       .map((pkg) => [pkg.name, pkg.url])
       .concat([[runtimePackageName, manifest.runtime.url]]),
-  );
-  const consumer = { name: "registry-consumer", private: true, type: "module", dependencies };
-  writeFileSync(join(project, "package.json"), `${JSON.stringify(consumer, null, 2)}\n`);
+  )
+  const consumer = { name: "registry-consumer", private: true, type: "module", dependencies }
+  writeFileSync(join(project, "package.json"), `${JSON.stringify(consumer, null, 2)}\n`)
   execFileSync("bun", ["install", "--linker=hoisted", "--ignore-scripts", "--save-text-lockfile"], {
     cwd: project,
     // A fresh cache, so every archive is fetched from the URL the lockfile records.
     env: { ...process.env, BUN_INSTALL_CACHE_DIR: join(project, ".bun-cache") },
     stdio: "pipe",
     timeout: installTimeoutMs,
-  });
-  assertResolvedClosure(project, manifest);
+  })
+  assertResolvedClosure(project, manifest)
 }
 
 const pageSource = `import { probeRuntimeSupport } from "${runtimePackageName}";
@@ -69,25 +69,25 @@ async function qualify() {
   return { isolated: crossOriginIsolated, support, status: response.status, sha256 };
 }
 globalThis.registryQualification = qualify();
-`;
+`
 
 async function buildPage(project: string): Promise<string> {
-  const site = join(project, "site");
-  writeFileSync(join(project, "page.ts"), pageSource);
+  const site = join(project, "site")
+  writeFileSync(join(project, "page.ts"), pageSource)
   const page = await Bun.build({
     entrypoints: [join(project, "page.ts")],
     outdir: site,
     target: "browser",
-  });
-  assert.ok(page.success, String(page.logs));
-  const runtime = join(project, "node_modules", runtimePackageName);
+  })
+  assert.ok(page.success, String(page.logs))
+  const runtime = join(project, "node_modules", runtimePackageName)
   const worker = await Bun.build({
     entrypoints: [join(runtime, supportWorker)],
     outdir: join(site, "browser/worker"),
     target: "browser",
-  });
-  assert.ok(worker.success, String(worker.logs));
-  return site;
+  })
+  assert.ok(worker.success, String(worker.logs))
+  return site
 }
 
 /** Serves the built page with COOP/COEP; `.ts` worker URLs map to their built `.js`. */
@@ -96,20 +96,20 @@ function serveIsolated(site: string) {
     port: 0,
     hostname: "127.0.0.1",
     fetch(request) {
-      const path = new URL(request.url).pathname;
-      const relative = path === "/" ? "index.html" : path.slice(1).replace(/\.ts$/, ".js");
-      const file = resolve(site, relative);
-      if (!file.startsWith(`${site}/`)) return new Response("outside", { status: 403 });
-      const type = extname(file) === ".html" ? "text/html" : "text/javascript";
+      const path = new URL(request.url).pathname
+      const relative = path === "/" ? "index.html" : path.slice(1).replace(/\.ts$/, ".js")
+      const file = resolve(site, relative)
+      if (!file.startsWith(`${site}/`)) return new Response("outside", { status: 403 })
+      const type = extname(file) === ".html" ? "text/html" : "text/javascript"
       return new Response(Bun.file(file), {
         headers: {
           "content-type": type,
           "cross-origin-opener-policy": "same-origin",
           "cross-origin-embedder-policy": "require-corp",
         },
-      });
+      })
     },
-  });
+  })
 }
 
 export async function qualifyConsumer(
@@ -118,48 +118,44 @@ export async function qualifyConsumer(
   catalogSha256: string,
   engine: BrowserEngine,
 ) {
-  const project = mkdtempSync(join(tmpdir(), "registry-consumer-"));
-  const server = { stop: () => {} };
+  const project = mkdtempSync(join(tmpdir(), "registry-consumer-"))
+  const server = { stop: () => {} }
   try {
-    install(project, manifest);
-    const site = await buildPage(project);
+    install(project, manifest)
+    const site = await buildPage(project)
     writeFileSync(
       join(site, "index.html"),
       '<!doctype html><script type="module" src="/page.js"></script>',
-    );
-    const served = serveIsolated(site);
-    server.stop = () => served.stop(true);
-    const playwright = await import("playwright");
-    const browser = await playwright[engine].launch();
+    )
+    const served = serveIsolated(site)
+    server.stop = () => served.stop(true)
+    const playwright = await import("playwright")
+    const browser = await playwright[engine].launch()
     try {
-      const page = await browser.newPage();
-      const query = new URLSearchParams({ catalog: catalogUrl });
-      await page.goto(`http://localhost:${served.port}/?${query}`);
-      await page.waitForFunction(() => "registryQualification" in globalThis);
+      const page = await browser.newPage()
+      const query = new URLSearchParams({ catalog: catalogUrl })
+      await page.goto(`http://localhost:${served.port}/?${query}`)
+      await page.waitForFunction(() => "registryQualification" in globalThis)
       const result = await page.evaluate(
         () => (globalThis as { registryQualification?: Promise<unknown> }).registryQualification,
-      );
+      )
       const outcome = result as {
-        isolated: boolean;
-        support: { worker: boolean; sharedArrayBuffer: boolean };
-        status: number;
-        sha256: string;
-      };
-      assert.equal(outcome.isolated, true, "Consumer page is not cross-origin isolated");
-      assert.equal(outcome.support.worker, true, "probeRuntimeSupport: module worker failed");
-      assert.equal(
-        outcome.support.sharedArrayBuffer,
-        true,
-        "probeRuntimeSupport: no shared memory",
-      );
-      assert.equal(outcome.status, 200, "Consumer catalog status");
-      assert.equal(outcome.sha256, catalogSha256, "Consumer catalog digest");
-      return { engine, version: browser.version(), ...outcome };
+        isolated: boolean
+        support: { worker: boolean; sharedArrayBuffer: boolean }
+        status: number
+        sha256: string
+      }
+      assert.equal(outcome.isolated, true, "Consumer page is not cross-origin isolated")
+      assert.equal(outcome.support.worker, true, "probeRuntimeSupport: module worker failed")
+      assert.equal(outcome.support.sharedArrayBuffer, true, "probeRuntimeSupport: no shared memory")
+      assert.equal(outcome.status, 200, "Consumer catalog status")
+      assert.equal(outcome.sha256, catalogSha256, "Consumer catalog digest")
+      return { engine, version: browser.version(), ...outcome }
     } finally {
-      await browser.close();
+      await browser.close()
     }
   } finally {
-    server.stop();
-    rmSync(project, { recursive: true, force: true });
+    server.stop()
+    rmSync(project, { recursive: true, force: true })
   }
 }

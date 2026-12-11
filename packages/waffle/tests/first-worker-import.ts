@@ -1,33 +1,33 @@
-import * as observations from "../proc/observation.js";
-import * as memoryControls from "../memory/control.js";
+import * as observations from "../proc/observation.js"
+import * as memoryControls from "../memory/control.js"
 import {
   bindImportedMemory,
   createWorkerMemorySampler,
   startStep,
-} from "../browser/worker/memory.js";
-import * as workerProcessBindings from "../browser/worker/process-bindings.js";
-import * as workerCompletion from "../browser/worker/completion.js";
-import { RuntimeWorkerSignal } from "../browser/worker/contracts.js";
-import * as workerForkController from "../browser/worker/fork-controller.js";
-import * as jobStopHelpers from "../browser/worker/job-stop.js";
-import { fatalInterrupt } from "../interrupt/check.js";
+} from "../browser/worker/memory.js"
+import * as workerProcessBindings from "../browser/worker/process-bindings.js"
+import * as workerCompletion from "../browser/worker/completion.js"
+import { RuntimeWorkerSignal } from "../browser/worker/contracts.js"
+import * as workerForkController from "../browser/worker/fork-controller.js"
+import * as jobStopHelpers from "../browser/worker/job-stop.js"
+import { fatalInterrupt } from "../interrupt/check.js"
 import {
   defaultSignalTerminates,
   SignalClaim,
   signalPending,
   stopsByDefault,
-} from "../proc/signals.js";
-import { closeDiscardedStdio, ownedStreams } from "../browser/worker/stdio.js";
-import { claimBootstrap } from "../core/control/bootstrap-claim.ts";
-import { ProcessReplaced } from "../proc/exec.js";
-import { ExecutionUnwind } from "../core/unwind.js";
-import { directoryState, isCollectedProcess, wakeDirectory } from "../proc/directory.js";
-import * as processIntrinsics from "../proc/intrinsics.ts";
-import { controlLoad, controlWait } from "../proc/control.js";
-import { readFileSync } from "node:fs";
-import { runInNewContext } from "node:vm";
-import { WasiExit } from "../core/wasi.js";
-import { isVfsIdentityRevoked, revokeVfsIdentity } from "../vfs/runtime-bridge.js";
+} from "../proc/signals.js"
+import { closeDiscardedStdio, ownedStreams } from "../browser/worker/stdio.js"
+import { claimBootstrap } from "../core/control/bootstrap-claim.ts"
+import { ProcessReplaced } from "../proc/exec.js"
+import { ExecutionUnwind } from "../core/unwind.js"
+import { directoryState, isCollectedProcess, wakeDirectory } from "../proc/directory.js"
+import * as processIntrinsics from "../proc/intrinsics.ts"
+import { controlLoad, controlWait } from "../proc/control.js"
+import { readFileSync } from "node:fs"
+import { runInNewContext } from "node:vm"
+import { WasiExit } from "../core/wasi.js"
+import { isVfsIdentityRevoked, revokeVfsIdentity } from "../vfs/runtime-bridge.js"
 import {
   claimOutcome,
   outcomeWord,
@@ -36,26 +36,26 @@ import {
   markStarted,
   reviveOutcome,
   waitStatus,
-} from "../proc/outcome.js";
-import { awaitWorkerLifetime, startWorkerLifetime } from "../core/worker-exit-lock.js";
-import { ExecutableFormatError, startFailure } from "../proc/start-failure.js";
-import { ProcessExitKind } from "../proc/types.js";
-import { WorkerMessageType } from "../browser/worker/message-types.js";
-import { describeStartError } from "../proc/start-diagnostic.ts";
+} from "../proc/outcome.js"
+import { awaitWorkerLifetime, startWorkerLifetime } from "../core/worker-exit-lock.js"
+import { ExecutableFormatError, startFailure } from "../proc/start-failure.js"
+import { ProcessExitKind } from "../proc/types.js"
+import { WorkerMessageType } from "../browser/worker/message-types.js"
+import { describeStartError } from "../proc/start-diagnostic.ts"
 import type {
   RuntimeWorkerRequest,
   RuntimeWorkerMessage,
   WorkerExecutor,
-} from "../browser/worker.js";
+} from "../browser/worker.js"
 
-const workerSource = new URL("../browser/worker.ts", import.meta.url);
+const workerSource = new URL("../browser/worker.ts", import.meta.url)
 // Only worker-client fails; the bootstrap's other lazy imports load the real modules. Rewriting
 // after transpiling leaves type-only import() references out of it.
 const source = new Bun.Transpiler({ loader: "ts" })
   .transformSync(
     readFileSync(workerSource, "utf8")
-      .replace(/^import\s+[\s\S]*?;\r?\n/gm, "")
-      .replace(/^export \{[^}]*\} from [^\n]+;\r?\n/gm, "")
+      .replace(/^import\s+[\s\S]*?["'][^"'\n]+["'];?[ \t]*\r?\n/gm, "")
+      .replace(/^export \{[^}]*\} from [^\n]+\r?\n/gm, "")
       .replace(/^export /gm, ""),
   )
   .replace(/import\("(\.\.?\/[^"]+)"\)/g, (_, specifier: string) =>
@@ -63,19 +63,19 @@ const source = new Bun.Transpiler({ loader: "ts" })
       ? "loadRuntime()"
       : `loadModule(${JSON.stringify(specifier)})`,
   )
-  .concat("\nglobalThis.runBootstrap = bootstrap;\n");
+  .concat("\nglobalThis.runBootstrap = bootstrap;\n")
 
 export async function failFirstWorkerImport(
   request: RuntimeWorkerRequest,
   postMessage: (message: RuntimeWorkerMessage) => void,
 ) {
-  let restoreControls: (() => void) | undefined;
+  let restoreControls: (() => void) | undefined
   const context = {
     ...memoryControls,
     ...observations,
     installSharedControlAllocator(allocate: (length: number) => SharedArrayBuffer) {
-      restoreControls = memoryControls.installSharedControlAllocator(allocate);
-      return restoreControls;
+      restoreControls = memoryControls.installSharedControlAllocator(allocate)
+      return restoreControls
     },
     ...processIntrinsics,
     ...workerProcessBindings,
@@ -128,33 +128,33 @@ export async function failFirstWorkerImport(
     startWorkerLifetime,
     awaitWorkerLifetime,
     FilesystemClient: class {
-      connection = request.filesystem;
+      connection = request.filesystem
       dispose() {
-        request.filesystem.port.close();
+        request.filesystem.port.close()
       }
     },
     loadModule: (specifier: string) => import(new URL(specifier, workerSource).href),
     loadRuntime: async () => {
-      throw new Error("first worker-client import rejected");
+      throw new Error("first worker-client import rejected")
     },
     runBootstrap: undefined as unknown as (
       request: RuntimeWorkerRequest,
       executor: WorkerExecutor,
       host: object,
     ) => Promise<void>,
-  };
-  runInNewContext(source, context);
+  }
+  runInNewContext(source, context)
   try {
     await context.runBootstrap(
       request,
       {
         run() {
-          throw new Error("must not execute");
+          throw new Error("must not execute")
         },
       },
       { crossOriginIsolated: true, postMessage },
-    );
+    )
   } finally {
-    restoreControls?.();
+    restoreControls?.()
   }
 }

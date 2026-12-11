@@ -1,4 +1,4 @@
-import { defineProgramPackage, type ProgramCatalog } from "@waffle-os/runtime/programs";
+import { defineProgramPackage, type ProgramCatalog } from "@waffle-os/runtime/programs"
 
 export const jq: ProgramCatalog = defineProgramPackage({
   name: "jq",
@@ -9,4 +9,4 @@ export const jq: ProgramCatalog = defineProgramPackage({
       wasm: new URL("../dist/jq.wasm", import.meta.url),
     },
   ],
-});
+})

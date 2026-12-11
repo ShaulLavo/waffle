@@ -1,20 +1,20 @@
 // Log expectations shared by rows, as pure functions over the logged events so meta tests can
 // prove what each one rejects.
-import type { LogEvent } from "../contract.ts";
+import type { LogEvent } from "../contract.ts"
 
 /**
  * A denied open emits one `denied` event naming the reason.
  * Returns the mismatch, or undefined when the logs match.
  */
 export function denialLogMismatch(logs: readonly LogEvent[], reason: string): string | undefined {
-  const expected = [{ event: "denied", reason }];
+  const expected = [{ event: "denied", reason }]
   const seen = logs.map((entry) => ({
     event: entry.event,
     reason: "reason" in entry ? entry.reason : undefined,
-  }));
+  }))
   return JSON.stringify(seen) === JSON.stringify(expected)
     ? undefined
-    : `expected ${JSON.stringify(expected)}, logged ${JSON.stringify(seen)}`;
+    : `expected ${JSON.stringify(expected)}, logged ${JSON.stringify(seen)}`
 }
 
 /**
@@ -29,22 +29,22 @@ export function admissionLogMismatch(
   reason: string,
   denials = 1,
 ): string | undefined {
-  const opened = logs.flatMap((entry) => (entry.event === "open" ? [entry.id] : []));
+  const opened = logs.flatMap((entry) => (entry.event === "open" ? [entry.id] : []))
   if (opened.length !== admitted || new Set(opened).size !== admitted)
-    return `expected ${admitted} distinct opens, logged ${JSON.stringify(opened)}`;
-  const ids = new Set(opened);
+    return `expected ${admitted} distinct opens, logged ${JSON.stringify(opened)}`
+  const ids = new Set(opened)
   const closed = logs.flatMap((entry) =>
     entry.event === "close" && ids.has(entry.id) ? [entry.id] : [],
-  );
+  )
   if (closed.length !== admitted || new Set(closed).size !== admitted)
-    return `expected each open closed once, closes ${JSON.stringify(closed)} for ${JSON.stringify(opened)}`;
-  const rest = logs.filter((entry) => entry.event !== "open" && !closesAdmitted(entry, ids));
+    return `expected each open closed once, closes ${JSON.stringify(closed)} for ${JSON.stringify(opened)}`
+  const rest = logs.filter((entry) => entry.event !== "open" && !closesAdmitted(entry, ids))
   if (rest.length !== denials)
-    return `expected ${denials} denial entries, logged ${JSON.stringify(rest)}`;
+    return `expected ${denials} denial entries, logged ${JSON.stringify(rest)}`
   return rest
     .map((entry) => denialLogMismatch([entry], reason))
-    .find((mismatch) => mismatch !== undefined);
+    .find((mismatch) => mismatch !== undefined)
 }
 
 const closesAdmitted = (entry: LogEvent, ids: ReadonlySet<number | string>) =>
-  entry.event === "close" && ids.has(entry.id);
+  entry.event === "close" && ids.has(entry.id)
