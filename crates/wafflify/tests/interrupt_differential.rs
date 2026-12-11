@@ -462,6 +462,57 @@ const FIXTURES: &[(&str, &str, [Expect; 2])] = &[
     ),
 ];
 
+/// The validator's refusal: wasmparser and the engine refuse the module before either pass reads it.
+const NOT_VALID: &str = "original module is not valid WebAssembly";
+
+/// Bodies whose encoding the text format can't write: a module of one `() -> ()` function with
+/// each body (its instructions, without the local count).
+const ENCODED_FIXTURES: &[(&str, &[u8], [Expect; 2])] = &[
+    (
+        "padded ref.null heap type",
+        // ref.null with func (-16) padded to two bytes, then drop.
+        &[0xd0, 0xf0, 0x7f, 0x1a, 0x0b],
+        both(Refused(NOT_VALID)),
+    ),
+    (
+        "padded empty block type",
+        &[0x02, 0xc0, 0x7f, 0x0b, 0x0b],
+        both(Refused(NOT_VALID)),
+    ),
+    (
+        "five-byte empty block type",
+        &[0x02, 0xc0, 0xff, 0xff, 0xff, 0x7f, 0x0b, 0x0b],
+        both(Refused(NOT_VALID)),
+    ),
+    (
+        "padded i32 block type",
+        &[0x02, 0xff, 0x7f, 0x41, 0, 0x0b, 0x1a, 0x0b],
+        both(Refused(NOT_VALID)),
+    ),
+    (
+        "padded block type index",
+        // Type index 0 padded to two bytes: a type index is an ordinary LEB33.
+        &[0x02, 0x80, 0x00, 0x0b, 0x0b],
+        ORDINARY_ONLY,
+    ),
+];
+
+/// A module whose one function, of type `() -> ()`, has `body` and no locals.
+fn one_function(body: &[u8]) -> Vec<u8> {
+    let mut module = common::module("(module)");
+    let mut entry = vec![0];
+    entry.extend_from_slice(body);
+    let mut code = vec![1];
+    wasm_encoder::Encode::encode(&entry.len(), &mut code);
+    code.extend(entry);
+    for (id, section) in [(1, vec![1, 0x60, 0, 0]), (3, vec![1, 0]), (10, code)] {
+        module.push(id);
+        wasm_encoder::Encode::encode(&section.len(), &mut module);
+        module.extend(section);
+    }
+    module
+}
+
 /// Whether the rewriter refuses `module` for `reason` too. A refusal by the pass's validator may
 /// be one of the rewriter's own rules, which the validator enforces through the feature list.
 fn same_refusal(
@@ -478,8 +529,13 @@ fn same_refusal(
 #[test]
 fn fixtures_match_typescript() {
     let mut rewriter = Rewriter::start();
-    for (name, wat, expect) in FIXTURES {
-        let module = common::module(wat);
+    let written = FIXTURES
+        .iter()
+        .map(|(name, wat, expect)| (*name, common::module(wat), *expect));
+    let encoded = ENCODED_FIXTURES
+        .iter()
+        .map(|(name, body, expect)| (*name, one_function(body), *expect));
+    for (name, module, expect) in written.chain(encoded) {
         for (profile, expect) in Profile::ALL.into_iter().zip(expect) {
             for policy in Policy::ALL {
                 for interval in [1, 3, interrupt::INTERVAL, interrupt::MAX_INTERVAL] {
