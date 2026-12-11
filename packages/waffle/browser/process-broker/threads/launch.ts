@@ -36,7 +36,9 @@ import {
 } from "./park.js"
 import { WorkerImage } from "../worker-image.js"
 import type { ReadyWorkerPool } from "../worker-pool.js"
-import { ProcessThreadImages, type BuiltThreadImage } from "./images.js"
+import { preview1Launch } from "../../../programs/preview1.js"
+import { ThreadWorkerPool } from "./worker-pool.js"
+import { MAX_RUNTIME_THREADS, ProcessThreadImages, type BuiltThreadImage } from "./images.js"
 
 // The page's thread component: it builds each secondary thread image of a threaded process
 // through the same image steps as the process's main image (the shared alias guest plan, the
@@ -80,14 +82,15 @@ export type ThreadProcessEnd = Extract<
 
 /** The runtime's thread component; `launch` answers every `THREAD_LAUNCH` of every process. */
 export function createThreadImages(host: ThreadLaunchHost): ProcessThreadImages {
-  return new ProcessThreadImages(
-    { build: (payload) => buildThreadImage(host, payload) },
+  const images: ProcessThreadImages = new ProcessThreadImages(
+    { build: (payload) => buildThreadImage(host, payload, images) },
     {
       threadReady: (key) => host.images.threadReady(key),
       threadFailed: (ticket) => host.images.threadFailed(ticket),
       report: (error) => host.images.report(error),
     },
   )
+  return images
 }
 
 /**
@@ -103,11 +106,16 @@ export function stopThreadImages(host: ThreadLaunchHost, main: RuntimeChild): Pr
 async function buildThreadImage(
   host: ThreadLaunchHost,
   payload: ThreadLaunchPayload,
+  images: ProcessThreadImages,
 ): Promise<BuiltThreadImage> {
   const main = host.mainImage(payload.pid, payload.mainImage)
   const shared = main?.sharedGuest
   if (!main || !shared?.launch || !main.attachments || main.stopping)
     throw new ProcessError(ProcessErrno.AGAIN, "the thread's process image is gone")
+  const source = shared.launch.worker
+  const pool = shared.launch[preview1Launch]
+    ? (host.workers.threads ??= new ThreadWorkerPool((error) => host.images.report(error)))
+    : undefined
   shared.threadAttachment ??= (name, thread) => threadAttachment(host, main, name, thread)
   const { backing } = shared
   const alias = backing.alias(payload.tid)
@@ -166,10 +174,11 @@ async function buildThreadImage(
     record.output = host.terminalOutputs.open(main.identity.rootPid)
     record.workerImage.construct(
       host.workers,
-      shared.launch.worker,
+      source,
       () => ticket.launched(),
       undefined,
       (error) => host.images.report(error),
+      pool?.take(source),
     )
   } catch (error) {
     abortThreadImage(host, main, record)
@@ -177,11 +186,26 @@ async function buildThreadImage(
   }
   return {
     key,
-    admit: () => publishThreadImage(host, main, record, posted, payload.startArg),
+    admit: () => {
+      publishThreadImage(host, main, record, posted, payload.startArg)
+      if (!pool) return
+      shared.releaseSpare ??= joinPool(main, pool)
+      if (images.running < MAX_RUNTIME_THREADS) pool.fill(source)
+    },
     abort: () => abortThreadImage(host, main, record),
     started: record.started.promise,
     stopped: record.stopped.promise,
   }
+}
+
+/** Stop speculative loading at revocation. Physical stop joins the same proof. */
+function joinPool(main: RuntimeChild, pool: ThreadWorkerPool) {
+  const release = pool.join()
+  main.context.registerRevocation(() => {
+    // The pool reports refusals, and the main image joins this stop even on failure.
+    void release().catch(() => {})
+  })
+  return release
 }
 
 /** Post the thread image its start: from here its stop is its own return or its process's. */

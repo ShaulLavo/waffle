@@ -284,8 +284,7 @@ function startupControl(connection: NotificationConnection | undefined, fs: File
  * fetch round trip each. Each group is still awaited where it is first used, so a failure keeps
  * its original place in startup, and never surfaces as an unhandled rejection in the meantime.
  */
-function loadProcessModules(runtimeProcess: unknown) {
-  if (!runtimeProcess) return null
+function loadProcessModules() {
   const client = import("../proc/worker-client.js")
   const host = Promise.all([
     import("../proc/filesystem-codec.js"),
@@ -385,6 +384,14 @@ export function bootstrap<R extends RuntimeWorkerRequest>(
   loads: WorkerBootstrapLoads = {},
 ): Promise<void> {
   return bootstrapWorker(req, executor, host, undefined, loads)
+}
+
+/** The entry has no process or allocation grant until its bootstrap arrives. */
+export async function preloadThread(lifetime: RuntimeWorkerRequest["lifetime"]): Promise<void> {
+  const { postToHost } = captureWorkerHost(globalThis as unknown as RuntimeWorkerHost)
+  const ready = startWorkerLifetime(lifetime, postToHost)
+  const modules = loadProcessModules()
+  await Promise.all([ready, modules.client, modules.host])
 }
 
 export async function bootstrapPreview1(request: RuntimeWorkerRequest): Promise<void> {
@@ -1046,7 +1053,7 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
   try {
     initializeObservation()
     graphics = await prepareGraphics(req.graphics, () => boundMemory, checkActive)
-    const processModules = loadProcessModules(req.runtimeProcess)
+    const processModules = req.runtimeProcess ? loadProcessModules() : null
     const supervisedWaits = loadSupervisedWaits(req)
     const runtime = processModules ? await processModules.client : null
     startStep(memorySampler, "runtime-loaded")

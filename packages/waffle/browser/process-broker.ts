@@ -1001,7 +1001,7 @@ export class BrowserProcessBroker {
   rootControlAllocated(pid: number, buffer: SharedArrayBuffer): void {
     this.rootDirectories.rootControlAllocated(pid, buffer)
   }
-  /** Always false: workers transfer to their caller immediately, with no idle residency. */
+  /** Only an unassigned secondary thread Worker can be idle. */
   isIdleWorker(worker: Worker): boolean {
     return this.workers.isIdle(worker)
   }
@@ -1284,6 +1284,7 @@ export class BrowserProcessBroker {
       retireFencedProcesses: () => this.supervisor?.retireFencedProcesses(),
       collectStops: (physicalHandles, failedControllers) => {
         const imageStops = this.images.stopAll()
+        if (this.workers.threads) imageStops.push(this.workers.threads.settled())
         const records = this.controllers.disposalRecords()
         return collectDisposalStopTasks({
           imageStops,
