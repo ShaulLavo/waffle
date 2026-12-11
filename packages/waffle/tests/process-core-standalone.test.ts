@@ -23,6 +23,8 @@ import {
 } from "../proc/signals.js"
 import { startChild } from "./support/spawn.js"
 import { readOutcome } from "../proc/outcome.js"
+import { JobLifetimeState } from "../proc/table.js"
+import { JobLifetime } from "../proc/types.js"
 
 const module = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]))
 const request = (overrides: Partial<SpawnRequest> = {}): SpawnRequest => ({
@@ -332,10 +334,10 @@ test("ordinary owner exit disarms a supervisor-kept lifetime without killing its
   const { supervisor, root } = fixture()
   try {
     const owner = supervisor.reserveSpawn(root, request())
-    const child = supervisor.reserveSpawn(owner, request({ jobLifetime: "caller-fatal" }))
+    const child = supervisor.reserveSpawn(owner, request({ jobLifetime: JobLifetime.CALLER_FATAL }))
     supervisor.exit(owner, 128 + Signal.SIGKILL)
     await supervisor.waitForExit(root, owner)
-    expect(supervisor.job(supervisor.jobOf(child))?.lifetimeState).toBe("disarmed")
+    expect(supervisor.job(supervisor.jobOf(child))?.lifetimeState).toBe(JobLifetimeState.DISARMED)
     expect(readOutcome(supervisor.get(child)!.outcome)).toBeNull()
   } finally {
     supervisor.dispose()

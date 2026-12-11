@@ -27,7 +27,9 @@ import {
   checkedJobLifetime,
   ProcessErrno,
   ProcessError,
+  Signal,
   type JobLifetime,
+  type ProcessExit,
   type SpawnRequest,
 } from "../proc/types.js"
 import { WorkerProcessBroker } from "../proc/worker-broker.js"
@@ -106,7 +108,7 @@ function fixture(options: Partial<Omit<SupervisorOptions, "table">> = {}) {
   return owned
 }
 test("fatal caller closes only explicitly owned independent jobs and nested owned descendants", async () => {
-  const { supervisor: s, root, spawn } = fixture()
+  const { supervisor: s, root, spawn, transport } = fixture()
   const owner = await spawn(spec())
   const child = await spawn(spec(true), owner)
   const job = s.jobOf(child)
@@ -115,13 +117,21 @@ test("fatal caller closes only explicitly owned independent jobs and nested owne
   const detached = await spawn(spec(), owner)
   const background = await spawn(spec(false, -1), owner)
   const sibling = await spawn(spec())
-  // By the owner's revocation its owned descendants have exited, so they can no longer spawn.
+  // The owner's caller-fatal jobs close before its revocation hooks run: when they run, each owned
+  // descendant's shared outcome is already claimed, and a spawn from it is refused.
+  const outcomesAtRevocation: (ProcessExit | null)[] = []
   const lateSpawns: Promise<unknown>[] = []
   s.registerRevocation(owner, () => {
+    for (const pid of [nested, grandchild])
+      outcomesAtRevocation.push(readOutcome(workerProcessState(transport(pid)).signals.outcome))
     lateSpawns.push(refusal(spawn(spec(), nested)), refusal(spawn(spec(), grandchild)))
   })
   s.kill(owner, 9)
   await s.waitForExit(root, owner)
+  expect(outcomesAtRevocation).toMatchObject([
+    { kind: "signaled", code: Signal.SIGKILL },
+    { kind: "signaled", code: Signal.SIGKILL },
+  ])
   expect(lateSpawns.length).toBe(2)
   for (const late of lateSpawns) {
     const error = await late

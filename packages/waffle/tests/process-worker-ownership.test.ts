@@ -1214,6 +1214,8 @@ test("accepted separate-job spawns keep their descriptors after the parent job i
   await f.flush()
   expect(f.broker.get(ownerPid)).toBeUndefined()
   expect(f.broker.getIdentity(ownerPid)).toBeUndefined()
+  // The parent's record is gone too, so the page admits a child whose parent it no longer holds.
+  expect(f.supervisor.get(ownerPid)).toBeUndefined()
   f.owner.deliver()
   await f.owner.admitted(childPid)
   await f.supervisor.start(childPid)

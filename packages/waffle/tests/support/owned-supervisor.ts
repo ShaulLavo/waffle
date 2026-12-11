@@ -46,6 +46,7 @@ export interface OwnedSupervisor extends OwnedRoot {
   readonly supervisor: ProcessSupervisor
   /** Another directory root in the same table, with its own process owner. */
   addRoot(): OwnedRoot
+  /** Idempotent, so a test's cleanup list can hold it beside an explicit call. */
   dispose(): void
 }
 
@@ -58,6 +59,7 @@ export function ownedSupervisor(
   const supervisor = new ProcessSupervisor({ ...options, table: new ProcessTable(identities) })
   const broker = new WorkerProcessBroker({ supervisor: async () => supervisor, codec: unusedCodec })
   const disposers: (() => void)[] = []
+  let disposed = false
   function addRoot(): OwnedRoot {
     const rootTransport = createWorkerProcessTransport({ identity: identities.buffer, capacity })
     const rootState = workerProcessState(rootTransport)
@@ -111,6 +113,8 @@ export function ownedSupervisor(
     supervisor,
     addRoot,
     dispose() {
+      if (disposed) return
+      disposed = true
       for (const dispose of disposers.splice(0)) dispose()
       broker.dispose()
       supervisor.dispose()

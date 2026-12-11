@@ -1,10 +1,22 @@
 import { controlLoad } from "../proc/control.js"
-import { expect, test } from "bun:test"
+import { findDirectoryJob } from "../proc/directory.js"
+import { afterEach, expect, test } from "bun:test"
 import { ProcessABI } from "../proc/abi.js"
 import { ExecutableRegistry } from "../proc/registry.js"
 import { TestVfs as MemFS } from "./vfs-test-fs.js"
 import { ProcessErrno, ProcessError, type ProcessHandle, type SpawnRequest } from "../proc/types.js"
-import { ownedSupervisor } from "./support/owned-supervisor.ts"
+import { ownedSupervisor, type OwnedSupervisor } from "./support/owned-supervisor.ts"
+
+/** Every owned supervisor a test makes is disposed after it, even when a spawn or check fails. */
+const owners: OwnedSupervisor[] = []
+afterEach(() => {
+  for (const owned of owners.splice(0)) owned.dispose()
+})
+function trackedOwner(options: Parameters<typeof ownedSupervisor>[0]): OwnedSupervisor {
+  const owned = ownedSupervisor(options)
+  owners.push(owned)
+  return owned
+}
 
 const request = (job = 0): SpawnRequest => ({
   executable: "controlled",
@@ -27,7 +39,7 @@ const idle = (): ProcessHandle => ({ terminate() {} })
 
 /** A shell root with a leader in a new job and the leader's child in that job. */
 async function fixture(wait?: (milliseconds: number, word: Int32Array, expected: number) => void) {
-  const owned = ownedSupervisor({ registry: controlledRegistry(), launch: idle })
+  const owned = trackedOwner({ registry: controlledRegistry(), launch: idle })
   const { supervisor, root: shell } = owned
   const descriptors = supervisor.get(shell)!.image.descriptors
   const memory = new WebAssembly.Memory({ initial: 1, maximum: 2 })
@@ -158,6 +170,9 @@ test("completed jobs cannot be reopened and individual reap preserves job comple
     f.supervisor.exit(f.child, 0)
     expect(f.supervisor.get(f.child)).toBeUndefined()
     f.supervisor.reap(f.shell, f.leader)
+    // The job's directory row is still there, so the owner refuses the join because the job
+    // completed, not because the row was collected.
+    expect(findDirectoryJob(f.transport(f.shell).directory, f.job)).toBeDefined()
     const refused = await f.spawn(request(f.job)).then(
       () => undefined,
       (reason: unknown) => reason,
@@ -175,7 +190,7 @@ test("process and job confirmation await filesystem fences before individual rea
   const pending = new Promise<void>((resolve) => {
     release = resolve
   })
-  const owned = ownedSupervisor({
+  const owned = trackedOwner({
     registry: controlledRegistry(),
     launch: idle,
     quiesce: () => pending,
@@ -267,7 +282,7 @@ test("safe exit confirmation does not wait for physical worker termination", asy
   const terminated = new Promise<void>((resolve) => {
     releaseTermination = resolve
   })
-  const owned = ownedSupervisor({
+  const owned = trackedOwner({
     registry: controlledRegistry(),
     quiesce: () => fence,
     launch: () => ({
@@ -312,7 +327,7 @@ test("a launch resolving during quiescence retains its revoked handle until the 
   const launching = new Promise<{ terminate(): void }>((resolve) => {
     finishLaunch = resolve
   })
-  const owned = ownedSupervisor({
+  const owned = trackedOwner({
     registry: controlledRegistry(),
     quiesce: () => fence,
     launch() {
@@ -351,7 +366,7 @@ test("a launch resolving during quiescence retains its revoked handle until the 
 })
 
 test("Bun-like nested spawns join job_of(0), and shell kill_job/wait_job collect inherited orphans", async () => {
-  const owned = ownedSupervisor({ registry: controlledRegistry(), launch: idle })
+  const owned = trackedOwner({ registry: controlledRegistry(), launch: idle })
   const { supervisor, root: shell } = owned
   const memory = new WebAssembly.Memory({ initial: 1 })
   const abiFor = (pid: number) =>

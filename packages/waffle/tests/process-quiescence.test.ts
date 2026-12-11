@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test"
+import { afterEach, expect, test } from "bun:test"
 import {
   ExecutableRegistry,
   readOutcome,
@@ -14,7 +14,18 @@ import {
   revokeVfsIdentity as revokeFilesystem,
   waitForVfsQuiescence as waitForFilesystemQuiescence,
 } from "../vfs/runtime-bridge.js"
-import { ownedSupervisor } from "./support/owned-supervisor.ts"
+import { ownedSupervisor, type OwnedSupervisor } from "./support/owned-supervisor.ts"
+
+/** Every owned supervisor a test makes is disposed after it, even when a spawn or check fails. */
+const owners: OwnedSupervisor[] = []
+afterEach(() => {
+  for (const owned of owners.splice(0)) owned.dispose()
+})
+function trackedOwner(options: Parameters<typeof ownedSupervisor>[0]): OwnedSupervisor {
+  const owned = ownedSupervisor(options)
+  owners.push(owned)
+  return owned
+}
 
 const module = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]))
 const request: SpawnRequest = {
@@ -48,7 +59,7 @@ for (const completion of ["kill", "exit", "dispose"] as const)
     const stoppedWithActiveSection: number[] = []
     let child = 0
     let context!: ProcessContext
-    const owned = ownedSupervisor({
+    const owned = trackedOwner({
       registry: registry(),
       launch(value) {
         context = value
@@ -96,7 +107,7 @@ for (const release of ["before-fence", "after-fence"] as const)
     const fence = deferred<void>()
     let child = 0,
       stops = 0
-    const owned = ownedSupervisor({
+    const owned = trackedOwner({
       registry: registry(),
       launch() {
         launched.resolve()
@@ -152,7 +163,7 @@ for (const failure of ["throw", "reject"] as const)
           stops++
         },
       }
-      const owned = ownedSupervisor({
+      const owned = trackedOwner({
         registry: registry(),
         launch() {
           launched.resolve()
@@ -207,7 +218,7 @@ test("safe logical exit never waits for the custom handle's physical stop promis
   const fence = deferred<void>()
   let child = 0,
     stops = 0
-  const owned = ownedSupervisor({
+  const owned = trackedOwner({
     registry: registry(),
     launch: () => ({
       terminate() {
@@ -241,7 +252,7 @@ for (const selected of ["host-failure", "guest-exit", "signal"] as const)
       fences = 0,
       acknowledged = false
     let context!: ProcessContext
-    const owned = ownedSupervisor({
+    const owned = trackedOwner({
       registry: registry(),
       launch(value) {
         context = value
@@ -298,7 +309,7 @@ test("page shutdown: a fence rejecting after the physical stop completed still f
   const errors: unknown[] = []
   let first = 0
   let second = 0
-  const owned = ownedSupervisor({
+  const owned = trackedOwner({
     registry,
     launch: (context) => ({ terminate: () => (context.pid === second ? never : undefined) }),
     quiesce: (pid) => (pid === first ? fence.promise : undefined),
