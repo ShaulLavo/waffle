@@ -20,6 +20,10 @@ const LISTED_FILES = 50
 /** The driver-wide cap on concurrent listing calls. */
 const LISTING_CALLS = 2
 const CONCURRENT_LISTINGS = 3
+/** A listing budget smaller than one directory. */
+const SMALL_BUDGET = 10
+/** The mount root's handle and two files' read handles. */
+const HELD_WITH_TWO_READS = 3
 
 /** A case on a fresh scratch directory, removed when it ends. */
 function hostTest(title: string, body: (path: string) => Promise<void>): void {
@@ -133,7 +137,7 @@ hostTest("a failed listing stops its lstat calls before it returns", async (path
   }
 })
 
-hostTest("listings share one driver-wide cap on concurrent lstat calls", async (path) => {
+hostTest("listings share one driver-wide cap on their directory reads and lstats", async (path) => {
   for (const dir of ["a", "b", "c"]) {
     mkdirSync(join(path, dir))
     for (let index = 0; index < LISTED_FILES; index++)
@@ -141,16 +145,20 @@ hostTest("listings share one driver-wide cap on concurrent lstat calls", async (
   }
   let running = 0
   let peak = 0
+  const counted = async <T>(call: () => Promise<T>): Promise<T> => {
+    running++
+    peak = Math.max(peak, running)
+    try {
+      // A turn of the event loop, so every listing started together reaches its read first.
+      await new Promise((resolve) => setImmediate(resolve))
+      return await call()
+    } finally {
+      running--
+    }
+  }
   const calls = hostCallsWith(({ base }) => ({
-    lstat: async (dir, name) => {
-      running++
-      peak = Math.max(peak, running)
-      try {
-        return await base.lstat(dir, name)
-      } finally {
-        running--
-      }
-    },
+    readdir: (dir, onName) => counted(() => base.readdir(dir, onName)),
+    lstat: (dir, name) => counted(() => base.lstat(dir, name)),
   }))
   const driver = await HostDirectoryDriver.open(path, { calls })
   try {
@@ -242,4 +250,151 @@ hostTest("a stat racing the last close of a file's handle still succeeds", async
     pause?.()
     await driver.release()
   }
+})
+
+hostTest(
+  "a directory read stops at the listing budget, before it is all in memory",
+  async (path) => {
+    mkdirSync(join(path, "d"))
+    for (let index = 0; index < LISTED_FILES; index++)
+      writeFileSync(join(path, "d", `${index}`), "")
+    let delivered = 0
+    const calls = hostCallsWith(({ base }) => ({
+      readdir: (dir, onName) =>
+        base.readdir(dir, (name) => {
+          delivered++
+          onName(name)
+        }),
+    }))
+    const driver = await HostDirectoryDriver.open(path, { calls, maxListingEntries: SMALL_BUDGET })
+    try {
+      const d = await lookupIno(driver, driver.rootInode, "d")
+      await rejectsWith(listAll(driver, d), Errno.ENOMEM)
+      // The name past the budget is refused as it arrives, and the read stops there.
+      expect(delivered).toBe(SMALL_BUDGET + 1)
+    } finally {
+      await driver.release()
+    }
+  },
+)
+
+hostTest("release stops a running listing at its next host call", async (path) => {
+  mkdirSync(join(path, "d"))
+  for (let index = 0; index < LISTED_FILES; index++) writeFileSync(join(path, "d", `${index}`), "")
+  let armed = false
+  let released = false
+  let paused = 0
+  let startedAfterRelease = 0
+  let open: () => void = () => undefined
+  const gate = new Promise<void>((resolve) => {
+    open = resolve
+  })
+  let bothPaused: () => void = () => undefined
+  const reached = new Promise<void>((resolve) => {
+    bothPaused = resolve
+  })
+  const calls = hostCallsWith(({ base }) => ({
+    lstat: async (dir, name) => {
+      if (released) startedAfterRelease++
+      if (armed && ++paused === LISTING_CALLS) bothPaused()
+      if (armed) await gate
+      return base.lstat(dir, name)
+    },
+  }))
+  const driver = await HostDirectoryDriver.open(path, { calls })
+  const d = await lookupIno(driver, driver.rootInode, "d")
+  armed = true
+  const listing = listAll(driver, d)
+  await reached
+  released = true
+  const release = driver.release()
+  open()
+  await rejectsWith(listing, Errno.EIO)
+  await release
+  // Each worker finished the lstat it had started; neither started another.
+  expect(startedAfterRelease).toBe(0)
+  expect(await driver.hostDescriptorCount()).toBe(0)
+})
+
+hostTest("release stops a running directory read at its next name", async (path) => {
+  mkdirSync(join(path, "d"))
+  for (let index = 0; index < LISTED_FILES; index++) writeFileSync(join(path, "d", `${index}`), "")
+  let delivered = 0
+  let open: () => void = () => undefined
+  const gate = new Promise<void>((resolve) => {
+    open = resolve
+  })
+  let reachedRead: () => void = () => undefined
+  const reading = new Promise<void>((resolve) => {
+    reachedRead = resolve
+  })
+  const calls = hostCallsWith(({ base }) => ({
+    readdir: async (dir, onName) => {
+      reachedRead()
+      await gate
+      return base.readdir(dir, (name) => {
+        delivered++
+        onName(name)
+      })
+    },
+  }))
+  const driver = await HostDirectoryDriver.open(path, { calls })
+  const d = await lookupIno(driver, driver.rootInode, "d")
+  const listing = listAll(driver, d)
+  await reading
+  const release = driver.release()
+  open()
+  await rejectsWith(listing, Errno.EIO)
+  await release
+  expect(delivered).toBe(1)
+  expect(await driver.hostDescriptorCount()).toBe(0)
+})
+
+hostTest("release closes the read handles descriptions and revisions still hold", async (path) => {
+  writeFileSync(join(path, "f.txt"), "f")
+  writeFileSync(join(path, "g.txt"), "g")
+  const driver = await HostDirectoryDriver.open(path)
+  const f = await lookupIno(driver, driver.rootInode, "f.txt")
+  await driver.openDescription(ROOT_CALLER, f, READ)
+  const g = await lookupIno(driver, driver.rootInode, "g.txt")
+  await driver.captureRevision(ROOT_CALLER, g)
+  // The root and the two read handles.
+  expect(await driver.hostDescriptorCount()).toBe(HELD_WITH_TWO_READS)
+  await driver.release()
+  expect(await driver.hostDescriptorCount()).toBe(0)
+})
+
+hostTest("a lookup during a directory's reopen leaves the reopen its handle", async (path) => {
+  mkdirSync(join(path, "d"))
+  writeFileSync(join(path, "d", "x"), "")
+  let pauseNext = false
+  let resume: () => void = () => undefined
+  let reachedReopen: () => void = () => undefined
+  const reopening = new Promise<void>((resolve) => {
+    reachedReopen = resolve
+  })
+  const calls = hostCallsWith(({ base }) => ({
+    openPath: async (dir, name) => {
+      if (pauseNext && dec.decode(name) === "d") {
+        pauseNext = false
+        reachedReopen()
+        await new Promise<void>((resolve) => {
+          resume = resolve
+        })
+      }
+      return base.openPath(dir, name)
+    },
+  }))
+  const driver = await HostDirectoryDriver.open(path, { calls, maxUnpinnedDirHandles: 0 })
+  // Nothing pins d, so its handle is closed as soon as the lookup settles.
+  const d = await lookupIno(driver, driver.rootInode, "d")
+  pauseNext = true
+  const inside = lookupIno(driver, d, "x")
+  await reopening
+  // This lookup opens d too while the reopen is paused; its handle must not be the one d keeps.
+  expect(await lookupIno(driver, driver.rootInode, "d")).toBe(d)
+  resume()
+  await inside
+  await driver.release()
+  expect(await driver.hostDescriptorCount()).toBe(0)
 })

@@ -14,7 +14,7 @@ export class MountLifetime {
 
   /** Run `call`, refused with `EIO` once the mount is released. */
   async run<T>(call: () => Promise<T>): Promise<T> {
-    if (this.released) throw new VfsErrnoError(Errno.EIO, "The host mount is released")
+    this.assertLive()
     this.running++
     try {
       return await call()
@@ -22,6 +22,14 @@ export class MountLifetime {
       this.running--
       if (this.running === 0) this.onDrained?.()
     }
+  }
+
+  /**
+   * Fail `EIO` once the mount is released. A call that makes many host calls, like a listing,
+   * checks before each one, so release waits for at most one more host call per running call.
+   */
+  assertLive(): void {
+    if (this.released) throw new VfsErrnoError(Errno.EIO, "The host mount is released")
   }
 
   /** Refuse new calls, and resolve once the running ones have finished. */

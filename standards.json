@@ -105,6 +105,24 @@
               "name": "process",
               "message": "Host directory code reaches the host only through vfs/hostfs/host-calls.ts."
             }
+          ],
+          "no-restricted-properties": [
+            "error",
+            {
+              "object": "globalThis",
+              "property": "Bun",
+              "message": "Host directory code reaches the host only through vfs/hostfs/host-calls.ts."
+            },
+            {
+              "object": "globalThis",
+              "property": "process",
+              "message": "Host directory code reaches the host only through vfs/hostfs/host-calls.ts."
+            },
+            {
+              "object": "globalThis",
+              "property": "require",
+              "message": "Host directory code reaches the host only through vfs/hostfs/host-calls.ts."
+            }
           ]
         }
       },

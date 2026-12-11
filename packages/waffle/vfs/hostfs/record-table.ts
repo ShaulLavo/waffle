@@ -53,6 +53,7 @@ export class RecordTable {
   /**
    * Whether `ino` is `dir` or one of its recorded ancestors. The walk follows each directory's
    * single parent link and takes at most one step per record, so it ends even on a broken chain.
+   * It reads the map directly, so it leaves the recently-used order alone.
    */
   isAncestorOrSelf(ino: InodeId, dir: HostRecord): boolean {
     let current: HostRecord | undefined = dir
@@ -68,7 +69,9 @@ export class RecordTable {
    * Record that `parent` names `record` as `name`. A file keeps every name it is found by; a
    * directory has one parent, so a directory found under a new name moves there, unless the move
    * would make it its own ancestor: a host process moved directories the table still links the
-   * old way, and a walk from the root finds them where they are now.
+   * old way, and a walk from the root finds them where they are now. Until then, a guest whose
+   * cwd is inside a subtree the host moved below one of its own descendants sees `ELOOP` for
+   * that lookup; it clears once the guest enters the subtree from the root again.
    */
   link(record: HostRecord, parent: HostRecord, name: Uint8Array): void {
     const known = record.links.some(

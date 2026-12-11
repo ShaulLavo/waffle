@@ -60,7 +60,8 @@ export interface ListedEntry {
 }
 
 export interface ListingSource {
-  readonly names: () => Promise<readonly Uint8Array[]>
+  /** Read the directory, calling `onName` with each name as it is read. */
+  readonly names: (onName: (name: Uint8Array) => void) => Promise<void>
   readonly describe: (name: HostName) => Promise<ListedEntry>
 }
 
@@ -114,16 +115,21 @@ async function describeEntry(
 }
 
 /**
- * One whole listing of a host directory, sorted bytewise, charged to `budget` from the moment
- * its names are read. The caller releases the charge when it drops the snapshot.
+ * One whole listing of a host directory, sorted bytewise. Each name is charged to `budget` as it
+ * is read, so a directory past the budget fails `ENOMEM` before it is all in memory. The caller
+ * releases the charge when it drops the snapshot.
  */
 export async function snapshotListing(
   source: ListingSource,
   budget: ListingBudget,
 ): Promise<Snapshot> {
-  const names = Array.from(await source.names()).sort(compareBytes)
-  budget.charge(names.length)
+  const names: Uint8Array[] = []
   try {
+    await source.names((name) => {
+      budget.charge(1)
+      names.push(name)
+    })
+    names.sort(compareBytes)
     const listed = await mapUntilFailure(names, LISTING_WORKERS, (name) =>
       describeEntry(source, name),
     )

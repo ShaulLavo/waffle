@@ -1,5 +1,6 @@
 import { constants, promises as fsp, type BigIntStats } from "node:fs"
 import type { FileHandle } from "node:fs/promises"
+import { Buffer } from "node:buffer"
 import type { HostName } from "./names.js"
 
 // The only module in vfs/hostfs/ that imports `node:fs`. Every call names its host object as a
@@ -12,6 +13,8 @@ import type { HostName } from "./names.js"
 const O_PATH = 0o10000000
 /** Opens never follow a final symlink or acquire a controlling terminal. */
 const NO_FOLLOW_NO_TTY = constants.O_NOFOLLOW | constants.O_NOCTTY
+/** The one string encoding that maps every byte to a character and back. */
+const NAME_BYTES = "latin1"
 /** A data open never blocks the kernel thread on a FIFO or device. */
 const DATA_READ = constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOCTTY
 const MAGIC_DIRECTORY = "/proc/self/fd/"
@@ -71,8 +74,11 @@ export interface HostCalls {
   openPath(dir: PathHandle, name: HostName): Promise<PathHandle>
   lstat(dir: PathHandle, name: HostName): Promise<HostStat>
   readlink(dir: PathHandle, name: HostName): Promise<Uint8Array>
-  /** The names in `dir`, `.` and `..` excluded, read through a separate readable descriptor. */
-  readdir(dir: PathHandle): Promise<Uint8Array[]>
+  /**
+   * Call `onName` with each name in `dir` as it is read, `.` and `..` excluded, through a
+   * separate readable descriptor. A throw from `onName` stops the read and closes it.
+   */
+  readdir(dir: PathHandle, onName: (name: Uint8Array) => void): Promise<void>
   fstat(handle: HostHandle): Promise<HostStat>
   mountId(handle: HostHandle): Promise<bigint>
   statfsType(handle: HostHandle): Promise<bigint>
@@ -129,9 +135,11 @@ async function openPath(dir: PathHandle, name: HostName): Promise<PathHandle> {
   return wrap(await fsp.open(childPath(dir, name), O_PATH | NO_FOLLOW_NO_TTY), "path")
 }
 
-async function readdir(dir: PathHandle): Promise<Uint8Array[]> {
-  // The plain buffer form: Bun's `withFileTypes` buffer form returns no names.
-  return fsp.readdir(`${magicPath(dir)}/`, { encoding: "buffer" })
+async function readdir(dir: PathHandle, onName: (name: Uint8Array) => void): Promise<void> {
+  // Latin-1 maps each byte to one character and back, so raw names survive. Bun's buffer form
+  // of `opendir`, like its `withFileTypes` buffer form of `readdir`, returns no names.
+  const entries = await fsp.opendir(`${magicPath(dir)}/`, { encoding: NAME_BYTES })
+  for await (const entry of entries) onName(Buffer.from(entry.name, NAME_BYTES))
 }
 
 /**

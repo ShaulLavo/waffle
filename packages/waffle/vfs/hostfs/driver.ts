@@ -711,12 +711,21 @@ export class HostDirectoryDriver implements FilesystemDriver {
     return this.held.use([record], ([dir]) =>
       snapshotListing(
         {
-          names: () => this.held.transient(() => this.calls.readdir(dir!)),
+          names: (onName) => this.readNames(dir!, onName),
           describe: (name) => this.describeEntry(record, dir!, name),
         },
         this.listingBudget,
       ),
     )
+  }
+
+  /** Read `dir`'s names under the listing cap, stopping at the next name once released. */
+  private readNames(dir: PathHandle, onName: (name: Uint8Array) => void): Promise<void> {
+    const live = (name: Uint8Array) => {
+      this.lifetime.assertLive()
+      onName(name)
+    }
+    return this.listingCall(() => this.held.transient(() => this.calls.readdir(dir, live)))
   }
 
   /**
@@ -728,11 +737,22 @@ export class HostDirectoryDriver implements FilesystemDriver {
     dirHandle: PathHandle,
     name: HostName,
   ): Promise<ListedEntry> {
-    const stat = await this.listingCalls.run(() => hostCall(this.calls.lstat(dirHandle, name)))
+    const stat = await this.listingCall(() => hostCall(this.calls.lstat(dirHandle, name)))
     const kind = hostKind(stat.mode)
     if (kind !== NodeKinds.DIRECTORY) return { kind, ino: this.numbers.number(stat.dev, stat.ino) }
-    const ino = await this.listingCalls.run(() => this.directoryNumber(dir, dirHandle, name))
+    const ino = await this.listingCall(() => this.directoryNumber(dir, dirHandle, name))
     return { kind, ino }
+  }
+
+  /**
+   * One host call of a listing, under the driver-wide cap. A released mount fails it `EIO`, so a
+   * listing running at release stops at its next call instead of reading every remaining entry.
+   */
+  private listingCall<T>(call: () => Promise<T>): Promise<T> {
+    return this.listingCalls.run(async () => {
+      this.lifetime.assertLive()
+      return call()
+    })
   }
 
   private async directoryNumber(
