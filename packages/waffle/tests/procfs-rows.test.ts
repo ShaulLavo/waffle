@@ -219,8 +219,9 @@ test("a reaped zombie's kept name goes with the next exit, so fork and exit cycl
   }
 });
 
-// Each open `/proc` file keeps one render, as Linux's `seq_file` does: the read at offset 0
-// renders, later reads and ranged reads serve that copy, and a seek to 0 renders again.
+// Each open `/proc` file keeps one render, like Linux's `seq_file`: the read at offset 0 renders,
+// later reads serve that copy, and a seek to 0 renders again. Unlike Linux, a ranged read at any
+// other offset serves the kept copy too instead of rendering again.
 
 /** Read `file` one byte per call from its cursor, the way a shell's `read` builtin does. */
 async function readByteAtATime(
