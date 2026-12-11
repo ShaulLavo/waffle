@@ -12,167 +12,75 @@ import { O_CREAT } from "../core/wasi/preview1-flags.js"
 import { CATCHABLE_SIGNALS_MASK, SignalMaskHow } from "../proc/signals.js"
 import { Signal } from "../proc/types.js"
 import { eventually } from "./fixtures/relay-lanes.js"
-import { compileWat } from "./fixtures/stop-runtime.js"
-import { ThreadedProgram } from "./fixtures/threaded-program.js"
+import {
+  GO,
+  DONE,
+  READY,
+  MAIN_READY,
+  NEVER,
+  WORD64,
+  PATHS,
+  BUFFER,
+  READ_BUFFER,
+  MAIN_IOV,
+  THREAD_IOV,
+  MAIN_COUNT,
+  THREAD_COUNT,
+  MAIN_FD,
+  THREAD_FD,
+  SECOND_FD,
+  PIPE,
+  SIGSET,
+  MAIN_MASK,
+  THREAD_MASK,
+  MAIN_PENDING,
+  THREAD_PENDING,
+  SIGINFO,
+  THREAD_FDSTAT,
+  NARROWED_FDSTAT,
+  MAIN_FDSTAT,
+  MAIN_FILESTAT,
+  THREAD_FILESTAT,
+  MAIN_CWD,
+  THREAD_CWD,
+  MAIN_CWD_LENGTH,
+  THREAD_CWD_LENGTH,
+  ROOT_FD,
+  FILESTAT_SIZE,
+  answer,
+  keep,
+  bytes,
+  iovec,
+  set,
+  awaitWord,
+  spawnThread,
+  loaded,
+  openCreating,
+  pathSize,
+  settle,
+  threaded,
+  SiblingGuests,
+} from "./fixtures/sibling-guests.js"
 import { useGlobalWorkerRestore } from "./helpers/test-worker.js"
-import { ThreadImageWorkers } from "./threads-runtime-images.js"
 
-// Two images of one threaded process share one descriptor numbering, one grant per descriptor
-// and one process-wide signal state, and wake each other through memory and kernel waits. Each
-// guest below runs main and one thread it spawns; both record what each call answered.
-
-/** Handshake words: one side stores and wakes, the other waits for the value. */
-const GO = 64
-const DONE = 68
-const READY = 72
-const MAIN_READY = 76
-/** A word nothing writes. */
-const NEVER = 80
-const WORD64 = 88
-/** Path bytes, written by main before it spawns the thread. */
-const PATHS = 1024
-const BUFFER = 1280
-const READ_BUFFER = 1296
-/** One iovec per image, so their calls never share an argument. */
-const MAIN_IOV = 1312
-const THREAD_IOV = 1328
-const MAIN_COUNT = 1344
-const THREAD_COUNT = 1348
-const MAIN_FD = 1352
-const THREAD_FD = 1356
-const SECOND_FD = 1360
-const PIPE = 1368
-const SIGSET = 1384
-const MAIN_MASK = 1392
-const THREAD_MASK = 1400
-const MAIN_PENDING = 1408
-const THREAD_PENDING = 1416
-const SIGINFO = 1424
-const THREAD_FDSTAT = 1472
-const NARROWED_FDSTAT = 1504
-const MAIN_FDSTAT = 1536
-const MAIN_FILESTAT = 1600
-const THREAD_FILESTAT = 1664
-const MAIN_CWD = 1728
-const THREAD_CWD = 1792
-const MAIN_CWD_LENGTH = 1856
-const THREAD_CWD_LENGTH = 1860
 const CWD_CAPACITY = 32
-/** Each `keep(slot, …)` stores one answer here. */
-const ANSWERS = 2048
 /** Descriptors and errnos of the simultaneous opens. */
 const OPENED = 2560
 const OPEN_ERRNOS = 2688
 
-/** The preopened `/` every spawned guest starts with. */
-const ROOT_FD = 3
 const FDSTAT_INHERITING = 16
-const FILESTAT_SIZE = 32
 const OPENS_PER_IMAGE = 8
 const RACING_WRITES = 400
 const MAIN_EXIT = 5
 const TIMED_OUT = 2
 const ONE_MS_NS = 1_000_000
-const SETTLE_NS = 20_000_000
 const OPEN_RIGHTS = RIGHT_FD_READ | RIGHT_FD_WRITE | RIGHT_FD_FILESTAT_GET
 const sigbit = (signal: number) => 1n << BigInt(signal - 1)
 
-const program = new ThreadedProgram()
-let workers: ThreadImageWorkers | undefined
-let restoreWorker: (() => void) | undefined
-afterEach(async () => {
-  await program.dispose()
-  restoreWorker?.()
-  restoreWorker = undefined
-  workers = undefined
-})
+const guests = new SiblingGuests()
+afterEach(() => guests.dispose())
 useGlobalWorkerRestore(afterEach)
-
-const encoder = new TextEncoder()
-const answer = (slot: number) => ANSWERS + slot * 4
-/** Store the i32 `expression` evaluates to in answer `slot`. */
-const keep = (slot: number, expression: string) =>
-  `(i32.store (i32.const ${answer(slot)}) ${expression})`
-const bytes = (address: number, value: string) =>
-  Array.from(
-    encoder.encode(value),
-    (byte, index) => `(i32.store8 (i32.const ${address + index}) (i32.const ${byte}))`,
-  ).join("\n")
-const iovec = (iov: number, buffer: number, length: number) =>
-  `(i32.store (i32.const ${iov}) (i32.const ${buffer})) (i32.store (i32.const ${iov + 4}) (i32.const ${length}))`
-const set = (address: number) => `(call $set (i32.const ${address}))`
-const awaitWord = (address: number) => `(call $await (i32.const ${address}))`
-const spawnThread = (argument = "(i32.const 0)") => `(drop (call $thread_spawn ${argument}))`
-const loaded = (address: number) => `(i32.load (i32.const ${address}))`
-const openCreating = (path: number, length: number, rights: bigint, out: number, at = ROOT_FD) =>
-  `(call $path_open (i32.const ${at}) (i32.const 0) (i32.const ${path}) (i32.const ${length})
-    (i32.const ${O_CREAT}) (i64.const ${rights}) (i64.const 0) (i32.const 0) (i32.const ${out}))`
-const pathSize = (path: number, length: number, out: number) =>
-  `(call $path_filestat_get (i32.const ${ROOT_FD}) (i32.const 0) (i32.const ${path}) (i32.const ${length}) (i32.const ${out}))`
-/** Sleep in a timed memory wait, so the other image reaches its next wait first. */
-const settle = `(drop (memory.atomic.wait32 (i32.const ${NEVER}) (i32.const 0) (i64.const ${SETTLE_NS})))`
-
-/** A threaded command: `main` runs as `_start` then exits 0; `thread` runs, then sets DONE. */
-function threaded(main: string, thread: string): Promise<Uint8Array<ArrayBuffer>> {
-  return compileWat(
-    "thread-siblings",
-    `(module
-      (import "wasi" "thread-spawn" (func $thread_spawn (param i32) (result i32)))
-      (import "wasi_snapshot_preview1" "proc_exit" (func $proc_exit (param i32)))
-      (import "wasi_snapshot_preview1" "path_open" (func $path_open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
-      (import "wasi_snapshot_preview1" "path_filestat_get" (func $path_filestat_get (param i32 i32 i32 i32 i32) (result i32)))
-      (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
-      (import "wasi_snapshot_preview1" "fd_read" (func $fd_read (param i32 i32 i32 i32) (result i32)))
-      (import "wasi_snapshot_preview1" "fd_close" (func $fd_close (param i32) (result i32)))
-      (import "wasi_snapshot_preview1" "fd_renumber" (func $fd_renumber (param i32 i32) (result i32)))
-      (import "wasi_snapshot_preview1" "fd_fdstat_get" (func $fd_fdstat_get (param i32 i32) (result i32)))
-      (import "wasi_snapshot_preview1" "fd_fdstat_set_rights" (func $fd_fdstat_set_rights (param i32 i64 i64) (result i32)))
-      (import "wasi_snapshot_preview1" "fd_filestat_get" (func $fd_filestat_get (param i32 i32) (result i32)))
-      (import "wasi_snapshot_preview1" "path_create_directory" (func $path_create_directory (param i32 i32 i32) (result i32)))
-      (import "wasi_snapshot_preview1" "path_rename" (func $path_rename (param i32 i32 i32 i32 i32 i32) (result i32)))
-      (import "runtime_fs" "chdir" (func $chdir (param i32 i32) (result i32)))
-      (import "runtime_fs" "getcwd" (func $getcwd (param i32 i32 i32) (result i32)))
-      (import "runtime_proc" "pipe" (func $pipe (param i32) (result i32)))
-      (import "runtime_proc" "signal" (func $signal (param i32 i32) (result i32)))
-      (import "runtime_proc" "signal_mask" (func $signal_mask (param i32 i32 i32) (result i32)))
-      (import "runtime_proc" "signal_pending" (func $signal_pending (param i32) (result i32)))
-      (import "runtime_proc" "claim_signal" (func $claim_signal (param i32) (result i32)))
-      (import "runtime_proc" "sigsuspend" (func $sigsuspend (param i32 i32) (result i32)))
-      (import "env" "memory" (memory 2 512 shared))
-      (func $set (param $address i32)
-        (i32.atomic.store (local.get $address) (i32.const 1))
-        (drop (memory.atomic.notify (local.get $address) (i32.const 8))))
-      (func $await (param $address i32)
-        (block $done (loop $again
-          (br_if $done (i32.atomic.load (local.get $address)))
-          (drop (memory.atomic.wait32 (local.get $address) (i32.const 0) (i64.const -1)))
-          (br $again))))
-      (func (export "_start") (local $i i32)
-        ${main}
-        (call $proc_exit (i32.const 0)))
-      (func (export "wasi_thread_start") (param $tid i32) (param $arg i32) (local $i i32) (local $r i32)
-        ${thread}
-        ${set(DONE)}))`,
-  )
-}
-
-/** Start `source`, watching its image Workers so the test can read the process's memory. */
-async function start(source: Uint8Array<ArrayBuffer>) {
-  workers = new ThreadImageWorkers()
-  restoreWorker = workers.install()
-  return program.start(source, { filesystem: { storage: "memory" } })
-}
-
-async function run(main: string, thread: string) {
-  return (await program.settled(await start(await threaded(main, thread)))).exit
-}
-
-const word = (address: number) => workers!.word(address)
-const decoder = new TextDecoder()
-/** The `length` bytes at `address` of the process's memory, as text. */
-const textAt = (address: number, length: number) =>
-  decoder.decode(new Uint8Array(workers!.memory.buffer, address, length).slice())
-const answers = (count: number) => Array.from({ length: count }, (_, slot) => word(answer(slot)))
+const { start, run, word, textAt, answers } = guests
 
 /** Open `OPENS_PER_IMAGE` files named from `first`, keeping each descriptor and errno. */
 function openFrom(first: number): string {
@@ -433,10 +341,10 @@ test("a signal pending for main is never claimed by its running thread", async (
       ].join("\n"),
     ),
   )
-  await eventually(() => workers!.memories.size === 1 && word(MAIN_READY), 1)
+  await eventually(() => guests.workers.memories.size === 1 && word(MAIN_READY), 1)
   await command.signal(Signal.SIGUSR1)
-  workers!.signal(GO)
-  const { exit } = await program.settled(command)
+  guests.workers.signal(GO)
+  const { exit } = await guests.program.settled(command)
   expect(exit).toMatchObject({ kind: "signaled", code: Signal.SIGUSR1 })
   expect(answers(4)).toEqual([0, -EINVAL, word(answer(2)), 0])
   expect(BigInt(word(MAIN_PENDING) >>> 0) & sigbit(Signal.SIGUSR1)).toBe(sigbit(Signal.SIGUSR1))
